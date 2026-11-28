@@ -1168,7 +1168,7 @@ export class Streams {
 
 type Via = { via: 'files' | 'cli'; why: string; check: { at: string; agree: boolean; why: string | null } | null }
 export class Registry implements StatusSource {
-  private cache = new Map<string, { m: number; size: number; e: RegEntry | null; bad: boolean }>()
+  private cache = new Map<string, { m: number; size: number; e: RegEntry | null; bad: boolean; unknownControl: boolean }>()
   private v: Via = { via: 'files', why: '', check: null }
   private cliRead: RegEntry[] = []
   private watcher: FSWatcher | null = null
@@ -1234,7 +1234,7 @@ export class Registry implements StatusSource {
       const f = join(this.o.dir, n)
       seen.add(f)
       let st: { mtimeMs: number; size: number }
-      try { st = statSync(f) } catch { continue }
+      try { st = statSync(f) } catch { if (forControl && this.alive(Number(n.slice(0, -5)))) unsettled.add(Number(n.slice(0, -5))); continue }
       let c = this.cache.get(f)
       if (!c || c.m !== st.mtimeMs || c.size !== st.size) {
         let j: any
@@ -1243,7 +1243,10 @@ export class Registry implements StatusSource {
         const mine = typeof j?.cwd === 'string' && samePath(j.cwd, this.o.workspace)
         // only an interactive session can be the main: a lane's short-lived `claude -p` file in the same folder (other kind, other fields) must not send
         // the daemon to the CLI (1.47.0 on epeius: 83124.json, a few seconds' session, flipped the read to the CLI until the 10-min check)
-        c = { m: st.mtimeMs, size: st.size, e, bad: mine && mainCandidate(j ?? {}) && (!e || !REG_STATUSES.has(e.status) || typeof j.procStart !== 'string') }
+        const elsewhere = typeof j?.cwd === 'string' && j.cwd.length > 0 && !mine
+        const unknownControl = !elsewhere && (!e || e.pid !== Number(n.slice(0, -5)) || !e.sessionId.trim() ||
+          !e.cwd.trim() || !e.kind.trim() || !REG_STATUSES.has(e.status))
+        c = { m: st.mtimeMs, size: st.size, e, unknownControl, bad: mine && mainCandidate(j ?? {}) && (!e || !REG_STATUSES.has(e.status) || typeof j.procStart !== 'string') }
         this.cache.set(f, c)
       }
       // a session that just started writes its file before every field is filled (seen 11-25 05:46Z: the lab main's 63377.json): a file younger than
@@ -1251,8 +1254,9 @@ export class Registry implements StatusSource {
       // A complete interactive identity can bind controls immediately. Claude 2.1.332
       // on macOS can omit procStart on every status update, including when it opens its picker.
       if (!forControl && c.bad && Date.now() - st.mtimeMs < REG_YOUNG_MS) { this.cache.delete(f); continue }
+      if (forControl && c.unknownControl && this.alive(Number(n.slice(0, -5)))) unsettled.add(Number(n.slice(0, -5)))
       if (c.e) entries.push(c.e)
-      if (c.bad) { bad.push(n); if (forControl ? !c.e : Date.now() - st.mtimeMs < REG_SETTLE_MS) unsettled.add(Number(n.slice(0, -5))) }
+      if (c.bad) { bad.push(n); if (!forControl && Date.now() - st.mtimeMs < REG_SETTLE_MS) unsettled.add(Number(n.slice(0, -5))) }
     }
     for (const f of [...this.cache.keys()]) if (!seen.has(f)) this.cache.delete(f)
     return { entries, bad, unsettled }
