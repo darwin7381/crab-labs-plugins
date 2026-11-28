@@ -1,4 +1,4 @@
-**出版結論：`5dac7ad` 不能出版給全隊。** 舊拉取的主線仍可能收不到通知，排程結果也可能在沒有成功 PUT 時消失。切換成員前，另須修正重啟後的重複交付與錯報完成。詳見文末「複審（5dac7ad）」。
+**出版結論：`5dac7ad` 不能出版。** 舊拉取的主線仍可能收不到通知，排程結果也可能在沒有成功 PUT 時消失。切換成員前，另須修正重啟後的重複交付與錯報完成。詳見文末「複審（5dac7ad）」。
 
 | 嚴重度 | 檔案與行 | 發現 |
 |---|---|---|
@@ -87,7 +87,7 @@
 |---|---|---|
 | 1 | TUI 比 daemon 早啟動或 stdio 子程序退出 | **stdio 退掉，HTTP 恢復仍有缺口。** 開始監聽後給主線 60 秒，逾時向既有 wrapper 請求一次。可以救回沒有 GET 的既有主線，也會打斷首條 GET 較慢的新主線。見下方計時。[啟動監看](../plugins/telegram-http/server.ts#L5811) |
 | 2 | 工具可列、通知握手未完成 | **原 stdio 問題退掉，HTTP 判活部分修正。** 同一 session 的 `initialize`、`initialized`、`tools/list` 都成功但從未開 GET，會請求重開。另一條暫無 PID 的 GET 仍可讓監看提早結束。[串流判斷](../plugins/telegram-http/server.ts#L4173)・[PID 比對](../plugins/telegram-http/server.ts#L5818) |
-| 3 | 遺失或換掉 session 後沿用失效 ID | **舊 client 退掉，啟動期有條件修復。** 已核發的 ID 可續用，陌生 ID 回 404。已連過一次後才失效，或等候期內未找到主線，這個啟動計時器不會再恢復連線。後續要靠原生客戶端重新握手或另行重開。[HTTP 的 ID 處理](../plugins/telegram-http/server.ts#L5581)・[計時器結束條件](../plugins/telegram-http/server.ts#L5824) |
+| 3 | 遺失或換掉 session 後沿用失效 ID | **舊 client 退掉，啟動期有條件修復。** 已核發的 ID 可續用，陌生 ID 回 404。2.1.322 實機在 daemon 停機時清掉測試 session 清單後仍能自動連回。已連過一次後才失效，或等候期內未找到主線，這個啟動計時器不會再恢復連線。後續要靠原生客戶端重新握手或另行重開。[HTTP 的 ID 處理](../plugins/telegram-http/server.ts#L5581)・[計時器結束條件](../plugins/telegram-http/server.ts#L5824) |
 | 4 | stdio 子程序拿不到白名單外的埠 | **退掉。** manifest 直接使用 HTTP URL，埠由 TUI 展開，已移除 `mcp-client.ts` 和 Bun 子程序。現有部署仍需提供 `TELEGRAM_HTTP_PORT`。[manifest](../plugins/telegram-http/.mcp.json#L4) |
 | 5 | 工具 POST 的 SSE 已開、結果尚未送返即斷線 | **stdio 路徑退掉，工具結果未明留到之後。** 這七個提交沒有替已送出的工具建立執行收據。重新打開通知 GET 也無從確認該次工具的外部效果。[HTTP 入口](../plugins/telegram-http/.mcp.json#L4) |
 | 6 | 出版 canary 缺 `headersHelper` | **已修。** 第 27 行恢復通過。整份檢查仍有兩個原已失敗的標記，見實測數字。[manifest](../plugins/telegram-http/.mcp.json#L6)・[canary](../tools/canaries.txt#L27) |
@@ -109,12 +109,13 @@
 
 | 情境 | 實測 |
 |---|---|
-| SDK，daemon 停 1.7 秒再起 | 正常 SIGTERM 和 SIGKILL 各一輪。重新監聽後分別在 659、657 ms 發出成功的 GET。兩輪都列出 6 個工具，同一則通知各收 1 次。各觀察 61.8 秒，重開請求 0，Item take 0。 |
+| SDK，daemon 停 1.7 秒再起 | 正常 SIGTERM 和 SIGKILL 各一輪。重新監聽後分別在 659、657 ms 發出成功的 GET。兩輪都列出 6 個工具，恢復後的新通知各收 1 次。各觀察 61.8 秒，重開請求 0，Item take 0。 |
 | SDK，daemon 停 4 秒再起 | SDK 1.27.1 預設的兩次重連都在離線期間用完。兩種停機方式在第 59 秒均為 0 次重開，分別於 60.004、60.020 秒請求 1 次。當時主線確實沒有 GET。 |
-| 實際 Claude Code 2.1.322，daemon 正常停 4 秒再起 | 隔離的 Linux 互動 TUI（`--bare`、本機 HTTP MCP）已登記並開啟 GET。恢復監聽後約 3.94 秒觀察到 GET 已接通，同一 TUI PID、同一 Claude session，觀察至第 62 秒重開 0 次。 |
+| 實際 Claude Code 2.1.322，daemon 正常停 4 秒再起 | Linux 私有 PTY 以一般模式、`--bare` 各跑一次，兩次都已登記且有 GET。恢復監聽後兩輪都在約 3.94 秒觀察到 GET，同一 TUI PID、同一 Claude session，觀察至第 62 秒，重開都是 0 次。在停機時移走已核發的 MCP session 清單，約 3.94 秒也有 GET。保留、移走清單各重跑一次對照 daemon 紀錄，兩輪都是 TUI 主動開了新的 MCP session，wrapper 呼叫 0 次。 |
+| 實際 Claude Code 2.1.322 先啟，4 秒後 daemon 才恢復監聽 | 私有 PTY 使用 `--bare` 冷啟。恢復監聽後第 24 ms 已看到 TUI 登記，約 3.54 秒觀察到首條 GET。保持同一 PID 與 Claude session 至第 64 秒，重開 0 次。 |
 | 控制首條 GET 的冷啟測試 | 啟動後 2.6 秒才登記為 busy，工具清單已成功，先不開 GET。登記後 59 秒仍為 0，60.420 秒時已對該 PID 請求重開。攔下呼叫後，原程序首次 GET 仍得到 200。另一輪縮短門檻至 3.5 秒，於 daemon 起動後約 3.9 秒開 GET，重開 0 次。 |
 
-先發現登記才重設完整寬限。一般短重啟，只要主線 GET 在期限內恢復，就沒有誤重開。程式沒有檢查 busy 或啟動工作是否仍在進行，首條 GET 超過寬限的慢啟主線也會進入停止程序。這條 wrapper 路徑先對原 PID 送 TERM，三秒後仍在且符合程序檢查才送 KILL。每次啟動最多嘗試一次，更換 session 或 PID 會取消舊計時。[監看條件](../plugins/telegram-http/server.ts#L5824)・[實際停止順序](../plugins/telegram-http/channel-bot-control.ts#L1461)
+若主線於 daemon 啟動後才登記，監看第一次讀到登記時會另給完整寬限。一般短重啟，只要主線 GET 在期限內恢復，就沒有誤重開。程式沒有檢查 busy 或啟動工作是否仍在進行，首條 GET 超過寬限的慢啟主線也會進入停止程序。這條 wrapper 路徑先對原 PID 送 TERM，三秒後仍在且符合程序檢查才送 KILL。每次啟動最多嘗試一次，更換 session 或 PID 會取消舊計時。[監看條件](../plugins/telegram-http/server.ts#L5824)・[實際停止順序](../plugins/telegram-http/channel-bot-control.ts#L1461)
 
 另有兩個會漏掉失聯主線的窗口。其他程序的 GET 先開時，peer PID 要等預設 2.5 秒的客戶端就緒時間才登記，這段時間任何未知 PID 都被當成本主線。用替身回傳另一個 PID，確認 daemon 稍後辨認出它，再關掉該 GET。主線從未連上，3.5 秒門檻後觀察到 0 條串流、0 次重開。第二個窗口在登記截止前最後一個巡檢間隔，使用 3 秒門檻、第 2.4 秒登記，6.8 秒時仍為 0 次。程式會先判定截止，再讀登記。沒有設定 tmux 名稱或 wrapper 標籤、inbox-only 及 roamer 都不啟用此監看。[未知 PID 的處理](../plugins/telegram-http/server.ts#L5813)・[登記 peer 的時點](../plugins/telegram-http/server.ts#L5724)
 
@@ -136,4 +137,33 @@
 
 因此即使全員繼續 pull，升級也有行為改變。相對 `cbd55da`，主線由 stdio 改回 HTTP。相對 `6c1ee38`，HTTP manifest 與 helper 相同，但主線啟動監看增加了實際重開的可能。Call 與排程結果會另外落盤、個別重試並帶同一個冪等鍵，直接 Call 的結果遭 403 會保留待送。非結果的 Call 進度仍走原 FIFO，403 照原規則跳過。分身開始時多記 prompt 雜湊及時間，只有持有對應 Item 的復原與交回主線才走此次的 claim 處理。七個提交沒有更改舊拉取的收件選取或 ACK 程式。[Call 分流](../plugins/telegram-http/onsen-client.ts#L1298)・[啟動分身](../plugins/telegram-http/lanes.ts#L5436)・[舊拉取](../plugins/telegram-http/onsen-inbox.ts)
 
+升級時仍有舊版 `abandoned` 待送紀錄的排程，有明確 Call ID 會接續核對拒收檔，持有的 Item 以原 claim 結案。保有收據但沒有 Call ID 的會重新查 run。若舊版本已把結果從待送清空，這次升級不會從拒收檔自動補送。[舊 ledger 移轉](../plugins/telegram-http/onsen-client.ts#L680)・[原 claim 的升級測試](../plugins/telegram-http/onsen-take.test.ts#L2134)
+
 **永久丟失的判斷仍有兩個缺口。** 無 call ID 的排程先查 run。把 GET 的回應分別設為 202、204、206，FIFO 與綁 claim 兩路共六組全都只 GET 1 次、結果 PUT 0 次、待送 0、`calls_put` 卻加 1。三個綁 claim 案例還向 Core 替身報了原 Item 完成。另讓結果 PUT 回 303，預設 fetch 跟到另一資源，其 GET 回 404，直接 Call 和兩種排程共三組全寫了拒收檔。修好端點並重開後仍沒有重送。這些是 loopback 故障輸入，測試台正常查無 run 則回 200 空頁。接受結果須能證明對目標 Call 的結果寫入成功，永久拒收也須能證明 404 來自該次 PUT。[HTTP 回應來源](../plugins/telegram-http/onsen-client.ts#L1085)・[查詢與結果的分界](../plugins/telegram-http/onsen-client.ts#L1151)
+
+### 跑過的
+
+| 本環境執行的測試 | 結果 |
+|---|---|
+| Bun 1.4.2，`onsen-take.test.ts` | 141/141 通過，910 次斷言 |
+| `onsen-take-daemon.test.ts` | 112/112 通過，1,126 次斷言 |
+| `onsen-calls.test.ts`、`onsen-spool-skip.test.ts` | 35/35 通過，173 次斷言 |
+| `onsen-inbox.test.ts`（舊拉取） | 21/21 通過，100 次斷言。以上五檔合計 **309/309，2,309 次斷言** |
+| 本機結果重送、落盤與版本對照 | 44 個案例，另有 3 個 HTTP 轉向案例。直接 Call、FIFO 排程、綁 claim 排程各測 8 種 HTTP 拒收及斷線，27/27 組在第 3 次以相同鍵、相同內容成功，後方獨立事件各送 1 次。三種結果都測過拒收檔故障及重開。6 個 GET 假成功、3 個轉向後假 404 都重現。 |
+| 真 daemon 與本機 Core 替身 | 5 個主線重啟案例、1 個分身 Stop 中途接警報案例、1 個交回主線案例。交回的兩列實收 1、2 次，第二列第一次實際等滿 20 秒才 `not_taken`，重領時 note 保留。 |
+| 啟動監看、HTTP 通知 | 10 個受控案例，涵蓋 SIGTERM、SIGKILL、冷啟、其他 peer、工作階段更換與雙串流。另以 Linux Claude Code 2.1.322 私有 PTY 執行 6 次，含 2 次重跑核對新舊 MCP session，數字見上方計時表。 |
+| 出版檢查 `tools/pre-push` | 本地執行兩版都回 exit 1。379 條中，`cbd55da` 過 376 條，`5dac7ad` 過 **377 條**。`headersHelper` 已通過，仍失敗的是原清單第 57 行的 `connectorClearHooks` 呼叫字串和第 304 行的 `runControlCallback` 函式簽章。[第 57 行](../tools/canaries.txt#L57)・[第 304 行](../tools/canaries.txt#L304) |
+| 共用測試台唯讀 | GET 2 次，HTTP 200 兩次。`/api/onsen/v1/meta` 回 Fleet Core `0.42.3`、`b6483e8`。以專用測試 run 查 Call 清單，回空陣列。 |
+
+額外案例合計執行 **70 次，354 次斷言符合實測結果**，包含確認缺陷與兩次實機重跑。另有兩次先行實驗預期「SDK 遇 4 秒停機後立即自行接回」，兩次都失敗。記錄 GET 時間並等滿 60 秒後，確認兩次重試都在停機期間用完。原生 TUI 第一次啟動停在新安裝的外部服務檢查，沒有建立 MCP 連線。以隔離的已完成初始設定及僅通 loopback 的客戶端重跑後才取得上表數字。
+
+### 跑不了的
+
+- **部署指定的 Claude Code 2.1.332、macOS 程序辨識及正式 wrapper 重生。** 本機可用的最近版本是 Linux 2.1.322。私有 PTY 可量到登記及 GET，wrapper 用替身計次，未量到 macOS 實際從 TERM 或 KILL 到新 TUI 可收通知的時間。作者在 SETUP 對 2.1.332 的紀錄是另一個環境的結果。[作者的測量](../plugins/telegram-http/SETUP.md#L613)
+- **共用測試台的 take、report、結果 PUT 及真租約到期。** 測試台限唯讀，狀態轉移、結果重送與 46 秒後能否再領均以本機 Core 替身驗證。交錯逐字稿是合成輸入，無法據以估計正式環境的發生率。
+
+### 要負責人定的問題
+
+1. **新啟或忙碌的主線，什麼時候允許自動終止？** 如果首條 GET 尚未建立，但 TUI 已登記且有工作在進行，60 秒是否足以授權 TERM？是否要讓客戶端標出啟動或忙碌狀態，延後重開？其他程序的 GET 取消主線監看的情形已可重現，修正時應核實串流的歸屬。
+2. **真結果 PUT 404 後，排程讀者要看到哪個終態？** 候選版歸檔拒收後，會用原 claim 報 `completed` 並防止重領。Fleet Core `b6483e8` 的 `docs/CONTRACT.md` §4b 已定 87（第 615 行）仍承諾排程看到 `completed` 時讀得到已收下的結果。須由連接器、Core 與排程負責人訂明 404 例外的終態和讀取方式。查詢回 2xx 或轉向後 GET 回 404 的兩組資料遺失可直接修。
+3. **兩條既有的出版檢查如何驗收？** 兩條都在此次提交前已紅。請負責人確認清單所保護的清除 hook 行為和回呼介面，決定由哪個可執行檢查取代失準字串，或恢復檢查所要求的行為。
