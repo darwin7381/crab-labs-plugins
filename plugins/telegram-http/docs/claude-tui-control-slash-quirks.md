@@ -27,23 +27,25 @@ prompt it's unnecessary, and mid-turn `Escape` **interrupts** claude's running r
 
 ## 3. Switching a registered agent
 
-Telegram `/model X` atomically updates `model` in the workspace's `.cc-agent.json`. The supervisor reads that value on startup. The connector waits for the current turn to end and checks the input box again after clearing the draft. It accepts the Yes row for the requested model in both the older `Switch model?` dialog and the cached-conversation dialog in 2.1.332. A fresh conversation may apply the switch immediately.
+The workspace's `.cc-agent.json` stores the tier Joey assigned in `model`. Only a human edits that field. Telegram `/model X` atomically sets `model_override`. Choosing the assigned tier removes the override field. The `回到登記（Y）` button and the exact message `回到登記` both look up the tier when the request arrives, including changes made after the menu opened. With no assigned tier, clearing the override restores the CLI default.
+
+The supervisor's launch selection is `jq -r '.model_override // .model // empty' "$manifest"`. An empty result leaves the model flag unset. The connector uses the same precedence when the main diverges and when retrying a pending switch after a restart. The connector waits for the current turn to end and checks the input box again after clearing the draft. It accepts the Yes row for the requested model in both the older `Switch model?` dialog and the cached-conversation dialog in 2.1.332. A fresh conversation may apply the switch immediately.
 
 The main session's JSONL transcript confirms the active model. An executed local `/model` followed by its own matching `Set model to …` output is enough to confirm while messages are held at a usage limit. A later main-thread `api-request.params.model` or `assistant.message.model` also identifies the current model. The latest main call supersedes an earlier command result. Each Telegram submission records its position in the transcript so old commands, including ones in the same millisecond, cannot acknowledge a new request.
 
-A confirmed manual `/model` changes the registration. A main model change without a matching local command triggers a correction back to the registration. After two unconfirmed submissions the connector uses the supervised `/restart` path and waits for evidence from the restarted main. A pending switch survives a daemon restart.
+A confirmed manual `/model` in tmux sets or clears the same override. An uncommanded change in the main transcript triggers a correction to the override if present, otherwise to the assigned tier. After two unconfirmed submissions the connector uses the supervised `/restart` path and waits for evidence from the restarted main. A pending switch survives a daemon restart.
 
 ## 4. Usage limit menus and the usage-wall reader
 
 The lanes owner checks the pane every second. The connector's model executor performs this check on agents with lanes disabled. Both select only **Stop and wait for limit to reset**. The driver rereads the live cursor and option label before pressing Enter.
 
-When the main transcript confirms a switch, the connector atomically replaces `~/.claude/usage-wall/<tmux key>.model.json` once. It uses the same `wallKey(tmux)` and `USAGE_WALL_DIR` override as the wall state file. The `model` field holds the API model ID, including an explicitly pinned snapshot. The `source` is `tg-model` for Telegram, `tmux-model` for a confirmed manual command, or `revert-to-registration` for a correction.
+When the main transcript confirms a switch, the connector atomically replaces `~/.claude/usage-wall/<tmux key>.model.json` once. It uses the same `wallKey(tmux)` and `USAGE_WALL_DIR` override as the wall state file. The `model` field holds the API model ID, including an explicitly pinned snapshot. The `source` is `tg-model` for Telegram, `tmux-model` for a confirmed manual command, or `revert-to-registration` for a correction to the effective model, including an active override.
 
 ```json
 {"model":"claude-opus-5-5","at":"2026-11-28T09:00:00.000Z","source":"tg-model"}
 ```
 
-`at` is the timestamp of the confirming transcript record in ISO 8601 UTC. It stays fixed across idle polls, repeated requests for the active model, and delivery retries. A later correction back to the same model gets its own confirmation time. The keeper uses the fact only when `at` is strictly later than the most recent wall. The keeper reads this file for switch notifications. If a later main request contradicts the published model, the connector withdraws the obsolete fact while it reconciles the registration.
+`at` is the timestamp of the confirming transcript record in ISO 8601 UTC. It stays fixed across idle polls, repeated requests for the active model, and delivery retries. A later correction back to the same model gets its own confirmation time. The keeper uses the fact only when `at` is strictly later than the most recent wall. The keeper reads this file for switch notifications. If a later main request contradicts the published model, the connector withdraws the obsolete fact while it restores the effective model.
 
 ## 5. `/input` must stay verbatim
 
@@ -56,7 +58,7 @@ Claude 2.1.206 puts input typed during an active turn into the queued-messages b
 (`Press up to edit queued messages`). The command executes only when the turn ends — and
 if it then opens the confirm picker, any short fire-and-forget confirm window is long dead
 ⇒ picker stuck forever. This was the root cause of "換 model 幾乎都失敗" (production agents
-are almost always mid-turn). The connector waits for a stable input box and continues watching the registered model across turns and restarts.
+are almost always mid-turn). The connector waits for a stable input box and continues watching the effective model across turns and restarts.
 
 ## 7. (2.1.206) Busy markers changed — keep `isClaudeBusy()` in sync
 
