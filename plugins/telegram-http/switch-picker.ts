@@ -15,14 +15,27 @@ export function sameModel(id: string, observed: string): boolean {
   return !!norm(id) && norm(id) === norm(observed)
 }
 
+/** A dated selection needs that exact date on the dialog. Family aliases may use the CLI's versioned display name. */
+export function pickerNamesModel(value: string, label: string | null): boolean {
+  if (!label) return false
+  const id = labelModel(label), requested = value.toLowerCase().replace(/\[\d+[mk]\]$/, '')
+  if (!id) return false
+  if (requested === 'default') return /\s\(default\)$/i.test(label)
+  if (/^(opus|fable|sonnet|haiku)$/.test(requested)) return id === requested || id.startsWith(`claude-${requested}-`)
+  return /-\d{8}$/.test(requested) || /-\d{8}$/.test(id) ? requested === id : sameModel(requested, id)
+}
+
 export function switchPicker(question: string, options: Option[]): SwitchPicker | null {
   const [yes, no] = options
   if (options.length !== 2 || yes.n !== 1 || no.n !== 2 || !/^Yes\b/i.test(yes.text) || !/^No,\s*go back\s*$/i.test(no.text)) return null
-  if (/^\s*Change effort level\?/im.test(question) || /\beffort\b/i.test(yes.text)) return { command: '/effort', target: null, yesSelected: yes.cursor }
-  const target = /^Yes,\s*switch to\s+(.+)$/i.exec(yes.text)?.[1]
-  if (!target && !/^\s*Switch model\?/im.test(question)) return null
-  const legacyTarget = /Switching to\s+(.+?)(?=\s+means|\n|$)/i.exec(question)?.[1]
-  return { command: '/model', target: target ?? legacyTarget ?? null, yesSelected: yes.cursor }
+  if (/^\s*Change effort level\?\s*$/im.test(question)) return { command: '/effort', target: null, yesSelected: yes.cursor }
+  const body = question.trim().replace(/\s+/g, ' ')
+  const cached = /(?:^| )This conversation is cached for the current model\. Switching to ([^?]+?) means the full history gets re-read(?: on your next message)?\.?$/i.exec(body)
+  if (!cached && !/(?:^| )Switch model\?(?: Your next response will be slower and use more tokens\.?)?$/i.test(body)) return null
+  const row = /^Yes,\s*switch to\s+(.+)$/i.exec(yes.text)?.[1] ?? null
+  const described = cached?.[1]?.replace(/\s+/g, ' ').trim()
+  const target = row && (!described || labelModel(row) === labelModel(described)) ? row : null
+  return { command: '/model', target, yesSelected: yes.cursor }
 }
 
 export const limitOptions = (options: string[]): boolean => options.some(o =>

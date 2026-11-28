@@ -264,7 +264,8 @@ export function screenFacts(visible: string, visibleAnsi: string | null, st: Pic
   if (!ne.length) return none
   const tail30 = ne.slice(-30).map(i => rows[i]!).join('\n')
   const refusal = REFUSAL_1.every(r => r.test(tail30)) || REFUSAL_2.every(r => r.test(tail30))
-  const confirm = switchPicker(tail30, menuOptions(tail30.split('\n')).options)
+  const tailRows = tail30.split('\n'), candidate = menuOptions(tailRows)
+  const confirm = switchPicker(tailRows.slice(0, candidate.first).join('\n'), candidate.options)
   // the footer: the lowest of the last FOOTER_ROWS non-blank rows that reads as one, at a menu's indent (its wrapped first part, the row above, joins it)
   let footer = -1
   for (const i of ne.slice(-FOOTER_ROWS).reverse()) { if (indentOf(rows[i]!) <= 8 && MENU_FOOTER.test(rows[i]!)) { footer = i; break } }

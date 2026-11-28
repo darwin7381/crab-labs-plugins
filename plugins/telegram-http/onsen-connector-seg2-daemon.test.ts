@@ -138,10 +138,26 @@ test('return button resolves the tier at tap time; a standalone 回到登記 use
   writeFileSync(manifest, JSON.stringify({...before, model:newTier}))
   expect(await control(k, onsen.press(menu.id, back.id))).toBe(202)
   expect(await until(() => acall(menu.id, 'applied').length === 1, 10000)).toBe(true)
-  expect(read()).toEqual({tmux_session:pane, model:newTier, keep:27})
+  expect(read()).toEqual({tmux_session:pane, model:newTier, keep:27, model_decided_at:expect.any(String)})
   writeFileSync(manifest, JSON.stringify(before))
   expect((await hand(k, cmd(2072, '回到登記', {kind:'text'}), 72)).json.handled_here).toBe(true)
-  expect(read()).toEqual({tmux_session:pane, model:before.model, keep:27})
+  expect(read()).toEqual({tmux_session:pane, model:before.model, keep:27, model_decided_at:expect.any(String)})
+}, 20000)
+
+test('a delayed model button press cannot restore an override after a newer return command', async () => {
+  const manifest = join(k.ws, '.cc-agent.json')
+  const prior = new Set(onsen.actions.keys())
+  expect((await hand(k, cmd(2081, '/model'), 81)).json.handled_here).toBe(true)
+  const menu = made('k', a => !prior.has(a.id) && a.menu_kind === 'model_picker')[0]!
+  const button = menu.options.find((o: any) => o.label.includes('Opus'))
+  const oldPress = onsen.press(menu.id, button.id)
+  await sleep(20)
+  expect((await hand(k, cmd(2082, '回到登記'), 82)).json.handled_here).toBe(true)
+  const reset = JSON.parse(readFileSync(manifest, 'utf8'))
+  expect(reset).not.toHaveProperty('model_override')
+  expect(await control(k, oldPress)).toBe(202)
+  expect(await until(() => acall(menu.id, 'applied').length > 0, 5000)).toBe(true)
+  expect(JSON.parse(readFileSync(manifest, 'utf8'))).toEqual(reset)
 }, 20000)
 
 test('3b. bare /model with no Action (Onsen refused it): the answer is one Onsen message in the command\'s turn, with the line that the choice could not be offered and the handler\'s own `/model <id>`', async () => {

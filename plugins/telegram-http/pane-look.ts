@@ -78,6 +78,26 @@ export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?:
 export type ModelMain = { sessionId: string; pid: number; transcript: string; paneId?: string }
 const execTmux = promisify(execFile)
 
+export function requirePaneId(id: string | undefined): string {
+  if (!id || !/^%\d+$/.test(id)) throw new Error('讀不到 tmux pane id')
+  return id
+}
+
+export async function resolvePaneId(target: string): Promise<string> {
+  if (/^%\d+$/.test(target)) return target
+  const { stdout } = await execTmux('tmux', ['-u', 'display-message', '-p', '-t', `=${target}:`, '#{pane_id}'], { timeout: 3000 })
+  return requirePaneId(stdout.trim())
+}
+
+/** tmux updates client_activity on attached client input, including keys in another split of this session. */
+export async function recentTerminalInput(session: string): Promise<boolean> {
+  const { stdout } = await execTmux('tmux', ['-u', 'list-clients', '-t', `=${session}`, '-F', '#{client_activity}',
+    ';', 'display-message', '-p', '-t', `=${session}:`, '#{?session_last_attached,#{session_activity},0}'], { timeout: 3000 })
+  // tmux truncates these timestamps to seconds. Wait through the last possible second of input.
+  const now = Date.now()
+  return stdout.trim().split(/\s+/).some(t => Number(t) > 0 && now < (Number(t) + 121) * 1000)
+}
+
 /** Bind the registered Claude PID to the pane process (possibly its parent shell).
  * Pane numbers are local to a tmux server. Recheck the session and PID on each capture. */
 export class MainPaneBinding {
@@ -92,7 +112,7 @@ export class MainPaneBinding {
       let listing: string
       try {
         const args = this.socket ? ['-S', this.socket] : []
-        const result = await execTmux('tmux', [...args, 'list-panes', '-s', '-t', `=${this.tmux}:`, '-F', '#{session_name}\t#{pane_id}\t#{pane_pid}'], {timeout:3000})
+        const result = await execTmux('tmux', [...args, '-u', 'list-panes', '-s', '-t', `=${this.tmux}:`, '-F', '#{session_name}\t#{pane_id}\t#{pane_pid}'], {timeout:3000})
         listing = result.stdout
       } catch { return null }
       const panes = new Map<number, string>()

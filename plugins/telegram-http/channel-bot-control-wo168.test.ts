@@ -48,7 +48,7 @@ test('the own pane: the idle check reads the record (two looks); a roamer pane d
 test('server.ts wires the record for the own pane only, from a look taken now', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
   expect(src).toContain('usePaneRecord(async tmux => {')
-  expect(src).toContain('if (!ownPaneReader || tmux !== ownPaneTmux || !ownRecordOf) return null')
+  expect(src).toContain('if (tmux !== ownPaneTmux && tmux !== l?.paneId) return null')
   expect(src).toContain('const l = await ownPaneReader.fresh(250)')
 })
 
@@ -65,6 +65,8 @@ test('2.1.332 cached conversation: confirm only the model on the Yes row', () =>
   expect(C.recordYesNo(r, '/model', 'claude-opus-5-5')).toBe(true)
   expect(C.recordYesNo(r, '/model', 'claude-opus-5')).toBe(false)
   expect(C.recordYesNo(r, '/effort')).toBe(false)
+  const wrapped = pane.replace('means the full history gets re-read.', 'means the full history gets\n  re-read.')
+  expect(C.recordYesNo(recordOf(wrapped), '/model', 'claude-opus-5-5')).toBe(true)
   const effort = recordOf(pane.replace(/^.*cached.*$/m, '  Change effort level?').replace('Yes, switch to Opus 5.5', 'Yes, switch to high'))
   expect(C.recordYesNo(effort, '/effort')).toBe(true)
   expect(C.recordYesNo(effort, '/model')).toBe(false)

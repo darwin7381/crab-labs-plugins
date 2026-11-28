@@ -6,8 +6,7 @@ import { ModelRecords } from './model-records.ts'
 import { validModel } from './switch-picker.ts'
 
 export type TranscriptMark = { path: string; ino: number; size: number }
-type Submission = { path: string | null; target: string; at: number; until: number; fence?: TranscriptMark; seen?: { ino: number; pos: number } }
-const COMMAND_OUTPUT_MS = 30_000
+type Submission = { path: string | null; target: string; at: number; fence?: TranscriptMark; seen?: { ino: number; pos: number } }
 export function markTranscript(path: string | null): TranscriptMark | undefined {
   if (path) try { const s = statSync(path); return { path, ino: s.ino, size: s.size } } catch {}
 }
@@ -22,16 +21,10 @@ export class ModelTranscript {
   catchingUp = false
   get submissions(): readonly Submission[] { return this.issued }
   restoreSubmissions(rows: unknown): void {
-    if (Array.isArray(rows)) this.issued = rows.filter(s => typeof s?.path === 'string' && validModel(s.target) && Number.isFinite(s.at) && Number.isFinite(s.until))
+    if (Array.isArray(rows)) this.issued = rows.filter(s => typeof s?.path === 'string' && validModel(s.target) && Number.isFinite(s.at))
   }
   sent(path: string | null, target: string, at: number, fence?: TranscriptMark): void {
-    this.issued = this.issued.filter(x => at <= x.until)
-    this.issued.push({ path, target, at, until: at + COMMAND_OUTPUT_MS, fence })
-  }
-  /** A delayed picker may only transcribe the submitted command when it is answered or superseded. */
-  awaitOutput(target: string, typed: number, now: number): void {
-    const sent = this.issued.find(x => x.target === target && x.at === typed)
-    if (sent && !sent.seen) sent.until = now + COMMAND_OUTPUT_MS
+    this.issued.push({ path, target, at, fence })
   }
   after(mark: TranscriptMark | undefined, pos: number): boolean {
     return !mark || mark.path !== this.file || mark.ino !== this.inode || pos > mark.size
@@ -62,7 +55,8 @@ export class ModelTranscript {
               const row = JSON.parse(bytes.toString('utf8', start, end))
               const pos = this.offset - bytes.length + end + 1
               if (!row.sessionId || row.sessionId === sid) this.records.record(row, pos, (value, at) => {
-                const sent = this.issued.find(x => x.path === path && x.target === value && at >= x.at && at <= x.until &&
+                const sent = this.issued.find(x => x.path === path && x.target === value && at >= x.at &&
+                  (!x.fence || x.fence.ino === this.inode) &&
                   this.after(x.fence, pos) && (!x.seen || (x.seen.ino === this.inode && x.seen.pos === pos)))
                 if (!sent) return false
                 sent.seen = { ino: this.inode, pos }

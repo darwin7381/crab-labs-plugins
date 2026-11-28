@@ -59,3 +59,13 @@ test('a later unrelated switch cannot retroactively prove a cancelled command', 
   expect(l.read()?.current?.model).toBe(opus)
   expect(l.read()?.command).toBeNull()
 })
+
+test('a family-only CLI output cannot manufacture the date of a requested snapshot', () => {
+  const l = log(), pinned = opus+'-20261101'
+  l.user('<command-name>/model</command-name><command-args>'+pinned+'</command-args>')
+  l.user('<local-command-stdout>Set model to `Opus 5.5`</local-command-stdout>')
+  expect(l.read()?.command?.proof).toBeNull()
+  expect(l.read()?.current).toBeNull()
+  l.add({type:'assistant',message:{model:pinned}}, 1200)
+  expect(l.read()?.command?.proof).toMatchObject({model:pinned,kind:'run'})
+})

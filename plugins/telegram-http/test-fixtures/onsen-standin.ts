@@ -317,7 +317,7 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
     mapThread: (thread, client_thread) => { const t = threads.find(x => x.thread === thread); if (t) t.client_thread = client_thread },
     press: (id, option, by = 'joey') => {
       const a = actions.get(id)!
-      Object.assign(a, { state: 'resolved', selected_option_id: option, resolved_by: by, version: a.version + 1 })
+      Object.assign(a, { state: 'resolved', selected_option_id: option, resolved_by: by, resolved_at: new Date().toISOString(), version: a.version + 1 })
       return { action_id: id, option_id: option, version: a.version }
     },
     conv: chat => String(convOf(chat)),

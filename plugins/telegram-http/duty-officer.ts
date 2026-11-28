@@ -38,7 +38,8 @@ import {
 } from 'node:fs'
 import { homedir, hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { PaneLook } from './pane-look.ts'
+import { requirePaneId, type PaneLook } from './pane-look.ts'
+import { switchPicker } from './switch-picker.ts'
 
 // ---------------------------------------------------------------- constants (Chiron's interim values)
 export const MODEL = 'claude-opus-5-5'
@@ -363,7 +364,7 @@ export function transcriptMtime(projectsDir: string | null | undefined): number 
 }
 
 // ---------------------------------------------------------------- tmux
-export interface PaneInfo { cmd: string; inMode: boolean; path: string }
+export interface PaneInfo { cmd: string; inMode: boolean; path: string; paneId?: string }
 export interface Tmux {
   /** WO-168: roamer panes only when the officer has its own pane's reader (OfficerDeps.ownPane): the own pane is read through the record's one capture */
   capture(target: string, scrollback?: number): Promise<string | null>
@@ -397,19 +398,19 @@ export const realTmux: Tmux = {
     return r.code === 0 ? r.out : null
   },
   async info(t) {
-    const r = await run(['tmux', '-u', 'display-message', '-p', '-t', t, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}'])
+    const r = await run(['tmux', '-u', 'display-message', '-p', '-t', t, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}\t#{pane_id}'])
     const p = r.out.replace(/\n$/, '').split('\t')
-    if (r.code !== 0 || p.length !== 3) return null
-    return { cmd: p[0], inMode: p[1] === '1', path: p[2] }
+    if (r.code !== 0 || p.length !== 4 || !/^%\d+$/.test(p[3])) return null
+    return { cmd: p[0], inMode: p[1] === '1', path: p[2], paneId: p[3] }
   },
   async clientActivity(t) {
     const r = await run(['tmux', '-u', 'list-clients', '-t', t, '-F', '#{client_activity}'])
     const ts = r.out.split('\n').map(x => parseInt(x, 10)).filter(n => n > 0)
     return r.code === 0 && ts.length ? Math.max(...ts) * 1000 : null
   },
-  async sendKey(t, key) { await run(['tmux', '-u', 'send-keys', '-t', t, key]) },
-  async sendText(t, text) { await run(['tmux', '-u', 'send-keys', '-t', t, '-l', text]) },
-  async cancelMode(t) { await run(['tmux', '-u', 'send-keys', '-t', t, '-X', 'cancel']) },
+  async sendKey(t, key) { await run(['tmux', '-u', 'send-keys', '-t', requirePaneId(t), key]) },
+  async sendText(t, text) { await run(['tmux', '-u', 'send-keys', '-t', requirePaneId(t), '-l', text]) },
+  async cancelMode(t) { await run(['tmux', '-u', 'send-keys', '-t', requirePaneId(t), '-X', 'cancel']) },
 }
 
 // ---------------------------------------------------------------- evidence bundle (port of collect.py build)
@@ -716,7 +717,7 @@ export interface OfficerDeps {
   recipients(): string[]
   /** lanes-golive (C8): another program owns this screen (with lanes on: the main's usage-limit menu is the lanes main-wall probe's): its name, or null.
    *  An owned screen is never judged, pressed or sent; absent = nobody else owns anything (the fleet's behaviour). */
-  owner?(t: Target, lines: string[]): string | null
+  owner?(t: Target, lines: string[], paneId?: string): string | null
   log(level: 'info' | 'warn' | 'error', msg: string): void
   /** WO-165 A: every look at a pane (its foreground command and visible text), for the screen-status reader of that pane */
   onLook?(tmux: string, cmd: string, pane: string): void
@@ -1022,8 +1023,10 @@ export class DutyOfficer {
   async look(tmux: string, maxAgeMs = 0): Promise<Look> {
     const own = this.d.ownPane && tmux === this.d.ownPane.tmux ? this.d.ownPane : null
     if (own) return this.lookOwn(own, maxAgeMs)
-    const [info, pane] = await Promise.all([this.d.tmux.info(tmux), this.d.tmux.capture(tmux)])
-    if (!info || pane == null) return null
+    const info = await this.d.tmux.info(tmux)
+    if (!info) return null
+    const pane = await this.d.tmux.capture(info.paneId ?? tmux)
+    if (pane == null) return null
     try { this.d.onLook?.(tmux, info.cmd, pane) } catch {}
     const lines = tailLines(pane)
     const extra = new Set([...this.extra, ...this.config().claude_cmds])
@@ -1036,7 +1039,7 @@ export class DutyOfficer {
     let l: PaneLook | null = null
     try { l = await own.look(maxAgeMs) } catch { l = null }
     if (!l) return null
-    const info: PaneInfo = { cmd: l.cmd, inMode: l.inMode, path: l.path }
+    const info: PaneInfo = { cmd: l.cmd, inMode: l.inMode, path: l.path, paneId: l.paneId }
     const lines = tailLines(l.visible)
     const extra = new Set([...this.extra, ...this.config().claude_cmds])
     let rec: ReturnType<OwnPane['recordOf']> = null
@@ -1150,17 +1153,22 @@ export class DutyOfficer {
     // a raw notice held back by the hourly cap: after the hour, look again (the model may be back)
     if (s.rec?.action === 'suppressed' && now - s.rec.t >= this.L.renotifyMs) s.rec = null
     // WO-168: the program's rules for the menus the record names on the own pane (Chiron's rulings, as code, not for the model):
-    //   switch_confirm       a /model or /effort confirm still up after the stall: no program is taking it: Esc (No, go back); model and effort unchanged
+    //   switch_confirm       the submitting control owns it. An orphan model dialog belongs to the operator.
     //   refusal_fallback     above (refusalRule)
     //   usage_limit_options  not the officer's (above)
     if (!s.rec && lk.menu && lk.menu.kind === 'switch_confirm') {
-      if (this.d.owner?.(t, lines)) return
+      if (this.d.owner?.(t, lk.pane.split('\n'), lk.info.paneId)) return
       const who = await this.attended(t.tmux)
       if (who != null) {
         if (!s.attendedLogged) { s.attendedLogged = true; this.event('attended', { agent: t.label, tmux: t.tmux, screen_hash: hash, last_key_s_ago: Math.round((now - who) / 1000), tail: lines }) }
         return
       }
-      // the press does not hold the loop (other panes); the pane is busy until it is done
+      if (switchPicker(lk.menu.question, lk.menu.options)?.command !== '/effort') {
+        const summary = `${t.label} 的換模型確認選單在等你選擇。`
+        await this.programAsk(t, lk, summary, summary, optionButtons(lk.menu.options), { noRuling: true })
+        return
+      }
+      // The orphan effort confirmation retains its existing cancellation rule.
       this.busy.add(t.tmux)
       void this.programPress(t, lk, s, ['Esc'], 'switch_confirm', `${t.label}：換模型／思考強度的確認沒有程式在接，值班員按了 Esc（No, go back），維持原樣`)
         .catch(e => this.event('error', { agent: t.label, tmux: t.tmux, where: 'switch_confirm', error: String(e).slice(0, 300) })).finally(() => this.busy.delete(t.tmux))
@@ -1168,7 +1176,7 @@ export class DutyOfficer {
     }
     // the lanes' owner hook and the rate-limit rule below read the screen's text; on the own pane the record names the menu (above)
     if (!s.rec && !lk.menu) {
-      const owner = this.d.owner?.(t, lines) ?? null
+      const owner = this.d.owner?.(t, lines, lk.info.paneId) ?? null
       if (owner) {
         s.rec = { action: 'left_to_owner', t: now }
         this.event('left_to_owner', { agent: t.label, tmux: t.tmux, owner, screen_hash: hash, tail: lines })
@@ -1239,7 +1247,7 @@ export class DutyOfficer {
     let bundle: Record<string, unknown>
     try {
       // WO-168: the own pane's screen is the look's (the record's capture takes the scrollback the bundle reads); a roamer pane is captured here as before
-      const screen = lk.full != null ? lk.full : await this.d.tmux.capture(t.tmux, SCREEN_LINES)
+      const screen = lk.full != null ? lk.full : await this.d.tmux.capture(lk.info.paneId ?? t.tmux, SCREEN_LINES)
       bundle = buildBundle({ target: t, at, screen, panePath: lk.info.path || null, rulings: rules.rulings, home: this.home })
       if (lk.menu) bundle._menu_kind = lk.menu.kind                       // the record's kind, for the menu's Action (askModelCli drops `_` keys)
     } catch (e) {
@@ -1308,25 +1316,26 @@ export class DutyOfficer {
     const before = await this.look(tmux)
     if (!before || before.hash !== hash || (screenHash != null && before.screenHash !== screenHash)) return { ok: false, now: before }
     if (dry) return { ok: true, after: before, leftMode: false, at: this.now() }
+    const id = before.info.paneId ?? tmux
     let leftMode = false
-    if (before.info.inMode) { await this.d.tmux.cancelMode(tmux); leftMode = true } // keys would go to copy mode
+    if (before.info.inMode) { await this.d.tmux.cancelMode(id); leftMode = true } // keys would go to copy mode
     const at = this.now()
     const send = async (): Promise<void> => {
       for (let i = 0; i < keys.length; i++) {
         if (i) await this.sleep(this.L.keyGapMs)
-        await this.d.tmux.sendKey(tmux, KEYMAP[keys[i]])
+        await this.d.tmux.sendKey(id, KEYMAP[keys[i]])
       }
     }
     await send()
     // WO-97 (Chiron 07:46Z; claude-kot 11-26 07:18Z, ask 67ecdc67: a /clear's screen changed 13 s after the Enter, the officer looked once at 2 s and told
     // Joey 「畫面沒變」): the screen is looked at until it changes, up to changeWaitMs. Unchanged, the screen is still the one judged: the same keys once
     // more (the first may only have picked the completion), and the same wait; only then is it unchanged
-    const moved = (x: Look): boolean => !x || x.hash !== hash || x.state === 'IDLE' || x.state === 'WORKING' || (screenHash != null && x.screenHash !== screenHash)
+    const moved = (x: Look): boolean => !x || x.info.paneId !== before.info.paneId || x.hash !== hash || x.state === 'IDLE' || x.state === 'WORKING' || (screenHash != null && x.screenHash !== screenHash)
     let after = await this.waitForChange(tmux, moved)
     let retried = false
     if (after && !moved(after) && this.stillOn(tmux)) {
       retried = true
-      if (after.info.inMode) await this.d.tmux.cancelMode(tmux)
+      if (after.info.inMode) await this.d.tmux.cancelMode(id)
       await send()
       after = await this.waitForChange(tmux, moved)
     }
@@ -1730,8 +1739,9 @@ export class DutyOfficer {
       this.event('refusal_notice_skipped', { agent: t.label, tmux: t.tmux, why: !x ? 'pane unreadable' : x.state !== 'IDLE' ? `screen is ${x.state}` : x.typed ? 'text typed in the input box' : 'no way to type', tail: x?.lines ?? null })
       return
     }
-    await this.d.tmux.sendText(t.tmux, REFUSAL_NOTICE)
-    await this.d.tmux.sendKey(t.tmux, KEYMAP.Enter)
+    const id = x.info.paneId ?? t.tmux
+    await this.d.tmux.sendText(id, REFUSAL_NOTICE)
+    await this.d.tmux.sendKey(id, KEYMAP.Enter)
     this.event('refusal_notice', { agent: t.label, tmux: t.tmux, hits: r.hits.length })
   }
   /** the refusal picker is not on this pane: a new picker starts its 120 s again; after an escalation the count starts anew (modal-guard's RESET) */
