@@ -1936,7 +1936,7 @@ function pickerAsk(pk: PickerSpec, title: string): void {
     const t = setTimeout(() => { void (async () => {
       if (permissionCarried(pk)) { log('info', `startup picker '${pk.key}' on pane ${pk.tmux} is the permission prompt (its request came): its own Action carries it`); return }
       // WO-168: the own pane through the one capture (pane-look)
-      const live = detectStartupPicker(ownPaneReader && pk.tmux === ownPaneTmux ? ((await ownPaneReader.fresh(0))?.visible ?? '') : await capturePane(pk.tmux).catch(() => ''))
+      const live = detectStartupPicker(ownPaneReader && pk.tmux === ownPaneTmux ? ((await ownControlLook(0))?.visible ?? '') : await capturePane(pk.tmux).catch(() => ''))
       if (live?.key !== pk.key) return
       openPickerAsk(pk, title)
     })().catch(e => log('warn', `startup picker '${pk.key}': ${e}`)) }, PICKER_PERM_GRACE_MS)
@@ -3104,8 +3104,15 @@ const modelReader = new PaneReader(ownPaneTmux, async () => {
   return snap
 })
 const ownPaneReader: PaneReader | null = ownPaneTmux ? new PaneReader(ownPaneTmux, async () =>
-  modelIdentity?.() ? (await modelReader.fresh(0)) : snapPaneLook(ownPaneTmux, { scrollback: 60 })) : null
-if (ownPaneReader) useControlPane(async () => (await ownPaneReader.look())?.paneId)
+  (await modelReader.fresh(0)) ?? snapPaneLook(ownPaneTmux, { scrollback: 60 })) : null
+// Status can still observe the session during registration. Only a look bound to the known main can authorize keys.
+async function ownControlLook(maxAge: number): Promise<PaneLook | null> {
+  const look = await ownPaneReader?.fresh(maxAge)
+  const main = modelIdentity?.()
+  if (!look || (main && (look.mainSessionId !== main.sessionId || boundModelMain?.pid !== main.pid))) return null
+  return look
+}
+if (ownPaneReader) useControlPane(async () => (await ownControlLook(0))?.paneId)
 
 async function mainModelLook(maxAge = 0) {
   const main = modelIdentity?.()
@@ -3139,14 +3146,14 @@ const PICKER_OWN_LOOK_MS = 1000
  *  never "no menu"). Another pane: undefined (the caller's own capture) */
 function ownLookFor(tmux: string, claudeOnly = false): ((t: string) => Promise<string>) | undefined {
   if (!ownPaneReader || tmux !== ownPaneTmux) return undefined
-  return id => ownPaneReader.fresh(0).then(l => { if (!l || l.paneId !== id) throw new Error(`pane ${tmux} could not be read`); return claudeOnly && (l.inMode || !isClaudeCmd(l.cmd)) ? '' : l.visible })
+  return id => ownControlLook(0).then(l => { if (!l || l.paneId !== id) throw new Error(`pane ${tmux} could not be read`); return claudeOnly && (l.inMode || !isClaudeCmd(l.cmd)) ? '' : l.visible })
 }
 /** WO-168: how old a look of the own pane the lanes' main-wall probe takes (it looks right before it presses: a fresh one) */
 const MAIN_PICKER_LOOK_MS = 250
 if (isControlEnabled() || isRoamerEnabled()) {
   dutyOfficer = new DutyOfficer({
     // WO-168: its own pane through the record's capture and the record (no capture of its own there); roamer panes as before
-    ...(ownPaneReader ? { ownPane: { tmux: ownPaneTmux, look: (ms: number) => ownPaneReader.fresh(ms), recordOf: (l: PaneLook) => ownRecordOf ? ownRecordOf(l) : null } } : {}),
+    ...(ownPaneReader ? { ownPane: { tmux: ownPaneTmux, look: ownControlLook, recordOf: (l: PaneLook) => ownRecordOf ? ownRecordOf(l) : null } } : {}),
     // WO-168 item 6: the refusal rule's 3rd-picker alert, as modal-guard raises it (BTCC session.flagged)
     alert: a => dutyAlert(a),
     // paneWatchTargets labels this daemon's own pane 'channel-bot' (it predates the fleet); the duty officer names
@@ -3217,7 +3224,7 @@ if (isControlEnabled() || isRoamerEnabled()) {
     // sees the own pane (Actions and the channel's permission prompts closed when they leave the screen) through the one capture
     skip: tmux => !(tmux === ownPaneTmux && releasedLimitKey) && (dutyOfficer?.handles(tmux) ?? false),
     capture: async tmux => {
-      if (ownPaneReader && tmux === ownPaneTmux) return await ownPaneReader.fresh(PICKER_OWN_LOOK_MS) ?? ''
+      if (ownPaneReader && tmux === ownPaneTmux) return await ownControlLook(PICKER_OWN_LOOK_MS) ?? ''
       const paneId = await controlPaneId(tmux).catch(() => null)
       return paneId ? { paneId, visible: await capturePane(paneId) } : ''
     },

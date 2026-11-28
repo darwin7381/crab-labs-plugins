@@ -33,9 +33,9 @@ test('the own pane: observed through the capture handed in, never surfaced; a ro
 test('server.ts: the own pane is skipped while the duty officer handles it, and read through the one capture (the observer, the permission recheck)', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
   expect(src).toContain('skip: tmux => !(tmux === ownPaneTmux && releasedLimitKey) && (dutyOfficer?.handles(tmux) ?? false),')
-  expect(src).toContain("if (ownPaneReader && tmux === ownPaneTmux) return await ownPaneReader.fresh(PICKER_OWN_LOOK_MS) ?? ''")
+  expect(src).toContain("if (ownPaneReader && tmux === ownPaneTmux) return await ownControlLook(PICKER_OWN_LOOK_MS) ?? ''")
   expect(src).toContain('visible: await capturePane(paneId)')
-  expect(src).toContain("ownPaneReader && pk.tmux === ownPaneTmux ? ((await ownPaneReader.fresh(0))?.visible ?? '') : await capturePane(pk.tmux)")
+  expect(src).toContain("ownPaneReader && pk.tmux === ownPaneTmux ? ((await ownControlLook(0))?.visible ?? '') : await capturePane(pk.tmux)")
 })
 
 // Codex stop review (11-27): a capture that fails is never a picker that went away. Before the keys: it throws, nothing is sent; after the keys: a failed
@@ -48,7 +48,7 @@ test('driveStartupPicker: an unreadable pane before the keys throws (nothing sen
 })
 test('server.ts: the own pane\'s press and the lanes probe read through a look that throws when it failed, never an empty screen', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
-  expect(src).toContain("return id => ownPaneReader.fresh(0).then(l => { if (!l || l.paneId !== id) throw new Error(`pane ${tmux} could not be read`); return claudeOnly && (l.inMode || !isClaudeCmd(l.cmd)) ? '' : l.visible })")
+  expect(src).toContain("return id => ownControlLook(0).then(l => { if (!l || l.paneId !== id) throw new Error(`pane ${tmux} could not be read`); return claudeOnly && (l.inMode || !isClaudeCmd(l.cmd)) ? '' : l.visible })")
   expect(src).toContain("const look = await mainModelLook(MAIN_PICKER_LOOK_MS)")
   expect(src).toContain("acts.cancel(h, '這一刻讀不到畫面，沒有按；選單還在的話會再問一次')")
   void detectStartupPicker
