@@ -10,7 +10,9 @@
 //   listeners             every look is handed to the status record (screen-status.ts ScreenStatus.sample), whoever asked for it
 //
 // Roamer panes are not read here (Chiron 05:24:56Z: the record is not extended to them; their readers stay as they are).
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
+import { procFactsFor } from './lanes-proc.ts'
 
 export type PaneLook = {
   /** when the capture was started (ms) */
@@ -19,6 +21,7 @@ export type PaneLook = {
   seq: number
   /** pane_current_command, pane_in_mode, pane_current_path */
   cmd: string; inMode: boolean; path: string
+  paneId?: string; panePid?: number; sessionName?: string
   /** the visible rows, escapes stripped: `capture-pane -p` */
   visible: string
   /** the visible rows as captured, with escapes */
@@ -47,7 +50,7 @@ export function splitVisible(out: string, height: number): { scrollback: string;
 export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?: number; socket?: string } = {}): Promise<Snap | null> {
   const scrollback = o.scrollback ?? 60, timeoutMs = o.timeoutMs ?? 3000
   const pre = o.socket ? ['-S', o.socket] : []
-  const argv = [...pre, '-u', 'display-message', '-p', '-t', tmux, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}\t#{pane_height}', ';',
+  const argv = [...pre, '-u', 'display-message', '-p', '-t', tmux, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}\t#{pane_height}\t#{pane_id}\t#{pane_pid}\t#{session_name}', ';',
     'capture-pane', '-p', '-e', ...(scrollback > 0 ? ['-S', `-${scrollback}`] : []), '-t', tmux]
   return new Promise(resolve => {
     let out = '', done = false
@@ -65,10 +68,55 @@ export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?:
       if (head.length < 4) return end(null)
       const h = parseInt(head[3]!, 10)
       const ansi = splitVisible(out.slice(i + 1), h)
-      end({ cmd: head[0]!.trim(), inMode: head[1] === '1', path: head[2] ?? '', visibleAnsi: ansi.visible, visible: stripAnsi(ansi.visible),
+      end({ cmd: head[0]!.trim(), inMode: head[1] === '1', path: head[2] ?? '',
+        ...(head[4] ? { paneId: head[4], panePid: Number(head[5]), sessionName: head[6] } : {}), visibleAnsi: ansi.visible, visible: stripAnsi(ansi.visible),
         text: stripAnsi(ansi.scrollback ? `${ansi.scrollback}\n${ansi.visible}` : ansi.visible) })
     })
   })
+}
+
+export type ModelMain = { sessionId: string; pid: number; transcript: string; paneId?: string; busy?: boolean }
+const execTmux = promisify(execFile)
+
+/** Bind the registered Claude PID to the pane process (possibly its parent shell).
+ * Pane numbers are local to a tmux server. Recheck the session and PID on each capture. */
+export class MainPaneBinding {
+  private pin: { mainPid: number; sid: string; id: string; pid: number } | null = null
+  private readonly processes = procFactsFor()
+  constructor(private tmux: string, private socket?: string) {}
+
+  async look(main: ModelMain): Promise<Snap | null> {
+    let pin = this.pin
+    if (!pin || pin.sid !== main.sessionId || pin.mainPid !== main.pid || (main.paneId && main.paneId !== pin.id)) {
+      pin = this.pin = null
+      let listing: string
+      try {
+        const args = this.socket ? ['-S', this.socket] : []
+        const result = await execTmux('tmux', [...args, '-u', 'list-panes', '-s', '-t', `=${this.tmux}:`, '-F', '#{session_name}\t#{pane_id}\t#{pane_pid}'], {timeout:3000})
+        listing = result.stdout
+      } catch { return null }
+      const panes = new Map<number, string>()
+      for (const line of listing.trimEnd().split('\n')) {
+        const [name, id, pid] = line.split('\t')
+        if (name === this.tmux && /^%\d+$/.test(id) && /^\d+$/.test(pid) && (!main.paneId || main.paneId === id)) panes.set(Number(pid), id)
+      }
+      if (!panes.size) return null
+      let pid: number | null = main.pid
+      for (let depth = 0; pid && pid > 1 && depth < 24; depth++) {
+        const id = panes.get(pid)
+        if (id) { pin = { mainPid: main.pid, sid: main.sessionId, id, pid }; break }
+        pid = this.processes.parentPid(pid)
+      }
+      if (!pin || pin.sid !== main.sessionId || pin.mainPid !== main.pid || !panes.has(pin.pid)) return null
+      this.pin = pin
+    }
+    const snap = await snapPaneLook(pin.id, { socket: this.socket, scrollback: 0 })
+    if (snap?.paneId !== pin.id || snap.panePid !== pin.pid || snap.sessionName !== this.tmux) {
+      this.pin = null
+      return null
+    }
+    return snap
+  }
 }
 
 /** the daemon's own pane, read in one place. look(): a capture now (callers at the same moment share it); fresh(maxAgeMs): the last look when it is at
