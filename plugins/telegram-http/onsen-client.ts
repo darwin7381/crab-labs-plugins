@@ -996,7 +996,15 @@ export class OnsenClient {
     const call = await this.lookupCall(id, ms)
     return call && 'state' in call ? call : null
   }
-  /** A claimed main Item can close on a direct 404 or an explicitly terminal Call. */
+  /** A direct 404 is final. An unavailable or malformed Item response cannot settle a claim. */
+  async lookupItem(id: string): Promise<import('./onsen-items.ts').InboxItem | null | undefined> {
+    const cred = this.cfg.credential()
+    if (!cred) return
+    const r = await this.get('/v1/items/' + encodeURIComponent(id), cred, 'hook', 2000, 'manual').catch(() => null)
+    if (r?.status === 404) return null
+    if (r?.status === 200 && r.json?.data?.id === id && typeof r.json.data.state === 'string') return r.json.data
+  }
+  /** A claimed Item can close on a direct 404 or an explicitly terminal Call. */
   async checkClaimedCall(id: string): Promise<CallCheck> {
     const cred = this.cfg.credential()
     if (!cred) return 'wait'

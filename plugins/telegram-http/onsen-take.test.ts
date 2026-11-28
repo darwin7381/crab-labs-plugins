@@ -1328,6 +1328,22 @@ test('a disconnected main omits only its unbound claims and takes a new lease af
   expect(r.claims.renewable(true)).toContain(pending.id)
 })
 
+test('a withdrawn Call cannot be reopened by its old claim while validating a delivery', async () => {
+  const r = rig(), row = r.f.add('withdrawn-before-delivery', 'call', { call_id: '918' })
+  await r.mode.probe()
+  await r.receiver.receive([itemRef(row)])
+  r.f.advance(46_000)
+  row.state = 'cancelled'
+  row.reason = 'withdrawn'
+  row.claim = null
+  r.f.callLookups.set('918', { status: 200, state: 'cancelled' })
+  expect(await r.claims.checkMainCall(row.id)).toMatchObject({ final: 'cancelled' })
+  await r.sync()
+  expect(row.state).toBe('cancelled')
+  expect(r.claims.held()).toEqual([])
+  expect(r.outcomes(row.id)).toEqual([])
+})
+
 test('claim invariant after every idle, busy and walled main transition', async () => {
   const r = await mainRig()
   const step = async (act: () => unknown) => {

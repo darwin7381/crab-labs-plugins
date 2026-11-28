@@ -28,6 +28,7 @@ type Spool = {
   recordCall(line: ItemResultLine): boolean
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean
   hasItemReports(): boolean
+  lookupItem(id: string): Promise<InboxItem | null | undefined>
   checkClaimedCall(id: string): Promise<CallCheck>
 }
 
@@ -117,10 +118,10 @@ export class Claims implements ClaimStore {
     const row = this.rows[id]
     return !!row && !row.in_session_at && this.unrenewed.has(row)
   }
-  async confirmLease(id: string, inspect: () => Promise<InboxItem | null | undefined>): Promise<boolean> {
+  async confirmLease(id: string): Promise<boolean> {
     const row = this.rows[id]
     if (!row || !this.unrenewed.has(row) || row.in_session_at) return true
-    const item = await inspect()
+    const item = await this.spool.lookupItem(id)
     if (this.rows[id] !== row || row.in_session_at || item === undefined) return false
     if (item?.claim?.id !== row.claim_id) {
       delete this.rows[id]
@@ -288,7 +289,11 @@ export class Claims implements ClaimStore {
     this.clock(id)
     const check = await this.spool.checkClaimedCall(row.call_id).catch(() => 'wait' as const)
     if (this.rows[id] !== row || !this.owns(id)) return 'wait'
-    if (check === 'wait') {
+    // Completion is also accepted from an old claim. Check the Item before sending it:
+    // a caller may already have withdrawn it after our lease expired.
+    const item = typeof check === 'object' ? await this.spool.lookupItem(id) : undefined
+    if (this.rows[id] !== row || !this.owns(id)) return 'wait'
+    if (check === 'wait' || (typeof check === 'object' && item === undefined)) {
       this.mainCallChecks.set(row, { next: this.now() + delay, delay })
       return 'wait'
     }
@@ -298,7 +303,11 @@ export class Claims implements ClaimStore {
       return check
     }
     const note = `Call 已不在（${row.call_id}，${check.final}）`
-    this.report(id, 'completed', { note }, false)
+    if (item?.state === 'claimed' && item.claim?.id === row.claim_id) this.report(id, 'completed', { note }, false)
+    else {
+      delete this.rows[id]
+      this.save(); this.clock(id); this.changed()
+    }
     this.spool.cfg.log?.('info', note + '，Item ' + id + ' 未交進對話')
     return { ...check, note }
   }

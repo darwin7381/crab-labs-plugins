@@ -19,7 +19,7 @@ export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
   blocked(): boolean
   needsConfirmation(id: string): boolean
-  confirmLease(id: string, inspect: () => Promise<InboxItem | null | undefined>): Promise<boolean>
+  confirmLease(id: string): Promise<boolean>
   callsInTurn(session: string, turn?: string): HeldCall[]
   owns(id: string, offerVersion?: number): boolean
   handbackInTurn(session: string): boolean
@@ -74,11 +74,7 @@ export class ItemReceiver {
     if (!this.mode.canReceive || this.claims.blocked()) return result
     const byId = new Map(refs.map(r => [r.onsen_item_id, r]))
     const ids = [...byId.keys()]
-    if (ids.some(id => this.requesting.has(id))) return result
-    for (const id of ids) if (this.claims.needsConfirmation(id) && !await this.claims.confirmLease(id, async () => {
-      const r = await this.mode.req('GET', '/v1/items/' + encodeURIComponent(id), undefined, 3000).catch(() => null)
-      return r?.status === 404 ? null : r?.status === 200 ? r.json?.data : undefined
-    })) byId.delete(id)
+    for (const id of ids) if (this.claims.needsConfirmation(id) && !await this.claims.confirmLease(id)) byId.delete(id)
     if (ids.some(id => this.requesting.has(id))) return result
     if (binding) for (const [id, ref] of byId) {
       if (this.claims.owns(id, ref.onsen_version) && (binding === true || this.claims.waitingForMainCall(id))) result.given.add(id)

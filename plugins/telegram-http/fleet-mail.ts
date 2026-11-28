@@ -333,7 +333,7 @@ const SENT_RE = /^(delivered|queued in )/
 async function sendCall(args: Record<string, unknown>, deps: FleetDeps, legacySend = false) {
   const to = String(args.to ?? '').trim(), message = String(args.text ?? '').trim()
   const match = to ? await deps.callReply?.(to, args.reply_to, args.line === 'call' && has(args.because) && !has(args.reply_to)) : null
-  const ref = has(args.reply_to) ? args.reply_to : match?.reply_to
+  const ref = match?.reply_to ?? args.reply_to
   const answers = !!match || (legacySend ? intId(ref) != null : isReplyRef(ref))
   if (args.line === 'call' && !has(args.because) && !answers) return text(BECAUSE_MISSING, true)
   if (!to || !message) return text(args.line === 'call' ? 'line=call 要填 to、because、text。' : 'call: to 和 text 都要填', true)
