@@ -266,7 +266,11 @@ export function createMain(E: MainEnv) {
     }
     for (const g of live.slice(0, -1)) endGen(g, 'replaced')            // only one gen can be live
     const g = live[live.length - 1]
-    if (g) { cur = g.id; lastEventAt.set(g.id, Date.now()) }
+    if (g) {
+      cur = g.id; lastEventAt.set(g.id, Date.now())
+      if (receiver && (g.item_restart || g.item_restart_retry || g.item_restart_at != null))
+        setMain(g, g.state as MainPhase, { item_restart: null, item_restart_retry: null, item_restart_at: null })
+    }
     const at = latestMain()?.undelivered_since
     if (at != null) stuck = { gen: cur, prompt: null, at, undelivered: true }
     const restored = J().rows('msg')

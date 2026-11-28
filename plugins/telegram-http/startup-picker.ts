@@ -105,10 +105,6 @@ function genericMenu(pane: string): string[] | null {
   return options.length >= 2 && n >= 1 && n <= options.length ? options : null
 }
 
-function paneHasPickerCursor(pane: string): boolean {
-  return genericMenu(pane) != null
-}
-
 // lanes-golive: the two 002l (D11) rules above (the bottom-of-pane generic menu, and one send per menu per pane) are the lanes daemon's. server.ts turns
 // them on with lanes on (useLanesMenuRules); off (every fleet daemon), the generic menu is the fleet's rule, unchanged since 4d7860e: a cursor glyph
 // (❯ › ▶ ● ○ ◉ >) on a numbered option anywhere in the pane, and a menu that leaves and comes back is sent again.

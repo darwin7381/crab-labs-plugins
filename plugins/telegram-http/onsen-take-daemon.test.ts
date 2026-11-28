@@ -206,6 +206,21 @@ test.each(['none', 'other PID', 'unknown PID'])('a busy main survives a late fir
   expect(existsSync(capture)).toBe(false)
 }, 12000)
 
+test('a daemon restart discards the previous usage probe restart request', async () => {
+  const { d, client } = await connectedMain(root => ({ RESTART_CAPTURE: join(root, 'restarts'), MCP_STARTUP_RECONNECT_MS: '150',
+    CHANNEL_BOT_TMUX_SESSION: 'fixture-main', CHANNEL_BOT_WRAPPER_LABEL: 'fixture-wrapper' }))
+  await client.close()
+  await d.restart(() => {
+    const g = d.journal().filter(r => r.rec === 'main').at(-1)
+    appendFileSync(join(d.state, 'lanes/state.jsonl'), JSON.stringify({ ...g, n: g.n + 1, version: g.version + 1,
+      item_restart_retry: 'usage_limit_probe', item_restart_at: Date.now() - 60_000 }) + '\n')
+  })
+  await Bun.sleep(5500)
+  expect(d.log()).toContain('main MCP notification stream unconfirmed')
+  expect(existsSync(join(d.root, 'restarts'))).toBe(false)
+  expect(d.journal().filter(r => r.rec === 'main').at(-1).item_restart_retry).toBeFalsy()
+}, 15000)
+
 test.each(['unset', 'Core says pull', 'take'])('startup health with no registered main (%s)', async mode => {
   const d = await daemon({ ONSEN_TAKE: mode === 'unset' ? '' : '*', MCP_STARTUP_RECONNECT_MS: '900' }, mode === 'take' ? 200 : 409)
   const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }
