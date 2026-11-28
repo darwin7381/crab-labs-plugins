@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MainPaneBinding, modelPressAvailable, sendSwitchCommand, pressModelConfirmation } from './pane-look'
@@ -47,6 +47,28 @@ test('a newer interactive sibling in the same workspace cannot replace the known
   expect(reg.modelMain('main')?.pid).toBe(12)
   expect(reg.modelMain('newer')?.pid).toBe(13)
   expect(reg.modelMain('gone')).toBeNull()
+})
+
+test('a partial live registry record blocks control across status reads until the candidate is identified', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'p-'))
+  const reg = new Registry({dir, workspace:dir, tmux:'test', transcripts:() => null, connected:() => false, alive:() => true})
+  const original = {pid:101, sessionId:'original', cwd:dir, kind:'interactive', status:'idle'}
+  const sibling = {...original, pid:102, sessionId:'sibling'}
+  const path = join(dir, '101.json')
+  try {
+    writeFileSync(join(dir, '102.json'), JSON.stringify(sibling))
+    const partial = Object.keys(original).map(key => JSON.stringify(Object.fromEntries(Object.entries(original).filter(([k]) => k !== key))))
+    for (const data of [...partial, '{', JSON.stringify({...original, pid:103}), JSON.stringify({...original, status:'unknown'})]) {
+      writeFileSync(path, data)
+      reg.files()
+      expect(reg.modelMain(null)).toBeNull()
+    }
+    writeFileSync(path, JSON.stringify(original))
+    expect(reg.modelMain(null)).toBeNull()
+    expect(reg.modelMain('original')?.pid).toBe(101)
+    rmSync(path)
+    expect(reg.modelMain(null)?.pid).toBe(102)
+  } finally { rmSync(dir, {recursive:true, force:true}) }
 })
 
 test.skipIf(!installed)('tmux consumes confirmation authority on external keys, pastes and its first answer', async () => {
