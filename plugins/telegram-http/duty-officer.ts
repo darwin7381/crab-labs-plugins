@@ -39,6 +39,7 @@ import {
 import { homedir, hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { requirePaneId, type PaneLook } from './pane-look.ts'
+import { switchPicker } from './switch-picker.ts'
 
 // ---------------------------------------------------------------- constants (Chiron's interim values)
 export const MODEL = 'claude-opus-5-5'
@@ -716,7 +717,7 @@ export interface OfficerDeps {
   recipients(): string[]
   /** lanes-golive (C8): another program owns this screen (with lanes on: the main's usage-limit menu is the lanes main-wall probe's): its name, or null.
    *  An owned screen is never judged, pressed or sent; absent = nobody else owns anything (the fleet's behaviour). */
-  owner?(t: Target, lines: string[]): string | null
+  owner?(t: Target, lines: string[], paneId?: string): string | null
   log(level: 'info' | 'warn' | 'error', msg: string): void
   /** WO-165 A: every look at a pane (its foreground command and visible text), for the screen-status reader of that pane */
   onLook?(tmux: string, cmd: string, pane: string): void
@@ -1152,17 +1153,22 @@ export class DutyOfficer {
     // a raw notice held back by the hourly cap: after the hour, look again (the model may be back)
     if (s.rec?.action === 'suppressed' && now - s.rec.t >= this.L.renotifyMs) s.rec = null
     // WO-168: the program's rules for the menus the record names on the own pane (Chiron's rulings, as code, not for the model):
-    //   switch_confirm       a /model or /effort confirm still up after the stall: no program is taking it: Esc (No, go back); model and effort unchanged
+    //   switch_confirm       the submitting control owns it. An orphan model dialog belongs to the operator.
     //   refusal_fallback     above (refusalRule)
     //   usage_limit_options  not the officer's (above)
     if (!s.rec && lk.menu && lk.menu.kind === 'switch_confirm') {
-      if (this.d.owner?.(t, lines)) return
+      if (this.d.owner?.(t, lk.pane.split('\n'), lk.info.paneId)) return
       const who = await this.attended(t.tmux)
       if (who != null) {
         if (!s.attendedLogged) { s.attendedLogged = true; this.event('attended', { agent: t.label, tmux: t.tmux, screen_hash: hash, last_key_s_ago: Math.round((now - who) / 1000), tail: lines }) }
         return
       }
-      // the press does not hold the loop (other panes); the pane is busy until it is done
+      if (switchPicker(lk.menu.question, lk.menu.options)?.command !== '/effort') {
+        const summary = `${t.label} 的換模型確認選單在等你選擇。`
+        await this.programAsk(t, lk, summary, summary, optionButtons(lk.menu.options), { noRuling: true })
+        return
+      }
+      // The orphan effort confirmation retains its existing cancellation rule.
       this.busy.add(t.tmux)
       void this.programPress(t, lk, s, ['Esc'], 'switch_confirm', `${t.label}：換模型／思考強度的確認沒有程式在接，值班員按了 Esc（No, go back），維持原樣`)
         .catch(e => this.event('error', { agent: t.label, tmux: t.tmux, where: 'switch_confirm', error: String(e).slice(0, 300) })).finally(() => this.busy.delete(t.tmux))
@@ -1170,7 +1176,7 @@ export class DutyOfficer {
     }
     // the lanes' owner hook and the rate-limit rule below read the screen's text; on the own pane the record names the menu (above)
     if (!s.rec && !lk.menu) {
-      const owner = this.d.owner?.(t, lines) ?? null
+      const owner = this.d.owner?.(t, lines, lk.info.paneId) ?? null
       if (owner) {
         s.rec = { action: 'left_to_owner', t: now }
         this.event('left_to_owner', { agent: t.label, tmux: t.tmux, owner, screen_hash: hash, tail: lines })
@@ -1241,7 +1247,7 @@ export class DutyOfficer {
     let bundle: Record<string, unknown>
     try {
       // WO-168: the own pane's screen is the look's (the record's capture takes the scrollback the bundle reads); a roamer pane is captured here as before
-      const screen = lk.full != null ? lk.full : await this.d.tmux.capture(t.tmux, SCREEN_LINES)
+      const screen = lk.full != null ? lk.full : await this.d.tmux.capture(lk.info.paneId ?? t.tmux, SCREEN_LINES)
       bundle = buildBundle({ target: t, at, screen, panePath: lk.info.path || null, rulings: rules.rulings, home: this.home })
       if (lk.menu) bundle._menu_kind = lk.menu.kind                       // the record's kind, for the menu's Action (askModelCli drops `_` keys)
     } catch (e) {

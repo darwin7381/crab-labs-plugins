@@ -22,15 +22,16 @@ export function pickerNamesModel(value: string, label: string | null): boolean {
   if (!id) return false
   if (requested === 'default') return /\s\(default\)$/i.test(label)
   if (/^(opus|fable|sonnet|haiku)$/.test(requested)) return id === requested || id.startsWith(`claude-${requested}-`)
-  return /-\d{8}$/.test(requested) ? requested === id : sameModel(requested, id)
+  return /-\d{8}$/.test(requested) || /-\d{8}$/.test(id) ? requested === id : sameModel(requested, id)
 }
 
 export function switchPicker(question: string, options: Option[]): SwitchPicker | null {
   const [yes, no] = options
   if (options.length !== 2 || yes.n !== 1 || no.n !== 2 || !/^Yes\b/i.test(yes.text) || !/^No,\s*go back\s*$/i.test(no.text)) return null
   if (/^\s*Change effort level\?\s*$/im.test(question)) return { command: '/effort', target: null, yesSelected: yes.cursor }
-  const cached = /(?:^|\n)\s*This conversation is cached for the current model\.\s+Switching to\s+(.+?)\s+means\s+/is.exec(question)
-  if (!cached && !/^\s*Switch model\?\s*$/im.test(question)) return null
+  const body = question.trim().replace(/\s+/g, ' ')
+  const cached = /(?:^| )This conversation is cached for the current model\. Switching to ([^?]+?) means the full history gets re-read(?: on your next message)?\.?$/i.exec(body)
+  if (!cached && !/(?:^| )Switch model\?(?: Your next response will be slower and use more tokens\.?)?$/i.test(body)) return null
   const row = /^Yes,\s*switch to\s+(.+)$/i.exec(yes.text)?.[1] ?? null
   const described = cached?.[1]?.replace(/\s+/g, ' ').trim()
   const target = row && (!described || labelModel(row) === labelModel(described)) ? row : null

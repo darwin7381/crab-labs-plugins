@@ -14,11 +14,12 @@ async function until(f: () => boolean, ms = 3000) { const t0 = Date.now(); while
 
 test('the own pane: observed through the capture handed in, never surfaced; a roamer pane: surfaced as before', async () => {
   const OWN = 'wo168-own', ROAM = 'wo168-roamer'
-  const read: string[] = [], seen: Array<[string, string | null]> = [], surfaced: string[] = []
+  const read: string[] = [], seen: Array<[string, string | null]> = [], surfaced: string[] = [], ownerPanes: string[] = []
   startStartupPickerWatchdog({
     listTargets: async () => [{ label: 'channel-bot', tmux: OWN }, { label: 'roamer', tmux: ROAM }],
     skip: t => t === OWN,
-    capture: async t => { read.push(t); return MENU },
+    capture: async t => { read.push(t); return { visible: MENU, paneId: t === OWN ? '%0' : '%1' } },
+    owner: (_t, _pk, _screen, id) => { ownerPanes.push(id!); return null },
     observe: (t, pk: DetectedPicker | null) => { seen.push([t.tmux, pk?.key ?? null]) },
     surface: s => { surfaced.push(s.picker!.tmux) }, log: () => {}, pollMs: 20,
   })
@@ -26,12 +27,14 @@ test('the own pane: observed through the capture handed in, never surfaced; a ro
   expect(read).toContain(OWN)                                                          // read for the observer, through the given capture
   expect(seen.find(([t]) => t === OWN)![1]).not.toBeNull()                            // the menu on it is seen
   expect(surfaced.every(t => t === ROAM)).toBe(true)                                   // only the roamer pane is put to anyone from here
+  expect(ownerPanes).toEqual(['%1'])
 })
 
 test('server.ts: the own pane is skipped while the duty officer handles it, and read through the one capture (the observer, the permission recheck)', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
   expect(src).toContain('skip: tmux => !(tmux === ownPaneTmux && releasedLimitKey) && (dutyOfficer?.handles(tmux) ?? false),')
-  expect(src).toContain('capture: tmux => ownPaneReader && tmux === ownPaneTmux ? ownPaneReader.fresh(PICKER_OWN_LOOK_MS).then(l => l?.visible ?? \'\') : capturePane(tmux),')
+  expect(src).toContain("if (ownPaneReader && tmux === ownPaneTmux) return await ownPaneReader.fresh(PICKER_OWN_LOOK_MS) ?? ''")
+  expect(src).toContain('visible: await capturePane(paneId)')
   expect(src).toContain("ownPaneReader && pk.tmux === ownPaneTmux ? ((await ownPaneReader.fresh(0))?.visible ?? '') : await capturePane(pk.tmux)")
 })
 

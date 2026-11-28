@@ -550,12 +550,13 @@ export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReco
   return control
 }
 
-const submittedSwitches = new Map<string, string>()
+const submittedSwitches = new Map<string, { paneId: string; command: string }>()
 export function ownsSwitchPicker(tmux: string, screen: string, paneId?: string): boolean {
   const picker = modelPane(screen).picker
-  if (!picker) return false
+  if (!picker || !paneId) return false
+  const sent = submittedSwitches.get(tmux)
   return (tmux === TMUX_SESSION && picker.command === '/model' && !!ownModel?.ownsPicker(paneId)) ||
-    submittedSwitches.get(tmux) === picker.command
+    (sent?.paneId === paneId && sent.command === picker.command)
 }
 
 const roamerModel = new ModelTranscript()
@@ -693,8 +694,8 @@ async function runTuiSwitchCommand(opts: {
     if (effortScoped) effortSnap = readGlobalEffortSnapshot()
     const fence = isModel ? markTranscript(transcriptPath) : undefined
     const typedAt = Date.now()
+    submittedSwitches.set(opts.tmuxName, { paneId: tmuxName, command: cmd })
     await tmuxSendKeys(full, tmuxName, !isModel)
-    submittedSwitches.set(opts.tmuxName, cmd)
 
     // The model is confirmed in this target's transcript. Effort also has a visible CLI acknowledgment.
     let deadline = Date.now() + SWITCH_VERIFY_MS
@@ -709,10 +710,10 @@ async function runTuiSwitchCommand(opts: {
       if (isModel) {
         const pane = await personalPane()
         if (!pane || pane.paneId !== tmuxName) throw Error('指定對話的 pane 已更換')
-        if (pane.typing) continue
+        if (pane.typing || pane.turn) continue
         if (!confirmedPicker && pane.picker?.command === '/model') {
           const fresh = await personalPane()
-          if (!fresh || fresh.paneId !== tmuxName || fresh.typing || fresh.picker?.command !== '/model' ||
+          if (!fresh || fresh.paneId !== tmuxName || fresh.typing || fresh.turn || fresh.picker?.command !== '/model' ||
               fresh.picker.target !== pane.picker.target || fresh.picker.yesSelected !== pane.picker.yesSelected) continue
           if (!confirmSelected(fresh.picker, cmd, value)) {
             await tmuxSendCtrlKey('Escape', tmuxName)

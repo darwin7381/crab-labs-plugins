@@ -65,6 +65,8 @@ test('2.1.332 cached conversation: confirm only the model on the Yes row', () =>
   expect(C.recordYesNo(r, '/model', 'claude-opus-5-5')).toBe(true)
   expect(C.recordYesNo(r, '/model', 'claude-opus-5')).toBe(false)
   expect(C.recordYesNo(r, '/effort')).toBe(false)
+  const wrapped = pane.replace('means the full history gets re-read.', 'means the full history gets\n  re-read.')
+  expect(C.recordYesNo(recordOf(wrapped), '/model', 'claude-opus-5-5')).toBe(true)
   const effort = recordOf(pane.replace(/^.*cached.*$/m, '  Change effort level?').replace('Yes, switch to Opus 5.5', 'Yes, switch to high'))
   expect(C.recordYesNo(effort, '/effort')).toBe(true)
   expect(C.recordYesNo(effort, '/model')).toBe(false)

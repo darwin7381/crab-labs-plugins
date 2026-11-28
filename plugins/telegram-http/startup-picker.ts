@@ -305,7 +305,7 @@ export function startStartupPickerWatchdog(opts: {
   /** Panes someone else is handling now (the duty officer, WO-97): not looked at. */
   skip?: (tmux: string) => boolean
   /** the pane reader (default: capture-pane). The daemon passes one so its own pane is read through pane-look's one capture (WO-168); tests a stand-in */
-  capture?: (tmux: string) => Promise<string>
+  capture?: (tmux: string) => Promise<string | { visible: string; paneId?: string }>
   /** WO-197: every look at a pane (skipped ones too: they are captured for this), the menu on it now or null, when it was captured. A pane that could
    *  not be read is not reported. The daemon closes the Onsen Actions of what is no longer on the screen from these */
   observe?: (t: PickerTarget, picker: DetectedPicker | null, at: number) => void
@@ -313,7 +313,7 @@ export function startStartupPickerWatchdog(opts: {
    *  main-wall mechanism's (lanes.ts mainMenuOwned): it chooses the option that waits or continues, or puts the menu in front of Joey by re-arming
    *  it (rearmStartupPicker). An owned menu is not sent from here unless its owner re-armed it, and it is not marked surfaced (once the owner lets
    *  go, it is a menu like any other). Unset (lanes off), or a call that throws: every menu is the watchdog's, as before. */
-  owner?: (t: PickerTarget, picker: DetectedPicker, screen: string) => string | null
+  owner?: (t: PickerTarget, picker: DetectedPicker, screen: string, paneId?: string) => string | null
   /** WO-197 (Chiron lab round 3A, 1.58.27: a prompt answered on the screen took 8–14 s to be closed in Onsen, two 8 s looks): the panes to look at
    *  every `fastMs` (2 s) as well, between the polls: those with an Onsen Action of this daemon still open (a prompt, a menu). None: the poll alone */
   hot?: () => Iterable<string>
@@ -330,7 +330,8 @@ export function startStartupPickerWatchdog(opts: {
       const skipped = opts.skip?.(t.tmux) ?? false
       if (skipped && !opts.observe) continue
       const at = Date.now()
-      const pane = await capture(t.tmux)
+      const look = await capture(t.tmux)
+      const pane = typeof look === 'string' ? look : look.visible
       if (!pane) continue
       const picker = detectStartupPicker(pane)
       try { opts.observe?.(t, picker, at) } catch (e) { opts.log('warn', `startup picker observer failed: ${e}`) }
@@ -338,7 +339,7 @@ export function startStartupPickerWatchdog(opts: {
       if (picker) {
         if (!surfaced.get(t.tmux)) {
           let by: string | null = null
-          if (opts.owner && (!forced.has(t.tmux) || limitOptions(picker.options))) { try { by = opts.owner(t, picker, pane) } catch (e) { opts.log('warn', `startup picker owner check failed (${e}); the watchdog sends it`) } }
+          if (opts.owner && (!forced.has(t.tmux) || limitOptions(picker.options))) { try { by = opts.owner(t, picker, pane, typeof look === 'string' ? undefined : look.paneId) } catch (e) { opts.log('warn', `startup picker owner check failed (${e}); the watchdog sends it`) } }
           if (by) {
             if (deferred.get(t.tmux) !== picker.key) { deferred.set(t.tmux, picker.key); opts.log('info', `${describePicker(picker, t.tmux)} — ${by} owns it now; not sent to TG from here`) }
             continue

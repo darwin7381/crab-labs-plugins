@@ -4,7 +4,7 @@
 //   program rules, as code, not for the model:
 //     usage_limit_options  not the officer's (Chiron's v3, 11-27: the lanes main-wall probe takes it, choosing 「停下來等」): left to that owner; lanes off,
 //                          left to modal-guard, as before
-//     switch_confirm       still up after the stall (no program took it): Esc (No, go back)
+//     switch_confirm       an unowned model confirmation is the operator's choice
 //     refusal_fallback     modal-guard's rule moved in: 120 s from first seen, then Esc and its notice; once per 5 min; the 3rd in 30 min: no Esc, no
 //                          notice, the alert; left to modal-guard while its script is installed (one of them, never both)
 //   before any key: the officer's tail hash AND the record's screen hash must still be the screen it decided on
@@ -169,10 +169,19 @@ describe('a usage-limit screen is never the officer\'s (Chiron #200727, 11-27 13
 })
 
 describe('program rule: switch_confirm (Chiron\'s rulings 4)', () => {
-  test('a /model confirm still up after the stall (no program is taking it): Esc, model unchanged; recorded as the officer\'s press', async () => {
-    const r = rig({ screen: fx('yes-no-confirm-2.txt'), onKey: (k, p) => { if (k === 'Escape') p.screen = IDLE } })
+  test('an unowned model confirmation is offered once and stays open for the operator', async () => {
+    const r = rig({ screen: fx('yes-no-confirm-2.txt') })
     await r.advance(0); await r.advance(4000)
-    expect(r.keys).toEqual([])                                                          // the switch command presses Yes within a second or two: not the officer's yet
+    expect(r.keys).toEqual([])
+    await r.advance(5000); await r.advance(180_000)
+    expect(r.calls()).toBe(0); expect(r.keys).toEqual([])
+    expect(r.sent).toHaveLength(1); expect(r.sent[0].text).toContain('換模型確認選單')
+    expect(r.acts).toHaveLength(1); expect(r.acts[0]).toStartWith('open:')
+  })
+  test('an unattended effort confirmation retains the cancellation rule', async () => {
+    const r = rig({ screen: 'Change effort level?\n  ❯ 1. Yes\n    2. No, go back\n  Enter to confirm · Esc to cancel',
+      onKey: (k, p) => { if (k === 'Escape') p.screen = IDLE } })
+    await r.advance(0); await r.advance(4000)
     await r.advance(5000)
     expect(r.calls()).toBe(0); expect(r.keys).toEqual(['Escape']); expect(r.sent).toEqual([])
     expect(r.log().find(e => e.event === 'pressed')).toMatchObject({ rule: 'switch_confirm', keys: ['Esc'] })

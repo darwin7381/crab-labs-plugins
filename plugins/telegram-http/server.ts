@@ -3175,9 +3175,9 @@ if (isControlEnabled() || isRoamerEnabled()) {
     },
     // lanes-golive (C8): the main's usage-limit menu is the lanes main-wall probe's (one owner); the duty officer leaves it alone. WO-168 × Chiron's v3
     // (design-v3.md 11:52Z: 上限選單算撞上限，連接器收掉、選「停下來等」): kept; the officer reads the menu from the record, the probe owns the press
-    owner: (t, lines) => {
+    owner: (t, lines, paneId) => {
       const pk = detectStartupPicker(lines.join('\n'))
-      if (pk && ownsSwitchPicker(t.tmux, lines.join('\n'), ownPaneReader?.last()?.paneId)) return 'TUI switch'
+      if (ownsSwitchPicker(t.tmux, lines.join('\n'), paneId)) return 'TUI switch'
       if (t.tmux !== ownPaneTmux || !CONNECTOR) return null
       if (isRateLimitMenu(lines)) return Lanes.LANES_ON ? 'lanes-wall' : 'model-switch'
       return pk && Lanes.mainMenuOwned(pk.options) ? 'lanes-wall' : null
@@ -3216,7 +3216,11 @@ if (isControlEnabled() || isRoamerEnabled()) {
     // record; the officer is on everywhere); with the officer off, WO-197's Actions for a menu or a permission dialog stay the fallback. Its observer
     // sees the own pane (Actions and the channel's permission prompts closed when they leave the screen) through the one capture
     skip: tmux => !(tmux === ownPaneTmux && releasedLimitKey) && (dutyOfficer?.handles(tmux) ?? false),
-    capture: tmux => ownPaneReader && tmux === ownPaneTmux ? ownPaneReader.fresh(PICKER_OWN_LOOK_MS).then(l => l?.visible ?? '') : capturePane(tmux),
+    capture: async tmux => {
+      if (ownPaneReader && tmux === ownPaneTmux) return await ownPaneReader.fresh(PICKER_OWN_LOOK_MS) ?? ''
+      const paneId = await controlPaneId(tmux).catch(() => null)
+      return paneId ? { paneId, visible: await capturePane(paneId) } : ''
+    },
     observe: paneObserved,                           // WO-197: what left the screen, its Onsen Action closed (a pane the duty officer handles too)
     hot: hotPanes,                                   // WO-197 (round 3A): a pane with an open Action of ours is looked at every 2 s
     surface: ({ title, buttons, picker }) => Onsen.withSender('system:startup-picker', () => {   // Onsen (WO-139)
@@ -3234,8 +3238,8 @@ if (isControlEnabled() || isRoamerEnabled()) {
       }
     }),
     log,
-    owner: (t, pk, screen) => {
-      if (ownsSwitchPicker(t.tmux, screen, ownPaneReader?.last()?.paneId)) return 'TUI switch'
+    owner: (t, pk, screen, paneId) => {
+      if (ownsSwitchPicker(t.tmux, screen, paneId)) return 'TUI switch'
       if (!CONNECTOR || t.tmux !== ownPaneTmux) return null
       if (pk.key === releasedLimitKey) return null
       if (limitOptions(pk.options)) return Lanes.LANES_ON ? 'lanes-wall' : 'model-switch'
