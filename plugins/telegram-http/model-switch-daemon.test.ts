@@ -1,0 +1,77 @@
+// The real connector and owner reply, with a local Onsen stand-in and a scripted
+// pane. Each phase changes only when tmux receives the expected keys.
+import { expect, test } from 'bun:test'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { freePort, startTgDaemon, until } from './test-fixtures/tg-daemon'
+import { startOnsenStandin } from './test-fixtures/onsen-standin'
+import { startBotApiMock } from './test-fixtures/tg-bot-api-mock'
+
+const fable = 'claude-fable-5-2', opus = 'claude-opus-5-5'
+function scriptedPane(root: string): void {
+  const write = (name: string, text: string) => writeFileSync(join(root, name), text)
+  const rule = '─'.repeat(72)
+  for (const [file, label] of [['old', 'Fable 5.2'], ['new', 'Opus 5.5']]) {
+    write(file, [rule, '❯ draft', rule, `  ${label} · 7d 68%`].join('\n'))
+  }
+  const options = ['Stop and wait for limit to reset', 'Wait here, then continue automatically at Dec 4 at 5pm', 'Switch to usage credits']
+  for (const cursor of [1, 2]) {
+    write('limit' + cursor, ["  You've hit your Fable limit · resets Dec 4 at 5pm", '  What do you want to do?',
+      ...options.map((label, i) => `  ${i + 1 === cursor ? '❯' : ' '} ${i + 1}. ${label}`), '  Enter to confirm · Esc to cancel'].join('\n'))
+  }
+  write('confirm', ['  This conversation is cached for the current model. Switching to Opus 5.5',
+    '  means the full history gets re-read.', '  ❯ 1. Yes, switch to Opus 5.5', '    2. No, go back', '  Enter to confirm · Esc to cancel'].join('\n'))
+  write('phase', 'limit2'); write('keys', '')
+  mkdirSync(join(root, 'bin'))
+  write('bin/tmux', `#!/bin/sh
+phase=$(cat "$TEST_PANE/phase")
+case " $* " in
+  *" display-message "*" capture-pane "*) printf '2.1.332\\t0\\t/test\\t24\\n'; cat "$TEST_PANE/$phase"; printf '\\n';;
+  *" capture-pane "*) cat "$TEST_PANE/$phase";;
+  *" send-keys "*) shift 3; echo "$*" >> "$TEST_PANE/keys"
+    case "$phase:$*" in
+      'limit2:Up') echo limit1 > "$TEST_PANE/phase";;
+      'limit1:Enter') echo old > "$TEST_PANE/phase";;
+      'old:/model claude-opus-5-5 Enter') echo confirm > "$TEST_PANE/phase";;
+      'confirm:Enter') echo new > "$TEST_PANE/phase";;
+    esac;;
+esac`)
+  chmodSync(join(root, 'bin', 'tmux'), 0o700)
+}
+
+for (const lanes of ['0', '1']) {
+  test(`GENESIS_LANES=${lanes}: the owner stops the limit on sight; Telegram /model updates the registration, pane and owner DM`, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'tg-model-'))
+    scriptedPane(root)
+    const ws = join(root, 'ws'), manifest = join(ws, '.cc-agent.json')
+    mkdirSync(ws)
+    writeFileSync(manifest, JSON.stringify({ tmux_session: 'test-main', model: fable, other: 81 }))
+    const identity = 'mesh_' + 'local-fixture'.repeat(2)
+    writeFileSync(join(root, 'standin-id'), identity)
+    const onsen = startOnsenStandin({ [identity]: 'adam' }, await freePort()), bot = startBotApiMock()
+    onsen.st.bridge.adam = { on: true, delayMs: 10, next: 3000 }
+    const d = await startTgDaemon(bot, root, 1828, { PATH: join(root, 'bin') + ':' + process.env.PATH, TEST_PANE: root,
+      GENESIS_LANES: lanes, ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: '/no-claude', ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`,
+      ONSEN_CREDENTIAL_FILE: join(root, 'standin-id'), ONSEN_OWNER: 'joey', CHANNEL_BOT_TMUX_SESSION: 'test-main' })
+    try {
+      const keys = () => readFileSync(join(root, 'keys'), 'utf8').trim().split('\n')
+      expect(await until(() => readFileSync(join(root, 'phase'), 'utf8').trim() === 'old', 4500)).toBe(true)
+      expect(keys()).toEqual(['Up', 'Enter'])
+      writeFileSync(join(root, 'keys'), ''); writeFileSync(join(root, 'phase'), 'limit2')
+      const res = await fetch(`http://127.0.0.1:${d.port}/onsen/person`, { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'person_message', seq: 2, dedupe: 'm:2', payload: { message_id: '6002', conversation_id: onsen.conv('1828'),
+          from: 'joey', via: 'telegram', text: '/model ' + opus, kind: 'command', sent_at: new Date().toISOString(), attachments: [],
+          client: { name: 'telegram', chat: '1828', msg_id: '2', user: 'joey', user_id: '1828' } } }) })
+      expect(res.status).toBe(200)
+      expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({ model: opus, other: 81 })
+      const results = () => onsen.connector.filter(x => x.kind === 'message' && x.body.sender === 'system:model-switch')
+      expect(await until(() => results().length > 0, 12000)).toBe(true)
+      await Bun.sleep(1100)
+      expect(results().map(x => [x.body.to, x.body.body])).toEqual([['joey', expect.stringContaining('✅ adam 現在是 ' + opus)]])
+      expect(keys()).toEqual(['Up', 'Enter', 'C-u', '/model ' + opus + ' Enter', 'Enter'])
+      expect(JSON.parse(readFileSync(join(d.home, '.claude/usage-wall/test-main.model.json'), 'utf8')).model).toBe(opus)
+      expect(bot.calls).toEqual([]); expect(onsen.actions.size).toBe(0)
+    } finally { await d.stop(); bot.stop(); onsen.stop() }
+  }, 25000)
+}
