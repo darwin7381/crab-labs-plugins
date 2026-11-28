@@ -9,7 +9,7 @@ import { markTranscript, ModelTranscript, type TranscriptMark } from './model-tr
 import { aliasSelection, selectionMatches, type ModelEvidence } from './model-records.ts'
 import { wallKey } from './usage-wall.ts'
 
-export function modelPane(text: string, state?: { idle: boolean; turn?: string; menu?: string; typed?: boolean; attended?: boolean }, paneId?: string, ansi = text) {
+export function modelPane(text: string, state?: { idle: boolean; turn?: string; menu?: string; typed?: boolean; attended?: boolean; activityAt?: number; binding?: string; modelPress?: string }, paneId?: string, ansi = text) {
   const { st, below, box } = regionParts(text)
   const facts = screenFacts(text, ansi, st)
   // Only a complete quota status line immediately under an actual prompt is a polling hint.
@@ -22,7 +22,7 @@ export function modelPane(text: string, state?: { idle: boolean; turn?: string; 
   const working = screenActivity(st).busy || below.some(l => l.includes('Press up to edit queued messages'))
   const menuTitle = facts.menu_open ? facts.question.split('\n').at(-1)?.slice(0, 80) || facts.options[0]?.text : menu
   const typing = state?.attended ? '終端機最近一次按鍵滿兩分鐘' : (facts.input_typed || state?.typed) ? '輸入框的草稿清空' : null
-  return { text, paneId, typing, model: footer ? labelModel(footer) : null, picker, menu, menuTitle,
+  return { text, paneId, binding: state?.binding, modelPress: state?.modelPress, activityAt: state?.activityAt, typing, model: footer ? labelModel(footer) : null, picker, menu, menuTitle,
     idle: !menu && prompt && !working && !state?.turn && !typing && facts.input_typed === false && (state?.idle ?? true),
     turn: state?.turn || (!menu && working ? '目前回合' : null) }
 }
@@ -64,8 +64,8 @@ type ModelIO = {
   workspace: string; stateDir: string; wallDir: string; tmux: string; agent: string
   pane: () => Promise<Pane | null>; transcript: () => string | null
   // Recheck the same empty prompt and decision immediately before sending the command.
-  type: (target: string, submit: () => boolean, pane: Pane) => Promise<boolean | string>
-  key: (key: 'Escape' | 'Enter', pane: Pane) => Promise<void>
+  type: (target: string, submit: () => boolean, pane: Pane) => Promise<boolean | string | { press: string }>
+  key: (key: 'Escape' | 'Enter', pane: Pane, press?: string) => Promise<void>
   limit: (pane: string) => Promise<void>; occupied: () => boolean
   notify: (message: string, key: string, receipt?: Receipt) => Promise<void | Receipt>; log: (message: string) => void; now?: () => number
   globalModel?: () => string | null; restoreGlobal?: (before: string | null, selected: string, target: string) => void
@@ -83,6 +83,8 @@ export class ModelReconciler {
   private alias: { selection: string; model: string } | null = null
   private notices: Notice[] = []
   private discrepancy: string | null = null
+  // Confirmation authority exists only for a successful send in this process.
+  private confirmation?: { job: Job; paneId: string; binding?: string; press?: string }
   private active = false
   private lastIdle = false
   private lastError = ''
@@ -172,8 +174,16 @@ export class ModelReconciler {
   }
   get pending(): string | null { return this.job?.halted ? null : this.job?.target ?? null }
   ownsPicker(paneId?: string): boolean {
-    return !!this.job?.typed && !this.job.halted && !!paneId && this.job.submittedPane === paneId &&
-      (this.job.submittedPath ?? this.job.fence?.path) === this.d.transcript()
+    const c = this.confirmation
+    return !!c && c.job === this.job && !c.job.halted && c.paneId === paneId &&
+      c.job.submittedPath === this.d.transcript()
+  }
+  private canConfirm(p: Pane | null | undefined, path: string | null): boolean {
+    const c = this.confirmation
+    if (!c || !p || !this.ownsPicker(p.paneId) || p.binding !== c.binding || p.modelPress !== c.press ||
+        p.typing || p.turn || p.picker?.command !== '/model' || (p.activityAt ?? 0) >= c.job.typed) return false
+    const records = this.transcript.read(path)
+    return !!records && !(records.localPos && this.transcript.after(c.job.fence, records.localPos))
   }
   private save(): void {
     const submissions = this.transcript.submissions
@@ -181,6 +191,7 @@ export class ModelReconciler {
     else rmSync(this.checkpoint, { force: true })
   }
   private begin(target: string, previous: string | null, source: Job['source'], since: number): Job {
+    this.confirmation = undefined
     this.job = { id: randomUUID(), target, previous, source, since, attempts: 0, typed: 0 }
     if (source === 'tmux' && this.alias?.selection === previous) this.job.initialModel = this.alias.model
     this.lastIdle = false
@@ -278,7 +289,10 @@ export class ModelReconciler {
     if (this.job && (restartModel(this.job.target) !== restartModel(target) || decisionTime(settings) > this.job.since || (decisionTime(settings) === this.job.since && settings.model_decision_id !== this.job.decisionId))) {
       this.job = null; this.save()
     }
-    const path = this.d.transcript(), records = this.transcript.read(path)
+    const path = this.d.transcript()
+    if (path && p?.activityAt && this.transcript.humanInput(path, p.activityAt)) this.save()
+    const records = this.transcript.read(path)
+    if (this.confirmation && !this.canConfirm(p, path)) this.confirmation = undefined
     const current = records?.current, cmd = records?.command
     if (records && this.lastFact && (!current || !validModel(this.lastFact.model) ||
         !selectionMatches(this.lastFact.model, current.model) || current.at < Date.parse(this.lastFact.at))) {
@@ -350,7 +364,10 @@ export class ModelReconciler {
         const signature = JSON.stringify([current.model, settings.model ?? null, settings.model_override ?? null])
         if (this.discrepancy !== signature) {
           this.discrepancy = signature
-          this.enqueue(`⚠️ ${this.d.agent} 主對話目前是 ${current.model}，登記 ${settings.model ?? '未設定'}，暫時改用 ${settings.model_override ?? '未設定'}。已保留現場。`, `difference:${randomUUID()}`)
+          const sentAt = cmd?.injected && path ? this.transcript.claimedAt(path, cmd.pos) : undefined
+          const conflict = sentAt && sentAt < decisionTime(settings) && cmd!.at > decisionTime(settings)
+            ? '這筆 /model 可能是延遲的舊送鍵或後來的手動選擇。請重新指定要用的模型。' : ''
+          this.enqueue(`⚠️ ${this.d.agent} 主對話目前是 ${current.model}，登記 ${settings.model ?? '未設定'}，暫時改用 ${settings.model_override ?? '未設定'}。已保留現場。${conflict}`, `difference:${randomUUID()}`)
         }
       }
       return
@@ -391,10 +408,18 @@ export class ModelReconciler {
       this.save()
       return true
     }
-    const sent = await this.d.type(target, submit, p)
-    if (typeof sent === 'string' && this.job === j) {
-      this.lastIdle = false
-      this.wait(j, sent)
+    try {
+      const sent = await this.d.type(target, submit, p)
+      if (this.job !== j) return
+      if (j.typed && p.paneId && (sent === true || typeof sent === 'object')) {
+        this.confirmation = { job: j, paneId: p.paneId, binding: p.binding, press: typeof sent === 'object' ? sent.press : undefined }
+      } else if (typeof sent === 'string') {
+        this.lastIdle = false
+        this.wait(j, sent)
+      }
+    } catch (e) {
+      this.confirmation = undefined
+      if (this.job === j) this.stop(j, `指令送鍵未確認（${e}）。請在終端機核對。`)
     }
   }
   private async confirm(j: Job, previous: Pane, path: string): Promise<void> {
@@ -404,13 +429,16 @@ export class ModelReconciler {
       return
     }
     const pane = await this.d.pane(), fresh = pane?.picker
-    if (!pane || pane.typing || pane.turn || !fresh || fresh.command !== '/model' || fresh.target !== label ||
+    if (!this.canConfirm(pane, path)) { this.confirmation = undefined; return }
+    if (!pane || !fresh || fresh.command !== '/model' || fresh.target !== label ||
         fresh.yesSelected !== picker.yesSelected || pane.paneId !== previous.paneId ||
         this.d.transcript() !== path || this.job !== j || restartModel(this.effective()) !== restartModel(j.target)) return
     const key = fresh.yesSelected && pickerNamesModel(j.target, label) ? 'Enter' : 'Escape'
     j.answer = { typed: j.typed, at: this.now() }
     this.save()
-    try { await this.d.key(key, pane) } catch (e) {
+    const press = this.confirmation?.press
+    this.confirmation = undefined
+    try { await this.d.key(key, pane, press) } catch (e) {
       if (this.job === j) this.stop(j, `確認選單送鍵未確認（${e}）。`)
       return
     }

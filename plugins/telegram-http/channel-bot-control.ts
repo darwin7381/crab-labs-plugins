@@ -45,6 +45,8 @@ import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
 import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 
 // ---- env-var configuration -----------------------------------------------
 
@@ -85,10 +87,17 @@ export function controlCommandText(text: string): string {
 
 // ---- helpers -------------------------------------------------------------
 
-function runCommand(
+const beforeControlKey = new AsyncLocalStorage<(id: string) => Promise<boolean>>()
+export function withControlPane<T>(check: (id: string) => Promise<boolean>, run: () => Promise<T>): Promise<T> {
+  return beforeControlKey.run(check, run)
+}
+
+async function runCommand(
   argv: string[],
   timeoutMs = 8000,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const check = beforeControlKey.getStore()
+  if (argv[1] === 'send-keys' && check && !await check(argv[3])) throw Error('找不到原來的主對話那一格')
   return new Promise(resolve => {
     const proc = spawn(argv[0], argv.slice(1), { stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
@@ -129,7 +138,7 @@ export async function controlPaneId(tmux: string): Promise<string> {
 async function tmuxSendKeys(text: string, paneId: string, clearFirst = false): Promise<void> {
   requirePaneId(paneId)
   if (clearFirst) {
-    await runCommand(['tmux', 'send-keys', '-t', paneId, 'C-u'])
+    await tmuxSendCtrlKey('C-u', paneId)
     await new Promise(r => setTimeout(r, 100))  // let the TUI apply the clear before typing
   }
   const { exitCode, stderr } = await runCommand(
@@ -138,6 +147,30 @@ async function tmuxSendKeys(text: string, paneId: string, clearFirst = false): P
   if (exitCode !== 0) {
     throw new Error(`tmux send-keys failed (${exitCode}): ${stderr.trim().slice(0, 200)}`)
   }
+}
+
+// A tmux client can issue send-keys without updating client_activity. Arm a one-shot
+// pane-local hook in the same command queue as our submission. Any subsequent send,
+// including one by another process, consumes the marker before a confirmation can run.
+const pressHook = 'after-send-keys[28154]'
+async function modelPressAvailable(id: string): Promise<boolean> {
+  const hooks = await runCommand(['tmux', 'show-options', '-Ap', '-t', requirePaneId(id), 'after-send-keys'])
+  return hooks.exitCode === 0 && hooks.stdout.trim().split('\n').every(line =>
+    line === 'after-send-keys' || (line.startsWith(pressHook + ' ') && line.includes('@crab_model_press')))
+}
+async function sendModelCommand(id: string, target: string, arm: boolean): Promise<{ press: string }> {
+  const press = randomUUID()
+  const argv = ['tmux', 'send-keys', '-t', requirePaneId(id), '/model ' + target, 'Enter']
+  if (arm) argv.push(';', 'set-option', '-p', '-t', id, '@crab_model_press', press, ';', 'set-hook', '-p', '-t', id,
+    pressHook, `set-option -pu -t ${id} @crab_model_press ; set-hook -pu -t ${id} ${pressHook}`)
+  const result = await runCommand(argv)
+  if (result.exitCode !== 0) throw Error('tmux 未確認送出 /model')
+  return { press }
+}
+async function pressModelConfirmation(id: string, key: 'Escape' | 'Enter', press: string): Promise<void> {
+  const result = await runCommand(['tmux', 'if-shell', '-F', '-t', requirePaneId(id), `#{==:#{@crab_model_press},${press}}`,
+    `send-keys -t ${id} ${key}`, 'display-message -p expired'])
+  if (result.exitCode !== 0 || result.stdout.trim()) throw Error('確認框的送鍵權已失效')
 }
 
 /** tmux send a single control key like C-c (Ctrl+C). */
@@ -534,15 +567,16 @@ export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReco
     type: async (target, submit, pane) => {
       const id = pane.paneId
       if (!id || !/^%\d+$/.test(id)) return false
+      const arm = await modelPressAvailable(id)
       const fresh = await d.pane()
-      if (!fresh || fresh.paneId !== id) return '主對話 pane 上線'
+      if (!fresh || fresh.paneId !== id || fresh.binding !== pane.binding) return '主對話 pane 上線'
       if (!fresh.idle) return fresh.typing || fresh.turn || fresh.menuTitle || '主對話輸入框就緒'
       if (!submit()) return false
-      await tmuxSendKeys(`/model ${target}`, id)
-      return true
+      return sendModelCommand(id, target, arm)
     },
-    key: async (key, pane) => {
-      if (pane.paneId && /^%\d+$/.test(pane.paneId)) await tmuxSendCtrlKey(key, pane.paneId)
+    key: async (key, pane, press) => {
+      if (!press) throw Error('確認框的送鍵權已失效')
+      await pressModelConfirmation(requirePaneId(pane.paneId), key, press)
     },
     occupied: () => switchInFlight.has(d.tmux),
     globalModel: readGlobalDefaultModel,
@@ -647,7 +681,7 @@ async function runTuiSwitchCommand(opts: {
     const snap = await binding.look(modelMain)
     if (!snap || snap.inMode || !snap.sessionName || !isClaudeCmd(snap.cmd)) return null
     const attended = await recentTerminalInput(snap.sessionName)
-    return modelPane(snap.visible, { idle: true, attended }, snap.paneId, snap.visibleAnsi)
+    return modelPane(snap.visible, { idle: true, attended, modelPress: snap.modelPress }, snap.paneId, snap.visibleAnsi)
   }
   const t0 = Date.now()
   const full = `${cmd} ${value}`
@@ -701,8 +735,14 @@ async function runTuiSwitchCommand(opts: {
     if (effortScoped) effortSnap = readGlobalEffortSnapshot()
     const fence = isModel ? markTranscript(transcriptPath) : undefined
     const typedAt = Date.now()
+    let press: string | undefined
+    if (isModel) {
+      const arm = await modelPressAvailable(tmuxName)
+      const last = await personalPane()
+      if (!last?.idle || last.paneId !== tmuxName) throw Error('主對話輸入框已改變')
+      press = (await sendModelCommand(tmuxName, value, arm)).press
+    } else await tmuxSendKeys(full, tmuxName, true)
     submittedSwitches.set(opts.tmuxName, { paneId: tmuxName, command: cmd })
-    await tmuxSendKeys(full, tmuxName, !isModel)
 
     // The model is confirmed in this target's transcript. Effort also has a visible CLI acknowledgment.
     let deadline = Date.now() + SWITCH_VERIFY_MS
@@ -717,20 +757,21 @@ async function runTuiSwitchCommand(opts: {
       if (isModel) {
         const pane = await personalPane()
         if (!pane || pane.paneId !== tmuxName) throw Error('指定對話的 pane 已更換')
-        if (pane.typing || pane.turn) continue
-        if (!confirmedPicker && pane.picker?.command === '/model') {
+        const main = records.read(transcriptPath), cur = main?.current, command = main?.command
+        if (pane.modelPress !== press || pane.typing || pane.turn || pane.picker?.command !== '/model' ||
+            !main || (main.localPos && records.after(fence, main.localPos))) { press = undefined; submittedSwitches.delete(opts.tmuxName) }
+        if (press && !confirmedPicker && pane.picker?.command === '/model') {
           const fresh = await personalPane()
-          if (!fresh || fresh.paneId !== tmuxName || fresh.typing || fresh.turn || fresh.picker?.command !== '/model' ||
+          if (!fresh || fresh.modelPress !== press || fresh.paneId !== tmuxName || fresh.typing || fresh.turn || fresh.picker?.command !== '/model' ||
               fresh.picker.target !== pane.picker.target || fresh.picker.yesSelected !== pane.picker.yesSelected) continue
           if (!confirmSelected(fresh.picker, cmd, value)) {
-            await tmuxSendCtrlKey('Escape', tmuxName)
+            await pressModelConfirmation(tmuxName, 'Escape', press)
             await notify(`⚠️ 確認選單未選中要求的 ${value}，已按 Esc。`)
             return
           }
-          await tmuxSendCtrlKey('Enter', tmuxName)
+          await pressModelConfirmation(tmuxName, 'Enter', press)
           confirmedPicker = true
         }
-        const main = records.read(transcriptPath), cur = main?.current, command = main?.command
         const set = command?.value === value && command.at >= typedAt && records.after(fence, command.pos) && command.proof
         if (cur && ((set && selectionMatches(set.model, cur.model)) ||
             (cur.kind === 'run' && cur.at >= typedAt && records.after(fence, cur.pos) && selectionMatches(value, cur.model)))) {
@@ -1141,6 +1182,13 @@ const CODEX_GATE_TUI_CMD = '/codex:setup --enable-review-gate'
 /** Names of all shared TUI commands, for help text + roamer's unknown-command branch. */
 export function sharedTuiCommands(): string[] {
   return ['/input', '/codexgate', ...SHARED_TUI_SENDABLE, ...SHARED_TUI_SENDABLE_WITH_ARG, ...Object.keys(SHARED_TUI_CTRL_KEY)].sort()
+}
+
+/** Fixed connector commands that will type into the main pane. Bare picker commands only open a chat menu. */
+export function needsMainControlPane(text: string): boolean {
+  const [cmd, arg] = text.trim().toLowerCase().split(/\s+/, 2)
+  return (SHARED_TUI_SENDABLE.has(cmd) && cmd !== '/help') || cmd in SHARED_TUI_CTRL_KEY || cmd === '/resume_previous' ||
+    cmd === '/codexgate' || ((cmd === '/input' || cmd === '/effort') && !!arg)
 }
 
 /**

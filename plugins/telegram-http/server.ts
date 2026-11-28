@@ -37,7 +37,7 @@ import {
   isControlEnabled,
   controlCommandsForBotApi, sharedTuiCommands,
   controlStatusText,
-  startLoginExpiredWatchdog, startModelControl, requestFixedModel, controlPaneId, useControlPane, ownsSwitchPicker, recordIdle,
+  startLoginExpiredWatchdog, startModelControl, requestFixedModel, needsMainControlPane, withControlPane, controlPaneId, useControlPane, ownsSwitchPicker, recordIdle,
   usePaneRecord,
   type WatchTarget,
   type InlineButton,
@@ -67,7 +67,7 @@ import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, is
 import { ScreenStatus, Since, composeRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { modelPane } from './model-reconciler.ts'
 import { limitOptions, pickContinueOption } from './switch-picker.ts'
-import { recentTerminalInput, MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
+import { terminalActivity, MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
 import { ItemPeek, itemRef, type ItemRef, type InboxItem } from './onsen-items.ts'
@@ -3115,7 +3115,7 @@ const ownPaneReader: PaneReader | null = ownPaneTmux ? new PaneReader(ownPaneTmu
 async function ownControlLook(maxAge: number): Promise<PaneLook | null> {
   const look = await ownPaneReader?.fresh(maxAge)
   const main = modelIdentity?.()
-  if (!look || (main && (look.mainSessionId !== main.sessionId || boundModelMain?.pid !== main.pid))) return null
+  if (!look || (CONNECTOR && (!main || look.mainSessionId !== main.sessionId || look.mainPid !== main.pid || (main.paneId && main.paneId !== look.paneId)))) return null
   return look
 }
 if (ownPaneReader) useControlPane(async () => (await ownControlLook(0))?.paneId)
@@ -4509,7 +4509,8 @@ if (CONNECTOR && ownPaneReader) {
   startModelControl({
     agent: ONSEN_AGENT, tmux: ownPaneTmux, workspace: AGENT_WORKSPACE_DIR, stateDir: STATE_DIR, wallDir: wallDir(),
     pane: async () => {
-      const attended = await recentTerminalInput(ownPaneTmux).catch(() => true)
+      const activityAt = await terminalActivity(ownPaneTmux).catch(() => null)
+      const attended = activityAt === null || Date.now() - activityAt < 121_000
       const l = await mainModelLook()
       if (!l) return null
       const r = ownRecordOf?.(l)?.view
@@ -4518,7 +4519,8 @@ if (CONNECTOR && ownPaneReader) {
       const detail = r?.detail ?? {}
       const menu = typeof detail.waitingFor === 'string' && detail.waitingFor !== 'none' ? detail.waitingFor : undefined
       return modelPane(l.visible, { idle: r ? recordIdle(r) : !turn, turn: turn || (r?.state === 'busy' ? '目前回合' : undefined),
-        menu, typed: detail.input_typed === true, attended }, l.paneId, l.visibleAnsi)
+        menu, typed: detail.input_typed === true, attended, activityAt: activityAt ?? undefined,
+        binding: JSON.stringify([l.mainSessionId, l.mainPid]), modelPress: l.modelPress || undefined }, l.paneId, l.visibleAnsi)
     },
     transcript: () => {
       const main = modelIdentity?.()
@@ -4920,8 +4922,26 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
     // message whose text is one), with today's handler; one it does not know goes on as a message
     const thread = CONNECTOR ? await connectorThreadOf(p, c, chat) : undefined
     const commandText = controlCommandText(String(p.text ?? ''))
-    if (CONNECTOR && (p.kind === 'command' || /^\/[A-Za-z]/.test(commandText.trim()))
-      && await connectorCommand(commandText, chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id))) {
+    const run = () => connectorCommand(commandText, chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread,
+      p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id))
+    let handle = run
+    if (CONNECTOR && isControlEnabled() && needsMainControlPane(commandText)) {
+      const original = await ownControlLook(0)
+      if (!original?.paneId) {
+        const notice = `control-wait:${own}`
+        if (!inboundStore.isDone(notice)) {
+          await connectorReply({ chat, sender: 'system:control', text: '🕐 找不到主對話那一格，正在等主對話確認，等到就執行。',
+            idemKey: `c:${ONSEN_AGENT}:${notice}`, redact: [], rich: false, files: [] })
+          inboundStore.finish([notice])
+        }
+        return { code: 409, json: { busy: true } }
+      }
+      handle = () => withControlPane(async id => {
+        const live = await ownControlLook(0)
+        return id === original.paneId && live?.paneId === id && live?.mainSessionId === original.mainSessionId && live?.mainPid === original.mainPid
+      }, run)
+    }
+    if (CONNECTOR && (p.kind === 'command' || /^\/[A-Za-z]/.test(commandText.trim())) && await handle()) {
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} is a command; the connector handled it itself`)
       return { code: 200, json: { delivered: true, handled_here: true } }

@@ -194,7 +194,7 @@ test('invalid or mismatched registration never sends keys or replaces a manifest
   expect(r.keys).toEqual([]); expect(r.registration().model).toBe('old')
 })
 
-test('a matching confirmation arriving after another long turn still receives Enter', async () => {
+test('a new confirmation after a return to the prompt and another turn belongs to the terminal', async () => {
   const r = rig(); r.opens = ''
   await r.request(); await r.ticks(2)
   r.busy = true; r.now += 20 * 60_000
@@ -202,8 +202,8 @@ test('a matching confirmation arriving after another long turn still receives En
   expect(r.keys).toEqual(['/model ' + opus])
   r.busy = false; r.opens = 'Opus 5.5'; r.screen = confirm(r.opens)
   await r.ticks(4)
-  expect(r.keys).toEqual(['/model ' + opus, 'Enter'])
-  expect(r.restarts).toBe(0); expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(1)
+  expect(r.keys).toEqual(['/model ' + opus])
+  expect(r.restarts).toBe(0); expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(0)
 })
 
 test('the fact uses the wall key and the UTC confirmation time; idle polls and repeated requests keep it intact', async () => {
@@ -722,4 +722,51 @@ test('TG and terminal selections retain only the base model on restart', async (
     expect(r.readFact().model).toBe(opus)
     expect(r.keys).toEqual(source === 'telegram' ? ['/model '+opus+'[1m]','Enter'] : [])
   }
+})
+
+test('stderr, terminal input, a failed send, a different binding or a restart revokes both confirmation keys', async () => {
+  for (const cause of ['stderr','user','failed','rebound','restart','prompt','other keys']) {
+    for (const label of ['Opus 5.5','Sonnet 4.6']) {
+      const r = rig(); let binding = 'main-1', attended = false, mark: string | undefined
+      const type = r.io.type
+      r.io.type = async (...args) => {
+        await type(...args)
+        if (cause === 'failed') throw Error('send failed')
+        mark = 'my command'
+        return {press:mark}
+      }
+      r.io.pane = async () => modelPane(r.screen,{idle:true,binding,attended,modelPress:mark},'%91')
+      await r.request(); await r.ticks()
+      if (cause === 'stderr') {
+        r.record({type:'user',message:{content:'<command-name>/model</command-name><command-args>'+opus+'</command-args>'}})
+        r.record({type:'user',message:{content:'<local-command-stderr>error</local-command-stderr>'}})
+      } else if (cause === 'user') attended = true
+      else if (cause === 'rebound') binding = 'main-2'
+      else if (cause === 'restart') r.reopen()
+      else if (cause === 'prompt') r.screen = prompt('Fable 5.2')
+      else if (cause === 'other keys') mark = undefined
+      r.screen = cause === 'prompt' ? r.screen : confirm(label)
+      await r.ticks()
+      r.screen = confirm(label); binding = 'main-1'; attended = false
+      await r.ticks(125)
+      expect(r.keys).toEqual(['/model '+opus])
+      expect(r.replies).toHaveLength(1)
+      expect(r.replies[0]).toContain(cause === 'failed' ? '未確認' : '正在等')
+    }
+  }
+})
+
+test('terminal input after a confirmed return bounds an unrecorded old send, including after reboot', async () => {
+  const r = rig(); r.opens = ''
+  await r.request(); await r.ticks(2)
+  await r.request(null); r.useModel(fable,r.now+1); await r.ticks(3)
+  r.now += 3600_000; r.reopen(); await r.ticks()
+  const activityAt = r.now
+  r.io.pane = async () => modelPane(r.screen,{idle:true,attended:true,activityAt},'%91')
+  localSelection(r)
+  await r.ticks(3)
+  expect(r.registration().model_override).toBe(opus)
+  expect(r.readFact().source).toBe('tmux-model')
+  expect(r.replies.at(-1)).toContain('✅')
+  expect(r.keys).toEqual(['/model '+opus])
 })

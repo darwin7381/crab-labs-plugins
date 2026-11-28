@@ -21,7 +21,7 @@ export type PaneLook = {
   seq: number
   /** pane_current_command, pane_in_mode, pane_current_path */
   cmd: string; inMode: boolean; path: string
-  paneId?: string; panePid?: number; sessionName?: string; mainSessionId?: string
+  paneId?: string; panePid?: number; mainPid?: number; modelPress?: string; sessionName?: string; mainSessionId?: string
   /** the visible rows, escapes stripped: `capture-pane -p` */
   visible: string
   /** the visible rows as captured, with escapes */
@@ -50,7 +50,7 @@ export function splitVisible(out: string, height: number): { scrollback: string;
 export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?: number; socket?: string } = {}): Promise<Snap | null> {
   const scrollback = o.scrollback ?? 60, timeoutMs = o.timeoutMs ?? 3000
   const pre = o.socket ? ['-S', o.socket] : []
-  const argv = [...pre, '-u', 'display-message', '-p', '-t', tmux, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}\t#{pane_height}\t#{pane_id}\t#{pane_pid}\t#{session_name}', ';',
+  const argv = [...pre, '-u', 'display-message', '-p', '-t', tmux, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}\t#{pane_height}\t#{pane_id}\t#{pane_pid}\t#{session_name}\t#{@crab_model_press}', ';',
     'capture-pane', '-p', '-e', ...(scrollback > 0 ? ['-S', `-${scrollback}`] : []), '-t', tmux]
   return new Promise(resolve => {
     let out = '', done = false
@@ -69,7 +69,7 @@ export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?:
       const h = parseInt(head[3]!, 10)
       const ansi = splitVisible(out.slice(i + 1), h)
       end({ cmd: head[0]!.trim(), inMode: head[1] === '1', path: head[2] ?? '',
-        ...(head[4] ? { paneId: head[4], panePid: Number(head[5]), sessionName: head[6] } : {}), visibleAnsi: ansi.visible, visible: stripAnsi(ansi.visible),
+        ...(head[4] ? { paneId: head[4], panePid: Number(head[5]), sessionName: head[6], modelPress: head[7] } : {}), visibleAnsi: ansi.visible, visible: stripAnsi(ansi.visible),
         text: stripAnsi(ansi.scrollback ? `${ansi.scrollback}\n${ansi.visible}` : ansi.visible) })
     })
   })
@@ -90,12 +90,14 @@ export async function resolvePaneId(target: string): Promise<string> {
 }
 
 /** tmux updates client_activity on attached client input, including keys in another split of this session. */
-export async function recentTerminalInput(session: string): Promise<boolean> {
+export async function terminalActivity(session: string): Promise<number> {
   const { stdout } = await execTmux('tmux', ['-u', 'list-clients', '-t', `=${session}`, '-F', '#{client_activity}',
     ';', 'display-message', '-p', '-t', `=${session}:`, '#{?session_last_attached,#{session_activity},0}'], { timeout: 3000 })
   // tmux truncates these timestamps to seconds. Wait through the last possible second of input.
-  const now = Date.now()
-  return stdout.trim().split(/\s+/).some(t => Number(t) > 0 && now < (Number(t) + 121) * 1000)
+  return Math.max(0, ...stdout.trim().split(/\s+/).map(t => Number(t) || 0)) * 1000
+}
+export async function recentTerminalInput(session: string): Promise<boolean> {
+  return Date.now() - await terminalActivity(session) < 121_000
 }
 
 /** Bind the registered Claude PID to the pane process (possibly its parent shell).
@@ -135,7 +137,7 @@ export class MainPaneBinding {
       this.pin = null
       return null
     }
-    return { ...snap, mainSessionId: main.sessionId }
+    return { ...snap, mainSessionId: main.sessionId, mainPid: main.pid }
   }
 }
 

@@ -32,12 +32,16 @@ function scriptedPane(root: string): void {
   write('bin/tmux', `#!/bin/sh
 phase=$(cat "$TEST_PANE/phase")
 case " $* " in
+  *" show-options "*) echo after-send-keys;;
+  *" if-shell "*) [ "$(cat "$TEST_PANE/mark")" = "$(echo "$5" | sed 's/.*,//;s/}.*//')" ] || { echo expired; exit 0; }
+    echo Enter >> "$TEST_PANE/keys"; echo new > "$TEST_PANE/phase"; : > "$TEST_PANE/mark";;
   *" list-clients "*) cat "$TEST_PANE/activity";;
   *" list-panes "*) printf 'test-main\\t%%91\\t%s\\n' "$TEST_PID";;
   *" display-message "*" capture-pane "*) case " $* " in *" -t %91 "*) :;; *) cat "$TEST_PANE/new"; exit 0;; esac
-    printf '2.1.332\\t0\\t/test\\t24\\t%%91\\t%s\\ttest-main\\n' "$TEST_PID"; cat "$TEST_PANE/$phase"; printf '\\n';;
+    printf '2.1.332\\t0\\t/test\\t24\\t%%91\\t%s\\ttest-main\\t%s\\n' "$TEST_PID" "$(cat "$TEST_PANE/mark" 2>/dev/null)"; cat "$TEST_PANE/$phase"; printf '\\n';;
   *" capture-pane "*) cat "$TEST_PANE/$phase";;
-  *" send-keys "*) [ "$3" = "%91" ] || exit 23; shift 3; echo "$*" >> "$TEST_PANE/keys"
+  *" send-keys "*) [ "$3" = "%91" ] || exit 23; shift 3
+    if [ "$3" = ";" ]; then echo "$1 $2" >> "$TEST_PANE/keys"; echo "$9" > "$TEST_PANE/mark"; set -- "$1" "$2"; else echo "$*" >> "$TEST_PANE/keys"; fi
     case "$phase:$*" in
       'limit2:Up') echo limit1 > "$TEST_PANE/phase";;
       'limit1:Enter') if [ -f "$TEST_PANE/hold-draft" ]; then echo draft; else echo old; fi > "$TEST_PANE/phase";;

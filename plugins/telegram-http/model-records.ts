@@ -17,6 +17,7 @@ function apiId(value: unknown): string | null {
 export class ModelRecords {
   current: ModelEvidence | null = null
   command: Command | null = null
+  localPos = 0
   private awaitingOutput = false
   record(r: any, pos: number, issued?: (value: string, at: number) => boolean): void {
     if (!r || r.isSidechain || r.isApiErrorMessage || (r.querySource && r.querySource !== 'repl_main_thread')) return
@@ -25,6 +26,7 @@ export class ModelRecords {
     const content = r.message?.content
     const text = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' ? content[0].text : content
     if (r.type === 'user' && typeof text === 'string') {
+      if (/^<(?:command-name|local-command-std(?:out|err))>/.test(text)) this.localPos = pos
       if (text.startsWith('<command-name>')) {
         this.awaitingOutput = false
         if (this.command && !this.command.proof && !text.startsWith('<command-name>/model</command-name>')) this.command = null

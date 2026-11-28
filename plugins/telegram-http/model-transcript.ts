@@ -6,7 +6,7 @@ import { ModelRecords } from './model-records.ts'
 import { validModel } from './switch-picker.ts'
 
 export type TranscriptMark = { path: string; ino: number; size: number }
-type Submission = { path: string | null; target: string; at: number; fence?: TranscriptMark; seen?: { ino: number; pos: number } }
+type Submission = { path: string | null; target: string; at: number; fence?: TranscriptMark; humanAt?: number; seen?: { ino: number; pos: number } }
 export function markTranscript(path: string | null): TranscriptMark | undefined {
   if (path) try { const s = statSync(path); return { path, ino: s.ino, size: s.size } } catch {}
 }
@@ -25,6 +25,17 @@ export class ModelTranscript {
   }
   sent(path: string | null, target: string, at: number, fence?: TranscriptMark): void {
     this.issued.push({ path, target, at, fence })
+  }
+  // Client input after this send bounds its claim on as-yet unseen CLI records.
+  humanInput(path: string, at: number): boolean {
+    let changed = false
+    for (const s of this.issued) {
+      if (s.path === path && !s.seen && !s.humanAt && at > s.at) { s.humanAt = at; changed = true }
+    }
+    return changed
+  }
+  claimedAt(path: string, pos: number): number | undefined {
+    return this.issued.find(s => s.path === path && s.seen?.ino === this.inode && s.seen.pos === pos)?.at
   }
   after(mark: TranscriptMark | undefined, pos: number): boolean {
     return !mark || mark.path !== this.file || mark.ino !== this.inode || pos > mark.size
@@ -55,7 +66,7 @@ export class ModelTranscript {
               const row = JSON.parse(bytes.toString('utf8', start, end))
               const pos = this.offset - bytes.length + end + 1
               if (!row.sessionId || row.sessionId === sid) this.records.record(row, pos, (value, at) => {
-                const sent = this.issued.find(x => x.path === path && x.target === value && at >= x.at &&
+                const sent = this.issued.find(x => x.path === path && x.target === value && at >= x.at && (!x.humanAt || at < x.humanAt) &&
                   (!x.fence || x.fence.ino === this.inode) &&
                   this.after(x.fence, pos) && (!x.seen || (x.seen.ino === this.inode && x.seen.pos === pos)))
                 if (!sent) return false
