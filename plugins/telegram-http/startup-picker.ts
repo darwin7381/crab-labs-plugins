@@ -213,7 +213,7 @@ export type DriveResult = 'ok' | 'gone' | 'stuck'
  */
 /** `capture`: how the pane is read before and after the keys; it throws when the pane cannot be read (default: capture-pane, its exit code checked). The
  *  daemon's own pane is read through pane-look's one capture (WO-168) */
-export async function driveStartupPicker(tmux: string, idx: number, expectKey: string, capture: (tmux: string) => Promise<string> = captureOrThrow, expected?: DetectedPicker): Promise<DriveResult> {
+export async function driveStartupPicker(tmux: string, idx: number, expectKey: string, capture: (tmux: string) => Promise<string> = captureOrThrow, expected?: DetectedPicker, beforeEnter?: () => boolean): Promise<DriveResult> {
   const id = capture === captureOrThrow ? await controlPaneId(tmux) : requirePaneId(tmux)
   const pane = await capture(id)
   const live = detectStartupPicker(pane)
@@ -237,6 +237,7 @@ export async function driveStartupPicker(tmux: string, idx: number, expectKey: s
   if (!samePicker(live, detectStartupPicker(ready))) return 'gone'
   const selected = cursor(ready)
   if (start && (Number(selected?.[1]) !== idx + 1 || selected?.[2] !== live.options[idx])) return 'stuck'
+  if (beforeEnter && !beforeEnter()) return 'gone'
   if ((await runCommand(['tmux', 'send-keys', '-t', id, 'Enter'])).exitCode !== 0) return 'stuck'
   for (let attempt = 0; attempt < 6; attempt++) {
     await new Promise((r) => setTimeout(r, 400))

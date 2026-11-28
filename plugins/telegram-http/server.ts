@@ -1928,7 +1928,7 @@ async function applyPermissionControl(p: PermPrompt, h: Onsen.ActionHandle, c: O
 //    another menu or none (two looks) is on its pane. Roamer targets: only menus (their permission prompts are not tied to a pane here)
 /** a menu as the relay found it (startup-picker.ts SurfaceSpec.picker) */
 type PickerSpec = NonNullable<SurfaceSpec['picker']>
-type PickerAsk = PickerSpec & { h: Onsen.ActionHandle; opened: number; ended: boolean; pressing?: boolean; driving?: boolean }
+type PickerAsk = PickerSpec & { h: Onsen.ActionHandle; opened: number; ended: boolean; pressing?: boolean; submitted?: boolean }
 /** tmux → the menu on it this daemon asked about in Onsen (the newest) */
 const pickerAsks = new Map<string, PickerAsk>()
 const PICKER_PERM_GRACE_MS = Number(process.env.ONSEN_PICKER_PERM_GRACE_MS) || 2000
@@ -1989,7 +1989,7 @@ function openPickerAsk(pk: PickerSpec, title: string): void {
   log('info', `startup picker '${pk.key}' on pane ${pk.tmux}: asked in Onsen as an Action (${options.length} options)`)
 }
 function expirePicker(pa: PickerAsk): void {
-  if (pa.ended || pa.driving) return
+  if (pa.ended || pa.submitted) return
   pa.ended = true
   const note = '無法持續確認是原來那一次提問，已取消這個按鈕。請從目前的選單重新選擇。'
   onsenActions?.cancel(pa.h, note)
@@ -1998,7 +1998,7 @@ function expirePicker(pa: PickerAsk): void {
 }
 /** The saved pane may still be observed while registry identity is unresolved. It cannot receive keys. */
 async function observeOriginalPicker(pa: PickerAsk): Promise<void> {
-  if (pa.ended || pa.driving) return
+  if (pa.ended || pa.submitted) return
   const text = pa.paneId ? await capturePane(pa.paneId).catch(() => '') : ''
   if (!samePicker(pa, detectStartupPicker(text))) expirePicker(pa)
 }
@@ -2017,15 +2017,23 @@ async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen
     if (pa.paneId) {
       const own = ownPaneReader && pa.tmux === ownPaneTmux
       const capture = async (id: string) => {
-        if (!own) return await controlPaneId(pa.tmux) === id ? capturePane(id) : ''
+        if (pa.ended) return ''
+        if (!own) {
+          const screen = await controlPaneId(pa.tmux) === id ? await capturePane(id) : ''
+          return pa.ended ? '' : screen
+        }
         const live = await ownControlLook(0)
         if (!live) throw Error('找不到主對話那一格')
-        return live.paneId === id && live.mainSessionId === pa.mainSessionId && live.mainPid === pa.mainPid ? live.visible : ''
+        return !pa.ended && live.paneId === id && live.mainSessionId === pa.mainSessionId && live.mainPid === pa.mainPid ? live.visible : ''
       }
       if (own && CONNECTOR) await waitForActionMain(c.action_id, () => !pa.ended, () => observeOriginalPicker(pa))
       if (pa.ended) return false
-      pa.driving = true
-      res = await driveStartupPicker(pa.paneId, idx, pa.key, capture, pa)
+      res = await driveStartupPicker(pa.paneId, idx, pa.key, capture, pa, () => {
+        if (pa.ended) return false
+        pa.submitted = true
+        return true
+      })
+      if (pa.ended) return false
     }
   }
   catch (e) {
