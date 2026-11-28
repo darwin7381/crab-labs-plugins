@@ -836,6 +836,18 @@ test('one old prompt frame after submission preserves the owned question; a posi
   }
 })
 
+test('a first submission keeps its authority through a blank redraw longer than the retry interval', async () => {
+  const r = rig(); r.busy = true; r.opens = ''
+  await r.request(); r.busy = false; await r.ticks(2)
+  r.screen = ''; await r.ticks(20)
+  expect(r.keys).toEqual(['/model '+opus])
+  expect(r.replies).toHaveLength(1)
+  r.opens = 'Opus 5.5'; r.screen = confirm(r.opens); await r.ticks(3)
+  expect(r.keys).toEqual(['/model '+opus,'Enter'])
+  expect(r.replies.map(m => m.startsWith('✅'))).toEqual([false,true])
+  expect(r.registration().model_override).toBe(opus)
+})
+
 test('a base-model turn before submission or after it cannot verify a requested 1m window', async () => {
   const r = rig(); r.busy = true; r.opens = ''
   await r.request(fable+'[1m]'); r.useModel(fable); await r.ticks(10)

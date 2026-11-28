@@ -347,7 +347,9 @@ export class ModelReconciler {
       }
       if (this.job?.typed && this.now() - this.job.typed >= VERIFY_MS) {
         const twice = this.job.attempts >= 2
-        if (twice || !this.lastIdle) this.stop(this.job, `${twice ? '兩次送出後' : '送出後'}仍缺少主對話證據，需要你處理。目前畫面：${this.screen}。請核對後重選，需要重開時請送 /restart。`)
+        const answer = this.job.answer
+        const verifyingAnswer = answer?.typed === this.job.typed && this.now() - answer.at < VERIFY_MS
+        if (twice || (!this.confirmation && !this.lastIdle && !verifyingAnswer)) this.stop(this.job, `${twice ? '兩次送出後' : '送出後'}仍缺少主對話證據，需要你處理。目前畫面：${this.screen}。請核對後重選，需要重開時請送 /restart。`)
       }
       await this.deliver()
     } finally { this.active = false }
