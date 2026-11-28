@@ -1818,7 +1818,7 @@ for (const take of [false, true]) test('C2 inbox scheduler start receipt on ' + 
   expect(acks()).toHaveLength(take ? 0 : 1)
 })
 
-test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main CLI'])('a normal schedule ends with a factual result (%s)', async route => {
+test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main CLI', 'main CLI equals'])('a normal schedule ends with a factual result (%s)', async route => {
   const { d, client, offers, hook } = await connectedMain(root => ({ ...scriptedLane(root), LANES_CLOSE_GRACE_MS: '100' }))
   const run = '764', id = '8612', summary = 'Checked the two snapshots.'
   d.f.scheduleCalls.set(id, { id, run, result: null })
@@ -1834,8 +1834,9 @@ test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main
     await waitFor(() => row.claim?.session_id === 'main')
     if (route === 'main receipt') {
       expect(JSON.stringify((await client.callTool({ name: 'receipt', arguments: { run_id: run, outcome: 'done', summary } })).content)).toContain('Call result queued')
-    } else if (route === 'main CLI') {
-      const answer = await hook('PreToolUse', { tool_name: 'Bash', tool_input: { command: `./bin/btcc-receipt complete ${run} --outcome ok --note "${summary}"` } })
+    } else if (route.startsWith('main CLI')) {
+      const args = route === 'main CLI equals' ? `--outcome=failed --note="${summary}"` : `--outcome ok --note "${summary}"`
+      const answer = await hook('PreToolUse', { tool_name: 'Bash', tool_input: { command: `./bin/btcc-receipt complete ${run} ${args}` } })
       expect(answer.deny).toContain('Call result queued')
     }
     await hook('Stop', { phase: 'final' })
@@ -1846,7 +1847,7 @@ test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main
     expect(result.body.text).toContain('沒有回執')
     expect(result.body.text).toContain(run)
     expect(result.outcome).toBeUndefined()
-  } else expect(result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: summary } })
+  } else expect(result).toEqual({ outcome: route === 'main CLI equals' ? 'failed' : 'ok', body: { format: 'markdown', text: summary } })
   const put = d.f.calls.findIndex(c => c.path === '/v1/calls/' + id + '/state')
   expect(put).toBeGreaterThanOrEqual(0)
   expect(d.f.calls.findIndex(c => c.path.endsWith('/' + row.id + '/report') && c.body.outcome === 'completed')).toBeGreaterThan(put)

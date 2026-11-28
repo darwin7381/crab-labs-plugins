@@ -8165,7 +8165,11 @@ export function mainToolGate(name: string, input: any): string | null {
     const commands = shellCommands(command), words = commands[0] ?? []
     if (commands.length !== 1 || !/(?:^|\/)btcc-receipt$/.test(words[0] ?? '') || words[1] !== 'complete')
       return '請單獨執行 btcc-receipt complete，或使用 receipt 工具提交回執。'
-    const option = (flag: string) => { const i = words.indexOf(flag, 2); return i < 0 ? undefined : words[i + 1] }
+    const option = (flag: string) => {
+      const i = words.findIndex((word, index) => index >= 2 && (word === flag || word.startsWith(flag + '=')))
+      if (i === -1) return undefined
+      return words[i] === flag ? words[i + 1] : words[i]!.slice(flag.length + 1)
+    }
     return mainReceipt({ run_id: [...runs][0], outcome: option('--outcome'), summary: option('--note') })
   }
   for (const run of runs) {       // 1.41.1: a mention is not a call (Chiron mail #11236)
