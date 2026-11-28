@@ -52,6 +52,22 @@ test('boot cuts unbound and in-session claims once and replays a previously reco
   restored.stop()
 })
 
+test('an incoming answer carries the original caller’s Call and remains deliverable after that Call ends', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const row = r.f.add('incoming-answer', 'call', { from: 'eve', call_id: '411', refs: [{ kind: 'call', value: '411' }],
+    payload: { text: 'here is the answer', no_reply: true } })
+  r.f.callLookups.set('411', { status: 200, state: 'completed' })
+  await r.receiver.receive([itemRef(row)])
+  expect(await r.claims.checkMainCall(row.id)).toBe('open')
+  r.claims.bind(row.id, 'main', 'answer-turn')
+  expect(r.claims.recordTurnResult(row.id, 'answer-turn', { outcome: 'ok' })).toBe(false)
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  expect(row.state).toBe('completed')
+  expect(r.f.calls.some(c => c.path.startsWith('/v1/calls/411'))).toBe(false)
+})
+
 test('old completed claims lacking a receipt expire after two observations across restart', async () => {
   const r = rig()
   await r.mode.probe()

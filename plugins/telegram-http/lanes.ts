@@ -7313,7 +7313,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       if (takingItems() && itemReceiver) {
         const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), stripMarkup(receiptText), steps)
         for (const ev of runEvents(queue.get(tok.evId))) {
-          if (!ev.call_id) continue
+          if (!ev.call_id || ev.answers_call === ev.call_id) continue
           for (const ref of ev.onsen_items ?? []) {
             if (ref.kind === 'schedule' || !itemReceiver.claims.owns(ref.onsen_item_id)) continue
             if (!itemReceiver.claims.recordTurnResult(ref.onsen_item_id, tok.runId, result))

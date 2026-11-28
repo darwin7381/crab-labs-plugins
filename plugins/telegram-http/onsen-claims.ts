@@ -196,7 +196,9 @@ export class Claims implements ClaimStore {
     if (this.rows[row.id]?.claim_id === claim.id) return
     const message = row.message_id ?? row.payload?.message_id
     const run = row.kind === 'schedule' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
-    this.rows[row.id] = { ...(run && { run_id: run }), ...(row.call_id && { call_id: row.call_id }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+    // A reply's call_id belongs to its addressee as caller. Its own Item still needs delivery.
+    const call = row.call_id && !row.refs.some(ref => ref.kind === 'call' && ref.value === row.call_id) ? row.call_id : null
+    this.rows[row.id] = { ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
       ...(message != null ? { message_id: String(message) } : {}) }
     this.save(); this.clock(row.id); this.changed()
   }
