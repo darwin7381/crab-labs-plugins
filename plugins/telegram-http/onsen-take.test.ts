@@ -2070,6 +2070,131 @@ test('a schedule waits through 4xx and restart for its own result while another 
   expect(client.pendingBytes()).toBe(0)
 })
 
+type ResultRoute = 'call' | 'schedule' | 'claim'
+async function pendingResult(route: ResultRoute, lookup = false) {
+  const r = rig(), id = '321', run = '882', idem = 'result-' + route
+  let row: InboxItem | undefined
+  if (route === 'claim') {
+    await r.mode.probe()
+    row = r.f.add('scheduled-item', 'schedule')
+    await r.receiver.receive([itemRef(row)])
+    r.claims.bind(row.id, 'main', 'turn')
+  }
+  r.f.scheduleCalls.set(id, { id, run, result: null })
+  const result = { outcome: 'ok' }
+  if (route === 'call') r.client.recordCall({ call_id: id, kind: 'peer_call', event: 'event', idem,
+    body: { state: 'completed', session_id: 'main', at: new Date().toISOString(), result } })
+  else r.client.recordCall({ call_id: lookup ? null : id, run_id: run, event: 'event', idem, body: { result },
+    ...(row && { claim: { item_id: row.id, claim_id: row.claim!.id } }) })
+  if (row) r.claims.report(row.id, 'completed')
+  return { ...r, id, row, idem }
+}
+
+for (const route of ['schedule', 'claim'] as const) {
+  test.each([202, 204, 206])('a ' + route + ' receipt survives lookup HTTP %i and restart until the result PUT succeeds', async status => {
+    const r = await pendingResult(route, true)
+    let lookups = 0
+    r.client.cfg.fetch = (async (url, init) => {
+      if (String(url).includes('?ref_kind=run') && ++lookups <= 2)
+        return new Response(status === 204 ? null : JSON.stringify({ items: [{ id: r.id }] }), { status })
+      return fetch(url, init)
+    }) as typeof fetch
+    const puts = () => r.f.calls.filter(c => c.path.endsWith('/' + r.id + '/state'))
+    await r.sync()
+    const restored = new OnsenClient(r.client.cfg)
+    await restored.syncNow(true)
+    await restored.syncNow()
+    expect([lookups, puts().length, restored.stats.calls_put]).toEqual([2, 0, 0])
+    expect(restored.pendingBytes()).toBeGreaterThan(0)
+    expect(existsSync(restored.rejected)).toBe(false)
+    if (r.row) expect(r.outcomes(r.row.id)).toEqual(['in_session'])
+    await restored.syncNow(true)
+    expect(puts().map(c => c.key)).toEqual([r.idem])
+    expect(restored.pendingBytes()).toBe(0)
+    if (r.row) expect(r.outcomes(r.row.id)).toEqual(['in_session', 'completed'])
+  })
+}
+
+test.each(['call', 'schedule', 'claim'] as const)('a %s result PUT returning 303 retries the original path without following its Location', async route => {
+  const r = await pendingResult(route), attempts: string[] = [], bodies: string[] = [], redirected: string[] = []
+  const endpoint = '/v1/calls/' + r.id + '/state'
+  const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    const path = new URL(req.url).pathname
+    if (req.method !== 'PUT' || path !== endpoint) {
+      redirected.push(req.method + ' ' + path)
+      return new Response(null, { status: 404 })
+    }
+    attempts.push(req.headers.get('Idempotency-Key')!)
+    bodies.push(await req.text())
+    if (attempts.length <= 2) return new Response(null, { status: 303, headers: { Location: '/gone' } })
+    return Response.json({ data: { state: 'completed' } })
+  } })
+  clean.push(() => { proxy.stop(true) })
+  r.client.cfg.fetch = ((url, init) => String(url).endsWith(endpoint)
+    ? fetch(new URL(endpoint, proxy.url), init) : fetch(url, init)) as typeof fetch
+  await r.sync()
+  const restored = new OnsenClient(r.client.cfg)
+  await restored.syncNow(true)
+  expect(redirected).toEqual([])
+  expect(restored.pendingBytes()).toBeGreaterThan(0)
+  expect(existsSync(restored.rejected)).toBe(false)
+  if (r.row) expect(r.outcomes(r.row.id)).toEqual(['in_session'])
+  await restored.syncNow(true)
+  expect(attempts).toEqual([r.idem, r.idem, r.idem])
+  expect(new Set(bodies).size).toBe(1)
+  expect(JSON.parse(bodies[0]!).result.outcome).toBe('ok')
+  expect(restored.pendingBytes()).toBe(0)
+  if (r.row) expect(r.outcomes(r.row.id)).toEqual(['in_session', 'completed'])
+})
+
+test.each([202, 204, 206, 307, 403, 429, 503, 0])('a direct result PUT retries HTTP %i or disconnect with the same key and body', async status => {
+  const r = await pendingResult('schedule'), attempts: Array<[string | null, unknown]> = []
+  r.client.cfg.fetch = (async (url, init) => {
+    attempts.push([new Headers(init?.headers).get('Idempotency-Key'), init?.body])
+    if (attempts.length === 1) {
+      if (status === 0) throw Error('disconnected')
+      return new Response(null, { status })
+    }
+    return fetch(url, init)
+  }) as typeof fetch
+  await r.sync()
+  await r.client.syncNow()
+  expect(attempts).toHaveLength(1)
+  expect(r.client.pendingBytes()).toBeGreaterThan(0)
+  expect(r.client.stats.calls_put).toBe(0)
+  expect(existsSync(r.client.rejected)).toBe(false)
+  await r.sync()
+  expect(attempts).toEqual([attempts[0]!, attempts[0]!])
+  expect(r.client.stats.calls_put).toBe(1)
+  expect(r.client.pendingBytes()).toBe(0)
+})
+
+test('cut releases the old claim while its retryable result continues after restart', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const row = r.f.add('cut-schedule', 'schedule')
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'turn')
+  r.f.scheduleCalls.set('32', { id: '32', run: '42', result: null })
+  const receipt = { claim: { item_id: row.id, claim_id: row.claim!.id }, call_id: '32', run_id: '42',
+    event: 'scheduled', idem: 'keep-after-cut', body: { result: { outcome: 'ok' } } }
+  r.client.recordCall(receipt)
+  let ready = false
+  r.client.cfg.fetch = ((url, init) => !ready && String(url).endsWith('/32/state')
+    ? Promise.resolve(new Response(null, { status: 503 })) : fetch(url, init)) as typeof fetch
+  await r.sync()
+  r.claims.cutUnfinished()
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'cut'])
+  expect(r.client.pendingBytes()).toBeGreaterThan(0)
+  ready = true
+  const restored = new OnsenClient(r.client.cfg)
+  await restored.syncNow(true)
+  expect(r.f.calls.filter(c => c.path.endsWith('/32/state')).map(c => c.key)).toEqual([receipt.idem])
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'cut'])
+  expect(restored.pendingBytes()).toBe(0)
+})
+
 test('an empty, malformed or refused run lookup keeps the result until the Call exists', async () => {
   const r = rig()
   const lookup = [Response.json({ items: [] }), new Response('{'), Response.json({ items: [{ id: {} }] }),
@@ -2120,7 +2245,29 @@ test.each([false, true])('a missing result closes its original Item across resta
   expect(r.f.calls.filter(c => c.path === '/v1/calls/999/state')).toHaveLength(1)
 })
 
-test('an old abandoned result with a held completion finishes the original claim on upgrade', async () => {
+test.each(['accepted', 'archived', 'rejection'])('a legacy %s flag cannot retire a pending result without a direct PUT', async flag => {
+  const r = await pendingResult('claim', true)
+  const file = join(r.dir, 'scheduled-results.json'), ledger = JSON.parse(readFileSync(file, 'utf8'))
+  const entry = ledger[Object.keys(ledger)[0]!]
+  entry[flag] = flag === 'rejection' ? { putId: r.id, said: 'not found', code: 'not_found' } : true
+  writeFileSync(file, JSON.stringify(ledger))
+  let attempts = 0
+  r.client.cfg.fetch = (async (url, init) => {
+    if (String(url).endsWith('/' + r.id + '/state') && ++attempts === 1) return new Response(null, { status: 503 })
+    return fetch(url, init)
+  }) as typeof fetch
+  const restored = new OnsenClient(r.client.cfg)
+  await restored.syncNow(true)
+  expect(restored.pendingBytes()).toBeGreaterThan(0)
+  expect(r.outcomes(r.row!.id)).toEqual(['in_session'])
+  await restored.syncNow(true)
+  expect(attempts).toBe(2)
+  expect(r.outcomes(r.row!.id)).toEqual(['in_session', 'completed'])
+  expect(existsSync(restored.rejected)).toBe(false)
+  expect(restored.pendingBytes()).toBe(0)
+})
+
+test('an old ambiguous refusal is verified by a direct PUT before the original claim finishes', async () => {
   const r = rig()
   await r.mode.probe()
   const row = r.f.add('upgraded', 'schedule')
@@ -2137,7 +2284,7 @@ test('an old abandoned result with a held completion finishes the original claim
   await upgraded.syncNow(true)
   expect(row.state).toBe('completed')
   expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
-  expect(r.f.calls.filter(c => c.path.endsWith('/998/state'))).toHaveLength(0)
+  expect(r.f.calls.filter(c => c.path.endsWith('/998/state'))).toHaveLength(1)
   expect(readFileSync(upgraded.rejected, 'utf8').trim().split('\n')).toHaveLength(1)
 })
 

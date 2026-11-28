@@ -121,7 +121,12 @@ export type ScheduledResultLine = { claim?: { item_id: string; claim_id: string 
   body: { state?: never; result: { outcome: string; body?: { format: 'markdown'; text: string } } } }
 type ResultRejection = { putId: string; said: string; code: string }
 type ResultLine = ScheduledResultLine | CallStateLine
-type PendingResult = { receipt?: ResultLine; completion?: ItemReport; accepted?: boolean; refused?: number; rejection?: ResultRejection; archived?: true; abandoned?: true }
+type PendingResult = {
+  receipt?: ResultLine; completion?: ItemReport; putStatus?: 200 | 404; released?: true
+  refused?: number; rejection?: ResultRejection; archived?: true
+  // Previous ledgers recorded these flags without the status of the direct PUT.
+  accepted?: boolean; abandoned?: true
+}
 const resultTarget = (c: ResultLine) => 'run_id' in c ? 'scheduler run ' + c.run_id : 'Call ' + c.call_id
 
 export function scheduledResult(outcome: string, summary: string, steps?: Step[] | null): ScheduledResultLine['body']['result'] {
@@ -489,33 +494,34 @@ export class OnsenClient {
   }
   private closeMissingClaim(entry: PendingResult): void {
     const receipt = entry.receipt
-    if (!entry.completion && this.cfg.record && receipt && 'claim' in receipt && receipt.claim)
+    if (!entry.released && !entry.completion && this.cfg.record && receipt && 'claim' in receipt && receipt.claim)
       this.missingResult?.(receipt.claim.item_id, receipt.claim.claim_id)
   }
   private async syncScheduled(claim: string, force: boolean): Promise<void> {
     const entry = this.scheduled[claim]!
-    if (!entry.accepted && !entry.archived) {
+    if (entry.putStatus !== 200 && !entry.archived) {
       if (!entry.receipt || (!force && Date.now() < (this.scheduledRetry.get(claim) ?? 0))) return
       const receipt = entry.receipt
-      const recoveringRejection = !!entry.rejection
+      const recoveringRejection = !!entry.rejection || !!entry.abandoned
       if (!entry.rejection) {
         const cred = this.cfg.credential()
         if (!cred) return
         const r = await this.putResult(receipt, cred).catch(e => ({ status: 0, json: { error: errText(e) }, putId: null }))
         if (this.scheduled[claim] !== entry) return
         if (r.status === 404 && r.putId) {
+          entry.putStatus = 404
           entry.rejection = { putId: r.putId, said: callSaid(r.json), code: errCode(r.json) }
           this.saveScheduled()
-        } else if (r.status < 200 || r.status >= 300) {
+        } else if (!r.putId || r.status !== 200) {
           this.scheduledRetry.set(claim, Date.now() + 5000)
           if (r.status >= 400 && r.status < 500 && entry.refused === undefined) {
             entry.refused = r.status
             this.saveScheduled()
-            this.cfg.log('error', `onsen: ${resultTarget(receipt)} result HTTP ${r.status}: ${callSaid(r.json)}; kept for retry`)
+            this.cfg.log('error', `onsen: ${resultTarget(receipt)} ${r.putId ? 'result' : 'lookup'} HTTP ${r.status}: ${callSaid(r.json)}; kept for retry`)
           }
           return
         } else {
-          entry.accepted = true
+          entry.putStatus = 200
           const state = r.json?.data?.state
           if (receipt.body.state && state && state !== receipt.body.state) this.stats.calls_unchanged++
           else this.stats.calls_put++
@@ -535,7 +541,8 @@ export class OnsenClient {
         delete entry.rejection
       }
       this.scheduledRetry.delete(claim)
-      if (claim.startsWith('fifo:')) delete this.scheduled[claim]
+      delete entry.abandoned
+      if (claim.startsWith('fifo:') || entry.released) delete this.scheduled[claim]
       this.saveScheduled()
     }
     // Only the Item report's own acknowledgment retires its in-session claim.
@@ -675,11 +682,13 @@ export class OnsenClient {
     this.rejected = join(cfg.dir, 'rejected.jsonl')
     try { Object.assign(this.scheduled, JSON.parse(readFileSync(join(cfg.dir, 'scheduled-results.json'), 'utf8'))) }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
-    // The previous ledger called a failed lookup abandoned too. Only an explicit Call ID
-    // proves that its 404 came from PUT. Recheck its archive or resume the lookup.
-    for (const entry of Object.values(this.scheduled)) if (entry.abandoned) {
-      delete entry.abandoned
-      if (entry.receipt?.call_id) entry.rejection = { putId: entry.receipt.call_id, said: 'not found', code: 'not_found' }
+    // Older pending receipts could treat a lookup as success or a redirect as a refusal.
+    // Retry with their saved idempotency key. A prior archive append may already exist.
+    for (const entry of Object.values(this.scheduled)) if (entry.receipt && !entry.putStatus) {
+      if (entry.archived || entry.rejection) entry.abandoned = true
+      delete entry.accepted
+      delete entry.archived
+      delete entry.rejection
     }
     this.linesFile = join(cfg.dir, 'lines.json')
     this.itemWrites = new ItemWrites(join(cfg.dir, 'item-ids'), cfg.agent, (...args) => this.request(...args))
@@ -1082,8 +1091,8 @@ export class OnsenClient {
     return { status: r.status, bytes, mime }
   }
   /** WO-175: a JSON PUT with this agent's credential (a Call's state) */
-  private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>): Promise<{ status: number; json: any }> {
-    const r = await this.f(`${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
+  private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
+    const r = await this.f(`${this.cfg.base}${path}`, { method: 'PUT', redirect, headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
     const raw = await r.text()
     let json: any = null
     try { json = JSON.parse(raw) } catch { if (!r.ok) json = { error: raw } }
@@ -1151,7 +1160,7 @@ export class OnsenClient {
   private async putResult(c: ResultLine, cred: string) {
     let id = c.call_id
     if ('run_id' in c && !id) {
-      const found = await this.get(callsForRun(c.run_id), cred, 'hook')
+      const found = await this.get(callsForRun(c.run_id), cred, 'hook', undefined, 'manual')
       if (found.status !== 200) return { ...found, putId: null }
       const candidate = firstRunCall(found.json)?.id
       if (!['string', 'number'].includes(typeof candidate) || !/^\d+$/.test(String(candidate)))
@@ -1162,7 +1171,7 @@ export class OnsenClient {
     // Older scheduler receipts carried a structured steps array.
     const result = c.body.result as (ScheduledResultLine['body']['result'] & { steps?: Step[] }) | undefined
     const body = 'run_id' in c && result?.steps ? { result: scheduledResult(result.outcome, result.body?.text ?? '', result.steps) } : c.body
-    const r = await this.put('/v1/calls/' + encodeURIComponent(id) + '/state', body, cred, undefined, { 'Idempotency-Key': c.idem })
+    const r = await this.put('/v1/calls/' + encodeURIComponent(id) + '/state', body, cred, undefined, { 'Idempotency-Key': c.idem }, 'manual')
     return { ...r, putId: id }
   }
   private async pass(): Promise<void> {
@@ -1287,7 +1296,18 @@ export class OnsenClient {
         }
         if (ok && r.json?.data?.state !== 'claimed' && body.outcome !== 'completed') {
           const key = scheduleKey(line.item_id, body.claim_id)
-          if (this.scheduled[key]) { delete this.scheduled[key]; this.scheduledRetry.delete(key); this.saveScheduled() }
+          const entry = this.scheduled[key]
+          if (entry) {
+            // A released claim has no completion to send. Its pending result still belongs to the Call.
+            if (entry.receipt && entry.putStatus !== 200 && !entry.archived) {
+              entry.released = true
+              delete entry.completion
+            } else {
+              delete this.scheduled[key]
+              this.scheduledRetry.delete(key)
+            }
+            this.saveScheduled()
+          }
         }
         if (ok) this.itemWrites.observe(r.json?.data)
         this.itemAck?.(line, ok, ok ? r.json?.data : undefined)
@@ -1617,8 +1637,8 @@ export class OnsenClient {
     }
     return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound }, why, joey)
   }
-  private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000): Promise<{ status: number; json: any }> {
-    const r = await this.f(`${this.cfg.base}${path}`, { headers: this.headers(cred, { 'X-Onsen-Via': via }), signal: AbortSignal.timeout(timeoutMs) })
+  private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
+    const r = await this.f(`${this.cfg.base}${path}`, { redirect, headers: this.headers(cred, { 'X-Onsen-Via': via }), signal: AbortSignal.timeout(timeoutMs) })
     let json: any = null
     try { json = await r.json() } catch (e) {
       if (r.ok && !(e instanceof SyntaxError)) throw e   // a successful lookup can still time out reading the body
