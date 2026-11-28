@@ -1291,6 +1291,17 @@ for (const mode of ['pull', 'take']) test('a command choice that throws follows 
   expect(actions.acalls.some(c => c.path.endsWith(take ? '/applied' : '/cancel'))).toBe(false)
 }, 12000)
 
+test('a roamer retakes a cut /roam_status created without a destination', async () => {
+  const d = await daemon(roamerEnv, 200, roamerState)
+  d.f.delayTake(2000)
+  const row = command(d, 'no-target-retry', '/roam_status', '185')
+  await waitFor(() => !!row.claim)
+  await d.restart(() => { d.f.delayTake(0); d.f.advance(50_000) })
+  await waitFor(() => row.state === 'completed', 8000)
+  expect(row.events?.filter(e => e.kind === 'claimed')).toHaveLength(2)
+  expect(row.events?.filter(e => e.kind === 'lease_expired')).toHaveLength(1)
+}, 15000)
+
 test('/roam without a target creates one menu Action; a returned choice is handled once through control', async () => {
   const actions = startOnsenStandin({ 'test-member': member })
   clean.push(() => actions.stop())

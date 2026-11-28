@@ -5183,7 +5183,7 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
   }
   if (roamerItems) {
     item.destination = await roamerItems.destination(row)
-    if (row.reason === 'cut' && !roamerItems.ready(item.destination)) return
+    if (item.destination === undefined || (row.reason === 'cut' && item.destination && !roamerItems.ready(item.destination))) return
     if (!item.destination && row.kind !== 'control' && !/^\s*\/[A-Za-z]/.test(row.payload.text ?? '')) return
   }
   const payload = { ...row.payload }

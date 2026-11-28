@@ -50,20 +50,21 @@ export class RoamerItems {
     // Both the selection and Item.created_at use Onsen's clock, including on a delayed first peek.
     this.o.claims.recordSelection(target, at + (this.o.claims.now() - Date.now()))
   }
-  async destination(row: InboxItem): Promise<string | null> {
+  // null means no selection at creation. undefined means a previous receiver cannot be verified.
+  async destination(row: InboxItem): Promise<string | null | undefined> {
     this.recordSelection()
     const member = this.o.receiver.mode.member
     let session = this.o.claims.firstReceiver(row.id)
     if (!session && (row.reason === 'cut' || row.released || row.failures)) {
       // A previous connector may have acknowledged the cut and discarded its local claim.
       const res = await this.o.receiver.mode.req('GET', '/v1/items/' + encodeURIComponent(row.id))
-      if (res?.status === 404) return null
+      if (res?.status === 404) return undefined
       if (res?.status !== 200) throw new Error('could not read the receiving session for ' + row.id)
       const detail: InboxItem = res.json.data
-      if (detail.state !== 'waiting') return null
+      if (detail.state !== 'waiting') return undefined
       const created = detail.events?.find(e => e.kind === 'created')
       const first = detail.events?.filter(e => e.kind === 'in_session').sort((a, b) => Date.parse(a.at ?? '') - Date.parse(b.at ?? ''))[0]
-      if (!created) return null
+      if (!created) return undefined
       if (first) {
         // Older events can repeat Item.session_id. A sender preset alone cannot identify a receiver.
         let sid = first.session_id !== created.session_id ? first.session_id : null
@@ -71,10 +72,10 @@ export class RoamerItems {
         const receiverId = (s?: string | null) => claudeSessionId(s) ||
           (s?.startsWith(prefix) && /^\d{1,39}$/.test(s.slice(prefix.length)))
         if (!receiverId(sid) && created.session_id === null) sid = detail.session_id
-        if (!sid || !receiverId(sid)) return null
+        if (!sid || !receiverId(sid)) return undefined
         this.o.claims.recoverReceiver(row.id, sid)
         session = sid
-      } else if (detail.reason === 'cut' && !detail.events?.some(e => e.kind === 'claimed' || e.kind === 'taken')) return null
+      } else if (detail.reason === 'cut' && !detail.events?.some(e => e.kind === 'claimed' || e.kind === 'taken')) return undefined
     }
     session ??= this.o.claims.selectedAt(Date.parse(row.created_at ?? ''))?.session_id
     if (!session) return null
@@ -82,7 +83,7 @@ export class RoamerItems {
     const destination = local ? roamerSessionId(member, session) : session
     this.pending.set(row.id, destination)
     // After a switch of connector, only Onsen's public id may survive. Wait for the matching registry entry.
-    return local ? session : this.o.registry.entries().find(e => roamerSessionId(member, e.sessionId) === destination)?.sessionId ?? null
+    return local ? session : this.o.registry.entries().find(e => roamerSessionId(member, e.sessionId) === destination)?.sessionId
   }
   fullList(waiting: ReadonlyMap<string, number>): void {
     for (const id of this.pending.keys()) if (!waiting.has(id)) this.pending.delete(id)
