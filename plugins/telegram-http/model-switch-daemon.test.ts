@@ -1,5 +1,6 @@
 // The real connector and owner reply, with a local Onsen stand-in and a scripted
 // pane. Each phase changes only when tmux receives the expected keys.
+import { version as writerVersion } from './package.json'
 import { expect, test } from 'bun:test'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -97,7 +98,8 @@ for (const lanes of ['0', '1']) {
           from: 'joey', via: 'telegram', text: '/model ' + opus, kind: 'command', sent_at: new Date().toISOString(), attachments: [],
           client: { name: 'telegram', chat: '1828', msg_id: '2', user: 'joey', user_id: '1828' } } }) })
       expect(res.status).toBe(200)
-      expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({ model: fable, model_override: opus, other: 81 })
+      expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({ model: fable, other: 81 })
+      expect(JSON.parse(readFileSync(manifest, 'utf8'))).not.toHaveProperty('model_override')
       const results = () => notices().filter(x => x.body.body.startsWith('✅'))
       expect(await until(() => readFileSync(join(root, 'phase'), 'utf8').trim() === 'draft', 8000)).toBe(true)
       await Bun.sleep(2100)
@@ -120,6 +122,7 @@ for (const lanes of ['0', '1']) {
       const fact = JSON.parse(readFileSync(factPath, 'utf8'))
       const confirmedAt = Date.parse(fact.at)
       expect(fact).toEqual({ model: opus, source: 'tg-model', at: new Date(confirmedAt).toISOString() })
+      expect(JSON.parse(readFileSync(manifest, 'utf8')).model_override).toBe(opus)
       expect(fact.at).toBe(applied)
       expect(confirmedAt).toBeGreaterThanOrEqual(requestedAt)
       expect(confirmedAt).toBeLessThanOrEqual(Date.now())
@@ -147,7 +150,7 @@ test('the second verification expires offline and a restarted daemon follows the
   const since = Date.now()-60000, typed = since+20000, id = 'unconfirmed-twice'
   writeFileSync(join(ws,'.cc-agent.json'),JSON.stringify({tmux_session:'test-main',model:fable,model_override:opus,model_decided_at:new Date(since).toISOString()}))
   const checkpoint = join(state,'model-reconcile.json')
-  writeFileSync(checkpoint,JSON.stringify({tmux:'test-main',job:{id,source:'telegram',target:opus,previous:fable,since,
+  writeFileSync(checkpoint,JSON.stringify({tmux:'test-main',job:{id,writerVersion,source:'telegram',target:opus,previous:fable,since,
     attempts:2,typed,waitAck:true,submittedPane:'%91'},notices:[]}))
   const read = () => JSON.parse(readFileSync(checkpoint,'utf8'))
   const identity = 'mesh_'+'outbox-fixture'.repeat(2)

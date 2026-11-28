@@ -637,6 +637,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
       }
       if (Lanes.LANES_ON && cmd === '/lanes') { await reply(await Lanes.lanesCommand(t, name)); return true }
       if (isControlEnabled() && await handleControlSlash(t, String(HTTP_PORT), reply, { decisionId: commandId, decisionAt: atIso ? Date.parse(atIso) : undefined, ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
+      if (isControlEnabled() && cmd === '/model' && /\s+\S/.test(t)) return false
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply) !== false) return true
       return false
     }), h => h !== false)
@@ -2065,8 +2066,14 @@ function paneObserved(t: PickerTarget, picker: DetectedPicker | null, at: number
     absent: key ? [] : [...(was?.absent ?? []), at].slice(-4) }
   paneLooks.set(t.tmux, look)
   const pa = pickerAsks.get(t.tmux)
-  if (pa && (!samePicker(pa, picker) || pa.paneId !== pin.paneId || pa.mainSessionId !== pin.mainSessionId ||
-      pa.mainPid !== pin.mainPid)) expirePicker(pa)
+  if (pa && !pa.ended) {
+    const changed = picker && (!samePicker(pa, picker) || pa.paneId !== pin.paneId || pa.mainSessionId !== pin.mainSessionId || pa.mainPid !== pin.mainPid)
+    if (CONNECTOR && (!picker || changed)) expirePicker(pa)
+    else if (!CONNECTOR && !pa.pressing && (changed || (picker && was?.absent.length) || look.absent.length >= 2)) {
+      pa.ended = true
+      onsenActions?.cancel(pa.h, '選單已經不在畫面上了，沒有按')
+    }
+  }
   if (!ownPane() || t.tmux !== ownPane()) return
   if (!key) {
     if (look.absent.length < 2) return
@@ -3301,7 +3308,7 @@ if (isControlEnabled() || isRoamerEnabled()) {
       if (ownPaneReader && tmux === ownPaneTmux) {
         const live = await ownControlLook(PICKER_OWN_LOOK_MS)
         const prior = pickerAsks.get(tmux)
-        if (!live && prior) await observeOriginalPicker(prior)
+        if (CONNECTOR && !live && prior) await observeOriginalPicker(prior)
         return live ?? ''
       }
       const paneId = await controlPaneId(tmux).catch(() => null)
@@ -4592,7 +4599,7 @@ if (CONNECTOR && ownPaneReader) {
       const detail = r?.detail ?? {}
       const menu = typeof detail.waitingFor === 'string' && detail.waitingFor !== 'none' ? detail.waitingFor : undefined
       return modelPane(l.visible, { idle: r ? recordIdle(r) : !turn, turn: turn || (r?.state === 'busy' ? '目前回合' : undefined),
-        menu, typed: detail.input_typed === true, attended, activityAt: activity?.last, humanAt: activity?.onPane,
+        menu, typed: detail.input_typed === true, attended, activityUnknown: activity === null, activityAt: activity?.last,
         binding: JSON.stringify([l.mainSessionId, l.mainPid]), modelPress: l.modelPress || undefined }, l.paneId, l.visibleAnsi)
     },
     startupTranscript: () => modelIdentity?.()?.transcript ?? null,

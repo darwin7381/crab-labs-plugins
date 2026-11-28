@@ -120,7 +120,7 @@ test('3. bare /model: one Action (source menu, menu_kind model_picker, the answe
   expect(await control(k, onsen.press(a.id, opusId))).toBe(202)
   expect(await until(() => acall(a.id, 'applied').length === 1, 20000)).toBe(true)
   expect(said().length).toBeGreaterThan(before)
-  expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({model:'claude-fable-5-2', model_override:'claude-opus-5-5'})
+  expect(JSON.parse(readFileSync(manifest, 'utf8'))).not.toHaveProperty('model_override')
   expect(said().at(-1)!.body).toContain('正在等主對話 pane 上線')   // the test pane runs cat
   expect(k.log()).toContain(`connector: action ${a.id} (a command's choice): option ${opusId} pressed in Onsen, done as a tap on it`)
   expect(apiK.calls).toEqual([]); expect((await health(k)).connector.bot_api_refused).toEqual({})
@@ -137,12 +137,13 @@ test('return button resolves the tier at tap time; a standalone 回到登記 use
   const back = menu.options.find((o: any) => o.label === '回到登記（claude-fable-5-2）')!
   const newTier = 'claude-sonnet-5-5'
   writeFileSync(manifest, JSON.stringify({...before, model:newTier}))
-  expect(await control(k, onsen.press(menu.id, back.id))).toBe(202)
+  const backPress = onsen.press(menu.id, back.id)
+  expect(await control(k, backPress)).toBe(202)
   expect(await until(() => acall(menu.id, 'applied').length === 1, 10000)).toBe(true)
-  expect(read()).toEqual({tmux_session:pane, model:newTier, keep:27, model_decided_at:expect.any(String)})
+  expect(read()).toEqual({...before, model:newTier, model_decided_at:expect.any(String), model_decision_id:`action:${menu.id}:${backPress.version}`})
   writeFileSync(manifest, JSON.stringify(before))
   expect((await hand(k, cmd(2072, '回到登記', {kind:'text'}), 72)).json.handled_here).toBe(true)
-  expect(read()).toEqual({tmux_session:pane, model:before.model, keep:27, model_decided_at:expect.any(String), model_decision_id:"8072"})
+  expect(read()).toEqual({...before, model_decided_at:expect.any(String), model_decision_id:"8072"})
 }, 20000)
 
 test('a delayed model button press cannot restore an override after a newer return command', async () => {
@@ -152,10 +153,10 @@ test('a delayed model button press cannot restore an override after a newer retu
   const menu = made('k', a => !prior.has(a.id) && a.menu_kind === 'model_picker')[0]!
   const button = menu.options.find((o: any) => o.label.includes('Opus'))
   const oldPress = onsen.press(menu.id, button.id)
-  await sleep(20)
+  await sleep(1050)
   expect((await hand(k, cmd(2082, '回到登記'), 82)).json.handled_here).toBe(true)
   const reset = JSON.parse(readFileSync(manifest, 'utf8'))
-  expect(reset).not.toHaveProperty('model_override')
+  expect(reset.model_override).toBe('claude-opus-5-5')
   expect(await control(k, oldPress)).toBe(202)
   expect(await until(() => acall(menu.id, 'cancel').length > 0, 5000)).toBe(true)
   expect(acall(menu.id, 'applied')).toHaveLength(0)
@@ -178,6 +179,34 @@ test('an undated model Action requests one new selection and never reports appli
   expect(acall(menu.id, 'applied')).toHaveLength(0)
   expect(readFileSync(manifest,'utf8')).toBe(previous)
 })
+
+test('same-second button then text uses the press message number or asks once for a new selection', async () => {
+  const manifest = join(k.ws,'.cc-agent.json'), original = {tmux_session:pane,model:'claude-fable-5-2',model_override:'claude-sonnet-4-6'}
+  for (const numbered of [true,false]) {
+    writeFileSync(manifest, JSON.stringify(original))
+    const n = numbered ? 5700 : 5800, prior = new Set(onsen.actions.keys())
+    await hand(k,cmd(n,'/model'),n)
+    const menu = made('k',a=>!prior.has(a.id) && a.menu_kind==='model_picker')[0]!
+    const option = menu.options.find((o: any)=>o.label.includes('Opus'))
+    const second = Math.floor(Date.now()/1000)*1000
+    const press = {...onsen.press(menu.id,option.id),resolved_at:new Date(second+650).toISOString(),
+      ...(numbered ? {message_id:String(6000+n+1)} : {})}
+    expect(await control(k,press)).toBe(202)
+    expect(await until(()=>acall(menu.id,'applied').length===1,5000)).toBe(true)
+    const before = said().length, ref = JSON.parse(readFileSync(manifest,'utf8'))
+    const payload = cmd(n+2,'回到登記',{sent_at:new Date(second).toISOString()})
+    expect((await hand(k,payload,n+2)).json.handled_here).toBe(numbered)
+    const current = JSON.parse(readFileSync(manifest,'utf8'))
+    expect(current.model_override).toBe(original.model_override)
+    if (numbered) expect(current.model_decision_id).toBe(String(6000+n+2))
+    else {
+      expect(current).toEqual(ref)
+      expect(said().slice(before).filter(x=>x.body.includes('請重新選擇模型'))).toHaveLength(1)
+      await hand(k,payload,n+3)
+      expect(said().slice(before).filter(x=>x.body.includes('請重新選擇模型'))).toHaveLength(1)
+    }
+  }
+}, 25000)
 
 test('3b. bare /model with no Action (Onsen refused it): the answer is one Onsen message in the command\'s turn, with the line that the choice could not be offered and the handler\'s own `/model <id>`', async () => {
   onsen.st.actionRefuse = { k: 400 }
@@ -333,7 +362,8 @@ test('old pull delivers both same-second choices and waits for an unambiguous ma
     expect(await until(() => !!onsen.inbox.find(i => i.who==='k' && i.seq===second)?.acked,10000)).toBe(true)
     const m = JSON.parse(readFileSync(manifest,'utf8'))
     expect(m.model_decision_id).toBe('9002'); expect(m).not.toHaveProperty('model_override')
-    expect(said().slice(offset).map(x=>x.body)).toEqual([expect.stringContaining('等完就換 opus'),expect.stringContaining('等完就換 claude-fable-5-2')])
+    expect(said().slice(offset).filter(x=>x.body.includes('等完就換')).map(x=>x.body)).toEqual([expect.stringContaining('等完就換 opus'),expect.stringContaining('等完就換 claude-fable-5-2')])
+    expect(said().slice(offset).filter(x=>x.body.includes('換到 opus 未確認'))).toHaveLength(1)
     const third = put(3003,'/clear')
     const waits = () => said().slice(offset).filter(x => x.sender==='system:control' && x.body.includes('找不到主對話那一格'))
     expect(await until(()=>waits().length===1,8000)).toBe(true)

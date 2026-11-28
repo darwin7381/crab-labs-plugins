@@ -33,7 +33,8 @@ test('the own pane: observed through the capture handed in, never surfaced; a ro
 test('server.ts: the own pane is skipped while the duty officer handles it, and read through the one capture (the observer, the permission recheck)', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
   expect(src).toContain('skip: tmux => !(tmux === ownPaneTmux && releasedLimitKey) && (dutyOfficer?.handles(tmux) ?? false),')
-  expect(src).toContain("if (ownPaneReader && tmux === ownPaneTmux) return await ownControlLook(PICKER_OWN_LOOK_MS) ?? ''")
+  expect(src).toContain('const live = await ownControlLook(PICKER_OWN_LOOK_MS)')
+  expect(src).toContain('if (CONNECTOR && !live && prior) await observeOriginalPicker(prior)')
   expect(src).toContain('visible: await capturePane(paneId)')
   expect(src).toContain("ownPaneReader && pk.tmux === ownPaneTmux ? ((await ownControlLook(0))?.visible ?? '') : await capturePane(pk.tmux)")
 })
