@@ -7,6 +7,7 @@ import { OnsenClient, roamerMember, scheduledResult } from './onsen-client.ts'
 import { OnsenInbox, OnsenPuller, switchOn } from './onsen-inbox.ts'
 import { connectorId, deliveryMode, machineName, takeRefusal, TakeMode, takeModeActive } from './onsen-take.ts'
 import { ItemPeek, itemRef, roamerSessionId, type InboxItem } from './onsen-items.ts'
+import { transcriptStops } from './onsen-turn-transcript.ts'
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver, type Outcome } from './onsen-receive.ts'
 import { createMain, MAIN_IDLE_CONFIRM_MS, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEvent, type MainWall } from './lanes-main.ts'
@@ -15,6 +16,21 @@ import { Registry, REGISTRY_SETTLE_MS } from './onsen-status.ts'
 
 const clean: Array<() => void> = []
 afterEach(() => { while (clean.length) clean.pop()!() })
+test('offline recovery attributes the final assistant or Stop to its own prompt and delivery', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stop-transcript-')), file = join(dir, 'main.jsonl')
+  clean.push(() => rmSync(dir, { recursive: true, force: true }))
+  const input = (promptId: string, content = '') => ({ type: 'user', promptId, message: { content } })
+  const last = { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'finished' }] } }
+  const records = [input('interrupted'), { ...last, isApiErrorMessage: true }, { ...last, isSidechain: true },
+    input('blocked'), last, { type: 'system', subtype: 'stop_hook_summary', hookErrors: ['continue'] },
+    input('unfinished'), last, { type: 'assistant', message: { stop_reason: 'tool_use' } },
+    input('unrelated'), last, input('received', '<channel did="m-first,m-second">work</channel>'), last]
+  writeFileSync(file, records.map(r => JSON.stringify({ sessionId: 'main', timestamp: new Date().toISOString(), ...r })).join('\n'))
+  const { received, stopped } = transcriptStops(file, 'main', new Set(['interrupted', 'blocked', 'unfinished']), new Set(['m-second']))
+  expect([...received]).toEqual([['m-second', 'received']])
+  expect([...stopped.keys()]).toEqual(['received'])
+})
+
 async function until(ok: () => boolean, ms = 1500) {
   const end = Date.now() + ms
   while (!ok() && Date.now() < end) await Bun.sleep(5)

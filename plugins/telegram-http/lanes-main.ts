@@ -22,6 +22,7 @@
  */
 import type { Journal, Row } from './lanes-state.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
+import { transcriptStops } from './onsen-turn-transcript.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
 
 import type { CallCheck, CallWait } from './onsen-client.ts'
@@ -253,11 +254,37 @@ export function createMain(E: MainEnv) {
   }
   const aidItem = (r: Row): AidItem => { const m = metaOf(r.notif); return { mid: m.message_id || m.btcc_msg_id || r.id, kind: m.message_id ? 'tg' : m.btcc_msg_id ? 'mesh' : 'sys',
     user: String(m.user ?? ''), no_reply: m.no_reply === 'true', system: m.user === 'lanes' || r.kind === 'handoff' || r.kind === 'carry', body: contentOf(r).slice(0, BODY_MAX) } }
+  /** Fold receipts the daemon missed before timers, gen replacement or an idle reading can cut them. */
+  function recoverMainClaims(g: Row): void {
+    const receiver = E.itemReceiver?.()
+    if (!receiver || !g.transcript_path) return
+    const rows = items(r => (r.gen === g.id || !r.gen && r.state === 'queued' && forGen(r, g))
+      && ['queued', 'offered', 'bound'].includes(r.state)
+      && r.onsen_items?.some((ref: ItemRef) => receiver.claims.owns(ref.onsen_item_id)))
+    if (!rows.length) return
+    const prompts = new Set<string>(rows.filter(r => r.prompt_id).map(r => r.prompt_id))
+    const { received, stopped } = transcriptStops(g.transcript_path, g.session_id, prompts, new Set(rows.map(r => r.id)))
+    for (const r of rows) {
+      const prompt = r.prompt_id || received.get(r.id)
+      if (!prompt) continue
+      if (r.state !== 'bound') {
+        receiver.bind(r.onsen_items, 'main', prompt, g.session_id)
+        J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: r.created })
+        if (!g.prompt_id) setMain(g, 'in_turn', { prompt_id: prompt, stopped_prompt: null })
+      }
+      const at = stopped.get(prompt)
+      if (at === undefined || at < Date.parse(r.bound_at ?? r.created)) continue
+      receiver.claims.finalStop(g.session_id, prompt)
+      closeItem(r, { received: 'stop' })
+      if (g.prompt_id === prompt) setMain(g, 'idle', { prompt_id: null, stopped_prompt: prompt, tool_open: null, cut_turn: null })
+    }
+  }
   /** boot: fold done by the caller (journal.load); pick the live gen */
   function initMain(): void {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
     lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear()
     const live = J().rows('main', r => r.state !== 'gone')
+    for (const g of live) recoverMainClaims(g)
     for (const g of live.slice(0, -1)) endGen(g, 'replaced')            // only one gen can be live
     const g = live[live.length - 1]
     if (g) { cur = g.id; lastEventAt.set(g.id, Date.now()) }

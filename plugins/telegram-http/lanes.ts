@@ -265,6 +265,7 @@ import type { InboxItem, ItemRef } from './onsen-items.ts'
 import { callSenders, hasCallFrom } from './onsen-items.ts'
 import { resumablePromise, chatWaiter, memberWaiter, projectPromises, promiseTime } from './onsen-promises.ts'
 import { ownItem, type ItemWriter, type ItemWrite } from './onsen-item-writes.ts'
+import { transcriptStops } from './onsen-turn-transcript.ts'
 import { takeModeActive } from './onsen-take.ts'
 
 export type LaneSendFields = { line: Line; title?: string; ask?: string; because?: string; deadline?: string; touches?: string[]; ref?: string }
@@ -336,10 +337,10 @@ export function lanesInit(deps: LanesDeps): void {
     if (onsenTap?.journal) journal.observe(onsenTap.journal)          // Onsen step 3 (WO-143): read-only
     journal.observeLines(l => { if (wakeTap && l.rec === 'wake') tapWake(l) })   // WO-147: the hand-over decisions' wake lines (read only; nothing without a tap)
     main = createMain(mainEnv())
-    main.initMain()
     events = createEvents(journal, writeOpenHandoffs, (id, obs, refs, previous) => {
       if (takingItems() && itemWriter) projectPromises(id, obs, itemWriter, refs, previous)
     })
+    main.initMain()
     restoreRejectedReminders()
     restoreReceipts()                               // 1.41.1 (Metis mail #11280): a receipt recorded met on a scheduler refusal is owed again
     writeOpenHandoffs()
@@ -3887,6 +3888,17 @@ function restoreRuns(): void {
       restartLedger({ id: it.lane, thread: lane?.thread ?? null }, it.ev.id, String(r.run ?? '?'), p, 'unknown', 'daemon 重啟時這一趟還在跑，被切斷')
     const resumable = !!lane?.transcript && existsSync(lane.transcript)
     if (lane && resumable) lane.runs += 1
+    if (resumable && runEvents(it).some(ev => ev.onsen_items?.some(ref => itemReceiver?.claims.owns(ref.onsen_item_id)))) {
+      const { received, stopped } = transcriptStops(lane.transcript, lane.session_id, new Set(), new Set(), it.ev.id, Date.parse(r.created))
+      const prompt = received.get(it.ev.id)
+      if (prompt && stopped.has(prompt)) {
+        it.run = r.run
+        itemReceiver!.bind(runEvents(it).flatMap(ev => ev.onsen_items ?? []), lane.id, r.run)
+        endRun(it, 'normal', { run: r.run, restored: true })
+        runEnded(lane, it, { reason: 'normal', runId: r.run, reachedModel: true })
+        continue
+      }
+    }
     endRun(it, 'died', { signal: 'daemon-restart', exit_code: null })
     appendJsonl('lanes.jsonl', { lane: it.lane, kind: 'exit', run: r.run ?? null, event: it.ev.id, session_id: lane?.session_id ?? null, transcript: lane?.transcript ?? null,
       exit_code: null, signal: 'daemon-restart', duration_s: null, calls: 0, tokens_in: 0, tokens_out: 0, tools: [], closers: [], restored: true, counted: resumable })

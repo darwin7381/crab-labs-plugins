@@ -99,7 +99,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   return { f, root, lanes, state, proc, base, journal, log, restart }
 }
 
-async function activePerson(id: string) {
+async function activePerson(id: string, bind = true) {
   const sid = randomUUID(), pid = process.pid, turn = 'person-prompt'
   let registryFile = '', transcript = '', entry: Record<string, unknown> = {}
   const d = await daemon({ MCP_READY_DELAY_MS: '50' }, 200, root => {
@@ -131,15 +131,17 @@ async function activePerson(id: string) {
   expect(await until(() => offers.some(n => n.content.includes(row.id)), 6000), d.log().slice(-2500)).toBe(true)
   expect(row.state).toBe('claimed')
   const offer = offers.find(n => n.content.includes(row.id))
-  await hook('UserPromptSubmit', { dids: [offer.meta.did] })
-  await waitFor(() => row.claim?.session_id === 'main')
-  expect(row.session_id).toBe('main')
+  if (bind) {
+    await hook('UserPromptSubmit', { dids: [offer.meta.did] })
+    await waitFor(() => row.claim?.session_id === 'main')
+    expect(row.session_id).toBe('main')
+  }
   const stop = async () => {
     await hook('Stop', { phase: 'final' })
     await Bun.sleep(3100)
     writeFileSync(registryFile, JSON.stringify({ ...entry, statusUpdatedAt: Date.now() }))
   }
-  return { d, row, client, offers, hook, stop, registryFile, entry }
+  return { d, row, client, offers, hook, stop, registryFile, entry, sid, turn, transcript }
 }
 
 test('real daemon completes an idle main person item with its reply after the final Stop', async () => {
@@ -155,6 +157,43 @@ test('real daemon completes an idle main person item with its reply after the fi
   expect(row.response_message_ids).toEqual([replyId])
   expect(offers.filter(n => n.content.includes(row.id))).toHaveLength(1)
 }, 25000)
+
+test('E3: a daemon missing the main Stop finishes the original claim after lease expiry', async () => {
+  const { d, row, client, offers, turn, transcript, sid } = await activePerson('offline-stop')
+  const reply = await client.callTool({ name: 'reply', arguments: { chat_id: '1', text: 'finished' } })
+  const replyId = /onsen:(\d+)/.exec(JSON.stringify(reply.content))?.[1]
+  expect(replyId).toBeTruthy()
+  const claim = row.claim!.id
+  await d.restart(() => {
+    const timestamp = new Date().toISOString()
+    for (const record of [
+      { type: 'user', promptId: turn, message: { content: '<channel did="' + offers[0].meta.did + '">offline-stop</channel>' } },
+      { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Finished' }] } },
+      { type: 'system', subtype: 'stop_hook_summary', hookErrors: [] },
+    ]) appendFileSync(transcript, JSON.stringify({ ...record, timestamp, sessionId: sid }) + '\n')
+    d.f.advance(46_000)
+  })
+  await waitFor(() => row.state === 'completed', 12000)
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.claim_id, h.body.outcome])).toEqual([[claim, 'in_session'], [claim, 'completed']])
+  expect(row.response_message_ids).toEqual([replyId])
+  expect(offers.filter(n => n.content.includes(row.id))).toHaveLength(1)
+}, 20000)
+
+test('E3: recover a delivered claim whose prompt hook also ran while the daemon was down', async () => {
+  const { d, row, offers, turn, transcript, sid } = await activePerson('missed-intake', false)
+  const claim = row.claim!.id
+  await d.restart(() => {
+    const timestamp = new Date().toISOString()
+    for (const record of [
+      { type: 'user', promptId: turn, message: { content: '<channel did="' + offers[0].meta.did + '">missed-intake</channel>' } },
+      { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
+    ]) appendFileSync(transcript, JSON.stringify({ ...record, timestamp, sessionId: sid }) + '\n')
+  })
+  await waitFor(() => row.state === 'completed', 12000)
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.claim_id, h.body.outcome])).toEqual([[claim, 'in_session'], [claim, 'completed']])
+  expect(row.response_message_ids).toEqual([])
+  expect(offers.filter(n => n.content.includes(row.id))).toHaveLength(1)
+}, 20000)
 
 test('a mid-turn arrival and the original message each complete with only their own quote-reply', async () => {
   const { d, row: first, client, hook, stop, entry } = await activePerson('original-message')
@@ -795,6 +834,25 @@ test('a daemon restart folds the steer receipt into the interrupted run and repo
   expect(d.journal().some(r => r.rec === 'run' && r.state === 'queued' && r.ev?.onsen_items?.[0]?.onsen_item_id === row.id)).toBe(false)
   writeFileSync(join(d.root, 'release-lane'), '')
 }, 12000)
+
+test('E3: a recovered lane finishes only the run identified in its transcript', async () => {
+  const d = await daemon({ LANES_MAX: '1' }, 200, scriptedLane)
+  const row = d.f.add('lane-offline-stop', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] offline', line: 'call' } })
+  await waitFor(() => d.f.history.some(h => h.item_id === row.id && h.body.outcome === 'in_session'))
+  const claim = row.claim!, lane = JSON.parse(readFileSync(join(d.lanes, 'state.json'), 'utf8')).lanes[claim.session_id!]
+  const event = d.journal().find(r => r.rec === 'run' && r.ev?.onsen_items?.some((ref: any) => ref.onsen_item_id === row.id)).event
+  d.f.mode(409)
+  await d.restart(() => {
+    mkdirSync(join(lane.transcript, '..'), { recursive: true })
+    for (const r of [
+      { type: 'user', uuid: randomUUID(), message: { content: '[車道事件 ' + event + '｜來源 mesh]\nwork' } },
+      { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
+    ]) appendFileSync(lane.transcript, JSON.stringify({ sessionId: lane.session_id, timestamp: new Date().toISOString(), ...r }) + '\n')
+  })
+  await waitFor(() => d.f.history.some(h => h.item_id === row.id && h.body.outcome !== 'in_session'))
+  expect(d.journal().find(r => r.rec === 'run' && r.event === event && r.state === 'exited')?.reason).toBe('normal')
+  expect(d.f.history.filter(h => h.item_id === row.id && h.body.outcome === 'cut')).toHaveLength(0)
+}, 15000)
 
 test('a second alert of the running incident is taken and merged at its steer hook', async () => {
   const d = await daemon({}, 200, scriptedLane)
