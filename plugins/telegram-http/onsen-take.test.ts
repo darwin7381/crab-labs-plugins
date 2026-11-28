@@ -2102,10 +2102,12 @@ test('J1: a missing scheduler result is abandoned once, across restart and a lat
   expect(r.f.calls.filter(c => c.query.get('ref_value') === '900001')).toHaveLength(1)
 })
 
-test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports and restart retain the %s result error until a 404 releases the cursor', async target => {
+test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports and restart retain the %s result error until its terminal 404', async target => {
   const r = rig()
-  let status = 403, attempts = 0
+  let status = 403, attempts = 0, events = 0, otherResults = 0
   r.client.cfg.fetch = (async (url, init) => {
+    if (String(url).endsWith('/events')) { events++; return Response.json({}) }
+    if (String(url).endsWith('/v1/calls/second/state')) { otherResults++; return Response.json({ data: { state: 'completed' } }) }
     if (String(url).includes('/v1/calls/999/state')) { attempts++; return Response.json({ error: { message: 'refused' } }, { status }) }
     return fetch(url, init)
   }) as typeof fetch
@@ -2114,6 +2116,9 @@ test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports an
     ? { ...ref, kind: 'peer_call', body: { state: 'failed', session_id: 'main', at: new Date().toISOString(), result } }
     : { ...ref, run_id: '900001', body: { result } })
   await r.sync()
+  r.client.recordEvent({ idem_key: 'after-refusal', agent: 'adam', client: 'telegram', chat: '1', target_client_msg_id: '1',
+    kind: 'reaction', actor: 'main', at: new Date().toISOString() })
+  r.client.recordCall({ call_id: 'second', run_id: 'later', event: 'next', idem: 'next-result', body: { result: { outcome: 'ok' } } })
   r.client.recordItemReport({ item_id: 'other', body: { outcome: 'cut', at: new Date().toISOString(), claim_id: 'another' } })
   await r.sync()
   const client = new OnsenClient(r.client.cfg)
@@ -2121,7 +2126,7 @@ test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports an
   expect(r.logs.filter(l => l.includes('[error]') && l.includes(target))).toHaveLength(1)
   status = 404
   await client.syncNow(true)
-  expect(attempts).toBe(4)
+  expect([attempts, events, otherResults]).toEqual([4, 1, 1])
   await new OnsenClient(r.client.cfg).syncNow(true)
   expect(attempts).toBe(4)
   expect(client.pendingBytes()).toBe(0)
