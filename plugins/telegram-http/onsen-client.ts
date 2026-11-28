@@ -123,7 +123,7 @@ type ResultRejection = { putId: string; said: string; code: string }
 type ResultLine = ScheduledResultLine | CallStateLine
 type PendingResult = {
   receipt?: ResultLine; completion?: ItemReport; putStatus?: 200 | 404; released?: true
-  refused?: number; rejection?: ResultRejection; archived?: true
+  refused?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
   // Previous ledgers recorded these flags without the status of the direct PUT.
   accepted?: boolean; abandoned?: true
 }
@@ -530,6 +530,11 @@ export class OnsenClient {
         }
       }
       if (entry.rejection) {
+        if (!entry.rejectionLogged) {
+          this.cfg.log('error', `onsen: rejected ${receipt.idem} (abandoned ${resultTarget(receipt)} result HTTP 404: ${entry.rejection.said})`)
+          entry.rejectionLogged = true
+          this.saveScheduled()
+        }
         this.closeMissingClaim(entry)
         try { this.archiveResult(claim, receipt, entry.rejection, recoveringRejection) }
         catch (e) {
@@ -1159,7 +1164,6 @@ export class OnsenClient {
     appendFileSync(this.rejected, separator + JSON.stringify({ at: new Date().toISOString(), why, line, result_key: key }) + '\n', { mode: 0o600, flush: true })
     this.stats.rejected++
     this.noteSkipped(1, { kind: 'c', path: '/v1/calls/' + encodeURIComponent(refusal.putId) + '/state', status: 404, code: refusal.code }, receipt.idem)
-    this.cfg.log('error', `onsen: rejected ${receipt.idem} (${why}); moved to rejected.jsonl, not retried`)
   }
   private async putResult(c: ResultLine, cred: string) {
     let id = c.call_id

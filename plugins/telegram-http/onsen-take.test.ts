@@ -2330,7 +2330,7 @@ test('a 404 waits for a durable archive and never repeats its PUT, even after a 
   const retry = new OnsenClient(r.client.cfg)
   await retry.syncNow(true)
   expect(retry.pendingBytes()).toBeGreaterThan(0)
-  expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned'))).toHaveLength(0)
+  expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned'))).toHaveLength(1)
   const ledger = join(r.dir, 'scheduled-results.json'), pending = readFileSync(ledger)
   rmSync(retry.rejected, { recursive: true })
   await retry.syncNow(true)
