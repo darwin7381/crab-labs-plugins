@@ -523,15 +523,21 @@ export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReco
   'type' | 'key' | 'restart' | 'occupied' | 'globalModel' | 'restoreGlobal'>): ModelReconciler {
   const control = new ModelReconciler({
     ...d,
-    type: async (target, current) => {
-      if (!current() || !(await d.pane())?.idle) return false
-      await tmuxSendCtrlKey('C-u', d.tmux)
+    type: async (target, current, pane) => {
+      const id = pane.paneId
+      if (!id || !/^%\d+$/.test(id) || !current()) return false
+      const first = await d.pane()
+      if (!first?.idle || first.paneId !== id) return false
+      await tmuxSendCtrlKey('C-u', id)
       await new Promise(r => setTimeout(r, 100))
-      if (!(await d.pane())?.idle || !current()) return false
-      await tmuxSendKeys(`/model ${target}`, d.tmux)
+      const fresh = await d.pane()
+      if (!fresh?.idle || fresh.paneId !== id || !current()) return false
+      await tmuxSendKeys(`/model ${target}`, id)
       return true
     },
-    key: key => tmuxSendCtrlKey(key, d.tmux),
+    key: async (key, pane) => {
+      if (pane.paneId && /^%\d+$/.test(pane.paneId)) await tmuxSendCtrlKey(key, pane.paneId)
+    },
     restart: async () => { markDeliberateRestart(); await restartClaudeTUI() },
     occupied: () => switchInFlight.has(d.tmux),
     globalModel: readGlobalDefaultModel,
@@ -1299,7 +1305,7 @@ export async function forwardSharedTuiSlash(
         const observed = managed ? await ownModel!.observed() : null
         let pin: string | null = null
         if (managed) { try { pin = ownModel!.pin() } catch {} }
-        const current = managed ? (observed ? { id: observed, source: '主對話狀態列' } : null) : detectCurrentModel(projectsDirOverride, tmuxName)
+        const current = managed ? (observed ? { id: observed, source: '主對話 transcript' } : null) : detectCurrentModel(projectsDirOverride, tmuxName)
         const curNorm = current ? normalizeModelId(current.id) : null
         const keyboard: InlineButton[][] = modelChoices().map(c => {
           const isCur = curNorm !== null && c.value !== 'default' && normalizeModelId(c.value) === curNorm
@@ -1307,7 +1313,7 @@ export async function forwardSharedTuiSlash(
         })
         const curLine = current
           ? `目前模型：\`${current.id}\`（${current.source}）\n`
-          : managed ? '目前模型：主對話狀態列尚未顯示\n' : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
+          : managed ? '目前模型：主對話 transcript 尚無可確認的模型\n' : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
         await replyToTg(
           '🎛️ 點一個模型切換（或手動 `/model <id>`）：\n' +
             curLine +

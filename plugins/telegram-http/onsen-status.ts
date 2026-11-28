@@ -1320,6 +1320,14 @@ export class Registry implements StatusSource {
     return pickMain(entries, { workspace: this.o.workspace, tmux: this.o.tmux, sessionId: this.o.sessionId?.(), alive: p => this.alive(p) })
   }
   main(): RegEntry | null { return (this.lastMain = this.pick(this.entries())) }
+  /** Model evidence needs an identified main. A newer interactive sibling is not a tie-breaker. */
+  modelMain(expected: string | null, last: string | null): RegEntry | null {
+    const candidates = this.entries().filter(e => mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
+      (!e.tmux || e.tmux.split(':')[0] === this.o.tmux) && this.alive(e.pid) &&
+      (!e.procStart || compareStart(this.startOf(e.pid) ?? '', e.procStart) !== false))
+    if (expected) return candidates.find(e => e.sessionId === expected) ?? null
+    return candidates.find(e => e.sessionId === last) ?? (candidates.length === 1 ? candidates[0] : null)
+  }
   /** M2 can adopt the status source's candidate only with positive process identity. The CLI can omit entrypoint,
    *  tmux and procStart. Confirm its selection against the same session file and a fresh OS read (pids can be reused). */
   mainForAdoption() {

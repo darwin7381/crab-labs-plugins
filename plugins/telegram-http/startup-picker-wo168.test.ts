@@ -46,7 +46,7 @@ test('driveStartupPicker: an unreadable pane before the keys throws (nothing sen
 test('server.ts: the own pane\'s press and the lanes probe read through a look that throws when it failed, never an empty screen', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
   expect(src).toContain("return () => ownPaneReader.fresh(0).then(l => { if (!l) throw new Error(`pane ${tmux} could not be read`); return claudeOnly && (l.inMode || !isClaudeCmd(l.cmd)) ? '' : l.visible })")
-  expect(src).toContain("ownPaneReader.fresh(MAIN_PICKER_LOOK_MS).then(l => { if (!l) throw new Error('the main\\'s pane could not be read'); return !l.inMode && isClaudeCmd(l.cmd) ? l.visible : '' })")
+  expect(src).toContain("const look = await mainModelLook(MAIN_PICKER_LOOK_MS)")
   expect(src).toContain("acts.cancel(h, '這一刻讀不到畫面，沒有按；選單還在的話會再問一次')")
   void detectStartupPicker
 })

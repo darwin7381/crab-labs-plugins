@@ -67,7 +67,7 @@ import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, is
 import { ScreenStatus, Since, composeRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { modelPane } from './model-reconciler.ts'
 import { limitOptions, pickContinueOption } from './switch-picker.ts'
-import { PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
+import { MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
 import { ItemPeek, itemRef, type ItemRef, type InboxItem } from './onsen-items.ts'
@@ -3081,7 +3081,34 @@ function dutyCapOpts(): { limits?: Partial<Limits> } {
 // status below), the duty officer and the busy checks before a Telegram command read the pane only through it; every look goes to the record. One tmux run
 // a look: the visible rows with their escapes (input_typed) and the 60 rows of scrollback the officer's model bundle reads. Roamer panes are not read here
 const ownPaneTmux = isControlEnabled() ? (process.env.CHANNEL_BOT_TMUX_SESSION ?? '').trim() : ''
-const ownPaneReader: PaneReader | null = ownPaneTmux ? new PaneReader(ownPaneTmux, () => snapPaneLook(ownPaneTmux, { scrollback: 60 })) : null
+let modelIdentity: (() => ModelMain | null) | undefined
+let boundModelMain: ModelMain | null = null
+const modelBinding = new MainPaneBinding(ownPaneTmux)
+const modelReader = new PaneReader(ownPaneTmux, async () => {
+  const main = modelIdentity?.()
+  if (!main) return null
+  const snap = await modelBinding.look(main)
+  if (snap) boundModelMain = main
+  return snap
+})
+const ownPaneReader: PaneReader | null = ownPaneTmux ? new PaneReader(ownPaneTmux, async () =>
+  (await modelReader.fresh(0)) ?? snapPaneLook(ownPaneTmux, { scrollback: 60 })) : null
+
+async function mainModelLook(maxAge = 0) {
+  const main = modelIdentity?.()
+  if (!main) return null
+  const look = await modelReader.fresh(maxAge)
+  return look?.mainSessionId === main.sessionId && boundModelMain?.pid === main.pid && !look.inMode && isClaudeCmd(look.cmd) ? look : null
+}
+async function pressMainLimit(idx: number, key: string) {
+  const look = await mainModelLook()
+  if (!look?.paneId) return 'stuck' as const
+  return driveLimitPicker(look.paneId, idx, key, async id => {
+    const fresh = await mainModelLook()
+    if (!fresh || fresh.paneId !== id || fresh.mainSessionId !== look.mainSessionId) throw Error('main pane changed')
+    return fresh.visible
+  })
+}
 /** WO-168: the status record for exactly one look of the own pane (screen-status.ts recordOf), set where the record is built; null: no record here */
 let ownRecordOf: ((l: PaneLook) => { view: OnsenStatus.StatusView; hash: string } | null) | null = null
 /** WO-168 × WO-197: how old a look of the own pane the startup-picker's observer takes (the record looks every second; a fresher one is not asked for) */
@@ -4192,6 +4219,21 @@ const registry = new OnsenStatus.Registry({
   })() }),
 })
 
+if (CONNECTOR && ownPaneTmux) {
+  modelIdentity = () => {
+    const dir = process.env.CHANNEL_BOT_PROJECTS_DIR || TRANSCRIPT_DIR
+    const sid = Lanes.LANES_ON ? Lanes.mainSessionId() : null
+    const g = Lanes.LANES_ON ? Lanes.mainGenRow() : null
+    if (g && sid && g.session_id === sid && OnsenStatus.pidAlive(Number(g.pid))) {
+      const transcript = Lanes.mainTranscriptFile(dir)
+      if (transcript && basename(transcript) === sid + '.jsonl') return { sessionId: sid, pid: Number(g.pid), transcript }
+    }
+    const entry = registry.modelMain(sid, boundModelMain?.sessionId ?? null)
+    if (!entry || !/^[\w-]+$/.test(entry.sessionId)) return null
+    return { sessionId: entry.sessionId, pid: entry.pid, transcript: join(dir, entry.sessionId + '.jsonl'),
+      paneId: /(?:^|[.:])(%\d+)$/.exec(entry.tmux ?? '')?.[1] }
+  }
+}
 // 002 lanes wiring (inert unless GENESIS_LANES=1)
 if (Lanes.LANES_ON) {
   const tokOk = (a: string | undefined) => {
@@ -4229,9 +4271,13 @@ if (Lanes.LANES_ON) {
     // (the record's), not a capture of its own; the menu and the press stay the probe's (Chiron's v3, WO-204)
     ...(process.env.CHANNEL_BOT_TMUX_SESSION ? { mainPicker: {
       // a look that failed throws (inspectMainMenu: 「main pane not readable」), never an empty screen
-      capture: () => ownPaneReader ? ownPaneReader.fresh(MAIN_PICKER_LOOK_MS).then(l => { if (!l) throw new Error('the main\'s pane could not be read'); return !l.inMode && isClaudeCmd(l.cmd) ? l.visible : '' }) : capturePane(process.env.CHANNEL_BOT_TMUX_SESSION!),
+      capture: async () => {
+        const look = await mainModelLook(MAIN_PICKER_LOOK_MS)
+        if (!look) throw new Error("the registered main's pane could not be read")
+        return look.visible
+      },
       detect: detectStartupPicker,
-      drive: (idx: number, key: string) => driveLimitPicker(process.env.CHANNEL_BOT_TMUX_SESSION!, idx, key, ownLookFor(process.env.CHANNEL_BOT_TMUX_SESSION!, true)),   // WO-168: through the one capture
+      drive: pressMainLimit,
       // WO-168 item 5: 「選項已再傳給你」 is kept by the duty officer when it watches the main's pane (its open question again, or the menu put to Joey now:
       // an Onsen Action, and Telegram buttons on a roamer); the startup-picker it used to re-arm skips that pane, so the sentence went out with no buttons
       rearm: () => {
@@ -4423,27 +4469,28 @@ if (CONNECTOR && ownPaneReader) {
   startModelControl({
     agent: ONSEN_AGENT, tmux: ownPaneTmux, workspace: AGENT_WORKSPACE_DIR, stateDir: STATE_DIR, wallDir: wallDir(),
     pane: async () => {
-      const l = await ownPaneReader.fresh(0)
-      if (!l || l.inMode || !isClaudeCmd(l.cmd)) return null
+      const l = await mainModelLook()
+      if (!l) return null
       const r = ownRecordOf?.(l)?.view
       const g = Lanes.mainGenRow()
       const turn = g?.state === 'in_turn' ? String(g.prompt_id || '主對話回合') : mainTurnNow() ?? undefined
       const detail = r?.detail ?? {}
       const menu = typeof detail.waitingFor === 'string' && detail.waitingFor !== 'none' ? detail.waitingFor : undefined
       return modelPane(l.visible, r ? { idle: recordIdle(r), turn: r.state === 'busy' ? turn || '目前回合' : undefined, menu } :
-        { idle: !turn, turn })
+        { idle: !turn, turn }, l.paneId)
     },
     transcript: () => {
-      const dir = process.env.CHANNEL_BOT_PROJECTS_DIR || TRANSCRIPT_DIR
-      if (Lanes.LANES_ON) return Lanes.mainTranscriptFile(dir)
-      const sid = registry.main()?.sessionId
-      return sid ? join(dir, `${sid}.jsonl`) : null
+      const main = modelIdentity?.()
+      if (!main) return null
+      const hook = Lanes.LANES_ON && Lanes.mainGenRow()
+      return (hook && hook.session_id === main.sessionId && Number(hook.pid) === main.pid) ||
+        (boundModelMain?.sessionId === main.sessionId && boundModelMain.pid === main.pid) ? main.transcript : null
     },
     limit: async pane => {
       if (!ownsLimit?.()) return  // lanes-wall's periodic look and its probe share the press
       const pk = detectStartupPicker(pane)
       const idx = pk && pickContinueOption(pk.options)
-      if (idx != null && pk) await driveLimitPicker(ownPaneTmux, idx, pk.key, ownLookFor(ownPaneTmux, true))
+      if (idx != null && pk) await pressMainLimit(idx, pk.key)
     },
     notify: async (text, key) => {
       const owner = connectorOwner()
