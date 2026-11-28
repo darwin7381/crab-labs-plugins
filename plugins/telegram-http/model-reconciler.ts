@@ -1,7 +1,7 @@
-// The workspace manifest is the supervisor's input. The checkpoint below only
-// records work still owed for that value, including a restart already requested.
+// The manifest is the supervisor's input. The checkpoint tracks pending work
+// and the concrete model last confirmed for a registered CLI alias.
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import { regionParts, screenActivity, screenFacts } from './screen-status.ts'
@@ -26,10 +26,14 @@ export function modelPane(text: string, state?: { idle: boolean; turn?: string; 
 
 type Pane = ReturnType<typeof modelPane>
 type Notify = (message: string) => Promise<void>
+const factSources = { telegram: 'tg-model', tmux: 'tmux-model', drift: 'revert-to-registration' } as const
+const aliasSelection = /^(default|opus|sonnet|haiku|fable|opusplan)(?:\[1m\])?$/i
+type ModelFact = { model: string; at: string; source: typeof factSources[keyof typeof factSources] }
+type LegacyFact = { model: string; at: string; source: 'tmux-statusline'; selection: string }
 type Job = {
-  id: string; target: string; previous: string | null; source: 'telegram' | 'tmux' | 'drift'; since: number
+  id: string; target: string; previous: string | null; source: keyof typeof factSources; since: number
   attempts: number; typed: number; restart: number; warned: boolean; detail?: string
-  waitAck?: boolean; confirmedLabel?: string; globalBefore?: string | null
+  waitAck?: boolean; confirmedLabel?: string; globalBefore?: string | null; confirmedAt?: string; initialModel?: string
 }
 type ModelIO = {
   workspace: string; stateDir: string; wallDir: string; tmux: string; agent: string
@@ -50,7 +54,8 @@ export class ModelReconciler {
   private readonly factPath: string
   private readonly transcript = new ModelTranscript()
   private job: Job | null = null
-  private lastFact: { model: string; selection?: string } | null = null
+  private lastFact: ModelFact | LegacyFact | null = null
+  private alias: { selection: string; model: string } | null = null
   private active = false
   private lastIdle = false
   private answered: { typed: number; label: string | null; key: 'Enter' | 'Escape'; at: number } | null = null
@@ -60,10 +65,21 @@ export class ModelReconciler {
     this.checkpoint = join(d.stateDir, 'model-reconcile.json')
     this.factPath = join(d.wallDir, wallKey(d.tmux) + '.model.json')
     try {
-      const j = JSON.parse(readFileSync(this.checkpoint, 'utf8'))
-      if (j.tmux === d.tmux && validModel(j.target) && Number.isFinite(j.since)) this.job = j
+      const state = JSON.parse(readFileSync(this.checkpoint, 'utf8'))
+      if (state.tmux === d.tmux) {
+        const j = state.job ?? state  // earlier checkpoints stored the pending job at the top level
+        if (validModel(j.target) && Number.isFinite(j.since)) this.job = j
+        if (validModel(state.alias?.model) && aliasSelection.test(state.alias.selection)) this.alias = state.alias
+      }
     } catch {}
-    try { this.lastFact = JSON.parse(readFileSync(this.factPath, 'utf8')) } catch {}
+    try {
+      const fact = JSON.parse(readFileSync(this.factPath, 'utf8'))
+      this.lastFact = fact
+      // Older facts carried the CLI selection. Keep that resolution private across the upgrade.
+      if (!this.alias && validModel(fact.model) && aliasSelection.test(fact.selection)) {
+        this.alias = { selection: fact.selection, model: fact.model }
+      }
+    } catch {}
   }
   private now(): number { return this.d.now?.() ?? Date.now() }
   private registration() {
@@ -77,7 +93,7 @@ export class ModelReconciler {
   pin(): string | null { return this.registration().model || null }
   get pending(): string | null { return this.job?.target ?? null }
   private save(): void {
-    if (this.job) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, ...this.job })
+    if (this.job || this.alias) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, job: this.job, alias: this.alias })
     else rmSync(this.checkpoint, { force: true })
   }
   private begin(target: string, previous: string | null, source: Job['source']): Job {
@@ -111,11 +127,23 @@ export class ModelReconciler {
     await this.d.notify(`⏳ ${this.d.agent} 已登記 ${j.target}，${reason}（已送 /model ${j.attempts} 次，${j.restart ? '已請監控重開' : '尚未重開'}）。`, `${j.id}:waiting-${j.restart ? 'restart' : 'pane'}`)
     if (this.job === j) { j.warned = true; this.save() }
   }
-  private fact(model: string, selection: string): void {
-    if (this.lastFact?.model === model && this.lastFact.selection === selection && existsSync(this.factPath)) return
+  private publishFact(j: Job, observed: string): void {
+    const model = /^claude-/i.test(j.target) && sameModel(j.target, observed)
+      ? j.target.toLowerCase().replace(/\[\d+[mk]\]$/, '') : observed
+    const before = j.source === 'drift' ? j.previous : j.initialModel
+    if (before && sameModel(before, model)) return
+    if (!before && j.previous === j.target && !j.attempts) return
+    // A retry, including a daemon restart after the rename, must keep the original confirmation time.
+    const last = this.lastFact
+    const legacyConfirmation = last?.source === 'tmux-statusline' && last.selection === j.target &&
+      last.model === model && Date.parse(last.at) >= j.since
+    j.confirmedAt ??= legacyConfirmation ? last.at : new Date(this.now()).toISOString()
+    const fact: ModelFact = { model, at: j.confirmedAt, source: factSources[j.source] }
+    if (last?.at === fact.at && last.model === model && last.source === fact.source) return
+    this.save()
     mkdirSync(dirname(this.factPath), { recursive: true })
-    writeJsonAtomic(this.factPath, { model, at: new Date(this.now()).toISOString(), source: 'tmux-statusline', selection })
-    this.lastFact = { model, selection }
+    writeJsonAtomic(this.factPath, fact)
+    this.lastFact = fact
   }
   async tick(): Promise<void> {
     if (this.active) return
@@ -162,14 +190,19 @@ export class ModelReconciler {
     if (!target || !validModel(target)) return
     const learned = cmd?.value === target ? cmd.selected : null
     const resolved = sameModel(target, p.model ?? '') ? target : this.job?.confirmedLabel ?? learned ??
-      (this.lastFact?.selection === target ? this.lastFact.model : target)
+      (this.alias?.selection === target ? this.alias.model : target)
     // A concrete id always takes precedence over stdout or an earlier fact.
-    const expected = /^(default|opus|sonnet|haiku|fable|opusplan)(?:\[1m\])?$/i.test(target) ? resolved : target
+    const isAlias = aliasSelection.test(target)
+    const expected = isAlias ? resolved : target
     const j = this.job
     if (!p.menu && p.model && sameModel(expected, p.model)) {
-      const effective = target.startsWith('claude-') && sameModel(target, p.model) ? target : p.model
-      this.fact(effective, target)
+      const alias = isAlias ? { selection: target, model: p.model } : null
+      if (alias?.selection !== this.alias?.selection || alias?.model !== this.alias?.model) {
+        this.alias = alias
+        this.save()
+      }
       if (j) {
+        this.publishFact(j, p.model)
         if (j.globalBefore !== undefined) this.d.restoreGlobal?.(j.globalBefore, p.model, target)
         const from = j.source === 'drift' ? `偵測到狀態列偏離登記，已從 ${j.previous} 換回。` :
           `${j.source === 'tmux' ? 'tmux 手動切換，' : ''}登記從 ${j.previous ?? '未設定'} 改成 ${target}。`
@@ -182,6 +215,10 @@ export class ModelReconciler {
       if (!p.model || p.menu) return
       this.begin(target, p.model, 'drift')
       return
+    }
+    if (j.previous === target && !j.initialModel && p.model && !p.menu) {
+      j.initialModel = p.model
+      this.save()
     }
     if (this.d.occupied()) { await this.report(j, '等待其他 TUI 指令完成'); return }
     if (j.restart) { await this.report(j, j.detail || `等候重開後的狀態列（目前 ${p.model ?? p.menu ?? '尚未顯示'}）`); return }
