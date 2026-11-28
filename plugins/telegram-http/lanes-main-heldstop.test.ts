@@ -13,7 +13,7 @@ L.lanesInit({ role: 'tg', agent: 'nestor', workspaceDir: dir, transcriptDir: dir
 L.__setMainConnected('held-stop')
 const main = L.__main()
 const hook = (event: string, prompt_id: string, fields: object = {}) => L.__mainEvent({ event, pid: process.pid, prompt_id, ...fields })
-const stop = (p: string, phase: 'check' | 'held' | 'final') => hook('Stop', p, { phase })
+const stop = (p: string, phase: 'check' | 'final') => hook('Stop', p, { phase })
 const handoffs = () => readFileSync(L.openHandoffsFile(), 'utf8')
 let mid = 1626
 
@@ -40,7 +40,7 @@ for (const gate of ['pull', 'hook', 'owed'] as const) {
     } else if (gate === 'hook') {
       L.mainReplied(null, 1631, undefined, undefined, '1')
       expect((await stop(p, 'check')).block).toBeUndefined()
-      await stop(p, 'held')
+      await hook('StopHeld', p)
     } else {
       expect((await stop(p, 'check')).block).toContain('這一輪還欠事沒交代')
     }
@@ -62,10 +62,25 @@ for (const gate of ['pull', 'hook', 'owed'] as const) {
   })
 }
 
+test('an item queued between the Stop check and StopHeld reaches the main at its next check', async () => {
+  const p = 'queued-during-hold'
+  await hook('UserPromptSubmit', p)
+  await stop(p, 'check')
+  const item = await message()
+  expect(item.state).toBe('queued')
+  expect(await hook('StopHeld', p)).toEqual({})
+  expect(item.state).toBe('queued')
+  expect(item.prompt_id).toBeFalsy()
+
+  expect((await stop(p, 'check')).block).toContain(item.id)
+  expect(item).toMatchObject({ state: 'bound', prompt_id: p })
+  await stop(p, 'final')
+})
+
 test('continuous idle after a held Stop eventually interrupts the turn and requeues its delivery', async () => {
   const p = 'hold-timeout', item = await message()
   await hook('UserPromptSubmit', p, { dids: [item.id] })
-  await stop(p, 'held')
+  await hook('StopHeld', p)
   const at = Date.now()
   expect(main.statusIdle(true, at)).toBe(false)
   expect(main.statusIdle(true, at + MAIN_IDLE_AFTER_HOLD_MS - 1)).toBe(false)
@@ -77,7 +92,7 @@ test('continuous idle after a held Stop eventually interrupts the turn and reque
 test('fresh interrupted screen evidence closes a held turn on the first reading', async () => {
   const p = 'held-esc'
   await hook('UserPromptSubmit', p)
-  await stop(p, 'held')
+  await hook('StopHeld', p)
   const at = Date.now() + 1
   expect(main.statusIdle(true, at, at)).toBe(true)
   expect(main.currentGen()).toMatchObject({ state: 'idle', ended_by: 'interrupted' })
@@ -87,7 +102,7 @@ test('an ordinary turn and the next main tool event after a hold both require fo
   for (const p of ['ordinary', 'continued']) {
     await hook('UserPromptSubmit', p)
     if (p === 'continued') {
-      await stop(p, 'held')
+      await hook('StopHeld', p)
       expect(main.statusIdle(true)).toBe(false)
       await hook('PreToolUse', p, { tool_name: 'Read' })
     }

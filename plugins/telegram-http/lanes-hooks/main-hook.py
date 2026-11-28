@@ -187,7 +187,8 @@ def main():
         held = r.get('block') or aid('main-memory-gate.py', 'reason', p, r.get('turn') or {}, r.get('proposals') or [], bool(r.get('curator'))) \
             or aid('main-answered-gate.py', 'reason', p, r.get('items') or [], r.get('outputs') or [], r.get('turn') or {}, r.get('context'))
         if held:
-            post({**body, 'phase': 'held'}, 1.2)
+            # Older daemons run the Stop check again for every phase except final.
+            post({'event': 'StopHeld', 'prompt_id': body['prompt_id'], 'session_id': body['session_id'], 'pid': body['pid']}, 1.2)
             out({'decision': 'block', 'reason': held})
             return
         body['phase'] = 'final'

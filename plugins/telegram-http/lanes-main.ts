@@ -130,7 +130,7 @@ export type MainEnv = {
 
 export type MainEvent = {
   event: string; session_id?: string; prompt_id?: string; pid?: number; transcript_path?: string; source?: string
-  error?: string; tool_name?: string; tool_timeout_ms?: number; tool_input?: any; tool_brief?: Record<string, string>; tool_response?: string; tool_error?: boolean; dids?: string[]; phase?: 'check' | 'held' | 'final'; reason?: string
+  error?: string; tool_name?: string; tool_timeout_ms?: number; tool_input?: any; tool_brief?: Record<string, string>; tool_response?: string; tool_error?: boolean; dids?: string[]; phase?: 'check' | 'final'; reason?: string
   /** 002r: the event fired inside a subagent of the main (the hook input's agent_id): not the main's turn */
   sub?: boolean
 }
@@ -900,7 +900,7 @@ export function createMain(E: MainEnv) {
     const ev = String(b.event ?? '')
     if (ev === 'SessionStart') return withMailbox(sessionStart(b, pid))
     let g = currentGen()
-    const heldStop = ev === 'Stop' && b.phase === 'held'
+    const heldStop = ev === 'StopHeld'
     // A held notification acknowledges a check. A late one cannot open or revive its turn.
     if (heldStop && (!g || g.state !== 'in_turn' || !b.prompt_id || g.prompt_id !== b.prompt_id || (b.session_id && b.session_id !== g.session_id))) return {}
     // 1.53.1 (Mnemosyne #12058, Chiron #12069: builder on txmonster, 2026-11-25): a main whose SessionStart never reached this daemon (the TUI started
