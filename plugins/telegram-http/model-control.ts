@@ -1,7 +1,7 @@
 import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import type { ModelMain, Snap } from './pane-look.ts'
-import { afterMark, MainModelTranscript, matchesModel, selection, transcriptMark, validModel } from './model-transcript.ts'
+import { MainModelTranscript, matchesModel, selection, validModel } from './model-transcript.ts'
 
 type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm'; description: string; target?: string; options?: MenuOption[]; choice?: number }
 type Pane = Screen & { id: string }
@@ -144,15 +144,15 @@ export class MainModelControl {
         if (!told) { told = true; await waiting('正在等這個回合結束') }
         await Bun.sleep(400)
       }
-      // Mark immediately before the same send-keys + Enter used for /clear.
+      // Timestamp immediately before the same send-keys + Enter used for /clear.
       // A fast local command can append its proof before tmux returns.
-      const sentAt = Date.now(), mark = transcriptMark(main.transcript)
+      const sentAt = Date.now()
       await this.io.type(p.id, '/model ' + value)
       submitted = true
       const deadline = Date.now() + this.io.verifyMs
       const proof = () => {
         const hit = this.same(main) && this.transcript.read(main.transcript)
-        return hit && afterMark(hit, mark) && hit.at >= sentAt && hit.at <= deadline ? hit : null
+        return hit && hit.at > sentAt && hit.at <= deadline ? hit : null
       }
       let answered = false
       const correct = (s: Pane) => {

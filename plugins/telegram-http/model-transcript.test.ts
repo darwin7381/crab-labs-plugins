@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { appendFileSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MainModelTranscript, afterMark, matchesModel, selection, transcriptMark } from './model-transcript'
+import { MainModelTranscript, matchesModel, selection } from './model-transcript'
 
 const command = '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>'
 const output = (label: string) => '<local-command-stdout>Set model to `' + label + '` and saved as your default for new sessions</local-command-stdout>'
@@ -11,10 +11,12 @@ function fixture() {
   writeFileSync(manifest, JSON.stringify({ model: 'opus', model_override: 'existing[1m]', other: 3 }))
   writeFileSync(path, '')
   const file = () => JSON.parse(readFileSync(manifest, 'utf8'))
-  const row = (content: string, more = {}) => JSON.stringify({ type: 'user', sessionId: 'main', message: { role: 'user', content }, timestamp: new Date().toISOString(), ...more }) + '\n'
-  const start = (initial: string | null = path) => new MainModelTranscript(manifest, 'bot', initial, e => { throw e })
+  const boot = Date.now()
+  let stamp = boot
+  const row = (content: string, more = {}) => JSON.stringify({ type: 'user', sessionId: 'main', message: { role: 'user', content }, timestamp: new Date(++stamp).toISOString(), ...more }) + '\n'
+  const start = (initial: string | null = path) => new MainModelTranscript(manifest, 'bot', initial, e => { throw e }, boot)
   const set = (label: string) => appendFileSync(path, row(command) + row(output(label)))
-  return { path, manifest, file, row, start, set }
+  return { path, manifest, file, row, start, set, boot }
 }
 
 test('boot reads the last selection for display, leaving both a live mismatch and an existing override alone', () => {
@@ -33,7 +35,7 @@ test('boot reads the last selection for display, leaving both a live mismatch an
   expect(f.file()).toEqual({ model: 'opus', other: 3 })
 })
 
-test('only a main /model success counts, in append order, across partial JSONL writes', () => {
+test('only a main /model success counts, by timestamp, across partial JSONL writes', () => {
   const f = fixture(), t = f.start()
   const append = (s: string) => appendFileSync(f.path, s)
   for (const meta of [{ isSidechain: true }, { sessionId: 'sibling' }, { isApiErrorMessage: true }, { querySource: 'compact' }]) {
@@ -44,33 +46,31 @@ test('only a main /model success counts, in append order, across partial JSONL w
   append(f.row('', { type: 'assistant', message: { model: 'claude-opus-5-5' } }))
   expect(t.read(f.path)).toBeNull()
   expect(f.file().model_override).toBe('existing[1m]')
-  const mark = transcriptMark(f.path)
-  const earlier = new Date().toISOString()
-  Bun.sleepSync(2)
+  const earlier = new Date(f.boot + 1).toISOString()
   f.set('Fable 5.2')
   append(f.row(command, { timestamp: earlier }))
   const last = f.row(output('Opus in plan mode, else Sonnet'), { timestamp: earlier })
   append(last.slice(0, -4))
-  expect(afterMark(t.read(f.path)!, mark)).toBe(true)
+  expect(t.read(f.path)?.id).toBe('claude-fable-5-2')
   expect(f.file().model_override).toBe('claude-fable-5-2')
   append(last.slice(-4))
-  expect(t.read(f.path)?.id).toBe('opusplan')
-  expect(f.file().model_override).toBe('opusplan')
+  expect(t.read(f.path)?.id).toBe('claude-fable-5-2')
+  expect(f.file().model_override).toBe('claude-fable-5-2')
   f.set('Haiku 5.5')
   append(f.row(command) + f.row(output('Sonnet 5.5'), { timestamp: '2020-01-01' }))
   expect(t.read(f.path)?.id).toBe('claude-haiku-5-5')
   expect(f.file().model_override).toBe('claude-haiku-5-5')
 })
 
-test('a late main ignores pre-boot history, and a submission cannot be confirmed by a replaced file', () => {
+test('a late main can display history and adopt a fresh selection after file replacement', () => {
   const f = fixture()
   appendFileSync(f.path, f.row(command) + f.row(output('Sonnet 5.5'), { timestamp: '2020-01-01' }))
-  const t = f.start(null), mark = transcriptMark(f.path)
-  expect(afterMark(t.read(f.path)!, mark)).toBe(false)
+  const t = f.start(null)
+  expect(t.read(f.path)?.id).toBe('claude-sonnet-5-5')
   expect(f.file().model_override).toBe('existing[1m]')
   Bun.sleepSync(3)
   renameSync(f.path, f.path + '.old'); f.set('Haiku 5.5')
-  expect(afterMark(t.read(f.path)!, mark)).toBe(false)
+  expect(t.read(f.path)?.id).toBe('claude-haiku-5-5')
   expect(f.file().model_override).toBe('claude-haiku-5-5')
 })
 
@@ -111,4 +111,24 @@ test('a missing main JSONL restored with pre-launch records is display-only', ()
   writeFileSync(f.path, f.row(command) + f.row(output('Haiku 5.5'), { timestamp: '2020-01-01' }))
   expect(t.read(f.path)?.id).toBe('claude-haiku-5-5')
   expect(f.file().model_override).toBe('existing[1m]')
+})
+
+test('a restored pair, a new inode with an old tail and an event at daemon start never roll back the model', () => {
+  const f = fixture(), t = f.start(null)
+  const pair = (label: string, ms: number) => f.row(command) + f.row(output(label), { timestamp: new Date(ms).toISOString() })
+  const old = pair('Opus 5.5', f.boot + 1)
+  writeFileSync(f.path, pair('Fable 5.2', f.boot))
+  t.read(f.path)
+  expect(f.file().model_override).toBe('existing[1m]')
+  appendFileSync(f.path, old); t.read(f.path)
+  expect(f.file().model_override).toBeUndefined()
+  appendFileSync(f.path, pair('Haiku 5.5', f.boot + 2)); t.read(f.path)
+  appendFileSync(f.path, old); t.read(f.path)
+  expect(f.file().model_override).toBe('claude-haiku-5-5')
+  renameSync(f.path, f.path + '.old')
+  writeFileSync(f.path, pair('Sonnet 5.5', f.boot + 3) + old)
+  expect(t.read(f.path)?.id).toBe('claude-sonnet-5-5')
+  expect(f.file().model_override).toBe('claude-sonnet-5-5')
+  appendFileSync(f.path, pair('Opus 5.5', f.boot + 3))
+  expect(t.read(f.path)?.id).toBe('claude-sonnet-5-5')
 })

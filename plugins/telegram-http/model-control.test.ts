@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { MainModelControl, modelScreen } from './model-control.ts'
@@ -19,7 +19,7 @@ function setup() {
   const main = { sessionId: 'main', pid: 101, transcript: path }
   const keys: string[] = [], messages: string[] = []
   const ctx = { pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
-  const record = (label: string, at = new Date()) => {
+  const record = (label: string, at = new Date(Date.now() + 1)) => {
     const texts = ['<command-name>/model</command-name>', '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>']
     for (const content of texts) appendFileSync(path, JSON.stringify({ sessionId: 'main', type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
   }
@@ -28,7 +28,7 @@ function setup() {
     key: async (p, k) => { expect(p).toBe('%7'); keys.push(k); ctx.press(k) }, idleMs: 2000, verifyMs: 600 }, transcript)
   const request = async (target = 'opus') => messages.push(await ctl.request(target, async s => { messages.push(s) }))
   const override = () => JSON.parse(readFileSync(manifest, 'utf8')).model_override
-  return { ctx, ctl, keys, messages, record, request, override }
+  return { ctx, ctl, keys, messages, record, request, override, path }
 }
 
 test('a passive watch and TG arriving on the limit share the one stop, then type once at the empty prompt', async () => {
@@ -99,4 +99,12 @@ test('restoring an old matching transcript record after submission cannot produc
   expect(f.keys).toEqual(['/model opus', 'Enter'])
   expect(f.messages).toEqual([expect.stringContaining('沒換成')])
   expect(f.override()).toBe('previous')
+})
+
+test('fresh success from the same main after inode replacement confirms the submitted command', async () => {
+  const f = setup()
+  f.ctx.send = () => { renameSync(f.path, f.path + '.old'); f.record('Opus 5.5') }
+  await f.request()
+  expect(f.messages).toEqual(['✅ 主對話已切換為 claude-opus-5-5'])
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
 })
