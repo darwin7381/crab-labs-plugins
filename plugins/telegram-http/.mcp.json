@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "telegram-http": {
-      "type": "stdio",
-      "command": "bun",
-      "args": ["--no-env-file", "${CLAUDE_PLUGIN_ROOT}/mcp-client.ts"]
+      "type": "http",
+      "url": "http://127.0.0.1:${TELEGRAM_HTTP_PORT}/mcp?v=crab-labs",
+      "headersHelper": "\"${CLAUDE_PLUGIN_ROOT}/mcp-auth-header.sh\""
     }
   }
 }

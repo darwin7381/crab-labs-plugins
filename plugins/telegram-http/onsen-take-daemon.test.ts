@@ -4,8 +4,6 @@ import { randomUUID } from 'crypto'
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import manifest from './.mcp.json'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { createEvents } from './lanes-events.ts'
@@ -97,14 +95,11 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     return health?.pid === proc.pid
   })
   await ready()
-  const restart = async (whileStopped?: () => void | Promise<void>) => { proc.kill('SIGKILL'); await proc.exited; await whileStopped?.(); proc = spawn(); await ready() }
+  const restart = async (whileStopped?: () => void) => { proc.kill('SIGKILL'); await proc.exited; whileStopped?.(); proc = spawn(); await ready() }
   return { f, root, lanes, state, proc, base, journal, log, restart }
 }
 
-async function connectedMain(
-  setup?: (root: string) => Record<string, string>,
-  transport?: (d: Awaited<ReturnType<typeof daemon>>) => StreamableHTTPClientTransport | StdioClientTransport,
-) {
+async function connectedMain(setup?: (root: string) => Record<string, string>) {
   const sid = randomUUID(), pid = process.pid, turn = 'person-prompt'
   let registryFile = '', transcript = '', entry: Record<string, unknown> = {}
   const d = await daemon({ MCP_READY_DELAY_MS: '50' }, 200, root => {
@@ -130,7 +125,7 @@ async function connectedMain(
   const offers: any[] = []
   const client = new Client({ name: 'main-test', version: '1' }, { capabilities: {} })
   client.fallbackNotificationHandler = async n => { if (n.method === 'notifications/claude/channel') offers.push(n.params) }
-  await client.connect(transport?.(d) ?? new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers } }))
+  await client.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers } }))
   clean.push(() => client.close())
   return { d, sid, turn, transcript, registryFile, entry, client, offers, hook }
 }
@@ -155,40 +150,36 @@ async function activePerson(id: string, bind = true) {
   return { ...connected, row, stop }
 }
 
-test('a running plugin client receives the next notification after a long daemon-only restart', async () => {
-  let stdio!: StdioClientTransport
-  const { d, client, offers, hook } = await connectedMain(() => ({ MCP_REQUIRE_TOKEN: '1' }), d => {
-    const cfg = manifest.mcpServers['telegram-http']
-    const port = new URL(d.base).port
-    const tokenDir = join(d.root, 'loopback')
-    mkdirSync(tokenDir)
-    writeFileSync(join(tokenDir, port), 'test-loopback')
-    stdio = new StdioClientTransport({
-      command: cfg.command, args: cfg.args.map(a => a.replace('${CLAUDE_PLUGIN_ROOT}', import.meta.dir)),
-      cwd: d.root, env: { PATH: process.env.PATH!, HOME: join(d.root, 'home'), TELEGRAM_HTTP_PORT: port, MCP_TOKEN_DIR: tokenDir },
-    })
-    return stdio
+test('a daemon restart gives the existing main time to reconnect, then requests its wrapper once', async () => {
+  const { d, client } = await connectedMain(root => {
+    const file = join(root, 'home/.claude/sessions', process.pid + '.json')
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), procStart: String(process.pid) }))
+    return {
+      RESTART_CAPTURE: join(root, 'wrapper-requests'), CHANNEL_BOT_TMUX_SESSION: 'fixture-main',
+      CHANNEL_BOT_WRAPPER_LABEL: 'fixture-wrapper', MCP_STARTUP_RECONNECT_MS: '1200',
+    }
   })
-  const tools = (await client.listTools()).tools.map(t => t.name)
-  const sessions = async () => (await (await fetch(d.base + '/healthz')).json()).active_sessions
-  const issued = () => JSON.parse(readFileSync(join(d.state, 'mcp-sessions.json'), 'utf8'))
-  const before = issued()
-  expect(before).toHaveLength(1)
-  const bridgePid = stdio.pid
-  await waitFor(() => d.log().includes('owned by claude pid'))
-  await d.restart(() => Bun.sleep(6000))
-  // Observe the autonomous GET before the TUI makes any new tool call.
-  await waitFor(async () => await sessions() === 1 && d.log().includes('MCP session resumed: ' + before[0]), 10000)
-  expect(stdio.pid).toBe(bridgePid)
-  expect(issued()).toEqual(before)
-  const row = d.f.add('first-after-daemon-restart')
-  await waitFor(() => offers.some(n => n.content.includes(row.id)), 10000)
-  const received = offers.filter(n => n.content.includes(row.id))
-  expect(received).toHaveLength(1)
-  await hook('UserPromptSubmit', { dids: received[0].meta.did.split(',') })
-  await waitFor(() => row.claim?.session_id === 'main')
-  expect((await client.listTools()).tools.map(t => t.name)).toEqual(tools)
-}, 25000)
+  const capture = join(d.root, 'wrapper-requests')
+  await Bun.sleep(1500)
+  expect(existsSync(capture)).toBe(false)
+  await client.close()
+  await d.restart()
+  // A tools-only handshake is the review's silent failure: no notification GET ever opens.
+  const post = (body: object, sid?: string) => fetch(d.base + '/mcp', { method: 'POST', headers: {
+    Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+    ...(sid ? { 'mcp-session-id': sid } : {}),
+  }, body: JSON.stringify({ jsonrpc: '2.0', ...body }) })
+  expect((await post({ id: 1, method: 'tools/list' }, 'expired-session')).status).toBe(404)
+  const init = await post({ id: 2, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'tools-only', version: '1' } } })
+  const sid = init.headers.get('mcp-session-id')!
+  expect(sid).toBeTruthy()
+  await init.text()
+  expect((await post({ method: 'notifications/initialized' }, sid)).status).toBe(202)
+  expect(await (await post({ id: 3, method: 'tools/list' }, sid)).text()).toContain('"tools"')
+  await waitFor(() => existsSync(capture))
+  await Bun.sleep(1400)
+  expect(readFileSync(capture, 'utf8').trim().split('\n').map(l => JSON.parse(l))).toEqual([{ exact: true, pid: process.pid }])
+}, 12000)
 
 test('real daemon completes an idle main person item with its reply after the final Stop', async () => {
   const { d, row, client, offers, stop } = await activePerson('main-happy')
