@@ -117,18 +117,25 @@ export type CallStateLine = { call_id: string; kind: CallRef['kind']; event: str
   body: { state: CallStateName; session_id: string | null; result?: { outcome?: string; body?: { format: 'markdown'; text: string } }; at: string } }
 /** A take receipt supplements the Call. Only the Item reports the turn's progress. */
 const scheduleKey = (id: string, claim: string) => JSON.stringify([id, claim])
-export type ScheduledResultLine = { claim?: { item_id: string; claim_id: string }; event: string; idem: string; call_id: string | null; run_id: string
+export type ScheduledResultLine = { missingForMain?: string; claim?: { item_id: string; claim_id: string }; event: string; idem: string; call_id: string | null; run_id: string
   body: { state?: never; result: { outcome?: string; body?: { format: 'markdown'; text: string } } } }
 type ResultRejection = { putId: string; said: string; code: string }
 export type ItemResultLine = ScheduledResultLine | (Omit<ScheduledResultLine, 'run_id' | 'claim' | 'call_id'> & { call_id: string; claim: { item_id: string; claim_id: string } })
 type ResultLine = ItemResultLine | CallStateLine
 type PendingResult = {
   receipt?: ResultLine; completion?: ItemReport; putStatus?: 200 | 404; released?: true
+  awaitingLateReceipt?: true; correctionRefused?: true
   refused?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
   // Previous ledgers recorded these flags without the status of the direct PUT.
   accepted?: boolean; abandoned?: true
 }
-function resultForReport(receipt: ResultLine, line: ItemReport): boolean {
+export const missingReceiptText = (run?: string) => run ? `排程 run ${run} 正常結束，沒有回執。` : '排程正常結束，沒有回執；來件未提供 run 編號。'
+// The previous ledger used the same idempotency key for both kinds. Its generated result had no outcome.
+function missingReceipt(result: { outcome?: unknown; body?: { text?: unknown } } | undefined): boolean {
+  const text = result?.body?.text
+  return result?.outcome == null && typeof text === 'string' && (text === missingReceiptText() || /^排程 run \S+ 正常結束，沒有回執。$/.test(text))
+}
+function resultForReport(receipt: ResultLine, line: { item_id?: string; resultFor?: { call_id?: string | null; run_id?: string } }): boolean {
   if (line.resultFor?.call_id && receipt.call_id) return line.resultFor.call_id === receipt.call_id
   if (line.resultFor?.run_id && 'run_id' in receipt && line.resultFor.run_id === receipt.run_id) return true
   return 'claim' in receipt && receipt.claim?.item_id === line.item_id
@@ -484,6 +491,7 @@ export class OnsenClient {
   private scheduled: Record<string, PendingResult> = Object.create(null)
   private legacyResults = new Set<string>()
   private scheduledFlights = new Map<string, Promise<void>>()
+  private resultPuts = new Map<string, Promise<unknown>>()
   private scheduledRetry = new Map<string, number>()
   private saveScheduled(): void {
     mkdirSync(this.cfg.dir, { recursive: true, mode: 0o700 })
@@ -491,7 +499,7 @@ export class OnsenClient {
     writeFileSync(tmp, JSON.stringify(this.scheduled), { mode: 0o600 })
     renameSync(tmp, file)
   }
-  private holdScheduled(claim: string, patch: { receipt?: ItemResultLine; completion?: ItemReport }): boolean {
+  private holdScheduled(claim: string, patch: { receipt?: ResultLine; completion?: ItemReport }): boolean {
     if (!this.cfg.record) return false
     const entry = this.scheduled[claim] ??= {}
     if (patch.receipt && !entry.receipt) entry.receipt = patch.receipt
@@ -500,13 +508,41 @@ export class OnsenClient {
     this.kick()
     return true
   }
-  private pendingResultFor(line: ItemReport): boolean {
+  private *receiptsFor(line: ItemReport, pendingOnly: boolean): Generator<ResultLine> {
     for (const entry of Object.values(this.scheduled)) {
-      if (entry.receipt && entry.putStatus !== 200 && !entry.archived && resultForReport(entry.receipt, line)) return true
+      if (entry.receipt && (!pendingOnly || entry.putStatus !== 200 && !entry.archived) && resultForReport(entry.receipt, line)) yield entry.receipt
     }
     // Older daemons queued standalone take receipts on the FIFO before transferring them to the result ledger.
     for (const pending of this.pendingLines()) {
-      if (pending.k === 'c' && (pending.takeResult || 'run_id' in pending.r) && resultForReport(pending.r, line)) return true
+      if (pending.k === 'c' && (pending.takeResult || 'run_id' in pending.r) && resultForReport(pending.r, line)) yield pending.r
+    }
+  }
+  private pendingResultFor(line: ItemReport): boolean { return !this.receiptsFor(line, true).next().done }
+
+  private discardMissingFor(receipt: ResultLine): void {
+    if (missingReceipt(receipt.body.result)) return
+    for (const [key, entry] of Object.entries(this.scheduled)) {
+      const old = entry.receipt
+      if (!old || !missingReceipt(old.body.result)) continue
+      const line = { item_id: 'claim' in old ? old.claim?.item_id : undefined,
+        resultFor: { call_id: old.call_id ?? undefined, run_id: 'run_id' in old ? old.run_id : undefined } }
+      if (!resultForReport(receipt, line)) continue
+      if (entry.completion) this.scheduled[key] = { completion: { ...entry.completion, resultFor: entry.completion.resultFor ?? line.resultFor } }
+      else delete this.scheduled[key]
+      this.scheduledRetry.delete(key)
+    }
+  }
+  private recordTakeReceipt(key: string, receipt: ResultLine): boolean {
+    if (!this.cfg.record) return false
+    this.discardMissingFor(receipt)
+    return this.holdScheduled(key, { receipt })
+  }
+  recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean {
+    for (const { receipt, awaitingLateReceipt } of Object.values(this.scheduled)) {
+      if (!receipt || !('run_id' in receipt) || receipt.run_id !== run || receipt.missingForMain !== session) continue
+      if (!missingReceipt(receipt.body.result)) continue
+      const { missingForMain, claim, ...original } = receipt
+      return this.recordCall({ ...original, ...(awaitingLateReceipt ? {} : { claim }), idem: `call:run:${run}:result`, body: { result } })
     }
     return false
   }
@@ -517,7 +553,10 @@ export class OnsenClient {
       if (entry.receipt && entry.putStatus !== 200 && !entry.archived || this.pendingResultFor(line)) continue
       const { waitForResult, ...report } = line
       if (!this.appendItemReport(report)) continue
-      delete this.scheduled[key]
+      if (entry.putStatus === 200 && entry.receipt && 'missingForMain' in entry.receipt && entry.receipt.missingForMain) {
+        delete entry.completion
+        entry.awaitingLateReceipt = true
+      } else delete this.scheduled[key]
       this.scheduledRetry.delete(key)
       this.saveScheduled()
     }
@@ -528,7 +567,8 @@ export class OnsenClient {
       this.missingResult?.(receipt.claim.item_id, receipt.claim.claim_id)
   }
   private async syncScheduled(claim: string, force: boolean): Promise<void> {
-    const entry = this.scheduled[claim]!
+    const entry = this.scheduled[claim]
+    if (!entry || entry.awaitingLateReceipt) return
     if (entry.receipt && entry.putStatus !== 200 && !entry.archived) {
       if (!force && Date.now() < (this.scheduledRetry.get(claim) ?? 0)) return
       const receipt = entry.receipt
@@ -536,7 +576,7 @@ export class OnsenClient {
       if (!entry.rejection) {
         const cred = this.cfg.credential()
         if (!cred) return
-        const r = await this.putResult(receipt, cred).catch(e => ({ status: 0, json: { error: errText(e) }, putId: null }))
+        const r = await this.putResult(receipt, cred, () => this.scheduled[claim] === entry).catch(e => ({ status: 0, json: { error: errText(e) }, putId: null }))
         if (this.scheduled[claim] !== entry) return
         if (r.status === 404 && r.putId) {
           entry.putStatus = 404
@@ -547,6 +587,15 @@ export class OnsenClient {
           if (r.status >= 400 && r.status < 500 && entry.refused === undefined) {
             entry.refused = r.status
             this.cfg.log('error', `onsen: ${resultTarget(receipt)} ${r.putId ? 'result' : 'lookup'} HTTP ${r.status}: ${callSaid(r.json)}; kept for retry`)
+            this.saveScheduled()
+          }
+          return
+        } else if (!missingReceipt(receipt.body.result) && missingReceipt(r.json?.data?.result)) {
+          // Some Core versions return 200 with the first result, even for a later correcting PUT.
+          this.scheduledRetry.set(claim, Date.now() + 5000)
+          if (!entry.correctionRefused) {
+            this.cfg.log('error', `onsen: ${resultTarget(receipt)} still has the missing-receipt result after PUT 200; keeping the actual receipt for retry`)
+            entry.correctionRefused = true
             this.saveScheduled()
           }
           return
@@ -674,10 +723,11 @@ export class OnsenClient {
     }
     if (!this.append({ k: 'item', r: write })) throw new Error('could not record the Onsen Item')
   }
-  recordItemReport(line: ItemReport, missingReceipt?: ItemResultLine): boolean {
+  recordItemReport(line: ItemReport, missingReceiptLine?: ItemResultLine): boolean {
     const key = scheduleKey(line.item_id, line.body.claim_id)
+    if (missingReceiptLine && [...this.receiptsFor(line, false)].some(c => !missingReceipt(c.body.result))) missingReceiptLine = undefined
     if (line.waitForResult || (line.body.outcome === 'completed' && (this.scheduled[key] || this.pendingResultFor(line))))
-      return this.holdScheduled(key, { completion: line, receipt: missingReceipt })
+      return this.holdScheduled(key, { completion: line, receipt: missingReceiptLine })
     return this.appendItemReport(line)
   }
   private appendItemReport(line: ItemReport): boolean {
@@ -718,6 +768,9 @@ export class OnsenClient {
       delete entry.accepted
       delete entry.archived
       delete entry.rejection
+    }
+    if (Object.values(this.scheduled).some(e => missingReceipt(e.receipt?.body.result))) {
+      for (const { receipt } of Object.values(this.scheduled)) if (receipt) this.discardMissingFor(receipt)
     }
     this.linesFile = join(cfg.dir, 'lines.json')
     this.itemWrites = new ItemWrites(join(cfg.dir, 'item-ids'), cfg.agent, (...args) => this.request(...args))
@@ -842,8 +895,9 @@ export class OnsenClient {
   recordCall(c: ResultLine): boolean {
     // A pull receipt stays on the original FIFO even if delivery mode changes before sync.
     const takeResult = c.body.result && this.cfg.takingItems?.()
-    const ok = 'claim' in c && c.claim ? this.holdScheduled(scheduleKey(c.claim.item_id, c.claim.claim_id), { receipt: c })
-      : this.append({ k: 'c', r: c, ...(takeResult ? { takeResult: true } : {}) })
+    const ok = 'claim' in c && c.claim ? this.recordTakeReceipt(scheduleKey(c.claim.item_id, c.claim.claim_id), c)
+      : takeResult ? this.recordTakeReceipt('fifo:' + c.idem, c)
+      : this.append({ k: 'c', r: c })
     if (ok) this.stats.calls_spooled++
     return ok
   }
@@ -1012,7 +1066,7 @@ export class OnsenClient {
     const jobs = new Map<string, Promise<void>>()
     const startPending = () => {
       for (const [key, entry] of Object.entries(this.scheduled)) {
-        if (jobs.has(key)) continue
+        if (entry.awaitingLateReceipt || jobs.has(key)) continue
         if (entry.archived && !entry.completion) {
           this.closeMissingClaim(entry)
           if (!entry.completion) continue
@@ -1045,7 +1099,7 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    const active = Object.entries(this.scheduled).filter(([, entry]) => !entry.archived || entry.completion)
+    const active = Object.entries(this.scheduled).filter(([, entry]) => !entry.awaitingLateReceipt && (!entry.archived || entry.completion))
     const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
     try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }
   }
@@ -1198,7 +1252,7 @@ export class OnsenClient {
     this.stats.rejected++
     this.noteSkipped(1, { kind: 'c', path: '/v1/calls/' + encodeURIComponent(refusal.putId) + '/state', status: 404, code: refusal.code }, receipt.idem)
   }
-  private async putResult(c: ResultLine, cred: string) {
+  private async putResult(c: ResultLine, cred: string, current: () => boolean) {
     let id = c.call_id
     if ('run_id' in c && !id) {
       const found = await this.get(callsForRun(c.run_id), cred, 'hook', undefined, 'manual')
@@ -1212,8 +1266,14 @@ export class OnsenClient {
     // Older scheduler receipts carried a structured steps array.
     const result = c.body.result as (ScheduledResultLine['body']['result'] & { steps?: Step[] }) | undefined
     const body = 'run_id' in c && result?.steps ? { result: scheduledResult(result.outcome, result.body?.text ?? '', result.steps) } : c.body
-    const r = await this.put('/v1/calls/' + encodeURIComponent(id) + '/state', body, cred, undefined, { 'Idempotency-Key': c.idem }, 'manual')
-    return { ...r, putId: id }
+    // If a fallback is already on the wire, the correcting receipt must be the next write to that Call.
+    const write = () => current() ? this.put('/v1/calls/' + encodeURIComponent(id!) + '/state', body, cred, undefined, { 'Idempotency-Key': c.idem }, 'manual')
+      : Promise.resolve({ status: 0, json: null })
+    const prior = this.resultPuts.get(id)
+    const put = prior ? prior.then(write, write) : write()
+    this.resultPuts.set(id, put)
+    try { return { ...await put, putId: id } }
+    finally { if (this.resultPuts.get(id) === put) this.resultPuts.delete(id) }
   }
   private async pass(): Promise<void> {
     const fifo = this.unsent()
@@ -1368,6 +1428,7 @@ export class OnsenClient {
         if ('run_id' in c || t.line.takeResult) {
           if (!this.legacyResults.delete(c.idem)) {
             const key = 'fifo:' + c.idem
+            this.discardMissingFor(c)
             this.scheduled[key] ??= { receipt: c, ...(this.refusedCallEnd === t.end ? { refused: 0 } : {}) }
             this.saveScheduled() // persist before the FIFO cursor passes its only other copy
           }

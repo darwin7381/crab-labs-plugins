@@ -8147,11 +8147,15 @@ function laneHolds(evId: string): boolean {
 function mainReceipt(input: { run_id?: unknown; outcome?: unknown; summary?: unknown; happened?: unknown; did?: unknown; promised?: unknown; needs_main?: unknown; steps?: unknown }): string {
   const run = String(input.run_id ?? '').trim(), turn = mainTurn()
   const id = turn && itemReceiver?.claims.mainSchedule(run, turn.prompt)
-  if (!id || !turn) return `refused: the main does not hold scheduler run ${run} in this turn.`
   const steps = parseSteps(input.steps)
   if (steps && !Array.isArray(steps)) return `refused: ${steps.why}`
   const text = [input.summary, input.happened, input.did, input.promised, input.needs_main].filter(v => typeof v === 'string').join(' ')
   const result = scheduledResult(btccOutcome(input.outcome).replaceAll('-', '_'), stripMarkup(text), steps)
+  if (!id || !turn) {
+    const session = mainSessionId()
+    if (session && itemReceiver?.claims.recordLateMainResult(run, session, result)) return `Call result queued for scheduler run ${run}.`
+    return `refused: the main does not hold scheduler run ${run} in this turn.`
+  }
   return itemReceiver!.claims.recordTurnResult(id, turn.prompt, result) ? `Call result queued for scheduler run ${run}.` : `Could not queue the Call result for scheduler run ${run}.`
 }
 

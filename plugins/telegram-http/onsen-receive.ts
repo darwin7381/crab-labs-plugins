@@ -24,6 +24,7 @@ export type ClaimStore = {
   completed(id: string): boolean
   waitingForMainCall(id: string): boolean
   checkMainCall(id: string): Promise<'open' | 'wait' | { final: string; note: string }>
+  recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean
   mainSchedule(run: string, turn: string): string | undefined
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean

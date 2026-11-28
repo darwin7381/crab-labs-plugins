@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
 import { runOf } from './lanes-threads.ts'
-import type { CallCheck, ItemResultLine } from './onsen-client.ts'
+import { missingReceiptText, type CallCheck, type ItemResultLine } from './onsen-client.ts'
 import type { Journal } from './lanes-state.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
 import { claudeSessionId, roamerSessionId, type InboxItem, type ItemRef, type ReceivingState, type ReceivingTarget } from './onsen-items.ts'
@@ -26,6 +26,7 @@ type Spool = {
   cfg: { agent: string }
   recordItemReport(line: ItemReport, missingReceipt?: ItemResultLine): boolean
   recordCall(line: ItemResultLine): boolean
+  recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean
   hasItemReports(): boolean
   checkClaimedCall(id: string): Promise<CallCheck>
 }
@@ -243,6 +244,9 @@ export class Claims implements ClaimStore {
     const line = this.resultLine(id, row, result)
     return !!line && this.spool.recordCall(line)
   }
+  recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean {
+    return this.spool.recordLateMainResult(run, session, result)
+  }
   mainSchedule(run: string, turn: string): string | undefined {
     return this.held().find(id => {
       const row = this.rows[id]!
@@ -282,11 +286,15 @@ export class Claims implements ClaimStore {
     const body = { claim_id: row.claim_id, outcome, at: new Date(this.now()).toISOString(),
       ...(row.session_id ? { session_id: row.session_id } : {}),
       ...(outcome === 'completed' && (row.replies || row.registry_session) ? { response_message_ids: row.replies ?? [] } : {}), ...fields }
-    const line: ItemReport = { item_id: id, body, ...(expectReceipt && row.scheduled && (row.run_id || row.call_id) && outcome === 'completed' ? { waitForResult: true as const } : {}) }
+    const line: ItemReport = { item_id: id, body, ...(expectReceipt && row.in_session_at && row.scheduled && (row.run_id || row.call_id) && outcome === 'completed' ? { waitForResult: true as const } : {}) }
     if (outcome === 'completed' && (row.call_id || row.run_id)) line.resultFor = { call_id: row.call_id, run_id: row.run_id }
     if (outcome === 'in_session' && row.turn) line.binding = { turn: row.turn, registry_session: row.registry_session }
     // The result and completion enter one durable record. A filed receipt always wins.
-    const missing = line.waitForResult ? this.resultLine(id, row, { body: { format: 'markdown', text: row.run_id ? `排程 run ${row.run_id} 正常結束，沒有回執。` : '排程正常結束，沒有回執；來件未提供 run 編號。' } }) : undefined
+    const missing = line.waitForResult ? this.resultLine(id, row, { body: { format: 'markdown', text: missingReceiptText(row.run_id) } }) : undefined
+    if (missing) {
+      missing.idem += ':missing'
+      if (row.session_id === 'main' && row.registry_session) missing.missingForMain = row.registry_session
+    }
     if (!this.spool.recordItemReport(line, missing)) throw new Error('could not spool item report for ' + id)
     this.replay(line)
     this.clock(id)

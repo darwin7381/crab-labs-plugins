@@ -2177,6 +2177,58 @@ test('a second claim waits for the first claim’s peer Call result across a res
   expect(beforeReport.filter(c => c.path === '/v1/calls/' + call + '/state')).toHaveLength(3)
 })
 
+test('a retaken schedule uses the actual receipt from the previous claim', async () => {
+  const r = rig(), call = '218', run = '823', result = { outcome: 'ok', body: { format: 'markdown' as const, text: 'verified by A' } }
+  await r.mode.probe()
+  const row = r.f.add('schedule-retaken', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  r.f.resultStatuses.set(call, [503, 503])
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'A')
+  expect(r.claims.recordTurnResult(row.id, 'A', result)).toBe(true)
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  r.f.advance(46_000)
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'B')
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  expect(row.state).toBe('claimed')
+  await new OnsenClient(r.client.cfg).syncNow(true)
+  expect(row.state).toBe('completed')
+  expect(r.f.calls.filter(c => c.path === '/v1/calls/' + call + '/state').map(c => c.body.result)).toEqual([result, result, result])
+})
+
+test('a late receipt survives a 200 that echoes the missing receipt and corrects it after restart', async () => {
+  const r = rig(), call = '219', run = '824', session = crypto.randomUUID()
+  await r.mode.probe()
+  const row = r.f.add('late-receipt', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'ended-turn', session)
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  expect(row.state).toBe('completed')
+  const missing = r.f.scheduleCalls.get(call)!.result
+  const real = { outcome: 'ok', body: { format: 'markdown' as const, text: 'actual late receipt' } }
+  const restart = new OnsenClient(r.client.cfg)
+  expect(restart.recordLateMainResult(run, crypto.randomUUID(), real)).toBe(false)
+  expect(restart.recordLateMainResult(run, session, real)).toBe(true)
+  const saved = r.client.cfg.fetch
+  r.client.cfg.fetch = ((url, options) => String(url).endsWith('/' + call + '/state') ?
+    Promise.resolve(Response.json({ data: { result: missing } })) : fetch(url, options)) as typeof fetch
+  await restart.syncNow(true)
+  expect(restart.pendingBytes()).toBeGreaterThan(0)
+  expect(r.logs.filter(l => l.includes('still has the missing-receipt result'))).toHaveLength(1)
+  r.client.cfg.fetch = saved
+  const corrected = new OnsenClient(r.client.cfg)
+  await corrected.syncNow(true)
+  expect(corrected.pendingBytes()).toBe(0)
+  expect(r.f.scheduleCalls.get(call)!.result).toEqual(real)
+  const keys = r.f.calls.filter(c => c.path === '/v1/calls/' + call + '/state').map(c => c.key)
+  expect(new Set(keys).size).toBe(2)
+})
+
 type ResultRoute = 'call' | 'schedule' | 'claim'
 async function pendingResult(route: ResultRoute, lookup = false) {
   const r = rig(), id = '321', run = '882', idem = 'result-' + route
