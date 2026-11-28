@@ -568,7 +568,7 @@ export function createMain(E: MainEnv) {
         closeItem(r, { reason: 'onsen_no_longer_waiting' })
         if (r.onsen_items.length > 1) receiver.revisit?.()
       }
-    }, id => resumes.cancelling(id) === 'superseded')
+    }, id => resumes.cancelling(id) === 'superseded' ? { outcome: 'superseded' } : undefined)
     const valid = ready()
     return rows.filter(r => {
       const own: ItemRef[] | undefined = r.onsen_items

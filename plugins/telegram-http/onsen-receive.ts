@@ -49,7 +49,7 @@ export class ItemReceiver {
   }
 
   async receive(refs: ItemRef[], hook = false, binding = false, onGone?: (ids: Set<string>) => void,
-    superseded?: (id: string) => boolean): Promise<ReceiveResult> {
+    lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined): Promise<ReceiveResult> {
     const result = empty()
     if (!this.mode.canReceive || this.claims.blocked()) return result
     const byId = new Map(refs.map(r => [r.onsen_item_id, r]))
@@ -116,7 +116,10 @@ export class ItemReceiver {
         if (result.gone.size) onGone?.(result.gone)
       }
       if (expired || !this.mode.canReceive) {
-        for (const id of need) if (result.given.has(id)) this.claims.report(id, superseded?.(id) ? 'superseded' : 'not_taken')
+        for (const id of need) if (result.given.has(id)) {
+          const late = lateOutcome?.(id)
+          this.claims.report(id, late?.outcome ?? 'not_taken', late?.note ? { note: late.note } : {})
+        }
         return empty()
       }
       // A hook caller learns what is gone through onGone after it returns; a caller without one reads gone and claimed in the result.

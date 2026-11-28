@@ -838,22 +838,21 @@ test('one hook takes the available messages together, uses the pending edit and 
   writeFileSync(join(d.root, 'release-lane'), '')
 })
 
-test('closing a worker before its hook releases the pending person to M1 without a report', async () => {
+test('closing a worker before its hook returns the waiting person to main with the close note', async () => {
   const { d, row, hook, reports, takes } = await runningWorker()
-  const version = row.version
   const closed = command(d, 'close-steering', '/lanes close ' + worker, '554')
   await waitFor(() => closed.state === 'completed')
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.onsen_items?.[0]?.onsen_item_id === row.id))
   expect(await hook(1, 'PostToolUse')).not.toContain(row.id)
-  expect([row.state, row.version]).toEqual(['waiting', version])
-  expect(takes()).toHaveLength(0)
-  expect(reports()).toHaveLength(0)
+  expect([row.state, row.session_id, row.note, row.failures]).toEqual(['waiting', 'main', '分身被關掉', 0])
+  expect(takes()).toHaveLength(1)
+  expect(reports().map(h => h.body.outcome)).toEqual(['reassigned'])
   writeFileSync(join(d.root, 'release-lane'), '')
 })
 
-test('a worker closing while its hook take is in flight reassigns only the granted row', async () => {
+test.each([1300, 4200])('a worker closing during a %i ms hook take returns the granted claim exactly once', async delay => {
   const { d, row, hook, reports, takes } = await runningWorker()
-  d.f.delayTake(1300)
+  d.f.delayTake(delay)
   const result = hook(1, 'PostToolUse')
   await waitFor(() => row.state === 'claimed')
   d.f.delayTake(0)
@@ -861,11 +860,12 @@ test('a worker closing while its hook take is in flight reassigns only the grant
   await waitFor(() => close.state === 'completed')
   expect(await result).toBe('')
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.onsen_items?.[0]?.onsen_item_id === row.id))
-  expect(takes()).toHaveLength(1)
+  expect(new Set(takes().map(c => c.key)).size).toBe(1)
   expect(reports().map(h => h.body.outcome)).toEqual(['reassigned'])
-  expect(reports()[0]!.body.note).toContain(worker)
+  expect(reports()[0]!.body.note).toBe('分身被關掉')
+  expect(row.failures).toBe(0)
   writeFileSync(join(d.root, 'release-lane'), '')
-})
+}, 12000)
 
 test('a running worker receives all the waiting album IDs in one hook take', async () => {
   const { d, person, row, hook, takes } = await runningWorker()
@@ -1818,30 +1818,74 @@ for (const [callState, outcome, namedCall] of [
   expect(arrived.obligations.some((o: any) => o.kind === 'receipt')).toBe(false)
 }, 12000)
 
-test('closing a queued mail lane releases the same waiting version to the next peek without a claim or handoff', async () => {
-  const d = await daemon({ LANES_MAX: '1' }, 200, scriptedLane)
-  const busy = d.f.add('busy', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] occupy slot', line: 'call' } })
-  await waitFor(() => d.f.history.some(h => h.item_id === busy.id && h.body.outcome === 'in_session'))
-  const mail = d.f.add('waiting-mail', 'mail', { from: 'eve', payload: { text: 'read the mail', line: 'mail', no_reply: true } })
-  const version = mail.version
-  const routes = () => d.journal().filter(r => r.rec === 'run' && r.state === 'queued' && r.ev?.onsen_items?.[0]?.onsen_item_id === mail.id)
+test.each(['running', 'queued', 'graceful exit', 'running mail'])('main lane_close hands the %s Item back to an idle main with the note before its text', async phase => {
+  const { d, client, hook, offers } = await connectedMain(root => ({ ...scriptedLane(root), LANES_MAX: '1',
+    LANES_WAKE_DECIDE: 'adam', LANES_CLOSE_GRACE_MS: phase === 'graceful exit' ? '5000' : '150' }))
+  const busy = phase === 'queued' ? d.f.add('occupy-slot', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] occupy slot', line: 'call' } }) : null
+  if (busy) await waitFor(() => busy.claim?.session_id != null)
+  const text = 'original work for ' + phase
+  // A no-reply mail has no open obligation that could hand it back through the ordinary exit rule.
+  const row = phase === 'running mail'
+    ? d.f.add('closed-mail', 'mail', { from: 'eve', payload: { text, line: 'mail', no_reply: true } })
+    : d.f.add('closed-lane-item', 'call', { from: 'eve', payload: { text, line: 'call' } })
+  const routes = () => d.journal().filter(r => r.rec === 'run' && r.state === 'queued' && r.ev?.onsen_items?.[0]?.onsen_item_id === row.id)
   await waitFor(() => routes().length > 0)
-  const old = routes()[0]
-  const before = d.f.calls.length
-  command(d, 'close-mail', '/lanes close ' + old.lane, '82')
-  await waitFor(() => routes().some(r => r.lane !== old.lane))
-  const next = routes().find(r => r.lane !== old.lane)
-  expect(d.f.calls.slice(before).some(c => c.query.has('wait') && !c.query.has('changed_after'))).toBe(true)
-  expect([mail.state, mail.version]).toEqual(['waiting', version])
-  expect(d.f.history.filter(h => h.item_id === mail.id)).toHaveLength(0)
-  expect(d.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(mail.id))).toHaveLength(0)
-  expect(next.ev.id).not.toBe(old.ev.id)
-  expect(d.journal().some(r => r.rec === 'msg' && r.onsen_items?.some((i: any) => i.onsen_item_id === mail.id))).toBe(false)
-  writeFileSync(join(d.root, 'release-lane'), '')
-  await waitFor(() => mail.state === 'completed')
-  const reports = d.f.history.filter(h => h.item_id === mail.id)
-  expect(reports.map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
-  expect(reports[0]!.body.session_id).toBe(next.lane)
+  const lane = routes()[0].lane
+  if (busy) expect(row.state).toBe('waiting')
+  else await waitFor(() => row.claim?.session_id === lane)
+  await waitFor(() => d.log().includes('(the main)') && d.journal().some(r => r.rec === 'main' && r.state === 'idle'))
+  const reply = await client.callTool({ name: 'lane_close', arguments: { lane_id: lane } })
+  expect(JSON.stringify(reply.content)).toContain((busy ? 'closed ' : 'closing ') + lane)
+  if (phase === 'graceful exit') writeFileSync(join(d.root, 'release-lane'), '')
+  await waitFor(() => offers.some(n => n.content.endsWith(text)), 8000)
+  if (busy) expect(busy.claim?.session_id).toBeTruthy()
+  const offer = offers.find(n => n.content.endsWith(text))
+  expect(offer.content).toEndWith('分身被關掉\n' + text)
+  const hand = d.f.history.filter(h => h.item_id === row.id && h.body.outcome === 'reassigned')
+  expect(hand).toHaveLength(1)
+  expect(hand[0]!.body.note).toBe('分身被關掉')
+  expect(row.claim!.id).not.toBe(hand[0]!.body.claim_id)
+  await hook('UserPromptSubmit', { dids: offer.meta.did.split(',') })
+  await waitFor(() => row.claim?.session_id === 'main')
+  await hook('Stop', { phase: 'final' })
+  await waitFor(() => row.state === 'completed', 8000)
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome))
+    .toEqual([...(busy ? [] : ['in_session']), 'reassigned', 'in_session', 'completed'])
+  expect(row.failures).toBe(0)
+  expect(routes()).toHaveLength(1)
+}, 20000)
+
+test('a queued lane_close survives a Core outage and daemon restart without routing the Item to another lane', async () => {
+  const { d, client } = await connectedMain(() => ({ LANES_MAX: '0', LANES_WAKE_DECIDE: 'adam' }))
+  const row = d.f.add('offline-close', 'call', { from: 'eve', payload: { text: 'work queued during outage', line: 'call' } })
+  const routes = () => d.journal().filter(r => r.rec === 'run' && r.state === 'queued' && r.ev?.onsen_items?.[0]?.onsen_item_id === row.id)
+  await waitFor(() => routes().length > 0 && d.log().includes('(the main)'))
+  d.f.down(true)
+  const reply = await client.callTool({ name: 'lane_close', arguments: { lane_id: routes()[0].lane } })
+  expect(reply.isError).not.toBe(true)
+  await waitFor(() => d.f.calls.some(c => c.path === '/v1/items/' + row.id))
+  expect(row.state).toBe('waiting')
+  await client.close()
+  await d.restart(() => d.f.down(false))
+  await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.onsen_items?.[0]?.onsen_item_id === row.id))
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.outcome, h.body.note])).toEqual([['reassigned', '分身被關掉']])
+  expect(row.session_id).toBe('main')
+  expect(row.failures).toBe(0)
+  expect(routes()).toHaveLength(1)
+}, 14000)
+
+test('an unexpected lane SIGTERM cuts the claim and allows a lane retry', async () => {
+  const { d, offers } = await connectedMain(root => ({ ...scriptedLane(root), LANES_WAKE_DECIDE: 'adam' }))
+  const row = d.f.add('unexpected-exit', 'call', { from: 'eve', payload: { text: 'try this call again', line: 'call' } })
+  await waitFor(() => row.claim?.session_id != null)
+  const claim = row.claim!.id, lane = row.claim!.session_id
+  const run = d.journal().find(r => r.rec === 'run' && r.state === 'running' && r.lane === lane)
+  process.kill(run.pid, 'SIGTERM')
+  await waitFor(() => row.claim?.id !== claim && !!row.claim?.session_id)
+  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['in_session', 'cut'])
+  expect(row.failures).toBe(1)
+  expect(row.claim!.session_id).not.toBe('main')
+  expect(offers.some(n => n.content.includes('try this call again'))).toBe(false)
 }, 14000)
 
 test('closing between take and lane start reports one reassignment with no in_session', async () => {
@@ -1855,19 +1899,7 @@ test('closing between take and lane start reports one reassignment with no in_se
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.onsen_items?.[0]?.onsen_item_id === mail.id))
   const reports = d.f.history.filter(h => h.item_id === mail.id)
   expect(reports.map(h => h.body.outcome)).toEqual(['reassigned'])
-  expect(reports[0]!.body.note).toContain(route.lane)
-})
-
-test('closing after in_session lets a lane that finishes its work report completed', async () => {
-  const d = await daemon({}, 200, scriptedLane)
-  const mail = d.f.add('bound-mail', 'mail', { from: 'eve', payload: { text: 'mail', line: 'mail', no_reply: true } })
-  const reports = () => d.f.history.filter(h => h.item_id === mail.id)
-  await waitFor(() => reports().some(h => h.body.outcome === 'in_session'))
-  const close = command(d, 'close-bound', '/lanes close ' + reports()[0]!.body.session_id, '84')
-  await waitFor(() => close.state === 'completed')
-  writeFileSync(join(d.root, 'release-lane'), '')
-  await waitFor(() => mail.state !== 'claimed')
-  expect(reports().map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+  expect(reports[0]!.body.note).toBe('分身被關掉')
 })
 
 test('SIGKILL and restart restores the held id on the first observation and drains the terminal report before peeking', async () => {

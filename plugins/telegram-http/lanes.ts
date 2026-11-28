@@ -262,7 +262,7 @@ export type MainPicker = {
 let D: LanesDeps
 /** lanes-golive (C2): what a lane's send carries besides to / text (the three lines of send_to_agent) */
 import type { InboxItem, ItemRef } from './onsen-items.ts'
-import { callSenders, hasCallFrom } from './onsen-items.ts'
+import { callSenders, hasCallFrom, itemRef } from './onsen-items.ts'
 import { resumablePromise, chatWaiter, memberWaiter, projectPromises, promiseTime } from './onsen-promises.ts'
 import { ownItem, type ItemWriter, type ItemWrite } from './onsen-item-writes.ts'
 import { takeModeActive } from './onsen-take.ts'
@@ -315,7 +315,7 @@ export function deliveryModeChanged(): void {
   if (itemReceiver?.mode.checking) return
   modeTimers.push(setInterval(followupTick, 1_000), setInterval(dueTick, 1_000))
   for (const timer of modeTimers) timer.unref()
-  if (takingItems()) { if (itemReceiver?.mode.canReceive) pump(); return }
+  if (takingItems()) { if (itemReceiver?.mode.canReceive) sweepQueue(); return }
   modeTimers.push(setTimeout(sweepQueue, 2_000), setInterval(sweepQueue, 10_000), setInterval(floodTick, 10_000))
   for (const timer of modeTimers) timer.unref()
   if (S.wall) armProbe(Math.max(1_000, S.wall.probe_at - Date.now()))
@@ -783,6 +783,7 @@ export const kindName = (k: string): string => (KIND_NAME as Record<string, stri
 type Lane = {
   id: string; kind: LaneKind; n: number; session_id: string; thread: string
   status: 'new' | 'running' | 'idle' | 'closed'
+  close_requested?: true
   created: string; last: string; transcript: string; runs: number
   last_limit_refusal?: number
   keeper_clear_used?: number
@@ -832,6 +833,7 @@ type Wall = { since: string; kind: string; text: string; probe_at: number; probe
 type Fanout = { id: string; brief: string; tasks: string[]; members: string[]; results: Record<string, string>; created: string; synthesis?: string; done?: string }
 type State = {
   counters: Record<string, number>
+  pending_lane_returns?: Record<string, number>   // waiting Item ID → version routed to the explicitly closed lane
   lanes: Record<string, Lane>
   threads: Record<string, Thread>
   outbound: Record<string, { owner: string; thread: string | null; cls?: string }>   // btcc msg id → owner lane | 'main' (+ asking run's class)
@@ -3442,12 +3444,13 @@ async function takeSteering(tok: RunTok, ids: string[], res: ServerResponse) {
     if (dropped.some(s => s.ev.onsen_items!.length > 1)) onGateOpen?.()
   }
   const batches = []
-  for (let start = 0; start < refs.length; start += 100) batches.push(receiver.receive(refs.slice(start, start + 100), true, false, dropGone))
+  for (let start = 0; start < refs.length; start += 100)
+    batches.push(receiver.receive(refs.slice(start, start + 100), true, false, dropGone, () => closedLaneOutcome(lane)))
   const results = await Promise.all(batches)
   const given = new Set(results.flatMap(r => [...r.given]))
   const taken = refs.filter(r => given.has(r.onsen_item_id))
   if (!live() || res.destroyed) {
-    if (lane.status === 'closed') receiver.report(taken, 'reassigned', { note: `${lane.id} 在收下這件事之前已關閉。` })
+    if (lane.status === 'closed') receiver.report(taken, 'reassigned', { note: closedBeforeDelivery(lane.id) })
     else receiver.report(taken, 'not_taken')
     return []
   }
@@ -3660,7 +3663,7 @@ export function updateWaitingItem(item: ItemRef, edit?: { content: string; at: s
 
 /** initMain and restoreRuns have folded these two journals before the first peek. */
 export function itemIndex(): Map<string, number> {
-  const known = new Map<string, number>()
+  const known = new Map<string, number>(Object.entries(S.pending_lane_returns ?? {}))
   const add = (refs?: ItemRef[]) => { for (const ref of refs ?? []) known.set(ref.onsen_item_id, Math.max(known.get(ref.onsen_item_id) ?? 0, ref.onsen_version)) }
   for (const row of main.items(r => ['queued', 'offered', 'bound'].includes(r.state))) add(row.onsen_items)
   for (const run of queue.values()) for (const ev of runEvents(run)) add(ev.onsen_items)
@@ -3831,19 +3834,69 @@ function endRun(it: QItem, reason: string, f: Record<string, unknown> = {}): voi
   if (it.run) submitStagedChecks(it.run)
   if (waitingFollowupEvents.delete(it.ev.id)) onGateOpen?.()
 }
+const CLOSED_LANE_NOTE = '分身被關掉'
+const closedLaneOutcome = (lane?: Lane) => lane?.close_requested ? { outcome: 'reassigned' as const, note: CLOSED_LANE_NOTE } : undefined
+const closedBeforeDelivery = (lane: string) => S.lanes[lane]?.close_requested ? CLOSED_LANE_NOTE : `${lane} 在收下這件事之前已關閉。`
+
 function releaseLaneItem(ev: InEvent, lane: string): void {
-  // A recovered take or a steer grant may already own the row without a delivery receipt.
-  const taken = ev.onsen_items!.filter(r => itemReceiver?.claims.owns(r.onsen_item_id))
-  if (taken.length) itemReceiver!.report(taken, 'reassigned', { note: `${lane} 在收下這件事之前已關閉。` })
+  const refs = ev.onsen_items!
+  const fields = { note: closedBeforeDelivery(lane) }
+  if (S.lanes[lane]?.close_requested) {
+    // During boot unfinished claims must first go through cutUnfinished.
+    const waiting = refs.filter(ref => !itemReceiver?.mode.canReceive || !itemReceiver.report([ref], 'reassigned', fields))
+    if (waiting.length) {
+      const pending = S.pending_lane_returns ??= {}
+      for (const ref of waiting) pending[ref.onsen_item_id] = ref.onsen_version
+      saveState()
+    }
+  } else {
+    itemReceiver?.report(refs, 'reassigned', fields)
+  }
   events.settleUnrun(ev.id, 'dropped', 'lane closed before delivery')
+}
+
+// No lane slot is needed to claim a waiting Item for a handback. Recheck Core before
+// taking it: a previous process may have already spooled or finished the reassignment.
+const returningItems = new Set<string>()
+let returnRetry: ReturnType<typeof setTimeout> | undefined
+async function returnClosedLaneItem(receiver: NonNullable<typeof itemReceiver>, id: string, version: number): Promise<boolean> {
+  if (receiver.taking(id)) return false
+  const detail = await receiver.mode.req('GET', '/v1/items/' + encodeURIComponent(id))
+  if (detail?.status === 404) return true
+  if (detail?.status !== 200) return false
+  const row: InboxItem = detail.json.data
+  const ref = itemRef(row)
+  if (ref.main || !['waiting', 'claimed'].includes(row.state)) return true
+  if (row.state === 'waiting') {
+    const { given } = await receiver.receive([ref])
+    if (!given.has(id)) return false
+  } else if (!receiver.claims.owns(id, version)) return false
+  return receiver.report([ref], 'reassigned', { note: CLOSED_LANE_NOTE }) === 1
+}
+
+function returnClosedLaneItems(): void {
+  const receiver = itemReceiver
+  const pending = S?.pending_lane_returns
+  if (!pending || !receiver?.mode.canReceive || receiver.claims.blocked()) return
+  for (const [id, version] of Object.entries(pending)) {
+    if (returningItems.has(id)) continue
+    returningItems.add(id)
+    void returnClosedLaneItem(receiver, id, version).then(done => {
+      if (done && pending[id] === version) { delete pending[id]; saveState() }
+    }).catch(err => D.log('warn', `lanes: hand back closed lane Item ${id}: ${err}`)).finally(() => {
+      returningItems.delete(id)
+      if (pending[id] !== undefined && !returnRetry)
+        returnRetry = setTimeout(() => { returnRetry = undefined; returnClosedLaneItems() }, 2000).unref()
+    })
+  }
 }
 /** Retire this local route while the original Items are still waiting in Onsen. */
 function releaseClosedQueue(it: QItem): boolean {
   const members = runEvents(it)
   const released = members.filter(ev => ev.onsen_items?.length)
   if (!released.length) return false
-  endRun(it, 'closed', { why: 'lane closed before take' })
   for (const ev of released) releaseLaneItem(ev, it.lane)
+  endRun(it, 'closed', { why: 'lane closed before take' })
   const [ev, ...extra] = members.filter(ev => !ev.onsen_items?.length)
   if (ev) queueRun({ ...it, ev, extra, steered: undefined })
   onGateOpen?.()
@@ -3966,6 +4019,8 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
   } else if (wall) wallUp({ kind: wall, text: e.wallText ?? '' }, e.runId ?? it.run ?? '?')
   else if (S.wall && e.reachedModel) void wallDown(e.runId ?? it.run ?? '?')
   if (again) return
+  const explicitlyClosed = e.reason === 'closed' && lane?.close_requested
+  if (explicitlyClosed) itemReceiver?.report(refs, 'reassigned', { note: CLOSED_LANE_NOTE })
   const outcome = it.stuckRestart ? 'cut' : itemExit === 'normal' ? 'completed' : apiError ? 'error'
     : wall ? (it.keeperProbe ? 'usage_limit_probe' : 'usage_limit') : 'cut'
   if (refs.length && !['normal', 'closed', 'gone'].includes(e.reason)) {
@@ -3982,7 +4037,7 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
     exitRule(lane, it, gaveUp ? failedHandoffText(it) : e.said ?? '', gaveUp ? HANDOVER_RECORD_MAX : 1000)
   })
   // A bound row follows its run's actual exit unless exitRule handed it to main.
-  if (refs.length && (e.reason === 'normal' || e.reason === 'closed')) itemReceiver?.report(refs, outcome)
+  if (!explicitlyClosed && (e.reason === 'normal' || e.reason === 'closed')) itemReceiver?.report(refs, outcome)
   callsEnded(lane?.id ?? it.lane, it, e.receipt)
 }
 /** WO-175 (Chiron 02:58Z): the run's work is over (runEnded, past the re-run): the Call of each item it ran ends here — unless the item is the main's now
@@ -4521,7 +4576,7 @@ export function routeOwnItem(row: InboxItem, item: ItemRef, text: string): void 
 }
 
 /** the queue is the journal's run records (M5); a death is retried by the exit handler itself (with its backoff), so this only pumps */
-export function sweepQueue(): void { pump() }
+export function sweepQueue(): void { returnClosedLaneItems(); pump() }
 
 // 002k (B1): what a lane's `claude -p` starts with. Measured on gpu-box (claude 2.1.322, haiku-5-5, the real lane tool schemas, 3 API
 // calls per run): the first call is 57,530 tokens with the old flags; --disable-slash-commands alone 39,701 (the skill listing, ~17.8k);
@@ -5360,14 +5415,15 @@ function startRun(it: QItem, acquired = false): void {
     // A waiting incident can already have riders. Keep those waiting while its first real event probes.
     const probeEvent = it.wallProbe && runEvents(it).find(ev => ev.onsen_items?.length)
     const requested = probeEvent ? probeEvent.onsen_items! : refs
-    void receiver.receive(requested, false, !lane || !!th?.stopped || !!th && threadFresh(th) >= THREAD_BUDGET).then(({ given, gone }) => {
+    const binding = !lane || !!th?.stopped || !!th && threadFresh(th) >= THREAD_BUDGET
+    void receiver.receive(requested, false, binding, undefined, () => closedLaneOutcome(lane)).then(({ given, gone }) => {
       if (it.state === 'queued' && !sessionBusy(it)) {
         const received = receivedRun(it, given, gone, receiver)
         if (received) startRun(received, true)
         else if (gone.size) setTimeout(pump, 0).unref()
       } else {
         const taken = refs.filter(ref => given.has(ref.onsen_item_id))
-        if (!lane || lane.status === 'closed' || th?.stopped) receiver.report(taken, 'reassigned', { note: `${it.lane} 在收下這件事之前已關閉。` })
+        if (!lane || lane.status === 'closed' || th?.stopped) receiver.report(taken, 'reassigned', { note: closedBeforeDelivery(it.lane) })
         else receiver.report(taken, 'not_taken')
       }
     }).catch(e => D.log('warn', 'lanes: item take: ' + e)).finally(() => { startingItems.delete(it.lane) })
@@ -5982,7 +6038,7 @@ function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `h
   if (!ob) { D.log('error', `lanes: hand-over of ${evId}: the event has no record (the router records every event); nothing handed`); return hid }
   if (ob.id !== hid) return ob.handoff ?? ob.id                                     // already handed: that hand-over stands
   if (row) ledger({ lane: lane?.id ?? 'router', thread: lane?.thread ?? null, event: evId, kind: 'escalation', text: `〔${hid}〕${body}`, refs: { handoff: hid, ...(cls ? { class: cls } : {}), ...(w.defer ? { defer: true } : {}), ...(w.woke ? { woke: w.woke } : {}) }, detail: lane?.transcript })
-  if (refs?.length) itemReceiver?.report(refs, 'reassigned', { note: body })
+  if (refs?.length) itemReceiver?.report(refs, 'reassigned', { note: lane?.close_requested ? CLOSED_LANE_NOTE : body })
   if (w.defer) {
     journal.write('wake', evId, 'no_wake', { reason: `owed to the main (${hid}), but it can wait: it waits in the main's mailbox, rides the main's next digest and wakes it alone when it is due` })
     logos('lane.handoff', { lane: lane?.id ?? 'router', thread: lane?.thread ?? null, event: evId, handoff: hid, main_phase: main.mainPhase(), defer: true })
@@ -8180,7 +8236,7 @@ export function mainToolDefs(): any[] {
     { name: 'peer_hold', description: '[lanes · main only] Put a peer agent on hold: ALL its events go to the ledger only (no lane, no reply, nothing woken) until the time runs out or the hold is lifted. Use it when you have decided not to answer an agent. The hold shows in the digest. minutes: how long; until_lifted: true to hold until it is lifted (peer_hold again with minutes 0, or Joey /lanes release <peer>).',
       inputSchema: { type: 'object', properties: { peer: { type: 'string', description: 'the agent name, e.g. cain' }, minutes: { type: 'number', description: 'minutes to hold; 0 lifts the hold' }, until_lifted: { type: 'boolean', description: 'true: hold until it is lifted' }, reason: { type: 'string', description: 'why (one line)' } }, required: ['peer', 'reason'] } },
     COMMITMENT_DONE_TOOL,
-    { name: 'lane_close', description: '[lanes · main only] Close a lane: it gets no further events (its thread falls back to a fresh reflex lane / main).', inputSchema: { type: 'object', properties: { lane_id: { type: 'string' } }, required: ['lane_id'] } },
+    { name: 'lane_close', description: '[lanes · main only] Close a lane. Its pending Onsen Items return to the main with a note.', inputSchema: { type: 'object', properties: { lane_id: { type: 'string' } }, required: ['lane_id'] } },
     { name: 'ledger_query', description: LEDGER_QUERY_DESCRIPTION,
       inputSchema: { type: 'object', properties: {
         since: { type: 'string', description: 'ISO time (2026-11-13T04:00:00Z) or relative (-4h, -30m, -2d); empty = from the start' },
@@ -8529,6 +8585,8 @@ function closeLane(l: Lane, who: string, via: 'joey' | 'main'): { running: boole
   const last = (events?.rows(e => e.lane === l.id) ?? []).slice(-3).map(e => digestLine(e).line.replace(/^• /, ''))   // M3 (PL1): its events' lines
   const run = running.get(l.id)
   l.status = 'closed'
+  l.close_requested = true
+  saveState()
   if (S.steering?.[l.id]?.some(s => s.ev.onsen_items?.length)) {
     syncSteer(l.id)
     setPendingSteer(l.id, releaseClosedSteering(l, S.steering?.[l.id] ?? []))
@@ -8538,6 +8596,7 @@ function closeLane(l: Lane, who: string, via: 'joey' | 'main'): { running: boole
   if (l.kind === 'worker' && l.topic != null && !l.topic_done) l.topic_close = 'pending'      // lanes-topics (item 4): its topic is finished (now, or when the run ends)
   saveState()
   for (const it of [...queue.values()]) if (it.lane === l.id && it.state === 'queued') releaseClosedQueue(it)
+  returnClosedLaneItems()
   appendJsonl('lanes.jsonl', { lane: l.id, kind: 'closed', by: who, was_running: !!run, title: l.title ?? null, grace_ms: run ? CLOSE_GRACE_MS() : 0 })
   const who2 = via === 'joey' ? 'Joey 用 /lanes close' : '主線用 lane_close'
   if (!run) void finishTopic(l, who2)
