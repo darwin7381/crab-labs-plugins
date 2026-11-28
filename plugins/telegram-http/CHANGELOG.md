@@ -1,3 +1,9 @@
+## 1.59.15 — 2026-11-29 (chat_history finds the message you name)
+
+- **`chat_history(id=…)` looks up the message the caller means** (Chiron #201110, call #14438; `chiron/chat-history-id` e2fd961, merged 6c1ee38): a bare number or `tg:N` is the Telegram `message_id` in the selected chat (the tag's), `#N` (also `onsen:N`, `form-N`) is the Onsen number. Before, a bare number was tried as an Onsen number first, so `id="1406"` could return another conversation's message or a 403 that the tool reported as "Onsen 連不上". A 403 now says the message is not in a conversation you can see, a 404 says it was not found, each with the id hint; only a timeout or 5xx is "連不上". The tool's description and `id` field say which form is which.
+- Also on main since 1.59.14: codex-runner names the test bench and its tokens in a #dev brief (Epeius 5e6214d). Daemon-only wave; no TUI restart needed (the tool text reaches a session at its next start).
+- Tests: full suite on 6c1ee38 (Mac mini, `TMPDIR=/tmp`) 2085 pass / 6 skip / 1 fail (`lanes-wo144` "a hanging Onsen…" timing at load 32; 3× alone 10/0).
+
 ## 1.59.14 — 2026-11-28 (a waited Call that is already final no longer resends a message Onsen rejects)
 
 - **`checkWaitingCall` stops the 5-second resend** (Epeius #201085): when a waited Call was already final and no local thread held the asker, it posted `type: 'system'` to `/v1/conversations/<id>/messages`; Onsen accepts only `type: message`, answered 400, and the waiter retried every 5 s (production since 2026-11-28 05:19:50Z, conversation 104). Now: no thread → one info line and the wait ends (`{ final }`); with a thread the notice goes through `recordThreads` as before. A Call GET answered with a permanent 4xx (not 408/429) also ends the wait, logged once (`http_<status>`).
