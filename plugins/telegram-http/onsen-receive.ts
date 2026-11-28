@@ -22,6 +22,7 @@ export type ClaimStore = {
   handbackInTurn(session: string): boolean
   inSession(id: string): boolean
   completed(id: string): boolean
+  waitingForMainCall(id: string): boolean
   checkMainCall(id: string): Promise<'open' | 'wait' | { final: string; note: string }>
   mainSchedule(run: string, turn: string): string | undefined
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
@@ -52,14 +53,16 @@ export class ItemReceiver {
     for (const ref of refs ?? []) if (this.claims.owns(ref.onsen_item_id, ref.onsen_version)) this.claims.bind(ref.onsen_item_id, session, turn, registrySession)
   }
 
-  async receive(refs: ItemRef[], hook = false, binding = false, onGone?: (ids: Set<string>) => void,
+  async receive(refs: ItemRef[], hook = false, binding: boolean | 'main-retry' = false, onGone?: (ids: Set<string>) => void,
     lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined): Promise<ReceiveResult> {
     const result = empty()
     if (!this.mode.canReceive || this.claims.blocked()) return result
     const byId = new Map(refs.map(r => [r.onsen_item_id, r]))
     const ids = [...byId.keys()]
     if (ids.some(id => this.requesting.has(id))) return result
-    if (binding) for (const [id, ref] of byId) if (this.claims.owns(id, ref.onsen_version)) result.given.add(id)
+    if (binding) for (const [id, ref] of byId) {
+      if (this.claims.owns(id, ref.onsen_version) && (binding === true || this.claims.waitingForMainCall(id))) result.given.add(id)
+    }
     const leads = new Set(refs.filter(r => r.kind === 'message' && r.reason !== 'cut_person' && r.reason !== 'parked'
       && !this.claims.owns(r.onsen_item_id) && r.onsen_version > (this.refused.get(r.onsen_item_id)?.version ?? -1)).map(r => r.from))
     const need = ids.filter(id => {

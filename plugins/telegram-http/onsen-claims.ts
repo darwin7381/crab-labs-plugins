@@ -39,6 +39,7 @@ export class Claims implements ClaimStore {
   private receivers = new Map<string, string>()
   pollOffset: number | null = null
   private connector?: string
+  private mainCallChecks = new WeakMap<Claim, { next: number; delay: number }>()
   private timers = new Map<string, ReturnType<typeof setTimeout>>()
 
   constructor(readonly file: string, readonly spool: Spool, readonly missed: (id: string, outcome: 'not_taken' | 'superseded') => void,
@@ -158,11 +159,11 @@ export class Claims implements ClaimStore {
     const wait = this.waits.get(session)
     if (wait && !sameState(wait.state, state)) { this.waits.delete(session); this.save() }
   }
-  private clock(id: string): void {
+  private clock(id: string, offeredAt = Date.parse(this.rows[id]?.taken_at)): void {
     clearTimeout(this.timers.get(id))
     this.timers.delete(id)
     const row = this.rows[id]
-    if (!this.owns(id) || row.in_session_at || row.pendingSwitch) return
+    if (!this.owns(id) || row.in_session_at || row.pendingSwitch || this.mainCallChecks.has(row)) return
     const expire = () => {
       if (!this.owns(id) || this.rows[id]?.in_session_at) return
       const outcome = this.unboundOutcome(id)
@@ -170,7 +171,7 @@ export class Claims implements ClaimStore {
       catch { this.timers.set(id, setTimeout(expire, 1000).unref()); return }
       this.missed(id, outcome)
     }
-    const delay = Math.max(0, Date.parse(row.taken_at) + 20_000 - this.now())
+    const delay = Math.max(0, offeredAt + 20_000 - this.now())
     this.timers.set(id, setTimeout(expire, delay).unref())
   }
   waitForSwitch(id: string, control: boolean, verified: Promise<boolean>): void {
@@ -248,13 +249,28 @@ export class Claims implements ClaimStore {
       return row.session_id === 'main' && row.turn === turn && row.run_id === run
     })
   }
+  waitingForMainCall(id: string): boolean { return this.mainCallChecks.has(this.rows[id]!) }
   async checkMainCall(id: string): Promise<'open' | 'wait' | { final: string; note: string }> {
     const row = this.rows[id]
     if (!this.owns(id)) return 'wait'
     if (!row.call_id) return 'open'
-    const check = await this.spool.checkClaimedCall(row.call_id)
+    const prior = this.mainCallChecks.get(row)
+    if (prior && this.now() < prior.next) return 'wait'
+    // A lookup is upstream of delivery. Start the local binding deadline when Core can confirm the Call.
+    const delay = Math.min(30_000, (prior?.delay ?? 500) * 2)
+    this.mainCallChecks.set(row, { next: Infinity, delay })
+    this.clock(id)
+    const check = await this.spool.checkClaimedCall(row.call_id).catch(() => 'wait' as const)
     if (this.rows[id] !== row || !this.owns(id)) return 'wait'
-    if (typeof check === 'string') return check
+    if (check === 'wait') {
+      this.mainCallChecks.set(row, { next: this.now() + delay, delay })
+      return 'wait'
+    }
+    this.mainCallChecks.delete(row)
+    if (check === 'open') {
+      this.clock(id, prior ? this.now() : Date.parse(row.taken_at))
+      return check
+    }
     const note = `Call 已不在（${row.call_id}，${check.final}）`
     this.report(id, 'completed', { note }, false)
     return { ...check, note }

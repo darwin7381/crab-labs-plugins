@@ -571,7 +571,7 @@ export function createMain(E: MainEnv) {
     const refs: ItemRef[] = rows.flatMap(r => r.onsen_items ?? [])
     if (!receiver) return rows.filter(r => !r.onsen_items)
     if (!ready()) return []
-    const { given } = await receiver.receive(refs, hook, binding, gone => {
+    const { given } = await receiver.receive(refs, hook, binding || 'main-retry', gone => {
       for (const r of rows) if (r.state === 'queued' && r.onsen_items?.some((ref: ItemRef) => gone.has(ref.onsen_item_id))) {
         closeItem(r, { reason: 'onsen_no_longer_waiting' })
         if (r.onsen_items.length > 1) receiver.revisit?.()
@@ -588,7 +588,6 @@ export function createMain(E: MainEnv) {
           closeItem(r, { reason: check.note, call_state: check.final, gen: null, prompt_id: null })
           if (own.length > 1) receiver.revisit?.()
         }
-        if (check === 'wait') receiver.report([ref], 'not_taken')
         given.delete(id)
       }
     }))

@@ -1903,17 +1903,28 @@ test.each(['missing', 'ended', 'forbidden', 'unavailable'])('only the main claim
   expect(local().at(-1).state).toBe('queued')
   expect(d.f.calls.some(c => c.path === '/v1/calls/' + id)).toBe(false)
   const again = new Client({ name: 'returning-main', version: '1' }, { capabilities: {} })
+  const offers: any[] = []
+  again.fallbackNotificationHandler = async n => { if (n.method === 'notifications/claude/channel') offers.push(n.params) }
   await again.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers: { Authorization: 'Bearer test-loopback' } } }))
   clean.push(() => again.close())
   const terminal = scenario === 'missing' || scenario === 'ended'
-  expect(await until(() => d.f.history.some(h => h.item_id === row.id && h.body.outcome === (terminal ? 'completed' : 'not_taken')), 12000),
-    JSON.stringify({ events: row.events?.map(e => e.kind), local: local().at(-1)?.reason, take: d.f.calls.filter(c => c.path.endsWith('/take')).length })).toBe(true)
+  const lookups = () => d.f.calls.filter(c => c.path === '/v1/calls/' + id)
+  if (terminal) await waitFor(() => row.state === 'completed')
+  else {
+    await waitFor(() => lookups().length >= 2, 12000)
+    expect(row.state).toBe('claimed')
+    expect(row.failures).toBe(0)
+    expect(d.f.history.filter(h => h.item_id === row.id)).toHaveLength(0)
+    d.f.callLookups.set(id, { status: 200, state: 'accepted' })
+    await waitFor(() => offers.some(o => o.content.includes(text)), 12000)
+    expect(d.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(row.id))).toHaveLength(1)
+  }
   const take = d.f.calls.findIndex(c => c.path.endsWith('/take') && c.body.item_ids.includes(row.id))
   const get = d.f.calls.findIndex(c => c.path === '/v1/calls/' + id)
   const reported = d.f.calls.findIndex(c => c.path.endsWith('/' + row.id + '/report'))
   expect(take).toBeGreaterThanOrEqual(0)
   expect(get).toBeGreaterThan(take)
-  expect(reported).toBeGreaterThan(get)
+  if (terminal) expect(reported).toBeGreaterThan(get)
   expect(d.f.calls.filter(c => c.path === '/v1/calls/' + id + '/state')).toHaveLength(0)
   if (terminal) {
     expect(row.state).toBe('completed')
