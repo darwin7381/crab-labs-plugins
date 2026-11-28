@@ -113,7 +113,7 @@ test('WO-140 (3c): an explicit line=mail on a call event is honoured (a mail); a
   expect(L.answerToCallArgs({ to: 'chiron', text: 'x' }, { ...ev, no_reply: true })).toEqual({ to: 'chiron', text: 'x' })   // a no_reply call owes no answer: stays a mail
   const other = { ...ev, id: 'mesh-8842', btcc_msg_id: '8842' }
   const outgoing = { line: 'call', to: 'chiron', text: 'answer' }
-  expect(L.answerToCallArgs(outgoing, ev, other).reply_to).toBe('8842')
+  expect(L.answerToCallArgs(outgoing, ev, other)).toEqual(outgoing) // pull preserves an explicit outgoing call
   expect(L.answerToCallArgs({ ...outgoing, reply_to: ev.btcc_msg_id }, ev, other).reply_to).toBe(ev.btcc_msg_id)
   expect(L.answerToCallArgs(outgoing, { ...ev, reply_to_id: '111' })).toEqual(outgoing)
 })

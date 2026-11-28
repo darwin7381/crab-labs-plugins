@@ -258,7 +258,7 @@ function intId(v: unknown): number | null {
 /** WO-175 item 2 (Chiron 10:27Z): a call's reply_to names what it answers in any of the three forms an agent sees: a BTCC number, an event id (mesh-…),
  *  a delivery's did (m-…). Each is a reply alike: no `because`, marked no_reply; the router finds the Call from it (lanes.ts callAnswered) */
 export function isReplyRef(v: unknown): boolean {
-  return intId(v) != null || /^(mesh|m|item)-[A-Za-z0-9_-]{1,80}$/.test(String(v ?? '').trim())
+  return intId(v) != null || /^(mesh|m)-[A-Za-z0-9_-]{1,80}$/.test(String(v ?? '').trim())
 }
 
 function errText(r: { status: number; json: any }): string {
@@ -330,11 +330,11 @@ export function takeAfterSend(responses: any[]): AfterSend[] {
 
 /** a call's answer that is not an error: delivered, or (WO-158) queued in the recipient's Onsen inbox while its daemon is not polling (server.ts sendToAgent) */
 const SENT_RE = /^(delivered|queued in )/
-async function sendCall(args: Record<string, unknown>, deps: FleetDeps) {
+async function sendCall(args: Record<string, unknown>, deps: FleetDeps, legacySend = false) {
   const to = String(args.to ?? '').trim(), message = String(args.text ?? '').trim()
   const match = to ? await deps.callReply?.(to, args.reply_to, args.line === 'call' && has(args.because) && !has(args.reply_to)) : null
   const ref = has(args.reply_to) ? args.reply_to : match?.reply_to
-  const answers = !!match || isReplyRef(ref)
+  const answers = !!match || (legacySend ? intId(ref) != null : isReplyRef(ref))
   if (args.line === 'call' && !has(args.because) && !answers) return text(BECAUSE_MISSING, true)
   if (!to || !message) return text(args.line === 'call' ? 'line=call 要填 to、because、text。' : 'call: to 和 text 都要填', true)
   const body = args.line === 'call' && has(args.because) ? `因為：${String(args.because).trim()}\n${message}` : message
@@ -579,7 +579,7 @@ export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps
   const line = String(args.line ?? '').trim()
   if (!line) {
     // a session started before this version holds the old send_to_agent (to, text, no_reply): a call, as before
-    if (legacy && has(args.to) && has(args.text)) return sendCall(args, deps)
+    if (legacy && has(args.to) && has(args.text)) return sendCall(args, deps, true)
     return text(LINE_MISSING, true)
   }
   if (line === 'feed') {

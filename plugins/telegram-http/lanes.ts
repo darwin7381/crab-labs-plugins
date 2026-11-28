@@ -5889,7 +5889,8 @@ export function callAnswered(to: string, replyTo: unknown): CallRef | null {
   if (!rt || !peer || !events || D?.role !== 'tg') return null
   for (const part of rt.split(',').map(x => x.trim()).filter(Boolean).slice(0, 8)) {
     const id = /^\d{1,18}$/.test(part) ? `mesh-${part}` : /^m-[0-9a-z]+-[0-9a-z]+$/.test(part) ? String(journal?.get('msg', part)?.event ?? '') : part
-    const e = events.get(id) ?? (/^\d{1,18}$/.test(part) ? events.rows(r => r.btcc_msg_id === part && r.from?.toLowerCase() === peer && !!r.call).at(-1) : undefined)
+    if (!takingItems() && part.startsWith('item-')) continue
+    const e = events.get(id) ?? (takingItems() && /^\d{1,18}$/.test(part) ? events.rows(r => r.btcc_msg_id === part && r.from?.toLowerCase() === peer && !!r.call).at(-1) : undefined)
     const c = e ? callOfEvent(e.id) : null
     if (c && String(e!.from ?? '').trim().toLowerCase() === peer) return { kind: c.kind, id: String(c.id) }
   }
@@ -5905,7 +5906,7 @@ function boundReplyRef(to: unknown, events: { id: string; from?: string; no_repl
 function mainCallReply(to: string, replyTo: unknown, explicitWork = false): CallReply | null {
   let ref = String(replyTo ?? '').trim()
   if (!ref) {
-    if (explicitWork && !takingItems()) return null
+    if (!takingItems()) return null
     const turn = mainTurn()
     if (!turn || !turn.items.some(row => row.prompt_id === turn.prompt)) return null
     const bound = turn.events.filter(e => e.call?.kind === 'peer_call')
@@ -6923,7 +6924,14 @@ export function laneSendArgs(a: any): { ok: true; f: LaneSendFields; to: string;
 }
 /** Replies to the caller of this run use its BTCC number or router event id. Both pull and take record the Onsen Call on that event. */
 export function answerToCallArgs(a: any, ...bound: (InEvent | undefined)[]): any {
-  if (String(a?.line ?? '').trim() && (lineOf(a.line) !== 'call' || (!takingItems() && String(a.because ?? '').trim()))) return a
+  const line = String(a?.line ?? '').trim()
+  if (!takingItems()) {
+    const ev = bound[0]
+    if (line || !ev || ev.source !== 'mesh' || (ev.line ?? 'call') !== 'call' || ev.no_reply
+      || (!ev.btcc_msg_id && !callOfEvent(ev.id)) || ev.from?.trim().toLowerCase() !== String(a?.to ?? '').trim().toLowerCase()) return a
+    return { ...a, line: 'call', reply_to: String(a?.reply_to ?? '').trim() ? a.reply_to : ev.btcc_msg_id || ev.id }
+  }
+  if (line && lineOf(line) !== 'call') return a
   const calls = bound.filter((e): e is InEvent => !!e && e.source === 'mesh' && (e.line ?? 'call') === 'call' && !e.synthetic && !e.reply_to_id && !e.answers_call
     && (!e.item_kind || e.item_kind === 'peer_call') && !!(e.btcc_msg_id || callOfEvent(e.id)))
   const ref = boundReplyRef(a?.to, calls)
@@ -6972,6 +6980,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
     case 'reply_agent': {
       // lanes-golive (C2): the three lines, with fleet-mail.ts's rules and words (mail by default; a call only with a because, or as the answer to a call)
       a = answerToCallArgs(a, ...runEvents(queue.get(tok.evId)))
+      if (takingItems() && String(a.reply_to ?? '').trim().startsWith('item-') && !callAnswered(a.to, a.reply_to)) a = { ...a, reply_to: undefined }
       const chk = laneSendArgs(a)
       if (!chk.ok) return `reply_agent refused - nothing was sent: ${chk.why}`
       const { f, to, text } = chk

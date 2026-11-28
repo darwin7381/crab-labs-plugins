@@ -97,7 +97,7 @@ test('the main\'s send: the Call from its delivery\'s did (m-…) or the BTCC nu
   expect(L.callAnswered('chiron', '12604')).toEqual({ kind: 'peer_call', id: '428' })
   expect(await L.callForReply('chiron', 12604)).toBe('428')
   expect(await L.callForReply('chiron', '')).toBeNull()
-  expect(await L.resolveMainCall('chiron', '')).toEqual({ reply_to: a.id, call: '427' })
+  expect(await L.resolveMainCall('chiron', '')).toBeNull() // pull requires an explicit reference
   expect(L.callAnswered('chiron', '99999')).toBeNull()                                     // no such event
   expect(L.callAnswered('eve', did(a))).toBeNull()
   // a restart folds the same file: the record still names the Call (the lookup reads nothing else)
@@ -110,8 +110,8 @@ test('the main\'s send: the Call from its delivery\'s did (m-…) or the BTCC nu
   const deps = { callReply: L.resolveMainCall, call: async (...args: any[]) => { outbound.push(args); return 'delivered' } } as FleetDeps
   await sendToAgent({ line: 'call', to: 'chiron', because: '另一件事', text: '請做 B' }, deps, false)
   expect(outbound.at(-1)).toEqual(['chiron', '因為：另一件事\n請做 B', undefined, false, undefined, undefined])
-  await sendToAgent({ line: 'call', to: 'chiron', text: 'answer from main' }, deps, false)
-  expect(outbound.at(-1)).toEqual(['chiron', 'answer from main', undefined, true, undefined, '427'])
+  expect((await sendToAgent({ line: 'call', to: 'chiron', text: 'answer from main' }, deps, false)).isError).toBe(true)
+  expect(outbound).toHaveLength(1)
   await sendToAgent({ line: 'call', to: 'chiron', reply_to: '12604', text: 'earlier call' }, deps, false)
   expect(outbound.at(-1)).toEqual(['chiron', 'earlier call', 12604, true, undefined, '428'])
   expect(await L.resolveMainCall('eve', undefined)).toBeNull()

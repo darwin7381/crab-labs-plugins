@@ -17,7 +17,7 @@ const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'f
 let oldOnsen = false
 const sends: any[] = [], asked: any[] = []
 let seq = 0
-const callOf: Record<string, string> = { '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
+const callOf: Record<string, string> = { 'item-known-v1': '9', '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
 let onsen: ReturnType<typeof Bun.serve>, tg: ReturnType<typeof Bun.serve>
 let root = '', port = 0, proc: { kill(): void; exited: Promise<number> } | null = null, client: Client | null = null
 const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
@@ -96,6 +96,12 @@ test('a lane\'s reply naming its Call: /send carries refs.call; reply_to an even
 
 test('the main\'s send_to_agent with reply_to: the daemon asks the router which Call that names, as the main gave it; refs.call when one, none otherwise', async () => {
   const send = async (args: Record<string, unknown>) => String(((await client!.callTool({ name: 'send_to_agent', arguments: args })) as any).content?.[0]?.text ?? '')
+  const count = sends.length
+  const unknown = await client!.callTool({ name: 'send_to_agent', arguments: { line: 'call', to: 'chiron', reply_to: 'item-example', text: 'answer' } })
+  expect(unknown.isError).toBe(true)
+  expect(sends).toHaveLength(count)
+  expect(await send({ line: 'call', to: 'chiron', reply_to: 'item-known-v1', text: 'answer' })).toMatch(/^delivered/)
+  expect(lastSend()).toMatchObject({ refs: { call: '9' }, no_reply: true })
   const k = asked.length
   expect(await send({ line: 'call', to: 'chiron', reply_to: '12601', text: '161' })).toMatch(/^delivered/)
   expect(asked.slice(k)).toEqual([{ to: 'chiron', reply_to: '12601' }])
