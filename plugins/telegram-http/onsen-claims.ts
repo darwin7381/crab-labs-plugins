@@ -1,5 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
+import { runOf } from './lanes-threads.ts'
+import type { ItemResultLine } from './onsen-client.ts'
 import type { Journal } from './lanes-state.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
 import { claudeSessionId, roamerSessionId, type InboxItem, type ItemRef, type ReceivingState, type ReceivingTarget } from './onsen-items.ts'
@@ -10,7 +12,7 @@ const week = 7 * 86400_000
 type Claim = {
   claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
-  pendingSwitch?: 'control' | 'command'; scheduled?: boolean; handback?: true; intakeAt?: string; target?: ReceivingTarget
+  pendingSwitch?: 'control' | 'command'; scheduled?: boolean; run_id?: string; call_id?: string; handback?: true; intakeAt?: string; target?: ReceivingTarget
   stop?: { turn: string; at: number }
 }
 // Away from a target the registry still supplies its status. Only its own transcript can supply a turn.
@@ -22,7 +24,8 @@ const localSession = (row: Claim) => row.registry_session ?? row.session_id
 type Done = { item_id: string; claim_id: string; at: number; version?: number }
 type Spool = {
   cfg: { agent: string }
-  recordItemReport(line: ItemReport): boolean
+  recordItemReport(line: ItemReport, missingReceipt?: ItemResultLine): boolean
+  recordCall(line: ItemResultLine): boolean
   hasItemReports(): boolean
 }
 
@@ -97,7 +100,7 @@ export class Claims implements ClaimStore {
     this.save(this.connector, offset)
     this.pollOffset = offset
   }
-  held(): string[] { return Object.keys(this.rows) }
+  held(): string[] { return Object.keys(this.rows).filter(id => this.owns(id)) }
   claimForTurn(id: string, turn: string): string | undefined {
     const row = this.rows[id]
     return row?.turn === turn ? row.claim_id : undefined
@@ -182,7 +185,7 @@ export class Claims implements ClaimStore {
     void verified.then(finish, () => finish(false))
   }
   cutUnfinished(): void {
-    for (const id of this.held()) if (this.owns(id)) this.report(id, 'cut')
+    for (const id of this.held()) this.report(id, 'cut')
   }
   start(): void { for (const id of this.held()) this.clock(id) }
   stop(): void { for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear() }
@@ -191,7 +194,8 @@ export class Claims implements ClaimStore {
     const claim = row.claim!
     if (this.rows[row.id]?.claim_id === claim.id) return
     const message = row.message_id ?? row.payload?.message_id
-    this.rows[row.id] = { claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+    const run = row.kind === 'schedule' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
+    this.rows[row.id] = { ...(run && { run_id: run }), ...(row.call_id && { call_id: row.call_id }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
       ...(message != null ? { message_id: String(message) } : {}) }
     this.save(); this.clock(row.id); this.changed()
   }
@@ -224,6 +228,23 @@ export class Claims implements ClaimStore {
     Object.assign(row, { session_id: session, registry_session: registrySession, turn })
     if (!row.in_session_at) this.report(id, 'in_session')
   }
+  private resultLine(id: string, row: Claim, result: ItemResultLine['body']['result']): ItemResultLine | undefined {
+    const claim = { item_id: id, claim_id: row.claim_id }
+    if (row.run_id) return { claim, event: id, idem: `call:run:${row.run_id}:result`, run_id: row.run_id, call_id: row.call_id ?? null, body: { result } }
+    if (row.call_id) return { claim, event: id, idem: `call:item:${id}:${row.claim_id}:result`, call_id: row.call_id, body: { result } }
+  }
+  recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean {
+    const row = this.rows[id]
+    if (!this.owns(id) || row.turn !== turn) return false
+    const line = this.resultLine(id, row, result)
+    return !!line && this.spool.recordCall(line)
+  }
+  mainSchedule(run: string, turn: string): string | undefined {
+    return this.held().find(id => {
+      const row = this.rows[id]!
+      return row.session_id === 'main' && row.turn === turn && row.run_id === run
+    })
+  }
   report(id: string, outcome: Outcome, fields: ReportFields = {}): boolean {
     const row = this.rows[id]
     if (!this.owns(id)) return false
@@ -231,9 +252,11 @@ export class Claims implements ClaimStore {
     const body = { claim_id: row.claim_id, outcome, at: new Date(this.now()).toISOString(),
       ...(row.session_id ? { session_id: row.session_id } : {}),
       ...(outcome === 'completed' && (row.replies || row.registry_session) ? { response_message_ids: row.replies ?? [] } : {}), ...fields }
-    const line: ItemReport = { item_id: id, body, ...(row.scheduled && outcome === 'completed' ? { waitForResult: true as const } : {}) }
+    const line: ItemReport = { item_id: id, body, ...(row.scheduled && (row.run_id || row.call_id) && outcome === 'completed' ? { waitForResult: true as const } : {}) }
     if (outcome === 'in_session' && row.turn) line.binding = { turn: row.turn, registry_session: row.registry_session }
-    if (!this.spool.recordItemReport(line)) throw new Error('could not spool item report for ' + id)
+    // The result and completion enter one durable record. A filed receipt always wins.
+    const missing = line.waitForResult ? this.resultLine(id, row, { body: { format: 'markdown', text: row.run_id ? `排程 run ${row.run_id} 正常結束，沒有回執。` : '排程正常結束，沒有回執；來件未提供 run 編號。' } }) : undefined
+    if (!this.spool.recordItemReport(line, missing)) throw new Error('could not spool item report for ' + id)
     this.replay(line)
     this.clock(id)
     return true

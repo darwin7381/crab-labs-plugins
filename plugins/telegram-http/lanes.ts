@@ -37,7 +37,7 @@ import {
   DECISION_ASK_AGAIN, cardLines, decisionPrefix, decisionReporter, decisionsOn, decisionWords, deferDecisionsOn, URGENT_BECAUSE_PROP, batchWakeOn, deferMaxWaitS,
   CRITICAL_TAIL_NEW, CRITICAL_TAIL_OLD, DEDUPE_DONE_NOTE, IDENTITY_SMALL_NEW, IDENTITY_SMALL_OLD, dedupedSteps, mainAskPhrase, mainAskRefusal, remoteChanges,
   REPORT_STEP_RE, mainAskHeld, stepsHeld, MAIL_OPEN_HELD, refusalHoldOn,
-  type RemoteChange, btccOutcome, receiptCliAnswer, receiptCliRuns, schedulerAnswerOk, mainChatOn, mainSameMatterOn, mainSameMatterP, mainSameMatterRefusal,
+  type RemoteChange, btccOutcome, receiptCliAnswer, receiptCliRuns, shellCommands, schedulerAnswerOk, mainChatOn, mainSameMatterOn, mainSameMatterP, mainSameMatterRefusal,
 } from './lanes-boundary.ts'
 import { personCanProbe } from './usage-wall.ts'
 import { genuineAssistantModelFile } from './liveness.ts'
@@ -8132,9 +8132,31 @@ function laneHolds(evId: string): boolean {
  *  a scheduler run is completed once, whoever does it. Asked at the main's PreToolUse of a Bash call that carries ./bin/btcc-receipt complete N: refused when
  *  run N's receipt is already met or being sent, or is a lane's to send (still open on an event the main does not hold); allowed when the main holds it
  *  (handed to it) or no event of the router carries run N (not ours to refuse). The refusal is the hook's deny reason. */
+function mainReceipt(input: { run_id?: unknown; outcome?: unknown; summary?: unknown; happened?: unknown; did?: unknown; promised?: unknown; needs_main?: unknown; steps?: unknown }): string {
+  const run = String(input.run_id ?? '').trim(), turn = mainTurn()
+  const id = turn && itemReceiver?.claims.mainSchedule(run, turn.prompt)
+  if (!id || !turn) return `refused: the main does not hold scheduler run ${run} in this turn.`
+  const steps = parseSteps(input.steps)
+  if (steps && !Array.isArray(steps)) return `refused: ${steps.why}`
+  const text = [input.summary, input.happened, input.did, input.promised, input.needs_main].filter(v => typeof v === 'string').join(' ')
+  const result = scheduledResult(btccOutcome(input.outcome).replaceAll('-', '_'), stripMarkup(text), steps)
+  return itemReceiver!.claims.recordTurnResult(id, turn.prompt, result) ? `Call result queued for scheduler run ${run}.` : `Could not queue the Call result for scheduler run ${run}.`
+}
+
 export function mainToolGate(name: string, input: any): string | null {
   if (name !== 'Bash' || !events) return null
-  for (const run of new Set(receiptCliRuns(String(input?.command ?? '')))) {       // 1.41.1: a mention is not a call (Chiron mail #11236)
+  const command = String(input?.command ?? '')
+  const runs = new Set(receiptCliRuns(command))
+  if (takingItems() && runs.size) {
+    // As in the lane hook, submit a standalone receipt before Bash can send it to the scheduler.
+    // In a compound command none of the preceding work has run at PreToolUse.
+    const commands = shellCommands(command), words = commands[0] ?? []
+    if (commands.length !== 1 || !/(?:^|\/)btcc-receipt$/.test(words[0] ?? '') || words[1] !== 'complete')
+      return '請單獨執行 btcc-receipt complete，或使用 receipt 工具提交回執。'
+    const option = (flag: string) => { const i = words.indexOf(flag, 2); return i < 0 ? undefined : words[i + 1] }
+    return mainReceipt({ run_id: [...runs][0], outcome: option('--outcome'), summary: option('--note') })
+  }
+  for (const run of runs) {       // 1.41.1: a mention is not a call (Chiron mail #11236)
     const held = events.rows(() => true).flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.kind === 'receipt' && String(o.run_id) === run && o.state !== 'waived').map(o => ({ e, o })))
     if (!held.length) continue
     const done = held.find(x => x.o.state === 'met' || x.o.state === 'requested')
@@ -8245,6 +8267,7 @@ export function mainToolDefs(): any[] {
     { name: 'peer_hold', description: '[lanes · main only] Put a peer agent on hold: ALL its events go to the ledger only (no lane, no reply, nothing woken) until the time runs out or the hold is lifted. Use it when you have decided not to answer an agent. The hold shows in the digest. minutes: how long; until_lifted: true to hold until it is lifted (peer_hold again with minutes 0, or Joey /lanes release <peer>).',
       inputSchema: { type: 'object', properties: { peer: { type: 'string', description: 'the agent name, e.g. cain' }, minutes: { type: 'number', description: 'minutes to hold; 0 lifts the hold' }, until_lifted: { type: 'boolean', description: 'true: hold until it is lifted' }, reason: { type: 'string', description: 'why (one line)' } }, required: ['peer', 'reason'] } },
     COMMITMENT_DONE_TOOL,
+    ...(takingItems() ? [{ ...receiptToolWithSteps(LANE_TOOLS.find(t => t.name === 'receipt')!), description: 'Submit the result of a scheduler run held by the main in this turn. Include run_id, outcome and summary.' }] : []),
     { name: 'lane_close', description: '[lanes · main only] Close a lane. Its pending Onsen Items return to the main with a note.', inputSchema: { type: 'object', properties: { lane_id: { type: 'string' } }, required: ['lane_id'] } },
     { name: 'ledger_query', description: LEDGER_QUERY_DESCRIPTION,
       inputSchema: { type: 'object', properties: {
@@ -8253,7 +8276,7 @@ export function mainToolDefs(): any[] {
         text: { type: 'string', description: 'case-insensitive substring or regex over the entry text, lane, thread and refs; empty = any' } } } },
   ]
 }
-export function isMainTool(name: string): boolean { return ['open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
+export function isMainTool(name: string): boolean { return (name === 'receipt' && takingItems()) || ['open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
 
 /** lanes-golive: a worker lane bound to a new topic in Joey's private chat (createForumTopic with his user id; Bot API 10.5 private-chat topics), or null when
  *  the bot cannot open one (LANES_WORKER_TOPICS=off, no Telegram in this daemon, the bot's topic mode is off or lets the user open topics, or the API
@@ -8463,6 +8486,7 @@ export function memoryRevert(a: any): string {
 export async function callMainTool(name: string, a: any, mcpSid: string | undefined): Promise<string> {
   if (!isMainMcpSession(mcpSid)) return `refused: ${name} is only available to ${D.agent}'s registered main session (you are not it).`
   switch (name) {
+    case 'receipt': return mainReceipt(a)
     case 'open_worker': {
       const title = String(a.title ?? '').trim(), brief = String(a.brief ?? '').trim()
       if (!title || !brief) return 'open_worker needs title and brief'

@@ -94,7 +94,7 @@ export type SpoolLine = { k: 'm'; r: OnsenItem; fw?: 1 } | { k: 'e'; r: OnsenEve
   /** WO-164: one thread event (lanes-threads.ts OnsenThreadEvent), POST /threads/events */
   | { k: 't'; r: Record<string, unknown> & { thread: string; dedupe: string } }
   /** WO-175: one moment of a Call this agent received (onsen-status.ts CallFacts), PUT /v1/calls/<id>/state */
-  | { k: 'c'; r: CallStateLine | ScheduledResultLine; takeResult?: true }
+  | { k: 'c'; r: ResultLine; takeResult?: true }
   | { k: 'ir'; r: ItemReport }
   | { k: 'item' | 'self'; r: ItemWrite } // self = spool entries written before the shared Item writer
   | { k: 'blocked'; r: BlockedReceipt }
@@ -118,9 +118,10 @@ export type CallStateLine = { call_id: string; kind: CallRef['kind']; event: str
 /** A take receipt supplements the Call. Only the Item reports the turn's progress. */
 const scheduleKey = (id: string, claim: string) => JSON.stringify([id, claim])
 export type ScheduledResultLine = { claim?: { item_id: string; claim_id: string }; event: string; idem: string; call_id: string | null; run_id: string
-  body: { state?: never; result: { outcome: string; body?: { format: 'markdown'; text: string } } } }
+  body: { state?: never; result: { outcome?: string; body?: { format: 'markdown'; text: string } } } }
 type ResultRejection = { putId: string; said: string; code: string }
-type ResultLine = ScheduledResultLine | CallStateLine
+export type ItemResultLine = ScheduledResultLine | (Omit<ScheduledResultLine, 'run_id' | 'claim' | 'call_id'> & { call_id: string; claim: { item_id: string; claim_id: string } })
+type ResultLine = ItemResultLine | CallStateLine
 type PendingResult = {
   receipt?: ResultLine; completion?: ItemReport; putStatus?: 200 | 404; released?: true
   refused?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
@@ -129,12 +130,12 @@ type PendingResult = {
 }
 const resultTarget = (c: ResultLine) => 'run_id' in c ? 'scheduler run ' + c.run_id : 'Call ' + c.call_id
 
-export function scheduledResult(outcome: string, summary: string, steps?: Step[] | null): ScheduledResultLine['body']['result'] {
+export function scheduledResult(outcome: string | undefined, summary: string, steps?: Step[] | null): ScheduledResultLine['body']['result'] {
   const checklist = steps?.map(s => `- [${s.done ? 'x' : ' '}] ${s.step}${s.note ? ' — ' + s.note : ''}`).join('\n')
   const stepText = [...(checklist ?? '')].slice(0, 4000)
   const summaryLimit = Math.max(0, 4000 - stepText.length - (stepText.length ? 2 : 0))
   const text = [[...summary].slice(0, summaryLimit).join(''), stepText.join('')].filter(Boolean).join('\n\n')
-  return { outcome, ...(text ? { body: { format: 'markdown', text } } : {}) }
+  return { ...(outcome !== undefined ? { outcome } : {}), ...(text ? { body: { format: 'markdown', text } } : {}) }
 }
 /** WO-175 (Chiron 05:55Z: a receipt goes to Onsen only): what became of one spooled Call line. took: Onsen answered 2xx (its state then);
  *  refused: a 4xx (Onsen's sentence; the line is in rejected.jsonl); pending: no answer, or 5xx, within the wait (the line stays in the spool and
@@ -485,10 +486,11 @@ export class OnsenClient {
     writeFileSync(tmp, JSON.stringify(this.scheduled), { mode: 0o600 })
     renameSync(tmp, file)
   }
-  private holdScheduled(claim: string, patch: { receipt?: ScheduledResultLine; completion?: ItemReport }): boolean {
+  private holdScheduled(claim: string, patch: { receipt?: ItemResultLine; completion?: ItemReport }): boolean {
     if (!this.cfg.record) return false
     const entry = this.scheduled[claim] ??= {}
-    Object.assign(entry, patch)
+    if (patch.receipt && !entry.receipt) entry.receipt = patch.receipt
+    if (patch.completion) entry.completion = patch.completion
     this.saveScheduled()
     this.kick()
     return true
@@ -651,10 +653,10 @@ export class OnsenClient {
     }
     if (!this.append({ k: 'item', r: write })) throw new Error('could not record the Onsen Item')
   }
-  recordItemReport(line: ItemReport): boolean {
+  recordItemReport(line: ItemReport, missingReceipt?: ItemResultLine): boolean {
     const key = scheduleKey(line.item_id, line.body.claim_id)
     if (line.waitForResult || (line.body.outcome === 'completed' && this.scheduled[key]))
-      return this.holdScheduled(key, { completion: line })
+      return this.holdScheduled(key, { completion: line, receipt: missingReceipt })
     return this.appendItemReport(line)
   }
   private appendItemReport(line: ItemReport): boolean {
@@ -816,10 +818,10 @@ export class OnsenClient {
   }
   /** WO-175: one moment of a Call (onsen-status.ts CallFacts), PUT /v1/calls/<id>/state when the spool reaches it. false = not spooled */
   recordBlocked(r: BlockedReceipt): boolean { return this.append({ k: 'blocked', r }) }
-  recordCall(c: CallStateLine | ScheduledResultLine): boolean {
+  recordCall(c: ResultLine): boolean {
     // A pull receipt stays on the original FIFO even if delivery mode changes before sync.
     const takeResult = c.body.result && this.cfg.takingItems?.()
-    const ok = 'run_id' in c && c.claim ? this.holdScheduled(scheduleKey(c.claim.item_id, c.claim.claim_id), { receipt: c })
+    const ok = 'claim' in c && c.claim ? this.holdScheduled(scheduleKey(c.claim.item_id, c.claim.claim_id), { receipt: c })
       : this.append({ k: 'c', r: c, ...(takeResult ? { takeResult: true } : {}) })
     if (ok) this.stats.calls_spooled++
     return ok

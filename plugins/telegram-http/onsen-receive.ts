@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto'
 import type { InboxItem, ItemRef } from './onsen-items.ts'
+import type { ItemResultLine } from './onsen-client.ts'
 import type { TakeMode } from './onsen-take.ts'
 import type { Journal } from './lanes-state.ts'
 
@@ -21,6 +22,8 @@ export type ClaimStore = {
   handbackInTurn(session: string): boolean
   inSession(id: string): boolean
   completed(id: string): boolean
+  mainSchedule(run: string, turn: string): string | undefined
+  recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean
   taken(row: InboxItem, ref: ItemRef): void
   bind(id: string, session: string, turn: string, registrySession?: string): void
