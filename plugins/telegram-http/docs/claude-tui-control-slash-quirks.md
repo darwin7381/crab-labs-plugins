@@ -35,11 +35,13 @@ A status line below the input box confirms the active model. After two submissio
 
 The lanes owner checks the pane every second. The connector's model executor performs this check on agents with lanes disabled. Both select only **Stop and wait for limit to reset**. The driver rereads the live cursor and option label before pressing Enter.
 
-Once the footer confirms the model, the connector atomically writes `<tmux key>.model.json` beside the usage-wall state file. The default directory is `~/.claude/usage-wall`, with the same `USAGE_WALL_DIR` override and filename escaping as the keeper. The `model` field names the effective model to probe. The `selection` field preserves the manifest value, including a CLI alias. The timestamp is UTC ISO 8601.
+When the main pane's status line confirms a switch, the connector atomically replaces `~/.claude/usage-wall/<tmux key>.model.json` once. It uses the same `wallKey(tmux)` and `USAGE_WALL_DIR` override as the wall state file. The `model` field holds the API model ID, including an explicitly pinned snapshot. The `source` is `tg-model` for Telegram, `tmux-model` for a confirmed manual command, or `revert-to-registration` for a correction.
 
 ```json
-{"model":"claude-opus-5-5","at":"2026-11-28T09:00:00.000Z","source":"tmux-statusline","selection":"claude-opus-5-5"}
+{"model":"claude-opus-5-5","at":"2026-11-28T09:00:00.000Z","source":"tg-model"}
 ```
+
+`at` is the UTC confirmation time, in ISO 8601. It stays fixed across idle polls, repeated requests for the active model, and delivery retries. A later correction back to the same model gets its own confirmation time. The keeper uses the fact only when `at` is strictly later than the most recent wall. If the fact is missing, unreadable or stale, it checks the pane's status line.
 
 ## 5. `/input` must stay verbatim
 

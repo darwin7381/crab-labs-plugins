@@ -1,7 +1,7 @@
 // The real connector and owner reply, with a local Onsen stand-in and a scripted
 // pane. Each phase changes only when tmux receives the expected keys.
 import { expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { freePort, startTgDaemon, until } from './test-fixtures/tg-daemon'
@@ -58,7 +58,10 @@ for (const lanes of ['0', '1']) {
       const keys = () => readFileSync(join(root, 'keys'), 'utf8').trim().split('\n')
       expect(await until(() => readFileSync(join(root, 'phase'), 'utf8').trim() === 'old', 4500)).toBe(true)
       expect(keys()).toEqual(['Up', 'Enter'])
+      const factPath = join(d.home, '.claude/usage-wall/test-main.model.json')
+      expect(existsSync(factPath)).toBe(false)
       writeFileSync(join(root, 'keys'), ''); writeFileSync(join(root, 'phase'), 'limit2')
+      const requestedAt = Date.now()
       const res = await fetch(`http://127.0.0.1:${d.port}/onsen/person`, { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ kind: 'person_message', seq: 2, dedupe: 'm:2', payload: { message_id: '6002', conversation_id: onsen.conv('1828'),
           from: 'joey', via: 'telegram', text: '/model ' + opus, kind: 'command', sent_at: new Date().toISOString(), attachments: [],
@@ -67,10 +70,15 @@ for (const lanes of ['0', '1']) {
       expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({ model: opus, other: 81 })
       const results = () => onsen.connector.filter(x => x.kind === 'message' && x.body.sender === 'system:model-switch')
       expect(await until(() => results().length > 0, 12000)).toBe(true)
+      const fact = JSON.parse(readFileSync(factPath, 'utf8'))
+      const confirmedAt = Date.parse(fact.at)
+      expect(fact).toEqual({ model: opus, source: 'tg-model', at: new Date(confirmedAt).toISOString() })
+      expect(confirmedAt).toBeGreaterThanOrEqual(requestedAt)
+      expect(confirmedAt).toBeLessThanOrEqual(Date.now())
       await Bun.sleep(1100)
       expect(results().map(x => [x.body.to, x.body.body])).toEqual([['joey', expect.stringContaining('✅ adam 現在是 ' + opus)]])
       expect(keys()).toEqual(['Up', 'Enter', 'C-u', '/model ' + opus + ' Enter', 'Enter'])
-      expect(JSON.parse(readFileSync(join(d.home, '.claude/usage-wall/test-main.model.json'), 'utf8')).model).toBe(opus)
+      expect(JSON.parse(readFileSync(factPath, 'utf8'))).toEqual(fact)
       expect(bot.calls).toEqual([]); expect(onsen.actions.size).toBe(0)
     } finally { await d.stop(); bot.stop(); onsen.stop() }
   }, 25000)
