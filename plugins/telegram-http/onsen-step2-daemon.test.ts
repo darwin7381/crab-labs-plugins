@@ -13,7 +13,7 @@ import { spawnSync } from 'child_process'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { registerTestMain, startTgDaemon, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 
 const JOEY = 1828
 const CRED = 'mesh_STEP2DAEMONsecretSECRETsecret0123456'
@@ -63,10 +63,10 @@ beforeAll(async () => {
   if (made.status !== 0) throw new Error(`tmux: ${made.stderr}`)
   onsenPort = await freePort()
   mkdirSync(join(root, 'cred'), { recursive: true })
-  writeFileSync(join(root, 'cred', 'mesh-credential'), CRED + '\n')
+  writeFileSync(join(root, 'cred', 'standin-id'), CRED + '\n')
   startOnsen()
-  d = await startTgDaemon(api, root, JOEY, { GENESIS_LANES: '0', CHANNEL_BOT_TMUX_SESSION: TMUX, TMUX_TMPDIR: sock,
-    ONSEN_BASE: `http://127.0.0.1:${onsenPort}/api/onsen`, ONSEN_CREDENTIAL_FILE: join(root, 'cred', 'mesh-credential') })
+  d = await startTgDaemon(api, root, JOEY, { GENESIS_LANES: '0', CHANNEL_BOT_TMUX_SESSION: TMUX, TMUX_TMPDIR: sock, ONSEN_SESSIONS_DIR: registerTestMain(root, TMUX, tmuxEnv()),
+    ONSEN_BASE: `http://127.0.0.1:${onsenPort}/api/onsen`, ONSEN_CREDENTIAL_FILE: join(root, 'cred', 'standin-id') })
 }, 40000)
 afterAll(async () => { await d?.stop(); api?.stop(); up?.stop(true); tm('kill-server') })
 

@@ -6,10 +6,21 @@
 // (ROAMER_MODE=1) polls the stand-in as every daemon did before.
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { createServer } from 'net'
+import { execFileSync } from 'node:child_process'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import type { BotApiMock } from './tg-bot-api-mock.ts'
+
+/** Register the process in this fixture's actual main pane. A split belongs to a different process. */
+export function registerTestMain(root: string, tmux: string, env: NodeJS.ProcessEnv): string {
+  const dir = join(root, 'sessions')
+  mkdirSync(dir, { recursive: true })
+  const [id, pid] = execFileSync('tmux', ['display-message','-p','-t',tmux,'#{pane_id} #{pane_pid}'], {env, encoding:'utf8'}).trim().split(' ')
+  writeFileSync(join(dir, pid+'.json'), JSON.stringify({pid:Number(pid), sessionId:'test-main', cwd:join(root,'ws'),
+    kind:'interactive', status:'idle', tmux:tmux+':'+id}))
+  return dir
+}
 
 const PLUGIN = join(import.meta.dir, '..')
 export const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))

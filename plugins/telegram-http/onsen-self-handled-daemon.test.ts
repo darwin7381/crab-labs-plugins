@@ -13,7 +13,7 @@ import { join } from 'path'
 import { spawnSync } from 'child_process'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
-import { startTgDaemon, until, sleep, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { registerTestMain, startTgDaemon, until, sleep, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { HANDLED_HERE } from './onsen-status.ts'
 
 const JOEY = 1828
@@ -33,7 +33,7 @@ beforeAll(async () => {
   writeFileSync(join(root, 'cred'), CRED + '\n')
   onsen.conv(String(JOEY))                                               // the conversation of Joey's chat (the bridge made it)
   onsen.st.bridge.adam = { on: true, delayMs: 20, next: 900 }              // the bridge draws what the connector says
-  d = await startTgDaemon(api, root, JOEY, { GENESIS_LANES: '0', CHANNEL_BOT_TMUX_SESSION: TMUX, TMUX_TMPDIR: sock,
+  d = await startTgDaemon(api, root, JOEY, { GENESIS_LANES: '0', CHANNEL_BOT_TMUX_SESSION: TMUX, TMUX_TMPDIR: sock, ONSEN_SESSIONS_DIR: registerTestMain(root, TMUX, tmuxEnv()),
     ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_CREDENTIAL_FILE: join(root, 'cred'), ONSEN_PEER_LOOKUP: '0' })
 }, 40000)
 afterAll(async () => { await d?.stop(); api?.stop(); onsen?.stop(); tm('kill-server') })

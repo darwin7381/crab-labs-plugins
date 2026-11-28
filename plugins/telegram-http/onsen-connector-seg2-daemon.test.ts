@@ -11,13 +11,13 @@
 //   owner      a system warning goes `to` the owner (ONSEN_OWNER); with none set and none mapped: one error, /healthz connector.owner null, no Action
 // In every test the Bot API stand-in sees nothing and bot_api_refused stays {}.
 import { test, expect, beforeAll, afterAll } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
-import { startTgDaemon, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { registerTestMain, startTgDaemon, freePort, until, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 
 const JOEY = 1828
 const CRED = { k: 'mesh_SEG2connectorSECRETsecretSECRETsec01', n: 'mesh_SEG2noownerSECRETsecretSECRETsecr01' }
@@ -57,11 +57,7 @@ beforeAll(async () => {
   onsen.st.bridge.k = { on: true, delayMs: 50, next: 3000 }
   writeFileSync(join(root, 'cred-k'), CRED.k + '\n'); writeFileSync(join(root, 'cred-n'), CRED.n + '\n')
   apiK = startBotApiMock({}, { pollHoldMs: 200 }); apiN = startBotApiMock({}, { pollHoldMs: 200 })
-  const reg = join(root, 'sessions')
-  mkdirSync(reg)
-  const [id,pid] = tm('display-message','-p','-t',pane,'#{pane_id} #{pane_pid}').stdout.trim().split(' ')
-  writeFileSync(join(reg, pid+'.json'), JSON.stringify({pid:Number(pid), sessionId:'registered-main', cwd:join(root,'k','ws'),
-    kind:'interactive', status:'idle', procStart:'fixture', tmux:pane+':'+id}))
+  const reg = registerTestMain(join(root,'k'), pane, tmuxEnv())
   const env = { ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: '/nonexistent/claude', TELEGRAM_BOT_TOKEN: '',
     ONSEN_BRIDGE: 'adam' }
   ;[k, n] = await Promise.all([
@@ -318,7 +314,7 @@ test('8. no owner (no ONSEN_OWNER, access.json maps to no member): one error lin
 test('old pull delivers both same-second choices and waits for an unambiguous main before /clear', async () => {
   const [main] = tm('list-panes','-t',pane,'-F','#{pane_id}').stdout.trim().split('\n')
   const [split,pid] = tm('split-window','-h','-t',pane,'-P','-F','#{pane_id} #{pane_pid}','cat').stdout.trim().split(' ')
-  const candidate = join(root,'sessions',pid+'.json')
+  const candidate = join(root,'k','sessions',pid+'.json')
   writeFileSync(candidate, JSON.stringify({pid:Number(pid), sessionId:'another-main', cwd:k.ws, kind:'interactive',
     status:'idle', procStart:'fixture', tmux:pane+':'+split}))
   tm('send-keys','-t',split,'draft-in-focused-split')
