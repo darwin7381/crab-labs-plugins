@@ -154,6 +154,10 @@ Other fields: `pid`, `session_id`, `transcript_path` (read for one question only
 prompt whose Stop made it idle (a later event of that prompt re-opens the turn; see "A turn ends at its last Stop"). `owed_hold` (the prompt) and
 `owed_events` (002q): the turn that the Stop check held because it still owed Joey a line, and those events (see "The main's Stop" below).
 
+A blocked Stop sets `stop_held` on the open turn. Until the next main hook event, idle readings must span
+`LANES_MAIN_IDLE_AFTER_HOLD_MS` (default 120,000 ms) to close that turn as interrupted. Fresh screen evidence
+of an interruption still closes it immediately.
+
 With no live gen, a registry change or the five-second tick can register the status source's main with `source: 'adopt'`.
 Its session must be expected and its OS process start must match the registry file. After 60 seconds of disagreement,
 Joey gets the agent, session, pid and reason once. Registering a live gen rearms the notice.
