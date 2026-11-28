@@ -172,11 +172,12 @@ export class ModelReconciler {
     if (this.job && this.job.target !== target) { this.job = null; this.save() }
     const path = this.d.transcript(), records = this.transcript.read(path)
     const current = records?.current, cmd = records?.command
-    if (current && this.lastFact && !selectionMatches(this.lastFact.model, current.model)) {
-      // A newer main call contradicts the published model. The keeper must not release on the superseded fact while we repair the drift.
+    if (records && this.lastFact && (!current || !validModel(this.lastFact.model) ||
+        !selectionMatches(this.lastFact.model, current.model) || current.at < Date.parse(this.lastFact.at))) {
+      // Older daemons could date a fact from a footer after a wall. The main transcript must support both the model and its confirmation time.
       rmSync(this.factPath, { force: true }); this.lastFact = null
-      if (this.job?.proof) { delete this.job.proof; this.save() }
     }
+    if (this.job?.proof && current && !selectionMatches(this.job.proof.model, current.model)) { delete this.job.proof; this.save() }
     if (cmd && !cmd.injected && cmd.at > Math.max(statSync(this.manifest).mtimeMs, this.job?.source === 'telegram' ? this.job.since : 0)) {
       const value = cmd.value || cmd.proof?.model
       const manualReturn = cmd.proof && cmd.before && !selectionMatches(cmd.before, cmd.proof.model) &&

@@ -254,7 +254,7 @@ export function transcriptConfirmsSwitch(recs: unknown[], cmd: string, value: st
     const records = new ModelRecords()
     recs.forEach((r, i) => records.record(r, i))
     const command = records.command
-    if (!command?.proof || command.value !== value || command.at < sinceMs || records.current?.model !== command.proof.model) return null
+    if (!command?.proof || command.value !== value || command.at < sinceMs || !records.current || !selectionMatches(command.proof.model, records.current.model)) return null
     return command.output ?? command.proof.model
   }
   const text = (r: any): string => {

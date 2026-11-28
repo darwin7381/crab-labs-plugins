@@ -407,3 +407,13 @@ test('another session cannot complete an outstanding submission on the previous 
   expect(r.replies).toEqual([])
   expect(existsSync(r.fact)).toBe(false)
 })
+
+test('a footer-based fact dated after all real evidence cannot release a newer wall, even for the same model', async () => {
+  const r = rig()
+  mkdirSync(r.io.wallDir)
+  writeFileSync(r.fact, JSON.stringify({model:fable, source:'tg-model', at:new Date(r.now).toISOString()}))
+  r.reopen(); await r.ticks(3)
+  expect(existsSync(r.fact)).toBe(false)
+  expect(await r.observed()).toBe(fable)
+  expect(r.replies).toHaveLength(0)
+})

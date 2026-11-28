@@ -90,3 +90,12 @@ test('the model picker reads the selected roamer transcript even when another se
   await forwardSharedTuiSlash('/model', 'personal', reply, dir, undefined, {...main, transcript:join(dir,'absent.jsonl')})
   expect(replies[1]).toContain('無法判定')
 })
+
+test('a later API snapshot confirms its matching command without accepting a different explicitly requested snapshot', () => {
+  const ts = '2026-11-28T09:00:00.000Z', base = 'claude-opus-5-5'
+  const out = outRec(ts, 'Set model to `Opus 5.5`')
+  const later = {type:'assistant', timestamp:ts, message:{model:base+'-20261101'}}
+  expect(transcriptConfirmsSwitch([cmdRec(ts,'/model',base),out,later],'/model',base,0)).toBe('Set model to Opus 5.5')
+  const pinned = base+'-20261012'
+  expect(transcriptConfirmsSwitch([cmdRec(ts,'/model',pinned),out,later],'/model',pinned,0)).toBeNull()
+})
