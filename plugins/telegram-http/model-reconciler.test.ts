@@ -177,7 +177,9 @@ test('the last Telegram decision wins while a previous submission is being trans
   await r.request(); await r.ticks(2)
   expect(r.keys).toEqual(['/model ' + opus])
   r.screen = prompt('Opus 5.5')
+  r.now += 35 * 60_000  // the first command waited in the UI before the operator returned to the tier
   await r.request(fable); await r.ticks()
+  r.reopen()  // the connector restarts before the superseded override reaches the transcript
   r.record({ type: 'user', message: { content: '<command-name>/model</command-name>\n<command-args>' + opus + '</command-args>' } })
   r.record({ type: 'api-request', params: { model: opus } })
   await r.ticks(2)
@@ -497,4 +499,26 @@ test('an invalid human-entered tier is reported before clearing a working overri
   await expect(r.request(null)).rejects.toThrow('登記 model')
   expect(readFileSync(r.manifest, 'utf8')).toBe(original)
   expect(r.keys).toEqual([])
+})
+
+test('a later genuine manual choice of the old override is still accepted', async () => {
+  const r = rig()
+  await r.request(); await r.ticks(5)
+  r.opens = 'Fable 5.2'; await r.request(null); await r.ticks(4); r.reopen()
+  localSelection(r)
+  await r.ticks(3)
+  expect(r.registration()).toMatchObject({model:fable, model_override:opus})
+  expect(r.readFact().source).toBe('tmux-model')
+  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(3)
+})
+
+test('an old checkpoint cannot recreate an override after the owner restored the tier', async () => {
+  const r = rig()
+  writeFileSync(join(r.root, 'model-reconcile.json'), JSON.stringify({tmux:'test-pane', job:{id:'old-switch',
+    target:opus, previous:fable, source:'telegram', since:r.now-1000, typed:r.now-500, attempts:1, restart:0}}))
+  r.reopen()
+  await r.ticks(5)
+  expect(r.registration()).toEqual({tmux_session:'test-pane', model:fable, other:{keep:9}})
+  expect(r.keys).toEqual([])
+  expect(r.replies).toEqual([])
 })

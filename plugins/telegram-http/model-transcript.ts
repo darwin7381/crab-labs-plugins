@@ -3,8 +3,11 @@
 import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
 import { ModelRecords } from './model-records.ts'
+import { validModel } from './switch-picker.ts'
 
 export type TranscriptMark = { path: string; ino: number; size: number }
+type Submission = { path: string | null; target: string; at: number; until: number; fence?: TranscriptMark; seen?: { ino: number; pos: number } }
+const COMMAND_OUTPUT_MS = 30_000
 export function markTranscript(path: string | null): TranscriptMark | undefined {
   if (path) try { const s = statSync(path); return { path, ino: s.ino, size: s.size } } catch {}
 }
@@ -15,11 +18,20 @@ export class ModelTranscript {
   private rest = Buffer.alloc(0)
   private partial = false
   private records = new ModelRecords()
-  private issued: { path: string | null; target: string; at: number }[] = []
+  private issued: Submission[] = []
   catchingUp = false
-  sent(path: string | null, target: string, at: number): void {
-    this.issued = this.issued.filter(x => at - x.at < 30_000)
-    this.issued.push({ path, target, at })
+  get submissions(): readonly Submission[] { return this.issued }
+  restoreSubmissions(rows: unknown): void {
+    if (Array.isArray(rows)) this.issued = rows.filter(s => typeof s?.path === 'string' && validModel(s.target) && Number.isFinite(s.at) && Number.isFinite(s.until))
+  }
+  sent(path: string | null, target: string, at: number, fence?: TranscriptMark): void {
+    this.issued = this.issued.filter(x => at <= x.until)
+    this.issued.push({ path, target, at, until: at + COMMAND_OUTPUT_MS, fence })
+  }
+  /** A delayed picker may only transcribe the submitted command when it is answered or superseded. */
+  awaitOutput(target: string, typed: number, now: number): void {
+    const sent = this.issued.find(x => x.target === target && x.at === typed)
+    if (sent && !sent.seen) sent.until = now + COMMAND_OUTPUT_MS
   }
   after(mark: TranscriptMark | undefined, pos: number): boolean {
     return !mark || mark.path !== this.file || mark.ino !== this.inode || pos > mark.size
@@ -48,10 +60,13 @@ export class ModelTranscript {
           for (let end = bytes.indexOf(10); end >= 0; end = bytes.indexOf(10, start)) {
             if (!this.partial) try {
               const row = JSON.parse(bytes.toString('utf8', start, end))
-              if (!row.sessionId || row.sessionId === sid) this.records.record(row, this.offset - bytes.length + end + 1, (value, at) => {
-                const i = this.issued.findIndex(x => (!x.path || x.path === path) && x.target === value && at >= x.at && at - x.at < 30_000)
-                if (i < 0) return false
-                this.issued.splice(i, 1); return true
+              const pos = this.offset - bytes.length + end + 1
+              if (!row.sessionId || row.sessionId === sid) this.records.record(row, pos, (value, at) => {
+                const sent = this.issued.find(x => x.path === path && x.target === value && at >= x.at && at <= x.until &&
+                  this.after(x.fence, pos) && (!x.seen || (x.seen.ino === this.inode && x.seen.pos === pos)))
+                if (!sent) return false
+                sent.seen = { ino: this.inode, pos }
+                return true
               })
             } catch {}
             this.partial = false; start = end + 1

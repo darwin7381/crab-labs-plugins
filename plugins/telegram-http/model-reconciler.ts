@@ -81,6 +81,7 @@ export class ModelReconciler {
     try {
       const state = JSON.parse(readFileSync(this.checkpoint, 'utf8'))
       if (state.tmux === d.tmux) {
+        this.transcript.restoreSubmissions(state.submissions)
         const j = state.job ?? state  // earlier checkpoints stored the pending job at the top level
         if (validModel(j.target) && Number.isFinite(j.since) && Object.hasOwn(factSources, j.source)) this.job = j
         if (validModel(state.alias?.model) && aliasSelection.test(state.alias.selection)) this.alias = state.alias
@@ -130,10 +131,12 @@ export class ModelReconciler {
   }
   get pending(): string | null { return this.job?.target ?? null }
   private save(): void {
-    if (this.job || this.alias) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, job: this.job, alias: this.alias })
+    const submissions = this.transcript.submissions
+    if (this.job || this.alias || submissions.length) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, job: this.job, alias: this.alias, submissions })
     else rmSync(this.checkpoint, { force: true })
   }
   private begin(target: string, previous: string | null, source: Job['source']): Job {
+    if (this.job?.typed) this.transcript.awaitOutput(this.job.target, this.job.typed, this.now())
     this.job = { id: randomUUID(), target, previous, source, since: this.now(), attempts: 0, typed: 0, restart: 0, warned: false }
     if (source === 'tmux' && this.alias?.selection === previous) this.job.initialModel = this.alias.model
     this.lastIdle = false; this.answered = null
@@ -203,7 +206,10 @@ export class ModelReconciler {
       await this.d.limit(p.text)
     }
     let settings = this.registration(), target = effectiveModel(settings)
-    if (this.job && this.job.target !== target) { this.job = null; this.save() }
+    if (this.job && this.job.target !== target) {
+      if (this.job.typed) this.transcript.awaitOutput(this.job.target, this.job.typed, this.now())
+      this.job = null; this.save()
+    }
     const path = this.d.transcript(), records = this.transcript.read(path)
     const current = records?.current, cmd = records?.command
     if (records && this.lastFact && (!current || !validModel(this.lastFact.model) ||
@@ -217,8 +223,8 @@ export class ModelReconciler {
       const manualReturn = cmd.proof && cmd.before && !selectionMatches(cmd.before, cmd.proof.model) &&
         (!this.job || (this.job.source === 'drift' && !this.job.attempts)) &&
         (!this.lastFact || Date.parse(this.lastFact.at) < cmd.proof.at)
-      const clearsOverride = value === settings.model && Object.hasOwn(settings, 'model_override')
-      if (value && (value !== target || clearsOverride || manualReturn)) {
+      const changesOverride = value === settings.model ? Object.hasOwn(settings, 'model_override') : value !== settings.model_override
+      if (value && (changesOverride || manualReturn)) {
         if (!cmd.proof && !cmd.ran) return
         if (cmd.proof && current && selectionMatches(cmd.proof.model, current.model)) {
           const change = this.select(value, cmd.at)
@@ -293,10 +299,11 @@ export class ModelReconciler {
     if (!j.attempts && this.d.globalModel) j.globalBefore = this.d.globalModel()
     const fence = markTranscript(path), sentAt = this.now()
     if (await this.d.type(target, () => this.job === j && this.effective() === target && this.d.transcript() === path, p)) {
-      this.transcript.sent(path, target, sentAt)
+      this.transcript.sent(path, target, sentAt, fence)
       if (this.job === j) {
-        j.attempts++; j.typed = sentAt; j.fence = fence; this.lastIdle = false; this.save()
+        j.attempts++; j.typed = sentAt; j.fence = fence; this.lastIdle = false
       }
+      this.save()
     }
   }
   private async confirm(j: Job, previous: Pane, expected: string, path: string | null): Promise<void> {
@@ -316,8 +323,9 @@ export class ModelReconciler {
     const pane = await this.d.pane(), fresh = pane?.picker
     if (!fresh || fresh.command !== '/model' || fresh.target !== label || fresh.yesSelected !== picker.yesSelected ||
         pane.paneId !== previous.paneId || this.d.transcript() !== path || this.job !== j || this.effective() !== j.target) return
-    if (key === 'Enter' && label && aliasMatches(j.target, label)) {
-      j.confirmedLabel = labelModel(label) ?? undefined
+    if (key === 'Enter') {
+      if (label && aliasMatches(j.target, label)) j.confirmedLabel = labelModel(label) ?? undefined
+      this.transcript.awaitOutput(j.target, j.typed, this.now())
       this.save()
     }
     await this.d.key(key, pane!)
