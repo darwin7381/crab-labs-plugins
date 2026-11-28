@@ -21,6 +21,9 @@
  * (lanes, threads, outbound/bot-message/topic maps), queue/ (leased lane events), focus.md
  * (main writes), run/ (per-run MCP configs, stderr).
  */
+import { limitOptions, pickContinueOption } from './switch-picker.ts'
+import { regionParts, screenFacts } from './screen-status.ts'
+export { pickContinueOption } from './switch-picker.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
 import { createMain, mainContext, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
@@ -336,7 +339,10 @@ export function lanesInit(deps: LanesDeps): void {
     // lanes-topics (item 4): a worker closed before the previous daemon stopped, its topic not finished yet (only `pending` ones: older closed lanes untouched)
     setTimeout(() => { for (const l of Object.values(S.lanes)) if (l.status === 'closed' && l.topic_close === 'pending' && !l.topic_done && !running.has(l.id)) void finishTopic(l, '關閉時 daemon 重啟，開機後補上') },
       num('LANES_TOPIC_SWEEP_MS', 3_000)).unref()
-    if (deps.mainPicker && process.env.CHANNEL_BOT_TMUX_SESSION) publishMenuOwner(process.env.CHANNEL_BOT_TMUX_SESSION)   // lanes-golive (C8)
+    if (deps.mainPicker && process.env.CHANNEL_BOT_TMUX_SESSION) {
+      publishMenuOwner(process.env.CHANNEL_BOT_TMUX_SESSION, 'lanes-wall')
+      setInterval(() => { void inspectMainMenu('main-seen').catch(e => D.log('warn', `lanes: limit menu: ${e}`)) }, 1000).unref()
+    }
   }
   deps.log('info', `lanes: ON (role=${deps.role} agent=${deps.agent} dir=${LANES_DIR} model=${MODEL} cap=${MAX_RUNNING} hop_limit=${HOP_LIMIT})`)
 }
@@ -405,12 +411,12 @@ function mainEnv() {
       logos('lane.main_gen', { pid, role: D.role })
     },
     menu: async (drive = false) => {
-      const m = await inspectMainMenu(drive, drive ? 'main-probe' : 'main-stuck')
+      const m = await inspectMainMenu(drive ? 'main-probe' : 'main-stuck')
       if (!m) return null
-      if (!drive) return { text: `它停在一個選單：${m.options.map((l, i) => `${i + 1}. ${l}`).join('｜')}；選項已再傳給你。`, asks: true }
+      if (!drive && m.resurfaced) return { text: `它停在一個選單：${m.options.map((l, i) => `${i + 1}. ${l}`).join('｜')}；選項已再傳給你。`, asks: true }
       // 002q (T7-R 1016): a limit menu the probe dealt with (chosen, or already gone) asks nothing of Joey: it is part of the wall episode and rides its
       // one wall-down notice (lanes-main). A menu Joey must choose on is told now.
-      const handled = !!m.chose && (m.result === 'ok' || m.result === 'gone')
+      const handled = !m.resurfaced
       if (handled) ledger({ lane: 'router', kind: 'notify', text: `[ledger] ${menuSentence(m)}`, refs: { tier: 'ledger', tier_rule: 'main-menu+handled' } })
       return { text: menuSentence(m), asks: !handled }
     },
@@ -3984,64 +3990,48 @@ function bareProbe(model: string, actor: string, cb: (walled: { kind: string; te
   child.on('exit', code => { clearTimeout(limit); finish(code === 0) })
 }
 
-// ------------------------------------------------------------------ 002k (G16, 002j group G): a main parked on a menu reads nothing
-// The limit menu is a TUI state no hook reports, so it stays one pane read:
-//  (a) before the walled main's probe offer (M1, PL4), the main's pane is looked at, before anything is offered to it. A menu there is driven
-//      (driveStartupPicker re-checks the live pane and the label hash before any key) to the option that waits without scheduling a turn, never to one that spends money
-//      or changes the plan; with no safe option, or when it did not take, the menu is put in front of Joey again (a fresh debounce) and the notice says so;
-//  (b) an idle main that does not take its offer is the M2 stuck rule (lanes-main.ts); the pane is read for that notice;
-//  (c) every menu found is logged with its real option labels (the picker log used to carry only the count).
-const NEVER_PICK = /upgrade|extra usage|switch|request more|add funds|purchase|\bbuy\b|billing|payment|\bpay\b|credit|[$€£¥]|\bplan\b|opus|sonnet|haiku|fable|\bmodel\b|don[’']?t continue|do not continue|never|exit|quit|trust|delete|remove/i
-const PICK_CONTINUE = /continue automatically|resume automatically|keep going|\bcontinue\b/i
-const PICK_WAIT = /stop and wait|wait here|wait for|^wait\b/i
-/** The connector's probe owns the retry. An automatic continuation would start another turn after the reset. */
-export function pickContinueOption(options: string[]): number | null {
-  const i = options.findIndex(label => PICK_WAIT.test(label) && !PICK_CONTINUE.test(label) && !NEVER_PICK.test(label))
-  return i >= 0 ? i : null
-}
+// The periodic look and the probe can see the same menu while the first press is being checked.
 export type MenuResult = { key: string; options: string[]; chose?: { idx: number; label: string }; result?: 'ok' | 'gone' | 'stuck' | 'error'; resurfaced: boolean }
-/** Look at the main's pane. drive=true: drive the passive wait option of a LIMIT menu (the pane must speak of a limit, so another menu that happens to
- *  say "continue" is not touched). A menu that is not driven, or did not clear, is re-armed for Joey. null = no pane, or no menu on it. */
-async function inspectMainMenu(drive: boolean, why: string): Promise<MenuResult | null> {
+let limitPress: Promise<MenuResult> | null = null
+
+export async function inspectMainMenu(why: 'main-seen' | 'main-probe' | 'main-stuck'): Promise<MenuResult | null> {
   const mp = D?.mainPicker
   if (!mp) return null
-  let pane = ''
-  try { pane = await mp.capture() } catch (e) { D.log('warn', `lanes: main pane not readable (${why}): ${e}`); return null }
+  if (limitPress) return limitPress
+  let pane: string
+  try { pane = await mp.capture() } catch (e) { if (why !== 'main-seen') D.log('warn', `lanes: main pane not readable (${why}): ${e}`); return null }
   const pk = mp.detect(pane)
   if (!pk) return null
-  const labels = pk.options.map((l, i) => `${i + 1}. ${l}`).join(' | ')
-  D.log('warn', `lanes: the main is parked on a menu '${pk.key}' (${why}): ${labels}`)
   const res: MenuResult = { key: pk.key, options: pk.options, resurfaced: false }
-  const idx = drive && /limit|usage|reset/i.test(pane) ? pickContinueOption(pk.options) : null
-  if (idx != null) {
-    res.chose = { idx, label: pk.options[idx] }
+  const facts = screenFacts(pane, null, regionParts(pane).st)
+  if (facts.menu_kind !== 'usage_limit_options') {
+    if (why === 'main-seen' || facts.menu_kind === 'switch_confirm') return null
+    mp.rearm()
+    res.resurfaced = true
+    return res
+  }
+  if (limitPress) return limitPress
+  const idx = pickContinueOption(pk.options)
+  if (idx === null) return res
+  res.chose = { idx, label: pk.options[idx] }
+  limitPress = (async () => {
     try { res.result = await mp.drive(idx, pk.key) } catch (e) { res.result = 'error'; D.log('warn', `lanes: driving the main's menu failed: ${e}`) }
-    if (res.result === 'stuck' || res.result === 'error') { mp.rearm(); res.resurfaced = true }
-  } else { mp.rearm(); res.resurfaced = true }
-  logos('lane.main_menu', { why, key: pk.key, options: pk.options, chose: res.chose ?? null, result: res.result ?? null, resurfaced: res.resurfaced })
-  return res
+    logos('lane.main_menu', { why, ...res })
+    return res
+  })().finally(() => { limitPress = null })
+  return limitPress
 }
-/** 002y (X-1, 002x T7-R, every play): ONE owner of the main's limit menu. The startup-picker watchdog rang Joey with the menu's buttons seconds after
- *  the main walled, and the probe below then chose 「Wait here, then continue automatically」 itself: Joey was asked to pick what the router picked.
- *  With lanes on (server.ts passes this as the watchdog's `owner` for the main's pane) the menu is this mechanism's while the main's wall episode is
- *  open (`wall_since`: walled, or in its probe's turn), and a limit menu (an option speaks of a limit, usage or a reset) on a main still in its turn:
- *  the menu is drawn when the limit cuts the turn, and the StopFailure that walls the gen can reach the daemon after the watchdog's poll. The probe
- *  drives the passive wait option (never one that could spend money: pickContinueOption) or re-arms the menu for Joey; the stuck alarm
- *  reads it too (lanes-main). Any other menu (a starting main's resume menu, an idle main's prompt) stays the watchdog's. */
-// lanes-golive (C8): one owner of the main's usage-limit menu. With lanes on it is the lanes main-wall probe (inspectMainMenu, driven from M2). The other
-// actors stand aside: the startup-picker watchdog and the duty officer in this daemon by their `owner` hooks (server.ts), and the programs outside the
-// plugin (Hephaestus's ratelimit-modal-guard, Epeius's delivery watchdog's resume line) by this file, refreshed every 30 s while the daemon runs:
-//   ~/.claude/lanes/menu-owner/<tmux session>.json  {owner: "lanes-wall", menus: ["usage-limit"], agent, tmux, pid, at}
-// fresh (mtime under 120 s) and its pid alive = do not press keys on that pane's usage-limit menu.
+
+// External menu guards read this heartbeat before sending keys to the same pane.
 export const MENU_OWNER_FRESH_S = 120
 export function menuOwnerFile(tmux: string, home = process.env.HOME || homedir()): string {
   return join(home, '.claude', 'lanes', 'menu-owner', `${tmux.replace(/[^A-Za-z0-9._-]/g, '_')}.json`)
 }
-function publishMenuOwner(tmux: string): void {
+export function publishMenuOwner(tmux: string, owner: 'lanes-wall' | 'model-switch'): void {
   const p = menuOwnerFile(tmux)
   const write = (): void => {
-    try { mkdirSync(dirname(p), { recursive: true }); writeJsonAtomic(p, { owner: 'lanes-wall', menus: ['usage-limit'], agent: D.agent, tmux, pid: process.pid, at: nowIso() }, 0o644) }
-    catch (e) { D.log('warn', `lanes: menu owner file ${p}: ${e}`) }
+    try { mkdirSync(dirname(p), { recursive: true }); writeJsonAtomic(p, { owner, menus: ['usage-limit'], agent: D?.agent ?? process.env.AGENT_INBOX_SELF, tmux, pid: process.pid, at: nowIso() }, 0o644) }
+    catch (e) { D?.log('warn', `lanes: menu owner file ${p}: ${e}`) }
   }
   write()
   setInterval(write, 30_000).unref()
@@ -4060,6 +4050,7 @@ const LIMIT_OPTION = /limit|usage|reset/i
 export function mainMenuOwned(options: string[]): boolean {
   if (D?.role !== 'tg' || !D.mainPicker) return false
   const g = main?.currentGen()
+  if (limitOptions(options)) return true
   if (!g || g.state === 'gone') return false
   return !!g.wall_since || (g.state === 'in_turn' && options.some(o => LIMIT_OPTION.test(o)))
 }
@@ -4067,7 +4058,8 @@ function menuSentence(m: MenuResult): string {
   const labels = m.options.map((l, i) => `${i + 1}. ${l}`).join('｜')
   if (m.chose && m.result === 'ok') return `主線停在一個選單（${labels}），已選「${m.chose.label}」，選單已收起。`
   if (m.chose && m.result === 'gone') return `主線停在一個選單（${labels}），要選「${m.chose.label}」時選單已經不在了（可能別處已經選掉），沒有動作。`
-  if (m.chose) return `主線停在一個選單（${labels}），選了「${m.chose.label}」但選單還在，選項已再傳給你，請點一個。`
+  if (m.chose) return `主線停在一個選單（${labels}），選了「${m.chose.label}」但選單還在，會再檢查。`
+  if (!m.resurfaced) return `主線停在上限選單（${labels}），找不到「停下來等」的選項，會再檢查。`
   return `主線停在一個選單（${labels}），我挑不出一個安全的選項（不碰要付費或換方案的），選項已再傳給你，請點一個。`
 }
 // ------------------------------------------------------------------ WO-141 follow-up (Epeius, mail #200294; WO-141 05:04Z): the lanes' wall follows the daemon's

@@ -131,17 +131,17 @@ test('G16a, PL4: the walled main\'s probe with the main on its limit menu: the p
   expect(order[0]).toBe('drive')                                                                   // before the offer
 })
 
-test('G16a: no safe option, a menu that is not about the limit, or a drive that did not take: nothing unsafe is pressed and the menu is put in front of Joey again', async () => {
+test('G16a: no safe option, a menu that is not about the limit, or a drive that did not take: only unrelated menus are rearmed', async () => {
   state.pane = LIMIT_PANE(['Upgrade your plan', 'Request more usage', 'Add funds']); state.driveResult = 'ok'
   let notice = await wallCycle()
-  expect(state.drives.length).toBe(0); expect(state.rearms).toBe(1)
-  expect(notice).toContain('我挑不出一個安全的選項'); expect(notice).toContain('選項已再傳給你')
+  expect(state.drives.length).toBe(0); expect(state.rearms).toBe(0)
+  expect(notice).toContain('找不到「停下來等」'); expect(notice).not.toContain('選項已再傳給你')
   state.pane = '\n Do you want to continue with this setup?\n\n ❯ 1. Continue\n   2. Exit\n'                       // another menu that happens to say "continue": not the limit menu
   notice = await wallCycle()
   expect(state.drives.length).toBe(0); expect(state.rearms).toBe(1); expect(notice).toContain('我挑不出一個安全的選項')
   state.pane = LIMIT_PANE(SAFE); state.driveResult = 'stuck'
   notice = await wallCycle()
-  expect(state.drives.length).toBe(1); expect(state.rearms).toBe(1); expect(notice).toContain('選了「Stop and wait'); expect(notice).toContain('選單還在')
+  expect(state.drives.length).toBe(1); expect(state.rearms).toBe(0); expect(notice).toContain('選了「Stop and wait'); expect(notice).toContain('選單還在')
   state.pane = LIMIT_PANE(SAFE); state.driveResult = 'gone'
   notice = await wallCycle()
   expect(state.drives.length).toBe(1); expect(state.rearms).toBe(0); expect(notice).toContain('選單已經不在了')    // answered somewhere else meanwhile: no action, nothing to re-arm

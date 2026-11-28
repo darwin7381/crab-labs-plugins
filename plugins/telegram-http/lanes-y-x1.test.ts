@@ -92,7 +92,7 @@ test('002y X-1 (T7-R): the main walls on the limit menu: the main-wall probe cho
   expect(told[1]).toContain('已選「Stop and wait for limit to reset」')
 })
 
-test('002y X-1: a limit menu whose only options could spend money: the probe chooses nothing and the menu goes to Joey once (he keeps that decision)', async () => {
+test('002y X-1: a limit menu whose only options could spend money: the probe chooses nothing and the watchdog stays silent', async () => {
   const k = sent.length, r0 = rung.length
   const { pid, p, item } = await turn('昨天新進幾張工單？')
   pane[MAIN] = LIMIT_PANE(MONEY)
@@ -101,12 +101,9 @@ test('002y X-1: a limit menu whose only options could spend money: the probe cho
   expect(rung.length).toBe(r0)                                                                // the main-wall mechanism's until its probe
   drives.length = 0
   L.__main().statusChanged(Date.now())
-  expect(await until(() => { void L.__main().tick(); return rung.length > r0 })).toBe(true)  // the probe found no safe option: re-armed for Joey
+  expect(await until(() => { void L.__main().tick(); return L.__main().items(r => r.id === item)[0].state === 'offered' })).toBe(true)
   expect(drives).toEqual([])
-  expect(rung.slice(r0).map(r => r.buttons)).toEqual([['1. Switch to extra usage', '2. Upgrade your plan']])
-  expect(sent.slice(k).filter(s => s.includes('我挑不出一個安全的選項')).length).toBe(1)
-  await sleep(120)
-  expect(rung.length).toBe(r0 + 1)                                                            // once
+  expect(rung.length).toBe(r0)
   pane[MAIN] = NORMAL; await sleep(80)                                                        // Joey chose; the menu is gone (the watchdog sees it go)
   await probeAndRecover(pid, item, k)
   expect(wallUps(k)).toBe(1)
@@ -135,7 +132,7 @@ test('002y X-1: what the main-wall mechanism does not own is the watchdog\'s as 
   expect(rung.length).toBe(r0 + 2)                                                            // and nothing for the main's own limit menu
 })
 
-test('002y X-1: a limit menu with no StopFailure (the turn stays open): the stuck alarm reads it and puts it in front of Joey', async () => {
+test('002y X-1: a limit menu with no StopFailure (the turn stays open): the stuck alarm also takes the passive choice', async () => {
   await sleep(80)
   const k = sent.length, r0 = rung.length
   drives.length = 0
@@ -145,7 +142,7 @@ test('002y X-1: a limit menu with no StopFailure (the turn stays open): the stuc
   expect(rung.length).toBe(r0)
   await L.__main().tick(Date.now() + 3_600_000)                                                // past the stuck bound, the turn still open
   const alarm = sent.slice(k).find(s => s.includes('主線疑似卡死'))!
-  expect(alarm).toContain('它停在一個選單：1. Stop and wait for limit to reset｜2. Wait here, then continue automatically at Nov 21, 7:42am｜3. Upgrade your plan')
-  expect(await until(() => rung.length === r0 + 1)).toBe(true)
-  expect(drives.length).toBe(0)
+  expect(alarm).toContain('已選「Stop and wait for limit to reset」')
+  expect(rung.length).toBe(r0)
+  expect(drives.map(d => d.idx)).toEqual([0])
 })
