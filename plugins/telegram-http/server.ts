@@ -5330,7 +5330,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
     // /healthz — daemon health probe for supervisor. Returns 200 + JSON. Cheap,
     // unauthenticated; relies on 127.0.0.1 bind for security (LAN-firewalled).
     if (u.pathname === '/healthz') {
-      const live = liveNotificationSessions().length
+      const streams = takeModeActive(takeMode) ? notificationHealth() : undefined
       const body = {
         ok: true,
         plugin: 'telegram-http',
@@ -5346,8 +5346,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
           ...(CONNECTOR ? { owner: connectorOwner(), commands_reported: commandsPut ? JSON.parse(commandsPut).length : null } : {}) } } : {}),
         uptime_s: Math.floor(process.uptime()),
         mem_rss_mb: Math.round(process.memoryUsage().rss / 1024 / 1024),
-        active_sessions: live,
-        sessions_with_open_sse: live,
+        ...(streams ?? { active_sessions: activeServers.size, sessions_with_open_sse: [...sseOpen.values()].filter(Boolean).length }),
         ...(Lanes.LANES_ON && !INBOX_ONLY ? { mailbox_decide_listed: decideListed } : {}),   // WO-126: the main listed mailbox_decide (when, which session)
         // Onsen (WO-139): recording on, bytes waiting in the spool, last sync; step 3 (WO-143): deliveries_recorded, status_recorded, the status now
         ...(onsen ? { onsen: { ...onsen.health(), ...(onsenStatusNow ? { status: onsenStatusNow() } : {}),
@@ -5806,19 +5805,22 @@ httpServer.on('error', err => {
   log('error', `http server error: ${err}`)
 })
 
-function liveNotificationSessions(): string[] {
-  return [...sseOpen.keys()].filter(streamLive)
+function notificationHealth() {
+  const live = [...sseOpen.keys()].filter(streamLive)
+  const main = registry.main()
+  return { active_sessions: live.length, sessions_with_open_sse: live.length,
+    main_stream: !!main && live.some(sid => streams.peerPid(sid) === main.pid) }
 }
 
 /** One diagnostic after startup. An HTTP session can list tools before its notification GET opens. */
 function warnIfMainDisconnected(): void {
-  if (INBOX_ONLY || ROAMER) return
+  if (!takeMode) return
   const configured = Number(process.env.MCP_STARTUP_RECONNECT_MS)
   const grace = Number.isFinite(configured) && configured > 0 ? configured : 60_000
   setTimeout(() => {
-    const live = liveNotificationSessions(), main = registry.main()
-    if (!live.length || (main && !live.some(sid => streams.peerPid(sid) === main.pid)))
-      log('warn', `main MCP notification stream unconfirmed after ${grace} ms (active_sessions=${live.length})`)
+    if (!takeModeActive(takeMode)) return
+    const health = notificationHealth()
+    if (!health.main_stream) log('warn', `main MCP notification stream unconfirmed after ${grace} ms (active_sessions=${health.active_sessions})`)
   }, grace).unref()
 }
 

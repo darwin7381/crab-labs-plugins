@@ -179,7 +179,8 @@ test.each(['none', 'other PID', 'unknown PID'])('a busy main survives a late fir
   await init.text()
   expect((await post({ method: 'notifications/initialized' }, sid)).status).toBe(202)
   expect(await (await post({ id: 3, method: 'tools/list' }, sid)).text()).toContain('"tools"')
-  const active = async () => (await (await fetch(d.base + '/healthz')).json()).active_sessions
+  const health = async () => (await fetch(d.base + '/healthz')).json()
+  const active = async () => (await health()).active_sessions
   expect(await active()).toBe(0)
   const other = peerIdentity !== 'none'
   if (other) {
@@ -193,15 +194,41 @@ test.each(['none', 'other PID', 'unknown PID'])('a busy main survives a late fir
   const warnings = () => d.log().slice(offset).split('\n').filter(l => l.includes('[warn]') && l.includes('main MCP notification stream unconfirmed'))
   await waitFor(() => warnings().length === 1)
   expect(warnings()[0]).toContain('active_sessions=' + Number(other))
+  expect((await health()).main_stream).toBe(false)
   const abort = new AbortController()
   const get = await fetch(d.base + '/mcp', { headers: { Authorization: 'Bearer test-loopback', Accept: 'text/event-stream', 'mcp-session-id': sid }, signal: abort.signal })
   clean.push(() => abort.abort())
   expect(get.status).toBe(200)
   await waitFor(async () => await active() === Number(other) + 1)
+  await waitFor(async () => (await health()).main_stream === true)
   await Bun.sleep(1400)
   expect(warnings()).toHaveLength(1)
   expect(existsSync(capture)).toBe(false)
 }, 12000)
+
+test.each(['unset', 'Core says pull', 'take'])('startup health with no registered main (%s)', async mode => {
+  const d = await daemon({ ONSEN_TAKE: mode === 'unset' ? '' : '*', MCP_STARTUP_RECONNECT_MS: '900' }, mode === 'take' ? 200 : 409)
+  const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }
+  const init = await fetch(d.base + '/mcp', { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'tools-only', version: '1' } } }) })
+  const sid = init.headers.get('mcp-session-id')!
+  await init.text()
+  await fetch(d.base + '/mcp', { method: 'POST', headers: { ...headers, 'mcp-session-id': sid },
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) })
+  const health = async () => (await fetch(d.base + '/healthz')).json()
+  const h = await health()
+  expect(h.active_sessions).toBe(mode === 'take' ? 0 : 1)
+  expect(h.main_stream).toBe(mode === 'take' ? false : undefined)
+  if (mode === 'take') {
+    const peer = new Client({ name: 'peer', version: '1' }, { capabilities: {} })
+    await peer.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers } }))
+    clean.push(() => peer.close())
+    await waitFor(async () => (await health()).active_sessions === 1)
+    expect((await health()).main_stream).toBe(false)
+  }
+  await Bun.sleep(1000)
+  expect(d.log().split('main MCP notification stream unconfirmed').length - 1).toBe(Number(mode === 'take'))
+})
 
 test('real daemon completes an idle main person item with its reply after the final Stop', async () => {
   const { d, row, client, offers, stop } = await activePerson('main-happy')

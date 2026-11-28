@@ -610,7 +610,7 @@ done
 
 ### 11.2 claude TUI 看似在 listen 但 `lsof -i :PORT` 顯示 0 ESTABLISHED（**最常見 regression 症狀**）
 
-換版時請依序重開 daemon 和主線 TUI，讓 TUI 重新建立 HTTP 通知串流。查 `/healthz` 的 `active_sessions` 可看到目前開著的通知 GET 數。daemon 開始監聽 60 秒後，若仍無串流，或已登記主線的串流歸屬尚未確認，會記一行 `[warn]`。可用正數毫秒的 `MCP_STARTUP_RECONNECT_MS` 調整這次檢查的時間。
+走領成員換版時，重開 daemon 和主線 TUI 後，查 `/healthz`，等到 `main_stream: true` 才確認主線已接回。這表示 registry 登記的主線 PID 有一條可用的通知 GET。`active_sessions` 數的是所有可用通知串流。daemon 開始監聽 60 秒後，若 `main_stream` 仍為 false，會記一行 `[warn]`。可用正數毫秒的 `MCP_STARTUP_RECONNECT_MS` 調整檢查時間。走拉的 `active_sessions` 照舊計算 MCP sessions。
 
 **現象**：
 - claude pane 顯示 "Listening for channel messages from: ..."
