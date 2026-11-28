@@ -2765,12 +2765,11 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
     if (!r.isError) log('info', `onsen: form_close ${JSON.stringify({ id: args.id ?? null, url: args.url ?? null })} → ${r.text.slice(0, 200)}`)
     return { content: [{ type: 'text', text: r.text }], ...(r.isError ? { isError: true } : {}) }
   }
-  // Onsen (WO-139): the conversation's history, read only (Onsen; its local spool when Onsen does not answer)
-  if (onsen && req.params.name === Onsen.CHAT_HISTORY_TOOL.name) {
-    const text = await onsen.queryHistory(args).catch(e => `chat_history failed: ${e instanceof Error ? e.message : e}`)
-    return { content: [{ type: 'text', text }] }
-  }
   try {
+    if (onsen && req.params.name === Onsen.CHAT_HISTORY_TOOL.name) {
+      const text = await onsen.callChatHistoryTool(args)
+      return { content: [{ type: 'text', text }] }
+    }
     if (Lanes.LANES_ON && !INBOX_ONLY && Lanes.isMainTool(req.params.name)) {
       const out = await Lanes.callMainTool(req.params.name, args, serverSessionId.get(mcp))
       return { content: [{ type: 'text', text: out }] }
@@ -4389,7 +4388,7 @@ if (Lanes.LANES_ON) {
       // WO-197 segment 2 (Chiron mesh 12869 point 1): the first allowlisted chat while access.json has one (by-chat gives the DM `to` would); a connector
       // without one writes to its owner (member:<owner>, `to`)
       joeyChatId: () => { const c = String(loadAccess().allowFrom[0] ?? ''); if (c || !CONNECTOR) return c; const o = connectorOwner(); return o ? Connector.memberChat(o) : '' },
-      chatHistory: (a: Record<string, unknown>) => onsen ? onsen.queryHistory(a) : Promise.resolve('chat_history：這個常駐程式沒有接上 Onsen。'),   // Onsen (WO-139)
+      chatHistory: (a: Record<string, unknown>) => onsen ? onsen.callChatHistoryTool(a) : Promise.resolve('chat_history：這個常駐程式沒有接上 Onsen。'),   // Onsen (WO-139)
       ...(onsen?.cfg.record ? { formClose: async (a: Record<string, unknown>) => (await Onsen.formClose((m, p, b, t) => onsen.request(m, p, b, t), a)).text } : {}),   // WO-153
       // WO-144: the block of a lane run's opening: the same query (the default chat, Joey's restart line applied, the spool when Onsen is silent), with the
       // opening's bounds; counted by Onsen as a hook's lookup (X-Onsen-Via: hook), so the agent's own chat_history count stays its own

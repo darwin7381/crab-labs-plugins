@@ -1,5 +1,5 @@
 // Onsen (WO-139): the chat_history tool's definition, shared by the main's Telegram server (server.ts) and every lane (lanes.ts LANE_TOOLS).
-// OnsenClient.queryHistory in onsen-client.ts validates the arguments here before looking up history for either caller.
+// OnsenClient in onsen-client.ts uses this definition to validate arguments before looking up history for either caller.
 
 export const HISTORY_ID_HINT = '標籤上的 message_id 用純數字或 tg:N，清單上的 Onsen 編號用 #N'
 

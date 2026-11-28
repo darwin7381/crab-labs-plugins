@@ -286,9 +286,11 @@ describe('chat_history', () => {
   ])('rejects the unknown parameter %s before looking up history', async (name, hint) => {
     const on = fakeOnsen(), c = client(tmp(), on.f)
     const credential = spyOn(c.cfg, 'credential')
-    const answer = await c.queryHistory({ [name]: 'needle' })
+    const args = { [name]: 'needle' }
+    const answer = await c.queryHistory(args)
     expect(answer).toContain(`"${name}" 不是參數，${hint}`)
     expect(answer).toContain('limit、since、until、q、id、chat')
+    await expect(c.callChatHistoryTool(args)).rejects.toThrow(answer)
     expect(credential).not.toHaveBeenCalled()
     expect(on.calls).toHaveLength(0)
   })
@@ -299,14 +301,15 @@ describe('chat_history', () => {
     const answer = await c.queryHistory(args)
     expect(answer).toContain('"query" 不是參數，搜內容用 q')
     expect(answer).toContain('"chat_id" 不是參數，指定聊天用 chat')
+    await expect(c.callChatHistoryTool(args)).rejects.toThrow(answer)
     expect(on.calls).toHaveLength(0)
   })
 
   test('still runs the default list and passes the supported filters to Onsen', async () => {
     const on = fakeOnsen(), c = client(tmp(), on.f)
     const since = '2026-11-25T00:00:00.000Z', until = '2026-11-28T00:00:00.000Z'
-    await c.queryHistory({})
-    await c.queryHistory({ chat: '-10042', q: 'needle', since, until, limit: 3 })
+    await c.callChatHistoryTool({})
+    await c.callChatHistoryTool({ chat: '-10042', q: 'needle', since, until, limit: 3 })
     expect(on.calls.map(call => Object.fromEntries(new URLSearchParams(call.path.split('?')[1])))).toEqual([
       { agent: AGENT, limit: '20', chat: JOEY },
       { agent: AGENT, limit: '3', chat: '-10042', since, until, q: 'needle' },
@@ -497,7 +500,8 @@ describe('chat_history', () => {
     const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
     expect(src).toContain("...(onsen ? [Onsen.CHAT_HISTORY_TOOL] : []),")
     expect(src).toContain('if (onsen && req.params.name === Onsen.CHAT_HISTORY_TOOL.name) {')
-    expect(src).toContain("chatHistory: (a: Record<string, unknown>) => onsen ? onsen.queryHistory(a)")
+    expect(src).toContain('const text = await onsen.callChatHistoryTool(args)')
+    expect(src).toContain("chatHistory: (a: Record<string, unknown>) => onsen ? onsen.callChatHistoryTool(a)")
     expect(src).toContain("'之前講過什麼（你說的、你回的、分身推的）：先用 chat_history 查，最新幾則、一段時間、搜內容都可以；查不到才去翻 session 紀錄。不用請對方再貼一次。',")
     expect(src).not.toContain('For earlier context, ask them to paste or summarize')
     const lanes = readFileSync(join(import.meta.dir, 'lanes.ts'), 'utf8')

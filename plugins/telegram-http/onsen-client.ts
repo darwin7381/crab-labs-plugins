@@ -1228,10 +1228,19 @@ export class OnsenClient {
   }
 
   // ---------------------------------------------------------------- chat_history
+  /** Both MCP servers turn a rejected tool call into an isError result. */
+  async callChatHistoryTool(a: HistoryArgs): Promise<string> {
+    const error = historyParamError(a)
+    if (error) throw new Error(error)
+    return this.readHistory(a, 'tool', {})
+  }
+
   /** via: who looks it up, for Onsen's lookup counts (tool = the agent's chat_history; hook = a hook putting history back, Onsen step 2) */
   async queryHistory(a: HistoryArgs, via: 'tool' | 'hook' = 'tool', o: HistoryOpts = {}): Promise<string> {
-    const paramError = historyParamError(a)
-    if (paramError) return paramError
+    return historyParamError(a) ?? this.readHistory(a, via, o)
+  }
+
+  private async readHistory(a: HistoryArgs, via: 'tool' | 'hook', o: HistoryOpts): Promise<string> {
     const tmo = o.timeoutMs ?? this.cfg.queryTimeoutMs ?? 4000, cut = o.cut ?? CUT
     const limit = Math.max(1, Math.min(200, Math.floor(Number(a.limit ?? 20)) || 20))
     let since: string | undefined, until: string | undefined
