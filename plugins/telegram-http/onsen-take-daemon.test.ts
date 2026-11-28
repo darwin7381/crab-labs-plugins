@@ -1836,7 +1836,8 @@ test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main
       expect(JSON.stringify((await client.callTool({ name: 'receipt', arguments: { run_id: run, outcome: 'done', summary } })).content)).toContain('Call result queued')
     } else if (route.startsWith('main CLI')) {
       const args = route === 'main CLI equals' ? `--outcome=failed --note="${summary}"` : `--outcome ok --note "${summary}"`
-      const answer = await hook('PreToolUse', { tool_name: 'Bash', tool_input: { command: `./bin/btcc-receipt complete ${run} ${args}` } })
+      const prefix = route === 'main CLI equals' ? 'timeout 30 ' : ''
+      const answer = await hook('PreToolUse', { tool_name: 'Bash', tool_input: { command: `${prefix}./bin/btcc-receipt complete ${run} ${args}` } })
       expect(answer.deny).toContain('Call result queued')
     }
     await hook('Stop', { phase: 'final' })

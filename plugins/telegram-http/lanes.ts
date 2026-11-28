@@ -37,7 +37,7 @@ import {
   DECISION_ASK_AGAIN, cardLines, decisionPrefix, decisionReporter, decisionsOn, decisionWords, deferDecisionsOn, URGENT_BECAUSE_PROP, batchWakeOn, deferMaxWaitS,
   CRITICAL_TAIL_NEW, CRITICAL_TAIL_OLD, DEDUPE_DONE_NOTE, IDENTITY_SMALL_NEW, IDENTITY_SMALL_OLD, dedupedSteps, mainAskPhrase, mainAskRefusal, remoteChanges,
   REPORT_STEP_RE, mainAskHeld, stepsHeld, MAIL_OPEN_HELD, refusalHoldOn,
-  type RemoteChange, btccOutcome, receiptCliAnswer, receiptCliRuns, shellCommands, schedulerAnswerOk, mainChatOn, mainSameMatterOn, mainSameMatterP, mainSameMatterRefusal,
+  type RemoteChange, btccOutcome, receiptCliAnswer, receiptCliRuns, receiptCliRequests, schedulerAnswerOk, mainChatOn, mainSameMatterOn, mainSameMatterP, mainSameMatterRefusal,
 } from './lanes-boundary.ts'
 import { personCanProbe } from './usage-wall.ts'
 import { genuineAssistantModelFile } from './liveness.ts'
@@ -8158,20 +8158,15 @@ function mainReceipt(input: { run_id?: unknown; outcome?: unknown; summary?: unk
 export function mainToolGate(name: string, input: any): string | null {
   if (name !== 'Bash' || !events) return null
   const command = String(input?.command ?? '')
-  const runs = new Set(receiptCliRuns(command))
-  if (takingItems() && runs.size) {
-    // As in the lane hook, submit a standalone receipt before Bash can send it to the scheduler.
-    // In a compound command none of the preceding work has run at PreToolUse.
-    const commands = shellCommands(command), words = commands[0] ?? []
-    if (commands.length !== 1 || !/(?:^|\/)btcc-receipt$/.test(words[0] ?? '') || words[1] !== 'complete')
-      return '請單獨執行 btcc-receipt complete，或使用 receipt 工具提交回執。'
-    const option = (flag: string) => {
-      const i = words.findIndex((word, index) => index >= 2 && (word === flag || word.startsWith(flag + '=')))
-      if (i === -1) return undefined
-      return words[i] === flag ? words[i + 1] : words[i]!.slice(flag.length + 1)
-    }
-    return mainReceipt({ run_id: [...runs][0], outcome: option('--outcome'), summary: option('--note') })
+  const receipts = receiptCliRequests(command)
+  if (takingItems() && receipts.length) {
+    // As in the lane hook, file the receipt only when its command is the sole operation.
+    // A shell wrapper still carries the same run, outcome and note.
+    const receipt = receipts[0]!
+    if (receipts.length !== 1 || !receipt.standalone) return '請單獨執行 btcc-receipt complete，或使用 receipt 工具提交回執。'
+    return mainReceipt(receipt)
   }
+  const runs = new Set(receipts.map(r => r.run_id))
   for (const run of runs) {       // 1.41.1: a mention is not a call (Chiron mail #11236)
     const held = events.rows(() => true).flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.kind === 'receipt' && String(o.run_id) === run && o.state !== 'waived').map(o => ({ e, o })))
     if (!held.length) continue
