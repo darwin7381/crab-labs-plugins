@@ -66,3 +66,10 @@ test('transcript: /effort auto ("Effort level set to auto") confirms; /model nev
   const odd = [cmdRec('2026-11-12T16:26:14.921Z', '/model', 'auto'), outRec('2026-11-12T16:26:14.921Z', 'Effort level set to auto')]
   expect(transcriptConfirmsSwitch(odd, '/model', 'auto', 0)).toBeNull()
 })
+
+test('a later main model or the output of a different local command cannot confirm this switch', () => {
+  const t = '2026-11-12T05:02:13Z', target = 'claude-opus-5-5'
+  const cmd = cmdRec(t, '/model', target), set = outRec(t, 'Set model to `Opus 5.5`')
+  expect(transcriptConfirmsSwitch([cmd, cmdRec(t, '/effort', 'high'), set], '/model', target, 0)).toBeNull()
+  expect(transcriptConfirmsSwitch([cmd, set, {type:'api-request', timestamp:t, params:{model:'claude-fable-5-2'}}], '/model', target, 0)).toBeNull()
+})

@@ -36,6 +36,7 @@ import { join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { regionParts, screenFacts } from './screen-status.ts'
 import { ModelReconciler } from './model-reconciler.ts'
+import { ModelRecords } from './model-records.ts'
 import { sameModel, switchPicker, type SwitchPicker } from './switch-picker.ts'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
@@ -247,6 +248,13 @@ export function newestJsonl(dir: string): string | null {
  *  carries "Set model/effort …". Timestamps make it immune to screen redraws and
  *  scrollback (the 2026-11-11 false ✅). Returns the Set text, or null. */
 export function transcriptConfirmsSwitch(recs: unknown[], cmd: string, value: string, sinceMs: number): string | null {
+  if (cmd === '/model') {
+    const records = new ModelRecords()
+    recs.forEach((r, i) => records.record(r, i))
+    const command = records.command
+    if (!command?.proof || command.value !== value || command.at < sinceMs || records.current?.model !== command.proof.model) return null
+    return command.output ?? command.proof.model
+  }
   const text = (r: any): string => {
     const c = r?.message?.content
     if (typeof c === 'string') return c
