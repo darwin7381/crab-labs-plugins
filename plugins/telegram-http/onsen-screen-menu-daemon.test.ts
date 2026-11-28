@@ -179,7 +179,7 @@ test('2c connector: a menu asked about in Onsen that left the screen (Esc on the
   tm('send-keys', '-t', panes.c.name, 'Escape')
   expect(await until(() => chosen(panes.c).some(x => x.id === 'm2' && x.esc), 5000)).toBe(true)
   expect(await until(() => calls('c', a.id, 'cancel').length === 1, 8000)).toBe(true)
-  expect(calls('c', a.id, 'cancel')[0]!.body.reason).toContain('選單已經不在畫面上了')
+  expect(calls('c', a.id, 'cancel')[0]!.body.reason).toContain('請從目前的選單重新選擇')
   await sleep(1500)
   expect(calls('c', a.id, 'cancel')).toHaveLength(1)
   expect(apiC.calls).toEqual([])
@@ -280,3 +280,28 @@ test('a pressed Action waits once while two main candidates exist and resumes on
     expect(notices()).toHaveLength(old+1)
   } finally { rmSync(rival,{force:true}); tm('kill-pane','-t',split) }
 }, 20000)
+
+test('a resolved Action waiting on registry identity cannot apply to an identical reopened question', async () => {
+  const p = panes.c, [main] = tm('list-panes','-t',p.name,'-F','#{pane_id}').stdout.trim().split('\n')
+  const title = '同一題文字？', labels = ['A','B']
+  draw(p,'first-episode',title,labels)
+  const action = () => made('c', a => a.summary.includes(title))[0]
+  expect(await until(()=>!!action(),8000)).toBe(true)
+  const a = action()!, inputCount = () => existsSync(p.out+'.keys') ? readFileSync(p.out+'.keys').length : 0
+  const before = inputCount()
+  const [split,pid] = tm('split-window','-h','-t',main,'-P','-F','#{pane_id} #{pane_pid}','cat').stdout.trim().split(' ')
+  const rival = join(root,'sessions',pid+'.json')
+  try {
+    writeFileSync(rival,JSON.stringify({pid:Number(pid),sessionId:'extra',cwd:conn.ws,kind:'interactive',status:'idle',tmux:p.name+':'+split}))
+    const offset = onsen.connector.length
+    expect(await control(conn,onsen.press(a.id,'2'))).toBe(202)
+    expect(await until(()=>onsen.connector.slice(offset).some(n=>n.body.body?.includes('找不到主對話那一格')),4000)).toBe(true)
+    rmSync(p.menu)
+    expect(await until(()=>calls('c',a.id,'cancel').length===1,5000)).toBe(true)
+    draw(p,'second-episode',title,labels); rmSync(rival)
+    expect(await until(()=>made('c', x=>x.id!==a.id && x.summary.includes(title)).length>0,8000)).toBe(true)
+    expect(calls('c',a.id,'applied')).toHaveLength(0)
+    expect(inputCount()).toBe(before)
+    expect(onsen.connector.slice(offset).filter(n=>n.body.body?.includes('請從目前的選單重新選擇'))).toHaveLength(1)
+  } finally { rmSync(rival,{force:true}); tm('kill-pane','-t',split) }
+}, 25000)
