@@ -408,7 +408,7 @@ test('another session cannot complete an outstanding submission on the previous 
   r.io.pane = async () => modelPane(prompt('Opus 5.5'), {idle:true}, '%92')
   r.reopen(); await r.ticks(180)
   expect(r.keys).toEqual(['/model '+opus])
-  expect(r.replies).toHaveLength(1); expect(existsSync(r.fact)).toBe(false)
+  expect(r.replies).toHaveLength(2); expect(r.replies[1]).toContain('主對話已改綁'); expect(existsSync(r.fact)).toBe(false)
 })
 
 test('a footer-based fact dated after all real evidence cannot release a newer wall, even for the same model', async () => {
@@ -540,6 +540,7 @@ test('a decision tombstone survives a reset, a daemon restart, and a command tra
   expect(r.registration()).toEqual(reset)
   expect(reset).not.toHaveProperty('model_override')
   expect(r.replies.filter(m => m.includes('tmux 手動切換'))).toHaveLength(0)
+  expect(r.replies.filter(m => m.includes('延遲的舊送鍵或後來的手動選擇'))).toHaveLength(1)
   expect(r.keys).toEqual(['/model '+opus])
 })
 
@@ -751,7 +752,7 @@ test('stderr, terminal input, a failed send, a different binding or a restart re
       await r.ticks(125)
       expect(r.keys).toEqual(['/model '+opus])
       expect(r.replies).toHaveLength(1)
-      expect(r.replies[0]).toContain(cause === 'failed' ? '未確認' : '正在等')
+      expect(r.replies[0]).toContain(cause === 'failed' || cause === 'rebound' ? '未確認' : '正在等')
     }
   }
 })
@@ -762,8 +763,9 @@ test('terminal input after a confirmed return bounds an unrecorded old send, inc
   await r.request(null); r.useModel(fable,r.now+1); await r.ticks(3)
   r.now += 3600_000; r.reopen(); await r.ticks()
   const activityAt = r.now
-  r.io.pane = async () => modelPane(r.screen,{idle:true,attended:true,activityAt},'%91')
+  r.io.pane = async () => modelPane(r.screen,{idle:true,attended:true,activityAt,humanAt:activityAt},'%91')
   localSelection(r)
+  expect(await r.observed()).toBe(opus)
   await r.ticks(3)
   expect(r.registration().model_override).toBe(opus)
   expect(r.readFact().source).toBe('tmux-model')

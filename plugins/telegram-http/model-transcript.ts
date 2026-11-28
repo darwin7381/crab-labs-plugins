@@ -6,7 +6,7 @@ import { ModelRecords } from './model-records.ts'
 import { validModel } from './switch-picker.ts'
 
 export type TranscriptMark = { path: string; ino: number; size: number }
-type Submission = { path: string | null; target: string; at: number; fence?: TranscriptMark; humanAt?: number; seen?: { ino: number; pos: number } }
+type Submission = { path: string | null; target: string; at: number; fence?: TranscriptMark; humanAt?: number; superseded?: boolean; seen?: { ino: number; pos: number } }
 export function markTranscript(path: string | null): TranscriptMark | undefined {
   if (path) try { const s = statSync(path); return { path, ino: s.ino, size: s.size } } catch {}
 }
@@ -30,12 +30,24 @@ export class ModelTranscript {
   humanInput(path: string, at: number): boolean {
     let changed = false
     for (const s of this.issued) {
-      if (s.path === path && !s.seen && !s.humanAt && at > s.at) { s.humanAt = at; changed = true }
+      if (s.path !== path || s.humanAt || at <= s.at) continue
+      if (s.seen) {
+        // A status read can parse the new command before the control poll samples the client.
+        const cmd = this.records.command
+        if (path !== this.file || !cmd?.injected || s.seen.ino !== this.inode || s.seen.pos !== cmd.pos || cmd.at < at) continue
+        cmd.injected = false
+        delete s.seen
+      }
+      s.humanAt = at
+      changed = true
     }
     return changed
   }
-  claimedAt(path: string, pos: number): number | undefined {
-    return this.issued.find(s => s.path === path && s.seen?.ino === this.inode && s.seen.pos === pos)?.at
+  supersede(): void {
+    for (const s of this.issued) s.superseded = true
+  }
+  ambiguous(path: string, pos: number, decisionAt: number): boolean {
+    return this.issued.some(s => s.path === path && s.seen?.ino === this.inode && s.seen.pos === pos && (s.superseded || s.at < decisionAt))
   }
   after(mark: TranscriptMark | undefined, pos: number): boolean {
     return !mark || mark.path !== this.file || mark.ino !== this.inode || pos > mark.size
