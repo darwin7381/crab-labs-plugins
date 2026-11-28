@@ -12,7 +12,7 @@ const week = 7 * 86400_000
 type Claim = {
   claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
-  pendingSwitch?: 'control' | 'command'; scheduled?: boolean; run_id?: string; call_id?: string; handback?: true; intakeAt?: string; target?: ReceivingTarget
+  pendingSwitch?: 'control' | 'command'; scheduled?: boolean; run_id?: string; call_id?: string; handback?: true; forMain?: true; intakeAt?: string; target?: ReceivingTarget
   stop?: { turn: string; at: number }
 }
 // Away from a target the registry still supplies its status. Only its own transcript can supply a turn.
@@ -40,6 +40,7 @@ export class Claims implements ClaimStore {
   private receivers = new Map<string, string>()
   pollOffset: number | null = null
   private connector?: string
+  private unrenewed = new WeakSet<Claim>()
   private mainCallChecks = new WeakMap<Claim, { next: number; delay: number }>()
   private timers = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -104,6 +105,30 @@ export class Claims implements ClaimStore {
     this.pollOffset = offset
   }
   held(): string[] { return Object.keys(this.rows).filter(id => this.owns(id)) }
+  renewable(mainStream: boolean): string[] {
+    return this.held().filter(id => {
+      const row = this.rows[id]!
+      if (row.in_session_at || !(row.forMain || row.handback)) return true
+      if (!mainStream) { this.unrenewed.add(row); this.clock(id) }
+      return !this.unrenewed.has(row)
+    })
+  }
+  needsConfirmation(id: string): boolean {
+    const row = this.rows[id]
+    return !!row && !row.in_session_at && this.unrenewed.has(row)
+  }
+  async confirmLease(id: string, inspect: () => Promise<InboxItem | null | undefined>): Promise<boolean> {
+    const row = this.rows[id]
+    if (!row || !this.unrenewed.has(row) || row.in_session_at) return true
+    const item = await inspect()
+    if (this.rows[id] !== row || row.in_session_at || item === undefined) return false
+    if (item?.claim?.id !== row.claim_id) {
+      delete this.rows[id]
+      this.save()
+    } else this.unrenewed.delete(row)
+    this.clock(id)
+    return true
+  }
   callsInTurn(session: string, turn?: string) {
     return this.held().flatMap(item => {
       const row = this.rows[item]!
@@ -167,7 +192,7 @@ export class Claims implements ClaimStore {
     clearTimeout(this.timers.get(id))
     this.timers.delete(id)
     const row = this.rows[id]
-    if (!this.owns(id) || row.in_session_at || row.pendingSwitch || this.mainCallChecks.has(row)) return
+    if (!this.owns(id) || row.in_session_at || row.pendingSwitch || this.mainCallChecks.has(row) || this.unrenewed.has(row)) return
     const expire = () => {
       if (!this.owns(id) || this.rows[id]?.in_session_at) return
       const outcome = this.unboundOutcome(id)
@@ -196,14 +221,14 @@ export class Claims implements ClaimStore {
   start(): void { for (const id of this.held()) this.clock(id) }
   stop(): void { for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear() }
 
-  taken(row: InboxItem, ref: ItemRef): void {
+  taken(row: InboxItem, ref: ItemRef, forMain = false): void {
     const claim = row.claim!
     if (this.rows[row.id]?.claim_id === claim.id) return
     const message = row.message_id ?? row.payload?.message_id
     const run = row.kind === 'schedule' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
     // A reply's call_id belongs to its addressee as caller. Its own Item still needs delivery.
     const call = row.call_id && !row.refs.some(ref => ref.kind === 'call' && ref.value === row.call_id) ? row.call_id : null
-    this.rows[row.id] = { ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+    this.rows[row.id] = { ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), ...(forMain ? { forMain: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
       ...(message != null ? { message_id: String(message) } : {}) }
     this.save(); this.clock(row.id); this.changed()
   }

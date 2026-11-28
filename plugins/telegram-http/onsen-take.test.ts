@@ -1310,6 +1310,24 @@ test('while busy mail waits, a person binds inside PostToolUse, pre-switch work 
   for (const id of r.claims.held()) { const it = r.f.rows.get(id)!; expect(!!it.in_session_at || r.f.now() - Date.parse(it.claim!.taken_at) < 20_000).toBe(true) }
 })
 
+test('a disconnected main omits only its unbound claims and takes a new lease after expiry', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const pending = r.f.add('unbound'), bound = r.f.add('in-turn'), lane = r.f.add('lane')
+  await r.receiver.receive([itemRef(pending), itemRef(bound)], false, false, undefined, undefined, true)
+  await r.receiver.receive([itemRef(lane)])
+  r.claims.bind(bound.id, 'main', 'turn')
+  await r.sync()
+  expect(r.claims.renewable(true)).toContain(pending.id)
+  expect(r.claims.renewable(false).sort()).toEqual([bound.id, lane.id].sort())
+  const first = pending.claim!.id
+  r.f.change(pending.id, { state: 'waiting', claim: null })
+  const next = await r.receiver.receive([itemRef(pending)], false, 'main-retry', undefined, undefined, true)
+  expect(next.given.has(pending.id)).toBe(true)
+  expect(pending.claim!.id).not.toBe(first)
+  expect(r.claims.renewable(true)).toContain(pending.id)
+})
+
 test('claim invariant after every idle, busy and walled main transition', async () => {
   const r = await mainRig()
   const step = async (act: () => unknown) => {

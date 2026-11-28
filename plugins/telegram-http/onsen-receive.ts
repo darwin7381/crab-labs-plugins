@@ -18,6 +18,8 @@ export type HeldCall = { item: string; call: string; run?: string }
 export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
   blocked(): boolean
+  needsConfirmation(id: string): boolean
+  confirmLease(id: string, inspect: () => Promise<InboxItem | null | undefined>): Promise<boolean>
   callsInTurn(session: string, turn?: string): HeldCall[]
   owns(id: string, offerVersion?: number): boolean
   handbackInTurn(session: string): boolean
@@ -28,7 +30,7 @@ export type ClaimStore = {
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean
-  taken(row: InboxItem, ref: ItemRef): void
+  taken(row: InboxItem, ref: ItemRef, forMain?: boolean): void
   bind(id: string, session: string, turn: string, registrySession?: string): void
   report(id: string, outcome: Outcome, fields?: ReportFields): boolean
   finalStop(session: string, turn: string): void
@@ -55,18 +57,23 @@ export class ItemReceiver {
   }
 
   async receive(refs: ItemRef[], hook = false, binding: boolean | 'main-retry' = false, onGone?: (ids: Set<string>) => void,
-    lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined): Promise<ReceiveResult> {
+    lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined, forMain = false): Promise<ReceiveResult> {
     const result = empty()
     if (!this.mode.canReceive || this.claims.blocked()) return result
     const byId = new Map(refs.map(r => [r.onsen_item_id, r]))
     const ids = [...byId.keys()]
+    if (ids.some(id => this.requesting.has(id))) return result
+    for (const id of ids) if (this.claims.needsConfirmation(id) && !await this.claims.confirmLease(id, async () => {
+      const r = await this.mode.req('GET', '/v1/items/' + encodeURIComponent(id), undefined, 3000).catch(() => null)
+      return r?.status === 404 ? null : r?.status === 200 ? r.json?.data : undefined
+    })) byId.delete(id)
     if (ids.some(id => this.requesting.has(id))) return result
     if (binding) for (const [id, ref] of byId) {
       if (this.claims.owns(id, ref.onsen_version) && (binding === true || this.claims.waitingForMainCall(id))) result.given.add(id)
     }
     const leads = new Set(refs.filter(r => r.kind === 'message' && r.reason !== 'cut_person' && r.reason !== 'parked'
       && !this.claims.owns(r.onsen_item_id) && r.onsen_version > (this.refused.get(r.onsen_item_id)?.version ?? -1)).map(r => r.from))
-    const need = ids.filter(id => {
+    const need = [...byId.keys()].filter(id => {
       const ref = byId.get(id)!, refusal = this.refused.get(id)
       if (refusal && ref.onsen_version <= refusal.version && !(refusal.rides && leads.has(ref.from))) return false
       this.refused.delete(id)
@@ -106,7 +113,7 @@ export class ItemReceiver {
       for (const row of data.items as InboxItem[]) {
         const ref = byId.get(row.id)
         if (!ref || !row.claim) continue
-        this.claims.taken(row, ref)
+        this.claims.taken(row, ref, forMain)
         result.given.add(row.id)
       }
       const refused = need.filter(id => !result.given.has(id))

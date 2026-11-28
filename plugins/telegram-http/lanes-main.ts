@@ -547,7 +547,7 @@ export function createMain(E: MainEnv) {
     const ref: ItemRef = r.onsen_items[0], receipt = r.resume_claim
     if (!receipt) return
     if (!receiver.claims.completed(ref.onsen_item_id)) {
-      const { given, gone, claimed } = await receiver.receive([ref], true, true)
+      const { given, gone, claimed } = await receiver.receive([ref], true, true, undefined, undefined, true)
       if (!given.has(ref.onsen_item_id)) {
         if (gone.has(ref.onsen_item_id)) J().write('msg', r.id, r.state, {
           resume_claim: claimed.has(ref.onsen_item_id) ? { ...r.resume_claim, waiting: true } : null })
@@ -576,7 +576,7 @@ export function createMain(E: MainEnv) {
         closeItem(r, { reason: 'onsen_no_longer_waiting' })
         if (r.onsen_items.length > 1) receiver.revisit?.()
       }
-    }, id => resumes.cancelling(id) === 'superseded' ? { outcome: 'superseded' } : undefined)
+    }, id => resumes.cancelling(id) === 'superseded' ? { outcome: 'superseded' } : undefined, true)
     await Promise.all(rows.map(async r => {
       const own: ItemRef[] = r.onsen_items ?? []
       if (!own.length || r.state !== 'queued' || !own.every(ref => given.has(ref.onsen_item_id))) return

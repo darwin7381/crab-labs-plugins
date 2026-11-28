@@ -4617,7 +4617,7 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
     try { f = recordFacts() } catch (e) { log('warn', `onsen: status facts: ${e}`) }
     const r = screenStatus ? screenStatus.record(v, f, true) : { view: v, observation: composeRecord(null, null, v, f).observation }
     const pub = r.view
-    if (takeMode?.canReceive) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.held() })
+    if (takeMode?.canReceive) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.renewable(ROAMER || notificationHealth().main_stream) })
     lastView = pub; lastObservation = r.observation
     status.update(pub)
     if (!takeMode?.checking) obsPut.update(r.observation)                                          // WO-180: the same point, the same object (sent only if it changed or the beat is due)
