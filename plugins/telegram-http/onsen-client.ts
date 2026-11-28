@@ -496,14 +496,12 @@ export class OnsenClient {
       const cred = this.cfg.credential()
       if (!cred) return
       const receipt = entry.receipt
-      const request = 'run_id' in receipt ? this.putScheduled(receipt, cred)
-        : this.put('/v1/calls/' + encodeURIComponent(receipt.call_id) + '/state', receipt.body, cred, undefined, { 'Idempotency-Key': receipt.idem })
-      const r = await request.catch(e => ({ status: 0, json: { error: errText(e) } }))
+      const r = await this.putResult(receipt, cred).catch(e => ({ status: 0, json: { error: errText(e) }, putId: null }))
       if (this.scheduled[claim] !== entry) return
-      if (r.status === 404) {
+      if (r.status === 404 && r.putId) {
         entry.abandoned = true
         this.saveScheduled()
-        this.abandonResult(entry.receipt, r)
+        this.abandonResult(entry.receipt, r, r.putId)
         this.scheduledRetry.delete(claim)
         if (claim.startsWith('fifo:')) { delete this.scheduled[claim]; this.saveScheduled() }
         else if (entry.completion) this.itemAck?.(entry.completion, false)
@@ -1102,25 +1100,29 @@ export class OnsenClient {
     finally { if (fd != null) try { closeSync(fd) } catch {} }
   }
 
-  private abandonResult(c: ScheduledResultLine | CallStateLine, r: { status: number; json: any }): void {
-    const target = 'run_id' in c ? 'scheduler run ' + c.run_id : 'Call ' + c.call_id
-    const path = 'run_id' in c && !c.call_id ? callsForRun(c.run_id) : '/v1/calls/' + c.call_id + '/state'
+  private abandonResult(c: ResultLine, r: { status: number; json: any }, putId: string): void {
+    const target = resultTarget(c)
+    const path = '/v1/calls/' + encodeURIComponent(putId) + '/state'
     this.reject({ k: 'c', r: c }, `abandoned ${target} result HTTP ${r.status}: ${callSaid(r.json)}`,
       { kind: 'c', path, status: r.status, code: errCode(r.json) }, 'error')
     this.settleCall(c.idem, { fate: 'refused', status: r.status, said: callSaid(r.json) })
   }
-  private async putScheduled(c: ScheduledResultLine, cred: string) {
+  private async putResult(c: ResultLine, cred: string) {
     let id = c.call_id
-    if (!id) {
+    if ('run_id' in c && !id) {
       const found = await this.get(callsForRun(c.run_id), cred, 'hook')
-      if (found.status !== 200) return found
-      id = firstRunCall(found.json)?.id
-      if (!id) return { status: 404, json: { error: { message: 'no Call for scheduler run ' + c.run_id } } }
+      if (found.status !== 200) return { ...found, putId: null }
+      const candidate = firstRunCall(found.json)?.id
+      if (!['string', 'number'].includes(typeof candidate) || !/^\d+$/.test(String(candidate)))
+        return { status: 0, json: { error: 'no Call ID in scheduler lookup' }, putId: null }
+      id = String(candidate)
     }
-    // Receipts queued by earlier versions can still carry a structured steps array.
-    const result = c.body.result as ScheduledResultLine['body']['result'] & { steps?: Step[] }
-    const body = result.steps ? { result: scheduledResult(result.outcome, result.body?.text ?? '', result.steps) } : c.body
-    return this.put(`/v1/calls/${encodeURIComponent(id)}/state`, body, cred, undefined, { 'Idempotency-Key': c.idem })
+    if (!id) return { status: 0, json: { error: 'missing Call ID' }, putId: null }
+    // Older scheduler receipts carried a structured steps array.
+    const result = c.body.result as (ScheduledResultLine['body']['result'] & { steps?: Step[] }) | undefined
+    const body = 'run_id' in c && result?.steps ? { result: scheduledResult(result.outcome, result.body?.text ?? '', result.steps) } : c.body
+    const r = await this.put('/v1/calls/' + encodeURIComponent(id) + '/state', body, cred, undefined, { 'Idempotency-Key': c.idem })
+    return { ...r, putId: id }
   }
   private async pass(): Promise<void> {
     const fifo = this.unsent()

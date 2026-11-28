@@ -2081,13 +2081,37 @@ test('a schedule waits through 4xx and restart for its own result while another 
   expect(client.pendingBytes()).toBe(0)
 })
 
+test('an empty, malformed or refused run lookup keeps the result until the Call exists', async () => {
+  const r = rig()
+  const lookup = [Response.json({ items: [] }), new Response('{'), Response.json({ items: [{ id: {} }] }),
+    Response.json({}, { status: 404 }), Response.json({ items: [{ id: '123' }] })]
+  const puts: string[] = []
+  r.client.cfg.fetch = (async (url, init) => {
+    if (String(url).includes('?ref_kind=run')) return lookup.shift()!
+    if (String(url).endsWith('/123/state')) { puts.push(new Headers(init?.headers).get('Idempotency-Key')!); return Response.json({}) }
+    return fetch(url, init)
+  }) as typeof fetch
+  r.client.recordCall({ call_id: null, run_id: 'run', event: 'receipt', idem: 'lookup-retry', body: { result: { outcome: 'ok' } } })
+  for (let i = 0; i < 4; i++) {
+    const next = new OnsenClient(r.client.cfg)
+    await next.syncNow(true)
+    expect(next.pendingBytes()).toBeGreaterThan(0)
+    expect(puts).toHaveLength(0)
+    expect(existsSync(next.rejected)).toBe(false)
+  }
+  const recovered = new OnsenClient(r.client.cfg)
+  await recovered.syncNow(true)
+  expect(puts).toEqual(['lookup-retry'])
+  expect(recovered.pendingBytes()).toBe(0)
+})
+
 test('J1: a missing scheduler result is abandoned once, across restart and a later Item completion', async () => {
   const r = rig()
   await r.mode.probe()
   const row = r.f.add('absent-run', 'schedule')
   await r.receiver.receive([itemRef(row)])
   r.claims.bind(row.id, 'main', 'turn')
-  const receipt = { call_id: null, run_id: '900001', event: 'run', idem: 'missing-run', body: { result: { outcome: 'failed' } } }
+  const receipt = { call_id: '999', run_id: '900001', event: 'run', idem: 'missing-run', body: { result: { outcome: 'failed' } } }
   r.client.recordCall({ ...receipt, claim: { item_id: row.id, claim_id: row.claim!.id } })
   await r.sync()
   r.claims.report(row.id, 'completed')
@@ -2099,7 +2123,7 @@ test('J1: a missing scheduler result is abandoned once, across restart and a lat
   expect(r.outcomes(row.id)).toEqual(['in_session'])
   expect(client.pendingBytes()).toBe(0)
   expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned scheduler run 900001'))).toHaveLength(1)
-  expect(r.f.calls.filter(c => c.query.get('ref_value') === '900001')).toHaveLength(1)
+  expect(r.f.calls.filter(c => c.path === '/v1/calls/999/state')).toHaveLength(1)
 })
 
 test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports and restart retain the %s result error until its terminal 404', async target => {
