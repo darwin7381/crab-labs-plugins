@@ -16,11 +16,15 @@ function scriptedPane(root: string): void {
   for (const [file, label] of [['old', 'Fable 5.2'], ['new', 'Opus 5.5']]) {
     write(file, [rule, '❯', rule, `  ${label} · 7d 68%`].join('\n'))
   }
+  write('draft', [rule, '❯ new-typing', rule, '  Fable 5.2 · 7d 68%'].join('\n'))
+  write('activity', '')
   const options = ['Stop and wait for limit to reset', 'Wait here, then continue automatically at Dec 4 at 5pm', 'Switch to usage credits']
   for (const cursor of [1, 2]) {
     write('limit' + cursor, ["  You've hit your Fable limit · resets Dec 4 at 5pm", '  What do you want to do?',
       ...options.map((label, i) => `  ${i + 1 === cursor ? '❯' : ' '} ${i + 1}. ${label}`), '  Enter to confirm · Esc to cancel'].join('\n'))
   }
+  write('limit-unknown', readFileSync(join(root, 'limit1'), 'utf8').replace(options[0], 'Look at plan details'))
+  write('limit-stuck', readFileSync(join(root, 'limit1'), 'utf8'))
   write('confirm', ['  This conversation is cached for the current model. Switching to Opus 5.5',
     '  means the full history gets re-read.', '  ❯ 1. Yes, switch to Opus 5.5', '    2. No, go back', '  Enter to confirm · Esc to cancel'].join('\n'))
   write('phase', 'limit2'); write('keys', '')
@@ -28,6 +32,7 @@ function scriptedPane(root: string): void {
   write('bin/tmux', `#!/bin/sh
 phase=$(cat "$TEST_PANE/phase")
 case " $* " in
+  *" list-clients "*) cat "$TEST_PANE/activity";;
   *" list-panes "*) printf 'test-main\\t%%91\\t%s\\n' "$TEST_PID";;
   *" display-message "*" capture-pane "*) case " $* " in *" -t %91 "*) :;; *) cat "$TEST_PANE/new"; exit 0;; esac
     printf '2.1.332\\t0\\t/test\\t24\\t%%91\\t%s\\ttest-main\\n' "$TEST_PID"; cat "$TEST_PANE/$phase"; printf '\\n';;
@@ -35,7 +40,7 @@ case " $* " in
   *" send-keys "*) [ "$3" = "%91" ] || exit 23; shift 3; echo "$*" >> "$TEST_PANE/keys"
     case "$phase:$*" in
       'limit2:Up') echo limit1 > "$TEST_PANE/phase";;
-      'limit1:Enter') echo old > "$TEST_PANE/phase";;
+      'limit1:Enter') if [ -f "$TEST_PANE/hold-draft" ]; then echo draft; else echo old; fi > "$TEST_PANE/phase";;
       'old:/model claude-opus-5-5 Enter') echo confirm > "$TEST_PANE/phase";;
       'confirm:Enter') echo new > "$TEST_PANE/phase";;
     esac;;
@@ -47,12 +52,13 @@ for (const lanes of ['0', '1']) {
   test(`GENESIS_LANES=${lanes}: the owner stops the limit on sight; Telegram /model saves the override, confirms the pane and notifies the owner`, async () => {
     const root = mkdtempSync(join(tmpdir(), 'tg-model-'))
     scriptedPane(root)
+    writeFileSync(join(root, 'phase'), 'new')
     const dir = join(root, 'projects'), reg = join(root, 'sessions')
     mkdirSync(dir); mkdirSync(reg)
     const ws = join(root, 'ws'), manifest = join(ws, '.cc-agent.json')
     mkdirSync(ws)
     const transcript = join(dir, sid + '.jsonl')
-    writeFileSync(transcript, JSON.stringify({type:'assistant', sessionId:sid, timestamp:new Date(Date.now()-1000).toISOString(), message:{model:fable}})+'\n')
+    writeFileSync(transcript, JSON.stringify({type:'assistant', sessionId:sid, timestamp:new Date(Date.now()-1000).toISOString(), message:{model:opus}})+'\n')
     writeFileSync(join(reg, process.pid + '.json'), JSON.stringify({pid:process.pid, sessionId:sid, cwd:ws, kind:'interactive', status:'idle',
       procStart:'fixture', tmux:'test-main:@1.%91'}))
     writeFileSync(manifest, JSON.stringify({ tmux_session: 'test-main', model: fable, other: 81 }))
@@ -62,14 +68,25 @@ for (const lanes of ['0', '1']) {
     onsen.st.bridge.adam = { on: true, delayMs: 10, next: 3000 }
     const d = await startTgDaemon(bot, root, 1828, { PATH: join(root, 'bin') + ':' + process.env.PATH, TEST_PANE: root,
       GENESIS_LANES: lanes, ONSEN_SESSIONS_DIR: reg, CHANNEL_BOT_PROJECTS_DIR: dir, TEST_PID: String(process.pid), ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: '/no-claude', ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`,
-      ONSEN_CREDENTIAL_FILE: join(root, 'standin-id'), ONSEN_OWNER: 'joey', CHANNEL_BOT_TMUX_SESSION: 'test-main' })
+      ONSEN_CREDENTIAL_FILE: join(root, 'standin-id'), ONSEN_OWNER: 'joey', CHANNEL_BOT_TMUX_SESSION: 'test-main',
+      ONSEN_ACTIONS: lanes === '1' ? '*' : '0', STARTUP_PICKER_POLL_MS: '400' })
     try {
       const keys = () => readFileSync(join(root, 'keys'), 'utf8').trim().split('\n')
+      const notices = () => onsen.connector.filter(x => x.kind === 'message' && x.body.sender === 'system:model-switch')
+      expect(await until(() => notices().length === 1, 8000)).toBe(true)
+      await Bun.sleep(3200)
+      expect(readFileSync(join(root, 'keys'), 'utf8')).toBe('')
+      expect(notices().map(n => n.body.body)).toEqual([expect.stringContaining(`adam 主對話目前是 ${opus}，登記 ${fable}`)])
+      expect(JSON.parse(readFileSync(manifest, 'utf8'))).not.toHaveProperty('model_override')
+      appendFileSync(transcript, JSON.stringify({type:'assistant', sessionId:sid, timestamp:new Date().toISOString(), message:{model:fable}})+'\n')
+      writeFileSync(join(root, 'phase'), 'limit2')
       expect(await until(() => readFileSync(join(root, 'phase'), 'utf8').trim() === 'old', 4500)).toBe(true)
       expect(keys()).toEqual(['Up', 'Enter'])
       const factPath = join(d.home, '.claude/usage-wall/test-main.model.json')
       expect(existsSync(factPath)).toBe(false)
+      await Bun.sleep(1200) // let the limit driver observe that the first menu closed
       writeFileSync(join(root, 'keys'), ''); writeFileSync(join(root, 'phase'), 'limit2')
+      writeFileSync(join(root, 'hold-draft'), '1')
       const requestedAt = Date.now()
       const res = await fetch(`http://127.0.0.1:${d.port}/onsen/person`, { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ kind: 'person_message', seq: 2, dedupe: 'm:2', payload: { message_id: '6002', conversation_id: onsen.conv('1828'),
@@ -77,11 +94,18 @@ for (const lanes of ['0', '1']) {
           client: { name: 'telegram', chat: '1828', msg_id: '2', user: 'joey', user_id: '1828' } } }) })
       expect(res.status).toBe(200)
       expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({ model: fable, model_override: opus, other: 81 })
-      const notices = () => onsen.connector.filter(x => x.kind === 'message' && x.body.sender === 'system:model-switch')
       const results = () => notices().filter(x => x.body.body.startsWith('✅'))
+      expect(await until(() => readFileSync(join(root, 'phase'), 'utf8').trim() === 'draft', 8000)).toBe(true)
+      await Bun.sleep(2100)
+      expect(keys()).toEqual(['Up', 'Enter'])
+      writeFileSync(join(root, 'activity'), String(Math.floor(Date.now()/1000)-115))
+      writeFileSync(join(root, 'phase'), 'old')
+      await Bun.sleep(2200)
+      expect(keys()).toEqual(['Up', 'Enter'])
+      writeFileSync(join(root, 'activity'), String(Math.floor(Date.now()/1000)-121))
       expect(await until(() => readFileSync(join(root, 'phase'), 'utf8').trim() === 'new', 12000)).toBe(true)
       await Bun.sleep(1200)
-      expect(notices().filter(x => x.body.body.includes('正在等')).length).toBeLessThanOrEqual(1)
+      expect(notices().filter(x => x.body.body.includes('正在等')).length).toBe(1)
       expect(results()).toHaveLength(0); expect(existsSync(factPath)).toBe(false)
       const applied = new Date().toISOString()
       appendFileSync(transcript, [
@@ -100,6 +124,14 @@ for (const lanes of ['0', '1']) {
       expect(keys()).toEqual(['Up', 'Enter', '/model ' + opus + ' Enter', 'Enter'])
       expect(JSON.parse(readFileSync(factPath, 'utf8'))).toEqual(fact)
       expect(bot.calls).toEqual([]); expect(onsen.actions.size).toBe(0)
+      // Connectors surface unhandled limits as Actions in both delivery modes.
+      for (const [i, phase] of ['limit-unknown', 'limit-stuck'].entries()) {
+        writeFileSync(join(root, 'keys'), ''); writeFileSync(join(root, 'phase'), phase)
+        expect(await until(() => onsen.actions.size === i + 1, 9000)).toBe(true)
+        await Bun.sleep(1300)
+        expect(readFileSync(join(root, 'keys'), 'utf8').trim()).toBe(i === 0 ? '' : 'Enter')
+        expect(onsen.actions.size).toBe(i + 1)
+      }
     } finally { await d.stop(); bot.stop(); onsen.stop() }
-  }, 25000)
+  }, 55000)
 }
