@@ -1,4 +1,4 @@
-import { closeSync, fchmodSync, fsyncSync, openSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fchmodSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
@@ -10,7 +10,10 @@ import { randomUUID } from 'node:crypto'
  * settings.json is 0600 because it carries env secrets, and the temp file is
  * created with that mode from the start.
  */
-export function writeJsonAtomic(path: string, value: unknown): void {
+export function writeJsonAtomic(path: string, value: unknown): void
+/** With a previous version, let a read-modify-write caller retry if another writer changed the file during staging. */
+export function writeJsonAtomic(path: string, value: unknown, previous: string): boolean
+export function writeJsonAtomic(path: string, value: unknown, previous?: string): boolean | void {
   let target = path
   try { target = realpathSync(path) } catch {}
   let mode = 0o600
@@ -24,7 +27,12 @@ export function writeJsonAtomic(path: string, value: unknown): void {
     fsyncSync(fd)
     closeSync(fd)
     fd = null
+    if (previous !== undefined && readFileSync(path, 'utf8') !== previous) {
+      unlinkSync(tmp)
+      return false
+    }
     renameSync(tmp, target)
+    if (previous !== undefined) return true
   } catch (err) {
     if (fd !== null) { try { closeSync(fd) } catch {} }
     try { unlinkSync(tmp) } catch {}

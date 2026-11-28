@@ -44,7 +44,7 @@ esac`)
 }
 
 for (const lanes of ['0', '1']) {
-  test(`GENESIS_LANES=${lanes}: the owner stops the limit on sight; Telegram /model updates the registration, pane and owner DM`, async () => {
+  test(`GENESIS_LANES=${lanes}: the owner stops the limit on sight; Telegram /model saves the override, confirms the pane and notifies the owner`, async () => {
     const root = mkdtempSync(join(tmpdir(), 'tg-model-'))
     scriptedPane(root)
     const dir = join(root, 'projects'), reg = join(root, 'sessions')
@@ -76,7 +76,7 @@ for (const lanes of ['0', '1']) {
           from: 'joey', via: 'telegram', text: '/model ' + opus, kind: 'command', sent_at: new Date().toISOString(), attachments: [],
           client: { name: 'telegram', chat: '1828', msg_id: '2', user: 'joey', user_id: '1828' } } }) })
       expect(res.status).toBe(200)
-      expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({ model: opus, other: 81 })
+      expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({ model: fable, model_override: opus, other: 81 })
       const results = () => onsen.connector.filter(x => x.kind === 'message' && x.body.sender === 'system:model-switch')
       expect(await until(() => readFileSync(join(root, 'phase'), 'utf8').trim() === 'new', 12000)).toBe(true)
       await Bun.sleep(1200)

@@ -244,3 +244,15 @@ test('globalEffortFor: modelSettings entry for the model, else top-level effortL
   expect(globalEffortFor(s, 'opus')).toEqual({ level: 'xhigh', key: 'effortLevel' })  // alias: no entry to match
   expect(globalEffortFor({ model: 'opus' }, 'opus')).toBeNull()
 })
+
+test('conditional atomic replacement leaves a newer human edit intact', () => {
+  const d = mkdtempSync(join(tmpdir(), 'manifest-edit-')), p = join(d, '.cc-agent.json')
+  const before = '{"model":"claude-fable-5-2"}', edited = '{"model":"claude-sonnet-5-5","owner":"Joey"}'
+  writeFileSync(p, before)
+  writeFileSync(p, edited)
+  const override = {model_override:'claude-opus-5-5'}
+  expect(writeJsonAtomic(p, {...JSON.parse(before), ...override}, before)).toBe(false)
+  expect(readFileSync(p,'utf8')).toBe(edited)
+  expect(writeJsonAtomic(p, {...JSON.parse(edited), ...override}, edited)).toBe(true)
+  expect(JSON.parse(readFileSync(p,'utf8'))).toEqual({...JSON.parse(edited), ...override})
+})

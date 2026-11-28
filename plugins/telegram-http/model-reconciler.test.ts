@@ -41,7 +41,8 @@ function rig(tmux = 'test-pane') {
     pane: async () => modelPane(r.screen, { idle: !r.busy, turn: r.busy ? 'turn-17' : undefined }),
     type: async (target, current) => {
       expect(current()).toBe(true)
-      expect(JSON.parse(readFileSync(manifest, 'utf8')).model).toBe(target)
+      const m = JSON.parse(readFileSync(manifest, 'utf8'))
+      expect(m.model_override ?? m.model ?? 'default').toBe(target)
       typed = target; r.keys.push('/model ' + target)
       if (r.opens) r.screen = confirm(r.opens)
       return true
@@ -63,7 +64,7 @@ function rig(tmux = 'test-pane') {
   let c = new ModelReconciler(d)
   return Object.assign(r, {
     io: d, readFact: () => JSON.parse(readFileSync(fact, 'utf8')),
-    request: (target = opus) => c.request(target, notify),
+    request: (target: string | null = opus) => c.request(target, notify),
     ticks: async (n = 1) => { for (let i = 0; i < n; i++) { r.now += 1000; await c.tick() } },
     reopen: () => { c = new ModelReconciler(d) },
     record, useModel, transcript, observed: () => c.observed(),
@@ -74,20 +75,22 @@ function rig(tmux = 'test-pane') {
 test('limit → draft prompt → /model → 2.1.332 confirmation → verified status and one result', async () => {
   const r = rig(); r.screen = limit
   await r.request()
-  expect(r.registration()).toEqual({ tmux_session: 'test-pane', model: opus, other: { keep: 9 } })
+  expect(r.registration()).toEqual({ tmux_session: 'test-pane', model: fable, model_override: opus, other: { keep: 9 } })
   expect(statSync(r.manifest).mode & 0o777).toBe(0o640)
   await r.ticks(8)
   expect(r.keys).toEqual(['Stop and wait for limit to reset', '/model ' + opus, 'Enter'])
   expect(r.replies).toHaveLength(1)
   expect(r.replies[0]).toContain('✅ test 現在是 ' + opus)
-  expect(r.replies[0]).toContain('登記從 ' + fable + ' 改成 ' + opus)
+  expect(r.replies[0]).toContain('暫時改用 ' + opus + '，登記還是 ' + fable)
+  expect(r.replies[0]).toContain('重開也照 ' + opus)
+  expect(r.replies[0]).toContain('/model ' + fable + ' 或「回到登記」')
   expect(r.readFact()).toEqual({ model: opus, source: 'tg-model', at: expect.any(String) })
 })
 
-test('register immediately, await the named turn beyond ten minutes, then deliver one result', async () => {
+test('save the override immediately, await the named turn beyond ten minutes, then deliver one result', async () => {
   const r = rig(); r.busy = true
   await r.request()
-  expect(r.registration().model).toBe(opus)
+  expect(r.registration()).toMatchObject({ model: fable, model_override: opus })
   expect(r.replies[0]).toContain('這個回合結束就換（turn-17）')
   r.now += 35 * 60_000
   await r.ticks(4)
@@ -103,6 +106,7 @@ test('two unsuccessful submissions request the existing restart once; the next d
   await r.request(); await r.ticks(35)
   expect(r.keys).toEqual(['/model ' + opus, '/model ' + opus])
   expect(r.restarts).toBe(1); expect(r.replies).toEqual([])
+  expect(r.registration()).toMatchObject({model: fable, model_override: opus})
   r.reopen(); await r.ticks(5); expect(r.restarts).toBe(1)
   r.screen = prompt('Opus 5.5'); await r.ticks(5); expect(r.replies).toEqual([])
   r.useModel(opus); r.reopen(); await r.ticks(2)
@@ -117,13 +121,14 @@ test('a manual command without Set output waits for a real turn in its main tran
   r.record({ type: 'assistant', isSidechain: true, message: { model: opus } })
   await r.ticks(6)
   expect(r.keys).toEqual([]); expect(r.registration().model).toBe(fable)
+  expect(r.registration()).not.toHaveProperty('model_override')
   expect(existsSync(r.fact)).toBe(false)
   r.useModel(opus)
   const confirmed = new Date(r.now).toISOString()
   await r.ticks()
   expect(r.readFact()).toEqual({ model: opus, source: 'tmux-model', at: confirmed })
   await r.ticks(4)
-  expect(r.registration().model).toBe(opus); expect(r.keys).toEqual([])
+  expect(r.registration()).toMatchObject({ model: fable, model_override: opus }); expect(r.keys).toEqual([])
   expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('tmux 手動切換')
 })
 
@@ -135,7 +140,7 @@ test('an uncommanded change is reconciled to the manifest; chat text or draft ca
   expect(r.keys).toEqual([]); expect(await r.observed()).toBe(fable)
   r.useModel(opus); await r.ticks(8)
   expect(r.registration().model).toBe(fable); expect(r.keys).toEqual(['/model ' + fable, 'Enter'])
-  expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('偏離登記')
+  expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('偏離到 ' + opus + '，已換回 ' + fable)
   expect(r.readFact().source).toBe('revert-to-registration')
   expect(modelPane(prompt('', '  Fable 5.2')).model).toBeNull()
 })
@@ -160,7 +165,7 @@ test('the default selection is resolved by its main transcript even when the foo
   await r.request('default'); await r.ticks(3)
   expect(r.keys).toEqual(['/model default', 'Enter'])
   r.screen = prompt('Opus 5.5'); await r.ticks(3)
-  expect(r.registration().model).toBe('default')
+  expect(r.registration()).toMatchObject({ model: fable, model_override: 'default' })
   expect(r.readFact()).toEqual({ model: opus, source: 'tg-model', at: expect.any(String) })
   r.reopen(); await r.ticks(5)
   expect(r.keys).toEqual(['/model default', 'Enter'])
@@ -177,6 +182,7 @@ test('the last Telegram decision wins while a previous submission is being trans
   r.record({ type: 'api-request', params: { model: opus } })
   await r.ticks(2)
   expect(r.registration().model).toBe(fable)
+  expect(r.registration()).not.toHaveProperty('model_override')
 })
 
 test('a missing footer after restart reports the blocker once and never cycles the supervisor', async () => {
@@ -243,6 +249,9 @@ test('reverting to an already published model writes a fresh fact after the next
   r.useModel(fable); await r.ticks()
   expect(existsSync(r.fact)).toBe(false)
   await r.ticks(5)
+  expect(r.registration()).toMatchObject({model: fable, model_override: opus})
+  expect(r.replies.at(-1)).toContain('偏離到 ' + fable + '，已換回 ' + opus)
+  expect(r.replies.at(-1)).toContain('登記還是 ' + fable)
   expect(r.readFact()).toEqual({ model: opus, source: 'revert-to-registration', at: expect.any(String) })
   expect(r.readFact().at > wallAt).toBe(true)
 })
@@ -254,13 +263,13 @@ test('Telegram and tmux can change CLI selections for the same API model without
   r.opens = 'Opus 5.5 (default)'
   await r.request('default'); await r.ticks(3)
   r.screen = prompt('Opus 5.5'); await r.ticks(2)
-  expect(r.registration().model).toBe('default')
+  expect(r.registration()).toMatchObject({ model: fable, model_override: 'default' })
   expect(r.readFact()).toEqual(fact)
   r.reopen()
   r.record({ type: 'user', message: { content: '<command-name>/model</command-name>\n<command-args>' + opus + '</command-args>' } })
   r.record({ type: 'api-request', querySource: 'repl_main_thread', params: { model: opus } })
   await r.ticks(3)
-  expect(r.registration().model).toBe(opus)
+  expect(r.registration()).toMatchObject({ model: fable, model_override: opus })
   expect(r.readFact()).toEqual(fact)
   expect(statSync(r.fact).ino).toBe(inode)
 })
@@ -283,7 +292,7 @@ test('restarting between fact publication and owner notification keeps the same 
 test('the API model preserves a pinned snapshot and strips the CLI context-window suffix', async () => {
   const r = rig()
   await r.request(opus + '-20261101[1m]'); await r.ticks(5)
-  expect(r.registration().model).toBe(opus + '-20261101[1m]')
+  expect(r.registration()).toMatchObject({ model: fable, model_override: opus + '-20261101[1m]' })
   expect(r.readFact().model).toBe(opus + '-20261101')
 })
 
@@ -347,13 +356,13 @@ test('only a complete quota footer below a prompt can accelerate polling', () =>
   ]) expect(modelPane(screen).model).toBeNull()
 })
 
-test('a manual command and its output confirm with no pane or later turn, including a manual return to the registration', async () => {
+test('a manual command and its output confirm with no pane or later turn, including a manual return to the active override', async () => {
   const r = rig()
   r.io.pane = async () => null
   localSelection(r, '', 'Opus 5.5')
   let at = new Date(r.now).toISOString()
   await r.ticks(3)
-  expect(r.registration().model).toBe(opus)
+  expect(r.registration()).toMatchObject({ model: fable, model_override: opus })
   expect(r.readFact()).toEqual({ model: opus, source: 'tmux-model', at })
   r.useModel(fable); await r.ticks()
   expect(existsSync(r.fact)).toBe(false)
@@ -416,4 +425,76 @@ test('a footer-based fact dated after all real evidence cannot release a newer w
   expect(existsSync(r.fact)).toBe(false)
   expect(await r.observed()).toBe(fable)
   expect(r.replies).toHaveLength(0)
+})
+
+test('selecting the registered tier removes the override before the busy turn ends', async () => {
+  const r = rig()
+  await r.request(); await r.ticks(5)
+  const before = r.readFact()
+  r.busy = true; r.opens = 'Fable 5.2'
+  await r.request(fable)
+  expect(r.registration()).toEqual({tmux_session:'test-pane', model:fable, other:{keep:9}})
+  expect(r.readFact()).toEqual(before)
+  r.busy = false; await r.ticks(6)
+  expect(r.readFact()).toEqual({model:fable, source:'tg-model', at:expect.any(String)})
+  expect(r.replies.at(-1)).toContain('已回到登記 ' + fable)
+  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(2)
+  r.reopen(); await r.ticks(3)
+  expect(r.keys).toEqual(['/model '+opus, 'Enter', '/model '+fable, 'Enter'])
+})
+
+test('a manual return clears only the override, after the main transcript confirms', async () => {
+  const r = rig()
+  await r.request(); await r.ticks(5)
+  r.record({type:'user', message:{content:'<command-name>/model</command-name><command-args>'+fable+'</command-args>'}})
+  await r.ticks(3)
+  expect(r.registration().model_override).toBe(opus)
+  r.useModel(fable)
+  await r.ticks(4)
+  expect(r.registration()).toEqual({tmux_session:'test-pane', model:fable, other:{keep:9}})
+  expect(r.readFact().source).toBe('tmux-model')
+  expect(r.replies.at(-1)).toContain('tmux 手動切換。已回到登記 '+fable)
+  expect(r.keys).toEqual(['/model '+opus, 'Enter'])
+})
+
+test('returning uses the human-edited tier, including edits made while the override was pending', async () => {
+  const r = rig(), sonnet = 'claude-sonnet-5-5'
+  r.busy = true; await r.request()
+  writeFileSync(r.manifest, JSON.stringify({...r.registration(), model:sonnet, ownerNote:42}))
+  r.busy = false; await r.ticks(6)
+  expect(r.registration()).toMatchObject({model:sonnet, model_override:opus, ownerNote:42})
+  expect(r.replies.at(-1)).toContain('登記還是 '+sonnet)
+  r.opens = 'Sonnet 5.5'; await r.request(null); await r.ticks(5)
+  expect(r.registration()).toEqual({tmux_session:'test-pane', model:sonnet, other:{keep:9}, ownerNote:42})
+  expect(r.readFact().model).toBe(sonnet)
+  expect(r.keys).toEqual(['/model '+opus, 'Enter', '/model '+sonnet, 'Enter'])
+})
+
+test('a manifest without an assigned tier can use an override and return to the CLI default', async () => {
+  const r = rig()
+  writeFileSync(r.manifest, JSON.stringify({tmux_session:'test-pane', other:19}))
+  await r.ticks(4); expect(r.keys).toEqual([])
+  await r.request(); await r.ticks(5)
+  expect(r.registration()).toEqual({tmux_session:'test-pane', other:19, model_override:opus})
+  r.opens = 'Fable 5.2 (default)'
+  await r.request(null); await r.ticks(6)
+  expect(r.registration()).toEqual({tmux_session:'test-pane', other:19})
+  expect(r.readFact().model).toBe(fable)
+})
+
+test('an explicit reset removes a redundant override without refreshing the wall fact', async () => {
+  const r = rig()
+  writeFileSync(r.manifest, JSON.stringify({...r.registration(), model_override:fable}))
+  await r.request(fable); await r.ticks(2)
+  expect(r.registration()).not.toHaveProperty('model_override')
+  expect(r.keys).toEqual([]); expect(existsSync(r.fact)).toBe(false)
+})
+
+test('an invalid human-entered tier is reported before clearing a working override', async () => {
+  const r = rig()
+  const original = JSON.stringify({...r.registration(), model:'invalid tier', model_override:opus})
+  writeFileSync(r.manifest, original)
+  await expect(r.request(null)).rejects.toThrow('登記 model')
+  expect(readFileSync(r.manifest, 'utf8')).toBe(original)
+  expect(r.keys).toEqual([])
 })

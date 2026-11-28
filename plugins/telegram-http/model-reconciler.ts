@@ -1,5 +1,4 @@
-// The manifest is the supervisor's input. The checkpoint tracks pending work
-// and the concrete model last confirmed for a registered CLI alias.
+// The manifest's model is the owner's tier. A temporary override takes precedence at runtime and on restart.
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -25,6 +24,17 @@ export function modelPane(text: string, state?: { idle: boolean; turn?: string; 
   return { text, paneId, model: footer ? labelModel(footer) : null, picker, menu, menuTitle,
     idle: !menu && prompt && !working && (state?.idle ?? true),
     turn: !menu && (working || state?.turn) ? state?.turn || '目前回合' : null }
+}
+
+type ModelSettings = { readonly model?: string | null; model_override?: string | null }
+const effectiveModel = (m: ModelSettings): string => (m.model_override ?? m.model) || 'default'
+
+function selectionNote(m: ModelSettings): string {
+  if (m.model_override != null) {
+    const back = m.model ? `要回到 ${m.model}，送 /model ${m.model} 或「回到登記」。` : '要恢復 CLI 預設，送「回到登記」。'
+    return `暫時改用 ${m.model_override}，登記還是 ${m.model ?? '未設定'}。重開也照 ${m.model_override}。${back}`
+  }
+  return m.model ? `已回到登記 ${m.model}，重開也照 ${m.model}。` : '已清除暫時改用，重開也用 CLI 預設。'
 }
 
 type Pane = ReturnType<typeof modelPane>
@@ -86,15 +96,38 @@ export class ModelReconciler {
     } catch {}
   }
   private now(): number { return this.d.now?.() ?? Date.now() }
-  private registration() {
-    const obj = JSON.parse(readFileSync(this.manifest, 'utf8'))
+  private registration(text = readFileSync(this.manifest, 'utf8')): ModelSettings {
+    const obj = JSON.parse(text)
     if (!obj || typeof obj !== 'object' || Array.isArray(obj) || (obj.tmux_session && obj.tmux_session !== this.d.tmux)) {
       throw new Error('.cc-agent.json 與這個 tmux 不符')
     }
     return obj
   }
   async observed(): Promise<string | null> { return this.transcript.read(this.d.transcript())?.current?.model ?? null }
-  pin(): string | null { return this.registration().model || null }
+  settings(): Readonly<ModelSettings> {
+    const { model, model_override } = this.registration()
+    return { model, model_override }
+  }
+  private effective(): string { return effectiveModel(this.registration()) }
+
+  /** Update only model_override. Read the tier again if the owner edits the manifest during the atomic write. */
+  private select(value: string | null, commandAt?: number) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const text = readFileSync(this.manifest, 'utf8'), settings = this.registration(text)
+      if (commandAt !== undefined && commandAt <= statSync(this.manifest).mtimeMs) return null
+      const previous = effectiveModel(settings)
+      if (value === null || value === settings.model) {
+        if (!validModel(settings.model || 'default')) throw new Error('.cc-agent.json 的登記 model 不是有效模型代號')
+        if (!Object.hasOwn(settings, 'model_override')) return { settings, previous }
+        delete settings.model_override
+      } else {
+        if (settings.model_override === value) return { settings, previous }
+        settings.model_override = value
+      }
+      if (writeJsonAtomic(this.manifest, settings, text)) return { settings, previous }
+    }
+    throw new Error('.cc-agent.json 正在變更，請再送一次 /model')
+  }
   get pending(): string | null { return this.job?.target ?? null }
   private save(): void {
     if (this.job || this.alias) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, job: this.job, alias: this.alias })
@@ -107,13 +140,13 @@ export class ModelReconciler {
     this.save()
     return this.job
   }
-  /** Register synchronously, before the first look at a busy or unavailable pane. */
-  async request(target: string, notify: Notify): Promise<void> {
-    if (!validModel(target)) throw new Error('請給一個模型代號')
-    const obj = this.registration(), previous = obj.model ?? null
-    if (previous !== target) writeJsonAtomic(this.manifest, { ...obj, model: target })
+  /** A null selection returns to the tier the owner has set at the time of the request. */
+  async request(value: string | null, notify: Notify): Promise<void> {
+    if (value !== null && !validModel(value)) throw new Error('請給一個模型代號')
+    const { settings, previous } = this.select(value)!
+    const target = effectiveModel(settings)
     if (this.job?.target === target && previous === target && !(this.job.restart && this.job.warned)) {
-      await notify(`⏳ 已登記 ${target}，正在等主對話 transcript 確認。`)
+      await notify(`⏳ 目標是 ${target}，登記為 ${settings.model ?? '未設定'}，正在等主對話 transcript 確認。`)
       return
     }
     const j = this.begin(target, previous, 'telegram')
@@ -123,17 +156,19 @@ export class ModelReconciler {
     this.save()
     const p = await this.d.pane()
     if (this.job !== j) return
+    const pendingSelection = settings.model_override != null ? `已設定暫時改用 ${target}，登記還是 ${settings.model ?? '未設定'}` :
+      `已選擇回到登記 ${settings.model ?? '（CLI 預設）'}`
     if (p?.turn) {
       j.waitAck = true; this.save()
-      await notify(`🕐 登記從 ${previous ?? '未設定'} 改成 ${target}；這個回合結束就換（${p.turn}）。`)
+      await notify(`🕐 ${pendingSelection}。這個回合結束就換（${p.turn}）。`)
     } else if (!p) {
-      await notify(`🕐 登記從 ${previous ?? '未設定'} 改成 ${target}，正在等主對話 pane 上線。`)
+      await notify(`🕐 ${pendingSelection}，正在等主對話 pane 上線。`)
     }
     await this.tick()
   }
   private async report(j: Job, reason: string): Promise<void> {
     if (j.warned || this.now() - (j.restart || j.since) < REPORT_MS) return
-    await this.d.notify(`⏳ ${this.d.agent} 已登記 ${j.target}，${reason}（已送 /model ${j.attempts} 次，${j.restart ? '已請監控重開' : '尚未重開'}）。`, `${j.id}:waiting-${j.restart ? 'restart' : 'pane'}`)
+    await this.d.notify(`⏳ ${this.d.agent} 換模目標是 ${j.target}，${reason}（已送 /model ${j.attempts} 次，${j.restart ? '已請監控重開' : '尚未重開'}）。`, `${j.id}:waiting-${j.restart ? 'restart' : 'pane'}`)
     if (this.job === j) { j.warned = true; this.save() }
   }
   private publishFact(j: Job, proof: ModelEvidence, path: string): void {
@@ -167,8 +202,7 @@ export class ModelReconciler {
     if (p?.menu === 'usage_limit_options') {
       await this.d.limit(p.text)
     }
-    const obj = this.registration()
-    let target = obj.model as string | undefined
+    let settings = this.registration(), target = effectiveModel(settings)
     if (this.job && this.job.target !== target) { this.job = null; this.save() }
     const path = this.d.transcript(), records = this.transcript.read(path)
     const current = records?.current, cmd = records?.command
@@ -183,13 +217,16 @@ export class ModelReconciler {
       const manualReturn = cmd.proof && cmd.before && !selectionMatches(cmd.before, cmd.proof.model) &&
         (!this.job || (this.job.source === 'drift' && !this.job.attempts)) &&
         (!this.lastFact || Date.parse(this.lastFact.at) < cmd.proof.at)
-      if (value && (value !== target || manualReturn)) {
+      const clearsOverride = value === settings.model && Object.hasOwn(settings, 'model_override')
+      if (value && (value !== target || clearsOverride || manualReturn)) {
         if (!cmd.proof && !cmd.ran) return
         if (cmd.proof && current && selectionMatches(cmd.proof.model, current.model)) {
-          if (value !== target) writeJsonAtomic(this.manifest, { ...obj, model: value })
-          const manual = this.begin(value, target ?? null, 'tmux')
-          manual.initialModel ??= cmd.before
-          target = value
+          const change = this.select(value, cmd.at)
+          if (!change) return
+          settings = change.settings
+          target = effectiveModel(settings)
+          const manual = this.begin(target, change.previous, 'tmux')
+          manual.initialModel = cmd.before ?? manual.initialModel
         }
       }
     }
@@ -213,16 +250,15 @@ export class ModelReconciler {
         if (j) {
           if (!noChange) this.publishFact(j, freshCommand ? { ...applied!, model: current.model } : current, path)
           if (j.globalBefore !== undefined) this.d.restoreGlobal?.(j.globalBefore, current.model, target)
-          const from = j.source === 'drift' ? `偵測到主對話模型偏離登記，已從 ${j.previous} 換回。` :
-            `${manual ? 'tmux 手動切換，' : ''}登記從 ${j.previous ?? '未設定'} 改成 ${target}。`
-          await this.d.notify(`✅ ${this.d.agent} 現在是 ${current.model}，登記也是，重開也是。\n${from}${j.restart ? '監控已重開，主對話紀錄已確認。' : ''}`, `${j.id}:result`)
+          const from = j.source === 'drift' ? `主對話曾偏離到 ${j.previous}，已換回 ${target}。` : manual ? 'tmux 手動切換。' : ''
+          await this.d.notify(`✅ ${this.d.agent} 現在是 ${current.model}。\n${from}${selectionNote(settings)}${j.restart ? '監控已重開，主對話紀錄已確認。' : ''}`, `${j.id}:result`)
           if (this.job === j) { this.job = null; this.save() }
         }
         return
       }
     }
     if (!j) {
-      if (current && !matches) this.begin(target, current.model, 'drift')
+      if ((settings.model_override || settings.model) && current && !matches) this.begin(target, current.model, 'drift')
       return
     }
     if (!p || p.menu === 'usage_limit_options') {
@@ -247,7 +283,7 @@ export class ModelReconciler {
     if (!stable || (j.attempts && this.now() - j.typed < VERIFY_MS)) return
     if (j.attempts >= 2) {
       const fresh = await this.d.pane()
-      if (!fresh?.idle || fresh.paneId !== p.paneId || this.job !== j || this.pin() !== target || this.d.transcript() !== path) return
+      if (!fresh?.idle || fresh.paneId !== p.paneId || this.job !== j || this.effective() !== target || this.d.transcript() !== path) return
       if (this.transcript.read(path)?.current !== current || this.transcript.catchingUp) return
       j.fence = markTranscript(path); j.restart = this.now(); j.warned = false
       this.save()  // the daemon may itself be restarted before restart() returns
@@ -256,7 +292,7 @@ export class ModelReconciler {
     }
     if (!j.attempts && this.d.globalModel) j.globalBefore = this.d.globalModel()
     const fence = markTranscript(path), sentAt = this.now()
-    if (await this.d.type(target, () => this.job === j && this.pin() === target && this.d.transcript() === path, p)) {
+    if (await this.d.type(target, () => this.job === j && this.effective() === target && this.d.transcript() === path, p)) {
       this.transcript.sent(path, target, sentAt)
       if (this.job === j) {
         j.attempts++; j.typed = sentAt; j.fence = fence; this.lastIdle = false; this.save()
@@ -279,7 +315,7 @@ export class ModelReconciler {
     }
     const pane = await this.d.pane(), fresh = pane?.picker
     if (!fresh || fresh.command !== '/model' || fresh.target !== label || fresh.yesSelected !== picker.yesSelected ||
-        pane.paneId !== previous.paneId || this.d.transcript() !== path || this.job !== j || this.pin() !== j.target) return
+        pane.paneId !== previous.paneId || this.d.transcript() !== path || this.job !== j || this.effective() !== j.target) return
     if (key === 'Enter' && label && aliasMatches(j.target, label)) {
       j.confirmedLabel = labelModel(label) ?? undefined
       this.save()

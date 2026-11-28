@@ -1299,7 +1299,7 @@ export async function forwardSharedTuiSlash(
         const managed = isFixed && ownModel !== null
         const observed = managed ? await ownModel!.observed() : modelMain ? roamerModel.read(modelMain.transcript)?.current?.model : null
         let pin: string | null = null
-        if (managed) { try { pin = ownModel!.pin() } catch {} }
+        if (managed) { try { pin = ownModel!.settings().model ?? null } catch {} }
         const current = observed ? { id: observed, source: '主對話 transcript' } : null
         const curNorm = current ? normalizeModelId(current.id) : null
         const keyboard: InlineButton[][] = modelChoices().map(c => {
