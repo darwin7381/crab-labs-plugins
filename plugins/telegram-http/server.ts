@@ -4225,7 +4225,11 @@ if (Lanes.LANES_ON) {
       // a look that failed throws (inspectMainMenu: 「main pane not readable」), never an empty screen
       capture: () => ownPaneReader ? ownPaneReader.fresh(MAIN_PICKER_LOOK_MS).then(l => { if (!l) throw new Error('the main\'s pane could not be read'); return l.visible }) : capturePane(process.env.CHANNEL_BOT_TMUX_SESSION!),
       detect: detectStartupPicker,
-      drive: (idx: number, key: string) => connectorModels ? connectorModels.dismissLimit() : driveStartupPicker(process.env.CHANNEL_BOT_TMUX_SESSION!, idx, key, ownLookFor(process.env.CHANNEL_BOT_TMUX_SESSION!)),   // WO-168: through the one capture
+      ...(CONNECTOR ? {
+        drive: async () => connectorModels?.dismissLimit() ?? 'stuck' as const,
+      } : {
+        drive: (idx: number, key: string) => driveStartupPicker(process.env.CHANNEL_BOT_TMUX_SESSION!, idx, key, ownLookFor(process.env.CHANNEL_BOT_TMUX_SESSION!)),
+      }),
       // WO-168 item 5: 「選項已再傳給你」 is kept by the duty officer when it watches the main's pane (its open question again, or the menu put to Joey now:
       // an Onsen Action, and Telegram buttons on a roamer); the startup-picker it used to re-arm skips that pane, so the sentence went out with no buttons
       rearm: () => {
