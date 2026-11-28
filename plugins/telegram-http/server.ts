@@ -4419,7 +4419,7 @@ if (Lanes.LANES_ON) {
   }
 }
 if (CONNECTOR && ownPaneReader) {
-  if (!Lanes.LANES_ON) Lanes.publishMenuOwner(ownPaneTmux, 'model-switch')
+  const ownsLimit = Lanes.LANES_ON ? null : Lanes.publishMenuOwner(ownPaneTmux, 'model-switch')
   startModelControl({
     agent: ONSEN_AGENT, tmux: ownPaneTmux, workspace: AGENT_WORKSPACE_DIR, stateDir: STATE_DIR, wallDir: wallDir(),
     pane: async () => {
@@ -4440,7 +4440,7 @@ if (CONNECTOR && ownPaneReader) {
       return sid ? join(dir, `${sid}.jsonl`) : null
     },
     limit: async pane => {
-      if (Lanes.LANES_ON) return  // lanes-wall's periodic look and its probe share the press
+      if (!ownsLimit?.()) return  // lanes-wall's periodic look and its probe share the press
       const pk = detectStartupPicker(pane)
       const idx = pk && pickContinueOption(pk.options)
       if (idx != null && pk) await driveLimitPicker(ownPaneTmux, idx, pk.key, ownLookFor(ownPaneTmux, true))

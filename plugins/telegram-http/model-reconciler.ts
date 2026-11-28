@@ -39,7 +39,7 @@ type ModelIO = {
   key: (key: 'Escape' | 'Enter') => Promise<void>; restart: () => Promise<void>
   limit: (pane: string) => Promise<void>; occupied: () => boolean
   notify: (message: string, key: string) => Promise<void>; log: (message: string) => void; now?: () => number
-  globalModel?: () => string | null; restoreGlobal?: (before: string | null, selected: string) => void
+  globalModel?: () => string | null; restoreGlobal?: (before: string | null, selected: string, target: string) => void
 }
 const VERIFY_MS = 15_000
 const REPORT_MS = 60_000
@@ -135,16 +135,20 @@ export class ModelReconciler {
       if (this.job) await this.report(this.job, '正在等上限選單收起')
       return
     }
-    if (!p) { if (this.job) await this.report(this.job, '等候主對話 pane 上線'); return }
+    if (!p) {
+      if (this.job) await this.report(this.job, this.job.detail || '等候主對話 pane 上線')
+      return
+    }
     const obj = this.registration()
     let target = obj.model as string | undefined
     if (this.job && this.job.target !== target) { this.job = null; this.save() }
-    const cmd = this.transcript.read(this.d.transcript())
+    const path = this.d.transcript()
+    const cmd = this.transcript.read(path)
     // Only a command newer than the registration can supersede it. Until the
     // first real turn corroborates a manual change, do not type over the user.
-    if (cmd && cmd.at > Math.max(statSync(this.manifest).mtimeMs, this.job?.source === 'telegram' ? this.job.since : 0)) {
+    if (cmd && !cmd.injected && cmd.at > Math.max(statSync(this.manifest).mtimeMs, this.job?.source === 'telegram' ? this.job.since : 0)) {
       const value = cmd.value || cmd.selected
-      const selected = cmd.selected || value
+      const selected = cmd.selected || (cmd.ran && value && aliasMatches(value, cmd.ran) ? cmd.ran : value)
       if (value && selected && p.model && sameModel(selected, p.model) && value !== target &&
           (sameModel(value, selected) || aliasMatches(value, selected) || value === 'default')) {
         if (!cmd.ran) return
@@ -166,7 +170,7 @@ export class ModelReconciler {
       const effective = target.startsWith('claude-') && sameModel(target, p.model) ? target : p.model
       this.fact(effective, target)
       if (j) {
-        if (j.globalBefore !== undefined) this.d.restoreGlobal?.(j.globalBefore, p.model)
+        if (j.globalBefore !== undefined) this.d.restoreGlobal?.(j.globalBefore, p.model, target)
         const from = j.source === 'drift' ? `偵測到狀態列偏離登記，已從 ${j.previous} 換回。` :
           `${j.source === 'tmux' ? 'tmux 手動切換，' : ''}登記從 ${j.previous ?? '未設定'} 改成 ${target}。`
         await this.d.notify(`✅ ${this.d.agent} 現在是 ${p.model}，登記也是，重開也是。\n${from}${j.restart ? '監控已重開，狀態列已確認。' : ''}`, `${j.id}:result`)
@@ -209,14 +213,20 @@ export class ModelReconciler {
     }
     if (!stable || (j.attempts && this.now() - j.typed < VERIFY_MS)) return
     if (j.attempts >= 2) {
+      const fresh = await this.d.pane()
+      if (!fresh?.idle || this.job !== j || this.pin() !== target || (fresh.model && sameModel(expected, fresh.model))) return
       j.restart = this.now(); j.warned = false
       this.save()  // the daemon may itself be restarted before restart() returns
       try { await this.d.restart() } catch (e) { j.detail = `重開時監控回報：${e}`; if (this.job === j) this.save() }
       return
     }
     if (!j.attempts && this.d.globalModel) j.globalBefore = this.d.globalModel()
-    if (await this.d.type(target, () => this.job === j && this.pin() === target) && this.job === j) {
-      j.attempts++; j.typed = this.now(); this.lastIdle = false; this.save()
+    const sentAt = this.now()
+    if (await this.d.type(target, () => this.job === j && this.pin() === target)) {
+      this.transcript.sent(path, target, sentAt)
+      if (this.job === j) {
+        j.attempts++; j.typed = sentAt; this.lastIdle = false; this.save()
+      }
     }
   }
 }

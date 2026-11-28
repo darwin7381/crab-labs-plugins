@@ -4,7 +4,7 @@
 import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs'
 import { labelModel, validModel } from './switch-picker.ts'
 
-export type ModelCommand = { at: number; value: string; selected: string | null; ran: string | null }
+export type ModelCommand = { injected: boolean; at: number; value: string; selected: string | null; ran: string | null }
 
 export class ModelTranscript {
   private file: string | null = null
@@ -13,6 +13,11 @@ export class ModelTranscript {
   private rest = Buffer.alloc(0)
   private partial = false
   private command: ModelCommand | null = null
+  private issued: { path: string | null; target: string; at: number }[] = []
+  sent(path: string | null, target: string, at: number): void {
+    this.issued = this.issued.filter(x => at - x.at < 30_000)
+    this.issued.push({ path, target, at })
+  }
   read(path: string | null): ModelCommand | null {
     if (!path) { this.file = null; this.command = null; return null }
     try {
@@ -58,7 +63,9 @@ export class ModelTranscript {
         if (c.startsWith('<command-name>/model</command-name>')) {
           const value = /<command-args>([^<]*)<\/command-args>/.exec(c)?.[1]?.trim() ?? ''
           const at = Date.parse(r.timestamp)
-          this.command = Number.isFinite(at) && (!value || validModel(value)) ? { at, value, selected: null, ran: null } : null
+          const i = this.issued.findIndex(x => (!x.path || x.path === this.file) && x.target === value && at >= x.at && at - x.at < 30_000)
+          if (i >= 0) this.issued.splice(i, 1)
+          this.command = Number.isFinite(at) && (!value || validModel(value)) ? { injected: i >= 0, at, value, selected: null, ran: null } : null
         }
         return
       }

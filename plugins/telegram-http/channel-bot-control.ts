@@ -527,9 +527,10 @@ export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReco
     restart: async () => { markDeliberateRestart(); await restartClaudeTUI() },
     occupied: () => switchInFlight.has(d.tmux),
     globalModel: readGlobalDefaultModel,
-    restoreGlobal: (before: string | null, selected: string) => {
+    restoreGlobal: (before, selected, target) => {
       const current = readGlobalDefaultModel()
-      if (current && current !== before && sameModel(current, selected) && !restoreGlobalDefaultModel(before)) d.log('未能還原全域模型預設')
+      const writtenBySwitch = current === target || (current === null && target === 'default') || (current !== null && sameModel(current, selected))
+      if (current !== before && writtenBySwitch && !restoreGlobalDefaultModel(before)) d.log('未能還原全域模型預設')
     },
   })
   ownModel = control

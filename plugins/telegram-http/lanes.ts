@@ -340,7 +340,7 @@ export function lanesInit(deps: LanesDeps): void {
     setTimeout(() => { for (const l of Object.values(S.lanes)) if (l.status === 'closed' && l.topic_close === 'pending' && !l.topic_done && !running.has(l.id)) void finishTopic(l, '關閉時 daemon 重啟，開機後補上') },
       num('LANES_TOPIC_SWEEP_MS', 3_000)).unref()
     if (deps.mainPicker && process.env.CHANNEL_BOT_TMUX_SESSION) {
-      publishMenuOwner(process.env.CHANNEL_BOT_TMUX_SESSION, 'lanes-wall')
+      ownsMainLimit = publishMenuOwner(process.env.CHANNEL_BOT_TMUX_SESSION, 'lanes-wall')
       setInterval(() => { void inspectMainMenu('main-seen').catch(e => D.log('warn', `lanes: limit menu: ${e}`)) }, 1000).unref()
     }
   }
@@ -3993,6 +3993,7 @@ function bareProbe(model: string, actor: string, cb: (walled: { kind: string; te
 // The periodic look and the probe can see the same menu while the first press is being checked.
 export type MenuResult = { key: string; options: string[]; chose?: { idx: number; label: string }; result?: 'ok' | 'gone' | 'stuck' | 'error'; resurfaced: boolean }
 let limitPress: Promise<MenuResult> | null = null
+let ownsMainLimit: (() => boolean) | null = null
 
 export async function inspectMainMenu(why: 'main-seen' | 'main-probe' | 'main-stuck'): Promise<MenuResult | null> {
   const mp = D?.mainPicker
@@ -4011,6 +4012,7 @@ export async function inspectMainMenu(why: 'main-seen' | 'main-probe' | 'main-st
     return res
   }
   if (limitPress) return limitPress
+  if (ownsMainLimit && !ownsMainLimit()) return res
   const idx = pickContinueOption(pk.options)
   if (idx === null) return res
   res.chose = { idx, label: pk.options[idx] }
@@ -4027,25 +4029,38 @@ export const MENU_OWNER_FRESH_S = 120
 export function menuOwnerFile(tmux: string, home = process.env.HOME || homedir()): string {
   return join(home, '.claude', 'lanes', 'menu-owner', `${tmux.replace(/[^A-Za-z0-9._-]/g, '_')}.json`)
 }
-export function publishMenuOwner(tmux: string, owner: 'lanes-wall' | 'model-switch'): void {
+function liveMenuOwner(p: string): { pid: number; owner: string } | null {
+  try {
+    const o = readJson<any>(p, null)
+    if (!o?.pid || Date.now() - statSync(p).mtimeMs > MENU_OWNER_FRESH_S * 1000 || !pidAlive(Number(o.pid))) return null
+    return { pid: Number(o.pid), owner: String(o.owner ?? 'lanes-wall') }
+  } catch { return null }
+}
+
+export function publishMenuOwner(tmux: string, owner: 'lanes-wall' | 'model-switch'): () => boolean {
   const p = menuOwnerFile(tmux)
-  const write = (): void => {
-    try { mkdirSync(dirname(p), { recursive: true }); writeJsonAtomic(p, { owner, menus: ['usage-limit'], agent: D?.agent ?? process.env.AGENT_INBOX_SELF, tmux, pid: process.pid, at: nowIso() }, 0o644) }
-    catch (e) { D?.log('warn', `lanes: menu owner file ${p}: ${e}`) }
+  const write = (): boolean => {
+    try {
+      mkdirSync(dirname(p), { recursive: true })
+      const exists = existsSync(p)
+      const other = exists ? liveMenuOwner(p) : null
+      if (other && (other.pid !== process.pid || other.owner !== owner)) return false
+      const info = { owner, menus: ['usage-limit'], agent: D?.agent ?? process.env.AGENT_INBOX_SELF, tmux, pid: process.pid, at: nowIso() }
+      if (exists) writeJsonAtomic(p, info, 0o644)
+      else writeFileSync(p, JSON.stringify(info), { flag: 'wx', mode: 0o644 })
+      return true
+    } catch (e) { D?.log('warn', `limit menu owner ${p}: ${e}`); return false }
   }
   write()
   setInterval(write, 30_000).unref()
-  const drop = (): void => { try { if (readJson<any>(p, {})?.pid === process.pid) rmSync(p) } catch {} }
+  const drop = (): void => { try { const o = readJson<any>(p, {}); if (o.pid === process.pid && o.owner === owner) rmSync(p) } catch {} }
   process.once('exit', drop)
+  return () => {
+    const current = liveMenuOwner(p)
+    return current ? current.pid === process.pid && current.owner === owner : write()
+  }
 }
-/** lanes-golive (C8): the owner of this pane's limit menu when it is not the caller, by the published file (for an in-plugin caller of another daemon) */
-export function menuOwnerOf(tmux: string): string | null {
-  try {
-    const p = menuOwnerFile(tmux), o = readJson<any>(p, null)
-    if (!o?.pid || (Date.now() - statSync(p).mtimeMs) / 1000 > MENU_OWNER_FRESH_S || !pidAlive(Number(o.pid))) return null
-    return String(o.owner ?? 'lanes-wall')
-  } catch { return null }
-}
+export function menuOwnerOf(tmux: string): string | null { return liveMenuOwner(menuOwnerFile(tmux))?.owner ?? null }
 const LIMIT_OPTION = /limit|usage|reset/i
 export function mainMenuOwned(options: string[]): boolean {
   if (D?.role !== 'tg' || !D.mainPicker) return false

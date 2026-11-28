@@ -52,9 +52,7 @@ Claude 2.1.206 puts input typed during an active turn into the queued-messages b
 (`Press up to edit queued messages`). The command executes only when the turn ends — and
 if it then opens the confirm picker, any short fire-and-forget confirm window is long dead
 ⇒ picker stuck forever. This was the root cause of "換 model 幾乎都失敗" (production agents
-are almost always mid-turn). Since 1.12.0 `runTuiSwitchCommand` therefore waits for IDLE
-before typing, and keeps watching (extending the window while the queued-marker is visible)
-until it can verify the outcome.
+are almost always mid-turn). The connector waits for a stable input box and continues watching the registered model across turns and restarts.
 
 ## 7. (2.1.206) Busy markers changed — keep `isClaudeBusy()` in sync
 

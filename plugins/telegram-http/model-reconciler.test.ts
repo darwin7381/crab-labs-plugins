@@ -134,3 +134,42 @@ test('Esc a confirmation naming a different model, then verify a matching retry'
   expect(r.keys).toEqual(['/model ' + opus, 'Escape', '/model ' + opus, 'Enter'])
   expect(r.replies).toHaveLength(1)
 })
+
+test('the default selection is resolved by the CLI label and verified against the footer', async () => {
+  const r = rig(); r.opens = 'Opus 5.5 (default)'
+  await r.request('default'); await r.ticks(3)
+  expect(r.keys).toEqual(['/model default', 'Enter'])
+  r.screen = prompt('Opus 5.5'); await r.ticks(3)
+  expect(r.registration().model).toBe('default')
+  expect(JSON.parse(readFileSync(r.fact, 'utf8'))).toMatchObject({ selection: 'default', model: opus })
+  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(1)
+})
+
+test('the last Telegram decision wins while a previous submission is being transcribed', async () => {
+  const r = rig(); r.opens = ''
+  await r.request(); await r.ticks(2)
+  expect(r.keys).toEqual(['/model ' + opus])
+  r.screen = prompt('Opus 5.5')
+  await r.request(fable); await r.ticks()
+  r.record({ type: 'user', message: { content: '<command-name>/model</command-name>\n<command-args>' + opus + '</command-args>' } })
+  r.record({ type: 'api-request', params: { model: opus } })
+  await r.ticks(2)
+  expect(r.registration().model).toBe(fable)
+})
+
+test('a missing footer after restart reports the blocker once and never cycles the supervisor', async () => {
+  const r = rig(); r.opens = ''
+  await r.request(); await r.ticks(125)
+  expect(r.restarts).toBe(1)
+  expect(r.replies).toHaveLength(1)
+  expect(r.replies[0]).toContain('已請監控重開')
+  expect(r.replies[0]).not.toContain('✅')
+})
+
+test('invalid or mismatched registration never sends keys or replaces a manifest', async () => {
+  const r = rig()
+  await expect(r.request('x; echo no')).rejects.toThrow()
+  writeFileSync(r.manifest, '{"tmux_session":"another-pane","model":"old"}')
+  await expect(r.request()).rejects.toThrow()
+  expect(r.keys).toEqual([]); expect(r.registration().model).toBe('old')
+})
