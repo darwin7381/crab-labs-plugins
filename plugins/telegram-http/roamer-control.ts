@@ -1321,7 +1321,11 @@ export async function handleModelCallbackForCurrentTarget(
     await replyToTg(`⚠️ target 已切換，這個選單是舊 target 的 — 重打 ${cmd} 開新選單`)
     return true
   }
-  return forwardSharedTuiSlash(`${cmd} ${value}`, target.tmux, replyToTg)
+  return forwardSharedTuiSlash(`${cmd} ${value}`, target.tmux, replyToTg, undefined, undefined, targetModelMain(target))
+}
+
+function targetModelMain(target: NonNullable<RoamerState['current_target']>) {
+  return { pid: target.claude_pid, sessionId: target.session_id, transcript: transcriptPath(target.cwd, target.session_id) }
 }
 
 async function handleTuiSlashForward(
@@ -1350,7 +1354,7 @@ async function handleTuiSlashForward(
   // bare-/model picker reads THIS target's session jsonl for its "current
   // model" line instead of the unset channel-bot PROJECTS_DIR (issue #8).
   const projectsDirOverride = join(PROJECTS_ROOT, cwdSlug(state.current_target.cwd))
-  const handled = await forwardSharedTuiSlash(text, tmuxName, replyToTg, projectsDirOverride)
+  const handled = await forwardSharedTuiSlash(text, tmuxName, replyToTg, projectsDirOverride, undefined, targetModelMain(state.current_target))
   if (handled) return true
 
   // Not a known shared TUI command. Show available list.

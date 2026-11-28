@@ -73,3 +73,20 @@ test('a later main model or the output of a different local command cannot confi
   expect(transcriptConfirmsSwitch([cmd, cmdRec(t, '/effort', 'high'), set], '/model', target, 0)).toBeNull()
   expect(transcriptConfirmsSwitch([cmd, set, {type:'api-request', timestamp:t, params:{model:'claude-fable-5-2'}}], '/model', target, 0)).toBeNull()
 })
+
+test('the model picker reads the selected roamer transcript even when another session in its directory is newer', async () => {
+  const { forwardSharedTuiSlash } = await import('./channel-bot-control')
+  const { writeFileSync, mkdtempSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const dir = mkdtempSync(join(tmpdir(), 'roam-model-')), path = join(dir, 'selected.jsonl')
+  const row = (sessionId: string, model: string) => JSON.stringify({type:'assistant',sessionId, timestamp:new Date().toISOString(),message:{model}}) + '\n'
+  writeFileSync(path, row('selected','claude-fable-5-2'))
+  writeFileSync(join(dir,'other.jsonl'),row('other','claude-opus-5-5'))
+  const replies: string[] = [], reply = async (s: string) => { replies.push(s) }
+  const main = {sessionId:'selected',pid:1,transcript:path}
+  await forwardSharedTuiSlash('/model', 'personal', reply, dir, undefined, main)
+  expect(replies[0]).toContain('目前模型：`claude-fable-5-2`')
+  writeFileSync(path, row('other','claude-opus-5-5'))
+  await forwardSharedTuiSlash('/model', 'personal', reply, dir, undefined, {...main, transcript:join(dir,'absent.jsonl')})
+  expect(replies[1]).toContain('無法判定')
+})

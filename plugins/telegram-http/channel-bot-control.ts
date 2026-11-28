@@ -36,7 +36,9 @@ import { join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { regionParts, screenFacts } from './screen-status.ts'
 import { ModelReconciler } from './model-reconciler.ts'
-import { ModelRecords } from './model-records.ts'
+import { ModelRecords, selectionMatches } from './model-records.ts'
+import { markTranscript, ModelTranscript } from './model-transcript.ts'
+import { MainPaneBinding, type ModelMain } from './pane-look.ts'
 import { sameModel, switchPicker, type SwitchPicker } from './switch-picker.ts'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
@@ -557,7 +559,9 @@ export function ownsSwitchPicker(tmux: string, options: string[]): boolean {
     options.length === 2 && /^Yes\b/i.test(options[0]) && /^No, go back$/i.test(options[1])
 }
 
-/** Last actual response for the effort display and personal roamer sessions. */
+const roamerModel = new ModelTranscript()
+
+/** Last actual response for the inherited effort display. */
 export function detectCurrentModel(projectsDirOverride?: string, tmuxName?: string): { id: string; source: string } | null {
   let best: { id: string; source: string; ts: number } | null = null
   const dir = projectsDirOverride ?? PROJECTS_DIR
@@ -625,8 +629,13 @@ async function runTuiSwitchCommand(opts: {
   tmuxName: string
   notify: (msg: string) => Promise<void>
   projectsDir?: string
+  modelMain?: ModelMain
 }): Promise<void> {
-  const { cmd, value, tmuxName, notify, projectsDir } = opts
+  const { cmd, value, notify, projectsDir, modelMain } = opts
+  const isModel = cmd === '/model'
+  let tmuxName = opts.tmuxName
+  const binding = isModel && modelMain ? new MainPaneBinding(tmuxName) : null
+  const boundPane = async () => binding && modelMain ? (await binding.look(modelMain))?.paneId : null
   const t0 = Date.now()
   const full = `${cmd} ${value}`
   // #9: the auto-Enter of the confirm picker requires the picker to carry the
@@ -636,6 +645,11 @@ async function runTuiSwitchCommand(opts: {
   // puts them back if the TUI changed them.
   let effortSnap: EffortSnapshot | null = null
   try {
+    if (isModel) {
+      const id = await boundPane()
+      if (!id) { await notify('⏳ 無法辨識指定 Claude 對話的 pane，請重新連線後再試。'); return }
+      tmuxName = id
+    }
     // Phase 1 — wait for idle. Typing mid-turn queues the command as a chat
     // message (2.1.206) instead of executing it: the original P1 failure.
     // #15: idle requires two consecutive clean samples (isClaudeIdleStable) —
@@ -644,6 +658,7 @@ async function runTuiSwitchCommand(opts: {
     while (Date.now() - t0 < SWITCH_IDLE_WAIT_MS) {
       // A leftover Yes/No confirm picker from an earlier wedged switch blocks
       // everything — dismiss it (Escape = "No, go back": safe, non-destructive).
+      if (isModel && await boundPane() !== tmuxName) throw Error('指定對話的 pane 已更換')
       if (await isYesNoConfirmPickerOpen(tmuxName)) {
         await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
         await new Promise(r => setTimeout(r, 500))
@@ -667,28 +682,22 @@ async function runTuiSwitchCommand(opts: {
     // 2026-07-10 — only evidence FRESHER than this baseline may count).
     const setLineRe = /Set (model|effort)[^\n]*/g
     const countSetLines = (pane: string): number => (pane.match(setLineRe) ?? []).length
-    let baselineSetLines = countSetLines(await tmuxCapturePane(tmuxName))
+    let baselineSetLines = isModel ? 0 : countSetLines(await tmuxCapturePane(tmuxName))
     const prevModel = readGlobalDefaultModel()
     // Primary evidence when available: the session transcript (see transcriptConfirmsSwitch).
-    const tDir = await transcriptDirFor(tmuxName, projectsDir ?? PROJECTS_DIR)
-    const transcriptPath = tDir ? newestJsonl(tDir) : null
+    const tDir = isModel ? null : await transcriptDirFor(tmuxName, projectsDir ?? PROJECTS_DIR)
+    const transcriptPath = modelMain?.transcript ?? (tDir ? newestJsonl(tDir) : null)
+    const records = new ModelTranscript()
     // Last thing before typing, so the window another writer could fall into is
     // as short as possible.
     const effortScoped = cmd === '/effort' && isModelScopeSession()
     if (effortScoped) effortSnap = readGlobalEffortSnapshot()
+    if (isModel && await boundPane() !== tmuxName) throw Error('指定對話的 pane 已更換')
+    const fence = isModel ? markTranscript(transcriptPath) : undefined
     const typedAt = Date.now()
     await tmuxSendKeys(full, tmuxName, true)
 
-    // Phase 3 — watch for outcome. Confirm the Yes/No picker whenever it
-    // appears; verify via settings.json (/model) or a fresh "Set model/effort"
-    // pane line. If the command still ended up queued (race: a new inbound
-    // started a turn between the idle check and our keystroke), keep watching
-    // until the queue flushes, within the total cap.
-    const isModel = cmd === '/model'
-    // settings.json can only PROVE a switch when the switch changes it: if the global
-    // default already equals the target, it matches before the TUI has run anything.
-    const wantSettings = isModel && value !== 'default' &&
-      normalizeModelId(prevModel ?? '') !== normalizeModelId(value)
+    // The model is confirmed in this target's transcript. Effort also has a visible CLI acknowledgment.
     let deadline = Date.now() + SWITCH_VERIFY_MS
     let confirmedPicker = false
     let confirmed: string | null = null
@@ -698,32 +707,29 @@ async function runTuiSwitchCommand(opts: {
       // #9: Enter ONLY when the picker carries this command's keyword
       // (`Switch model?` / `effort`) — a keyword-less Yes/No dialog that
       // happens to open mid-watch is NOT ours and must not be blind-confirmed.
+      if (isModel && await boundPane() !== tmuxName) throw Error('指定對話的 pane 已更換')
       if (await isYesNoConfirmPickerOpen(tmuxName, cmd, value)) {
         await tmuxSendKeys('', tmuxName)  // bare Enter — default cursor is on "Yes"
         confirmedPicker = true
         continue
       }
 
+      if (isModel) {
+        const main = records.read(transcriptPath), cur = main?.current, command = main?.command
+        const set = command?.value === value && command.at >= typedAt && records.after(fence, command.pos) && command.proof
+        if (cur && ((set && selectionMatches(set.model, cur.model)) ||
+            (cur.kind === 'run' && cur.at >= typedAt && records.after(fence, cur.pos) && selectionMatches(value, cur.model)))) {
+          confirmed = `主對話 transcript：${cur.model}`
+          break
+        }
+        continue
+      }
       if (transcriptPath) {
         const hit = transcriptConfirmsSwitch(readJsonlTail(transcriptPath, 80, 1024 * 1024), cmd, value, typedAt - 1000)
-        if (hit) {
-          confirmed = `transcript：「${hit.trim().slice(0, 80)}」`
-          break
-        }
-      }
-
-      if (wantSettings) {
-        // PRIMARY evidence for /model: claude persists the choice to global
-        // settings.json the moment the switch applies. Filesystem truth — no
-        // pane-parsing ambiguity.
-        const cur = readGlobalDefaultModel()
-        if (cur && normalizeModelId(cur) === normalizeModelId(value)) {
-          confirmed = `settings.json → \`${cur}\``
-          break
-        }
+        if (hit) { confirmed = `transcript：「${hit.trim().slice(0, 80)}」`; break }
       }
       const pane = await tmuxCapturePane(tmuxName)
-      // Secondary evidence (and primary for /effort and `/model default`):
+      // Secondary evidence for /effort:
       // a "Set model/effort …" line COUNT above the pre-type baseline — old
       // identical lines in scrollback don't count.
       if (countSetLines(pane) > baselineSetLines) {
@@ -738,13 +744,6 @@ async function runTuiSwitchCommand(opts: {
           await tmuxSendKeys('', tmuxName)  // bare Enter — default cursor is on "Yes"
           confirmedPicker = true
           continue
-        }
-        if (wantSettings) {
-          const cur = readGlobalDefaultModel()
-          if (cur && normalizeModelId(cur) === normalizeModelId(value)) {
-            confirmed = `settings.json → \`${cur}\``
-            break
-          }
         }
         const pane2 = await tmuxCapturePane(tmuxName)
         const fresh = setLineAfterEcho(pane2, full)
@@ -794,13 +793,8 @@ async function runTuiSwitchCommand(opts: {
       // no evidence reached us in time — put the effort fields back anyway.
       const effortNote = effortSnap ? effortFailureNote(restoreGlobalEffort(effortSnap)) : ''
       effortSnap = null
-      const pane = await tmuxCapturePane(tmuxName)
-      const tail = pane.split('\n').map(l => l.trim()).filter(Boolean).slice(-3).join(' ⏎ ')
-      await notify(
-        `⚠️ \`${full}\` 已送出，但 ${Math.round((Date.now() - t0) / 1000)}s 內未觀察到生效證據` +
-        `（settings.json 未變、TUI 沒有 Set model/effort 回應）。可能 model id 無效或 TUI 狀態異常。\n` +
-        `pane 尾部：${tail.slice(0, 200)}${effortNote}`,
-      )
+      const reason = isModel ? '主對話 transcript 尚未確認模型。' : '尚未收到 TUI 的 effort 回應。'
+      await notify(`⚠️ \`${full}\` 已送出，${Math.round((Date.now() - t0) / 1000)} 秒後${reason}${effortNote}`)
     }
   } catch (err) {
     const effortNote = effortSnap ? effortFailureNote(restoreGlobalEffort(effortSnap)) : ''
@@ -808,7 +802,7 @@ async function runTuiSwitchCommand(opts: {
     await notify(`❌ \`${full}\` 執行過程出錯: ${err instanceof Error ? err.message : err}${effortNote}`).catch(() => {})
   } finally {
     // #7: release the per-tmux in-flight lock no matter how we exited.
-    switchInFlight.delete(tmuxName)
+    switchInFlight.delete(opts.tmuxName)
   }
 }
 
@@ -1219,6 +1213,7 @@ export async function forwardSharedTuiSlash(
   // fixed CHANNEL_BOT_PROJECTS_DIR env. (issue #8)
   projectsDirOverride?: string,
   hooks?: ClearHooks,
+  modelMain?: ModelMain,
 ): Promise<boolean> {
   // /input passthrough first — must beat the verbatim-send branches below so
   // `/input /clear` types `/clear` literally into the TUI instead of being
@@ -1302,10 +1297,10 @@ export async function forwardSharedTuiSlash(
         const isFixed = tmuxName === TMUX_SESSION
         const cbSuffix = isFixed ? '' : `@${tmuxHash6(tmuxName)}`
         const managed = isFixed && ownModel !== null
-        const observed = managed ? await ownModel!.observed() : null
+        const observed = managed ? await ownModel!.observed() : modelMain ? roamerModel.read(modelMain.transcript)?.current?.model : null
         let pin: string | null = null
         if (managed) { try { pin = ownModel!.pin() } catch {} }
-        const current = managed ? (observed ? { id: observed, source: '主對話 transcript' } : null) : detectCurrentModel(projectsDirOverride, tmuxName)
+        const current = observed ? { id: observed, source: '主對話 transcript' } : null
         const curNorm = current ? normalizeModelId(current.id) : null
         const keyboard: InlineButton[][] = modelChoices().map(c => {
           const isCur = curNorm !== null && c.value !== 'default' && normalizeModelId(c.value) === curNorm
@@ -1376,16 +1371,22 @@ export async function forwardSharedTuiSlash(
       // the confirm picker can appear only after the current turn ends (past
       // any short auto-confirm window) → stuck picker + "switch failed".
       // runTuiSwitchCommand waits for idle, types, confirms the picker whenever
-      // it appears, VERIFIES the switch (settings.json / pane), and follows up
+      // it appears, verifies the result in the target session, and follows up
       // with an honest ✅/⚠️ notification. We reply immediately so the user
       // knows the command was accepted (but no longer claim it was "sent").
-      const busyNow = await isClaudeBusy(tmuxName)
+      const pane = cmd === '/model' && modelMain ? (await new MainPaneBinding(tmuxName).look(modelMain))?.paneId : tmuxName
+      if (cmd === '/model' && (!modelMain || !pane)) {
+        switchInFlight.delete(tmuxName)
+        await replyToTg('⏳ 無法辨識指定 Claude 對話的 pane，請重新連線後再試。')
+        return true
+      }
+      const busyNow = await isClaudeBusy(pane)
       await replyToTg(
         busyNow
           ? `🕐 claude 正在跑 turn — \`${cmd} ${args}\` 已排程，等 turn 結束後執行（最多等 ${Math.round(SWITCH_IDLE_WAIT_MS / 60000)} 分鐘），結果會再通知`
           : `📤 已送 \`${cmd} ${args}\` 到 ${tmuxName} — 生效與否稍後通知`,
       )
-      void runTuiSwitchCommand({ cmd, value: args, tmuxName, notify: msg => replyToTg(msg), projectsDir: projectsDirOverride })
+      void runTuiSwitchCommand({ cmd, value: args, tmuxName, notify: msg => replyToTg(msg), projectsDir: projectsDirOverride, modelMain: cmd === '/model' ? modelMain : undefined })
     } catch (err) {
       switchInFlight.delete(tmuxName)  // don't leave a stale lock if the pre-flight reply threw
       await replyToTg(`❌ ${cmd} 失敗: ${err instanceof Error ? err.message : err}`)
