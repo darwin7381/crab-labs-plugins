@@ -1202,6 +1202,7 @@ async function forwardInputPassthrough(
  * absent: roamer, Onsen off): the plain reply. A failed /clear gets the failure line only. (WO-142's beforeClear, which drew the line first, is gone.)
  */
 export type ClearHooks = {
+  decisionAt?: number
   command?: { from: string; message_id: string }
   afterClear?: (okText: string) => Promise<boolean>
 }
@@ -1359,7 +1360,7 @@ export async function forwardSharedTuiSlash(
     if (cmd === '/model' && tmuxName === TMUX_SESSION && tmuxName) {
       try {
         if (!ownModel) throw new Error('主對話的模型執行者尚未就緒')
-        await ownModel.request(args === RETURN_TO_TIER ? null : args, replyToTg)
+        await ownModel.request(args === RETURN_TO_TIER ? null : args, replyToTg, hooks?.decisionAt)
       } catch (e) { await replyToTg(`❌ /model：${e instanceof Error ? e.message : e}`) }
       return true
     }

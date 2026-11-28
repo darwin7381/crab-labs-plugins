@@ -39,6 +39,7 @@ export class ModelRecords {
       const cmd = this.command
       if (!cmd || !this.awaitingOutput || at < cmd.at) return
       this.awaitingOutput = false
+      if (text.startsWith('<local-command-stderr>')) { this.command = null; return }
       if (!text.startsWith('<local-command-stdout>')) return
       const hit = /^<local-command-stdout>(Set model to (?:`([^`]+)`|([^<]+?)))(?: and saved[^<]*)?<\/local-command-stdout>$/i.exec(text.trim())
       const label = hit && labelModel(hit[2] ?? hit[3])
@@ -48,7 +49,9 @@ export class ModelRecords {
         this.command = null
         return
       }
-      const model = /^claude-/i.test(cmd.value) && sameModel(cmd.value, label) ? apiId(cmd.value)! : label
+      // A family display label cannot prove which dated snapshot the CLI used.
+      if (/-\d{8}$/.test(cmd.value.replace(/\[\d+[mk]\]$/i, '')) && !selectionMatches(cmd.value, label)) return
+      const model = label
       cmd.proof = { model, at, pos, kind: 'set' }
       cmd.output = text.slice('<local-command-stdout>'.length, -'</local-command-stdout>'.length).replaceAll('`', '')
       if (at >= (this.current?.at ?? 0)) this.current = cmd.proof

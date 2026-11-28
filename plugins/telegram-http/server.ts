@@ -607,7 +607,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
         return true
       }
       if (Lanes.LANES_ON && cmd === '/lanes') { await reply(await Lanes.lanesCommand(t, name)); return true }
-      if (isControlEnabled() && await handleControlSlash(t, String(HTTP_PORT), reply, { ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
+      if (isControlEnabled() && await handleControlSlash(t, String(HTTP_PORT), reply, { decisionAt: atIso ? Date.parse(atIso) : undefined, ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply) !== false) return true
       return false
     }), h => h !== false)
