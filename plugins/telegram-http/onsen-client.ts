@@ -117,7 +117,7 @@ export type CallStateLine = { call_id: string; kind: CallRef['kind']; event: str
   body: { state: CallStateName; session_id: string | null; result?: { outcome?: string; body?: { format: 'markdown'; text: string } }; at: string } }
 /** A take receipt supplements the Call. Only the Item reports the turn's progress. */
 const scheduleKey = (id: string, claim: string) => JSON.stringify([id, claim])
-export type ScheduledResultLine = { missingForMain?: string; claim?: { item_id: string; claim_id: string }; event: string; idem: string; call_id: string | null; run_id: string
+export type ScheduledResultLine = { missingReceipt?: boolean; missingForMain?: string; claim?: { item_id: string; claim_id: string }; event: string; idem: string; call_id: string | null; run_id: string
   body: { state?: never; result: { outcome?: string; body?: { format: 'markdown'; text: string } } } }
 type ResultRejection = { putId: string; said: string; code: string }
 export type ItemResultLine = ScheduledResultLine | (Omit<ScheduledResultLine, 'run_id' | 'claim' | 'call_id'> & { call_id: string; claim: { item_id: string; claim_id: string } })
@@ -130,10 +130,18 @@ type PendingResult = {
   accepted?: boolean; abandoned?: true
 }
 export const missingReceiptText = (run?: string) => run ? `排程 run ${run} 正常結束，沒有回執。` : '排程正常結束，沒有回執；來件未提供 run 編號。'
-// The previous ledger used the same idempotency key for both kinds. Its generated result had no outcome.
-function missingReceipt(result: { outcome?: unknown; body?: { text?: unknown } } | undefined): boolean {
+function missingReceiptBody(result: { outcome?: unknown; body?: { text?: unknown } } | undefined): boolean {
   const text = result?.body?.text
   return result?.outcome == null && typeof text === 'string' && (text === missingReceiptText() || /^排程 run \S+ 正常結束，沒有回執。$/.test(text))
+}
+function generatedMissing(c?: ResultLine): boolean {
+  if (!c || !('claim' in c) || !c.claim) return false
+  if (c.missingReceipt !== undefined) return c.missingReceipt
+  // Old ledgers had no origin flag. Match the claim, event, original key and entire generated result.
+  const run = 'run_id' in c ? c.run_id : undefined
+  const key = run ? `call:run:${run}:result` : `call:item:${c.claim.item_id}:${c.claim.claim_id}:result`
+  return c.event === c.claim.item_id && c.idem === key && isDeepStrictEqual(c.body.result,
+    { body: { format: 'markdown', text: missingReceiptText(run) } })
 }
 function resultIds(receipt: ResultLine): NonNullable<ItemReport['resultFor']> {
   return { call_id: receipt.call_id ?? undefined, run_id: 'run_id' in receipt ? receipt.run_id : undefined }
@@ -523,10 +531,10 @@ export class OnsenClient {
   private pendingResultFor(line: ItemReport): boolean { return !this.receiptsFor(line, true).next().done }
 
   private discardMissingFor(receipt: ResultLine): void {
-    if (missingReceipt(receipt.body.result)) return
+    if (!receipt.body.result || generatedMissing(receipt)) return
     for (const [key, entry] of Object.entries(this.scheduled)) {
       const old = entry.receipt
-      if (!old || !missingReceipt(old.body.result)) continue
+      if (!old || !generatedMissing(old)) continue
       const line = { item_id: 'claim' in old ? old.claim?.item_id : undefined,
         resultFor: resultIds(old) }
       if (!resultForReport(receipt, line)) continue
@@ -543,8 +551,8 @@ export class OnsenClient {
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean {
     for (const { receipt, awaitingLateReceipt } of Object.values(this.scheduled)) {
       if (!receipt || !('run_id' in receipt) || receipt.run_id !== run || receipt.missingForMain !== session) continue
-      if (!missingReceipt(receipt.body.result)) continue
-      const { missingForMain, claim, ...original } = receipt
+      if (!generatedMissing(receipt)) continue
+      const { missingForMain, missingReceipt, claim, ...original } = receipt
       return this.recordCall({ ...original, ...(awaitingLateReceipt ? {} : { claim }), idem: `call:run:${run}:result`, body: { result } })
     }
     return false
@@ -578,8 +586,8 @@ export class OnsenClient {
     if (entry.receipt && entry.putStatus !== 200 && !entry.archived) {
       if (!force && Date.now() < (this.scheduledRetry.get(claim) ?? 0)) return
       const receipt = entry.receipt
-      if (entry.completion && missingReceipt(receipt.body.result)) {
-        const actual = [...this.receiptsFor(entry.completion, false)].find(c => !missingReceipt(c.body.result))
+      if (entry.completion && generatedMissing(receipt)) {
+        const actual = [...this.receiptsFor(entry.completion, false)].find(c => !generatedMissing(c))
         if (actual) {
           this.discardMissingFor(actual)
           this.saveScheduled()
@@ -604,7 +612,7 @@ export class OnsenClient {
             this.saveScheduled()
           }
           return
-        } else if (!missingReceipt(receipt.body.result) && missingReceipt(r.json?.data?.result)) {
+        } else if (!missingReceiptBody(receipt.body.result) && missingReceiptBody(r.json?.data?.result)) {
           // Some Core versions return 200 with the first result, even for a later correcting PUT.
           this.scheduledRetry.set(claim, Date.now() + 5000)
           if (!entry.correctionRefused) {
@@ -738,7 +746,7 @@ export class OnsenClient {
   }
   recordItemReport(line: ItemReport, missingReceiptLine?: ItemResultLine): boolean {
     const key = scheduleKey(line.item_id, line.body.claim_id)
-    if (missingReceiptLine && [...this.receiptsFor(line, false)].some(c => !missingReceipt(c.body.result))) missingReceiptLine = undefined
+    if (missingReceiptLine && [...this.receiptsFor(line, false)].some(c => !generatedMissing(c))) missingReceiptLine = undefined
     if (line.body.outcome === 'completed') {
       const pending = this.receiptsFor(line, true).next().value
       if (line.waitForResult || this.scheduled[key] || pending) {
@@ -787,7 +795,7 @@ export class OnsenClient {
       delete entry.archived
       delete entry.rejection
     }
-    if (Object.values(this.scheduled).some(e => missingReceipt(e.receipt?.body.result))) {
+    if (Object.values(this.scheduled).some(e => generatedMissing(e.receipt))) {
       for (const { receipt } of Object.values(this.scheduled)) if (receipt) this.discardMissingFor(receipt)
     }
     this.linesFile = join(cfg.dir, 'lines.json')
@@ -911,6 +919,8 @@ export class OnsenClient {
   /** WO-175: one moment of a Call (onsen-status.ts CallFacts), PUT /v1/calls/<id>/state when the spool reaches it. false = not spooled */
   recordBlocked(r: BlockedReceipt): boolean { return this.append({ k: 'blocked', r }) }
   recordCall(c: ResultLine): boolean {
+    // A real receipt can quote the same sentence as the fallback.
+    if ('claim' in c && c.claim && missingReceiptBody(c.body.result)) c = { ...c, missingReceipt: false }
     // A pull receipt stays on the original FIFO even if delivery mode changes before sync.
     const takeResult = c.body.result && this.cfg.takingItems?.()
     const ok = 'claim' in c && c.claim ? this.recordTakeReceipt(scheduleKey(c.claim.item_id, c.claim.claim_id), c)

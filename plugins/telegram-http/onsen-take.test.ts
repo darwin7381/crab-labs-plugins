@@ -2177,8 +2177,10 @@ test('a second claim waits for the first claim’s peer Call result across a res
   expect(beforeReport.filter(c => c.path === '/v1/calls/' + call + '/state')).toHaveLength(3)
 })
 
-test('a retaken schedule uses the actual receipt from the previous claim', async () => {
-  const r = rig(), call = '218', run = '823', result = { outcome: 'ok', body: { format: 'markdown' as const, text: 'verified by A' } }
+test.each(['actual summary', 'verbatim missing-receipt sentence'])('a retaken schedule uses the actual receipt from the previous claim (%s)', async content => {
+  const r = rig(), call = '218', run = '823'
+  const result = content === 'actual summary' ? { outcome: 'ok', body: { format: 'markdown' as const, text: 'verified by A' } }
+    : { body: { format: 'markdown' as const, text: '排程 run 823 正常結束，沒有回執。' } }
   await r.mode.probe()
   const row = r.f.add('schedule-retaken', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
   r.f.scheduleCalls.set(call, { id: call, run, result: null })
@@ -2196,7 +2198,9 @@ test('a retaken schedule uses the actual receipt from the previous claim', async
   expect(row.state).toBe('claimed')
   await new OnsenClient(r.client.cfg).syncNow(true)
   expect(row.state).toBe('completed')
-  expect(r.f.calls.filter(c => c.path === '/v1/calls/' + call + '/state').map(c => c.body.result)).toEqual([result, result, result])
+  const puts = r.f.calls.filter(c => c.path === '/v1/calls/' + call + '/state')
+  expect(puts.map(c => c.body.result)).toEqual([result, result, result])
+  expect(puts.every(c => c.key === 'call:run:823:result')).toBe(true)
 })
 
 test('a late receipt survives a 200 that echoes the missing receipt and corrects it after restart', async () => {

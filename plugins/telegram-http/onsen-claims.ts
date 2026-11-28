@@ -292,6 +292,7 @@ export class Claims implements ClaimStore {
     // The result and completion enter one durable record. A filed receipt always wins.
     const missing = line.waitForResult ? this.resultLine(id, row, { body: { format: 'markdown', text: missingReceiptText(row.run_id) } }) : undefined
     if (missing) {
+      missing.missingReceipt = true
       missing.idem += ':missing'
       if (row.session_id === 'main' && row.registry_session) missing.missingForMain = row.registry_session
     }
