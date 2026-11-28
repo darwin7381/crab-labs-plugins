@@ -16,8 +16,11 @@ export class BackgroundAgents {
   private ino = 0
   private offset = 0
   private mtime = 0
+  private boundary = Buffer.alloc(0)
   private decoder = new StringDecoder('utf8')
-  private partial = ''
+  private partial: string[] = []
+  private malformed = false
+  private dispatched = new Set<string>()
   private pending = new Map<string, Dispatch>()
 
   read(dir: string | null, sid: string | null): IdleAgents | null {
@@ -28,24 +31,56 @@ export class BackgroundAgents {
       fd = openSync(file, 'r')
       const st = fstatSync(fd)
       if (!st.isFile()) return null
-      if (file !== this.file || st.ino !== this.ino || st.size < this.offset || (st.size === this.offset && st.mtimeMs !== this.mtime)) {
+      const changed = st.size !== this.offset || st.mtimeMs !== this.mtime
+      let reset = file !== this.file || st.ino !== this.ino || st.size < this.offset || (changed && (this.malformed || st.size === this.offset))
+      if (!reset && st.size > this.offset && this.boundary.length) {
+        // A truncate and regrow between polls can keep both the inode and a size above the cursor.
+        const previous = Buffer.allocUnsafe(this.boundary.length)
+        reset = readSync(fd, previous, 0, previous.length, this.offset - previous.length) !== previous.length || !previous.equals(this.boundary)
+      }
+      if (reset) {
         this.file = file
         this.ino = st.ino
         this.offset = 0
-        this.partial = ''
+        this.boundary = Buffer.alloc(0)
+        this.partial = []
+        this.malformed = false
         this.decoder = new StringDecoder('utf8')
+        this.dispatched.clear()
         this.pending.clear()
       }
       this.mtime = st.mtimeMs
+      if (this.malformed) return null
       if (this.offset < st.size) {
         const buf = Buffer.allocUnsafe(Math.min(256 * 1024, st.size - this.offset))
         while (this.offset < st.size) {
           const n = readSync(fd, buf, 0, Math.min(buf.length, st.size - this.offset), this.offset)
           if (!n) throw new Error('transcript shortened during read')
           this.offset += n
-          const lines = (this.partial + this.decoder.write(buf.subarray(0, n))).split('\n')
-          this.partial = lines.pop()!
-          for (const line of lines) if (line.trim()) this.record(JSON.parse(line), sub)
+          if (this.offset === st.size) this.boundary = Buffer.from(buf.subarray(Math.max(0, n - 128), n))
+          const lines = this.decoder.write(buf.subarray(0, n)).split('\n')
+          const tail = lines.pop()!
+          if (lines.length && this.partial.length) {
+            lines[0] = this.partial.join('') + lines[0]
+            this.partial = []
+          }
+          if (tail) this.partial.push(tail)
+          for (const line of lines) {
+            if (!line.trim()) continue
+            let row
+            try { row = JSON.parse(line) } catch {
+              this.malformed = true
+              this.offset = st.size
+              return null
+            }
+            this.record(row, sub)
+          }
+        }
+        // A complete final JSONL record may omit its trailing newline.
+        if (this.partial.at(-1)?.trimEnd().endsWith('}')) {
+          let row
+          try { row = JSON.parse(this.partial.join('')) } catch {}
+          if (row) { this.record(row, sub); this.partial = [] }
         }
       }
       return this.summary(sub)
@@ -61,7 +96,8 @@ export class BackgroundAgents {
     if (row.type === 'assistant' && Array.isArray(content)) {
       for (const b of content) {
         if (b?.type === 'tool_use' && (b.name === 'Agent' || b.name === 'Task') && b.input?.run_in_background === true
-          && typeof b.id === 'string' && !this.pending.has(b.id)) {
+          && typeof b.id === 'string' && !this.dispatched.has(b.id)) {
+          this.dispatched.add(b.id)
           this.pending.set(b.id, { description: descriptionOf(b.input.description), agentId: null })
         }
       }
@@ -73,8 +109,8 @@ export class BackgroundAgents {
       for (const b of results) {
         const d = this.pending.get(b.tool_use_id)
         if (!d) continue
-        if (b.is_error) { this.pending.delete(b.tool_use_id); continue }
         const result = results.length === 1 ? row.toolUseResult : null
+        if (b.is_error || result?.status === 'completed') { this.pending.delete(b.tool_use_id); continue }
         const id = result?.agentId ?? /\bagentId:\s*([\w-]+)/.exec(textOf(b.content).join('\n'))?.[1]
         if (fileId(id)) d.agentId = id
         if (!d.description) d.description = descriptionOf(result?.description)
@@ -85,16 +121,16 @@ export class BackgroundAgents {
     const queued = row.type === 'attachment' && row.attachment?.type === 'queued_command'
     if (row.type !== 'user' && !queued) return
     const origin = (queued ? row.attachment.origin : row.origin)?.kind
-    if ((origin && origin !== 'task-notification') || row.promptSource === 'user') return
+    if ((origin && origin !== 'task-notification') || row.turnOrigin === 'human' || row.promptSource === 'typed' || row.promptSource === 'user') return
     for (const text of textOf(queued ? row.attachment.prompt : content)) {
-      const notice = typeof text === 'string' && /^\s*<task-notification>\s*<task-id>([\w-]+)<\/task-id>\s*(?:<tool-use-id>([^<>]+)<\/tool-use-id>\s*)?<status>(?:completed|failed|killed|stopped|cancelled)<\/status>/.exec(text)
-      if (!notice) continue
-      const [, id, tool] = notice
+      if (typeof text !== 'string' || !text.trimStart().startsWith('<task-notification>')) continue
+      // Older envelopes also have an output-file in the header. Never interpret tags quoted in the child's result.
+      const header = text.split(/<summary>|<result>|<\/task-notification>/, 1)[0]!
+      const id = /<task-id>([\w-]+)<\/task-id>/.exec(header)?.[1]
+      if (!id || !/<status>(?:completed|failed|killed|stopped|cancelled)<\/status>/.test(header)) continue
+      const tool = /<tool-use-id>([^<>]+)<\/tool-use-id>/.exec(header)?.[1]
+        ?? [...this.pending].find(([, d]) => d.agentId === id)?.[0] ?? this.meta(sub, id)?.toolUseId
       if (tool) this.pending.delete(tool)
-      else {
-        const dispatch = [...this.pending].find(([, d]) => d.agentId === id)?.[0] ?? this.meta(sub, id!)?.toolUseId
-        if (dispatch) this.pending.delete(dispatch)
-      }
     }
   }
 
