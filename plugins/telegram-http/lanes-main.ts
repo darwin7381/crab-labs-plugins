@@ -257,27 +257,37 @@ export function createMain(E: MainEnv) {
   /** Fold receipts the daemon missed before timers, gen replacement or an idle reading can cut them. */
   function recoverMainClaims(g: Row): void {
     const receiver = E.itemReceiver?.()
-    if (!receiver || !g.transcript_path) return
+    if (!receiver) return
     const rows = items(r => (r.gen === g.id || !r.gen && r.state === 'queued' && forGen(r, g))
       && ['queued', 'offered', 'bound'].includes(r.state)
       && r.onsen_items?.some((ref: ItemRef) => receiver.claims.owns(ref.onsen_item_id, ref.onsen_version)))
     if (!rows.length) return
     const prompts = new Set<string>(rows.filter(r => r.prompt_id).map(r => r.prompt_id))
-    const { received, stopped } = transcriptStops(g.transcript_path, g.session_id, prompts, new Set(rows.map(r => r.id)))
+    const after = new Map(rows.map(r => [r.id, Math.max(Date.parse(r.created),
+      ...r.onsen_items.filter((ref: ItemRef) => receiver.claims.owns(ref.onsen_item_id, ref.onsen_version))
+        .map((ref: ItemRef) => receiver.claims.takenAt(ref.onsen_item_id)))]))
+    const { received, receivedAt, stopped, endedFor } = transcriptStops(g.transcript_path ?? '', g.session_id, prompts, after)
+    const activePrompt = g.prompt_id
+    let finishedActive = false
     for (const r of rows) {
-      const prompt = r.prompt_id || received.get(r.id)
-      if (!prompt) continue
+      const receipt = received.get(r.id), prompt = r.prompt_id || receipt
+      const boundAt = Math.max(after.get(r.id)!, Date.parse(r.bound_at ?? r.created), receivedAt.get(r.id) ?? 0)
+      // A tool boundary journals the exact rows returned to its prompt. A stream offer
+      // can instead be bound by an unrelated prompt hook, so it needs its own receipt.
+      const at = receipt ? endedFor.get(r.id) : r.state === 'bound' && r.via_pull && prompt ? stopped.get(prompt) : undefined
+      if (!prompt || (receipt && receipt !== prompt) || typeof at !== 'number' || !(at >= boundAt)) {
+        endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')
+        continue
+      }
       if (r.state !== 'bound') {
         receiver.bind(r.onsen_items, 'main', prompt, g.session_id)
-        J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: r.created })
-        if (!g.prompt_id) setMain(g, 'in_turn', { prompt_id: prompt, stopped_prompt: null })
+        J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: new Date(boundAt).toISOString() })
       }
-      const at = stopped.get(prompt)
-      if (at === undefined || at < Date.parse(r.bound_at ?? r.created)) continue
-      receiver.claims.finalStop(g.session_id, prompt)
+      receiver.claims.finalStop(g.session_id, prompt, r.onsen_items)
       closeItem(r, { received: 'stop' })
-      if (g.prompt_id === prompt) setMain(g, 'idle', { prompt_id: null, stopped_prompt: prompt, tool_open: null, cut_turn: null })
+      if (activePrompt === prompt) finishedActive = true
     }
+    if (finishedActive) setMain(g, 'idle', { prompt_id: null, stopped_prompt: activePrompt, tool_open: null, cut_turn: null })
   }
   /** boot: fold done by the caller (journal.load); pick the live gen */
   function initMain(): void {

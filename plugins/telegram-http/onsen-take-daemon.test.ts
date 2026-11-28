@@ -204,9 +204,9 @@ test('E3: a daemon missing the main Stop finishes the original claim after lease
   await d.restart(() => {
     const timestamp = new Date().toISOString()
     for (const record of [
-      { type: 'user', promptId: turn, message: { content: '<channel did="' + offers[0].meta.did + '">offline-stop</channel>' } },
-      { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Finished' }] } },
-      { type: 'system', subtype: 'stop_hook_summary', hookErrors: [] },
+      { type: 'user', uuid: 'input', promptId: turn, message: { content: '<channel source="telegram" did="' + offers[0].meta.did + '">offline-stop</channel>' } },
+      { type: 'assistant', uuid: 'output', parentUuid: 'input', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Finished' }] } },
+      { type: 'system', parentUuid: 'output', subtype: 'stop_hook_summary', hookErrors: [] },
     ]) appendFileSync(transcript, JSON.stringify({ ...record, timestamp, sessionId: sid }) + '\n')
     d.f.advance(46_000)
   })
@@ -222,8 +222,8 @@ test('E3: recover a delivered claim whose prompt hook also ran while the daemon 
   await d.restart(() => {
     const timestamp = new Date().toISOString()
     for (const record of [
-      { type: 'user', promptId: turn, message: { content: '<channel did="' + offers[0].meta.did + '">missed-intake</channel>' } },
-      { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
+      { type: 'user', uuid: 'input', promptId: turn, message: { content: '<channel source="telegram" did="' + offers[0].meta.did + '">missed-intake</channel>' } },
+      { type: 'assistant', uuid: 'output', parentUuid: 'input', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
     ]) appendFileSync(transcript, JSON.stringify({ ...record, timestamp, sessionId: sid }) + '\n')
   })
   await waitFor(() => row.state === 'completed', 12000)
@@ -231,6 +231,54 @@ test('E3: recover a delivered claim whose prompt hook also ran while the daemon 
   expect(row.response_message_ids).toEqual([])
   expect(offers.filter(n => n.content.includes(row.id))).toHaveLength(1)
 }, 20000)
+
+test('restart cuts an incomplete delivery quoted by a later task that ended', async () => {
+  const { d, row, transcript, sid, offers } = await activePerson('quoted-offline', false)
+  const first = { type: 'user', uuid: 'ua', promptId: 'A', message: { content: '<channel source="telegram" did="' + offers[0].meta.did + '">work</channel>' } }
+  const claim = row.claim!.id
+  await d.restart(() => {
+    const records = [first, { type: 'assistant', uuid: 'tool', parentUuid: 'ua', message: { stop_reason: 'tool_use' } },
+      { type: 'user', uuid: 'ub', promptId: 'B', message: { content: '<task-notification>' + first.message.content + '</task-notification>' } },
+      { type: 'assistant', parentUuid: 'ub', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'task done' }] } }]
+    for (const record of records) appendFileSync(transcript, JSON.stringify({ sessionId: sid, timestamp: new Date().toISOString(), ...record }) + '\n')
+  })
+  await waitFor(() => d.f.history.some(h => h.body.claim_id === claim && h.body.outcome === 'cut_person'))
+  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['cut_person'])
+}, 16000)
+
+test('a bound stream offer cannot borrow the ending of an unrelated typed prompt', async () => {
+  const { d, row, transcript, sid, hook } = await activePerson('unconfirmed-offer', false)
+  const claim = row.claim!.id
+  await hook('UserPromptSubmit', { prompt_id: 'typed', dids: [] })
+  await waitFor(() => row.claim?.session_id === 'main')
+  await d.restart(() => {
+    for (const record of [{ type: 'user', uuid: 'other', promptId: 'typed', message: { content: 'unrelated question' } },
+      { type: 'assistant', parentUuid: 'other', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'answered' }] } }])
+      appendFileSync(transcript, JSON.stringify({ sessionId: sid, timestamp: new Date().toISOString(), ...record }) + '\n')
+  })
+  await waitFor(() => d.f.history.some(h => h.body.claim_id === claim && h.body.outcome === 'cut_person'))
+  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['in_session', 'cut_person'])
+}, 16000)
+
+test('recovering one row never stops a later intake in the same prompt', async () => {
+  const { d, row, transcript, sid, turn, hook, offers } = await activePerson('early-intake')
+  const firstClaim = row.claim!.id, at = new Date().toISOString()
+  await Bun.sleep(30)
+  const late = d.f.add('later-intake')
+  await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.onsen_items?.some((ref: any) => ref.onsen_item_id === late.id)))
+  await hook('PostToolUse', { tool_name: 'Bash' })
+  await waitFor(() => late.claim?.session_id === 'main')
+  const secondClaim = late.claim!.id
+  await d.restart(() => {
+    for (const record of [{ type: 'user', uuid: 'u', promptId: turn, message: { content: '<channel source="telegram" did="' + offers[0].meta.did + '">early-intake</channel>' } },
+      { type: 'assistant', parentUuid: 'u', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } }])
+      appendFileSync(transcript, JSON.stringify({ sessionId: sid, timestamp: at, ...record }) + '\n')
+  })
+  await waitFor(() => row.state === 'completed', 10000)
+  const outcomes = (claim: string) => d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)
+  expect(outcomes(firstClaim)).toEqual(['in_session', 'completed'])
+  expect(outcomes(secondClaim)).toEqual(['in_session', 'cut_person'])
+}, 22000)
 
 test('a mid-turn arrival and the original message each complete with only their own quote-reply', async () => {
   const { d, row: first, client, hook, stop, entry } = await activePerson('original-message')
@@ -873,17 +921,18 @@ test('a daemon restart folds the steer receipt into the interrupted run and repo
 }, 12000)
 
 test('E3: a recovered lane finishes only the run identified in its transcript', async () => {
-  const d = await daemon({ LANES_MAX: '1' }, 200, scriptedLane)
+  const d = await daemon({ LANES_MAX: '1' }, 200, root => { writeFileSync(join(root, 'capture-input'), ''); return scriptedLane(root) })
   const row = d.f.add('lane-offline-stop', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] offline', line: 'call' } })
   await waitFor(() => d.f.history.some(h => h.item_id === row.id && h.body.outcome === 'in_session'))
   const claim = row.claim!, lane = JSON.parse(readFileSync(join(d.lanes, 'state.json'), 'utf8')).lanes[claim.session_id!]
   const event = d.journal().find(r => r.rec === 'run' && r.ev?.onsen_items?.some((ref: any) => ref.onsen_item_id === row.id)).event
+  await waitFor(() => existsSync(join(d.root, 'input')))
   d.f.mode(409)
   await d.restart(() => {
     mkdirSync(join(lane.transcript, '..'), { recursive: true })
     for (const r of [
-      { type: 'user', uuid: randomUUID(), message: { content: '[車道事件 ' + event + '｜來源 mesh]\nwork' } },
-      { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
+      { type: 'user', uuid: 'input', message: { content: readFileSync(join(d.root, 'input'), 'utf8') } },
+      { type: 'assistant', parentUuid: 'input', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
     ]) appendFileSync(lane.transcript, JSON.stringify({ sessionId: lane.session_id, timestamp: new Date().toISOString(), ...r }) + '\n')
   })
   await waitFor(() => d.f.history.some(h => h.item_id === row.id && h.body.outcome !== 'in_session'))

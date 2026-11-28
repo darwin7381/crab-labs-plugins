@@ -1,6 +1,7 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
+import { createHash } from 'node:crypto'
 import { join } from 'path'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
 import { OnsenClient, roamerMember, scheduledResult } from './onsen-client.ts'
@@ -16,19 +17,29 @@ import { Registry, REGISTRY_SETTLE_MS } from './onsen-status.ts'
 
 const clean: Array<() => void> = []
 afterEach(() => { while (clean.length) clean.pop()!() })
-test('offline recovery attributes the final assistant or Stop to its own prompt and delivery', () => {
+test('restart receipts follow their outer input, parent branch and first uninterrupted ending', () => {
   const dir = mkdtempSync(join(tmpdir(), 'stop-transcript-')), file = join(dir, 'main.jsonl')
   clean.push(() => rmSync(dir, { recursive: true, force: true }))
-  const input = (promptId: string, content = '') => ({ type: 'user', promptId, message: { content } })
-  const last = { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'finished' }] } }
-  const records = [input('interrupted'), { ...last, isApiErrorMessage: true }, { ...last, isSidechain: true },
-    input('blocked'), last, { type: 'system', subtype: 'stop_hook_summary', hookErrors: ['continue'] },
-    input('unfinished'), last, { type: 'assistant', message: { stop_reason: 'tool_use' } },
-    input('unrelated'), last, input('received', '<channel did="m-first,m-second">work</channel>'), last]
-  writeFileSync(file, records.map(r => JSON.stringify({ sessionId: 'main', timestamp: new Date().toISOString(), ...r })).join('\n'))
-  const { received, stopped } = transcriptStops(file, 'main', new Set(['interrupted', 'blocked', 'unfinished']), new Set(['m-second']))
-  expect([...received]).toEqual([['m-second', 'received']])
-  expect([...stopped.keys()]).toEqual(['received'])
+  const channel = (id: string) => '<channel source="telegram" did="' + id + '">work</channel>'
+  const user = (id: string, content = '') => ({ type: 'user', uuid: id, promptId: id, message: { content } })
+  const end = (id: string, parent: string) => ({ type: 'assistant', uuid: id, parentUuid: parent, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } })
+  const records = [
+    user('A', channel('m-A')), user('B', '<task-notification>' + channel('m-A') + '</task-notification>'),
+    end('wrong-branch', 'A'), end('B-end', 'B'),
+    user('blocked'), end('candidate', 'blocked'), { type: 'system', parentUuid: 'candidate', subtype: 'stop_hook_summary', hookErrors: ['continue'] },
+    user('C'), { type: 'queue-operation', operation: 'remove' },
+    { type: 'attachment', uuid: 'absorb', parentUuid: 'C', attachment: { type: 'queued_command', prompt: channel('m-C') } },
+    end('C-end', 'absorb'), { type: 'system', parentUuid: 'C-end', subtype: 'stop_hook_summary', hookErrors: [] },
+    user('quote', 'quoted lane:\n[車道事件 e1｜來源 mesh]\nwork'), end('quote-end', 'quote'),
+  ]
+  const base = Date.now()
+  writeFileSync(file, records.map((r, i) => JSON.stringify({ sessionId: 'main', timestamp: new Date(base + (i === 9 ? 3 : i)).toISOString(), ...r })).join('\n'))
+  const { received, receivedAt, stopped } = transcriptStops(file, 'main', new Set(['A', 'B', 'blocked']), new Map([['m-A', base], ['m-C', base]]), { event: 'e1', sentAt: base, hash: createHash('sha256').update('[車道事件 e1｜來源 mesh]\nwork').digest('hex') })
+  expect([...received]).toEqual([['m-A', 'A'], ['m-C', 'C']])
+  expect(receivedAt.get('m-C')).toBe(base + 8)
+  const retry = transcriptStops(file, 'main', new Set(), new Map([['m-C', base + 9]]))
+  expect(retry.received.has('m-C')).toBe(false)
+  expect([...stopped]).toEqual([['B', base + 3], ['C', base + 10]])
 })
 
 async function until(ok: () => boolean, ms = 1500) {

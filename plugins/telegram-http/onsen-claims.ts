@@ -98,6 +98,7 @@ export class Claims implements ClaimStore {
     this.pollOffset = offset
   }
   held(): string[] { return Object.keys(this.rows) }
+  takenAt(id: string): number { return Date.parse(this.rows[id]?.taken_at ?? '') }
   claimForTurn(id: string, turn: string): string | undefined {
     const row = this.rows[id]
     return row?.turn === turn ? row.claim_id : undefined
@@ -301,9 +302,10 @@ export class Claims implements ClaimStore {
     }
     if (changed) this.save()
   }
-  finalStop(session: string, turn: string): void {
+  finalStop(session: string, turn: string, refs?: ItemRef[]): void {
     let updated = false
-    for (const row of Object.values(this.rows)) {
+    const rows = refs ? refs.filter(ref => this.owns(ref.onsen_item_id, ref.onsen_version)).map(ref => this.rows[ref.onsen_item_id]!) : Object.values(this.rows)
+    for (const row of rows) {
       if (localSession(row) !== session) continue
       if (row.stop?.turn !== turn && (row.turn === turn || row.last_outcome === 'background')) { row.stop = { turn, at: this.now() }; updated = true }
     }

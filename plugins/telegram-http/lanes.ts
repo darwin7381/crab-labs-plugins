@@ -3888,10 +3888,9 @@ function restoreRuns(): void {
       restartLedger({ id: it.lane, thread: lane?.thread ?? null }, it.ev.id, String(r.run ?? '?'), p, 'unknown', 'daemon 重啟時這一趟還在跑，被切斷')
     const resumable = !!lane?.transcript && existsSync(lane.transcript)
     if (lane && resumable) lane.runs += 1
-    if (resumable && runEvents(it).some(ev => ev.onsen_items?.some(ref => itemReceiver?.claims.owns(ref.onsen_item_id, ref.onsen_version)))) {
-      const { received, stopped } = transcriptStops(lane.transcript, lane.session_id, new Set(), new Set(), it.ev.id, Date.parse(r.created))
-      const prompt = received.get(it.ev.id)
-      if (prompt && stopped.has(prompt)) {
+    if (resumable && Number.isFinite(r.prompt_sent_at) && r.prompt_hash && !it.steered?.some(ev => ev.onsen_items?.length) && runEvents(it).some(ev => ev.onsen_items?.some(ref => itemReceiver?.claims.owns(ref.onsen_item_id, ref.onsen_version)))) {
+      const { endedFor } = transcriptStops(lane.transcript, lane.session_id, new Set(), new Map(), { event: it.ev.id, sentAt: r.prompt_sent_at, hash: r.prompt_hash })
+      if (endedFor.has(it.ev.id)) {
         it.run = r.run
         itemReceiver!.bind(runEvents(it).flatMap(ev => ev.onsen_items ?? []), lane.id, r.run)
         endRun(it, 'normal', { run: r.run, restored: true })
@@ -5424,7 +5423,8 @@ function startRun(it: QItem, acquired = false): void {
   const bc = runBoundary()                                                  // WO-125 (A): this run's boundary card; its length is the digest's reminder (A.4)
   if (bc) S.boundary = { hash: bc.hash, lines: bc.lines, source: bc.source }
   const chat = chatForRun(lane, takeMainChat(it))                           // WO-144: the conversation block fetched for this run (pump); WO-148: a resumed session gets only what is new
-  const args = ['-p', runPrompt(it, lane, cardUpdate, bc, chat), '--model', lm.model, ...sess]
+  const prompt = runPrompt(it, lane, cardUpdate, bc, chat)
+  const args = ['-p', prompt, '--model', lm.model, ...sess]
   args.push('--strict-mcp-config', '--mcp-config', mcpCfg,
     '--append-system-prompt-file', laneSystemPromptFile(lane.kind),        // 002l (D15): card + CLAUDE.md context + memory index, one file per kind
     '--settings', join(LANES_DIR, 'lane-settings.json'), '--setting-sources', 'project,local',   // the plugin's lane settings, never the user's (writeLaneSettings)
@@ -5436,7 +5436,7 @@ function startRun(it: QItem, acquired = false): void {
     ...laneAgentArgs(lane.kind).agents,                                  // 002k (K3): before the variadic --disallowedTools
     '--disallowedTools', 'AskUserQuestion', 'ExitPlanMode', ...laneAgentArgs(lane.kind).deny)
   it.state = 'leased'; it.attempts += 1; it.run = runId; it.not_before = undefined
-  runRec(it, 'leased', { run: runId })
+  runRec(it, 'leased', { run: runId, prompt_sent_at: Date.now(), prompt_hash: createHash('sha256').update(prompt).digest('hex') })
   const child = spawn(CLAUDE_BIN, args, { cwd: D.workspaceDir, env: { ...laneEnv(lane), LANE_RUN_TOKEN: token, LANES_HTTP_PORT: String(D.httpPort) }, stdio: ['ignore', 'pipe', 'pipe'] })
   const lockSid = sess.includes('--fork-session') ? '' : sess.includes('--resume') ? sess[sess.indexOf('--resume') + 1] : lane.session_id   // 002l (S0 item 2)
   if (lockSid && child.pid) { try { mkdirSync(join(LANES_DIR, 'run', 'sid'), { recursive: true }); writeFileSync(sidLock(lockSid), String(child.pid)) } catch {} }

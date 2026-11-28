@@ -1,6 +1,7 @@
 // The prompt hook's prompt_id is promptId on Claude's user records (including tool results).
 // Assistant blocks and Stop summaries usually have only the session ID and follow their input.
 import { closeSync, openSync, readSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { isGenuineAssistant } from './liveness.ts'
 
@@ -19,49 +20,87 @@ function* transcriptLines(path: string) {
   } finally { closeSync(fd) }
 }
 
-export function transcriptStops(path: string, session: string, prompts: Set<string>, deliveries: Set<string>, laneEvent?: string, since = 0) {
-  const received = new Map<string, string>(), stopped = new Map<string, number>()
-  let prompt = ''
+type Turn = { prompt: string; parents: Set<string>; lastAt: number; end?: number; interrupted: boolean }
+const channelSources = new Set(['telegram', 'telegram-http', 'agent-inbox', 'plugin:telegram-http:telegram-http', 'plugin:agent-inbox:agent-inbox'])
+
+/** Only the outer notification identifies a delivery. Its body and task notifications can quote other inputs. */
+function receipts(text: string): string[] {
+  const opening = /^<channel\s+([^>]+)>[\s\S]*<\/channel>$/.exec(text.trim())
+  if (!opening) return []
+  const source = /(?:^|\s)source="([^"]+)"/.exec(opening[1]!)?.[1]
+  if (!source || !channelSources.has(source)) return []
+  return /(?:^|\s)did="([^"]+)"/.exec(opening[1]!)?.[1]?.split(',') ?? []
+}
+
+export function transcriptStops(path: string, session: string, prompts: Set<string>, deliveries: ReadonlyMap<string, number>, lane?: { event: string; sentAt: number; hash: string }) {
+  const bound = new Map<string, Turn>(), inputs = new Map<string, { turn: Turn; at: number }>()
+  const ambiguous = new Set<string>()
+  let turn: Turn | undefined
   try {
     for (const line of transcriptLines(path)) {
       let r
-      try { r = JSON.parse(line) } catch { continue }
-      if (!r || r.isSidechain || (r.sessionId ?? r.session_id ?? session) !== session) continue
+      try { r = JSON.parse(line) } catch { if (line.trim() && turn) turn.interrupted = true; continue }
+      if (!r || r.isSidechain || (r.sessionId ?? r.session_id) !== session) continue
       const at = Date.parse(r.timestamp)
-      if (at < since) continue
-      if (r.type === 'user') {
-        const content = r.message?.content
-        const blocks = Array.isArray(content) ? content : []
-        const toolResult = blocks.some(b => b.type === 'tool_result')
-        if (!toolResult || !prompt) prompt = r.promptId ?? r.uuid ?? ''
-        else if (r.promptId && !laneEvent) prompt = r.promptId
-        if (!prompt) continue
-        // A claim may already be on the stream when the daemon misses UserPromptSubmit.
-        // Only the channel envelope carries the delivery receipt. Tool output can quote it.
-        const text = typeof content === 'string' ? content : blocks.filter(b => b.type === 'text').map(b => b.text).join('\n')
-        if (laneEvent && !toolResult && text.split('\n').some(line => line.startsWith('[車道事件 ' + laneEvent + '｜'))) {
-          received.set(laneEvent, prompt)
-          prompts.add(prompt)
+      if (!Number.isFinite(at) || (lane && at < lane.sentAt)) continue
+      const failure = r.type === 'system' && ['stop_failure', 'api_error', 'compact_boundary', 'interrupted'].includes(r.subtype)
+      if (failure && turn && !r.parentUuid && !r.promptId) turn.interrupted = true
+      const queued = r.type === 'attachment' && r.attachment?.type === 'queued_command'
+      const content = queued ? r.attachment.prompt : r.message?.content
+      const blocks = Array.isArray(content) ? content : []
+      const toolResult = blocks.some(b => b?.type === 'tool_result')
+      const user = r.type === 'user' && !toolResult
+      const input = typeof content === 'string' ? content : blocks.filter(b => b?.type === 'text').map(b => b.text).join('\n')
+      if (user || (queued && !turn)) {
+        const prompt = r.promptId || r.uuid
+        turn = prompt ? { prompt, parents: new Set(), lastAt: at, interrupted: false } : undefined
+        if (turn && prompts.has(prompt)) {
+          if (bound.has(prompt)) ambiguous.add(prompt)
+          else bound.set(prompt, turn)
         }
-        if (!toolResult && deliveries.size) for (const match of text.matchAll(/<channel\b[^>]*?\bdid="([^"]+)"[^>]*>/g)) {
-          for (const id of match[1]!.split(',')) if (deliveries.has(id)) {
-            received.set(id, prompt)
-            prompts.add(prompt)
-          }
+      } else if (turn) {
+        // A parent pointing into an earlier turn or sibling branch cannot prove this one stopped.
+        const linked = r.parentUuid ? turn.parents.has(r.parentUuid) : r.promptId === turn.prompt
+        if (!linked || (r.promptId && r.promptId !== turn.prompt)) {
+          // queue-operation has no parent: its remove time precedes insertion of a queued_command.
+          if (r.type === 'queue-operation' && r.operation === 'remove') turn.lastAt = Math.max(turn.lastAt, at)
+          continue
         }
-        stopped.delete(prompt)
-        continue
       }
-      if (!prompt || !prompts.has(prompt)) continue
-      if (r.type === 'assistant') {
-        stopped.delete(prompt)
-        if (Number.isFinite(at) && isGenuineAssistant(r) && ['end_turn', 'stop_sequence'].includes(r.message?.stop_reason)
-          && r.message?.content?.some?.((b: { type: string }) => b.type === 'text')) stopped.set(prompt, at)
+      if (!turn) continue
+      const semantic = user || queued || toolResult || r.type === 'assistant' || r.subtype === 'stop_hook_summary'
+      if (semantic) turn.parents.clear()
+      if (r.uuid) turn.parents.add(r.uuid)
+      const absorbed = queued ? Math.max(at, turn.lastAt) : at
+      turn.lastAt = Math.max(turn.lastAt, at)
+      if (user || queued) {
+        if (r.isCompactSummary || r.isVisibleInTranscriptOnly || /^\s*\[Request interrupted by user\b/i.test(input)) {
+          turn.interrupted = true
+          continue
+        }
+        const ids = receipts(input).filter(id => deliveries.has(id) && absorbed >= deliveries.get(id)!)
+        if (user && lane && createHash('sha256').update(input).digest('hex') === lane.hash) ids.push(lane.event)
+        for (const id of ids) if (!inputs.has(id)) inputs.set(id, { turn, at: absorbed })
+      } else if (r.type === 'assistant') {
+        const reason = r.message?.stop_reason
+        if (!isGenuineAssistant(r) || (reason && !['tool_use', 'end_turn', 'stop_sequence'].includes(reason))) turn.interrupted = true
+        if (['end_turn', 'stop_sequence'].includes(reason) && blocks.some(b => b?.type === 'text')) turn.end ??= at
+        else if (turn.end !== undefined) turn.interrupted = true
       } else if (r.type === 'system' && r.subtype === 'stop_hook_summary') {
-        if (r.hookErrors?.length || r.preventedContinuation || r.stopReason) stopped.delete(prompt)
-        else if (Number.isFinite(at)) stopped.set(prompt, at)
-      }
+        if (r.hookErrors?.length || r.preventedContinuation || r.stopReason) turn.interrupted = true
+        else turn.end ??= at
+      } else if ((toolResult && turn.end !== undefined) || failure) turn.interrupted = true
     }
-  } catch { received.clear(); stopped.clear() }
-  return { received, stopped }
+  } catch { inputs.clear(); bound.clear() }
+  const received = new Map<string, string>(), stopped = new Map<string, number>(), receivedAt = new Map<string, number>()
+  const endedFor = new Map<string, number>()
+  const record = (t: Turn) => { if (!ambiguous.has(t.prompt) && !t.interrupted && t.end !== undefined) stopped.set(t.prompt, t.end) }
+  for (const t of bound.values()) record(t)
+  for (const [id, { turn: t, at }] of inputs) {
+    if (bound.has(t.prompt) && bound.get(t.prompt) !== t) continue
+    received.set(id, t.prompt); receivedAt.set(id, at)
+    if (!t.interrupted && t.end !== undefined && t.end >= at) endedFor.set(id, t.end)
+    record(t)
+  }
+  return { received, receivedAt, stopped, endedFor }
 }

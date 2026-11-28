@@ -5,6 +5,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 
 const end = Date.now() + 10_000
 let boundary = 1
+if (existsSync('capture-input')) writeFileSync('input', process.argv[process.argv.indexOf('-p') + 1]!)
 while (!existsSync('release-lane') && Date.now() < end) {
   const file = 'hook-' + boundary
   if (existsSync(file)) {
