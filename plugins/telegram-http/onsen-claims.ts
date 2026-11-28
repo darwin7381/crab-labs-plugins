@@ -320,6 +320,10 @@ export class Claims implements ClaimStore {
     for (const row of Object.values(this.rows)) if (localSession(row) === session && row.stop?.turn === turn) { delete row.stop; updated = true }
     if (updated) this.save()
   }
+  completeMissingResult(id: string, claim: string): void {
+    const row = this.rows[id]
+    if (row?.claim_id === claim && row.in_session_at && this.owns(id)) this.complete(id, row)
+  }
   private complete(id: string, row: Claim): void {
     this.report(id, 'completed', { response_message_ids: row.replies ?? [] })
   }

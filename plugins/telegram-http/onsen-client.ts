@@ -121,6 +121,7 @@ export type ScheduledResultLine = { claim?: { item_id: string; claim_id: string 
   body: { state?: never; result: { outcome: string; body?: { format: 'markdown'; text: string } } } }
 type ResultRejection = { putId: string; said: string; code: string }
 type ResultLine = ScheduledResultLine | CallStateLine
+type PendingResult = { receipt?: ResultLine; completion?: ItemReport; accepted?: boolean; refused?: number; rejection?: ResultRejection; archived?: true; abandoned?: true }
 const resultTarget = (c: ResultLine) => 'run_id' in c ? 'scheduler run ' + c.run_id : 'Call ' + c.call_id
 
 export function scheduledResult(outcome: string, summary: string, steps?: Step[] | null): ScheduledResultLine['body']['result'] {
@@ -468,7 +469,7 @@ export class OnsenClient {
   private observers: Array<(line: SpoolLine) => void> = []
   /** WO-175: what became of the Call lines sent lately (idem → fate), and who waits for one not sent yet */
   // A claim's result gates only its own completion. Standalone results use separate FIFO keys.
-  private scheduled: Record<string, { receipt?: ResultLine; completion?: ItemReport; accepted?: boolean; refused?: number; rejection?: ResultRejection; abandoned?: true }> = Object.create(null)
+  private scheduled: Record<string, PendingResult> = Object.create(null)
   private legacyResults = new Set<string>()
   private scheduledFlights = new Map<string, Promise<void>>()
   private scheduledRetry = new Map<string, number>()
@@ -483,16 +484,17 @@ export class OnsenClient {
     const entry = this.scheduled[claim] ??= {}
     Object.assign(entry, patch)
     this.saveScheduled()
-    if (entry.abandoned && patch.completion) {
-      // Claims.report records the terminal intent just after this append. Retire it afterwards.
-      const completion = patch.completion
-      queueMicrotask(() => this.itemAck?.(completion, false))
-    } else this.kick()
+    this.kick()
     return true
+  }
+  private closeMissingClaim(entry: PendingResult): void {
+    const receipt = entry.receipt
+    if (!entry.completion && this.cfg.record && receipt && 'claim' in receipt && receipt.claim)
+      this.missingResult?.(receipt.claim.item_id, receipt.claim.claim_id)
   }
   private async syncScheduled(claim: string, force: boolean): Promise<void> {
     const entry = this.scheduled[claim]!
-    if (!entry.accepted) {
+    if (!entry.accepted && !entry.archived) {
       if (!entry.receipt || (!force && Date.now() < (this.scheduledRetry.get(claim) ?? 0))) return
       const receipt = entry.receipt
       const recoveringRejection = !!entry.rejection
@@ -521,24 +523,22 @@ export class OnsenClient {
         }
       }
       if (entry.rejection) {
+        this.closeMissingClaim(entry)
         try { this.archiveResult(claim, receipt, entry.rejection, recoveringRejection) }
         catch (e) {
           if (!this.scheduledRetry.has(claim)) this.cfg.log('warn', 'onsen: could not archive result ' + receipt.idem + ': ' + errText(e))
           this.scheduledRetry.set(claim, Date.now() + 5000)
           return
         }
-        entry.abandoned = true
+        entry.archived = true
         this.settleCall(receipt.idem, { fate: 'refused', status: 404, said: entry.rejection.said })
         delete entry.rejection
       }
       this.scheduledRetry.delete(claim)
       if (claim.startsWith('fifo:')) delete this.scheduled[claim]
       this.saveScheduled()
-      if (entry.abandoned) {
-        if (entry.completion) this.itemAck?.(entry.completion, false)
-        return
-      }
     }
+    // Only the Item report's own acknowledgment retires its in-session claim.
     if (!entry.completion) return
     const { waitForResult, ...line } = entry.completion
     if (!this.appendItemReport(line)) return
@@ -553,8 +553,11 @@ export class OnsenClient {
   private refusedReportEnd: number
   private itemAck?: (line: ItemReport, ok: boolean, row?: InboxItem) => void
 
-  watchItemReports(replay: (line: ItemReport) => void, ack: (line: ItemReport, ok: boolean, row?: InboxItem) => void): void {
+  private missingResult?: (id: string, claim: string) => void
+  watchItemReports(replay: (line: ItemReport) => void, ack: (line: ItemReport, ok: boolean, row?: InboxItem) => void,
+    missingResult?: (id: string, claim: string) => void): void {
     this.itemAck = ack
+    this.missingResult = missingResult
     this.itemReports = 0
     const pending = [...this.pendingReports()]
     // Upgrade a C2 FIFO which already contains both halves of a receipt.
@@ -569,9 +572,9 @@ export class OnsenClient {
       }
     }
     for (const { line } of pending) { this.itemReports++; replay(line.r) }
-    for (const entry of Object.values(this.scheduled)) if (entry.completion) {
-      if (entry.abandoned) ack(entry.completion, false)
-      else replay(entry.completion)
+    for (const entry of Object.values(this.scheduled)) {
+      if (entry.completion) replay(entry.completion)
+      else if (entry.archived || entry.rejection) this.closeMissingClaim(entry)
     }
   }
 
@@ -672,6 +675,12 @@ export class OnsenClient {
     this.rejected = join(cfg.dir, 'rejected.jsonl')
     try { Object.assign(this.scheduled, JSON.parse(readFileSync(join(cfg.dir, 'scheduled-results.json'), 'utf8'))) }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
+    // The previous ledger called a failed lookup abandoned too. Only an explicit Call ID
+    // proves that its 404 came from PUT. Recheck its archive or resume the lookup.
+    for (const entry of Object.values(this.scheduled)) if (entry.abandoned) {
+      delete entry.abandoned
+      if (entry.receipt?.call_id) entry.rejection = { putId: entry.receipt.call_id, said: 'not found', code: 'not_found' }
+    }
     this.linesFile = join(cfg.dir, 'lines.json')
     this.itemWrites = new ItemWrites(join(cfg.dir, 'item-ids'), cfg.agent, (...args) => this.request(...args))
   }
@@ -952,7 +961,11 @@ export class OnsenClient {
     const jobs = new Map<string, Promise<void>>()
     const startPending = () => {
       for (const [key, entry] of Object.entries(this.scheduled)) {
-        if (entry.abandoned || jobs.has(key)) continue
+        if (jobs.has(key)) continue
+        if (entry.archived && !entry.completion) {
+          this.closeMissingClaim(entry)
+          if (!entry.completion) continue
+        }
         let flight = this.scheduledFlights.get(key)
         if (!flight) {
           flight = this.syncScheduled(key, force)
@@ -981,7 +994,7 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    const active = Object.entries(this.scheduled).filter(([, entry]) => !entry.abandoned)
+    const active = Object.entries(this.scheduled).filter(([, entry]) => !entry.archived || entry.completion)
     const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
     try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }
   }
@@ -1122,7 +1135,9 @@ export class OnsenClient {
       for (const line of archived.split('\n')) {
         let record
         try { record = JSON.parse(line) } catch { continue }
-        if (record?.result_key === key && record.line?.r?.idem === receipt.idem) return
+        if (record?.line?.r?.idem !== receipt.idem) continue
+        if (record.result_key === key || (!record.result_key && record.line.r.call_id === refusal.putId
+          && record.why?.startsWith('abandoned ' + resultTarget(receipt) + ' result HTTP 404:'))) return
       }
       if (archived && !archived.endsWith('\n')) separator = '\n'
     }

@@ -55,7 +55,7 @@ function rig() {
   const file = join(dir, 'claims.json')
   let main: MainApi | undefined
   const claims = new Claims(file, client, (id, outcome) => { misses.push(id); main?.offerMissed(id, outcome) }, () => {}, f.now, id => main?.unboundOutcome(id) ?? 'not_taken')
-  client.watchItemReports(r => claims.replay(r), (...args) => claims.acknowledged(...args))
+  client.watchItemReports(r => claims.replay(r), (...args) => claims.acknowledged(...args), (id, claim) => claims.completeMissingResult(id, claim))
   const receiver = new ItemReceiver(mode, claims, time => deadlines.push(time))
   clean.push(() => { mode.stop(); claims.stop(); client.stop(); f.stop(); rmSync(dir, { recursive: true, force: true }) })
   const outcomes = (id: string) => f.history.filter(r => r.item_id === id).map(r => r.body.outcome)
@@ -2105,25 +2105,51 @@ test('an empty, malformed or refused run lookup keeps the result until the Call 
   expect(recovered.pendingBytes()).toBe(0)
 })
 
-test('J1: a missing scheduler result is abandoned once, across restart and a later Item completion', async () => {
+test.each([false, true])('a missing result closes its original Item across restart (completion already held: %s)', async early => {
   const r = rig()
   await r.mode.probe()
   const row = r.f.add('absent-run', 'schedule')
   await r.receiver.receive([itemRef(row)])
   r.claims.bind(row.id, 'main', 'turn')
   const receipt = { call_id: '999', run_id: '900001', event: 'run', idem: 'missing-run', body: { result: { outcome: 'failed' } } }
-  r.client.recordCall({ ...receipt, claim: { item_id: row.id, claim_id: row.claim!.id } })
+  const claim = row.claim!.id
+  r.client.recordCall({ ...receipt, claim: { item_id: row.id, claim_id: claim } })
+  if (early) r.claims.report(row.id, 'completed')
   await r.sync()
-  r.claims.report(row.id, 'completed')
-  await r.sync()
+  expect(row.state).toBe('completed')
+  expect(r.claims.report(row.id, 'completed')).toBe(false) // late Stop cannot report it again
   const client = new OnsenClient(r.client.cfg)
   client.watchItemReports(l => r.claims.replay(l), (...args) => r.claims.acknowledged(...args))
   await client.syncNow(true)
   expect(r.claims.held()).not.toContain(row.id)
-  expect(r.outcomes(row.id)).toEqual(['in_session'])
+  expect(r.f.history.filter(h => h.item_id === row.id).map(h => [h.body.claim_id, h.body.outcome])).toEqual([[claim, 'in_session'], [claim, 'completed']])
+  r.f.advance(46_000)
+  expect(row.state).toBe('completed')
+  expect((await r.receiver.receive([itemRef(row)])).given.size).toBe(0)
   expect(client.pendingBytes()).toBe(0)
   expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned scheduler run 900001'))).toHaveLength(1)
   expect(r.f.calls.filter(c => c.path === '/v1/calls/999/state')).toHaveLength(1)
+})
+
+test('an old abandoned result with a held completion finishes the original claim on upgrade', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const row = r.f.add('upgraded', 'schedule')
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'turn')
+  await r.sync()
+  const claim = row.claim!.id, key = JSON.stringify([row.id, claim])
+  const receipt = { call_id: '998', run_id: '91', idem: 'old-404', event: 'run', body: { result: { outcome: 'ok' } } }
+  const completion = { item_id: row.id, waitForResult: true, body: { outcome: 'completed', at: new Date().toISOString(), session_id: 'main', claim_id: claim } }
+  writeFileSync(join(r.dir, 'scheduled-results.json'), JSON.stringify({ [key]: { receipt, completion, abandoned: true } }))
+  writeFileSync(r.client.rejected, JSON.stringify({ why: 'abandoned scheduler run 91 result HTTP 404: not found', line: { k: 'c', r: receipt } }) + '\n')
+  const upgraded = new OnsenClient(r.client.cfg)
+  upgraded.watchItemReports(l => r.claims.replay(l), (...args) => r.claims.acknowledged(...args))
+  await upgraded.syncNow(true)
+  expect(row.state).toBe('completed')
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(r.f.calls.filter(c => c.path.endsWith('/998/state'))).toHaveLength(0)
+  expect(readFileSync(upgraded.rejected, 'utf8').trim().split('\n')).toHaveLength(1)
 })
 
 test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports and restart retain the %s result error until its terminal 404', async target => {

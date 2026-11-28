@@ -437,7 +437,7 @@ if (ONSEN_TAKE_ON) {
         if (ok && row?.reason === 'reassigned') itemPeek!.reset()
         if (!itemClaims!.blocked()) Lanes.sweepQueue()
       })
-    })
+    }, (id, claim) => itemClaims!.completeMissingResult(id, claim))
     itemClaims.recoverSwitches()
     itemReceiver = new ItemReceiver(takeMode, itemClaims, at => itemPeek!.dueAt(at), () => itemPeek!.reset(), due => !!takeKeepwarm?.matchesWindow(due))
     itemPeek = new ItemPeek(takeMode, ROAMER ? () => new Map() : Lanes.itemIndex, routeInboxItem, () => !itemClaims!.blocked(),
