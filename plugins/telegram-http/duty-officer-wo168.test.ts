@@ -178,14 +178,14 @@ describe('program rule: switch_confirm (Chiron\'s rulings 4)', () => {
     expect(r.sent).toHaveLength(1); expect(r.sent[0].text).toContain('換模型確認選單')
     expect(r.acts).toHaveLength(1); expect(r.acts[0]).toStartWith('open:')
   })
-  test('an unattended effort confirmation retains the cancellation rule', async () => {
+  test('an unowned effort confirmation also remains with the terminal operator', async () => {
     const r = rig({ screen: 'Change effort level?\n  ❯ 1. Yes\n    2. No, go back\n  Enter to confirm · Esc to cancel',
       onKey: (k, p) => { if (k === 'Escape') p.screen = IDLE } })
     await r.advance(0); await r.advance(4000)
     await r.advance(5000)
-    expect(r.calls()).toBe(0); expect(r.keys).toEqual(['Escape']); expect(r.sent).toEqual([])
-    expect(r.log().find(e => e.event === 'pressed')).toMatchObject({ rule: 'switch_confirm', keys: ['Esc'] })
-    expect(r.acts).toEqual(['pressed:switch_confirm:1:duty-officer'])
+    expect(r.calls()).toBe(0); expect(r.keys).toEqual([])
+    expect(r.sent).toHaveLength(1); expect(r.sent[0].text).toContain('思考強度確認選單')
+    expect(r.acts).toHaveLength(1); expect(r.acts[0]).toStartWith('open:')
   })
 })
 

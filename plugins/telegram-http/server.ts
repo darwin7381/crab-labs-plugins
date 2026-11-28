@@ -562,7 +562,7 @@ async function applyKeyboardControl(ka: KeyboardAsk, h: Onsen.ActionHandle, c: O
     if (CONNECTOR && data.startsWith('model:') && !data.includes('@')) {
       const row = c.resolved_at ? null : await onsen?.request('GET', `/v1/actions/${c.action_id}`, undefined, 3000).catch(() => null)
       const resolved = row?.status === 200 ? row.json?.data : null
-      const time = Date.parse(c.resolved_at ?? (resolved?.selected_option_id === c.option_id ? resolved.resolved_at : ''))
+      const time = Date.parse(c.resolved_at ?? (resolved?.state === 'resolved' && resolved.version === c.version && resolved.selected_option_id === c.option_id ? resolved.resolved_at : ''))
       if (!Number.isFinite(time) || !await requestFixedModel(data.slice(6), time)) {
         const note = '無法確認這次按鈕比目前決定更新，已保留目前設定。請重新選擇模型。'
         acts.cancel(h, note)
@@ -570,7 +570,12 @@ async function applyKeyboardControl(ka: KeyboardAsk, h: Onsen.ActionHandle, c: O
         return false
       }
     } else {
-      await Onsen.withSender('system:control', () => runControlCallback(data, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply))
+      const run = () => Onsen.withSender('system:control', () => runControlCallback(data, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply))
+      if (CONNECTOR && /^(resume|effort):/.test(data) && !data.includes('@')) {
+        const main = await waitForActionMain(c.action_id)
+        if (!main) return false
+        await runOnMainPane(main, run)
+      } else await run()
     }
   } catch (e) {
     acts.cancel(h, '這次選擇未能執行')
@@ -1858,6 +1863,10 @@ async function applyActionControl(c: Onsen.ActionControl): Promise<boolean> {
   const ca = [...clearAsks.values()].find(x => x.h.id === c.action_id)      // WO-197 segment 2: /clear's 「不要讓它看到之前的」
   if (ca) return applyClearControl(ca, h, c)
   if (dutyOfficer) {
+    const ask = CONNECTOR ? dutyOfficer.askOfAction(c.action_id) : null
+    if (ask && ask.tmux === ownPaneTmux && !ask.closed && !ask.action_closed) {
+      await waitForActionMain(c.action_id, () => !ask.closed && !ask.action_closed)
+    }
     let applied = false
     const out = await dutyOfficer.onOnsen(c.action_id, c.option_id, c.version, acts.resolver(c.action_id), () => { applied = true })
     if (out !== 'unknown') { log('info', `onsen action ${c.action_id}: duty-officer menu, ${c.option_id} pressed in Onsen: ${out}`); return applied }
@@ -1991,10 +2000,7 @@ async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen
         if (!live) throw Error('找不到主對話那一格')
         return live.paneId === id && live.mainSessionId === pa.mainSessionId && live.mainPid === pa.mainPid ? live.visible : ''
       }
-      if (own && CONNECTOR && !await ownControlLook(0)) {
-        await ownerSay('system:control', '🕐 找不到主對話那一格，正在等原來的選單。')
-        while (!pa.ended && !await ownControlLook(0)) await Bun.sleep(1000)
-      }
+      if (own && CONNECTOR) await waitForActionMain(c.action_id, () => !pa.ended)
       if (!pa.ended) res = await driveStartupPicker(pa.paneId, idx, pa.key, capture, pa)
     }
   }
@@ -3133,19 +3139,20 @@ const modelReader = new PaneReader(ownPaneTmux, async () => {
 const ownPaneReader: PaneReader | null = ownPaneTmux ? new PaneReader(ownPaneTmux, async () =>
   (await modelReader.fresh(0)) ?? snapPaneLook(ownPaneTmux, { scrollback: 60 })) : null
 // Status can still observe the session during registration. Only a look bound to the known main can authorize keys.
+function boundToMain(look: PaneLook, main?: ModelMain | null): boolean {
+  return !!main && look.mainSessionId === main.sessionId && look.mainPid === main.pid && (!main.paneId || main.paneId === look.paneId)
+}
 async function ownControlLook(maxAge: number): Promise<PaneLook | null> {
   const look = await ownPaneReader?.fresh(maxAge)
   const main = modelIdentity?.()
-  if (!look || (CONNECTOR && (!main || look.mainSessionId !== main.sessionId || look.mainPid !== main.pid || (main.paneId && main.paneId !== look.paneId)))) return null
+  if (!look || (CONNECTOR && !boundToMain(look, main))) return null
   return look
 }
 if (ownPaneReader) useControlPane(async () => (await ownControlLook(0))?.paneId)
 
 async function mainModelLook(maxAge = 0) {
-  const main = modelIdentity?.()
-  if (!main) return null
   const look = await modelReader.fresh(maxAge)
-  return look?.mainSessionId === main.sessionId && boundModelMain?.pid === main.pid && !look.inMode && isClaudeCmd(look.cmd) ? look : null
+  return look && boundToMain(look, modelIdentity?.()) && !look.inMode && isClaudeCmd(look.cmd) ? look : null
 }
 let releasedLimitKey: string | null = null
 function releaseLimit(key: string): void {
@@ -3159,7 +3166,7 @@ async function pressMainLimit(idx: number, key: string) {
   if (!look?.paneId) return 'stuck' as const
   const result = await driveLimitPicker(look.paneId, idx, key, async id => {
     const fresh = await mainModelLook()
-    if (!fresh || fresh.paneId !== id || fresh.mainSessionId !== look.mainSessionId) throw Error('main pane changed')
+    if (!fresh || fresh.paneId !== id || fresh.mainSessionId !== look.mainSessionId || fresh.mainPid !== look.mainPid) throw Error('main pane changed')
     return fresh.visible
   }).catch(() => 'stuck' as const)
   if (result === 'stuck') releaseLimit(key)
@@ -3169,11 +3176,29 @@ async function pressMainLimit(idx: number, key: string) {
 let ownRecordOf: ((l: PaneLook) => { view: OnsenStatus.StatusView; hash: string } | null) | null = null
 /** WO-168 × WO-197: how old a look of the own pane the startup-picker's observer takes (the record looks every second; a fresher one is not asked for) */
 const PICKER_OWN_LOOK_MS = 1000
-/** WO-168: a new look of the own pane through the one capture, for a press and its checks; it throws when the pane could not be read (an unread pane is
- *  never "no menu"). Another pane: undefined (the caller's own capture) */
-function ownLookFor(tmux: string, claudeOnly = false): ((t: string) => Promise<string>) | undefined {
-  if (!ownPaneReader || tmux !== ownPaneTmux) return undefined
-  return id => ownControlLook(0).then(l => { if (!l || l.paneId !== id) throw new Error(`pane ${tmux} could not be read`); return claudeOnly && (l.inMode || !isClaudeCmd(l.cmd)) ? '' : l.visible })
+const waitingActionPanes = new Map<string, Promise<PaneLook | null>>()
+async function waitForActionMain(id: string, pending = () => true): Promise<PaneLook | null> {
+  const live = await ownControlLook(0)
+  if (live || !pending()) return live
+  const joined = waitingActionPanes.get(id)
+  if (joined) return joined
+  const wait = (async () => {
+    await ownerSay('system:control', '🕐 找不到主對話那一格，正在等主對話確認，等到就核對原來的選擇。')
+    while (pending()) {
+      await Bun.sleep(1000)
+      const pane = await ownControlLook(0)
+      if (pane) return pane
+    }
+    return null
+  })().finally(() => waitingActionPanes.delete(id))
+  waitingActionPanes.set(id, wait)
+  return wait
+}
+function runOnMainPane<T>(original: PaneLook, run: () => Promise<T>): Promise<T> {
+  return withControlPane(async id => {
+    const live = await ownControlLook(0)
+    return id === original.paneId && live?.paneId === id && live.mainSessionId === original.mainSessionId && live.mainPid === original.mainPid
+  }, run)
 }
 /** WO-168: how old a look of the own pane the lanes' main-wall probe takes (it looks right before it presses: a fresh one) */
 const MAIN_PICKER_LOOK_MS = 250
@@ -4530,19 +4555,20 @@ if (CONNECTOR && ownPaneReader) {
   startModelControl({
     agent: ONSEN_AGENT, tmux: ownPaneTmux, workspace: AGENT_WORKSPACE_DIR, stateDir: STATE_DIR, wallDir: wallDir(),
     pane: async () => {
-      const activityAt = await terminalActivity(ownPaneTmux).catch(() => null)
-      const attended = activityAt === null || Date.now() - activityAt < 121_000
       const l = await mainModelLook()
       if (!l) return null
+      const activity = await terminalActivity(ownPaneTmux, l.paneId).catch(() => null)
+      const attended = activity === null || Date.now() - activity.last < 121_000
       const r = ownRecordOf?.(l)?.view
       const g = Lanes.mainGenRow()
       const turn = g?.state === 'in_turn' ? String(g.prompt_id || '主對話回合') : mainTurnNow() ?? undefined
       const detail = r?.detail ?? {}
       const menu = typeof detail.waitingFor === 'string' && detail.waitingFor !== 'none' ? detail.waitingFor : undefined
       return modelPane(l.visible, { idle: r ? recordIdle(r) : !turn, turn: turn || (r?.state === 'busy' ? '目前回合' : undefined),
-        menu, typed: detail.input_typed === true, attended, activityAt: activityAt ?? undefined,
+        menu, typed: detail.input_typed === true, attended, activityAt: activity?.last, humanAt: activity?.onPane,
         binding: JSON.stringify([l.mainSessionId, l.mainPid]), modelPress: l.modelPress || undefined }, l.paneId, l.visibleAnsi)
     },
+    startupTranscript: () => modelIdentity?.()?.transcript ?? null,
     transcript: () => {
       const main = modelIdentity?.()
       if (!main) return null
@@ -4951,16 +4977,15 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
       if (!original?.paneId) {
         const notice = `control-wait:${own}`
         if (!inboundStore.isDone(notice)) {
-          await connectorReply({ chat, sender: 'system:control', text: '🕐 找不到主對話那一格，正在等主對話確認，等到就執行。',
+          const owner = connectorOwner()
+          if (!owner) return { code: 409, json: { busy: true } }
+          await connectorReply({ chat: Connector.memberChat(owner), sender: 'system:control', text: '🕐 找不到主對話那一格，正在等主對話確認，等到就執行。',
             idemKey: `c:${ONSEN_AGENT}:${notice}`, redact: [], rich: false, files: [] })
           inboundStore.finish([notice])
         }
         return { code: 409, json: { busy: true } }
       }
-      handle = () => withControlPane(async id => {
-        const live = await ownControlLook(0)
-        return id === original.paneId && live?.paneId === id && live?.mainSessionId === original.mainSessionId && live?.mainPid === original.mainPid
-      }, run)
+      handle = () => runOnMainPane(original, run)
     }
     if (CONNECTOR && (p.kind === 'command' || /^\/[A-Za-z]/.test(commandText.trim())) && await handle()) {
       inboundStore.finish([key, own])

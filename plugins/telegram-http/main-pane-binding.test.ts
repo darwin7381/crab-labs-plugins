@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MainPaneBinding } from './pane-look'
+import { MainPaneBinding, modelPressAvailable, sendSwitchCommand, pressModelConfirmation } from './pane-look'
 import { Registry } from './onsen-status'
 
 const installed = !!Bun.which('tmux')
@@ -47,4 +47,26 @@ test('a newer interactive sibling in the same workspace cannot replace the known
   expect(reg.modelMain('main')?.pid).toBe(12)
   expect(reg.modelMain('newer')?.pid).toBe(13)
   expect(reg.modelMain('gone')).toBeNull()
+})
+
+test.skipIf(!installed)('tmux consumes confirmation authority on external keys, pastes and its first answer', async () => {
+  const dir = mkdtempSync(join(tmpdir(),'p-')), socket = join(dir,'c')
+  const tm = (...keys: string[]) => execFileSync('tmux',['-S',socket,...keys],{encoding:'utf8'}).trim()
+  const id = tm('new-session','-d','-s','guard','-P','-F','#{pane_id}','cat')
+  try {
+    for (const input of ['send-keys','paste-buffer','own confirmation']) {
+      expect(await modelPressAvailable(id,socket)).toBe(true)
+      const {press} = await sendSwitchCommand(id,'/model opus',true,socket)
+      expect(tm('display-message','-p','-t',id,'#{@crab_model_press}')).toBe(press)
+      if (input === 'send-keys') tm('send-keys','-t',id,'Down')
+      else if (input === 'paste-buffer') { tm('set-buffer','-b','draft','draft'); tm('paste-buffer','-b','draft','-t',id) }
+      else await pressModelConfirmation(id,'Enter',press,Date.now(),socket)
+      const before = tm('capture-pane','-p','-t',id)
+      await expect(pressModelConfirmation(id,'Enter',press,Date.now(),socket)).rejects.toThrow('已失效')
+      await expect(pressModelConfirmation(id,'Escape',press,Date.now(),socket)).rejects.toThrow('已失效')
+      expect(tm('capture-pane','-p','-t',id)).toBe(before)
+    }
+    tm('set-hook','-p','-t',id,'after-send-keys[9]','display-message -p existing')
+    expect(await modelPressAvailable(id,socket)).toBe(false)
+  } finally { tm('kill-server'); rmSync(dir,{recursive:true,force:true}) }
 })

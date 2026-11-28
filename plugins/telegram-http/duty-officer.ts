@@ -39,6 +39,7 @@ import {
 import { homedir, hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { requirePaneId, type PaneLook } from './pane-look.ts'
+import { regionParts, screenFacts } from './screen-status.ts'
 import { switchPicker } from './switch-picker.ts'
 
 // ---------------------------------------------------------------- constants (Chiron's interim values)
@@ -884,6 +885,12 @@ type Look = { state: State; hash: string; lines: string[]; info: PaneInfo; pane:
   /** WO-168 (own pane): the record's detail.input_typed (null: not known) */
   typed?: boolean | null } | null
 
+function visibleSwitch(pane: string): MenuSeen | null {
+  if (!/No, go back/i.test(pane)) return null
+  const facts = screenFacts(pane, null, regionParts(pane).st)
+  return facts.menu_kind === 'switch_confirm' ? { kind: facts.menu_kind, question: facts.question, options: facts.options } : null
+}
+
 /** Bind a decision to the full question and ordered labels. Moving the cursor is part of applying the choice. */
 function pressTarget(l: NonNullable<Look>): string | undefined {
   if (!l.info.paneId) return undefined
@@ -1039,7 +1046,8 @@ export class DutyOfficer {
     try { this.d.onLook?.(tmux, info.cmd, pane) } catch {}
     const lines = tailLines(pane)
     const extra = new Set([...this.extra, ...this.config().claude_cmds])
-    return { state: classify(lines, info.cmd, extra), hash: thash(lines), lines, info, pane }
+    const menu = visibleSwitch(pane)
+    return { state: menu ? 'OTHER' : classify(lines, info.cmd, extra), hash: thash(lines), lines, info, pane, menu }
   }
   /** WO-168 stage two: the own pane through the status record. The state, the menu's kind and its options are the record's for exactly this look; the
    *  officer keeps its own tail hash (the stall clock, the check before a key) and adds the record's screen hash to that check. A pane whose foreground is
@@ -1054,6 +1062,8 @@ export class DutyOfficer {
     let rec: ReturnType<OwnPane['recordOf']> = null
     try { rec = own.recordOf(l) } catch { rec = null }
     const base = { hash: thash(lines), lines, info, pane: l.visible, full: l.text, screenHash: rec?.hash ?? null }
+    const menu = isClaudeCmd(l.cmd, extra) ? visibleSwitch(l.visible) : null
+    if (menu) return { ...base, state: 'OTHER', menu }
     if (!rec || !isClaudeCmd(l.cmd, extra)) return { ...base, state: classify(lines, info.cmd, extra), menu: null }
     const it = (rec.view.detail as Record<string, unknown> | undefined)?.input_typed
     const r = stateOfRecord(rec.view)
@@ -1172,15 +1182,9 @@ export class DutyOfficer {
         if (!s.attendedLogged) { s.attendedLogged = true; this.event('attended', { agent: t.label, tmux: t.tmux, screen_hash: hash, last_key_s_ago: Math.round((now - who) / 1000), tail: lines }) }
         return
       }
-      if (switchPicker(lk.menu.question, lk.menu.options)?.command !== '/effort') {
-        const summary = `${t.label} 的換模型確認選單在等你選擇。`
-        await this.programAsk(t, lk, summary, summary, optionButtons(lk.menu.options), { noRuling: true })
-        return
-      }
-      // The orphan effort confirmation retains its existing cancellation rule.
-      this.busy.add(t.tmux)
-      void this.programPress(t, lk, s, ['Esc'], 'switch_confirm', `${t.label}：換模型／思考強度的確認沒有程式在接，值班員按了 Esc（No, go back），維持原樣`)
-        .catch(e => this.event('error', { agent: t.label, tmux: t.tmux, where: 'switch_confirm', error: String(e).slice(0, 300) })).finally(() => this.busy.delete(t.tmux))
+      const choice = switchPicker(lk.menu.question, lk.menu.options)?.command === '/effort' ? '思考強度' : '換模型'
+      const summary = `${t.label} 的${choice}確認選單在等你選擇。`
+      await this.programAsk(t, lk, summary, summary, optionButtons(lk.menu.options), { noRuling: true })
       return
     }
     // the lanes' owner hook and the rate-limit rule below read the screen's text; on the own pane the record names the menu (above)

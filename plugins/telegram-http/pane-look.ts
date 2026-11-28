@@ -12,6 +12,7 @@
 // Roamer panes are not read here (Chiron 05:24:56Z: the record is not extended to them; their readers stay as they are).
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
+import { randomUUID } from 'node:crypto'
 import { procFactsFor } from './lanes-proc.ts'
 
 export type PaneLook = {
@@ -89,15 +90,55 @@ export async function resolvePaneId(target: string): Promise<string> {
   return requirePaneId(stdout.trim())
 }
 
+// send-keys and paste-buffer can inject input without touching client_activity. Install
+// one-shot pane hooks after our command in the same tmux queue. Any later injection
+// consumes the marker. A pre-existing custom hook leaves the confirmation to the owner.
+const inputHooks = ['after-send-keys', 'after-paste-buffer']
+const pressHookIndex = '[28154]'
+const marker = '@crab_model_press'
+const tmuxArgs = (socket?: string): string[] => socket ? ['-S', socket] : []
+
+export async function modelPressAvailable(id: string, socket?: string): Promise<boolean> {
+  const show = (hook: string) => ['show-options', '-Ap', '-t', requirePaneId(id), hook]
+  try {
+    const { stdout } = await execTmux('tmux', [...tmuxArgs(socket), ...show(inputHooks[0]), ';', ...show(inputHooks[1])], { timeout: 3000 })
+    return stdout.trim().split('\n').every(line => inputHooks.some(hook =>
+      line === hook || (line.startsWith(hook + pressHookIndex + ' ') && line.includes(marker))))
+  } catch { return false }
+}
+export async function sendSwitchCommand(id: string, command: string, arm: boolean, socket?: string): Promise<{ press: string }> {
+  const press = randomUUID()
+  const argv = [...tmuxArgs(socket), 'send-keys', '-t', requirePaneId(id), command, 'Enter']
+  if (arm) {
+    const clear = [`set-option -pu -t ${id} ${marker}`, ...inputHooks.map(h => `set-hook -pu -t ${id} ${h}${pressHookIndex}`)].join(' ; ')
+    argv.push(';', 'set-option', '-p', '-t', id, marker, press)
+    for (const h of inputHooks) argv.push(';', 'set-hook', '-p', '-t', id, h + pressHookIndex, clear)
+  }
+  await execTmux('tmux', argv, { timeout: 3000 })
+  return { press }
+}
+export async function pressModelConfirmation(id: string, key: 'Escape' | 'Enter', press: string, sentAt: number, socket?: string): Promise<void> {
+  const quiet = `#{<:#{?session_last_attached,#{session_activity},0},${Math.floor(sentAt / 1000)}}`
+  const { stdout } = await execTmux('tmux', [...tmuxArgs(socket), 'if-shell', '-F', '-t', requirePaneId(id),
+    `#{&&:#{==:#{${marker}},${press}},${quiet}}`, `send-keys -t ${id} ${key}`, 'display-message -p expired'], { timeout: 3000 })
+  if (stdout.trim()) throw Error('確認框的送鍵權已失效')
+}
+
 /** tmux updates client_activity on attached client input, including keys in another split of this session. */
-export async function terminalActivity(session: string): Promise<number> {
-  const { stdout } = await execTmux('tmux', ['-u', 'list-clients', '-t', `=${session}`, '-F', '#{client_activity}',
+export async function terminalActivity(session: string, paneId?: string): Promise<{ last: number; onPane: number }> {
+  const { stdout } = await execTmux('tmux', ['-u', 'list-clients', '-t', `=${session}`, '-F', '#{pane_id} #{client_activity}',
     ';', 'display-message', '-p', '-t', `=${session}:`, '#{?session_last_attached,#{session_activity},0}'], { timeout: 3000 })
-  // tmux truncates these timestamps to seconds. Wait through the last possible second of input.
-  return Math.max(0, ...stdout.trim().split(/\s+/).map(t => Number(t) || 0)) * 1000
+  let last = 0, onPane = 0
+  for (const row of stdout.trim().split('\n')) {
+    const parts = row.trim().split(/\s+/), at = Number(parts.at(-1)) * 1000
+    if (!Number.isFinite(at) || at <= 0) continue
+    last = Math.max(last, at)
+    if (paneId && parts[0] === paneId) onPane = Math.max(onPane, at)
+  }
+  return { last, onPane }
 }
 export async function recentTerminalInput(session: string): Promise<boolean> {
-  return Date.now() - await terminalActivity(session) < 121_000
+  return Date.now() - (await terminalActivity(session)).last < 121_000
 }
 
 /** Bind the registered Claude PID to the pane process (possibly its parent shell).

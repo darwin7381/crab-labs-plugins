@@ -33,7 +33,7 @@ function scriptedPane(root: string): void {
 phase=$(cat "$TEST_PANE/phase")
 case " $* " in
   *" show-options "*) echo after-send-keys;;
-  *" if-shell "*) [ "$(cat "$TEST_PANE/mark")" = "$(echo "$5" | sed 's/.*,//;s/}.*//')" ] || { echo expired; exit 0; }
+  *" if-shell "*) case "$5" in *",$(cat "$TEST_PANE/mark")}"*) :;; *) echo expired; exit 0;; esac
     echo Enter >> "$TEST_PANE/keys"; echo new > "$TEST_PANE/phase"; : > "$TEST_PANE/mark";;
   *" list-clients "*) cat "$TEST_PANE/activity";;
   *" list-panes "*) printf 'test-main\\t%%91\\t%s\\n' "$TEST_PID";;
