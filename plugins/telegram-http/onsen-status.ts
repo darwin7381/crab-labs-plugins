@@ -1327,9 +1327,11 @@ export class Registry implements StatusSource {
   }
   main(): RegEntry | null { return (this.lastMain = this.pick(this.entries())) }
   /** Model evidence needs an identified main. A newer interactive sibling is not a tie-breaker. */
-  modelMain(expected: string | null): RegEntry | null {
+  modelMain(expected: string | null, hook?: {sessionId: string; pid: number; transcript: string}):
+      (Pick<RegEntry, 'sessionId' | 'pid' | 'tmux'> & {transcript?: string}) | null {
     const files = this.files(true)
     if (files.unsettled.size) return null
+    if (hook && hook.sessionId === expected && this.alive(hook.pid)) return hook
     const eligible = (e: RegEntry) => mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
       (!expected || e.sessionId === expected) && (!e.tmux || e.tmux.split(':')[0] === this.o.tmux) &&
       this.alive(e.pid) && (!e.procStart || compareStart(this.startOf(e.pid) ?? '', e.procStart) !== false)

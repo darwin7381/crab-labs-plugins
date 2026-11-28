@@ -54,6 +54,7 @@ test('a partial live registry record blocks control across status reads until th
   const reg = new Registry({dir, workspace:dir, tmux:'test', transcripts:() => null, connected:() => false, alive:() => true})
   const original = {pid:101, sessionId:'original', cwd:dir, kind:'interactive', status:'idle'}
   const sibling = {...original, pid:102, sessionId:'sibling'}
+  const hook = {sessionId:'sibling', pid:102, transcript:join(dir, 'sibling.jsonl')}
   const path = join(dir, '101.json')
   try {
     writeFileSync(join(dir, '102.json'), JSON.stringify(sibling))
@@ -62,10 +63,12 @@ test('a partial live registry record blocks control across status reads until th
       writeFileSync(path, data)
       reg.files()
       expect(reg.modelMain(null)).toBeNull()
+      expect(reg.modelMain('sibling', hook)).toBeNull()
     }
     writeFileSync(path, JSON.stringify(original))
     expect(reg.modelMain(null)).toBeNull()
     expect(reg.modelMain('original')?.pid).toBe(101)
+    expect(reg.modelMain('sibling', hook)).toEqual(hook)
     rmSync(path)
     expect(reg.modelMain(null)?.pid).toBe(102)
   } finally { rmSync(dir, {recursive:true, force:true}) }

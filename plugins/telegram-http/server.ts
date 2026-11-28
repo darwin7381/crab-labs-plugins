@@ -4352,13 +4352,14 @@ if (CONNECTOR && ownPaneTmux) {
     const dir = process.env.CHANNEL_BOT_PROJECTS_DIR || TRANSCRIPT_DIR
     const sid = Lanes.LANES_ON ? Lanes.mainSessionId() : null
     const g = Lanes.LANES_ON ? Lanes.mainGenRow() : null
-    if (g && sid && g.session_id === sid && OnsenStatus.pidAlive(Number(g.pid))) {
+    let hook: ModelMain | undefined
+    if (g && sid && g.session_id === sid) {
       const transcript = Lanes.mainTranscriptFile(dir)
-      if (transcript && basename(transcript) === sid + '.jsonl') return { sessionId: sid, pid: Number(g.pid), transcript }
+      if (transcript && basename(transcript) === sid + '.jsonl') hook = { sessionId: sid, pid: Number(g.pid), transcript }
     }
-    const entry = registry.modelMain(sid)
+    const entry = registry.modelMain(sid, hook)
     if (!entry || !/^[\w-]+$/.test(entry.sessionId)) return null
-    return { sessionId: entry.sessionId, pid: entry.pid, transcript: join(dir, entry.sessionId + '.jsonl'),
+    return { sessionId: entry.sessionId, pid: entry.pid, transcript: entry.transcript ?? join(dir, entry.sessionId + '.jsonl'),
       paneId: /(?:^|[.:])(%\d+)$/.exec(entry.tmux ?? '')?.[1] }
   }
 }
