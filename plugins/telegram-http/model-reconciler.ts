@@ -68,7 +68,7 @@ export class ModelReconciler {
       const state = JSON.parse(readFileSync(this.checkpoint, 'utf8'))
       if (state.tmux === d.tmux) {
         const j = state.job ?? state  // earlier checkpoints stored the pending job at the top level
-        if (validModel(j.target) && Number.isFinite(j.since)) this.job = j
+        if (validModel(j.target) && Number.isFinite(j.since) && Object.hasOwn(factSources, j.source)) this.job = j
         if (validModel(state.alias?.model) && aliasSelection.test(state.alias.selection)) this.alias = state.alias
       }
     } catch {}
@@ -98,6 +98,7 @@ export class ModelReconciler {
   }
   private begin(target: string, previous: string | null, source: Job['source']): Job {
     this.job = { id: randomUUID(), target, previous, source, since: this.now(), attempts: 0, typed: 0, restart: 0, warned: false }
+    if (source === 'tmux' && this.alias?.selection === previous) this.job.initialModel = this.alias.model
     this.lastIdle = false; this.answered = null
     this.save()
     return this.job
@@ -130,7 +131,7 @@ export class ModelReconciler {
   private publishFact(j: Job, observed: string): void {
     const model = /^claude-/i.test(j.target) && sameModel(j.target, observed)
       ? j.target.toLowerCase().replace(/\[\d+[mk]\]$/, '') : observed
-    const before = j.source === 'drift' ? j.previous : j.initialModel
+    const before = j.initialModel ?? (j.source === 'telegram' ? null : j.previous)
     if (before && sameModel(before, model)) return
     if (!before && j.previous === j.target && !j.attempts) return
     // A retry, including a daemon restart after the rename, must keep the original confirmation time.
@@ -195,6 +196,12 @@ export class ModelReconciler {
     const isAlias = aliasSelection.test(target)
     const expected = isAlias ? resolved : target
     const j = this.job
+    // Different CLI spellings can select the same API model. Capture the footer
+    // before the first submission so such a request cannot postdate a new wall.
+    if (j?.source === 'telegram' && !j.initialModel && !j.attempts && !j.restart && !j.confirmedAt && p.model && !p.menu) {
+      j.initialModel = p.model
+      this.save()
+    }
     if (!p.menu && p.model && sameModel(expected, p.model)) {
       const alias = isAlias ? { selection: target, model: p.model } : null
       if (alias?.selection !== this.alias?.selection || alias?.model !== this.alias?.model) {
@@ -215,10 +222,6 @@ export class ModelReconciler {
       if (!p.model || p.menu) return
       this.begin(target, p.model, 'drift')
       return
-    }
-    if (j.previous === target && !j.initialModel && p.model && !p.menu) {
-      j.initialModel = p.model
-      this.save()
     }
     if (this.d.occupied()) { await this.report(j, '等待其他 TUI 指令完成'); return }
     if (j.restart) { await this.report(j, j.detail || `等候重開後的狀態列（目前 ${p.model ?? p.menu ?? '尚未顯示'}）`); return }

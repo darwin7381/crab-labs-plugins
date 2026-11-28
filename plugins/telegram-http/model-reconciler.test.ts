@@ -230,6 +230,24 @@ test('reverting to an already published model writes a fresh fact after the next
   expect(r.readFact().at > wallAt).toBe(true)
 })
 
+test('Telegram and tmux can change CLI selections for the same API model without refreshing the fact', async () => {
+  const r = rig()
+  await r.request(); await r.ticks(5)
+  const fact = r.readFact(), inode = statSync(r.fact).ino
+  r.opens = 'Opus 5.5 (default)'
+  await r.request('default'); await r.ticks(3)
+  r.screen = prompt('Opus 5.5'); await r.ticks(2)
+  expect(r.registration().model).toBe('default')
+  expect(r.readFact()).toEqual(fact)
+  r.reopen()
+  r.record({ type: 'user', message: { content: '<command-name>/model</command-name>\n<command-args>' + opus + '</command-args>' } })
+  r.record({ type: 'api-request', querySource: 'repl_main_thread', params: { model: opus } })
+  await r.ticks(3)
+  expect(r.registration().model).toBe(opus)
+  expect(r.readFact()).toEqual(fact)
+  expect(statSync(r.fact).ino).toBe(inode)
+})
+
 test('restarting between fact publication and owner notification keeps the same file and timestamp', async () => {
   const r = rig()
   const deliver = r.io.notify
