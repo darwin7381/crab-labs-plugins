@@ -25,6 +25,7 @@ function rig() {
   const logs: string[] = [], misses: string[] = [], deadlines: string[] = []
   const client = new OnsenClient({ dir, agent: 'adam', record: true, base: f.base, credential: () => 'test-member', log: (level, m) => logs.push(`[${level}] ${m}`) })
   const mode = new TakeMode('adam', client.request.bind(client), () => {}, line => logs.push(line), 'mac-mini')
+  client.cfg.takingItems = () => mode.active
   const file = join(dir, 'claims.json')
   let main: MainApi | undefined
   const claims = new Claims(file, client, (id, outcome) => { misses.push(id); main?.offerMissed(id, outcome) }, () => {}, f.now, id => main?.unboundOutcome(id) ?? 'not_taken')
@@ -2074,8 +2075,8 @@ type ResultRoute = 'call' | 'schedule' | 'claim'
 async function pendingResult(route: ResultRoute, lookup = false) {
   const r = rig(), id = '321', run = '882', idem = 'result-' + route
   let row: InboxItem | undefined
+  await r.mode.probe()
   if (route === 'claim') {
-    await r.mode.probe()
     row = r.f.add('scheduled-item', 'schedule')
     await r.receiver.receive([itemRef(row)])
     r.claims.bind(row.id, 'main', 'turn')
@@ -2290,6 +2291,7 @@ test('an old ambiguous refusal is verified by a direct PUT before the original c
 
 test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports and restart retain the %s result error until its terminal 404', async target => {
   const r = rig()
+  await r.mode.probe()
   let status = 403, attempts = 0, events = 0, otherResults = 0
   r.client.cfg.fetch = (async (url, init) => {
     if (String(url).endsWith('/events')) { events++; return Response.json({}) }

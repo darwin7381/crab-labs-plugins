@@ -170,6 +170,22 @@ describe('the spool: PUT /v1/calls/<id>/state', () => {
     record: true, credential: () => CRED, log: (l, m) => logs.push(`${l} ${m}`), fetch: f, intervalMs: 3_600_000 })
   const line = (o: Partial<CallStateLine> & { state: CallStateLine['body']['state']; at?: string }): CallStateLine => ({ call_id: o.call_id ?? '1', kind: o.kind ?? 'peer_call',
     event: o.event ?? 'mesh-9001', idem: 'i', body: { state: o.state, session_id: o.body?.session_id ?? 'main', at: o.at ?? new Date().toISOString() } })
+  test.each([200, 202, 403, 404])('a pull result retains its original PUT semantics across a mode change (HTTP %i)', async status => {
+    const keys: (string | null)[] = []
+    const c = client((async (_url, init) => {
+      keys.push(new Headers(init?.headers).get('Idempotency-Key'))
+      return Response.json({}, { status })
+    }) as typeof fetch)
+    const end = line({ state: 'completed' })
+    end.body.result = { outcome: 'ok' }
+    c.recordCall(end)
+    c.cfg.takingItems = () => true
+    await c.syncNow(true)
+    await new OnsenClient(c.cfg).syncNow(true)
+    expect(keys).toEqual([null])
+    expect(c.pendingBytes()).toBe(0)
+    expect(c.stats.rejected).toBe(Number(status >= 400))
+  })
   test('by its id: PUT with the body Onsen takes (state, session_id, result, at), in order', async () => {
     const o = onsen(), c = client(o.f)
     c.recordCall(line({ call_id: '344', state: 'accepted' })); c.recordCall(line({ call_id: '344', state: 'running' }))

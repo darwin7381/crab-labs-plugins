@@ -94,7 +94,7 @@ export type SpoolLine = { k: 'm'; r: OnsenItem; fw?: 1 } | { k: 'e'; r: OnsenEve
   /** WO-164: one thread event (lanes-threads.ts OnsenThreadEvent), POST /threads/events */
   | { k: 't'; r: Record<string, unknown> & { thread: string; dedupe: string } }
   /** WO-175: one moment of a Call this agent received (onsen-status.ts CallFacts), PUT /v1/calls/<id>/state */
-  | { k: 'c'; r: CallStateLine | ScheduledResultLine }
+  | { k: 'c'; r: CallStateLine | ScheduledResultLine; takeResult?: true }
   | { k: 'ir'; r: ItemReport }
   | { k: 'item' | 'self'; r: ItemWrite } // self = spool entries written before the shared Item writer
   | { k: 'blocked'; r: BlockedReceipt }
@@ -372,6 +372,7 @@ export type OnsenConfig = {
   base: string
   agent: string
   roamer?: boolean
+  takingItems?: () => boolean
   /** false (ONSEN_RECORD=0): nothing is recorded or synced; chat_history still asks Onsen */
   record: boolean
   /** the agent's mesh credential, read fresh each time (null: none) */
@@ -516,8 +517,8 @@ export class OnsenClient {
           this.scheduledRetry.set(claim, Date.now() + 5000)
           if (r.status >= 400 && r.status < 500 && entry.refused === undefined) {
             entry.refused = r.status
-            this.saveScheduled()
             this.cfg.log('error', `onsen: ${resultTarget(receipt)} ${r.putId ? 'result' : 'lookup'} HTTP ${r.status}: ${callSaid(r.json)}; kept for retry`)
+            this.saveScheduled()
           }
           return
         } else {
@@ -811,7 +812,10 @@ export class OnsenClient {
   /** WO-175: one moment of a Call (onsen-status.ts CallFacts), PUT /v1/calls/<id>/state when the spool reaches it. false = not spooled */
   recordBlocked(r: BlockedReceipt): boolean { return this.append({ k: 'blocked', r }) }
   recordCall(c: CallStateLine | ScheduledResultLine): boolean {
-    const ok = 'run_id' in c && c.claim ? this.holdScheduled(scheduleKey(c.claim.item_id, c.claim.claim_id), { receipt: c }) : this.append({ k: 'c', r: c })
+    // A pull receipt stays on the original FIFO even if delivery mode changes before sync.
+    const takeResult = c.body.result && this.cfg.takingItems?.()
+    const ok = 'run_id' in c && c.claim ? this.holdScheduled(scheduleKey(c.claim.item_id, c.claim.claim_id), { receipt: c })
+      : this.append({ k: 'c', r: c, ...(takeResult ? { takeResult: true } : {}) })
     if (ok) this.stats.calls_spooled++
     return ok
   }
@@ -1317,7 +1321,7 @@ export class OnsenClient {
       }
       if (t.line.k === 'c') {
         const c = t.line.r
-        if ('run_id' in c || c.body.result) {
+        if ('run_id' in c || t.line.takeResult) {
           if (!this.legacyResults.delete(c.idem)) {
             const key = 'fifo:' + c.idem
             this.scheduled[key] ??= { receipt: c, ...(this.refusedCallEnd === t.end ? { refused: 0 } : {}) }
