@@ -54,7 +54,7 @@ plugins/telegram-http/startup-picker.ts::opts.skip?.(t.tmux)
 plugins/telegram-http/inbox-text.ts::send_to_agent：找別隻 agent 只有這一個工具，底下三條線
 plugins/telegram-http/fleet-mail.ts::export async function sendToAgent
 plugins/telegram-http/channel-bot-control.ts::hooks.afterClear(ok)
-plugins/telegram-http/server.ts::reply, { ...connectorClearHooks(chat, ref,
+plugins/telegram-http/server.ts::reply, { ...hooks, ...connectorClearHooks(chat, ref,
 plugins/telegram-http/server.ts::await deliverEditedMessage(m, [String(p.message_id)])
 plugins/telegram-http/onsen-client.ts::async drawLine(
 plugins/telegram-http/server.ts::onsenFacts.delivered(chat_id, msgId)
@@ -301,7 +301,7 @@ plugins/telegram-http/server.ts::if (!tg) { await connectorAnswer(chatId, text, 
 plugins/telegram-http/server.ts::async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: CommandWhere): Promise<void> {
 plugins/telegram-http/server.ts::function commandMenuKind(datas: string[]): string {
 plugins/telegram-http/server.ts::async function connectorCommand(text: string, chat: string, ref: string, userId: string, user: string, topic: number | undefined, atIso?: string,
-plugins/telegram-http/server.ts::async function runControlCallback(data: string, httpPort: string, reply: (msg: string, opts?: ReplyOptions) => Promise<void>, notApplied?: () => void): Promise<void> {
+plugins/telegram-http/server.ts::async function runControlCallback(data: string, httpPort: string, reply: (msg: string, opts?: ReplyOptions) => Promise<void>, notApplied?: () => void, hooks?: ClearHooks): Promise<void> {
 plugins/telegram-http/server.ts::async function reportCommands(): Promise<void> {
 plugins/telegram-http/server.ts::function connectorOwner(): string | null {
 plugins/telegram-http/server.ts::if (CONNECTOR) { void ownerSay('system:alert', text); return }
