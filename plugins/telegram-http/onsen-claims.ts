@@ -160,7 +160,7 @@ export class Claims implements ClaimStore {
     const wait = this.waits.get(session)
     if (wait && !sameState(wait.state, state)) { this.waits.delete(session); this.save() }
   }
-  private clock(id: string, offeredAt = Date.parse(this.rows[id]?.taken_at)): void {
+  private clock(id: string, offeredAt?: number): void {
     clearTimeout(this.timers.get(id))
     this.timers.delete(id)
     const row = this.rows[id]
@@ -172,7 +172,7 @@ export class Claims implements ClaimStore {
       catch { this.timers.set(id, setTimeout(expire, 1000).unref()); return }
       this.missed(id, outcome)
     }
-    const delay = Math.max(0, offeredAt + 20_000 - this.now())
+    const delay = Math.max(0, (offeredAt ?? Date.parse(row.taken_at)) + 20_000 - this.now())
     this.timers.set(id, setTimeout(expire, delay).unref())
   }
   waitForSwitch(id: string, control: boolean, verified: Promise<boolean>): void {

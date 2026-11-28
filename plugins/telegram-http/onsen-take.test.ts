@@ -2229,6 +2229,36 @@ test('a late receipt survives a 200 that echoes the missing receipt and corrects
   expect(new Set(keys).size).toBe(2)
 })
 
+test('a real receipt arriving during the fallback PUT is the last write to the Call', async () => {
+  const r = rig(), run = '825', call = '220', session = crypto.randomUUID()
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  await r.mode.probe()
+  const row = r.f.add('in-flight-fallback', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'ended', session)
+  r.claims.report(row.id, 'completed')
+  r.client.cfg.fetch = (async (url, init) => {
+    if (String(url).endsWith('/' + call + '/state') && JSON.parse(String(init?.body)).result.outcome == null) {
+      started.resolve()
+      await finish.promise
+    }
+    return fetch(url, init)
+  }) as typeof fetch
+  const first = r.sync()
+  await started.promise
+  const real = { outcome: 'ok', body: { format: 'markdown' as const, text: 'late while sending' } }
+  expect(r.client.recordLateMainResult(run, session, real)).toBe(true)
+  const overlap = r.sync()
+  finish.resolve()
+  await Promise.all([first, overlap])
+  await r.sync()
+  expect(r.f.scheduleCalls.get(call)!.result).toEqual(real)
+  expect(row.state).toBe('completed')
+  const writes = r.f.calls.filter(c => c.path.endsWith('/' + call + '/state') || c.body?.outcome === 'completed')
+  expect(writes.map(c => c.body?.result?.outcome ?? c.body?.outcome)).toEqual([undefined, 'ok', 'completed'])
+})
+
 type ResultRoute = 'call' | 'schedule' | 'claim'
 async function pendingResult(route: ResultRoute, lookup = false) {
   const r = rig(), id = '321', run = '882', idem = 'result-' + route

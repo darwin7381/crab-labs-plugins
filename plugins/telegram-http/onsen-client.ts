@@ -135,10 +135,13 @@ function missingReceipt(result: { outcome?: unknown; body?: { text?: unknown } }
   const text = result?.body?.text
   return result?.outcome == null && typeof text === 'string' && (text === missingReceiptText() || /^排程 run \S+ 正常結束，沒有回執。$/.test(text))
 }
+function resultIds(receipt: ResultLine): NonNullable<ItemReport['resultFor']> {
+  return { call_id: receipt.call_id ?? undefined, run_id: 'run_id' in receipt ? receipt.run_id : undefined }
+}
 function resultForReport(receipt: ResultLine, line: { item_id?: string; resultFor?: { call_id?: string | null; run_id?: string } }): boolean {
   if (line.resultFor?.call_id && receipt.call_id) return line.resultFor.call_id === receipt.call_id
   if (line.resultFor?.run_id && 'run_id' in receipt && line.resultFor.run_id === receipt.run_id) return true
-  return 'claim' in receipt && receipt.claim?.item_id === line.item_id
+  return !!line.item_id && 'claim' in receipt && receipt.claim?.item_id === line.item_id
 }
 const resultTarget = (c: ResultLine) => 'run_id' in c ? 'scheduler run ' + c.run_id : 'Call ' + c.call_id
 
@@ -525,7 +528,7 @@ export class OnsenClient {
       const old = entry.receipt
       if (!old || !missingReceipt(old.body.result)) continue
       const line = { item_id: 'claim' in old ? old.claim?.item_id : undefined,
-        resultFor: { call_id: old.call_id ?? undefined, run_id: 'run_id' in old ? old.run_id : undefined } }
+        resultFor: resultIds(old) }
       if (!resultForReport(receipt, line)) continue
       if (entry.completion) this.scheduled[key] = { completion: { ...entry.completion, resultFor: entry.completion.resultFor ?? line.resultFor } }
       else delete this.scheduled[key]
@@ -546,11 +549,12 @@ export class OnsenClient {
     }
     return false
   }
-  private releaseCompletions(): void {
+  private releaseCompletions(): boolean {
+    let released = false
     for (const [key, entry] of Object.entries(this.scheduled)) {
       const line = entry.completion
       if (!line || (!entry.receipt && !line.resultFor)) continue
-      if (entry.receipt && entry.putStatus !== 200 && !entry.archived || this.pendingResultFor(line)) continue
+      if ((entry.receipt && entry.putStatus !== 200 && !entry.archived) || this.pendingResultFor(line)) continue
       const { waitForResult, ...report } = line
       if (!this.appendItemReport(report)) continue
       if (entry.putStatus === 200 && entry.receipt && 'missingForMain' in entry.receipt && entry.receipt.missingForMain) {
@@ -558,8 +562,10 @@ export class OnsenClient {
         entry.awaitingLateReceipt = true
       } else delete this.scheduled[key]
       this.scheduledRetry.delete(key)
-      this.saveScheduled()
+      released = true
     }
+    if (released) this.saveScheduled()
+    return released
   }
   private closeMissingClaim(entry: PendingResult): void {
     const receipt = entry.receipt
@@ -572,6 +578,14 @@ export class OnsenClient {
     if (entry.receipt && entry.putStatus !== 200 && !entry.archived) {
       if (!force && Date.now() < (this.scheduledRetry.get(claim) ?? 0)) return
       const receipt = entry.receipt
+      if (entry.completion && missingReceipt(receipt.body.result)) {
+        const actual = [...this.receiptsFor(entry.completion, false)].find(c => !missingReceipt(c.body.result))
+        if (actual) {
+          this.discardMissingFor(actual)
+          this.saveScheduled()
+          return
+        }
+      }
       const recoveringRejection = !!entry.rejection || !!entry.abandoned
       if (!entry.rejection) {
         const cred = this.cfg.credential()
@@ -629,8 +643,7 @@ export class OnsenClient {
       if (claim.startsWith('fifo:') || entry.released) delete this.scheduled[claim]
       this.saveScheduled()
     }
-    this.releaseCompletions()
-    await this.syncFifo(force)
+    if (this.releaseCompletions()) await this.syncFifo(force)
   }
   private itemReports = 0
   private reportedThrough: number
@@ -726,8 +739,13 @@ export class OnsenClient {
   recordItemReport(line: ItemReport, missingReceiptLine?: ItemResultLine): boolean {
     const key = scheduleKey(line.item_id, line.body.claim_id)
     if (missingReceiptLine && [...this.receiptsFor(line, false)].some(c => !missingReceipt(c.body.result))) missingReceiptLine = undefined
-    if (line.waitForResult || (line.body.outcome === 'completed' && (this.scheduled[key] || this.pendingResultFor(line))))
-      return this.holdScheduled(key, { completion: line, receipt: missingReceiptLine })
+    if (line.body.outcome === 'completed') {
+      const pending = this.receiptsFor(line, true).next().value
+      if (line.waitForResult || this.scheduled[key] || pending) {
+        const completion = !line.resultFor && pending ? { ...line, resultFor: resultIds(pending) } : line
+        return this.holdScheduled(key, { completion, receipt: missingReceiptLine })
+      }
+    }
     return this.appendItemReport(line)
   }
   private appendItemReport(line: ItemReport): boolean {
@@ -1261,6 +1279,10 @@ export class OnsenClient {
       if (!['string', 'number'].includes(typeof candidate) || !/^\d+$/.test(String(candidate)))
         return { status: 0, json: { error: 'no Call ID in scheduler lookup' }, putId: null }
       id = String(candidate)
+      if (current()) {
+        c.call_id = id
+        this.saveScheduled()
+      }
     }
     if (!id) return { status: 0, json: { error: 'missing Call ID' }, putId: null }
     // Older scheduler receipts carried a structured steps array.
@@ -1375,8 +1397,10 @@ export class OnsenClient {
           i++; continue
         }
         // A late receipt can arrive after a completion was queued, including during an earlier FIFO pass.
-        if (line.body.outcome === 'completed' && this.pendingResultFor(line)) {
-          this.holdScheduled(scheduleKey(line.item_id, line.body.claim_id), { completion: line })
+        const pending = line.body.outcome === 'completed' && this.receiptsFor(line, true).next().value
+        if (pending) {
+          const completion = line.resultFor ? line : { ...line, resultFor: resultIds(pending) }
+          this.holdScheduled(scheduleKey(line.item_id, line.body.claim_id), { completion })
           this.writeCursor(this.readCursor(), t.end)
           this.itemReports = Math.max(0, this.itemReports - 1)
           i++; continue
