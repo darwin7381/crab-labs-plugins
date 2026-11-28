@@ -2037,13 +2037,16 @@ test('a schedule waits through 4xx and restart for its own result while another 
   const claim = schedule.claim!.id
   expect(r.claims.claimForTurn(schedule.id, 'previous-run')).toBeUndefined()
   expect(r.claims.claimForTurn(schedule.id, 'turn')).toBe(claim)
+  const refusedFetch = r.client.cfg.fetch
+  r.client.cfg.fetch = (async (url, init) => String(url).endsWith('/missing/state') ? Response.json({ error: { message: 'invalid result' } }, { status: 400 }) : fetch(url, init)) as typeof fetch
   r.client.recordCall({ claim: { item_id: schedule.id, claim_id: claim }, call_id: 'missing', run_id: '123', event: 'run', idem: 'result-123', body: { result: { outcome: 'ok' } } })
   for (const row of [schedule, other]) r.claims.report(row.id, 'completed')
   await r.sync()
   expect(other.state).toBe('completed')
   expect(r.outcomes(schedule.id)).toEqual(['in_session'])
   expect(r.client.hasItemReports()).toBe(false)
-  expect(r.logs.filter(l => l.includes('[error]') && l.includes('123') && l.includes('404'))).toHaveLength(1)
+  expect(r.logs.filter(l => l.includes('[error]') && l.includes('123') && l.includes('400'))).toHaveLength(1)
+  r.client.cfg.fetch = refusedFetch
   r.f.scheduleCalls.set('missing', { id: 'missing', run: '123', result: null })
   // Core saves the result, but the connector never receives its 2xx.
   const disconnected = new OnsenClient({ ...r.client.cfg, fetch: (async (url, init) => {
@@ -2065,6 +2068,54 @@ test('a schedule waits through 4xx and restart for its own result while another 
   expect(attempts.map(c => [c.key, c.body])).toEqual(Array(2).fill(['result-123', { result: { outcome: 'ok' } }]))
   expect(r.outcomes(schedule.id)).toEqual(['in_session', 'completed'])
   expect(client.pendingBytes()).toBe(0)
+})
+
+test('J1: a missing scheduler result is abandoned once, across restart and a later Item completion', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const row = r.f.add('absent-run', 'schedule')
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'turn')
+  const receipt = { call_id: null, run_id: '900001', event: 'run', idem: 'missing-run', body: { result: { outcome: 'failed' } } }
+  r.client.recordCall({ ...receipt, claim: { item_id: row.id, claim_id: row.claim!.id } })
+  await r.sync()
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  const client = new OnsenClient(r.client.cfg)
+  client.watchItemReports(l => r.claims.replay(l), (...args) => r.claims.acknowledged(...args))
+  await client.syncNow(true)
+  expect(r.claims.held()).not.toContain(row.id)
+  expect(r.outcomes(row.id)).toEqual(['in_session'])
+  expect(client.pendingBytes()).toBe(0)
+  expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned scheduler run 900001'))).toHaveLength(1)
+  expect(r.f.calls.filter(c => c.query.get('ref_value') === '900001')).toHaveLength(1)
+})
+
+test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports and restart retain the %s result error until a 404 releases the cursor', async target => {
+  const r = rig()
+  let status = 403, attempts = 0
+  r.client.cfg.fetch = (async (url, init) => {
+    if (String(url).includes('/v1/calls/999/state')) { attempts++; return Response.json({ error: { message: 'refused' } }, { status }) }
+    return fetch(url, init)
+  }) as typeof fetch
+  const ref = { call_id: '999', event: 'item-518-v1', idem: 'orphan' }, result = { outcome: 'failed' }
+  r.client.recordCall(target === 'Call 999'
+    ? { ...ref, kind: 'peer_call', body: { state: 'failed', session_id: 'main', at: new Date().toISOString(), result } }
+    : { ...ref, run_id: '900001', body: { result } })
+  await r.sync()
+  r.client.recordItemReport({ item_id: 'other', body: { outcome: 'cut', at: new Date().toISOString(), claim_id: 'another' } })
+  await r.sync()
+  const client = new OnsenClient(r.client.cfg)
+  await client.syncNow(true)
+  expect(r.logs.filter(l => l.includes('[error]') && l.includes(target))).toHaveLength(1)
+  status = 404
+  await client.syncNow(true)
+  expect(attempts).toBe(4)
+  await new OnsenClient(r.client.cfg).syncNow(true)
+  expect(attempts).toBe(4)
+  expect(client.pendingBytes()).toBe(0)
+  expect(r.logs.filter(l => l.includes('[error]') && l.includes(target))).toHaveLength(2)
+  expect(readFileSync(client.rejected, 'utf8')).toContain('abandoned ' + target + ' result HTTP 404')
 })
 
 test('another Item can report while a schedule result HTTP request is still in flight', async () => {
