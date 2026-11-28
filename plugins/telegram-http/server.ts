@@ -5809,7 +5809,7 @@ function notificationHealth() {
   const live = [...sseOpen.keys()].filter(streamLive)
   const main = registry.main()
   return { active_sessions: live.length, sessions_with_open_sse: live.length,
-    main_stream: !!main && live.some(sid => streams.peerPid(sid) === main.pid) }
+    main_stream: !!main && !!main.sessionId && main.sessionId === Lanes.mainSessionId() && live.some(sid => streams.peerPid(sid) === main.pid) }
 }
 
 /** One diagnostic after startup. An HTTP session can list tools before its notification GET opens. */

@@ -206,6 +206,36 @@ test.each(['none', 'other PID', 'unknown PID'])('a busy main survives a late fir
   expect(existsSync(capture)).toBe(false)
 }, 12000)
 
+test('the only live stream in the workspace must belong to the lanes main session', async () => {
+  const { d, sid, client, registryFile, entry } = await connectedMain(root => ({ RESTART_CAPTURE: join(root, 'restarts') }))
+  const health = () => fetch(d.base + '/healthz').then(r => r.json())
+  await waitFor(async () => (await health()).main_stream)
+  await client.close()
+  const peer = Bun.spawn(['sleep', '45'])
+  clean.push(async () => { peer.kill(); await peer.exited })
+  const other = join(d.root, 'home/.claude/sessions', peer.pid + '.json')
+  await d.restart(() => {
+    unlinkSync(registryFile)
+    writeFileSync(other, JSON.stringify({ ...entry, pid: peer.pid, sessionId: randomUUID() }))
+  })
+  const otherClient = new Client({ name: 'other-tui', version: '1' }, { capabilities: {} })
+  await otherClient.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: {
+    headers: { Authorization: 'Bearer test-loopback', 'x-test-claude-pid': String(peer.pid) },
+  } }))
+  clean.push(() => otherClient.close())
+  await waitFor(async () => (await health()).active_sessions === 1)
+  expect(readFileSync(join(d.lanes, 'main-expected'), 'utf8').trim()).toBe(sid)
+  expect((await health()).main_stream).toBe(false)
+  writeFileSync(registryFile, JSON.stringify(entry))
+  expect((await health()).main_stream).toBe(false)
+  const main = new Client({ name: 'returning-main', version: '1' }, { capabilities: {} })
+  await main.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: {
+    headers: { Authorization: 'Bearer test-loopback', 'x-test-claude-pid': String(entry.pid) },
+  } }))
+  clean.push(() => main.close())
+  await waitFor(async () => (await health()).main_stream)
+}, 15000)
+
 test('a daemon restart discards the previous usage probe restart request', async () => {
   const { d, client } = await connectedMain(root => ({ RESTART_CAPTURE: join(root, 'restarts'), MCP_STARTUP_RECONNECT_MS: '150',
     CHANNEL_BOT_TMUX_SESSION: 'fixture-main', CHANNEL_BOT_WRAPPER_LABEL: 'fixture-wrapper' }))
