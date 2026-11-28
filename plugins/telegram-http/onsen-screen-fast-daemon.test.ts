@@ -18,7 +18,7 @@ const [menuFile, outFile] = process.argv.slice(2)
 let menu: any = null, cur = 0
 const draw = () => {
   process.stdout.write('\\x1b[2J\\x1b[H')
-  if (!menu) { process.stdout.write(' idle\\n'); return }
+  if (!menu) { const rule = '─'.repeat(48); process.stdout.write(rule + '\\n❯ \\n' + rule + '\\n'); return }
   process.stdout.write(' ' + menu.title + '\\n\\n')
   menu.options.forEach((o: string, i: number) => process.stdout.write((i === cur ? ' ❯ ' : '   ') + (i + 1) + '. ' + o + '\\n'))
   process.stdout.write('\\n Enter to confirm · Esc to cancel\\n')

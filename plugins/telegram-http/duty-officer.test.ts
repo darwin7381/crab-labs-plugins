@@ -232,6 +232,8 @@ describe('officer', () => {
     await r.settle()
     r.pane.pane = IDLE
     await r.advance(3000)
+    expect(r.edits).toHaveLength(0)
+    await r.advance(3000)
     await r.settle()
     expect(r.edits.length).toBe(1)
     expect(r.edits[0].text).toContain('不用選了')

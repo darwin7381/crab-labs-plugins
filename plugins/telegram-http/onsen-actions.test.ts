@@ -281,6 +281,25 @@ describe('OnsenActions', () => {
     expect(s.calls.filter(c => c.path === '/v1/actions/2/cancel')).toHaveLength(1)
   })
 
+  test('a successful close that preserves a resolved Action on Core 0.42.4 is reported only once', async () => {
+    const s = standIn()
+    let closes = 0
+    const a = new OnsenActions({ log, req: async (...args) => {
+      if (!args[1].endsWith('/cancel')) return s.req(...args)
+      closes++
+      return { status: 200, json: { data: { ...s.acts.get('1'), version: 2, state: 'resolved', selected_option_id: 'allow', applied_at: null } } }
+    } })
+    const h = a.open(perm, 'retired-control')!
+    await h.tail
+    a.cancel(h, 'screen closed')
+    await h.tail
+    a.cancel(a.adopt('1', 2), 'late control after the screen closed')
+    await h.tail
+    expect(h.state).toBe('resolved')
+    expect(h.appliedAt).toBeNull()
+    expect(closes).toBe(1)
+  })
+
   test('join (Onsen 0.24.0): only the people not assignees yet, behind the create; the handle follows the new version and assignees; nothing to add: no call', async () => {
     const s = standIn({ delayMs: 10 })
     const a = new OnsenActions({ req: s.req, log })

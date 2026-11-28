@@ -64,7 +64,7 @@ import { isSystemAlertEnabled, startSystemAlertWatcher, handleOtlpLogs, sendOpsA
 import { opsRecipients } from './ops-recipients.ts'
 import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
-import { ScreenStatus, Since, composeRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
+import { MenuExit, ScreenStatus, Since, composeRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { RoamerItems } from './roamer-items.ts'
 import { Claims } from './onsen-claims.ts'
@@ -82,7 +82,7 @@ import { parseFleetConfig } from './fleet-config.ts'
 // the main: the tg daemon's delivery ledger (lanes-main.ts) does, through notifySession below.
 import * as Lanes from './lanes.ts'
 import { topicLink } from './lanes-topics.ts'
-import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
+import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, samePicker, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities } from './entities.ts'
 import { FORWARDERS, bearerIdentity, cachedCredentialFile, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
@@ -1736,7 +1736,7 @@ function permAction(p: PermPrompt, description: string, input_preview: string, r
     summary: `${p.tool_name}：${description}`, body, options: PERM_OPTIONS }, `perm:${ONSEN_AGENT}:${p.request_id}:${p.opened}`, () => { if (!p.ended) savePermOpen() })
   // WO-197: the dialog's menu asked about from the screen before this request came (past the grace): this prompt's Action carries it now (one per prompt)
   const pa = pickerAsks.get(ownPane())
-  if (p.action && pa && !pa.ended && !pa.pressing && permissionShaped(pa.options)) { pa.ended = true; onsenActions.cancel(pa.h, '這個選單是權限詢問，由權限詢問那一件接手') }
+  if (p.action && pa && !pa.ended && !pa.control && permissionShaped(pa.options)) { pa.ended = true; onsenActions.cancel(pa.h, '這個選單是權限詢問，由權限詢問那一件接手') }
 }
 /** answered in Telegram (a button or `yes xxxxx`) by this Telegram user: the Action resolved, then applied */
 function permAnswered(request_id: string, behavior: 'allow' | 'deny', senderId: string): void {
@@ -1934,14 +1934,14 @@ async function applyActionControl(c: Onsen.ActionControl, taken = false, destina
   const h = acts.adopt(c.action_id, c.version)
   if (p) return applyPermissionControl(p, h, c)
   const pa = [...pickerAsks.values()].find(x => x.h.id === c.action_id)   // WO-197: a screen menu this daemon asked about in Onsen
-  if (pa) return applyPickerControl(pa, h, c)
+  if (pa) return applyPickerControl(pa, h, c, hooks)
   const ka = [...keyboardAsks.values()].find(x => x.h.id === c.action_id)   // WO-197 segment 2: a command's choice
   if (ka) return applyKeyboardControl(ka, h, c, taken, destination, hooks)
   const ca = [...clearAsks.values()].find(x => x.h.id === c.action_id)      // WO-197 segment 2: /clear's 「不要讓它看到之前的」
   if (ca) return applyClearControl(ca, h, c)
   if (dutyOfficer) {
     let applied = false
-    const out = await dutyOfficer.onOnsen(c.action_id, c.option_id, c.version, acts.resolver(c.action_id), () => { applied = true })
+    const out = await dutyOfficer.onOnsen(c.action_id, c.option_id, c.version, acts.resolver(c.action_id), () => { applied = true }, hooks?.switchResult)
     if (out !== 'unknown') { log('info', `onsen action ${c.action_id}: duty-officer menu, ${c.option_id} pressed in Onsen: ${out}`); return applied }
   }
   log('warn', `onsen action ${c.action_id}: Onsen pressed ${c.option_id} on an Action this daemon has no prompt or menu for (gone, or made before a restart); nothing pressed, cancelled`)
@@ -1985,15 +1985,12 @@ async function applyPermissionControl(p: PermPrompt, h: Onsen.ActionHandle, c: O
 //    keys exactly as a Telegram tap on that menu does (driveStartupPicker: the same menu still there, Down × n, Enter), then applied. The channel's
 //    permission prompt (its dialog on the main's pane) is carried by its own Action: none made here. A connector sends nothing to Telegram.
 // 2. Claude Code tells the channel nothing when a prompt is answered on the screen (the duty officer, a person at the TUI, its own timeout): the
-//    daemon learns it from the main's pane (the watchdog's looks, the duty officer's panes too). No menu on two looks in a row, both after the prompt
-//    came (+2 s: drawn by then): the prompt is not waiting; another permission dialog up now while an open prompt came after the one before was first
-//    seen: the prompts from before that one are not waiting. Each such prompt is closed once as its creator closes it (CONTRACT §6 「畫面上的詢問不在了由
-//    常駐程式取消」: POST /actions/<id>/cancel with the reason; permGone, its Telegram copies too); one answered first (Telegram, Onsen, the duty officer)
-//    is over already and never touched (OnsenActions.cancel does nothing on one applied). A menu asked about from here is cancelled the same way when
-//    another menu or none (two looks) is on its pane. Roamer targets: only menus (their permission prompts are not tied to a pane here)
+//    daemon learns it from two live looks a poll apart showing the input box or another identifiable kind of menu. A redraw, scrollback or failed
+//    capture leaves the Action and its original control in place. The prompt's draw grace also applies before its first confirming look.
 /** a menu as the relay found it (startup-picker.ts SurfaceSpec.picker) */
-type PickerSpec = { tmux: string; label: string; key: string; title: string; options: string[] }
-type PickerAsk = PickerSpec & { h: Onsen.ActionHandle; opened: number; ended: boolean; pressing?: boolean }
+type PickerSpec = DetectedPicker & PickerTarget & { kind: string | null }
+type PickerAsk = PickerSpec & { h: Onsen.ActionHandle; exit: MenuExit; ended: boolean; pressing?: boolean
+  control?: { result: Promise<boolean>; finish: (ok: boolean) => void; retry: () => Promise<void> } }
 /** tmux → the menu on it this daemon asked about in Onsen (the newest) */
 const pickerAsks = new Map<string, PickerAsk>()
 const PICKER_PERM_GRACE_MS = Number(process.env.ONSEN_PICKER_PERM_GRACE_MS) || 2000
@@ -2024,8 +2021,8 @@ function pickerAsk(pk: PickerSpec, title: string): void {
     const t = setTimeout(() => { void (async () => {
       if (permissionCarried(pk)) { log('info', `startup picker '${pk.key}' on pane ${pk.tmux} is the permission prompt (its request came): its own Action carries it`); return }
       // WO-168: the own pane through the one capture (pane-look)
-      const live = detectStartupPicker(ownPaneReader && pk.tmux === ownPaneTmux ? ((await ownPaneReader.fresh(0))?.visible ?? '') : await capturePane(pk.tmux).catch(() => ''))
-      if (live?.key !== pk.key) return
+      const read = ownLookFor(pk.tmux) ?? capturePane
+      if (!samePicker(pk, detectStartupPicker(await read(pk.tmux)))) return
       openPickerAsk(pk, title)
     })().catch(e => log('warn', `startup picker '${pk.key}': ${e}`)) }, PICKER_PERM_GRACE_MS)
     ;(t as any).unref?.()
@@ -2037,11 +2034,7 @@ function openPickerAsk(pk: PickerSpec, title: string): void {
   const acts = onsenActions
   if (!acts?.on) return
   const had = pickerAsks.get(pk.tmux)
-  if (had && !had.ended) {
-    if (had.key === pk.key) return                                       // the same menu, asked already
-    had.ended = true
-    acts.cancel(had.h, '畫面換了一個選單，這個已經不在了，沒有按')
-  }
+  if (had && !had.ended) return  // paneObserved retires the previous Action only after a confirmed exit
   const mine = pk.tmux === ownPane()
   const where = mine ? pk.tmux : pk.label
   const options = pk.options.slice(0, 10).map((label, i) => ({ id: optionIdOf(i), label }))
@@ -2050,72 +2043,79 @@ function openPickerAsk(pk: PickerSpec, title: string): void {
   const h = acts.open({ source: 'menu', menu_kind: (() => { try { return menuKindNow(mine) } catch { return null } })(), session_id: mine ? 'main' : null,
     assignees: askees(opsRecipients(loadAccess())), summary, body, options }, `picker:${ONSEN_AGENT}:${pk.tmux}:${pk.key}:${Date.now()}`)
   if (!h) return
-  pickerAsks.set(pk.tmux, { ...pk, h, opened: Date.now(), ended: false })
+  pickerAsks.set(pk.tmux, { ...pk, h, exit: new MenuExit(pk.kind), ended: false })
   log('info', `startup picker '${pk.key}' on pane ${pk.tmux}: asked in Onsen as an Action (${options.length} options)`)
 }
 /** a press in Onsen on a menu's Action: the keys pressed as a Telegram tap presses them (the same menu still on the pane, or nothing), then applied */
-async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen.ActionControl): Promise<boolean> {
+async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen.ActionControl, hooks?: ReturnType<typeof watchItemSwitch>): Promise<boolean> {
   const acts = onsenActions!
   const idx = /^\d{1,2}$/.test(c.option_id) ? Number(c.option_id) - 1 : -1
-  if (pa.ended || pa.pressing) { acts.cancel(h, '選單已經不在畫面上了，沒有按'); return false }
   if (idx < 0 || idx >= pa.options.length) { acts.cancel(h, `不認得的選項 ${c.option_id}，沒有按`); return false }
-  pa.pressing = true
-  let res: 'ok' | 'gone' | 'stuck' = 'gone'
-  // WO-168: the own pane is read through the one capture (pane-look), before and after the keys. A pane that could not be read before them is not taken
-  // for a menu that went away: nothing pressed, the answer said so, and the menu is looked at again (re-armed: asked anew if it is still there)
-  try { res = await driveStartupPicker(pa.tmux, idx, pa.key, ownLookFor(pa.tmux)) }
-  catch (e) {
-    pa.ended = true; pa.pressing = false
-    log('warn', `startup picker '${pa.key}' on pane ${pa.tmux}: ${c.option_id} pressed in Onsen (action ${c.action_id}), but the pane could not be read: nothing pressed; looked at again (${e})`)
-    acts.cancel(h, '這一刻讀不到畫面，沒有按；選單還在的話會再問一次')
-    rearmStartupPicker(pa.tmux)
-    return false
+  if (!pa.control) {
+    if (pa.ended) return false
+    const { promise: result, resolve: finish } = Promise.withResolvers<boolean>()
+    const retry = async () => {
+      if (pa.pressing || pa.ended) return
+      pa.pressing = true
+      try {
+        await driveStartupPicker(pa.tmux, idx, pa, ownLookFor(pa.tmux), () => {
+          pa.ended = true
+          acts.applied(h, { at: new Date().toISOString() })
+          finish(true)
+          log('info', `startup picker '${pa.key}' on pane ${pa.tmux}: 「${pa.options[idx]}」 pressed in Onsen (action ${c.action_id})`)
+        })
+      } catch { /* A failed capture before Enter leaves this control waiting for the original menu. */ }
+      finally { pa.pressing = false }
+    }
+    pa.control = { result, finish, retry }
+    await retry()
   }
-  finally { pa.ended = true; pa.pressing = false }
-  if (res === 'gone') {
-    log('info', `startup picker '${pa.key}' on pane ${pa.tmux}: ${c.option_id} pressed in Onsen (action ${c.action_id}), but the menu is not there any more: nothing pressed, cancelled`)
-    acts.cancel(h, '選單已經不在畫面上了（在別處選過、逾時、或畫面已變），沒有按')
-    return false
-  }
-  acts.applied(h, { at: new Date().toISOString() })
-  log('info', `startup picker '${pa.key}' on pane ${pa.tmux}: 「${pa.options[idx]}」 pressed in Onsen (action ${c.action_id})${res === 'stuck' ? '; the menu is still up' : ''}`)
-  return true
+  if (hooks && !pa.ended) { hooks.switchResult(pa.control.result); return true }
+  return pa.control.result
 }
 /** a Telegram tap on the relay's buttons pressed option idx of this menu: its Action is resolved by the presser, then applied */
 function pickerPressedHere(tmux: string, key: string, idx: number, member: string): void {
   const pa = pickerAsks.get(tmux)
   if (!pa || pa.ended || pa.key !== key) return
   pa.ended = true
+  pa.control?.finish(false)
   onsenActions?.pressedElsewhere(pa.h, optionIdOf(idx), member, new Date().toISOString())
 }
-/** tmux → the menu on it at the last look (null: none), since when that menu (or none) has been there, the looks in a row without one */
-const paneLooks = new Map<string, { key: string | null; perm: boolean; since: number; absent: number[] }>()
-function paneObserved(t: PickerTarget, picker: DetectedPicker | null, at: number): void {
-  const key = picker?.key ?? null, was = paneLooks.get(t.tmux)
-  const look = { key, perm: !!picker && permissionShaped(picker.options), since: was && was.key === key ? was.since : at,
-    absent: key ? [] : [...(was?.absent ?? []), at].slice(-4) }
-  paneLooks.set(t.tmux, look)
+const promptExits = new WeakMap<PermPrompt, MenuExit>()
+function paneObserved(t: PickerTarget, picker: DetectedPicker | null, at: number, view: string | null, interval: number): 'holding' | 'closed' | void {
+  if (t.tmux === ownPane()) {
+    for (const p of openMainPrompts()) {
+      if (at < p.opened + PERM_DRAW_GRACE_MS) continue
+      const exit = promptExits.get(p) ?? new MenuExit('permission')
+      promptExits.set(p, exit)
+      if (exit.seen(view, at, interval)) permOffScreen(p, '畫面上已經沒有這個詢問了（在畫面上回答了，或逾時）')
+    }
+  }
   const pa = pickerAsks.get(t.tmux)
-  if (pa && !pa.ended && !pa.pressing && ((key && key !== pa.key) || look.absent.length >= 2)) {
+  if (!pa) return
+  if (pa.ended) {
+    if (picker && !samePicker(pa, picker)) {
+      pickerAsks.delete(t.tmux)  // the next menu may follow Enter without an intervening prompt
+      return 'closed'
+    }
+    return
+  }
+  const original = samePicker(pa, picker)
+  if (pa.exit.seen(original ? null : view, at, interval) && !pa.pressing) {
     pa.ended = true
-    log('info', `startup picker '${pa.key}' on pane ${t.tmux}: ${key ? 'another menu is up now' : 'no menu on the screen any more'}; its Action is cancelled`)
-    onsenActions?.cancel(pa.h, key ? '畫面換了一個選單，這個已經不在了，沒有按' : '選單已經不在畫面上了（在畫面上選過，或逾時），沒有按')
+    pickerAsks.delete(t.tmux)
+    onsenActions?.cancel(pa.h, view === 'input' ? '選單已經不在畫面上了（在畫面上選過，或逾時），沒有按' : '畫面換了一個選單，這個已經不在了，沒有按')
+    pa.control?.finish(false)
+    return 'closed'
   }
-  if (!ownPane() || t.tmux !== ownPane()) return
-  if (!key) {
-    if (look.absent.length < 2) return
-    const sinceBoth = look.absent[look.absent.length - 2]!
-    for (const p of openMainPrompts()) if (p.opened + PERM_DRAW_GRACE_MS <= sinceBoth) permOffScreen(p, '畫面上已經沒有這個詢問了（在畫面上回答了，或逾時）')
-  } else if (look.perm && was?.perm && was.key && was.key !== key) {
-    const open = openMainPrompts()
-    if (open.some(p => p.opened > was.since)) for (const p of open) if (p.opened <= was.since) permOffScreen(p, '畫面上已經換成下一個詢問（這一個在畫面上回答了）')
-  }
+  if (original) { void pa.control?.retry(); return }
+  return 'holding'
 }
 /** WO-197 (Chiron lab round 3A): the panes with an Onsen Action of this daemon still open, for a prompt (the main's pane) or a menu: looked at every 2 s,
  *  so one answered on the screen is closed in Onsen within ~4 s (two looks without it), not 8–16 s */
 function hotPanes(): string[] {
   const out = new Set<string>()
-  for (const [tmux, pa] of pickerAsks) if (!pa.ended && (pa.h.state === 'pending' || pa.h.state === 'open')) out.add(tmux)
+  for (const [tmux, pa] of pickerAsks) if (!pa.ended) out.add(tmux)
   if (ownPane() && openMainPrompts().some(p => p.action && (p.action.state === 'pending' || p.action.state === 'open'))) out.add(ownPane())
   return [...out]
 }
@@ -3168,7 +3168,7 @@ const PICKER_OWN_LOOK_MS = 1000
  *  never "no menu"). Another pane: undefined (the caller's own capture) */
 function ownLookFor(tmux: string): ((t: string) => Promise<string>) | undefined {
   if (!ownPaneReader || tmux !== ownPaneTmux) return undefined
-  return () => ownPaneReader.fresh(0).then(l => { if (!l) throw new Error(`pane ${tmux} could not be read`); return l.visible })
+  return () => ownPaneReader.fresh(0).then(l => { if (!l || l.inMode) throw new Error(`pane ${tmux} could not be read`); return l.visible })
 }
 /** WO-168: how old a look of the own pane the lanes' main-wall probe takes (it looks right before it presses: a fresh one) */
 const MAIN_PICKER_LOOK_MS = 250
@@ -3244,7 +3244,7 @@ if (isControlEnabled() || isRoamerEnabled()) {
     // record; the officer is on everywhere); with the officer off, WO-197's Actions for a menu or a permission dialog stay the fallback. Its observer
     // sees the own pane (Actions and the channel's permission prompts closed when they leave the screen) through the one capture
     skip: tmux => dutyOfficer?.handles(tmux) ?? false,
-    capture: tmux => ownPaneReader && tmux === ownPaneTmux ? ownPaneReader.fresh(PICKER_OWN_LOOK_MS).then(l => l?.visible ?? '') : capturePane(tmux),
+    capture: tmux => ownPaneReader && tmux === ownPaneTmux ? ownPaneReader.fresh(PICKER_OWN_LOOK_MS).then(l => l && !l.inMode ? { at: l.at, visible: l.visible } : '') : capturePane(tmux),
     observe: paneObserved,                           // WO-197: what left the screen, its Onsen Action closed (a pane the duty officer handles too)
     hot: hotPanes,                                   // WO-197 (round 3A): a pane with an open Action of ours is looked at every 2 s
     surface: ({ title, buttons, picker }) => Onsen.withSender('system:startup-picker', () => {   // Onsen (WO-139)

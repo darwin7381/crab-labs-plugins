@@ -262,17 +262,17 @@ plugins/telegram-http/server.ts::if (inAlbum) photo = take
 plugins/telegram-http/server.ts::await Promise.all(entry.items.map(async it => { if (it.photo) { it.imagePath = await it.photo; delete it.photo } }))
 plugins/telegram-http/onsen-inbound.ts::export function albumCountOf(
 plugins/telegram-http/onsen-album-daemon.test.ts::one tag with three image paths, one router event
-plugins/telegram-http/startup-picker.ts::try { opts.observe?.(t, picker, at) } catch (e) { opts.log('warn', `startup picker observer failed: ${e}`) }
-plugins/telegram-http/startup-picker.ts::picker: { tmux: t.tmux, label: t.label, key: picker.key, title: picker.title, options: picker.options },
+plugins/telegram-http/startup-picker.ts::const state = opts.observe?.(t, picker, typeof look === 'string' ? at : look.at, view, opts.hot ? fastMs : pollMs)
+plugins/telegram-http/startup-picker.ts::picker: { ...picker, ...t, kind: view },
 plugins/telegram-http/startup-picker.ts::export function permissionShaped(options: string[]): boolean {
 plugins/telegram-http/server.ts::observe: paneObserved,
 plugins/telegram-http/server.ts::const carried = !!picker && permissionCarried(picker)
 plugins/telegram-http/server.ts::is the permission prompt: its own Action carries it, no second one${!tg ? ', nothing to Telegram' : ''}
-plugins/telegram-http/server.ts::if (pa) return applyPickerControl(pa, h, c)
-plugins/telegram-http/server.ts::try { res = await driveStartupPicker(pa.tmux, idx, pa.key, ownLookFor(pa.tmux)) }
-plugins/telegram-http/server.ts::finally { pa.ended = true; pa.pressing = false }
-plugins/telegram-http/server.ts::for (const p of openMainPrompts()) if (p.opened + PERM_DRAW_GRACE_MS <= sinceBoth) permOffScreen(p,
-plugins/telegram-http/server.ts::if (open.some(p => p.opened > was.since)) for (const p of open) if (p.opened <= was.since) permOffScreen(p,
+plugins/telegram-http/server.ts::if (pa) return applyPickerControl(pa, h, c, hooks)
+plugins/telegram-http/server.ts::await driveStartupPicker(pa.tmux, idx, pa, ownLookFor(pa.tmux), () => {
+plugins/telegram-http/server.ts::if (pa.exit.seen(original ? null : view, at, interval) && !pa.pressing)
+plugins/telegram-http/server.ts::if (at < p.opened + PERM_DRAW_GRACE_MS) continue
+plugins/telegram-http/server.ts::if (exit.seen(view, at, interval)) permOffScreen(p,
 plugins/telegram-http/server.ts::(tmux, key, idx) => pickerPressedHere(tmux, key, idx, Onsen.memberOfTg(senderId) ?? '')
 plugins/telegram-http/onsen-screen-menu-daemon.test.ts::its Action is cancelled once, with the reason; nothing pressed from here
 plugins/telegram-http/server.ts::on: () => CONNECTOR || Onsen.actionsOn(process.env, ONSEN_AGENT) }) : null
