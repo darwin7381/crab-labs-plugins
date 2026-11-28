@@ -34,7 +34,7 @@ import { createServer as createHttpServer, type IncomingMessage, type ServerResp
 import {
   handleControlSlash,
   handleCallbackData,
-  isControlEnabled, restartClaudeTUI,
+  isControlEnabled, restartClaudeTUI, ownClaudePids,
   controlCommandsForBotApi, sharedTuiCommands,
   controlStatusText,
   startLoginExpiredWatchdog,
@@ -437,7 +437,7 @@ if (ONSEN_TAKE_ON) {
         if (ok && row?.reason === 'reassigned') itemPeek!.reset()
         if (!itemClaims!.blocked()) Lanes.sweepQueue()
       })
-    })
+    }, (id, claim) => itemClaims!.completeMissingResult(id, claim))
     itemClaims.recoverSwitches()
     itemReceiver = new ItemReceiver(takeMode, itemClaims, at => itemPeek!.dueAt(at), () => itemPeek!.reset(), due => !!takeKeepwarm?.matchesWindow(due))
     itemPeek = new ItemPeek(takeMode, ROAMER ? () => new Map() : Lanes.itemIndex, routeInboxItem, () => !itemClaims!.blocked(),
@@ -5805,11 +5805,46 @@ httpServer.on('error', err => {
   log('error', `http server error: ${err}`)
 })
 
+/** Once per daemon boot, give an already running main the whole HTTP reconnect window.
+ * Claude Code 2.1.332 exhausted five attempts in ~15 s in the lab. 60 s also leaves a
+ * full 30 s wrapper tick for a slow handshake. A session with tools but no GET is not live. */
+function watchStartupMain(): void {
+  const tmux = process.env.CHANNEL_BOT_TMUX_SESSION
+  if (INBOX_ONLY || ROAMER || !tmux || !process.env.CHANNEL_BOT_WRAPPER_LABEL) return
+  let original = registry.main()
+  const configured = Number(process.env.MCP_STARTUP_RECONNECT_MS)
+  const grace = Number.isFinite(configured) && configured > 0 ? configured : 60_000
+  let deadline = Date.now() + grace
+  const connected = () => [...sseOpen.keys()].some(sid => streamLive(sid) && (streams.peerPid(sid) ?? original?.pid) === original?.pid)
+  const sameMain = () => {
+    const current = registry.main()
+    return !!original && current?.pid === original.pid && current.sessionId === original.sessionId && OnsenStatus.pidAlive(original.pid)
+  }
+  const timer = setInterval(async () => {
+    if (!original) {
+      if (Date.now() >= deadline || shuttingDown) { clearInterval(timer); return }
+      original = registry.main()
+      if (!original) return
+      deadline = Date.now() + grace
+    }
+    if (shuttingDown || connected() || !sameMain()) { clearInterval(timer); return }
+    if (Date.now() < deadline) return
+    clearInterval(timer)
+    try {
+      const pids = await ownClaudePids(tmux)
+      if (!pids.includes(String(original.pid)) || shuttingDown || connected() || !sameMain()) return
+      log('warn', `main pid ${original.pid} has no MCP notification stream after ${grace} ms; requesting wrapper restart`)
+      await restartClaudeTUI(true, original.pid)
+    } catch (err) { log('error', `main MCP reconnect: wrapper restart failed: ${err}`) }
+  }, Math.min(1000, grace)).unref()
+}
+
 function startListen(): void {
   httpServer.listen(HTTP_PORT!, HTTP_HOST, () => {
     if (bindAttempts > 0) {
       log('info', `port ${HTTP_PORT} acquired after ${bindAttempts} retry attempt(s)`)
     }
+    watchStartupMain()
     log('info', `MCP HTTP daemon listening on http://${HTTP_HOST}:${HTTP_PORT}/mcp`)
     log('info', `machine config ${FLEET_CONFIG_PATH}: ${fleetConfigApplied.length ? 'applied ' + fleetConfigApplied.join(', ') : 'nothing applied (missing, or every key already set)'}`)
     // Joey rule 2026-07-12: never silently run stale code — self-report version

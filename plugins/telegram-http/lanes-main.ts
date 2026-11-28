@@ -257,27 +257,37 @@ export function createMain(E: MainEnv) {
   /** Fold receipts the daemon missed before timers, gen replacement or an idle reading can cut them. */
   function recoverMainClaims(g: Row): void {
     const receiver = E.itemReceiver?.()
-    if (!receiver || !g.transcript_path) return
+    if (!receiver) return
     const rows = items(r => (r.gen === g.id || !r.gen && r.state === 'queued' && forGen(r, g))
       && ['queued', 'offered', 'bound'].includes(r.state)
       && r.onsen_items?.some((ref: ItemRef) => receiver.claims.owns(ref.onsen_item_id, ref.onsen_version)))
     if (!rows.length) return
     const prompts = new Set<string>(rows.filter(r => r.prompt_id).map(r => r.prompt_id))
-    const { received, stopped } = transcriptStops(g.transcript_path, g.session_id, prompts, new Set(rows.map(r => r.id)))
+    const after = new Map(rows.map(r => [r.id, Math.max(Date.parse(r.created),
+      ...r.onsen_items.filter((ref: ItemRef) => receiver.claims.owns(ref.onsen_item_id, ref.onsen_version))
+        .map((ref: ItemRef) => receiver.claims.takenAt(ref.onsen_item_id)))]))
+    const { received, receivedAt, stopped, endedFor } = transcriptStops(g.transcript_path ?? '', g.session_id, prompts, after)
+    const activePrompt = g.prompt_id
+    let finishedActive = false
     for (const r of rows) {
-      const prompt = r.prompt_id || received.get(r.id)
-      if (!prompt) continue
+      const receipt = received.get(r.id), prompt = r.prompt_id || receipt
+      const boundAt = Math.max(after.get(r.id)!, Date.parse(r.bound_at ?? r.created), receivedAt.get(r.id) ?? 0)
+      // A tool boundary journals the exact rows returned to its prompt. A stream offer
+      // can instead be bound by an unrelated prompt hook, so it needs its own receipt.
+      const at = receipt ? endedFor.get(r.id) : r.state === 'bound' && r.via_pull && prompt ? stopped.get(prompt) : undefined
+      if (!prompt || (receipt && receipt !== prompt) || typeof at !== 'number' || !(at >= boundAt)) {
+        endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')
+        continue
+      }
       if (r.state !== 'bound') {
         receiver.bind(r.onsen_items, 'main', prompt, g.session_id)
-        J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: r.created })
-        if (!g.prompt_id) setMain(g, 'in_turn', { prompt_id: prompt, stopped_prompt: null })
+        J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: new Date(boundAt).toISOString() })
       }
-      const at = stopped.get(prompt)
-      if (at === undefined || at < Date.parse(r.bound_at ?? r.created)) continue
-      receiver.claims.finalStop(g.session_id, prompt)
+      receiver.claims.finalStop(g.session_id, prompt, r.onsen_items)
       closeItem(r, { received: 'stop' })
-      if (g.prompt_id === prompt) setMain(g, 'idle', { prompt_id: null, stopped_prompt: prompt, tool_open: null, cut_turn: null })
+      if (activePrompt === prompt) finishedActive = true
     }
+    if (finishedActive) setMain(g, 'idle', { prompt_id: null, stopped_prompt: activePrompt, tool_open: null, cut_turn: null })
   }
   /** boot: fold done by the caller (journal.load); pick the live gen */
   function initMain(): void {
@@ -452,6 +462,7 @@ export function createMain(E: MainEnv) {
   /** WO-201 (point 4): an item whose turn failed (failTurn) waiting for its retry time (`fail_retry_at`), or parked at the cap (reason stop_failure_cap):
    *  neither offered nor pulled nor riding until then (the gen's next final Stop lets them go at once: releaseFailed) */
   const waitsRetry = (r: Row, now = Date.now()): boolean => r.state === 'queued' && (r.reason === 'stop_failure_cap' || Number(r.fail_retry_at ?? 0) > now)
+  const handback = (r: Row): boolean => r.onsen_items?.some((ref: ItemRef) => ref.main) === true
   const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' && !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !batchedRider(r) && !waitsRetry(r)
   /** the reason an offered item goes back with when nobody took the offer: a held item keeps its hold (it rides the next offer again) */
   const backReason = (r: Row, why: string): string => r.reason === 'interrupted' ? 'interrupted' : r.reason === 'batched' ? 'batched' : why
@@ -623,6 +634,7 @@ export function createMain(E: MainEnv) {
         && fresh.probe === probe && mayOffer()
     }
     const eligible = (r: Row) => {
+      if (handback(r) && E.itemReceiver?.()?.claims.handbackInTurn(g.session_id)) return false
       if (r.onsen_items?.some((ref: ItemRef) => ref.kind === 'keepwarm') && (g.state !== 'idle' || wall.active || !canTake(g))) return false
       return wallAllows(r, wall, probe) && (!r.onsen_items || !wall.active || probe || r.onsen_items.every((ref: ItemRef) => ref.kind === 'message'))
     }
@@ -660,11 +672,13 @@ export function createMain(E: MainEnv) {
     for (const it of probe ? candidates() : cands) {
       // A hand-back belongs to the take connector's main stream, including queued rows
       // from an older journal. Keep via as the message source when rendering a hook delivery.
-      const via: Via = it.onsen_items?.some((ref: ItemRef) => ref.main) ? 'tg' : it.via
+      const via: Via = handback(it) ? 'tg' : it.via
       if (it.state !== 'queued' || down.has(via)) continue
       // Interrupted and batched items ride the lead, along with every refusal released by this clear.
       const peers = callSenders(it.onsen_items ?? [])
-      let riders = items(r => r.id !== it.id && r.state === 'queued' && (hasCallFrom(r.onsen_items, peers) || heldCut(r) || r.reason === 'batched' || r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) || (wall.clear != null && accountFailure(r.reason))) && owed(r) && forGen(r, g) && eligible(r))
+      let riders = items(r => !handback(it) && (!handback(r) || batchedRider(r)) && r.id !== it.id && r.state === 'queued' && (hasCallFrom(r.onsen_items, peers) || heldCut(r) || r.reason === 'batched' || r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) || (wall.clear != null && accountFailure(r.reason))) && owed(r) && forGen(r, g) && eligible(r))
+      const batchedHandback = riders.find(handback)
+      riders = riders.filter(r => !handback(r) || r === batchedHandback)
       const checkedGroup = checked([it, ...riders], g, wall.clear)
       if (checkedGroup instanceof Promise) {
         const group = await checkedGroup
@@ -776,7 +790,10 @@ export function createMain(E: MainEnv) {
       got = got.filter(r => r.state === 'queued' && wallAllows(r, fresh))
     }
     if (got.some(r => r.onsen_items)) {
-      const peers = callSenders(items(r => r.state === 'bound' && r.gen === g.id && r.prompt_id === prompt).flatMap(r => r.onsen_items ?? []))
+      const bound = items(r => r.state === 'bound' && r.gen === g.id && r.prompt_id === prompt)
+      const peers = callSenders(bound.flatMap(r => r.onsen_items ?? []))
+      const nextHandback = !bound.some(handback) && !E.itemReceiver?.()?.claims.handbackInTurn(g.session_id) && got.find(handback)
+      got = got.filter(r => !handback(r) || r === nextHandback)
       got = got.filter(r => !hasCallFrom(r.onsen_items, peers) && readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
       if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
     }
@@ -1562,9 +1579,12 @@ export function createMain(E: MainEnv) {
       : r.state === 'queued' && !r.reason && !inFlight.has(r.id) && r.kind !== 'digest'))
     for (const r of rs) {
       const p = { ...((r.notif?.params ?? {}) as Record<string, any>) }
+      const previous = item && (r.onsen_items as ItemRef[]).find(ref => ref.onsen_item_id === item.onsen_item_id)
+      const updated = previous?.main && item && item.main === undefined ? { ...item, main: true, note: previous.note } : item
       const nw = r.state === 'queued' && !inFlight.has(r.id) && rewrite?.({ content: String(p.content ?? ''), meta: { ...(p.meta ?? {}) } })
+      if (nw && updated?.note) nw.content = updated.note + '\n' + nw.content
       J().write('msg', r.id, r.state, { ...(nw ? { notif: { ...r.notif, params: { ...p, ...nw } }, edited_in_queue: true } : {}),
-        ...(item ? { onsen_items: r.onsen_items.map((ref: import('./onsen-items.ts').ItemRef) => ref.onsen_item_id === item.onsen_item_id ? item : ref) } : {}) })
+        ...(item ? { onsen_items: r.onsen_items.map((ref: import('./onsen-items.ts').ItemRef) => ref.onsen_item_id === item.onsen_item_id ? updated : ref) } : {}) })
     }
     return rs.map(r => r.id)
   }
@@ -1578,7 +1598,7 @@ export function createMain(E: MainEnv) {
     if (outcome === 'superseded' && resumes.resolveInput(id, false)) return
     const g = currentGen()
     for (const r of items(r => (r.state === 'offered' || r.state === 'queued') && r.onsen_items?.some((ref: ItemRef) => ref.onsen_item_id === id))) {
-      J().write('msg', r.id, 'queued', { reason: 'offer_untaken', gen: null, prompt_id: null, resume_input_gen: null, missed_state: deliveryNow(), missed_gen: g?.id })
+      J().write('msg', r.id, 'queued', { reason: 'offer_untaken', gen: null, prompt_id: null, resume_input_gen: null, missed_state: handback(r) ? null : deliveryNow(), missed_gen: g?.id })
     }
   }
   return { offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, turnWork, turnStart, openTool,

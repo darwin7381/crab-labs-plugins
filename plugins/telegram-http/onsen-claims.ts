@@ -10,7 +10,7 @@ const week = 7 * 86400_000
 type Claim = {
   claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
-  pendingSwitch?: 'control' | 'command'; scheduled?: boolean; intakeAt?: string; target?: ReceivingTarget
+  pendingSwitch?: 'control' | 'command'; scheduled?: boolean; handback?: true; intakeAt?: string; target?: ReceivingTarget
   stop?: { turn: string; at: number }
 }
 // Away from a target the registry still supplies its status. Only its own transcript can supply a turn.
@@ -98,6 +98,7 @@ export class Claims implements ClaimStore {
     this.pollOffset = offset
   }
   held(): string[] { return Object.keys(this.rows) }
+  takenAt(id: string): number { return Date.parse(this.rows[id]?.taken_at ?? '') }
   claimForTurn(id: string, turn: string): string | undefined {
     const row = this.rows[id]
     return row?.turn === turn ? row.claim_id : undefined
@@ -105,6 +106,10 @@ export class Claims implements ClaimStore {
   owns(id: string, offerVersion?: number): boolean {
     const row = this.rows[id]
     return !!row && (offerVersion === undefined || offerVersion >= (row.offer_version ?? 0)) && (!row.last_outcome || intermediate.has(row.last_outcome))
+  }
+  handbackInTurn(session: string): boolean {
+    return Object.values(this.rows).some(row => row.handback && localSession(row) === session
+      && (row.last_outcome === 'in_session' || row.last_outcome === 'owed'))
   }
   inSession(id: string): boolean { return !!this.rows[id]?.in_session_at }
   blocked(): boolean { return this.spool.hasItemReports() }
@@ -188,7 +193,7 @@ export class Claims implements ClaimStore {
     const claim = row.claim!
     if (this.rows[row.id]?.claim_id === claim.id) return
     const message = row.message_id ?? row.payload?.message_id
-    this.rows[row.id] = { claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+    this.rows[row.id] = { claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
       ...(message != null ? { message_id: String(message) } : {}) }
     this.save(); this.clock(row.id); this.changed()
   }
@@ -301,9 +306,10 @@ export class Claims implements ClaimStore {
     }
     if (changed) this.save()
   }
-  finalStop(session: string, turn: string): void {
+  finalStop(session: string, turn: string, refs?: ItemRef[]): void {
     let updated = false
-    for (const row of Object.values(this.rows)) {
+    const rows = refs ? refs.filter(ref => this.owns(ref.onsen_item_id, ref.onsen_version)).map(ref => this.rows[ref.onsen_item_id]!) : Object.values(this.rows)
+    for (const row of rows) {
       if (localSession(row) !== session) continue
       if (row.stop?.turn !== turn && (row.turn === turn || row.last_outcome === 'background')) { row.stop = { turn, at: this.now() }; updated = true }
     }
@@ -313,6 +319,10 @@ export class Claims implements ClaimStore {
     let updated = false
     for (const row of Object.values(this.rows)) if (localSession(row) === session && row.stop?.turn === turn) { delete row.stop; updated = true }
     if (updated) this.save()
+  }
+  completeMissingResult(id: string, claim: string): void {
+    const row = this.rows[id]
+    if (row?.claim_id === claim && row.in_session_at && this.owns(id)) this.complete(id, row)
   }
   private complete(id: string, row: Claim): void {
     this.report(id, 'completed', { response_message_ids: row.replies ?? [] })

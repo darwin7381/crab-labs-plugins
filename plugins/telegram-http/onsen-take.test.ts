@@ -1,6 +1,7 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
+import { createHash } from 'node:crypto'
 import { join } from 'path'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
 import { OnsenClient, roamerMember, scheduledResult } from './onsen-client.ts'
@@ -16,19 +17,29 @@ import { Registry, REGISTRY_SETTLE_MS } from './onsen-status.ts'
 
 const clean: Array<() => void> = []
 afterEach(() => { while (clean.length) clean.pop()!() })
-test('offline recovery attributes the final assistant or Stop to its own prompt and delivery', () => {
+test('restart receipts follow their outer input, parent branch and first uninterrupted ending', () => {
   const dir = mkdtempSync(join(tmpdir(), 'stop-transcript-')), file = join(dir, 'main.jsonl')
   clean.push(() => rmSync(dir, { recursive: true, force: true }))
-  const input = (promptId: string, content = '') => ({ type: 'user', promptId, message: { content } })
-  const last = { type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'finished' }] } }
-  const records = [input('interrupted'), { ...last, isApiErrorMessage: true }, { ...last, isSidechain: true },
-    input('blocked'), last, { type: 'system', subtype: 'stop_hook_summary', hookErrors: ['continue'] },
-    input('unfinished'), last, { type: 'assistant', message: { stop_reason: 'tool_use' } },
-    input('unrelated'), last, input('received', '<channel did="m-first,m-second">work</channel>'), last]
-  writeFileSync(file, records.map(r => JSON.stringify({ sessionId: 'main', timestamp: new Date().toISOString(), ...r })).join('\n'))
-  const { received, stopped } = transcriptStops(file, 'main', new Set(['interrupted', 'blocked', 'unfinished']), new Set(['m-second']))
-  expect([...received]).toEqual([['m-second', 'received']])
-  expect([...stopped.keys()]).toEqual(['received'])
+  const channel = (id: string) => '<channel source="telegram" did="' + id + '">work</channel>'
+  const user = (id: string, content = '') => ({ type: 'user', uuid: id, promptId: id, message: { content } })
+  const end = (id: string, parent: string) => ({ type: 'assistant', uuid: id, parentUuid: parent, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } })
+  const records = [
+    user('A', channel('m-A')), user('B', '<task-notification>' + channel('m-A') + '</task-notification>'),
+    end('wrong-branch', 'A'), end('B-end', 'B'),
+    user('blocked'), end('candidate', 'blocked'), { type: 'system', parentUuid: 'candidate', subtype: 'stop_hook_summary', hookErrors: ['continue'] },
+    user('C'), { type: 'queue-operation', operation: 'remove' },
+    { type: 'attachment', uuid: 'absorb', parentUuid: 'C', attachment: { type: 'queued_command', prompt: channel('m-C') } },
+    end('C-end', 'absorb'), { type: 'system', parentUuid: 'C-end', subtype: 'stop_hook_summary', hookErrors: [] },
+    user('quote', 'quoted lane:\n[車道事件 e1｜來源 mesh]\nwork'), end('quote-end', 'quote'),
+  ]
+  const base = Date.now()
+  writeFileSync(file, records.map((r, i) => JSON.stringify({ sessionId: 'main', timestamp: new Date(base + (i === 9 ? 3 : i)).toISOString(), ...r })).join('\n'))
+  const { received, receivedAt, stopped } = transcriptStops(file, 'main', new Set(['A', 'B', 'blocked']), new Map([['m-A', base], ['m-C', base]]), { event: 'e1', sentAt: base, hash: createHash('sha256').update('[車道事件 e1｜來源 mesh]\nwork').digest('hex') })
+  expect([...received]).toEqual([['m-A', 'A'], ['m-C', 'C']])
+  expect(receivedAt.get('m-C')).toBe(base + 8)
+  const retry = transcriptStops(file, 'main', new Set(), new Map([['m-C', base + 9]]))
+  expect(retry.received.has('m-C')).toBe(false)
+  expect([...stopped]).toEqual([['B', base + 3], ['C', base + 10]])
 })
 
 async function until(ok: () => boolean, ms = 1500) {
@@ -44,7 +55,7 @@ function rig() {
   const file = join(dir, 'claims.json')
   let main: MainApi | undefined
   const claims = new Claims(file, client, (id, outcome) => { misses.push(id); main?.offerMissed(id, outcome) }, () => {}, f.now, id => main?.unboundOutcome(id) ?? 'not_taken')
-  client.watchItemReports(r => claims.replay(r), (...args) => claims.acknowledged(...args))
+  client.watchItemReports(r => claims.replay(r), (...args) => claims.acknowledged(...args), (id, claim) => claims.completeMissingResult(id, claim))
   const receiver = new ItemReceiver(mode, claims, time => deadlines.push(time))
   clean.push(() => { mode.stop(); claims.stop(); client.stop(); f.stop(); rmSync(dir, { recursive: true, force: true }) })
   const outcomes = (id: string) => f.history.filter(r => r.item_id === id).map(r => r.body.outcome)
@@ -2070,31 +2081,83 @@ test('a schedule waits through 4xx and restart for its own result while another 
   expect(client.pendingBytes()).toBe(0)
 })
 
-test('J1: a missing scheduler result is abandoned once, across restart and a later Item completion', async () => {
+test('an empty, malformed or refused run lookup keeps the result until the Call exists', async () => {
+  const r = rig()
+  const lookup = [Response.json({ items: [] }), new Response('{'), Response.json({ items: [{ id: {} }] }),
+    Response.json({}, { status: 404 }), Response.json({ items: [{ id: '123' }] })]
+  const puts: string[] = []
+  r.client.cfg.fetch = (async (url, init) => {
+    if (String(url).includes('?ref_kind=run')) return lookup.shift()!
+    if (String(url).endsWith('/123/state')) { puts.push(new Headers(init?.headers).get('Idempotency-Key')!); return Response.json({}) }
+    return fetch(url, init)
+  }) as typeof fetch
+  r.client.recordCall({ call_id: null, run_id: 'run', event: 'receipt', idem: 'lookup-retry', body: { result: { outcome: 'ok' } } })
+  for (let i = 0; i < 4; i++) {
+    const next = new OnsenClient(r.client.cfg)
+    await next.syncNow(true)
+    expect(next.pendingBytes()).toBeGreaterThan(0)
+    expect(puts).toHaveLength(0)
+    expect(existsSync(next.rejected)).toBe(false)
+  }
+  const recovered = new OnsenClient(r.client.cfg)
+  await recovered.syncNow(true)
+  expect(puts).toEqual(['lookup-retry'])
+  expect(recovered.pendingBytes()).toBe(0)
+})
+
+test.each([false, true])('a missing result closes its original Item across restart (completion already held: %s)', async early => {
   const r = rig()
   await r.mode.probe()
   const row = r.f.add('absent-run', 'schedule')
   await r.receiver.receive([itemRef(row)])
   r.claims.bind(row.id, 'main', 'turn')
-  const receipt = { call_id: null, run_id: '900001', event: 'run', idem: 'missing-run', body: { result: { outcome: 'failed' } } }
-  r.client.recordCall({ ...receipt, claim: { item_id: row.id, claim_id: row.claim!.id } })
+  const receipt = { call_id: '999', run_id: '900001', event: 'run', idem: 'missing-run', body: { result: { outcome: 'failed' } } }
+  const claim = row.claim!.id
+  r.client.recordCall({ ...receipt, claim: { item_id: row.id, claim_id: claim } })
+  if (early) r.claims.report(row.id, 'completed')
   await r.sync()
-  r.claims.report(row.id, 'completed')
-  await r.sync()
+  expect(row.state).toBe('completed')
+  expect(r.claims.report(row.id, 'completed')).toBe(false) // late Stop cannot report it again
   const client = new OnsenClient(r.client.cfg)
   client.watchItemReports(l => r.claims.replay(l), (...args) => r.claims.acknowledged(...args))
   await client.syncNow(true)
   expect(r.claims.held()).not.toContain(row.id)
-  expect(r.outcomes(row.id)).toEqual(['in_session'])
+  expect(r.f.history.filter(h => h.item_id === row.id).map(h => [h.body.claim_id, h.body.outcome])).toEqual([[claim, 'in_session'], [claim, 'completed']])
+  r.f.advance(46_000)
+  expect(row.state).toBe('completed')
+  expect((await r.receiver.receive([itemRef(row)])).given.size).toBe(0)
   expect(client.pendingBytes()).toBe(0)
   expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned scheduler run 900001'))).toHaveLength(1)
-  expect(r.f.calls.filter(c => c.query.get('ref_value') === '900001')).toHaveLength(1)
+  expect(r.f.calls.filter(c => c.path === '/v1/calls/999/state')).toHaveLength(1)
 })
 
-test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports and restart retain the %s result error until a 404 releases the cursor', async target => {
+test('an old abandoned result with a held completion finishes the original claim on upgrade', async () => {
   const r = rig()
-  let status = 403, attempts = 0
+  await r.mode.probe()
+  const row = r.f.add('upgraded', 'schedule')
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'turn')
+  await r.sync()
+  const claim = row.claim!.id, key = JSON.stringify([row.id, claim])
+  const receipt = { call_id: '998', run_id: '91', idem: 'old-404', event: 'run', body: { result: { outcome: 'ok' } } }
+  const completion = { item_id: row.id, waitForResult: true, body: { outcome: 'completed', at: new Date().toISOString(), session_id: 'main', claim_id: claim } }
+  writeFileSync(join(r.dir, 'scheduled-results.json'), JSON.stringify({ [key]: { receipt, completion, abandoned: true } }))
+  writeFileSync(r.client.rejected, JSON.stringify({ why: 'abandoned scheduler run 91 result HTTP 404: not found', line: { k: 'c', r: receipt } }) + '\n')
+  const upgraded = new OnsenClient(r.client.cfg)
+  upgraded.watchItemReports(l => r.claims.replay(l), (...args) => r.claims.acknowledged(...args))
+  await upgraded.syncNow(true)
+  expect(row.state).toBe('completed')
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(r.f.calls.filter(c => c.path.endsWith('/998/state'))).toHaveLength(0)
+  expect(readFileSync(upgraded.rejected, 'utf8').trim().split('\n')).toHaveLength(1)
+})
+
+test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports and restart retain the %s result error until its terminal 404', async target => {
+  const r = rig()
+  let status = 403, attempts = 0, events = 0, otherResults = 0
   r.client.cfg.fetch = (async (url, init) => {
+    if (String(url).endsWith('/events')) { events++; return Response.json({}) }
+    if (String(url).endsWith('/v1/calls/second/state')) { otherResults++; return Response.json({ data: { state: 'completed' } }) }
     if (String(url).includes('/v1/calls/999/state')) { attempts++; return Response.json({ error: { message: 'refused' } }, { status }) }
     return fetch(url, init)
   }) as typeof fetch
@@ -2103,6 +2166,9 @@ test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports an
     ? { ...ref, kind: 'peer_call', body: { state: 'failed', session_id: 'main', at: new Date().toISOString(), result } }
     : { ...ref, run_id: '900001', body: { result } })
   await r.sync()
+  r.client.recordEvent({ idem_key: 'after-refusal', agent: 'adam', client: 'telegram', chat: '1', target_client_msg_id: '1',
+    kind: 'reaction', actor: 'main', at: new Date().toISOString() })
+  r.client.recordCall({ call_id: 'second', run_id: 'later', event: 'next', idem: 'next-result', body: { result: { outcome: 'ok' } } })
   r.client.recordItemReport({ item_id: 'other', body: { outcome: 'cut', at: new Date().toISOString(), claim_id: 'another' } })
   await r.sync()
   const client = new OnsenClient(r.client.cfg)
@@ -2110,12 +2176,35 @@ test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports an
   expect(r.logs.filter(l => l.includes('[error]') && l.includes(target))).toHaveLength(1)
   status = 404
   await client.syncNow(true)
-  expect(attempts).toBe(4)
+  expect([attempts, events, otherResults]).toEqual([4, 1, 1])
   await new OnsenClient(r.client.cfg).syncNow(true)
   expect(attempts).toBe(4)
   expect(client.pendingBytes()).toBe(0)
   expect(r.logs.filter(l => l.includes('[error]') && l.includes(target))).toHaveLength(2)
   expect(readFileSync(client.rejected, 'utf8')).toContain('abandoned ' + target + ' result HTTP 404')
+})
+
+test('a 404 waits for a durable archive and never repeats its PUT, even after a restart', async () => {
+  const r = rig()
+  r.client.recordCall({ call_id: '999', run_id: 'missing', event: 'work', idem: 'archive-retry', body: { result: { outcome: 'ok' } } })
+  mkdirSync(r.client.rejected)
+  await r.sync()
+  const retry = new OnsenClient(r.client.cfg)
+  await retry.syncNow(true)
+  expect(retry.pendingBytes()).toBeGreaterThan(0)
+  expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned'))).toHaveLength(0)
+  const ledger = join(r.dir, 'scheduled-results.json'), pending = readFileSync(ledger)
+  rmSync(retry.rejected, { recursive: true })
+  await retry.syncNow(true)
+  expect(retry.pendingBytes()).toBe(0)
+  // Restore the exact crash window between a successful archive append and the ledger rename.
+  writeFileSync(ledger, pending)
+  const recovered = new OnsenClient(r.client.cfg)
+  await recovered.syncNow(true)
+  expect(recovered.pendingBytes()).toBe(0)
+  expect(readFileSync(recovered.rejected, 'utf8').trim().split('\n')).toHaveLength(1)
+  expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned'))).toHaveLength(1)
+  expect(r.f.calls.filter(c => c.path === '/v1/calls/999/state')).toHaveLength(1)
 })
 
 test('another Item can report while a schedule result HTTP request is still in flight', async () => {

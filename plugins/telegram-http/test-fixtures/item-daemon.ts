@@ -1,5 +1,5 @@
 // Child of the C1 HTTP tests. Both identities live entirely in memory.
-import { existsSync, readFileSync } from 'fs'
+import { appendFileSync, existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { mock, spyOn } from 'bun:test'
 import * as identity from '../mesh-identity.ts'
@@ -50,6 +50,14 @@ if (process.env.C6_FAST_PROBE === '1') {
   const pause = TakeMode.prototype.pause
   spyOn(TakeMode.prototype, 'pause').mockImplementation(function (reason, ms) {
     return pause.call(this, reason, (reason.startsWith('mode probe:') || reason.startsWith('could not start ')) ? 1500 : ms)
+  })
+}
+if (process.env.RESTART_CAPTURE) {
+  const control = await import('../channel-bot-control.ts')
+  spyOn(control, 'ownClaudePids').mockResolvedValue([String(process.ppid)])
+  spyOn(control, 'restartClaudeTUI').mockImplementation(async (exact, pid) => {
+    appendFileSync(process.env.RESTART_CAPTURE!, JSON.stringify({ exact, pid }) + '\n')
+    return 'wrapper requested'
   })
 }
 const transport = globalThis.fetch

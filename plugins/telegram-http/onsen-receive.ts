@@ -16,15 +16,17 @@ export const itemIds = (refs: ItemRef[]) => refs.map(r => r.onsen_item_id)
 export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
   blocked(): boolean
+  takenAt(id: string): number
   claimForTurn(id: string, turn: string): string | undefined
   owns(id: string, offerVersion?: number): boolean
+  handbackInTurn(session: string): boolean
   inSession(id: string): boolean
   completed(id: string): boolean
   wasOwed(id: string): boolean
   taken(row: InboxItem, ref: ItemRef): void
   bind(id: string, session: string, turn: string, registrySession?: string): void
   report(id: string, outcome: Outcome, fields?: ReportFields): boolean
-  finalStop(session: string, turn: string): void
+  finalStop(session: string, turn: string, refs?: ItemRef[]): void
   continueBackground(refs: ItemRef[], session: string, turn: string): void
   continued(session: string, turn: string): void
 }

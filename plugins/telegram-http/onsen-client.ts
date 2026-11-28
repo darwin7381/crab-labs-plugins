@@ -119,6 +119,11 @@ export type CallStateLine = { call_id: string; kind: CallRef['kind']; event: str
 const scheduleKey = (id: string, claim: string) => JSON.stringify([id, claim])
 export type ScheduledResultLine = { claim?: { item_id: string; claim_id: string }; event: string; idem: string; call_id: string | null; run_id: string
   body: { state?: never; result: { outcome: string; body?: { format: 'markdown'; text: string } } } }
+type ResultRejection = { putId: string; said: string; code: string }
+type ResultLine = ScheduledResultLine | CallStateLine
+type PendingResult = { receipt?: ResultLine; completion?: ItemReport; accepted?: boolean; refused?: number; rejection?: ResultRejection; archived?: true; abandoned?: true }
+const resultTarget = (c: ResultLine) => 'run_id' in c ? 'scheduler run ' + c.run_id : 'Call ' + c.call_id
+
 export function scheduledResult(outcome: string, summary: string, steps?: Step[] | null): ScheduledResultLine['body']['result'] {
   const checklist = steps?.map(s => `- [${s.done ? 'x' : ' '}] ${s.step}${s.note ? ' — ' + s.note : ''}`).join('\n')
   const stepText = [...(checklist ?? '')].slice(0, 4000)
@@ -463,8 +468,8 @@ export class OnsenClient {
   private authWarnAt = 0
   private observers: Array<(line: SpoolLine) => void> = []
   /** WO-175: what became of the Call lines sent lately (idem → fate), and who waits for one not sent yet */
-  // Only the receipt and terminal report for one scheduler claim share this dependency.
-  private scheduled: Record<string, { receipt?: ScheduledResultLine; completion?: ItemReport; accepted?: boolean; refused?: number; abandoned?: true }> = Object.create(null)
+  // A claim's result gates only its own completion. Standalone results use separate FIFO keys.
+  private scheduled: Record<string, PendingResult> = Object.create(null)
   private legacyResults = new Set<string>()
   private scheduledFlights = new Map<string, Promise<void>>()
   private scheduledRetry = new Map<string, number>()
@@ -479,42 +484,61 @@ export class OnsenClient {
     const entry = this.scheduled[claim] ??= {}
     Object.assign(entry, patch)
     this.saveScheduled()
-    if (entry.abandoned && patch.completion) {
-      // Claims.report records the terminal intent just after this append. Retire it afterwards.
-      const completion = patch.completion
-      queueMicrotask(() => this.itemAck?.(completion, false))
-    } else this.kick()
+    this.kick()
     return true
+  }
+  private closeMissingClaim(entry: PendingResult): void {
+    const receipt = entry.receipt
+    if (!entry.completion && this.cfg.record && receipt && 'claim' in receipt && receipt.claim)
+      this.missingResult?.(receipt.claim.item_id, receipt.claim.claim_id)
   }
   private async syncScheduled(claim: string, force: boolean): Promise<void> {
     const entry = this.scheduled[claim]!
-    if (!entry.accepted) {
+    if (!entry.accepted && !entry.archived) {
       if (!entry.receipt || (!force && Date.now() < (this.scheduledRetry.get(claim) ?? 0))) return
-      const cred = this.cfg.credential()
-      if (!cred) return
-      const r = await this.putScheduled(entry.receipt, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
-      if (this.scheduled[claim] !== entry) return
-      if (r.status === 404) {
-        entry.abandoned = true
-        this.saveScheduled()
-        this.abandonResult(entry.receipt, r)
-        this.scheduledRetry.delete(claim)
-        if (entry.completion) this.itemAck?.(entry.completion, false)
-        return
-      }
-      if (r.status < 200 || r.status >= 300) {
-        this.scheduledRetry.set(claim, Date.now() + 5000)
-        if (r.status >= 400 && r.status < 500 && entry.refused === undefined) {
-          this.cfg.log('error', `onsen: scheduler run ${entry.receipt.run_id} result HTTP ${r.status}: ${callSaid(r.json)}; kept for retry`)
-          entry.refused = r.status
+      const receipt = entry.receipt
+      const recoveringRejection = !!entry.rejection
+      if (!entry.rejection) {
+        const cred = this.cfg.credential()
+        if (!cred) return
+        const r = await this.putResult(receipt, cred).catch(e => ({ status: 0, json: { error: errText(e) }, putId: null }))
+        if (this.scheduled[claim] !== entry) return
+        if (r.status === 404 && r.putId) {
+          entry.rejection = { putId: r.putId, said: callSaid(r.json), code: errCode(r.json) }
           this.saveScheduled()
+        } else if (r.status < 200 || r.status >= 300) {
+          this.scheduledRetry.set(claim, Date.now() + 5000)
+          if (r.status >= 400 && r.status < 500 && entry.refused === undefined) {
+            entry.refused = r.status
+            this.saveScheduled()
+            this.cfg.log('error', `onsen: ${resultTarget(receipt)} result HTTP ${r.status}: ${callSaid(r.json)}; kept for retry`)
+          }
+          return
+        } else {
+          entry.accepted = true
+          const state = r.json?.data?.state
+          if (receipt.body.state && state && state !== receipt.body.state) this.stats.calls_unchanged++
+          else this.stats.calls_put++
+          this.settleCall(receipt.idem, { fate: 'took', state: state ?? null })
         }
-        return
       }
-      entry.accepted = true
-      this.stats.calls_put++
+      if (entry.rejection) {
+        this.closeMissingClaim(entry)
+        try { this.archiveResult(claim, receipt, entry.rejection, recoveringRejection) }
+        catch (e) {
+          if (!this.scheduledRetry.has(claim)) this.cfg.log('warn', 'onsen: could not archive result ' + receipt.idem + ': ' + errText(e))
+          this.scheduledRetry.set(claim, Date.now() + 5000)
+          return
+        }
+        entry.archived = true
+        this.settleCall(receipt.idem, { fate: 'refused', status: 404, said: entry.rejection.said })
+        delete entry.rejection
+      }
+      this.scheduledRetry.delete(claim)
+      if (claim.startsWith('fifo:')) delete this.scheduled[claim]
       this.saveScheduled()
     }
+    // Only the Item report's own acknowledgment retires its in-session claim.
     if (!entry.completion) return
     const { waitForResult, ...line } = entry.completion
     if (!this.appendItemReport(line)) return
@@ -529,8 +553,11 @@ export class OnsenClient {
   private refusedReportEnd: number
   private itemAck?: (line: ItemReport, ok: boolean, row?: InboxItem) => void
 
-  watchItemReports(replay: (line: ItemReport) => void, ack: (line: ItemReport, ok: boolean, row?: InboxItem) => void): void {
+  private missingResult?: (id: string, claim: string) => void
+  watchItemReports(replay: (line: ItemReport) => void, ack: (line: ItemReport, ok: boolean, row?: InboxItem) => void,
+    missingResult?: (id: string, claim: string) => void): void {
     this.itemAck = ack
+    this.missingResult = missingResult
     this.itemReports = 0
     const pending = [...this.pendingReports()]
     // Upgrade a C2 FIFO which already contains both halves of a receipt.
@@ -545,9 +572,9 @@ export class OnsenClient {
       }
     }
     for (const { line } of pending) { this.itemReports++; replay(line.r) }
-    for (const entry of Object.values(this.scheduled)) if (entry.completion) {
-      if (entry.abandoned) ack(entry.completion, false)
-      else replay(entry.completion)
+    for (const entry of Object.values(this.scheduled)) {
+      if (entry.completion) replay(entry.completion)
+      else if (entry.archived || entry.rejection) this.closeMissingClaim(entry)
     }
   }
 
@@ -648,6 +675,12 @@ export class OnsenClient {
     this.rejected = join(cfg.dir, 'rejected.jsonl')
     try { Object.assign(this.scheduled, JSON.parse(readFileSync(join(cfg.dir, 'scheduled-results.json'), 'utf8'))) }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
+    // The previous ledger called a failed lookup abandoned too. Only an explicit Call ID
+    // proves that its 404 came from PUT. Recheck its archive or resume the lookup.
+    for (const entry of Object.values(this.scheduled)) if (entry.abandoned) {
+      delete entry.abandoned
+      if (entry.receipt?.call_id) entry.rejection = { putId: entry.receipt.call_id, said: 'not found', code: 'not_found' }
+    }
     this.linesFile = join(cfg.dir, 'lines.json')
     this.itemWrites = new ItemWrites(join(cfg.dir, 'item-ids'), cfg.agent, (...args) => this.request(...args))
   }
@@ -925,19 +958,29 @@ export class OnsenClient {
   }
   /** one sync pass now unless one is running (then another follows it) or a backoff is pending; `force` ignores the backoff (tests) */
   async syncNow(force = false): Promise<void> {
-    const jobs = [this.syncFifo(force)]
-    for (const claim of Object.keys(this.scheduled)) {
-      if (this.scheduled[claim]!.abandoned) continue
-      let flight = this.scheduledFlights.get(claim)
-      if (!flight) {
-        flight = this.syncScheduled(claim, force)
-          .catch(e => this.cfg.log('error', 'onsen: could not sync scheduled result: ' + errText(e)))
-          .finally(() => this.scheduledFlights.delete(claim))
-        this.scheduledFlights.set(claim, flight)
+    const jobs = new Map<string, Promise<void>>()
+    const startPending = () => {
+      for (const [key, entry] of Object.entries(this.scheduled)) {
+        if (jobs.has(key)) continue
+        if (entry.archived && !entry.completion) {
+          this.closeMissingClaim(entry)
+          if (!entry.completion) continue
+        }
+        let flight = this.scheduledFlights.get(key)
+        if (!flight) {
+          flight = this.syncScheduled(key, force)
+            .catch(e => this.cfg.log('error', 'onsen: could not sync result: ' + errText(e)))
+            .finally(() => this.scheduledFlights.delete(key))
+          this.scheduledFlights.set(key, flight)
+        }
+        jobs.set(key, flight)
       }
-      jobs.push(flight)
     }
-    await Promise.all(jobs)
+    const fifo = this.syncFifo(force)
+    startPending()
+    await fifo
+    startPending() // The FIFO may have transferred another result while advancing past it.
+    await Promise.all(jobs.values())
   }
   private async syncFifo(force: boolean): Promise<void> {
     if (this.running) { this.again = true; return }
@@ -951,7 +994,7 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    const active = Object.entries(this.scheduled).filter(([, entry]) => !entry.abandoned)
+    const active = Object.entries(this.scheduled).filter(([, entry]) => !entry.archived || entry.completion)
     const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
     try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }
   }
@@ -1082,31 +1125,45 @@ export class OnsenClient {
     finally { if (fd != null) try { closeSync(fd) } catch {} }
   }
 
-  private abandonResult(c: ScheduledResultLine | CallStateLine, r: { status: number; json: any }): void {
-    const target = 'run_id' in c ? 'scheduler run ' + c.run_id : 'Call ' + c.call_id
-    const path = 'run_id' in c && !c.call_id ? callsForRun(c.run_id) : '/v1/calls/' + c.call_id + '/state'
-    this.reject({ k: 'c', r: c }, `abandoned ${target} result HTTP ${r.status}: ${callSaid(r.json)}`,
-      { kind: 'c', path, status: r.status, code: errCode(r.json) }, 'error')
-    this.settleCall(c.idem, { fate: 'refused', status: r.status, said: callSaid(r.json) })
-  }
-  private logResultRefusal(end: number, target: string, r: { status: number; json: any }): void {
-    if (r.status < 400 || r.status >= 500 || this.refusedCallEnd === end) return
-    this.cfg.log('error', `onsen: ${target} result HTTP ${r.status}: ${callSaid(r.json)}; kept for retry`)
-    this.refusedCallEnd = end
-    this.writeCursor(this.readCursor())
-  }
-  private async putScheduled(c: ScheduledResultLine, cred: string) {
-    let id = c.call_id
-    if (!id) {
-      const found = await this.get(callsForRun(c.run_id), cred, 'hook')
-      if (found.status !== 200) return found
-      id = firstRunCall(found.json)?.id
-      if (!id) return { status: 404, json: { error: { message: 'no Call for scheduler run ' + c.run_id } } }
+  private archiveResult(key: string, receipt: ResultLine, refusal: ResultRejection, recovering: boolean): void {
+    // A crash after append but before saving the result state must not duplicate the archive.
+    let separator = ''
+    if (recovering) {
+      let archived = ''
+      try { archived = readFileSync(this.rejected, 'utf8') }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
+      for (const line of archived.split('\n')) {
+        let record
+        try { record = JSON.parse(line) } catch { continue }
+        if (record?.line?.r?.idem !== receipt.idem) continue
+        if (record.result_key === key || (!record.result_key && record.line.r.call_id === refusal.putId
+          && record.why?.startsWith('abandoned ' + resultTarget(receipt) + ' result HTTP 404:'))) return
+      }
+      if (archived && !archived.endsWith('\n')) separator = '\n'
     }
-    // Receipts queued by earlier versions can still carry a structured steps array.
-    const result = c.body.result as ScheduledResultLine['body']['result'] & { steps?: Step[] }
-    const body = result.steps ? { result: scheduledResult(result.outcome, result.body?.text ?? '', result.steps) } : c.body
-    return this.put(`/v1/calls/${encodeURIComponent(id)}/state`, body, cred, undefined, { 'Idempotency-Key': c.idem })
+    const why = `abandoned ${resultTarget(receipt)} result HTTP 404: ${refusal.said}`
+    const line = { k: 'c', r: receipt }
+    appendFileSync(this.rejected, separator + JSON.stringify({ at: new Date().toISOString(), why, line, result_key: key }) + '\n', { mode: 0o600, flush: true })
+    this.stats.rejected++
+    this.noteSkipped(1, { kind: 'c', path: '/v1/calls/' + encodeURIComponent(refusal.putId) + '/state', status: 404, code: refusal.code }, receipt.idem)
+    this.cfg.log('error', `onsen: rejected ${receipt.idem} (${why}); moved to rejected.jsonl, not retried`)
+  }
+  private async putResult(c: ResultLine, cred: string) {
+    let id = c.call_id
+    if ('run_id' in c && !id) {
+      const found = await this.get(callsForRun(c.run_id), cred, 'hook')
+      if (found.status !== 200) return { ...found, putId: null }
+      const candidate = firstRunCall(found.json)?.id
+      if (!['string', 'number'].includes(typeof candidate) || !/^\d+$/.test(String(candidate)))
+        return { status: 0, json: { error: 'no Call ID in scheduler lookup' }, putId: null }
+      id = String(candidate)
+    }
+    if (!id) return { status: 0, json: { error: 'missing Call ID' }, putId: null }
+    // Older scheduler receipts carried a structured steps array.
+    const result = c.body.result as (ScheduledResultLine['body']['result'] & { steps?: Step[] }) | undefined
+    const body = 'run_id' in c && result?.steps ? { result: scheduledResult(result.outcome, result.body?.text ?? '', result.steps) } : c.body
+    const r = await this.put('/v1/calls/' + encodeURIComponent(id) + '/state', body, cred, undefined, { 'Idempotency-Key': c.idem })
+    return { ...r, putId: id }
   }
   private async pass(): Promise<void> {
     const fifo = this.unsent()
@@ -1240,19 +1297,13 @@ export class OnsenClient {
       }
       if (t.line.k === 'c') {
         const c = t.line.r
-        if ('run_id' in c) {
-          if (this.legacyResults.delete(c.idem)) { this.writeCursor(t.end); i++; continue }
-          const r = await this.putScheduled(c, cred)
-          if (r.status === 404) {
-            this.abandonResult(c, r)
-            this.writeCursor(t.end); this.ok(); i++; continue
+        if ('run_id' in c || c.body.result) {
+          if (!this.legacyResults.delete(c.idem)) {
+            const key = 'fifo:' + c.idem
+            this.scheduled[key] ??= { receipt: c, ...(this.refusedCallEnd === t.end ? { refused: 0 } : {}) }
+            this.saveScheduled() // persist before the FIFO cursor passes its only other copy
           }
-          if (r.status < 200 || r.status >= 300) {
-            this.logResultRefusal(t.end, 'scheduler run ' + c.run_id, r)
-            return this.failStatus(r, 'scheduler run ' + c.run_id)
-          }
-          this.stats.calls_put++
-          this.writeCursor(t.end); this.ok(); i++; continue
+          this.writeCursor(t.end); i++; continue
         }
         const id = c.call_id
         const r = await this.put(`/v1/calls/${encodeURIComponent(id)}/state`, c.body, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
@@ -1263,11 +1314,6 @@ export class OnsenClient {
         }
         // a step Onsen already has past (it took a reply, or a lane's exit row, first), a Call that is over, or (1.58.32) one this agent is not the
         // recipient of (403 not_authorized), a Call Onsen does not have (404): refused for good, not retried, nothing behind it held
-        else if (c.body.result && r.status === 404) this.abandonResult(c, r)
-        else if (c.body.result) {
-          this.logResultRefusal(t.end, 'Call ' + id, r)
-          return this.failStatus(r, `/v1/calls/${id}/state`)
-        }
         else if (refusedForGood(r)) {
           this.reject(t.line, `PUT /v1/calls/${id}/state ${c.body.state ?? 'result'}: HTTP ${r.status} ${callSaid(r.json)}`,
             { kind: 'c', path: `/v1/calls/${id}/state`, status: r.status, code: errCode(r.json) })
