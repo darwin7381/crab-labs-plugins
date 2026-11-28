@@ -265,7 +265,6 @@ import type { InboxItem, ItemRef } from './onsen-items.ts'
 import { callSenders, hasCallFrom } from './onsen-items.ts'
 import { resumablePromise, chatWaiter, memberWaiter, projectPromises, promiseTime } from './onsen-promises.ts'
 import { ownItem, type ItemWriter, type ItemWrite } from './onsen-item-writes.ts'
-import { transcriptStops } from './onsen-turn-transcript.ts'
 import { takeModeActive } from './onsen-take.ts'
 
 export type LaneSendFields = { line: Line; title?: string; ask?: string; because?: string; deadline?: string; touches?: string[]; ref?: string }
@@ -3888,16 +3887,6 @@ function restoreRuns(): void {
       restartLedger({ id: it.lane, thread: lane?.thread ?? null }, it.ev.id, String(r.run ?? '?'), p, 'unknown', 'daemon 重啟時這一趟還在跑，被切斷')
     const resumable = !!lane?.transcript && existsSync(lane.transcript)
     if (lane && resumable) lane.runs += 1
-    if (resumable && Number.isFinite(r.prompt_sent_at) && r.prompt_hash && !it.steered?.some(ev => ev.onsen_items?.length) && runEvents(it).some(ev => ev.onsen_items?.some(ref => itemReceiver?.claims.owns(ref.onsen_item_id, ref.onsen_version)))) {
-      const { endedFor } = transcriptStops(lane.transcript, lane.session_id, new Set(), new Map(), { event: it.ev.id, sentAt: r.prompt_sent_at, hash: r.prompt_hash })
-      if (endedFor.has(it.ev.id)) {
-        it.run = r.run
-        itemReceiver!.bind(runEvents(it).flatMap(ev => ev.onsen_items ?? []), lane.id, r.run)
-        endRun(it, 'normal', { run: r.run, restored: true })
-        runEnded(lane, it, { reason: 'normal', runId: r.run, reachedModel: true })
-        continue
-      }
-    }
     endRun(it, 'died', { signal: 'daemon-restart', exit_code: null })
     appendJsonl('lanes.jsonl', { lane: it.lane, kind: 'exit', run: r.run ?? null, event: it.ev.id, session_id: lane?.session_id ?? null, transcript: lane?.transcript ?? null,
       exit_code: null, signal: 'daemon-restart', duration_s: null, calls: 0, tokens_in: 0, tokens_out: 0, tools: [], closers: [], restored: true, counted: resumable })
@@ -5436,7 +5425,7 @@ function startRun(it: QItem, acquired = false): void {
     ...laneAgentArgs(lane.kind).agents,                                  // 002k (K3): before the variadic --disallowedTools
     '--disallowedTools', 'AskUserQuestion', 'ExitPlanMode', ...laneAgentArgs(lane.kind).deny)
   it.state = 'leased'; it.attempts += 1; it.run = runId; it.not_before = undefined
-  runRec(it, 'leased', { run: runId, prompt_sent_at: Date.now(), prompt_hash: createHash('sha256').update(prompt).digest('hex') })
+  runRec(it, 'leased', { run: runId })
   const child = spawn(CLAUDE_BIN, args, { cwd: D.workspaceDir, env: { ...laneEnv(lane), LANE_RUN_TOKEN: token, LANES_HTTP_PORT: String(D.httpPort) }, stdio: ['ignore', 'pipe', 'pipe'] })
   const lockSid = sess.includes('--fork-session') ? '' : sess.includes('--resume') ? sess[sess.indexOf('--resume') + 1] : lane.session_id   // 002l (S0 item 2)
   if (lockSid && child.pid) { try { mkdirSync(join(LANES_DIR, 'run', 'sid'), { recursive: true }); writeFileSync(sidLock(lockSid), String(child.pid)) } catch {} }

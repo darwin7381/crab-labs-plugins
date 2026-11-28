@@ -1,14 +1,12 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { createHash } from 'node:crypto'
 import { join } from 'path'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
 import { OnsenClient, roamerMember, scheduledResult } from './onsen-client.ts'
 import { OnsenInbox, OnsenPuller, switchOn } from './onsen-inbox.ts'
 import { connectorId, deliveryMode, machineName, takeRefusal, TakeMode, takeModeActive } from './onsen-take.ts'
 import { ItemPeek, itemRef, roamerSessionId, type InboxItem } from './onsen-items.ts'
-import { transcriptStops } from './onsen-turn-transcript.ts'
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver, type Outcome } from './onsen-receive.ts'
 import { createMain, MAIN_IDLE_CONFIRM_MS, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEvent, type MainWall } from './lanes-main.ts'
@@ -17,31 +15,6 @@ import { Registry, REGISTRY_SETTLE_MS } from './onsen-status.ts'
 
 const clean: Array<() => void> = []
 afterEach(() => { while (clean.length) clean.pop()!() })
-test('restart receipts follow their outer input, parent branch and first uninterrupted ending', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'stop-transcript-')), file = join(dir, 'main.jsonl')
-  clean.push(() => rmSync(dir, { recursive: true, force: true }))
-  const channel = (id: string) => '<channel source="telegram" did="' + id + '">work</channel>'
-  const user = (id: string, content = '') => ({ type: 'user', uuid: id, promptId: id, message: { content } })
-  const end = (id: string, parent: string) => ({ type: 'assistant', uuid: id, parentUuid: parent, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } })
-  const records = [
-    user('A', channel('m-A')), user('B', '<task-notification>' + channel('m-A') + '</task-notification>'),
-    end('wrong-branch', 'A'), end('B-end', 'B'),
-    user('blocked'), end('candidate', 'blocked'), { type: 'system', parentUuid: 'candidate', subtype: 'stop_hook_summary', hookErrors: ['continue'] },
-    user('C'), { type: 'queue-operation', operation: 'remove' },
-    { type: 'attachment', uuid: 'absorb', parentUuid: 'C', attachment: { type: 'queued_command', prompt: channel('m-C') } },
-    end('C-end', 'absorb'), { type: 'system', parentUuid: 'C-end', subtype: 'stop_hook_summary', hookErrors: [] },
-    user('quote', 'quoted lane:\n[車道事件 e1｜來源 mesh]\nwork'), end('quote-end', 'quote'),
-  ]
-  const base = Date.now()
-  writeFileSync(file, records.map((r, i) => JSON.stringify({ sessionId: 'main', timestamp: new Date(base + (i === 9 ? 3 : i)).toISOString(), ...r })).join('\n'))
-  const { received, receivedAt, stopped } = transcriptStops(file, 'main', new Set(['A', 'B', 'blocked']), new Map([['m-A', base], ['m-C', base]]), { event: 'e1', sentAt: base, hash: createHash('sha256').update('[車道事件 e1｜來源 mesh]\nwork').digest('hex') })
-  expect([...received]).toEqual([['m-A', 'A'], ['m-C', 'C']])
-  expect(receivedAt.get('m-C')).toBe(base + 8)
-  const retry = transcriptStops(file, 'main', new Set(), new Map([['m-C', base + 9]]))
-  expect(retry.received.has('m-C')).toBe(false)
-  expect([...stopped]).toEqual([['B', base + 3], ['C', base + 10]])
-})
-
 async function until(ok: () => boolean, ms = 1500) {
   const end = Date.now() + ms
   while (!ok() && Date.now() < end) await Bun.sleep(5)
@@ -62,6 +35,22 @@ function rig() {
   return { f, client, mode, claims, file, receiver, dir, logs, misses, deadlines, outcomes, sync: () => client.syncNow(true),
     attach(m: MainApi) { main = m } }
 }
+test('boot cuts unbound and in-session claims once and replays a previously recorded completion', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const rows = ['unbound', 'in-turn', 'finished'].map(id => r.f.add(id))
+  await r.receiver.receive(rows.map(row => itemRef(row)))
+  r.claims.bind('in-turn', 'main', 'interrupted')
+  r.claims.report('finished', 'completed')
+  const restored = new Claims(r.file, r.client, () => {}, () => {}, r.f.now)
+  r.client.watchItemReports(l => restored.replay(l), (...args) => restored.acknowledged(...args))
+  restored.cutUnfinished()
+  restored.cutUnfinished()
+  await r.sync()
+  expect(rows.map(row => r.outcomes(row.id))).toEqual([['cut'], ['in_session', 'cut'], ['completed']])
+  restored.stop()
+})
+
 async function mainRig(backoff = 300_000, onOffer = async () => true, restart?: (retryPid?: number) => Promise<void>, pid = 1051) {
   const r = rig()
   await r.mode.probe()

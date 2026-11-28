@@ -414,7 +414,7 @@ if (ONSEN_TAKE_ON) {
           itemClaims!.rememberCarrier(takeMode!.connector)
           tg = null
           CONNECTOR = onsen.cfg.record = true
-          if (connectorReady) { onsen.start(); startConnectorCommands(); startOnsenStatus(onsen) }
+          if (connectorReady) { itemClaims!.cutUnfinished(); onsen.start(); startConnectorCommands(); startOnsenStatus(onsen) }
         }
         // A roamer has no lanes: its receipts, self Items, keepwarm and pull timers do not exist.
         if (canReceive) {
@@ -438,7 +438,6 @@ if (ONSEN_TAKE_ON) {
         if (!itemClaims!.blocked()) Lanes.sweepQueue()
       })
     }, (id, claim) => itemClaims!.completeMissingResult(id, claim))
-    itemClaims.recoverSwitches()
     itemReceiver = new ItemReceiver(takeMode, itemClaims, at => itemPeek!.dueAt(at), () => itemPeek!.reset(), due => !!takeKeepwarm?.matchesWindow(due))
     itemPeek = new ItemPeek(takeMode, ROAMER ? () => new Map() : Lanes.itemIndex, routeInboxItem, () => !itemClaims!.blocked(),
       ROAMER ? undefined : Lanes.sweepQueue, ROAMER ? waiting => roamerItems?.fullList(waiting) : undefined)
@@ -4559,6 +4558,8 @@ function liveSetting(k: LiveKey): string | undefined {
   }
   return liveFile.v[k]
 }
+// Main and lane journals have retired their old offers. Include claims with no journal row.
+if (onsen?.cfg.record) itemClaims?.cutUnfinished()
 connectorReady = true
 if (ROAMER) { if (takeMode?.canReceive) itemPeek!.reset() }
 else void takeMode?.probe()

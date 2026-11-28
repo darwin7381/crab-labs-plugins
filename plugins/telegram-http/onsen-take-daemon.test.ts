@@ -195,42 +195,24 @@ test('real daemon completes an idle main person item with its reply after the fi
   expect(offers.filter(n => n.content.includes(row.id))).toHaveLength(1)
 }, 25000)
 
-test('E3: a daemon missing the main Stop finishes the original claim after lease expiry', async () => {
-  const { d, row, client, offers, turn, transcript, sid } = await activePerson('offline-stop')
-  const reply = await client.callTool({ name: 'reply', arguments: { chat_id: '1', text: 'finished' } })
-  const replyId = /onsen:(\d+)/.exec(JSON.stringify(reply.content))?.[1]
-  expect(replyId).toBeTruthy()
+test.each(['interleaved end', 'interleaved blocked Stop', 'continued after blocked Stop'])('restart cuts the original claim regardless of transcript sequence (%s)', async scenario => {
+  const { d, row, offers, turn, transcript, sid } = await activePerson('interleaved-stop')
   const claim = row.claim!.id
   await d.restart(() => {
-    const timestamp = new Date().toISOString()
-    for (const record of [
-      { type: 'user', uuid: 'input', promptId: turn, message: { content: '<channel source="telegram" did="' + offers[0].meta.did + '">offline-stop</channel>' } },
-      { type: 'assistant', uuid: 'output', parentUuid: 'input', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Finished' }] } },
-      { type: 'system', parentUuid: 'output', subtype: 'stop_hook_summary', hookErrors: [] },
-    ]) appendFileSync(transcript, JSON.stringify({ ...record, timestamp, sessionId: sid }) + '\n')
-    d.f.advance(46_000)
+    const input = { type: 'user', uuid: 'A', promptId: turn, message: { content: '<channel source="telegram" did="' + offers[0].meta.did + '">work</channel>' } }
+    const other = { type: 'user', uuid: 'B', promptId: 'B', message: { content: 'another input' } }
+    const end = { type: 'assistant', uuid: 'end-A', parentUuid: 'A', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } }
+    const stop = { type: 'system', parentUuid: 'end-A', subtype: 'stop_hook_summary', hookErrors: [] }
+    const blocked = { ...stop, hookErrors: ['continue'] }
+    const records = scenario === 'interleaved end' ? [input, other, end, stop]
+      : scenario === 'interleaved blocked Stop' ? [input, end, other, blocked]
+      : [input, end, blocked, { ...end, parentUuid: 'end-A', uuid: 'end-again' }, { ...stop, parentUuid: 'end-again' }]
+    for (const record of records)
+      appendFileSync(transcript, JSON.stringify({ sessionId: sid, timestamp: new Date().toISOString(), ...record }) + '\n')
   })
-  await waitFor(() => row.state === 'completed', 12000)
-  expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.claim_id, h.body.outcome])).toEqual([[claim, 'in_session'], [claim, 'completed']])
-  expect(row.response_message_ids).toEqual([replyId])
-  expect(offers.filter(n => n.content.includes(row.id))).toHaveLength(1)
-}, 20000)
-
-test('E3: recover a delivered claim whose prompt hook also ran while the daemon was down', async () => {
-  const { d, row, offers, turn, transcript, sid } = await activePerson('missed-intake', false)
-  const claim = row.claim!.id
-  await d.restart(() => {
-    const timestamp = new Date().toISOString()
-    for (const record of [
-      { type: 'user', uuid: 'input', promptId: turn, message: { content: '<channel source="telegram" did="' + offers[0].meta.did + '">missed-intake</channel>' } },
-      { type: 'assistant', uuid: 'output', parentUuid: 'input', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
-    ]) appendFileSync(transcript, JSON.stringify({ ...record, timestamp, sessionId: sid }) + '\n')
-  })
-  await waitFor(() => row.state === 'completed', 12000)
-  expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.claim_id, h.body.outcome])).toEqual([[claim, 'in_session'], [claim, 'completed']])
-  expect(row.response_message_ids).toEqual([])
-  expect(offers.filter(n => n.content.includes(row.id))).toHaveLength(1)
-}, 20000)
+  await waitFor(() => d.f.history.some(h => h.body.claim_id === claim && h.body.outcome === 'cut'))
+  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['in_session', 'cut'])
+}, 16000)
 
 test('restart cuts an incomplete delivery quoted by a later task that ended', async () => {
   const { d, row, transcript, sid, offers } = await activePerson('quoted-offline', false)
@@ -242,8 +224,8 @@ test('restart cuts an incomplete delivery quoted by a later task that ended', as
       { type: 'assistant', parentUuid: 'ub', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'task done' }] } }]
     for (const record of records) appendFileSync(transcript, JSON.stringify({ sessionId: sid, timestamp: new Date().toISOString(), ...record }) + '\n')
   })
-  await waitFor(() => d.f.history.some(h => h.body.claim_id === claim && h.body.outcome === 'cut_person'))
-  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['cut_person'])
+  await waitFor(() => d.f.history.some(h => h.body.claim_id === claim && h.body.outcome === 'cut'))
+  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['cut'])
 }, 16000)
 
 test('a bound stream offer cannot borrow the ending of an unrelated typed prompt', async () => {
@@ -256,28 +238,29 @@ test('a bound stream offer cannot borrow the ending of an unrelated typed prompt
       { type: 'assistant', parentUuid: 'other', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'answered' }] } }])
       appendFileSync(transcript, JSON.stringify({ sessionId: sid, timestamp: new Date().toISOString(), ...record }) + '\n')
   })
-  await waitFor(() => d.f.history.some(h => h.body.claim_id === claim && h.body.outcome === 'cut_person'))
-  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['in_session', 'cut_person'])
+  await waitFor(() => d.f.history.some(h => h.body.claim_id === claim && h.body.outcome === 'cut'))
+  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['in_session', 'cut'])
 }, 16000)
 
-test('recovering one row never stops a later intake in the same prompt', async () => {
+test('restart cuts both Items even when one user input quotes both channel tags', async () => {
   const { d, row, transcript, sid, turn, hook, offers } = await activePerson('early-intake')
-  const firstClaim = row.claim!.id, at = new Date().toISOString()
+  const firstClaim = row.claim!.id
   await Bun.sleep(30)
   const late = d.f.add('later-intake')
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.onsen_items?.some((ref: any) => ref.onsen_item_id === late.id)))
   await hook('PostToolUse', { tool_name: 'Bash' })
   await waitFor(() => late.claim?.session_id === 'main')
   const secondClaim = late.claim!.id
+  const lateDid = d.journal().find(r => r.rec === 'msg' && r.onsen_items?.some((ref: any) => ref.onsen_item_id === late.id)).id
   await d.restart(() => {
-    for (const record of [{ type: 'user', uuid: 'u', promptId: turn, message: { content: '<channel source="telegram" did="' + offers[0].meta.did + '">early-intake</channel>' } },
+    for (const record of [{ type: 'user', uuid: 'u', promptId: turn, origin: { kind: 'user' }, message: { content: '<channel source="telegram" did="' + offers[0].meta.did + '">early-intake</channel><channel source="telegram" did="' + lateDid + '">later-intake</channel>' } },
       { type: 'assistant', parentUuid: 'u', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } }])
-      appendFileSync(transcript, JSON.stringify({ sessionId: sid, timestamp: at, ...record }) + '\n')
+      appendFileSync(transcript, JSON.stringify({ sessionId: sid, timestamp: new Date().toISOString(), ...record }) + '\n')
   })
-  await waitFor(() => row.state === 'completed', 10000)
+  await waitFor(() => d.f.history.some(h => h.body.claim_id === secondClaim && h.body.outcome === 'cut'))
   const outcomes = (claim: string) => d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)
-  expect(outcomes(firstClaim)).toEqual(['in_session', 'completed'])
-  expect(outcomes(secondClaim)).toEqual(['in_session', 'cut_person'])
+  expect(outcomes(firstClaim)).toEqual(['in_session', 'cut'])
+  expect(outcomes(secondClaim)).toEqual(['in_session', 'cut'])
 }, 22000)
 
 test('a mid-turn arrival and the original message each complete with only their own quote-reply', async () => {
@@ -476,7 +459,11 @@ test('stopped and over-budget threads and a missing lane hand their queued items
   for (const id of ids) {
     await waitFor(() => d.f.history.some(h => h.item_id === id && h.body.outcome === 'reassigned'), 12000)
     expect(d.f.rows.get(id)?.note).toBeTruthy()
-    expect(d.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(id))).toHaveLength(1)
+    const reports = d.f.history.filter(h => h.item_id === id).map(h => h.body)
+    const expected = id === 'owned-gone' ? ['cut', 'reassigned'] : ['reassigned']
+    expect(reports.map(body => body.outcome)).toEqual(expected)
+    expect(new Set(reports.map(body => body.claim_id)).size).toBe(expected.length)
+    expect(d.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(id))).toHaveLength(expected.length)
   }
 }, 18000)
 
@@ -920,25 +907,32 @@ test('a daemon restart folds the steer receipt into the interrupted run and repo
   writeFileSync(join(d.root, 'release-lane'), '')
 }, 12000)
 
-test('E3: a recovered lane finishes only the run identified in its transcript', async () => {
-  const d = await daemon({ LANES_MAX: '1' }, 200, root => { writeFileSync(join(root, 'capture-input'), ''); return scriptedLane(root) })
-  const row = d.f.add('lane-offline-stop', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] offline', line: 'call' } })
-  await waitFor(() => d.f.history.some(h => h.item_id === row.id && h.body.outcome === 'in_session'))
-  const claim = row.claim!, lane = JSON.parse(readFileSync(join(d.lanes, 'state.json'), 'utf8')).lanes[claim.session_id!]
-  const event = d.journal().find(r => r.rec === 'run' && r.ev?.onsen_items?.some((ref: any) => ref.onsen_item_id === row.id)).event
+test('restart cuts both lane claims after Stop merges another alert after the first end_turn', async () => {
+  const d = await daemon({}, 200, root => { writeFileSync(join(root, 'capture-input'), ''); return scriptedLane(root) })
+  const alert = (id: string) => d.f.add(id, 'alert', { from: 'alert-dispatcher',
+    refs: [{ kind: 'incident', value: 'node-1' }, { kind: 'alert', value: id }],
+    payload: { text: '【警報 warning】alert ' + id + '：netdata / node-1 / check = 1 checks', line: 'call' } })
+  const first = alert('9081')
+  await waitFor(() => d.f.history.some(h => h.item_id === first.id && h.body.outcome === 'in_session'))
+  const lane = JSON.parse(readFileSync(join(d.lanes, 'state.json'), 'utf8')).lanes[first.claim!.session_id!]
   await waitFor(() => existsSync(join(d.root, 'input')))
+  mkdirSync(join(lane.transcript, '..'), { recursive: true })
+  for (const record of [
+    { type: 'user', uuid: 'input', message: { content: readFileSync(join(d.root, 'input'), 'utf8') } },
+    { type: 'assistant', parentUuid: 'input', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'first alert done' }] } },
+  ]) appendFileSync(lane.transcript, JSON.stringify({ sessionId: lane.session_id, timestamp: new Date().toISOString(), ...record }) + '\n')
+  const second = alert('9082'), inbox = join(d.lanes, 'run', 'steer', lane.id + '.in.jsonl')
+  await waitFor(() => existsSync(inbox) && readFileSync(inbox, 'utf8').includes(second.id))
+  expect(JSON.parse(await laneHook(d.root, 1, 'Stop')).decision).toBe('block')
+  await waitFor(() => second.claim?.session_id === lane.id)
   d.f.mode(409)
-  await d.restart(() => {
-    mkdirSync(join(lane.transcript, '..'), { recursive: true })
-    for (const r of [
-      { type: 'user', uuid: 'input', message: { content: readFileSync(join(d.root, 'input'), 'utf8') } },
-      { type: 'assistant', parentUuid: 'input', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
-    ]) appendFileSync(lane.transcript, JSON.stringify({ sessionId: lane.session_id, timestamp: new Date().toISOString(), ...r }) + '\n')
-  })
-  await waitFor(() => d.f.history.some(h => h.item_id === row.id && h.body.outcome !== 'in_session'))
-  expect(d.journal().find(r => r.rec === 'run' && r.event === event && r.state === 'exited')?.reason).toBe('normal')
-  expect(d.f.history.filter(h => h.item_id === row.id && h.body.outcome === 'cut')).toHaveLength(0)
-}, 15000)
+  await d.restart()
+  for (const row of [first, second]) {
+    const reports = () => d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)
+    await waitFor(() => reports().includes('cut'))
+    expect(reports()).toEqual(['in_session', 'cut'])
+  }
+}, 16000)
 
 test('a second alert of the running incident is taken and merged at its steer hook', async () => {
   const d = await daemon({}, 200, scriptedLane)
@@ -1476,20 +1470,20 @@ test('a final Stop before a same-PID switch completes the old row with only its 
   expect(d.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(old.id))).toHaveLength(1)
 }, 14000)
 
-test('after a daemon restart a long turn still ends on its original target transcript', async () => {
+test('restart cuts a long roamer turn even if its original target subsequently stops', async () => {
   const d = await daemon(roamerEnv, 200, roamerState), a = await target(d), b = await target(d)
   a.select()
   const row = d.f.add('carry turn', 'message', { session_id: null })
   await waitFor(() => a.got.length === 1)
   a.accept(a.got[0])
   await waitFor(() => row.claim?.session_id === a.onsenId)
+  const claim = row.claim!.id
   b.select()
   appendFileSync(a.transcript, JSON.stringify({ type: 'assistant', message: { content: 'x'.repeat(2 << 20) } }) + '\n')
   await d.restart()
   a.stop()
-  await waitFor(() => row.state === 'completed', 9000)
-  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
-  expect(row.session_id).toBe(a.onsenId)
+  await waitFor(() => d.f.history.some(h => h.body.claim_id === claim && h.body.outcome === 'cut'))
+  expect(d.f.history.filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['in_session', 'cut'])
   expect(b.got).toHaveLength(0)
 }, 15000)
 
@@ -1595,6 +1589,7 @@ test('a busy arrival and a late first peek keep A across a switch to B and a dae
   await waitFor(() => b.got.length === 1)
   expect(b.got[0].content).toBe(fresh.id)
   b.accept(b.got[0]); await waitFor(() => fresh.claim?.session_id === b.onsenId)
+  b.stop(); await waitFor(() => fresh.state === 'completed', 8000)
   await d.restart(); await a.connect(); await b.connect()
   const delayed = d.f.add('late-first-peek-for-A', 'message', { created_at: arrived, session_id: 'main' })
   await Bun.sleep(400)
@@ -2170,11 +2165,11 @@ exit 0
   expect(control.state).toBe('claimed')
   expect(history()).toEqual(['deferred'])
   expect(actions.acalls.filter(c => c.path.endsWith('/applied'))).toHaveLength(0)
-  if (end === 'restart') await d.restart()
+  if (end === 'restart') { d.f.mode(409); await d.restart() }
   else {
     if (end === 'failed') writeFileSync(join(d.root, 'fail-switch'), '')
     writeFileSync(join(d.root, 'allow-switch'), '')
   }
   await waitFor(() => control.state !== 'claimed', 8000)
-  expect(history()).toEqual(['deferred', end === 'failed' || end === 'restart' ? 'not_applied' : 'completed'])
+  expect(history()).toEqual(['deferred', end === 'restart' ? 'cut' : end === 'failed' ? 'not_applied' : 'completed'])
 }, 15000)

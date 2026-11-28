@@ -22,7 +22,6 @@
  */
 import type { Journal, Row } from './lanes-state.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
-import { transcriptStops } from './onsen-turn-transcript.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
 
 import type { CallCheck, CallWait } from './onsen-client.ts'
@@ -254,47 +253,17 @@ export function createMain(E: MainEnv) {
   }
   const aidItem = (r: Row): AidItem => { const m = metaOf(r.notif); return { mid: m.message_id || m.btcc_msg_id || r.id, kind: m.message_id ? 'tg' : m.btcc_msg_id ? 'mesh' : 'sys',
     user: String(m.user ?? ''), no_reply: m.no_reply === 'true', system: m.user === 'lanes' || r.kind === 'handoff' || r.kind === 'carry', body: contentOf(r).slice(0, BODY_MAX) } }
-  /** Fold receipts the daemon missed before timers, gen replacement or an idle reading can cut them. */
-  function recoverMainClaims(g: Row): void {
-    const receiver = E.itemReceiver?.()
-    if (!receiver) return
-    const rows = items(r => (r.gen === g.id || !r.gen && r.state === 'queued' && forGen(r, g))
-      && ['queued', 'offered', 'bound'].includes(r.state)
-      && r.onsen_items?.some((ref: ItemRef) => receiver.claims.owns(ref.onsen_item_id, ref.onsen_version)))
-    if (!rows.length) return
-    const prompts = new Set<string>(rows.filter(r => r.prompt_id).map(r => r.prompt_id))
-    const after = new Map(rows.map(r => [r.id, Math.max(Date.parse(r.created),
-      ...r.onsen_items.filter((ref: ItemRef) => receiver.claims.owns(ref.onsen_item_id, ref.onsen_version))
-        .map((ref: ItemRef) => receiver.claims.takenAt(ref.onsen_item_id)))]))
-    const { received, receivedAt, stopped, endedFor } = transcriptStops(g.transcript_path ?? '', g.session_id, prompts, after)
-    const activePrompt = g.prompt_id
-    let finishedActive = false
-    for (const r of rows) {
-      const receipt = received.get(r.id), prompt = r.prompt_id || receipt
-      const boundAt = Math.max(after.get(r.id)!, Date.parse(r.bound_at ?? r.created), receivedAt.get(r.id) ?? 0)
-      // A tool boundary journals the exact rows returned to its prompt. A stream offer
-      // can instead be bound by an unrelated prompt hook, so it needs its own receipt.
-      const at = receipt ? endedFor.get(r.id) : r.state === 'bound' && r.via_pull && prompt ? stopped.get(prompt) : undefined
-      if (!prompt || (receipt && receipt !== prompt) || typeof at !== 'number' || !(at >= boundAt)) {
-        endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')
-        continue
-      }
-      if (r.state !== 'bound') {
-        receiver.bind(r.onsen_items, 'main', prompt, g.session_id)
-        J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: new Date(boundAt).toISOString() })
-      }
-      receiver.claims.finalStop(g.session_id, prompt, r.onsen_items)
-      closeItem(r, { received: 'stop' })
-      if (activePrompt === prompt) finishedActive = true
-    }
-    if (finishedActive) setMain(g, 'idle', { prompt_id: null, stopped_prompt: activePrompt, tool_open: null, cut_turn: null })
-  }
   /** boot: fold done by the caller (journal.load); pick the live gen */
   function initMain(): void {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
     lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear()
     const live = J().rows('main', r => r.state !== 'gone')
-    for (const g of live) recoverMainClaims(g)
+    // Retire the old local offer before a fresh Core claim can enter the queue.
+    const receiver = E.itemReceiver?.()
+    if (receiver) for (const r of items(r => ['queued', 'offered', 'bound'].includes(r.state) && r.onsen_items?.length)) {
+      const cut = receiver.report(r.onsen_items, 'cut')
+      if (cut || r.state !== 'queued') closeItem(r, { reason: 'daemon-restart', gen: null })
+    }
     for (const g of live.slice(0, -1)) endGen(g, 'replaced')            // only one gen can be live
     const g = live[live.length - 1]
     if (g) { cur = g.id; lastEventAt.set(g.id, Date.now()) }

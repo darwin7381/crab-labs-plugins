@@ -98,7 +98,6 @@ export class Claims implements ClaimStore {
     this.pollOffset = offset
   }
   held(): string[] { return Object.keys(this.rows) }
-  takenAt(id: string): number { return Date.parse(this.rows[id]?.taken_at ?? '') }
   claimForTurn(id: string, turn: string): string | undefined {
     const row = this.rows[id]
     return row?.turn === turn ? row.claim_id : undefined
@@ -182,9 +181,8 @@ export class Claims implements ClaimStore {
     }
     void verified.then(finish, () => finish(false))
   }
-  recoverSwitches(): void {
-    for (const [id, row] of Object.entries(this.rows)) if (row.pendingSwitch && this.owns(id))
-      this.report(id, row.pendingSwitch === 'control' ? 'not_applied' : 'error')
+  cutUnfinished(): void {
+    for (const id of this.held()) if (this.owns(id)) this.report(id, 'cut')
   }
   start(): void { for (const id of this.held()) this.clock(id) }
   stop(): void { for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear() }
@@ -306,10 +304,9 @@ export class Claims implements ClaimStore {
     }
     if (changed) this.save()
   }
-  finalStop(session: string, turn: string, refs?: ItemRef[]): void {
+  finalStop(session: string, turn: string): void {
     let updated = false
-    const rows = refs ? refs.filter(ref => this.owns(ref.onsen_item_id, ref.onsen_version)).map(ref => this.rows[ref.onsen_item_id]!) : Object.values(this.rows)
-    for (const row of rows) {
+    for (const row of Object.values(this.rows)) {
       if (localSession(row) !== session) continue
       if (row.stop?.turn !== turn && (row.turn === turn || row.last_outcome === 'background')) { row.stop = { turn, at: this.now() }; updated = true }
     }
