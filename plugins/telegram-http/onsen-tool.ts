@@ -21,17 +21,31 @@ export const CHAT_HISTORY_TOOL = {
 
 const historyParams = Object.keys(CHAT_HISTORY_TOOL.inputSchema.properties)
 
-function historyParamHint(name: string): string {
-  if (name === 'query' || name === 'text') return '，搜內容用 q'
-  if (name === 'chat_id') return '，指定聊天用 chat'
-  return ''
+// Allow a single missing, extra, substituted or transposed letter in a suggestion.
+function closeSpelling(name: string, param: string): boolean {
+  if (!name || Math.abs(name.length - param.length) > 1) return false
+  if (name.length === 1 && param.length === 1) return name === param
+  let i = 0
+  while (i < name.length && name[i] === param[i]) i++
+  if (name.length < param.length) return name.slice(i) === param.slice(i + 1)
+  if (name.length > param.length) return name.slice(i + 1) === param.slice(i)
+  if (name.slice(i + 1) === param.slice(i + 1)) return true
+  return name[i] === param[i + 1] && name[i + 1] === param[i] && name.slice(i + 2) === param.slice(i + 2)
+}
+
+function historyParamHint(supplied: string): string {
+  const name = supplied.toLowerCase()
+  if (name === 'query' || name === 'text') return '搜內容用 q'
+  if (name === 'chat_id') return '指定聊天用 chat'
+  const close = historyParams.filter(param => closeSpelling(name, param))
+  return close.length === 1 ? `你可能要用 ${close[0]}` : '沒有明確相近的參數'
 }
 
 export function historyParamError(args: object): string | undefined {
   const unknown = Object.keys(args).filter(name => !historyParams.includes(name))
   if (!unknown.length) return
-  const issues = unknown.map(name => `${JSON.stringify(name)} 不是參數${historyParamHint(name)}`)
-  return `${issues.join('，')}（chat_history 可用參數為 ${historyParams.join('、')}）。`
+  const issues = unknown.map(name => `${JSON.stringify(name)} 不是參數，${historyParamHint(name)}`)
+  return `${issues.join('，')}（本次未查詢，chat_history 可用參數為 ${historyParams.join('、')}）。`
 }
 
 // WO-153 (Chiron): close a page form the agent sent (Onsen POST /forms/close, the daemon's own mesh credential). The main's server (server.ts) and every lane

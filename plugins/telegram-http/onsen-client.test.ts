@@ -1,5 +1,5 @@
 // Onsen (WO-139): the Telegram client's recording and chat_history, against a stand-in for Onsen (a fake fetch; nothing reaches core.kbro.ai).
-import { test, expect, describe } from 'bun:test'
+import { test, expect, describe, spyOn } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -277,13 +277,19 @@ describe('chat_history', () => {
     ['query', '搜內容用 q'],
     ['chat_id', '指定聊天用 chat'],
     ['text', '搜內容用 q'],
-    ['weather_forecast', ''],
+    ['limt', '你可能要用 limit'],
+    ['untill', '你可能要用 until'],
+    ['sonce', '你可能要用 since'],
+    ['caht', '你可能要用 chat'],
+    ['Q', '你可能要用 q'],
+    ['weather_forecast', '沒有明確相近的參數'],
   ])('rejects the unknown parameter %s before looking up history', async (name, hint) => {
     const on = fakeOnsen(), c = client(tmp(), on.f)
+    const credential = spyOn(c.cfg, 'credential')
     const answer = await c.queryHistory({ [name]: 'needle' })
-    expect(answer).toContain(`"${name}" 不是參數`)
-    if (hint) expect(answer).toContain(hint)
+    expect(answer).toContain(`"${name}" 不是參數，${hint}`)
     expect(answer).toContain('limit、since、until、q、id、chat')
+    expect(credential).not.toHaveBeenCalled()
     expect(on.calls).toHaveLength(0)
   })
 
