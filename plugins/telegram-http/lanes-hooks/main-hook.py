@@ -202,6 +202,8 @@ def main():
         elif not held and not r.get('item_stop'):
             held = aid('main-answered-gate.py', 'reason', *args, r.get('context'))
         if held:
+            # Older daemons run the Stop check again for every phase except final.
+            post({'event': 'StopHeld', 'prompt_id': body['prompt_id'], 'session_id': body['session_id'], 'pid': body['pid']}, 1.2)
             out({'decision': 'block', 'reason': held})
             return
         body['phase'] = 'final'

@@ -79,6 +79,8 @@ test('regEntry keeps statusUpdatedAt; the lanes tap reports the turn edges from 
   expect(tap.turnEdges()).toEqual({ started_at: 1000, ended_at: null })
   t = 2000; tap.mainEvent({ event: 'Stop', pid: 5, phase: 'check' })
   expect(tap.turnEdges().ended_at).toBeNull()                          // a check Stop may still be held by a gate
+  t = 2500; tap.mainEvent({ event: 'StopHeld', pid: 5 })
+  expect(tap.turnEdges()).toEqual({ started_at: 1000, ended_at: null })
   t = 3000; tap.mainEvent({ event: 'Stop', pid: 5, phase: 'final' })
   expect(tap.turnEdges()).toEqual({ started_at: 1000, ended_at: 3000 })
   t = 4000; tap.mainEvent({ event: 'PreToolUse', pid: 5, tool_name: 'Bash' })

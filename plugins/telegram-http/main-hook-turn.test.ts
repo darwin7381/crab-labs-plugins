@@ -32,7 +32,7 @@ function world() {
 }
 async function hook(w: { d: string; ld: string }, payload: object) {
   const p = Bun.spawn(['python3', HOOK], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
-    env: { PATH: process.env.PATH ?? '', LANES_DIR: w.ld, TELEGRAM_HTTP_PORT: String(server.port), MCP_TOKEN_DIR: tok, TYPESAFE_API_KEY: '', TYPESAFE_KEY_FILE: '/nonexistent', PYTHONDONTWRITEBYTECODE: '1' } })
+    env: { PATH: process.env.PATH ?? '', LANES_DIR: w.ld, CLAUDE_PID: '42', TELEGRAM_HTTP_PORT: String(server.port), MCP_TOKEN_DIR: tok, TYPESAFE_API_KEY: '', TYPESAFE_KEY_FILE: '/nonexistent', PYTHONDONTWRITEBYTECODE: '1' } })
   p.stdin.write(JSON.stringify({ session_id: 's1', prompt_id: 'p1', transcript_path: join(w.d, 't.jsonl'), cwd: w.d, ...payload })); p.stdin.end()
   const out = (await new Response(p.stdout).text()).trim(); expect(await p.exited).toBe(0)
   return out ? JSON.parse(out) : null
@@ -89,6 +89,15 @@ test('PreToolUse of the reply tool: the summary gate runs on the daemon\'s turn;
   expect(await hook(world(), { hook_event_name: 'PreToolUse', tool_name: REPLY, tool_input: { chat_id: '1', text: '今天 10:02 備份 403。' } })).toBeNull()
 })
 
+test('a daemon block produces exactly one Stop check and a separate StopHeld notification', async () => {
+  fresh(() => ({ block: 'continue writing' }))
+  expect(await hook(world(), { hook_event_name: 'Stop' })).toEqual({ decision: 'block', reason: 'continue writing' })
+  expect(posted).toEqual([
+    expect.objectContaining({ event: 'Stop', phase: 'check', prompt_id: 'p1', session_id: 's1', pid: 42 }),
+    { event: 'StopHeld', prompt_id: 'p1', session_id: 's1', pid: 42 },
+  ])
+})
+
 test('Stop: the memory gate runs on the daemon\'s proposals and turn; a held turn is not reported final; curator holds nothing', async () => {
   const w = world()
   const turn = { prompt_id: 'p3', started_at: '2026-11-13T02:20:00.000Z', prev_started_at: '2026-11-13T02:10:00.000Z', items: [], calls: [] }
@@ -96,7 +105,7 @@ test('Stop: the memory gate runs on the daemon\'s proposals and turn; a held tur
   fresh(() => ({ turn, proposals, curator: false }))
   const r = await hook(w, { hook_event_name: 'Stop' })
   expect(r.decision).toBe('block'); expect(r.reason).toContain('mp-aaa111'); expect(r.reason).toContain('memory_decide')
-  expect(posted.map(b => b.phase)).toEqual(['check'])                       // held: no 'final'
+  expect(posted.map(b => [b.event, b.phase])).toEqual([['Stop', 'check'], ['StopHeld', undefined]])
   fresh(() => ({ turn, proposals, curator: false }))
   expect(await hook(w, { hook_event_name: 'Stop' })).toBeNull()             // once per turn
   expect(posted.map(b => b.phase)).toEqual(['check', 'final'])
@@ -127,7 +136,7 @@ test('002r G02: Stop with an answer left on the main\'s own screen after its las
       outputs: [{ to: 'Joey', reply_to: '', text: '收到，抓完回你總數。' }], turn, proposals: [], curator: false } : {})
     const held = await run()
     expect(held.decision).toBe('block'); expect(held.reason).toContain('只出現在你自己的畫面上')
-    expect(posted.map(b => b.phase)).toEqual(['check'])                                  // held: the daemon is not told the turn ended
+    expect(posted.map(b => [b.event, b.phase])).toEqual([['Stop', 'check'], ['StopHeld', undefined]])
     expect(jevCalls.length).toBe(1); expect(jevCalls[0].state.final_text).toContain('194'); expect(jevCalls[0].state.outputs).toEqual([{ to: 'Joey', text: '收到，抓完回你總數。' }])
     posted = []
     expect(await run()).toBeNull()                                                       // the same turn's next Stop: not asked again, the turn ends

@@ -1404,6 +1404,11 @@ test('the last-result check and open obligations share one owed prompt on the bo
   const owed = { phase: 'owed' as const, owed_mids: [check.items![0].mid] }
   expect((await r.hook('Stop', { ...owed, owed_mids: ['not-this-turn'] })).accepted).toBeUndefined()
   expect((await r.hook('Stop', owed)).accepted).toBe(true)
+  const at = Date.now()
+  expect(r.m.statusIdle(true, at)).toBe(false)
+  expect(r.m.statusIdle(true, at + 6_000)).toBe(false)
+  expect(r.m.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: 'turn', stop_held: true })
+  expect(r.claims.owns(row.id)).toBe(true)
   expect((await r.hook('Stop', owed)).accepted).toBeUndefined()
   r.owing(true)
   const next = await r.hook('Stop')
@@ -1413,6 +1418,29 @@ test('the last-result check and open obligations share one owed prompt on the bo
   expect(row.reason).toBe('not_answered')
   await r.hook('UserPromptSubmit', { prompt_id: 'empty' })
   expect((await r.hook('Stop', { prompt_id: 'empty' })).block).toBeUndefined()
+})
+
+test('StopHeld keeps the main claim bound and leaves a later Item for the next Stop check', async () => {
+  const r = await mainRig(), first = r.f.add('held'), next = r.f.add('later')
+  await r.bind(first)
+  expect((await r.hook('Stop')).block).toBeUndefined()
+  r.status('busy')
+  const did = r.enqueue(next)
+  const takes = () => r.f.calls.filter(c => c.path.endsWith('/take')).length
+  const before = takes()
+  await r.hook('StopHeld', { prompt_id: 'previous' })
+  expect(r.m.currentGen()?.stop_held).toBeFalsy()
+  expect(await r.hook('StopHeld')).toEqual({})
+  const at = Date.now()
+  expect(r.m.statusIdle(true, at)).toBe(false)
+  expect(r.m.statusIdle(true, at + 6_000)).toBe(false)
+  expect(r.claims.held()).toEqual([first.id])
+  expect(next.state).toBe('waiting')
+  expect(takes()).toBe(before)
+  expect((await r.hook('Stop')).block).toContain(did)
+  expect(takes()).toBe(before + 1)
+  await r.hook('Stop', { phase: 'final' }); r.f.advance(4000); r.status('idle'); await r.sync()
+  for (const row of [first, next]) expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
 })
 
 for (const structural of [false, true]) test('the Stop hook combines a missed answer and an unsent result, existing hold=' + structural, () => {
@@ -1433,6 +1461,10 @@ payload = {'hook_event_name': 'Stop', 'session_id': 's', 'prompt_id': 'p',
            'last_assistant_message': 'There were 194 failed requests in the logs across twenty pages.'}
 phases, printed = [], []
 def post(b, timeout):
+    if b['event'] == 'StopHeld':
+        assert 'phase' not in b
+        phases.append('StopHeld')
+        return {}
     phases.append(b['phase'])
     if b['phase'] == 'owed':
         assert b['owed_mids'] == ['adam', 'eve']
@@ -1455,7 +1487,7 @@ print(json.dumps([phases, len(printed), bool(os.path.exists(os.path.join(os.envi
   const proc = Bun.spawnSync(['python3', '-B', '-c', script], { cwd: import.meta.dir, env: { ...process.env, LANES_DIR: r.dir } })
   expect(proc.stderr.toString()).toBe('')
   expect(proc.exitCode).toBe(0)
-  expect(JSON.parse(proc.stdout.toString())).toEqual([['check', 'owed', 'check', 'final'], 1, false])
+  expect(JSON.parse(proc.stdout.toString())).toEqual([['check', 'owed', 'StopHeld', 'check', 'final'], 1, false])
 })
 
 test('the content check adds the missed claim to an existing obligation in the same Stop', async () => {
