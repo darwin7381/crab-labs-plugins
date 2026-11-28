@@ -58,7 +58,7 @@ function* linesBack(fd: number, size: number) {
   }
 }
 
-function lastChange(fd: number, mark: Mark, from: number) {
+function lastChange(fd: number, mark: Mark, from: number, replayed: (start: number, at: number) => boolean) {
   const sid = basename(mark.path, '.jsonl')
   let output: ModelChange | null = null
   let completeThrough = 0
@@ -77,7 +77,7 @@ function lastChange(fd: number, mark: Mark, from: number) {
     const hit = typeof body === 'string' && /^<local-command-stdout>Set model to (?:`([^`<>]+)`|([^<>]+?))(?: and saved as your default for new sessions| for this session only)?(?: with `[a-z]+` effort)?<\/local-command-stdout>$/.exec(body)
     const model = hit && selection(hit[1] ?? hit[2]!)
     const at = Date.parse(r.timestamp)
-    output = model && Number.isFinite(at) && start >= from ? { ...model, at, path: mark.path, ino: mark.ino!, start } : null
+    output = model && Number.isFinite(at) && start >= from && !replayed(start, at) ? { ...model, at, path: mark.path, ino: mark.ino!, start } : null
   }
   return { hit: null, completeThrough }
 }
@@ -120,7 +120,9 @@ export class MainModelTranscript {
         const fd = openSync(path, 'r')
         try {
           if (fstatSync(fd).ino !== end.ino) return null
-          batch = lastChange(fd, end, historical ? 0 : from)
+          // A resume can append copies of pre-rollout events past an existing
+          // cursor. Ignore those copies while still displaying the original history.
+          batch = lastChange(fd, end, historical ? 0 : from, (start, at) => same && start >= from && at < this.started)
         } finally { closeSync(fd) }
       }
       if (!same) { this.current = null; this.pending = null; this.historyRead = false }

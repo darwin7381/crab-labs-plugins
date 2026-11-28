@@ -98,4 +98,5 @@ test('restoring an old matching transcript record after submission cannot produc
   await f.request()
   expect(f.keys).toEqual(['/model opus', 'Enter'])
   expect(f.messages).toEqual([expect.stringContaining('沒換成')])
+  expect(f.override()).toBe('previous')
 })
