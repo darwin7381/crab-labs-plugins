@@ -4,6 +4,7 @@ export type SwitchPicker = { command: '/model' | '/effort'; target: string | nul
 export const validModel = (id: unknown): id is string => typeof id === 'string' && /^[a-z0-9][a-z0-9._:-]*(?:\[\d+[mk]\])?$/i.test(id)
 
 export function modelWindow(value: string): string | undefined {
+  value = value.trim().replace(/\s+\(default\)$/i, '')
   const suffix = /\[(\d+[mk])\]$/i.exec(value.trim()) ?? /\((\d+[mk]) context(?: window)?\)$/i.exec(value.trim())
   return suffix?.[1]?.toLowerCase()
 }

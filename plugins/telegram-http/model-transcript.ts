@@ -39,6 +39,9 @@ export class ModelTranscript {
   after(mark: TranscriptMark | undefined, pos: number): boolean {
     return !mark || mark.path !== this.file || mark.ino !== this.inode || pos > mark.size
   }
+  sinceSubmission(mark: TranscriptMark | undefined, start: number): boolean {
+    return !!mark && mark.path === this.file && mark.ino === this.inode && start >= mark.size
+  }
   read(path: string | null): ModelRecords | null {
     this.catchingUp = false
     if (!path) { this.file = null; return null }
@@ -63,15 +66,15 @@ export class ModelTranscript {
           for (let end = bytes.indexOf(10); end >= 0; end = bytes.indexOf(10, start)) {
             if (!this.partial) try {
               const row = JSON.parse(bytes.toString('utf8', start, end))
-              const pos = this.offset - bytes.length + end + 1
+              const lineStart = this.offset - bytes.length + start, pos = this.offset - bytes.length + end + 1
               if (!row.sessionId || row.sessionId === sid) this.records.record(row, pos, (value, at) => {
                 const sent = this.issued.find(x => x.path === path && x.target === value && at >= x.at &&
                   (!x.fence || x.fence.ino === this.inode) &&
-                  this.after(x.fence, pos) && (!x.seen || (x.seen.ino === this.inode && x.seen.pos === pos)))
+                  (!x.fence || lineStart >= x.fence.size) && (!x.seen || (x.seen.ino === this.inode && x.seen.pos === pos)))
                 if (!sent) return false
                 sent.seen = { ino: this.inode, pos }
                 return true
-              })
+              }, lineStart)
             } catch {}
             this.partial = false; start = end + 1
           }

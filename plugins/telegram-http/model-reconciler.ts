@@ -10,7 +10,7 @@ import { markTranscript, ModelTranscript, type TranscriptMark } from './model-tr
 import { aliasSelection, provenSelection, selectionMatches, type ModelEvidence } from './model-records.ts'
 import { wallKey } from './usage-wall.ts'
 
-export function modelPane(text: string, state?: { idle: boolean; turn?: string; menu?: string; typed?: boolean; attended?: boolean; activityAt?: number; humanAt?: number; binding?: string; modelPress?: string }, paneId?: string, ansi = text) {
+export function modelPane(text: string, state?: { idle: boolean; turn?: string; menu?: string; typed?: boolean; attended?: boolean; activityUnknown?: boolean; activityAt?: number; binding?: string; modelPress?: string }, paneId?: string, ansi = text) {
   const { st, below, box } = regionParts(text)
   const facts = screenFacts(text, ansi, st)
   // Only a complete quota status line immediately under an actual prompt is a polling hint.
@@ -23,7 +23,8 @@ export function modelPane(text: string, state?: { idle: boolean; turn?: string; 
   const working = screenActivity(st).busy || below.some(l => l.includes('Press up to edit queued messages'))
   const menuTitle = facts.menu_open ? facts.question.split('\n').at(-1)?.slice(0, 80) || facts.options[0]?.text : menu
   const typing = state?.attended ? '終端機最近一次按鍵滿兩分鐘' : (facts.input_typed || state?.typed) ? '輸入框的草稿清空' : null
-  return { text, paneId, binding: state?.binding, modelPress: state?.modelPress, activityAt: state?.activityAt, humanAt: state?.humanAt, typing, model: footer ? labelModel(footer) : null, picker, menu, menuTitle,
+  return { text, paneId, binding: state?.binding, modelPress: state?.modelPress, activityAt: state?.activityAt,
+    observedInput: !!state?.attended && !state.activityUnknown, visibleMenu: facts.menu_open, typing, model: footer ? labelModel(footer) : null, picker, menu, menuTitle,
     idle: !menu && prompt && !working && !state?.turn && !typing && facts.input_typed === false && (state?.idle ?? true),
     turn: state?.turn || (!menu && working ? '目前回合' : null) }
 }
@@ -58,7 +59,7 @@ const factSources = { telegram: 'tg-model', tmux: 'tmux-model' } as const
 type ModelFact = { model: string; at: string; source: typeof factSources[keyof typeof factSources] }
 type LegacyFact = { model: string; at: string; source: 'tmux-statusline'; selection: string }
 type Job = {
-  id: string; writerVersion: string; decisionId?: string; returnToTier?: boolean; target: string; previous: string | null; source: keyof typeof factSources; since: number
+  id: string; writerVersion: string; decisionId?: string; claimed?: boolean; returnToTier?: boolean; target: string; previous: string | null; source: keyof typeof factSources; since: number
   attempts: number; typed: number; restart?: number; halted?: boolean; submittedPane?: string; submittedPath?: string; submittedBinding?: string
   answer?: { typed: number; at: number }; waitAck?: boolean; confirmedLabel?: string; globalBefore?: string | null; initialModel?: string
   fence?: TranscriptMark; proof?: { path: string; model: string; at: number }
@@ -88,9 +89,9 @@ export class ModelReconciler {
   private discrepancy: string | null = null
   private settledId?: string
   private legacyJob?: Pick<Job, 'target' | 'decisionId'>
-  private refused: string[] = []
+  private handledOrders: string[] = []
   // Confirmation authority exists only for a successful send in this process.
-  private confirmation?: { job: Job; paneId: string; binding?: string; press?: string; modelBefore: string | null; sawPicker?: boolean }
+  private confirmation?: { job: Job; paneId: string; binding?: string; press?: string; sawPicker?: boolean }
   private screen = '主對話那一格讀不到'
   private active = false
   private lastIdle = false
@@ -113,8 +114,8 @@ export class ModelReconciler {
         if (state.writerVersion === jobWriterVersion) this.manualWait = state.manualWait
         this.settledId = state.settledId
         this.legacyJob = state.legacyJob
-        if (Array.isArray(state.refused)) this.refused = state.refused
-        if (Array.isArray(state.notices)) this.notices = state.notices
+        if (Array.isArray(state.handledOrders)) this.handledOrders = state.handledOrders
+        if (Array.isArray(state.notices)) this.notices = state.notices.filter((n: Notice) => typeof n?.key === 'string' && typeof n.text === 'string' && !n.key.endsWith(':manual-waiting') && !n.text.includes('tmux 手動切換。'))
         const j = state.job ?? state  // earlier checkpoints stored the pending job at the top level
         if (validModel(j.target) && Number.isFinite(j.since) && Object.hasOwn(factSources, j.source)) {
           if (j.writerVersion === jobWriterVersion) this.job = j
@@ -164,12 +165,15 @@ export class ModelReconciler {
   private claim(j: Job): boolean {
     for (let attempt = 0; attempt < 3; attempt++) {
       const text = readFileSync(this.manifest, 'utf8'), m = this.registration(text)
-      if (this.ownsDecision(j, m)) return true
-      if (decisionOrder(m, j.since, j.decisionId) !== 'newer') return false
+      if (this.ownsDecision(j, m)) {
+        if (!j.claimed) { j.claimed = true; this.save() }
+        return true
+      }
+      if (j.claimed || decisionOrder(m, j.since, j.decisionId) !== 'newer') return false
       m.model_decided_at = new Date(j.since).toISOString()
       if (j.decisionId) m.model_decision_id = j.decisionId
       else delete m.model_decision_id
-      if (writeJsonAtomic(this.manifest, m, text)) return true
+      if (writeJsonAtomic(this.manifest, m, text)) { j.claimed = true; this.save(); return true }
     }
     throw Error('.cc-agent.json 正在變更')
   }
@@ -184,6 +188,12 @@ export class ModelReconciler {
     }
     throw Error('.cc-agent.json 正在變更')
   }
+  private recoveryScreen(m: ModelSettings): string {
+    const current = this.transcript.read(this.d.transcript())?.current
+    if (!current) return ''
+    this.discrepancy = JSON.stringify([current.model, m.model ?? null, m.model_override ?? null])
+    return `主對話目前是 ${current.model}，登記 ${m.model ?? '未設定'}，暫時改用 ${m.model_override ?? '未設定'}。`
+  }
   private recover(m: ModelSettings): void {
     const id = m.model_decision_id
     if (this.legacyJob) {
@@ -191,17 +201,17 @@ export class ModelReconciler {
       this.legacyJob = undefined
       this.settledId = id
       const ids = [...new Set([old.decisionId, id].filter(Boolean))].join('、')
-      this.enqueue(`⚠️ ${this.d.agent} 這幾條在換版前沒做成：/model ${old.target}${ids ? '（訊息 '+ids+'）' : ''}。要的話再送一次。`, 'upgrade:'+(ids || old.target))
-    } else if (id && id !== this.settledId && id !== this.job?.decisionId &&
-        (!this.job || decisionOrder(m, this.job.since, this.job.decisionId) !== 'newer')) {
+      this.enqueue(`⚠️ ${this.d.agent} 這幾條在換版前沒做成：/model ${old.target}${ids ? '（訊息 '+ids+'）' : ''}。${this.recoveryScreen(m)}要的話再送一次。`, 'upgrade:'+(ids || old.target))
+    } else if (id && id !== this.settledId && id !== this.job?.decisionId) {
       this.settledId = id
-      this.enqueue(`⚠️ ${this.d.agent} 訊息 ${id} 的換模待辦不完整，無法確認做成。請重新送一次 /model。`, 'incomplete:'+id)
+      if (this.job && !this.job.decisionId && this.job.since === decisionTime(m)) { this.job = null; this.confirmation = undefined }
+      this.enqueue(`⚠️ ${this.d.agent} 訊息 ${id} 的換模待辦不完整，無法確認做成。${this.recoveryScreen(m)}請重新送一次 /model。`, 'incomplete:'+id)
     }
   }
   get pending(): string | null { return this.job?.halted ? null : this.job?.target ?? null }
   ownsPicker(paneId?: string): boolean {
     const c = this.confirmation
-    return !!c && c.job === this.job && !c.job.halted && c.paneId === paneId &&
+    return !!c && c.job === this.job && !c.job.halted && !(c.job.attempts >= 2 && this.now() - c.job.typed >= VERIFY_MS) && c.paneId === paneId &&
       c.job.submittedPath === this.d.transcript()
   }
   // No picker on a frame can simply mean that Claude has not drawn it yet.
@@ -216,18 +226,25 @@ export class ModelReconciler {
     if (this.job !== c.job || (path && c.job.submittedPath !== path) ||
         (local && this.transcript.after(c.job.fence, local) && !ours) ||
         (p && (p.paneId !== c.paneId || p.binding !== c.binding || p.modelPress !== c.press ||
-          p.typing || p.turn || (p.activityAt ?? 0) >= Math.floor(c.job.typed / 1000) * 1000 ||
-          (p.menu && p.picker?.command !== '/model') ||
-          (p.idle && (c.sawPicker || (p.model && c.modelBefore && !sameModel(c.modelBefore, p.model))))))) {
+          p.observedInput || p.turn || (p.activityAt ?? 0) >= Math.floor(c.job.typed / 1000) * 1000 ||
+          (p.visibleMenu && p.picker?.command !== '/model') ||
+          (p.idle && c.sawPicker)))) {
       this.confirmation = undefined
     } else if (p?.picker?.command === '/model') c.sawPicker = true
   }
   private save(): void {
     const submissions = this.transcript.submissions
-    if (this.job || this.alias || this.discrepancy || this.manualWait || this.legacyJob || this.settledId || this.refused.length || submissions.length || this.notices.length) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, writerVersion: jobWriterVersion, settledId: this.settledId, legacyJob: this.legacyJob, refused: this.refused, job: this.job, alias: this.alias, discrepancy: this.discrepancy, manualWait: this.manualWait, notices: this.notices, submissions })
-    else rmSync(this.checkpoint, { force: true })
+    if (this.job || this.alias || this.discrepancy || this.manualWait || this.legacyJob || this.settledId ||
+        this.handledOrders.length || submissions.length || this.notices.length) {
+      writeJsonAtomic(this.checkpoint, {
+        tmux: this.d.tmux, writerVersion: jobWriterVersion, settledId: this.settledId, legacyJob: this.legacyJob,
+        handledOrders: this.handledOrders, job: this.job, alias: this.alias, discrepancy: this.discrepancy,
+        manualWait: this.manualWait, notices: this.notices, submissions,
+      })
+    } else rmSync(this.checkpoint, { force: true })
   }
   private begin(target: string, previous: string, source: Job['source'], since: number, init: Partial<Job>): Job {
+    if (this.job?.decisionId) this.settledId = this.job.decisionId
     if (this.job?.source === 'telegram' && !this.job.halted) {
       this.notices.push({ key: this.job.id + ':failure', text: `⚠️ ${this.d.agent} 原先換到 ${this.job.target} 未確認，已由較新的選擇取代。` })
     }
@@ -240,26 +257,31 @@ export class ModelReconciler {
   }
   async request(value: string | null, at = this.now(), id?: string): Promise<boolean> {
     if (value !== null && !validModel(value)) throw Error('請給一個模型代號')
-    const m = this.registration(), target = value ?? (m.model || 'default')
-    if (!validModel(target)) throw Error('.cc-agent.json 的登記 model 不是有效模型代號')
+    let m = this.registration()
     this.recover(m)
+    if (this.job && !this.job.claimed && this.claim(this.job)) m = this.registration()
+    const target = value ?? (m.model || 'default')
+    if (!validModel(target)) throw Error('.cc-agent.json 的登記 model 不是有效模型代號')
+    if (id && this.handledOrders.includes('order:'+id)) return false
     const order = decisionOrder(m, at, id)
     if (order !== 'newer') {
       if (order === 'same') return false
       const key = 'order:' + (id ?? at + ':' + target)
-      if (!this.refused.includes(key)) {
-        this.refused = [...this.refused.slice(-63), key]
-        if (order === 'unknown' && this.job) {
-          this.settledId = this.job.decisionId
+      if (!this.handledOrders.includes(key)) {
+        this.handledOrders = [...this.handledOrders.slice(-63), key]
+        const prior = order === 'unknown' ? this.job : null
+        if (prior) {
+          this.settledId = prior.decisionId
           this.job = null
           this.confirmation = undefined
           this.transcript.supersede()
         }
-        this.enqueue(`⚠️ ${this.d.agent} 無法確認 /model ${target} 比目前決定更新，已保留現場。請重新選擇模型。`, key)
+        this.enqueue(`⚠️ ${this.d.agent} 無法確認 /model ${target} 比${prior ? '原先的 /model '+prior.target : '目前決定'}更新，${prior ? '兩條均未確認。' : ''}已保留現場。請重新選擇模型。`, key)
       }
       await this.tick()
       return false
     }
+    if (id) this.handledOrders = [...this.handledOrders.slice(-63), 'order:'+id]
     const path = this.d.transcript()
     const j = this.begin(target, effectiveModel(m), 'telegram', at, { decisionId: id, returnToTier: value === null,
       fence: markTranscript(path), initialModel: this.transcript.read(path)?.current?.model })
@@ -331,10 +353,12 @@ export class ModelReconciler {
     } finally { this.active = false }
   }
   private async step(): Promise<void> {
+    const wasIdle = this.lastIdle
+    this.lastIdle = false
     this.screen = '主對話那一格讀不到'
     const p = await this.d.pane()
     if (p) this.screen = (p.picker ? `${p.picker.command} 確認框（${p.picker.target || '目標不明'}）` : p.menuTitle) || p.typing || p.turn || (p.idle ? '主對話輸入框' : '尚未辨明')
-    const stable = !!p?.idle && this.lastIdle
+    const stable = !!p?.idle && wasIdle
     this.lastIdle = !!p?.idle
     if (p?.menu === 'usage_limit_options') {
       if (this.job) this.wait(this.job, '上限選單收起')
@@ -342,12 +366,17 @@ export class ModelReconciler {
     }
     let settings = this.pollingSettings(), target = effectiveModel(settings)
     this.recover(settings)
-    if (this.job && !this.ownsDecision(this.job, settings)) {
+    if (this.job && (!this.job.claimed || !this.ownsDecision(this.job, settings))) {
       if (this.claim(this.job)) settings = this.registration()
       else {
         if (this.job.source === 'telegram') this.stop(this.job, '登記已有別的決定，請重新選擇。')
         this.job = null; this.confirmation = undefined; this.save()
       }
+    }
+    if (this.job?.returnToTier && (settings.model || 'default') !== this.job.target) {
+      this.stop(this.job, '等候期間登記模型已變更，請重新選擇。')
+      this.settledId = this.job.decisionId
+      this.job = null; this.confirmation = undefined; this.save()
     }
     const path = this.d.transcript()
     const records = this.transcript.read(path)
@@ -361,11 +390,12 @@ export class ModelReconciler {
     if (this.job?.proof && current && !selectionMatches(this.job.proof.model, current.model)) { delete this.job.proof; this.save() }
     const waitingManual = !!cmd && this.manualWait?.path === path && this.manualWait.pos === cmd.pos &&
       this.manualWait.at === cmd.at && this.manualWait.ino === markTranscript(path)?.ino
-    const startedHere = cmd && (cmd.at > this.started || (cmd.at === this.started && !!this.startupMark)) && this.transcript.after(this.startupMark, cmd.pos)
+    const startedHere = cmd && (cmd.at > this.started || (cmd.at === this.started && !!this.startupMark)) && this.transcript.after(this.startupMark, cmd.start + 1)
     if (path && cmd && !cmd.injected && (startedHere || waitingManual) && cmd.at > Math.max(decisionTime(settings), this.job?.since ?? 0)) {
-      if (!cmd.proof && !cmd.ran) {
-        if (!waitingManual) {
-          this.manualWait = { path, ino: markTranscript(path)!.ino, at: cmd.at, pos: cmd.pos }
+      if (!cmd.proof) {
+        const mark = markTranscript(path)
+        if (!waitingManual && mark) {
+          this.manualWait = { path, ino: mark.ino, at: cmd.at, pos: cmd.pos }
           this.save()
         }
         if (this.job) this.wait(this.job, '終端機 /model 的結果')
@@ -386,8 +416,12 @@ export class ModelReconciler {
       return
     }
     const j = this.job, isAlias = aliasSelection.test(target)
+    if (path && records?.failure && j?.typed && this.transcript.ownsCommand(path, records.failure.command.pos, j.typed)) {
+      this.stop(j, '這次 /model 的主紀錄回報錯誤，需要你處理。請核對後重新指定。')
+      return
+    }
     const submittedPath = j?.submittedPath ?? j?.fence?.path
-    const sameSession = !submittedPath || submittedPath === path || !!j?.restart
+    const sameSession = !submittedPath || submittedPath === path
     const sameSelection = !!cmd && cmd.value.toLowerCase() === target.toLowerCase()
     const learned = sameSelection ? cmd.proof?.model : null
     const expected = isAlias ? learned ?? j?.confirmedLabel ?? (this.alias?.selection === target ? this.alias.model : target) : target
@@ -398,8 +432,10 @@ export class ModelReconciler {
       const applied = cmd?.proof && (sameSelection || manual) && selectionMatches(cmd.proof.model, current.model) ? cmd.proof : null
       const freshCommand = j && applied && sameSession && (manual || (j.typed && cmd!.injected &&
         this.transcript.ownsCommand(path, cmd!.pos, j.typed) && this.transcript.after(j.fence, cmd!.pos)))
-      const freshRun = j?.typed && sameSession && current.kind === 'run' && current.at >= j.typed &&
-        this.transcript.after(j.fence, current.pos) && (!cmd?.injected || !this.transcript.ambiguous(path, cmd.pos, j.since))
+      const interveningLocal = j && records?.localPos && this.transcript.after(j.fence, records.localPos) &&
+        !(cmd?.injected && this.transcript.ownsCommand(path, cmd.pos, j.typed))
+      const freshRun = j?.typed && !interveningLocal && sameSession && current.kind === 'run' && current.at >= j.typed &&
+        this.transcript.sinceSubmission(j.fence, current.start) && (!cmd?.injected || !this.transcript.ambiguous(path, cmd.pos, j.since))
       const proof = freshCommand ? applied : freshRun ? current : null
       const verified = proof && (aliasSelection.test(target) && (freshCommand || j?.confirmedLabel)
         ? modelWindow(target) === proof.window : provenSelection(target, proof))
@@ -437,11 +473,7 @@ export class ModelReconciler {
       }
       return
     }
-    if (j.halted) return
-    if (path && records?.failure && j.typed && this.transcript.ownsCommand(path, records.failure.command.pos, j.typed)) {
-      this.stop(j, '這次 /model 的主紀錄回報錯誤，需要你處理。請核對後重新指定。')
-      return
-    }
+    if (j.halted || (j.attempts >= 2 && this.now() - j.typed >= VERIFY_MS)) return
     if (j.restart || j.source === 'tmux') { this.wait(j, '主對話紀錄確認'); return }
     if (!p || !path) { this.wait(j, !p ? '主對話 pane 上線（找不到主對話那一格）' : '主對話 transcript 上線'); return }
     if (j.typed && (!sameSession || (j.submittedPane && j.submittedPane !== p.paneId) || (j.submittedBinding && j.submittedBinding !== p.binding))) {
@@ -487,7 +519,7 @@ export class ModelReconciler {
       const sent = await this.d.type(target, submit, p)
       if (this.job !== j) return
       if (j.typed && p.paneId && (sent === true || typeof sent === 'object')) {
-        this.confirmation = { job: j, paneId: p.paneId, binding: p.binding, modelBefore: p.model, press: typeof sent === 'object' ? sent.press : undefined }
+        this.confirmation = { job: j, paneId: p.paneId, binding: p.binding, press: typeof sent === 'object' ? sent.press : undefined }
       } else if (sent === false && j.attempts !== attemptsBefore) {
         this.stop(j, '指令送鍵未確認。請在終端機核對。')
       } else if (typeof sent === 'string') {
@@ -503,8 +535,8 @@ export class ModelReconciler {
     const picker = previous.picker!, label = picker.target
     const pane = await this.d.pane(), fresh = pane?.picker
     this.observeConfirmation(pane, path)
-    if (!this.confirmation || !this.transcript.read(path)) return
-    if (!pane || !fresh || fresh.command !== '/model' || fresh.target !== label ||
+    if (!this.ownsPicker(pane?.paneId) || !this.transcript.read(path)) return
+    if (!pane || pane.typing || pane.turn || !fresh || fresh.command !== '/model' || fresh.target !== label ||
         fresh.yesSelected !== picker.yesSelected || pane.paneId !== previous.paneId ||
         this.d.transcript() !== path || this.job !== j || !this.ownsDecision(j, this.registration())) {
       return

@@ -42,7 +42,7 @@ function rig(tmux = 'test-pane') {
     type: async (target, current) => {
       expect(current()).toBe(true)
       const m = JSON.parse(readFileSync(manifest, 'utf8'))
-      expect(m.model_override ?? m.model ?? 'default').toBe(target.replace(/\[1m\]$/, ''))
+      expect(Number.isFinite(Date.parse(m.model_decided_at))).toBe(true)
       typed = target; r.keys.push('/model ' + target)
       if (r.opens) r.screen = confirm(r.opens)
       return true
@@ -75,7 +75,7 @@ function rig(tmux = 'test-pane') {
 test('limit → draft prompt → /model → 2.1.332 confirmation → verified status and one result', async () => {
   const r = rig(); r.screen = limit
   await r.request()
-  expect(r.registration()).toEqual({ tmux_session: 'test-pane', model: fable, model_override: opus, other: { keep: 9 }, model_decided_at: new Date(r.now).toISOString() })
+  expect(r.registration()).toEqual({ tmux_session: 'test-pane', model: fable, other: { keep: 9 }, model_decided_at: new Date(r.now).toISOString() })
   expect(statSync(r.manifest).mode & 0o777).toBe(0o640)
   await r.ticks(180)
   expect(r.keys).toEqual(['Stop and wait for limit to reset'])
@@ -89,10 +89,10 @@ test('limit → draft prompt → /model → 2.1.332 confirmation → verified st
   expect(r.readFact()).toEqual({ model: opus, source: 'tg-model', at: expect.any(String) })
 })
 
-test('save the override immediately, await the named turn beyond ten minutes, then deliver one result', async () => {
+test('save the intent immediately, preserve the confirmed override while waiting for the turn, then deliver one result', async () => {
   const r = rig(); r.busy = true
   await r.request()
-  expect(r.registration()).toMatchObject({ model: fable, model_override: opus })
+  expect(r.registration()).not.toHaveProperty('model_override')
   expect(r.replies[0]).toContain('正在等回合 turn-17 結束，等完就換')
   r.now += 35 * 60_000
   await r.ticks(4)
@@ -100,6 +100,7 @@ test('save the override immediately, await the named turn beyond ten minutes, th
   r.busy = false
   await r.ticks(6)
   expect(r.keys).toEqual(['/model ' + opus, 'Enter'])
+  expect(r.registration().model_override).toBe(opus)
   expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(1)
 })
 
@@ -109,8 +110,8 @@ test('two unconfirmed submissions stop; a later proof from the same PID cannot c
   expect(r.keys).toEqual(['/model '+opus, '/model '+opus])
   expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('兩次送出')
   r.useModel(opus); r.reopen(); await r.ticks(3)
-  expect(r.replies).toHaveLength(2)
-  expect(r.replies[1]).toContain('✅'); expect(r.replies[1]).not.toContain('重開')
+  expect(r.replies).toHaveLength(1)
+  expect(r.registration().model_override).toBe(opus)
   expect(r.readFact().source).toBe('tg-model')
 })
 
@@ -129,7 +130,7 @@ test('a manual command without Set output waits for a real turn in its main tran
   expect(r.readFact()).toEqual({ model: opus, source: 'tmux-model', at: confirmed })
   await r.ticks(4)
   expect(r.registration()).toMatchObject({ model: fable, model_override: opus }); expect(r.keys).toEqual([])
-  expect(r.replies).toHaveLength(2); expect(r.replies[0]).toContain('正在等'); expect(r.replies[1]).toContain('tmux 手動切換')
+  expect(r.replies).toHaveLength(0)
 })
 
 test('an uncommanded change is reported once across restarts; chat text or draft cannot prove a model', async () => {
@@ -280,7 +281,7 @@ test('restarting between fact publication and owner notification keeps the same 
 })
 
 test('the API model preserves a pinned snapshot and strips the CLI context-window suffix', async () => {
-  const r = rig(); r.opens = opus + '-20261101'
+  const r = rig(); r.opens = opus + '-20261101[1m]'
   await r.request(opus + '-20261101[1m]'); await r.ticks(5)
   expect(r.registration()).toMatchObject({ model: fable, model_override: opus + '-20261101' })
   expect(r.readFact().model).toBe(opus + '-20261101')
@@ -321,10 +322,11 @@ test('an upgrade waits for transcript evidence before republishing an old footer
   mkdirSync(r.io.wallDir)
   writeFileSync(r.fact, JSON.stringify({ model: opus, at, source: 'tmux-statusline', selection: opus }))
   r.screen = prompt('Opus 5.5'); r.reopen(); await r.ticks(3)
-  expect(r.replies).toHaveLength(0)
-  const confirmed = new Date(r.now).toISOString(); r.useModel(opus); await r.ticks()
-  expect(r.readFact()).toEqual({ model: opus, source: 'tg-model', at: confirmed })
-  expect(r.replies).toHaveLength(1)
+  expect(r.replies.filter(m=>m.includes('換版前沒做成'))).toHaveLength(1)
+  r.useModel(opus); await r.ticks(); r.reopen(); await r.ticks(4)
+  expect(existsSync(r.fact)).toBe(false)
+  expect(r.keys).toHaveLength(0)
+  expect(r.replies.filter(m=>m.startsWith('✅'))).toHaveLength(0)
 })
 
 function localSelection(r: ReturnType<typeof rig>, target = opus, label = 'Opus 5.5') {
@@ -360,7 +362,7 @@ test('a manual command and its output confirm with no pane or later turn, includ
   at = new Date(r.now).toISOString()
   await r.ticks(3); r.reopen(); await r.ticks()
   expect(r.readFact()).toEqual({ model: opus, source: 'tmux-model', at })
-  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(2)
+  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(0)
   expect(r.keys).toEqual([])
 })
 
@@ -374,11 +376,17 @@ test('newer contrary evidence in the main transcript wins over the picker, stdou
   expect(await r.observed()).toBe(fable)
   expect(r.replies).toEqual([])
   expect(existsSync(r.fact)).toBe(false)
+  const pane = r.io.pane
   r.io.pane = async () => null
   r.record({ type: 'assistant', message: { model: opus + '-20261101' } })
-  const at = new Date(r.now).toISOString()
   await r.ticks(3)
-  expect(r.readFact()).toEqual({ model: opus + '-20261101', source: 'tg-model', at })
+  expect(existsSync(r.fact)).toBe(false)
+  r.useModel(opus)
+  await r.ticks()
+  expect(existsSync(r.fact)).toBe(false)
+  r.io.pane = pane; r.opens = 'Opus 5.5'; await r.ticks(20)
+  expect(r.readFact()).toMatchObject({ model: opus, source: 'tg-model' })
+  expect(r.keys).toEqual(['/model '+opus,'/model '+opus,'Enter'])
   expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(1)
 })
 
@@ -392,7 +400,8 @@ test('a command already in the transcript when Telegram registers cannot confirm
   expect(existsSync(r.fact)).toBe(false)
   expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(0)
   r.useModel(opus); await r.ticks(2)
-  expect(r.readFact().source).toBe('tg-model')
+  expect(existsSync(r.fact)).toBe(false)
+  expect(r.registration()).not.toHaveProperty('model_override')
 })
 
 test('another session cannot complete an outstanding submission on the previous main', async () => {
@@ -421,13 +430,13 @@ test('a footer-based fact dated after all real evidence cannot release a newer w
   expect(r.replies).toHaveLength(0)
 })
 
-test('selecting the registered tier removes the override before the busy turn ends', async () => {
+test('selecting the registered tier removes the old override only after the switch is proven', async () => {
   const r = rig()
   await r.request(); await r.ticks(5)
   const before = r.readFact()
   r.busy = true; r.opens = 'Fable 5.2'
   await r.request(fable)
-  expect(r.registration()).toEqual({tmux_session:'test-pane', model:fable, other:{keep:9}, model_decided_at:expect.any(String)})
+  expect(r.registration().model_override).toBe(opus)
   expect(r.readFact()).toEqual(before)
   r.busy = false; await r.ticks(6)
   expect(r.readFact()).toEqual({model:fable, source:'tg-model', at:expect.any(String)})
@@ -447,7 +456,7 @@ test('a manual return clears only the override, after the main transcript confir
   await r.ticks(4)
   expect(r.registration()).toEqual({tmux_session:'test-pane', model:fable, other:{keep:9}, model_decided_at:expect.any(String)})
   expect(r.readFact().source).toBe('tmux-model')
-  expect(r.replies.at(-1)).toContain('tmux 手動切換。已回到登記 '+fable)
+  expect(r.replies).toHaveLength(1)
   expect(r.keys).toEqual(['/model '+opus, 'Enter'])
 })
 
@@ -479,9 +488,10 @@ test('a manifest without an assigned tier can use an override and return to the 
 test('an explicit reset removes a redundant override without refreshing the wall fact', async () => {
   const r = rig()
   writeFileSync(r.manifest, JSON.stringify({...r.registration(), model_override:fable}))
-  await r.request(fable); await r.ticks(2)
+  r.opens = 'Fable 5.2'
+  await r.request(fable); await r.ticks(5)
   expect(r.registration()).not.toHaveProperty('model_override')
-  expect(r.keys).toEqual([]); expect(existsSync(r.fact)).toBe(false)
+  expect(r.keys).toEqual(['/model '+fable,'Enter']); expect(existsSync(r.fact)).toBe(false)
 })
 
 test('an invalid human-entered tier is reported before clearing a working override', async () => {
@@ -501,7 +511,7 @@ test('a later genuine manual choice of the old override is still accepted', asyn
   await r.ticks(3)
   expect(r.registration()).toMatchObject({model:fable, model_override:opus})
   expect(r.readFact().source).toBe('tmux-model')
-  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(3)
+  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(2)
 })
 
 test('an old checkpoint cannot recreate an override after the owner restored the tier', async () => {
@@ -512,7 +522,7 @@ test('an old checkpoint cannot recreate an override after the owner restored the
   await r.ticks(5)
   expect(r.registration()).toEqual({tmux_session:'test-pane', model:fable, other:{keep:9}})
   expect(r.keys).toEqual([])
-  expect(r.replies).toEqual([])
+  expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('換版前沒做成')
 })
 
 test('a cold-start difference and a saved legacy correction only notify the owner', async () => {
@@ -532,7 +542,7 @@ test('a decision tombstone survives a reset, a daemon restart, and a command tra
   const r = rig(); r.opens = ''
   await r.request(); await r.ticks(2)
   const oldAt = r.now
-  await r.request(null); r.useModel(fable, r.now+1); await r.ticks(2)
+  r.opens = 'Fable 5.2'; await r.request(null); await r.ticks(5)
   const reset = r.registration()
   r.reopen(); r.now += 31_000
   localSelection(r); await r.ticks(5)
@@ -541,7 +551,7 @@ test('a decision tombstone survives a reset, a daemon restart, and a command tra
   expect(reset).not.toHaveProperty('model_override')
   expect(r.replies.filter(m => m.includes('tmux 手動切換'))).toHaveLength(0)
   expect(r.replies.filter(m => m.includes('延遲的舊送鍵或後來的手動選擇'))).toHaveLength(1)
-  expect(r.keys).toEqual(['/model '+opus])
+  expect(r.keys).toEqual(['/model '+opus,'/model '+fable,'Enter'])
 })
 
 test('a confirmed alias for the registered version clears the override through either control', async () => {
@@ -618,7 +628,8 @@ test('only our submitted command owns its model question, row, cursor and exact 
     await r.request(target); await r.ticks()
     r.screen = screen; await r.ticks(180)
     expect(r.keys).toEqual(key ? ['/model '+target, key] : ['/model '+target])
-    expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain(key ? '已按 Esc' : '正在等')
+    expect(r.replies.filter(m => m.includes('未確認'))).toHaveLength(1)
+    expect(r.replies.at(-1)).toContain(key ? '已按 Esc' : '需要你處理')
     expect(existsSync(r.fact)).toBe(false)
   }
 })
@@ -679,23 +690,18 @@ test('two choices in one Telegram second use the original Onsen IDs, including r
   expect(await r.request(null, at, '9007199254740993')).toBe(false)
   expect(r.registration()).not.toHaveProperty('model_override')
   expect(r.registration().model_decision_id).toBe('9007199254740993')
-  expect(r.replies).toHaveLength(2)
+  expect(r.replies).toHaveLength(3); expect(r.replies.filter(m=>m.includes('已由較新的選擇取代'))).toHaveLength(1)
   expect(r.keys).toEqual([])
 })
 
-test('a lone manual selection waits once through 360 seconds and a daemon restart', async () => {
+test('a lone manual selection stays silent through 360 seconds and resumes its observed command after restart', async () => {
   const r = rig()
   r.record({type:'user',message:{content:'<command-name>/model</command-name><command-args>'+opus+'</command-args>'}})
   await r.ticks(); r.reopen(); await r.ticks(360)
-  expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('正在等終端機')
+  expect(r.replies).toHaveLength(0); expect(r.registration()).not.toHaveProperty('model_override')
   r.useModel(opus); await r.ticks(2)
-  expect(r.replies).toHaveLength(2); expect(r.replies[1]).toContain('主對話目前是 '+opus)
-  expect(r.registration()).not.toHaveProperty('model_override')
-  expect(existsSync(r.fact)).toBe(false)
-  localSelection(r)
-  await r.ticks()
   expect(r.registration().model_override).toBe(opus)
-  expect(r.replies.at(-1)).toContain('tmux 手動切換')
+  expect(r.readFact().source).toBe('tmux-model'); expect(r.replies).toHaveLength(0)
 })
 
 test('the second submission deadline persists a failure during pane loss and replays its notice just once', async () => {
@@ -722,8 +728,9 @@ test('TG and terminal selections retain only the base model on restart', async (
   for (const source of ['telegram','tmux']) {
     const r = rig()
     writeFileSync(r.manifest, JSON.stringify({...r.registration(), model:opus, model_override:fable}))
+    r.opens = 'Opus 5.5 (1m context)'
     if (source === 'telegram') await r.request(opus+'[1m]')
-    else localSelection(r, opus+'[1m]')
+    else localSelection(r, opus+'[1m]',r.opens)
     await r.ticks(5); r.reopen(); await r.ticks(5)
     expect(r.registration()).not.toHaveProperty('model_override')
     expect(r.readFact().model).toBe(opus)
@@ -750,33 +757,37 @@ test('stderr, terminal input, a failed send, a different binding or a restart re
       } else if (cause === 'user') attended = true
       else if (cause === 'rebound') binding = 'main-2'
       else if (cause === 'restart') r.reopen()
-      else if (cause === 'prompt') r.screen = prompt('Fable 5.2')
+      else if (cause === 'prompt') {
+        // Observe the actual question first, then a complete different prompt on the final pre-key look.
+        const read = r.io.pane; let reads = 0
+        r.io.pane = async () => { if (++reads === 2) r.screen = prompt('Fable 5.2'); return read() }
+      }
       else if (cause === 'other keys') mark = undefined
       r.screen = cause === 'prompt' ? r.screen : confirm(label)
       await r.ticks()
       r.screen = confirm(label); binding = 'main-1'; attended = false
       await r.ticks(125)
       expect(r.keys).toEqual(['/model '+opus])
-      expect(r.replies).toHaveLength(1)
-      expect(r.replies[0]).toContain(cause === 'failed' || cause === 'rebound' ? '未確認' : '正在等')
+      expect(r.replies.filter(m=>m.includes('未確認'))).toHaveLength(1)
+      expect(r.replies.filter(m=>m.includes('正在等')).length).toBeLessThanOrEqual(1)
     }
   }
 })
 
-test('terminal input after a confirmed return bounds an unrecorded old send, including after reboot', async () => {
+test('an unrelated draft after a confirmed return cannot claim an unrecorded old send, including after reboot', async () => {
   const r = rig(); r.opens = ''
   await r.request(); await r.ticks(2)
-  await r.request(null); r.useModel(fable,r.now+1); await r.ticks(3)
+  r.opens = 'Fable 5.2'; await r.request(null); await r.ticks(5)
   r.now += 3600_000; r.reopen(); await r.ticks()
   const activityAt = r.now
-  r.io.pane = async () => modelPane(r.screen,{idle:true,attended:true,activityAt,humanAt:activityAt},'%91')
+  r.io.pane = async () => modelPane(r.screen,{idle:true,attended:true,activityAt},'%91')
   localSelection(r)
   expect(await r.observed()).toBe(opus)
   await r.ticks(3)
-  expect(r.registration().model_override).toBe(opus)
-  expect(r.readFact().source).toBe('tmux-model')
-  expect(r.replies.at(-1)).toContain('✅')
-  expect(r.keys).toEqual(['/model '+opus])
+  expect(r.registration()).not.toHaveProperty('model_override')
+  expect(existsSync(r.fact)).toBe(false)
+  expect(r.replies.at(-1)).toContain('延遲的舊送鍵或後來的手動選擇')
+  expect(r.keys).toEqual(['/model '+opus,'/model '+fable,'Enter'])
 })
 
 test('later terminal activity cannot relabel a paired successful connector command as manual', async () => {
@@ -784,9 +795,127 @@ test('later terminal activity cannot relabel a paired successful connector comma
   await r.request(); await r.ticks(4)
   const original = r.registration(), proof = r.readFact()
   const onPane = Date.parse(proof.at)
-  r.io.pane = async () => modelPane(r.screen,{idle:true,attended:true,activityAt:onPane,humanAt:onPane},'%91')
+  r.io.pane = async () => modelPane(r.screen,{idle:true,attended:true,activityAt:onPane},'%91')
   await r.ticks(5)
   expect(r.registration()).toEqual(original)
   expect(r.readFact()).toEqual(proof)
   expect(r.replies).toHaveLength(1)
+})
+
+test('first deployment retires a previous writer job once and keeps the live model; this writer resumes', async () => {
+  for (const legacy of [undefined,'1.58.0']) {
+    const r = rig(), at = new Date(r.now-30000).toISOString()
+    writeFileSync(r.manifest,JSON.stringify({...r.registration(),model_override:opus,model_decided_at:at,model_decision_id:'41'}))
+    writeFileSync(join(r.root,'model-reconcile.json'),JSON.stringify({tmux:'test-pane',job:{
+      writerVersion:legacy,id:'old-request',decisionId:'41',source:'telegram',target:opus,previous:fable,since:Date.parse(at),attempts:0,typed:0}}))
+    r.reopen(); await r.ticks(3); r.reopen(); await r.ticks(180)
+    expect(r.keys).toEqual([]); expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('換版前沒做成')
+    expect(r.replies[0]).toContain('/model '+opus); expect(r.replies[0]).toContain('41')
+    expect(await r.observed()).toBe(fable); expect(existsSync(r.fact)).toBe(false)
+  }
+  const r = rig(); r.busy = true; await r.request(opus,r.now,'42')
+  r.reopen(); r.busy = false; await r.ticks(6)
+  expect(r.keys).toEqual(['/model '+opus,'Enter']); expect(r.registration().model_override).toBe(opus)
+  expect(r.replies.map(x=>x.startsWith('✅'))).toEqual([false,true])
+})
+
+test('one old prompt frame after submission preserves the owned question; a positive different menu does not', async () => {
+  for (const different of [true,false]) {
+    const r = rig(); r.busy = true; r.opens = ''
+    await r.request(); r.busy = false; await r.ticks(2)
+    expect(r.keys).toEqual(['/model '+opus])
+    if (different) r.screen = confirm('high').replace(/This conversation.*\n.*re-read\./,'Change effort level?')
+    await r.ticks()
+    r.opens = 'Opus 5.5'; r.screen = confirm(r.opens)
+    await r.ticks(180); r.reopen(); await r.ticks(3)
+    expect(r.keys).toEqual(different ? ['/model '+opus] : ['/model '+opus,'Enter'])
+    expect(r.replies).toHaveLength(2)
+    expect(r.replies[0]).toContain('正在等回合')
+    expect(r.replies[1]).toContain(different ? '需要你處理' : '✅')
+    if (different) { expect(r.replies[1]).toContain('畫面'); expect(r.registration()).not.toHaveProperty('model_override') }
+  }
+})
+
+test('a base-model turn before submission or after it cannot verify a requested 1m window', async () => {
+  const r = rig(); r.busy = true; r.opens = ''
+  await r.request(fable+'[1m]'); r.useModel(fable); await r.ticks(10)
+  expect(r.keys).toEqual([]); expect(r.replies.filter(x=>x.startsWith('✅'))).toHaveLength(0)
+  r.busy = false; await r.ticks(2); r.useModel(fable); await r.ticks(2)
+  expect(r.keys).toEqual(['/model '+fable+'[1m]']); expect(r.replies.filter(x=>x.startsWith('✅'))).toHaveLength(0)
+  r.useModel(fable+'[1m]'); await r.ticks()
+  expect(r.replies.filter(x=>x.includes('✅') && x.includes('[1m]'))).toHaveLength(1)
+  expect(r.registration()).not.toHaveProperty('model_override')
+})
+
+test('manual stderr in the same poll or a later poll, including after restart, sends no Telegram message', async () => {
+  for (const split of [false,true]) {
+    const r = rig(); await r.ticks()
+    r.record({type:'user',message:{content:'<command-name>/model</command-name><command-args>'+opus+'</command-args>'}})
+    if (split) { await r.ticks(3); r.reopen() }
+    r.record({type:'user',message:{content:'<local-command-stderr>unknown model</local-command-stderr>'}})
+    await r.ticks(360); r.reopen(); await r.ticks(3)
+    expect(r.keys).toEqual([]); expect(r.replies).toEqual([])
+    expect(r.registration()).not.toHaveProperty('model_override'); expect(existsSync(r.fact)).toBe(false)
+  }
+})
+
+test('a crash on either file rename recovers the numbered intent without assuming success', async () => {
+  for (const cut of ['model-reconcile.json','.cc-agent.json']) {
+    const r = rig(), id = '3401'
+    // Exit the separate process immediately after the real atomic rename, before the caller returns.
+    const script = `
+      import { mock } from 'bun:test'
+      const file = ${JSON.stringify(new URL('./atomic-json.ts',import.meta.url).href)}
+      const { writeJsonAtomic: write } = await import(file)
+      mock.module(file, () => ({ writeJsonAtomic(path, ...args) {
+        const result = write(path, ...args)
+        if (path.endsWith('/'+${JSON.stringify(cut)})) process.exit(73)
+        return result
+      } }))
+      const { ModelReconciler } = await import(${JSON.stringify(new URL('./model-reconciler.ts',import.meta.url).href)})
+      const r = new ModelReconciler({workspace:${JSON.stringify(r.root)},stateDir:${JSON.stringify(r.root)},wallDir:${JSON.stringify(r.io.wallDir)},
+        tmux:'test-pane',agent:'test',transcript:()=>${JSON.stringify(r.transcript)},now:()=>${r.now}})
+      await r.request(${JSON.stringify(opus)},${r.now},'3401')`
+    const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',script])
+    expect({code:child.exitCode, error:child.stderr.toString()}).toEqual({code:73, error:''})
+    expect(JSON.parse(readFileSync(join(r.root,'model-reconcile.json'),'utf8')).job).toMatchObject({decisionId:id,target:opus,writerVersion:expect.any(String)})
+    expect(r.registration().model_decision_id).toBe(cut === '.cc-agent.json' ? id : undefined)
+    expect(r.registration()).not.toHaveProperty('model_override')
+    r.reopen(); await r.ticks(6); r.reopen(); await r.ticks(6)
+    expect(r.keys).toEqual(['/model '+opus,'Enter']); expect(r.registration().model_override).toBe(opus)
+    expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('✅')
+  }
+})
+
+test('a manifest decision without its job or completion receipt is reported exactly once', async () => {
+  for (const partial of [false,true]) {
+    const r = rig(); r.busy=true; await r.request(opus,r.now,'3402')
+    const path = join(r.root,'model-reconcile.json'), state = JSON.parse(readFileSync(path,'utf8'))
+    if (partial) { delete state.job.decisionId; writeFileSync(path, JSON.stringify(state)) }
+    else unlinkSync(path)
+    r.replies.length=0; r.busy=false; r.reopen(); await r.ticks(120); r.reopen(); await r.ticks(120)
+    expect(r.keys).toEqual([]); expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('3402')
+    expect(r.replies[0]).toContain('請重新送'); expect(r.registration()).not.toHaveProperty('model_override')
+  }
+})
+
+test('a failed TG command cannot adopt a later same-model run, including in the same transcript read', async () => {
+  const r = rig(); r.opens=''; await r.request(); await r.ticks()
+  r.record({type:'user',message:{content:'<command-name>/model</command-name><command-args>'+opus+'</command-args>'}})
+  r.record({type:'user',message:{content:'<local-command-stderr>unknown model</local-command-stderr>'}})
+  r.useModel(opus); await r.ticks(20); r.reopen(); await r.ticks(3)
+  expect(r.keys).toEqual(['/model '+opus]); expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('未確認')
+  expect(r.registration()).not.toHaveProperty('model_override'); expect(existsSync(r.fact)).toBe(false)
+})
+
+test('a transcript line already partly written at submission cannot verify the switch', async () => {
+  const r=rig(); r.opens=''; r.busy=true; await r.request()
+  const row=JSON.stringify({type:'assistant',timestamp:new Date(r.now+2000).toISOString(),message:{model:opus}})
+  appendFileSync(r.transcript,row.slice(0,-1))
+  r.busy=false; await r.ticks(2)
+  appendFileSync(r.transcript,row.slice(-1)+'\n')
+  await r.ticks(2)
+  expect(r.keys).toEqual(['/model '+opus]); expect(r.registration()).not.toHaveProperty('model_override')
+  expect(r.replies.filter(x=>x.startsWith('✅'))).toHaveLength(0)
+  r.useModel(opus); await r.ticks(); expect(r.registration().model_override).toBe(opus)
 })
