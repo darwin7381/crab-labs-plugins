@@ -122,10 +122,10 @@ export type ScheduledResultLine = { claim?: { item_id: string; claim_id: string 
 type ResultRejection = { putId: string; said: string; code: string }
 export type ItemResultLine = ScheduledResultLine | (Omit<ScheduledResultLine, 'run_id' | 'claim' | 'call_id'> & { call_id: string; claim: { item_id: string; claim_id: string } })
 type ResultLine = ItemResultLine | CallStateLine
-type LateMainReceipt = { item_id: string; session: string; resultFor: { run_id: string; call_id?: string } }
+type UnreceiptedSchedule = Pick<ItemReport, 'item_id' | 'resultFor'> & { mainSession?: string }
 type PendingResult = {
   receipt?: ResultLine; completion?: ItemReport; putStatus?: 200 | 404; released?: true
-  lateMain?: LateMainReceipt
+  noReceipt?: UnreceiptedSchedule
   refused?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
   // Previous ledgers recorded these flags without the status of the direct PUT.
   accepted?: boolean; abandoned?: true
@@ -139,8 +139,7 @@ function resultForReport(receipt: ResultLine, line: { item_id?: string; resultFo
   return !!line.item_id && 'claim' in receipt && receipt.claim?.item_id === line.item_id
 }
 function completionWithReceipt(line: ItemReport, receipt: ResultLine): ItemReport {
-  const { noteIfNoReceipt, ...report } = line
-  return { ...report, resultFor: line.resultFor ?? resultIds(receipt) }
+  return line.resultFor ? line : { ...line, resultFor: resultIds(receipt) }
 }
 const resultTarget = (c: ResultLine) => 'run_id' in c ? 'scheduler run ' + c.run_id : 'Call ' + c.call_id
 
@@ -501,12 +500,12 @@ export class OnsenClient {
     writeFileSync(tmp, JSON.stringify(this.scheduled), { mode: 0o600 })
     renameSync(tmp, file)
   }
-  private holdScheduled(claim: string, patch: { receipt?: ResultLine; completion?: ItemReport; lateMain?: LateMainReceipt }): boolean {
+  private holdScheduled(claim: string, patch: { receipt?: ResultLine; completion?: ItemReport; noReceipt?: UnreceiptedSchedule }): boolean {
     if (!this.cfg.record) return false
     const entry = this.scheduled[claim] ??= {}
     if (patch.receipt && !entry.receipt) entry.receipt = patch.receipt
     if (patch.completion) entry.completion = patch.completion
-    if (patch.lateMain) entry.lateMain = patch.lateMain
+    if (patch.noReceipt) entry.noReceipt = patch.noReceipt
     this.saveScheduled()
     this.kick()
     return true
@@ -524,10 +523,9 @@ export class OnsenClient {
 
   private matchReceipt(receipt: ResultLine): void {
     for (const [key, entry] of Object.entries(this.scheduled)) {
-      if (entry.completion?.noteIfNoReceipt && resultForReport(receipt, entry.completion))
-        entry.completion = completionWithReceipt(entry.completion, receipt)
-      if (!entry.lateMain || !resultForReport(receipt, entry.lateMain)) continue
-      delete entry.lateMain
+      if (!entry.noReceipt || !resultForReport(receipt, entry.noReceipt)) continue
+      if (entry.completion) entry.completion = completionWithReceipt(entry.completion, receipt)
+      delete entry.noReceipt
       if (!entry.receipt && !entry.completion) delete this.scheduled[key]
     }
   }
@@ -539,10 +537,10 @@ export class OnsenClient {
     return recorded
   }
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean {
-    for (const { lateMain } of Object.values(this.scheduled)) {
-      if (!lateMain || lateMain.resultFor.run_id !== run || lateMain.session !== session) continue
+    for (const { noReceipt } of Object.values(this.scheduled)) {
+      if (noReceipt?.mainSession !== session || noReceipt.resultFor?.run_id !== run) continue
       const idem = `call:run:${run}:result`
-      return this.recordTakeReceipt('fifo:' + idem, { event: lateMain.item_id, run_id: run, call_id: lateMain.resultFor.call_id ?? null, idem, body: { result } })
+      return this.recordTakeReceipt('fifo:' + idem, { event: noReceipt.item_id, run_id: run, call_id: noReceipt.resultFor.call_id ?? null, idem, body: { result } })
     }
     return false
   }
@@ -550,11 +548,11 @@ export class OnsenClient {
     let released = false
     for (const [key, entry] of Object.entries(this.scheduled)) {
       const line = entry.completion
-      if (!line || (!entry.receipt && !line.resultFor)) continue
+      if (!line || (!entry.receipt && !line.resultFor && !entry.noReceipt)) continue
       if ((entry.receipt && entry.putStatus !== 200 && !entry.archived) || this.pendingResultFor(line)) continue
       const { waitForResult, ...report } = line
       if (!this.appendItemReport(report)) continue
-      if (entry.lateMain) delete entry.completion
+      if (entry.noReceipt) delete entry.completion
       else delete this.scheduled[key]
       this.scheduledRetry.delete(key)
       released = true
@@ -714,16 +712,15 @@ export class OnsenClient {
     }
     if (!this.append({ k: 'item', r: write })) throw new Error('could not record the Onsen Item')
   }
-  recordItemReport(line: ItemReport, mainSession?: string): boolean {
+  recordItemReport(line: ItemReport, schedule?: { mainSession?: string }): boolean {
     if (line.body.outcome === 'completed') {
       const key = scheduleKey(line.item_id, line.body.claim_id)
-      const receipt = this.receiptsFor(line, !line.noteIfNoReceipt).next().value
+      const receipt = this.receiptsFor(line, !schedule).next().value
       if (receipt) return this.holdScheduled(key, { completion: completionWithReceipt(line, receipt) })
-      const run = line.resultFor?.run_id
-      if (line.noteIfNoReceipt && run && mainSession) {
-        // The binding and completion survive a restart together. Only a real receipt queues a Call PUT.
-        const lateMain = { item_id: line.item_id, session: mainSession, resultFor: { ...line.resultFor, run_id: run } }
-        return this.holdScheduled(key, { completion: line, lateMain })
+      if (schedule) {
+        // Keep the note conditional until the report goes on the wire, even across FIFO retries and restarts.
+        const noReceipt = { item_id: line.item_id, resultFor: line.resultFor, mainSession: schedule.mainSession }
+        return this.holdScheduled(key, { completion: line, noReceipt })
       }
       if (line.waitForResult || this.scheduled[key]) return this.holdScheduled(key, { completion: line })
     }
@@ -1385,13 +1382,14 @@ export class OnsenClient {
         const body = { ...line.body }
         if (body.session_id && claudeSessionId(body.session_id))
           body.session_id = this.cfg.roamer ? roamerSessionId(this.cfg.agent, body.session_id) : 'main'
-        if (line.noteIfNoReceipt) {
+        const key = scheduleKey(line.item_id, body.claim_id)
+        if (body.outcome === 'completed' && this.scheduled[key]?.noReceipt) {
           const run = line.resultFor?.run_id
           body.note = [body.note, run ? `沒有回執（run ${run}）` : '沒有回執'].filter(Boolean).join('；')
         }
         const path = '/v1/items/' + encodeURIComponent(line.item_id) + '/report'
-        const key = ['ir', line.item_id, body.claim_id, body.outcome].map(encodeURIComponent).join(':')
-        const r = await this.put(path, body, cred, undefined, { 'Idempotency-Key': key }).catch(e => ({ status: 0, json: { error: errText(e) } }))
+        const idem = ['ir', line.item_id, body.claim_id, body.outcome].map(encodeURIComponent).join(':')
+        const r = await this.put(path, body, cred, undefined, { 'Idempotency-Key': idem }).catch(e => ({ status: 0, json: { error: errText(e) } }))
         const ok = r.status === 200
         if (!ok) {
           const why = `PUT ${path}: HTTP ${r.status} ${callSaid(r.json)}`
@@ -1407,8 +1405,12 @@ export class OnsenClient {
             return this.failStatus(r, path)
           }
         }
+        const missing = this.scheduled[key]?.noReceipt
+        if (body.outcome === 'completed' && missing && (!missing.mainSession || !ok || r.json?.data?.state !== 'completed')) {
+          delete this.scheduled[key]
+          this.saveScheduled()
+        }
         if (ok && r.json?.data?.state !== 'claimed' && body.outcome !== 'completed') {
-          const key = scheduleKey(line.item_id, body.claim_id)
           const entry = this.scheduled[key]
           if (entry) {
             // A released claim has no completion to send. Its pending result still belongs to the Call.

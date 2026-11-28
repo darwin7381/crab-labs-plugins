@@ -24,7 +24,7 @@ const localSession = (row: Claim) => row.registry_session ?? row.session_id
 type Done = { item_id: string; claim_id: string; at: number; version?: number }
 type Spool = {
   cfg: { agent: string }
-  recordItemReport(line: ItemReport, mainSession?: string): boolean
+  recordItemReport(line: ItemReport, schedule?: { mainSession?: string }): boolean
   recordCall(line: ItemResultLine): boolean
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean
   hasItemReports(): boolean
@@ -287,13 +287,11 @@ export class Claims implements ClaimStore {
       ...(row.session_id ? { session_id: row.session_id } : {}),
       ...(outcome === 'completed' && (row.replies || row.registry_session) ? { response_message_ids: row.replies ?? [] } : {}), ...fields }
     const line: ItemReport = { item_id: id, body }
-    if (outcome === 'completed') {
-      if (row.call_id || row.run_id) line.resultFor = { call_id: row.call_id, run_id: row.run_id }
-      if (expectReceipt && row.in_session_at && row.scheduled) line.noteIfNoReceipt = true
-    }
+    if (outcome === 'completed' && (row.call_id || row.run_id)) line.resultFor = { call_id: row.call_id, run_id: row.run_id }
     if (outcome === 'in_session' && row.turn) line.binding = { turn: row.turn, registry_session: row.registry_session }
-    if (!this.spool.recordItemReport(line, row.session_id === 'main' ? row.registry_session : undefined))
-      throw new Error('could not spool item report for ' + id)
+    const schedule = outcome === 'completed' && expectReceipt && row.in_session_at && row.scheduled
+      ? { mainSession: row.session_id === 'main' && row.run_id ? row.registry_session : undefined } : undefined
+    if (!this.spool.recordItemReport(line, schedule)) throw new Error('could not spool item report for ' + id)
     this.replay(line)
     this.clock(id)
     return true

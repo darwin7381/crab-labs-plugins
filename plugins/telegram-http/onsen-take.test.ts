@@ -2253,8 +2253,12 @@ test('a receipt arriving before the queued completion is sent gets the first PUT
   const first = r.sync()
   await started.promise
   const real = { outcome: 'ok', body: { format: 'markdown' as const, text: 'late before report' } }
-  expect(r.client.recordLateMainResult(run, session, real)).toBe(true)
-  finish.resolve()
+  try {
+    expect(r.client.recordLateMainResult(run, session, real)).toBe(true)
+    await r.sync() // the receipt leaves the ledger while the FIFO is still sending in_session
+    expect(r.f.scheduleCalls.get(call)!.result).toEqual(real)
+    expect(row.state).toBe('claimed')
+  } finally { finish.resolve() }
   await first
   await r.sync()
   expect(r.f.scheduleCalls.get(call)!.result).toEqual(real)
@@ -2262,6 +2266,20 @@ test('a receipt arriving before the queued completion is sent gets the first PUT
   expect(row.events?.at(-1)?.note).toBeNull()
   const writes = r.f.calls.filter(c => c.path.endsWith('/' + call + '/state') || c.body?.outcome === 'completed')
   expect(writes.map(c => c.body?.result?.outcome ?? c.body?.outcome)).toEqual(['ok', 'completed'])
+})
+
+test('a schedule without a run number keeps its completion note and needs no Call lookup', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const row = r.f.add('no-run', 'schedule')
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'turn')
+  r.claims.report(row.id, 'completed', { note: 'Checked the queue' })
+  await r.sync()
+  expect(row.events?.at(-1)?.note).toBe('Checked the queue；沒有回執')
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(r.f.calls.some(c => c.path.startsWith('/v1/calls'))).toBe(false)
+  expect(r.client.pendingBytes()).toBe(0)
 })
 
 type ResultRoute = 'call' | 'schedule' | 'claim'
