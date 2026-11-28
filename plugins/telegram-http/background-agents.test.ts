@@ -55,6 +55,10 @@ test('an unreadable main, a partial UTF-8 append, replacement, truncation and a 
   const dir = mkdtempSync(join(tmpdir(), 'idle-agents-')), file = join(dir, 's.jsonl')
   const reader = new BackgroundAgents(), read = () => reader.read(dir, 's')
   expect(read()).toBeNull()
+  writeFileSync(file, '{"type":')
+  expect(read()).toBeNull()
+  appendFileSync(file, '"user"}\n')
+  expect(read()?.agents).toBe(0)
   writeFileSync(file, lines({ type: 'user', message: { content: 'hello' } }))
   expect(read()?.agents).toBe(0)
   const row = Buffer.from(lines(dispatch('first', '驗證'))), split = row.indexOf('驗') + 1

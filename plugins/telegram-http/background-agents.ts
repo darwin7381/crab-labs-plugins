@@ -19,6 +19,7 @@ export class BackgroundAgents {
   private boundary = Buffer.alloc(0)
   private decoder = new StringDecoder('utf8')
   private partial: string[] = []
+  private hasRecord = false
   private malformed = false
   private dispatched = new Set<string>()
   private pending = new Map<string, Dispatch>()
@@ -44,6 +45,7 @@ export class BackgroundAgents {
         this.offset = 0
         this.boundary = Buffer.alloc(0)
         this.partial = []
+        this.hasRecord = false
         this.malformed = false
         this.decoder = new StringDecoder('utf8')
         this.dispatched.clear()
@@ -83,7 +85,7 @@ export class BackgroundAgents {
           if (row) { this.record(row, sub); this.partial = [] }
         }
       }
-      return this.summary(sub)
+      return this.partial.length && !this.hasRecord ? null : this.summary(sub)
     } catch {
       this.file = ''  // retry from the beginning after a failed read
       return null
@@ -91,6 +93,7 @@ export class BackgroundAgents {
   }
 
   private record(row: any, sub: string): void {
+    this.hasRecord = true
     if (!row || row.isSidechain || row.isCompactSummary) return
     const content = row.message?.content
     if (row.type === 'assistant' && Array.isArray(content)) {
@@ -110,7 +113,7 @@ export class BackgroundAgents {
         const d = this.pending.get(b.tool_use_id)
         if (!d) continue
         const result = results.length === 1 ? row.toolUseResult : null
-        if (b.is_error || result?.status === 'completed') { this.pending.delete(b.tool_use_id); continue }
+        if (b.is_error || (result?.isAsync === false && result.status === 'completed')) { this.pending.delete(b.tool_use_id); continue }
         const id = result?.agentId ?? /\bagentId:\s*([\w-]+)/.exec(textOf(b.content).join('\n'))?.[1]
         if (fileId(id)) d.agentId = id
         if (!d.description) d.description = descriptionOf(result?.description)
