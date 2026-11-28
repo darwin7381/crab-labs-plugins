@@ -75,6 +75,13 @@ export function isControlEnabled(): boolean {
   return TMUX_SESSION !== ''
 }
 
+const RETURN_TO_TIER = '回到登記'
+
+/** A standalone return request follows the fixed connector's /model command path. */
+export function controlCommandText(text: string): string {
+  return isControlEnabled() && text.trim() === RETURN_TO_TIER ? '/model ' + RETURN_TO_TIER : text
+}
+
 // ---- helpers -------------------------------------------------------------
 
 function runCommand(
@@ -1298,21 +1305,24 @@ export async function forwardSharedTuiSlash(
         const cbSuffix = isFixed ? '' : `@${tmuxHash6(tmuxName)}`
         const managed = isFixed && ownModel !== null
         const observed = managed ? await ownModel!.observed() : modelMain ? roamerModel.read(modelMain.transcript)?.current?.model : null
-        let pin: string | null = null
-        if (managed) { try { pin = ownModel!.settings().model ?? null } catch {} }
+        let settings: ReturnType<ModelReconciler['settings']> | null = null
+        if (managed) { try { settings = ownModel!.settings() } catch {} }
         const current = observed ? { id: observed, source: '主對話 transcript' } : null
         const curNorm = current ? normalizeModelId(current.id) : null
         const keyboard: InlineButton[][] = modelChoices().map(c => {
           const isCur = curNorm !== null && c.value !== 'default' && normalizeModelId(c.value) === curNorm
           return [{ text: isCur ? `✅ ${c.label}（目前）` : c.label, callback_data: `model:${c.value}${cbSuffix}` }]
         })
+        if (settings?.model || settings?.model_override) {
+          keyboard.unshift([{ text: `${RETURN_TO_TIER}（${settings.model ?? 'CLI 預設'}）`, callback_data: `model:${RETURN_TO_TIER}` }])
+        }
         const curLine = current
           ? `目前模型：\`${current.id}\`（${current.source}）\n`
           : managed ? '目前模型：主對話 transcript 尚無可確認的模型\n' : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
         await replyToTg(
           '🎛️ 點一個模型切換（或手動 `/model <id>`）：\n' +
             curLine +
-            (managed ? `啟動登記：${pin ?? '未設定'}` : ''),
+            (settings ? `登記等級：${settings.model ?? '未設定'}\n暫時改用：${settings.model_override ?? '無'}` : ''),
           { keyboard },
         )
         return true
@@ -1349,7 +1359,7 @@ export async function forwardSharedTuiSlash(
     if (cmd === '/model' && tmuxName === TMUX_SESSION && tmuxName) {
       try {
         if (!ownModel) throw new Error('主對話的模型執行者尚未就緒')
-        await ownModel.request(args, replyToTg)
+        await ownModel.request(args === RETURN_TO_TIER ? null : args, replyToTg)
       } catch (e) { await replyToTg(`❌ /model：${e instanceof Error ? e.message : e}`) }
       return true
     }
@@ -2030,6 +2040,7 @@ export async function handleControlSlash(
   hooks?: ClearHooks,   // Onsen step 2 (WO-142): /clear draws Joey's restart line first
 ): Promise<boolean> {
   if (!isControlEnabled()) return false
+  text = controlCommandText(text)
   const trimmed = text.trim()
   if (!trimmed.startsWith('/')) return false
   const [rawCmd, ...rest] = trimmed.split(/\s+/)
@@ -2281,7 +2292,7 @@ export async function handleCallbackData(
     }
     // Model ids/aliases only — defense against forged callback payloads
     // (send-keys with shell-ish chars must never reach tmux).
-    if (!/^[A-Za-z0-9._\[\]-]{1,48}$/.test(value)) {
+    if (value !== RETURN_TO_TIER && !/^[A-Za-z0-9._\[\]-]{1,48}$/.test(value)) {
       await replyToTg(`❌ invalid model value in callback: \`${value.slice(0, 60)}\``)
       return true
     }

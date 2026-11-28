@@ -114,14 +114,35 @@ test('3. bare /model: one Action (source menu, menu_kind model_picker, the answe
   expect(sent.body.expiry_note).toBe('沒選：沒有更動')                     // Onsen 0.36.0: what Onsen writes into its note when it expires
   await sleep(500)
   expect(said().length).toBe(before)                                       // CONTRACT §7d: no second message
-  expect(await control(k, onsen.press(a.id, '2'))).toBe(202)
+  expect(a.options).toContainEqual({id:'1', label:'回到登記（claude-fable-5-2）'})
+  const opusId = a.options.find((o: any) => o.label.includes('Opus'))!.id
+  expect(await control(k, onsen.press(a.id, opusId))).toBe(202)
   expect(await until(() => acall(a.id, 'applied').length === 1, 20000)).toBe(true)
   expect(said().length).toBeGreaterThan(before)
-  expect(JSON.parse(readFileSync(manifest, 'utf8')).model).toBe('claude-opus-5-5')
+  expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({model:'claude-fable-5-2', model_override:'claude-opus-5-5'})
   expect(said().at(-1)!.body).toContain('正在等主對話 pane 上線')   // the test pane runs cat
-  expect(k.log()).toContain(`connector: action ${a.id} (a command's choice): option 2 pressed in Onsen, done as a tap on it`)
+  expect(k.log()).toContain(`connector: action ${a.id} (a command's choice): option ${opusId} pressed in Onsen, done as a tap on it`)
   expect(apiK.calls).toEqual([]); expect((await health(k)).connector.bot_api_refused).toEqual({})
 }, 40000)
+
+test('return button resolves the tier at tap time; a standalone 回到登記 uses the same command for a text message', async () => {
+  const manifest = join(k.ws, '.cc-agent.json'), read = () => JSON.parse(readFileSync(manifest, 'utf8'))
+  const before = {tmux_session:pane, model:'claude-fable-5-2', model_override:'claude-opus-5-5', keep:27}
+  writeFileSync(manifest, JSON.stringify(before))
+  const previous = new Set(onsen.actions.keys())
+  expect((await hand(k, cmd(2071, '/model'), 71)).json.handled_here).toBe(true)
+  const menu = made('k', a => !previous.has(a.id) && a.menu_kind === 'model_picker')[0]!
+  expect(menu.body.text).toContain('登記等級：claude-fable-5-2\n暫時改用：claude-opus-5-5')
+  const back = menu.options.find((o: any) => o.label === '回到登記（claude-fable-5-2）')!
+  const newTier = 'claude-sonnet-5-5'
+  writeFileSync(manifest, JSON.stringify({...before, model:newTier}))
+  expect(await control(k, onsen.press(menu.id, back.id))).toBe(202)
+  expect(await until(() => acall(menu.id, 'applied').length === 1, 10000)).toBe(true)
+  expect(read()).toEqual({tmux_session:pane, model:newTier, keep:27})
+  writeFileSync(manifest, JSON.stringify(before))
+  expect((await hand(k, cmd(2072, '回到登記', {kind:'text'}), 72)).json.handled_here).toBe(true)
+  expect(read()).toEqual({tmux_session:pane, model:before.model, keep:27})
+}, 20000)
 
 test('3b. bare /model with no Action (Onsen refused it): the answer is one Onsen message in the command\'s turn, with the line that the choice could not be offered and the handler\'s own `/model <id>`', async () => {
   onsen.st.actionRefuse = { k: 400 }

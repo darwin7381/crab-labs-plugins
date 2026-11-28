@@ -32,7 +32,7 @@ import { join, extname, sep, dirname, basename } from 'path'
 import { spawnSync } from 'child_process'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'http'
 import {
-  handleControlSlash,
+  handleControlSlash, controlCommandText,
   handleCallbackData,
   isControlEnabled,
   controlCommandsForBotApi, sharedTuiCommands,
@@ -4875,8 +4875,9 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
     // WO-197 segment 2 (CONTRACT §7d 「指令」; sonn's ruling 7): a connector runs a person's slash command itself (the bridge's kind command, or a page
     // message whose text is one), with today's handler; one it does not know goes on as a message
     const thread = CONNECTOR ? await connectorThreadOf(p, c, chat) : undefined
-    if (CONNECTOR && (p.kind === 'command' || /^\/[A-Za-z]/.test(String(p.text ?? '').trim()))
-      && await connectorCommand(String(p.text ?? ''), chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id))) {
+    const commandText = controlCommandText(String(p.text ?? ''))
+    if (CONNECTOR && (p.kind === 'command' || /^\/[A-Za-z]/.test(commandText.trim()))
+      && await connectorCommand(commandText, chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id))) {
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} is a command; the connector handled it itself`)
       return { code: 200, json: { delivered: true, handled_here: true } }

@@ -21,7 +21,7 @@ import { join, extname, sep } from 'path'
 import { randomBytes } from 'crypto'
 import { expandHiddenEntities } from './entities.ts'
 import { richToMarkdown } from './rich-inbound.ts'
-import { handleControlSlash, isControlEnabled, controlCommandsForBotApi, type InlineButton, type ReplyOptions } from './channel-bot-control.ts'
+import { handleControlSlash, isControlEnabled, controlCommandText, controlCommandsForBotApi, type InlineButton, type ReplyOptions } from './channel-bot-control.ts'
 import { isRoamerEnabled, handleRoamerSlash, roamerCommandsForBotApi } from './roamer-control.ts'
 import { isDutyCallback } from './duty-officer.ts'
 import { memberOfTg } from './onsen-client.ts'
@@ -601,7 +601,7 @@ export class RoamerTelegram {
     // and acts on the claude TUI directly (tmux send-keys / launchctl / pkill / wrapper-args-file + restart) — instead of forwarding the slash to claude
     // as ordinary chat content. WO-197: a slash text that either handles: its receipt goes to the end (handledHere); one neither knows goes on to the
     // session, delivered as any message
-    const ownSlash = text.trim().startsWith('/') ? self : null
+    const ownSlash = controlCommandText(text).trim().startsWith('/') ? self : null
     if (isControlEnabled()) {
       const handled = await h.handledHere(ownSlash, 'command', () => handleControlSlash(text, h.httpPort,
         async (msg: string, opts?: ReplyOptions) => { await h.sendText(chat_id, msg, opts?.keyboard, here) }), x => x !== false)   // answered where it was typed
