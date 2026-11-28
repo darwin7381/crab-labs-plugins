@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { createHash } from 'node:crypto'
 import { join } from 'path'
@@ -2156,6 +2156,29 @@ test.each(['scheduler run 900001', 'Call 999'])('J1: interleaved Item reports an
   expect(client.pendingBytes()).toBe(0)
   expect(r.logs.filter(l => l.includes('[error]') && l.includes(target))).toHaveLength(2)
   expect(readFileSync(client.rejected, 'utf8')).toContain('abandoned ' + target + ' result HTTP 404')
+})
+
+test('a 404 waits for a durable archive and never repeats its PUT, even after a restart', async () => {
+  const r = rig()
+  r.client.recordCall({ call_id: '999', run_id: 'missing', event: 'work', idem: 'archive-retry', body: { result: { outcome: 'ok' } } })
+  mkdirSync(r.client.rejected)
+  await r.sync()
+  const retry = new OnsenClient(r.client.cfg)
+  await retry.syncNow(true)
+  expect(retry.pendingBytes()).toBeGreaterThan(0)
+  expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned'))).toHaveLength(0)
+  const ledger = join(r.dir, 'scheduled-results.json'), pending = readFileSync(ledger)
+  rmSync(retry.rejected, { recursive: true })
+  await retry.syncNow(true)
+  expect(retry.pendingBytes()).toBe(0)
+  // Restore the exact crash window between a successful archive append and the ledger rename.
+  writeFileSync(ledger, pending)
+  const recovered = new OnsenClient(r.client.cfg)
+  await recovered.syncNow(true)
+  expect(recovered.pendingBytes()).toBe(0)
+  expect(readFileSync(recovered.rejected, 'utf8').trim().split('\n')).toHaveLength(1)
+  expect(r.logs.filter(l => l.includes('[error]') && l.includes('abandoned'))).toHaveLength(1)
+  expect(r.f.calls.filter(c => c.path === '/v1/calls/999/state')).toHaveLength(1)
 })
 
 test('another Item can report while a schedule result HTTP request is still in flight', async () => {
