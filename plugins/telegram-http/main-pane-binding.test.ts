@@ -42,9 +42,9 @@ test.skipIf(!installed)('the registered pane survives split and window focus cha
 test('a newer interactive sibling in the same workspace cannot replace the known main', () => {
   const reg = new Registry({dir:'',workspace:'/workspace',tmux:'test',transcripts:() => null,connected:() => false,alive:() => true})
   const entry = (sessionId: string, pid: number, tmux = 'test') => ({sessionId,pid,cwd:'/workspace',kind:'interactive',status:'idle',tmux})
-  reg.entries = () => [entry('main',12),entry('newer',13), entry('other',14,'another')]
-  expect(reg.modelMain(null,null)).toBeNull()
-  expect(reg.modelMain(null,'main')?.pid).toBe(12)
-  expect(reg.modelMain('newer','main')?.pid).toBe(13)
-  expect(reg.modelMain('gone','main')).toBeNull()
+  reg.files = () => ({ entries:[entry('main',12),entry('newer',13),entry('other',14,'another')], bad:[], unsettled:new Set() })
+  expect(reg.modelMain(null)).toBeNull()
+  expect(reg.modelMain('main')?.pid).toBe(12)
+  expect(reg.modelMain('newer')?.pid).toBe(13)
+  expect(reg.modelMain('gone')).toBeNull()
 })

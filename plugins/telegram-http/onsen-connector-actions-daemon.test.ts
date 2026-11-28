@@ -5,7 +5,7 @@
 //   no list 1.59.0 (no switch: every daemon but a roamer is a connector): no ONSEN_BRIDGE anywhere, the machine config naming someone else: the same
 //           (the 1.58.x test of being named at runtime, the hand-over, is gone with the switch)
 import { test, expect, beforeAll, afterAll } from 'bun:test'
-import { mkdtempSync, writeFileSync, rmSync } from 'fs'
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
@@ -45,11 +45,16 @@ beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'onsen-connector-actions-'))
   sock = mkdtempSync(join(tmpdir(), 'oca-'))
   writeFileSync(join(root, 'fake-tui.ts'), FAKE_TUI)
+  const reg = join(root, 'sessions')
+  mkdirSync(reg)
   for (const k of ['n', 's'] as const) {
     panes[k] = `connact-${k}-${process.pid}`
     menus[k] = join(root, `menu-${k}.json`)
     const r = tm('new-session', '-d', '-s', panes[k], '-x', '120', '-y', '24', process.execPath, join(root, 'fake-tui.ts'), menus[k])
     if (r.status !== 0) throw new Error(`tmux: ${r.stderr}`)
+    const [id, pid] = tm('display-message', '-p', '-t', panes[k], '#{pane_id} #{pane_pid}').stdout.trim().split(' ')
+    writeFileSync(join(reg,pid+'.json'), JSON.stringify({pid:Number(pid), sessionId:'main-'+k, cwd:join(root,k,'ws'),
+      kind:'interactive', status:'idle', tmux:panes[k]+':'+id}))
   }
   onsen = startOnsenStandin({ [CRED.n]: 'n', [CRED.s]: 's' }, await freePort())
   onsen.st.version.n = '0.35.3'; onsen.st.version.s = '0.35.3'
@@ -58,7 +63,7 @@ beforeAll(async () => {
   writeFileSync(machine, 'ONSEN_BRIDGE=someone\n')
   apiN = startBotApiMock({}, { pollHoldMs: 200 }); apiS = startBotApiMock({}, { pollHoldMs: 200 })
   const env = { GENESIS_LANES: '0', ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: '/nonexistent/claude',
-    TMUX_TMPDIR: sock, STARTUP_PICKER_POLL_MS: '400', ONSEN_ACTIONS: '0' }
+    TMUX_TMPDIR: sock, ONSEN_SESSIONS_DIR: reg, STARTUP_PICKER_POLL_MS: '400', ONSEN_ACTIONS: '0' }
   ;[named, sw] = await Promise.all([
     startTgDaemon(apiN, join(root, 'n'), JOEY, { ...env, TELEGRAM_BOT_TOKEN: '', ONSEN_BRIDGE: 'adam', ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-n'), CHANNEL_BOT_TMUX_SESSION: panes.n }),
     startTgDaemon(apiS, join(root, 's'), JOEY, { ...env, CRAB_LABS_PLUGINS_ENV: machine, ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-s'),

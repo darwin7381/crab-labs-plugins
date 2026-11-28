@@ -1225,7 +1225,7 @@ export class Registry implements StatusSource {
   /** the registry files now: a file is parsed again only when its mtime or size changed; one that is not JSON yet (written while read) keeps its last
    *  reading. `bad`: files of this workspace in another shape (1.48.3: still read as far as they go); `unsettled`: the pids of those younger than
    *  REG_SETTLE_MS, left out of the comparison with the CLI */
-  files(): { entries: RegEntry[]; bad: string[]; unsettled: Set<number> } {
+  files(forControl = false): { entries: RegEntry[]; bad: string[]; unsettled: Set<number> } {
     const entries: RegEntry[] = [], bad: string[] = [], seen = new Set<string>(), unsettled = new Set<number>()
     if (this.started && !this.watcher) this.watchDir()                  // the dir appeared after start (a first session on this machine), or the watch failed
     let names: string[] = []
@@ -1238,7 +1238,7 @@ export class Registry implements StatusSource {
       let c = this.cache.get(f)
       if (!c || c.m !== st.mtimeMs || c.size !== st.size) {
         let j: any
-        try { j = JSON.parse(readFileSync(f, 'utf8')) } catch { if (c) entries.push(...(c.e ? [c.e] : [])); continue }
+        try { j = JSON.parse(readFileSync(f, 'utf8')) } catch { if (forControl && this.alive(Number(n.slice(0,-5)))) unsettled.add(Number(n.slice(0,-5))); else if (c?.e) entries.push(c.e); continue }
         const e = regEntry(j)
         const mine = typeof j?.cwd === 'string' && samePath(j.cwd, this.o.workspace)
         // only an interactive session can be the main: a lane's short-lived `claude -p` file in the same folder (other kind, other fields) must not send
@@ -1248,9 +1248,11 @@ export class Registry implements StatusSource {
       }
       // a session that just started writes its file before every field is filled (seen 11-25 05:46Z: the lab main's 63377.json): a file younger than
       // REG_YOUNG_MS is not judged yet, it is read again on the next pass
-      if (c.bad && Date.now() - st.mtimeMs < REG_YOUNG_MS) { this.cache.delete(f); continue }
+      // A complete interactive identity can bind controls immediately. Claude 2.1.332
+      // on macOS can omit procStart on every status update, including when it opens its picker.
+      if (!forControl && c.bad && Date.now() - st.mtimeMs < REG_YOUNG_MS) { this.cache.delete(f); continue }
       if (c.e) entries.push(c.e)
-      if (c.bad) { bad.push(n); if (Date.now() - st.mtimeMs < REG_SETTLE_MS) unsettled.add(Number(n.slice(0, -5))) }
+      if (c.bad) { bad.push(n); if (forControl ? !c.e : Date.now() - st.mtimeMs < REG_SETTLE_MS) unsettled.add(Number(n.slice(0, -5))) }
     }
     for (const f of [...this.cache.keys()]) if (!seen.has(f)) this.cache.delete(f)
     return { entries, bad, unsettled }
@@ -1321,12 +1323,14 @@ export class Registry implements StatusSource {
   }
   main(): RegEntry | null { return (this.lastMain = this.pick(this.entries())) }
   /** Model evidence needs an identified main. A newer interactive sibling is not a tie-breaker. */
-  modelMain(expected: string | null, last: string | null): RegEntry | null {
-    const candidates = this.entries().filter(e => mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
+  modelMain(expected: string | null): RegEntry | null {
+    const files = this.files(true)
+    if (files.unsettled.size) return null
+    const candidates = files.entries.filter(e => mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
       (!e.tmux || e.tmux.split(':')[0] === this.o.tmux) && this.alive(e.pid) &&
       (!e.procStart || compareStart(this.startOf(e.pid) ?? '', e.procStart) !== false))
-    if (expected) return candidates.find(e => e.sessionId === expected) ?? null
-    return candidates.find(e => e.sessionId === last) ?? (candidates.length === 1 ? candidates[0] : null)
+    const matches = expected ? candidates.filter(e => e.sessionId === expected) : candidates
+    return matches.length === 1 ? matches[0] : null
   }
   /** M2 can adopt the status source's candidate only with positive process identity. The CLI can omit entrypoint,
    *  tmux and procStart. Confirm its selection against the same session file and a fresh OS read (pids can be reused). */
