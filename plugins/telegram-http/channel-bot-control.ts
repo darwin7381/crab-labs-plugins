@@ -331,7 +331,7 @@ export function configureMainModel(main: () => ModelMain | null, binding: MainPa
   const transcript = new MainModelTranscript(manifest, TMUX_SESSION, main()?.transcript ?? null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
     type: (pane, command) => tmuxSendKeys(command, pane), key: (pane, key) => tmuxSendCtrlKey(key, pane),
-    idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
+    scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
   return mainModel
 }
 
@@ -342,7 +342,7 @@ function normalizeModelId(v: string): string {
 
 /** ~/.claude/settings.json: the user settings every claude TUI on this machine reads. */
 function globalSettingsPath(): string {
-  return join(homedir(), '.claude', 'settings.json')
+  return join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')
 }
 
 /** `model` key of ~/.claude/settings.json — what claude TUI's /model persists. */
@@ -537,6 +537,32 @@ function restoreGlobalDefaultModel(prev: string | null): boolean {
     writeJsonAtomic(p, j)
     return true
   } catch { return false }
+}
+
+/** Take the shared default just before typing. Re-read at completion so edits to
+ * other settings, and an independent change to a different model, are preserved. */
+function scopedModelDefault(value: string): () => string {
+  if (!isModelScopeSession()) return () => ''
+  const warn = '。無法還原整機的模型預設，請檢查 settings.json。'
+  const path = globalSettingsPath()
+  const read = (): string | null => {
+    try {
+      const settings = JSON.parse(readFileSync(path, 'utf8'))
+      if (!isPlainObject(settings) || settings.model != null && typeof settings.model !== 'string') throw Error('invalid model setting')
+      return settings.model ?? null
+    } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e }
+  }
+  let before: string | null
+  try { before = read() } catch { return () => warn }
+  return () => {
+    try {
+      const now = read()
+      if (now === before) return ''
+      const target = normalizeModelId(value)
+      if (now === null ? target !== 'default' : !matchesModel(target, { id: normalizeModelId(now), default: now === 'default' })) return ''
+      return restoreGlobalDefaultModel(before) ? '' : warn
+    } catch { return warn }
+  }
 }
 
 /**
@@ -1356,7 +1382,7 @@ export async function forwardSharedTuiSlash(
         await replyToTg(
           '🎛️ 點一個模型切換（或手動 `/model <id>`）：\n' +
             curLine +
-            '⚠️ claude 的 /model 會把選擇存成「全域預設」— 這台機器所有 agent 下次重啟都會用它（有 --model pin 的除外）。',
+            (ctl && isModelScopeSession() ? '這次選擇只套用於主對話。' : '⚠️ claude 的 /model 會把選擇存成「全域預設」— 這台機器所有 agent 下次重啟都會用它（有 --model pin 的除外）。'),
           { keyboard },
         )
         return true
@@ -1390,6 +1416,23 @@ export async function forwardSharedTuiSlash(
       await replyToTg(`usage: \`${cmd} <value>\``)
       return true
     }
+    if (cmd === '/model' && mainModel && tmuxName === TMUX_SESSION) {
+      const inFlight = switchInFlight.get(tmuxName)
+      if (!inFlight) switchInFlight.set(tmuxName, cmd + ' ' + args)
+      try {
+        await replyToTg(await mainModel.announcement(args))
+        if (inFlight) {
+          await replyToTg('沒送：已有切換進行中（' + inFlight + '）')
+        } else {
+          void mainModel.request(args).then(result => replyToTg(result))
+            .catch(err => console.error('model result:', err)).finally(() => switchInFlight.delete(tmuxName))
+        }
+      } catch (err) {
+        if (!inFlight) switchInFlight.delete(tmuxName)
+        throw err
+      }
+      return true
+    }
     try {
       // #7 (2026-07-10): one switch orchestration per tmux at a time. A second
       // /model|/effort while one is still in flight (possibly minutes of
@@ -1403,11 +1446,6 @@ export async function forwardSharedTuiSlash(
         return true
       }
       switchInFlight.set(tmuxName, `${cmd} ${args}`)
-      if (cmd === '/model' && mainModel && tmuxName === TMUX_SESSION) {
-        void mainModel.request(args, replyToTg).then(msg => replyToTg(msg))
-          .catch(err => console.error('model control:', err)).finally(() => switchInFlight.delete(tmuxName))
-        return true
-      }
       // 2026-07-10 (P1/P4 rework): do NOT type immediately — claude 2.1.206
       // queues a mid-turn slash as a chat message instead of executing it, and
       // the confirm picker can appear only after the current turn ends (past
@@ -2070,7 +2108,7 @@ export async function handleControlSlash(
   const [rawCmd, ...rest] = trimmed.split(/\s+/)
   const cmd = rawCmd.toLowerCase()
   const args = rest.join(' ').trim()
-  if (!isControlEnabled()) {
+  if (!isControlEnabled() && !(cmd === '/model' && args && mainModel)) {
     if (cmd !== '/model' || !mainModel) return false
     await replyToTg('沒送：找不到主對話 tmux pane')
     return true

@@ -13,7 +13,7 @@ export function modelScreen(snap: Snap, busy = false): Screen {
   const { st, box, below } = regionParts(snap.visible)
   const prompt = /^\s*❯(?:\s|$)/.test(box[0] ?? '') && !below.some(l => /^\s*▔{8,}/.test(l))
   const facts = screenFacts(snap.visible, snap.visibleAnsi, { has_input_box: prompt }, true)
-  // This modal has no footer, including when No has the cursor. Read only the
+  // Older confirmations have no footer. Read only the
   // visible dialog below its border, so an earlier question cannot name its target.
   if (!prompt) {
     const lines = snap.visible.trimEnd().split('\n')
@@ -39,7 +39,9 @@ export function modelScreen(snap: Snap, busy = false): Screen {
       const label = yes ?? (/^Yes$/i.test(options[0].text) ? cached?.[1] : undefined)
       const rawQuestion = dialog.slice(0, first).join('\n')
       const rawTarget = /Switching to\s+([\s\S]+?)\s+means the full history gets re-read/i.exec(rawQuestion)?.[1]
-      const complete = dialog.slice(first).length === 2 && dialog.slice(first).every(l => optionRow.test(l)) &&
+      const footer = /^Enter to confirm\s*·\s*Esc to cancel$/i.test(dialog.at(-1)?.trim() ?? '')
+      const choices = dialog.slice(first, footer ? -1 : undefined)
+      const complete = choices.length === 2 && choices.every(l => optionRow.test(l)) &&
         !rawTarget?.includes('\n') && !!label && !/…|\.{2,}/.test(label) &&
         (!snap.width || Bun.stringWidth(dialog[first]!.trimEnd()) < snap.width)
       const target = complete && (!cached || !yes || selection(cached[1]!)?.id === selection(yes)?.id) ? label : undefined
@@ -62,6 +64,7 @@ type IO = {
   look: (main: ModelMain) => Promise<Snap | null>
   type: (pane: string, command: string) => Promise<void>
   key: (pane: string, key: string) => Promise<void>
+  scope?: (value: string) => () => string
   idleMs: number; verifyMs: number
 }
 
@@ -132,12 +135,24 @@ export class MainModelControl {
     await this.current(false)
   }
 
-  async request(value: string, waiting: (msg: string) => Promise<void>): Promise<string> {
+  async announcement(value: string): Promise<string> {
+    const main = this.io.main()
+    const pane = main && await this.pane(main)
+    return '正在換成 ' + value + (pane?.kind === 'busy' ? '，正在等這個回合結束' : '')
+  }
+
+  async request(value: string): Promise<string> {
+    let restore: (() => string) | undefined
+    const result = await this.run(value, () => { restore = this.io.scope?.(value) })
+    return result + (restore?.() ?? '')
+  }
+
+  private async run(value: string, beforeType: () => void): Promise<string> {
     if (!validModel(value)) return '沒送：模型代號無效'
     const main = this.io.main()
     if (!main) return '沒送：' + noPane
     const timeout = Date.now() + this.io.idleMs
-    let told = false, stopped = false, submitted = false, description = noPane
+    let stopped = false, submitted = false, description = noPane
     try {
       let p: Pane | null
       for (;;) {
@@ -150,11 +165,11 @@ export class MainModelControl {
           continue
         }
         if (p.kind !== 'busy' || Date.now() >= timeout) return '沒送：畫面上是' + p.description
-        if (!told) { told = true; await waiting('正在等這個回合結束') }
         await Bun.sleep(400)
       }
       // Timestamp immediately before the same send-keys + Enter used for /clear.
       // A fast local command can append its proof before tmux returns.
+      beforeType()
       const sentAt = Date.now()
       await this.io.type(p.id, '/model ' + value)
       submitted = true

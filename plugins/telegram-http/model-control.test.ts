@@ -26,7 +26,7 @@ function setup() {
   const ctl = new MainModelControl({ main: () => ctx.bound ? { ...main, busy: ctx.busy } : null, look: async () => ctx.pane,
     type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
     key: async (p, k) => { expect(p).toBe('%7'); keys.push(k); ctx.press(k) }, idleMs: 2000, verifyMs: 600 }, transcript)
-  const request = async (target = 'opus') => messages.push(await ctl.request(target, async s => { messages.push(s) }))
+  const request = async (target = 'opus') => messages.push(await ctl.request(target))
   const override = () => JSON.parse(readFileSync(manifest, 'utf8')).model_override
   return { ctx, ctl, keys, messages, record, request, override, path }
 }
@@ -45,6 +45,7 @@ test('a passive watch and TG arriving on the limit share the one stop, then type
 test('after one busy notice a draft, a menu or a lost main ends the request without typing', async () => {
   for (const next of [draft, snap(fixture('cc-05-model.ansi')), null]) {
     const f = setup(); f.ctx.busy = true
+    expect(await f.ctl.announcement('opus')).toBe('正在換成 opus，正在等這個回合結束')
     const done = f.request()
     await Bun.sleep(50)
     if (next) f.ctx.pane = next
@@ -52,7 +53,7 @@ test('after one busy notice a draft, a menu or a lost main ends the request with
     f.ctx.busy = false
     await done
     expect(f.keys).toEqual([])
-    expect(f.messages).toEqual(['正在等這個回合結束', expect.stringContaining('沒送')])
+    expect(f.messages).toEqual([expect.stringContaining('沒送')])
     expect(f.override()).toBe('previous')
   }
 })
@@ -75,7 +76,7 @@ test('only a dialog naming the requested model is confirmed, once even when it s
 })
 
 test('an older matching record and a fresh screen echo cannot confirm or resend a timed out request', async () => {
-  const f = setup(); f.record('Opus 5.5'); await f.ctl.poll()
+  const f = setup(); f.record('Opus 5.5', new Date(Date.now() - 20)); await f.ctl.poll()
   f.ctx.send = () => { f.ctx.pane = snap('❯ /model opus\n  Set model to Opus 5.5\n' + idle.visibleAnsi); f.record('Haiku 5.5') }
   await f.request()
   expect(f.messages).toEqual([expect.stringContaining('沒換成')])
@@ -88,6 +89,7 @@ test('a preexisting confirm or tmux copy mode never receives a key', async () =>
     const f = setup(); f.ctx.pane = pane; await f.ctl.poll(); await f.request()
     expect(f.keys).toEqual([]); expect(f.messages).toHaveLength(1)
   }
+  expect(modelScreen(snap(confirm('Opus 5.5').visible + '\n  Enter to confirm · Esc to cancel')).target).toBe('Opus 5.5')
   expect(modelScreen(idle).kind).toBe('idle')
   expect(modelScreen(draft).kind).toBe('blocked')
 })

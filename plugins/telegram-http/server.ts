@@ -157,6 +157,7 @@ const INBOX_ONLY = process.env.CHANNEL_INBOX_ONLY === '1'
 // read here any more (only the bridge reads it, to know which bots to carry). No other setting makes a daemon talk to Telegram.
 const CONNECTOR_AGENT = Onsen.agentName(process.env, process.env.AGENT_WORKSPACE_DIR ?? dirname(STATE_DIR))
 const ROAMER = !INBOX_ONLY && Onsen.isRoamerEnv(process.env)
+const DAEMON_STARTED_MS = Math.floor(performance.timeOrigin)
 const CONNECTOR = !INBOX_ONLY && !ROAMER
 if (!TOKEN && ROAMER) {
   process.stderr.write(
@@ -425,7 +426,7 @@ const connectorSay: Connector.ConnectorSay | null = connectorIds ? new Connector
  *  files stored in Onsen first (always: the bridge takes them from there), then the bridge's report waited for (3 s). Throws 「Onsen 沒收下…」 when Onsen
  *  did not take it (or one of its files). A Telegram topic has no Onsen thread known here yet (segment 2: threads): written without one */
 async function connectorReply(o: { chat: string; sender: string; text: string; redact: Array<[string, string]>; rich: boolean; files: string[]
-  replyTo?: string | number | null; topic?: number; silent?: boolean; turn_id?: string | null }): Promise<Connector.Said> {
+  replyTo?: string | number | null; topic?: number; silent?: boolean; turn_id?: string | null; modelNoticeKey?: string }): Promise<Connector.Said> {
   if (!connectorSay) throw new Error(`${Connector.NOT_TAKEN}（connector mode: this daemon has no Onsen client）`)
   const body = Onsen.redactText(o.text, o.redact)
   const ids: string[] = [], rows: Array<{ name: string; mime?: string; size?: number }> = []
@@ -443,7 +444,7 @@ async function connectorReply(o: { chat: string; sender: string; text: string; r
   // WO-197 segment 2: the topic is Onsen's thread (the lanes keep Onsen's ids; the reply tool's topic is turned into it first: connectorTopicArg); one
   // Onsen does not have in this conversation is dropped by ConnectorSay (a Telegram topic kept from before the switch)
   const kind = body.trim() || !o.files.length ? (o.rich ? 'rich' : 'text') : PHOTO_EXTS.has(extname(o.files[0]!).toLowerCase()) ? 'photo' : 'document'
-  const said = await connectorSay.say({ chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
+  const said = await connectorSay.say({ modelNoticeKey: o.modelNoticeKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
     silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) })
   if (o.turn_id && said.onsenId) itemClaims?.reply(o.turn_id, said.conversationId, said.onsenId, mainTurnNow?.() === o.turn_id ? Lanes.mainSessionId() : undefined)
   return said
@@ -499,7 +500,7 @@ const COMMAND_NOT_CHOSEN = '沒選：沒有更動'
  *  message the daemon answers itself, so it is that message's response). No Action made (no owner, not a valid Action, Onsen refused it): the text as
  *  that message, with one line that the choice could not be offered (and the handler's own `/cmd <arg>` hint, when its text has one), so the person
  *  always gets the answer */
-async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk): Promise<void> {
+async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk, modelNoticeKey?: string): Promise<void> {
   const ctx = Onsen.sendCtx()
   const sender = ctx?.sender && ctx.named !== false && !ctx.skip ? ctx.sender : 'system:control'
   const btns = (keyboard ?? []).flat().filter(b => b && b.callback_data)
@@ -509,9 +510,12 @@ async function connectorAnswer(chat: string, text: string, keyboard?: InlineButt
   }
   const tf = where ? topicFields(where) : {}
   try {
-    const r = await connectorReply({ chat, sender, text, redact: [], rich: false, files: [], topic: tf.message_thread_id, turn_id: Onsen.turnOfCtx(ctx) })
+    const r = await connectorReply({ chat, sender, text, redact: [], rich: false, files: [], topic: tf.message_thread_id, turn_id: Onsen.turnOfCtx(ctx), modelNoticeKey })
     if (where) sentIn(chat, r.ids.map(Number), tf)
-  } catch (e) { log('warn', `connector: answer in chat ${chat} not written into Onsen: ${e instanceof Error ? e.message : e}`) }
+  } catch (e) {
+    if (modelNoticeKey) throw e
+    log('warn', `connector: answer in chat ${chat} not written into Onsen: ${e instanceof Error ? e.message : e}`)
+  }
 }
 /** the line a command's answer carries when its choice could not be asked as an Action: the handler's own typed form (a `/cmd <arg>` its text already
  *  names, e.g. /model's 「或手動 `/model <id>`」), else none */
@@ -584,9 +588,19 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   via?: string, item?: ItemRef, commandId?: string): Promise<boolean> {
   const t = text.trim()
   if (!/^\/[A-Za-z]/.test(t)) return false
-  const cmd = t.split(/\s+/)[0]!.toLowerCase().replace(/@\S+$/, '')
+  const word = t.split(/\s+/)[0]!.toLowerCase()
+  const cmd = word.replace(/@\S+$/, '')
+  if (cmd === '/model' && word !== cmd && word.slice(cmd.length + 1) !== (await bridgeBotName()).toLowerCase()) return false
   const here: Lanes.TopicAsk = { chat, ...(topic != null ? { topic } : {}) }
-  const reply = (msg: string, opts?: ReplyOptions) => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
+  const stale = cmd === '/model' && via !== 'onsen' && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
+  let notice = 0
+  const reply = (msg: string, opts?: ReplyOptions) => {
+    if (cmd === '/model' && (stale || t.length > word.length) && !opts?.keyboard) {
+      const key = `c:${CONNECTOR_AGENT}:${chat}:model:${commandId || ref}:${stale ? 'stale' : ++notice}`
+      return connectorAnswer(chat, msg, undefined, here, key)
+    }
+    return sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
+  }
   const name = user || userId
   if (item) {
     const control = (CONNECTOR && cmd === '/model') || isControlEnabled() && (sharedTuiCommands().includes(cmd) || controlCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/kill-stuck', '/sessions', '/list'].includes(cmd))
@@ -596,6 +610,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   let handled = false
   try {
     handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
+      if (stale) { await reply('這則是換版或重開前送的，沒做；要的話再送一次'); return true }
       if (cmd === '/start') { await reply(START_TEXT); return true }
       if (cmd === '/help') { await reply(HELP_TEXT); return true }
       if (cmd === '/status') { await reply(await pairedStatusText(user ? `@${user}` : userId)); return true }
