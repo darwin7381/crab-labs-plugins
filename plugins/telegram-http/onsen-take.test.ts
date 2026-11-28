@@ -2282,6 +2282,61 @@ test('a schedule without a run number keeps its completion note and needs no Cal
   expect(r.client.pendingBytes()).toBe(0)
 })
 
+test.each(['flag', 'suffix', 'original key', 'genuine'])('restore a previous schedule ledger (%s)', async kind => {
+  const r = rig(), run = '826', call = '221', session = crypto.randomUUID()
+  await r.mode.probe()
+  const row = r.f.add('upgrade', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'turn', session)
+  await r.sync()
+  const claim = { item_id: row.id, claim_id: row.claim!.id }
+  const result = { body: { format: 'markdown', text: '排程 run 826 正常結束，沒有回執。' } }
+  const idem = 'call:run:826:result' + (kind === 'flag' || kind === 'suffix' ? ':missing' : '')
+  const receipt = { event: row.id, claim, run_id: run, call_id: call, idem, body: { result },
+    ...(kind === 'flag' || kind === 'genuine' ? { missingReceipt: kind === 'flag' } : {}) }
+  const completion = { item_id: row.id, waitForResult: true, body: { claim_id: claim.claim_id, outcome: 'completed', at: new Date().toISOString() } }
+  writeFileSync(join(r.dir, 'scheduled-results.json'), JSON.stringify({ [JSON.stringify([row.id, claim.claim_id])]: { receipt, completion } }))
+
+  const restored = new OnsenClient(r.client.cfg)
+  await restored.syncNow(true)
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(row.events?.at(-1)?.note).toBe(kind === 'genuine' ? null : '沒有回執（run 826）')
+  expect(r.f.calls.filter(c => c.path.endsWith('/' + call + '/state')).map(c => c.body.result)).toEqual(kind === 'genuine' ? [result] : [])
+  expect(r.f.scheduleCalls.get(call)!.result).toEqual(kind === 'genuine' ? result : null)
+  expect(restored.pendingBytes()).toBe(0)
+})
+
+test('an upgraded late-main binding accepts one real receipt when Core already holds the old result', async () => {
+  const r = rig(), run = '827', call = '222', session = crypto.randomUUID()
+  await r.mode.probe()
+  const result = { body: { format: 'markdown' as const, text: '排程 run 827 正常結束，沒有回執。' } }
+  r.f.scheduleCalls.set(call, { id: call, run, result })
+  const claim = { item_id: 'already-completed', claim_id: 'old-claim' }
+  const idem = 'call:run:827:result', file = join(r.dir, 'scheduled-results.json')
+  const receipt = { event: claim.item_id, claim, run_id: run, call_id: call, idem: idem + ':missing',
+    missingForMain: session, missingReceipt: true, body: { result } }
+  writeFileSync(file, JSON.stringify({ [JSON.stringify([claim.item_id, claim.claim_id])]: { receipt, putStatus: 200, awaitingLateReceipt: true } }))
+  const restored = new OnsenClient(r.client.cfg)
+  const actual = { outcome: 'ok' }
+  expect(restored.pendingBytes()).toBe(0)
+  expect(restored.recordLateMainResult(run, session, actual)).toBe(true)
+  await restored.syncNow(true)
+  await new OnsenClient(r.client.cfg).syncNow(true)
+  const puts = () => r.f.calls.filter(c => c.path.endsWith('/' + call + '/state')).map(c => c.body.result)
+  expect(puts()).toEqual([actual])
+  expect(r.f.scheduleCalls.get(call)!.result).toEqual(result)
+  expect(restored.pendingBytes()).toBe(0)
+
+  // The old correcting daemon had already observed a direct 200 before persisting this retry.
+  writeFileSync(file, JSON.stringify({ ['fifo:' + idem]: { correctionRefused: true,
+    receipt: { event: claim.item_id, run_id: run, call_id: call, idem, body: { result: actual } } } }))
+  const priorCorrection = new OnsenClient(r.client.cfg)
+  await priorCorrection.syncNow(true)
+  expect(puts()).toEqual([actual])
+  expect(priorCorrection.pendingBytes()).toBe(0)
+})
+
 type ResultRoute = 'call' | 'schedule' | 'claim'
 async function pendingResult(route: ResultRoute, lookup = false) {
   const r = rig(), id = '321', run = '882', idem = 'result-' + route
