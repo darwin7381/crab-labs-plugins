@@ -292,7 +292,6 @@ export class ModelReconciler {
       this.job = null; this.save()
     }
     const path = this.d.transcript()
-    if (path && p?.humanAt && this.transcript.humanInput(path, p.humanAt)) this.save()
     const records = this.transcript.read(path)
     if (this.confirmation && !this.canConfirm(p, path)) this.confirmation = undefined
     const current = records?.current, cmd = records?.command

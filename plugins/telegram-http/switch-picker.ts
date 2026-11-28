@@ -3,6 +3,11 @@ type Option = { n: number | null; text: string; cursor: boolean }
 export type SwitchPicker = { command: '/model' | '/effort'; target: string | null; yesSelected: boolean }
 export const validModel = (id: unknown): id is string => typeof id === 'string' && /^[a-z0-9][a-z0-9._:-]*(?:\[\d+[mk]\])?$/i.test(id)
 
+export function modelWindow(value: string): string | undefined {
+  const suffix = /\[(\d+[mk])\]$/i.exec(value.trim()) ?? /\((\d+[mk]) context(?: window)?\)$/i.exec(value.trim())
+  return suffix?.[1]?.toLowerCase()
+}
+
 export function labelModel(label: string): string | null {
   const s = label.trim().replace(/\s+\(default\)$/i, '').replace(/^Claude\s+/i, '').replace(/\s+\(1m (?:context|context window)\)$/i, '')
   const m = /^(Opus|Fable|Sonnet|Haiku) (\d+(?:\.\d+)*)$/i.exec(s)
@@ -18,8 +23,8 @@ export function sameModel(id: string, observed: string): boolean {
 /** A dated selection needs that exact date on the dialog. Family aliases may use the CLI's versioned display name. */
 export function pickerNamesModel(value: string, label: string | null): boolean {
   if (!label) return false
-  const id = labelModel(label), requested = value.toLowerCase().replace(/\[\d+[mk]\]$/, '')
-  if (!id) return false
+  const id = labelModel(label)?.replace(/\[\d+[mk]\]$/i, ''), requested = value.toLowerCase().replace(/\[\d+[mk]\]$/, '')
+  if (!id || (modelWindow(value) && modelWindow(value) !== modelWindow(label))) return false
   if (requested === 'default') return /\s\(default\)$/i.test(label)
   if (/^(opus|fable|sonnet|haiku)$/.test(requested)) return id === requested || id.startsWith(`claude-${requested}-`)
   return /-\d{8}$/.test(requested) || /-\d{8}$/.test(id) ? requested === id : sameModel(requested, id)

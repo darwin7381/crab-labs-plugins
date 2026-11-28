@@ -69,3 +69,18 @@ test('a family-only CLI output cannot manufacture the date of a requested snapsh
   l.add({type:'assistant',message:{model:pinned}}, 1200)
   expect(l.read()?.command?.proof).toMatchObject({model:pinned,kind:'run'})
 })
+
+test('only an explicit context window proves the requested runtime selection', () => {
+  for (const label of ['Opus 5.5 (1m context)', opus+'[1m]']) {
+    const l = log()
+    l.user('<command-name>/model</command-name><command-args>'+opus+'[1m]</command-args>')
+    l.user('<local-command-stdout>Set model to `'+label+'`</local-command-stdout>')
+    expect(l.read()?.command?.proof).toMatchObject({model:opus,window:'1m',kind:'set'})
+  }
+  const l = log()
+  l.user('<command-name>/model</command-name><command-args>'+opus+'[1m]</command-args>')
+  l.add({type:'api-request',params:{model:opus}},1200)
+  expect(l.read()?.command?.proof).toBeNull()
+  l.add({type:'api-request',params:{model:opus+'[1m]'}},1300)
+  expect(l.read()?.command?.proof).toMatchObject({model:opus,window:'1m',kind:'run'})
+})

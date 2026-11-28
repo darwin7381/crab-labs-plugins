@@ -1,13 +1,19 @@
 // The same command/output pairing is used for the incremental main transcript and a batch of CLI records.
-import { labelModel, sameModel, validModel } from './switch-picker.ts'
+import { labelModel, modelWindow, sameModel, validModel } from './switch-picker.ts'
 
-export type ModelEvidence = { model: string; at: number; pos: number; kind: 'set' | 'run' }
+export type ModelEvidence = { model: string; at: number; pos: number; kind: 'set' | 'run'; window?: string }
 type Command = { value: string; at: number; pos: number; injected: boolean; before?: string; proof: ModelEvidence | null; ran: boolean; output?: string }
 export const aliasSelection = /^(default|opus|sonnet|haiku|fable|opusplan)(?:\[1m\])?$/i
 export function selectionMatches(value: string, model: string): boolean {
   const id = value.toLowerCase().replace(/\[\d+[mk]\]$/, '')
   if (/-\d{8}$/.test(id)) return id === model
   return sameModel(id, model) || (/^(opus|sonnet|fable|haiku)$/.test(id) && model.startsWith('claude-' + id + '-'))
+}
+/** A runtime selection includes its context window. Restart settings and wall facts use the API model alone. */
+export function provenSelection(value: string, proof: ModelEvidence): boolean {
+  if (modelWindow(value) !== proof.window) return false
+  const base = value.toLowerCase().replace(/\[\d+[mk]\]$/, '')
+  return base === 'default' || (aliasSelection.test(base) ? selectionMatches(base, proof.model) : base === proof.model)
 }
 function apiId(value: unknown): string | null {
   if (!validModel(value) || aliasSelection.test(value) || /^(synthetic|unknown|none)$/i.test(value)) return null
@@ -17,6 +23,7 @@ function apiId(value: unknown): string | null {
 export class ModelRecords {
   current: ModelEvidence | null = null
   command: Command | null = null
+  failure: { pos: number; command: Command } | null = null
   localPos = 0
   private awaitingOutput = false
   record(r: any, pos: number, issued?: (value: string, at: number) => boolean): void {
@@ -41,10 +48,10 @@ export class ModelRecords {
       const cmd = this.command
       if (!cmd || !this.awaitingOutput || at < cmd.at) return
       this.awaitingOutput = false
-      if (text.startsWith('<local-command-stderr>')) { this.command = null; return }
+      if (text.startsWith('<local-command-stderr>')) { this.failure = { pos, command: cmd }; this.command = null; return }
       if (!text.startsWith('<local-command-stdout>')) return
       const hit = /^<local-command-stdout>(Set model to (?:`([^`]+)`|([^<]+?)))(?: and saved[^<]*)?<\/local-command-stdout>$/i.exec(text.trim())
-      const label = hit && labelModel(hit[2] ?? hit[3])
+      const raw = hit && (hit[2] ?? hit[3]), label = raw && labelModel(raw)
       const requested = !cmd.value || cmd.value === 'default' || (label && (selectionMatches(cmd.value, label) ||
         (!/-\d{8}$/.test(label) && sameModel(cmd.value, label))))
       if (!label || !apiId(label) || !requested) {
@@ -53,23 +60,27 @@ export class ModelRecords {
       }
       // A family display label cannot prove which dated snapshot the CLI used.
       if (/-\d{8}$/.test(cmd.value.replace(/\[\d+[mk]\]$/i, '')) && !selectionMatches(cmd.value, label)) return
-      const model = label
-      cmd.proof = { model, at, pos, kind: 'set' }
+      const model = apiId(label)!, window = modelWindow(raw!)
+      const result: ModelEvidence = { model, at, pos, kind: 'set', ...(window ? {window} : {}) }
+      if (cmd.value && !provenSelection(cmd.value, result) && !/^opusplan(?:\[1m\])?$/i.test(cmd.value)) return
+      cmd.proof = result
       cmd.output = text.slice('<local-command-stdout>'.length, -'</local-command-stdout>'.length).replaceAll('`', '')
       if (at >= (this.current?.at ?? 0)) this.current = cmd.proof
       return
     }
-    const model = apiId(r.type === 'assistant' ? r.message?.model : r.type === 'api-request' || r.subtype === 'api-request' ? r.params?.model : null)
+    const raw = r.type === 'assistant' ? r.message?.model : r.type === 'api-request' || r.subtype === 'api-request' ? r.params?.model : null
+    const model = apiId(raw)
     if (!model || at < (this.current?.at ?? 0)) return
-    this.current = { model, at, pos, kind: 'run' }
+    const window = modelWindow(raw)
+    this.current = { model, at, pos, kind: 'run', ...(window ? {window} : {}) }
     const cmd = this.command
     if (cmd && at >= cmd.at) {
       this.awaitingOutput = false
       cmd.ran = true
       if (cmd.proof && !selectionMatches(cmd.proof.model, model)) { this.command = null; return }
       if (!cmd.proof) {
-        if (cmd.value && (selectionMatches(cmd.value, model) || cmd.value === 'default')) cmd.proof = this.current
-        else this.command = null
+        if (cmd.value && provenSelection(cmd.value, this.current)) cmd.proof = this.current
+        else if (!cmd.value || !selectionMatches(cmd.value, model)) this.command = null
       }
     }
   }
