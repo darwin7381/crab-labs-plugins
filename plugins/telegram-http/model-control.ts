@@ -1,0 +1,183 @@
+import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
+import { isClaudeCmd } from './duty-officer.ts'
+import type { ModelMain, Snap } from './pane-look.ts'
+import { afterMark, MainModelTranscript, matchesModel, selection, transcriptMark, validModel } from './model-transcript.ts'
+
+type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm'; description: string; target?: string; options?: MenuOption[]; choice?: number }
+type Pane = Screen & { id: string }
+const noPane = '找不到唯一的主對話 tmux pane'
+const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
+
+export function modelScreen(snap: Snap, busy = false): Screen {
+  if (snap.inMode || !isClaudeCmd(snap.cmd)) return { kind: 'blocked', description: '主對話沒有停在 Claude Code 輸入畫面' }
+  const { st, box, below } = regionParts(snap.visible)
+  const prompt = /^\s*❯(?:\s|$)/.test(box[0] ?? '')
+  const facts = screenFacts(snap.visible, snap.visibleAnsi, { has_input_box: prompt })
+  // This modal has no footer, including when No has the cursor. Read only the
+  // visible dialog below its border, so an earlier question cannot name its target.
+  if (!prompt) {
+    const lines = snap.visible.trimEnd().split('\n')
+    const border = lines.findLastIndex(l => /^\s*[─━▔]{8,}/.test(l))
+    const dialog = lines.slice(border + 1)
+    const { options, first } = menuOptions(dialog)
+    const question = dialog.slice(0, first).join(' ').replace(/\s+/g, ' ').trim()
+    const cached = /This conversation is cached for the current model\. Switching to (.+?) means the full history gets re-read/i.exec(question)
+    if ((/^Switch model\?(?: |$)/i.test(question) || /^This conversation is cached for the current model\./i.test(question) && cached) && options[0]?.n === 1 && options[1]?.n === 2 &&
+        options.length === 2 && /^No,\s*go back$/i.test(options[1].text)) {
+      const yes = /^Yes, switch to (.+)$/i.exec(options[0].text)?.[1]
+      const label = yes ?? (/^Yes$/i.test(options[0].text) ? cached?.[1] : undefined)
+      const target = label && (!cached || !yes || selection(cached[1]!)?.id === selection(yes)?.id) ? label : undefined
+      return { kind: 'confirm', description: '換模型確認框（' + (target ?? '目標不明') + '）', target, options, choice: 0 }
+    }
+  }
+  if (facts.menu_open) {
+    const choice = facts.options.findIndex(o => stopLabel.test(o.text))
+    if (facts.menu_kind === 'usage_limit_options' && choice >= 0 && facts.options.some(o => o.cursor)) {
+      return { kind: 'limit', description: '用量上限選單', choice, options: facts.options }
+    }
+    return { kind: 'blocked', description: facts.question.split('\n')[0] || facts.options[0]?.text || '其他選單' }
+  }
+  if (facts.input_typed) return { kind: 'blocked', description: '輸入框已有文字' }
+  if (busy || screenActivity(st).busy || below.some(l => l.includes('Press up to edit queued messages'))) {
+    return { kind: 'busy', description: '回合進行中' }
+  }
+  if (prompt && facts.input_typed === false) return { kind: 'idle', description: '空白輸入框' }
+  return { kind: 'blocked', description: '無法辨識的畫面' }
+}
+
+type IO = {
+  main: () => ModelMain | null
+  look: (main: ModelMain) => Promise<Snap | null>
+  type: (pane: string, command: string) => Promise<void>
+  key: (pane: string, key: string) => Promise<void>
+  idleMs: number; verifyMs: number
+}
+
+export class MainModelControl {
+  private closing?: { pane: string; work: Promise<boolean> }
+  private stoppedPane?: string
+  constructor(private io: IO, private transcript: MainModelTranscript) {}
+
+  current() { return this.transcript.read(this.io.main()?.transcript ?? null) }
+
+  private same(main: ModelMain) {
+    const now = this.io.main()
+    return now?.sessionId === main.sessionId && now.pid === main.pid && now.transcript === main.transcript
+  }
+  private async pane(main: ModelMain): Promise<Pane | null> {
+    const snap = await this.io.look(main)
+    const now = this.io.main()
+    if (!snap?.paneId || !now || now.pid !== main.pid || now.sessionId !== main.sessionId || now.transcript !== main.transcript) return null
+    const screen = modelScreen(snap, now.busy)
+    if (screen.kind !== 'limit' && this.stoppedPane === snap.paneId) this.stoppedPane = undefined
+    return { ...screen, id: snap.paneId }
+  }
+
+  // Both the watch and a /model at a limit use this one press. Re-read the
+  // selected label after moving the cursor, before sending Enter.
+  private async choose(main: ModelMain, p: Pane, allowed: (p: Pane) => boolean): Promise<boolean> {
+    const step = async (): Promise<Pane | null> => {
+      const live = await this.pane(main)
+      return live?.id === p.id && allowed(live) ? live : null
+    }
+    let live = await step()
+    if (!live) return false
+    const opts = live.options!, cursor = opts.findIndex(o => o.cursor), distance = live.choice! - cursor
+    if (cursor < 0) return false
+    for (let n = 0; n < Math.abs(distance); n++) {
+      await this.io.key(p.id, distance < 0 ? 'Up' : 'Down')
+      await Bun.sleep(100)
+      live = await step()
+      if (!live || live.options?.findIndex(o => o.cursor) !== cursor + (n + 1) * Math.sign(distance)) return false
+    }
+    if (!live.options?.[live.choice!]?.cursor) return false
+    await this.io.key(p.id, 'Enter')
+    return true
+  }
+  private stopLimit(main: ModelMain, p: Pane): Promise<boolean> {
+    if (this.closing?.pane === p.id) return this.closing.work
+    if (this.stoppedPane === p.id) return Promise.resolve(false)
+    const work = this.choose(main, p, s => s.kind === 'limit').then(pressed => {
+      if (pressed) this.stoppedPane = p.id
+      return pressed
+    }).finally(() => { this.closing = undefined })
+    this.closing = { pane: p.id, work }
+    return work
+  }
+  async dismissLimit(): Promise<'ok' | 'gone' | 'stuck'> {
+    const main = this.io.main()
+    if (!main) return 'gone'
+    const p = await this.pane(main)
+    if (p?.kind !== 'limit') return 'gone'
+    await this.stopLimit(main, p)
+    for (let n = 0; n < 6; n++) {
+      await Bun.sleep(400)
+      if ((await this.pane(main))?.kind !== 'limit') return 'ok'
+    }
+    return 'stuck'
+  }
+  async poll() {
+    const main = this.io.main()
+    if (!main) return
+    this.transcript.read(main.transcript)
+    const p = await this.pane(main)
+    if (p?.kind === 'limit') await this.stopLimit(main, p)
+  }
+
+  async request(value: string, waiting: (msg: string) => Promise<void>): Promise<string> {
+    if (!validModel(value)) return '沒送：模型代號無效'
+    const main = this.io.main()
+    if (!main) return '沒送：' + noPane
+    const timeout = Date.now() + this.io.idleMs
+    let told = false, stopped = false, submitted = false, description = noPane
+    try {
+      let p: Pane | null
+      for (;;) {
+        p = await this.pane(main)
+        if (!p) return '沒送：' + noPane
+        if (p.kind === 'idle') break
+        if (p.kind === 'limit' && !stopped) {
+          await this.stopLimit(main, p)
+          stopped = true
+          await Bun.sleep(400)
+          continue
+        }
+        if (p.kind !== 'busy' || Date.now() >= timeout) return '沒送：畫面上是' + p.description
+        if (!told) { told = true; await waiting('正在等這個回合結束') }
+        await Bun.sleep(400)
+      }
+      // Mark immediately before the same send-keys + Enter used for /clear.
+      // A fast local command can append its proof before tmux returns.
+      const mark = transcriptMark(main.transcript)
+      await this.io.type(p.id, '/model ' + value)
+      submitted = true
+      const deadline = Date.now() + this.io.verifyMs
+      const proof = () => {
+        const hit = this.same(main) && this.transcript.read(main.transcript)
+        return hit && afterMark(hit, mark) && hit.at <= deadline && matchesModel(value, hit) ? hit : null
+      }
+      let answered = false
+      const correct = (s: Pane) => {
+        const named = s.target && selection(s.target)
+        return s.kind === 'confirm' && !!named && matchesModel(value, named)
+      }
+      do {
+        const hit = proof()
+        if (hit) return '✅ 主對話已切換為 ' + hit.id
+        const live = await this.pane(main)
+        description = live?.description ?? noPane
+        if (live?.id === p.id && live.kind === 'confirm') {
+          if (!correct(live)) break
+          if (!answered && Date.now() < deadline) {
+            answered = true
+            await this.choose(main, live, s => Date.now() < deadline && correct(s))
+          }
+        }
+        await Bun.sleep(Math.min(300, Math.max(0, deadline - Date.now())))
+      } while (Date.now() < deadline)
+      const last = proof()
+      if (last) return '✅ 主對話已切換為 ' + last.id
+      return '沒換成，畫面上是' + description
+    } catch (e) { return (submitted ? '沒換成，畫面上是' + description + '。' : '沒送：') + (e instanceof Error ? e.message : String(e)) }
+  }
+}

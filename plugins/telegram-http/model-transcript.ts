@@ -91,7 +91,7 @@ export class MainModelTranscript {
   private initial?: Mark
   constructor(private manifest: string, private tmux: string, initialPath: string | null,
     private report: (error: unknown) => void) {
-    if (initialPath) this.initial = transcriptMark(initialPath)
+    if (initialPath) try { this.initial = transcriptMark(initialPath) } catch (e) { this.report(e) }
   }
 
   read(path: string | null): ModelChange | null {
@@ -108,7 +108,10 @@ export class MainModelTranscript {
           ;({ hit, completeThrough } = lastChange(fd, end, from))
         } finally { closeSync(fd) }
       }
-      if (!same) { this.current = null; this.pending = null }
+      if (!same) {
+        this.current = null; this.pending = null
+        if (prev) this.initial = undefined
+      }
       if (hit) {
         this.current = hit
         // The initial EOF excludes history even when rows share a timestamp. If the main

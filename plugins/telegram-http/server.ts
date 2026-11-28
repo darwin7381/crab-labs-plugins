@@ -32,7 +32,7 @@ import { join, extname, sep, dirname, basename } from 'path'
 import { spawnSync } from 'child_process'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'http'
 import {
-  handleControlSlash,
+  handleControlSlash, configureMainModel,
   handleCallbackData,
   isControlEnabled,
   controlCommandsForBotApi, sharedTuiCommands,
@@ -65,7 +65,7 @@ import { opsRecipients } from './ops-recipients.ts'
 import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
 import { ScreenStatus, Since, composeRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
-import { PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
+import { MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
 import { ItemPeek, itemRef, type ItemRef, type InboxItem } from './onsen-items.ts'
@@ -589,7 +589,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   const reply = (msg: string, opts?: ReplyOptions) => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
   const name = user || userId
   if (item) {
-    const control = isControlEnabled() && (sharedTuiCommands().includes(cmd) || controlCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/kill-stuck', '/sessions', '/list'].includes(cmd))
+    const control = (CONNECTOR && cmd === '/model') || isControlEnabled() && (sharedTuiCommands().includes(cmd) || controlCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/kill-stuck', '/sessions', '/list'].includes(cmd))
     if (!control && !['/start', '/help', '/status', '/main', '/lanes'].includes(cmd)) return false
     if (!itemReceiver || !(await itemReceiver.receive([item])).given.has(item.onsen_item_id)) throw new Error('command item not available')
   }
@@ -605,7 +605,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
         return true
       }
       if (Lanes.LANES_ON && cmd === '/lanes') { await reply(await Lanes.lanesCommand(t, name)); return true }
-      if (isControlEnabled() && await handleControlSlash(t, String(HTTP_PORT), reply, { ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
+      if ((isControlEnabled() || (CONNECTOR && cmd === '/model')) && await handleControlSlash(cmd === '/model' ? t.replace(/^\S+/, cmd) : t, String(HTTP_PORT), reply, { ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply) !== false) return true
       return false
     }), h => h !== false)
@@ -3091,6 +3091,7 @@ function ownLookFor(tmux: string): ((t: string) => Promise<string>) | undefined 
 }
 /** WO-168: how old a look of the own pane the lanes' main-wall probe takes (it looks right before it presses: a fresh one) */
 const MAIN_PICKER_LOOK_MS = 250
+let connectorModels: ReturnType<typeof configureMainModel> | undefined
 if (isControlEnabled() || isRoamerEnabled()) {
   dutyOfficer = new DutyOfficer({
     // WO-168: its own pane through the record's capture and the record (no capture of its own there); roamer panes as before
@@ -4224,7 +4225,7 @@ if (Lanes.LANES_ON) {
       // a look that failed throws (inspectMainMenu: 「main pane not readable」), never an empty screen
       capture: () => ownPaneReader ? ownPaneReader.fresh(MAIN_PICKER_LOOK_MS).then(l => { if (!l) throw new Error('the main\'s pane could not be read'); return l.visible }) : capturePane(process.env.CHANNEL_BOT_TMUX_SESSION!),
       detect: detectStartupPicker,
-      drive: (idx: number, key: string) => driveStartupPicker(process.env.CHANNEL_BOT_TMUX_SESSION!, idx, key, ownLookFor(process.env.CHANNEL_BOT_TMUX_SESSION!)),   // WO-168: through the one capture
+      drive: (idx: number, key: string) => connectorModels ? connectorModels.dismissLimit() : driveStartupPicker(process.env.CHANNEL_BOT_TMUX_SESSION!, idx, key, ownLookFor(process.env.CHANNEL_BOT_TMUX_SESSION!)),   // WO-168: through the one capture
       // WO-168 item 5: 「選項已再傳給你」 is kept by the duty officer when it watches the main's pane (its open question again, or the menu put to Joey now:
       // an Onsen Action, and Telegram buttons on a roamer); the startup-picker it used to re-arm skips that pane, so the sentence went out with no buttons
       rearm: () => {
@@ -4409,6 +4410,35 @@ if (Lanes.LANES_ON) {
       pending: () => onsen.pendingBytes(),
     })
     log('info', `lanes: threads of ${self} go to Onsen (${onsen.cfg.base}/threads/events, through the spool); the start handshake runs once the spool is sent`)
+  }
+}
+
+// The model journal follows only the identified main. Reading its transcript is
+// independent of whether the TUI is visible, busy, or has an active TG command.
+function registeredModelMain(): ModelMain | null {
+  const gen = Lanes.LANES_ON ? Lanes.mainGenRow() : null
+  const expected = Lanes.LANES_ON ? Lanes.mainSessionId() : null
+  const dir = process.env.CHANNEL_BOT_PROJECTS_DIR || TRANSCRIPT_DIR
+  const path = gen && Lanes.mainTranscriptFile(dir)
+  const hook = expected && path && basename(path) === expected + '.jsonl'
+    ? { sessionId: expected, pid: Number(gen!.pid), transcript: path } : undefined
+  const entry = registry.modelMain(expected, hook)
+  if (!entry || !/^[\w-]+$/.test(entry.sessionId)) return null
+  return { sessionId: entry.sessionId, pid: entry.pid, paneId: /(%\d+)$/.exec(entry.tmux ?? '')?.[1],
+    transcript: entry.transcript ?? join(dir, entry.sessionId + '.jsonl'), busy: gen?.state === 'in_turn' || entry.status === 'busy' }
+}
+if (CONNECTOR) {
+  const report = (e: unknown) => log('warn', `model control: ${e instanceof Error ? e.message : e}`)
+  const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report)
+  if (ownPaneTmux) {
+    let reading = false
+    const poll = () => {
+      if (reading) return
+      reading = true
+      void control.poll().catch(report).finally(() => { reading = false })
+    }
+    poll()
+    setInterval(poll, 1000).unref()
   }
 }
 // Onsen step 3 (WO-143): what the daemon already knows, recorded as facts (onsen-status.ts). Recording off for this agent: nothing (no timer, no tap).

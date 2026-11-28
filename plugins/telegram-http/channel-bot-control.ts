@@ -32,12 +32,15 @@
 import {
   readdirSync, readFileSync, statSync, existsSync, writeFileSync, openSync, readSync, closeSync,
 } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
+import { MainModelControl } from './model-control.ts'
+import { MainModelTranscript, matchesModel } from './model-transcript.ts'
+import type { MainPaneBinding, ModelMain } from './pane-look.ts'
 
 // ---- env-var configuration -----------------------------------------------
 
@@ -319,6 +322,18 @@ const SWITCH_IDLE_WAIT_MS = 10 * 60_000
 const SWITCH_VERIFY_MS = 45_000
 /** Hard cap on the whole orchestration, idle-wait included. */
 const SWITCH_TOTAL_CAP_MS = 12 * 60_000
+
+// The connector has a registered main and a tier manifest. A roaming client keeps its
+// existing per-target controls. Both the typed command and a picker tap enter here.
+let mainModel: MainModelControl | undefined
+export function configureMainModel(main: () => ModelMain | null, binding: MainPaneBinding, manifest: string,
+  report: (e: unknown) => void): MainModelControl {
+  const transcript = new MainModelTranscript(manifest, TMUX_SESSION, main()?.transcript ?? null, report)
+  mainModel = new MainModelControl({ main, look: m => binding.look(m),
+    type: (pane, command) => tmuxSendKeys(command, pane), key: (pane, key) => tmuxSendCtrlKey(key, pane),
+    idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
+  return mainModel
+}
 
 /** Strip context-window suffixes like `[1m]` and lowercase, for comparisons. */
 function normalizeModelId(v: string): string {
@@ -1328,10 +1343,11 @@ export async function forwardSharedTuiSlash(
         // 2026-07-10: "選單要能看出目前是哪個模型").
         const isFixed = tmuxName === TMUX_SESSION
         const cbSuffix = isFixed ? '' : `@${tmuxHash6(tmuxName)}`
-        const current = detectCurrentModel(projectsDirOverride, tmuxName)
-        const curNorm = current ? normalizeModelId(current.id) : null
+        const ctl = isFixed ? mainModel : undefined
+        const observed = ctl?.current()
+        const current = ctl ? (observed && { id: observed.id, source: '主對話最後一次換模型的紀錄' }) : detectCurrentModel(projectsDirOverride, tmuxName)
         const keyboard: InlineButton[][] = modelChoices().map(c => {
-          const isCur = curNorm !== null && c.value !== 'default' && normalizeModelId(c.value) === curNorm
+          const isCur = observed ? matchesModel(c.value, observed) : !!current && c.value !== 'default' && normalizeModelId(c.value) === normalizeModelId(current.id)
           return [{ text: isCur ? `✅ ${c.label}（目前）` : c.label, callback_data: `model:${c.value}${cbSuffix}` }]
         })
         const curLine = current
@@ -1387,6 +1403,11 @@ export async function forwardSharedTuiSlash(
         return true
       }
       switchInFlight.set(tmuxName, `${cmd} ${args}`)
+      if (cmd === '/model' && mainModel && tmuxName === TMUX_SESSION) {
+        void mainModel.request(args, replyToTg).then(msg => replyToTg(msg))
+          .catch(err => console.error('model control:', err)).finally(() => switchInFlight.delete(tmuxName))
+        return true
+      }
       // 2026-07-10 (P1/P4 rework): do NOT type immediately — claude 2.1.206
       // queues a mid-turn slash as a chat message instead of executing it, and
       // the confirm picker can appear only after the current turn ends (past
@@ -2044,12 +2065,16 @@ export async function handleControlSlash(
   replyToTg: (msg: string, opts?: ReplyOptions) => Promise<void>,
   hooks?: ClearHooks,   // Onsen step 2 (WO-142): /clear draws Joey's restart line first
 ): Promise<boolean> {
-  if (!isControlEnabled()) return false
   const trimmed = text.trim()
   if (!trimmed.startsWith('/')) return false
   const [rawCmd, ...rest] = trimmed.split(/\s+/)
   const cmd = rawCmd.toLowerCase()
   const args = rest.join(' ').trim()
+  if (!isControlEnabled()) {
+    if (cmd !== '/model' || !mainModel) return false
+    await replyToTg('沒送：找不到主對話 tmux pane')
+    return true
+  }
 
   const tryRun = async (label: string, fn: () => Promise<void>): Promise<void> => {
     try { await fn() } catch (err) {
