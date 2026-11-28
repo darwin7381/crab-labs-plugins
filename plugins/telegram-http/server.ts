@@ -1920,7 +1920,7 @@ async function applyPermissionControl(p: PermPrompt, h: Onsen.ActionHandle, c: O
 //    another menu or none (two looks) is on its pane. Roamer targets: only menus (their permission prompts are not tied to a pane here)
 /** a menu as the relay found it (startup-picker.ts SurfaceSpec.picker) */
 type PickerSpec = NonNullable<SurfaceSpec['picker']>
-type PickerAsk = PickerSpec & { h: Onsen.ActionHandle; opened: number; ended: boolean; pressing?: boolean }
+type PickerAsk = PickerSpec & { h: Onsen.ActionHandle; opened: number; ended: boolean; pressing?: boolean; driving?: boolean }
 /** tmux → the menu on it this daemon asked about in Onsen (the newest) */
 const pickerAsks = new Map<string, PickerAsk>()
 const PICKER_PERM_GRACE_MS = Number(process.env.ONSEN_PICKER_PERM_GRACE_MS) || 2000
@@ -1980,6 +1980,20 @@ function openPickerAsk(pk: PickerSpec, title: string): void {
   pickerAsks.set(pk.tmux, { ...pk, h, opened: Date.now(), ended: false })
   log('info', `startup picker '${pk.key}' on pane ${pk.tmux}: asked in Onsen as an Action (${options.length} options)`)
 }
+function expirePicker(pa: PickerAsk): void {
+  if (pa.ended || pa.driving) return
+  pa.ended = true
+  const note = '無法持續確認是原來那一次提問，已取消這個按鈕。請從目前的選單重新選擇。'
+  onsenActions?.cancel(pa.h, note)
+  if (pa.pressing) void ownerSay('system:control', note).catch(e => log('warn', String(e)))
+  rearmStartupPicker(pa.tmux)
+}
+/** The saved pane may still be observed while registry identity is unresolved. It cannot receive keys. */
+async function observeOriginalPicker(pa: PickerAsk): Promise<void> {
+  if (pa.ended || pa.driving) return
+  const text = pa.paneId ? await capturePane(pa.paneId).catch(() => '') : ''
+  if (!samePicker(pa, detectStartupPicker(text))) expirePicker(pa)
+}
 /** a press in Onsen on a menu's Action: the keys pressed as a Telegram tap presses them (the same menu still on the pane, or nothing), then applied */
 async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen.ActionControl): Promise<boolean> {
   const acts = onsenActions!
@@ -2000,8 +2014,10 @@ async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen
         if (!live) throw Error('找不到主對話那一格')
         return live.paneId === id && live.mainSessionId === pa.mainSessionId && live.mainPid === pa.mainPid ? live.visible : ''
       }
-      if (own && CONNECTOR) await waitForActionMain(c.action_id, () => !pa.ended)
-      if (!pa.ended) res = await driveStartupPicker(pa.paneId, idx, pa.key, capture, pa)
+      if (own && CONNECTOR) await waitForActionMain(c.action_id, () => !pa.ended, () => observeOriginalPicker(pa))
+      if (pa.ended) return false
+      pa.driving = true
+      res = await driveStartupPicker(pa.paneId, idx, pa.key, capture, pa)
     }
   }
   catch (e) {
@@ -2014,7 +2030,7 @@ async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen
   finally { pa.ended = true; pa.pressing = false }
   if (res === 'gone') {
     log('info', `startup picker '${pa.key}' on pane ${pa.tmux}: ${c.option_id} pressed in Onsen (action ${c.action_id}), but the menu is not there any more: nothing pressed, cancelled`)
-    acts.cancel(h, '選單已經不在畫面上了（在別處選過、逾時、或畫面已變），沒有按')
+    acts.cancel(h, '無法確認仍是原來那一次提問，請從目前的選單重新選擇。')
     return false
   }
   if (res === 'stuck') {
@@ -2042,11 +2058,8 @@ function paneObserved(t: PickerTarget, picker: DetectedPicker | null, at: number
     absent: key ? [] : [...(was?.absent ?? []), at].slice(-4) }
   paneLooks.set(t.tmux, look)
   const pa = pickerAsks.get(t.tmux)
-  if (pa && !pa.ended && !pa.pressing && ((picker && (was?.absent.length || !samePicker(pa, picker) || pa.paneId !== pin.paneId || pa.mainSessionId !== pin.mainSessionId || pa.mainPid !== pin.mainPid)) || look.absent.length >= 2)) {
-    pa.ended = true
-    log('info', `startup picker '${pa.key}' on pane ${t.tmux}: ${key ? 'another menu is up now' : 'no menu on the screen any more'}; its Action is cancelled`)
-    onsenActions?.cancel(pa.h, key ? '畫面換了一個選單，這個已經不在了，沒有按' : '選單已經不在畫面上了（在畫面上選過，或逾時），沒有按')
-  }
+  if (pa && (!samePicker(pa, picker) || pa.paneId !== pin.paneId || pa.mainSessionId !== pin.mainSessionId ||
+      pa.mainPid !== pin.mainPid)) expirePicker(pa)
   if (!ownPane() || t.tmux !== ownPane()) return
   if (!key) {
     if (look.absent.length < 2) return
@@ -3177,7 +3190,7 @@ let ownRecordOf: ((l: PaneLook) => { view: OnsenStatus.StatusView; hash: string 
 /** WO-168 × WO-197: how old a look of the own pane the startup-picker's observer takes (the record looks every second; a fresher one is not asked for) */
 const PICKER_OWN_LOOK_MS = 1000
 const waitingActionPanes = new Map<string, Promise<PaneLook | null>>()
-async function waitForActionMain(id: string, pending = () => true): Promise<PaneLook | null> {
+async function waitForActionMain(id: string, pending = () => true, observe?: () => Promise<void>): Promise<PaneLook | null> {
   const live = await ownControlLook(0)
   if (live || !pending()) return live
   const joined = waitingActionPanes.get(id)
@@ -3186,6 +3199,8 @@ async function waitForActionMain(id: string, pending = () => true): Promise<Pane
     await ownerSay('system:control', '🕐 找不到主對話那一格，正在等主對話確認，等到就核對原來的選擇。')
     while (pending()) {
       await Bun.sleep(1000)
+      await observe?.()
+      if (!pending()) return null
       const pane = await ownControlLook(0)
       if (pane) return pane
     }
@@ -3276,7 +3291,12 @@ if (isControlEnabled() || isRoamerEnabled()) {
     // sees the own pane (Actions and the channel's permission prompts closed when they leave the screen) through the one capture
     skip: tmux => !(tmux === ownPaneTmux && releasedLimitKey) && (dutyOfficer?.handles(tmux) ?? false),
     capture: async tmux => {
-      if (ownPaneReader && tmux === ownPaneTmux) return await ownControlLook(PICKER_OWN_LOOK_MS) ?? ''
+      if (ownPaneReader && tmux === ownPaneTmux) {
+        const live = await ownControlLook(PICKER_OWN_LOOK_MS)
+        const prior = pickerAsks.get(tmux)
+        if (!live && prior) await observeOriginalPicker(prior)
+        return live ?? ''
+      }
       const paneId = await controlPaneId(tmux).catch(() => null)
       return paneId ? { paneId, visible: await capturePane(paneId) } : ''
     },
