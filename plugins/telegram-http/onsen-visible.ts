@@ -125,9 +125,16 @@ export function statusLine(v: StatusView, sinceMs: number, now = Date.now()): st
   }
   if (v.state === 'starting') return `⚪ 啟動中${since}`                  // WO-165 A (Jev reads the screen)
   if (v.state === 'idle') {
-    // WO-165 A: what Jev's reading adds to idle (background work the program counted on the screen; a turn just interrupted)
     const b = d.background && typeof d.background === 'object' ? d.background : null
-    const bg = b ? [Number(b.agents) > 0 ? `${Number(b.agents)} 隻子 agent` : '', Number(b.shells) > 0 ? `${Number(b.shells)} 個 shell` : '',
+    const count = Number(b?.agents), details: string[] = []
+    for (const a of Array.isArray(b?.agent_details) ? b.agent_details.slice(0, Math.min(2, count)) : []) {
+      const name = typeof a?.description === 'string' ? a.description.replace(/\s+/g, ' ').trim().slice(0, 200) : ''
+      const last = Date.parse(a?.last_activity_at ?? '')
+      const label = [name, Number.isFinite(last) ? `最後動作 ${tpe(last)}` : ''].filter(Boolean).join('，')
+      if (label) details.push(label)
+    }
+    const names = details.length ? `（${details.join('、')}${count > 1 ? `等 ${count} 隻` : ''}）` : ''
+    const bg = b ? [count > 0 ? `${count} 隻子 agent${names}` : '', Number(b.shells) > 0 ? `${Number(b.shells)} 個 shell` : '',
       Number(b.monitors) > 0 ? `${Number(b.monitors)} 個 monitor` : ''].filter(Boolean).join('、') : ''
     return bg ? `🟢 閒置${since}：背景還有 ${bg}` : d.interrupted ? `🟢 閒置${since}：剛被中斷` : `🟢 閒置${since}`
   }

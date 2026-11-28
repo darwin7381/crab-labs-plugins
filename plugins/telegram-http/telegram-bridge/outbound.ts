@@ -20,7 +20,7 @@
 //   observation     the pinned status message of that DM (onsen-visible.ts StatusPin: sent and pinned silently once, then edited at most every
 //                   5 s); only the newest of a batch; one older than 15 min dropped
 //   restart_line, thread, commands: stage-two.ts (DrawDeps.extra)
-import type { Agent } from './agent.ts'
+import { statusView, type Agent } from './agent.ts'
 import { retryable, errSaid, type OnsenClient } from './onsen.ts'
 import type { Progress, RetryRec, StateStore } from './state.ts'
 import { editText, labelParts, MAX_CHUNK_LIMIT, sendTextParts, type Button } from './tg-format.ts'
@@ -97,7 +97,8 @@ export class Drawer {
         case 'action_resolved': return await this.drawResolved(a, item)
         case 'observation': {
           if (this.now() - Date.parse(item.at) > OLD_MS) return
-          a.observe(String(item.chat), item.status, item.at)
+          const chat = String(item.chat)
+          a.observe(chat, await this.pinStatus(a, chat, item.status), item.at)
           return
         }
         default:
@@ -106,6 +107,30 @@ export class Drawer {
           this.d.log('warn', `feed item ${item.seq}: type ${item.type} is not drawn by this version`)
       }
     } catch (e) { this.d.log('warn', `${a.member}: drawing feed item ${item.seq} (${item.type}) in chat ${item.chat} failed: ${errText(e)}`) }
+  }
+
+  /** The v1 observation carries counts only. The same connector reports the descriptions in /status/batch.
+   * Join on member, count and transcript activity time so an older row cannot name a different child. */
+  private async pinStatus(a: Agent, chat: string, status: any): Promise<any> {
+    const count = status?.background?.agents
+    if (!(count > 0) || !a.pinAllowed(chat)) return status
+    const view = statusView(status, this.now())?.view
+    if (view?.state !== 'idle' || view.detail.walled) return status
+    const activity = Date.parse(status.last_activity_at)
+    if (!Number.isFinite(activity)) return status
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const r = await this.d.onsen.req('GET', `/status?agent=${encodeURIComponent(a.member)}`, undefined, { root: true, timeoutMs: 1500 }).catch(() => null)
+      if (r?.status !== 200 || !Array.isArray(r.json?.agents)) break
+      const row = r.json.agents.find((s: any) => s.agent === a.member)
+      const bg = row?.detail?.background
+      if (row?.state === 'idle' && bg?.agents === count && Date.parse(row.last_activity_at) === activity) {
+        if (Array.isArray(bg.agent_details)) return { ...status, background: { ...status.background, agent_details: bg.agent_details } }
+        break
+      }
+      // The observation and the status batch travel independently.
+      if (attempt === 0) await Bun.sleep(250)
+    }
+    return status
   }
 
   private conf(a: Agent): { limit: number; mode: 'length' | 'newline'; replyMode: 'off' | 'first' | 'all' } {

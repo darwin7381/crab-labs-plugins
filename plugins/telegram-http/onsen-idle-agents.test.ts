@@ -1,0 +1,67 @@
+import { expect, test } from 'bun:test'
+import { composeRecord, programRecord, regions, Since, type ScreenVerdict } from './screen-status.ts'
+import { changeKey } from './onsen-observation.ts'
+import { SinceTracker, statusLine } from './onsen-visible.ts'
+import { pinLine } from './telegram-bridge/agent.ts'
+import { Drawer } from './telegram-bridge/outbound.ts'
+import { checkObservation } from './test-fixtures/status-v1-check.ts'
+
+const since = Date.parse('2026-11-28T23:12Z'), last = '2026-11-28T23:15:10.000Z'
+const idle = { state: 'idle' as const, last_activity_at: last }
+const judge: ScreenVerdict = { state: 'idle', by: 'jev', menu: 'none', p: 1 }
+const child = { description: '寫 MEXC 只掛單交易程式', last_activity_at: last }
+const one = { agents: 1, agent_details: [child] }, none = { agents: 0, agent_details: [] }
+const quiet = regions(''), waiting = regions('✻ Waiting for 4 background agents to finish')
+const expected = '🟢 閒置（07:12 起）：背景還有 1 隻子 agent（寫 MEXC 只掛單交易程式，最後動作 07:15）'
+
+test('idle with a quiet screen, a stale positive screen, an unreadable transcript, or no screen reader', () => {
+  const sinceMem = new Since()
+  const facts = { idleAgents: () => one, since: (k: string, v: string) => sinceMem.at(k, v, since), now: since }
+  const active = composeRecord(judge, quiet, idle, facts)
+  expect(statusLine(active.view, since)).toBe(expected)
+  expect(active.view.detail?.judged_by).toBe('jev')
+  expect(active.observation.background).toEqual({ agents: 1, shells: 0, tasks: 0, monitors: 0 })
+  expect(checkObservation(active.observation)).toEqual([])
+  const returned = composeRecord({ ...judge, state: 'idle_background_running' }, waiting, idle, { ...facts, idleAgents: () => none })
+  expect(statusLine(returned.view, since)).toBe('🟢 閒置（07:12 起）')
+  expect(returned.observation.background?.agents).toBe(0)
+  expect(returned.observation.sessions[0]?.activity_since).toBe(active.observation.sessions[0]?.activity_since)
+  expect(changeKey(active.observation)).not.toBe(changeKey(returned.observation))
+  const fallback = composeRecord(judge, waiting, idle, { ...facts, idleAgents: () => null })
+  expect(fallback.observation.background?.agents).toBe(4)
+  expect(statusLine(fallback.view, since)).toBe('🟢 閒置（07:12 起）：背景還有 4 隻子 agent')
+  const program = programRecord(idle, facts)
+  expect(statusLine(program.view, since)).toBe(expected)
+  expect(program.observation.background).toEqual({ agents: 1, shells: null, tasks: null, monitors: null })
+  expect(checkObservation(program.observation)).toEqual([])
+  expect(programRecord(idle, { idleAgents: () => null }).observation.background).toBeNull()
+  const busy = composeRecord({ ...judge, state: 'working' }, waiting, idle, { idleAgents() { throw Error('read during a busy turn') } })
+  expect(busy.view.state).toBe('busy')
+  expect(busy.observation.background?.agents).toBe(4)
+})
+
+test('the pin lists the first two descriptions and the total, and keeps the other background counts', () => {
+  const background = { agents: 3, agent_details: [child, { description: '第二\n項', last_activity_at: null }, { description: '第三項' }], shells: 1, monitors: 2 }
+  expect(statusLine({ ...idle, detail: { background } }, since)).toBe('🟢 閒置（07:12 起）：背景還有 3 隻子 agent（寫 MEXC 只掛單交易程式，最後動作 07:15、第二 項等 3 隻）、1 個 shell、2 個 monitor')
+})
+
+test('the bridge joins both reports for the actual pinned line, even with a phrase and no main state change', async () => {
+  const status = { ...programRecord(idle, { now: since, idleAgents: () => one }).observation, phrase: '閒置' }
+  const sinceTracker = new SinceTracker({ now: () => since })
+  const pins: string[] = [], member = 'kot', calls: string[] = []
+  const a = { member, pinAllowed: () => true, observe(_chat: string, st: any) { pins.push(pinLine(st, sinceTracker, since)) } }
+  let row: any = { agent: member, state: 'idle', last_activity_at: last, detail: { background: one } }
+  const drawer = new Drawer({ now: () => since, log() {}, agentOf: () => a, onsen: { async req(_m: string, path: string, _b: unknown, o: any) {
+    expect(o.root).toBe(true)
+    calls.push(path)
+    return { status: 200, json: { agents: row ? [row] : [] } }
+  } } } as any)
+  const draw = (st: any) => drawer.enqueue({ type: 'observation', member, chat: '1', at: last, status: st })
+  await draw(status)
+  await draw({ ...status, background: { ...status.background, agents: 0 } })
+  expect(pins).toEqual([expected, '🟢 閒置（07:12 起）'])
+  expect(calls).toEqual(['/status?agent=kot'])
+  row = { ...row, last_activity_at: new Date(since).toISOString() }
+  await draw(status)
+  expect(pins.at(-1)).toBe('🟢 閒置（07:12 起）：背景還有 1 隻子 agent') // an earlier child's name is never borrowed
+})
