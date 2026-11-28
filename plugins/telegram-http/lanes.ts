@@ -7309,7 +7309,19 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       if (steps) { tok.steps = { marked: steps.length, notDone: steps.filter(x => !x.done).length }; tok.stepList = steps }
       // 002b: a receipt that carries the four-part report goes to the main's digest (notify_main); a bare one stays ledger-only. Tag markup is stripped (B21).
       const rep = cleanReport(a)
-      tok.receipt = { outcome, text: [a.summary, a.happened, a.did, a.promised, a.needs_main].filter(x => typeof x === 'string').join(' ') }
+      const receiptText = [a.summary, a.happened, a.did, a.promised, a.needs_main].filter(x => typeof x === 'string').join(' ')
+      if (takingItems() && itemReceiver) {
+        const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), stripMarkup(receiptText), steps)
+        for (const ev of runEvents(queue.get(tok.evId))) {
+          if (!ev.call_id) continue
+          for (const ref of ev.onsen_items ?? []) {
+            if (ref.kind === 'schedule' || !itemReceiver.claims.owns(ref.onsen_item_id)) continue
+            if (!itemReceiver.claims.recordTurnResult(ref.onsen_item_id, tok.runId, result))
+              return 'Could not record the receipt for Call ' + ev.call_id
+          }
+        }
+      }
+      tok.receipt = { outcome, text: receiptText }
       for (const id of runEventIds(tok)) events.closeAccount(id, outcome)   // WO-177: the receipt closes the run's account (lanes-events.ts closeAccount)
       // 002k (C6): a follow-up run that found what the run before it found ends the chain: the follow-up it scheduled is cancelled
       let chainNote = ''

@@ -25,7 +25,7 @@ const prompt = process.argv[process.argv.indexOf('-p') + 1] ?? ''
 const client = new Client({ name: 'c1-test-lane', version: '1' }, { capabilities: {} })
 await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + process.env.LANES_HTTP_PORT + '/lane-mcp'),
   { requestInit: { headers: { Authorization: 'Bearer ' + process.env.LANE_RUN_TOKEN } } }))
-const call = prompt.includes('C2 scheduled receipt')
+const call = (prompt.includes('C2 scheduled receipt') || prompt.includes('peer receipt'))
   ? { name: 'receipt', arguments: JSON.parse(readFileSync('receipt-input.json', 'utf8')) }
   : prompt.includes('explicit handover')
   ? { name: 'handoff_main', arguments: { text: 'The owner needs the original alert and the pending decision.' } }
@@ -33,6 +33,7 @@ const call = prompt.includes('C2 scheduled receipt')
 const result = await client.callTool(call)
 if (result.isError) throw Error('fixture lane tool failed')
 if (call.name === 'receipt') writeFileSync('scheduler-receipt', JSON.stringify(result.content))
+if (prompt.includes('peer receipt')) await client.callTool({ name: 'notify_joey', arguments: { text: 'The fixture caller was handled.', outcome: 'normal' } })
 if (call.name === 'handoff_main') {
   while (existsSync('hold-after-handoff') && Date.now() < end) await Bun.sleep(30)
 }

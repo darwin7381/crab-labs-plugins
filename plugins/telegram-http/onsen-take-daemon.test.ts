@@ -1818,6 +1818,32 @@ for (const take of [false, true]) test('C2 inbox scheduler start receipt on ' + 
   expect(acks()).toHaveLength(take ? 0 : 1)
 })
 
+test('a peer receipt reaches its Call before the Item completes, including a retry after 202', async () => {
+  const summary = 'Verified the peer snapshot for the caller.'
+  const d = await daemon({}, 200, root => {
+    writeFileSync(join(root, 'receipt-input.json'), JSON.stringify({ outcome: 'done', summary }))
+    const peers = join(root, 'peers.json')
+    writeFileSync(peers, JSON.stringify({ eve: {} }))
+    return { ...scriptedLane(root), LANES_WAKE_DECIDE: 'adam', AGENT_INBOX_REGISTRY: peers }
+  })
+  const id = '8610'
+  d.f.scheduleCalls.set(id, { id, run: '', result: null })
+  d.f.resultStatuses.set(id, [202, 200])
+  const row = d.f.add('peer-result', 'call', { from: 'eve', call_id: id, payload: { text: 'peer receipt', line: 'call', msg_id: 801, logged: true } })
+  await waitFor(() => row.claim?.session_id != null)
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const puts = () => d.f.calls.filter(c => c.path === `/v1/calls/${id}/state`)
+  await waitFor(() => puts().length === 1)
+  expect(row.state).toBe('claimed')
+  await waitFor(() => row.state === 'completed', 12000)
+  expect(puts()).toHaveLength(2)
+  expect(puts()[0]!.key).toBeTruthy()
+  expect(puts()[0]!.key).toBe(puts()[1]!.key)
+  expect(d.f.scheduleCalls.get(id)!.result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: summary } })
+  const completed = d.f.calls.findIndex(c => c.path.endsWith('/' + row.id + '/report') && c.body.outcome === 'completed')
+  expect(completed).toBeGreaterThan(d.f.calls.indexOf(puts()[1]!))
+}, 18000)
+
 for (const [callState, outcome, namedCall] of [
   ['0', 'failed', true], ['1', 'failed', false], ['1', 'nothing-to-do', true],
 ] as const) test(`C2 scheduled receipt ${outcome} supplements the Call, legacy progress ${callState}, named Call ${namedCall}`, async () => {

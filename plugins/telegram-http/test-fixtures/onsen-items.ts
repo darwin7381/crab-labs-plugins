@@ -48,6 +48,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
   const syncTime = () => { if (clock) now = Math.max(now, clock() + skew) }
   const rows = new Map<string, Row>(), writes = new Map<string, { body: unknown; response: Response }>(), terminal = new Map<string, string>()
   const scheduleCalls = new Map<string, { id: string; run: string; result: unknown }>()
+  const resultStatuses = new Map<string, number[]>()
   const creates = new Map<string, { id: string; body: unknown; result: Response }>()
   const takes = new Map<string, { claim: string; body: unknown; result: Response }>()
   // lastClaim: the claim a row's later events and late reports belong to; expired: a lease ran out (true = without a stuck report, settled 55)
@@ -125,6 +126,8 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
       return Response.json({ items: [...scheduleCalls.values()].filter(c => c.run === q.get('ref_value')) })
     const callId = /^\/v1\/calls\/([^/]+)\/state$/.exec(path)?.[1]
     if (callId && req.method === 'PUT') {
+      const forced = resultStatuses.get(callId)?.shift()
+      if (forced && forced !== 200) return detail({}, forced)
       const call = scheduleCalls.get(callId)
       if (!call) return error(404, 'not_found')
       const r = b.result, body = r?.body, files = r?.attachment_file_ids
@@ -299,7 +302,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
     if (key) writes.set(idem, { body: b, response: answer.clone() })
     return answer
   } })
-  return { base: 'http://127.0.0.1:' + server.port, rows, calls, scheduleCalls, history, add, change, now: () => now,
+  return { base: 'http://127.0.0.1:' + server.port, rows, calls, scheduleCalls, resultStatuses, history, add, change, now: () => now,
     advance(ms: number) {
       now += ms; skew += ms; expire()
       // The S4 promise_due notice to the waiter of a self row whose deadline passed while it was still open.
