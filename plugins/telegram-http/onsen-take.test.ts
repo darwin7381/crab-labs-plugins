@@ -2152,6 +2152,31 @@ test('a schedule waits through 4xx and restart for its own result while another 
   expect(client.pendingBytes()).toBe(0)
 })
 
+test('a second claim waits for the first claim’s peer Call result across a restart', async () => {
+  const r = rig(), call = '217', result = { outcome: 'ok', body: { format: 'markdown' as const, text: 'peer receipt from A' } }
+  await r.mode.probe()
+  const row = r.f.add('peer-retaken', 'call', { call_id: call })
+  r.f.scheduleCalls.set(call, { id: call, run: '', result: null })
+  r.f.resultStatuses.set(call, [503, 503])
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'turn-A')
+  expect(r.claims.recordTurnResult(row.id, 'turn-A', result)).toBe(true)
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  r.f.advance(46_000)
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'turn-B')
+  r.claims.report(row.id, 'completed')
+  await new OnsenClient(r.client.cfg).syncNow(true)
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'in_session'])
+  expect(r.f.scheduleCalls.get(call)?.result).toBeNull()
+  await new OnsenClient(r.client.cfg).syncNow(true)
+  expect(r.f.scheduleCalls.get(call)?.result).toEqual(result)
+  expect(row.state).toBe('completed')
+  const beforeReport = r.f.calls.slice(0, r.f.calls.findIndex(c => c.path.endsWith('/report') && c.body.outcome === 'completed'))
+  expect(beforeReport.filter(c => c.path === '/v1/calls/' + call + '/state')).toHaveLength(3)
+})
+
 type ResultRoute = 'call' | 'schedule' | 'claim'
 async function pendingResult(route: ResultRoute, lookup = false) {
   const r = rig(), id = '321', run = '882', idem = 'result-' + route

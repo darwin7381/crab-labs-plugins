@@ -283,6 +283,7 @@ export class Claims implements ClaimStore {
       ...(row.session_id ? { session_id: row.session_id } : {}),
       ...(outcome === 'completed' && (row.replies || row.registry_session) ? { response_message_ids: row.replies ?? [] } : {}), ...fields }
     const line: ItemReport = { item_id: id, body, ...(expectReceipt && row.scheduled && (row.run_id || row.call_id) && outcome === 'completed' ? { waitForResult: true as const } : {}) }
+    if (outcome === 'completed' && (row.call_id || row.run_id)) line.resultFor = { call_id: row.call_id, run_id: row.run_id }
     if (outcome === 'in_session' && row.turn) line.binding = { turn: row.turn, registry_session: row.registry_session }
     // The result and completion enter one durable record. A filed receipt always wins.
     const missing = line.waitForResult ? this.resultLine(id, row, { body: { format: 'markdown', text: row.run_id ? `排程 run ${row.run_id} 正常結束，沒有回執。` : '排程正常結束，沒有回執；來件未提供 run 編號。' } }) : undefined
