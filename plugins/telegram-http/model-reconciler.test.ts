@@ -30,6 +30,10 @@ function rig(tmux = 'test-pane') {
   writeFileSync(transcript, '')
   const r = { screen: prompt('Fable 5.2'), busy: false, opens: 'Opus 5.5', now: Date.now() + 5000,
     keys: [] as string[], replies: [] as string[], restarts: 0, root, manifest, fact }
+  const record = (row: object, at = r.now) => appendFileSync(transcript, JSON.stringify({ timestamp: new Date(at).toISOString(), ...row }) + '\n')
+  const useModel = (model: string, at = r.now) => record({ type: 'api-request', querySource: 'repl_main_thread', params: { model } }, at)
+  useModel(fable, r.now - 1000)
+  let typed = ''
   const notify = async (s: string) => { r.replies.push(s) }
   const d: ConstructorParameters<typeof ModelReconciler>[0] = {
     workspace: root, stateDir: root, wallDir: join(root, 'usage-wall'), tmux, agent: 'test',
@@ -38,11 +42,17 @@ function rig(tmux = 'test-pane') {
     type: async (target, current) => {
       expect(current()).toBe(true)
       expect(JSON.parse(readFileSync(manifest, 'utf8')).model).toBe(target)
-      r.keys.push('/model ' + target)
+      typed = target; r.keys.push('/model ' + target)
       if (r.opens) r.screen = confirm(r.opens)
       return true
     },
-    key: async key => { r.keys.push(key); r.screen = key === 'Escape' ? prompt('Fable 5.2') : prompt(r.opens) },
+    key: async key => {
+      r.keys.push(key); r.screen = key === 'Escape' ? prompt('Fable 5.2') : prompt(r.opens)
+      if (key === 'Enter') {
+        record({ type: 'user', message: { content: '<command-name>/model</command-name><command-args>' + typed + '</command-args>' } })
+        record({ type: 'user', message: { content: '<local-command-stdout>Set model to `' + r.opens + '`</local-command-stdout>' } })
+      }
+    },
     limit: async pane => {
       const pk = detectStartupPicker(pane)!
       r.keys.push(pk.options[pickContinueOption(pk.options)!])
@@ -56,7 +66,7 @@ function rig(tmux = 'test-pane') {
     request: (target = opus) => c.request(target, notify),
     ticks: async (n = 1) => { for (let i = 0; i < n; i++) { r.now += 1000; await c.tick() } },
     reopen: () => { c = new ModelReconciler(d) },
-    record: (rec: object) => appendFileSync(transcript, JSON.stringify({ timestamp: new Date(r.now).toISOString(), ...rec }) + '\n'),
+    record, useModel, transcript, observed: () => c.observed(),
     registration: () => JSON.parse(readFileSync(manifest, 'utf8')),
   })
 }
@@ -88,29 +98,30 @@ test('register immediately, await the named turn beyond ten minutes, then delive
   expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(1)
 })
 
-test('two unsuccessful submissions request the existing restart once; the next daemon verifies the restored footer', async () => {
+test('two unsuccessful submissions request the existing restart once; the next daemon needs a post-restart main model record', async () => {
   const r = rig(); r.opens = ''
   await r.request(); await r.ticks(35)
   expect(r.keys).toEqual(['/model ' + opus, '/model ' + opus])
   expect(r.restarts).toBe(1); expect(r.replies).toEqual([])
   r.reopen(); await r.ticks(5); expect(r.restarts).toBe(1)
-  r.screen = prompt('Opus 5.5'); await r.ticks(5); r.reopen(); await r.ticks(2)
+  r.screen = prompt('Opus 5.5'); await r.ticks(5); expect(r.replies).toEqual([])
+  r.useModel(opus); r.reopen(); await r.ticks(2)
   expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('監控已重開')
   expect(r.readFact().source).toBe('tg-model')
 })
 
-test('a manual local command waits for a real turn in its main transcript', async () => {
+test('a manual command without Set output waits for a real turn in its main transcript', async () => {
   const r = rig(); await r.ticks()
   r.record({ type: 'user', message: { content: '<command-name>/model</command-name>\n<command-args>' + opus + '</command-args>' } })
-  r.record({ type: 'user', message: { content: '<local-command-stdout>Set model to `Opus 5.5`</local-command-stdout>' } })
   r.screen = prompt('Opus 5.5')
   r.record({ type: 'assistant', isSidechain: true, message: { model: opus } })
   await r.ticks(6)
   expect(r.keys).toEqual([]); expect(r.registration().model).toBe(fable)
   expect(existsSync(r.fact)).toBe(false)
-  r.record({ type: 'api-request', querySource: 'repl_main_thread', params: { model: opus } })
+  r.useModel(opus)
+  const confirmed = new Date(r.now).toISOString()
   await r.ticks()
-  expect(r.readFact()).toEqual({ model: opus, source: 'tmux-model', at: new Date(r.now).toISOString() })
+  expect(r.readFact()).toEqual({ model: opus, source: 'tmux-model', at: confirmed })
   await r.ticks(4)
   expect(r.registration().model).toBe(opus); expect(r.keys).toEqual([])
   expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('tmux 手動切換')
@@ -120,7 +131,9 @@ test('an uncommanded change is reconciled to the manifest; chat text or draft ca
   const r = rig(); r.opens = 'Fable 5.2'
   r.screen = prompt('Fable 5.2', '  Opus 5.5 · 7d 42%', 'Opus 5.5'); await r.ticks(4)
   expect(r.replies).toEqual([]); expect(r.keys).toEqual([])
-  r.screen = prompt('Opus 5.5', '  Fable 5.2 · 7d 42%'); await r.ticks(8)
+  r.screen = prompt('Opus 5.5', '  Fable 5.2 · 7d 42%'); await r.ticks(5)
+  expect(r.keys).toEqual([]); expect(await r.observed()).toBe(fable)
+  r.useModel(opus); await r.ticks(8)
   expect(r.registration().model).toBe(fable); expect(r.keys).toEqual(['/model ' + fable, 'Enter'])
   expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('偏離登記')
   expect(r.readFact().source).toBe('revert-to-registration')
@@ -142,7 +155,7 @@ test('Esc a confirmation naming a different model, then verify a matching retry'
   expect(r.replies).toHaveLength(1)
 })
 
-test('the default selection is resolved by the CLI label and verified against the footer', async () => {
+test('the default selection is resolved by its main transcript even when the footer is unreadable', async () => {
   const r = rig(); r.opens = 'Opus 5.5 (default)'
   await r.request('default'); await r.ticks(3)
   expect(r.keys).toEqual(['/model default', 'Enter'])
@@ -206,9 +219,11 @@ test('the fact uses the wall key and the UTC confirmation time; idle polls and r
   r.opens = ''
   await r.request(); await r.ticks(2)
   expect(existsSync(r.fact)).toBe(false)
-  r.screen = prompt('Opus 5.5')
-  await r.ticks()
+  r.screen = prompt('Opus 5.5'); await r.ticks()
+  expect(existsSync(r.fact)).toBe(false)
+  r.useModel(opus)
   const confirmed = { model: opus, source: 'tg-model', at: new Date(r.now).toISOString() }
+  await r.ticks()
   expect(JSON.parse(readFileSync(join(r.io.wallDir, 'team_east_2.model.json'), 'utf8'))).toEqual(confirmed)
   expect(readFileSync(state, 'utf8')).toBe('{"in_wall":true}')
   const inode = statSync(r.fact).ino
@@ -225,7 +240,9 @@ test('reverting to an already published model writes a fresh fact after the next
   r.screen = prompt('Fable 5.2')
   await r.ticks(2)
   expect(r.readFact()).toEqual(first)
-  await r.ticks(4)
+  r.useModel(fable); await r.ticks()
+  expect(existsSync(r.fact)).toBe(false)
+  await r.ticks(5)
   expect(r.readFact()).toEqual({ model: opus, source: 'revert-to-registration', at: expect.any(String) })
   expect(r.readFact().at > wallAt).toBe(true)
 })
@@ -276,7 +293,7 @@ test('an existing alias fact survives an upgrade without acquiring a new confirm
   mkdirSync(r.io.wallDir)
   writeFileSync(r.fact, legacy)
   writeFileSync(r.manifest, JSON.stringify({ ...r.registration(), model: 'default' }))
-  r.screen = prompt('Opus 5.5'); r.reopen(); await r.ticks(3)
+  r.screen = prompt('Opus 5.5'); r.useModel(opus); r.reopen(); await r.ticks(3)
   expect(readFileSync(r.fact, 'utf8')).toBe(legacy)
   expect(r.keys).toEqual([])
   r.opens = 'Fable 5.2'; await r.request(fable); await r.ticks(5)
@@ -289,14 +306,14 @@ test('a delayed publication retains the confirmation time from before a later wa
   await r.request(); await r.ticks(2)
   writeFileSync(r.io.wallDir, 'simulate an unavailable fact directory')
   r.io.log = msg => expect(msg).toContain(r.io.wallDir)
-  r.screen = prompt('Opus 5.5'); await r.ticks()
-  const at = new Date(r.now).toISOString()
+  r.screen = prompt('Opus 5.5'); r.useModel(opus)
+  const at = new Date(r.now).toISOString(); await r.ticks()
   unlinkSync(r.io.wallDir)
   r.now += 60_000; r.reopen(); await r.ticks(3)
   expect(r.readFact()).toEqual({ model: opus, source: 'tg-model', at })
 })
 
-test('an upgrade resumes an old pending notification with its original footer confirmation', async () => {
+test('an upgrade waits for transcript evidence before republishing an old footer-based result', async () => {
   const r = rig()
   const since = r.now - 5000, at = new Date(since + 1000).toISOString()
   writeFileSync(r.manifest, JSON.stringify({ ...r.registration(), model: opus }))
@@ -305,6 +322,88 @@ test('an upgrade resumes an old pending notification with its original footer co
   mkdirSync(r.io.wallDir)
   writeFileSync(r.fact, JSON.stringify({ model: opus, at, source: 'tmux-statusline', selection: opus }))
   r.screen = prompt('Opus 5.5'); r.reopen(); await r.ticks(3)
-  expect(r.readFact()).toEqual({ model: opus, source: 'tg-model', at })
+  expect(r.replies).toHaveLength(0)
+  const confirmed = new Date(r.now).toISOString(); r.useModel(opus); await r.ticks()
+  expect(r.readFact()).toEqual({ model: opus, source: 'tg-model', at: confirmed })
   expect(r.replies).toHaveLength(1)
+})
+
+function localSelection(r: ReturnType<typeof rig>, target = opus, label = 'Opus 5.5') {
+  r.record({ type: 'user', message: { content: '<command-name>/model</command-name><command-args>' + target + '</command-args>' } })
+  r.record({ type: 'user', message: { content: '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>' } })
+}
+
+test('only a complete quota footer below a prompt can accelerate polling', () => {
+  const footer = '  Opus 5.5 · 5h 64% · 7d 68%'
+  expect(modelPane(prompt('Opus 5.5')).model).toBe(opus)
+  for (const screen of [
+    'Opus 5.5', '  Opus 5.5', footer, prompt('Opus 5.5').replace(footer, '  Opus 5.5'),
+    prompt('Opus 5.5').replace(footer, '  請選擇模型\n  ❯ Opus 5.5'),
+    prompt('Opus 5.5').replace(footer, footer + '\n  這是折行的內文'),
+    prompt('Opus 5.5').replace(footer, '  Opus 5.5 · 5h\n  64% · 7d 68%'),
+    prompt('Opus 5.5').replace(footer, footer + '\n' + footer),
+    [footer, rule, '❯', rule, '  ? for shortcuts'].join('\n'),
+    [rule, '上回合引用的模型', rule, footer].join('\n'),
+  ]) expect(modelPane(screen).model).toBeNull()
+})
+
+test('a manual command and its output confirm with no pane or later turn, including a manual return to the registration', async () => {
+  const r = rig()
+  r.io.pane = async () => null
+  localSelection(r, '', 'Opus 5.5')
+  let at = new Date(r.now).toISOString()
+  await r.ticks(3)
+  expect(r.registration().model).toBe(opus)
+  expect(r.readFact()).toEqual({ model: opus, source: 'tmux-model', at })
+  r.useModel(fable); await r.ticks()
+  expect(existsSync(r.fact)).toBe(false)
+  localSelection(r)
+  at = new Date(r.now).toISOString()
+  await r.ticks(3); r.reopen(); await r.ticks()
+  expect(r.readFact()).toEqual({ model: opus, source: 'tmux-model', at })
+  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(2)
+  expect(r.keys).toEqual([])
+})
+
+test('newer contrary evidence in the main transcript wins over the picker, stdout, and footer', async () => {
+  const r = rig()
+  r.opens = ''; await r.request(); await r.ticks(2)
+  localSelection(r)
+  r.screen = prompt('Opus 5.5')
+  r.useModel(fable)
+  await r.ticks(2)
+  expect(await r.observed()).toBe(fable)
+  expect(r.replies).toEqual([])
+  expect(existsSync(r.fact)).toBe(false)
+  r.io.pane = async () => null
+  r.record({ type: 'assistant', message: { model: opus + '-20261101' } })
+  const at = new Date(r.now).toISOString()
+  await r.ticks(3)
+  expect(r.readFact()).toEqual({ model: opus + '-20261101', source: 'tg-model', at })
+  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(1)
+})
+
+test('a command already in the transcript when Telegram registers cannot confirm that decision, even at identical timestamps', async () => {
+  const r = rig()
+  r.opens = ''; r.io.pane = async () => null
+  r.record({ type: 'user', message: { content: '<command-name>/model</command-name><command-args>' + opus + '</command-args>' } })
+  await r.request()
+  r.record({ type: 'user', message: { content: '<local-command-stdout>Set model to `Opus 5.5`</local-command-stdout>' } })
+  await r.ticks(3)
+  expect(existsSync(r.fact)).toBe(false)
+  expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(0)
+  r.useModel(opus); await r.ticks(2)
+  expect(r.readFact().source).toBe('tg-model')
+})
+
+test('another session cannot complete an outstanding submission on the previous main', async () => {
+  const r = rig()
+  r.opens = ''; await r.request(); await r.ticks(2)
+  const other = join(r.root, 'replacement.jsonl')
+  writeFileSync(other, JSON.stringify({sessionId:'replacement',type:'assistant',timestamp:new Date(r.now).toISOString(),message:{model:opus}}) + '\n')
+  r.io.transcript = () => other
+  r.io.pane = async () => null
+  await r.ticks(4)
+  expect(r.replies).toEqual([])
+  expect(existsSync(r.fact)).toBe(false)
 })

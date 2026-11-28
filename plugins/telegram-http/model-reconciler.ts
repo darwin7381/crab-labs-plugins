@@ -6,20 +6,23 @@ import { dirname, join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import { regionParts, screenActivity, screenFacts } from './screen-status.ts'
 import { labelModel, sameModel, switchPicker, validModel } from './switch-picker.ts'
-import { ModelTranscript } from './model-transcript.ts'
+import { markTranscript, ModelTranscript, type TranscriptMark } from './model-transcript.ts'
+import { aliasSelection, selectionMatches, type ModelEvidence } from './model-records.ts'
 import { wallKey } from './usage-wall.ts'
 
-export function modelPane(text: string, state?: { idle: boolean; turn?: string; menu?: string }) {
+export function modelPane(text: string, state?: { idle: boolean; turn?: string; menu?: string }, paneId?: string) {
   const { st, below, box } = regionParts(text)
   const facts = screenFacts(text, null, st)
-  // A model mentioned in output, an echo, a draft or the startup banner is never evidence.
-  const footer = below.map(s => /^\s*((?:Fable|Opus|Sonnet|Haiku) \d+(?:\.\d+)*(?: \(1m context\))?|claude-[\w.-]+)(?=\s*(?:·|$))/i.exec(s)?.[1]).findLast(Boolean)
+  // Only a complete quota status line immediately under an actual prompt is a polling hint.
+  const prompt = box.some(l => /^\s*❯(?:\s|$)/.test(l))
+  const row = /^\s+((?:Fable|Opus|Sonnet|Haiku) \d+(?:\.\d+)+(?: \(1m context\))?|claude-[\w.-]+)(?: · (?:5h|7d) (?:100|[1-9]?\d)%)+$/i
+  const tailIsChrome = below.slice(1).every(l => /^\s*(?:[⏵▶]|\? for shortcuts|esc to interrupt)/i.test(l))
+  const footer = prompt && !facts.menu_open && !state?.menu && tailIsChrome ? row.exec(below[0] ?? '')?.[1] : null
   const picker = switchPicker(facts.question, facts.options)
   const menu = facts.menu_open ? facts.menu_kind ?? 'other' : state?.menu
   const working = screenActivity(st).busy || below.some(l => l.includes('Press up to edit queued messages'))
-  const prompt = box.some(l => /^\s*❯(?:\s|$)/.test(l))
   const menuTitle = facts.menu_open ? facts.question.split('\n').at(-1)?.slice(0, 80) || facts.options[0]?.text : menu
-  return { text, model: footer ? labelModel(footer) : null, picker, menu, menuTitle,
+  return { text, paneId, model: footer ? labelModel(footer) : null, picker, menu, menuTitle,
     idle: !menu && prompt && !working && (state?.idle ?? true),
     turn: !menu && (working || state?.turn) ? state?.turn || '目前回合' : null }
 }
@@ -27,20 +30,20 @@ export function modelPane(text: string, state?: { idle: boolean; turn?: string; 
 type Pane = ReturnType<typeof modelPane>
 type Notify = (message: string) => Promise<void>
 const factSources = { telegram: 'tg-model', tmux: 'tmux-model', drift: 'revert-to-registration' } as const
-const aliasSelection = /^(default|opus|sonnet|haiku|fable|opusplan)(?:\[1m\])?$/i
 type ModelFact = { model: string; at: string; source: typeof factSources[keyof typeof factSources] }
 type LegacyFact = { model: string; at: string; source: 'tmux-statusline'; selection: string }
 type Job = {
   id: string; target: string; previous: string | null; source: keyof typeof factSources; since: number
   attempts: number; typed: number; restart: number; warned: boolean; detail?: string
-  waitAck?: boolean; confirmedLabel?: string; globalBefore?: string | null; confirmedAt?: string; initialModel?: string
+  waitAck?: boolean; confirmedLabel?: string; globalBefore?: string | null; initialModel?: string
+  fence?: TranscriptMark; proof?: { path: string; model: string; at: number }
 }
 type ModelIO = {
   workspace: string; stateDir: string; wallDir: string; tmux: string; agent: string
   pane: () => Promise<Pane | null>; transcript: () => string | null
   // The pane adapter rechecks both the live prompt and this decision after clearing the draft.
-  type: (target: string, current: () => boolean) => Promise<boolean>
-  key: (key: 'Escape' | 'Enter') => Promise<void>; restart: () => Promise<void>
+  type: (target: string, current: () => boolean, pane: Pane) => Promise<boolean>
+  key: (key: 'Escape' | 'Enter', pane: Pane) => Promise<void>; restart: () => Promise<void>
   limit: (pane: string) => Promise<void>; occupied: () => boolean
   notify: (message: string, key: string) => Promise<void>; log: (message: string) => void; now?: () => number
   globalModel?: () => string | null; restoreGlobal?: (before: string | null, selected: string, target: string) => void
@@ -60,6 +63,7 @@ export class ModelReconciler {
   private lastIdle = false
   private answered: { typed: number; label: string | null; key: 'Enter' | 'Escape'; at: number } | null = null
   private lastError = ''
+  private hintFor = ''
   constructor(private d: ModelIO) {
     this.manifest = join(d.workspace, '.cc-agent.json')
     this.checkpoint = join(d.stateDir, 'model-reconcile.json')
@@ -89,7 +93,7 @@ export class ModelReconciler {
     }
     return obj
   }
-  async observed(): Promise<string | null> { return (await this.d.pane())?.model ?? null }
+  async observed(): Promise<string | null> { return this.transcript.read(this.d.transcript())?.current?.model ?? null }
   pin(): string | null { return this.registration().model || null }
   get pending(): string | null { return this.job?.target ?? null }
   private save(): void {
@@ -109,10 +113,14 @@ export class ModelReconciler {
     const obj = this.registration(), previous = obj.model ?? null
     if (previous !== target) writeJsonAtomic(this.manifest, { ...obj, model: target })
     if (this.job?.target === target && previous === target && !(this.job.restart && this.job.warned)) {
-      await notify(`⏳ 已登記 ${target}，正在等主對話狀態列確認。`)
+      await notify(`⏳ 已登記 ${target}，正在等主對話 transcript 確認。`)
       return
     }
     const j = this.begin(target, previous, 'telegram')
+    const path = this.d.transcript()
+    j.fence = markTranscript(path)
+    j.initialModel = this.transcript.read(path)?.current?.model
+    this.save()
     const p = await this.d.pane()
     if (this.job !== j) return
     if (p?.turn) {
@@ -128,18 +136,15 @@ export class ModelReconciler {
     await this.d.notify(`⏳ ${this.d.agent} 已登記 ${j.target}，${reason}（已送 /model ${j.attempts} 次，${j.restart ? '已請監控重開' : '尚未重開'}）。`, `${j.id}:waiting-${j.restart ? 'restart' : 'pane'}`)
     if (this.job === j) { j.warned = true; this.save() }
   }
-  private publishFact(j: Job, observed: string): void {
-    const model = /^claude-/i.test(j.target) && sameModel(j.target, observed)
-      ? j.target.toLowerCase().replace(/\[\d+[mk]\]$/, '') : observed
+  private publishFact(j: Job, proof: ModelEvidence, path: string): void {
+    const model = proof.model
     const before = j.initialModel ?? (j.source === 'telegram' ? null : j.previous)
-    if (before && sameModel(before, model)) return
+    if (before && selectionMatches(before, model)) return
     if (!before && j.previous === j.target && !j.attempts) return
-    // A retry, including a daemon restart after the rename, must keep the original confirmation time.
+    // Use the timestamp in the transcript. Catch-up after a wall or a failed notification must not refresh it.
+    if (j.proof?.model !== model || j.proof.path !== path) j.proof = { path, model, at: proof.at }
+    const fact: ModelFact = { model, at: new Date(j.proof.at).toISOString(), source: factSources[j.source] }
     const last = this.lastFact
-    const legacyConfirmation = last?.source === 'tmux-statusline' && last.selection === j.target &&
-      last.model === model && Date.parse(last.at) >= j.since
-    j.confirmedAt ??= legacyConfirmation ? last.at : new Date(this.now()).toISOString()
-    const fact: ModelFact = { model, at: j.confirmedAt, source: factSources[j.source] }
     if (last?.at === fact.at && last.model === model && last.source === fact.source) return
     this.save()
     mkdirSync(dirname(this.factPath), { recursive: true })
@@ -161,72 +166,76 @@ export class ModelReconciler {
     this.lastIdle = !!p?.idle
     if (p?.menu === 'usage_limit_options') {
       await this.d.limit(p.text)
-      if (this.job) await this.report(this.job, '正在等上限選單收起')
-      return
-    }
-    if (!p) {
-      if (this.job) await this.report(this.job, this.job.detail || '等候主對話 pane 上線')
-      return
     }
     const obj = this.registration()
     let target = obj.model as string | undefined
     if (this.job && this.job.target !== target) { this.job = null; this.save() }
-    const path = this.d.transcript()
-    const cmd = this.transcript.read(path)
-    // Only a command newer than the registration can supersede it. Until the
-    // first real turn corroborates a manual change, do not type over the user.
+    const path = this.d.transcript(), records = this.transcript.read(path)
+    const current = records?.current, cmd = records?.command
+    if (current && this.lastFact && !selectionMatches(this.lastFact.model, current.model)) {
+      // A newer main call contradicts the published model. The keeper must not release on the superseded fact while we repair the drift.
+      rmSync(this.factPath, { force: true }); this.lastFact = null
+      if (this.job?.proof) { delete this.job.proof; this.save() }
+    }
     if (cmd && !cmd.injected && cmd.at > Math.max(statSync(this.manifest).mtimeMs, this.job?.source === 'telegram' ? this.job.since : 0)) {
-      const value = cmd.value || cmd.selected
-      const selected = cmd.selected || (cmd.ran && value && aliasMatches(value, cmd.ran) ? cmd.ran : value)
-      if (value && selected && p.model && (sameModel(selected, p.model) || (!cmd.selected && aliasMatches(value, p.model))) && value !== target &&
-          (sameModel(value, selected) || aliasMatches(value, selected) || value === 'default')) {
-        if (!cmd.ran) return
-        if (sameModel(cmd.ran, p.model)) {
-          writeJsonAtomic(this.manifest, { ...obj, model: value })
-          this.begin(value, target ?? null, 'tmux')
+      const value = cmd.value || cmd.proof?.model
+      const manualReturn = cmd.proof && cmd.before && !selectionMatches(cmd.before, cmd.proof.model) &&
+        (!this.job || (this.job.source === 'drift' && !this.job.attempts)) &&
+        (!this.lastFact || Date.parse(this.lastFact.at) < cmd.proof.at)
+      if (value && (value !== target || manualReturn)) {
+        if (!cmd.proof && !cmd.ran) return
+        if (cmd.proof && current && selectionMatches(cmd.proof.model, current.model)) {
+          if (value !== target) writeJsonAtomic(this.manifest, { ...obj, model: value })
+          const manual = this.begin(value, target ?? null, 'tmux')
+          manual.initialModel ??= cmd.before
           target = value
         }
       }
     }
-    if (!target || !validModel(target)) return
-    const learned = cmd?.value === target ? cmd.selected : null
-    const resolved = sameModel(target, p.model ?? '') ? target : this.job?.confirmedLabel ?? learned ??
-      (this.alias?.selection === target ? this.alias.model : target)
-    // A concrete id always takes precedence over stdout or an earlier fact.
-    const isAlias = aliasSelection.test(target)
-    const expected = isAlias ? resolved : target
-    const j = this.job
-    // Different CLI spellings can select the same API model. Capture the footer
-    // before the first submission so such a request cannot postdate a new wall.
-    if (j?.source === 'telegram' && !j.initialModel && !j.attempts && !j.restart && !j.confirmedAt && p.model && !p.menu) {
-      j.initialModel = p.model
-      this.save()
-    }
-    if (!p.menu && p.model && sameModel(expected, p.model)) {
-      const alias = isAlias ? { selection: target, model: p.model } : null
-      if (alias?.selection !== this.alias?.selection || alias?.model !== this.alias?.model) {
-        this.alias = alias
-        this.save()
+    if (!target || !validModel(target) || this.transcript.catchingUp) return
+    const j = this.job, isAlias = aliasSelection.test(target)
+    const sameSession = !j?.fence || j.fence.path === path || !!j.restart
+    const learned = cmd?.value === target ? cmd.proof?.model : null
+    const expected = isAlias ? learned ?? j?.confirmedLabel ?? (this.alias?.selection === target ? this.alias.model : target) : target
+    const matches = current && selectionMatches(expected, current.model)
+    if (matches && path) {
+      const since = j?.restart || j?.typed || j?.since || 0
+      const applied = cmd?.proof && (cmd.value === target || (!cmd.value && j?.source === 'tmux')) &&
+        selectionMatches(cmd.proof.model, current.model) ? cmd.proof : null
+      const manual = j?.source === 'tmux'
+      const freshCommand = applied && sameSession && (manual || (cmd!.at >= since && this.transcript.after(j?.fence, cmd!.pos)))
+      const freshRun = sameSession && current.kind === 'run' && current.at >= since && this.transcript.after(j?.fence, current.pos)
+      const noChange = j && !j.attempts && j.previous === target && j.initialModel && selectionMatches(j.initialModel, current.model)
+      if (!j || freshCommand || freshRun || noChange) {
+        const alias = isAlias ? { selection: target, model: current.model } : null
+        if (alias?.selection !== this.alias?.selection || alias?.model !== this.alias?.model) { this.alias = alias; this.save() }
+        if (j) {
+          if (!noChange) this.publishFact(j, freshCommand ? { ...applied!, model: current.model } : current, path)
+          if (j.globalBefore !== undefined) this.d.restoreGlobal?.(j.globalBefore, current.model, target)
+          const from = j.source === 'drift' ? `偵測到主對話模型偏離登記，已從 ${j.previous} 換回。` :
+            `${manual ? 'tmux 手動切換，' : ''}登記從 ${j.previous ?? '未設定'} 改成 ${target}。`
+          await this.d.notify(`✅ ${this.d.agent} 現在是 ${current.model}，登記也是，重開也是。\n${from}${j.restart ? '監控已重開，主對話紀錄已確認。' : ''}`, `${j.id}:result`)
+          if (this.job === j) { this.job = null; this.save() }
+        }
+        return
       }
-      if (j) {
-        this.publishFact(j, p.model)
-        if (j.globalBefore !== undefined) this.d.restoreGlobal?.(j.globalBefore, p.model, target)
-        const from = j.source === 'drift' ? `偵測到狀態列偏離登記，已從 ${j.previous} 換回。` :
-          `${j.source === 'tmux' ? 'tmux 手動切換，' : ''}登記從 ${j.previous ?? '未設定'} 改成 ${target}。`
-        await this.d.notify(`✅ ${this.d.agent} 現在是 ${p.model}，登記也是，重開也是。\n${from}${j.restart ? '監控已重開，狀態列已確認。' : ''}`, `${j.id}:result`)
-        if (this.job === j) { this.job = null; this.save() }
-      }
-      return
     }
     if (!j) {
-      if (!p.model || p.menu) return
-      this.begin(target, p.model, 'drift')
+      if (current && !matches) this.begin(target, current.model, 'drift')
       return
     }
+    if (!p || p.menu === 'usage_limit_options') {
+      await this.report(j, !p ? '等候主對話 pane 或 transcript 證據' : '正在等上限選單收起')
+      return
+    }
+    if (j.typed && p.model && sameModel(expected, p.model) && this.hintFor !== j.id + j.typed) {
+      this.hintFor = j.id + j.typed
+      setTimeout(() => { void this.tick() }, 150).unref()
+    }
     if (this.d.occupied()) { await this.report(j, '等待其他 TUI 指令完成'); return }
-    if (j.restart) { await this.report(j, j.detail || `等候重開後的狀態列（目前 ${p.model ?? p.menu ?? '尚未顯示'}）`); return }
+    if (j.restart) { await this.report(j, j.detail || `等候重開後的主對話 transcript（目前 ${current?.model ?? '尚無證據'}）`); return }
     if (p.picker?.command === '/model') {
-      await this.confirm(j, p.picker, expected)
+      await this.confirm(j, p, expected, path)
       return
     }
     this.answered = null
@@ -237,22 +246,24 @@ export class ModelReconciler {
     if (!stable || (j.attempts && this.now() - j.typed < VERIFY_MS)) return
     if (j.attempts >= 2) {
       const fresh = await this.d.pane()
-      if (!fresh?.idle || this.job !== j || this.pin() !== target || (fresh.model && sameModel(expected, fresh.model))) return
-      j.restart = this.now(); j.warned = false
+      if (!fresh?.idle || fresh.paneId !== p.paneId || this.job !== j || this.pin() !== target || this.d.transcript() !== path) return
+      if (this.transcript.read(path)?.current !== current || this.transcript.catchingUp) return
+      j.fence = markTranscript(path); j.restart = this.now(); j.warned = false
       this.save()  // the daemon may itself be restarted before restart() returns
       try { await this.d.restart() } catch (e) { j.detail = `重開時監控回報：${e}`; if (this.job === j) this.save() }
       return
     }
     if (!j.attempts && this.d.globalModel) j.globalBefore = this.d.globalModel()
-    const sentAt = this.now()
-    if (await this.d.type(target, () => this.job === j && this.pin() === target)) {
+    const fence = markTranscript(path), sentAt = this.now()
+    if (await this.d.type(target, () => this.job === j && this.pin() === target && this.d.transcript() === path, p)) {
       this.transcript.sent(path, target, sentAt)
       if (this.job === j) {
-        j.attempts++; j.typed = sentAt; this.lastIdle = false; this.save()
+        j.attempts++; j.typed = sentAt; j.fence = fence; this.lastIdle = false; this.save()
       }
     }
   }
-  private async confirm(j: Job, picker: NonNullable<Pane['picker']>, expected: string): Promise<void> {
+  private async confirm(j: Job, previous: Pane, expected: string, path: string | null): Promise<void> {
+    const picker = previous.picker!
     if (!j.typed && j.source !== 'telegram') return
     const label = picker.target
     const matches = !label || sameModel(expected, label) || aliasMatches(j.target, label)
@@ -265,14 +276,14 @@ export class ModelReconciler {
       }
       key = 'Escape'  // a confirmed dialog that stayed on screen; return to the prompt before retrying
     }
-    const fresh = (await this.d.pane())?.picker
+    const pane = await this.d.pane(), fresh = pane?.picker
     if (!fresh || fresh.command !== '/model' || fresh.target !== label || fresh.yesSelected !== picker.yesSelected ||
-        this.job !== j || this.pin() !== j.target) return
+        pane.paneId !== previous.paneId || this.d.transcript() !== path || this.job !== j || this.pin() !== j.target) return
     if (key === 'Enter' && label && aliasMatches(j.target, label)) {
       j.confirmedLabel = labelModel(label) ?? undefined
       this.save()
     }
-    await this.d.key(key)
+    await this.d.key(key, pane!)
     this.answered = { typed: j.typed, label, key, at: this.now() }
   }
 

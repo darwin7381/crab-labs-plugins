@@ -27,6 +27,7 @@ export class ModelRecords {
     if (r.type === 'user' && typeof text === 'string') {
       if (text.startsWith('<command-name>')) {
         this.awaitingOutput = false
+        if (this.command && !this.command.proof && !text.startsWith('<command-name>/model</command-name>')) this.command = null
         if (text.startsWith('<command-name>/model</command-name>') && at >= (this.command?.at ?? 0)) {
           const value = /<command-args>([^<]*)<\/command-args>/.exec(text)?.[1]?.trim() ?? ''
           this.command = !value || validModel(value) ? { value, at, pos, before: this.current?.model,
@@ -41,7 +42,9 @@ export class ModelRecords {
       if (!text.startsWith('<local-command-stdout>')) return
       const hit = /^<local-command-stdout>(Set model to (?:`([^`]+)`|([^<]+?)))(?: and saved[^<]*)?<\/local-command-stdout>$/i.exec(text.trim())
       const label = hit && labelModel(hit[2] ?? hit[3])
-      if (!label || !apiId(label) || (cmd.value && cmd.value !== 'default' && !selectionMatches(cmd.value, label) && !sameModel(cmd.value, label))) {
+      const requested = !cmd.value || cmd.value === 'default' || (label && (selectionMatches(cmd.value, label) ||
+        (!/-\d{8}$/.test(label) && sameModel(cmd.value, label))))
+      if (!label || !apiId(label) || !requested) {
         this.command = null
         return
       }
@@ -58,7 +61,11 @@ export class ModelRecords {
     if (cmd && at >= cmd.at) {
       this.awaitingOutput = false
       cmd.ran = true
-      if (!cmd.proof && cmd.value && (selectionMatches(cmd.value, model) || cmd.value === 'default')) cmd.proof = this.current
+      if (cmd.proof && !selectionMatches(cmd.proof.model, model)) { this.command = null; return }
+      if (!cmd.proof) {
+        if (cmd.value && (selectionMatches(cmd.value, model) || cmd.value === 'default')) cmd.proof = this.current
+        else this.command = null
+      }
     }
   }
 }
