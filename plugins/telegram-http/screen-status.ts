@@ -21,7 +21,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, s
 import { join } from 'node:path'
 import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { StatusView } from './onsen-status.ts'
-import { switchPicker } from './switch-picker.ts'
+import { limitOptions, switchPicker } from './switch-picker.ts'
 import type { PaneLook } from './pane-look.ts'
 
 // ------------------------------------------------------------------ regions (port of jev_screen.py regions(), 2026-11-26)
@@ -146,7 +146,6 @@ const MENU_TOP = /^\s*(?:▔{8,}|[─━]{20,})(?:\s.*)?$/
 const RULE_ROW = /^\s*[─━╌┄▔]{8,}\s*$/                   // a rule inside it
 const NUM_OPT = /^(\s*)([❯›▶>])?(\s*)(\d+)\.\s+(.*?)\s*$/
 const CUR_OPT = /^(\s*)❯\s+(\S.*?)\s*$/
-const RATE_LIMIT_MENU = /Stop and wait|Switch to usage credits|Upgrade your plan/     // duty-officer.ts isRateLimitMenu, ratelimit-modal-guard.sh
 const RATE_LIMIT_FOOTER = /Esc.*cancel|Enter.*confirm/
 const RESUME_MENU = /Resume session/                                                 // the record's resume_picker kind
 const indentOf = (r: string): number => r.length - r.trimStart().length
@@ -302,9 +301,8 @@ export function screenFacts(visible: string, visibleAnsi: string | null, st: Pic
   }
   const qRows = win.slice(top + 1, qEnd).map((r, k) => skip.has(top + 1 + k) ? '' : r).filter(r => r.trim() && !RULE_ROW.test(r)).map(r => tidy(r)).filter(Boolean)
   const question = qRows.join('\n')
-  const said = [question, ...options.map(o => o.text)].join('\n')
   const kind = refusal ? 'refusal_fallback' as const : switchPicker(question, options) ? 'switch_confirm' as const
-    : RATE_LIMIT_MENU.test(said) && footer >= 0 && RATE_LIMIT_FOOTER.test(rows[footer]!) ? 'usage_limit_options' as const
+    : limitOptions(options.map(o => o.text)) && footer >= 0 && RATE_LIMIT_FOOTER.test(rows[footer]!) ? 'usage_limit_options' as const
     : RESUME_MENU.test(question) ? 'resume_picker' as const : null
   return { menu_open: true, menu_kind: kind, question, options, input_typed: null }
 }

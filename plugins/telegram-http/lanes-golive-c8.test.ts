@@ -5,6 +5,7 @@ import { test, expect, afterAll } from 'bun:test'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { detectStartupPicker } from './startup-picker.ts'
 import { DutyOfficer, type OfficerDeps, type Tmux, type PaneInfo } from './duty-officer.ts'
 
 const home = mkdtempSync(join(tmpdir(), 'golive-c8-home-'))
@@ -15,8 +16,13 @@ const L = await import('./lanes.ts?golive-c8') as typeof import('./lanes.ts')
 const dir = mkdtempSync(join(tmpdir(), 'lanes-golive-c8-'))
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
+let pane = '', rearms = 0
+const presses: number[] = []
+let driving: (() => void) | undefined
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, sendBot: async () => 1, joeyChatId: () => '1',
-  mainPicker: { capture: async () => '', detect: () => null, drive: async () => 'gone', rearm: () => {} } } as any)
+  mainPicker: { capture: async () => pane, detect: detectStartupPicker,
+    drive: async (idx: number) => { presses.push(idx); await new Promise<void>(r => { driving = r }); pane = ''; return 'ok' },
+    rearm: () => { rearms++ } } } as any)
 afterAll(() => {
   if (was.home === undefined) delete process.env.HOME; else process.env.HOME = was.home
   if (was.tmux === undefined) delete process.env.CHANNEL_BOT_TMUX_SESSION; else process.env.CHANNEL_BOT_TMUX_SESSION = was.tmux
@@ -31,6 +37,18 @@ test('C8: a lanes tg daemon that knows its main\'s pane publishes itself as the 
   expect(L.menuOwnerOf('another-pane')).toBeNull()
   writeFileSync(join(home, '.claude', 'lanes', 'menu-owner', 'dead.json'), JSON.stringify({ owner: 'lanes-wall', pid: 999999 }))
   expect(L.menuOwnerOf('dead')).toBeNull()                                              // a dead owner owns nothing
+})
+
+test('the lanes owner takes a limit on sight with no switch, no wall probe and no registered turn', async () => {
+  pane = ["  You've hit your Fable limit", '  What do you want to do?', '    1. Stop and wait for limit to reset',
+    '  ❯ 2. Wait here, then continue automatically at 5pm', '    3. Switch to usage credits', '  Enter to confirm · Esc to cancel'].join('\n')
+  const end = Date.now() + 3000
+  while (!driving && Date.now() < end) await Bun.sleep(25)
+  expect(presses).toEqual([0])
+  const probe = L.inspectMainMenu('main-probe')
+  driving!()
+  expect((await probe)?.result).toBe('ok')
+  expect(presses).toEqual([0]); expect(rearms).toBe(0)
 })
 
 test('C8: the duty officer leaves a screen another owner claims: not judged, not pressed, not sent; one log line naming the owner', async () => {
@@ -57,8 +75,8 @@ test('C8: the duty officer leaves a screen another owner claims: not judged, not
   expect(log.filter(e => e.event === 'left_to_modal_guard').length).toBe(0)
 })
 
-test('C8 server.ts: the duty officer\'s owner hook is wired with lanes on only, for the main\'s pane and a limit menu', () => {
+test('C8 server.ts routes the main limit menu to its configured owner', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
-  expect(src).toContain("...(Lanes.LANES_ON && !INBOX_ONLY ? { owner: (t: { tmux: string }, lines: string[]) => {")
-  expect(src).toContain("return isRateLimitMenu(lines) || (pk && Lanes.mainMenuOwned(pk.options)) ? 'the lanes main-wall probe' : null")
+  expect(src).toContain("if (t.tmux !== ownPaneTmux || !CONNECTOR) return null")
+  expect(src).toContain("if (isRateLimitMenu(lines)) return Lanes.LANES_ON ? 'lanes-wall' : 'model-switch'")
 })

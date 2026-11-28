@@ -97,6 +97,8 @@ test('2. /status from Onsen (kind command): today\'s handler answers it with one
 
 test('3. bare /model: one Action (source menu, menu_kind model_picker, the answer its body, its buttons the options, the owner asked, expires_at 10 min ahead), no second message; a press runs the tap\'s /model <value>', async () => {
   const before = said().length
+  const manifest = join(k.ws, '.cc-agent.json')
+  writeFileSync(manifest, JSON.stringify({ tmux_session: pane, model: 'claude-fable-5-2' }))
   expect((await hand(k, cmd(2002, '/model'), 2)).json.handled_here).toBe(true)
   expect(await until(() => made('k', a => a.menu_kind === 'model_picker').length === 1, 8000)).toBe(true)
   const a = made('k', x => x.menu_kind === 'model_picker')[0]!
@@ -114,7 +116,9 @@ test('3. bare /model: one Action (source menu, menu_kind model_picker, the answe
   expect(said().length).toBe(before)                                       // CONTRACT §7d: no second message
   expect(await control(k, onsen.press(a.id, '2'))).toBe(202)
   expect(await until(() => acall(a.id, 'applied').length === 1, 20000)).toBe(true)
-  expect(said().length).toBeGreaterThan(before)                            // what /model <value> answers (as the tap's) is an Onsen message
+  expect(said().length).toBeGreaterThan(before)
+  expect(JSON.parse(readFileSync(manifest, 'utf8')).model).toBe('claude-opus-5-5')
+  expect(said().at(-1)!.body).toContain('正在等主對話 pane 上線')   // the test pane runs cat
   expect(k.log()).toContain(`connector: action ${a.id} (a command's choice): option 2 pressed in Onsen, done as a tap on it`)
   expect(apiK.calls).toEqual([]); expect((await health(k)).connector.bot_api_refused).toEqual({})
 }, 40000)

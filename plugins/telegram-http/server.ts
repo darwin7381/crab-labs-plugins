@@ -37,7 +37,7 @@ import {
   isControlEnabled,
   controlCommandsForBotApi, sharedTuiCommands,
   controlStatusText,
-  startLoginExpiredWatchdog,
+  startLoginExpiredWatchdog, startModelControl, ownsSwitchPicker, recordIdle,
   usePaneRecord,
   type WatchTarget,
   type InlineButton,
@@ -65,6 +65,8 @@ import { opsRecipients } from './ops-recipients.ts'
 import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
 import { ScreenStatus, Since, composeRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
+import { modelPane } from './model-reconciler.ts'
+import { limitOptions, pickContinueOption } from './switch-picker.ts'
 import { PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
@@ -81,7 +83,7 @@ import { parseFleetConfig } from './fleet-config.ts'
 // the main: the tg daemon's delivery ledger (lanes-main.ts) does, through notifySession below.
 import * as Lanes from './lanes.ts'
 import { topicLink } from './lanes-topics.ts'
-import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
+import { driveLimitPicker, startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities } from './entities.ts'
 import { FORWARDERS, bearerIdentity, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
@@ -99,7 +101,7 @@ import * as Connector from './onsen-connector.ts'
 import type { RoamerTelegram, RoamerHost } from './roamer-telegram.ts'
 import * as OnsenWake from './onsen-wake.ts'
 import { refsOf as threadRefsOf, runOf, type ThreadRefs } from './lanes-threads.ts'
-import { WallAlerts, WallReader, type WallState, lanesEnterNote, wallKeeperAlive, clearedLimitTextOf } from './usage-wall.ts'
+import { WallAlerts, WallReader, type WallState, lanesEnterNote, wallKeeperAlive, clearedLimitTextOf, wallDir } from './usage-wall.ts'
 import { richToMarkdown } from './rich-inbound.ts'
 
 // lanes-golive: the 002l (D11) startup-menu rules are the lanes daemon's; lanes off, the fleet's rules (startup-picker.ts useLanesMenuRules)
@@ -424,7 +426,7 @@ const connectorSay: Connector.ConnectorSay | null = connectorIds ? new Connector
 /** WO-197 (connector mode): one thing the agent says (the main's reply, a lane's line, a router notice), written into Onsen with conversation_id: its
  *  files stored in Onsen first (always: the bridge takes them from there), then the bridge's report waited for (3 s). Throws 「Onsen 沒收下…」 when Onsen
  *  did not take it (or one of its files). A Telegram topic has no Onsen thread known here yet (segment 2: threads): written without one */
-async function connectorReply(o: { chat: string; sender: string; text: string; redact: Array<[string, string]>; rich: boolean; files: string[]
+async function connectorReply(o: { idemKey?: string; chat: string; sender: string; text: string; redact: Array<[string, string]>; rich: boolean; files: string[]
   replyTo?: string | number | null; topic?: number; silent?: boolean; turn_id?: string | null }): Promise<Connector.Said> {
   if (!connectorSay) throw new Error(`${Connector.NOT_TAKEN}（connector mode: this daemon has no Onsen client）`)
   const body = Onsen.redactText(o.text, o.redact)
@@ -443,7 +445,7 @@ async function connectorReply(o: { chat: string; sender: string; text: string; r
   // WO-197 segment 2: the topic is Onsen's thread (the lanes keep Onsen's ids; the reply tool's topic is turned into it first: connectorTopicArg); one
   // Onsen does not have in this conversation is dropped by ConnectorSay (a Telegram topic kept from before the switch)
   const kind = body.trim() || !o.files.length ? (o.rich ? 'rich' : 'text') : PHOTO_EXTS.has(extname(o.files[0]!).toLowerCase()) ? 'photo' : 'document'
-  const said = await connectorSay.say({ chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
+  const said = await connectorSay.say({ chat: o.chat, idemKey: o.idemKey, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
     silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) })
   if (o.turn_id && said.onsenId) itemClaims?.reply(o.turn_id, said.conversationId, said.onsenId, mainTurnNow?.() === o.turn_id ? Lanes.mainSessionId() : undefined)
   return said
@@ -3086,9 +3088,9 @@ let ownRecordOf: ((l: PaneLook) => { view: OnsenStatus.StatusView; hash: string 
 const PICKER_OWN_LOOK_MS = 1000
 /** WO-168: a new look of the own pane through the one capture, for a press and its checks; it throws when the pane could not be read (an unread pane is
  *  never "no menu"). Another pane: undefined (the caller's own capture) */
-function ownLookFor(tmux: string): ((t: string) => Promise<string>) | undefined {
+function ownLookFor(tmux: string, claudeOnly = false): ((t: string) => Promise<string>) | undefined {
   if (!ownPaneReader || tmux !== ownPaneTmux) return undefined
-  return () => ownPaneReader.fresh(0).then(l => { if (!l) throw new Error(`pane ${tmux} could not be read`); return l.visible })
+  return () => ownPaneReader.fresh(0).then(l => { if (!l) throw new Error(`pane ${tmux} could not be read`); return claudeOnly && (l.inMode || !isClaudeCmd(l.cmd)) ? '' : l.visible })
 }
 /** WO-168: how old a look of the own pane the lanes' main-wall probe takes (it looks right before it presses: a fresh one) */
 const MAIN_PICKER_LOOK_MS = 250
@@ -3124,11 +3126,13 @@ if (isControlEnabled() || isRoamerEnabled()) {
     },
     // lanes-golive (C8): the main's usage-limit menu is the lanes main-wall probe's (one owner); the duty officer leaves it alone. WO-168 × Chiron's v3
     // (design-v3.md 11:52Z: 上限選單算撞上限，連接器收掉、選「停下來等」): kept; the officer reads the menu from the record, the probe owns the press
-    ...(Lanes.LANES_ON && !INBOX_ONLY ? { owner: (t: { tmux: string }, lines: string[]) => {
-      if (t.tmux !== process.env.CHANNEL_BOT_TMUX_SESSION) return null
+    owner: (t, lines) => {
       const pk = detectStartupPicker(lines.join('\n'))
-      return isRateLimitMenu(lines) || (pk && Lanes.mainMenuOwned(pk.options)) ? 'the lanes main-wall probe' : null
-    } } : {}),
+      if (pk && ownsSwitchPicker(t.tmux, pk.options)) return 'TUI switch'
+      if (t.tmux !== ownPaneTmux || !CONNECTOR) return null
+      if (isRateLimitMenu(lines)) return Lanes.LANES_ON ? 'lanes-wall' : 'model-switch'
+      return pk && Lanes.mainMenuOwned(pk.options) ? 'lanes-wall' : null
+    },
     mail: async (title, body, to) => {
       let cred = ''
       try { cred = readFileSync(DUTY_CREDENTIAL, 'utf8').trim() } catch {}
@@ -3181,10 +3185,12 @@ if (isControlEnabled() || isRoamerEnabled()) {
       }
     }),
     log,
-    // 002y (X-1): with lanes on, the main's limit menu in its wall is the lanes main-wall mechanism's (one owner); lanes off: no owner, as before.
-    // WO-168 × Chiron #200727: kept (the probe owns the usage-limit menu); it matters with the duty officer off, when the own pane is not skipped above
-    ...(Lanes.LANES_ON && !INBOX_ONLY ? { owner: (t: WatchTarget, pk: { options: string[] }) =>
-      t.tmux === process.env.CHANNEL_BOT_TMUX_SESSION && Lanes.mainMenuOwned(pk.options) ? 'the lanes main-wall probe' : null } : {}),
+    owner: (t, pk) => {
+      if (ownsSwitchPicker(t.tmux, pk.options)) return 'TUI switch'
+      if (!CONNECTOR || t.tmux !== ownPaneTmux) return null
+      if (limitOptions(pk.options)) return Lanes.LANES_ON ? 'lanes-wall' : 'model-switch'
+      return Lanes.mainMenuOwned(pk.options) ? 'lanes-wall' : null
+    },
   })
 }
 
@@ -4223,9 +4229,9 @@ if (Lanes.LANES_ON) {
     // (the record's), not a capture of its own; the menu and the press stay the probe's (Chiron's v3, WO-204)
     ...(process.env.CHANNEL_BOT_TMUX_SESSION ? { mainPicker: {
       // a look that failed throws (inspectMainMenu: 「main pane not readable」), never an empty screen
-      capture: () => ownPaneReader ? ownPaneReader.fresh(MAIN_PICKER_LOOK_MS).then(l => { if (!l) throw new Error('the main\'s pane could not be read'); return l.visible }) : capturePane(process.env.CHANNEL_BOT_TMUX_SESSION!),
+      capture: () => ownPaneReader ? ownPaneReader.fresh(MAIN_PICKER_LOOK_MS).then(l => { if (!l) throw new Error('the main\'s pane could not be read'); return !l.inMode && isClaudeCmd(l.cmd) ? l.visible : '' }) : capturePane(process.env.CHANNEL_BOT_TMUX_SESSION!),
       detect: detectStartupPicker,
-      drive: (idx: number, key: string) => driveStartupPicker(process.env.CHANNEL_BOT_TMUX_SESSION!, idx, key, ownLookFor(process.env.CHANNEL_BOT_TMUX_SESSION!)),   // WO-168: through the one capture
+      drive: (idx: number, key: string) => driveLimitPicker(process.env.CHANNEL_BOT_TMUX_SESSION!, idx, key, ownLookFor(process.env.CHANNEL_BOT_TMUX_SESSION!, true)),   // WO-168: through the one capture
       // WO-168 item 5: 「選項已再傳給你」 is kept by the duty officer when it watches the main's pane (its open question again, or the menu put to Joey now:
       // an Onsen Action, and Telegram buttons on a roamer); the startup-picker it used to re-arm skips that pane, so the sentence went out with no buttons
       rearm: () => {
@@ -4411,6 +4417,42 @@ if (Lanes.LANES_ON) {
     })
     log('info', `lanes: threads of ${self} go to Onsen (${onsen.cfg.base}/threads/events, through the spool); the start handshake runs once the spool is sent`)
   }
+}
+if (CONNECTOR && ownPaneReader) {
+  if (!Lanes.LANES_ON) Lanes.publishMenuOwner(ownPaneTmux, 'model-switch')
+  startModelControl({
+    agent: ONSEN_AGENT, tmux: ownPaneTmux, workspace: AGENT_WORKSPACE_DIR, stateDir: STATE_DIR, wallDir: wallDir(),
+    pane: async () => {
+      const l = await ownPaneReader.fresh(0)
+      if (!l || l.inMode || !isClaudeCmd(l.cmd)) return null
+      const r = ownRecordOf?.(l)?.view
+      const g = Lanes.mainGenRow()
+      const turn = g?.state === 'in_turn' ? String(g.prompt_id || '主對話回合') : undefined
+      const detail = r?.detail ?? {}
+      const menu = typeof detail.waitingFor === 'string' && detail.waitingFor !== 'none' ? detail.waitingFor : undefined
+      return modelPane(l.visible, r ? { idle: recordIdle(r), turn: r.state === 'busy' ? turn || '目前回合' : undefined, menu } :
+        { idle: !turn, turn })
+    },
+    transcript: () => {
+      const dir = process.env.CHANNEL_BOT_PROJECTS_DIR || TRANSCRIPT_DIR
+      if (Lanes.LANES_ON) return Lanes.mainTranscriptFile(dir)
+      const sid = registry.main()?.sessionId
+      return sid ? join(dir, `${sid}.jsonl`) : null
+    },
+    limit: async pane => {
+      if (Lanes.LANES_ON) return  // lanes-wall's periodic look and its probe share the press
+      const pk = detectStartupPicker(pane)
+      const idx = pk && pickContinueOption(pk.options)
+      if (idx != null && pk) await driveLimitPicker(ownPaneTmux, idx, pk.key, ownLookFor(ownPaneTmux, true))
+    },
+    notify: async (text, key) => {
+      const owner = connectorOwner()
+      if (!owner) throw new Error('無法送出模型切換通知：尚未設定連接器負責人')
+      await connectorReply({ chat: Connector.memberChat(owner), sender: 'system:model-switch', text, redact: [], rich: false, files: [],
+        idemKey: `c:${ONSEN_AGENT}:model:${key}` })
+    },
+    log: m => log('warn', `model switch: ${m}`),
+  })
 }
 // Onsen step 3 (WO-143): what the daemon already knows, recorded as facts (onsen-status.ts). Recording off for this agent: nothing (no timer, no tap).
 //   delivered  handleInbound took Joey's message in (both modes)

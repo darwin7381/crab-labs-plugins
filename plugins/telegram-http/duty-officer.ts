@@ -1154,6 +1154,7 @@ export class DutyOfficer {
     //   refusal_fallback     above (refusalRule)
     //   usage_limit_options  not the officer's (above)
     if (!s.rec && lk.menu && lk.menu.kind === 'switch_confirm') {
+      if (this.d.owner?.(t, lines)) return
       const who = await this.attended(t.tmux)
       if (who != null) {
         if (!s.attendedLogged) { s.attendedLogged = true; this.event('attended', { agent: t.label, tmux: t.tmux, screen_hash: hash, last_key_s_ago: Math.round((now - who) / 1000), tail: lines }) }

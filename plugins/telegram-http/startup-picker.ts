@@ -16,6 +16,8 @@
 // pane poll over the same WatchTarget list, with a per-tmux debounce so one
 // picker episode surfaces exactly once.
 import { spawn } from 'node:child_process'
+import { regionParts, screenFacts } from './screen-status.ts'
+import { limitOptions, pickContinueOption } from './switch-picker.ts'
 import { tmuxHash6 } from './channel-bot-control.ts'
 
 // Local copy of the tiny tmux-runner (channel-bot-control keeps its own private
@@ -227,6 +229,16 @@ export async function driveStartupPicker(tmux: string, idx: number, expectKey: s
   }
   return 'stuck'
 }
+// Revalidate the live limit menu and passive label on every look, including after
+// moving the cursor. An old numbered list above the input box cannot be driven.
+export function driveLimitPicker(tmux: string, idx: number, key: string, capture = captureOrThrow): Promise<DriveResult> {
+  return driveStartupPicker(tmux, idx, key, async t => {
+    const pane = await capture(t)
+    const facts = screenFacts(pane, null, regionParts(pane).st)
+    return facts.menu_kind === 'usage_limit_options' && pickContinueOption(facts.options.map(o => o.text)) === idx ? pane : ''
+  })
+}
+
 /** capture-pane that throws when tmux fails (its stdout is then empty, which would read as "no picker") */
 async function captureOrThrow(tmux: string): Promise<string> {
   const { exitCode, stdout, stderr } = await runCommand(['tmux', 'capture-pane', '-t', tmux, '-p'])
@@ -320,7 +332,7 @@ export function startStartupPickerWatchdog(opts: {
       if (picker) {
         if (!surfaced.get(t.tmux)) {
           let by: string | null = null
-          if (opts.owner && !forced.has(t.tmux)) { try { by = opts.owner(t, picker) } catch (e) { opts.log('warn', `startup picker owner check failed (${e}); the watchdog sends it`) } }
+          if (opts.owner && (!forced.has(t.tmux) || limitOptions(picker.options))) { try { by = opts.owner(t, picker) } catch (e) { opts.log('warn', `startup picker owner check failed (${e}); the watchdog sends it`) } }
           if (by) {
             if (deferred.get(t.tmux) !== picker.key) { deferred.set(t.tmux, picker.key); opts.log('info', `${describePicker(picker, t.tmux)} — ${by} owns it now; not sent to TG from here`) }
             continue

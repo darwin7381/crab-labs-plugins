@@ -4,7 +4,7 @@ Channel-bot mode forwards a few slash commands (`/model`, `/effort`, `/clear`, `
 into the claude TUI's tmux session via `tmux send-keys`. Driving a live TUI blind (no
 human at the keyboard) hits several non-obvious behaviors. Each item below was reproduced
 empirically on the lab bot (2026-07-03) while fixing Joey's "換 model 後卡住" report.
-Read this before touching `tmuxSendKeys` / `autoConfirmYesNoPicker` / `forwardSharedTuiSlash`.
+Read this before touching `tmuxSendKeys` / `forwardSharedTuiSlash`.
 
 ## 1. Input-box pollution — clear the draft first (Ctrl-U)
 
@@ -25,27 +25,21 @@ key as a single **escape sequence** (meta/alt), so the clear silently no-ops. (T
 first, failed fix.) Send `C-u` **alone**. Also avoid a leading `Escape` entirely: at the
 prompt it's unnecessary, and mid-turn `Escape` **interrupts** claude's running response.
 
-## 3. The confirm picker appears LATE when claude is busy — poll long, in the background
+## 3. Switching a registered agent
 
-With conversation history, `/model <id>` to a **different** model opens a
-`Switch model? / ❯ 1. Yes / 2. No, go back` picker (and `/effort` similarly). Default cursor
-is on Yes, so a bare `Enter` confirms it. Two traps:
+Telegram `/model X` atomically updates `model` in the workspace's `.cc-agent.json`. The supervisor reads that value on startup. The connector waits for the current turn to end and checks the input box again after clearing the draft. It accepts the Yes row for the requested model in both the older `Switch model?` dialog and the cached-conversation dialog in 2.1.332. A fresh conversation may apply the switch immediately.
 
-- **Fresh conversation / same model → NO picker** (it just sets directly). So a smoke test on
-  a brand-new TUI "passes" while real use with history sticks. Always test with history.
-- **If claude was busy when the command landed, the picker shows up SECONDS later** (after the
-  in-flight turn finishes). A short auto-confirm window (we had 3s) misses it → never
-  confirmed → stuck forever. `autoConfirmYesNoPicker` polls ~25s. The caller must run it in
-  the **background** (`void autoConfirmYesNoPicker(...)`) so the user's "✅ sent" reply is
-  immediate — otherwise the no-picker path stalls the reply for the whole window.
+A status line below the input box confirms the active model. After two submissions without confirmation, the connector requests the same supervised restart as `/restart`. A pending switch survives a daemon restart. A local `/model` recorded in the main transcript becomes a registration change when the subsequent model call and status line agree. An unexplained change in the status line is corrected to the registered model.
 
-## 4. `tmux capture-pane -p` is unreliable for claude's alt-screen TUI
+## 4. Usage limit menus and the usage-wall reader
 
-Picker/overlay detection reads the pane via `capture-pane`. It sometimes returns the
-underlying buffer (stale scrollback) rather than the live overlay, and occasionally blank.
-Detection (`isYesNoConfirmPickerOpen`) is therefore best-effort — which is *why* #3 pairs a
-generous poll window with a default-cursor-on-Yes assumption rather than trusting a single
-capture. Never gate a destructive/irreversible keystroke on one capture-pane read.
+The lanes owner checks the pane every second. The connector's model executor performs this check on agents with lanes disabled. Both select only **Stop and wait for limit to reset**. The driver rereads the live cursor and option label before pressing Enter.
+
+Once the footer confirms the model, the connector atomically writes `<tmux key>.model.json` beside the usage-wall state file. The default directory is `~/.claude/usage-wall`, with the same `USAGE_WALL_DIR` override and filename escaping as the keeper. The `model` field names the effective model to probe. The `selection` field preserves the manifest value, including a CLI alias. The timestamp is UTC ISO 8601.
+
+```json
+{"model":"claude-opus-5-5","at":"2026-11-28T09:00:00.000Z","source":"tmux-statusline","selection":"claude-opus-5-5"}
+```
 
 ## 5. `/input` must stay verbatim
 
@@ -70,14 +64,9 @@ is itself a busy signal. The old paren-only regex judged a mid-turn 2.1.206 TUI 
 New TUI versions keep adding spinner glyphs — when busy-detection misbehaves, capture a
 live busy pane first and diff the markers.
 
-## 8. Verify success against a PRE-TYPE baseline — stale scrollback false-confirms
+## 8. Model evidence in the pane
 
-The pane may still show an IDENTICAL old command echo + its old `Set model to …` result
-from a previous switch. Anchoring on "the last occurrence of the command string" confirmed
-a switch that had not happened (bitten in lab 2026-07-10). Rules: count `Set model/effort`
-occurrences BEFORE typing and only accept an INCREASE as pane evidence; for `/model <id>`
-prefer the filesystem signal (`~/.claude/settings.json` `model` flips the moment the switch
-applies — claude persists the choice globally).
+The model status line belongs below the input box. A command echo or an old `Set model to …` line can reappear when Claude redraws a dialog. The connector confirms a registered switch using the footer and sends the owner one result with a stable Onsen message key.
 
 ## 9. (2.1.322) `/effort` saves a per-model default in the GLOBAL settings.json
 

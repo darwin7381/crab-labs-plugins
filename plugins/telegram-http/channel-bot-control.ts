@@ -31,12 +31,14 @@
 
 import {
   readdirSync, readFileSync, statSync, existsSync, writeFileSync, openSync, readSync, closeSync,
-  writeSync, fsyncSync, renameSync, unlinkSync, realpathSync,
 } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { regionParts, screenFacts } from './screen-status.ts'
+import { ModelReconciler } from './model-reconciler.ts'
 import { sameModel, switchPicker, type SwitchPicker } from './switch-picker.ts'
+import { writeJsonAtomic } from './atomic-json.ts'
+export { writeJsonAtomic } from './atomic-json.ts'
 import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 
@@ -160,7 +162,7 @@ type RecOpt = { n: number | null; text: string; cursor: boolean }
 const recOptions = (r: PaneRecordRead): RecOpt[] => Array.isArray(r.detail.menu_options) ? r.detail.menu_options.filter((o: any) => o && typeof o.text === 'string') : []
 const recMenu = (r: PaneRecordRead): string | null => typeof r.detail.waitingFor === 'string' && r.detail.waitingFor !== 'none' ? r.detail.waitingFor : null
 /** the record says the TUI is at its prompt and nothing is open: idle, or walled with no menu (a command typed during a wall still runs: /model) */
-export function recordIdle(r: { state: string; detail: Record<string, any> }): boolean {
+export function recordIdle(r: { state: string; detail?: Record<string, any> }): boolean {
   return (r.state === 'idle' || r.state === 'walled') && !(typeof r.detail?.waitingFor === 'string' && r.detail.waitingFor !== 'none')
 }
 function recordPicker(r: PaneRecordRead): SwitchPicker | null {
@@ -324,37 +326,6 @@ function readGlobalDefaultModel(): string | null {
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
 
-/**
- * Replace a JSON file atomically: write a temp file next to it, fsync, then
- * rename over it, so another TUI's settings watcher (or claude's own writer)
- * reads the old file or the new one, never half of one. A symlinked path is
- * resolved and its target replaced (the link stays). The file mode is kept;
- * settings.json is 0600 because it carries env secrets, and the temp file is
- * created with that mode from the start. The format is claude's own
- * (`JSON.stringify(x, null, 2)` + newline), so keys we did not touch stay
- * byte-identical.
- */
-export function writeJsonAtomic(path: string, value: unknown): void {
-  let target = path
-  try { target = realpathSync(path) } catch {}
-  let mode = 0o600
-  try { mode = statSync(target).mode & 0o777 } catch {}
-  const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${Date.now()}.tmp`)
-  let fd: number | null = null
-  try {
-    fd = openSync(tmp, 'wx', mode)
-    writeSync(fd, JSON.stringify(value, null, 2) + '\n')
-    fsyncSync(fd)
-    closeSync(fd)
-    fd = null
-    renameSync(tmp, target)
-  } catch (err) {
-    if (fd !== null) { try { closeSync(fd) } catch {} }
-    try { unlinkSync(tmp) } catch {}
-    throw err
-  }
-}
-
 // ---- /effort session scope (1.27.8) ----------------------------------------
 //
 // claude's /effort saves the level as a machine-wide default (CLI 2.1.322:
@@ -509,18 +480,7 @@ export function restoreGlobalEffort(snap: EffortSnapshot, p: string = globalSett
   }
 }
 
-/**
- * #10 (2026-07-10) — **session scope is now the DEFAULT (2026-07-28, Joey 5473)**.
- * claude's /model always persists the choice as the MACHINE-WIDE default in
- * ~/.claude/settings.json, so a single tap aimed at ONE agent silently
- * re-defaults every un-pinned agent on its next restart. Joey tapped Opus 5 for
- * one bot and got a fleet-wide default change — the button conflated two
- * different intents. With session scope we write the pre-switch value back
- * after a CONFIRMED switch: the switch applies to the live TUI only and the
- * global default stays untouched. A warning was NOT enough; the safe behavior
- * has to be the default. Opt out with CHANNEL_BOT_MODEL_SCOPE=global.
- * 1.27.8: the same switch covers /effort (see restoreGlobalEffort).
- */
+// /effort and personal roamer TUIs retain the deployment's global-default preference.
 function isModelScopeSession(): boolean {
   return (process.env.CHANNEL_BOT_MODEL_SCOPE ?? '').trim().toLowerCase() !== 'global'
 }
@@ -548,54 +508,43 @@ function restoreGlobalDefaultModel(prev: string | null): boolean {
  */
 const switchInFlight = new Map<string, string>()  // tmuxName → "/model X"
 
-/** Where we remember the last CONFIRMED /model switch (per-daemon). */
-function lastSwitchStatePath(): string {
-  const stateDir = process.env.TELEGRAM_STATE_DIR ?? process.env.DISCORD_STATE_DIR ?? ''
-  if (stateDir) return join(stateDir, 'last-model-switch.json')
-  return `/tmp/channel-bot-last-model-switch-${TMUX_SESSION || 'default'}.json`
+let ownModel: ModelReconciler | null = null
+
+/** Only the fixed agent connector has a manifest and a supervisor. Roamer targets are personal TUIs. */
+export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReconciler>[0],
+  'type' | 'key' | 'restart' | 'occupied' | 'globalModel' | 'restoreGlobal'>): ModelReconciler {
+  const control = new ModelReconciler({
+    ...d,
+    type: async (target, current) => {
+      if (!current() || !(await d.pane())?.idle) return false
+      await tmuxSendCtrlKey('C-u', d.tmux)
+      await new Promise(r => setTimeout(r, 100))
+      if (!(await d.pane())?.idle || !current()) return false
+      await tmuxSendKeys(`/model ${target}`, d.tmux)
+      return true
+    },
+    key: key => tmuxSendCtrlKey(key, d.tmux),
+    restart: async () => { markDeliberateRestart(); await restartClaudeTUI() },
+    occupied: () => switchInFlight.has(d.tmux),
+    globalModel: readGlobalDefaultModel,
+    restoreGlobal: (before: string | null, selected: string) => {
+      const current = readGlobalDefaultModel()
+      if (current && current !== before && sameModel(current, selected) && !restoreGlobalDefaultModel(before)) d.log('未能還原全域模型預設')
+    },
+  })
+  ownModel = control
+  setInterval(() => { void control.tick() }, 1000).unref()
+  return control
 }
 
-function saveLastConfirmedSwitch(value: string, tmux: string): void {
-  try {
-    writeFileSync(lastSwitchStatePath(), JSON.stringify({ value, ts: Date.now(), tmux }), { mode: 0o644 })
-  } catch {}
+export function ownsSwitchPicker(tmux: string, options: string[]): boolean {
+  return (switchInFlight.has(tmux) || !!(tmux === TMUX_SESSION && ownModel?.pending)) &&
+    options.length === 2 && /^Yes\b/i.test(options[0]) && /^No, go back$/i.test(options[1])
 }
 
-function loadLastConfirmedSwitch(tmux: string): { value: string; ts: number } | null {
-  try {
-    const j = JSON.parse(readFileSync(lastSwitchStatePath(), 'utf8'))
-    // Per-target: a roamer daemon keeps ONE record file shared across all its
-    // roam targets, so only trust it for the SAME target it was recorded on —
-    // otherwise a switch on target A would mislabel target B's "current model".
-    // Records from before this field existed (no j.tmux) are ignored → the
-    // caller falls through to the jsonl's actual last-reply model. Channel-bot
-    // always passes its fixed TMUX_SESSION, so it matches and is unaffected.
-    if (typeof j?.value === 'string' && typeof j?.ts === 'number' && j?.tmux === tmux) {
-      return { value: j.value, ts: j.ts }
-    }
-  } catch {}
-  return null
-}
-
-/**
- * Best-effort "which model is this agent on right now" for the /model picker
- * (Joey 2026-07-10: the picker must show the current model).
- *
- * Sources, newest-timestamp wins:
- *  1. last CONFIRMED switch recorded by runTuiSwitchCommand (this daemon)
- *  2. `message.model` of the newest assistant record in the current session
- *     jsonl — the model that actually produced the agent's latest reply
- *  3. global ~/.claude/settings.json `model` (what an un-pinned TUI inherits)
- */
+/** Last actual response for the effort display and personal roamer sessions. */
 export function detectCurrentModel(projectsDirOverride?: string, tmuxName?: string): { id: string; source: string } | null {
   let best: { id: string; source: string; ts: number } | null = null
-
-  // Per-target record: only honor a recorded switch when we know which target
-  // we're reporting for (roamer passes its current target's tmux; channel-bot
-  // passes TMUX_SESSION). Without a tmux we skip it and rely on the jsonl.
-  const sw = tmuxName ? loadLastConfirmedSwitch(tmuxName) : null
-  if (sw && sw.value !== 'default') best = { id: sw.value, source: '剛切換（TUI 已確認）', ts: sw.ts }
-
   const dir = projectsDirOverride ?? PROJECTS_DIR
   const sid = dir ? currentSessionId(dir) : null
   if (dir && sid) {
@@ -798,15 +747,12 @@ async function runTuiSwitchCommand(opts: {
     }
 
     if (confirmed) {
-      // #10 — session scope: undo the global-default side effect BEFORE
-      // recording the confirmed switch, so detectCurrentModel's newest-
-      // timestamp-wins logic prefers the confirmed switch over the (older,
-      // restored) settings.json mtime.
+      // Restore the shared default after changing a personal roamer TUI.
       let scopeNote = ''
       if (isModel && value !== 'default' && isModelScopeSession()) {
         const ok = restoreGlobalDefaultModel(prevModel)
         scopeNote = ok
-          ? `\n🔒 scope=session：全域預設已還原為 \`${prevModel ?? '(未設定)'}\` — 本 TUI 內用 \`${value}\`，其他 agent 不受污染。`
+          ? `\n🔒 scope=session：全域預設已還原為 \`${prevModel ?? '(未設定)'}\` 。`
           : `\n⚠️ scope=session 還原全域預設失敗 — 請手動檢查 ~/.claude/settings.json（原值 \`${prevModel ?? '(未設定)'}\`）。`
       }
       if (effortSnap) {
@@ -815,7 +761,6 @@ async function runTuiSwitchCommand(opts: {
       } else if (cmd === '/effort' && isModelScopeSession()) {
         scopeNote = '\n⚠️ scope=session：切換前讀不到 ~/.claude/settings.json，沒有快照可還原 — 請手動檢查 effortLevel / modelSettings。'
       }
-      if (isModel) saveLastConfirmedSwitch(value, tmuxName)
       await notify(`✅ \`${full}\` 已生效（${confirmed}${confirmedPicker ? '，切換確認已自動按 Enter' : ''}）${scopeNote}`)
       if (isModel && !isModelScopeSession() && prevModel && normalizeModelId(prevModel) !== normalizeModelId(value) && value !== 'default') {
         await notify(
@@ -1341,7 +1286,11 @@ export async function forwardSharedTuiSlash(
         // 2026-07-10: "選單要能看出目前是哪個模型").
         const isFixed = tmuxName === TMUX_SESSION
         const cbSuffix = isFixed ? '' : `@${tmuxHash6(tmuxName)}`
-        const current = detectCurrentModel(projectsDirOverride, tmuxName)
+        const managed = isFixed && ownModel !== null
+        const observed = managed ? await ownModel!.observed() : null
+        let pin: string | null = null
+        if (managed) { try { pin = ownModel!.pin() } catch {} }
+        const current = managed ? (observed ? { id: observed, source: '主對話狀態列' } : null) : detectCurrentModel(projectsDirOverride, tmuxName)
         const curNorm = current ? normalizeModelId(current.id) : null
         const keyboard: InlineButton[][] = modelChoices().map(c => {
           const isCur = curNorm !== null && c.value !== 'default' && normalizeModelId(c.value) === curNorm
@@ -1349,11 +1298,11 @@ export async function forwardSharedTuiSlash(
         })
         const curLine = current
           ? `目前模型：\`${current.id}\`（${current.source}）\n`
-          : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
+          : managed ? '目前模型：主對話狀態列尚未顯示\n' : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
         await replyToTg(
           '🎛️ 點一個模型切換（或手動 `/model <id>`）：\n' +
             curLine +
-            '⚠️ claude 的 /model 會把選擇存成「全域預設」— 這台機器所有 agent 下次重啟都會用它（有 --model pin 的除外）。',
+            (managed ? `啟動登記：${pin ?? '未設定'}` : ''),
           { keyboard },
         )
         return true
@@ -1387,12 +1336,19 @@ export async function forwardSharedTuiSlash(
       await replyToTg(`usage: \`${cmd} <value>\``)
       return true
     }
+    if (cmd === '/model' && tmuxName === TMUX_SESSION && tmuxName) {
+      try {
+        if (!ownModel) throw new Error('主對話的模型執行者尚未就緒')
+        await ownModel.request(args, replyToTg)
+      } catch (e) { await replyToTg(`❌ /model：${e instanceof Error ? e.message : e}`) }
+      return true
+    }
     try {
       // #7 (2026-07-10): one switch orchestration per tmux at a time. A second
       // /model|/effort while one is still in flight (possibly minutes of
       // idle-waiting) is refused with the in-flight target named — otherwise
       // two orchestrators race the same pane (double type, double Enter).
-      const inFlight = switchInFlight.get(tmuxName)
+      const inFlight = switchInFlight.get(tmuxName) ?? (tmuxName === TMUX_SESSION && ownModel?.pending ? `/model ${ownModel.pending}` : null)
       if (inFlight) {
         await replyToTg(
           `⏳ 已有切換進行中（目標 \`${inFlight}\`）— 等它完成（成功/失敗都會通知）後再下 \`${cmd} ${args}\`。`,
@@ -1457,7 +1413,7 @@ export async function forwardSharedTuiSlash(
 async function restartClaudeTUI(): Promise<string> {
   // Step 1: kill tmux session — this triggers wrapper's "session does
   // not exist" branch and forces start_claude on next monitor tick.
-  const killResult = await runCommand(['tmux', 'kill-session', '-t', TMUX_SESSION])
+  const killResult = await runCommand(['tmux', 'kill-session', '-t', `=${TMUX_SESSION}`])
   // killResult.exitCode != 0 may just mean session was already gone — proceed regardless.
 
   if (SERVICE_MANAGER === 'systemd-user') return ensureWrapperSystemd(killResult.exitCode)
