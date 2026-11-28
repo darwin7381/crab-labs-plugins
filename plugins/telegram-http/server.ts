@@ -428,9 +428,8 @@ if (ONSEN_TAKE_ON) {
     if (!ROAMER) takeMode.beforeFirstTake = async () => {
       const port = Number(process.env.LANES_INBOX_PORT)
       if (port) {
-        const res = await fetch('http://127.0.0.1:' + port + '/healthz', { redirect: 'error', signal: AbortSignal.timeout(2000) })
-        const pull = res.ok && (await res.json()).onsen_pull
-        if (pull?.member !== ONSEN_AGENT || !pull.drained) return false
+        const pull = await Lanes.inboxPost('/onsen/legacy-drain', { member: ONSEN_AGENT })
+        if (pull?.member !== ONSEN_AGENT || pull.drained !== true) return false
       }
       if (onsen.legacyPending()) await onsen.syncNow()
       return !onsen.legacyPending()
@@ -2193,6 +2192,10 @@ const onsenPuller: OnsenPuller | null = (ONSEN_PULL_ON || drainOldInbox) && onse
   ...(Number(process.env.ONSEN_PERSON_RETRY_MS) > 0 ? { laterMs: Number(process.env.ONSEN_PERSON_RETRY_MS) } : {}),   // WO-194 A.2: tests only
   ...(process.env.ONSEN_PULL_WAIT_S ? { waitS: Number(process.env.ONSEN_PULL_WAIT_S) } : {}),
   ...(process.env.ONSEN_PULL_BACKOFF_MS ? { minBackoffMs: Number(process.env.ONSEN_PULL_BACKOFF_MS), maxBackoffMs: Number(process.env.ONSEN_PULL_BACKOFF_MS) * 4 } : {}) }) : null
+function legacyInboxDrained(): boolean {
+  return !!onsenInbox && !onsenInbox.dirty && !onsenInbox.readError && (!ONSEN_PULL_ON || onsenPuller?.pausedForTake === true)
+    && onsenInbox.pending.length === 0 && onsenInbox.ackedSeq === onsenInbox.lastSeq
+}
 const onsenSender: OnsenSender | null = ONSEN_SEND_ON && onsenReq ? new OnsenSender({ req: onsenReq, log }) : null
 if (INBOX_ONLY) log('info', `onsen inbox: pull ${onsenPuller ? 'on' : 'off'}, send ${onsenSender ? 'on' : 'off'}${onsenReq ? ` (${ONSEN_BASE})` : ''}; ${onsenInbox?.keyCount ?? 0} delivered key(s), last_seq ${onsenInbox?.lastSeq ?? 0}, ${onsenInbox?.pending.length ?? 0} pending`)
 
@@ -5383,8 +5386,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         })(),
         // WO-151 3a / 3b: the Onsen pull (taken, handed on, duplicates dropped on either path) and this agent's sends into Onsen (WO-158: the only path)
         ...(INBOX_ONLY ? {
-          onsen_pull: { on: ONSEN_PULL_ON, member: INBOX_SELF, drained: (!ONSEN_PULL_ON || onsenPuller?.pausedForTake === true)
-              && onsenInbox?.pending.length === 0 && onsenInbox.lastSeq === onsenInbox.ackedSeq, ...(onsenPuller ? onsenPuller.health() : { last_seq: onsenInbox?.lastSeq ?? 0, acked_seq: onsenInbox?.ackedSeq ?? 0 }),
+          onsen_pull: { on: ONSEN_PULL_ON, member: INBOX_SELF, drained: legacyInboxDrained(), ...(onsenPuller ? onsenPuller.health() : { last_seq: onsenInbox?.lastSeq ?? 0, acked_seq: onsenInbox?.ackedSeq ?? 0 }),
             keys: onsenInbox?.keyCount ?? 0, inject_dup_dropped: onsenInbox?.stats.inject_dup_dropped ?? 0 },
           onsen_send: { on: !!onsenSender, ...(onsenSender ? onsenSender.stats : {}) },
         } : {}),
@@ -5399,6 +5401,19 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       return
     }
 
+    if (INBOX_ONLY && u.pathname === '/onsen/legacy-drain' && req.method === 'POST') {
+      if (!mcpGate.check(req.headers.authorization, req.method, req.headers['user-agent'])) {
+        const r = refusal(req.headers.authorization)
+        res.writeHead(r.status, { 'content-type': 'application/json' }).end(r.body)
+        return
+      }
+      const input = await readJsonBody(req) as { member?: unknown } | null
+      if (input?.member !== INBOX_SELF) { res.writeHead(409).end(); return }
+      if (drainOldInbox && onsenInbox && (onsenInbox.pending.length || onsenInbox.lastSeq > onsenInbox.ackedSeq)) onsenPuller?.start()
+      if (onsenInbox?.dirty) onsenInbox.save()
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ member: INBOX_SELF, drained: legacyInboxDrained() }))
+      return
+    }
     if (Lanes.LANES_ON && await Lanes.handleLanesHttp(u, req, res)) return
 
     // /v1/logs — OTLP/HTTP JSON logs receiver (system-alert primary layer).
@@ -5856,7 +5871,7 @@ function startListen(): void {
     // Joey rule 2026-07-12: never silently run stale code — self-report version
     // + freshness vs origin/main at every boot (fail-open, see version-check.ts).
     void checkVersion().then(() => log('info', versionLine())).catch(() => {})
-    if (onsenPuller) onsenPuller.start()          // WO-151 3a
+    if (ONSEN_PULL_ON) onsenPuller?.start()          // WO-151 3a
     // WO-158: hub sync is gone; a doorbell an older process (≤ 1.51.0) parked waiting for a sync is handed to the delivery once, so none is stranded
     void drainLeftoverDoorbells(STATE_DIR, (chatId, n) => dispatchInbound(chatId, n), log)
     // Roamer cross-protocol auto-discovery: announce ourselves so partner-

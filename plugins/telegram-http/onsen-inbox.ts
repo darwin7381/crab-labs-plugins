@@ -78,6 +78,8 @@ export class OnsenInbox {
   pending: PullItem[] = []
   /** the pull has a starting point (its baseline or a local copy of its own); false at the pull's first start: it asks Onsen (OnsenPuller.baseline) */
   based = false
+  dirty = false
+  readError = false
   private keys = new Map<string, number>()       // delivered key → ms; insertion order = age (a re-record moves it to the end)
   private claimed = new Set<string>()            // a delivery of this key is in progress (either path)
   readonly stats = { delivered_keys: 0, inject_dup_dropped: 0, save_errors: 0 }
@@ -87,8 +89,10 @@ export class OnsenInbox {
 
   load(): void {
     let j: Partial<InboxFile> | null = null
-    try { j = JSON.parse(readFileSync(this.o.file, 'utf8')) } catch { return }
-    if (!j || typeof j !== 'object') return
+    try { j = JSON.parse(readFileSync(this.o.file, 'utf8')) }
+    catch (e) { this.readError = (e as NodeJS.ErrnoException).code !== 'ENOENT'; return }
+    this.readError = !j || typeof j !== 'object' || Array.isArray(j)
+    if (!j || this.readError) return
     this.based = j.based !== false
     this.lastSeq = Number.isInteger(j.last_seq) && j.last_seq! >= 0 ? j.last_seq! : 0
     this.ackedSeq = Number.isInteger(j.acked_seq) && j.acked_seq! >= 0 ? Math.min(j.acked_seq!, this.lastSeq) : 0
@@ -105,7 +109,9 @@ export class OnsenInbox {
       const tmp = `${this.o.file}.tmp`
       writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 })
       renameSync(tmp, this.o.file)
+      this.dirty = false
     } catch (e) {
+      this.dirty = true
       this.stats.save_errors++
       if (this.now() - this.saveWarnAt > 3600_000) { this.saveWarnAt = this.now(); this.o.log?.('warn', `onsen inbox: could not write ${this.o.file} (${e}); kept in memory`) }
     }

@@ -1133,7 +1133,7 @@ test('two hand-backs waiting across a restart take separate main turns and keep 
 test('a take router sends handoff and thread-stop notices to the original callers for Onsen to filter', async () => {
   const notices: Record<string, unknown>[] = []
   const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
-    if (new URL(req.url).pathname === '/healthz') return Response.json({ onsen_pull: { member: 'adam', drained: true } })
+    if (new URL(req.url).pathname === '/onsen/legacy-drain') return Response.json({ member: 'adam', drained: true })
     if (req.method !== 'POST' || new URL(req.url).pathname !== '/lanes/send') return new Response(null, { status: 404 })
     notices.push(await req.json() as Record<string, unknown>)
     return Response.json({ delivered: true, msgId: 90000 + notices.length })
@@ -1983,7 +1983,7 @@ for (const [callState, outcome, namedCall] of [
   const relays: string[] = []
   const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
     await req.text()
-    if (new URL(req.url).pathname === '/healthz') return Response.json({ onsen_pull: { member: 'adam', drained: true } })
+    if (new URL(req.url).pathname === '/onsen/legacy-drain') return Response.json({ member: 'adam', drained: true })
     relays.push(new URL(req.url).pathname)
     return Response.json({ id: 762 })
   } })

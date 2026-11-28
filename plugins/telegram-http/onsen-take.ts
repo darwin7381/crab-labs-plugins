@@ -125,7 +125,7 @@ export class TakeMode {
         }
         this.drained = true
         this.log('舊路在途已清空')
-      } catch (e) { this.pause('無法確認舊路在途已清空：' + e, 2000); return }
+      } catch (e) { this.pause('查詢舊路在途失敗：' + e, 2000); return }
       this.checking = false
     }
     if (Number.isFinite(probe.asOf)) this.offset = probe.asOf - Date.now()
