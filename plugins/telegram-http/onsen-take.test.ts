@@ -2112,13 +2112,13 @@ test('scheduler results refused by Core stay pending across a restart and log th
 test('a schedule waits through 4xx and restart for its own result while another claim completes', async () => {
   const r = rig()
   await r.mode.probe()
-  const schedule = r.f.add('scheduler-test', 'schedule'), other = r.f.add('another', 'message')
+  const schedule = r.f.add('scheduler-test', 'schedule', { call_id: 'missing', refs: [{ kind: 'run', value: '123' }] }), other = r.f.add('another', 'message')
   await r.receiver.receive([itemRef(schedule), itemRef(other)])
   for (const row of [schedule, other]) r.claims.bind(row.id, 'main', 'turn')
   await r.sync()
   const claim = schedule.claim!.id
-  expect(r.claims.claimForTurn(schedule.id, 'previous-run')).toBeUndefined()
-  expect(r.claims.claimForTurn(schedule.id, 'turn')).toBe(claim)
+  expect(r.claims.callsInTurn('main', 'previous-run')).toEqual([])
+  expect(r.claims.callsInTurn('main', 'turn')).toEqual([{ item: schedule.id, call: 'missing', run: '123' }])
   const refusedFetch = r.client.cfg.fetch
   r.client.cfg.fetch = (async (url, init) => String(url).endsWith('/missing/state') ? Response.json({ error: { message: 'invalid result' } }, { status: 400 }) : fetch(url, init)) as typeof fetch
   r.client.recordCall({ claim: { item_id: schedule.id, claim_id: claim }, call_id: 'missing', run_id: '123', event: 'run', idem: 'result-123', body: { result: { outcome: 'ok' } } })
@@ -2343,7 +2343,7 @@ async function pendingResult(route: ResultRoute, lookup = false) {
   let row: InboxItem | undefined
   await r.mode.probe()
   if (route === 'claim') {
-    row = r.f.add('scheduled-item', 'schedule')
+    row = r.f.add('scheduled-item', 'schedule', { call_id: id, refs: [{ kind: 'run', value: run }] })
     await r.receiver.receive([itemRef(row)])
     r.claims.bind(row.id, 'main', 'turn')
   }
@@ -2357,12 +2357,11 @@ async function pendingResult(route: ResultRoute, lookup = false) {
   return { ...r, id, row, idem }
 }
 
-for (const route of ['schedule', 'claim'] as const) {
-  test.each([202, 204, 206])('a ' + route + ' receipt survives lookup HTTP %i and restart until the result PUT succeeds', async status => {
-    const r = await pendingResult(route, true)
+test.each([202, 204, 206])('a bound receipt survives Item lookup HTTP %i and restart until its own Call is confirmed', async status => {
+    const r = await pendingResult('claim', true)
     let lookups = 0
     r.client.cfg.fetch = (async (url, init) => {
-      if (String(url).includes('?ref_kind=run') && ++lookups <= 2)
+      if (String(url).endsWith('/items/scheduled-item') && ++lookups <= 2)
         return new Response(status === 204 ? null : JSON.stringify({ items: [{ id: r.id }] }), { status })
       return fetch(url, init)
     }) as typeof fetch
@@ -2379,8 +2378,7 @@ for (const route of ['schedule', 'claim'] as const) {
     expect(puts().map(c => c.key)).toEqual([r.idem])
     expect(restored.pendingBytes()).toBe(0)
     if (r.row) expect(r.outcomes(r.row.id)).toEqual(['in_session', 'completed'])
-  })
-}
+})
 
 test.each(['call', 'schedule', 'claim'] as const)('a %s result PUT returning 303 retries the original path without following its Location', async route => {
   const r = await pendingResult(route), attempts: string[] = [], bodies: string[] = [], redirected: string[] = []
@@ -2462,28 +2460,17 @@ test('cut releases the old claim while its retryable result continues after rest
   expect(restored.pendingBytes()).toBe(0)
 })
 
-test('an empty, malformed or refused run lookup keeps the result until the Call exists', async () => {
-  const r = rig()
-  const lookup = [Response.json({ items: [] }), new Response('{'), Response.json({ items: [{ id: {} }] }),
-    Response.json({}, { status: 404 }), Response.json({ items: [{ id: '123' }] })]
-  const puts: string[] = []
-  r.client.cfg.fetch = (async (url, init) => {
-    if (String(url).includes('?ref_kind=run')) return lookup.shift()!
-    if (String(url).endsWith('/123/state')) { puts.push(new Headers(init?.headers).get('Idempotency-Key')!); return Response.json({}) }
-    return fetch(url, init)
-  }) as typeof fetch
-  r.client.recordCall({ call_id: null, run_id: 'run', event: 'receipt', idem: 'lookup-retry', body: { result: { outcome: 'ok' } } })
-  for (let i = 0; i < 4; i++) {
-    const next = new OnsenClient(r.client.cfg)
-    await next.syncNow(true)
-    expect(next.pendingBytes()).toBeGreaterThan(0)
-    expect(puts).toHaveLength(0)
-    expect(existsSync(next.rejected)).toBe(false)
+test('an unbound historical receipt never searches for another Call with the same run', async () => {
+  const r = await pendingResult('schedule', true)
+  r.f.scheduleCalls.set('987', { id: '987', run: '882', result: null })
+  for (let i = 0; i < 2; i++) {
+    const client = new OnsenClient(r.client.cfg)
+    await client.syncNow(true)
+    expect(client.pendingBytes()).toBeGreaterThan(0)
+    expect(existsSync(client.rejected)).toBe(false)
   }
-  const recovered = new OnsenClient(r.client.cfg)
-  await recovered.syncNow(true)
-  expect(puts).toEqual(['lookup-retry'])
-  expect(recovered.pendingBytes()).toBe(0)
+  expect(r.f.calls.filter(c => c.path.includes('ref_kind=run') || c.path.endsWith('/state'))).toEqual([])
+  expect([...r.f.scheduleCalls.values()].map(c => c.result)).toEqual([null, null])
 })
 
 test.each([false, true])('a missing result closes its original Item across restart (completion already held: %s)', async early => {

@@ -104,9 +104,12 @@ export class Claims implements ClaimStore {
     this.pollOffset = offset
   }
   held(): string[] { return Object.keys(this.rows).filter(id => this.owns(id)) }
-  claimForTurn(id: string, turn: string): string | undefined {
-    const row = this.rows[id]
-    return row?.turn === turn ? row.claim_id : undefined
+  callsInTurn(session: string, turn?: string) {
+    return this.held().flatMap(item => {
+      const row = this.rows[item]!
+      return turn && row.turn === turn && row.session_id === session && row.in_session_at && row.call_id
+        ? [{ item, call: row.call_id, run: row.run_id }] : []
+    })
   }
   owns(id: string, offerVersion?: number): boolean {
     const row = this.rows[id]
@@ -235,7 +238,7 @@ export class Claims implements ClaimStore {
   }
   private resultLine(id: string, row: Claim, result: ItemResultLine['body']['result']): ItemResultLine | undefined {
     const claim = { item_id: id, claim_id: row.claim_id }
-    if (row.run_id) return { claim, event: id, idem: `call:run:${row.run_id}:result`, run_id: row.run_id, call_id: row.call_id ?? null, body: { result } }
+    if (row.run_id && row.call_id) return { claim, event: id, idem: `call:${row.call_id}:result`, run_id: row.run_id, call_id: row.call_id, body: { result } }
     if (row.call_id) return { claim, event: id, idem: `call:item:${id}:${row.claim_id}:result`, call_id: row.call_id, body: { result } }
   }
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean {
@@ -246,12 +249,6 @@ export class Claims implements ClaimStore {
   }
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean {
     return this.spool.recordLateMainResult(run, session, result)
-  }
-  mainSchedule(run: string, turn: string): string | undefined {
-    return this.held().find(id => {
-      const row = this.rows[id]!
-      return row.session_id === 'main' && row.turn === turn && row.run_id === run
-    })
   }
   waitingForMainCall(id: string): boolean { return this.mainCallChecks.has(this.rows[id]!) }
   async checkMainCall(id: string): Promise<'open' | 'wait' | { final: string; note: string }> {

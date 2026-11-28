@@ -548,7 +548,7 @@ const RUN_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh'])
  *  timeout …, python3 <path>/btcc-receipt, inside bash -c '…'), read as the guard reads it (lane-guard-hook.py receipt_cli_calls): the words of each simple
  *  command (shellCommands: quotes removed, a heredoc's body dropped). A mention is not a call: an echo, a quoted string, a heredoc's text, a commit message. */
 type CliReceipt = { run_id: string; outcome?: string; summary?: string; standalone: boolean }
-export function receiptCliRequests(cmd: string, depth = 0): CliReceipt[] {
+export function receiptCliRequests(cmd: string, depth = 0, take = false): CliReceipt[] {
   const commands = shellCommands(cmd), out: CliReceipt[] = []
   const standalone = commands.length === 1
   for (const c of commands) {
@@ -563,19 +563,19 @@ export function receiptCliRequests(cmd: string, depth = 0): CliReceipt[] {
     if (/^python[\d.]*$/.test(prog) && progOf(args.find(a => !a.startsWith('-'))) === 'btcc-receipt') { const i = args.findIndex(a => !a.startsWith('-')); prog = 'btcc-receipt'; args = args.slice(i + 1) }
     if (RUN_SHELLS.has(prog) && depth < 3) {
       const i = args.indexOf('-c')
-      if (i >= 0 && args[i + 1]) for (const receipt of receiptCliRequests(args[i + 1], depth + 1))
+      if (i >= 0 && args[i + 1]) for (const receipt of receiptCliRequests(args[i + 1], depth + 1, take))
         out.push({ ...receipt, standalone: standalone && receipt.standalone })
       continue
     }
     if (prog !== 'btcc-receipt' || args[0] !== 'complete') continue
     const pos: string[] = []
     for (let i = 1; i < args.length; i++) { if (args[i] === '--outcome' || args[i] === '--note') { i++; continue } if (!args[i].startsWith('-')) pos.push(args[i]) }
-    if (!/^\d+$/.test(pos[0] ?? '')) continue
+    if (!take && !/^\d+$/.test(pos[0] ?? '')) continue
     const option = (flag: string) => {
       const i = args.findIndex(word => word === flag || word.startsWith(flag + '='))
       return i < 0 ? undefined : args[i] === flag ? args[i + 1] : args[i]!.slice(flag.length + 1)
     }
-    out.push({ run_id: pos[0]!, outcome: option('--outcome'), summary: option('--note'), standalone })
+    out.push({ run_id: pos[0] ?? '', outcome: option('--outcome'), summary: option('--note'), standalone })
   }
   return out
 }

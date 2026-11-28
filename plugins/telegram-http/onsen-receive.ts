@@ -14,10 +14,11 @@ export type ReceiveResult = { given: Set<string>; gone: Set<string>; claimed: Se
 const empty = (): ReceiveResult => ({ given: new Set(), gone: new Set(), claimed: new Set() })
 export const itemIds = (refs: ItemRef[]) => refs.map(r => r.onsen_item_id)
 
+export type HeldCall = { item: string; call: string; run?: string }
 export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
   blocked(): boolean
-  claimForTurn(id: string, turn: string): string | undefined
+  callsInTurn(session: string, turn?: string): HeldCall[]
   owns(id: string, offerVersion?: number): boolean
   handbackInTurn(session: string): boolean
   inSession(id: string): boolean
@@ -25,7 +26,6 @@ export type ClaimStore = {
   waitingForMainCall(id: string): boolean
   checkMainCall(id: string): Promise<'open' | 'wait' | { final: string; note: string }>
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean
-  mainSchedule(run: string, turn: string): string | undefined
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean
   taken(row: InboxItem, ref: ItemRef): void

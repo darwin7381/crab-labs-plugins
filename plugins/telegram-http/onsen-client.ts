@@ -163,7 +163,6 @@ function resultIds(receipt: ResultLine): NonNullable<ItemReport['resultFor']> {
 }
 function resultForReport(receipt: ResultLine, line: { item_id?: string; resultFor?: { call_id?: string | null; run_id?: string } }): boolean {
   if (line.resultFor?.call_id && receipt.call_id) return line.resultFor.call_id === receipt.call_id
-  if (line.resultFor?.run_id && 'run_id' in receipt && line.resultFor.run_id === receipt.run_id) return true
   return !!line.item_id && 'claim' in receipt && receipt.claim?.item_id === line.item_id
 }
 function withResultIds(line: ItemReport, receipt: ResultLine): ItemReport {
@@ -567,8 +566,8 @@ export class OnsenClient {
   }
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean {
     for (const { noReceipt } of Object.values(this.scheduled)) {
-      if (!noReceipt || noReceipt.mainSession !== session || noReceipt.resultFor?.run_id !== run) continue
-      const idem = `call:run:${run}:result`
+      if (!noReceipt?.resultFor?.call_id || noReceipt.mainSession !== session || noReceipt.resultFor?.run_id !== run) continue
+      const idem = `call:${noReceipt.resultFor.call_id}:result`
       return this.recordTakeReceipt('fifo:' + idem, { event: noReceipt.item_id, run_id: run, call_id: noReceipt.resultFor.call_id ?? null, idem, body: { result } })
     }
     return false
@@ -1290,19 +1289,17 @@ export class OnsenClient {
   }
   private async putResult(c: ResultLine, cred: string, current: () => boolean) {
     let id = c.call_id
-    if ('run_id' in c && !id) {
-      const found = await this.get(callsForRun(c.run_id), cred, 'hook', undefined, 'manual')
-      if (found.status !== 200) return { ...found, putId: null }
-      const candidate = firstRunCall(found.json)?.id
-      if (!['string', 'number'].includes(typeof candidate) || !/^\d+$/.test(String(candidate)))
-        return { status: 0, json: { error: 'no Call ID in scheduler lookup' }, putId: null }
-      id = String(candidate)
-      if (current()) {
-        c.call_id = id
-        this.saveScheduled()
-      }
+    if (!id && 'claim' in c && c.claim && 'run_id' in c) {
+      // A pre-upgrade receipt can recover its Call only from the exact Item it was taken from.
+      const r = await this.get('/v1/items/' + encodeURIComponent(c.claim.item_id), cred, 'hook', undefined, 'manual')
+      const item = r.json?.data
+      if (r.status !== 200 || item?.id !== c.claim.item_id || item.kind !== 'schedule' ||
+          !item.refs?.some((ref: { kind: string; value: string }) => ref.kind === 'run' && String(ref.value) === c.run_id) ||
+          !item.call_id || !current()) return { status: 0, json: { error: 'cannot establish the receipt’s Call from its Item' }, putId: null }
+      id = c.call_id = String(item.call_id)
+      this.saveScheduled()
     }
-    if (!id) return { status: 0, json: { error: 'missing Call ID' }, putId: null }
+    if (!id) return { status: 0, json: { error: 'receipt has no bound Call ID' }, putId: null }
     // Older scheduler receipts carried a structured steps array.
     const result = c.body.result as (ScheduledResultLine['body']['result'] & { steps?: Step[] }) | undefined
     const body = 'run_id' in c && result?.steps ? { result: scheduledResult(result.outcome, result.body?.text ?? '', result.steps) } : c.body

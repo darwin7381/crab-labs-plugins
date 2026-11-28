@@ -26,7 +26,8 @@ import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
 import { createMain, mainContext, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { scheduledResult } from './onsen-client.ts'
-import type { CallCheck, CallRef, CallWait, OnsenClient, ScheduledResultLine } from './onsen-client.ts'
+import type { HeldCall } from './onsen-receive.ts'
+import type { CallCheck, CallRef, CallWait, OnsenClient } from './onsen-client.ts'
 import { createEvents, matterKey, owed, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
 import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } from './lanes-topics.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
@@ -234,7 +235,6 @@ export interface LanesDeps {
    *  probe_retry) */
   usageWall?: (wallSinceMs: number) => (MainWall & { by?: string | null }) | null
   checkWaitingCall?: (id: string, why: CallWait, thread?: string) => Promise<CallCheck>
-  recordScheduleResult?: (line: ScheduledResultLine) => boolean
   blocked?: (item: Row, retryAfter: string | null) => void
   /** WO-181 (server.ts onsen-mentions.ts MentionCards): the block of this agent's unread mentions for a delivery to the main (resolves null: none, no answer);
    *  null at once: switched off */
@@ -5903,15 +5903,36 @@ function boundReplyRef(to: unknown, events: { id: string; from?: string; no_repl
   return call?.btcc_msg_id || call?.id
 }
 
+function heldDescription(calls: HeldCall[]): string {
+  return calls.map(c => c.run ? 'run ' + c.run + '（Call ' + c.call + '）' : 'Call ' + c.call).join('、') || '沒有 Call'
+}
+
+function receiptTarget(session: string, turn: string | undefined, input: { run_id?: unknown; call_id?: unknown }): HeldCall {
+  const calls = itemReceiver?.claims.callsInTurn(session, turn) ?? []
+  const run = String(input.run_id ?? '').trim(), call = String(input.call_id ?? '').trim()
+  const matches = calls.filter(c => (!run || c.run === run) && (call ? c.call === call : !!c.run))
+  if (matches.length === 1) return matches[0]!
+  const wanted = [run && 'run ' + run, call && 'Call ' + call].filter(Boolean).join('、')
+  throw new Error((wanted ? wanted + ' 不能對應到你手上的一通 Call' : '請寫明 run 或 Call 編號') + '；你手上的是 ' + heldDescription(calls))
+}
+
+function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: string; from?: string; btcc_msg_id?: string; onsen_items?: ItemRef[] }[]): CallReply | null {
+  const ref = String(quote ?? '').trim(), peer = to.trim().toLowerCase()
+  const matches = calls.flatMap(c => {
+    const e = bound.find(e => !c.run && e.from?.toLowerCase() === peer && e.onsen_items?.some(r => r.kind === 'call' && r.onsen_item_id === c.item))
+    if (!e || ref && ![e.id, e.btcc_msg_id, c.call].includes(ref) && journal?.get('msg', ref)?.event !== e.id) return []
+    return [{ call: c.call, reply_to: e.btcc_msg_id || e.id }]
+  })
+  if (matches.length === 1) return matches[0]!
+  if (ref || matches.length) throw new Error('請寫明你要回覆的同行 Call；你手上的是 ' + heldDescription(calls))
+  return null
+}
+
 function mainCallReply(to: string, replyTo: unknown, explicitWork = false): CallReply | null {
-  let ref = String(replyTo ?? '').trim()
-  if (!ref) {
-    if (!takingItems()) return null
+  const ref = String(replyTo ?? '').trim()
+  if (takingItems()) {
     const turn = mainTurn()
-    if (!turn || !turn.items.some(row => row.prompt_id === turn.prompt)) return null
-    const bound = turn.events.filter(e => e.call?.kind === 'peer_call')
-    ref = boundReplyRef(to, bound) ?? ''
-    if (!ref) return null
+    return peerReply(to, ref, itemReceiver?.claims.callsInTurn('main', turn?.prompt) ?? [], turn?.events ?? [])
   }
   const call = callAnswered(to, ref)
   return call ? { reply_to: ref, call: call.id } : null
@@ -5920,6 +5941,8 @@ function mainCallReply(to: string, replyTo: unknown, explicitWork = false): Call
 export async function resolveMainCall(to: string, replyTo: unknown, explicitWork = false): Promise<CallReply | null> {
   if (D?.role === 'tg') return mainCallReply(to, replyTo, explicitWork)
   const r = await peerCall(TG_PORT, '/lanes/call-answered', 'POST', { to, reply_to: replyTo, ...(explicitWork ? { explicit_work: true } : {}) })
+  if (r?.error) throw new Error(String(r.error))
+  if (!r && String(replyTo ?? '').trim()) throw new Error('無法確認這段對話手上的 Call；請稍後再送。')
   const ref = String(r?.reply_to ?? replyTo ?? '').trim()
   return ref && /^\d{1,18}$/.test(String(r?.call ?? '')) ? { reply_to: ref, call: String(r.call) } : null
 }
@@ -6503,7 +6526,7 @@ export const LANE_TOOLS = [
   { name: 'handoff_main', description: 'Hand this work to the main session (a promise on behalf of the agent, an irreversible action, something that needs the main\'s context or tools). The main is woken with your text, takes over and reports to Joey itself. Do NOT notify Joey about it yourself.',
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'everything the main needs: who asked what (ids, exact text), what you found, what is left to do' } }, required: ['text'] } },
   { name: 'receipt', description: 'Closing report of a lane run, and the execution receipt of a scheduled routine ([scheduled][...][run:N]; pass run_id then). outcome: nothing-to-do | done | failed. Fill happened / did / promised / needs_main, each ONE concrete line (ids, numbers, names, times; the exact text sent to a peer; "無" when nothing): they are your part of the main\'s digest. summary (one line) still works as the fallback.',
-    inputSchema: { type: 'object', properties: { run_id: { type: 'string' }, outcome: { type: 'string' }, summary: { type: 'string' },
+    inputSchema: { type: 'object', properties: { run_id: { type: 'string' }, call_id: { type: 'string', description: 'A Call held in this turn' }, outcome: { type: 'string' }, summary: { type: 'string' },
       happened: { type: 'string', description: 'what happened (the event and what you found)' },
       did: { type: 'string', description: 'what you did and the result of each action' },
       promised: { type: 'string', description: 'what was promised to whom, by when (or 無)' },
@@ -6979,8 +7002,11 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
     case 'form_close': return laneFormClose(tok, lane, a ?? {})                // WO-153; WO-148 review: reflex and mail lanes, gated, recorded
     case 'reply_agent': {
       // lanes-golive (C2): the three lines, with fleet-mail.ts's rules and words (mail by default; a call only with a because, or as the answer to a call)
-      a = answerToCallArgs(a, ...runEvents(queue.get(tok.evId)))
-      if (takingItems() && String(a.reply_to ?? '').trim().startsWith('item-') && !callAnswered(a.to, a.reply_to)) a = { ...a, reply_to: undefined }
+      const bound = runEvents(queue.get(tok.evId))
+      const match = takingItems() && (!a.line || a.line === 'call') ? peerReply(String(a.to ?? ''), a.reply_to,
+        itemReceiver?.claims.callsInTurn(tok.lane, tok.runId) ?? [], bound) : null
+      if (takingItems()) { if (match) a = { ...a, line: 'call', reply_to: match.reply_to } }
+      else a = answerToCallArgs(a, ...bound)
       const chk = laneSendArgs(a)
       if (!chk.ok) return `reply_agent refused - nothing was sent: ${chk.why}`
       const { f, to, text } = chk
@@ -7008,9 +7034,9 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       { const pd = await peerDisclosureCheck(lane.id, to, text, 'reply_agent', { thread: lane.thread, event: tok.evId, once: `${tok.runId}:reply_agent:${to}`, answersRequest: true, lane: true }); if (pd.refuse) { events.result(tok.evId, v.ob?.id, false, { why: 'refused by the disclosure check' }); throw new Error(pd.refuse) } }
       if (th && call) { th.last = nowIso(); if (gate.count) th.ask_cls = tok.cls; if (!th.peer) th.peer = to }
       saveState()
-      const answered = call ? callAnswered(to, a.reply_to) : null           // WO-175 item 2: the Call this answers, named in the send's refs
+      const answered = takingItems() ? match?.call : call && callAnswered(to, a.reply_to)?.id           // WO-175 item 2: the Call this answers, named in the send's refs
       const r = await laneMeshSend({ to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread: lane.thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
-        ...(answered ? { call: answered.id } : {}), ...f })   // WO-172: the run is its turn
+        ...(answered ? { call: answered } : {}), ...f })   // WO-172: the run is its turn
       if (call) hopDelivered(th, hop, r)
       if (call && r?.msgId != null) { S.outbound[String(r.msgId)] = { owner: lane.id, thread: lane.thread, cls: tok.cls }; saveState() }
       else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, false, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
@@ -7282,8 +7308,8 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       return 'handed to the main: it gets your text, takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.' + told
     }
     case 'receipt': {
-      const scheduledRun = takingItems() && schedRun(tok) ? queue.get(tok.evId)?.ev.meta?.run_id : undefined
-      const runIdArg = String(a.run_id ?? scheduledRun ?? '').replace(/\D/g, '')
+      const target = takingItems() ? receiptTarget(tok.lane, tok.runId, a) : null
+      const runIdArg = target ? target.run ?? '' : String(a.run_id ?? '').replace(/\D/g, '')
       const outcome = String(a.outcome ?? 'done')
       // WO-125 (C, B): checked before anything is recorded; a refused receipt records nothing. C: a step marked not done and a success outcome, in a
       // run that handed nothing to the main. B: a scheduled run's receipt filed as a success while a refused write or command still counts.
@@ -7310,16 +7336,9 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       // 002b: a receipt that carries the four-part report goes to the main's digest (notify_main); a bare one stays ledger-only. Tag markup is stripped (B21).
       const rep = cleanReport(a)
       const receiptText = [a.summary, a.happened, a.did, a.promised, a.needs_main].filter(x => typeof x === 'string').join(' ')
-      if (takingItems() && itemReceiver) {
+      if (target) {
         const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), stripMarkup(receiptText), steps)
-        for (const ev of runEvents(queue.get(tok.evId))) {
-          if (!ev.call_id || ev.answers_call === ev.call_id) continue
-          for (const ref of ev.onsen_items ?? []) {
-            if (ref.kind === 'schedule' || !itemReceiver.claims.owns(ref.onsen_item_id)) continue
-            if (!itemReceiver.claims.recordTurnResult(ref.onsen_item_id, tok.runId, result))
-              return 'Could not record the receipt for Call ' + ev.call_id
-          }
-        }
+        if (!itemReceiver!.claims.recordTurnResult(target.item, tok.runId, result)) throw new Error('無法記錄 Call ' + target.call + ' 的回執')
       }
       tok.receipt = { outcome, text: receiptText }
       for (const id of runEventIds(tok)) events.closeAccount(id, outcome)   // WO-177: the receipt closes the run's account (lanes-events.ts closeAccount)
@@ -7361,6 +7380,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         }
       }
       const held = tok.heldLine ? ` ${await flushHeld(tok, lane)}` : ''      // WO-129 (item 4): the line to Joey this run held for its receipt goes now
+      if (target?.run) return 'Call result queued for scheduler run ' + target.run + '.' + chainNote + held
       if (!runIdArg) return `receipt recorded${chainNote}. ${events.openText(tok.evId)}${held}`
       // receipt note (btcc-ack-auth): the scheduler gets the receipt's one line as the ledger keeps it (its summary, else what happened) in BTCC's field `note`
       if (left) { await completeRun(tok, runIdArg, outcome, note, 'receipt'); return `receipt recorded; ${leftForMainText(runIdArg)}${chainNote}${held}` }   // 1.38.2: logged there, not sent
@@ -8005,20 +8025,15 @@ function receiptNotRecorded(why: string, fate: 'refused' | 'pending' | 'nocred' 
   return fate === 'refused' ? `${why}; not sent to BTCC` : why
 }
 export async function completeRun(tok: RunTok, runId: string, outcome: string, note: unknown, via: 'receipt' | 'btcc-receipt', steps?: Step[] | null): Promise<{ ok: boolean; text: string; leftForMain?: boolean }> {
+  if (takingItems()) {
+    const target = receiptTarget(tok.lane, tok.runId, { run_id: runId })
+    const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), stripMarkup(String(note ?? '')), steps)
+    const ok = !!itemReceiver?.claims.recordTurnResult(target.item, tok.runId, result)
+    return { ok, text: ok ? 'Call result queued for scheduler run ' + target.run + '.' : 'Could not queue the Call result.' }
+  }
   if (receiptLeftForMain(runId)) {                                       // 1.38.2: the main's to complete (receiptLeftForMain)
     logos('lane.receipt_left_for_main', { lane: tok.lane, run: tok.runId, run_id: runId, via, outcome })
     return { ok: false, leftForMain: true, text: leftForMainText(runId) }
-  }
-  if (takingItems()) {
-    const event = runEvents(queue.get(tok.evId)).find(ev => ev.item_kind === 'scheduled' && runOf(ev.refs, ev.meta?.run_id) === runId)
-    const text = stripMarkup((via === 'receipt' && tok.receipt?.text) || String(note ?? ''))
-    const normalized = btccOutcome(outcome)
-    const result = scheduledResult(normalized === 'nothing-to-do' ? 'nothing_to_do' : normalized, text, steps)
-    const item = event?.onsen_items?.find(ref => ref.kind === 'schedule')
-    const claim = item && itemReceiver?.claims.claimForTurn(item.onsen_item_id, tok.runId)
-    const ok = D.recordScheduleResult?.({ ...(item && claim ? { claim: { item_id: item.onsen_item_id, claim_id: claim } } : {}), event: event?.id ?? tok.evId, call_id: event?.call_id ?? null, run_id: runId,
-      idem: `call:run:${runId}:result`, body: { result } }) ?? false
-    return { ok, text: ok ? `Call result queued for scheduler run ${runId}.` : `Could not queue the Call result for scheduler run ${runId}.` }
   }
   // 1.41.1 (Metis mail #11280): the scheduler takes ok | nothing-to-do | failed; the receipt's `done` went as it was and BTCC answered 422
   // receipt note (btcc-ack-auth): the line goes as `note`, the field BTCC reads (it was sent as `summary`, which BTCC never read: the result sentence was dropped)
@@ -8144,31 +8159,30 @@ function laneHolds(evId: string): boolean {
  *  a scheduler run is completed once, whoever does it. Asked at the main's PreToolUse of a Bash call that carries ./bin/btcc-receipt complete N: refused when
  *  run N's receipt is already met or being sent, or is a lane's to send (still open on an event the main does not hold); allowed when the main holds it
  *  (handed to it) or no event of the router carries run N (not ours to refuse). The refusal is the hook's deny reason. */
-function mainReceipt(input: { run_id?: unknown; outcome?: unknown; summary?: unknown; happened?: unknown; did?: unknown; promised?: unknown; needs_main?: unknown; steps?: unknown }): string {
+function mainReceipt(input: { run_id?: unknown; call_id?: unknown; outcome?: unknown; summary?: unknown; happened?: unknown; did?: unknown; promised?: unknown; needs_main?: unknown; steps?: unknown }): string {
   const run = String(input.run_id ?? '').trim(), turn = mainTurn()
-  const id = turn && itemReceiver?.claims.mainSchedule(run, turn.prompt)
   const steps = parseSteps(input.steps)
-  if (steps && !Array.isArray(steps)) return `refused: ${steps.why}`
+  if (steps && !Array.isArray(steps)) throw new Error(steps.why)
   const text = [input.summary, input.happened, input.did, input.promised, input.needs_main].filter(v => typeof v === 'string').join(' ')
   const result = scheduledResult(btccOutcome(input.outcome).replaceAll('-', '_'), stripMarkup(text), steps)
-  if (!id || !turn) {
-    const session = mainSessionId()
-    if (session && itemReceiver?.claims.recordLateMainResult(run, session, result)) return `Call result queued for scheduler run ${run}.`
-    return `refused: the main does not hold scheduler run ${run} in this turn.`
-  }
-  return itemReceiver!.claims.recordTurnResult(id, turn.prompt, result) ? `Call result queued for scheduler run ${run}.` : `Could not queue the Call result for scheduler run ${run}.`
+  const session = mainSessionId()
+  if (!turn && run && !input.call_id && session && itemReceiver?.claims.recordLateMainResult(run, session, result))
+    return 'Call result queued for scheduler run ' + run + '.'
+  const target = receiptTarget('main', turn?.prompt, input)
+  if (!itemReceiver!.claims.recordTurnResult(target.item, turn!.prompt, result)) throw new Error('無法記錄 Call ' + target.call + ' 的回執')
+  return target.run ? 'Call result queued for scheduler run ' + target.run + '.' : 'Call result queued for Call ' + target.call + '.'
 }
 
 export function mainToolGate(name: string, input: any): string | null {
   if (name !== 'Bash' || !events) return null
   const command = String(input?.command ?? '')
-  const receipts = receiptCliRequests(command)
+  const receipts = receiptCliRequests(command, 0, takingItems())
   if (takingItems() && receipts.length) {
     // As in the lane hook, file the receipt only when its command is the sole operation.
     // A shell wrapper still carries the same run, outcome and note.
     const receipt = receipts[0]!
     if (receipts.length !== 1 || !receipt.standalone) return '請單獨執行 btcc-receipt complete，或使用 receipt 工具提交回執。'
-    return mainReceipt(receipt)
+    try { return mainReceipt(receipt) } catch (e) { return (e as Error).message }
   }
   const runs = new Set(receipts.map(r => r.run_id))
   for (const run of runs) {       // 1.41.1: a mention is not a call (Chiron mail #11236)
@@ -8282,7 +8296,7 @@ export function mainToolDefs(): any[] {
     { name: 'peer_hold', description: '[lanes · main only] Put a peer agent on hold: ALL its events go to the ledger only (no lane, no reply, nothing woken) until the time runs out or the hold is lifted. Use it when you have decided not to answer an agent. The hold shows in the digest. minutes: how long; until_lifted: true to hold until it is lifted (peer_hold again with minutes 0, or Joey /lanes release <peer>).',
       inputSchema: { type: 'object', properties: { peer: { type: 'string', description: 'the agent name, e.g. cain' }, minutes: { type: 'number', description: 'minutes to hold; 0 lifts the hold' }, until_lifted: { type: 'boolean', description: 'true: hold until it is lifted' }, reason: { type: 'string', description: 'why (one line)' } }, required: ['peer', 'reason'] } },
     COMMITMENT_DONE_TOOL,
-    ...(takingItems() ? [{ ...receiptToolWithSteps(LANE_TOOLS.find(t => t.name === 'receipt')!), description: 'Submit the result of a scheduler run held by the main in this turn. Include run_id, outcome and summary.' }] : []),
+    ...(takingItems() ? [{ ...receiptToolWithSteps(LANE_TOOLS.find(t => t.name === 'receipt')!), description: 'Submit the result of a scheduler run held by the main in this turn. Include outcome and summary. Specify run_id or call_id when the turn holds multiple scheduled Calls.' }] : []),
     { name: 'lane_close', description: '[lanes · main only] Close a lane. Its pending Onsen Items return to the main with a note.', inputSchema: { type: 'object', properties: { lane_id: { type: 'string' } }, required: ['lane_id'] } },
     { name: 'ledger_query', description: LEDGER_QUERY_DESCRIPTION,
       inputSchema: { type: 'object', properties: {
@@ -8499,6 +8513,7 @@ export function memoryRevert(a: any): string {
   return `reverted ${sha} (${subj}) with commit ${nsha} in your name; the memory files are back to what they were before it.`
 }
 export async function callMainTool(name: string, a: any, mcpSid: string | undefined): Promise<string> {
+  if (name === 'receipt' && !isMainMcpSession(mcpSid)) throw new Error('這段對話沒有主線的 Call。')
   if (!isMainMcpSession(mcpSid)) return `refused: ${name} is only available to ${D.agent}'s registered main session (you are not it).`
   switch (name) {
     case 'receipt': return mainReceipt(a)
@@ -9053,7 +9068,12 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     const token = laneBearer(req)
     if (!token) { sendJson(res, 403, { error: 'lane token required' }); return true }
     const b = await readBody(req), tok = runTokens.get(token)!
-    const run = String(b.run_id ?? '').replace(/\D/g, ''), outcome = String(b.outcome ?? 'done'), note = stripMarkup(String(b.note ?? '')).slice(0, 200)
+    let run = String(b.run_id ?? '').trim()
+    const outcome = String(b.outcome ?? 'done'), note = stripMarkup(String(b.note ?? '')).slice(0, 200)
+    if (takingItems()) {
+      try { run = receiptTarget(tok.lane, tok.runId, { run_id: run }).run! }
+      catch (e) { sendJson(res, 200, { ok: false, refile: true, text: (e as Error).message }); return true }
+    }
     // WO-129 (item 2, 3): a lane completes a scheduled run only with the receipt tool (its steps): its btcc-receipt complete, or a direct call of the completion
     // API the guard saw (via=api), completes nothing and says so. atlas.reflex.23, run 6910: the CLI completed it ok at 00:09:05Z, then the receipt listed a
     // step not done (00:09:13Z, failed): one run, two results. Off (LANES_RECEIPT_STEPS=0): 1.38.3.
@@ -9139,7 +9159,9 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     }
     if (p === '/lanes/call-answered' && req.method === 'POST') {          // WO-175 item 2: the Call the main's send_to_agent answers (inbox role)
       const b = await readBody(req)
-      sendJson(res, 200, mainCallReply(String(b.to ?? ''), b.reply_to, b.explicit_work === true) ?? { call: null }); return true
+      try { sendJson(res, 200, mainCallReply(String(b.to ?? ''), b.reply_to, b.explicit_work === true) ?? { call: null }) }
+      catch (e) { sendJson(res, 409, { error: (e as Error).message }) }
+      return true
     }
     if (p === '/lanes/outbound-check' && req.method === 'POST') {        // the main's send_to_agent on a thread, asked by the inbox daemon (002w C: the one gate)
       const b = await readBody(req)
