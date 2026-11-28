@@ -1,3 +1,8 @@
+## 1.59.16 — 2026-11-29 (chat_history says when a parameter name is wrong)
+
+- **An unknown `chat_history` parameter is refused instead of ignored** (Chiron call #14474; `chiron/chat-history-params` 480f2c8, 3 commits): 11-25..28, 9 of 150 fleet calls (6%) passed `query`, `chat_id` or `text`; the tool dropped them and answered the latest 20 messages as if that were the lookup (`claude-chiron/knowledge/recall-20261129/REPORT.md`). Now the call does not query: it returns `isError: true` with each wrong name, a hint (`query`/`text` → `q`, `chat_id` → `chat`, a one-letter slip → the close parameter) and the six valid parameters. Same on the main's server and in lanes (`OnsenClient.callChatHistoryTool`); the hook path (`/onsen/history`) only passes known keys. The tool description is unchanged from 1.59.15 (f21aee2).
+- Daemon-only wave; no TUI restart needed.
+
 ## 1.59.15 — 2026-11-29 (chat_history finds the message you name)
 
 - **`chat_history(id=…)` looks up the message the caller means** (Chiron #201110, call #14438; `chiron/chat-history-id` e2fd961, merged 6c1ee38): a bare number or `tg:N` is the Telegram `message_id` in the selected chat (the tag's), `#N` (also `onsen:N`, `form-N`) is the Onsen number. Before, a bare number was tried as an Onsen number first, so `id="1406"` could return another conversation's message or a 403 that the tool reported as "Onsen 連不上". A 403 now says the message is not in a conversation you can see, a 404 says it was not found, each with the id hint; only a timeout or 5xx is "連不上". The tool's description and `id` field say which form is which.
