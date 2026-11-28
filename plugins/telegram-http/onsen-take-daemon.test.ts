@@ -1818,6 +1818,40 @@ for (const take of [false, true]) test('C2 inbox scheduler start receipt on ' + 
   expect(acks()).toHaveLength(take ? 0 : 1)
 })
 
+test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main CLI'])('a normal schedule ends with a factual result (%s)', async route => {
+  const { d, client, offers, hook } = await connectedMain(root => ({ ...scriptedLane(root), LANES_CLOSE_GRACE_MS: '100' }))
+  const run = '764', id = '8612', summary = 'Checked the two snapshots.'
+  d.f.scheduleCalls.set(id, { id, run, result: null })
+  const row = d.f.add('normal-schedule', 'schedule', { from: 'scheduler', call_id: id, refs: [{ kind: 'run', value: run }],
+    payload: { text: '[scheduled][check][run:764] compare the snapshots', line: 'call', run_id: run, frequency: 'high' } })
+  await waitFor(() => row.claim?.session_id != null)
+  if (route === 'lane without receipt') {
+    writeFileSync(join(d.root, 'release-lane'), '')
+  } else {
+    await client.callTool({ name: 'lane_close', arguments: { lane_id: row.claim!.session_id } })
+    await waitFor(() => offers.some(n => n.content.includes('compare the snapshots')))
+    await hook('UserPromptSubmit', { dids: offers.find(n => n.content.includes('compare the snapshots')).meta.did.split(',') })
+    await waitFor(() => row.claim?.session_id === 'main')
+    if (route === 'main receipt') {
+      expect(JSON.stringify((await client.callTool({ name: 'receipt', arguments: { run_id: run, outcome: 'done', summary } })).content)).toContain('Call result queued')
+    } else if (route === 'main CLI') {
+      const answer = await hook('PreToolUse', { tool_name: 'Bash', tool_input: { command: `./bin/btcc-receipt complete ${run} --outcome ok --note "${summary}"` } })
+      expect(answer.deny).toContain('Call result queued')
+    }
+    await hook('Stop', { phase: 'final' })
+  }
+  await waitFor(() => row.state === 'completed', 10000)
+  const result: any = d.f.scheduleCalls.get(id)!.result
+  if (route.includes('without')) {
+    expect(result.body.text).toContain('沒有回執')
+    expect(result.body.text).toContain(run)
+    expect(result.outcome).toBeUndefined()
+  } else expect(result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: summary } })
+  const put = d.f.calls.findIndex(c => c.path === '/v1/calls/' + id + '/state')
+  expect(put).toBeGreaterThanOrEqual(0)
+  expect(d.f.calls.findIndex(c => c.path.endsWith('/' + row.id + '/report') && c.body.outcome === 'completed')).toBeGreaterThan(put)
+}, 20000)
+
 test.each(['missing', 'ended', 'forbidden', 'unavailable'])('only the main claim can close a delayed Item for a %s Call', async scenario => {
   const { d, client } = await connectedMain()
   await client.close()
@@ -2038,18 +2072,17 @@ test('closing between take and lane start reports one reassignment with no in_se
   expect(reports[0]!.body.note).toBe('分身被關掉')
 })
 
-test('SIGKILL and restart restores the held id on the first observation and drains the terminal report before peeking', async () => {
+test('SIGKILL and restart excludes a locally terminal claim from renewal and drains its report before peeking', async () => {
   const d = await daemon()
   d.f.holdReports(true)
   const row = command(d, 'cmd-crash', '/help', '80')
   const obs = () => d.f.calls.filter(c => c.path.endsWith('/observation'))
-  await waitFor(() => obs().some(c => c.body.held_item_ids?.includes(row.id)))
-  await waitFor(() => d.f.calls.some(c => c.path.endsWith('/report')))
+  await waitFor(() => d.f.calls.some(c => c.path.endsWith('/report') && c.body.outcome === 'completed'))
   const before = d.f.calls.length
   await d.restart()
   await waitFor(() => d.f.calls.slice(before).some(c => c.path.endsWith('/observation')))
   const first = d.f.calls.slice(before).find(c => c.path.endsWith('/observation'))!
-  expect(first.body.connector).toBe(connectorId(d.state, 'adam', 'mac-mini')); expect(first.body.held_item_ids).toEqual([row.id])
+  expect(first.body.connector).toBe(connectorId(d.state, 'adam', 'mac-mini')); expect(first.body.held_item_ids).toEqual([])
   expect(d.f.calls.slice(before).some(c => c.query.has('wait') || c.path.endsWith('/take'))).toBe(false)
   d.f.holdReports(false)
   await waitFor(() => row.state === 'completed', 8000)

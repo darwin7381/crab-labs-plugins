@@ -52,6 +52,39 @@ test('boot cuts unbound and in-session claims once and replays a previously reco
   restored.stop()
 })
 
+test('old completed claims lacking a receipt expire after two observations across restart', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const row = r.f.add('old-schedule', 'schedule')
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'old-turn')
+  await r.sync()
+  const prior = JSON.parse(readFileSync(r.file, 'utf8'))
+  const old = prior.claims[row.id]
+  old.last_outcome = 'completed'
+  writeFileSync(r.file, JSON.stringify(prior))
+  const key = JSON.stringify([row.id, old.claim_id])
+  const body = { claim_id: old.claim_id, outcome: 'completed', at: new Date(r.f.now()).toISOString() }
+  writeFileSync(join(r.dir, 'scheduled-results.json'), JSON.stringify({ [key]: { completion: { item_id: row.id, body, waitForResult: true } } }))
+  const client = new OnsenClient(r.client.cfg)
+  const restored = new Claims(r.file, client, () => {}, () => {}, r.f.now)
+  client.watchItemReports(l => restored.replay(l), (...args) => restored.acknowledged(...args))
+  restored.cutUnfinished()
+  const expiry = row.claim!.expires_at
+  for (let n = 0; n < 2; n++) {
+    r.f.advance(15000)
+    expect(restored.held()).toEqual([])
+    const result = await client.putBytes('/v1/members/adam/observation', Buffer.from(JSON.stringify({ connector: r.mode.connector, held_item_ids: restored.held() })),
+      'application/json', 3000, { 'Idempotency-Key': 'observation-' + n })
+    expect(result?.status).toBe(200)
+    expect(row.claim!.expires_at).toBe(expiry)
+  }
+  r.f.advance(16000)
+  expect(row.state).toBe('waiting')
+  expect(r.outcomes(row.id)).toEqual(['in_session'])
+  restored.stop(); client.stop()
+})
+
 async function mainRig(backoff = 300_000, onOffer = async () => true, restart?: (retryPid?: number) => Promise<void>, pid = 1051) {
   const r = rig()
   await r.mode.probe()
@@ -1135,7 +1168,7 @@ test('idle main takes before offer, binds, completes only after final Stop and i
   await r.hook('Stop', { phase: 'final' }); r.f.advance(3001)
   for (const state of ['busy', 'stuck', 'compacting']) r.status(state)
   expect(r.claims.held()).toEqual(['happy'])
-  r.status('idle'); expect(r.claims.held()).toEqual(['happy'])
+  r.status('idle'); expect(r.claims.held()).toEqual([]) // completion is durable before its HTTP acknowledgment
   await r.sync()
   expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
   expect(row.response_message_ids).toEqual(['message-91']); expect(r.claims.held()).toEqual([])
