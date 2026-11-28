@@ -1515,7 +1515,7 @@ export type NewAction = { source: ActionSource; menu_kind?: string | null; sessi
 export type ActionReq = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number, headers?: Record<string, string>) => Promise<{ status: number; json: any } | null>
 export type ActionState = 'pending' | 'open' | 'resolved' | 'expired' | 'cancelled' | 'failed'
 /** an Action control item's payload (onsen_actions.py _control) */
-export type ActionControl = { action_id: string; option_id: string; version: number; resolved_at?: string }
+export type ActionControl = { action_id: string; option_id: string; version: number; resolved_at?: string; message_id?: string }
 /** Telegram user ids → Onsen member names (fleet-core onsen.py HUMAN_ALIASES); anyone else has no name Onsen knows */
 export const TG_MEMBERS: Readonly<Record<string, string>> = { '1828173984': 'joey', '6736970916': 'joey-test' }
 export const memberOfTg = (id: unknown): string | null => TG_MEMBERS[String(id ?? '')] ?? null
@@ -1576,7 +1576,10 @@ export function actionControlOf(p: unknown): ActionControl | null {
   if (typeof id !== 'string' || !/^\d{1,18}$/.test(id)) return null
   if (typeof o.option_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,39}$/.test(o.option_id)) return null
   if (typeof o.version !== 'number' || !Number.isInteger(o.version) || o.version < 1) return null
-  return { action_id: id, option_id: o.option_id, version: o.version,
+  const message = o.message_id
+  const messageId = typeof message === 'string' && /^\d+$/.test(message) ? message :
+    typeof message === 'number' && Number.isSafeInteger(message) && message > 0 ? String(message) : undefined
+  return { action_id: id, option_id: o.option_id, version: o.version, ...(messageId ? { message_id: messageId } : {}),
     ...(typeof o.resolved_at === 'string' && Number.isFinite(Date.parse(o.resolved_at)) ? { resolved_at: o.resolved_at } : {}) }
 }
 /** one line of at most n characters */

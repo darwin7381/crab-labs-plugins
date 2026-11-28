@@ -1397,9 +1397,8 @@ export async function forwardSharedTuiSlash(
     }
     if (cmd === '/model' && tmuxName === TMUX_SESSION && tmuxName) {
       try {
-        await requestFixedModel(args, hooks?.decisionAt, hooks?.decisionId)
-      } catch (e) { await replyToTg(`❌ /model：${e instanceof Error ? e.message : e}`) }
-      return true
+        return await requestFixedModel(args, hooks?.decisionAt, hooks?.decisionId)
+      } catch (e) { await replyToTg(`❌ /model：${e instanceof Error ? e.message : e}`); return false }
     }
     try {
       // #7 (2026-07-10): one switch orchestration per tmux at a time. A second

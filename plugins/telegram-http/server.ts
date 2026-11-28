@@ -560,13 +560,20 @@ async function applyKeyboardControl(ka: KeyboardAsk, h: Onsen.ActionHandle, c: O
   try {
     const data = ka.datas[idx]!
     if (CONNECTOR && data.startsWith('model:') && !data.includes('@')) {
-      const row = c.resolved_at ? null : await onsen?.request('GET', `/v1/actions/${c.action_id}`, undefined, 3000).catch(() => null)
-      const resolved = row?.status === 200 ? row.json?.data : null
-      const time = Date.parse(c.resolved_at ?? (resolved?.state === 'resolved' && resolved.version === c.version && resolved.selected_option_id === c.option_id ? resolved.resolved_at : ''))
-      if (!Number.isFinite(time) || !await requestFixedModel(data.slice(6), time)) {
-        const note = '無法確認這次按鈕比目前決定更新，已保留目前設定。請重新選擇模型。'
+      const row = c.resolved_at && c.message_id ? null : await onsen?.request('GET', `/v1/actions/${c.action_id}`, undefined, 3000).catch(() => null)
+      const rowData = row?.status === 200 ? row.json?.data : null
+      const resolved = rowData?.state === 'resolved' && rowData.version === c.version && rowData.selected_option_id === c.option_id ? rowData : null
+      const time = Date.parse(c.resolved_at ?? resolved?.resolved_at ?? '')
+      // The created Action, inbox sequence and option version are not the press's Onsen message number.
+      const pressId = c.message_id ?? Onsen.actionControlOf({...c, message_id:resolved?.resolved_message_id})?.message_id
+      const note = '無法確認這次按鈕比目前決定更新，已保留目前設定。請重新選擇模型。'
+      if (!Number.isFinite(time)) {
         acts.cancel(h, note)
         await Onsen.withSender('system:control', () => reply(note))
+        return false
+      }
+      if (!await requestFixedModel(data.slice(6), time, pressId ?? `action:${c.action_id}:${c.version}`)) {
+        acts.cancel(h, note)
         return false
       }
     } else {
@@ -5011,6 +5018,10 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} is a command; the connector handled it itself`)
       return { code: 200, json: { delivered: true, handled_here: true } }
+    }
+    if (CONNECTOR && isControlEnabled() && /^\/model(?:@\S+)?\s+\S/i.test(commandText.trim())) {
+      inboundStore.finish([key, own])
+      return { code: 200, json: { delivered: true, handled_here: false } }
     }
     if (p.via === 'web' || Connector.ONSEN_CHAT.test(chat)) {
       const fi: OnsenVisible.FormItem = { id: Number(ref.replace(/^form-/, '')) || Number(p.message_id), form_id: 0, chat, title: '', body: String(p.text ?? ''),
