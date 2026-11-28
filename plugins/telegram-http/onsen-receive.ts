@@ -17,7 +17,7 @@ export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
   blocked(): boolean
   claimForTurn(id: string, turn: string): string | undefined
-  owns(id: string): boolean
+  owns(id: string, offerVersion?: number): boolean
   inSession(id: string): boolean
   completed(id: string): boolean
   wasOwed(id: string): boolean
@@ -39,12 +39,12 @@ export class ItemReceiver {
   /** Number of owned claims with this outcome durably recorded. */
   report(refs: ItemRef[], outcome: Outcome, fields?: ReportFields): number {
     let reported = 0
-    for (const ref of refs) if (this.claims.report(ref.onsen_item_id, outcome, fields)) reported++
+    for (const ref of refs) if (this.claims.owns(ref.onsen_item_id, ref.onsen_version) && this.claims.report(ref.onsen_item_id, outcome, fields)) reported++
     return reported
   }
 
   bind(refs: ItemRef[] | undefined, session: string, turn: string, registrySession?: string): void {
-    for (const ref of refs ?? []) this.claims.bind(ref.onsen_item_id, session, turn, registrySession)
+    for (const ref of refs ?? []) if (this.claims.owns(ref.onsen_item_id, ref.onsen_version)) this.claims.bind(ref.onsen_item_id, session, turn, registrySession)
   }
 
   async receive(refs: ItemRef[], hook = false, binding = false, onGone?: (ids: Set<string>) => void,
@@ -54,7 +54,7 @@ export class ItemReceiver {
     const byId = new Map(refs.map(r => [r.onsen_item_id, r]))
     const ids = [...byId.keys()]
     if (ids.some(id => this.requesting.has(id))) return result
-    if (binding) for (const id of ids) if (this.claims.owns(id)) result.given.add(id)
+    if (binding) for (const [id, ref] of byId) if (this.claims.owns(id, ref.onsen_version)) result.given.add(id)
     const leads = new Set(refs.filter(r => r.kind === 'message' && r.reason !== 'cut_person' && r.reason !== 'parked'
       && !this.claims.owns(r.onsen_item_id) && r.onsen_version > (this.refused.get(r.onsen_item_id)?.version ?? -1)).map(r => r.from))
     const need = ids.filter(id => {

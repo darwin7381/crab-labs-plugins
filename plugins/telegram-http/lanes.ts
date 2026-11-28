@@ -2615,7 +2615,7 @@ function routeMainItem(ev: InEvent): Decision {
   const prior = ref.main && events.rows(e => e.onsen_items?.some((r: ItemRef) => r.onsen_item_id === ref.onsen_item_id) && e.obligations?.some(waiting)).at(-1)
   ev.id = prior ? prior.id : itemEventId(ref)
   const verdict = ref.kind === 'mail' ? decideFor(ev, routerCfg()) : null
-  const batch = !!(prior && deferredMain(prior.id)) || !!(verdict && batchRule(verdict.v.rule, routerCfg()))
+  const batch = ref.kind === 'mail' && (!!(prior && deferredMain(prior.id)) || !!(verdict && batchRule(verdict.v.rule, routerCfg())))
   const d: Decision = { target: 'main', rule: 'onsen-main', batch }
   const item = toMain(ev, d)
   if (prior && item) events.set(ev.id, waiting, { item })
@@ -3662,7 +3662,7 @@ export function updateWaitingItem(item: ItemRef, edit?: { content: string; at: s
 /** initMain and restoreRuns have folded these two journals before the first peek. */
 export function itemIndex(): Map<string, number> {
   const known = new Map<string, number>()
-  const add = (refs?: ItemRef[]) => { for (const ref of refs ?? []) known.set(ref.onsen_item_id, ref.onsen_version) }
+  const add = (refs?: ItemRef[]) => { for (const ref of refs ?? []) known.set(ref.onsen_item_id, Math.max(known.get(ref.onsen_item_id) ?? 0, ref.onsen_version)) }
   for (const row of main.items(r => ['queued', 'offered', 'bound'].includes(r.state))) add(row.onsen_items)
   for (const run of queue.values()) for (const ev of runEvents(run)) add(ev.onsen_items)
   for (const list of Object.values(S.steering ?? {})) for (const record of list) add(record.ev.onsen_items)
@@ -3888,7 +3888,7 @@ function restoreRuns(): void {
       restartLedger({ id: it.lane, thread: lane?.thread ?? null }, it.ev.id, String(r.run ?? '?'), p, 'unknown', 'daemon 重啟時這一趟還在跑，被切斷')
     const resumable = !!lane?.transcript && existsSync(lane.transcript)
     if (lane && resumable) lane.runs += 1
-    if (resumable && runEvents(it).some(ev => ev.onsen_items?.some(ref => itemReceiver?.claims.owns(ref.onsen_item_id)))) {
+    if (resumable && runEvents(it).some(ev => ev.onsen_items?.some(ref => itemReceiver?.claims.owns(ref.onsen_item_id, ref.onsen_version)))) {
       const { received, stopped } = transcriptStops(lane.transcript, lane.session_id, new Set(), new Set(), it.ev.id, Date.parse(r.created))
       const prompt = received.get(it.ev.id)
       if (prompt && stopped.has(prompt)) {

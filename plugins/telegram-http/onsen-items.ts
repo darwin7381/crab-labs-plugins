@@ -99,7 +99,9 @@ export class ItemPeek {
   }
 
   private async routeWaiting(row: InboxItem, heldVersion?: number): Promise<void> {
-    if (heldVersion === undefined) return this.route(row)
+    // Ruling 54: the list itself identifies the new recipient and carries the note. A lane
+    // can still be exiting with an older version in its journal when this change arrives.
+    if (heldVersion === undefined || row.reason === 'reassigned') return this.route(row)
     const detail = await this.mode.req('GET', '/v1/items/' + encodeURIComponent(row.id))
     if (detail?.status === 404) return
     if (detail?.status !== 200) throw new Error('could not read item history for ' + row.id)

@@ -260,7 +260,7 @@ export function createMain(E: MainEnv) {
     if (!receiver || !g.transcript_path) return
     const rows = items(r => (r.gen === g.id || !r.gen && r.state === 'queued' && forGen(r, g))
       && ['queued', 'offered', 'bound'].includes(r.state)
-      && r.onsen_items?.some((ref: ItemRef) => receiver.claims.owns(ref.onsen_item_id)))
+      && r.onsen_items?.some((ref: ItemRef) => receiver.claims.owns(ref.onsen_item_id, ref.onsen_version)))
     if (!rows.length) return
     const prompts = new Set<string>(rows.filter(r => r.prompt_id).map(r => r.prompt_id))
     const { received, stopped } = transcriptStops(g.transcript_path, g.session_id, prompts, new Set(rows.map(r => r.id)))
@@ -658,7 +658,10 @@ export function createMain(E: MainEnv) {
     const down = new Set<string>()
     // Work can arrive while the probe is driving the menu. It takes precedence over a bare resume.
     for (const it of probe ? candidates() : cands) {
-      if (it.state !== 'queued' || down.has(String(it.via))) continue
+      // A hand-back belongs to the take connector's main stream, including queued rows
+      // from an older journal. Keep via as the message source when rendering a hook delivery.
+      const via: Via = it.onsen_items?.some((ref: ItemRef) => ref.main) ? 'tg' : it.via
+      if (it.state !== 'queued' || down.has(via)) continue
       // Interrupted and batched items ride the lead, along with every refusal released by this clear.
       const peers = callSenders(it.onsen_items ?? [])
       let riders = items(r => r.id !== it.id && r.state === 'queued' && (hasCallFrom(r.onsen_items, peers) || heldCut(r) || r.reason === 'batched' || r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) || (wall.clear != null && accountFailure(r.reason))) && owed(r) && forGen(r, g) && eligible(r))
@@ -670,7 +673,7 @@ export function createMain(E: MainEnv) {
         riders = group.filter(r => r !== it && r.state === 'queued')
       }
       if (it.onsen_items || riders.some(r => r.onsen_items)) {
-        if (it.via === 'tg' && !E.streamOpen(Number(g.pid))) continue
+        if (via === 'tg' && !E.streamOpen(Number(g.pid))) continue
         const group = await receiveRows([it, ...riders], false, stillReady)
         if (!group.includes(it)) {
           for (const r of group) if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'not_taken')
@@ -691,7 +694,7 @@ export function createMain(E: MainEnv) {
       for (const r of [it, ...riders]) if (r.onsen_items && (probe || r.keeper_probe)) J().write('msg', r.id, r.state, { keeper_probe: probe })
       for (const r of [it, ...riders]) if (isResume(r)) J().write('msg', r.id, r.state, { resume_input_gen: g.id })
       for (const id of ids) inFlight.add(id)
-      try { ok = await E.offer(notif, it.via as Via, Number(g.pid)) } catch (e) { E.log('warn', `lanes: offer of ${it.id} failed: ${e}`) }
+      try { ok = await E.offer(notif, via, Number(g.pid)) } catch (e) { E.log('warn', `lanes: offer of ${it.id} failed: ${e}`) }
       finally { for (const id of ids) inFlight.delete(id) }
       const now = currentGen()
       if (!now || now.id !== g.id) return
@@ -702,8 +705,8 @@ export function createMain(E: MainEnv) {
           E.itemReceiver?.()?.report(r.onsen_items, resumes.awaitingInput(id) ? 'superseded' : 'not_taken')
           if (r.resume_input_gen && !resumes.resolveInput(id, false)) J().write('msg', r.id, r.state, { resume_input_gen: null })
         }
-        down.add(String(it.via))
-        if (it.state === 'queued' && it.last_no_wake !== 'unreachable') { J().write('msg', it.id, 'queued', { last_no_wake: 'unreachable' }); J().write('wake', it.id, 'no_wake', { reason: `main gen ${g.id} has no open ${it.via} stream` }) }
+        down.add(via)
+        if (it.state === 'queued' && it.last_no_wake !== 'unreachable') { J().write('msg', it.id, 'queued', { last_no_wake: 'unreachable' }); J().write('wake', it.id, 'no_wake', { reason: `main gen ${g.id} has no open ${via} stream` }) }
         continue
       }
       // Consume the keeper's clear only after a write. A failed lookup or a disconnected stream still owes this offer.

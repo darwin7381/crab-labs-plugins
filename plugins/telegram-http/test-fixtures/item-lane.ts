@@ -32,5 +32,8 @@ const call = prompt.includes('C2 scheduled receipt')
 const result = await client.callTool(call)
 if (result.isError) throw Error('fixture lane tool failed')
 if (call.name === 'receipt') writeFileSync('scheduler-receipt', JSON.stringify(result.content))
+if (call.name === 'handoff_main') {
+  while (existsSync('hold-after-handoff') && Date.now() < end) await Bun.sleep(30)
+}
 await client.close()
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'fixture completed' }))

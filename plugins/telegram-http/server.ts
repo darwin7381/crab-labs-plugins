@@ -432,7 +432,11 @@ if (ONSEN_TAKE_ON) {
     onsen.watchItemReports(line => itemClaims!.replay(line), (line, ok, row) => {
       itemClaims!.acknowledged(line, ok, row)
       // The spool advances its cursor after this callback. A waiting lane can take as soon as it drains.
-      if (!ROAMER) queueMicrotask(() => { if (takeMode!.canReceive && !itemClaims!.blocked()) Lanes.sweepQueue() })
+      if (!ROAMER) queueMicrotask(() => {
+        if (!takeMode!.canReceive) return
+        if (ok && row?.reason === 'reassigned') itemPeek!.reset()
+        if (!itemClaims!.blocked()) Lanes.sweepQueue()
+      })
     })
     itemClaims.recoverSwitches()
     itemReceiver = new ItemReceiver(takeMode, itemClaims, at => itemPeek!.dueAt(at), () => itemPeek!.reset(), due => !!takeKeepwarm?.matchesWindow(due))

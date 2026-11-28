@@ -8,7 +8,7 @@ import type { ClaimStore, ItemReport, Outcome, ReportFields } from './onsen-rece
 const intermediate = new Set<Outcome>(['in_session', 'owed', 'background', 'stuck', 'deferred'])
 const week = 7 * 86400_000
 type Claim = {
-  claim_id: string; taken_at: string; session_id?: string; in_session_at?: string; last_outcome?: Outcome
+  claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
   pendingSwitch?: 'control' | 'command'; scheduled?: boolean; intakeAt?: string; target?: ReceivingTarget
   stop?: { turn: string; at: number }
@@ -102,9 +102,9 @@ export class Claims implements ClaimStore {
     const row = this.rows[id]
     return row?.turn === turn ? row.claim_id : undefined
   }
-  owns(id: string): boolean {
+  owns(id: string, offerVersion?: number): boolean {
     const row = this.rows[id]
-    return !!row && (!row.last_outcome || intermediate.has(row.last_outcome))
+    return !!row && (offerVersion === undefined || offerVersion >= (row.offer_version ?? 0)) && (!row.last_outcome || intermediate.has(row.last_outcome))
   }
   inSession(id: string): boolean { return !!this.rows[id]?.in_session_at }
   blocked(): boolean { return this.spool.hasItemReports() }
@@ -188,7 +188,7 @@ export class Claims implements ClaimStore {
     const claim = row.claim!
     if (this.rows[row.id]?.claim_id === claim.id) return
     const message = row.message_id ?? row.payload?.message_id
-    this.rows[row.id] = { claim_id: claim.id, taken_at: claim.taken_at, conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+    this.rows[row.id] = { claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
       ...(message != null ? { message_id: String(message) } : {}) }
     this.save(); this.clock(row.id); this.changed()
   }

@@ -99,7 +99,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   return { f, root, lanes, state, proc, base, journal, log, restart }
 }
 
-async function activePerson(id: string, bind = true) {
+async function connectedMain(setup?: (root: string) => Record<string, string>) {
   const sid = randomUUID(), pid = process.pid, turn = 'person-prompt'
   let registryFile = '', transcript = '', entry: Record<string, unknown> = {}
   const d = await daemon({ MCP_READY_DELAY_MS: '50' }, 200, root => {
@@ -112,7 +112,7 @@ async function activePerson(id: string, bind = true) {
     registryFile = join(sessions, pid + '.json')
     entry = { pid, sessionId: sid, cwd: root, kind: 'interactive', entrypoint: 'cli', status: 'idle', statusUpdatedAt: Date.now() }
     writeFileSync(registryFile, JSON.stringify(entry))
-    return {}
+    return setup?.(root) ?? {}
   })
   const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' }
   const hook = async (event: string, more = {}) => {
@@ -127,6 +127,12 @@ async function activePerson(id: string, bind = true) {
   client.fallbackNotificationHandler = async n => { if (n.method === 'notifications/claude/channel') offers.push(n.params) }
   await client.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers } }))
   clean.push(() => client.close())
+  return { d, sid, turn, transcript, registryFile, entry, client, offers, hook }
+}
+
+async function activePerson(id: string, bind = true) {
+  const connected = await connectedMain()
+  const { d, offers, hook, registryFile, entry } = connected
   const row = d.f.add(id)
   expect(await until(() => offers.some(n => n.content.includes(row.id)), 6000), d.log().slice(-2500)).toBe(true)
   expect(row.state).toBe('claimed')
@@ -141,7 +147,7 @@ async function activePerson(id: string, bind = true) {
     await Bun.sleep(3100)
     writeFileSync(registryFile, JSON.stringify({ ...entry, statusUpdatedAt: Date.now() }))
   }
-  return { d, row, client, offers, hook, stop, registryFile, entry, sid, turn, transcript }
+  return { ...connected, row, stop }
 }
 
 test('real daemon completes an idle main person item with its reply after the final Stop', async () => {
@@ -897,6 +903,30 @@ test('a busy lane slot leaves the next alert waiting; its run receives the claim
   expect(d.f.calls.filter(c => c.path === '/v1/items/' + two.id)).toHaveLength(0)
   expect(records().some(r => r.rec === 'msg' && (r.kind === 'handoff' || r.kind === 'carry'))).toBe(false)
 }, 18000)
+
+test('C3: while the lane is still exiting, the idle main takes its hand-back with the note', async () => {
+  const { d, offers, hook } = await connectedMain(root => {
+    writeFileSync(join(root, 'hold-after-handoff'), '')
+    return { ...scriptedLane(root), LANES_WAKE_DECIDE: 'adam' }
+  })
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const text = 'explicit handover of the original call'
+  const row = d.f.add('handoff-on-idle', 'call', { from: 'eve', payload: { text, line: 'call' } })
+  await waitFor(() => offers.some(n => n.content.includes(text)), 10000)
+  const offer = offers.find(n => n.content.includes(text))
+  const hand = d.f.history.find(h => h.item_id === row.id && h.body.outcome === 'reassigned')!
+  expect(offer.content).toContain(hand.body.note + '\n' + text)
+  expect(row.claim!.id).not.toBe(hand.body.claim_id)
+  await hook('UserPromptSubmit', { dids: offer.meta.did.split(',') })
+  await waitFor(() => row.claim?.session_id === 'main')
+  unlinkSync(join(d.root, 'hold-after-handoff'))
+  await waitFor(() => d.journal().some(r => r.rec === 'run' && r.state === 'exited'))
+  expect(row.state).toBe('claimed')
+  await hook('Stop', { phase: 'final' })
+  await waitFor(() => row.state === 'completed', 8000)
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'reassigned', 'in_session', 'completed'])
+  expect(offers.filter(n => n.content.includes(text))).toHaveLength(1)
+}, 22000)
 
 test('a take router sends handoff and thread-stop notices to the original callers for Onsen to filter', async () => {
   const notices: Record<string, unknown>[] = []
