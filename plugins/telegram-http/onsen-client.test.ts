@@ -1,5 +1,5 @@
 // Onsen (WO-139): the Telegram client's recording and chat_history, against a stand-in for Onsen (a fake fetch; nothing reaches core.kbro.ai).
-import { test, expect, describe } from 'bun:test'
+import { test, expect, describe, spyOn } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -273,6 +273,49 @@ describe('spool and sync', () => {
 })
 
 describe('chat_history', () => {
+  test.each([
+    ['query', '搜內容用 q'],
+    ['chat_id', '指定聊天用 chat'],
+    ['text', '搜內容用 q'],
+    ['limt', '你可能要用 limit'],
+    ['untill', '你可能要用 until'],
+    ['sonce', '你可能要用 since'],
+    ['caht', '你可能要用 chat'],
+    ['Q', '你可能要用 q'],
+    ['weather_forecast', '沒有明確相近的參數'],
+  ])('rejects the unknown parameter %s before looking up history', async (name, hint) => {
+    const on = fakeOnsen(), c = client(tmp(), on.f)
+    const credential = spyOn(c.cfg, 'credential')
+    const args = { [name]: 'needle' }
+    const answer = await c.queryHistory(args)
+    expect(answer).toContain(`"${name}" 不是參數，${hint}`)
+    expect(answer).toContain('limit、since、until、q、id、chat')
+    await expect(c.callChatHistoryTool(args)).rejects.toThrow(answer)
+    expect(credential).not.toHaveBeenCalled()
+    expect(on.calls).toHaveLength(0)
+  })
+
+  test('rejects the whole call when a message id and multiple unknown names are supplied', async () => {
+    const on = fakeOnsen(), c = client(tmp(), on.f)
+    const args = { id: '#1', query: 'needle', chat_id: JOEY }
+    const answer = await c.queryHistory(args)
+    expect(answer).toContain('"query" 不是參數，搜內容用 q')
+    expect(answer).toContain('"chat_id" 不是參數，指定聊天用 chat')
+    await expect(c.callChatHistoryTool(args)).rejects.toThrow(answer)
+    expect(on.calls).toHaveLength(0)
+  })
+
+  test('still runs the default list and passes the supported filters to Onsen', async () => {
+    const on = fakeOnsen(), c = client(tmp(), on.f)
+    const since = '2026-11-25T00:00:00.000Z', until = '2026-11-28T00:00:00.000Z'
+    await c.callChatHistoryTool({})
+    await c.callChatHistoryTool({ chat: '-10042', q: 'needle', since, until, limit: 3 })
+    expect(on.calls.map(call => Object.fromEntries(new URLSearchParams(call.path.split('?')[1])))).toEqual([
+      { agent: AGENT, limit: '20', chat: JOEY },
+      { agent: AGENT, limit: '3', chat: '-10042', since, until, q: 'needle' },
+    ])
+  })
+
   test('list: oldest first, UTC, who / #id tg:n / text, truncation marked, the count line; the agent credential and X-Onsen-Via: tool go with it', async () => {
     const dir = tmp(), on = fakeOnsen(), c = client(dir, on.f)
     c.recordMessage(inboundItem(AGENT, tgMsg(2166, '第一則\n第二行'), '第一則\n第二行'))
@@ -457,7 +500,8 @@ describe('chat_history', () => {
     const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
     expect(src).toContain("...(onsen ? [Onsen.CHAT_HISTORY_TOOL] : []),")
     expect(src).toContain('if (onsen && req.params.name === Onsen.CHAT_HISTORY_TOOL.name) {')
-    expect(src).toContain("chatHistory: (a: Record<string, unknown>) => onsen ? onsen.queryHistory(a)")
+    expect(src).toContain('const text = await onsen.callChatHistoryTool(args)')
+    expect(src).toContain("chatHistory: (a: Record<string, unknown>) => onsen ? onsen.callChatHistoryTool(a)")
     expect(src).toContain("'之前講過什麼（你說的、你回的、分身推的）：先用 chat_history 查，最新幾則、一段時間、搜內容都可以；查不到才去翻 session 紀錄。不用請對方再貼一次。',")
     expect(src).not.toContain('For earlier context, ask them to paste or summarize')
     const lanes = readFileSync(join(import.meta.dir, 'lanes.ts'), 'utf8')
