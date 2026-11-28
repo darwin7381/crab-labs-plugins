@@ -18,7 +18,8 @@
 import { spawn } from 'node:child_process'
 import { regionParts, screenFacts } from './screen-status.ts'
 import { limitOptions, pickContinueOption } from './switch-picker.ts'
-import { tmuxHash6 } from './channel-bot-control.ts'
+import { requirePaneId } from './pane-look.ts'
+import { controlPaneId, tmuxHash6 } from './channel-bot-control.ts'
 
 // Local copy of the tiny tmux-runner (channel-bot-control keeps its own private
 // one; not worth exporting from a file under active edit just for this).
@@ -202,7 +203,8 @@ export type DriveResult = 'ok' | 'gone' | 'stuck'
 /** `capture`: how the pane is read before and after the keys; it throws when the pane cannot be read (default: capture-pane, its exit code checked). The
  *  daemon's own pane is read through pane-look's one capture (WO-168) */
 export async function driveStartupPicker(tmux: string, idx: number, expectKey: string, capture: (tmux: string) => Promise<string> = captureOrThrow): Promise<DriveResult> {
-  const pane = await capture(tmux)
+  const id = capture === captureOrThrow ? await controlPaneId(tmux) : requirePaneId(tmux)
+  const pane = await capture(id)
   const live = detectStartupPicker(pane)
   if (!live || live.key !== expectKey || idx < 0 || idx >= live.options.length) return 'gone'
 
@@ -210,21 +212,25 @@ export async function driveStartupPicker(tmux: string, idx: number, expectKey: s
   const start = cursor(pane)
   const distance = idx - (Number(start?.[1] ?? 1) - 1)
   for (let i = 0; i < Math.abs(distance); i++) {
-    await runCommand(['tmux', 'send-keys', '-t', tmux, distance < 0 ? 'Up' : 'Down'])
+    if (i) {
+      const screen = await capture(id)
+      if (detectStartupPicker(screen)?.key !== expectKey || Number(cursor(screen)?.[1]) !== Number(start?.[1] ?? 1) + Math.sign(distance) * i) return 'stuck'
+    }
+    if ((await runCommand(['tmux', 'send-keys', '-t', id, distance < 0 ? 'Up' : 'Down'])).exitCode !== 0) return 'stuck'
     await new Promise((r) => setTimeout(r, 100))
   }
   await new Promise((r) => setTimeout(r, 150))
   // WO-168 × WO-204: the look before Enter is the same capture (the own pane: pane-look's); the arrows were sent, so a look that failed is 'stuck', never 'gone'
   let ready: string
-  try { ready = await capture(tmux) } catch { return 'stuck' }
+  try { ready = await capture(id) } catch { return 'stuck' }
   if (detectStartupPicker(ready)?.key !== expectKey) return 'gone'
   const selected = cursor(ready)
   if (start && (Number(selected?.[1]) !== idx + 1 || selected?.[2] !== live.options[idx])) return 'stuck'
-  await runCommand(['tmux', 'send-keys', '-t', tmux, 'Enter'])
+  if ((await runCommand(['tmux', 'send-keys', '-t', id, 'Enter'])).exitCode !== 0) return 'stuck'
   for (let attempt = 0; attempt < 6; attempt++) {
     await new Promise((r) => setTimeout(r, 400))
     let after: string
-    try { after = await capture(tmux) } catch { continue }            // a look that failed says nothing about the picker
+    try { after = await capture(id) } catch { continue }            // a look that failed says nothing about the picker
     if (!detectStartupPicker(after)) return 'ok'
   }
   return 'stuck'
@@ -307,7 +313,7 @@ export function startStartupPickerWatchdog(opts: {
    *  main-wall mechanism's (lanes.ts mainMenuOwned): it chooses the option that waits or continues, or puts the menu in front of Joey by re-arming
    *  it (rearmStartupPicker). An owned menu is not sent from here unless its owner re-armed it, and it is not marked surfaced (once the owner lets
    *  go, it is a menu like any other). Unset (lanes off), or a call that throws: every menu is the watchdog's, as before. */
-  owner?: (t: PickerTarget, picker: DetectedPicker) => string | null
+  owner?: (t: PickerTarget, picker: DetectedPicker, screen: string) => string | null
   /** WO-197 (Chiron lab round 3A, 1.58.27: a prompt answered on the screen took 8–14 s to be closed in Onsen, two 8 s looks): the panes to look at
    *  every `fastMs` (2 s) as well, between the polls: those with an Onsen Action of this daemon still open (a prompt, a menu). None: the poll alone */
   hot?: () => Iterable<string>
@@ -332,7 +338,7 @@ export function startStartupPickerWatchdog(opts: {
       if (picker) {
         if (!surfaced.get(t.tmux)) {
           let by: string | null = null
-          if (opts.owner && (!forced.has(t.tmux) || limitOptions(picker.options))) { try { by = opts.owner(t, picker) } catch (e) { opts.log('warn', `startup picker owner check failed (${e}); the watchdog sends it`) } }
+          if (opts.owner && (!forced.has(t.tmux) || limitOptions(picker.options))) { try { by = opts.owner(t, picker, pane) } catch (e) { opts.log('warn', `startup picker owner check failed (${e}); the watchdog sends it`) } }
           if (by) {
             if (deferred.get(t.tmux) !== picker.key) { deferred.set(t.tmux, picker.key); opts.log('info', `${describePicker(picker, t.tmux)} — ${by} owns it now; not sent to TG from here`) }
             continue
@@ -410,14 +416,15 @@ export async function handleStartupPickerCallback(
 
   // Confirm the SAME picker is still on the pane (guards a stale tap driving a
   // different picker or the normal prompt).
-  const { stdout: pane } = await runCommand(['tmux', 'capture-pane', '-t', target.tmux, '-p'])
+  const id = await controlPaneId(target.tmux)
+  const pane = await captureOrThrow(id)
   const live = detectStartupPicker(pane)
   if (!live || hash6(live.key) !== keyHash) {
     await reply(`⚠️ 這個選單已經不在了（可能已在別處選過、逾時、或畫面已變）— 沒有動作。看一下 ${target.label} 現在的畫面`)
     return true
   }
 
-  const res = await driveStartupPicker(target.tmux, idx, live.key)
+  const res = await driveStartupPicker(id, idx, live.key)
   if (res !== 'gone') { try { pressed?.(target.tmux, live.key, idx, res) } catch {} }
   await reply(
     res === 'ok' ? `✅ 已選好，claude 繼續了（${target.label}）`

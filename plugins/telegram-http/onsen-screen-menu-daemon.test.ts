@@ -8,7 +8,7 @@
 //      the screen is cancelled. The same off the connector (ONSEN_ACTIONS on, polling; 1.59.0: a roamer, ROAMER_MODE=1, the only daemon that still
 //      polls): its Telegram copies close too; the menu relay's Telegram message as before, and its Action (resolved by the presser when tapped in Telegram)
 import { test, expect, beforeAll, afterAll } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
@@ -79,8 +79,13 @@ beforeAll(async () => {
   apiC = startBotApiMock({}, { pollHoldMs: 200 }); apiP = startBotApiMock({}, { pollHoldMs: 200 })
   const env = { GENESIS_LANES: '0', ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: '/nonexistent/claude',
     TMUX_TMPDIR: sock, STARTUP_PICKER_POLL_MS: '400' }
+  const reg = join(root, 'sessions'), mainSid = '29ee1714-11bb-4026-b32c-9c13baa02fdd'
+  mkdirSync(reg)
+  const [id, pid] = tm('display-message','-p','-t',panes.c.name,'#{pane_id} #{pane_pid}').stdout.trim().split(' ')
+  writeFileSync(join(reg, pid+'.json'), JSON.stringify({pid:Number(pid), sessionId:mainSid,
+    cwd:join(root,'c','ws'), kind:'interactive', status:'idle', procStart:'fixture', tmux:panes.c.name+':'+id}))
   ;[conn, poll] = await Promise.all([
-    startTgDaemon(apiC, join(root, 'c'), JOEY, { ...env, TELEGRAM_BOT_TOKEN: '', ONSEN_BRIDGE: 'adam', ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-c'), CHANNEL_BOT_TMUX_SESSION: panes.c.name },
+    startTgDaemon(apiC, join(root, 'c'), JOEY, { ...env, ONSEN_SESSIONS_DIR:reg, TELEGRAM_BOT_TOKEN: '', ONSEN_BRIDGE: 'adam', ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-c'), CHANNEL_BOT_TMUX_SESSION: panes.c.name },
       h => h?.ok === true),
     startTgDaemon(apiP, join(root, 'p'), JOEY, { ...env, ROAMER_MODE: '1', ONSEN_CREDENTIAL_FILE: join(root, 'cred-p'), CHANNEL_BOT_TMUX_SESSION: panes.p.name }),
   ])
@@ -103,8 +108,13 @@ test('1a connector: a menu on the pane (/model) is one Onsen Action with its opt
   expect(apiC.calls).toEqual([]); expect(apiC.polls).toEqual([])
   expect((await health(conn)).connector.bot_api_refused).toEqual({})
   expect(conn.log()).not.toContain('sendTextWithMaybeKeyboard failed')
-  expect(await control(conn, onsen.press(a.id, '2'))).toBe(202)
-  expect(await until(() => chosen(panes.c).some(x => x.id === 'm1'), 10000)).toBe(true)
+  const split = tm('split-window', '-h', '-t', panes.c.name, '-P', '-F', '#{pane_id}', 'cat').stdout.trim()
+  try {
+    tm('send-keys', '-t', split, '-l', 'draft-in-focused-split')
+    expect(await control(conn, onsen.press(a.id, '2'))).toBe(202)
+    expect(await until(() => chosen(panes.c).some(x => x.id === 'm1'), 10000)).toBe(true)
+    expect(tm('capture-pane','-p','-t',split).stdout.trim()).toBe('draft-in-focused-split')
+  } finally { tm('kill-pane', '-t', split) }
   expect(chosen(panes.c).find(x => x.id === 'm1')).toEqual({ id: 'm1', idx: 1, label: 'Opus' })   // Down once, Enter: as a Telegram tap on 「2. Opus」
   expect(await until(() => calls('c', a.id, 'applied').length === 1, 8000)).toBe(true)
   await sleep(1500)                                                                // the menu left the screen: an applied Action is not cancelled

@@ -697,9 +697,10 @@ async function spawnTmuxWithChannelClaude(
 ): Promise<SpawnResult> {
   const launch = buildChannelClaudeLaunch(cwd, sessionId, replayFlags)
   if (!launch) return { ok: false, hasHistory: false, resumedSid: null, replayed: [], replaySkipped: [] }
-  const newRes = await runCommand(['tmux', 'new-session', '-d', '-s', tmuxName], 5000)
-  if (newRes.exitCode !== 0) return { ok: false, hasHistory: launch.hasHistory, resumedSid: null, replayed: [], replaySkipped: [] }
-  const sendRes = await runCommand(['tmux', 'send-keys', '-t', tmuxName, launch.cmd, 'Enter'], 5000)
+  const newRes = await runCommand(['tmux', 'new-session', '-d', '-s', tmuxName, '-P', '-F', '#{pane_id}'], 5000)
+  const paneId = newRes.stdout.trim()
+  if (newRes.exitCode !== 0 || !/^%\d+$/.test(paneId)) return { ok: false, hasHistory: launch.hasHistory, resumedSid: null, replayed: [], replaySkipped: [] }
+  const sendRes = await runCommand(['tmux', 'send-keys', '-t', paneId, launch.cmd, 'Enter'], 5000)
   return { ok: sendRes.exitCode === 0, hasHistory: launch.hasHistory, resumedSid: launch.resumedSid, replayed: launch.replayed, replaySkipped: launch.replaySkipped }
 }
 

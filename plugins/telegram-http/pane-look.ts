@@ -78,6 +78,17 @@ export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?:
 export type ModelMain = { sessionId: string; pid: number; transcript: string; paneId?: string }
 const execTmux = promisify(execFile)
 
+export function requirePaneId(id: string | undefined): string {
+  if (!id || !/^%\d+$/.test(id)) throw new Error('讀不到 tmux pane id')
+  return id
+}
+
+export async function resolvePaneId(target: string): Promise<string> {
+  if (/^%\d+$/.test(target)) return target
+  const { stdout } = await execTmux('tmux', ['-u', 'display-message', '-p', '-t', `=${target}:`, '#{pane_id}'], { timeout: 3000 })
+  return requirePaneId(stdout.trim())
+}
+
 /** tmux updates client_activity on attached client input, including keys in another split of this session. */
 export async function recentTerminalInput(session: string): Promise<boolean> {
   const { stdout } = await execTmux('tmux', ['list-clients', '-t', `=${session}`, '-F', '#{client_activity}'], { timeout: 3000 })

@@ -33,12 +33,13 @@ import {
   readdirSync, readFileSync, statSync, existsSync, writeFileSync, openSync, readSync, closeSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { isClaudeCmd } from './duty-officer.ts'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { regionParts, screenFacts } from './screen-status.ts'
 import { modelPane, ModelReconciler } from './model-reconciler.ts'
 import { ModelRecords, selectionMatches } from './model-records.ts'
 import { markTranscript, ModelTranscript } from './model-transcript.ts'
-import { MainPaneBinding, type ModelMain } from './pane-look.ts'
+import { MainPaneBinding, recentTerminalInput, requirePaneId, resolvePaneId, type ModelMain } from './pane-look.ts'
 import { pickerNamesModel, sameModel, switchPicker, type SwitchPicker } from './switch-picker.ts'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
@@ -119,28 +120,20 @@ function runCommand(
   })
 }
 
-/**
- * tmux send-keys with Enter at the end.
- *
- * Accepts optional tmuxName so callers outside channel-bot context
- * (e.g. roamer-control) can target a different pane. Default = the
- * channel-bot's own TMUX_SESSION env.
- */
-async function tmuxSendKeys(text: string, tmuxName: string = TMUX_SESSION, clearFirst = false): Promise<void> {
-  // clearFirst — 2026-07-03: a control slash (/model, /clear, ...) is typed AT THE
-  // CURSOR. If the user left a draft in the TUI input box, `send-keys "/model X"
-  // Enter` appends → the whole `<draft>/model X` line submits as a CHAT MESSAGE,
-  // the command never runs, and it looks stuck (Joey's report, reproduced on lab).
-  // Ctrl-U clears claude's input line (verified). MUST be its own send-keys call:
-  // `send-keys Escape C-u` merges into an escape SEQUENCE and does nothing, and
-  // Escape also risks interrupting a running turn — so C-u alone, on its own call.
-  // NOT used by /input (raw passthrough must stay verbatim).
+let ownPaneId: (() => Promise<string | undefined>) | undefined
+export function useControlPane(read: () => Promise<string | undefined>): void { ownPaneId = read }
+export async function controlPaneId(tmux: string): Promise<string> {
+  return tmux === TMUX_SESSION && ownPaneId ? requirePaneId(await ownPaneId()) : resolvePaneId(tmux)
+}
+
+async function tmuxSendKeys(text: string, paneId: string, clearFirst = false): Promise<void> {
+  requirePaneId(paneId)
   if (clearFirst) {
-    await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'C-u'])
+    await runCommand(['tmux', 'send-keys', '-t', paneId, 'C-u'])
     await new Promise(r => setTimeout(r, 100))  // let the TUI apply the clear before typing
   }
   const { exitCode, stderr } = await runCommand(
-    ['tmux', 'send-keys', '-t', tmuxName, text, 'Enter'],
+    ['tmux', 'send-keys', '-t', paneId, text, 'Enter'],
   )
   if (exitCode !== 0) {
     throw new Error(`tmux send-keys failed (${exitCode}): ${stderr.trim().slice(0, 200)}`)
@@ -148,9 +141,10 @@ async function tmuxSendKeys(text: string, tmuxName: string = TMUX_SESSION, clear
 }
 
 /** tmux send a single control key like C-c (Ctrl+C). */
-async function tmuxSendCtrlKey(key: string, tmuxName: string = TMUX_SESSION): Promise<void> {
+async function tmuxSendCtrlKey(key: string, paneId: string): Promise<void> {
+  requirePaneId(paneId)
   const { exitCode, stderr } = await runCommand(
-    ['tmux', 'send-keys', '-t', tmuxName, key],
+    ['tmux', 'send-keys', '-t', paneId, key],
   )
   if (exitCode !== 0) {
     throw new Error(`tmux send-keys failed (${exitCode}): ${stderr.trim().slice(0, 200)}`)
@@ -556,9 +550,12 @@ export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReco
   return control
 }
 
-export function ownsSwitchPicker(tmux: string, options: string[]): boolean {
-  return (switchInFlight.has(tmux) || !!(tmux === TMUX_SESSION && ownModel?.pending)) &&
-    options.length === 2 && /^Yes\b/i.test(options[0]) && /^No, go back$/i.test(options[1])
+const submittedSwitches = new Map<string, string>()
+export function ownsSwitchPicker(tmux: string, screen: string, paneId?: string): boolean {
+  const picker = modelPane(screen).picker
+  if (!picker) return false
+  return (tmux === TMUX_SESSION && picker.command === '/model' && !!ownModel?.ownsPicker(paneId)) ||
+    submittedSwitches.get(tmux) === picker.command
 }
 
 const roamerModel = new ModelTranscript()
@@ -637,7 +634,13 @@ async function runTuiSwitchCommand(opts: {
   const isModel = cmd === '/model'
   let tmuxName = opts.tmuxName
   const binding = isModel && modelMain ? new MainPaneBinding(tmuxName) : null
-  const boundPane = async () => binding && modelMain ? (await binding.look(modelMain))?.paneId : null
+  const personalPane = async () => {
+    if (!binding || !modelMain) return null
+    const snap = await binding.look(modelMain)
+    if (!snap || snap.inMode || !snap.sessionName || !isClaudeCmd(snap.cmd)) return null
+    const attended = await recentTerminalInput(snap.sessionName)
+    return modelPane(snap.visible, { idle: true, attended }, snap.paneId, snap.visibleAnsi)
+  }
   const t0 = Date.now()
   const full = `${cmd} ${value}`
   // #9: the auto-Enter of the confirm picker requires the picker to carry the
@@ -647,26 +650,20 @@ async function runTuiSwitchCommand(opts: {
   // puts them back if the TUI changed them.
   let effortSnap: EffortSnapshot | null = null
   try {
-    if (isModel) {
-      const id = await boundPane()
-      if (!id) { await notify('⏳ 無法辨識指定 Claude 對話的 pane，請重新連線後再試。'); return }
-      tmuxName = id
-    }
-    // Phase 1 — wait for idle. Typing mid-turn queues the command as a chat
-    // message (2.1.206) instead of executing it: the original P1 failure.
-    // #15: idle requires two consecutive clean samples (isClaudeIdleStable) —
-    // a single pane capture can land mid-repaint and read false-idle.
-    let idleOk = false
+    const initial = isModel ? await personalPane() : null
+    tmuxName = isModel ? requirePaneId(initial?.paneId) : await controlPaneId(opts.tmuxName)
+    let idleOk = false, previousIdle = false, waitSent = false
     while (Date.now() - t0 < SWITCH_IDLE_WAIT_MS) {
-      // A leftover Yes/No confirm picker from an earlier wedged switch blocks
-      // everything — dismiss it (Escape = "No, go back": safe, non-destructive).
-      if (isModel && await boundPane() !== tmuxName) throw Error('指定對話的 pane 已更換')
-      if (await isYesNoConfirmPickerOpen(tmuxName)) {
-        await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
-        await new Promise(r => setTimeout(r, 500))
-        continue
-      }
-      if (await isClaudeIdleStable(tmuxName)) { idleOk = true; break }
+      if (isModel) {
+        const pane = await personalPane()
+        if (!pane || pane.paneId !== tmuxName) throw Error('指定對話的 pane 已更換')
+        if (pane.idle && previousIdle) { idleOk = true; break }
+        previousIdle = pane.idle
+        if (!pane.idle && !waitSent) {
+          waitSent = true
+          await notify(`🕐 正在等${pane.typing || pane.turn || pane.menuTitle || '輸入框就緒'}，等完就換 ${value}。`)
+        }
+      } else if (await isClaudeIdleStable(tmuxName)) { idleOk = true; break }
       await new Promise(r => setTimeout(r, 1000))
     }
     if (!idleOk) {
@@ -677,7 +674,7 @@ async function runTuiSwitchCommand(opts: {
       return
     }
 
-    // Phase 2 — snapshot + type (Ctrl-U clears any draft first).
+    // Snapshot the global defaults just before submission.
     // The pane-evidence BASELINE must be taken before typing: scrollback may
     // already contain an identical old `/model X` + "Set model to …" from an
     // earlier switch, and matching those would false-confirm (hit on lab
@@ -694,10 +691,10 @@ async function runTuiSwitchCommand(opts: {
     // as short as possible.
     const effortScoped = cmd === '/effort' && isModelScopeSession()
     if (effortScoped) effortSnap = readGlobalEffortSnapshot()
-    if (isModel && await boundPane() !== tmuxName) throw Error('指定對話的 pane 已更換')
     const fence = isModel ? markTranscript(transcriptPath) : undefined
     const typedAt = Date.now()
-    await tmuxSendKeys(full, tmuxName, true)
+    await tmuxSendKeys(full, tmuxName, !isModel)
+    submittedSwitches.set(opts.tmuxName, cmd)
 
     // The model is confirmed in this target's transcript. Effort also has a visible CLI acknowledgment.
     let deadline = Date.now() + SWITCH_VERIFY_MS
@@ -709,14 +706,22 @@ async function runTuiSwitchCommand(opts: {
       // #9: Enter ONLY when the picker carries this command's keyword
       // (`Switch model?` / `effort`) — a keyword-less Yes/No dialog that
       // happens to open mid-watch is NOT ours and must not be blind-confirmed.
-      if (isModel && await boundPane() !== tmuxName) throw Error('指定對話的 pane 已更換')
-      if (await isYesNoConfirmPickerOpen(tmuxName, cmd, value)) {
-        await tmuxSendKeys('', tmuxName)  // bare Enter — default cursor is on "Yes"
-        confirmedPicker = true
-        continue
-      }
-
       if (isModel) {
+        const pane = await personalPane()
+        if (!pane || pane.paneId !== tmuxName) throw Error('指定對話的 pane 已更換')
+        if (pane.typing) continue
+        if (!confirmedPicker && pane.picker?.command === '/model') {
+          const fresh = await personalPane()
+          if (!fresh || fresh.paneId !== tmuxName || fresh.typing || fresh.picker?.command !== '/model' ||
+              fresh.picker.target !== pane.picker.target || fresh.picker.yesSelected !== pane.picker.yesSelected) continue
+          if (!confirmSelected(fresh.picker, cmd, value)) {
+            await tmuxSendCtrlKey('Escape', tmuxName)
+            await notify(`⚠️ 確認選單未選中要求的 ${value}，已按 Esc。`)
+            return
+          }
+          await tmuxSendCtrlKey('Enter', tmuxName)
+          confirmedPicker = true
+        }
         const main = records.read(transcriptPath), cur = main?.current, command = main?.command
         const set = command?.value === value && command.at >= typedAt && records.after(fence, command.pos) && command.proof
         if (cur && ((set && selectionMatches(set.model, cur.model)) ||
@@ -724,6 +729,11 @@ async function runTuiSwitchCommand(opts: {
           confirmed = `主對話 transcript：${cur.model}`
           break
         }
+        continue
+      }
+      if (await isYesNoConfirmPickerOpen(tmuxName, cmd, value)) {
+        await tmuxSendCtrlKey('Enter', tmuxName)
+        confirmedPicker = true
         continue
       }
       if (transcriptPath) {
@@ -804,6 +814,7 @@ async function runTuiSwitchCommand(opts: {
     await notify(`❌ \`${full}\` 執行過程出錯: ${err instanceof Error ? err.message : err}${effortNote}`).catch(() => {})
   } finally {
     // #7: release the per-tmux in-flight lock no matter how we exited.
+    submittedSwitches.delete(opts.tmuxName)
     switchInFlight.delete(opts.tmuxName)
   }
 }
@@ -820,11 +831,6 @@ async function runCodexGate(tmuxName: string, notify: (msg: string) => Promise<v
   try {
     let idleOk = false
     while (Date.now() - t0 < SWITCH_IDLE_WAIT_MS) {
-      if (await isYesNoConfirmPickerOpen(tmuxName)) {
-        await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
-        await new Promise(r => setTimeout(r, 500))
-        continue
-      }
       if (await isClaudeIdleStable(tmuxName)) { idleOk = true; break }  // #15 double-sample
       await new Promise(r => setTimeout(r, 1000))
     }
@@ -1169,12 +1175,14 @@ async function forwardInputPassthrough(
     return true
   }
 
+  let id: string
+  try { id = await controlPaneId(tmuxName) } catch (e) { await replyToTg(`❌ /input：${e}`); return true }
   const lines = payload.split('\n')
   const failures: string[] = []
   let sent = 0
   for (let i = 0; i < lines.length; i++) {
     try {
-      await tmuxSendKeys(lines[i], tmuxName)
+      await tmuxSendKeys(lines[i], id)
       sent++
     } catch (err) {
       failures.push(`line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`)
@@ -1233,20 +1241,21 @@ export async function forwardSharedTuiSlash(
   // claude (types /codex:setup --enable-review-gate; TG commands can't
   // carry a colon). Busy-safe + verified in the background like /model.
   if (cmd === '/codexgate') {
-    const busyNow = await isClaudeBusy(tmuxName)
+    const paneId = await controlPaneId(tmuxName)
+    const busyNow = await isClaudeBusy(paneId)
     await replyToTg(
       busyNow
         ? `🕐 claude 正在跑 turn — /codexgate 已排程，等 turn 結束後送 \`${CODEX_GATE_TUI_CMD}\`，結果會再通知`
         : `📤 /codexgate — 正在送 \`${CODEX_GATE_TUI_CMD}\` 到 ${tmuxName}，結果稍後通知`,
     )
-    void runCodexGate(tmuxName, msg => replyToTg(msg))
+    void runCodexGate(paneId, msg => replyToTg(msg))
     return true
   }
 
   if (cmd in SHARED_TUI_CTRL_KEY) {
     try {
       if (hooks?.command) markDeliberateRestart(hooks.command, true)
-      await tmuxSendCtrlKey(SHARED_TUI_CTRL_KEY[cmd], tmuxName)
+      await tmuxSendCtrlKey(SHARED_TUI_CTRL_KEY[cmd], await controlPaneId(tmuxName))
       await replyToTg(`✅ 已送 ${SHARED_TUI_CTRL_KEY[cmd]}（${cmd}）到 ${tmuxName}`)
     } catch (err) {
       await replyToTg(`❌ ${cmd} 失敗: ${err instanceof Error ? err.message : err}`)
@@ -1265,7 +1274,7 @@ export async function forwardSharedTuiSlash(
     let typed = false
     try {
       if (cmd === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
-      await tmuxSendKeys(cmd, tmuxName, true)  // clearFirst: drop any draft so the command isn't polluted
+      await tmuxSendKeys(cmd, await controlPaneId(tmuxName), true)  // clearFirst: drop any draft so the command isn't polluted
       typed = true
     } catch (err) {
       await replyToTg(`❌ ${cmd} 失敗: ${err instanceof Error ? err.message : err}`)    // WO-185: a failed /clear gets no button
@@ -1386,8 +1395,8 @@ export async function forwardSharedTuiSlash(
         await replyToTg('⏳ 無法辨識指定 Claude 對話的 pane，請重新連線後再試。')
         return true
       }
-      const busyNow = await isClaudeBusy(pane)
-      await replyToTg(
+      const busyNow = cmd !== '/model' && await isClaudeBusy(pane!)
+      if (cmd !== '/model') await replyToTg(
         busyNow
           ? `🕐 claude 正在跑 turn — \`${cmd} ${args}\` 已排程，等 turn 結束後執行（最多等 ${Math.round(SWITCH_IDLE_WAIT_MS / 60000)} 分鐘），結果會再通知`
           : `📤 已送 \`${cmd} ${args}\` 到 ${tmuxName} — 生效與否稍後通知`,
@@ -1736,14 +1745,14 @@ export function currentSessionId(projectsDirOverride?: string): string | null {
  *  lanes registers is `sessionId` (its SessionStart, source resume, in the same process). ok: true / false (`now` = the session registered instead) /
  *  null (cannot tell: lanes off, or another agent's TUI) */
 export async function resumeSessionSwitch(sessionId: string, tmuxOverride?: string, readMain: () => string | null = mainSessionId): Promise<{ ok: boolean | null; now: string | null }> {
-  const tmuxName = tmuxOverride ?? TMUX_SESSION
+  const tmuxName = await controlPaneId(tmuxOverride ?? TMUX_SESSION)
   const own = !tmuxOverride && !!readMain()
   const wait = (ms: number) => new Promise(r => setTimeout(r, ms))
   if (own) holdMainOffers(30_000)
   try {
-    await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
+    await tmuxSendCtrlKey('Escape', tmuxName)
     await wait(200)
-    await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'C-c'])
+    await tmuxSendCtrlKey('C-c', tmuxName)
     await wait(600)
     await tmuxSendKeys(`/resume ${sessionId}`, tmuxName)
     if (!own) return { ok: null, now: null }

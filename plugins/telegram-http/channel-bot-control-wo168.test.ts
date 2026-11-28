@@ -48,7 +48,7 @@ test('the own pane: the idle check reads the record (two looks); a roamer pane d
 test('server.ts wires the record for the own pane only, from a look taken now', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
   expect(src).toContain('usePaneRecord(async tmux => {')
-  expect(src).toContain('if (!ownPaneReader || tmux !== ownPaneTmux || !ownRecordOf) return null')
+  expect(src).toContain('if (tmux !== ownPaneTmux && tmux !== l?.paneId) return null')
   expect(src).toContain('const l = await ownPaneReader.fresh(250)')
 })
 

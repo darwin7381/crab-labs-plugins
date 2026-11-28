@@ -37,7 +37,7 @@ import {
   isControlEnabled,
   controlCommandsForBotApi, sharedTuiCommands,
   controlStatusText,
-  startLoginExpiredWatchdog, startModelControl, ownsSwitchPicker, recordIdle,
+  startLoginExpiredWatchdog, startModelControl, controlPaneId, useControlPane, ownsSwitchPicker, recordIdle,
   usePaneRecord,
   type WatchTarget,
   type InlineButton,
@@ -1964,7 +1964,7 @@ async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen
   let res: 'ok' | 'gone' | 'stuck' = 'gone'
   // WO-168: the own pane is read through the one capture (pane-look), before and after the keys. A pane that could not be read before them is not taken
   // for a menu that went away: nothing pressed, the answer said so, and the menu is looked at again (re-armed: asked anew if it is still there)
-  try { res = await driveStartupPicker(pa.tmux, idx, pa.key, ownLookFor(pa.tmux)) }
+  try { res = await driveStartupPicker(await controlPaneId(pa.tmux), idx, pa.key, ownLookFor(pa.tmux)) }
   catch (e) {
     pa.ended = true; pa.pressing = false
     log('warn', `startup picker '${pa.key}' on pane ${pa.tmux}: ${c.option_id} pressed in Onsen (action ${c.action_id}), but the pane could not be read: nothing pressed; looked at again (${e})`)
@@ -1993,6 +1993,7 @@ function pickerPressedHere(tmux: string, key: string, idx: number, member: strin
 const paneLooks = new Map<string, { key: string | null; perm: boolean; since: number; absent: number[] }>()
 function paneObserved(t: PickerTarget, picker: DetectedPicker | null, at: number): void {
   const key = picker?.key ?? null, was = paneLooks.get(t.tmux)
+  if (t.tmux === ownPaneTmux && key !== releasedLimitKey) releasedLimitKey = null
   const look = { key, perm: !!picker && permissionShaped(picker.options), since: was && was.key === key ? was.since : at,
     absent: key ? [] : [...(was?.absent ?? []), at].slice(-4) }
   paneLooks.set(t.tmux, look)
@@ -3092,7 +3093,8 @@ const modelReader = new PaneReader(ownPaneTmux, async () => {
   return snap
 })
 const ownPaneReader: PaneReader | null = ownPaneTmux ? new PaneReader(ownPaneTmux, async () =>
-  (await modelReader.fresh(0)) ?? snapPaneLook(ownPaneTmux, { scrollback: 60 })) : null
+  modelIdentity?.() ? (await modelReader.fresh(0)) : snapPaneLook(ownPaneTmux, { scrollback: 60 })) : null
+if (ownPaneReader) useControlPane(async () => (await ownPaneReader.look())?.paneId)
 
 async function mainModelLook(maxAge = 0) {
   const main = modelIdentity?.()
@@ -3100,14 +3102,23 @@ async function mainModelLook(maxAge = 0) {
   const look = await modelReader.fresh(maxAge)
   return look?.mainSessionId === main.sessionId && boundModelMain?.pid === main.pid && !look.inMode && isClaudeCmd(look.cmd) ? look : null
 }
+let releasedLimitKey: string | null = null
+function releaseLimit(key: string): void {
+  if (releasedLimitKey === key) return
+  releasedLimitKey = key
+  rearmStartupPicker(ownPaneTmux)
+}
 async function pressMainLimit(idx: number, key: string) {
+  if (releasedLimitKey === key) return 'stuck' as const
   const look = await mainModelLook()
   if (!look?.paneId) return 'stuck' as const
-  return driveLimitPicker(look.paneId, idx, key, async id => {
+  const result = await driveLimitPicker(look.paneId, idx, key, async id => {
     const fresh = await mainModelLook()
     if (!fresh || fresh.paneId !== id || fresh.mainSessionId !== look.mainSessionId) throw Error('main pane changed')
     return fresh.visible
-  })
+  }).catch(() => 'stuck' as const)
+  if (result === 'stuck') releaseLimit(key)
+  return result
 }
 /** WO-168: the status record for exactly one look of the own pane (screen-status.ts recordOf), set where the record is built; null: no record here */
 let ownRecordOf: ((l: PaneLook) => { view: OnsenStatus.StatusView; hash: string } | null) | null = null
@@ -3117,7 +3128,7 @@ const PICKER_OWN_LOOK_MS = 1000
  *  never "no menu"). Another pane: undefined (the caller's own capture) */
 function ownLookFor(tmux: string, claudeOnly = false): ((t: string) => Promise<string>) | undefined {
   if (!ownPaneReader || tmux !== ownPaneTmux) return undefined
-  return () => ownPaneReader.fresh(0).then(l => { if (!l) throw new Error(`pane ${tmux} could not be read`); return claudeOnly && (l.inMode || !isClaudeCmd(l.cmd)) ? '' : l.visible })
+  return id => ownPaneReader.fresh(0).then(l => { if (!l || l.paneId !== id) throw new Error(`pane ${tmux} could not be read`); return claudeOnly && (l.inMode || !isClaudeCmd(l.cmd)) ? '' : l.visible })
 }
 /** WO-168: how old a look of the own pane the lanes' main-wall probe takes (it looks right before it presses: a fresh one) */
 const MAIN_PICKER_LOOK_MS = 250
@@ -3155,7 +3166,7 @@ if (isControlEnabled() || isRoamerEnabled()) {
     // (design-v3.md 11:52Z: 上限選單算撞上限，連接器收掉、選「停下來等」): kept; the officer reads the menu from the record, the probe owns the press
     owner: (t, lines) => {
       const pk = detectStartupPicker(lines.join('\n'))
-      if (pk && ownsSwitchPicker(t.tmux, pk.options)) return 'TUI switch'
+      if (pk && ownsSwitchPicker(t.tmux, lines.join('\n'), ownPaneReader?.last()?.paneId)) return 'TUI switch'
       if (t.tmux !== ownPaneTmux || !CONNECTOR) return null
       if (isRateLimitMenu(lines)) return Lanes.LANES_ON ? 'lanes-wall' : 'model-switch'
       return pk && Lanes.mainMenuOwned(pk.options) ? 'lanes-wall' : null
@@ -3193,7 +3204,7 @@ if (isControlEnabled() || isRoamerEnabled()) {
     // WO-168 item 7 (Chiron 05:24:56Z): on the own pane it surfaces nothing while the duty officer handles that pane (the officer takes its menus through the
     // record; the officer is on everywhere); with the officer off, WO-197's Actions for a menu or a permission dialog stay the fallback. Its observer
     // sees the own pane (Actions and the channel's permission prompts closed when they leave the screen) through the one capture
-    skip: tmux => dutyOfficer?.handles(tmux) ?? false,
+    skip: tmux => !(tmux === ownPaneTmux && releasedLimitKey) && (dutyOfficer?.handles(tmux) ?? false),
     capture: tmux => ownPaneReader && tmux === ownPaneTmux ? ownPaneReader.fresh(PICKER_OWN_LOOK_MS).then(l => l?.visible ?? '') : capturePane(tmux),
     observe: paneObserved,                           // WO-197: what left the screen, its Onsen Action closed (a pane the duty officer handles too)
     hot: hotPanes,                                   // WO-197 (round 3A): a pane with an open Action of ours is looked at every 2 s
@@ -3212,9 +3223,10 @@ if (isControlEnabled() || isRoamerEnabled()) {
       }
     }),
     log,
-    owner: (t, pk) => {
-      if (ownsSwitchPicker(t.tmux, pk.options)) return 'TUI switch'
+    owner: (t, pk, screen) => {
+      if (ownsSwitchPicker(t.tmux, screen, ownPaneReader?.last()?.paneId)) return 'TUI switch'
       if (!CONNECTOR || t.tmux !== ownPaneTmux) return null
+      if (pk.key === releasedLimitKey) return null
       if (limitOptions(pk.options)) return Lanes.LANES_ON ? 'lanes-wall' : 'model-switch'
       return Lanes.mainMenuOwned(pk.options) ? 'lanes-wall' : null
     },
@@ -4488,10 +4500,11 @@ if (CONNECTOR && ownPaneReader) {
         (boundModelMain?.sessionId === main.sessionId && boundModelMain.pid === main.pid) ? main.transcript : null
     },
     limit: async pane => {
-      if (!ownsLimit?.()) return  // lanes-wall's periodic look and its probe share the press
       const pk = detectStartupPicker(pane)
-      const idx = pk && pickContinueOption(pk.options)
-      if (idx != null && pk) await pressMainLimit(idx, pk.key)
+      if (!pk) return
+      const idx = pickContinueOption(pk.options)
+      if (idx == null) releaseLimit(pk.key)
+      else if (ownsLimit?.()) await pressMainLimit(idx, pk.key)
     },
     notify: async (text, key, receipt) => {
       if (receipt && connectorSay) return connectorSay.waitReport(receipt.onsenId, receipt.conversationId)
@@ -4704,8 +4717,9 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     ownRecordOf = l => { const r = screenStatus?.recordOf(l, compute(), { cleared_limit_text: clearedLimitText() }); return r ? { view: r.view, hash: r.hash } : null }
     // WO-168 item 8: the checks before a Telegram command read the own pane's state from the record of a look taken now (the text checks read its text)
     usePaneRecord(async tmux => {
-      if (!ownPaneReader || tmux !== ownPaneTmux || !ownRecordOf) return null
+      if (!ownPaneReader || (tmux !== ownPaneTmux && tmux !== ownPaneReader.last()?.paneId) || !ownRecordOf) return null
       const l = await ownPaneReader.fresh(250)
+      if (tmux !== ownPaneTmux && tmux !== l?.paneId) return null
       const r = l ? ownRecordOf(l) : null
       return l && r ? { text: l.visible, state: r.view.state, detail: (r.view.detail ?? {}) as Record<string, any> } : null
     })

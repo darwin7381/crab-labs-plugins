@@ -164,7 +164,7 @@ test('WO-204: the connector key dismisses the limit menu without another refusal
   writeFileSync(join(dir, 'wait-selected'), LIMIT_PANE(SAFE))
   writeFileSync(join(dir, 'prompt'), NORMAL)
   script('tmux', `cd "$(dirname "$0")" || exit 1
-[ "$3" = wo204-pane ] || exit 1
+[ "$3" = %204 ] || exit 1
 case "$1:$4" in
   capture-pane:-p) cat screen ;;
   send-keys:Up) echo Up >> keys; [ -f ignore-up ] || cp wait-selected screen ;;
@@ -173,8 +173,8 @@ case "$1:$4" in
 esac`)
   try {
     process.env.PATH = dir + ':' + oldPath
-    deps.mainPicker = { ...picker, capture: () => capturePane('wo204-pane'),
-      drive: (idx: number, key: string) => driveStartupPicker('wo204-pane', idx, key) }
+    deps.mainPicker = { ...picker, capture: () => capturePane('%204'),
+      drive: (idx: number, key: string) => driveStartupPicker('%204', idx, key) }
     const main = L.__main(), pid = main.mainPid()!
     // If tmux loses the navigation key, Enter must never confirm the automatic option.
     writeFileSync(screen, LIMIT_PANE(SAFE, 1))
