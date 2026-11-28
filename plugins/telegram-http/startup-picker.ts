@@ -19,6 +19,7 @@ import { spawn } from 'node:child_process'
 import { regionParts, screenFacts } from './screen-status.ts'
 import { limitOptions, pickContinueOption } from './switch-picker.ts'
 import { requirePaneId } from './pane-look.ts'
+import { randomUUID } from 'node:crypto'
 import { controlPaneId, tmuxHash6 } from './channel-bot-control.ts'
 
 // Local copy of the tiny tmux-runner (channel-bot-control keeps its own private
@@ -56,6 +57,7 @@ export async function capturePane(tmux: string): Promise<string> {
 
 export interface DetectedPicker {
   key: string           // pattern id (for logs)
+  question: string      // full text above the options, independent of cursor position
   title: string         // human title line shown above the buttons
   options: string[]     // real option labels, in display order (idx 0 = top)
 }
@@ -159,11 +161,18 @@ function parseOptions(pane: string): string[] {
 /** Detect a startup blocking picker in the pane; return its title + real
  *  option labels, or null. */
 export function detectStartupPicker(pane: string): DetectedPicker | null {
+  const questionOf = () => {
+    const facts = screenFacts(pane, null, regionParts(pane).st)
+    if (facts.question) return facts.question
+    const rows = pane.split('\n')
+    const first = rows.findLastIndex(l => /^\s*[❯›▶>●*]?\s*1\.\s+\S/.test(l))
+    return rows.slice(0, first).join('\n').trim()
+  }
   for (const p of PICKERS) {
     if (!p.detect.test(pane)) continue
     const options = parseOptions(pane)
     if (options.length < 2) return null // picker matched but options unreadable — don't surface a broken menu
-    return { key: p.key, title: p.title(pane), options }
+    return { key: p.key, question: questionOf(), title: p.title(pane), options }
   }
   // GENERIC fallback (Joey 2026-07-17: "難道只能遇到一個建立一個嗎"): claude ships
   // new startup/blocking menus constantly; we shouldn't need a hand-written detect
@@ -173,7 +182,10 @@ export function detectStartupPicker(pane: string): DetectedPicker | null {
   // re-checks live.key === expectKey before sending a keystroke → wrong/changed
   // menu = 'gone', nothing sent). New menu shapes now relay automatically.
   const options = lanesMenuRules ? genericMenu(pane) : fleetGenericMenu(pane)   // 002l (D11), lanes only: the bottom of the pane only, cursor on an option, no input box below
-  if (options) return { key: `generic-${hash6(options.join('|'))}`, title: genericPickerTitle(pane), options }
+  if (options) {
+    const question = questionOf()
+    return { key: `generic-${hash6(JSON.stringify([question, options]))}`, question, title: genericPickerTitle(pane), options }
+  }
   return null
 }
 
@@ -183,6 +195,10 @@ export function describePicker(picker: DetectedPicker, tmux: string): string {
   return `startup picker '${picker.key}' on pane ${tmux} (${picker.options.length} options: ${picker.options.map((l, i) => `${i + 1}. ${l}`).join(' | ')})`
 }
 
+type PickerPin = { paneId?: string; mainSessionId?: string; mainPid?: number }
+export function samePicker(a: Pick<DetectedPicker, 'question' | 'options'>, b: DetectedPicker | null): boolean {
+  return !!b && a.question === b.question && a.options.length === b.options.length && a.options.every((o, i) => b.options[i] === o)
+}
 export type DriveResult = 'ok' | 'gone' | 'stuck'
 
 /**
@@ -202,11 +218,11 @@ export type DriveResult = 'ok' | 'gone' | 'stuck'
  */
 /** `capture`: how the pane is read before and after the keys; it throws when the pane cannot be read (default: capture-pane, its exit code checked). The
  *  daemon's own pane is read through pane-look's one capture (WO-168) */
-export async function driveStartupPicker(tmux: string, idx: number, expectKey: string, capture: (tmux: string) => Promise<string> = captureOrThrow): Promise<DriveResult> {
+export async function driveStartupPicker(tmux: string, idx: number, expectKey: string, capture: (tmux: string) => Promise<string> = captureOrThrow, expected?: DetectedPicker): Promise<DriveResult> {
   const id = capture === captureOrThrow ? await controlPaneId(tmux) : requirePaneId(tmux)
   const pane = await capture(id)
   const live = detectStartupPicker(pane)
-  if (!live || live.key !== expectKey || idx < 0 || idx >= live.options.length) return 'gone'
+  if (!live || live.key !== expectKey || (expected && !samePicker(expected, live)) || idx < 0 || idx >= live.options.length) return 'gone'
 
   const cursor = (screen: string) => screen.split('\n').map(line => line.match(CURSOR_OPTION_LINE)).filter(Boolean).at(-1)
   const start = cursor(pane)
@@ -214,7 +230,7 @@ export async function driveStartupPicker(tmux: string, idx: number, expectKey: s
   for (let i = 0; i < Math.abs(distance); i++) {
     if (i) {
       const screen = await capture(id)
-      if (detectStartupPicker(screen)?.key !== expectKey || Number(cursor(screen)?.[1]) !== Number(start?.[1] ?? 1) + Math.sign(distance) * i) return 'stuck'
+      if (!samePicker(live, detectStartupPicker(screen)) || Number(cursor(screen)?.[1]) !== Number(start?.[1] ?? 1) + Math.sign(distance) * i) return 'stuck'
     }
     if ((await runCommand(['tmux', 'send-keys', '-t', id, distance < 0 ? 'Up' : 'Down'])).exitCode !== 0) return 'stuck'
     await new Promise((r) => setTimeout(r, 100))
@@ -223,7 +239,7 @@ export async function driveStartupPicker(tmux: string, idx: number, expectKey: s
   // WO-168 × WO-204: the look before Enter is the same capture (the own pane: pane-look's); the arrows were sent, so a look that failed is 'stuck', never 'gone'
   let ready: string
   try { ready = await capture(id) } catch { return 'stuck' }
-  if (detectStartupPicker(ready)?.key !== expectKey) return 'gone'
+  if (!samePicker(live, detectStartupPicker(ready))) return 'gone'
   const selected = cursor(ready)
   if (start && (Number(selected?.[1]) !== idx + 1 || selected?.[2] !== live.options[idx])) return 'stuck'
   if ((await runCommand(['tmux', 'send-keys', '-t', id, 'Enter'])).exitCode !== 0) return 'stuck'
@@ -277,7 +293,7 @@ export interface SurfaceSpec {
   title: string
   buttons: { text: string; callback_data: string }[]
   /** WO-197: the menu itself (its pane, the pane's label, its key and option labels), for its Onsen Action */
-  picker?: { tmux: string; label: string; key: string; title: string; options: string[] }
+  picker?: DetectedPicker & PickerPin & { tmux: string; label: string }
 }
 
 /**
@@ -288,12 +304,13 @@ export interface SurfaceSpec {
  */
 // tmux → already surfaced this episode. Module level (002k G16) so a program that knows a picker is STILL up can re-arm it
 // (rearmStartupPicker): the next poll then surfaces it to Joey again, with a fresh debounce.
-const surfaced = new Map<string, boolean>()
+const surfaced = new Map<string, string>()
+const buttonsFor = new Map<string, { tag: string; menu: DetectedPicker; paneId?: string }>()
 // 002l (D11): a generic menu (same labels = same key) is sent to Joey once per pane for the daemon's life; it coming and going on the pane (scrolling
 // prose, a redraw) is not a new menu. Only a program that knows the menu is still up asks for it again (rearmStartupPicker).
 const sentGeneric = new Map<string, Set<string>>()
 const forced = new Set<string>()
-export function rearmStartupPicker(tmux: string): void { surfaced.set(tmux, false); forced.add(tmux) }
+export function rearmStartupPicker(tmux: string): void { surfaced.delete(tmux); forced.add(tmux) }
 // 002y (X-1): tmux → the key of a menu another owner holds (logged once, not each poll)
 const deferred = new Map<string, string>()
 
@@ -305,10 +322,10 @@ export function startStartupPickerWatchdog(opts: {
   /** Panes someone else is handling now (the duty officer, WO-97): not looked at. */
   skip?: (tmux: string) => boolean
   /** the pane reader (default: capture-pane). The daemon passes one so its own pane is read through pane-look's one capture (WO-168); tests a stand-in */
-  capture?: (tmux: string) => Promise<string | { visible: string; paneId?: string }>
+  capture?: (tmux: string) => Promise<string | ({ visible: string } & PickerPin)>
   /** WO-197: every look at a pane (skipped ones too: they are captured for this), the menu on it now or null, when it was captured. A pane that could
    *  not be read is not reported. The daemon closes the Onsen Actions of what is no longer on the screen from these */
-  observe?: (t: PickerTarget, picker: DetectedPicker | null, at: number) => void
+  observe?: (t: PickerTarget, picker: DetectedPicker | null, at: number, pin: PickerPin) => void
   /** 002y (X-1, 002x T7-R): who else owns this menu now (a name), or null. With lanes on, the main's limit menu in its wall episode is the lanes
    *  main-wall mechanism's (lanes.ts mainMenuOwned): it chooses the option that waits or continues, or puts the menu in front of Joey by re-arming
    *  it (rearmStartupPicker). An owned menu is not sent from here unless its owner re-armed it, and it is not marked surfaced (once the owner lets
@@ -321,7 +338,10 @@ export function startStartupPickerWatchdog(opts: {
 }): void {
   const pollMs = opts.pollMs ?? (Number(process.env.STARTUP_PICKER_POLL_MS) || 8_000)   // the env: tests only
   const fastMs = Math.min(pollMs, opts.fastMs ?? (Number(process.env.STARTUP_PICKER_FAST_MS) || 2_000))
-  const capture = opts.capture ?? capturePane
+  const capture = opts.capture ?? (async (tmux: string) => {
+    const paneId = await controlPaneId(tmux).catch(() => undefined)
+    return paneId ? { paneId, visible: await capturePane(paneId) } : ''
+  })
   const tick = async (only?: Set<string>): Promise<void> => {
     let targets: PickerTarget[] = []
     try { targets = await opts.listTargets() } catch { return }
@@ -334,10 +354,12 @@ export function startStartupPickerWatchdog(opts: {
       const pane = typeof look === 'string' ? look : look.visible
       if (!pane) continue
       const picker = detectStartupPicker(pane)
-      try { opts.observe?.(t, picker, at) } catch (e) { opts.log('warn', `startup picker observer failed: ${e}`) }
+      const pin = typeof look === 'string' ? {} : { paneId: look.paneId, mainSessionId: look.mainSessionId, mainPid: look.mainPid }
+      try { opts.observe?.(t, picker, at, pin) } catch (e) { opts.log('warn', `startup picker observer failed: ${e}`) }
       if (skipped) continue
       if (picker) {
-        if (!surfaced.get(t.tmux)) {
+        const episode = JSON.stringify([pin, picker.key, picker.question, picker.options])
+        if (surfaced.get(t.tmux) !== episode) {
           let by: string | null = null
           if (opts.owner && (!forced.has(t.tmux) || limitOptions(picker.options))) { try { by = opts.owner(t, picker, pane, typeof look === 'string' ? undefined : look.paneId) } catch (e) { opts.log('warn', `startup picker owner check failed (${e}); the watchdog sends it`) } }
           if (by) {
@@ -345,28 +367,30 @@ export function startStartupPickerWatchdog(opts: {
             continue
           }
           deferred.delete(t.tmux)
-          surfaced.set(t.tmux, true)
+          surfaced.set(t.tmux, episode)
           const seen = sentGeneric.get(t.tmux) ?? new Set<string>()
-          if (lanesMenuRules && picker.key.startsWith('generic-') && seen.has(picker.key) && !forced.has(t.tmux)) {
+          if (lanesMenuRules && picker.key.startsWith('generic-') && seen.has(episode) && !forced.has(t.tmux)) {
             opts.log('info', `${describePicker(picker, t.tmux)} — already sent to TG once on this pane; not sent again`)
             continue
           }
           forced.delete(t.tmux)
-          if (picker.key.startsWith('generic-')) { seen.add(picker.key); if (seen.size > 200) seen.clear(); sentGeneric.set(t.tmux, seen) }
+          if (picker.key.startsWith('generic-')) { seen.add(episode); if (seen.size > 200) seen.clear(); sentGeneric.set(t.tmux, seen) }
           opts.log('warn', `${describePicker(picker, t.tmux)} — surfacing to TG`)
+          const tag = randomUUID()
+          buttonsFor.set(t.tmux, { tag, menu: picker, paneId: pin.paneId })
           opts.surface({
             title: `${picker.title}\n（${t.label}）點下面選項，我幫你選：`,
             buttons: picker.options.map((label, i) => ({
               text: `${i + 1}. ${label}`,
-              callback_data: pickerCallback(t.tmux, picker.key, i),
+              callback_data: pickerCallback(t.tmux, tag, i),
             })),
-            picker: { tmux: t.tmux, label: t.label, key: picker.key, title: picker.title, options: picker.options },
+            picker: { ...picker, ...pin, tmux: t.tmux, label: t.label },
           })
         }
       } else if (deferred.delete(t.tmux)) {
         opts.log('info', `startup picker cleared on pane ${t.tmux} (its owner dealt with it)`)
       } else if (surfaced.get(t.tmux)) {
-        surfaced.set(t.tmux, false) // episode over — re-arm
+        surfaced.delete(t.tmux); buttonsFor.delete(t.tmux)
         opts.log('info', `startup picker cleared on pane ${t.tmux}`)
       }
     }
@@ -417,16 +441,18 @@ export async function handleStartupPickerCallback(
 
   // Confirm the SAME picker is still on the pane (guards a stale tap driving a
   // different picker or the normal prompt).
-  const id = await controlPaneId(target.tmux)
-  const pane = await captureOrThrow(id)
-  const live = detectStartupPicker(pane)
-  if (!live || hash6(live.key) !== keyHash) {
+  const saved = buttonsFor.get(target.tmux)
+  const id = await controlPaneId(target.tmux).catch(() => undefined)
+  if (!saved || hash6(saved.tag) !== keyHash || !id || saved.paneId !== id) {
     await reply(`⚠️ 這個選單已經不在了（可能已在別處選過、逾時、或畫面已變）— 沒有動作。看一下 ${target.label} 現在的畫面`)
     return true
   }
 
-  const res = await driveStartupPicker(id, idx, live.key)
-  if (res !== 'gone') { try { pressed?.(target.tmux, live.key, idx, res) } catch {} }
+  const res = await driveStartupPicker(id, idx, saved.menu.key, async pane => {
+    if (buttonsFor.get(target.tmux) !== saved || await controlPaneId(target.tmux) !== id) return ''
+    return captureOrThrow(pane)
+  }, saved.menu)
+  if (res === 'ok') { try { pressed?.(target.tmux, saved.menu.key, idx, res) } catch {} }
   await reply(
     res === 'ok' ? `✅ 已選好，claude 繼續了（${target.label}）`
     : res === 'gone' ? `⚠️ 剛要選時選單已消失（可能同時在別處被選掉）— 沒有動作`

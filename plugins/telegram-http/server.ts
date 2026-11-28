@@ -83,7 +83,7 @@ import { parseFleetConfig } from './fleet-config.ts'
 // the main: the tg daemon's delivery ledger (lanes-main.ts) does, through notifySession below.
 import * as Lanes from './lanes.ts'
 import { topicLink } from './lanes-topics.ts'
-import { driveLimitPicker, startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
+import { driveLimitPicker, startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, samePicker, type SurfaceSpec, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities } from './entities.ts'
 import { FORWARDERS, bearerIdentity, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
@@ -1910,7 +1910,7 @@ async function applyPermissionControl(p: PermPrompt, h: Onsen.ActionHandle, c: O
 //    is over already and never touched (OnsenActions.cancel does nothing on one applied). A menu asked about from here is cancelled the same way when
 //    another menu or none (two looks) is on its pane. Roamer targets: only menus (their permission prompts are not tied to a pane here)
 /** a menu as the relay found it (startup-picker.ts SurfaceSpec.picker) */
-type PickerSpec = { tmux: string; label: string; key: string; title: string; options: string[] }
+type PickerSpec = NonNullable<SurfaceSpec['picker']>
 type PickerAsk = PickerSpec & { h: Onsen.ActionHandle; opened: number; ended: boolean; pressing?: boolean }
 /** tmux → the menu on it this daemon asked about in Onsen (the newest) */
 const pickerAsks = new Map<string, PickerAsk>()
@@ -1956,7 +1956,7 @@ function openPickerAsk(pk: PickerSpec, title: string): void {
   if (!acts?.on) return
   const had = pickerAsks.get(pk.tmux)
   if (had && !had.ended) {
-    if (had.key === pk.key) return                                       // the same menu, asked already
+    if (had.paneId === pk.paneId && had.mainSessionId === pk.mainSessionId && had.mainPid === pk.mainPid && samePicker(had, pk)) return                                       // the same menu, asked already
     had.ended = true
     acts.cancel(had.h, '畫面換了一個選單，這個已經不在了，沒有按')
   }
@@ -1975,13 +1975,29 @@ function openPickerAsk(pk: PickerSpec, title: string): void {
 async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen.ActionControl): Promise<boolean> {
   const acts = onsenActions!
   const idx = /^\d{1,2}$/.test(c.option_id) ? Number(c.option_id) - 1 : -1
-  if (pa.ended || pa.pressing) { acts.cancel(h, '選單已經不在畫面上了，沒有按'); return false }
+  if (pa.pressing) return false
+  if (pa.ended) { acts.cancel(h, '選單已經不在畫面上了，沒有按'); return false }
   if (idx < 0 || idx >= pa.options.length) { acts.cancel(h, `不認得的選項 ${c.option_id}，沒有按`); return false }
   pa.pressing = true
   let res: 'ok' | 'gone' | 'stuck' = 'gone'
   // WO-168: the own pane is read through the one capture (pane-look), before and after the keys. A pane that could not be read before them is not taken
   // for a menu that went away: nothing pressed, the answer said so, and the menu is looked at again (re-armed: asked anew if it is still there)
-  try { res = await driveStartupPicker(await controlPaneId(pa.tmux), idx, pa.key, ownLookFor(pa.tmux)) }
+  try {
+    if (pa.paneId) {
+      const own = ownPaneReader && pa.tmux === ownPaneTmux
+      const capture = async (id: string) => {
+        if (!own) return await controlPaneId(pa.tmux) === id ? capturePane(id) : ''
+        const live = await ownControlLook(0)
+        if (!live) throw Error('找不到主對話那一格')
+        return live.paneId === id && live.mainSessionId === pa.mainSessionId && live.mainPid === pa.mainPid ? live.visible : ''
+      }
+      if (own && CONNECTOR && !await ownControlLook(0)) {
+        await ownerSay('system:control', '🕐 找不到主對話那一格，正在等原來的選單。')
+        while (!pa.ended && !await ownControlLook(0)) await Bun.sleep(1000)
+      }
+      if (!pa.ended) res = await driveStartupPicker(pa.paneId, idx, pa.key, capture, pa)
+    }
+  }
   catch (e) {
     pa.ended = true; pa.pressing = false
     log('warn', `startup picker '${pa.key}' on pane ${pa.tmux}: ${c.option_id} pressed in Onsen (action ${c.action_id}), but the pane could not be read: nothing pressed; looked at again (${e})`)
@@ -1995,8 +2011,13 @@ async function applyPickerControl(pa: PickerAsk, h: Onsen.ActionHandle, c: Onsen
     acts.cancel(h, '選單已經不在畫面上了（在別處選過、逾時、或畫面已變），沒有按')
     return false
   }
+  if (res === 'stuck') {
+    acts.cancel(h, '送出後未能確認選擇，請核對目前畫面')
+    rearmStartupPicker(pa.tmux)
+    return false
+  }
   acts.applied(h, { at: new Date().toISOString() })
-  log('info', `startup picker '${pa.key}' on pane ${pa.tmux}: 「${pa.options[idx]}」 pressed in Onsen (action ${c.action_id})${res === 'stuck' ? '; the menu is still up' : ''}`)
+  log('info', `startup picker '${pa.key}' on pane ${pa.tmux}: 「${pa.options[idx]}」 pressed in Onsen (action ${c.action_id})`)
   return true
 }
 /** a Telegram tap on the relay's buttons pressed option idx of this menu: its Action is resolved by the presser, then applied */
@@ -2008,14 +2029,14 @@ function pickerPressedHere(tmux: string, key: string, idx: number, member: strin
 }
 /** tmux → the menu on it at the last look (null: none), since when that menu (or none) has been there, the looks in a row without one */
 const paneLooks = new Map<string, { key: string | null; perm: boolean; since: number; absent: number[] }>()
-function paneObserved(t: PickerTarget, picker: DetectedPicker | null, at: number): void {
+function paneObserved(t: PickerTarget, picker: DetectedPicker | null, at: number, pin: Pick<PickerSpec, 'paneId' | 'mainSessionId' | 'mainPid'>): void {
   const key = picker?.key ?? null, was = paneLooks.get(t.tmux)
   if (t.tmux === ownPaneTmux && key !== releasedLimitKey) releasedLimitKey = null
   const look = { key, perm: !!picker && permissionShaped(picker.options), since: was && was.key === key ? was.since : at,
     absent: key ? [] : [...(was?.absent ?? []), at].slice(-4) }
   paneLooks.set(t.tmux, look)
   const pa = pickerAsks.get(t.tmux)
-  if (pa && !pa.ended && !pa.pressing && ((key && key !== pa.key) || look.absent.length >= 2)) {
+  if (pa && !pa.ended && !pa.pressing && ((picker && (!samePicker(pa, picker) || pa.paneId !== pin.paneId || pa.mainSessionId !== pin.mainSessionId || pa.mainPid !== pin.mainPid)) || look.absent.length >= 2)) {
     pa.ended = true
     log('info', `startup picker '${pa.key}' on pane ${t.tmux}: ${key ? 'another menu is up now' : 'no menu on the screen any more'}; its Action is cancelled`)
     onsenActions?.cancel(pa.h, key ? '畫面換了一個選單，這個已經不在了，沒有按' : '選單已經不在畫面上了（在畫面上選過，或逾時），沒有按')
@@ -4268,7 +4289,7 @@ if (CONNECTOR && ownPaneTmux) {
       const transcript = Lanes.mainTranscriptFile(dir)
       if (transcript && basename(transcript) === sid + '.jsonl') return { sessionId: sid, pid: Number(g.pid), transcript }
     }
-    const entry = registry.modelMain(sid, boundModelMain?.sessionId ?? null)
+    const entry = registry.modelMain(sid)
     if (!entry || !/^[\w-]+$/.test(entry.sessionId)) return null
     return { sessionId: entry.sessionId, pid: entry.pid, transcript: join(dir, entry.sessionId + '.jsonl'),
       paneId: /(?:^|[.:])(%\d+)$/.exec(entry.tmux ?? '')?.[1] }

@@ -11,7 +11,7 @@
 //   owner      a system warning goes `to` the owner (ONSEN_OWNER); with none set and none mapped: one error, /healthz connector.owner null, no Action
 // In every test the Bot API stand-in sees nothing and bot_api_refused stays {}.
 import { test, expect, beforeAll, afterAll } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
@@ -57,10 +57,15 @@ beforeAll(async () => {
   onsen.st.bridge.k = { on: true, delayMs: 50, next: 3000 }
   writeFileSync(join(root, 'cred-k'), CRED.k + '\n'); writeFileSync(join(root, 'cred-n'), CRED.n + '\n')
   apiK = startBotApiMock({}, { pollHoldMs: 200 }); apiN = startBotApiMock({}, { pollHoldMs: 200 })
+  const reg = join(root, 'sessions')
+  mkdirSync(reg)
+  const [id,pid] = tm('display-message','-p','-t',pane,'#{pane_id} #{pane_pid}').stdout.trim().split(' ')
+  writeFileSync(join(reg, pid+'.json'), JSON.stringify({pid:Number(pid), sessionId:'registered-main', cwd:join(root,'k','ws'),
+    kind:'interactive', status:'idle', procStart:'fixture', tmux:pane+':'+id}))
   const env = { ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: '/nonexistent/claude', TELEGRAM_BOT_TOKEN: '',
     ONSEN_BRIDGE: 'adam' }
   ;[k, n] = await Promise.all([
-    startTgDaemon(apiK, join(root, 'k'), JOEY, { ...env, ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-k'), CHANNEL_BOT_TMUX_SESSION: pane, TMUX_TMPDIR: sock,
+    startTgDaemon(apiK, join(root, 'k'), JOEY, { ...env, ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-k'), CHANNEL_BOT_TMUX_SESSION: pane, TMUX_TMPDIR: sock, ONSEN_SESSIONS_DIR:reg,
       SYSTEM_ALERT_FORWARD: '1' }, h => h?.ok === true),
     // no ONSEN_OWNER, and access.json's person (1828) maps to no Onsen member (TG_MEMBERS): no owner
     startTgDaemon(apiN, join(root, 'n'), JOEY, { ...env, GENESIS_LANES: '0', ONSEN_CREDENTIAL_FILE: join(root, 'cred-n') }, h => h?.ok === true),
@@ -309,3 +314,38 @@ test('8. no owner (no ONSEN_OWNER, access.json maps to no member): one error lin
   expect(n.log().split('\n').filter(l => l.includes('has no owner: ONSEN_OWNER is not set')).length).toBe(1)
   expect(apiN.calls).toEqual([]); expect((await health(n)).connector.bot_api_refused).toEqual({})
 })
+
+test('old pull delivers both same-second choices and waits for an unambiguous main before /clear', async () => {
+  const [main] = tm('list-panes','-t',pane,'-F','#{pane_id}').stdout.trim().split('\n')
+  const [split,pid] = tm('split-window','-h','-t',pane,'-P','-F','#{pane_id} #{pane_pid}','cat').stdout.trim().split(' ')
+  const candidate = join(root,'sessions',pid+'.json')
+  writeFileSync(candidate, JSON.stringify({pid:Number(pid), sessionId:'another-main', cwd:k.ws, kind:'interactive',
+    status:'idle', procStart:'fixture', tmux:pane+':'+split}))
+  tm('send-keys','-t',split,'draft-in-focused-split')
+  const snapshot = (id: string) => tm('capture-pane','-p','-t',id).stdout
+  const before = snapshot(main), draft = snapshot(split), offset = said().length
+  const manifest = join(k.ws,'.cc-agent.json')
+  writeFileSync(manifest,JSON.stringify({model:'claude-fable-5-2',tmux_session:pane}))
+  const inbox = await startTgDaemon(apiK,join(root,'inbox'),JOEY,{ CHANNEL_INBOX_ONLY:'1', AGENT_INBOX_SELF:'k', ONSEN_PULL:'k',
+    GENESIS_LANES:'0', ONSEN_TAKE:'0', ONSEN_PULL_WAIT_S:'1', ONSEN_PERSON_FORWARD_GAPS_MS:'500,2000,3000',
+    LANES_TG_PORT:String(k.port), MCP_TOKEN_DIR:join(root,'k','tok'), ONSEN_BASE:`http://127.0.0.1:${onsen.port}/api/onsen`,
+    ONSEN_CREDENTIAL_FILE:join(root,'cred-k'), AGENT_INBOX_REGISTRY:join(root,'inbox-registry.json') })
+  try {
+    const sent_at = new Date(Math.floor(Date.now()/1000)*1000).toISOString()
+    const put = (n: number, text: string) => onsen.put('k','person_message',cmd(n,text,{sent_at}),'old:'+n)
+    put(3001,'/model opus'); const second = put(3002,'回到登記')
+    expect(await until(() => !!onsen.inbox.find(i => i.who==='k' && i.seq===second)?.acked,10000)).toBe(true)
+    const m = JSON.parse(readFileSync(manifest,'utf8'))
+    expect(m.model_decision_id).toBe('9002'); expect(m).not.toHaveProperty('model_override')
+    expect(said().slice(offset).map(x=>x.body)).toEqual([expect.stringContaining('等完就換 opus'),expect.stringContaining('等完就換 claude-fable-5-2')])
+    const third = put(3003,'/clear')
+    const waits = () => said().slice(offset).filter(x => x.sender==='system:control' && x.body.includes('找不到主對話那一格'))
+    expect(await until(()=>waits().length===1,8000)).toBe(true)
+    await sleep(800)
+    expect(snapshot(main)).toBe(before); expect(snapshot(split)).toBe(draft)
+    rmSync(candidate)
+    expect(await until(() => !!onsen.inbox.find(i=>i.seq===third && i.who==='k')?.acked,45000)).toBe(true)
+    expect(snapshot(main)).toContain('/clear'); expect(snapshot(split)).toBe(draft)
+    expect(waits()).toHaveLength(1); expect(apiK.calls).toHaveLength(0)
+  } finally { await inbox.stop(); rmSync(candidate,{force:true}); tm('kill-pane','-t',split) }
+}, 70000)

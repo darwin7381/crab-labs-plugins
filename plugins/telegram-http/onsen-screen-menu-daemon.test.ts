@@ -36,6 +36,7 @@ setInterval(() => {
 }, 100)
 process.stdin.setRawMode(true); process.stdin.resume()
 process.stdin.on('data', (b: Buffer) => {
+  appendFileSync(outFile + '.keys', b)
   const s = b.toString('latin1')
   if (!menu) return
   if (s.includes('\\x1b[B') || s.includes('\\x1bOB')) { cur = Math.min(cur + 1, menu.options.length - 1); draw(); return }
@@ -217,4 +218,39 @@ test('2e off the connector: a menu: Telegram as before and its Action; a tap in 
   expect(calls('p', a.id, 'resolve')[0]!.body).toMatchObject({ option_id: '3', expected_version: 1, resolved_by: 'joey' })
   await sleep(1500)
   expect(calls('p', a.id, 'cancel')).toHaveLength(0)
+}, 30000)
+
+test('an Action for one question never drives identical labels after a question or main pane changes', async () => {
+  const p = panes.c, reg = join(root,'sessions')
+  const [main,pid] = tm('display-message','-p','-t',p.name,'#{pane_id} #{pane_pid}').stdout.trim().split(' ')
+  const original = join(reg,pid+'.json'), row = JSON.parse(readFileSync(original,'utf8'))
+  const other = {name:p.name,menu:join(root,'split-menu.json'),out:join(root,'split-chosen.jsonl')}
+  const [split,spid] = tm('split-window','-h','-t',main,'-P','-F','#{pane_id} #{pane_pid}',process.execPath,join(root,'fake-tui.ts'),other.menu,other.out).stdout.trim().split(' ')
+  const keys = (q: Pane) => existsSync(q.out+'.keys') ? readFileSync(q.out+'.keys').length : 0
+  try {
+    for (const rebind of [false,true]) {
+      const prior = new Set(onsen.actions.keys()), labels = ['A','B']
+      draw(p,'input-'+rebind,'選哪個輸入檔？',labels)
+      const action = () => made('c',a=>!prior.has(a.id) && a.summary.includes('選哪個輸入檔'))[0]
+      expect(await until(()=>!!action(),8000)).toBe(true)
+      const a = action()!, press = onsen.press(a.id,'2')
+      if (rebind) {
+        writeFileSync(join(reg,spid+'.json'), JSON.stringify({...row,pid:Number(spid),sessionId:'different-main',tmux:p.name+':'+split}))
+        rmSync(original)
+      }
+      draw(rebind ? other : p,'output-'+rebind,'選哪個輸出檔？',labels)
+      const id = rebind ? split : main
+      expect(await until(()=>tm('capture-pane','-p','-t',id).stdout.includes('選哪個輸出檔'),3000)).toBe(true)
+      const counts = [keys(p),keys(other)]
+      expect(await control(conn,press)).toBe(202)
+      expect(await until(()=>calls('c',a.id,'cancel').length>0,5000)).toBe(true)
+      expect(calls('c',a.id,'applied')).toHaveLength(0)
+      expect([keys(p),keys(other)]).toEqual(counts)
+      expect(tm('capture-pane','-p','-t',id).stdout).toContain('選哪個輸出檔')
+      await sleep(600)
+    }
+  } finally {
+    writeFileSync(original, JSON.stringify(row)); rmSync(join(reg,spid+'.json'),{force:true})
+    tm('kill-pane','-t',split)
+  }
 }, 30000)

@@ -364,7 +364,7 @@ export function transcriptMtime(projectsDir: string | null | undefined): number 
 }
 
 // ---------------------------------------------------------------- tmux
-export interface PaneInfo { cmd: string; inMode: boolean; path: string; paneId?: string }
+export interface PaneInfo { cmd: string; inMode: boolean; path: string; paneId?: string; mainSessionId?: string; mainPid?: number }
 export interface Tmux {
   /** WO-168: roamer panes only when the officer has its own pane's reader (OfficerDeps.ownPane): the own pane is read through the record's one capture */
   capture(target: string, scrollback?: number): Promise<string | null>
@@ -753,6 +753,7 @@ const NO_CONFIG: Config = { enabled: [], dry_keys: false, test_targets: {}, test
 interface Rec { action: string; t: number; askId?: string; resolved?: boolean | null }
 interface PaneState { hash: string; state: State; since: number; rec: Rec | null; attendedLogged?: boolean }
 interface Ask {
+  target?: string
   /** WO-168: program, a question the program asks with no model (a re-arm another program promised Joey; the usage-limit menu's rule) */
   id: string; tmux: string; label: string; host: string; hash: string; created: string; kind: 'ask_joey' | 'unreadable' | 'program'; test?: boolean
   reason: string; text: string; options: Array<{ button: string; keys: string[] | null; means?: string
@@ -882,6 +883,14 @@ type Look = { state: State; hash: string; lines: string[]; info: PaneInfo; pane:
   full?: string; screenHash?: string | null; menu?: MenuSeen | null
   /** WO-168 (own pane): the record's detail.input_typed (null: not known) */
   typed?: boolean | null } | null
+
+/** Bind a decision to the full question and ordered labels. Moving the cursor is part of applying the choice. */
+function pressTarget(l: NonNullable<Look>): string | undefined {
+  if (!l.info.paneId) return undefined
+  const question = l.menu ? [l.menu.question, l.menu.options.map(o => [o.n, o.text])] :
+    l.pane.split('\n').map(line => line.trim().replace(/^[❯›▶>]\s*(?=\d+\.)/, ''))
+  return createHash('sha256').update(JSON.stringify([l.info.paneId, l.info.mainSessionId, l.info.mainPid, question])).digest('hex')
+}
 
 export class DutyOfficer {
   readonly dir: string
@@ -1039,7 +1048,7 @@ export class DutyOfficer {
     let l: PaneLook | null = null
     try { l = await own.look(maxAgeMs) } catch { l = null }
     if (!l) return null
-    const info: PaneInfo = { cmd: l.cmd, inMode: l.inMode, path: l.path, paneId: l.paneId }
+    const info: PaneInfo = { cmd: l.cmd, inMode: l.inMode, path: l.path, paneId: l.paneId, mainSessionId: l.mainSessionId, mainPid: l.mainPid }
     const lines = tailLines(l.visible)
     const extra = new Set([...this.extra, ...this.config().claude_cmds])
     let rec: ReturnType<OwnPane['recordOf']> = null
@@ -1307,36 +1316,40 @@ export class DutyOfficer {
 
   /** Press `keys` if the screen is still the one that was judged; returns the screen afterwards. */
   /** WO-168: `screenHash`, the record's screen hash the decision was made on (the own pane): the screen must still be that one too */
-  private async pressKeys(tmux: string, hash: string, keys: string[], dry: boolean, byJoey = false, screenHash: string | null = null): Promise<{ ok: false; now: Look; off?: boolean; attended?: boolean } | { ok: true; after: Look; leftMode: boolean; at: number
+  private async pressKeys(tmux: string, hash: string, keys: string[], dry: boolean, byJoey = false, screenHash: string | null = null, target?: string): Promise<{ ok: false; now: Look; off?: boolean; attended?: boolean } | { ok: true; after: Look; leftMode: boolean; at: number
     /** WO-97: the keys were sent a second time (the screen had not changed after the first) */
     retried?: boolean; waitedMs?: number }> {
     if (!this.stillOn(tmux)) return { ok: false, now: null, off: true }
     // Joey's tap on a button is his decision, not the duty officer's: a person at the terminal does not hold it back
     if (!byJoey && await this.attended(tmux) != null) return { ok: false, now: null, attended: true }
     const before = await this.look(tmux)
-    if (!before || before.hash !== hash || (screenHash != null && before.screenHash !== screenHash)) return { ok: false, now: before }
+    if (!before || pressTarget(before) !== target || before.hash !== hash || (screenHash != null && before.screenHash !== screenHash)) return { ok: false, now: before }
     if (dry) return { ok: true, after: before, leftMode: false, at: this.now() }
     const id = before.info.paneId ?? tmux
     let leftMode = false
     if (before.info.inMode) { await this.d.tmux.cancelMode(id); leftMode = true } // keys would go to copy mode
     const at = this.now()
-    const send = async (): Promise<void> => {
+    const send = async (): Promise<boolean> => {
       for (let i = 0; i < keys.length; i++) {
-        if (i) await this.sleep(this.L.keyGapMs)
+        if (i) {
+          await this.sleep(this.L.keyGapMs)
+          if (target) { const next = await this.look(tmux); if (!next || pressTarget(next) !== target) return false }
+        }
         await this.d.tmux.sendKey(id, KEYMAP[keys[i]])
       }
+      return true
     }
-    await send()
+    if (!await send()) return { ok: false, now: await this.look(tmux) }
     // WO-97 (Chiron 07:46Z; claude-kot 11-26 07:18Z, ask 67ecdc67: a /clear's screen changed 13 s after the Enter, the officer looked once at 2 s and told
     // Joey 「畫面沒變」): the screen is looked at until it changes, up to changeWaitMs. Unchanged, the screen is still the one judged: the same keys once
     // more (the first may only have picked the completion), and the same wait; only then is it unchanged
-    const moved = (x: Look): boolean => !x || x.info.paneId !== before.info.paneId || x.hash !== hash || x.state === 'IDLE' || x.state === 'WORKING' || (screenHash != null && x.screenHash !== screenHash)
+    const moved = (x: Look): boolean => !x || pressTarget(x) !== target || x.hash !== hash || x.state === 'IDLE' || x.state === 'WORKING' || (screenHash != null && x.screenHash !== screenHash)
     let after = await this.waitForChange(tmux, moved)
     let retried = false
     if (after && !moved(after) && this.stillOn(tmux)) {
       retried = true
       if (after.info.inMode) await this.d.tmux.cancelMode(id)
-      await send()
+      if (!await send()) return { ok: false, now: await this.look(tmux) }
       after = await this.waitForChange(tmux, moved)
     }
     return { ok: true, after, leftMode, at, retried, waitedMs: this.now() - at }
@@ -1359,7 +1372,7 @@ export class DutyOfficer {
     // WO-176 r4: the permission prompt it is about to press, taken now (the screen pressKeys checks is this one; the next prompt comes after the keys).
     // WO-168: that check is the officer's tail hash and the record's screen hash of the same look the bundle (and so the binding) was built from
     const bound = pane?.menu_kind === 'permission' ? this.bindPerm(t, bundle) : null
-    const r = await this.pressKeys(t.tmux, lk.hash, keys, dry, false, lk.screenHash ?? null)
+    const r = await this.pressKeys(t.tmux, lk.hash, keys, dry, false, lk.screenHash ?? null, pressTarget(lk))
     const base = { agent: t.label, tmux: t.tmux, step, choose: d.choose, keys, screen_hash: lk.hash }
     if (!r.ok && r.off) {
       this.event('aborted', { ...base, why: 'switched off before pressing' })
@@ -1427,7 +1440,7 @@ export class DutyOfficer {
   // ---- asking Joey
   private newAsk(t: Target, lk: NonNullable<Look>, kind: Ask['kind'], reason: string, text: string, options: Ask['options'], d: Decision | null,
     bundle?: Record<string, unknown>): Ask {
-    const ask: Ask = { id: randomBytes(4).toString('hex'), tmux: t.tmux, label: t.label, host: this.host, hash: lk.hash,
+    const ask: Ask = { id: randomBytes(4).toString('hex'), tmux: t.tmux, label: t.label, host: this.host, hash: lk.hash, target: pressTarget(lk),
       created: iso(this.now()), kind, ...(t.test ? { test: true } : {}), reason, text, options, decision: d, screen_tail: redact(lk.lines.join('\n')), messages: [], notified: [],
       ...(lk.screenHash ? { screen_hash: lk.screenHash } : {}) }
     // WO-176: this pane's menus are this agent's Actions: the ask gets one (made when it is first sent)
@@ -1671,7 +1684,7 @@ export class DutyOfficer {
     s.rec = { action: `program:${rule}`, t: this.now() }
     const dry = this.config().dry_keys
     {
-      const r = await this.pressKeys(t.tmux, lk.hash, keys, dry, false, lk.screenHash ?? null)
+      const r = await this.pressKeys(t.tmux, lk.hash, keys, dry, false, lk.screenHash ?? null, pressTarget(lk))
       if (!r.ok) {
         this.event('aborted', { agent: t.label, tmux: t.tmux, rule, keys, why: r.off ? 'switched off before pressing' : r.attended ? 'a person started typing before pressing' : 'screen changed before pressing' })
         this.setRec(t.tmux, lk.hash, null)
@@ -1735,7 +1748,7 @@ export class DutyOfficer {
     await this.sleep(2000)                                                // modal-guard's 2 s
     // the notice goes into the input box only: never typed into a menu (a digit there picks an option) or over text someone typed
     const x = await this.look(t.tmux)
-    if (!x || x.state !== 'IDLE' || x.typed === true || !this.d.tmux.sendText) {
+    if (!x || x.info.paneId !== lk.info.paneId || x.info.mainSessionId !== lk.info.mainSessionId || x.info.mainPid !== lk.info.mainPid || x.state !== 'IDLE' || x.typed === true || !this.d.tmux.sendText) {
       this.event('refusal_notice_skipped', { agent: t.label, tmux: t.tmux, why: !x ? 'pane unreadable' : x.state !== 'IDLE' ? `screen is ${x.state}` : x.typed ? 'text typed in the input box' : 'no way to type', tail: x?.lines ?? null })
       return
     }
@@ -1858,7 +1871,7 @@ export class DutyOfficer {
     const opt = a.options[idx]!
     this.busy.add(a.tmux)
     try {
-      const r = await this.pressKeys(a.tmux, a.hash, opt.keys!, false, true, a.screen_hash ?? null)
+      const r = await this.pressKeys(a.tmux, a.hash, opt.keys!, false, true, a.screen_hash ?? null, a.target)
       const who = typeof by === 'string' ? by : await by
       if (via === 'onsen') member = who === 'Onsen' ? null : who
       let result: string
