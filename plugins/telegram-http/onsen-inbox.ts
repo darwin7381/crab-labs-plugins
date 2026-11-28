@@ -38,7 +38,7 @@ export type Req = (method: 'GET' | 'POST', path: string, body?: unknown, timeout
 /** `kind` (WO-176): `action_control` (sender onsen, payload {action_id, option_id, version}, no text) is a press in Onsen for this agent's Telegram daemon,
  *  never handed to a session (server.ts controlPulled) */
 export type PullItem = { seq: number; sender: string; relay?: string | null; kind?: string; payload: Record<string, unknown>; at?: string; given?: number
-  dedupe?: string | null; dedupe_key?: string | null
+  call_id?: string | null; dedupe?: string | null; dedupe_key?: string | null
   /** Onsen 0.9.4: a relay passed on a name it could not verify (a BTCC console release); the daemon delivers it as verified=false */
   unverified?: boolean
   /** Onsen 0.9.3 / 0.12.0: the sender's facts (btcc_msg_id, run_id, ticket, alert, thread, op, form; WO-163: schedule, run, incident, conversation) */
@@ -197,7 +197,7 @@ export class OnsenPuller {
   readonly stats = { last_poll_at: null as string | null, polls: 0, taken: 0, delivered: 0, dup_dropped: 0, undelivered: 0, unkeyed: 0, replayed: 0,
     resets: 0, errors: 0, last_error: null as string | null, baseline: null as number | null, held: 0, held_then_delivered: 0 }
   /** deliver's `again`: the item was answered `later` before (a retry: its delivery may try once instead of its own retry series) */
-  constructor(readonly o: { req: Req; base: string; inbox: OnsenInbox; deliver: (it: PullItem, again?: boolean) => Promise<HandResult>; log: Log; host: string
+  constructor(readonly o: { req: Req; base: string; inbox: OnsenInbox; deliver: (it: PullItem, again?: boolean) => Promise<HandResult>; log: Log; host: string; drainOnly?: boolean
     waitS?: number; limit?: number; minBackoffMs?: number; maxBackoffMs?: number; now?: () => number; noCredentialRetryMs?: number; laterMs?: number }) {}
   private now(): number { return this.o.now ? this.o.now() : Date.now() }
 
@@ -268,6 +268,13 @@ export class OnsenPuller {
 
   /** one round: hand on what is pending, ack, one long poll, take and hand on what it gave, ack. Throws on any failure (the loop backs off). */
   async once(): Promise<void> {
+    if (this.o.drainOnly) {
+      await this.drain()
+      await this.ack()
+      if (!this.o.inbox.pending.length && this.o.inbox.ackedSeq === this.o.inbox.lastSeq) this.running = false
+      else await this.sleep(this.o.laterMs ?? LATER_MS)
+      return
+    }
     if (!this.o.inbox.based) { await this.baseline(); return }
     await this.drain()
     await this.ack()

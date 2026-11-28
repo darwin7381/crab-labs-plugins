@@ -56,6 +56,18 @@ export class ItemReceiver {
     for (const ref of refs ?? []) if (this.claims.owns(ref.onsen_item_id, ref.onsen_version)) this.claims.bind(ref.onsen_item_id, session, turn, registrySession)
   }
 
+  async receiveForSession(refs: ItemRef[], hook = false, binding = false, onGone?: (ids: Set<string>) => void,
+    lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined): Promise<ReceiveResult> {
+    const result = await this.receive(refs, hook, binding || 'main-retry', onGone, lateOutcome)
+    for (const id of result.given) {
+      const check = await this.claims.checkMainCall(id)
+      if (check === 'open') continue
+      result.given.delete(id)
+      if (typeof check === 'object') { result.gone.add(id); onGone?.(new Set([id])) }
+    }
+    return result
+  }
+
   async receive(refs: ItemRef[], hook = false, binding: boolean | 'main-retry' = false, onGone?: (ids: Set<string>) => void,
     lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined, forMain = false): Promise<ReceiveResult> {
     const result = empty()

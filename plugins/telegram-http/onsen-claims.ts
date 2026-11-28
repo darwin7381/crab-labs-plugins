@@ -23,7 +23,7 @@ function sameState(before: ReceivingState, now: ReceivingState): boolean {
 const localSession = (row: Claim) => row.registry_session ?? row.session_id
 type Done = { item_id: string; claim_id: string; at: number; version?: number }
 type Spool = {
-  cfg: { agent: string }
+  cfg: { agent: string; log?: (level: 'info', message: string) => void }
   recordItemReport(line: ItemReport, schedule?: { mainSession?: string }): boolean
   recordCall(line: ItemResultLine): boolean
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean
@@ -299,6 +299,7 @@ export class Claims implements ClaimStore {
     }
     const note = `Call 已不在（${row.call_id}，${check.final}）`
     this.report(id, 'completed', { note }, false)
+    this.spool.cfg.log?.('info', note + '，Item ' + id + ' 未交進對話')
     return { ...check, note }
   }
   report(id: string, outcome: Outcome, fields: ReportFields = {}, expectReceipt = true): boolean {

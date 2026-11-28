@@ -57,6 +57,10 @@ export class TakeMode {
   private stopped = false
   private timer?: ReturnType<typeof setTimeout>
   private reason = ''
+  beforeFirstTake?: () => Promise<boolean>
+  legacyModeKnown = false
+  private drained = false
+  private readonly drainFile?: string
   private readonly modeFile?: string
   private offset = 0
   readonly now = () => Date.now() + this.offset
@@ -68,6 +72,9 @@ export class TakeMode {
     this.connector = typeof machine === 'string' ? machine + '/' + member : connectorId(machine.stateDir, member)
     if (typeof machine !== 'string') {
       this.modeFile = join(machine.stateDir, 'onsen', 'take-member')
+      this.drainFile = join(machine.stateDir, 'onsen', 'legacy-drained')
+      try { this.drained = readFileSync(this.drainFile, 'utf8') === member }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
       try { this.active = readFileSync(this.modeFile, 'utf8') === member }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
     }
@@ -89,6 +96,7 @@ export class TakeMode {
     const probe = await deliveryMode(this.req, this.path, this.connector, this.active)
     if (this.stopped) return
     this.checking = false
+    this.legacyModeKnown = probe.take || probe.mode === 'not_current_connector' || [400, 404, 409].includes(probe.status ?? 0)
     if (probe.mode === 'not_current_connector') {
       this.rememberMode(true)
       this.pause(probe.mode, 45_000)
@@ -100,7 +108,26 @@ export class TakeMode {
       return
     }
     this.rememberMode(probe.take)
-    if (!this.active) { this.pause('mode probe: ' + (probe.status ? 'HTTP ' + probe.status : 'no response'), 60_000); return }
+    if (!this.active) {
+      if (this.legacyModeKnown && this.drained && this.drainFile) { unlinkSync(this.drainFile); this.drained = false }
+      this.pause('mode probe: ' + (probe.status ? 'HTTP ' + probe.status : 'no response'), 60_000)
+      return
+    }
+    if (!this.drained && this.beforeFirstTake) {
+      this.checking = true
+      try {
+        if (!await this.beforeFirstTake()) { this.pause('等待舊路在途交付及 ACK', 2000); return }
+        if (this.stopped) return
+        if (this.drainFile) {
+          const tmp = this.drainFile + '.' + process.pid
+          writeFileSync(tmp, this.member, { mode: 0o600 })
+          renameSync(tmp, this.drainFile)
+        }
+        this.drained = true
+        this.log('舊路在途已清空')
+      } catch (e) { this.pause('無法確認舊路在途已清空：' + e, 2000); return }
+      this.checking = false
+    }
     if (Number.isFinite(probe.asOf)) this.offset = probe.asOf - Date.now()
     clearTimeout(this.timer)
     this.timer = undefined

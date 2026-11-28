@@ -390,7 +390,7 @@ function meshAuth(url: string | null = null): Record<string, string> {
 }
 
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
-  dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER, takingItems: () => takeModeActive(takeMode), record: Onsen.recordFor(process.env, ONSEN_AGENT),
+  dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER, legacyModeKnown: () => !takeMode || takeMode.legacyModeKnown, takingItems: () => takeModeActive(takeMode), record: Onsen.recordFor(process.env, ONSEN_AGENT),
   credential: () => credentialFor(ONSEN_BASE, () => readCredentialFile(telegramMeshFile)), credentialWhere: ONSEN_CRED_FILE || telegramMeshFile, log,
   joeyChat: () => { try { return String(loadAccess().allowFrom[0] ?? '') } catch { return '' } },
 })
@@ -425,6 +425,16 @@ if (ONSEN_TAKE_ON) {
         if (!ROAMER) Lanes.deliveryModeChanged()
         registryStatusChanged?.()
       }, (line, level = 'info') => log(level, line), { stateDir: STATE_DIR })
+    if (!ROAMER) takeMode.beforeFirstTake = async () => {
+      const port = Number(process.env.LANES_INBOX_PORT)
+      if (port) {
+        const res = await fetch('http://127.0.0.1:' + port + '/healthz', { redirect: 'error', signal: AbortSignal.timeout(2000) })
+        const pull = res.ok && (await res.json()).onsen_pull
+        if (pull?.member !== ONSEN_AGENT || !pull.drained) return false
+      }
+      if (onsen.legacyPending()) await onsen.syncNow()
+      return !onsen.legacyPending()
+    }
     itemClaims = new Claims(join(STATE_DIR, 'onsen', 'claims.json'), onsen, ROAMER ? () => itemPeek!.reset() : Lanes.offerMissed, () => registryStatusChanged?.(),
       takeMode.now, ROAMER ? undefined : Lanes.unboundOutcome, t => roamerItems?.stateOf(t))
     if (ROAMER) itemClaims.upgradeCarrier(machineName() + '/' + ONSEN_AGENT, takeMode.connector)
@@ -2172,12 +2182,13 @@ function maybeAutoAckScheduled(runId: string | undefined): void {
 const ONSEN_PULL_ON = INBOX_ONLY && switchOn(process.env.ONSEN_PULL, INBOX_SELF)
 const ONSEN_SEND_ON = INBOX_ONLY && switchOn(process.env.ONSEN_SEND, INBOX_SELF)
 const onsenInbox: OnsenInbox | null = INBOX_ONLY ? new OnsenInbox({ file: join(STATE_DIR, 'onsen-inbox.json'), log }) : null
-const onsenReq = ONSEN_PULL_ON || ONSEN_SEND_ON ? (() => {
+const drainOldInbox = !!onsenInbox && !ONSEN_PULL_ON && (onsenInbox.pending.length > 0 || onsenInbox.lastSeq > onsenInbox.ackedSeq)
+const onsenReq = ONSEN_PULL_ON || ONSEN_SEND_ON || drainOldInbox ? (() => {
   const c = new Onsen.OnsenClient({ dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: INBOX_SELF, record: false,
     credential: () => credentialFor(ONSEN_BASE, () => readOwnCredential(STATE_DIR)), log })
   return (m: 'GET' | 'POST', path: string, b?: unknown, t?: number) => c.request(m, path, b, t)
 })() : null
-const onsenPuller: OnsenPuller | null = ONSEN_PULL_ON && onsenReq && onsenInbox ? new OnsenPuller({ req: onsenReq, base: ONSEN_BASE, inbox: onsenInbox,
+const onsenPuller: OnsenPuller | null = (ONSEN_PULL_ON || drainOldInbox) && onsenReq && onsenInbox ? new OnsenPuller({ drainOnly: drainOldInbox, req: onsenReq, base: ONSEN_BASE, inbox: onsenInbox,
   deliver: (it, again) => deliverPulled(it, again), log, host: (process.env.ONSEN_HOST ?? '').trim() || hostname().replace(/\.local$/, ''),
   ...(Number(process.env.ONSEN_PERSON_RETRY_MS) > 0 ? { laterMs: Number(process.env.ONSEN_PERSON_RETRY_MS) } : {}),   // WO-194 A.2: tests only
   ...(process.env.ONSEN_PULL_WAIT_S ? { waitS: Number(process.env.ONSEN_PULL_WAIT_S) } : {}),
@@ -5224,6 +5235,16 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
   if (result === 'later') throw new Error('peer delivery did not reach the router for ' + row.id)
 }
 async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promise<HandResult> {
+  const call = it.call_id ?? it.payload.call_id
+  if (!item && call && String(it.refs?.call ?? '') !== String(call) && onsenReq) {
+    const r = await onsenReq('GET', '/v1/calls/' + encodeURIComponent(String(call)), undefined, 2000).catch(() => null)
+    const state = r?.status === 404 ? 'http_404' : r?.status === 200 ? r.json?.data?.state : undefined
+    if (['completed', 'failed', 'cancelled', 'expired', 'http_404'].includes(state)) {
+      log('info', 'Call 已不在（' + call + '，' + state + '），舊收件 ' + it.seq + ' 未交進對話')
+      return 'undelivered'
+    }
+    if (!['queued', 'accepted', 'running'].includes(state)) return 'later'
+  }
   // WO-176: Onsen's control item (a press in Onsen, no text) is for this agent's Telegram daemon, never for a session: no comms row, no router, no wake row
   if (it.kind === Onsen.ACTION_CONTROL_KIND) return controlPulled(it)
   // WO-194: a person's message Onsen gives this agent to deliver (person_message / person_edit) is its Telegram daemon's to deliver, never a peer message
@@ -5362,7 +5383,8 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         })(),
         // WO-151 3a / 3b: the Onsen pull (taken, handed on, duplicates dropped on either path) and this agent's sends into Onsen (WO-158: the only path)
         ...(INBOX_ONLY ? {
-          onsen_pull: { on: !!onsenPuller, ...(onsenPuller ? onsenPuller.health() : { last_seq: onsenInbox?.lastSeq ?? 0, acked_seq: onsenInbox?.ackedSeq ?? 0 }),
+          onsen_pull: { on: ONSEN_PULL_ON, member: INBOX_SELF, drained: (!ONSEN_PULL_ON || onsenPuller?.pausedForTake === true)
+              && onsenInbox?.pending.length === 0 && onsenInbox.lastSeq === onsenInbox.ackedSeq, ...(onsenPuller ? onsenPuller.health() : { last_seq: onsenInbox?.lastSeq ?? 0, acked_seq: onsenInbox?.ackedSeq ?? 0 }),
             keys: onsenInbox?.keyCount ?? 0, inject_dup_dropped: onsenInbox?.stats.inject_dup_dropped ?? 0 },
           onsen_send: { on: !!onsenSender, ...(onsenSender ? onsenSender.stats : {}) },
         } : {}),

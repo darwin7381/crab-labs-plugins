@@ -1321,7 +1321,7 @@ test('a disconnected main omits only its unbound claims and takes a new lease af
   expect(r.claims.renewable(true)).toContain(pending.id)
   expect(r.claims.renewable(false).sort()).toEqual([bound.id, lane.id].sort())
   const first = pending.claim!.id
-  r.f.change(pending.id, { state: 'waiting', claim: null })
+  r.f.advance(46_000)
   const next = await r.receiver.receive([itemRef(pending)], false, 'main-retry', undefined, undefined, true)
   expect(next.given.has(pending.id)).toBe(true)
   expect(pending.claim!.id).not.toBe(first)
@@ -2218,7 +2218,7 @@ test.each(['actual summary', 'verbatim missing-receipt sentence'])('a retaken sc
   expect(row.state).toBe('completed')
   const puts = r.f.calls.filter(c => c.path === '/v1/calls/' + call + '/state')
   expect(puts.map(c => c.body.result)).toEqual([result, result, result])
-  expect(puts.every(c => c.key === 'call:run:823:result')).toBe(true)
+  expect(puts.every(c => c.key === 'call:' + call + ':result')).toBe(true)
   expect(row.events?.at(-1)?.note).toBeNull()
 })
 
@@ -2246,7 +2246,7 @@ test('a completed schedule keeps the Call empty until its main files a late rece
   expect(restored.recordLateMainResult(run, session, real)).toBe(false)
   await restored.syncNow(true)
   await restored.syncNow(true)
-  expect(puts().map(c => [c.key, c.body.result])).toEqual([['call:run:824:result', real]])
+  expect(puts().map(c => [c.key, c.body.result])).toEqual([['call:' + call + ':result', real]])
   expect(r.f.scheduleCalls.get(call)!.result).toEqual(real)
   expect(restored.pendingBytes()).toBe(0)
   expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])

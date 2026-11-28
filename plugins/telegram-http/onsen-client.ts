@@ -413,6 +413,7 @@ export type OnsenConfig = {
   base: string
   agent: string
   roamer?: boolean
+  legacyModeKnown?: () => boolean
   takingItems?: () => boolean
   /** false (ONSEN_RECORD=0): nothing is recorded or synced; chat_history still asks Onsen */
   record: boolean
@@ -698,6 +699,13 @@ export class OnsenClient {
       for (const { line } of lines) if (line) yield line
       offset = lines[lines.length - 1]!.end
     }
+  }
+  legacyPending(): boolean {
+    for (const line of this.pendingLines()) {
+      if (line.k === 'ir' || line.k === 'item' || line.k === 'self' || line.k === 'c' && (line.takeResult || 'run_id' in line.r)) continue
+      return true
+    }
+    return false
   }
   hasItemReports(): boolean { return this.itemReports > 0 }
   private itemWriteAck?: (write: ItemWrite, row?: import('./onsen-items.ts').InboxItem) => void
@@ -1483,7 +1491,25 @@ export class OnsenClient {
           this.writeCursor(t.end); i++; continue
         }
         const id = c.call_id
-        const r = await this.put(`/v1/calls/${encodeURIComponent(id)}/state`, c.body, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
+        if (this.cfg.legacyModeKnown?.() === false) return
+        const path = '/v1/calls/' + encodeURIComponent(id) + '/state'
+        const put = (body: unknown) => this.put(path, body, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
+        let r = await put(c.body)
+        // In take mode a legacy state PUT may only record a fact. The Item's legacy ACK
+        // supplies completion; Core projects a completed Item with outcome failed as a failed Call.
+        const expected = c.body.state === 'failed' ? { outcome: 'failed' } : c.body.result
+        if (this.cfg.takingItems?.() && expected && r.status === 200) {
+          if (!r.json?.data?.result && !['cancelled', 'expired'].includes(r.json?.data?.state)) r = await put({ result: expected })
+          if (r.status === 200) {
+            const stored = r.json?.data?.result
+            if (['cancelled', 'expired'].includes(r.json?.data?.state)) {
+              this.cfg.log('info', '舊回報的 Call ' + id + ' 已經 ' + r.json.data.state)
+            } else if (r.json?.data?.state !== c.body.state || !stored ||
+                (stored.outcome ?? null) !== (expected.outcome ?? null) || (stored.body?.text ?? '') !== (expected.body?.text ?? '')) {
+              return this.fail('舊回報仍待確認：Call ' + id + ' 預期 ' + c.body.state + '，讀回 ' + r.json?.data?.state)
+            }
+          }
+        }
         if (r.status >= 200 && r.status < 300) {
           const st = r.json?.data?.state
           if (c.body.state && st && st !== c.body.state) this.stats.calls_unchanged++; else this.stats.calls_put++

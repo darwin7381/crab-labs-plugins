@@ -1133,6 +1133,7 @@ test('two hand-backs waiting across a restart take separate main turns and keep 
 test('a take router sends handoff and thread-stop notices to the original callers for Onsen to filter', async () => {
   const notices: Record<string, unknown>[] = []
   const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    if (new URL(req.url).pathname === '/healthz') return Response.json({ onsen_pull: { member: 'adam', drained: true } })
     if (req.method !== 'POST' || new URL(req.url).pathname !== '/lanes/send') return new Response(null, { status: 404 })
     notices.push(await req.json() as Record<string, unknown>)
     return Response.json({ delivered: true, msgId: 90000 + notices.length })
@@ -1948,14 +1949,13 @@ test.each(['missing', 'ended', 'forbidden', 'unavailable'])('only the main claim
 }, 18000)
 
 test('a peer receipt reaches its Call before the Item completes, including a retry after 202', async () => {
-  const summary = 'Verified the peer snapshot for the caller.'
+  const id = '8610', summary = 'Verified the peer snapshot for the caller.'
   const d = await daemon({}, 200, root => {
-    writeFileSync(join(root, 'receipt-input.json'), JSON.stringify({ outcome: 'done', summary }))
+    writeFileSync(join(root, 'receipt-input.json'), JSON.stringify({ call_id: id, outcome: 'done', summary }))
     const peers = join(root, 'peers.json')
     writeFileSync(peers, JSON.stringify({ eve: {} }))
     return { ...scriptedLane(root), LANES_WAKE_DECIDE: 'adam', AGENT_INBOX_REGISTRY: peers }
   })
-  const id = '8610'
   d.f.scheduleCalls.set(id, { id, run: '', result: null })
   d.f.resultStatuses.set(id, [202, 200])
   const row = d.f.add('peer-result', 'call', { from: 'eve', call_id: id, payload: { text: 'peer receipt', line: 'call', msg_id: 801, logged: true } })
@@ -1983,6 +1983,7 @@ for (const [callState, outcome, namedCall] of [
   const relays: string[] = []
   const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
     await req.text()
+    if (new URL(req.url).pathname === '/healthz') return Response.json({ onsen_pull: { member: 'adam', drained: true } })
     relays.push(new URL(req.url).pathname)
     return Response.json({ id: 762 })
   } })
@@ -1999,7 +2000,7 @@ for (const [callState, outcome, namedCall] of [
     return scriptedLane(root)
   })
   d.f.scheduleCalls.set(callId, { id: callId, run: runId, result: null })
-  const schedule = d.f.add('schedule', 'schedule', { from: 'scheduler', call_id: namedCall ? callId : null, refs: [{ kind: 'run', value: runId }],
+  const schedule = d.f.add('schedule', 'schedule', { from: 'scheduler', call_id: callId, refs: [{ kind: 'run', value: runId }],
     payload: { text: '[scheduled][check][run:762] C2 scheduled receipt', line: 'call', run_id: '762', frequency: 'high' } })
   await waitFor(() => d.f.history.some(h => h.item_id === schedule.id && h.body.outcome === 'in_session'))
   writeFileSync(join(d.root, 'release-lane'), '')
@@ -2017,7 +2018,7 @@ for (const [callState, outcome, namedCall] of [
   expect(d.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(schedule.id))).toHaveLength(1)
   expect(relays).not.toContain('/lanes/scheduler-taken')
   expect(relays).not.toContain('/lanes/scheduler')
-  expect(d.f.calls.filter(c => c.path === '/v1/calls').map(c => c.query.get('ref_value'))).toEqual(namedCall ? [] : [runId])
+  expect(d.f.calls.filter(c => c.path === '/v1/calls').map(c => c.query.get('ref_value'))).toEqual([])
   expect(d.f.calls.filter(c => c.path.endsWith('/state')).map(c => [c.path, c.body])).toEqual([[`/v1/calls/${callId}/state`, { result }]])
   const events = d.journal().filter(r => r.rec === 'event')
   expect(events.filter(r => r.id === 'previous-pull')).toHaveLength(1)
