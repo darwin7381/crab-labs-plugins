@@ -28,8 +28,8 @@ test('recordYesNo: the Switch model? confirm with Yes under the cursor; the keyw
   for (const f of ['yes-no-confirm-1.txt', 'yes-no-confirm-2.txt', 'yes-no-confirm-3.txt']) {
     const r = recordOf(fx(f))
     expect(C.recordYesNo(r)).toBe(true)
-    expect(C.recordYesNo(r, /Switch model\?/i)).toBe(true)
-    expect(C.recordYesNo(r, /effort/i)).toBe(false)                                    // /effort never blind-confirms the /model dialog
+    expect(C.recordYesNo(r, '/model')).toBe(true)
+    expect(C.recordYesNo(r, '/effort')).toBe(false)                                    // /effort never blind-confirms the /model dialog
   }
   expect(C.recordYesNo(recordOf(fx('cc-05-model.plain')))).toBe(false)
   expect(C.recordYesNo(recordOf(fx('lab-resume-picker.txt')))).toBe(false)
@@ -50,4 +50,22 @@ test('server.ts wires the record for the own pane only, from a look taken now', 
   expect(src).toContain('usePaneRecord(async tmux => {')
   expect(src).toContain('if (!ownPaneReader || tmux !== ownPaneTmux || !ownRecordOf) return null')
   expect(src).toContain('const l = await ownPaneReader.fresh(250)')
+})
+
+test('2.1.332 cached conversation: confirm only the model on the Yes row', () => {
+  const pane = [
+    '  This conversation is cached for the current model. Switching to Opus 5.5',
+    '  means the full history gets re-read.',
+    '  ❯ 1. Yes, switch to Opus 5.5',
+    '    2. No, go back',
+    '  Enter to confirm · Esc to cancel',
+  ].join('\n')
+  const r = recordOf(pane)
+  expect(r.detail.waitingFor).toBe('switch_confirm')
+  expect(C.recordYesNo(r, '/model', 'claude-opus-5-5')).toBe(true)
+  expect(C.recordYesNo(r, '/model', 'claude-opus-5')).toBe(false)
+  expect(C.recordYesNo(r, '/effort')).toBe(false)
+  const effort = recordOf(pane.replace(/^.*cached.*$/m, '  Change effort level?').replace('Yes, switch to Opus 5.5', 'Yes, switch to high'))
+  expect(C.recordYesNo(effort, '/effort')).toBe(true)
+  expect(C.recordYesNo(effort, '/model')).toBe(false)
 })

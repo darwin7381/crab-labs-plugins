@@ -21,6 +21,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, s
 import { join } from 'node:path'
 import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { StatusView } from './onsen-status.ts'
+import { switchPicker } from './switch-picker.ts'
 import type { PaneLook } from './pane-look.ts'
 
 // ------------------------------------------------------------------ regions (port of jev_screen.py regions(), 2026-11-26)
@@ -245,8 +246,6 @@ export function inputTyped(boxAnsi: string[]): boolean {
 // inside tool output, indented further, never match); layout 2 draws no footer
 const REFUSAL_1 = [/^(❯ |  )[0-9]\. Switch automatically/m, /^(❯ |  )[0-9]\. Stay on (Opus|Fable|Sonnet)/m, /^Enter to select .*Esc to cancel/m]
 const REFUSAL_2 = [/^ {0,4}Session paused/m, /^ {0,4}(❯ +)?[0-9]\. Switch to (Opus|Fable|Sonnet|Haiku)/m, /^ {0,4}(❯ +)?[0-9]\. Edit prompt and retry/m]
-// the Yes / No confirm of /model and /effort (channel-bot-control.ts isYesNoConfirmPickerOpen); it draws no footer either
-const CONFIRM = [/^ {0,4}(Switch model\?|Change effort level\?)/m, /❯\s*1\.\s*Yes/i, /No,\s*go\s*back/i]
 const FOOTER_ROWS = 12                                   // a footer is one of the last 12 non-blank rows (a task list or a retry line can sit under a menu)
 /** the program's facts of one screen: `visible` its rows (plain), `visibleAnsi` the same rows as captured (null: no escapes: input_typed unknown) */
 export function screenFacts(visible: string, visibleAnsi: string | null, st: Pick<Regions, 'has_input_box'>): ScreenFacts {
@@ -266,7 +265,7 @@ export function screenFacts(visible: string, visibleAnsi: string | null, st: Pic
   if (!ne.length) return none
   const tail30 = ne.slice(-30).map(i => rows[i]!).join('\n')
   const refusal = REFUSAL_1.every(r => r.test(tail30)) || REFUSAL_2.every(r => r.test(tail30))
-  const confirm = CONFIRM.every(r => r.test(tail30))
+  const confirm = switchPicker(tail30, menuOptions(tail30.split('\n')).options)
   // the footer: the lowest of the last FOOTER_ROWS non-blank rows that reads as one, at a menu's indent (its wrapped first part, the row above, joins it)
   let footer = -1
   for (const i of ne.slice(-FOOTER_ROWS).reverse()) { if (indentOf(rows[i]!) <= 8 && MENU_FOOTER.test(rows[i]!)) { footer = i; break } }
@@ -304,7 +303,7 @@ export function screenFacts(visible: string, visibleAnsi: string | null, st: Pic
   const qRows = win.slice(top + 1, qEnd).map((r, k) => skip.has(top + 1 + k) ? '' : r).filter(r => r.trim() && !RULE_ROW.test(r)).map(r => tidy(r)).filter(Boolean)
   const question = qRows.join('\n')
   const said = [question, ...options.map(o => o.text)].join('\n')
-  const kind = refusal ? 'refusal_fallback' as const : confirm ? 'switch_confirm' as const
+  const kind = refusal ? 'refusal_fallback' as const : switchPicker(question, options) ? 'switch_confirm' as const
     : RATE_LIMIT_MENU.test(said) && footer >= 0 && RATE_LIMIT_FOOTER.test(rows[footer]!) ? 'usage_limit_options' as const
     : RESUME_MENU.test(question) ? 'resume_picker' as const : null
   return { menu_open: true, menu_kind: kind, question, options, input_typed: null }

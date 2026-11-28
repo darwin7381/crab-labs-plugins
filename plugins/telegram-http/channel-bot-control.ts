@@ -35,6 +35,8 @@ import {
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
+import { regionParts, screenFacts } from './screen-status.ts'
+import { sameModel, switchPicker, type SwitchPicker } from './switch-picker.ts'
 import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 
@@ -161,14 +163,15 @@ const recMenu = (r: PaneRecordRead): string | null => typeof r.detail.waitingFor
 export function recordIdle(r: { state: string; detail: Record<string, any> }): boolean {
   return (r.state === 'idle' || r.state === 'walled') && !(typeof r.detail?.waitingFor === 'string' && r.detail.waitingFor !== 'none')
 }
-/** the record's Yes/No confirm (the switch_confirm layout): its first option 「Yes…」 under the cursor (a bare Enter confirms it) and a 「No, go back」;
- *  `keyword`: the command's own (its question or options carry it) */
-export function recordYesNo(r: { state: string; detail: Record<string, any> }, keyword?: RegExp): boolean {
-  const rr = r as PaneRecordRead
-  if (!recMenu(rr) || recMenu(rr) === 'resume_picker') return false
-  const opts = recOptions(rr)
-  if (!(opts.some(o => o.n === 1 && o.cursor && /^Yes/i.test(o.text)) && opts.some(o => /No,\s*go\s*back/i.test(o.text)))) return false
-  return keyword ? keyword.test([String(rr.detail.waiting_text ?? ''), ...opts.map(o => o.text)].join('\n')) : true
+function recordPicker(r: PaneRecordRead): SwitchPicker | null {
+  return recMenu(r) && recMenu(r) !== 'resume_picker' ? switchPicker(String(r.detail.waiting_text ?? ''), recOptions(r)) : null
+}
+function confirmSelected(picker: SwitchPicker | null, command?: string, value?: string): boolean {
+  if (!picker?.yesSelected || (command && command !== picker.command)) return false
+  return !value || picker.command !== '/model' || !picker.target || sameModel(value, picker.target)
+}
+export function recordYesNo(r: { state: string; detail: Record<string, any> }, command?: string, value?: string): boolean {
+  return confirmSelected(recordPicker(r as PaneRecordRead), command, value)
 }
 
 /** tmux capture-pane → returns plain text (with ANSI stripped). WO-168: the own pane's text is the record's look */
@@ -182,31 +185,12 @@ async function tmuxCapturePane(tmuxName: string = TMUX_SESSION): Promise<string>
   return stdout
 }
 
-/**
- * Detect a Yes/No confirmation picker (e.g. /effort, /model — TUI asks
- * "Change effort level? ❯ 1. Yes, switch ... 2. No, go back"). Default cursor
- * is "Yes" so a bare Enter confirms.
- *
- * Heuristic: pane contains "Yes" + "go back" near each other within the last
- * 20 lines (typical picker footprint) AND a numbered "1." line marked with
- * the cursor "❯". Excludes the /resume picker (already driven separately).
- *
- * `requiredKeyword` (#9, 2026-07-10): callers about to AUTO-ENTER the picker
- * must pass the keyword matching THEIR command (`Switch model?` for /model,
- * `effort` for /effort). A generic Yes/No picker without the keyword (some
- * other dialog that happened to open) then does NOT get blind-confirmed.
- * Callers that only need "is any confirm picker blocking the pane" (leftover
- * dismissal) omit it.
- */
-async function isYesNoConfirmPickerOpen(tmuxName: string = TMUX_SESSION, requiredKeyword?: RegExp): Promise<boolean> {
+async function isYesNoConfirmPickerOpen(tmuxName: string = TMUX_SESSION, command?: string, value?: string): Promise<boolean> {
   const rec = await recordRead(tmuxName)
-  if (rec) return recordYesNo(rec, requiredKeyword)                     // WO-168: the record's menu and options
+  if (rec) return recordYesNo(rec, command, value)
   const pane = await tmuxCapturePane(tmuxName)
-  const tail = pane.split('\n').slice(-25).join('\n')
-  if (/Resume session/.test(tail)) return false // handled separately
-  if (!(/❯\s*1\.\s*Yes/i.test(tail) && /No,\s*go\s*back/i.test(tail))) return false
-  if (requiredKeyword && !requiredKeyword.test(tail)) return false
-  return true
+  const facts = screenFacts(pane, null, regionParts(pane).st)
+  return confirmSelected(switchPicker(facts.question, facts.options), command, value)
 }
 
 /** The "Set model/effort …" line printed under the echo of THIS command
@@ -683,7 +667,6 @@ async function runTuiSwitchCommand(opts: {
   const full = `${cmd} ${value}`
   // #9: the auto-Enter of the confirm picker requires the picker to carry the
   // keyword of THIS command — never blind-confirm an unrelated Yes/No dialog.
-  const confirmKeyword = cmd === '/model' ? /Switch model\?/i : /effort/i
   // 1.27.8: effort fields of the global settings.json as they were before we
   // typed /effort (session scope). Set in phase 2; every exit path after that
   // puts them back if the TUI changed them.
@@ -751,7 +734,7 @@ async function runTuiSwitchCommand(opts: {
       // #9: Enter ONLY when the picker carries this command's keyword
       // (`Switch model?` / `effort`) — a keyword-less Yes/No dialog that
       // happens to open mid-watch is NOT ours and must not be blind-confirmed.
-      if (await isYesNoConfirmPickerOpen(tmuxName, confirmKeyword)) {
+      if (await isYesNoConfirmPickerOpen(tmuxName, cmd, value)) {
         await tmuxSendKeys('', tmuxName)  // bare Enter — default cursor is on "Yes"
         confirmedPicker = true
         continue
@@ -786,7 +769,7 @@ async function runTuiSwitchCommand(opts: {
         // the picker itself — a stale line that false-confirmed while the picker sat open
         // (2 of 3 runs on CC 2.1.281, tmux AND hc). Settle, then re-check the picker.
         await new Promise(r => setTimeout(r, 1200))
-        if (await isYesNoConfirmPickerOpen(tmuxName, confirmKeyword)) {
+        if (await isYesNoConfirmPickerOpen(tmuxName, cmd, value)) {
           baselineSetLines = countSetLines(await tmuxCapturePane(tmuxName))  // redraw's stale lines → baseline
           await tmuxSendKeys('', tmuxName)  // bare Enter — default cursor is on "Yes"
           confirmedPicker = true
