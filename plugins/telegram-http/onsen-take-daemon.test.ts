@@ -1828,8 +1828,10 @@ test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main
   if (route === 'lane without receipt') {
     writeFileSync(join(d.root, 'release-lane'), '')
   } else {
-    await client.callTool({ name: 'lane_close', arguments: { lane_id: row.claim!.session_id } })
-    await waitFor(() => offers.some(n => n.content.includes('compare the snapshots')))
+    await waitFor(() => d.log().includes('(the main)'))
+    const closed = await client.callTool({ name: 'lane_close', arguments: { lane_id: row.claim!.session_id } })
+    expect(JSON.stringify(closed.content)).toContain('closing ')
+    await waitFor(() => offers.some(n => n.content.includes('compare the snapshots')), 10000)
     await hook('UserPromptSubmit', { dids: offers.find(n => n.content.includes('compare the snapshots')).meta.did.split(',') })
     await waitFor(() => row.claim?.session_id === 'main')
     if (route === 'main receipt') {
