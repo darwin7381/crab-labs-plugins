@@ -1,12 +1,13 @@
 // The manifest's model is the owner's tier. A temporary override takes precedence at runtime and on restart.
+import { version as jobWriterVersion } from './package.json'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import { regionParts, screenActivity, screenFacts } from './screen-status.ts'
-import { labelModel, pickerNamesModel, sameModel, switchPicker, validModel } from './switch-picker.ts'
+import { labelModel, modelWindow, pickerNamesModel, sameModel, switchPicker, validModel } from './switch-picker.ts'
 import { markTranscript, ModelTranscript, type TranscriptMark } from './model-transcript.ts'
-import { aliasSelection, selectionMatches, type ModelEvidence } from './model-records.ts'
+import { aliasSelection, provenSelection, selectionMatches, type ModelEvidence } from './model-records.ts'
 import { wallKey } from './usage-wall.ts'
 
 export function modelPane(text: string, state?: { idle: boolean; turn?: string; menu?: string; typed?: boolean; attended?: boolean; activityAt?: number; humanAt?: number; binding?: string; modelPress?: string }, paneId?: string, ansi = text) {
@@ -31,13 +32,15 @@ type ModelSettings = { readonly model?: string | null; model_override?: string |
 const restartModel = (s: string) => s.replace(/\[1m\]$/i, '')
 const decisionTime = (m: ModelSettings) => Date.parse(m.model_decided_at ?? '') || 0
 const effectiveModel = (m: ModelSettings): string => (m.model_override ?? m.model) || 'default'
-function newerDecision(m: ModelSettings, at: number, id?: string): boolean {
-  const last = decisionTime(m)
-  if (!Number.isFinite(at) || (id && id === m.model_decision_id)) return false
-  if (id && m.model_decision_id && /^\d+$/.test(m.model_decision_id) && Math.floor(at / 1000) === Math.floor(last / 1000)) {
-    return BigInt(id) > BigInt(m.model_decision_id)
+function decisionOrder(m: ModelSettings, at: number, id?: string): 'newer' | 'older' | 'same' | 'unknown' {
+  const last = decisionTime(m), prior = m.model_decision_id
+  if (!Number.isFinite(at)) return 'unknown'
+  if (id && id === prior) return 'same'
+  if (last && Math.floor(at / 1000) === Math.floor(last / 1000)) {
+    if (id && prior && /^\d+$/.test(id) && /^\d+$/.test(prior)) return BigInt(id) > BigInt(prior) ? 'newer' : 'older'
+    if (id || prior || at === last) return 'unknown'
   }
-  return at > last
+  return at > last ? 'newer' : 'older'
 }
 
 function selectionNote(m: ModelSettings): string {
@@ -55,7 +58,7 @@ const factSources = { telegram: 'tg-model', tmux: 'tmux-model' } as const
 type ModelFact = { model: string; at: string; source: typeof factSources[keyof typeof factSources] }
 type LegacyFact = { model: string; at: string; source: 'tmux-statusline'; selection: string }
 type Job = {
-  id: string; decisionId?: string; target: string; previous: string | null; source: keyof typeof factSources; since: number
+  id: string; writerVersion: string; decisionId?: string; returnToTier?: boolean; target: string; previous: string | null; source: keyof typeof factSources; since: number
   attempts: number; typed: number; restart?: number; halted?: boolean; submittedPane?: string; submittedPath?: string; submittedBinding?: string
   answer?: { typed: number; at: number }; waitAck?: boolean; confirmedLabel?: string; globalBefore?: string | null; initialModel?: string
   fence?: TranscriptMark; proof?: { path: string; model: string; at: number }
@@ -83,15 +86,19 @@ export class ModelReconciler {
   private alias: { selection: string; model: string } | null = null
   private notices: Notice[] = []
   private discrepancy: string | null = null
+  private settledId?: string
+  private legacyJob?: Pick<Job, 'target' | 'decisionId'>
+  private refused: string[] = []
   // Confirmation authority exists only for a successful send in this process.
-  private confirmation?: { job: Job; paneId: string; binding?: string; press?: string }
+  private confirmation?: { job: Job; paneId: string; binding?: string; press?: string; modelBefore: string | null; sawPicker?: boolean }
+  private screen = '主對話那一格讀不到'
   private active = false
   private lastIdle = false
   private lastError = ''
   private hintFor = ''
   private readonly started: number
   private readonly startupMark?: TranscriptMark
-  private manualWait?: { path: string; at: number; pos: number }
+  private manualWait?: { path: string; ino: number; at: number; pos: number }
   constructor(private d: ModelIO) {
     this.started = this.now()
     this.startupMark = markTranscript(d.startupTranscript?.() ?? d.transcript())
@@ -103,10 +110,19 @@ export class ModelReconciler {
       if (state.tmux === d.tmux) {
         this.transcript.restoreSubmissions(state.submissions)
         this.discrepancy = state.discrepancy ?? null
-        this.manualWait = state.manualWait
+        if (state.writerVersion === jobWriterVersion) this.manualWait = state.manualWait
+        this.settledId = state.settledId
+        this.legacyJob = state.legacyJob
+        if (Array.isArray(state.refused)) this.refused = state.refused
         if (Array.isArray(state.notices)) this.notices = state.notices
         const j = state.job ?? state  // earlier checkpoints stored the pending job at the top level
-        if (validModel(j.target) && Number.isFinite(j.since) && Object.hasOwn(factSources, j.source)) this.job = { ...j, target: restartModel(j.target), waitAck: j.waitAck || j.warned }
+        if (validModel(j.target) && Number.isFinite(j.since) && Object.hasOwn(factSources, j.source)) {
+          if (j.writerVersion === jobWriterVersion) this.job = j
+          else if (j.source === 'telegram' && !j.halted) {
+            this.legacyJob = { target: j.target, decisionId: j.decisionId }
+            this.notices = this.notices.filter(n => n.key !== j.id + ':waiting')
+          } else if (j.halted && j.decisionId) this.settledId = j.decisionId
+        }
         if (validModel(state.alias?.model) && aliasSelection.test(state.alias.selection)) this.alias = state.alias
       }
     } catch {}
@@ -141,38 +157,46 @@ export class ModelReconciler {
     const { model, model_override } = this.registration()
     return { model, model_override }
   }
-  private effective(): string { return effectiveModel(this.registration()) }
-
-  /** The override and its decision time (including a clear) are one manifest write. */
-  private select(value: string | null, commandAt: number, resolved?: string, id?: string) {
-    if (value) value = restartModel(value)
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const text = readFileSync(this.manifest, 'utf8'), settings = this.registration(text)
-      if (!newerDecision(settings, commandAt, id)) return null
-      const previous = effectiveModel(settings)
-      if (value === null || value === settings.model || (resolved && settings.model && selectionMatches(settings.model, resolved))) {
-        if (!validModel(settings.model || 'default')) throw new Error('.cc-agent.json 的登記 model 不是有效模型代號')
-        delete settings.model_override
-      } else {
-        settings.model_override = value
-      }
-      settings.model_decided_at = new Date(commandAt).toISOString()
-      if (id) settings.model_decision_id = id
-      else delete settings.model_decision_id
-      if (writeJsonAtomic(this.manifest, settings, text)) return { settings, previous }
-    }
-    throw new Error('.cc-agent.json 正在變更，請再送一次 /model')
+  private ownsDecision(j: Job, m: ModelSettings): boolean {
+    return decisionTime(m) === j.since && m.model_decision_id === j.decisionId
   }
-  /** The requested alias is resolved by this command's main transcript. A newer choice owns the manifest. */
-  private finishSelection(j: Job, model: string): ModelSettings {
+  // The complete job is durable before this stamp. The confirmed override is left in place.
+  private claim(j: Job): boolean {
     for (let attempt = 0; attempt < 3; attempt++) {
       const text = readFileSync(this.manifest, 'utf8'), m = this.registration(text)
-      if (decisionTime(m) !== j.since || m.model_decision_id !== j.decisionId || m.model_override !== restartModel(j.target) || !aliasSelection.test(restartModel(j.target)) ||
-          !m.model || !selectionMatches(m.model, model)) return m
-      delete m.model_override
+      if (this.ownsDecision(j, m)) return true
+      if (decisionOrder(m, j.since, j.decisionId) !== 'newer') return false
+      m.model_decided_at = new Date(j.since).toISOString()
+      if (j.decisionId) m.model_decision_id = j.decisionId
+      else delete m.model_decision_id
+      if (writeJsonAtomic(this.manifest, m, text)) return true
+    }
+    throw Error('.cc-agent.json 正在變更')
+  }
+  private finishSelection(j: Job, model: string): ModelSettings | null {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const text = readFileSync(this.manifest, 'utf8'), m = this.registration(text)
+      if (!this.ownsDecision(j, m)) return null
+      const value = restartModel(j.target)
+      if (j.returnToTier || value === m.model || (m.model && selectionMatches(m.model, model))) delete m.model_override
+      else m.model_override = value
       if (writeJsonAtomic(this.manifest, m, text)) return m
     }
-    throw new Error('.cc-agent.json 正在變更')
+    throw Error('.cc-agent.json 正在變更')
+  }
+  private recover(m: ModelSettings): void {
+    const id = m.model_decision_id
+    if (this.legacyJob) {
+      const old = this.legacyJob
+      this.legacyJob = undefined
+      this.settledId = id
+      const ids = [...new Set([old.decisionId, id].filter(Boolean))].join('、')
+      this.enqueue(`⚠️ ${this.d.agent} 這幾條在換版前沒做成：/model ${old.target}${ids ? '（訊息 '+ids+'）' : ''}。要的話再送一次。`, 'upgrade:'+(ids || old.target))
+    } else if (id && id !== this.settledId && id !== this.job?.decisionId &&
+        (!this.job || decisionOrder(m, this.job.since, this.job.decisionId) !== 'newer')) {
+      this.settledId = id
+      this.enqueue(`⚠️ ${this.d.agent} 訊息 ${id} 的換模待辦不完整，無法確認做成。請重新送一次 /model。`, 'incomplete:'+id)
+    }
   }
   get pending(): string | null { return this.job?.halted ? null : this.job?.target ?? null }
   ownsPicker(paneId?: string): boolean {
@@ -180,40 +204,66 @@ export class ModelReconciler {
     return !!c && c.job === this.job && !c.job.halted && c.paneId === paneId &&
       c.job.submittedPath === this.d.transcript()
   }
-  private canConfirm(p: Pane | null | undefined, path: string | null): boolean {
+  // No picker on a frame can simply mean that Claude has not drawn it yet.
+  // Keep the capability through that gap. A key still requires a fresh, owned, visible question.
+  private observeConfirmation(p: Pane | null, path: string | null): void {
     const c = this.confirmation
-    if (!c || !p || !this.ownsPicker(p.paneId) || p.binding !== c.binding || p.modelPress !== c.press ||
-        p.typing || p.turn || p.picker?.command !== '/model' || (p.activityAt ?? 0) >= Math.floor(c.job.typed / 1000) * 1000) return false
+    if (!c) return
     const records = this.transcript.read(path)
-    return !!records && !(records.localPos && this.transcript.after(c.job.fence, records.localPos))
+    const local = records?.localPos
+    const ours = records?.command?.pos === local && records?.command?.injected &&
+      path && this.transcript.ownsCommand(path, local!, c.job.typed)
+    if (this.job !== c.job || (path && c.job.submittedPath !== path) ||
+        (local && this.transcript.after(c.job.fence, local) && !ours) ||
+        (p && (p.paneId !== c.paneId || p.binding !== c.binding || p.modelPress !== c.press ||
+          p.typing || p.turn || (p.activityAt ?? 0) >= Math.floor(c.job.typed / 1000) * 1000 ||
+          (p.menu && p.picker?.command !== '/model') ||
+          (p.idle && (c.sawPicker || (p.model && c.modelBefore && !sameModel(c.modelBefore, p.model))))))) {
+      this.confirmation = undefined
+    } else if (p?.picker?.command === '/model') c.sawPicker = true
   }
   private save(): void {
     const submissions = this.transcript.submissions
-    if (this.job || this.alias || this.discrepancy || this.manualWait || submissions.length || this.notices.length) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, job: this.job, alias: this.alias, discrepancy: this.discrepancy, manualWait: this.manualWait, notices: this.notices, submissions })
+    if (this.job || this.alias || this.discrepancy || this.manualWait || this.legacyJob || this.settledId || this.refused.length || submissions.length || this.notices.length) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, writerVersion: jobWriterVersion, settledId: this.settledId, legacyJob: this.legacyJob, refused: this.refused, job: this.job, alias: this.alias, discrepancy: this.discrepancy, manualWait: this.manualWait, notices: this.notices, submissions })
     else rmSync(this.checkpoint, { force: true })
   }
-  private begin(target: string, previous: string | null, source: Job['source'], since: number): Job {
+  private begin(target: string, previous: string, source: Job['source'], since: number, init: Partial<Job>): Job {
+    if (this.job?.source === 'telegram' && !this.job.halted) {
+      this.notices.push({ key: this.job.id + ':failure', text: `⚠️ ${this.d.agent} 原先換到 ${this.job.target} 未確認，已由較新的選擇取代。` })
+    }
     this.confirmation = undefined
     this.transcript.supersede()
-    this.job = { id: randomUUID(), target, previous, source, since, attempts: 0, typed: 0 }
-    if (source === 'tmux' && this.alias?.selection === previous) this.job.initialModel = this.alias.model
+    this.job = { id: randomUUID(), writerVersion: jobWriterVersion, target, previous, source, since, attempts: 0, typed: 0, ...init }
     this.lastIdle = false
     this.save()
     return this.job
   }
-  /** A null selection returns to the tier the owner has set at the time of the request. */
-  async request(value: string | null, at = this.now(), messageId?: string): Promise<boolean> {
-    if (value !== null && !validModel(value)) throw new Error('請給一個模型代號')
-    const choice = this.select(value, at, undefined, messageId && /^\d+$/.test(messageId) ? messageId : undefined)
-    if (!choice) return false
-    const { settings, previous } = choice
-    const target = value ?? effectiveModel(settings)
-    const j = this.begin(target, previous, 'telegram', at)
+  async request(value: string | null, at = this.now(), id?: string): Promise<boolean> {
+    if (value !== null && !validModel(value)) throw Error('請給一個模型代號')
+    const m = this.registration(), target = value ?? (m.model || 'default')
+    if (!validModel(target)) throw Error('.cc-agent.json 的登記 model 不是有效模型代號')
+    this.recover(m)
+    const order = decisionOrder(m, at, id)
+    if (order !== 'newer') {
+      if (order === 'same') return false
+      const key = 'order:' + (id ?? at + ':' + target)
+      if (!this.refused.includes(key)) {
+        this.refused = [...this.refused.slice(-63), key]
+        if (order === 'unknown' && this.job) {
+          this.settledId = this.job.decisionId
+          this.job = null
+          this.confirmation = undefined
+          this.transcript.supersede()
+        }
+        this.enqueue(`⚠️ ${this.d.agent} 無法確認 /model ${target} 比目前決定更新，已保留現場。請重新選擇模型。`, key)
+      }
+      await this.tick()
+      return false
+    }
     const path = this.d.transcript()
-    j.decisionId = settings.model_decision_id
-    j.fence = markTranscript(path)
-    j.initialModel = this.transcript.read(path)?.current?.model
-    this.save()
+    const j = this.begin(target, effectiveModel(m), 'telegram', at, { decisionId: id, returnToTier: value === null,
+      fence: markTranscript(path), initialModel: this.transcript.read(path)?.current?.model })
+    if (!this.claim(j)) { this.stop(j, '已有別的決定，請重新選擇。'); return false }
     await this.tick()
     return true
   }
@@ -222,7 +272,7 @@ export class ModelReconciler {
     this.save()
   }
   private wait(j: Job, reason: string): void {
-    if (j.waitAck || j.halted) return
+    if (j.source !== 'telegram' || j.waitAck || j.halted) return
     j.waitAck = true
     this.enqueue(`🕐 ${this.d.agent} 正在等${reason}，等完就換 ${j.target}。`, `${j.id}:waiting`)
   }
@@ -273,14 +323,17 @@ export class ModelReconciler {
         if (reason !== this.lastError) { this.d.log(reason); this.lastError = reason }
         if (this.job) this.wait(this.job, reason)
       }
-      if (this.job && this.job.attempts >= 2 && this.now() - this.job.typed >= VERIFY_MS) {
-        this.stop(this.job, '兩次送出後仍缺少主對話證據，已停止送鍵。需要重開時請送 /restart。')
+      if (this.job?.typed && this.now() - this.job.typed >= VERIFY_MS) {
+        const twice = this.job.attempts >= 2
+        if (twice || !this.lastIdle) this.stop(this.job, `${twice ? '兩次送出後' : '送出後'}仍缺少主對話證據，需要你處理。目前畫面：${this.screen}。請核對後重選，需要重開時請送 /restart。`)
       }
       await this.deliver()
     } finally { this.active = false }
   }
   private async step(): Promise<void> {
+    this.screen = '主對話那一格讀不到'
     const p = await this.d.pane()
+    if (p) this.screen = (p.picker ? `${p.picker.command} 確認框（${p.picker.target || '目標不明'}）` : p.menuTitle) || p.typing || p.turn || (p.idle ? '主對話輸入框' : '尚未辨明')
     const stable = !!p?.idle && this.lastIdle
     this.lastIdle = !!p?.idle
     if (p?.menu === 'usage_limit_options') {
@@ -288,12 +341,17 @@ export class ModelReconciler {
       await this.d.limit(p.text)
     }
     let settings = this.pollingSettings(), target = effectiveModel(settings)
-    if (this.job && (restartModel(this.job.target) !== restartModel(target) || decisionTime(settings) > this.job.since || (decisionTime(settings) === this.job.since && settings.model_decision_id !== this.job.decisionId))) {
-      this.job = null; this.save()
+    this.recover(settings)
+    if (this.job && !this.ownsDecision(this.job, settings)) {
+      if (this.claim(this.job)) settings = this.registration()
+      else {
+        if (this.job.source === 'telegram') this.stop(this.job, '登記已有別的決定，請重新選擇。')
+        this.job = null; this.confirmation = undefined; this.save()
+      }
     }
     const path = this.d.transcript()
     const records = this.transcript.read(path)
-    if (this.confirmation && !this.canConfirm(p, path)) this.confirmation = undefined
+    this.observeConfirmation(p, path)
     const current = records?.current, cmd = records?.command
     if (records && this.lastFact && (!current || !validModel(this.lastFact.model) ||
         !selectionMatches(this.lastFact.model, current.model) || current.at < Date.parse(this.lastFact.at))) {
@@ -301,25 +359,23 @@ export class ModelReconciler {
       rmSync(this.factPath, { force: true }); this.lastFact = null
     }
     if (this.job?.proof && current && !selectionMatches(this.job.proof.model, current.model)) { delete this.job.proof; this.save() }
-    const waitingManual = !!cmd && this.manualWait?.path === path && this.manualWait?.pos === cmd.pos && this.manualWait.at === cmd.at
+    const waitingManual = !!cmd && this.manualWait?.path === path && this.manualWait.pos === cmd.pos &&
+      this.manualWait.at === cmd.at && this.manualWait.ino === markTranscript(path)?.ino
     const startedHere = cmd && (cmd.at > this.started || (cmd.at === this.started && !!this.startupMark)) && this.transcript.after(this.startupMark, cmd.pos)
-    if (path && cmd && !cmd.injected && startedHere && cmd.at > Math.max(decisionTime(settings), this.job?.since ?? 0)) {
+    if (path && cmd && !cmd.injected && (startedHere || waitingManual) && cmd.at > Math.max(decisionTime(settings), this.job?.since ?? 0)) {
       if (!cmd.proof && !cmd.ran) {
-        if (this.job) this.wait(this.job, '終端機 /model 的結果')
-        else if (!waitingManual) {
-          this.manualWait = { path, at: cmd.at, pos: cmd.pos }
-          this.enqueue(`🕐 ${this.d.agent} 正在等終端機 /model 的結果，確認後會回報。`, `${randomUUID()}:manual-waiting`)
+        if (!waitingManual) {
+          this.manualWait = { path, ino: markTranscript(path)!.ino, at: cmd.at, pos: cmd.pos }
+          this.save()
         }
+        if (this.job) this.wait(this.job, '終端機 /model 的結果')
         return
       }
-      if (cmd.proof && current && selectionMatches(cmd.proof.model, current.model)) {
-        const change = this.select(cmd.value || cmd.proof.model, cmd.at, cmd.proof.model)
-        if (change) {
-          settings = change.settings
-          target = effectiveModel(settings)
-          const manual = this.begin(target, change.previous, 'tmux', cmd.at)
-          manual.initialModel = cmd.before ?? manual.initialModel
-        }
+      if (cmd.proof && current && selectionMatches(cmd.proof.model, current.model) && decisionOrder(settings, cmd.at) === 'newer') {
+        const chosen = cmd.value || cmd.proof.model
+        const j = this.begin(chosen, effectiveModel(settings), 'tmux', cmd.at, {initialModel: cmd.before, submittedPath: path})
+        if (!this.claim(j)) { this.job = null; this.save(); return }
+        settings = this.registration()
       }
     }
     if (this.manualWait && records && (!waitingManual || cmd?.proof)) { this.manualWait = undefined; this.save() }
@@ -332,29 +388,36 @@ export class ModelReconciler {
     const j = this.job, isAlias = aliasSelection.test(target)
     const submittedPath = j?.submittedPath ?? j?.fence?.path
     const sameSession = !submittedPath || submittedPath === path || !!j?.restart
-    const sameSelection = !!cmd && restartModel(cmd.value) === restartModel(target)
+    const sameSelection = !!cmd && cmd.value.toLowerCase() === target.toLowerCase()
     const learned = sameSelection ? cmd.proof?.model : null
     const expected = isAlias ? learned ?? j?.confirmedLabel ?? (this.alias?.selection === target ? this.alias.model : target) : target
     const matches = current && selectionMatches(expected, current.model)
     if (matches && path) {
       if (this.discrepancy) { this.discrepancy = null; this.save() }
-      const since = j?.restart || j?.typed || j?.since || 0
-      const applied = cmd?.proof && (sameSelection || j?.source === 'tmux') &&
-        selectionMatches(cmd.proof.model, current.model) ? cmd.proof : null
       const manual = j?.source === 'tmux'
-      const freshCommand = applied && sameSession && (manual || (cmd!.at >= since && this.transcript.after(j?.fence, cmd!.pos)))
-      const freshRun = sameSession && current.kind === 'run' && current.at >= since && this.transcript.after(j?.fence, current.pos)
-      const noChange = j && sameSession && !j.attempts && j.previous === target && j.initialModel && selectionMatches(j.initialModel, current.model)
-      if (!j || freshCommand || freshRun || noChange) {
+      const applied = cmd?.proof && (sameSelection || manual) && selectionMatches(cmd.proof.model, current.model) ? cmd.proof : null
+      const freshCommand = j && applied && sameSession && (manual || (j.typed && cmd!.injected &&
+        this.transcript.ownsCommand(path, cmd!.pos, j.typed) && this.transcript.after(j.fence, cmd!.pos)))
+      const freshRun = j?.typed && sameSession && current.kind === 'run' && current.at >= j.typed &&
+        this.transcript.after(j.fence, current.pos) && (!cmd?.injected || !this.transcript.ambiguous(path, cmd.pos, j.since))
+      const proof = freshCommand ? applied : freshRun ? current : null
+      const verified = proof && (aliasSelection.test(target) && (freshCommand || j?.confirmedLabel)
+        ? modelWindow(target) === proof.window : provenSelection(target, proof))
+      if (!j || verified) {
         const alias = isAlias ? { selection: target, model: current.model } : null
         if (alias?.selection !== this.alias?.selection || alias?.model !== this.alias?.model) { this.alias = alias; this.save() }
-        if (j) {
-          if (!noChange) this.publishFact(j, freshCommand ? { ...applied!, model: current.model } : current, path)
-          settings = this.finishSelection(j, current.model)
+        if (j && proof) {
+          const confirmed = this.finishSelection(j, current.model)
+          if (!confirmed) return
+          this.publishFact(j, proof, path)
           if (j.globalBefore !== undefined) this.d.restoreGlobal?.(j.globalBefore, current.model, target)
-          const from = manual ? 'tmux 手動切換。' : ''
           this.job = null
-          this.enqueue(`✅ ${this.d.agent} 現在是 ${current.model}。\n${from}${selectionNote(settings)}`, `${j.id}:result`)
+          this.confirmation = undefined
+          this.settledId = j.decisionId
+          if (!manual && !j.halted) {
+            const shown = current.model + (proof.window ? '[' + proof.window + ']' : '')
+            this.enqueue(`✅ ${this.d.agent} 現在是 ${shown}。\n${selectionNote(confirmed)}`, `${j.id}:result`)
+          } else this.save()
         }
         return
       }
@@ -375,6 +438,10 @@ export class ModelReconciler {
       return
     }
     if (j.halted) return
+    if (path && records?.failure && j.typed && this.transcript.ownsCommand(path, records.failure.command.pos, j.typed)) {
+      this.stop(j, '這次 /model 的主紀錄回報錯誤，需要你處理。請核對後重新指定。')
+      return
+    }
     if (j.restart || j.source === 'tmux') { this.wait(j, '主對話紀錄確認'); return }
     if (!p || !path) { this.wait(j, !p ? '主對話 pane 上線（找不到主對話那一格）' : '主對話 transcript 上線'); return }
     if (j.typed && (!sameSession || (j.submittedPane && j.submittedPane !== p.paneId) || (j.submittedBinding && j.submittedBinding !== p.binding))) {
@@ -384,7 +451,7 @@ export class ModelReconciler {
     if (this.d.occupied()) { this.wait(j, '其他 TUI 指令完成'); return }
     if (p.typing || p.turn) { this.wait(j, p.typing || `回合 ${p.turn} 結束`); return }
     if (p.picker?.command === '/model' && j.answer?.typed === j.typed) {
-      if (this.now() - j.answer.at >= VERIFY_MS) this.stop(j, '確認選單仍在畫面上，已停止送鍵。')
+      if (this.now() - j.answer.at >= VERIFY_MS) this.stop(j, '需要你處理。目前畫面：'+this.screen+'。請核對後重新指定。')
       return
     }
     if (p.picker?.command === '/model' && this.ownsPicker(p.paneId)) {
@@ -401,7 +468,7 @@ export class ModelReconciler {
     if (!j.attempts && this.d.globalModel) j.globalBefore = this.d.globalModel()
     const attemptsBefore = j.attempts
     const submit = () => {
-      if (this.job !== j || restartModel(this.effective()) !== restartModel(target) || this.d.transcript() !== path) return false
+      if (this.job !== j || !this.ownsDecision(j, this.registration()) || this.d.transcript() !== path) return false
       const latest = this.transcript.read(path)?.command
       if (this.transcript.catchingUp || (latest && !latest.injected && latest.at > j.since && latest.pos !== cmd?.pos)) return false
       j.typed = this.now()
@@ -420,7 +487,7 @@ export class ModelReconciler {
       const sent = await this.d.type(target, submit, p)
       if (this.job !== j) return
       if (j.typed && p.paneId && (sent === true || typeof sent === 'object')) {
-        this.confirmation = { job: j, paneId: p.paneId, binding: p.binding, press: typeof sent === 'object' ? sent.press : undefined }
+        this.confirmation = { job: j, paneId: p.paneId, binding: p.binding, modelBefore: p.model, press: typeof sent === 'object' ? sent.press : undefined }
       } else if (sent === false && j.attempts !== attemptsBefore) {
         this.stop(j, '指令送鍵未確認。請在終端機核對。')
       } else if (typeof sent === 'string') {
@@ -435,11 +502,11 @@ export class ModelReconciler {
   private async confirm(j: Job, previous: Pane, path: string): Promise<void> {
     const picker = previous.picker!, label = picker.target
     const pane = await this.d.pane(), fresh = pane?.picker
-    if (!this.canConfirm(pane, path)) { this.confirmation = undefined; return }
+    this.observeConfirmation(pane, path)
+    if (!this.confirmation || !this.transcript.read(path)) return
     if (!pane || !fresh || fresh.command !== '/model' || fresh.target !== label ||
         fresh.yesSelected !== picker.yesSelected || pane.paneId !== previous.paneId ||
-        this.d.transcript() !== path || this.job !== j || restartModel(this.effective()) !== restartModel(j.target)) {
-      this.confirmation = undefined
+        this.d.transcript() !== path || this.job !== j || !this.ownsDecision(j, this.registration())) {
       return
     }
     const key = fresh.yesSelected && pickerNamesModel(j.target, label) ? 'Enter' : 'Escape'
