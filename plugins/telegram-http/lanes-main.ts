@@ -498,6 +498,7 @@ export function createMain(E: MainEnv) {
     const pending: Promise<void>[] = []
     const skip = new Set<string>()
     for (const r of rows) {
+      if (r.onsen_items?.length) continue  // take checks the Call returned with its claim
       const id = r.call_id ?? (r.event ? E.callId?.(String(r.event)) : undefined)
       if (!id || !E.checkCall) continue
       const why: CallWait | undefined = r.waited ?? (r.n <= restoredThrough ? 'restart'
@@ -573,6 +574,21 @@ export function createMain(E: MainEnv) {
         if (r.onsen_items.length > 1) receiver.revisit?.()
       }
     }, id => resumes.cancelling(id) === 'superseded' ? { outcome: 'superseded' } : undefined)
+    await Promise.all(rows.map(async r => {
+      const own: ItemRef[] = r.onsen_items ?? []
+      if (!own.length || r.state !== 'queued' || !own.every(ref => given.has(ref.onsen_item_id))) return
+      for (const ref of own) {
+        const id = ref.onsen_item_id
+        const check = await receiver.claims.checkMainCall(id)
+        if (check === 'open') continue
+        if (typeof check === 'object' && r.state === 'queued') {
+          closeItem(r, { reason: check.note, call_state: check.final, gen: null, prompt_id: null })
+          if (own.length > 1) receiver.revisit?.()
+        }
+        if (check === 'wait') receiver.report([ref], 'not_taken')
+        given.delete(id)
+      }
+    }))
     const valid = ready()
     return rows.filter(r => {
       const own: ItemRef[] | undefined = r.onsen_items

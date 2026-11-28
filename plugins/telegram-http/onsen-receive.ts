@@ -22,6 +22,7 @@ export type ClaimStore = {
   handbackInTurn(session: string): boolean
   inSession(id: string): boolean
   completed(id: string): boolean
+  checkMainCall(id: string): Promise<'open' | 'wait' | { final: string; note: string }>
   mainSchedule(run: string, turn: string): string | undefined
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean

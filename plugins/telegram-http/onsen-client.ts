@@ -877,6 +877,16 @@ export class OnsenClient {
     const call = await this.lookupCall(id, ms)
     return call && 'state' in call ? call : null
   }
+  /** A claimed main Item can close on a direct 404 or an explicitly terminal Call. */
+  async checkClaimedCall(id: string): Promise<CallCheck> {
+    const cred = this.cfg.credential()
+    if (!cred) return 'wait'
+    const r = await this.get('/v1/calls/' + encodeURIComponent(id), cred, 'hook', 2000, 'manual').catch(() => null)
+    if (r?.status === 404) return { final: 'http_404' }
+    const state = r?.status === 200 ? r.json?.data?.state : null
+    if (['failed', 'cancelled', 'completed', 'expired'].includes(state)) return { final: state }
+    return ['queued', 'accepted', 'running'].includes(state) ? 'open' : 'wait'
+  }
   /** Validate a delayed delivery. The stable key also covers a restart between recording the line and closing M1's item. */
   async checkWaitingCall(id: string, why: CallWait, thread?: string): Promise<CallCheck> {
     const call = await this.lookupCall(id)

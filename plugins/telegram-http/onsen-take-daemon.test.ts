@@ -1818,6 +1818,45 @@ for (const take of [false, true]) test('C2 inbox scheduler start receipt on ' + 
   expect(acks()).toHaveLength(take ? 0 : 1)
 })
 
+test.each(['missing', 'ended', 'forbidden', 'unavailable'])('only the main claim can close a delayed Item for a %s Call', async scenario => {
+  const { d, client } = await connectedMain()
+  await client.close()
+  const id = '8611', text = 'This scheduler task was handed back while main was away.'
+  d.f.callLookups.set(id, scenario === 'ended' ? { status: 200, state: 'completed' } : { status: { missing: 404, forbidden: 403, unavailable: 503 }[scenario]! })
+  const row = d.f.add('delayed-call', 'schedule', { session_id: 'main', reason: 'reassigned', note: 'For main', from: 'scheduler',
+    call_id: id, refs: [{ kind: 'run', value: '763' }], payload: { text, line: 'call', run_id: '763' } })
+  const local = () => {
+    const msgs = d.journal().filter(r => r.rec === 'msg')
+    const id = msgs.find(r => r.onsen_items?.some((i: any) => i.onsen_item_id === row.id))?.id
+    return msgs.filter(r => r.id === id)
+  }
+  await waitFor(() => local().length > 0)
+  expect(row.state).toBe('waiting')
+  expect(local().at(-1).state).toBe('queued')
+  expect(d.f.calls.some(c => c.path === '/v1/calls/' + id)).toBe(false)
+  const again = new Client({ name: 'returning-main', version: '1' }, { capabilities: {} })
+  await again.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers: { Authorization: 'Bearer test-loopback' } } }))
+  clean.push(() => again.close())
+  const terminal = scenario === 'missing' || scenario === 'ended'
+  expect(await until(() => d.f.history.some(h => h.item_id === row.id && h.body.outcome === (terminal ? 'completed' : 'not_taken')), 12000),
+    JSON.stringify({ events: row.events?.map(e => e.kind), local: local().at(-1)?.reason, take: d.f.calls.filter(c => c.path.endsWith('/take')).length })).toBe(true)
+  const take = d.f.calls.findIndex(c => c.path.endsWith('/take') && c.body.item_ids.includes(row.id))
+  const get = d.f.calls.findIndex(c => c.path === '/v1/calls/' + id)
+  const reported = d.f.calls.findIndex(c => c.path.endsWith('/' + row.id + '/report'))
+  expect(take).toBeGreaterThanOrEqual(0)
+  expect(get).toBeGreaterThan(take)
+  expect(reported).toBeGreaterThan(get)
+  expect(d.f.calls.filter(c => c.path === '/v1/calls/' + id + '/state')).toHaveLength(0)
+  if (terminal) {
+    expect(row.state).toBe('completed')
+    expect(row.events?.at(-1)?.note).toContain('Call 已不在')
+    expect(local().at(-1).reason).toContain('Call 已不在')
+  } else {
+    expect(row.state).not.toBe('completed')
+    expect(local().some(r => r.state === 'done')).toBe(false)
+  }
+}, 18000)
+
 test('a peer receipt reaches its Call before the Item completes, including a retry after 202', async () => {
   const summary = 'Verified the peer snapshot for the caller.'
   const d = await daemon({}, 200, root => {

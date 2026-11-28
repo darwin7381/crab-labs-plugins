@@ -6113,7 +6113,7 @@ function oweMain(id: string, kind: ItemKind, notif: Notif, o: { cls: EvClass; fr
 const metBy = (it: Row): string => `main (item ${it.id} done)`
 /** M1: an item reached done. What a digest showed needs nothing here: digestInfo reads it from the digest items themselves. */
 function itemDone(it: Row): void {
-  if (it.reason === 'call_already_final' && it.event) {
+  if (it.call_state && it.event) {
     events.set(String(it.event), o => ['open', 'handed', 'requested'].includes(o.state), { state: 'dropped', by: `Call ${it.call_state}` })
     return
   }
