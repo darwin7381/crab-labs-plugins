@@ -1,3 +1,5 @@
+**出版結論：`5dac7ad` 不能出版給全隊。** 舊拉取的主線仍可能收不到通知，排程結果也可能在沒有成功 PUT 時消失。切換成員前，另須修正重啟後的重複交付與錯報完成。詳見文末「複審（5dac7ad）」。
+
 | 嚴重度 | 檔案與行 | 發現 |
 |---|---|---|
 | 會影響正式環境 | [.mcp.json L4](../plugins/telegram-http/.mcp.json#L4)、[mcp-client.ts L26–32](../plugins/telegram-http/mcp-client.ts#L26) | TUI 比 daemon 早起時，第一次 `initialize` 就失敗，stdio 子程序退出也會中斷工具和通知，恢復取決於 TUI 重新啟動連線。 |
@@ -74,3 +76,64 @@
 
 1. stdio 子程序退出後，全隊的恢復要求是同一個 TUI 自動接回，還是允許有明確失聯提示、由人手動重連？部署是否啟用 MCP 環境白名單，也會決定 manifest 需明列哪些值。
 2. run 查詢的有效空清單是否足以證明永久消失？若結果 PUT 確實回 404、原 Item 還在 `in_session`，由哪一端結案、Core 應記什麼終態，才能維持 §87 並避免重做？
+
+## 複審（5dac7ad）
+
+本輪以 `85948d5` 的 17 項為準，逐項對照 `cbd55da..5dac7ad` 的七個提交。下列程式連結均指候選版。作者另存的 `last-*.txt` 在此環境沒有對應路徑，判定採用提交差異、實際執行結果及測試台同版 Fleet Core 契約。
+
+### 上一輪 17 項
+
+| # | 原發現 | 複審判定與依據 |
+|---|---|---|
+| 1 | TUI 比 daemon 早啟動或 stdio 子程序退出 | **stdio 退掉，HTTP 恢復仍有缺口。** 開始監聽後給主線 60 秒，逾時向既有 wrapper 請求一次。可以救回沒有 GET 的既有主線，也會打斷首條 GET 較慢的新主線。見下方計時。[啟動監看](../plugins/telegram-http/server.ts#L5811) |
+| 2 | 工具可列、通知握手未完成 | **原 stdio 問題退掉，HTTP 判活部分修正。** 同一 session 的 `initialize`、`initialized`、`tools/list` 都成功但從未開 GET，會請求重開。另一條暫無 PID 的 GET 仍可讓監看提早結束。[串流判斷](../plugins/telegram-http/server.ts#L4173)・[PID 比對](../plugins/telegram-http/server.ts#L5818) |
+| 3 | 遺失或換掉 session 後沿用失效 ID | **舊 client 退掉，啟動期有條件修復。** 已核發的 ID 可續用，陌生 ID 回 404。已連過一次後才失效，或等候期內未找到主線，這個啟動計時器不會再恢復連線。後續要靠原生客戶端重新握手或另行重開。[HTTP 的 ID 處理](../plugins/telegram-http/server.ts#L5581)・[計時器結束條件](../plugins/telegram-http/server.ts#L5824) |
+| 4 | stdio 子程序拿不到白名單外的埠 | **退掉。** manifest 直接使用 HTTP URL，埠由 TUI 展開，已移除 `mcp-client.ts` 和 Bun 子程序。現有部署仍需提供 `TELEGRAM_HTTP_PORT`。[manifest](../plugins/telegram-http/.mcp.json#L4) |
+| 5 | 工具 POST 的 SSE 已開、結果尚未送返即斷線 | **stdio 路徑退掉，工具結果未明留到之後。** 這七個提交沒有替已送出的工具建立執行收據。重新打開通知 GET 也無從確認該次工具的外部效果。[HTTP 入口](../plugins/telegram-http/.mcp.json#L4) |
+| 6 | 出版 canary 缺 `headersHelper` | **已修。** 第 27 行恢復通過。整份檢查仍有兩個原已失敗的標記，見實測數字。[manifest](../plugins/telegram-http/.mcp.json#L6)・[canary](../tools/canaries.txt#L27) |
+| 7 | 文件與 transport 不符、手動雙註冊會重送 | **文件及預設雙軌退掉，手動雙連仍在。** SETUP 已回到 HTTP。無 lanes 的 pull 成員若另開第二條獨立的 HTTP GET，同一則實收 2 次，關掉一條後下一則收 1 次。[設定說明](../plugins/telegram-http/SETUP.md#L216)・[廣播](../plugins/telegram-http/server.ts#L3930) |
+| 8 | 主線引用 did、分身引用車道標頭也算交付 | **原來兩種引文已修。** 主線只取外層允許來源的開頭標籤，分身核對啟動時實際傳給 `-p` 的整段 SHA-256 及送出時間。主線仍只從文字認來源，沒有核對紀錄的 `origin.kind`。同一輸入含兩個並列 channel 時，只認出第一個 did。[主線收據](../plugins/telegram-http/onsen-turn-transcript.ts#L26)・[分身送出時記錄](../plugins/telegram-http/lanes.ts#L5439) |
+| 9 | 同 session 交錯分支把 Stop 歸錯 | **仍在，兩個方向都實測到。** 新碼會排除另一支的父節點，但只保留當前回合。已完成的 A 能被重交，A 自己的擋停證據也能被漏掉。見下方 claim 歷程。[父節點處理](../plugins/telegram-http/onsen-turn-transcript.ts#L54) |
+| 10 | 同一 prompt 中較晚綁定的主線列一起被結案 | **原主線案例已修。** 每列各驗建立、領取、綁入與收據時間，`finalStop` 只標記該列的 ItemRefs。分身在 Stop 中途併入警報有另一個未修的同類問題。[逐列判定](../plugins/telegram-http/lanes-main.ts#L266)・[限縮 Stop 範圍](../plugins/telegram-http/onsen-claims.ts#L309) |
+| 11 | 唯一交付收據是 `queued_command` 時漏收 | **原案例已修。** 有可追溯父節點時，排隊附件能綁到正在進行的回合，採入時間包含前一筆 remove。本機 daemon 只靠該附件取得 did，原 claim 走到 `completed`。[吸收與時間](../plugins/telegram-http/onsen-turn-transcript.ts#L65) |
+| 12 | 多列交回主線，第二列 `not_taken` 後走錯 inbox | **已修。** 第一列在回合內及 Stop 後確認期間，第二列仍在 waiting。另實際讓第二列逾時，兩次主線交付都帶原 note，第二次用新 claim 完成。原本三次後停放的情形沒有重現。[每回合選一列](../plugins/telegram-http/lanes-main.ts#L790)・[更新目的地與 note](../plugins/telegram-http/lanes-main.ts#L1579) |
+| 13 | 舊拉取的直接 Call 結果 403 卡住後方 FIFO | **已修。** 直接 Call、未綁 claim 的排程結果移入各自的持久化紀錄，後方事件及另一份結果能送出。若排在結果前的普通事件持續 503，尚未轉出的結果仍會等在 FIFO，兩次同步均未嘗試 PUT。[轉存與推進游標](../plugins/telegram-http/onsen-client.ts#L1298) |
+| 14 | 查不到 run 就製造 404 丟結果 | **原輸入已修，仍有不經結果 PUT 就退休的路徑。** 空陣列、破損 JSON、壞 ID、查詢 404 都可再查。查詢回 202、204、206 時會計成 PUT 成功。結果 PUT 回 303，轉向的 GET 回 404 時又會計為永久拒收。兩者都會遺失結果。[查詢與 PUT](../plugins/telegram-http/onsen-client.ts#L1151)・[接受與拒收判斷](../plugins/telegram-http/onsen-client.ts#L504) |
+| 15 | 拒收檔寫不進去仍退休 | **已修。** 三條結果路徑各遇 1 次真正的 PUT 404。拒收檔不可寫及程序重開時仍保有待送，恢復後各留下 1 筆歸檔，PUT 各只有 1 次。既有案例還涵蓋追加成功、更新 ledger 前中斷的去重。[拒收處理](../plugins/telegram-http/onsen-client.ts#L525)・[歸檔去重](../plugins/telegram-http/onsen-client.ts#L1128) |
+| 16 | 真 PUT 404 後原 Item 只到 `in_session`，租約到期可重領 | **原重領問題已修，契約例外待定。** 用原 claim 回報 `completed`，結果已拒收，Item 的完成有自己的確認。測試時鐘前進 46 秒也領不到第二次。測試台同版契約 §4b 已定 87 仍要求排程在看到完成時讀得到已收下的結果。[核對原 claim](../plugins/telegram-http/onsen-claims.ts#L323)・[跨重啟與租約案例](../plugins/telegram-http/onsen-take.test.ts#L2108) |
+| 17 | 同次拒收在重啟後又記退避警告 | **原觀察已修。** 直接結果依序收到 422、重啟、422、404。兩版都記首次及最後 2 筆 error，退避 warn 由 2 筆降為 0 筆。歸檔本身失敗另有 warn。[每份結果的拒收記錄](../plugins/telegram-http/onsen-client.ts#L509) |
+
+### 60 秒的起算與主線身分
+
+關閉 Item take，使用實際的 Telegram daemon。先以同一 SDK 客戶端及原 MCP session 測量正常結束和強制中斷，再於私有 PTY 驗證實際 Claude Code TUI。暖啟從 daemon 恢復監聽起計，所有 wrapper 呼叫都在本機攔下並計數。
+
+| 情境 | 實測 |
+|---|---|
+| SDK，daemon 停 1.7 秒再起 | 正常 SIGTERM 和 SIGKILL 各一輪。重新監聽後分別在 659、657 ms 發出成功的 GET。兩輪都列出 6 個工具，同一則通知各收 1 次。各觀察 61.8 秒，重開請求 0，Item take 0。 |
+| SDK，daemon 停 4 秒再起 | SDK 1.27.1 預設的兩次重連都在離線期間用完。兩種停機方式在第 59 秒均為 0 次重開，分別於 60.004、60.020 秒請求 1 次。當時主線確實沒有 GET。 |
+| 實際 Claude Code 2.1.322，daemon 正常停 4 秒再起 | 隔離的 Linux 互動 TUI（`--bare`、本機 HTTP MCP）已登記並開啟 GET。恢復監聽後約 3.94 秒觀察到 GET 已接通，同一 TUI PID、同一 Claude session，觀察至第 62 秒重開 0 次。 |
+| 控制首條 GET 的冷啟測試 | 啟動後 2.6 秒才登記為 busy，工具清單已成功，先不開 GET。登記後 59 秒仍為 0，60.420 秒時已對該 PID 請求重開。攔下呼叫後，原程序首次 GET 仍得到 200。另一輪縮短門檻至 3.5 秒，於 daemon 起動後約 3.9 秒開 GET，重開 0 次。 |
+
+先發現登記才重設完整寬限。一般短重啟，只要主線 GET 在期限內恢復，就沒有誤重開。程式沒有檢查 busy 或啟動工作是否仍在進行，首條 GET 超過寬限的慢啟主線也會進入停止程序。這條 wrapper 路徑先對原 PID 送 TERM，三秒後仍在且符合程序檢查才送 KILL。每次啟動最多嘗試一次，更換 session 或 PID 會取消舊計時。[監看條件](../plugins/telegram-http/server.ts#L5824)・[實際停止順序](../plugins/telegram-http/channel-bot-control.ts#L1461)
+
+另有兩個會漏掉失聯主線的窗口。其他程序的 GET 先開時，peer PID 要等預設 2.5 秒的客戶端就緒時間才登記，這段時間任何未知 PID 都被當成本主線。用替身回傳另一個 PID，確認 daemon 稍後辨認出它，再關掉該 GET。主線從未連上，3.5 秒門檻後觀察到 0 條串流、0 次重開。第二個窗口在登記截止前最後一個巡檢間隔，使用 3 秒門檻、第 2.4 秒登記，6.8 秒時仍為 0 次。程式會先判定截止，再讀登記。沒有設定 tmux 名稱或 wrapper 標籤、inbox-only 及 roamer 都不啟用此監看。[未知 PID 的處理](../plugins/telegram-http/server.ts#L5813)・[登記 peer 的時點](../plugins/telegram-http/server.ts#L5724)
+
+### 重啟核對的兩種錯判
+
+- **做完卻重交。** 真 daemon 向主線交 A，並取得 intake。停機期間的合成逐字稿依序寫 A、同 session 的 B、父節點明確指回 A 的正常回答及乾淨 Stop。重啟後原 claim 得到 `in_session → cut_person`。同一寄件人的下一則到來，A 實際被 take 2 次、交付 2 次。另一例是 Stop 先被攔下、同一條父鏈繼續執行並正常結束，原 claim 也得到 `cut_person`，因為第一次被攔的標記不會清掉。[回合選擇與結尾](../plugins/telegram-http/onsen-turn-transcript.ts#L61)・[復原時回報 cut](../plugins/telegram-http/lanes-main.ts#L274)
+- **還沒做完卻結案。** A 寫了候選 `end_turn`，穿插 B，接著 A 自己的 Stop 摘要明示阻擋，父節點仍指向 A 的回答。重啟後原 claim 得到 `in_session → completed`。解析器只對目前的 B 核對父節點，因而略過原本足以否定 A 結束的紀錄。這兩個分支排列來自本機合成資料，未量測部署中的出現頻率。[單一目前回合](../plugins/telegram-http/onsen-turn-transcript.ts#L38)・[停止摘要](../plugins/telegram-http/onsen-turn-transcript.ts#L89)
+- **分身的原 prompt 正確也可能多結一列。** 擷取實際啟動分身的 `-p`，寫入它的正常回答。稍後才加入同事件的第二個警報，實際 Stop hook 因交入新警報而擋停，隨即重啟，其間沒有第二個回答。第二列仍得 `in_session → completed`。真實 hook 把併入警報放在 `extra`，復原只排除 `steered`，隨後對整組回報。舊日誌沒有雜湊或送出時間、以及帶已交入 `steered` Item 的 run，走保守的 cut，已做過的工作仍可能再交。[併入紀錄](../plugins/telegram-http/lanes.ts#L3490)・[復原整組](../plugins/telegram-http/lanes.ts#L3891)・[回報各列](../plugins/telegram-http/lanes.ts#L3996)
+
+### 舊拉取與結果寫入
+
+用同一份直接 Call 結果持續回 403，後面排一筆獨立事件，同步、重啟、再同步。現行出版線的本機參考 `origin/main`、第三輪候選、第四輪候選的結果如下。只讀取 Git 物件比對版本。
+
+| 版本 | 結果 PUT 次數 | 後方事件送出次數 | 最後的結果 |
+|---|---:|---:|---|
+| `6c1ee38`（`origin/main`） | 1 | 1 | 403 歸檔，待送 0 |
+| `cbd55da` | 2 | 0 | 結果與事件都待送 |
+| `5dac7ad` | 2 | 1 | 僅被拒結果待送 |
+
+因此即使全員繼續 pull，升級也有行為改變。相對 `cbd55da`，主線由 stdio 改回 HTTP。相對 `6c1ee38`，HTTP manifest 與 helper 相同，但主線啟動監看增加了實際重開的可能。Call 與排程結果會另外落盤、個別重試並帶同一個冪等鍵，直接 Call 的結果遭 403 會保留待送。非結果的 Call 進度仍走原 FIFO，403 照原規則跳過。分身開始時多記 prompt 雜湊及時間，只有持有對應 Item 的復原與交回主線才走此次的 claim 處理。七個提交沒有更改舊拉取的收件選取或 ACK 程式。[Call 分流](../plugins/telegram-http/onsen-client.ts#L1298)・[啟動分身](../plugins/telegram-http/lanes.ts#L5436)・[舊拉取](../plugins/telegram-http/onsen-inbox.ts)
+
+**永久丟失的判斷仍有兩個缺口。** 無 call ID 的排程先查 run。把 GET 的回應分別設為 202、204、206，FIFO 與綁 claim 兩路共六組全都只 GET 1 次、結果 PUT 0 次、待送 0、`calls_put` 卻加 1。三個綁 claim 案例還向 Core 替身報了原 Item 完成。另讓結果 PUT 回 303，預設 fetch 跟到另一資源，其 GET 回 404，直接 Call 和兩種排程共三組全寫了拒收檔。修好端點並重開後仍沒有重送。這些是 loopback 故障輸入，測試台正常查無 run 則回 200 空頁。接受結果須能證明對目標 Call 的結果寫入成功，永久拒收也須能證明 404 來自該次 PUT。[HTTP 回應來源](../plugins/telegram-http/onsen-client.ts#L1085)・[查詢與結果的分界](../plugins/telegram-http/onsen-client.ts#L1151)
