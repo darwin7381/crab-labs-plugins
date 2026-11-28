@@ -273,6 +273,40 @@ describe('spool and sync', () => {
 })
 
 describe('chat_history', () => {
+  test.each([
+    ['query', '搜內容用 q'],
+    ['chat_id', '指定聊天用 chat'],
+    ['text', '搜內容用 q'],
+    ['weather_forecast', ''],
+  ])('rejects the unknown parameter %s before looking up history', async (name, hint) => {
+    const on = fakeOnsen(), c = client(tmp(), on.f)
+    const answer = await c.queryHistory({ [name]: 'needle' })
+    expect(answer).toContain(`"${name}" 不是參數`)
+    if (hint) expect(answer).toContain(hint)
+    expect(answer).toContain('limit、since、until、q、id、chat')
+    expect(on.calls).toHaveLength(0)
+  })
+
+  test('rejects the whole call when a message id and multiple unknown names are supplied', async () => {
+    const on = fakeOnsen(), c = client(tmp(), on.f)
+    const args = { id: '#1', query: 'needle', chat_id: JOEY }
+    const answer = await c.queryHistory(args)
+    expect(answer).toContain('"query" 不是參數，搜內容用 q')
+    expect(answer).toContain('"chat_id" 不是參數，指定聊天用 chat')
+    expect(on.calls).toHaveLength(0)
+  })
+
+  test('still runs the default list and passes the supported filters to Onsen', async () => {
+    const on = fakeOnsen(), c = client(tmp(), on.f)
+    const since = '2026-11-25T00:00:00.000Z', until = '2026-11-28T00:00:00.000Z'
+    await c.queryHistory({})
+    await c.queryHistory({ chat: '-10042', q: 'needle', since, until, limit: 3 })
+    expect(on.calls.map(call => Object.fromEntries(new URLSearchParams(call.path.split('?')[1])))).toEqual([
+      { agent: AGENT, limit: '20', chat: JOEY },
+      { agent: AGENT, limit: '3', chat: '-10042', since, until, q: 'needle' },
+    ])
+  })
+
   test('list: oldest first, UTC, who / #id tg:n / text, truncation marked, the count line; the agent credential and X-Onsen-Via: tool go with it', async () => {
     const dir = tmp(), on = fakeOnsen(), c = client(dir, on.f)
     c.recordMessage(inboundItem(AGENT, tgMsg(2166, '第一則\n第二行'), '第一則\n第二行'))

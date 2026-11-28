@@ -1,5 +1,5 @@
 // Onsen (WO-139): the chat_history tool's definition, shared by the main's Telegram server (server.ts) and every lane (lanes.ts LANE_TOOLS).
-// A definition only: the query itself is onsen-client.ts (OnsenClient.queryHistory), handed to lanes.ts through LanesDeps.chatHistory.
+// OnsenClient.queryHistory in onsen-client.ts validates the arguments here before looking up history for either caller.
 
 export const HISTORY_ID_HINT = '標籤上的 message_id 用純數字或 tg:N，清單上的 Onsen 編號用 #N'
 
@@ -17,6 +17,21 @@ export const CHAT_HISTORY_TOOL = {
       chat: { type: 'string', description: '哪個聊天（標籤上的 chat_id）；不填 = 你和 Joey 的私訊' },
     },
   },
+}
+
+const historyParams = Object.keys(CHAT_HISTORY_TOOL.inputSchema.properties)
+
+function historyParamHint(name: string): string {
+  if (name === 'query' || name === 'text') return '，搜內容用 q'
+  if (name === 'chat_id') return '，指定聊天用 chat'
+  return ''
+}
+
+export function historyParamError(args: object): string | undefined {
+  const unknown = Object.keys(args).filter(name => !historyParams.includes(name))
+  if (!unknown.length) return
+  const issues = unknown.map(name => `${JSON.stringify(name)} 不是參數${historyParamHint(name)}`)
+  return `${issues.join('，')}（chat_history 可用參數為 ${historyParams.join('、')}）。`
 }
 
 // WO-153 (Chiron): close a page form the agent sent (Onsen POST /forms/close, the daemon's own mesh credential). The main's server (server.ts) and every lane

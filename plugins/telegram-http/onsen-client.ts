@@ -30,7 +30,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { randomUUID } from 'crypto'
 import { basename, join } from 'path'
 import { OnsenIds } from './onsen-connector.ts'
-import { HISTORY_ID_HINT } from './onsen-tool.ts'
+import { HISTORY_ID_HINT, historyParamError } from './onsen-tool.ts'
 import type { WakeItem } from './onsen-wake.ts'
 
 // ------------------------------------------------------------------ records (the contract posted on WO-139)
@@ -1230,6 +1230,8 @@ export class OnsenClient {
   // ---------------------------------------------------------------- chat_history
   /** via: who looks it up, for Onsen's lookup counts (tool = the agent's chat_history; hook = a hook putting history back, Onsen step 2) */
   async queryHistory(a: HistoryArgs, via: 'tool' | 'hook' = 'tool', o: HistoryOpts = {}): Promise<string> {
+    const paramError = historyParamError(a)
+    if (paramError) return paramError
     const tmo = o.timeoutMs ?? this.cfg.queryTimeoutMs ?? 4000, cut = o.cut ?? CUT
     const limit = Math.max(1, Math.min(200, Math.floor(Number(a.limit ?? 20)) || 20))
     let since: string | undefined, until: string | undefined
