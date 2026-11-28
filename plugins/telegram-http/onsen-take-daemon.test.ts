@@ -4,6 +4,8 @@ import { randomUUID } from 'crypto'
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import manifest from './.mcp.json'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { createEvents } from './lanes-events.ts'
@@ -95,11 +97,14 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     return health?.pid === proc.pid
   })
   await ready()
-  const restart = async (whileStopped?: () => void) => { proc.kill('SIGKILL'); await proc.exited; whileStopped?.(); proc = spawn(); await ready() }
+  const restart = async (whileStopped?: () => void | Promise<void>) => { proc.kill('SIGKILL'); await proc.exited; await whileStopped?.(); proc = spawn(); await ready() }
   return { f, root, lanes, state, proc, base, journal, log, restart }
 }
 
-async function connectedMain(setup?: (root: string) => Record<string, string>) {
+async function connectedMain(
+  setup?: (root: string) => Record<string, string>,
+  transport?: (d: Awaited<ReturnType<typeof daemon>>) => StreamableHTTPClientTransport | StdioClientTransport,
+) {
   const sid = randomUUID(), pid = process.pid, turn = 'person-prompt'
   let registryFile = '', transcript = '', entry: Record<string, unknown> = {}
   const d = await daemon({ MCP_READY_DELAY_MS: '50' }, 200, root => {
@@ -125,7 +130,7 @@ async function connectedMain(setup?: (root: string) => Record<string, string>) {
   const offers: any[] = []
   const client = new Client({ name: 'main-test', version: '1' }, { capabilities: {} })
   client.fallbackNotificationHandler = async n => { if (n.method === 'notifications/claude/channel') offers.push(n.params) }
-  await client.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers } }))
+  await client.connect(transport?.(d) ?? new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers } }))
   clean.push(() => client.close())
   return { d, sid, turn, transcript, registryFile, entry, client, offers, hook }
 }
@@ -149,6 +154,41 @@ async function activePerson(id: string, bind = true) {
   }
   return { ...connected, row, stop }
 }
+
+test('a running plugin client receives the next notification after a long daemon-only restart', async () => {
+  let stdio!: StdioClientTransport
+  const { d, client, offers, hook } = await connectedMain(() => ({ MCP_REQUIRE_TOKEN: '1' }), d => {
+    const cfg = manifest.mcpServers['telegram-http']
+    const port = new URL(d.base).port
+    const tokenDir = join(d.root, 'loopback')
+    mkdirSync(tokenDir)
+    writeFileSync(join(tokenDir, port), 'test-loopback')
+    stdio = new StdioClientTransport({
+      command: cfg.command, args: cfg.args.map(a => a.replace('${CLAUDE_PLUGIN_ROOT}', import.meta.dir)),
+      cwd: d.root, env: { PATH: process.env.PATH!, HOME: join(d.root, 'home'), TELEGRAM_HTTP_PORT: port, MCP_TOKEN_DIR: tokenDir },
+    })
+    return stdio
+  })
+  const tools = (await client.listTools()).tools.map(t => t.name)
+  const sessions = async () => (await (await fetch(d.base + '/healthz')).json()).active_sessions
+  const issued = () => JSON.parse(readFileSync(join(d.state, 'mcp-sessions.json'), 'utf8'))
+  const before = issued()
+  expect(before).toHaveLength(1)
+  const bridgePid = stdio.pid
+  await waitFor(() => d.log().includes('owned by claude pid'))
+  await d.restart(() => Bun.sleep(6000))
+  // Observe the autonomous GET before the TUI makes any new tool call.
+  await waitFor(async () => await sessions() === 1 && d.log().includes('MCP session resumed: ' + before[0]), 10000)
+  expect(stdio.pid).toBe(bridgePid)
+  expect(issued()).toEqual(before)
+  const row = d.f.add('first-after-daemon-restart')
+  await waitFor(() => offers.some(n => n.content.includes(row.id)), 10000)
+  const received = offers.filter(n => n.content.includes(row.id))
+  expect(received).toHaveLength(1)
+  await hook('UserPromptSubmit', { dids: received[0].meta.did.split(',') })
+  await waitFor(() => row.claim?.session_id === 'main')
+  expect((await client.listTools()).tools.map(t => t.name)).toEqual(tools)
+}, 25000)
 
 test('real daemon completes an idle main person item with its reply after the final Stop', async () => {
   const { d, row, client, offers, stop } = await activePerson('main-happy')

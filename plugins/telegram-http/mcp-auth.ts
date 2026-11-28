@@ -4,8 +4,8 @@
 // or a container in the host's network namespace, could open /mcp (or /fleet) and have this daemon act
 // as its agent — fleet calls and mail signed with the agent's mesh credential, replies as its bot.
 // Each daemon therefore keeps a token in <dir>/<port> (dir 0700, file 0600; kept across
-// restarts so live clients reconnect), and the TUI presents it through the plugin's
-// headersHelper (mcp-auth-header.sh), which reads the same file. Same-uid processes can read
+// restarts so live clients reconnect). The TUI's mcp-client.ts reads that file on each request.
+// Direct HTTP clients can use mcp-auth-header.sh for the same header. Same-uid processes can read
 // the file too — the boundary is the uid, which is the point.
 //
 // MCP_REQUIRE_TOKEN=1 refuses /mcp without it. Unset = report-first: allowed, counted in

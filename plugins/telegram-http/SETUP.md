@@ -21,7 +21,7 @@
 
 這份 fork（**Route B**）把 bot 拆成獨立 HTTP MCP daemon：
 - daemon 由 launchd 監管，常駐
-- claude TUI 透過 `StreamableHTTPClientTransport` 連 daemon
+- Telegram 的 TUI 透過 stdio 啟動 `mcp-client.ts`，由它維持到 daemon 的 HTTP 通知串流
 - claude TUI 重啟 daemon 不動，重連即可
 - 訊息在 claude 斷線期間有 disk + memory **replay queue**，不掉資料
 
@@ -216,7 +216,7 @@ ls ~/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.0.0/
 # 應該看到 .claude-plugin/  .mcp.json  server.ts  skills/  package.json ...
 ```
 
-確認 `.mcp.json` 含 `?v=crab-labs` URL 差異化（避免被官方 plugin 的 dedup 邏輯 suppress）：
+確認 Telegram 的 `.mcp.json` 已載入隨 TUI 執行的連線程式。
 
 ```bash
 cat ~/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.0.0/.mcp.json
@@ -228,14 +228,15 @@ cat ~/.claude/plugins/cache/crab-labs-plugins/telegram-http/1.0.0/.mcp.json
 {
   "mcpServers": {
     "telegram-http": {
-      "type": "http",
-      "url": "http://127.0.0.1:${TELEGRAM_HTTP_PORT}/mcp?v=crab-labs"
+      "type": "stdio",
+      "command": "bun",
+      "args": ["--no-env-file", "${CLAUDE_PLUGIN_ROOT}/mcp-client.ts"]
     }
   }
 }
 ```
 
-> ⚠️ 沒有 `?v=crab-labs` 的話，claude TUI 會把這 plugin 跟官方 `telegram` plugin 視為 duplicate 並 suppress 掉。詳見 §11.1。
+TUI 的 `PATH` 需能執行 `bun`。`mcp-client.ts` 使用 `TELEGRAM_HTTP_PORT` 及 daemon 的本機 token。從舊版 HTTP 設定升級時，TUI 需先載入一次新 plugin。之後只重開 daemon，原來的 TUI 會自動接回通知。
 
 ---
 
@@ -589,11 +590,11 @@ You're not allowed yet. Run in Claude Code:
 
 **原因**：claude TUI 用 URL 做 dedup signature（`YjH(config)`）。如果 `.mcp.json` URL 跟其他 plugin 一樣，會被當 duplicate。
 
-**修法**：cache + marketplace 的 `.mcp.json` URL 加 `?v=crab-labs` query string：
+Telegram 請依 §2 核對快取中的 stdio 設定。以下 URL 修正只適用於 Discord 的 HTTP 設定。
 
 ```bash
 # Cache（claude 實際讀的）
-for plugin in telegram-http discord-http; do
+for plugin in discord-http; do
   env_var=$(echo $plugin | tr 'a-z-' 'A-Z_'  | sed 's/HTTP/HTTP_PORT/')
   jq --arg url "http://127.0.0.1:\${$env_var}/mcp?v=crab-labs" \
     --arg key $plugin \
