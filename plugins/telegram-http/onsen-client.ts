@@ -31,6 +31,7 @@ import { randomUUID } from 'crypto'
 import { basename, join } from 'path'
 import { OnsenIds } from './onsen-connector.ts'
 import type { Step } from './lanes-boundary.ts'
+import { runOf } from './lanes-threads.ts'
 import { HISTORY_ID_HINT, historyParamError } from './onsen-tool.ts'
 import type { WakeItem } from './onsen-wake.ts'
 import type { TakeMode } from './onsen-take.ts'
@@ -566,12 +567,12 @@ export class OnsenClient {
     return recorded
   }
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean {
-    for (const { noReceipt } of Object.values(this.scheduled)) {
-      if (!noReceipt?.resultFor?.call_id || noReceipt.mainSession !== session || noReceipt.resultFor?.run_id !== run) continue
-      const idem = `call:${noReceipt.resultFor.call_id}:result`
-      return this.recordTakeReceipt('fifo:' + idem, { event: noReceipt.item_id, run_id: run, call_id: noReceipt.resultFor.call_id ?? null, idem, body: { result } })
-    }
-    return false
+    const matches = Object.values(this.scheduled).map(e => e.noReceipt)
+      .filter(e => e?.mainSession === session && e.resultFor?.run_id === run)
+    const binding = matches[0], call = binding?.resultFor?.call_id
+    if (!binding || !call || matches.some(e => e?.resultFor?.call_id !== call)) return false
+    const idem = 'call:' + call + ':result'
+    return this.recordTakeReceipt('fifo:' + idem, { event: binding.item_id, run_id: run, call_id: call, idem, body: { result } })
   }
   private releaseCompletions(): boolean {
     let released = false
@@ -1301,8 +1302,10 @@ export class OnsenClient {
       // A pre-upgrade receipt can recover its Call only from the exact Item it was taken from.
       const r = await this.get('/v1/items/' + encodeURIComponent(c.claim.item_id), cred, 'hook', undefined, 'manual')
       const item = r.json?.data
+      const claim = c.claim.claim_id
       if (r.status !== 200 || item?.id !== c.claim.item_id || item.kind !== 'schedule' ||
-          !item.refs?.some((ref: { kind: string; value: string }) => ref.kind === 'run' && String(ref.value) === c.run_id) ||
+          !(item.claim?.id === claim || item.events?.some((e: { kind: string; claim_id?: string }) => e.kind === 'claimed' && e.claim_id === claim)) ||
+          runOf(Object.fromEntries((item.refs ?? []).map((ref: { kind: string; value: string }) => [ref.kind, ref.value])), item.payload?.run_id) !== c.run_id ||
           !item.call_id || !current()) return { status: 0, json: { error: 'cannot establish the receipt’s Call from its Item' }, putId: null }
       id = c.call_id = String(item.call_id)
       this.saveScheduled()
@@ -1498,8 +1501,10 @@ export class OnsenClient {
         // In take mode a legacy state PUT may only record a fact. The Item's legacy ACK
         // supplies completion; Core projects a completed Item with outcome failed as a failed Call.
         const expected = c.body.state === 'failed' ? { outcome: 'failed' } : c.body.result
-        if (this.cfg.takingItems?.() && expected && r.status === 200) {
+        if (this.cfg.takingItems?.() && expected && r.status >= 200 && r.status < 300) {
+          if (r.status !== 200) return this.fail('舊回報仍待確認：Call ' + id + ' HTTP ' + r.status)
           if (!r.json?.data?.result && !['cancelled', 'expired'].includes(r.json?.data?.state)) r = await put({ result: expected })
+          if (r.status >= 200 && r.status < 300 && r.status !== 200) return this.fail('舊結果仍待確認：Call ' + id + ' HTTP ' + r.status)
           if (r.status === 200) {
             const stored = r.json?.data?.result
             if (['cancelled', 'expired'].includes(r.json?.data?.state)) {

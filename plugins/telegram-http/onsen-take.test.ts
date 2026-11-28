@@ -2136,7 +2136,7 @@ test('a schedule waits through 4xx and restart for its own result while another 
   await r.sync()
   const claim = schedule.claim!.id
   expect(r.claims.callsInTurn('main', 'previous-run')).toEqual([])
-  expect(r.claims.callsInTurn('main', 'turn')).toEqual([{ item: schedule.id, call: 'missing', run: '123' }])
+  expect(r.claims.callsInTurn('main', 'turn')).toEqual([{ item: schedule.id, call: 'missing', run: '123', scheduled: true }])
   const refusedFetch = r.client.cfg.fetch
   r.client.cfg.fetch = (async (url, init) => String(url).endsWith('/missing/state') ? Response.json({ error: { message: 'invalid result' } }, { status: 400 }) : fetch(url, init)) as typeof fetch
   r.client.recordCall({ claim: { item_id: schedule.id, claim_id: claim }, call_id: 'missing', run_id: '123', event: 'run', idem: 'result-123', body: { result: { outcome: 'ok' } } })

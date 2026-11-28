@@ -767,8 +767,9 @@ def receipt_cli_calls(cmd, depth=0):
                 out += receipt_cli_calls(inner, depth + 1)
             continue
         if prog == RECEIPT_CLI and args[:1] == ['complete']:
-            pos = positionals(args[1:], skip_next=('--outcome', '--note'))
-            out.append({'run_id': pos[0] if pos else '', 'outcome': option_value(args, ('--outcome',)) or 'done', 'note': option_value(args, ('--note',)) or ''})
+            pos = positionals(args[1:], skip_next=('--outcome', '--note', '--call-id'))
+            call = {'call_id': option_value(args, ('--call-id',)) or '?'} if any(a == '--call-id' or a.startswith('--call-id=') for a in args) else {}
+            out.append({'run_id': pos[0] if pos else '', **call, 'outcome': option_value(args, ('--outcome',)) or 'done', 'note': option_value(args, ('--note',)) or ''})
     return out
 
 

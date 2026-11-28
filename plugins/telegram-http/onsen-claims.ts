@@ -132,8 +132,8 @@ export class Claims implements ClaimStore {
   callsInTurn(session: string, turn?: string) {
     return this.held().flatMap(item => {
       const row = this.rows[item]!
-      return turn && row.turn === turn && row.session_id === session && row.in_session_at && row.call_id
-        ? [{ item, call: row.call_id, run: row.run_id }] : []
+      return turn && row.turn === turn && row.session_id === session && row.in_session_at && (row.scheduled || row.call_id)
+        ? [{ item, call: row.call_id, run: row.run_id, scheduled: !!row.scheduled }] : []
     })
   }
   owns(id: string, offerVersion?: number): boolean {

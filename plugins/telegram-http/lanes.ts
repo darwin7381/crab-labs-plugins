@@ -2187,9 +2187,15 @@ export const DECISION_LANE_TOOL_NAMES = ['decide_later', 'mailbox_card']
 const COMMITMENT_DONE_TOOL = { name: 'commitment_done', description: 'Mark a promise done using the id returned by commitment. A completed promise stops waiting for its deadline.',
   inputSchema: { type: 'object', properties: { commitment_id: { type: 'string' }, note: { type: 'string', description: 'what was done (one line, optional)' } }, required: ['commitment_id'] } }
 /** the lane tools a run lists: every lane's, plus the mailbox for the mail lane */
+function laneReceiptTool(tool: { name: string; description: string; inputSchema: any }) {
+  const base = receiptStepsOn() ? receiptToolWithSteps(tool) : tool
+  if (!takingItems()) return base
+  return { ...base, description: base.description + ' A receipt applies to one held Call. Name call_id for a peer, or run_id for a schedule. An unnumbered receipt requires exactly one held schedule.',
+    inputSchema: { ...base.inputSchema, properties: { ...base.inputSchema.properties, call_id: { type: 'string' } } } }
+}
 export function laneToolsFor(kind: LaneKind | undefined, run: { fanout?: boolean } = {}): any[] {
   // WO-125 (C): with LANES_RECEIPT_STEPS on, the receipt takes `steps` (receiptToolWithSteps); off, LANE_TOOLS as they were
-  const base = receiptStepsOn() ? LANE_TOOLS.map(t => t.name === 'receipt' ? receiptToolWithSteps(t) : t) : LANE_TOOLS
+  const base = LANE_TOOLS.map(t => t.name === 'receipt' ? laneReceiptTool(t) : t)
   // WO-127 (LANES_DECISIONS): decide_later for every lane, mailbox_card for the mail lane; off, the lists as they were
   // WO-128 (LANES_DEFER_DECISIONS): both take urgent_because; off, Epeius's definitions as 1.38 listed them
   const urg = <T extends { inputSchema: { properties: Record<string, unknown> } }>(t: T): T => deferDecisionsOn() ? ({ ...t, inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties, urgent_because: URGENT_BECAUSE_PROP } } }) : t
@@ -5896,30 +5902,24 @@ export function callAnswered(to: string, replyTo: unknown): CallRef | null {
   }
   return null
 }
-/** A combined delivery answers the last call from that peer, as in the lane's coalesced-message rule. */
-function boundReplyRef(to: unknown, events: { id: string; from?: string; no_reply?: boolean; btcc_msg_id?: string }[]): string | undefined {
-  const peer = String(to ?? '').trim().toLowerCase()
-  const call = events.findLast(e => !e.no_reply && e.from?.trim().toLowerCase() === peer)
-  return call?.btcc_msg_id || call?.id
-}
-
 function heldDescription(calls: HeldCall[]): string {
-  return calls.map(c => c.run ? 'run ' + c.run + '（Call ' + c.call + '）' : 'Call ' + c.call).join('、') || '沒有 Call'
+  return calls.map(c => [c.run && 'run ' + c.run, c.call && 'Call ' + c.call].filter(Boolean).join(' / ') || '排程 Item ' + c.item).join('、') || '沒有 Call'
 }
 
 function receiptTarget(session: string, turn: string | undefined, input: { run_id?: unknown; call_id?: unknown }): HeldCall {
   const calls = itemReceiver?.claims.callsInTurn(session, turn) ?? []
   const run = String(input.run_id ?? '').trim(), call = String(input.call_id ?? '').trim()
-  const matches = calls.filter(c => (!run || c.run === run) && (call ? c.call === call : !!c.run))
-  if (matches.length === 1) return matches[0]!
+  const matches = calls.filter(c => (!run || c.run === run) && (call ? c.call === call : c.scheduled))
+  if (matches.length === 1 && matches[0]!.call) return matches[0]!
   const wanted = [run && 'run ' + run, call && 'Call ' + call].filter(Boolean).join('、')
   throw new Error((wanted ? wanted + ' 不能對應到你手上的一通 Call' : '請寫明 run 或 Call 編號') + '；你手上的是 ' + heldDescription(calls))
 }
 
-function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: string; from?: string; btcc_msg_id?: string; onsen_items?: ItemRef[] }[]): CallReply | null {
+function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: string; from?: string; no_reply?: boolean; btcc_msg_id?: string; onsen_items?: ItemRef[] }[]): CallReply | null {
   const ref = String(quote ?? '').trim(), peer = to.trim().toLowerCase()
   const matches = calls.flatMap(c => {
-    const e = bound.find(e => !c.run && e.from?.toLowerCase() === peer && e.onsen_items?.some(r => r.kind === 'call' && r.onsen_item_id === c.item))
+    if (c.scheduled || !c.call) return []
+    const e = bound.find(e => (ref || !e.no_reply) && e.from?.toLowerCase() === peer && e.onsen_items?.some(r => r.kind === 'call' && r.onsen_item_id === c.item))
     if (!e || ref && ![e.id, e.btcc_msg_id, c.call].includes(ref) && journal?.get('msg', ref)?.event !== e.id) return []
     return [{ call: c.call, reply_to: e.btcc_msg_id || e.id }]
   })
@@ -5928,7 +5928,7 @@ function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: s
   return null
 }
 
-function mainCallReply(to: string, replyTo: unknown, explicitWork = false): CallReply | null {
+function mainCallReply(to: string, replyTo: unknown): CallReply | null {
   const ref = String(replyTo ?? '').trim()
   if (takingItems()) {
     const turn = mainTurn()
@@ -5939,7 +5939,7 @@ function mainCallReply(to: string, replyTo: unknown, explicitWork = false): Call
 }
 
 export async function resolveMainCall(to: string, replyTo: unknown, explicitWork = false): Promise<CallReply | null> {
-  if (D?.role === 'tg') return mainCallReply(to, replyTo, explicitWork)
+  if (D?.role === 'tg') return mainCallReply(to, replyTo)
   const r = await peerCall(TG_PORT, '/lanes/call-answered', 'POST', { to, reply_to: replyTo, ...(explicitWork ? { explicit_work: true } : {}) })
   if (r?.error) throw new Error(String(r.error))
   if (!r && String(replyTo ?? '').trim()) throw new Error('無法確認這段對話手上的 Call；請稍後再送。')
@@ -6526,7 +6526,7 @@ export const LANE_TOOLS = [
   { name: 'handoff_main', description: 'Hand this work to the main session (a promise on behalf of the agent, an irreversible action, something that needs the main\'s context or tools). The main is woken with your text, takes over and reports to Joey itself. Do NOT notify Joey about it yourself.',
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'everything the main needs: who asked what (ids, exact text), what you found, what is left to do' } }, required: ['text'] } },
   { name: 'receipt', description: 'Closing report of a lane run, and the execution receipt of a scheduled routine ([scheduled][...][run:N]; pass run_id then). outcome: nothing-to-do | done | failed. Fill happened / did / promised / needs_main, each ONE concrete line (ids, numbers, names, times; the exact text sent to a peer; "無" when nothing): they are your part of the main\'s digest. summary (one line) still works as the fallback.',
-    inputSchema: { type: 'object', properties: { run_id: { type: 'string' }, call_id: { type: 'string', description: 'A Call held in this turn' }, outcome: { type: 'string' }, summary: { type: 'string' },
+    inputSchema: { type: 'object', properties: { run_id: { type: 'string' }, outcome: { type: 'string' }, summary: { type: 'string' },
       happened: { type: 'string', description: 'what happened (the event and what you found)' },
       did: { type: 'string', description: 'what you did and the result of each action' },
       promised: { type: 'string', description: 'what was promised to whom, by when (or 無)' },
@@ -6948,17 +6948,10 @@ export function laneSendArgs(a: any): { ok: true; f: LaneSendFields; to: string;
 /** Replies to the caller of this run use its BTCC number or router event id. Both pull and take record the Onsen Call on that event. */
 export function answerToCallArgs(a: any, ...bound: (InEvent | undefined)[]): any {
   const line = String(a?.line ?? '').trim()
-  if (!takingItems()) {
-    const ev = bound[0]
-    if (line || !ev || ev.source !== 'mesh' || (ev.line ?? 'call') !== 'call' || ev.no_reply
-      || (!ev.btcc_msg_id && !callOfEvent(ev.id)) || ev.from?.trim().toLowerCase() !== String(a?.to ?? '').trim().toLowerCase()) return a
-    return { ...a, line: 'call', reply_to: String(a?.reply_to ?? '').trim() ? a.reply_to : ev.btcc_msg_id || ev.id }
-  }
-  if (line && lineOf(line) !== 'call') return a
-  const calls = bound.filter((e): e is InEvent => !!e && e.source === 'mesh' && (e.line ?? 'call') === 'call' && !e.synthetic && !e.reply_to_id && !e.answers_call
-    && (!e.item_kind || e.item_kind === 'peer_call') && !!(e.btcc_msg_id || callOfEvent(e.id)))
-  const ref = boundReplyRef(a?.to, calls)
-  return ref ? { ...a, line: 'call', reply_to: String(a?.reply_to ?? '').trim() ? a.reply_to : ref } : a
+  const ev = bound[0]
+  if (line || !ev || ev.source !== 'mesh' || (ev.line ?? 'call') !== 'call' || ev.no_reply
+    || (!ev.btcc_msg_id && !callOfEvent(ev.id)) || ev.from?.trim().toLowerCase() !== String(a?.to ?? '').trim().toLowerCase()) return a
+  return { ...a, line: 'call', reply_to: String(a?.reply_to ?? '').trim() ? a.reply_to : ev.btcc_msg_id || ev.id }
 }
 // WO-148 (review of WO-153, the coordinator): form_close takes a question off Joey's 「等你決定」 and his old link then says it is closed, with no way back for
 // the lane; Onsen's "only your own" is the agent's (main and lanes share the credential), so a lane can close a form the main sent. For a lane it is now:
@@ -7329,7 +7322,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         return stepsRefusal(outcome, steps)
       }
       const bl = blockFactsOn() ? blockedFacts(tok.blocked) : null
-      const left = !!runIdArg && receiptLeftForMain(runIdArg)            // 1.38.2: the run is the main's to complete: this receipt records the lane's part only
+      const left = !takingItems() && !!runIdArg && receiptLeftForMain(runIdArg)            // 1.38.2: the run is the main's to complete: this receipt records the lane's part only
       if (bl && runIdArg && isSuccess(outcome) && !receiptFiled(runIdArg) && !left) return blockedReceiptRefusal(runIdArg, outcome, bl)
       const notDone = steps ? stepsNotDoneText(steps) : ''
       if (steps) { tok.steps = { marked: steps.length, notDone: steps.filter(x => !x.done).length }; tok.stepList = steps }
@@ -8296,7 +8289,7 @@ export function mainToolDefs(): any[] {
     { name: 'peer_hold', description: '[lanes · main only] Put a peer agent on hold: ALL its events go to the ledger only (no lane, no reply, nothing woken) until the time runs out or the hold is lifted. Use it when you have decided not to answer an agent. The hold shows in the digest. minutes: how long; until_lifted: true to hold until it is lifted (peer_hold again with minutes 0, or Joey /lanes release <peer>).',
       inputSchema: { type: 'object', properties: { peer: { type: 'string', description: 'the agent name, e.g. cain' }, minutes: { type: 'number', description: 'minutes to hold; 0 lifts the hold' }, until_lifted: { type: 'boolean', description: 'true: hold until it is lifted' }, reason: { type: 'string', description: 'why (one line)' } }, required: ['peer', 'reason'] } },
     COMMITMENT_DONE_TOOL,
-    ...(takingItems() ? [{ ...receiptToolWithSteps(LANE_TOOLS.find(t => t.name === 'receipt')!), description: 'Submit the result of a scheduler run held by the main in this turn. Include outcome and summary. Specify run_id or call_id when the turn holds multiple scheduled Calls.' }] : []),
+    ...(takingItems() ? [{ ...laneReceiptTool(LANE_TOOLS.find(t => t.name === 'receipt')!), description: 'Submit the result of a scheduler run held by the main in this turn. Include outcome and summary. Specify run_id or call_id when the turn holds multiple scheduled Calls.' }] : []),
     { name: 'lane_close', description: '[lanes · main only] Close a lane. Its pending Onsen Items return to the main with a note.', inputSchema: { type: 'object', properties: { lane_id: { type: 'string' } }, required: ['lane_id'] } },
     { name: 'ledger_query', description: LEDGER_QUERY_DESCRIPTION,
       inputSchema: { type: 'object', properties: {
@@ -9070,8 +9063,9 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     const b = await readBody(req), tok = runTokens.get(token)!
     let run = String(b.run_id ?? '').trim()
     const outcome = String(b.outcome ?? 'done'), note = stripMarkup(String(b.note ?? '')).slice(0, 200)
+    let target: HeldCall | undefined
     if (takingItems()) {
-      try { run = receiptTarget(tok.lane, tok.runId, { run_id: run }).run! }
+      try { target = receiptTarget(tok.lane, tok.runId, b); run = target.run ?? '' }
       catch (e) { sendJson(res, 200, { ok: false, refile: true, text: (e as Error).message }); return true }
     }
     // WO-129 (item 2, 3): a lane completes a scheduled run only with the receipt tool (its steps): its btcc-receipt complete, or a direct call of the completion
@@ -9084,10 +9078,15 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       logos('lane.receipt_cli_refused', { lane: tok.lane, run: tok.runId, run_id: run || null, via: how })
       sendJson(res, 200, { ok: false, cli_blocked: true, text: receiptCliPointer(run || runIdOf(tok), how) }); return true
     }
+    if (target && !run) {
+      const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), note)
+      const ok = itemReceiver!.claims.recordTurnResult(target.item, tok.runId, result)
+      sendJson(res, 200, { ok, text: ok ? 'Call result queued for Call ' + target.call + '.' : 'Could not queue the Call result.' }); return true
+    }
     if (!run) { sendJson(res, 200, { ok: false, text: 'no run id: btcc-receipt complete <run>' }); return true }
     // WO-125 (B): while a refused write or command of this run counts, the run is not completed as a success; the hook tells the lane to file it again
     const bl = blockFactsOn() ? blockedFacts(tok.blocked) : null
-    if (receiptLeftForMain(run)) {                                         // 1.38.2: handed to the main with the matter: the lane's part is recorded, the run is not completed
+    if (!takingItems() && receiptLeftForMain(run)) {                                         // 1.38.2: handed to the main with the matter: the lane's part is recorded, the run is not completed
       const c = await completeRun(tok, run, outcome, note || undefined, 'btcc-receipt')
       ledger({ lane: tok.lane, thread: S.lanes[tok.lane]?.thread ?? null, event: tok.evId, kind: 'receipt',
         text: `run ${run}: ${outcome}${note ? ' — ' + note : ''}（btcc-receipt）${bl ? `\n${blockedLine(bl)}` : ''}\n${LEFT_FOR_MAIN_LINE(run)}`, refs: { left_for_main: run, ...(bl ? { blocked: bl } : {}) } })
@@ -9159,7 +9158,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     }
     if (p === '/lanes/call-answered' && req.method === 'POST') {          // WO-175 item 2: the Call the main's send_to_agent answers (inbox role)
       const b = await readBody(req)
-      try { sendJson(res, 200, mainCallReply(String(b.to ?? ''), b.reply_to, b.explicit_work === true) ?? { call: null }) }
+      try { sendJson(res, 200, mainCallReply(String(b.to ?? ''), b.reply_to) ?? { call: null }) }
       catch (e) { sendJson(res, 409, { error: (e as Error).message }) }
       return true
     }

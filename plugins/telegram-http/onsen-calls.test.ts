@@ -170,11 +170,11 @@ describe('the spool: PUT /v1/calls/<id>/state', () => {
     record: true, credential: () => CRED, log: (l, m) => logs.push(`${l} ${m}`), fetch: f, intervalMs: 3_600_000 })
   const line = (o: Partial<CallStateLine> & { state: CallStateLine['body']['state']; at?: string }): CallStateLine => ({ call_id: o.call_id ?? '1', kind: o.kind ?? 'peer_call',
     event: o.event ?? 'mesh-9001', idem: 'i', body: { state: o.state, session_id: o.body?.session_id ?? 'main', at: o.at ?? new Date().toISOString() } })
-  test.each([200, 202, 403, 404])('a pull result retains its original PUT semantics across a mode change (HTTP %i)', async status => {
+  test.each([200, 202, 403, 404])('a legacy result verifies a take-mode acknowledgment and retains main refusal rules (HTTP %i)', async status => {
     const keys: (string | null)[] = []
     const c = client((async (_url, init) => {
       keys.push(new Headers(init?.headers).get('Idempotency-Key'))
-      return Response.json({}, { status })
+      return Response.json({ data: { state: 'completed', result: { outcome: 'ok', body: { text: '' } } } }, { status })
     }) as typeof fetch)
     const end = line({ state: 'completed' })
     end.body.result = { outcome: 'ok' }
@@ -182,9 +182,32 @@ describe('the spool: PUT /v1/calls/<id>/state', () => {
     c.cfg.takingItems = () => true
     await c.syncNow(true)
     await new OnsenClient(c.cfg).syncNow(true)
-    expect(keys).toEqual([null])
-    expect(c.pendingBytes()).toBe(0)
+    expect(keys).toEqual(status === 202 ? [null, null] : [null])
+    expect(c.pendingBytes() > 0).toBe(status === 202)
     expect(c.stats.rejected).toBe(Number(status >= 400))
+  })
+  test.each(['completed', 'failed'] as const)('a legacy %s waits for its result and the legacy ACK after switching', async state => {
+    let acked = false, stored: unknown = null
+    const expected = state === 'failed' ? { outcome: 'failed' } : { outcome: 'ok', body: { format: 'markdown' as const, text: 'old receipt' } }
+    const requests: any[] = []
+    const c = client((async (_url, init) => {
+      const body = JSON.parse(String(init?.body))
+      requests.push(body)
+      if (!body.state) stored = body.result
+      return Response.json({ data: { state: acked ? state : 'queued', result: stored } })
+    }) as typeof fetch)
+    const end = line({ state })
+    if (state === 'completed') end.body.result = expected
+    c.recordCall(end)
+    c.cfg.takingItems = () => true
+    await c.syncNow(true)
+    expect(requests).toEqual([end.body, { result: expected }])
+    expect(c.legacyPending()).toBe(true)
+    acked = true
+    const resumed = new OnsenClient(c.cfg)
+    await resumed.syncNow(true)
+    expect(requests.at(-1)).toEqual(end.body)
+    expect(resumed.legacyPending()).toBe(false)
   })
   test('by its id: PUT with the body Onsen takes (state, session_id, result, at), in order', async () => {
     const o = onsen(), c = client(o.f)
@@ -241,7 +264,7 @@ describe('a receipt goes to Onsen only (Chiron 05:55Z): what Onsen said to the l
   const client = (f: typeof fetch, cred: string | null = CRED) => new OnsenClient({ dir: mkdtempSync(join(tmpdir(), 'onsen-calls-r-')), base: 'https://onsen.test/api/onsen',
     agent: 'lab-relay', record: true, credential: () => cred, log: () => {}, fetch: f, intervalMs: 3_600_000 })
   const said = { error: { code: 'invalid_transition', message: '呼叫已經是 failed，不能改成 completed' } }
-  test('a take result survives an unavailable run lookup and replays after restart without a progress write', async () => {
+  test('a take result with no bound Item or Call remains pending across restart even when another Call references its run', async () => {
     let available = false
     const o = onsen({ list: () => available ? { status: 200, json: { items: [{ id: '350' }] } } : { status: 503 } })
     const c = client(o.f)
@@ -257,9 +280,8 @@ describe('a receipt goes to Onsen only (Chiron 05:55Z): what Onsen said to the l
     const restarted = new OnsenClient(c.cfg)
     await restarted.syncNow(true)
     await restarted.syncNow(true)
-    expect(o.log.filter(r => r.m === 'PUT').map(r => [r.path, r.body])).toEqual([['/v1/calls/350/state',
-      { result: { outcome: 'failed', body: { format: 'markdown', text: 'No checksum.\n\n- [ ] Verify snapshot' } } }]])
-    expect(restarted.pendingBytes()).toBe(0)
+    expect(o.log.filter(r => r.m === 'PUT' || r.path.startsWith('/v1/calls'))).toEqual([])
+    expect(restarted.pendingBytes()).toBeGreaterThan(0)
   })
 
   test('took: the PUT answered 2xx (Onsen\'s state); refused: a 4xx with Onsen\'s sentence; a fate is kept for a line asked about again', async () => {

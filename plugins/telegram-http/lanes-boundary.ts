@@ -547,7 +547,7 @@ const RUN_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh'])
 /** Chiron mail #11236: the scheduler runs a Bash line really completes with the btcc-receipt CLI (`btcc-receipt complete N`, any path, through env / sudo /
  *  timeout …, python3 <path>/btcc-receipt, inside bash -c '…'), read as the guard reads it (lane-guard-hook.py receipt_cli_calls): the words of each simple
  *  command (shellCommands: quotes removed, a heredoc's body dropped). A mention is not a call: an echo, a quoted string, a heredoc's text, a commit message. */
-type CliReceipt = { run_id: string; outcome?: string; summary?: string; standalone: boolean }
+type CliReceipt = { run_id: string; call_id?: string; outcome?: string; summary?: string; standalone: boolean }
 export function receiptCliRequests(cmd: string, depth = 0, take = false): CliReceipt[] {
   const commands = shellCommands(cmd), out: CliReceipt[] = []
   const standalone = commands.length === 1
@@ -569,13 +569,13 @@ export function receiptCliRequests(cmd: string, depth = 0, take = false): CliRec
     }
     if (prog !== 'btcc-receipt' || args[0] !== 'complete') continue
     const pos: string[] = []
-    for (let i = 1; i < args.length; i++) { if (args[i] === '--outcome' || args[i] === '--note') { i++; continue } if (!args[i].startsWith('-')) pos.push(args[i]) }
+    for (let i = 1; i < args.length; i++) { if (args[i] === '--outcome' || args[i] === '--note' || args[i] === '--call-id') { i++; continue } if (!args[i].startsWith('-')) pos.push(args[i]) }
     if (!take && !/^\d+$/.test(pos[0] ?? '')) continue
     const option = (flag: string) => {
       const i = args.findIndex(word => word === flag || word.startsWith(flag + '='))
       return i < 0 ? undefined : args[i] === flag ? args[i + 1] : args[i]!.slice(flag.length + 1)
     }
-    out.push({ run_id: pos[0] ?? '', outcome: option('--outcome'), summary: option('--note'), standalone })
+    out.push({ run_id: pos[0] ?? '', ...(args.some(a => a === '--call-id' || a.startsWith('--call-id=')) && { call_id: option('--call-id') || '?' }), outcome: option('--outcome'), summary: option('--note'), standalone })
   }
   return out
 }

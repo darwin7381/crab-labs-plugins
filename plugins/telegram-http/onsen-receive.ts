@@ -14,7 +14,7 @@ export type ReceiveResult = { given: Set<string>; gone: Set<string>; claimed: Se
 const empty = (): ReceiveResult => ({ given: new Set(), gone: new Set(), claimed: new Set() })
 export const itemIds = (refs: ItemRef[]) => refs.map(r => r.onsen_item_id)
 
-export type HeldCall = { item: string; call: string; run?: string }
+export type HeldCall = { item: string; call?: string; run?: string; scheduled: boolean }
 export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
   blocked(): boolean

@@ -234,6 +234,45 @@ test('a pull member keeps a new commitment entirely in M3', async () => {
   } finally { f.mode(200); await mode.probe() }
 })
 
+async function bindPeerCall(lane: string, turn: string, call: string) {
+  const row = f.add('peer-' + call, 'call', { call_id: call })
+  f.scheduleCalls.set(call, { id: call, run: '', result: null })
+  await receiver.receive([itemRef(row)])
+  claims.bind(row.id, lane, turn)
+}
+
+test('a lane receipt names only a Call held in this run; implicit receipts require one schedule', async () => {
+  const lane = 'adam.reflex.33', event = 'receipt-owners', thread = 'adam#receipt-owners'
+  const s = L.__lanesState()
+  s.lanes[lane] = { id: lane, kind: 'reflex', thread, status: 'idle', runs: 0, last: new Date().toISOString() } as any
+  s.threads[thread] = { id: thread, lane } as any
+  L.__events().open(event, { class: 'peer', owner: lane, thread, obligations: [] })
+  const tok = { runId: 'turn-764', lane, evId: event, closers: [] } as any
+  const submit = (ids: object) => L.callLaneTool(tok, 'receipt', { ...ids, outcome: 'done', summary: 'checked 764', steps: [{ step: 'read', done: true }] })
+  await expect(submit({})).rejects.toThrow('請寫明 run')
+  const schedule = async (run: string, turn: string) => {
+    const call = '10' + run
+    const row = f.add('schedule-' + run, 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+    f.scheduleCalls.set(call, { id: call, run, result: null })
+    await receiver.receive([itemRef(row)])
+    claims.bind(row.id, lane, turn)
+    await client.syncNow(true)
+  }
+  await schedule('764', tok.runId)
+  await schedule('765', 'another-turn')
+  await expect(submit({ run_id: '765' })).rejects.toThrow(/765.*764/)
+  await expect(submit({ call_id: '10765' })).rejects.toThrow(/10765.*764/)
+  expect(tok.receipt).toBeUndefined()
+  await client.syncNow(true)
+  expect(f.scheduleCalls.get('10765')!.result).toBeNull()
+  expect(await submit({})).toContain('764')
+  await client.syncNow(true)
+  expect(f.scheduleCalls.get('10764')!.result).toMatchObject({ outcome: 'ok' })
+  await schedule('766', tok.runId)
+  await expect(submit({})).rejects.toThrow(/請寫明 run.*764.*766/)
+  expect(f.scheduleCalls.get('10766')!.result).toBeNull()
+})
+
 test('followup keeps the origin lane and sender limits, and only a due Item enters the lane queue', async () => {
   const s = L.__lanesState(), lane = 'adam.reflex.25', thread = 'adam#checks', event = 'check-25'
   s.lanes[lane] = { id: lane, kind: 'reflex', thread, status: 'idle', runs: 0, last: new Date().toISOString() } as any
@@ -275,7 +314,8 @@ test('followup keeps the origin lane and sender limits, and only a due Item ente
   const did = '數量仍是 12 件'
   s.threads[thread]!.fu_fp = outcomeFingerprint('normal', { did })
   expect(await L.callLaneTool(next, 'followup', { after_minutes: 5, note: '再看一次' })).toContain('scheduled')
-  await L.callLaneTool(next, 'receipt', { outcome: 'normal', happened: '查了', did, promised: '無', needs_main: '無' })
+  await bindPeerCall(lane, next.runId, '125')
+  await L.callLaneTool(next, 'receipt', { call_id: '125', outcome: 'normal', happened: '查了', did, promised: '無', needs_main: '無' })
   await client.syncNow(true)
   expect(selfRows().filter(r => r.session_id === lane)).toHaveLength(3)
   expect(Object.values(s.followups).filter(f => f.ended === 'no-change')).toHaveLength(1)
@@ -340,7 +380,9 @@ test.each([false, true])('no-change withdraws a migrated followup and drops a st
   }
   const did = '數量仍是 15 件'
   s.threads[thread]!.fu_fp = outcomeFingerprint('normal', { did })
-  await L.callLaneTool(tok, 'receipt', { outcome: 'normal', happened: '查了', did, promised: '無', needs_main: '無' })
+  const call = queued ? '128' : '127'
+  await bindPeerCall(lane, tok.runId, call)
+  await L.callLaneTool(tok, 'receipt', { call_id: call, outcome: 'normal', happened: '查了', did, promised: '無', needs_main: '無' })
   L.routeOwnItem(snapshot, ref, 'already peeked')
   L.resumeSelfItems(); await client.syncNow(true)
   expect(follow.state).toBe('ended')
