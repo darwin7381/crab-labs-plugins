@@ -19,9 +19,9 @@ function setup() {
   const main = { sessionId: 'main', pid: 101, transcript: path }
   const keys: string[] = [], messages: string[] = []
   const ctx = { pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
-  const record = (label: string) => {
+  const record = (label: string, at = new Date()) => {
     const texts = ['<command-name>/model</command-name>', '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>']
-    for (const content of texts) appendFileSync(path, JSON.stringify({ sessionId: 'main', type: 'user', timestamp: new Date().toISOString(), message: { content } }) + '\n')
+    for (const content of texts) appendFileSync(path, JSON.stringify({ sessionId: 'main', type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
   }
   const ctl = new MainModelControl({ main: () => ctx.bound ? { ...main, busy: ctx.busy } : null, look: async () => ctx.pane,
     type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
@@ -90,4 +90,12 @@ test('a preexisting confirm or tmux copy mode never receives a key', async () =>
   }
   expect(modelScreen(idle).kind).toBe('idle')
   expect(modelScreen(draft).kind).toBe('blocked')
+})
+
+test('restoring an old matching transcript record after submission cannot produce a success reply', async () => {
+  const f = setup()
+  f.ctx.send = () => f.record('Opus 5.5', new Date('2020-01-01'))
+  await f.request()
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
+  expect(f.messages).toEqual([expect.stringContaining('沒換成')])
 })

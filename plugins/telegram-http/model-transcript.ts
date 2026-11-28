@@ -87,7 +87,8 @@ export class MainModelTranscript {
   private completeThrough = 0
   private current: ModelChange | null = null
   private pending: ModelChange | null = null
-  private observedAt = Date.now()
+  private readonly started = Date.now()
+  private observedAt = this.started
   private historyRead = false
   constructor(private manifest: string, private tmux: string, initialPath: string | null,
     private report: (error: unknown) => void) {
@@ -128,7 +129,7 @@ export class MainModelTranscript {
         // An existing session can register late or be resumed. Its old success
         // may be displayed, but only a new success may change the manifest.
         const newFile = prev?.path === path && prev.ino === null
-        if (same ? batch.hit.start >= from : newFile || batch.hit.at > this.observedAt) this.pending = batch.hit
+        if (same ? batch.hit.start >= from : newFile ? batch.hit.at >= this.started : batch.hit.at > this.observedAt) this.pending = batch.hit
       }
       this.historyRead ||= historical || !same
       this.mark = end

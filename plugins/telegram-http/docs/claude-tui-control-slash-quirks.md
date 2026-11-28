@@ -15,7 +15,7 @@ for a new successful `/model` output in the main JSONL. The pending request live
 
 The latest successful output also sets the workspace manifest’s `model_override`, including for a manual selection.
 A match with the registered `model` clears the override. Startup takes a transcript position before watching for
-changes. The keeper launches with `model_override // model`. The older screen and settings checks below describe
+changes. The keeper’s separate launch contract uses `model_override // model`. The older screen and settings checks below describe
 the roamer and the other slash commands.
 
 ## 1. Input-box pollution — clear the draft first (Ctrl-U)

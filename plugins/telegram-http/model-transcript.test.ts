@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MainModelTranscript, afterMark, matchesModel, selection, transcriptMark } from './model-transcript'
@@ -97,4 +97,12 @@ test('rollout in the middle of an output row never replays it, even after a menu
   expect(f.file().model_override).toBe('existing[1m]')
   f.set('Opus 5.5'); t.read(f.path)
   expect(f.file().model_override).toBeUndefined()
+})
+
+test('a missing main JSONL restored with pre-launch records is display-only', () => {
+  const f = fixture(); unlinkSync(f.path)
+  const t = f.start()
+  writeFileSync(f.path, f.row(command) + f.row(output('Haiku 5.5'), { timestamp: '2020-01-01' }))
+  expect(t.read(f.path)?.id).toBe('claude-haiku-5-5')
+  expect(f.file().model_override).toBe('existing[1m]')
 })

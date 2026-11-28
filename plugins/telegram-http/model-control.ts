@@ -146,13 +146,13 @@ export class MainModelControl {
       }
       // Mark immediately before the same send-keys + Enter used for /clear.
       // A fast local command can append its proof before tmux returns.
-      const mark = transcriptMark(main.transcript)
+      const sentAt = Date.now(), mark = transcriptMark(main.transcript)
       await this.io.type(p.id, '/model ' + value)
       submitted = true
       const deadline = Date.now() + this.io.verifyMs
       const proof = () => {
         const hit = this.same(main) && this.transcript.read(main.transcript)
-        return hit && afterMark(hit, mark) && hit.at <= deadline ? hit : null
+        return hit && afterMark(hit, mark) && hit.at >= sentAt && hit.at <= deadline ? hit : null
       }
       let answered = false
       const correct = (s: Pane) => {
