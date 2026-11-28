@@ -99,3 +99,28 @@ test('a later API snapshot confirms its matching command without accepting a dif
   const pinned = base+'-20261012'
   expect(transcriptConfirmsSwitch([cmdRec(ts,'/model',pinned),out,later],'/model',pinned,0)).toBeNull()
 })
+
+test('an explicit restart preserves the session when its configured supervisor cannot start', async () => {
+  const {chmodSync, mkdtempSync, readFileSync, writeFileSync} = await import('node:fs')
+  const {tmpdir} = await import('node:os')
+  const bin = mkdtempSync(join(tmpdir(), 'model-supervisor-')), trace = join(bin, 'calls')
+  writeFileSync(trace, '')
+  for (const name of ['tmux', 'launchctl', 'systemctl']) {
+    const path = join(bin, name)
+    writeFileSync(path, '#!/bin/sh\necho "'+name+' $*" >> "$TEST_TRACE"\nexit 1\n')
+    chmodSync(path, 0o700)
+  }
+  for (const manager of ['launchd', 'systemd-user']) {
+    const child = Bun.spawn([process.execPath, '--no-env-file', '-e',
+      "import {handleControlSlash} from './channel-bot-control'; await handleControlSlash('/restart', '1', async msg => console.log(msg))"], {
+      cwd:import.meta.dir, env:{...process.env, PATH:bin+':'+process.env.PATH, TEST_TRACE:trace,
+        CHANNEL_BOT_TMUX_SESSION:'fixture', CHANNEL_BOT_WRAPPER_LABEL:'fixture-wrapper', CHANNEL_BOT_SERVICE_MANAGER:manager},
+      stdout:'pipe', stderr:'pipe',
+    })
+    expect(await child.exited).toBe(0)
+    expect(await new Response(child.stdout).text()).toContain('已保留 tmux session')
+  }
+  const calls = readFileSync(trace, 'utf8')
+  expect(calls).toContain('launchctl kickstart'); expect(calls).toContain('systemctl --user start')
+  expect(calls).not.toContain('kill-session')
+})

@@ -1412,87 +1412,29 @@ export async function forwardSharedTuiSlash(
   return false
 }
 
-/**
- * Trigger claude TUI restart via the wrapper.
- *
- * Sequence:
- *   1. tmux kill-session — wraps up the current claude TUI (it sees
- *      SIGHUP from its parent shell dying). Wrapper's monitor loop
- *      detects "session does not exist" on next check (≤30s) and triggers
- *      start_claude() which reads $CHANNEL_BOT_NEXT_ARGS_FILE if present.
- *      THIS ALONE is the restart — step 2 is only a health backstop.
- *   2. launchctl print <wrapper> — verify the wrapper service is running.
- *      Only if it is NOT running, plain `launchctl kickstart` (no -k)
- *      starts it, with a timeout that rides out launchd's
- *      ThrottleInterval spawn deferral.
- *
- * 2026-07-16 rework — the old step 2 was `kickstart -k` (kill + respawn)
- * to make the wrapper re-enter its loop immediately instead of ≤30s later.
- * For supervisor-managed agents WRAPPER_LABEL is the SHARED
- * agent-supervisor job, so every /restart bounced the fleet-wide
- * watchdog; consecutive /restarts (Joey restarting several bots in a row)
- * landed each kickstart inside the previous respawn's ThrottleInterval=10s
- * window, `kickstart -k` blocks until the deferred respawn, runCommand's
- * 8s default SIGKILLed it → exit 124 → "❌ restart failed" while the agent
- * was in fact fine. The bounce also wiped supervisor in-memory state
- * (fail counts / orphan tracking / cooldowns) and forced a slow serial
- * first-pass heal of every TUI killed in the same window. Killing the
- * kickstart also left the supervisor DOWN for the rest of the throttle
- * window. Net: -k was strictly worse than letting the running wrapper's
- * own tick pick up the dead session.
- */
-async function restartClaudeTUI(): Promise<string> {
-  // Step 1: kill tmux session — this triggers wrapper's "session does
-  // not exist" branch and forces start_claude on next monitor tick.
-  const killResult = await runCommand(['tmux', 'kill-session', '-t', `=${TMUX_SESSION}`])
-  // killResult.exitCode != 0 may just mean session was already gone — proceed regardless.
-
-  if (SERVICE_MANAGER === 'systemd-user') return ensureWrapperSystemd(killResult.exitCode)
-
-  if (!WRAPPER_LABEL) {
-    throw new Error(`TUI tmux session closed (tmux kill: ${killResult.exitCode}), but CHANNEL_BOT_WRAPPER_LABEL is not set, so there is no wrapper service to confirm a respawn`)
+async function ensureWrapperRunning(systemd: boolean): Promise<string> {
+  if (!WRAPPER_LABEL) throw new Error('尚未設定監控服務，已保留 tmux session。')
+  const service = systemd ? WRAPPER_LABEL : `gui/${process.getuid?.() ?? 501}/${WRAPPER_LABEL}`
+  const probe = async () => {
+    const r = await runCommand(systemd ? ['systemctl', '--user', 'is-active', service] : ['launchctl', 'print', service], 5000)
+    return r.exitCode === 0 && (systemd ? r.stdout.trim() === 'active' : /state = running/.test(r.stdout))
   }
-  // Step 2: health backstop — never `kickstart -k` a healthy wrapper.
-  const target = `gui/${process.getuid?.() ?? 501}/${WRAPPER_LABEL}`
-  const probe = await runCommand(['launchctl', 'print', target], 5000)
-  if (probe.exitCode === 0 && /state = running/.test(probe.stdout)) {
-    return `wrapper (${WRAPPER_LABEL}) 健在，監控 tick 會自動重啟 TUI`
+  if (!await probe()) {
+    const start = await runCommand(systemd ? ['systemctl', '--user', 'start', service] : ['launchctl', 'kickstart', service], 25000)
+    if (start.exitCode !== 0 || !await probe()) throw new Error(`無法確認監控 ${WRAPPER_LABEL} 正在執行，已保留 tmux session。`)
   }
-  // Wrapper not running / not loaded → plain kickstart (no -k: nothing to
-  // kill). 25s timeout > ThrottleInterval=10s so a throttle-deferred spawn
-  // completes instead of being SIGKILLed into a fake 124.
-  const kick = await runCommand(['launchctl', 'kickstart', target], 25000)
-  if (kick.exitCode !== 0) {
-    throw new Error(
-      `wrapper ${WRAPPER_LABEL} not running AND kickstart failed (${kick.exitCode}): ${kick.stderr.trim().slice(0, 200)} (tmux kill: ${killResult.exitCode})`,
-    )
-  }
-  return `wrapper (${WRAPPER_LABEL}) 剛才沒在跑，已重新拉起`
+  return `監控 ${WRAPPER_LABEL} 正在執行，等待主對話回線。`
 }
 
-/**
- * Linux (systemd --user) version of the backstop: same rule as launchd —
- * the tmux kill above IS the restart; only start the wrapper unit if it is not
- * active, never restart a healthy one.
- */
-export async function ensureWrapperSystemd(killExit: number): Promise<string> {
-  if (!process.env.CHANNEL_BOT_WRAPPER_LABEL) {
-    // No unit configured → we cannot verify anything will respawn the TUI. Say so
-    // instead of reporting a restart that may not happen.
-    throw new Error(`TUI tmux session closed (tmux kill: ${killExit}), but CHANNEL_BOT_WRAPPER_LABEL is not set, so there is no wrapper unit to confirm a respawn`)
-  }
-  const unit = WRAPPER_LABEL
-  const probe = await runCommand(['systemctl', '--user', 'is-active', unit], 5000)
-  if (probe.exitCode === 0 && probe.stdout.trim() === 'active') {
-    return `wrapper (${unit}) 健在，監控 tick 會自動重啟 TUI`
-  }
-  const start = await runCommand(['systemctl', '--user', 'start', unit], 25000)
-  if (start.exitCode !== 0) {
-    throw new Error(
-      `wrapper ${unit} not active (${probe.stdout.trim() || probe.exitCode}) AND systemctl --user start failed (${start.exitCode}): ${start.stderr.trim().slice(0, 200)} (tmux kill: ${killExit})`,
-    )
-  }
-  return `wrapper (${unit}) 剛才沒在跑，已重新拉起`
+export function ensureWrapperSystemd(_killExit?: number): Promise<string> { return ensureWrapperRunning(true) }
+
+/** Only an explicit /restart closes the session. Confirm that its wrapper can take over first. */
+async function restartClaudeTUI(command?: ClearHooks['command']): Promise<string> {
+  const status = SERVICE_MANAGER === 'systemd-user' ? await ensureWrapperSystemd() : await ensureWrapperRunning(false)
+  markDeliberateRestart(command)
+  const r = await runCommand(['tmux', 'kill-session', '-t', `=${TMUX_SESSION}`])
+  if (r.exitCode !== 0 && !/can't find session|no server running/.test(r.stderr)) throw new Error(`tmux：${r.stderr.trim().slice(0, 200)}`)
+  return status
 }
 
 /** kill -9 THIS bot's claude TUI only: the claude process in its own tmux pane.
@@ -2069,9 +2011,8 @@ export async function handleControlSlash(
   // ---- Phase 2: system-level control ------------------------------------
   if (cmd === '/restart') {
     await tryRun('restart claude TUI', async () => {
-      markDeliberateRestart(hooks?.command)
-      const how = await restartClaudeTUI()
-      await replyToTg(`🔁 restarting — tmux session 已砍，${how}。TUI 回線約 30–60s（監控 tick + 啟動等待）。`)
+      const how = await restartClaudeTUI(hooks?.command)
+      await replyToTg(`🔁 已請求重開。${how}`)
     })
     return true
   }
