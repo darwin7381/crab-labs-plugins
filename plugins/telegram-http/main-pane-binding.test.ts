@@ -59,7 +59,7 @@ test('a partial live registry record blocks control across status reads until th
   try {
     writeFileSync(join(dir, '102.json'), JSON.stringify(sibling))
     const partial = Object.keys(original).map(key => JSON.stringify(Object.fromEntries(Object.entries(original).filter(([k]) => k !== key))))
-    for (const data of [...partial, '{', JSON.stringify({...original, pid:103}), JSON.stringify({...original, status:'unknown'})]) {
+    for (const data of [...partial, '{', JSON.stringify({...original, cwd:'   '}), JSON.stringify({...original, pid:103}), JSON.stringify({...original, status:'unknown'})]) {
       writeFileSync(path, data)
       reg.files()
       expect(reg.modelMain(null)).toBeNull()
@@ -67,8 +67,9 @@ test('a partial live registry record blocks control across status reads until th
     }
     writeFileSync(path, JSON.stringify(original))
     expect(reg.modelMain(null)).toBeNull()
+    expect(reg.modelMain('original', { ...hook, sessionId: 'original' })).toBeNull()
     expect(reg.modelMain('original')?.pid).toBe(101)
-    expect(reg.modelMain('sibling', hook)).toEqual(hook)
+    expect(reg.modelMain('sibling', hook)).toMatchObject(hook)
     rmSync(path)
     expect(reg.modelMain(null)?.pid).toBe(102)
   } finally { rmSync(dir, {recursive:true, force:true}) }

@@ -4430,7 +4430,7 @@ function registeredModelMain(): ModelMain | null {
 if (CONNECTOR) {
   const report = (e: unknown) => log('warn', `model control: ${e instanceof Error ? e.message : e}`)
   const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report)
-  if (ownPaneTmux) {
+  if (ownPaneTmux || existsSync(join(AGENT_WORKSPACE_DIR, '.cc-agent.json'))) {
     let reading = false
     const poll = () => {
       if (reading) return

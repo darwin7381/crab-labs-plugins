@@ -11,7 +11,7 @@ const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
 export function modelScreen(snap: Snap, busy = false): Screen {
   if (snap.inMode || !isClaudeCmd(snap.cmd)) return { kind: 'blocked', description: '主對話沒有停在 Claude Code 輸入畫面' }
   const { st, box, below } = regionParts(snap.visible)
-  const prompt = /^\s*❯(?:\s|$)/.test(box[0] ?? '')
+  const prompt = /^\s*❯(?:\s|$)/.test(box[0] ?? '') && !below.some(l => /^\s*▔{8,}/.test(l))
   const facts = screenFacts(snap.visible, snap.visibleAnsi, { has_input_box: prompt })
   // This modal has no footer, including when No has the cursor. Read only the
   // visible dialog below its border, so an earlier question cannot name its target.
@@ -54,11 +54,11 @@ type IO = {
 }
 
 export class MainModelControl {
-  private closing?: { pane: string; work: Promise<boolean> }
+  private closing?: { pane: string; work: Promise<'ok' | 'stuck'> }
   private stoppedPane?: string
   constructor(private io: IO, private transcript: MainModelTranscript) {}
 
-  current() { return this.transcript.read(this.io.main()?.transcript ?? null) }
+  current() { return this.transcript.read(this.io.main()?.transcript ?? null, true) }
 
   private same(main: ModelMain) {
     const now = this.io.main()
@@ -94,27 +94,26 @@ export class MainModelControl {
     await this.io.key(p.id, 'Enter')
     return true
   }
-  private stopLimit(main: ModelMain, p: Pane): Promise<boolean> {
+  private stopLimit(main: ModelMain, p: Pane): Promise<'ok' | 'stuck'> {
     if (this.closing?.pane === p.id) return this.closing.work
-    if (this.stoppedPane === p.id) return Promise.resolve(false)
-    const work = this.choose(main, p, s => s.kind === 'limit').then(pressed => {
-      if (pressed) this.stoppedPane = p.id
-      return pressed
-    }).finally(() => { this.closing = undefined })
+    if (this.stoppedPane === p.id) return Promise.resolve('stuck')
+    const close = async (): Promise<'ok' | 'stuck'> => {
+      if (await this.choose(main, p, s => s.kind === 'limit')) this.stoppedPane = p.id
+      for (let n = 0; n < 6; n++) {
+        await Bun.sleep(400)
+        const live = await this.pane(main)
+        if (live && live.kind !== 'limit') return 'ok'
+      }
+      return 'stuck'
+    }
+    const work = close().finally(() => { if (this.closing?.pane === p.id) this.closing = undefined })
     this.closing = { pane: p.id, work }
     return work
   }
   async dismissLimit(): Promise<'ok' | 'gone' | 'stuck'> {
     const main = this.io.main()
-    if (!main) return 'gone'
-    const p = await this.pane(main)
-    if (p?.kind !== 'limit') return 'gone'
-    await this.stopLimit(main, p)
-    for (let n = 0; n < 6; n++) {
-      await Bun.sleep(400)
-      if ((await this.pane(main))?.kind !== 'limit') return 'ok'
-    }
-    return 'stuck'
+    const p = main && await this.pane(main)
+    return main && p?.kind === 'limit' ? this.stopLimit(main, p) : 'gone'
   }
   async poll() {
     const main = this.io.main()
@@ -139,7 +138,6 @@ export class MainModelControl {
         if (p.kind === 'limit' && !stopped) {
           await this.stopLimit(main, p)
           stopped = true
-          await Bun.sleep(400)
           continue
         }
         if (p.kind !== 'busy' || Date.now() >= timeout) return '沒送：畫面上是' + p.description
@@ -154,7 +152,7 @@ export class MainModelControl {
       const deadline = Date.now() + this.io.verifyMs
       const proof = () => {
         const hit = this.same(main) && this.transcript.read(main.transcript)
-        return hit && afterMark(hit, mark) && hit.at <= deadline && matchesModel(value, hit) ? hit : null
+        return hit && afterMark(hit, mark) && hit.at <= deadline ? hit : null
       }
       let answered = false
       const correct = (s: Pane) => {
@@ -163,7 +161,7 @@ export class MainModelControl {
       }
       do {
         const hit = proof()
-        if (hit) return '✅ 主對話已切換為 ' + hit.id
+        if (hit && matchesModel(value, hit)) return '✅ 主對話已切換為 ' + hit.id
         const live = await this.pane(main)
         description = live?.description ?? noPane
         if (live?.id === p.id && live.kind === 'confirm') {
@@ -176,8 +174,8 @@ export class MainModelControl {
         await Bun.sleep(Math.min(300, Math.max(0, deadline - Date.now())))
       } while (Date.now() < deadline)
       const last = proof()
-      if (last) return '✅ 主對話已切換為 ' + last.id
-      return '沒換成，畫面上是' + description
+      if (last && matchesModel(value, last)) return '✅ 主對話已切換為 ' + last.id
+      return '沒換成，畫面上是' + description + (last ? `。主對話紀錄是 ${last.id}，要求的是 ${value}。` : '')
     } catch (e) { return (submitted ? '沒換成，畫面上是' + description + '。' : '沒送：') + (e instanceof Error ? e.message : String(e)) }
   }
 }

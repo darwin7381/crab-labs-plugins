@@ -74,7 +74,7 @@ function lastChange(fd: number, mark: Mark, from: number) {
     const c = r.message?.content
     const body = Array.isArray(c) && c.length === 1 && c[0]?.type === 'text' ? c[0].text : c
     if (typeof body === 'string' && output && /^<command-name>\/model<\/command-name>(?:\s|<|$)/.test(body)) return { hit: output, completeThrough }
-    const hit = typeof body === 'string' && /^<local-command-stdout>Set model to (?:`([^`<>]+)`|([^<>]+?))(?: and saved as your default for new sessions)?<\/local-command-stdout>$/.exec(body)
+    const hit = typeof body === 'string' && /^<local-command-stdout>Set model to (?:`([^`<>]+)`|([^<>]+?))(?: and saved as your default for new sessions| for this session only)?(?: with `[a-z]+` effort)?<\/local-command-stdout>$/.exec(body)
     const model = hit && selection(hit[1] ?? hit[2]!)
     const at = Date.parse(r.timestamp)
     output = model && Number.isFinite(at) && start >= from ? { ...model, at, path: mark.path, ino: mark.ino!, start } : null
@@ -88,52 +88,59 @@ export class MainModelTranscript {
   private current: ModelChange | null = null
   private pending: ModelChange | null = null
   private observedAt = Date.now()
-  private initial?: Mark
+  private historyRead = false
   constructor(private manifest: string, private tmux: string, initialPath: string | null,
     private report: (error: unknown) => void) {
-    if (initialPath) try { this.initial = transcriptMark(initialPath) } catch (e) { this.report(e) }
+    if (initialPath) try {
+      this.mark = transcriptMark(initialPath)
+      this.completeThrough = this.mark.size
+    } catch (e) { this.report(e) }
   }
 
-  read(path: string | null): ModelChange | null {
+  read(path: string | null, history = false): ModelChange | null {
     if (!path) return null
+    try {
+      const hit = this.scan(path, history)
+      if (this.pending && this.apply(this.pending)) this.pending = null
+      return hit
+    } catch (e) { this.report(e); return this.mark?.path === path ? this.current : null }
+  }
+
+  private scan(path: string, history: boolean): ModelChange | null {
     const now = Date.now(), end = transcriptMark(path), prev = this.mark
     const same = prev?.path === path && prev.ino === end.ino && prev.size <= end.size
-    if (!same || end.size !== prev!.size) {
+    // Rollout starts at EOF. Only an explicit request to display the current model
+    // needs to search pre-start history, even in a multi-gigabyte main transcript.
+    const historical = history && (!same || !this.historyRead && !this.current)
+    if (historical || !same || end.size !== prev!.size) {
       const from = same ? this.completeThrough : 0
-      let hit: ModelChange | null = null, completeThrough = 0
+      let batch: ReturnType<typeof lastChange> = { hit: null, completeThrough: 0 }
       if (end.ino !== null) {
         const fd = openSync(path, 'r')
         try {
           if (fstatSync(fd).ino !== end.ino) return null
-          ;({ hit, completeThrough } = lastChange(fd, end, from))
+          batch = lastChange(fd, end, historical ? 0 : from)
         } finally { closeSync(fd) }
       }
-      if (!same) {
-        this.current = null; this.pending = null
-        if (prev) this.initial = undefined
+      if (!same) { this.current = null; this.pending = null; this.historyRead = false }
+      if (batch.hit) {
+        this.current = batch.hit
+        // An existing session can register late or be resumed. Its old success
+        // may be displayed, but only a new success may change the manifest.
+        const newFile = prev?.path === path && prev.ino === null
+        if (same ? batch.hit.start >= from : newFile || batch.hit.at > this.observedAt) this.pending = batch.hit
       }
-      if (hit) {
-        this.current = hit
-        // The initial EOF excludes history even when rows share a timestamp. If the main
-        // first registers later (or resumes another JSONL), its old history is display-only.
-        const fresh = same || (prev?.path === path && prev.ino === null) || hit.at >= this.observedAt
-        if (this.initial?.path === path && this.initial.ino === end.ino) {
-          if (afterMark(hit, this.initial)) this.pending = hit
-        } else if (fresh) this.pending = hit
-      }
+      this.historyRead ||= historical || !same
       this.mark = end
-      this.completeThrough = completeThrough
+      this.completeThrough = Math.max(from, batch.completeThrough)
     }
     this.observedAt = now
-    if (this.pending) try {
-      if (this.apply(this.pending)) this.pending = null
-    } catch (error) { this.report(error) }
     return this.current
   }
 
   private apply(change: ModelChange): boolean {
     const previous = readFileSync(this.manifest, 'utf8'), m = JSON.parse(previous)
-    if (!m || typeof m !== 'object' || Array.isArray(m) || (m.tmux_session && m.tmux_session !== this.tmux)) throw Error('主對話的 .cc-agent.json 不符')
+    if (!m || typeof m !== 'object' || Array.isArray(m) || (this.tmux && m.tmux_session && m.tmux_session !== this.tmux)) throw Error('主對話的 .cc-agent.json 不符')
     if (matchesModel(m.model ?? 'default', change)) {
       if (!Object.hasOwn(m, 'model_override')) return true
       delete m.model_override

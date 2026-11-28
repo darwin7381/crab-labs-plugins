@@ -1352,7 +1352,7 @@ export async function forwardSharedTuiSlash(
         })
         const curLine = current
           ? `目前模型：\`${current.id}\`（${current.source}）\n`
-          : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
+          : ctl ? '目前模型：主對話尚無換模型成功紀錄\n' : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
         await replyToTg(
           '🎛️ 點一個模型切換（或手動 `/model <id>`）：\n' +
             curLine +

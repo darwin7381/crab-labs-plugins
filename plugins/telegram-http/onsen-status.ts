@@ -1243,7 +1243,7 @@ export class Registry implements StatusSource {
         const mine = typeof j?.cwd === 'string' && samePath(j.cwd, this.o.workspace)
         // only an interactive session can be the main: a lane's short-lived `claude -p` file in the same folder (other kind, other fields) must not send
         // the daemon to the CLI (1.47.0 on epeius: 83124.json, a few seconds' session, flipped the read to the CLI until the 10-min check)
-        const elsewhere = typeof j?.cwd === 'string' && j.cwd.length > 0 && !mine
+        const elsewhere = typeof j?.cwd === 'string' && j.cwd.trim().length > 0 && !mine
         const unknownControl = !elsewhere && (!e || e.pid !== Number(n.slice(0, -5)) || !e.sessionId.trim() ||
           !e.cwd.trim() || !e.kind.trim() || !REG_STATUSES.has(e.status))
         c = { m: st.mtimeMs, size: st.size, e, unknownControl, bad: mine && mainCandidate(j ?? {}) && (!e || !REG_STATUSES.has(e.status) || typeof j.procStart !== 'string') }
@@ -1331,15 +1331,15 @@ export class Registry implements StatusSource {
       (Pick<RegEntry, 'sessionId' | 'pid' | 'tmux'> & {transcript?: string; status?: string}) | null {
     const files = this.files(true)
     if (files.unsettled.size) return null
-    if (hook && hook.sessionId === expected && this.alive(hook.pid)) {
-      const live = files.entries.find(e => e.pid === hook.pid)
-      if (live && live.sessionId !== expected) return null
-      return hook
-    }
     const eligible = (e: RegEntry) => mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
-      (!expected || e.sessionId === expected) && (!e.tmux || e.tmux.split(':')[0] === this.o.tmux) &&
+      (!expected || e.sessionId === expected) && (!this.o.tmux || !e.tmux || e.tmux.split(':')[0] === this.o.tmux) &&
       this.alive(e.pid) && (!e.procStart || compareStart(this.startOf(e.pid) ?? '', e.procStart) !== false)
     const matches = files.entries.filter(eligible)
+    if (hook && hook.sessionId === expected && this.alive(hook.pid)) {
+      const live = files.entries.find(e => e.pid === hook.pid)
+      if ((live && !eligible(live)) || matches.some(e => e.pid !== hook.pid)) return null
+      return { ...hook, ...(live?.tmux ? { tmux: live.tmux } : {}), ...(live ? { status: live.status } : {}) }
+    }
     if (matches.length !== 1) return null
     const main = matches[0]!
     if (this.v.via === 'cli') {

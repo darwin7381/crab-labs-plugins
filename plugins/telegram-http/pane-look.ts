@@ -86,6 +86,7 @@ export class MainPaneBinding {
   constructor(private tmux: string, private socket?: string) {}
 
   async look(main: ModelMain): Promise<Snap | null> {
+    if (!this.tmux) return null
     let pin = this.pin
     if (!pin || pin.sid !== main.sessionId || pin.mainPid !== main.pid || (main.paneId && main.paneId !== pin.id)) {
       pin = this.pin = null

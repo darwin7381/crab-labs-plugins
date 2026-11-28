@@ -6,6 +6,18 @@ human at the keyboard) hits several non-obvious behaviors. Each item below was r
 empirically on the lab bot (2026-07-03) while fixing Joey's "換 model 後卡住" report.
 Read this before touching `tmuxSendKeys` / `autoConfirmYesNoPicker` / `forwardSharedTuiSlash`.
 
+## Connector `/model`
+
+The connector types `/model X` and Enter once into the registered main pane. A running turn gets one waiting notice.
+A draft or another menu gets a reply describing the screen. At a quota menu the connector selects “Stop and wait
+for limit to reset”. A confirmation requires a Yes option for the requested model. From submission it waits 45 seconds
+for a new successful `/model` output in the main JSONL. The pending request lives in the daemon process.
+
+The latest successful output also sets the workspace manifest’s `model_override`, including for a manual selection.
+A match with the registered `model` clears the override. Startup takes a transcript position before watching for
+changes. The keeper launches with `model_override // model`. The older screen and settings checks below describe
+the roamer and the other slash commands.
+
 ## 1. Input-box pollution — clear the draft first (Ctrl-U)
 
 A control slash is typed **at the cursor**. If the user left an unsent draft in the TUI

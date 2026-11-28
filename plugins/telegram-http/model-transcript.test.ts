@@ -21,7 +21,8 @@ test('boot reads the last selection for display, leaving both a live mismatch an
   const f = fixture()
   f.set('Haiku 5.5')
   const t = f.start(), before = readFileSync(f.manifest, 'utf8')
-  expect(t.read(f.path)?.id).toBe('claude-haiku-5-5')
+  expect(t.read(f.path)).toBeNull()
+  expect(t.read(f.path, true)?.id).toBe('claude-haiku-5-5')
   expect(readFileSync(f.manifest, 'utf8')).toBe(before)
   f.set('Sonnet 5.5 (1M context)')
   expect(t.read(f.path)?.id).toBe('claude-sonnet-5-5[1m]')
@@ -61,6 +62,7 @@ test('a late main ignores pre-boot history, and a submission cannot be confirmed
   const t = f.start(null), mark = transcriptMark(f.path)
   expect(afterMark(t.read(f.path)!, mark)).toBe(false)
   expect(f.file().model_override).toBe('existing[1m]')
+  Bun.sleepSync(3)
   renameSync(f.path, f.path + '.old'); f.set('Haiku 5.5')
   expect(afterMark(t.read(f.path)!, mark)).toBe(false)
   expect(f.file().model_override).toBe('claude-haiku-5-5')
@@ -72,4 +74,27 @@ test('the reported window, snapshot and default marker distinguish selections', 
   expect(matchesModel('opus[1m]', selection('Opus 5.5')!)).toBe(false)
   expect(matchesModel('opus[1m]', selection('claude-opus-5-5[1m]')!)).toBe(true)
   expect(matchesModel('claude-haiku-4-5-20251001', selection('Haiku 4.5')!)).toBe(false)
+})
+
+test('session-only and saved picker choices can also set an effort level', () => {
+  const f = fixture(), t = f.start()
+  for (const [label, suffix] of [['Fable 5.2', ' for this session only with `high` effort'],
+    ['Opus 5.5', ' and saved as your default for new sessions with `xhigh` effort']]) {
+    appendFileSync(f.path, f.row(command) + f.row('<local-command-stdout>Set model to `' + label + '`' + suffix + '</local-command-stdout>'))
+    expect(t.read(f.path)?.id).toBe(selection(label!)?.id)
+    expect(f.file().model_override).toBe(label === 'Opus 5.5' ? undefined : 'claude-fable-5-2')
+  }
+})
+
+test('rollout in the middle of an output row never replays it, even after a menu reads history', () => {
+  const f = fixture(), line = f.row(output('Haiku 5.5'))
+  appendFileSync(f.path, f.row(command) + line.slice(0, -5))
+  const t = f.start()
+  appendFileSync(f.path, line.slice(-5))
+  expect(t.read(f.path, true)?.id).toBe('claude-haiku-5-5')
+  appendFileSync(f.path, f.row('normal input'))
+  t.read(f.path)
+  expect(f.file().model_override).toBe('existing[1m]')
+  f.set('Opus 5.5'); t.read(f.path)
+  expect(f.file().model_override).toBeUndefined()
 })
