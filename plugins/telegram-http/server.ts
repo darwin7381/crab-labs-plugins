@@ -500,22 +500,24 @@ const COMMAND_NOT_CHOSEN = '沒選：沒有更動'
  *  message the daemon answers itself, so it is that message's response). No Action made (no owner, not a valid Action, Onsen refused it): the text as
  *  that message, with one line that the choice could not be offered (and the handler's own `/cmd <arg>` hint, when its text has one), so the person
  *  always gets the answer */
-async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk, modelNoticeKey?: string): Promise<void> {
-  const ctx = Onsen.sendCtx()
-  const sender = ctx?.sender && ctx.named !== false && !ctx.skip ? ctx.sender : 'system:control'
+async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk): Promise<void> {
   const btns = (keyboard ?? []).flat().filter(b => b && b.callback_data)
   if (btns.length) {
     if (await keyboardAsk(chat, text, btns, where)) return
     text = `${text}\n${choiceNotOffered(text)}`
   }
-  const tf = where ? topicFields(where) : {}
   try {
-    const r = await connectorReply({ chat, sender, text, redact: [], rich: false, files: [], topic: tf.message_thread_id, turn_id: Onsen.turnOfCtx(ctx), modelNoticeKey })
-    if (where) sentIn(chat, r.ids.map(Number), tf)
+    await writeConnectorAnswer(chat, text, where)
   } catch (e) {
-    if (modelNoticeKey) throw e
     log('warn', `connector: answer in chat ${chat} not written into Onsen: ${e instanceof Error ? e.message : e}`)
   }
+}
+async function writeConnectorAnswer(chat: string, text: string, where?: Lanes.TopicAsk, modelNoticeKey?: string): Promise<void> {
+  const ctx = Onsen.sendCtx()
+  const sender = ctx?.sender && ctx.named !== false && !ctx.skip ? ctx.sender : 'system:control'
+  const tf = where ? topicFields(where) : {}
+  const r = await connectorReply({ chat, sender, text, redact: [], rich: false, files: [], topic: tf.message_thread_id, turn_id: Onsen.turnOfCtx(ctx), modelNoticeKey })
+  if (where) sentIn(chat, r.ids.map(Number), tf)
 }
 /** the line a command's answer carries when its choice could not be asked as an Action: the handler's own typed form (a `/cmd <arg>` its text already
  *  names, e.g. /model's 「或手動 `/model <id>`」), else none */
@@ -597,7 +599,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   const reply = (msg: string, opts?: ReplyOptions) => {
     if (cmd === '/model' && (stale || t.length > word.length) && !opts?.keyboard) {
       const key = `c:${CONNECTOR_AGENT}:${chat}:model:${commandId || ref}:${stale ? 'stale' : ++notice}`
-      return connectorAnswer(chat, msg, undefined, here, key)
+      return writeConnectorAnswer(chat, msg, here, key)
     }
     return sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
   }
