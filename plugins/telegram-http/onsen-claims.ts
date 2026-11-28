@@ -126,7 +126,11 @@ export class Claims implements ClaimStore {
     if (item?.claim?.id !== row.claim_id) {
       delete this.rows[id]
       this.save()
-    } else this.unrenewed.delete(row)
+    } else {
+      // Core may still show the old claim until its next sweep.
+      if (!(Date.parse(item.claim.expires_at) > this.now())) return false
+      this.unrenewed.delete(row)
+    }
     this.clock(id)
     return true
   }

@@ -1321,6 +1321,9 @@ test('a disconnected main omits only its unbound claims and takes a new lease af
   expect(r.claims.renewable(true)).toContain(pending.id)
   expect(r.claims.renewable(false).sort()).toEqual([bound.id, lane.id].sort())
   const first = pending.claim!.id
+  pending.claim!.expires_at = new Date(r.f.now()).toISOString()
+  expect(await r.claims.confirmLease(pending.id)).toBe(false)
+  expect(r.claims.renewable(true)).not.toContain(pending.id)
   r.f.advance(46_000)
   const next = await r.receiver.receive([itemRef(pending)], false, 'main-retry', undefined, undefined, true)
   expect(next.given.has(pending.id)).toBe(true)
