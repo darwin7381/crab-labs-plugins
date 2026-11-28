@@ -254,3 +254,29 @@ test('an Action for one question never drives identical labels after a question 
     tm('kill-pane','-t',split)
   }
 }, 30000)
+
+test('a pressed Action waits once while two main candidates exist and resumes on its original question', async () => {
+  const p = panes.c, reg = join(root,'sessions')
+  const main = tm('display-message','-p','-t',p.name,'#{pane_id}').stdout.trim()
+  draw(p,'resume-input','選哪個來源資料夾？',['first','second'])
+  const action = () => made('c',a=>a.summary.includes('選哪個來源資料夾'))[0]
+  expect(await until(()=>!!action(),8000)).toBe(true)
+  const a = action()!, press = onsen.press(a.id,'2')
+  const [split,pid] = tm('split-window','-h','-t',main,'-P','-F','#{pane_id} #{pane_pid}','cat').stdout.trim().split(' ')
+  const rival = join(reg,pid+'.json')
+  try {
+    writeFileSync(rival,JSON.stringify({pid:Number(pid),sessionId:'extra',cwd:conn.ws,kind:'interactive',status:'idle',tmux:p.name+':'+split}))
+    const before = existsSync(p.out+'.keys') ? readFileSync(p.out+'.keys').length : 0
+    const notices = () => onsen.connector.filter(n => n.who==='c' && n.body.body?.includes('找不到主對話那一格'))
+    const old = notices().length
+    expect(await control(conn,press)).toBe(202)
+    expect(await until(()=>notices().length===old+1,4000)).toBe(true)
+    await sleep(1200)
+    expect(existsSync(p.out+'.keys') ? readFileSync(p.out+'.keys').length : 0).toBe(before)
+    expect(calls('c',a.id,'applied')).toHaveLength(0)
+    rmSync(rival)
+    expect(await until(()=>calls('c',a.id,'applied').length===1,8000)).toBe(true)
+    expect(chosen(p).find(x=>x.id==='resume-input')).toMatchObject({idx:1,label:'second'})
+    expect(notices()).toHaveLength(old+1)
+  } finally { rmSync(rival,{force:true}); tm('kill-pane','-t',split) }
+}, 20000)

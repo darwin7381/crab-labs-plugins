@@ -169,7 +169,7 @@ test('an undated model Action requests one new selection and never reports appli
   await hand(k, cmd(2084, '/model opus'), 84)
   const manifest = join(k.ws, '.cc-agent.json'), previous = readFileSync(manifest,'utf8')
   const press = onsen.press(menu.id, '1')
-  delete press.resolved_at
+  expect('resolved_at' in press).toBe(false)
   delete menu.resolved_at
   const replies = said().length
   expect(await control(k, press)).toBe(202)

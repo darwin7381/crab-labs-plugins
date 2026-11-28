@@ -1326,11 +1326,17 @@ export class Registry implements StatusSource {
   modelMain(expected: string | null): RegEntry | null {
     const files = this.files(true)
     if (files.unsettled.size) return null
-    const candidates = files.entries.filter(e => mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
-      (!e.tmux || e.tmux.split(':')[0] === this.o.tmux) && this.alive(e.pid) &&
-      (!e.procStart || compareStart(this.startOf(e.pid) ?? '', e.procStart) !== false))
-    const matches = expected ? candidates.filter(e => e.sessionId === expected) : candidates
-    return matches.length === 1 ? matches[0] : null
+    const eligible = (e: RegEntry) => mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
+      (!expected || e.sessionId === expected) && (!e.tmux || e.tmux.split(':')[0] === this.o.tmux) &&
+      this.alive(e.pid) && (!e.procStart || compareStart(this.startOf(e.pid) ?? '', e.procStart) !== false)
+    const matches = files.entries.filter(eligible)
+    if (matches.length !== 1) return null
+    const main = matches[0]!
+    if (this.v.via === 'cli') {
+      const cli = this.cliRead.filter(eligible)
+      if (cli.length !== 1 || cli[0].pid !== main.pid || cli[0].sessionId !== main.sessionId) return null
+    }
+    return main
   }
   /** M2 can adopt the status source's candidate only with positive process identity. The CLI can omit entrypoint,
    *  tmux and procStart. Confirm its selection against the same session file and a fresh OS read (pids can be reused). */

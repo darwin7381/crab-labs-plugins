@@ -2042,7 +2042,7 @@ function paneObserved(t: PickerTarget, picker: DetectedPicker | null, at: number
     absent: key ? [] : [...(was?.absent ?? []), at].slice(-4) }
   paneLooks.set(t.tmux, look)
   const pa = pickerAsks.get(t.tmux)
-  if (pa && !pa.ended && !pa.pressing && ((picker && (!samePicker(pa, picker) || pa.paneId !== pin.paneId || pa.mainSessionId !== pin.mainSessionId || pa.mainPid !== pin.mainPid)) || look.absent.length >= 2)) {
+  if (pa && !pa.ended && !pa.pressing && ((picker && (was?.absent.length || !samePicker(pa, picker) || pa.paneId !== pin.paneId || pa.mainSessionId !== pin.mainSessionId || pa.mainPid !== pin.mainPid)) || look.absent.length >= 2)) {
     pa.ended = true
     log('info', `startup picker '${pa.key}' on pane ${t.tmux}: ${key ? 'another menu is up now' : 'no menu on the screen any more'}; its Action is cancelled`)
     onsenActions?.cancel(pa.h, key ? '畫面換了一個選單，這個已經不在了，沒有按' : '選單已經不在畫面上了（在畫面上選過，或逾時），沒有按')

@@ -174,13 +174,8 @@ export function detectStartupPicker(pane: string): DetectedPicker | null {
     if (options.length < 2) return null // picker matched but options unreadable — don't surface a broken menu
     return { key: p.key, question: questionOf(), title: p.title(pane), options }
   }
-  // GENERIC fallback (Joey 2026-07-17: "難道只能遇到一個建立一個嗎"): claude ships
-  // new startup/blocking menus constantly; we shouldn't need a hand-written detect
-  // RegExp per menu. When a LIVE cursor sits on a clean 1..N numbered option run,
-  // the TUI is parked at a selection — surface it. The key is a hash of the option
-  // LABELS so a stale tap can only ever drive the SAME menu (driveStartupPicker
-  // re-checks live.key === expectKey before sending a keystroke → wrong/changed
-  // menu = 'gone', nothing sent). New menu shapes now relay automatically.
+  // Generic menus use the question and ordered labels for deduplication. The
+  // full strings are checked again on the original pane before applying a tap.
   const options = lanesMenuRules ? genericMenu(pane) : fleetGenericMenu(pane)   // 002l (D11), lanes only: the bottom of the pane only, cursor on an option, no input box below
   if (options) {
     const question = questionOf()
@@ -222,7 +217,7 @@ export async function driveStartupPicker(tmux: string, idx: number, expectKey: s
   const id = capture === captureOrThrow ? await controlPaneId(tmux) : requirePaneId(tmux)
   const pane = await capture(id)
   const live = detectStartupPicker(pane)
-  if (!live || live.key !== expectKey || (expected && !samePicker(expected, live)) || idx < 0 || idx >= live.options.length) return 'gone'
+  if (!live || live.key !== expectKey || (expected && (!expected.question || !samePicker(expected, live))) || idx < 0 || idx >= live.options.length) return 'gone'
 
   const cursor = (screen: string) => screen.split('\n').map(line => line.match(CURSOR_OPTION_LINE)).filter(Boolean).at(-1)
   const start = cursor(pane)
@@ -281,12 +276,9 @@ function hash6(s: string): string {
   return h.toString(16).padStart(8, '0').slice(0, 6)
 }
 
-// callback_data = spick:<tmuxHash6>:<keyHash6>:<idx0>  (≤ ~30 bytes). The tmux
-// hash pins the tap to a specific target; the key hash pins it to the SAME
-// picker that was surfaced, so a stale tap can't drive a different picker that
-// happens to be up now.
-export function pickerCallback(tmux: string, key: string, idx: number): string {
-  return `spick:${tmuxHash6(tmux)}:${hash6(key)}:${idx}`
+// The full episode UUID fits in Telegram's 64-byte callback_data with the session hash and option index.
+export function pickerCallback(tmux: string, tag: string, idx: number): string {
+  return `spick:${tmuxHash6(tmux)}:${tag}:${idx}`
 }
 
 export interface SurfaceSpec {
@@ -306,7 +298,7 @@ export interface SurfaceSpec {
 // (rearmStartupPicker): the next poll then surfaces it to Joey again, with a fresh debounce.
 const surfaced = new Map<string, string>()
 const buttonsFor = new Map<string, { tag: string; menu: DetectedPicker; paneId?: string }>()
-// 002l (D11): a generic menu (same labels = same key) is sent to Joey once per pane for the daemon's life; it coming and going on the pane (scrolling
+// 002l (D11): a generic menu (same pane, question and labels) is sent to Joey once per pane for the daemon's life; it coming and going on the pane (scrolling
 // prose, a redraw) is not a new menu. Only a program that knows the menu is still up asks for it again (rearmStartupPicker).
 const sentGeneric = new Map<string, Set<string>>()
 const forced = new Set<string>()
@@ -417,24 +409,18 @@ export function startStartupPickerWatchdog(opts: {
   opts.log('info', `startup-picker interceptor ON (poll=${pollMs / 1000}s; ${fastMs / 1000}s for a pane with an open Onsen Action)`)
 }
 
-/**
- * Handle a `spick:<tmuxHash>:<keyHash>:<idx>` button tap. Resolves the target
- * tmux by hash against the live target list, then driveStartupPicker re-verifies
- * the SAME picker (keyHash) is still on the pane before sending any key — so a
- * stale tap (picker answered elsewhere / timed out / replaced) never drives the
- * wrong TUI state. Reports the outcome.
- */
+/** Locate the original episode and revalidate its main pane, question and options during the press. */
 export async function handleStartupPickerCallback(
   data: string,
   listTargets: () => Promise<PickerTarget[]>,
   reply: (msg: string) => Promise<void>,
-  /** WO-197: the keys were sent (ok: the menu cleared; stuck: still up) for option idx of this menu on this pane: its Onsen Action follows */
+  /** The selected menu cleared after the press. Its Onsen Action can be completed. */
   pressed?: (tmux: string, key: string, idx: number, res: DriveResult) => void,
 ): Promise<boolean> {
   if (!data.startsWith('spick:')) return false
-  const [, tmuxHash, keyHash, idxRaw] = data.split(':')
+  const [, tmuxHash, tag, idxRaw] = data.split(':')
   const idx = parseInt(idxRaw, 10)
-  if (!tmuxHash || !keyHash || Number.isNaN(idx)) { await reply('❌ 選單 callback 格式錯誤'); return true }
+  if (!tmuxHash || !tag || Number.isNaN(idx)) { await reply('❌ 選單 callback 格式錯誤'); return true }
   const targets = await listTargets().catch(() => [] as PickerTarget[])
   const target = targets.find((t) => tmuxHash6(t.tmux) === tmuxHash)
   if (!target) { await reply('⚠️ 這個選單的 session 已經不在了（可能已重啟或換過 target）— 選項失效'); return true }
@@ -443,7 +429,7 @@ export async function handleStartupPickerCallback(
   // different picker or the normal prompt).
   const saved = buttonsFor.get(target.tmux)
   const id = await controlPaneId(target.tmux).catch(() => undefined)
-  if (!saved || hash6(saved.tag) !== keyHash || !id || saved.paneId !== id) {
+  if (!saved || saved.tag !== tag || !id || saved.paneId !== id) {
     await reply(`⚠️ 這個選單已經不在了（可能已在別處選過、逾時、或畫面已變）— 沒有動作。看一下 ${target.label} 現在的畫面`)
     return true
   }
