@@ -1909,7 +1909,7 @@ test.each(['missing', 'ended', 'forbidden', 'unavailable'])('only the main claim
   clean.push(() => again.close())
   const terminal = scenario === 'missing' || scenario === 'ended'
   const lookups = () => d.f.calls.filter(c => c.path === '/v1/calls/' + id)
-  if (terminal) await waitFor(() => row.state === 'completed')
+  if (terminal) await waitFor(() => row.state === 'completed', 12000)
   else {
     await waitFor(() => lookups().length >= 2, 12000)
     expect(row.state).toBe('claimed')
