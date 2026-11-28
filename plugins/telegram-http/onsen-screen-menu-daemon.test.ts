@@ -23,8 +23,7 @@ const [menuFile, outFile] = process.argv.slice(2)
 let menu: any = null, cur = 0
 const draw = () => {
   process.stdout.write('\\x1b[2J\\x1b[H')
-  if (!menu) { const rule = '─'.repeat(48); process.stdout.write(rule + '\\n❯ \\n' + rule + '\\n'); return }
-  if (menu.raw != null) { process.stdout.write(menu.raw); return }
+  if (!menu) { process.stdout.write(' idle\\n'); return }
   process.stdout.write(' ' + menu.title + '\\n\\n')
   menu.options.forEach((o: string, i: number) => process.stdout.write((i === cur ? ' ❯ ' : '   ') + (i + 1) + '. ' + o + '\\n'))
   process.stdout.write('\\n Enter to confirm · Esc to cancel\\n')
@@ -32,13 +31,13 @@ const draw = () => {
 const close = (rec: any) => { appendFileSync(outFile, JSON.stringify({ id: menu.id, ...rec }) + '\\n'); try { unlinkSync(menuFile) } catch {} menu = null; draw() }
 setInterval(() => {
   const has = existsSync(menuFile)
-  if (has) { const m = JSON.parse(readFileSync(menuFile, 'utf8')); if (JSON.stringify(m) !== JSON.stringify(menu)) { menu = m; cur = 0; draw() } }
+  if (has) { const m = JSON.parse(readFileSync(menuFile, 'utf8')); if (!menu || m.id !== menu.id) { menu = m; cur = 0; draw() } }
   else if (menu) { menu = null; draw() }
 }, 100)
 process.stdin.setRawMode(true); process.stdin.resume()
 process.stdin.on('data', (b: Buffer) => {
   const s = b.toString('latin1')
-  if (!menu || menu.raw != null) return
+  if (!menu) return
   if (s.includes('\\x1b[B') || s.includes('\\x1bOB')) { cur = Math.min(cur + 1, menu.options.length - 1); draw(); return }
   if (s.includes('\\r') || s.includes('\\n')) { close({ idx: cur, label: menu.options[cur] }); return }
   if (s === '\\x1b') close({ esc: true })
@@ -174,56 +173,6 @@ test('2c connector: a menu asked about in Onsen that left the screen (Esc on the
   expect(calls('c', a.id, 'cancel')).toHaveLength(1)
   expect(apiC.calls).toEqual([])
   expect((await health(conn)).connector.bot_api_refused).toEqual({})
-}, 30000)
-
-test('a held press survives a partial redraw, unreadable frames and scrollback, then drives the original option once', async () => {
-  const p = panes.c, options = ['One', 'Two', 'Original third']
-  const before = calls('c').length
-  draw(p, 'held', 'Select model', options)
-  const original = () => made('c', a => a.options?.[2]?.label === options[2])[0]
-  expect(await until(() => !!original())).toBe(true)
-  const a = original(), press = onsen.press(a.id, '3')
-  draw(p, 'held', 'Select model', options.slice(0, 2))
-  expect(await until(() => !screen(p).includes(options[2]!))).toBe(true)
-  expect(await control(conn, press)).toBe(202)
-  await sleep(2200)
-  writeFileSync(p.menu, JSON.stringify({ id: 'held', raw: 'repainting…\n' }))
-  await sleep(2200)
-  writeFileSync(p.menu, JSON.stringify({ id: 'held', raw: '' }))
-  await sleep(2200)
-  expect(tm('copy-mode', '-t', p.name).status).toBe(0)
-  rmSync(p.menu)  // even a prompt under copy mode cannot confirm an exit
-  await sleep(2200)
-  draw(p, 'held', 'Select model', options)
-  expect(await until(() => screen(p).includes(options[2]!))).toBe(true)
-  expect(chosen(p).filter(x => x.id === 'held')).toHaveLength(0)
-  expect(calls('c', a.id, 'cancel')).toHaveLength(0)
-  expect(calls('c', a.id, 'applied')).toHaveLength(0)
-  expect(calls('c')).toHaveLength(before + 1)
-  expect(tm('send-keys', '-t', p.name, '-X', 'cancel').status).toBe(0)
-  expect(await until(() => calls('c', a.id, 'applied').length === 1)).toBe(true)
-  expect(chosen(p).filter(x => x.id === 'held')).toEqual([{ id: 'held', idx: 2, label: options[2] }])
-  expect(calls('c', a.id, 'cancel')).toHaveLength(0)
-}, 30000)
-
-test('a different kind of menu closes the old Action once, opens the replacement and a local choice leaves applied_at empty', async () => {
-  const p = panes.c
-  draw(p, 'replace', 'Select model', ['First model', 'Last model'])
-  const action = (label: string) => made('c', a => a.options?.[1]?.label === label)[0]
-  expect(await until(() => !!action('Last model'))).toBe(true)
-  const old = action('Last model')
-  draw(p, 'effort', 'Select effort', ['First effort', 'Last effort'])
-  expect(await until(() => !!action('Last effort'))).toBe(true)
-  const next = action('Last effort')
-  expect(calls('c', old.id, 'cancel')).toHaveLength(1)
-  tm('send-keys', '-t', p.name, 'Enter')
-  expect(await until(() => calls('c', next.id, 'cancel').length === 1)).toBe(true)
-  await sleep(1500)
-  for (const a of [old, next]) {
-    expect(calls('c', a.id, 'cancel')).toHaveLength(1)
-    expect(calls('c', a.id, 'applied')).toHaveLength(0)
-    expect(onsen.actions.get(a.id).applied_at ?? null).toBeNull()
-  }
 }, 30000)
 
 test('2d off the connector (polling, ONSEN_ACTIONS on): a prompt answered on the screen: its Action cancelled once, its Telegram copies closed; the dialog\'s relay message as before, no second Action', async () => {

@@ -38,9 +38,6 @@ import {
 } from 'node:fs'
 import { homedir, hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MenuExit, pickerScreen } from './screen-status.ts'
-import { hasUsageNotice, withoutUsageNotice, redact } from './screen-text.ts'
-export { hasUsageNotice, withoutUsageNotice, redact } from './screen-text.ts'
 import type { PaneLook } from './pane-look.ts'
 
 // ---------------------------------------------------------------- constants (Chiron's interim values)
@@ -131,6 +128,9 @@ export function isRateLimitMenu(lines: string[]): boolean {
 // officer's. Neither the menu (usage_limit_options; the connector takes it, 「停下來等」, WO-204) nor the line Claude Code leaves under the prompt after its
 // 2nd option: 「⚠ Usage limit reached · limit resets …」 / 「Continuing automatically at … · Esc to cancel · /usage-credits」 / 「to continue now」. Whether
 // a limit is hit is the keeper's state file, never this text; the officer does nothing on it: no model, no key, no question
+const USAGE_NOTICE = /Usage limit reached|Continuing automatically at|\/usage-credits|^\s*to continue now\s*$/
+export function withoutUsageNotice(lines: string[]): string[] { return lines.filter(l => !USAGE_NOTICE.test(l)) }
+export function hasUsageNotice(lines: string[]): boolean { return lines.some(l => USAGE_NOTICE.test(l)) }
 /** a usage-limit screen: the menu (the record names it, or its text), or the line under the prompt that is the only dialog-like thing on the screen */
 export function usageLimitScreen(lines: string[], menuKind?: string | null): boolean {
   if (menuKind === 'usage_limit_options' || isRateLimitMenu(lines)) return true
@@ -145,6 +145,41 @@ export function thash(lines: string[]): string {
   return createHash('sha1').update(norm.join('\n')).digest('hex').slice(0, 12)
 }
 
+// ---------------------------------------------------------------- redaction (port of collect.py)
+const EMAIL = /\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g
+const PATTERNS: Array<[RegExp, boolean]> = [
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, false],
+  [/\bapikey_[A-Za-z0-9_-]{6,}/g, false],
+  [/\bsk-[A-Za-z0-9_-]{10,}/g, false],
+  [/\b(?:ghp|gho|ghs|ghu|github_pat|xox[abpr]|glpat|AKIA)[A-Za-z0-9_-]{10,}/g, false],
+  [/\b\d{8,10}:[A-Za-z0-9_-]{30,}\b/g, false], // Telegram bot token
+  [/\b(token|secret|password|passwd|api[_-]?key)(\s*[=:]\s*)['"]?[^\s'"]{8,}/gi, true],
+]
+const RUN = /[A-Za-z0-9_\-+/=]{32,}/g
+function entropy(s: string): number {
+  const c = new Map<string, number>()
+  for (const ch of s) c.set(ch, (c.get(ch) ?? 0) + 1)
+  let e = 0
+  for (const v of c.values()) e -= (v / s.length) * Math.log2(v / s.length)
+  return e
+}
+function tokenish(run: string): boolean {
+  const inner = run.replace(/^\/+|\/+$/g, '')
+  if (inner.includes('/') && (run.match(/\//g) ?? []).length >= 2) return false // path
+  if ((run.match(/-/g) ?? []).length >= 4 && entropy(run) < 4.3) return false // slug / UUID / project dir
+  if (/^[0-9a-f]{40,}$/.test(run)) return true
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/].filter(p => p.test(run)).length
+  return classes >= 2 && entropy(run) >= 4.3
+}
+export function redact(s: string): string
+export function redact(s: unknown): unknown
+export function redact(s: unknown): unknown {
+  if (typeof s !== 'string') return s
+  let out = s
+  for (const [p, grouped] of PATTERNS) out = out.replace(p, grouped ? '$1$2(hidden)' : '(hidden)')
+  out = out.replace(RUN, m => tokenish(m) ? '(hidden)' : m)
+  return out.replace(EMAIL, (_m, user: string, dom: string) => `${user.slice(0, 2)}***@${dom}`)
+}
 export function clip(s: unknown, n: number): string | null {
   if (s == null) return null
   const t = String(s)
@@ -843,7 +878,7 @@ export const REFUSAL = { graceMs: 120_000, debounceMs: 300_000, windowMs: 1_800_
 export const REFUSAL_NOTICE = '[modal-guard] Your last turn was stopped by a safety classifier (refusal-fallback picker, cancelled with Esc; you stay on your pinned model). Do not redo or reword the flagged step. Drop that approach and reach the goal another legitimate way, or report that this step needs a different path.'
 type Look = { state: State; hash: string; lines: string[]; info: PaneInfo; pane: string
   /** WO-168 (own pane): the capture's scrollback and visible text (the model bundle's screen), the record's screen hash, the menu the record names */
-  capturedAt: number; full?: string; screenHash?: string | null; menu?: MenuSeen | null
+  full?: string; screenHash?: string | null; menu?: MenuSeen | null
   /** WO-168 (own pane): the record's detail.input_typed (null: not known) */
   typed?: boolean | null } | null
 
@@ -857,8 +892,6 @@ export class DutyOfficer {
   private readonly st = new Map<string, PaneState>()
   private readonly busy = new Set<string>()
   private readonly asks = new Map<string, Ask>()
-  private readonly screens = new Map<string, { ask: Ask; exit: MenuExit }>()
-  private readonly controls = new Map<Ask, { result: Promise<boolean>; retry: () => Promise<string>; finish: (ok: boolean) => void }>()
   private readonly lookFailed = new Map<string, number>()
   private readonly labels = new Map<string, string>()
   private cfgCache: { mtime: number; cfg: Config } = { mtime: -1, cfg: NO_CONFIG }
@@ -944,9 +977,6 @@ export class DutyOfficer {
     return true
   }
   private release(tmux: string) {
-    const screen = this.screens.get(tmux)
-    if (screen) this.controls.get(screen.ask)?.finish(false)
-    this.screens.delete(tmux)
     const p = this.claimPath(tmux)
     try { if (parseInt(readFileSync(p, 'utf8'), 10) === process.pid) unlinkSync(p) } catch {}
   }
@@ -992,13 +1022,12 @@ export class DutyOfficer {
   async look(tmux: string, maxAgeMs = 0): Promise<Look> {
     const own = this.d.ownPane && tmux === this.d.ownPane.tmux ? this.d.ownPane : null
     if (own) return this.lookOwn(own, maxAgeMs)
-    const capturedAt = this.now()
-    const [info, pane] = await Promise.all([this.d.tmux.info(tmux), this.d.tmux.capture(tmux)]).catch(() => [null, null] as const)
+    const [info, pane] = await Promise.all([this.d.tmux.info(tmux), this.d.tmux.capture(tmux)])
     if (!info || pane == null) return null
     try { this.d.onLook?.(tmux, info.cmd, pane) } catch {}
     const lines = tailLines(pane)
     const extra = new Set([...this.extra, ...this.config().claude_cmds])
-    return { state: classify(lines, info.cmd, extra), hash: thash(lines), lines, info, pane, capturedAt }
+    return { state: classify(lines, info.cmd, extra), hash: thash(lines), lines, info, pane }
   }
   /** WO-168 stage two: the own pane through the status record. The state, the menu's kind and its options are the record's for exactly this look; the
    *  officer keeps its own tail hash (the stall clock, the check before a key) and adds the record's screen hash to that check. A pane whose foreground is
@@ -1012,7 +1041,7 @@ export class DutyOfficer {
     const extra = new Set([...this.extra, ...this.config().claude_cmds])
     let rec: ReturnType<OwnPane['recordOf']> = null
     try { rec = own.recordOf(l) } catch { rec = null }
-    const base = { capturedAt: l.at, hash: thash(lines), lines, info, pane: l.visible, full: l.text, screenHash: rec?.hash ?? null }
+    const base = { hash: thash(lines), lines, info, pane: l.visible, full: l.text, screenHash: rec?.hash ?? null }
     if (!rec || !isClaudeCmd(l.cmd, extra)) return { ...base, state: classify(lines, info.cmd, extra), menu: null }
     const it = (rec.view.detail as Record<string, unknown> | undefined)?.input_typed
     const r = stateOfRecord(rec.view)
@@ -1082,7 +1111,6 @@ export class DutyOfficer {
         if (this.busy.has(t.tmux)) continue
         const lk = await this.look(t.tmux, this.L.pollMs / 2)
         if (!lk) {
-          this.screens.get(t.tmux)?.exit.seen(null, now, this.L.pollMs)
           // a pane we cannot read is said once an hour, never skipped silently
           const last = this.lookFailed.get(t.tmux) ?? 0
           // (a test pane that was closed is normal: not logged)
@@ -1102,24 +1130,10 @@ export class DutyOfficer {
 
   private async step(t: Target, lk: NonNullable<Look>, now: number): Promise<void> {
     const { state, hash, lines } = lk
-    const watching = this.screens.get(t.tmux)
-    if (watching && !watching.ask.closed && !watching.ask.action_closed) {
-      const a = watching.ask
-      const original = !lk.info.inMode && lk.hash === a.hash && (!a.screen_hash || lk.screenHash === a.screen_hash)
-      const view = original || lk.info.inMode ? null : pickerScreen(lk.pane)
-      if (watching.exit.seen(view, lk.capturedAt, this.L.pollMs)) {
-        await this.closeGone(a.id, state, view === 'input')
-      } else if (!original) return
-      else {
-        const control = this.controls.get(a)
-        if (control) {
-          void control.retry().catch(e => this.event('error', { where: 'menu control', ask: a.id, error: String(e) }))
-          return
-        }
-      }
-    }
     let s = this.st.get(t.tmux)
     if (!s || s.hash !== hash || s.state !== state) {
+      const prevAsk = s?.rec?.askId
+      if (prevAsk && state !== 'OTHER') void this.closeGone(prevAsk, state)
       s = { hash, state, since: now, rec: null }
       this.st.set(t.tmux, s)
       if (state === 'OTHER') this.event('seen_other', { agent: t.label, tmux: t.tmux, screen_hash: hash, ...(lk.menu ? { menu: lk.menu.kind } : {}) })
@@ -1284,14 +1298,14 @@ export class DutyOfficer {
 
   /** Press `keys` if the screen is still the one that was judged; returns the screen afterwards. */
   /** WO-168: `screenHash`, the record's screen hash the decision was made on (the own pane): the screen must still be that one too */
-  private async pressKeys(tmux: string, hash: string, keys: string[], dry: boolean, byJoey = false, screenHash: string | null = null, liveOnly = false): Promise<{ ok: false; now: Look; off?: boolean; attended?: boolean } | { ok: true; after: Look; leftMode: boolean; at: number
+  private async pressKeys(tmux: string, hash: string, keys: string[], dry: boolean, byJoey = false, screenHash: string | null = null): Promise<{ ok: false; now: Look; off?: boolean; attended?: boolean } | { ok: true; after: Look; leftMode: boolean; at: number
     /** WO-97: the keys were sent a second time (the screen had not changed after the first) */
     retried?: boolean; waitedMs?: number }> {
     if (!this.stillOn(tmux)) return { ok: false, now: null, off: true }
     // Joey's tap on a button is his decision, not the duty officer's: a person at the terminal does not hold it back
     if (!byJoey && await this.attended(tmux) != null) return { ok: false, now: null, attended: true }
     const before = await this.look(tmux)
-    if (!before || (liveOnly && before.info.inMode) || before.hash !== hash || (screenHash != null && before.screenHash !== screenHash)) return { ok: false, now: before }
+    if (!before || before.hash !== hash || (screenHash != null && before.screenHash !== screenHash)) return { ok: false, now: before }
     if (dry) return { ok: true, after: before, leftMode: false, at: this.now() }
     let leftMode = false
     if (before.info.inMode) { await this.d.tmux.cancelMode(tmux); leftMode = true } // keys would go to copy mode
@@ -1411,7 +1425,6 @@ export class DutyOfficer {
     if (pane) Object.assign(ask, { action_key: `menu:${this.host}:ask:${ask.id}`, menu_kind: pane.menu_kind, session_id: pane.session_id })
     if (pane?.menu_kind === 'permission') { const b = this.bindPerm(t, bundle); if (b != null) ask.perm_bind = b }   // r4: the prompt it is asking about
     this.asks.set(ask.id, ask)
-    this.screens.set(t.tmux, { ask, exit: new MenuExit(pickerScreen(lk.pane)) })
     return ask
   }
   private actionPane(t: { tmux: string; test?: boolean }, bundle?: Record<string, unknown>): { session_id: string | null; menu_kind: string | null } | null {
@@ -1766,17 +1779,15 @@ export class DutyOfficer {
     } finally { this.busy.delete(tmux) }
   }
 
-  private async closeGone(id: string, state: State, inputVisible: boolean): Promise<void> {
+  private async closeGone(id: string, state: State): Promise<void> {
     const a = this.loadAsk(id)
     if (!a || a.closed) return
     a.closed = { how: 'gone', at: iso(this.now()), result: state }
-    this.controls.get(a)?.finish(false)
-    const current = inputVisible ? (state === 'IDLE' ? '閒著' : '是輸入框') : '是另一種選單'
     this.saveAsk(a)
     this.event('ask_gone', { agent: a.label, tmux: a.tmux, ask: a.id, now_state: state })
-    this.actionCall(a, (acts, ref) => acts.cancel(ref, `畫面已經離開這個選單（現在${current}）`))
+    this.actionCall(a, (acts, ref) => acts.cancel(ref, `畫面已經離開這個選單（現在${state === 'IDLE' ? '閒著' : state === 'WORKING' ? '在做事' : '在啟動'}）`))
     for (const m of a.messages) {
-      await this.d.edit(m, fit(a.text, `\n\n— 不用選了：畫面已經離開這個選單（${hmz(this.now())}，現在${current}）。`)).catch(() => {})
+      await this.d.edit(m, fit(a.text, `\n\n— 不用選了：畫面已經離開這個選單（${hmz(this.now())}，現在${state === 'IDLE' ? '閒著' : state === 'WORKING' ? '在做事' : '在啟動'}）。`)).catch(() => {})
     }
   }
 
@@ -1795,8 +1806,9 @@ export class DutyOfficer {
 
   /** WO-176: option `optionId` of this daemon's menu Action was pressed in Onsen (its control item, handed over by the inbox daemon). The same press as a
    *  tap: the screen checked again, the option's keys, every copy edited the same way and ending 「從 Onsen 按的」; Onsen then hears it was applied. A
-   *  menu answered in Telegram reports the actual choice. An uncertain screen keeps its control pending until the original returns or its exit is confirmed. 'unknown': not an ask of this daemon (the caller cancels it). `by`: who pressed it in Onsen */
-  async onOnsen(actionId: string, optionId: string, version: number, by: Promise<string | null> | null = null, applied?: () => void, deferred?: (verified: Promise<boolean>) => void): Promise<string> {
+   *  menu Telegram answered first: Onsen hears what was really pressed. The menu gone, the screen changed, the officer off or still busy after 20 s:
+   *  nothing is pressed and the Action is cancelled. 'unknown': not an ask of this daemon (the caller cancels it). `by`: who pressed it in Onsen */
+  async onOnsen(actionId: string, optionId: string, version: number, by: Promise<string | null> | null = null, applied?: () => void): Promise<string> {
     const a = this.askOfAction(actionId)
     if (!a) return 'unknown'
     if (version > (a.action_version ?? 0)) a.action_version = version
@@ -1815,29 +1827,15 @@ export class DutyOfficer {
     if (done) return done
     const idx = a.action_shared ? a.options.findIndex(o => !!o.keys && permOptionOf(o) === optionId) : optionIndexOf(optionId)
     if (!a.options[idx]?.keys) { this.actionCall(a, (acts, ref) => acts.cancel(ref, `選項 ${optionId} 沒有對應的按鍵，沒有按`)); return 'no such option' }
+    for (let i = 0; i < 80 && this.busy.has(a.tmux); i++) await this.sleep(250)   // the officer is judging or pressing this pane: wait for it (20 s)
+    const later = settled()
+    if (later) return later
+    if (this.busy.has(a.tmux)) { this.actionCall(a, (acts, ref) => acts.cancel(ref, '值班員正在處理這個畫面，沒有按')); return 'busy' }
     const who = (by ?? Promise.resolve(null)).then(x => x || 'Onsen', () => 'Onsen')
-    const pending = this.controls.get(a)
-    if (pending) { deferred?.(pending.result); return '等待原選單' }
-    const { promise: result, resolve } = Promise.withResolvers<boolean>()
-    const finish = (ok: boolean) => { this.controls.delete(a); resolve(ok) }
-    const retry = async () => {
-      if (this.busy.has(a.tmux)) return '等待原選單'
-      const out = await this.answer(a, idx, who, null, 'onsen')
-      if (!out.waiting) {
-        if (out.off) this.actionCall(a, (acts, ref) => acts.cancel(ref, '值班員已經關掉，沒有按'))
-        const ok = a.closed?.how === 'answered' && !!a.closed.option_id
-        if (ok) applied?.()
-        finish(ok)
-      }
-      return out.result
-    }
-    this.controls.set(a, { result, retry, finish })
-    const message = await retry()
-    if (this.controls.has(a)) {
-      if (this.screens.get(a.tmux)?.ask !== a) this.screens.set(a.tmux, { ask: a, exit: new MenuExit(pickerScreen(a.screen_tail)) })
-      deferred?.(result)
-    }
-    return message
+    const out = await this.answer(a, idx, who, null, 'onsen')
+    if (out.off) this.actionCall(a, (acts, ref) => acts.cancel(ref, '值班員已經關掉，沒有按'))
+    if (a.closed?.how === 'answered' && a.closed.option_id) applied?.()
+    return out.result
   }
 
   /** WO-176 r2: the Action option an ask's option is: its index + 1; a shared permission Action's allow / deny (null: neither) */
@@ -1845,11 +1843,11 @@ export class DutyOfficer {
   private closedOption(a: Ask, idx: number): { option_id?: string } { const o = this.actionOptionOf(a, idx); return o ? { option_id: o } : {} }
 
   /** press option `idx` of an ask for a person (a tap, or a press in Onsen), edit every copy, tell Onsen. The caller checked it is open and has keys */
-  private async answer(a: Ask, idx: number, by: string | Promise<string>, member: string | null, via: 'telegram' | 'onsen'): Promise<{ result: string; off?: boolean; waiting?: boolean }> {
+  private async answer(a: Ask, idx: number, by: string | Promise<string>, member: string | null, via: 'telegram' | 'onsen'): Promise<{ result: string; off?: boolean }> {
     const opt = a.options[idx]!
     this.busy.add(a.tmux)
     try {
-      const r = await this.pressKeys(a.tmux, a.hash, opt.keys!, false, true, a.screen_hash ?? null, via === 'onsen')
+      const r = await this.pressKeys(a.tmux, a.hash, opt.keys!, false, true, a.screen_hash ?? null)
       const who = typeof by === 'string' ? by : await by
       if (via === 'onsen') member = who === 'Onsen' ? null : who
       let result: string
@@ -1860,8 +1858,10 @@ export class DutyOfficer {
       }
       if (!r.ok) {
         result = '畫面已經變了，沒有按'
+        afterTail = r.now ? r.now.lines.slice(-8).join('\n') : '（看不到畫面）'
         this.event('joey_tap_stale', { agent: a.label, tmux: a.tmux, ask: a.id, by: who, choice: opt.button, via, now_tail: r.now?.lines ?? null })
-        return { result, waiting: true }
+        a.closed = { how: 'gone', at: iso(this.now()), by: who, choice: opt.button, result, ...this.closedOption(a, idx), member, via }
+        this.actionCall(a, (acts, ref) => acts.cancel(ref, result))
       } else {
         const x = r.after
         const resolved = !!x && (x.state === 'IDLE' || x.state === 'WORKING' || x.hash !== a.hash || (a.screen_hash != null && x.screenHash !== a.screen_hash))
@@ -1879,7 +1879,6 @@ export class DutyOfficer {
         this.actionCall(a, (acts, ref) => oid == null ? acts.cancel(ref, `在畫面上按了「${opt.button}」`)
           : via === 'onsen' ? acts.applied(ref, { at, ...(a.action_shared ? { option_id: oid } : {}) }) : acts.answered(ref, oid, member, at))
       }
-      if (via === 'telegram') this.controls.get(a)?.finish(!!a.closed?.option_id)
       this.saveAsk(a)
       const end = via === 'onsen' ? '\n從 Onsen 按的' : ''
       for (const m of a.messages) {

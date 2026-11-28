@@ -1952,7 +1952,6 @@ export class ActionHandle {
   version = 0
   state: ActionState = 'pending'
   appliedAt: string | null = null
-  cancelAcknowledged = false
   /** the option Onsen has as answered (selected_option_id) */
   selected: string | null = null
   tail: Promise<void> = Promise.resolve()
@@ -2042,7 +2041,7 @@ export class OnsenActions {
   cancel(h: ActionHandle | null | undefined, reason: string): void {
     if (!h) return
     this.queue(h, async () => {
-      if (!h.id || h.cancelAcknowledged || h.state === 'cancelled' || h.state === 'expired' || h.appliedAt) return
+      if (!h.id || h.state === 'cancelled' || h.state === 'expired' || h.appliedAt) return
       // WO-197 (Onsen 0.35.8, CONTRACT §7d): `note` is what the Action shows (the bridge draws it; without it only 「→ 已取消」); `reason` its event's
       const why = actionLine(reason, 300)
       let r = await this.call('POST', `/v1/actions/${h.id}/cancel`, { expected_version: h.version, reason: why, note: why })
@@ -2054,7 +2053,7 @@ export class OnsenActions {
           r = await this.call('POST', `/v1/actions/${h.id}/cancel`, { expected_version: h.version, reason: why, note: why })
         } else if (d) this.take(h, d)
       }
-      if (r?.status === 200) { h.cancelAcknowledged = true; this.take(h, r.json?.data); this.stats.cancelled++; this.o.log('info', `onsen action ${h.id}: cancelled (${actionLine(reason, 120)})`) }
+      if (r?.status === 200) { this.take(h, r.json?.data); this.stats.cancelled++; this.o.log('info', `onsen action ${h.id}: cancelled (${actionLine(reason, 120)})`) }
       else if (r?.status === 409) { this.stats.conflicts++; this.o.log('info', `onsen action ${h.id}: not cancelled, already over (${errOf(r)})`) }
       else this.fail(`cancel ${h.id}`, r)
     })

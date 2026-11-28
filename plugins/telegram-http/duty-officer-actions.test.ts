@@ -212,32 +212,18 @@ describe('the duty officer\'s menus as Actions', () => {
     expect(f.calls.filter(c => c.op === 'applied')).toEqual([{ op: 'applied', ref: { key: expect.any(String), id: '41', version: 2 }, option_id: '1', resolved_by: 'joey' }])
   })
 
-  test('a changed screen holds the original control until it returns; two live prompts close it once', async () => {
+  test('nothing pressed: the screen changed (a tap or Onsen), or left the menu on its own: cancel', async () => {
     const f = fakeActions()
     const r = await asked(f)
     r.pane.pane = DIALOG.replace('build-cache', 'other-dir')
-    let verified: Promise<boolean> | undefined
-    expect(await r.o.onOnsen('41', '1', 2, Promise.resolve('joey'), undefined, p => { verified = p })).toBe('畫面已經變了，沒有按')
-    await r.advance(3000); await r.advance(3000)
+    expect(await r.o.onOnsen('41', '1', 2, Promise.resolve('joey'))).toBe('畫面已經變了，沒有按')
     expect(r.keys).toEqual([])
-    expect(f.calls.filter(c => c.op === 'cancel')).toHaveLength(0)
-    expect(r.edits).toHaveLength(0)
-    r.pane.pane = DIALOG
-    await r.advance(3000)
-    expect(await verified).toBe(true)
-    expect(r.keys).toEqual(['Enter'])
-    expect(f.calls.filter(c => c.op === 'applied')).toHaveLength(1)
+    expect(f.calls.filter(c => c.op === 'cancel')).toEqual([{ op: 'cancel', ref: expect.objectContaining({ id: '41', version: 2 }), reason: '畫面已經變了，沒有按' }])
+    expect(r.edits.every(e => e.text.includes('畫面已經變了，沒有按') && e.text.endsWith('\n從 Onsen 按的'))).toBe(true)
     // the screen leaves the menu on its own (another question): closeGone cancels it
     const f2 = fakeActions()
     const r2 = await asked(f2)
     r2.pane.pane = IDLE
-    await r2.advance(3000)
-    expect(f2.calls.filter(c => c.op === 'cancel')).toHaveLength(0)
-    r2.pane.pane = 'repainting…'
-    await r2.advance(3000)
-    r2.pane.pane = IDLE
-    await r2.advance(3000)
-    expect(f2.calls.filter(c => c.op === 'cancel')).toHaveLength(0)
     await r2.advance(3000)
     await r2.settle()
     expect(r2.edits[0]!.text).toContain('不用選了')
@@ -389,7 +375,7 @@ describe('the duty officer\'s menus as Actions', () => {
     const f = sharing()
     const r = await sharedAsk(f)
     r.pane.pane = IDLE
-    await r.advance(3000); await r.advance(3000); await r.settle()
+    await r.advance(3000); await r.settle()
     expect(f.calls.filter(c => c.op === 'cancel')).toEqual([{ op: 'cancel', ref: expect.objectContaining({ key: PERM_KEY, id: '7' }), reason: '畫面已經離開這個選單（現在閒著）' }])
     expect(r.edits[0]!.text).toContain('不用選了')                          // Telegram as before
   })

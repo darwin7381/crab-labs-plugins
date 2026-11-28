@@ -31,14 +31,13 @@ test('the own pane: observed through the capture handed in, never surfaced; a ro
 test('server.ts: the own pane is skipped while the duty officer handles it, and read through the one capture (the observer, the permission recheck)', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
   expect(src).toContain('skip: tmux => dutyOfficer?.handles(tmux) ?? false,')
-  expect(src).toContain('ownPaneReader.fresh(PICKER_OWN_LOOK_MS)')
-  expect(src).toContain('const read = ownLookFor(pk.tmux) ?? capturePane')
+  expect(src).toContain('capture: tmux => ownPaneReader && tmux === ownPaneTmux ? ownPaneReader.fresh(PICKER_OWN_LOOK_MS).then(l => l?.visible ?? \'\') : capturePane(tmux),')
+  expect(src).toContain("ownPaneReader && pk.tmux === ownPaneTmux ? ((await ownPaneReader.fresh(0))?.visible ?? '') : await capturePane(pk.tmux)")
 })
 
 // Codex stop review (11-27): a capture that fails is never a picker that went away. Before the keys: it throws, nothing is sent; after the keys: a failed
 // look does not count, so with no readable look the result is 'stuck', never 'ok'. No tmux runs: the picker key never matches a real pane's.
-import { MenuExit, pickerScreen } from './screen-status.ts'
-import { driveStartupPicker } from './startup-picker.ts'
+import { driveStartupPicker, detectStartupPicker } from './startup-picker.ts'
 test('driveStartupPicker: an unreadable pane before the keys throws (nothing sent); not 「gone」', async () => {
   let looks = 0
   await expect(driveStartupPicker('wo168-no-such-pane', 0, 'k', async () => { looks++; throw new Error('unreadable') })).rejects.toThrow('unreadable')
@@ -46,45 +45,8 @@ test('driveStartupPicker: an unreadable pane before the keys throws (nothing sen
 })
 test('server.ts: the own pane\'s press and the lanes probe read through a look that throws when it failed, never an empty screen', () => {
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
-  expect(src).toContain("return () => ownPaneReader.fresh(0).then(l => { if (!l || l.inMode) throw new Error(`pane ${tmux} could not be read`); return l.visible })")
+  expect(src).toContain("return () => ownPaneReader.fresh(0).then(l => { if (!l) throw new Error(`pane ${tmux} could not be read`); return l.visible })")
   expect(src).toContain("ownPaneReader.fresh(MAIN_PICKER_LOOK_MS).then(l => { if (!l) throw new Error('the main\\'s pane could not be read'); return l.visible })")
-})
-
-test('only consecutive positive live screens a poll apart confirm closure', () => {
-  const rule = '─'.repeat(42), input = [rule, '❯ ', rule].join('\n')
-  const menu = (title: string, labels: string[]) => [title, ...labels.map((l, i) => `${i ? '  ' : '❯ '}${i + 1}. ${l}`), 'Enter to confirm · Esc to cancel'].join('\n')
-  const full = menu('Select model', ['One', 'Two', 'Three']), partial = menu('Select model', ['One', 'Two'])
-  const effort = menu('Select effort', ['Low', 'High'])
-  const exit = new MenuExit(pickerScreen(full)), seen = (screen: string, at: number) => exit.seen(pickerScreen(screen), at, 2000)
-  expect(pickerScreen(full)).toBe('model_picker')
-  expect(pickerScreen(partial)).toBe('model_picker')
-  expect(pickerScreen(effort)).toBe('effort_picker')
-  expect(pickerScreen(full + '\n' + input)).toBe('input')  // old menu in history above a live prompt
-  for (const [i, frame] of [partial, '', full, 'redrawing', 'redrawing', input, full, effort, '', effort, input].entries()) {
-    expect(seen(frame, i * 2000)).toBe(false)
-  }
-  expect(seen(input, 20000)).toBe(false)  // same cached capture
-  expect(seen(input, 21999)).toBe(false)
-  expect(seen(input, 22000)).toBe(true)
-  expect(seen(full, 24000)).toBe(false)
-  expect(seen(effort, 26000)).toBe(false)
-  expect(seen(effort, 28000)).toBe(true)
-})
-
-test('a capture error between two prompt frames interrupts the watchdog confirmation', async () => {
-  const rule = '─'.repeat(40), prompt = [rule, '❯', rule].join('\n')
-  const frames = [prompt, null, prompt, prompt], exit = new MenuExit('model_picker'), confirmed: boolean[] = []
-  let reads = 0
-  startStartupPickerWatchdog({
-    listTargets: async () => reads < frames.length ? [{ tmux: 'failed-look', label: 'main' }] : [],
-    capture: async () => {
-      const visible = frames[reads++]
-      if (visible == null) throw new Error('capture failed')
-      return { visible, at: 1000 * reads }
-    },
-    observe: (_target, _picker, at, view, interval) => { confirmed.push(exit.seen(view, at, interval)) },
-    surface: () => {}, log: () => {}, pollMs: 20,
-  })
-  expect(await until(() => confirmed.length === frames.length)).toBe(true)
-  expect(confirmed).toEqual([false, false, false, true])
+  expect(src).toContain("acts.cancel(h, '這一刻讀不到畫面，沒有按；選單還在的話會再問一次')")
+  void detectStartupPicker
 })

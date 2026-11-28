@@ -19,7 +19,7 @@
 import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { hasUsageNotice, redact } from './screen-text.ts'
+import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { StatusView } from './onsen-status.ts'
 import type { PaneLook } from './pane-look.ts'
 
@@ -308,45 +308,6 @@ export function screenFacts(visible: string, visibleAnsi: string | null, st: Pic
     : RATE_LIMIT_MENU.test(said) && footer >= 0 && RATE_LIMIT_FOOTER.test(rows[footer]!) ? 'usage_limit_options' as const
     : RESUME_MENU.test(question) ? 'resume_picker' as const : null
   return { menu_open: true, menu_kind: kind, question, options, input_typed: null }
-}
-
-/** Positive evidence of what replaced a menu. A label hash or a missing cursor on a partial frame cannot establish an exit. */
-export function pickerScreen(pane: string): string | null {
-  if (!pane.trim()) return null
-  const st = regions(pane)
-  // Some TUIs draw a framed prompt instead of two full-width rules.
-  const framed = pane.match(/(?:^|\n)\s*╭─+╮\s*\n\s*│\s*([❯>][^│\n]*)│\s*\n\s*╰─+╯[^\S\n]*(?:\n|$)([\s\S]*)$/)
-  if (st.has_input_box || framed) {
-    const box = st.has_input_box ? st.input_box ?? '' : framed![1]!
-    const below = st.has_input_box ? st.below_input_box ?? '' : framed![2]!
-    if (/^\s*[❯>](?:\s|$)/.test(box) && !/^\s*[❯>]\s*\d+\.\s/m.test(box)
-      && below.split('\n').every(line => !line.trim() || /^(?:[⏵⏸◯◐⚠✻]|\? for shortcuts|shift\+tab|ctrl\+)/i.test(line.trim()))) return 'input'
-    return null
-  }
-  const facts = screenFacts(pane, null, st)
-  if (!facts.menu_open || !facts.options.some(o => o.cursor)) return null
-  if (facts.menu_kind) return facts.menu_kind
-  const heading = facts.question.trim().split('\n').at(-1) ?? ''
-  if (/^(?:select|choose) (?:an? )?model\b/i.test(heading)) return 'model_picker'
-  if (/^(?:select|choose) (?:an? )?effort\b/i.test(heading)) return 'effort_picker'
-  if (/This session is .+ old and .+ tokens\./i.test(heading) && facts.options.some(o => /Resume from summary/i.test(o.text))) return 'resume_picker'
-  // A cropped confirm dialog can also show only Yes/No. Require the question as well as the buttons.
-  if (/\b(?:Bash command|Do you want to (?:proceed|allow)|permission request)\b/i.test(heading)
-    && /^Yes\b/i.test(facts.options[0]?.text ?? '') && /^No\b/i.test(facts.options.at(-1)?.text ?? '')) return 'permission'
-  const named = /^(?:select|choose|pick) (?:an? |the |your )?(theme|editor|language|color scheme)\b/i.exec(heading)
-  if (named) return `picker:${named[1]!.toLowerCase()}`
-  return null
-}
-
-/** Two readings of the same positive replacement, at least one poll apart. Unknown, scrollback and the original menu break the sequence. */
-export class MenuExit {
-  private first: { view: string; at: number } | null = null
-  constructor(private readonly original: string | null) {}
-  seen(view: string | null, at: number, interval: number): boolean {
-    if (!view || view === this.original || (view !== 'input' && !this.original)) { this.first = null; return false }
-    if (this.first?.view !== view || at < this.first.at) { this.first = { view, at }; return false }
-    return at - this.first.at >= interval
-  }
 }
 
 // ------------------------------------------------------------------ the hash: what can change the answer
