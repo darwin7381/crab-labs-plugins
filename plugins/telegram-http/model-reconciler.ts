@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
-import { regionParts, screenFacts } from './screen-status.ts'
+import { regionParts, screenActivity, screenFacts } from './screen-status.ts'
 import { labelModel, sameModel, switchPicker, validModel } from './switch-picker.ts'
 import { ModelTranscript } from './model-transcript.ts'
 import { wallKey } from './usage-wall.ts'
@@ -16,10 +16,10 @@ export function modelPane(text: string, state?: { idle: boolean; turn?: string; 
   const footer = below.map(s => /^\s*((?:Fable|Opus|Sonnet|Haiku) \d+(?:\.\d+)*(?: \(1m context\))?|claude-[\w.-]+)(?=\s*(?:·|$))/i.exec(s)?.[1]).findLast(Boolean)
   const picker = switchPicker(facts.question, facts.options)
   const menu = facts.menu_open ? facts.menu_kind ?? 'other' : state?.menu
-  const working = !!(st.found_by_program.esc_to_interrupt || st.found_by_program.live_activity_line && !st.found_by_program.finished_marker_comes_after_it ||
-    st.found_by_program.tool_running_line || text.split('\n').slice(-8).some(l => l.includes('Press up to edit queued messages')))
+  const working = screenActivity(st).busy || below.some(l => l.includes('Press up to edit queued messages'))
   const prompt = box.some(l => /^\s*❯(?:\s|$)/.test(l))
-  return { text, model: footer ? labelModel(footer) : null, picker, menu,
+  const menuTitle = facts.menu_open ? facts.question.split('\n').at(-1)?.slice(0, 80) || facts.options[0]?.text : menu
+  return { text, model: footer ? labelModel(footer) : null, picker, menu, menuTitle,
     idle: !menu && prompt && !working && (state?.idle ?? true),
     turn: !menu && (working || state?.turn) ? state?.turn || '目前回合' : null }
 }
@@ -53,7 +53,7 @@ export class ModelReconciler {
   private lastFact: { model: string; selection?: string } | null = null
   private active = false
   private lastIdle = false
-  private answered = ''
+  private answered: { typed: number; label: string | null; key: 'Enter' | 'Escape'; at: number } | null = null
   private lastError = ''
   constructor(private d: ModelIO) {
     this.manifest = join(d.workspace, '.cc-agent.json')
@@ -82,7 +82,7 @@ export class ModelReconciler {
   }
   private begin(target: string, previous: string | null, source: Job['source']): Job {
     this.job = { id: randomUUID(), target, previous, source, since: this.now(), attempts: 0, typed: 0, restart: 0, warned: false }
-    this.lastIdle = false; this.answered = ''
+    this.lastIdle = false; this.answered = null
     this.save()
     return this.job
   }
@@ -149,7 +149,7 @@ export class ModelReconciler {
     if (cmd && !cmd.injected && cmd.at > Math.max(statSync(this.manifest).mtimeMs, this.job?.source === 'telegram' ? this.job.since : 0)) {
       const value = cmd.value || cmd.selected
       const selected = cmd.selected || (cmd.ran && value && aliasMatches(value, cmd.ran) ? cmd.ran : value)
-      if (value && selected && p.model && sameModel(selected, p.model) && value !== target &&
+      if (value && selected && p.model && (sameModel(selected, p.model) || (!cmd.selected && aliasMatches(value, p.model))) && value !== target &&
           (sameModel(value, selected) || aliasMatches(value, selected) || value === 'default')) {
         if (!cmd.ran) return
         if (sameModel(cmd.ran, p.model)) {
@@ -186,29 +186,12 @@ export class ModelReconciler {
     if (this.d.occupied()) { await this.report(j, '等待其他 TUI 指令完成'); return }
     if (j.restart) { await this.report(j, j.detail || `等候重開後的狀態列（目前 ${p.model ?? p.menu ?? '尚未顯示'}）`); return }
     if (p.picker?.command === '/model') {
-      const label = p.picker.target
-      const matches = !label || sameModel(expected, label) || aliasMatches(target, label)
-      if (!j.typed && j.source !== 'telegram') return
-      const timedOut = j.typed && this.now() - j.typed >= VERIFY_MS
-      const key = j.typed && matches && p.picker.yesSelected && !timedOut ? 'Enter' : 'Escape'
-      const signature = `${j.typed}:${key}:${label}`
-      if (this.answered !== signature) {
-        const fresh = (await this.d.pane())?.picker
-        if (!fresh || fresh.command !== '/model' || fresh.target !== label || fresh.yesSelected !== p.picker.yesSelected ||
-            this.job !== j || this.pin() !== target) return
-        if (key === 'Enter' && label && aliasMatches(target, label)) {
-          j.confirmedLabel = labelModel(label) ?? undefined
-          this.save()
-        }
-        await this.d.key(key)
-        this.answered = signature
-      }
-      await this.report(j, `等待確認選單收起（${label ?? 'Switch model?'}，已按 ${key}）`)
+      await this.confirm(j, p.picker, expected)
       return
     }
-    this.answered = ''
+    this.answered = null
     if (!p.idle) {
-      if (!p.turn || !j.waitAck) await this.report(j, p.turn ? `正在等 ${p.turn} 結束` : `等待輸入框（${p.menu ?? '尚未就緒'}）`)
+      if (!p.turn || !j.waitAck) await this.report(j, p.turn ? `正在等 ${p.turn} 結束` : `等待輸入框（${p.menuTitle || p.menu || '尚未就緒'}）`)
       return
     }
     if (!stable || (j.attempts && this.now() - j.typed < VERIFY_MS)) return
@@ -229,6 +212,30 @@ export class ModelReconciler {
       }
     }
   }
+  private async confirm(j: Job, picker: NonNullable<Pane['picker']>, expected: string): Promise<void> {
+    if (!j.typed && j.source !== 'telegram') return
+    const label = picker.target
+    const matches = !label || sameModel(expected, label) || aliasMatches(j.target, label)
+    let key: 'Enter' | 'Escape' = j.typed && picker.yesSelected && matches ? 'Enter' : 'Escape'
+    const last = this.answered
+    if (last && last.typed === j.typed && last.label === label) {
+      if (last.key === 'Escape' || (key === 'Enter' && this.now() - last.at < VERIFY_MS)) {
+        await this.report(j, `等待確認選單收起（${label ?? 'Switch model?'}，已按 ${last.key}）`)
+        return
+      }
+      key = 'Escape'  // a confirmed dialog that stayed on screen; return to the prompt before retrying
+    }
+    const fresh = (await this.d.pane())?.picker
+    if (!fresh || fresh.command !== '/model' || fresh.target !== label || fresh.yesSelected !== picker.yesSelected ||
+        this.job !== j || this.pin() !== j.target) return
+    if (key === 'Enter' && label && aliasMatches(j.target, label)) {
+      j.confirmedLabel = labelModel(label) ?? undefined
+      this.save()
+    }
+    await this.d.key(key)
+    this.answered = { typed: j.typed, label, key, at: this.now() }
+  }
+
 }
 
 function aliasMatches(value: string, label: string): boolean {

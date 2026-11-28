@@ -4427,7 +4427,7 @@ if (CONNECTOR && ownPaneReader) {
       if (!l || l.inMode || !isClaudeCmd(l.cmd)) return null
       const r = ownRecordOf?.(l)?.view
       const g = Lanes.mainGenRow()
-      const turn = g?.state === 'in_turn' ? String(g.prompt_id || '主對話回合') : undefined
+      const turn = g?.state === 'in_turn' ? String(g.prompt_id || '主對話回合') : mainTurnNow() ?? undefined
       const detail = r?.detail ?? {}
       const menu = typeof detail.waitingFor === 'string' && detail.waitingFor !== 'none' ? detail.waitingFor : undefined
       return modelPane(l.visible, r ? { idle: recordIdle(r), turn: r.state === 'busy' ? turn || '目前回合' : undefined, menu } :

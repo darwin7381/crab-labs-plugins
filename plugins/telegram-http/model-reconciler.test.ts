@@ -173,3 +173,15 @@ test('invalid or mismatched registration never sends keys or replaces a manifest
   await expect(r.request()).rejects.toThrow()
   expect(r.keys).toEqual([]); expect(r.registration().model).toBe('old')
 })
+
+test('a matching confirmation arriving after another long turn still receives Enter', async () => {
+  const r = rig(); r.opens = ''
+  await r.request(); await r.ticks(2)
+  r.busy = true; r.now += 20 * 60_000
+  await r.ticks(2)
+  expect(r.keys).toEqual(['/model ' + opus])
+  r.busy = false; r.opens = 'Opus 5.5'; r.screen = confirm(r.opens)
+  await r.ticks(4)
+  expect(r.keys).toEqual(['/model ' + opus, 'Enter'])
+  expect(r.restarts).toBe(0); expect(r.replies.filter(s => s.startsWith('✅'))).toHaveLength(1)
+})
