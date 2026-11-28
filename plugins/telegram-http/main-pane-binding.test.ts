@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MainPaneBinding } from './pane-look'
-import { Registry } from './onsen-status'
+import { Registry, Streams } from './onsen-status'
 
 const installed = !!Bun.which('tmux')
 test.skipIf(!installed)('the registered pane survives split and window focus changes, and rejects another server or a recreated session', async () => {
@@ -43,10 +43,15 @@ test('a newer interactive sibling in the same workspace cannot replace the known
   const reg = new Registry({dir:'',workspace:'/workspace',tmux:'test',transcripts:() => null,connected:() => false,alive:() => true})
   const entry = (sessionId: string, pid: number, tmux = 'test') => ({sessionId,pid,cwd:'/workspace',kind:'interactive',status:'idle',tmux})
   reg.files = () => ({ entries:[entry('main',12),entry('newer',13),entry('other',14,'another')], bad:[], unsettled:new Set() })
-  expect(reg.modelMain(null)).toBeNull()
-  expect(reg.modelMain('main')?.pid).toBe(12)
-  expect(reg.modelMain('newer')?.pid).toBe(13)
-  expect(reg.modelMain('gone')).toBeNull()
+  const peers = new Set([12,13])
+  expect(reg.modelMain(null, peers)).toBeNull()
+  expect(reg.modelMain('main', peers)?.pid).toBe(12)
+  expect(reg.modelMain('newer', peers)?.pid).toBe(13)
+  expect(reg.modelMain('gone', peers)).toBeNull()
+  expect(reg.modelMain(null, new Set())).toBeNull()
+  expect(reg.modelMain(null, new Set([12]))?.pid).toBe(12)
+  expect(reg.modelMain('main', new Set([13]))).toBeNull()
+
 })
 
 test('a partial live registry record blocks control across status reads until the candidate is identified', () => {
@@ -56,21 +61,39 @@ test('a partial live registry record blocks control across status reads until th
   const sibling = {...original, pid:102, sessionId:'sibling'}
   const hook = {sessionId:'sibling', pid:102, transcript:join(dir, 'sibling.jsonl')}
   const path = join(dir, '101.json')
+  const peers = new Set([101,102])
   try {
     writeFileSync(join(dir, '102.json'), JSON.stringify(sibling))
     const partial = Object.keys(original).map(key => JSON.stringify(Object.fromEntries(Object.entries(original).filter(([k]) => k !== key))))
     for (const data of [...partial, '{', JSON.stringify({...original, cwd:'   '}), JSON.stringify({...original, pid:103}), JSON.stringify({...original, status:'unknown'})]) {
       writeFileSync(path, data)
       reg.files()
-      expect(reg.modelMain(null)).toBeNull()
-      expect(reg.modelMain('sibling', hook)).toBeNull()
+      expect(reg.modelMain(null, peers)).toBeNull()
+      expect(reg.modelMain('sibling', peers, hook)).toBeNull()
     }
     writeFileSync(path, JSON.stringify(original))
-    expect(reg.modelMain(null)).toBeNull()
-    expect(reg.modelMain('original', { ...hook, sessionId: 'original' })).toBeNull()
-    expect(reg.modelMain('original')?.pid).toBe(101)
-    expect(reg.modelMain('sibling', hook)).toMatchObject(hook)
+    expect(reg.modelMain(null, peers)).toBeNull()
+    expect(reg.modelMain('original', peers, { ...hook, sessionId: 'original' })).toBeNull()
+    expect(reg.modelMain('original', peers)?.pid).toBe(101)
+    expect(reg.modelMain('sibling', peers, hook)).toMatchObject(hook)
     rmSync(path)
-    expect(reg.modelMain(null)?.pid).toBe(102)
+    expect(reg.modelMain(null, new Set([101]))).toBeNull()
+    expect(reg.modelMain(null, new Set([102]))?.pid).toBe(102)
   } finally { rmSync(dir, {recursive:true, force:true}) }
+})
+
+test('a closed, unknown or unready notification stream cannot vouch for a model pane', () => {
+  const open = new Map([['s1',true], ['s2',false]])
+  const streams = new Streams({open: () => open})
+  const live = (id: string) => open.get(id) === true
+  expect(streams.modelPeers(live).size).toBe(0)
+  streams.note('s1', 10)
+  expect([...streams.modelPeers(live)]).toEqual([10])
+  expect(streams.modelPeers(() => false).size).toBe(0)
+  open.set('s2',true)
+  expect(streams.modelPeers(live).size).toBe(0)
+  streams.note('s2',11)
+  expect([...streams.modelPeers(live)]).toEqual([10,11])
+  open.set('s1',false)
+  expect([...streams.modelPeers(live)]).toEqual([11])
 })

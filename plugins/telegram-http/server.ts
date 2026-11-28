@@ -4167,6 +4167,11 @@ const mentionCards: MentionCards | null = INBOX_ONLY || !onsen ? null : new Ment
 // which claude process holds each MCP stream: the socket lookup (lanes-proc: lsof on a Mac, /proc on Linux), once per stream. ONSEN_PEER_LOOKUP=0: none
 // (every open stream counts as the main's)
 const streams = new OnsenStatus.Streams({ open: () => sseOpen.entries() })
+const noteStreamPeer = (sid: string, req: IncomingMessage) => {
+  const claude = Lanes.claudePidOf(req, HTTP_PORT!)
+  streams.note(sid, claude, claude ?? (CONNECTOR ? Lanes.socketPeerPid(req, HTTP_PORT!) : null))
+}
+if (CONNECTOR && process.env.ONSEN_PEER_LOOKUP !== '0') onsenPeer = noteStreamPeer
 const registry = new OnsenStatus.Registry({
   dir: process.env.ONSEN_SESSIONS_DIR || join(homedir(), '.claude', 'sessions'), workspace: AGENT_WORKSPACE_DIR, transcripts: () => TRANSCRIPT_DIR,
   tmux: process.env.CHANNEL_BOT_TMUX_SESSION || null, sessionId: Lanes.LANES_ON ? () => Lanes.mainSessionId() : undefined,
@@ -4426,7 +4431,8 @@ function registeredModelMain(): ModelMain | null {
   const path = gen && Lanes.mainTranscriptFile(dir)
   const hook = expected && path && basename(path) === expected + '.jsonl'
     ? { sessionId: expected, pid: Number(gen!.pid), transcript: path } : undefined
-  const entry = registry.modelMain(expected, hook)
+  if (Lanes.LANES_ON && (!expected || gen && !hook)) return null
+  const entry = registry.modelMain(expected, streams.modelPeers(streamLive), hook)
   if (!entry || !/^[\w-]+$/.test(entry.sessionId)) return null
   return { sessionId: entry.sessionId, pid: entry.pid, paneId: /(%\d+)$/.exec(entry.tmux ?? '')?.[1],
     transcript: entry.transcript ?? join(dir, entry.sessionId + '.jsonl'), busy: gen?.state === 'in_turn' || entry.status === 'busy' }
@@ -4563,7 +4569,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   const watch = tap ? null : new OnsenStatus.TurnWatch({ dir: () => consumptionCheckAvailable() ? TRANSCRIPT_DIR : null, facts, joey: onsenJoeyOf, changed: kick,
     session: () => { try { return registry.mainSessionId() } catch { return null } }, turnEnded })
   mainTurnNow = () => { try { return (tap ? tap.turnFacts()?.id : watch?.turnFacts()?.id) ?? null } catch { return null } }   // WO-172
-  onsenPeer = process.env.ONSEN_PEER_LOOKUP === '0' ? null : (sid, req) => streams.note(sid, Lanes.claudePidOf(req, HTTP_PORT!))
+  onsenPeer = process.env.ONSEN_PEER_LOOKUP === '0' ? null : noteStreamPeer
   registryStatusChanged = kick
   const source: OnsenStatus.StatusSource = registry
   const turnStarts = new OnsenStatus.TurnStarts()
@@ -5494,6 +5500,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         //   4. Flush mem queue + disk pending — SDK now has the stream and
         //      our server.notification calls reach claude
         //   5. THEN await the long-lived SSE request lifecycle
+        streams.note(sessionId, null)
         sseOpen.set(sessionId, true)
         sseReadyAt.set(sessionId, Date.now() + READY_DELAY_MS)   // pushes wait for the client handler
         // WO-126: a session that reconnects after this daemon restarted keeps the tool list it fetched before (claude-code lists again on
@@ -5598,6 +5605,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         function onPeerGone(why: string): void {
           if (peerGone) return
           peerGone = true
+          streams.note(sessionId, null)
           clearInterval(keepaliveTimer)
           if (sseOpen.get(sessionId)) sseOpen.set(sessionId, false); sseReadyAt.delete(sessionId)
           log('info', `SSE peer gone for ${sessionId} (${why}) — SSE marked closed; GC evicts after ${SESSION_GRACE_MS / 1000}s grace unless the client re-opens SSE`)
@@ -5616,7 +5624,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         // lanes: which claude process owns this session (socket → pid). Told only now that the SDK holds the stream (streamLive) and the client
         // is ready: a starting main becomes offerable at this point and not before, so its first offer is never written into a stream that drops it.
         if (Lanes.LANES_ON) { try { Lanes.noteMcpSocket(sessionId, req) } catch (e) { log('warn', `lanes: noteMcpSocket ${e}`) } }
-        if (onsenPeer) { try { onsenPeer(sessionId, req) } catch {} }       // Onsen 1.45.1: the claude process of this stream (lanes on: the lookup above, kept)
+        if (onsenPeer && !peerGone && streamLive(sessionId)) { try { onsenPeer(sessionId, req) } catch {} }       // Onsen 1.45.1: the claude process of this stream (lanes on: the lookup above, kept)
         let boundServer: Server | undefined
         for (const s of activeServers) {
           if (serverSessionId.get(s) === sessionId) { boundServer = s; break }
@@ -5650,6 +5658,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
           // Disarm: a keep-alive socket can outlive this stream (server-side end)
           // and be reused; its later 'close' must not touch this session.
           peerGone = true
+          streams.note(sessionId, null)
           sseSocket?.off('close', onSocketClose)
         }
         return

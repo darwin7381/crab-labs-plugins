@@ -1148,17 +1148,31 @@ export class SharedCli {
 /** the claude processes this daemon has a stream with (offline not_connected). A stream's peer is looked up once (null = not found: counted as any pid,
  *  not found is no proof of absence); a pid stays connected 15 s after its last open stream (Claude Code's MCP reconnect closes the old one first) */
 export class Streams {
-  private peer = new Map<string, number | null>()
+  private peer = new Map<string, { claude: number | null; model: number | null }>()
   private at = new Map<number, number>()
   private anyAt = -Infinity
   constructor(readonly o: { open: () => Iterable<[string, boolean]>; graceMs?: number; now?: Now }) {}
-  note(sid: string, pid: number | null): void { this.peer.set(sid, pid) }
+  note(sid: string, pid: number | null, holder: number | null = pid): void {
+    if (pid || holder) this.peer.set(sid, {claude: pid, model: pid ?? holder})
+    else this.peer.delete(sid)
+  }
+  /** Only live notification streams with a known Claude peer authorize model controls. */
+  modelPeers(live: (sid: string) => boolean): Set<number> {
+    const peers = new Set<number>()
+    for (const [sid, up] of this.o.open()) {
+      if (!up || !live(sid)) continue
+      const pid = this.peer.get(sid)?.model
+      if (!pid) return new Set()
+      peers.add(pid)
+    }
+    return peers
+  }
   connected(pid: number): boolean {
     const now = (this.o.now ?? Date.now)(), open = new Set<string>()
     for (const [sid, up] of this.o.open()) {
       if (!up) continue
       open.add(sid)
-      const p = this.peer.get(sid)
+      const p = this.peer.get(sid)?.claude
       if (p == null) this.anyAt = now; else this.at.set(p, now)
     }
     for (const sid of [...this.peer.keys()]) if (!open.has(sid)) this.peer.delete(sid)
@@ -1327,15 +1341,17 @@ export class Registry implements StatusSource {
   }
   main(): RegEntry | null { return (this.lastMain = this.pick(this.entries())) }
   /** Model evidence needs an identified main. A newer interactive sibling is not a tie-breaker. */
-  modelMain(expected: string | null, hook?: {sessionId: string; pid: number; transcript: string}):
+  modelMain(expected: string | null, peers: ReadonlySet<number>, hook?: {sessionId: string; pid: number; transcript: string}):
       (Pick<RegEntry, 'sessionId' | 'pid' | 'tmux'> & {transcript?: string; status?: string}) | null {
+    if (!peers.size || !expected && peers.size !== 1) return null
     const files = this.files(true)
     if (files.unsettled.size) return null
-    const eligible = (e: RegEntry) => mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
+    const eligible = (e: RegEntry) => peers.has(e.pid) && mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
       (!expected || e.sessionId === expected) && (!this.o.tmux || !e.tmux || e.tmux.split(':')[0] === this.o.tmux) &&
       this.alive(e.pid) && (!e.procStart || compareStart(this.startOf(e.pid) ?? '', e.procStart) !== false)
     const matches = files.entries.filter(eligible)
-    if (hook && hook.sessionId === expected && this.alive(hook.pid)) {
+    if (hook) {
+      if (hook.sessionId !== expected || !peers.has(hook.pid) || !this.alive(hook.pid)) return null
       const live = files.entries.find(e => e.pid === hook.pid)
       if ((live && !eligible(live)) || matches.some(e => e.pid !== hook.pid)) return null
       return { ...hook, ...(live?.tmux ? { tmux: live.tmux } : {}), ...(live ? { status: live.status } : {}) }

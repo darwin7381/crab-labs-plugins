@@ -655,34 +655,29 @@ function claudeAncestor(pid: number): number | null {
   }
   return null
 }
-/** the claude process at the other end of this request's connection. 002y (X-5): looked up once per connection (a keep-alive connection carries many
- *  requests; on a Mac one lookup is an lsof and a few ps calls): the answer is kept on the socket. A connection whose process was not found is asked
- *  again on its next request (unknown is not an answer). */
-const peerOfSocket = new WeakMap<object, number>()
-function callerClaudePid(req: IncomingMessage): number | null {
-  const sock = req.socket as object | undefined
-  const known = sock ? peerOfSocket.get(sock) : undefined
+/** The process holding the client socket of this request. The MCP observer can match
+ * a directly connected TUI against its interactive registry even if ps is unavailable. */
+const socketHolders = new WeakMap<object, number>()
+export function socketPeerPid(req: IncomingMessage, port: number): number | null {
+  const socket = req.socket
+  if (!socket?.remotePort) return null
+  const known = socketHolders.get(socket)
   if (known) return known
-  const port = req.socket?.remotePort
-  if (!port) return null
-  const pid = PROC.peerPid(port, D.httpPort)
+  const pid = PROC.peerPid(socket.remotePort, port)
+  if (pid) socketHolders.set(socket, pid)
+  return pid
+}
+const peerOfSocket = new WeakMap<object, number>()
+export function claudePidOf(req: IncomingMessage, port: number): number | null {
+  const known = req.socket && peerOfSocket.get(req.socket)
+  if (known) return known
+  const pid = socketPeerPid(req, port)
   const claude = pid ? claudeAncestor(pid) : null
-  if (claude && sock) peerOfSocket.set(sock, claude)
+  if (claude && req.socket) peerOfSocket.set(req.socket, claude)
   return claude
 }
-
-/** Onsen 1.45.1, read only: the claude process at the other end of a request to this daemon (`port`: the daemon's), in either mode (lanes off too): the
- *  same socket lookup as callerClaudePid, kept per connection (a second ask of a connection the lanes looked up already is free). null = not found */
-export function claudePidOf(req: IncomingMessage, port: number): number | null {
-  const sock = req.socket as object | undefined
-  const known = sock ? peerOfSocket.get(sock) : undefined
-  if (known) return known
-  const rp = req.socket?.remotePort
-  if (!rp) return null
-  const pid = PROC.peerPid(rp, port)
-  const claude = pid ? claudeAncestor(pid) : null
-  if (claude && sock) peerOfSocket.set(sock, claude)
-  return claude
+function callerClaudePid(req: IncomingMessage): number | null {
+  return D ? claudePidOf(req, D.httpPort) : null
 }
 /** server.ts calls this when an MCP session's SSE stream opens (req = that GET). */
 export function noteMcpSocket(sid: string, req: IncomingMessage): void {

@@ -70,16 +70,15 @@ export class MainModelControl {
   private stoppedPane?: string
   constructor(private io: IO, private transcript: MainModelTranscript) {}
 
-  current() { return this.transcript.read(this.io.main()?.transcript ?? null, true) }
-
-  private same(main: ModelMain) {
-    const now = this.io.main()
-    return now?.sessionId === main.sessionId && now.pid === main.pid && now.transcript === main.transcript
+  async current(history = true) {
+    const main = this.io.main()
+    return main && await this.pane(main) ? this.transcript.read(main.transcript, history) : null
   }
+
   private async pane(main: ModelMain): Promise<Pane | null> {
     const snap = await this.io.look(main)
     const now = this.io.main()
-    if (!snap?.paneId || !now || now.pid !== main.pid || now.sessionId !== main.sessionId || now.transcript !== main.transcript) return null
+    if (!snap?.paneId || !isClaudeCmd(snap.cmd) || !now || now.pid !== main.pid || now.sessionId !== main.sessionId || now.transcript !== main.transcript) return null
     const screen = modelScreen(snap, now.busy)
     if (screen.kind !== 'limit' && this.stoppedPane === snap.paneId) this.stoppedPane = undefined
     return { ...screen, id: snap.paneId }
@@ -130,9 +129,7 @@ export class MainModelControl {
     return p.kind === 'idle' || p.kind === 'busy' ? 'gone' : 'stuck'
   }
   async poll() {
-    const main = this.io.main()
-    if (!main) return
-    if (await this.pane(main)) this.transcript.read(main.transcript)
+    await this.current(false)
   }
 
   async request(value: string, waiting: (msg: string) => Promise<void>): Promise<string> {
@@ -162,8 +159,8 @@ export class MainModelControl {
       await this.io.type(p.id, '/model ' + value)
       submitted = true
       const deadline = Date.now() + this.io.verifyMs
-      const proof = () => {
-        const hit = this.same(main) && this.transcript.read(main.transcript)
+      const proof = (pane: Pane | null) => {
+        const hit = pane?.id === p.id && this.transcript.read(main.transcript)
         return hit && hit.at > sentAt && hit.at <= deadline ? hit : null
       }
       let answered = false
@@ -172,9 +169,9 @@ export class MainModelControl {
         return s.kind === 'confirm' && !!named && matchesModel(value, named)
       }
       do {
-        const hit = proof()
-        if (hit && matchesModel(value, hit)) return '✅ 主對話已切換為 ' + hit.id
         const live = await this.pane(main)
+        const hit = proof(live)
+        if (hit && matchesModel(value, hit)) return '✅ 主對話已切換為 ' + hit.id
         description = live?.description ?? noPane
         if (live?.id === p.id && live.kind === 'confirm') {
           if (!correct(live)) break
@@ -185,7 +182,7 @@ export class MainModelControl {
         }
         await Bun.sleep(Math.min(300, Math.max(0, deadline - Date.now())))
       } while (Date.now() < deadline)
-      const last = proof()
+      const last = proof(await this.pane(main))
       if (last && matchesModel(value, last)) return '✅ 主對話已切換為 ' + last.id
       return '沒換成，畫面上是' + description + (last ? `。主對話紀錄是 ${last.id}，要求的是 ${value}。` : '')
     } catch (e) { return (submitted ? '沒換成，畫面上是' + description + '。' : '沒送：') + (e instanceof Error ? e.message : String(e)) }

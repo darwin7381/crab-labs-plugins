@@ -1344,7 +1344,7 @@ export async function forwardSharedTuiSlash(
         const isFixed = tmuxName === TMUX_SESSION
         const cbSuffix = isFixed ? '' : `@${tmuxHash6(tmuxName)}`
         const ctl = isFixed ? mainModel : undefined
-        const observed = ctl?.current()
+        const observed = await ctl?.current()
         const current = ctl ? (observed && { id: observed.id, source: '主對話最後一次換模型的紀錄' }) : detectCurrentModel(projectsDirOverride, tmuxName)
         const keyboard: InlineButton[][] = modelChoices().map(c => {
           const isCur = observed ? matchesModel(c.value, observed) : !!current && c.value !== 'default' && normalizeModelId(c.value) === normalizeModelId(current.id)
