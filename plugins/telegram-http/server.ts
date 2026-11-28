@@ -558,7 +558,18 @@ async function applyKeyboardControl(ka: KeyboardAsk, h: Onsen.ActionHandle, c: O
   const here = ka.where                                                       // answered where the command was typed
   const reply = (msg: string, opts?: ReplyOptions) => sendTextWithMaybeKeyboard(ka.chat, msg, opts?.keyboard, here)
   let ok = true
-  try { await Onsen.withSender('system:control', () => runControlCallback(ka.datas[idx]!, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply)) }
+  try {
+    const data = ka.datas[idx]!
+    let at: number | undefined
+    if (data.startsWith('model:')) {
+      // Older action_control payloads only carry a version. The menu opening is a lower bound if the press has no timestamp.
+      const row = c.resolved_at ? null : await onsen?.request('GET', `/v1/actions/${c.action_id}`, undefined, 3000).catch(() => null)
+      const resolved = row?.status === 200 ? row.json?.data : null
+      const time = Date.parse(c.resolved_at ?? (resolved?.selected_option_id === c.option_id ? resolved.resolved_at : ''))
+      at = Number.isFinite(time) ? time : h.made
+    }
+    await Onsen.withSender('system:control', () => runControlCallback(data, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply, at))
+  }
   catch (e) { ok = false; log('warn', `connector: the choice ${c.option_id} of action ${c.action_id} failed: ${e instanceof Error ? e.message : e}`) }
   acts.applied(h, { at: new Date().toISOString() })
   log('info', `connector: action ${c.action_id} (a command's choice): option ${c.option_id} pressed in Onsen, done as a tap on it`)
@@ -3334,7 +3345,7 @@ async function pairedStatusText(name: string): Promise<string> {
 
 /** the choice a command offered (resume: roam: model: effort:), pressed: what the press does (a Telegram tap, or WO-197 segment 2: the Onsen Action's
  *  option, action_control) */
-async function runControlCallback(data: string, httpPort: string, reply: (msg: string, opts?: ReplyOptions) => Promise<void>): Promise<void> {
+async function runControlCallback(data: string, httpPort: string, reply: (msg: string, opts?: ReplyOptions) => Promise<void>, decisionAt = Date.now()): Promise<void> {
   // Roamer /model + /effort picker taps carry `@<hash6>` — validate + drive
   // the CURRENT target (issue #7). Plain model:/effort: stays channel-bot.
   if (isRoamerEnabled() && (data.startsWith('model:') || data.startsWith('effort:')) && data.includes('@')) {
@@ -3348,7 +3359,7 @@ async function runControlCallback(data: string, httpPort: string, reply: (msg: s
   if (isRoamerEnabled() && !data.startsWith('model:') && !data.startsWith('effort:')) {
     await handleRoamerCallback(data, reply)
   } else if (data.startsWith('resume:') || data.startsWith('model:') || data.startsWith('effort:')) {
-    await handleCallbackData(data, httpPort, reply)
+    await handleCallbackData(data, httpPort, reply, decisionAt)
   }
 }
 

@@ -2286,6 +2286,7 @@ export async function handleCallbackData(
   data: string,
   httpPort: string,
   replyToTg: (msg: string, opts?: ReplyOptions) => Promise<void>,
+  decisionAt = Date.now(),
 ): Promise<boolean> {
   // `model:<value>` — emitted by the bare-`/model` inline keyboard. Reuse the
   // `/model <value>` slash path (send-keys + auto-confirm) so logic isn't forked.
@@ -2301,7 +2302,7 @@ export async function handleCallbackData(
       await replyToTg(`❌ invalid model value in callback: \`${value.slice(0, 60)}\``)
       return true
     }
-    return handleControlSlash(`/model ${value}`, httpPort, replyToTg)
+    return handleControlSlash(`/model ${value}`, httpPort, replyToTg, { decisionAt })
   }
   // `effort:<value>` — emitted by the bare-`/effort` inline keyboard. Strict
   // whitelist (5 known levels) — forged callback payloads never reach tmux.
