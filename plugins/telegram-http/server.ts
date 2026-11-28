@@ -37,7 +37,7 @@ import {
   isControlEnabled,
   controlCommandsForBotApi, sharedTuiCommands,
   controlStatusText,
-  startLoginExpiredWatchdog, startModelControl, controlPaneId, useControlPane, ownsSwitchPicker, recordIdle,
+  startLoginExpiredWatchdog, startModelControl, requestFixedModel, controlPaneId, useControlPane, ownsSwitchPicker, recordIdle,
   usePaneRecord,
   type WatchTarget,
   type InlineButton,
@@ -557,23 +557,29 @@ async function applyKeyboardControl(ka: KeyboardAsk, h: Onsen.ActionHandle, c: O
   ka.ended = true
   const here = ka.where                                                       // answered where the command was typed
   const reply = (msg: string, opts?: ReplyOptions) => sendTextWithMaybeKeyboard(ka.chat, msg, opts?.keyboard, here)
-  let ok = true
   try {
     const data = ka.datas[idx]!
-    let at: number | undefined
-    if (data.startsWith('model:')) {
-      // Older action_control payloads only carry a version. The menu opening is a lower bound if the press has no timestamp.
+    if (CONNECTOR && data.startsWith('model:') && !data.includes('@')) {
       const row = c.resolved_at ? null : await onsen?.request('GET', `/v1/actions/${c.action_id}`, undefined, 3000).catch(() => null)
       const resolved = row?.status === 200 ? row.json?.data : null
       const time = Date.parse(c.resolved_at ?? (resolved?.selected_option_id === c.option_id ? resolved.resolved_at : ''))
-      at = Number.isFinite(time) ? time : h.made
+      if (!Number.isFinite(time) || !await requestFixedModel(data.slice(6), time)) {
+        const note = '無法確認這次按鈕比目前決定更新，已保留目前設定。請重新選擇模型。'
+        acts.cancel(h, note)
+        await Onsen.withSender('system:control', () => reply(note))
+        return false
+      }
+    } else {
+      await Onsen.withSender('system:control', () => runControlCallback(data, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply))
     }
-    await Onsen.withSender('system:control', () => runControlCallback(data, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply, at))
+  } catch (e) {
+    acts.cancel(h, '這次選擇未能執行')
+    log('warn', `connector: the choice ${c.option_id} of action ${c.action_id} failed: ${e}`)
+    return false
   }
-  catch (e) { ok = false; log('warn', `connector: the choice ${c.option_id} of action ${c.action_id} failed: ${e instanceof Error ? e.message : e}`) }
   acts.applied(h, { at: new Date().toISOString() })
   log('info', `connector: action ${c.action_id} (a command's choice): option ${c.option_id} pressed in Onsen, done as a tap on it`)
-  return ok
+  return true
 }
 /** PUT /members/<agent>/commands (CONTRACT §7d 「指令」): the commands this connector takes, the list setMyCommands gives Telegram (the bridge adds its
  *  /start and /help itself); at start and whenever the agent is named. The menu order is the bridge's (bot-menu.ts) */
@@ -618,7 +624,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
         return true
       }
       if (Lanes.LANES_ON && cmd === '/lanes') { await reply(await Lanes.lanesCommand(t, name)); return true }
-      if (isControlEnabled() && await handleControlSlash(t, String(HTTP_PORT), reply, { decisionAt: atIso ? Date.parse(atIso) : undefined, ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
+      if (isControlEnabled() && await handleControlSlash(t, String(HTTP_PORT), reply, { decisionId: commandId, decisionAt: atIso ? Date.parse(atIso) : undefined, ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply) !== false) return true
       return false
     }), h => h !== false)

@@ -27,9 +27,18 @@ export function modelPane(text: string, state?: { idle: boolean; turn?: string; 
     turn: state?.turn || (!menu && working ? '目前回合' : null) }
 }
 
-type ModelSettings = { readonly model?: string | null; model_override?: string | null; model_decided_at?: string }
+type ModelSettings = { readonly model?: string | null; model_override?: string | null; model_decided_at?: string; model_decision_id?: string }
+const restartModel = (s: string) => s.replace(/\[1m\]$/i, '')
 const decisionTime = (m: ModelSettings) => Date.parse(m.model_decided_at ?? '') || 0
 const effectiveModel = (m: ModelSettings): string => (m.model_override ?? m.model) || 'default'
+function newerDecision(m: ModelSettings, at: number, id?: string): boolean {
+  const last = decisionTime(m)
+  if (!Number.isFinite(at) || (id && id === m.model_decision_id)) return false
+  if (id && m.model_decision_id && /^\d+$/.test(m.model_decision_id) && Math.floor(at / 1000) === Math.floor(last / 1000)) {
+    return BigInt(id) > BigInt(m.model_decision_id)
+  }
+  return at > last
+}
 
 function selectionNote(m: ModelSettings): string {
   if (m.model_override != null) {
@@ -46,7 +55,7 @@ const factSources = { telegram: 'tg-model', tmux: 'tmux-model' } as const
 type ModelFact = { model: string; at: string; source: typeof factSources[keyof typeof factSources] }
 type LegacyFact = { model: string; at: string; source: 'tmux-statusline'; selection: string }
 type Job = {
-  id: string; target: string; previous: string | null; source: keyof typeof factSources; since: number
+  id: string; decisionId?: string; target: string; previous: string | null; source: keyof typeof factSources; since: number
   attempts: number; typed: number; restart?: number; halted?: boolean; submittedPane?: string; submittedPath?: string
   answer?: { typed: number; at: number }; waitAck?: boolean; confirmedLabel?: string; globalBefore?: string | null; initialModel?: string
   fence?: TranscriptMark; proof?: { path: string; model: string; at: number }
@@ -78,7 +87,12 @@ export class ModelReconciler {
   private lastIdle = false
   private lastError = ''
   private hintFor = ''
+  private readonly started: number
+  private readonly startupMark?: TranscriptMark
+  private manualWait?: { path: string; at: number; pos: number }
   constructor(private d: ModelIO) {
+    this.started = this.now()
+    this.startupMark = markTranscript(d.transcript())
     this.manifest = join(d.workspace, '.cc-agent.json')
     this.checkpoint = join(d.stateDir, 'model-reconcile.json')
     this.factPath = join(d.wallDir, wallKey(d.tmux) + '.model.json')
@@ -87,9 +101,10 @@ export class ModelReconciler {
       if (state.tmux === d.tmux) {
         this.transcript.restoreSubmissions(state.submissions)
         this.discrepancy = state.discrepancy ?? null
+        this.manualWait = state.manualWait
         if (Array.isArray(state.notices)) this.notices = state.notices
         const j = state.job ?? state  // earlier checkpoints stored the pending job at the top level
-        if (validModel(j.target) && Number.isFinite(j.since) && Object.hasOwn(factSources, j.source)) this.job = { ...j, waitAck: j.waitAck || j.warned }
+        if (validModel(j.target) && Number.isFinite(j.since) && Object.hasOwn(factSources, j.source)) this.job = { ...j, target: restartModel(j.target), waitAck: j.waitAck || j.warned }
         if (validModel(state.alias?.model) && aliasSelection.test(state.alias.selection)) this.alias = state.alias
       }
     } catch {}
@@ -101,6 +116,13 @@ export class ModelReconciler {
         this.alias = { selection: fact.selection, model: fact.model }
       }
     } catch {}
+  }
+  private normalizeSavedOverride(): void {
+    const text = readFileSync(this.manifest, 'utf8'), m = this.registration(text)
+    if (!m.model_override || restartModel(m.model_override) === m.model_override) return
+    m.model_override = restartModel(m.model_override)
+    if (m.model_override === m.model) delete m.model_override
+    writeJsonAtomic(this.manifest, m, text)
   }
   private now(): number { return this.d.now?.() ?? Date.now() }
   private registration(text = readFileSync(this.manifest, 'utf8')): ModelSettings {
@@ -118,10 +140,11 @@ export class ModelReconciler {
   private effective(): string { return effectiveModel(this.registration()) }
 
   /** The override and its decision time (including a clear) are one manifest write. */
-  private select(value: string | null, commandAt: number, resolved?: string) {
+  private select(value: string | null, commandAt: number, resolved?: string, id?: string) {
+    if (value) value = restartModel(value)
     for (let attempt = 0; attempt < 3; attempt++) {
       const text = readFileSync(this.manifest, 'utf8'), settings = this.registration(text)
-      if (!Number.isFinite(commandAt) || commandAt <= decisionTime(settings)) return null
+      if (!newerDecision(settings, commandAt, id)) return null
       const previous = effectiveModel(settings)
       if (value === null || value === settings.model || (resolved && settings.model && selectionMatches(settings.model, resolved))) {
         if (!validModel(settings.model || 'default')) throw new Error('.cc-agent.json 的登記 model 不是有效模型代號')
@@ -130,6 +153,8 @@ export class ModelReconciler {
         settings.model_override = value
       }
       settings.model_decided_at = new Date(commandAt).toISOString()
+      if (id) settings.model_decision_id = id
+      else delete settings.model_decision_id
       if (writeJsonAtomic(this.manifest, settings, text)) return { settings, previous }
     }
     throw new Error('.cc-agent.json 正在變更，請再送一次 /model')
@@ -138,7 +163,7 @@ export class ModelReconciler {
   private finishSelection(j: Job, model: string): ModelSettings {
     for (let attempt = 0; attempt < 3; attempt++) {
       const text = readFileSync(this.manifest, 'utf8'), m = this.registration(text)
-      if (decisionTime(m) !== j.since || m.model_override !== j.target || !aliasSelection.test(j.target) ||
+      if (decisionTime(m) !== j.since || m.model_decision_id !== j.decisionId || m.model_override !== restartModel(j.target) || !aliasSelection.test(restartModel(j.target)) ||
           !m.model || !selectionMatches(m.model, model)) return m
       delete m.model_override
       if (writeJsonAtomic(this.manifest, m, text)) return m
@@ -152,7 +177,7 @@ export class ModelReconciler {
   }
   private save(): void {
     const submissions = this.transcript.submissions
-    if (this.job || this.alias || this.discrepancy || submissions.length || this.notices.length) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, job: this.job, alias: this.alias, discrepancy: this.discrepancy, notices: this.notices, submissions })
+    if (this.job || this.alias || this.discrepancy || this.manualWait || submissions.length || this.notices.length) writeJsonAtomic(this.checkpoint, { tmux: this.d.tmux, job: this.job, alias: this.alias, discrepancy: this.discrepancy, manualWait: this.manualWait, notices: this.notices, submissions })
     else rmSync(this.checkpoint, { force: true })
   }
   private begin(target: string, previous: string | null, source: Job['source'], since: number): Job {
@@ -163,18 +188,20 @@ export class ModelReconciler {
     return this.job
   }
   /** A null selection returns to the tier the owner has set at the time of the request. */
-  async request(value: string | null, at = this.now()): Promise<void> {
+  async request(value: string | null, at = this.now(), messageId?: string): Promise<boolean> {
     if (value !== null && !validModel(value)) throw new Error('請給一個模型代號')
-    const choice = this.select(value, at)
-    if (!choice) return
+    const choice = this.select(value, at, undefined, messageId && /^\d+$/.test(messageId) ? messageId : undefined)
+    if (!choice) return false
     const { settings, previous } = choice
-    const target = effectiveModel(settings)
+    const target = value ?? effectiveModel(settings)
     const j = this.begin(target, previous, 'telegram', at)
     const path = this.d.transcript()
+    j.decisionId = settings.model_decision_id
     j.fence = markTranscript(path)
     j.initialModel = this.transcript.read(path)?.current?.model
     this.save()
     await this.tick()
+    return true
   }
   private enqueue(text: string, key: string): void {
     this.notices.push({ text, key })
@@ -232,10 +259,14 @@ export class ModelReconciler {
         if (reason !== this.lastError) { this.d.log(reason); this.lastError = reason }
         if (this.job) this.wait(this.job, reason)
       }
+      if (this.job && this.job.attempts >= 2 && this.now() - this.job.typed >= VERIFY_MS) {
+        this.stop(this.job, '兩次送出後仍缺少主對話證據，已停止送鍵。需要重開時請送 /restart。')
+      }
       await this.deliver()
     } finally { this.active = false }
   }
   private async step(): Promise<void> {
+    this.normalizeSavedOverride()
     const p = await this.d.pane()
     const stable = !!p?.idle && this.lastIdle
     this.lastIdle = !!p?.idle
@@ -244,7 +275,7 @@ export class ModelReconciler {
       await this.d.limit(p.text)
     }
     let settings = this.registration(), target = effectiveModel(settings)
-    if (this.job && (this.job.target !== target || decisionTime(settings) > this.job.since)) {
+    if (this.job && (restartModel(this.job.target) !== restartModel(target) || decisionTime(settings) > this.job.since || (decisionTime(settings) === this.job.since && settings.model_decision_id !== this.job.decisionId))) {
       this.job = null; this.save()
     }
     const path = this.d.transcript(), records = this.transcript.read(path)
@@ -255,9 +286,15 @@ export class ModelReconciler {
       rmSync(this.factPath, { force: true }); this.lastFact = null
     }
     if (this.job?.proof && current && !selectionMatches(this.job.proof.model, current.model)) { delete this.job.proof; this.save() }
-    if (cmd && !cmd.injected && cmd.at > Math.max(decisionTime(settings), this.job?.since ?? 0)) {
-      if (this.job && !cmd.proof && !cmd.ran) {
-        this.wait(this.job, '終端機 /model 的結果')
+    const waitingManual = !!cmd && this.manualWait?.path === path && this.manualWait?.pos === cmd.pos && this.manualWait.at === cmd.at
+    const startedHere = cmd && cmd.at >= this.started && this.transcript.after(this.startupMark, cmd.pos)
+    if (path && cmd && !cmd.injected && (startedHere || waitingManual) && cmd.at > Math.max(decisionTime(settings), this.job?.since ?? 0)) {
+      if (!cmd.proof && !cmd.ran) {
+        if (this.job) this.wait(this.job, '終端機 /model 的結果')
+        else if (!waitingManual) {
+          this.manualWait = { path, at: cmd.at, pos: cmd.pos }
+          this.enqueue(`🕐 ${this.d.agent} 正在等終端機 /model 的結果，確認後會回報。`, `manual:${path}:${cmd.pos}:${cmd.at}`)
+        }
         return
       }
       if (cmd.proof && current && selectionMatches(cmd.proof.model, current.model)) {
@@ -270,6 +307,8 @@ export class ModelReconciler {
         }
       }
     }
+    if (this.manualWait && records && (!waitingManual || cmd?.proof)) { this.manualWait = undefined; this.save() }
+    if (this.job) target = this.job.target
     if (!validModel(target)) return
     if (this.transcript.catchingUp) {
       if (this.job) this.wait(this.job, '主對話紀錄讀完')
@@ -278,13 +317,14 @@ export class ModelReconciler {
     const j = this.job, isAlias = aliasSelection.test(target)
     const submittedPath = j?.submittedPath ?? j?.fence?.path
     const sameSession = !submittedPath || submittedPath === path || !!j?.restart
-    const learned = cmd?.value === target ? cmd.proof?.model : null
+    const sameSelection = !!cmd && restartModel(cmd.value) === restartModel(target)
+    const learned = sameSelection ? cmd.proof?.model : null
     const expected = isAlias ? learned ?? j?.confirmedLabel ?? (this.alias?.selection === target ? this.alias.model : target) : target
     const matches = current && selectionMatches(expected, current.model)
     if (matches && path) {
       if (this.discrepancy) { this.discrepancy = null; this.save() }
       const since = j?.restart || j?.typed || j?.since || 0
-      const applied = cmd?.proof && (cmd.value === target || j?.source === 'tmux') &&
+      const applied = cmd?.proof && (sameSelection || j?.source === 'tmux') &&
         selectionMatches(cmd.proof.model, current.model) ? cmd.proof : null
       const manual = j?.source === 'tmux'
       const freshCommand = applied && sameSession && (manual || (cmd!.at >= since && this.transcript.after(j?.fence, cmd!.pos)))
@@ -317,7 +357,7 @@ export class ModelReconciler {
     }
     if (j.halted) return
     if (j.restart || j.source === 'tmux') { this.wait(j, '主對話紀錄確認'); return }
-    if (!p || !path) { this.wait(j, !p ? '主對話 pane 上線' : '主對話 transcript 上線'); return }
+    if (!p || !path) { this.wait(j, !p ? '主對話 pane 上線（找不到主對話那一格）' : '主對話 transcript 上線'); return }
     if (j.typed && (!sameSession || (j.submittedPane && j.submittedPane !== p.paneId))) {
       this.wait(j, '原先送出 /model 的主對話 pane 回線')
       return
@@ -334,13 +374,10 @@ export class ModelReconciler {
       setTimeout(() => { void this.tick() }, 150).unref()
     }
     if (!stable || (j.attempts && this.now() - j.typed < VERIFY_MS)) return
-    if (j.attempts >= 2) {
-      this.stop(j, '兩次送出後仍缺少主對話證據，已停止送鍵並保留現場。')
-      return
-    }
+    if (j.attempts >= 2) return
     if (!j.attempts && this.d.globalModel) j.globalBefore = this.d.globalModel()
     const submit = () => {
-      if (this.job !== j || this.effective() !== target || this.d.transcript() !== path) return false
+      if (this.job !== j || restartModel(this.effective()) !== restartModel(target) || this.d.transcript() !== path) return false
       const latest = this.transcript.read(path)?.command
       if (this.transcript.catchingUp || (latest && !latest.injected && latest.at > j.since && latest.pos !== cmd?.pos)) return false
       j.typed = this.now()
@@ -369,7 +406,7 @@ export class ModelReconciler {
     const pane = await this.d.pane(), fresh = pane?.picker
     if (!pane || pane.typing || pane.turn || !fresh || fresh.command !== '/model' || fresh.target !== label ||
         fresh.yesSelected !== picker.yesSelected || pane.paneId !== previous.paneId ||
-        this.d.transcript() !== path || this.job !== j || this.effective() !== j.target) return
+        this.d.transcript() !== path || this.job !== j || restartModel(this.effective()) !== restartModel(j.target)) return
     const key = fresh.yesSelected && pickerNamesModel(j.target, label) ? 'Enter' : 'Escape'
     j.answer = { typed: j.typed, at: this.now() }
     this.save()

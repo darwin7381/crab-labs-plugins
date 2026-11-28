@@ -141,7 +141,7 @@ test('return button resolves the tier at tap time; a standalone 回到登記 use
   expect(read()).toEqual({tmux_session:pane, model:newTier, keep:27, model_decided_at:expect.any(String)})
   writeFileSync(manifest, JSON.stringify(before))
   expect((await hand(k, cmd(2072, '回到登記', {kind:'text'}), 72)).json.handled_here).toBe(true)
-  expect(read()).toEqual({tmux_session:pane, model:before.model, keep:27, model_decided_at:expect.any(String)})
+  expect(read()).toEqual({tmux_session:pane, model:before.model, keep:27, model_decided_at:expect.any(String), model_decision_id:"8072"})
 }, 20000)
 
 test('a delayed model button press cannot restore an override after a newer return command', async () => {
@@ -156,9 +156,27 @@ test('a delayed model button press cannot restore an override after a newer retu
   const reset = JSON.parse(readFileSync(manifest, 'utf8'))
   expect(reset).not.toHaveProperty('model_override')
   expect(await control(k, oldPress)).toBe(202)
-  expect(await until(() => acall(menu.id, 'applied').length > 0, 5000)).toBe(true)
+  expect(await until(() => acall(menu.id, 'cancel').length > 0, 5000)).toBe(true)
+  expect(acall(menu.id, 'applied')).toHaveLength(0)
   expect(JSON.parse(readFileSync(manifest, 'utf8'))).toEqual(reset)
 }, 20000)
+
+test('an undated model Action requests one new selection and never reports applied', async () => {
+  const prior = new Set(onsen.actions.keys())
+  await hand(k, cmd(2083, '/model'), 83)
+  const menu = made('k', a => !prior.has(a.id) && a.menu_kind === 'model_picker')[0]!
+  await hand(k, cmd(2084, '/model opus'), 84)
+  const manifest = join(k.ws, '.cc-agent.json'), previous = readFileSync(manifest,'utf8')
+  const press = onsen.press(menu.id, '1')
+  delete press.resolved_at
+  delete menu.resolved_at
+  const replies = said().length
+  expect(await control(k, press)).toBe(202)
+  await until(() => said().length > replies, 4000)
+  expect(said().slice(replies).map(m => m.body)).toEqual([expect.stringContaining('請重新選擇')])
+  expect(acall(menu.id, 'applied')).toHaveLength(0)
+  expect(readFileSync(manifest,'utf8')).toBe(previous)
+})
 
 test('3b. bare /model with no Action (Onsen refused it): the answer is one Onsen message in the command\'s turn, with the line that the choice could not be offered and the handler\'s own `/model <id>`', async () => {
   onsen.st.actionRefuse = { k: 400 }

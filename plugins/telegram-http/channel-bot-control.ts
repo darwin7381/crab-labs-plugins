@@ -521,6 +521,11 @@ const switchInFlight = new Map<string, string>()  // tmuxName → "/model X"
 
 let ownModel: ModelReconciler | null = null
 
+export function requestFixedModel(value: string, at?: number, id?: string): Promise<boolean> {
+  if (!ownModel) throw new Error('主對話的模型執行者尚未就緒')
+  return ownModel.request(value === RETURN_TO_TIER ? null : value, at, id)
+}
+
 /** Only the fixed agent connector has a manifest and a supervisor. Roamer targets are personal TUIs. */
 export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReconciler>[0],
   'type' | 'key' | 'occupied' | 'globalModel' | 'restoreGlobal'>): ModelReconciler {
@@ -1209,6 +1214,7 @@ async function forwardInputPassthrough(
  */
 export type ClearHooks = {
   decisionAt?: number
+  decisionId?: string
   command?: { from: string; message_id: string }
   afterClear?: (okText: string) => Promise<boolean>
 }
@@ -1366,8 +1372,7 @@ export async function forwardSharedTuiSlash(
     }
     if (cmd === '/model' && tmuxName === TMUX_SESSION && tmuxName) {
       try {
-        if (!ownModel) throw new Error('主對話的模型執行者尚未就緒')
-        await ownModel.request(args === RETURN_TO_TIER ? null : args, hooks?.decisionAt)
+        await requestFixedModel(args, hooks?.decisionAt, hooks?.decisionId)
       } catch (e) { await replyToTg(`❌ /model：${e instanceof Error ? e.message : e}`) }
       return true
     }
