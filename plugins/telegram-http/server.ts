@@ -4496,6 +4496,7 @@ if (CONNECTOR && ownPaneReader) {
   startModelControl({
     agent: ONSEN_AGENT, tmux: ownPaneTmux, workspace: AGENT_WORKSPACE_DIR, stateDir: STATE_DIR, wallDir: wallDir(),
     pane: async () => {
+      const attended = await recentTerminalInput(ownPaneTmux).catch(() => true)
       const l = await mainModelLook()
       if (!l) return null
       const r = ownRecordOf?.(l)?.view
@@ -4503,7 +4504,6 @@ if (CONNECTOR && ownPaneReader) {
       const turn = g?.state === 'in_turn' ? String(g.prompt_id || '主對話回合') : mainTurnNow() ?? undefined
       const detail = r?.detail ?? {}
       const menu = typeof detail.waitingFor === 'string' && detail.waitingFor !== 'none' ? detail.waitingFor : undefined
-      const attended = await recentTerminalInput(ownPaneTmux)
       return modelPane(l.visible, { idle: r ? recordIdle(r) : !turn, turn: turn || (r?.state === 'busy' ? '目前回合' : undefined),
         menu, typed: detail.input_typed === true, attended }, l.paneId, l.visibleAnsi)
     },

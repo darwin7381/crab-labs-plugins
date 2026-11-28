@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, utimesSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { ModelReconciler, modelPane } from './model-reconciler'
@@ -405,6 +405,10 @@ test('another session cannot complete an outstanding submission on the previous 
   await r.ticks(4)
   expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('正在等主對話 pane')
   expect(existsSync(r.fact)).toBe(false)
+  r.io.pane = async () => modelPane(prompt('Opus 5.5'), {idle:true}, '%92')
+  r.reopen(); await r.ticks(180)
+  expect(r.keys).toEqual(['/model '+opus])
+  expect(r.replies).toHaveLength(1); expect(existsSync(r.fact)).toBe(false)
 })
 
 test('a footer-based fact dated after all real evidence cannot release a newer wall, even for the same model', async () => {
@@ -604,6 +608,7 @@ test('only our submitted command owns its model question, row, cursor and exact 
     {screen: confirm(opus+'-20261102'), key: 'Escape'},
     {screen: confirm('Opus 5.5'), key: 'Escape'},
     {screen: confirm(opus+'-20261101').replace('❯ 1.', '  1.').replace('  2.', '❯ 2.'), key: 'Escape'},
+    {screen: '  Switch model?\n  Change destination?\n  ❯ 1. Yes, switch to '+opus+'-20261101\n    2. No, go back\n  Enter to confirm · Esc to cancel', key:null},
     ...[opus+'-20261101','Fable 5.2'].map(name => ({screen: '  Switch destination?\n  ❯ 1. Yes, switch to '+name+'\n    2. No, go back\n  Enter to confirm · Esc to cancel', key:null})),
   ]
   for (const {screen, key} of cases) {
@@ -615,4 +620,37 @@ test('only our submitted command owns its model question, row, cursor and exact 
     expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain(key ? '已按 Esc' : '正在等')
     expect(existsSync(r.fact)).toBe(false)
   }
+})
+
+test('cold-start manual evidence survives an unrelated manifest touch; a prefilled match stays quiet', async () => {
+  const manual = rig()
+  localSelection(manual)
+  utimesSync(manual.manifest, new Date(manual.now+60000), new Date(manual.now+60000))
+  manual.reopen(); await manual.ticks(6)
+  expect(manual.registration().model_override).toBe(opus)
+  expect(manual.keys).toEqual([]); expect(manual.replies).toHaveLength(1)
+  expect(manual.readFact().source).toBe('tmux-model')
+
+  const match = rig()
+  writeFileSync(match.manifest, JSON.stringify({...match.registration(), model_override:opus}))
+  match.useModel(opus); match.reopen(); await match.ticks(6)
+  expect(match.keys).toEqual([]); expect(match.replies).toEqual([]); expect(existsSync(match.fact)).toBe(false)
+})
+
+test('an alias resolving to a different version of the registered family remains an override', async () => {
+  const r = rig()
+  writeFileSync(r.manifest, JSON.stringify({...r.registration(), model:'claude-opus-4-6'}))
+  await r.request('opus'); await r.ticks(6)
+  expect(r.registration().model_override).toBe('opus')
+  expect(r.readFact().model).toBe(opus)
+})
+
+test('the first wait is acknowledged even when a draft only appears at the final submission check', async () => {
+  const r = rig(), ready = r.io.type
+  r.io.type = async () => '輸入框的草稿清空'
+  await r.request(); await r.ticks()
+  expect(r.keys).toEqual([]); expect(r.replies).toHaveLength(1)
+  expect(r.replies[0]).toContain('正在等輸入框的草稿清空')
+  r.io.type = ready; await r.ticks(5)
+  expect(r.replies).toHaveLength(2); expect(r.replies[1]).toContain('✅')
 })

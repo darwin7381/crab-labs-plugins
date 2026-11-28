@@ -526,11 +526,13 @@ export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReco
   'type' | 'key' | 'occupied' | 'globalModel' | 'restoreGlobal'>): ModelReconciler {
   const control = new ModelReconciler({
     ...d,
-    type: async (target, current, pane) => {
+    type: async (target, submit, pane) => {
       const id = pane.paneId
-      if (!id || !/^%\d+$/.test(id) || !current()) return false
+      if (!id || !/^%\d+$/.test(id)) return false
       const fresh = await d.pane()
-      if (!fresh?.idle || fresh.paneId !== id || !current()) return false
+      if (!fresh || fresh.paneId !== id) return '主對話 pane 上線'
+      if (!fresh.idle) return fresh.typing || fresh.turn || fresh.menuTitle || '主對話輸入框就緒'
+      if (!submit()) return false
       await tmuxSendKeys(`/model ${target}`, id)
       return true
     },

@@ -91,8 +91,11 @@ export async function resolvePaneId(target: string): Promise<string> {
 
 /** tmux updates client_activity on attached client input, including keys in another split of this session. */
 export async function recentTerminalInput(session: string): Promise<boolean> {
-  const { stdout } = await execTmux('tmux', ['list-clients', '-t', `=${session}`, '-F', '#{client_activity}'], { timeout: 3000 })
-  return stdout.trim().split(/\s+/).some(t => Number(t) > 0 && Date.now() - Number(t) * 1000 < 120_000)
+  const { stdout } = await execTmux('tmux', ['-u', 'list-clients', '-t', `=${session}`, '-F', '#{client_activity}',
+    ';', 'display-message', '-p', '-t', `=${session}:`, '#{?session_last_attached,#{session_activity},0}'], { timeout: 3000 })
+  // tmux truncates these timestamps to seconds. Wait through the last possible second of input.
+  const now = Date.now()
+  return stdout.trim().split(/\s+/).some(t => Number(t) > 0 && now < (Number(t) + 121) * 1000)
 }
 
 /** Bind the registered Claude PID to the pane process (possibly its parent shell).
