@@ -1845,7 +1845,7 @@ for (const [callState, outcome, namedCall] of [
   expect(arrived.obligations.some((o: any) => o.kind === 'receipt')).toBe(false)
 }, 12000)
 
-test.each(['running', 'queued', 'graceful exit', 'running mail'])('main lane_close hands the %s Item back to an idle main with the note before its text', async phase => {
+test.each(['running', 'queued', 'graceful exit', 'running mail', 'restart after main bind'])('main lane_close hands the %s Item back to an idle main with the note before its text', async phase => {
   const { d, client, hook, offers } = await connectedMain(root => ({ ...scriptedLane(root), LANES_MAX: '1',
     LANES_WAKE_DECIDE: 'adam', LANES_CLOSE_GRACE_MS: phase === 'graceful exit' ? '5000' : '150' }))
   const busy = phase === 'queued' ? d.f.add('occupy-slot', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] occupy slot', line: 'call' } }) : null
@@ -1874,6 +1874,24 @@ test.each(['running', 'queued', 'graceful exit', 'running mail'])('main lane_clo
   expect(row.claim!.id).not.toBe(hand[0]!.body.claim_id)
   await hook('UserPromptSubmit', { dids: offer.meta.did.split(',') })
   await waitFor(() => row.claim?.session_id === 'main')
+  if (phase === 'restart after main bind') {
+    await client.close()
+    await d.restart()
+    const again = new Client({ name: 'main-after-cut', version: '1' }, { capabilities: {} })
+    const received: any[] = []
+    again.fallbackNotificationHandler = async n => { if (n.method === 'notifications/claude/channel') received.push(n.params) }
+    await again.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers: { Authorization: 'Bearer test-loopback' } } }))
+    clean.push(() => again.close())
+    await hook('SessionStart', { source: 'startup' })
+    await waitFor(() => received.some(n => n.content.endsWith(text)), 8000)
+    await hook('UserPromptSubmit', { dids: received.find(n => n.content.endsWith(text)).meta.did.split(',') })
+    await waitFor(() => row.claim?.session_id === 'main')
+    expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.outcome, h.body.session_id])).toEqual([
+      ['in_session', lane], ['reassigned', lane], ['in_session', 'main'], ['cut', 'main'], ['in_session', 'main'],
+    ])
+    expect(routes()).toHaveLength(1)
+    return
+  }
   await hook('Stop', { phase: 'final' })
   await waitFor(() => row.state === 'completed', 8000)
   expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome))

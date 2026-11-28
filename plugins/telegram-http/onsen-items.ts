@@ -37,10 +37,12 @@ export function hasCallFrom(refs: ItemRef[] | undefined, senders: Set<string>): 
 export function itemRef(it: InboxItem): ItemRef {
   const handoff = it.reason === 'reassigned' ? it
     : it.session_id === 'main' ? it.events?.findLast(e => e.kind === 'reassigned') : undefined
+  // A cut preserves the last main destination even after the take cleared the handoff note.
+  const main = !!handoff || (it.session_id === 'main' && it.reason === 'cut')
   return { onsen_item_id: it.id, onsen_version: it.version, kind: it.kind, from: it.from,
     ...(it.waiter ? { waiter: it.waiter } : {}),
     ...(it.kind === 'keepwarm' && it.not_before ? { not_before: it.not_before } : {}),
-    ...(handoff ? { main: true, note: handoff.note ?? undefined } : it.session_id && it.session_id !== 'main' ? { main: false } : {}), ...(it.deadline ? { deadline: it.deadline } : {}),
+    ...(main ? { main: true, note: handoff?.note ?? undefined } : it.session_id && it.session_id !== 'main' ? { main: false } : {}), ...(it.deadline ? { deadline: it.deadline } : {}),
     ...(it.session_id && it.session_id !== 'main' && it.reason?.startsWith('usage_limit') ? { refused_lane: it.session_id } : {}),
     ...(it.reason ? { reason: it.reason } : {}), ...(it.half_done ? { half_done: true } : {}),
     ...(it.payload.conversation_id != null ? { conversation: String(it.payload.conversation_id) } : {}) }
@@ -103,7 +105,7 @@ export class ItemPeek {
   private async routeWaiting(row: InboxItem, heldVersion?: number): Promise<void> {
     // Ruling 54: the list itself identifies the new recipient and carries the note. A lane
     // can still be exiting with an older version in its journal when this change arrives.
-    const retryOnMain = row.session_id === 'main' && row.reason === 'not_taken'
+    const retryOnMain = row.session_id === 'main' && (row.reason === 'not_taken' || row.reason === 'cut')
     if (row.reason === 'reassigned' || (heldVersion === undefined && !retryOnMain)) return this.route(row)
     const detail = await this.mode.req('GET', '/v1/items/' + encodeURIComponent(row.id))
     if (detail?.status === 404) return
