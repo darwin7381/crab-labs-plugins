@@ -689,7 +689,13 @@ test('a lone manual selection waits once through 360 seconds and a daemon restar
   await r.ticks(); r.reopen(); await r.ticks(360)
   expect(r.replies).toHaveLength(1); expect(r.replies[0]).toContain('正在等終端機')
   r.useModel(opus); await r.ticks(2)
-  expect(r.replies).toHaveLength(2); expect(r.readFact().source).toBe('tmux-model')
+  expect(r.replies).toHaveLength(2); expect(r.replies[1]).toContain('主對話目前是 '+opus)
+  expect(r.registration()).not.toHaveProperty('model_override')
+  expect(existsSync(r.fact)).toBe(false)
+  localSelection(r)
+  await r.ticks()
+  expect(r.registration().model_override).toBe(opus)
+  expect(r.replies.at(-1)).toContain('tmux 手動切換')
 })
 
 test('the second submission deadline persists a failure during pane loss and replays its notice just once', async () => {

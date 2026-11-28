@@ -304,12 +304,12 @@ export class ModelReconciler {
     if (this.job?.proof && current && !selectionMatches(this.job.proof.model, current.model)) { delete this.job.proof; this.save() }
     const waitingManual = !!cmd && this.manualWait?.path === path && this.manualWait?.pos === cmd.pos && this.manualWait.at === cmd.at
     const startedHere = cmd && (cmd.at > this.started || (cmd.at === this.started && !!this.startupMark)) && this.transcript.after(this.startupMark, cmd.pos)
-    if (path && cmd && !cmd.injected && (startedHere || waitingManual) && cmd.at > Math.max(decisionTime(settings), this.job?.since ?? 0)) {
+    if (path && cmd && !cmd.injected && startedHere && cmd.at > Math.max(decisionTime(settings), this.job?.since ?? 0)) {
       if (!cmd.proof && !cmd.ran) {
         if (this.job) this.wait(this.job, '終端機 /model 的結果')
         else if (!waitingManual) {
           this.manualWait = { path, at: cmd.at, pos: cmd.pos }
-          this.enqueue(`🕐 ${this.d.agent} 正在等終端機 /model 的結果，確認後會回報。`, `manual:${path}:${cmd.pos}:${cmd.at}`)
+          this.enqueue(`🕐 ${this.d.agent} 正在等終端機 /model 的結果，確認後會回報。`, `${randomUUID()}:manual-waiting`)
         }
         return
       }
