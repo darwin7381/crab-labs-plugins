@@ -610,7 +610,7 @@ done
 
 ### 11.2 claude TUI 看似在 listen 但 `lsof -i :PORT` 顯示 0 ESTABLISHED（**最常見 regression 症狀**）
 
-daemon 開始監聽後，會給已登記的主線 60 秒建立 HTTP 通知串流。這個門檻取兩個約 30 秒的 wrapper 巡檢間隔，讓 TUI 有時間自行重連。本機用 Claude Code 2.1.332 將通知 GET 中斷 65 秒，重連回 503；恢復 HTTP 後再觀察 4 秒，沒有新的通知 GET。超時後會再核對主線 PID、session 與 tmux pane，透過既有 `/restart` 的 wrapper 路徑重開該 TUI，每次 daemon 啟動最多一次。可用正數毫秒的 `MCP_STARTUP_RECONNECT_MS` 調整等待時間。
+換版時請依序重開 daemon 和主線 TUI，讓 TUI 重新建立 HTTP 通知串流。查 `/healthz` 的 `active_sessions` 可看到目前開著的通知 GET 數。daemon 開始監聽 60 秒後，若仍無串流，或已登記主線的串流歸屬尚未確認，會記一行 `[warn]`。可用正數毫秒的 `MCP_STARTUP_RECONNECT_MS` 調整這次檢查的時間。
 
 **現象**：
 - claude pane 顯示 "Listening for channel messages from: ..."

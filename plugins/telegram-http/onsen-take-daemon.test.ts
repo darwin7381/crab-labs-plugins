@@ -150,8 +150,8 @@ async function activePerson(id: string, bind = true) {
   return { ...connected, row, stop }
 }
 
-test('a daemon restart gives the existing main time to reconnect, then requests its wrapper once', async () => {
-  const { d, client } = await connectedMain(root => {
+test.each(['none', 'other PID', 'unknown PID'])('a busy main survives a late first notification GET (peer: %s)', async peerIdentity => {
+  const { d, client, registryFile, entry, hook } = await connectedMain(root => {
     const file = join(root, 'home/.claude/sessions', process.pid + '.json')
     writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), procStart: String(process.pid) }))
     return {
@@ -162,7 +162,10 @@ test('a daemon restart gives the existing main time to reconnect, then requests 
   const capture = join(d.root, 'wrapper-requests')
   await Bun.sleep(1500)
   expect(existsSync(capture)).toBe(false)
+  await hook('UserPromptSubmit', { prompt_id: 'still-working' })
+  writeFileSync(registryFile, JSON.stringify({ ...entry, status: 'busy', statusUpdatedAt: Date.now(), procStart: String(process.pid) }))
   await client.close()
+  const offset = d.log().length
   await d.restart()
   // A tools-only handshake is the review's silent failure: no notification GET ever opens.
   const post = (body: object, sid?: string) => fetch(d.base + '/mcp', { method: 'POST', headers: {
@@ -176,9 +179,28 @@ test('a daemon restart gives the existing main time to reconnect, then requests 
   await init.text()
   expect((await post({ method: 'notifications/initialized' }, sid)).status).toBe(202)
   expect(await (await post({ id: 3, method: 'tools/list' }, sid)).text()).toContain('"tools"')
-  await waitFor(() => existsSync(capture))
+  const active = async () => (await (await fetch(d.base + '/healthz')).json()).active_sessions
+  expect(await active()).toBe(0)
+  const other = peerIdentity !== 'none'
+  if (other) {
+    const peer = new Client({ name: 'unrelated', version: '1' }, { capabilities: {} })
+    await peer.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: {
+      headers: { Authorization: 'Bearer test-loopback', 'x-test-claude-pid': peerIdentity === 'other PID' ? String(process.pid + 1) : '0' },
+    } }))
+    clean.push(() => peer.close())
+    await waitFor(async () => await active() === 1)
+  }
+  const warnings = () => d.log().slice(offset).split('\n').filter(l => l.includes('[warn]') && l.includes('main MCP notification stream unconfirmed'))
+  await waitFor(() => warnings().length === 1)
+  expect(warnings()[0]).toContain('active_sessions=' + Number(other))
+  const abort = new AbortController()
+  const get = await fetch(d.base + '/mcp', { headers: { Authorization: 'Bearer test-loopback', Accept: 'text/event-stream', 'mcp-session-id': sid }, signal: abort.signal })
+  clean.push(() => abort.abort())
+  expect(get.status).toBe(200)
+  await waitFor(async () => await active() === Number(other) + 1)
   await Bun.sleep(1400)
-  expect(readFileSync(capture, 'utf8').trim().split('\n').map(l => JSON.parse(l))).toEqual([{ exact: true, pid: process.pid }])
+  expect(warnings()).toHaveLength(1)
+  expect(existsSync(capture)).toBe(false)
 }, 12000)
 
 test('real daemon completes an idle main person item with its reply after the final Stop', async () => {

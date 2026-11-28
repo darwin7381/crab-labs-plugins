@@ -54,7 +54,8 @@ if (process.env.C6_FAST_PROBE === '1') {
 }
 if (process.env.RESTART_CAPTURE) {
   const control = await import('../channel-bot-control.ts')
-  spyOn(control, 'ownClaudePids').mockResolvedValue([String(process.ppid)])
+  const lanes = await import('../lanes.ts')
+  spyOn(lanes, 'claudePidOf').mockImplementation(req => Number(req.headers['x-test-claude-pid'] ?? process.ppid) || null)
   spyOn(control, 'restartClaudeTUI').mockImplementation(async (exact, pid) => {
     appendFileSync(process.env.RESTART_CAPTURE!, JSON.stringify({ exact, pid }) + '\n')
     return 'wrapper requested'

@@ -34,7 +34,7 @@ import { createServer as createHttpServer, type IncomingMessage, type ServerResp
 import {
   handleControlSlash,
   handleCallbackData,
-  isControlEnabled, restartClaudeTUI, ownClaudePids,
+  isControlEnabled, restartClaudeTUI,
   controlCommandsForBotApi, sharedTuiCommands,
   controlStatusText,
   startLoginExpiredWatchdog,
@@ -5331,6 +5331,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
     // /healthz — daemon health probe for supervisor. Returns 200 + JSON. Cheap,
     // unauthenticated; relies on 127.0.0.1 bind for security (LAN-firewalled).
     if (u.pathname === '/healthz') {
+      const live = liveNotificationSessions().length
       const body = {
         ok: true,
         plugin: 'telegram-http',
@@ -5346,8 +5347,8 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
           ...(CONNECTOR ? { owner: connectorOwner(), commands_reported: commandsPut ? JSON.parse(commandsPut).length : null } : {}) } } : {}),
         uptime_s: Math.floor(process.uptime()),
         mem_rss_mb: Math.round(process.memoryUsage().rss / 1024 / 1024),
-        active_sessions: activeServers.size,
-        sessions_with_open_sse: [...sseOpen.values()].filter(Boolean).length,  // issue #3: live vs zombie
+        active_sessions: live,
+        sessions_with_open_sse: live,
         ...(Lanes.LANES_ON && !INBOX_ONLY ? { mailbox_decide_listed: decideListed } : {}),   // WO-126: the main listed mailbox_decide (when, which session)
         // Onsen (WO-139): recording on, bytes waiting in the spool, last sync; step 3 (WO-143): deliveries_recorded, status_recorded, the status now
         ...(onsen ? { onsen: { ...onsen.health(), ...(onsenStatusNow ? { status: onsenStatusNow() } : {}),
@@ -5806,38 +5807,20 @@ httpServer.on('error', err => {
   log('error', `http server error: ${err}`)
 })
 
-/** Once per daemon boot, give an already running main the whole HTTP reconnect window.
- * Claude Code 2.1.332 exhausted five attempts in ~15 s in the lab. 60 s also leaves a
- * full 30 s wrapper tick for a slow handshake. A session with tools but no GET is not live. */
-function watchStartupMain(): void {
-  const tmux = process.env.CHANNEL_BOT_TMUX_SESSION
-  if (INBOX_ONLY || ROAMER || !tmux || !process.env.CHANNEL_BOT_WRAPPER_LABEL) return
-  let original = registry.main()
+function liveNotificationSessions(): string[] {
+  return [...sseOpen.keys()].filter(streamLive)
+}
+
+/** One diagnostic after startup. An HTTP session can list tools before its notification GET opens. */
+function warnIfMainDisconnected(): void {
+  if (INBOX_ONLY || ROAMER) return
   const configured = Number(process.env.MCP_STARTUP_RECONNECT_MS)
   const grace = Number.isFinite(configured) && configured > 0 ? configured : 60_000
-  let deadline = Date.now() + grace
-  const connected = () => [...sseOpen.keys()].some(sid => streamLive(sid) && (streams.peerPid(sid) ?? original?.pid) === original?.pid)
-  const sameMain = () => {
-    const current = registry.main()
-    return !!original && current?.pid === original.pid && current.sessionId === original.sessionId && OnsenStatus.pidAlive(original.pid)
-  }
-  const timer = setInterval(async () => {
-    if (!original) {
-      if (Date.now() >= deadline || shuttingDown) { clearInterval(timer); return }
-      original = registry.main()
-      if (!original) return
-      deadline = Date.now() + grace
-    }
-    if (shuttingDown || connected() || !sameMain()) { clearInterval(timer); return }
-    if (Date.now() < deadline) return
-    clearInterval(timer)
-    try {
-      const pids = await ownClaudePids(tmux)
-      if (!pids.includes(String(original.pid)) || shuttingDown || connected() || !sameMain()) return
-      log('warn', `main pid ${original.pid} has no MCP notification stream after ${grace} ms; requesting wrapper restart`)
-      await restartClaudeTUI(true, original.pid)
-    } catch (err) { log('error', `main MCP reconnect: wrapper restart failed: ${err}`) }
-  }, Math.min(1000, grace)).unref()
+  setTimeout(() => {
+    const live = liveNotificationSessions(), main = registry.main()
+    if (!live.length || (main && !live.some(sid => streams.peerPid(sid) === main.pid)))
+      log('warn', `main MCP notification stream unconfirmed after ${grace} ms (active_sessions=${live.length})`)
+  }, grace).unref()
 }
 
 function startListen(): void {
@@ -5845,7 +5828,7 @@ function startListen(): void {
     if (bindAttempts > 0) {
       log('info', `port ${HTTP_PORT} acquired after ${bindAttempts} retry attempt(s)`)
     }
-    watchStartupMain()
+    warnIfMainDisconnected()
     log('info', `MCP HTTP daemon listening on http://${HTTP_HOST}:${HTTP_PORT}/mcp`)
     log('info', `machine config ${FLEET_CONFIG_PATH}: ${fleetConfigApplied.length ? 'applied ' + fleetConfigApplied.join(', ') : 'nothing applied (missing, or every key already set)'}`)
     // Joey rule 2026-07-12: never silently run stale code — self-report version
