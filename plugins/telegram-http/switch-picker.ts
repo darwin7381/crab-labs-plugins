@@ -1,10 +1,10 @@
 // The question and the selected row come from the same visible menu.
 type Option = { n: number | null; text: string; cursor: boolean }
 export type SwitchPicker = { command: '/model' | '/effort'; target: string | null; yesSelected: boolean }
-export const validModel = (id: string): boolean => /^[a-z0-9][a-z0-9._:-]*(?:\[\d+[mk]\])?$/i.test(id)
+export const validModel = (id: unknown): id is string => typeof id === 'string' && /^[a-z0-9][a-z0-9._:-]*(?:\[\d+[mk]\])?$/i.test(id)
 
 export function labelModel(label: string): string | null {
-  const s = label.trim().replace(/^Claude\s+/i, '').replace(/\s+\(1m (?:context|context window)\)$/i, '')
+  const s = label.trim().replace(/\s+\(default\)$/i, '').replace(/^Claude\s+/i, '').replace(/\s+\(1m (?:context|context window)\)$/i, '')
   const m = /^(Opus|Fable|Sonnet|Haiku) (\d+(?:\.\d+)*)$/i.exec(s)
   return m ? `claude-${m[1].toLowerCase()}-${m[2].replaceAll('.', '-')}` : validModel(s) ? s.toLowerCase() : null
 }
