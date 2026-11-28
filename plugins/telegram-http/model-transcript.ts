@@ -32,6 +32,7 @@ export class ModelTranscript {
     for (const s of this.issued) {
       if (s.path !== path || s.humanAt || at <= s.at) continue
       if (s.seen) {
+        if (!s.superseded) continue
         // A status read can parse the new command before the control poll samples the client.
         const cmd = this.records.command
         if (path !== this.file || !cmd?.injected || s.seen.ino !== this.inode || s.seen.pos !== cmd.pos || cmd.at < at) continue
@@ -44,7 +45,7 @@ export class ModelTranscript {
     return changed
   }
   supersede(): void {
-    for (const s of this.issued) s.superseded = true
+    for (const s of this.issued) if (!s.seen) s.superseded = true
   }
   ambiguous(path: string, pos: number, decisionAt: number): boolean {
     return this.issued.some(s => s.path === path && s.seen?.ino === this.inode && s.seen.pos === pos && (s.superseded || s.at < decisionAt))

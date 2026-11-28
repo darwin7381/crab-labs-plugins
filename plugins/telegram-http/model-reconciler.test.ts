@@ -778,3 +778,15 @@ test('terminal input after a confirmed return bounds an unrecorded old send, inc
   expect(r.replies.at(-1)).toContain('✅')
   expect(r.keys).toEqual(['/model '+opus])
 })
+
+test('later terminal activity cannot relabel a paired successful connector command as manual', async () => {
+  const r = rig()
+  await r.request(); await r.ticks(4)
+  const original = r.registration(), proof = r.readFact()
+  const onPane = Date.parse(proof.at)
+  r.io.pane = async () => modelPane(r.screen,{idle:true,attended:true,activityAt:onPane,humanAt:onPane},'%91')
+  await r.ticks(5)
+  expect(r.registration()).toEqual(original)
+  expect(r.readFact()).toEqual(proof)
+  expect(r.replies).toHaveLength(1)
+})

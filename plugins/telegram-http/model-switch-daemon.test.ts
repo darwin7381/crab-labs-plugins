@@ -139,3 +139,42 @@ for (const lanes of ['0', '1']) {
     } finally { await d.stop(); bot.stop(); onsen.stop() }
   }, 55000)
 }
+
+test('the second verification expires offline and a restarted daemon follows the same failure receipt', async () => {
+  const root = mkdtempSync(join(tmpdir(),'model-outbox-')), ws = join(root,'ws'), state = join(ws,'.telegram-state')
+  scriptedPane(root)
+  mkdirSync(state,{recursive:true})
+  const since = Date.now()-60000, typed = since+20000, id = 'unconfirmed-twice'
+  writeFileSync(join(ws,'.cc-agent.json'),JSON.stringify({tmux_session:'test-main',model:fable,model_override:opus,model_decided_at:new Date(since).toISOString()}))
+  const checkpoint = join(state,'model-reconcile.json')
+  writeFileSync(checkpoint,JSON.stringify({tmux:'test-main',job:{id,source:'telegram',target:opus,previous:fable,since,
+    attempts:2,typed,waitAck:true,submittedPane:'%91'},notices:[]}))
+  const read = () => JSON.parse(readFileSync(checkpoint,'utf8'))
+  const identity = 'mesh_'+'outbox-fixture'.repeat(2)
+  writeFileSync(join(root,'standin-id'),identity)
+  const onsen = startOnsenStandin({[identity]:'adam'},await freePort()), bot = startBotApiMock()
+  onsen.st.bridge.adam = {on:false,delayMs:10,next:3000}
+  const start = () => startTgDaemon(bot,root,1828,{PATH:join(root,'bin')+':'+process.env.PATH,TEST_PANE:root,TEST_PID:String(process.pid),
+    GENESIS_LANES:'0',CHANNEL_BOT_TMUX_SESSION:'test-main',ONSEN_SESSIONS_DIR:join(root,'missing-registry'),ONSEN_OWNER:'joey',
+    ONSEN_BASE:`http://127.0.0.1:${onsen.port}/api/onsen`,ONSEN_CREDENTIAL_FILE:join(root,'standin-id'),ONSEN_BRIDGE_WAIT_MS:'40'})
+  let daemon = await start()
+  try {
+    expect(await until(()=>read().notices[0]?.receipt?.held,8000)).toBe(true)
+    const saved = read()
+    expect(saved.job).toMatchObject({id,attempts:2,halted:true})
+    expect(saved.notices).toHaveLength(1)
+    expect(saved.notices[0]).toMatchObject({key:id+':failure',text:expect.stringContaining('/restart')})
+    const original = saved.notices[0].receipt.onsenId
+    await daemon.stop()
+    onsen.bridgeOn('adam')
+    daemon = await start()
+    expect(await until(()=>read().notices.length===0,22000)).toBe(true)
+    const failures = onsen.connector.filter(m=>m.kind==='message' && m.body.sender==='system:model-switch')
+    expect(failures).toHaveLength(1)
+    expect(String(failures[0].id)).toBe(original)
+    expect(failures[0].body.to).toBe('joey')
+    expect(read().job.halted).toBe(true)
+    expect(readFileSync(join(root,'keys'),'utf8')).toBe('')
+    expect(bot.calls).toHaveLength(0)
+  } finally { await daemon.stop(); onsen.stop(); bot.stop() }
+}, 40000)
