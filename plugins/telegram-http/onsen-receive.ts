@@ -19,6 +19,7 @@ export type ClaimStore = {
   takenAt(id: string): number
   claimForTurn(id: string, turn: string): string | undefined
   owns(id: string, offerVersion?: number): boolean
+  handbackInTurn(session: string): boolean
   inSession(id: string): boolean
   completed(id: string): boolean
   wasOwed(id: string): boolean

@@ -10,7 +10,7 @@ const week = 7 * 86400_000
 type Claim = {
   claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
-  pendingSwitch?: 'control' | 'command'; scheduled?: boolean; intakeAt?: string; target?: ReceivingTarget
+  pendingSwitch?: 'control' | 'command'; scheduled?: boolean; handback?: true; intakeAt?: string; target?: ReceivingTarget
   stop?: { turn: string; at: number }
 }
 // Away from a target the registry still supplies its status. Only its own transcript can supply a turn.
@@ -107,6 +107,10 @@ export class Claims implements ClaimStore {
     const row = this.rows[id]
     return !!row && (offerVersion === undefined || offerVersion >= (row.offer_version ?? 0)) && (!row.last_outcome || intermediate.has(row.last_outcome))
   }
+  handbackInTurn(session: string): boolean {
+    return Object.values(this.rows).some(row => row.handback && localSession(row) === session
+      && (row.last_outcome === 'in_session' || row.last_outcome === 'owed'))
+  }
   inSession(id: string): boolean { return !!this.rows[id]?.in_session_at }
   blocked(): boolean { return this.spool.hasItemReports() }
   completed(id: string, offered?: InboxItem): boolean {
@@ -189,7 +193,7 @@ export class Claims implements ClaimStore {
     const claim = row.claim!
     if (this.rows[row.id]?.claim_id === claim.id) return
     const message = row.message_id ?? row.payload?.message_id
-    this.rows[row.id] = { claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+    this.rows[row.id] = { claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
       ...(message != null ? { message_id: String(message) } : {}) }
     this.save(); this.clock(row.id); this.changed()
   }

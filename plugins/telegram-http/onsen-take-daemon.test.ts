@@ -1008,6 +1008,40 @@ test('C3: while the lane is still exiting, the idle main takes its hand-back wit
   expect(offers.filter(n => n.content.includes(text))).toHaveLength(1)
 }, 22000)
 
+test('two hand-backs waiting across a restart take separate main turns and keep their notes', async () => {
+  const { d, hook, entry, registryFile, offers } = await connectedMain()
+  writeFileSync(registryFile, JSON.stringify({ ...entry, status: 'busy', statusUpdatedAt: Date.now() }))
+  await hook('UserPromptSubmit', { dids: [] })
+  const rows = ['one', 'two'].map(id => d.f.add(id, 'alert', { from: 'eve', session_id: 'main', reason: 'reassigned',
+    note: 'Decision for ' + id, payload: { text: 'original ' + id, line: 'call' } }))
+  await waitFor(() => rows.every(it => d.journal().some(r => r.rec === 'msg' && r.onsen_items?.[0].onsen_item_id === it.id)))
+  const later = rows[1]!
+  // An older daemon already missed one offer. The next version omits the handoff note.
+  later.reason = 'not_taken'; later.note = null
+  d.f.change(later, 'not_taken')
+  await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.onsen_items?.[0].reason === 'not_taken'))
+  await d.restart()
+  writeFileSync(registryFile, JSON.stringify({ ...entry, statusUpdatedAt: Date.now() }))
+  await hook('Stop', { phase: 'final' })
+  for (const [i, row] of rows.entries()) {
+    await waitFor(() => offers.some(n => n.content.endsWith('original ' + row.id)), 10000)
+    const offer = offers.find(n => n.content.endsWith('original ' + row.id)), prompt_id = 'turn-' + i
+    expect(offer.content).toEndWith('Decision for ' + row.id + '\noriginal ' + row.id)
+    await hook('UserPromptSubmit', { prompt_id, dids: offer.meta.did.split(',') })
+    await waitFor(() => row.claim?.session_id === 'main')
+    await hook('PostToolUse', { prompt_id, tool_name: 'Bash' })
+    if (i === 0) expect(later.state).toBe('waiting')
+    await hook('Stop', { phase: 'final', prompt_id })
+    if (i === 0) {
+      await Bun.sleep(300)
+      expect(later.state).toBe('waiting')
+    }
+    await waitFor(() => row.state === 'completed', 8000)
+    expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+    expect(offers.filter(n => n.content.endsWith('original ' + row.id))).toHaveLength(1)
+  }
+}, 30000)
+
 test('a take router sends handoff and thread-stop notices to the original callers for Onsen to filter', async () => {
   const notices: Record<string, unknown>[] = []
   const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {

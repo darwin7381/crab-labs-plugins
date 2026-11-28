@@ -25,7 +25,7 @@ export type ReceivingTarget = { session_id: string; claude_pid: number; tmux: st
 export type ItemRef = {
   destination?: string | null
   target?: ReceivingTarget
-  onsen_item_id: string; onsen_version: number; kind: string; from: string; deadline?: string; main?: true; refused_lane?: string
+  onsen_item_id: string; onsen_version: number; kind: string; from: string; deadline?: string; main?: boolean; refused_lane?: string
   note?: string; reason?: string; half_done?: true; conversation?: string; waiter?: string; not_before?: string
 }
 export function callSenders(refs: ItemRef[]): Set<string> {
@@ -35,10 +35,12 @@ export function hasCallFrom(refs: ItemRef[] | undefined, senders: Set<string>): 
   return refs?.some(r => r.kind === 'call' && senders.has(r.from)) === true
 }
 export function itemRef(it: InboxItem): ItemRef {
+  const handoff = it.reason === 'reassigned' ? it
+    : it.session_id === 'main' ? it.events?.findLast(e => e.kind === 'reassigned') : undefined
   return { onsen_item_id: it.id, onsen_version: it.version, kind: it.kind, from: it.from,
     ...(it.waiter ? { waiter: it.waiter } : {}),
     ...(it.kind === 'keepwarm' && it.not_before ? { not_before: it.not_before } : {}),
-    ...(it.reason === 'reassigned' ? { main: true, note: it.note ?? undefined } : {}), ...(it.deadline ? { deadline: it.deadline } : {}),
+    ...(handoff ? { main: true, note: handoff.note ?? undefined } : it.session_id && it.session_id !== 'main' ? { main: false } : {}), ...(it.deadline ? { deadline: it.deadline } : {}),
     ...(it.session_id && it.session_id !== 'main' && it.reason?.startsWith('usage_limit') ? { refused_lane: it.session_id } : {}),
     ...(it.reason ? { reason: it.reason } : {}), ...(it.half_done ? { half_done: true } : {}),
     ...(it.payload.conversation_id != null ? { conversation: String(it.payload.conversation_id) } : {}) }
@@ -101,12 +103,13 @@ export class ItemPeek {
   private async routeWaiting(row: InboxItem, heldVersion?: number): Promise<void> {
     // Ruling 54: the list itself identifies the new recipient and carries the note. A lane
     // can still be exiting with an older version in its journal when this change arrives.
-    if (heldVersion === undefined || row.reason === 'reassigned') return this.route(row)
+    const retryOnMain = row.session_id === 'main' && row.reason === 'not_taken'
+    if (row.reason === 'reassigned' || (heldVersion === undefined && !retryOnMain)) return this.route(row)
     const detail = await this.mode.req('GET', '/v1/items/' + encodeURIComponent(row.id))
     if (detail?.status === 404) return
     if (detail?.status !== 200) throw new Error('could not read item history for ' + row.id)
     const current: InboxItem = detail.json.data
-    if (current.state === 'waiting') await this.route(current, current.events?.at(-1)?.kind === 'edited' ? 'edited' : 'version')
+    if (current.state === 'waiting') await this.route(current, heldVersion === undefined ? undefined : current.events?.at(-1)?.kind === 'edited' ? 'edited' : 'version')
   }
 
   async poll(): Promise<void> {
