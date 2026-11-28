@@ -84,7 +84,7 @@ test('Stop: the memory gate runs on the daemon\'s proposals and turn; a held tur
   fresh(() => ({ turn, proposals, curator: false }))
   const r = await hook(w, { hook_event_name: 'Stop' })
   expect(r.decision).toBe('block'); expect(r.reason).toContain('mp-aaa111'); expect(r.reason).toContain('memory_decide')
-  expect(posted.map(b => b.phase)).toEqual(['check'])                       // held: no 'final'
+  expect(posted.map(b => b.phase)).toEqual(['check', 'held'])
   fresh(() => ({ turn, proposals, curator: false }))
   expect(await hook(w, { hook_event_name: 'Stop' })).toBeNull()             // once per turn
   expect(posted.map(b => b.phase)).toEqual(['check', 'final'])
@@ -115,7 +115,7 @@ test('002r G02: Stop with an answer left on the main\'s own screen after its las
       outputs: [{ to: 'Joey', reply_to: '', text: '收到，抓完回你總數。' }], turn, proposals: [], curator: false } : {})
     const held = await run()
     expect(held.decision).toBe('block'); expect(held.reason).toContain('只出現在你自己的畫面上')
-    expect(posted.map(b => b.phase)).toEqual(['check'])                                  // held: the daemon is not told the turn ended
+    expect(posted.map(b => b.phase)).toEqual(['check', 'held'])
     expect(jevCalls.length).toBe(1); expect(jevCalls[0].state.final_text).toContain('194'); expect(jevCalls[0].state.outputs).toEqual([{ to: 'Joey', text: '收到，抓完回你總數。' }])
     posted = []
     expect(await run()).toBeNull()                                                       // the same turn's next Stop: not asked again, the turn ends
