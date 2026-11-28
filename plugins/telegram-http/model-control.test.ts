@@ -18,12 +18,12 @@ function setup() {
   const transcript = new MainModelTranscript(manifest, 'bot', path, e => { throw e })
   const main = { sessionId: 'main', pid: 101, transcript: path }
   const keys: string[] = [], messages: string[] = []
-  const ctx = { pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
+  const ctx = { pid: main.pid, sessionId: main.sessionId, pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
   const record = (label: string, at = new Date(Date.now() + 1)) => {
     const texts = ['<command-name>/model</command-name>', '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>']
     for (const content of texts) appendFileSync(path, JSON.stringify({ sessionId: 'main', type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
   }
-  const ctl = new MainModelControl({ main: () => ctx.bound ? { ...main, busy: ctx.busy } : null, look: async () => ctx.pane,
+  const ctl = new MainModelControl({ main: () => ctx.bound ? { ...main, pid: ctx.pid, sessionId: ctx.sessionId, busy: ctx.busy } : null, look: async () => ctx.pane,
     type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
     key: async (p, k) => { expect(p).toBe('%7'); keys.push(k); ctx.press(k) }, idleMs: 2000, verifyMs: 600 }, transcript)
   const request = async (target = 'opus') => messages.push(await ctl.request(target))
@@ -121,7 +121,7 @@ test('startup never sends keys, including on a real quota menu and old options a
   }
   const f = setup(); f.ctx.pane = help; await f.request()
   expect(f.keys).toEqual([])
-  expect(f.messages.at(-1)).toContain('沒送')
+  expect(f.messages.at(-1)).toContain('Help')
   f.ctx.bound = false
   expect(await f.ctl.dismissLimit()).toBe('unbound')
 })
@@ -136,5 +136,15 @@ test('box drawing in a draft, wrapped or visibly truncated model choices never r
     await g.request()
     expect(g.keys).toEqual(['/model opus','Enter'])
     expect(g.messages.at(-1)).toContain('沒換成')
+  }
+})
+
+test('a fresh proof follows its verified main session even when the TUI reconnects, and ignores a different session', async () => {
+  for (const session of ['main','other']) {
+    const f = setup()
+    f.ctx.send = () => { f.record('Opus 5.5'); f.ctx.pid++; f.ctx.sessionId = session }
+    await f.request()
+    expect(f.messages[0]).toContain(session === 'main' ? '✅' : '沒換成')
+    expect(f.keys).toEqual(['/model opus','Enter'])
   }
 })

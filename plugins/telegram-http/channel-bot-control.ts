@@ -342,7 +342,7 @@ function normalizeModelId(v: string): string {
 
 /** ~/.claude/settings.json: the user settings every claude TUI on this machine reads. */
 function globalSettingsPath(): string {
-  return join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')
+  return join(homedir(), '.claude', 'settings.json')
 }
 
 /** `model` key of ~/.claude/settings.json — what claude TUI's /model persists. */
@@ -528,9 +528,8 @@ function isModelScopeSession(): boolean {
 
 /** Write `model` back into ~/.claude/settings.json (null ⇒ remove the key),
  *  preserving every other key. Returns false on any error. */
-function restoreGlobalDefaultModel(prev: string | null): boolean {
+function restoreGlobalDefaultModel(prev: string | null, p = globalSettingsPath()): boolean {
   try {
-    const p = globalSettingsPath()
     const j = JSON.parse(readFileSync(p, 'utf8'))
     if (prev === null) delete j.model
     else j.model = prev
@@ -544,7 +543,7 @@ function restoreGlobalDefaultModel(prev: string | null): boolean {
 function scopedModelDefault(value: string): () => string {
   if (!isModelScopeSession()) return () => ''
   const warn = '。無法還原整機的模型預設，請檢查 settings.json。'
-  const path = globalSettingsPath()
+  const path = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'settings.json') : globalSettingsPath()
   const read = (): string | null => {
     try {
       const settings = JSON.parse(readFileSync(path, 'utf8'))
@@ -560,7 +559,7 @@ function scopedModelDefault(value: string): () => string {
       if (now === before) return ''
       const target = normalizeModelId(value)
       if (now === null ? target !== 'default' : !matchesModel(target, { id: normalizeModelId(now), default: now === 'default' })) return ''
-      return restoreGlobalDefaultModel(before) ? '' : warn
+      return restoreGlobalDefaultModel(before, path) ? '' : warn
     } catch { return warn }
   }
 }

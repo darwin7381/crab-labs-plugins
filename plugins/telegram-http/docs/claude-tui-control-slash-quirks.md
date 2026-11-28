@@ -8,15 +8,20 @@ Read this before touching `tmuxSendKeys` / `autoConfirmYesNoPicker` / `forwardSh
 
 ## Connector `/model`
 
-The connector types `/model X` and Enter once into the registered main pane. A running turn gets one waiting notice.
-A draft or another menu gets a reply describing the screen. At a quota menu the connector selects “Stop and wait
-for limit to reset”. A confirmation requires a Yes option for the requested model. From submission it waits 45 seconds
-for a new successful `/model` output in the main JSONL. The pending request lives in the daemon process.
+The connector accepts a Telegram command addressed to its own bot. A missing or pre-start send time gets one
+reply asking the person to resend. An accepted `/model X` gets an acknowledgement before the delivery returns
+HTTP 200. That reply includes the wait when the main is busy. The second reply reports the outcome.
 
-The latest successful output also sets the workspace manifest’s `model_override`, including for a manual selection.
-A match with the registered `model` clears the override. Startup takes a transcript position before watching for
-changes. The keeper’s separate launch contract uses `model_override // model`. The older screen and settings checks below describe
-the roamer and the other slash commands.
+The main TUI must own a live MCP notification stream to this daemon and match its tmux pane. Lanes also checks
+the main session ID. On an empty prompt the connector types the command and Enter once. A complete quota dialog
+allows the stop-and-wait choice. A model confirmation must show the complete requested target. The connector
+reports drafts, other menus and uncertain identities. The startup watch only reads.
+
+A successful native `/model` output with a newer timestamp updates `model_override`, including manual choices.
+The registered tier clears a matching override. Verification accepts a newer success from the same session within
+45 seconds of submission, including across JSONL replacement. Session scope restores the shared model default.
+The keeper reads `model_override // model` when it launches the TUI. The older controls below apply to roamers
+and other slash commands.
 
 ## 1. Input-box pollution — clear the draft first (Ctrl-U)
 

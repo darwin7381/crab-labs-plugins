@@ -13,12 +13,14 @@ export function modelScreen(snap: Snap, busy = false): Screen {
   const { st, box, below } = regionParts(snap.visible)
   const prompt = /^\s*❯(?:\s|$)/.test(box[0] ?? '') && !below.some(l => /^\s*▔{8,}/.test(l))
   const facts = screenFacts(snap.visible, snap.visibleAnsi, { has_input_box: prompt }, true)
+  let menuHeading: string | undefined
   // Older confirmations have no footer. Read only the
   // visible dialog below its border, so an earlier question cannot name its target.
   if (!prompt) {
     const lines = snap.visible.trimEnd().split('\n')
     const border = lines.findLastIndex(l => /^\s*[─━▔]{8,}/.test(l))
     const dialog = lines.slice(border + 1).filter(l => l.trim())
+    if (border >= 0) menuHeading = dialog[0]?.trim()
     const optionRow = /^\s*(?:[❯›▶>]\s*)?\d+\.\s+\S.*$/
     const optionLines = dialog.slice(1, -1)
     if (border >= 0 && /^What do you want to do\?$/i.test(dialog[0]?.trim() ?? '') &&
@@ -49,7 +51,7 @@ export function modelScreen(snap: Snap, busy = false): Screen {
     }
   }
   if (facts.menu_open) {
-    return { kind: 'blocked', description: facts.question.split('\n')[0] || facts.options[0]?.text || '其他選單' }
+    return { kind: 'blocked', description: menuHeading || facts.question.split('\n')[0] || facts.options[0]?.text || '其他選單' }
   }
   if (facts.input_typed) return { kind: 'blocked', description: '輸入框已有文字' }
   if (busy || screenActivity(st).busy || below.some(l => l.includes('Press up to edit queued messages'))) {
@@ -170,13 +172,16 @@ export class MainModelControl {
       // Timestamp immediately before the same send-keys + Enter used for /clear.
       // A fast local command can append its proof before tmux returns.
       beforeType()
-      const sentAt = Date.now()
+      const submittedPane = p.id, sentAt = Date.now()
       await this.io.type(p.id, '/model ' + value)
       submitted = true
       const deadline = Date.now() + this.io.verifyMs
-      const proof = (pane: Pane | null) => {
-        const hit = pane?.id === p.id && this.transcript.read(main.transcript)
-        return hit && hit.at > sentAt && hit.at <= deadline ? hit : null
+      const inspect = async () => {
+        const now = this.io.main()
+        const live = now?.sessionId === main.sessionId ? await this.pane(now) : null
+        const seen = live && now && this.transcript.read(now.transcript)
+        return { live, original: now?.pid === main.pid && live?.id === submittedPane,
+          hit: seen && seen.at > sentAt && seen.at <= deadline ? seen : null }
       }
       let answered = false
       const correct = (s: Pane) => {
@@ -184,11 +189,10 @@ export class MainModelControl {
         return s.kind === 'confirm' && !!named && matchesModel(value, named)
       }
       do {
-        const live = await this.pane(main)
-        const hit = proof(live)
+        const { live, original, hit } = await inspect()
         if (hit && matchesModel(value, hit)) return '✅ 主對話已切換為 ' + hit.id
         description = live?.description ?? noPane
-        if (live?.id === p.id && live.kind === 'confirm') {
+        if (original && live?.kind === 'confirm') {
           if (!correct(live)) break
           if (!answered && Date.now() < deadline) {
             answered = true
@@ -197,7 +201,7 @@ export class MainModelControl {
         }
         await Bun.sleep(Math.min(300, Math.max(0, deadline - Date.now())))
       } while (Date.now() < deadline)
-      const last = proof(await this.pane(main))
+      const { hit: last } = await inspect()
       if (last && matchesModel(value, last)) return '✅ 主對話已切換為 ' + last.id
       return '沒換成，畫面上是' + description + (last ? `。主對話紀錄是 ${last.id}，要求的是 ${value}。` : '')
     } catch (e) { return (submitted ? '沒換成，畫面上是' + description + '。' : '沒送：') + (e instanceof Error ? e.message : String(e)) }
