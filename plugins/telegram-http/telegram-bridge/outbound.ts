@@ -95,12 +95,7 @@ export class Drawer {
         case 'receipt': return await this.drawReceipt(a, item)
         case 'action': return await this.drawAction(a, item)
         case 'action_resolved': return await this.drawResolved(a, item)
-        case 'observation': {
-          if (this.now() - Date.parse(item.at) > OLD_MS) return
-          const chat = String(item.chat)
-          a.observe(chat, await this.pinStatus(a, chat, item.status), item.at)
-          return
-        }
+        case 'observation': return await this.drawObservation(a, item)
         default:
           if (this.d.extra && await this.d.extra(a, item)) return
           this.stats.skipped++
@@ -111,26 +106,35 @@ export class Drawer {
 
   /** The v1 observation carries counts only. The same connector reports the descriptions in /status/batch.
    * Join on member, count and transcript activity time so an older row cannot name a different child. */
-  private async pinStatus(a: Agent, chat: string, status: any): Promise<any> {
+  private async drawObservation(a: Agent, item: any): Promise<void> {
+    const at = Date.parse(item.at)
+    if (this.now() - at > OLD_MS) return
+    const chat = String(item.chat), status = item.status
     const count = status?.background?.agents
-    if (!(count > 0) || !a.pinAllowed(chat)) return status
-    const view = statusView(status, this.now())?.view
-    if (view?.state !== 'idle' || view.detail.walled) return status
-    const activity = Date.parse(status.last_activity_at)
-    if (!Number.isFinite(activity)) return status
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const activity = Date.parse(status?.last_activity_at)
+    const view = count > 0 && Number.isFinite(activity) ? statusView(status, this.now())?.view : null
+    if (view?.state !== 'idle' || view.detail.walled || !a.pinAllowed(chat)) return a.observe(chat, status, item.at)
+
+    const current = () => this.d.agentOf(a.member) === a && a.status.get(chat)?.status === status && this.now() - at < OLD_MS
+    const lookup = async (delay: number): Promise<void> => {
       const r = await this.d.onsen.req('GET', `/status?agent=${encodeURIComponent(a.member)}`, undefined, { root: true, timeoutMs: 1500 }).catch(() => null)
-      if (r?.status !== 200 || !Array.isArray(r.json?.agents)) break
-      const row = r.json.agents.find((s: any) => s.agent === a.member)
+      if (delay && !current()) return
+      const rows = r?.status === 200 && Array.isArray(r.json?.agents) ? r.json.agents : null
+      const row = rows?.find((s: any) => s?.agent === a.member)
       const bg = row?.detail?.background
-      if (row?.state === 'idle' && bg?.agents === count && Date.parse(row.last_activity_at) === activity) {
-        if (Array.isArray(bg.agent_details)) return { ...status, background: { ...status.background, agent_details: bg.agent_details } }
-        break
+      const matches = row?.state === 'idle' && bg?.agents === count && Date.parse(row.last_activity_at) === activity
+      if (matches && Array.isArray(bg.agent_details)) {
+        return a.observe(chat, { ...status, background: { ...status.background, agent_details: bg.agent_details } }, item.at)
       }
-      // The observation and the status batch travel independently.
-      if (attempt === 0) await Bun.sleep(250)
+      if (!delay) a.observe(chat, status, item.at)
+      // Show the count while the independently sent batch catches up. A newer observation cancels this lookup,
+      // including a handback arriving while the request is in flight.
+      if (!matches && rows && !(Date.parse(row?.at) >= Date.parse(status.reported_at)) && current()) {
+        const next = Math.min(15_000, delay ? delay * 2 : 250)
+        setTimeout(() => { if (current()) void lookup(next) }, next).unref()
+      }
     }
-    return status
+    await lookup(0)
   }
 
   private conf(a: Agent): { limit: number; mode: 'length' | 'newline'; replyMode: 'off' | 'first' | 'all' } {

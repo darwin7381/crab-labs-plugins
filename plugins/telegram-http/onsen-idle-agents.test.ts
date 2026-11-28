@@ -49,11 +49,17 @@ test('the bridge joins both reports for the actual pinned line, even with a phra
   const status = { ...programRecord(idle, { now: since, idleAgents: () => one }).observation, phrase: '閒置' }
   const sinceTracker = new SinceTracker({ now: () => since })
   const pins: string[] = [], member = 'kot', calls: string[] = []
-  const a = { member, pinAllowed: () => true, observe(_chat: string, st: any) { pins.push(pinLine(st, sinceTracker, since)) } }
+  const a = { member, status: new Map(), pinAllowed: () => true, observe(chat: string, st: any) {
+    this.status.set(chat, { status: st })
+    pins.push(pinLine(st, sinceTracker, since))
+  } }
+  let nextRead: Promise<void> | undefined, arrived: (() => void) | undefined
   let row: any = { agent: member, state: 'idle', last_activity_at: last, detail: { background: one } }
   const drawer = new Drawer({ now: () => since, log() {}, agentOf: () => a, onsen: { async req(_m: string, path: string, _b: unknown, o: any) {
     expect(o.root).toBe(true)
     calls.push(path)
+    arrived?.()
+    await nextRead
     return { status: 200, json: { agents: row ? [row] : [] } }
   } } } as any)
   const draw = (st: any) => drawer.enqueue({ type: 'observation', member, chat: '1', at: last, status: st })
@@ -64,4 +70,19 @@ test('the bridge joins both reports for the actual pinned line, even with a phra
   row = { ...row, last_activity_at: new Date(since).toISOString() }
   await draw(status)
   expect(pins.at(-1)).toBe('🟢 閒置（07:12 起）：背景還有 1 隻子 agent') // an earlier child's name is never borrowed
+  row = { ...row, last_activity_at: last }
+  await new Promise<void>(resolve => { arrived = resolve })
+  await Bun.sleep(0)
+  expect(pins.at(-1)).toBe(expected)
+
+  row = { ...row, last_activity_at: new Date(since).toISOString() }
+  await draw(status)
+  row = { ...row, last_activity_at: last }
+  let release!: () => void
+  nextRead = new Promise<void>(resolve => { release = resolve })
+  await new Promise<void>(resolve => { arrived = resolve }) // the next lookup is in flight
+  await draw({ ...status, background: { ...status.background, agents: 0 } })
+  release()
+  await Bun.sleep(0)
+  expect(pins.at(-1)).toBe('🟢 閒置（07:12 起）')
 })
