@@ -2195,7 +2195,7 @@ function laneReceiptTool(tool: { name: string; description: string; inputSchema:
 }
 export function laneToolsFor(kind: LaneKind | undefined, run: { fanout?: boolean } = {}): any[] {
   // WO-125 (C): with LANES_RECEIPT_STEPS on, the receipt takes `steps` (receiptToolWithSteps); off, LANE_TOOLS as they were
-  const base = LANE_TOOLS.map(t => t.name === 'receipt' ? laneReceiptTool(t) : t)
+  const base = receiptStepsOn() || takingItems() ? LANE_TOOLS.map(t => t.name === 'receipt' ? laneReceiptTool(t) : t) : LANE_TOOLS
   // WO-127 (LANES_DECISIONS): decide_later for every lane, mailbox_card for the mail lane; off, the lists as they were
   // WO-128 (LANES_DEFER_DECISIONS): both take urgent_because; off, Epeius's definitions as 1.38 listed them
   const urg = <T extends { inputSchema: { properties: Record<string, unknown> } }>(t: T): T => deferDecisionsOn() ? ({ ...t, inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties, urgent_because: URGENT_BECAUSE_PROP } } }) : t
