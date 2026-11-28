@@ -14,7 +14,7 @@ function scriptedPane(root: string): void {
   const write = (name: string, text: string) => writeFileSync(join(root, name), text)
   const rule = '─'.repeat(72)
   for (const [file, label] of [['old', 'Fable 5.2'], ['new', 'Opus 5.5']]) {
-    write(file, [rule, '❯ draft', rule, `  ${label} · 7d 68%`].join('\n'))
+    write(file, [rule, '❯', rule, `  ${label} · 7d 68%`].join('\n'))
   }
   const options = ['Stop and wait for limit to reset', 'Wait here, then continue automatically at Dec 4 at 5pm', 'Switch to usage credits']
   for (const cursor of [1, 2]) {
@@ -77,9 +77,11 @@ for (const lanes of ['0', '1']) {
           client: { name: 'telegram', chat: '1828', msg_id: '2', user: 'joey', user_id: '1828' } } }) })
       expect(res.status).toBe(200)
       expect(JSON.parse(readFileSync(manifest, 'utf8'))).toMatchObject({ model: fable, model_override: opus, other: 81 })
-      const results = () => onsen.connector.filter(x => x.kind === 'message' && x.body.sender === 'system:model-switch')
+      const notices = () => onsen.connector.filter(x => x.kind === 'message' && x.body.sender === 'system:model-switch')
+      const results = () => notices().filter(x => x.body.body.startsWith('✅'))
       expect(await until(() => readFileSync(join(root, 'phase'), 'utf8').trim() === 'new', 12000)).toBe(true)
       await Bun.sleep(1200)
+      expect(notices().filter(x => x.body.body.includes('正在等')).length).toBeLessThanOrEqual(1)
       expect(results()).toHaveLength(0); expect(existsSync(factPath)).toBe(false)
       const applied = new Date().toISOString()
       appendFileSync(transcript, [
@@ -95,7 +97,7 @@ for (const lanes of ['0', '1']) {
       expect(confirmedAt).toBeLessThanOrEqual(Date.now())
       await Bun.sleep(1100)
       expect(results().map(x => [x.body.to, x.body.body])).toEqual([['joey', expect.stringContaining('✅ adam 現在是 ' + opus)]])
-      expect(keys()).toEqual(['Up', 'Enter', 'C-u', '/model ' + opus + ' Enter', 'Enter'])
+      expect(keys()).toEqual(['Up', 'Enter', '/model ' + opus + ' Enter', 'Enter'])
       expect(JSON.parse(readFileSync(factPath, 'utf8'))).toEqual(fact)
       expect(bot.calls).toEqual([]); expect(onsen.actions.size).toBe(0)
     } finally { await d.stop(); bot.stop(); onsen.stop() }

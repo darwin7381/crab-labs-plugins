@@ -67,7 +67,7 @@ import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, is
 import { ScreenStatus, Since, composeRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { modelPane } from './model-reconciler.ts'
 import { limitOptions, pickContinueOption } from './switch-picker.ts'
-import { MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
+import { recentTerminalInput, MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
 import { ItemPeek, itemRef, type ItemRef, type InboxItem } from './onsen-items.ts'
@@ -4476,8 +4476,9 @@ if (CONNECTOR && ownPaneReader) {
       const turn = g?.state === 'in_turn' ? String(g.prompt_id || '主對話回合') : mainTurnNow() ?? undefined
       const detail = r?.detail ?? {}
       const menu = typeof detail.waitingFor === 'string' && detail.waitingFor !== 'none' ? detail.waitingFor : undefined
-      return modelPane(l.visible, r ? { idle: recordIdle(r), turn: r.state === 'busy' ? turn || '目前回合' : undefined, menu } :
-        { idle: !turn, turn }, l.paneId)
+      const attended = await recentTerminalInput(ownPaneTmux)
+      return modelPane(l.visible, { idle: r ? recordIdle(r) : !turn, turn: turn || (r?.state === 'busy' ? '目前回合' : undefined),
+        menu, typed: detail.input_typed === true, attended }, l.paneId, l.visibleAnsi)
     },
     transcript: () => {
       const main = modelIdentity?.()
@@ -4492,10 +4493,11 @@ if (CONNECTOR && ownPaneReader) {
       const idx = pk && pickContinueOption(pk.options)
       if (idx != null && pk) await pressMainLimit(idx, pk.key)
     },
-    notify: async (text, key) => {
+    notify: async (text, key, receipt) => {
+      if (receipt && connectorSay) return connectorSay.waitReport(receipt.onsenId, receipt.conversationId)
       const owner = connectorOwner()
       if (!owner) throw new Error('無法送出模型切換通知：尚未設定連接器負責人')
-      await connectorReply({ chat: Connector.memberChat(owner), sender: 'system:model-switch', text, redact: [], rich: false, files: [],
+      return connectorReply({ chat: Connector.memberChat(owner), sender: 'system:model-switch', text, redact: [], rich: false, files: [],
         idemKey: `c:${ONSEN_AGENT}:model:${key}` })
     },
     log: m => log('warn', `model switch: ${m}`),

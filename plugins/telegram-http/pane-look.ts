@@ -78,6 +78,12 @@ export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?:
 export type ModelMain = { sessionId: string; pid: number; transcript: string; paneId?: string }
 const execTmux = promisify(execFile)
 
+/** tmux updates client_activity on attached client input, including keys in another split of this session. */
+export async function recentTerminalInput(session: string): Promise<boolean> {
+  const { stdout } = await execTmux('tmux', ['list-clients', '-t', `=${session}`, '-F', '#{client_activity}'], { timeout: 3000 })
+  return stdout.trim().split(/\s+/).some(t => Number(t) > 0 && Date.now() - Number(t) * 1000 < 120_000)
+}
+
 /** Bind the registered Claude PID to the pane process (possibly its parent shell).
  * Pane numbers are local to a tmux server. Recheck the session and PID on each capture. */
 export class MainPaneBinding {
@@ -92,7 +98,7 @@ export class MainPaneBinding {
       let listing: string
       try {
         const args = this.socket ? ['-S', this.socket] : []
-        const result = await execTmux('tmux', [...args, 'list-panes', '-s', '-t', `=${this.tmux}:`, '-F', '#{session_name}\t#{pane_id}\t#{pane_pid}'], {timeout:3000})
+        const result = await execTmux('tmux', [...args, '-u', 'list-panes', '-s', '-t', `=${this.tmux}:`, '-F', '#{session_name}\t#{pane_id}\t#{pane_pid}'], {timeout:3000})
         listing = result.stdout
       } catch { return null }
       const panes = new Map<number, string>()

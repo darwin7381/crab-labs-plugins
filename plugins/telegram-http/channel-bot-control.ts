@@ -35,11 +35,11 @@ import {
 import { join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { regionParts, screenFacts } from './screen-status.ts'
-import { ModelReconciler } from './model-reconciler.ts'
+import { modelPane, ModelReconciler } from './model-reconciler.ts'
 import { ModelRecords, selectionMatches } from './model-records.ts'
 import { markTranscript, ModelTranscript } from './model-transcript.ts'
 import { MainPaneBinding, type ModelMain } from './pane-look.ts'
-import { sameModel, switchPicker, type SwitchPicker } from './switch-picker.ts'
+import { pickerNamesModel, sameModel, switchPicker, type SwitchPicker } from './switch-picker.ts'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
 import { homedir } from 'node:os'
@@ -180,7 +180,7 @@ function recordPicker(r: PaneRecordRead): SwitchPicker | null {
 }
 function confirmSelected(picker: SwitchPicker | null, command?: string, value?: string): boolean {
   if (!picker?.yesSelected || (command && command !== picker.command)) return false
-  return !value || picker.command !== '/model' || !picker.target || sameModel(value, picker.target)
+  return !value || picker.command !== '/model' || pickerNamesModel(value, picker.target)
 }
 export function recordYesNo(r: { state: string; detail: Record<string, any> }, command?: string, value?: string): boolean {
   return confirmSelected(recordPicker(r as PaneRecordRead), command, value)
@@ -529,16 +529,12 @@ let ownModel: ModelReconciler | null = null
 
 /** Only the fixed agent connector has a manifest and a supervisor. Roamer targets are personal TUIs. */
 export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReconciler>[0],
-  'type' | 'key' | 'restart' | 'occupied' | 'globalModel' | 'restoreGlobal'>): ModelReconciler {
+  'type' | 'key' | 'occupied' | 'globalModel' | 'restoreGlobal'>): ModelReconciler {
   const control = new ModelReconciler({
     ...d,
     type: async (target, current, pane) => {
       const id = pane.paneId
       if (!id || !/^%\d+$/.test(id) || !current()) return false
-      const first = await d.pane()
-      if (!first?.idle || first.paneId !== id) return false
-      await tmuxSendCtrlKey('C-u', id)
-      await new Promise(r => setTimeout(r, 100))
       const fresh = await d.pane()
       if (!fresh?.idle || fresh.paneId !== id || !current()) return false
       await tmuxSendKeys(`/model ${target}`, id)
@@ -547,7 +543,6 @@ export function startModelControl(d: Omit<ConstructorParameters<typeof ModelReco
     key: async (key, pane) => {
       if (pane.paneId && /^%\d+$/.test(pane.paneId)) await tmuxSendCtrlKey(key, pane.paneId)
     },
-    restart: async () => { markDeliberateRestart(); await restartClaudeTUI() },
     occupied: () => switchInFlight.has(d.tmux),
     globalModel: readGlobalDefaultModel,
     restoreGlobal: (before, selected, target) => {
@@ -1360,7 +1355,7 @@ export async function forwardSharedTuiSlash(
     if (cmd === '/model' && tmuxName === TMUX_SESSION && tmuxName) {
       try {
         if (!ownModel) throw new Error('主對話的模型執行者尚未就緒')
-        await ownModel.request(args === RETURN_TO_TIER ? null : args, replyToTg, hooks?.decisionAt)
+        await ownModel.request(args === RETURN_TO_TIER ? null : args, hooks?.decisionAt)
       } catch (e) { await replyToTg(`❌ /model：${e instanceof Error ? e.message : e}`) }
       return true
     }
