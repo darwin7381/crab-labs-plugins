@@ -108,3 +108,31 @@ test('fresh success from the same main after inode replacement confirms the subm
   expect(f.messages).toEqual(['✅ 主對話已切換為 claude-opus-5-5'])
   expect(f.keys).toEqual(['/model opus', 'Enter'])
 })
+
+test('startup never sends keys, including on a real quota menu and old options above Help', async () => {
+  const help = snap(limit.visible.replace('Enter to confirm · Esc to cancel', '─────────────────────────────────\n   Help\n   Esc to cancel'))
+  for (const screen of [limit, help, idle, draft, confirm('Opus 5.5'), snap(fixture('cc-05-model.ansi'))]) {
+    const f = setup(); f.ctx.pane = screen
+    await f.ctl.poll()
+    expect(f.keys).toEqual([])
+    expect(f.override()).toBe('previous')
+  }
+  const f = setup(); f.ctx.pane = help; await f.request()
+  expect(f.keys).toEqual([])
+  expect(f.messages.at(-1)).toContain('沒送')
+  f.ctx.bound = false
+  expect(await f.ctl.dismissLimit()).toBe('unbound')
+})
+
+test('box drawing in a draft, wrapped or visibly truncated model choices never receive Enter', async () => {
+  const f = setup(); f.ctx.pane = snap(fixture('cc-03-typed.ansi').replace('hello there', '│'))
+  await f.request()
+  expect(f.keys).toEqual([])
+  for (const s of [confirm('Opus 4.6').visible.replace('Yes, switch to Opus 4.6', 'Yes, switch to Opus 4.6\n        (1M context)'),
+    confirm('Opus…').visible, confirm('Opus 4.6').visible.replace('Switching to Opus 4.6', 'Switching to Opus\n   4.6')]) {
+    const g = setup(); g.ctx.send = () => { g.ctx.pane = snap(s) }
+    await g.request()
+    expect(g.keys).toEqual(['/model opus','Enter'])
+    expect(g.messages.at(-1)).toContain('沒換成')
+  }
+})

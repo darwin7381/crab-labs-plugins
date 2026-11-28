@@ -12,13 +12,24 @@ export function modelScreen(snap: Snap, busy = false): Screen {
   if (snap.inMode || !isClaudeCmd(snap.cmd)) return { kind: 'blocked', description: '主對話沒有停在 Claude Code 輸入畫面' }
   const { st, box, below } = regionParts(snap.visible)
   const prompt = /^\s*❯(?:\s|$)/.test(box[0] ?? '') && !below.some(l => /^\s*▔{8,}/.test(l))
-  const facts = screenFacts(snap.visible, snap.visibleAnsi, { has_input_box: prompt })
+  const facts = screenFacts(snap.visible, snap.visibleAnsi, { has_input_box: prompt }, true)
   // This modal has no footer, including when No has the cursor. Read only the
   // visible dialog below its border, so an earlier question cannot name its target.
   if (!prompt) {
     const lines = snap.visible.trimEnd().split('\n')
     const border = lines.findLastIndex(l => /^\s*[─━▔]{8,}/.test(l))
-    const dialog = lines.slice(border + 1)
+    const dialog = lines.slice(border + 1).filter(l => l.trim())
+    const optionRow = /^\s*(?:[❯›▶>]\s*)?\d+\.\s+\S.*$/
+    const optionLines = dialog.slice(1, -1)
+    if (border >= 0 && /^What do you want to do\?$/i.test(dialog[0]?.trim() ?? '') &&
+        /^Enter to confirm\s*·\s*Esc to cancel$/i.test(dialog.at(-1)?.trim() ?? '') && optionLines.length >= 2 &&
+        optionLines.every((line, i) => optionRow.test(line) && Number(line.match(/(\d+)\./)![1]) === i + 1)) {
+      const { options } = menuOptions(optionLines)
+      const choice = options.findIndex(o => stopLabel.test(o.text))
+      if (choice >= 0 && options.length === optionLines.length && options.filter(o => o.cursor).length === 1) {
+        return { kind: 'limit', description: '用量上限選單', choice, options }
+      }
+    }
     const { options, first } = menuOptions(dialog)
     const question = dialog.slice(0, first).join(' ').replace(/\s+/g, ' ').trim()
     const cached = /This conversation is cached for the current model\. Switching to (.+?) means the full history gets re-read/i.exec(question)
@@ -26,15 +37,16 @@ export function modelScreen(snap: Snap, busy = false): Screen {
         options.length === 2 && /^No,\s*go back$/i.test(options[1].text)) {
       const yes = /^Yes, switch to (.+)$/i.exec(options[0].text)?.[1]
       const label = yes ?? (/^Yes$/i.test(options[0].text) ? cached?.[1] : undefined)
-      const target = label && (!cached || !yes || selection(cached[1]!)?.id === selection(yes)?.id) ? label : undefined
+      const rawQuestion = dialog.slice(0, first).join('\n')
+      const rawTarget = /Switching to\s+([\s\S]+?)\s+means the full history gets re-read/i.exec(rawQuestion)?.[1]
+      const complete = dialog.slice(first).length === 2 && dialog.slice(first).every(l => optionRow.test(l)) &&
+        !rawTarget?.includes('\n') && !!label && !/…|\.{2,}/.test(label) &&
+        (!snap.width || Bun.stringWidth(dialog[first]!.trimEnd()) < snap.width)
+      const target = complete && (!cached || !yes || selection(cached[1]!)?.id === selection(yes)?.id) ? label : undefined
       return { kind: 'confirm', description: '換模型確認框（' + (target ?? '目標不明') + '）', target, options, choice: 0 }
     }
   }
   if (facts.menu_open) {
-    const choice = facts.options.findIndex(o => stopLabel.test(o.text))
-    if (facts.menu_kind === 'usage_limit_options' && choice >= 0 && facts.options.some(o => o.cursor)) {
-      return { kind: 'limit', description: '用量上限選單', choice, options: facts.options }
-    }
     return { kind: 'blocked', description: facts.question.split('\n')[0] || facts.options[0]?.text || '其他選單' }
   }
   if (facts.input_typed) return { kind: 'blocked', description: '輸入框已有文字' }
@@ -110,17 +122,17 @@ export class MainModelControl {
     this.closing = { pane: p.id, work }
     return work
   }
-  async dismissLimit(): Promise<'ok' | 'gone' | 'stuck'> {
+  async dismissLimit(): Promise<'ok' | 'gone' | 'stuck' | 'unbound'> {
     const main = this.io.main()
     const p = main && await this.pane(main)
-    return main && p?.kind === 'limit' ? this.stopLimit(main, p) : 'gone'
+    if (!main || !p) return 'unbound'
+    if (p.kind === 'limit') return this.stopLimit(main, p)
+    return p.kind === 'idle' || p.kind === 'busy' ? 'gone' : 'stuck'
   }
   async poll() {
     const main = this.io.main()
     if (!main) return
-    this.transcript.read(main.transcript)
-    const p = await this.pane(main)
-    if (p?.kind === 'limit') await this.stopLimit(main, p)
+    if (await this.pane(main)) this.transcript.read(main.transcript)
   }
 
   async request(value: string, waiting: (msg: string) => Promise<void>): Promise<string> {

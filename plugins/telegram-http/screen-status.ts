@@ -224,7 +224,7 @@ export function menuOptions(block0: string[], ansi: string[] | null = null): { o
   return opts.length >= 2 ? { options: opts, first: firstOpt, headings } : none
 }
 /** real text in the input box: the box's rows as captured (escapes kept), the prompt glyph and the box border left out, dim text left out */
-export function inputTyped(boxAnsi: string[]): boolean {
+export function inputTyped(boxAnsi: string[], strict = false): boolean {
   for (let k = 0; k < boxAnsi.length; k++) {
     let dim = false, text = ''
     const row = boxAnsi[k]!
@@ -235,8 +235,8 @@ export function inputTyped(boxAnsi: string[]): boolean {
       const ps = m[1] === '' ? ['0'] : m[1].split(/[;:]/)
       for (const p of ps) { if (p === '2') dim = true; else if (p === '0' || p === '22' || p === '') dim = false }
     }
-    let t = text.replace(/ /g, ' ').replace(/[│]/g, ' ').trim()
-    if (k === 0 || /^[❯>!]\s/.test(t) || t === '❯' || t === '>' || t === '!') t = t.replace(/^[❯>!](\s|$)/, '').trim()
+    let t = (strict ? text : text.replace(/[│]/g, ' ')).trim()
+    if (k === 0 || !strict && (/^[❯>!]\s/.test(t) || t === '❯' || t === '>' || t === '!')) t = t.replace(/^[❯>!](\s|$)/, '').trim()
     if (t) return true
   }
   return false
@@ -249,7 +249,7 @@ const REFUSAL_2 = [/^ {0,4}Session paused/m, /^ {0,4}(❯ +)?[0-9]\. Switch to (
 const CONFIRM = [/^ {0,4}(Switch model\?|Change effort level\?)/m, /❯\s*1\.\s*Yes/i, /No,\s*go\s*back/i]
 const FOOTER_ROWS = 12                                   // a footer is one of the last 12 non-blank rows (a task list or a retry line can sit under a menu)
 /** the program's facts of one screen: `visible` its rows (plain), `visibleAnsi` the same rows as captured (null: no escapes: input_typed unknown) */
-export function screenFacts(visible: string, visibleAnsi: string | null, st: Pick<Regions, 'has_input_box'>): ScreenFacts {
+export function screenFacts(visible: string, visibleAnsi: string | null, st: Pick<Regions, 'has_input_box'>, strictInput = false): ScreenFacts {
   const rows = String(visible ?? '').replace(/\n$/, '').split('\n').map(r => r.replace(/\s+$/, ''))
   const none: ScreenFacts = { menu_open: false, menu_kind: null, question: '', options: [], input_typed: null }
   if (st.has_input_box) {
@@ -259,7 +259,7 @@ export function screenFacts(visible: string, visibleAnsi: string | null, st: Pic
     rows.forEach((r, i) => { if (RULE.test(r)) idx.push(i) })
     const ansiRows = String(visibleAnsi).replace(/\n$/, '').split('\n').map(r => r.replace(/\s+$/, ''))
     if (idx.length < 2 || ansiRows.length !== rows.length) return none
-    return { ...none, input_typed: inputTyped(ansiRows.slice(idx[idx.length - 2]! + 1, idx[idx.length - 1]!)) }
+    return { ...none, input_typed: inputTyped(ansiRows.slice(idx[idx.length - 2]! + 1, idx[idx.length - 1]!), strictInput) }
   }
   const ne: number[] = []
   rows.forEach((r, i) => { if (r.trim()) ne.push(i) })

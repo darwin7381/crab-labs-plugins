@@ -21,7 +21,7 @@ export type PaneLook = {
   seq: number
   /** pane_current_command, pane_in_mode, pane_current_path */
   cmd: string; inMode: boolean; path: string
-  paneId?: string; panePid?: number; sessionName?: string
+  paneId?: string; panePid?: number; sessionName?: string; width?: number
   /** the visible rows, escapes stripped: `capture-pane -p` */
   visible: string
   /** the visible rows as captured, with escapes */
@@ -50,7 +50,7 @@ export function splitVisible(out: string, height: number): { scrollback: string;
 export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?: number; socket?: string } = {}): Promise<Snap | null> {
   const scrollback = o.scrollback ?? 60, timeoutMs = o.timeoutMs ?? 3000
   const pre = o.socket ? ['-S', o.socket] : []
-  const argv = [...pre, '-u', 'display-message', '-p', '-t', tmux, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}\t#{pane_height}\t#{pane_id}\t#{pane_pid}\t#{session_name}', ';',
+  const argv = [...pre, '-u', 'display-message', '-p', '-t', tmux, '#{pane_current_command}\t#{pane_in_mode}\t#{pane_current_path}\t#{pane_height}\t#{pane_id}\t#{pane_pid}\t#{session_name}\t#{pane_width}', ';',
     'capture-pane', '-p', '-e', ...(scrollback > 0 ? ['-S', `-${scrollback}`] : []), '-t', tmux]
   return new Promise(resolve => {
     let out = '', done = false
@@ -69,7 +69,7 @@ export function snapPaneLook(tmux: string, o: { scrollback?: number; timeoutMs?:
       const h = parseInt(head[3]!, 10)
       const ansi = splitVisible(out.slice(i + 1), h)
       end({ cmd: head[0]!.trim(), inMode: head[1] === '1', path: head[2] ?? '',
-        ...(head[4] ? { paneId: head[4], panePid: Number(head[5]), sessionName: head[6] } : {}), visibleAnsi: ansi.visible, visible: stripAnsi(ansi.visible),
+        ...(head[4] ? { paneId: head[4], panePid: Number(head[5]), sessionName: head[6], width: Number(head[7]) } : {}), visibleAnsi: ansi.visible, visible: stripAnsi(ansi.visible),
         text: stripAnsi(ansi.scrollback ? `${ansi.scrollback}\n${ansi.visible}` : ansi.visible) })
     })
   })
