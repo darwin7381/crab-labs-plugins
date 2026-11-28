@@ -29,19 +29,21 @@ prompt it's unnecessary, and mid-turn `Escape` **interrupts** claude's running r
 
 Telegram `/model X` atomically updates `model` in the workspace's `.cc-agent.json`. The supervisor reads that value on startup. The connector waits for the current turn to end and checks the input box again after clearing the draft. It accepts the Yes row for the requested model in both the older `Switch model?` dialog and the cached-conversation dialog in 2.1.332. A fresh conversation may apply the switch immediately.
 
-A status line below the input box confirms the active model. After two submissions without confirmation, the connector requests the same supervised restart as `/restart`. A pending switch survives a daemon restart. A local `/model` recorded in the main transcript becomes a registration change when the subsequent model call and status line agree. An unexplained change in the status line is corrected to the registered model.
+The main session's JSONL transcript confirms the active model. An executed local `/model` followed by its own matching `Set model to …` output is enough to confirm while messages are held at a usage limit. A later main-thread `api-request.params.model` or `assistant.message.model` also identifies the current model. The latest main call supersedes an earlier command result. Each Telegram submission records its position in the transcript so old commands, including ones in the same millisecond, cannot acknowledge a new request.
+
+A confirmed manual `/model` changes the registration. A main model change without a matching local command triggers a correction back to the registration. After two unconfirmed submissions the connector uses the supervised `/restart` path and waits for evidence from the restarted main. A pending switch survives a daemon restart.
 
 ## 4. Usage limit menus and the usage-wall reader
 
 The lanes owner checks the pane every second. The connector's model executor performs this check on agents with lanes disabled. Both select only **Stop and wait for limit to reset**. The driver rereads the live cursor and option label before pressing Enter.
 
-When the main pane's status line confirms a switch, the connector atomically replaces `~/.claude/usage-wall/<tmux key>.model.json` once. It uses the same `wallKey(tmux)` and `USAGE_WALL_DIR` override as the wall state file. The `model` field holds the API model ID, including an explicitly pinned snapshot. The `source` is `tg-model` for Telegram, `tmux-model` for a confirmed manual command, or `revert-to-registration` for a correction.
+When the main transcript confirms a switch, the connector atomically replaces `~/.claude/usage-wall/<tmux key>.model.json` once. It uses the same `wallKey(tmux)` and `USAGE_WALL_DIR` override as the wall state file. The `model` field holds the API model ID, including an explicitly pinned snapshot. The `source` is `tg-model` for Telegram, `tmux-model` for a confirmed manual command, or `revert-to-registration` for a correction.
 
 ```json
 {"model":"claude-opus-5-5","at":"2026-11-28T09:00:00.000Z","source":"tg-model"}
 ```
 
-`at` is the UTC confirmation time, in ISO 8601. It stays fixed across idle polls, repeated requests for the active model, and delivery retries. A later correction back to the same model gets its own confirmation time. The keeper uses the fact only when `at` is strictly later than the most recent wall. If the fact is missing, unreadable or stale, it checks the pane's status line.
+`at` is the timestamp of the confirming transcript record in ISO 8601 UTC. It stays fixed across idle polls, repeated requests for the active model, and delivery retries. A later correction back to the same model gets its own confirmation time. The keeper uses the fact only when `at` is strictly later than the most recent wall. The keeper reads this file for switch notifications. If a later main request contradicts the published model, the connector withdraws the obsolete fact while it reconciles the registration.
 
 ## 5. `/input` must stay verbatim
 
@@ -64,9 +66,11 @@ is itself a busy signal. The old paren-only regex judged a mid-turn 2.1.206 TUI 
 New TUI versions keep adding spinner glyphs — when busy-detection misbehaves, capture a
 live busy pane first and diff the markers.
 
-## 8. Model evidence in the pane
+## 8. Reading and driving the main pane
 
-The model status line belongs below the input box. A command echo or an old `Set model to …` line can reappear when Claude redraws a dialog. The connector confirms a registered switch using the footer and sends the owner one result with a stable Onsen message key.
+The connector binds the registered Claude PID to its tmux pane and targets that `%pane_id` for captures, keystrokes and limit menus. It verifies the pane PID and session name on each capture. Changing the active split or window leaves that binding intact. If the registered pane disappears or the main session is ambiguous, keystrokes wait.
+
+A complete quota footer immediately below the input box can prompt an earlier transcript poll. A bare model name, translated picker, wrapped prose or old command echo supplies no model evidence. The connector sends the owner one confirmed result with a stable Onsen message key.
 
 ## 9. (2.1.322) `/effort` saves a per-model default in the GLOBAL settings.json
 
