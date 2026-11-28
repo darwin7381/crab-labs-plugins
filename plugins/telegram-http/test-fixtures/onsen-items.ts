@@ -148,7 +148,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
         || (files != null && (!Array.isArray(files) || files.length > 20 || files.some(x => (typeof x !== 'string' && !Number.isInteger(x)) || !/^\d{1,18}$/.test(String(x).trim()))
           || new Set(files.map(x => String(x).trim().replace(/^0+(?=\d)/, ''))).size !== files.length)))
         return error(400, 'invalid_request')
-      call.result = b.result
+      call.result ??= b.result
       return detail(call)
     }
     if (path.endsWith('/batch')) return Response.json({ results: (b.items ?? []).map(() => ({ id: ++seq })) })
