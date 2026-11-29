@@ -1884,6 +1884,10 @@ function recordOnlyRow(ev: InEvent, v: WakeVerdict): Decision {
 
 /** Router: rules from router.json, in order, first match wins. No model call. */
 export async function routeEvent(ev: InEvent): Promise<Decision> {
+  // A v2 sender quotes an ordinary BTCC message as mesh-N so Core cannot file it as a Call result.
+  // The outbound/inbound maps and flood exemptions in both router versions use the decimal key.
+  if (ev.source === 'mesh' && ev.reply_to_id && /^mesh-[1-9]\d{0,17}$/.test(ev.reply_to_id))
+    ev.reply_to_id = ev.reply_to_id.slice(5)
   if (ev.onsen_items?.some(r => r.main)) {
     return routeMainItem(ev)
   }

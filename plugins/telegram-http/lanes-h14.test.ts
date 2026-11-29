@@ -126,6 +126,8 @@ test('002l D1: the answer to a question WE asked (reply_to = our outbound messag
   st.outbound['77001'] = { owner: a.lane!, thread: st.lanes[a.lane!].thread }               // Adam asked gus something (msg 77001)
   const c = await L.routeEvent(ev('mesh-rgus-3', 'gus', '回答你的問題：是 42', { reply_to_id: '77001' }))
   expect(c.rule).not.toBe('peer-flood'); expect(c.target).toBe('lane'); expect(c.lane).toBe(a.lane)
+  const quote = await L.routeEvent(ev('mesh-rgus-4', 'gus', 'ordinary quote without a thread', { reply_to_id: 'mesh-77001', no_reply: true }))
+  expect(quote.rule).not.toBe('peer-flood'); expect(quote.lane).toBe(a.lane)
   delete process.env.LANES_PEER_NEW_PER_MIN; delete process.env.LANES_PEER_MAX_OPEN
   await until(() => rows('lanes.jsonl').filter(r => r.kind === 'exit' && String(r.event).startsWith('mesh-rgus')).length >= 2, 12000)
 }, 20000)
