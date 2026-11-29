@@ -5927,8 +5927,12 @@ function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: s
     if (!e || ref && ref !== c.call && ref !== e.id && ref.replace(/^mesh-/, '') !== e.btcc_msg_id && source?.get('msg', ref)?.event !== e.id) return []
     return [{ call: c.call, reply_to: e.btcc_msg_id || e.id }]
   })
-  if (matches.length === 1) return matches[0]!
-  if (matches.length > 1) throw new Error('請寫明你要回覆的同行 Call；你手上的是 ' + heldDescription(calls))
+  // Bare held Call IDs are the identifiers in the error below. A mesh-N quote still selects
+  // the BTCC event if a different held Call happens to have that message number.
+  const named = matches.filter(m => m.call === ref)
+  const candidates = named.length ? named : matches
+  if (candidates.length === 1) return candidates[0]!
+  if (candidates.length > 1) throw new Error('請寫明你要回覆的同行 Call；你手上的是 ' + heldDescription(calls))
   if (ref) {
     // A delivery/event ID may name an ordinary message outside the current turn.
     const eventId = source?.get('msg', ref)?.event ?? ref

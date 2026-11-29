@@ -128,14 +128,14 @@ test('historical ownership resolves a held Call number for its caller and return
   const j = new Journal(join(f.dir, 'lanes', 'state.jsonl'), () => Date.parse(at))
   const held = ['424', '425'].map((call, i) => {
     const item = String(122 + i), event = 'item-' + item + '-v1'
-    j.write('event', event, 'open', { from: 'chiron', btcc_msg_id: String(12601 + i), onsen_items: [{ kind: 'call', onsen_item_id: item }] })
+    j.write('event', event, 'open', { from: 'chiron', btcc_msg_id: i === 0 ? '12601' : '424', onsen_items: [{ kind: 'call', onsen_item_id: item }] })
     return { call, event, item, claim: 'claim-' + item }
   })
   j.write('main', 'gen', 'in_turn', { pid: 1, prompt_id: 'main-turn', peer_claims: held })
   expect(() => savedMainCall('chiron', '', at, f.dir)).toThrow(/Call 424、Call 425/)
   expect(savedMainCall('chiron', '424', at, f.dir)).toMatchObject({ call: '424', reply_to: '12601' })
   expect(savedMainCall('eve', '424', at, f.dir)).toEqual({ reply_to: '424' })
-  expect(savedMainCall('chiron', 'mesh-424', at, f.dir)).toEqual({ reply_to: 'mesh-424' })
+  expect(savedMainCall('chiron', 'mesh-424', at, f.dir)).toEqual({ call: '425', reply_to: '424' })
 })
 
 test('a new claim grants one result key across repeated lookups, restarts and redelivery', () => {
