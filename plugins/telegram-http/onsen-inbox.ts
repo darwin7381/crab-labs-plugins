@@ -219,7 +219,7 @@ export class OnsenPuller {
     if (this.running) return
     this.running = true
     const n = this.o.inbox.pending.length
-    if (n) this.o.log('info', `onsen inbox: ${n} item(s) taken before the last stop and not yet handed on: handing them on first`)
+    if (n) this.o.log('info', `onsen inbox: ${n} item(s) taken before the last stop and not yet handed on: checking the member mode`)
     this.stopped = this.loop()
   }
   async stop(): Promise<void> { this.running = false; this.wake?.(); await this.stopped?.catch(() => {}) }

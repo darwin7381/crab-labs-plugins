@@ -1053,7 +1053,35 @@ test('other 409s from old pull still back off as errors', async () => {
   } finally { await pull.stop() }
 })
 
-test('after the switch the next pull round delivers and acks the pending prefix', async () => {
+test('first take rechecks the current legacy records every minute and starts once all are clear', async () => {
+  const r = rig(), warnings: string[] = [], intervals: number[] = [], changes: boolean[] = []
+  let wake: () => void = () => {}, rows = ['Call 41', 'inbox ACK seq 9–9']
+  const mode = new TakeMode('adam', r.client.request.bind(r.client), active => { changes.push(active) },
+    (m, level) => { if (level === 'warn') warnings.push(m) }, { stateDir: r.dir },
+    (fn, ms) => {
+      intervals.push(ms)
+      const timer = setTimeout(fn, ms)
+      wake = () => { clearTimeout(timer); fn() }
+      return timer
+    })
+  clean.push(() => mode.stop())
+  mode.beforeFirstTake = async () => rows
+  await mode.probe()
+  expect(mode.canReceive || mode.spoolReady).toBe(false)
+  expect(warnings[0]).toContain(rows.join('、'))
+  rows = ['Call 41']
+  wake()
+  await until(() => warnings.length === 2)
+  expect(warnings[1]).toContain('Call 41')
+  expect(intervals).toEqual([60_000, 60_000])
+  rows = []
+  wake()
+  await until(() => mode.canReceive)
+  expect(mode.spoolReady).toBe(true)
+  expect(changes).toEqual([false, true])
+})
+
+test('after the switch the pending pull prefix stays on disk until the old route is restored', async () => {
   const r = rig(), inbox = new OnsenInbox({ file: join(r.dir, 'inbox.json') })
   const handed: number[] = []
   let ready = false
@@ -1068,6 +1096,11 @@ test('after the switch the next pull round delivers and acks the pending prefix'
   await pull.once()
   ready = true
   r.f.advance(60_000)
+  await pull.once()
+  expect(handed).toEqual([])
+  expect(inbox.legacyPending()).toContain('inbox ACK seq 1–' + old.number)
+  expect(r.f.calls.filter(c => c.path === '/inbox/ack')).toHaveLength(0)
+  r.f.mode(409)
   await pull.once()
   expect(handed).toEqual([old.number])
   expect(r.f.calls.filter(c => c.path === '/inbox/ack').map(c => c.body)).toEqual([{ upto: old.number }])

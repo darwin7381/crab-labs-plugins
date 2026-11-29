@@ -533,12 +533,15 @@ export class OnsenClient {
   private scheduledFlights = new Map<string, Promise<void>>()
   private resultPuts = new Map<string, Promise<unknown>>()
   private scheduledRetry = new Map<string, number>()
+  private deferredResults(): Record<string, PendingResult> {
+    if (!this.deferredLegacy.size) return {}
+    const disk = this.readResults()
+    return Object.fromEntries([...this.deferredLegacy].filter(key => disk[key]).map(key => [key, disk[key]]))
+  }
   private saveScheduled(): void {
     mkdirSync(this.cfg.dir, { recursive: true, mode: 0o700 })
     const file = join(this.cfg.dir, 'scheduled-results.json'), tmp = file + '.' + process.pid + '.tmp'
-    const disk = this.deferredLegacy.size ? this.readResults() : {}
-    const deferred = Object.fromEntries([...this.deferredLegacy].filter(key => disk[key]).map(key => [key, disk[key]]))
-    writeFileSync(tmp, JSON.stringify({ ...this.scheduled, ...deferred }), { mode: 0o600 })
+    writeFileSync(tmp, JSON.stringify({ ...this.scheduled, ...this.deferredResults() }), { mode: 0o600 })
     renameSync(tmp, file)
   }
   private holdScheduled(claim: string, patch: { receipt?: ResultLine; completion?: ItemReport; noReceipt?: UnreceiptedSchedule }): boolean {
@@ -1158,8 +1161,7 @@ export class OnsenClient {
   async syncNow(force = false): Promise<void> {
     if (this.cfg.canSync?.() === false) return
     if (this.deferredLegacy.size) {
-      const disk = this.readResults()
-      for (const key of this.deferredLegacy) if (disk[key]) this.scheduled[key] = disk[key]!
+      Object.assign(this.scheduled, this.deferredResults())
       this.deferredLegacy.clear()
     }
     const jobs = new Map<string, Promise<void>>()
@@ -1198,7 +1200,7 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.completion || (entry.receipt && !entry.archived))
+    const active = Object.entries({ ...this.scheduled, ...this.deferredResults() }).filter(([, entry]) => entry.completion || (entry.receipt && !entry.archived))
     const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
     try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }
   }

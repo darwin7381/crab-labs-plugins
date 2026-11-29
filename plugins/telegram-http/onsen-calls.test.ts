@@ -200,7 +200,9 @@ describe('the spool: PUT /v1/calls/<id>/state', () => {
     expect(o.log).toEqual([])
     expect([old.spool, file].map(f => readFileSync(f, 'utf8'))).toEqual(before)
     writeFileSync(boot.cursorFile, JSON.stringify({ offset: Buffer.byteLength(before[0]!) }))
+    expect(boot.pendingBytes()).toBeGreaterThan(0)
     writeFileSync(file, '{}')
+    expect(boot.pendingBytes()).toBe(0)
     expect(boot.legacyPending()).toEqual([])
     ready = true
     await boot.syncNow(true)

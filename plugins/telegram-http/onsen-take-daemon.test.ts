@@ -1216,7 +1216,7 @@ test('first roamer handover preserves historical unsent spool bytes and keeps it
   })
   await waitFor(() => bot.polls.length > 0)
   expect((await fetch(d.base + '/healthz').then(r => r.json())).connector.on).toBe(false)
-  expect(d.log()).toContain('local roamer spool has ' + Buffer.byteLength(old) + ' unconfirmed bytes')
+  expect(d.log().split('\n').filter(s => s.includes('[warn]') && s.includes('舊路仍有在途：FIFO ' + Buffer.byteLength(old) + ' 未能辨識'))).toHaveLength(1)
   expect(readFileSync(join(d.state, 'onsen/spool.jsonl'), 'utf8')).toBe(old)
   expect(existsSync(join(d.state, 'onsen/cursor.json'))).toBe(false)
   expect(d.f.calls.filter(c => c.path.endsWith('/batch') || c.path.endsWith('/commands'))).toHaveLength(0)

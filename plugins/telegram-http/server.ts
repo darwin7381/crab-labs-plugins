@@ -461,8 +461,9 @@ if (ONSEN_TAKE_ON) {
 if (onsen) onsen.mayWithdrawKeepwarm = row => takeKeepwarm?.mayWithdraw(row) === true
 const pendingDrain = ROAMER && itemClaims?.pollOffset != null
 if (ROAMER && takeMode && !pendingDrain) await takeMode.probe()
-if (ROAMER) requireLocalBotToken()
-tg = ROAMER && !CONNECTOR
+// A take-only roamer may wait for the operator to drain its old spool without a local bot.
+if (ROAMER && !(takeMode?.active && takeMode.checking && !pendingDrain)) requireLocalBotToken()
+tg = ROAMER && !CONNECTOR && TOKEN
   ? new (await import('./roamer-telegram.ts')).RoamerTelegram({ token: TOKEN!, handover: itemClaims, ...(process.env.TELEGRAM_API_ROOT ? { apiRoot: process.env.TELEGRAM_API_ROOT } : {}), log })
   : null
 if (pendingDrain) await takeMode!.probe()
