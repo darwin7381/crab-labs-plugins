@@ -141,7 +141,7 @@ export const idemDelivery = (agent: string, chat: string, id: string | number, s
 export const idemStatus = (agent: string, ms: number, state: StatusState): string => `tg:${agent}:st:${ms}:${state}`
 
 // ------------------------------------------------------------------ who is sending (server.ts sets it around each send path)
-export type SendCtx = { sender: string; idemKey?: string; part?: number; parts?: number; richAttempt?: boolean; skip?: boolean
+export type SendCtx = { sender: string; idemKey?: string; requireAcceptance?: boolean; part?: number; parts?: number; richAttempt?: boolean; skip?: boolean
   /** WO-145: [what Telegram got, what Onsen records] pairs applied to the recorded text, in order (a page link with its one-time key → the link without) */
   redact?: Array<[string, string]>
   /** WO-172: the turn the message is sent in (the main's prompt id, a lane's run id; the observation's sessions[].turn.id); a notice of the daemon's
@@ -157,10 +157,11 @@ const als = new AsyncLocalStorage<SendCtx>()
 /** the author of a Telegram call made outside every named send path (server.ts records it all the same) */
 export const DEFAULT_CTX: SendCtx = { sender: 'system:daemon' }
 /** run `fn` with `sender` as the author of every Telegram call it makes; `extra` (WO-145): `redact` for the record */
-export function withSender<T>(sender: string, fn: () => T, extra?: Pick<SendCtx, 'redact' | 'turn_id' | 'file' | 'idemKey'>): T {
+export function withSender<T>(sender: string, fn: () => T, extra?: Pick<SendCtx, 'redact' | 'turn_id' | 'file' | 'idemKey' | 'requireAcceptance'>): T {
   const answering = als.getStore()?.answering                            // WO-197: inside a command the daemon answers, its turn goes on
   return als.run({ sender, ...(extra?.redact?.length ? { redact: extra.redact } : {}), ...(extra?.turn_id ? { turn_id: extra.turn_id } : {}),
-    ...(extra?.file ? { file: extra.file } : {}), ...(extra?.idemKey ? { idemKey: extra.idemKey } : {}), ...(answering ? { answering } : {}) }, fn)
+    ...(extra?.file ? { file: extra.file } : {}), ...(extra?.idemKey ? { idemKey: extra.idemKey } : {}),
+    ...(extra?.requireAcceptance ? { requireAcceptance: true } : {}), ...(answering ? { answering } : {}) }, fn)
 }
 /** WO-197 (round 3A): everything `fn` sends answers the person's message whose handling turn is `turn` (the daemon's own command, a permission reply) */
 export function withAnswering<T>(turn: string, fn: () => T): T {

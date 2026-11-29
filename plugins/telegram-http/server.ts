@@ -509,8 +509,14 @@ async function connectorAnswer(chat: string, text: string, keyboard?: InlineButt
   const ctx = Onsen.sendCtx()
   const sender = ctx?.sender && ctx.named !== false && !ctx.skip ? ctx.sender : 'system:control'
   const tf = where ? topicFields(where) : {}
-  const r = await connectorReply({ chat, sender, text, redact: [], rich: false, files: [], topic: tf.message_thread_id, turn_id: Onsen.turnOfCtx(ctx) })
-  if (where) sentIn(chat, r.ids.map(Number), tf)
+  try {
+    const r = await connectorReply({ chat, sender, text, redact: [], rich: false, files: [], topic: tf.message_thread_id, turn_id: Onsen.turnOfCtx(ctx) })
+    if (where) sentIn(chat, r.ids.map(Number), tf)
+  } catch (e) {
+    // Some callers have already acted (e.g. /clear). Replaying their input because the answer was refused would repeat the action.
+    if (ctx?.requireAcceptance) throw e
+    log('warn', `connector: answer in chat ${chat} not written into Onsen: ${e instanceof Error ? e.message : e}`)
+  }
 }
 /** the line a command's answer carries when its choice could not be asked as an Action: the handler's own typed form (a `/cmd <arg>` its text already
  *  names, e.g. /model's 「或手動 `/model <id>`」), else none */
@@ -555,8 +561,11 @@ async function applyKeyboardControl(ka: KeyboardAsk, h: Onsen.ActionHandle, c: O
   const here = ka.where                                                       // answered where the command was typed
   const reply = (msg: string, opts?: ReplyOptions) => sendTextWithMaybeKeyboard(ka.chat, msg, opts?.keyboard, here)
   let ok = true
-  try { await Onsen.withSender('system:control', () => runControlCallback(ka.datas[idx]!, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply)) }
-  catch (e) { ok = false; log('warn', `connector: the choice ${c.option_id} of action ${c.action_id} failed: ${e instanceof Error ? e.message : e}`) }
+  try {
+    const data = ka.datas[idx]!
+    await Onsen.withSender('system:control', () => runControlCallback(data, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply),
+      { requireAcceptance: data.startsWith('model:') })
+  } catch (e) { ok = false; log('warn', `connector: the choice ${c.option_id} of action ${c.action_id} failed: ${e instanceof Error ? e.message : e}`) }
   acts.applied(h, { at: new Date().toISOString() })
   log('info', `connector: action ${c.action_id} (a command's choice): option ${c.option_id} pressed in Onsen, done as a tap on it`)
   return ok
@@ -593,7 +602,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
     const send = () => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
     if (cmd !== '/model') return send()
     const idemKey = `c:${CONNECTOR_AGENT}:${chat}:model:${commandId || ref}:${stale ? 'stale' : ++notice}`
-    return Onsen.withSender('system:control', send, { idemKey })
+    return Onsen.withSender('system:control', send, { idemKey, requireAcceptance: true })
   }
   const name = user || userId
   if (item) {
