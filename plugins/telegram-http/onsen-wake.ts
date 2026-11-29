@@ -129,6 +129,7 @@ export function targetOf(row: Record<string, unknown>, ctx: Pick<RouteTapCtx, 'm
   if (t === 'lane') return `lane:${ctx.laneKind ?? 'unknown'}`
   if (t === 'ledger') return 'ledger'
   if (t !== 'main') return 'none'
+  if (row.batch === true) return 'main_after_step:batch'
   const m = ctx.main
   if (!m) return 'held:offline'
   if (m.state === 'idle') return m.offered ? 'main_after_step' : 'main_now'

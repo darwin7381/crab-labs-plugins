@@ -31,7 +31,7 @@ import { hhmmTaipei, personCanProbe } from './usage-wall.ts'
 export type MainWall = { walled: boolean; clearedMs: number | null; lastWallMs?: number | null; resets_at?: string | null }
 
 export type Notif = { method: string; params: unknown }
-export type ItemKind = 'joey' | 'peer' | 'alert' | 'digest' | 'handoff' | 'carry'
+export type ItemKind = 'joey' | 'peer' | 'alert' | 'digest' | 'handoff' | 'carry' | 'ledger_summary'
 export type Via = 'tg' | 'inbox'
 export type MainPhase = 'starting' | 'idle' | 'in_turn' | 'walled' | 'gone'
 export type StopCommand = { from: string; message_id: string }
@@ -805,12 +805,13 @@ export function createMain(E: MainEnv) {
   const SRC: Record<string, string> = { tg: 'telegram', inbox: 'agent-inbox' }
   function renderItem(r: Row): string {
     const m = metaOf(r.notif)
+    if (r.kind === 'ledger_summary') return contentOf(r)
     const attrs = Object.entries({ ...m, did: r.id }).filter(([, v]) => v != null && v !== '').map(([k, v]) => `${k}="${String(v).replace(/"/g, '&quot;')}"`).join(' ')
     return `<channel source="${SRC[r.via] ?? r.via}" ${attrs}>\n${contentOf(r).slice(0, BODY_MAX)}\n</channel>`
   }
   function renderPulled(rs: Row[]): string {
     // a notice (Onsen's mention item, kind mention on the lanes' own chat) is told as the digest is: only for the main to know
-    const isInfo = (r: Row): boolean => r.kind === 'digest' || metaOf(r.notif).kind === 'mention'
+    const isInfo = (r: Row): boolean => r.kind === 'digest' || r.kind === 'ledger_summary' || metaOf(r.notif).kind === 'mention'
     const info = rs.filter(isInfo), msgs = rs.filter(r => !isInfo(r))
     return ['〔交給主線｜這一回合進行中送到的訊息，交給你接著處理。來源已驗證（這段對話只收白名單裡的人，這就是 Joey 本人；mesh 訊息看 verified）。'
       + '照平常處理：問的就回答，交代的就照做（能馬上做的現在做，其餘接在手上這一步之後），Joey 用 reply 回，同事用 send_to_agent 回；已經處理過的不用重做。〕',
@@ -1578,7 +1579,7 @@ export function createMain(E: MainEnv) {
    *  the edit as a new message) */
   /** ids of items whose offer is on its way to the main right now (pump): never rewritten by an edit (Sonn #11516 point 1) */
   const inFlight = new Set<string>()
-  function replaceQueued(chat: string, messageId: string, rewrite: ((p: { content: string; meta: Record<string, string> }) => { content: string; meta: Record<string, string> }) | undefined, item?: import('./onsen-items.ts').ItemRef): string[] {
+  function replaceQueued(chat: string, messageId: string, rewrite: ((p: { content: string; meta: Record<string, string> }, ledgerItem?: string) => { content: string; meta: Record<string, string> }) | undefined, item?: import('./onsen-items.ts').ItemRef): string[] {
     const matches = (r: Row) => item ? r.onsen_items?.some((ref: import('./onsen-items.ts').ItemRef) => ref.onsen_item_id === item.onsen_item_id)
       : metaOf(r.notif).chat_id === chat && String(metaOf(r.notif).message_id ?? '') === messageId
     const rs = items(r => matches(r) && (item ? ['queued', 'offered', 'bound'].includes(r.state)
@@ -1587,8 +1588,8 @@ export function createMain(E: MainEnv) {
       const p = { ...((r.notif?.params ?? {}) as Record<string, any>) }
       const previous = item && (r.onsen_items as ItemRef[]).find(ref => ref.onsen_item_id === item.onsen_item_id)
       const updated = previous?.main && item && item.main === undefined ? { ...item, main: true, note: previous.note } : item
-      const nw = r.state === 'queued' && !inFlight.has(r.id) && rewrite?.({ content: String(p.content ?? ''), meta: { ...(p.meta ?? {}) } })
-      if (nw && updated?.note) nw.content = updated.note + '\n' + nw.content
+      const nw = r.state === 'queued' && !inFlight.has(r.id) && rewrite?.({ content: String(p.content ?? ''), meta: { ...(p.meta ?? {}) } }, r.kind === 'ledger_summary' ? r.event : undefined)
+      if (nw && updated?.note && r.kind !== 'ledger_summary') nw.content = updated.note + '\n' + nw.content
       J().write('msg', r.id, r.state, { ...(nw ? { notif: { ...r.notif, params: { ...p, ...nw } }, edited_in_queue: true } : {}),
         ...(item ? { onsen_items: r.onsen_items.map((ref: import('./onsen-items.ts').ItemRef) => ref.onsen_item_id === item.onsen_item_id ? updated : ref) } : {}) })
     }

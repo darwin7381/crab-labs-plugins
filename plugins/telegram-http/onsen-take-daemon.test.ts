@@ -2256,6 +2256,20 @@ test('SIGKILL and restart excludes a locally terminal claim from renewal and dra
   expect(d.f.calls.filter(c => c.path === '/v1/messages')).toHaveLength(1)
 }, 18000)
 
+test('a take summary keeps the full inbound payload beyond the channel text limit', async () => {
+  const d = await daemon()
+  const text = 'A long FYI\n' + 'x'.repeat(4500) + '\nlast line'
+  const row = d.f.add('long-fyi', 'call', { from: 'eve', payload: { text, no_reply: true, logged: true } })
+  const key = 'item-' + row.id + '-v' + row.version
+  const queued = () => d.journal().find(r => r.event === key && r.kind === 'ledger_summary')
+  await waitFor(() => !!queued())
+  expect(queued().notif.params.content.split('\n')).toEqual([expect.stringContaining(key)])
+  expect(queued().notif.params.content).not.toContain('A long FYI')
+  const records = readFileSync(join(d.lanes, 'ledger.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(records.find(r => r.refs?.summary_item === key)?.text).toBe(text)
+  expect(row.state).toBe('waiting')
+})
+
 test('a real peer hold leaves no M1 or lane reference; release starts a full peek', async () => {
   const d = await daemon({}, 200, root => {
     const path = join(root, 'peers.json')

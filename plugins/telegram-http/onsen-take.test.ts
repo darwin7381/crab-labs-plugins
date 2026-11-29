@@ -2876,3 +2876,140 @@ test('one receiver keeps its process UUID private for main, lane and roamer thro
     expect(JSON.stringify(sent)).not.toContain(sid)
   }
 })
+
+test('a thread stop hands the triggering Item to main once and the next main delivery carries a later call as one searchable line', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const originalDir = process.env.LANES_DIR, originalWakeDecide = process.env.LANES_WAKE_DECIDE
+  process.env.LANES_WAKE_DECIDE = ''
+  process.env.LANES_DIR = r.dir
+  const L = await import('./lanes.ts?take-thread-stop') as typeof import('./lanes.ts')
+  const sid = crypto.randomUUID(), thread = 'eve#t-1544'
+  const stamp = new Date().toISOString()
+  const notices: unknown[] = [], offers: any[] = []
+  const hook = (event: string, fields: object = {}) => L.__mainEvent({ event, pid: process.pid, session_id: sid, prompt_id: 'thread-stop', ...fields })
+  try {
+    writeFileSync(join(r.dir, 'router.json'), readFileSync(join(import.meta.dir, 'lanes-router.fleet.json')))
+    writeFileSync(join(r.dir, 'main-expected'), sid)
+    L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: r.dir, transcriptDir: r.dir, httpPort: 0, log: () => {},
+      authOk: () => false, mainStatus: () => ({ state: 'idle' }), registryNames: () => ['eve', 'sonn'], notifySession: async (_sid, n) => { offers.push(n); return true }, streamOpen: () => true })
+    L.__setMeshSend(async msg => { notices.push(msg); return { delivered: true, msgId: 300, text: 'sent' } })
+    L.useItemReceiver(r.receiver)
+    L.__noteMcpPid('mcp-main', process.pid)
+    await hook('SessionStart', { source: 'startup' })
+    L.__lanesState().threads[thread] = { id: thread, lane: 'main', peer: 'eve', hops: 6, tokens: 0, last: stamp, created: stamp }
+    const route = (row: InboxItem, fields: Partial<import('./lanes.ts').InEvent> = {}) => L.routeEvent({ id: row.id, source: 'mesh', from: row.from, verified: true, thread, hop: 7,
+      item_kind: row.kind === 'mail' ? 'peer_mail' : 'peer_call', line: row.kind === 'mail' ? 'mail' : 'call',
+      no_reply: row.payload.no_reply, ...fields,
+      text: row.payload.text.slice(0, 4000), ledger_text: row.payload.text, onsen_items: [itemRef(row)], meta: {}, notif: { method: 'notifications/claude/channel', params: { content: row.payload.text.slice(0, 4000) } } })
+
+    const first = r.f.add('at-limit', 'call', { from: 'eve', call_id: '401', payload: { text: 'one last question' } })
+    await L.lanesCommand('/lanes hold eve 15', 'joey')
+    const routes: string[] = []
+    const heldPeek = new ItemPeek(r.mode, L.itemIndex, async row => { routes.push((await route(row)).rule) }, () => true)
+    L.observeItemGates(() => heldPeek.reset())
+    try {
+      await heldPeek.poll()
+      expect(routes).toEqual(['peer-hold'])
+      expect(first.state).toBe('waiting')
+      expect(r.f.calls.some(c => c.path.endsWith('/take'))).toBe(false)
+      expect(L.itemIndex().has(first.id)).toBe(false)
+      expect(r.deadlines).toContain(new Date(L.__lanesState().holds!.eve!.until!).toISOString())
+      const before = r.f.calls.length
+      await L.lanesCommand('/lanes release eve', 'joey')
+      await until(() => routes.length > 1)
+      expect(routes).toEqual(['peer-hold', 'thread-gate'])
+      expect(r.f.calls.slice(before).filter(c => c.query.has('wait')).map(c => c.query.has('changed_after'))).toEqual([false])
+    } finally { L.observeItemGates(); heldPeek.stop() }
+    await r.sync()
+    expect(r.outcomes(first.id)).toEqual(['reassigned'])
+    expect(itemRef(first)).toMatchObject({ main: true, note: expect.stringContaining('hop 7') })
+    expect((await route(first)).target).toBe('main')
+    const delivery = () => L.__main().items(row => row.onsen_items?.[0].onsen_item_id === first.id)[0]
+    await until(() => delivery()?.state === 'offered')
+    await hook('UserPromptSubmit', { dids: [delivery()!.id] })
+    await r.sync()
+    expect(r.outcomes(first.id)).toEqual(['reassigned', 'in_session'])
+    await hook('Stop', { phase: 'final' })
+    r.f.advance(REGISTRY_SETTLE_MS + 1)
+    r.claims.statusRecord(sid, 'idle', () => 0, 0)
+    await r.sync()
+    expect(r.outcomes(first.id)).toEqual(['reassigned', 'in_session', 'completed'])
+
+    const body = '正文第一段\n' + '內文'.repeat(2500) + '\n最後一段'
+    const later = r.f.add('already-stopped', 'call', { from: 'eve', call_id: '402', payload: { text: body } })
+    const nOffers = offers.length
+    expect(await route(later)).toMatchObject({ rule: 'thread-gate', target: 'main', batch: true })
+    process.env.LANES_WAKE_DECIDE = 'adam'
+    L.__mainMailThread('201380')
+    const mailThread = L.__threadByKey('mail', '201380')!.id
+    L.__lanesState().threads[mailThread]!.stopped = 'hop limit'
+    const mail = takeMail(r)
+    expect(await route(mail, { thread: mailThread, refs: { conversation: '201380' }, reply_to_id: '201380' })).toMatchObject({ rule: 'wake:owner-mail-main/thread-gate', target: 'main', batch: true })
+    await L.__main().pump()
+    expect(offers).toHaveLength(nOffers)
+    expect([later.state, mail.state]).toEqual(['waiting', 'waiting'])
+    expect(r.outcomes(later.id)).toEqual([])
+    expect(notices).toHaveLength(1)
+
+    const key = 'item-' + later.id + '-v' + later.version
+    const rows = readFileSync(join(r.dir, 'routing.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    expect(rows.find(row => row.event === key)).toMatchObject({ target: 'main', batch: true, wake_target: 'main_after_step:batch' })
+    expect(L.ledgerQueryTool({ text: key })).toContain(body)
+    const edited = body + '\n編輯後的末行'
+    L.updateWaitingItem(itemRef(later), { content: edited, at: stamp })
+    expect(L.ledgerQueryTool({ text: key })).toContain(edited)
+    L.toMainForm({ id: 'lead', source: 'telegram', from: 'joey', text: '下一件事', meta: {},
+      notif: { method: 'notifications/claude/channel', params: { content: '下一件事' } } })
+    await until(() => offers.length > nOffers)
+    const { content, meta } = offers.at(-1).params
+    const lines = content.split('\n')
+    expect(lines.filter((line: string) => line.includes(key))).toEqual([expect.stringMatching(/^• .*｜分流器｜thread-gate｜來自 eve｜全文：ledger_query\(/)])
+    expect(lines.filter((line: string) => line.includes('wake:owner-mail-main/thread-gate'))).toEqual([expect.stringContaining('來自 sonn')])
+    expect(content).toContain('下一件事')
+    expect(content).not.toContain('正文第一段')
+    expect(content).not.toContain(replyBody)
+    expect(offers).toHaveLength(nOffers + 1)
+    await hook('UserPromptSubmit', { prompt_id: 'batch', dids: meta.did.split(',') })
+    await r.sync()
+    expect(r.outcomes(later.id)).toEqual(['in_session'])
+    await hook('Stop', { prompt_id: 'batch', phase: 'final' })
+    r.f.advance(REGISTRY_SETTLE_MS + 1)
+    r.claims.statusRecord(sid, 'idle', () => 0, 0)
+    await r.sync()
+    expect(r.outcomes(first.id)).toEqual(['reassigned', 'in_session', 'completed'])
+    expect(r.outcomes(later.id)).toEqual(['in_session', 'completed'])
+    expect(later.state).toBe('completed')
+    // Ruling 53: seeing the lookup line did not open or check the stored letter.
+    expect(r.outcomes(mail.id)).toEqual(['in_session', 'completed'])
+    expect(mail.events!.at(-1)?.kind).toBe('mail_unread')
+    expect(mail.state).toBe('waiting')
+    expect(Math.round((Date.parse(mail.not_before!) - Date.parse(mail.updated_at)) / 1000)).toBe(3600)
+    expect(r.f.mail.get('201384')!.readBy).toBeUndefined()
+    expect(r.f.calls.some(c => c.path === openPath)).toBe(false)
+    expect(r.claims.completed(mail.id)).toBe(false)
+
+    r.claims.stop()
+    const restored = new Claims(r.file, r.client, () => {}, () => {}, r.f.now)
+    clean.push(() => restored.stop())
+    restored.cutUnfinished()
+    expect(restored.completed(later.id)).toBe(true)
+    L.useItemReceiver(new ItemReceiver(r.mode, restored, () => {}))
+    r.client.watchItemReports(line => restored.replay(line), (...args) => restored.acknowledged(...args))
+    const routed: string[] = []
+    const peek = new ItemPeek(r.mode, L.itemIndex, async row => { routed.push(row.id); await route(row) }, () => true)
+    // A fresh waiting row makes the full peek return immediately.
+    const next = r.f.add('after-restart', 'call', { from: 'eve', payload: { text: 'new question' } })
+    try { await peek.poll() } finally { peek.stop() }
+    await r.sync()
+    expect(routed).toEqual([next.id])
+    expect(r.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(later.id))).toHaveLength(1)
+  } finally {
+    L.useItemReceiver(undefined)
+    L.__setMeshSend(null)
+    if (originalWakeDecide == null) delete process.env.LANES_WAKE_DECIDE
+    else process.env.LANES_WAKE_DECIDE = originalWakeDecide
+    if (originalDir == null) delete process.env.LANES_DIR
+    else process.env.LANES_DIR = originalDir
+  }
+})
