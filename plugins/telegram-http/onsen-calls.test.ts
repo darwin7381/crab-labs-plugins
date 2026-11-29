@@ -191,7 +191,8 @@ describe('the spool: PUT /v1/calls/<id>/state', () => {
     const receipt = { event: 'schedule', idem: 'legacy-804', call_id: null, run_id: '804',
       body: { result: { outcome: 'ok', body: { format: 'markdown', text: 'old text' } } } }
     const file = join(old.cfg.dir, 'scheduled-results.json')
-    writeFileSync(file, JSON.stringify({ legacy: { receipt } }))
+    // Older ledgers could mark a receipt archived without a confirmed direct PUT.
+    writeFileSync(file, JSON.stringify({ legacy: { receipt, archived: true } }))
     let ready = false
     const boot = new OnsenClient({ ...old.cfg, canSync: () => ready })
     const before = [old.spool, file].map(f => readFileSync(f, 'utf8'))

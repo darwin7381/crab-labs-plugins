@@ -111,7 +111,10 @@ export class TakeMode {
     }
     this.rememberMode(probe.take)
     if (!this.active) {
-      if (this.confirmedPull && this.inspected && this.inspectionFile) { unlinkSync(this.inspectionFile); this.inspected = false }
+      if (this.confirmedPull && this.inspected) {
+        if (this.inspectionFile) unlinkSync(this.inspectionFile)
+        this.inspected = false
+      }
       this.pause('mode probe: ' + (probe.status ? 'HTTP ' + probe.status : 'no response'), 60_000)
       return
     }

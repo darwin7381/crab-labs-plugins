@@ -163,6 +163,9 @@ function restoreResult(key: string, entry: PendingResult & { correctionRefused?:
 function legacyReceipt(r: ResultLine): boolean {
   return !('claim' in r && r.claim) && !(r.call_id && r.idem === 'call:' + r.call_id + ':result' && !r.body.state)
 }
+function pendingLegacyResult(entry: PendingResult): boolean {
+  return !!entry.receipt && legacyReceipt(entry.receipt) && entry.putStatus !== 200 && !(entry.putStatus === 404 && entry.archived)
+}
 function resultLabel(r: ResultLine): string {
   return [r.call_id && 'Call ' + r.call_id, 'run_id' in r && 'run ' + r.run_id, r.body.state, r.idem].filter(Boolean).join(' ')
 }
@@ -738,8 +741,7 @@ export class OnsenClient {
     }
     const disk = this.readResults()
     for (const [key, entry] of Object.entries(disk)) {
-      if (entry.receipt && !entry.archived && entry.putStatus !== 200 && legacyReceipt(entry.receipt))
-        pending.push('scheduled-results ' + key + ' ' + resultLabel(entry.receipt))
+      if (entry.receipt && pendingLegacyResult(entry)) pending.push('scheduled-results ' + key + ' ' + resultLabel(entry.receipt))
     }
     return pending
   }
@@ -835,7 +837,7 @@ export class OnsenClient {
     Object.assign(this.scheduled, this.readResults())
     let upgraded = false
     for (const [key, entry] of Object.entries(this.scheduled)) {
-      if (cfg.canSync && entry.receipt && legacyReceipt(entry.receipt) && !entry.archived && entry.putStatus !== 200) {
+      if (cfg.canSync && pendingLegacyResult(entry)) {
         this.deferredLegacy.add(key)
         delete this.scheduled[key]
         continue
@@ -1200,7 +1202,8 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    const active = Object.entries({ ...this.scheduled, ...this.deferredResults() }).filter(([, entry]) => entry.completion || (entry.receipt && !entry.archived))
+    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.completion || (entry.receipt && !entry.archived))
+    active.push(...Object.entries(this.deferredResults()).filter(([, entry]) => pendingLegacyResult(entry)))
     const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
     try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }
   }

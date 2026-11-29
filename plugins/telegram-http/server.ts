@@ -389,12 +389,13 @@ function meshAuth(url: string | null = null): Record<string, string> {
   return value ? { Authorization: `Bearer ${value}` } : {}
 }
 
+let takeMode: TakeMode | undefined
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
-  dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER, canSync: () => !takeMode || takeMode.spoolReady, takingItems: () => takeModeActive(takeMode), record: Onsen.recordFor(process.env, ONSEN_AGENT),
+  dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER,
+  canSync: ONSEN_TAKE_ON && !takeReason ? () => takeMode?.spoolReady === true : undefined, takingItems: () => takeModeActive(takeMode), record: Onsen.recordFor(process.env, ONSEN_AGENT),
   credential: () => credentialFor(ONSEN_BASE, () => readCredentialFile(telegramMeshFile)), credentialWhere: ONSEN_CRED_FILE || telegramMeshFile, log,
   joeyChat: () => { try { return String(loadAccess().allowFrom[0] ?? '') } catch { return '' } },
 })
-let takeMode: TakeMode | undefined
 let takeKeepwarm: LocalKeepwarm | undefined
 let itemPeek: ItemPeek | undefined
 let itemReceiver: ItemReceiver | undefined
