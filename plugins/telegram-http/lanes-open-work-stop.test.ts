@@ -129,19 +129,32 @@ test('missing Tasks directory permits final Stop and logs one warning', async ()
   expect(audit()).toEqual([])
 })
 
-test('an implicit background Agent exempts this main until its completion notice reaches the transcript', async () => {
+test('a Stop without a prompt ID checks the registered session and audits its retry without ending an unidentified turn', async () => {
   await start()
   task('1', 'pending')
+  await hook('UserPromptSubmit')
+  const state = mainState()
+  const noIds = { prompt_id: undefined, session_id: undefined }
+  expect((await hook('Stop', noIds)).reason).toContain('#1 工作1')
+  expect(await hook('Stop', { ...noIds, ...retry })).toBeNull()
+  expect(audit()).toEqual([{ at: expect.any(String), agent, open: ['1'], session }])
+  expect(mainState()).toEqual(state)
+})
+
+test('an implicit background Agent exempts this main until its completion notice reaches the transcript', async () => {
+  await start()
+  const list = 'desk.shared'
+  task('1', 'pending', {}, '工作1', list)
   const use = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Agent', id: 'launch', input: {} }] } }
   const result = { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'launch', content: 'launched' }] },
     toolUseResult: { status: 'async_launched', isAsync: true, agentId: 'child' } }
   const notice = '<task-notification><task-id>child</task-id><status>completed</status></task-notification>'
   for (const r of [use, result, { type: 'queue-operation', operation: 'enqueue', content: notice }]) appendFileSync(transcript, JSON.stringify(r) + '\n')
-  await allowed()
+  await allowed({}, list)
   expect(audit()).toEqual([])
   appendFileSync(transcript, JSON.stringify({ type: 'user', origin: { kind: 'task-notification' }, message: { content: notice } }) + '\n')
   prompt = randomUUID()
-  expect((await hook('Stop')).reason).toContain('#1 工作1')
+  expect((await hook('Stop', {}, list)).reason).toContain('#1 工作1')
 })
 
 test('a past ISO check reopens blocked work; a missing or unparseable check keeps it waiting', async () => {

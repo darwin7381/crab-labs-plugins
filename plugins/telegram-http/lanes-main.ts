@@ -991,24 +991,27 @@ export function createMain(E: MainEnv) {
         return got.length ? { additionalContext: renderPulled(got) } : {}
       }
       case 'Stop': {
-        if (!p) return {}
-        beginTurn(g, p)
+        if (p) beginTurn(g, p)
         const session = b.session_id || g.session_id
         if (b.phase !== 'final') {
-          const mp = pullable(g) ? mentionsNow() : null                                     // WO-181: only when something is pulled now
-          const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
-          if (currentGen() !== g || g.state !== 'in_turn' || g.prompt_id !== p) return {}
-          if (got.length) {
-            setMain(g, 'in_turn', { stop_held: true })
-            return { block: '這一輪先不要結束。' + renderPulled(got) }
+          if (p) {
+            const mp = pullable(g) ? mentionsNow() : null                                   // WO-181: only when something is pulled now
+            const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
+            if (currentGen() !== g || g.state !== 'in_turn' || g.prompt_id !== p) return {}
+            if (got.length) {
+              setMain(g, 'in_turn', { stop_held: true })
+              return { block: '這一輪先不要結束。' + renderPulled(got) }
+            }
           }
+          const openWork = E.openWorkStop?.check(session, (b.task_list_id ?? process.env.CLAUDE_CODE_TASK_LIST_ID) || session, p, b.stop_hook_active === true)
+          // A hook without a prompt ID still identifies the main's Tasks. Only a named turn can bind or finish deliveries.
+          if (!p) return openWork ? { block: openWork } : {}
           const t = turnWork(g, p)
           // 002q (M3), 002w (B): the main's turn may not end silently while it still owes what the turn works on, the rule the lane stop applies to a
           // lane: a Joey line, a peer's answer, a scheduler receipt, handed to it or open on what it owns. Code, no model, before the aids; over turnWork
           // (a turn that took in nothing is asked about the work it carries on). One hold per turn (owed_hold on the gen), naming each: the next Stop of
           // the same turn ends it, and what is still owed stays open on its event.
           const gen = J().get('main', g.id)!
-          const openWork = E.openWorkStop?.check(session, (b.task_list_id ?? process.env.CLAUDE_CODE_TASK_LIST_ID) || session, p, b.stop_hook_active === true)
           if (E.mainOwed && gen.owed_hold !== p) {
             const owed = E.mainOwed(t.events)
             if (owed.length) {
@@ -1026,6 +1029,8 @@ export function createMain(E: MainEnv) {
           return { items: its, outputs: outputs.get(p) ?? [], ...(w ? { context: { items: w.items, outputs: w.outputs } } : {}),
             turn: turnOf(J().get('main', g.id)!, p), ...(E.memory ? E.memory() : { proposals: [], curator: false }) }   // PL5: the memory gate's facts
         }
+        E.openWorkStop?.stopped(session, p)
+        if (!p) return {}
         { // 002v: the work this turn leaves for the next (the turn's items, or the outputs it adds to the work it carried on)
           const mine = items(r => r.gen === g.id && r.prompt_id === p && (r.state === 'bound' || r.state === 'done') && r.kind !== 'digest')
           const outs = outputs.get(p) ?? [], w = work.get(g.id)
@@ -1033,7 +1038,6 @@ export function createMain(E: MainEnv) {
             events: [...new Set(mine.map(r => String(r.event ?? '')).filter(Boolean))] })
           else if (w && outs.length) w.outputs = [...w.outputs, ...outs].slice(-12)
         }
-        E.openWorkStop?.stopped(session, p)
         E.itemReceiver?.()?.claims.finalStop(g.session_id, p)
         finish(r => r.gen === g.id && r.prompt_id === p, { received: 'stop' })      // WO-201 case 1; if the turn goes on (turn_continued) the mark says output was there
         releaseFailed()                                                              // WO-201 (point 4): the model answers: what failed turns left waiting goes
