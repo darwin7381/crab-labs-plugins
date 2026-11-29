@@ -54,6 +54,43 @@ function* linesBack(fd: number, size: number) {
   }
 }
 
+/** A native command writes its command-name/args followed by stdout. In 2.1.332
+ * /clear writes an empty system/local_command stdout in the *new* session. */
+export function controlOutput(path: string, sid: string, command: string, since: number, until: number): string | null {
+  if (basename(path) !== sid + '.jsonl') return null
+  const [name, ...args] = command.split(' ')
+  let fd: number
+  try { fd = openSync(path, 'r') } catch { return null }
+  try {
+    const size = fstatSync(fd).size
+    let output: { text: string; parent?: string } | undefined
+    for (const { start, text } of linesBack(fd, size)) {
+      if (size - start > 1024 * 1024) break
+      let r
+      try { r = JSON.parse(text) } catch { output = undefined; continue }
+      if (r?.sessionId !== sid || r.isSidechain || r.isApiErrorMessage || r.querySource && r.querySource !== 'repl_main_thread') continue
+      const local = r.type === 'system' && r.subtype === 'local_command' && r.level === 'info'
+      if (!local && r.type !== 'user' && r.type !== 'assistant') continue
+      const at = Date.parse(r.timestamp)
+      if (at < since) break
+      if (!Number.isFinite(at) || at > until) { output = undefined; continue }
+      const body = local ? r.content : r.message?.content
+      if (r.type === 'user' && typeof body === 'string' && output && (!output.parent || output.parent === r.uuid)) {
+        const cmd = /^<command-name>([^<]+)<\/command-name>\s*<command-message>[^<]*<\/command-message>\s*<command-args>([^<]*)<\/command-args>$/.exec(body)
+        if (cmd?.[1] === name && cmd[2] === args.join(' ')) {
+          if (name === '/clear') return output.text === '' ? '' : null
+          if (name === '/effort' && (/^Set effort level to `?(\w+)/i.exec(output.text)?.[1]?.toLowerCase() !== args[0]) &&
+              !(args[0] === 'auto' && /^Effort level set to auto\b/i.test(output.text))) return null
+          return output.text
+        }
+      }
+      const m = (local || r.type === 'user') && typeof body === 'string' && /^<local-command-stdout>([^<>]*)<\/local-command-stdout>$/.exec(body)
+      output = m ? { text: m[1]!.trim(), parent: r.parentUuid } : undefined
+    }
+  } finally { closeSync(fd) }
+  return null
+}
+
 function newestChange(fd: number, mark: Mark, from: number) {
   const sid = basename(mark.path, '.jsonl')
   let output: ModelChange | null = null, newest: ModelChange | null = null

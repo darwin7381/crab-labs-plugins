@@ -1,3 +1,4 @@
+import type { ControlWait } from './control-wait.ts'
 import { expect, test } from 'bun:test'
 import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -18,14 +19,14 @@ function setup() {
   const transcript = new MainModelTranscript(manifest, 'bot', path, e => { throw e })
   const main = { sessionId: 'main', pid: 101, transcript: path }
   const keys: string[] = [], messages: string[] = []
-  const ctx = { pid: main.pid, sessionId: main.sessionId, pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
+  const ctx = { pid: main.pid, sessionId: main.sessionId, transcript: path, pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
   const record = (label: string, at = new Date(Date.now() + 1)) => {
     const texts = ['<command-name>/model</command-name>', '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>']
     for (const content of texts) appendFileSync(path, JSON.stringify({ sessionId: 'main', type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
   }
-  const ctl = new MainModelControl({ main: () => ctx.bound ? { ...main, pid: ctx.pid, sessionId: ctx.sessionId, busy: ctx.busy } : null, look: async () => ctx.pane,
+  const ctl = new MainModelControl({ main: () => ctx.bound ? { ...main, pid: ctx.pid, sessionId: ctx.sessionId, transcript: ctx.transcript, busy: ctx.busy } : null, look: async () => ctx.pane,
     type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
-    key: async (p, k) => { expect(p).toBe('%7'); keys.push(k); ctx.press(k) }, idleMs: 2000, verifyMs: 600 }, transcript)
+    key: async (p, ...k) => { expect(p).toBe('%7'); keys.push(...k); k.forEach(ctx.press) }, idleMs: 2000, verifyMs: 600 }, transcript)
   const request = async (target = 'opus') => messages.push(await ctl.request(target))
   const override = () => JSON.parse(readFileSync(manifest, 'utf8')).model_override
   return { ctx, ctl, keys, messages, record, request, override, path }
@@ -45,8 +46,9 @@ test('a passive watch and TG arriving on the limit share the one stop, then type
 test('after one busy notice a draft, a menu or a lost main ends the request without typing', async () => {
   for (const next of [draft, snap(fixture('cc-05-model.ansi')), null]) {
     const f = setup(); f.ctx.busy = true
-    expect(await f.ctl.announcement('opus')).toEqual({ text: '正在換成 opus，正在等這個回合結束', proceed: true })
-    const done = f.request()
+    const done = f.ctl.command('/model opus', async (msg, wait) => {
+      expect(msg).toBe('正在換成 opus，正在等這個回合結束'); expect(wait).toBeDefined()
+    }).then(msg => f.messages.push(msg))
     await Bun.sleep(50)
     if (next) f.ctx.pane = next
     else f.ctx.bound = false
@@ -152,7 +154,6 @@ test('a fresh proof follows its verified main session even when the TUI reconnec
 test('synchronized input refuses before the receipt or before a later confirmation', async () => {
   const f = setup()
   f.ctx.pane = { ...idle, synchronized: true }
-  expect(await f.ctl.announcement('opus')).toEqual({ text: '這一格開著同步輸入，沒送', proceed: false })
   await f.request()
   expect(await f.ctl.dismissLimit()).toBe('synchronized')
   expect(f.keys).toEqual([])
@@ -162,4 +163,62 @@ test('synchronized input refuses before the receipt or before a later confirmati
   await g.request()
   expect(g.messages).toEqual(['這一格開著同步輸入，沒送'])
   expect(g.keys).toEqual(['/model opus', 'Enter'])
+})
+
+const queued = (cmd: string) => snap([
+  '❯ ' + cmd, '  ⎿  Queued · ctrl+x ctrl+s to send now', '✶ Working…',
+  '─'.repeat(70), '❯ \x1b[2mPress up to edit queued messages\x1b[0m', '─'.repeat(70), 'esc to interrupt',
+].join('\n'))
+
+test('forcing a waiting model types once and sends the native chord only after its queue appears', async () => {
+  const f = setup(), notices: string[] = []
+  f.ctx.busy = true
+  f.ctx.send = cmd => { f.ctx.pane = queued(cmd) }
+  f.ctx.press = k => { if (k === 'C-s') f.record('Fable 5.2') }
+  let button: ControlWait | undefined
+  const result = await f.ctl.command('/model claude-fable-5-2', async (text, wait) => {
+    notices.push(text); button = wait
+    expect(f.keys).toEqual([])
+    expect(wait!.press()).toBe(true)
+    expect(wait!.press()).toBe(false)
+  })
+  expect(notices).toEqual(['正在換成 claude-fable-5-2，正在等這個回合結束'])
+  expect(result).toBe('✅ 主對話已切換為 claude-fable-5-2')
+  expect(f.keys).toEqual(['/model claude-fable-5-2', 'Enter', 'C-x', 'C-s'])
+  expect(button!.press()).toBe(false)
+})
+
+test('an already queued clear sends only the chord and needs the new main transcript’s native output', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  f.ctx.send = cmd => { f.ctx.pane = queued(cmd) }
+  f.ctx.press = k => {
+    if (k !== 'C-s') return
+    f.ctx.sessionId = 'cleared'
+    f.ctx.transcript = join(f.path, '..', 'cleared.jsonl')
+    const at = new Date().toISOString()
+    const rows = [
+      { type: 'user', uuid: 'cmd', message: { content: '<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>' } },
+      { type: 'system', subtype: 'local_command', level: 'info', parentUuid: 'cmd', content: '<local-command-stdout></local-command-stdout>' },
+    ]
+    writeFileSync(f.ctx.transcript, rows.map(r => JSON.stringify({ ...r, timestamp: at, sessionId: 'cleared' })).join('\n') + '\n')
+    f.ctx.pane = idle
+  }
+  const result = await f.ctl.command('/clear', async (text, wait) => {
+    expect(text).toBe('/clear 已排隊，正在等這個回合結束')
+    expect(f.keys).toEqual(['/clear', 'Enter'])
+    wait!.press()
+  })
+  expect(result).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter', 'C-x', 'C-s'])
+})
+
+test('a changed pane, draft or a different queue cannot be forced by a late click', async () => {
+  for (const next of [draft, queued('/compact'), { ...idle, synchronized: true }, { ...idle, paneId: '%8' }]) {
+    const f = setup(); f.ctx.busy = true
+    f.ctx.send = cmd => { f.ctx.pane = queued(cmd) }
+    const result = await f.ctl.command('/clear', async (_msg, wait) => { f.ctx.pane = next; wait!.press() })
+    expect(f.keys).toEqual(['/clear', 'Enter'])
+    expect(result).not.toContain('✅')
+  }
 })
