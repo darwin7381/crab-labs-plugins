@@ -255,7 +255,7 @@ export interface LanesDeps {
 export type MainPicker = {
   capture: () => Promise<string>
   detect: (pane: string) => { key: string; title: string; options: string[] } | null
-  drive: (idx: number, key: string) => Promise<'ok' | 'gone' | 'stuck'>
+  drive: (idx: number, key: string) => Promise<'ok' | 'gone' | 'stuck' | 'unbound' | 'synchronized'>
   rearm: () => void
 }
 
@@ -679,34 +679,29 @@ function claudeAncestor(pid: number): number | null {
   }
   return null
 }
-/** the claude process at the other end of this request's connection. 002y (X-5): looked up once per connection (a keep-alive connection carries many
- *  requests; on a Mac one lookup is an lsof and a few ps calls): the answer is kept on the socket. A connection whose process was not found is asked
- *  again on its next request (unknown is not an answer). */
-const peerOfSocket = new WeakMap<object, number>()
-function callerClaudePid(req: IncomingMessage): number | null {
-  const sock = req.socket as object | undefined
-  const known = sock ? peerOfSocket.get(sock) : undefined
+/** The process holding the client socket of this request. The MCP observer can match
+ * a directly connected TUI against its interactive registry even if ps is unavailable. */
+const socketHolders = new WeakMap<object, number>()
+export function socketPeerPid(req: IncomingMessage, port: number): number | null {
+  const socket = req.socket
+  if (!socket?.remotePort) return null
+  const known = socketHolders.get(socket)
   if (known) return known
-  const port = req.socket?.remotePort
-  if (!port) return null
-  const pid = PROC.peerPid(port, D.httpPort)
+  const pid = PROC.peerPid(socket.remotePort, port)
+  if (pid) socketHolders.set(socket, pid)
+  return pid
+}
+const peerOfSocket = new WeakMap<object, number>()
+export function claudePidOf(req: IncomingMessage, port: number): number | null {
+  const known = req.socket && peerOfSocket.get(req.socket)
+  if (known) return known
+  const pid = socketPeerPid(req, port)
   const claude = pid ? claudeAncestor(pid) : null
-  if (claude && sock) peerOfSocket.set(sock, claude)
+  if (claude && req.socket) peerOfSocket.set(req.socket, claude)
   return claude
 }
-
-/** Onsen 1.45.1, read only: the claude process at the other end of a request to this daemon (`port`: the daemon's), in either mode (lanes off too): the
- *  same socket lookup as callerClaudePid, kept per connection (a second ask of a connection the lanes looked up already is free). null = not found */
-export function claudePidOf(req: IncomingMessage, port: number): number | null {
-  const sock = req.socket as object | undefined
-  const known = sock ? peerOfSocket.get(sock) : undefined
-  if (known) return known
-  const rp = req.socket?.remotePort
-  if (!rp) return null
-  const pid = PROC.peerPid(rp, port)
-  const claude = pid ? claudeAncestor(pid) : null
-  if (claude && sock) peerOfSocket.set(sock, claude)
-  return claude
+function callerClaudePid(req: IncomingMessage): number | null {
+  return D ? claudePidOf(req, D.httpPort) : null
 }
 /** server.ts calls this when an MCP session's SSE stream opens (req = that GET). */
 export function noteMcpSocket(sid: string, req: IncomingMessage): void {
@@ -4202,7 +4197,7 @@ export function pickContinueOption(options: string[]): number | null {
   const i = options.findIndex(label => PICK_WAIT.test(label) && !PICK_CONTINUE.test(label) && !NEVER_PICK.test(label))
   return i >= 0 ? i : null
 }
-export type MenuResult = { key: string; options: string[]; chose?: { idx: number; label: string }; result?: 'ok' | 'gone' | 'stuck' | 'error'; resurfaced: boolean }
+export type MenuResult = { key: string; options: string[]; chose?: { idx: number; label: string }; result?: 'ok' | 'gone' | 'stuck' | 'unbound' | 'synchronized' | 'error'; resurfaced: boolean }
 /** Look at the main's pane. drive=true: drive the passive wait option of a LIMIT menu (the pane must speak of a limit, so another menu that happens to
  *  say "continue" is not touched). A menu that is not driven, or did not clear, is re-armed for Joey. null = no pane, or no menu on it. */
 async function inspectMainMenu(drive: boolean, why: string): Promise<MenuResult | null> {
@@ -4219,7 +4214,7 @@ async function inspectMainMenu(drive: boolean, why: string): Promise<MenuResult 
   if (idx != null) {
     res.chose = { idx, label: pk.options[idx] }
     try { res.result = await mp.drive(idx, pk.key) } catch (e) { res.result = 'error'; D.log('warn', `lanes: driving the main's menu failed: ${e}`) }
-    if (res.result === 'stuck' || res.result === 'error') { mp.rearm(); res.resurfaced = true }
+    if (res.result === 'stuck' || res.result === 'unbound' || res.result === 'synchronized' || res.result === 'error') { mp.rearm(); res.resurfaced = true }
   } else { mp.rearm(); res.resurfaced = true }
   logos('lane.main_menu', { why, key: pk.key, options: pk.options, chose: res.chose ?? null, result: res.result ?? null, resurfaced: res.resurfaced })
   return res
@@ -4269,6 +4264,8 @@ export function mainMenuOwned(options: string[]): boolean {
 function menuSentence(m: MenuResult): string {
   const labels = m.options.map((l, i) => `${i + 1}. ${l}`).join('｜')
   if (m.chose && m.result === 'ok') return `主線停在一個選單（${labels}），已選「${m.chose.label}」，選單已收起。`
+  if (m.result === 'synchronized') return '這一格開著同步輸入，沒送。選項已再傳給你。'
+  if (m.result === 'unbound') return '認不出主對話那一格，沒按。選項已再傳給你。'
   if (m.chose && m.result === 'gone') return `主線停在一個選單（${labels}），要選「${m.chose.label}」時選單已經不在了（可能別處已經選掉），沒有動作。`
   if (m.chose) return `主線停在一個選單（${labels}），選了「${m.chose.label}」但選單還在，選項已再傳給你，請點一個。`
   return `主線停在一個選單（${labels}），我挑不出一個安全的選項（不碰要付費或換方案的），選項已再傳給你，請點一個。`

@@ -1156,18 +1156,32 @@ export class SharedCli {
 /** the claude processes this daemon has a stream with (offline not_connected). A stream's peer is looked up once (null = not found: counted as any pid,
  *  not found is no proof of absence); a pid stays connected 15 s after its last open stream (Claude Code's MCP reconnect closes the old one first) */
 export class Streams {
-  private peer = new Map<string, number | null>()
+  private peer = new Map<string, { claude: number | null; model: number | null }>()
   private at = new Map<number, number>()
   private anyAt = -Infinity
   constructor(readonly o: { open: () => Iterable<[string, boolean]>; graceMs?: number; now?: Now }) {}
-  note(sid: string, pid: number | null): void { this.peer.set(sid, pid) }
-  peerPid(sid: string): number | null { return this.peer.get(sid) ?? null }
+  note(sid: string, pid: number | null, holder: number | null = pid): void {
+    if (pid || holder) this.peer.set(sid, {claude: pid, model: pid ?? holder})
+    else this.peer.delete(sid)
+  }
+  /** Only live notification streams with a known Claude peer authorize model controls. */
+  modelPeers(live: (sid: string) => boolean): Set<number> {
+    const peers = new Set<number>()
+    for (const [sid, up] of this.o.open()) {
+      if (!up || !live(sid)) continue
+      const pid = this.peer.get(sid)?.model
+      if (!pid) return new Set()
+      peers.add(pid)
+    }
+    return peers
+  }
+  peerPid(sid: string): number | null { return this.peer.get(sid)?.claude ?? null }
   connected(pid: number): boolean {
     const now = (this.o.now ?? Date.now)(), open = new Set<string>()
     for (const [sid, up] of this.o.open()) {
       if (!up) continue
       open.add(sid)
-      const p = this.peer.get(sid)
+      const p = this.peer.get(sid)?.claude
       if (p == null) this.anyAt = now; else this.at.set(p, now)
     }
     for (const sid of [...this.peer.keys()]) if (!open.has(sid)) this.peer.delete(sid)
@@ -1177,7 +1191,7 @@ export class Streams {
 
 type Via = { via: 'files' | 'cli'; why: string; check: { at: string; agree: boolean; why: string | null } | null }
 export class Registry implements StatusSource {
-  private cache = new Map<string, { m: number; size: number; e: RegEntry | null; bad: boolean }>()
+  private cache = new Map<string, { m: number; size: number; e: RegEntry | null; bad: boolean; unknownControl: boolean }>()
   private v: Via = { via: 'files', why: '', check: null }
   private cliRead: RegEntry[] = []
   private watcher: FSWatcher | null = null
@@ -1235,7 +1249,7 @@ export class Registry implements StatusSource {
   /** the registry files now: a file is parsed again only when its mtime or size changed; one that is not JSON yet (written while read) keeps its last
    *  reading. `bad`: files of this workspace in another shape (1.48.3: still read as far as they go); `unsettled`: the pids of those younger than
    *  REG_SETTLE_MS, left out of the comparison with the CLI */
-  files(): { entries: RegEntry[]; bad: string[]; unsettled: Set<number> } {
+  files(forControl = false): { entries: RegEntry[]; bad: string[]; unsettled: Set<number> } {
     const entries: RegEntry[] = [], bad: string[] = [], seen = new Set<string>(), unsettled = new Set<number>()
     if (this.started && !this.watcher) this.watchDir()                  // the dir appeared after start (a first session on this machine), or the watch failed
     let names: string[] = []
@@ -1244,23 +1258,29 @@ export class Registry implements StatusSource {
       const f = join(this.o.dir, n)
       seen.add(f)
       let st: { mtimeMs: number; size: number }
-      try { st = statSync(f) } catch { continue }
+      try { st = statSync(f) } catch { if (forControl && this.alive(Number(n.slice(0, -5)))) unsettled.add(Number(n.slice(0, -5))); continue }
       let c = this.cache.get(f)
       if (!c || c.m !== st.mtimeMs || c.size !== st.size) {
         let j: any
-        try { j = JSON.parse(readFileSync(f, 'utf8')) } catch { if (c) entries.push(...(c.e ? [c.e] : [])); continue }
+        try { j = JSON.parse(readFileSync(f, 'utf8')) } catch { if (forControl && this.alive(Number(n.slice(0,-5)))) unsettled.add(Number(n.slice(0,-5))); else if (c?.e) entries.push(c.e); continue }
         const e = regEntry(j)
         const mine = typeof j?.cwd === 'string' && samePath(j.cwd, this.o.workspace)
         // only an interactive session can be the main: a lane's short-lived `claude -p` file in the same folder (other kind, other fields) must not send
         // the daemon to the CLI (1.47.0 on epeius: 83124.json, a few seconds' session, flipped the read to the CLI until the 10-min check)
-        c = { m: st.mtimeMs, size: st.size, e, bad: mine && mainCandidate(j ?? {}) && (!e || !REG_STATUSES.has(e.status) || typeof j.procStart !== 'string') }
+        const elsewhere = typeof j?.cwd === 'string' && j.cwd.trim().length > 0 && !mine
+        const unknownControl = !elsewhere && (!e || e.pid !== Number(n.slice(0, -5)) || !e.sessionId.trim() ||
+          !e.cwd.trim() || !e.kind.trim() || !REG_STATUSES.has(e.status))
+        c = { m: st.mtimeMs, size: st.size, e, unknownControl, bad: mine && mainCandidate(j ?? {}) && (!e || !REG_STATUSES.has(e.status) || typeof j.procStart !== 'string') }
         this.cache.set(f, c)
       }
       // a session that just started writes its file before every field is filled (seen 11-25 05:46Z: the lab main's 63377.json): a file younger than
       // REG_YOUNG_MS is not judged yet, it is read again on the next pass
-      if (c.bad && Date.now() - st.mtimeMs < REG_YOUNG_MS) { this.cache.delete(f); continue }
+      // A complete interactive identity can bind controls immediately. Claude 2.1.332
+      // on macOS can omit procStart on every status update, including when it opens its picker.
+      if (!forControl && c.bad && Date.now() - st.mtimeMs < REG_YOUNG_MS) { this.cache.delete(f); continue }
+      if (forControl && c.unknownControl && this.alive(Number(n.slice(0, -5)))) unsettled.add(Number(n.slice(0, -5)))
       if (c.e) entries.push(c.e)
-      if (c.bad) { bad.push(n); if (Date.now() - st.mtimeMs < REG_SETTLE_MS) unsettled.add(Number(n.slice(0, -5))) }
+      if (c.bad) { bad.push(n); if (!forControl && Date.now() - st.mtimeMs < REG_SETTLE_MS) unsettled.add(Number(n.slice(0, -5))) }
     }
     for (const f of [...this.cache.keys()]) if (!seen.has(f)) this.cache.delete(f)
     return { entries, bad, unsettled }
@@ -1334,6 +1354,30 @@ export class Registry implements StatusSource {
     return pickMain(entries, { workspace: this.o.workspace, tmux: this.o.tmux, sessionId: this.o.sessionId?.(), alive: p => this.alive(p) })
   }
   main(): RegEntry | null { return (this.lastMain = this.pick(this.entries())) }
+  /** Model evidence needs an identified main. A newer interactive sibling is not a tie-breaker. */
+  modelMain(expected: string | null, peers: ReadonlySet<number>, hook?: {sessionId: string; pid: number; transcript: string}):
+      (Pick<RegEntry, 'sessionId' | 'pid' | 'tmux'> & {transcript?: string; status?: string}) | null {
+    if (!peers.size || !expected && peers.size !== 1) return null
+    const files = this.files(true)
+    if (files.unsettled.size) return null
+    const eligible = (e: RegEntry) => peers.has(e.pid) && mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
+      (!expected || e.sessionId === expected) && (!this.o.tmux || !e.tmux || e.tmux.split(':')[0] === this.o.tmux) &&
+      this.alive(e.pid) && (!e.procStart || compareStart(this.startOf(e.pid) ?? '', e.procStart) !== false)
+    const matches = files.entries.filter(eligible)
+    if (hook) {
+      if (hook.sessionId !== expected || !peers.has(hook.pid) || !this.alive(hook.pid)) return null
+      const live = files.entries.find(e => e.pid === hook.pid)
+      if ((live && !eligible(live)) || matches.some(e => e.pid !== hook.pid)) return null
+      return { ...hook, ...(live?.tmux ? { tmux: live.tmux } : {}), ...(live ? { status: live.status } : {}) }
+    }
+    if (matches.length !== 1) return null
+    const main = matches[0]!
+    if (this.v.via === 'cli') {
+      const cli = this.cliRead.filter(eligible)
+      if (cli.length !== 1 || cli[0].pid !== main.pid || cli[0].sessionId !== main.sessionId) return null
+    }
+    return main
+  }
   /** M2 can adopt the status source's candidate only with positive process identity. The CLI can omit entrypoint,
    *  tmux and procStart. Confirm its selection against the same session file and a fresh OS read (pids can be reused). */
   mainForAdoption() {

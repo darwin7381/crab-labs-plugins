@@ -606,6 +606,56 @@ test('daemon handles a control at dispatch and immediately completes a re-served
   expect(d.journal().filter(l => l.onsen_items)).toHaveLength(0)
 })
 
+function modelItem(f: ReturnType<typeof fakeItems>, id: string, model: string) {
+  const row = f.add(id)
+  Object.assign(row.payload, { kind: 'command', text: '/model ' + model, sent_at: new Date().toISOString() })
+  return row
+}
+
+test('a refused Haiku notice closes its Item on the first claim, before the newer Opus command', async () => {
+  const { f } = await daemon()
+  const writes = () => f.calls.filter(c => c.path === '/v1/messages').map(c => c.body.body)
+  f.refusals.set('/v1/messages', [403])
+  const first = modelItem(f, 'first', 'haiku')
+  await waitFor(() => f.history.some(h => h.item_id === first.id))
+  expect(first.state).toBe('completed')
+  await waitFor(() => writes().length === 2)
+  const next = modelItem(f, 'next', 'opus')
+  await waitFor(() => next.state === 'completed' && writes().length === 4)
+  f.advance(5 * 60_000 + 1)
+  expect(writes()).toEqual(['正在換成 haiku', expect.stringContaining('沒送'), '正在換成 opus', expect.stringContaining('沒送')])
+  for (const row of [first, next]) {
+    expect(row.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
+    expect(f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['completed'])
+    expect(row).toMatchObject({ state: 'completed', not_before: null, failures: 0 })
+  }
+})
+
+for (const [path, status] of [['/v1/messages', 403], ['/v1/conversations/by-chat/1', 503]] as const) {
+  test(`a model Item finishes once when both replies encounter ${status} at ${path}`, async () => {
+    const { f } = await daemon({ ONSEN_BRIDGE_RETRY_MS: '10,20' })
+    f.refusals.set(path, Array(8).fill(status))
+    const first = modelItem(f, 'refused', 'haiku')
+    const writes = () => f.calls.filter(c => c.path === '/v1/messages')
+    await waitFor(() => f.history.some(h => h.item_id === first.id))
+    expect(first.state).toBe('completed')
+    await waitFor(() => f.calls.filter(c => c.path === path).length === 2)
+    expect(writes()).toHaveLength(status === 403 ? 2 : 0)
+    const before = writes().length
+    f.advance(60 * 60_000)
+    f.refusals.delete(path)
+    f.refusals.set('/v1/messages', [503])
+    const fresh = modelItem(f, 'fresh', 'haiku')
+    await waitFor(() => fresh.state === 'completed' && writes().length === before + 3)
+    const [retry, accepted, result] = writes().slice(before).map(c => c.body)
+    expect(retry).toEqual(accepted)
+    expect(accepted.body).toBe('正在換成 haiku')
+    expect(result.idem_key).not.toBe(accepted.idem_key)
+    expect(first.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
+    expect(first).toMatchObject({ state: 'completed', reason: null, failures: 0, not_before: null })
+  })
+}
+
 test('take uses the existing 30 s menu-owner heartbeat and removes only its own file on exit', async () => {
   const d = await daemon({ CHANNEL_BOT_TMUX_SESSION: 'wo213-test-pane' })
   const file = join(d.root, 'home', '.claude/lanes/menu-owner/wo213-test-pane.json')
