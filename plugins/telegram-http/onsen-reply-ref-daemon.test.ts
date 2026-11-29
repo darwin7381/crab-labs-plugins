@@ -14,7 +14,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { until, freePort } from './test-fixtures/tg-daemon.ts'
 
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
-let oldOnsen = false
+let oldOnsen = false, takeReady = true
 const sends: any[] = [], asked: any[] = []
 let seq = 0
 const callOf: Record<string, string> = { 'item-known-v1': '9', '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
@@ -39,6 +39,7 @@ beforeAll(async () => {
   tg = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname
     const b: any = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
+    if (path === '/healthz') return Response.json({ agent: 'adam', connector: { take_selected: true, take_ready: takeReady } })
     if (path === '/lanes/call-answered') {
       asked.push(b)
       if (b.to === 'chiron' && b.reply_to == null && !b.explicit_work) return Response.json({ reply_to: 'item-122-v1', call: '9' })
@@ -126,3 +127,16 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
   expect(await send({ line: 'call', to: 'eve', reply_to: '12601', text: '回 eve' })).toMatch(/^delivered/)
   expect(lastSend().refs?.call).toBeUndefined()                                             // the router names no Call of eve's
 }, 30000)
+
+test('the paired sender waits for confirmed take before sending a reply with its Call', async () => {
+  const before = sends.length
+  const reply = { to: 'chiron', text: 'checked', reply_to: '12601', no_reply: true, call: '424' }
+  takeReady = false
+  try {
+    expect((await laneSend(reply)).delivered).toBe(false)
+    expect(sends).toHaveLength(before)
+  } finally { takeReady = true }
+  expect((await laneSend(reply)).delivered).toBe(true)
+  expect(sends).toHaveLength(before + 1)
+  expect(lastSend().refs.call).toBe('424')
+})
