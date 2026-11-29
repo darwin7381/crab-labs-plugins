@@ -45,6 +45,8 @@ export class OpenWorkStop {
     this.release = undefined
     let open: OpenTask[]
     try { open = readOpenTasks(list, Date.now()) } catch (e) {
+      // No list yet (four of the seven mains had none on 11-29): nothing to check, and no warn on every Stop.
+      if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return
       this.warn(`open-work-stop: cannot read Tasks for ${JSON.stringify(list)}: ${e instanceof SyntaxError ? 'invalid JSON' : e}`)
       return
     }

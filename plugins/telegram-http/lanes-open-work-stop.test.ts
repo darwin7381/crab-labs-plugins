@@ -122,10 +122,10 @@ test('an unchanged active retry passes and appends exactly one audit row; subjec
   expect((await hook('Stop')).decision).toBe('block')
 })
 
-test('missing Tasks directory permits final Stop and logs one warning', async () => {
+test('missing Tasks directory permits final Stop without a warning (no list yet is normal)', async () => {
   await start()
   await allowed()
-  expect(warnings()).toHaveLength(1)
+  expect(warnings()).toHaveLength(0)
   expect(audit()).toEqual([])
 })
 
