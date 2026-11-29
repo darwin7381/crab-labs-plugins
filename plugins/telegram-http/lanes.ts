@@ -1,4 +1,3 @@
-import { peerResultKey } from './peer-results.ts'
 /**
  * lanes.ts — Parallel Awareness prototype (Genesis universe 002, DESIGN-002.md).
  *
@@ -5962,13 +5961,7 @@ export function savedMainCall(to: string, ref: string, at: string, stateDir: str
     throw new Error('missing peer claim evidence for the submitting turn ' + g.prompt_id)
   const held: (HeldCall & { claim?: string; event: string })[] = g?.state === 'in_turn' ? g.peer_claims ?? [] : []
   const bound = held.map(c => past.get('event', c.event)).filter((e): e is Row => !!e)
-  const reply = peerReply(to, ref, held, bound, past)
-  const match = held.find(c => reply?.call && c.call === reply.call)
-  if (match && reply) {
-    if (!match.claim) throw new Error('missing claim ID for Item ' + match.item)
-    reply.result = { at, idem: peerResultKey(match.item, match.claim) }
-  }
-  return reply
+  return peerReply(to, ref, held, bound, past)
 }
 
 function mainCallReply(to: string, replyTo: unknown, withKey = false): CallReply | null {
@@ -5977,9 +5970,10 @@ function mainCallReply(to: string, replyTo: unknown, withKey = false): CallReply
     const turn = mainTurn()
     const held = itemReceiver?.claims.callsInTurn('main', turn?.prompt) ?? []
     const reply = peerReply(to, ref, held, turn?.events ?? [])
-    const own = withKey && reply?.call ? held.find(c => c.call === reply.call) : undefined
-    const claim = own && itemReceiver?.claims.receipt?.(own.item)
-    if (own && claim && reply) reply.result = { at: new Date().toISOString(), idem: peerResultKey(own.item, claim) }
+    if (withKey && reply?.call) {
+      // Older paired inboxes use this field as their send key. Give each tool invocation its own.
+      reply.result = { at: new Date().toISOString(), idem: 'call:' + randomUUID() }
+    }
     return reply
   }
   const call = callAnswered(to, ref)

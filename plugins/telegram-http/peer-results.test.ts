@@ -48,7 +48,7 @@ test('the result ledger retains unknown ownership, then replays the same named w
   f.confirm()
   await client.syncNow(true)
   expect(f.writes).toHaveLength(1)
-  expect(f.writes[0]).toMatchObject({ to: 'atlas', dedupe: f.key, refs: { call: '37' }, no_reply: true, payload: { text: 'answer' } })
+  expect(f.writes[0]).toMatchObject({ to: 'atlas', dedupe: f.receipt.dedupe, refs: { call: '37' }, no_reply: true, payload: { text: 'answer' } })
   const before = f.lookups()
   client = f.start()
   await Promise.all([client.syncNow(true), client.syncNow(true)])

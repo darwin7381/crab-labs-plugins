@@ -18,6 +18,7 @@ let oldOnsen = false, takeReady = true
 let ownershipResponse: (() => Response) | undefined
 const mailbox: any[] = []
 const sends: any[] = [], asked: any[] = [], callLookups: string[] = []
+const stored = new Map<string, number>()
 let seq = 0
 const callOf: Record<string, string> = { 'item-known-v1': '9', '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
 let onsen: ReturnType<typeof Bun.serve>, tg: ReturnType<typeof Bun.serve>
@@ -56,7 +57,11 @@ beforeAll(async () => {
       sends.push(b)
       const bad = Object.keys(b.refs ?? {}).filter(k => !(oldOnsen ? REF_KEYS : [...REF_KEYS, 'call']).includes(k)).sort()
       if (bad.length) return Response.json({ detail: `unknown ${bad.length === 1 ? 'field' : 'fields'} ${bad.join(', ')} in refs; allowed: ${REF_KEYS.join(', ')}` }, { status: 400 })
-      return Response.json({ results: [{ to: b.to, seq: ++seq, duplicate: false, pulling: true }] })
+      const key = JSON.stringify([b.to, b.dedupe])
+      const prior = stored.get(key)
+      if (prior) return Response.json({ results: [{ to: b.to, seq: prior, duplicate: true, pulling: true }] })
+      stored.set(key, ++seq)
+      return Response.json({ results: [{ to: b.to, seq, duplicate: false, pulling: true }] })
     }
     return Response.json({ detail: 'no route' }, { status: 404 })
   } })
@@ -145,6 +150,21 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
   expect(await send({ line: 'call', to: 'eve', reply_to: '12601', text: '回 eve' })).toMatch(/^delivered/)
   expect(lastSend().refs?.call).toBeUndefined()                                             // the router names no Call of eve's
 }, 30000)
+
+// Independent review repro: a mixed-version TG can return the same claim key for all three lookups.
+test('a held Call keeps both parts of a split answer and a later send to the same peer', async () => {
+  const before = stored.size, start = sends.length
+  ownershipResponse = () => Response.json({ reply_to: '12601', call: '424', result: { idem: 'call:item:122:c1:result' } })
+  try {
+    for (const [text, args] of [['part 1/2', { reply_to: '12601' }], ['part 2/2', { reply_to: '12601' }],
+      ['unrelated follow-up', { because: 'new question' }]] as const) {
+      const r = await client!.callTool({ name: 'send_to_agent', arguments: { line: 'call', to: 'chiron', text, ...args } })
+      expect((r.content as any[])[0].text).toMatch(/^delivered/)
+    }
+    expect(stored.size - before).toBe(3)
+    expect(sends.slice(start, start + 2).map(s => [s.refs.call, s.payload.text])).toEqual([['424', 'part 1/2'], ['424', 'part 2/2']])
+  } finally { ownershipResponse = undefined }
+})
 
 test('an ordinary quote links the original without filing a result on an unheld Call', async () => {
   for (const [ref, wire] of [['702', 'mesh-702'], ['701', 'mesh-701'], ['999999999999999999', 'mesh-999999999999999999'],
