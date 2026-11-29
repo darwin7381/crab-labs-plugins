@@ -86,7 +86,7 @@ test('002w B, gap 9, path Stop hold: an answer to a peer handed to the main hold
 test('002w B, gap 8, path send_to_agent in a turn that took in nothing (mainSentInTurn): a delivered send meets the peer answer of the work it carries on (2a936a7: it answered nothing)', async () => {
   const p = P(); await hook('UserPromptSubmit', { prompt_id: p })
   await L.mainSentTo('eve', null, null, '可以，週三 14:00。', '8203', true)
-  expect(ob('mesh-8201', 'peer')).toMatchObject({ state: 'met', by: 'main', ref: '8203' })
+  expect(ob('mesh-8201', 'peer')).toMatchObject({ state: 'met', by: 'send_to_agent', ref: '8203' })
   await end(p)
 })
 
@@ -95,7 +95,7 @@ test('002w B, gap 9, path a send in a later turn (mainSentTo): an answer handed 
   const p1 = await turnWith([ev]); await end(p1)
   const p2 = await turnWith([await joey('8302', '今天還有什麼？')])                                   // a turn of its own items: eve's event is not in it
   await L.mainSentTo('eve', null, '8301', '週四可以給。', '8303', true)
-  expect(ob(ev, 'peer')).toMatchObject({ state: 'met', by: 'main (reply_to)', ref: '8303' })
+  expect(ob(ev, 'peer')).toMatchObject({ state: 'met', by: 'send_to_agent (reply_to)', ref: '8303' })
   await end(p2)
 })
 

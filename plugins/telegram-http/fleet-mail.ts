@@ -12,6 +12,7 @@
 // is whoever the credential says, never a name in the body. The wall never pushes: these tools are the
 // only way anything on it reaches an agent, and only when the agent asks.
 import { FLEET_TEXT, withOnsenFormat } from './fleet-text.ts'
+import { cardNeedsNoReply } from './mail-events.ts'
 import { recipientNote } from './onsen-inbox.ts'
 
 export const FLEET_INSTRUCTIONS = FLEET_TEXT
@@ -19,6 +20,36 @@ const TITLE_MAX = 50   // Joey TG chiron:1407: 50, and longer is cut by the serv
 const CUT_NOTE = `標題超過 ${TITLE_MAX} 字，已截短，完整標題在內容第一行。`
 
 export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<{ status: number; json: any }>
+/** The main mailbox's pre-send checks and post-delivery receipts for the TG daemon. Lane tools use their own adapter. */
+export function mainMailBtcc(btccMail: BtccCall, lanes: Pick<typeof import('./lanes.ts'), 'checkPeerSend' | 'noteMainOutbound' | 'noteMainMailChecked'>): BtccCall {
+  return async (method, path, body) => {
+    const send = method === 'POST' && path === '/api/mesh/mail/send'
+    const reply = method === 'POST' ? path.match(/^\/api\/mesh\/mail\/(\d+)\/reply$/) : null
+    if (!send && !reply) {
+      const r = await btccMail(method, path, body)
+      // WO-127 (item 6): the main checked a mail off itself: the router closes a card it did not answer (the hand-over, the reminder, open-handoffs.md)
+      const checked = method === 'POST' ? path.match(/^\/api\/mesh\/mail\/(\d+)\/check$/) : null
+      if (checked && r.status === 200) {
+        // Reading after the check preserves the main's unread/lane_read receipt, even for a card made before this TG journal.
+        const m = await btccMail('GET', `/api/mesh/mail/${checked[1]}`).catch(() => null)
+        const mail = m?.status === 200 ? m.json : null
+        const waived = mail && cardNeedsNoReply(mail.card, mail.no_reply === true, mail.decision, mail.note)
+        await lanes.noteMainMailChecked(Number(checked[1]), mail && !mail.from_lane ? (waived ? mail.from : null) : undefined)
+      }
+      return r
+    }
+    const b = (body ?? {}) as Record<string, unknown>
+    let to = send ? String(b.to ?? '').trim().toLowerCase() : ''
+    if (reply) { const m = await btccMail('GET', `/api/mesh/mail/${reply[1]}`).catch(() => null); to = m?.status === 200 && m.json?.from ? String(m.json.from).toLowerCase() : '' }
+    const text = [b.title, b.ask, b.body].filter(x => typeof x === 'string' && x).join('\n')
+    if (to) { const refused = await lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } } }
+    const r = await btccMail(method, path, body)
+    if (r.status === 200 && to && typeof r.json?.id === 'number')
+      await lanes.noteMainOutbound(undefined, undefined, undefined, to, text, reply ? reply[1] : undefined, r.json.stored === true || r.json.delivered === true, { line: 'mail', ref: `mail-${r.json.id}` })
+    return r
+  }
+}
+
 export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any }>
 export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) => Promise<string>
 export interface FleetDeps {
@@ -161,6 +192,7 @@ const CARD_PROPS = {
   recommend: { type: 'string', description: '你的建議，一句' },
   basis: { type: 'string', description: '建議的根據' },
   then: { type: 'string', description: '主線說好之後你會做什麼' },
+  no_reply: { type: 'boolean', description: '照卡做完不用回原寄件人' },
 }
 export const CARD_SCHEMA = { type: 'object', required: ['decide', 'recommend'], properties: CARD_PROPS }
 export const DECIDE_TOOL = {
@@ -438,7 +470,10 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       if (r.status !== 200) return text(`沒有記下：${errText(r)}`, true)
       const j = r.json
       const said = `#${id} 記下決定：${decisionText(j.decision, j.note)}。`
-      if (!deps.mailEvent) return text(`${said}車道沒開：照這個決定自己做完（回信、勾掉）。`)
+      if (!deps.mailEvent) {
+        const waived = cardNeedsNoReply(j.card, !j.from_lane && j.no_reply === true, j.decision, j.note)
+        return text(`${said}車道沒開：照這個決定自己做完（${waived ? '不用回信，' : '回信、'}勾掉）。`)
+      }
       const how = await deps.mailEvent(j).catch(() => 'queued' as const)
       const who = j.lane ? `${j.lane}${j.thread ? `（${j.thread}）` : ''}` : '分身'
       return text(how === 'handed' ? `${said}已交給 ${who} 接著做完，它會向 Joey 回報。`
@@ -446,8 +481,11 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
     }
     case 'decide_later': case 'mailbox_card': {
       if (deps.openBy !== 'lane' || !deps.lane) return text(`${name} 是車道的工具；主線直接決定，或寄信給自己。`, true)
-      const card = args.card && typeof args.card === 'object' ? args.card : null
-      if (!card) return text(`${name}: card 要填（decide、recommend 必填；facts、basis、then、deadline 選填）`, true)
+      const input = args.card && typeof args.card === 'object' ? args.card : null
+      if (!input) return text(`${name}: card 要填（decide、recommend 必填；facts、basis、then、deadline 選填）`, true)
+      // Both mailbox backends accept only the original boxes. Store the explicit instruction in the card the main will read.
+      const { no_reply, ...card } = input as Record<string, unknown>
+      if (no_reply === true) card.then = ['不用回信。', card.then].filter(Boolean).join('\n')
       const thread = args.thread ? String(args.thread).trim() : undefined
       if (name === 'decide_later') {
         const title = String(args.title ?? '').trim()

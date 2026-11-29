@@ -99,7 +99,7 @@ test('C2 server.ts: the agent-inbox not-main guard covers every inbox tool; the 
   expect(src).toContain("return [...INBOX_TOOLS, DECIDE_TOOL].some(t => t.name === name) || ['call', 'send_mail', 'feed_post'].includes(name)")   // WO-126: mailbox_decide is the main's
   const deps = src.slice(src.indexOf('function laneMainDeps('), src.indexOf('function laneMainDeps(') + 300)
   expect(deps).toContain('btcc: laneMailBtcc'); expect(deps).toContain('core: laneMainCore')
-  expect(src).toContain("await Lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } }")   // 1.34.2: a reply answers the mail
+  expect(src).toContain("const laneMailBtcc = mainMailBtcc(btccMail, Lanes)")   // 1.34.2: a reply answers the mail
   expect(src).toContain("await Lanes.checkPeerSend('main', 'the feed wall'")
   expect(src).toContain("handleFleetRpc(m, Lanes.LANES_ON ? laneMainDeps((m as any)?.params?.arguments ?? {}) : fleetDeps)")
   expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)")   // WO-124: the lane's open is 車道讀過; WO-126: the lane id
