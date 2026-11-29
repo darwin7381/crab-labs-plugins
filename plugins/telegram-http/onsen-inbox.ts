@@ -396,7 +396,7 @@ export type SendFacts = { refs?: { btcc_msg_id?: number; thread?: string; op?: s
     call?: string }; no_reply?: boolean }
 
 /** error: why it was not stored (only when stored is false) */
-export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; error?: string
+export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; error?: string; refusal?: NonNullable<Answer>
   /** WO-163 point 7 (Epeius; Chiron WO-164 point 7): the recipient's state as Onsen holds it, when /send answers it ({state, reporting, reported_s_ago,
    *  walled_until?, waiting_for?}); absent from an Onsen that does not send it */
   recipient?: Record<string, unknown> }
@@ -445,6 +445,7 @@ export class OnsenSender {
   /** POST /send; never throws. stored: Onsen has it (new or already had it); pulling (Onsen 0.9.1): the recipient's daemon asked for its inbox in the
    *  last 90 s, so it will take it; not pulling: it takes it when it polls again */
   async send(to: string, kind: SendKind, payload: Record<string, unknown>, dedupe: string | null, facts: SendFacts = {}): Promise<SendOutcome> {
+    let refusal: Answer = null
     try {
       const refs = facts.refs && Object.keys(facts.refs).length ? facts.refs : undefined
       // A bare reply_to_id can fill a Call even if Core builds its index after this send.
@@ -465,13 +466,14 @@ export class OnsenSender {
         const rec = stored.recipient ?? r?.json?.recipient
         return { stored: true, duplicate, pulling, ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
       }
+      if (r && r.status >= 400 && r.status < 500) refusal = r
       throw new Error(r ? `HTTP ${r.status}${r.json?.detail ? ` ${String(r.json.detail).slice(0, 120)}` : ''}` : 'no mesh credential')
     } catch (e) {
       this.stats.failed++
       this.stats.last_error = `${e instanceof Error ? e.message : e}`.slice(0, 200)
       const now = this.o.now ? this.o.now() : Date.now()
       if (now - this.warnAt > 300_000) { this.warnAt = now; this.o.log('warn', `onsen send: ${kind} to ${to} not written to Onsen (${this.stats.last_error})`) }
-      return { stored: false, duplicate: false, pulling: false, error: this.stats.last_error ?? 'not stored' }
+      return { stored: false, duplicate: false, pulling: false, error: this.stats.last_error ?? 'not stored', ...(refusal && { refusal }) }
     }
   }
 }

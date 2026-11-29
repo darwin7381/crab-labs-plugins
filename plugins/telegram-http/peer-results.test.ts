@@ -7,7 +7,7 @@ import { PeerResultHandoff, peerResultKey, type PeerResult } from './peer-result
 
 const clean: string[] = []
 afterEach(() => { for (const dir of clean.splice(0)) rmSync(dir, { recursive: true, force: true }) })
-function fixture() {
+function fixture(permanent = false) {
   const dir = mkdtempSync(join(tmpdir(), 'peer-result-'))
   clean.push(dir)
   const handoff = new PeerResultHandoff(join(dir, 'admissions'))
@@ -24,12 +24,13 @@ function fixture() {
       return ref === '712' ? { call: '37', reply_to: ref, result: { at, idem: key } } : { reply_to: ref }
     } }, fetch: (async (_url, init) => {
       writes.push(JSON.parse(String(init?.body)))
+      if (permanent) return Response.json({ detail: 'unknown ref' }, { status: 400 })
       // Core committed the write but the daemon did not receive its acknowledgement.
       if (writes.length === 1) return Response.json({ detail: 'connection lost' }, { status: 503 })
       return Response.json({ results: [{ to: receipt.to, seq: 3, duplicate: true }] })
     }) as typeof fetch })
   const read = () => JSON.parse(readFileSync(join(dir, 'scheduled-results.json'), 'utf8'))
-  return { handoff, receipt, key, start, writes, read, lookups: () => lookups,
+  return { dir, handoff, receipt, key, start, writes, read, lookups: () => lookups,
     recover: () => { available = true }, confirm: () => { ready = true } }
 }
 
@@ -70,4 +71,19 @@ test('an unheld quote in the result ledger can leave while take is waiting', asy
   expect(f.writes[0]).toMatchObject({ dedupe: f.receipt.dedupe, no_reply: true, payload: { reply_to_id: 'mesh-713', no_reply: true } })
   expect(f.writes[0].refs?.call).toBeUndefined()
   expect(f.read()).toEqual({})
+})
+
+test('a permanently refused handoff is archived and a restart does not resend it', async () => {
+  const f = fixture(true)
+  f.handoff.put(f.receipt)
+  f.recover()
+  f.confirm()
+  await f.start().syncNow(true)
+  await f.start().syncNow(true)
+  expect(f.writes).toHaveLength(1)
+  expect(f.read()).toEqual({})
+  const rejected = join(f.dir, 'rejected-peer-results')
+  expect(JSON.parse(readFileSync(join(rejected, readdirSync(rejected)[0]!), 'utf8'))).toMatchObject({
+    peer: { dedupe: f.receipt.dedupe }, status: 400, error: 'HTTP 400 unknown ref',
+  })
 })

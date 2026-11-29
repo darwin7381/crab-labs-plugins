@@ -168,6 +168,16 @@ test('a held Call keeps both parts of a split answer and a later send to the sam
   } finally { ownershipResponse = undefined }
 })
 
+test('a permanent refusal of a named result is returned directly to the main', async () => {
+  ownershipResponse = () => Response.json({ reply_to: '12601', call: '424', result: { idem: 'call:item:122:c1:result' } })
+  oldOnsen = true
+  try {
+    const r = await client!.callTool({ name: 'send_to_agent', arguments: { line: 'call', to: 'chiron', reply_to: '12601', text: 'result' } })
+    expect(r.isError).toBe(true)
+    expect((r.content as any[])[0].text).toContain('HTTP 400')
+  } finally { ownershipResponse = undefined; oldOnsen = false }
+})
+
 test('an ordinary quote links the original without filing a result on an unheld Call', async () => {
   for (const [ref, wire] of [['702', 'mesh-702'], ['701', 'mesh-701'], ['999999999999999999', 'mesh-999999999999999999'],
     ['mesh-701', 'mesh-701'], ['m-prompt-8', 'm-prompt-8'], ['item-93-v1', 'item-93-v1']] as const) {

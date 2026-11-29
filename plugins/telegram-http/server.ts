@@ -2664,7 +2664,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     if (extra?.quote && !extra.call) payload.reply_to_id = extra.quote
     const unresolved = extra?.result && !extra.call
     const o = unresolved ? null : await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
-    if (extra?.result && !o?.stored) {
+    if (extra?.result && !o?.stored && !(o?.refusal && Onsen.refusedForGood(o.refusal))) {
       const ref = extra.quote ?? String(replyTo ?? '')
       try {
         peerHandoff(INBOX_SELF).put({ to: target, ref, at: extra.result.at, dedupe: onsenKey, payload, facts,

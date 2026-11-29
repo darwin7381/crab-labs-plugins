@@ -636,7 +636,17 @@ export class OnsenClient {
     const facts = { ...peer.facts, refs: { ...peer.facts.refs, ...(call && { call }) }, no_reply: true }
     const payload = { ...peer.payload, no_reply: true, reply_to_id: reply_to }
     const outcome = await sender.send(peer.to, 'peer_call', payload, idem, facts)
-    if (!outcome.stored) { this.scheduledRetry.set(key, Date.now() + 5000); return }
+    if (!outcome.stored) {
+      if (!outcome.refusal || !refusedForGood(outcome.refusal)) {
+        this.scheduledRetry.set(key, Date.now() + 5000)
+        return
+      }
+      const dir = join(this.cfg.dir, 'rejected-peer-results')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const path = join(dir, encodeURIComponent(key) + '.json')
+      writeResultFile(path, { peer, error: outcome.error, status: outcome.refusal.status })
+      this.cfg.log('error', `onsen: peer result for ${peer.to} refused (${outcome.error}), saved to ${path}`)
+    }
     delete this.scheduled[key]
     this.scheduledRetry.delete(key)
     this.saveScheduled()
