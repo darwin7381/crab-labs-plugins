@@ -2,7 +2,7 @@ import { ControlWait, WaitButtonUnavailable } from './control-wait.ts'
 import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
-import { MainModelTranscript, controlOutput, matchesModel, selection, submittedQueue, validModel } from './model-transcript.ts'
+import { MainModelTranscript, controlOutput, matchesModel, nextMainRequest, selection, submittedQueue, validModel } from './model-transcript.ts'
 
 type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; queued?: string }
 type Pane = Screen & { id: string }
@@ -193,9 +193,16 @@ export class MainModelControl {
   }
 
   private async execute(command: string, notice: ControlNotice, beforeType: () => void): Promise<string> {
-    const wait = new ControlWait()
     const main = this.io.main()
     const model = command.startsWith('/model ') ? command.slice(7) : null
+    const press: { main?: ModelMain; read?: ReturnType<typeof nextMainRequest> } = {}
+    const wait = new ControlWait(() => {
+      if (!model) return
+      const at = Date.now(), current = this.io.main()
+      if (!current || current.pid !== main?.pid) return
+      press.main = current
+      press.read = nextMainRequest(current.transcript, current.sessionId, at)
+    })
     const effort = command.startsWith('/effort ')
     const deferred = model !== null || effort || command.startsWith('/codex:setup ')
     const starting = model !== null ? '正在換成 ' + model : '正在執行 ' + command
@@ -251,6 +258,9 @@ export class MainModelControl {
       ownsInput = true
       beforeType()
       const submittedMain = bound.main
+      const direct = bound.pane.kind === 'busy' && press.main?.sessionId === submittedMain.sessionId &&
+        press.main.transcript === submittedMain.transcript && (!press.main.paneId || press.main.paneId === bound.pane.id)
+        ? press.read : undefined
       const ownQueue = submittedQueue(submittedMain.transcript, submittedMain.sessionId, command)
       const beforeScreen = description
       const sentAt = Date.now()
@@ -278,9 +288,17 @@ export class MainModelControl {
         }
         if (model !== null) {
           const seen = this.transcript.read(now.transcript)
-          if (seen && seen.at > sentAt && seen.at <= deadline) {
+          if (seen && !seen.requestRef && seen.at > sentAt && seen.at <= deadline) {
             if (matchesModel(model, seen)) return '✅ 主對話已切換為 ' + seen.id
             lastModel = seen.id
+          }
+          const reply = same && !sentNow && direct?.(deadline)
+          if (reply && (!seen || seen.at <= sentAt)) {
+            if (matchesModel(model, reply)) {
+              this.transcript.confirmRequest(now.transcript, reply)
+              return '✅ 主對話已切換為 ' + reply.id
+            }
+            lastModel = reply.id
           }
         } else if (command !== '/clear' || followingClear) {
           const output = controlOutput(now.transcript, now.sessionId, command, sentAt, deadline)
@@ -314,7 +332,7 @@ export class MainModelControl {
             answered = true
             await this.choose(now, live, s => Date.now() < deadline && correct(s))
           }
-        } else if (wait.requested && (live.kind === 'blocked' || live.kind === 'busy' && !live.writable)) break
+        } else if (wait.requested && !direct && (live.kind === 'blocked' || live.kind === 'busy' && !live.writable)) break
         if (Date.now() >= deadline) break
         await Bun.sleep(Math.min(200, deadline - Date.now()))
       }

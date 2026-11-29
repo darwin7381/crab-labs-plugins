@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { appendFileSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MainModelTranscript, matchesModel, selection } from './model-transcript'
+import { MainModelTranscript, matchesModel, nextMainRequest, selection } from './model-transcript'
 
 const command = '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>'
 const output = (label: string) => '<local-command-stdout>Set model to `' + label + '` and saved as your default for new sessions</local-command-stdout>'
@@ -131,4 +131,34 @@ test('a restored pair, a new inode with an old tail and an event at daemon start
   expect(f.file().model_override).toBe('claude-sonnet-5-5')
   appendFileSync(f.path, pair('Opus 5.5', f.boot + 3))
   expect(t.read(f.path)?.id).toBe('claude-sonnet-5-5')
+})
+
+test('a direct switch pairs the local request ID across partial writes and ignores unrelated assistants', () => {
+  const f = fixture(), model = 'claude-fable-5-2', at = f.boot + 10, deadline = at + 90
+  const read = nextMainRequest(f.path, 'main', f.boot)
+  const stamp = new Date(at).toISOString()
+  const request = { type: 'api-request', sessionId: 'main', timestamp: stamp, querySource: 'repl_main_thread', params: { model }, id: 'local' }
+  const assistant = { type: 'assistant', sessionId: 'main', timestamp: stamp, requestRef: 'local', message: { model } }
+  const append = (r: object) => appendFileSync(f.path, JSON.stringify(r) + '\n')
+  append({ ...request, id: 'stale', timestamp: new Date(f.boot - 1).toISOString() })
+  append({ ...request, id: 'subagent', agentId: 'lane' })
+  append({ ...request, id: 'compact', querySource: 'compact' })
+  const line = JSON.stringify(request)
+  appendFileSync(f.path, line.slice(0, -2))
+  expect(read(deadline)).toBeNull()
+  appendFileSync(f.path, line.slice(-2) + '\n')
+  for (const fields of [{ sessionId: 'other' }, { isSidechain: true }, { isApiErrorMessage: true }, { agentId: 'lane' },
+    { querySource: 'compact' }, { requestRef: 'stale' }, { requestRef: undefined, requestId: 'local' },
+    { message: { model: 'other' } }, { timestamp: new Date(deadline + 1).toISOString() }]) append({ ...assistant, ...fields })
+  expect(read(deadline)).toBeNull()
+  append(assistant)
+  expect(read(deadline)?.id).toBe(model)
+})
+
+test('a main request already in flight at the press cannot confirm when its assistant arrives', () => {
+  const f = fixture(), model = 'claude-fable-5-2', meta = { sessionId: 'main', timestamp: new Date(f.boot).toISOString() }
+  appendFileSync(f.path, JSON.stringify({ ...meta, type: 'api-request', querySource: 'repl_main_thread', id: 'old', params: { model } }) + '\n')
+  const read = nextMainRequest(f.path, 'main', f.boot + 1)
+  appendFileSync(f.path, JSON.stringify({ ...meta, timestamp: new Date(f.boot + 2).toISOString(), type: 'assistant', requestRef: 'old', message: { model } }) + '\n')
+  expect(read(f.boot + 100)).toBeNull()
 })

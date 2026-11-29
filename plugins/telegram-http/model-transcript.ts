@@ -1,4 +1,4 @@
-// Only Claude Code's successful /model output in the registered main JSONL changes the override.
+// Model selection evidence from the registered main JSONL.
 import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
@@ -28,7 +28,7 @@ export function matchesModel(value: string, seen: Selection): boolean {
 }
 
 type Mark = { path: string; ino: number | null; size: number }
-export type ModelChange = Selection & { start: number; at: number }
+export type ModelChange = Selection & { start: number; at: number; requestRef?: string }
 
 function transcriptMark(path: string): Mark {
   try { const s = statSync(path); return { path, ino: s.ino, size: s.size } }
@@ -75,6 +75,54 @@ export function submittedQueue(path: string, sid: string, command: string): () =
         found = true
       }
       return found ? 'ours' : 'pending'
+    } finally { closeSync(fd) }
+  }
+}
+
+/** Observe the first main request after this click. Claude's local api-request.id
+ * is the assistant's requestRef (the provider's requestId is a different ID). */
+export function nextMainRequest(path: string, sid: string, pressedAt: number) {
+  let before: Mark
+  try { before = transcriptMark(path) } catch { return () => null }
+  let scanned = before.size, inode = before.ino
+  let request: { ref: string; model: string; at: number } | undefined
+  let reply: ModelChange | null = null
+  let invalid = basename(path) !== sid + '.jsonl'
+  return (until: number): ModelChange | null => {
+    if (invalid) return null
+    const end = transcriptMark(path)
+    if (inode !== null && inode !== end.ino || end.size < scanned) { invalid = true; return null }
+    if (end.size === scanned || end.ino === null) return reply
+    inode = end.ino
+    const fd = openSync(path, 'r')
+    try {
+      if (fstatSync(fd).ino !== inode) { invalid = true; return null }
+      // JSONL writes can span polls. Advance only over complete rows and keep
+      // just the request/response metadata while restoring append order.
+      const batch: { request: boolean; ref: string; model: string; at: number; start: number }[] = []
+      const from = scanned
+      for (const { start, next, text } of linesBack(fd, end.size)) {
+        if (start < from) break
+        scanned = Math.max(scanned, next)
+        let r
+        try { r = JSON.parse(text) } catch { continue }
+        if (!r || r.sessionId !== sid || r.isSidechain || r.agentId || r.isApiErrorMessage) continue
+        const at = Date.parse(r.timestamp)
+        if (!(at >= pressedAt && at <= until)) continue
+        if (r.type === 'api-request' && r.querySource === 'repl_main_thread') {
+          batch.push({ request: true, ref: r.id, model: r.params?.model, at, start })
+        } else if (r.type === 'assistant' && (!r.querySource || r.querySource === 'repl_main_thread')) {
+          batch.push({ request: false, ref: r.requestRef, model: r.message?.model, at, start })
+        }
+      }
+      for (const row of batch.reverse()) {
+        if (row.request) request ??= row
+        else if (request && request.at > pressedAt && typeof request.ref === 'string' && request.ref && row.ref === request.ref &&
+            row.at >= request.at && validModel(request.model) && validModel(row.model) && request.model === row.model) {
+          reply ??= { id: row.model, default: false, at: row.at, start: row.start, requestRef: request.ref }
+        }
+      }
+      return reply
     } finally { closeSync(fd) }
   }
 }
@@ -166,6 +214,16 @@ export class MainModelTranscript {
       if (this.pending && this.apply(this.pending)) this.pending = null
       return hit
     } catch (e) { this.report(e); return this.mark?.path === path ? this.current : null }
+  }
+
+  // Called only for the sender's verified direct switch, after reading the
+  // bound transcript. Ordinary assistant records never change the override.
+  confirmRequest(path: string, hit: ModelChange) {
+    if (this.mark?.path !== path || this.current && this.current.at >= hit.at) return
+    this.current = hit
+    this.acceptedAt = hit.at
+    this.pending = hit
+    this.read(path)
   }
 
   private scan(path: string, history: boolean): ModelChange | null {

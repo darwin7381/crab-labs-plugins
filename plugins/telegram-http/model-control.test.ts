@@ -276,6 +276,109 @@ test('2.1.332 can show a mid-turn model toast without a queue or transcript rece
   expect(f.override()).toBe('previous')
 })
 
+const fable = 'claude-fable-5-2'
+const modelToast = 'Set model to Fable 5.2 and saved as your default for new sessions'
+
+function modelExchange(path: string, model: string, ref: string, at: number, sid = 'main') {
+  const append = (r: object) => appendFileSync(path, JSON.stringify({ sessionId: sid, ...r }) + '\n')
+  append({ type: 'api-request', querySource: 'repl_main_thread', id: ref, params: { model }, timestamp: new Date(at).toISOString() })
+  return () => append({ type: 'assistant', requestRef: ref, message: { role: 'assistant', model },
+    timestamp: new Date(Math.max(at, Date.now())).toISOString() })
+}
+
+test('the mid-tool button waits for the next main request and its own assistant, and restores the machine default', async () => {
+  const f = setup()
+  const dir = mkdtempSync(join(tmpdir(), 'send-now-settings-')), settings = join(dir, 'settings.json')
+  writeFileSync(settings, JSON.stringify({ model: 'opus', theme: 'dark' }))
+  const config = process.env.CLAUDE_CONFIG_DIR, scope = process.env.CHANNEL_BOT_MODEL_SCOPE
+  process.env.CLAUDE_CONFIG_DIR = dir
+  process.env.CHANNEL_BOT_MODEL_SCOPE = 'session'
+  try {
+    const { configureMainModel, forwardSharedTuiSlash } = await import('./channel-bot-control.ts?send-now-default') as typeof import('./channel-bot-control.ts')
+    const binding = new MainPaneBinding('')
+    const keys: string[] = []
+    binding.look = async () => f.ctx.pane
+    const confirmed = Promise.withResolvers<void>()
+    binding.sendKeys = async (_id, ...k) => {
+      keys.push(...k)
+      if (k[0] === '/model ' + fable) f.ctx.pane = confirm('Fable 5.2')
+      else {
+        writeFileSync(settings, JSON.stringify({ model: fable, theme: 'light' }))
+        f.ctx.pane = snap([modelToast, '─'.repeat(70), '❯ ', '─'.repeat(70), 'esc to interrupt'].join('\n'))
+        confirmed.resolve()
+      }
+    }
+    const model = configureMainModel(() => ({ pid: 101, paneId: '%7', sessionId: 'main', transcript: f.path, busy: true }),
+      binding, join(f.path, '..', '.cc-agent.json'), e => { throw e })
+    const staleReply = modelExchange(f.path, fable, 'in-flight', Date.now() - 1000)
+    const result = Promise.withResolvers<string>()
+    const replies: string[] = []
+    await forwardSharedTuiSlash('/model ' + fable, process.env.CHANNEL_BOT_TMUX_SESSION ?? '', async (text, opts) => {
+      replies.push(text)
+      if (!opts?.wait) { result.resolve(text); return }
+      expect(opts.keyboard).toEqual([[{ text: '⚡ 立即執行', callback_data: 'control-now' }]])
+      expect(opts.wait.press()).toBe(true)
+    })
+    await confirmed.promise
+    staleReply()
+    const reply = modelExchange(f.path, fable, 'after-button', Date.now() + 1)
+    await Bun.sleep(240)
+    expect(replies).toEqual(['正在換成 ' + fable + '，正在等這個回合結束'])
+    expect(f.override()).toBe('previous')
+    reply()
+    expect(await result.promise).toBe('✅ 主對話已切換為 ' + fable)
+    expect(keys).toEqual(['/model ' + fable, 'Enter', 'Enter'])
+    expect(f.override()).toBe(fable)
+    expect((await model.current())?.id).toBe(fable)
+    expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ model: 'opus', theme: 'light' })
+  } finally {
+    if (config === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = config
+    if (scope === undefined) delete process.env.CHANNEL_BOT_MODEL_SCOPE
+    else process.env.CHANNEL_BOT_MODEL_SCOPE = scope
+  }
+})
+
+test('when the tool ends naturally the native receipt confirms the switch and retires the button', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  f.ctx.send = () => f.record('Fable 5.2')
+  let button: ControlWait | undefined
+  const result = await f.ctl.command('/model ' + fable, async (_text, wait) => { button = wait; f.ctx.busy = false })
+  expect(result).toBe('✅ 主對話已切換為 ' + fable)
+  expect(f.keys).toEqual(['/model ' + fable, 'Enter'])
+  expect(button!.press()).toBe(false)
+})
+
+test('a matching exchange without a press cannot verify an ordinary /model request', async () => {
+  const f = setup()
+  f.ctx.send = () => modelExchange(f.path, fable, 'without-press', Date.now() + 1)()
+  await f.request(fable)
+  expect(f.messages[0]).toStartWith('沒換成')
+  expect(f.messages[0]).toEndWith('請再送一次 `/model ' + fable + '`')
+  expect(f.override()).toBe('previous')
+})
+
+for (const change of ['wrong model', 'session', 'pid', 'pane'] as const) {
+  test('a pressed /model requires a resend after ' + change, async () => {
+    const f = setup()
+    f.ctx.busy = true
+    f.ctx.send = () => {
+      if (change === 'session') f.ctx.sessionId = 'cleared'
+      if (change === 'pid') f.ctx.pid++
+      if (change === 'pane') f.ctx.pane = { ...idle, paneId: '%9' }
+      const path = join(f.path, '..', f.ctx.sessionId + '.jsonl'), at = Date.now() + 1
+      modelExchange(path, change === 'wrong model' ? 'claude-opus-5-5' : fable, 'first', at, f.ctx.sessionId)()
+      modelExchange(path, fable, 'later', at + 2, f.ctx.sessionId)()
+    }
+    const result = await f.ctl.command('/model ' + fable, async (_msg, wait) => { wait!.press() })
+    expect(result).toStartWith('沒換成')
+    expect(result).toEndWith('請再送一次 `/model ' + fable + '`')
+    expect(f.keys).toEqual(['/model ' + fable, 'Enter'])
+    expect(f.override()).toBe('previous')
+  })
+}
+
 test('an already queued clear sends only the chord and needs the new main transcript’s native output', async () => {
   const f = setup()
   f.ctx.busy = true
