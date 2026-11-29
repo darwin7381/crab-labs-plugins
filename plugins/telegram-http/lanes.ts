@@ -2385,7 +2385,7 @@ function mailDecision(ev: InEvent): Decision {
   const card = ev.card && Object.keys(ev.card).length ? ev.card : wait?.card
   const peer = ev.mail_from ?? wait?.from
   const noReply = cardNeedsNoReply(card, wait?.item !== 'lane_item' && (ev.mail_no_reply === true || wait?.no_reply === true), ev.decision, ev.note)
-  if (noReply) meetCardAnswer(m, peer, 'mailbox_decide', origin, wait)
+  if (noReply) meetCardAnswer(m, peer, origin, wait)
   const thread = ev.thread ?? wait?.thread ?? (origin?.thread as string | undefined) ?? null
   let lane = thread && S.threads[thread]?.lane ? S.lanes[S.threads[thread].lane!] : undefined
   lane ??= (ev.lane ? S.lanes[String(ev.lane)] : undefined) ?? (origin?.lane ? S.lanes[String(origin.lane)] : undefined)
@@ -2531,7 +2531,7 @@ function handBackBlock(tok: RunTok, lane: Lane): string {
 function meetMailAnswer(mailId: number, peer: string | null | undefined, tool: 'mailbox_reply' | 'mailbox_decide' | 'mailbox_check' | 'reply_agent',
   ref = String(mailId), fromMain = true): string[] {
   if (!Number.isSafeInteger(mailId) || mailId <= 0) return []
-  const by = tool === 'mailbox_reply' || tool === 'reply_agent' ? tool : 'decision card no_reply'
+  const by = tool === 'mailbox_check' ? `main (mailbox_check #${mailId})` : tool === 'mailbox_decide' ? 'decision card no_reply' : tool
   const met: string[] = []
   for (const e of events.rows(r => r.state === 'open')) {
     for (const o of events.mainObs(e.id)) {
@@ -2546,30 +2546,28 @@ function meetMailAnswer(mailId: number, peer: string | null | undefined, tool: '
   return met
 }
 /** A lane item has its own mailbox ID. Its ref identifies the originating peer request. Its envelope always says no_reply. */
-function meetCardAnswer(m: number, peer: string | null | undefined, tool: 'mailbox_decide' | 'mailbox_check', origin?: Row, wait?: Wait): void {
-  if (wait?.item !== 'lane_item') { meetMailAnswer(m, peer, tool); return }
+function meetCardAnswer(m: number, peer: string | null | undefined, origin?: Row, wait?: Wait): void {
+  if (wait?.item !== 'lane_item') { meetMailAnswer(m, peer, 'mailbox_decide'); return }
   if (!origin || origin.class !== 'peer') return
   for (const o of events.mainObs(origin.id)) {
     if (o.kind === 'peer' && o.to === String(origin.from).toLowerCase())
-      events.set(origin.id, o.id, { state: 'met', by: 'decision card no_reply', ref: String(m) }, { tool })
+      events.set(origin.id, o.id, { state: 'met', by: 'decision card no_reply', ref: String(m) }, { tool: 'mailbox_decide' })
   }
 }
 /** item 6: a card checked off without a decision: by the main (/lanes/mail-checked, its mailbox_check) the matter is closed: the hand-over, the Joey line and
- *  an explicitly waived peer answer are met, it leaves .lanes/open-handoffs.md, the due sweep has nothing left to remind of. By the mail lane: the card
+ *  a peer's answer the main owed on it are met, it leaves .lanes/open-handoffs.md, the due sweep has nothing left to remind of. By the mail lane: the card
  *  waits no more. Returns how many events had it. */
-export function mailChecked(m: number, by: string, noReplyTo?: string | null): number {
+export function mailChecked(m: number, by: string): number {
   if (D?.role !== 'tg' || !events || !decisionsOn() || !(m > 0)) return 0
-  if (by === 'main' && noReplyTo) meetMailAnswer(m, noReplyTo, 'mailbox_check')
+  if (by === 'main') meetMailAnswer(m, null, 'mailbox_check')
   let n = 0
   for (const e of events.rows(r => waitsOf(r).some(w => w.mail_id === m && pendingWait(w)))) {
-    const card = waitsOf(e).find(w => w.mail_id === m && pendingWait(w))!
-    if (by === 'main' && noReplyTo === undefined && cardNeedsNoReply(card.card, card.item === 'card' && card.no_reply === true))
-      meetCardAnswer(m, card.from, 'mailbox_check', e, card)
     const waits = waitsOf(e).map(w => w.mail_id === m && pendingWait(w) ? { ...w, checked: { by, at: nowIso() } } : w)
     const main_ = by === 'main', still = waits.some(pendingWait)
     if (main_ && !still) {
-      // Handling the matter meets the hand-over and the Joey line. Peer answers require their own receipt.
-      const owed = events.mainObs(e.id).filter(o => o.kind === 'joey').map(o => o.id)
+      // what the main owed on it (the hand-over, the Joey line and a peer's answer handed to it) is met by its own handling; a scheduler receipt is not (only
+      // the scheduler's own completion meets that)
+      const owed = events.mainObs(e.id).filter(o => o.kind !== 'receipt').map(o => o.id)
       events.set(e.id, o => (o.kind === 'main' && o.state === 'open') || owed.includes(o.id), { state: 'met', by: `main (mailbox_check #${m})` })
     }
     events.note(e.id, { waits }, main_)
@@ -5899,16 +5897,17 @@ function routerToldJoey(ids: string[], messageId: number | 'onsen' | null, rule:
 /** the main sent `to` a message (send_to_agent), delivered or not: a request against the answers the events of its turn owe that agent. Met only on
  *  delivery. Returns the events it answered (none: the explicit references and the promise aid decide, mainSentTo). */
 function mainSentInTurn(to: string, ref: string, delivered: boolean): string[] {
-  const turn = mainTurn(), peer = to.toLowerCase()
-  if (!turn) return []
-  const targets = turn.events.map(e => ({ e, owed: events.mainObs(e.id).filter(o => o.kind === 'peer' && o.to === peer) }))
-    .filter(t => t.owed.length)
-  // Without a quote or thread, one send to the peer cannot discharge several distinct requests in this turn.
-  if (targets.length !== 1) return []
-  const [{ e, owed }] = targets
-  if (delivered) for (const o of owed) events.set(e.id, o.id, { state: 'met', by: 'send_to_agent', ref }, { tool: 'send_to_agent' })
-  events.push(e.id, 'main_sends', { to: peer, ref, at: nowIso(), delivered, prompt: turn.prompt }, true)
-  return [e.id]
+  const turn = mainTurn(), hit: string[] = []
+  if (!turn) return hit
+  const peer = to.toLowerCase()
+  for (const e of turn.events) {
+    const owed = events.mainObs(e.id).filter(o => o.kind === 'peer' && o.to === peer)
+    if (!owed.length) continue
+    if (delivered) for (const o of owed) events.set(e.id, o.id, { state: 'met', by: 'send_to_agent', ref }, { tool: 'send_to_agent' })
+    events.push(e.id, 'main_sends', { to: peer, ref, at: nowIso(), delivered, prompt: turn.prompt }, true)
+    hit.push(e.id)
+  }
+  return hit
 }
 
 // ------------------------------------------------------------------ 002j: a request only the main can agree to (problem 24)
@@ -6002,31 +6001,33 @@ function keepPromise(p: OpenPromise, how: string, ref: string): void {
     text: `主線已回覆 ${p.o.to}（${p.o.sent ? `系統告訴過對方 ${simTime(p.o.due_at!)} 前會回的那件事` : '交給主線、要回對方的那件事'}${late ? '；過了時間才回' : ''}）`, refs: { obligation: p.o.id, matched: how, late } })
   logos('lane.promise.kept', { obligation: p.o.id, peer: p.o.to, late, matched: how })
 }
-/** A quoted send_to_agent answers the named request. A send with just a thread answers the work on that thread. With neither, use
- *  the answer owed in this turn, then the existing promise aid. Only delivered sends meet an answer.
+/** A delivered send meets the answers owed to this peer in the current turn and any open answers named by its thread or quote.
+ *  With no match, use the existing promise aid.
  *  002s: an ANSWER is what a message keeps. A commitment (level `commitment`: something to deliver by a time) is closed by commitment_done only: in
  *  002s's smoke (C07 s3) the main recorded 「/v2/orders/bulk 週五前」 and one second later the message that TOLD Eve so was matched to it (the only open
  *  item of that peer, confidence 0.98) and closed it; a later message on the same thread would have closed it the same way. */
 export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true): Promise<string[]> {
   if (!events) return []
-  const inTurn = thread || replyTo != null ? [] : mainSentInTurn(String(to), ref, delivered)
-  if (inTurn.length || !delivered) return inTurn
+  const inTurn = mainSentInTurn(to, ref, delivered)
+  if (!delivered || (inTurn.length && !thread && replyTo == null)) return inTurn
   const peer = String(to).toLowerCase()
   const open: OpenPromise[] = []
   // 002w (B, gap 9): an answer handed to the main (owner lane, `handed`) as well as one the router promised in its name (owner main, `open`)
   for (const ev of events.rows(r => r.state === 'open')) for (const o of events.mainObs(ev.id))
     if (o.kind === 'peer' && o.to === peer) open.push({ ev, o })
-  if (!open.length) return []
-  const rt = replyTo != null && String(replyTo) !== '' ? String(replyTo) : ''
-  if (rt || thread) {
-    const eventId = rt.startsWith('m-') ? journal.get('msg', rt)?.event : rt
-    const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
-    const kept = rt ? open.filter(p => p.o.req === quotedId || p.o.sent === quotedId || p.ev.id === eventId || p.o.mail_id === quotedId)
-      : open.filter(p => p.ev.thread === thread)
-    for (const p of kept) keepPromise(p, rt ? 'reply_to' : 'thread', ref)
-    return kept.map(p => p.ev.id)
+  if (!open.length) return inTurn
+  const rt = String(replyTo ?? '')
+  const eventId = rt.startsWith('m-') ? journal.get('msg', rt)?.event : rt
+  const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
+  const met = [...inTurn]
+  for (const p of open) {
+    const byThread = thread && p.ev.thread === thread
+    const byQuote = rt && (p.o.req === quotedId || p.o.sent === quotedId || p.ev.id === eventId || p.o.mail_id === quotedId)
+    if (!byThread && !byQuote) continue
+    keepPromise(p, byThread ? 'thread' : 'reply_to', ref)
+    met.push(p.ev.id)
   }
-  if (!text?.trim()) return []                                 // nothing says which request this answers: all stay open
+  if (met.length || !text?.trim()) return met
   const hit = await jevMatchPromise(open, peer, text)
   if (!hit || !events.mainObs(hit.ev.id).some(o => o.id === hit.o.id)) return []
   keepPromise(hit, 'jev', ref)
@@ -8499,8 +8500,8 @@ export async function noteMainOutbound(msgId: number | undefined, thread: string
     reply_to: replyTo ?? null, delivered, line: o.line ?? 'call' })    // 002k (C4): what the send quotes; with the thread it says which promise the send answers. PL2: the delivery result
 }
 /** inbox role, WO-127 (item 6): the main checked mail #id off itself (its mailbox_check went through): a card it did not answer is closed */
-export async function noteMainMailChecked(mailId: number, noReplyTo?: string | null): Promise<void> {
-  if (mailId > 0) await peerCall(TG_PORT, '/lanes/mail-checked', 'POST', { mail_id: mailId, ...(noReplyTo !== undefined ? { no_reply_to: noReplyTo } : {}) })
+export async function noteMainMailChecked(mailId: number): Promise<void> {
+  if (mailId > 0) await peerCall(TG_PORT, '/lanes/mail-checked', 'POST', { mail_id: mailId })
 }
 /** inbox role (K2): the tool-error text when the tg daemon refuses this send to a peer (disclosure check), or null. A daemon that cannot be asked, or does not answer: null (the send goes out).
  *  answersRequest (1.34.2): the send answers someone's request (a mailbox_reply, a send_to_agent with reply_to); since WO-140 it is only logged by the check. */
@@ -8677,8 +8678,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     }
     if (p === '/lanes/mail-checked' && req.method === 'POST') {             // WO-127 (item 6): the main checked a mail off itself (the agent-inbox daemon, laneMailBtcc)
       const b = await readBody(req)
-      const peer = typeof b.no_reply_to === 'string' ? b.no_reply_to.trim() : b.no_reply_to === null ? null : undefined
-      sendJson(res, 200, { ok: true, settled: mailChecked(Number(b.mail_id), 'main', peer) }); return true
+      sendJson(res, 200, { ok: true, settled: mailChecked(Number(b.mail_id), 'main') }); return true
     }
     if (p === '/lanes/not-main' && req.method === 'POST') { const b = await readBody(req); sendJson(res, 200, { not_main: pidNotMain(Number(b.pid)) }); return true }   // 002w (G): asked by the inbox daemon
     // the state journal, folded: the interface the lab reads

@@ -21,7 +21,7 @@ const CUT_NOTE = `標題超過 ${TITLE_MAX} 字，已截短，完整標題在內
 
 export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<{ status: number; json: any }>
 /** The main mailbox's pre-send checks and post-delivery receipts for the TG daemon. Lane tools use their own adapter. */
-export function mainMailBtcc(btccMail: BtccCall, lanes: Pick<typeof import('./lanes.ts'), 'checkPeerSend' | 'noteMainOutbound' | 'noteMainMailChecked'>): BtccCall {
+export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./lanes.ts'), 'checkPeerSend' | 'noteMainOutbound' | 'noteMainMailChecked'>): BtccCall {
   return async (method, path, body) => {
     const send = method === 'POST' && path === '/api/mesh/mail/send'
     const reply = method === 'POST' ? path.match(/^\/api\/mesh\/mail\/(\d+)\/reply$/) : null
@@ -29,23 +29,17 @@ export function mainMailBtcc(btccMail: BtccCall, lanes: Pick<typeof import('./la
       const r = await btccMail(method, path, body)
       // WO-127 (item 6): the main checked a mail off itself: the router closes a card it did not answer (the hand-over, the reminder, open-handoffs.md)
       const checked = method === 'POST' ? path.match(/^\/api\/mesh\/mail\/(\d+)\/check$/) : null
-      if (checked && r.status === 200) {
-        // Reading after the check preserves the main's unread/lane_read receipt, even for a card made before this TG journal.
-        const m = await btccMail('GET', `/api/mesh/mail/${checked[1]}`).catch(() => null)
-        const mail = m?.status === 200 ? m.json : null
-        const waived = mail && cardNeedsNoReply(mail.card, mail.no_reply === true, mail.decision, mail.note)
-        await lanes.noteMainMailChecked(Number(checked[1]), mail && !mail.from_lane ? (waived ? mail.from : null) : undefined)
-      }
+      if (checked && r.status === 200) await Lanes.noteMainMailChecked(Number(checked[1]))
       return r
     }
     const b = (body ?? {}) as Record<string, unknown>
     let to = send ? String(b.to ?? '').trim().toLowerCase() : ''
     if (reply) { const m = await btccMail('GET', `/api/mesh/mail/${reply[1]}`).catch(() => null); to = m?.status === 200 && m.json?.from ? String(m.json.from).toLowerCase() : '' }
     const text = [b.title, b.ask, b.body].filter(x => typeof x === 'string' && x).join('\n')
-    if (to) { const refused = await lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } } }
+    if (to) { const refused = await Lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } } }
     const r = await btccMail(method, path, body)
     if (r.status === 200 && to && typeof r.json?.id === 'number')
-      await lanes.noteMainOutbound(undefined, undefined, undefined, to, text, reply ? reply[1] : undefined, r.json.stored === true || r.json.delivered === true, { line: 'mail', ref: `mail-${r.json.id}` })
+      await Lanes.noteMainOutbound(undefined, undefined, undefined, to, text, reply ? reply[1] : undefined, r.json.stored === true || r.json.delivered === true, { line: 'mail', ref: `mail-${r.json.id}` })
     return r
   }
 }

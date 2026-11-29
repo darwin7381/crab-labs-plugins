@@ -24,7 +24,8 @@ writeFileSync(join(dir, 'main-expected'), sid)
 L.__noteMcpPid('mcp-main', pid)
 const hook = (event: string, args: object = {}) => L.__mainEvent({ event, pid, session_id: sid, ...args } as any)
 await hook('SessionStart', { source: 'startup' })
-await L.__main().pump()
+// These turns bind the named deliveries through their hook. Keep asynchronous offers out of that hand-off.
+L.__main().holdOffers(60_000)
 let up = true
 const realFetch = globalThis.fetch
 globalThis.fetch = (async (url: string, options: RequestInit) => {
@@ -116,36 +117,62 @@ test('an unreported reply leaves Stop holding, and the same receipt can be deliv
   await nextTurn.end()
 })
 
-for (const name of ['mailbox_decide', 'mailbox_check']) {
-  test(name + ' meets only the answer whose card explicitly waives it', async () => {
-    const yes = letter({ recommend: '不攔就不用回' }), other = letter({ recommend: '請回信' })
-    const t = await turn(yes, other)
-    const args = name === 'mailbox_decide' ? { decision: 'as_recommended' } : {}
-    await mailbox(yes, true, 409)(name, args)
-    expect(yes.record().state).toBe('handed')
-    await mailbox(yes)(name, args)
-    expect(yes.record()).toMatchObject({ state: 'met', by: 'decision card no_reply' })
-    await mailbox(other)(name, args)
-    expect(other.record().state).toBe('handed')
-    expect((await t.stop()).block).toContain('回 chiron')
-    await t.end()
-    const nextTurn = await turn(other)
-    await mailbox(other)('mailbox_reply', { body: '照卡回你' })
-    expect((await nextTurn.stop()).block).toBeUndefined()
-    await nextTurn.end()
-  })
-}
-test('send_to_agent with a quote or thread can answer old work while another request from that peer is bound', async () => {
-  const old = letter(undefined, 'chiron', false, 'adam#t-aaaa'), current = letter(undefined, 'chiron', false, 'adam#t-bbbb')
+test('mailbox_decide meets only the answer whose card explicitly waives it', async () => {
+  const yes = letter({ recommend: '不攔就不用回' }), other = letter({ recommend: '請回信' })
+  const t = await turn(yes, other)
+  const args = { decision: 'as_recommended' }
+  await mailbox(yes, true, 409)('mailbox_decide', args)
+  expect(yes.record().state).toBe('handed')
+  await mailbox(yes)('mailbox_decide', args)
+  expect(yes.record()).toMatchObject({ state: 'met', by: 'decision card no_reply' })
+  await mailbox(other)('mailbox_decide', args)
+  expect(other.record().state).toBe('handed')
+  expect((await t.stop()).block).toContain('回 chiron')
+  await t.end()
+  const nextTurn = await turn(other)
+  await mailbox(other)('mailbox_reply', { body: '照卡回你' })
+  expect((await nextTurn.stop()).block).toBeUndefined()
+  await nextTurn.end()
+})
+
+test('main mailbox_check meets the checked letter with or without a waiver or a card', async () => {
+  const waived = letter({ recommend: '不用回信' }), required = letter({ recommend: '請回信' }), plain = letter(undefined, 'chiron', true)
+  const t = await turn(waived, required, plain)
+  await mailbox(required, true, 409)('mailbox_check')
+  expect(required.record().state).toBe('handed')
+  await mailbox(required)('mailbox_check')
+  expect(required.record()).toMatchObject({ state: 'met', by: `main (mailbox_check #${required.id})` })
+  expect(waived.record().state).toBe('handed')
+  expect(plain.record().state).toBe('handed')
+  for (const m of [waived, plain]) {
+    await mailbox(m)('mailbox_check')
+    expect(m.record()).toMatchObject({ state: 'met', by: `main (mailbox_check #${m.id})` })
+  }
+  expect((await t.stop()).block).toBeUndefined()
+  await t.end()
+})
+
+test('one delivered send_to_agent meets both answers to its peer in this turn', async () => {
+  const one = letter(), two = letter(), other = letter(undefined, 'sonn')
+  const t = await turn(one, two, other)
+  await L.noteMainOutbound(90, undefined, undefined, 'chiron', '完成', undefined, false)
+  expect(one.record().state).toBe('handed')
+  expect(two.record().state).toBe('handed')
+  await L.noteMainOutbound(91, undefined, undefined, 'chiron', '完成', undefined, true)
+  for (const m of [one, two]) expect(m.record()).toMatchObject({ state: 'met', by: 'send_to_agent', ref: '91' })
+  expect(other.record().state).toBe('handed')
+  await mailbox(other)('mailbox_check')
+  expect((await t.stop()).block).toBeUndefined()
+  await t.end()
+})
+
+test('send_to_agent meets current answers and those named by its quote and thread', async () => {
+  const quoted = letter(), threaded = letter(undefined, 'chiron', false, 'adam#t-aaaa'), current = letter()
   const t = await turn(current)
-  await L.noteMainOutbound(90, undefined, undefined, 'sonn', '完成', old.id, true)
-  await L.noteMainOutbound(91, 'adam#t-bbbb', undefined, 'chiron', '完成', old.id, false)
-  expect(old.record().state).toBe('handed')
-  await L.noteMainOutbound(92, 'adam#t-bbbb', undefined, 'chiron', '完成', 'mesh-' + old.id, true)
-  expect(old.record().by).toBe('send_to_agent (reply_to)')
-  expect(current.record().state).toBe('handed')
-  await L.noteMainOutbound(93, 'adam#t-bbbb', undefined, 'chiron', '完成', undefined, true)
-  expect(current.record().by).toBe('send_to_agent (thread)')
+  await L.noteMainOutbound(92, 'adam#t-aaaa', undefined, 'chiron', '完成', 'mesh-' + quoted.id, true)
+  expect(current.record().by).toBe('send_to_agent')
+  expect(quoted.record().by).toBe('send_to_agent (reply_to)')
+  expect(threaded.record().by).toBe('send_to_agent (thread)')
   expect((await t.stop()).block).toBeUndefined()
   await t.end()
 })
@@ -162,7 +189,7 @@ test('a structured card survives the mailbox backend that accepts only the origi
   expect(saved).toEqual({ decide: '是否攔下', recommend: '放行', then: '不用回信。' })
   const t = await turn(m)
   expect(m.record().state).toBe('handed')  // writing or reading a card alone is not a decision
-  await mailbox({ ...m, card: saved })('mailbox_check')
+  await mailbox({ ...m, card: saved })('mailbox_decide', { decision: 'as_recommended' })
   expect(m.record().by).toBe('decision card no_reply')
   expect((await t.stop()).block).toBeUndefined()
   await t.end()
@@ -173,7 +200,7 @@ test('a lane item uses its origin event, never the no_reply on its own envelope'
   for (const [m, card] of [[yes, { then: '不用回信' }], [no, { then: '回信' }]] as const) {
     const cardId = ++next
     E.note(m.event, { waits: [{ mail_id: cardId, item: 'lane_item', card, no_reply: true }] })
-    expect(L.mailChecked(cardId, 'main')).toBe(1)
+    await L.routeRemote(decisionEvent({ id: cardId, ref: m.event, from_lane: 'adam.mail.1', no_reply: true, card, decision: 'as_recommended' }))
   }
   expect(yes.record().by).toBe('decision card no_reply')
   expect(no.record().state).toBe('handed')

@@ -295,8 +295,7 @@ test('WO-127 #6: the main checks the mail off without deciding: the matter is cl
   expect(handoffs()).toContain(`- ${r.id}｜來自 eve｜ho-`)
   expect(handoffs()).toContain(`- ${r.id}｜來自 ${r.lane}｜信箱 #${m} 等你決定（mailbox_decide）｜要不要現在重啟 api-gw｜`)
   await L.noteMainMailChecked(m)                                                                    // the agent-inbox daemon, after the main's mailbox_check went through
-  expect(E().mainObs(r.id).map(o => o.kind)).toEqual(['peer'])  // checking a card that still says to reply leaves Eve's answer owed
-  await L.mainSentTo('eve', E().get(r.id)!.thread, null, '金鑰已換好', '12799')
+  expect(obs(r.id).filter(o => o.kind === 'main' || o.kind === 'joey' || (o.kind === 'peer' && o.level === 'answer')).map(o => `${o.kind}:${o.state}`)).toEqual(['joey:met', 'peer:met', 'main:met'])
   expect(E().get(r.id)!.state).toBe('closed')
   expect(handoffs()).not.toContain(r.id)
   L.dueTick(Date.now() + 24 * 3600_000)                                                             // a day later: nothing is reminded
@@ -546,6 +545,9 @@ test('WO-127: the fleet router has the mail rule; a router.json that predates it
   } finally { srv.close() }
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
   expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, btcc, openBy: 'lane', lane }, false)")      // the lane's card, its id back to the router
+  expect(src).toContain('const laneMailBtcc = mainMailBtcc(btccMail, Lanes)')
+  const adapter = readFileSync(join(import.meta.dir, 'fleet-mail.ts'), 'utf8')
+  expect(adapter).toContain("if (checked && r.status === 200) await Lanes.noteMainMailChecked(Number(checked[1]))")                    // the main's check-off
   expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)")        // the four mailbox tools as before
 })
 
