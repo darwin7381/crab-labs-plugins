@@ -2,6 +2,24 @@
 
 2026-11-29 在 macOS arm64 重驗 `chiron/status-bg-agents`。接手點為 `2aaa7e8`，全套測試的比較基準為 `1310d50`。Bun 為 1.3.11。
 
+## 1.59.19 的 Sonn 漏算（fix1）
+
+Sonn 的工作區 `.claude/workspace-telegram` 對應到 `-Users-btai--claude-workspace-telegram`，與 connector 算出的 projects 路徑一致。Claude Code 2.1.332 在 06:03 和 06:05 UTC 的兩次 `Agent` 呼叫都省略了 `run_in_background`，兩筆對應的工具結果都帶有 `status: "async_launched"`、`isAsync: true` 和 `agentId`。1.59.19 在讀到輸入時就略過這兩次呼叫，因此取得工具結果時已找不到派工。
+
+以同一份主紀錄逐列重播，在第 3931、3932、3951、3952、3959、3969、3979、3981、4030 列取樣。基準 `f990576` 九次都是 0。修正後依序是 **0、1、1、2、2、1、1、0、0**。兩隻的完成通知排入佇列時仍計數，送達主對話時各扣一隻。第二隻在 06:07:30 UTC 交回後，子檔繼續寫到 06:07:53 UTC，隻數維持 0。
+
+`background.agents` 計算已派到背景、尚未交回主對話的子 agent。輸入明示背景派工時即可計入，省略旗標時等同一個 `tool_use_id` 的成功背景啟動結果。主紀錄讀不到時才採畫面上的 agent 數。`background.tasks` 則照抄 Claude Code 狀態列的通用「N background tasks」數字，這一行沒有逐項列出身分。兩欄可能涵蓋同一工作，置頂數字只取 `agents`。回歸測試固定畫面為 3 tasks，驗證子 agent 交回前後 `(agents, tasks)` 依序是 `(1, 3)`、`(0, 3)`。
+
+在 repo 內的 `.cx-test/workspace-x` 以私有 tmux socket 執行 Claude Code 2.1.332。模型替身發出省略背景旗標的呼叫，CLI 實際派工、執行 Bash 並寫回完成通知。本機 Onsen 替身收到 connector 的 PUT 後，交給 bridge 繪製置頂。以下為本機 Bot API 收到的正文及相應 observation 欄位，置頂時間為台北時間。
+
+| 主對話 | 置頂正文 | `sessions[0].activity` | `background.agents` | `reported_at`（UTC） |
+|---|---|---|---:|---|
+| 派出後閒置 | 🟢1️⃣ 閒置（14:16 起）· 子 agent：核對背景紀錄（最後動作 14:16） | idle | 1 | 06:16:59.307 |
+| 執行前景 Bash | 🟡1️⃣ 處理中（14:17 起）：Bash· 子 agent：核對背景紀錄（最後動作 14:16） | running | 1 | 06:17:20.061 |
+| 收到完成通知後閒置 | 🟢 閒置（14:17 起） | idle | 0 | 06:17:48.832 |
+
+三筆 observation 的 `shells`、`tasks`、`monitors` 都是 0。前兩筆的 `agent_details` 均為 `[{"description":"核對背景紀錄","last_activity_at":"2026-11-29T06:16:03.681Z"}]`。交回後省略該欄位。
+
 ## 真實 Claude Code 的置頂
 
 在拋棄式 tmux 執行 Claude Code 2.1.332。模型、Jev、Onsen 與 Telegram Bot API 的替身都在 127.0.0.1。模型替身控制每支工具的完成時刻。Claude Code 實際派工、寫主檔和子檔、交付通知、執行 `SendMessage` 和 `/clear`。pull 與 take 各起一個經 MCP 連線的 connector，將實際 PUT 的 observation 交給 bridge。以下取自 Bot API 收到的訊息。
