@@ -5917,7 +5917,7 @@ function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: s
   const matches = calls.flatMap(c => {
     if (c.scheduled || !c.call) return []
     const e = bound.find(e => (ref || !e.no_reply) && e.from?.toLowerCase() === peer && e.onsen_items?.some(r => r.kind === 'call' && r.onsen_item_id === c.item))
-    if (!e || ref && ![e.id, e.btcc_msg_id, c.call].includes(ref) && journal?.get('msg', ref)?.event !== e.id) return []
+    if (!e || ref && ref !== e.id && ref.replace(/^mesh-/, '') !== e.btcc_msg_id && journal?.get('msg', ref)?.event !== e.id) return []
     return [{ call: c.call, reply_to: e.btcc_msg_id || e.id }]
   })
   if (matches.length === 1) return matches[0]!
@@ -5927,8 +5927,9 @@ function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: s
     const eventId = journal?.get('msg', ref)?.event ?? ref
     const event = events?.get(eventId)
     const number = event?.from?.toLowerCase() === peer ? event.btcc_msg_id : undefined
-    if (number || /^(?:\d{1,18}|(?:mesh|m)-[\w-]{1,80}|item-[\w-]+-v\d+(?:-\w+)?)$/.test(ref))
+    if (number || /^(?:[1-9]\d{0,17}|(?:mesh|m)-[\w-]{1,80}|item-[\w-]+-v\d+(?:-\w+)?)$/.test(ref))
       return { reply_to: number || ref }
+    throw new Error('reply_to 要填原訊息的編號、事件 ID 或投遞 ID。')
   }
   return null
 }
@@ -7027,10 +7028,11 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         : `blocked: hop limit ${HOP_LIMIT} reached in thread ${lane.thread}: the router stopped the conversation (it told ${to} so, no_reply) and handed this event to the main. Do not retry.`
       const hop = gate.count ? (th?.hops ?? 0) + 1 : th?.hops ?? 0
       // M3 (PL2): the request is journaled first (requested, or a refusal line: M3's refusal costs no Jev call); an agent the event did not owe gets its own obligation
-      const v = events.request(tok.evId, 'reply_agent', { kind: 'peer', level: 'answer', to }, undefined, { answered: text.slice(0, 200) })
-      if (!v.ok) return v.why!
+      // An explicit quote of a different message neither consumes nor repeats this event's answer.
+      const v = match && !match.call ? undefined : events.request(tok.evId, 'reply_agent', { kind: 'peer', level: 'answer', to }, undefined, { answered: text.slice(0, 200) })
+      if (v && !v.ok) return v.why!
       // 002k (K2): after the program's own refusals (they cost no call and must not use up the once), before anything is counted or sent
-      { const pd = await peerDisclosureCheck(lane.id, to, text, 'reply_agent', { thread: lane.thread, event: tok.evId, once: `${tok.runId}:reply_agent:${to}`, answersRequest: true, lane: true }); if (pd.refuse) { events.result(tok.evId, v.ob?.id, false, { why: 'refused by the disclosure check' }); throw new Error(pd.refuse) } }
+      { const pd = await peerDisclosureCheck(lane.id, to, text, 'reply_agent', { thread: lane.thread, event: tok.evId, once: `${tok.runId}:reply_agent:${to}`, answersRequest: true, lane: true }); if (pd.refuse) { events.result(tok.evId, v?.ob?.id, false, { why: 'refused by the disclosure check' }); throw new Error(pd.refuse) } }
       if (th && call) { th.last = nowIso(); if (gate.count) th.ask_cls = tok.cls; if (!th.peer) th.peer = to }
       saveState()
       const answered = takingItems() ? match?.call : call && callAnswered(to, a.reply_to)?.id           // WO-175 item 2: the Call this answers, named in the send's refs
@@ -7040,7 +7042,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       if (call && r?.msgId != null) { S.outbound[String(r.msgId)] = { owner: lane.id, thread: lane.thread, cls: tok.cls }; saveState() }
       else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, false, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
       const ok = r?.delivered === true
-      events.result(tok.evId, v.ob?.id, ok, { ref: r?.msgId ?? null, why: r ? 'not delivered to the peer\'s inbox' : 'the inbox daemon did not answer' })   // PL2: met on the delivery result
+      if (v) events.result(tok.evId, v.ob?.id, ok, { ref: r?.msgId ?? null, why: r ? 'not delivered to the peer\'s inbox' : 'the inbox daemon did not answer' })   // PL2: met on the delivery result
       ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${text.slice(0, 200)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
       if (ok) void promiseCheck({ who: lane.id, to, text, ev: tok.evId, thread: lane.thread, ref: r.msgId ?? null, tok, relay: byJoeyRun(tok), detail: lane.transcript })   // 002w (F)
       return (r?.text ?? 'send failed: inbox daemon unreachable') + (ok ? '' : `. The answer to ${to} is still owed: send it again when it can go through.`)
