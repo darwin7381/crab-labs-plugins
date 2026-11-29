@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
 export type AgentActivity = { description: string; last_activity_at: string | null }
-export type IdleAgents = { agents: number; agent_details: AgentActivity[] }
+export type BackgroundAgentSummary = { agents: number; agent_details: AgentActivity[] }
 type Dispatch = { description: string; agentId: string | null }
 const fileId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]+$/.test(id)
 const descriptionOf = (s: unknown): string => typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : ''
@@ -24,7 +24,7 @@ export class BackgroundAgents {
   private dispatched = new Set<string>()
   private pending = new Map<string, Dispatch>()
 
-  read(dir: string | null, sid: string | null): IdleAgents | null {
+  read(dir: string | null, sid: string | null): BackgroundAgentSummary | null {
     if (!dir || !fileId(sid)) return null
     const file = join(dir, sid + '.jsonl'), sub = join(dir, sid, 'subagents')
     let fd: number | undefined
@@ -141,7 +141,7 @@ export class BackgroundAgents {
     try { return JSON.parse(readFileSync(join(sub, `agent-${id}.meta.json`), 'utf8')) } catch { return null }
   }
 
-  private summary(sub: string): IdleAgents {
+  private summary(sub: string): BackgroundAgentSummary {
     const first = [...this.pending.values()].slice(0, 2)
     if (first.some(d => !d.agentId)) {
       // Some launch results omit the child id. The sidecar links it to a specific main tool call.

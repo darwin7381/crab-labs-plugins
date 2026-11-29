@@ -21,7 +21,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, s
 import { join } from 'node:path'
 import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { StatusView } from './onsen-status.ts'
-import type { IdleAgents } from './background-agents.ts'
+import type { BackgroundAgentSummary } from './background-agents.ts'
 import type { PaneLook } from './pane-look.ts'
 
 // ------------------------------------------------------------------ regions (port of jev_screen.py regions(), 2026-11-26)
@@ -452,8 +452,8 @@ export type Observation = { connector?: string; held_item_ids?: string[]; presen
   evidence: { source: 'classifier' | 'runtime'; confidence: number | null } }
 /** what the program knows beside statusOf's view and the screen, for the record and its observation */
 export type RecordFacts = {
-  /** Outstanding dispatches in this main's transcript. Read only for an online idle main. */
-  idleAgents?: () => IdleAgents | null
+  /** Outstanding dispatches in this main's transcript. Read for every online main. */
+  backgroundAgents?: () => BackgroundAgentSummary | null
   /** the text of a limit the program (usage_wall.py's state) cleared after the newest limit message in the transcript: that same text still on the
    *  screen is the cleared wall's, not a new one (11-26 07:13Z: chiron, eurymedon, angelia held as walled for 20 min after probe_after_switch) */
   cleared_limit_text?: string | null
@@ -547,8 +547,8 @@ export function programRecord(prog: StatusView, f: RecordFacts) {
 }
 function finishRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, view: StatusView, f: RecordFacts) {
   const observation = observe(v, st, prog, view, f)
-  if (view.state === 'idle' && observation.presence === 'online') {
-    const recorded = f.idleAgents?.()
+  if (observation.presence === 'online') {
+    const recorded = f.backgroundAgents?.()
     const agents = recorded?.agents ?? observation.background?.agents
     if (recorded || Number(agents) > 0) {
       const detail = view.detail ?? {}

@@ -16,28 +16,31 @@ const expected = '🟢 閒置（07:12 起）：背景還有 1 隻子 agent（寫
 
 test('idle with a quiet screen, a stale positive screen, an unreadable transcript, or no screen reader', () => {
   const sinceMem = new Since()
-  const facts = { idleAgents: () => one, since: (k: string, v: string) => sinceMem.at(k, v, since), now: since }
+  const facts = { backgroundAgents: () => one, since: (k: string, v: string) => sinceMem.at(k, v, since), now: since }
   const active = composeRecord(judge, quiet, idle, facts)
   expect(statusLine(active.view, since)).toBe(expected)
   expect(active.view.detail?.judged_by).toBe('jev')
   expect(active.observation.background).toEqual({ agents: 1, shells: 0, tasks: 0, monitors: 0 })
   expect(checkObservation(active.observation)).toEqual([])
-  const returned = composeRecord({ ...judge, state: 'idle_background_running' }, waiting, idle, { ...facts, idleAgents: () => none })
+  const returned = composeRecord({ ...judge, state: 'idle_background_running' }, waiting, idle, { ...facts, backgroundAgents: () => none })
   expect(statusLine(returned.view, since)).toBe('🟢 閒置（07:12 起）')
   expect(returned.observation.background?.agents).toBe(0)
   expect(returned.observation.sessions[0]?.activity_since).toBe(active.observation.sessions[0]?.activity_since)
   expect(changeKey(active.observation)).not.toBe(changeKey(returned.observation))
-  const fallback = composeRecord(judge, waiting, idle, { ...facts, idleAgents: () => null })
+  const fallback = composeRecord(judge, waiting, idle, { ...facts, backgroundAgents: () => null })
   expect(fallback.observation.background?.agents).toBe(4)
   expect(statusLine(fallback.view, since)).toBe('🟢 閒置（07:12 起）：背景還有 4 隻子 agent')
   const program = programRecord(idle, facts)
   expect(statusLine(program.view, since)).toBe(expected)
   expect(program.observation.background).toEqual({ agents: 1, shells: null, tasks: null, monitors: null })
   expect(checkObservation(program.observation)).toEqual([])
-  expect(programRecord(idle, { idleAgents: () => null }).observation.background).toBeNull()
-  const busy = composeRecord({ ...judge, state: 'working' }, waiting, idle, { idleAgents() { throw Error('read during a busy turn') } })
+  expect(programRecord(idle, { backgroundAgents: () => null }).observation.background).toBeNull()
+  const busy = composeRecord({ ...judge, state: 'working' }, waiting, idle, facts)
   expect(busy.view.state).toBe('busy')
-  expect(busy.observation.background?.agents).toBe(4)
+  expect(busy.observation.background?.agents).toBe(1)
+  expect(busy.view.detail?.background).toEqual({ ...one })
+  const offline = programRecord({ state: 'offline' }, { backgroundAgents() { throw Error('read for an offline main') } })
+  expect(offline.observation.background).toBeNull()
 })
 
 test('the pin lists the first two descriptions and the total, and keeps the other background counts', () => {
@@ -46,7 +49,7 @@ test('the pin lists the first two descriptions and the total, and keeps the othe
 })
 
 test('the bridge joins both reports for the actual pinned line, even with a phrase and no main state change', async () => {
-  const status = { ...programRecord(idle, { now: since, idleAgents: () => one }).observation, phrase: '閒置' }
+  const status = { ...programRecord(idle, { now: since, backgroundAgents: () => one }).observation, phrase: '閒置' }
   const sinceTracker = new SinceTracker({ now: () => since })
   const pins: string[] = [], member = 'kot', calls: string[] = []
   const a = { member, status: new Map(), pinAllowed: () => true, observe(chat: string, st: any) {

@@ -4568,7 +4568,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     let sid: string | null = null
     try { sid = registry.mainSessionId() } catch {}
     if (!sid && Lanes.LANES_ON) { try { sid = Lanes.mainSessionId() } catch {} }
-    return { session_id: sid, idleAgents: () => background.read(TRANSCRIPT_DIR, sid), cleared_limit_text: clearedLimitText() }
+    return { session_id: sid, backgroundAgents: () => background.read(TRANSCRIPT_DIR, sid), cleared_limit_text: clearedLimitText() }
   }
   const recordFacts = (): RecordFacts => {
     const now = Date.now()
