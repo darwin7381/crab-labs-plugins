@@ -203,7 +203,8 @@ export class OnsenPuller {
   private backoffMs = 0
   private warnAt = 0
   private takeMember = false
-  get pausedForTake(): boolean { return this.takeMember }
+  private selectedTake?: boolean
+  get pausedForTake(): boolean { return this.takeMember || (!!this.o.takeSelected && this.selectedTake !== false) }
   private credWarnAt = 0
   private wake: (() => void) | null = null
   /** WO-194 A.2: the pending items answered `later` (seq → when they are tried again); in memory: a restart tries every pending item at once */
@@ -212,7 +213,7 @@ export class OnsenPuller {
     resets: 0, errors: 0, last_error: null as string | null, baseline: null as number | null, held: 0, held_then_delivered: 0 }
   /** deliver's `again`: the item was answered `later` before (a retry: its delivery may try once instead of its own retry series) */
   constructor(readonly o: { req: Req; base: string; inbox: OnsenInbox; deliver: (it: PullItem, again?: boolean) => Promise<HandResult>; log: Log; host: string
-    waitS?: number; limit?: number; minBackoffMs?: number; maxBackoffMs?: number; now?: () => number; noCredentialRetryMs?: number; laterMs?: number }) {}
+    takeSelected?: () => Promise<boolean>; waitS?: number; limit?: number; minBackoffMs?: number; maxBackoffMs?: number; now?: () => number; noCredentialRetryMs?: number; laterMs?: number }) {}
   private now(): number { return this.o.now ? this.o.now() : Date.now() }
 
   start(): void {
@@ -284,6 +285,12 @@ export class OnsenPuller {
 
   /** one round: hand on what is pending, ack, one long poll, take and hand on what it gave, ack. Throws on any failure (the loop backs off). */
   async once(): Promise<void> {
+    // Both daemons are restarted together at cutover. Resolve the copy's configuration
+    // before even the first legacy GET or ACK, including when this process starts first.
+    if (this.o.takeSelected) {
+      this.selectedTake ??= await this.o.takeSelected()
+      if (this.selectedTake) return
+    }
     // A saved GET or unconfirmed ACK belongs to the pull connector. Probe without
     // fetching work before replaying it, even when the inbox starts ahead of telegram-http.
     if (!this.pullConfirmed && (this.o.inbox.pending.length || this.o.inbox.lastSeq > this.o.inbox.ackedSeq)) {
@@ -349,7 +356,7 @@ export class OnsenPuller {
     while (this.running) {
       try {
         await this.once()
-        if (this.takeMember && this.running) await this.sleep(60_000)
+        if (this.pausedForTake && this.running) await this.sleep(60_000)
         if (this.backoffMs) this.o.log('info', `onsen inbox: ${this.o.base} answers again`)
         this.backoffMs = 0
       } catch (e) {

@@ -2161,11 +2161,15 @@ function fleetRunId(notif: { method: string; params: unknown }): string | undefi
   return typeof p.content === 'string' ? p.content.match(/^\[scheduled\]\[[^\]]*\]\[run:(\d+)\]/)?.[1] : undefined
 }
 function maybeAutoAckScheduled(runId: string | undefined): void {
-  if (!INBOX_ONLY || onsenPuller?.pausedForTake) return
+  if (!INBOX_ONLY || inboxUsesTake === true || onsenPuller?.pausedForTake) return
   try {
     if (!runId || !/^\d+$/.test(runId)) return
     const rid = runId
     if (!BTCC_API_BASE) return
+    if (inboxUsesTake === undefined) {
+      void inboxDeliveryMode().then(mode => { if (!mode.selected) maybeAutoAckScheduled(runId) }).catch(e => log('warn', String(e)))
+      return
+    }
     if (autoAckedRuns.has(rid)) return
     autoAckedRuns.add(rid)
     if (autoAckedRuns.size > 500) autoAckedRuns.clear()  // unbounded-growth guard
@@ -2183,15 +2187,33 @@ function maybeAutoAckScheduled(runId: string | undefined): void {
 // `*` (the plist, then the machine config), read at start; one base, ONSEN_BASE (default https://core.kbro.ai/api/onsen).
 // The default credential is this daemon's mesh credential. Off: neither runs; only the dedupe keys /inject delivers are
 // recorded (onsen-inbox.json), so that turning ONSEN_PULL on later never hands on again what /inject already delivered.
+const inboxTakeSelected = INBOX_ONLY && switchOn(process.env.ONSEN_TAKE, INBOX_SELF)
+const inboxPaired = INBOX_ONLY && Number(process.env.LANES_TG_PORT) > 0
+let inboxUsesTake = inboxTakeSelected ? true : inboxPaired ? undefined : false
+async function inboxDeliveryMode() {
+  if (!inboxPaired || inboxUsesTake === false) return { selected: inboxUsesTake === true, ready: false }
+  const peer = await Lanes.telegramHealth()
+  if (peer?.agent !== INBOX_SELF || typeof peer.connector?.take_selected !== 'boolean')
+    throw new Error('cannot confirm the paired telegram-http delivery configuration')
+  inboxUsesTake = inboxTakeSelected || peer.connector.take_selected === true
+  return { selected: inboxUsesTake, ready: peer.connector.take_ready === true }
+}
 const ONSEN_PULL_ON = INBOX_ONLY && switchOn(process.env.ONSEN_PULL, INBOX_SELF)
 const ONSEN_SEND_ON = INBOX_ONLY && switchOn(process.env.ONSEN_SEND, INBOX_SELF)
 const onsenInbox: OnsenInbox | null = INBOX_ONLY ? new OnsenInbox({ file: join(STATE_DIR, 'onsen-inbox.json'), log }) : null
 const onsenReq = ONSEN_PULL_ON || ONSEN_SEND_ON ? (() => {
   const c = new Onsen.OnsenClient({ dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: INBOX_SELF, record: false,
     credential: () => credentialFor(ONSEN_BASE, () => readOwnCredential(STATE_DIR)), log })
-  return (m: 'GET' | 'POST', path: string, b?: unknown, t?: number) => c.request(m, path, b, t)
+  return async (m: 'GET' | 'POST', path: string, b?: unknown, t?: number) => {
+    if (m === 'POST' && inboxUsesTake !== false) {
+      const mode = await inboxDeliveryMode()
+      if (mode.selected && !mode.ready) throw new Error('waiting for take confirmation')
+    }
+    return c.request(m, path, b, t)
+  }
 })() : null
 const onsenPuller: OnsenPuller | null = ONSEN_PULL_ON && onsenReq && onsenInbox ? new OnsenPuller({ req: onsenReq, base: ONSEN_BASE, inbox: onsenInbox,
+  takeSelected: inboxUsesTake === false ? undefined : async () => inboxUsesTake ?? (await inboxDeliveryMode()).selected,
   deliver: (it, again) => deliverPulled(it, again), log, host: (process.env.ONSEN_HOST ?? '').trim() || hostname().replace(/\.local$/, ''),
   ...(Number(process.env.ONSEN_PERSON_RETRY_MS) > 0 ? { laterMs: Number(process.env.ONSEN_PERSON_RETRY_MS) } : {}),   // WO-194 A.2: tests only
   ...(process.env.ONSEN_PULL_WAIT_S ? { waitS: Number(process.env.ONSEN_PULL_WAIT_S) } : {}),
@@ -5354,7 +5376,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         agent: CONNECTOR_AGENT,               // WO-197 (Chiron #200436): the fleet is scanned by bot_username; a connector has no bot
         // WO-197: on for every Telegram daemon but a roamer (1.59.0: no switch; the bridge carries its bot); bot_api_refused stays {} (kept for the fleet's
         // scans: a connector has no Telegram code that could try); the says
-        ...(!INBOX_ONLY ? { connector: { on: CONNECTOR, roamer: ROAMER, token: !!TOKEN, bot_api_refused: {}, ...(connectorSay && CONNECTOR ? { ...connectorSay.stats, ids: connectorIds!.size } : {}),
+        ...(!INBOX_ONLY ? { connector: { on: CONNECTOR, roamer: ROAMER, take_selected: ONSEN_TAKE_ON, take_ready: takeMode?.canReceive === true, token: !!TOKEN, bot_api_refused: {}, ...(connectorSay && CONNECTOR ? { ...connectorSay.stats, ids: connectorIds!.size } : {}),
           // WO-197 segment 2: the owner (CONTRACT §7d: null = none set and none mapped: nothing goes to an owner), the command list as reported
           ...(CONNECTOR ? { owner: connectorOwner(), commands_reported: commandsPut ? JSON.parse(commandsPut).length : null } : {}) } } : {}),
         uptime_s: Math.floor(process.uptime()),

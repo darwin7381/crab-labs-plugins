@@ -8919,6 +8919,7 @@ const TG_PORT = Number(process.env.LANES_TG_PORT ?? 0) || undefined
 const INBOX_PORT = Number(process.env.LANES_INBOX_PORT ?? 0) || undefined
 export const inboxPost = (p: string, b: unknown) => peerCall(INBOX_PORT, p, 'POST', b)
 export const inboxGet = (p: string) => peerCall(INBOX_PORT, p, 'GET')
+export const telegramHealth = () => peerCall(TG_PORT, '/healthz', 'GET')
 
 /** inbox role: ask the tg router what to do with a mesh inbound. null = router unreachable → main. */
 export async function routeRemote(ev: InEvent): Promise<Decision | null> {
