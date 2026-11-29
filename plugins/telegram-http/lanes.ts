@@ -173,6 +173,7 @@ export interface LanesDeps {
    *  old path decides */
   mainStatus?: () => { state: string; detail?: Record<string, unknown> } | null
   registry?: MainEnv['registry']
+  openWorkStop?: MainEnv['openWorkStop']
   /** 1.58.13: the person on a Telegram DM account (its chat id), for its thread's title: display name, else member name; null: not known yet (server.ts
    *  asks Onsen once and then calls refreshDmTitles) */
   dmPerson?: (chat: string) => string | null
@@ -346,7 +347,7 @@ let main: MainApi
 /** M1 + M2 (lanes-main.ts) in this daemon: how they reach the main, Joey and the wall */
 function mainEnv() {
   return {
-    journal, agent: D.agent, log: D.log, registry: D.registry, itemReceiver: () => itemReceiver,
+    journal, agent: D.agent, log: D.log, registry: D.registry, openWorkStop: D.openWorkStop, itemReceiver: () => itemReceiver,
     // WO-205: the tg daemon holds no BTCC credential; its agent-inbox daemon sends the alert with its own
     registryAlert: (a: { state: 'open' | 'clear'; session?: string; pid?: number; why?: string }): void => {
       void inboxPost('/lanes/registry-alert', a).then(r => D.log(r?.ok ? 'info' : 'warn', `lanes: registry alert ${a.state}: ${r?.text ?? 'the agent-inbox daemon did not answer'}`))

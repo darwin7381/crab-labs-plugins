@@ -23,6 +23,7 @@
 import type { Journal, Row } from './lanes-state.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
+import { OPEN_WORK_REMINDER, type OpenWorkStop } from './lanes-open-work.ts'
 
 import type { CallCheck, CallWait } from './onsen-client.ts'
 import { REG_SETTLE_MS, type Registry } from './onsen-status.ts'
@@ -73,6 +74,7 @@ export type MainEnv = {
   /** the session id the keeper launched (.lanes/main-expected), or a renew in progress */
   expectedSession: () => string[]
   registry?: Pick<Registry, 'mainForAdoption' | 'backgroundAgents'>
+  openWorkStop?: OpenWorkStop
   /** WO-205 (Chiron mesh-13475): the registry shows this agent's live main while M2 has no gen for REG_SETTLE_MS (`open`), or a gen registered
    *  (`clear`): a BTCC page alert to the connector's maintainer, relayed by the agent-inbox daemon with its mesh credential. Fire and forget */
   registryAlert?: (a: { state: 'open' | 'clear'; session?: string; pid?: number; why?: string }) => void
@@ -130,6 +132,7 @@ export type MainEnv = {
 
 export type MainEvent = {
   event: string; session_id?: string; prompt_id?: string; pid?: number; transcript_path?: string; source?: string
+  stop_hook_active?: boolean; task_list_id?: string
   error?: string; tool_name?: string; tool_timeout_ms?: number; tool_input?: any; tool_brief?: Record<string, string>; tool_response?: string; tool_error?: boolean; dids?: string[]; phase?: 'check' | 'final'; reason?: string
   /** 002r: the event fired inside a subagent of the main (the hook input's agent_id): not the main's turn */
   sub?: boolean
@@ -940,9 +943,11 @@ export function createMain(E: MainEnv) {
         // and compact do get it): the main-only rules go with the session's first prompt (a typed one, or a delivered item's) when its SessionStart could
         // not carry them, and again after a compaction (PreCompact clears the mark). Once per session.
         const row = J().get('main', g.id)!
-        if (row.rules_shown === row.session_id) return {}
+        const reminder = E.openWorkStop ? OPEN_WORK_REMINDER : ''
+        if (row.rules_shown === row.session_id) return reminder ? { additionalContext: reminder } : {}
         setMain(row, row.state as MainPhase, { rules_shown: row.session_id })
-        return withMailbox({ additionalContext: E.context(E.agent, String(row.session_id)) })
+        const context = E.context(E.agent, String(row.session_id))
+        return withMailbox({ additionalContext: reminder ? `${context}\n${reminder}` : context })
       }
       case 'PreCompact': {
         const row = J().get('main', g.id)!
@@ -988,6 +993,7 @@ export function createMain(E: MainEnv) {
       case 'Stop': {
         if (!p) return {}
         beginTurn(g, p)
+        const session = b.session_id || g.session_id
         if (b.phase !== 'final') {
           const mp = pullable(g) ? mentionsNow() : null                                     // WO-181: only when something is pulled now
           const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
@@ -1002,13 +1008,19 @@ export function createMain(E: MainEnv) {
           // (a turn that took in nothing is asked about the work it carries on). One hold per turn (owed_hold on the gen), naming each: the next Stop of
           // the same turn ends it, and what is still owed stays open on its event.
           const gen = J().get('main', g.id)!
+          const openWork = E.openWorkStop?.check(session, (b.task_list_id ?? process.env.CLAUDE_CODE_TASK_LIST_ID) || session, p, b.stop_hook_active === true)
           if (E.mainOwed && gen.owed_hold !== p) {
             const owed = E.mainOwed(t.events)
             if (owed.length) {
               for (const r of t.items) if (r.onsen_items && owed.some(o => o.id === r.event)) E.itemReceiver?.()?.report(r.onsen_items, 'owed')
               setMain(gen, 'in_turn', { stop_held: true, owed_hold: p, owed_events: owed.map(o => o.id) })
-              return { block: `這一輪還欠事沒交代，先不要結束：${owed.map(o => `${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。` }
+              const reason = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
+              return { block: openWork ? `${reason}\n${openWork}` : reason }
             }
+          }
+          if (openWork) {
+            setMain(gen, 'in_turn', { stop_held: true })
+            return { block: openWork }
           }
           const its = t.carried ? [] : t.items.filter(r => r.state === 'bound').map(aidItem), w = t.carried ? work.get(g.id) : undefined
           return { items: its, outputs: outputs.get(p) ?? [], ...(w ? { context: { items: w.items, outputs: w.outputs } } : {}),
@@ -1021,6 +1033,7 @@ export function createMain(E: MainEnv) {
             events: [...new Set(mine.map(r => String(r.event ?? '')).filter(Boolean))] })
           else if (w && outs.length) w.outputs = [...w.outputs, ...outs].slice(-12)
         }
+        E.openWorkStop?.stopped(session, p)
         E.itemReceiver?.()?.claims.finalStop(g.session_id, p)
         finish(r => r.gen === g.id && r.prompt_id === p, { received: 'stop' })      // WO-201 case 1; if the turn goes on (turn_continued) the mark says output was there
         releaseFailed()                                                              // WO-201 (point 4): the model answers: what failed turns left waiting goes
