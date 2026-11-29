@@ -185,15 +185,23 @@ describe('the spool: PUT /v1/calls/<id>/state', () => {
     expect(c.pendingBytes()).toBe(0)
     expect(c.stats.rejected).toBe(Number(status >= 400))
   })
-  test('first take counts legacy delivery obligations independently of historical status and journal lines', () => {
+  test('first take lists every unread old FIFO row except status snapshots', () => {
     const old = client(onsen().f)
-    const kinds = ['s', 'd', 'w', 'r', 't', 'blocked', 'e', 'm', 'l', 'u', 'a']
-    const bytes = kinds.map(k => JSON.stringify({ k, r: { idem_key: k, state: 'idle' } }) + '\n').join('')
+    const consumed = JSON.stringify({ k: 'e', r: { idem_key: 'already delivered' } }) + '\n'
+    const kinds = ['s', 'd', 'w', 'r', 't', 'blocked', 'e', 'm', 'l', 'u', 'a', 'ir', 'item', 'self', 'c']
+    const rows = kinds.map(k => JSON.stringify({ k, r: { idem_key: k, state: 'idle', body: {}, call_id: '42' } }))
+    rows.push(JSON.stringify({ k: 'c', takeResult: true, r: { call_id: '43', claim: {}, body: {} } }),
+      '{"k":"future","r":{}}', 'bad JSON', '{"k":"c","r":true}', '{"k":"e"')
+    const bytes = consumed + rows.join('\n')
     writeFileSync(old.spool, bytes)
+    const cursor = JSON.stringify({ offset: Buffer.byteLength(consumed) })
+    writeFileSync(old.cursorFile, cursor)
     const boot = new OnsenClient({ ...old.cfg, canSync: () => false })
-    expect(boot.legacyPending().map(row => row.split(' ')[2])).toEqual(['d', 'r', 'blocked', 'a'])
+    const expected = [...kinds.slice(1), 'c', '未能辨識', '未能辨識', '未能辨識', '未能辨識']
+    expect(boot.legacyPending().map(row => row.split(' ')[2])).toEqual(expected)
+    expect(boot.legacyPending()).toContainEqual(expect.stringContaining('Call 43'))
     expect(readFileSync(old.spool, 'utf8')).toBe(bytes)
-    expect(existsSync(boot.cursorFile)).toBe(false)
+    expect(readFileSync(boot.cursorFile, 'utf8')).toBe(cursor)
   })
   test('first take inspects the FIFO and unbound schedule results without consuming either', async () => {
     const o = onsen(), old = client(o.f)

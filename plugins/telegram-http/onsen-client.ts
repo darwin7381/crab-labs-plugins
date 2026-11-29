@@ -167,7 +167,7 @@ function pendingLegacyResult(entry: PendingResult): boolean {
   return !!entry.receipt && legacyReceipt(entry.receipt) && entry.putStatus !== 200 && !(entry.putStatus === 404 && entry.archived)
 }
 function resultLabel(r: ResultLine): string {
-  return [r.call_id && 'Call ' + r.call_id, 'run_id' in r && 'run ' + r.run_id, r.body.state, r.idem].filter(Boolean).join(' ')
+  return [r.call_id && 'Call ' + r.call_id, 'run_id' in r && 'run ' + r.run_id, r.body?.state, r.idem].filter(Boolean).join(' ')
 }
 function resultIds(receipt: ResultLine): NonNullable<ItemReport['resultFor']> {
   return { call_id: receipt.call_id ?? undefined, run_id: 'run_id' in receipt ? receipt.run_id : undefined }
@@ -495,7 +495,7 @@ const headerName = (name: string): string => encodeURIComponent(name.replace(/[\
 /** a spool line's key for a log line: its record's idem_key (a Call state's `idem`; a delivery report's Onsen message), never its content */
 function lineKey(line: unknown): string {
   const l = line as any
-  if (l?.k === 'ir') return `Item ${l.r.item_id} ${l.r.body.outcome}`
+  if (l?.k === 'ir') return `Item ${l.r?.item_id ?? '?'} ${l.r?.body?.outcome ?? '?'}`
   return String(l?.r?.idem_key ?? l?.r?.idem ?? l?.r?.key ?? (l?.r?.message_id != null ? `delivery:${l.r.message_id}` : '?')).slice(0, 200)
 }
 /** what Onsen said in an error answer ({error: {code, message}}, or older shapes) */
@@ -732,14 +732,14 @@ export class OnsenClient {
       const batch = this.unsent(offset, true)
       if (!batch.length) break
       for (const { line, end } of batch) {
+        const fromOldSpool = offset < this.priorSpoolEnd
         offset = end
-        if (!line) {
+        if (!line || typeof line.r !== 'object') {
           pending.push('FIFO ' + end + ' 未能辨識')
-        } else if (line.k === 'c') {
-          if (!line.takeResult && !('claim' in line.r && line.r.claim)) pending.push('FIFO ' + end + ' ' + resultLabel(line.r))
-        } else if (end <= this.priorSpoolEnd && (line.k === 'd' || line.k === 'r' || line.k === 'blocked' || line.k === 'a')) {
-          // Delivery reports, handling receipts and form ACKs still belong to the old receiver.
-          pending.push('FIFO ' + end + ' ' + line.k + ' ' + lineKey(line))
+        } else if (line.k !== 's' && (fromOldSpool || (line.k === 'c' && !line.takeResult && !('claim' in line.r && line.r.claim)))) {
+          // Only the status snapshot is superseded on startup. Every other old write needs a decision.
+          const key = line.k === 'c' ? resultLabel(line.r) || '?' : lineKey(line)
+          pending.push('FIFO ' + end + ' ' + line.k + ' ' + key)
         }
       }
     }
