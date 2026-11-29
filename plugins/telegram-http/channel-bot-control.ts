@@ -31,12 +31,16 @@
 
 import {
   readdirSync, readFileSync, statSync, existsSync, writeFileSync, openSync, readSync, closeSync,
-  writeSync, fsyncSync, renameSync, unlinkSync, realpathSync,
 } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
+import { writeJsonAtomic } from './atomic-json.ts'
+export { writeJsonAtomic } from './atomic-json.ts'
+import { MainModelControl } from './model-control.ts'
+import { MainModelTranscript, matchesModel } from './model-transcript.ts'
+import type { MainPaneBinding, ModelMain } from './pane-look.ts'
 
 // ---- env-var configuration -----------------------------------------------
 
@@ -319,6 +323,18 @@ const SWITCH_VERIFY_MS = 45_000
 /** Hard cap on the whole orchestration, idle-wait included. */
 const SWITCH_TOTAL_CAP_MS = 12 * 60_000
 
+// The connector has a registered main and a tier manifest. A roaming client keeps its
+// existing per-target controls. Both the typed command and a picker tap enter here.
+let mainModel: MainModelControl | undefined
+export function configureMainModel(main: () => ModelMain | null, binding: MainPaneBinding, manifest: string,
+  report: (e: unknown) => void): MainModelControl {
+  const transcript = new MainModelTranscript(manifest, TMUX_SESSION, main()?.transcript ?? null, report)
+  mainModel = new MainModelControl({ main, look: m => binding.look(m),
+    type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, key) => binding.sendKeys(pane, key),
+    scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
+  return mainModel
+}
+
 /** Strip context-window suffixes like `[1m]` and lowercase, for comparisons. */
 function normalizeModelId(v: string): string {
   return v.trim().toLowerCase().replace(/\[[0-9]+m\]$/, '')
@@ -339,37 +355,6 @@ function readGlobalDefaultModel(): string | null {
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
-
-/**
- * Replace a JSON file atomically: write a temp file next to it, fsync, then
- * rename over it, so another TUI's settings watcher (or claude's own writer)
- * reads the old file or the new one, never half of one. A symlinked path is
- * resolved and its target replaced (the link stays). The file mode is kept;
- * settings.json is 0600 because it carries env secrets, and the temp file is
- * created with that mode from the start. The format is claude's own
- * (`JSON.stringify(x, null, 2)` + newline), so keys we did not touch stay
- * byte-identical.
- */
-export function writeJsonAtomic(path: string, value: unknown): void {
-  let target = path
-  try { target = realpathSync(path) } catch {}
-  let mode = 0o600
-  try { mode = statSync(target).mode & 0o777 } catch {}
-  const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${Date.now()}.tmp`)
-  let fd: number | null = null
-  try {
-    fd = openSync(tmp, 'wx', mode)
-    writeSync(fd, JSON.stringify(value, null, 2) + '\n')
-    fsyncSync(fd)
-    closeSync(fd)
-    fd = null
-    renameSync(tmp, target)
-  } catch (err) {
-    if (fd !== null) { try { closeSync(fd) } catch {} }
-    try { unlinkSync(tmp) } catch {}
-    throw err
-  }
-}
 
 // ---- /effort session scope (1.27.8) ----------------------------------------
 //
@@ -543,15 +528,40 @@ function isModelScopeSession(): boolean {
 
 /** Write `model` back into ~/.claude/settings.json (null ⇒ remove the key),
  *  preserving every other key. Returns false on any error. */
-function restoreGlobalDefaultModel(prev: string | null): boolean {
+function restoreGlobalDefaultModel(prev: string | null, p = globalSettingsPath()): boolean {
   try {
-    const p = globalSettingsPath()
     const j = JSON.parse(readFileSync(p, 'utf8'))
     if (prev === null) delete j.model
     else j.model = prev
     writeJsonAtomic(p, j)
     return true
   } catch { return false }
+}
+
+/** Take the shared default just before typing. Re-read at completion so edits to
+ * other settings, and an independent change to a different model, are preserved. */
+function scopedModelDefault(value: string): () => string {
+  if (!isModelScopeSession()) return () => ''
+  const warn = '。無法還原整機的模型預設，請檢查 settings.json。'
+  const path = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'settings.json') : globalSettingsPath()
+  const read = (): string | null => {
+    try {
+      const settings = JSON.parse(readFileSync(path, 'utf8'))
+      if (!isPlainObject(settings) || settings.model != null && typeof settings.model !== 'string') throw Error('invalid model setting')
+      return settings.model ?? null
+    } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e }
+  }
+  let before: string | null
+  try { before = read() } catch { return () => warn }
+  return () => {
+    try {
+      const now = read()
+      if (now === before) return ''
+      const target = normalizeModelId(value)
+      if (now === null ? target !== 'default' : !matchesModel(target, { id: normalizeModelId(now), default: now === 'default' })) return ''
+      return restoreGlobalDefaultModel(before, path) ? '' : warn
+    } catch { return warn }
+  }
 }
 
 /**
@@ -1358,19 +1368,20 @@ export async function forwardSharedTuiSlash(
         // 2026-07-10: "選單要能看出目前是哪個模型").
         const isFixed = tmuxName === TMUX_SESSION
         const cbSuffix = isFixed ? '' : `@${tmuxHash6(tmuxName)}`
-        const current = detectCurrentModel(projectsDirOverride, tmuxName)
-        const curNorm = current ? normalizeModelId(current.id) : null
+        const ctl = isFixed ? mainModel : undefined
+        const observed = await ctl?.current()
+        const current = ctl ? (observed && { id: observed.id, source: '主對話最後一次換模型的紀錄' }) : detectCurrentModel(projectsDirOverride, tmuxName)
         const keyboard: InlineButton[][] = modelChoices().map(c => {
-          const isCur = curNorm !== null && c.value !== 'default' && normalizeModelId(c.value) === curNorm
+          const isCur = observed ? matchesModel(c.value, observed) : !!current && c.value !== 'default' && normalizeModelId(c.value) === normalizeModelId(current.id)
           return [{ text: isCur ? `✅ ${c.label}（目前）` : c.label, callback_data: `model:${c.value}${cbSuffix}` }]
         })
         const curLine = current
           ? `目前模型：\`${current.id}\`（${current.source}）\n`
-          : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
+          : ctl ? '目前模型：主對話尚無換模型成功紀錄\n' : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
         await replyToTg(
           '🎛️ 點一個模型切換（或手動 `/model <id>`）：\n' +
             curLine +
-            '⚠️ claude 的 /model 會把選擇存成「全域預設」— 這台機器所有 agent 下次重啟都會用它（有 --model pin 的除外）。',
+            (ctl && isModelScopeSession() ? '這次選擇只套用於主對話。' : '⚠️ claude 的 /model 會把選擇存成「全域預設」— 這台機器所有 agent 下次重啟都會用它（有 --model pin 的除外）。'),
           { keyboard },
         )
         return true
@@ -1402,6 +1413,25 @@ export async function forwardSharedTuiSlash(
         return true
       }
       await replyToTg(`usage: \`${cmd} <value>\``)
+      return true
+    }
+    if (cmd === '/model' && mainModel && tmuxName === TMUX_SESSION) {
+      const inFlight = switchInFlight.get(tmuxName)
+      if (!inFlight) switchInFlight.set(tmuxName, cmd + ' ' + args)
+      try {
+        const notice = await mainModel.announcement(args)
+        await replyToTg(notice.text)
+        if (!notice.proceed) {
+          if (!inFlight) switchInFlight.delete(tmuxName)
+        } else {
+          const result = inFlight ? Promise.resolve('沒送：已有切換進行中（' + inFlight + '）') : mainModel.request(args)
+          void result.then(text => replyToTg(text)).catch(err => console.error('model result:', err))
+            .finally(() => { if (!inFlight) switchInFlight.delete(tmuxName) })
+        }
+      } catch (err) {
+        if (!inFlight) switchInFlight.delete(tmuxName)
+        throw err
+      }
       return true
     }
     try {
@@ -2074,12 +2104,16 @@ export async function handleControlSlash(
   replyToTg: (msg: string, opts?: ReplyOptions) => Promise<void>,
   hooks?: ClearHooks,   // Onsen step 2 (WO-142): /clear draws Joey's restart line first
 ): Promise<boolean> {
-  if (!isControlEnabled()) return false
   const trimmed = text.trim()
   if (!trimmed.startsWith('/')) return false
   const [rawCmd, ...rest] = trimmed.split(/\s+/)
   const cmd = rawCmd.toLowerCase()
   const args = rest.join(' ').trim()
+  if (!isControlEnabled() && !(cmd === '/model' && args && mainModel)) {
+    if (cmd !== '/model' || !mainModel) return false
+    await replyToTg('沒送：找不到主對話 tmux pane')
+    return true
+  }
 
   const tryRun = async (label: string, fn: () => Promise<void>): Promise<void> => {
     try { await fn() } catch (err) {

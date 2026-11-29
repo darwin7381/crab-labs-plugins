@@ -1,0 +1,165 @@
+import { expect, test } from 'bun:test'
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { MainModelControl, modelScreen } from './model-control.ts'
+import { MainModelTranscript } from './model-transcript.ts'
+import { stripAnsi, type Snap } from './pane-look.ts'
+
+const fixture = (name: string) => readFileSync(join(import.meta.dir, 'test-fixtures/wo168', name), 'utf8')
+const snap = (ansi: string): Snap => ({ cmd: '2.1.332', path: '.', inMode: false, paneId: '%7', visible: stripAnsi(ansi), visibleAnsi: ansi, text: stripAnsi(ansi) })
+const idle = snap(fixture('cc-02-idle.ansi')), draft = snap(fixture('cc-03-typed.ansi')), limit = snap(fixture('lab-limit-options-menu.txt'))
+const confirm = (label: string) => snap(fixture('yes-no-confirm-2.txt').replaceAll('Opus 5', label))
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-model-')), manifest = join(dir, '.cc-agent.json'), path = join(dir, 'main.jsonl')
+  writeFileSync(path, '')
+  writeFileSync(manifest, JSON.stringify({ model: 'sonnet', model_override: 'previous' }))
+  const transcript = new MainModelTranscript(manifest, 'bot', path, e => { throw e })
+  const main = { sessionId: 'main', pid: 101, transcript: path }
+  const keys: string[] = [], messages: string[] = []
+  const ctx = { pid: main.pid, sessionId: main.sessionId, pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
+  const record = (label: string, at = new Date(Date.now() + 1)) => {
+    const texts = ['<command-name>/model</command-name>', '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>']
+    for (const content of texts) appendFileSync(path, JSON.stringify({ sessionId: 'main', type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
+  }
+  const ctl = new MainModelControl({ main: () => ctx.bound ? { ...main, pid: ctx.pid, sessionId: ctx.sessionId, busy: ctx.busy } : null, look: async () => ctx.pane,
+    type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
+    key: async (p, k) => { expect(p).toBe('%7'); keys.push(k); ctx.press(k) }, idleMs: 2000, verifyMs: 600 }, transcript)
+  const request = async (target = 'opus') => messages.push(await ctl.request(target))
+  const override = () => JSON.parse(readFileSync(manifest, 'utf8')).model_override
+  return { ctx, ctl, keys, messages, record, request, override, path }
+}
+
+test('a passive watch and TG arriving on the limit share the one stop, then type once at the empty prompt', async () => {
+  const f = setup()
+  f.ctx.pane = limit
+  f.ctx.press = () => { f.ctx.pane = idle }
+  f.ctx.send = () => f.record('Opus 5.5')
+  await Promise.all([f.ctl.poll(), f.request()])
+  expect(f.keys).toEqual(['Enter', '/model opus', 'Enter'])
+  expect(f.messages).toEqual(['✅ 主對話已切換為 claude-opus-5-5'])
+  expect(f.override()).toBe('claude-opus-5-5')
+})
+
+test('after one busy notice a draft, a menu or a lost main ends the request without typing', async () => {
+  for (const next of [draft, snap(fixture('cc-05-model.ansi')), null]) {
+    const f = setup(); f.ctx.busy = true
+    expect(await f.ctl.announcement('opus')).toEqual({ text: '正在換成 opus，正在等這個回合結束', proceed: true })
+    const done = f.request()
+    await Bun.sleep(50)
+    if (next) f.ctx.pane = next
+    else f.ctx.bound = false
+    f.ctx.busy = false
+    await done
+    expect(f.keys).toEqual([])
+    expect(f.messages).toEqual([expect.stringContaining('沒送')])
+    expect(f.override()).toBe('previous')
+  }
+})
+
+test('only a dialog naming the requested model is confirmed, once even when it stays up', async () => {
+  const f = setup()
+  f.ctx.send = () => { f.ctx.pane = confirm('Opus 5.5') }
+  f.ctx.press = () => f.record('Opus 5.5')
+  await f.request()
+  expect(f.keys).toEqual(['/model opus', 'Enter', 'Enter'])
+  expect(f.messages).toEqual(['✅ 主對話已切換為 claude-opus-5-5'])
+  for (const pane of [confirm('Sonnet 5.5'), confirm('Opus 5.5 (1m context)'), snap(confirm('Opus 5.5').visible.replace('Yes, switch to Opus 5.5', 'Yes, switch to Sonnet 5.5')),
+    snap('Switch model?\n❯ 1. Yes\n  2. No, go back')]) {
+    const g = setup()
+    g.ctx.send = () => { g.ctx.pane = pane }
+    await g.request()
+    expect(g.keys).toEqual(['/model opus', 'Enter'])
+    expect(g.messages).toEqual([expect.stringContaining('沒換成')])
+  }
+})
+
+test('an older matching record and a fresh screen echo cannot confirm or resend a timed out request', async () => {
+  const f = setup(); f.record('Opus 5.5', new Date(Date.now() - 20)); await f.ctl.poll()
+  f.ctx.send = () => { f.ctx.pane = snap('❯ /model opus\n  Set model to Opus 5.5\n' + idle.visibleAnsi); f.record('Haiku 5.5') }
+  await f.request()
+  expect(f.messages).toEqual([expect.stringContaining('沒換成')])
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
+  expect(f.override()).toBe('claude-haiku-5-5')
+})
+
+test('a preexisting confirm or tmux copy mode never receives a key', async () => {
+  for (const pane of [confirm('Opus 5.5'), { ...idle, inMode: true }]) {
+    const f = setup(); f.ctx.pane = pane; await f.ctl.poll(); await f.request()
+    expect(f.keys).toEqual([]); expect(f.messages).toHaveLength(1)
+  }
+  expect(modelScreen(snap(confirm('Opus 5.5').visible + '\n  Enter to confirm · Esc to cancel')).target).toBe('Opus 5.5')
+  expect(modelScreen(idle).kind).toBe('idle')
+  expect(modelScreen(draft).kind).toBe('blocked')
+})
+
+test('restoring an old matching transcript record after submission cannot produce a success reply', async () => {
+  const f = setup()
+  f.ctx.send = () => f.record('Opus 5.5', new Date('2020-01-01'))
+  await f.request()
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
+  expect(f.messages).toEqual([expect.stringContaining('沒換成')])
+  expect(f.override()).toBe('previous')
+})
+
+test('fresh success from the same main after inode replacement confirms the submitted command', async () => {
+  const f = setup()
+  f.ctx.send = () => { renameSync(f.path, f.path + '.old'); f.record('Opus 5.5') }
+  await f.request()
+  expect(f.messages).toEqual(['✅ 主對話已切換為 claude-opus-5-5'])
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
+})
+
+test('startup never sends keys, including on a real quota menu and old options above Help', async () => {
+  const help = snap(limit.visible.replace('Enter to confirm · Esc to cancel', '─────────────────────────────────\n   Help\n   Esc to cancel'))
+  for (const screen of [limit, help, idle, draft, confirm('Opus 5.5'), snap(fixture('cc-05-model.ansi'))]) {
+    const f = setup(); f.ctx.pane = screen
+    await f.ctl.poll()
+    expect(f.keys).toEqual([])
+    expect(f.override()).toBe('previous')
+  }
+  const f = setup(); f.ctx.pane = help; await f.request()
+  expect(f.keys).toEqual([])
+  expect(f.messages.at(-1)).toContain('Help')
+  f.ctx.bound = false
+  expect(await f.ctl.dismissLimit()).toBe('unbound')
+})
+
+test('box drawing in a draft, wrapped or visibly truncated model choices never receive Enter', async () => {
+  const f = setup(); f.ctx.pane = snap(fixture('cc-03-typed.ansi').replace('hello there', '│'))
+  await f.request()
+  expect(f.keys).toEqual([])
+  for (const s of [confirm('Opus 4.6').visible.replace('Yes, switch to Opus 4.6', 'Yes, switch to Opus 4.6\n        (1M context)'),
+    confirm('Opus…').visible, confirm('Opus 4.6').visible.replace('Switching to Opus 4.6', 'Switching to Opus\n   4.6')]) {
+    const g = setup(); g.ctx.send = () => { g.ctx.pane = snap(s) }
+    await g.request()
+    expect(g.keys).toEqual(['/model opus','Enter'])
+    expect(g.messages.at(-1)).toContain('沒換成')
+  }
+})
+
+test('a fresh proof follows its verified main session even when the TUI reconnects, and ignores a different session', async () => {
+  for (const session of ['main','other']) {
+    const f = setup()
+    f.ctx.send = () => { f.record('Opus 5.5'); f.ctx.pid++; f.ctx.sessionId = session }
+    await f.request()
+    expect(f.messages[0]).toContain(session === 'main' ? '✅' : '沒換成')
+    expect(f.keys).toEqual(['/model opus','Enter'])
+  }
+})
+
+test('synchronized input refuses before the receipt or before a later confirmation', async () => {
+  const f = setup()
+  f.ctx.pane = { ...idle, synchronized: true }
+  expect(await f.ctl.announcement('opus')).toEqual({ text: '這一格開著同步輸入，沒送', proceed: false })
+  await f.request()
+  expect(await f.ctl.dismissLimit()).toBe('synchronized')
+  expect(f.keys).toEqual([])
+  expect(f.messages).toEqual(['這一格開著同步輸入，沒送'])
+  const g = setup()
+  g.ctx.send = () => { g.ctx.pane = { ...confirm('Opus 5.5'), synchronized: true } }
+  await g.request()
+  expect(g.messages).toEqual(['這一格開著同步輸入，沒送'])
+  expect(g.keys).toEqual(['/model opus', 'Enter'])
+})

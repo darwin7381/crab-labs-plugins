@@ -33,7 +33,7 @@ afterAll(() => { L.__setClaudeBin(restore) })
 const LIMIT_PANE = (opts: string[], cursor = 0) => `\n You've hit your weekly limit · resets 5:48pm (Asia/Taipei)\n\n What do you want to do?\n\n${opts.map((o, i) => ` ${i === cursor ? '❯' : ' '} ${i + 1}. ${o}`).join('\n')}\n\n Enter to confirm · Esc to cancel\n`
 const NORMAL = '\n ╭───────────────╮\n │ > \n ╰───────────────╯\n'
 const SAFE = ['Stop and wait for limit to reset', 'Wait here, then continue automatically at 5:48 PM', 'Upgrade your plan']
-const state = { pane: NORMAL, drives: [] as Array<{ idx: number; key: string }>, rearms: 0, driveResult: 'ok' as 'ok' | 'gone' | 'stuck', clears: true }
+const state = { pane: NORMAL, drives: [] as Array<{ idx: number; key: string }>, rearms: 0, driveResult: 'ok' as 'ok' | 'gone' | 'stuck' | 'unbound', clears: true }
 const deps: any = { role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, deliverToMain: () => {}, authOk: () => false, registryNames: () => ['eve'],
   notifySession: async () => { order.push('offer'); return true }, streamOpen: () => true,                       // the main's MCP stream (PL4: the probe is an offer)
   sweepNow: () => { sweeps++; order.push('sweep') }, sendBot: async (_c: string, text: string) => { sent.push(text); return 7000 + sent.length }, joeyChatId: () => '1',
@@ -142,6 +142,9 @@ test('G16a: no safe option, a menu that is not about the limit, or a drive that 
   state.pane = LIMIT_PANE(SAFE); state.driveResult = 'stuck'
   notice = await wallCycle()
   expect(state.drives.length).toBe(1); expect(state.rearms).toBe(1); expect(notice).toContain('選了「Stop and wait'); expect(notice).toContain('選單還在')
+  state.pane = LIMIT_PANE(SAFE); state.driveResult = 'unbound'
+  notice = await wallCycle()
+  expect(state.rearms).toBe(1); expect(notice).toContain('認不出主對話那一格，沒按')
   state.pane = LIMIT_PANE(SAFE); state.driveResult = 'gone'
   notice = await wallCycle()
   expect(state.drives.length).toBe(1); expect(state.rearms).toBe(0); expect(notice).toContain('選單已經不在了')    // answered somewhere else meanwhile: no action, nothing to re-arm

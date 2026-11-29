@@ -24,7 +24,7 @@ export type OnsenStandin = {
     /** WO-197 (defect 3): a delay before a stored file is served (GET /v1/files/<id>: a large photo) */
     fileDelayMs?: number
     /** a status POST /v1/actions (a create) answers with for that credential (Onsen refuses to make the Action) */
-    actionRefuse?: Record<Who, number> }
+    actionRefuse?: Record<Who, number>; botUsername?: string; messageStatus?: (body: any) => number | undefined }
   /** WO-197: the connector's writes (POST /v1/messages), reactions (POST /v1/messages/<id>/reactions) and edits (PUT /v1/messages/<id>) */
   connector: Array<{ who: Who; kind: 'message' | 'reaction' | 'edit'; id: number; body: any }>
   /** WO-197 (defects 1, 2): Actions (CONTRACT §6, fleet-core onsen_actions.py as onsen-actions-daemon.test.ts has it): POST /v1/actions (made open,
@@ -236,7 +236,12 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
       if (body?.conversation_id != null && (body.client != null || body.chat != null || body.agent != null)) return Response.json({ detail: 'conversation_id or client / chat, not both' }, { status: 400 })
       lines.push({ who, body, at: Date.now() }); return Response.json({ id: 900 + lines.length, at: body?.at ?? new Date().toISOString(), duplicate: false })
     }
+    if (path.endsWith('/extension-records') && st.botUsername) {
+      return Response.json({items: [{collection: 'endpoints', attributes: {username: st.botUsername}}]})
+    }
     if (path === '/v1/messages' && req.method === 'POST') {
+      const status = st.messageStatus?.(body)
+      if (status) return Response.json({ detail: 'test refusal' }, { status })
       if (st.a500[who]) return Response.json({ error: { message: 'database is down' } }, { status: 500 })
       const bad = ['client', 'chat', 'delivery', 'client_msg_id', 'backfilled', 'deliver'].filter(k => k in (body ?? {}))
       if (bad.length || (body?.conversation_id == null) === (body?.to == null)) return Response.json({ error: { message: `with conversation_id / to, no ${bad.join(', ')}` } }, { status: 400 })

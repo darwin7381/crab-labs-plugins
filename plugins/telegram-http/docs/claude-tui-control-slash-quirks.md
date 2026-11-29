@@ -6,6 +6,28 @@ human at the keyboard) hits several non-obvious behaviors. Each item below was r
 empirically on the lab bot (2026-07-03) while fixing Joey's "換 model 後卡住" report.
 Read this before touching `tmuxSendKeys` / `autoConfirmYesNoPicker` / `forwardSharedTuiSlash`.
 
+## Connector `/model`
+
+The connector accepts a Telegram command addressed to its own bot. Both Telegram and web commands with a
+missing or pre-start send time get one reply asking the person to resend. The connector sends the acknowledgement
+for `/model X` first, including the wait when the main is busy. A pull delivery waits for Onsen to accept this reply
+before returning HTTP 200. The second reply reports the outcome. A claimed
+Item runs the command once and closes on that claim, even if Onsen refuses the acknowledgement or the result.
+Both replies use the connector sender's existing retries. An explicit HTTP 4xx ends that write.
+Once Onsen accepts a message, its bridge owns Telegram delivery.
+
+The main TUI must own a live MCP notification stream to this daemon and match its tmux pane. Lanes also checks
+the main session ID. A window with synchronized input gets a refusal. tmux checks the option before every
+command or picker key. On an empty prompt the connector types the command and Enter once. A complete quota dialog
+allows the stop-and-wait choice. A model confirmation must show the complete requested target. The connector
+reports drafts, other menus and uncertain identities. The startup watch only reads.
+
+A successful native `/model` output with a newer timestamp updates `model_override`, including manual choices.
+The registered tier clears a matching override. Verification accepts a newer success from the same session within
+45 seconds of submission, including across JSONL replacement. Session scope restores the shared model default.
+The keeper reads `model_override // model` when it launches the TUI. The older controls below apply to roamers
+and other slash commands.
+
 ## 1. Input-box pollution — clear the draft first (Ctrl-U)
 
 A control slash is typed **at the cursor**. If the user left an unsent draft in the TUI

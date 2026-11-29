@@ -32,7 +32,7 @@ import { join, extname, sep, dirname, basename } from 'path'
 import { spawnSync } from 'child_process'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'http'
 import {
-  handleControlSlash,
+  handleControlSlash, configureMainModel,
   handleCallbackData,
   isControlEnabled,
   controlCommandsForBotApi, sharedTuiCommands,
@@ -65,7 +65,7 @@ import { opsRecipients } from './ops-recipients.ts'
 import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
 import { ScreenStatus, Since, composeRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
-import { PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
+import { MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
 import { ItemPeek, itemRef, type ItemRef, type InboxItem } from './onsen-items.ts'
@@ -157,6 +157,7 @@ const INBOX_ONLY = process.env.CHANNEL_INBOX_ONLY === '1'
 // read here any more (only the bridge reads it, to know which bots to carry). No other setting makes a daemon talk to Telegram.
 const CONNECTOR_AGENT = Onsen.agentName(process.env, process.env.AGENT_WORKSPACE_DIR ?? dirname(STATE_DIR))
 const ROAMER = !INBOX_ONLY && Onsen.isRoamerEnv(process.env)
+const DAEMON_STARTED_MS = Math.floor(performance.timeOrigin)
 const CONNECTOR = !INBOX_ONLY && !ROAMER
 if (!TOKEN && ROAMER) {
   process.stderr.write(
@@ -443,7 +444,7 @@ async function connectorReply(o: { chat: string; sender: string; text: string; r
   // WO-197 segment 2: the topic is Onsen's thread (the lanes keep Onsen's ids; the reply tool's topic is turned into it first: connectorTopicArg); one
   // Onsen does not have in this conversation is dropped by ConnectorSay (a Telegram topic kept from before the switch)
   const kind = body.trim() || !o.files.length ? (o.rich ? 'rich' : 'text') : PHOTO_EXTS.has(extname(o.files[0]!).toLowerCase()) ? 'photo' : 'document'
-  const said = await connectorSay.say({ chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
+  const said = await connectorSay.say({ idemKey: Onsen.sendCtx()?.idemKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
     silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) })
   if (o.turn_id && said.onsenId) itemClaims?.reply(o.turn_id, said.conversationId, said.onsenId, mainTurnNow?.() === o.turn_id ? Lanes.mainSessionId() : undefined)
   return said
@@ -500,18 +501,22 @@ const COMMAND_NOT_CHOSEN = '沒選：沒有更動'
  *  that message, with one line that the choice could not be offered (and the handler's own `/cmd <arg>` hint, when its text has one), so the person
  *  always gets the answer */
 async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk): Promise<void> {
-  const ctx = Onsen.sendCtx()
-  const sender = ctx?.sender && ctx.named !== false && !ctx.skip ? ctx.sender : 'system:control'
   const btns = (keyboard ?? []).flat().filter(b => b && b.callback_data)
   if (btns.length) {
     if (await keyboardAsk(chat, text, btns, where)) return
     text = `${text}\n${choiceNotOffered(text)}`
   }
+  const ctx = Onsen.sendCtx()
+  const sender = ctx?.sender && ctx.named !== false && !ctx.skip ? ctx.sender : 'system:control'
   const tf = where ? topicFields(where) : {}
   try {
     const r = await connectorReply({ chat, sender, text, redact: [], rich: false, files: [], topic: tf.message_thread_id, turn_id: Onsen.turnOfCtx(ctx) })
     if (where) sentIn(chat, r.ids.map(Number), tf)
-  } catch (e) { log('warn', `connector: answer in chat ${chat} not written into Onsen: ${e instanceof Error ? e.message : e}`) }
+  } catch (e) {
+    // Some callers have already acted (e.g. /clear). Replaying their input because the answer was refused would repeat the action.
+    if (ctx?.requireAcceptance) throw e
+    log('warn', `connector: answer in chat ${chat} not written into Onsen: ${e instanceof Error ? e.message : e}`)
+  }
 }
 /** the line a command's answer carries when its choice could not be asked as an Action: the handler's own typed form (a `/cmd <arg>` its text already
  *  names, e.g. /model's 「或手動 `/model <id>`」), else none */
@@ -556,8 +561,11 @@ async function applyKeyboardControl(ka: KeyboardAsk, h: Onsen.ActionHandle, c: O
   const here = ka.where                                                       // answered where the command was typed
   const reply = (msg: string, opts?: ReplyOptions) => sendTextWithMaybeKeyboard(ka.chat, msg, opts?.keyboard, here)
   let ok = true
-  try { await Onsen.withSender('system:control', () => runControlCallback(ka.datas[idx]!, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply)) }
-  catch (e) { ok = false; log('warn', `connector: the choice ${c.option_id} of action ${c.action_id} failed: ${e instanceof Error ? e.message : e}`) }
+  try {
+    const data = ka.datas[idx]!
+    await Onsen.withSender('system:control', () => runControlCallback(data, String(process.env.TELEGRAM_HTTP_PORT ?? HTTP_PORT), reply),
+      { requireAcceptance: data.startsWith('model:') })
+  } catch (e) { ok = false; log('warn', `connector: the choice ${c.option_id} of action ${c.action_id} failed: ${e instanceof Error ? e.message : e}`) }
   acts.applied(h, { at: new Date().toISOString() })
   log('info', `connector: action ${c.action_id} (a command's choice): option ${c.option_id} pressed in Onsen, done as a tap on it`)
   return ok
@@ -584,18 +592,29 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   via?: string, item?: ItemRef, commandId?: string): Promise<boolean> {
   const t = text.trim()
   if (!/^\/[A-Za-z]/.test(t)) return false
-  const cmd = t.split(/\s+/)[0]!.toLowerCase().replace(/@\S+$/, '')
+  const word = t.split(/\s+/)[0]!.toLowerCase()
+  const cmd = word.replace(/@\S+$/, '')
+  if (cmd === '/model' && word !== cmd && word.slice(cmd.length + 1) !== (await bridgeBotName()).toLowerCase()) return false
   const here: Lanes.TopicAsk = { chat, ...(topic != null ? { topic } : {}) }
-  const reply = (msg: string, opts?: ReplyOptions) => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
+  const stale = cmd === '/model' && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
+  let notice = 0
+  const reply = (msg: string, opts?: ReplyOptions) => {
+    const send = () => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
+    if (cmd !== '/model') return send()
+    const idemKey = `c:${CONNECTOR_AGENT}:${chat}:model:${commandId || ref}:${stale ? 'stale' : ++notice}`
+    // A claimed Item gets one attempt at the command, even when Onsen refuses its acknowledgement.
+    return Onsen.withSender('system:control', send, { idemKey, requireAcceptance: !item })
+  }
   const name = user || userId
   if (item) {
-    const control = isControlEnabled() && (sharedTuiCommands().includes(cmd) || controlCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/kill-stuck', '/sessions', '/list'].includes(cmd))
+    const control = (CONNECTOR && cmd === '/model') || isControlEnabled() && (sharedTuiCommands().includes(cmd) || controlCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/kill-stuck', '/sessions', '/list'].includes(cmd))
     if (!control && !['/start', '/help', '/status', '/main', '/lanes'].includes(cmd)) return false
     if (!itemReceiver || !(await itemReceiver.receive([item])).given.has(item.onsen_item_id)) throw new Error('command item not available')
   }
   let handled = false
   try {
     handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
+      if (stale) { await reply('這則是換版或重開前送的，沒做；要的話再送一次'); return true }
       if (cmd === '/start') { await reply(START_TEXT); return true }
       if (cmd === '/help') { await reply(HELP_TEXT); return true }
       if (cmd === '/status') { await reply(await pairedStatusText(user ? `@${user}` : userId)); return true }
@@ -605,7 +624,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
         return true
       }
       if (Lanes.LANES_ON && cmd === '/lanes') { await reply(await Lanes.lanesCommand(t, name)); return true }
-      if (isControlEnabled() && await handleControlSlash(t, String(HTTP_PORT), reply, { ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
+      if ((isControlEnabled() || (CONNECTOR && cmd === '/model')) && await handleControlSlash(cmd === '/model' ? t.replace(/^\S+/, cmd) : t, String(HTTP_PORT), reply, { ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply) !== false) return true
       return false
     }), h => h !== false)
@@ -3091,6 +3110,7 @@ function ownLookFor(tmux: string): ((t: string) => Promise<string>) | undefined 
 }
 /** WO-168: how old a look of the own pane the lanes' main-wall probe takes (it looks right before it presses: a fresh one) */
 const MAIN_PICKER_LOOK_MS = 250
+let connectorModels: ReturnType<typeof configureMainModel> | undefined
 if (isControlEnabled() || isRoamerEnabled()) {
   dutyOfficer = new DutyOfficer({
     // WO-168: its own pane through the record's capture and the record (no capture of its own there); roamer panes as before
@@ -4166,6 +4186,11 @@ const mentionCards: MentionCards | null = INBOX_ONLY || !onsen ? null : new Ment
 // which claude process holds each MCP stream: the socket lookup (lanes-proc: lsof on a Mac, /proc on Linux), once per stream. ONSEN_PEER_LOOKUP=0: none
 // (every open stream counts as the main's)
 const streams = new OnsenStatus.Streams({ open: () => sseOpen.entries() })
+const noteStreamPeer = (sid: string, req: IncomingMessage) => {
+  const claude = Lanes.claudePidOf(req, HTTP_PORT!)
+  streams.note(sid, claude, claude ?? (CONNECTOR ? Lanes.socketPeerPid(req, HTTP_PORT!) : null))
+}
+if (CONNECTOR && process.env.ONSEN_PEER_LOOKUP !== '0') onsenPeer = noteStreamPeer
 const registry = new OnsenStatus.Registry({
   dir: process.env.ONSEN_SESSIONS_DIR || join(homedir(), '.claude', 'sessions'), workspace: AGENT_WORKSPACE_DIR, transcripts: () => TRANSCRIPT_DIR,
   tmux: process.env.CHANNEL_BOT_TMUX_SESSION || null, sessionId: Lanes.LANES_ON ? () => Lanes.mainSessionId() : undefined,
@@ -4224,7 +4249,11 @@ if (Lanes.LANES_ON) {
       // a look that failed throws (inspectMainMenu: 「main pane not readable」), never an empty screen
       capture: () => ownPaneReader ? ownPaneReader.fresh(MAIN_PICKER_LOOK_MS).then(l => { if (!l) throw new Error('the main\'s pane could not be read'); return l.visible }) : capturePane(process.env.CHANNEL_BOT_TMUX_SESSION!),
       detect: detectStartupPicker,
-      drive: (idx: number, key: string) => driveStartupPicker(process.env.CHANNEL_BOT_TMUX_SESSION!, idx, key, ownLookFor(process.env.CHANNEL_BOT_TMUX_SESSION!)),   // WO-168: through the one capture
+      ...(CONNECTOR ? {
+        drive: async () => connectorModels?.dismissLimit() ?? 'stuck' as const,
+      } : {
+        drive: (idx: number, key: string) => driveStartupPicker(process.env.CHANNEL_BOT_TMUX_SESSION!, idx, key, ownLookFor(process.env.CHANNEL_BOT_TMUX_SESSION!)),
+      }),
       // WO-168 item 5: 「選項已再傳給你」 is kept by the duty officer when it watches the main's pane (its open question again, or the menu put to Joey now:
       // an Onsen Action, and Telegram buttons on a roamer); the startup-picker it used to re-arm skips that pane, so the sentence went out with no buttons
       rearm: () => {
@@ -4411,6 +4440,36 @@ if (Lanes.LANES_ON) {
     log('info', `lanes: threads of ${self} go to Onsen (${onsen.cfg.base}/threads/events, through the spool); the start handshake runs once the spool is sent`)
   }
 }
+
+// The model journal follows only the identified main. Reading its transcript is
+// independent of whether the TUI is visible, busy, or has an active TG command.
+function registeredModelMain(): ModelMain | null {
+  const gen = Lanes.LANES_ON ? Lanes.mainGenRow() : null
+  const expected = Lanes.LANES_ON ? Lanes.mainSessionId() : null
+  const dir = process.env.CHANNEL_BOT_PROJECTS_DIR || TRANSCRIPT_DIR
+  const path = gen && Lanes.mainTranscriptFile(dir)
+  const hook = expected && path && basename(path) === expected + '.jsonl'
+    ? { sessionId: expected, pid: Number(gen!.pid), transcript: path } : undefined
+  if (Lanes.LANES_ON && (!expected || gen && !hook)) return null
+  const entry = registry.modelMain(expected, streams.modelPeers(streamLive), hook)
+  if (!entry || !/^[\w-]+$/.test(entry.sessionId)) return null
+  return { sessionId: entry.sessionId, pid: entry.pid, paneId: /(%\d+)$/.exec(entry.tmux ?? '')?.[1],
+    transcript: entry.transcript ?? join(dir, entry.sessionId + '.jsonl'), busy: gen?.state === 'in_turn' || entry.status === 'busy' }
+}
+if (CONNECTOR) {
+  const report = (e: unknown) => log('warn', `model control: ${e instanceof Error ? e.message : e}`)
+  const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report)
+  if (ownPaneTmux || existsSync(join(AGENT_WORKSPACE_DIR, '.cc-agent.json'))) {
+    let reading = false
+    const poll = () => {
+      if (reading) return
+      reading = true
+      void control.poll().catch(report).finally(() => { reading = false })
+    }
+    poll()
+    setInterval(poll, 1000).unref()
+  }
+}
 // Onsen step 3 (WO-143): what the daemon already knows, recorded as facts (onsen-status.ts). Recording off for this agent: nothing (no timer, no tap).
 //   delivered  handleInbound took Joey's message in (both modes)
 //   in_session WO-165: handed to the session. Lanes on: M1 offered it to the idle main, or bound it (a pull at a boundary hands it over and binds it at
@@ -4529,7 +4588,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   const watch = tap ? null : new OnsenStatus.TurnWatch({ dir: () => consumptionCheckAvailable() ? TRANSCRIPT_DIR : null, facts, joey: onsenJoeyOf, changed: kick,
     session: () => { try { return registry.mainSessionId() } catch { return null } }, turnEnded })
   mainTurnNow = () => { try { return (tap ? tap.turnFacts()?.id : watch?.turnFacts()?.id) ?? null } catch { return null } }   // WO-172
-  onsenPeer = process.env.ONSEN_PEER_LOOKUP === '0' ? null : (sid, req) => streams.note(sid, Lanes.claudePidOf(req, HTTP_PORT!))
+  onsenPeer = process.env.ONSEN_PEER_LOOKUP === '0' ? null : noteStreamPeer
   registryStatusChanged = kick
   const source: OnsenStatus.StatusSource = registry
   const turnStarts = new OnsenStatus.TurnStarts()
@@ -5460,6 +5519,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         //   4. Flush mem queue + disk pending — SDK now has the stream and
         //      our server.notification calls reach claude
         //   5. THEN await the long-lived SSE request lifecycle
+        streams.note(sessionId, null)
         sseOpen.set(sessionId, true)
         sseReadyAt.set(sessionId, Date.now() + READY_DELAY_MS)   // pushes wait for the client handler
         // WO-126: a session that reconnects after this daemon restarted keeps the tool list it fetched before (claude-code lists again on
@@ -5564,6 +5624,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         function onPeerGone(why: string): void {
           if (peerGone) return
           peerGone = true
+          streams.note(sessionId, null)
           clearInterval(keepaliveTimer)
           if (sseOpen.get(sessionId)) sseOpen.set(sessionId, false); sseReadyAt.delete(sessionId)
           log('info', `SSE peer gone for ${sessionId} (${why}) — SSE marked closed; GC evicts after ${SESSION_GRACE_MS / 1000}s grace unless the client re-opens SSE`)
@@ -5582,7 +5643,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         // lanes: which claude process owns this session (socket → pid). Told only now that the SDK holds the stream (streamLive) and the client
         // is ready: a starting main becomes offerable at this point and not before, so its first offer is never written into a stream that drops it.
         if (Lanes.LANES_ON) { try { Lanes.noteMcpSocket(sessionId, req) } catch (e) { log('warn', `lanes: noteMcpSocket ${e}`) } }
-        if (onsenPeer) { try { onsenPeer(sessionId, req) } catch {} }       // Onsen 1.45.1: the claude process of this stream (lanes on: the lookup above, kept)
+        if (onsenPeer && !peerGone && streamLive(sessionId)) { try { onsenPeer(sessionId, req) } catch {} }       // Onsen 1.45.1: the claude process of this stream (lanes on: the lookup above, kept)
         let boundServer: Server | undefined
         for (const s of activeServers) {
           if (serverSessionId.get(s) === sessionId) { boundServer = s; break }
@@ -5616,6 +5677,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
           // Disarm: a keep-alive socket can outlive this stream (server-side end)
           // and be reused; its later 'close' must not touch this session.
           peerGone = true
+          streams.note(sessionId, null)
           sseSocket?.off('close', onSocketClose)
         }
         return
