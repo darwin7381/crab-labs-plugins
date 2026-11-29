@@ -3,8 +3,21 @@
 1. Core 的成員模式仍為 `pull` 時，由 Sonn 在舊副本等主線與分身交完手上的工作。確認連接器閒置，本機待送的舊回報、Call 結果與排程結果均為 0。在 agent-inbox 核對 `onsen_pull.pending=0` 且 `last_seq=acked_seq`；已交付但尚未 ACK 的序號也算在途。
 2. 停下舊副本的 telegram-http 與 agent-inbox，等舊 GET 結束，再核對最後落盤的待送與 ACK 游標。若仍有在途，保持 Core 為 `pull`，由舊版做完，再停機核對。全部清空後才 `PUT` 成員模式為 `take`，確認成功後以同一份狀態啟動新版兩支 daemon。
 3. 切換後，新版先向 Core 確認走領，再檢查本機待送與配對 inbox。若出現「舊路仍有在途」，保留原紀錄與游標，將 `[warn]` 列出的 Call、run、FIFO 位置或 inbox 序號交給 Chiron。這些紀錄由 Chiron 逐筆決定。等候期間保持 Core 為 `take`、新版繼續運行，每 60 秒重查；檢查通過才開始領件。
-4. 核對日誌的 `onsen take: started`，再以 Core 的 Item 事件核對首件交付。走領後需要退回版本時，將 `current` 指回上一個 v2 commit、重開兩支 daemon，沿用走領及同一份狀態。
+4. 核對日誌的 `onsen take: started`，再以 Core 的 Item 事件核對首件交付。退回舊版或更換配對版本前，先停止接受新的 send，停 agent-inbox，讓現版 TG 繼續匯入並送完結果。使用該成員兩支服務**實際配置**的 TG 狀態目錄與配對 token 目錄執行下列唯讀檢查（預設 token 目錄是 `~/.claude/agent-inbox/mcp-tokens`）。
+
+   ```sh
+   python3 wo213/check-peer-results.py "$TELEGRAM_STATE_DIR" "$MCP_TOKEN_DIR" "$member"
+   ```
+
+   兩個計數都是 0、程式成功退出後，停 TG，再跑一次檢查。檢查失敗時保留原檔，啟動能處理 peer 結果的現版 TG，查明錯誤並確認訊息已送達。通過後才將 `current` 指回舊版（含 `dbd8fd1`）並以同一份狀態重開兩支 daemon。升級時先啟動新版 TG，再開新版 inbox，避免新 inbox 寫出舊 TG 無法匯入的檔案。
 
 首切檢查只略過舊 FIFO 的 `k=s` 狀態快照。游標後的其餘舊列都算在途，包括編輯、交付回執、尚在上傳的附件，以及種類不明或截斷的列。Chiron 可依日誌中的 FIFO 位移和紀錄識別碼逐筆核對。等待期間，agent 可照常透過 Onsen 送新的 reply、同行訊息及通知。
 
 lab-relay 曾使用 `0c2830c`。換它的副本前，由切換人核對本機待送的排程回執與 Call 歸屬，確認是測試資料後才清理。
+
+## R6 後續追蹤
+
+- G。歷史 Call 查詢遇到無法解析的 journal 行會持續重試。保留 handoff 及 journal，記錄損壞位置。後續以截斷行測試可恢復的範圍，避免將舊回答配到下一回合。
+- H。背景送達後的 BTCC 狀態、主線 outbound 對照與 M3 義務需要依原回合補登。重送可能跨越重啟或新回合，後續以 Core 已收下但 ACK 遺失的案例驗證補登一次。
+- I。首領等待時重啟對 FIFO 邊界的影響待重現。記錄首次啟動時的游標與檔尾，再比對重啟前後哪些行被歸為舊在途。
+- J。持有同行唯一 Call 時，`because` 加上空白 `reply_to` 仍可能被 TG 推斷成回答。送新的獨立工作應等該 Call 釋放。後續在實際 TG 的 lanes 開／關組合測試明示工作與隱含回覆。
