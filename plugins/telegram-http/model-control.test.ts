@@ -45,7 +45,7 @@ test('a passive watch and TG arriving on the limit share the one stop, then type
 test('after one busy notice a draft, a menu or a lost main ends the request without typing', async () => {
   for (const next of [draft, snap(fixture('cc-05-model.ansi')), null]) {
     const f = setup(); f.ctx.busy = true
-    expect(await f.ctl.announcement('opus')).toBe('正在換成 opus，正在等這個回合結束')
+    expect(await f.ctl.announcement('opus')).toEqual({ text: '正在換成 opus，正在等這個回合結束', proceed: true })
     const done = f.request()
     await Bun.sleep(50)
     if (next) f.ctx.pane = next
@@ -147,4 +147,19 @@ test('a fresh proof follows its verified main session even when the TUI reconnec
     expect(f.messages[0]).toContain(session === 'main' ? '✅' : '沒換成')
     expect(f.keys).toEqual(['/model opus','Enter'])
   }
+})
+
+test('synchronized input refuses before the receipt or before a later confirmation', async () => {
+  const f = setup()
+  f.ctx.pane = { ...idle, synchronized: true }
+  expect(await f.ctl.announcement('opus')).toEqual({ text: '這一格開著同步輸入，沒送', proceed: false })
+  await f.request()
+  expect(await f.ctl.dismissLimit()).toBe('synchronized')
+  expect(f.keys).toEqual([])
+  expect(f.messages).toEqual(['這一格開著同步輸入，沒送'])
+  const g = setup()
+  g.ctx.send = () => { g.ctx.pane = { ...confirm('Opus 5.5'), synchronized: true } }
+  await g.request()
+  expect(g.messages).toEqual(['這一格開著同步輸入，沒送'])
+  expect(g.keys).toEqual(['/model opus', 'Enter'])
 })

@@ -1,14 +1,15 @@
 import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
 import { isClaudeCmd } from './duty-officer.ts'
-import type { ModelMain, Snap } from './pane-look.ts'
+import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
 import { MainModelTranscript, matchesModel, selection, validModel } from './model-transcript.ts'
 
-type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm'; description: string; target?: string; options?: MenuOption[]; choice?: number }
+type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; target?: string; options?: MenuOption[]; choice?: number }
 type Pane = Screen & { id: string }
 const noPane = '找不到唯一的主對話 tmux pane'
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
 
 export function modelScreen(snap: Snap, busy = false): Screen {
+  if (snap.synchronized) return { kind: 'synchronized', description: SYNC_INPUT }
   if (snap.inMode || !isClaudeCmd(snap.cmd)) return { kind: 'blocked', description: '主對話沒有停在 Claude Code 輸入畫面' }
   const { st, box, below } = regionParts(snap.visible)
   const prompt = /^\s*❯(?:\s|$)/.test(box[0] ?? '') && !below.some(l => /^\s*▔{8,}/.test(l))
@@ -71,7 +72,7 @@ type IO = {
 }
 
 export class MainModelControl {
-  private closing?: { pane: string; work: Promise<'ok' | 'stuck'> }
+  private closing?: { pane: string; work: Promise<'ok' | 'stuck' | 'synchronized'> }
   private stoppedPane?: string
   constructor(private io: IO, private transcript: MainModelTranscript) {}
 
@@ -110,14 +111,15 @@ export class MainModelControl {
     await this.io.key(p.id, 'Enter')
     return true
   }
-  private stopLimit(main: ModelMain, p: Pane): Promise<'ok' | 'stuck'> {
+  private stopLimit(main: ModelMain, p: Pane): Promise<'ok' | 'stuck' | 'synchronized'> {
     if (this.closing?.pane === p.id) return this.closing.work
     if (this.stoppedPane === p.id) return Promise.resolve('stuck')
-    const close = async (): Promise<'ok' | 'stuck'> => {
+    const close = async (): Promise<'ok' | 'stuck' | 'synchronized'> => {
       if (await this.choose(main, p, s => s.kind === 'limit')) this.stoppedPane = p.id
       for (let n = 0; n < 6; n++) {
         await Bun.sleep(400)
         const live = await this.pane(main)
+        if (live?.kind === 'synchronized') return 'synchronized'
         if (live && live.kind !== 'limit') return 'ok'
       }
       return 'stuck'
@@ -126,21 +128,26 @@ export class MainModelControl {
     this.closing = { pane: p.id, work }
     return work
   }
-  async dismissLimit(): Promise<'ok' | 'gone' | 'stuck' | 'unbound'> {
+  async dismissLimit(): Promise<'ok' | 'gone' | 'stuck' | 'unbound' | 'synchronized'> {
     const main = this.io.main()
     const p = main && await this.pane(main)
     if (!main || !p) return 'unbound'
-    if (p.kind === 'limit') return this.stopLimit(main, p)
+    if (p.kind === 'synchronized') return 'synchronized'
+    if (p.kind === 'limit') {
+      try { return await this.stopLimit(main, p) }
+      catch (e) { if (e instanceof Error && e.message === SYNC_INPUT) return 'synchronized'; throw e }
+    }
     return p.kind === 'idle' || p.kind === 'busy' ? 'gone' : 'stuck'
   }
   async poll() {
     await this.current(false)
   }
 
-  async announcement(value: string): Promise<string> {
+  async announcement(value: string): Promise<{ text: string; proceed: boolean }> {
     const main = this.io.main()
     const pane = main && await this.pane(main)
-    return '正在換成 ' + value + (pane?.kind === 'busy' ? '，正在等這個回合結束' : '')
+    if (pane?.kind === 'synchronized') return { text: SYNC_INPUT, proceed: false }
+    return { text: '正在換成 ' + value + (pane?.kind === 'busy' ? '，正在等這個回合結束' : ''), proceed: true }
   }
 
   async request(value: string): Promise<string> {
@@ -160,9 +167,10 @@ export class MainModelControl {
       for (;;) {
         p = await this.pane(main)
         if (!p) return '沒送：' + noPane
+        if (p.kind === 'synchronized') return SYNC_INPUT
         if (p.kind === 'idle') break
         if (p.kind === 'limit' && !stopped) {
-          await this.stopLimit(main, p)
+          if (await this.stopLimit(main, p) === 'synchronized') return SYNC_INPUT
           stopped = true
           continue
         }
@@ -191,6 +199,7 @@ export class MainModelControl {
       do {
         const { live, original, hit } = await inspect()
         if (hit && matchesModel(value, hit)) return '✅ 主對話已切換為 ' + hit.id
+        if (live?.kind === 'synchronized') return SYNC_INPUT
         description = live?.description ?? noPane
         if (original && live?.kind === 'confirm') {
           if (!correct(live)) break
@@ -204,6 +213,9 @@ export class MainModelControl {
       const { hit: last } = await inspect()
       if (last && matchesModel(value, last)) return '✅ 主對話已切換為 ' + last.id
       return '沒換成，畫面上是' + description + (last ? `。主對話紀錄是 ${last.id}，要求的是 ${value}。` : '')
-    } catch (e) { return (submitted ? '沒換成，畫面上是' + description + '。' : '沒送：') + (e instanceof Error ? e.message : String(e)) }
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e)
+      return reason === SYNC_INPUT ? reason : (submitted ? '沒換成，畫面上是' + description + '。' : '沒送：') + reason
+    }
   }
 }

@@ -97,3 +97,26 @@ test('a closed, unknown or unready notification stream cannot vouch for a model 
   open.set('s1',false)
   expect([...streams.modelPeers(live)]).toEqual([11])
 })
+
+test.skipIf(!installed)('the target window checks synchronize-panes in tmux for every command and confirmation key', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 's-')), socket = join(dir, 's')
+  const tmux = (...args: string[]) => execFileSync('tmux', ['-S', socket, '-f', '/dev/null', ...args], { encoding: 'utf8' })
+  try {
+    tmux('new-session', '-ds', 'model', 'exec cat')
+    tmux('split-window', '-t', 'model:', 'exec cat')
+    tmux('new-window', '-t', 'model:', 'exec cat')
+    const binding = new MainPaneBinding('model', socket)
+    tmux('set-window-option', '-t', '%0', 'synchronize-panes', 'on')
+    for (const keys of [['/model opus', 'Enter'], ['Down'], ['Enter']]) {
+      await expect(binding.sendKeys('%0', ...keys)).rejects.toThrow('這一格開著同步輸入，沒送')
+    }
+    expect(tmux('capture-pane', '-pt', '%0').trim()).toBe('')
+    expect(tmux('capture-pane', '-pt', '%1').trim()).toBe('')
+    tmux('set-window-option', '-t', '%0', 'synchronize-panes', 'off')
+    await binding.sendKeys('%0', '/model opus[1m]', 'Enter')
+    expect(tmux('capture-pane', '-pt', '%0')).toContain('/model opus[1m]')
+    expect(tmux('capture-pane', '-pt', '%1').trim()).toBe('')
+  } finally {
+    try { tmux('kill-server') } finally { rmSync(dir, { recursive: true, force: true }) }
+  }
+})

@@ -330,7 +330,7 @@ export function configureMainModel(main: () => ModelMain | null, binding: MainPa
   report: (e: unknown) => void): MainModelControl {
   const transcript = new MainModelTranscript(manifest, TMUX_SESSION, main()?.transcript ?? null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
-    type: (pane, command) => tmuxSendKeys(command, pane), key: (pane, key) => tmuxSendCtrlKey(key, pane),
+    type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, key) => binding.sendKeys(pane, key),
     scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
   return mainModel
 }
@@ -1419,8 +1419,11 @@ export async function forwardSharedTuiSlash(
       const inFlight = switchInFlight.get(tmuxName)
       if (!inFlight) switchInFlight.set(tmuxName, cmd + ' ' + args)
       try {
-        await replyToTg(await mainModel.announcement(args))
-        if (inFlight) {
+        const notice = await mainModel.announcement(args)
+        await replyToTg(notice.text)
+        if (!notice.proceed) {
+          if (!inFlight) switchInFlight.delete(tmuxName)
+        } else if (inFlight) {
           await replyToTg('沒送：已有切換進行中（' + inFlight + '）')
         } else {
           void mainModel.request(args).then(result => replyToTg(result))

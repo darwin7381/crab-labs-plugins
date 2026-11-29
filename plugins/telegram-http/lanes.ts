@@ -252,7 +252,7 @@ export interface LanesDeps {
 export type MainPicker = {
   capture: () => Promise<string>
   detect: (pane: string) => { key: string; title: string; options: string[] } | null
-  drive: (idx: number, key: string) => Promise<'ok' | 'gone' | 'stuck' | 'unbound'>
+  drive: (idx: number, key: string) => Promise<'ok' | 'gone' | 'stuck' | 'unbound' | 'synchronized'>
   rearm: () => void
 }
 
@@ -3994,7 +3994,7 @@ export function pickContinueOption(options: string[]): number | null {
   const i = options.findIndex(label => PICK_WAIT.test(label) && !PICK_CONTINUE.test(label) && !NEVER_PICK.test(label))
   return i >= 0 ? i : null
 }
-export type MenuResult = { key: string; options: string[]; chose?: { idx: number; label: string }; result?: 'ok' | 'gone' | 'stuck' | 'unbound' | 'error'; resurfaced: boolean }
+export type MenuResult = { key: string; options: string[]; chose?: { idx: number; label: string }; result?: 'ok' | 'gone' | 'stuck' | 'unbound' | 'synchronized' | 'error'; resurfaced: boolean }
 /** Look at the main's pane. drive=true: drive the passive wait option of a LIMIT menu (the pane must speak of a limit, so another menu that happens to
  *  say "continue" is not touched). A menu that is not driven, or did not clear, is re-armed for Joey. null = no pane, or no menu on it. */
 async function inspectMainMenu(drive: boolean, why: string): Promise<MenuResult | null> {
@@ -4011,7 +4011,7 @@ async function inspectMainMenu(drive: boolean, why: string): Promise<MenuResult 
   if (idx != null) {
     res.chose = { idx, label: pk.options[idx] }
     try { res.result = await mp.drive(idx, pk.key) } catch (e) { res.result = 'error'; D.log('warn', `lanes: driving the main's menu failed: ${e}`) }
-    if (res.result === 'stuck' || res.result === 'unbound' || res.result === 'error') { mp.rearm(); res.resurfaced = true }
+    if (res.result === 'stuck' || res.result === 'unbound' || res.result === 'synchronized' || res.result === 'error') { mp.rearm(); res.resurfaced = true }
   } else { mp.rearm(); res.resurfaced = true }
   logos('lane.main_menu', { why, key: pk.key, options: pk.options, chose: res.chose ?? null, result: res.result ?? null, resurfaced: res.resurfaced })
   return res
@@ -4061,6 +4061,7 @@ export function mainMenuOwned(options: string[]): boolean {
 function menuSentence(m: MenuResult): string {
   const labels = m.options.map((l, i) => `${i + 1}. ${l}`).join('｜')
   if (m.chose && m.result === 'ok') return `主線停在一個選單（${labels}），已選「${m.chose.label}」，選單已收起。`
+  if (m.result === 'synchronized') return '這一格開著同步輸入，沒送。選項已再傳給你。'
   if (m.result === 'unbound') return '認不出主對話那一格，沒按。選項已再傳給你。'
   if (m.chose && m.result === 'gone') return `主線停在一個選單（${labels}），要選「${m.chose.label}」時選單已經不在了（可能別處已經選掉），沒有動作。`
   if (m.chose) return `主線停在一個選單（${labels}），選了「${m.chose.label}」但選單還在，選項已再傳給你，請點一個。`
