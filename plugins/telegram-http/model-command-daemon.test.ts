@@ -21,7 +21,6 @@ const payload = (id: number, text: string, sent_at?: string) => ({ message_id: S
 const post = (p: ReturnType<typeof payload>, receiver = tg) => fetch('http://127.0.0.1:' + receiver.port + '/onsen/person', {
   method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({kind:'person_message', seq: Number(p.message_id), dedupe: 'pm:' + p.message_id, payload:p}) })
 const messages = () => onsen.connector.filter(r => r.kind === 'message').map(r => r.body.body)
-const stale = '這則是換版或重開前送的，沒做；要的話再送一次'
 beforeAll(async () => {
   for (const [i, cmd] of ['/model opus','/model@Fixture_Bot opus','/model haiku'].entries()) {
     onsen.put('adam','person_message',payload(901+i,cmd,i < 2 ? new Date(Date.now()-3600000).toISOString() : undefined), 'pm:' + (901+i))
@@ -40,7 +39,8 @@ afterAll(async () => { await inbox?.stop(); await tg?.stop(); api.stop(); inboxA
 
 test('the first pull acknowledges old or undated Telegram and web model commands with one refusal each', async () => {
   expect(await until(() => onsen.inbox.length === 5 && onsen.inbox.every(i => i.acked),15000)).toBe(true)
-  expect(messages()).toEqual(Array(5).fill(stale))
+  expect(messages().sort()).toEqual(['haiku', 'haiku', 'haiku', 'opus', 'opus'].map(value =>
+    '這則是換版或重開前送的，沒做\n請再送一次 `/model ' + value + '`'))
   expect(received).toEqual([])
 },20000)
 
@@ -60,6 +60,7 @@ test('model receipt precedes HTTP 200, and a transient result failure is retried
   expect(messages()[before]).toBe('正在換成 opus')
   expect(await until(() => messages().length === before+2)).toBe(true)
   const attempts = onsen.seen.filter(x => x.path === '/v1/messages' && x.body?.body?.startsWith('沒送'))
+  expect(messages().at(-1)).toEndWith('請再送一次 `/model opus`')
   expect(attempts).toHaveLength(2)
   expect(attempts[0].body.idem_key).toBe(attempts[1].body.idem_key)
   expect(await (await post(p)).json()).toMatchObject({duplicate:true})

@@ -39,7 +39,7 @@ import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
-import { MainModelControl } from './model-control.ts'
+import { MainModelControl, withModelRetry } from './model-control.ts'
 import { MainModelTranscript, matchesModel } from './model-transcript.ts'
 import type { MainPaneBinding, ModelMain } from './pane-look.ts'
 
@@ -1430,7 +1430,7 @@ export async function forwardSharedTuiSlash(
           hooks?.switchResult?.(Promise.resolve(false))
           if (!inFlight) switchInFlight.delete(tmuxName)
         } else {
-          const result = inFlight ? Promise.resolve({ text: '沒送：已有切換進行中（' + inFlight + '）', applied: false }) : mainModel.request(args)
+          const result = inFlight ? Promise.resolve({ text: withModelRetry('沒送：已有切換進行中（' + inFlight + '）', args), applied: false }) : mainModel.request(args)
           if (notice.bound) hooks?.switchResult?.(result.then(r => r.applied))
           void result.then(r => replyToTg(r.text)).catch(err => console.error('model result:', err))
             .finally(() => { if (!inFlight) switchInFlight.delete(tmuxName) })
@@ -2142,7 +2142,7 @@ export async function handleControlSlash(
   const args = rest.join(' ').trim()
   if (!isControlEnabled() && !(cmd === '/model' && args && mainModel)) {
     if (cmd !== '/model' || !mainModel) return false
-    await replyToTg('沒送：找不到主對話 tmux pane')
+    await replyToTg(withModelRetry('沒送：找不到主對話 tmux pane', args))
     return true
   }
 

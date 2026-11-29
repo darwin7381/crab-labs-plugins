@@ -4,28 +4,27 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { MainModelControl, modelScreen } from './model-control.ts'
 import { MainModelTranscript } from './model-transcript.ts'
-import { stripAnsi, type Snap } from './pane-look.ts'
+import { MainPaneBinding, stripAnsi, type Snap } from './pane-look.ts'
 
 const fixture = (name: string) => readFileSync(join(import.meta.dir, 'test-fixtures/wo168', name), 'utf8')
 const snap = (ansi: string): Snap => ({ cmd: '2.1.332', path: '.', inMode: false, paneId: '%7', visible: stripAnsi(ansi), visibleAnsi: ansi, text: stripAnsi(ansi) })
 const idle = snap(fixture('cc-02-idle.ansi')), draft = snap(fixture('cc-03-typed.ansi')), limit = snap(fixture('lab-limit-options-menu.txt'))
 const confirm = (label: string) => snap(fixture('yes-no-confirm-2.txt').replaceAll('Opus 5', label))
 
-function setup() {
+function setup(capture?: (mainSession: string) => Snap | null, scope?: () => () => string) {
   const dir = mkdtempSync(join(tmpdir(), 'tg-model-')), manifest = join(dir, '.cc-agent.json'), path = join(dir, 'main.jsonl')
   writeFileSync(path, '')
   writeFileSync(manifest, JSON.stringify({ model: 'sonnet', model_override: 'previous' }))
   const transcript = new MainModelTranscript(manifest, 'bot', path, e => { throw e })
-  const main = { sessionId: 'main', pid: 101, transcript: path }
   const keys: string[] = [], messages: string[] = []
-  const ctx = { pid: main.pid, sessionId: main.sessionId, pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
+  const ctx = { pid: 101, sessionId: 'main', pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
   const record = (label: string, at = new Date(Date.now() + 1)) => {
     const texts = ['<command-name>/model</command-name>', '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>']
-    for (const content of texts) appendFileSync(path, JSON.stringify({ sessionId: 'main', type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
+    for (const content of texts) appendFileSync(join(dir, ctx.sessionId + '.jsonl'), JSON.stringify({ sessionId: ctx.sessionId, type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
   }
-  const ctl = new MainModelControl({ main: () => ctx.bound ? { ...main, pid: ctx.pid, sessionId: ctx.sessionId, busy: ctx.busy } : null, look: async () => ctx.pane,
+  const ctl = new MainModelControl({ main: () => ctx.bound ? { pid: ctx.pid, sessionId: ctx.sessionId, transcript: join(dir, ctx.sessionId + '.jsonl'), busy: ctx.busy } : null, look: async main => capture ? capture(main.sessionId) : ctx.pane,
     type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
-    key: async (p, k) => { expect(p).toBe('%7'); keys.push(k); ctx.press(k) }, idleMs: 2000, verifyMs: 600 }, transcript)
+    scope, key: async (p, k) => { expect(p).toBe('%7'); keys.push(k); ctx.press(k) }, idleMs: 2000, verifyMs: 600 }, transcript)
   const request = async (target = 'opus') => messages.push((await ctl.request(target)).text)
   const override = () => JSON.parse(readFileSync(manifest, 'utf8')).model_override
   return { ctx, ctl, keys, messages, record, request, override, path }
@@ -53,7 +52,7 @@ test('after one busy notice a draft, a menu or a lost main ends the request with
     f.ctx.busy = false
     await done
     expect(f.keys).toEqual([])
-    expect(f.messages).toEqual([expect.stringContaining('沒送')])
+    expect(f.messages).toEqual([expect.stringContaining(next ? '沒送' : '沒換成')])
     expect(f.override()).toBe('previous')
   }
 })
@@ -139,27 +138,122 @@ test('box drawing in a draft, wrapped or visibly truncated model choices never r
   }
 })
 
-test('a fresh proof follows its verified main session even when the TUI reconnects, and ignores a different session', async () => {
-  for (const session of ['main','other']) {
+test('a queued /clear while busy follows the new transcript and sends once when idle', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  f.ctx.send = () => f.record('Fable 5.2')
+  const done = f.request('claude-fable-5-2')
+  await Bun.sleep(50)
+  f.ctx.sessionId = 'cleared'
+  await Bun.sleep(450)
+  expect(f.keys).toEqual([])
+  f.ctx.busy = false
+  await done
+  expect(f.keys).toEqual(['/model claude-fable-5-2', 'Enter'])
+  expect(f.messages).toEqual(['✅ 主對話已切換為 claude-fable-5-2'])
+  expect(f.override()).toBe('claude-fable-5-2')
+})
+
+test('a session change during capture rechecks the new screen before typing', async () => {
+  const sessions: string[] = []
+  const f = setup(session => {
+    sessions.push(session)
+    if (session === 'cleared') return draft
+    f.ctx.sessionId = 'cleared'
+    return idle
+  })
+  await f.request()
+  expect(sessions).toEqual(['main', 'cleared'])
+  expect(f.keys).toEqual([])
+  expect(f.messages[0]).toContain('輸入框已有文字')
+})
+
+for (const change of ['pid', 'pane'] as const) {
+  test(`a different ${change} during the wait stops the request before typing`, async () => {
     const f = setup()
-    f.ctx.send = () => { f.record('Opus 5.5'); f.ctx.pid++; f.ctx.sessionId = session }
+    f.ctx.busy = true
+    const done = f.request()
+    await Bun.sleep(50)
+    if (change === 'pid') f.ctx.pid++
+    else f.ctx.pane = { ...idle, paneId: '%8' }
+    f.ctx.busy = false
+    await done
+    expect(f.messages[0]).toContain(change === 'pid' ? '沒換成：主對話已重開' : '沒換成：主對話換成另一個 tmux pane')
+    expect(f.messages[0]).toEndWith('請再送一次 `/model opus`')
+    expect(f.keys).toEqual([])
+    expect(f.override()).toBe('previous')
+  })
+}
+
+test('verification after /clear reads only the new session and never sends /model again', async () => {
+  for (const newProof of [true, false]) {
+    const f = setup()
+    f.ctx.send = () => {
+      f.record('Opus 5.5')
+      f.ctx.sessionId = 'cleared'
+      if (newProof) f.record('Opus 5.5')
+    }
     await f.request()
-    expect(f.messages[0]).toContain(session === 'main' ? '✅' : '沒換成')
-    expect(f.keys).toEqual(['/model opus','Enter'])
+    expect(f.messages[0]).toContain(newProof ? '✅ 主對話已切換為 claude-opus-5-5' : '沒換成')
+    expect(f.keys).toEqual(['/model opus', 'Enter'])
+    expect(f.override()).toBe(newProof ? 'claude-opus-5-5' : 'previous')
+  }
+})
+
+test('a restarted TUI or a different pane cannot verify even a matching record from the same session', async () => {
+  for (const change of ['pid', 'pane']) {
+    const f = setup()
+    f.ctx.send = () => {
+      f.record('Opus 5.5')
+      if (change === 'pid') f.ctx.pid++
+      else f.ctx.pane = { ...idle, paneId: '%8' }
+    }
+    await f.request()
+    expect(f.messages[0]).toContain('沒換成')
+    expect(f.keys).toEqual(['/model opus', 'Enter'])
+    expect(f.override()).toBe('previous')
   }
 })
 
 test('synchronized input refuses before the receipt or before a later confirmation', async () => {
   const f = setup()
   f.ctx.pane = { ...idle, synchronized: true }
-  expect(await f.ctl.announcement('opus')).toEqual({ text: '這一格開著同步輸入，沒送', proceed: false, bound: true })
+  expect(await f.ctl.announcement('opus')).toEqual({ text: '這一格開著同步輸入，沒送\n請再送一次 `/model opus`', proceed: false, bound: true })
   await f.request()
   expect(await f.ctl.dismissLimit()).toBe('synchronized')
   expect(f.keys).toEqual([])
-  expect(f.messages).toEqual(['這一格開著同步輸入，沒送'])
+  expect(f.messages).toEqual(['這一格開著同步輸入，沒送\n請再送一次 `/model opus`'])
   const g = setup()
   g.ctx.send = () => { g.ctx.pane = { ...confirm('Opus 5.5'), synchronized: true } }
   await g.request()
-  expect(g.messages).toEqual(['這一格開著同步輸入，沒送'])
+  expect(g.messages).toEqual(['這一格開著同步輸入，沒送\n請再送一次 `/model opus`'])
   expect(g.keys).toEqual(['/model opus', 'Enter'])
+})
+
+test('failed switches end with the retry command even after a scope warning', async () => {
+  const f = setup(undefined, () => () => '。無法還原整機的模型預設。')
+  f.ctx.send = () => { throw Error('tmux failed') }
+  await f.request('claude-fable-5-2')
+  expect(f.messages[0]).toBe('沒送：tmux failed。無法還原整機的模型預設。\n請再送一次 `/model claude-fable-5-2`')
+  f.ctx.bound = false
+  await f.request('opus')
+  expect(f.messages[1]).toEndWith('請再送一次 `/model opus`')
+  await f.request('bad value')
+  expect(f.messages[2]).toBe('沒送：模型代號無效\n請再送一次 `/model <value>`')
+})
+
+test('a connector request refused by an in-flight switch names the command to retry', async () => {
+  const control = await import('./channel-bot-control.ts?model-clear') as typeof import('./channel-bot-control.ts')
+  control.configureMainModel(() => null, new MainPaneBinding(''), '', e => { throw e })
+  const replies: string[] = []
+  const finished = Promise.withResolvers<void>()
+  await control.handleControlSlash('/model opus', '', async message => {
+    if (message.startsWith('正在換成')) {
+      await control.handleControlSlash('/model haiku', '', async reply => { replies.push(reply) })
+    } else {
+      finished.resolve()
+    }
+  })
+  await finished.promise
+  expect(replies.at(-1)).toBe('沒送：已有切換進行中（/model opus）\n請再送一次 `/model haiku`')
 })

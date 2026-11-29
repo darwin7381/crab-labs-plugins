@@ -45,6 +45,7 @@ import {
   type ReplyOptions,
   type ClearHooks,
 } from './channel-bot-control.ts'
+import { withModelRetry } from './model-control.ts'
 import { orderBotMenu } from './bot-menu.ts'
 import {
   isRoamerEnabled,
@@ -742,7 +743,10 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   const hooks = item && watchItemSwitch(item)
   try {
     handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
-      if (stale) { await reply('這則是換版或重開前送的，沒做；要的話再送一次'); return true }
+      if (stale) {
+        await reply(withModelRetry('這則是換版或重開前送的，沒做', t.slice(word.length).trim()))
+        return true
+      }
       if (cmd === '/start') { await reply(START_TEXT); return true }
       if (cmd === '/help') { await reply(HELP_TEXT); return true }
       if (cmd === '/status') { await reply(await pairedStatusText(user ? `@${user}` : userId)); return true }
