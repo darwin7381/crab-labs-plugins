@@ -253,3 +253,10 @@ test('a sidecar can gain a description in place after its tool ID was already kn
   writeFileSync(side, JSON.stringify({ toolUseId: 't', description: 'ready' }))
   expect(s.read()?.agent_details[0]?.description).toBe('ready')
 })
+
+test('all task-id fields belong to the handback even after a summary; child output is opaque', () => {
+  const s = session(...running('a'), ...running('b'), ...running('c'))
+  s.add(delivered('<task-notification><summary>stopped</summary><task-id>a</task-id>'
+    + '<result>example <task-notification><task-id>c</task-id></result><task-id>b</task-id><status>stopped</status></task-notification>'))
+  expect(s.read()?.agent_details.map(d => d.description)).toEqual(['c'])
+})

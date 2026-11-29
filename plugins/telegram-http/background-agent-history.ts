@@ -16,23 +16,24 @@ const textOf = (c: any): string => typeof c === 'string' ? c : Array.isArray(c)
 const terminal = /^(?:completed|finished|failed|killed|stopped|cancell?ed)$/i
 
 function* notifications(text: string, runs: unknown[], run?: string): Generator<Event> {
-  // The preamble and wrappers vary by Claude Code version. Only outer envelopes are notifications.
-  // A child's result can itself quote a complete notification for a different task.
-  let depth = 0, start = 0, index = 0
-  for (const tag of text.matchAll(/<\/?task-notification>/g)) {
-    if (tag[0][1] !== '/') {
-      if (depth++ === 0) start = tag.index! + tag[0].length
-      continue
+  // Consume whole payload fields. A result can quote other IDs, entire envelopes, or an unmatched XML tag.
+  const tags = /<\/?task-notification>|<(task-id|tool-use-id|status|summary|result|usage|output-file)>([\s\S]*?)<\/\1>/g
+  let depth = 0, index = 0, ids: string[] = [], tool: string | undefined, status = '', summary = ''
+  for (const tag of text.matchAll(tags)) {
+    if (tag[0] === '<task-notification>') {
+      if (depth++ === 0) { ids = []; tool = undefined; status = ''; summary = '' }
+    } else if (tag[0] === '</task-notification>') {
+      if (!depth || --depth) continue
+      const runId = runs[index++] ?? run
+      const done = status ? terminal.test(status) : /\b(?:completed|finished|failed|killed|stopped|cancell?ed)\b/i.test(summary.replace(/"[^"]*"/g, ''))
+      if (done && ids.length) yield { kind: 'returned', ids, tool, run: typeof runId === 'string' ? runId : undefined }
+    } else if (depth === 1) {
+      const value = tag[2]!.trim()
+      if (tag[1] === 'task-id' && fileId(value)) ids.push(value)
+      else if (tag[1] === 'tool-use-id') tool = value
+      else if (tag[1] === 'status') status = value
+      else if (tag[1] === 'summary') summary = value
     }
-    if (!depth || --depth) continue
-    const runId = runs[index++] ?? run
-    const body = text.slice(start, tag.index)
-    const header = body.split(/<summary>|<result>|<usage>|<task-notification>/, 1)[0]!
-    const status = /<status>\s*([^<>]*?)\s*<\/status>/.exec(header)?.[1]
-    const summary = /<summary>([^<>]*)<\/summary>/.exec(body.split(/<result>|<usage>|<task-notification>/, 1)[0]!)?.[1] ?? ''
-    if (status ? !terminal.test(status) : !/\b(?:completed|finished|failed|killed|stopped|cancell?ed)\b/i.test(summary)) continue
-    const ids = Array.from(header.matchAll(/<task-id>\s*([\w-]+)\s*<\/task-id>/g), m => m[1]!)
-    if (ids.length) yield { kind: 'returned', ids, run: typeof runId === 'string' ? runId : undefined, tool: /<tool-use-id>([^<>]+)<\/tool-use-id>/.exec(header)?.[1] }
   }
 }
 
