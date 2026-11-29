@@ -60,7 +60,7 @@ export class TakeMode {
   readonly path: string
   readonly connector: string
   checking = true
-  readonly active: boolean = true  // This copy uses take routing even while it waits for permission to receive or send.
+  readonly active: boolean = true  // Take routing applies while intake is paused. Fresh outbound messages can still be sent.
   private stopped = false
   private timer?: ReturnType<typeof setTimeout>
   private reason = ''
