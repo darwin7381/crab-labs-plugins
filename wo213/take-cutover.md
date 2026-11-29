@@ -13,6 +13,8 @@
 
    兩個計數都是 0、程式成功退出後，停 TG，再跑一次檢查。檢查失敗時保留原檔，啟動能處理 peer 結果的現版 TG，查明錯誤並確認訊息已送達。若日誌顯示永久拒收，到 TG 的 `onsen/rejected-peer-results/` 核對原因及受影響的收件人；該訊息尚未送達。通過後才將 `current` 指回舊版（含 `dbd8fd1`）並以同一份狀態重開兩支 daemon。升級時先啟動新版 TG，再開新版 inbox，避免新 inbox 寫出舊 TG 無法匯入的檔案。
 
+   起完 inbox 之後，看兩支的 `/healthz` 的 `active_sessions`。TG 那一支會自己接回；inbox 那一支是 0，代表 TUI 在 inbox 停機的那段時間連不上（ECONNREFUSED）、已經放棄這個 MCP，這段對話的 `send_to_agent` 整組不見了。這時要重開那一隻的 TUI，接同一段（用 supervisor，或 lab 的 `tui-restart`），重開後再看一次是 1。lanes-hooks 沒變也一樣要看（chiron 2026-11-29T16:39Z 換 bbf459d 時就是這樣，Chiron mesh-15441）。
+
 首切檢查只略過舊 FIFO 的 `k=s` 狀態快照。游標後的其餘舊列都算在途，包括編輯、交付回執、尚在上傳的附件，以及種類不明或截斷的列。Chiron 可依日誌中的 FIFO 位移和紀錄識別碼逐筆核對。等待期間，agent 可照常透過 Onsen 送新的 reply、同行訊息及通知。
 
 lab-relay 曾使用 `0c2830c`。換它的副本前，由切換人核對本機待送的排程回執與 Call 歸屬，確認是測試資料後才清理。
