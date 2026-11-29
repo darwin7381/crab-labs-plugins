@@ -2,7 +2,7 @@
 // PUT /v1/calls/<id>/state through the spool. Here: the rules (CallFacts), which items are Calls (lanes.ts callRefOf: the call id the pulled item
 // carries, Onsen 0.24.1), and the spool (onsen-client.ts: in order, a refused step not retried, Onsen down retried).
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CALL_LEDGER_RESULT, CallFacts } from './onsen-status.ts'
@@ -184,6 +184,16 @@ describe('the spool: PUT /v1/calls/<id>/state', () => {
     expect(keys).toEqual([null])
     expect(c.pendingBytes()).toBe(0)
     expect(c.stats.rejected).toBe(Number(status >= 400))
+  })
+  test('first take counts legacy delivery obligations independently of historical status and journal lines', () => {
+    const old = client(onsen().f)
+    const kinds = ['s', 'd', 'w', 'r', 't', 'blocked', 'e', 'm', 'l', 'u', 'a']
+    const bytes = kinds.map(k => JSON.stringify({ k, r: { idem_key: k, state: 'idle' } }) + '\n').join('')
+    writeFileSync(old.spool, bytes)
+    const boot = new OnsenClient({ ...old.cfg, canSync: () => false })
+    expect(boot.legacyPending().map(row => row.split(' ')[2])).toEqual(['d', 'r', 'blocked', 'a'])
+    expect(readFileSync(old.spool, 'utf8')).toBe(bytes)
+    expect(existsSync(boot.cursorFile)).toBe(false)
   })
   test('first take inspects the FIFO and unbound schedule results without consuming either', async () => {
     const o = onsen(), old = client(o.f)

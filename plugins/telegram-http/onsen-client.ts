@@ -732,11 +732,14 @@ export class OnsenClient {
       if (!batch.length) break
       for (const { line, end } of batch) {
         offset = end
-        if (line?.k === 'ir' || line?.k === 'item' || line?.k === 'self') continue
-        if (line?.k === 'c') {
-          if (line.takeResult || 'claim' in line.r && line.r.claim) continue
-          pending.push('FIFO ' + end + ' ' + resultLabel(line.r))
-        } else if (!line || end <= this.priorSpoolEnd) pending.push('FIFO ' + end + ' ' + (line ? line.k + ' ' + lineKey(line) : '未能辨識'))
+        if (!line) {
+          pending.push('FIFO ' + end + ' 未能辨識')
+        } else if (line.k === 'c') {
+          if (!line.takeResult && !('claim' in line.r && line.r.claim)) pending.push('FIFO ' + end + ' ' + resultLabel(line.r))
+        } else if (end <= this.priorSpoolEnd && (line.k === 'd' || line.k === 'r' || line.k === 'blocked' || line.k === 'a')) {
+          // Delivery reports, handling receipts and form ACKs still belong to the old receiver.
+          pending.push('FIFO ' + end + ' ' + line.k + ' ' + lineKey(line))
+        }
       }
     }
     const disk = this.readResults()

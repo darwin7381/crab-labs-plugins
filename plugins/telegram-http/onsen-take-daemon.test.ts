@@ -1219,6 +1219,18 @@ for (const [name, mode, named] of [['not selected', 200, false], ['409', 409, tr
     expect(d.f.calls.some(c => c.path.endsWith('/commands') || c.path.endsWith('/observation'))).toBe(false)
   })
 
+for (const roamer of [false, true]) test('the first take starts with only a shutdown status in the spool (roamer=' + roamer + ')', async () => {
+  const agent = roamer ? member : 'adam'
+  const d = await daemon(roamer ? roamerEnv : {}, 200, root => {
+    const dir = join(root, 'tg/onsen')
+    mkdirSync(dir)
+    writeFileSync(join(dir, 'spool.jsonl'), JSON.stringify({ k: 's', r: { agent, state: 'idle', at: new Date().toISOString(), idem_key: 'shutdown' } }) + '\n')
+    return roamer ? roamerState(root) : {}
+  })
+  await waitFor(async () => (await fetch(d.base + '/healthz').then(r => r.json())).connector.take_ready)
+  expect(d.log()).not.toContain('舊路仍有在途')
+})
+
 test('first roamer handover preserves historical unsent spool bytes and waits for disposition', async () => {
   const bot = startBotApiMock({}, { pollHoldMs: 100 })
   clean.push(() => bot.stop())

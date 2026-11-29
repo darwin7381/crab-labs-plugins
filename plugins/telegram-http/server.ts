@@ -409,8 +409,8 @@ if (ONSEN_TAKE_ON) {
     takeMode = new TakeMode(ONSEN_AGENT, (m, p, b, t, h, signal) => onsen.request(m, p, b, t, h, signal),
       async canReceive => {
         if (canReceive && ROAMER && !CONNECTOR) {
-          const pending = onsen.pendingBytes()
-          if (pending) throw new Error(`local roamer spool has ${pending} unconfirmed bytes; review it before switching`)
+          const pending = onsen.legacyPending()
+          if (pending.length) throw new Error('舊路仍有在途：' + pending.join('、'))
           await tg?.stop(true)
           itemClaims!.rememberCarrier(takeMode!.connector)
           tg = null
