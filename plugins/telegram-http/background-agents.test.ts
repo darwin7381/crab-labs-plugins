@@ -140,6 +140,41 @@ test('handback needs system delivery, ignores quoted child output and matches ID
 const use = (name: string, id: string, input: object) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', name, id, input }] } })
 const result = (id: string, toolUseResult: object, error = false) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: error }] }, toolUseResult })
 
+test('Claude Code 2.1.332 confirms a background Agent in the result when its input omits run_in_background', () => {
+  const call = use('Agent', 'hold', { description: 'Hold a background slot longer', subagent_type: 'general-purpose', model: 'haiku' })
+  const receipt = result('hold', { status: 'async_launched', isAsync: true, agentId: 'child' })
+  const s = session(call)
+  const sub = join(s.dir, 'main', 'subagents')
+  mkdirSync(sub, { recursive: true })
+  const time = new Date('2026-11-29T06:05:15.313Z')
+  writeFileSync(join(sub, 'agent-child.jsonl'), '')
+  utimesSync(join(sub, 'agent-child.jsonl'), time, time)
+  expect(s.read()?.agents).toBe(0)
+  s.add(receipt, receipt)
+  expect(s.read()).toEqual({ agents: 1, agent_details: [{ description: 'Hold a background slot longer', last_activity_at: time.toISOString() }] })
+  expect(new BackgroundAgents().read(s.dir, 'main')).toEqual(s.read())
+  const done = notice('child', 'hold')
+  s.add({ type: 'queue-operation', operation: 'enqueue', content: done })
+  expect(s.read()?.agents).toBe(1)
+  s.add(delivered(done))
+  expect(s.read()).toEqual({ agents: 0, agent_details: [] })
+  s.add(use('SendMessage', 'wake', { to: 'child' }), result('wake', { success: true }))
+  expect(s.read()?.agents).toBe(1)
+})
+
+test('only a matching successful Agent or Task launch receipt confirms an implicit background dispatch', () => {
+  const s = session(use('Agent', 'fg', { name: 'foreground' }), use('Task', 'bg', { description: 'Legacy task' }),
+    use('Agent', 'err', {}), use('Bash', 'shell', {}))
+  const asyncResult = { status: 'async_launched', isAsync: true, agentId: 'child' }
+  s.add(result('shell', asyncResult), result('unknown', asyncResult), result('err', asyncResult, true),
+    result('fg', { status: 'completed', agentId: 'foreground' }), use('SendMessage', 'm', { to: 'foreground' }), result('m', { success: true }))
+  expect(s.read()?.agents).toBe(0)
+  s.add(result('bg', asyncResult))
+  expect(s.read()?.agent_details.map(d => d.description)).toEqual(['Legacy task'])
+  const early = session(use('Agent', 'bg', {}), delivered(notice('child')), result('bg', asyncResult))
+  expect(early.read()?.agents).toBe(0)
+})
+
 test('stop waits for delivery; a successful SendMessage wakes only a previously dispatched child', () => {
   const s = session(...running('a'))
   s.add(use('TaskStop', 's1', { task_id: 'a' }), result('s1', { success: false }, true),

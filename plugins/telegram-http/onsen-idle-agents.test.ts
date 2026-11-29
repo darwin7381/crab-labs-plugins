@@ -53,6 +53,17 @@ test('the pin lists the first two descriptions and the total, and keeps the othe
   expect(statusLine({ ...idle, detail: { background } }, since)).toBe('🟢3️⃣ 閒置（07:12 起）：背景還有 1 個 shell、2 個 monitor· 子 agent：寫 MEXC 只掛單交易程式（最後動作 07:15）、第二 項等 3 隻')
 })
 
+test('the generic screen task count can stay positive across an agent handback', () => {
+  const rule = '─'.repeat(80)
+  const screen = regions([rule, '❯ ', rule, '⏵⏵ bypass permissions on · 3 background tasks · ctrl+t to show tasks'].join('\n'))
+  for (const summary of [one, none]) {
+    const { observation } = composeRecord(judge, screen, idle, { now: since, backgroundAgents: () => summary })
+    expect(observation.background?.tasks).toBe(3)
+    expect(observation.background?.agents).toBe(summary.agents)
+    expect(pinLine(observation, new SinceTracker({ now: () => since }), since)).toStartWith(summary.agents ? '🟢1️⃣ ' : '🟢 ')
+  }
+})
+
 test('one observation owns the names, times and phrase; only changed text edits the same silent pin', async () => {
   let now = since, lookups = 0, lookupStatus = 200
   const dir = mkdtempSync(join(tmpdir(), 'pin-observation-'))
