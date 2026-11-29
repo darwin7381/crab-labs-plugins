@@ -14,6 +14,7 @@ import { join, relative } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+import { fakeItems } from './test-fixtures/onsen-items.ts'
 import { freePort, until, sleep, startTgDaemon } from './test-fixtures/tg-daemon.ts'
 
 const PLUGIN = import.meta.dir
@@ -28,14 +29,14 @@ afterAll(async () => { for (const p of procs) { try { p.kill() } catch {} } awai
 
 const health = (port: number) => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
 /** a daemon as launchd runs it (no fixture defaults): its env exactly `env` plus PATH and HOME */
-async function spawnDaemon(name: string, entry: string, env: Record<string, string>, o: { probe?: boolean; machine?: string; stateEnv?: string } = {}) {
+async function spawnDaemon(name: string, entry: string, env: Record<string, string>, o: { probe?: boolean; preload?: string; machine?: string; stateEnv?: string } = {}) {
   const dir = join(root, name), home = join(dir, 'home'), ws = join(dir, 'ws'), state = join(ws, '.telegram-state')
   for (const d of [home, ws, state]) mkdirSync(d, { recursive: true })
   writeFileSync(join(state, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: [String(JOEY)], groups: {}, pending: {}, ackReaction: '' }))
   if (o.machine != null) writeFileSync(join(dir, 'machine.env'), o.machine)
   if (o.stateEnv != null) writeFileSync(join(state, '.env'), o.stateEnv)
   const port = await freePort(), probeOut = join(dir, 'probe.txt')
-  const proc = Bun.spawn(['bun', ...(o.probe ? ['--preload', PROBE] : []), entry], {
+  const proc = Bun.spawn(['bun', ...(o.probe ? ['--preload', PROBE] : []), ...(o.preload ? ['--preload', o.preload] : []), entry], {
     cwd: PLUGIN, stdout: 'pipe', stderr: 'pipe',
     env: { PATH: process.env.PATH ?? '', HOME: home, TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: state, AGENT_WORKSPACE_DIR: ws,
       CRAB_LABS_PLUGINS_ENV: join(dir, 'machine.env'), HUB_SYNC: '0', USAGE_WALL_READ: '0', MCP_TOKEN_DIR: join(dir, 'tok'), PROBE_OUT: probeOut,
@@ -124,7 +125,7 @@ test('(b) server.ts loads roamer-telegram.ts once, by a dynamic import behind RO
   const src = readFileSync(join(PLUGIN, 'server.ts'), 'utf8')
   const runtime = [...src.matchAll(/import\(\s*['"]\.\/roamer-telegram\.ts['"]\s*\)/g)]
   expect(runtime.length).toBe(1)
-  expect(src).toMatch(/tg = ROAMER && !CONNECTOR\n\s*\? new \(await import\('\.\/roamer-telegram\.ts'\)\)\.RoamerTelegram\(/)
+  expect(src).toMatch(/tg = ROAMER && !CONNECTOR && TOKEN\n\s*\? new \(await import\('\.\/roamer-telegram\.ts'\)\)\.RoamerTelegram\(/)
   expect(src).toContain('const ROAMER = !INBOX_ONLY && Onsen.isRoamerEnv(process.env)')
   expect(src).toContain('let CONNECTOR = !INBOX_ONLY && !ROAMER')
   // the only static mention is a type import (erased when Bun runs the file)
@@ -199,6 +200,26 @@ test('(c) a roamer with no bot token exits as before (code 1, the same lines); w
   expect(readFileSync(probed.probeOut, 'utf8')).toMatch(/roamer-telegram\.ts|grammy/)
   expect(api.polls).toEqual([])
 }, 40000)
+
+test('a tokenless take roamer with an old FIFO stays up to recheck without loading Telegram', async () => {
+  const member = 'space-roamers', core = fakeItems(member)
+  try {
+    const name = 'waiting-roamer', spool = join(root, name, 'ws/.telegram-state/onsen')
+    mkdirSync(spool, { recursive: true })
+    const line = JSON.stringify({ k: 'c', r: { call_id: '41', event: 'old', idem: 'old-41', body: { state: 'running' } } }) + '\n'
+    writeFileSync(join(spool, 'spool.jsonl'), line)
+    const d = await spawnDaemon(name, join(PLUGIN, 'server.ts'), {
+      ROAMER_MODE: '1', ROAMER_BOT_NAME: 'space_roamers', ROAMER_STATE_FILE: join(root, name, 'roamer-state.json'), GENESIS_LANES: '0',
+      ONSEN_TAKE: member, ONSEN_OBSERVATION: member, ONSEN_BASE: core.base,
+    }, { probe: true, preload: join(PLUGIN, 'test-fixtures/item-daemon.ts') })
+    expect(await until(async () => (await health(d.port))?.ok === true, 12000)).toBe(true)
+    expect(d.log()).toMatch(/\[warn\][^\n]*FIFO [^\n]*Call 41/)
+    expect(core.calls.some(c => c.path.endsWith('/take'))).toBe(false)
+    expect(readFileSync(join(spool, 'spool.jsonl'), 'utf8')).toBe(line)
+    expect(existsSync(d.probeOut)).toBe(false)
+    expect(d.proc.exitCode).toBe(null)
+  } finally { await core.stop() }
+}, 20000)
 
 test('(d) the agent-inbox daemon (CHANNEL_INBOX_ONLY, the same engine) starts with the probe: no Telegram code loaded', async () => {
   const d = await spawnDaemon('d', join(PLUGINS, 'agent-inbox', 'server.ts'), { AGENT_INBOX_SELF: 'adam' }, { probe: true })

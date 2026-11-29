@@ -1,4 +1,5 @@
 import { connectorId } from './onsen-take.ts'
+import { OnsenClient } from './onsen-client.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'crypto'
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs'
@@ -95,7 +96,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     return health?.pid === proc.pid
   })
   await ready()
-  const restart = async (whileStopped?: () => void) => { proc.kill('SIGKILL'); await proc.exited; whileStopped?.(); proc = spawn(); await ready() }
+  const restart = async (whileStopped?: () => void | Promise<void>) => { proc.kill('SIGKILL'); await proc.exited; await whileStopped?.(); proc = spawn(); await ready() }
   return { f, root, lanes, state, proc, base, journal, log, restart }
 }
 
@@ -1835,7 +1836,7 @@ for (const take of [false, true]) test('C2 message, wall and wake reports on ' +
   }
 }, 12000)
 
-test('C2 drains pre-switch deliveries and keeps status, observation and replies on take', async () => {
+test('first take leaves a pre-switch delivery to the old sender, then sends status, observation and replies', async () => {
   const delivery = { idem_key: 'before-switch', agent: 'adam', client: 'telegram', chat: '1', client_msg_id: '299',
     state: 'delivered', at: new Date().toISOString() }
   const d = await daemon({}, 200, root => {
@@ -1845,11 +1846,21 @@ test('C2 drains pre-switch deliveries and keeps status, observation and replies 
     return {}
   })
   const cmd = command(d, 'after-switch', '/help', '300')
+  const deliveries = () => d.f.calls.filter(c => c.path === '/deliveries/batch').flatMap(c => c.body.items)
+  await waitFor(() => d.log().split('\n').some(s => s.includes('[warn]') && s.includes('before-switch')))
+  expect(cmd.state).toBe('waiting')
+  expect(d.f.calls.some(c => c.path.endsWith('/take'))).toBe(false)
+  expect(deliveries()).toEqual([])
+  await d.restart(async () => {
+    const old = new OnsenClient({ dir: join(d.state, 'onsen'), base: d.f.base, agent: 'adam',
+      credential: () => 'test-member', record: true, log: () => {} })
+    await old.syncNow(true)
+    expect(deliveries()).toEqual([delivery])
+    expect(old.pendingBytes()).toBe(0)
+  })
   await waitFor(() => cmd.state === 'completed')
   await waitFor(() => d.f.calls.some(c => c.path.endsWith('/observation') && c.body.connector === connectorId(d.state, 'adam', 'mac-mini')))
   await waitFor(() => d.f.calls.some(c => c.path === '/status/batch'))
-  const deliveries = () => d.f.calls.filter(c => c.path === '/deliveries/batch').flatMap(c => c.body.items)
-  await waitFor(() => deliveries().some(item => item.idem_key === delivery.idem_key))
   expect(deliveries()).toEqual([delivery])
   expect(d.f.calls.filter(c => c.path === '/v1/messages')).toHaveLength(1)
   expect(d.f.history.some(h => h.item_id === cmd.id && h.body.outcome === 'completed')).toBe(true)
