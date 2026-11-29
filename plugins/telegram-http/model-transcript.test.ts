@@ -162,3 +162,27 @@ test('a main request already in flight at the press cannot confirm when its assi
   appendFileSync(f.path, JSON.stringify({ ...meta, timestamp: new Date(f.boot + 2).toISOString(), type: 'assistant', requestRef: 'old', message: { model } }) + '\n')
   expect(read(f.boot + 100)).toBeNull()
 })
+
+test('replay the two main exchanges recorded around the press in Claude Code 2.1.332', () => {
+  const rows = readFileSync(join(import.meta.dir, 'test-fixtures/model-switch/mid-tool-2.1.332.jsonl'), 'utf8').trim().split('\n')
+  const [previous, , next, answer] = rows.map(line => JSON.parse(line))
+  const path = join(mkdtempSync(join(tmpdir(), 'model-replay-')), previous.sessionId + '.jsonl')
+  writeFileSync(path, rows.slice(0, 2).join('\n') + '\n')
+  const read = nextMainRequest(path, previous.sessionId, Date.parse(previous.timestamp) + 1)
+  const until = Date.parse(answer.timestamp) + 1
+  appendFileSync(path, rows[2] + '\n')
+  expect(read(until)).toBeNull()
+  appendFileSync(path, rows[3] + '\n')
+  expect(read(until)).toMatchObject({ id: 'claude-fable-5-2', requestRef: next.id })
+})
+
+test('a large first request cannot be skipped in favor of a later matching model', () => {
+  const f = fixture(), at = new Date(f.boot + 1).toISOString(), read = nextMainRequest(f.path, 'main', f.boot)
+  for (const [id, model] of [['first', 'wrong'], ['later', 'wanted']]) {
+    const meta = { timestamp: at, sessionId: 'main' }
+    const request = { ...meta, type: 'api-request', querySource: 'repl_main_thread', id, params: { model }, tail: ['x'.repeat(300_000)] }
+    const assistant = { ...meta, type: 'assistant', requestRef: id, message: { model } }
+    appendFileSync(f.path, JSON.stringify(request) + '\n' + JSON.stringify(assistant) + '\n')
+  }
+  expect(read(f.boot + 100)?.id).toBe('wrong')
+})

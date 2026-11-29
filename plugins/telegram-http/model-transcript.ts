@@ -36,20 +36,24 @@ function transcriptMark(path: string): Mark {
 }
 // Read complete rows backwards to pair each stdout with its preceding /model. Skip oversized tool results and an
 // unterminated last row. Offsets are bytes, including when a UTF-8 character spans reads.
-function* linesBack(fd: number, size: number) {
-  let end = size, pos = size, rest = Buffer.alloc(0), complete = false
-  while (pos > 0) {
-    const length = Math.min(pos, 64 * 1024)
+function* linesBack(fd: number, size: number, from = 0, maxBytes = 256 * 1024) {
+  // Include the preceding newline so a row already in progress at 'from' is excluded.
+  const floor = Math.max(0, from - 1)
+  let end = size, pos = size, complete = false
+  let parts: Buffer[] = []
+  while (pos > floor) {
+    const length = Math.min(pos - floor, 64 * 1024)
     pos -= length
     const buf = Buffer.allocUnsafe(length)
     if (readSync(fd, buf, 0, length, pos) !== length) throw Error('transcript changed during read')
     let hi = length
     while (hi > 0) {
       const nl = buf.lastIndexOf(10, hi - 1), start = pos + nl + 1
-      if (end - start < 256 * 1024) rest = Buffer.concat([buf.subarray(nl + 1, hi), rest])
-      if (nl < 0 && pos > 0) break
-      if (complete) yield { start, next: end + 1, text: end - start < 256 * 1024 ? rest.toString() : '' }
-      end = start - 1; hi = nl; complete = true; rest = Buffer.alloc(0)
+      if (complete && end - start < maxBytes) parts.push(buf.subarray(nl + 1, hi))
+      if (nl < 0 && pos > floor) break
+      if (start < from) return
+      if (complete) yield { start, next: end + 1, text: end - start < maxBytes ? Buffer.concat(parts.reverse()).toString() : '' }
+      end = start - 1; hi = nl; complete = true; parts = []
     }
   }
 }
@@ -100,9 +104,9 @@ export function nextMainRequest(path: string, sid: string, pressedAt: number) {
       // JSONL writes can span polls. Advance only over complete rows and keep
       // just the request/response metadata while restoring append order.
       const batch: { request: boolean; ref: string; model: string; at: number; start: number }[] = []
-      const from = scanned
-      for (const { start, next, text } of linesBack(fd, end.size)) {
-        if (start < from) break
+      // A skipped large request could make a later request look like the first.
+      // Read the complete appended rows, bounded below by the press cursor.
+      for (const { start, next, text } of linesBack(fd, end.size, scanned, Infinity)) {
         scanned = Math.max(scanned, next)
         let r
         try { r = JSON.parse(text) } catch { continue }
