@@ -6,7 +6,7 @@
 // stays off.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { PendingTracker, SEEN_EMOJI, SeenReactor, SinceTracker, StatusPin, pendingLine, statusLine, tpe } from '../onsen-visible.ts'
+import { PendingTracker, SEEN_EMOJI, SeenReactor, SinceTracker, StatusPin, formatStatusLine, pendingLine, statusLine, tpe } from '../onsen-visible.ts'
 import { readAccess, type Access } from './tg-access.ts'
 import { Tg, type TgOptions } from './tg.ts'
 
@@ -164,6 +164,7 @@ export function statusView(st: any, now: number, itemAt: number | null = null): 
     return { view: { state: 'offline', detail: { reason: r }, last_activity_at: last }, since: Number.isFinite(ps) ? ps : itemAt }
   }
   const detail: Record<string, unknown> = {}
+  if (st.background && typeof st.background === 'object') detail.background = st.background
   const blockers: any[] = Array.isArray(main?.blockers) ? main.blockers : []
   const wall = blockers.find(b => b?.reason === 'usage_limit')
   if (wall) detail.walled = { until: wall.until ?? null }
@@ -186,7 +187,6 @@ export function statusView(st: any, now: number, itemAt: number | null = null): 
     return { view: { state: 'waiting', detail, last_activity_at: last }, since: sinceMs }
   }
   if (act === 'idle') {
-    if (st.background && typeof st.background === 'object') detail.background = st.background
     if (main?.last_turn?.outcome === 'interrupted') detail.interrupted = true
     return { view: { state: 'idle', detail, last_activity_at: last }, since: sinceMs }
   }
@@ -201,12 +201,12 @@ export function pinLine(st: any, since: SinceTracker, now: number, itemAt: numbe
   const phrase = typeof st?.phrase === 'string' ? st.phrase.replace(/\s+/g, ' ').trim().slice(0, 120) : ''
   if (!v) {
     const at = since.track('unknown')
-    return `⚪ ${phrase || '狀態不明'}（${tpe(at)} 起）`
+    return formatStatusLine('⚪', `${phrase || '狀態不明'}（${tpe(at)} 起）`, st?.background)
   }
   const at = since.track(v.view.state)
-  if (!phrase) return statusLine(v.view as any, v.since ?? at, now)
   const d = (v.view.detail ?? {}) as Record<string, any>
+  if (!phrase) return statusLine(v.view, v.since ?? at, now)
   const mark = v.view.state === 'offline' ? '⚫' : d.walled ? '🔴' : v.view.state === 'starting' ? '⚪' : v.view.state === 'idle' ? '🟢'
     : v.view.state === 'waiting' ? '🟠' : '🟡'
-  return d.walled ? `${mark} ${phrase}` : `${mark} ${phrase}（${tpe(v.since ?? at)} 起）`
+  return formatStatusLine(mark, d.walled ? phrase : `${phrase}（${tpe(v.since ?? at)} 起）`, d.background)
 }

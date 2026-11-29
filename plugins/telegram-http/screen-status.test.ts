@@ -222,9 +222,9 @@ describe('publish mapping (point 5; WO-169: from a ScreenVerdict)', () => {
   const st = regions(BG_AGENTS())
   test('each state', () => {
     const turn = { turn_started_at: '2026-11-26T00:00:01.000Z', tool: { name: 'Bash', since: '2026-11-26T00:00:02.000Z' }, subagents: 0 }
-    expect(publishView(V('working', 0.91), st, prog('busy', turn))).toEqual({ state: 'busy', detail: { turn_started_at: turn.turn_started_at, tool: turn.tool, subagents: 2,
+    expect(publishView(V('working', 0.91), st, prog('busy', turn))).toEqual({ state: 'busy', detail: { turn_started_at: turn.turn_started_at, tool: turn.tool, subagents: 2, background: { agents: 2 },
       queued_joey: 0, judged_by: 'jev', judge_p: 0.91 }, last_activity_at: '2026-11-26T00:00:00.000Z' })
-    expect(publishView(V('working'), st, prog('idle')).detail).toEqual({ subagents: 2, queued_joey: 0, judged_by: 'jev', judge_p: 0.9 })
+    expect(publishView(V('working'), st, prog('idle')).detail).toEqual({ subagents: 2, background: { agents: 2 }, queued_joey: 0, judged_by: 'jev', judge_p: 0.9 })
     expect(publishView(V('idle'), st, prog('busy', turn))).toMatchObject({ state: 'idle', detail: { queued_joey: 0, judged_by: 'jev' } })
     expect(publishView(V('idle'), st, prog('busy', turn)).detail).not.toHaveProperty('tool')
     expect(publishView(V('idle_background_running'), st, prog('idle'))).toMatchObject({ state: 'idle', detail: { background: { agents: 2, shells: 1, monitors: 0, tasks: 0 } } })
