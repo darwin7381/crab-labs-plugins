@@ -4,7 +4,7 @@ import { test, expect, describe } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, switchOn, BASELINE_AFTER, type PullItem, type Req, type HandResult } from './onsen-inbox.ts'
+import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, switchOn, BASELINE_AFTER, type PullItem, type Req, type HandResult } from './onsen-inbox.ts'
 
 const dir = () => mkdtempSync(join(tmpdir(), 'onsen-inbox-'))
 const quiet = () => {}
@@ -34,6 +34,13 @@ describe('the key', () => {
     expect(switchOn(undefined, 'adam')).toBe(false)
     expect(switchOn('', 'adam')).toBe(false)
   })
+})
+
+test('mailbox quotes preserve integer precision and keep event references out of the BTCC foreign key', () => {
+  expect(mailboxQuote('mesh-713')).toEqual({ id: 713 })
+  expect(mailboxQuote('713')).toEqual({ id: 713 })
+  expect(mailboxQuote('999999999999999999')).toEqual({ id: '999999999999999999' })
+  expect(mailboxQuote('item-243-v2')).toEqual({ event: 'item-243-v2' })
 })
 
 describe('the local copy', () => {
@@ -322,7 +329,7 @@ describe('the sender', () => {
     answer = new Error('down')
     expect(await s.send('eve', 'peer_call', { text: 'hi' }, null)).toEqual({ stored: false, duplicate: false, pulling: false, error: 'down' })
     answer = { status: 400, json: { detail: 'payload.text is required' } }
-    expect(await s.send('eve', 'peer_call', {}, null)).toEqual({ stored: false, duplicate: false, pulling: false, error: 'HTTP 400 payload.text is required' })
+    expect(await s.send('eve', 'peer_call', {}, null)).toEqual({ stored: false, duplicate: false, pulling: false, error: 'HTTP 400 payload.text is required', refusal: answer })
     for (const results of [[], [{}], [{ to: 'someone-else', seq: 4 }]]) {
       answer = { status: 200, json: { results } }
       expect((await s.send('eve', 'peer_call', { text: 'answer' }, 'msg:9')).stored).toBe(false)

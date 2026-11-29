@@ -87,3 +87,51 @@ test('a permanently refused handoff is archived and a restart does not resend it
     peer: { dedupe: f.receipt.dedupe }, status: 400, error: 'HTTP 400 unknown ref',
   })
 })
+
+test('two handoffs for one held Call keep independent submission keys through retry', async () => {
+  const f = fixture()
+  const second = { ...f.receipt, dedupe: 'call:part-two', payload: { text: 'second part' } }
+  f.handoff.put(f.receipt)
+  f.handoff.put(second)
+  f.recover()
+  f.confirm()
+  await f.start().syncNow(true)
+  await f.start().syncNow(true)
+  const rows = new Map(f.writes.map(b => [b.dedupe, b.payload.text]))
+  expect(rows).toEqual(new Map([[f.receipt.dedupe, 'answer'], [second.dedupe, 'second part']]))
+  expect(f.writes.every(b => b.refs.call === '37')).toBe(true)
+  expect(f.read()).toEqual({})
+})
+
+test('a saved decision from before the upgrade replays the exact named write', async () => {
+  const f = fixture()
+  f.handoff.put({ ...f.receipt, decision: { call: '37', reply_to: f.receipt.ref, idem: f.key } })
+  f.confirm()
+  await f.start().syncNow(true)
+  await f.start().syncNow(true)
+  expect(f.lookups()).toBe(0)
+  expect(f.writes.map(b => b.dedupe)).toEqual([f.key, f.key])
+})
+
+test('historical ownership resolves a held Call number for its caller and returns the original message reference', async () => {
+  const lanes = process.env.GENESIS_LANES
+  process.env.GENESIS_LANES = '0'
+  const { savedMainCall } = await import('./lanes.ts?past-peer-reply').finally(() => {
+    if (lanes === undefined) delete process.env.GENESIS_LANES
+    else process.env.GENESIS_LANES = lanes
+  })
+  const { Journal } = await import('./lanes-state.ts')
+  const f = fixture()
+  const at = '2026-03-01T00:00:00.000Z'
+  const j = new Journal(join(f.dir, 'lanes', 'state.jsonl'), () => Date.parse(at))
+  const held = ['424', '425'].map((call, i) => {
+    const item = String(122 + i), event = 'item-' + item + '-v1'
+    j.write('event', event, 'open', { from: 'chiron', btcc_msg_id: String(12601 + i), onsen_items: [{ kind: 'call', onsen_item_id: item }] })
+    return { call, event, item, claim: 'claim-' + item }
+  })
+  j.write('main', 'gen', 'in_turn', { pid: 1, prompt_id: 'main-turn', peer_claims: held })
+  expect(() => savedMainCall('chiron', '', at, f.dir)).toThrow(/Call 424、Call 425/)
+  expect(savedMainCall('chiron', '424', at, f.dir)).toMatchObject({ call: '424', reply_to: '12601' })
+  expect(savedMainCall('eve', '424', at, f.dir)).toEqual({ reply_to: '424' })
+  expect(savedMainCall('chiron', 'mesh-424', at, f.dir)).toEqual({ reply_to: 'mesh-424' })
+})
