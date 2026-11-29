@@ -1092,7 +1092,7 @@ test('the paired inbox keeps a saved GET and ACK untouched until it knows which 
   expect(readFileSync(file)).toEqual(snapshot)
 })
 
-test('a saved take marker and a malformed 200 cannot authorize a sync or direct write on restart', async () => {
+test('a saved take marker and a malformed 200 cannot authorize a sync or delivery report on restart', async () => {
   const r = rig()
   const dir = join(r.dir, 'onsen')
   mkdirSync(dir, { recursive: true })
@@ -1109,7 +1109,7 @@ test('a saved take marker and a malformed 200 cannot authorize a sync or direct 
   for (const probe of [false, true]) {
     if (probe) await mode.probe()
     await r.sync()
-    await expect(r.client.request('POST', '/v1/messages', {})).rejects.toThrow('waiting for take confirmation')
+    await expect(r.client.request('POST', '/messages/91/delivery', {})).rejects.toThrow('waiting for take confirmation')
     expect(r.client.pendingBytes()).toBe(pending)
     expect(r.f.calls).toHaveLength(0)
   }

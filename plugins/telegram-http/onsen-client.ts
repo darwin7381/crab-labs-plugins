@@ -870,9 +870,13 @@ export class OnsenClient {
     this.itemWrites = new ItemWrites(join(cfg.dir, 'item-ids'), cfg.agent, (...args) => this.request(...args))
   }
   private fetchCore(url: string, init: RequestInit): Promise<Response> {
-    // Recheck at dispatch as well as at the start of sync: a pause can arrive between two writes.
-    if (init.method && init.method !== 'GET' && this.cfg.canSync?.() === false)
-      return Promise.reject(new Error('waiting for take confirmation'))
+    // A fresh connector message and its uploads/form links are independent of inbox ownership.
+    // Recheck every other write at dispatch: a pause can arrive during a FIFO or claim operation.
+    if (init.method && init.method !== 'GET' && this.cfg.canSync?.() === false) {
+      const path = url.slice(this.cfg.base.length)
+      if (init.method !== 'POST' || !['/v1/messages', '/v1/files', '/forms'].includes(path))
+        return Promise.reject(new Error('waiting for take confirmation'))
+    }
     return (this.cfg.fetch ?? fetch)(url, init)
   }
 

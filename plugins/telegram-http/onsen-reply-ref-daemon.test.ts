@@ -128,15 +128,17 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
   expect(lastSend().refs?.call).toBeUndefined()                                             // the router names no Call of eve's
 }, 30000)
 
-test('the paired sender waits for confirmed take before sending a reply with its Call', async () => {
+test('the paired sender can send new messages while a Call result waits for take confirmation', async () => {
   const before = sends.length
   const reply = { to: 'chiron', text: 'checked', reply_to: '12601', no_reply: true, call: '424' }
   takeReady = false
   try {
+    expect((await laneSend({ to: 'eve', text: 'new message', no_reply: true })).delivered).toBe(true)
+    expect(lastSend().payload.text).toBe('new message')
     expect((await laneSend(reply)).delivered).toBe(false)
-    expect(sends).toHaveLength(before)
+    expect(sends).toHaveLength(before + 1)
   } finally { takeReady = true }
   expect((await laneSend(reply)).delivered).toBe(true)
-  expect(sends).toHaveLength(before + 1)
+  expect(sends).toHaveLength(before + 2)
   expect(lastSend().refs.call).toBe('424')
 })
