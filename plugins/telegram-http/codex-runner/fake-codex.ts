@@ -7,8 +7,10 @@
 //   FAIL         40 lines of stderr, turn.failed, exit 3            HANG         never end (SIGTERM ends it)
 //   HANGHARD     never end, SIGTERM ignored (only SIGKILL ends it)  NOLAST       no -o file
 //   KID          leave a `sleep 30` behind in its process group and end (its pid in the log)
+//   TMUX:<a,b,…> run `tmux a b …` through PATH (the runner's shim; logged)   TMUXSOCK:<name>  leave a unix socket <TMUX_TMPDIR>/tmux-<uid>/<name>
 // FAKE_CODEX_LIVE: a folder holding one file per running fake (the test counts them).
 import { spawn, spawnSync } from 'node:child_process'
+import { createServer } from 'node:net'
 import { appendFileSync, fstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -32,7 +34,10 @@ let liveNow = 0
 if (live) { mkdirSync(live, { recursive: true }); writeFileSync(join(live, String(process.pid)), ''); liveNow = readdirSync(live).length }
 const session = resume ?? `sess-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
 log({ ev: 'start', pid: process.pid, cwd: process.cwd(), argv, dir, out, resume, images, text, stdin_null: stdinNull, live: liveNow, at: Date.now(),
-  codex_home: process.env.CODEX_HOME ?? null, home: process.env.HOME ?? null, runner_env: Object.keys(process.env).filter(k => /^(CODEX_RUNNER_|ONSEN_)/.test(k)) })
+  codex_home: process.env.CODEX_HOME ?? null, home: process.env.HOME ?? null,
+  runner_env: Object.keys(process.env).filter(k => /^(CODEX_RUNNER_|ONSEN_)/.test(k) && k !== 'CODEX_RUNNER_TMUX_LABEL'),
+  tmux_tmpdir: process.env.TMUX_TMPDIR ?? null, tmpdir: process.env.TMPDIR ?? null, tmux: process.env.TMUX ?? null, tmux_pane: process.env.TMUX_PANE ?? null,
+  tmux_label: process.env.CODEX_RUNNER_TMUX_LABEL ?? null, path0: (process.env.PATH ?? '').split(':')[0] })
 const done = (code: number): never => {
   if (live) rmSync(join(live, String(process.pid)), { force: true })
   log({ ev: 'end', pid: process.pid, code, at: Date.now() })
@@ -62,6 +67,17 @@ async function main(): Promise<void> {
     writeFileSync(join(repo, m[1]!), `made by fake codex ${m[1]}\n`)
     spawnSync('git', ['add', m[1]!], { cwd: repo })
     spawnSync('git', ['-c', 'user.name=fake', '-c', 'user.email=fake@example.com', 'commit', '-q', '-m', `add ${m[1]}`], { cwd: repo })
+  }
+  for (const m of text.matchAll(/TMUX:([\w,./-]+)/g)) {
+    const r = spawnSync('tmux', m[1]!.split(','), { encoding: 'utf8', env: process.env })
+    log({ ev: 'tmux', args: m[1]!.split(','), status: r.status, error: r.error ? String(r.error) : null })
+  }
+  for (const m of text.matchAll(/TMUXSOCK:([\w.-]+)/g)) {
+    const d = join(process.env.TMUX_TMPDIR ?? '/nonexistent', `tmux-${process.getuid?.() ?? 0}`)
+    mkdirSync(d, { recursive: true, mode: 0o700 })
+    const path = join(d, m[1]!)
+    await new Promise<void>(res => createServer().listen(path, () => res()))
+    log({ ev: 'tmuxsock', path })
   }
   const many = /MANY:(\d+)/.exec(text)
   if (many) for (let i = 1; i <= Number(many[1]); i++) writeFileSync(join(dir, `f${String(i).padStart(2, '0')}.txt`), `file ${i}`)
