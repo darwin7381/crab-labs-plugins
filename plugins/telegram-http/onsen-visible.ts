@@ -116,7 +116,7 @@ export function formatStatusLine(mark: string, text: string, bg?: { agents?: unk
     const label = name && time ? `${name}（${time}）` : name || time
     if (label) details.push(label)
   }
-  const suffix = details.length ? `· 子 agent：${details.join('、')}${n > 1 ? `等 ${n} 隻` : ''}` : ''
+  const suffix = details.length ? `· 子 agent：${details.join('、')}${n > 2 ? `等 ${n} 隻` : ''}` : ''
   return `${mark}${keycap} ${text}${suffix}`
 }
 /** line 1: what statusOf says, in Joey's words. `sinceMs`: when this state began; `now` for stuck's minutes. Precedence: offline, then the usage wall,

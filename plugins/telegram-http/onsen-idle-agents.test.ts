@@ -2,7 +2,10 @@ import { expect, test } from 'bun:test'
 import { composeRecord, programRecord, regions, Since, type ScreenVerdict } from './screen-status.ts'
 import { changeKey } from './onsen-observation.ts'
 import { SinceTracker, statusLine } from './onsen-visible.ts'
-import { pinLine } from './telegram-bridge/agent.ts'
+import { Agent, pinLine } from './telegram-bridge/agent.ts'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Drawer } from './telegram-bridge/outbound.ts'
 import { checkObservation } from './test-fixtures/status-v1-check.ts'
 
@@ -20,7 +23,7 @@ test('idle with a quiet screen, a stale positive screen, an unreadable transcrip
   const active = composeRecord(judge, quiet, idle, facts)
   expect(statusLine(active.view, since)).toBe(expected)
   expect(active.view.detail?.judged_by).toBe('jev')
-  expect(active.observation.background).toEqual({ agents: 1, shells: 0, tasks: 0, monitors: 0 })
+  expect(active.observation.background).toEqual({ ...one, shells: 0, tasks: 0, monitors: 0 })
   expect(checkObservation(active.observation)).toEqual([])
   const returned = composeRecord({ ...judge, state: 'idle_background_running' }, waiting, idle, { ...facts, backgroundAgents: () => none })
   expect(statusLine(returned.view, since)).toBe('🟢 閒置（07:12 起）')
@@ -32,13 +35,14 @@ test('idle with a quiet screen, a stale positive screen, an unreadable transcrip
   expect(statusLine(fallback.view, since)).toBe('🟢4️⃣ 閒置（07:12 起）')
   const program = programRecord(idle, facts)
   expect(statusLine(program.view, since)).toBe(expected)
-  expect(program.observation.background).toEqual({ agents: 1, shells: null, tasks: null, monitors: null })
+  expect(program.observation.background).toEqual({ ...one, shells: null, tasks: null, monitors: null })
   expect(checkObservation(program.observation)).toEqual([])
   expect(programRecord(idle, { backgroundAgents: () => null }).observation.background).toBeNull()
   const busy = composeRecord({ ...judge, state: 'working' }, waiting, idle, facts)
   expect(busy.view.state).toBe('busy')
   expect(busy.observation.background?.agents).toBe(1)
-  expect(busy.view.detail?.background).toEqual({ ...one })
+  expect(busy.view.detail?.background).toEqual(one)
+  expect(statusLine(busy.view, since)).toContain('等 1 隻子 agent')
   const offline = programRecord({ state: 'offline' }, { backgroundAgents() { throw Error('read for an offline main') } })
   expect(offline.observation.background).toBeNull()
 })
@@ -48,46 +52,63 @@ test('the pin lists the first two descriptions and the total, and keeps the othe
   expect(statusLine({ ...idle, detail: { background } }, since)).toBe('🟢3️⃣ 閒置（07:12 起）：背景還有 1 個 shell、2 個 monitor· 子 agent：寫 MEXC 只掛單交易程式（最後動作 07:15）、第二 項等 3 隻')
 })
 
-test('the bridge joins both reports for the actual pinned line, even with a phrase and no main state change', async () => {
-  const status = { ...programRecord(idle, { now: since, backgroundAgents: () => one }).observation, phrase: '閒置' }
-  const sinceTracker = new SinceTracker({ now: () => since })
-  const pins: string[] = [], member = 'kot', calls: string[] = []
-  const a = { member, status: new Map(), pinAllowed: () => true, observe(chat: string, st: any) {
-    this.status.set(chat, { status: st })
-    pins.push(pinLine(st, sinceTracker, since))
-  } }
-  let nextRead: Promise<void> | undefined, arrived: (() => void) | undefined
-  let row: any = { agent: member, state: 'idle', last_activity_at: last, detail: { background: one } }
-  const drawer = new Drawer({ now: () => since, log() {}, agentOf: () => a, onsen: { async req(_m: string, path: string, _b: unknown, o: any) {
-    expect(o.root).toBe(true)
-    calls.push(path)
-    arrived?.()
-    await nextRead
-    return { status: 200, json: { agents: row ? [row] : [] } }
+test('one observation owns the names, times and phrase; only changed text edits the same silent pin', async () => {
+  let now = since, lookups = 0, lookupStatus = 200
+  const dir = mkdtempSync(join(tmpdir(), 'pin-observation-'))
+  writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['1'], groups: {}, pending: {} }))
+  const a = new Agent('kot', dir, 'test', { token: '1:local', mtime: 0 }, { bridgeDir: dir, tgOptions: {}, now: () => now, log() {} })
+  const calls: { method: string; body: any }[] = []
+  a.tg.call = async (method, body: any) => {
+    calls.push({ method, body })
+    if (method === 'sendMessage') return { message_id: 57 }
+    if (method === 'getChat') return { pinned_message: { message_id: 57 } }
+    return true
+  }
+  const drawer = new Drawer({ agentOf: () => a, log() {}, now: () => now, onsen: { async req() {
+    lookups++
+    return { status: lookupStatus, json: { agents: [{ agent: 'kot', ...idle, detail: { background: one } }] } }
   } } } as any)
-  const draw = (st: any) => drawer.enqueue({ type: 'observation', member, chat: '1', at: last, status: st })
-  await draw(status)
-  await draw({ ...status, background: { ...status.background, agents: 0 } })
-  expect(pins).toEqual([expected, '🟢 閒置（07:12 起）'])
-  expect(calls).toEqual(['/status?agent=kot'])
-  row = { ...row, last_activity_at: new Date(since).toISOString() }
-  await draw(status)
-  expect(pins.at(-1)).toBe('🟢1️⃣ 閒置（07:12 起）') // an earlier child's name is never borrowed
-  row = { ...row, last_activity_at: last }
-  await new Promise<void>(resolve => { arrived = resolve })
-  await Bun.sleep(0)
-  expect(pins.at(-1)).toBe(expected)
-
-  row = { ...row, last_activity_at: new Date(since).toISOString() }
-  await draw(status)
-  row = { ...row, last_activity_at: last }
-  let release!: () => void
-  nextRead = new Promise<void>(resolve => { release = resolve })
-  await new Promise<void>(resolve => { arrived = resolve }) // the next lookup is in flight
-  await draw({ ...status, background: { ...status.background, agents: 0 } })
-  release()
-  await Bun.sleep(0)
-  expect(pins.at(-1)).toBe('🟢 閒置（07:12 起）')
+  const snap = (description: string, at = last) => ({ ...programRecord(idle, { now: since, backgroundAgents: () => ({
+    agents: 1, agent_details: [{ description, last_activity_at: at }] }) }).observation, phrase: '主對話已完成上一輪' })
+  const draw = async (status: any) => {
+    now += 6000
+    await drawer.enqueue({ type: 'observation', member: 'kot', chat: '1', at: new Date(now).toISOString(), status })
+    await Bun.sleep(0)
+  }
+  const edits = () => calls.filter(c => c.method === 'editMessageText')
+  try {
+    const first = snap('A'), second = snap('B')
+    expect(changeKey(first)).not.toBe(changeKey(second))
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    // A slow status endpoint must not hold the next item in this chat's queue.
+    const stalled = new Drawer({ agentOf: () => a, now: () => now, log() {}, onsen: { req: () => held } } as any)
+    const queued = stalled.enqueue({ type: 'observation', member: 'kot', chat: '1', at: last, status: first })
+    const next = stalled.lane('kot:1', async () => {})
+    try { expect(await Promise.race([next.then(() => true), Bun.sleep(25).then(() => false)])).toBe(true) }
+    finally { release(); await queued }
+    await draw(first)
+    expect(calls.map(c => c.method)).toEqual(['sendMessage', 'pinChatMessage'])
+    expect(calls.every(c => c.body.disable_notification === true)).toBe(true)
+    expect(calls[0]!.body.text).toBe('🟢1️⃣ 主對話已完成上一輪（07:12 起）· 子 agent：A（最後動作 07:15）')
+    await draw(second)
+    expect(edits().map(c => c.body.text)).toEqual(['🟢1️⃣ 主對話已完成上一輪（07:12 起）· 子 agent：B（最後動作 07:15）'])
+    lookupStatus = 503
+    await draw(snap('B', '2026-11-28T23:15:59Z'))
+    lookupStatus = 200
+    await draw(second)
+    expect(edits()).toHaveLength(1)
+    await draw(snap('B', '2026-11-28T23:16:00Z'))
+    expect(edits().at(-1)?.body.text).toContain('B（最後動作 07:16）')
+    await draw({ ...second, background: { ...second.background, ...none } })
+    expect(edits().at(-1)?.body.text).toBe('🟢 主對話已完成上一輪（07:12 起）')
+    expect(edits().map(c => c.body.message_id)).toEqual([57, 57, 57])
+    await a.pin().dismiss('1')
+    const afterDismiss = calls.length
+    await draw(first)
+    expect(calls.length).toBe(afterDismiss)
+    expect(lookups).toBe(0)
+  } finally { a.stop(); rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('the foreground text stays after the keycap in every online state, including a wall over an idle main', () => {
@@ -102,7 +123,7 @@ test('the foreground text stays after the keycap in every online state, includin
     expect(after.observation.background?.agents).toBe(1)
     expect(checkObservation(after.observation)).toEqual([])
     expect(statusLine(after.view, since)).toBe(statusLine(before.view, since).replace(mark, mark + '1️⃣') + suffix)
-    const observed = { ...after.observation, background: one }
+    const observed = after.observation
     expect(pinLine(observed, tracker, since)).toBe(pinLine(before.observation, tracker, since).replace(mark, mark + '1️⃣') + suffix)
   }
   const stuck = programRecord({ state: 'stuck', last_activity_at: last }, facts)
@@ -122,14 +143,14 @@ test('counts one through nine have their own keycap, ten and above share 🔟, a
       { description: 'A', last_activity_at: last }, { description: 'B', last_activity_at: last }, { description: 'C' }] }
     const body = ' 處理中（07:12 起）：Bash· 子 agent：A（最後動作 07:15）'
     expect(statusLine({ state: 'busy', detail: { tool: { name: 'Bash' }, background } }, since))
-      .toBe('🟡' + keycap + body + (agents > 1 ? `、B（最後動作 07:15）等 ${agents} 隻` : ''))
+      .toBe('🟡' + keycap + body + (agents > 1 ? '、B（最後動作 07:15）' : '') + (agents > 2 ? `等 ${agents} 隻` : ''))
   }
 })
 
-test('the bridge fetches activity for a busy pin, preserves the feed phrase and drops both children when they return', async () => {
+test('the bridge reads one observation for a busy pin, preserves the feed phrase and drops both children when they return', async () => {
   const two = { agents: 2, agent_details: [{ description: 'A', last_activity_at: last }, { description: 'B', last_activity_at: last }] }
   const busy = { state: 'busy' as const, last_activity_at: last, detail: { tool: { name: 'Bash' } } }
-  const { observation, view } = programRecord(busy, { now: since, backgroundAgents: () => two })
+  const { observation } = programRecord(busy, { now: since, backgroundAgents: () => two })
   const tracker = new SinceTracker({ now: () => since }), pins: string[] = []
   const a = { member: 'kot', status: new Map(), pinAllowed: () => true, observe(chat: string, st: any) {
     this.status.set(chat, { status: st })
@@ -138,14 +159,14 @@ test('the bridge fetches activity for a busy pin, preserves the feed phrase and 
   let lookups = 0
   const drawer = new Drawer({ agentOf: () => a, now: () => since, log() {}, onsen: { async req() {
     lookups++
-    return { status: 200, json: { agents: [{ agent: a.member, ...view }] } }
+    throw Error('unexpected status lookup')
   } } } as any)
   const draw = (st: any) => drawer.enqueue({ type: 'observation', member: a.member, chat: '1', at: last, status: st })
   const status = { ...observation, phrase: '正在執行 Bash' }
   await draw(status)
   await draw({ ...status, background: none })
   await draw({ ...status, presence: 'offline', phrase: '失連' })
-  expect(lookups).toBe(1)
-  expect(pins).toEqual(['🟡2️⃣ 正在執行 Bash（07:12 起）· 子 agent：A（最後動作 07:15）、B（最後動作 07:15）等 2 隻',
+  expect(lookups).toBe(0)
+  expect(pins).toEqual(['🟡2️⃣ 正在執行 Bash（07:12 起）· 子 agent：A（最後動作 07:15）、B（最後動作 07:15）',
     '🟡 正在執行 Bash（07:12 起）', '⚫ 失連（07:12 起）'])
 })

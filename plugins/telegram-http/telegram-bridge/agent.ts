@@ -205,7 +205,7 @@ export function pinLine(st: any, since: SinceTracker, now: number, itemAt: numbe
   }
   const at = since.track(v.view.state)
   const d = (v.view.detail ?? {}) as Record<string, any>
-  if (!phrase || (v.view.state === 'idle' && !d.walled && Number(d.background?.agents) > 0)) return statusLine(v.view, v.since ?? at, now)
+  if (!phrase) return statusLine(v.view, v.since ?? at, now)
   const mark = v.view.state === 'offline' ? '⚫' : d.walled ? '🔴' : v.view.state === 'starting' ? '⚪' : v.view.state === 'idle' ? '🟢'
     : v.view.state === 'waiting' ? '🟠' : '🟡'
   return formatStatusLine(mark, d.walled ? phrase : `${phrase}（${tpe(v.since ?? at)} 起）`, d.background)

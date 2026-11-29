@@ -21,7 +21,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, s
 import { join } from 'node:path'
 import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { StatusView } from './onsen-status.ts'
-import type { BackgroundAgentSummary } from './background-agents.ts'
+import type { AgentActivity, BackgroundAgentSummary } from './background-agents.ts'
 import type { PaneLook } from './pane-look.ts'
 
 // ------------------------------------------------------------------ regions (port of jev_screen.py regions(), 2026-11-26)
@@ -447,7 +447,7 @@ export type ObsSession = { id: string; kind: 'main' | 'lane'; thread_id: string 
   activity_since: string | null; turn: TurnFact | null; doing: { kind: 'thinking' | 'tool' | 'compacting' | 'waiting_subagents'; tool: string | null; since: string } | null
   blockers: Blocker[]; last_turn: LastTurn | null }
 export type Observation = { connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
-  main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null } | null
+  main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null; agent_details?: AgentActivity[] } | null
   queue: { pending: number | null; unread_by_member: number | null }; last_activity_at: string | null; reported_at: string
   evidence: { source: 'classifier' | 'runtime'; confidence: number | null } }
 /** what the program knows beside statusOf's view and the screen, for the record and its observation */
@@ -553,10 +553,12 @@ function finishRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusV
     if (recorded || Number(agents) > 0) {
       const detail = view.detail ?? {}
       const background = detail.background && typeof detail.background === 'object' ? detail.background : {}
-      view = { ...view, detail: { ...detail, background: { ...background, agents, ...(recorded?.agents ? { agent_details: recorded.agent_details } : {}) },
+      // A working verdict's 'waiting for N' also came from the screen. Use the confirmed count there.
+      const waiting = recorded && st && detail.judge_p != null && Number(detail.subagents) > 0 ? { subagents: agents } : {}
+      view = { ...view, detail: { ...detail, ...waiting, background: { ...background, ...(recorded ?? { agents }) },
         ...(detail.background_agents !== undefined ? { background_agents: agents } : {}) } }
     }
-    if (recorded) observation.background = { shells: null, monitors: null, tasks: null, ...observation.background, agents: recorded.agents }
+    if (recorded) observation.background = { shells: null, monitors: null, tasks: null, ...observation.background, ...recorded }
   }
   return { view, observation }
 }

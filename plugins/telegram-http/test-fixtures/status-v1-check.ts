@@ -25,8 +25,16 @@ export function checkObservation(s: any): string[] {
   check(['runtime', 'supervisor', 'classifier', 'none'].includes(s.evidence?.source), 'evidence source')
   check(s.evidence?.confidence === null || (s.evidence?.confidence >= 0 && s.evidence?.confidence <= 1), 'evidence confidence')
   if (s.background !== null) {
-    keys(s.background, 'agents shells tasks monitors', 'background')
-    check(Object.values(s.background ?? {}).every(v => v === null || (Number.isInteger(v) && (v as number) >= 0)), 'background counts')
+    const { agent_details, ...counts } = s.background ?? {}
+    keys(counts, 'agents shells tasks monitors', 'background')
+    check(Object.values(counts).every(v => v === null || (Number.isInteger(v) && (v as number) >= 0)), 'background counts')
+    if (agent_details !== undefined) {
+      check(Array.isArray(agent_details) && agent_details.length <= Math.min(counts.agents ?? 0, 2), 'background agent_details')
+      for (const a of Array.isArray(agent_details) ? agent_details : []) {
+        keys(a, 'description last_activity_at', 'background agent')
+        check(typeof a?.description === 'string' && (a.last_activity_at === null || T(a.last_activity_at)), 'background agent activity')
+      }
+    }
   }
   keys(s.queue, 'pending unread_by_member', 'queue')
   check(Object.values(s.queue ?? {}).every(v => v === null || (Number.isInteger(v) && (v as number) >= 0)), 'queue counts')

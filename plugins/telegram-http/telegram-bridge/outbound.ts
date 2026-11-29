@@ -95,47 +95,16 @@ export class Drawer {
         case 'receipt': return await this.drawReceipt(a, item)
         case 'action': return await this.drawAction(a, item)
         case 'action_resolved': return await this.drawResolved(a, item)
-        case 'observation': return await this.drawObservation(a, item)
+        case 'observation':
+          if (this.now() - Date.parse(item.at) > OLD_MS) return
+          a.observe(String(item.chat), item.status, item.at)
+          return
         default:
           if (this.d.extra && await this.d.extra(a, item)) return
           this.stats.skipped++
           this.d.log('warn', `feed item ${item.seq}: type ${item.type} is not drawn by this version`)
       }
     } catch (e) { this.d.log('warn', `${a.member}: drawing feed item ${item.seq} (${item.type}) in chat ${item.chat} failed: ${errText(e)}`) }
-  }
-
-  /** The v1 observation carries counts only. The same connector reports the descriptions in /status/batch.
-   * Join on member, count and transcript activity time so an older row cannot name a different child. */
-  private async drawObservation(a: Agent, item: any): Promise<void> {
-    const at = Date.parse(item.at)
-    if (this.now() - at > OLD_MS) return
-    const chat = String(item.chat), status = item.status
-    const count = status?.background?.agents
-    const activity = Date.parse(status?.last_activity_at)
-    if (!(count > 0) || !Number.isFinite(activity) || status.presence === 'offline' || status.presence === 'unknown' || !a.pinAllowed(chat)) {
-      return a.observe(chat, status, item.at)
-    }
-
-    const current = () => this.d.agentOf(a.member) === a && a.status.get(chat)?.status === status && this.now() - at < OLD_MS
-    const lookup = async (delay: number): Promise<void> => {
-      const r = await this.d.onsen.req('GET', `/status?agent=${encodeURIComponent(a.member)}`, undefined, { root: true, timeoutMs: 1500 }).catch(() => null)
-      if (delay && !current()) return
-      const rows = r?.status === 200 && Array.isArray(r.json?.agents) ? r.json.agents : null
-      const row = rows?.find((s: any) => s?.agent === a.member)
-      const bg = row?.detail?.background
-      const matches = row && row.state !== 'offline' && bg?.agents === count && Date.parse(row.last_activity_at) === activity
-      if (matches && Array.isArray(bg.agent_details)) {
-        return a.observe(chat, { ...status, background: { ...status.background, agent_details: bg.agent_details } }, item.at)
-      }
-      if (!delay) a.observe(chat, status, item.at)
-      // Show the count while the independently sent batch catches up. A newer observation cancels this lookup,
-      // including a handback arriving while the request is in flight.
-      if (!matches && rows && !(Date.parse(row?.at) >= Date.parse(status.reported_at)) && current()) {
-        const next = Math.min(15_000, delay ? delay * 2 : 250)
-        setTimeout(() => { if (current()) void lookup(next) }, next).unref()
-      }
-    }
-    await lookup(0)
   }
 
   private conf(a: Agent): { limit: number; mode: 'length' | 'newline'; replyMode: 'off' | 'first' | 'all' } {
