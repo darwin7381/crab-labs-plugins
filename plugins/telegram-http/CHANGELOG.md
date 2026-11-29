@@ -1,3 +1,9 @@
+## 1.59.20 — 2026-11-29 (background sub-agents are counted again under Claude Code 2.1.332)
+
+- **The pin's sub-agent count works with today's Agent calls** (Chiron mesh-14945; `chiron/status-bg-agents-fix1` 43dfa6a): Claude Code 2.1.332 no longer writes `run_in_background` on an `Agent` call (background is the default); its result carries only `status: "async_launched"`, `isAsync: true` and the `agentId`. 1.59.19 skipped calls without the field, so every pin read `agents 0` (Sonn's own test, 06:05–06:07Z). Now a successful background launch is matched to its call by `tool_use_id` and counted from that moment until its completion notice reaches the main conversation. The pin takes `agents` only, not `background.tasks`.
+- Checked by Chiron: a 4,030-line replay, 9 sample points: f990576 all 0, the fix 0,1,1,2,2,1,1,0,0; a real 2.1.332 session shows 🟢1️⃣ idle, 🟡1️⃣ busy, 🟢 after the agent hands back. pre-push 377/377.
+- Daemon-only wave; no TUI restart.
+
 ## 1.59.19 — 2026-11-29 (the pin shows how many background sub-agents run)
 
 - **Background sub-agents are counted on the status pin** (Joey TG chiron:3246, 3250, 3253; `chiron/status-bg-agents` 8938d45, 17 commits from 1310d50; reviewed twice by Chiron, last `chiron/status-bg-agents-review2` 5d7ee4c = 8938d45 + a review doc): the pin starts with the status emoji plus a digit emoji for the running background agents (🔟 for ten or more); none, or the main offline, keeps the single emoji. The status record carries `background.agent_details`, which production Onsen accepts since 0.42.5 (Epeius, 05:20:41Z); the server checked the 0/1/2-agent pin text against 8938d45 word for word.
