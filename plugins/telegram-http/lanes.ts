@@ -1,3 +1,4 @@
+import { peerResultKey } from './peer-results.ts'
 /**
  * lanes.ts — Parallel Awareness prototype (Genesis universe 002, DESIGN-002.md).
  *
@@ -338,6 +339,9 @@ export function lanesInit(deps: LanesDeps): void {
     main = createMain(mainEnv())
     events = createEvents(journal, writeOpenHandoffs, (id, obs, refs, previous) => {
       if (takingItems() && itemWriter) projectPromises(id, obs, itemWriter, refs, previous)
+    })
+    journal.observe((_row, line) => {
+      if (line.rec === 'main' && !('peer_claims' in line) || line.rec === 'msg' && line.state === 'bound') journalMainPeerClaims()
     })
     main.initMain()
     restoreRejectedReminders()
@@ -5912,20 +5916,20 @@ function receiptTarget(session: string, turn: string | undefined, input: { run_i
   throw new Error((wanted ? wanted + ' 不能對應到你手上的一通 Call' : '請寫明 run 或 Call 編號') + '；你手上的是 ' + heldDescription(calls))
 }
 
-function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: string; from?: string; no_reply?: boolean; btcc_msg_id?: string; onsen_items?: ItemRef[] }[]): CallReply | null {
+function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: string; from?: string; no_reply?: boolean; btcc_msg_id?: string; onsen_items?: ItemRef[] }[], source = journal): CallReply | null {
   const ref = String(quote ?? '').trim(), peer = to.trim().toLowerCase()
   const matches = calls.flatMap(c => {
     if (c.scheduled || !c.call) return []
     const e = bound.find(e => (ref || !e.no_reply) && e.from?.toLowerCase() === peer && e.onsen_items?.some(r => r.kind === 'call' && r.onsen_item_id === c.item))
-    if (!e || ref && ref !== e.id && ref.replace(/^mesh-/, '') !== e.btcc_msg_id && journal?.get('msg', ref)?.event !== e.id) return []
+    if (!e || ref && ref !== e.id && ref.replace(/^mesh-/, '') !== e.btcc_msg_id && source?.get('msg', ref)?.event !== e.id) return []
     return [{ call: c.call, reply_to: e.btcc_msg_id || e.id }]
   })
   if (matches.length === 1) return matches[0]!
   if (matches.length > 1) throw new Error('請寫明你要回覆的同行 Call；你手上的是 ' + heldDescription(calls))
   if (ref) {
     // A delivery/event ID may name an ordinary message outside the current turn.
-    const eventId = journal?.get('msg', ref)?.event ?? ref
-    const event = events?.get(eventId)
+    const eventId = source?.get('msg', ref)?.event ?? ref
+    const event = source?.get('event', eventId)
     const number = event?.from?.toLowerCase() === peer ? event.btcc_msg_id : undefined
     if (number || isReplyRef(ref))
       return { reply_to: number || ref }
@@ -5934,11 +5938,41 @@ function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: s
   return null
 }
 
-function mainCallReply(to: string, replyTo: unknown): CallReply | null {
+// Keep the turn's peer claims with its journal transitions. A retry can reconstruct what the
+// submitting turn held even after another prompt or a daemon restart has released those claims.
+export function journalMainPeerClaims(): void {
+  const g = main?.currentGen()
+  if (!g || !journal || !itemReceiver) return
+  const held = (g.state === 'in_turn' ? itemReceiver.claims.callsInTurn('main', g.prompt_id) : [])
+    .filter(c => c.call && !c.scheduled)
+    .map(c => ({ ...c, claim: itemReceiver!.claims.receipt?.(c.item) }))
+  if (JSON.stringify(g.peer_claims ?? []) !== JSON.stringify(held))
+    journal.write('main', g.id, g.state, { peer_claims: held })
+}
+export function savedMainCall(to: string, ref: string, at: string): CallReply | null {
+  if (!LANES_ON) return null
+  if (!journal || !main || !events) throw new Error('main router is starting')
+  const past = new Journal(journal.path)
+  past.load(at)
+  const g = past.lastMain
+  const held: (HeldCall & { claim?: string })[] = g?.state === 'in_turn' ? g.peer_claims ?? [] : []
+  const bound = past.rows('event', e => e.from?.toLowerCase() === to && held.some(c => e.onsen_items?.some((r: ItemRef) => r.onsen_item_id === c.item)))
+  const reply = peerReply(to, ref, held, bound, past)
+  const match = held.find(c => reply?.call && c.call === reply.call)
+  if (match?.claim && reply) reply.result = { at, idem: peerResultKey(match.item, match.claim) }
+  return reply
+}
+
+function mainCallReply(to: string, replyTo: unknown, withKey = false): CallReply | null {
   const ref = String(replyTo ?? '').trim()
   if (takingItems()) {
     const turn = mainTurn()
-    return peerReply(to, ref, itemReceiver?.claims.callsInTurn('main', turn?.prompt) ?? [], turn?.events ?? [])
+    const held = itemReceiver?.claims.callsInTurn('main', turn?.prompt) ?? []
+    const reply = peerReply(to, ref, held, turn?.events ?? [])
+    const own = withKey && reply?.call ? held.find(c => c.call === reply.call) : undefined
+    const claim = own && itemReceiver?.claims.receipt?.(own.item)
+    if (own && claim && reply) reply.result = { at: new Date().toISOString(), idem: peerResultKey(own.item, claim) }
+    return reply
   }
   const call = callAnswered(to, ref)
   return call ? { reply_to: ref, call: call.id } : null
@@ -5946,11 +5980,16 @@ function mainCallReply(to: string, replyTo: unknown): CallReply | null {
 
 export async function resolveMainCall(to: string, replyTo: unknown, explicitWork = false): Promise<CallReply | null> {
   if (D?.role === 'tg') return mainCallReply(to, replyTo)
-  const r = await peerCall(TG_PORT, '/lanes/call-answered', 'POST', { to, reply_to: replyTo, ...(explicitWork ? { explicit_work: true } : {}) })
+  const at = new Date().toISOString()
+  const r = await peerCall(TG_PORT, '/lanes/call-answered', 'POST', { to, reply_to: replyTo, ...(explicitWork ? { explicit_work: true } : {}) }, true)
   if (r?.error) throw new Error(String(r.error))
   const ref = String(r?.reply_to ?? replyTo ?? '').trim()
-  if (ref && /^\d{1,18}$/.test(String(r?.call ?? ''))) return { reply_to: ref, call: String(r.call) }
-  return isReplyRef(ref) ? { reply_to: ref } : null
+  if (ref && /^\d{1,18}$/.test(String(r?.call ?? ''))) return { reply_to: ref, call: String(r.call), ...(r.result?.idem && { result: { at, idem: String(r.result.idem) } }) }
+  if (r?.call === null || (r?.call === undefined && isReplyRef(r?.reply_to)))
+    return isReplyRef(ref) ? { reply_to: ref } : null
+  if (isReplyRef(ref)) return { reply_to: ref, result: { at } }
+  if (!explicitWork && TG_PORT) throw new Error('暫時查不到主對話持有的 Call，請重試。')
+  return null
 }
 /** The canonical Call for an explicitly quoted delivery. */
 export async function callForReply(to: string, replyTo: unknown): Promise<string | null> {
@@ -8915,13 +8954,14 @@ function digestLine(e: Row, whole = false): DigestLine {
 function tokenFor(port: number): string {
   try { return readFileSync(join(process.env.MCP_TOKEN_DIR ?? join(homedir(), '.claude', 'agent-inbox', 'mcp-tokens'), String(port)), 'utf8').trim() } catch { return '' }
 }
-async function peerCall(port: number | undefined, path: string, method: 'GET' | 'POST', body?: unknown): Promise<any> {
+async function peerCall(port: number | undefined, path: string, method: 'GET' | 'POST', body?: unknown, ownership = false): Promise<any> {
   if (!port) return null
   try {
     const r = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(port)}` },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15_000) })
+    if (ownership && !r.ok && r.status !== 409) return null
     return await r.json().catch(() => null)
-  } catch (e) { D.log('warn', `lanes: ${method} :${port}${path} failed: ${e}`); return null }
+  } catch (e) { D?.log('warn', `lanes: ${method} :${port}${path} failed: ${e}`); return null }
 }
 const TG_PORT = Number(process.env.LANES_TG_PORT ?? 0) || undefined
 const INBOX_PORT = Number(process.env.LANES_INBOX_PORT ?? 0) || undefined
@@ -9186,7 +9226,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     }
     if (p === '/lanes/call-answered' && req.method === 'POST') {          // WO-175 item 2: the Call the main's send_to_agent answers (inbox role)
       const b = await readBody(req)
-      try { sendJson(res, 200, mainCallReply(String(b.to ?? ''), b.reply_to) ?? { call: null }) }
+      try { sendJson(res, 200, mainCallReply(String(b.to ?? ''), b.reply_to, true) ?? { call: null }) }
       catch (e) { sendJson(res, 409, { error: (e as Error).message }) }
       return true
     }

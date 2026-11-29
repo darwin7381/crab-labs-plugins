@@ -1,3 +1,4 @@
+import { peerResultKey } from './peer-results.ts'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
 import { runOf } from './lanes-threads.ts'
@@ -271,7 +272,7 @@ export class Claims implements ClaimStore {
   private resultLine(id: string, row: Claim, result: ItemResultLine['body']['result']): ItemResultLine | undefined {
     const claim = { item_id: id, claim_id: row.claim_id }
     if (row.run_id && row.call_id) return { claim, event: id, idem: `call:${row.call_id}:result`, run_id: row.run_id, call_id: row.call_id, body: { result } }
-    if (row.call_id) return { claim, event: id, idem: `call:item:${id}:${row.claim_id}:result`, call_id: row.call_id, body: { result } }
+    if (row.call_id) return { claim, event: id, idem: peerResultKey(id, row.claim_id), call_id: row.call_id, body: { result } }
   }
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean {
     const row = this.rows[id]

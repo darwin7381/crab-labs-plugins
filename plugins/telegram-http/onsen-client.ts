@@ -25,6 +25,10 @@
 //     /messages/<id>/delivery) go through the same spool, in order; 409 (already delivered) is settled, not rejected.
 // The credential (the agent's mesh credential, read from the agent-inbox daemon's state dir) is never logged, printed or written anywhere.
 
+import { writeJsonAtomic } from './atomic-json.ts'
+import { OnsenSender } from './onsen-inbox.ts'
+import type { CallReply } from './fleet-mail.ts'
+import type { PeerResult, PeerResultHandoff } from './peer-results.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
@@ -125,6 +129,7 @@ export type ItemResultLine = ScheduledResultLine | (Omit<ScheduledResultLine, 'r
 type ResultLine = ItemResultLine | CallStateLine
 type UnreceiptedSchedule = Pick<ItemReport, 'item_id' | 'resultFor'> & { mainSession?: string }
 type PendingResult = {
+  peer?: PeerResult
   receipt?: ResultLine; completion?: ItemReport; putStatus?: 200 | 404; released?: true
   noReceipt?: UnreceiptedSchedule
   refused?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
@@ -426,6 +431,7 @@ export type OnsenConfig = {
   agent: string
   roamer?: boolean
   canSync?: () => boolean
+  peerResults?: { handoff: PeerResultHandoff; resolve: (to: string, ref: string, at: string) => CallReply | null }
   takingItems?: () => boolean
   /** false (ONSEN_RECORD=0): nothing is recorded or synced; chat_history still asks Onsen */
   record: boolean
@@ -544,9 +550,7 @@ export class OnsenClient {
   }
   private saveScheduled(): void {
     mkdirSync(this.cfg.dir, { recursive: true, mode: 0o700 })
-    const file = join(this.cfg.dir, 'scheduled-results.json'), tmp = file + '.' + process.pid + '.tmp'
-    writeFileSync(tmp, JSON.stringify({ ...this.scheduled, ...this.deferredResults() }), { mode: 0o600 })
-    renameSync(tmp, file)
+    writeJsonAtomic(join(this.cfg.dir, 'scheduled-results.json'), { ...this.scheduled, ...this.deferredResults() })
   }
   private holdScheduled(claim: string, patch: { receipt?: ResultLine; completion?: ItemReport; noReceipt?: UnreceiptedSchedule }): boolean {
     if (!this.cfg.record) return false
@@ -614,9 +618,32 @@ export class OnsenClient {
     if (!entry.released && !entry.completion && this.cfg.record && receipt && 'claim' in receipt && receipt.claim)
       this.missingResult?.(receipt.claim.item_id, receipt.claim.claim_id)
   }
+  private async syncPeerResult(key: string, peer: PeerResult): Promise<void> {
+    if (!this.cfg.peerResults) return
+    if (!peer.decision) {
+      const reply = this.cfg.peerResults.resolve(peer.to, peer.ref, peer.at)
+      peer.decision = { call: reply?.call, reply_to: reply?.reply_to ?? peer.ref, idem: reply?.result?.idem ?? peer.dedupe }
+    }
+    // A failed disk write must prevent /send, including on subsequent attempts in this process.
+    this.saveScheduled()
+    const { call, reply_to, idem } = peer.decision
+    if (call && this.cfg.canSync?.() === false) return
+    const sender = new OnsenSender({ req: (m, p, b, t) => this.request(m, p, b, t), log: this.cfg.log })
+    const facts = { ...peer.facts, refs: { ...peer.facts.refs, ...(call && { call }) }, no_reply: true }
+    const payload = { ...peer.payload, no_reply: true, reply_to_id: reply_to }
+    const outcome = await sender.send(peer.to, 'peer_call', payload, idem, facts)
+    if (!outcome.stored) { this.scheduledRetry.set(key, Date.now() + 5000); return }
+    delete this.scheduled[key]
+    this.scheduledRetry.delete(key)
+    this.saveScheduled()
+  }
   private async syncScheduled(claim: string, force: boolean): Promise<void> {
     const entry = this.scheduled[claim]
     if (!entry) return
+    if (entry.peer) {
+      if (force || Date.now() >= (this.scheduledRetry.get(claim) ?? 0)) await this.syncPeerResult(claim, entry.peer)
+      return
+    }
     if (entry.receipt && entry.putStatus !== 200 && !entry.archived) {
       if (!force && Date.now() < (this.scheduledRetry.get(claim) ?? 0)) return
       const receipt = entry.receipt
@@ -1136,7 +1163,7 @@ export class OnsenClient {
 
   // ---------------------------------------------------------------- sync loop
   start(): void {
-    if (!this.cfg.record || this.interval) return
+    if ((!this.cfg.record && !this.cfg.peerResults) || this.interval) return
     this.interval = setInterval(() => { void this.syncNow() }, this.cfg.intervalMs ?? 5000)
     ;(this.interval as any).unref?.()
     this.kick()
@@ -1174,15 +1201,22 @@ export class OnsenClient {
   }
   /** one sync pass now unless one is running (then another follows it) or a backoff is pending; `force` ignores the backoff (tests) */
   async syncNow(force = false): Promise<void> {
-    if (this.cfg.canSync?.() === false) return
-    if (this.deferredLegacy.size) {
+    const enabled = this.cfg.canSync?.() !== false
+    try {
+      this.cfg.peerResults?.handoff.import((key, peer) => {
+        this.scheduled[key] ??= { peer }
+        this.saveScheduled()
+      })
+    } catch (e) { this.cfg.log('error', 'onsen: could not admit peer result: ' + errText(e)) }
+    if (!enabled && !this.cfg.peerResults) return
+    if (enabled && this.deferredLegacy.size) {
       Object.assign(this.scheduled, this.deferredResults())
       this.deferredLegacy.clear()
     }
     const jobs = new Map<string, Promise<void>>()
     const startPending = () => {
       for (const [key, entry] of Object.entries(this.scheduled)) {
-        if ((!entry.receipt && !entry.completion) || jobs.has(key)) continue
+        if (!(entry.peer || enabled && (entry.receipt || entry.completion)) || jobs.has(key)) continue
         if (entry.archived && !entry.completion) {
           this.closeMissingClaim(entry)
           if (!entry.completion) continue
@@ -1197,7 +1231,7 @@ export class OnsenClient {
         jobs.set(key, flight)
       }
     }
-    const fifo = this.syncFifo(force)
+    const fifo = enabled && (this.cfg.record || !this.cfg.peerResults) ? this.syncFifo(force) : Promise.resolve()
     startPending()
     await fifo
     startPending() // The FIFO may have transferred another result while advancing past it.
@@ -1215,7 +1249,7 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.completion || (entry.receipt && !entry.archived))
+    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.peer || entry.completion || (entry.receipt && !entry.archived))
     active.push(...Object.entries(this.deferredResults()).filter(([, entry]) => pendingLegacyResult(entry)))
     const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
     try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }

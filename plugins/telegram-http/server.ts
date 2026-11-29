@@ -14,7 +14,8 @@ import { FLEET_CONFIG_PATH, fleetConfigApplied } from './fleet-config.ts'
 import { ensureToken, makeGate, refusal } from './mcp-auth.ts'
 import { receiptKeys, receivedIn, recentReceiptLines, receiptLinesIn } from './receipt.ts'
 import { drainLeftoverDoorbells } from './hub-sync.ts'
-import { callInboxTool, feedPath, handleFleetRpc, DECIDE_TOOL, INBOX_TOOLS, isReplyRef, laneOpenQuery, takeAfterSend, type FleetDeps } from './fleet-mail.ts'
+import { PeerResultHandoff } from './peer-results.ts'
+import { callInboxTool, feedPath, handleFleetRpc, DECIDE_TOOL, INBOX_TOOLS, isReplyRef, laneOpenQuery, takeAfterSend, type FleetDeps, type MainPeerResult } from './fleet-mail.ts'
 import { ONSEN_TEXT_DEFAULT, withOnsenFormat } from './fleet-text.ts'
 import { MailEvents, decisionEvent, WITHIN_S as MAIL_DUE_WITHIN_S } from './mail-events.ts'
 import { INBOX_TEXT } from './inbox-text.ts'
@@ -391,9 +392,18 @@ function meshAuth(url: string | null = null): Record<string, string> {
   return value ? { Authorization: `Bearer ${value}` } : {}
 }
 
+// The paired daemons already share their local token directory. Scope the adjacent receipt handoff
+// by member so separate connectors on this machine cannot consume one another's submissions.
+function peerHandoff(member: string): PeerResultHandoff {
+  const tokens = process.env.MCP_TOKEN_DIR ?? join(homedir(), '.claude', 'agent-inbox', 'mcp-tokens')
+  return new PeerResultHandoff(join(dirname(tokens), 'onsen-peer-results', encodeURIComponent(member)))
+}
 let takeMode: TakeMode | undefined
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
   dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER,
+  ...(!ROAMER && Number(process.env.LANES_INBOX_PORT) > 0 && {
+    peerResults: { handoff: peerHandoff(ONSEN_AGENT), resolve: Lanes.savedMainCall },
+  }),
   canSync: ONSEN_TAKE_ON ? () => takeMode?.canReceive === true : undefined, takingItems: () => ONSEN_TAKE_ON, record: Onsen.recordFor(process.env, ONSEN_AGENT),
   credential: () => credentialFor(ONSEN_BASE, () => readCredentialFile(telegramMeshFile)), credentialWhere: ONSEN_CRED_FILE || telegramMeshFile, log,
   joeyChat: () => { try { return String(loadAccess().allowFrom[0] ?? '') } catch { return '' } },
@@ -440,7 +450,7 @@ if (ONSEN_TAKE_ON) {
       }
       return pending
     }
-    itemClaims = new Claims(join(STATE_DIR, 'onsen', 'claims.json'), onsen, ROAMER ? () => itemPeek!.reset() : Lanes.offerMissed, () => registryStatusChanged?.(),
+    itemClaims = new Claims(join(STATE_DIR, 'onsen', 'claims.json'), onsen, ROAMER ? () => itemPeek!.reset() : Lanes.offerMissed, () => { Lanes.journalMainPeerClaims(); registryStatusChanged?.() },
       takeMode.now, ROAMER ? undefined : Lanes.unboundOutcome, t => roamerItems?.stateOf(t))
     if (ROAMER) itemClaims.upgradeCarrier(machineName() + '/' + ONSEN_AGENT, takeMode.connector)
     if (ROAMER && itemClaims.carriedBy(takeMode.connector)) CONNECTOR = onsen.cfg.record = true
@@ -2333,8 +2343,9 @@ async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, ti
 // A2A_LEGACY=0 in the machine config turns the old shapes off.
 const A2A_LEGACY = (process.env.A2A_LEGACY ?? '1').trim() !== '0'
 const fleetDeps: FleetDeps = {
-  call: (to, text, replyTo, noReply, op, call, quote) =>
-    sendToAgent(to, text, replyTo, noReply, op, 'call', { call, quote }),
+  ...(inboxPaired && ONSEN_SEND_ON && { callReply: Lanes.resolveMainCall }),
+  call: (to, text, replyTo, noReply, op, call, quote, result) =>
+    sendToAgent(to, text, replyTo, noReply, op, 'call', { call, quote, result }),
   btcc: btccMail,
   core: coreFeed,
 }
@@ -2407,7 +2418,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
     core: laneMainCore,
     callReply: Lanes.resolveMainCall,
     ...(mailEvents ? { mailEvent: (decided: any) => mailEvents.emit(decisionEvent(decided)) } : {}),
-    call: async (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string) => {
+    call: async (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string, resultInfo?: MainPeerResult) => {
       // 002: the main's sends carry thread/hop; a quote-reply continues the thread it answers
       let thread = typeof args.thread === 'string' && args.thread.trim() ? args.thread.trim() : undefined
       let hop = args.hop != null && Number(args.hop) > 0 ? Number(args.hop) : undefined
@@ -2423,8 +2434,8 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
       let minted: number | undefined, delivered = false
       const turnId = await Lanes.mainTurnId()                                // WO-172: the main's turn, as the tg daemon has it
       const result = await sendToAgent(to, text, replyTo, noReply, op, 'call',
-        { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, call, quote, minted: (id, ok) => { minted = id; delivered = ok } })
-      await Lanes.noteMainOutbound(minted, thread, hop, to, text, quote ?? replyTo, delivered, { quoteOnly: !!quote })
+        { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, call, quote, result: resultInfo, minted: (id, ok) => { minted = id; delivered = ok } })
+      await Lanes.noteMainOutbound(minted, thread, hop, to, text, quote ?? replyTo, delivered, { quoteOnly: !!quote && !call })
       return result + (thread ? ` [thread ${thread} hop ${hop}]` : '')
     },
   }
@@ -2525,7 +2536,7 @@ type LaneSendExtra = { thread?: string; hop?: number; lane?: string; owner?: str
   /** WO-172: the turn the call is sent in (the main's prompt id, a lane's run id); Onsen keeps it in the call's payload. A notice of the daemon's own: none */
   turn_id?: string | null
   /** WO-175 item 2: the Onsen Call this send answers (lanes.ts callAnswered: from the reply_to its sender named); it goes in /send's refs as `call` */
-  call?: string; quote?: string }
+  call?: string; quote?: string; result?: MainPeerResult }
 function laneFields(extra?: LaneSendExtra): Record<string, unknown> {
   if (!extra) return {}
   return { ...(extra.thread ? { thread: extra.thread } : {}), ...(extra.hop ? { hop: extra.hop } : {}), ...(extra.lane ? { lane: extra.lane } : {}), ...(extra.owner ? { owner: extra.owner } : {}) }
@@ -2641,12 +2652,25 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     // WO-158: the recipient's Onsen inbox, the only write (awaited). The key is msg:<BTCC id>, else a fresh call:<uuid>; a message that still reaches
     // the recipient another way with the same key is delivered once (onsen-inbox.ts dedupe). Stored and the recipient's daemon pulling (Onsen 0.9.1
     // `pulling`: it polled in the last 90 s) = delivered; stored, not pulling = queued; not stored = failed, with Onsen's reason.
-    const onsenKey = msgId != null ? `msg:${msgId}` : `call:${randomUUID()}`
+    const onsenKey = extra?.result?.idem ?? (msgId != null ? `msg:${msgId}` : `call:${randomUUID()}`)
     const facts = { refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
       ...(extra?.call ? { call: extra.call } : {}) },                    // WO-175 item 2 (CONTRACT §4): a reply names the Call it answers; Onsen takes it before the BTCC number
       no_reply: !!noReply }
     if (extra?.quote && !extra.call) payload.reply_to_id = extra.quote
-    const o = await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
+    const unresolved = extra?.result && !extra.call
+    const o = unresolved ? null : await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
+    if (extra?.result && !o?.stored) {
+      const ref = extra.quote ?? String(replyTo ?? '')
+      try {
+        peerHandoff(INBOX_SELF).put({ to: target, ref, at: extra.result.at, dedupe: onsenKey, payload, facts,
+          ...(extra.call && { decision: { call: extra.call, reply_to: ref, idem: onsenKey } }) })
+        return `queued in the local result outbox for ${target}. 已落盤，會自動重送。`
+      } catch (e) {
+        log('error', `could not persist peer reply for ${target}: ${e}`)
+        return `send to ${target} FAILED — 待送佇列寫入失敗，請重送。`
+      }
+    }
+    if (!o) return `send to ${target} FAILED — 請重送。`
     recipient = o.recipient ?? null
     if (o.stored) delivery = o.pulling ? 'delivered' : 'queued'
     else detail = ` (Onsen: ${o.error ?? 'not stored'})`
@@ -5499,6 +5523,11 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       const pending = onsenInbox!.legacyPending()
       if (ONSEN_PULL_ON && !onsenPuller?.pausedForTake) pending.push('agent-inbox 等待舊 GET 確認走領')
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ member: INBOX_SELF, pending }))
+      return
+    }
+    if (!INBOX_ONLY && !Lanes.LANES_ON && u.pathname === '/lanes/call-answered' && req.method === 'POST') {
+      if (!localLanesTokenOk(req.headers.authorization)) { res.writeHead(403).end(); return }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ call: null }))
       return
     }
     if (INBOX_ONLY && !Lanes.LANES_ON && ONSEN_SEND_ON && u.pathname === '/lanes/send' && req.method === 'POST') {

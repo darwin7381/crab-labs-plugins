@@ -447,7 +447,7 @@ export class OnsenSender {
       const r = await this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
         ...(quote || facts.no_reply ? { no_reply: true } : {}) }, 10_000)
       const res = r?.status === 200 && Array.isArray(r.json?.results) ? r.json.results : null
-      if (res) {
+      if (res?.[0] && typeof res[0] === 'object') {
         this.stats.sent++
         const duplicate = res[0]?.duplicate === true, pulling = res[0]?.pulling === true
         if (duplicate) this.stats.duplicate++

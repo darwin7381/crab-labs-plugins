@@ -32,13 +32,14 @@ export class Journal {
   observeLines(fn: (line: Record<string, unknown>) => void): void { this.lineObservers.push(fn) }
 
   /** fold the file (boot); returns how many lines were read */
-  load(): number {
+  load(through?: string): number {
     if (!existsSync(this.path)) return 0
     let k = 0
     for (const l of readFileSync(this.path, 'utf8').split('\n')) {
       if (!l) continue
       let j: any
       try { j = JSON.parse(l) } catch { continue }
+      if (through && j?.ts > through) continue
       if (j && typeof j.rec === 'string' && typeof j.id === 'string') { this.apply(j); k++ }
     }
     return k
