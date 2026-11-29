@@ -154,6 +154,28 @@ test('daemon handles a control at dispatch and immediately completes a re-served
   expect(d.journal().filter(l => l.onsen_items)).toHaveLength(0)
 })
 
+test('a model Item whose first answer is refused returns to waiting until its reply is accepted', async () => {
+  const d = await daemon({ ONSEN_BRIDGE_RETRY_MS: '10,20' })
+  for (const [i, [path, statuses]] of ([
+    ['/v1/conversations/by-chat/1', [503]], ['/v1/messages', [403, 403, 403]],
+  ] as const).entries()) {
+    d.f.refusals.set(path, [...statuses])
+    const id = 'model-' + i
+    const row = d.f.add(id)
+    Object.assign(row.payload, { kind: 'command', text: '/model opus', sent_at: new Date().toISOString() })
+    const writes = () => d.f.calls.filter(c => c.path === '/v1/messages' && c.body.idem_key?.includes(row.payload.message_id + ':'))
+    await waitFor(() => row.reason === 'error')
+    expect(row.state).toBe('waiting')
+    expect(d.f.history.filter(h => h.item_id === id).map(h => h.body.outcome)).toEqual(['error'])
+    expect(writes().some(c => c.body.body !== '正在換成 opus')).toBe(false)
+    row.not_before = null  // make the Item eligible as it would be after Onsen's backoff
+    d.f.change(row, 'retry')
+    await waitFor(() => row.state === 'completed' && writes().some(c => c.body.body.includes('沒送')))
+    expect(writes().filter(c => c.body.body === '正在換成 opus')).toHaveLength(i ? 4 : 1)
+    expect(new Set(writes().map(c => c.body.idem_key)).size).toBe(2)
+  }
+}, 20000)
+
 test('take uses the existing 30 s menu-owner heartbeat and removes only its own file on exit', async () => {
   const d = await daemon({ CHANNEL_BOT_TMUX_SESSION: 'wo213-test-pane' })
   const file = join(d.root, 'home', '.claude/lanes/menu-owner/wo213-test-pane.json')

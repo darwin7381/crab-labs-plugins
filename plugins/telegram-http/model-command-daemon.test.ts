@@ -18,7 +18,7 @@ const env = { GENESIS_LANES: '0', ONSEN_CREDENTIAL_FILE: fixture, ONSEN_OWNER: '
   ONSEN_BASE: 'http://127.0.0.1:' + onsen.port + '/api/onsen', ONSEN_BRIDGE_RETRY_MS: '100,200' }
 const payload = (id: number, text: string, sent_at?: string) => ({ message_id: String(id), conversation_id: onsen.conv(chat), from: 'joey',
   via: 'telegram', kind: 'command', text, sent_at, client: {name: 'telegram', chat, msg_id: String(id), user: 'joey', user_id: chat} })
-const post = (p: ReturnType<typeof payload>) => fetch('http://127.0.0.1:' + tg.port + '/onsen/person', {
+const post = (p: ReturnType<typeof payload>, receiver = tg) => fetch('http://127.0.0.1:' + receiver.port + '/onsen/person', {
   method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({kind:'person_message', seq: Number(p.message_id), dedupe: 'pm:' + p.message_id, payload:p}) })
 const messages = () => onsen.connector.filter(r => r.kind === 'message').map(r => r.body.body)
 const stale = '這則是換版或重開前送的，沒做；要的話再送一次'
@@ -76,3 +76,29 @@ test('a refused initial notice leaves the command undelivered for redelivery', a
   expect((await post(p)).status).toBe(200)
   expect(await until(() => messages().length === before+2)).toBe(true)
 })
+
+test('bare model and its declined picker fallback both wait for Onsen to accept the answer', async () => {
+  const menuApi = startBotApiMock()
+  const menu = await startTgDaemon(menuApi, join(root, 'menu'), Number(chat), { ...env, CHANNEL_BOT_TMUX_SESSION: 'model-menu' })
+  try {
+    onsen.st.actionRefuse = { adam: 400 }
+    for (const [i, receiver] of [tg, menu].entries()) {
+      const before = messages().length
+      const p = payload(920 + i, '/model', new Date().toISOString())
+      onsen.st.messageStatus = () => 403
+      expect((await post(p, receiver)).status).toBe(500)
+      expect(messages()).toHaveLength(before)
+      onsen.st.messageStatus = undefined
+      expect((await post(p, receiver)).status).toBe(200)
+      expect(messages()).toHaveLength(before + 1)
+      expect(messages().at(-1)).toContain(i ? '選項沒辦法列出來' : '沒送')
+      expect(await (await post(p, receiver)).json()).toMatchObject({ duplicate: true })
+    }
+    expect(onsen.actions.size).toBe(0)
+  } finally {
+    onsen.st.actionRefuse = {}
+    onsen.st.messageStatus = undefined
+    await menu.stop()
+    menuApi.stop()
+  }
+}, 20000)

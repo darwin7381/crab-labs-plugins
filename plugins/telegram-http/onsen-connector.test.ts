@@ -79,10 +79,15 @@ test('say: no report in time → held (said, not a failure); a failed report →
   expect(d.calls.some(c => c.p.startsWith('/v1/conversations/by-chat/'))).toBe(false)
 })
 
-test('say: a 5xx is tried again (1 s, 3 s; here shortened), a 4xx fails at once; an unknown chat fails; an unknown reply_to is left out', async () => {
+test('say: 403 and 5xx use the same reply retries; an invalid request fails at once; an unknown chat fails; an unknown reply_to is left out', async () => {
   const a = fake({ status: [500, 503] })
   expect((await a.say.say({ chat: '1828', sender: 'main', text: 'x' })).onsenId).toBe('5001')
   expect(a.say.stats.retries).toBe(2)
+  const denied = fake({ status: [403] })
+  await denied.say.say({ chat: '1828', sender: 'main', text: 'ordinary answer' })
+  const attempts = denied.calls.filter(c => c.p === '/v1/messages')
+  expect(attempts).toHaveLength(2)
+  expect(attempts[0].b.idem_key).toBe(attempts[1].b.idem_key)
   await expect(fake({ status: [500, 500, 500] }).say.say({ chat: '1828', sender: 'main', text: 'x' })).rejects.toThrow(NOT_TAKEN)
   await expect(fake({ status: [400] }).say.say({ chat: '1828', sender: 'main', text: 'x' })).rejects.toThrow(/HTTP 400: nope/)
   await expect(fake().say.say({ chat: '555', sender: 'main', text: 'x' })).rejects.toThrow(/no conversation for chat 555/)

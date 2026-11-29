@@ -8,7 +8,7 @@
 //             polls Telegram again (it has a token) within 30 s.
 //   say       ConnectorSay: POST /v1/messages with conversation_id (never client / chat / delivery / client_msg_id), the whole text, the files as
 //             attachment_file_ids (stored first with POST /v1/files), reply_to_message_id, urgency silent; tried again 1 s and 3 s later on no answer
-//             or a 5xx; refused (4xx) or still not: the send fails (NOT_TAKEN). Then up to WAIT_MS (3 s) for the bridge's delivery report (GET
+//             or HTTP 403 / 5xx; another 4xx or still refused: the send fails (NOT_TAKEN). Then up to WAIT_MS (3 s) for the bridge's delivery report (GET
 //             /messages/<id>: delivery.state, its numbers as aliases): sent → the Telegram numbers (the tool answers as today); not in 3 s, or failed
 //             → HELD (said: Onsen has it; the bridge sends it again). Nothing to draw it (a person with no app account): sent at write, no numbers.
 //   ids       OnsenIds: the agent hands back the opaque numbers its items carried (client.chat, client.msg_id: Telegram's); they are turned into
@@ -143,7 +143,7 @@ export class OnsenIds {
 }
 
 export type Said = { onsenId: string; conversationId: string; ids: string[]; held: boolean; why?: string }
-export type SayAsk = { modelNoticeKey?: string; chat: string; sender: string; text: string; kind?: string; turn_id?: string | null; replyTo?: string | null; thread?: string | null
+export type SayAsk = { idemKey?: string; chat: string; sender: string; text: string; kind?: string; turn_id?: string | null; replyTo?: string | null; thread?: string | null
   silent?: boolean; fileIds?: string[]; attachments?: Array<{ name: string; mime?: string; size?: number }> }
 /** WO-197 segment 2: a chat that names a person rather than a conversation (`member:<name>`): written with `to` (their direct conversation with this
  *  agent, CONTRACT §7d), for what has no chat of its own (the agent's owner: system warnings, ops notices) */
@@ -164,7 +164,7 @@ export class ConnectorSay {
       reply = await this.o.ids.message(a.chat, String(a.replyTo)).catch(e => { this.o.log('warn', `connector: reply_to ${a.replyTo}: ${e instanceof Error ? e.message : e}`); return null })
       if (reply == null) { this.stats.reply_unknown++; this.o.log('info', `connector: reply_to ${a.replyTo} is not a message Onsen knows in chat ${a.chat}: written without it`) }
     }
-    const body: Record<string, unknown> = { ...(to ? { to } : { conversation_id: cid }), idem_key: a.modelNoticeKey ?? `c:${this.o.agent}:${to ? `to-${to}` : cid}:out:${randomUUID()}`, sender: a.sender, body: a.text,
+    const body: Record<string, unknown> = { ...(to ? { to } : { conversation_id: cid }), idem_key: a.idemKey ?? `c:${this.o.agent}:${to ? `to-${to}` : cid}:out:${randomUUID()}`, sender: a.sender, body: a.text,
       kind: a.kind ?? 'text', sent_at: new Date().toISOString(), ...(reply != null ? { reply_to_message_id: reply } : {}),
       ...(a.thread ? { thread: String(a.thread) } : {}), ...(a.silent ? { urgency: 'silent', meta: { silent: true } } : {}),
       ...(a.turn_id ? { turn_id: String(a.turn_id).slice(0, 120) } : {}),
@@ -183,7 +183,7 @@ export class ConnectorSay {
         i--
         continue
       }
-      if (r && r.status >= 400 && r.status < 500 && !a.modelNoticeKey) { this.stats.refused++; throw new Error(`${NOT_TAKEN}（${why(r)}）`) }
+      if (r && r.status >= 400 && r.status < 500 && r.status !== 403) { this.stats.refused++; throw new Error(`${NOT_TAKEN}（${why(r)}）`) }
       if (!r && !err) { this.stats.refused++; throw new Error(`${NOT_TAKEN}（no mesh credential）`) }
       if (i >= waits.length) { this.stats.refused++; throw new Error(`${NOT_TAKEN}（${err || why(r)}）`) }
       this.stats.retries++

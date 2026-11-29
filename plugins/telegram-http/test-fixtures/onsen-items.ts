@@ -13,6 +13,7 @@ export function fakeItems() {
   const rows = new Map<string, Row>(), writes = new Map<string, Response>(), terminal = new Map<string, string>()
   const calls: Array<{ path: string; query: URLSearchParams; body: any; key: string | null }> = []
   const issued = new Set<string>(), reports = new Set<string>()
+  const refusals = new Map<string, number[]>()
   const history: ItemReport[] = [], waiters = new Set<() => void>()
   let mode = 200, unavailable = false, holdReports = false, delayTake = 0
   const page = (items: Row[], next_cursor: string | null = null) => Response.json({ api_version: '1', as_of: iso(now), viewer: 'adam', read_by: null, items, next_cursor })
@@ -50,6 +51,8 @@ export function fakeItems() {
     calls.push({ path, query: q, body: b, key })
     if (req.headers.get('authorization') !== 'Bearer test-member') return error(401, 'not_authenticated')
     if (unavailable || holdReports && path.endsWith('/report')) return error(503, 'service_unavailable')
+    const refused = refusals.get(path)?.shift()
+    if (refused) return error(refused, 'fixture_refusal')
     expire()
     // Existing resources used by the real tg daemon alongside the Item API.
     if (path.endsWith('/batch')) return Response.json({ results: (b.items ?? []).map(() => ({ id: ++seq })) })
@@ -132,7 +135,7 @@ export function fakeItems() {
     if (delayTake && path === base + '/take') await Bun.sleep(delayTake)
     return answer
   } })
-  return { base: 'http://127.0.0.1:' + server.port, rows, calls, history, add, change, now: () => now,
+  return { base: 'http://127.0.0.1:' + server.port, refusals, rows, calls, history, add, change, now: () => now,
     advance(ms: number) { now += ms; expire() }, mode(status: number) { mode = status }, down(on: boolean) { unavailable = on },
     holdReports(on: boolean) { holdReports = on }, delayTake(ms: number) { delayTake = ms }, stop() { for (const wake of waiters) wake(); return server.stop(true) } }
 }

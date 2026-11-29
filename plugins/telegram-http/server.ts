@@ -426,7 +426,7 @@ const connectorSay: Connector.ConnectorSay | null = connectorIds ? new Connector
  *  files stored in Onsen first (always: the bridge takes them from there), then the bridge's report waited for (3 s). Throws 「Onsen 沒收下…」 when Onsen
  *  did not take it (or one of its files). A Telegram topic has no Onsen thread known here yet (segment 2: threads): written without one */
 async function connectorReply(o: { chat: string; sender: string; text: string; redact: Array<[string, string]>; rich: boolean; files: string[]
-  replyTo?: string | number | null; topic?: number; silent?: boolean; turn_id?: string | null; modelNoticeKey?: string }): Promise<Connector.Said> {
+  replyTo?: string | number | null; topic?: number; silent?: boolean; turn_id?: string | null }): Promise<Connector.Said> {
   if (!connectorSay) throw new Error(`${Connector.NOT_TAKEN}（connector mode: this daemon has no Onsen client）`)
   const body = Onsen.redactText(o.text, o.redact)
   const ids: string[] = [], rows: Array<{ name: string; mime?: string; size?: number }> = []
@@ -444,7 +444,7 @@ async function connectorReply(o: { chat: string; sender: string; text: string; r
   // WO-197 segment 2: the topic is Onsen's thread (the lanes keep Onsen's ids; the reply tool's topic is turned into it first: connectorTopicArg); one
   // Onsen does not have in this conversation is dropped by ConnectorSay (a Telegram topic kept from before the switch)
   const kind = body.trim() || !o.files.length ? (o.rich ? 'rich' : 'text') : PHOTO_EXTS.has(extname(o.files[0]!).toLowerCase()) ? 'photo' : 'document'
-  const said = await connectorSay.say({ modelNoticeKey: o.modelNoticeKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
+  const said = await connectorSay.say({ idemKey: Onsen.sendCtx()?.idemKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
     silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) })
   if (o.turn_id && said.onsenId) itemClaims?.reply(o.turn_id, said.conversationId, said.onsenId, mainTurnNow?.() === o.turn_id ? Lanes.mainSessionId() : undefined)
   return said
@@ -506,17 +506,10 @@ async function connectorAnswer(chat: string, text: string, keyboard?: InlineButt
     if (await keyboardAsk(chat, text, btns, where)) return
     text = `${text}\n${choiceNotOffered(text)}`
   }
-  try {
-    await writeConnectorAnswer(chat, text, where)
-  } catch (e) {
-    log('warn', `connector: answer in chat ${chat} not written into Onsen: ${e instanceof Error ? e.message : e}`)
-  }
-}
-async function writeConnectorAnswer(chat: string, text: string, where?: Lanes.TopicAsk, modelNoticeKey?: string): Promise<void> {
   const ctx = Onsen.sendCtx()
   const sender = ctx?.sender && ctx.named !== false && !ctx.skip ? ctx.sender : 'system:control'
   const tf = where ? topicFields(where) : {}
-  const r = await connectorReply({ chat, sender, text, redact: [], rich: false, files: [], topic: tf.message_thread_id, turn_id: Onsen.turnOfCtx(ctx), modelNoticeKey })
+  const r = await connectorReply({ chat, sender, text, redact: [], rich: false, files: [], topic: tf.message_thread_id, turn_id: Onsen.turnOfCtx(ctx) })
   if (where) sentIn(chat, r.ids.map(Number), tf)
 }
 /** the line a command's answer carries when its choice could not be asked as an Action: the handler's own typed form (a `/cmd <arg>` its text already
@@ -597,11 +590,10 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   const stale = cmd === '/model' && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
   let notice = 0
   const reply = (msg: string, opts?: ReplyOptions) => {
-    if (cmd === '/model' && (stale || t.length > word.length) && !opts?.keyboard) {
-      const key = `c:${CONNECTOR_AGENT}:${chat}:model:${commandId || ref}:${stale ? 'stale' : ++notice}`
-      return writeConnectorAnswer(chat, msg, here, key)
-    }
-    return sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
+    const send = () => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
+    if (cmd !== '/model') return send()
+    const idemKey = `c:${CONNECTOR_AGENT}:${chat}:model:${commandId || ref}:${stale ? 'stale' : ++notice}`
+    return Onsen.withSender('system:control', send, { idemKey })
   }
   const name = user || userId
   if (item) {
@@ -609,9 +601,10 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
     if (!control && !['/start', '/help', '/status', '/main', '/lanes'].includes(cmd)) return false
     if (!itemReceiver || !(await itemReceiver.receive([item])).given.has(item.onsen_item_id)) throw new Error('command item not available')
   }
-  let handled = false
+  // Before the first accepted reply a model command has sent no keys. Let the Item retry at Onsen's normal error backoff.
+  let outcome: 'completed' | 'not_applied' | 'error' = cmd === '/model' ? 'error' : 'not_applied'
   try {
-    handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
+    const handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
       if (stale) { await reply('這則是換版或重開前送的，沒做；要的話再送一次'); return true }
       if (cmd === '/start') { await reply(START_TEXT); return true }
       if (cmd === '/help') { await reply(HELP_TEXT); return true }
@@ -626,8 +619,9 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply) !== false) return true
       return false
     }), h => h !== false)
+    outcome = handled ? 'completed' : 'not_applied'
     return handled
-  } finally { if (item) itemReceiver?.report([item], handled ? 'completed' : 'not_applied') }
+  } finally { if (item) itemReceiver?.report([item], outcome) }
 }
 /** WO-197 segment 2 (CONTRACT §7d): the Onsen thread a connector's person_message is in: its own `thread` (Onsen ≥ the field; learned for the reply
  *  tool's topic), else its client.thread looked up (GET /conversations/<id>/threads?client_thread=); undefined: outside threads, or not known */
