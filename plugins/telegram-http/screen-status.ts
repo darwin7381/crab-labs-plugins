@@ -558,7 +558,11 @@ function finishRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusV
       view = { ...view, detail: { ...detail, ...waiting, background: { ...background, ...(recorded ?? { agents }) },
         ...(detail.background_agents !== undefined ? { background_agents: agents } : {}) } }
     }
-    if (recorded) observation.background = { shells: null, monitors: null, tasks: null, ...observation.background, ...recorded }
+    if (recorded) {
+      // Zero is already a complete snapshot in the original v1 shape.
+      observation.background = { shells: null, monitors: null, tasks: null, ...observation.background, agents: recorded.agents }
+      if (recorded.agents > 0) observation.background.agent_details = recorded.agent_details
+    }
   }
   return { view, observation }
 }

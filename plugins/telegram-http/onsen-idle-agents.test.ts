@@ -27,7 +27,7 @@ test('idle with a quiet screen, a stale positive screen, an unreadable transcrip
   expect(checkObservation(active.observation)).toEqual([])
   const returned = composeRecord({ ...judge, state: 'idle_background_running' }, waiting, idle, { ...facts, backgroundAgents: () => none })
   expect(statusLine(returned.view, since)).toBe('🟢 閒置（07:12 起）')
-  expect(returned.observation.background?.agents).toBe(0)
+  expect(returned.observation.background).toEqual({ agents: 0, shells: 0, tasks: 0, monitors: 0 })
   expect(returned.observation.sessions[0]?.activity_since).toBe(active.observation.sessions[0]?.activity_since)
   expect(changeKey(active.observation)).not.toBe(changeKey(returned.observation))
   const fallback = composeRecord(judge, waiting, idle, { ...facts, backgroundAgents: () => null })
