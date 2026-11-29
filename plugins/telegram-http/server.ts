@@ -699,11 +699,12 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   via?: string, item?: ItemRef, commandId?: string): Promise<boolean> {
   const t = ROAMER ? text.trim().replace(/^(\/[\w-]+)@\w+(?=\s|$)/, '$1') : text.trim()
   if (!/^\/[A-Za-z]/.test(t)) return false
-  const word = t.split(/\s+/)[0]!.toLowerCase()
+  const word = text.trim().split(/\s+/)[0]!.toLowerCase()
   const cmd = word.replace(/@\S+$/, '')
   if (cmd === '/model' && word !== cmd && word.slice(cmd.length + 1) !== (await bridgeBotName()).toLowerCase()) return false
   const here: CommandWhere = { chat, ...(topic != null ? { topic } : {}) }
-  const stale = cmd === '/model' && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
+  const mainModelCommand = cmd === '/model' && CONNECTOR && !ROAMER
+  const stale = mainModelCommand && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
   let notice = 0
   const reply = (msg: string, opts?: ReplyOptions) => {
     const send = () => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
@@ -714,7 +715,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   }
   const name = user || userId
   if (item) {
-    const control = (CONNECTOR && cmd === '/model') || isControlEnabled() && (sharedTuiCommands().includes(cmd) || controlCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/kill-stuck', '/sessions', '/list'].includes(cmd))
+    const control = mainModelCommand || isControlEnabled() && (sharedTuiCommands().includes(cmd) || controlCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/kill-stuck', '/sessions', '/list'].includes(cmd))
     const roamer = isRoamerEnabled() && (roamerCommandsForBotApi().some(c => '/' + c.command === cmd) || ['/list', '/whoami', '/sessions', '/kill-stuck'].includes(cmd))
     if (!control && !roamer && !['/start', '/help', '/status', '/main', '/lanes'].includes(cmd)) return false
     const targetCommand = roamerItems && !['/roam', '/list', '/roam_status', '/whoami', '/start', '/help', '/status'].includes(cmd)
@@ -739,7 +740,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
         return true
       }
       if (Lanes.LANES_ON && cmd === '/lanes') { await reply(await Lanes.lanesCommand(t, name)); return true }
-      if ((isControlEnabled() || (CONNECTOR && cmd === '/model')) && await handleControlSlash(cmd === '/model' ? t.replace(/^\S+/, cmd) : t, String(HTTP_PORT), reply, { ...hooks, ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
+      if ((isControlEnabled() || mainModelCommand) && await handleControlSlash(cmd === '/model' ? t.replace(/^\S+/, cmd) : t, String(HTTP_PORT), reply, { ...hooks, ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply, hooks) !== false) return true
       return false
     }), h => h !== false)
@@ -4603,7 +4604,7 @@ function registeredModelMain(): ModelMain | null {
   return { sessionId: entry.sessionId, pid: entry.pid, paneId: /(%\d+)$/.exec(entry.tmux ?? '')?.[1],
     transcript: entry.transcript ?? join(dir, entry.sessionId + '.jsonl'), busy: gen?.state === 'in_turn' || entry.status === 'busy' }
 }
-if (CONNECTOR) {
+if (CONNECTOR && !ROAMER) {
   const report = (e: unknown) => log('warn', `model control: ${e instanceof Error ? e.message : e}`)
   const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report)
   if (ownPaneTmux || existsSync(join(AGENT_WORKSPACE_DIR, '.cc-agent.json'))) {

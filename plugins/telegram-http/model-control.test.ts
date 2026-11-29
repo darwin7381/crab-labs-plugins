@@ -26,7 +26,7 @@ function setup() {
   const ctl = new MainModelControl({ main: () => ctx.bound ? { ...main, pid: ctx.pid, sessionId: ctx.sessionId, busy: ctx.busy } : null, look: async () => ctx.pane,
     type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
     key: async (p, k) => { expect(p).toBe('%7'); keys.push(k); ctx.press(k) }, idleMs: 2000, verifyMs: 600 }, transcript)
-  const request = async (target = 'opus') => messages.push(await ctl.request(target))
+  const request = async (target = 'opus') => messages.push((await ctl.request(target)).text)
   const override = () => JSON.parse(readFileSync(manifest, 'utf8')).model_override
   return { ctx, ctl, keys, messages, record, request, override, path }
 }
@@ -45,7 +45,7 @@ test('a passive watch and TG arriving on the limit share the one stop, then type
 test('after one busy notice a draft, a menu or a lost main ends the request without typing', async () => {
   for (const next of [draft, snap(fixture('cc-05-model.ansi')), null]) {
     const f = setup(); f.ctx.busy = true
-    expect(await f.ctl.announcement('opus')).toEqual({ text: '正在換成 opus，正在等這個回合結束', proceed: true })
+    expect(await f.ctl.announcement('opus')).toEqual({ text: '正在換成 opus，正在等這個回合結束', proceed: true, bound: true })
     const done = f.request()
     await Bun.sleep(50)
     if (next) f.ctx.pane = next
@@ -152,7 +152,7 @@ test('a fresh proof follows its verified main session even when the TUI reconnec
 test('synchronized input refuses before the receipt or before a later confirmation', async () => {
   const f = setup()
   f.ctx.pane = { ...idle, synchronized: true }
-  expect(await f.ctl.announcement('opus')).toEqual({ text: '這一格開著同步輸入，沒送', proceed: false })
+  expect(await f.ctl.announcement('opus')).toEqual({ text: '這一格開著同步輸入，沒送', proceed: false, bound: true })
   await f.request()
   expect(await f.ctl.dismissLimit()).toBe('synchronized')
   expect(f.keys).toEqual([])

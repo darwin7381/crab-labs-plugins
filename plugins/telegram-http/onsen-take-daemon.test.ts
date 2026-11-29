@@ -100,7 +100,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   return { f, root, lanes, state, proc, base, journal, log, restart }
 }
 
-async function connectedMain(setup?: (root: string) => Record<string, string>) {
+async function connectedMain(setup?: (root: string) => Record<string, string>, actionPort?: number) {
   const sid = randomUUID(), pid = process.pid, turn = 'person-prompt'
   let registryFile = '', transcript = '', entry: Record<string, unknown> = {}
   const d = await daemon({ MCP_READY_DELAY_MS: '50' }, 200, root => {
@@ -114,7 +114,7 @@ async function connectedMain(setup?: (root: string) => Record<string, string>) {
     entry = { pid, sessionId: sid, cwd: root, kind: 'interactive', entrypoint: 'cli', status: 'idle', statusUpdatedAt: Date.now() }
     writeFileSync(registryFile, JSON.stringify(entry))
     return setup?.(root) ?? {}
-  })
+  }, actionPort)
   const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' }
   const hook = async (event: string, more = {}) => {
     const resp = await fetch(d.base + '/lanes/main-event', { method: 'POST', headers,
@@ -625,7 +625,7 @@ test('a refused Haiku notice closes its Item on the first claim, before the newe
   f.advance(5 * 60_000 + 1)
   expect(writes()).toEqual(['正在換成 haiku', expect.stringContaining('沒送'), '正在換成 opus', expect.stringContaining('沒送')])
   for (const row of [first, next]) {
-    expect(row.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
+    expect(row.events?.filter(e => e.kind === 'claimed')).toHaveLength(1)
     expect(f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['completed'])
     expect(row).toMatchObject({ state: 'completed', not_before: null, failures: 0 })
   }
@@ -651,7 +651,7 @@ for (const [path, status] of [['/v1/messages', 403], ['/v1/conversations/by-chat
     expect(retry).toEqual(accepted)
     expect(accepted.body).toBe('正在換成 haiku')
     expect(result.idem_key).not.toBe(accepted.idem_key)
-    expect(first.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
+    expect(first.events?.filter(e => e.kind === 'claimed')).toHaveLength(1)
     expect(first).toMatchObject({ state: 'completed', reason: null, failures: 0, not_before: null })
   })
 }
@@ -1857,7 +1857,7 @@ test('cut recovery recognizes public and legacy intake ids and leaves ambiguous 
 
 function command(d: Awaited<ReturnType<typeof daemon>>, id: string, text: string, tgId: string) {
   return d.f.add(id, 'control', { message_id: 'm-' + id, payload: { message_id: 'm-' + id, from: 'joey', conversation_id: 'conv',
-    kind: 'command', text, client: { chat: '1', msg_id: tgId, user: 'joey', user_id: '1' } } })
+    kind: 'command', text, sent_at: new Date().toISOString(), client: { chat: '1', msg_id: tgId, user: 'joey', user_id: '1' } } })
 }
 
 async function daemonPost(base: string, path: string, body: object) {
@@ -2521,34 +2521,41 @@ test('the mail lane takes its two coalesced events together and completes both',
   for (const r of rows) expect(d.f.history.filter(h => h.item_id === r.id).map(h => h.body.outcome)).toEqual(['in_session','completed'])
 }, 15000)
 
-for (const end of ['verified', 'failed', 'restart', 'direct command']) test('a busy model switch reports deferred until ' + end, async () => {
+for (const end of ['verified', 'failed', 'restart', 'web command', 'Telegram command']) test('a busy model switch reports deferred until ' + end, async () => {
   const actions = startOnsenStandin({ 'test-member': 'adam' })
   clean.push(() => actions.stop())
-  const d = await daemon({ ONSEN_OWNER: 'joey', CHANNEL_BOT_TMUX_SESSION: 'lab' }, 200, root => {
+  const { d, sid, transcript, registryFile, entry } = await connectedMain(root => {
     const bin = join(root, 'bin')
     mkdirSync(bin)
-    mkdirSync(join(root, 'home/.claude'), { recursive: true })
+    writeFileSync(join(root, '.cc-agent.json'), JSON.stringify({ model: 'sonnet', tmux_session: 'lab' }))
     writeFileSync(join(bin, 'tmux'), `#!/bin/sh
-case "$1" in
-  capture-pane)
-    if test -f "$AGENT_WORKSPACE_DIR/allow-switch"; then echo '❯ '; else echo 'esc to interrupt'; fi;;
-  send-keys)
-    case "$4" in
-      "/model "*)
-        test -f "$AGENT_WORKSPACE_DIR/fail-switch" && exit 1
-        printf '{"model":"%s"}' "$(echo "$4" | cut -d" " -f2)" > "$HOME/.claude/settings.json";;
-    esac;;
+case "$*" in
+  *list-panes*) printf 'lab\\t%%7\\t%s\\n' "$FIXTURE_MAIN_PID";;
+  *display-message*capture-pane*)
+    printf 'claude\\t0\\t%s\\t24\\t%%7\\t%s\\tlab\\t80\\t0\\n' "$AGENT_WORKSPACE_DIR" "$FIXTURE_MAIN_PID"
+    cat "$FIXTURE_IDLE_SCREEN";;
+  if-shell*)
+    printf '%s\\n' "$*" >> "$AGENT_WORKSPACE_DIR/model-keys"
+    test ! -f "$AGENT_WORKSPACE_DIR/fail-switch" || exit 1;;
 esac
-exit 0
 `, { mode: 0o700 })
-    return { PATH: bin + ':' + process.env.PATH }
+    return { PATH: bin + ':' + process.env.PATH, FIXTURE_MAIN_PID: String(process.pid),
+      FIXTURE_IDLE_SCREEN: join(import.meta.dir, 'test-fixtures/wo168/cc-02-idle.ansi'),
+      CHANNEL_BOT_MODEL_CHOICES: 'Opus=opus', CHANNEL_BOT_TMUX_SESSION: 'lab', ONSEN_OWNER: 'joey' }
   }, actions.port)
-  const control = end === 'direct command' ? command(d, 'direct', '/model opus', '101') : await (async () => {
+  await waitFor(async () => (await fetch(d.base + '/healthz').then(r => r.json())).main_stream)
+  writeFileSync(registryFile, JSON.stringify({ ...entry, status: 'busy' }))
+  async function modelCommand() {
+    if (end === 'web command') return d.f.add('web-model', 'control', { message_id: '804',
+      payload: { message_id: '804', conversation_id: '42', via: 'web', from: 'joey', kind: 'command', text: '/model opus',
+        sent_at: new Date().toISOString(), client: null } })
+    if (end === 'Telegram command') return command(d, 'telegram-model', '/model opus', '805')
     const cmd = command(d, 'model-menu', '/model', '100')
     await waitFor(() => cmd.state === 'completed' && actions.actions.size === 1)
     const action = [...actions.actions.values()][0]!, payload = actions.press(action.id, '1')
     return d.f.add('pressed', 'control', { action_id: action.id, payload })
-  })()
+  }
+  const control = await modelCommand()
   const history = () => d.f.history.filter(h => h.item_id === control.id).map(h => h.body.outcome)
   await waitFor(() => history().includes('deferred'))
   expect(control.state).toBe('claimed')
@@ -2557,8 +2564,19 @@ exit 0
   if (end === 'restart') await d.restart()
   else {
     if (end === 'failed') writeFileSync(join(d.root, 'fail-switch'), '')
-    writeFileSync(join(d.root, 'allow-switch'), '')
+    writeFileSync(registryFile, JSON.stringify({ ...entry, status: 'idle' }))
+    const keys = join(d.root, 'model-keys')
+    await waitFor(() => existsSync(keys))
+    expect(readFileSync(keys, 'utf8').trim().split('\n')).toEqual([expect.stringContaining("send-keys -t '%7' '/model opus' 'Enter'")])
+    if (end !== 'failed') {
+      const command = '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>opus</command-args>'
+      const output = '<local-command-stdout>Set model to `Opus 5.5` and saved as your default for new sessions</local-command-stdout>'
+      for (const content of [command, output]) appendFileSync(transcript, JSON.stringify({ type: 'user', sessionId: sid,
+        timestamp: new Date().toISOString(), message: { role: 'user', content } }) + '\n')
+    }
   }
   await waitFor(() => control.state !== 'claimed', 8000)
   expect(history()).toEqual(['deferred', end === 'restart' ? 'cut' : end === 'failed' ? 'not_applied' : 'completed'])
+  expect(JSON.parse(readFileSync(join(d.root, '.cc-agent.json'), 'utf8')).model_override)
+    .toBe(end === 'failed' || end === 'restart' ? undefined : 'claude-opus-5-5')
 }, 15000)

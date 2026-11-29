@@ -1,7 +1,7 @@
 import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
-import { MainModelTranscript, matchesModel, selection, validModel } from './model-transcript.ts'
+import { MainModelTranscript, matchesModel, selection, validModel, type ModelChange } from './model-transcript.ts'
 
 type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; target?: string; options?: MenuOption[]; choice?: number }
 type Pane = Screen & { id: string }
@@ -143,20 +143,21 @@ export class MainModelControl {
     await this.current(false)
   }
 
-  async announcement(value: string): Promise<{ text: string; proceed: boolean }> {
+  async announcement(value: string): Promise<{ text: string; proceed: boolean; bound: boolean }> {
     const main = this.io.main()
     const pane = main && await this.pane(main)
-    if (pane?.kind === 'synchronized') return { text: SYNC_INPUT, proceed: false }
-    return { text: '正在換成 ' + value + (pane?.kind === 'busy' ? '，正在等這個回合結束' : ''), proceed: true }
+    if (pane?.kind === 'synchronized') return { text: SYNC_INPUT, proceed: false, bound: true }
+    return { text: '正在換成 ' + value + (pane?.kind === 'busy' ? '，正在等這個回合結束' : ''), proceed: true, bound: !!pane }
   }
 
-  async request(value: string): Promise<string> {
+  async request(value: string): Promise<{ text: string; applied: boolean }> {
     let restore: (() => string) | undefined
     const result = await this.run(value, () => { restore = this.io.scope?.(value) })
-    return result + (restore?.() ?? '')
+    const text = typeof result === 'string' ? result : '✅ 主對話已切換為 ' + result.id
+    return { text: text + (restore?.() ?? ''), applied: typeof result !== 'string' }
   }
 
-  private async run(value: string, beforeType: () => void): Promise<string> {
+  private async run(value: string, beforeType: () => void): Promise<string | ModelChange> {
     if (!validModel(value)) return '沒送：模型代號無效'
     const main = this.io.main()
     if (!main) return '沒送：' + noPane
@@ -198,7 +199,7 @@ export class MainModelControl {
       }
       do {
         const { live, original, hit } = await inspect()
-        if (hit && matchesModel(value, hit)) return '✅ 主對話已切換為 ' + hit.id
+        if (hit && matchesModel(value, hit)) return hit
         if (live?.kind === 'synchronized') return SYNC_INPUT
         description = live?.description ?? noPane
         if (original && live?.kind === 'confirm') {
@@ -211,7 +212,7 @@ export class MainModelControl {
         await Bun.sleep(Math.min(300, Math.max(0, deadline - Date.now())))
       } while (Date.now() < deadline)
       const { hit: last } = await inspect()
-      if (last && matchesModel(value, last)) return '✅ 主對話已切換為 ' + last.id
+      if (last && matchesModel(value, last)) return last
       return '沒換成，畫面上是' + description + (last ? `。主對話紀錄是 ${last.id}，要求的是 ${value}。` : '')
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e)
