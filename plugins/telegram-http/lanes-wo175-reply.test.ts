@@ -148,11 +148,10 @@ for (const mode of ['pull', 'take', 'take with BTCC id']) test(mode + ' routes e
     try {
       if (mode === 'take') expect(ev.id).toBe('item-122-v1')
       if (mode !== 'pull') {
-        // BTCC message numbers and Core Call ids are independent namespaces.
-        const reply = await L.callLaneTool(tok, 'reply_agent', { to: 'chiron', reply_to: '9', text: 'reply to message nine' })
+        // The bare held Call ID shown in an ambiguity error answers that Call.
+        const reply = await L.callLaneTool(tok, 'reply_agent', { to: 'chiron', reply_to: '9', text: 'answer Call nine' })
         expect(reply).toContain('delivered')
-        expect(sentFor('chiron')).toMatchObject({ reply_to: '9', quote: '9', no_reply: true })
-        expect(sentFor('chiron').call).toBeUndefined()
+        expect(sentFor('chiron')).toMatchObject({ reply_to: ev.btcc_msg_id ?? ev.id, call: '9', no_reply: true })
       }
       const sent = await L.callLaneTool(tok, 'reply_agent', { line: 'call', to: 'chiron', because: ev.id, text: '23 × 7 = 161' })
       expect(sent).toContain('delivered')

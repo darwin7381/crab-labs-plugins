@@ -5920,7 +5920,7 @@ function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: s
   const matches = calls.flatMap(c => {
     if (c.scheduled || !c.call) return []
     const e = bound.find(e => (ref || !e.no_reply) && e.from?.toLowerCase() === peer && e.onsen_items?.some(r => r.kind === 'call' && r.onsen_item_id === c.item))
-    if (!e || ref && ref !== e.id && ref.replace(/^mesh-/, '') !== e.btcc_msg_id && source?.get('msg', ref)?.event !== e.id) return []
+    if (!e || ref && ref !== c.call && ref !== e.id && ref.replace(/^mesh-/, '') !== e.btcc_msg_id && source?.get('msg', ref)?.event !== e.id) return []
     return [{ call: c.call, reply_to: e.btcc_msg_id || e.id }]
   })
   if (matches.length === 1) return matches[0]!
