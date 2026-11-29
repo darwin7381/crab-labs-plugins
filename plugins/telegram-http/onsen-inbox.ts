@@ -26,6 +26,7 @@
 // The credential is the daemon's mesh credential (the request functions come from onsen-client.ts); it is never logged here.
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { randomUUID } from 'node:crypto'
 import { dirname } from 'path'
 import { stamp } from './lanes-digest.ts'
 
@@ -442,6 +443,13 @@ export class OnsenSender {
   readonly stats = { sent: 0, duplicate: 0, not_pulling: 0, failed: 0, last_error: null as string | null }
   private warnAt = 0
   constructor(readonly o: { req: Req; log: Log; now?: () => number }) {}
+  /** Allocate the inbox row identity once, including when TG must resolve the Call after a restart. */
+  async submitPeerCall(to: string, payload: Record<string, unknown>, facts: SendFacts, waitForOwnership: boolean) {
+    const number = facts.refs?.btcc_msg_id
+    const dedupe = number != null ? `msg:${number}` : `call:${randomUUID()}`
+    const outcome = waitForOwnership ? null : await this.send(to, 'peer_call', payload, dedupe, facts)
+    return { dedupe, outcome }
+  }
   /** POST /send; never throws. stored: Onsen has it (new or already had it); pulling (Onsen 0.9.1): the recipient's daemon asked for its inbox in the
    *  last 90 s, so it will take it; not pulling: it takes it when it polls again */
   async send(to: string, kind: SendKind, payload: Record<string, unknown>, dedupe: string | null, facts: SendFacts = {}): Promise<SendOutcome> {

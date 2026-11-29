@@ -340,6 +340,24 @@ describe('the sender', () => {
   })
 })
 
+test('three sends while Call 424 is held create three recipient rows and retrying the first creates none', async () => {
+  const rows = new Map<string, string>()
+  const sender = new OnsenSender({ log: quiet, req: async (_method, _path, body: any, _timeout, headers) => {
+    if (body.refs?.call) expect(headers?.['Idempotency-Key']).toBe(body.dedupe)
+    const key = body.to + '/' + body.dedupe, duplicate = rows.has(key)
+    if (!duplicate) rows.set(key, body.payload.text)
+    return { status: 200, json: { results: [{ to: body.to, seq: 1, duplicate, pulling: true }] } }
+  } })
+  const facts = { refs: { call: '424' }, no_reply: true }
+  const first = await sender.submitPeerCall('chiron', { text: 'part 1' }, facts, false)
+  const second = await sender.submitPeerCall('chiron', { text: 'part 2' }, facts, false)
+  const third = await sender.submitPeerCall('chiron', { text: 'correction' }, { ...facts, refs: { ...facts.refs, btcc_msg_id: 12602 } }, false)
+  expect([first, second, third].every(r => r.outcome?.stored)).toBe(true)
+  expect(third.dedupe).toBe('msg:12602')
+  expect((await sender.send('chiron', 'peer_call', { text: 'part 1' }, first.dedupe, facts)).duplicate).toBe(true)
+  expect([...rows.values()]).toEqual(['part 1', 'part 2', 'correction'])
+})
+
 describe('the roster url of a mailbox-type identity (WO-158)', () => {
   test('BTCC\'s /api/mesh/mailbox/<name>/inject only', () => {
     expect(isMailboxInject('https://btcc.blocktempo.ai/api/mesh/mailbox/bt-app-codex/inject')).toBe(true)

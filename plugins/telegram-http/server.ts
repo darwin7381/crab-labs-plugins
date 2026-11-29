@@ -2657,13 +2657,12 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     // WO-158: the recipient's Onsen inbox, the only write (awaited). The key is msg:<BTCC id>, else a fresh call:<uuid>; a message that still reaches
     // the recipient another way with the same key is delivered once (onsen-inbox.ts dedupe). Stored and the recipient's daemon pulling (Onsen 0.9.1
     // `pulling`: it polled in the last 90 s) = delivered; stored, not pulling = queued; not stored = failed, with Onsen's reason.
-    const onsenKey = msgId != null ? `msg:${msgId}` : `call:${randomUUID()}`
     const facts = { refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
       ...(extra?.call ? { call: extra.call } : {}) },                    // WO-175 item 2 (CONTRACT §4): a reply names the Call it answers; Onsen takes it before the BTCC number
       no_reply: !!noReply }
     if (extra?.quote && !extra.call) payload.reply_to_id = extra.quote
     const unresolved = extra?.result && !extra.call
-    const o = unresolved ? null : await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
+    const { dedupe: onsenKey, outcome: o } = await onsenSender!.submitPeerCall(target, payload, facts, !!unresolved)
     if (extra?.result && !o?.stored && !(o?.refusal && Onsen.refusedForGood(o.refusal))) {
       const ref = extra.quote ?? String(replyTo ?? '')
       try {
