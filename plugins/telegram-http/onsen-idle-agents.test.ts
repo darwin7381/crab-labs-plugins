@@ -6,6 +6,7 @@ import { Agent, pinLine } from './telegram-bridge/agent.ts'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Bridge, configFromEnv } from './telegram-bridge/telegram-bridge.ts'
 import { Drawer } from './telegram-bridge/outbound.ts'
 import { checkObservation } from './test-fixtures/status-v1-check.ts'
 
@@ -56,14 +57,15 @@ test('one observation owns the names, times and phrase; only changed text edits 
   let now = since, lookups = 0, lookupStatus = 200
   const dir = mkdtempSync(join(tmpdir(), 'pin-observation-'))
   writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['1'], groups: {}, pending: {} }))
-  const a = new Agent('kot', dir, 'test', { token: '1:local', mtime: 0 }, { bridgeDir: dir, tgOptions: {}, now: () => now, log() {} })
   const calls: { method: string; body: any }[] = []
-  a.tg.call = async (method, body: any) => {
-    calls.push({ method, body })
-    if (method === 'sendMessage') return { message_id: 57 }
-    if (method === 'getChat') return { pinned_message: { message_id: 57 } }
-    return true
-  }
+  const bot = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const method = String(input).split('/').pop()!
+    calls.push({ method, body: JSON.parse(String(init?.body)) })
+    const result = method === 'sendMessage' ? { message_id: 57 } : method === 'getChat' ? { pinned_message: { message_id: 57 } } : true
+    return Response.json({ ok: true, result })
+  }, fetch)
+  const a = new Agent('kot', dir, 'test', { token: '1:local', mtime: 0 }, { bridgeDir: dir,
+    tgOptions: { apiRoot: 'http://127.0.0.1', fetch: bot }, now: () => now, log() {} })
   const drawer = new Drawer({ agentOf: () => a, log() {}, now: () => now, onsen: { async req() {
     lookups++
     return { status: lookupStatus, json: { agents: [{ agent: 'kot', ...idle, detail: { background: one } }] } }
@@ -106,6 +108,10 @@ test('one observation owns the names, times and phrase; only changed text edits 
     await a.pin().dismiss('1')
     const afterDismiss = calls.length
     await draw(first)
+    expect(calls.length).toBe(afterDismiss)
+    for (const chat of ['2', '-1001']) {
+      await drawer.enqueue({ type: 'observation', member: 'kot', chat, at: new Date(now).toISOString(), status: first })
+    }
     expect(calls.length).toBe(afterDismiss)
     expect(lookups).toBe(0)
   } finally { a.stop(); rmSync(dir, { recursive: true, force: true }) }
@@ -169,4 +175,43 @@ test('the bridge reads one observation for a busy pin, preserves the feed phrase
   expect(lookups).toBe(0)
   expect(pins).toEqual(['🟡2️⃣ 正在執行 Bash（07:12 起）· 子 agent：A（最後動作 07:15）、B（最後動作 07:15）',
     '🟡 正在執行 Bash（07:12 起）', '⚫ 失連（07:12 起）'])
+})
+
+test('the bridge feed recovers from an HTTP 503 without editing an unchanged pin', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pin-feed-recovery-'))
+  writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['1'], groups: {}, pending: {} }))
+  const { observation } = programRecord(idle, { now: since, backgroundAgents: () => one })
+  const methods: string[] = [], answers: number[] = []
+  let now = since, bridge: Bridge
+  const local = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    const path = new URL(req.url).pathname
+    if (path === '/v1/bridge/feed') {
+      now += 6000
+      const seq = answers.length + 1
+      answers.push(seq === 2 ? 503 : 200)
+      if (seq === 2) return Response.json({}, { status: 503 })
+      if (seq >= 4) { bridge.running = false; return Response.json({ items: [] }) }
+      const at = new Date(now).toISOString()
+      return Response.json({ next: String(seq), items: [{ type: 'observation', seq, member: 'kot', chat: '1', at,
+        status: { ...observation, reported_at: at } }] })
+    }
+    methods.push(path.split('/').pop()!)
+    return Response.json({ ok: true, result: path.endsWith('/sendMessage') ? { message_id: 57 } : true })
+  } })
+  const base = 'http://127.0.0.1:' + local.port
+  try {
+    bridge = new Bridge(configFromEnv({ HOME: dir, TELEGRAM_BRIDGE_MACHINE: 'test', ONSEN_BASE: base,
+      TELEGRAM_BRIDGE_STATE_DIR: dir, TELEGRAM_API_ROOT: base }), { now: () => now, log() {} })
+    bridge.onsen.token = () => 'loopback-test'
+    const a = new Agent('kot', dir, 'test', { token: '1:local', mtime: 0 }, { bridgeDir: dir, tgOptions: { apiRoot: base }, now: () => now, log() {} })
+    bridge.agents.set('kot', a)
+    bridge.registered = bridge.running = true
+    await bridge.feedLoop()
+    expect(answers).toEqual([200, 503, 200, 200])
+    expect(bridge.stats.feed_errors).toBe(1)
+    expect(bridge.stats.feed_items).toBe(2)
+    expect(methods).toEqual(['sendMessage', 'pinChatMessage'])
+    expect(a.pin().view()['1']?.text).toBe(expected)
+    await bridge.stop()
+  } finally { local.stop(true); rmSync(dir, { recursive: true, force: true }) }
 })
