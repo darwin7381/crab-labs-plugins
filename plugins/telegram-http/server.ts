@@ -402,7 +402,7 @@ let takeMode: TakeMode | undefined
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
   dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER,
   ...(!ROAMER && Number(process.env.LANES_INBOX_PORT) > 0 && {
-    peerResults: { handoff: peerHandoff(ONSEN_AGENT), resolve: Lanes.savedMainCall },
+    peerResults: { handoff: peerHandoff(ONSEN_AGENT), resolve: (to, ref, at) => Lanes.savedMainCall(to, ref, at, STATE_DIR) },
   }),
   canSync: ONSEN_TAKE_ON ? () => takeMode?.canReceive === true : undefined, takingItems: () => ONSEN_TAKE_ON, record: Onsen.recordFor(process.env, ONSEN_AGENT),
   credential: () => credentialFor(ONSEN_BASE, () => readCredentialFile(telegramMeshFile)), credentialWhere: ONSEN_CRED_FILE || telegramMeshFile, log,
@@ -450,8 +450,9 @@ if (ONSEN_TAKE_ON) {
       }
       return pending
     }
-    itemClaims = new Claims(join(STATE_DIR, 'onsen', 'claims.json'), onsen, ROAMER ? () => itemPeek!.reset() : Lanes.offerMissed, () => { Lanes.journalMainPeerClaims(); registryStatusChanged?.() },
+    itemClaims = new Claims(join(STATE_DIR, 'onsen', 'claims.json'), onsen, ROAMER ? () => itemPeek!.reset() : Lanes.offerMissed, () => registryStatusChanged?.(),
       takeMode.now, ROAMER ? undefined : Lanes.unboundOutcome, t => roamerItems?.stateOf(t))
+    if (!ROAMER) itemClaims.onPeerClaimsChanged = Lanes.journalMainPeerClaims
     if (ROAMER) itemClaims.upgradeCarrier(machineName() + '/' + ONSEN_AGENT, takeMode.connector)
     if (ROAMER && itemClaims.carriedBy(takeMode.connector)) CONNECTOR = onsen.cfg.record = true
     onsen.watchItemReports(line => itemClaims!.replay(line), (line, ok, row) => {
@@ -2626,6 +2627,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     ...(extra?.turn_id && extra.urgency !== 'silent' ? { turn_id: String(extra.turn_id).slice(0, 120) } : {}) }   // WO-172: the turn it was sent in (Onsen 0.17.1
   // keeps payload.turn_id, a string of 1–120); not in the BTCC row. The main's sends with lanes off carry none: its inbox daemon has no tg daemon to ask
   if (pushUrl) {
+    if (extra?.result && !extra.call && !isMailboxInject(pushUrl)) return `send to ${target} FAILED — 暫時查不到 Call 歸屬，請重送。`
     const ref = extra?.quote ?? replyTo
     if (ref != null && isMailboxInject(pushUrl)) {
       payload.reply_to_id = peerEventRef(ref)

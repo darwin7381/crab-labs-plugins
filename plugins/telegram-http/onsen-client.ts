@@ -25,10 +25,9 @@
 //     /messages/<id>/delivery) go through the same spool, in order; 409 (already delivered) is settled, not rejected.
 // The credential (the agent's mesh credential, read from the agent-inbox daemon's state dir) is never logged, printed or written anywhere.
 
-import { writeJsonAtomic } from './atomic-json.ts'
 import { OnsenSender } from './onsen-inbox.ts'
 import type { CallReply } from './fleet-mail.ts'
-import type { PeerResult, PeerResultHandoff } from './peer-results.ts'
+import { writeResultFile, type PeerResult, type PeerResultHandoff } from './peer-results.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
@@ -550,7 +549,7 @@ export class OnsenClient {
   }
   private saveScheduled(): void {
     mkdirSync(this.cfg.dir, { recursive: true, mode: 0o700 })
-    writeJsonAtomic(join(this.cfg.dir, 'scheduled-results.json'), { ...this.scheduled, ...this.deferredResults() })
+    writeResultFile(join(this.cfg.dir, 'scheduled-results.json'), { ...this.scheduled, ...this.deferredResults() })
   }
   private holdScheduled(claim: string, patch: { receipt?: ResultLine; completion?: ItemReport; noReceipt?: UnreceiptedSchedule }): boolean {
     if (!this.cfg.record) return false
@@ -618,17 +617,18 @@ export class OnsenClient {
     if (!entry.released && !entry.completion && this.cfg.record && receipt && 'claim' in receipt && receipt.claim)
       this.missingResult?.(receipt.claim.item_id, receipt.claim.claim_id)
   }
+  private peerSender?: OnsenSender
   private async syncPeerResult(key: string, peer: PeerResult): Promise<void> {
     if (!this.cfg.peerResults) return
     if (!peer.decision) {
       const reply = this.cfg.peerResults.resolve(peer.to, peer.ref, peer.at)
       peer.decision = { call: reply?.call, reply_to: reply?.reply_to ?? peer.ref, idem: reply?.result?.idem ?? peer.dedupe }
+      try { this.saveScheduled() }
+      catch (e) { delete peer.decision; throw e }
     }
-    // A failed disk write must prevent /send, including on subsequent attempts in this process.
-    this.saveScheduled()
     const { call, reply_to, idem } = peer.decision
     if (call && this.cfg.canSync?.() === false) return
-    const sender = new OnsenSender({ req: (m, p, b, t) => this.request(m, p, b, t), log: this.cfg.log })
+    const sender = this.peerSender ??= new OnsenSender({ req: (m, p, b, t) => this.request(m, p, b, t), log: this.cfg.log })
     const facts = { ...peer.facts, refs: { ...peer.facts.refs, ...(call && { call }) }, no_reply: true }
     const payload = { ...peer.payload, no_reply: true, reply_to_id: reply_to }
     const outcome = await sender.send(peer.to, 'peer_call', payload, idem, facts)
@@ -1201,13 +1201,14 @@ export class OnsenClient {
   }
   /** one sync pass now unless one is running (then another follows it) or a backoff is pending; `force` ignores the backoff (tests) */
   async syncNow(force = false): Promise<void> {
-    const enabled = this.cfg.canSync?.() !== false
+    const enabled = this.cfg.canSync?.() !== false && (this.cfg.record || !this.cfg.peerResults)
+    const admissionFailed = (e: unknown) => this.cfg.log('error', 'onsen: could not admit peer result: ' + errText(e))
     try {
       this.cfg.peerResults?.handoff.import((key, peer) => {
         this.scheduled[key] ??= { peer }
         this.saveScheduled()
-      })
-    } catch (e) { this.cfg.log('error', 'onsen: could not admit peer result: ' + errText(e)) }
+      }, admissionFailed)
+    } catch (e) { admissionFailed(e) }
     if (!enabled && !this.cfg.peerResults) return
     if (enabled && this.deferredLegacy.size) {
       Object.assign(this.scheduled, this.deferredResults())
@@ -1231,7 +1232,7 @@ export class OnsenClient {
         jobs.set(key, flight)
       }
     }
-    const fifo = enabled && (this.cfg.record || !this.cfg.peerResults) ? this.syncFifo(force) : Promise.resolve()
+    const fifo = enabled ? this.syncFifo(force) : Promise.resolve()
     startPending()
     await fifo
     startPending() // The FIFO may have transferred another result while advancing past it.

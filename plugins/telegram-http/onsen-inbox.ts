@@ -447,12 +447,13 @@ export class OnsenSender {
       const r = await this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
         ...(quote || facts.no_reply ? { no_reply: true } : {}) }, 10_000)
       const res = r?.status === 200 && Array.isArray(r.json?.results) ? r.json.results : null
-      if (res?.[0] && typeof res[0] === 'object') {
+      const stored = res?.find((row: { to?: string; seq?: number }) => row?.to === to && Number.isSafeInteger(row.seq) && row.seq! > 0)
+      if (stored) {
         this.stats.sent++
-        const duplicate = res[0]?.duplicate === true, pulling = res[0]?.pulling === true
+        const duplicate = stored.duplicate === true, pulling = stored.pulling === true
         if (duplicate) this.stats.duplicate++
         if (!pulling) this.stats.not_pulling++
-        const rec = res[0]?.recipient ?? r?.json?.recipient
+        const rec = stored.recipient ?? r?.json?.recipient
         return { stored: true, duplicate, pulling, ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
       }
       throw new Error(r ? `HTTP ${r.status}${r.json?.detail ? ` ${String(r.json.detail).slice(0, 120)}` : ''}` : 'no mesh credential')

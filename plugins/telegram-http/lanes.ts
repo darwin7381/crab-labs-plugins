@@ -341,7 +341,7 @@ export function lanesInit(deps: LanesDeps): void {
       if (takingItems() && itemWriter) projectPromises(id, obs, itemWriter, refs, previous)
     })
     journal.observe((_row, line) => {
-      if (line.rec === 'main' && !('peer_claims' in line) || line.rec === 'msg' && line.state === 'bound') journalMainPeerClaims()
+      if ((line.rec === 'main' && !('peer_claims' in line)) || (line.rec === 'msg' && line.state === 'bound')) journalMainPeerClaims()
     })
     main.initMain()
     restoreRejectedReminders()
@@ -5943,23 +5943,31 @@ function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: s
 export function journalMainPeerClaims(): void {
   const g = main?.currentGen()
   if (!g || !journal || !itemReceiver) return
-  const held = (g.state === 'in_turn' ? itemReceiver.claims.callsInTurn('main', g.prompt_id) : [])
-    .filter(c => c.call && !c.scheduled)
-    .map(c => ({ ...c, claim: itemReceiver!.claims.receipt?.(c.item) }))
-  if (JSON.stringify(g.peer_claims ?? []) !== JSON.stringify(held))
+  const calls = (g.state === 'in_turn' ? itemReceiver.claims.callsInTurn('main', g.prompt_id) : []).filter(c => c.call && !c.scheduled)
+  const bindings = calls.length ? mainTurn()?.events ?? [] : []
+  const held = calls.flatMap(c => {
+    const event = bindings.find(e => e.onsen_items?.some((r: ItemRef) => r.kind === 'call' && r.onsen_item_id === c.item))
+    return event ? [{ ...c, claim: itemReceiver!.claims.receipt?.(c.item), event: event.id }] : []
+  })
+  if (JSON.stringify(g.peer_claims ?? []) !== JSON.stringify(held) || (g.state === 'in_turn' && g.peer_claims === undefined))
     journal.write('main', g.id, g.state, { peer_claims: held })
 }
-export function savedMainCall(to: string, ref: string, at: string): CallReply | null {
-  if (!LANES_ON) return null
-  if (!journal || !main || !events) throw new Error('main router is starting')
-  const past = new Journal(journal.path)
+export function savedMainCall(to: string, ref: string, at: string, stateDir: string): CallReply | null {
+  if (LANES_ON && (!journal || !main || !events)) throw new Error('main router is starting')
+  const past = new Journal(journal?.path ?? join(stateDir, 'lanes', 'state.jsonl'))
   past.load(at)
   const g = past.lastMain
-  const held: (HeldCall & { claim?: string })[] = g?.state === 'in_turn' ? g.peer_claims ?? [] : []
-  const bound = past.rows('event', e => e.from?.toLowerCase() === to && held.some(c => e.onsen_items?.some((r: ItemRef) => r.onsen_item_id === c.item)))
+  if (g?.state === 'in_turn' && !g.peer_claims && past.rows('msg', m => m.gen === g.id && m.prompt_id === g.prompt_id &&
+    m.onsen_items?.some((r: ItemRef) => r.kind === 'call')).length)
+    throw new Error('missing peer claim evidence for the submitting turn ' + g.prompt_id)
+  const held: (HeldCall & { claim?: string; event: string })[] = g?.state === 'in_turn' ? g.peer_claims ?? [] : []
+  const bound = held.map(c => past.get('event', c.event)).filter((e): e is Row => !!e)
   const reply = peerReply(to, ref, held, bound, past)
   const match = held.find(c => reply?.call && c.call === reply.call)
-  if (match?.claim && reply) reply.result = { at, idem: peerResultKey(match.item, match.claim) }
+  if (match && reply) {
+    if (!match.claim) throw new Error('missing claim ID for Item ' + match.item)
+    reply.result = { at, idem: peerResultKey(match.item, match.claim) }
+  }
   return reply
 }
 
@@ -5980,6 +5988,7 @@ function mainCallReply(to: string, replyTo: unknown, withKey = false): CallReply
 
 export async function resolveMainCall(to: string, replyTo: unknown, explicitWork = false): Promise<CallReply | null> {
   if (D?.role === 'tg') return mainCallReply(to, replyTo)
+  if (!TG_PORT) return isReplyRef(replyTo) ? { reply_to: String(replyTo).trim() } : null
   const at = new Date().toISOString()
   const r = await peerCall(TG_PORT, '/lanes/call-answered', 'POST', { to, reply_to: replyTo, ...(explicitWork ? { explicit_work: true } : {}) }, true)
   if (r?.error) throw new Error(String(r.error))
@@ -5988,7 +5997,7 @@ export async function resolveMainCall(to: string, replyTo: unknown, explicitWork
   if (r?.call === null || (r?.call === undefined && isReplyRef(r?.reply_to)))
     return isReplyRef(ref) ? { reply_to: ref } : null
   if (isReplyRef(ref)) return { reply_to: ref, result: { at } }
-  if (!explicitWork && TG_PORT) throw new Error('暫時查不到主對話持有的 Call，請重試。')
+  if (!explicitWork) throw new Error('暫時查不到主對話持有的 Call，請重試。')
   return null
 }
 /** The canonical Call for an explicitly quoted delivery. */
@@ -8959,8 +8968,11 @@ async function peerCall(port: number | undefined, path: string, method: 'GET' | 
   try {
     const r = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(port)}` },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15_000) })
-    if (ownership && !r.ok && r.status !== 409) return null
-    return await r.json().catch(() => null)
+    if (!ownership) return await r.json().catch(() => null)
+    if (r.status !== 200 && r.status !== 409) return null
+    const answer = await r.json().catch(() => null) as { error?: string } | null
+    if (r.status === 409) return answer?.error ? { error: answer.error } : null
+    return answer?.error ? null : answer
   } catch (e) { D?.log('warn', `lanes: ${method} :${port}${path} failed: ${e}`); return null }
 }
 const TG_PORT = Number(process.env.LANES_TG_PORT ?? 0) || undefined

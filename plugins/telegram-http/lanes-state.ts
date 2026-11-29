@@ -38,7 +38,7 @@ export class Journal {
     for (const l of readFileSync(this.path, 'utf8').split('\n')) {
       if (!l) continue
       let j: any
-      try { j = JSON.parse(l) } catch { continue }
+      try { j = JSON.parse(l) } catch (error) { if (through) throw error; continue }
       if (through && j?.ts > through) continue
       if (j && typeof j.rec === 'string' && typeof j.id === 'string') { this.apply(j); k++ }
     }

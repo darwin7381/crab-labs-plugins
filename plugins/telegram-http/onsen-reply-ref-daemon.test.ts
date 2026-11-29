@@ -6,7 +6,7 @@
 //   the main's send_to_agent asks the router for the explicit reference or the call bound to this turn and sends it as refs.call
 //   an Onsen that does not take refs.call yet: the send goes once more without it (stored, not failed), counted, said once in the log
 import { test, expect, afterAll, beforeAll } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -15,6 +15,8 @@ import { until, freePort } from './test-fixtures/tg-daemon.ts'
 
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
 let oldOnsen = false, takeReady = true
+let ownershipResponse: (() => Response) | undefined
+const mailbox: any[] = []
 const sends: any[] = [], asked: any[] = [], callLookups: string[] = []
 let seq = 0
 const callOf: Record<string, string> = { 'item-known-v1': '9', '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
@@ -38,6 +40,10 @@ beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'onsen-reply-ref-'))
   onsen = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname.replace(/^\/api\/onsen/, '')
+    if (path === '/api/mesh/mailbox/post/inject') {
+      mailbox.push(await req.json())
+      return Response.json({ injected: true })
+    }
     if (req.headers.get('authorization') !== 'Bearer test-member') return Response.json({ detail: 'auth' }, { status: 401 })
     if (path === '/v1/calls') {
       const query = new URL(req.url).searchParams
@@ -60,6 +66,7 @@ beforeAll(async () => {
     if (path === '/healthz') return Response.json({ agent: 'adam', connector: { take_selected: true, take_ready: takeReady } })
     if (path === '/lanes/call-answered') {
       asked.push(b)
+      if (ownershipResponse) return ownershipResponse()
       if (b.to === 'eve' && b.reply_to != null) return Response.json({ reply_to: String(b.reply_to) })
       if (b.to === 'chiron' && b.reply_to == null && !b.explicit_work) return Response.json({ reply_to: 'item-122-v1', call: '9' })
       return Response.json({ call: b.to === 'chiron' ? callOf[String(b.reply_to)] ?? null : null })
@@ -67,7 +74,7 @@ beforeAll(async () => {
     return Response.json({})
   } })
   for (const dir of ['home', 'ws', 'tok']) mkdirSync(join(root, dir), { recursive: true })
-  writeFileSync(join(root, 'registry.json'), JSON.stringify({ chiron: { url: 'http://127.0.0.1:9/inject' }, eve: { url: 'http://127.0.0.1:9/inject' }, adam: { url: 'http://127.0.0.1:9/inject' } }))
+  writeFileSync(join(root, 'registry.json'), JSON.stringify({ post: { url: `http://127.0.0.1:${onsen.port}/api/mesh/mailbox/post/inject` }, chiron: { url: 'http://127.0.0.1:9/inject' }, eve: { url: 'http://127.0.0.1:9/inject' }, adam: { url: 'http://127.0.0.1:9/inject' } }))
   port = await freePort()
   proc = spawnInbox(port, true)
   if (!await until(async () => (await health())?.ok === true, 20000)) throw new Error('the agent-inbox daemon did not start')
@@ -185,4 +192,50 @@ test('the paired sender can send new messages while a Call result waits for take
   expect((await laneSend(reply)).delivered).toBe(true)
   expect(sends).toHaveLength(before + 2)
   expect(lastSend().refs.call).toBe('424')
+})
+
+
+test('the paired main consults TG with inbox lanes off; an unavailable lookup succeeds only after a durable handoff', async () => {
+  const p = await freePort(), inbox = spawnInbox(p, false)
+  const sdk = new Client({ name: 'mixed-main', version: '1' }, { capabilities: {} })
+  const send = () => sdk.callTool({ name: 'send_to_agent', arguments: { line: 'call', to: 'chiron', reply_to: '12601', text: 'main result' } })
+  const dir = join(root, 'onsen-peer-results', 'adam')
+  try {
+    expect(await until(() => fetch(`http://127.0.0.1:${p}/healthz`).then(r => r.ok).catch(() => false), 20000)).toBe(true)
+    await sdk.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${p}/mcp`), { requestInit: { headers: { Authorization: 'Bearer test-loopback' } } }))
+    expect((await send()).isError).not.toBe(true)
+    expect(lastSend().refs.call).toBe('424')
+    const before = sends.length
+    for (const failed of [() => Response.json({ call: null }, { status: 503 }), () => Response.json({}), () => new Response('truncated')]) {
+      ownershipResponse = failed
+      const r = await send()
+      expect(r.isError).not.toBe(true)
+      expect((r.content as any[])[0].text).toContain('已落盤')
+    }
+    const pending = readdirSync(dir).map(f => JSON.parse(readFileSync(join(dir, f), 'utf8')))
+    expect(pending).toHaveLength(3)
+    for (const record of pending) expect(record).toMatchObject({ ref: '12601', to: 'chiron', payload: { text: 'main result' } })
+    renameSync(dir, dir + '-saved')
+    writeFileSync(dir, 'unwritable queue directory')
+    const r = await send()
+    expect(r.isError).toBe(true)
+    expect((r.content as any[])[0].text).toContain('請重送')
+    expect(sends).toHaveLength(before)
+  } finally {
+    ownershipResponse = undefined
+    await sdk.close(); inbox.kill(); await inbox.exited
+  }
+}, 30000)
+
+test('mailbox delivery retains item and numeric references during take preflight', async () => {
+  takeReady = false
+  const before = sends.length
+  try {
+    for (const ref of ['item-243-v2', '713']) {
+      expect((await laneSend({ to: 'post', text: 'mailbox reply', no_reply: true, reply_to: ref })).delivered).toBe(true)
+    }
+    expect(mailbox.map(m => m.reply_to_id)).toEqual(['item-243-v2', 'mesh-713'])
+    expect(mailbox.every(m => m.no_reply)).toBe(true)
+    expect(sends).toHaveLength(before)
+  } finally { takeReady = true }
 })

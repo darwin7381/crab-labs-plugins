@@ -164,6 +164,8 @@ export class Claims implements ClaimStore {
     return true
   }
 
+  // The TG journal retains ownership as it was when a disconnected peer submitted a reply.
+  onPeerClaimsChanged?: () => void
   private save(connector = this.connector, pollOffset = this.pollOffset): void {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
     const tmp = this.file + '.' + process.pid + '.tmp'
@@ -171,6 +173,7 @@ export class Claims implements ClaimStore {
     writeFileSync(tmp, JSON.stringify({ claims: this.rows, done: this.done, connector, pollOffset: pollOffset ?? undefined, waits: [...this.waits],
       selections: this.selections.length ? this.selections : undefined, receivers: this.receivers.size ? [...this.receivers] : undefined }), { mode: 0o600 })
     renameSync(tmp, this.file)
+    this.onPeerClaimsChanged?.()
   }
   waitingSessions() { return this.waits.keys() }
   recordSelection(target: ReceivingTarget | null, at: number): void {
