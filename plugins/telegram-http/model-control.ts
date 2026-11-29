@@ -1,12 +1,18 @@
 import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
-import { MainModelTranscript, matchesModel, selection, validModel } from './model-transcript.ts'
+import { MainModelTranscript, matchesModel, selection, validModel, type ModelChange } from './model-transcript.ts'
 
 type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; target?: string; options?: MenuOption[]; choice?: number }
 type Pane = Screen & { id: string }
 const noPane = '找不到唯一的主對話 tmux pane'
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
+
+export function withModelRetry(message: string, value: string): string {
+  const argument = validModel(value) ? value : '<value>'
+  const command = value ? '/model ' + argument : '/model'
+  return message + '\n請再送一次 `' + command + '`'
+}
 
 export function modelScreen(snap: Snap, busy = false): Screen {
   if (snap.synchronized) return { kind: 'synchronized', description: SYNC_INPUT }
@@ -151,17 +157,18 @@ export class MainModelControl {
   async announcement(value: string): Promise<{ text: string; proceed: boolean }> {
     const main = this.io.main()
     const pane = main && await this.pane(main)
-    if (pane?.kind === 'synchronized') return { text: SYNC_INPUT, proceed: false }
+    if (pane?.kind === 'synchronized') return { text: withModelRetry(SYNC_INPUT, value), proceed: false }
     return { text: '正在換成 ' + value + (pane?.kind === 'busy' ? '，正在等這個回合結束' : ''), proceed: true }
   }
 
   async request(value: string): Promise<string> {
     let restore: (() => string) | undefined
     const result = await this.run(value, () => { restore = this.io.scope?.(value) })
-    return result + (restore?.() ?? '')
+    const note = restore?.() ?? ''
+    return typeof result === 'string' ? withModelRetry(result + note, value) : '✅ 主對話已切換為 ' + result.id + note
   }
 
-  private async run(value: string, beforeType: () => void): Promise<string> {
+  private async run(value: string, beforeType: () => void): Promise<ModelChange | string> {
     if (!validModel(value)) return '沒送：模型代號無效'
     const main = this.io.main()
     if (!main) return '沒送：' + noPane
@@ -222,7 +229,7 @@ export class MainModelControl {
         if (typeof bound === 'string') return '沒換成：' + bound
         const live = bound.pane, seen = this.transcript.read(bound.main.transcript)
         const hit = seen && seen.at > sentAt && seen.at <= deadline ? seen : null
-        if (hit && matchesModel(value, hit)) return '✅ 主對話已切換為 ' + hit.id
+        if (hit && matchesModel(value, hit)) return hit
         if (live.kind === 'synchronized') return SYNC_INPUT
         description = live.description
         if (Date.now() >= deadline || (live.kind === 'confirm' && !correct(live))) {
