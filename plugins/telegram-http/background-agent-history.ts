@@ -3,9 +3,9 @@
 export type Dispatch = { tool: string; description: string; name: string; id: string | null }
 export type AgentMeta = { toolUseId?: string; description?: string }
 type Event =
-  | { kind: 'launch'; tool: string; description: string; name: string }
+  | { kind: 'launch'; tool: string; description: string; name: string; background: boolean }
   | { kind: 'send'; tool: string; to: string }
-  | { kind: 'result'; tool: string; failed: boolean; synchronous: boolean; id: string | null; description: string; sent: boolean }
+  | { kind: 'result'; tool: string; failed: boolean; asyncLaunch: boolean; synchronous: boolean; id: string | null; description: string; sent: boolean }
   | { kind: 'returned'; ids: string[]; tool?: string; run?: string }
 type History = { parent: History | null; events: Event[] }
 
@@ -42,8 +42,9 @@ function* eventsOf(row: any): Generator<Event> {
   if (row.type === 'assistant' && Array.isArray(content)) {
     for (const b of content) {
       if (b?.type !== 'tool_use' || typeof b.id !== 'string') continue
-      if ((b.name === 'Agent' || b.name === 'Task') && b.input?.run_in_background === true) {
-        yield { kind: 'launch', tool: b.id, description: descriptionOf(b.input.description), name: descriptionOf(b.input.name) }
+      if (b.name === 'Agent' || b.name === 'Task') {
+        yield { kind: 'launch', tool: b.id, description: descriptionOf(b.input?.description), name: descriptionOf(b.input?.name),
+          background: b.input?.run_in_background === true }
       } else if (b.name === 'SendMessage') {
         const to = b.input?.to ?? b.input?.recipient
         if (typeof to === 'string') yield { kind: 'send', tool: b.id, to }
@@ -58,7 +59,8 @@ function* eventsOf(row: any): Generator<Event> {
       const text = textOf(b.content)
       const id = r?.revivedAgentId ?? r?.resumedAgentId ?? r?.agentId ?? /\bagentId:\s*([\w-]+)/.exec(text)?.[1]
       yield { kind: 'result', tool: b.tool_use_id, id: fileId(id) ? id : null, description: descriptionOf(r?.description),
-        failed: !!b.is_error || r?.success === false, synchronous: r?.status === 'completed' && r?.isAsync !== true,
+        failed: !!b.is_error || r?.success === false, asyncLaunch: r?.status === 'async_launched',
+        synchronous: r?.status === 'completed' && r?.isAsync !== true,
         sent: !r?.inlineHandback && (r?.success === true || !!r?.revivedAgentId || !!r?.resumedAgentId || (!r && !b.is_error)) }
     }
   }
@@ -75,6 +77,8 @@ function* eventsOf(row: any): Generator<Event> {
 
 export class BackgroundAgentHistory {
   readonly pending = new Map<string, Dispatch>()
+  // Claude Code can launch in the background without an input flag. Wait for that call's own receipt.
+  private awaitingReceipt = new Map<string, Dispatch>()
   private launches = new Map<string, Dispatch>()
   private byId = new Map<string, Dispatch>()
   private unbound = new Set<Dispatch>()
@@ -133,18 +137,28 @@ export class BackgroundAgentHistory {
     return found
   }
 
+  private start(task: Dispatch): void {
+    this.unbound.add(task)
+    this.launches.set(task.tool, task)
+    this.pending.set(task.tool, task)
+  }
+
   private apply(e: Event): boolean {
     if (e.kind === 'launch') {
-      if (this.launches.has(e.tool) || this.results.has(e.tool)) return false
+      if (this.launches.has(e.tool) || this.awaitingReceipt.has(e.tool) || this.results.has(e.tool)) return false
       const task = { tool: e.tool, description: e.description, name: e.name, id: null }
-      this.unbound.add(task)
-      this.launches.set(e.tool, task)
-      this.pending.set(e.tool, task)
+      if (e.background) this.start(task)
+      else this.awaitingReceipt.set(e.tool, task)
     } else if (e.kind === 'send') {
       if (this.sends.has(e.tool) || this.results.has(e.tool)) return false
       this.sends.set(e.tool, e.to)
     } else if (e.kind === 'result') {
       if (this.results.has(e.tool)) return false
+      const awaiting = this.awaitingReceipt.get(e.tool)
+      if (awaiting) {
+        this.awaitingReceipt.delete(e.tool)
+        if (e.asyncLaunch && !e.failed) this.start(awaiting)
+      }
       const launch = this.launches.get(e.tool)
       if (launch) {
         if (e.failed || e.synchronous) {
@@ -163,10 +177,10 @@ export class BackgroundAgentHistory {
           const target = e.id ? this.task(e.id) : to && this.recipient(to)
           if (target) this.pending.set(target.tool, target)
         }
-      } else return false
+      } else if (!awaiting) return false
       this.results.add(e.tool)
     } else {
-      if (!this.pending.size) return false
+      if (!this.pending.size && !this.awaitingReceipt.size) return false
       for (const id of e.ids) {
         if (e.run) {
           const key = JSON.stringify([id, e.run])
@@ -180,7 +194,7 @@ export class BackgroundAgentHistory {
           if (launch && !launch.id) { this.bind(launch, id); task = launch }
         }
         if (task) this.pending.delete(task.tool)
-        else if (this.unbound.size) this.unboundReturns.add(id)
+        else if (this.unbound.size || this.awaitingReceipt.size) this.unboundReturns.add(id)
       }
     }
     return true
@@ -189,6 +203,7 @@ export class BackgroundAgentHistory {
   private restore(parent: History | null): void {
     if (parent === this.tip) return
     this.pending.clear()
+    this.awaitingReceipt.clear()
     this.launches.clear()
     this.byId.clear()
     this.unbound.clear()
