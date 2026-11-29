@@ -122,10 +122,28 @@ bun codex-runner.ts --profile       # once: display name Codex, role 外部模�
 | `CODEX_RUNNER_CODEX_HOME` | `<root>/.codex-home` | Codex's own home (`CODEX_HOME` for the child); `inherit`: the inherited one |
 | `CODEX_RUNNER_CHILD_HOME` | `<codex home>/home` | the child's `HOME` |
 | `CODEX_RUNNER_AUTH_FROM` | `~/.codex` | `--setup`: the personal home whose `auth.json` is linked and whose sessions are carried over |
+| `CODEX_RUNNER_TMUX` | the first of `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux`, `/usr/bin/tmux` | the real tmux behind the per-job shim (below); none found: no shim |
+| `CODEX_RUNNER_TMUX_ROOT` | `/tmp` | each job's own `TMUX_TMPDIR` is `<root>/cx-<agent>-<job>` |
+
+## Every job's own tmux (Chiron mesh 14825)
+
+On 11-29 a `#dev` item's test ran `tmux kill-server` with no `-S`. Its tmux wrapper had moved a too-long `TMUX_TMPDIR` to a path tmux 3.6a refuses, so tmux fell back to `/private/tmp/tmux-501/default`, the server every Mac mini agent runs in. That happened a dozen times (Hephaestus 14820). Now each job runs with:
+
+- `TMUX_TMPDIR=/tmp/cx-<agent>-<job>`, and `TMPDIR` inside it, so the temp paths a test makes stay short too;
+- `TMUX` and `TMUX_PANE` unset;
+- `<state dir>/bin/tmux` first on `PATH`: a call with no `-S` / `-L` among tmux's own options gets `-L cx-<agent>-<job>`. With no label in the env it uses `cx-unlabelled`, never the default socket.
+
+When the job ends (after its one `#dev` continuation), every socket under its folder, and `/tmp/tmux-<uid>/cx-<agent>-<job>` (where tmux falls back to), gets `kill-server` by that absolute path, and the folder is removed.
+
+Ordinary items on Linux cannot connect to any unix socket (Codex's sandbox: `Operation not permitted`). `#dev` items open the sandbox's network, and they are the ones this guards.
+
+What it cannot stop: a test that runs the real tmux by its absolute path, with a `TMUX_TMPDIR` tmux refuses and no `-L`.
+
+Verified 11-29 03:0xZ with real `#dev` items on both machines (j194 Mac mini, j32 txmonster): `tmux ls` in the job showed only its own probe, `kill-server` in the job ended only that, and the fleet server's pid and session count were unchanged.
 
 ## Tests
 
-`bun test codex-runner/codex-runner.test.ts` from `plugins/telegram-http`. The tests use a fake Onsen (`Bun.serve`) and a fake codex (`fake-codex.ts`), and nothing reaches Onsen or OpenAI. No tmux is involved.
+`bun test codex-runner/codex-runner.test.ts` from `plugins/telegram-http`. The tests use a fake Onsen (`Bun.serve`) and a fake codex (`fake-codex.ts`), and nothing reaches Onsen or OpenAI. The real tmux is never run: the per-job tmux tests use a stand-in that logs its arguments.
 
 ## Development items (`#dev`, Chiron mesh 13257)
 
