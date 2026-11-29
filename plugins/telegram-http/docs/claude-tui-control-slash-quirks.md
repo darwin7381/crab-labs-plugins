@@ -114,3 +114,19 @@ the model changes. Since 1.27.8 the plugin puts the effort fields back after the
 The settings file therefore no longer says what a session runs. The effort a session actually
 sent is the `effort` field on its assistant records in the transcript. `/effort auto` answers
 `Effort level set to auto`, not a `Set …` line.
+
+## 10. Claude Code 2.1.332 的「⚡ 立即執行」
+
+2026-11-29 在拋棄式 tmux 執行 Claude Code 2.1.332。連接器透過 MCP 辨識主對話，每次 tmux 操作都指定該次測試的 `-S` socket。模型 API、Onsen 和 Telegram Bot API 由 127.0.0.1 上的測試程式回應。Claude Code 自己執行 Bash，在 45 秒的 sleep 前後各寫一個記號，並寫出主對話的 JSONL。
+
+| 操作 | 主 pane 實際收到的鍵 | 原生行為與連接器回覆 |
+| --- | --- | --- |
+| Bash 執行中送 `/clear` | `/clear`、`Enter`。按鈕後一次送 `C-x C-s` | Claude 顯示 `⎿  Queued · ctrl+x ctrl+s to send now`。連接器送「/clear 已排隊，正在等這個回合結束」和按鈕。按下後 1.05 秒收到「✅ 主對話已清除。它還查得到之前的對話。」 |
+| Bash 執行中選 Fable 5.2，再按立即執行 | `/model claude-fable-5-2`、`Enter`。有 `Switch model?` 確認框時，在核對 `Yes, switch to Fable 5.2` 後再送一次 `Enter` | 等待訊息是「正在換成 claude-fable-5-2，正在等這個回合結束」。Claude 直接顯示 `Set model to Fable 5.2 and saved as your default for new sessions`。Bash 做完 45 秒，前後記號都在。45 秒驗證窗結束後回「沒換成，畫面上是空白輸入框，剛才顯示「Set model to Fable 5.2 and saved as your default for new sessions」」。 |
+| 同樣在 Bash 執行中選 Fable 5.2，讓回合自然結束 | 回合結束後才送 `/model claude-fable-5-2`、`Enter`。確認框照目標處理 | 主對話寫出 `<command-name>/model</command-name>` 和 `<local-command-stdout>Set model to …</local-command-stdout>`，回「✅ 主對話已切換為 claude-fable-5-2」。此時再按舊按鈕回「已經處理」。 |
+
+`/clear` 的舊 transcript 依次記下 `enqueue`、`dequeue`、Bash 的錯誤結果及 `[Request interrupted by user for tool use]`。Bash 只有開始記號。同一個 PID、同一格 pane 的新 session 寫出 `<command-name>/clear</command-name>`，以及用 `parentUuid` 連回該命令的 `system/local_command` 空 stdout。這次原生快捷鍵中斷了執行中的前景工具，連接器送出的按鍵中沒有 Esc。
+
+回合中直接切模型時，後續主對話的 assistant 記錄確實使用了 `claude-fable-5-2`。這次操作在 JSONL 中沒有 `/model` 入列或命令成功紀錄，連接器也沒有送 `C-x C-s`。畫面文字只用來說明當時為何無法回 ✅。切模型仍以主對話的原生命令成功紀錄更新 `model_override`。
+
+兩個測試帳號都已配對，送件人也與該連接器的 owner 不同。另一人按兩種等待按鈕都收到「只有送這條指令的人可以按」。送件人第一次收到「已送出：⚡ 立即執行」，第二次收到「已經處理」。
