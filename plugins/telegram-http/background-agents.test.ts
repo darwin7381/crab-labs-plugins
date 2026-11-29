@@ -92,3 +92,137 @@ test('replays a transcript rewritten to a larger size between reads, including a
   appendFileSync(file, '\n' + lines(delivered(notice('child', 'b'))))
   expect(read()?.agents).toBe(0)
 })
+
+function session(...rows: any[]) {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-history-')), file = join(dir, 'main.jsonl'), reader = new BackgroundAgents()
+  writeFileSync(file, lines(...rows))
+  return { dir, file, read: () => reader.read(dir, 'main'), add: (...rows: any[]) => appendFileSync(file, lines(...rows)) }
+}
+const running = (id: string) => [dispatch('tool-' + id, id), launch('tool-' + id, id)]
+const preamble = '[SYSTEM NOTIFICATION - NOT USER INPUT]\n'
+
+test('terminal notifications with a preamble, joined notices, multiple IDs and old spellings', () => {
+  for (const status of ['completed', 'finished', 'failed', 'killed', 'stopped', 'cancelled', 'canceled']) {
+    const s = session(...running('a'))
+    s.add(delivered(notice('a', undefined, status)))
+    expect(s.read()?.agents).toBe(0)
+  }
+  for (const msg of [notice('a') + '\n\n' + notice('b'), preamble + notice('a') + '\n\n' + preamble + notice('b')]) {
+    const s = session(...running('a'), ...running('b'))
+    expect(s.read()?.agents).toBe(2)
+    s.add({ ...delivered(msg), joinedNoticeLengths: [notice('a').length, notice('b').length] })
+    expect(s.read()).toEqual({ agents: 0, agent_details: [] })
+  }
+  const s = session(...running('a'), ...running('b'), ...running('c'))
+  s.add(delivered(preamble + notice('a', undefined, 'stopped').replace('</task-id>', '</task-id>\n<task-id>b</task-id>\n<task-id>c</task-id>')))
+  expect(s.read()?.agents).toBe(0)
+  const old = session(...running('a'), ...running('b'))
+  old.add(delivered(notice('a').replace('<status>completed</status>', '')),
+    delivered(notice('b').replace('<summary>finished', '<summary>completed; waiting for its children')))
+  expect(old.read()?.agents).toBe(0)
+})
+
+test('handback needs system delivery, ignores quoted child output and matches IDs over conflicting tool IDs', () => {
+  const s = session(...running('a'), ...running('b'))
+  const xml = notice('a')
+  s.add({ type: 'user', message: { content: xml } }, { ...delivered(xml), turnOrigin: 'human' },
+    { ...delivered(xml), isVisibleInTranscriptOnly: true }, { ...delivered(xml), origin: { kind: 'user' } },
+    { type: 'queue-operation', operation: 'enqueue', content: xml },
+    { type: 'attachment', isVisibleInTranscriptOnly: true, attachment: { type: 'queued_command', prompt: xml } },
+    delivered(notice('a', undefined, 'running')), delivered(notice('unknown', 'tool-a')))
+  expect(s.read()?.agents).toBe(2)
+  s.add(delivered(notice('a', 'tool-b').replace('</task-notification>', '<result>' + notice('b') + '</result></task-notification>')))
+  expect(s.read()?.agent_details.map(d => d.description)).toEqual(['b'])
+  s.add({ type: 'attachment', attachment: { type: 'queued_command', origin: { kind: 'task-notification' }, prompt: [{ type: 'text', text: preamble + notice('b') }] } })
+  expect(s.read()?.agents).toBe(0)
+})
+
+const use = (name: string, id: string, input: object) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', name, id, input }] } })
+const result = (id: string, toolUseResult: object, error = false) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: error }] }, toolUseResult })
+
+test('stop waits for delivery; a successful SendMessage wakes only a previously dispatched child', () => {
+  const s = session(...running('a'))
+  s.add(use('TaskStop', 's1', { task_id: 'a' }), result('s1', { success: false }, true),
+    use('TaskStop', 's2', { task_id: 'a' }), result('s2', { task_id: 'a', task_type: 'local_agent', success: true }))
+  expect(s.read()?.agents).toBe(1)
+  s.add(delivered(notice('a', 'tool-a', 'killed')))
+  expect(s.read()?.agents).toBe(0)
+  s.add(use('SendMessage', 'm1', { to: 'a' }), result('m1', { success: false }, true),
+    use('SendMessage', 'm2', { to: 'unknown' }), result('m2', { success: true, revivedAgentId: 'unknown' }))
+  expect(s.read()?.agents).toBe(0)
+  s.add(use('SendMessage', 'm3', { to: 'a' }), result('m3', { success: true, revivedAgentId: 'a' }),
+    use('SendMessage', 'm4', { to: 'a' }), result('m4', { success: true }))
+  expect(s.read()?.agent_details.map(d => d.description)).toEqual(['a'])
+  s.add(delivered(notice('a', 'm3', 'failed')), result('m3', { success: true, revivedAgentId: 'a' }))
+  expect(s.read()?.agents).toBe(0)
+  expect(new BackgroundAgents().read(s.dir, 'main')).toEqual(s.read())
+})
+
+test('synchronous/failed launches, replay and a handback received before the launch ID is available', () => {
+  const s = session(dispatch('x', 'sync'), result('x', { status: 'completed' }), dispatch('x', 'replayed'),
+    dispatch('y', 'failed'), result('y', {}, true), dispatch('y', 'replayed'),
+    dispatch('z', 'late'), delivered(notice('child')), launch('z', 'child'))
+  expect(s.read()?.agents).toBe(0)
+})
+
+test('new SID, compaction, abandoned branches and replay select the active transcript history', () => {
+  const node = (row: any, uuid: string, parentUuid: string | null) => ({ ...row, uuid, parentUuid, sessionId: 'main' })
+  const root = node({ type: 'user', message: { content: 'start' } }, 'root', null)
+  const s = session(root, node(dispatch('t', 'A'), 'A', 'root'), node(launch('t', 'a'), 'launch', 'A'))
+  expect(s.read()?.agents).toBe(1)
+  s.add(node(delivered(notice('a')), 'returned', 'launch'))
+  expect(s.read()?.agents).toBe(0)
+  s.add(node(dispatch('b', 'B'), 'B', 'launch'))
+  expect(s.read()?.agent_details.map(d => d.description)).toEqual(['A', 'B'])
+  s.add(node({ type: 'system', subtype: 'compact_boundary', logicalParentUuid: 'B' }, 'cut', null),
+    node({ type: 'user', isCompactSummary: true, message: { content: 'summary' } }, 'sum', 'cut'),
+    node({ type: 'assistant', message: { content: [] } }, 'after', 'sum'))
+  expect(s.read()?.agents).toBe(2)
+  s.add(node({ type: 'assistant', message: { content: [] } }, 'other', 'returned'),
+    node(dispatch('t', 'duplicate'), 'A', 'root'), { ...dispatch('old', 'wrong SID'), sessionId: 'old' })
+  expect(s.read()?.agents).toBe(0)
+  const reader = new BackgroundAgents(), fresh = join(s.dir, 'new.jsonl')
+  writeFileSync(fresh, '')
+  expect(reader.read(s.dir, 'new')?.agents).toBe(0)
+  writeFileSync(fresh, lines({ ...dispatch('old', 'old'), sessionId: 'main' }, { type: 'user', isCompactSummary: true }))
+  expect(reader.read(s.dir, 'new')?.agents).toBe(0)
+  writeFileSync(fresh, '{"type"')
+  expect(reader.read(s.dir, 'new')).toBeNull()
+})
+
+test('a separately appended newline does not hide an in-place rewrite; appending to a bad row permits a later repair', () => {
+  const s = session(), old = JSON.stringify(dispatch('old', 'old'))
+  writeFileSync(s.file, old)
+  expect(s.read()?.agents).toBe(1)
+  appendFileSync(s.file, '\n')
+  expect(s.read()?.agents).toBe(1)
+  const dummy = JSON.stringify({ type: 'user' }).padEnd(Buffer.byteLength(old)) + '\n'
+  writeFileSync(s.file, dummy + lines({ type: 'user' }))
+  expect(s.read()).toEqual({ agents: 0, agent_details: [] })
+  appendFileSync(s.file, 'oops\n')
+  expect(s.read()).toBeNull()
+  s.add(dispatch('a', 'A'))
+  expect(s.read()).toBeNull()
+  writeFileSync(s.file, dummy + lines({ type: 'user' }) + 'null\n' + lines(dispatch('a', 'A'), dispatch('b', 'B')))
+  expect(s.read()?.agents).toBe(2)
+})
+
+test('a late or initially incomplete sidecar can supply an identity without recounting old unrelated children', () => {
+  const s = session(dispatch('a', '')), sub = join(s.dir, 'main', 'subagents'), side = join(sub, 'agent-child.meta.json')
+  mkdirSync(sub, { recursive: true })
+  writeFileSync(side, '{')
+  expect(s.read()?.agent_details[0]?.description).toBe('')
+  writeFileSync(side, JSON.stringify({ toolUseId: 'a', description: 'late' }))
+  expect(s.read()?.agent_details[0]?.description).toBe('late')
+  s.add(delivered(notice('child')))
+  expect(s.read()?.agents).toBe(0)
+})
+
+test('a delayed sidecar for a returned child outside the first two rows updates the total', () => {
+  const s = session(...running('a'), ...running('b'), dispatch('t-c', 'C'), delivered(notice('c')))
+  expect(s.read()?.agents).toBe(3)
+  const sub = join(s.dir, 'main', 'subagents')
+  mkdirSync(sub, { recursive: true })
+  writeFileSync(join(sub, 'agent-c.meta.json'), JSON.stringify({ toolUseId: 't-c' }))
+  expect(s.read()?.agents).toBe(2)
+})
