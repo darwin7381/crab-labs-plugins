@@ -12,6 +12,7 @@ const intermediate = new Set<Outcome>(['in_session', 'owed', 'background', 'stuc
 const week = 7 * 86400_000
 type Claim = {
   claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
+  mail_id?: string; mailText?: string
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
   peerResultKeyFree?: true
   pendingSwitch?: 'control' | 'command'; scheduled?: boolean; run_id?: string; call_id?: string; handback?: true; forMain?: true; intakeAt?: string; target?: ReceivingTarget
@@ -245,6 +246,7 @@ export class Claims implements ClaimStore {
     // A reply's call_id belongs to its addressee as caller. Its own Item still needs delivery.
     const call = row.call_id && !row.refs.some(ref => ref.kind === 'call' && ref.value === row.call_id) ? row.call_id : null
     this.rows[row.id] = { ...(row.kind === 'call' && call && { peerResultKeyFree: true }), ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), ...(forMain ? { forMain: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+      ...(row.kind === 'mail' && row.mail_id && row.payload.ring !== true && row.payload.wake !== 'mail' && { mail_id: row.mail_id }),
       ...(message != null ? { message_id: String(message) } : {}) }
     this.save(); this.clock(row.id); this.changed()
   }
@@ -280,9 +282,15 @@ export class Claims implements ClaimStore {
       }
     }
   }
-  bind(id: string, session: string, turn: string, registrySession?: string): void {
+  /** The roamer learns which text was offered before its transcript confirms the receipt. */
+  offeredMail(id: string, text: string): void {
+    const row = this.rows[id]
+    if (row?.mail_id && this.owns(id)) { row.mailText = text; this.save() }
+  }
+  bind(id: string, session: string, turn: string, registrySession?: string, text?: string): void {
     if (!this.owns(id)) return
     const row = this.rows[id]!
+    if (row.mail_id && text !== undefined) row.mailText = text
     Object.assign(row, { session_id: session, registry_session: registrySession, turn })
     if (!row.in_session_at) this.report(id, 'in_session')
   }
@@ -349,6 +357,9 @@ export class Claims implements ClaimStore {
       ...(row.session_id ? { session_id: row.session_id } : {}),
       ...(outcome === 'completed' && (row.replies || row.registry_session) ? { response_message_ids: row.replies ?? [] } : {}), ...fields }
     const line: ItemReport = { item_id: id, body }
+    if (outcome === 'completed' && row.in_session_at && row.mail_id && row.mailText && row.session_id) {
+      line.mail = { id: row.mail_id, text: row.mailText, ...(row.session_id !== 'main' && !row.target && { lane: row.session_id }) }
+    }
     if (outcome === 'completed' && (row.call_id || row.run_id)) line.resultFor = { call_id: row.call_id, run_id: row.run_id }
     if (outcome === 'in_session' && row.turn) line.binding = { turn: row.turn, registry_session: row.registry_session }
     const schedule = outcome === 'completed' && expectReceipt && row.in_session_at && row.scheduled

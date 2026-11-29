@@ -389,8 +389,8 @@ function credentialFor(url: string | null, fallback = readMeshCredential): strin
   return fallback()
 }
 
-function meshAuth(url: string | null = null): Record<string, string> {
-  const value = credentialFor(url)
+function meshAuth(url: string | null = null, fallback = readMeshCredential): Record<string, string> {
+  const value = credentialFor(url, fallback)
   return value ? { Authorization: `Bearer ${value}` } : {}
 }
 
@@ -406,6 +406,7 @@ const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClien
   ...(!ROAMER && Number(process.env.LANES_INBOX_PORT) > 0 && {
     peerResults: { handoff: peerHandoff(ONSEN_AGENT), resolve: (to, ref, at) => Lanes.savedMainCall(to, ref, at, STATE_DIR) },
   }),
+  mailbox: (method, path) => btccMail(method, path, undefined, () => readCredentialFile(telegramMeshFile)),
   canSync: ONSEN_TAKE_ON ? () => takeMode?.canReceive === true : undefined, takingItems: () => ONSEN_TAKE_ON, record: Onsen.recordFor(process.env, ONSEN_AGENT),
   credential: () => credentialFor(ONSEN_BASE, () => readCredentialFile(telegramMeshFile)), credentialWhere: ONSEN_CRED_FILE || telegramMeshFile, log,
   joeyChat: () => { try { return String(loadAccess().allowFrom[0] ?? '') } catch { return '' } },
@@ -2329,12 +2330,12 @@ function mailUrl(path: string): string | null {
   return BTCC_API_BASE ? `${BTCC_API_BASE}${path}` : null
 }
 log('info', `mail: ${MAIL_ONSEN ? 'Onsen (/api/onsen/mail, MAIL_ONSEN=1)' : 'BTCC (/api/mesh/mail)'}`)
-async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; json: any }> {
+async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, fallback = readMeshCredential): Promise<{ status: number; json: any }> {
   const url = mailUrl(path)
   if (!url) return { status: 503, json: { detail: 'BTCC_API_BASE is not configured on this machine' } }
   const r = await fetch(url, {
     method,
-    headers: { 'Content-Type': 'application/json', 'User-Agent': `agent-inbox/${INBOX_SELF}`, ...meshAuth(url) },
+    headers: { 'Content-Type': 'application/json', 'User-Agent': `agent-inbox/${INBOX_SELF}`, ...meshAuth(url, fallback) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(10000),
   })

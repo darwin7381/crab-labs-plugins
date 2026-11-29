@@ -8,7 +8,7 @@ export type Outcome = 'in_session' | 'not_taken' | 'completed' | 'owed' | 'backg
   | 'usage_limit' | 'usage_limit_probe' | 'error' | 'cut' | 'cut_person' | 'stopped' | 'stuck' | 'reassigned' | 'superseded'
 export type ReportFields = { response_message_ids?: string[]; retry_after?: string | null
   half_done?: boolean; command_message_id?: string; note?: string }
-export type ItemReport = { item_id: string; waitForResult?: true; resultFor?: { call_id?: string; run_id?: string }; binding?: { turn: string; registry_session?: string }
+export type ItemReport = { item_id: string; mail?: { id: string; text: string; lane?: string }; waitForResult?: true; resultFor?: { call_id?: string; run_id?: string }; binding?: { turn: string; registry_session?: string }
   body: { claim_id: string; at: string; outcome: Outcome; session_id?: string } & ReportFields }
 export type ReceiveResult = { given: Set<string>; gone: Set<string>; claimed: Set<string> }
 const empty = (): ReceiveResult => ({ given: new Set(), gone: new Set(), claimed: new Set() })
@@ -34,7 +34,7 @@ export type ClaimStore = {
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean
   taken(row: InboxItem, ref: ItemRef, forMain?: boolean): void
-  bind(id: string, session: string, turn: string, registrySession?: string): void
+  bind(id: string, session: string, turn: string, registrySession?: string, text?: string): void
   report(id: string, outcome: Outcome, fields?: ReportFields): boolean
   finalStop(session: string, turn: string): void
   continueBackground(refs: ItemRef[], session: string, turn: string): void
@@ -55,8 +55,8 @@ export class ItemReceiver {
     return reported
   }
 
-  bind(refs: ItemRef[] | undefined, session: string, turn: string, registrySession?: string): void {
-    for (const ref of refs ?? []) if (this.claims.owns(ref.onsen_item_id, ref.onsen_version)) this.claims.bind(ref.onsen_item_id, session, turn, registrySession)
+  bind(refs: ItemRef[] | undefined, session: string, turn: string, registrySession?: string, text?: string): void {
+    for (const ref of refs ?? []) if (this.claims.owns(ref.onsen_item_id, ref.onsen_version)) this.claims.bind(ref.onsen_item_id, session, turn, registrySession, text)
   }
 
   async receiveForSession(refs: ItemRef[], options: { hook?: boolean; binding?: boolean; onGone?: (ids: Set<string>) => void;

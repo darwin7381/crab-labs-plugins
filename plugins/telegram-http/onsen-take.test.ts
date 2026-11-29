@@ -2168,6 +2168,93 @@ test('an inclusive timestamp shared by two pages does not route unchanged gated 
   expect(versions).toEqual(rows.map(row => row.id))
 })
 
+const replyBody = '第二段的交付結果。'
+const replyText = '【回信】交付結果\n' + replyBody + '\n（sonn 回你寄的信；不用回）'
+function takeMail(r: ReturnType<typeof rig>, delivery: 'mailbox' | 'delivered' = 'mailbox', text = replyText, ring = false) {
+  r.client.cfg.mailbox = async (method, path) => (await r.client.request(method, path))!
+  r.f.mail.set('201384', { body: replyBody, delivery })
+  return r.f.add('chiron-reply', 'mail', { from: 'sonn', mail_id: '201384',
+    payload: { text, line: 'mail', msg_id: 201384, reply_to_id: 201380, no_reply: true, ...(ring && { ring: true, wake: 'mail' }) } })
+}
+const openPath = '/api/mesh/mail/201384'
+
+for (const example of ['stored reply', 'delivered', 'notification', 'ring', 'clipped body']) test('take mail on the main: ' + example, async () => {
+  const r = await mainRig()
+  const notification = example === 'notification' || example === 'ring'
+  const row = takeMail(r, example === 'delivered' ? 'delivered' : 'mailbox',
+    notification ? '你有 1 封信' : example === 'clipped body' ? replyBody.slice(0, -1) : replyText, example === 'ring')
+  await r.bind(row)
+  expect(r.offers.at(-1).params.content).toContain(row.payload.text)
+  expect(r.f.calls.some(c => c.path === openPath)).toBe(false)
+  await r.hook('Stop', { phase: 'final' })
+  r.f.advance(REGISTRY_SETTLE_MS + 1); r.status('idle'); await r.sync()
+  const attempts = r.f.calls.filter(c => c.path === openPath || c.path.endsWith('/report') && c.body.outcome === 'completed')
+  const opened = example === 'stored reply'
+  expect(attempts.map(c => c.method)).toEqual(opened ? ['GET', 'PUT'] : ['PUT'])
+  if (opened) {
+    expect(attempts[0]!.query.toString()).toBe('')
+    expect(r.f.mail.get('201384')!.readBy).toBe('main')
+  }
+  expect(row.state).toBe(opened || example === 'delivered' ? 'completed' : 'waiting')
+  if (opened) {
+    for (let hour = 1; hour <= 2; hour++) {
+      r.f.advance(3600_000)
+      const page = await r.client.request('GET', r.mode.path + '?state=waiting&connector=' + r.mode.connector)
+      expect(page!.json.items).toHaveLength(0)
+    }
+    expect(r.offers).toHaveLength(1)
+  }
+})
+
+test('take mail: lane_open counts for ruling 53 with the receiving lane id', async () => {
+  const r = rig(), row = takeMail(r)
+  await r.mode.probe()
+  const refs = [itemRef(row)]
+  await r.receiver.receive(refs)
+  r.receiver.bind(refs, 'adam.mail.2', 'lane-run', undefined, replyText)
+  r.receiver.report(refs, 'completed')
+  await r.sync()
+  expect(r.f.calls.filter(c => c.path === openPath).map(c => c.query.toString())).toEqual(['by=lane&lane=adam.mail.2'])
+  expect(r.f.mail.get('201384')!.readBy).toBe('adam.mail.2')
+  expect(row.state).toBe('completed')
+})
+
+for (const restart of [false, true]) test('mailbox open 503: full delivery and open repeat when due, restart=' + restart, async () => {
+  const r = await mainRig(), row = takeMail(r)
+  r.f.refusals.set(openPath, [503])
+  await r.bind(row)
+  await r.hook('Stop', { phase: 'final' })
+  r.f.advance(REGISTRY_SETTLE_MS + 1); r.status('idle'); await r.sync()
+  expect(row.state).toBe('waiting')
+  expect(r.logs.filter(l => l.includes('201384') && l.includes('503'))).toHaveLength(1)
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  const claims = restart ? new Claims(r.file, r.client, () => {}, () => {}, r.f.now) : r.claims
+  r.client.watchItemReports(line => claims.replay(line), (...args) => claims.acknowledged(...args))
+  const receiver = new ItemReceiver(r.mode, claims, () => {})
+  const deliver = async () => {
+    const refs = [itemRef(row)]
+    if (claims.completed(row.id, row) || !(await receiver.receive(refs)).given.size) return
+    receiver.bind(refs, 'main', 'retry', undefined, row.payload.text)
+    receiver.report(refs, 'completed')
+    await r.sync()
+  }
+  await deliver()
+  expect(r.outcomes(row.id)).toHaveLength(2)
+  r.f.advance(3600_000)
+  if (restart) await deliver()
+  else {
+    await r.bind(row, 'retry')
+    expect(r.offers.at(-1).params.content).toContain(replyBody)
+    await r.hook('Stop', { phase: 'final', prompt_id: 'retry' })
+    r.f.advance(REGISTRY_SETTLE_MS + 1); r.status('idle'); await r.sync()
+    expect(r.offers).toHaveLength(2)
+  }
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed', 'in_session', 'completed'])
+  expect(r.f.calls.filter(c => c.path === openPath)).toHaveLength(2)
+  expect(row.state).toBe('completed')
+  claims.stop()
+})
+
 test('an unread mailbox completion returned to waiting survives restart and invalidates pre-86 cached mail', async () => {
   const r = rig(), mail = r.f.add('unread', 'mail')
   await r.mode.probe()

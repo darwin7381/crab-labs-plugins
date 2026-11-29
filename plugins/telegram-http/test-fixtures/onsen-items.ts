@@ -48,6 +48,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
   const syncTime = () => { if (clock) now = Math.max(now, clock() + skew) }
   const rows = new Map<string, Row>(), writes = new Map<string, { body: unknown; response: Response }>(), terminal = new Map<string, string>()
   const scheduleCalls = new Map<string, { id: string; run: string; result: unknown }>()
+  const mail = new Map<string, { body: string; delivery: 'mailbox' | 'delivered'; readBy?: string }>()
   const callLookups = new Map<string, { status: number; state?: string }>()
   const resultStatuses = new Map<string, number[]>()
   const creates = new Map<string, { id: string; body: unknown; result: Response }>()
@@ -126,6 +127,19 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
     const refused = refusals.get(path)?.shift()
     if (refused) return error(refused, 'fixture_refusal')
     expire()
+    const mailDetail = /^\/v1\/mail\/(\d+)$/.exec(path)
+    if (mailDetail && req.method === 'GET') {
+      const m = mail.get(mailDetail[1]!)
+      return m ? detail({ body: { format: 'markdown', text: m.body }, recipients: [{ member,
+        delivery: m.delivery === 'mailbox' ? 'stored' : m.delivery }] }) : error(404, 'not_found')
+    }
+    const openMail = /^\/api\/mesh\/mail\/(\d+)$/.exec(path)
+    if (openMail && req.method === 'GET') {
+      const m = mail.get(openMail[1]!)
+      if (!m) return error(404, 'not_found')
+      if (m.delivery === 'mailbox') m.readBy = q.get('by') === 'lane' ? q.get('lane')! : 'main'
+      return Response.json({ id: openMail[1] })
+    }
     // Existing resources used by the real tg daemon alongside the Item API.
     if (path === '/v1/calls' && req.method === 'GET' && q.get('ref_kind') === 'run')
       return Response.json({ items: [...scheduleCalls.values()].filter(c => c.run === q.get('ref_value')) })
@@ -293,11 +307,16 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
       if (typeof b.half_done === 'boolean') row.half_done = b.half_done
       if (b.outcome === 'error') row.not_before = iso(now + (row.failures + 1) * 300_000)
       if (failures.has(b.outcome) && !(b.outcome === 'cut' && row.reason === 'stuck')) row.failures++
+      let event = b.outcome
       if (intermediate.has(b.outcome)) row.reason = b.outcome === 'in_session' ? null : b.outcome
       else {
         terminal.set(k, b.outcome); row.claim = null
         expired.delete(row.id)
-        if (b.outcome === 'completed') {
+        const m = row.kind === 'mail' && row.mail_id ? mail.get(row.mail_id) : undefined
+        if (b.outcome === 'completed' && m?.delivery === 'mailbox' && !m.readBy) {
+          Object.assign(row, { state: 'waiting', reason: null, not_before: iso(now + 3600_000) })
+          event = 'mail_unread'
+        } else if (b.outcome === 'completed') {
           row.state = 'completed'; row.completed_at = b.at; row.response_message_ids = b.response_message_ids ?? []
           row.answered = ['resume', 'self', 'keepwarm'].includes(row.kind) ? null : row.response_message_ids.length > 0
           row.reason = row.reason === 'owed' && !row.answered ? 'not_answered' : null
@@ -309,12 +328,12 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
         row.state = row.released ? 'cancelled' : 'waiting'; row.reason = row.released ? 'gave_up' : 'parked'; row.claim = null
         if (row.state === 'cancelled') row.cancelled_at ??= iso(now)
       }
-      change(row, b.outcome, b.note); answer = detail(view(row))
+      change(row, event, b.note); answer = detail(view(row))
     }
     if (key) writes.set(idem, { body: b, response: answer.clone() })
     return answer
   } })
-  return { base: 'http://127.0.0.1:' + server.port, refusals, rows, calls, scheduleCalls, resultStatuses, callLookups, history, add, change, now: () => now,
+  return { base: 'http://127.0.0.1:' + server.port, mail, refusals, rows, calls, scheduleCalls, resultStatuses, callLookups, history, add, change, now: () => now,
     advance(ms: number) {
       now += ms; skew += ms; expire()
       // The S4 promise_due notice to the waiter of a self row whose deadline passed while it was still open.

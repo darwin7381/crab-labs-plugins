@@ -3503,7 +3503,7 @@ function syncSteer(laneId: string, restored?: QItem): void {
       q[field] = members
       runRec(q, 'running', { [field]: members.map(lightEv) })
     }
-    itemReceiver?.bind(refs, laneId, s.run)
+    itemReceiver?.bind(refs, laneId, s.run, undefined, s.merged ? s.ev.synthetic ?? s.ev.text : s.ev.text)
   }
   if (left.length !== list.length) { setPendingSteer(laneId, left); saveState() }
 }
@@ -5506,7 +5506,9 @@ function startRun(it: QItem, acquired = false): void {
     try { child.kill('SIGKILL') } catch {}
   }, LANE_MAX_RUN_MS)
   const openTools: OpenTools = new Map()                                // WO-177 六: what the run is doing now (runningLanes: the observation's doing)
-  if (refs.length) itemReceiver?.bind(refs, lane.id, runId)
+  if (refs.length) for (const ev of runEvents(it)) {
+    itemReceiver?.bind(ev.onsen_items, lane.id, runId, undefined, ev.synthetic ?? ev.text)
+  }
   const liveRun = { child, evId: it.ev.id, runId, tok, at: nowIso(), tools: openTools, progressAt: Date.now() }
   running.set(lane.id, liveRun)
   lane.status = 'running'; lane.last = nowIso(); saveState()

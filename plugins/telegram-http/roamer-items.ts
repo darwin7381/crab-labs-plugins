@@ -136,6 +136,7 @@ export class RoamerItems {
       return
     }
     const p = notification.params as { content: string; meta?: Record<string, string> }
+    for (const ref of held) if (ref.kind === 'mail') this.o.claims.offeredMail(ref.onsen_item_id, p.content)
     const receipts = held.map(r => this.o.claims.receipt(r.onsen_item_id))
     const sent = await this.o.send(stream, { ...notification, params: { ...p, meta: { ...p.meta, onsen_claims: receipts.join(',') } } })
     if (!sent) this.o.receiver.report(held, 'not_taken')

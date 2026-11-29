@@ -26,7 +26,7 @@
 // The credential (the agent's mesh credential, read from the agent-inbox daemon's state dir) is never logged, printed or written anywhere.
 
 import { OnsenSender } from './onsen-inbox.ts'
-import type { CallReply } from './fleet-mail.ts'
+import { mailOpenPath, type BtccCall, type CallReply } from './fleet-mail.ts'
 import { writeResultFile, type PeerResult, type PeerResultHandoff } from './peer-results.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
@@ -429,6 +429,7 @@ export type OnsenConfig = {
   base: string
   agent: string
   roamer?: boolean
+  mailbox?: BtccCall
   canSync?: () => boolean
   peerResults?: { handoff: PeerResultHandoff; resolve: (to: string, ref: string, at: string) => CallReply | null }
   takingItems?: () => boolean
@@ -1448,6 +1449,26 @@ export class OnsenClient {
     try { return { ...await put, putId: id } }
     finally { if (this.resultPuts.get(id) === put) this.resultPuts.delete(id) }
   }
+  /** Core's Item carries the same push payload for stored and directly delivered mail.
+   *  The v1 detail lookup leaves receipts untouched. Compare the body with the text
+   *  bound to this session: a bell, a handoff summary or a clipped body is insufficient. */
+  private async openDeliveredMail(mail: NonNullable<ItemReport['mail']>): Promise<void> {
+    try {
+      const detail = await this.request('GET', '/v1/mail/' + encodeURIComponent(mail.id))
+      if (detail?.status !== 200) throw new Error('mail lookup HTTP ' + (detail?.status ?? 0))
+      const data = detail.json.data
+      const recipient = data.recipients.find((r: { member: string }) => r.member === this.cfg.agent)
+      if (recipient?.delivery !== 'stored') return
+      // Core's as_pushed keeps printable characters and newlines. Only match a
+      // complete body (possibly wrapped by the mail's title and reply footer).
+      const body = data.body?.text?.replace(/(?![ \n])[\p{C}\p{Z}]/gu, '')
+      if (!body || !('\n' + mail.text + '\n').includes('\n' + body + '\n')) return
+      const open = await this.cfg.mailbox?.('GET', mailOpenPath(mail.id, !!mail.lane, mail.lane))
+      if (open?.status !== 200) throw new Error('mailbox_open HTTP ' + (open?.status ?? 0))
+    } catch (e) {
+      this.cfg.log('warn', `onsen: could not mark mail ${mail.id} read by ${mail.lane ?? 'main'}: ${errText(e)}`)
+    }
+  }
   private async pass(): Promise<void> {
     if (this.cfg.canSync?.() === false) return
     const fifo = this.unsent()
@@ -1568,6 +1589,7 @@ export class OnsenClient {
         }
         const path = '/v1/items/' + encodeURIComponent(line.item_id) + '/report'
         const idem = ['ir', line.item_id, body.claim_id, body.outcome].map(encodeURIComponent).join(':')
+        if (body.outcome === 'completed' && line.mail) await this.openDeliveredMail(line.mail)
         const r = await this.put(path, body, cred, undefined, { 'Idempotency-Key': idem }).catch(e => ({ status: 0, json: { error: errText(e) } }))
         const ok = r.status === 200
         if (!ok) {
