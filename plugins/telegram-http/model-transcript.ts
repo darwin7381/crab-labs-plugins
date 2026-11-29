@@ -89,7 +89,8 @@ export function nextMainRequest(path: string, sid: string, pressedAt: number) {
   let before: Mark
   try { before = transcriptMark(path) } catch { return () => null }
   let scanned = before.size, inode = before.ino
-  let request: { ref: string; model: string; at: number } | undefined
+  let request: { ref: string; model: string; at: number; start: number } | undefined
+  const assistants = new Map<string, ModelChange>()
   let reply: ModelChange | null = null
   let invalid = basename(path) !== sid + '.jsonl'
   return (until: number): ModelChange | null => {
@@ -101,11 +102,10 @@ export function nextMainRequest(path: string, sid: string, pressedAt: number) {
     const fd = openSync(path, 'r')
     try {
       if (fstatSync(fd).ino !== inode) { invalid = true; return null }
-      // JSONL writes can span polls. Advance only over complete rows and keep
-      // just the request/response metadata while restoring append order.
-      const batch: { request: boolean; ref: string; model: string; at: number; start: number }[] = []
-      // A skipped large request could make a later request look like the first.
-      // Read the complete appended rows, bounded below by the press cursor.
+      // Claude can append the assistant before its request metadata. Retain
+      // both across polls and join by ID, ordering requests by their start.
+      // Read complete appended rows even when a large replay tail or tool
+      // argument would exceed the history scanner's row limit.
       for (const { start, next, text } of linesBack(fd, end.size, scanned, Infinity)) {
         scanned = Math.max(scanned, next)
         let r
@@ -114,18 +114,16 @@ export function nextMainRequest(path: string, sid: string, pressedAt: number) {
         const at = Date.parse(r.timestamp)
         if (!(at >= pressedAt && at <= until)) continue
         if (r.type === 'api-request' && r.querySource === 'repl_main_thread') {
-          batch.push({ request: true, ref: r.id, model: r.params?.model, at, start })
-        } else if (r.type === 'assistant' && (!r.querySource || r.querySource === 'repl_main_thread')) {
-          batch.push({ request: false, ref: r.requestRef, model: r.message?.model, at, start })
+          if (!request || at < request.at || (at === request.at && start < request.start)) {
+            request = { ref: r.id, model: r.params?.model, at, start }
+          }
+        } else if (r.type === 'assistant' && (!r.querySource || r.querySource === 'repl_main_thread') &&
+            typeof r.requestRef === 'string' && r.requestRef && validModel(r.message?.model)) {
+          assistants.set(r.requestRef, { id: r.message.model, default: false, at, start, requestRef: r.requestRef })
         }
       }
-      for (const row of batch.reverse()) {
-        if (row.request) request ??= row
-        else if (request && request.at > pressedAt && typeof request.ref === 'string' && request.ref && row.ref === request.ref &&
-            row.at >= request.at && validModel(request.model) && validModel(row.model) && request.model === row.model) {
-          reply ??= { id: row.model, default: false, at: row.at, start: row.start, requestRef: request.ref }
-        }
-      }
+      const linked = request && assistants.get(request.ref)
+      reply = request && request.at > pressedAt && linked && linked.at >= request.at && linked.id === request.model ? linked : null
       return reply
     } finally { closeSync(fd) }
   }

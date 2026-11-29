@@ -149,7 +149,7 @@ test('a direct switch pairs the local request ID across partial writes and ignor
   appendFileSync(f.path, line.slice(-2) + '\n')
   for (const fields of [{ sessionId: 'other' }, { isSidechain: true }, { isApiErrorMessage: true }, { agentId: 'lane' },
     { querySource: 'compact' }, { requestRef: 'stale' }, { requestRef: undefined, requestId: 'local' },
-    { message: { model: 'other' } }, { timestamp: new Date(deadline + 1).toISOString() }]) append({ ...assistant, ...fields })
+    { timestamp: new Date(deadline + 1).toISOString() }]) append({ ...assistant, ...fields })
   expect(read(deadline)).toBeNull()
   append(assistant)
   expect(read(deadline)?.id).toBe(model)
@@ -185,4 +185,14 @@ test('a large first request cannot be skipped in favor of a later matching model
     appendFileSync(f.path, JSON.stringify(request) + '\n' + JSON.stringify(assistant) + '\n')
   }
   expect(read(f.boot + 100)?.id).toBe('wrong')
+})
+
+test('an assistant appended one poll ahead of its request metadata confirms only after both arrive', () => {
+  const f = fixture(), read = nextMainRequest(f.path, 'main', f.boot)
+  const model = 'claude-fable-5-2', until = f.boot + 100
+  const append = (r: object) => appendFileSync(f.path, JSON.stringify({ sessionId: 'main', ...r }) + '\n')
+  append({ type: 'assistant', timestamp: new Date(f.boot + 2).toISOString(), requestRef: 'local', message: { model } })
+  expect(read(until)).toBeNull()
+  append({ type: 'api-request', timestamp: new Date(f.boot + 1).toISOString(), querySource: 'repl_main_thread', id: 'local', params: { model } })
+  expect(read(until)?.id).toBe(model)
 })
