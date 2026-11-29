@@ -84,8 +84,13 @@ export class MainModelControl {
   private async pane(main: ModelMain): Promise<Pane | null> {
     const snap = await this.io.look(main)
     const now = this.io.main()
-    if (!snap?.paneId || !isClaudeCmd(snap.cmd) || !now || now.pid !== main.pid || now.sessionId !== main.sessionId || now.transcript !== main.transcript) return null
-    const screen = modelScreen(snap, now.busy)
+    if (!now || now.pid !== main.pid || now.sessionId !== main.sessionId || now.transcript !== main.transcript) return null
+    return this.screen(snap, now)
+  }
+
+  private screen(snap: Snap | null, main: ModelMain): Pane | null {
+    if (!snap?.paneId || !isClaudeCmd(snap.cmd)) return null
+    const screen = modelScreen(snap, main.busy)
     if (screen.kind !== 'limit' && this.stoppedPane === snap.paneId) this.stoppedPane = undefined
     return { ...screen, id: snap.paneId }
   }
@@ -160,17 +165,40 @@ export class MainModelControl {
     if (!validModel(value)) return '沒送：模型代號無效'
     const main = this.io.main()
     if (!main) return '沒送：' + noPane
+    let current: ModelMain = main
+    let paneId = main.paneId
+    // A request follows the registered session within its original TUI. If the
+    // registration changes during a capture, read the new screen before acting.
+    const requestPane = async (until: number): Promise<{ main: ModelMain; pane: Pane } | string> => {
+      for (;;) {
+        const snap = await this.io.look(current)
+        const now = this.io.main()
+        if (!now) return '主對話已離線'
+        if (now.pid !== current.pid) return '主對話已重開'
+        paneId ??= snap?.paneId
+        if ((now.paneId && paneId && now.paneId !== paneId) || (snap?.paneId && snap.paneId !== paneId)) {
+          return '主對話換成另一個 tmux pane'
+        }
+        if (now.sessionId === current.sessionId && now.transcript === current.transcript) {
+          const pane = this.screen(snap, now)
+          return pane ? { main: now, pane } : noPane
+        }
+        if (!paneId || Date.now() >= until) return '無法確認主對話換過 session 後的畫面'
+        current = now
+      }
+    }
     const timeout = Date.now() + this.io.idleMs
     let stopped = false, submitted = false, description = noPane
     try {
-      let p: Pane | null
+      let p: Pane
       for (;;) {
-        p = await this.pane(main)
-        if (!p) return '沒送：' + noPane
+        const bound = await requestPane(timeout)
+        if (typeof bound === 'string') return '沒換成：' + bound
+        p = bound.pane
         if (p.kind === 'synchronized') return SYNC_INPUT
         if (p.kind === 'idle') break
         if (p.kind === 'limit' && !stopped) {
-          if (await this.stopLimit(main, p) === 'synchronized') return SYNC_INPUT
+          if (await this.stopLimit(bound.main, p) === 'synchronized') return SYNC_INPUT
           stopped = true
           continue
         }
@@ -180,39 +208,32 @@ export class MainModelControl {
       // Timestamp immediately before the same send-keys + Enter used for /clear.
       // A fast local command can append its proof before tmux returns.
       beforeType()
-      const submittedPane = p.id, sentAt = Date.now()
+      const sentAt = Date.now()
       await this.io.type(p.id, '/model ' + value)
       submitted = true
       const deadline = Date.now() + this.io.verifyMs
-      const inspect = async () => {
-        const now = this.io.main()
-        const live = now?.sessionId === main.sessionId ? await this.pane(now) : null
-        const seen = live && now && this.transcript.read(now.transcript)
-        return { live, original: now?.pid === main.pid && live?.id === submittedPane,
-          hit: seen && seen.at > sentAt && seen.at <= deadline ? seen : null }
-      }
       let answered = false
       const correct = (s: Pane) => {
         const named = s.target && selection(s.target)
         return s.kind === 'confirm' && !!named && matchesModel(value, named)
       }
-      do {
-        const { live, original, hit } = await inspect()
+      for (;;) {
+        const bound = await requestPane(deadline)
+        if (typeof bound === 'string') return '沒換成：' + bound
+        const live = bound.pane, seen = this.transcript.read(bound.main.transcript)
+        const hit = seen && seen.at > sentAt && seen.at <= deadline ? seen : null
         if (hit && matchesModel(value, hit)) return '✅ 主對話已切換為 ' + hit.id
-        if (live?.kind === 'synchronized') return SYNC_INPUT
-        description = live?.description ?? noPane
-        if (original && live?.kind === 'confirm') {
-          if (!correct(live)) break
-          if (!answered && Date.now() < deadline) {
-            answered = true
-            await this.choose(main, live, s => Date.now() < deadline && correct(s))
-          }
+        if (live.kind === 'synchronized') return SYNC_INPUT
+        description = live.description
+        if (Date.now() >= deadline || (live.kind === 'confirm' && !correct(live))) {
+          return '沒換成，畫面上是' + description + (hit ? `。主對話紀錄是 ${hit.id}，要求的是 ${value}。` : '')
+        }
+        if (live.kind === 'confirm' && !answered) {
+          answered = true
+          await this.choose(bound.main, live, s => Date.now() < deadline && correct(s))
         }
         await Bun.sleep(Math.min(300, Math.max(0, deadline - Date.now())))
-      } while (Date.now() < deadline)
-      const { hit: last } = await inspect()
-      if (last && matchesModel(value, last)) return '✅ 主對話已切換為 ' + last.id
-      return '沒換成，畫面上是' + description + (last ? `。主對話紀錄是 ${last.id}，要求的是 ${value}。` : '')
+      }
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e)
       return reason === SYNC_INPUT ? reason : (submitted ? '沒換成，畫面上是' + description + '。' : '沒送：') + reason
