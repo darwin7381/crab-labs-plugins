@@ -5967,20 +5967,26 @@ export function savedMainCall(to: string, ref: string, at: string, stateDir: str
   const bound = held.map(c => past.get('event', c.event)).filter((e): e is Row => !!e)
   const reply = peerReply(to, ref, held, bound, past)
   const match = held.find(c => reply?.call && c.call === reply.call)
-  if (match && !match.claim) throw new Error('missing claim ID for Item ' + match.item)
+  if (match && reply) {
+    if (!match.claim) throw new Error('missing claim ID for Item ' + match.item)
+    const idem = itemReceiver?.claims.reservePeerResultKey?.(match.item, match.claim)
+    if (idem) reply.result = { at, idem, reserved: true }
+  }
   return reply
 }
 
-function mainCallReply(to: string, replyTo: unknown, withKey = false): CallReply | null {
+function mainCallReply(to: string, replyTo: unknown, withKey = false, explicitWork = false): CallReply | null {
   const ref = String(replyTo ?? '').trim()
   if (takingItems()) {
     const turn = mainTurn()
     const held = itemReceiver?.claims.callsInTurn('main', turn?.prompt) ?? []
     const reply = peerReply(to, ref, held, turn?.events ?? [])
     const own = withKey && reply?.call ? held.find(c => c.call === reply.call) : undefined
-    if (reply && own && itemReceiver?.claims.receipt?.(own.item)) {
-      // Older paired inboxes use this field as their send key. Give each tool invocation its own.
-      reply.result = { at: new Date().toISOString(), idem: 'call:' + randomUUID() }
+    const claim = own && itemReceiver?.claims.receipt?.(own.item)
+    if (reply && own && claim) {
+      const reserved = explicitWork ? undefined : itemReceiver?.claims.reservePeerResultKey?.(own.item, claim)
+      // Older inboxes use idem directly. They also need a distinct key for every later message.
+      reply.result = { at: new Date().toISOString(), idem: reserved ?? 'call:' + randomUUID(), ...(reserved && { reserved: true }) }
     }
     return reply
   }
@@ -5995,7 +6001,7 @@ export async function resolveMainCall(to: string, replyTo: unknown, explicitWork
   const r = await peerCall(TG_PORT, '/lanes/call-answered', 'POST', { to, reply_to: replyTo, ...(explicitWork ? { explicit_work: true } : {}) }, true)
   if (r?.error) throw new Error(String(r.error))
   const ref = String(r?.reply_to ?? replyTo ?? '').trim()
-  if (ref && /^\d{1,18}$/.test(String(r?.call ?? ''))) return { reply_to: ref, call: String(r.call), ...(r.result?.idem && { result: { at, idem: String(r.result.idem) } }) }
+  if (ref && /^\d{1,18}$/.test(String(r?.call ?? ''))) return { reply_to: ref, call: String(r.call), ...(r.result?.idem && { result: { at, idem: String(r.result.idem), ...(r.result.reserved === true && { reserved: true }) } }) }
   if (r?.call === null || (r?.call === undefined && isReplyRef(r?.reply_to)))
     return isReplyRef(ref) ? { reply_to: ref } : null
   if (isReplyRef(ref)) return { reply_to: ref, result: { at } }
@@ -9240,7 +9246,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     }
     if (p === '/lanes/call-answered' && req.method === 'POST') {          // WO-175 item 2: the Call the main's send_to_agent answers (inbox role)
       const b = await readBody(req)
-      try { sendJson(res, 200, mainCallReply(String(b.to ?? ''), b.reply_to, true) ?? { call: null }) }
+      try { sendJson(res, 200, mainCallReply(String(b.to ?? ''), b.reply_to, true, b.explicit_work === true) ?? { call: null }) }
       catch (e) { sendJson(res, 409, { error: (e as Error).message }) }
       return true
     }

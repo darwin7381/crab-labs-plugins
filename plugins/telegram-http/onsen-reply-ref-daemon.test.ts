@@ -154,9 +154,15 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
 }, 30000)
 
 // Independent review repro: a mixed-version TG can return the same claim key for all three lookups.
-test('a held Call keeps both parts of a split answer and a later send to the same peer', async () => {
+test.each([false, true])('a held Call keeps both parts and a follow-up (TG reserves one result key: %p)', async reserves => {
   const before = stored.size, start = sends.length
-  ownershipResponse = () => Response.json({ reply_to: '12601', call: '424', result: { idem: 'call:item:122:c1:result' } })
+  const canonical = 'call:item:122:c1:result'
+  let first = true
+  ownershipResponse = () => {
+    const result = { idem: canonical, ...(reserves && first && { reserved: true }) }
+    first = false
+    return Response.json({ reply_to: '12601', call: '424', result })
+  }
   try {
     for (const [text, args] of [['part 1/2', { reply_to: '12601' }], ['part 2/2', { reply_to: '12601' }],
       ['unrelated follow-up', { because: 'new question' }]] as const) {
@@ -164,6 +170,8 @@ test('a held Call keeps both parts of a split answer and a later send to the sam
       expect((r.content as any[])[0].text).toMatch(/^delivered/)
     }
     expect(stored.size - before).toBe(3)
+    expect(sends.slice(start).filter(s => s.dedupe === canonical)).toHaveLength(reserves ? 1 : 0)
+    if (reserves) expect(sends[start].dedupe).toBe(canonical)
     expect(sends.slice(start, start + 2).map(s => [s.refs.call, s.payload.text])).toEqual([['424', 'part 1/2'], ['424', 'part 2/2']])
   } finally { ownershipResponse = undefined }
 })

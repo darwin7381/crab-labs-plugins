@@ -2662,7 +2662,8 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
       no_reply: !!noReply }
     if (extra?.quote && !extra.call) payload.reply_to_id = extra.quote
     const unresolved = extra?.result && !extra.call
-    const { dedupe: onsenKey, outcome: o } = await onsenSender!.submitPeerCall(target, payload, facts, !!unresolved)
+    const reserved = extra?.call && extra.result?.reserved ? extra.result.idem : undefined
+    const { dedupe: onsenKey, outcome: o } = await onsenSender!.submitPeerCall(target, payload, facts, !!unresolved, reserved)
     if (extra?.result && !o?.stored && !(o?.refusal && Onsen.refusedForGood(o.refusal))) {
       const ref = extra.quote ?? String(replyTo ?? '')
       try {

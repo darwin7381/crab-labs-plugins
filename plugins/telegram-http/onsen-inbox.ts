@@ -444,9 +444,9 @@ export class OnsenSender {
   private warnAt = 0
   constructor(readonly o: { req: Req; log: Log; now?: () => number }) {}
   /** Allocate the inbox row identity once, including when TG must resolve the Call after a restart. */
-  async submitPeerCall(to: string, payload: Record<string, unknown>, facts: SendFacts, waitForOwnership: boolean) {
+  async submitPeerCall(to: string, payload: Record<string, unknown>, facts: SendFacts, waitForOwnership: boolean, reservedKey?: string) {
     const number = facts.refs?.btcc_msg_id
-    const dedupe = number != null ? `msg:${number}` : `call:${randomUUID()}`
+    const dedupe = reservedKey ?? (number != null ? `msg:${number}` : `call:${randomUUID()}`)
     const outcome = waitForOwnership ? null : await this.send(to, 'peer_call', payload, dedupe, facts)
     return { dedupe, outcome }
   }

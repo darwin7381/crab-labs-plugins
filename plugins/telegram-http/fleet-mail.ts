@@ -21,7 +21,7 @@ const CUT_NOTE = `標題超過 ${TITLE_MAX} 字，已截短，完整標題在內
 export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<{ status: number; json: any }>
 export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any }>
 export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string, result?: MainPeerResult) => Promise<string>
-export type MainPeerResult = { at: string; idem?: string }
+export type MainPeerResult = { at: string; idem?: string; reserved?: true }
 export type CallReply = { reply_to: string; call?: string; result?: MainPeerResult }
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall

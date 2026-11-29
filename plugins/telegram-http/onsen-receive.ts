@@ -21,6 +21,7 @@ export type ClaimStore = {
   blocked(): boolean
   needsConfirmation(id: string): boolean
   confirmLease(id: string): Promise<boolean>
+  reservePeerResultKey?(id: string, claim: string): string | undefined
   receipt?(id: string): string
   callsInTurn(session: string, turn?: string): HeldCall[]
   owns(id: string, offerVersion?: number): boolean

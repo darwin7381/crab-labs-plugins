@@ -349,7 +349,8 @@ test('three sends while Call 424 is held create three recipient rows and retryin
     return { status: 200, json: { results: [{ to: body.to, seq: 1, duplicate, pulling: true }] } }
   } })
   const facts = { refs: { call: '424' }, no_reply: true }
-  const first = await sender.submitPeerCall('chiron', { text: 'part 1' }, facts, false)
+  const first = await sender.submitPeerCall('chiron', { text: 'part 1' }, facts, false, 'call:item:122:c1:result')
+  expect(first.dedupe).toBe('call:item:122:c1:result')
   const second = await sender.submitPeerCall('chiron', { text: 'part 2' }, facts, false)
   const third = await sender.submitPeerCall('chiron', { text: 'correction' }, { ...facts, refs: { ...facts.refs, btcc_msg_id: 12602 } }, false)
   expect([first, second, third].every(r => r.outcome?.stored)).toBe(true)

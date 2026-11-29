@@ -3,11 +3,13 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { OnsenClient } from './onsen-client.ts'
+import { Claims } from './onsen-claims.ts'
+import { itemRef, type InboxItem } from './onsen-items.ts'
 import { PeerResultHandoff, peerResultKey, type PeerResult } from './peer-results.ts'
 
 const clean: string[] = []
 afterEach(() => { for (const dir of clean.splice(0)) rmSync(dir, { recursive: true, force: true }) })
-function fixture(permanent = false) {
+function fixture(permanent = false, reserved = false) {
   const dir = mkdtempSync(join(tmpdir(), 'peer-result-'))
   clean.push(dir)
   const handoff = new PeerResultHandoff(join(dir, 'admissions'))
@@ -21,7 +23,7 @@ function fixture(permanent = false) {
       lookups++
       expect([to, ref, at]).toEqual([receipt.to, receipt.ref, receipt.at])
       if (!available) throw new Error('history temporarily unavailable')
-      return ref === '712' ? { call: '37', reply_to: ref, result: { at, idem: key } } : { reply_to: ref }
+      return ref === '712' ? { call: '37', reply_to: ref, result: { at, idem: key, ...(reserved && { reserved: true as const }) } } : { reply_to: ref }
     } }, fetch: (async (_url, init) => {
       writes.push(JSON.parse(String(init?.body)))
       if (permanent) return Response.json({ detail: 'unknown ref' }, { status: 400 })
@@ -134,4 +136,33 @@ test('historical ownership resolves a held Call number for its caller and return
   expect(savedMainCall('chiron', '424', at, f.dir)).toMatchObject({ call: '424', reply_to: '12601' })
   expect(savedMainCall('eve', '424', at, f.dir)).toEqual({ reply_to: '424' })
   expect(savedMainCall('chiron', 'mesh-424', at, f.dir)).toEqual({ reply_to: 'mesh-424' })
+})
+
+test('a new claim grants one result key across repeated lookups, restarts and redelivery', () => {
+  const f = fixture(), file = join(f.dir, 'claims.json')
+  const client = f.start(), open = () => new Claims(file, client, () => {}, () => {})
+  const row = { id: '24', kind: 'call', call_id: '37', claim: { id: 'cl-one', taken_at: new Date().toISOString() },
+    version: 1, refs: [], payload: {} } as InboxItem
+  const claims = open()
+  try {
+    claims.taken(row, itemRef(row))
+    expect(claims.reservePeerResultKey(row.id, 'wrong claim')).toBeUndefined()
+    expect(claims.reservePeerResultKey(row.id, 'cl-one')).toBe(f.key)
+    expect(claims.reservePeerResultKey(row.id, 'cl-one')).toBeUndefined()
+    const reopened = open()
+    reopened.taken(row, itemRef(row))
+    expect(reopened.reservePeerResultKey(row.id, 'cl-one')).toBeUndefined()
+    reopened.stop()
+  } finally { claims.stop(); client.stop() }
+})
+
+test('a reserved first result keeps its claim key across a lost ACK and restart', async () => {
+  const f = fixture(false, true)
+  f.handoff.put(f.receipt)
+  f.recover()
+  f.confirm()
+  await f.start().syncNow(true)
+  await f.start().syncNow(true)
+  expect(f.writes.map(b => b.dedupe)).toEqual([f.key, f.key])
+  expect(f.lookups()).toBe(1)
 })

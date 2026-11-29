@@ -1,4 +1,4 @@
-import { peerResultKey } from './peer-results.ts'
+import { peerResultKey, writeResultFile } from './peer-results.ts'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
 import { runOf } from './lanes-threads.ts'
@@ -13,6 +13,7 @@ const week = 7 * 86400_000
 type Claim = {
   claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
+  peerResultKeyFree?: true
   pendingSwitch?: 'control' | 'command'; scheduled?: boolean; run_id?: string; call_id?: string; handback?: true; forMain?: true; intakeAt?: string; target?: ReceivingTarget
   stop?: { turn: string; at: number }
 }
@@ -166,13 +167,17 @@ export class Claims implements ClaimStore {
 
   // The TG journal retains ownership as it was when a disconnected peer submitted a reply.
   onPeerClaimsChanged?: () => void
-  private save(connector = this.connector, pollOffset = this.pollOffset): void {
+  private save(connector = this.connector, pollOffset = this.pollOffset, durable = false): void {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
-    const tmp = this.file + '.' + process.pid + '.tmp'
     this.done = this.done.filter(d => d.at > this.now() - week).slice(-5000)
-    writeFileSync(tmp, JSON.stringify({ claims: this.rows, done: this.done, connector, pollOffset: pollOffset ?? undefined, waits: [...this.waits],
-      selections: this.selections.length ? this.selections : undefined, receivers: this.receivers.size ? [...this.receivers] : undefined }), { mode: 0o600 })
-    renameSync(tmp, this.file)
+    const data = { claims: this.rows, done: this.done, connector, pollOffset: pollOffset ?? undefined, waits: [...this.waits],
+      selections: this.selections.length ? this.selections : undefined, receivers: this.receivers.size ? [...this.receivers] : undefined }
+    if (durable) writeResultFile(this.file, data)
+    else {
+      const tmp = this.file + '.' + process.pid + '.tmp'
+      writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 })
+      renameSync(tmp, this.file)
+    }
     this.onPeerClaimsChanged?.()
   }
   waitingSessions() { return this.waits.keys() }
@@ -239,13 +244,22 @@ export class Claims implements ClaimStore {
     const run = row.kind === 'schedule' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
     // A reply's call_id belongs to its addressee as caller. Its own Item still needs delivery.
     const call = row.call_id && !row.refs.some(ref => ref.kind === 'call' && ref.value === row.call_id) ? row.call_id : null
-    this.rows[row.id] = { ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), ...(forMain ? { forMain: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+    this.rows[row.id] = { ...(row.kind === 'call' && call && { peerResultKeyFree: true }), ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), ...(forMain ? { forMain: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
       ...(message != null ? { message_id: String(message) } : {}) }
     this.save(); this.clock(row.id); this.changed()
   }
   /** Only an observed claim from the transcript of the offered target can bind a row. */
   targets(): ReceivingTarget[] {
     return Object.entries(this.rows).flatMap(([id, r]) => this.owns(id) && r.target ? [r.target] : [])
+  }
+  // Only the TG owns this file. An older claim can already have a result at Core, so only
+  // freshly taken claims have a free slot. Commit its consumption before giving the key to an inbox.
+  reservePeerResultKey(id: string, claim: string): string | undefined {
+    const row = this.rows[id]
+    if (!row?.peerResultKeyFree || row.claim_id !== claim) return
+    delete row.peerResultKeyFree
+    this.save(this.connector, this.pollOffset, true)
+    return peerResultKey(id, claim)
   }
   receipt(id: string): string { return this.rows[id]!.claim_id }
   accept(session: string, receipts: string[], turn: string, at: string): void {

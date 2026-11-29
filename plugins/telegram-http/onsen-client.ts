@@ -622,7 +622,7 @@ export class OnsenClient {
     if (!this.cfg.peerResults) return
     if (!peer.decision) {
       const reply = this.cfg.peerResults.resolve(peer.to, peer.ref, peer.at)
-      peer.decision = { call: reply?.call, reply_to: reply?.reply_to ?? peer.ref, idem: peer.dedupe }
+      peer.decision = { call: reply?.call, reply_to: reply?.reply_to ?? peer.ref, idem: (reply?.result?.reserved && reply.result.idem) || peer.dedupe }
       try { this.saveScheduled() }
       catch (e) { delete peer.decision; throw e }
     }
