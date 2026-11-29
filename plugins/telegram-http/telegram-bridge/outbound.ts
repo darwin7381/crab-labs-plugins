@@ -20,6 +20,7 @@
 //   observation     the pinned status message of that DM (onsen-visible.ts StatusPin: sent and pinned silently once, then edited at most every
 //                   5 s); only the newest of a batch; one older than 15 min dropped
 //   restart_line, thread, commands: stage-two.ts (DrawDeps.extra)
+import { SEND_NOW } from '../control-wait.ts'
 import type { Agent } from './agent.ts'
 import { retryable, errSaid, type OnsenClient } from './onsen.ts'
 import type { Progress, RetryRec, StateStore } from './state.ts'
@@ -367,7 +368,7 @@ export class Drawer {
       else if (Array.isArray(act.options) && act.options.length) {
         const btns = act.options.map((o: any) => {
           const k = (++this.st.keySeq).toString(36)
-          this.st.keys[k] = { member: a.member, action: aid, option: String(o.id), label: String(o.label ?? o.id), at: this.now() }
+          this.st.keys[k] = { member: a.member, action: aid, option: String(o.id), label: String(o.label ?? o.id), at: this.now(), ...(o.id === SEND_NOW ? { recipient: who } : {}) }
           return { text: String(o.label ?? o.id).slice(0, 60), callback_data: `oa:${k}` }
         })
         const short = btns.length <= 3 && btns.every((b: Button) => [...b.text].length <= 12)

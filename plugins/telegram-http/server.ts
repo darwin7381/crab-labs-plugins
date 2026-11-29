@@ -44,6 +44,7 @@ import {
   type ReplyOptions,
   type ClearHooks,
 } from './channel-bot-control.ts'
+import { SEND_NOW, WaitButtonUnavailable, type ControlWait } from './control-wait.ts'
 import { orderBotMenu } from './bot-menu.ts'
 import {
   isRoamerEnabled,
@@ -490,7 +491,8 @@ function commandMenuKind(datas: string[]): string {
   return 'other'
 }
 /** a command's choice asked in Onsen: the Action → the callback data of each option (1…n) and where the command was typed */
-type KeyboardAsk = { h: Onsen.ActionHandle; chat: string; datas: string[]; where?: Lanes.TopicAsk; ended: boolean }
+type CommandRecipient = { sender?: string; wait?: ControlWait }
+type KeyboardAsk = CommandRecipient & { h: Onsen.ActionHandle; chat: string; datas: string[]; where?: Lanes.TopicAsk; ended: boolean }
 const keyboardAsks = new Map<string, KeyboardAsk>()
 /** Chiron mesh 12916 point 3: a command's choice is good for 10 minutes (expires_at); Onsen marks it expired then and writes COMMAND_NOT_CHOSEN into its
  *  note (expiry_note, Onsen 0.36.0; not /clear's 5 s one) */
@@ -501,10 +503,11 @@ const COMMAND_NOT_CHOSEN = '沒選：沒有更動'
  *  message the daemon answers itself, so it is that message's response). No Action made (no owner, not a valid Action, Onsen refused it): the text as
  *  that message, with one line that the choice could not be offered (and the handler's own `/cmd <arg>` hint, when its text has one), so the person
  *  always gets the answer */
-async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk): Promise<void> {
+async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk, recipient?: CommandRecipient): Promise<void> {
   const btns = (keyboard ?? []).flat().filter(b => b && b.callback_data)
   if (btns.length) {
-    if (await keyboardAsk(chat, text, btns, where)) return
+    if (await keyboardAsk(chat, text, btns, where, recipient)) return
+    if (recipient?.wait) throw new WaitButtonUnavailable()
     text = `${text}\n${choiceNotOffered(text)}`
   }
   const ctx = Onsen.sendCtx()
@@ -527,21 +530,24 @@ function choiceNotOffered(text: string): string {
 }
 /** a command's choice as one Action; false: none made (Actions off, no owner, not a valid Action, or Onsen did not make it: the create's answer is
  *  awaited), the caller writes the answer as a message */
-async function keyboardAsk(chat: string, text: string, btns: InlineButton[], where?: Lanes.TopicAsk): Promise<boolean> {
+async function keyboardAsk(chat: string, text: string, btns: InlineButton[], where?: Lanes.TopicAsk, recipient?: CommandRecipient): Promise<boolean> {
   const acts = onsenActions
   if (!acts?.on) { log('warn', `connector: a command's choice in chat ${chat}: no Action (Actions off); the answer sent as a message`); return false }
-  const assignees = askees([chat])
+  const wait = recipient?.wait
+  const sender = recipient?.sender
+  const personal = wait || btns.some(b => /^(model|effort):/.test(b.callback_data ?? ''))
+  const assignees = personal && sender ? [sender] : wait ? [] : askees([chat])
   if (!assignees.length) { log('warn', `connector: a command's choice in chat ${chat}: no Action (no owner); the answer sent as a message`); return false }
   if (btns.length > 10) log('warn', `connector: a choice of ${btns.length} options in chat ${chat}: an Action takes 10; the first 10 are asked`)
   // Chiron mesh 12878: a menu Action is drawn as one message: its body (the command's whole answer) and the buttons; the summary is Onsen's one line
   const ten = btns.slice(0, 10), body = text.trim(), summary = body.split('\n')[0] || '請選一個'
   const datas = ten.map(b => b.callback_data!)
   const h = acts.open({ source: 'menu', menu_kind: commandMenuKind(datas), session_id: 'main', assignees, summary, ...(body ? { body } : {}),
-    options: ten.map((b, i) => ({ id: String(i + 1), label: b.text })), expires_at: new Date(Date.now() + COMMAND_CHOICE_S * 1000).toISOString(),
-    expiry_note: COMMAND_NOT_CHOSEN },
-    `cmd:${ONSEN_AGENT}:${chat}:${Date.now()}:${randomBytes(3).toString('hex')}`)
+    options: ten.map((b, i) => ({ id: wait ? SEND_NOW : String(i + 1), label: b.text })), expires_at: new Date(Date.now() + COMMAND_CHOICE_S * 1000).toISOString(),
+    expiry_note: wait ? '已經處理' : COMMAND_NOT_CHOSEN },
+    Onsen.sendCtx()?.idemKey ?? `cmd:${ONSEN_AGENT}:${chat}:${Date.now()}:${randomBytes(3).toString('hex')}`)
   if (!h) { log('warn', `connector: a command's choice in chat ${chat}: not a valid Action; the answer sent as a message`); return false }
-  const ka: KeyboardAsk = { h, chat, datas, ...(where ? { where } : {}), ended: false }
+  const ka: KeyboardAsk = { h, chat, datas, sender, wait, ...(where ? { where } : {}), ended: false }
   keyboardAsks.set(h.key, ka)
   while (keyboardAsks.size > 200) keyboardAsks.delete(keyboardAsks.keys().next().value!)
   await h.tail                                                               // the create's answer: Onsen refused it → the answer as a message
@@ -550,17 +556,29 @@ async function keyboardAsk(chat: string, text: string, btns: InlineButton[], whe
     log('warn', `connector: a command's choice in chat ${chat}: Onsen did not make the Action (${h.state}); the answer sent as a message`)
     return false
   }
+  if (wait) {
+    wait.finished.signal.addEventListener('abort', () => {
+      if (!wait.requested) acts.cancel(h, '已經處理')
+      keyboardAsks.delete(h.key)
+    }, { once: true })
+  }
   log('info', `connector: a command's choice in chat ${chat} asked in Onsen as an Action (${commandMenuKind(datas)}, ${ten.length} options; ${h.id})`)
   return true
 }
 /** a press in Onsen on a command's choice: what the Telegram tap on that button does (runControlCallback), then applied */
 async function applyKeyboardControl(ka: KeyboardAsk, h: Onsen.ActionHandle, c: Onsen.ActionControl): Promise<boolean> {
   const acts = onsenActions!
+  if (ka.wait) {
+    if (c.option_id !== SEND_NOW || !ka.sender || await acts.resolver(c.action_id) !== ka.sender) return false
+    if (!ka.wait.press()) return false
+    acts.applied(h, { at: new Date().toISOString() })
+    return true
+  }
   const idx = /^\d{1,2}$/.test(c.option_id) ? Number(c.option_id) - 1 : -1
   if (ka.ended || idx < 0 || idx >= ka.datas.length) { acts.cancel(h, ka.ended ? '這個選項已經按過了' : `不認得的選項 ${c.option_id}`); return false }
   ka.ended = true
   const here = ka.where                                                       // answered where the command was typed
-  const reply = (msg: string, opts?: ReplyOptions) => sendTextWithMaybeKeyboard(ka.chat, msg, opts?.keyboard, here)
+  const reply = (msg: string, opts?: ReplyOptions) => sendTextWithMaybeKeyboard(ka.chat, msg, opts?.keyboard, here, { sender: ka.sender, wait: opts?.wait })
   let ok = true
   try {
     const data = ka.datas[idx]!
@@ -590,7 +608,7 @@ async function reportCommands(): Promise<void> {
  *  one Action when it offers a choice (sendTextWithMaybeKeyboard → connectorAnswer); its receipt goes to the end and the answer is its response
  *  (handledHere). /clear's reply and choice: connectorClearHooks. false: no handler took it (it goes on to the session as a message) */
 async function connectorCommand(text: string, chat: string, ref: string, userId: string, user: string, topic: number | undefined, atIso?: string,
-  via?: string, item?: ItemRef, commandId?: string): Promise<boolean> {
+  via?: string, item?: ItemRef, commandId?: string, sender?: string): Promise<boolean> {
   const t = text.trim()
   if (!/^\/[A-Za-z]/.test(t)) return false
   const word = t.split(/\s+/)[0]!.toLowerCase()
@@ -600,7 +618,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   const stale = cmd === '/model' && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
   let notice = 0
   const reply = (msg: string, opts?: ReplyOptions) => {
-    const send = () => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
+    const send = () => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here, { sender, wait: opts?.wait })
     if (cmd !== '/model') return send()
     const idemKey = `c:${CONNECTOR_AGENT}:${chat}:model:${commandId || ref}:${stale ? 'stale' : ++notice}`
     // A claimed Item gets one attempt at the command, even when Onsen refuses its acknowledgement.
@@ -1088,8 +1106,9 @@ async function sendTextWithMaybeKeyboard(
   keyboardSpec?: InlineButton[][],
   /** lanes-topics: where it answers (the topic a command was typed in, the message a button was on); lanes off: ignored */
   where?: Lanes.TopicAsk,
+  recipient?: CommandRecipient,
 ): Promise<void> {
-  if (!tg) { await connectorAnswer(chatId, text, keyboardSpec, where); return }   // WO-197 segment 2: one Onsen message, or one Action
+  if (!tg) { await connectorAnswer(chatId, text, keyboardSpec, where, recipient); return }   // WO-197 segment 2: one Onsen message, or one Action
   const tf = where ? topicFields(where) : {}
   const ids = await tg.sendChunks(chatId, chunk(text, 4000, 'newline'), keyboardSpec, tf)   // a roamer: Telegram (roamer-telegram.ts)
   if (where) sentIn(chatId, ids, tf)
@@ -4852,7 +4871,7 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
     // message whose text is one), with today's handler; one it does not know goes on as a message
     const thread = CONNECTOR ? await connectorThreadOf(p, c, chat) : undefined
     if (CONNECTOR && (p.kind === 'command' || /^\/[A-Za-z]/.test(String(p.text ?? '').trim()))
-      && await connectorCommand(String(p.text ?? ''), chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id))) {
+      && await connectorCommand(String(p.text ?? ''), chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id), it.item?.from || p.from)) {
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} is a command; the connector handled it itself`)
       return { code: 200, json: { delivered: true, handled_here: true } }
