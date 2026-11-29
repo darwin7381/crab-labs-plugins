@@ -594,7 +594,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   const cmd = word.replace(/@\S+$/, '')
   if (cmd === '/model' && word !== cmd && word.slice(cmd.length + 1) !== (await bridgeBotName()).toLowerCase()) return false
   const here: Lanes.TopicAsk = { chat, ...(topic != null ? { topic } : {}) }
-  const stale = cmd === '/model' && via !== 'onsen' && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
+  const stale = cmd === '/model' && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
   let notice = 0
   const reply = (msg: string, opts?: ReplyOptions) => {
     if (cmd === '/model' && (stale || t.length > word.length) && !opts?.keyboard) {

@@ -26,6 +26,10 @@ beforeAll(async () => {
   for (const [i, cmd] of ['/model opus','/model@Fixture_Bot opus','/model haiku'].entries()) {
     onsen.put('adam','person_message',payload(901+i,cmd,i < 2 ? new Date(Date.now()-3600000).toISOString() : undefined), 'pm:' + (901+i))
   }
+  for (const [id, sent] of [[911, new Date(Date.now() - 3_600_000).toISOString()], [912, undefined]] as const) {
+    const web = { ...payload(id, '/model haiku', sent), via: 'web', client: null }
+    onsen.put('adam', 'person_message', web, 'pm:' + id)
+  }
   tg = await startTgDaemon(api, join(root,'tg'), Number(chat), env)
   const c = await tg.client()
   c.fallbackNotificationHandler = n => { if (n.method === 'notifications/claude/channel') received.push(String(n.params?.content)) }
@@ -34,9 +38,9 @@ beforeAll(async () => {
 }, 30000)
 afterAll(async () => { await inbox?.stop(); await tg?.stop(); api.stop(); inboxApi.stop(); onsen.stop() })
 
-test('the first pull acknowledges old bare, addressed and missing-time model commands with one refusal each', async () => {
-  expect(await until(() => onsen.inbox.slice(0,3).every(i => i.acked),15000)).toBe(true)
-  expect(messages()).toEqual([stale,stale,stale])
+test('the first pull acknowledges old or undated Telegram and web model commands with one refusal each', async () => {
+  expect(await until(() => onsen.inbox.length === 5 && onsen.inbox.every(i => i.acked),15000)).toBe(true)
+  expect(messages()).toEqual(Array(5).fill(stale))
   expect(received).toEqual([])
 },20000)
 
