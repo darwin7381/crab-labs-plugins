@@ -424,6 +424,11 @@ export function recipientNote(to: string, rec: unknown): string {
   if (r.state === 'waiting') return `${x} 的主線停在一個選單上等 Joey 按，按完之前看不到你的訊息；例行的事它的分身照常處理。`
   return ''
 }
+/** A peer's event ID is safe as an ordinary quote, including when Core knows the BTCC number. */
+export function peerEventRef(ref: string | number): string {
+  const id = String(ref).trim()
+  return /^\d+$/.test(id) ? 'mesh-' + id : id
+}
 export class OnsenSender {
   /** sent: stored (new or already there); not_pulling: stored while the recipient's daemon was not polling (queued); failed: not stored */
   readonly stats = { sent: 0, duplicate: 0, not_pulling: 0, failed: 0, last_error: null as string | null }
@@ -438,7 +443,7 @@ export class OnsenSender {
       // For an ordinary peer quote, store the recipient's event ID in that same write.
       const quote = kind === 'peer_call' && !refs?.call && payload.reply_to_id != null
         ? String(payload.reply_to_id).trim() : ''
-      if (quote) payload = { ...payload, reply_to_id: /^\d+$/.test(quote) ? 'mesh-' + quote : quote, no_reply: true }
+      if (quote) payload = { ...payload, reply_to_id: peerEventRef(quote), no_reply: true }
       const r = await this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
         ...(quote || facts.no_reply ? { no_reply: true } : {}) }, 10_000)
       const res = r?.status === 200 && Array.isArray(r.json?.results) ? r.json.results : null

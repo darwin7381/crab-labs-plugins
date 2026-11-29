@@ -87,7 +87,7 @@ import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, d
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities } from './entities.ts'
 import { FORWARDERS, bearerIdentity, cachedCredentialFile, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
-import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
+import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, peerEventRef, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
 import * as Onsen from './onsen-client.ts'
 import * as OnsenEdit from './onsen-edit.ts'
 import * as OnsenStatus from './onsen-status.ts'
@@ -2615,6 +2615,11 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     ...(extra?.turn_id && extra.urgency !== 'silent' ? { turn_id: String(extra.turn_id).slice(0, 120) } : {}) }   // WO-172: the turn it was sent in (Onsen 0.17.1
   // keeps payload.turn_id, a string of 1–120); not in the BTCC row. The main's sends with lanes off carry none: its inbox daemon has no tg daemon to ask
   if (pushUrl) {
+    const ref = extra?.quote ?? replyTo
+    if (ref != null && isMailboxInject(pushUrl)) {
+      payload.reply_to_id = peerEventRef(ref)
+      payload.no_reply = true
+    }
     try {
       const r = await fetch(pushUrl, {
         method: 'POST',
