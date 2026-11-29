@@ -2332,8 +2332,8 @@ async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, ti
 // A2A_LEGACY=0 in the machine config turns the old shapes off.
 const A2A_LEGACY = (process.env.A2A_LEGACY ?? '1').trim() !== '0'
 const fleetDeps: FleetDeps = {
-  call: (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) =>
-    sendToAgent(to, text, replyTo, noReply, op, 'call'),
+  call: (to, text, replyTo, noReply, op, call, quote) =>
+    sendToAgent(to, text, replyTo, noReply, op, 'call', { call, quote }),
   btcc: btccMail,
   core: coreFeed,
 }
@@ -2517,8 +2517,7 @@ async function laneDeliverMesh(n: { method: string; params: unknown }, verified?
 // Board ops room (戰情室, BTCC WO-35): OP-3 / 3 / slug. Tag-safe charset; BTCC resolves it.
 const OP_REF_RE = /^[A-Za-z0-9#-]{1,48}$/
 
-// `extra` is only ever passed with lanes on (002): thread / hop / sending-lane marker ride along
-// in the comms log and the /inject body, and `minted` reports the BTCC id + delivery outcome.
+// The quote is available with either lanes setting. Routed sends also carry the thread, hop and sending lane.
 type LaneSendExtra = { thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean) => void
   /** WO-157 (decision 1): a notice of the daemon's own (the router's interim, a thread-stop notice, the flood reply): the receiver records it only */
   urgency?: 'silent'
@@ -2640,7 +2639,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     const facts = { refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
       ...(extra?.call ? { call: extra.call } : {}) },                    // WO-175 item 2 (CONTRACT §4): a reply names the Call it answers; Onsen takes it before the BTCC number
       no_reply: !!noReply }
-    if (extra?.quote && !extra.call) payload.reply_to_id = await onsenSender!.quoteId(INBOX_SELF, target, extra.quote)
+    if (extra?.quote && !extra.call) payload.reply_to_id = extra.quote
     const o = await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
     recipient = o.recipient ?? null
     if (o.stored) delivery = o.pulling ? 'delivered' : 'queued'
@@ -4362,13 +4361,20 @@ const registry = new OnsenStatus.Registry({
   })() }),
 })
 
+function localLanesTokenOk(a: string | undefined): boolean {
+  if (!mcpToken || !a) return false
+  const got = Buffer.from(a), want = Buffer.from(`Bearer ${mcpToken}`)
+  return got.length === want.length && timingSafeEqual(got, want)
+}
+const sendLaneCall: NonNullable<Lanes.LanesDeps['meshSend']> = async (to, text, replyTo, noReply, extra, send) => {
+  let msgId: number | undefined, delivered = false
+  const body = send?.because ? `因為：${send.because}\n${text}` : text
+  const out = await sendToAgent(to, body, replyTo, noReply, undefined, 'call', { ...extra, minted: (id, ok) => { msgId = id; delivered = ok } })
+  return { text: out, msgId, delivered }
+}
+
 // 002 lanes wiring (inert unless GENESIS_LANES=1)
 if (Lanes.LANES_ON) {
-  const tokOk = (a: string | undefined) => {
-    if (!mcpToken || !a) return false
-    const got = Buffer.from(a), want = Buffer.from(`Bearer ${mcpToken}`)
-    return got.length === want.length && timingSafeEqual(got, want)
-  }
   Lanes.lanesInit({
     // WO-157 (Chiron 13:46Z): the one state source: the status record computed now (what goes to Onsen; WO-169: currentStatus()); null = no status here
     mainStatus: () => onsenStatusCompute ? onsenStatusCompute() : null,
@@ -4383,7 +4389,7 @@ if (Lanes.LANES_ON) {
     stateDir: STATE_DIR,
     notifySession: notifyStream,
     streamOpen: streamLive,
-    authOk: tokOk,
+    authOk: localLanesTokenOk,
     toolsChanged: (sid: string) => {      // 002m (LG1)
       for (const s of activeServers) if (serverSessionId.get(s) === sid && sseOpen.get(sid)) {
         void s.sendToolListChanged().catch(err => log('warn', `lanes: tools/list_changed to ${sid} failed: ${err}`))
@@ -4435,13 +4441,8 @@ if (Lanes.LANES_ON) {
     },   // WO-120: WallAlerts is the one sender of the main's usage-wall pushes; WO-141 follow-up: the lanes' wall reads it too (by: cleared_by)
     ...(INBOX_ONLY ? {
       meshSend: async (to, text, replyTo, noReply, extra, send) => {
+        if (!send || send.line === 'call') return sendLaneCall(to, text, replyTo, noReply, extra, send)
         let msgId: number | undefined, delivered = false
-        if (!send || send.line === 'call') {
-          // a call: the WO-99 call rail (tier 'call') with the lanes thread / hop / sending-lane marker; the receiver reads why it can't wait first (fleet-mail.ts)
-          const body = send?.because ? `因為：${send.because}\n${text}` : text
-          const out = await sendToAgent(to, body, replyTo, noReply, undefined, 'call', { ...extra, minted: (id, ok) => { msgId = id; delivered = ok } })
-          return { text: out, msgId, delivered }
-        }
         // lanes-golive (C2): mail and feed go through the agent-inbox tool's own rules (fleet-mail.ts), with this agent's credential; the tg daemon has
         // already run the lane checks. The hub's answer gives the id and whether it was stored or delivered.
         let got: { status: number; json: any } | null = null
@@ -5486,6 +5487,14 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       const pending = onsenInbox!.legacyPending()
       if (ONSEN_PULL_ON && !onsenPuller?.pausedForTake) pending.push('agent-inbox 等待舊 GET 確認走領')
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ member: INBOX_SELF, pending }))
+      return
+    }
+    if (INBOX_ONLY && !Lanes.LANES_ON && ONSEN_SEND_ON && u.pathname === '/lanes/send' && req.method === 'POST') {
+      if (!localLanesTokenOk(req.headers.authorization)) {
+        res.writeHead(403).end()
+        return
+      }
+      await Lanes.handleLaneSend(req, res, sendLaneCall, true)
       return
     }
     if (Lanes.LANES_ON && await Lanes.handleLanesHttp(u, req, res)) return

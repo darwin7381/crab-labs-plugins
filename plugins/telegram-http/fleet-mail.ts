@@ -258,7 +258,7 @@ function intId(v: unknown): number | null {
 /** WO-175 item 2 (Chiron 10:27Z): a call's reply_to names what it answers in any of the three forms an agent sees: a BTCC number, an event id (mesh-…),
  *  a delivery's did (m-…). Each is a reply alike: no `because`, marked no_reply; the router finds the Call from it (lanes.ts callAnswered) */
 export function isReplyRef(v: unknown): boolean {
-  return intId(v) != null || /^(mesh|m)-[A-Za-z0-9_-]{1,80}$/.test(String(v ?? '').trim())
+  return /^(?:[1-9]\d{0,17}|(?:mesh|m)-[\w-]{1,80}|item-[\w-]+-v\d+(?:-\w+)?)$/.test(String(v ?? '').trim())
 }
 
 function errText(r: { status: number; json: any }): string {
@@ -338,8 +338,9 @@ async function sendCall(args: Record<string, unknown>, deps: FleetDeps, legacySe
   if (args.line === 'call' && !has(args.because) && !answers) return text(BECAUSE_MISSING, true)
   if (!to || !message) return text(args.line === 'call' ? 'line=call 要填 to、because、text。' : 'call: to 和 text 都要填', true)
   const body = args.line === 'call' && has(args.because) ? `因為：${String(args.because).trim()}\n${message}` : message
+  const quote = !match?.call && isReplyRef(ref) ? String(ref).trim() : undefined
   const r = await deps.call(to, body, intId(ref) ?? undefined, answers || (args.line !== 'call' && args.no_reply === true), args.op ? String(args.op) : undefined, match?.call,
-    ...(match && !match.call ? [match.reply_to] : []))
+    ...(quote ? [quote] : []))
   return text(r, !SENT_RE.test(r))
 }
 

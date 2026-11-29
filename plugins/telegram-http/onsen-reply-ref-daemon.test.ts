@@ -15,12 +15,24 @@ import { until, freePort } from './test-fixtures/tg-daemon.ts'
 
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
 let oldOnsen = false, takeReady = true
-const sends: any[] = [], asked: any[] = []
+const sends: any[] = [], asked: any[] = [], callLookups: string[] = []
 let seq = 0
 const callOf: Record<string, string> = { 'item-known-v1': '9', '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
 let onsen: ReturnType<typeof Bun.serve>, tg: ReturnType<typeof Bun.serve>
 let root = '', port = 0, proc: { kill(): void; exited: Promise<number> } | null = null, client: Client | null = null
 const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
+
+function spawnInbox(listenPort: number, lanes: boolean) {
+  const home = join(root, 'home'), ws = join(root, 'ws'), stateDir = mkdtempSync(join(ws, 'inbox-'))
+  return Bun.spawn([process.execPath, '--no-env-file', '--preload', join(import.meta.dir, 'test-fixtures/item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
+    cwd: import.meta.dir,
+    env: { PATH: process.env.PATH ?? '', HOME: home, TMPDIR: root, GIT_ALLOW_PROTOCOL: 'file', CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(listenPort), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
+      MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: join(root, 'no-key'),
+      ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'adam', AGENT_INBOX_SELF: 'adam', GENESIS_LANES: lanes ? '1' : '0', LANES_AGENT: 'adam',
+      LANES_TG_PORT: String(tg.port), LANES_DIR: join(root, 'lanes'), MCP_TOKEN_DIR: join(root, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json') },
+    stdout: 'ignore', stderr: 'ignore',
+  })
+}
 
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), 'onsen-reply-ref-'))
@@ -29,6 +41,7 @@ beforeAll(async () => {
     if (req.headers.get('authorization') !== 'Bearer test-member') return Response.json({ detail: 'auth' }, { status: 401 })
     if (path === '/v1/calls') {
       const query = new URL(req.url).searchParams
+      callLookups.push(query.toString())
       if (query.get('caller') === 'eve' && query.get('recipient') === 'adam')
         return Response.json({ items: query.get('ref_value') === '701' ? [{ id: '61' }] : [] })
     }
@@ -53,18 +66,10 @@ beforeAll(async () => {
     }
     return Response.json({})
   } })
-  const home = join(root, 'home'), ws = join(root, 'ws'), stateDir = join(ws, '.agent-inbox-state')
-  for (const d of [home, ws, stateDir, join(root, 'tok')]) mkdirSync(d, { recursive: true })
+  for (const dir of ['home', 'ws', 'tok']) mkdirSync(join(root, dir), { recursive: true })
   writeFileSync(join(root, 'registry.json'), JSON.stringify({ chiron: { url: 'http://127.0.0.1:9/inject' }, eve: { url: 'http://127.0.0.1:9/inject' }, adam: { url: 'http://127.0.0.1:9/inject' } }))
   port = await freePort()
-  proc = Bun.spawn([process.execPath, '--no-env-file', '--preload', join(import.meta.dir, 'test-fixtures/item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
-    cwd: import.meta.dir,
-    env: { PATH: process.env.PATH ?? '', HOME: home, TMPDIR: root, GIT_ALLOW_PROTOCOL: 'file', CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
-      MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: join(root, 'no-key'),
-      ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'adam', AGENT_INBOX_SELF: 'adam', GENESIS_LANES: '1', LANES_AGENT: 'adam',
-      LANES_TG_PORT: String(tg.port), LANES_DIR: join(root, 'lanes'), MCP_TOKEN_DIR: join(root, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json') },
-    stdout: 'ignore', stderr: 'ignore',
-  })
+  proc = spawnInbox(port, true)
   if (!await until(async () => (await health())?.ok === true, 20000)) throw new Error('the agent-inbox daemon did not start')
   client = new Client({ name: 'reply-ref-main', version: '0' }, { capabilities: {} })
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`),
@@ -135,13 +140,37 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
 }, 30000)
 
 test('an ordinary quote links the original without filing a result on an unheld Call', async () => {
-  for (const [ref, wire] of [['702', 702], ['701', 'mesh-701'], ['item-93-v1', 'item-93-v1']] as const) {
+  for (const [ref, wire] of [['702', 'mesh-702'], ['701', 'mesh-701'], ['999999999999999999', 'mesh-999999999999999999'],
+    ['mesh-701', 'mesh-701'], ['m-prompt-8', 'm-prompt-8'], ['item-93-v1', 'item-93-v1']] as const) {
     const r = await client!.callTool({ name: 'send_to_agent', arguments: { line: 'call', to: 'eve', reply_to: ref, text: 'ordinary reply' } })
     expect(r.isError).not.toBe(true)
     expect(lastSend()).toMatchObject({ to: 'eve', no_reply: true, payload: { reply_to_id: wire, no_reply: true } })
     expect(lastSend().refs?.call).toBeUndefined()
+    expect((await laneSend({ to: 'eve', text: 'ordinary lane reply', reply_to: ref, no_reply: true })).delivered).toBe(true)
+    expect(lastSend()).toMatchObject({ no_reply: true, payload: { reply_to_id: wire, no_reply: true } })
+    expect(lastSend().refs?.call).toBeUndefined()
   }
+  expect(callLookups).toEqual([])
 })
+
+test('an inbox with lanes off accepts a quoted TG lane message with its loopback token', async () => {
+  const p = await freePort(), inbox = spawnInbox(p, false), base = `http://127.0.0.1:${p}`
+  const send = (fields: Record<string, unknown>, token = 'test-loopback') => fetch(base + '/lanes/send', {
+    method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    body: JSON.stringify({ to: 'eve', text: 'quote through paired inbox', line: 'call', no_reply: true, reply_to: '701', ...fields }),
+  })
+  try {
+    expect(await until(() => fetch(base + '/healthz').then(r => r.ok).catch(() => false), 20000)).toBe(true)
+    const before = sends.length
+    expect((await send({}, 'wrong')).status).toBe(403)
+    expect((await send({ call: '61' })).status).toBe(404)
+    expect((await send({ reply_to: null })).status).toBe(404)
+    expect(sends).toHaveLength(before)
+    expect((await (await send({})).json()).delivered).toBe(true)
+    expect(lastSend()).toMatchObject({ payload: { reply_to_id: 'mesh-701', no_reply: true }, no_reply: true })
+    expect(lastSend().refs?.call).toBeUndefined()
+  } finally { inbox.kill(); await inbox.exited }
+}, 30000)
 
 test('the paired sender can send new messages while a Call result waits for take confirmation', async () => {
   const before = sends.length

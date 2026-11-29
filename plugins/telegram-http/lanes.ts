@@ -48,7 +48,7 @@ import { sourceKindOf, memberStateOf } from './onsen-wake.ts'   // Onsen (WO-139
 import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previewOf, ticketOf, runOf, type KeyKind, type LastItem, type OnsenThreadEvent, type Sent, type ThreadRefs,
   type ThreadState, type ThreadView } from './lanes-threads.ts'
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
-import { FLEET_TOOLS, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, type CallReply } from './fleet-mail.ts'
+import { FLEET_TOOLS, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, isReplyRef, type CallReply } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
 import { createHash, randomBytes, randomUUID } from 'crypto'
@@ -5927,7 +5927,7 @@ function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: s
     const eventId = journal?.get('msg', ref)?.event ?? ref
     const event = events?.get(eventId)
     const number = event?.from?.toLowerCase() === peer ? event.btcc_msg_id : undefined
-    if (number || /^(?:[1-9]\d{0,17}|(?:mesh|m)-[\w-]{1,80}|item-[\w-]+-v\d+(?:-\w+)?)$/.test(ref))
+    if (number || isReplyRef(ref))
       return { reply_to: number || ref }
     throw new Error('reply_to 要填原訊息的編號、事件 ID 或投遞 ID。')
   }
@@ -5948,10 +5948,9 @@ export async function resolveMainCall(to: string, replyTo: unknown, explicitWork
   if (D?.role === 'tg') return mainCallReply(to, replyTo)
   const r = await peerCall(TG_PORT, '/lanes/call-answered', 'POST', { to, reply_to: replyTo, ...(explicitWork ? { explicit_work: true } : {}) })
   if (r?.error) throw new Error(String(r.error))
-  if (!r && String(replyTo ?? '').trim()) throw new Error('無法確認這段對話手上的 Call；請稍後再送。')
   const ref = String(r?.reply_to ?? replyTo ?? '').trim()
   if (ref && /^\d{1,18}$/.test(String(r?.call ?? ''))) return { reply_to: ref, call: String(r.call) }
-  return r?.reply_to && ref ? { reply_to: ref } : null
+  return isReplyRef(ref) ? { reply_to: ref } : null
 }
 /** The canonical Call for an explicitly quoted delivery. */
 export async function callForReply(to: string, replyTo: unknown): Promise<string | null> {
@@ -9050,6 +9049,25 @@ export const mainCommitmentCheck = (m: { msgId: unknown; to: string; text: strin
   promiseCheck({ who: 'main', to: m.to, text: m.text, ev: m.ev, thread: m.thread.thread, thread_from: m.thread.from, ref: m.msgId })
 
 // ================================================================== HTTP surface
+export async function handleLaneSend(req: IncomingMessage, res: ServerResponse, send: NonNullable<LanesDeps['meshSend']>, quotesOnly = false): Promise<void> {
+  const b = await readBody(req)
+  const replyTo = b.reply_to != null && /^\d+$/.test(String(b.reply_to)) ? Number(b.reply_to) : undefined
+  const line = lineOf(b.line)
+  // A TG lane can quote through its paired inbox even when only TG runs the router.
+  if (quotesOnly && (line !== 'call' || b.call != null || b.no_reply !== true || !isReplyRef(b.reply_to))) {
+    sendJson(res, 404, { error: 'only a quoted peer message is available with inbox lanes off' })
+    return
+  }
+  const r = await send(String(b.to ?? ''), String(b.text ?? ''), replyTo, b.no_reply === true,
+    { thread: b.thread, hop: Number(b.hop) || undefined, lane: b.lane, ...(b.owner ? { owner: String(b.owner).slice(0, 48) } : {}), ...(b.urgency === 'silent' ? { urgency: 'silent' as const } : {}),
+      ...(typeof b.turn_id === 'string' && b.turn_id ? { turn_id: b.turn_id.slice(0, 120) } : {}),          // WO-172: the turn the lane sends it in
+      ...(b.call != null && /^\d{1,18}$/.test(String(b.call)) ? { call: String(b.call) } :
+        isReplyRef(b.reply_to) && b.no_reply === true ? { quote: String(b.reply_to).trim() } : {}) },
+    line ? { line, ...Object.fromEntries(['title', 'ask', 'because', 'deadline', 'ref'].filter(k => typeof b[k] === 'string' && b[k]).map(k => [k, String(b[k])])),
+      ...(Array.isArray(b.touches) ? { touches: b.touches.map(String).slice(0, 5) } : {}) } : undefined)
+  sendJson(res, 200, r)
+}
+
 /** Returns true when the request was handled. Both roles; each endpoint checks its role. */
 export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   if (u.pathname === '/lane-mcp' && D.role === 'tg') { await handleLaneMcp(req, res); return true }
@@ -9188,17 +9206,8 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
   }
   if (D.role === 'inbox') {
     if (p === '/lanes/send' && req.method === 'POST') {
-      const b = await readBody(req)
-      const replyTo = b.reply_to != null && /^\d+$/.test(String(b.reply_to)) ? Number(b.reply_to) : undefined
-      const line = lineOf(b.line)
-      const r = await D.meshSend!(String(b.to ?? ''), String(b.text ?? ''), replyTo, b.no_reply === true,
-        { thread: b.thread, hop: Number(b.hop) || undefined, lane: b.lane, ...(b.owner ? { owner: String(b.owner).slice(0, 48) } : {}), ...(b.urgency === 'silent' ? { urgency: 'silent' as const } : {}),
-          ...(typeof b.turn_id === 'string' && b.turn_id ? { turn_id: b.turn_id.slice(0, 120) } : {}),          // WO-172: the turn the lane sends it in
-          ...(b.call != null && /^\d{1,18}$/.test(String(b.call)) ? { call: String(b.call) } :
-            typeof b.quote === 'string' && b.quote === b.reply_to && b.no_reply === true ? { quote: b.quote } : {}) },      // WO-175 item 2: the Call it answers (the router's callAnswered)
-        line ? { line, ...Object.fromEntries(['title', 'ask', 'because', 'deadline', 'ref'].filter(k => typeof b[k] === 'string' && b[k]).map(k => [k, String(b[k])])),
-          ...(Array.isArray(b.touches) ? { touches: b.touches.map(String).slice(0, 5) } : {}) } : undefined)
-      sendJson(res, 200, r); return true
+      await handleLaneSend(req, res, D.meshSend!)
+      return true
     }
     if (p === '/lanes/mail-waiting' && req.method === 'POST') {          // WO-128 (item 4): what waits on the main's decision, for the main's context
       await readBody(req)
