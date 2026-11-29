@@ -1,3 +1,10 @@
+## 1.59.19 — 2026-11-29 (the pin shows how many background sub-agents run)
+
+- **Background sub-agents are counted on the status pin** (Joey TG chiron:3246, 3250, 3253; `chiron/status-bg-agents` 8938d45, 17 commits from 1310d50; reviewed twice by Chiron, last `chiron/status-bg-agents-review2` 5d7ee4c = 8938d45 + a review doc): the pin starts with the status emoji plus a digit emoji for the running background agents (🔟 for ten or more); none, or the main offline, keeps the single emoji. The status record carries `background.agent_details`, which production Onsen accepts since 0.42.5 (Epeius, 05:20:41Z); the server checked the 0/1/2-agent pin text against 8938d45 word for word.
+- Accepted limit: a sub-agent woken again with SendMessage can drop from 1 to 0 for a while when its file arrives late (display only; the next restart corrects it).
+- Merged onto 1.59.18: one conflict in `server.ts` imports, both sides kept (`programRecord` + `BackgroundAgents` from this branch, `MainPaneBinding` / `ModelMain` from the model switch).
+- Daemon-only wave; no TUI restart.
+
 ## 1.59.18 — 2026-11-29 (/model from Telegram or Onsen switches the main's model reliably)
 
 - **A model switch is verified, not assumed** (Joey TG chiron:3148, 3161, 3182; `chiron/model-switch-min` af7b443, 23 commits, reviewed by Chiron on `chiron/model-switch-min-review4` 3b45752): a `/model` from Telegram or Onsen is sent once to the registered main's exact tmux pane (bound to its process; synchronized input refused), drives only a complete, identified model dialog, and the result is read from the main transcript's success record. That record is the one truth: it writes `model_override`; the registered `model` is left alone. A command sent before this daemon started is not replayed; a busy main or a quota dialog gets an answer instead of a guess. Rolling the version out changes no agent's model (0 keys sent at start).
