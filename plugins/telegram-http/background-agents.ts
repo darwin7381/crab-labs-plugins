@@ -10,36 +10,44 @@ class Sidecars {
   private directoryVersion = ''
   private byTool = new Map<string, string>()
   private byId = new Map<string, AgentMeta>()
-  private incomplete = new Set<string>()
+  private incomplete = new Map<string, { version: string; meta: AgentMeta | null }>()
 
   constructor(private readonly dir: string) {}
 
   get(id: string): AgentMeta | null {
     const known = this.byId.get(id)
     if (known) return known
+    const path = join(this.dir, `agent-${id}.meta.json`)
     try {
-      const { toolUseId, description } = JSON.parse(readFileSync(join(this.dir, `agent-${id}.meta.json`), 'utf8'))
-      const meta = { toolUseId, description: descriptionOf(description) }
-      if (typeof meta.toolUseId !== 'string') { this.incomplete.add(id); return meta }
-      this.byTool.set(meta.toolUseId, id)
-      this.byId.set(id, meta)
-      this.incomplete.delete(id)
+      const st = statSync(path), version = [st.ino, st.size, st.mtimeMs, st.ctimeMs].join(':')
+      const cached = this.incomplete.get(id)
+      if (cached?.version === version) return cached.meta
+      let meta: AgentMeta | null = null
+      try {
+        const { toolUseId, description } = JSON.parse(readFileSync(path, 'utf8'))
+        meta = { toolUseId: typeof toolUseId === 'string' ? toolUseId : undefined, description: descriptionOf(description) }
+      } catch { /* a concurrent writer may not have finished its JSON */ }
+      if (meta?.toolUseId) this.byTool.set(meta.toolUseId, id)
+      if (meta?.toolUseId && meta.description) {
+        this.byId.set(id, meta)
+        this.incomplete.delete(id)
+      } else this.incomplete.set(id, { version, meta })
       return meta
-    } catch { return null }
+    } catch { this.incomplete.delete(id); return null }
   }
 
   refresh(): void {
     try {
       const st = statSync(this.dir), version = [st.ino, st.mtimeMs, st.ctimeMs].join(':')
       if (version === this.directoryVersion) {
-        for (const id of this.incomplete) this.get(id)
+        for (const id of this.incomplete.keys()) this.get(id)
         return
       }
       this.directoryVersion = version
       const names = readdirSync(this.dir)
       for (const name of names) {
         const id = /^agent-([\w-]+)\.meta\.json$/.exec(name)?.[1]
-        if (id && !this.byId.has(id) && !this.get(id)) this.incomplete.add(id)
+        if (id) this.get(id)
       }
     } catch { /* the directory is created on the first child write */ }
   }

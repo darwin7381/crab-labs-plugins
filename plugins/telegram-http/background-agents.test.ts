@@ -244,3 +244,12 @@ test('two launch results identifying the same child and a queued human prompt', 
   s.add(delivered(notice('a')))
   expect(s.read()?.agents).toBe(0)
 })
+
+test('a sidecar can gain a description in place after its tool ID was already known', () => {
+  const s = session(dispatch('t', '')), sub = join(s.dir, 'main', 'subagents'), side = join(sub, 'agent-child.meta.json')
+  mkdirSync(sub, { recursive: true })
+  writeFileSync(side, JSON.stringify({ toolUseId: 't' }))
+  expect(s.read()?.agent_details[0]?.description).toBe('')
+  writeFileSync(side, JSON.stringify({ toolUseId: 't', description: 'ready' }))
+  expect(s.read()?.agent_details[0]?.description).toBe('ready')
+})
