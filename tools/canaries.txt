@@ -297,8 +297,8 @@ plugins/telegram-http/onsen-client.ts::export function forwardName(v: unknown): 
 plugins/telegram-http/onsen-client.ts::m.forward_from ? `轉傳自 ${forwardName(m.forward_from)}` : ''
 plugins/telegram-http/onsen-client.ts::let r = await this.call('POST', `/v1/actions/${h.id}/cancel`, { expected_version: h.version, reason: why, note: why })
 plugins/telegram-http/onsen-client.ts::if (a.expires_at) body.expires_at = a.expires_at
-plugins/telegram-http/server.ts::if (!tg) { await connectorAnswer(chatId, text, keyboardSpec, where); return }
-plugins/telegram-http/server.ts::async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk): Promise<void> {
+plugins/telegram-http/server.ts::if (!tg) { await connectorAnswer(chatId, text, keyboardSpec, where, recipient); return }
+plugins/telegram-http/server.ts::async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk, recipient?: CommandRecipient): Promise<void> {
 plugins/telegram-http/server.ts::function commandMenuKind(datas: string[]): string {
 plugins/telegram-http/server.ts::async function connectorCommand(text: string, chat: string, ref: string, userId: string, user: string, topic: number | undefined, atIso?: string,
 plugins/telegram-http/server.ts::async function runControlCallback(data: string, httpPort: string, reply: (msg: string, opts?: ReplyOptions) => Promise<void>): Promise<void> {
@@ -327,7 +327,7 @@ plugins/telegram-http/onsen-client.ts::const xnote = a.expires_at && !a.resolved
 plugins/telegram-http/onsen-client.ts::export const EXPIRY_NOTE_MAX = 2000
 plugins/telegram-http/server.ts::expires_at: new Date(until).toISOString(), expiry_note: CLEAR_NOT_PRESSED }
 plugins/telegram-http/server.ts::const COMMAND_NOT_CHOSEN = '沒選：沒有更動'
-plugins/telegram-http/server.ts::    expiry_note: COMMAND_NOT_CHOSEN },
+plugins/telegram-http/server.ts::    expiry_note: wait ? '已經處理' : COMMAND_NOT_CHOSEN },
 plugins/telegram-http/onsen-connector-seg2-daemon.test.ts::at 5 s (and after) no cancel comes from the daemon
 plugins/telegram-http/onsen-actions.test.ts::Onsen 0.36.0: expiry_note goes with expires_at on an open Action, one line, 2000 characters at most
 plugins/telegram-http/test-fixtures/onsen-standin.ts::Onsen 0.36.0 (onsen_actions.py create): expiry_note only with state open and expires_at
@@ -336,7 +336,7 @@ plugins/telegram-http/server.ts::if (!h.id) { ca.done = true; clearAsks.delete(h
 plugins/telegram-http/onsen-connector-seg2-daemon.test.ts::the reply sentence is the Action's body; no Onsen message for it
 plugins/telegram-http/onsen-connector-seg2-daemon.test.ts::4b. /clear with no Action (Onsen refused it)
 plugins/telegram-http/test-fixtures/onsen-standin.ts::if (st.actionRefuse?.[who]) return
-plugins/telegram-http/server.ts::if (await keyboardAsk(chat, text, btns, where)) return
+plugins/telegram-http/server.ts::if (await keyboardAsk(chat, text, btns, where, recipient)) return
 plugins/telegram-http/server.ts::text = `${text}\n${choiceNotOffered(text)}`
 plugins/telegram-http/server.ts::function choiceNotOffered(text: string): string {
 plugins/telegram-http/server.ts::Onsen did not make the Action (${h.state}); the answer sent as a message
