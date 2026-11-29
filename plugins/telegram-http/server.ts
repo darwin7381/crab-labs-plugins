@@ -171,7 +171,7 @@ function requireLocalBotToken(): void {
     process.exit(1)
   }
 }
-if (!ONSEN_TAKE_ON || takeReason) requireLocalBotToken()
+if (!ONSEN_TAKE_ON) requireLocalBotToken()
 const INBOX_DIR = join(STATE_DIR, 'inbox')
 /** WO-189: the files of Joey's Onsen messages taken into INBOX_DIR, by their attachment_file_id (onsen:<file id>): download_attachment answers with them */
 const onsenSaved = new Map<string, string>()
@@ -392,7 +392,7 @@ function meshAuth(url: string | null = null): Record<string, string> {
 let takeMode: TakeMode | undefined
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
   dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER,
-  canSync: ONSEN_TAKE_ON && !takeReason ? () => takeMode?.spoolReady === true : undefined, takingItems: () => takeModeActive(takeMode), record: Onsen.recordFor(process.env, ONSEN_AGENT),
+  canSync: ONSEN_TAKE_ON ? () => takeMode?.canReceive === true : undefined, takingItems: () => takeModeActive(takeMode), record: Onsen.recordFor(process.env, ONSEN_AGENT),
   credential: () => credentialFor(ONSEN_BASE, () => readCredentialFile(telegramMeshFile)), credentialWhere: ONSEN_CRED_FILE || telegramMeshFile, log,
   joeyChat: () => { try { return String(loadAccess().allowFrom[0] ?? '') } catch { return '' } },
 })
@@ -404,7 +404,7 @@ let itemClaims: Claims | undefined
 let registryStatusChanged: (() => void) | undefined
 let connectorReady = false
 if (ONSEN_TAKE_ON) {
-  if (takeReason) log('info', `onsen take: staying on pull: ${takeReason}`)
+  if (takeReason) log('warn', `onsen take: unavailable: ${takeReason}`)
   else if (onsen) {
     takeMode = new TakeMode(ONSEN_AGENT, (m, p, b, t, h, signal) => onsen.request(m, p, b, t, h, signal),
       async canReceive => {
@@ -420,14 +420,16 @@ if (ONSEN_TAKE_ON) {
         // A roamer has no lanes: its receipts, self Items, keepwarm and pull timers do not exist.
         if (canReceive) {
           if (!ROAMER) { Lanes.retireItemReceipts(); Lanes.resumeSelfItems() }
-          if (connectorReady) { itemClaims!.start(); itemPeek!.reset() }
+          if (connectorReady) {
+            itemClaims!.start(); itemPeek!.reset()
+            if (!ROAMER) void reportCommands().catch(() => {})
+          }
           takeKeepwarm?.start(); void takeKeepwarm?.run()
         } else { itemPeek!.stop(); takeKeepwarm?.stop() }
         if (!ROAMER) Lanes.deliveryModeChanged()
         registryStatusChanged?.()
       }, (line, level = 'info') => log(level, line), { stateDir: STATE_DIR })
-    takeMode.beforeFirstTake = async fromPull => {
-      if (fromPull) onsen.markPullSpool()
+    takeMode.beforeFirstTake = async () => {
       const pending = onsen.legacyPending()
       if (!ROAMER && OnsenInbound.hasInboxPartner(process.env)) {
         const inbox = await Lanes.inboxGet('/onsen/legacy-pending')
@@ -439,7 +441,7 @@ if (ONSEN_TAKE_ON) {
     itemClaims = new Claims(join(STATE_DIR, 'onsen', 'claims.json'), onsen, ROAMER ? () => itemPeek!.reset() : Lanes.offerMissed, () => registryStatusChanged?.(),
       takeMode.now, ROAMER ? undefined : Lanes.unboundOutcome, t => roamerItems?.stateOf(t))
     if (ROAMER) itemClaims.upgradeCarrier(machineName() + '/' + ONSEN_AGENT, takeMode.connector)
-    if (ROAMER && itemClaims.carriedBy(takeMode.connector)) CONNECTOR = onsen.cfg.record = takeMode.observationRequired = true
+    if (ROAMER && itemClaims.carriedBy(takeMode.connector)) CONNECTOR = onsen.cfg.record = true
     onsen.watchItemReports(line => itemClaims!.replay(line), (line, ok, row) => {
       itemClaims!.acknowledged(line, ok, row)
       // The spool advances its cursor after this callback. A waiting lane can take as soon as it drains.
@@ -463,8 +465,8 @@ if (onsen) onsen.mayWithdrawKeepwarm = row => takeKeepwarm?.mayWithdraw(row) ===
 const pendingDrain = ROAMER && itemClaims?.pollOffset != null
 if (ROAMER && takeMode && !pendingDrain) await takeMode.probe()
 // A take-only roamer may wait for the operator to drain its old spool without a local bot.
-if (ROAMER && !(takeMode?.active && takeMode.checking && !pendingDrain)) requireLocalBotToken()
-tg = ROAMER && !CONNECTOR && TOKEN
+if (pendingDrain) requireLocalBotToken()
+tg = ROAMER && !CONNECTOR && TOKEN && (!ONSEN_TAKE_ON || pendingDrain)
   ? new (await import('./roamer-telegram.ts')).RoamerTelegram({ token: TOKEN!, handover: itemClaims, ...(process.env.TELEGRAM_API_ROOT ? { apiRoot: process.env.TELEGRAM_API_ROOT } : {}), log })
   : null
 if (pendingDrain) await takeMode!.probe()
@@ -671,7 +673,7 @@ async function applyKeyboardControl(ka: KeyboardAsk, h: Onsen.ActionHandle, c: O
  *  /start and /help itself); at start and whenever the agent is named. The menu order is the bridge's (bot-menu.ts) */
 let commandsPut = '', commandsTriedAt = 0
 async function reportCommands(): Promise<void> {
-  if (!onsen) return
+  if (!onsen || onsen.cfg.canSync?.() === false) return
   commandsTriedAt = Date.now()
   const commands = botMenu().filter(c => c.command !== 'start' && c.command !== 'help')
     .map(c => ({ name: c.command, description: String(c.description).replace(/\s+/g, ' ').trim().slice(0, 256) || c.command }))
@@ -3120,7 +3122,7 @@ if (takeMode && !ROAMER || INBOX_ONLY && keepwarmMode() !== 'off') {   // a roam
     name: takeMode?.member ?? INBOX_SELF,
     stateDir: STATE_DIR,
     take: takeMode && onsen ? { mode: takeMode, write: write => onsen.recordItemWrite(write) } : undefined,
-    mode: () => takeMode?.active ? 'live' : takeMode || onsenPuller?.pausedForTake ? 'off' : keepwarmMode(),
+    mode: () => takeMode?.canReceive ? 'live' : ONSEN_TAKE_ON || onsenPuller?.pausedForTake ? 'off' : keepwarmMode(),
     projectsDir: () => (process.env.KEEPWARM_PROJECTS_DIR || '').trim() || TRANSCRIPT_DIR,
     // lanes-golive (C4): with lanes on the main's transcript by its session id (lane transcripts share the dir); lanes off: the newest, as before
     ...(Lanes.LANES_ON ? { transcript: () => Lanes.mainTranscriptFile((process.env.KEEPWARM_PROJECTS_DIR || '').trim() || TRANSCRIPT_DIR) } : {}),
@@ -4089,7 +4091,7 @@ function permissionAnswer(reqId: string, behavior: 'allow' | 'deny', senderId: s
 // WO-197 final (1.59.0): a roamer starts its update handlers and its long poll (roamer-telegram.ts) here, once everything they call is defined; a
 // connector has neither: at start it reports the commands it takes to Onsen (CONTRACT §7d 「指令」), and again a minute later while Onsen has not taken
 // them. The agent-inbox daemon has no Telegram at all
-if (tg) {
+if (tg && !ONSEN_TAKE_ON) {
   const host: RoamerHost = {
     log, stateDir: STATE_DIR, inboxDir: INBOX_DIR, httpPort: String(HTTP_PORT), staticAccess: STATIC,
     loadAccess, readAccessFile, saveAccess: a => saveAccess(a as Access), shuttingDown: () => shuttingDown, botMenu,
@@ -4614,11 +4616,11 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
   // /v1/members/<agent>/observation with the credential of /status/batch, as the record is handed out (feed) when it changed, else every 15 s (the
   // record computed again); one in flight, the newest after it, nothing queued, no spool. ONSEN_OBSERVATION lists the agent (re-read as JEV_SCREEN)
   const obsExceptions = join(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), 'run', 'screen-exceptions.jsonl')
-  const obsPut = new ObservationPut({ agent: ONSEN_AGENT, on: () => takeMode?.observationRequired || switchOn(liveSetting('ONSEN_OBSERVATION'), ONSEN_AGENT),
+  const obsPut = new ObservationPut({ agent: ONSEN_AGENT, on: () => ONSEN_TAKE_ON ? takeMode?.canReceive === true : switchOn(liveSetting('ONSEN_OBSERVATION'), ONSEN_AGENT),
     put: async (body, timeoutMs) => {
       const r = await onsen.putBytes(`/v1/members/${encodeURIComponent(ONSEN_AGENT)}/observation`, new TextEncoder().encode(JSON.stringify(body)), 'application/json', timeoutMs,
         body.connector ? { 'Idempotency-Key': randomBytes(16).toString('hex') } : undefined)
-      if (body.connector && r?.status === 409 && r.json?.error?.code === 'not_current_connector') takeMode?.pause('not_current_connector', 45_000)
+      if (body.connector && r?.status === 409 && r.json?.error?.code === 'not_current_connector') takeMode?.unconfirmed(r)
       return r
     },
     refresh: () => { try { feed(compute()) } catch (e) { log('warn', `onsen: status: ${e}`) } },
@@ -4632,7 +4634,7 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
     if (takeMode?.canReceive) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.renewable(ROAMER || notificationHealth().main_stream) })
     lastView = pub; lastObservation = r.observation
     status.update(pub)
-    if (!takeMode?.checking) obsPut.update(r.observation)                                          // WO-180: the same point, the same object (sent only if it changed or the beat is due)
+    obsPut.update(r.observation)                                          // WO-180: the same point, the same object (sent only if it changed or the beat is due)
     screenStatus?.programChanged(v)
     // the Esc wrap-up reads the record when it changes, not only at its 2 s tick (WO-169 criterion 4: the next item within 2 s of an interruption seen).
     // WO-177 一: and M1 offers what it held the moment the record says the main can take it: the edge is the member state (decideWake's: a wall or a

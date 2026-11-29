@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { TakeMode } from './onsen-take.ts'
+import { isTakePage, type TakeMode } from './onsen-take.ts'
 
 export const claudeSessionId = (id?: string | null): boolean =>
   !!id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
@@ -125,16 +125,9 @@ export class ItemPeek {
       if (this.changedAfter) q.set('changed_after', this.changedAfter)
       if (this.page) q.set('cursor', this.page)
       this.request = new AbortController()
-      const r = await this.mode.req('GET', this.mode.path + '?' + q, undefined, 35_000, undefined, this.request.signal)
+      const r = await this.mode.req('GET', this.mode.path + '?' + q, undefined, 35_000, undefined, this.request.signal).catch(() => null)
       if (g !== this.generation || !this.mode.canReceive) return
-      if (r?.status === 409) {
-        const why = r.json?.error?.code
-        if (why === 'not_take_member' || why === 'not_current_connector') {
-          this.mode.pause(why, why === 'not_current_connector' ? 45_000 : 60_000)
-          return
-        }
-      }
-      if (r?.status !== 200 || !Array.isArray(r.json.items) || typeof r.json.changed_after !== 'string' || !r.json.changed_after) { delay = 2000; return }
+      if (!isTakePage(r)) { this.mode.unconfirmed(r); return }
       const known = this.index()
       let queued = false
       // Later pages can miss rows committed since page one. Resume from page one's token.

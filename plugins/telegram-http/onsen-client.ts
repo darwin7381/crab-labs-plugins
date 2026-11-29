@@ -720,7 +720,7 @@ export class OnsenClient {
       offset = lines[lines.length - 1]!.end
     }
   }
-  markPullSpool(): void {
+  private markPullSpool(): void {
     try { this.priorSpoolEnd = statSync(this.spool).size }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
   }
@@ -866,7 +866,12 @@ export class OnsenClient {
     this.linesFile = join(cfg.dir, 'lines.json')
     this.itemWrites = new ItemWrites(join(cfg.dir, 'item-ids'), cfg.agent, (...args) => this.request(...args))
   }
-  private get f(): typeof fetch { return this.cfg.fetch ?? fetch }
+  private fetchCore(url: string, init: RequestInit): Promise<Response> {
+    // Recheck at dispatch as well as at the start of sync: a pause can arrive between two writes.
+    if (init.method && init.method !== 'GET' && this.cfg.canSync?.() === false)
+      return Promise.reject(new Error('waiting for take confirmation'))
+    return (this.cfg.fetch ?? fetch)(url, init)
+  }
 
   // ---------------------------------------------------------------- recording (the send path: never throws, never waits)
   recordMessage(item: OnsenItem): void { this.append({ k: 'm', r: item }) }
@@ -907,7 +912,7 @@ export class OnsenClient {
     const headers: Record<string, string> = { Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}`, 'Content-Type': type,
       'Idempotency-Key': o.key.slice(0, 200), ...(o.name && headerName(o.name) ? { 'X-File-Name': headerName(o.name) } : {}) }
     try {
-      const r = await this.f(`${this.cfg.base}/v1/files`, { method: 'POST', headers, body: bytes, signal: AbortSignal.timeout(timeoutMs) })
+      const r = await this.fetchCore(`${this.cfg.base}/v1/files`, { method: 'POST', headers, body: bytes, signal: AbortSignal.timeout(timeoutMs) })
       let json: any = null
       try { json = await r.json() } catch {}
       const d = json?.data ?? json
@@ -1257,7 +1262,7 @@ export class OnsenClient {
     if (method === 'POST') return this.post(path, body ?? {}, cred, timeoutMs, headers)
     if (method === 'PUT') return this.put(path, body ?? {}, cred, timeoutMs)      // WO-197: the connector's edit (PUT /v1/messages/<id>)
     const timeout = AbortSignal.timeout(timeoutMs)
-    const r = await this.f(`${this.cfg.base}${path}`, { method, headers: this.headers(cred, headers), body: method === 'DELETE' ? JSON.stringify(body) : undefined,
+    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method, headers: this.headers(cred, headers), body: method === 'DELETE' ? JSON.stringify(body) : undefined,
       signal: cancel ? AbortSignal.any([cancel, timeout]) : timeout })
     let json: any = null
     try { json = await r.json() } catch {}
@@ -1267,7 +1272,7 @@ export class OnsenClient {
   async putBytes(path: string, bytes: Uint8Array, contentType: string, timeoutMs = 20_000, headers?: Record<string, string>): Promise<{ status: number; json: any } | null> {
     const cred = this.cfg.credential()
     if (!cred) return null
-    const r = await this.f(`${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, { 'Content-Type': contentType, ...headers }), body: bytes, signal: AbortSignal.timeout(timeoutMs) })
+    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, { 'Content-Type': contentType, ...headers }), body: bytes, signal: AbortSignal.timeout(timeoutMs) })
     let json: any = null
     try { json = await r.json() } catch {}
     return { status: r.status, json }
@@ -1281,7 +1286,7 @@ export class OnsenClient {
     if (u.origin !== b.origin || !u.pathname.startsWith(`${b.pathname.replace(/\/+$/, '')}/`)) throw new Error("not Onsen's own address")
     const cred = this.cfg.credential()
     if (!cred) return null
-    const r = await this.f(u.toString(), { headers: { Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}` }, signal: AbortSignal.timeout(timeoutMs) })
+    const r = await this.fetchCore(u.toString(), { headers: { Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}` }, signal: AbortSignal.timeout(timeoutMs) })
     const mime = r.headers.get('content-type')
     if (!r.ok) { try { await r.body?.cancel() } catch {} return { status: r.status, bytes: null, mime } }
     const len = Number(r.headers.get('content-length') ?? NaN)
@@ -1292,14 +1297,14 @@ export class OnsenClient {
   }
   /** WO-175: a JSON PUT with this agent's credential (a Call's state) */
   private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
-    const r = await this.f(`${this.cfg.base}${path}`, { method: 'PUT', redirect, headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
+    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'PUT', redirect, headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
     const raw = await r.text()
     let json: any = null
     try { json = JSON.parse(raw) } catch { if (!r.ok) json = { error: raw } }
     return { status: r.status, json }
   }
   private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>): Promise<{ status: number; json: any }> {
-    const r = await this.f(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
+    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
     let json: any = null
     try { json = await r.json() } catch {}
     return { status: r.status, json }
@@ -1387,6 +1392,7 @@ export class OnsenClient {
     finally { if (this.resultPuts.get(id) === put) this.resultPuts.delete(id) }
   }
   private async pass(): Promise<void> {
+    if (this.cfg.canSync?.() === false) return
     const fifo = this.unsent()
     const todo = this.itemReports ? [...this.pendingReports(), ...fifo] : fifo
     if (!todo.length) {
@@ -1405,6 +1411,7 @@ export class OnsenClient {
     }
     let i = 0
     while (i < todo.length) {
+      if (this.cfg.canSync?.() === false) return
       const t = todo[i]!
       if (!t.line) { this.reject(t.raw.slice(0, 2000), 'unreadable spool line'); this.writeCursor(t.end); i++; continue }
       if (t.line.k === 'l' || t.line.k === 'u') {
@@ -1880,7 +1887,7 @@ export class OnsenClient {
     return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound }, why, joey)
   }
   private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
-    const r = await this.f(`${this.cfg.base}${path}`, { redirect, headers: this.headers(cred, { 'X-Onsen-Via': via }), signal: AbortSignal.timeout(timeoutMs) })
+    const r = await this.fetchCore(`${this.cfg.base}${path}`, { redirect, headers: this.headers(cred, { 'X-Onsen-Via': via }), signal: AbortSignal.timeout(timeoutMs) })
     let json: any = null
     try { json = await r.json() } catch (e) {
       if (r.ok && !(e instanceof SyntaxError)) throw e   // a successful lookup can still time out reading the body

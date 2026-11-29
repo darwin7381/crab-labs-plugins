@@ -34,13 +34,21 @@ export function takeRefusal(o: { inbox: boolean; roamer: boolean; targetRouting?
   if (!o.observation) return 'ONSEN_OBSERVATION is off'
 }
 
+type ModeReply = { status: number; json: any }
+export function isTakePage(r: ModeReply | null): r is ModeReply & { status: 200 } {
+  return r?.status === 200 && Array.isArray(r.json?.items) && typeof r.json.changed_after === 'string' && !!r.json.changed_after
+}
+
+function modeError(r: ModeReply | null): string | undefined { return r?.json?.error?.code ?? r?.json?.detail?.code }
+
 /** The connector parameter distinguishes this probe from a normal member inbox read. */
-export async function deliveryMode(req: ActionReq, path: string, connector: string, active = false) {
+export async function deliveryMode(req: ActionReq, path: string, connector: string) {
   const r = await req('GET', path + '?' + new URLSearchParams({ limit: '1', connector }), undefined, 5000).catch(() => null)
-  const code = r?.json?.error?.code ?? r?.json?.detail?.code
-  const mode = r?.status === 200 ? 'take' : r?.status === 409 && code === 'not_current_connector' ? 'not_current_connector'
-    : !active || (r?.status === 409 && code === 'not_take_member') ? 'pull' : 'unavailable'
-  return { mode, take: mode === 'take', status: r?.status, asOf: Date.parse(r?.json?.as_of) }
+  const code = modeError(r)
+  // Only a successful connector listing carries the take cursor. A plain member listing cannot authorize a write.
+  const take = isTakePage(r)
+  const mode = take ? 'take' : r?.status === 409 && code === 'not_current_connector' ? 'not_current_connector' : 'unavailable'
+  return { mode, take, response: r, status: r?.status, asOf: Date.parse(r?.json?.as_of) }
 }
 
 export type ItemRequest = OnsenClient['request']
@@ -52,17 +60,14 @@ export class TakeMode {
   readonly path: string
   readonly connector: string
   checking = true
-  active = false  // member delivery mode; pausing this connector does not switch the member to pull
-  observationRequired = false
+  active = true  // This copy uses take routing even while it waits for permission to receive or send.
   private stopped = false
   private timer?: ReturnType<typeof setTimeout>
   private reason = ''
-  beforeFirstTake?: (fromPull: boolean) => Promise<string[]>
-  private confirmedPull = false
+  beforeFirstTake?: () => Promise<string[]>
   private inspected = false
   private readonly inspectionFile?: string
-  get spoolReady(): boolean { return this.confirmedPull || this.active && this.inspected }
-  private readonly modeFile?: string
+  private modeFile?: string
   private offset = 0
   readonly now = () => Date.now() + this.offset
 
@@ -76,56 +81,34 @@ export class TakeMode {
       this.inspectionFile = join(machine.stateDir, 'onsen', 'take-preflight')
       try { this.inspected = readFileSync(this.inspectionFile, 'utf8') === member }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
-      try { this.active = readFileSync(this.modeFile, 'utf8') === member }
-      catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
     }
-  }
-
-  private rememberMode(take: boolean): void {
-    if (this.active === take) return
-    if (this.modeFile) {
-      const tmp = this.modeFile + '.' + process.pid
-      writeFileSync(tmp, take ? this.member : '', { mode: 0o600 })
-      renameSync(tmp, this.modeFile)
-    }
-    this.active = take
   }
 
   get canReceive(): boolean { return this.active && !this.checking && !this.stopped && !this.reason }
 
   async probe(): Promise<void> {
-    const probe = await deliveryMode(this.req, this.path, this.connector, this.active)
     if (this.stopped) return
-    this.checking = false
-    const fromPull = this.confirmedPull
-    this.confirmedPull = probe.mode === 'pull' && [400, 404, 409].includes(probe.status ?? 0)
-    if (probe.mode === 'not_current_connector') {
-      this.rememberMode(true)
-      this.pause(probe.mode, 45_000)
+    this.checking = true
+    const probe = await deliveryMode(this.req, this.path, this.connector)
+    if (this.stopped) return
+    if (!probe.take) {
+      this.unconfirmed(probe.response)
       return
     }
-    if (probe.mode === 'unavailable') {
-      if (probe.status === 401 || probe.status === 403) this.log('onsen take: ' + this.connector + ' mode probe HTTP ' + probe.status + ', retry in 60s', 'error')
-      this.pause('mode probe unavailable', 60_000)
-      return
-    }
-    this.rememberMode(probe.take)
-    if (!this.active) {
-      if (this.confirmedPull && this.inspected) {
-        if (this.inspectionFile) unlinkSync(this.inspectionFile)
-        this.inspected = false
-      }
-      this.pause('mode probe: ' + (probe.status ? 'HTTP ' + probe.status : 'no response'), 60_000)
-      return
+    // Keep the marker for rollback to a previous v2 copy. This process always probes for itself.
+    if (this.modeFile) {
+      const tmp = this.modeFile + '.' + process.pid
+      writeFileSync(tmp, this.member, { mode: 0o600 })
+      renameSync(tmp, this.modeFile)
+      this.modeFile = undefined
     }
     if (!this.inspected) {
-      this.checking = true
       try {
-        const pending = await this.beforeFirstTake?.(fromPull) ?? []
+        const pending = await this.beforeFirstTake?.() ?? []
         if (this.stopped) return
         if (pending.length) {
-          this.log('舊路仍有在途：' + pending.join('、') + '；60 秒後再檢查', 'warn')
-          this.pause('等待舊版完成在途', 60_000)
+          this.log('舊路仍有在途：' + pending.join('、') + '；由 Chiron 逐筆決定，60 秒後再檢查', 'warn')
+          this.pause('等待 Chiron 逐筆決定舊路在途', 60_000)
           return
         }
         if (this.inspectionFile) {
@@ -139,23 +122,30 @@ export class TakeMode {
         this.pause('等待首切檢查', 60_000)
         return
       }
-      this.checking = false
     }
+    this.checking = false
     if (Number.isFinite(probe.asOf)) this.offset = probe.asOf - Date.now()
     clearTimeout(this.timer)
     this.timer = undefined
     this.reason = ''
-    this.observationRequired = true
     this.log('onsen take: started ' + this.connector)
     try { await this.changed(true) }
     catch (e) { this.pause('could not start ' + this.connector + ': ' + e, 60_000) }
   }
 
-  pause(reason: string, ms: number): void {
+  unconfirmed(r: ModeReply | null): void {
+    const code = modeError(r)
+    const why = r ? 'HTTP ' + r.status + (code ? ' ' + code : '') : 'no response'
+    const delay = r?.status === 409 && code === 'not_current_connector' ? 45_000 : 60_000
+    this.pause('mode probe: ' + why + ', retry in ' + delay / 1000 + 's', delay, 'warn')
+  }
+
+  pause(reason: string, ms: number, level: 'info' | 'warn' = 'info'): void {
     if (this.stopped) return
+    this.checking = true
+    if (level === 'warn' || reason !== this.reason) this.log('onsen take: ' + reason, level)
     if (this.reason === reason && this.timer) return
     if (reason !== this.reason) {
-      this.log('onsen take: ' + reason)
       this.reason = reason
       this.changed(false)
     }
