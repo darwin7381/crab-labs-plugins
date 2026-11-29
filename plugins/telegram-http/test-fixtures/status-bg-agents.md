@@ -20,6 +20,66 @@ Sonn 的工作區 `.claude/workspace-telegram` 對應到 `-Users-btai--claude-wo
 
 三筆 observation 的 `shells`、`tasks`、`monitors` 都是 0。前兩筆的 `agent_details` 均為 `[{"description":"核對背景紀錄","last_activity_at":"2026-11-29T06:16:03.681Z"}]`。交回後省略該欄位。
 
+<details>
+<summary>本機 Onsen 收到的三筆完整 observation，順序同上表</summary>
+
+```json
+[
+  {
+    "presence": "online",
+    "presence_reason": null,
+    "lifecycle": "ready",
+    "main_session_id": "main",
+    "sessions": [{"id": "main", "kind": "main", "thread_id": null, "activity": "idle", "activity_since": "2026-11-29T06:16:59.307Z", "turn": null, "doing": null, "blockers": [], "last_turn": {"id": "turn-1795932962977", "outcome": "done", "ended_at": "2026-11-29T06:16:03.110Z"}}],
+    "background": {"shells": 0, "monitors": 0, "tasks": 0, "agents": 1, "agent_details": [{"description": "核對背景紀錄", "last_activity_at": "2026-11-29T06:16:03.681Z"}]},
+    "queue": {"pending": 0, "unread_by_member": 0},
+    "last_activity_at": "2026-11-29T06:16:03.681Z",
+    "reported_at": "2026-11-29T06:16:59.307Z",
+    "evidence": {"source": "classifier", "confidence": 0.99}
+  },
+  {
+    "presence": "online",
+    "presence_reason": null,
+    "lifecycle": "ready",
+    "main_session_id": "main",
+    "sessions": [{"id": "main", "kind": "main", "thread_id": null, "activity": "running", "activity_since": "2026-11-29T06:17:20.061Z", "turn": {"id": "turn-1795933039654", "started_at": "2026-11-29T06:17:19.654Z", "trigger": {"kind": "other"}}, "doing": {"kind": "tool", "tool": "Bash", "since": "2026-11-29T06:17:19.699Z"}, "blockers": [], "last_turn": {"id": "turn-1795932962977", "outcome": "done", "ended_at": "2026-11-29T06:16:03.110Z"}}],
+    "background": {"shells": 0, "monitors": 0, "tasks": 0, "agents": 1, "agent_details": [{"description": "核對背景紀錄", "last_activity_at": "2026-11-29T06:16:03.681Z"}]},
+    "queue": {"pending": 0, "unread_by_member": 0},
+    "last_activity_at": "2026-11-29T06:17:19.782Z",
+    "reported_at": "2026-11-29T06:17:20.061Z",
+    "evidence": {"source": "classifier", "confidence": 0.99}
+  },
+  {
+    "presence": "online",
+    "presence_reason": null,
+    "lifecycle": "ready",
+    "main_session_id": "main",
+    "sessions": [{"id": "main", "kind": "main", "thread_id": null, "activity": "idle", "activity_since": "2026-11-29T06:17:37.560Z", "turn": null, "doing": null, "blockers": [], "last_turn": {"id": "turn-1795933063779", "outcome": "done", "ended_at": "2026-11-29T06:17:43.795Z"}}],
+    "background": {"shells": 0, "monitors": 0, "tasks": 0, "agents": 0},
+    "queue": {"pending": 0, "unread_by_member": 0},
+    "last_activity_at": "2026-11-29T06:17:43.840Z",
+    "reported_at": "2026-11-29T06:17:48.832Z",
+    "evidence": {"source": "classifier", "confidence": 0.99}
+  }
+]
+```
+
+</details>
+
+### fix1 全套與基準
+
+Bun 1.3.11 逐檔執行全部 264 個測試檔。兩版使用相同的離線依賴、測試用 HOME、檔名攔截和本機服務。
+
+| 版本與輪次 | 通過 | 失敗 | 略過 |
+|---|---:|---:|---:|
+| `f990576` 全套 | 2045 | 73 | 12 |
+| fix1 全套 | 2047 | 74 | 12 |
+| fix1 採用差異檔的逐版重跑結果 | 2048 | 73 | 12 |
+
+唯一額外的失敗在 `onsen-observation.test.ts`。120 ms heartbeat 的兩次取樣相隔 112 ms，斷言下限為 115 ms。整檔逐版重跑各 10/10。其後 264 檔的具名失敗、略過與初始化錯誤一致，新增的三個回歸案例全過。兩個聚焦檔合計 26/26，166 個斷言。
+
+共同的 73 個失敗結果中，54 個因 fixture 要開受限檔名而中止（其中一個初始化失敗，Bun 另列為 1 error），5 個需要 git push 建立測試 remote。其餘 14 個在兩版的程序查詢、lane、Action 和檔案監看測試中同樣失敗。12 個略過包括 Linux `/proc` 2 個、Genesis clock shim 2 個，以及隔離 HOME 缺少的畫面標註、Jev 資料和 Python checker 共 8 個。
+
 ## 真實 Claude Code 的置頂
 
 在拋棄式 tmux 執行 Claude Code 2.1.332。模型、Jev、Onsen 與 Telegram Bot API 的替身都在 127.0.0.1。模型替身控制每支工具的完成時刻。Claude Code 實際派工、寫主檔和子檔、交付通知、執行 `SendMessage` 和 `/clear`。pull 與 take 各起一個經 MCP 連線的 connector，將實際 PUT 的 observation 交給 bridge。以下取自 Bot API 收到的訊息。
