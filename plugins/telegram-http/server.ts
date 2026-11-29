@@ -2236,14 +2236,14 @@ const onsenInbox: OnsenInbox | null = INBOX_ONLY ? new OnsenInbox({ file: join(S
 const onsenReq = ONSEN_PULL_ON || ONSEN_SEND_ON ? (() => {
   const c = new Onsen.OnsenClient({ dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: INBOX_SELF, record: false,
     credential: () => credentialFor(ONSEN_BASE, () => readOwnCredential(STATE_DIR)), log })
-  return async (m: 'GET' | 'POST', path: string, b?: unknown, t?: number) => {
+  return async (m: 'GET' | 'POST', path: string, b?: unknown, t?: number, headers?: Record<string, string>) => {
     // /send is also the agent's live outbound path. A named Call reply can file a result.
     const message = path === '/send' && !(b as { refs?: { call?: string } } | undefined)?.refs?.call
     if (m === 'POST' && !message && inboxUsesTake !== false) {
       const mode = await inboxDeliveryMode()
       if (mode.selected && !mode.ready) throw new Error('waiting for take confirmation')
     }
-    return c.request(m, path, b, t)
+    return c.request(m, path, b, t, headers)
   }
 })() : null
 const onsenPuller: OnsenPuller | null = ONSEN_PULL_ON && onsenReq && onsenInbox ? new OnsenPuller({ req: onsenReq, base: ONSEN_BASE, inbox: onsenInbox,

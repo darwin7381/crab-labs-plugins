@@ -340,8 +340,9 @@ async function sendCall(args: Record<string, unknown>, deps: FleetDeps, legacySe
   if (!to || !message) return text(args.line === 'call' ? 'line=call 要填 to、because、text。' : 'call: to 和 text 都要填', true)
   const body = args.line === 'call' && has(args.because) ? `因為：${String(args.because).trim()}\n${message}` : message
   const quote = (!match?.call || match.result) && isReplyRef(ref) ? String(ref).trim() : undefined
+  const reference: [string?, MainPeerResult?] = match?.result ? [quote, match.result] : quote ? [quote] : []
   const r = await deps.call(to, body, intId(ref) ?? undefined, answers || (args.line !== 'call' && args.no_reply === true), args.op ? String(args.op) : undefined, match?.call,
-    ...(match?.result ? [quote, match.result] as const : quote ? [quote] as const : []))
+    ...reference)
   return text(r, !SENT_RE.test(r))
 }
 

@@ -628,7 +628,11 @@ export class OnsenClient {
     }
     const { call, reply_to, idem } = peer.decision
     if (call && this.cfg.canSync?.() === false) return
-    const sender = this.peerSender ??= new OnsenSender({ req: (m, p, b, t) => this.request(m, p, b, t), log: this.cfg.log })
+    const sender = this.peerSender ??= new OnsenSender({ log: this.cfg.log, req: async (_method, path, body, timeout, headers) => {
+      const cred = this.cfg.credential()
+      const named = (body as { refs?: { call?: string } }).refs?.call
+      return cred ? this.post(path, body, cred, timeout, headers, !named) : null
+    } })
     const facts = { ...peer.facts, refs: { ...peer.facts.refs, ...(call && { call }) }, no_reply: true }
     const payload = { ...peer.payload, no_reply: true, reply_to_id: reply_to }
     const outcome = await sender.send(peer.to, 'peer_call', payload, idem, facts)
@@ -897,12 +901,12 @@ export class OnsenClient {
     this.linesFile = join(cfg.dir, 'lines.json')
     this.itemWrites = new ItemWrites(join(cfg.dir, 'item-ids'), cfg.agent, (...args) => this.request(...args))
   }
-  private fetchCore(url: string, init: RequestInit): Promise<Response> {
+  private fetchCore(url: string, init: RequestInit, livePeerQuote = false): Promise<Response> {
     // A fresh connector message and its uploads/form links are independent of inbox ownership.
     // Recheck every other write at dispatch: a pause can arrive during a FIFO or claim operation.
     if (init.method && init.method !== 'GET' && this.cfg.canSync?.() === false) {
       const path = url.slice(this.cfg.base.length)
-      if (init.method !== 'POST' || !['/v1/messages', '/v1/files', '/forms'].includes(path))
+      if (init.method !== 'POST' || !(livePeerQuote && path === '/send' || ['/v1/messages', '/v1/files', '/forms'].includes(path)))
         return Promise.reject(new Error('waiting for take confirmation'))
     }
     return (this.cfg.fetch ?? fetch)(url, init)
@@ -1346,8 +1350,8 @@ export class OnsenClient {
     try { json = JSON.parse(raw) } catch { if (!r.ok) json = { error: raw } }
     return { status: r.status, json }
   }
-  private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>): Promise<{ status: number; json: any }> {
-    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
+  private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, livePeerQuote = false): Promise<{ status: number; json: any }> {
+    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, livePeerQuote)
     let json: any = null
     try { json = await r.json() } catch {}
     return { status: r.status, json }

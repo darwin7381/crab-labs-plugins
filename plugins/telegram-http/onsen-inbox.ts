@@ -32,7 +32,7 @@ import { stamp } from './lanes-digest.ts'
 type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
 export type Answer = { status: number; json: any } | null
 /** one call to one Onsen base with the daemon's credential (onsen-client.ts OnsenClient.request); null = no credential; throws on a network error */
-export type Req = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<Answer>
+export type Req = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number, headers?: Record<string, string>) => Promise<Answer>
 
 /** one item of the caller's inbox, as GET /inbox gives it (onsen5.py _item). `dedupe`: the sender's key, when Onsen returns it */
 /** `kind` (WO-176): `action_control` (sender onsen, payload {action_id, option_id, version}, no text) is a press in Onsen for this agent's Telegram daemon,
@@ -445,7 +445,8 @@ export class OnsenSender {
         ? String(payload.reply_to_id).trim() : ''
       if (quote) payload = { ...payload, reply_to_id: peerEventRef(quote), no_reply: true }
       const r = await this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
-        ...(quote || facts.no_reply ? { no_reply: true } : {}) }, 10_000)
+        ...(quote || facts.no_reply ? { no_reply: true } : {}) }, 10_000,
+        refs?.call && dedupe ? { 'Idempotency-Key': dedupe } : undefined)
       const res = r?.status === 200 && Array.isArray(r.json?.results) ? r.json.results : null
       const stored = res?.find((row: { to?: string; seq?: number }) => row?.to === to && Number.isSafeInteger(row.seq) && row.seq! > 0)
       if (stored) {
