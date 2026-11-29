@@ -1,3 +1,9 @@
+## 1.59.21 — 2026-11-29 (a waiting /model survives a /clear; a failed one says to resend)
+
+- **A /model waiting for the turn to end follows the main across a /clear** (sandwich-master #201357; `model-clear` 6e91d17, 5b37848): 11-29 07:33Z Joey sent `/model` (Fable 5.2, "正在等這個回合結束") and then `/clear`; at 07:39:12Z the turn ended, the queued /clear ran first (same pid, same pane, new session), and the waiting switch answered "沒送：找不到唯一的主對話 tmux pane": Joey read it as switched while the main stayed on Opus 5.5. Now the request follows the registered session inside its original TUI (same pid and tmux pane), waits for it to be idle, sends `/model` once and verifies on the new transcript. A restart (new pid) or another pane: "沒換成：主對話已重開／主對話換成另一個 tmux pane". A success also has to come from the original pid and pane.
+- **Every unsuccessful main /model reply ends with the command to resend** (`請再送一次 \`/model <value>\``), including "已有切換進行中" (with the second request's model), a stale command from before a restart, and synchronized input.
+- Daemon-only wave; no TUI restart.
+
 ## 1.59.20 — 2026-11-29 (background sub-agents are counted again under Claude Code 2.1.332)
 
 - **The pin's sub-agent count works with today's Agent calls** (Chiron mesh-14945; `chiron/status-bg-agents-fix1` 43dfa6a): Claude Code 2.1.332 no longer writes `run_in_background` on an `Agent` call (background is the default); its result carries only `status: "async_launched"`, `isAsync: true` and the `agentId`. 1.59.19 skipped calls without the field, so every pin read `agents 0` (Sonn's own test, 06:05–06:07Z). Now a successful background launch is matched to its call by `tool_use_id` and counted from that moment until its completion notice reaches the main conversation. The pin takes `agents` only, not `background.tasks`.

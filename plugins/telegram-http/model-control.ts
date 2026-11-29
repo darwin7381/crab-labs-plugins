@@ -9,6 +9,12 @@ type Pane = Screen & { id: string }
 const noPane = '找不到唯一的主對話 tmux pane'
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
 
+export function withModelRetry(message: string, value: string): string {
+  const argument = validModel(value) ? value : '<value>'
+  const command = value ? '/model ' + argument : '/model'
+  return message + '\n請再送一次 `' + command + '`'
+}
+
 export function modelScreen(snap: Snap, busy = false): Screen {
   if (snap.synchronized) return { kind: 'synchronized', description: SYNC_INPUT }
   if (snap.inMode || !isClaudeCmd(snap.cmd)) return { kind: 'blocked', description: '主對話沒有停在 Claude Code 輸入畫面' }
@@ -97,8 +103,13 @@ export class MainModelControl {
   private async pane(main: ModelMain): Promise<Pane | null> {
     const snap = await this.io.look(main)
     const now = this.io.main()
-    if (!snap?.paneId || !isClaudeCmd(snap.cmd) || !now || now.pid !== main.pid || now.sessionId !== main.sessionId || now.transcript !== main.transcript) return null
-    const screen = modelScreen(snap, now.busy)
+    if (!now || now.pid !== main.pid || now.sessionId !== main.sessionId || now.transcript !== main.transcript) return null
+    return this.screen(snap, now)
+  }
+
+  private screen(snap: Snap | null, main: ModelMain): Pane | null {
+    if (!snap?.paneId || !isClaudeCmd(snap.cmd)) return null
+    const screen = modelScreen(snap, main.busy)
     if (screen.kind !== 'limit' && this.stoppedPane === snap.paneId) this.stoppedPane = undefined
     return { ...screen, id: snap.paneId }
   }
@@ -156,15 +167,43 @@ export class MainModelControl {
     await this.current(false)
   }
 
+  private requestPane(main: ModelMain) {
+    let current: ModelMain = main
+    let paneId = main.paneId
+    // A request follows the registered session within its original TUI. If the
+    // registration changes during a capture, read the new screen before acting.
+    return async (until: number, followSession: boolean): Promise<{ main: ModelMain; pane: Pane } | string> => {
+      for (;;) {
+        const snap = await this.io.look(current)
+        const now = this.io.main()
+        if (!now) return '主對話已離線'
+        if (now.pid !== current.pid) return '主對話已重開'
+        paneId ??= snap?.paneId
+        if ((now.paneId && paneId && now.paneId !== paneId) || (snap?.paneId && snap.paneId !== paneId)) {
+          return '主對話換成另一個 tmux pane'
+        }
+        if (now.sessionId === current.sessionId && now.transcript === current.transcript) {
+          const pane = this.screen(snap, now)
+          return pane ? { main: now, pane } : noPane
+        }
+        if (!followSession || !paneId || Date.now() >= until) return '無法確認主對話換過 session 後的畫面'
+        current = now
+      }
+    }
+  }
+
   private async execute(command: string, notice: ControlNotice, beforeType: () => void): Promise<string> {
     const wait = new ControlWait()
     const main = this.io.main()
-    const initial = main && await this.pane(main)
     const model = command.startsWith('/model ') ? command.slice(7) : null
     const effort = command.startsWith('/effort ')
     const deferred = model !== null || effort || command.startsWith('/codex:setup ')
     const starting = model !== null ? '正在換成 ' + model : '正在執行 ' + command
     const failed = model !== null ? '沒換成' : command === '/clear' ? '沒清掉' : command + ' 沒執行'
+    const timeout = Date.now() + this.io.idleMs
+    const capture = main && this.requestPane(main)
+    const first = capture && await capture(timeout, model !== null)
+    const initial = first && typeof first !== 'string' ? first.pane : null
     if (initial?.kind === 'synchronized') return SYNC_INPUT
     if (model !== null && !validModel(model)) return '沒送：模型代號無效'
     let offered = false, ownsInput = false, typed = false, description = noPane
@@ -184,17 +223,20 @@ export class MainModelControl {
         if (initial?.kind === 'busy') await offer(starting + '，正在等這個回合結束')
         else await notice(starting)
       }
-      if (!main || !initial) return (command === '/clear' ? '沒清掉，畫面上是' : '沒送：') + noPane
-      const timeout = Date.now() + this.io.idleMs
+      if (main && typeof first === 'string' && first !== noPane) return failed + '：' + first
+      if (!capture || !initial || !first || typeof first === 'string') return (command === '/clear' ? '沒清掉，畫面上是' : '沒送：') + noPane
+      let bound = first
       let stopped = false
       for (;;) {
-        const p = await this.pane(main)
-        if (!p || p.id !== initial.id) return (wait.requested ? failed + '，畫面上是' : '沒送：') + noPane
+        const next = await capture(timeout, model !== null)
+        if (typeof next === 'string') return failed + '：' + next
+        bound = next
+        const p = bound.pane
         description = p.description
         if (p.kind === 'synchronized') return SYNC_INPUT
         if (p.kind === 'idle' || p.kind === 'busy' && p.writable && (!deferred || wait.requested)) break
         if (model !== null && p.kind === 'limit' && !stopped) {
-          if (await this.stopLimit(main, p) === 'synchronized') return SYNC_INPUT
+          if (await this.stopLimit(bound.main, p) === 'synchronized') return SYNC_INPUT
           stopped = true
           continue
         }
@@ -208,7 +250,8 @@ export class MainModelControl {
       this.submitted = command
       ownsInput = true
       beforeType()
-      const ownQueue = submittedQueue(main.transcript, main.sessionId, command)
+      const submittedMain = bound.main
+      const ownQueue = submittedQueue(submittedMain.transcript, submittedMain.sessionId, command)
       const beforeScreen = description
       const sentAt = Date.now()
       await this.io.type(initial.id, command)
@@ -216,13 +259,13 @@ export class MainModelControl {
       let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false
       let lastModel = '', shownModel = ''
       for (;;) {
-        const now = this.io.main()
-        const same = now?.sessionId === main.sessionId && now.transcript === main.transcript
-        const followingClear = command === '/clear' && now?.pid === main.pid && now.sessionId !== main.sessionId
-        const live = now && (same || followingClear) ? await this.pane(now) : null
-        const original = now?.pid === main.pid && live?.id === initial.id
-        description = live?.description ?? noPane
-        if (model && original && same && description.startsWith('Set model to ')) {
+        const next = await capture(deadline, model !== null || command === '/clear')
+        if (typeof next === 'string') return failed + '：' + next
+        const { main: now, pane: live } = next
+        const same = now.sessionId === submittedMain.sessionId && now.transcript === submittedMain.transcript
+        const followingClear = command === '/clear' && now.sessionId !== submittedMain.sessionId
+        description = live.description
+        if (model && same && description.startsWith('Set model to ')) {
           shownModel = description
           // Claude 2.1.332 can apply /model directly while a tool keeps running.
           // Further controls can use the prompt while we wait for transcript proof.
@@ -233,47 +276,45 @@ export class MainModelControl {
             ownsInput = false
           }
         }
-        if (live && now) {
-          if (model !== null) {
-            const seen = this.transcript.read(now.transcript)
-            if (seen && seen.at > sentAt && seen.at <= deadline) {
-              if (matchesModel(model, seen)) return '✅ 主對話已切換為 ' + seen.id
-              lastModel = seen.id
-            }
-          } else if (original && (command !== '/clear' || followingClear)) {
-            const output = controlOutput(now.transcript, now.sessionId, command, sentAt, deadline)
-            if (output !== null) return command === '/clear' ? '✅ 主對話已清除' : '✅ 已執行 ' + command + (output ? '：' + output : '')
+        if (model !== null) {
+          const seen = this.transcript.read(now.transcript)
+          if (seen && seen.at > sentAt && seen.at <= deadline) {
+            if (matchesModel(model, seen)) return '✅ 主對話已切換為 ' + seen.id
+            lastModel = seen.id
           }
-          if (live.kind === 'synchronized') return SYNC_INPUT
-          if (ownsInput && original && same && live.queued === command) {
-            if (!sentNow && Date.now() < timeout) {
-              if (!wait.requested) deadline = Math.max(deadline, Math.min(timeout, Date.now() + this.io.verifyMs))
-              if (!offered) {
-                await offer(command + ' 已排隊，正在等這個回合結束')
-                continue // the pane can change while the waiting message is delivered
-              }
-              const queue = wait.requested ? ownQueue() : 'pending'
-              if (queue === 'changed') { description = '輸入佇列已變動'; break }
-              if (queue === 'ours') {
-                sentNow = true
-                await this.io.key(initial.id, 'C-x', 'C-s')
-                deadline = Date.now() + this.io.verifyMs
-              }
-            }
-          } else if (ownsInput && original && same && live.kind === 'confirm') {
-            const correct = (s: Pane) => {
-              if (s.kind !== 'confirm') return false
-              if (s.setting === 'effort') return effort && s.target?.toLowerCase() === command.slice(8).toLowerCase()
-              const named = s.target && selection(s.target)
-              return model !== null && !!named && matchesModel(model, named)
-            }
-            if (!correct(live)) break
-            if (!answered && Date.now() < deadline) {
-              answered = true
-              await this.choose(main, live, s => Date.now() < deadline && correct(s))
-            }
-          } else if (wait.requested && (live.kind === 'blocked' || live.kind === 'busy' && !live.writable)) break
+        } else if (command !== '/clear' || followingClear) {
+          const output = controlOutput(now.transcript, now.sessionId, command, sentAt, deadline)
+          if (output !== null) return command === '/clear' ? '✅ 主對話已清除' : '✅ 已執行 ' + command + (output ? '：' + output : '')
         }
+        if (live.kind === 'synchronized') return SYNC_INPUT
+        if (ownsInput && same && live.queued === command) {
+          if (!sentNow && Date.now() < timeout) {
+            if (!wait.requested) deadline = Math.max(deadline, Math.min(timeout, Date.now() + this.io.verifyMs))
+            if (!offered) {
+              await offer(command + ' 已排隊，正在等這個回合結束')
+              continue // the pane can change while the waiting message is delivered
+            }
+            const queue = wait.requested ? ownQueue() : 'pending'
+            if (queue === 'changed') { description = '輸入佇列已變動'; break }
+            if (queue === 'ours') {
+              sentNow = true
+              await this.io.key(initial.id, 'C-x', 'C-s')
+              deadline = Date.now() + this.io.verifyMs
+            }
+          }
+        } else if (ownsInput && (same || model !== null) && live.kind === 'confirm') {
+          const correct = (s: Pane) => {
+            if (s.kind !== 'confirm') return false
+            if (s.setting === 'effort') return effort && s.target?.toLowerCase() === command.slice(8).toLowerCase()
+            const named = s.target && selection(s.target)
+            return model !== null && !!named && matchesModel(model, named)
+          }
+          if (!correct(live)) break
+          if (!answered && Date.now() < deadline) {
+            answered = true
+            await this.choose(now, live, s => Date.now() < deadline && correct(s))
+          }
+        } else if (wait.requested && (live.kind === 'blocked' || live.kind === 'busy' && !live.writable)) break
         if (Date.now() >= deadline) break
         await Bun.sleep(Math.min(200, deadline - Date.now()))
       }
@@ -300,6 +341,7 @@ export class MainModelControl {
       beforeType?.()
       if (command.startsWith('/model ')) restore = this.io.scope?.(command.slice(7))
     })
-    return result + (restore?.() ?? '')
+    const text = result + (restore?.() ?? '')
+    return command.startsWith('/model ') && !result.startsWith('✅') ? withModelRetry(text, command.slice(7)) : text
   }
 }

@@ -38,7 +38,7 @@ import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
-import { MainModelControl } from './model-control.ts'
+import { MainModelControl, withModelRetry } from './model-control.ts'
 import { SEND_NOW, SEND_NOW_LABEL, type ControlWait } from './control-wait.ts'
 import { MainModelTranscript, matchesModel } from './model-transcript.ts'
 import type { MainPaneBinding, ModelMain } from './pane-look.ts'
@@ -1277,7 +1277,11 @@ async function runMainControl(control: MainModelControl, command: string, tmux: 
   reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks?: ClearHooks): Promise<void> {
   const switching = /^\/(model|effort) /.test(command)
   const previous = switchInFlight.get(tmux)
-  if (switching && previous) { await reply('沒送：已有切換進行中（' + previous + '）'); return }
+  if (switching && previous) {
+    const reason = '沒送：已有切換進行中（' + previous + '）'
+    await reply(command.startsWith('/model ') ? withModelRetry(reason, command.slice(7)) : reason)
+    return
+  }
   if (switching) switchInFlight.set(tmux, command)
 
   const delivered = Promise.withResolvers<void>()
@@ -2139,7 +2143,7 @@ export async function handleControlSlash(
   const args = rest.join(' ').trim()
   if (!isControlEnabled() && !(cmd === '/model' && args && mainModel)) {
     if (cmd !== '/model' || !mainModel) return false
-    await replyToTg('沒送：找不到主對話 tmux pane')
+    await replyToTg(withModelRetry('沒送：找不到主對話 tmux pane', args))
     return true
   }
 
