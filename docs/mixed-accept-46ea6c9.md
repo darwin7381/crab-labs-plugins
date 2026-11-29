@@ -120,3 +120,41 @@ v2 主線另引用 81005，daemon 實送 `mesh-81005`，沒有傳 thread。main 
 ## 待負責人決定
 
 負責人需決定 chiron 切換是否等候一般信引用的原車道及原主線投遞修復，以及信箱驗收範圍是否同時涵蓋 mailbox MCP 寄件與 Core mail 寄件。
+
+## 同版本對照（2026-11-29 UTC）
+
+以 `9903aa5` 的兩輪混版為比較基準。每組只重跑一般信的四種寄件位置與 Core mail 信箱的兩個方向。兩位成員仍是 `atlas` 和 `pheme`，各用該組 SHA 的獨立 worktree，各啟動真正的 telegram-http 及配對的 agent-inbox。兩端均設 `GENESIS_LANES=1`、`MAIL_ONSEN=1`，採混版主輪的預設路由，未設定 `LANES_WAKE_DECIDE`。
+
+每組共用一支本機 Fleet Core `92ea8ef`（72/72 個 app blob 相符，健康檢查回 0.42.5、`db=true`）及本機 BTCC `bfa8870` 信箱。每組從 PostgreSQL 17.11 的三個空資料庫起跑，位址為 `127.0.0.1:55433`。A 的兩個舊 mail client 各有自己的 loopback 轉送器，依上一輪方式補上本端測試身分。B 的兩端直接連 Core。兩組均用同一套離線依賴與本機程序驅動主線 hook、車道 MCP。
+
+車道寄件先用一則獨立的 `peer_call` 開啟 reflex 車道，再讓該 run 以 `reply_agent(line=mail)` 寄原信，直到回覆完成路由才結束寄件 run。主線以 `send_to_agent(line=mail)` 寄件。四列都由對端實收原信的 mail 車道執行 `reply_agent(line=call, reply_to=原信號)`。信箱兩列則由 `mix-box` 直接呼叫 Core `POST /api/onsen/mail/send` 寄原信，再以該信箱身分讀 MCP `inbox`、核對父信及原文。每列獨立取前述 `calls.result_text` trigger 的已提交寫入差值，整組結束時再查一次。
+
+### A　main ↔ main（823571c，pull / pull）
+
+15:57:14–15:57:25 UTC。兩支 daemon 啟動列都報 `@823571c`，Core 對兩位成員均讀回 `pull`。每列第一個號碼是 Core mail 的信件號，第二個是回覆的 comms 號。信箱回覆存於 BTCC。表內該列的 `mesh-mail` 是原信抵達回覆者時的規則。
+
+| 案例 | 原寄件處 → 回覆端 | 信件號 → 回覆號 | Core Item 原 → 回 | 實際回覆落點與路由規則 | Call.result 寫入 |
+| --- | --- | --- | --- | --- | ---: |
+| A1 | `atlas.reflex.1.r1` → pheme | 43003 → 83003 | 4 → 5 | `atlas` 的 `ledger`，`mesh-no-reply` | 0 |
+| A2 | atlas 主線 → pheme | 43004 → 83004 | 6 → 7 | `atlas` 的 `ledger`，`mesh-no-reply` | 0 |
+| A3 | `pheme.reflex.1.r1` → atlas | 43005 → 83005 | 9 → 10 | `pheme` 的 `ledger`，`mesh-no-reply` | 0 |
+| A4 | pheme 主線 → atlas | 43006 → 83006 | 11 → 12 | `pheme` 的 `ledger`，`mesh-no-reply` | 0 |
+| A5 | mix-box → atlas | 43001 → 83001 | 1 → 無 | 原信 `mesh-mail` 到 `atlas.mail.1`。回覆經 inject 到 mix-box，父列 NULL | 0 |
+| A6 | mix-box → pheme | 43002 → 83002 | 2 → 無 | 原信 `mesh-mail` 到 `pheme.mail.1`。回覆經 inject 到 mix-box，父列 NULL | 0 |
+
+**A1–A4 回到原對話均不成立。** 四封原信的 `/mail/send` 均回 200、`delivered=true`。引用回覆的 `/send` 均帶 `kind="peer_call"`、數字 `payload.reply_to_id`、`no_reply=true`，`refs` 只有本次的 `btcc_msg_id` 與回覆車道的 `thread`。四次均回 200，依表序的 `seq` 為 3、4、5、6，`call_id` 均為 null。四個回覆事件各記一行路由，主線投遞與車道 run 各為 0。原信與回覆 Item 均已 ACK、狀態為 `completed`，均無關聯 Call。
+
+**A5、A6 信箱收件成立，掛回原信不成立。** 兩封 Core 原信均寄達，原 Item 均為 `completed`。BTCC inject 收到數字 `reply_to_id=43001`、`43002`，兩筆均回 `200 {"injected":true,"active_sessions":0,"mode":"mailbox"}`。信箱讀到 `A5-answer`、`A6-answer`，但各自的 `replying to #43001:`、`replying to #43002:` 後沒有原文。兩筆 `agent_messages.reply_to_id` 都等於原信號，在同表連父列都得 NULL。用同一身分向 Core 讀兩個信號可取得 `A5-original`、`A6-original`。各原信的 Core mail 子列與回覆 Item 均為 0。
+
+以下依 A1–A6 列出 telegram-http 的路由 log 原行。前四行是回覆，末兩行是信箱原信。
+
+```text
+2026-11-29T15:57:19.787Z [info] pid=79 lanes: route mesh-83003 (mesh from pheme) rule=mesh-no-reply → ledger — no session opened
+2026-11-29T15:57:20.706Z [info] pid=79 lanes: route mesh-83004 (mesh from pheme) rule=mesh-no-reply → ledger — no session opened
+2026-11-29T15:57:21.720Z [info] pid=81 lanes: route mesh-83005 (mesh from atlas) rule=mesh-no-reply → ledger — no session opened
+2026-11-29T15:57:22.633Z [info] pid=81 lanes: route mesh-83006 (mesh from atlas) rule=mesh-no-reply → ledger — no session opened
+2026-11-29T15:57:17.690Z [info] pid=79 lanes: route mesh-43001 (mesh from mix-box) rule=mesh-mail → lane atlas.mail.1 — new session 4c3e0437-4c94-4f79-b796-198d0a91de8f
+2026-11-29T15:57:18.617Z [info] pid=81 lanes: route mesh-43002 (mesh from mix-box) rule=mesh-mail → lane pheme.mail.1 — new session 912a8cc3-29cf-4332-bfb0-66e96fdfb336
+```
+
+六案 `Call.result` 合計寫入 0 筆。從啟動至結束，atlas、pheme 的 telegram-http 各有 0 行 `[error]`，兩支 agent-inbox 也各為 0。兩端 inbox 最後均 ACK 到 seq 6，pull 次數分別為 10、11，pull 錯誤均為 0。
