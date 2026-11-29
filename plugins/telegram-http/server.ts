@@ -2386,7 +2386,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
     core: laneMainCore,
     callReply: Lanes.resolveMainCall,
     ...(mailEvents ? { mailEvent: (decided: any) => mailEvents.emit(decisionEvent(decided)) } : {}),
-    call: async (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string) => {
+    call: async (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string) => {
       // 002: the main's sends carry thread/hop; a quote-reply continues the thread it answers
       let thread = typeof args.thread === 'string' && args.thread.trim() ? args.thread.trim() : undefined
       let hop = args.hop != null && Number(args.hop) > 0 ? Number(args.hop) : undefined
@@ -2402,7 +2402,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
       let minted: number | undefined, delivered = false
       const turnId = await Lanes.mainTurnId()                                // WO-172: the main's turn, as the tg daemon has it
       const result = await sendToAgent(to, text, replyTo, noReply, op, 'call',
-        { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, ...(call ? { call } : {}), minted: (id, ok) => { minted = id; delivered = ok } })
+        { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, call, quote, minted: (id, ok) => { minted = id; delivered = ok } })
       await Lanes.noteMainOutbound(minted, thread, hop, to, text, replyTo, delivered)   // PL2: met on the delivery
       return result + (thread ? ` [thread ${thread} hop ${hop}]` : '')
     },
@@ -2505,7 +2505,7 @@ type LaneSendExtra = { thread?: string; hop?: number; lane?: string; owner?: str
   /** WO-172: the turn the call is sent in (the main's prompt id, a lane's run id); Onsen keeps it in the call's payload. A notice of the daemon's own: none */
   turn_id?: string | null
   /** WO-175 item 2: the Onsen Call this send answers (lanes.ts callAnswered: from the reply_to its sender named); it goes in /send's refs as `call` */
-  call?: string }
+  call?: string; quote?: string }
 function laneFields(extra?: LaneSendExtra): Record<string, unknown> {
   if (!extra) return {}
   return { ...(extra.thread ? { thread: extra.thread } : {}), ...(extra.hop ? { hop: extra.hop } : {}), ...(extra.lane ? { lane: extra.lane } : {}), ...(extra.owner ? { owner: extra.owner } : {}) }
@@ -2620,6 +2620,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     const facts = { refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
       ...(extra?.call ? { call: extra.call } : {}) },                    // WO-175 item 2 (CONTRACT §4): a reply names the Call it answers; Onsen takes it before the BTCC number
       no_reply: !!noReply }
+    if (extra?.quote && !extra.call) payload.reply_to_id = await onsenSender!.quoteId(INBOX_SELF, target, extra.quote)
     const o = await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
     recipient = o.recipient ?? null
     if (o.stored) delivery = o.pulling ? 'delivered' : 'queued'

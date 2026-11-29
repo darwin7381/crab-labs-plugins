@@ -27,6 +27,11 @@ beforeAll(async () => {
   onsen = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname.replace(/^\/api\/onsen/, '')
     if (req.headers.get('authorization') !== 'Bearer test-member') return Response.json({ detail: 'auth' }, { status: 401 })
+    if (path === '/v1/calls') {
+      const query = new URL(req.url).searchParams
+      if (query.get('caller') === 'eve' && query.get('recipient') === 'adam')
+        return Response.json({ items: query.get('ref_value') === '701' ? [{ id: '61' }] : [] })
+    }
     if (path === '/send' && req.method === 'POST') {
       const b: any = await req.json()
       sends.push(b)
@@ -42,6 +47,7 @@ beforeAll(async () => {
     if (path === '/healthz') return Response.json({ agent: 'adam', connector: { take_selected: true, take_ready: takeReady } })
     if (path === '/lanes/call-answered') {
       asked.push(b)
+      if (b.to === 'eve' && b.reply_to != null) return Response.json({ reply_to: String(b.reply_to) })
       if (b.to === 'chiron' && b.reply_to == null && !b.explicit_work) return Response.json({ reply_to: 'item-122-v1', call: '9' })
       return Response.json({ call: b.to === 'chiron' ? callOf[String(b.reply_to)] ?? null : null })
     }
@@ -127,6 +133,15 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
   expect(await send({ line: 'call', to: 'eve', reply_to: '12601', text: '回 eve' })).toMatch(/^delivered/)
   expect(lastSend().refs?.call).toBeUndefined()                                             // the router names no Call of eve's
 }, 30000)
+
+test('an ordinary quote links the original without filing a result on an unheld Call', async () => {
+  for (const [ref, wire] of [['702', 702], ['701', 'mesh-701'], ['item-93-v1', 'item-93-v1']] as const) {
+    const r = await client!.callTool({ name: 'send_to_agent', arguments: { line: 'call', to: 'eve', reply_to: ref, text: 'ordinary reply' } })
+    expect(r.isError).not.toBe(true)
+    expect(lastSend()).toMatchObject({ to: 'eve', no_reply: true, payload: { reply_to_id: wire, no_reply: true } })
+    expect(lastSend().refs?.call).toBeUndefined()
+  }
+})
 
 test('the paired sender can send new messages while a Call result waits for take confirmation', async () => {
   const before = sends.length

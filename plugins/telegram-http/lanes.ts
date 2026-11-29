@@ -205,7 +205,7 @@ export interface LanesDeps {
   joeyChatId?: () => string
   /** inbox role: mesh send with lane extras; resolves the minted btcc id */
   meshSend?: (to: string, text: string, replyTo: number | undefined, noReply: boolean,
-              extra: { thread?: string; hop?: number; lane?: string; owner?: string; urgency?: 'silent'; turn_id?: string; call?: string },
+              extra: { thread?: string; hop?: number; lane?: string; owner?: string; urgency?: 'silent'; turn_id?: string; call?: string; quote?: string },
               /** lanes-golive (C2): the line and its fields (fleet-mail.ts send_to_agent); absent = a call (the router's own replies) */
               send?: LaneSendFields) => Promise<{ text: string; msgId?: number; delivered: boolean; isError?: boolean }>
   /** inbox role, lanes-golive (C2): one of the agent's mailbox tools for the mail lane `lane` (fleet-mail.ts callInboxTool); `to` = the original sender of a
@@ -5924,7 +5924,15 @@ function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: s
     return [{ call: c.call, reply_to: e.btcc_msg_id || e.id }]
   })
   if (matches.length === 1) return matches[0]!
-  if (ref || matches.length) throw new Error('請寫明你要回覆的同行 Call；你手上的是 ' + heldDescription(calls))
+  if (matches.length > 1) throw new Error('請寫明你要回覆的同行 Call；你手上的是 ' + heldDescription(calls))
+  if (ref) {
+    // A delivery/event ID may name an ordinary message outside the current turn.
+    const eventId = journal?.get('msg', ref)?.event ?? ref
+    const event = events?.get(eventId)
+    const number = event?.from?.toLowerCase() === peer ? event.btcc_msg_id : undefined
+    if (number || /^(?:\d{1,18}|(?:mesh|m)-[\w-]{1,80}|item-[\w-]+-v\d+(?:-\w+)?)$/.test(ref))
+      return { reply_to: number || ref }
+  }
   return null
 }
 
@@ -5944,7 +5952,8 @@ export async function resolveMainCall(to: string, replyTo: unknown, explicitWork
   if (r?.error) throw new Error(String(r.error))
   if (!r && String(replyTo ?? '').trim()) throw new Error('無法確認這段對話手上的 Call；請稍後再送。')
   const ref = String(r?.reply_to ?? replyTo ?? '').trim()
-  return ref && /^\d{1,18}$/.test(String(r?.call ?? '')) ? { reply_to: ref, call: String(r.call) } : null
+  if (ref && /^\d{1,18}$/.test(String(r?.call ?? ''))) return { reply_to: ref, call: String(r.call) }
+  return r?.reply_to && ref ? { reply_to: ref } : null
 }
 /** The canonical Call for an explicitly quoted delivery. */
 export async function callForReply(to: string, replyTo: unknown): Promise<string | null> {
@@ -7029,7 +7038,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       saveState()
       const answered = takingItems() ? match?.call : call && callAnswered(to, a.reply_to)?.id           // WO-175 item 2: the Call this answers, named in the send's refs
       const r = await laneMeshSend({ to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread: lane.thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
-        ...(answered ? { call: answered } : {}), ...f })   // WO-172: the run is its turn
+        ...(answered ? { call: answered } : match ? { quote: match.reply_to } : {}), ...f })   // WO-172: the run is its turn
       if (call) hopDelivered(th, hop, r)
       if (call && r?.msgId != null) { S.outbound[String(r.msgId)] = { owner: lane.id, thread: lane.thread, cls: tok.cls }; saveState() }
       else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, false, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
@@ -9185,7 +9194,8 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       const r = await D.meshSend!(String(b.to ?? ''), String(b.text ?? ''), replyTo, b.no_reply === true,
         { thread: b.thread, hop: Number(b.hop) || undefined, lane: b.lane, ...(b.owner ? { owner: String(b.owner).slice(0, 48) } : {}), ...(b.urgency === 'silent' ? { urgency: 'silent' as const } : {}),
           ...(typeof b.turn_id === 'string' && b.turn_id ? { turn_id: b.turn_id.slice(0, 120) } : {}),          // WO-172: the turn the lane sends it in
-          ...(b.call != null && /^\d{1,18}$/.test(String(b.call)) ? { call: String(b.call) } : {}) },      // WO-175 item 2: the Call it answers (the router's callAnswered)
+          ...(b.call != null && /^\d{1,18}$/.test(String(b.call)) ? { call: String(b.call) } :
+            typeof b.quote === 'string' && b.quote === b.reply_to && b.no_reply === true ? { quote: b.quote } : {}) },      // WO-175 item 2: the Call it answers (the router's callAnswered)
         line ? { line, ...Object.fromEntries(['title', 'ask', 'because', 'deadline', 'ref'].filter(k => typeof b[k] === 'string' && b[k]).map(k => [k, String(b[k])])),
           ...(Array.isArray(b.touches) ? { touches: b.touches.map(String).slice(0, 5) } : {}) } : undefined)
       sendJson(res, 200, r); return true

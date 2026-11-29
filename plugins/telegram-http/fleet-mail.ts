@@ -20,8 +20,8 @@ const CUT_NOTE = `標題超過 ${TITLE_MAX} 字，已截短，完整標題在內
 
 export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<{ status: number; json: any }>
 export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any }>
-export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string) => Promise<string>
-export type CallReply = { reply_to: string; call: string }
+export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string) => Promise<string>
+export type CallReply = { reply_to: string; call?: string }
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall
   callReply?: (to: string, replyTo: unknown, explicitWork?: boolean) => Promise<CallReply | null>
@@ -338,7 +338,8 @@ async function sendCall(args: Record<string, unknown>, deps: FleetDeps, legacySe
   if (args.line === 'call' && !has(args.because) && !answers) return text(BECAUSE_MISSING, true)
   if (!to || !message) return text(args.line === 'call' ? 'line=call 要填 to、because、text。' : 'call: to 和 text 都要填', true)
   const body = args.line === 'call' && has(args.because) ? `因為：${String(args.because).trim()}\n${message}` : message
-  const r = await deps.call(to, body, intId(ref) ?? undefined, answers || (args.line !== 'call' && args.no_reply === true), args.op ? String(args.op) : undefined, match?.call)
+  const r = await deps.call(to, body, intId(ref) ?? undefined, answers || (args.line !== 'call' && args.no_reply === true), args.op ? String(args.op) : undefined, match?.call,
+    ...(match && !match.call ? [match.reply_to] : []))
   return text(r, !SENT_RE.test(r))
 }
 

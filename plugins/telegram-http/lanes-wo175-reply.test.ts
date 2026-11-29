@@ -154,6 +154,12 @@ for (const mode of ['pull', 'take', 'take with BTCC id']) test(mode + ' routes e
         expect(sentFor('chiron').call).toBeUndefined()
         expect(sentFor('chiron').no_reply).toBe(false)
       } else expect(sentFor('chiron')).toMatchObject({ reply_to: ev.btcc_msg_id ?? ev.id, call: '9', no_reply: true })
+      if (mode !== 'pull') {
+        const reply = await L.callLaneTool(tok, 'reply_agent', { to: 'chiron', reply_to: '981', text: 'an unrelated message' })
+        expect(reply).toContain('delivered')
+        expect(sentFor('chiron')).toMatchObject({ line: 'call', reply_to: '981', quote: '981', no_reply: true })
+        expect(sentFor('chiron').call).toBeUndefined()
+      }
     } finally { await end(lane) }
   } finally { L.useItemReceiver(undefined); claims.stop(); take.stop(); client.stop(); await f.stop() }
 })

@@ -429,6 +429,17 @@ export class OnsenSender {
   readonly stats = { sent: 0, duplicate: 0, not_pulling: 0, failed: 0, last_error: null as string | null }
   private warnAt = 0
   constructor(readonly o: { req: Req; log: Log; now?: () => number }) {}
+  /** Core 0.42 also treats a bare BTCC number as a Call result when it names a Call
+   * from the recipient. Keep the mesh event ID for a quote that must not file that result. */
+  async quoteId(from: string, to: string, ref: string): Promise<string | number> {
+    const number = /^(?:mesh-)?([1-9]\d{0,17})$/.exec(ref)?.[1]
+    if (!number) return ref
+    const query = new URLSearchParams({ caller: to, recipient: from, ref_kind: 'btcc_msg_id', ref_value: number, limit: '1' })
+    const r = await this.o.req('GET', '/v1/calls?' + query, undefined, 3000).catch(() => null)
+    if (r?.status === 200 && Array.isArray(r.json?.items) && !r.json.items.length)
+      return Number.isSafeInteger(Number(number)) ? Number(number) : number
+    return 'mesh-' + number
+  }
   /** POST /send; never throws. stored: Onsen has it (new or already had it); pulling (Onsen 0.9.1): the recipient's daemon asked for its inbox in the
    *  last 90 s, so it will take it; not pulling: it takes it when it polls again */
   async send(to: string, kind: SendKind, payload: Record<string, unknown>, dedupe: string | null, facts: SendFacts = {}): Promise<SendOutcome> {
