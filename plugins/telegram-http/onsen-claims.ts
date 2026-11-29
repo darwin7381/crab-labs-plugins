@@ -223,7 +223,9 @@ export class Claims implements ClaimStore {
   cutUnfinished(): void {
     for (const id of this.held()) this.report(id, 'cut')
   }
-  start(): void { for (const id of this.held()) this.clock(id) }
+  start(): void {
+    for (const id of this.held()) if (!this.waitingForMainCall(id)) this.clock(id)
+  }
   stop(): void { for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear() }
 
   taken(row: InboxItem, ref: ItemRef, forMain = false): void {

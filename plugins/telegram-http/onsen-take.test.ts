@@ -1053,6 +1053,25 @@ test('other 409s from old pull still back off as errors', async () => {
   } finally { await pull.stop() }
 })
 
+test('resuming the connector keeps a held Call’s scheduled retry', async () => {
+  const r = rig(), id = '8272'
+  await r.mode.probe()
+  const item = r.f.add('resumed-call', 'call', { call_id: id })
+  const ref = itemRef(item)
+  r.f.callLookups.set(id, { status: 503 })
+  let retried = 0
+  const received = await r.receiver.receiveForSession([ref], { retry: async () => {
+    r.f.advance(1000)
+    const next = await r.receiver.receiveForSession([ref], {})
+    if (next.given.has(item.id)) retried++
+  } })
+  expect(received.given.size).toBe(0)
+  r.claims.start()
+  r.f.callLookups.set(id, { status: 200, state: 'running' })
+  await until(() => retried === 1, 3000)
+  expect(r.f.calls.filter(c => c.path.endsWith('/take'))).toHaveLength(1)
+})
+
 test('first take rechecks the current legacy records every minute and starts once all are clear', async () => {
   const r = rig(), warnings: string[] = [], intervals: number[] = [], changes: boolean[] = []
   let wake: () => void = () => {}, rows = ['Call 41', 'inbox ACK seq 9–9']
