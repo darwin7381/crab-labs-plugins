@@ -131,7 +131,7 @@ test('Chiron\'s lab: an item with a call id and no BTCC number, answered by repl
   await end(lane)
 })
 
-for (const mode of ['pull', 'take', 'take with BTCC id']) test(mode + ' routes explicit work to the caller according to its delivery mode', async () => {
+for (const mode of ['pull', 'take', 'take with BTCC id', 'take by Call id']) test(mode + ' routes explicit work to the caller according to its delivery mode', async () => {
   const ev = item({ call_id: '9', btcc: mode === 'take with BTCC id' ? '12608' : undefined })
   const f = fakeItems()
   const client = new OnsenClient({ dir, agent: 'adam', record: true, base: f.base, credential: () => 'test-member', log: () => {} })
@@ -148,12 +148,14 @@ for (const mode of ['pull', 'take', 'take with BTCC id']) test(mode + ' routes e
     try {
       if (mode === 'take') expect(ev.id).toBe('item-122-v1')
       if (mode !== 'pull') {
-        // The bare held Call ID shown in an ambiguity error answers that Call.
-        const reply = await L.callLaneTool(tok, 'reply_agent', { to: 'chiron', reply_to: '9', text: 'answer Call nine' })
+        // A qualified mesh quote still identifies BTCC message 9 when the lane holds Call 9.
+        const reply = await L.callLaneTool(tok, 'reply_agent', { to: 'chiron', reply_to: 'mesh-9', text: 'reply to message nine' })
         expect(reply).toContain('delivered')
-        expect(sentFor('chiron')).toMatchObject({ reply_to: ev.btcc_msg_id ?? ev.id, call: '9', no_reply: true })
+        expect(sentFor('chiron')).toMatchObject({ quote: 'mesh-9', no_reply: true })
+        expect(sentFor('chiron').call).toBeUndefined()
       }
-      const sent = await L.callLaneTool(tok, 'reply_agent', { line: 'call', to: 'chiron', because: ev.id, text: '23 × 7 = 161' })
+      const ref = mode === 'take by Call id' ? { reply_to: '9' } : { because: ev.id }
+      const sent = await L.callLaneTool(tok, 'reply_agent', { line: 'call', to: 'chiron', ...ref, text: '23 × 7 = 161' })
       expect(sent).toContain('delivered')
       if (mode === 'pull') {
         expect(sentFor('chiron').reply_to).toBeUndefined()
