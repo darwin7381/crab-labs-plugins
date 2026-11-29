@@ -1423,11 +1423,10 @@ export async function forwardSharedTuiSlash(
         await replyToTg(notice.text)
         if (!notice.proceed) {
           if (!inFlight) switchInFlight.delete(tmuxName)
-        } else if (inFlight) {
-          await replyToTg('沒送：已有切換進行中（' + inFlight + '）')
         } else {
-          void mainModel.request(args).then(result => replyToTg(result))
-            .catch(err => console.error('model result:', err)).finally(() => switchInFlight.delete(tmuxName))
+          const result = inFlight ? Promise.resolve('沒送：已有切換進行中（' + inFlight + '）') : mainModel.request(args)
+          void result.then(text => replyToTg(text)).catch(err => console.error('model result:', err))
+            .finally(() => { if (!inFlight) switchInFlight.delete(tmuxName) })
         }
       } catch (err) {
         if (!inFlight) switchInFlight.delete(tmuxName)
