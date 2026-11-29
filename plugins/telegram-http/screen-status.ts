@@ -21,6 +21,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, s
 import { join } from 'node:path'
 import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { StatusView } from './onsen-status.ts'
+import type { AgentActivity, BackgroundAgentSummary } from './background-agents.ts'
 import type { PaneLook } from './pane-look.ts'
 
 // ------------------------------------------------------------------ regions (port of jev_screen.py regions(), 2026-11-26)
@@ -446,11 +447,13 @@ export type ObsSession = { id: string; kind: 'main' | 'lane'; thread_id: string 
   activity_since: string | null; turn: TurnFact | null; doing: { kind: 'thinking' | 'tool' | 'compacting' | 'waiting_subagents'; tool: string | null; since: string } | null
   blockers: Blocker[]; last_turn: LastTurn | null }
 export type Observation = { connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
-  main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null } | null
+  main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null; agent_details?: AgentActivity[] } | null
   queue: { pending: number | null; unread_by_member: number | null }; last_activity_at: string | null; reported_at: string
   evidence: { source: 'classifier' | 'runtime'; confidence: number | null } }
 /** what the program knows beside statusOf's view and the screen, for the record and its observation */
 export type RecordFacts = {
+  /** Outstanding dispatches in this main's transcript. Read for every online main. */
+  backgroundAgents?: () => BackgroundAgentSummary | null
   /** the text of a limit the program (usage_wall.py's state) cleared after the newest limit message in the transcript: that same text still on the
    *  screen is the cleared wall's, not a new one (11-26 07:13Z: chiron, eurymedon, angelia held as walled for 20 min after probe_after_switch) */
   cleared_limit_text?: string | null
@@ -536,8 +539,32 @@ export type ScreenCtx = { hash: string; seen_at: number; facts: ScreenFacts | nu
   /** the screen came from a look of the one capture (detail.screen is written); false: a screen's text handed in (tests), no look time */
   look?: boolean }
 export function composeRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, f: RecordFacts = {}, sc?: ScreenCtx | null): { view: StatusView; observation: Observation } {
-  const view = recordView(v, st, prog, f, sc ?? null)
-  return { view, observation: observe(v, st, prog, view, f) }
+  return finishRecord(v, st, prog, recordView(v, st, prog, f, sc ?? null), f)
+}
+/** No screen reader for this member. Keep the program's state and detail. */
+export function programRecord(prog: StatusView, f: RecordFacts) {
+  return finishRecord(null, null, prog, prog, f)
+}
+function finishRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, view: StatusView, f: RecordFacts) {
+  const observation = observe(v, st, prog, view, f)
+  if (observation.presence === 'online') {
+    const recorded = f.backgroundAgents?.()
+    const agents = recorded?.agents ?? observation.background?.agents
+    if (recorded || Number(agents) > 0) {
+      const detail = view.detail ?? {}
+      const background = detail.background && typeof detail.background === 'object' ? detail.background : {}
+      // A working verdict's 'waiting for N' also came from the screen. Use the confirmed count there.
+      const waiting = recorded && st && detail.judge_p != null && Number(detail.subagents) > 0 ? { subagents: agents } : {}
+      view = { ...view, detail: { ...detail, ...waiting, background: { ...background, ...(recorded ?? { agents }) },
+        ...(detail.background_agents !== undefined ? { background_agents: agents } : {}) } }
+    }
+    if (recorded) {
+      // Zero is already a complete snapshot in the original v1 shape.
+      observation.background = { shells: null, monitors: null, tasks: null, ...observation.background, agents: recorded.agents }
+      if (recorded.agents > 0) observation.background.agent_details = recorded.agent_details
+    }
+  }
+  return { view, observation }
 }
 /** the record alone (composeRecord's view) */
 export function publishView(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, f: RecordFacts = {}): StatusView {
@@ -942,6 +969,7 @@ export class ScreenStatus {
   /** the record (as view()) and its observation, from the one composition (composeRecord): the verdict in use, the screen showing now (its counts are
    *  the observation's background even with no verdict), whether the pane runs Claude Code, and the program's facts `f` */
   record(p: StatusView, f: RecordFacts = {}, fed = false): { view: StatusView; observation: Observation } {
+    if (!this.act.listed) return programRecord(p, { self: this.d.agent, ...f, alive: null })
     const c = this.cur, a = this.answer
     const ok = this.act.on && !!c && c.alive && !gone(p) && !!a?.v && (a.hash === c.hash || !!this.inflight)
     if (fed && this.act.listed) { if (ok && a!.v!.by === 'jev') this.stats.judged_jev++; else this.stats.judged_program++ }
@@ -951,8 +979,7 @@ export class ScreenStatus {
     const own = ok && a!.hash !== c!.hash
     const sc: ScreenCtx | null = ok ? (own ? { hash: a!.hash, seen_at: a!.seenAt, facts: a!.facts, look: a!.look } : { hash: c!.hash, seen_at: c!.at, facts: c!.facts, look: c!.seq > 0 })
       : seen?.alive ? { hash: seen.hash, seen_at: seen.at, facts: seen.facts, look: seen.seq > 0 } : null
-    const r = composeRecord(ok ? a!.v! : null, ok ? (own ? a!.parts.st : c!.parts.st) : seen?.alive ? seen.parts.st : null, p, { self: this.d.agent, ...f, alive: seen ? seen.alive : null }, sc)
-    return { view: this.act.listed ? r.view : p, observation: r.observation }
+    return composeRecord(ok ? a!.v! : null, ok ? (own ? a!.parts.st : c!.parts.st) : seen?.alive ? seen.parts.st : null, p, { self: this.d.agent, ...f, alive: seen ? seen.alive : null }, sc)
   }
   /** WO-168 stage two: the record for exactly this look's screen (the one a reader is about to act on): its own verdict when the judge has answered for its
    *  hash (the answer in use, or one cached within cacheMs), else the program's facts of it; never the verdict of another screen. null when JEV_SCREEN does

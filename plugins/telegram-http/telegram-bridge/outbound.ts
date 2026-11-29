@@ -95,11 +95,10 @@ export class Drawer {
         case 'receipt': return await this.drawReceipt(a, item)
         case 'action': return await this.drawAction(a, item)
         case 'action_resolved': return await this.drawResolved(a, item)
-        case 'observation': {
+        case 'observation':
           if (this.now() - Date.parse(item.at) > OLD_MS) return
           a.observe(String(item.chat), item.status, item.at)
           return
-        }
         default:
           if (this.d.extra && await this.d.extra(a, item)) return
           this.stats.skipped++

@@ -64,7 +64,8 @@ import { isSystemAlertEnabled, startSystemAlertWatcher, handleOtlpLogs, sendOpsA
 import { opsRecipients } from './ops-recipients.ts'
 import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
-import { ScreenStatus, Since, composeRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
+import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
+import { BackgroundAgents } from './background-agents.ts'
 import { MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
@@ -4558,7 +4559,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   const feed = (v: OnsenStatus.StatusView): void => {
     let f: RecordFacts = {}
     try { f = recordFacts() } catch (e) { log('warn', `onsen: status facts: ${e}`) }
-    const r = screenStatus ? screenStatus.record(v, f, true) : { view: v, observation: composeRecord(null, null, v, f).observation }
+    const r = screenStatus ? screenStatus.record(v, f, true) : programRecord(v, f)
     const pub = r.view
     if (takeMode?.active) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.held() })
     lastView = pub; lastObservation = r.observation
@@ -4612,27 +4613,33 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   /** WO-169: the one status record now: statusOf's view, through the screen reader when JEV_SCREEN lists this agent */
   // the lanes' and the wake decision's view is the published one: the same composition with the facts the view depends on (1.58.15: without
   // cleared_limit_text it still said walled while the published record said idle, so deliveries stayed held on the channel bot after 1.58.14)
-  const currentStatus = (): OnsenStatus.StatusView => { const v = compute(); return screenStatus ? screenStatus.record(v, { cleared_limit_text: clearedLimitText() }).view : v }
+  const currentStatus = (): OnsenStatus.StatusView => {
+    const v = compute(), f = mainFacts()
+    return (screenStatus ? screenStatus.record(v, f) : programRecord(v, f)).view
+  }
   // WO-169 part 2 (Chiron 00:29Z): the same composition also gives the observation (Onsen contract v1 §3) from the program's facts: the main's session,
   // its open turn and what opened it, its last turn, its queue, which menus the duty officer takes on this pane
   const sinceMem = new Since()
   // the limit message of a wall usage_wall.py cleared after the newest limit it found in the transcript (screen-status.ts recordView)
   const clearedLimitText = (): string | null => { try { return clearedLimitTextOf(wallReader.state()) } catch { return null } }
-  const recordFacts = (): RecordFacts => {
-    const now = Date.now()
-    const t = tap ? tap.turnFacts() : watch?.turnFacts() ?? null
+  const background = new BackgroundAgents()
+  const mainFacts = (): RecordFacts => {
     let sid: string | null = null
     try { sid = registry.mainSessionId() } catch {}
     if (!sid && Lanes.LANES_ON) { try { sid = Lanes.mainSessionId() } catch {} }
+    return { session_id: sid, backgroundAgents: () => background.read(TRANSCRIPT_DIR, sid), cleared_limit_text: clearedLimitText() }
+  }
+  const recordFacts = (): RecordFacts => {
+    const now = Date.now()
+    const t = tap ? tap.turnFacts() : watch?.turnFacts() ?? null
     const ownTmux = (process.env.CHANNEL_BOT_TMUX_SESSION ?? '').trim()
-    return { now, since: (k, val) => sinceMem.at(k, val, now), session_id: sid, turn: t ? { id: t.id, started_at: t.started_at, trigger: t.trigger } : null,
+    return { ...mainFacts(), now, since: (k, val) => sinceMem.at(k, val, now), turn: t ? { id: t.id, started_at: t.started_at, trigger: t.trigger } : null,
       turn_thread: t?.thread ?? null, last_turn: tap ? tap.lastTurn() : watch?.lastTurn() ?? null,
       queue: tap ? Lanes.mainQueueCounts() : facts.counts(), scheduleThread: th => Lanes.LANES_ON && Lanes.threadKeyKind(th) === 'schedule',
       // WO-180 (Chiron 04:42Z): who a menu waits on (screen-status.ts assigned): the duty officer while it watches the pane, the person it asked once it
       // asked (that question's Action), a permission prompt the person it went to on Telegram; the person is access.json's, as the Actions' assignees
       dutyWatches: !!ownTmux && !!dutyOfficer?.handles(ownTmux), person: mainPerson(),
-      asked: m => ownTmux && dutyOfficer ? dutyOfficer.openAskFor(ownTmux, m) : null, actionFor: m => openActionFor(m),   // WO-176: actionFor
-      cleared_limit_text: clearedLimitText() }
+      asked: m => ownTmux && dutyOfficer ? dutyOfficer.openAskFor(ownTmux, m) : null, actionFor: m => openActionFor(m) }   // WO-176: actionFor
   }
   onsenStatusCompute = currentStatus                                    // WO-157 / WO-169: the lanes' one state source (decideWake, 此刻, the same-matter gate, the Esc wrap-up)
   // WO-165 A (Joey TG chiron:2485; Chiron's WO-165 comment 18:26Z): JEV_SCREEN on for this agent (a comma list of names or `*`, as ONSEN_PULL; the plist's
@@ -4668,7 +4675,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     // WO-168: every look of the own pane (the officer's, a busy check's, its own) goes to the record once; and the record for exactly one look, for them
     ownPaneReader?.onLook(l => { if (l) { try { screenStatus?.sample(l) } catch (e) { log('warn', `screen-status: sample: ${e}`) } } })
     // the same program facts as currentStatus (a limit the program cleared, still on the screen, is no wall: 1.58.14 / 1.58.15)
-    ownRecordOf = l => { const r = screenStatus?.recordOf(l, compute(), { cleared_limit_text: clearedLimitText() }); return r ? { view: r.view, hash: r.hash } : null }
+    ownRecordOf = l => { const r = screenStatus?.recordOf(l, compute(), mainFacts()); return r ? { view: r.view, hash: r.hash } : null }
     // WO-168 item 8: the checks before a Telegram command read the own pane's state from the record of a look taken now (the text checks read its text)
     usePaneRecord(async tmux => {
       if (!ownPaneReader || tmux !== ownPaneTmux || !ownRecordOf) return null

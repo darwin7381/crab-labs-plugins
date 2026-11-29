@@ -103,6 +103,22 @@ const WAITING: Record<string, string> = { 'permission prompt': '權限詢問', '
   // WO-168 item 6: Chiron's questions v8 (screen-eval/v8/README.md)
   refusal_fallback: '安全機制擋下後的選單', switch_confirm: '換模型／思考強度的確認' }
 const OFFLINE: Record<string, string> = { no_registration: '沒有 session', pid_gone: '行程不在了', pid_reused: '行程不在了', not_connected: '連不上' }
+/** Telegram previews the start of the pin. Put the count next to the state mark and the child activity after the state text. */
+export function formatStatusLine(mark: string, text: string, bg?: { agents?: unknown; agent_details?: unknown } | null): string {
+  const n = Number(bg?.agents)
+  if (mark === '⚫' || !Number.isSafeInteger(n) || n < 1) return `${mark} ${text}`
+  const keycap = n >= 10 ? '🔟' : `${n}\uFE0F\u20E3`
+  const details: string[] = []
+  for (const a of Array.isArray(bg?.agent_details) ? bg.agent_details.slice(0, Math.min(n, 2)) : []) {
+    const name = typeof a?.description === 'string' ? a.description.replace(/\s+/g, ' ').trim().slice(0, 200) : ''
+    const last = Date.parse(a?.last_activity_at ?? '')
+    const time = Number.isFinite(last) ? `最後動作 ${tpe(last)}` : ''
+    const label = name && time ? `${name}（${time}）` : name || time
+    if (label) details.push(label)
+  }
+  const suffix = details.length ? `· 子 agent：${details.join('、')}${n > 2 ? `等 ${n} 隻` : ''}` : ''
+  return `${mark}${keycap} ${text}${suffix}`
+}
 /** line 1: what statusOf says, in Joey's words. `sinceMs`: when this state began; `now` for stuck's minutes. Precedence: offline, then the usage wall,
  *  then the state (compacting before stuck: a compaction writes nothing for minutes). */
 export function statusLine(v: StatusView, sinceMs: number, now = Date.now()): string {
@@ -112,6 +128,7 @@ export function statusLine(v: StatusView, sinceMs: number, now = Date.now()): st
     const r = String(d.reason ?? 'no_registration')
     return `⚫ 失連${since}：${OFFLINE[r] ?? r}`
   }
+  const line = (mark: string, text: string) => formatStatusLine(mark, text, d.background)
   if (d.walled) {
     const u = d.walled.until ? Date.parse(String(d.walled.until)) : NaN
     let reset = ''
@@ -121,35 +138,35 @@ export function statusLine(v: StatusView, sinceMs: number, now = Date.now()): st
       const date = day.toISOString().slice(0, 10) === today.toISOString().slice(0, 10) ? '' : `${day.getUTCMonth() + 1}/${day.getUTCDate()} `
       reset = `，${date}${tpe(u)} 解除`
     }
-    return `🔴 撞上限${reset}；每分鐘探測，通了自動放`
+    return line('🔴', `撞上限${reset}；每分鐘探測，通了自動放`)
   }
-  if (v.state === 'starting') return `⚪ 啟動中${since}`                  // WO-165 A (Jev reads the screen)
+  if (v.state === 'starting') return line('⚪', `啟動中${since}`)                  // WO-165 A (Jev reads the screen)
   if (v.state === 'idle') {
-    // WO-165 A: what Jev's reading adds to idle (background work the program counted on the screen; a turn just interrupted)
     const b = d.background && typeof d.background === 'object' ? d.background : null
-    const bg = b ? [Number(b.agents) > 0 ? `${Number(b.agents)} 隻子 agent` : '', Number(b.shells) > 0 ? `${Number(b.shells)} 個 shell` : '',
+    const bg = b ? [Number(b.shells) > 0 ? `${Number(b.shells)} 個 shell` : '',
       Number(b.monitors) > 0 ? `${Number(b.monitors)} 個 monitor` : ''].filter(Boolean).join('、') : ''
-    return bg ? `🟢 閒置${since}：背景還有 ${bg}` : d.interrupted ? `🟢 閒置${since}：剛被中斷` : `🟢 閒置${since}`
+    const extra = bg ? `：背景還有 ${bg}` : d.interrupted ? '：剛被中斷' : ''
+    return line('🟢', `閒置${since}${extra}`)
   }
   if (v.state === 'waiting') {
     const w = d.waitingFor == null ? '' : String(d.waitingFor)
-    return w ? `🟠 等你按${since}：${WAITING[w.toLowerCase()] ?? w}` : `🟠 等你按${since}`
+    return line('🟠', `等你按${since}${w ? `：${WAITING[w.toLowerCase()] ?? w}` : ''}`)
   }
   // busy, stuck (and any state statusOf may add later: shown as busy)
-  if (d.compacting) return `🟡 處理中${since}：壓縮中`
+  if (d.compacting) return line('🟡', `處理中${since}：壓縮中`)
   if (v.state === 'stuck') {
     const t = v.last_activity_at ? Date.parse(v.last_activity_at) : NaN
     const n = Number.isFinite(t) ? Math.max(0, Math.floor((now - t) / 60_000)) : null
     // the busy turn's start, not when it went quiet: 「處理中（14:00 起）：已經 10 分鐘沒動靜」 (WO-145 review)
     const ts = d.turn_started_at ? Date.parse(String(d.turn_started_at)) : NaN
     const s2 = Number.isFinite(ts) ? `（${tpe(ts)} 起）` : since
-    return n != null ? `🟡 處理中${s2}：已經 ${n} 分鐘沒動靜` : `🟡 處理中${s2}：很久沒動靜`
+    return line('🟡', `處理中${s2}：${n != null ? `已經 ${n} 分鐘沒動靜` : '很久沒動靜'}`)
   }
   const subs = Number(d.subagents ?? 0)
   // an MCP tool shows its own name, not the server's prefix: mcp__plugin_telegram-http_telegram-http__reply → reply
   const tool = d.tool?.name ? String(d.tool.name).replace(/^mcp__.*__/, '') : ''
   const doing = subs > 0 ? `等 ${subs} 隻子 agent` : tool
-  return doing ? `🟡 處理中${since}：${doing}` : `🟡 處理中${since}`
+  return line('🟡', `處理中${since}${doing ? `：${doing}` : ''}`)
 }
 /** line 2 ('' = no line): Joey's messages delivered and not yet seen, seen with nothing sent after (a part that is 0 is left out) */
 export function pendingLine(c: { unseen: number; seenNoOut: number }): string {
