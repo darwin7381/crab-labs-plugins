@@ -60,7 +60,7 @@ export class TakeMode {
   readonly path: string
   readonly connector: string
   checking = true
-  active = true  // This copy uses take routing even while it waits for permission to receive or send.
+  readonly active: boolean = true  // This copy uses take routing even while it waits for permission to receive or send.
   private stopped = false
   private timer?: ReturnType<typeof setTimeout>
   private reason = ''
@@ -155,8 +155,9 @@ export class TakeMode {
   }
 
   stop(): void {
+    if (this.stopped) return
     this.stopped = this.checking = true
     clearTimeout(this.timer)
-    if (this.active) { this.active = false; this.changed(false) }
+    this.changed(false)
   }
 }

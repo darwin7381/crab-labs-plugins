@@ -436,7 +436,7 @@ test.each(['UserPromptSubmit', 'PreToolUse', 'Stop'])('C4 a background notificat
 
 test('a pull member keeps its local offer binding when a background notification opens a turn', async () => {
   const r = await mainRig()
-  r.mode.stop()
+  r.useLegacyCopy(true)
   const did = r.enqueue(r.f.add('legacy-delivery'), true)
   await until(() => r.journal.get('msg', did)?.state === 'offered')
   await r.hook('UserPromptSubmit', { prompt_id: 'legacy-prompt', source: 'task-notification', dids: [] })
@@ -1118,6 +1118,9 @@ test('a saved take marker and a malformed 200 cannot authorize a sync or direct 
   await mode.probe()
   await r.sync()
   expect(r.client.pendingBytes()).toBe(0)
+  mode.stop()
+  expect(mode.canReceive).toBe(false)
+  expect(takeModeActive(mode)).toBe(true)
 })
 
 test('first take rechecks the current legacy records every minute and starts once all are clear', async () => {
@@ -2132,7 +2135,7 @@ test('one album offer acquires its three rows in one request and sends one notif
 for (const take of [false, true]) test('both closed-work notices on inherited rows, take=' + take, async () => {
   for (const why of ['cut_twice', 'stop_failure_gave_up']) {
     const r = await mainRig()
-    if (!take) r.mode.stop()
+    if (!take) r.useLegacyCopy(true)
     const row = r.f.add(why), did = r.enqueue(row, true)
     await until(() => r.offers.length > 0)
     await r.hook('UserPromptSubmit', { dids: [did] })
