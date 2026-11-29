@@ -960,11 +960,17 @@ export class CodexRunner {
     const dir = this.tmuxDir(j)
     if (!existsSync(dir)) return
     const killed: string[] = []
-    if (this.cfg.tmuxBin) for (const sock of socketsUnder(dir)) {
-      if (!sock.startsWith(dir + '/')) continue                                    // only this job's: never a path outside its folder
+    const label = tmuxLabel(this.cfg.agent, j.id)
+    // where tmux puts the job's label when it refuses the job's TMUX_TMPDIR (the 11-29 case): /tmp/tmux-<uid>/<label>, never the default socket
+    const fallback = label.startsWith('cx-') ? join('/tmp', `tmux-${process.getuid?.() ?? 0}`, label) : ''
+    let fallbackIsSocket = false
+    try { fallbackIsSocket = !!fallback && lstatSync(fallback).isSocket() } catch {}
+    const socks = [...socketsUnder(dir).filter(s => s.startsWith(dir + '/')), ...(fallbackIsSocket ? [fallback] : [])]   // only this job's
+    if (this.cfg.tmuxBin) for (const sock of socks) {
       const r = spawnSync(this.cfg.tmuxBin, ['-S', sock, 'kill-server'], { timeout: 5_000, stdio: 'ignore', env: { PATH: '/usr/bin:/bin' } })
-      if (r.status === 0) killed.push(sock.slice(dir.length + 1))
+      if (r.status === 0) killed.push(sock.startsWith(dir + '/') ? sock.slice(dir.length + 1) : sock)
     }
+    if (fallbackIsSocket) try { rmSync(fallback, { force: true }) } catch {}
     try { rmSync(dir, { recursive: true, force: true }) } catch (e) { this.log('warn', `${j.id}: its tmux folder ${dir} not removed: ${e}`) }
     if (killed.length) this.log('info', `${j.id}: its tmux server(s) ended: ${killed.join(', ')}`)
   }
