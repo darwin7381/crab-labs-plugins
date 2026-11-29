@@ -2423,7 +2423,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
       const turnId = await Lanes.mainTurnId()                                // WO-172: the main's turn, as the tg daemon has it
       const result = await sendToAgent(to, text, replyTo, noReply, op, 'call',
         { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, call, quote, minted: (id, ok) => { minted = id; delivered = ok } })
-      await Lanes.noteMainOutbound(minted, thread, hop, to, text, replyTo, delivered)   // PL2: met on the delivery
+      await Lanes.noteMainOutbound(minted, thread, hop, to, text, quote ?? replyTo, delivered, { quoteOnly: !!quote })
       return result + (thread ? ` [thread ${thread} hop ${hop}]` : '')
     },
   }
@@ -5105,7 +5105,7 @@ function factsFromPayload(p: any, chat: string, ref: string, thread?: number): O
 // first, before any comms row or route, and answered as delivered ({injected: true, duplicate: true}). A trusted delivery records its key
 // (onsen-inbox.json; claimed while it runs, so two arrivals of one key cannot both pass); a refused one (a ring with no router) leaves it free.
 type InboundBody = { text?: string; from?: string; verified_from?: string; chat_id?: string; logged?: boolean;
-  msg_id?: number; reply_to_id?: number; reply_to_from?: string; reply_to_text?: string;
+  msg_id?: number; reply_to_id?: number | string; reply_to_from?: string; reply_to_text?: string;
   no_reply?: boolean; op?: string | number; wake?: unknown; ring?: unknown; dedupe?: unknown; refs?: unknown; call_id?: string }
 type InboundAnswer = { code: number; json: Record<string, unknown> }
 async function deliverInbound(body: InboundBody | null, verdict: Verdict, o: { holdUnsigned: boolean; trusted: boolean; src: 'inject' | 'onsen'; item?: ItemRef }): Promise<InboundAnswer> {
@@ -5154,6 +5154,9 @@ async function logPeerArrival(row: Record<string, unknown>): Promise<number | un
 }
 async function deliverInboundTaken(body: InboundBody, text: string, opRef: string, verdict: Verdict, item?: ItemRef): Promise<InboundAnswer> {
   const from = verdict.sender
+  // The wire uses mesh-N to quote an unheld Call. The recipient's outbound ledger is keyed by N.
+  if (typeof body.reply_to_id === 'string' && /^mesh-[1-9]\d{0,17}$/.test(body.reply_to_id))
+    body = { ...body, reply_to_id: body.reply_to_id.slice(5) }
   // WO-141 phase 2: BTCC's mailbox ring (body ring:true with wake=mail, through the oncall receiver). It wakes the agent's mail lane and
   // nothing else: never a BTCC comms row (a ring is not a message), never the main. Lanes off: dropped and logged here (the watchdog's
   // hourly 讀信箱 reminder carries no ring and reaches the main as before). Lanes on: the router's mail lane (coalesced while it runs);

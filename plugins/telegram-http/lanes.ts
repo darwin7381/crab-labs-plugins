@@ -6366,8 +6366,9 @@ function keepPromise(p: OpenPromise, how: string, ref: string): void {
  *  002s: an ANSWER is what a message keeps. A commitment (level `commitment`: something to deliver by a time) is closed by commitment_done only: in
  *  002s's smoke (C07 s3) the main recorded 「/v2/orders/bulk 週五前」 and one second later the message that TOLD Eve so was matched to it (the only open
  *  item of that peer, confidence 0.98) and closed it; a later message on the same thread would have closed it the same way. */
-export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true): Promise<string[]> {
-  if (!events) return []
+export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true,
+  options: { quoteOnly?: boolean } = {}): Promise<string[]> {
+  if (!events || options.quoteOnly) return []
   const inTurn = mainSentInTurn(String(to), ref, delivered)
   if (inTurn.length || !delivered) return inTurn
   const peer = String(to).toLowerCase()
@@ -8936,10 +8937,10 @@ export async function routeRemote(ev: InEvent): Promise<Decision | null> {
 }
 /** inbox role: tell the tg daemon about a mesh send made by the main (send_to_agent). */
 export async function noteMainOutbound(msgId: number | undefined, thread: string | undefined, hop: number | undefined,
-  to?: string, text?: string, replyTo?: number | string, delivered = true, o: { line?: Line; ref?: string } = {}): Promise<void> {
+  to?: string, text?: string, replyTo?: number | string, delivered = true, o: { line?: Line; ref?: string; quoteOnly?: boolean } = {}): Promise<void> {
   if (msgId == null && !o.ref) return
   await peerCall(TG_PORT, '/lanes/outbound', 'POST', { msgId: msgId ?? o.ref, owner: 'main', thread: thread ?? null, hop: hop ?? null, to: to ?? null, text: (text ?? '').slice(0, 400),
-    reply_to: replyTo ?? null, delivered, line: o.line ?? 'call' })    // 002k (C4): what the send quotes; with the thread it says which promise the send answers. PL2: the delivery result
+    reply_to: replyTo ?? null, delivered, line: o.line ?? 'call', ...(o.quoteOnly ? { quote_only: true } : {}) })
 }
 /** inbox role, WO-127 (item 6): the main checked mail #id off itself (its mailbox_check went through): a card it did not answer is closed */
 export async function noteMainMailChecked(mailId: number): Promise<void> {
@@ -9153,8 +9154,8 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
           text: `send_to_agent(${isCall ? 'call' : String(b.line)}) → ${String(b.to)}：${String(b.text).slice(0, 300)}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
         // PL2: the turn's events first; 002j/002k C4: a promise it names. 002w (F, gap 16): then the one promise check, onto the event the send is about (the
         // one it answered, else its turn's first). Not awaited: the send is long done
-        const turnEv = mainTurn()?.events[0]?.id
-        void mainSentTo(String(b.to), b.thread ?? null, b.reply_to ?? null, String(b.text), String(b.msgId), b.delivered !== false)
+        const turnEv = b.quote_only ? undefined : mainTurn()?.events[0]?.id
+        void mainSentTo(String(b.to), b.thread ?? null, b.reply_to ?? null, String(b.text), String(b.msgId), b.delivered !== false, { quoteOnly: b.quote_only === true })
           .then(met => mainCommitmentCheck({ msgId: b.msgId, to: String(b.to), text: String(b.text), thread: where, ev: met[0] ?? turnEv }))
       }
       saveState(); sendJson(res, 200, { ok: true }); return true

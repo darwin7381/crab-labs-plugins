@@ -552,6 +552,8 @@ test('002l D16, PL2 G06 / B02 / E01: the main\'s reply is a request against the 
   expect(rows().find(r => r.lane === 'main' && r.refs?.message_id === 1015)!.refs).toMatchObject({ tier: 'silent', events: [p.id] })
   // its send_to_agent in the same turn meets the answer it owes eve, on the delivery result only
   const owed = () => obs(p.id).find(o => o.kind === 'peer' && o.owner === 'main')!
+  await L.mainSentTo('eve', null, '9900', '回覆另一則訊息', '7000', true, { quoteOnly: true })
+  expect(owed().state).toBe('open')
   await L.mainSentTo('eve', null, null, '還在確認', '7001', false)
   expect(owed().state).toBe('open')                                                           // not delivered: still owed
   await L.mainSentTo('eve', null, null, '可以，週五前給你', '7002', true)
