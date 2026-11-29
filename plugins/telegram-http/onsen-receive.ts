@@ -14,6 +14,7 @@ export type ReceiveResult = { given: Set<string>; gone: Set<string>; claimed: Se
 const empty = (): ReceiveResult => ({ given: new Set(), gone: new Set(), claimed: new Set() })
 export const itemIds = (refs: ItemRef[]) => refs.map(r => r.onsen_item_id)
 
+export type RetryDelivery = (id: string) => void | Promise<void>
 export type HeldCall = { item: string; call?: string; run?: string; scheduled: boolean }
 export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
@@ -26,7 +27,7 @@ export type ClaimStore = {
   inSession(id: string): boolean
   completed(id: string): boolean
   waitingForMainCall(id: string): boolean
-  checkMainCall(id: string): Promise<'open' | 'wait' | { final: string; note: string }>
+  checkMainCall(id: string, retry?: RetryDelivery): Promise<'open' | 'wait' | { final: string; note: string }>
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean
@@ -56,11 +57,12 @@ export class ItemReceiver {
     for (const ref of refs ?? []) if (this.claims.owns(ref.onsen_item_id, ref.onsen_version)) this.claims.bind(ref.onsen_item_id, session, turn, registrySession)
   }
 
-  async receiveForSession(refs: ItemRef[], hook = false, binding = false, onGone?: (ids: Set<string>) => void,
-    lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined): Promise<ReceiveResult> {
+  async receiveForSession(refs: ItemRef[], options: { hook?: boolean; binding?: boolean; onGone?: (ids: Set<string>) => void;
+    lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined; retry?: RetryDelivery }): Promise<ReceiveResult> {
+    const { hook, binding, onGone, lateOutcome, retry } = options
     const result = await this.receive(refs, hook, binding || 'main-retry', onGone, lateOutcome)
     for (const id of result.given) {
-      const check = await this.claims.checkMainCall(id)
+      const check = await this.claims.checkMainCall(id, retry)
       if (check === 'open') continue
       result.given.delete(id)
       if (typeof check === 'object') { result.gone.add(id); onGone?.(new Set([id])) }

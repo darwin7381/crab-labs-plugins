@@ -118,7 +118,15 @@ export class RoamerItems {
     if (refs.some(ref => this.o.claims.waitingForState(target.session_id, ref.onsen_item_id))) return
     // A long turn may outgrow TurnWatch's ordinary tail before the daemon restarts.
     try { target.transcriptOffset = statSync(target.transcript).size } catch { target.transcriptOffset = 0 }
-    const given = (await this.o.receiver.receiveForSession(refs.map(r => ({ ...r, target })))).given
+    const retry = (id: string) => {
+      if (!this.o.receiver.mode.canReceive) return
+      const current = this.offerTo(session)
+      if (current?.stream === stream && current.target.claude_pid === target.claude_pid) return this.offer(refs, notification)
+      const held = refs.filter(r => r.onsen_item_id === id)
+      if (this.o.alive(target.claude_pid)) this.o.receiver.report(held, 'not_taken')
+      else this.o.receiver.report(held, 'cut', { half_done: false })
+    }
+    const given = (await this.o.receiver.receiveForSession(refs.map(r => ({ ...r, target })), { retry })).given
     if (!given.size) return
     const held = refs.filter(r => given.has(r.onsen_item_id))
     if (!this.o.alive(target.claude_pid)) { this.o.receiver.report(held, 'cut', { half_done: false }); return }

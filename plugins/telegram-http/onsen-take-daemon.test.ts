@@ -1443,6 +1443,31 @@ async function target(d: Awaited<ReturnType<typeof daemon>>, resumed?: string) {
     stop: () => write({ type: 'system', subtype: 'turn_duration' }) }
 }
 
+for (const route of ['lane', 'roamer'] as const) test(route + ' retries a held Call after 503 without a new waiting Item', async () => {
+  const roaming = route === 'roamer'
+  const d = roaming ? await daemon(roamerEnv, 200, roamerState) : await daemon({}, 200, scriptedLane)
+  const tui = roaming ? await target(d) : undefined
+  if (tui) { tui.select(); await waitFor(() => existsSync(join(d.state, 'onsen', 'claims.json')) && readFileSync(join(d.state, 'onsen', 'claims.json'), 'utf8').includes(tui.sid)) }
+  const id = '8265'
+  d.f.callLookups.set(id, { status: 503 })
+  const row = d.f.add('call-retry', roaming ? 'call' : 'schedule', { from: roaming ? 'eve' : 'scheduler', call_id: id,
+    refs: roaming ? [] : [{ kind: 'run', value: '764' }], payload: { text: roaming ? 'peer retry' : '[scheduled][check][run:764] retry', line: 'call', frequency: 'high', run_id: '764' } })
+  const gets = () => d.f.calls.filter(c => c.path === '/v1/calls/' + id).length
+  await waitFor(() => gets() === 1)
+  const claim = row.claim!.id
+  expect(row.in_session_at).toBeNull()
+  d.f.callLookups.set(id, { status: 200, state: 'running' })
+  if (tui) { await waitFor(() => tui.got.length === 1); tui.accept(tui.got[0]) }
+  await waitFor(() => row.in_session_at != null)
+  expect(row.claim?.id).toBe(claim)
+  expect(gets()).toBe(2)
+  if (tui) tui.stop()
+  else writeFileSync(join(d.root, 'release-lane'), '')
+  await waitFor(() => row.state === 'completed', 10_000)
+  expect(row.failures).toBe(0)
+  expect(row.events?.filter(e => e.kind === 'in_session')).toHaveLength(1)
+}, 25_000)
+
 test('roamer switches between two live streams in one cwd, binds on intake and completes only the receiving UUID', async () => {
   const d = await daemon({ ...roamerEnv, ONSEN_BRIDGE_WAIT_MS: '10', C6_SHORT_BUSY: '1' }, 200, roamerState)
   const unaddressed = d.f.add('before-any-target')

@@ -3451,7 +3451,7 @@ async function takeSteering(tok: RunTok, ids: string[], res: ServerResponse) {
   }
   const batches = []
   for (let start = 0; start < refs.length; start += 100)
-    batches.push(receiver.receiveForSession(refs.slice(start, start + 100), true, false, dropGone, () => closedLaneOutcome(lane)))
+    batches.push(receiver.receiveForSession(refs.slice(start, start + 100), { hook: true, onGone: dropGone, lateOutcome: () => closedLaneOutcome(lane) }))
   const results = await Promise.all(batches)
   const given = new Set(results.flatMap(r => [...r.given]))
   const taken = refs.filter(r => given.has(r.onsen_item_id))
@@ -5422,7 +5422,7 @@ function startRun(it: QItem, acquired = false): void {
     const probeEvent = it.wallProbe && runEvents(it).find(ev => ev.onsen_items?.length)
     const requested = probeEvent ? probeEvent.onsen_items! : refs
     const binding = !lane || !!th?.stopped || !!th && threadFresh(th) >= THREAD_BUDGET
-    void receiver.receiveForSession(requested, false, binding, undefined, () => closedLaneOutcome(lane)).then(({ given, gone }) => {
+    void receiver.receiveForSession(requested, { binding, lateOutcome: () => closedLaneOutcome(lane), retry: sweepQueue }).then(({ given, gone }) => {
       if (it.state === 'queued' && !sessionBusy(it)) {
         const received = receivedRun(it, given, gone, receiver)
         if (received) startRun(received, true)

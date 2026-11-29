@@ -5,7 +5,7 @@ import type { CallCheck, ItemResultLine } from './onsen-client.ts'
 import type { Journal } from './lanes-state.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
 import { claudeSessionId, roamerSessionId, type InboxItem, type ItemRef, type ReceivingState, type ReceivingTarget } from './onsen-items.ts'
-import type { ClaimStore, ItemReport, Outcome, ReportFields } from './onsen-receive.ts'
+import type { ClaimStore, ItemReport, Outcome, ReportFields, RetryDelivery } from './onsen-receive.ts'
 
 const intermediate = new Set<Outcome>(['in_session', 'owed', 'background', 'stuck', 'deferred'])
 const week = 7 * 86400_000
@@ -281,7 +281,7 @@ export class Claims implements ClaimStore {
     return this.spool.recordLateMainResult(run, session, result)
   }
   waitingForMainCall(id: string): boolean { return this.mainCallChecks.has(this.rows[id]!) }
-  async checkMainCall(id: string): Promise<'open' | 'wait' | { final: string; note: string }> {
+  async checkMainCall(id: string, retry?: RetryDelivery): Promise<'open' | 'wait' | { final: string; note: string }> {
     const row = this.rows[id]
     if (!this.owns(id)) return 'wait'
     if (!row.call_id) return 'open'
@@ -295,10 +295,16 @@ export class Claims implements ClaimStore {
     if (this.rows[id] !== row || !this.owns(id)) return 'wait'
     // Completion is also accepted from an old claim. Check the Item before sending it:
     // a caller may already have withdrawn it after our lease expired.
-    const item = typeof check === 'object' ? await this.spool.lookupItem(id) : undefined
+    const item = typeof check === 'object' ? await this.spool.lookupItem(id).catch(() => undefined) : undefined
     if (this.rows[id] !== row || !this.owns(id)) return 'wait'
     if (check === 'wait' || (typeof check === 'object' && item === undefined)) {
       this.mainCallChecks.set(row, { next: this.now() + delay, delay })
+      // The main has its own pump. Wake other owners on the same backoff, even if the
+      // claimed Item no longer appears in peek. The next GET or a released claim clears this timer.
+      if (retry) this.timers.set(id, setInterval(() => {
+        if (this.rows[id] === row && this.owns(id) && !row.in_session_at)
+          void Promise.resolve().then(() => retry(id)).catch(e => this.spool.cfg.log?.('info', '重查 Item ' + id + '：' + e))
+      }, delay).unref())
       return 'wait'
     }
     this.mainCallChecks.delete(row)
