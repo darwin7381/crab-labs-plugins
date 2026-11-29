@@ -170,44 +170,41 @@ describe('the spool: PUT /v1/calls/<id>/state', () => {
     record: true, credential: () => CRED, log: (l, m) => logs.push(`${l} ${m}`), fetch: f, intervalMs: 3_600_000 })
   const line = (o: Partial<CallStateLine> & { state: CallStateLine['body']['state']; at?: string }): CallStateLine => ({ call_id: o.call_id ?? '1', kind: o.kind ?? 'peer_call',
     event: o.event ?? 'mesh-9001', idem: 'i', body: { state: o.state, session_id: o.body?.session_id ?? 'main', at: o.at ?? new Date().toISOString() } })
-  test.each([200, 202, 403, 404])('a legacy result verifies a take-mode acknowledgment and retains main refusal rules (HTTP %i)', async status => {
+  test.each([200, 202, 403, 404])('a pull result retains its original PUT semantics in pull mode (HTTP %i)', async status => {
     const keys: (string | null)[] = []
     const c = client((async (_url, init) => {
       keys.push(new Headers(init?.headers).get('Idempotency-Key'))
-      return Response.json({ data: { state: 'completed', result: { outcome: 'ok', body: { text: '' } } } }, { status })
+      return Response.json({}, { status })
     }) as typeof fetch)
     const end = line({ state: 'completed' })
     end.body.result = { outcome: 'ok' }
     c.recordCall(end)
-    c.cfg.takingItems = () => true
     await c.syncNow(true)
     await new OnsenClient(c.cfg).syncNow(true)
-    expect(keys).toEqual(status === 202 ? [null, null] : [null])
-    expect(c.pendingBytes() > 0).toBe(status === 202)
+    expect(keys).toEqual([null])
+    expect(c.pendingBytes()).toBe(0)
     expect(c.stats.rejected).toBe(Number(status >= 400))
   })
-  test.each(['completed', 'failed'] as const)('a legacy %s waits for its result and the legacy ACK after switching', async state => {
-    let acked = false, stored: unknown = null
-    const expected = state === 'failed' ? { outcome: 'failed' } : { outcome: 'ok', body: { format: 'markdown' as const, text: 'old receipt' } }
-    const requests: any[] = []
-    const c = client((async (_url, init) => {
-      const body = JSON.parse(String(init?.body))
-      requests.push(body)
-      if (!body.state) stored = body.result
-      return Response.json({ data: { state: acked ? state : 'queued', result: stored } })
-    }) as typeof fetch)
-    const end = line({ state })
-    if (state === 'completed') end.body.result = expected
-    c.recordCall(end)
-    c.cfg.takingItems = () => true
-    await c.syncNow(true)
-    expect(requests).toEqual([end.body, { result: expected }])
-    expect(c.legacyPending()).toBe(true)
-    acked = true
-    const resumed = new OnsenClient(c.cfg)
-    await resumed.syncNow(true)
-    expect(requests.at(-1)).toEqual(end.body)
-    expect(resumed.legacyPending()).toBe(false)
+  test('first take inspects the FIFO and unbound schedule results without consuming either', async () => {
+    const o = onsen(), old = client(o.f)
+    old.recordCall(line({ state: 'failed', call_id: '417' }))
+    const receipt = { event: 'schedule', idem: 'legacy-804', call_id: null, run_id: '804',
+      body: { result: { outcome: 'ok', body: { format: 'markdown', text: 'old text' } } } }
+    const file = join(old.cfg.dir, 'scheduled-results.json')
+    writeFileSync(file, JSON.stringify({ legacy: { receipt } }))
+    let ready = false
+    const boot = new OnsenClient({ ...old.cfg, canSync: () => ready })
+    const before = [old.spool, file].map(f => readFileSync(f, 'utf8'))
+    expect(boot.legacyPending()).toEqual([expect.stringContaining('Call 417'), expect.stringContaining('run 804')])
+    await boot.syncNow(true)
+    expect(o.log).toEqual([])
+    expect([old.spool, file].map(f => readFileSync(f, 'utf8'))).toEqual(before)
+    writeFileSync(boot.cursorFile, JSON.stringify({ offset: Buffer.byteLength(before[0]!) }))
+    writeFileSync(file, '{}')
+    expect(boot.legacyPending()).toEqual([])
+    ready = true
+    await boot.syncNow(true)
+    expect(o.log).toEqual([])
   })
   test('by its id: PUT with the body Onsen takes (state, session_id, result, at), in order', async () => {
     const o = onsen(), c = client(o.f)

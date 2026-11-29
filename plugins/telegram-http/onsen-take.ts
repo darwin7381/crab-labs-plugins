@@ -57,23 +57,24 @@ export class TakeMode {
   private stopped = false
   private timer?: ReturnType<typeof setTimeout>
   private reason = ''
-  beforeFirstTake?: () => Promise<boolean>
-  legacyModeKnown = false
-  private drained = false
-  private readonly drainFile?: string
+  beforeFirstTake?: (fromPull: boolean) => Promise<string[]>
+  private confirmedPull = false
+  private inspected = false
+  private readonly inspectionFile?: string
+  get spoolReady(): boolean { return this.confirmedPull || this.active && this.inspected }
   private readonly modeFile?: string
   private offset = 0
   readonly now = () => Date.now() + this.offset
 
   constructor(readonly member: string, readonly req: ItemRequest, readonly changed: (canReceive: boolean) => void | Promise<void>,
-    readonly log: (line: string, level?: 'info' | 'error') => void, machine: string | { stateDir: string } = machineName(),
+    readonly log: (line: string, level?: 'info' | 'warn' | 'error') => void, machine: string | { stateDir: string } = machineName(),
     readonly later = (fn: () => void, ms: number) => setTimeout(fn, ms)) {
     this.path = '/v1/members/' + encodeURIComponent(member) + '/items'
     this.connector = typeof machine === 'string' ? machine + '/' + member : connectorId(machine.stateDir, member)
     if (typeof machine !== 'string') {
       this.modeFile = join(machine.stateDir, 'onsen', 'take-member')
-      this.drainFile = join(machine.stateDir, 'onsen', 'legacy-drained')
-      try { this.drained = readFileSync(this.drainFile, 'utf8') === member }
+      this.inspectionFile = join(machine.stateDir, 'onsen', 'take-preflight')
+      try { this.inspected = readFileSync(this.inspectionFile, 'utf8') === member }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
       try { this.active = readFileSync(this.modeFile, 'utf8') === member }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
@@ -96,7 +97,8 @@ export class TakeMode {
     const probe = await deliveryMode(this.req, this.path, this.connector, this.active)
     if (this.stopped) return
     this.checking = false
-    this.legacyModeKnown = probe.take || probe.mode === 'not_current_connector' || [400, 404, 409].includes(probe.status ?? 0)
+    const fromPull = this.confirmedPull
+    this.confirmedPull = probe.mode === 'pull' && [400, 404, 409].includes(probe.status ?? 0)
     if (probe.mode === 'not_current_connector') {
       this.rememberMode(true)
       this.pause(probe.mode, 45_000)
@@ -109,23 +111,31 @@ export class TakeMode {
     }
     this.rememberMode(probe.take)
     if (!this.active) {
-      if (this.legacyModeKnown && this.drained && this.drainFile) { unlinkSync(this.drainFile); this.drained = false }
+      if (this.confirmedPull && this.inspected && this.inspectionFile) { unlinkSync(this.inspectionFile); this.inspected = false }
       this.pause('mode probe: ' + (probe.status ? 'HTTP ' + probe.status : 'no response'), 60_000)
       return
     }
-    if (!this.drained && this.beforeFirstTake) {
+    if (!this.inspected) {
       this.checking = true
       try {
-        if (!await this.beforeFirstTake()) { this.pause('等待舊路在途交付及 ACK', 2000); return }
+        const pending = await this.beforeFirstTake?.(fromPull) ?? []
         if (this.stopped) return
-        if (this.drainFile) {
-          const tmp = this.drainFile + '.' + process.pid
-          writeFileSync(tmp, this.member, { mode: 0o600 })
-          renameSync(tmp, this.drainFile)
+        if (pending.length) {
+          this.log('舊路仍有在途：' + pending.join('、') + '；60 秒後再檢查', 'warn')
+          this.pause('等待舊版完成在途', 60_000)
+          return
         }
-        this.drained = true
-        this.log('舊路在途已清空')
-      } catch (e) { this.pause('查詢舊路在途失敗：' + e, 2000); return }
+        if (this.inspectionFile) {
+          const tmp = this.inspectionFile + '.' + process.pid
+          writeFileSync(tmp, this.member, { mode: 0o600 })
+          renameSync(tmp, this.inspectionFile)
+        }
+        this.inspected = true
+      } catch (e) {
+        this.log('無法確認舊路在途：' + e + '；60 秒後再檢查', 'warn')
+        this.pause('等待首切檢查', 60_000)
+        return
+      }
       this.checking = false
     }
     if (Number.isFinite(probe.asOf)) this.offset = probe.asOf - Date.now()

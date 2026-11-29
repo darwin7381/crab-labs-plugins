@@ -101,6 +101,14 @@ export class OnsenInbox {
     if (Array.isArray(j.keys)) for (const e of j.keys) if (Array.isArray(e) && typeof e[0] === 'string') this.keys.set(e[0], Number(e[1]) || 0)
     this.trim()
   }
+  /** Inspect the current disk snapshot on every preflight; a different copy can finish it between checks. */
+  legacyPending(): string[] {
+    const disk = new OnsenInbox({ file: this.o.file })
+    const pending = disk.pending.map(it => `inbox seq ${it.seq} (${it.kind ?? 'item'}${it.call_id ? ', Call ' + it.call_id : ''})`)
+    if (disk.ackedSeq < disk.lastSeq) pending.push(`inbox ACK seq ${disk.ackedSeq + 1}–${disk.lastSeq}`)
+    if (disk.readError || this.dirty) pending.push('onsen-inbox.json 未能確認')
+    return pending
+  }
   /** atomic (tmp + rename), 0600; a failure is logged once an hour and the state stays in memory */
   save(): void {
     const body: InboxFile = { v: 1, last_seq: this.lastSeq, acked_seq: this.ackedSeq, pending: this.pending, keys: [...this.keys], based: this.based, saved_at: new Date(this.now()).toISOString() }
@@ -203,7 +211,7 @@ export class OnsenPuller {
   readonly stats = { last_poll_at: null as string | null, polls: 0, taken: 0, delivered: 0, dup_dropped: 0, undelivered: 0, unkeyed: 0, replayed: 0,
     resets: 0, errors: 0, last_error: null as string | null, baseline: null as number | null, held: 0, held_then_delivered: 0 }
   /** deliver's `again`: the item was answered `later` before (a retry: its delivery may try once instead of its own retry series) */
-  constructor(readonly o: { req: Req; base: string; inbox: OnsenInbox; deliver: (it: PullItem, again?: boolean) => Promise<HandResult>; log: Log; host: string; drainOnly?: boolean
+  constructor(readonly o: { req: Req; base: string; inbox: OnsenInbox; deliver: (it: PullItem, again?: boolean) => Promise<HandResult>; log: Log; host: string
     waitS?: number; limit?: number; minBackoffMs?: number; maxBackoffMs?: number; now?: () => number; noCredentialRetryMs?: number; laterMs?: number }) {}
   private now(): number { return this.o.now ? this.o.now() : Date.now() }
 
@@ -264,7 +272,9 @@ export class OnsenPuller {
     else throw new Error(`ack ${upto}: ${r ? `HTTP ${r.status}` : 'no credential'}`)
   }
 
+  private pullConfirmed = false
   private pullPaused({ status, json }: NonNullable<Answer>): boolean {
+    this.pullConfirmed = status === 200
     if (status === 409 && json?.detail?.code !== 'take_member' && json?.error?.code !== 'take_member') return false
     if (status === 409 && !this.takeMember) this.o.log('info', 'onsen inbox: member is on take; checking again in 60 s')
     if (status === 200 && this.takeMember) this.o.log('info', 'onsen inbox: member is on pull again')
@@ -274,12 +284,13 @@ export class OnsenPuller {
 
   /** one round: hand on what is pending, ack, one long poll, take and hand on what it gave, ack. Throws on any failure (the loop backs off). */
   async once(): Promise<void> {
-    if (this.o.drainOnly) {
-      await this.drain()
-      await this.ack()
-      if (!this.o.inbox.pending.length && this.o.inbox.ackedSeq === this.o.inbox.lastSeq) this.running = false
-      else await this.sleep(this.o.laterMs ?? LATER_MS)
-      return
+    // A saved GET or unconfirmed ACK belongs to the pull connector. Probe without
+    // fetching work before replaying it, even when the inbox starts ahead of telegram-http.
+    if (!this.pullConfirmed && (this.o.inbox.pending.length || this.o.inbox.lastSeq > this.o.inbox.ackedSeq)) {
+      const r = await this.o.req('GET', `/inbox?after=${BASELINE_AFTER}&wait=0&limit=1&host=${encodeURIComponent(this.o.host)}`, undefined, 15_000)
+      if (!r) throw new NoCredential()
+      if (this.pullPaused(r)) return
+      if (r.status !== 200) throw new Error('could not confirm pull mode: HTTP ' + r.status)
     }
     if (!this.o.inbox.based) { await this.baseline(); return }
     await this.drain()

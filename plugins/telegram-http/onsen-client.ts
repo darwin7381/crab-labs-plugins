@@ -159,6 +159,13 @@ function restoreResult(key: string, entry: PendingResult & { correctionRefused?:
   }
   return entry
 }
+// Current take results name their claim. A late main receipt has a per-Call key.
+function legacyReceipt(r: ResultLine): boolean {
+  return !('claim' in r && r.claim) && !(r.call_id && r.idem === 'call:' + r.call_id + ':result' && !r.body.state)
+}
+function resultLabel(r: ResultLine): string {
+  return [r.call_id && 'Call ' + r.call_id, 'run_id' in r && 'run ' + r.run_id, r.body.state, r.idem].filter(Boolean).join(' ')
+}
 function resultIds(receipt: ResultLine): NonNullable<ItemReport['resultFor']> {
   return { call_id: receipt.call_id ?? undefined, run_id: 'run_id' in receipt ? receipt.run_id : undefined }
 }
@@ -414,7 +421,7 @@ export type OnsenConfig = {
   base: string
   agent: string
   roamer?: boolean
-  legacyModeKnown?: () => boolean
+  canSync?: () => boolean
   takingItems?: () => boolean
   /** false (ONSEN_RECORD=0): nothing is recorded or synced; chat_history still asks Onsen */
   record: boolean
@@ -518,7 +525,10 @@ export class OnsenClient {
   private observers: Array<(line: SpoolLine) => void> = []
   /** WO-175: what became of the Call lines sent lately (idem → fate), and who waits for one not sent yet */
   // Completions retain their claim identity. All receipts for the same Call gate their reports.
+  // Shared FIFO formats (status, delivery, etc.) written by this boot are current work.
+  private priorSpoolEnd = 0
   private scheduled: Record<string, PendingResult> = Object.create(null)
+  private deferredLegacy = new Set<string>()
   private legacyResults = new Set<string>()
   private scheduledFlights = new Map<string, Promise<void>>()
   private resultPuts = new Map<string, Promise<unknown>>()
@@ -526,7 +536,9 @@ export class OnsenClient {
   private saveScheduled(): void {
     mkdirSync(this.cfg.dir, { recursive: true, mode: 0o700 })
     const file = join(this.cfg.dir, 'scheduled-results.json'), tmp = file + '.' + process.pid + '.tmp'
-    writeFileSync(tmp, JSON.stringify(this.scheduled), { mode: 0o600 })
+    const disk = this.deferredLegacy.size ? this.readResults() : {}
+    const deferred = Object.fromEntries([...this.deferredLegacy].filter(key => disk[key]).map(key => [key, disk[key]]))
+    writeFileSync(tmp, JSON.stringify({ ...this.scheduled, ...deferred }), { mode: 0o600 })
     renameSync(tmp, file)
   }
   private holdScheduled(claim: string, patch: { receipt?: ResultLine; completion?: ItemReport; noReceipt?: UnreceiptedSchedule }): boolean {
@@ -668,6 +680,7 @@ export class OnsenClient {
     const old = new Map(pending.filter(({ line }) => line.r.body.outcome === 'completed').map(({ line }) => [line.r.item_id, line.r]))
     if (old.size) for (const line of this.pendingLines()) {
       if (line.k !== 'c' || !('run_id' in line.r)) continue
+      if (!line.takeResult && !line.r.claim && this.cfg.canSync?.() === false) continue
       const id = /^item-(.+)-v\d+(?:-\w+)?$/.exec(line.r.event)?.[1]
       const completion = id && old.get(id)
       if (completion) {
@@ -701,12 +714,31 @@ export class OnsenClient {
       offset = lines[lines.length - 1]!.end
     }
   }
-  legacyPending(): boolean {
-    for (const line of this.pendingLines()) {
-      if (line.k === 'ir' || line.k === 'item' || line.k === 'self' || line.k === 'c' && (line.takeResult || 'run_id' in line.r)) continue
-      return true
+  markPullSpool(): void {
+    try { this.priorSpoolEnd = statSync(this.spool).size }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
+  }
+  legacyPending(): string[] {
+    const pending: string[] = []
+    let offset = this.readCursor()
+    for (;;) {
+      const batch = this.unsent(offset, true)
+      if (!batch.length) break
+      for (const { line, end } of batch) {
+        offset = end
+        if (line?.k === 'ir' || line?.k === 'item' || line?.k === 'self') continue
+        if (line?.k === 'c') {
+          if (line.takeResult || 'claim' in line.r && line.r.claim) continue
+          pending.push('FIFO ' + end + ' ' + resultLabel(line.r))
+        } else if (!line || end <= this.priorSpoolEnd) pending.push('FIFO ' + end + ' ' + (line ? line.k + ' ' + lineKey(line) : '未能辨識'))
+      }
     }
-    return false
+    const disk = this.readResults()
+    for (const [key, entry] of Object.entries(disk)) {
+      if (entry.receipt && !entry.archived && entry.putStatus !== 200 && legacyReceipt(entry.receipt))
+        pending.push('scheduled-results ' + key + ' ' + resultLabel(entry.receipt))
+    }
+    return pending
   }
   hasItemReports(): boolean { return this.itemReports > 0 }
   private itemWriteAck?: (write: ItemWrite, row?: import('./onsen-items.ts').InboxItem) => void
@@ -784,6 +816,10 @@ export class OnsenClient {
   /** 1.58.32: the records Onsen refused for good (a 4xx; also counted in `rejected`) and the last of them; /healthz onsen.skipped */
   readonly skipped = { count: 0, last: null as (SkippedInfo & { at: string; key: string }) | null }
 
+  private readResults(): Record<string, PendingResult> {
+    try { return JSON.parse(readFileSync(join(this.cfg.dir, 'scheduled-results.json'), 'utf8')) }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw e }
+  }
   constructor(readonly cfg: OnsenConfig) {
     this.spool = join(cfg.dir, 'spool.jsonl')
     this.spoolOld = join(cfg.dir, 'spool.1.jsonl')
@@ -792,10 +828,15 @@ export class OnsenClient {
     this.refusedReportEnd = this.readCursor('refusedReportEnd')
     this.refusedCallEnd = this.readCursor('refusedCallEnd')
     this.rejected = join(cfg.dir, 'rejected.jsonl')
-    try { Object.assign(this.scheduled, JSON.parse(readFileSync(join(cfg.dir, 'scheduled-results.json'), 'utf8'))) }
-    catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
+    if (cfg.canSync) this.markPullSpool()
+    Object.assign(this.scheduled, this.readResults())
     let upgraded = false
     for (const [key, entry] of Object.entries(this.scheduled)) {
+      if (cfg.canSync && entry.receipt && legacyReceipt(entry.receipt) && !entry.archived && entry.putStatus !== 200) {
+        this.deferredLegacy.add(key)
+        delete this.scheduled[key]
+        continue
+      }
       const restored = restoreResult(key, entry)
       if (restored === entry) continue
       if (restored) this.scheduled[key] = restored
@@ -1088,7 +1129,7 @@ export class OnsenClient {
     this.interval = null; this.kickTimer = null
   }
   private fastStatus(f: StatusFact): void {
-    if (!this.interval || this.cfg.fastStatus === false) return
+    if (!this.interval || this.cfg.fastStatus === false || this.cfg.canSync?.() === false) return
     this.fastPending = f
     if (!this.fastRunning) void this.fastFlush()
   }
@@ -1115,6 +1156,12 @@ export class OnsenClient {
   }
   /** one sync pass now unless one is running (then another follows it) or a backoff is pending; `force` ignores the backoff (tests) */
   async syncNow(force = false): Promise<void> {
+    if (this.cfg.canSync?.() === false) return
+    if (this.deferredLegacy.size) {
+      const disk = this.readResults()
+      for (const key of this.deferredLegacy) if (disk[key]) this.scheduled[key] = disk[key]!
+      this.deferredLegacy.clear()
+    }
     const jobs = new Map<string, Promise<void>>()
     const startPending = () => {
       for (const [key, entry] of Object.entries(this.scheduled)) {
@@ -1254,7 +1301,7 @@ export class OnsenClient {
   }
 
   /** the lines after the cursor (complete lines only), each with the offset just past it */
-  private unsent(start = this.readCursor()): Array<{ line: SpoolLine | null; raw: string; end: number }> {
+  private unsent(start = this.readCursor(), inspect = false): Array<{ line: SpoolLine | null; raw: string; end: number }> {
     let fd: number | null = null
     try {
       const size = statSync(this.spool).size
@@ -1277,9 +1324,12 @@ export class OnsenClient {
         // one line longer than the window: unreadable as a record; skip it so the queue moves
         out.push({ line: null, raw: '(a line over 1 MB)', end: start + len })
       }
+      if (inspect && !out.length && n) out.push({ line: null, raw: '', end: start + n })
       return out
-    } catch { return [] }
-    finally { if (fd != null) try { closeSync(fd) } catch {} }
+    } catch (e) {
+      if (inspect && (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+      return []
+    } finally { if (fd != null) try { closeSync(fd) } catch {} }
   }
 
   private archiveResult(key: string, receipt: ResultLine, refusal: ResultRejection, recovering: boolean): void {
@@ -1502,27 +1552,7 @@ export class OnsenClient {
           this.writeCursor(t.end); i++; continue
         }
         const id = c.call_id
-        if (this.cfg.legacyModeKnown?.() === false) return
-        const path = '/v1/calls/' + encodeURIComponent(id) + '/state'
-        const put = (body: unknown) => this.put(path, body, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
-        let r = await put(c.body)
-        // In take mode a legacy state PUT may only record a fact. The Item's legacy ACK
-        // supplies completion; Core projects a completed Item with outcome failed as a failed Call.
-        const expected = c.body.state === 'failed' ? { outcome: 'failed' } : c.body.result
-        if (this.cfg.takingItems?.() && expected && r.status >= 200 && r.status < 300) {
-          if (r.status !== 200) return this.fail('舊回報仍待確認：Call ' + id + ' HTTP ' + r.status)
-          if (!r.json?.data?.result && !['cancelled', 'expired'].includes(r.json?.data?.state)) r = await put({ result: expected })
-          if (r.status >= 200 && r.status < 300 && r.status !== 200) return this.fail('舊結果仍待確認：Call ' + id + ' HTTP ' + r.status)
-          if (r.status === 200) {
-            const stored = r.json?.data?.result
-            if (['cancelled', 'expired'].includes(r.json?.data?.state)) {
-              this.cfg.log('info', '舊回報的 Call ' + id + ' 已經 ' + r.json.data.state)
-            } else if (r.json?.data?.state !== c.body.state || !stored ||
-                (stored.outcome ?? null) !== (expected.outcome ?? null) || (stored.body?.text ?? '') !== (expected.body?.text ?? '')) {
-              return this.fail('舊回報仍待確認：Call ' + id + ' 預期 ' + c.body.state + '，讀回 ' + r.json?.data?.state)
-            }
-          }
-        }
+        const r = await this.put(`/v1/calls/${encodeURIComponent(id)}/state`, c.body, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
         if (r.status >= 200 && r.status < 300) {
           const st = r.json?.data?.state
           if (c.body.state && st && st !== c.body.state) this.stats.calls_unchanged++; else this.stats.calls_put++
