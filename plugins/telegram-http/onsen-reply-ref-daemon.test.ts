@@ -4,7 +4,7 @@
 //   a lane's reply (the router's /lanes/send with `call`): /send's refs.call is that call id; reply_to an event id (not a number) gives no
 //   payload.reply_to_id; a BTCC number gives both; no call → no refs.call
 //   the main's send_to_agent asks the router for the explicit reference or the call bound to this turn and sends it as refs.call
-//   an Onsen that does not take refs.call yet: the send goes once more without it (stored, not failed), counted, said once in the log
+//   a Core that refuses refs.call: the main receives the refusal and the named write is not queued
 import { test, expect, afterAll, beforeAll } from 'bun:test'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'

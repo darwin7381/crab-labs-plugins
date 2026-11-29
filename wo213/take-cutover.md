@@ -1,5 +1,7 @@
 # 成員首次切換走領
 
+混用 main 1.59.20 的同行時，先在這些同行的 TG router 套用本分支的 `a122d1c` 並重啟該服務，再啟動 v2 發送端。該提交可獨立 cherry-pick 到 `118b1f5`。以發問 lane 的 BTCC 編號做一次沒有 thread 的普通引用，確認回答回到發問 lane。原版 router 只查裸編號，Core 則會將裸編號的 `peer_call` 當作 Call 回答；普通引用在 Core 內仍使用 `mesh-N`。
+
 1. Core 的成員模式仍為 `pull` 時，由 Sonn 在舊副本等主線與分身交完手上的工作。確認連接器閒置，本機待送的舊回報、Call 結果與排程結果均為 0。在 agent-inbox 核對 `onsen_pull.pending=0` 且 `last_seq=acked_seq`；已交付但尚未 ACK 的序號也算在途。
 2. 停下舊副本的 telegram-http 與 agent-inbox，等舊 GET 結束，再核對最後落盤的待送與 ACK 游標。若仍有在途，保持 Core 為 `pull`，由舊版做完，再停機核對。全部清空後才 `PUT` 成員模式為 `take`，確認成功後以同一份狀態啟動新版兩支 daemon。
 3. 切換後，新版先向 Core 確認走領，再檢查本機待送與配對 inbox。若出現「舊路仍有在途」，保留原紀錄與游標，將 `[warn]` 列出的 Call、run、FIFO 位置或 inbox 序號交給 Chiron。這些紀錄由 Chiron 逐筆決定。等候期間保持 Core 為 `take`、新版繼續運行，每 60 秒重查；檢查通過才開始領件。
@@ -9,7 +11,7 @@
    python3 wo213/check-peer-results.py "$TELEGRAM_STATE_DIR" "$MCP_TOKEN_DIR" "$member"
    ```
 
-   兩個計數都是 0、程式成功退出後，停 TG，再跑一次檢查。檢查失敗時保留原檔，啟動能處理 peer 結果的現版 TG，查明錯誤並確認訊息已送達。通過後才將 `current` 指回舊版（含 `dbd8fd1`）並以同一份狀態重開兩支 daemon。升級時先啟動新版 TG，再開新版 inbox，避免新 inbox 寫出舊 TG 無法匯入的檔案。
+   兩個計數都是 0、程式成功退出後，停 TG，再跑一次檢查。檢查失敗時保留原檔，啟動能處理 peer 結果的現版 TG，查明錯誤並確認訊息已送達。若日誌顯示永久拒收，到 TG 的 `onsen/rejected-peer-results/` 核對原因及受影響的收件人；該訊息尚未送達。通過後才將 `current` 指回舊版（含 `dbd8fd1`）並以同一份狀態重開兩支 daemon。升級時先啟動新版 TG，再開新版 inbox，避免新 inbox 寫出舊 TG 無法匯入的檔案。
 
 首切檢查只略過舊 FIFO 的 `k=s` 狀態快照。游標後的其餘舊列都算在途，包括編輯、交付回執、尚在上傳的附件，以及種類不明或截斷的列。Chiron 可依日誌中的 FIFO 位移和紀錄識別碼逐筆核對。等待期間，agent 可照常透過 Onsen 送新的 reply、同行訊息及通知。
 
