@@ -1,3 +1,8 @@
+## 1.59.23 — 2026-11-29 (the main-line router reads a v2 `mesh-N` quote)
+
+- **An ordinary quote from a v2 (connector take) member reaches the lane that asked** (Chiron #201405; cherry-picked from `v2-rel-m1521` a122d1c): v2 senders quote an ordinary BTCC message as `mesh-N` so Core cannot file it as a Call result; the main-line router keyed its outbound/inbound maps and flood exemptions on the bare decimal, so the answer missed the asking lane. Now a mesh event's `reply_to_id` of the form `mesh-N` is read as `N` before routing. This has to be on every main-line member before chiron and lab-relay move to the next v2 copy (`wo213/take-cutover.md`, bfac416).
+- Daemon-only wave; no TUI restart.
+
 ## 1.59.22 — 2026-11-29 (⚡ 立即執行 on a waiting /clear or /model)
 
 - **A waiting /clear or /model carries a "⚡ 立即執行" button** (Joey TG chiron:3296; `chiron/control-now` 5238658 + `control-now-2` e4ee502): the "正在等這個回合結束" message gets one button; only the person who sent the command can press it, once (a second press: 「已經處理」; someone else: 「只有送這條指令的人可以按」). Pressed, the connector sends Claude Code's own send-now chord (Ctrl+X Ctrl+S, no Esc); text not yet typed is typed first. Real 2.1.332: /clear during a 45 s Bash → ✅ in 0.77 s.
