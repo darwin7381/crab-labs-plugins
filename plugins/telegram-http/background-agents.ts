@@ -18,7 +18,8 @@ class Sidecars {
     const known = this.byId.get(id)
     if (known) return known
     try {
-      const meta: AgentMeta = JSON.parse(readFileSync(join(this.dir, `agent-${id}.meta.json`), 'utf8'))
+      const { toolUseId, description } = JSON.parse(readFileSync(join(this.dir, `agent-${id}.meta.json`), 'utf8'))
+      const meta = { toolUseId, description: descriptionOf(description) }
       if (typeof meta.toolUseId !== 'string') { this.incomplete.add(id); return meta }
       this.byTool.set(meta.toolUseId, id)
       this.byId.set(id, meta)

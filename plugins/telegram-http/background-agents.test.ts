@@ -226,3 +226,21 @@ test('a delayed sidecar for a returned child outside the first two rows updates 
   writeFileSync(join(sub, 'agent-c.meta.json'), JSON.stringify({ toolUseId: 't-c' }))
   expect(s.read()?.agents).toBe(2)
 })
+
+test('a replay of an old run notification cannot close a later SendMessage revival', () => {
+  const s = session(...running('a'), ...running('b'))
+  const old = { ...delivered(notice('a') + '\n' + notice('b')), joinedNoticeRunIds: ['old-a', 'old-b'] }
+  s.add(old, use('SendMessage', 'wake', { to: 'a' }), result('wake', { success: true, resumedAgentId: 'a' }),
+    { ...delivered(notice('a')), origin: { kind: 'task-notification', runId: 'old-a' } })
+  expect(s.read()?.agents).toBe(1)
+  s.add({ type: 'user', turnOrigin: 'task_notification', message: { content: notice('a') } })
+  expect(s.read()?.agents).toBe(0)
+})
+
+test('two launch results identifying the same child and a queued human prompt', () => {
+  const s = session(...running('a'), dispatch('second', 'duplicate'), launch('second', 'a'))
+  s.add({ type: 'attachment', attachment: { type: 'queued_command', commandMode: 'prompt', prompt: notice('a') } })
+  expect(s.read()?.agents).toBe(1)
+  s.add(delivered(notice('a')))
+  expect(s.read()?.agents).toBe(0)
+})

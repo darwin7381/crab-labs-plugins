@@ -6,7 +6,7 @@ type Event =
   | { kind: 'launch'; tool: string; description: string; name: string }
   | { kind: 'send'; tool: string; to: string }
   | { kind: 'result'; tool: string; failed: boolean; synchronous: boolean; id: string | null; description: string; sent: boolean }
-  | { kind: 'returned'; ids: string[]; tool?: string }
+  | { kind: 'returned'; ids: string[]; tool?: string; run?: string }
 type History = { parent: History | null; events: Event[] }
 
 export const fileId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]+$/.test(id)
@@ -15,23 +15,24 @@ const textOf = (c: any): string => typeof c === 'string' ? c : Array.isArray(c)
   ? c.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : ''
 const terminal = /^(?:completed|finished|failed|killed|stopped|cancell?ed)$/i
 
-function* notifications(text: string): Generator<Event> {
+function* notifications(text: string, runs: unknown[], run?: string): Generator<Event> {
   // The preamble and wrappers vary by Claude Code version. Only outer envelopes are notifications.
   // A child's result can itself quote a complete notification for a different task.
-  let depth = 0, start = 0
+  let depth = 0, start = 0, index = 0
   for (const tag of text.matchAll(/<\/?task-notification>/g)) {
     if (tag[0][1] !== '/') {
       if (depth++ === 0) start = tag.index! + tag[0].length
       continue
     }
     if (!depth || --depth) continue
+    const runId = runs[index++] ?? run
     const body = text.slice(start, tag.index)
     const header = body.split(/<summary>|<result>|<usage>|<task-notification>/, 1)[0]!
     const status = /<status>\s*([^<>]*?)\s*<\/status>/.exec(header)?.[1]
-    const summary = /<summary>([^<>]*)<\/summary>/.exec(body)?.[1] ?? ''
+    const summary = /<summary>([^<>]*)<\/summary>/.exec(body.split(/<result>|<usage>|<task-notification>/, 1)[0]!)?.[1] ?? ''
     if (status ? !terminal.test(status) : !/\b(?:completed|finished|failed|killed|stopped|cancell?ed)\b/i.test(summary)) continue
     const ids = Array.from(header.matchAll(/<task-id>\s*([\w-]+)\s*<\/task-id>/g), m => m[1]!)
-    if (ids.length) yield { kind: 'returned', ids, tool: /<tool-use-id>([^<>]+)<\/tool-use-id>/.exec(header)?.[1] }
+    if (ids.length) yield { kind: 'returned', ids, run: typeof runId === 'string' ? runId : undefined, tool: /<tool-use-id>([^<>]+)<\/tool-use-id>/.exec(header)?.[1] }
   }
 }
 
@@ -43,7 +44,8 @@ function* eventsOf(row: any): Generator<Event> {
       if ((b.name === 'Agent' || b.name === 'Task') && b.input?.run_in_background === true) {
         yield { kind: 'launch', tool: b.id, description: descriptionOf(b.input.description), name: descriptionOf(b.input.name) }
       } else if (b.name === 'SendMessage') {
-        yield { kind: 'send', tool: b.id, to: b.input?.to ?? b.input?.recipient }
+        const to = b.input?.to ?? b.input?.recipient
+        if (typeof to === 'string') yield { kind: 'send', tool: b.id, to }
       }
     }
     return
@@ -64,8 +66,10 @@ function* eventsOf(row: any): Generator<Event> {
   const source = queued ? row.attachment : row
   const origin = source.origin?.kind ?? row.origin?.kind
   if (row.turnOrigin === 'human' || row.promptSource === 'typed' || row.promptSource === 'user' || source.isVisibleInTranscriptOnly) return
-  if (origin ? origin !== 'task-notification' : !(source.isMeta || row.isMeta || source.joinedNoticeLengths || queued)) return
-  yield* notifications(textOf(queued ? source.prompt : content))
+  if (queued && source.commandMode && source.commandMode !== 'task-notification') return
+  const system = queued || row.turnOrigin === 'task_notification' || row.promptSource === 'system' || row.isMeta || Array.isArray(row.joinedNoticeLengths)
+  if (origin ? origin !== 'task-notification' : !system) return
+  yield* notifications(textOf(queued ? source.prompt : content), row.joinedNoticeRunIds ?? [], source.origin?.runId ?? source.runId)
 }
 
 export class BackgroundAgentHistory {
@@ -76,16 +80,23 @@ export class BackgroundAgentHistory {
   private unboundReturns = new Set<string>()
   private sends = new Map<string, string>()
   private results = new Set<string>()
+  private returnedRuns = new Set<string>()
   private at = new Map<string, History | null>()
   private tip: History | null = null
 
   constructor(private readonly meta: (id: string) => AgentMeta | null) {}
 
   bind(task: Dispatch, id: string): void {
-    if (task.id !== null || this.byId.has(id)) return
+    if (task.id !== null) return
     this.unbound.delete(task)
     task.id = id
-    this.byId.set(id, task)
+    const known = this.byId.get(id)
+    if (known) {
+      // Two dispatch results may identify the same child. Keep one entry for that task ID.
+      this.launches.set(task.tool, known)
+      if (this.pending.delete(task.tool)) this.pending.set(known.tool, known)
+      task = known
+    } else this.byId.set(id, task)
     if (this.unboundReturns.delete(id)) this.pending.delete(task.tool)
   }
 
@@ -101,12 +112,24 @@ export class BackgroundAgentHistory {
   private task(id: string): Dispatch | undefined {
     const known = this.byId.get(id)
     if (known) return known
-    if (!fileId(id)) return undefined
+    if (!this.unbound.size || !fileId(id)) return undefined
     const tool = this.meta(id)?.toolUseId
     const task = tool && this.launches.get(tool)
     if (!task || (task.id && task.id !== id)) return undefined
     this.bind(task, id)
     return task
+  }
+
+  private recipient(to: string): Dispatch | undefined {
+    const id = this.task(to)
+    if (id) return id
+    let found: Dispatch | undefined
+    for (const task of this.launches.values()) {
+      if (task.name !== to) continue
+      if (found && found !== task) return undefined
+      found = task
+    }
+    return found
   }
 
   private apply(e: Event): boolean {
@@ -123,19 +146,20 @@ export class BackgroundAgentHistory {
       if (this.results.has(e.tool)) return false
       const launch = this.launches.get(e.tool)
       if (launch) {
-        if (e.id) this.bind(launch, e.id)
-        if (!launch.description) launch.description = e.description
         if (e.failed || e.synchronous) {
           this.pending.delete(e.tool)
           this.launches.delete(e.tool)
           this.unbound.delete(launch)
           if (launch.id) this.byId.delete(launch.id)
+        } else {
+          if (e.id) this.bind(launch, e.id)
+          if (!launch.description) launch.description = e.description
         }
       } else if (this.sends.has(e.tool)) {
         const to = this.sends.get(e.tool)
         this.sends.delete(e.tool)
         if (e.sent && !e.failed) {
-          const target = e.id ? this.task(e.id) : to && (this.task(to) || [...this.launches.values()].find(t => t.name === to))
+          const target = e.id ? this.task(e.id) : to && this.recipient(to)
           if (target) this.pending.set(target.tool, target)
         }
       } else return false
@@ -143,6 +167,11 @@ export class BackgroundAgentHistory {
     } else {
       if (!this.pending.size) return false
       for (const id of e.ids) {
+        if (e.run) {
+          const key = JSON.stringify([id, e.run])
+          if (this.returnedRuns.has(key)) continue
+          this.returnedRuns.add(key)
+        }
         let task = this.task(id)
         // Before a launch result / sidecar has bound the ID, a single-ID notification can supply that binding.
         if (!task && e.ids.length === 1 && e.tool) {
@@ -165,6 +194,7 @@ export class BackgroundAgentHistory {
     this.unboundReturns.clear()
     this.sends.clear()
     this.results.clear()
+    this.returnedRuns.clear()
     const path: History[] = []
     for (let p = parent; p; p = p.parent) path.push(p)
     for (let i = path.length - 1; i >= 0; i--) for (const event of path[i]!.events) this.apply(event)
@@ -178,7 +208,11 @@ export class BackgroundAgentHistory {
     const compact = row.isCompactSummary || row.subtype === 'compact_boundary'
     const parentId = compact ? row.logicalParentUuid ?? row.parentUuid : row.parentUuid
     // A compaction starts a new message tree in the same session. Its summary does not retract open work.
-    const parent = !linked || parentId === undefined ? this.tip : this.at.has(parentId) ? this.at.get(parentId)! : compact ? this.tip : null
+    let parent = this.tip
+    if (linked && parentId !== undefined) {
+      if (this.at.has(parentId)) parent = this.at.get(parentId)!
+      else if (!compact) parent = null
+    }
     const message = row.type === 'assistant' || row.type === 'user' || (row.type === 'attachment' && row.attachment?.type === 'queued_command')
     if (!message || row.isVisibleInTranscriptOnly || compact) {
       if (linked) this.at.set(row.uuid, parent)
