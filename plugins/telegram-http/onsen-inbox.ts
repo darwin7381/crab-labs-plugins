@@ -424,6 +424,14 @@ export function recipientNote(to: string, rec: unknown): string {
   if (r.state === 'waiting') return `${x} 的主線停在一個選單上等 Joey 按，按完之前看不到你的訊息；例行的事它的分身照常處理。`
   return ''
 }
+/** BTCC reuses the first Comms row and parses reply_to_id with int(). Keep event-only quotes visible in its text. */
+export function mailboxQuote(ref?: string | number): { id?: number | string; event?: string } | undefined {
+  if (ref == null) return
+  const value = String(ref).trim()
+  const digits = /^(?:mesh-)?([1-9]\d{0,17})$/.exec(value)?.[1]
+  if (!digits) return { event: value }
+  return { id: Number.isSafeInteger(Number(digits)) ? Number(digits) : digits }
+}
 /** A peer's event ID is safe as an ordinary quote, including when Core knows the BTCC number. */
 export function peerEventRef(ref: string | number): string {
   const id = String(ref).trim()

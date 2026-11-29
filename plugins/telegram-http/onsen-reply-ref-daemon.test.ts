@@ -42,7 +42,9 @@ beforeAll(async () => {
   onsen = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname.replace(/^\/api\/onsen/, '')
     if (path === '/api/mesh/mailbox/post/inject') {
-      mailbox.push(await req.json())
+      const body = await req.json() as any
+      if (body.reply_to_id != null && !/^[0-9]+$/.test(String(body.reply_to_id))) return Response.json({}, { status: 400 })
+      mailbox.push(body)
       return Response.json({ injected: true })
     }
     if (req.headers.get('authorization') !== 'Bearer test-member') return Response.json({ detail: 'auth' }, { status: 401 })
@@ -251,10 +253,11 @@ test('mailbox delivery retains item and numeric references during take preflight
   takeReady = false
   const before = sends.length
   try {
-    for (const ref of ['item-243-v2', '713']) {
+    for (const ref of ['item-243-v2', '713', 'mesh-714', '999999999999999999']) {
       expect((await laneSend({ to: 'post', text: 'mailbox reply', no_reply: true, reply_to: ref })).delivered).toBe(true)
     }
-    expect(mailbox.map(m => m.reply_to_id)).toEqual(['item-243-v2', 'mesh-713'])
+    expect(mailbox.map(m => m.reply_to_id)).toEqual([undefined, 713, 714, '999999999999999999'])
+    expect(mailbox[0].text).toContain('item-243-v2')
     expect(mailbox.every(m => m.no_reply)).toBe(true)
     expect(sends).toHaveLength(before)
   } finally { takeReady = true }

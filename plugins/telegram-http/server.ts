@@ -89,7 +89,7 @@ import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, d
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities } from './entities.ts'
 import { FORWARDERS, bearerIdentity, cachedCredentialFile, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
-import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, peerEventRef, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
+import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
 import * as Onsen from './onsen-client.ts'
 import * as OnsenEdit from './onsen-edit.ts'
 import * as OnsenStatus from './onsen-status.ts'
@@ -2587,6 +2587,9 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // the push to that url. ONSEN_SEND off (the stop switch): the push to the roster url for everyone, as before Onsen.
   const pushUrl = entry?.url && (!onsenSender || isMailboxInject(entry.url)) ? entry.url : null
   if (!entry || (!onsenSender && !pushUrl)) return `send failed: unknown agent "${target}" — registry has: ${Object.keys(reg).join(', ') || '(empty)'}`
+  const mailbox = pushUrl && isMailboxInject(pushUrl) ? mailboxQuote(extra?.quote ?? replyTo) : undefined
+  const logReply = mailbox ? mailbox.id : replyTo
+  const wireText = mailbox?.event ? `〔回覆 ${mailbox.event}〕\n${body}` : body
   // log FIRST to mint the message id — it travels with the delivery so the
   // receiver can quote-reply to this message (Telegram reply_to semantics)
   let msgId: number | undefined
@@ -2602,7 +2605,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
         // one thing, one owner (Joey TG 970): we honour BTCC's hold, so BTCC may hold us (409)
         'X-Mesh-Fanout': '1',
       },
-      body: JSON.stringify({ from_agent: INBOX_SELF, to_agent: target, kind: 'message', body, delivery: 'sending', reply_to_id: replyTo ?? null, ...(opRef ? { op: opRef } : {}), ...(tier ? { tier } : {}), ...laneFields(extra) }),
+      body: JSON.stringify({ from_agent: INBOX_SELF, to_agent: target, kind: 'message', body: wireText, delivery: 'sending', reply_to_id: logReply ?? null, ...(opRef ? { op: opRef } : {}), ...(tier ? { tier } : {}), ...laneFields(extra) }),
       signal: AbortSignal.timeout(6000),
     }).catch(() => null)
     if (lr?.ok) {
@@ -2621,9 +2624,9 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   let delivery: 'delivered' | 'queued' | 'failed' = 'failed'
   let detail = ''
   let recipient: Record<string, unknown> | null = null                    // WO-163 point 7: the recipient's state Onsen answered with (when it does)
-  const payload: Record<string, unknown> = { text: body, logged: msgId != null,
+  const payload: Record<string, unknown> = { text: wireText, logged: msgId != null,
     ...(msgId != null ? { msg_id: msgId } : {}),
-    ...(replyTo != null ? { reply_to_id: replyTo } : {}),
+    ...(logReply != null ? { reply_to_id: logReply } : {}),
     ...(opRef ? { op: opRef } : {}),
     ...(noReply ? { no_reply: true } : {}),
     ...laneFields(extra),
@@ -2632,11 +2635,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // keeps payload.turn_id, a string of 1–120); not in the BTCC row. The main's sends with lanes off carry none: its inbox daemon has no tg daemon to ask
   if (pushUrl) {
     if (extra?.result && !extra.call && !isMailboxInject(pushUrl)) return `send to ${target} FAILED — 暫時查不到 Call 歸屬，請重送。`
-    const ref = extra?.quote ?? replyTo
-    if (ref != null && isMailboxInject(pushUrl)) {
-      payload.reply_to_id = peerEventRef(ref)
-      payload.no_reply = true
-    }
+    if (mailbox) payload.no_reply = true
     try {
       const r = await fetch(pushUrl, {
         method: 'POST',
