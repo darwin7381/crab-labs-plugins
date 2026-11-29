@@ -1,10 +1,10 @@
-import { ControlWait } from './control-wait.ts'
+import { ControlWait, WaitButtonUnavailable } from './control-wait.ts'
 import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
-import { MainModelTranscript, controlOutput, matchesModel, selection, validModel } from './model-transcript.ts'
+import { MainModelTranscript, controlOutput, matchesModel, selection, submittedQueue, validModel } from './model-transcript.ts'
 
-type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; queued?: string }
+type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; queued?: string }
 type Pane = Screen & { id: string }
 const noPane = '找不到唯一的主對話 tmux pane'
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
@@ -37,7 +37,8 @@ export function modelScreen(snap: Snap, busy = false): Screen {
     const { options, first } = menuOptions(dialog)
     const question = dialog.slice(0, first).join(' ').replace(/\s+/g, ' ').trim()
     const cached = /This conversation is cached for the current model\. Switching to (.+?) means the full history gets re-read/i.exec(question)
-    if ((/^Switch model\?(?: |$)/i.test(question) || /^This conversation is cached for the current model\./i.test(question) && cached) && options[0]?.n === 1 && options[1]?.n === 2 &&
+    const effort = /^Change effort level\?(?: |$)/i.test(question)
+    if ((effort || /^Switch model\?(?: |$)/i.test(question) || /^This conversation is cached for the current model\./i.test(question) && cached) && options[0]?.n === 1 && options[1]?.n === 2 &&
         options.length === 2 && /^No,\s*go back$/i.test(options[1].text)) {
       const yes = /^Yes, switch to (.+)$/i.exec(options[0].text)?.[1]
       const label = yes ?? (/^Yes$/i.test(options[0].text) ? cached?.[1] : undefined)
@@ -49,7 +50,7 @@ export function modelScreen(snap: Snap, busy = false): Screen {
         !rawTarget?.includes('\n') && !!label && !/…|\.{2,}/.test(label) &&
         (!snap.width || Bun.stringWidth(dialog[first]!.trimEnd()) < snap.width)
       const target = complete && (!cached || !yes || selection(cached[1]!)?.id === selection(yes)?.id) ? label : undefined
-      return { kind: 'confirm', description: '換模型確認框（' + (target ?? '目標不明') + '）', target, options, choice: 0 }
+      return { kind: 'confirm', setting: effort ? 'effort' : 'model', description: (effort ? 'effort 確認框（' : '換模型確認框（') + (target ?? '目標不明') + '）', target, options, choice: 0 }
     }
   }
   if (facts.menu_open) {
@@ -166,13 +167,16 @@ export class MainModelControl {
     const failed = model !== null ? '沒換成' : command === '/clear' ? '沒清掉' : command + ' 沒執行'
     if (initial?.kind === 'synchronized') return SYNC_INPUT
     if (model !== null && !validModel(model)) return '沒送：模型代號無效'
-    let offered = false
+    let offered = false, ownsInput = false, typed = false, description = noPane
     const offer = async (text: string) => {
       if (offered) return
       offered = true
-      await notice(text, wait)
+      try { await notice(text, wait) }
+      catch (e) {
+        if (!(e instanceof WaitButtonUnavailable) || !typed) throw e
+        await notice(e.message + '。Claude Code 處理後會回報結果。')
+      }
     }
-    let ownsInput = false, typed = false, description = noPane
     try {
       // Acknowledgement must arrive before the first key. Capture the main before
       // offering the button so a later reconnect cannot redirect the command.
@@ -180,12 +184,12 @@ export class MainModelControl {
         if (initial?.kind === 'busy') await offer(starting + '，正在等這個回合結束')
         else await notice(starting)
       }
-      if (!main || !initial) return '沒送：' + noPane
+      if (!main || !initial) return (command === '/clear' ? '沒清掉，畫面上是' : '沒送：') + noPane
       const timeout = Date.now() + this.io.idleMs
       let stopped = false
       for (;;) {
         const p = await this.pane(main)
-        if (!p || p.id !== initial.id) return '沒送：' + noPane
+        if (!p || p.id !== initial.id) return (wait.requested ? failed + '，畫面上是' : '沒送：') + noPane
         description = p.description
         if (p.kind === 'synchronized') return SYNC_INPUT
         if (p.kind === 'idle' || p.kind === 'busy' && p.writable && (!deferred || wait.requested)) break
@@ -204,6 +208,8 @@ export class MainModelControl {
       this.submitted = command
       ownsInput = true
       beforeType()
+      const ownQueue = submittedQueue(main.transcript, main.sessionId, command)
+      const beforeScreen = description
       const sentAt = Date.now()
       await this.io.type(initial.id, command)
       typed = true
@@ -211,12 +217,22 @@ export class MainModelControl {
       let lastModel = '', shownModel = ''
       for (;;) {
         const now = this.io.main()
-        const same = now?.sessionId === main.sessionId
-        const followingClear = command === '/clear' && now?.pid === main.pid && !same
+        const same = now?.sessionId === main.sessionId && now.transcript === main.transcript
+        const followingClear = command === '/clear' && now?.pid === main.pid && now.sessionId !== main.sessionId
         const live = now && (same || followingClear) ? await this.pane(now) : null
         const original = now?.pid === main.pid && live?.id === initial.id
         description = live?.description ?? noPane
-        if (model && description.startsWith('Set model to ')) shownModel = description
+        if (model && original && same && description.startsWith('Set model to ')) {
+          shownModel = description
+          // Claude 2.1.332 can apply /model directly while a tool keeps running.
+          // Further controls can use the prompt while we wait for transcript proof.
+          const label = /^Set model to (.+?)(?: and saved as your default for new sessions| for this session only)?$/.exec(description)?.[1]
+          const named = label && selection(label)
+          if (ownsInput && (answered || description !== beforeScreen) && named && matchesModel(model, named)) {
+            this.submitted = undefined
+            ownsInput = false
+          }
+        }
         if (live && now) {
           if (model !== null) {
             const seen = this.transcript.read(now.transcript)
@@ -229,23 +245,27 @@ export class MainModelControl {
             if (output !== null) return command === '/clear' ? '✅ 主對話已清除' : '✅ 已執行 ' + command + (output ? '：' + output : '')
           }
           if (live.kind === 'synchronized') return SYNC_INPUT
-          if (original && same && live.queued === command) {
+          if (ownsInput && original && same && live.queued === command) {
             if (!sentNow && Date.now() < timeout) {
-              deadline = Math.max(deadline, Math.min(timeout, Date.now() + this.io.verifyMs))
+              if (!wait.requested) deadline = Math.max(deadline, Math.min(timeout, Date.now() + this.io.verifyMs))
               if (!offered) {
                 await offer(command + ' 已排隊，正在等這個回合結束')
                 continue // the pane can change while the waiting message is delivered
               }
-              if (wait.requested) {
+              const queue = wait.requested ? ownQueue() : 'pending'
+              if (queue === 'changed') { description = '輸入佇列已變動'; break }
+              if (queue === 'ours') {
                 sentNow = true
                 await this.io.key(initial.id, 'C-x', 'C-s')
                 deadline = Date.now() + this.io.verifyMs
               }
             }
-          } else if (original && same && live.kind === 'confirm') {
+          } else if (ownsInput && original && same && live.kind === 'confirm') {
             const correct = (s: Pane) => {
+              if (s.kind !== 'confirm') return false
+              if (s.setting === 'effort') return effort && s.target?.toLowerCase() === command.slice(8).toLowerCase()
               const named = s.target && selection(s.target)
-              return model !== null && s.kind === 'confirm' && !!named && matchesModel(model, named)
+              return model !== null && !!named && matchesModel(model, named)
             }
             if (!correct(live)) break
             if (!answered && Date.now() < deadline) {
@@ -260,7 +280,8 @@ export class MainModelControl {
       if (shownModel && shownModel !== description) description += '，剛才顯示「' + shownModel + '」'
       return failed + '，畫面上是' + description + (lastModel ? '。主對話紀錄是 ' + lastModel + '，要求的是 ' + model + '。' : '')
     } catch (e) {
-      if (!ownsInput) throw e // ordinary reply retry/redelivery handles a refused initial notice
+      if (!typed && e instanceof WaitButtonUnavailable) return '沒送：' + e.message
+      if (!ownsInput && !typed) throw e // ordinary reply retry/redelivery handles a refused initial notice
       const reason = e instanceof Error ? e.message : String(e)
       return reason === SYNC_INPUT ? reason : (typed ? failed + '，畫面上是' + description + '。' : '沒送：') + reason
     } finally {

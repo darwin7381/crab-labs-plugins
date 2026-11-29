@@ -54,6 +54,31 @@ function* linesBack(fd: number, size: number) {
   }
 }
 
+/** Start immediately before send-keys. The chord flushes Claude's queue, so a
+ * dequeue, an edit, or another enqueue invalidates this particular button. */
+export function submittedQueue(path: string, sid: string, command: string): () => 'pending' | 'ours' | 'changed' {
+  const before = transcriptMark(path)
+  return () => {
+    const end = transcriptMark(path)
+    if (before.ino !== null && before.ino !== end.ino || end.size < before.size) return 'changed'
+    if (end.ino === null) return 'pending'
+    const fd = openSync(path, 'r')
+    try {
+      if (fstatSync(fd).ino !== end.ino) return 'changed'
+      let found = false
+      for (const { start, text } of linesBack(fd, end.size)) {
+        if (start < before.size) break
+        let r
+        try { r = JSON.parse(text) } catch { continue }
+        if (r?.type !== 'queue-operation' || r.sessionId !== sid || r.isSidechain) continue
+        if (found || r.operation !== 'enqueue' || r.content !== command) return 'changed'
+        found = true
+      }
+      return found ? 'ours' : 'pending'
+    } finally { closeSync(fd) }
+  }
+}
+
 /** A native command writes its command-name/args followed by stdout. In 2.1.332
  * /clear writes an empty system/local_command stdout in the *new* session. */
 export function controlOutput(path: string, sid: string, command: string, since: number, until: number): string | null {
@@ -63,7 +88,7 @@ export function controlOutput(path: string, sid: string, command: string, since:
   try { fd = openSync(path, 'r') } catch { return null }
   try {
     const size = fstatSync(fd).size
-    let output: { text: string; parent?: string } | undefined
+    let output: { text: string; local: boolean; parent?: string } | undefined
     for (const { start, text } of linesBack(fd, size)) {
       if (size - start > 1024 * 1024) break
       let r
@@ -78,14 +103,14 @@ export function controlOutput(path: string, sid: string, command: string, since:
       if (r.type === 'user' && typeof body === 'string' && output && (!output.parent || output.parent === r.uuid)) {
         const cmd = /^<command-name>([^<]+)<\/command-name>\s*<command-message>[^<]*<\/command-message>\s*<command-args>([^<]*)<\/command-args>$/.exec(body)
         if (cmd?.[1] === name && cmd[2] === args.join(' ')) {
-          if (name === '/clear') return output.text === '' ? '' : null
-          if (name === '/effort' && (/^Set effort level to `?(\w+)/i.exec(output.text)?.[1]?.toLowerCase() !== args[0]) &&
-              !(args[0] === 'auto' && /^Effort level set to auto\b/i.test(output.text))) return null
-          return output.text
+          if (name === '/clear') return output.local && output.parent && output.parent === r.uuid && output.text === '' ? '' : null
+          if (name === '/effort' && (/^Set effort level to `?(\w+)/i.exec(output.text)?.[1]?.toLowerCase() !== args[0]?.toLowerCase()) &&
+              !(args[0]?.toLowerCase() === 'auto' && /^Effort level set to auto\b/i.test(output.text))) return null
+          return /^(?:error\b|failed\b|cancel(?:ed|led)\b|could not\b|unknown command\b)/i.test(output.text) ? null : output.text
         }
       }
       const m = (local || r.type === 'user') && typeof body === 'string' && /^<local-command-stdout>([^<>]*)<\/local-command-stdout>$/.exec(body)
-      output = m ? { text: m[1]!.trim(), parent: r.parentUuid } : undefined
+      output = m ? { text: m[1]!.trim(), local, parent: r.parentUuid } : undefined
     }
   } finally { closeSync(fd) }
   return null

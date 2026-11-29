@@ -1,4 +1,4 @@
-import type { ControlWait } from './control-wait.ts'
+import { WaitButtonUnavailable, type ControlWait } from './control-wait.ts'
 import { expect, test } from 'bun:test'
 import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -167,13 +167,18 @@ test('synchronized input refuses before the receipt or before a later confirmati
 
 const queued = (cmd: string) => snap([
   '❯ ' + cmd, '  ⎿  Queued · ctrl+x ctrl+s to send now', '✶ Working…',
-  '─'.repeat(70), '❯ \x1b[2mPress up to edit queued messages\x1b[0m', '─'.repeat(70), 'esc to interrupt',
+  '─'.repeat(70), '\x1b[38;5;246m❯ \x1b[7m\x1b[39mP\x1b[0;2mress up to edit queued messages\x1b[0m', '─'.repeat(70), 'esc to interrupt',
 ].join('\n'))
+
+function enqueue(f: ReturnType<typeof setup>, cmd: string) {
+  f.ctx.pane = queued(cmd)
+  appendFileSync(f.path, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', sessionId: 'main', content: cmd }) + '\n')
+}
 
 test('forcing a waiting model types once and sends the native chord only after its queue appears', async () => {
   const f = setup(), notices: string[] = []
   f.ctx.busy = true
-  f.ctx.send = cmd => { f.ctx.pane = queued(cmd) }
+  f.ctx.send = cmd => enqueue(f, cmd)
   f.ctx.press = k => { if (k === 'C-s') f.record('Fable 5.2') }
   let button: ControlWait | undefined
   const result = await f.ctl.command('/model claude-fable-5-2', async (text, wait) => {
@@ -188,10 +193,27 @@ test('forcing a waiting model types once and sends the native chord only after i
   expect(button!.press()).toBe(false)
 })
 
+test('2.1.332 can show a mid-turn model toast without a queue or transcript receipt', async () => {
+  const f = setup(), target = 'claude-fable-5-2'
+  f.ctx.busy = true
+  f.ctx.send = () => { f.ctx.pane = confirm('Fable 5.2') }
+  const toast = 'Set model to Fable 5.2 and saved as your default for new sessions'
+  f.ctx.press = () => {
+    f.ctx.pane = snap([toast, '─'.repeat(70), '❯ ', '─'.repeat(70), 'esc to interrupt'].join('\n'))
+    appendFileSync(f.path, JSON.stringify({ type: 'assistant', sessionId: 'main', timestamp: new Date().toISOString(),
+      message: { model: target, content: [] } }) + '\n')
+  }
+  const result = await f.ctl.command('/model ' + target, async (_text, wait) => { wait!.press() })
+  expect(result).toContain('沒換成')
+  expect(result).toContain(toast)
+  expect(f.keys).toEqual(['/model ' + target, 'Enter', 'Enter'])
+  expect(f.override()).toBe('previous')
+})
+
 test('an already queued clear sends only the chord and needs the new main transcript’s native output', async () => {
   const f = setup()
   f.ctx.busy = true
-  f.ctx.send = cmd => { f.ctx.pane = queued(cmd) }
+  f.ctx.send = cmd => enqueue(f, cmd)
   f.ctx.press = k => {
     if (k !== 'C-s') return
     f.ctx.sessionId = 'cleared'
@@ -216,9 +238,76 @@ test('an already queued clear sends only the chord and needs the new main transc
 test('a changed pane, draft or a different queue cannot be forced by a late click', async () => {
   for (const next of [draft, queued('/compact'), { ...idle, synchronized: true }, { ...idle, paneId: '%8' }]) {
     const f = setup(); f.ctx.busy = true
-    f.ctx.send = cmd => { f.ctx.pane = queued(cmd) }
+    f.ctx.send = cmd => enqueue(f, cmd)
     const result = await f.ctl.command('/clear', async (_msg, wait) => { f.ctx.pane = next; wait!.press() })
     expect(f.keys).toEqual(['/clear', 'Enter'])
     expect(result).not.toContain('✅')
+  }
+})
+
+test('a second queued message or a re-queued copy invalidates the chord even if the label still matches', async () => {
+  for (const replaced of [false, true]) {
+    const f = setup()
+    f.ctx.busy = true
+    f.ctx.send = cmd => enqueue(f, cmd)
+    const result = await f.ctl.command('/clear', async (_text, wait) => {
+      if (replaced) appendFileSync(f.path, JSON.stringify({ type: 'queue-operation', sessionId: 'main', operation: 'dequeue' }) + '\n')
+      enqueue(f, replaced ? '/clear' : '/compact')
+      f.ctx.pane = queued('/clear')
+      wait!.press()
+    })
+    expect(f.keys).toEqual(['/clear', 'Enter'])
+    expect(result).toContain('沒清掉')
+  }
+})
+
+test('a refused wait button ends an untyped switch and an already queued clear still reports its outcome', async () => {
+  for (const command of ['/model opus', '/clear']) {
+    const f = setup(), messages: string[] = []
+    f.ctx.busy = true
+    f.ctx.send = cmd => enqueue(f, cmd)
+    const result = await f.ctl.command(command, async (text, wait) => {
+      if (wait) throw new WaitButtonUnavailable()
+      messages.push(text)
+      f.ctx.pane = idle
+    })
+    if (command === '/clear') {
+      expect(f.keys).toEqual(['/clear', 'Enter'])
+      expect(messages).toEqual(['無法送出「⚡ 立即執行」按鈕。Claude Code 處理後會回報結果。'])
+      expect(result).toContain('沒清掉')
+    } else {
+      expect(f.keys).toEqual([])
+      expect(result).toBe('沒送：無法送出「⚡ 立即執行」按鈕')
+    }
+  }
+})
+
+test('normal turn completion retires the button and types each deferred control once', async () => {
+  for (const [command, output] of [['/effort high', 'Set effort level to high'], ['/codex:setup --enable-review-gate', 'Review gate enabled']]) {
+    const f = setup(); f.ctx.busy = true
+    let button: ControlWait | undefined
+    f.ctx.send = cmd => {
+      const [name, args] = cmd.split(' ')
+      const timestamp = new Date().toISOString()
+      for (const content of [
+        '<command-name>' + name + '</command-name><command-message>' + name.slice(1) + '</command-message><command-args>' + args + '</command-args>',
+        '<local-command-stdout>' + output + '</local-command-stdout>',
+      ]) appendFileSync(f.path, JSON.stringify({ type: 'user', timestamp, sessionId: 'main', message: { content } }) + '\n')
+    }
+    const result = await f.ctl.command(command, async (_text, wait) => { button = wait; f.ctx.busy = false })
+    expect(result).toContain('✅')
+    expect(button!.press()).toBe(false)
+    expect(f.keys).toEqual([command, 'Enter'])
+  }
+})
+
+test('an effort confirmation only accepts the level named by that command', async () => {
+  for (const target of ['high', 'low']) {
+    const f = setup()
+    f.ctx.send = () => { f.ctx.pane = snap(['─'.repeat(70), 'Change effort level?',
+      '❯ 1. Yes, switch to ' + target, '  2. No, go back', 'Enter to confirm · Esc to cancel'].join('\n')) }
+    const result = await f.ctl.command('/effort high', async () => {})
+    expect(f.keys).toEqual(target === 'high' ? ['/effort high', 'Enter', 'Enter'] : ['/effort high', 'Enter'])
+    expect(result).toContain('沒執行')
   }
 })
