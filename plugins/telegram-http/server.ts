@@ -602,7 +602,8 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
     const send = () => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here)
     if (cmd !== '/model') return send()
     const idemKey = `c:${CONNECTOR_AGENT}:${chat}:model:${commandId || ref}:${stale ? 'stale' : ++notice}`
-    return Onsen.withSender('system:control', send, { idemKey, requireAcceptance: true })
+    // A claimed Item gets one attempt at the command, even when Onsen refuses its acknowledgement.
+    return Onsen.withSender('system:control', send, { idemKey, requireAcceptance: !item })
   }
   const name = user || userId
   if (item) {
@@ -610,10 +611,9 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
     if (!control && !['/start', '/help', '/status', '/main', '/lanes'].includes(cmd)) return false
     if (!itemReceiver || !(await itemReceiver.receive([item])).given.has(item.onsen_item_id)) throw new Error('command item not available')
   }
-  // Before the first accepted reply a model command has sent no keys. Let the Item retry at Onsen's normal error backoff.
-  let outcome: 'completed' | 'not_applied' | 'error' = cmd === '/model' ? 'error' : 'not_applied'
+  let handled = false
   try {
-    const handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
+    handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
       if (stale) { await reply('這則是換版或重開前送的，沒做；要的話再送一次'); return true }
       if (cmd === '/start') { await reply(START_TEXT); return true }
       if (cmd === '/help') { await reply(HELP_TEXT); return true }
@@ -628,9 +628,8 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply) !== false) return true
       return false
     }), h => h !== false)
-    outcome = handled ? 'completed' : 'not_applied'
     return handled
-  } finally { if (item) itemReceiver?.report([item], outcome) }
+  } finally { if (item) itemReceiver?.report([item], handled ? 'completed' : 'not_applied') }
 }
 /** WO-197 segment 2 (CONTRACT §7d): the Onsen thread a connector's person_message is in: its own `thread` (Onsen ≥ the field; learned for the reply
  *  tool's topic), else its client.thread looked up (GET /conversations/<id>/threads?client_thread=); undefined: outside threads, or not known */
