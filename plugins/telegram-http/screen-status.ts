@@ -236,6 +236,10 @@ export function inputTyped(boxAnsi: string[], strict = false): boolean {
       const ps = m[1] === '' ? ['0'] : m[1].split(/[;:]/)
       for (const p of ps) { if (p === '2') dim = true; else if (p === '0' || p === '22' || p === '') dim = false }
     }
+    // 2.1.332 draws the P under the inverse cursor and dims only the rest of
+    // the queue placeholder. A real draft has ink outside that cursor.
+    if (strict && k === 0 && /^❯\s+P$/.test(text.trim()) &&
+        /\x1b\[7m(?:\x1b\[[\d;]*m)*P\x1b\[(?:0;)?2mress up to edit queued messages/.test(row)) continue
     let t = (strict ? text : text.replace(/[│]/g, ' ')).trim()
     if (k === 0 || !strict && (/^[❯>!]\s/.test(t) || t === '❯' || t === '>' || t === '!')) t = t.replace(/^[❯>!](\s|$)/, '').trim()
     if (t) return true

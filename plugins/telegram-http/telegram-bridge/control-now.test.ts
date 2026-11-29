@@ -1,0 +1,52 @@
+import { expect, test } from 'bun:test'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { SEND_NOW, SEND_NOW_LABEL } from '../control-wait.ts'
+import { Agent } from './agent.ts'
+import { FakeOnsen, FakeTelegram, until } from './fakes.ts'
+import { Poller } from './inbound.ts'
+import { OnsenClient } from './onsen.ts'
+import { Drawer } from './outbound.ts'
+import { StateStore } from './state.ts'
+
+test('only the sender can use a waiting button, even when both people are paired', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'control-button-')), sender = '1828', other = '1829'
+  const tg = new FakeTelegram(), onsen = new FakeOnsen(), state = new StateStore(dir)
+  const token = '71000001:fixture', identity = 'mesh_' + 'test'.repeat(8), file = join(dir, 'identity')
+  writeFileSync(file, identity)
+  writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: [sender, other], groups: {}, pending: {} }))
+  onsen.creds.set(identity, 'telegram-bridge-test')
+  tg.addBot(token, 'fixture_bot')
+  const client = new OnsenClient(onsen.base, file), log = () => {}
+  const agent = new Agent('fixture', dir, 'test', { token, mtime: 1 }, { bridgeDir: dir, tgOptions: { apiRoot: tg.root }, log })
+  const drawer = new Drawer({ onsen: client, state, log, agentOf: () => agent, useRich: false })
+  const poller = new Poller(agent, { onsen: client, state, log, buttonKey: k => state.data.keys[k], pollTimeoutS: 1 })
+  try {
+    const text = '/clear 已排隊，正在等這個回合結束'
+    await drawer.drawAction(agent, { chat: sender, assignee_client_user_id: sender, at: new Date().toISOString(),
+      action: { id: 'a7', source: 'menu', state: 'open', body: { text }, options: [{ id: SEND_NOW, label: SEND_NOW_LABEL }] } })
+    const [message] = tg.sentTo(token, sender)
+    expect(message!.text).toBe(text)
+    const [[button]] = message!.params.reply_markup.inline_keyboard
+    expect(button.text).toBe(SEND_NOW_LABEL)
+    poller.start()
+    const press = async (id: string, who: string) => {
+      tg.push(token, { callback_query: { id, data: button.callback_data, from: { id: Number(who) },
+        message: { message_id: message!.message_id, chat: { type: 'private', id: Number(sender) } } } })
+      const answer = () => tg.callsOf(token, 'answerCallbackQuery').find(a => a.callback_query_id === id)
+      await until(() => !!answer(), 3000, 'callback answer')
+      return answer()!.text
+    }
+    expect(await press('foreign', other)).toBe('只有送這條指令的人可以按')
+    expect(onsen.resolves).toHaveLength(0)
+    expect(await press('mine', sender)).toBe('已送出：⚡ 立即執行')
+    expect(await press('repeat', sender)).toBe('已經處理')
+    expect(onsen.resolves).toHaveLength(1)
+    expect(onsen.resolves[0]!.body.client_user_id).toBe(sender)
+  } finally {
+    await poller.stop()
+    tg.stop()
+    onsen.stop()
+  }
+})

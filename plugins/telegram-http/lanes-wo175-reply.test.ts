@@ -131,7 +131,7 @@ test('Chiron\'s lab: an item with a call id and no BTCC number, answered by repl
   await end(lane)
 })
 
-for (const mode of ['pull', 'take', 'take with BTCC id', 'take by Call id']) test(mode + ' routes explicit work to the caller according to its delivery mode', async () => {
+for (const [mode, id] of [['pull', '123'], ['take', '122'], ['take with BTCC id', '124'], ['take by Call id', '125']]) test(mode + ' routes explicit work to the caller according to its delivery mode', async () => {
   const ev = item({ call_id: '9', btcc: mode === 'take with BTCC id' ? '12608' : undefined })
   const f = fakeItems()
   const client = new OnsenClient({ dir, agent: 'adam', record: true, base: f.base, credential: () => 'test-member', log: () => {} })
@@ -139,7 +139,7 @@ for (const mode of ['pull', 'take', 'take with BTCC id', 'take by Call id']) tes
   const claims = new Claims(join(dir, 'claims.json'), client, () => {}, () => {})
   try {
     if (mode !== 'pull') {
-      const row = f.add(ev.btcc_msg_id ? '124' : '122', 'call', { from: 'chiron', call_id: '9' })
+      const row = f.add(id!, 'call', { from: 'chiron', call_id: '9' })
       ev.onsen_items = [itemRef(row)]
       await take.probe()
       L.useItemReceiver(new ItemReceiver(take, claims, () => {}))

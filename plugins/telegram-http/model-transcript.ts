@@ -1,4 +1,4 @@
-// Only Claude Code's successful /model output in the registered main JSONL changes the override.
+// Model selection evidence from the registered main JSONL.
 import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { basename } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
@@ -28,7 +28,7 @@ export function matchesModel(value: string, seen: Selection): boolean {
 }
 
 type Mark = { path: string; ino: number | null; size: number }
-export type ModelChange = Selection & { start: number; at: number }
+export type ModelChange = Selection & { start: number; at: number; requestRef?: string }
 
 function transcriptMark(path: string): Mark {
   try { const s = statSync(path); return { path, ino: s.ino, size: s.size } }
@@ -36,22 +36,134 @@ function transcriptMark(path: string): Mark {
 }
 // Read complete rows backwards to pair each stdout with its preceding /model. Skip oversized tool results and an
 // unterminated last row. Offsets are bytes, including when a UTF-8 character spans reads.
-function* linesBack(fd: number, size: number) {
-  let end = size, pos = size, rest = Buffer.alloc(0), complete = false
-  while (pos > 0) {
-    const length = Math.min(pos, 64 * 1024)
+function* linesBack(fd: number, size: number, from = 0, maxBytes = 256 * 1024) {
+  // Include the preceding newline so a row already in progress at 'from' is excluded.
+  const floor = Math.max(0, from - 1)
+  let end = size, pos = size, complete = false
+  let parts: Buffer[] = []
+  while (pos > floor) {
+    const length = Math.min(pos - floor, 64 * 1024)
     pos -= length
     const buf = Buffer.allocUnsafe(length)
     if (readSync(fd, buf, 0, length, pos) !== length) throw Error('transcript changed during read')
     let hi = length
     while (hi > 0) {
       const nl = buf.lastIndexOf(10, hi - 1), start = pos + nl + 1
-      if (end - start < 256 * 1024) rest = Buffer.concat([buf.subarray(nl + 1, hi), rest])
-      if (nl < 0 && pos > 0) break
-      if (complete) yield { start, next: end + 1, text: end - start < 256 * 1024 ? rest.toString() : '' }
-      end = start - 1; hi = nl; complete = true; rest = Buffer.alloc(0)
+      if (complete && end - start < maxBytes) parts.push(buf.subarray(nl + 1, hi))
+      if (nl < 0 && pos > floor) break
+      if (start < from) return
+      if (complete) yield { start, next: end + 1, text: end - start < maxBytes ? Buffer.concat(parts.reverse()).toString() : '' }
+      end = start - 1; hi = nl; complete = true; parts = []
     }
   }
+}
+
+/** Start immediately before send-keys. The chord flushes Claude's queue, so a
+ * dequeue, an edit, or another enqueue invalidates this particular button. */
+export function submittedQueue(path: string, sid: string, command: string): () => 'pending' | 'ours' | 'changed' {
+  const before = transcriptMark(path)
+  return () => {
+    const end = transcriptMark(path)
+    if (before.ino !== null && before.ino !== end.ino || end.size < before.size) return 'changed'
+    if (end.ino === null) return 'pending'
+    const fd = openSync(path, 'r')
+    try {
+      if (fstatSync(fd).ino !== end.ino) return 'changed'
+      let found = false
+      for (const { start, text } of linesBack(fd, end.size)) {
+        if (start < before.size) break
+        let r
+        try { r = JSON.parse(text) } catch { continue }
+        if (r?.type !== 'queue-operation' || r.sessionId !== sid || r.isSidechain) continue
+        if (found || r.operation !== 'enqueue' || r.content !== command) return 'changed'
+        found = true
+      }
+      return found ? 'ours' : 'pending'
+    } finally { closeSync(fd) }
+  }
+}
+
+/** Observe the first main request after this click. Claude's local api-request.id
+ * is the assistant's requestRef (the provider's requestId is a different ID). */
+export function nextMainRequest(path: string, sid: string, pressedAt: number) {
+  let before: Mark
+  try { before = transcriptMark(path) } catch { return () => null }
+  let scanned = before.size, inode = before.ino
+  let request: { ref: string; model: string; at: number; start: number } | undefined
+  const assistants = new Map<string, ModelChange>()
+  let reply: ModelChange | null = null
+  let invalid = basename(path) !== sid + '.jsonl'
+  return (until: number): ModelChange | null => {
+    if (invalid) return null
+    const end = transcriptMark(path)
+    if (inode !== null && inode !== end.ino || end.size < scanned) { invalid = true; return null }
+    if (end.size === scanned || end.ino === null) return reply
+    inode = end.ino
+    const fd = openSync(path, 'r')
+    try {
+      if (fstatSync(fd).ino !== inode) { invalid = true; return null }
+      // Claude can append the assistant before its request metadata. Retain
+      // both across polls and join by ID, ordering requests by their start.
+      // Read complete appended rows even when a large replay tail or tool
+      // argument would exceed the history scanner's row limit.
+      for (const { start, next, text } of linesBack(fd, end.size, scanned, Infinity)) {
+        scanned = Math.max(scanned, next)
+        let r
+        try { r = JSON.parse(text) } catch { continue }
+        if (!r || r.sessionId !== sid || r.isSidechain || r.agentId || r.isApiErrorMessage) continue
+        const at = Date.parse(r.timestamp)
+        if (!(at >= pressedAt && at <= until)) continue
+        if (r.type === 'api-request' && r.querySource === 'repl_main_thread') {
+          if (!request || at < request.at || (at === request.at && start < request.start)) {
+            request = { ref: r.id, model: r.params?.model, at, start }
+          }
+        } else if (r.type === 'assistant' && (!r.querySource || r.querySource === 'repl_main_thread') &&
+            typeof r.requestRef === 'string' && r.requestRef && validModel(r.message?.model)) {
+          assistants.set(r.requestRef, { id: r.message.model, default: false, at, start, requestRef: r.requestRef })
+        }
+      }
+      const linked = request && assistants.get(request.ref)
+      reply = request && request.at > pressedAt && linked && linked.at >= request.at && linked.id === request.model ? linked : null
+      return reply
+    } finally { closeSync(fd) }
+  }
+}
+
+/** A native command writes its command-name/args followed by stdout. In 2.1.332
+ * /clear writes an empty system/local_command stdout in the *new* session. */
+export function controlOutput(path: string, sid: string, command: string, since: number, until: number): string | null {
+  if (basename(path) !== sid + '.jsonl') return null
+  const [name, ...args] = command.split(' ')
+  let fd: number
+  try { fd = openSync(path, 'r') } catch { return null }
+  try {
+    const size = fstatSync(fd).size
+    let output: { text: string; local: boolean; parent?: string } | undefined
+    for (const { start, text } of linesBack(fd, size)) {
+      if (size - start > 1024 * 1024) break
+      let r
+      try { r = JSON.parse(text) } catch { output = undefined; continue }
+      if (r?.sessionId !== sid || r.isSidechain || r.isApiErrorMessage || r.querySource && r.querySource !== 'repl_main_thread') continue
+      const local = r.type === 'system' && r.subtype === 'local_command' && r.level === 'info'
+      if (!local && r.type !== 'user' && r.type !== 'assistant') continue
+      const at = Date.parse(r.timestamp)
+      if (at < since) break
+      if (!Number.isFinite(at) || at > until) { output = undefined; continue }
+      const body = local ? r.content : r.message?.content
+      if (r.type === 'user' && typeof body === 'string' && output && (!output.parent || output.parent === r.uuid)) {
+        const cmd = /^<command-name>([^<]+)<\/command-name>\s*<command-message>[^<]*<\/command-message>\s*<command-args>([^<]*)<\/command-args>$/.exec(body)
+        if (cmd?.[1] === name && cmd[2] === args.join(' ')) {
+          if (name === '/clear') return output.local && output.parent && output.parent === r.uuid && output.text === '' ? '' : null
+          if (name === '/effort' && (/^Set effort level to `?(\w+)/i.exec(output.text)?.[1]?.toLowerCase() !== args[0]?.toLowerCase()) &&
+              !(args[0]?.toLowerCase() === 'auto' && /^Effort level set to auto\b/i.test(output.text))) return null
+          return /^(?:error\b|failed\b|cancel(?:ed|led)\b|could not\b|unknown command\b)/i.test(output.text) ? null : output.text
+        }
+      }
+      const m = (local || r.type === 'user') && typeof body === 'string' && /^<local-command-stdout>([^<>]*)<\/local-command-stdout>$/.exec(body)
+      output = m ? { text: m[1]!.trim(), local, parent: r.parentUuid } : undefined
+    }
+  } finally { closeSync(fd) }
+  return null
 }
 
 function newestChange(fd: number, mark: Mark, from: number) {
@@ -104,6 +216,16 @@ export class MainModelTranscript {
       if (this.pending && this.apply(this.pending)) this.pending = null
       return hit
     } catch (e) { this.report(e); return this.mark?.path === path ? this.current : null }
+  }
+
+  // Called only for the sender's verified direct switch, after reading the
+  // bound transcript. Ordinary assistant records never change the override.
+  confirmRequest(path: string, hit: ModelChange) {
+    if (this.mark?.path !== path || this.current && this.current.at >= hit.at) return
+    this.current = hit
+    this.acceptedAt = hit.at
+    this.pending = hit
+    this.read(path)
   }
 
   private scan(path: string, history: boolean): ModelChange | null {
