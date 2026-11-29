@@ -20,7 +20,7 @@
 //   observation     the pinned status message of that DM (onsen-visible.ts StatusPin: sent and pinned silently once, then edited at most every
 //                   5 s); only the newest of a batch; one older than 15 min dropped
 //   restart_line, thread, commands: stage-two.ts (DrawDeps.extra)
-import { statusView, type Agent } from './agent.ts'
+import type { Agent } from './agent.ts'
 import { retryable, errSaid, type OnsenClient } from './onsen.ts'
 import type { Progress, RetryRec, StateStore } from './state.ts'
 import { editText, labelParts, MAX_CHUNK_LIMIT, sendTextParts, type Button } from './tg-format.ts'
@@ -112,8 +112,9 @@ export class Drawer {
     const chat = String(item.chat), status = item.status
     const count = status?.background?.agents
     const activity = Date.parse(status?.last_activity_at)
-    const view = count > 0 && Number.isFinite(activity) ? statusView(status, this.now())?.view : null
-    if (view?.state !== 'idle' || view.detail.walled || !a.pinAllowed(chat)) return a.observe(chat, status, item.at)
+    if (!(count > 0) || !Number.isFinite(activity) || status.presence === 'offline' || status.presence === 'unknown' || !a.pinAllowed(chat)) {
+      return a.observe(chat, status, item.at)
+    }
 
     const current = () => this.d.agentOf(a.member) === a && a.status.get(chat)?.status === status && this.now() - at < OLD_MS
     const lookup = async (delay: number): Promise<void> => {
@@ -122,7 +123,7 @@ export class Drawer {
       const rows = r?.status === 200 && Array.isArray(r.json?.agents) ? r.json.agents : null
       const row = rows?.find((s: any) => s?.agent === a.member)
       const bg = row?.detail?.background
-      const matches = row?.state === 'idle' && bg?.agents === count && Date.parse(row.last_activity_at) === activity
+      const matches = row && row.state !== 'offline' && bg?.agents === count && Date.parse(row.last_activity_at) === activity
       if (matches && Array.isArray(bg.agent_details)) {
         return a.observe(chat, { ...status, background: { ...status.background, agent_details: bg.agent_details } }, item.at)
       }

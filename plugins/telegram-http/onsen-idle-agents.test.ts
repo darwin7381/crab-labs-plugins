@@ -125,3 +125,27 @@ test('counts one through nine have their own keycap, ten and above share 🔟, a
       .toBe('🟡' + keycap + body + (agents > 1 ? `、B（最後動作 07:15）等 ${agents} 隻` : ''))
   }
 })
+
+test('the bridge fetches activity for a busy pin, preserves the feed phrase and drops both children when they return', async () => {
+  const two = { agents: 2, agent_details: [{ description: 'A', last_activity_at: last }, { description: 'B', last_activity_at: last }] }
+  const busy = { state: 'busy' as const, last_activity_at: last, detail: { tool: { name: 'Bash' } } }
+  const { observation, view } = programRecord(busy, { now: since, backgroundAgents: () => two })
+  const tracker = new SinceTracker({ now: () => since }), pins: string[] = []
+  const a = { member: 'kot', status: new Map(), pinAllowed: () => true, observe(chat: string, st: any) {
+    this.status.set(chat, { status: st })
+    pins.push(pinLine(st, tracker, since))
+  } }
+  let lookups = 0
+  const drawer = new Drawer({ agentOf: () => a, now: () => since, log() {}, onsen: { async req() {
+    lookups++
+    return { status: 200, json: { agents: [{ agent: a.member, ...view }] } }
+  } } } as any)
+  const draw = (st: any) => drawer.enqueue({ type: 'observation', member: a.member, chat: '1', at: last, status: st })
+  const status = { ...observation, phrase: '正在執行 Bash' }
+  await draw(status)
+  await draw({ ...status, background: none })
+  await draw({ ...status, presence: 'offline', phrase: '失連' })
+  expect(lookups).toBe(1)
+  expect(pins).toEqual(['🟡2️⃣ 正在執行 Bash（07:12 起）· 子 agent：A（最後動作 07:15）、B（最後動作 07:15）等 2 隻',
+    '🟡 正在執行 Bash（07:12 起）', '⚫ 失連（07:12 起）'])
+})
