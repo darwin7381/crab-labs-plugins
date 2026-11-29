@@ -168,10 +168,11 @@ test('a model Item whose first answer is refused returns to waiting until its re
     expect(row.state).toBe('waiting')
     expect(d.f.history.filter(h => h.item_id === id).map(h => h.body.outcome)).toEqual(['error'])
     expect(writes().some(c => c.body.body !== '正在換成 opus')).toBe(false)
+    d.f.refusals.delete(path) // the service recovered while the Item was waiting
     row.not_before = null  // make the Item eligible as it would be after Onsen's backoff
     d.f.change(row, 'retry')
     await waitFor(() => row.state === 'completed' && writes().some(c => c.body.body.includes('沒送')))
-    expect(writes().filter(c => c.body.body === '正在換成 opus')).toHaveLength(i ? 4 : 1)
+    expect(writes().filter(c => c.body.body === '正在換成 opus')).toHaveLength(i ? 2 : 1)
     expect(new Set(writes().map(c => c.body.idem_key)).size).toBe(2)
   }
 }, 20000)

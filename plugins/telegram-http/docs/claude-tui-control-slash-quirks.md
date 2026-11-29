@@ -11,7 +11,8 @@ Read this before touching `tmuxSendKeys` / `autoConfirmYesNoPicker` / `forwardSh
 The connector accepts a Telegram command addressed to its own bot. Both Telegram and web commands with a
 missing or pre-start send time get one reply asking the person to resend. An accepted `/model X` gets an acknowledgement before the delivery returns
 HTTP 200. That reply includes the wait when the main is busy. The second reply reports the outcome. All
-messages use the connector reply sender. Once Onsen accepts a message, its bridge owns Telegram delivery.
+messages use the connector reply sender and its existing retry limits. An explicit HTTP 4xx refusal is returned
+to the caller. Once Onsen accepts a message, its bridge owns Telegram delivery.
 
 The main TUI must own a live MCP notification stream to this daemon and match its tmux pane. Lanes also checks
 the main session ID. A window with synchronized input gets a refusal. tmux checks the option before every

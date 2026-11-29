@@ -8,7 +8,7 @@
 //             polls Telegram again (it has a token) within 30 s.
 //   say       ConnectorSay: POST /v1/messages with conversation_id (never client / chat / delivery / client_msg_id), the whole text, the files as
 //             attachment_file_ids (stored first with POST /v1/files), reply_to_message_id, urgency silent; tried again 1 s and 3 s later on no answer
-//             or HTTP 403 / 5xx; another 4xx or still refused: the send fails (NOT_TAKEN). Then up to WAIT_MS (3 s) for the bridge's delivery report (GET
+//             or a 5xx; refused (4xx) or still not: the send fails (NOT_TAKEN). Then up to WAIT_MS (3 s) for the bridge's delivery report (GET
 //             /messages/<id>: delivery.state, its numbers as aliases): sent → the Telegram numbers (the tool answers as today); not in 3 s, or failed
 //             → HELD (said: Onsen has it; the bridge sends it again). Nothing to draw it (a person with no app account): sent at write, no numbers.
 //   ids       OnsenIds: the agent hands back the opaque numbers its items carried (client.chat, client.msg_id: Telegram's); they are turned into
@@ -183,7 +183,7 @@ export class ConnectorSay {
         i--
         continue
       }
-      if (r && r.status >= 400 && r.status < 500 && r.status !== 403) { this.stats.refused++; throw new Error(`${NOT_TAKEN}（${why(r)}）`) }
+      if (r && r.status >= 400 && r.status < 500) { this.stats.refused++; throw new Error(`${NOT_TAKEN}（${why(r)}）`) }
       if (!r && !err) { this.stats.refused++; throw new Error(`${NOT_TAKEN}（no mesh credential）`) }
       if (i >= waits.length) { this.stats.refused++; throw new Error(`${NOT_TAKEN}（${err || why(r)}）`) }
       this.stats.retries++

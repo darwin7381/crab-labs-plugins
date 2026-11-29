@@ -51,10 +51,10 @@ test('a foreign model mention reaches MCP as ordinary text and preserves the wri
   expect(messages().length).toBe(before)
 },20000)
 
-test('model receipt precedes HTTP 200, and a rejected result is retried with the same message key', async () => {
+test('model receipt precedes HTTP 200, and a transient result failure is retried with the same message key', async () => {
   const p = payload(907,'/model@FIXTURE_BOT opus',new Date().toISOString()), before = messages().length
   let rejects = 0
-  onsen.st.messageStatus = b => b.body.startsWith('沒送') && rejects++ === 0 ? 403 : undefined
+  onsen.st.messageStatus = b => b.body.startsWith('沒送') && rejects++ === 0 ? 503 : undefined
   const r = await post(p)
   expect(r.status).toBe(200)
   expect(messages()[before]).toBe('正在換成 opus')
@@ -102,3 +102,18 @@ test('bare model and its declined picker fallback both wait for Onsen to accept 
     menuApi.stop()
   }
 }, 20000)
+
+test('Onsen explicitly declining a result has the ordinary reply semantics', async () => {
+  const before = messages().length
+  let refused = 0
+  onsen.st.messageStatus = b => { if (b.body.startsWith('沒送')) { refused++; return 403 } }
+  try {
+    const p = payload(923, '/model opus', new Date().toISOString())
+    expect((await post(p)).status).toBe(200)
+    expect(await until(() => refused > 0)).toBe(true)
+    await Bun.sleep(350) // beyond both shortened retry waits
+    expect(refused).toBe(1)
+    expect(messages().slice(before)).toEqual(['正在換成 opus'])
+    expect(await (await post(p)).json()).toMatchObject({ duplicate: true })
+  } finally { onsen.st.messageStatus = undefined }
+})
