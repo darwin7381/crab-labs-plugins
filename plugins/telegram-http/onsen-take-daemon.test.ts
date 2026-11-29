@@ -263,8 +263,8 @@ test.each(['unset', 'Core says pull', 'take'])('startup health with no registere
     body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) })
   const health = async () => (await fetch(d.base + '/healthz')).json()
   const h = await health()
-  expect(h.active_sessions).toBe(mode === 'take' ? 0 : 1)
-  expect(h.main_stream).toBe(mode === 'take' ? false : undefined)
+  expect(h.active_sessions).toBe(mode === 'unset' ? 1 : 0)
+  expect(h.main_stream).toBe(mode === 'unset' ? undefined : false)
   if (mode === 'take') {
     const peer = new Client({ name: 'peer', version: '1' }, { capabilities: {} })
     await peer.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers } }))
@@ -273,7 +273,7 @@ test.each(['unset', 'Core says pull', 'take'])('startup health with no registere
     expect((await health()).main_stream).toBe(false)
   }
   await Bun.sleep(1000)
-  expect(d.log().split('main MCP notification stream unconfirmed').length - 1).toBe(Number(mode === 'take'))
+  expect(d.log().split('main MCP notification stream unconfirmed').length - 1).toBe(Number(mode !== 'unset'))
 })
 
 test('real daemon completes an idle main person item with its reply after the final Stop', async () => {
@@ -471,13 +471,26 @@ test('the inbox daemon follows take_member and serves the take relays with its l
   expect(health.onsen_pull).toMatchObject({ on: true, errors: 0, backoff_s: 0, last_error: null })
 })
 
-test('daemon probes only once on an old server and keeps observation on the legacy shape', async () => {
-  const d = await daemon({}, 400)
-  await waitFor(() => d.f.calls.some(c => c.path.endsWith('/observation')))
-  expect(d.f.calls.filter(c => c.path.endsWith('/items'))).toHaveLength(1)
-  expect(d.f.calls.find(c => c.path.endsWith('/observation'))!.body.connector).toBeUndefined()
-  expect(d.log().split('\n').filter(l => l.includes('mode probe: HTTP 400'))).toHaveLength(1)
-})
+for (const [status, code] of [[400, 'invalid_request'], [404, 'not_found'], [409, 'version_conflict']] as const)
+  test('cold start preserves the old schedule receipt on ' + status + ' ' + code, async () => {
+    let receipt = ''
+    const d = await daemon({ C6_FAST_PROBE: '1' }, status, (root, f) => {
+      f.mode(status, code)
+      const dir = join(root, 'tg/onsen')
+      const old = new OnsenClient({ dir, agent: 'adam', base: f.base, record: true, credential: () => 'test-member', log: () => {} })
+      old.recordCall({ event: 'schedule', idem: 'old-run-91', run_id: '91', call_id: '71',
+        body: { state: 'completed', result: { outcome: 'ok', body: { format: 'markdown', text: 'the old receipt' } } } })
+      receipt = readFileSync(join(dir, 'spool.jsonl'), 'utf8')
+      return {}
+    })
+    await waitFor(() => d.log().split('\n').some(s => s.includes('[warn]') && s.includes('HTTP ' + status + ' ' + code)))
+    expect(d.f.calls.filter(c => c.method !== 'GET')).toHaveLength(0)
+    d.f.mode(200)
+    await waitFor(() => d.log().includes('Call 71 run 91'))
+    expect(d.f.calls.filter(c => c.method !== 'GET')).toHaveLength(0)
+    expect(readFileSync(join(d.state, 'onsen/spool.jsonl'), 'utf8').startsWith(receipt)).toBe(true)
+    expect(existsSync(join(d.state, 'onsen/cursor.json'))).toBe(false)
+  })
 
 test('real daemon routes one unclaimed notification per album at count or 1.5 s and replaces a newer waiting edit', async () => {
   const d = await daemon()
@@ -992,7 +1005,6 @@ test('a daemon restart folds the steer receipt into the interrupted run and repo
   const { d, row, hook, reports } = await runningWorker()
   expect(await hook(1, 'PostToolUse')).toContain(row.id)
   const claim = row.claim!.id
-  d.f.mode(409)  // the interrupted claims can finish; no fresh delivery on this boot
   await d.restart()
   await waitFor(() => reports().some(h => h.body.outcome === 'cut'), 8000)
   expect(reports().filter(h => h.body.claim_id === claim).map(h => h.body.outcome)).toEqual(['in_session', 'cut'])
@@ -1020,7 +1032,6 @@ test('restart cuts both lane claims after Stop merges another alert after the fi
   await waitFor(() => existsSync(inbox) && readFileSync(inbox, 'utf8').includes(second.id))
   expect(JSON.parse(await laneHook(d.root, 1, 'Stop')).decision).toBe('block')
   await waitFor(() => second.claim?.session_id === lane.id)
-  d.f.mode(409)
   await d.restart()
   for (const row of [first, second]) {
     const reports = () => d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)
@@ -1165,11 +1176,11 @@ test('a take router sends handoff and thread-stop notices to the original caller
   expect(memberPaths.filter(path => !path.startsWith('/v1/members/adam/'))).toEqual([])
 }, 18000)
 
-test('roamer stays on its local mock bot and never probes items', async () => {
+test('a selected roamer with no target routing warns and waits', async () => {
   const bot = startBotApiMock()
   clean.push(() => bot.stop())
   const d = await daemon({ ROAMER_MODE: '1', TELEGRAM_BOT_TOKEN: bot.token, TELEGRAM_API_ROOT: bot.url })
-  await waitFor(() => d.log().includes('staying on pull: ROAMER'))
+  await waitFor(() => d.log().includes('unavailable: ROAMER'))
   expect(d.f.calls.filter(c => c.path.endsWith('/items'))).toHaveLength(0)
 })
 
@@ -1195,17 +1206,20 @@ test('a switched roamer starts with no bot token, registers commands and observe
 })
 
 for (const [name, mode, named] of [['not selected', 200, false], ['409', 409, true], ['404', 404, true]] as const)
-  test('roamer keeps its local bot when ' + name, async () => {
+  test('roamer local polling follows its copy configuration: ' + name, async () => {
     const bot = startBotApiMock({}, { pollHoldMs: 100 })
     clean.push(() => bot.stop())
     const d = await daemon({ ...roamerEnv, TELEGRAM_BOT_TOKEN: bot.token, TELEGRAM_API_ROOT: bot.url, ...(named ? {} : { ONSEN_TAKE: '' }) }, mode, roamerState)
-    await waitFor(async () => (await fetch(d.base + '/healthz').then(r => r.json())).polling)
+    if (named) {
+      await waitFor(() => d.log().includes('mode probe: HTTP ' + mode))
+      expect(bot.polls).toHaveLength(0)
+    } else await waitFor(async () => (await fetch(d.base + '/healthz').then(r => r.json())).polling)
     expect((await fetch(d.base + '/healthz').then(r => r.json())).connector.on).toBe(false)
     expect(d.f.calls.filter(c => c.path.endsWith('/items'))).toHaveLength(named ? 1 : 0)
     expect(d.f.calls.some(c => c.path.endsWith('/commands') || c.path.endsWith('/observation'))).toBe(false)
   })
 
-test('first roamer handover preserves historical unsent spool bytes and keeps its local bot', async () => {
+test('first roamer handover preserves historical unsent spool bytes and waits for disposition', async () => {
   const bot = startBotApiMock({}, { pollHoldMs: 100 })
   clean.push(() => bot.stop())
   const old = '{"k":"recv","owner":"older-member"}\n'
@@ -1215,7 +1229,8 @@ test('first roamer handover preserves historical unsent spool bytes and keeps it
     writeFileSync(join(spool, 'spool.jsonl'), old)
     return roamerState(root)
   })
-  await waitFor(() => bot.polls.length > 0)
+  await waitFor(() => d.log().includes('舊路仍有在途'))
+  expect(bot.polls).toHaveLength(0)
   expect((await fetch(d.base + '/healthz').then(r => r.json())).connector.on).toBe(false)
   expect(d.log().split('\n').filter(s => s.includes('[warn]') && s.includes('舊路仍有在途：FIFO ' + Buffer.byteLength(old) + ' 未能辨識'))).toHaveLength(1)
   expect(readFileSync(join(d.state, 'onsen/spool.jsonl'), 'utf8')).toBe(old)
@@ -1223,30 +1238,17 @@ test('first roamer handover preserves historical unsent spool bytes and keeps it
   expect(d.f.calls.filter(c => c.path.endsWith('/batch') || c.path.endsWith('/commands'))).toHaveLength(0)
 })
 
-test('handover confirms the whole local batch when another update is handled during stop', async () => {
+test('an unconfirmed take copy leaves incoming Telegram updates with the old poller', async () => {
   const bot = startBotApiMock({}, { pollHoldMs: 100 })
   clean.push(() => bot.stop())
-  const offsets: number[] = []
-  let sending = false, release!: () => void
-  const held = new Promise<void>(resolve => { release = resolve })
-  const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
-    const path = new URL(req.url).pathname
-    const body = await req.text()
-    if (/\/send(Rich)?Message$/.test(path) && !sending) { sending = true; await held }
-    if (path.endsWith('/getUpdates')) {
-      const poll = JSON.parse(body)
-      if (poll.limit === 1) { offsets.push(poll.offset); release() }
-    }
-    return fetch(bot.url + path, { method: req.method, headers: { 'Content-Type': 'application/json' }, body })
-  } })
-  clean.push(() => { release(); return proxy.stop(true) })
   for (const id of [41, 42]) bot.push({ update_id: id, ...dm(1, id, '/help', { command: true }) })
-  const d = await daemon({ ...roamerEnv, C6_FAST_PROBE: '1', TELEGRAM_BOT_TOKEN: bot.token, TELEGRAM_API_ROOT: 'http://127.0.0.1:' + proxy.port }, 409, roamerState)
-  await waitFor(() => sending)
+  const d = await daemon({ ...roamerEnv, C6_FAST_PROBE: '1', TELEGRAM_BOT_TOKEN: bot.token, TELEGRAM_API_ROOT: bot.url }, 409, roamerState)
+  await waitFor(() => d.log().includes('mode probe: HTTP 409'))
+  expect(bot.polls).toHaveLength(0)
   d.f.mode(200)
   await waitFor(async () => (await fetch(d.base + '/healthz').then(r => r.json())).connector.on)
-  expect(offsets).toEqual([42, 43])
-  expect(d.log().match(/inbound u=4[12] /g)).toHaveLength(2)
+  expect(bot.polls).toHaveLength(0)
+  expect(d.log()).not.toMatch(/inbound u=4[12] /)
 }, 10000)
 
 test('a failed offset confirmation keeps the bridge out through restart until the exact offset succeeds', async () => {
@@ -1259,12 +1261,17 @@ test('a failed offset confirmation keeps the bridge out through restart until th
     offsets.push(Number(body.offset))
     return reject
   }
-  const d = await daemon({ ...roamerEnv, C6_FAST_PROBE: '1', TELEGRAM_BOT_TOKEN: bot.token, TELEGRAM_API_ROOT: bot.url }, 409, roamerState)
+  const d = await daemon({ ...roamerEnv, C6_FAST_PROBE: '1', TELEGRAM_BOT_TOKEN: bot.token, TELEGRAM_API_ROOT: bot.url }, 409, root => {
+    const dir = join(root, 'tg/onsen')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'claims.json'), JSON.stringify({ claims: {}, pollOffset: 42 }))
+    return roamerState(root)
+  })
   const health = () => fetch(d.base + '/healthz').then(r => r.json())
   const claimFile = join(d.state, 'onsen/claims.json')
   const claims = () => JSON.parse(readFileSync(claimFile, 'utf8'))
-  bot.push({ update_id: 41, message: { message_id: 1, chat: { id: 1, type: 'private' }, from: { id: 1, first_name: 'Joey' }, date: 1, text: '/help' } })
-  await waitFor(() => d.log().includes('inbound u=41'))
+  await waitFor(() => d.log().includes('mode probe: HTTP 409'))
+  expect(offsets).toHaveLength(0)
   d.f.mode(200)
   await waitFor(() => offsets.length > 0)
   expect((await health()).connector.on).toBe(false)
@@ -1281,7 +1288,7 @@ test('a failed offset confirmation keeps the bridge out through restart until th
   expect(claims().connector).toBe(connectorId(d.state, member, 'mac-mini'))
   expect(claims().pollOffset).toBeUndefined()
   expect(new Set(offsets)).toEqual(new Set([42]))
-  expect(d.log().match(/inbound u=41 /g)).toHaveLength(1)
+  expect(d.log()).not.toContain('inbound u=41 ')
 }, 22000)
 
 test('a roamer starts the shared registry CLI comparison only after a runtime switch', async () => {
@@ -1294,7 +1301,8 @@ test('a roamer starts the shared registry CLI comparison only after a runtime sw
     return { ...roamerState(root), ONSEN_CLAUDE_BIN: cli }
   })
   const ran = join(d.root, 'cli-ran')
-  await waitFor(() => bot.polls.length > 0)
+  await waitFor(() => d.log().includes('mode probe: HTTP 409'))
+  expect(bot.polls).toHaveLength(0)
   await Bun.sleep(200)
   expect(existsSync(ran)).toBe(false)
   d.f.mode(200)
@@ -1302,11 +1310,12 @@ test('a roamer starts the shared registry CLI comparison only after a runtime sw
   expect((await fetch(d.base + '/healthz').then(r => r.json())).connector.on).toBe(true)
 }, 9000)
 
-test('a later successful probe drains the local poll before the bridge can carry the bot', async () => {
+test('a later confirmed take starts the bridge without a local poll', async () => {
   const bot = startBotApiMock({}, { pollHoldMs: 100 })
   clean.push(() => bot.stop())
   const d = await daemon({ ...roamerEnv, C6_FAST_PROBE: '1', TELEGRAM_BOT_TOKEN: bot.token, TELEGRAM_API_ROOT: bot.url }, 409, roamerState)
-  await waitFor(() => bot.polls.length > 0)
+  await waitFor(() => d.log().includes('mode probe: HTTP 409'))
+  expect(bot.polls).toHaveLength(0)
   d.f.mode(200)
   await waitFor(async () => (await fetch(d.base + '/healthz').then(r => r.json())).connector.on)
   const calls = bot.polls.length
@@ -1798,7 +1807,7 @@ async function daemonPost(base: string, path: string, body: object) {
 
 for (const take of [false, true]) test('C2 message, wall and wake reports on ' + (take ? 'take' : 'pull'), async () => {
   const sid = randomUUID()
-  const d = await daemon({ ONSEN_WAKE_LOG: 'adam', ONSEN_PEER_LOOKUP: '0' }, take ? 200 : 409, root => {
+  const d = await daemon({ ONSEN_TAKE: take ? 'adam' : '', ONSEN_WAKE_LOG: 'adam', ONSEN_PEER_LOOKUP: '0' }, take ? 200 : 409, root => {
     const sessions = join(root, 'home/.claude/sessions')
     mkdirSync(sessions, { recursive: true })
     writeFileSync(join(sessions, process.pid + '.json'), JSON.stringify({ sessionId: sid, pid: process.pid, cwd: root,
@@ -1836,7 +1845,7 @@ for (const take of [false, true]) test('C2 message, wall and wake reports on ' +
   }
 }, 12000)
 
-test('first take leaves a pre-switch delivery to the old sender, then sends status, observation and replies', async () => {
+test('first take waits for disposition of an old delivery, then sends status, observation and replies', async () => {
   const delivery = { idem_key: 'before-switch', agent: 'adam', client: 'telegram', chat: '1', client_msg_id: '299',
     state: 'delivered', at: new Date().toISOString() }
   const d = await daemon({}, 200, root => {
@@ -1851,17 +1860,16 @@ test('first take leaves a pre-switch delivery to the old sender, then sends stat
   expect(cmd.state).toBe('waiting')
   expect(d.f.calls.some(c => c.path.endsWith('/take'))).toBe(false)
   expect(deliveries()).toEqual([])
-  await d.restart(async () => {
-    const old = new OnsenClient({ dir: join(d.state, 'onsen'), base: d.f.base, agent: 'adam',
-      credential: () => 'test-member', record: true, log: () => {} })
-    await old.syncNow(true)
-    expect(deliveries()).toEqual([delivery])
-    expect(old.pendingBytes()).toBe(0)
+  await d.restart(() => {
+    // Model a disposition of this synthetic FIFO entry without delivering it through the old route.
+    const first = readFileSync(join(d.state, 'onsen/spool.jsonl'), 'utf8').split('\n')[0]!
+    expect(JSON.parse(first).r).toEqual(delivery)
+    writeFileSync(join(d.state, 'onsen/cursor.json'), JSON.stringify({ offset: Buffer.byteLength(first + '\n') }))
   })
   await waitFor(() => cmd.state === 'completed')
   await waitFor(() => d.f.calls.some(c => c.path.endsWith('/observation') && c.body.connector === connectorId(d.state, 'adam', 'mac-mini')))
   await waitFor(() => d.f.calls.some(c => c.path === '/status/batch'))
-  expect(deliveries()).toEqual([delivery])
+  expect(deliveries()).toEqual([])
   expect(d.f.calls.filter(c => c.path === '/v1/messages')).toHaveLength(1)
   expect(d.f.history.some(h => h.item_id === cmd.id && h.body.outcome === 'completed')).toBe(true)
 })
@@ -1872,12 +1880,14 @@ for (const take of [false, true]) test('C2 inbox scheduler start receipt on ' + 
     await req.text()
     const path = new URL(req.url).pathname
     requests.push(path)
+    if (path === '/healthz') return Response.json({ agent: 'adam', connector: { take_selected: take, take_ready: take } })
     return Response.json(path === '/lanes/route' ? { target: 'lane', rule: 'mesh-scheduled' } : { ok: true })
   } })
   clean.push(() => local.stop(true))
-  const d = await daemon({ CHANNEL_INBOX_ONLY: '1', AGENT_INBOX_SELF: 'adam', ONSEN_PULL: 'adam', ONSEN_CALL_STATE: '0',
+  const d = await daemon({ CHANNEL_INBOX_ONLY: '1', ONSEN_TAKE: '', AGENT_INBOX_SELF: 'adam', ONSEN_PULL: 'adam', ONSEN_CALL_STATE: '0',
     LANES_TG_PORT: String(local.port), BTCC_API_BASE: 'http://127.0.0.1:' + local.port }, take ? 200 : 409)
-  await waitFor(() => d.log().includes(take ? 'member is on take' : 'first start of the pull'))
+  if (take) await waitFor(() => requests.includes('/healthz'))
+  else await waitFor(() => d.log().includes('first start of the pull'))
   await daemonPost(d.base, '/inject', { from: 'scheduler', text: '[scheduled][c2][run:761] check', run_id: '761' })
   expect(requests).toContain('/lanes/route')
   const acks = () => requests.filter(p => p === '/api/scheduler/runs/761/ack')
@@ -2401,7 +2411,7 @@ for (const [reason, outcome, code] of [
   expect(d.journal().some(r => r.rec === 'run' && r.state === 'exited' && r.reason === reason)).toBe(true)
 })
 
-test('a runtime 409 cannot start due notices; a confirmed pull probe starts them', async () => {
+test('a runtime 409 keeps due notices paused across restart', async () => {
   const id = 'review-c3-due'
   const d = await daemon({}, 200, root => {
     const journal = new Journal(join(root, 'tg', 'lanes', 'state.jsonl'))
@@ -2413,17 +2423,18 @@ test('a runtime 409 cannot start due notices; a confirmed pull probe starts them
   await waitFor(() => d.f.calls.some(c => c.query.has('wait')))
   d.f.mode(409)
   d.f.add('wake-peek', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] wake', line: 'call' } })
-  await waitFor(() => d.log().includes('onsen take: not_take_member'))
+  await waitFor(() => d.log().includes('HTTP 409 not_take_member'))
   const rings = () => d.journal().filter(r => r.id === id && r.obligations?.some((o: any) => o.rang))
   const notices = () => d.f.calls.filter(c => c.path === '/v1/messages' && JSON.stringify(c.body).includes(id))
   await Bun.sleep(1500)
   expect(rings()).toHaveLength(0); expect(notices()).toHaveLength(0)
   await d.restart()
-  await waitFor(() => d.log().includes('mode probe: HTTP 409') && notices().length > 0)
-  expect(rings()).toHaveLength(1); expect(notices()).toHaveLength(1)
+  await waitFor(() => d.log().split('\n').filter(line => line.includes('HTTP 409 not_take_member')).length >= 2)
+  await Bun.sleep(1500)
+  expect(rings()).toHaveLength(0); expect(notices()).toHaveLength(0)
 }, 10000)
 
-for (const code of [404, 409, 0]) test('daemon stays on pull after probe ' + (code || 'network error'), async () => {
+for (const code of [404, 409, 0]) test('daemon waits after unconfirmed probe ' + (code || 'network error'), async () => {
   const cfg: Record<string, string> = {}
   if (!code) cfg.ONSEN_BASE = 'http://127.0.0.1:' + await freePort()
   const d = await daemon(cfg, code || 200)
@@ -2481,7 +2492,7 @@ exit 0
   expect(control.state).toBe('claimed')
   expect(history()).toEqual(['deferred'])
   expect(actions.acalls.filter(c => c.path.endsWith('/applied'))).toHaveLength(0)
-  if (end === 'restart') { d.f.mode(409); await d.restart() }
+  if (end === 'restart') await d.restart()
   else {
     if (end === 'failed') writeFileSync(join(d.root, 'fail-switch'), '')
     writeFileSync(join(d.root, 'allow-switch'), '')

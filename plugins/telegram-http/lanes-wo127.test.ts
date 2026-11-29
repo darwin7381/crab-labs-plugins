@@ -172,13 +172,14 @@ async function withMemberMode(take: boolean, run: (puller: OnsenPuller, itemCrea
   const mode = new TakeMode('adam', req, () => {}, () => {})
   const claims = new Claims(join(state, 'claims.json'), client, () => {}, () => {})
   const puller = new OnsenPuller({ req, base: f.base, inbox: new OnsenInbox({ file: join(state, 'inbox.json') }),
-    host: 'fixture', takeEnabled: true, waitS: 0, log: () => {}, deliver: async () => 'delivered' })
+    host: 'fixture', waitS: 0, log: () => {}, deliver: async () => 'delivered' })
   try {
     f.mode(take ? 200 : 409)
     const receiver = new ItemReceiver(mode, claims, () => {})
-    L.useItemReceiver(receiver, client)
-    await mode.probe(); await puller.once()
-    expect([mode.active, puller.pausedForTake]).toEqual([take, take])
+    L.useItemReceiver(take ? receiver : undefined, client)
+    if (take) await mode.probe()
+    await puller.once()
+    expect([mode.canReceive, puller.pausedForTake]).toEqual([take, take])
     await run(puller, async () => {
       await client.syncNow(true)
       return f.calls.filter(c => c.path === mode.path && c.key !== null).length

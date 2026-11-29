@@ -125,7 +125,7 @@ test('(b) server.ts loads roamer-telegram.ts once, by a dynamic import behind RO
   const src = readFileSync(join(PLUGIN, 'server.ts'), 'utf8')
   const runtime = [...src.matchAll(/import\(\s*['"]\.\/roamer-telegram\.ts['"]\s*\)/g)]
   expect(runtime.length).toBe(1)
-  expect(src).toMatch(/tg = ROAMER && !CONNECTOR && TOKEN\n\s*\? new \(await import\('\.\/roamer-telegram\.ts'\)\)\.RoamerTelegram\(/)
+  expect(src).toMatch(/tg = ROAMER && !CONNECTOR && TOKEN && \(!ONSEN_TAKE_ON \|\| pendingDrain\)\n\s*\? new \(await import\('\.\/roamer-telegram\.ts'\)\)\.RoamerTelegram\(/)
   expect(src).toContain('const ROAMER = !INBOX_ONLY && Onsen.isRoamerEnv(process.env)')
   expect(src).toContain('let CONNECTOR = !INBOX_ONLY && !ROAMER')
   // the only static mention is a type import (erased when Bun runs the file)

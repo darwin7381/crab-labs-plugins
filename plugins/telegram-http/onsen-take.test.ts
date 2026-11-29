@@ -110,7 +110,8 @@ async function mainRig(backoff = 300_000, onOffer = async () => true, restart?: 
   let member = 'idle', bg = 0, owes: boolean | string = false, wall: MainWall | null = null
   const restarts: string[] = []
   const writer = { write: (write: import('./onsen-item-writes.ts').ItemWrite) => { r.client.recordItemWrite(write); r.client.start() } }
-  const m = createMain({ journal, agent: 'adam', takingItems: () => r.mode.active, writeItem: write => writer.write(write), writtenItemId: key => r.client.writtenItemId(key), itemReceiver: () => r.receiver, log: () => {}, offer: async n => { offers.push(n); return onOffer() },
+  let legacyCopy = false
+  const m = createMain({ journal, agent: 'adam', takingItems: () => !legacyCopy && r.mode.active, writeItem: write => writer.write(write), writtenItemId: key => r.client.writtenItemId(key), itemReceiver: () => legacyCopy ? undefined : r.receiver, log: () => {}, offer: async n => { offers.push(n); return onOffer() },
     wallBackoff: () => backoff, registry: { mainForAdoption: () => null, backgroundAgents: () => bg },
     streamOpen: () => true, memberState: () => member, expectedSession: () => [sid], pidAlive: n => n !== pid || oldPidAlive, context: () => '', info: () => null,
     genChanged: () => {}, refused: () => {}, done: () => {}, undone: () => {},
@@ -130,7 +131,7 @@ async function mainRig(backoff = 300_000, onOffer = async () => true, restart?: 
     expect(r.outcomes(row.id)).toContain('in_session')
     return did
   }
-  return { ...r, writer, m, journal, offers, notices, restarts, hook, enqueue, bind, sid, oldPidExited() { oldPidAlive = false }, setWall(value: MainWall | null) { wall = value }, status(s: string, n = 0) { member = s; bg = n; r.claims.statusRecord(sid, s, () => bg, REGISTRY_SETTLE_MS) },
+  return { useLegacyCopy(value: boolean) { legacyCopy = value }, ...r, writer, m, journal, offers, notices, restarts, hook, enqueue, bind, sid, oldPidExited() { oldPidAlive = false }, setWall(value: MainWall | null) { wall = value }, status(s: string, n = 0) { member = s; bg = n; r.claims.statusRecord(sid, s, () => bg, REGISTRY_SETTLE_MS) },
     owing(value: boolean | string) { owes = value } }
 }
 
@@ -264,11 +265,11 @@ async function accountCut(onOffer?: () => Promise<boolean>) {
 
 test('C4 switch to take imports an unsent pull cut, and waits for a pull stream write already in flight', async () => {
   const pending = await mainRig()
-  pending.f.mode(409); await pending.mode.probe() // C3: only a probe that answers pull puts the member on pull
+  pending.useLegacyCopy(true)
   await pending.hook('UserPromptSubmit')
   await pending.hook('StopFailure', { error: 'overloaded' })
   const retry = pending.m.currentGen()!.cut_turn.retry_at
-  pending.f.mode(200); await pending.mode.probe(); await pending.m.pump()
+  pending.useLegacyCopy(false); await pending.m.pump()
   await until(() => pending.f.rows.size === 1)
   expect([...pending.f.rows.values()][0]!.not_before).toBe(new Date(retry).toISOString())
   expect(pending.m.currentGen()?.cut_turn).toBeUndefined()
@@ -276,12 +277,12 @@ test('C4 switch to take imports an unsent pull cut, and waits for a pull stream 
 
   let finish!: (sent: boolean) => void
   const writing = await mainRig(0, () => new Promise(resolve => { finish = resolve }))
-  writing.f.mode(409); await writing.mode.probe()
+  writing.useLegacyCopy(true)
   await writing.hook('UserPromptSubmit')
   await writing.hook('StopFailure', { error: 'overloaded' })
   const receipt = writing.m.pump()
   await until(() => writing.offers.length === 1)
-  writing.f.mode(200); await writing.mode.probe(); await writing.m.pump()
+  writing.useLegacyCopy(false); await writing.m.pump()
   finish(true); await receipt; await writing.m.pump()
   expect(writing.m.currentGen()!.resumes).toBe(1)
   expect(writing.f.calls.filter(c => c.body.kind === 'resume')).toHaveLength(0)
@@ -1072,6 +1073,53 @@ test('resuming the connector keeps a held Call’s scheduled retry', async () =>
   expect(r.f.calls.filter(c => c.path.endsWith('/take'))).toHaveLength(1)
 })
 
+test('the paired inbox keeps a saved GET and ACK untouched until it knows which copy is running', async () => {
+  const r = rig(), file = join(r.dir, 'pending-inbox.json'), inbox = new OnsenInbox({ file })
+  inbox.baseline(0)
+  inbox.take([1, 2].map(seq => ({ seq, kind: 'scheduled', sender: 'btcc', payload: { run_id: String(seq) } })))
+  inbox.handed(1)
+  const snapshot = readFileSync(file), req = spyOn(r.client, 'request')
+  let peerReady = false
+  const deliver = async () => { throw new Error('unexpected legacy delivery') }
+  const pull = new OnsenPuller({ req: (...args) => r.client.request(...args), inbox, base: r.f.base, host: 'test', log: () => {}, deliver,
+    takeSelected: async () => { if (!peerReady) throw new Error('telegram-http unavailable'); return true } })
+  expect(pull.pausedForTake).toBe(true)
+  await expect(pull.once()).rejects.toThrow('telegram-http unavailable')
+  peerReady = true
+  await pull.once()
+  expect(pull.pausedForTake).toBe(true)
+  expect(req).not.toHaveBeenCalled()
+  expect(readFileSync(file)).toEqual(snapshot)
+})
+
+test('a saved take marker and a malformed 200 cannot authorize a sync or direct write on restart', async () => {
+  const r = rig()
+  const dir = join(r.dir, 'onsen')
+  mkdirSync(dir, { recursive: true })
+  for (const name of ['take-member', 'take-preflight']) writeFileSync(join(dir, name), 'adam')
+  const warnings: string[] = []
+  let confirmed = false
+  const mode = new TakeMode('adam', async (...args) => confirmed ? r.client.request(...args) : { status: 200, json: { items: [] } },
+    () => {}, (line, level) => { if (level === 'warn') warnings.push(line) }, { stateDir: r.dir })
+  clean.push(() => mode.stop())
+  r.client.cfg.canSync = () => mode.canReceive
+  r.client.recordStatus({ idem_key: 'status-on-restart', agent: 'adam', state: 'idle', at: new Date().toISOString() })
+  const pending = r.client.pendingBytes()
+  expect(pending).toBeGreaterThan(0)
+  for (const probe of [false, true]) {
+    if (probe) await mode.probe()
+    await r.sync()
+    await expect(r.client.request('POST', '/v1/messages', {})).rejects.toThrow('waiting for take confirmation')
+    expect(r.client.pendingBytes()).toBe(pending)
+    expect(r.f.calls).toHaveLength(0)
+  }
+  expect(warnings).toHaveLength(1)
+  confirmed = true
+  await mode.probe()
+  await r.sync()
+  expect(r.client.pendingBytes()).toBe(0)
+})
+
 test('first take rechecks the current legacy records every minute and starts once all are clear', async () => {
   const r = rig(), warnings: string[] = [], intervals: number[] = [], changes: boolean[] = []
   let wake: () => void = () => {}, rows = ['Call 41', 'inbox ACK seq 9–9']
@@ -1086,7 +1134,7 @@ test('first take rechecks the current legacy records every minute and starts onc
   clean.push(() => mode.stop())
   mode.beforeFirstTake = async () => rows
   await mode.probe()
-  expect(mode.canReceive || mode.spoolReady).toBe(false)
+  expect(mode.canReceive).toBe(false)
   expect(warnings[0]).toContain(rows.join('、'))
   rows = ['Call 41']
   wake()
@@ -1096,7 +1144,6 @@ test('first take rechecks the current legacy records every minute and starts onc
   rows = []
   wake()
   await until(() => mode.canReceive)
-  expect(mode.spoolReady).toBe(true)
   expect(changes).toEqual([false, true])
 })
 
@@ -1818,7 +1865,7 @@ test('a foreign connector pauses all receives for 45 s and keeps the observation
   await deliveryMode(mode.req, mode.path, 'other/adam')
   const receiver = new ItemReceiver(mode, r.claims, () => {}), row = r.f.add('ownership')
   await receiver.receive([itemRef(row)])
-  expect(interval).toBe(45_000); expect(takeModeActive(mode)).toBe(true); expect(mode.canReceive).toBe(false); expect(mode.observationRequired).toBe(true)
+  expect(interval).toBe(45_000); expect(takeModeActive(mode)).toBe(true); expect(mode.canReceive).toBe(false)
   const calls = r.f.calls.length
   await receiver.receive([itemRef(row)])
   const peek = new ItemPeek(mode, () => new Map(), async () => {}, () => true)
@@ -1830,7 +1877,7 @@ test('a foreign connector pauses all receives for 45 s and keeps the observation
   expect([...(await receiver.receive([itemRef(row)])).given]).toEqual(['ownership'])
 })
 
-test('a 409 pause keeps the take gate until the probe confirms pull', async () => {
+test('a 409 pause keeps the copy on take routing and requires a new confirmation to write', async () => {
   const r = rig(), transitions: Array<[boolean, boolean]> = []
   const mode = new TakeMode('adam', r.mode.req, ready => transitions.push([takeModeActive(mode), ready]), () => {}, 'mac-mini')
   clean.push(() => mode.stop())
@@ -1842,7 +1889,7 @@ test('a 409 pause keeps the take gate until the probe confirms pull', async () =
   expect(takeModeActive(mode)).toBe(true)
   expect(mode.canReceive).toBe(false)
   r.f.down(false); await mode.probe()
-  expect(transitions.at(-1)).toEqual([false, false])
+  expect(transitions.at(-1)).toEqual([true, false])
   r.f.mode(200); await mode.probe()
   expect(transitions.at(-1)).toEqual([true, true])
 })
@@ -2170,7 +2217,7 @@ test('distinct state directories on one host register distinct owners and a rest
 test('a known take member keeps pull timers off on 401 and 403, including its first probe after restart', async () => {
   const r = rig(), transitions: boolean[] = [], delays: number[] = [], errors: string[] = []
   const open = () => new TakeMode('adam', r.mode.req, () => { transitions.push(m.active) },
-    (line, level) => { if (level === 'error') errors.push(line) }, { stateDir: r.dir },
+    (line, level) => { if (level === 'warn') errors.push(line) }, { stateDir: r.dir },
     (fn, ms) => { delays.push(ms); return setTimeout(fn, ms) })
   let m = open()
   await m.probe(); m.stop(); transitions.length = 0
@@ -2182,7 +2229,7 @@ test('a known take member keeps pull timers off on 401 and 403, including its fi
     expect(errors.at(-1)).toContain('HTTP ' + status)
   }
   expect(transitions).not.toContain(false)
-  r.f.mode(409); await m.probe(); expect(m.active).toBe(false)
+  r.f.mode(409); await m.probe(); expect(m.canReceive).toBe(false); expect(m.active).toBe(true)
   m.stop()
 })
 

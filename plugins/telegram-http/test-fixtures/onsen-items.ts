@@ -58,9 +58,10 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
   const overdue = new Set<string>(), written = new Set<string>(), elsewhere = new Set<string>()
   const givenByPull = new Set<Row>()
   let pullAcked = 0
-  const calls: Array<{ path: string; query: URLSearchParams; body: any; key: string | null }> = []
+  const calls: Array<{ method: string; path: string; query: URLSearchParams; body: any; key: string | null }> = []
   const issued = new Set<string>(), reports = new Set<string>()
   const history: ItemReport[] = [], waiters = new Set<() => void>()
+  let modeCode: string | undefined
   let mode = 200, unavailable = false, holdReports = false, delayTake = 0, observedAt = 0
   const error = (status: number, code: string, extra = {}) => Response.json({ error: { code, message: code, retryable: status >= 500, ...extra } }, { status })
   const change = (r: Row, kind: string, note = '', updatedAt?: string) => {
@@ -115,7 +116,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
     const envelope = () => ({ api_version: '1', as_of: iso(now), viewer: member, read_by: null,
       ...(connector ? { changed_after: iso(now - 1000).replace('Z', '+00:00') } : {}) })
     const detail = (data: unknown, status = 200) => Response.json({ ...envelope(), data }, { status })
-    calls.push({ path, query: q, body: b, key })
+    calls.push({ method: req.method, path, query: q, body: b, key })
     if (req.headers.get('authorization') !== 'Bearer test-member') return error(401, 'not_authenticated')
     if (!b || typeof b !== 'object' || Array.isArray(b)) return error(400, 'invalid_request')
     if (actionPort && path.startsWith('/v1/actions')) return fetch(`http://127.0.0.1:${actionPort}${url.pathname}${url.search}`, {
@@ -207,7 +208,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
       change(row, outcome)
       return detail(view(row))
     }
-    if (connector && path.startsWith(base) && mode !== 200) return error(mode, mode === 409 ? 'not_take_member' : mode === 400 ? 'invalid_request' : 'not_found')
+    if (connector && path.startsWith(base) && mode !== 200) return error(mode, modeCode ?? (mode === 409 ? 'not_take_member' : mode === 400 ? 'invalid_request' : 'not_found'))
     if (connector) {
       if (owner && owner !== connector && now < seen + 45_000) return error(409, 'not_current_connector', { current: owner })
       owner = connector; seen = now
@@ -322,6 +323,6 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
         if (to !== member) elsewhere.add(id)
         add(id, 'notice', { member: to, from: 'system', about_item_id: row.id, reason: 'promise_due' })
       }
-    }, mode(status: number) { mode = status }, down(on: boolean) { unavailable = on },
+    }, mode(status: number, code?: string) { mode = status; modeCode = code }, down(on: boolean) { unavailable = on },
     holdReports(on: boolean) { holdReports = on }, delayTake(ms: number) { delayTake = ms }, stop() { for (const wake of waiters) wake(); return server.stop(true) } }
 }

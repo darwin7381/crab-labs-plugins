@@ -18,6 +18,12 @@ export async function until(fn: () => boolean | Promise<boolean>, ms = 8000): Pr
   while (Date.now() < end) { if (await fn()) return true; await sleep(50) }
   return false
 }
+/** Identifies a pull-only daemon whose forwarding endpoints are unavailable. */
+export function unavailablePullPeer(agent: string) {
+  return Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req => new URL(req.url).pathname === '/healthz'
+    ? Response.json({ agent, connector: { take_selected: false } }) : new Response(null, { status: 503 }) })
+}
+
 export function freePort(): Promise<number> {
   return new Promise((res, rej) => {
     const s = createServer()

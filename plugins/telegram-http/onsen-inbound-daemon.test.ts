@@ -14,7 +14,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { startTgDaemon, until, freePort, sleep, unavailablePullPeer, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { startOnsenStandin, type OnsenStandin } from './test-fixtures/onsen-standin.ts'
 
 const JOEY = 1828
@@ -131,15 +131,17 @@ test('3b a page message replying to a message (Chiron, mesh 12695): reply_to_mes
 }, 30000)
 
 test('the agent-inbox daemon (A.2): a person_message its Telegram daemon does not take stays in its place, not acked, tried again every 30 s (here 0.6 s); a peer\'s call behind it is handed on', async () => {
-  const dead = await freePort()
-  const ilog = await bootInbox('dead', CRED.off, dead, { ONSEN_PERSON_FORWARD_GAPS_MS: '100', ONSEN_PERSON_RETRY_MS: '600' })
-  const seq = onsen.say('off', String(JOEY), '交不出去的一句')
-  const call = onsen.put('off', 'call', { text: '同事的一則（排在後面）', msg_id: 99001 }, 'msg:99001')
-  expect(call).toBe(seq + 1)
-  expect(await until(() => new RegExp(`item ${call} \\(call\\) from joey`).test(ilog()), 15000)).toBe(true)   // not stuck behind the person_message
-  expect(ilog()).toMatch(new RegExp(`item ${seq} \\(person_message\\) not taken: kept in its place \\(not acked\\), tried again every 1 s`))
-  expect(await until(() => (ilog().match(new RegExp(`item ${seq} \\(person_message\\) not taken by the Telegram daemon`, 'g')) ?? []).length >= 4, 15000)).toBe(true)
-  expect(onsen.inbox.find(i => i.who === 'off' && i.seq === seq)!.acked).toBe(false)   // never acked undelivered (Onsen's ack is `upto`: the call waits for it)
-  expect(onsen.inbox.find(i => i.who === 'off' && i.seq === call)!.acked).toBe(false)
-  expect(ilog()).not.toMatch(/\(person_message\) from joey/)                     // never the peer path (deliverInbound)
+  const peer = unavailablePullPeer('adam')
+  try {
+    const ilog = await bootInbox('dead', CRED.off, peer.port, { ONSEN_PERSON_FORWARD_GAPS_MS: '100', ONSEN_PERSON_RETRY_MS: '600' })
+    const seq = onsen.say('off', String(JOEY), '交不出去的一句')
+    const call = onsen.put('off', 'call', { text: '同事的一則（排在後面）', msg_id: 99001 }, 'msg:99001')
+    expect(call).toBe(seq + 1)
+    expect(await until(() => new RegExp(`item ${call} \\(call\\) from joey`).test(ilog()), 15000)).toBe(true)   // not stuck behind the person_message
+    expect(ilog()).toMatch(new RegExp(`item ${seq} \\(person_message\\) not taken: kept in its place \\(not acked\\), tried again every 1 s`))
+    expect(await until(() => (ilog().match(new RegExp(`item ${seq} \\(person_message\\) not taken by the Telegram daemon`, 'g')) ?? []).length >= 4, 15000)).toBe(true)
+    expect(onsen.inbox.find(i => i.who === 'off' && i.seq === seq)!.acked).toBe(false)   // never acked undelivered (Onsen's ack is `upto`: the call waits for it)
+    expect(onsen.inbox.find(i => i.who === 'off' && i.seq === call)!.acked).toBe(false)
+    expect(ilog()).not.toMatch(/\(person_message\) from joey/)                     // never the peer path (deliverInbound)
+  } finally { await peer.stop(true) }
 }, 30000)

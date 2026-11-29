@@ -193,7 +193,7 @@ test('a promise marked done while the connector is paused closes its original It
 
 test('switching a mixed pull-era event publishes only the outstanding future commitment', async () => {
   const id = 'switch-mixed', now = Date.now(), due = now + 300_000
-  f.mode(409); await mode.probe()
+  L.useItemReceiver(undefined)
   const base = { kind: 'peer' as const, level: 'commitment', to: 'ken', due_at: due }
   L.__events().open(id, { class: 'peer', owner: 'main', obligations: [
     { ...base, what: 'future' }, { ...base, what: 'overdue', due_at: now - 1 },
@@ -201,7 +201,7 @@ test('switching a mixed pull-era event publishes only the outstanding future com
     { ...base, what: 'terminal', state: 'met' }, { ...base, what: 'handed', state: 'handed' },
     { ...base, what: 'old answer', level: 'answer', state: 'handed' }
   ] })
-  f.mode(200); await mode.probe()
+  L.useItemReceiver(receiver, client)
   L.resumeSelfItems(); L.__events().note(id, { did: 'updated digest' }); L.resumeSelfItems()
   await client.syncNow(true)
   const rows = selfRows().filter(r => r.payload.text.includes(id))
@@ -221,7 +221,7 @@ test('an overdue answer on an inbound Item leaves its due notice to Onsen (C3: n
 })
 
 test('a pull member keeps a new commitment entirely in M3', async () => {
-  f.mode(409); await mode.probe()
+  L.useItemReceiver(undefined)
   try {
     const count = selfRows().length
     const reply = await L.callMainTool('commitment', { who: 'eve', what: 'another report', due: new Date(f.now() + 60_000).toISOString() }, 'test-main')
@@ -231,7 +231,7 @@ test('a pull member keeps a new commitment entirely in M3', async () => {
     await client.syncNow(true)
     expect(selfRows()).toHaveLength(count)
     await L.callMainTool('commitment_done', { commitment_id: id }, 'test-main')
-  } finally { f.mode(200); await mode.probe() }
+  } finally { L.useItemReceiver(receiver, client) }
 })
 
 async function bindPeerCall(lane: string, turn: string, call: string) {
@@ -369,9 +369,9 @@ test.each([false, true])('no-change withdraws a migrated followup and drops a st
   s.lanes[lane]!.last_limit_refusal = Date.now() // C3: a take member's lane waits on its own refusal, not on S.wall
   const tok = { runId, lane, evId: event, trigger: 'peer', cls: 'peer', followup: true, closers: [] } as any
   L.__events().open(event, { class: 'peer', owner: lane, thread, obligations: [] })
-  f.mode(409); await mode.probe()
+  L.useItemReceiver(undefined)
   expect(await L.callLaneTool(tok, 'followup', { after_minutes: 5, note: 'check previous result' })).toContain('scheduled')
-  f.mode(200); await mode.probe(); L.resumeSelfItems(); await client.syncNow(true)
+  L.useItemReceiver(receiver, client); L.resumeSelfItems(); await client.syncNow(true)
   const [row] = selfRows().filter(r => r.session_id === lane)
   const ref = itemRef(row!), snapshot = structuredClone(row!), follow = Object.values(s.followups).find(f => f.onsen_item_id === row!.id)!
   if (queued) {
@@ -393,13 +393,13 @@ test.each([false, true])('no-change withdraws a migrated followup and drops a st
 })
 
 test.each([false, true])('a new lane commitment during the Jev await suppresses the duplicate only on take (take=%s)', async take => {
-  if (!take) { f.mode(409); await mode.probe() }
+  if (!take) { L.useItemReceiver(undefined) }
   try {
     const tok = { commitments: 0 } as any
     const check = L.promiseCheck({ who: 'adam.reflex.1', to: 'eve', text: '10 分鐘後回報', thread: null, ref: 'during-jev-' + take, tok })
     tok.commitments = 1
     expect(await check).toBe(take ? 'dup' : 'written')
-  } finally { if (!take) { f.mode(200); await mode.probe() } }
+  } finally { if (!take) { L.useItemReceiver(receiver, client) } }
 })
 
 test('C1 TakeMode.active gates the lane even before its spool writer is attached', async () => {
@@ -407,9 +407,9 @@ test('C1 TakeMode.active gates the lane even before its spool writer is attached
   try {
     expect(mode.active).toBe(true)
     expect(await L.callMainTool('commitment', { who: '未知？', what: '回報' }, 'test-main')).toContain('who must identify')
-    f.mode(409); await mode.probe()
+    L.useItemReceiver(undefined)
     expect(await L.callMainTool('commitment', { who: '未知？', what: '回報' }, 'test-main')).toContain('commitment recorded')
-  } finally { L.useItemReceiver(receiver, client); f.mode(200); await mode.probe() }
+  } finally { L.useItemReceiver(receiver, client) }
 })
 
 test.each([false, true])('a refused followup and promise each use their local timer once (replay=%s)', async replay => {

@@ -15,7 +15,7 @@ import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
-import { startTgDaemon, until, freePort, sleep, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { startTgDaemon, until, freePort, sleep, unavailablePullPeer, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 
 const JOEY = 1828173984, TESTER = 6736970916
 const CRED = 'mesh_ACTIONSsecretSECRETsecretSECRET012345', CRED2 = 'mesh_ACTIONStwoSECRETsecretSECRET01234567'
@@ -428,18 +428,20 @@ test('the inbox daemon: an action_control item goes to the Telegram daemon (pres
 }, 60000)
 
 test('the Telegram daemon does not take it: three tries, then acked, the Action cancelled ("daemon could not apply"), and the next message is delivered', async () => {
-  const dead = await freePort()
-  actions.set('950', { id: '950', version: 1, requested_by: 'bea', state: 'open', assignees: ['joey'], selected_option_id: null, applied_at: null, options: [{ id: 'allow', label: '允許' }] })
-  const ib = await bootInbox('bea', CRED2, { AGENT_INBOX_SELF: 'bea', ONSEN_PULL: 'bea', LANES_TG_PORT: String(dead), ONSEN_ACTION_FORWARD_GAPS_MS: '200,400' })
-  const is = await session(ib.port, readFileSync(join(root, 'tg', 'tok', String(ib.port)), 'utf8').trim())
-  pressInOnsen('950', 'allow', 'joey', 'bea')
-  put('bea', 'eve', 'peer_call', { text: 'WO176 behind a stuck control', no_reply: true }, 'msg-after-2')
-  expect(await until(() => of('950', 'cancel').length === 1, 15000)).toBe(true)
-  expect(of('950', 'cancel')[0]).toMatchObject({ caller: 'bea', body: { expected_version: 2, reason: 'daemon could not apply' } })
-  expect(await until(() => is.channel.some(p => String(p.content).includes('WO176 behind a stuck control')), 15000)).toBe(true)
-  expect(await until(() => inbox.items.filter(i => i.recipient === 'bea').every(i => i.acked), 10000)).toBe(true)
-  expect((ib.log().match(/the Telegram daemon did not take it \(try \d of 3/g) ?? []).length).toBe(3)
-  expect(ib.log()).toContain('not handed over')
+  const peer = unavailablePullPeer('bea')
+  try {
+    actions.set('950', { id: '950', version: 1, requested_by: 'bea', state: 'open', assignees: ['joey'], selected_option_id: null, applied_at: null, options: [{ id: 'allow', label: '允許' }] })
+    const ib = await bootInbox('bea', CRED2, { AGENT_INBOX_SELF: 'bea', ONSEN_PULL: 'bea', LANES_TG_PORT: String(peer.port), ONSEN_ACTION_FORWARD_GAPS_MS: '200,400' })
+    const is = await session(ib.port, readFileSync(join(root, 'tg', 'tok', String(ib.port)), 'utf8').trim())
+    pressInOnsen('950', 'allow', 'joey', 'bea')
+    put('bea', 'eve', 'peer_call', { text: 'WO176 behind a stuck control', no_reply: true }, 'msg-after-2')
+    expect(await until(() => of('950', 'cancel').length === 1, 15000)).toBe(true)
+    expect(of('950', 'cancel')[0]).toMatchObject({ caller: 'bea', body: { expected_version: 2, reason: 'daemon could not apply' } })
+    expect(await until(() => is.channel.some(p => String(p.content).includes('WO176 behind a stuck control')), 15000)).toBe(true)
+    expect(await until(() => inbox.items.filter(i => i.recipient === 'bea').every(i => i.acked), 10000)).toBe(true)
+    expect((ib.log().match(/the Telegram daemon did not take it \(try \d of 3/g) ?? []).length).toBe(3)
+    expect(ib.log()).toContain('not handed over')
+  } finally { await peer.stop(true) }
 }, 60000)
 
 test('the Telegram daemon restarts with a prompt open: its Action is cancelled after the restart grace (nobody took it over; nobody can answer it there any more)', async () => {
