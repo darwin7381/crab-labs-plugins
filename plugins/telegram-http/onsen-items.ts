@@ -26,7 +26,7 @@ export type ItemRef = {
   destination?: string | null
   target?: ReceivingTarget
   onsen_item_id: string; onsen_version: number; kind: string; from: string; deadline?: string; main?: boolean; refused_lane?: string
-  note?: string; reason?: string; half_done?: true; conversation?: string; waiter?: string; not_before?: string
+  note?: string; reason?: string; half_done?: true; conversation?: string; mail_id?: string; waiter?: string; not_before?: string
 }
 export function callSenders(refs: ItemRef[]): Set<string> {
   return new Set(refs.filter(r => r.kind === 'call').map(r => r.from))
@@ -40,6 +40,7 @@ export function itemRef(it: InboxItem): ItemRef {
   // A cut preserves the last main destination even after the take cleared the handoff note.
   const main = !!handoff || (it.session_id === 'main' && it.reason === 'cut')
   return { onsen_item_id: it.id, onsen_version: it.version, kind: it.kind, from: it.from,
+    ...(it.kind === 'mail' && it.mail_id != null ? { mail_id: String(it.mail_id) } : {}),
     ...(it.waiter ? { waiter: it.waiter } : {}),
     ...(it.kind === 'keepwarm' && it.not_before ? { not_before: it.not_before } : {}),
     ...(main ? { main: true, note: handoff?.note ?? undefined } : it.session_id && it.session_id !== 'main' ? { main: false } : {}), ...(it.deadline ? { deadline: it.deadline } : {}),

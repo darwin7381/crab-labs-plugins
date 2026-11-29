@@ -364,7 +364,7 @@ test('002j P24 / 002k C4, 002q B09: a peer\'s request handed to the main: the ro
   await L.mainSentTo('eve', 'adam#t-unrelated', null, '')                                    // another thread, no text: nothing closes
   expect(obs(p.id).find(o => o.id === owed.id).state).toBe('open')
   await L.mainSentTo('eve', E().get(p.id)!.thread, null, '可以，週五前給你', '70099')
-  expect(obs(p.id).find(o => o.id === owed.id)).toMatchObject({ state: 'met', by: 'main (thread)', ref: '70099' })
+  expect(obs(p.id).find(o => o.id === owed.id)).toMatchObject({ state: 'met', by: 'send_to_agent (thread)', ref: '70099' })
   expect((E().get(p.id)!.main_sends as any[]).at(-1)).toMatchObject({ to: 'eve', ref: '70099', delivered: true, matched: 'thread' })   // 002r (C07): which message kept the promise
 })
 
@@ -462,7 +462,7 @@ test('002s C07: a message keeps an answer the main owes, never a commitment: the
   E().open('ev-s3-ans', { class: 'peer', owner: 'main', thread: 'adam#t-s3', obligations: [{ kind: 'peer', level: 'answer', owner: 'main', to: 'frank', what: 'bulk 端點週五前能有嗎', due_at: Date.now() + 1_800_000 }] })
   E().open('cm-s3s3s3', { class: 'peer', owner: 'main', thread: 'adam#t-s3', obligations: [{ kind: 'peer', level: 'commitment', owner: 'main', to: 'frank', what: '/v2/orders/bulk 週五前上線' }] })
   await L.mainSentTo('frank', 'adam#t-s3', null, '可以，週五前上線。', '7302', true)
-  expect(ob('ev-s3-ans', 'peer')).toMatchObject({ level: 'answer', state: 'met', by: 'main (thread)', ref: '7302' })
+  expect(ob('ev-s3-ans', 'peer')).toMatchObject({ level: 'answer', state: 'met', by: 'send_to_agent (thread)', ref: '7302' })
   expect(ob('cm-s3s3s3', 'peer')).toMatchObject({ level: 'commitment', state: 'open' }); expect(E().get('cm-s3s3s3')!.state).toBe('open')
   expect(await L.callMainTool('commitment_done', { commitment_id: 'cm-s3s3s3' }, mainSid)).toContain('marked done')
   expect(await L.callMainTool('commitment_done', { commitment_id: id }, mainSid)).toContain('marked done')
@@ -557,7 +557,7 @@ test('002l D16, PL2 G06 / B02 / E01: the main\'s reply is a request against the 
   await L.mainSentTo('eve', null, null, '還在確認', '7001', false)
   expect(owed().state).toBe('open')                                                           // not delivered: still owed
   await L.mainSentTo('eve', null, null, '可以，週五前給你', '7002', true)
-  expect(owed()).toMatchObject({ state: 'met', by: 'main', ref: '7002' })
+  expect(owed()).toMatchObject({ state: 'met', by: 'send_to_agent', ref: '7002' })
   expect(E().get(p.id)!.main_sends.map((x: any) => x.ref)).toEqual(['1015', '7001', '7002'])
   M1joey: {
     const meta = { chat_id: '1', message_id: '1020', user: 'joey_lab' }

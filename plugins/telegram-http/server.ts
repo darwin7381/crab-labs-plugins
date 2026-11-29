@@ -15,7 +15,7 @@ import { ensureToken, makeGate, refusal } from './mcp-auth.ts'
 import { receiptKeys, receivedIn, recentReceiptLines, receiptLinesIn } from './receipt.ts'
 import { drainLeftoverDoorbells } from './hub-sync.ts'
 import { PeerResultHandoff } from './peer-results.ts'
-import { callInboxTool, feedPath, handleFleetRpc, DECIDE_TOOL, INBOX_TOOLS, isReplyRef, laneOpenQuery, takeAfterSend, type FleetDeps, type MainPeerResult } from './fleet-mail.ts'
+import { callInboxTool, feedPath, mainMailBtcc, handleFleetRpc, DECIDE_TOOL, INBOX_TOOLS, isReplyRef, laneOpenQuery, takeAfterSend, type FleetDeps, type MainPeerResult } from './fleet-mail.ts'
 import { ONSEN_TEXT_DEFAULT, withOnsenFormat } from './fleet-text.ts'
 import { MailEvents, decisionEvent, WITHIN_S as MAIL_DUE_WITHIN_S } from './mail-events.ts'
 import { INBOX_TEXT } from './inbox-text.ts'
@@ -2391,31 +2391,7 @@ function withLaneSendProps<T extends { inputSchema: { properties: Record<string,
 function isInboxToolName(name: string): boolean {
   return [...INBOX_TOOLS, DECIDE_TOOL].some(t => t.name === name) || ['call', 'send_mail', 'feed_post'].includes(name)
 }
-// lanes-golive (C2): the main's mail and feed leave through the same lanes checks as its calls: the disclosure check before anything is sent (to the
-// mail's addressee, the original sender of a mail it answers, or the wall), and the outbound note after (the promise check, the answer it meets).
-// Mail carries no thread / hop: the conversation id of a mail is for later (Chiron's need 5, 「現在不留」).
-// 1.34.2 (Chiron, mail #10789): each send tells the check whether it answers someone's request (a mailbox_reply does, a new mail or a feed post does not);
-// the check alone decides from that which questions to ask (lanes.ts peerDisclosureCheck).
-async function laneMailBtcc(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; json: any }> {
-  const send = method === 'POST' && path === '/api/mesh/mail/send'
-  const reply = method === 'POST' ? path.match(/^\/api\/mesh\/mail\/(\d+)\/reply$/) : null
-  if (!send && !reply) {
-    const r = await btccMail(method, path, body)
-    // WO-127 (item 6): the main checked a mail off itself: the router closes a card it did not answer (the hand-over, the reminder, open-handoffs.md)
-    const checked = method === 'POST' ? path.match(/^\/api\/mesh\/mail\/(\d+)\/check$/) : null
-    if (checked && r.status === 200) await Lanes.noteMainMailChecked(Number(checked[1]))
-    return r
-  }
-  const b = (body ?? {}) as Record<string, unknown>
-  let to = send ? String(b.to ?? '').trim().toLowerCase() : ''
-  if (reply) { const m = await btccMail('GET', `/api/mesh/mail/${reply[1]}`).catch(() => null); to = m?.status === 200 && m.json?.from ? String(m.json.from).toLowerCase() : '' }
-  const text = [b.title, b.ask, b.body].filter(x => typeof x === 'string' && x).join('\n')
-  if (to) { const refused = await Lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } } }
-  const r = await btccMail(method, path, body)
-  if (r.status === 200 && to && typeof r.json?.id === 'number')
-    await Lanes.noteMainOutbound(undefined, undefined, undefined, to, text, reply ? reply[1] : undefined, !!(r.json.stored || r.json.delivered), { line: 'mail', ref: `mail-${r.json.id}` })
-  return r
-}
+const laneMailBtcc = mainMailBtcc(btccMail, Lanes)
 async function laneMainCore(method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number): Promise<{ status: number; json: any }> {
   if (method === 'POST' && path === '/api/feed/posts') {
     const b = (body ?? {}) as Record<string, unknown>
@@ -2460,7 +2436,8 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
       const turnId = await Lanes.mainTurnId()                                // WO-172: the main's turn, as the tg daemon has it
       const result = await sendToAgent(to, text, replyTo, noReply, op, 'call',
         { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, call, quote, result: resultInfo, minted: (id, ok) => { minted = id; delivered = ok } })
-      await Lanes.noteMainOutbound(minted, thread, hop, to, text, quote ?? replyTo, delivered, { quoteOnly: !!quote && !call })
+      const quoted = quote ?? (isReplyRef(args.reply_to) ? String(args.reply_to) : replyTo)
+      await Lanes.noteMainOutbound(minted, thread, hop, to, text, quoted, delivered, { quoteOnly: !!quote && !call })
       return result + (thread ? ` [thread ${thread} hop ${hop}]` : '')
     },
   }

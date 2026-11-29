@@ -1,3 +1,10 @@
+## 1.59.24 — 2026-11-29 (a peer answer the main gave by mail or settled by a card no longer blocks Stop)
+
+- **`mailbox_reply` meets the answer owed on that mail** (Chiron #201406; `owed-reply` 089e678 + af81a94): the main's reply to a peer's mail settled nothing, so the Stop hook kept asking 「回 X」 and forced a second message. Now the answer is met by the mail's own number (`mail_id`, or the older `req`), `by: mailbox_reply`; a reply to one mail does not settle another mail from the same peer.
+- **A decision card that says no reply is needed settles the answer**: `mailbox_decide` on a card with `no_reply` (new optional card box for lanes), or whose recommendation / next step says 「不用回」, meets the peer answer, `by: decision card no_reply`; `changed` / `declined` decisions do not. A lane's `reply_agent` that answers the card's sender counts as the reply. (Chiron's #201403 was forced out this way.)
+- Unchanged: the main's own `mailbox_check` still closes the matter, peer answer included (WO-127 item 6); a delivered `send_to_agent` still meets every answer the turn owes that peer, plus any its `reply_to` or `thread` names (PL2 / 002w). Met answers now say `by: send_to_agent` instead of `main`.
+- Daemon wave (both rails: the main's mailbox tools run in the agent-inbox daemon); no TUI restart.
+
 ## 1.59.23 — 2026-11-29 (the main-line router reads a v2 `mesh-N` quote)
 
 - **An ordinary quote from a v2 (connector take) member reaches the lane that asked** (Chiron #201405; cherry-picked from `v2-rel-m1521` a122d1c): v2 senders quote an ordinary BTCC message as `mesh-N` so Core cannot file it as a Call result; the main-line router keyed its outbound/inbound maps and flood exemptions on the bare decimal, so the answer missed the asking lane. Now a mesh event's `reply_to_id` of the form `mesh-N` is read as `N` before routing. This has to be on every main-line member before chiron and lab-relay move to the next v2 copy (`wo213/take-cutover.md`, bfac416).
