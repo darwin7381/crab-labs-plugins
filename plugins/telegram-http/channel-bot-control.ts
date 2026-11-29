@@ -39,6 +39,7 @@ import { spawn } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
 import { MainModelControl, withModelRetry } from './model-control.ts'
+import { SEND_NOW, SEND_NOW_LABEL, type ControlWait } from './control-wait.ts'
 import { MainModelTranscript, matchesModel } from './model-transcript.ts'
 import type { MainPaneBinding, ModelMain } from './pane-look.ts'
 
@@ -330,7 +331,7 @@ export function configureMainModel(main: () => ModelMain | null, binding: MainPa
   report: (e: unknown) => void): MainModelControl {
   const transcript = new MainModelTranscript(manifest, TMUX_SESSION, main()?.transcript ?? null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
-    type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, key) => binding.sendKeys(pane, key),
+    type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, ...keys) => binding.sendKeys(pane, ...keys),
     scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
   return mainModel
 }
@@ -1272,6 +1273,43 @@ export type ClearHooks = {
   afterClear?: (okText: string) => Promise<boolean>
 }
 
+async function runMainControl(control: MainModelControl, command: string, tmux: string,
+  reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks?: ClearHooks): Promise<void> {
+  const switching = /^\/(model|effort) /.test(command)
+  const previous = switchInFlight.get(tmux)
+  if (switching && previous) {
+    const reason = '沒送：已有切換進行中（' + previous + '）'
+    await reply(command.startsWith('/model ') ? withModelRetry(reason, command.slice(7)) : reason)
+    return
+  }
+  if (switching) switchInFlight.set(tmux, command)
+
+  const delivered = Promise.withResolvers<void>()
+  let effort: EffortSnapshot | null = null
+  const finish = async () => {
+    let text = await control.command(command, async (notice, wait) => {
+      await reply(notice, wait ? { keyboard: [[{ text: SEND_NOW_LABEL, callback_data: SEND_NOW }]], wait } : undefined)
+      delivered.resolve()
+    }, () => {
+      if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
+      if (command.startsWith('/effort ') && isModelScopeSession()) effort = readGlobalEffortSnapshot()
+    })
+    if (effort) {
+      const restored = restoreGlobalEffort(effort)
+      text += text.startsWith('✅') ? effortScopeNote(restored, command.slice(8)) : effortFailureNote(restored)
+    }
+    if (command === '/clear' && text.startsWith('✅') && hooks?.afterClear) {
+      try { if (await hooks.afterClear(text)) return } catch { /* send the verified result as an ordinary reply */ }
+    }
+    await reply(text)
+  }
+  const result = finish().finally(() => { if (switching) switchInFlight.delete(tmux) })
+  // Pull accepts the delivered receipt. If there was no waiting notice (e.g.
+  // an idle /clear), the result itself is the acknowledgement.
+  await Promise.race([delivered.promise, result])
+  void result.catch(err => console.error('control result:', err))
+}
+
 /**
  * Try to handle text as one of the shared TUI commands. Sends keys to the
  * given tmux pane. Returns true if handled (so caller skips further dispatch).
@@ -1298,6 +1336,18 @@ export async function forwardSharedTuiSlash(
   const cmd = rawCmd.toLowerCase()
   const args = rest.join(' ').trim()
 
+  if (mainModel && tmuxName === TMUX_SESSION) {
+    let command: string | undefined
+    if (SHARED_TUI_SENDABLE_WITH_ARG.has(cmd) && args) {
+      if (cmd === '/effort' && !/^[a-z]+$/i.test(args)) { await replyToTg('沒送：effort 等級無效'); return true }
+      command = cmd + ' ' + args
+    } else if (cmd === '/codexgate') command = CODEX_GATE_TUI_CMD
+    else if (SHARED_TUI_SENDABLE.has(cmd) && !(cmd === '/resume' && args)) command = cmd
+    if (command) {
+      await runMainControl(mainModel, command, tmuxName, replyToTg, hooks)
+      return true
+    }
+  }
   // /codexgate — enable the Codex stop-time review gate on the attached
   // claude (types /codex:setup --enable-review-gate; TG commands can't
   // carry a colon). Busy-safe + verified in the background like /model.
@@ -1413,25 +1463,6 @@ export async function forwardSharedTuiSlash(
         return true
       }
       await replyToTg(`usage: \`${cmd} <value>\``)
-      return true
-    }
-    if (cmd === '/model' && mainModel && tmuxName === TMUX_SESSION) {
-      const inFlight = switchInFlight.get(tmuxName)
-      if (!inFlight) switchInFlight.set(tmuxName, cmd + ' ' + args)
-      try {
-        const notice = await mainModel.announcement(args)
-        await replyToTg(notice.text)
-        if (!notice.proceed) {
-          if (!inFlight) switchInFlight.delete(tmuxName)
-        } else {
-          const result = inFlight ? Promise.resolve(withModelRetry('沒送：已有切換進行中（' + inFlight + '）', args)) : mainModel.request(args)
-          void result.then(text => replyToTg(text)).catch(err => console.error('model result:', err))
-            .finally(() => { if (!inFlight) switchInFlight.delete(tmuxName) })
-        }
-      } catch (err) {
-        if (!inFlight) switchInFlight.delete(tmuxName)
-        throw err
-      }
       return true
     }
     try {
@@ -2080,6 +2111,7 @@ async function daemonStatus(httpPort: string): Promise<string> {
 export type InlineButton = { text: string; callback_data: string }
 
 export type ReplyOptions = {
+  wait?: ControlWait
   /**
    * Inline keyboard. Outer array = rows (TG max 100 rows; DC max 5 rows of 5).
    * Inner array = buttons in that row. server.ts callers translate to the

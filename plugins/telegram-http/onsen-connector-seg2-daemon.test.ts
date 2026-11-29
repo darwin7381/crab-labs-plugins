@@ -11,7 +11,7 @@
 //   owner      a system warning goes `to` the owner (ONSEN_OWNER); with none set and none mapped: one error, /healthz connector.owner null, no Action
 // In every test the Bot API stand-in sees nothing and bot_api_refused stays {}.
 import { test, expect, beforeAll, afterAll } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
@@ -22,8 +22,9 @@ import { startTgDaemon, freePort, until, sleep, type TgDaemon } from './test-fix
 const JOEY = 1828
 const CRED = { k: 'mesh_SEG2connectorSECRETsecretSECRETsec01', n: 'mesh_SEG2noownerSECRETsecretSECRETsecr01' }
 let root = '', sock = '', pane = '', apiK: BotApiMock, apiN: BotApiMock, onsen: OnsenStandin, k: TgDaemon, n: TgDaemon
+let clearDaemon: TgDaemon, clearPane = '', clearDir = ''
 const tmuxEnv = (): Record<string, string> => { const e = { ...process.env, TMUX_TMPDIR: sock } as Record<string, string>; delete e.TMUX; return e }
-const tm = (...a: string[]) => spawnSync('tmux', a, { env: tmuxEnv(), encoding: 'utf8' })
+const tm = (...a: string[]) => spawnSync('tmux', ['-S', join(sock, 's'), ...a], { env: tmuxEnv(), encoding: 'utf8' })
 const health = (d: TgDaemon) => fetch(`http://127.0.0.1:${d.port}/healthz`).then(r => r.json()) as Promise<any>
 const hand = async (d: TgDaemon, payload: Record<string, unknown>, seq: number) => {
   const r = await fetch(`http://127.0.0.1:${d.port}/onsen/person`, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -59,14 +60,31 @@ beforeAll(async () => {
   apiK = startBotApiMock({}, { pollHoldMs: 200 }); apiN = startBotApiMock({}, { pollHoldMs: 200 })
   const env = { ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: '/nonexistent/claude', TELEGRAM_BOT_TOKEN: '',
     ONSEN_BRIDGE: 'adam' }
+  const bin = join(root, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'tmux'), '#!/bin/sh\nexec "$FIXTURE_TMUX" -S "$FIXTURE_SOCKET" "$@"\n')
+  chmodSync(join(bin, 'tmux'), 0o755)
+  const privateTmux = { PATH: bin + ':' + process.env.PATH, FIXTURE_TMUX: Bun.which('tmux')!, FIXTURE_SOCKET: join(sock, 's') }
+  Object.assign(env, privateTmux)
   ;[k, n] = await Promise.all([
     startTgDaemon(apiK, join(root, 'k'), JOEY, { ...env, ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-k'), CHANNEL_BOT_TMUX_SESSION: pane, TMUX_TMPDIR: sock,
       SYSTEM_ALERT_FORWARD: '1' }, h => h?.ok === true),
     // no ONSEN_OWNER, and access.json's person (1828) maps to no Onsen member (TG_MEMBERS): no owner
     startTgDaemon(apiN, join(root, 'n'), JOEY, { ...env, GENESIS_LANES: '0', ONSEN_CREDENTIAL_FILE: join(root, 'cred-n') }, h => h?.ok === true),
   ])
+  clearDir = join(root, 'clear-main')
+  clearPane = pane + '-clear'
+  mkdirSync(clearDir)
+  clearDaemon = await startTgDaemon(apiK, join(root, 'clear'), JOEY, { ...env, GENESIS_LANES: '0', ONSEN_PEER_LOOKUP: '1',
+    ONSEN_REGISTRY_CLI: '0', ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-k'), ONSEN_SESSIONS_DIR: clearDir,
+    CHANNEL_BOT_PROJECTS_DIR: clearDir, CHANNEL_BOT_TMUX_SESSION: clearPane })
+  writeFileSync(join(clearDaemon.ws, '.cc-agent.json'), JSON.stringify({ model: 'sonnet' }))
+  const started = tm('new-session', '-d', '-s', clearPane, '-x', '100', '-y', '25', 'node',
+    join(import.meta.dir, 'test-fixtures/control-main.mjs'), String(clearDaemon.port), clearDir, clearDaemon.ws, clearPane)
+  if (started.status !== 0 || !await until(() => existsSync(join(clearDir, 'ready')), 8000)) throw Error('fixture main did not connect')
+
 }, 60000)
-afterAll(async () => { await Promise.all([k?.stop(), n?.stop()]); apiK?.stop(); apiN?.stop(); onsen?.stop(); tm('kill-server'); try { rmSync(sock, { recursive: true }) } catch {} })
+afterAll(async () => { await Promise.all([k?.stop(), n?.stop(), clearDaemon?.stop()]); apiK?.stop(); apiN?.stop(); onsen?.stop(); tm('kill-server'); try { rmSync(sock, { recursive: true }) } catch {} })
 
 test('1. the command list: PUT /v1/members/adam/commands at start, the list setMyCommands gives Telegram without /start and /help, in the fleet order', async () => {
   expect(await until(() => onsen.commands.some(c => c.who === 'k'), 10000)).toBe(true)
@@ -137,13 +155,13 @@ test('3b. bare /model with no Action (Onsen refused it): the answer is one Onsen
 
 test('4. /clear: typed on the pane; ONE message: 「不要讓它看到之前的」 an Action whose body is the reply, no reply message beside it; expiring in 5 s with its expiry_note, no cancel from the daemon (expiry is Onsen\'s); pressed inside: the line by conversation_id at the /clear\'s time', async () => {
   const t0 = new Date().toISOString()
-  const replies = () => said().filter(b => String(b.body).includes('已送 `/clear`'))
-  expect((await hand(k, cmd(2003, '/clear', { sent_at: t0 }), 3)).json.handled_here).toBe(true)
+  const replies = () => said().filter(b => String(b.body).includes('主對話已清除'))
+  expect((await hand(clearDaemon, cmd(2003, '/clear', { sent_at: t0 }), 3)).json.handled_here).toBe(true)
   expect(await until(() => made('k', x => x.options?.[0]?.id === 'line').length === 1, 8000)).toBe(true)
   const a = made('k', x => x.options?.[0]?.id === 'line')[0]!
   expect(a).toMatchObject({ source: 'menu', menu_kind: 'other', options: [{ id: 'line', label: '不要讓它看到之前的' }], assignees: ['joey'] })
   // Chiron's rule 18:48Z point 2 (lab round 5 on 1.58.29): the reply sentence is the Action's body; no Onsen message for it
-  expect(a.body).toEqual({ format: 'markdown', text: expect.stringContaining('已送 `/clear`') })
+  expect(a.body).toEqual({ format: 'markdown', text: expect.stringContaining('主對話已清除') })
   expect(a.body.text.endsWith('。它還查得到之前的對話。')).toBe(true)
   await sleep(1000)
   expect(replies()).toHaveLength(0)
@@ -159,16 +177,16 @@ test('4. /clear: typed on the pane; ONE message: 「不要讓它看到之前的�
   expect(onsen.actions.get(a.id)!.state).toBe('open')                     // the stand-in has no expiry sweep: nobody but Onsen ends it
   expect(onsen.lines.filter(l => l.who === 'k')).toHaveLength(0)
   // a press whose control comes after the window (+1 s): as today, no line; cancelled with what stands
-  expect(await control(k, onsen.press(a.id, 'line'))).toBe(202)
+  expect(await control(clearDaemon, onsen.press(a.id, 'line'))).toBe(202)
   expect(await until(() => acall(a.id, 'cancel').length === 1, 5000)).toBe(true)
   expect(acall(a.id, 'cancel')[0]!.body).toMatchObject({ note: '沒按：新的一段看得到之前的對話' })
   expect(onsen.lines.filter(l => l.who === 'k')).toHaveLength(0)
   // the second /clear, pressed inside its 5 s
   const t1 = new Date(Date.now() - 300).toISOString()
-  await hand(k, cmd(2004, '/clear', { sent_at: t1 }), 4)
+  await hand(clearDaemon, cmd(2004, '/clear', { sent_at: t1 }), 4)
   expect(await until(() => made('k', x => x.options?.[0]?.id === 'line' && x.id !== a.id).length === 1, 8000)).toBe(true)
   const b = made('k', x => x.options?.[0]?.id === 'line' && x.id !== a.id)[0]!
-  expect(await control(k, onsen.press(b.id, 'line'))).toBe(202)
+  expect(await control(clearDaemon, onsen.press(b.id, 'line'))).toBe(202)
   expect(await until(() => onsen.lines.some(l => l.who === 'k'), 5000)).toBe(true)
   const line = onsen.lines.find(l => l.who === 'k')!.body
   expect(line).toMatchObject({ conversation_id: onsen.conv(String(JOEY)), client_msg_id: '2004', at: t1, by: `tg:${JOEY}` })
@@ -176,25 +194,52 @@ test('4. /clear: typed on the pane; ONE message: 「不要讓它看到之前的�
   expect(await until(() => acall(b.id, 'applied').length === 1, 5000)).toBe(true)
   await sleep(5500)
   expect(acall(b.id, 'cancel')).toHaveLength(0)
-  expect(b.body.text).toContain('已送 `/clear`')
+  expect(b.body.text).toContain('主對話已清除')
   expect(replies()).toHaveLength(0)                                          // neither /clear wrote the reply as a message
-  expect(tm('capture-pane', '-t', pane, '-p').stdout).toContain('/clear')
-  expect(apiK.calls).toEqual([]); expect((await health(k)).connector.bot_api_refused).toEqual({})
+  expect(tm('capture-pane', '-t', clearPane, '-p').stdout).toContain('/clear')
+  expect(apiK.calls).toEqual([]); expect((await health(clearDaemon)).connector.bot_api_refused).toEqual({})
 }, 40000)
 
 test('4b. /clear with no Action (Onsen refused it): the reply is one Onsen message in the /clear\'s turn, as before; the person always gets the sentence', async () => {
   // a connector's Actions are on whatever ONSEN_ACTIONS says (connectorNow): the no-Action path a connector meets is Onsen refusing (or no owner)
   onsen.st.actionRefuse = { k: 400 }
   try {
-    expect((await hand(k, cmd(2041, '/clear'), 41)).json.handled_here).toBe(true)
-    expect(await until(() => said().some(b => String(b.body).includes('已送 `/clear`') && b.turn_id === `daemon:${JOEY}:2041`), 10000)).toBe(true)
+    expect((await hand(clearDaemon, cmd(2041, '/clear'), 41)).json.handled_here).toBe(true)
+    expect(await until(() => said().some(b => String(b.body).includes('主對話已清除') && b.turn_id === `daemon:${JOEY}:2041`), 10000)).toBe(true)
     expect(said().find(b => b.turn_id === `daemon:${JOEY}:2041`)!.body).toContain('它還查得到之前的對話。')
-    expect(onsen.acalls.some(c => c.who === 'k' && c.method === 'POST' && c.path === '/v1/actions' && String(c.body?.body?.text ?? '').includes('已送 `/clear`'))).toBe(true)
-    expect(k.log()).toContain('no Action for 「不要讓它看到之前的」 (Onsen did not make it (failed)); the reply sent as a message, the default stands')
-    expect(said().filter(b => String(b.body).includes('已送 `/clear`'))).toHaveLength(1)
+    expect(onsen.acalls.some(c => c.who === 'k' && c.method === 'POST' && c.path === '/v1/actions' && String(c.body?.body?.text ?? '').includes('主對話已清除'))).toBe(true)
+    expect(clearDaemon.log()).toContain('no Action for 「不要讓它看到之前的」 (Onsen did not make it (failed)); the reply sent as a message, the default stands')
+    expect(said().filter(b => String(b.body).includes('主對話已清除'))).toHaveLength(1)
   } finally { onsen.st.actionRefuse = {} }
-  expect(apiK.calls).toEqual([]); expect((await health(k)).connector.bot_api_refused).toEqual({})
+  expect(apiK.calls).toEqual([]); expect((await health(clearDaemon)).connector.bot_api_refused).toEqual({})
 }, 30000)
+
+test('a waiting model option belongs to its sender through the picker and accepts one native escalation', async () => {
+  const by = 'member-two'
+  writeFileSync(join(clearDir, 'busy'), '')
+  expect(await until(() => tm('capture-pane', '-p', '-t', clearPane).stdout.includes('esc to interrupt'), 3000)).toBe(true)
+  const old = new Set(onsen.actions.keys())
+  await hand(clearDaemon, cmd(2091, '/model', { from: by }), 91)
+  const picker = made('k', a => !old.has(a.id) && a.menu_kind === 'model_picker')[0]!
+  expect(picker.assignees).toEqual([by])
+  const fable = picker.options.find((o: any) => o.label.includes('Fable'))!
+  await control(clearDaemon, onsen.press(picker.id, fable.id, by))
+  const waiting = () => made('k', a => !old.has(a.id) && a.options[0].id === 'control-now')[0]
+  expect(await until(() => !!waiting())).toBe(true)
+  const w = waiting()
+  expect(w.assignees).toEqual([by])
+  expect(w.body.text).toBe('正在換成 claude-fable-5-2，正在等這個回合結束')
+  expect(w.options).toEqual([{ id: 'control-now', label: '⚡ 立即執行' }])
+  // A control delivered without a resolution by this person cannot spend the button.
+  await control(clearDaemon, onsen.press(w.id, 'control-now', 'joey'))
+  await sleep(350)
+  expect(readFileSync(join(clearDir, 'typed'), 'utf8')).not.toContain('/model')
+  const mine = onsen.press(w.id, 'control-now', by)
+  await Promise.all([control(clearDaemon, mine), control(clearDaemon, mine)])
+  expect(await until(() => said().some(x => x.body === '✅ 主對話已切換為 claude-fable-5-2'))).toBe(true)
+  expect(readFileSync(join(clearDir, 'typed'), 'utf8').match(/\/model claude-fable-5-2/g)).toHaveLength(1)
+  expect(acall(w.id, 'applied')).toHaveLength(1)
+}, 25000)
 
 test('5. a page message "/status" (via web, kind text) is a command too; "/nosuch x" goes on to the session as a message', async () => {
   const web = { ...cmd(2005, '/status'), via: 'web', kind: 'text', client: { name: 'telegram', chat: String(JOEY), msg_id: 'form-6105', user: 'joey', user_id: String(JOEY) } }

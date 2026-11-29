@@ -130,7 +130,7 @@ test('every Telegram send (roamer-telegram.ts) carries the one topic decision (s
     const at = m.index!, line = src.slice(src.lastIndexOf('\n', at) + 1, src.indexOf('\n', at) + 1)
     if (EXEMPT.some(e => line.includes(e.replace(/\n$/, '')) && (!e.endsWith('\n') || line.trimEnd().endsWith(e.trim())))) continue
     const win = src.slice(at, at + 420)
-    if (/\.\.\.topicF\b|\.\.\.tf\b|topicF[,: ]|, tf\)|topicFields\(|, opts\)|, here\)|, where\)|\{ chat: chatId, topic: topicOfMessage\(cbm\)/.test(win)) continue
+    if (/\.\.\.topicF\b|\.\.\.tf\b|topicF[,: ]|, tf\)|topicFields\(|, opts\)|, here[),]|, where[),]|\{ chat: chatId, topic: topicOfMessage\(cbm\)/.test(win)) continue
     unrouted.push(line.trim())
   }
   expect(unrouted).toEqual([])
