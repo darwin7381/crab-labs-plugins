@@ -158,3 +158,80 @@ v2 主線另引用 81005，daemon 實送 `mesh-81005`，沒有傳 thread。main 
 ```
 
 六案 `Call.result` 合計寫入 0 筆。從啟動至結束，atlas、pheme 的 telegram-http 各有 0 行 `[error]`，兩支 agent-inbox 也各為 0。兩端 inbox 最後均 ACK 到 seq 6，pull 次數分別為 10、11，pull 錯誤均為 0。
+
+### B　v2 ↔ v2（46ea6c9，take / take）
+
+15:57:41–15:57:52 UTC。兩支 daemon 啟動列都報 `@46ea6c9`。在空庫對 atlas、pheme 各做一次 `pull → take`，Core 對兩位成員都讀回 `take`。兩支 telegram-http 均為 `take_ready=true`，兩支 inbox 的 legacy pull 次數均為 0。
+
+| 案例 | 原寄件處 → 回覆端 | 信件號 → 回覆號 | Core Item 原 → 回 | 實際回覆落點與路由規則 | Call.result 寫入 |
+| --- | --- | --- | --- | --- | ---: |
+| B1 | `atlas.reflex.1.r1` → pheme | 44003 → 84003 | 4 → 5 | `atlas` 的 `ledger`，`mesh-no-reply` | 0 |
+| B2 | atlas 主線 → pheme | 44004 → 84004 | 6 → 7 | `atlas` 的 `ledger`，`mesh-no-reply` | 0 |
+| B3 | `pheme.reflex.1.r1` → atlas | 44005 → 84005 | 9 → 10 | `pheme` 的 `ledger`，`mesh-no-reply` | 0 |
+| B4 | pheme 主線 → atlas | 44006 → 84006 | 11 → 12 | `pheme` 的 `ledger`，`mesh-no-reply` | 0 |
+| B5 | mix-box → atlas | 44001 → 84001 | 1 → 無 | 原信 `mesh-mail` 到 `atlas.mail.1`。回覆經 inject 到 mix-box，父列 NULL | 0 |
+| B6 | mix-box → pheme | 44002 → 84002 | 2 → 無 | 原信 `mesh-mail` 到 `pheme.mail.1`。回覆經 inject 到 mix-box，父列 NULL | 0 |
+
+**B1–B4 回到原對話均不成立。** 四封原信的 `/mail/send` 均回 200、`delivered=true`。對端車道以實收信號引用，送至 Core 的 `payload.reply_to_id` 依序為 `"mesh-44003"` 至 `"mesh-44006"`，均帶 `no_reply=true`，`refs` 仍只有本次的 `btcc_msg_id` 和回覆車道的 `thread`。四次 `/send` 均回 200、`duplicate=false`，`seq` 依序為 3、4、5、6。Core 為回覆新建 Call 2、3、5、6，四筆皆為 `queued`、`result_text=NULL`、`response_inbox_ids=[]`。四個回覆 Item 都停在 `waiting`、無 session，journal 中主線投遞和車道 run 各為 0。同一 Item 可重複評估，B1–B4 在路由 log 各出現 4、3、2、1 次，每次都選 `ledger`。
+
+**B5、B6 信箱收件成立，掛回原信不成立。** 兩封原信均寄達。兩條回覆車道輸入 `mesh-44001`、`mesh-44002`，inject 實收的 `reply_to_id` 分別是數字 44001、44002。兩次都回 `200 {"injected":true,"active_sessions":0,"mode":"mailbox"}`。MCP 讀到 `B5-answer`、`B6-answer`，父信號下的原文皆空，`agent_messages` 的父列皆為 NULL。用同一身分向 Core 可讀到 `B5-original`、`B6-original`，各信的 Core mail 子列與回覆 Item 均為 0。
+
+B 的六封原信均無關聯 Call。收信車道結束後，原 Item 1、2、4、6、9、11 的歷史都是 `created → claimed → in_session → reassigned`，最後為 `waiting / main`。下列依 B1–B6 摘錄各事件第一次路由的 log 原行。末兩行是信箱原信抵達回覆者的紀錄。
+
+```text
+2026-11-29T15:57:46.999Z [info] pid=72 lanes: route item-5-v1 (mesh from pheme) rule=mesh-no-reply → ledger — no session opened
+2026-11-29T15:57:47.884Z [info] pid=72 lanes: route item-7-v1 (mesh from pheme) rule=mesh-no-reply → ledger — no session opened
+2026-11-29T15:57:48.922Z [info] pid=74 lanes: route item-10-v1 (mesh from atlas) rule=mesh-no-reply → ledger — no session opened
+2026-11-29T15:57:49.831Z [info] pid=74 lanes: route item-12-v1 (mesh from atlas) rule=mesh-no-reply → ledger — no session opened
+2026-11-29T15:57:44.882Z [info] pid=72 lanes: route item-1-v1 (mesh from mix-box) rule=mesh-mail → lane atlas.mail.1 — new session e5d46afa-79b5-433e-b9ff-a0dae2471573
+2026-11-29T15:57:45.811Z [info] pid=74 lanes: route item-2-v1 (mesh from mix-box) rule=mesh-mail → lane pheme.mail.1 — new session afaa56c9-9ec9-4633-876f-ee5a7793c105
+```
+
+六案 `Call.result` 合計寫入 0 筆。從啟動至結束，atlas、pheme 的 telegram-http 各有 0 行 `[error]`，兩支 agent-inbox 也各為 0。A、B 結束後均已停止本輪程序，於 55433 查得兩組共六個測試資料庫剩餘 0 個。
+
+### 混版與 A 的差異發生在哪一步
+
+兩個 SHA 的 `lanes.ts` 都在 `reply_agent` 的 `line=call` 分支依有無 `reply_to` 設定 `no_reply`。引用一般信的四列因此都帶 `no_reply=true`。
+
+- **atlas 車道寄、atlas 主線寄（第 1、2 列）。** 混版由 v2 的 pheme 回覆。與 A 相比，差異先出現在送出端。`no_reply=true` 相同，但 A 送數字 43003、43004，混版主輪送字串 `"mesh-42003"`、`"mesh-42004"`。這些回覆未帶 `refs.call`。固定版 Core 的 `app/onsen_calls.py` 在 `ingest_inbox` 以 `_int(reply_to_id)` 辨認數字引用，只接受整數或純數字字串。主輪回 `call_id="4"`、`"5"`，混版複驗回 `"5"`、`"2"`，A 兩列均為 null。B 的兩端都是 v2，也產生空的 Call。三種組合對這些回覆的結果寫入均為 0。
+- **pheme 車道寄、pheme 主線寄（第 3、4 列）。** 混版的 atlas 仍用 main 回覆。`reply_to_id` 與 A 同為數字，`no_reply=true`、`call_id=null` 也相同。改變的是回覆抵達原寄件者的路徑。A 的 pheme 拉到 `mesh-83005`、`mesh-83006` 並 ACK。混版主輪的 pheme 走領，看到 `item-19-v1`、`item-20-v1`，原報告收尾時兩個回覆 Item 都在 `waiting`。接收端預設路由在兩種情況都選 `mesh-no-reply → ledger`。
+- **混版複驗的四列一般信。** 兩端開了 `LANES_WAKE_DECIDE=<本端成員>`，接收端寫出 `wake:peer-no-reply`，A、B 和混版主輪寫出 `mesh-no-reply`。兩條規則都把這四列送到 `ledger`。逐一在原寄件者的 `.lanes/state.json` 查找，A、B 各四個一般信號都沒有對應的 `outbound` 項目。與前述混版主輪一樣，回覆的 `refs` 沒有帶回原信的 `conversation`。
+
+下列是既有混版主輪實收的四行 Core 請求與回應，順序對應第 1–4 列。每行保留原紀錄的正文標記、請求 JSON 和回應 JSON。
+
+```text
+base-L1-answer {"to": "atlas", "kind": "peer_call", "payload": {"text": "base-L1-answer", "logged": true, "msg_id": 82005, "reply_to_id": "mesh-42003", "no_reply": true, "thread": "pheme#t-2c0313", "hop": 2, "lane": "pheme.mail.1", "owner": "讀信線#1", "turn_id": "pheme.mail.1.r2"}, "dedupe": "msg:82005", "refs": {"btcc_msg_id": 82005, "thread": "pheme#t-2c0313"}, "no_reply": true} {"results": [{"to": "atlas", "seq": 4, "duplicate": false, "call_id": "4", "pulling": true, "recipient": {"state": "busy", "reported_s_ago": 0, "reporting": "live"}}]}
+base-A1-answer {"to": "atlas", "kind": "peer_call", "payload": {"text": "base-A1-answer", "logged": true, "msg_id": 82006, "reply_to_id": "mesh-42004", "no_reply": true, "thread": "pheme#t-2c0313", "hop": 3, "lane": "pheme.mail.1", "owner": "讀信線#1", "turn_id": "pheme.mail.1.r3"}, "dedupe": "msg:82006", "refs": {"btcc_msg_id": 82006, "thread": "pheme#t-2c0313"}, "no_reply": true} {"results": [{"to": "atlas", "seq": 5, "duplicate": false, "call_id": "5", "pulling": true, "recipient": {"state": "busy", "reported_s_ago": 0, "reporting": "live"}}]}
+base-R1-answer {"to": "pheme", "kind": "peer_call", "payload": {"text": "base-R1-answer", "logged": true, "msg_id": 82011, "reply_to_id": 42005, "no_reply": true, "thread": "atlas#t-d168ed", "hop": 2, "lane": "atlas.mail.1", "owner": "讀信線#1", "turn_id": "atlas.mail.1.r2"}, "dedupe": "msg:82011", "refs": {"btcc_msg_id": 82011, "thread": "atlas#t-d168ed"}, "no_reply": true} {"results": [{"to": "pheme", "seq": 8, "duplicate": false, "call_id": null, "pulling": true, "recipient": {"now": true, "why": null}}]}
+base-B1-answer {"to": "pheme", "kind": "peer_call", "payload": {"text": "base-B1-answer", "logged": true, "msg_id": 82012, "reply_to_id": 42006, "no_reply": true, "thread": "atlas#t-d168ed", "hop": 3, "lane": "atlas.mail.1", "owner": "讀信線#1", "turn_id": "atlas.mail.1.r3"}, "dedupe": "msg:82012", "refs": {"btcc_msg_id": 82012, "thread": "atlas#t-d168ed"}, "no_reply": true} {"results": [{"to": "pheme", "seq": 9, "duplicate": false, "call_id": null, "pulling": true, "recipient": {"now": true, "why": null}}]}
+```
+
+下列是混版主輪四行、複驗四行的接收端路由紀錄，各按相同列序排列。舊採集器保留了每行自事件 ID 起的原文，複驗的 `mesh-81001` 另有含時間與 PID 的完整原行。
+
+```text
+mesh-82005 (mesh from pheme) rule=mesh-no-reply → ledger — no session opened
+mesh-82006 (mesh from pheme) rule=mesh-no-reply → ledger — no session opened
+item-19-v1 (mesh from atlas) rule=mesh-no-reply → ledger — no session opened
+item-20-v1 (mesh from atlas) rule=mesh-no-reply → ledger — no session opened
+mesh-81004 (mesh from pheme) rule=wake:peer-no-reply → ledger — no session opened
+2026-11-29T15:28:48.566Z [info] pid=78 lanes: route mesh-81001 (mesh from pheme) rule=wake:peer-no-reply → ledger — no session opened
+item-21-v1 (mesh from atlas) rule=wake:peer-no-reply → ledger — no session opened
+item-10-v1 (mesh from atlas) rule=wake:peer-no-reply → ledger — no session opened
+```
+
+### 三種組合並排
+
+**兩個不成立都能在 main ↔ main 和 v2 ↔ v2 各自重現。** 相同預設路由下，各組一般信回到原對話都是 0/4，Core mail 的回覆掛回原信都是 0/2。信箱這一步，三組都把原件寫在 Core `mail`、回覆寫在 BTCC `agent_messages`。信箱依回覆的數字引用在 BTCC 同表找父信，能讀到回覆正文，找不到 Core 的原件。
+
+本次指定的 12 案均已執行。離線環境沿用 FastAPI 0.163.0，Core requirements 指定的 0.162.4 未能實跑。負責人需決定這兩項既有行為是否阻擋 chiron 切換，以及 Core mail 信箱驗收是否要求能從回覆讀回父信原文。
+
+各格依序列出回覆落點、路由 rule、`Call.result` 寫入筆數。前四列的 `ledger` 均在原寄件者那一端。信箱兩列的 rule 屬於原信，回覆由 BTCC inject 收件。混版複驗輪的信箱案例從 mailbox MCP 寄件，沒有該輪 Core mail 原件可比較。
+
+| 原件及回覆方向 | main ↔ main（A） | v2 ↔ v2（B） | 混版主輪（atlas main，pheme v2） | 混版複驗（atlas main，pheme v2，啟用 wake 決策） |
+| --- | --- | --- | --- | --- |
+| atlas 車道寄 → pheme 回 | ledger · `mesh-no-reply` · 0 | ledger · `mesh-no-reply` · 0 | ledger · `mesh-no-reply` · 0 | ledger · `wake:peer-no-reply` · 0 |
+| atlas 主線寄 → pheme 回 | ledger · `mesh-no-reply` · 0 | ledger · `mesh-no-reply` · 0 | ledger · `mesh-no-reply` · 0 | ledger · `wake:peer-no-reply` · 0 |
+| pheme 車道寄 → atlas 回 | ledger · `mesh-no-reply` · 0 | ledger · `mesh-no-reply` · 0 | ledger · `mesh-no-reply` · 0 | ledger · `wake:peer-no-reply` · 0 |
+| pheme 主線寄 → atlas 回 | ledger · `mesh-no-reply` · 0 | ledger · `mesh-no-reply` · 0 | ledger · `mesh-no-reply` · 0 | ledger · `wake:peer-no-reply` · 0 |
+| Core mail → atlas 回 → mix-box | 已收，父列 NULL · `mesh-mail` · 0 | 已收，父列 NULL · `mesh-mail` · 0 | 已收，父列 NULL · `mesh-mail` · 0 | 該輪未測 Core mail |
+| Core mail → pheme 回 → mix-box | 已收，父列 NULL · `mesh-mail` · 0 | 已收，父列 NULL · `mesh-mail` · 0 | 已收，父列 NULL · `mesh-mail` · 0 | 該輪未測 Core mail |
