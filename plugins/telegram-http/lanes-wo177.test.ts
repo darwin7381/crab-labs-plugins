@@ -34,6 +34,7 @@ let program: StatusView = { state: 'idle', detail: { queued_joey: 0 }, last_acti
 const record = (): StatusView | null => noRecord ? null : verdict ? publishView(verdict, regions(shown), program) : programView(program)
 const V = (state: ScreenVerdict['state'], menu: ScreenVerdict['menu'] = 'none'): ScreenVerdict => ({ state, menu, p: 0.9, by: 'jev' })
 const sent: string[] = []
+let streamOpen = true
 const SCRIPT = join(dir, 'lane-tool.sh')
 // a lane run (stands in for `claude -p … --output-format stream-json`): one Bash call open for 0.8 s, its result, then the run's result
 writeFileSync(SCRIPT, `#!/bin/sh
@@ -49,7 +50,7 @@ chmodSync(SCRIPT, 0o755)
 const restoreBin = L.__setClaudeBin(SCRIPT)
 L.lanesInit({ role: 'tg', agent: AGENT, workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, deliverToMain: () => {}, authOk: () => false,
   registryNames: () => ['chiron', 'eve'], sendBot: async (_c: string, text: string) => { sent.push(text); return 900 + sent.length }, joeyChatId: () => '1',
-  mainStatus: record, notifySession: async () => true, streamOpen: () => true } as any)
+  mainStatus: record, notifySession: async () => streamOpen, streamOpen: () => streamOpen } as any)
 L.__setMainConnected('mcp-main')
 afterAll(() => { delete process.env.LANES_WAKE_DECIDE; delete process.env.LANES_FLOOD_CONTROL; L.__setClaudeBin(restoreBin); M.__setOfferLeaseMs(20_000); M.__setMainStuckMs(600_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -199,10 +200,21 @@ test('② (Chiron 03:41Z) the record says working while M2 is idle (a turn the S
   await stop()
 })
 
-test('② the channel sentence stays for a record that says the main can take items and nothing went in (here: no stream to offer on)', () => {
-  const src = readFileSync(join(import.meta.dir, 'lanes-main.ts'), 'utf8')
-  expect(src).toContain("m === 'busy' || m === 'stuck' ? `主線的畫面顯示在處理中，但 ${Math.max(1, Math.round(MAIN_STUCK_MS / 60_000))} 分鐘沒有任何回合事件；有 ${owedNow.length} 件排著還沒交進去。`")
-  expect(src).toContain('`主線收不到訊息：${owedNow.length} 則訊息送不進主線（它的訊息通道沒有開')
+test('② an idle record with a closed stream reports the channel and the wait', async () => {
+  idleNow()
+  const msg = joey('等通道打開'), before = sent.length
+  streamOpen = false
+  try {
+    await L.routeEvent(msg)
+    await Bun.sleep(0)
+    const now = Date.now() + M.MAIN_STUCK_MS + 1
+    await L.__main().tick(now)
+    expect(sent.slice(before).map(s => s.split('\n').at(-1))).toEqual([
+      '主線收不到訊息：1 則訊息送不進主線（它的訊息通道沒有開，最久的等了 10 分鐘；行程還活著）。警報和同事的事由車道照常處理；一送進去我會告訴你。',
+    ])
+  } finally { streamOpen = true }
+  await L.__main().pump()
+  await take(msg.id)
 })
 
 test('一 no status record here (Onsen step 3 off): M2 decides as before — an idle main is offered at once', async () => {

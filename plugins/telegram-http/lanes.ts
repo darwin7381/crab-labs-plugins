@@ -22,6 +22,7 @@
  * (main writes), run/ (per-run MCP configs, stderr).
  */
 import { Journal, type Row } from './lanes-state.ts'
+import { laneRetryText } from './lanes-undelivered.ts'
 import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
 import { createMain, mainContext, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
@@ -358,6 +359,7 @@ function mainEnv() {
       return !!sid && !!D.notifySession && await D.notifySession(sid, notif)
     },
     streamOpen: (pid: number): boolean => { const sid = sessionOfPid(pid); return !!sid && !!D.streamOpen?.(sid) },
+    nextLaneProbe,
     info: digestInfo,
     // WO-181: the unread mentions ride the main's deliveries with the digest (onsen-mentions.ts, server.ts); the main only: a lane's run gets none
     ...(D.mentions ? { mentions: () => D.mentions!(), mentionsDelivered: (posts: string[]) => D.mentionsRead?.(posts) } : {}),
@@ -3867,7 +3869,7 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
     if (e.reason === 'died' || e.reason === 'timeout') { it.not_before = Date.now() + RETRY_BACKOFF_MS * it.attempts; setTimeout(pump, RETRY_BACKOFF_MS * it.attempts + 20) }   // 002f backoff
     queueRun(it)
   }
-  if (wall) wallUp({ kind: wall, text: e.wallText ?? '' }, e.runId ?? it.run ?? '?')
+  if (wall) wallUp({ kind: wall, text: e.wallText ?? '' }, e.runId ?? it.run ?? '?', again ? runEvents(it).length : 0)
   else if (S.wall && e.reachedModel) void wallDown(e.runId ?? it.run ?? '?')       // the first run that gets through takes the wall down, however it ended
   if (again) return
   const itemExit = e.processExit ?? e.reason
@@ -3953,7 +3955,10 @@ export function wallKind(text: string): string | null {
 }
 const WALL_WORD: Record<string, string> = { usage: '模型額度用完了', overload: '模型服務過載', error: '模型連線出錯', auth: '模型登入失效',
   rate_limit: '模型額度用完了', authentication_failed: '模型登入失效', billing_error: '模型帳務出錯', server_error: '模型服務出錯', account_on_hold: '模型帳號被暫停' }
-function wallUp(w: { kind: string; text: string }, by: string): void {
+function nextLaneProbe(): number | undefined {
+  return S?.wall?.kind === 'rate_limit' && !daemonWall()?.walled ? S.wall.probe_at : undefined
+}
+function wallUp(w: { kind: string; text: string }, by: string, requeued = 0): void {
   if (S.wall) {                                           // a probe hit the wall again
     S.wall.probes += 1
     const next = wallBackoffMs(S.wall.kind, S.wall.probes)            // 002l (S0 item 4): back off while it stays up
@@ -3969,7 +3974,9 @@ function wallUp(w: { kind: string; text: string }, by: string): void {
   const waiting = [...queue.values()].filter(i => i.state === 'queued' || i.state === 'leased').length
   const every = Math.max(1, Math.round(WALL_PROBE_MS / 60_000))
   const backoff = wallBackoffMs(w.kind, 1) > WALL_PROBE_MS ? `，還沒恢復就把間隔加倍（最多 ${Math.round(wallBackoffMs(w.kind, 99) / 60_000)} 分鐘）` : ''
-  const text = `車道${WALL_WORD[w.kind] ?? '模型無法使用'}（原文：${w.text}）。車道先暫停派工（排隊 ${waiting} 件），一件都沒有丟。我 ${every} 分鐘後自動試一次${backoff}，恢復後會接著處理並告訴你。嚴重警報這段期間照樣直接通知你。`
+  const retry = w.kind === 'rate_limit' && requeued ? laneRetryText(requeued, nextLaneProbe(), Date.now())
+    : `我 ${every} 分鐘後自動試一次${backoff}，恢復後會接著處理並告訴你。`
+  const text = `車道${WALL_WORD[w.kind] ?? '模型無法使用'}（原文：${w.text}）。車道先暫停派工（排隊 ${waiting} 件），一件都沒有丟。${retry}嚴重警報這段期間照樣直接通知你。`
   logos('lane.wall_up', { wall: w.kind, text: w.text, by, waiting })
   wallNotice(text, 'wall-up', mainWalled())
   armProbe(WALL_PROBE_MS + 30)

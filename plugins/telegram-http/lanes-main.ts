@@ -21,6 +21,7 @@
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
 import type { Journal, Row } from './lanes-state.ts'
+import { undeliveredItems, undeliveredText } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
 import { OPEN_WORK_REMINDER, type OpenWorkStop } from './lanes-open-work.ts'
@@ -61,6 +62,8 @@ export type MainEnv = {
   undone: (item: Row) => void
   /** a line to Joey from the router (push), with the rule that sent it; `events`: the M3 events the line is about (it meets their Joey line) */
   tellJoey: (text: string, rule: string, events?: string[]) => void
+  /** Scheduled probe of the lanes' rate limit, when the router itself is doing the probing. */
+  nextLaneProbe?: () => number | undefined
   /** delay before retrying a turn that failed with a non-account error */
   wallBackoff?: (kind: string, failures: number) => number
   /** WO-120: the agent's usage-wall state (usage_wall.py, read by usage-wall.ts) for the wall episode that began at `wallSinceMs`: 'walled' = the
@@ -1243,12 +1246,8 @@ export function createMain(E: MainEnv) {
       if (owedNow.some(r => now - Date.parse(String(r.ts)) > MAIN_STUCK_MS)) {
         recordUndelivered(now)
         stuck = { gen: g?.id ?? null, prompt: null, at: now, undelivered: true }
-        const mins = Math.max(1, Math.round((now - Math.min(...owedNow.map(r => Date.parse(String(r.ts))))) / 60_000))
-        // WO-177 ② (Chiron 03:41Z, verbatim): the record says the main is working (busy, stuck) while M2 has had no turn: the items wait on the record, not on
-        // a channel. The push stays; its sentence says that (the channel sentence is for a record that says it can take them and still nothing went in)
-        E.tellJoey(!g ? `主線不在：現在沒有登記中的主線，${owedNow.length} 則訊息等它（最久的等了 ${mins} 分鐘）。警報和同事的事由車道照常處理；主線一登記我就交給它並告訴你。`
-          : m === 'busy' || m === 'stuck' ? `主線的畫面顯示在處理中，但 ${Math.max(1, Math.round(MAIN_STUCK_MS / 60_000))} 分鐘沒有任何回合事件；有 ${owedNow.length} 件排著還沒交進去。`
-          : `主線收不到訊息：${owedNow.length} 則訊息送不進主線（它的訊息通道沒有開，最久的等了 ${mins} 分鐘；行程還活著）。警報和同事的事由車道照常處理；一送進去我會告訴你。`, 'main-undelivered')
+        const waiting = undeliveredItems(J(), owedNow, g, m, E.streamOpen, E.nextLaneProbe)
+        E.tellJoey(undeliveredText(waiting, now, MAIN_STUCK_MS), 'main-undelivered')
       }
     }
     if (g && !stuck) {
