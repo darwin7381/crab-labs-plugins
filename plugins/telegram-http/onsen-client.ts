@@ -517,10 +517,10 @@ export class OnsenClient {
    *  Content-Type (an image's is left to Onsen, which reads it from the bytes), the name in X-File-Name (percent-encoded), Idempotency-Key `key` (the
    *  same key and file answer the same File: a retry never stores it twice). Over ONSEN_FILE_MAX (25 MB) or empty: not sent. This agent's credential,
    *  Onsen's own base only. Never throws: the File's id, or why not */
-  async uploadFile(bytes: Uint8Array, o: { key: string; name?: string | null; mime?: string | null }, timeoutMs = 90_000): Promise<{ id: string; url: string | null } | { error: string }> {
+  async uploadFile(bytes: Uint8Array, o: { key: string; callerLogsFailure?: boolean; name?: string | null; mime?: string | null }, timeoutMs = 90_000): Promise<{ id: string; url: string | null } | { error: string }> {
     const no = (error: string, reason = error) => {
       this.stats.files_upload_failed++
-      warnWrite(this.cfg.log, 'POST', '/v1/files', undefined, reason)
+      if (!o.callerLogsFailure) warnWrite(this.cfg.log, 'POST', '/v1/files', undefined, reason)
       return { error }
     }
     if (!bytes.byteLength) return no('the file is empty')
@@ -851,14 +851,15 @@ export class OnsenClient {
   private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>): Promise<{ status: number; json: any }> {
     return serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, body)
   }
-  private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>): Promise<{ status: number; json: any }> {
+  private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, retryWithoutFiles = false): Promise<{ status: number; json: any }> {
     const r = await serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers),
       body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, body)
     // Batch writes can refuse individual records inside HTTP 200, including on the fast status path.
     if (r.status >= 200 && r.status < 300 && (path === '/messages/batch' || Object.values(BATCH_PATH).includes(path))) {
-      const items = (body as { items: unknown[] }).items, results = r.json?.results
+      const items = (body as { items: OnsenItem[] }).items, results = r.json?.results
       if (!Array.isArray(items) || !Array.isArray(results) || results.length !== items.length) warnWrite(this.cfg.log, 'POST', path, body, 'missing batch results')
       else results.forEach((result, i) => {
+        if (retryWithoutFiles && items[i]?.attachment_file_ids) return // withoutFiles logs this refusal and its recovery
         if (result?.error != null || result?.id == null) warnWrite(this.cfg.log, 'POST', path, items[i], `item ${i + 1} refused: ${result?.error ?? 'missing id'}`)
       })
     }
@@ -1029,7 +1030,7 @@ export class OnsenClient {
       const run: Array<{ line: SpoolLine; end: number }> = []
       while (i < todo.length && run.length < 500 && todo[i]!.line?.k === 'm') { run.push({ line: todo[i]!.line!, end: todo[i]!.end }); i++ }
       const items = await this.withFiles(run.map(x => x.line))         // WO-190: a message's files (attachment_file_ids), once stored
-      const r = await this.post('/messages/batch', { items }, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
+      const r = await this.post('/messages/batch', { items }, cred, undefined, undefined, true).catch(e => ({ status: 0, json: { error: errText(e) } }))
       if (r.status >= 200 && r.status < 300 && Array.isArray(r.json?.results) && r.json.results.length === run.length) {
         for (let k = 0; k < run.length; k++) {
           const res = r.json.results[k]
