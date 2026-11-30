@@ -1,5 +1,5 @@
 import type { TakeMode } from './onsen-take.ts'
-import { contextMessageLine, memberOfTg, type MemberKind } from './onsen-client.ts'
+import { contextMessageLine, isNonPersonKind, memberOfTg, type MemberKind } from './onsen-client.ts'
 
 export type InboxItem = {
   id: string; number: number; member: string; session_id: string | null; kind: string; from: string; from_kind?: MemberKind | null
@@ -25,9 +25,9 @@ export function itemRef(it: InboxItem, kind = it.from_kind): ItemRef {
     ...(it.payload.conversation_id != null ? { conversation: String(it.payload.conversation_id) } : {}) }
 }
 
-/** Old journal references lack from_kind. A new message with no recognizable kind waits for idle. */
+/** Older servers and journals may omit the kind. Use the person path until the sender is identified as an agent or system. */
 export function personMessage(ref: ItemRef): boolean {
-  return ref.kind === 'message' && (ref.from_kind === undefined || ref.from_kind === 'human' || ref.from_kind === 'guest')
+  return ref.kind === 'message' && !isNonPersonKind(ref.from_kind)
 }
 /** The author of a person message or album. Legacy Telegram DMs identify the person by their account. */
 export function personMember(refs: ItemRef[] | undefined, meta: Record<string, string>): string | null {

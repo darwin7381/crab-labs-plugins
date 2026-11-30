@@ -1,7 +1,7 @@
 ## 1.59.28-rc.wo217 — 2026-11-30
 
 - Onsen assigns group acknowledgments through the bridge feed. The assigned bot reacts once on its own message number and preserves an earlier in-session reaction across restarts. Direct messages still acknowledge a fresh write.
-- Pulled and claimed conversations retain the sending agent’s member name and use peer routing. On startup each bot checks its membership in configured groups and groups known from message aliases. Group replies use the receiving bot’s chat-scoped Telegram number, falling back to the Onsen message ID.
+- Pulled and claimed conversations retain the sending agent’s member name and use peer routing with the conversation context. When the member directory cannot resolve a missing sender kind, the connector logs it and preserves person delivery, including Telegram user IDs and mid-turn messages. On startup each bot checks its membership in configured groups and groups known from message aliases. Group replies use the receiving bot’s chat-scoped Telegram number, falling back to the Onsen message ID.
 
 ## 1.59.27 — 2026-11-30 (open-work-stop, second version: a due next_check wakes the main once)
 

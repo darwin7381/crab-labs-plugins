@@ -48,12 +48,12 @@ test('a failed member lookup is shared with DM titles, warns once and retries af
   } })
   expect(m.personOf('1828173984')).toBeNull()
   expect(await m.kindOf('joey')).toBeNull()
-  m.noteUnknownKind('joey')
   expect(m.personOf('1828173984')).toBe('joey')
   now = 29_999
   expect(await m.kindOf('joey')).toBeNull()
   expect(logs).toHaveLength(1)
   expect(logs[0]).toContain('directory offline')
+  expect(logs[0]).toContain('Using the person message route')
   expect(calls).toBe(1)
   now++
   expect(await m.kindOf('joey')).toBe('human')

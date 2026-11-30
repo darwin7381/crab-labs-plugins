@@ -1542,6 +1542,9 @@ export type ActionControl = { action_id: string; option_id: string; version: num
 export const TG_MEMBERS: Readonly<Record<string, string>> = { '1828173984': 'joey', '6736970916': 'joey-test' }
 export const memberOfTg = (id: unknown): string | null => TG_MEMBERS[String(id ?? '')] ?? null
 export type MemberKind = 'human' | 'guest' | 'agent' | 'system'
+export function isNonPersonKind(kind: unknown): kind is 'agent' | 'system' {
+  return kind === 'agent' || kind === 'system'
+}
 /** 1.58.13: the person on a Telegram account, for a DM thread's title (lanes-threads.ts): the Onsen member that account is (memberOfTg, the mapping the
  *  blockers' person and every Action's assignees go through; an account that is no member: Onsen's guest name tg-<id>), by its display name (GET
  *  /v1/members/<name>), else its member name. personOf → null while it is not known yet: asked once per member; when the answer (or no answer) is in,
@@ -1556,7 +1559,7 @@ export class MemberNames {
     if (this.warnedUnknown.has(member)) return
     this.warnedUnknown.add(member)
     const detail = lookupError === undefined ? '' : ` (${errText(lookupError)}). Using the member name for its DM title`
-    this.o.log?.(`onsen: unknown member kind for ${member}${detail}. Messages wait for idle`)
+    this.o.log?.(`onsen: unknown member kind for ${member}${detail}. Using the person message route`)
   }
 
   private lookup(member: string): Promise<void> {
@@ -1590,7 +1593,9 @@ export class MemberNames {
   async kindOf(member: string): Promise<MemberKind | null> {
     const record = this.members.get(member)
     if (!record || (!record.kind && record.retryAfter <= (this.o.now ?? Date.now)())) await this.lookup(member)
-    return this.members.get(member)?.kind ?? null
+    const kind = this.members.get(member)?.kind ?? null
+    if (!kind) this.noteUnknownKind(member)
+    return kind
   }
 }
 /** the assignees of a question sent to these Telegram chats: the members among them (in order, once each), else joey */

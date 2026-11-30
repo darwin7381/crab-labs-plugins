@@ -151,7 +151,7 @@ test('a missing sender is logged once and the following Joey DM reaches the jour
     ['first unknown', null], ['second unknown', null], ['following Joey DM', 'human'],
   ])
   expect(d.log().split('\n').filter(line => line.includes('unknown member kind for missing-member'))).toHaveLength(1)
-  expect(d.f.calls.filter(c => c.path === '/v1/members/missing-member')).toHaveLength(0)
+  expect(d.f.calls.filter(c => c.path === '/v1/members/missing-member')).toHaveLength(1)
 })
 
 test('Items without from_kind resolve once per sender and an unknown sender cannot block Joey', async () => {
@@ -162,7 +162,7 @@ test('Items without from_kind resolve once per sender and an unknown sender cann
   const refs = () => d.journal().filter(r => r.rec === 'msg' && r.notif && r.onsen_items).map(r => r.onsen_items[0])
   await waitFor(() => refs().length === 4)
   expect(refs().map(r => [r.onsen_item_id, r.from_kind])).toEqual([['a', null], ['b', 'human'], ['c', null], ['d', 'human']])
-  expect(refs().map(r => mayTakeItem(r, 'usage_limit'))).toEqual([false, true, false, true])
+  expect(refs().map(r => mayTakeItem(r, 'usage_limit'))).toEqual([true, true, true, true])
   for (const from of ['missing-member', 'joey']) expect(d.f.calls.filter(c => c.path === '/v1/members/' + from)).toHaveLength(1)
   expect(d.log().split('\n').filter(line => line.includes('unknown member kind for missing-member'))).toHaveLength(1)
 })
@@ -819,7 +819,7 @@ for (const mode of ['pull', 'take']) test(mode + ' routes a group mention by an 
   d.f.aliases.set('313', [{ client: 'telegram', scope: 'lab-b', client_ref: chat + ':7' },
     ...(mode === 'pull' ? [{ client: 'telegram', scope: 'adam', client_ref: chat + ':2' }] : [])])
   const payload = { conversation_id: '20', message_id: '313', from: 'lab-b', text: '@adam 回一句', kind: 'text',
-    client: { name: 'telegram', chat, msg_id: '7', user: '0', user_id: '0', meta: { user: 'joey', from_kind: 'human' } } }
+    client: { name: 'telegram', chat, msg_id: '7', user: '0', user_id: '0', meta: { user: 'joey', user_id: '1', from_kind: 'human', via: 'local-inject' } } }
   if (mode === 'take') d.f.add('mention', 'message', { from: 'lab-b', from_kind: undefined, payload: { ...payload, from_kind: 'agent' } })
   else {
     const r = await fetch(d.base + '/onsen/person', { method: 'POST', headers: { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' },
@@ -832,4 +832,25 @@ for (const mode of ['pull', 'take']) test(mode + ' routes a group mention by an 
   const routes = readFileSync(join(d.lanes, 'routing.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(routes.find(r => r.text === payload.text)).toMatchObject({ from: 'lab-b', source: 'mesh', rule: 'wake:group-peer' })
   expect(d.f.calls.filter(c => c.path === '/v1/members/lab-b')).toHaveLength(mode === 'take' ? 0 : 1)
+})
+
+for (const mode of ['pull', 'take']) test(mode + ' keeps Joey’s DM on the person route when Onsen cannot identify its sender kind', async () => {
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam' }, mode === 'take' ? 200 : 409)
+  d.f.refusals.set('/v1/members/joey', [503])
+  const payload = { from: 'joey', conversation_id: 'conv', message_id: '313', text: 'Joey DM', kind: 'text',
+    client: { name: 'telegram', chat: '1', msg_id: '5001', user: 'Joey', user_id: '1' } }
+  if (mode === 'take') d.f.add('dm', 'message', { from: 'joey', from_kind: null, payload })
+  else {
+    const r = await fetch(d.base + '/onsen/person', { method: 'POST', headers: { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'person_message', payload }) })
+    expect(r.status).toBe(200)
+  }
+  const row = () => d.journal().find(r => r.notif?.params?.content === payload.text)
+  await waitFor(() => !!row())
+  expect(row()).toMatchObject({ kind: 'joey', via: 'tg', notif: { params: { meta: { user: 'Joey', user_id: '1', message_id: '5001' } } } })
+  expect(row().notif.params.meta.from_kind).toBeUndefined()
+  if (mode === 'take') expect(mayTakeItem(row().onsen_items[0], 'in_turn')).toBe(true)
+  const routes = readFileSync(join(d.lanes, 'routing.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(routes.find(r => r.text === payload.text)).toMatchObject({ source: 'telegram', rule: 'wake:joey' })
+  expect(d.log().split('\n').filter(line => line.includes('unknown member kind for joey'))).toHaveLength(1)
 })

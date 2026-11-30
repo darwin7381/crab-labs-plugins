@@ -24,7 +24,7 @@
 //            message is written), so Onsen ends with the new text.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
-import type { OnsenItem } from './onsen-client.ts'
+import { isNonPersonKind, type OnsenItem } from './onsen-client.ts'
 
 type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
 export type Request = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any } | null>
@@ -58,9 +58,9 @@ export function inboundEffective(value: string | undefined, agent: string, partn
   return partner && inboundOn(value, agent)
 }
 
-export type ConversationAuthor = { name: string; kind: 'agent' | 'system' | 'unknown' }
+export type ConversationAuthor = { name: string; kind: 'agent' | 'system' }
 export function authorMeta(author?: ConversationAuthor): Record<string, string> {
-  return author ? { user: author.name, user_id: author.name, from_kind: author.kind } : {}
+  return author && isNonPersonKind(author.kind) ? { user: author.name, user_id: author.name, from_kind: author.kind } : {}
 }
 
 /** what the arrival knew of one Telegram message (all the <channel> tag is built from; plain JSON, kept on disk) */
@@ -137,6 +137,7 @@ export function clientMetaOf(client: unknown): Record<string, string> | null {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(m)) {
     if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k) || v == null) continue
+    if (k === 'via' && v === 'local-inject') continue // reserved for notifications originating at the daemon's /inject endpoint
     out[k] = typeof v === 'string' ? v : JSON.stringify(v)
   }
   return Object.keys(out).length ? out : null

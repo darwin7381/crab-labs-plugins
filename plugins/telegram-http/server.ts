@@ -3632,11 +3632,11 @@ async function dispatchInbound(chat_id: string, notification: { method: string; 
     // lanes-golive (C1): only a Telegram message of Joey's is a Telegram event. What else comes down this path (the agent-inbox daemon's keep-warm and
     // mailbox lines, a doorbell an older process parked, a local inject) is a mesh event for the router; building a Telegram event from it made the daemon's own keep-warm
     // a message from Joey that the main owed a reply.
-    if (INBOX_ONLY || meta.via === 'local-inject' && !meta.from_kind) { await laneDeliverMesh(notification); return }
+    if (INBOX_ONLY || meta.via === 'local-inject') { await laneDeliverMesh(notification); return }
     const ev: Lanes.InEvent = {
       // Onsen step 2 (WO-142): Joey's edit carries the original's message_id; its event is its own (edited_at)
-      id: `tg-${chat_id}-${meta.message_id ?? Date.now()}${meta.edited_at ? `-edit-${Date.parse(meta.edited_at) || Date.now()}-${++editEventSeq}` : ''}`, source: meta.from_kind ? 'mesh' : 'telegram', from: meta.user ?? 'joey',
-      text: String(p.content ?? ''), meta, notif: notification, verified: meta.from_kind !== 'unknown', person_message_ids: personIds, ...(refs?.length ? { onsen_items: refs } : {}),
+      id: `tg-${chat_id}-${meta.message_id ?? Date.now()}${meta.edited_at ? `-edit-${Date.parse(meta.edited_at) || Date.now()}-${++editEventSeq}` : ''}`, source: Onsen.isNonPersonKind(meta.from_kind) ? 'mesh' : 'telegram', from: meta.user ?? 'joey',
+      text: String(p.content ?? ''), meta, notif: notification, verified: true, person_message_ids: personIds, ...(refs?.length ? { onsen_items: refs } : {}),
       reply_to_message_id: meta.reply_to_message_id, reply_to_text: meta.reply_to_text, message_thread_id: routeTopic ?? meta.topic,
     }
     const d = await Lanes.routeEvent(ev).catch(err => { log('error', `lanes: router failed (${err}) — main`); return null })
@@ -4885,9 +4885,8 @@ async function personArrived(it: { sender?: string; item?: ItemRef; kind?: strin
   try {
     const sender = it.item?.from ?? it.sender ?? p.from
     const senderKind = it.item?.kind === 'message' ? it.item.from_kind : p.from_kind ?? (sender ? await dmNames.kindOf(sender) : null)
-    const author: OnsenInbound.ConversationAuthor | undefined = sender && senderKind !== 'human' && senderKind !== 'guest'
-      ? { name: sender, kind: senderKind === 'agent' || senderKind === 'system' ? senderKind : 'unknown' } : undefined
-    if (author?.kind === 'unknown') dmNames.noteUnknownKind(author.name)
+    const author: OnsenInbound.ConversationAuthor | undefined = sender && Onsen.isNonPersonKind(senderKind)
+      ? { name: sender, kind: senderKind } : undefined
     if (edit) {
       log('info', `onsen inbound: person_edit of ${shown} received from the inbox`)
       const at = Math.floor(Date.parse(String(p.edited_at ?? '')) / 1000)
@@ -4905,7 +4904,7 @@ async function personArrived(it: { sender?: string; item?: ItemRef; kind?: strin
     // message whose text is one), with today's handler; one it does not know goes on as a message
     const thread = CONNECTOR ? await connectorThreadOf(p, c, chat) : undefined
     if (CONNECTOR && !author && (p.kind === 'command' || /^\/[A-Za-z]/.test(String(p.text ?? '').trim()))
-      && await connectorCommand(String(p.text ?? ''), chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id), it.item ? it.item.from : p.from)) {
+      && await connectorCommand(String(p.text ?? ''), chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id), sender)) {
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} is a command; the connector handled it itself`)
       return { code: 200, json: { delivered: true, handled_here: true } }
@@ -5176,7 +5175,7 @@ async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
     row = r.json.data
   }
   const suppliedKind = row.payload.from_kind ?? row.from_kind
-  const kind = row.kind === 'message' && suppliedKind === undefined ? await dmNames.kindOf(row.from) : suppliedKind
+  const kind = row.kind === 'message' && suppliedKind == null ? await dmNames.kindOf(row.from) : suppliedKind
   const item = itemRef(row, kind)
   if (itemClaims?.completed(row.id)) {
     const result = await itemReceiver!.receive([item])
@@ -5187,7 +5186,6 @@ async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
   const prefix = [item.note, item.half_done ? '上一回合被打斷，接著做。' : ''].filter(Boolean).join('\n')
   if (prefix) payload.text = prefix + '\n' + (payload.text ?? '')
   if (row.kind === 'message' || row.message_id) {
-    if (row.kind === 'message' && item.from_kind === null) dmNames.noteUnknownKind(row.from)
     if (edit && row.reason !== 'reassigned') { Lanes.editWaitingItem(item, String(payload.text ?? ''), row.updated_at); return }
     const arrived = await personArrived({ item, kind: 'person_message', seq: row.number, dedupe: 'item:' + row.id, payload })
     if (arrived.code !== 200) throw new Error('person delivery: HTTP ' + arrived.code)

@@ -26,7 +26,7 @@ import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, defe
 import { genuineAssistantAfterFile } from './liveness.ts'
 import { OPEN_WORK_REMINDER, taskListId, type OpenWorkStop } from './lanes-open-work.ts'
 
-import type { CallCheck, CallWait } from './onsen-client.ts'
+import { isNonPersonKind, type CallCheck, type CallWait } from './onsen-client.ts'
 import { REG_SETTLE_MS, type Registry } from './onsen-status.ts'
 import { hhmmTaipei, personCanProbe } from './usage-wall.ts'
 
@@ -475,7 +475,7 @@ export function createMain(E: MainEnv) {
   }
   function readyInTurn(r: Row): boolean {
     const refs: ItemRef[] | undefined = r.onsen_items
-    if (!refs && metaOf(r.notif).from_kind) return false
+    if (!refs && isNonPersonKind(metaOf(r.notif).from_kind)) return false
     return !refs || refs.every(ref => mayTakeItem(ref, 'in_turn'))
   }
 

@@ -184,7 +184,7 @@ test('the main attaches the Joey DM wording only to his message in a mixed pull'
   expect(additionalContext!.split(wording)).toHaveLength(2)
 })
 
-test('message Items carry the sender kind at read time; unknown kinds wait for idle', async () => {
+test('message Items carry the sender kind at read time; missing kinds keep person eligibility', async () => {
   const r = rig(), row = r.f.add('msg', 'message', { from: 'newcomer' })
   const read = async () => itemRef((await r.client.request('GET', '/v1/items/msg'))!.json.data)
   expect((await read()).from_kind).toBeNull()
@@ -192,7 +192,7 @@ test('message Items carry the sender kind at read time; unknown kinds wait for i
   expect((await read()).from_kind).toBe('agent')
   for (const from_kind of ['human', 'guest', 'agent', 'system', null, undefined, 'unexpected' as MemberKind] as const) {
     const ref = itemRef({ ...row, from_kind, payload: { from_kind: 'human' } })
-    const person = from_kind === 'guest' || from_kind === 'human'
+    const person = from_kind !== 'agent' && from_kind !== 'system'
     expect(mayTakeItem({ ...ref, deadline: '2000-01-01' }, 'in_turn')).toBe(person)
     expect(mayTakeItem(ref, 'usage_limit')).toBe(person)
   }
