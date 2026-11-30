@@ -16,6 +16,7 @@
 //             by-client-id/<n>, Onsen ≥ 0.35.2), cached; no table of our own, no client name sent. `onsen:<conversation id>` is a chat as it is.
 //   react     POST /v1/messages/<id>/reactions {emojis}; Telegram's reaction set is checked here (REACTIONS), as Telegram refused before.
 //   edit      PUT /v1/messages/<id> {text}.
+import { sendError, warnWrite } from './outbound-log.ts'
 import { randomUUID } from 'crypto'
 import { readFileSync } from 'fs'
 import { parseFleetConfig } from './fleet-config.ts'
@@ -172,7 +173,7 @@ export class ConnectorSay {
     const waits = this.o.retryMs ?? RETRY_MS
     let r: { status: number; json: any } | null = null, err = ''
     for (let i = 0; ; i++) {
-      try { r = await this.o.request('POST', '/v1/messages', body, TRY_MS); err = '' } catch (e) { r = null; err = e instanceof Error ? e.message : String(e) }
+      try { r = await this.o.request('POST', '/v1/messages', body, TRY_MS); err = '' } catch (e) { r = null; err = sendError(e) }
       if (r && r.status < 300) break
       // WO-197 (segment 2, sonn's ruling 9): a thread Onsen does not have in this conversation (a Telegram topic number a lane kept from before the
       // switch): written again without it, once
@@ -190,6 +191,12 @@ export class ConnectorSay {
       await this.sleep(waits[i]!)
     }
     const d = r!.json?.data ?? r!.json ?? {}
+    if (d.message_id == null && d.id == null) {
+      this.stats.refused++
+      const reason = `HTTP ${r!.status} without a message id; delivery unknown`
+      warnWrite(this.o.log, 'POST', '/v1/messages', { chat: a.chat }, reason)
+      throw new Error(reason)
+    }
     const id = String(d.message_id ?? d.id), conv = String(d.conversation_id ?? cid)
     if (to && conv) this.o.ids.know(a.chat, conv)                        // the owner's conversation, for what follows
     if (d.duplicate) this.stats.duplicates++; else this.stats.written++

@@ -46,7 +46,8 @@
 //             symlink (one login, one refresh token; Codex writes through the link and locks auth.lock, linked too). `--setup` makes it.
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
-import { serviceFetch } from '../service-http.ts'
+import { serviceJson, warnWrite } from '../outbound-log.ts'
+import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
@@ -223,7 +224,11 @@ export type Answer = { status: number; json: any } | null
 export class Onsen {
   private tok: { mtime: number; value: string | null } = { mtime: -1, value: null }
   readonly origin: string
-  constructor(readonly base: string, readonly credentialFile: string, private readonly fetch = serviceFetch()) { this.origin = new URL(base).origin }
+  private readonly fetch: ReturnType<typeof serviceFetch>
+  constructor(readonly base: string, readonly credentialFile: string, private readonly writeLog: HttpLog = stderrLog) {
+    this.origin = new URL(base).origin
+    this.fetch = serviceFetch(writeLog)
+  }
   /** the credential (re-read when the file changes); null when it is missing or not a mesh credential. Never logged. */
   token(): string | null {
     try {
@@ -235,22 +240,19 @@ export class Onsen {
   /** one JSON request to base + path; null = no credential; throws on a network error or the timeout */
   async req(method: string, path: string, body?: unknown, timeoutMs = 15_000): Promise<Answer> {
     const t = this.token()
-    if (!t) return null
-    const r = await this.fetch(this.base + path, { method, headers: { Authorization: `Bearer ${t}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(timeoutMs) })
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
+    if (!t) {
+      if (method !== 'GET') warnWrite(this.writeLog, method, path, body, 'no mesh credential')
+      return null
+    }
+    return serviceJson(this.fetch, this.writeLog, this.base + path, { method, headers: { Authorization: `Bearer ${t}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(timeoutMs) }, body)
   }
   /** POST /v1/files: the file's bytes, its type, its name (percent-encoded), an Idempotency-Key */
   async upload(file: string, name: string, mime: string, idem: string, timeoutMs = 300_000): Promise<Answer> {
     const t = this.token()
-    if (!t) return null
-    const r = await this.fetch(`${this.base}/v1/files`, { method: 'POST', headers: { Authorization: `Bearer ${t}`, 'Content-Type': mime,
+    if (!t) { warnWrite(this.writeLog, 'POST', '/v1/files', undefined, 'no mesh credential'); return null }
+    return serviceJson(this.fetch, this.writeLog, `${this.base}/v1/files`, { method: 'POST', headers: { Authorization: `Bearer ${t}`, 'Content-Type': mime,
       'X-File-Name': encodeURIComponent(name), 'Idempotency-Key': idem }, body: readFileSync(file), signal: AbortSignal.timeout(timeoutMs) })
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
   }
   /** an attachment's url, only on Onsen's own origin (the credential goes nowhere else) */
   async download(url: string, dest: string, timeoutMs = 300_000): Promise<{ ok: boolean; bytes?: number; why?: string }> {
@@ -481,7 +483,7 @@ export class CodexRunner {
   readonly stats = { taken: 0, ignored: 0, says: 0, persons: 0, edits: 0, runs: 0, completed: 0, failed: 0, reports_retried: 0, last_error: null as string | null }
 
   constructor(readonly cfg: Cfg) {
-    this.onsen = new Onsen(cfg.base, cfg.credentialFile, serviceFetch((l, m) => this.log(l, m)))
+    this.onsen = new Onsen(cfg.base, cfg.credentialFile, (l, m) => this.log(l, m))
     mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
     this.state = this.load()
     this.inbox = new OnsenInbox({ file: join(cfg.stateDir, 'onsen-inbox.json'), log: (l, m) => this.log(l, m) })
@@ -495,7 +497,7 @@ export class CodexRunner {
   private iso(ms = this.now()): string { return new Date(ms).toISOString() }
   log(level: 'info' | 'warn' | 'error', msg: string): void {
     if (this.cfg.log) { this.cfg.log(level, msg); return }
-    const line = `${this.iso()} ${level} ${msg}`
+    const line = `${this.iso()} [${level}] ${msg}`
     try { appendFileSync(this.cfg.logFile, line + '\n', { mode: 0o600 }) } catch {}
     console.error(line)
   }

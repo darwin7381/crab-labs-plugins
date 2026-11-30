@@ -23,7 +23,8 @@
 // Read-only: the only commands are the listings session-finder.ts allows (`claude agents --json`, `tmux list-panes`, `ps -o pid=,ppid=
 // -A`); everything else it reads is files and the daemons' /healthz. It never sends a key, never starts, stops, signals or restarts
 // anything. The credential goes only to Onsen and is never logged.
-import { serviceFetch, type HttpFetch } from '../service-http.ts'
+import { serviceJson, warnWrite } from '../outbound-log.ts'
+import { serviceFetch, stderrLog, type HttpFetch, type HttpLog } from '../service-http.ts'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -270,7 +271,7 @@ export function buildRecords(sessions: FoundSession[], tg: Set<string>, names: M
 
 export class Onsen {
   private tok: { mtime: number; value: string | null } = { mtime: -1, value: null }
-  constructor(readonly base: string, readonly credentialFile: string, readonly timeoutMs: number, readonly fetchImpl: HttpFetch = serviceFetch()) {}
+  constructor(readonly base: string, readonly credentialFile: string, readonly timeoutMs: number, readonly fetchImpl: HttpFetch = serviceFetch(), private readonly writeLog: HttpLog = stderrLog) {}
   /** the credential, read again when the file changes; null when missing or not a mesh credential. Never logged. */
   token(): string | null {
     try {
@@ -282,15 +283,15 @@ export class Onsen {
   /** one JSON request; status 0 = no credential; throws on a network error or the timeout */
   async req(method: 'GET' | 'PUT', path: string, body?: unknown): Promise<{ status: number; json: any }> {
     const t = this.token()
-    if (!t) return { status: 0, json: null }
-    const r = await this.fetchImpl(this.base + path, {
+    if (!t) {
+      if (method !== 'GET') warnWrite(this.writeLog, method, path, body, 'no mesh credential')
+      return { status: 0, json: null }
+    }
+    return serviceJson(this.fetchImpl, this.writeLog, this.base + path, {
       method, signal: AbortSignal.timeout(this.timeoutMs),
       headers: { Authorization: `Bearer ${t}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), 'User-Agent': 'claude-code-host/1' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    })
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
+    }, body)
   }
 }
 
@@ -332,13 +333,13 @@ export class Host {
   constructor(readonly cfg: Config, deps: HostDeps = {}) {
     this.now = deps.now ?? Date.now
     this.fetchImpl = deps.fetch ?? fetch
-    this.logf = deps.log ?? ((l, m) => console.log(`${new Date().toISOString()} ${l} ${m}`))
+    this.logf = deps.log ?? ((l, m) => console.log(`${new Date().toISOString()} [${l}] ${m}`))
     this.list = deps.list ?? listSessions
     this.aliveOf = deps.alive ?? (async () => {
       const table = await processParents(this.cfg.finder)
       return (pid: number) => table.has(pid)
     })
-    this.onsen = new Onsen(cfg.base, cfg.credentialFile, cfg.requestTimeoutMs, deps.fetch ?? serviceFetch(this.logf))
+    this.onsen = new Onsen(cfg.base, cfg.credentialFile, cfg.requestTimeoutMs, deps.fetch ?? serviceFetch(this.logf), this.logf)
   }
 
   /** a log line; the same message at most once in 5 minutes */

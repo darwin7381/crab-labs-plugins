@@ -25,6 +25,7 @@
 //     /messages/<id>/delivery) go through the same spool, in order; 409 (already delivered) is settled, not rejected.
 // The credential (the agent's mesh credential, read from the agent-inbox daemon's state dir) is never logged, printed or written anywhere.
 
+import { serviceJson, responseJson, sendError, warnWrite } from './outbound-log.ts'
 import { serviceFetch, type HttpFetch } from './service-http.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
@@ -517,7 +518,11 @@ export class OnsenClient {
    *  same key and file answer the same File: a retry never stores it twice). Over ONSEN_FILE_MAX (25 MB) or empty: not sent. This agent's credential,
    *  Onsen's own base only. Never throws: the File's id, or why not */
   async uploadFile(bytes: Uint8Array, o: { key: string; name?: string | null; mime?: string | null }, timeoutMs = 90_000): Promise<{ id: string; url: string | null } | { error: string }> {
-    const no = (error: string) => { this.stats.files_upload_failed++; return { error } }
+    const no = (error: string, reason = error) => {
+      this.stats.files_upload_failed++
+      warnWrite(this.cfg.log, 'POST', '/v1/files', undefined, reason)
+      return { error }
+    }
     if (!bytes.byteLength) return no('the file is empty')
     if (bytes.byteLength > ONSEN_FILE_MAX) return no(`over Onsen's 25 MB (${bytes.byteLength} bytes)`)
     const cred = this.cfg.credential()
@@ -528,15 +533,14 @@ export class OnsenClient {
       'Idempotency-Key': o.key.slice(0, 200), ...(o.name && headerName(o.name) ? { 'X-File-Name': headerName(o.name) } : {}) }
     try {
       const r = await this.f(`${this.cfg.base}/v1/files`, { method: 'POST', headers, body: bytes, signal: AbortSignal.timeout(timeoutMs) })
-      let json: any = null
-      try { json = await r.json() } catch {}
+      const json = await responseJson(r)
       const d = json?.data ?? json
       if (r.status >= 200 && r.status < 300 && d?.id != null && /^\d{1,18}$/.test(String(d.id))) {
         this.stats.files_uploaded++
         return { id: String(d.id), url: typeof d.url === 'string' ? d.url : null }
       }
-      return no(`POST /v1/files answered HTTP ${r.status}${json ? ` (${callSaid(json)})` : ''}`)
-    } catch (e) { return no(`POST /v1/files: ${errText(e)}`) }
+      return no(`POST /v1/files answered HTTP ${r.status}${json ? ` (${callSaid(json)})` : ''}`, r.ok ? 'missing file id' : `HTTP ${r.status}`)
+    } catch (e) { return no(`POST /v1/files: ${sendError(e)}`) }
   }
   /** WO-190: the ids to send with a message marked fw: known ones at once; an upload still running is waited for up to filesWaitMs from its start;
    *  none (its upload was lost with a restart, or did not end in time): [] and one log line, the message goes without them */
@@ -810,23 +814,20 @@ export class OnsenClient {
    *  request headers (an Idempotency-Key) */
   async request(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, timeoutMs = 15_000, headers?: Record<string, string>, cancel?: AbortSignal): Promise<{ status: number; json: any } | null> {
     const cred = this.cfg.credential()
-    if (!cred) return null
+    if (!cred) {
+      if (method !== 'GET') warnWrite(this.cfg.log, method, path, body, 'no mesh credential')
+      return null
+    }
     if (method === 'POST') return this.post(path, body ?? {}, cred, timeoutMs, headers)
-    if (method === 'PUT') return this.put(path, body ?? {}, cred, timeoutMs)      // WO-197: the connector's edit (PUT /v1/messages/<id>)
+    if (method === 'PUT') return this.put(path, body ?? {}, cred, timeoutMs, headers)      // WO-197: the connector's edit (PUT /v1/messages/<id>)
     const timeout = AbortSignal.timeout(timeoutMs)
-    const r = await this.f(`${this.cfg.base}${path}`, { headers: this.headers(cred, headers), signal: cancel ? AbortSignal.any([cancel, timeout]) : timeout })
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
+    return serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { headers: this.headers(cred, headers), signal: cancel ? AbortSignal.any([cancel, timeout]) : timeout })
   }
   /** WO-172: a PUT whose body is bytes (an avatar), with this agent's credential; null: no credential; throws on a network error or the timeout */
   async putBytes(path: string, bytes: Uint8Array, contentType: string, timeoutMs = 20_000, headers?: Record<string, string>): Promise<{ status: number; json: any } | null> {
     const cred = this.cfg.credential()
-    if (!cred) return null
-    const r = await this.f(`${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, { 'Content-Type': contentType, ...headers }), body: bytes, signal: AbortSignal.timeout(timeoutMs) })
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
+    if (!cred) { warnWrite(this.cfg.log, 'PUT', path, undefined, 'no mesh credential'); return null }
+    return serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, { 'Content-Type': contentType, ...headers }), body: bytes, signal: AbortSignal.timeout(timeoutMs) })
   }
   /** WO-189: a file Onsen keeps (an attachment's `url`, Onsen's File.url) with this agent's credential. Only Onsen's own address (the origin and path of
    *  this client's base): the credential never goes anywhere else, another address throws. null: no credential. Throws on a network error, the
@@ -848,16 +849,20 @@ export class OnsenClient {
   }
   /** WO-175: a JSON PUT with this agent's credential (a Call's state) */
   private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>): Promise<{ status: number; json: any }> {
-    const r = await this.f(`${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
+    return serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, body)
   }
   private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>): Promise<{ status: number; json: any }> {
-    const r = await this.f(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
+    const r = await serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers),
+      body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, body)
+    // Batch writes can refuse individual records inside HTTP 200, including on the fast status path.
+    if (r.status >= 200 && r.status < 300 && (path === '/messages/batch' || Object.values(BATCH_PATH).includes(path))) {
+      const items = (body as { items: unknown[] }).items, results = r.json?.results
+      if (!Array.isArray(items) || !Array.isArray(results) || results.length !== items.length) warnWrite(this.cfg.log, 'POST', path, body, 'missing batch results')
+      else results.forEach((result, i) => {
+        if (result?.error != null || result?.id == null) warnWrite(this.cfg.log, 'POST', path, items[i], `item ${i + 1} refused: ${result?.error ?? 'missing id'}`)
+      })
+    }
+    return r
   }
 
   /** the lines after the cursor (complete lines only), each with the offset just past it */
