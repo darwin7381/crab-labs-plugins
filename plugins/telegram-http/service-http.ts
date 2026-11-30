@@ -26,9 +26,11 @@ function networkCode(error: Error): string | undefined {
   if (error instanceof AggregateError) return error.errors.map(networkCode).find(Boolean)
 }
 
+export const KEEP_ALIVE = { keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_000 } as const
+
 function newAgent(): Dispatcher {
   return process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY
-    ? new EnvHttpProxyAgent() : new Agent()
+    ? new EnvHttpProxyAgent(KEEP_ALIVE) : new Agent(KEEP_ALIVE)
 }
 
 // Count completed exchanges, including a disconnect in the response body. Any HTTP

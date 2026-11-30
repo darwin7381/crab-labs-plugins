@@ -1,6 +1,38 @@
 import { expect, test } from 'bun:test'
-import { serviceFetch } from './service-http.ts'
-import { ipv4Handoff } from './test-fixtures/ipv4-handoff.ts'
+import { createServer, type AddressInfo, type Socket } from 'node:net'
+import { KEEP_ALIVE, serviceFetch } from './service-http.ts'
+
+test('direct and proxy clients keep idle connections for 60 seconds', () => {
+  expect(KEEP_ALIVE).toEqual({ keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_000 })
+})
+
+test('a server with no Keep-Alive hint receives the next request on the same socket after six idle seconds', async () => {
+  const sockets = new Set<Socket>()
+  const arrivals: Socket[] = []
+  const server = createServer(socket => {
+    sockets.add(socket)
+    let headers = ''
+    socket.on('data', chunk => {
+      headers += chunk.toString()
+      if (!headers.endsWith('\r\n\r\n')) return
+      headers = ''
+      arrivals.push(socket)
+      socket.write('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+    })
+  })
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+  try {
+    const send = serviceFetch(), url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
+    const get = async () => (await send(url, { signal: AbortSignal.timeout(2000) })).text()
+    expect(await get()).toBe('ok')
+    await Bun.sleep(6000)
+    expect(await get()).toBe('ok')
+    expect(arrivals[1]).toBe(arrivals[0])
+  } finally {
+    for (const socket of sockets) socket.destroy()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+}, 15_000)
 
 test('three consecutive transport failures retire only that origin; an accepted write finishes once', async () => {
   const resets: string[] = []
@@ -89,38 +121,4 @@ test('a redirected POST follows fetch semantics without forwarding origin creden
     await expect(send(base + '/302', { ...init, redirect: 'error' })).rejects.toThrow()
     expect(reached).toEqual([['GET', '', null], ['GET', '', null], ['POST', 'message', null]])
   } finally { await Promise.all([source.stop(true), dest.stop(true)]) }
-})
-
-test('an IPv4 lease change blackholes established sockets while new dials to the same listener work', async () => {
-  const logs: string[] = [], writes: string[] = []
-  const send = serviceFetch((_, line) => logs.push(line))
-  const warm = Promise.withResolvers<void>()
-  const ports = new Set<number>()
-  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req, srv) {
-    if (new URL(req.url).pathname === '/warm') {
-      ports.add(srv.requestIP(req)!.port)
-      if (ports.size === 5) warm.resolve()
-      await warm.promise
-    } else if (req.method === 'POST') writes.push(await req.text())
-    return new Response('ok')
-  } })
-  const proxy = await ipv4Handoff(server.port!)
-  try {
-    await Promise.all(Array.from({ length: 5 }, () =>
-      send(proxy.url + '/warm', { signal: AbortSignal.timeout(3000) }).then(r => r.text())))
-    expect(proxy.changeLease()).toBe(5)
-    // A fresh client can already reach the same origin. Leave two idle old sockets
-    // unexercised: replacing just the three individually timed-out sockets is insufficient.
-    expect(await (await serviceFetch()(proxy.url, { signal: AbortSignal.timeout(2000) })).text()).toBe('ok')
-    const failures = await Promise.allSettled(Array.from({ length: 3 }, () =>
-      send(proxy.url, { method: 'POST', body: 'old', signal: AbortSignal.timeout(250) })))
-    expect(failures.map(r => r.status === 'rejected' && r.reason.name)).toEqual(Array(3).fill('TimeoutError'))
-    expect(proxy.silentPorts.size).toBe(3)
-    expect(logs).toEqual([expect.stringContaining('failures=3 error=TimeoutError')])
-    expect(await (await send(proxy.url, { method: 'POST', body: 'first after reset', signal: AbortSignal.timeout(2000) })).text()).toBe('ok')
-    expect(writes).toEqual(['first after reset'])
-    const end = performance.now() + 2000
-    while (proxy.oldOpen() && performance.now() < end) await Bun.sleep(10)
-    expect(proxy.oldOpen()).toBe(0)
-  } finally { warm.resolve(); await proxy.stop(); await server.stop(true) }
 })

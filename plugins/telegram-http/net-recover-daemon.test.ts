@@ -1,10 +1,12 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin } from './test-fixtures/onsen-standin.ts'
 import { startTgDaemon, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { RoamerTelegram } from './roamer-telegram.ts'
+import { serviceFetch } from './service-http.ts'
 import { ipv4Handoff } from './test-fixtures/ipv4-handoff.ts'
 
 test('30 seconds offline: every failed send is logged and the first reply after reconnect succeeds in each daemon', async () => {
@@ -131,3 +133,54 @@ test('IPv4 handoff during accepted edits and an inbox long poll: deadlines, warn
     rmSync(root, { recursive: true, force: true })
   }
 }, 55_000)
+
+for (const legacy of [true, false]) test(`12 silent keep-alive sockets: ${legacy ? 'main 74e3060 Bun fetch keeps timing out' : 'same client delivers once after rotation'}`, async () => {
+  const logs: string[] = [], writes: string[] = []
+  const send = legacy ? fetch : serviceFetch((_, line) => logs.push(line))
+  const warm = Promise.withResolvers<void>()
+  const ports = new Set<number>()
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req, srv) {
+    if (new URL(req.url).pathname === '/warm') {
+      ports.add(srv.requestIP(req)!.port)
+      if (ports.size === 12) warm.resolve()
+      await warm.promise
+    } else if (new URL(req.url).pathname.endsWith('/sendMessage')) {
+      writes.push((await req.json()).text)
+      return Response.json({ ok: true, result: { message_id: 123 } })
+    } else if (req.method === 'POST') writes.push(await req.text())
+    return new Response('ok')
+  } })
+  const proxy = await ipv4Handoff(server.port!)
+  try {
+    await Promise.all(Array.from({ length: 12 }, () =>
+      send(proxy.url + '/warm', { signal: AbortSignal.timeout(3000) }).then(r => r.text())))
+    expect(proxy.changeLease()).toBe(12)
+    // A fresh client can already reach the same origin. Leave nine idle old sockets
+    // unexercised: replacing just the three individually timed-out sockets is insufficient.
+    expect(await (await serviceFetch()(proxy.url, { signal: AbortSignal.timeout(2000) })).text()).toBe('ok')
+    const roamer = new RoamerTelegram({ token: '1:fixture', apiRoot: proxy.url, fetch: send, log: () => {} })
+    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal)
+    // Accelerate only the roamer's 65 s poll deadline. The real dispatcher must see
+    // TimeoutError through grammY, and all twelve keep-alives are still within their idle lifetime.
+    const timer = spyOn(AbortSignal, 'timeout').mockImplementation(ms => nativeTimeout(ms === 65_000 ? 250 : ms))
+    try {
+      const failures = await Promise.allSettled(Array.from({ length: 3 }, () => legacy
+        ? send(proxy.url, { method: 'POST', body: 'old', signal: nativeTimeout(250) })
+        : roamer.bot.api.getUpdates({ timeout: 50 })))
+      expect(failures.map(r => r.status === 'rejected' && (legacy ? r.reason : r.reason.error)?.name)).toEqual(Array(3).fill('TimeoutError'))
+      expect(proxy.silentPorts.size).toBe(3)
+    } finally { timer.mockRestore() }
+    if (legacy) {
+      await expect(send(proxy.url, { method: 'POST', body: 'still old', signal: nativeTimeout(250) })).rejects.toThrow()
+      expect(proxy.silentPorts.size).toBe(4)
+      expect(writes).toEqual([])
+      return
+    }
+    expect(logs).toEqual([expect.stringContaining('failures=3 error=TimeoutError')])
+    expect((await roamer.bot.api.sendMessage('1', 'first after reset')).message_id).toBe(123)
+    expect(writes).toEqual(['first after reset'])
+    const end = performance.now() + 2000
+    while (proxy.oldOpen() && performance.now() < end) await Bun.sleep(10)
+    expect(proxy.oldOpen()).toBe(0)
+  } finally { warm.resolve(); await proxy.stop(); await server.stop(true) }
+}, 15_000)
