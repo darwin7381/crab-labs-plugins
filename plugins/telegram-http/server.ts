@@ -3065,7 +3065,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     return {
-      content: [{ type: 'text', text: `${req.params.name} failed: ${msg}` }],
+      content: [{ type: 'text', text: req.params.name === 'receipt' ? msg : `${req.params.name} failed: ${msg}` }],
       isError: true,
     }
   }

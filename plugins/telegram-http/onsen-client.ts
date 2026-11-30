@@ -89,7 +89,7 @@ export type StatusFact = { idem_key: string; agent: string; state: StatusState; 
 /** WO-145: the form answers this daemon queued for the main (POST /forms/ack), when Onsen did not take the ack directly */
 export type FormAck = { ids: number[]; at: string }
 /** fw (WO-190, local only, never posted): this message's files are being stored in Onsen; the sync joins their ids when it sends the line */
-import type { ItemReport } from './onsen-receive.ts'
+import type { HeldCall, ItemReport } from './onsen-receive.ts'
 import { claudeSessionId, roamerSessionId, type InboxItem } from './onsen-items.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { ItemWrites, type ItemWrite } from './onsen-item-writes.ts'
@@ -113,6 +113,8 @@ export type DeliveryReportLine = { message_id: number
 export type CallRef = { kind: 'peer_call' | 'scheduled' | 'alert' | 'board'; id: string }
 export type CallWait = 'wall' | 'offline' | 'restart'
 export type CallCheck = { final: string } | 'open' | 'wait'
+const terminalCall = (state: string) => ['failed', 'cancelled', 'completed', 'expired'].includes(state)
+type ReceiptCallState = { state: string; final: boolean; hasResult: boolean }
 type CallDetails = { state: string | null; result: unknown; thread_id?: string; conversation_id?: string; caller?: string }
 export type CallStateName = 'accepted' | 'running' | 'completed' | 'failed'
 /** one PUT /v1/calls/<id>/state, as spooled: the Call, the body Onsen takes (state, session_id, result, at), the event and an idem key (local only:
@@ -563,7 +565,7 @@ export class OnsenClient {
     this.kick()
     return true
   }
-  private *receiptsFor(line: ItemReport, pendingOnly: boolean): Generator<ResultLine> {
+  private *receiptsFor(line: Pick<ItemReport, 'item_id' | 'resultFor'>, pendingOnly: boolean): Generator<ResultLine> {
     for (const entry of Object.values(this.scheduled)) {
       if (entry.receipt && (!pendingOnly || entry.putStatus !== 200 && !entry.archived) && resultForReport(entry.receipt, line)) yield entry.receipt
     }
@@ -573,6 +575,20 @@ export class OnsenClient {
     }
   }
   private pendingResultFor(line: ItemReport): boolean { return !this.receiptsFor(line, true).next().done }
+
+  hasCallResult(item: string, call: string): boolean {
+    for (const line of this.receiptsFor({ item_id: item, resultFor: { call_id: call } }, false)) if (line.body.result) return true
+    return false
+  }
+
+  /** Pre-upgrade daemons kept the main's schedule binding here after the Item completed. */
+  unreceiptedMainCalls(): (HeldCall & { call: string })[] {
+    return Object.values(this.scheduled).flatMap(({ noReceipt }) => {
+      const ids = noReceipt?.resultFor
+      return noReceipt?.mainSession && ids?.call_id && ids.run_id
+        ? [{ item: noReceipt.item_id, call: ids.call_id, run: ids.run_id, scheduled: true }] : []
+    })
+  }
 
   private matchReceipt(receipt: ResultLine): void {
     for (const [key, entry] of Object.entries(this.scheduled)) {
@@ -589,13 +605,17 @@ export class OnsenClient {
     if (recorded) this.stats.calls_spooled++
     return recorded
   }
+  /** The Item claim has already been returned or completed. Drain the result on its own. */
+  recordDetachedResult(line: ItemResultLine): boolean {
+    return this.recordTakeReceipt('fifo:' + line.idem, line)
+  }
   recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean {
     const matches = Object.values(this.scheduled).map(e => e.noReceipt)
       .filter(e => e?.mainSession === session && e.resultFor?.run_id === run)
     const binding = matches[0], call = binding?.resultFor?.call_id
     if (!binding || !call || matches.some(e => e?.resultFor?.call_id !== call)) return false
     const idem = 'call:' + call + ':result'
-    return this.recordTakeReceipt('fifo:' + idem, { event: binding.item_id, run_id: run, call_id: call, idem, body: { result } })
+    return this.recordDetachedResult({ event: binding.item_id, run_id: run, call_id: call, idem, body: { result } })
   }
   private releaseCompletions(): boolean {
     let released = false
@@ -1105,15 +1125,21 @@ export class OnsenClient {
     if (r?.status === 404) return null
     if (r?.status === 200 && r.json?.data?.id === id && typeof r.json.data.state === 'string') return r.json.data
   }
+  async receiptCallState(id: string): Promise<ReceiptCallState | undefined> {
+    const cred = this.cfg.credential()
+    if (!cred) return
+    const r = await this.get('/v1/calls/' + encodeURIComponent(id), cred, 'hook', 2000, 'manual').catch(() => null)
+    if (r?.status === 404) return { state: 'http_404', final: true, hasResult: false }
+    const data = r?.status === 200 ? r.json?.data : null
+    if (!data) return
+    const final = terminalCall(data.state)
+    if (final || ['queued', 'accepted', 'running'].includes(data.state)) return { state: data.state, final, hasResult: data.result != null }
+  }
   /** A claimed Item can close on a direct 404 or an explicitly terminal Call. */
   async checkClaimedCall(id: string): Promise<CallCheck> {
-    const cred = this.cfg.credential()
-    if (!cred) return 'wait'
-    const r = await this.get('/v1/calls/' + encodeURIComponent(id), cred, 'hook', 2000, 'manual').catch(() => null)
-    if (r?.status === 404) return { final: 'http_404' }
-    const state = r?.status === 200 ? r.json?.data?.state : null
-    if (['failed', 'cancelled', 'completed', 'expired'].includes(state)) return { final: state }
-    return ['queued', 'accepted', 'running'].includes(state) ? 'open' : 'wait'
+    const call = await this.receiptCallState(id)
+    if (!call) return 'wait'
+    return call.final ? { final: call.state } : 'open'
   }
   /** Validate a delayed delivery. The stable key also covers a restart between recording the line and closing M1's item. */
   async checkWaitingCall(id: string, why: CallWait, thread?: string): Promise<CallCheck> {
@@ -1124,7 +1150,7 @@ export class OnsenClient {
       return { final: `http_${call.status}` }
     }
     if (!call.state) return 'wait'
-    if (!['failed', 'cancelled', 'completed', 'expired'].includes(call.state)) return 'open'
+    if (!terminalCall(call.state)) return 'open'
     if (!thread) {
       this.cfg.log('info', `onsen: waited Call ${id} is ${call.state}. No notice written because no local thread holds the asker.`)
       return { final: call.state }

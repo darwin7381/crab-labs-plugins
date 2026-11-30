@@ -111,7 +111,7 @@ export type MainEnv = {
   /** 002w (D): a tool call of the main went through (its PostToolUse): the daemon meets what it completed (a scheduler receipt) */
   toolDone?: (name: string, input: any, response: string, error: boolean) => void
   /** 002w (D): a tool call of the main the daemon refuses before it runs (a scheduler run completed twice): the hook's deny reason, or null */
-  toolGate?: (name: string, input: any) => string | null
+  toolGate?: (name: string, input: any) => string | null | Promise<string>
   /** lanes-golive (C3): items the main's turn took in (bound: offered and opened a turn, or pulled at a boundary): with lanes on this is the one evidence
    *  that the main has a delivery (the fleet's transcript receipt is not read for it), e.g. a scheduler run's start receipt */
   bound?: (items: Row[]) => void
@@ -1178,12 +1178,14 @@ export function createMain(E: MainEnv) {
         return {}
       }
       case 'PreToolUse': {
+        if (p) {
+          beginTurn(g, p, undefined, b.source); setMain(J().get('main', g.id)!, 'in_turn', { tool_open: String(b.tool_name ?? 'tool') })
+          // The hook's brief names the field this call is about. lanes.ts masks it.
+          openTools.set(g.id, { name: String(b.tool_name ?? 'tool'), input: b.tool_brief ?? b.tool_input ?? null, at: new Date().toISOString() })
+          toolBound.set(g.id, toolSilenceMs(b.tool_timeout_ms, takingItems() ? b.tool_name : undefined))
+        } else if (!takingItems()) return {}
+        { const deny = await E.toolGate?.(String(b.tool_name ?? ''), b.tool_input ?? {}); if (deny) return { deny } }     // 002w (D): refused before it runs
         if (!p) return {}
-        beginTurn(g, p, undefined, b.source); setMain(J().get('main', g.id)!, 'in_turn', { tool_open: String(b.tool_name ?? 'tool') })
-        // WO-148 (item 3; lab: the hook sent tool_input only for a btcc-receipt Bash): the hook's tool_brief, the field the call is about (lanes.ts masks it)
-        openTools.set(g.id, { name: String(b.tool_name ?? 'tool'), input: b.tool_brief ?? b.tool_input ?? null, at: new Date().toISOString() })
-        toolBound.set(g.id, toolSilenceMs(b.tool_timeout_ms, takingItems() ? b.tool_name : undefined))   // the tool's own bound, with a margin
-        { const deny = E.toolGate?.(String(b.tool_name ?? ''), b.tool_input ?? {}); if (deny) return { deny } }     // 002w (D): refused before it runs
         const send = /__send_to_agent$/.test(String(b.tool_name ?? ''))
         let mark: string | undefined, markReplyTo: string | null = null
         // lanes-golive (A5): the WO-99 lines. no_reply is a mail field; a call ends a conversation as the answer to a call (reply_to, auto no_reply);

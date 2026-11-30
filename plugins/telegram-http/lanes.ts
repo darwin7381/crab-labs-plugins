@@ -26,7 +26,7 @@ import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
 import { createMain, mainContext, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { scheduledResult } from './onsen-client.ts'
-import type { HeldCall } from './onsen-receive.ts'
+import { heldDescription, receiptMismatch, type HeldCall } from './onsen-receive.ts'
 import type { CallCheck, CallRef, CallWait, OnsenClient } from './onsen-client.ts'
 import { createEvents, matterKey, owed, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
 import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } from './lanes-topics.ts'
@@ -4133,17 +4133,19 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
   } else if (wall) wallUp({ kind: wall, text: e.wallText ?? '' }, e.runId ?? it.run ?? '?')
   else if (S.wall && e.reachedModel) void wallDown(e.runId ?? it.run ?? '?')
   if (again) return
+  // The new main claim may already be bound before the handing lane's process exits.
+  const laneRefs = refs.filter(r => !itemReceiver?.claims.mainOwnsCall(r.onsen_item_id))
   const explicitlyClosed = e.reason === 'closed' && lane?.close_requested
-  if (explicitlyClosed) itemReceiver?.report(refs, 'reassigned', { note: CLOSED_LANE_NOTE })
+  if (explicitlyClosed) itemReceiver?.report(laneRefs, 'reassigned', { note: CLOSED_LANE_NOTE })
   const outcome = it.stuckRestart ? 'cut' : itemExit === 'normal' ? 'completed' : apiError ? 'error'
     : wall ? (it.keeperProbe ? 'usage_limit_probe' : 'usage_limit') : 'cut'
   if (refs.length && !['normal', 'closed', 'gone'].includes(e.reason)) {
     const limit = outcome === 'usage_limit' || outcome === 'usage_limit_probe'
-    itemReceiver?.report(refs, outcome, { ...(limit ? { retry_after: (lane && keeperForLane(lane))?.resets_at ?? null } : {}),
+    itemReceiver?.report(laneRefs, outcome, { ...(limit ? { retry_after: (lane && keeperForLane(lane))?.resets_at ?? null } : {}),
       ...(it.stuckRestart ? { note: '卡住重開' } : {}), ...(e.halfDone ? { half_done: true } : {}) })
   }
   // A lane that saw its one owed prompt and still ended normally has completed that row.
-  if (e.reason === 'normal') itemReceiver?.report(refs.filter(r => itemReceiver!.claims.wasOwed(r.onsen_item_id)), 'completed')
+  if (e.reason === 'normal') itemReceiver?.report(laneRefs.filter(r => itemReceiver!.claims.wasOwed(r.onsen_item_id)), 'completed')
   releaseScheduleThread(lane, it)                                           // WO-164 point 4: a schedule's run is over: its thread lets the lane go
   const gaveUp = retryable && it.attempts >= MAX_ATTEMPTS
   asWake({ kind: 'lane_exit', rule: gaveUp ? 'exit-failed' : 'exit-owes', urgency: 'ordered', lane: lane?.id ?? it.lane }, () => {   // WO-147
@@ -4151,7 +4153,7 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
     exitRule(lane, it, gaveUp ? failedHandoffText(it) : e.said ?? '', gaveUp ? HANDOVER_RECORD_MAX : 1000)
   })
   // A bound row follows its run's actual exit unless exitRule handed it to main.
-  if (!explicitlyClosed && (e.reason === 'normal' || e.reason === 'closed')) itemReceiver?.report(refs, outcome)
+  if (!explicitlyClosed && (e.reason === 'normal' || e.reason === 'closed')) itemReceiver?.report(laneRefs, outcome)
   callsEnded(lane?.id ?? it.lane, it, e.receipt)
 }
 /** WO-175 (Chiron 02:58Z): the run's work is over (runEnded, past the re-run): the Call of each item it ran ends here — unless the item is the main's now
@@ -6014,17 +6016,12 @@ export function callAnswered(to: string, replyTo: unknown): CallRef | null {
   }
   return null
 }
-function heldDescription(calls: HeldCall[]): string {
-  return calls.map(c => [c.run && 'run ' + c.run, c.call && 'Call ' + c.call].filter(Boolean).join(' / ') || '排程 Item ' + c.item).join('、') || '沒有 Call'
-}
-
 function receiptTarget(session: string, turn: string | undefined, input: { run_id?: unknown; call_id?: unknown }): HeldCall {
   const calls = itemReceiver?.claims.callsInTurn(session, turn) ?? []
   const run = String(input.run_id ?? '').trim(), call = String(input.call_id ?? '').trim()
   const matches = calls.filter(c => (!run || c.run === run) && (call ? c.call === call : c.scheduled))
   if (matches.length === 1 && matches[0]!.call) return matches[0]!
-  const wanted = [run && 'run ' + run, call && 'Call ' + call].filter(Boolean).join('、')
-  throw new Error((wanted ? wanted + ' 不能對應到你手上的一通 Call' : '請寫明 run 或 Call 編號') + '；你手上的是 ' + heldDescription(calls))
+  throw receiptMismatch(calls, run, call)
 }
 
 function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: string; from?: string; no_reply?: boolean; btcc_msg_id?: string; onsen_items?: ItemRef[] }[], source = journal): CallReply | null {
@@ -8339,21 +8336,17 @@ function laneHolds(evId: string): boolean {
  *  a scheduler run is completed once, whoever does it. Asked at the main's PreToolUse of a Bash call that carries ./bin/btcc-receipt complete N: refused when
  *  run N's receipt is already met or being sent, or is a lane's to send (still open on an event the main does not hold); allowed when the main holds it
  *  (handed to it) or no event of the router carries run N (not ours to refuse). The refusal is the hook's deny reason. */
-function mainReceipt(input: { run_id?: unknown; call_id?: unknown; outcome?: unknown; summary?: unknown; happened?: unknown; did?: unknown; promised?: unknown; needs_main?: unknown; steps?: unknown }): string {
-  const run = String(input.run_id ?? '').trim(), turn = mainTurn()
+async function mainReceipt(input: { run_id?: unknown; call_id?: unknown; outcome?: unknown; summary?: unknown; happened?: unknown; did?: unknown; promised?: unknown; needs_main?: unknown; steps?: unknown }): Promise<string> {
+  const run = String(input.run_id ?? '').trim(), call = String(input.call_id ?? '').trim()
   const steps = parseSteps(input.steps)
   if (steps && !Array.isArray(steps)) throw new Error(steps.why)
   const text = [input.summary, input.happened, input.did, input.promised, input.needs_main].filter(v => typeof v === 'string').join(' ')
   const result = scheduledResult(btccOutcome(input.outcome).replaceAll('-', '_'), stripMarkup(text), steps)
-  const session = mainSessionId()
-  if (!turn && run && !input.call_id && session && itemReceiver?.claims.recordLateMainResult(run, session, result))
-    return 'Call result queued for scheduler run ' + run + '.'
-  const target = receiptTarget('main', turn?.prompt, input)
-  if (!itemReceiver!.claims.recordTurnResult(target.item, turn!.prompt, result)) throw new Error('無法記錄 Call ' + target.call + ' 的回執')
+  const target = await itemReceiver!.claims.recordMainReceipt(mainTurn()?.prompt, run, call, result)
   return target.run ? 'Call result queued for scheduler run ' + target.run + '.' : 'Call result queued for Call ' + target.call + '.'
 }
 
-export function mainToolGate(name: string, input: any): string | null {
+export function mainToolGate(name: string, input: any): string | null | Promise<string> {
   if (name !== 'Bash' || !events) return null
   const command = String(input?.command ?? '')
   const receipts = receiptCliRequests(command, 0, takingItems())
@@ -8362,7 +8355,7 @@ export function mainToolGate(name: string, input: any): string | null {
     // A shell wrapper still carries the same run, outcome and note.
     const receipt = receipts[0]!
     if (receipts.length !== 1 || !receipt.standalone) return '請單獨執行 btcc-receipt complete，或使用 receipt 工具提交回執。'
-    try { return mainReceipt(receipt) } catch (e) { return (e as Error).message }
+    return mainReceipt(receipt).catch((e: Error) => e.message)
   }
   const runs = new Set(receipts.map(r => r.run_id))
   for (const run of runs) {       // 1.41.1: a mention is not a call (Chiron mail #11236)
@@ -8476,7 +8469,7 @@ export function mainToolDefs(): any[] {
     { name: 'peer_hold', description: '[lanes · main only] Put a peer agent on hold: ALL its events go to the ledger only (no lane, no reply, nothing woken) until the time runs out or the hold is lifted. Use it when you have decided not to answer an agent. The hold shows in the digest. minutes: how long; until_lifted: true to hold until it is lifted (peer_hold again with minutes 0, or Joey /lanes release <peer>).',
       inputSchema: { type: 'object', properties: { peer: { type: 'string', description: 'the agent name, e.g. cain' }, minutes: { type: 'number', description: 'minutes to hold; 0 lifts the hold' }, until_lifted: { type: 'boolean', description: 'true: hold until it is lifted' }, reason: { type: 'string', description: 'why (one line)' } }, required: ['peer', 'reason'] } },
     COMMITMENT_DONE_TOOL,
-    ...(takingItems() ? [{ ...laneReceiptTool(LANE_TOOLS.find(t => t.name === 'receipt')!), description: 'Submit the result of a scheduler run held by the main in this turn. Include outcome and summary. Specify run_id or call_id when the turn holds multiple scheduled Calls.' }] : []),
+    ...(takingItems() ? [{ ...laneReceiptTool(LANE_TOOLS.find(t => t.name === 'receipt')!), description: 'Submit outcome and summary for an open Call held by the main. Use run_id or call_id to name work from any turn, including a lane handoff. If several Calls are eligible, specify which one.' }] : []),
     { name: 'lane_close', description: '[lanes · main only] Close a lane. Its pending Onsen Items return to the main with a note.', inputSchema: { type: 'object', properties: { lane_id: { type: 'string' } }, required: ['lane_id'] } },
     { name: 'ledger_query', description: LEDGER_QUERY_DESCRIPTION,
       inputSchema: { type: 'object', properties: {

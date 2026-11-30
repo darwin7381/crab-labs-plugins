@@ -16,6 +16,13 @@ export const itemIds = (refs: ItemRef[]) => refs.map(r => r.onsen_item_id)
 
 export type RetryDelivery = (id: string) => void | Promise<void>
 export type HeldCall = { item: string; call?: string; run?: string; scheduled: boolean }
+export function heldDescription(calls: HeldCall[]): string {
+  return calls.map(c => [c.run && 'run ' + c.run, c.call && 'Call ' + c.call].filter(Boolean).join(' / ') || '排程 Item ' + c.item).join('、') || '沒有 Call'
+}
+export function receiptMismatch(calls: HeldCall[], run: string, call: string): Error {
+  const wanted = [run && 'run ' + run, call && 'Call ' + call].filter(Boolean).join('、')
+  return new Error((wanted ? wanted + ' 不能對應到你手上的一通 Call' : '請寫明 run 或 Call 編號') + '；你手上的是 ' + heldDescription(calls))
+}
 export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
   blocked(): boolean
@@ -24,13 +31,14 @@ export type ClaimStore = {
   reservePeerResultKey?(id: string, claim: string): string | undefined
   receipt?(id: string): string
   callsInTurn(session: string, turn?: string): HeldCall[]
+  mainOwnsCall(id: string): boolean
   owns(id: string, offerVersion?: number): boolean
   handbackInTurn(session: string): boolean
   inSession(id: string): boolean
   completed(id: string): boolean
   waitingForMainCall(id: string): boolean
   checkMainCall(id: string, retry?: RetryDelivery): Promise<'open' | 'wait' | { final: string; note: string }>
-  recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean
+  recordMainReceipt(turn: string | undefined, run: string, call: string, result: ItemResultLine['body']['result']): Promise<HeldCall>
   recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean
   taken(row: InboxItem, ref: ItemRef, forMain?: boolean): void
