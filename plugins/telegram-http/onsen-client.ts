@@ -530,7 +530,7 @@ export class OnsenClient {
   readonly fastStats = { sent: 0, failed: 0 }
   private interval: ReturnType<typeof setInterval> | null = null
   private backoffMs = 0
-  private freshConnectionsUntil = 0
+  private useFreshConnections = false
   private nextTryAt = 0
   private credWarnAt = 0
   private appendWarnAt = 0
@@ -947,16 +947,16 @@ export class OnsenClient {
         return Promise.reject(new Error('waiting for take confirmation'))
     }
     return this.withConnectionRecovery(() => (this.cfg.fetch ?? fetch)(url,
-      performance.now() < this.freshConnectionsUntil ? { ...init, keepalive: false } : init), init.signal)
+      this.useFreshConnections ? { ...init, keepalive: false } : init), init.signal)
   }
 
   private async withConnectionRecovery<T>(operation: () => Promise<T>, signal?: AbortSignal | null): Promise<T> {
     try { return await operation() }
     catch (err) {
-      // Resetting a peek deliberately aborts it. A network failure or deadline can leave other sockets
-      // in Bun's pool half-open. Use fresh connections for a minute, including after the first success.
+      // A cursor reset deliberately aborts its peek. After a transport failure Bun can still select
+      // other half-open sockets over a minute later. Keep this client off that pool.
       const cancelled = signal?.aborted ? signal.reason?.name !== 'TimeoutError' : err instanceof Error && err.name === 'AbortError'
-      if (!cancelled) this.freshConnectionsUntil = performance.now() + 60_000
+      if (!cancelled) this.useFreshConnections = true
       throw err
     }
   }

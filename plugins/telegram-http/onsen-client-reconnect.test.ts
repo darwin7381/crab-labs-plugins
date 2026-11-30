@@ -59,12 +59,12 @@ test.each(['headers', 'body'])('mention and send use live sockets after a write 
   }
 })
 
-test('pooling survives a cancelled peek and HTTP refusals and resumes after network recovery', async () => {
-  const c = client(1), reuse: Array<boolean | undefined> = []
+test('only transport failures retire the pool and a later success cannot revive its stale sockets', async () => {
+  const c = client(1), pooled: boolean[] = []
   let now = 1000
   const clock = spyOn(performance, 'now').mockImplementation(() => now)
   c.cfg.fetch = (async (url, init) => {
-    reuse.push(init?.keepalive)
+    pooled.push(init?.keepalive !== false)
     init?.signal?.throwIfAborted()
     if (String(url).endsWith('/offline')) throw new TypeError('connection refused')
     return new Response(null, { status: 403 })
@@ -75,11 +75,9 @@ test('pooling survives a cancelled peek and HTTP refusals and resumes after netw
     expect((await c.request('GET', '/refusal'))?.status).toBe(403)
     await expect(c.request('GET', '/offline')).rejects.toThrow('connection refused')
     await c.request('GET', '/first')
-    now += 59_999
+    now += 120_000
     await c.request('GET', '/second')
-    now += 1
-    await c.request('GET', '/healthy')
-    expect(reuse).toEqual([undefined, undefined, undefined, false, false, undefined])
+    expect(pooled).toEqual([true, true, true, false, false])
   } finally {
     clock.mockRestore()
     c.stop()
