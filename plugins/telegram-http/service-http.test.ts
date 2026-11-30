@@ -1,6 +1,6 @@
-import net from 'node:net'
-import { expect, spyOn, test } from 'bun:test'
+import { expect, test } from 'bun:test'
 import { serviceFetch } from './service-http.ts'
+import { ipv4Handoff } from './test-fixtures/ipv4-handoff.ts'
 
 test('three consecutive transport failures retire only that origin; an accepted write finishes once', async () => {
   const resets: string[] = []
@@ -91,29 +91,36 @@ test('a redirected POST follows fetch semantics without forwarding origin creden
   } finally { await Promise.all([source.stop(true), dest.stop(true)]) }
 })
 
-test('AAAA first with the IPv6 route blocked: the first POST reaches IPv4 once', async () => {
-  const candidates: string[] = [], received: string[] = []
-  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
-    received.push(await req.text())
+test('an IPv4 lease change blackholes established sockets while new dials to the same listener work', async () => {
+  const logs: string[] = [], writes: string[] = []
+  const send = serviceFetch((_, line) => logs.push(line))
+  const warm = Promise.withResolvers<void>()
+  const ports = new Set<number>()
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req, srv) {
+    if (new URL(req.url).pathname === '/warm') {
+      ports.add(srv.requestIP(req)!.port)
+      if (ports.size === 5) warm.resolve()
+      await warm.promise
+    } else if (req.method === 'POST') writes.push(await req.text())
     return new Response('ok')
   } })
-  // Supply both DNS records in memory. node:net checks these routes before
-  // dialing, so the only socket opened by this test is to 127.0.0.1.
-  const routes = new net.BlockList()
-  routes.check = (_address, family) => { candidates.push(String(family)); return family === 'ipv6' }
-  const connect = net.connect
-  const dial = spyOn(net, 'connect').mockImplementationOnce((opts: any) => connect({
-    ...opts, host: '127.1', blockList: routes,
-    lookup(_host, options, cb) {
-      expect(opts.autoSelectFamily).toBe(true)
-      expect(options.all).toBe(true)
-      cb(null, [{ address: '::ffff:127.0.0.1', family: 6 }, { address: '127.0.0.1', family: 4 }])
-    },
-  }))
+  const proxy = await ipv4Handoff(server.port!)
   try {
-    const response = await serviceFetch()('http://127.0.0.1:' + server.port, { method: 'POST', body: 'one reply', signal: AbortSignal.timeout(2000) })
-    expect(await response.text()).toBe('ok')
-    expect(candidates).toEqual(['ipv6', 'ipv4'])
-    expect(received).toEqual(['one reply'])
-  } finally { dial.mockRestore(); await server.stop(true) }
+    await Promise.all(Array.from({ length: 5 }, () =>
+      send(proxy.url + '/warm', { signal: AbortSignal.timeout(3000) }).then(r => r.text())))
+    expect(proxy.changeLease()).toBe(5)
+    // A fresh client can already reach the same origin. Leave two idle old sockets
+    // unexercised: replacing just the three individually timed-out sockets is insufficient.
+    expect(await (await serviceFetch()(proxy.url, { signal: AbortSignal.timeout(2000) })).text()).toBe('ok')
+    const failures = await Promise.allSettled(Array.from({ length: 3 }, () =>
+      send(proxy.url, { method: 'POST', body: 'old', signal: AbortSignal.timeout(250) })))
+    expect(failures.map(r => r.status === 'rejected' && r.reason.name)).toEqual(Array(3).fill('TimeoutError'))
+    expect(proxy.silentPorts.size).toBe(3)
+    expect(logs).toEqual([expect.stringContaining('failures=3 error=TimeoutError')])
+    expect(await (await send(proxy.url, { method: 'POST', body: 'first after reset', signal: AbortSignal.timeout(2000) })).text()).toBe('ok')
+    expect(writes).toEqual(['first after reset'])
+    const end = performance.now() + 2000
+    while (proxy.oldOpen() && performance.now() < end) await Bun.sleep(10)
+    expect(proxy.oldOpen()).toBe(0)
+  } finally { warm.resolve(); await proxy.stop(); await server.stop(true) }
 })

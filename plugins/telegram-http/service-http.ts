@@ -9,8 +9,9 @@ export type HttpFetch = (url: string | URL, init?: RequestInit) => Promise<Respo
 export type HttpLog = (level: 'info' | 'warn', line: string) => void
 export const stderrLog: HttpLog = (level, line) => console.error(`[${level}] ${line}`)
 
-// A single dropped idle socket is normal. Three consecutive transport failures
-// retire the pool early in a sustained outage without churning it on one bad dial.
+// After a DHCP change several idle sockets can still have the old local IPv4.
+// A single dropped socket is normal. Three consecutive failures retire even
+// the idle connections the application has not tried yet.
 const RESET_AFTER = 3
 const NETWORK_CODES = /^(?:E(?:CONNREFUSED|CONNRESET|CONNABORTED|PIPE|TIMEDOUT|HOSTUNREACH|HOSTDOWN|NETUNREACH|NETDOWN|NETRESET|ADDRNOTAVAIL|AI_AGAIN|NOTFOUND)|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT))$/
 function networkCode(error: Error): string | undefined {
@@ -26,11 +27,8 @@ function networkCode(error: Error): string | undefined {
 }
 
 function newAgent(): Dispatcher {
-  // Ask node:net to try the other address family if the first route is unusable.
-  // This happens while dialing, before any request bytes are written.
-  const options = { autoSelectFamily: true }
   return process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY
-    ? new EnvHttpProxyAgent(options) : new Agent(options)
+    ? new EnvHttpProxyAgent() : new Agent()
 }
 
 // Count completed exchanges, including a disconnect in the response body. Any HTTP
