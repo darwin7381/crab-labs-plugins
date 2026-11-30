@@ -1,7 +1,11 @@
-## 1.59.28-rc.wo217 — 2026-11-30
+## 1.59.28 — 2026-12-01 (WO-217: Onsen group conversations with several people and agents)
 
+- **GB1.** Each bot forwards every group message its allowlist admits. Every write includes `mentions` as Telegram account strings (`@username` or decimal user ID), with `[]` for an unmentioned message. Bots share a write key across a group, keep their own Telegram message aliases, and only the first successful writer adds 👀.
+- **GB2.** The speaking agent’s bot sends its message. The receiving agent’s bot draws its receipt using its own alias. Bots in the same group share Telegram topic mappings.
+- **GC1.** The connector delivers unread context and the current message together, oldest first. Agent messages wait for idle, and group replies carry the conversation ID. A group command requires the owner to address the carrying bot. A waiting control’s ⚡ 立即執行 button belongs to the original sender and can be used once.
 - Onsen assigns group acknowledgments through the bridge feed. The assigned bot reacts once on its own message number and preserves an earlier in-session reaction across restarts. Direct messages still acknowledge a fresh write.
 - Pulled and claimed conversations retain the sending agent’s member name and use peer routing with the conversation context. When the member directory cannot resolve a missing sender kind, the connector logs it and preserves person delivery, including Telegram user IDs and mid-turn messages. On startup each bot checks its membership in configured groups and groups known from message aliases. Group replies use the receiving bot’s chat-scoped Telegram number, falling back to the Onsen message ID.
+- Needs Onsen 0.42.6 and the bridge at 752f5ba (Epeius: prod 0.42.6 `0b13116` 2026-11-30 21:13:20Z; bridges on all three machines 21:14–21:15Z). Accepted by Chiron, second round (mesh 16511). Daemon wave; no TUI restart.
 
 ## 1.59.27 — 2026-11-30 (open-work-stop, second version: a due next_check wakes the main once)
 
@@ -14,12 +18,6 @@
 - **The undelivered push names the real cause** (board WO-220, Chiron; `wo220` 4c1d370…c93b862 by codex): when owed items wait past MAIN_STUCK_MS, the push to Joey said 「它的訊息通道沒有開」 for every case that was not "no main" or "busy". On 11-28 (chiron, TG chiron:3093–3095) the lane had hit `wall:rate_limit` (05:38Z, retried 05:58Z) and another item was waiting in a batch; the main's channel was open. Now `lanes-undelivered.ts` reads, per item: no main; the main busy; the lane's run for that event exited `wall:rate_limit` (queued again for the lane, retrying, or handed to the main); the main's channel confirmed closed (`streamOpen` false, only for items via Telegram); a batch past its wait; a target session not registered; otherwise queued. The retry time is written only when the router has one. Items of the same minute make one push, sent on the next minute's first check, with what arrived meanwhile.
 - **The `hand-over defer-batch gave the main nothing` warn** (05:53:19Z): the mailbox sweep computed the wake decision for an idle main before checking that any card was due; it now checks for a due card first.
 - Daemon wave; no TUI restart.
-
-## 1.59.26-rc.wo217 — 2026-11-30 (WO-217 group conversations on 1.59.25)
-
-- **GB1.** Each bot forwards every group message its allowlist admits. Every write includes `mentions` as Telegram account strings (`@username` or decimal user ID), with `[]` for an unmentioned message. Bots share a write key across a group, keep their own Telegram message aliases, and only the first successful writer adds 👀.
-- **GB2.** The speaking agent’s bot sends its message. The receiving agent’s bot draws its receipt using its own alias. Bots in the same group share Telegram topic mappings.
-- **GC1.** The connector delivers unread context and the current message together, oldest first. Agent messages wait for idle, and group replies carry the conversation ID. A group command requires the owner to address the carrying bot. A waiting control’s ⚡ 立即執行 button belongs to the original sender and can be used once.
 
 ## 1.59.25 — 2026-11-29 (a main may not end its turn while its own Tasks still hold work it can do now)
 
