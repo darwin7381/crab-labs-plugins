@@ -86,6 +86,7 @@ import { parseFleetConfig } from './fleet-config.ts'
 import * as Lanes from './lanes.ts'
 import { topicLink } from './lanes-topics.ts'
 import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
+import { serviceFetch } from './service-http.ts'
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities } from './entities.ts'
 import { FORWARDERS, bearerIdentity, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
@@ -210,6 +211,8 @@ function log(level: 'info' | 'warn' | 'error', msg: string): void {
   try { appendFileSync(LOG_FILE, line) } catch {}
   try { process.stderr.write(line) } catch {}
 }
+
+const fleetFetch = serviceFetch(log)
 
 // Auto-reclaim pre-1.11.1 bloat on EVERY daemon start — so operators need NO manual
 // cleanup script (2026-07-03 Joey: "其他台機器都不用另外特別輸入腳本…否則哪有人會注意到").
@@ -356,7 +359,7 @@ const ONSEN_AGENT = Onsen.agentName(process.env, process.env.AGENT_WORKSPACE_DIR
  *  (the agent-inbox daemon's when a lane takes a scheduled run, the main's M1 bind) are off then: the Call's `running` is the start receipt BTCC reads */
 const CALL_STATE = Lanes.LANES_ON && Onsen.recordFor(process.env, ONSEN_AGENT) && Onsen.callStateOn(process.env, ONSEN_AGENT)
 const ONSEN_CRED_FILE = (process.env.ONSEN_CREDENTIAL_FILE ?? '').trim() || join(process.env.AGENT_WORKSPACE_DIR ?? dirname(STATE_DIR), '.agent-inbox-state', 'mesh-credential')
-const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
+const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fetch: fleetFetch, fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
   dir: join(STATE_DIR, 'onsen'), base: Onsen.onsenBase(process.env), agent: ONSEN_AGENT, record: Onsen.recordFor(process.env, ONSEN_AGENT),
   credential: () => readCredentialFile(ONSEN_CRED_FILE), credentialWhere: ONSEN_CRED_FILE, log,
   joeyChat: () => { try { return String(loadAccess().allowFrom[0] ?? '') } catch { return '' } },
@@ -2116,7 +2119,7 @@ function maybeAutoAckScheduled(runId: string | undefined): void {
     if (autoAckedRuns.has(rid)) return
     autoAckedRuns.add(rid)
     if (autoAckedRuns.size > 500) autoAckedRuns.clear()  // unbounded-growth guard
-    void fetch(`${BTCC_API_BASE}/api/scheduler/runs/${rid}/ack`, {
+    void fleetFetch(`${BTCC_API_BASE}/api/scheduler/runs/${rid}/ack`, {
       method: 'POST',
       headers: meshAuth(),
       signal: AbortSignal.timeout(6000),
@@ -2138,7 +2141,7 @@ const onsenReq = ONSEN_PULL_ON || ONSEN_SEND_ON ? (() => {
   // WO-212 bench V0 (Chiron's sub-agent 02:43Z): with ONSEN_CREDENTIAL_FILE named (the lab's LAB_ONSEN=bench), the inbox's own pull/send signs with that
   // file too, as the Telegram daemon's client does (:353); before, it sent the production mesh credential to the bench (401). Unset: as before
   const inboxCred = (process.env.ONSEN_CREDENTIAL_FILE ?? '').trim() ? () => readCredentialFile(ONSEN_CRED_FILE) : () => readOwnCredential(STATE_DIR)
-  const c = new Onsen.OnsenClient({ dir: join(STATE_DIR, 'onsen'), base: ONSEN_INBOX_BASE, agent: INBOX_SELF, record: false, credential: inboxCred, log })
+  const c = new Onsen.OnsenClient({ fetch: fleetFetch, dir: join(STATE_DIR, 'onsen'), base: ONSEN_INBOX_BASE, agent: INBOX_SELF, record: false, credential: inboxCred, log })
   return (m: 'GET' | 'POST', path: string, b?: unknown, t?: number) => c.request(m, path, b, t)
 })() : null
 const onsenPuller: OnsenPuller | null = ONSEN_PULL_ON && onsenReq && onsenInbox ? new OnsenPuller({ takeEnabled: ONSEN_TAKE_ON, req: onsenReq, base: ONSEN_INBOX_BASE, inbox: onsenInbox,
@@ -2180,7 +2183,7 @@ function fileHeld(claimed: string, relay: string, text: string, reason: string):
   const named = claimedIdentity(claimed)
   const shown = named === claimed ? text : `[claimed as: ${claimed.slice(0, 80)}]
 ${text}`
-  void fetch(`${BTCC_API_BASE}/api/comms/quarantine`, {
+  void fleetFetch(`${BTCC_API_BASE}/api/comms/quarantine`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...auth },
     body: JSON.stringify({ to_agent: INBOX_SELF, claimed_from: named.slice(0, 64), text: shown.slice(0, 4000), reason, relay }),
@@ -2203,7 +2206,7 @@ log('info', `mail: ${MAIL_ONSEN ? 'Onsen (/api/onsen/mail, MAIL_ONSEN=1)' : 'BTC
 async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; json: any }> {
   const url = mailUrl(path)
   if (!url) return { status: 503, json: { detail: 'BTCC_API_BASE is not configured on this machine' } }
-  const r = await fetch(url, {
+  const r = await fleetFetch(url, {
     method,
     headers: { 'Content-Type': 'application/json', 'User-Agent': `agent-inbox/${INBOX_SELF}`, ...meshAuth() },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -2222,7 +2225,7 @@ const FEED_ONSEN = (process.env.FEED_ONSEN ?? '') === '1'
 log('info', `feed: ${FEED_ONSEN ? 'Onsen (/api/onsen/feed, FEED_ONSEN=1)' : 'Fleet Core (/api/feed)'}`)
 async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = 10000): Promise<{ status: number; json: any }> {
   try {
-    const r = await fetch(`${FLEET_CORE_BASE}${feedPath(path, FEED_ONSEN)}`, {
+    const r = await fleetFetch(`${FLEET_CORE_BASE}${feedPath(path, FEED_ONSEN)}`, {
       method,
       headers: { 'Content-Type': 'application/json', 'User-Agent': `agent-inbox/${INBOX_SELF}`, ...meshAuth() },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -2434,7 +2437,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   if (target === 'joey' || target === 'joey (btcc)') {
     if (!BTCC_API_BASE) return 'send to joey FAILED: "joey" is a log-only target and BTCC_API_BASE is not configured on this machine — nothing was sent. Use reply to tell Joey directly.'
     try {
-      const r = await fetch(`${BTCC_API_BASE}/api/comms/log`, {
+      const r = await fleetFetch(`${BTCC_API_BASE}/api/comms/log`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2464,7 +2467,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   let opWarn = ''
   let held = ''
   if (BTCC_API_BASE) try {
-    const lr = await fetch(`${BTCC_API_BASE}/api/comms/log`, {
+    const lr = await fleetFetch(`${BTCC_API_BASE}/api/comms/log`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -2503,7 +2506,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // keeps payload.turn_id, a string of 1–120); not in the BTCC row. The main's sends with lanes off carry none: its inbox daemon has no tg daemon to ask
   if (pushUrl) {
     try {
-      const r = await fetch(pushUrl, {
+      const r = await fleetFetch(pushUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2536,7 +2539,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // settle the delivery status on the minted row (best effort)
   if (msgId != null) {
     try {
-      void fetch(`${BTCC_API_BASE}/api/comms/log-status`, {
+      void fleetFetch(`${BTCC_API_BASE}/api/comms/log-status`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -3033,7 +3036,7 @@ async function dutyAlert(a: { node: string; chart: string; severity: string; val
   const token = (process.env.CHANNEL_INJECT_TOKEN ?? '').trim()
   if (!BTCC_API_BASE || !token) return 'not sent: this daemon has no BTCC alert token (CHANNEL_INJECT_TOKEN) or no BTCC_API_BASE'
   try {
-    const r = await fetch(`${BTCC_API_BASE}/api/alerts/ingest`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Alert-Token': token },
+    const r = await fleetFetch(`${BTCC_API_BASE}/api/alerts/ingest`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Alert-Token': token },
       body: JSON.stringify({ source: 'duty-officer', ...a }), signal: AbortSignal.timeout(10_000) })
     return `HTTP ${r.status}`
   } catch (e) { return `failed: ${String(e).slice(0, 120)}` }
@@ -3157,7 +3160,7 @@ if (isControlEnabled() || isRoamerEnabled()) {
       const url = mailUrl('/api/mesh/mail/send')
       if (!url) return 'BTCC_API_BASE is not configured on this machine'
       try {
-        const r = await fetch(url, {
+        const r = await fleetFetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'User-Agent': 'duty-officer', Authorization: `Bearer ${cred}` },
           body: JSON.stringify({ to: to || DUTY_RULINGS_TO, title, body, no_reply: true }),
@@ -4359,7 +4362,7 @@ if (Lanes.LANES_ON) {
       schedulerCall: async (runId, action, outcome, note) => {
         if (!BTCC_API_BASE) return 'BTCC_API_BASE not set'
         try {
-          const r = await fetch(`${BTCC_API_BASE}/api/scheduler/runs/${runId}/${action}`, {
+          const r = await fleetFetch(`${BTCC_API_BASE}/api/scheduler/runs/${runId}/${action}`, {
             method: 'POST', headers: { 'Content-Type': 'application/json', ...meshAuth() },
             // 1.41.1: BTCC's outcomes are ok | nothing-to-do | failed. Receipt note (btcc-ack-auth): the line is `note` (bt-control-center scheduler.py complete_run reads note only)
             body: JSON.stringify(action === 'complete' ? { outcome: outcome ?? 'ok', ...(note ? { note } : {}) } : {}),
@@ -4376,7 +4379,7 @@ if (Lanes.LANES_ON) {
         if (!BTCC_API_BASE) return 'BTCC_API_BASE not set'
         const machine = machineName()
         try {
-          const r = await fetch(`${BTCC_API_BASE}/api/fleet/main-registry`, {
+          const r = await fleetFetch(`${BTCC_API_BASE}/api/fleet/main-registry`, {
             method: 'POST', headers: { 'Content-Type': 'application/json', ...meshAuth() }, body: JSON.stringify({ machine, ...a }), signal: AbortSignal.timeout(6000) })
           return `HTTP ${r.status}${r.ok ? '' : ` ${(await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200)}`}`
         } catch (e) { return `failed: ${e}` }
@@ -5000,7 +5003,7 @@ async function deliverInbound(body: InboundBody | null, verdict: Verdict, o: { h
 }
 async function logPeerArrival(row: Record<string, unknown>): Promise<number | undefined> {
   if (!BTCC_API_BASE) return
-  const r = await fetch(`${BTCC_API_BASE}/api/comms/log`, { method: 'POST',
+  const r = await fleetFetch(`${BTCC_API_BASE}/api/comms/log`, { method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(process.env.CHANNEL_INJECT_TOKEN ? { 'X-Alert-Token': process.env.CHANNEL_INJECT_TOKEN } : {}), ...meshAuth() },
     body: JSON.stringify({ ...row, to_agent: INBOX_SELF }), signal: AbortSignal.timeout(6000) }).catch(() => null)
   if (r?.ok) { const j = await r.json().catch(() => ({})) as { id?: number }; return j.id }

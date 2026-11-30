@@ -23,6 +23,7 @@
 // Read-only: the only commands are the listings session-finder.ts allows (`claude agents --json`, `tmux list-panes`, `ps -o pid=,ppid=
 // -A`); everything else it reads is files and the daemons' /healthz. It never sends a key, never starts, stops, signals or restarts
 // anything. The credential goes only to Onsen and is never logged.
+import { serviceFetch, type HttpFetch } from '../service-http.ts'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -269,7 +270,7 @@ export function buildRecords(sessions: FoundSession[], tg: Set<string>, names: M
 
 export class Onsen {
   private tok: { mtime: number; value: string | null } = { mtime: -1, value: null }
-  constructor(readonly base: string, readonly credentialFile: string, readonly timeoutMs: number, readonly fetchImpl: typeof fetch = fetch) {}
+  constructor(readonly base: string, readonly credentialFile: string, readonly timeoutMs: number, readonly fetchImpl: HttpFetch = serviceFetch()) {}
   /** the credential, read again when the file changes; null when missing or not a mesh credential. Never logged. */
   token(): string | null {
     try {
@@ -337,7 +338,7 @@ export class Host {
       const table = await processParents(this.cfg.finder)
       return (pid: number) => table.has(pid)
     })
-    this.onsen = new Onsen(cfg.base, cfg.credentialFile, cfg.requestTimeoutMs, this.fetchImpl)
+    this.onsen = new Onsen(cfg.base, cfg.credentialFile, cfg.requestTimeoutMs, deps.fetch ?? serviceFetch(this.logf))
   }
 
   /** a log line; the same message at most once in 5 minutes */

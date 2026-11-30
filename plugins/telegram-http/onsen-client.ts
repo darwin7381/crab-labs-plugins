@@ -25,6 +25,7 @@
 //     /messages/<id>/delivery) go through the same spool, in order; 409 (already delivered) is settled, not rejected.
 // The credential (the agent's mesh credential, read from the agent-inbox daemon's state dir) is never logged, printed or written anywhere.
 
+import { serviceFetch, type HttpFetch } from './service-http.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
@@ -350,7 +351,7 @@ export type OnsenConfig = {
   /** where the credential is expected (for the one warning an hour; never its content) */
   credentialWhere?: string
   log: Log
-  fetch?: typeof fetch
+  fetch?: HttpFetch
   intervalMs?: number
   maxBackoffMs?: number
   rotateBytes?: number
@@ -477,14 +478,15 @@ export class OnsenClient {
   /** 1.58.32: the records Onsen refused for good (a 4xx; also counted in `rejected`) and the last of them; /healthz onsen.skipped */
   readonly skipped = { count: 0, last: null as (SkippedInfo & { at: string; key: string }) | null }
 
+  private readonly f: HttpFetch
   constructor(readonly cfg: OnsenConfig) {
+    this.f = cfg.fetch ?? serviceFetch(cfg.log)
     this.spool = join(cfg.dir, 'spool.jsonl')
     this.spoolOld = join(cfg.dir, 'spool.1.jsonl')
     this.cursorFile = join(cfg.dir, 'cursor.json')
     this.rejected = join(cfg.dir, 'rejected.jsonl')
     this.linesFile = join(cfg.dir, 'lines.json')
   }
-  private get f(): typeof fetch { return this.cfg.fetch ?? fetch }
 
   // ---------------------------------------------------------------- recording (the send path: never throws, never waits)
   recordMessage(item: OnsenItem): void { this.append({ k: 'm', r: item }) }

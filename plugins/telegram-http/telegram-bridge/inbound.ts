@@ -416,7 +416,7 @@ export class Poller {
     const att = body.attachments[0]
     if (att?.client_ref && !e.cache.fileDone) {
       if (!e.cache.got) {
-        const got = await telegramFile({ fileId: att.client_ref, size: att.bytes ?? undefined, getFile: id => a.tg.getFile(id), fileUrl: p => a.tg.fileUrl(p) })
+        const got = await telegramFile({ fileId: att.client_ref, size: att.bytes ?? undefined, getFile: id => a.tg.getFile(id), fileUrl: p => a.tg.fileUrl(p), fetch: a.tg.fetch })
         if ('why' in got) {
           this.d.log('warn', `${a.member}: the file of tg:${m.message_id} is not stored in Onsen: ${got.why}; written with its name and Telegram id only`)
           e.cache.fileDone = true; e.cache.notStored = true

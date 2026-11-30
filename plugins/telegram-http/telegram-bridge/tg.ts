@@ -8,6 +8,8 @@
 // the call fails with TgTimeout, which says the message MAY have been delivered (the bridge does not send that part again). getUpdates gets its
 // long-poll time plus 15 s.
 
+import { serviceFetch, type HttpFetch, type HttpLog } from '../service-http.ts'
+
 export const scrub = (s: string): string => s.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<token>')
 export const errText = (e: unknown): string => scrub((e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ')).slice(0, 300)
 
@@ -24,7 +26,7 @@ export class TgTimeout extends Error {
   }
 }
 
-export type TgOptions = { apiRoot?: string; fetch?: typeof fetch; sendTimeoutMs?: number; uploadTimeoutMs?: number; callTimeoutMs?: number }
+export type TgOptions = { apiRoot?: string; fetch?: HttpFetch; log?: HttpLog; sendTimeoutMs?: number; uploadTimeoutMs?: number; callTimeoutMs?: number }
 const SENDS = new Set(['sendMessage', 'sendRichMessage', 'sendChatAction', 'editMessageText', 'editMessageReplyMarkup', 'setMessageReaction',
   'createForumTopic', 'editForumTopic', 'pinChatMessage', 'deleteMessage', 'answerCallbackQuery'])
 const UPLOADS = new Set(['sendPhoto', 'sendDocument'])
@@ -32,11 +34,11 @@ const UPLOADS = new Set(['sendPhoto', 'sendDocument'])
 export class Tg {
   readonly #token: string
   readonly apiRoot: string
-  private f: typeof fetch
+  readonly fetch: HttpFetch
   constructor(token: string, readonly o: TgOptions = {}) {
     this.#token = token
     this.apiRoot = (o.apiRoot ?? 'https://api.telegram.org').replace(/\/+$/, '')
-    this.f = o.fetch ?? fetch
+    this.fetch = o.fetch ?? serviceFetch(o.log)
   }
   /** the bot's numeric id (the part before the colon; not secret) */
   get botId(): string { return this.#token.split(':')[0] ?? '' }
@@ -46,19 +48,17 @@ export class Tg {
     return this.o.callTimeoutMs ?? 30_000
   }
   private async go(method: string, init: RequestInit, boundMs: number, outer?: AbortSignal): Promise<any> {
-    const ac = new AbortController()
-    const onOuter = () => ac.abort()
-    outer?.addEventListener('abort', onOuter)
-    const t = setTimeout(() => ac.abort(), boundMs)
+    const deadline = AbortSignal.timeout(boundMs)
+    const signal = outer ? AbortSignal.any([outer, deadline]) : deadline
     let data: any
     try {
-      const r = await this.f(`${this.apiRoot}/bot${this.#token}/${method}`, { ...init, signal: ac.signal })
+      const r = await this.fetch(`${this.apiRoot}/bot${this.#token}/${method}`, { ...init, signal })
       try { data = await r.json() } catch { data = { ok: false, error_code: r.status, description: `HTTP ${r.status}` } }
     } catch (e) {
-      if (ac.signal.aborted && !outer?.aborted) throw new TgTimeout(method, boundMs)
+      if (deadline.aborted && !outer?.aborted) throw new TgTimeout(method, boundMs)
       if (outer?.aborted) throw new Error(`${method}: aborted`)
       throw new Error(scrub(`${method}: ${errText(e)}`))
-    } finally { clearTimeout(t); outer?.removeEventListener('abort', onOuter) }
+    }
     if (!data?.ok) throw new TgError(method, Number(data?.error_code ?? 0), String(data?.description ?? 'unknown error'), data?.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
     return data.result
   }

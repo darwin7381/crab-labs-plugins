@@ -46,6 +46,7 @@
 //             symlink (one login, one refresh token; Codex writes through the link and locks auth.lock, linked too). `--setup` makes it.
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
+import { serviceFetch } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
@@ -222,7 +223,7 @@ export type Answer = { status: number; json: any } | null
 export class Onsen {
   private tok: { mtime: number; value: string | null } = { mtime: -1, value: null }
   readonly origin: string
-  constructor(readonly base: string, readonly credentialFile: string) { this.origin = new URL(base).origin }
+  constructor(readonly base: string, readonly credentialFile: string, private readonly fetch = serviceFetch()) { this.origin = new URL(base).origin }
   /** the credential (re-read when the file changes); null when it is missing or not a mesh credential. Never logged. */
   token(): string | null {
     try {
@@ -235,7 +236,7 @@ export class Onsen {
   async req(method: string, path: string, body?: unknown, timeoutMs = 15_000): Promise<Answer> {
     const t = this.token()
     if (!t) return null
-    const r = await fetch(this.base + path, { method, headers: { Authorization: `Bearer ${t}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    const r = await this.fetch(this.base + path, { method, headers: { Authorization: `Bearer ${t}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(timeoutMs) })
     let json: any = null
     try { json = await r.json() } catch {}
@@ -245,7 +246,7 @@ export class Onsen {
   async upload(file: string, name: string, mime: string, idem: string, timeoutMs = 300_000): Promise<Answer> {
     const t = this.token()
     if (!t) return null
-    const r = await fetch(`${this.base}/v1/files`, { method: 'POST', headers: { Authorization: `Bearer ${t}`, 'Content-Type': mime,
+    const r = await this.fetch(`${this.base}/v1/files`, { method: 'POST', headers: { Authorization: `Bearer ${t}`, 'Content-Type': mime,
       'X-File-Name': encodeURIComponent(name), 'Idempotency-Key': idem }, body: readFileSync(file), signal: AbortSignal.timeout(timeoutMs) })
     let json: any = null
     try { json = await r.json() } catch {}
@@ -258,7 +259,7 @@ export class Onsen {
     if (u.origin !== this.origin) return { ok: false, why: `not on Onsen (${u.origin})` }
     const t = this.token()
     if (!t) return { ok: false, why: 'no credential' }
-    const r = await fetch(u.href, { headers: { Authorization: `Bearer ${t}` }, signal: AbortSignal.timeout(timeoutMs) })
+    const r = await this.fetch(u.href, { headers: { Authorization: `Bearer ${t}` }, signal: AbortSignal.timeout(timeoutMs) })
     if (r.status !== 200) return { ok: false, why: `HTTP ${r.status}` }
     const buf = Buffer.from(await r.arrayBuffer())
     writeFileSync(dest, buf)
@@ -480,7 +481,7 @@ export class CodexRunner {
   readonly stats = { taken: 0, ignored: 0, says: 0, persons: 0, edits: 0, runs: 0, completed: 0, failed: 0, reports_retried: 0, last_error: null as string | null }
 
   constructor(readonly cfg: Cfg) {
-    this.onsen = new Onsen(cfg.base, cfg.credentialFile)
+    this.onsen = new Onsen(cfg.base, cfg.credentialFile, serviceFetch((l, m) => this.log(l, m)))
     mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
     this.state = this.load()
     this.inbox = new OnsenInbox({ file: join(cfg.stateDir, 'onsen-inbox.json'), log: (l, m) => this.log(l, m) })

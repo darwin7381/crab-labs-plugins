@@ -2,6 +2,7 @@
 // ~/.config/mesh/telegram-bridge-<machine>.credential; read again when the file changes, never logged; claude-code-host's Onsen class is the
 // pattern). Every call is bounded; a network error or the timeout throws; any HTTP answer comes back as {status, json}.
 import { readFileSync, statSync } from 'node:fs'
+import { serviceFetch, type HttpFetch } from '../service-http.ts'
 import { errText } from './tg.ts'
 
 export type Answer = { status: number; json: any }
@@ -24,7 +25,7 @@ export class OnsenClient {
   private tok: { mtime: number; value: string | null } = { mtime: -1, value: null }
   readonly v1: string
   readonly origin: string
-  constructor(readonly base: string, readonly credentialFile: string, readonly timeoutMs = 15_000, readonly fetchImpl: typeof fetch = fetch, readonly ua = 'telegram-bridge/1') {
+  constructor(readonly base: string, readonly credentialFile: string, readonly timeoutMs = 15_000, readonly fetchImpl: HttpFetch = serviceFetch(), readonly ua = 'telegram-bridge/1') {
     this.base = base.replace(/\/+$/, '')
     this.v1 = this.base + '/v1'
     this.origin = new URL(this.base).origin
@@ -41,13 +42,11 @@ export class OnsenClient {
   async req(method: 'GET' | 'PUT' | 'POST', path: string, body?: unknown, o: { root?: boolean; timeoutMs?: number; idem?: string; signal?: AbortSignal } = {}): Promise<Answer> {
     const t = this.token()
     if (!t) return { status: 0, json: null }
-    const ac = new AbortController()
-    const timer = setTimeout(() => ac.abort(), o.timeoutMs ?? this.timeoutMs)
-    const onOuter = () => ac.abort()
-    o.signal?.addEventListener('abort', onOuter)
+    const deadline = AbortSignal.timeout(o.timeoutMs ?? this.timeoutMs)
+    const signal = o.signal ? AbortSignal.any([o.signal, deadline]) : deadline
     try {
       const r = await this.fetchImpl((o.root ? this.base : this.v1) + path, {
-        method, signal: ac.signal,
+        method, signal,
         headers: { Authorization: `Bearer ${t}`, 'User-Agent': this.ua, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(o.idem ? { 'Idempotency-Key': o.idem.slice(0, 200) } : {}) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       })
@@ -55,8 +54,8 @@ export class OnsenClient {
       try { json = await r.json() } catch {}
       return { status: r.status, json }
     } catch (e) {
-      throw new Error(ac.signal.aborted && !o.signal?.aborted ? `${method} ${path.split('?')[0]}: no answer in ${Math.round((o.timeoutMs ?? this.timeoutMs) / 1000)} s` : `${method} ${path.split('?')[0]}: ${errText(e)}`)
-    } finally { clearTimeout(timer); o.signal?.removeEventListener('abort', onOuter) }
+      throw new Error(deadline.aborted && !o.signal?.aborted ? `${method} ${path.split('?')[0]}: no answer in ${Math.round((o.timeoutMs ?? this.timeoutMs) / 1000)} s` : `${method} ${path.split('?')[0]}: ${errText(e)}`)
+    }
   }
   /** POST /v1/files (CONTRACT §4): the file's bytes; Idempotency-Key = `key` (a resend answers the same File) */
   async upload(bytes: Uint8Array, o: { key: string; name?: string | null; mime?: string | null }): Promise<{ id: string } | { error: string; retry: boolean }> {

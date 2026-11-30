@@ -13,6 +13,7 @@
 //   outbound   the Telegram half of every send server.ts makes for a roamer: the reply tool (parts rich → plain, files), react, edit_message,
 //              download_attachment, a text with buttons, an edit of one, the typing action, a worker topic (create, ✅ icon, mode)
 // A roamer records nothing into Onsen (1.58.32: recording is off for ROAMER_MODE=1), so nothing here writes to Onsen.
+import { serviceFetch, type HttpFetch } from './service-http.ts'
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from 'grammy'
 import type { ReactionTypeEmoji } from 'grammy/types'
 import { execFile } from 'child_process'
@@ -167,12 +168,14 @@ export class RoamerTelegram {
   private pollRunning = false
   /** lanes-topics (item 4): the ✅ topic icon's custom emoji id, once found */
   private checkIconId: string | undefined
+  private readonly fetch: HttpFetch
   private readonly apiRoot: string
 
   constructor(private readonly o: { token: string; apiRoot?: string; log: Log }) {
     // genesis lab: grammy uses the same API root as the raw POST and the file downloads, so a TELEGRAM_API_ROOT mock receives getUpdates / sendMessage too
     this.apiRoot = o.apiRoot ?? 'https://api.telegram.org'
-    this.bot = new Bot(o.token, { client: { ...(o.apiRoot ? { apiRoot: o.apiRoot } : {}) } })
+    this.fetch = serviceFetch(o.log)
+    this.bot = new Bot(o.token, { client: { fetch: this.fetch, ...(o.apiRoot ? { apiRoot: o.apiRoot } : {}) } })
     this.bot.api.config.use((prev, method, payload, signal) =>
       BOUNDED_SENDS.has(method) ? this.boundedSend(method, s => prev(method, payload, s), signal) : prev(method, payload, signal))
   }
@@ -189,7 +192,7 @@ export class RoamerTelegram {
     let timer: ReturnType<typeof setTimeout> | undefined
     const expired = new Promise<never>((_, rej) => {
       timer = setTimeout(() => {
-        ac.abort()
+        ac.abort(new DOMException('Telegram send timed out', 'TimeoutError'))
         this.log('warn', `telegram send timeout: ${method} got no answer in ${Date.now() - t0} ms (bound ${sendBoundS(method)} s); not sent again`)
         rej(new SendTimeoutError(method, Date.now() - t0))
       }, sendBoundS(method) * 1000)
@@ -202,7 +205,7 @@ export class RoamerTelegram {
   // Bot API is POSTed (with the same send bound as grammy's calls)
   async callBotApi(method: string, payload: Record<string, unknown>): Promise<any> {
     const data = await this.boundedSend(method, async signal => {
-      const res = await fetch(`${this.apiRoot}/bot${this.o.token}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal })
+      const res = await this.fetch(`${this.apiRoot}/bot${this.o.token}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal })
       return (await res.json()) as { ok: boolean; result?: any; description?: string; error_code?: number }
     })
     if (!data.ok) throw new Error(`${method}: ${data.error_code ?? '?'} ${data.description ?? 'unknown error'}`)
@@ -340,7 +343,7 @@ export class RoamerTelegram {
   async download(fileId: string, dir: string, o: { prefix?: string; defaultExt?: string } = {}): Promise<{ path: string; filePath: string }> {
     const file = await this.bot.api.getFile(fileId)
     if (!file.file_path) throw new Error('Telegram returned no file_path — file may have expired')
-    const res = await fetch(`${this.apiRoot}/file/bot${this.o.token}/${file.file_path}`)
+    const res = await this.fetch(`${this.apiRoot}/file/bot${this.o.token}/${file.file_path}`, { signal: AbortSignal.timeout(60_000) })
     if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`)
     const buf = Buffer.from(await res.arrayBuffer())
     // file_path is from Telegram (trusted), but strip to safe chars anyway so nothing downstream can be tricked by an unexpected extension
@@ -358,7 +361,7 @@ export class RoamerTelegram {
   private async downloadPhoto(ctx: Context, best: { file_id: string; file_unique_id: string }): Promise<string> {
     const file = await ctx.api.getFile(best.file_id)
     if (!file.file_path) throw new Error('getFile returned no file_path')
-    const res = await fetch(`${this.apiRoot}/file/bot${this.o.token}/${file.file_path}`)
+    const res = await this.fetch(`${this.apiRoot}/file/bot${this.o.token}/${file.file_path}`, { signal: AbortSignal.timeout(60_000) })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const buf = Buffer.from(await res.arrayBuffer())
     const ext = file.file_path.split('.').pop() ?? 'jpg'

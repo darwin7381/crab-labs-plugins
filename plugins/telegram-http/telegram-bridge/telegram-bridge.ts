@@ -14,6 +14,7 @@
 //              polled, and it is asked for again every 5 min. Onsen not answering at start: the members it took last time (state.json) are polled meanwhile.
 //   in         inbound.ts (one long poll per bot, all in this process). out: outbound.ts, from one long poll of GET /v1/bridge/feed (the cursor
 //              in state.json; a restart goes on from it).
+import { serviceFetch } from '../service-http.ts'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -159,7 +160,7 @@ export class Bridge {
 
   constructor(readonly cfg: Config, readonly deps: BridgeDeps = {}) {
     this.logf = deps.log ?? ((l, m) => console.log(`${new Date().toISOString()} ${l} ${m}`))
-    this.onsen = new OnsenClient(cfg.base, cfg.credentialFile, cfg.onsenTimeoutMs, deps.fetch ?? fetch)
+    this.onsen = new OnsenClient(cfg.base, cfg.credentialFile, cfg.onsenTimeoutMs, deps.fetch ?? serviceFetch(this.logf))
     mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
     this.state = new StateStore(cfg.stateDir, (l, m) => this.log(l as any, m))
     this.two = new StageTwo({ onsen: this.onsen, state: this.state, log: (l, m) => this.log(l, m), now: deps.now })
@@ -224,7 +225,7 @@ export class Bridge {
         if (!have.username) await this.getMe(have)
         continue
       }
-      const a = new Agent(m, w.stateDir, w.source, tok, { bridgeDir: this.cfg.stateDir, tgOptions: { ...this.cfg.tg, fetch: this.deps.fetch }, log: (l, msg) => this.log(l, msg), now: this.deps.now,
+      const a = new Agent(m, w.stateDir, w.source, tok, { bridgeDir: this.cfg.stateDir, tgOptions: { ...this.cfg.tg, fetch: this.deps.fetch, log: this.logf }, log: (l, msg) => this.log(l, msg), now: this.deps.now,
         pinCheckMs: this.cfg.pinCheckMs, pinMinEditMs: this.cfg.pinMinEditMs })
       a.accepted = this.state.data.accepted.includes(m)
       a.displayName = this.known?.get(m) ?? null
