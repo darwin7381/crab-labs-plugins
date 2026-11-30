@@ -63,7 +63,7 @@ export type Facts = {
   item?: import('./onsen-items.ts').ItemRef
   agentSender?: string
   chat_id: string
-  msgId?: number
+  msgId?: string | number
   /** the content as the agent reads it (entities expanded; a file's placeholder such as (photo) when it has no caption) */
   text: string
   from: { id: number; username?: string }

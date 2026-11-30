@@ -143,7 +143,7 @@ test('only this bot’s aliases in the same chat can seed replies and reactions 
   expect(await ids.message('-23', '12')).toBe('501')
   expect(await ids.message('-23', '81')).toBeNull()
   expect(await ids.message('-10023', '12')).toBeNull()
-  expect(calls.slice(2)).toEqual(['/v1/conversations/77/messages/by-client-id/81', '/v1/conversations/77/messages/by-client-id/12'])
+  expect(calls.slice(2)).toEqual(['/v1/conversations/77/messages/by-client-id/81?chat=-23', '/v1/conversations/77/messages/by-client-id/12?chat=-10023'])
 })
 
 test('WO-197 segment 2: the machine config key is the reader\'s own (ONSEN_OWNER), read again as ONSEN_BRIDGE is; the plist\'s wins', () => {
@@ -186,7 +186,7 @@ test('the by-client-id lookup encodes both path segments and caches the returned
   ids.know('-10042', 'room/2')
   expect(await ids.message('-10042', 'post?#7')).toBe('401')
   expect(await ids.message('-10042', 'post?#7')).toBe('401')
-  expect(calls).toEqual(['GET /v1/conversations/room%2F2/messages/by-client-id/post%3F%237'])
+  expect(calls).toEqual(['GET /v1/conversations/room%2F2/messages/by-client-id/post%3F%237?chat=-10042'])
 })
 
 test('a group reply keeps the shared conversation across Telegram and web', async () => {
@@ -249,4 +249,25 @@ test('WO-197 segment 2 (sonn\'s ruling 4; Chiron mesh 12916 point 4): the lane\'
   expect(withoutOnsenLabel('〔adam·分身線#2〕\nx', 'adam.worker.2', 'adam', kind)).toBe('〔adam·分身線#2〕\nx')
   expect(withoutOnsenLabel('一行', 'adam.worker.1', 'adam', kind)).toBe('一行')
   expect(withoutOnsenLabel('〔adam·工作線#1〕\nx', 'main', 'adam', kind)).toBe('〔adam·工作線#1〕\nx')
+})
+
+test('a reply to 295 uses the receiving bot’s 2 or onsen:295 when only another bot or chat has an alias', async () => {
+  const aliases = [{ client: 'telegram', scope: 'lab-a', client_ref: '-23:733' },
+    { client: 'telegram', scope: 'lab-b', client_ref: '-10023:733' }]
+  const bodies: any[] = []
+  const request: Request = async (_method, path, body) => {
+    if (path === '/messages/295') return { status: 200, json: { aliases } }
+    if (path === '/v1/messages') { bodies.push(body); return { status: 201, json: { data: { id: '296', delivery: 'sent' } } } }
+    throw Error('unexpected request ' + path)
+  }
+  const ids = new OnsenIds({ request })
+  ids.know('-23', '20')
+  const say = new ConnectorSay({ request, ids, agent: 'lab-b', log: noLog })
+  for (const expected of ['onsen:295', '2']) {
+    const ref = await ids.groupRef('lab-b', '-23', '295')
+    expect(ref).toBe(expected)
+    await say.say({ chat: '-23', sender: 'main', text: 'OK', replyTo: ref })
+    expect(bodies.at(-1)).toMatchObject({ conversation_id: '20', reply_to_message_id: '295' })
+    aliases.push({ client: 'telegram', scope: 'lab-b', client_ref: '-23:2' })
+  }
 })

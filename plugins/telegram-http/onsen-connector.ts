@@ -122,12 +122,20 @@ export class OnsenIds {
     const key = this.messageKey(chat, s), had = this.msg.get(key)
     if (had && this.fresh(had)) return had.id
     const path = `/v1/conversations/${encodeURIComponent(cid)}/messages/by-client-id/${encodeURIComponent(s)}`
-    const r = await this.o.request('GET', path, undefined, TRY_MS)
+    const scopedPath = chat.startsWith('-') ? path + '?chat=' + encodeURIComponent(chat) : path
+    const r = await this.o.request('GET', scopedPath, undefined, TRY_MS)
     if (r && r.status === 404) return null
     const id = r && r.status === 200 ? r.json?.data?.id : undefined
     if (id == null) throw new Error(`Onsen did not say which message ${s} is (${why(r)})`)
     this.msg.set(key, { id: String(id), at: (this.o.now ?? Date.now)() })
     return String(id)
+  }
+  /** A group payload can carry the first writer's number. Read the raw Onsen message for the receiving bot's alias. */
+  async groupRef(member: string, chat: string, id: string): Promise<string> {
+    const r = await this.o.request('GET', '/messages/' + encodeURIComponent(id), undefined, TRY_MS).catch(() => null)
+    const numbers = r?.status === 200 ? numbersOf(r.json, member, chat) : []
+    this.learn(chat, numbers, id)
+    return numbers[0] ?? `onsen:${id}`
   }
   /** The conversation Onsen identified for this chat in a lookup or an incoming Item. */
   know(chat: string, id: string): void { this.conv.set(chat, { id, at: (this.o.now ?? Date.now)() }) }
