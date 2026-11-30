@@ -45,7 +45,7 @@ import {
   type ClearHooks,
 } from './channel-bot-control.ts'
 import { SEND_NOW, WaitButtonUnavailable, type ControlWait } from './control-wait.ts'
-import { withModelRetry } from './model-control.ts'
+import { withModelRetry, type ModelMainLookup } from './model-control.ts'
 import { orderBotMenu } from './bot-menu.ts'
 import {
   isRoamerEnabled,
@@ -69,7 +69,7 @@ import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, is
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents } from './background-agents.ts'
 import { OpenWorkStop, TASK_CHECK_RULE } from './lanes-open-work.ts'
-import { MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
+import { MainPaneBinding, PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
 import { ItemPeek, itemRef, personMessage, type ItemRef, type InboxItem } from './onsen-items.ts'
@@ -4486,16 +4486,17 @@ if (Lanes.LANES_ON) {
 
 // The model journal follows only the identified main. Reading its transcript is
 // independent of whether the TUI is visible, busy, or has an active TG command.
-function registeredModelMain(): ModelMain | null {
+function registeredModelMain(): ModelMainLookup {
   const gen = Lanes.LANES_ON ? Lanes.mainGenRow() : null
   const expected = Lanes.LANES_ON ? Lanes.mainSessionId() : null
   const dir = process.env.CHANNEL_BOT_PROJECTS_DIR || TRANSCRIPT_DIR
   const path = gen && Lanes.mainTranscriptFile(dir)
   const hook = expected && path && basename(path) === expected + '.jsonl'
     ? { sessionId: expected, pid: Number(gen!.pid), transcript: path } : undefined
-  if (Lanes.LANES_ON && (!expected || gen && !hook)) return null
-  const entry = registry.modelMain(expected, streams.modelPeers(streamLive), hook)
-  if (!entry || !/^[\w-]+$/.test(entry.sessionId)) return null
+  const entry = registry.lookupModelMain(expected, streams.modelPeers(streamLive), hook)
+  if (entry === 'unidentified' || Lanes.LANES_ON && gen && !hook) return 'unidentified'
+  if (!entry) return null
+  if (Lanes.LANES_ON && !expected || !/^[\w-]+$/.test(entry.sessionId)) return 'unidentified'
   return { sessionId: entry.sessionId, pid: entry.pid, paneId: /(%\d+)$/.exec(entry.tmux ?? '')?.[1],
     transcript: entry.transcript ?? join(dir, entry.sessionId + '.jsonl'), busy: gen?.state === 'in_turn' || entry.status === 'busy' }
 }

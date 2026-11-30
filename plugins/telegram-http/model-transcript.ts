@@ -258,7 +258,15 @@ export class MainModelTranscript {
     return this.current
   }
 
-  private apply(change: ModelChange): boolean {
+  remember(value: string) {
+    if (!validModel(value)) throw Error('模型代號無效')
+    if (!this.apply(selection(value)!)) throw Error('主對話的 .cc-agent.json 已變動')
+    // A late read of the old TUI must not overwrite a newer offline command.
+    this.pending = null
+    this.acceptedAt = Math.max(this.acceptedAt, Date.now())
+  }
+
+  private apply(change: Selection): boolean {
     const previous = readFileSync(this.manifest, 'utf8'), m = JSON.parse(previous)
     if (!m || typeof m !== 'object' || Array.isArray(m) || (this.tmux && m.tmux_session && m.tmux_session !== this.tmux)) throw Error('主對話的 .cc-agent.json 不符')
     if (matchesModel(m.model ?? 'default', change)) {

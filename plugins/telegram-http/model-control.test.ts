@@ -4,6 +4,7 @@ import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } 
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { MainModelControl, modelScreen } from './model-control.ts'
+import { Registry } from './onsen-status.ts'
 import { MainModelTranscript } from './model-transcript.ts'
 import { MainPaneBinding, stripAnsi, type Snap } from './pane-look.ts'
 
@@ -12,24 +13,115 @@ const snap = (ansi: string): Snap => ({ cmd: '2.1.332', path: '.', inMode: false
 const idle = snap(fixture('cc-02-idle.ansi')), draft = snap(fixture('cc-03-typed.ansi')), limit = snap(fixture('lab-limit-options-menu.txt'))
 const confirm = (label: string) => snap(fixture('yes-no-confirm-2.txt').replaceAll('Opus 5', label))
 
-function setup(capture?: (mainSession: string) => Snap | null, scope?: () => () => string) {
+function setup(capture?: (mainSession: string) => Snap | null, scope?: () => () => string, idleMs = 2000) {
   const dir = mkdtempSync(join(tmpdir(), 'tg-model-')), manifest = join(dir, '.cc-agent.json'), path = join(dir, 'main.jsonl')
   writeFileSync(path, '')
   writeFileSync(manifest, JSON.stringify({ model: 'sonnet', model_override: 'previous' }))
   const transcript = new MainModelTranscript(manifest, 'bot', path, e => { throw e })
   const keys: string[] = [], messages: string[] = []
-  const ctx = { pid: 101, sessionId: 'main', pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
+  const ctx = { pid: 101, sessionId: 'main', pane: idle, bound: true, unidentified: false, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
   const record = (label: string, at = new Date(Date.now() + 1)) => {
     const texts = ['<command-name>/model</command-name>', '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>']
     for (const content of texts) appendFileSync(join(dir, ctx.sessionId + '.jsonl'), JSON.stringify({ sessionId: ctx.sessionId, type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
   }
-  const ctl = new MainModelControl({ main: () => ctx.bound ? { pid: ctx.pid, sessionId: ctx.sessionId, transcript: join(dir, ctx.sessionId + '.jsonl'), busy: ctx.busy } : null, look: async main => capture ? capture(main.sessionId) : ctx.pane,
+  const ctl = new MainModelControl({ main: () => ctx.unidentified ? 'unidentified' : ctx.bound ? { pid: ctx.pid, sessionId: ctx.sessionId, transcript: join(dir, ctx.sessionId + '.jsonl'), busy: ctx.busy } : null, look: async main => capture ? capture(main.sessionId) : ctx.pane,
     type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
-    scope, key: async (p, ...k) => { expect(p).toBe('%7'); keys.push(...k); k.forEach(ctx.press) }, idleMs: 2000, verifyMs: 600 }, transcript)
+    scope, key: async (p, ...k) => { expect(p).toBe('%7'); keys.push(...k); k.forEach(ctx.press) }, idleMs, verifyMs: 600 }, transcript)
   const request = async (target = 'opus') => messages.push(await ctl.request(target))
   const override = () => JSON.parse(readFileSync(manifest, 'utf8')).model_override
   return { ctx, ctl, keys, messages, record, request, override, path }
 }
+
+const remembered = (value: string) => '主對話現在沒在跑（正在重開），已記下：開起來就用 ' + value
+
+for (const state of ['unregistered', 'dead registration', 'shell'] as const) {
+  test(`an offline model selection sets or clears the override with one receipt (${state})`, async () => {
+    const registry = new Registry({ dir: '', workspace: '/workspace', transcripts: () => null, connected: () => false, alive: () => false })
+    registry.files = () => ({ entries: [{ sessionId: 'main', pid: 101, kind: 'interactive', cwd: '/workspace', status: 'idle' }], bad: [], unsettled: new Set() })
+    const f = setup(undefined, undefined, 5)
+    if (state === 'shell') f.ctx.pane = { ...idle, cmd: 'zsh' }
+    else if (state === 'dead registration') {
+      const main = registry.lookupModelMain('main', new Set([101]))
+      expect(main).toBeNull()
+      f.ctx.bound = !!main
+    } else f.ctx.bound = false
+    for (const [value, override] of [['claude-opus-5-5[1m]', 'claude-opus-5-5[1m]'], ['sonnet', undefined]] as const) {
+      const replies: string[] = []
+      replies.push(await f.ctl.command('/model ' + value, async text => { replies.push(text) }))
+      expect(replies).toEqual([remembered(value)])
+      expect(f.override()).toBe(override)
+      expect(f.keys).toEqual([])
+    }
+  })
+}
+
+test('disconnection or a new PID during the first capture can still save the selection', async () => {
+  for (const state of ['disconnected', 'restarted']) {
+    let first = true
+    const f = setup(() => {
+      if (first) {
+        first = false
+        if (state === 'disconnected') f.ctx.bound = false
+        else f.ctx.pid++
+        return idle
+      }
+      return { ...idle, cmd: 'zsh' }
+    }, undefined, 5)
+    f.messages.push(await f.ctl.command('/model haiku', async text => { f.messages.push(text) }))
+    expect(f.messages).toEqual([remembered('haiku')])
+    expect(f.keys).toEqual([])
+    expect(f.override()).toBe('haiku')
+  }
+})
+
+test('a session changing to an unreadable pane during the first capture cannot save a selection', async () => {
+  const f = setup(session => {
+    if (session === 'main') { f.ctx.sessionId = 'cleared'; return idle }
+    return null
+  })
+  await f.request()
+  expect(f.messages).toEqual(['沒送：找不到唯一的主對話 tmux pane\n請再送一次 `/model opus`'])
+  expect(f.override()).toBe('previous')
+  expect(f.keys).toEqual([])
+})
+
+test('a main starting after the manifest write receives the command through the bound pane', async () => {
+  const f = setup()
+  f.ctx.bound = false
+  f.ctx.send = () => f.record('Opus 5.5')
+  const value = 'claude-opus-5-5'
+  const result = f.ctl.command('/model ' + value, async text => { f.messages.push(text) })
+  await Bun.sleep(10)
+  expect(f.override()).toBe(value)
+  expect(f.messages).toEqual([])
+  // The registry can become visible before the connector can identify its stream.
+  f.ctx.unidentified = true
+  await Bun.sleep(250)
+  f.ctx.unidentified = false
+  f.ctx.bound = true
+  f.messages.push(await result)
+  expect(f.keys).toEqual(['/model ' + value, 'Enter'])
+  expect(f.messages).toEqual(['正在換成 ' + value, '✅ 主對話已切換為 ' + value])
+  expect(f.override()).toBe(value)
+})
+
+test('two live candidates or an unreadable registered pane keep the retry and the manifest', async () => {
+  const registry = new Registry({ dir: '', workspace: '/workspace', transcripts: () => null, connected: () => true, alive: () => true })
+  registry.files = () => ({ entries: [101, 102].map(pid => ({ pid, sessionId: String(pid), kind: 'interactive', cwd: '/workspace', status: 'idle' })), bad: [], unsettled: new Set() })
+  for (const peers of [new Set([101, 102]), new Set<number>()]) {
+    const main = registry.lookupModelMain(null, peers)
+    expect(main).toBe('unidentified')
+    const f = setup(() => null)
+    for (const unidentified of [main === 'unidentified', false]) {
+      f.ctx.unidentified = unidentified
+      const replies: string[] = []
+      replies.push(await f.ctl.command('/model opus', async text => { replies.push(text) }))
+      expect(replies).toEqual(['沒送：找不到唯一的主對話 tmux pane\n請再送一次 `/model opus`'])
+      expect(f.override()).toBe('previous')
+      expect(f.keys).toEqual([])
+    }
+  }
+})
 
 test('a passive watch and TG arriving on the limit share the one stop, then type once at the empty prompt', async () => {
   const f = setup()
@@ -486,7 +578,7 @@ test('failed switches end with the retry command even after a scope warning', as
   f.ctx.send = () => { throw Error('tmux failed') }
   await f.request('claude-fable-5-2')
   expect(f.messages[0]).toBe('沒送：tmux failed。無法還原整機的模型預設。\n請再送一次 `/model claude-fable-5-2`')
-  f.ctx.bound = false
+  f.ctx.unidentified = true // an unresolved target is still a failed switch
   await f.request('opus')
   expect(f.messages[1]).toEndWith('請再送一次 `/model opus`')
   await f.request('bad value')
@@ -495,7 +587,10 @@ test('failed switches end with the retry command even after a scope warning', as
 
 test('a connector request refused by an in-flight switch names the command to retry', async () => {
   const control = await import('./channel-bot-control.ts?model-clear') as typeof import('./channel-bot-control.ts')
-  control.configureMainModel(() => null, new MainPaneBinding(''), '', e => { throw e })
+  const f = setup()
+  const binding = new MainPaneBinding('')
+  binding.look = async () => draft
+  control.configureMainModel(() => ({ sessionId: 'main', pid: 101, transcript: f.path }), binding, '', e => { throw e })
   const replies: string[] = []
   const finished = Promise.withResolvers<void>()
   await control.handleControlSlash('/model opus', '', async message => {

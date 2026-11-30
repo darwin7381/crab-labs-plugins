@@ -38,10 +38,10 @@ import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
-import { MainModelControl, withModelRetry } from './model-control.ts'
+import { MainModelControl, withModelRetry, type ModelMainLookup } from './model-control.ts'
 import { SEND_NOW, SEND_NOW_LABEL, type ControlWait } from './control-wait.ts'
 import { MainModelTranscript, matchesModel } from './model-transcript.ts'
-import type { MainPaneBinding, ModelMain } from './pane-look.ts'
+import type { MainPaneBinding } from './pane-look.ts'
 
 // ---- env-var configuration -----------------------------------------------
 
@@ -327,9 +327,10 @@ const SWITCH_TOTAL_CAP_MS = 12 * 60_000
 // The connector has a registered main and a tier manifest. A roaming client keeps its
 // existing per-target controls. Both the typed command and a picker tap enter here.
 let mainModel: MainModelControl | undefined
-export function configureMainModel(main: () => ModelMain | null, binding: MainPaneBinding, manifest: string,
+export function configureMainModel(main: () => ModelMainLookup, binding: MainPaneBinding, manifest: string,
   report: (e: unknown) => void): MainModelControl {
-  const transcript = new MainModelTranscript(manifest, TMUX_SESSION, main()?.transcript ?? null, report)
+  const initial = main()
+  const transcript = new MainModelTranscript(manifest, TMUX_SESSION, initial && initial !== 'unidentified' ? initial.transcript : null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
     type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, ...keys) => binding.sendKeys(pane, ...keys),
     scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)

@@ -1,3 +1,7 @@
+## 1.59.29 — 2026-12-01 (/model during a main restart)
+
+- 主對話正在重開時收到 `/model`，連接器會先把選擇寫入 `.cc-agent.json`。若主對話在原有等待時間內啟動，就補送指令並確認結果；若仍離線，只回一則「已記下」。已確認後才斷線的這次不處理，因為等待通知已送出，該指令已綁定原來的主對話，轉送可能改到另一個 TUI。
+
 ## 1.59.28 — 2026-12-01 (WO-217: Onsen group conversations with several people and agents)
 
 - **GB1.** Each bot forwards every group message its allowlist admits. Every write includes `mentions` as Telegram account strings (`@username` or decimal user ID), with `[]` for an unmentioned message. Bots share a write key across a group, keep their own Telegram message aliases, and only the first successful writer adds 👀.

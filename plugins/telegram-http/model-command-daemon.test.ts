@@ -29,7 +29,7 @@ beforeAll(async () => {
     const web = { ...payload(id, '/model haiku', sent), via: 'web', client: null }
     onsen.put('adam', 'person_message', web, 'pm:' + id)
   }
-  tg = await startTgDaemon(api, join(root,'tg'), Number(chat), env)
+  tg = await startTgDaemon(api, join(root,'tg'), Number(chat), env, undefined, join(import.meta.dir, 'test-fixtures/model-command-main.ts'))
   const c = await tg.client()
   c.fallbackNotificationHandler = n => { if (n.method === 'notifications/claude/channel') received.push(String(n.params?.content)) }
   inbox = await startTgDaemon(inboxApi, join(root,'inbox'), Number(chat), {...env, CHANNEL_INBOX_ONLY:'1', ONSEN_PULL:'adam',

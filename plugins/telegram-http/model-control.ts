@@ -6,6 +6,9 @@ import { MainModelTranscript, controlOutput, matchesModel, nextMainRequest, sele
 
 type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; queued?: string }
 type Pane = Screen & { id: string }
+type BoundPane = { main: ModelMain; pane: Pane }
+type PaneFailure = { reason: string; state: 'absent' | 'unidentified' | 'changed' }
+type Capture = (until: number, followSession: boolean) => Promise<BoundPane | PaneFailure>
 const noPane = '找不到唯一的主對話 tmux pane'
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
 
@@ -80,8 +83,11 @@ export function modelScreen(snap: Snap, busy = false): Screen {
 
 export type ControlNotice = (text: string, wait?: ControlWait) => Promise<void>
 
+// null means absent. An unresolved live registration must keep its existing refusal.
+export type ModelMainLookup = ModelMain | 'unidentified' | null
+
 type IO = {
-  main: () => ModelMain | null
+  main: () => ModelMainLookup
   look: (main: ModelMain) => Promise<Snap | null>
   type: (pane: string, command: string) => Promise<void>
   key: (pane: string, ...keys: string[]) => Promise<void>
@@ -97,13 +103,13 @@ export class MainModelControl {
 
   async current(history = true) {
     const main = this.io.main()
-    return main && await this.pane(main) ? this.transcript.read(main.transcript, history) : null
+    return main && main !== 'unidentified' && await this.pane(main) ? this.transcript.read(main.transcript, history) : null
   }
 
   private async pane(main: ModelMain): Promise<Pane | null> {
     const snap = await this.io.look(main)
     const now = this.io.main()
-    if (!now || now.pid !== main.pid || now.sessionId !== main.sessionId || now.transcript !== main.transcript) return null
+    if (!now || now === 'unidentified' || now.pid !== main.pid || now.sessionId !== main.sessionId || now.transcript !== main.transcript) return null
     return this.screen(snap, now)
   }
 
@@ -154,8 +160,9 @@ export class MainModelControl {
   }
   async dismissLimit(): Promise<'ok' | 'gone' | 'stuck' | 'unbound' | 'synchronized'> {
     const main = this.io.main()
-    const p = main && await this.pane(main)
-    if (!main || !p) return 'unbound'
+    if (!main || main === 'unidentified') return 'unbound'
+    const p = await this.pane(main)
+    if (!p) return 'unbound'
     if (p.kind === 'synchronized') return 'synchronized'
     if (p.kind === 'limit') {
       try { return await this.stopLimit(main, p) }
@@ -167,39 +174,74 @@ export class MainModelControl {
     await this.current(false)
   }
 
-  private requestPane(main: ModelMain) {
+  private requestPane(main: ModelMain): Capture {
     let current: ModelMain = main
     let paneId = main.paneId
     // A request follows the registered session within its original TUI. If the
     // registration changes during a capture, read the new screen before acting.
-    return async (until: number, followSession: boolean): Promise<{ main: ModelMain; pane: Pane } | string> => {
+    return async (until, followSession) => {
       for (;;) {
         const snap = await this.io.look(current)
         const now = this.io.main()
-        if (!now) return '主對話已離線'
-        if (now.pid !== current.pid) return '主對話已重開'
+        if (now === 'unidentified') return { reason: '主對話已離線', state: 'unidentified' }
+        if (!now) return { reason: '主對話已離線', state: current === main ? 'absent' : 'changed' }
         paneId ??= snap?.paneId
+        if (now.pid !== current.pid) {
+          const moved = now.paneId && paneId && now.paneId !== paneId
+          return { reason: '主對話已重開', state: current === main && !moved ? 'absent' : 'changed' }
+        }
         if ((now.paneId && paneId && now.paneId !== paneId) || (snap?.paneId && snap.paneId !== paneId)) {
-          return '主對話換成另一個 tmux pane'
+          return { reason: '主對話換成另一個 tmux pane', state: 'changed' }
         }
         if (now.sessionId === current.sessionId && now.transcript === current.transcript) {
           const pane = this.screen(snap, now)
-          return pane ? { main: now, pane } : noPane
+          // An unreadable or unbound pane cannot establish absence. A captured shell can.
+          if (pane) return { main: now, pane }
+          if (current !== main) return { reason: noPane, state: 'changed' }
+          return { reason: noPane, state: snap?.paneId && !isClaudeCmd(snap.cmd) ? 'absent' : 'unidentified' }
         }
-        if (!followSession || !paneId || Date.now() >= until) return '無法確認主對話換過 session 後的畫面'
+        if (!followSession || !paneId || Date.now() >= until) return { reason: '無法確認主對話換過 session 後的畫面', state: 'changed' }
         current = now
       }
     }
   }
 
-  private async execute(command: string, notice: ControlNotice, beforeType: () => void): Promise<string> {
+  private async firstPane(until: number, followSession: boolean): Promise<(BoundPane & { capture: Capture }) | PaneFailure> {
     const main = this.io.main()
+    if (!main || main === 'unidentified') return { reason: noPane, state: main === null ? 'absent' : 'unidentified' }
+    const capture = this.requestPane(main)
+    const first = await capture(until, followSession)
+    return 'reason' in first ? first : { ...first, capture }
+  }
+
+  private async execute(command: string, notice: ControlNotice, beforeType: () => void): Promise<string | { remembered: string }> {
     const model = command.startsWith('/model ') ? command.slice(7) : null
+    const timeout = Date.now() + this.io.idleMs
+    let first = await this.firstPane(timeout, model !== null)
+    if (model !== null && 'reason' in first && first.state === 'absent' && validModel(model)) {
+      this.transcript.remember(model)
+      // The supervisor may have read the old manifest just before our write. Rebind
+      // within this request's existing idle budget, then use the normal guarded send.
+      for (;;) {
+        first = await this.firstPane(timeout, true)
+        if (!('reason' in first) || first.state === 'changed') break
+        const remaining = timeout - Date.now()
+        if (remaining <= 0) {
+          if (first.state !== 'absent') break
+          return { remembered: '主對話現在沒在跑（正在重開），已記下：開起來就用 ' + model }
+        }
+        await Bun.sleep(Math.min(200, remaining))
+      }
+    }
+    const initial = 'pane' in first ? first.pane : null
+    if (initial?.kind === 'synchronized') return SYNC_INPUT
+    if (model !== null && !validModel(model)) return '沒送：模型代號無效'
+    const main = 'main' in first ? first.main : null
     const press: { main?: ModelMain; read?: ReturnType<typeof nextMainRequest> } = {}
     const wait = new ControlWait(() => {
       if (!model) return
       const at = Date.now(), current = this.io.main()
-      if (!current || current.pid !== main?.pid) return
+      if (!current || current === 'unidentified' || current.pid !== main?.pid) return
       press.main = current
       press.read = nextMainRequest(current.transcript, current.sessionId, at)
     })
@@ -207,12 +249,6 @@ export class MainModelControl {
     const deferred = model !== null || effort || command.startsWith('/codex:setup ')
     const starting = model !== null ? '正在換成 ' + model : '正在執行 ' + command
     const failed = model !== null ? '沒換成' : command === '/clear' ? '沒清掉' : command + ' 沒執行'
-    const timeout = Date.now() + this.io.idleMs
-    const capture = main && this.requestPane(main)
-    const first = capture && await capture(timeout, model !== null)
-    const initial = first && typeof first !== 'string' ? first.pane : null
-    if (initial?.kind === 'synchronized') return SYNC_INPUT
-    if (model !== null && !validModel(model)) return '沒送：模型代號無效'
     let offered = false, ownsInput = false, typed = false, description = noPane
     const offer = async (text: string) => {
       if (offered) return
@@ -226,17 +262,20 @@ export class MainModelControl {
     try {
       // Acknowledgement must arrive before the first key. Capture the main before
       // offering the button so a later reconnect cannot redirect the command.
-      if (deferred) {
+      if (deferred && (model === null || initial)) {
         if (initial?.kind === 'busy') await offer(starting + '，正在等這個回合結束')
         else await notice(starting)
       }
-      if (main && typeof first === 'string' && first !== noPane) return failed + '：' + first
-      if (!capture || !initial || !first || typeof first === 'string') return (command === '/clear' ? '沒清掉，畫面上是' : '沒送：') + noPane
-      let bound = first
+      if ('reason' in first) {
+        if (first.reason !== noPane) return failed + '：' + first.reason
+        return (command === '/clear' ? '沒清掉，畫面上是' : '沒送：') + noPane
+      }
+      const { capture, pane: target } = first
+      let bound: BoundPane = first
       let stopped = false
       for (;;) {
         const next = await capture(timeout, model !== null)
-        if (typeof next === 'string') return failed + '：' + next
+        if ('reason' in next) return failed + '：' + next.reason
         bound = next
         const p = bound.pane
         description = p.description
@@ -264,13 +303,13 @@ export class MainModelControl {
       const ownQueue = submittedQueue(submittedMain.transcript, submittedMain.sessionId, command)
       const beforeScreen = description
       const sentAt = Date.now()
-      await this.io.type(initial.id, command)
+      await this.io.type(target.id, command)
       typed = true
       let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false
       let lastModel = '', shownModel = ''
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
-        if (typeof next === 'string') return failed + '：' + next
+        if ('reason' in next) return failed + '：' + next.reason
         const { main: now, pane: live } = next
         const same = now.sessionId === submittedMain.sessionId && now.transcript === submittedMain.transcript
         const followingClear = command === '/clear' && now.sessionId !== submittedMain.sessionId
@@ -316,7 +355,7 @@ export class MainModelControl {
             if (queue === 'changed') { description = '輸入佇列已變動'; break }
             if (queue === 'ours') {
               sentNow = true
-              await this.io.key(initial.id, 'C-x', 'C-s')
+              await this.io.key(target.id, 'C-x', 'C-s')
               deadline = Date.now() + this.io.verifyMs
             }
           }
@@ -359,6 +398,7 @@ export class MainModelControl {
       beforeType?.()
       if (command.startsWith('/model ')) restore = this.io.scope?.(command.slice(7))
     })
+    if (typeof result !== 'string') return result.remembered
     const text = result + (restore?.() ?? '')
     return command.startsWith('/model ') && !result.startsWith('✅') ? withModelRetry(text, command.slice(7)) : text
   }
