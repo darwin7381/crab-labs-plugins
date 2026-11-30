@@ -27,7 +27,7 @@ import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
 import { createMain, mainContext, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { scheduledResult } from './onsen-client.ts'
-import { heldDescription, receiptMismatch, type HeldCall } from './onsen-receive.ts'
+import { heldDescription, ImmutableReceiptError, type HeldCall } from './onsen-receive.ts'
 import type { CallCheck, CallRef, CallWait, OnsenClient } from './onsen-client.ts'
 import { createEvents, matterKey, owed, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
 import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } from './lanes-topics.ts'
@@ -2231,7 +2231,7 @@ const COMMITMENT_DONE_TOOL = { name: 'commitment_done', description: 'Mark a pro
 function laneReceiptTool(tool: { name: string; description: string; inputSchema: any }) {
   const base = receiptStepsOn() ? receiptToolWithSteps(tool) : tool
   if (!takingItems()) return base
-  return { ...base, description: base.description + ' A receipt applies to one held Call. Name call_id for a peer, or run_id for a schedule. An unnumbered receipt requires exactly one held schedule.',
+  return { ...base, description: base.description + ' Name call_id for a peer. Use run_id or call_id for a schedule, including a receipt this lane owes from an earlier turn. An unnumbered receipt requires exactly one schedule in this turn.',
     inputSchema: { ...base.inputSchema, properties: { ...base.inputSchema.properties, call_id: { type: 'string' } } } }
 }
 export function laneToolsFor(kind: LaneKind | undefined, run: { fanout?: boolean } = {}): any[] {
@@ -4149,13 +4149,13 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
     itemReceiver?.report(laneRefs, outcome, { ...(limit ? { retry_after: (lane && keeperForLane(lane))?.resets_at ?? null } : {}),
       ...(it.stuckRestart ? { note: '卡住重開' } : {}), ...(e.halfDone ? { half_done: true } : {}) })
   }
-  // A lane that saw its one owed prompt and still ended normally has completed that row.
+  // Settle a normal exit after its owed prompt. A required receipt can keep the claim owed.
   if (e.reason === 'normal') itemReceiver?.report(laneRefs.filter(r => itemReceiver!.claims.wasOwed(r.onsen_item_id)), 'completed')
   releaseScheduleThread(lane, it)                                           // WO-164 point 4: a schedule's run is over: its thread lets the lane go
   const gaveUp = retryable && it.attempts >= MAX_ATTEMPTS
   asWake({ kind: 'lane_exit', rule: gaveUp ? 'exit-failed' : 'exit-owes', urgency: 'ordered', lane: lane?.id ?? it.lane }, () => {   // WO-147
     endTask(it, lane, endWords(e.reason, it), e.reached ?? '')
-    exitRule(lane, it, gaveUp ? failedHandoffText(it) : e.said ?? '', gaveUp ? HANDOVER_RECORD_MAX : 1000)
+    exitRule(lane, it, gaveUp ? failedHandoffText(it) : e.said ?? '', gaveUp ? HANDOVER_RECORD_MAX : 1000, e.reason === 'normal')
   })
   // A bound row follows its run's actual exit unless exitRule handed it to main.
   if (!explicitlyClosed && (e.reason === 'normal' || e.reason === 'closed')) itemReceiver?.report(laneRefs, outcome)
@@ -6028,12 +6028,15 @@ export function callAnswered(to: string, replyTo: unknown): CallRef | null {
   }
   return null
 }
-function receiptTarget(session: string, turn: string | undefined, input: { run_id?: unknown; call_id?: unknown }): HeldCall {
-  const calls = itemReceiver?.claims.callsInTurn(session, turn) ?? []
-  const run = String(input.run_id ?? '').trim(), call = String(input.call_id ?? '').trim()
-  const matches = calls.filter(c => (!run || c.run === run) && (call ? c.call === call : c.scheduled))
-  if (matches.length === 1 && matches[0]!.call) return matches[0]!
-  throw receiptMismatch(calls, run, call)
+function receiptTarget(tok: RunTok, input: { run_id?: unknown; call_id?: unknown }): Promise<HeldCall> {
+  return itemReceiver!.claims.laneReceiptTarget(tok.lane, tok.runId, String(input.run_id ?? '').trim(), String(input.call_id ?? '').trim())
+}
+
+function queueLaneReceipt(tok: RunTok, target: HeldCall, outcome: string, note: string, steps?: Step[] | null): { ok: boolean; text: string } {
+  const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), stripMarkup(note), steps)
+  const ok = itemReceiver!.claims.recordTurnResult(target.item, tok.lane, tok.runId, result)
+  const name = target.run ? 'scheduler run ' + target.run : 'Call ' + target.call
+  return { ok, text: ok ? 'Call result queued for ' + name + '.' : '無法記錄 Call ' + target.call + ' 的回執' }
 }
 
 function peerReply(to: string, quote: unknown, calls: HeldCall[], bound: { id: string; from?: string; no_reply?: boolean; btcc_msg_id?: string; onsen_items?: ItemRef[] }[], source = journal): CallReply | null {
@@ -7497,13 +7500,22 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       return 'handed to the main: it gets your text, takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.' + told
     }
     case 'receipt': {
-      const target = takingItems() ? receiptTarget(tok.lane, tok.runId, a) : null
+      const target = takingItems() ? await receiptTarget(tok, a) : null
       const runIdArg = target ? target.run ?? '' : String(a.run_id ?? '').replace(/\D/g, '')
       const outcome = String(a.outcome ?? 'done')
       // WO-125 (C, B): checked before anything is recorded; a refused receipt records nothing. C: a step marked not done and a success outcome, in a
       // run that handed nothing to the main. B: a scheduled run's receipt filed as a success while a refused write or command still counts.
       const parsed = receiptStepsOn() || (takingItems() && runIdArg) ? parseSteps(a.steps) : null
       if (parsed && !Array.isArray(parsed)) return `沒有記錄：${parsed.why}`
+      const receiptText = [a.summary, a.happened, a.did, a.promised, a.needs_main].filter(x => typeof x === 'string').join(' ')
+      if (target?.previousTurn) {
+        // This receipt belongs to the stopped turn. It must not close the current run's obligations.
+        if (receiptStepsOn() && !parsed && target.scheduled) return missingStepsRefusal(runIdArg)
+        if (parsed?.some(step => !step.done) && isSuccess(outcome)) return stepsRefusal(outcome, parsed)
+        const queued = queueLaneReceipt(tok, target, outcome, receiptText, parsed)
+        if (!queued.ok) throw new Error(queued.text)
+        return queued.text
+      }
       // WO-132 (item 6): this run's notify_joey was dropped by the de-duplication (Joey has that line): a report step marked not done is done, as recorded
       const steps = parsed && tok.notifyDeduped ? dedupedSteps(parsed).steps : parsed
       // WO-129 (item 1): the run a schedule gave this lane files its receipt with its steps; other runs (mail, a peer's call, an alert): optional
@@ -7524,10 +7536,9 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       if (steps) { tok.steps = { marked: steps.length, notDone: steps.filter(x => !x.done).length }; tok.stepList = steps }
       // 002b: a receipt that carries the four-part report goes to the main's digest (notify_main); a bare one stays ledger-only. Tag markup is stripped (B21).
       const rep = cleanReport(a)
-      const receiptText = [a.summary, a.happened, a.did, a.promised, a.needs_main].filter(x => typeof x === 'string').join(' ')
       if (target) {
-        const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), stripMarkup(receiptText), steps)
-        if (!itemReceiver!.claims.recordTurnResult(target.item, tok.runId, result)) throw new Error('無法記錄 Call ' + target.call + ' 的回執')
+        const queued = queueLaneReceipt(tok, target, outcome, receiptText, steps)
+        if (!queued.ok) throw new Error(queued.text)
       }
       tok.receipt = { outcome, text: receiptText }
       for (const id of runEventIds(tok)) events.closeAccount(id, outcome)   // WO-177: the receipt closes the run's account (lanes-events.ts closeAccount)
@@ -7979,7 +7990,7 @@ function declineAid(tok: RunTok): string | null {
 // the run (a worker's topic) that the run ended without answering was listed in the run's hand-over but filed on the run's own event, with that
 // event's text; the main's report met the hand-over there, and the steered message stayed owed for ever (its route never settled).
 // 002w (A): over the run's event set (runEvents): Joey's messages steered into an earlier attempt and those riding in it (`extra`) as well.
-function exitRule(lane: Lane | undefined, it: QItem, said: string, max = 1000): void {
+function exitRule(lane: Lane | undefined, it: QItem, said: string, max: number, normal: boolean): void {
   const owing = runEvents(it).map(ev => ({ ev, open: events.openObs(ev.id) })).filter(x => x.open.length)
   if (!owing.length) {
     asWake({ kind: 'lane_exit', rule: 'exit-none', urgency: 'silent', lane: lane?.id ?? it.lane },          // WO-147
@@ -7987,6 +7998,8 @@ function exitRule(lane: Lane | undefined, it: QItem, said: string, max = 1000): 
     return
   }
   for (const { ev, open } of owing) {
+    // A normal exit leaves a required receipt with its lane. Only an explicit handoff transfers it.
+    if (normal && ev.onsen_items?.some(ref => itemReceiver?.claims.missingReceipt(ref.onsen_item_id))) continue
     const what = open.map(o => o.kind === 'joey' ? 'Joey 還沒收到這件事的回報' : o.kind === 'peer' ? `${o.to} 還在等回答` : `排程 run ${o.run_id} 還沒有回執`).join('；')
     handToMain(ev.id, lane, `${lane?.id ?? it.lane} 處理 ${ev.from} 的事，結束時還欠：${what}。請主線接手並回報（由你回報 Joey 一次）。${said}\n原文：${ev.text.slice(0, 300)}`, undefined,
       ev.cls ?? ev.trigger ?? it.ev.cls ?? it.ev.trigger, max)
@@ -8215,10 +8228,8 @@ function receiptNotRecorded(why: string, fate: 'refused' | 'pending' | 'nocred' 
 }
 export async function completeRun(tok: RunTok, runId: string, outcome: string, note: unknown, via: 'receipt' | 'btcc-receipt', steps?: Step[] | null): Promise<{ ok: boolean; text: string; leftForMain?: boolean }> {
   if (takingItems()) {
-    const target = receiptTarget(tok.lane, tok.runId, { run_id: runId })
-    const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), stripMarkup(String(note ?? '')), steps)
-    const ok = !!itemReceiver?.claims.recordTurnResult(target.item, tok.runId, result)
-    return { ok, text: ok ? 'Call result queued for scheduler run ' + target.run + '.' : 'Could not queue the Call result.' }
+    const target = await receiptTarget(tok, { run_id: runId })
+    return queueLaneReceipt(tok, target, outcome, String(note ?? ''), steps)
   }
   if (receiptLeftForMain(runId)) {                                       // 1.38.2: the main's to complete (receiptLeftForMain)
     logos('lane.receipt_left_for_main', { lane: tok.lane, run: tok.runId, run_id: runId, via, outcome })
@@ -8396,7 +8407,8 @@ async function openLaneSession(token: string): Promise<StreamableHTTPServerTrans
       tok.closers.push(name)
       return { content: [{ type: 'text', text: out }] }
     } catch (e) {
-      return { content: [{ type: 'text', text: `${name} failed: ${e instanceof Error ? e.message : e}` }], isError: true }
+      const message = e instanceof Error ? e.message : String(e)
+      return { content: [{ type: 'text', text: e instanceof ImmutableReceiptError ? message : `${name} failed: ${message}` }], isError: true }
     }
   })
   const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
@@ -9281,7 +9293,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     const outcome = String(b.outcome ?? 'done'), note = stripMarkup(String(b.note ?? '')).slice(0, 200)
     let target: HeldCall | undefined
     if (takingItems()) {
-      try { target = receiptTarget(tok.lane, tok.runId, b); run = target.run ?? '' }
+      try { target = await receiptTarget(tok, b); run = target.run ?? '' }
       catch (e) { sendJson(res, 200, { ok: false, refile: true, text: (e as Error).message }); return true }
     }
     // WO-129 (item 2, 3): a lane completes a scheduled run only with the receipt tool (its steps): its btcc-receipt complete, or a direct call of the completion
@@ -9294,11 +9306,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       logos('lane.receipt_cli_refused', { lane: tok.lane, run: tok.runId, run_id: run || null, via: how })
       sendJson(res, 200, { ok: false, cli_blocked: true, text: receiptCliPointer(run || runIdOf(tok), how) }); return true
     }
-    if (target && !run) {
-      const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), note)
-      const ok = itemReceiver!.claims.recordTurnResult(target.item, tok.runId, result)
-      sendJson(res, 200, { ok, text: ok ? 'Call result queued for Call ' + target.call + '.' : 'Could not queue the Call result.' }); return true
-    }
+    if (target && (!run || target.previousTurn)) { sendJson(res, 200, queueLaneReceipt(tok, target, outcome, note)); return true }
     if (!run) { sendJson(res, 200, { ok: false, text: 'no run id: btcc-receipt complete <run>' }); return true }
     // WO-125 (B): while a refused write or command of this run counts, the run is not completed as a success; the hook tells the lane to file it again
     const bl = blockFactsOn() ? blockedFacts(tok.blocked) : null
@@ -9310,7 +9318,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       sendJson(res, 200, { ok: false, left_for_main: true, text: c.text }); return true
     }
     if (bl && isSuccess(outcome) && !receiptFiled(run)) { sendJson(res, 200, { ok: false, text: blockedReceiptRefusal(run, outcome, bl), refile: true }); return true }
-    const c = await completeRun(tok, run, outcome, note || undefined, 'btcc-receipt')
+    const c = target ? queueLaneReceipt(tok, target, outcome, note) : await completeRun(tok, run, outcome, note || undefined, 'btcc-receipt')
     if (c.ok) ledger({ lane: tok.lane, thread: S.lanes[tok.lane]?.thread ?? null, event: tok.evId, kind: 'receipt', text: `run ${run}: ${outcome}${note ? ' — ' + note : ''}（btcc-receipt）${bl ? `\n${blockedLine(bl)}` : ''}`,
       ...(bl ? { refs: { blocked: bl } } : {}) })
     if (c.ok && bl) noteBlocked(tok)

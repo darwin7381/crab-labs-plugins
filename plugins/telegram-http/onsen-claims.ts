@@ -6,7 +6,7 @@ import type { ItemResultLine, OnsenClient } from './onsen-client.ts'
 import type { Journal } from './lanes-state.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
 import { claudeSessionId, roamerSessionId, type InboxItem, type ItemRef, type ReceivingState, type ReceivingTarget } from './onsen-items.ts'
-import { receiptMismatch, type ClaimStore, type HeldCall, type ItemReport, type Outcome, type ReportFields, type RetryDelivery } from './onsen-receive.ts'
+import { ImmutableReceiptError, receiptMismatch, type ClaimStore, type HeldCall, type ItemReport, type Outcome, type ReportFields, type RetryDelivery } from './onsen-receive.ts'
 
 const intermediate = new Set<Outcome>(['in_session', 'owed', 'background', 'stuck', 'deferred'])
 const week = 7 * 86400_000
@@ -14,7 +14,8 @@ type Claim = {
   claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   mail_id?: string; mailText?: string
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
-  peerResultKeyFree?: true
+  peerResultKeyFree?: true; alertCall?: true
+  awaitingReceipt?: true // The turn ended. A later receipt can now complete this same claim.
   pendingSwitch?: 'control' | 'command'; scheduled?: boolean; run_id?: string; call_id?: string; handback?: true; forMain?: true; intakeAt?: string; target?: ReceivingTarget
   stop?: { turn: string; at: number }
 }
@@ -27,7 +28,7 @@ const localSession = (row: Claim) => row.registry_session ?? row.session_id
 type Done = { item_id: string; claim_id: string; at: number; version?: number }
 // The Item lease can end at a handoff or Stop while its Call still belongs to this main.
 type MainCall = HeldCall & { call: string; claim?: string; turn?: string; retiredAt?: number; final?: string }
-const immutableReceipt = (call: string, state: string) => new Error(`Call ${call} 已經是 ${state}，不能再改`)
+const needsReceipt = (row: Claim): boolean => !!(row.scheduled || row.alertCall)
 type Spool = Pick<OnsenClient, 'recordItemReport' | 'recordCall' | 'recordDetachedResult' | 'unreceiptedMainCalls'
   | 'hasCallResult' | 'findRunCall' | 'receiptCallState' | 'hasItemReports' | 'lookupItem' | 'checkClaimedCall'> & {
   cfg: { agent: string; log?: (level: 'info', message: string) => void }
@@ -94,6 +95,12 @@ export class Claims implements ClaimStore {
   }
 
   wasOwed(id: string): boolean { return this.rows[id]?.last_outcome === 'owed' }
+  missingReceipt(id: string): boolean {
+    const row = this.rows[id]
+    if (!row?.in_session_at || !this.owns(id) || !needsReceipt(row)) return false
+    if (row.call_id && this.mainCalls.get(row.call_id)?.retiredAt !== undefined) return false
+    return !this.spool.hasCallResult(id, row.call_id)
+  }
   carriedBy(connector: string): boolean { return this.connector === connector }
   upgradeCarrier(previous: string, connector: string): void {
     if (!this.carriedBy(previous)) return
@@ -140,11 +147,15 @@ export class Claims implements ClaimStore {
     this.clock(id)
     return true
   }
-  callsInTurn(session: string, turn?: string) {
-    return this.held().flatMap(item => {
+  callsInTurn(session: string, turn?: string): HeldCall[] { return this.heldCalls(session, turn, false) }
+  private heldCalls(session: string, turn: string | undefined, includeOwed: boolean): HeldCall[] {
+    if (!turn) return []
+    return this.held().flatMap<HeldCall>(item => {
       const row = this.rows[item]!
-      return turn && row.turn === turn && row.session_id === session && row.in_session_at && (row.scheduled || row.call_id)
-        ? [{ item, call: row.call_id, run: row.run_id, scheduled: !!row.scheduled }] : []
+      if (row.session_id !== session || !row.in_session_at || !(row.scheduled || row.call_id)) return []
+      const previousTurn = row.turn !== turn
+      if (previousTurn && !(includeOwed && row.awaitingReceipt)) return []
+      return [{ item, call: row.call_id, run: row.run_id, scheduled: !!row.scheduled, ...(previousTurn && { previousTurn: true }) }]
     })
   }
   mainOwnsCall(id: string): boolean {
@@ -166,7 +177,7 @@ export class Claims implements ClaimStore {
     return !!row && (offerVersion === undefined || offerVersion >= (row.offer_version ?? 0)) && (!row.last_outcome || intermediate.has(row.last_outcome))
   }
   handbackInTurn(session: string): boolean {
-    return Object.values(this.rows).some(row => row.handback && localSession(row) === session
+    return Object.values(this.rows).some(row => row.handback && !row.awaitingReceipt && localSession(row) === session
       && (row.last_outcome === 'in_session' || row.last_outcome === 'owed'))
   }
   inSession(id: string): boolean { return !!this.rows[id]?.in_session_at }
@@ -250,7 +261,12 @@ export class Claims implements ClaimStore {
     void verified.then(finish, () => finish(false))
   }
   cutUnfinished(): void {
-    for (const id of this.held()) this.report(id, 'cut')
+    for (const id of this.held()) {
+      const row = this.rows[id]!
+      // A finished turn's receipt may already be in the result spool after a crash.
+      if (needsReceipt(row) && (row.last_outcome === 'owed' || row.stop)) this.complete(id, row)
+      else this.report(id, 'cut')
+    }
   }
   start(): void {
     for (const id of this.held()) if (!this.waitingForMainCall(id)) this.clock(id)
@@ -261,10 +277,11 @@ export class Claims implements ClaimStore {
     const claim = row.claim!
     if (this.rows[row.id]?.claim_id === claim.id) return
     const message = row.message_id ?? row.payload?.message_id
-    const run = row.kind === 'schedule' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
+    const run = row.kind === 'schedule' || row.kind === 'alert' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
     // A reply's call_id belongs to its addressee as caller. Its own Item still needs delivery.
     const call = row.call_id && !row.refs.some(ref => ref.kind === 'call' && ref.value === row.call_id) ? row.call_id : null
     this.rows[row.id] = { ...(row.kind === 'call' && call && { peerResultKeyFree: true }), ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), ...(forMain ? { forMain: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
+      ...(row.kind === 'alert' && call && { alertCall: true }),
       ...(row.kind === 'mail' && row.mail_id && row.payload.ring !== true && row.payload.wake !== 'mail' && { mail_id: row.mail_id }),
       ...(message != null ? { message_id: String(message) } : {}) }
     this.rememberMainCall(row.id, this.rows[row.id]!)
@@ -320,11 +337,17 @@ export class Claims implements ClaimStore {
     if (row.run_id && row.call_id) return { claim, event: id, idem: `call:${row.call_id}:result`, run_id: row.run_id, call_id: row.call_id, body: { result } }
     if (row.call_id && claim) return { claim, event: id, idem: peerResultKey(id, claim.claim_id), call_id: row.call_id, body: { result } }
   }
-  recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean {
+  private recordResult(line: ItemResultLine, row?: Claim): boolean {
+    const recorded = row ? this.spool.recordCall(line) : this.spool.recordDetachedResult(line)
+    if (recorded && row?.awaitingReceipt) this.complete(line.event, row)
+    return recorded
+  }
+  recordTurnResult(id: string, session: string, turn: string, result: ItemResultLine['body']['result']): boolean {
     const row = this.rows[id]
-    if (!this.owns(id) || row.turn !== turn || (row.session_id !== 'main' && this.mainOwnsCall(id))) return false
+    if (!this.owns(id) || row.session_id !== session || (row.turn !== turn && !row.awaitingReceipt) || (session !== 'main' && this.mainOwnsCall(id))) return false
+    if (needsReceipt(row) && this.spool.hasCallResult(id, row.call_id)) return false
     const line = this.resultLine(id, row, result)
-    return !!line && this.spool.recordCall(line)
+    return !!line && this.recordResult(line, row)
   }
   private async mainReceiptState(c: MainCall): Promise<string | undefined> {
     if (c.final) return c.final
@@ -353,26 +376,47 @@ export class Claims implements ClaimStore {
       const { c, state } = available[0]!
       if (!state) throw new Error(`無法確認 Call ${c.call} 的狀態，請稍後再交回執。`)
       // The status read may overlap another receipt or a re-take. Admission and the spool write are synchronous.
-      if (c.retiredAt !== undefined || this.spool.hasCallResult(c.item, c.call)) throw immutableReceipt(c.call, c.final ?? state)
+      if (c.retiredAt !== undefined || this.spool.hasCallResult(c.item, c.call)) throw new ImmutableReceiptError(c.call, c.final ?? state)
       const row = this.rows[c.item]
       const bound = row?.call_id === c.call && row.session_id === 'main' && this.owns(c.item)
       const line = this.resultLine(c.item, { call_id: c.call, run_id: c.run, claim_id: bound ? row.claim_id : c.claim }, result)
-      if (!line || !(bound ? this.spool.recordCall(line) : this.spool.recordDetachedResult(line))) throw new Error('無法記錄 Call ' + c.call + ' 的回執')
+      if (!line || !this.recordResult(line, bound ? row : undefined)) throw new Error('無法記錄 Call ' + c.call + ' 的回執')
       c.retiredAt = this.now()
       this.save()
       return c
     }
     // An old ledger may already have retired a terminal Call. Onsen can explain the refusal;
     // only a local binding above authorizes a result write.
-    if (named && !matches.length) {
-      const lookup = run ? await this.spool.findRunCall(run, 2000) : undefined
-      const id = run ? lookup && 'found' in lookup && lookup.found.id : call
-      if (id && (!call || id === call)) {
-        const state = await this.spool.checkClaimedCall(id)
-        if (typeof state === 'object' && state.final !== 'http_404') throw immutableReceipt(id, state.final)
-      }
-    }
+    if (named && !matches.length) await this.rejectTerminalReceipt(run, call)
     throw receiptMismatch(open, run, call)
+  }
+  private async rejectTerminalReceipt(run: string, call: string): Promise<void> {
+    const lookup = run ? await this.spool.findRunCall(run, 2000) : undefined
+    const id = run ? lookup && 'found' in lookup && lookup.found.id : call
+    if (id && (!call || id === call)) {
+      const state = await this.spool.checkClaimedCall(id)
+      if (typeof state === 'object' && state.final !== 'http_404') throw new ImmutableReceiptError(id, state.final)
+    }
+  }
+  async laneReceiptTarget(session: string, turn: string, run: string, call: string): Promise<HeldCall> {
+    const named = !!(run || call)
+    const calls = this.heldCalls(session, turn, named)
+    const matches = calls.filter(c => (!run || c.run === run) && (!call || c.call === call) && (named || c.scheduled))
+    if (matches.length === 1 && matches[0]!.call) {
+      const target = matches[0]!, id = target.call!
+      if (!needsReceipt(this.rows[target.item]!)) return target
+      const remote = await this.spool.receiptCallState(id)
+      const recorded = this.spool.hasCallResult(target.item, id)
+      if (!remote) {
+        // Intake already checked this turn's Call. Its first receipt can still use the retry spool.
+        if (!target.previousTurn && !recorded) return target
+        throw new Error(`無法確認 Call ${id} 的狀態，請稍後再交回執。`)
+      }
+      if (remote.final || remote.hasResult || recorded) throw new ImmutableReceiptError(id, remote.state)
+      return target
+    }
+    if (!matches.length && named) await this.rejectTerminalReceipt(run, call)
+    throw receiptMismatch(calls, run, call)
   }
   waitingForMainCall(id: string): boolean { return this.mainCallChecks.has(this.rows[id]!) }
   async checkMainCall(id: string, retry?: RetryDelivery): Promise<'open' | 'wait' | { final: string; note: string }> {
@@ -418,26 +462,26 @@ export class Claims implements ClaimStore {
   report(id: string, outcome: Outcome, fields: ReportFields = {}, expectReceipt = true): boolean {
     const row = this.rows[id]
     if (!this.owns(id)) return false
-    if (row.last_outcome === outcome) return true
+    if (outcome === 'cut' && row.awaitingReceipt) return false
+    const awaitingReceipt = outcome === 'completed' && expectReceipt && this.missingReceipt(id)
+    if (awaitingReceipt) outcome = 'owed'
+    if (row.last_outcome === outcome && (!awaitingReceipt || row.awaitingReceipt)) return true
     const body = { claim_id: row.claim_id, outcome, at: new Date(this.now()).toISOString(),
       ...(row.session_id ? { session_id: row.session_id } : {}),
-      ...(outcome === 'completed' && (row.replies || row.registry_session) ? { response_message_ids: row.replies ?? [] } : {}), ...fields }
+      ...(outcome === 'completed' && (row.replies || row.registry_session) ? { response_message_ids: row.replies ?? [] } : {}), ...(awaitingReceipt ? {} : fields) }
     const line: ItemReport = { item_id: id, body }
     if (outcome === 'completed' && row.in_session_at && row.mail_id && row.mailText && row.session_id) {
       line.mail = { id: row.mail_id, text: row.mailText, ...(row.session_id !== 'main' && !row.target && { lane: row.session_id }) }
     }
-    if (outcome === 'completed' && (row.call_id || row.run_id)) line.resultFor = { call_id: row.call_id, run_id: row.run_id }
+    if (awaitingReceipt || outcome === 'completed' && (row.call_id || row.run_id)) line.resultFor = { call_id: row.call_id, run_id: row.run_id }
     if (outcome === 'in_session' && row.turn) line.binding = { turn: row.turn, registry_session: row.registry_session }
-    const schedule = outcome === 'completed' && expectReceipt && row.in_session_at && row.scheduled
-      && !(row.call_id && this.mainCalls.get(row.call_id)?.retiredAt !== undefined)
-      ? { mainSession: row.session_id === 'main' && row.run_id ? row.registry_session : undefined } : undefined
-    if (!this.spool.recordItemReport(line, schedule)) throw new Error('could not spool item report for ' + id)
+    if (row.last_outcome !== outcome && !this.spool.recordItemReport(line)) throw new Error('could not spool item report for ' + id)
     this.replay(line)
     this.clock(id)
     return true
   }
   /** Restore a line appended before a crash between the spool append and ledger rename. */
-  replay({ item_id: id, body, binding }: ItemReport): void {
+  replay({ item_id: id, body, binding, resultFor }: ItemReport): void {
     const row = this.rows[id]
     if (row?.claim_id !== body.claim_id) return
     if (body.outcome === 'not_taken' && row.target && row.last_outcome !== 'not_taken') {
@@ -451,6 +495,10 @@ export class Claims implements ClaimStore {
       }
     }
     row.last_outcome = body.outcome
+    if (body.outcome === 'owed' && resultFor) {
+      row.awaitingReceipt = true
+      delete row.stop
+    } else if (body.outcome !== 'owed') delete row.awaitingReceipt
     if (body.outcome === 'in_session') {
       row.in_session_at = body.at
       const legacy = claudeSessionId(body.session_id) ? body.session_id : undefined
@@ -464,7 +512,10 @@ export class Claims implements ClaimStore {
   }
   acknowledged(line: ItemReport, accepted: boolean, item?: InboxItem): void {
     const { item_id: id, body } = line
-    if (intermediate.has(body.outcome)) return
+    if (intermediate.has(body.outcome)) {
+      // Core may already have accepted an old daemon's completion before its response was lost.
+      if (!(body.outcome === 'owed' && line.resultFor && accepted && (item?.state === 'completed' || item?.state === 'cancelled'))) return
+    }
     if (accepted && ['completed', 'stopped', 'not_applied'].includes(body.outcome)) this.receivers.delete(id)
     if (accepted && body.outcome === 'completed' && item?.state === 'completed') {
       if (!this.done.some(d => d.claim_id === body.claim_id && d.item_id === id))
@@ -507,7 +558,7 @@ export class Claims implements ClaimStore {
   finalStop(session: string, turn: string): void {
     let updated = false
     for (const row of Object.values(this.rows)) {
-      if (localSession(row) !== session) continue
+      if (localSession(row) !== session || row.awaitingReceipt) continue
       if (row.stop?.turn !== turn && (row.turn === turn || row.last_outcome === 'background')) { row.stop = { turn, at: this.now() }; updated = true }
     }
     if (updated) this.save()

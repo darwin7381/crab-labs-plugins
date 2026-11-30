@@ -15,7 +15,12 @@ const empty = (): ReceiveResult => ({ given: new Set(), gone: new Set(), claimed
 export const itemIds = (refs: ItemRef[]) => refs.map(r => r.onsen_item_id)
 
 export type RetryDelivery = (id: string) => void | Promise<void>
-export type HeldCall = { item: string; call?: string; run?: string; scheduled: boolean }
+export type HeldCall = { item: string; call?: string; run?: string; scheduled: boolean; previousTurn?: true }
+export class ImmutableReceiptError extends Error {
+  constructor(call: string, state: string) {
+    super(`這一則回執沒有交出去：Call ${call} 已經是 ${state}，不能再改。`)
+  }
+}
 export function heldDescription(calls: HeldCall[]): string {
   return calls.map(c => [c.run && 'run ' + c.run, c.call && 'Call ' + c.call].filter(Boolean).join(' / ') || '排程 Item ' + c.item).join('、') || '沒有 Call'
 }
@@ -39,8 +44,10 @@ export type ClaimStore = {
   waitingForMainCall(id: string): boolean
   checkMainCall(id: string, retry?: RetryDelivery): Promise<'open' | 'wait' | { final: string; note: string }>
   recordMainReceipt(turn: string | undefined, run: string, call: string, result: ItemResultLine['body']['result']): Promise<HeldCall>
-  recordTurnResult(id: string, turn: string, result: ItemResultLine['body']['result']): boolean
+  laneReceiptTarget(session: string, turn: string, run: string, call: string): Promise<HeldCall>
+  recordTurnResult(id: string, session: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean
+  missingReceipt(id: string): boolean
   taken(row: InboxItem, ref: ItemRef, forMain?: boolean): void
   bind(id: string, session: string, turn: string, registrySession?: string, text?: string): void
   report(id: string, outcome: Outcome, fields?: ReportFields): boolean
