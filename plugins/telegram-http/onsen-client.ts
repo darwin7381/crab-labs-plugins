@@ -530,6 +530,7 @@ export class OnsenClient {
   readonly fastStats = { sent: 0, failed: 0 }
   private interval: ReturnType<typeof setInterval> | null = null
   private backoffMs = 0
+  private freshConnectionsUntil = 0
   private nextTryAt = 0
   private credWarnAt = 0
   private appendWarnAt = 0
@@ -945,7 +946,30 @@ export class OnsenClient {
       if (init.method !== 'POST' || !(livePeerQuote && path === '/send' || ['/v1/messages', '/v1/files', '/forms'].includes(path)))
         return Promise.reject(new Error('waiting for take confirmation'))
     }
-    return (this.cfg.fetch ?? fetch)(url, init)
+    return this.withConnectionRecovery(() => (this.cfg.fetch ?? fetch)(url,
+      performance.now() < this.freshConnectionsUntil ? { ...init, keepalive: false } : init), init.signal)
+  }
+
+  private async withConnectionRecovery<T>(operation: () => Promise<T>, signal?: AbortSignal | null): Promise<T> {
+    try { return await operation() }
+    catch (err) {
+      // Resetting a peek deliberately aborts it. A network failure or deadline can leave other sockets
+      // in Bun's pool half-open. Use fresh connections for a minute, including after the first success.
+      const cancelled = signal?.aborted ? signal.reason?.name !== 'TimeoutError' : err instanceof Error && err.name === 'AbortError'
+      if (!cancelled) this.freshConnectionsUntil = performance.now() + 60_000
+      throw err
+    }
+  }
+
+  private async jsonReply(r: Response, signal?: AbortSignal): Promise<{ status: number; json: any }> {
+    const json = await this.withConnectionRecovery(async () => {
+      try { return await r.json() }
+      catch (err) {
+        if (r.ok && !(err instanceof SyntaxError)) throw err  // headers alone cannot confirm a write or a listing
+        return null
+      }
+    }, signal)
+    return { status: r.status, json }
   }
 
   // ---------------------------------------------------------------- recording (the send path: never throws, never waits)
@@ -988,8 +1012,7 @@ export class OnsenClient {
       'Idempotency-Key': o.key.slice(0, 200), ...(o.name && headerName(o.name) ? { 'X-File-Name': headerName(o.name) } : {}) }
     try {
       const r = await this.fetchCore(`${this.cfg.base}/v1/files`, { method: 'POST', headers, body: bytes, signal: AbortSignal.timeout(timeoutMs) })
-      let json: any = null
-      try { json = await r.json() } catch {}
+      const { json } = await this.jsonReply(r)
       const d = json?.data ?? json
       if (r.status >= 200 && r.status < 300 && d?.id != null && /^\d{1,18}$/.test(String(d.id))) {
         this.stats.files_uploaded++
@@ -1351,20 +1374,17 @@ export class OnsenClient {
     if (method === 'POST') return this.post(path, body ?? {}, cred, timeoutMs, headers)
     if (method === 'PUT') return this.put(path, body ?? {}, cred, timeoutMs)      // WO-197: the connector's edit (PUT /v1/messages/<id>)
     const timeout = AbortSignal.timeout(timeoutMs)
+    const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout
     const r = await this.fetchCore(`${this.cfg.base}${path}`, { method, headers: this.headers(cred, headers), body: method === 'DELETE' ? JSON.stringify(body) : undefined,
-      signal: cancel ? AbortSignal.any([cancel, timeout]) : timeout })
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
+      signal })
+    return this.jsonReply(r, signal)
   }
   /** WO-172: a PUT whose body is bytes (an avatar), with this agent's credential; null: no credential; throws on a network error or the timeout */
   async putBytes(path: string, bytes: Uint8Array, contentType: string, timeoutMs = 20_000, headers?: Record<string, string>): Promise<{ status: number; json: any } | null> {
     const cred = this.cfg.credential()
     if (!cred) return null
     const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, { 'Content-Type': contentType, ...headers }), body: bytes, signal: AbortSignal.timeout(timeoutMs) })
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
+    return this.jsonReply(r)
   }
   /** WO-189: a file Onsen keeps (an attachment's `url`, Onsen's File.url) with this agent's credential. Only Onsen's own address (the origin and path of
    *  this client's base): the credential never goes anywhere else, another address throws. null: no credential. Throws on a network error, the
@@ -1380,23 +1400,21 @@ export class OnsenClient {
     if (!r.ok) { try { await r.body?.cancel() } catch {} return { status: r.status, bytes: null, mime } }
     const len = Number(r.headers.get('content-length') ?? NaN)
     if (Number.isFinite(len) && len > maxBytes) { try { await r.body?.cancel() } catch {} throw new Error(`too large (${len} bytes)`) }
-    const bytes = new Uint8Array(await r.arrayBuffer())
+    const bytes = new Uint8Array(await this.withConnectionRecovery(() => r.arrayBuffer()))
     if (bytes.byteLength > maxBytes) throw new Error(`too large (${bytes.byteLength} bytes)`)
     return { status: r.status, bytes, mime }
   }
   /** WO-175: a JSON PUT with this agent's credential (a Call's state) */
   private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
     const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'PUT', redirect, headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
-    const raw = await r.text()
+    const raw = await this.withConnectionRecovery(() => r.text())
     let json: any = null
     try { json = JSON.parse(raw) } catch { if (!r.ok) json = { error: raw } }
     return { status: r.status, json }
   }
   private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, livePeerQuote = false): Promise<{ status: number; json: any }> {
     const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, livePeerQuote)
-    let json: any = null
-    try { json = await r.json() } catch {}
-    return { status: r.status, json }
+    return this.jsonReply(r)
   }
 
   /** the lines after the cursor (complete lines only), each with the offset just past it */
@@ -1995,11 +2013,7 @@ export class OnsenClient {
   }
   private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
     const r = await this.fetchCore(`${this.cfg.base}${path}`, { redirect, headers: this.headers(cred, { 'X-Onsen-Via': via }), signal: AbortSignal.timeout(timeoutMs) })
-    let json: any = null
-    try { json = await r.json() } catch (e) {
-      if (r.ok && !(e instanceof SyntaxError)) throw e   // a successful lookup can still time out reading the body
-    }
-    return { status: r.status, json }
+    return this.jsonReply(r)
   }
   /** The scoped alias returns either the full message or its Onsen id. */
   private async getTelegramMessage(id: string, chat: string, cred: string, via: 'tool' | 'hook', tmo: number) {

@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -55,6 +55,34 @@ test.each(['headers', 'body'])('mention and send use live sockets after a write 
     warm.resolve()
     c.stop()
     await server.stop(true)
+    rmSync(c.cfg.dir, { recursive: true, force: true })
+  }
+})
+
+test('pooling survives a cancelled peek and HTTP refusals and resumes after network recovery', async () => {
+  const c = client(1), reuse: Array<boolean | undefined> = []
+  let now = 1000
+  const clock = spyOn(performance, 'now').mockImplementation(() => now)
+  c.cfg.fetch = (async (url, init) => {
+    reuse.push(init?.keepalive)
+    init?.signal?.throwIfAborted()
+    if (String(url).endsWith('/offline')) throw new TypeError('connection refused')
+    return new Response(null, { status: 403 })
+  }) as typeof fetch
+  try {
+    const cancel = AbortSignal.abort(new Error('cursor reset'))
+    await expect(c.request('GET', '/peek', undefined, 500, undefined, cancel)).rejects.toThrow('cursor reset')
+    expect((await c.request('GET', '/refusal'))?.status).toBe(403)
+    await expect(c.request('GET', '/offline')).rejects.toThrow('connection refused')
+    await c.request('GET', '/first')
+    now += 59_999
+    await c.request('GET', '/second')
+    now += 1
+    await c.request('GET', '/healthy')
+    expect(reuse).toEqual([undefined, undefined, undefined, false, false, undefined])
+  } finally {
+    clock.mockRestore()
+    c.stop()
     rmSync(c.cfg.dir, { recursive: true, force: true })
   }
 })
