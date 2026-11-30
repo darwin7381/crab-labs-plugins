@@ -24,7 +24,7 @@ import type { Journal, Row } from './lanes-state.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
-import { OPEN_WORK_REMINDER, type OpenWorkStop } from './lanes-open-work.ts'
+import { OPEN_WORK_REMINDER, taskListId, type OpenWorkStop } from './lanes-open-work.ts'
 
 import type { CallCheck, CallWait } from './onsen-client.ts'
 import { REG_SETTLE_MS, type Registry } from './onsen-status.ts'
@@ -79,6 +79,7 @@ export type MainEnv = {
   expectedSession: () => string[]
   registry?: Pick<Registry, 'mainForAdoption' | 'backgroundAgents'>
   openWorkStop?: OpenWorkStop
+  taskChecks?: { idle: (session: string) => boolean; scan: (session: string, list: string) => void }
   /** WO-205 (Chiron mesh-13475): the registry shows this agent's live main while M2 has no gen for REG_SETTLE_MS (`open`), or a gen registered
    *  (`clear`): a BTCC page alert to the connector's maintainer, relayed by the agent-inbox daemon with its mesh credential. Fire and forget */
   registryAlert?: (a: { state: 'open' | 'clear'; session?: string; pid?: number; why?: string }) => void
@@ -213,6 +214,7 @@ export function createMain(E: MainEnv) {
   let wallWakePending = false
   let seq = 0
   let restoredThrough = 0
+  let nextTaskScan = 0
 
   const J = (): Journal => E.journal
   const aidItem = (r: Row): AidItem => { const m = metaOf(r.notif); return { mid: m.message_id || m.btcc_msg_id || r.id, kind: m.message_id ? 'tg' : m.btcc_msg_id ? 'mesh' : 'sys',
@@ -511,6 +513,7 @@ export function createMain(E: MainEnv) {
         && fresh.probe === probe && mayOffer()
     }
     const eligible = (r: Row) => wallAllows(r, wall, probe) && (!r.onsen_items || !wall.active || probe || r.onsen_items.every((ref: ItemRef) => ref.kind === 'message'))
+      && (!r.task_checks || (g.state === 'idle' && !wall.active && E.taskChecks?.idle(g.session_id)))
     if (items(r => r.state === 'offered' && r.gen === g.id).length) return            // one offer opens one turn
     // 002w (E, gap 4): the oldest owed item whose own stream (its `via`) can take it. An item whose stream is down waits without holding the rest:
     // 2a936a7 tried only the oldest, so a mesh item behind a closed inbox stream held every later one, Joey's Telegram messages included.
@@ -543,7 +546,7 @@ export function createMain(E: MainEnv) {
     for (const it of probe ? candidates() : cands) {
       if (it.state !== 'queued' || down.has(String(it.via))) continue
       // Interrupted and batched items ride the lead, along with every refusal released by this clear.
-      let riders = items(r => r.id !== it.id && r.state === 'queued' && (heldCut(r) || r.reason === 'batched' || r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) || (wall.clear != null && accountFailure(r.reason))) && owed(r) && forGen(r, g) && eligible(r))
+      let riders = items(r => r.id !== it.id && r.state === 'queued' && !r.task_checks && (heldCut(r) || r.reason === 'batched' || r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) || (wall.clear != null && accountFailure(r.reason))) && owed(r) && forGen(r, g) && eligible(r))
       const checkedGroup = checked([it, ...riders], g, wall.clear)
       if (checkedGroup instanceof Promise) {
         const group = await checkedGroup
@@ -553,13 +556,14 @@ export function createMain(E: MainEnv) {
       }
       if (it.onsen_items || riders.some(r => r.onsen_items)) {
         if (it.via === 'tg' && !E.streamOpen(Number(g.pid))) continue
-        const group = await receiveRows([it, ...riders], false, stillReady)
+        const group = await receiveRows([it, ...riders], false, () => stillReady() && (!it.task_checks || eligible(it)))
         if (!group.includes(it)) {
           for (const r of group) if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'not_taken')
           continue
         }
         riders = group.filter(r => r !== it)
       }
+      if (it.task_checks && !eligible(it)) continue
       const dg = wall.active && !probe ? null : attachInfo(mb)
       const ids = [it.id, ...riders.map(r => r.id), ...(dg ? [dg.id] : [])]
       const p = (it.notif?.params ?? {}) as Record<string, any>
@@ -573,6 +577,8 @@ export function createMain(E: MainEnv) {
       for (const id of ids) inFlight.add(id)
       try { ok = await E.offer(notif, it.via as Via, Number(g.pid)) } catch (e) { E.log('warn', `lanes: offer of ${it.id} failed: ${e}`) }
       finally { for (const id of ids) inFlight.delete(id) }
+      // A Task reminder is fulfilled by one successful stream write, even if its gen ended during the write.
+      if (ok && it.task_checks) closeItem(it, { gen: g.id, prompt_id: null, reason: 'task_check_delivered' })
       const now = currentGen()
       if (!now || now.id !== g.id) return
       if (!ok) {
@@ -640,10 +646,11 @@ export function createMain(E: MainEnv) {
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
    *  fetched for it (pullable() first said there is something to pull) */
-  const pullable = (g: Row): boolean => items(r => r.state === 'queued' && owed(r) && forGen(r, g) && !waitsRetry(r)).length > 0
+  const queuedForPull = (r: Row, g: Row): boolean => r.state === 'queued' && !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
+  const pullable = (g: Row): boolean => items(r => queuedForPull(r, g)).length > 0
   async function pull(g: Row, prompt: string, mb: { text: string; posts: string[] } | null = null): Promise<Row[]> {
     const wall = wallDelivery(g)
-    let got = items(r => r.state === 'queued' && owed(r) && forGen(r, g) && !waitsRetry(r) && wallAllows(r, wall))     // WO-201: a failed turn's item waits for its retry time
+    let got = items(r => queuedForPull(r, g) && wallAllows(r, wall))     // WO-201: a failed turn's item waits for its retry time
     const verified = checked(got, g, wall.clear)
     if (verified instanceof Promise) {
       got = await verified
@@ -947,6 +954,10 @@ export function createMain(E: MainEnv) {
     idleSince = null
     if (stuck && !stuck.undelivered && stuck.gen === g.id) { stuck = null; E.tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck') }
     if (b.sub) return {}                                                    // in an open turn: a sign of life (and the all-clear), nothing else
+    if (E.openWorkStop && b.task_list_id !== undefined && (!b.session_id || b.session_id === g.session_id)) {
+      const list = taskListId(g.session_id, b.task_list_id)
+      if (list !== g.task_list_id) J().write('main', g.id, g.state, { task_list_id: list })
+    }
     if (heldStop) {
       if (!g.stop_held) setMain(g, 'in_turn', { stop_held: true })
       return {}
@@ -1027,7 +1038,7 @@ export function createMain(E: MainEnv) {
               return { block: '這一輪先不要結束。' + renderPulled(got) }
             }
           }
-          const openWork = E.openWorkStop?.check(session, (b.task_list_id ?? process.env.CLAUDE_CODE_TASK_LIST_ID) || session, p, b.stop_hook_active === true)
+          const openWork = E.openWorkStop?.check(session, taskListId(session, b.task_list_id), p, b.stop_hook_active === true)
           // A hook without a prompt ID still identifies the main's Tasks. Only a named turn can bind or finish deliveries.
           if (!p) return openWork ? { block: openWork } : {}
           const t = turnWork(g, p)
@@ -1165,6 +1176,7 @@ export function createMain(E: MainEnv) {
     // measure), so a resumed main gets the rules on its first prompt instead (UserPromptSubmit)
     const carried = ['startup', 'clear', 'compact'].includes(String(b.source ?? ''))
     J().write('main', id, goesOn ? 'in_turn' : E.streamOpen(pid) ? 'idle' : 'starting', { pid, session_id: sid, transcript_path: b.transcript_path ?? (goesOn ? same!.transcript_path ?? null : null),
+      ...(E.openWorkStop ? { task_list_id: taskListId(sid, b.task_list_id ?? (previous?.session_id === sid ? previous.task_list_id : undefined)) } : {}),
       source: b.source ?? null, stop_held: null, ...(goesOn ? {} : { prompt_id: null, tool_open: null, stopped_prompt: null }), end_reason: null, rules_shown: carried ? sid : null, ...carry,
       cut_turn: previous?.cut_turn ?? null, resume_sent: previous?.resume_sent ?? null, resumes: previous?.resumes ?? 0,
       undelivered_since: previous?.undelivered_since ?? null, undelivered_notice: previous?.undelivered_notice ?? null })
@@ -1290,6 +1302,11 @@ export function createMain(E: MainEnv) {
     const m = member()
     const wall = wallDelivery(g)
     const held = m === 'waiting' || wall.active
+    if (E.taskChecks && g?.state === 'idle' && !held && now >= nextTaskScan && E.taskChecks.idle(g.session_id)) {
+      nextTaskScan = now + 30_000
+      try { E.taskChecks.scan(g.session_id, taskListId(g.session_id, g.task_list_id)) }
+      catch (e) { E.log('warn', `open-work-stop: next_check: ${e}`) }
+    }
     const canReport = !held && (!g || ((g.state === 'idle' || g.state === 'starting') && !items(r => r.state === 'offered' && r.gen === g.id).length))
     flushUndelivered(now, g, m, canReport)
     const pending = pendingUndelivered()
