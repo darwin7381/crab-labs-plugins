@@ -686,23 +686,23 @@ export function createMain(E: MainEnv) {
       let riders = items(r => !handback(it) && (!handback(r) || batchedRider(r)) && r.id !== it.id && r.state === 'queued' && !r.task_checks && (hasCallFrom(r.onsen_items, peers) || heldCut(r) || r.reason === 'batched' || r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) || (wall.clear != null && accountFailure(r.reason))) && owed(r) && forGen(r, g) && eligible(r))
       const batchedHandback = riders.find(handback)
       riders = riders.filter(r => !handback(r) || r === batchedHandback)
-      const checkedGroup = checked([it, ...riders], g, wall.clear)
+      let group = [it, ...riders]
+      const checkedGroup = checked(group, g, wall.clear)
       if (checkedGroup instanceof Promise) {
-        const group = await checkedGroup
+        group = await checkedGroup
         if (!stillReady()) return
         if (!group.includes(it) || it.state !== 'queued') continue
-        riders = group.filter(r => r !== it && r.state === 'queued')
+        group = group.filter(r => r.state === 'queued')
       }
-      if (it.onsen_items || riders.some(r => r.onsen_items)) {
+      if (group.some(r => r.onsen_items)) {
         if (via === 'tg' && !E.streamOpen(Number(g.pid))) continue
-        const group = await receiveRows([it, ...riders], false, () => stillReady() && (!it.task_checks || eligible(it)))
-        if (!group.includes(it)) {
-          for (const r of group) if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'not_taken')
-          continue
-        }
-        riders = group.filter(r => r !== it)
+        group = await receiveRows(group, false, () => stillReady() && (!it.task_checks || eligible(it)))
       }
-      if (it.task_checks && !eligible(it)) continue
+      if (!group.includes(it) || (it.task_checks && !eligible(it))) {
+        for (const r of group) if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'not_taken')
+        continue
+      }
+      riders = group.filter(r => r !== it)
       const dg = wall.active && !probe ? null : attachInfo(mb)
       const ids = [it.id, ...riders.map(r => r.id), ...(dg ? [dg.id] : [])]
       const p = (it.notif?.params ?? {}) as Record<string, any>

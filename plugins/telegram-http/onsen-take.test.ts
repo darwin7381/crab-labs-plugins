@@ -9,7 +9,7 @@ import { connectorId, deliveryMode, machineName, takeRefusal, TakeMode, takeMode
 import { ItemPeek, itemRef, roamerSessionId, type InboxItem } from './onsen-items.ts'
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver, type Outcome } from './onsen-receive.ts'
-import { createMain, MAIN_IDLE_CONFIRM_MS, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEvent, type MainWall } from './lanes-main.ts'
+import { createMain, MAIN_IDLE_CONFIRM_MS, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MainEvent, type MainWall } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
 import { Registry, REGISTRY_SETTLE_MS } from './onsen-status.ts'
 
@@ -112,12 +112,13 @@ async function mainRig(backoff = 300_000, onOffer = async () => true, restart?: 
   const restarts: string[] = []
   const writer = { write: (write: import('./onsen-item-writes.ts').ItemWrite) => { r.client.recordItemWrite(write); r.client.start() } }
   let legacyCopy = false
-  const m = createMain({ journal, agent: 'adam', takingItems: () => !legacyCopy && r.mode.active, writeItem: write => writer.write(write), writtenItemId: key => r.client.writtenItemId(key), itemReceiver: () => legacyCopy ? undefined : r.receiver, log: () => {}, offer: async n => { offers.push(n); return onOffer() },
+  const env: MainEnv = { journal, agent: 'adam', takingItems: () => !legacyCopy && r.mode.active, writeItem: write => writer.write(write), writtenItemId: key => r.client.writtenItemId(key), itemReceiver: () => legacyCopy ? undefined : r.receiver, log: () => {}, offer: async n => { offers.push(n); return onOffer() },
     wallBackoff: () => backoff, registry: { mainForAdoption: () => null, backgroundAgents: () => bg },
     streamOpen: () => true, memberState: () => member, expectedSession: () => [sid], pidAlive: n => n !== pid || oldPidAlive, context: () => '', info: () => null,
     genChanged: () => {}, refused: () => {}, done: () => {}, undone: () => {},
     restartSession: async retryPid => { restarts.push(sid); await restart?.(retryPid); return sid }, tellJoey: (_s, rule) => notices.push(rule), genuineAfter: () => 1,
-    mainOwed: ids => ids.filter(id => owes === true || owes === id).map(id => ({ id, from: 'joey', text: id, owes: ['reply'] })), usageWall: () => wall })
+    mainOwed: ids => ids.filter(id => owes === true || owes === id).map(id => ({ id, from: 'joey', text: id, owes: ['reply'] })), usageWall: () => wall }
+  const m = createMain(env)
   r.client.watchItemWrites(m.itemWriteSettled)
   m.initMain(); r.attach(m)
   const hook = (event: string, data: Partial<MainEvent> = {}) => m.mainEvent({ event, pid, session_id: sid, prompt_id: 'turn', ...data })
@@ -132,7 +133,7 @@ async function mainRig(backoff = 300_000, onOffer = async () => true, restart?: 
     expect(r.outcomes(row.id)).toContain('in_session')
     return did
   }
-  return { useLegacyCopy(value: boolean) { legacyCopy = value }, ...r, writer, m, journal, offers, notices, restarts, hook, enqueue, bind, sid, oldPidExited() { oldPidAlive = false }, setWall(value: MainWall | null) { wall = value }, status(s: string, n = 0) { member = s; bg = n; r.claims.statusRecord(sid, s, () => bg, REGISTRY_SETTLE_MS) },
+  return { useLegacyCopy(value: boolean) { legacyCopy = value }, ...r, writer, m, env, journal, offers, notices, restarts, hook, enqueue, bind, sid, oldPidExited() { oldPidAlive = false }, setWall(value: MainWall | null) { wall = value }, status(s: string, n = 0) { member = s; bg = n; r.claims.statusRecord(sid, s, () => bg, REGISTRY_SETTLE_MS) },
     owing(value: boolean | string) { owes = value } }
 }
 
@@ -1378,6 +1379,32 @@ test('batched mail waits in Onsen and rides the next M1 take or leads after the 
     await until(() => mail.state === 'claimed')
     expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([timeout ? ['mail'] : ['next', 'mail']])
   }
+})
+
+test('a Task reminder releases batched mail if its main becomes busy after take', async () => {
+  const r = await mainRig(), mail = r.f.add('mail', 'mail')
+  let idle = true
+  r.env.taskChecks = {
+    idle: () => {
+      if (r.claims.owns(mail.id)) queueMicrotask(() => { idle = false })
+      return idle
+    },
+    scan: () => {},
+  }
+  r.status('busy')
+  const notif = { method: 'notifications/claude/channel', params: { content: 'mail', meta: {} } }
+  r.m.enqueue('peer', notif, { batched: true, fields: { onsen_items: [itemRef(mail)] } })
+  const reminder = r.m.enqueue('carry', { ...notif, params: { content: 'Task 1', meta: {} } },
+    { fields: { task_checks: [['1', '2020-01-01T00:00:00Z']] } })
+  await r.m.pump()
+  r.status('idle')
+  await r.m.pump()
+  await r.sync()
+  expect(idle).toBe(false)
+  expect(r.offers).toHaveLength(0)
+  expect(r.outcomes(mail.id)).toEqual(['not_taken'])
+  expect(r.claims.held()).toEqual([])
+  expect(r.journal.get('msg', reminder)?.state).toBe('queued')
 })
 
 test('a peer’s waiting calls share one take; its later call waits for the next main turn', async () => {
