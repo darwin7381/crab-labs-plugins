@@ -292,14 +292,14 @@ test('a missing owner and a missing group sender cannot authorize an addressed c
   expect(d.f.calls.filter(c => c.path === '/v1/messages' || c.path.endsWith('/extension-records'))).toHaveLength(0)
 })
 
-test('a numeric Onsen chat keeps its original user metadata and replies to the conversation named by the Item', async () => {
+test('an agent in a numeric Onsen chat keeps its member identity and replies to the conversation named by the Item', async () => {
   const d = await daemon(), conversation = '42', id = 'msg-a'
-  const row = d.f.add('web-group-item', 'message', { from: 'lab-b', message_id: id, payload: {
+  const row = d.f.add('web-group-item', 'message', { session_id: 'main', from: 'lab-b', message_id: id, payload: {
     from: 'lab-b', message_id: id, conversation_id: conversation, via: 'web', kind: 'text', text: '/status', client: null,
   } })
   const message = () => d.journal().find(r => r.rec === 'msg' && r.onsen_items?.[0]?.onsen_item_id === row.id)
   await waitFor(() => !!message())
-  expect(message().notif.params).toMatchObject({ content: '/status', meta: { chat_id: 'onsen:42', message_id: 'form-msg-a', user: 'onsen:42', user_id: 'onsen:42' } })
+  expect(message().notif.params).toMatchObject({ content: '/status', meta: { chat_id: 'onsen:42', message_id: 'form-msg-a', user: 'lab-b', user_id: 'lab-b', from_kind: 'agent' } })
   expect(message().onsen_items[0]).toMatchObject({ from: 'lab-b', from_kind: 'agent' })
   expect(d.f.calls.filter(c => c.path.endsWith('/take') || c.path === '/v1/messages')).toHaveLength(0)
   const client = new Client({ name: 'group-reply-test', version: '1' })
@@ -806,3 +806,28 @@ test('the mail lane takes its two coalesced events together and completes both',
   expect(takes.map(c => c.body.item_ids)).toEqual([['alpha','beta']])
   for (const r of rows) expect(d.f.history.filter(h => h.item_id === r.id).map(h => h.body.outcome)).toEqual(['in_session','completed'])
 }, 15000)
+
+for (const mode of ['pull', 'take']) test(mode + ' routes a group mention by an agent as a peer and keeps the member on the channel tag', async () => {
+  const chat = '-23'
+  const d = await daemon({}, mode === 'take' ? 200 : 409, root => {
+    writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ allowFrom: ['1'], groups: { [chat]: {} } }))
+    const router = join(root, '.lanes', 'router.json')
+    writeFileSync(router, JSON.stringify({ ...JSON.parse(readFileSync(router, 'utf8')),
+      wake_rules: [{ id: 'group-peer', when: { kind: ['peer_call'] }, to: 'main' }] }))
+    return {}
+  })
+  const payload = { conversation_id: '20', message_id: '313', from: 'lab-b', text: '@adam 回一句', kind: 'text',
+    client: { name: 'telegram', chat, msg_id: '7', user: '0', user_id: '0', meta: { user: 'joey', from_kind: 'human' } } }
+  if (mode === 'take') d.f.add('mention', 'message', { from: 'lab-b', from_kind: undefined, payload: { ...payload, from_kind: 'agent' } })
+  else {
+    const r = await fetch(d.base + '/onsen/person', { method: 'POST', headers: { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'person_message', payload }) })
+    expect(r.status).toBe(200)
+  }
+  const row = () => d.journal().find(r => r.notif?.params?.content === payload.text)
+  await waitFor(() => !!row())
+  expect(row()).toMatchObject({ kind: 'peer', via: 'tg', notif: { params: { meta: { user: 'lab-b', user_id: 'lab-b', from_kind: 'agent' } } } })
+  const routes = readFileSync(join(d.lanes, 'routing.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(routes.find(r => r.text === payload.text)).toMatchObject({ from: 'lab-b', source: 'mesh', rule: 'wake:group-peer' })
+  expect(d.f.calls.filter(c => c.path === '/v1/members/lab-b')).toHaveLength(mode === 'take' ? 0 : 1)
+})

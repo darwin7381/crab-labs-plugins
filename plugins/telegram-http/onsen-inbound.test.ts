@@ -41,7 +41,7 @@ test('WO-197 rule A (Chiron 16:1xZ): client.meta over the tag\'s own values, a n
   applyClientMeta(meta, { reply_to_user: 'awesometon5', chat_id: '9', message_id: '9', ts: 'U', source: 's', topic: '9', user_id: '9', forward_origin: 'user' })
   expect(meta).toEqual({ chat_id: '1828', message_id: '5', user: 'joey', user_id: '1828', ts: 'T', topic: '3', reply_to_user: 'awesometon5', reply_to_text: 'x', forward_origin: 'user' })
   expect(Object.keys(meta).at(-1)).toBe('forward_origin')
-  expect([...CLIENT_META_FIXED].sort()).toEqual(['chat_id', 'message_id', 'source', 'topic', 'ts', 'user_id'])
+  expect([...CLIENT_META_FIXED].sort()).toEqual(['chat_id', 'from_kind', 'message_id', 'source', 'topic', 'ts', 'user_id'])
   applyClientMeta(meta, null); applyClientMeta(meta, undefined)
   expect(meta.reply_to_user).toBe('awesometon5')
   // a local image path is never taken from client.meta (the agent Reads it), nor added

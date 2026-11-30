@@ -61,6 +61,7 @@ export function inboundEffective(value: string | undefined, agent: string, partn
 /** what the arrival knew of one Telegram message (all the <channel> tag is built from; plain JSON, kept on disk) */
 export type Facts = {
   item?: import('./onsen-items.ts').ItemRef
+  agentSender?: string
   chat_id: string
   msgId?: number
   /** the content as the agent reads it (entities expanded; a file's placeholder such as (photo) when it has no caption) */
@@ -112,7 +113,7 @@ export function albumCountOf(f: Pick<Facts, 'albumCount' | 'clientMeta'>): numbe
  *  chat_id, message_id (reply / react / edit_message target them; the router's event id), ts (with chat_id and message_id, the key receipt.ts finds
  *  the delivered copy by), source (the tag's origin, Claude Code's), topic (the reply tool's topic and the router's lane: a reply lands there), user_id
  *  (whose message it is: the allowlist check of its delivery facts). Everything else the bridge sends wins over what the connector derived */
-export const CLIENT_META_FIXED: ReadonlySet<string> = new Set(['chat_id', 'message_id', 'ts', 'source', 'topic', 'user_id'])
+export const CLIENT_META_FIXED: ReadonlySet<string> = new Set(['chat_id', 'message_id', 'ts', 'source', 'topic', 'user_id', 'from_kind'])
 /** and image_path, image_path_<n>: a file on this machine the agent is told to Read, written only by this daemon (sonn, 16:3xZ): a client_meta that
  *  named one could point the agent at any local file. The bridge never sends it */
 export const CLIENT_META_LOCAL = /^image_path(_\d+)?$/
@@ -120,7 +121,7 @@ export const clientMetaFixed = (k: string): boolean => CLIENT_META_FIXED.has(k) 
 /** WO-197 (rule A): client.meta onto a tag, last, by whatever builds it (finishInbound; an album's flushAlbum, with its first item's): each key as is,
  *  over the tag's own value (a new key comes last), except CLIENT_META_FIXED and a local image path */
 export function applyClientMeta(meta: Record<string, string>, cm: Record<string, string> | null | undefined): void {
-  for (const [k, v] of Object.entries(cm ?? {})) if (!clientMetaFixed(k)) meta[k] = v
+  for (const [k, v] of Object.entries(cm ?? {})) if (!clientMetaFixed(k) && !(k === 'user' && meta.from_kind === 'agent')) meta[k] = v
 }
 
 /** WO-197: client.meta as tag attributes: every key shaped as an attribute name (letters, digits, _; not starting with a digit), its value as is (a

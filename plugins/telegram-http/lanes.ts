@@ -1126,7 +1126,7 @@ export type ThreadKeyRes = { thread: string | null; key_kind: KeyKind; key: stri
 /** WO-164 point 1: threadKeyOf over the router's tables. `kind` = the item's kind as decideWake reads it */
 function resolveThread(ev: InEvent, kind: string): ThreadKeyRes {
   const from = String(ev.from ?? '').toLowerCase()
-  const r = threadKeyOf({ id: ev.id, source: ev.source, kind, refs: ev.refs, thread: ev.thread, reply_to_id: ev.reply_to_id, btcc_msg_id: ev.btcc_msg_id,
+  const r = threadKeyOf({ id: ev.id, source: ev.meta?.from_kind === 'agent' ? 'telegram' : ev.source, kind, refs: ev.refs, thread: ev.thread, reply_to_id: ev.reply_to_id, btcc_msg_id: ev.btcc_msg_id,
     chat: ev.meta?.chat_id, topic: ev.message_thread_id, reply_to_message_id: ev.reply_to_message_id }, {
     callThread: th => {
       const t = S.threads[th]
@@ -1795,7 +1795,7 @@ function wakeStateOf(ev: InEvent | null, extra: Partial<WakeState> = {}): WakeSt
 /** the line a conversation belongs to, from the router's tables (a quoted lane message, a worker topic, the thread / reply_to): 'main', a lane kind, null */
 function convOwnerOf(ev: InEvent): string | null {
   const kindOf = (id: string | undefined | null): string | null => { const l = id ? S.lanes[id] : undefined; return l && l.status !== 'closed' ? (LANE_KIND_SET.has(l.kind) ? l.kind : 'reflex') : null }
-  if (ev.source === 'telegram') {
+  if (ev.source === 'telegram' || ev.meta?.from_kind === 'agent') {
     if (ev.reply_to_message_id && S.botmsgs[ev.reply_to_message_id]) return kindOf(S.botmsgs[ev.reply_to_message_id])
     if (ev.message_thread_id && S.topics[ev.message_thread_id]) return kindOf(S.topics[ev.message_thread_id])
     return null
@@ -1835,7 +1835,10 @@ function ruleForVerdict(v: WakeVerdict, ev: InEvent, item: WakeItem, st: WakeSta
   // WO-164: a mail on the main's thread, batched (owner-mail-main); WO-181: a mention item (mention). Any rule whose map is `batch` is (the table says it)
   if (batchRule(v.rule, cfg)) return { id, match: {}, to: 'main', batch: true }
   const byOwner = v.rule === 'owner' || v.rule === 'owner-rest' || v.rule === 'joey-owner' || (v.origin.startsWith('legacy:') && st.owner && dest === `lane:${st.owner}`)
-  if (byOwner && ev.source === 'telegram') return { id, match: {}, to: ev.reply_to_message_id && S.botmsgs[ev.reply_to_message_id] ? 'quoted_lane' : 'topic_worker', trigger: 'joey' }
+  if (byOwner && (ev.source === 'telegram' || ev.meta?.from_kind === 'agent' && ['quoted', 'topic'].includes(ev.tkey?.via ?? ''))) {
+    return { id, match: {}, to: ev.reply_to_message_id && S.botmsgs[ev.reply_to_message_id] ? 'quoted_lane' : 'topic_worker',
+      trigger: ev.source === 'telegram' ? 'joey' : 'peer' }
+  }
   if (byOwner && st.owner && (ev.tkey?.thread || ev.tkey?.lane)) {
     // WO-164: an alert of an incident a lane owns goes through the alert path (its repeat gate and the incident merge, keyed by the field); a thread the
     // router's own links reach (a call's thread, a reply to our send) through the thread path (its gates); any other keyed thread to its owner
@@ -2610,7 +2613,7 @@ function toMain(ev: InEvent, d: Decision, opt: { owesOnlyMain?: boolean } = {}):
   const cls = evClassOf(ev)
   recordInbound(ev, { owner: 'main', class: cls, thread: d.thread ?? ev.tkey?.thread ?? (ev.flags?.includes('thread-not-yours') ? null : ev.thread), obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : eventObligations(ev, cls)).map(o => ({ ...o, state: 'handed',
     ...(o.kind === 'peer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))] })   // 002w (B, gap 9): the answer is due
-  return main.enqueue(kind, notif, { via: ev.source === 'telegram' || notice ? 'tg' : 'inbox', event: ev.id, ...(ev.person_message_ids?.length ? { fields: { person_message_ids: ev.person_message_ids } } : {}), ...(ev.onsen_items ? { fields: { person_message_ids: ev.person_message_ids, onsen_items: ev.onsen_items } } : {}), ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
+  return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind === 'agent' || notice ? 'tg' : 'inbox', event: ev.id, ...(ev.person_message_ids?.length ? { fields: { person_message_ids: ev.person_message_ids } } : {}), ...(ev.onsen_items ? { fields: { person_message_ids: ev.person_message_ids, onsen_items: ev.onsen_items } } : {}), ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
 }
 function itemEventId(ref: ItemRef): string {
   const id = 'item-' + ref.onsen_item_id + '-v' + ref.onsen_version
