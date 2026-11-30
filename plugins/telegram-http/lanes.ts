@@ -2326,8 +2326,7 @@ function settleBatch(): void {
  *  earliest of them has waited LANES_DEFER_MAX_WAIT_S, the main is woken once (one M1 item of its own) and the digest riding it lists every card waiting
  *  (「信箱有 N 件等你決定」). One batch at a time: while one is open no other is made. The clock is the cards' own placing time and the batch records, both in
  *  the state journal: a daemon restart keeps it. Run by the due sweep (dueTick). */
-export function batchTick(now = Date.now()): void { asWake({ kind: 'batch', rule: 'defer-batch', urgency: 'ordered' }, () => batchTickRun(now)) }   // WO-147
-function batchTickRun(now: number): void {
+export function batchTick(now = Date.now()): void {
   if (!batchWakeOn() || !events || !main || !S || !journal) return
   let open = false
   const batched = new Set<number>(), untold: Array<{ e: Row; w: Wait }> = []
@@ -2344,8 +2343,12 @@ function batchTickRun(now: number): void {
   if (!due.length) return
   const first = Math.min(...due.map(x => Date.parse(x.w.at)).filter(Number.isFinite))
   if (!Number.isFinite(first) || now < first + deferMaxWaitS() * 1000) return
-  const id = `batch-${now.toString(36)}-${shortId()}`
   const cards = [...new Set(due.map(x => x.w.mail_id))]
+  asWake({ kind: 'batch', rule: 'defer-batch', urgency: 'ordered' }, () => wakeBatch(cards, first, now))
+}
+
+function wakeBatch(cards: number[], first: number, now: number): void {
+  const id = `batch-${now.toString(36)}-${shortId()}`
   const mins = Math.max(1, Math.round((now - first) / 60_000))
   const text = batchWakeText(id, cards.length, new Date(first).toISOString(), mins)
   events.open(id, { class: 'peer', owner: 'main', from: 'lanes', text: `信箱的一批：${cards.map(m => `#${m}`).join('、')}（最早一件 ${stamp(new Date(first).toISOString())} 放進來，${mins} 分鐘沒告訴主線）`,
