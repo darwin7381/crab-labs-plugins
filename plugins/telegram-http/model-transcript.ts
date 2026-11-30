@@ -269,7 +269,7 @@ export class MainModelTranscript {
 
   // Polling continues while the TUI is busy or restarting. A receipt for another
   // model during this command must not replace the choice the supervisor will read.
-  async withSelection(value: string, switchMain: (writeError: string | null) => Promise<string>): Promise<string> {
+  async withSelection<T>(value: string, switchMain: (writeError: string | null) => Promise<T>): Promise<T> {
     const writeError = this.remember(value)
     this.requested = { value, saved: writeError === null }
     try { return await switchMain(writeError) }

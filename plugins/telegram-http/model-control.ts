@@ -6,9 +6,13 @@ import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
 import { MainModelTranscript, controlOutput, matchesModel, modelReceipt, nextMainRequest, selection, submittedQueue, validModel } from './model-transcript.ts'
 
 type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; queued?: string; modelToast?: string }
-type Pane = Screen & { id: string }
+type Pane = Screen & { id: string; text: string }
 type BoundPane = { main: ModelMain; pane: Pane }
 type PaneFailure = { reason: string; state: 'absent' | 'unidentified' | 'changed' }
+type QueuedModel = { main: ModelMain; check: ReturnType<typeof submittedQueue>; sentNow: boolean }
+type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel }
+export type ControlResult = string | { text: string; applyNow: () => Promise<ControlResult> }
+
 type Capture = (until: number, followSession: boolean) => Promise<BoundPane | PaneFailure>
 const noPane = '找不到唯一的主對話 tmux pane'
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
@@ -84,6 +88,31 @@ export function modelScreen(snap: Snap, busy = false): Screen {
   return { kind: 'blocked', description: '無法辨識的畫面' }
 }
 
+// An old toast can become the last output again on redraw. Look for an extra
+// receipt, or a new command/receipt pair if the old toast scrolled out.
+function freshToast(before: string, after: string, toast: string, command: string): boolean {
+  function occurrences(text: string) {
+    let lines = 0, pairs = 0, previous = ''
+    for (const row of text.split('\n')) {
+      const line = row.trim()
+      if (!line) continue
+      if (line === toast) {
+        lines++
+        if (previous === '❯ ' + command) pairs++
+      }
+      previous = line
+    }
+    return { lines, pairs }
+  }
+  const old = occurrences(before), live = occurrences(after)
+  return live.lines > old.lines || live.pairs > old.pairs
+}
+
+function sameTarget(expected: ModelMain, { main, pane }: BoundPane): boolean {
+  return main.pid === expected.pid && main.sessionId === expected.sessionId && main.transcript === expected.transcript &&
+    (!expected.paneId || pane.id === expected.paneId)
+}
+
 export type ControlNotice = (text: string, wait?: ControlWait) => Promise<void>
 
 // Only an identified registration can receive keys. null means the main is absent.
@@ -121,7 +150,7 @@ export class MainModelControl {
     if (!snap?.paneId || !isClaudeCmd(snap.cmd)) return null
     const screen = modelScreen(snap, main.busy)
     if (screen.kind !== 'limit' && this.stoppedPane === snap.paneId) this.stoppedPane = undefined
-    return { ...screen, id: snap.paneId }
+    return { ...screen, id: snap.paneId, text: snap.text }
   }
 
   // Both the watch and a /model at a limit use this one press. Re-read the
@@ -211,35 +240,46 @@ export class MainModelControl {
     }
   }
 
-  private async firstPane(until: number, followSession: boolean): Promise<(BoundPane & { capture: Capture }) | PaneFailure> {
+  private async firstPane(until: number, followSession: boolean, attempt?: ModelAttempt): Promise<(BoundPane & { capture: Capture }) | PaneFailure> {
     const main = this.io.main()
     if (!main || main === 'unidentified') return { reason: noPane, state: main === null ? 'absent' : 'unidentified' }
+    if (main.busy && attempt) attempt.busyTarget = main
     const capture = this.requestPane(main)
     const first = await capture(until, followSession)
     return 'reason' in first ? first : { ...first, capture }
   }
 
-  private async execute(command: string, notice: ControlNotice, beforeType: () => void): Promise<string | null> {
+  private async execute(command: string, notice: ControlNotice, beforeType: () => void, attempt?: ModelAttempt): Promise<string | null> {
     const model = command.startsWith('/model ') ? command.slice(7) : null
     const timeout = Date.now() + this.io.idleMs
-    const first = await this.firstPane(timeout, model !== null)
+    const immediate = attempt?.immediate
+    const press: { main?: ModelMain; read?: ReturnType<typeof nextMainRequest> } = {}
+    const recordPress = (main: ModelMain) => {
+      press.main = main
+      press.read = nextMainRequest(main.transcript, main.sessionId, Date.now())
+    }
+    if (immediate) recordPress(immediate)
+    const first = await this.firstPane(timeout, model !== null && !immediate, attempt)
+    if (immediate && ('reason' in first || !sameTarget(immediate, first))) return '沒換成：無法確認原本的主對話'
+    const observe = (bound: BoundPane) => {
+      if (attempt && (bound.main.busy || bound.pane.kind === 'busy')) attempt.busyTarget = { ...bound.main, paneId: bound.pane.id }
+    }
+    if ('pane' in first) observe(first)
     if (model !== null && 'reason' in first && first.state === 'absent') return null
     const initial = 'pane' in first ? first.pane : null
     if (initial?.kind === 'synchronized') return SYNC_INPUT
     const main = 'main' in first ? first.main : null
-    const press: { main?: ModelMain; read?: ReturnType<typeof nextMainRequest> } = {}
     const wait = new ControlWait(() => {
-      if (!model) return
-      const at = Date.now(), current = this.io.main()
-      if (!current || current === 'unidentified' || current.pid !== main?.pid) return
-      press.main = current
-      press.read = nextMainRequest(current.transcript, current.sessionId, at)
+      if (!model || immediate) return
+      const current = this.io.main()
+      if (current && current !== 'unidentified' && current.pid === main?.pid) recordPress(current)
     })
+    if (immediate) wait.press()
     const effort = command.startsWith('/effort ')
     const deferred = model !== null || effort || command.startsWith('/codex:setup ')
     const starting = model !== null ? '正在換成 ' + model : '正在執行 ' + command
     const failed = model !== null ? '沒換成' : command === '/clear' ? '沒清掉' : command + ' 沒執行'
-    let offered = false, ownsInput = false, typed = false, description = noPane
+    let offered = !!immediate, ownsInput = false, typed = false, description = noPane
     const offer = async (text: string) => {
       if (offered) return
       offered = true
@@ -252,7 +292,7 @@ export class MainModelControl {
     try {
       // Acknowledgement must arrive before the first key. Capture the main before
       // offering the button so a later reconnect cannot redirect the command.
-      if (deferred && (model === null || initial)) {
+      if (!immediate && deferred && (model === null || initial)) {
         if (initial?.kind === 'busy') await offer(starting + '，正在等這個回合結束')
         else await notice(starting)
       }
@@ -263,13 +303,21 @@ export class MainModelControl {
       const { capture, pane: target } = first
       let bound: BoundPane = first
       let stopped = false
+      let queued: QueuedModel | undefined
       for (;;) {
-        const next = await capture(timeout, model !== null)
+        const next = await capture(timeout, model !== null && !immediate)
         if ('reason' in next) return model !== null && next.state === 'absent' ? null : failed + '：' + next.reason
+        observe(next)
         bound = next
         const p = bound.pane
         description = p.description
         if (p.kind === 'synchronized') return SYNC_INPUT
+        const previous = immediate && attempt?.queue
+        if (previous && p.queued === command && sameTarget(previous.main, bound) &&
+            !previous.sentNow && previous.check() === 'ours') {
+          queued = previous
+          break
+        }
         if (p.kind === 'idle' || p.kind === 'busy' && p.writable && (!deferred || wait.requested)) break
         if (model !== null && p.kind === 'limit' && !stopped) {
           if (await this.stopLimit(bound.main, p) === 'synchronized') return SYNC_INPUT
@@ -290,20 +338,22 @@ export class MainModelControl {
       const direct = bound.pane.kind === 'busy' && press.main?.sessionId === submittedMain.sessionId &&
         press.main.transcript === submittedMain.transcript && (!press.main.paneId || press.main.paneId === bound.pane.id)
         ? press.read : undefined
-      const ownQueue = submittedQueue(submittedMain.transcript, submittedMain.sessionId, command)
+      const ownQueue = queued?.check ?? submittedQueue(submittedMain.transcript, submittedMain.sessionId, command)
+      if (attempt) attempt.queue = { main: { ...bound.main, paneId: bound.pane.id }, check: ownQueue, sentNow: false }
       const sentAt = Date.now()
-      await this.io.type(target.id, command)
+      if (!queued) await this.io.type(target.id, command)
       typed = true
       let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
         if ('reason' in next) return model !== null && next.state === 'absent' ? null : failed + '：' + next.reason
+        observe(next)
         const { main: now, pane: live } = next
         const same = now.sessionId === submittedMain.sessionId && now.transcript === submittedMain.transcript
         const followingClear = command === '/clear' && now.sessionId !== submittedMain.sessionId
         description = live.description
         if (model !== null) {
-          if (same && live.modelToast && live.modelToast !== bound.pane.modelToast) {
+          if (same && live.modelToast && freshToast(bound.pane.text, live.text, live.modelToast, command)) {
             const named = modelReceipt(live.modelToast)
             if (named && matchesModel(model, named)) return '✅ 主對話已切換為 ' + named.id
           }
@@ -334,6 +384,7 @@ export class MainModelControl {
             if (queue === 'changed') { description = '輸入佇列已變動'; break }
             if (queue === 'ours') {
               sentNow = true
+              if (attempt?.queue) attempt.queue.sentNow = true
               await this.io.key(target.id, 'C-x', 'C-s')
               deadline = Date.now() + this.io.verifyMs
             }
@@ -367,25 +418,31 @@ export class MainModelControl {
   }
 
   async request(value: string): Promise<string> {
-    return this.command('/model ' + value, async () => {})
+    const result = await this.command('/model ' + value, async () => {})
+    return typeof result === 'string' ? result : result.text
   }
 
-  async command(command: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand): Promise<string> {
+  async command(command: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand): Promise<ControlResult> {
     if (!command.startsWith('/model ')) return (await this.execute(command, notice, () => beforeType?.()))!
     const model = command.slice(7)
     if (!validModel(model)) return withModelRetry('沒送：模型代號無效', model)
+    return this.switchModel(model, notice, beforeType, source)
+  }
+
+  private async switchModel(model: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand,
+    attempt: ModelAttempt = {}): Promise<ControlResult> {
     return this.transcript.withSelection(model, async writeError => {
       let restore: (() => string) | undefined
       let deliveryError: unknown
       let result: string | null
       try {
-        result = await this.execute(command, async (text, wait) => {
+        result = await this.execute('/model ' + model, async (text, wait) => {
           try { await notice(text, wait) }
           catch (e) { deliveryError = e; throw e }
         }, () => {
           beforeType?.()
           restore = this.io.scope?.(model)
-        })
+        }, attempt)
       } catch (e) {
         if (e === deliveryError) throw e // allow redelivery of a refused initial notice
         result = '沒送：' + (e instanceof Error ? e.message : String(e))
@@ -399,6 +456,12 @@ export class MainModelControl {
         return '沒換成：設定檔寫不進去（' + writeError + '），也沒辦法直接換：' + reason + note
       }
       if (result === null) return '主對話正在重開，已記下：開起來就用 ' + model + note
+      if (attempt.immediate) return result + '。已記下：' + model + '，沒替它重開。' + note
+      const target = attempt.busyTarget
+      if (target) return {
+        text: '已記下：' + model + '。它還在跑這個回合，沒替它重開。' + note,
+        applyNow: () => this.switchModel(model, notice, beforeType, source, { immediate: target, queue: attempt.queue }),
+      }
       try { await this.io.restart(source) }
       catch (e) { return '已記下 ' + model + '，強制重開失敗：' + (e instanceof Error ? e.message : String(e)) + note }
       return '直接換沒成功，已強制重開：開起來就用 ' + model + note

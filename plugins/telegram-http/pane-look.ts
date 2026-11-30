@@ -122,7 +122,9 @@ export class MainPaneBinding {
       if (!pin || pin.sid !== main.sessionId || pin.mainPid !== main.pid || !panes.has(pin.pid)) return null
       this.pin = pin
     }
-    const snap = await snapPaneLook(pin.id, { socket: this.socket, scrollback: 0 })
+    // Keep recent scrollback in text so an old receipt scrolling off the visible pane
+    // can still be distinguished from a second identical receipt.
+    const snap = await snapPaneLook(pin.id, { socket: this.socket })
     if (snap?.paneId !== pin.id || snap.panePid !== pin.pid || snap.sessionName !== this.tmux) {
       this.pin = null
       return null

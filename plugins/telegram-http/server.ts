@@ -559,10 +559,12 @@ async function keyboardAsk(chat: string, text: string, btns: InlineButton[], whe
     return false
   }
   if (wait) {
-    wait.finished.signal.addEventListener('abort', () => {
+    const retire = () => {
       if (!wait.requested) acts.cancel(h, '已經處理')
       keyboardAsks.delete(h.key)
-    }, { once: true })
+    }
+    if (wait.finished.signal.aborted) retire()
+    else wait.finished.signal.addEventListener('abort', retire, { once: true })
   }
   log('info', `connector: a command's choice in chat ${chat} asked in Onsen as an Action (${commandMenuKind(datas)}, ${ten.length} options; ${h.id})`)
   return true
