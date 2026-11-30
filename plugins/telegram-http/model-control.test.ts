@@ -85,24 +85,20 @@ test('a session changing to an unreadable pane during the first capture cannot s
   expect(f.keys).toEqual([])
 })
 
-test('a main starting after the manifest write receives the command through the bound pane', async () => {
+test('an absent main gets one receipt with the model already saved before the next event-loop turn', async () => {
   const f = setup()
   f.ctx.bound = false
-  f.ctx.send = () => f.record('Opus 5.5')
   const value = 'claude-opus-5-5'
-  const result = f.ctl.command('/model ' + value, async text => { f.messages.push(text) })
-  await Bun.sleep(10)
-  expect(f.override()).toBe(value)
-  expect(f.messages).toEqual([])
-  // The registry can become visible before the connector can identify its stream.
-  f.ctx.unidentified = true
-  await Bun.sleep(250)
-  f.ctx.unidentified = false
+  const reply = f.ctl.command('/model ' + value, async text => { f.messages.push(text) }).then(text => {
+    f.messages.push(text)
+    return f.override()
+  })
+  // A main registering immediately after the first lookup must not receive a follow-up command.
   f.ctx.bound = true
-  f.messages.push(await result)
-  expect(f.keys).toEqual(['/model ' + value, 'Enter'])
-  expect(f.messages).toEqual(['正在換成 ' + value, '✅ 主對話已切換為 ' + value])
-  expect(f.override()).toBe(value)
+  const nextTurn = new Promise<null>(resolve => setImmediate(() => resolve(null)))
+  expect(await Promise.race([reply, nextTurn])).toBe(value)
+  expect(f.messages).toEqual([remembered(value)])
+  expect(f.keys).toEqual([])
 })
 
 test('two live candidates or an unreadable registered pane keep the retry and the manifest', async () => {

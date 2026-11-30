@@ -217,21 +217,10 @@ export class MainModelControl {
   private async execute(command: string, notice: ControlNotice, beforeType: () => void): Promise<string | { remembered: string }> {
     const model = command.startsWith('/model ') ? command.slice(7) : null
     const timeout = Date.now() + this.io.idleMs
-    let first = await this.firstPane(timeout, model !== null)
+    const first = await this.firstPane(timeout, model !== null)
     if (model !== null && 'reason' in first && first.state === 'absent' && validModel(model)) {
       this.transcript.remember(model)
-      // The supervisor may have read the old manifest just before our write. Rebind
-      // within this request's existing idle budget, then use the normal guarded send.
-      for (;;) {
-        first = await this.firstPane(timeout, true)
-        if (!('reason' in first) || first.state === 'changed') break
-        const remaining = timeout - Date.now()
-        if (remaining <= 0) {
-          if (first.state !== 'absent') break
-          return { remembered: '主對話現在沒在跑（正在重開），已記下：開起來就用 ' + model }
-        }
-        await Bun.sleep(Math.min(200, remaining))
-      }
+      return { remembered: '主對話現在沒在跑（正在重開），已記下：開起來就用 ' + model }
     }
     const initial = 'pane' in first ? first.pane : null
     if (initial?.kind === 'synchronized') return SYNC_INPUT
