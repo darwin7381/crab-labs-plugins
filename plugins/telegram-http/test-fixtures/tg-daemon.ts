@@ -94,8 +94,8 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
   const port = await freePort(), dead = await freePort()
   // a connector runs with test-fixtures/no-telegram-probe.ts preloaded: loading grammy or roamer-telegram.ts throws (its start fails), every daemon test
   // checks that no Telegram code is loaded
-  const proc = Bun.spawn(['bun', ...(roamer ? [] : ['--preload', join(PLUGIN, 'test-fixtures', 'no-telegram-probe.ts')]),
-    ...(preload ? ['--preload', preload] : []), join(PLUGIN, 'server.ts')], {
+  const proc = Bun.spawn([process.execPath, '--no-env-file', ...(roamer ? [] : ['--preload', join(PLUGIN, 'test-fixtures', 'no-telegram-probe.ts')]),
+    ...(preload ? ['--preload', preload] : []), join(PLUGIN, env.CHANNEL_INBOX_ONLY === '1' ? '../agent-inbox/server.ts' : 'server.ts')], {
     cwd: PLUGIN,
     env: {
       PATH: process.env.PATH ?? '', HOME: home, ...(roamer ? { TELEGRAM_BOT_TOKEN: api.token, TELEGRAM_API_ROOT: api.url } : {}), TELEGRAM_HTTP_PORT: String(port),
@@ -107,7 +107,11 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
     stdout: 'ignore', stderr: 'ignore',
   })
   const health = () => fetch(`http://127.0.0.1:${port}/healthz`).then(r => r.json()).catch(() => null) as Promise<any>
-  if (!await until(async () => ready!(await health()), 20000)) throw new Error(roamer ? 'tg daemon (roamer) did not start polling' : 'tg daemon did not start')
+  if (!await until(async () => ready!(await health()), 20000)) {
+    proc.kill()
+    await proc.exited
+    throw new Error(roamer ? 'tg daemon (roamer) did not start polling' : 'tg daemon did not start')
+  }
   const off = roamer ? () => {} : handOver(api, port)
   let c: Client | null = null
   const client = async (): Promise<Client> => {

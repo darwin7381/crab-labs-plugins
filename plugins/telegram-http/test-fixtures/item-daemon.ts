@@ -11,9 +11,18 @@ if (process.env.C1_COMMAND_FAILURE === '1') {
   const lanes = await import('../lanes.ts')
   spyOn(lanes, 'lanesCommand').mockImplementation(async () => { throw new Error('fixture command failed') })
 }
-const transport = globalThis.fetch
-globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+function requireLoopback(input: string | URL | Request): void {
   const url = new URL(input instanceof Request ? input.url : String(input))
   if (url.hostname !== '127.0.0.1') throw new Error('test daemon requires a loopback destination')
+}
+const transport = globalThis.fetch
+globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+  requireLoopback(input)
   return transport(input, init)
 }, transport)
+const http = await import('../service-http.ts')
+const makeFetch = http.serviceFetch
+mock.module('../service-http.ts', () => ({ ...http, serviceFetch(log: Parameters<typeof makeFetch>[0]) {
+  const send = makeFetch(log)
+  return (input: string | URL, init?: RequestInit) => { requireLoopback(input); return send(input, init) }
+} }))
