@@ -85,30 +85,48 @@ test('only transport failures retire the pool and a later success cannot revive 
   }
 })
 
-test('a silent take long-poll expires and the same receiver picks up the waiting Item', async () => {
-  let polls = 0, probes = 0, aborted = false
+test.each(['closed port', 'silent body'])('the same take receiver picks up a waiting Item after a %s', async fault => {
+  let polls = 0, aborted = false, ready = false
+  const firstPoll = Promise.withResolvers<void>()
+  const closed = Promise.withResolvers<void>()
   const received = Promise.withResolvers<string>()
-  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 60, fetch(req) {
+  const listen = (port: number) => Bun.serve({ hostname: '127.0.0.1', port, idleTimeout: 60, fetch(req) {
     const query = new URL(req.url).searchParams
     if (query.has('wait') && ++polls === 1) {
+      firstPoll.resolve()
+      if (fault === 'closed port') return closed.promise.then(() => new Response(null))
       req.signal.addEventListener('abort', () => { aborted = true }, { once: true })
       return new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"items":')) } }))
     }
-    if (!query.has('wait')) probes++
-    return Response.json({ items: query.has('wait') ? [{ id: 'waiting', version: 1 }] : [], changed_after: new Date().toISOString() })
+    const asOf = new Date().toISOString()
+    return Response.json({ items: query.has('wait') ? [{ id: 'waiting', version: 1, updated_at: asOf }] : [], changed_after: asOf, as_of: asOf })
   } })
-  const c = client(server.port!)
-  const mode = new TakeMode('fixture', c.request.bind(c), ready => { if (ready) peek.reset(); else peek.stop() }, () => {}, 'local')
+  let server = listen(0)
+  const port = server.port!, c = client(port)
+  const mode = new TakeMode('fixture', c.request.bind(c), active => {
+    ready = active
+    if (active) peek.reset()
+    else peek.stop()
+  }, () => {}, 'local')
   const peek = new ItemPeek(mode, () => new Map(), async row => received.resolve(row.id), () => true)
   let deadline: ReturnType<typeof setTimeout> | undefined
   try {
     await mode.probe()
-    expect(await Promise.race([received.promise, new Promise<null>(r => { deadline = setTimeout(() => r(null), 8500) })])).toBe('waiting')
-    expect(aborted).toBe(true)
-    expect(probes).toBe(2)
-    expect(mode.canReceive).toBe(true)
+    await firstPoll.promise
+    if (fault === 'closed port') {
+      await server.stop(true)
+      closed.resolve()
+      await expect(c.request('GET', mode.path, undefined, 1000)).rejects.toThrow()
+      server = listen(port)
+    }
+    const limit = fault === 'closed port' ? 5000 : 8500
+    const timeout = new Promise<null>(r => { deadline = setTimeout(() => r(null), limit) })
+    expect(await Promise.race([received.promise, timeout])).toBe('waiting')
+    if (fault === 'silent body') expect(aborted).toBe(true)
+    expect(ready).toBe(true)
   } finally {
     clearTimeout(deadline)
+    closed.resolve()
     mode.stop()
     c.stop()
     await server.stop(true)

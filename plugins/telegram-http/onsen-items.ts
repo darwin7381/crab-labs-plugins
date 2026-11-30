@@ -49,6 +49,11 @@ export function itemRef(it: InboxItem): ItemRef {
     ...(it.payload.conversation_id != null ? { conversation: String(it.payload.conversation_id) } : {}) }
 }
 
+// An established TCP connection can stay silent across a Wi-Fi change. Bound the wait including
+// the response body, leaving two seconds for transit beyond the server's long-poll interval.
+const PEEK_WAIT_SECONDS = 3
+const PEEK_TIMEOUT_MS = PEEK_WAIT_SECONDS * 1000 + 2000
+
 export class ItemPeek {
   private generation = 0
   private changedAfter?: string
@@ -122,11 +127,11 @@ export class ItemPeek {
     let delay = 0
     try {
       if (!this.canRead()) { delay = 250; return }
-      const q = new URLSearchParams({ state: 'waiting', wait: '25', connector: this.mode.connector, limit: '100' })
+      const q = new URLSearchParams({ state: 'waiting', wait: String(PEEK_WAIT_SECONDS), connector: this.mode.connector, limit: '100' })
       if (this.changedAfter) q.set('changed_after', this.changedAfter)
       if (this.page) q.set('cursor', this.page)
       this.request = new AbortController()
-      const r = await this.mode.req('GET', this.mode.path + '?' + q, undefined, 35_000, undefined, this.request.signal).catch(() => null)
+      const r = await this.mode.req('GET', this.mode.path + '?' + q, undefined, PEEK_TIMEOUT_MS, undefined, this.request.signal).catch(() => undefined)
       if (g !== this.generation || !this.mode.canReceive) return
       if (!isTakePage(r)) { this.mode.unconfirmed(r); return }
       const known = this.index()

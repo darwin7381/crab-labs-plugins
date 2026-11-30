@@ -1021,6 +1021,25 @@ test('switch, prerequisites, stable machine/member and all probe refusals', asyn
   expect(r.f.calls.every(c => c.query.get('connector') === 'mac-mini/adam' && c.query.get('limit') === '1')).toBe(true)
 })
 
+test('an offline probe retries quickly while a missing credential waits for configuration', async () => {
+  const delays: number[] = [], warnings: string[] = []
+  let credential = false
+  const mode = new TakeMode('adam', async () => {
+    if (!credential) return null
+    throw new Error('connection refused')
+  }, () => {}, (msg, level) => { if (level === 'warn') warnings.push(msg) }, 'local',
+  (fn, ms) => { delays.push(ms); return setTimeout(fn, ms) })
+  clean.push(() => mode.stop())
+  await mode.probe()
+  expect(mode.canReceive).toBe(false)
+  credential = true
+  await mode.probe()
+  await mode.probe()
+  expect(mode.canReceive).toBe(false)
+  expect(delays).toEqual([60_000, 2000])
+  expect(warnings).toEqual([expect.stringContaining('no credential'), expect.stringContaining('no response')])
+})
+
 for (const envelope of ['detail', 'error']) test('old pull pauses once and resumes for 409 ' + envelope + '.code', async () => {
   const r = rig(), inbox = new OnsenInbox({ file: join(r.dir, 'inbox.json') })
   const pull = new OnsenPuller({ inbox, base: r.f.base, host: 'mac-mini',

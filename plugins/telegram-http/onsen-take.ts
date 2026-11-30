@@ -35,15 +35,17 @@ export function takeRefusal(o: { inbox: boolean; roamer: boolean; targetRouting?
 }
 
 type ModeReply = { status: number; json: any }
-export function isTakePage(r: ModeReply | null): r is ModeReply & { status: 200 } {
+// OnsenClient returns null without a credential. A rejected network request has no reply (undefined).
+type ListingReply = ModeReply | null | undefined
+export function isTakePage(r: ListingReply): r is ModeReply & { status: 200 } {
   return r?.status === 200 && Array.isArray(r.json?.items) && typeof r.json.changed_after === 'string' && !!r.json.changed_after
 }
 
-function modeError(r: ModeReply | null): string | undefined { return r?.json?.error?.code ?? r?.json?.detail?.code }
+function modeError(r: ListingReply): string | undefined { return r?.json?.error?.code ?? r?.json?.detail?.code }
 
 /** The connector parameter distinguishes this probe from a normal member inbox read. */
 export async function deliveryMode(req: ActionReq, path: string, connector: string) {
-  const r = await req('GET', path + '?' + new URLSearchParams({ limit: '1', connector }), undefined, 5000).catch(() => null)
+  const r = await req('GET', path + '?' + new URLSearchParams({ limit: '1', connector }), undefined, 5000).catch(() => undefined)
   const code = modeError(r)
   // Only a successful connector listing carries the take cursor. A plain member listing cannot authorize a write.
   const take = isTakePage(r)
@@ -133,9 +135,14 @@ export class TakeMode {
     catch (e) { this.pause('could not start ' + this.connector + ': ' + e, 60_000) }
   }
 
-  unconfirmed(r: ModeReply | null): void {
+  unconfirmed(r: ListingReply): void {
+    if (r === undefined) {
+      const reason = 'mode probe: no response, retry in 2s'
+      this.pause(reason, 2000, this.reason === reason ? 'info' : 'warn')
+      return
+    }
     const code = modeError(r)
-    const why = r ? 'HTTP ' + r.status + (code ? ' ' + code : '') : 'no response'
+    const why = r ? 'HTTP ' + r.status + (code ? ' ' + code : '') : 'no credential'
     const delay = r?.status === 409 && code === 'not_current_connector' ? 45_000 : 60_000
     this.pause('mode probe: ' + why + ', retry in ' + delay / 1000 + 's', delay, 'warn')
   }
