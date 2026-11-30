@@ -259,7 +259,6 @@ test('a foreign connector pauses all receives for 45 s and keeps the observation
   const peek = new ItemPeek(mode, () => new Map(), async () => {}, () => true)
   await peek.poll(); expect(r.f.calls.length).toBe(calls)
   expect(r.logs.filter(s => s.includes('not_current_connector'))).toEqual([
-    expect.stringMatching(/^tool=onsen\.POST .*\/take error=HTTP 409 not_current_connector$/),
     'onsen take: not_current_connector',
   ])
   r.f.advance(45_001); retry!(); await until(() => mode.active)

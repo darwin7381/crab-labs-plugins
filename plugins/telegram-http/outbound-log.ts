@@ -25,6 +25,10 @@ export function warnSend(log: HttpLog, tool: string, chat: unknown, error: unkno
   log('warn', `tool=${tool} chat=${clean(chat ?? chats.getStore() ?? '-').slice(0, 160)}${path ? ' path=' + clean(path.split('?')[0]) : ''} error=${sendError(error)}`)
 }
 
+export function unchangedTelegramEdit(method: string, code?: number, description?: string): boolean {
+  return (method === 'editMessageText' || method === 'editMessageReplyMarkup') && code === 400 && /message is not modified/i.test(description ?? '')
+}
+
 function destination(record: any): unknown {
   return record?.chat ?? record?.chat_id ?? record?.client?.chat ?? record?.to
     ?? (record?.conversation_id != null ? 'conversation:' + record.conversation_id : undefined)
@@ -52,7 +56,13 @@ export async function serviceJson(send: HttpFetch, log: HttpLog, url: string, in
     const json = await responseJson(r)
     if (write && !r.ok) {
       const code = json?.error?.code
-      warnWrite(log, method, path, fields, `HTTP ${r.status}${typeof code === 'string' ? ' ' + code : ''}`, service)
+      // Older delivery endpoints describe an already settled report in detail instead of error.code.
+      const detail = json?.detail ?? json?.error?.message
+      const settledDelivery = /\/messages\/\d+\/delivery$/.test(path) && (code === 'already_sent'
+        || (typeof detail === 'string' && /already (?:delivered|sent)|not written for delivery/i.test(detail)))
+      const routine = service === 'onsen' && r.status === 409 && (code === 'not_current_connector' || code === 'not_take_member'
+        || code === 'already_delivered' || settledDelivery)
+      if (!routine) warnWrite(log, method, path, fields, `HTTP ${r.status}${typeof code === 'string' ? ' ' + code : ''}`, service)
     }
     return { status: r.status, json }
   } catch (e) {
