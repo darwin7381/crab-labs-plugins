@@ -23,6 +23,7 @@ export type OnsenStandin = {
   st: { version: Record<Who, string>; a500: Record<Who, boolean>; aDelayMs: number; bridge: Record<Who, { on: boolean; delayMs: number; next: number }>
     /** WO-197 (defect 3): a delay before a stored file is served (GET /v1/files/<id>: a large photo) */
     fileDelayMs?: number
+    afterEdit?: () => Promise<void>
     /** a status POST /v1/actions (a create) answers with for that credential (Onsen refuses to make the Action) */
     actionRefuse?: Record<Who, number>; botUsername?: string; messageStatus?: (body: any) => number | undefined }
   /** WO-197: the connector's writes (POST /v1/messages), reactions (POST /v1/messages/<id>/reactions) and edits (PUT /v1/messages/<id>) */
@@ -263,7 +264,11 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
     const cr = path.match(/^\/v1\/messages\/(\d+)\/reactions$/)
     if (cr && req.method === 'POST') { connector.push({ who, kind: 'reaction', id: Number(cr[1]), body }); return Response.json({ api_version: 1, data: { message_id: cr[1], emojis: body?.emojis } }) }
     const ce = path.match(/^\/v1\/messages\/(\d+)$/)
-    if (ce && req.method === 'PUT') { connector.push({ who, kind: 'edit', id: Number(ce[1]), body }); return Response.json({ api_version: 1, data: { message_id: ce[1], changed: true } }) }
+    if (ce && req.method === 'PUT') {
+      connector.push({ who, kind: 'edit', id: Number(ce[1]), body })
+      if (st.afterEdit) await st.afterEdit()
+      return Response.json({ api_version: 1, data: { message_id: ce[1], changed: true } })
+    }
     if (path === '/messages' && req.method === 'POST') {
       if (st.aDelayMs) await sleep(st.aDelayMs)
       if (st.a500[who]) return Response.json({ detail: 'database is down' }, { status: 500 })
