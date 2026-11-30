@@ -36,7 +36,7 @@ beforeEach(async () => {
   }
   await bridge.register()
   await bridge.syncEndpoints()
-  await until(() => [a, b].every(bot => tg.callsOf(bot, 'getUpdates').length > 0), 2000, 'startup membership reports complete')
+  await until(() => onsen.chatWrites.length === 4 && [a, b].every(bot => tg.callsOf(bot, 'getUpdates').length > 0), 2000, 'startup membership reports complete')
   onsen.chatWrites.length = 0
 })
 afterEach(async () => {
@@ -401,13 +401,13 @@ test('restart reads legacy topic keys, keeps the newest shared group name and is
 test('group ack follows the first agent across a duplicate and ignores empty and remote recipient lists', async () => {
   onsen.members = [['person', 'human'], ['remote', 'agent'], ['lab-b', 'agent']].map(([name, kind]) => ({ name, display_name: name, kind }))
   await bridge.refreshMembers()
-  const write = async (token: string, id: number, to: string[], duplicate: boolean) => {
-    onsen.answers.push({ path: /POST .*\/bridge\/messages$/, status: 200, json: { data: { message_id: '295', to, duplicate } } })
+  const write = async (token: string, id: number, to: string[], duplicate: boolean, status = 200) => {
+    onsen.answers.push({ path: /POST .*\/bridge\/messages$/, status, json: { data: { message_id: '295', to, duplicate } } })
     tg.push(token, { message: { chat: group, from, date, message_id: id, text: 'line' } })
     await confirmed()
   }
   for (const to of [[], ['person'], ['remote', 'lab-a'], ['person', 'lab-b']]) await write(a, 733, to, false)
-  await write(b, 2, ['person', 'lab-b'], true)
+  await write(b, 2, ['person', 'lab-b'], true, 409)
   await write(b, 2, ['person', 'lab-b'], true)
   expect(tg.callsOf(a, 'setMessageReaction')).toEqual([])
   expect(tg.callsOf(b, 'setMessageReaction')).toEqual([{ chat_id: '-23', message_id: 2, reaction: [{ type: 'emoji', emoji: '👀' }] }])
@@ -427,4 +427,30 @@ test('poller startup reports allowlisted and remembered alias chats once, and a 
     ['/v1/bridge/chats/-23/members/lab-a', 'left'], ['/v1/bridge/chats/-100212/members/lab-a', 'in'],
     ['/v1/bridge/chats/-456/members/lab-a', 'in'],
   ].sort())
+})
+
+test('on restart a slow group check holds its first mention while the bot continues receiving DMs', async () => {
+  const p = bridge.pollers.get('lab-a')!
+  await p.stop()
+  onsen.identities.set('42', 'person')
+  let release!: () => void
+  const delayed = new Promise<void>(resolve => { release = resolve })
+  const bot = p.a.tg, call = bot.call.bind(bot)
+  const probe = spyOn(bot, 'call').mockImplementation(async (method, body, options) => {
+    if (method === 'getChatMember' && String(body?.chat_id) === String(group.id)) await delayed
+    return call(method, body, options)
+  })
+  try {
+    p.start()
+    tg.push(a, { message: { chat: { id: 42, type: 'private' }, from, date, message_id: 1, text: 'dm during startup' } })
+    await confirmed()
+    tg.push(b, { message: { chat: group, from, date, message_id: 2, text: '@lab_a_bot first' } })
+    await until(() => tg.unconfirmed(b) > 0 && bridge.pollers.get('lab-b')!.stats.updates > 0, 1500, 'group update received')
+    expect(onsen.messages.map(m => m.text)).toEqual(['dm during startup'])
+    release()
+    await confirmed()
+    expect(onsen.messages.map(m => m.text)).toEqual(['dm during startup', '@lab_a_bot first'])
+    const writes = onsen.requests.map(r => r.method + ' ' + r.path)
+    expect(writes.lastIndexOf('PUT /api/onsen/v1/bridge/chats/-23/members/lab-a')).toBeLessThan(writes.lastIndexOf('POST /api/onsen/v1/bridge/messages'))
+  } finally { release(); probe.mockRestore() }
 })

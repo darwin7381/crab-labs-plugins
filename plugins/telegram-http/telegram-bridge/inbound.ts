@@ -41,7 +41,8 @@ export type PollerDeps = {
   onsen: OnsenClient
   state: StateStore
   unknownChatEndpoints: Set<string>
-  memberKind?: (name: string) => string | undefined
+  startupMemberships?: Map<string, Promise<void>>
+  memberKind?: (name: string) => Promise<string | undefined>
   agents: ReadonlyMap<string, Agent>
   log: Log
   now?: () => number
@@ -127,7 +128,8 @@ export class Poller {
   failingSince: number | null = null
   private backoff = 0
   readonly stats = { polls: 0, updates: 0, written: 0, failed_tries: 0, conflicts: 0 }
-  constructor(readonly a: Agent, readonly d: PollerDeps) {}
+  private readonly startupMemberships: Map<string, Promise<void>>
+  constructor(readonly a: Agent, readonly d: PollerDeps) { this.startupMemberships = d.startupMemberships ?? new Map() }
   private now(): number { return (this.d.now ?? Date.now)() }
   private sleep(ms: number): Promise<void> { return (this.d.sleep ?? defaultSleep)(ms, this.ac.signal) }
 
@@ -135,32 +137,44 @@ export class Poller {
     if (this.running) return
     this.running = true
     this.ac = new AbortController()
-    this.loopP = this.reportMemberships().then(() => this.loop()).catch(e => this.d.log('error', `${this.a.member}: poll loop ended: ${errText(e)}`))
+    this.reportMemberships()
+    this.loopP = this.loop().catch(e => this.d.log('error', `${this.a.member}: poll loop ended: ${errText(e)}`))
   }
-  private async reportMemberships(): Promise<void> {
+  private reportMemberships(): void {
     const a = this.a, access = a.access()
     if (!access || access.dmPolicy === 'disabled') return
     const state = this.d.state.data
     const groups = new Set([...Object.keys(access.groups ?? {}), ...(state.inboundGroups[a.member] ?? [])])
     for (const sent of Object.values(state.sent)) if (sent.member === a.member) groups.add(sent.chat)
-    await Promise.all([...groups].filter(chat => /^-\d+$/.test(chat)).map(async chat => {
+    for (const chat of groups) {
+      if (!/^-\d+$/.test(chat)) continue
+      const pending = this.startupMemberships.get(chat)
+      const probe = this.reportMembership(chat, this.ac.signal)
+      // Onsen resolves mentions at write time. Wait only for the bots checking this particular group.
+      const ready = pending ? Promise.all([pending, probe]).then(() => {}) : probe
+      this.startupMemberships.set(chat, ready)
+      void ready.then(() => { if (this.startupMemberships.get(chat) === ready) this.startupMemberships.delete(chat) })
+    }
+  }
+  private async reportMembership(chat: string, signal: AbortSignal): Promise<void> {
+    const a = this.a
+    try {
+      let status
       try {
-        let status
-        try {
-          status = membership(await a.tg.call('getChatMember', { chat_id: chat, user_id: Number(a.botId) }, { signal: this.ac.signal, timeoutMs: 5000 }))
-        } catch (err) {
-          if (!(err instanceof TgError && /bot (?:was kicked|is not a member)/i.test(err.description))) throw err
-          status = 'left' as const
-        }
-        if (!this.running) return
-        if (!status) throw new Error('unknown Telegram membership status')
-        const change = membershipWrite(a.member, chat, status, this.now())
-        const ans = await this.d.onsen.req('PUT', change.path, change.body)
-        if (ans.status < 200 || ans.status >= 300) throw new Error(`Onsen HTTP ${ans.status} ${errSaid(ans)}`)
+        status = membership(await a.tg.call('getChatMember', { chat_id: chat, user_id: Number(a.botId) }, { signal, timeoutMs: 5000 }))
       } catch (err) {
-        if (this.running) this.d.log('warn', `${a.member}: startup membership for chat ${chat}: ${errText(err)}`)
+        if (!(err instanceof TgError && /bot (?:was kicked|is not a member)/i.test(err.description))) throw err
+        status = 'left' as const
+        this.d.log('info', `${a.member}: startup membership for chat ${chat}: ${err.description}; reporting left`)
       }
-    }))
+      if (signal.aborted) return
+      if (!status) throw new Error('unknown Telegram membership status')
+      const change = membershipWrite(a.member, chat, status, this.now())
+      const ans = await this.d.onsen.req('PUT', change.path, change.body, { signal, timeoutMs: 5000 })
+      if (ans.status < 200 || ans.status >= 300) throw new Error(`Onsen HTTP ${ans.status} ${errSaid(ans)}`)
+    } catch (err) {
+      if (!signal.aborted) this.d.log('warn', `${a.member}: startup membership for chat ${chat}: ${errText(err)}`)
+    }
   }
   /** stop polling (within the call in flight: it is aborted); what is done gets confirmed to Telegram first */
   async stop(): Promise<void> {
@@ -331,6 +345,10 @@ export class Poller {
     e.tries++
     let ans: Answer | null = null, what = ''
     try {
+      const chat = (e.u.my_chat_member ?? e.u.message ?? e.u.edited_message ?? e.u.message_reaction)?.chat
+      const membershipReady = chat && this.startupMemberships.get(String(chat.id))
+      if (membershipReady) await membershipReady
+      if (!this.running && this.ac.signal.aborted) return
       if (e.cache.chatWrite) {
         const change = e.cache.chatWrite
         what = change.kind
@@ -393,13 +411,15 @@ export class Poller {
     this.stats.written++
     if (what !== 'message') return
     const m = e.u.message, chat = String(m.chat.id)
-    if (isGroup(m.chat) && ans.status < 300) this.d.state.rememberGroup(this.a.member, chat)
-    const duplicate = ans.json?.data?.duplicate
+    const data = ans.json?.data
+    const duplicate = data?.duplicate
+    const recordedGroup = isGroup(m.chat) && (ans.status < 300 || (duplicate && data.message_id != null))
+    if (recordedGroup) this.d.state.rememberGroup(this.a.member, chat)
     if (duplicate) this.a.stats.duplicates++; else this.a.stats.written++
     this.a.pending.inbound({ chat, client_msg_id: String(m.message_id), sent_at: new Date((m.date ?? 0) * 1000).toISOString(), kind: e.cache.body?.kind ?? 'text' } as any)
     if (e.cache.sorry) this.d.log('info', `${this.a.member}: tg:${m.message_id} in chat ${chat} handed over after the Onsen-down sentence`)
-    if (ans.status === 409) return
-    const to = ans.json?.data?.to
+    const to = data?.to
+    if (ans.status === 409 && !(recordedGroup && Array.isArray(to))) return
     let ackKey: string | undefined
     if (isGroup(m.chat) && Array.isArray(to)) {
       // A member this machine cannot classify could be an agent on another bridge.
@@ -408,7 +428,7 @@ export class Poller {
           ackKey = JSON.stringify([this.a.member, chat, ans.json.data.message_id ?? m.message_id])
           break
         }
-        const kind = this.d.memberKind?.(name)
+        const kind = await this.d.memberKind?.(name)
         if (kind !== 'human' && kind !== 'guest' && kind !== 'system') return
       }
       if (!ackKey || this.d.state.data.groupAcks[ackKey] || this.a.seen.alreadySeen(chat, m.message_id)) return

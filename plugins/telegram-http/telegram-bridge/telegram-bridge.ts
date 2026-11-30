@@ -134,6 +134,7 @@ export class Bridge {
   readonly two: StageTwo
   readonly agents = new Map<string, Agent>()
   readonly pollers = new Map<string, Poller>()
+  private readonly startupMemberships = new Map<string, Promise<void>>()
   private readonly unknownChatEndpoints = new Set<string>()
   /** client_meta left out until (an Onsen before 0.35.4 refuses it; shared by every poller) */
   readonly clientMeta = { offUntil: 0 }
@@ -264,7 +265,7 @@ export class Bridge {
   private ensurePoller(a: Agent): void {
     if (this.pollers.get(a.member)?.running) return
     const p = new Poller(a, {
-      unknownChatEndpoints: this.unknownChatEndpoints, agents: this.agents, memberKind: name => this.memberKinds.get(name),
+      startupMemberships: this.startupMemberships, unknownChatEndpoints: this.unknownChatEndpoints, agents: this.agents, memberKind: name => this.memberKind(name),
       onsen: this.onsen, state: this.state, log: (l, msg) => this.log(l, msg), now: this.deps.now, pollTimeoutS: this.cfg.pollTimeoutS,
       buttonKey: k => this.state.data.keys[k] ?? null, reRegister: () => { this.endpointsDirty = true; this.needRegister = true },
       onHandover: ag => { void this.drop(ag.member, 'its daemon polls the bot again (Telegram 409): handed over') },
@@ -295,6 +296,16 @@ export class Bridge {
       this.log('warn', `register: HTTP ${r.status || 'no credential in ' + this.cfg.credentialFile} ${errSaid(r)}`.trim(), `register ${r.status}`)
     } catch (e) { this.log('warn', `register: Onsen not reached (${errText(e)})`, 'register net') }
     return false
+  }
+  private async memberKind(name: string): Promise<string | undefined> {
+    if (this.agents.has(name)) return 'agent'
+    const cached = this.memberKinds.get(name)
+    if (cached) return cached
+    // A guest can join after the last directory refresh.
+    const r = await this.onsen.req('GET', '/members/' + encodeURIComponent(name)).catch(() => null)
+    const kind = r?.status === 200 ? r.json?.data?.kind : undefined
+    if (kind) this.memberKinds.set(name, kind)
+    return kind
   }
   async refreshMembers(): Promise<void> {
     this.membersAt = this.now()
