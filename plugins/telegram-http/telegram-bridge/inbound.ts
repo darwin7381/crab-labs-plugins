@@ -41,6 +41,7 @@ export type PollerDeps = {
   onsen: OnsenClient
   state: StateStore
   unknownChatEndpoints: Set<string>
+  memberKind?: (name: string) => string | undefined
   agents: ReadonlyMap<string, Agent>
   log: Log
   now?: () => number
@@ -371,9 +372,27 @@ export class Poller {
     if (duplicate) this.a.stats.duplicates++; else this.a.stats.written++
     this.a.pending.inbound({ chat, client_msg_id: String(m.message_id), sent_at: new Date((m.date ?? 0) * 1000).toISOString(), kind: e.cache.body?.kind ?? 'text' } as any)
     if (e.cache.sorry) this.d.log('info', `${this.a.member}: tg:${m.message_id} in chat ${chat} handed over after the Onsen-down sentence`)
-    if (duplicate || ans.status === 409) return
+    if (ans.status === 409) return
+    const to = ans.json?.data?.to
+    let ackKey: string | undefined
+    if (isGroup(m.chat) && Array.isArray(to)) {
+      // A member this machine cannot classify could be an agent on another bridge.
+      for (const name of to) {
+        if (name === this.a.member) {
+          ackKey = JSON.stringify([this.a.member, chat, ans.json.data.message_id ?? m.message_id])
+          break
+        }
+        const kind = this.d.memberKind?.(name)
+        if (kind !== 'human' && kind !== 'guest' && kind !== 'system') return
+      }
+      if (!ackKey || this.d.state.data.groupAcks[ackKey] || this.a.seen.alreadySeen(chat, m.message_id)) return
+    } else if (duplicate) return
     const ack = this.a.access()?.ackReaction ?? '👀'
     if (ack) {
+      if (ackKey) {
+        this.d.state.data.groupAcks[ackKey] = { at: this.now() }
+        this.d.state.dirty()
+      }
       const p = this.a.tg.call('setMessageReaction', { chat_id: chat, message_id: m.message_id, reaction: [{ type: 'emoji', emoji: ack }] })
       this.a.seen.ack(chat, m.message_id, p)
       void p.catch(err => this.d.log('warn', `${this.a.member}: ${ack} on tg:${m.message_id} failed: ${errText(err)}`))

@@ -54,6 +54,7 @@ export class SeenReactor {
   private bound(s: Set<string>): void { if (s.size > (this.o.max ?? 5_000)) for (const k of [...s].slice(0, 1_000)) s.delete(k) }
   /** the agent reacted to this message (its react tool): no ✍ on it from now on */
   agentReacted(chat: string, id: string | number): void { this.agent.add(mk(chat, id)); this.bound(this.agent) }
+  alreadySeen(chat: string, id: string | number): boolean { return this.done.has(mk(chat, id)) || this.agent.has(mk(chat, id)) }
   /** the daemon's 👀 on this message is on its way: a ✍ goes after it (≤ 3 s), never under it */
   ack(chat: string, id: string | number, p: Promise<unknown>): void {
     const k = mk(chat, id)

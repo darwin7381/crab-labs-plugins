@@ -35,6 +35,7 @@ export type BlockedRec = { member: string; chat: string; msg: number; at: number
 
 export type StateData = {
   feed: { after: string | null; drawn: string[] }
+  groupAcks: Record<string, { at: number }>
   accepted: string[]
   sent: Record<string, SentRec>
   actions: Record<string, ActionRec>
@@ -47,7 +48,7 @@ export type StateData = {
   lines: Record<string, LineRec>
   blocked: Record<string, BlockedRec>
 }
-const empty = (): StateData => ({ feed: { after: null, drawn: [] }, accepted: [], sent: {}, actions: {}, keys: {}, keySeq: 0, retries: [], reports: [], sorry: {}, topics: {}, lines: {}, blocked: {} })
+const empty = (): StateData => ({ groupAcks: {}, feed: { after: null, drawn: [] }, accepted: [], sent: {}, actions: {}, keys: {}, keySeq: 0, retries: [], reports: [], sorry: {}, topics: {}, lines: {}, blocked: {} })
 
 /** keep the newest `max` of a record keyed map (by .at) */
 function trim<T extends { at: number }>(m: Record<string, T>, max: number): void {
@@ -85,7 +86,7 @@ export class StateStore {
   flush(): void {
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
     const d = this.data
-    trim(d.sent, 3000); trim(d.actions, 1000); trim(d.keys, 3000); trim(d.topics, 2000); trim(d.lines, 500); trim(d.blocked ?? {}, 500)
+    trim(d.groupAcks, 5000); trim(d.sent, 3000); trim(d.actions, 1000); trim(d.keys, 3000); trim(d.topics, 2000); trim(d.lines, 500); trim(d.blocked ?? {}, 500)
     const sk = Object.keys(d.sorry)
     if (sk.length > 2000) { sk.sort((a, b) => d.sorry[a]! - d.sorry[b]!); for (const k of sk.slice(0, sk.length - 2000)) delete d.sorry[k] }
     try {

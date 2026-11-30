@@ -395,3 +395,18 @@ test('restart reads legacy topic keys, keeps the newest shared group name and is
   expect(restarted.two.topicName('lab-b', '123', ct)).toBeNull()
   restarted.state.flush()
 })
+
+test('group ack follows the first agent across a duplicate and ignores empty and remote recipient lists', async () => {
+  onsen.members = [['person', 'human'], ['remote', 'agent'], ['lab-b', 'agent']].map(([name, kind]) => ({ name, display_name: name, kind }))
+  await bridge.refreshMembers()
+  const write = async (token: string, id: number, to: string[], duplicate: boolean) => {
+    onsen.answers.push({ path: /POST .*\/bridge\/messages$/, status: 200, json: { data: { message_id: '295', to, duplicate } } })
+    tg.push(token, { message: { chat: group, from, date, message_id: id, text: 'line' } })
+    await confirmed()
+  }
+  for (const to of [[], ['person'], ['remote', 'lab-a'], ['person', 'lab-b']]) await write(a, 733, to, false)
+  await write(b, 2, ['person', 'lab-b'], true)
+  await write(b, 2, ['person', 'lab-b'], true)
+  expect(tg.callsOf(a, 'setMessageReaction')).toEqual([])
+  expect(tg.callsOf(b, 'setMessageReaction')).toEqual([{ chat_id: '-23', message_id: 2, reaction: [{ type: 'emoji', emoji: '👀' }] }])
+})

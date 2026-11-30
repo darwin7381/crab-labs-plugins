@@ -142,6 +142,7 @@ export class Bridge {
   private conflictAt = new Map<string, number>()
   settings: Settings = { list: new Set(), dirs: new Map(), errors: [] }
   known: Map<string, string> | null = null           // Onsen's members (name → display name); null: not read yet
+  private memberKinds = new Map<string, string>()
   registered = false
   registeredAt = 0
   needRegister = true
@@ -263,7 +264,7 @@ export class Bridge {
   private ensurePoller(a: Agent): void {
     if (this.pollers.get(a.member)?.running) return
     const p = new Poller(a, {
-      unknownChatEndpoints: this.unknownChatEndpoints, agents: this.agents,
+      unknownChatEndpoints: this.unknownChatEndpoints, agents: this.agents, memberKind: name => this.memberKinds.get(name),
       onsen: this.onsen, state: this.state, log: (l, msg) => this.log(l, msg), now: this.deps.now, pollTimeoutS: this.cfg.pollTimeoutS,
       buttonKey: k => this.state.data.keys[k] ?? null, reRegister: () => { this.endpointsDirty = true; this.needRegister = true },
       onHandover: ag => { void this.drop(ag.member, 'its daemon polls the bot again (Telegram 409): handed over') },
@@ -298,15 +299,20 @@ export class Bridge {
   async refreshMembers(): Promise<void> {
     this.membersAt = this.now()
     const names = new Map<string, string>()
+    const kinds = new Map<string, string>()
     let cursor: string | null = null
     try {
       for (let i = 0; i < 20; i++) {
         const r = await this.onsen.req('GET', `/members?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`)
         if (r.status !== 200 || !Array.isArray(r.json?.items)) { this.log('warn', `members: HTTP ${r.status || 'no credential'}; the list of members stays as it was`, `members ${r.status}`); this.membersAt = this.now() - this.cfg.membersMs + 60_000; return }
-        for (const m of r.json.items) if (typeof m?.name === 'string') names.set(m.name, typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name : m.name)
+        for (const m of r.json.items) if (typeof m?.name === 'string') {
+          names.set(m.name, typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name : m.name)
+          kinds.set(m.name, m.kind)
+        }
         cursor = r.json.next_cursor ?? null
         if (!cursor) break
       }
+      this.memberKinds = kinds
       this.known = names
       for (const a of this.agents.values()) a.displayName = names.get(a.member) ?? null
     } catch (e) { this.log('warn', `members: Onsen not reached (${errText(e)})`, 'members net'); this.membersAt = this.now() - this.cfg.membersMs + 60_000 }
