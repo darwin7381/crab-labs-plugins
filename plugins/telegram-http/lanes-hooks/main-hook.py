@@ -162,6 +162,8 @@ def main():
         body['reason'] = str(p.get('reason') or '')
     if ev == 'Stop':
         body['phase'] = 'check'
+        body['stop_hook_active'] = p.get('stop_hook_active') is True
+        body['task_list_id'] = os.environ.get('CLAUDE_CODE_TASK_LIST_ID', '')
     r = post(body, 1.2 if ev == 'SessionEnd' else 10)
     if ev == 'SessionStart' and r.get('additionalContext'):
         out({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': r['additionalContext']}})

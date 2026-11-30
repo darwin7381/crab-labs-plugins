@@ -69,6 +69,7 @@ import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.t
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents } from './background-agents.ts'
+import { OpenWorkStop } from './lanes-open-work.ts'
 import { MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { RoamerItems } from './roamer-items.ts'
 import { Claims } from './onsen-claims.ts'
@@ -4405,15 +4406,22 @@ const sendLaneCall: NonNullable<Lanes.LanesDeps['meshSend']> = async (to, text, 
   return { text: out, msgId, delivered }
 }
 
+// The pin and the Stop gate share the same transcript cursor, including completion notices.
+const background = new BackgroundAgents()
+const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid)
+
 // 002 lanes wiring (inert unless GENESIS_LANES=1)
 if (Lanes.LANES_ON) {
+  const agent = process.env.LANES_AGENT ?? INBOX_SELF
   Lanes.lanesInit({
     // WO-157 (Chiron 13:46Z): the one state source: the status record computed now (what goes to Onsen; WO-169: currentStatus()); null = no status here
     mainStatus: () => onsenStatusCompute ? onsenStatusCompute() : null,
     registry,
     dmPerson,                                                             // 1.58.13: a DM thread's title names the person on that account
     role: INBOX_ONLY ? 'inbox' : 'tg',
-    agent: process.env.LANES_AGENT ?? INBOX_SELF,
+    agent,
+    openWorkStop: !INBOX_ONLY && switchOn(process.env.LANES_OPEN_WORK_STOP, agent)
+      ? new OpenWorkStop(agent, STATE_DIR, sid => (backgroundAgents(sid)?.agents ?? 0) > 0, m => log('warn', m)) : undefined,
     workspaceDir: AGENT_WORKSPACE_DIR,
     transcriptDir: TRANSCRIPT_DIR,
     httpPort: HTTP_PORT as number,
@@ -4815,12 +4823,11 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
   const sinceMem = new Since()
   // the limit message of a wall usage_wall.py cleared after the newest limit it found in the transcript (screen-status.ts recordView)
   const clearedLimitText = (): string | null => { try { return clearedLimitTextOf(wallReader.state()) } catch { return null } }
-  const background = new BackgroundAgents()
   const mainFacts = (): RecordFacts => {
     let sid: string | null = null
     try { sid = registry.mainSessionId() } catch {}
     if (!sid && Lanes.LANES_ON) { try { sid = Lanes.mainSessionId() } catch {} }
-    return { session_id: sid, backgroundAgents: () => background.read(TRANSCRIPT_DIR, sid), cleared_limit_text: clearedLimitText() }
+    return { session_id: sid, backgroundAgents: () => backgroundAgents(sid), cleared_limit_text: clearedLimitText() }
   }
   const recordFacts = (): RecordFacts => {
     const now = Date.now()
