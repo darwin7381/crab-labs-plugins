@@ -21,6 +21,7 @@
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
 import type { Journal, Row } from './lanes-state.ts'
+import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
 import { OPEN_WORK_REMINDER, type OpenWorkStop } from './lanes-open-work.ts'
@@ -39,6 +40,7 @@ export type StopCommand = { from: string; message_id: string }
 export type EndReason = 'asked' | 'killed' | 'exited' | 'replaced'
 /** WO-215: SessionEnd reasons that end a session while its process goes on (Claude Code hooks: /clear, an in-session /resume) */
 const SESSION_SWITCH: ReadonlySet<string> = new Set(['clear', 'resume'])
+type UndeliveredNotice = { at: number; items: UndeliveredItem[] }
 
 import { callSenders, hasCallFrom, type ItemRef } from './onsen-items.ts'
 import { takeModeActive } from './onsen-take.ts'
@@ -66,6 +68,8 @@ export type MainEnv = {
   undone: (item: Row) => void
   /** a line to Joey from the router (push), with the rule that sent it; `events`: the M3 events the line is about (it meets their Joey line) */
   tellJoey: (text: string, rule: string, events?: string[]) => void
+  /** Scheduled probe of the lanes' rate limit, when the router itself is doing the probing. */
+  nextLaneProbe?: () => number | undefined
   /** delay before retrying a turn that failed with a non-account error */
   wallBackoff?: (kind: string, failures: number) => number
   /** WO-120: the agent's usage-wall state (usage_wall.py, read by usage-wall.ts) for the wall episode that began at `wallSinceMs`: 'walled' = the
@@ -728,7 +732,7 @@ export function createMain(E: MainEnv) {
       J().write('wake', it.id, 'wake', { reason: `main ${probe ? 'walled: its probe' : 'idle'} (gen ${g.id}); offered ${it.kind}${dg ? ' with the digest' : ''}${riders.length ? `, ${riders.length} item(s) riding` : ''}` })
       for (const r of riders) J().write('wake', r.id, 'wake', { reason: `${r.reason}: rides the offer of ${it.id} (gen ${g.id})` })
       try { E.woke?.(J().get('msg', it.id)!, { gen: g.id, probe }) } catch (e) { E.log('warn', `lanes: woke hook: ${e}`) }
-      delivered()
+      delivered(ids)
       return
     }
     // A final Call has been closed by checked(). A disconnected stream or an unverified Call is still owed.
@@ -749,15 +753,29 @@ export function createMain(E: MainEnv) {
     }
   }
   /** 002w (E, gaps 4, 11): an item reached the main (offered, or bound at a boundary): an episode of owed items nobody could take is over */
-  function delivered(): void {
-    if (!stuck?.undelivered) return
-    recordUndelivered(null)
-    stuck = null
-    tellJoey('主線接到訊息了：等著的訊息現在交給它。', 'main-delivered')
+  function delivered(ids: string[]): void {
+    const pending = pendingUndelivered()
+    if (!pending && !stuck?.undelivered) return
+    const arrivals = new Set(ids)
+    const reached = pending?.items.some(it => !it.delivered && arrivals.has(it.id))
+    const clear = !!stuck?.undelivered && !pending?.items.some(it => {
+      const row = J().get('msg', it.id)
+      return !it.delivered && !arrivals.has(it.id) && row?.state === 'queued' && owed(row)
+    })
+    if (!clear && !reached) return
+    recordUndelivered({
+      ...(clear ? { undelivered_since: null } : {}),
+      ...(reached && pending ? { undelivered_notice: { ...pending, items: pending.items.map(it => arrivals.has(it.id) ? { ...it, delivered: true } : it) } } : {}),
+    })
+    if (clear) {
+      stuck = null
+      if (!pending) tellJoey('主線接到訊息了：等著的訊息現在交給它。', 'main-delivered')
+    }
   }
-  function recordUndelivered(since: number | null): void {
+  function pendingUndelivered(): UndeliveredNotice | undefined { return latestMain()?.undelivered_notice }
+  function recordUndelivered(fields: { undelivered_since?: number | null; undelivered_notice?: UndeliveredNotice | null }): void {
     const g = latestMain()
-    J().write('main', g?.id ?? UNREGISTERED, g?.state ?? 'gone', { undelivered_since: since })
+    J().write('main', g?.id ?? UNREGISTERED, g?.state ?? 'gone', fields)
   }
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
@@ -802,7 +820,7 @@ export function createMain(E: MainEnv) {
     for (const r of got) J().write('wake', r.id, 'wake', { reason: `pulled into the running turn ${prompt}` })
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
-    delivered()
+    delivered(got.map(r => r.id))
     return all.map(r => J().get('msg', r.id)!)
   }
   const SRC: Record<string, string> = { tg: 'telegram', inbox: 'agent-inbox' }
@@ -1101,7 +1119,7 @@ export function createMain(E: MainEnv) {
       ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
       ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) })
     for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
-    if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; delivered() }
+    if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; delivered(accepted.map(r => r.id)) }
   }
   /** the prompt the gen last stopped is running again: a Stop hook other than ours blocked that Stop. The turn was not over: it re-opens, and
    *  what that Stop closed is bound to it again. An item offered in the gap is not this turn's: it opens its own prompt (beginTurn). */
@@ -1387,7 +1405,7 @@ export function createMain(E: MainEnv) {
       ...(refusal ? { wall_refused_at: refusal.wall_refused_at, uw_clear_used: refusal.uw_clear_used, kind: refusal.kind } : {}),
       cut_turn: previous?.cut_turn ?? null, resume_sent: previous?.resume_sent ?? null, resumes: previous?.resumes ?? 0,
       resume_items: previous?.resume_items ?? (J().get('main', id)?.resume_items ? null : undefined),
-      undelivered_since: previous?.undelivered_since ?? null })
+      undelivered_since: previous?.undelivered_since ?? null, undelivered_notice: previous?.undelivered_notice ?? null })
     cur = id
     registryGap = null
     // the alert's recovery; after a daemon start it is not known whether one is open (BTCC treats a clear with none open as nothing)
@@ -1471,6 +1489,32 @@ export function createMain(E: MainEnv) {
   /** the untaken notice (an idle gen that does not take what it is given): one sentence, the stuck rule's and WO-157c's */
   const untakenText = (mins: number, menu: string | null, queued: number, again: boolean): string =>
     `主線疑似卡死：交給它的訊息 ${mins} 分鐘沒有被接手（行程還活著，但沒有開始新的回合）。${menu ?? ''}有 ${queued} 則訊息等它，${again ? '我再交給它一次' : '已經再交給它一次，還是沒有被接手'}。`
+  const queuedForNotice = (r: Row, now: number) => r.state === 'queued' && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
+  /** The first tick of the following minute sends the combined notice. A delivery within the minute belongs in that notice too. */
+  function flushUndelivered(now: number, g: Row | null, m: string | null, canReport: boolean): void {
+    const pending = pendingUndelivered()
+    if (!pending) return
+    const end = (Math.floor(pending.at / 60_000) + 1) * 60_000
+    if (now < end) return
+    // An item may have joined the queue between the last five-second tick and the minute boundary.
+    const known = new Set(pending.items.map(it => it.id))
+    const late = canReport && stuck?.undelivered ? items(r => !known.has(r.id) && Date.parse(r.ts) < end && queuedForNotice(r, end - 1)) : []
+    const observed = late.length ? [...pending.items, ...undeliveredItems(J(), late, g, m, E.streamOpen, E.nextLaneProbe)] : pending.items
+    const queued = observed.map(it => J().get('msg', it.id)).filter((r): r is Row => !!r && queuedForNotice(r, now))
+    const reached = observed.filter(it => it.delivered)
+    let text: string
+    if (!reached.length && canReport && queued.length === observed.length) {
+      text = undeliveredText(undeliveredItems(J(), queued, g, m, E.streamOpen, E.nextLaneProbe), now, MAIN_STUCK_MS)
+    } else {
+      text = `${hhmmTaipei(pending.at)}（台北）等候時的紀錄：\n${undeliveredText(observed, pending.at, MAIN_STUCK_MS)}`
+      if (reached.length) {
+        const requeued = reached.filter(it => J().get('msg', it.id)?.state === 'queued').length
+        text += `\n這批已有 ${reached.length} 則送進主線。` + (requeued ? `其中 ${requeued} 則之後又排回投遞佇列。` : '')
+      }
+    }
+    recordUndelivered({ undelivered_notice: null })
+    tellJoey(text, 'main-undelivered')
+  }
   async function tick(now = Date.now()): Promise<void> {
     if (!E) return
     const previous = currentGen()
@@ -1502,20 +1546,22 @@ export function createMain(E: MainEnv) {
       await pump()
       return
     }
+    const canReport = !held && (!g || ((g.state === 'idle' || g.state === 'starting') && !items(r => r.state === 'offered' && r.gen === g.id).length))
+    flushUndelivered(now, g, m, canReport)
+    const pending = pendingUndelivered()
     // 002w (E, gaps 4, 11): owed items queued past MAIN_STUCK_MS that nobody could take: no live gen, or a live gen that is neither in a turn (it would
     // pull them), nor walled (its wall notice told Joey), nor holding an offer (an offer it does not take is the silence rule below), and could not be
     // offered them. One alarm per episode, with the count; the next delivery ends it.
-    if (!stuck && !held && (!g || ((g.state === 'idle' || g.state === 'starting') && !items(r => r.state === 'offered' && r.gen === g.id).length))) {
-      const owedNow = items(r => r.state === 'queued' && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now))     // WO-157c: a held item waits for a delivery, not for a stream (WO-164: a batched one too; WO-201: a failed turn's, its retry time)
+    if (canReport && (!stuck || (stuck.undelivered && pending))) {
+      const owedNow = items(r => queuedForNotice(r, now))
       if (owedNow.some(r => now - Date.parse(String(r.ts)) > MAIN_STUCK_MS)) {
-        recordUndelivered(now)
-        stuck = { gen: g?.id ?? null, prompt: null, at: now, undelivered: true }
-        const mins = Math.max(1, Math.round((now - Math.min(...owedNow.map(r => Date.parse(String(r.ts))))) / 60_000))
-        // WO-177 ② (Chiron 03:41Z, verbatim): the record says the main is working (busy, stuck) while M2 has had no turn: the items wait on the record, not on
-        // a channel. The push stays; its sentence says that (the channel sentence is for a record that says it can take them and still nothing went in)
-        tellJoey(!g ? `主線不在：現在沒有登記中的主線，${owedNow.length} 則訊息等它（最久的等了 ${mins} 分鐘）。警報和同事的事由車道照常處理；主線一登記我就交給它並告訴你。`
-          : m === 'busy' || m === 'stuck' ? `主線的畫面顯示在處理中，但 ${Math.max(1, Math.round(MAIN_STUCK_MS / 60_000))} 分鐘沒有任何回合事件；有 ${owedNow.length} 件排著還沒交進去。`
-          : `主線收不到訊息：${owedNow.length} 則訊息送不進主線（它的訊息通道沒有開，最久的等了 ${mins} 分鐘；行程還活著）。警報和同事的事由車道照常處理；一送進去我會告訴你。`, 'main-undelivered')
+        const known = new Set(pending?.items.map(it => it.id))
+        const added = owedNow.filter(r => !known.has(r.id))
+        if (added.length || !stuck) {
+          const waiting = undeliveredItems(J(), added, g, m, E.streamOpen, E.nextLaneProbe)
+          stuck ??= { gen: g?.id ?? null, prompt: null, at: now, undelivered: true }
+          recordUndelivered({ undelivered_since: stuck.at, undelivered_notice: { at: pending?.at ?? now, items: [...(pending?.items ?? []), ...waiting] } })
+        }
       }
     }
     if (g && !stuck) {

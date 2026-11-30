@@ -22,6 +22,7 @@
  * (main writes), run/ (per-run MCP configs, stderr).
  */
 import { Journal, type Row } from './lanes-state.ts'
+import { laneRetryText } from './lanes-undelivered.ts'
 import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
 import { createMain, mainContext, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
@@ -385,6 +386,7 @@ function mainEnv() {
       return !!sid && !!D.notifySession && await D.notifySession(sid, notif)
     },
     streamOpen: (pid: number): boolean => { const sid = sessionOfPid(pid); return !!sid && !!D.streamOpen?.(sid) },
+    nextLaneProbe,
     info: digestInfo,
     // WO-181: the unread mentions ride the main's deliveries with the digest (onsen-mentions.ts, server.ts); the main only: a lane's run gets none
     ...(D.mentions ? { mentions: () => D.mentions!(), mentionsDelivered: (posts: string[]) => D.mentionsRead?.(posts) } : {}),
@@ -2405,8 +2407,7 @@ function settleBatch(): void {
  *  earliest of them has waited LANES_DEFER_MAX_WAIT_S, the main is woken once (one M1 item of its own) and the digest riding it lists every card waiting
  *  (「信箱有 N 件等你決定」). One batch at a time: while one is open no other is made. The clock is the cards' own placing time and the batch records, both in
  *  the state journal: a daemon restart keeps it. Run by the due sweep (dueTick). */
-export function batchTick(now = Date.now()): void { asWake({ kind: 'batch', rule: 'defer-batch', urgency: 'ordered' }, () => batchTickRun(now)) }   // WO-147
-function batchTickRun(now: number): void {
+export function batchTick(now = Date.now()): void {
   if (!batchWakeOn() || !events || !main || !S || !journal) return
   let open = false
   const batched = new Set<number>(), untold: Array<{ e: Row; w: Wait }> = []
@@ -2423,8 +2424,12 @@ function batchTickRun(now: number): void {
   if (!due.length) return
   const first = Math.min(...due.map(x => Date.parse(x.w.at)).filter(Number.isFinite))
   if (!Number.isFinite(first) || now < first + deferMaxWaitS() * 1000) return
-  const id = `batch-${now.toString(36)}-${shortId()}`
   const cards = [...new Set(due.map(x => x.w.mail_id))]
+  asWake({ kind: 'batch', rule: 'defer-batch', urgency: 'ordered' }, () => wakeBatch(cards, first, now))
+}
+
+function wakeBatch(cards: number[], first: number, now: number): void {
+  const id = `batch-${now.toString(36)}-${shortId()}`
   const mins = Math.max(1, Math.round((now - first) / 60_000))
   const text = batchWakeText(id, cards.length, new Date(first).toISOString(), mins)
   events.open(id, { class: 'peer', owner: 'main', from: 'lanes', text: `信箱的一批：${cards.map(m => `#${m}`).join('、')}（最早一件 ${stamp(new Date(first).toISOString())} 放進來，${mins} 分鐘沒告訴主線）`,
@@ -4130,7 +4135,7 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
       saveState()
     }
     else if (lane?.last_limit_refusal && !wall && e.reachedModel) { delete lane.last_limit_refusal; saveState() }
-  } else if (wall) wallUp({ kind: wall, text: e.wallText ?? '' }, e.runId ?? it.run ?? '?')
+  } else if (wall) wallUp({ kind: wall, text: e.wallText ?? '' }, e.runId ?? it.run ?? '?', again ? runEvents(it).length : 0)
   else if (S.wall && e.reachedModel) void wallDown(e.runId ?? it.run ?? '?')
   if (again) return
   // The new main claim may already be bound before the handing lane's process exits.
@@ -4226,7 +4231,10 @@ export function wallKind(text: string): string | null {
 }
 const WALL_WORD: Record<string, string> = { usage: '模型額度用完了', overload: '模型服務過載', error: '模型連線出錯', auth: '模型登入失效',
   rate_limit: '模型額度用完了', authentication_failed: '模型登入失效', billing_error: '模型帳務出錯', server_error: '模型服務出錯', account_on_hold: '模型帳號被暫停' }
-function wallUp(w: { kind: string; text: string }, by: string): void {
+function nextLaneProbe(): number | undefined {
+  return S?.wall?.kind === 'rate_limit' && !daemonWall()?.walled ? S.wall.probe_at : undefined
+}
+function wallUp(w: { kind: string; text: string }, by: string, requeued = 0): void {
   if (S.wall) {                                           // a probe hit the wall again
     S.wall.probes += 1
     const next = wallBackoffMs(S.wall.kind, S.wall.probes)            // 002l (S0 item 4): back off while it stays up
@@ -4241,8 +4249,12 @@ function wallUp(w: { kind: string; text: string }, by: string): void {
   saveState()
   const waiting = [...queue.values()].filter(i => i.state === 'queued' || i.state === 'leased').length
   const every = Math.max(1, Math.round(WALL_PROBE_MS / 60_000))
-  const backoff = wallBackoffMs(w.kind, 1) > WALL_PROBE_MS ? `，還沒恢復就把間隔加倍（最多 ${Math.round(wallBackoffMs(w.kind, 99) / 60_000)} 分鐘）` : ''
-  const text = `車道${WALL_WORD[w.kind] ?? '模型無法使用'}（原文：${w.text}）。車道先暫停派工（排隊 ${waiting} 件），一件都沒有丟。我 ${every} 分鐘後自動試一次${backoff}，恢復後會接著處理並告訴你。嚴重警報這段期間照樣直接通知你。`
+  const laneRetry = w.kind === 'rate_limit' && requeued > 0
+  const probeAt = laneRetry ? nextLaneProbe() : undefined
+  const retry = laneRetry ? laneRetryText(requeued, probeAt, Date.now()) : `我 ${every} 分鐘後自動試一次。`
+  const backoff = (!laneRetry || probeAt != null) && wallBackoffMs(w.kind, 1) > WALL_PROBE_MS
+    ? `還沒恢復就把間隔加倍（最多 ${Math.round(wallBackoffMs(w.kind, 99) / 60_000)} 分鐘）。` : ''
+  const text = `車道${WALL_WORD[w.kind] ?? '模型無法使用'}（原文：${w.text}）。車道先暫停派工（排隊 ${waiting} 件），一件都沒有丟。${retry}${backoff}恢復後會接著處理並告訴你。嚴重警報這段期間照樣直接通知你。`
   logos('lane.wall_up', { wall: w.kind, text: w.text, by, waiting })
   wallNotice(text, 'wall-up', mainWalled())
   armProbe(WALL_PROBE_MS + 30)
