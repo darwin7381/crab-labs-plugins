@@ -157,7 +157,8 @@ test('open-work Stop keeps the take Item owed in the same check', async () => {
   mkdirSync(list, { recursive: true })
   writeFileSync(join(list, '1.json'), JSON.stringify({ id: '1', subject: '核對回執', status: 'pending' }))
   const row = d.f.add('open-work-item')
-  await waitFor(() => offers.some(n => n.content.includes(row.id)))
+  // The first idle offer can arrive on M1's five-second tick.
+  expect(await until(() => offers.some(n => n.content.includes(row.id)), 8000), d.log().slice(-2500)).toBe(true)
   await hook('UserPromptSubmit', { dids: [offers.find(n => n.content.includes(row.id)).meta.did] })
   const check = await hook('Stop', { phase: 'check' })
   expect(check.item_stop).toBe('check')
@@ -169,7 +170,7 @@ test('open-work Stop keeps the take Item owed in the same check', async () => {
   await hook('Stop', { phase: 'final' })
   await waitFor(() => row.state === 'completed', 8000)
   expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'owed', 'completed'])
-}, 12000)
+}, 15000)
 
 test.each(['none', 'other PID', 'unknown PID'])('a busy main survives a late first notification GET (peer: %s)', async peerIdentity => {
   const { d, client, registryFile, entry, hook } = await connectedMain(root => {
@@ -1555,7 +1556,8 @@ for (const route of ['lane', 'roamer'] as const) test(route + ' retries a held C
   expect(gets()).toBe(2)
   if (tui) tui.stop()
   else writeFileSync(join(d.root, 'release-lane'), '')
-  await waitFor(() => row.state === 'completed', 10_000)
+  await waitFor(() => tui ? row.state === 'completed' : row.reason === 'owed', 10_000)
+  if (!tui) expect(row.claim?.id).toBe(claim)
   expect(row.failures).toBe(0)
   expect(row.events?.filter(e => e.kind === 'in_session')).toHaveLength(1)
 }, 25_000)
@@ -1977,7 +1979,7 @@ for (const take of [false, true]) test('C2 inbox scheduler start receipt on ' + 
   expect(acks()).toHaveLength(take ? 0 : 1)
 })
 
-test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main CLI', 'main CLI equals'])('a normal schedule completes with its receipt or a missing-receipt note (%s)', async route => {
+test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main CLI', 'main CLI equals'])('a normal schedule stays owed until its receipt is filed (%s)', async route => {
   const { d, client, offers, hook } = await connectedMain(root => ({ ...scriptedLane(root), LANES_CLOSE_GRACE_MS: '100' }))
   const run = '764', id = '8612', summary = 'Checked the two snapshots.'
   d.f.scheduleCalls.set(id, { id, run, result: null })
@@ -2003,20 +2005,33 @@ test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main
     }
     await hook('Stop', { phase: 'final' })
   }
-  await waitFor(() => row.state === 'completed', 10000)
+  await waitFor(() => route.includes('without') ? row.reason === 'owed' : row.state === 'completed', 10000)
   const result = d.f.scheduleCalls.get(id)!.result
   const put = d.f.calls.findIndex(c => c.path === '/v1/calls/' + id + '/state')
   const completed = d.f.calls.findIndex(c => c.path.endsWith('/' + row.id + '/report') && c.body.outcome === 'completed')
   if (route.includes('without')) {
     expect(put).toBe(-1)
     expect(result).toBeNull()
-    expect(row.events?.at(-1)?.note).toBe('沒有回執（run 764）')
-    if (route === 'main without receipt') {
+    expect(completed).toBe(-1)
+    expect(row.state).toBe('claimed')
+    if (route === 'lane without receipt') {
+      const lane = row.claim!.session_id!, claim = row.claim!.id
+      writeFileSync(join(d.root, 'receipt-input.json'), JSON.stringify({ call_id: id, summary, steps: [{ step: 'Verify snapshots', done: true }] }))
+      const next = d.f.add('later-lane-turn', 'self', { from: 'adam', session_id: lane, payload: { text: 'C2 scheduled receipt from the previous turn' } })
+      // Filing the old receipt leaves this turn's own obligation open for its usual exit handoff.
+      await waitFor(() => row.state === 'completed' && d.f.history.some(h => h.item_id === next.id && h.body.outcome === 'reassigned'), 10000)
+      expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.outcome, h.body.claim_id])).toEqual([
+        ['in_session', claim], ['owed', claim], ['completed', claim],
+      ])
+      expect(d.f.calls.filter(c => c.path === '/v1/calls/' + id + '/state')).toHaveLength(1)
+      expect(d.f.scheduleCalls.get(id)!.result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: summary + '\n\n- [x] Verify snapshots' } })
+    } else {
       const late = await client.callTool({ name: 'receipt', arguments: { run_id: run, outcome: 'done', summary } })
       expect(JSON.stringify(late.content)).toContain('Call result queued')
-      await waitFor(() => d.f.scheduleCalls.get(id)!.result !== null)
+      await waitFor(() => row.state === 'completed')
       expect(d.f.scheduleCalls.get(id)!.result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: summary } })
-      expect(d.f.calls.findIndex(c => c.path === '/v1/calls/' + id + '/state')).toBeGreaterThan(completed)
+      const writes = d.f.calls.filter(c => c.path === '/v1/calls/' + id + '/state' || c.path.endsWith('/' + row.id + '/report') && c.body.outcome === 'completed')
+      expect(writes.map(c => c.body.result?.outcome ?? c.body.outcome)).toEqual(['ok', 'completed'])
     }
   } else {
     expect(result).toEqual({ outcome: route === 'main CLI equals' ? 'failed' : 'ok', body: { format: 'markdown', text: summary } })
@@ -2026,13 +2041,14 @@ test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main
   }
 }, 20000)
 
-test.each(['CLI after restart', 'receipt tool'])('the main files a handed schedule from a later task-notification turn (%s)', async route => {
+test.each(['wrong Call then CLI after restart', 'background Bash', 'live subagent'])('the main files a handed schedule from a later task-notification turn (%s)', async route => {
   const { d, hook, client, offers, transcript } = await connectedMain(root => {
     writeFileSync(join(root, 'hold-after-handoff'), '')
     return scriptedLane(root)
   })
-  const run = '7768', call = '2308', summary = 'Verified the background result.'
-  const text = '[scheduled][check][run:7768] explicit handover'
+  const bash = route === 'background Bash', restart = route.startsWith('wrong Call')
+  const run = bash ? '7796' : '7768', call = bash ? '2396' : '2308', summary = 'Verified the background result.'
+  const text = `[scheduled][check][run:${run}] explicit handover`
   d.f.scheduleCalls.set(call, { id: call, run, result: null })
   const row = d.f.add('handed-schedule', 'schedule', { from: 'scheduler', call_id: call, refs: [{ kind: 'run', value: run }],
     payload: { text, line: 'call', run_id: run, frequency: 'high' } })
@@ -2041,48 +2057,63 @@ test.each(['CLI after restart', 'receipt tool'])('the main files a handed schedu
   await waitFor(() => offers.some(n => n.content.includes(text)), 10000)
   await hook('UserPromptSubmit', { dids: offers.find(n => n.content.includes(text)).meta.did.split(',') })
   await waitFor(() => row.claim?.session_id === 'main')
+  const claim = row.claim!.id
   unlinkSync(join(d.root, 'hold-after-handoff'))
   await waitFor(() => d.journal().some(r => r.rec === 'run' && r.state === 'exited'))
   expect(row.state).toBe('claimed')
   expect(d.f.scheduleCalls.get(call)!.result).toBeNull()
   const children = join(transcript.slice(0, -'.jsonl'.length), 'subagents')
   const child = join(children, 'agent-verify.jsonl')
-  if (route === 'receipt tool') {
+  if (bash) {
+    const tool = { tool_name: 'Bash', tool_input: { command: 'sleep 10', run_in_background: true } }
+    await hook('PreToolUse', tool)
+    await hook('PostToolUse', { ...tool, tool_response: 'Command running in background.' })
+    await hook('Stop', { phase: 'owed' })
+  } else if (restart) {
+    const wrong = await client.callTool({ name: 'receipt', arguments: { run_id: run, call_id: '9999', summary } })
+    expect(wrong.isError).toBe(true)
+  } else {
     mkdirSync(children, { recursive: true })
     writeFileSync(child, JSON.stringify({ type: 'assistant', message: { content: 'Verifying the snapshots.' } }) + '\n')
   }
   await hook('Stop', { phase: 'final' })
-  if (route === 'CLI after restart') {
-    await waitFor(() => row.state === 'completed', 8000)
+  if (restart || bash) {
+    await waitFor(() => row.reason === 'owed' && JSON.parse(readFileSync(join(d.root, 'tg/onsen/claims.json'), 'utf8')).claims[row.id]?.awaitingReceipt, 8000)
+    expect(row.state).toBe('claimed')
+    expect(d.f.history.filter(h => h.item_id === row.id && h.body.outcome === 'completed')).toHaveLength(0)
+    expect(d.f.scheduleCalls.get(call)!.result).toBeNull()
+  }
+  if (restart) {
     await client.close()
     await d.restart()
     await hook('SessionStart', { source: 'startup' })
-  } else {
+  } else if (!bash) {
     await waitFor(() => row.reason === 'background', 8000)
     unlinkSync(child)
   }
   const prompt_id = 'background-finished'
   await hook('UserPromptSubmit', { prompt_id, source: 'task-notification', dids: [] })
   const cli = (prompt = prompt_id) => hook('PreToolUse', { prompt_id: prompt, tool_name: 'Bash', tool_input: { command: `btcc-receipt complete ${run} --note "${summary}"` } })
-  if (route === 'CLI after restart') expect((await cli()).deny).toContain('Call result queued')
+  expect(row.claim?.id).toBe(claim)
+  if (restart) expect((await cli()).deny).toContain('Call result queued')
   else {
-    const answer = await client.callTool({ name: 'receipt', arguments: { run_id: run, call_id: call, outcome: 'done', summary } })
+    const answer = await client.callTool({ name: 'receipt', arguments: { run_id: run, outcome: 'done', summary } })
     expect(answer.isError).not.toBe(true)
     expect(JSON.stringify(answer.content)).toContain('Call result queued')
   }
   await waitFor(() => d.f.scheduleCalls.get(call)!.result !== null)
   expect(d.f.scheduleCalls.get(call)!.result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: summary } })
-  if (route === 'receipt tool') {
-    await hook('Stop', { prompt_id, phase: 'final' })
-    await waitFor(() => row.state === 'completed', 8000)
-  }
-  expect((await cli(route === 'receipt tool' ? '' : prompt_id)).deny).toBe('Call 2308 已經是 completed，不能再改')
-  if (route === 'receipt tool') {
+  if (!restart) await hook('Stop', { prompt_id, phase: 'final' })
+  await waitFor(() => row.state === 'completed', 8000)
+  const denied = `這一則回執沒有交出去：Call ${call} 已經是 completed，不能再改。`
+  expect((await cli(restart ? prompt_id : '')).deny).toBe(denied)
+  if (!restart) {
     const duplicate = await client.callTool({ name: 'receipt', arguments: { call_id: call, outcome: 'done', summary: 'another result' } })
     expect(duplicate.isError).toBe(true)
-    expect(duplicate.content).toEqual([{ type: 'text', text: 'Call 2308 已經是 completed，不能再改' }])
+    expect(duplicate.content).toEqual([{ type: 'text', text: denied }])
   }
-  expect(d.f.calls.filter(c => c.path === '/v1/calls/2308/state')).toHaveLength(1)
+  expect(d.f.calls.filter(c => c.path === `/v1/calls/${call}/state`)).toHaveLength(1)
+  expect(d.f.history.filter(h => h.item_id === row.id && h.body.outcome === 'completed').map(h => h.body.claim_id)).toEqual([claim])
 }, 26000)
 
 test.each(['missing', 'ended', 'forbidden', 'unavailable'])('only the main claim can close a delayed Item for a %s Call', async scenario => {

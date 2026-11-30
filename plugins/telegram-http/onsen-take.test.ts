@@ -61,14 +61,14 @@ test('an incoming answer carries the original caller’s Call and remains delive
   await r.receiver.receive([itemRef(row)])
   expect(await r.claims.checkMainCall(row.id)).toBe('open')
   r.claims.bind(row.id, 'main', 'answer-turn')
-  expect(r.claims.recordTurnResult(row.id, 'answer-turn', { outcome: 'ok' })).toBe(false)
+  expect(r.claims.recordTurnResult(row.id, 'main', 'answer-turn', { outcome: 'ok' })).toBe(false)
   r.claims.report(row.id, 'completed')
   await r.sync()
   expect(row.state).toBe('completed')
   expect(r.f.calls.some(c => c.path.startsWith('/v1/calls/411'))).toBe(false)
 })
 
-test('old completed claims lacking a receipt expire after two observations across restart', async () => {
+test('an old pending completion without a receipt becomes owed and keeps renewing across restart', async () => {
   const r = rig()
   await r.mode.probe()
   const row = r.f.add('old-schedule', 'schedule')
@@ -86,18 +86,19 @@ test('old completed claims lacking a receipt expire after two observations acros
   const restored = new Claims(r.file, client, () => {}, () => {}, r.f.now)
   client.watchItemReports(l => restored.replay(l), (...args) => restored.acknowledged(...args))
   restored.cutUnfinished()
+  await client.syncNow(true)
   const expiry = row.claim!.expires_at
   for (let n = 0; n < 2; n++) {
     r.f.advance(15000)
-    expect(restored.held()).toEqual([])
+    expect(restored.held()).toEqual([row.id])
     const result = await client.putBytes('/v1/members/adam/observation', Buffer.from(JSON.stringify({ connector: r.mode.connector, held_item_ids: restored.held() })),
       'application/json', 3000, { 'Idempotency-Key': 'observation-' + n })
     expect(result?.status).toBe(200)
-    expect(row.claim!.expires_at).toBe(expiry)
+    expect(Date.parse(row.claim!.expires_at)).toBeGreaterThan(Date.parse(expiry))
   }
   r.f.advance(16000)
-  expect(row.state).toBe('waiting')
-  expect(r.outcomes(row.id)).toEqual(['in_session'])
+  expect(row.state).toBe('claimed')
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'owed'])
   restored.stop(); client.stop()
 })
 
@@ -2390,7 +2391,7 @@ test('a second claim waits for the first claim’s peer Call result across a res
   r.f.resultStatuses.set(call, [503, 503])
   await r.receiver.receive([itemRef(row)])
   r.claims.bind(row.id, 'main', 'turn-A')
-  expect(r.claims.recordTurnResult(row.id, 'turn-A', result)).toBe(true)
+  expect(r.claims.recordTurnResult(row.id, 'main', 'turn-A', result)).toBe(true)
   r.claims.report(row.id, 'completed')
   await r.sync()
   r.f.advance(46_000)
@@ -2417,7 +2418,7 @@ test.each(['actual summary', 'verbatim missing-receipt sentence'])('a retaken sc
   r.f.resultStatuses.set(call, [503, 503])
   await r.receiver.receive([itemRef(row)])
   r.claims.bind(row.id, 'main', 'A')
-  expect(r.claims.recordTurnResult(row.id, 'A', result)).toBe(true)
+  expect(r.claims.recordTurnResult(row.id, 'main', 'A', result)).toBe(true)
   r.claims.report(row.id, 'completed')
   await r.sync()
   r.f.advance(46_000)
@@ -2434,7 +2435,7 @@ test.each(['actual summary', 'verbatim missing-receipt sentence'])('a retaken sc
   expect(row.events?.at(-1)?.note).toBeNull()
 })
 
-test('a completed schedule keeps the Call empty until its main files a late receipt after restart', async () => {
+test('an owed schedule keeps its claim until its main files the receipt after restart', async () => {
   const r = rig(), call = '219', run = '824', session = crypto.randomUUID()
   await r.mode.probe()
   const row = r.f.add('late-receipt', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
@@ -2444,24 +2445,29 @@ test('a completed schedule keeps the Call empty until its main files a late rece
   r.claims.report(row.id, 'completed')
   await r.sync()
   const puts = () => r.f.calls.filter(c => c.path === '/v1/calls/' + call + '/state')
-  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
-  expect(row.events?.at(-1)?.note).toBe('沒有回執（run 824）')
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'owed'])
+  expect(row.state).toBe('claimed')
   expect(r.f.scheduleCalls.get(call)!.result).toBeNull()
   expect(puts()).toHaveLength(0)
   expect(r.client.pendingBytes()).toBe(0)
 
   const real = { outcome: 'ok', body: { format: 'markdown' as const, text: 'actual late receipt' } }
   const restart = new OnsenClient(r.client.cfg)
-  expect(restart.recordLateMainResult(run, crypto.randomUUID(), real)).toBe(false)
-  expect(restart.recordLateMainResult(run, session, real)).toBe(true)
+  const claims = new Claims(r.file, restart, () => {}, () => {}, r.f.now)
+  restart.watchItemReports(l => claims.replay(l), (...args) => claims.acknowledged(...args))
+  claims.cutUnfinished()
+  expect(claims.renewable(false)).toEqual([row.id])
+  expect((await claims.recordMainReceipt('later', run, call, real)).call).toBe(call)
   const restored = new OnsenClient(r.client.cfg)
-  expect(restored.recordLateMainResult(run, session, real)).toBe(false)
+  restored.watchItemReports(l => claims.replay(l), (...args) => claims.acknowledged(...args))
   await restored.syncNow(true)
   await restored.syncNow(true)
   expect(puts().map(c => [c.key, c.body.result])).toEqual([['call:' + call + ':result', real]])
   expect(r.f.scheduleCalls.get(call)!.result).toEqual(real)
   expect(restored.pendingBytes()).toBe(0)
-  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'owed', 'completed'])
+  expect(claims.held()).toEqual([])
+  claims.stop(); restart.stop(); restored.stop()
 })
 
 test('main receipt ownership survives the lane handoff, the claim acknowledgement and a ledger reopen', async () => {
@@ -2474,7 +2480,7 @@ test('main receipt ownership survives the lane handoff, the claim acknowledgemen
   const result = { outcome: 'ok' }
   await expect(r.claims.recordMainReceipt('unrelated', run, call, result)).rejects.toThrow('不能對應')
   r.claims.report(row.id, 'reassigned')
-  expect(r.claims.recordTurnResult(row.id, 'lane-run', result)).toBe(false)
+  expect(r.claims.recordTurnResult(row.id, lane, 'lane-run', result)).toBe(false)
   await r.sync()
   expect(row.state).toBe('waiting')
   const restored = new Claims(r.file, r.client, () => {}, () => {}, r.f.now)
@@ -2487,6 +2493,108 @@ test('main receipt ownership survives the lane handoff, the claim acknowledgemen
   expect(r.f.calls.filter(c => c.path === '/v1/calls/2308/state').map(c => c.body)).toEqual([{ result }])
   expect(r.outcomes(row.id)).toEqual(['in_session', 'reassigned'])
   restored.stop()
+})
+
+test('only the owning lane can receipt a stopped schedule in a later run, without closing its current schedule', async () => {
+  const r = rig(), lane = 'adam.reflex.159'
+  await r.mode.probe()
+  const rows = ['2396', '2397'].map((call, i) => {
+    const run = String(7796 + i)
+    r.f.scheduleCalls.set(call, { id: call, run, result: null })
+    return r.f.add('lane-' + call, 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  })
+  await r.receiver.receive(rows.map(itemRef))
+  r.claims.bind(rows[0]!.id, lane, 'first')
+  r.claims.report(rows[0]!.id, 'owed') // Stop check, followed by the actual exit.
+  r.claims.report(rows[0]!.id, 'completed')
+  r.claims.bind(rows[1]!.id, lane, 'second')
+  await r.sync()
+  const claims = new Claims(r.file, r.client, () => {}, () => {}, r.f.now)
+  r.client.watchItemReports(l => claims.replay(l), (...args) => claims.acknowledged(...args))
+  const result = { outcome: 'ok' }
+  await expect(claims.laneReceiptTarget('adam.reflex.160', 'second', '7796', '')).rejects.toThrow('不能對應')
+  expect(claims.recordTurnResult(rows[0]!.id, 'adam.reflex.160', 'second', result)).toBe(false)
+  r.f.callLookups.set('2397', { status: 503 })
+  expect((await claims.laneReceiptTarget(lane, 'second', '', '')).call).toBe('2397')
+  const target = await claims.laneReceiptTarget(lane, 'second', '', '2396')
+  expect(target).toMatchObject({ run: '7796', previousTurn: true })
+  expect(claims.recordTurnResult(target.item, lane, 'second', result)).toBe(true)
+  await r.sync()
+  expect(r.outcomes(target.item)).toEqual(['in_session', 'owed', 'completed'])
+  expect(r.f.scheduleCalls.get('2396')!.result).toEqual(result)
+  expect(r.f.scheduleCalls.get('2397')!.result).toBeNull()
+  expect(r.outcomes(rows[1]!.id)).toEqual(['in_session'])
+  await expect(claims.laneReceiptTarget(lane, 'third', '7796', '')).rejects.toThrow('這一則回執沒有交出去：Call 2396 已經是 completed，不能再改。')
+  claims.stop()
+})
+
+test('only an alert with its own Call owes a receipt; a peer reply, an alert notice and an ordinary Item finish at Stop', async () => {
+  const r = rig(), call = '2308', sid = crypto.randomUUID()
+  await r.mode.probe()
+  const alert = r.f.add('alarm', 'alert', { call_id: call })
+  r.f.scheduleCalls.set(call, { id: call, run: '', result: null })
+  const notice = r.f.add('notice', 'alert'), plain = r.f.add('plain', 'message')
+  const peer = r.f.add('peer', 'call', { from: 'eve', call_id: '81', payload: { conversation_id: 'conv' } })
+  const rows = [alert, notice, plain, peer]
+  await r.receiver.receive(rows.map(itemRef))
+  for (const row of rows) r.claims.bind(row.id, 'main', 'first', sid)
+  r.claims.reply('first', 'conv', '321', sid)
+  r.claims.finalStop(sid, 'first')
+  r.claims.statusRecord(sid, 'idle', () => 0, 0)
+  await r.sync()
+  expect(rows.map(row => r.outcomes(row.id))).toEqual([['in_session', 'owed'], ...[notice, plain, peer].map(() => ['in_session', 'completed'])])
+  expect(peer.response_message_ids).toEqual(['321'])
+  expect(r.claims.held()).toEqual([alert.id])
+  await r.claims.recordMainReceipt('later', '', call, { outcome: 'ok' })
+  await r.sync()
+  expect(r.outcomes(alert.id)).toEqual(['in_session', 'owed', 'completed'])
+  expect(r.f.scheduleCalls.get(call)!.result).toEqual({ outcome: 'ok' })
+})
+
+test('a crash between recording a late receipt and spooling completion still sends its result first', async () => {
+  const r = rig(), call = '2308', run = '7768'
+  await r.mode.probe()
+  const row = r.f.add('crash', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'old')
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  const claim = row.claim!.id
+  r.client.recordCall({ claim: { item_id: row.id, claim_id: claim }, event: row.id, idem: 'call:2308:result', call_id: call, run_id: run, body: { result: { outcome: 'ok' } } })
+  const client = new OnsenClient(r.client.cfg), claims = new Claims(r.file, client, () => {}, () => {}, r.f.now)
+  client.watchItemReports(l => claims.replay(l), (...args) => claims.acknowledged(...args))
+  claims.cutUnfinished()
+  await client.syncNow(true)
+  const writes = r.f.calls.filter(c => c.path === '/v1/calls/2308/state' || c.path === '/v1/items/crash/report')
+  expect(writes.map(c => c.body.outcome ?? c.body.result.outcome)).toEqual(['in_session', 'owed', 'ok', 'completed'])
+  expect(claims.held()).toBeEmpty()
+  claims.stop(); client.stop()
+})
+
+test('a pre-upgrade empty completion already in the FIFO sends owed and retains the same claim on restart', async () => {
+  const r = rig(), call = '2396', run = '7796'
+  await r.mode.probe()
+  const row = r.f.add('old-fifo', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'old', crypto.randomUUID())
+  await r.sync()
+  const claim = row.claim!.id, ids = { call_id: call, run_id: run }
+  r.client.recordItemReport({ item_id: row.id, resultFor: ids, body: { claim_id: claim, outcome: 'completed', session_id: 'main', at: new Date(r.f.now()).toISOString() } })
+  writeFileSync(join(r.dir, 'scheduled-results.json'), JSON.stringify({ [JSON.stringify([row.id, claim])]: { noReceipt: { item_id: row.id, resultFor: ids } } }))
+  const client = new OnsenClient(r.client.cfg), claims = new Claims(r.file, client, () => {}, () => {}, r.f.now)
+  client.watchItemReports(l => claims.replay(l), (...args) => claims.acknowledged(...args))
+  claims.cutUnfinished()
+  await client.syncNow(true)
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'owed'])
+  expect(claims.renewable(false)).toEqual([row.id])
+  await claims.recordMainReceipt('next', run, '', { outcome: 'ok' })
+  await client.syncNow(true)
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'owed', 'completed'])
+  expect(r.f.history.filter(h => h.item_id === row.id).every(h => h.body.claim_id === claim)).toBe(true)
+  expect(r.f.scheduleCalls.get(call)!.result).toEqual({ outcome: 'ok' })
+  claims.stop(); client.stop()
 })
 
 test('unnumbered main receipts prefer this turn and require a number when two Calls qualify', async () => {
@@ -2507,7 +2615,7 @@ test('unnumbered main receipts prefer this turn and require a number when two Ca
   r.f.callLookups.set('3', { status: 503 })
   await expect(submit('two', '803')).rejects.toThrow('無法確認 Call 3')
   r.f.callLookups.set('3', { status: 200, state: 'cancelled' })
-  await expect(submit('later', '803')).rejects.toThrow('Call 3 已經是 cancelled，不能再改')
+  await expect(submit('later', '803')).rejects.toThrow('這一則回執沒有交出去：Call 3 已經是 cancelled，不能再改。')
   await r.sync()
   expect(r.f.calls.filter(c => c.path.endsWith('/state')).map(c => c.path).sort()).toEqual(['/v1/calls/1/state', '/v1/calls/2/state'])
 })
@@ -2518,13 +2626,18 @@ test('an upgrade recovers a previous main’s missing receipt by Call number aft
   const row = r.f.add('old-main-schedule', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
   r.f.scheduleCalls.set(call, { id: call, run, result: null })
   await r.receiver.receive([itemRef(row)])
-  r.claims.bind(row.id, 'main', 'original-turn', crypto.randomUUID())
-  r.claims.report(row.id, 'completed')
+  const session = crypto.randomUUID()
+  r.claims.bind(row.id, 'main', 'original-turn', session)
   await r.sync()
+  // Snapshot from an older daemon: the Item is retired but Core still has an open Call.
+  const key = JSON.stringify([row.id, row.claim!.id])
+  writeFileSync(join(r.dir, 'scheduled-results.json'), JSON.stringify({ [key]: { noReceipt: { item_id: row.id, resultFor: { call_id: call, run_id: run }, mainSession: session } } }))
   const old = JSON.parse(readFileSync(r.file, 'utf8'))
   delete old.mainCalls
-  expect(old.claims).toEqual({})
+  delete old.claims[row.id]
   writeFileSync(r.file, JSON.stringify(old))
+  row.state = 'completed'
+  r.f.callLookups.set(call, { status: 200, state: 'running' })
   const client = new OnsenClient(r.client.cfg), claims = new Claims(r.file, client, () => {}, () => {}, r.f.now)
   clean.push(() => { claims.stop(); client.stop() })
   expect((await claims.recordMainReceipt('background-result', '', call, { outcome: 'ok' })).run).toBe(run)
@@ -2538,7 +2651,7 @@ test.each(['completed', 'failed', 'expired', 'cancelled'])('a retired Call repor
   r.f.callLookups.set(call, { status: 200, state })
   for (const [byRun, byCall] of [[run, ''], ['', call]] as const) {
     await expect(r.claims.recordMainReceipt('other-turn', byRun, byCall, { outcome: 'ok' }))
-      .rejects.toThrow(`Call 2308 已經是 ${state}，不能再改`)
+      .rejects.toThrow(`這一則回執沒有交出去：Call 2308 已經是 ${state}，不能再改。`)
   }
   expect(r.f.calls.some(c => c.method === 'PUT')).toBe(false)
 })
@@ -2563,7 +2676,7 @@ test('a receipt arriving before the queued completion is sent gets the first PUT
   await started.promise
   const real = { outcome: 'ok', body: { format: 'markdown' as const, text: 'late before report' } }
   try {
-    expect(r.client.recordLateMainResult(run, session, real)).toBe(true)
+    expect((await r.claims.recordMainReceipt('late', run, call, real)).call).toBe(call)
     await r.sync() // the receipt leaves the ledger while the FIFO is still sending in_session
     expect(r.f.scheduleCalls.get(call)!.result).toEqual(real)
     expect(row.state).toBe('claimed')
@@ -2577,7 +2690,7 @@ test('a receipt arriving before the queued completion is sent gets the first PUT
   expect(writes.map(c => c.body?.result?.outcome ?? c.body?.outcome)).toEqual(['ok', 'completed'])
 })
 
-test('a schedule without a run number keeps its completion note and needs no Call lookup', async () => {
+test('a schedule missing both identifiers stays owed without fabricating a result', async () => {
   const r = rig()
   await r.mode.probe()
   const row = r.f.add('no-run', 'schedule')
@@ -2585,8 +2698,8 @@ test('a schedule without a run number keeps its completion note and needs no Cal
   r.claims.bind(row.id, 'main', 'turn')
   r.claims.report(row.id, 'completed', { note: 'Checked the queue' })
   await r.sync()
-  expect(row.events?.at(-1)?.note).toBe('Checked the queue；沒有回執')
-  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(row.state).toBe('claimed')
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'owed'])
   expect(r.f.calls.some(c => c.path.startsWith('/v1/calls'))).toBe(false)
   expect(r.client.pendingBytes()).toBe(0)
 })
@@ -2609,8 +2722,8 @@ test.each(['flag', 'suffix', 'original key', 'genuine'])('restore a previous sch
 
   const restored = new OnsenClient(r.client.cfg)
   await restored.syncNow(true)
-  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
-  expect(row.events?.at(-1)?.note).toBe(kind === 'genuine' ? null : '沒有回執（run 826）')
+  expect(r.outcomes(row.id)).toEqual(['in_session', kind === 'genuine' ? 'completed' : 'owed'])
+  expect(row.events?.at(-1)?.note).toBeNull()
   expect(r.f.calls.filter(c => c.path.endsWith('/' + call + '/state')).map(c => c.body.result)).toEqual(kind === 'genuine' ? [result] : [])
   expect(r.f.scheduleCalls.get(call)!.result).toEqual(kind === 'genuine' ? result : null)
   expect(restored.pendingBytes()).toBe(0)
