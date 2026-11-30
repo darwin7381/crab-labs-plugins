@@ -188,6 +188,7 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
       }
       return aerr(404, 'no route')
     }
+    if (path === '/v1/members/joey') return Response.json({ data: { name: 'joey', kind: 'human' } })
     if (path === '/v1/meta') return Response.json({ api_version: 1, data: { server_version: st.version[who] ?? '0.31.0', commit: 'test', deployed_at: '2026-11-26T10:00:43Z' } })
     // WO-197: the connector's side of CONTRACT §7d (Onsen 0.35.2)
     if (path === '/v1/conversations' && req.method === 'POST') return Response.json({ error: { code: 'not_authorized' } }, { status: 403 })

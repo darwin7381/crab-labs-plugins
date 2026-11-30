@@ -58,10 +58,15 @@ export function inboundEffective(value: string | undefined, agent: string, partn
   return partner && inboundOn(value, agent)
 }
 
+export type ConversationAuthor = { name: string; kind: 'agent' | 'system' | 'unknown' }
+export function authorMeta(author?: ConversationAuthor): Record<string, string> {
+  return author ? { user: author.name, user_id: author.name, from_kind: author.kind } : {}
+}
+
 /** what the arrival knew of one Telegram message (all the <channel> tag is built from; plain JSON, kept on disk) */
 export type Facts = {
   item?: import('./onsen-items.ts').ItemRef
-  agentSender?: string
+  author?: ConversationAuthor
   chat_id: string
   msgId?: string | number
   /** the content as the agent reads it (entities expanded; a file's placeholder such as (photo) when it has no caption) */
@@ -121,7 +126,7 @@ export const clientMetaFixed = (k: string): boolean => CLIENT_META_FIXED.has(k) 
 /** WO-197 (rule A): client.meta onto a tag, last, by whatever builds it (finishInbound; an album's flushAlbum, with its first item's): each key as is,
  *  over the tag's own value (a new key comes last), except CLIENT_META_FIXED and a local image path */
 export function applyClientMeta(meta: Record<string, string>, cm: Record<string, string> | null | undefined): void {
-  for (const [k, v] of Object.entries(cm ?? {})) if (!clientMetaFixed(k) && !(k === 'user' && meta.from_kind === 'agent')) meta[k] = v
+  for (const [k, v] of Object.entries(cm ?? {})) if (!clientMetaFixed(k) && !(k === 'user' && meta.from_kind)) meta[k] = v
 }
 
 /** WO-197: client.meta as tag attributes: every key shaped as an attribute name (letters, digits, _; not starting with a digit), its value as is (a

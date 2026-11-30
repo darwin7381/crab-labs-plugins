@@ -475,7 +475,7 @@ export function createMain(E: MainEnv) {
   }
   function readyInTurn(r: Row): boolean {
     const refs: ItemRef[] | undefined = r.onsen_items
-    if (!refs && metaOf(r.notif).from_kind === 'agent') return false
+    if (!refs && metaOf(r.notif).from_kind) return false
     return !refs || refs.every(ref => mayTakeItem(ref, 'in_turn'))
   }
 

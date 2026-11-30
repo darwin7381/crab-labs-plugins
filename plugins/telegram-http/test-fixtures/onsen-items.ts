@@ -14,6 +14,7 @@ export function fakeItems() {
   const rows = new Map<string, Row>(), writes = new Map<string, Response>(), terminal = new Map<string, string>()
   const members = new Map<string, MemberKind>([['adam', 'agent'], ['joey', 'human'], ['lab-b', 'agent'], ['tg-42', 'guest']])
   const conversations = new Map<string, 'direct' | 'group' | 'channel'>()
+  const aliases = new Map<string, Array<{ client: string; scope: string; client_ref: string }>>()
   const contextAtTake = new Map<string, { context?: ContextMessage[]; context_omitted?: number }>()
   const calls: Array<{ path: string; query: URLSearchParams; body: any; key: string | null }> = []
   const issued = new Set<string>(), reports = new Set<string>()
@@ -68,6 +69,10 @@ export function fakeItems() {
       return Response.json({ items: [
         { collection: 'endpoints', member: 'adam', state: 'ok', attributes: { username: 'lab_a_bot', bot_id: '101' } },
       ], next_cursor: null })
+    }
+    if (req.method === 'GET' && path.startsWith('/messages/')) {
+      const rows = aliases.get(path.slice('/messages/'.length))
+      return rows ? Response.json({ aliases: rows }) : error(404, 'not_found')
     }
     const member = /^\/v1\/members\/([^/]+)$/.exec(path)?.[1]
     if (member && req.method === 'GET') return members.has(member) ? detail({ name: member, kind: members.get(member) }) : error(404, 'not_found')
@@ -154,7 +159,7 @@ export function fakeItems() {
     if (delayTake && path === base + '/take') await Bun.sleep(delayTake)
     return answer
   } })
-  return { base: 'http://127.0.0.1:' + server.port, rows, members, conversations, contextAtTake, refusals, calls, history, add, change, now: () => now,
+  return { base: 'http://127.0.0.1:' + server.port, rows, members, conversations, aliases, contextAtTake, refusals, calls, history, add, change, now: () => now,
     advance(ms: number) { now += ms; expire() }, mode(status: number) { mode = status }, down(on: boolean) { unavailable = on },
     holdReports(on: boolean) { holdReports = on }, delayTake(ms: number) { delayTake = ms }, stop() { for (const wake of waiters) wake(); return server.stop(true) } }
 }

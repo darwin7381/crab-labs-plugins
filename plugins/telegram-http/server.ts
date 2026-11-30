@@ -3268,7 +3268,7 @@ function editedText(m: any): string {
 }
 /** Onsen step 2 (WO-142): the Telegram messages delivered into the conversation (finishInbound; an edit of one of them reaches the agent) */
 const editIndex = new OnsenEdit.DeliveredIndex()
-async function deliverEditedMessage(m: any, personIds?: string[], agentSender?: string): Promise<void> {
+async function deliverEditedMessage(m: any, personIds?: string[], author?: OnsenInbound.ConversationAuthor): Promise<void> {
   if (!onsen) return
   const text = editedText(m)
   await OnsenEdit.deliverEdit(m, text, {
@@ -3281,7 +3281,7 @@ async function deliverEditedMessage(m: any, personIds?: string[], agentSender?: 
       return {
         user: em.from?.username ?? String(em.from?.id ?? ''), user_id: String(em.from?.id ?? ''),
         ...(inTopic != null ? { topic: String(inTopic), ...(Lanes.topicName(inTopic) ? { topic_name: metaExcerpt(Lanes.topicName(inTopic)!, 128) } : {}) } : {}),
-        ...replyForwardMeta(em, false, Lanes.LANES_ON), ...agentSenderMeta(agentSender),
+        ...replyForwardMeta(em, false, Lanes.LANES_ON), ...OnsenInbound.authorMeta(author),
       }
     },
     record: (chat, id, editDate, replaced) => onsen!.recordEditDelivered(chat, id, editDate, replaced),
@@ -3542,7 +3542,7 @@ async function finishInbound(f: OnsenInbound.Facts, how: 'local' | 'onsen', got?
     ...(msgId != null ? { message_id: String(msgId) } : {}),
     user: f.from.username ?? String(f.from.id),
     user_id: String(f.from.id),
-    ...agentSenderMeta(f.agentSender ?? (f.item?.from_kind === 'agent' ? f.item.from : undefined)),
+    ...OnsenInbound.authorMeta(f.author ?? (f.item?.from_kind === 'agent' ? { name: f.item.from, kind: 'agent' } : undefined)),
     ts: new Date((f.date ?? 0) * 1000).toISOString(),
     ...(imagePath ? { image_path: imagePath } : {}),
     ...(imageError && image ? {
@@ -3632,11 +3632,11 @@ async function dispatchInbound(chat_id: string, notification: { method: string; 
     // lanes-golive (C1): only a Telegram message of Joey's is a Telegram event. What else comes down this path (the agent-inbox daemon's keep-warm and
     // mailbox lines, a doorbell an older process parked, a local inject) is a mesh event for the router; building a Telegram event from it made the daemon's own keep-warm
     // a message from Joey that the main owed a reply.
-    if (INBOX_ONLY || meta.via === 'local-inject') { await laneDeliverMesh(notification); return }
+    if (INBOX_ONLY || meta.via === 'local-inject' && !meta.from_kind) { await laneDeliverMesh(notification); return }
     const ev: Lanes.InEvent = {
       // Onsen step 2 (WO-142): Joey's edit carries the original's message_id; its event is its own (edited_at)
-      id: `tg-${chat_id}-${meta.message_id ?? Date.now()}${meta.edited_at ? `-edit-${Date.parse(meta.edited_at) || Date.now()}-${++editEventSeq}` : ''}`, source: meta.from_kind === 'agent' ? 'mesh' : 'telegram', from: meta.user ?? 'joey',
-      text: String(p.content ?? ''), meta, notif: notification, verified: true, person_message_ids: personIds, ...(refs?.length ? { onsen_items: refs } : {}),
+      id: `tg-${chat_id}-${meta.message_id ?? Date.now()}${meta.edited_at ? `-edit-${Date.parse(meta.edited_at) || Date.now()}-${++editEventSeq}` : ''}`, source: meta.from_kind ? 'mesh' : 'telegram', from: meta.user ?? 'joey',
+      text: String(p.content ?? ''), meta, notif: notification, verified: meta.from_kind !== 'unknown', person_message_ids: personIds, ...(refs?.length ? { onsen_items: refs } : {}),
       reply_to_message_id: meta.reply_to_message_id, reply_to_text: meta.reply_to_text, message_thread_id: routeTopic ?? meta.topic,
     }
     const d = await Lanes.routeEvent(ev).catch(err => { log('error', `lanes: router failed (${err}) — main`); return null })
@@ -4789,7 +4789,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
 /** WO-145: a page answer to the main, as Joey's Telegram message in that chat would go (lanes on: the one builder, never a lane; lanes off: the same
  *  delivery as his message). Its id is form-<Onsen message id> (no Telegram id can collide); meta via=web-form, form_title, form_id. false = its chat is
  *  not allowlisted (acked and dropped, logged). */
-async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: string | number }, route: 'main' | 'rules' = 'main', personIds?: string[], refs?: ItemRef[], agentSender?: string, messageRef?: string): Promise<boolean> {
+async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: string | number }, route: 'main' | 'rules' = 'main', personIds?: string[], refs?: ItemRef[], author?: OnsenInbound.ConversationAuthor, messageRef?: string): Promise<boolean> {
   const access = loadAccess(), chat = String(it.chat)
   if (!(access.allowFrom.map(String).includes(chat) || chat in (access.groups ?? {}) || (Connector.ONSEN_CHAT.test(chat) && CONNECTOR))) {
     log('warn', `onsen: page answer ${it.id} is for chat ${chat}, which is not allowlisted: not delivered (acked)`)
@@ -4801,7 +4801,7 @@ async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: s
   // WO-159: a message Joey wrote in Onsen: his message as he typed it, with via="onsen" and nothing else added (Chiron: the only difference an agent sees)
   const meta: Record<string, string> = it.say ? { chat_id: chat, message_id: ref, user: uid, user_id: uid, ts, via: 'onsen' }
     : { chat_id: chat, message_id: ref, user: uid, user_id: uid, ts, via: 'web-form', form_title: metaExcerpt(it.title, 128), form_id: String(it.form_id) }
-  Object.assign(meta, agentSenderMeta(agentSender))
+  Object.assign(meta, OnsenInbound.authorMeta(author))
   // WO-189 (Chiron, ruling A): the files of a message he wrote in Onsen, taken now with this agent's credential (Onsen's own address only), carried as a
   // Telegram message's are: image_path (_2, …), the attachment set with attachment_file_id onsen:<id>; a picture not taken: image_error, the text all the same
   if (it.say && Array.isArray(it.attachments) && it.attachments.length && onsen) {
@@ -4814,7 +4814,7 @@ async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: s
   // Onsen step 3: the daemon took it in (Onsen keys a page answer's delivery facts by form-<id>); seen / turn_end come from the same taps as Joey's messages
   if (onsenFacts) { try { onsenFacts.delivered(chat, ref) } catch {} }
   // WO-194: a page message that came as a person_message with ONSEN_INBOUND on goes the way a Telegram message goes (the router's rules)
-  if (Lanes.LANES_ON && route === 'main' && !agentSender) {
+  if (Lanes.LANES_ON && route === 'main' && !author) {
     const ev: Lanes.InEvent = { id: `tg-${chat}-${ref}`, source: 'telegram', from: uid, text: String(notification.params.content), meta, notif: notification, verified: true, person_message_ids: personIds, ...(refs ? { onsen_items: refs } : {}) }
     if (Lanes.toMainForm(ev)) return true
   }
@@ -4840,12 +4840,8 @@ function pageReplyMeta(r: NonNullable<OnsenVisible.FormItem['reply_to']>): Recor
  *  arrival kept (finishInbound, the tag of the path before), or rebuilt from the payload when none were kept. A page message (via web): as the forms
  *  inbox's `say` item is delivered (deliverFormAnswer: via="onsen", its files from Onsen), by the router's rules when ONSEN_INBOUND is on here (else
  *  to the main, as before), then echoed 〔你在 Onsen 傳的〕. Delivered whatever the switch: what Onsen gives to deliver is never dropped */
-function agentSenderMeta(member?: string): Record<string, string> {
-  return member ? { user: member, user_id: member, from_kind: 'agent' } : {}
-}
-
 const personBusy = new Set<string>()
-async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; dedupe?: string | null; payload?: any }): Promise<{ code: number; json: Record<string, unknown> }> {
+async function personArrived(it: { sender?: string; item?: ItemRef; kind?: string; seq?: number; dedupe?: string | null; payload?: any }): Promise<{ code: number; json: Record<string, unknown> }> {
   let p = it.payload && typeof it.payload === 'object' ? it.payload : {}
   let c = p.client && typeof p.client === 'object' ? p.client : null
   // WO-197: a person with no app account (client null) says it in Onsen only: in connector mode its chat is the Onsen conversation (onsen:<id>), its
@@ -4866,7 +4862,7 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
   const edit = it.kind === 'person_edit'
   if ((it.item || groupIds) && p.conversation_id != null) connectorIds?.know(chat, String(p.conversation_id))
   const key = `${chat}:${ref}`, own = String(it.dedupe || (edit ? `pe:${p.message_id}:${p.edited_at}` : `pm:${p.message_id}`))
-  const shown = p.via === 'web' ? ref : `tg:${ref}`
+  const shown = ref.startsWith('onsen:') || p.via === 'web' ? ref : `tg:${ref}`
   if (!it.item && (inboundStore.isDone(own) || (!edit && inboundStore.isDone(key)))) {
     inboundStore.stats.duplicates++
     log('info', `onsen inbound: ${it.kind} ${p.message_id ?? '?'} (${shown}) came back from the inbox ${!edit && deliveredHere.has(key) ? 'after it was delivered here (not back in time, A.1)' : 'already delivered'}: not delivered again`)
@@ -4887,9 +4883,11 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
   const busy = edit ? [own] : [own, key]
   for (const b of busy) personBusy.add(b)
   try {
-    const sender = it.item?.from ?? p.from
-    const senderKind = it.item ? it.item.from_kind : p.from_kind ?? (sender ? await dmNames.kindOf(sender) : null)
-    const agentSender = senderKind === 'agent' ? sender : undefined
+    const sender = it.item?.from ?? it.sender ?? p.from
+    const senderKind = it.item?.kind === 'message' ? it.item.from_kind : p.from_kind ?? (sender ? await dmNames.kindOf(sender) : null)
+    const author: OnsenInbound.ConversationAuthor | undefined = sender && senderKind !== 'human' && senderKind !== 'guest'
+      ? { name: sender, kind: senderKind === 'agent' || senderKind === 'system' ? senderKind : 'unknown' } : undefined
+    if (author?.kind === 'unknown') dmNames.noteUnknownKind(author.name)
     if (edit) {
       log('info', `onsen inbound: person_edit of ${shown} received from the inbox`)
       const at = Math.floor(Date.parse(String(p.edited_at ?? '')) / 1000)
@@ -4897,7 +4895,7 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
       const m = { message_id: ref, chat: { id: Number(chat), type: chat.startsWith('-') ? 'supergroup' : 'private' },
         from: { id: Number(c.user_id) || 0, is_bot: false, ...(c.user ? { username: String(c.user) } : {}) }, text: String(p.text ?? ''), ...(Number.isFinite(at) ? { edit_date: at } : {}),
         ...(c.thread != null ? { is_topic_message: true, message_thread_id: Number(c.thread) } : {}) }
-      if (groupIds || /^\d+$/.test(ref)) await deliverEditedMessage(m, [String(p.message_id)], agentSender)
+      if (groupIds || /^\d+$/.test(ref)) await deliverEditedMessage(m, [String(p.message_id)], author)
       inboundStore.finish([own])
       log('info', `onsen inbound: person_edit of ${shown} handed on`)
       return { code: 200, json: { delivered: true } }
@@ -4906,7 +4904,7 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
     // WO-197 segment 2 (CONTRACT §7d 「指令」; sonn's ruling 7): a connector runs a person's slash command itself (the bridge's kind command, or a page
     // message whose text is one), with today's handler; one it does not know goes on as a message
     const thread = CONNECTOR ? await connectorThreadOf(p, c, chat) : undefined
-    if (CONNECTOR && !agentSender && (p.kind === 'command' || /^\/[A-Za-z]/.test(String(p.text ?? '').trim()))
+    if (CONNECTOR && !author && (p.kind === 'command' || /^\/[A-Za-z]/.test(String(p.text ?? '').trim()))
       && await connectorCommand(String(p.text ?? ''), chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id), it.item ? it.item.from : p.from)) {
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} is a command; the connector handled it itself`)
@@ -4921,7 +4919,7 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
       const fi = { id: ref.replace(/^form-/, ''), form_id: 0, chat, title: '', body: String(p.text ?? ''),
         ...(p.sent_at ? { at: String(p.sent_at) } : {}), say: true, ...(Array.isArray(p.attachments) && p.attachments.length ? { attachments: p.attachments } : {}),
         ...(p.reply_to && typeof p.reply_to === 'object' ? { reply_to: p.reply_to } : {}) }
-      await deliverFormAnswer(fi, it.item?.main || !await onsenInboundNow() ? 'main' : 'rules', [String(p.message_id)], it.item ? [it.item] : undefined, agentSender, groupIds ? ref : undefined)
+      await deliverFormAnswer(fi, it.item?.main || !await onsenInboundNow() ? 'main' : 'rules', [String(p.message_id)], it.item ? [it.item] : undefined, author, groupIds ? ref : undefined)
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} handed to the ${Lanes.LANES_ON ? 'router' : 'session(s)'}`)
       return { code: 200, json: { delivered: true } }
@@ -4939,7 +4937,7 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
     const voiceText = (p.voice === true || p.kind === 'voice') && typeof p.text === 'string' && p.text.trim() ? p.text : null
     if (voiceText && cm?.voice_transcript && voiceText.includes(cm.voice_transcript)) delete cm.voice_transcript
     if (groupIds && cm) delete cm.reply_to_message_id
-    f = { ...f, ...(groupIds ? { msgId: ref } : {}), agentSender, ...(it.item ? { item: it.item } : {}), onsenId: String(p.message_id), ...(voiceText ? { text: voiceText, voiceTranscript: undefined } : {}), ...(cm ? { clientMeta: cm } : {}) }
+    f = { ...f, ...(groupIds ? { msgId: ref } : {}), author, ...(it.item ? { item: it.item } : {}), onsenId: String(p.message_id), ...(voiceText ? { text: voiceText, voiceTranscript: undefined } : {}), ...(cm ? { clientMeta: cm } : {}) }
     // WO-197 (Chiron mesh 12852): an album item is answered 200 (the inbox acks it) before its album goes (up to TELEGRAM_ALBUM_CAP_MS): what rebuilds
     // its tag is kept on disk until then (the arrival's facts with client.meta; a connector's, rebuilt from the person_message, with where Onsen keeps
     // its files), so a daemon stopped meanwhile delivers it after its restart, once
