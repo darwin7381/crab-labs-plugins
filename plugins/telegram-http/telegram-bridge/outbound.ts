@@ -12,6 +12,7 @@
 //                   A report Onsen does not take is sent again every 10 s.
 //   message_edit    the parts edited in place (rich, then plain); fewer parts: the extra ones deleted; more: the rest sent silently
 //   reaction        the member's reaction on the person's message (one emoji: a bot's limit); the ✍ never lands on top of it
+//   intake_ack      the group intake reaction, on the bot and Telegram message number chosen by Onsen
 //   receipt         delivered: typing; in_session: ✍ (the daemon's SeenReactor) and typing; turn_end: nothing. Older than 15 min: dropped;
 //                   typing only within 10 s. The pinned status's line 2 counts from these.
 //   action          its summary and body, a button per option (oa:<key>), or a link button for a form, in the assignee's DM; then
@@ -93,6 +94,7 @@ export class Drawer {
         case 'message': return await this.drawMessage(a, item)
         case 'message_edit': return await this.drawEdit(a, item)
         case 'reaction': return await this.drawReaction(a, item)
+        case 'intake_ack': return await this.drawIntakeAck(a, item)
         case 'receipt': return await this.drawReceipt(a, item)
         case 'action': return await this.drawAction(a, item)
         case 'action_resolved': return await this.drawResolved(a, item)
@@ -275,6 +277,16 @@ export class Drawer {
     await a.tg.call('setMessageReaction', { chat_id: chat, message_id: Number(id), reaction: last ? [{ type: 'emoji', emoji: last }] : [] })
   }
 
+  private async drawIntakeAck(a: Agent, item: any): Promise<void> {
+    const chat = String(item.chat), id = String(item.client_msg_id ?? ''), now = this.now()
+    if (!/^-[1-9]\d*$/.test(chat) || !/^[1-9]\d*$/.test(id) || item.message_id == null || !(now - Date.parse(item.at) <= OLD_MS)) return
+    const emoji = a.access()?.ackReaction ?? '👀'
+    if (!emoji || a.seen.alreadySeen(chat, id) || !this.d.state.settleIntake(a.member, chat, id, item.message_id, now)) return
+    const p = a.tg.call('setMessageReaction', { chat_id: chat, message_id: Number(id), reaction: [{ type: 'emoji', emoji }] })
+    a.seen.ack(chat, id, p)
+    await p
+  }
+
   async drawReceipt(a: Agent, item: any): Promise<void> {
     const age = this.now() - Date.parse(item.at)
     const chat = String(item.chat), id = String(item.client_msg_id ?? '')
@@ -290,6 +302,7 @@ export class Drawer {
       await this.unblock(a, chat, id)
       a.pending.fact({ chat, client_msg_id: id, state: 'seen', at: item.at } as any)
       a.seen.seen(chat, id, 'main')
+      if (chat.startsWith('-') && a.seen.alreadySeen(chat, id)) this.d.state.settleIntake(a.member, chat, id, item.message_id, this.now())
       if (fresh) await typing()
     } else if (item.state === 'blocked') {
       await this.block(a, chat, id, item)

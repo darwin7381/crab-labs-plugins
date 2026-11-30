@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Agent } from './agent.ts'
+import { OLD_MS } from './outbound.ts'
 import { FakeOnsen, FakeTelegram, until } from './fakes.ts'
 import { Bridge, configFromEnv } from './telegram-bridge.ts'
 import { messageKey, telegramMentions } from './groups.ts'
@@ -52,7 +53,7 @@ function memberUpdate(oldStatus: string, newStatus: string, user = 101) {
     new_chat_member: { status: newStatus, user: { id: user } } } }
 }
 
-test('both bots confirm a supergroup line and only the first successful writer acknowledges it', async () => {
+test('both bots confirm a supergroup line without reacting to the write response', async () => {
   const requests = spyOn(bridge.onsen, 'req')
   const message = { message_id: 5, from, chat: supergroup, date, text: '你好' }
   tg.push(a, { message })
@@ -68,12 +69,12 @@ test('both bots confirm a supergroup line and only the first successful writer a
   expect(result.json.data).toMatchObject({ duplicate: true, message_id: onsen.messages[0].id })
   expect(bridge.agents.get('lab-b')!.stats.duplicates).toBe(1)
   expect(logs.filter(l => /^(warn|error)/.test(l))).toEqual([])
-  expect(tg.callsOf(a, 'setMessageReaction')).toEqual([{ chat_id: '-100212', message_id: 5, reaction: [{ type: 'emoji', emoji: '👀' }] }])
+  expect(tg.callsOf(a, 'setMessageReaction')).toEqual([])
   expect(tg.callsOf(b, 'setMessageReaction')).toEqual([])
   expect(onsen.bad).toEqual([])
 })
 
-test('the first basic-group writer acknowledges its local number once across another bot and a replay', async () => {
+test('basic-group writes and replays without data.to never acknowledge locally', async () => {
   const message = { chat: group, from, date, text: '你好' }
   tg.push(b, { message: { ...message, message_id: 81 } })
   await confirmed()
@@ -83,16 +84,16 @@ test('the first basic-group writer acknowledges its local number once across ano
   expect(onsen.messages).toHaveLength(1)
   expect(bridge.agents.get('lab-a')!.stats.duplicates).toBe(1)
   expect(bridge.agents.get('lab-b')!.stats.duplicates).toBe(1)
-  expect(tg.callsOf(b, 'setMessageReaction')).toEqual([{ chat_id: '-23', message_id: 81, reaction: [{ type: 'emoji', emoji: '👀' }] }])
+  expect(tg.callsOf(b, 'setMessageReaction')).toEqual([])
   expect(tg.callsOf(a, 'setMessageReaction')).toEqual([])
 })
 
-test('an Onsen write conflict finishes the update and only the following fresh message gets an acknowledgment', async () => {
+test('a group conflict and the following fresh write both finish without an intake reaction', async () => {
   onsen.answers.push({ path: /POST .*\/bridge\/messages$/, status: 409, json: { error: { code: 'version_conflict' } } })
   for (const id of [1, 2]) tg.push(a, { message: { chat: supergroup, from, date, text: 'line', message_id: id } })
   await confirmed()
   expect(onsen.messages.map(m => m.client_msg_id)).toEqual(['2'])
-  expect(tg.callsOf(a, 'setMessageReaction').map(r => [r.message_id, r.reaction[0]?.emoji])).toEqual([[2, '👀']])
+  expect(tg.callsOf(a, 'setMessageReaction')).toEqual([])
 })
 
 test('basic group dedupes different bot-local ids by person, second and raw caption; the gate still checks the sender', async () => {
@@ -398,19 +399,72 @@ test('restart reads legacy topic keys, keeps the newest shared group name and is
   restarted.state.flush()
 })
 
-test('group ack follows the first agent across a duplicate and ignores empty and remote recipient lists', async () => {
-  onsen.members = [['person', 'human'], ['remote', 'agent'], ['lab-b', 'agent']].map(([name, kind]) => ({ name, display_name: name, kind }))
-  await bridge.refreshMembers()
-  const write = async (token: string, id: number, to: string[], duplicate: boolean, status = 200) => {
-    onsen.answers.push({ path: /POST .*\/bridge\/messages$/, status, json: { data: { message_id: '295', to, duplicate } } })
-    tg.push(token, { message: { chat: group, from, date, message_id: id, text: 'line' } })
+const intakeAck = (seq: string, member = 'lab-b', id = '295', alias = '2') => ({
+  type: 'intake_ack', seq, member, chat: String(group.id), client_msg_id: alias, message_id: id, at: new Date().toISOString(),
+})
+
+function restartDrawer() {
+  const restarted = new Bridge(bridge.cfg)
+  for (const [member, token] of [['lab-a', a], ['lab-b', b]] as const) {
+    restarted.agents.set(member, new Agent(member, join(dir, member), 'test', { token, mtime: 0 },
+      { bridgeDir: dir, tgOptions: bridge.cfg.tg, log: () => {} }))
+  }
+  return restarted
+}
+
+test('only the intake_ack member reacts on its alias, once across feed sequences and a restart', async () => {
+  for (const [token, id, duplicate] of [[a, 733, false], [b, 2, true]] as const) {
+    onsen.answers.push({ path: /POST .*\/bridge\/messages$/, status: duplicate ? 200 : 201,
+      json: { data: { message_id: '295', to: ['lab-b'], duplicate } } })
+    tg.push(token, { message: { chat: group, from, date, message_id: id, text: '@lab_b_bot' } })
     await confirmed()
   }
-  for (const to of [[], ['person'], ['remote', 'lab-a'], ['person', 'lab-b']]) await write(a, 733, to, false)
-  await write(b, 2, ['person', 'lab-b'], true, 409)
-  await write(b, 2, ['person', 'lab-b'], true)
   expect(tg.callsOf(a, 'setMessageReaction')).toEqual([])
-  expect(tg.callsOf(b, 'setMessageReaction')).toEqual([{ chat_id: '-23', message_id: 2, reaction: [{ type: 'emoji', emoji: '👀' }] }])
+  expect(tg.callsOf(b, 'setMessageReaction')).toEqual([])
+  expect(logs.filter(l => l.includes('to=["lab-b"]'))).toHaveLength(2)
+  const cfg = bridge.agents.get('lab-b')!.access()!
+  writeFileSync(join(dir, 'lab-b', 'access.json'), JSON.stringify({ ...cfg, ackReaction: '👍' }))
+  await bridge.drawBatch([intakeAck('1'), intakeAck('2')])
+  const restarted = restartDrawer()
+  try { await restarted.drawBatch([intakeAck('3')]) } finally { await restarted.stop() }
+  expect(tg.callsOf(a, 'setMessageReaction')).toEqual([])
+  expect(tg.callsOf(b, 'setMessageReaction')).toEqual([{ chat_id: '-23', message_id: 2, reaction: [{ type: 'emoji', emoji: '👍' }] }])
+})
+
+test('a server-selected first writer uses its own alias and keeps the previous candidate’s acknowledgment after upgrade', async () => {
+  bridge.state.flush()
+  const snapshot = JSON.parse(readFileSync(bridge.state.file, 'utf8'))
+  snapshot.groupAcks = { [JSON.stringify(['lab-a', '-23', '295'])]: { at: Date.now() } }
+  writeFileSync(bridge.state.file, JSON.stringify(snapshot))
+  const restarted = restartDrawer()
+  try {
+    await restarted.drawBatch([intakeAck('already-drawn', 'lab-a', '295', '732'), intakeAck('fallback', 'lab-a', '296', '733')])
+  } finally { await restarted.stop() }
+  expect(tg.callsOf(a, 'setMessageReaction')).toEqual([{ chat_id: '-23', message_id: 733, reaction: [{ type: 'emoji', emoji: '👀' }] }])
+  expect(tg.callsOf(b, 'setMessageReaction')).toEqual([])
+})
+
+test('a late intake_ack preserves the recipient’s in-session reaction even across a restart; stale intake is ignored', async () => {
+  const ack = intakeAck('late')
+  await bridge.drawBatch([{ ...ack, type: 'receipt', seq: 'receipt', state: 'in_session' }])
+  await until(() => tg.callsOf(b, 'setMessageReaction').length === 1, 1500, 'in-session reaction')
+  await bridge.drawBatch([ack])
+  const restarted = restartDrawer()
+  try {
+    await restarted.drawBatch([{ ...ack, seq: 'replayed' }, { ...intakeAck('old', 'lab-a', '296', '733'), at: new Date(Date.now() - OLD_MS - 1).toISOString() }])
+  } finally { await restarted.stop() }
+  expect(tg.callsOf(b, 'setMessageReaction')).toEqual([{ chat_id: '-23', message_id: 2, reaction: [{ type: 'emoji', emoji: '✍' }] }])
+  expect(tg.callsOf(a, 'setMessageReaction')).toEqual([])
+})
+
+test('the DM bot acknowledges a fresh write once without waiting for intake_ack', async () => {
+  onsen.identities.set('42', 'person')
+  const message = { chat: { id: 42, type: 'private' }, from, date, text: 'dm', message_id: 9 }
+  tg.push(a, { message })
+  await confirmed()
+  tg.push(a, { message })
+  await confirmed()
+  expect(tg.callsOf(a, 'setMessageReaction')).toEqual([{ chat_id: '42', message_id: 9, reaction: [{ type: 'emoji', emoji: '👀' }] }])
 })
 
 test('poller startup reports allowlisted and remembered alias chats once, and a kicked bot as left', async () => {

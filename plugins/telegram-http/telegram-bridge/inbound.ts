@@ -6,7 +6,7 @@
 //             nothing unwritten is ever confirmed: a restart gets it again.
 //   gate      that agent's own access.json (tg-access.ts): DM allowlist and pairing, group and sender allowlists.
 //   write     a person's message: its file fetched from Telegram (≤ 20 MB, onsen-files.ts telegramFile) and stored with POST /v1/files,
-//             then POST /v1/bridge/messages (§4c group key, bot-local DM key). The first successful writer adds the configured 👀. An edit:
+//             then POST /v1/bridge/messages (§4c group key, bot-local DM key). A fresh DM write adds the configured 👀. Group acknowledgments arrive on the feed. An edit:
 //             POST /v1/bridge/messages/edit; a reaction: POST /v1/bridge/reactions. Writes go strictly in order, one at a time per bot.
 //   Onsen down a write Onsen does not take (no answer, 5xx, 429, 401, 404 no_endpoint) is tried again (2 s, 4 s, then every 5 s) and holds every
 //             later write of this bot. A person's message not written 15 s after it came gets one reply: 「Onsen 現在連不上，這一則還沒交給 <agent>；
@@ -42,7 +42,6 @@ export type PollerDeps = {
   state: StateStore
   unknownChatEndpoints: Set<string>
   startupMemberships?: Map<string, Promise<void>>
-  memberKind?: (name: string) => Promise<string | undefined>
   agents: ReadonlyMap<string, Agent>
   log: Log
   now?: () => number
@@ -418,27 +417,13 @@ export class Poller {
     if (duplicate) this.a.stats.duplicates++; else this.a.stats.written++
     this.a.pending.inbound({ chat, client_msg_id: String(m.message_id), sent_at: new Date((m.date ?? 0) * 1000).toISOString(), kind: e.cache.body?.kind ?? 'text' } as any)
     if (e.cache.sorry) this.d.log('info', `${this.a.member}: tg:${m.message_id} in chat ${chat} handed over after the Onsen-down sentence`)
-    const to = data?.to
-    if (ans.status === 409 && !(recordedGroup && Array.isArray(to))) return
-    let ackKey: string | undefined
-    if (isGroup(m.chat) && Array.isArray(to)) {
-      // A member this machine cannot classify could be an agent on another bridge.
-      for (const name of to) {
-        if (name === this.a.member) {
-          ackKey = JSON.stringify([this.a.member, chat, ans.json.data.message_id ?? m.message_id])
-          break
-        }
-        const kind = await this.d.memberKind?.(name)
-        if (kind !== 'human' && kind !== 'guest' && kind !== 'system') return
-      }
-      if (!ackKey || this.d.state.data.groupAcks[ackKey] || this.a.seen.alreadySeen(chat, m.message_id)) return
-    } else if (duplicate) return
+    if (isGroup(m.chat)) {
+      if (Array.isArray(data?.to)) this.d.log('info', `${this.a.member}: group message ${data.message_id} in chat ${chat}, to=${JSON.stringify(data.to)}`)
+      return
+    }
+    if (ans.status === 409 || duplicate) return
     const ack = this.a.access()?.ackReaction ?? '👀'
     if (ack) {
-      if (ackKey) {
-        this.d.state.data.groupAcks[ackKey] = { at: this.now() }
-        this.d.state.dirty()
-      }
       const p = this.a.tg.call('setMessageReaction', { chat_id: chat, message_id: m.message_id, reaction: [{ type: 'emoji', emoji: ack }] })
       this.a.seen.ack(chat, m.message_id, p)
       void p.catch(err => this.d.log('warn', `${this.a.member}: ${ack} on tg:${m.message_id} failed: ${errText(err)}`))

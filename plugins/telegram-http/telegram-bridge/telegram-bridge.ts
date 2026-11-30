@@ -143,7 +143,6 @@ export class Bridge {
   private conflictAt = new Map<string, number>()
   settings: Settings = { list: new Set(), dirs: new Map(), errors: [] }
   known: Map<string, string> | null = null           // Onsen's members (name → display name); null: not read yet
-  private memberKinds = new Map<string, string>()
   registered = false
   registeredAt = 0
   needRegister = true
@@ -265,7 +264,7 @@ export class Bridge {
   private ensurePoller(a: Agent): void {
     if (this.pollers.get(a.member)?.running) return
     const p = new Poller(a, {
-      startupMemberships: this.startupMemberships, unknownChatEndpoints: this.unknownChatEndpoints, agents: this.agents, memberKind: name => this.memberKind(name),
+      startupMemberships: this.startupMemberships, unknownChatEndpoints: this.unknownChatEndpoints, agents: this.agents,
       onsen: this.onsen, state: this.state, log: (l, msg) => this.log(l, msg), now: this.deps.now, pollTimeoutS: this.cfg.pollTimeoutS,
       buttonKey: k => this.state.data.keys[k] ?? null, reRegister: () => { this.endpointsDirty = true; this.needRegister = true },
       onHandover: ag => { void this.drop(ag.member, 'its daemon polls the bot again (Telegram 409): handed over') },
@@ -297,20 +296,9 @@ export class Bridge {
     } catch (e) { this.log('warn', `register: Onsen not reached (${errText(e)})`, 'register net') }
     return false
   }
-  private async memberKind(name: string): Promise<string | undefined> {
-    if (this.agents.has(name)) return 'agent'
-    const cached = this.memberKinds.get(name)
-    if (cached) return cached
-    // A guest can join after the last directory refresh.
-    const r = await this.onsen.req('GET', '/members/' + encodeURIComponent(name)).catch(() => null)
-    const kind = r?.status === 200 ? r.json?.data?.kind : undefined
-    if (kind) this.memberKinds.set(name, kind)
-    return kind
-  }
   async refreshMembers(): Promise<void> {
     this.membersAt = this.now()
     const names = new Map<string, string>()
-    const kinds = new Map<string, string>()
     let cursor: string | null = null
     try {
       for (let i = 0; i < 20; i++) {
@@ -318,12 +306,10 @@ export class Bridge {
         if (r.status !== 200 || !Array.isArray(r.json?.items)) { this.log('warn', `members: HTTP ${r.status || 'no credential'}; the list of members stays as it was`, `members ${r.status}`); this.membersAt = this.now() - this.cfg.membersMs + 60_000; return }
         for (const m of r.json.items) if (typeof m?.name === 'string') {
           names.set(m.name, typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name : m.name)
-          kinds.set(m.name, m.kind)
         }
         cursor = r.json.next_cursor ?? null
         if (!cursor) break
       }
-      this.memberKinds = kinds
       this.known = names
       for (const a of this.agents.values()) a.displayName = names.get(a.member) ?? null
     } catch (e) { this.log('warn', `members: Onsen not reached (${errText(e)})`, 'members net'); this.membersAt = this.now() - this.cfg.membersMs + 60_000 }
