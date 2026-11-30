@@ -11,13 +11,14 @@
 // Chiron 08:49Z: every item's answer reaches the caller (no_reply kept back nothing); a reply_to follow-up that Onsen 0.29.2 makes a Call runs
 // as one; codex runs with its own home (CODEX_HOME, HOME, none of the runner's settings), what it started dies with it; takes_work declared;
 // --setup makes the clean home (config with no MCP / plugins / skills, the login linked, the sessions carried over).
-// No tmux anywhere. Run: bun test codex-runner/codex-runner.test.ts
+// Every job's own tmux (Chiron mesh 14825): its TMUX_TMPDIR / TMPDIR / no TMUX, the shim's -L, the job's servers killed by socket path at its end.
+// No real tmux anywhere (a stand-in that logs). Run: bun test codex-runner/codex-runner.test.ts
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { CodexRunner, cleanConfig, codexHomeReady, configFromEnv, madeBy, readEvents, safeName, setupCodexHome, snapshot, type Cfg } from './codex-runner.ts'
+import { CodexRunner, cleanConfig, codexHomeReady, configFromEnv, madeBy, readEvents, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, type Cfg } from './codex-runner.ts'
 import { checkObservation } from '../test-fixtures/status-v1-check.ts'
 
 const FAKE = join(import.meta.dir, 'fake-codex.ts')
@@ -156,7 +157,10 @@ function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg:
   process.env.FAKE_CODEX_LOG = join(dir, 'codex.log')
   process.env.FAKE_CODEX_LIVE = join(dir, 'live')
   const log: string[] = []
-  const cfg: Cfg = { ...configFromEnv({ HOME: dir }), base: onsen.base, credentialFile: join(dir, 'cred'), host: 'macmini', root: join(dir, 'onsen-codex'),
+  // never the real tmux (Chiron mesh 14825): a stand-in that writes down what it was asked, and the jobs' tmux folders under this test's dir
+  const fakeTmux = join(dir, 'fake-tmux')
+  writeFileSync(fakeTmux, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${join(dir, 'tmux.log')}'\n`, { mode: 0o755 })
+  const cfg: Cfg = { ...configFromEnv({ HOME: dir }), tmuxBin: fakeTmux, tmuxRoot: join(dir, 'tmuxroot'), base: onsen.base, credentialFile: join(dir, 'cred'), host: 'macmini', root: join(dir, 'onsen-codex'),
     stateDir: join(dir, 'onsen-codex', '.runner'), logFile: join(dir, 'runner.log'), codexBin: FAKE, waitS: 1, retryMs: 150, adoptPollMs: 100,
     lookupDelayMs: 200, heartbeatMs: 300, declareRetryMs: 100, log: (l, m) => { log.push(`${l} ${m}`) }, ...over }
   if (cfg.codexHome && !('codexHome' in over)) {                              // Codex's own home, as --setup leaves it (a stand-in login)
@@ -205,6 +209,7 @@ describe('#dev items (Chiron mesh 13257)', () => {
     expect(start.text).toContain('開發任務（codex-runner 已經準備好：./repo')
     expect(start.text).toContain('不開任何憑證檔')
     expect(start.text).toContain('postgresql://postgres@127.0.0.1:55432')
+    expect(start.text).not.toContain('測試台')                                   // no bench configured: none named
     const clone = join(start.dir, 'repo')
     expect(g(clone, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('codex/call-9960')
     expect(g(bare, 'ls-tree', '--name-only', 'codex/call-9960')).toContain('hello.txt')     // pushed: that branch only
@@ -537,6 +542,7 @@ describe('a Call', () => {
     expect(mid.queue.pending).toBe(2)
     expect(mid.background!.tasks).toBe(3)
     await until(() => callers.every((_, i) => done(onsen, `10${i}`)()), 15_000, 'all five')
+    await until(() => onsen.sends.length >= 5, 5_000, 'five answers')       // report() ends the Call first, then sends the answer
     expect(Math.max(...codexLog().filter(x => x.ev === 'start').map(x => x.live))).toBe(3)
     callers.forEach((_, i) => expect(onsen.statesOf(`10${i}`)).toEqual(['accepted', 'running', 'completed']))
     // five sessions, five folders, no resume: two sessions running at once never see each other's new files
@@ -1041,5 +1047,93 @@ describe('the folder', () => {
       root: '/h/onsen-codex', stateDir: '/h/onsen-codex/.runner', max: 3, timeoutMs: 1_800_000, killGraceMs: 10_000, sandbox: 'workspace-write', codexBin: 'codex' })
     const d = configFromEnv({ HOME: '/h', CODEX_RUNNER_MAX: '2', CODEX_RUNNER_TIMEOUT_S: '60', ONSEN_BASE: 'http://x/api/onsen/', CODEX_RUNNER_CREDENTIAL_FILE: '/c' })
     expect(d).toMatchObject({ max: 2, timeoutMs: 60_000, base: 'http://x/api/onsen', credentialFile: '/c' })
+  })
+  test('#dev: a configured test bench is named in the brief, with the absolute token folder; none configured, none named', () => {
+    expect(configFromEnv({ HOME: '/h' })).toMatchObject({ devBench: '', devBenchTokens: '' })
+    const h = mkdtempSync(join(tmpdir(), 'cxr-bench-'))
+    const c = configFromEnv({ HOME: h, CODEX_RUNNER_DEV_BENCH: 'http://100.108.237.80:19230/', CODEX_RUNNER_DEV_BENCH_TOKENS: '/Users/x/.config/fleet-core-bench/' })
+    expect(c).toMatchObject({ devBench: 'http://100.108.237.80:19230', devBenchTokens: '/Users/x/.config/fleet-core-bench' })
+    const job = { id: 'j1', call_id: '5', dev: { repo: 'fleet-core', branch: 'b', base: 'origin/main' } } as any
+    const brief = new CodexRunner(c).devBrief(job)
+    expect(brief).toContain('127.0.0.1，和下一行的測試台')
+    expect(brief).toContain('測試台（只有測試資料，正式程式接不到）：http://100.108.237.80:19230。')
+    expect(brief).toContain('/Users/x/.config/fleet-core-bench/<名字>.token')
+    expect(brief).toContain('不碰正式機（core.kbro.ai）')
+    expect(new CodexRunner(configFromEnv({ HOME: h })).devBrief(job)).not.toContain('測試台')
+    rmSync(h, { recursive: true, force: true })
+  })
+})
+
+describe('every job\'s own tmux (Chiron mesh 14825; Hephaestus 14820: a test\'s kill-server reached the fleet\'s server)', () => {
+  test('the shim: a call that names no socket gets the job\'s label; -S / -L before the command go through unchanged', () => {
+    const d = mkdtempSync(join(tmpdir(), 'cxr-shim-'))
+    tmps.push(d)
+    const real = join(d, 'real-tmux'), shim = join(d, 'tmux'), out = join(d, 'args.log')
+    writeFileSync(real, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${out}'\n`, { mode: 0o755 })
+    writeFileSync(shim, tmuxShim(real), { mode: 0o755 })
+    const run = (...a: string[]): void => { spawnSync(shim, a, { env: { PATH: '/usr/bin:/bin', CODEX_RUNNER_TMUX_LABEL: 'cx-codex-j9' } }) }
+    run('kill-server')
+    run('-f', '/dev/null', 'new-session', '-d')
+    run('capture-pane', '-S', '-10')                       // -S after the command is capture-pane's start line, not a socket
+    run('-S', '/x/sock', 'kill-server')
+    run('-L', 'mine', 'ls')
+    run('-Lmine', 'ls')
+    run('-u', '-S/x/s2', 'attach')
+    spawnSync(shim, ['kill-server'], { env: { PATH: '/usr/bin:/bin' } })   // no label in the environment: still never the default socket
+    expect(readFileSync(out, 'utf8').trim().split('\n')).toEqual([
+      '-L cx-codex-j9 kill-server', '-L cx-codex-j9 -f /dev/null new-session -d', '-L cx-codex-j9 capture-pane -S -10',
+      '-S /x/sock kill-server', '-L mine ls', '-Lmine ls', '-u -S/x/s2 attach', '-L cx-unlabelled kill-server'])
+  })
+
+  test('a job runs with its own short TMUX_TMPDIR and TMPDIR, no TMUX, the shim first on PATH; its tmux calls get its label', async () => {
+    const { onsen, cfg, codexLog, dir } = setup()
+    const saved = { TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE }
+    process.env.TMUX = '/private/tmp/tmux-501/default,1,0'; process.env.TMUX_PANE = '%3'   // as if the runner were started from a pane
+    try {
+      onsen.call('171', 'chiron', 2101)
+      onsen.push({ sender: 'chiron', payload: { text: 'TMUX:kill-server TMUX:-S,/y/sock,ls', msg_id: 2101 }, dedupe: 'msg:2101', call_id: '171' })
+      const r = runner(cfg)
+      await r.start()
+      await until(done(onsen, '171'), 10_000, 'Call 171')
+      const st = codexLog().find(x => x.ev === 'start')
+      const label = tmuxLabel('codex', st.tmux_label.slice('cx-codex-'.length))
+      expect(st.tmux_label).toBe(label)
+      expect(st.tmux_tmpdir).toBe(join(cfg.tmuxRoot, label))
+      expect(st.tmpdir).toBe(join(cfg.tmuxRoot, label, 'tmp'))
+      expect(st.tmux).toBeNull(); expect(st.tmux_pane).toBeNull()
+      expect(st.path0).toBe(join(cfg.stateDir, 'bin'))
+      expect(st.runner_env).toEqual([])
+      expect(readFileSync(join(dir, 'tmux.log'), 'utf8').trim().split('\n')).toEqual([`-L ${label} kill-server`, '-S /y/sock ls'])
+      expect(existsSync(join(cfg.tmuxRoot, label))).toBe(false)            // the job is over: its folder is gone
+    } finally {
+      if (saved.TMUX === undefined) delete process.env.TMUX; else process.env.TMUX = saved.TMUX
+      if (saved.TMUX_PANE === undefined) delete process.env.TMUX_PANE; else process.env.TMUX_PANE = saved.TMUX_PANE
+    }
+  })
+
+  test('at its end every tmux socket under the job\'s folder is killed by that path, nothing else; the folder goes', async () => {
+    const short = mkdtempSync('/tmp/cxr-')                 // a unix socket path has ~104 bytes: the test dir under /var/folders is too long
+    tmps.push(short)
+    const { onsen, cfg, codexLog, dir } = setup({ tmuxRoot: short })
+    onsen.call('181', 'chiron', 2201)
+    onsen.push({ sender: 'chiron', payload: { text: 'TMUXSOCK:srv1 TMUXSOCK:srv2', msg_id: 2201 }, dedupe: 'msg:2201', call_id: '181' })
+    const r = runner(cfg)
+    await r.start()
+    await until(done(onsen, '181'), 10_000, 'Call 181')
+    const socks = codexLog().filter(x => x.ev === 'tmuxsock').map(x => x.path)
+    expect(socks.length).toBe(2)
+    const calls = readFileSync(join(dir, 'tmux.log'), 'utf8').trim().split('\n').sort()
+    expect(calls).toEqual(socks.map(p => `-S ${p} kill-server`).sort())
+    for (const c of calls) expect(c.startsWith(`-S ${cfg.tmuxRoot}/cx-codex-`)).toBe(true)   // never a bare kill-server, never outside the folder
+    expect(readdirSync(cfg.tmuxRoot)).toEqual([])
+  })
+
+  test('socketsUnder finds the sockets a few levels down and nothing else', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'cxr-socks-'))
+    tmps.push(d)
+    mkdirSync(join(d, 'tmux-501'), { recursive: true }); writeFileSync(join(d, 'tmux-501', 'not-a-socket'), '')
+    const { createServer } = await import('node:net')
+    const srv = createServer(); await new Promise<void>(res => srv.listen(join(d, 'tmux-501', 'default'), () => res()))
+    try { expect(socketsUnder(d)).toEqual([join(d, 'tmux-501', 'default')]) } finally { srv.close() }
   })
 })

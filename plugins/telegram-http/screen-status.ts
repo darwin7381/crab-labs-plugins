@@ -21,6 +21,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, s
 import { join } from 'node:path'
 import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { StatusView } from './onsen-status.ts'
+import type { AgentActivity, BackgroundAgentSummary } from './background-agents.ts'
 import type { PaneLook } from './pane-look.ts'
 
 // ------------------------------------------------------------------ regions (port of jev_screen.py regions(), 2026-11-26)
@@ -147,7 +148,7 @@ const NUM_OPT = /^(\s*)([❯›▶>])?(\s*)(\d+)\.\s+(.*?)\s*$/
 const CUR_OPT = /^(\s*)❯\s+(\S.*?)\s*$/
 const RATE_LIMIT_MENU = /Stop and wait|Switch to usage credits|Upgrade your plan/     // duty-officer.ts isRateLimitMenu, ratelimit-modal-guard.sh
 const RATE_LIMIT_FOOTER = /Esc.*cancel|Enter.*confirm/
-const RESUME_MENU = /Resume session/                                                 // channel-bot-control.ts isPickerOpen
+const RESUME_MENU = /Resume session/                                                 // the record's resume_picker kind
 const indentOf = (r: string): number => r.length - r.trimStart().length
 const tidy = (s: string): string => s.replace(/[│╮╯╰╭]+\s*$/, '').replace(/^\s*[│]\s?/, '').trim()
 // WO-168 (Chiron 11-28 00:27Z, item 7): a list longer than the screen draws its scroll arrow in the cursor's gutter (「   ↓ /clear」, the resume picker,
@@ -224,7 +225,7 @@ export function menuOptions(block0: string[], ansi: string[] | null = null): { o
   return opts.length >= 2 ? { options: opts, first: firstOpt, headings } : none
 }
 /** real text in the input box: the box's rows as captured (escapes kept), the prompt glyph and the box border left out, dim text left out */
-export function inputTyped(boxAnsi: string[]): boolean {
+export function inputTyped(boxAnsi: string[], strict = false): boolean {
   for (let k = 0; k < boxAnsi.length; k++) {
     let dim = false, text = ''
     const row = boxAnsi[k]!
@@ -235,8 +236,12 @@ export function inputTyped(boxAnsi: string[]): boolean {
       const ps = m[1] === '' ? ['0'] : m[1].split(/[;:]/)
       for (const p of ps) { if (p === '2') dim = true; else if (p === '0' || p === '22' || p === '') dim = false }
     }
-    let t = text.replace(/ /g, ' ').replace(/[│]/g, ' ').trim()
-    if (k === 0 || /^[❯>!]\s/.test(t) || t === '❯' || t === '>' || t === '!') t = t.replace(/^[❯>!](\s|$)/, '').trim()
+    // 2.1.332 draws the P under the inverse cursor and dims only the rest of
+    // the queue placeholder. A real draft has ink outside that cursor.
+    if (strict && k === 0 && /^❯\s+P$/.test(text.trim()) &&
+        /\x1b\[7m(?:\x1b\[[\d;]*m)*P\x1b\[(?:0;)?2mress up to edit queued messages/.test(row)) continue
+    let t = (strict ? text : text.replace(/[│]/g, ' ')).trim()
+    if (k === 0 || !strict && (/^[❯>!]\s/.test(t) || t === '❯' || t === '>' || t === '!')) t = t.replace(/^[❯>!](\s|$)/, '').trim()
     if (t) return true
   }
   return false
@@ -249,7 +254,7 @@ const REFUSAL_2 = [/^ {0,4}Session paused/m, /^ {0,4}(❯ +)?[0-9]\. Switch to (
 const CONFIRM = [/^ {0,4}(Switch model\?|Change effort level\?)/m, /❯\s*1\.\s*Yes/i, /No,\s*go\s*back/i]
 const FOOTER_ROWS = 12                                   // a footer is one of the last 12 non-blank rows (a task list or a retry line can sit under a menu)
 /** the program's facts of one screen: `visible` its rows (plain), `visibleAnsi` the same rows as captured (null: no escapes: input_typed unknown) */
-export function screenFacts(visible: string, visibleAnsi: string | null, st: Pick<Regions, 'has_input_box'>): ScreenFacts {
+export function screenFacts(visible: string, visibleAnsi: string | null, st: Pick<Regions, 'has_input_box'>, strictInput = false): ScreenFacts {
   const rows = String(visible ?? '').replace(/\n$/, '').split('\n').map(r => r.replace(/\s+$/, ''))
   const none: ScreenFacts = { menu_open: false, menu_kind: null, question: '', options: [], input_typed: null }
   if (st.has_input_box) {
@@ -259,7 +264,7 @@ export function screenFacts(visible: string, visibleAnsi: string | null, st: Pic
     rows.forEach((r, i) => { if (RULE.test(r)) idx.push(i) })
     const ansiRows = String(visibleAnsi).replace(/\n$/, '').split('\n').map(r => r.replace(/\s+$/, ''))
     if (idx.length < 2 || ansiRows.length !== rows.length) return none
-    return { ...none, input_typed: inputTyped(ansiRows.slice(idx[idx.length - 2]! + 1, idx[idx.length - 1]!)) }
+    return { ...none, input_typed: inputTyped(ansiRows.slice(idx[idx.length - 2]! + 1, idx[idx.length - 1]!), strictInput) }
   }
   const ne: number[] = []
   rows.forEach((r, i) => { if (r.trim()) ne.push(i) })
@@ -446,11 +451,13 @@ export type ObsSession = { id: string; kind: 'main' | 'lane'; thread_id: string 
   activity_since: string | null; turn: TurnFact | null; doing: { kind: 'thinking' | 'tool' | 'compacting' | 'waiting_subagents'; tool: string | null; since: string } | null
   blockers: Blocker[]; last_turn: LastTurn | null }
 export type Observation = { connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
-  main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null } | null
+  main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null; agent_details?: AgentActivity[] } | null
   queue: { pending: number | null; unread_by_member: number | null }; last_activity_at: string | null; reported_at: string
   evidence: { source: 'classifier' | 'runtime'; confidence: number | null } }
 /** what the program knows beside statusOf's view and the screen, for the record and its observation */
 export type RecordFacts = {
+  /** Outstanding dispatches in this main's transcript. Read for every online main. */
+  backgroundAgents?: () => BackgroundAgentSummary | null
   /** the text of a limit the program (usage_wall.py's state) cleared after the newest limit message in the transcript: that same text still on the
    *  screen is the cleared wall's, not a new one (11-26 07:13Z: chiron, eurymedon, angelia held as walled for 20 min after probe_after_switch) */
   cleared_limit_text?: string | null
@@ -536,8 +543,32 @@ export type ScreenCtx = { hash: string; seen_at: number; facts: ScreenFacts | nu
   /** the screen came from a look of the one capture (detail.screen is written); false: a screen's text handed in (tests), no look time */
   look?: boolean }
 export function composeRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, f: RecordFacts = {}, sc?: ScreenCtx | null): { view: StatusView; observation: Observation } {
-  const view = recordView(v, st, prog, f, sc ?? null)
-  return { view, observation: observe(v, st, prog, view, f) }
+  return finishRecord(v, st, prog, recordView(v, st, prog, f, sc ?? null), f)
+}
+/** No screen reader for this member. Keep the program's state and detail. */
+export function programRecord(prog: StatusView, f: RecordFacts) {
+  return finishRecord(null, null, prog, prog, f)
+}
+function finishRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, view: StatusView, f: RecordFacts) {
+  const observation = observe(v, st, prog, view, f)
+  if (observation.presence === 'online') {
+    const recorded = f.backgroundAgents?.()
+    const agents = recorded?.agents ?? observation.background?.agents
+    if (recorded || Number(agents) > 0) {
+      const detail = view.detail ?? {}
+      const background = detail.background && typeof detail.background === 'object' ? detail.background : {}
+      // A working verdict's 'waiting for N' also came from the screen. Use the confirmed count there.
+      const waiting = recorded && st && detail.judge_p != null && Number(detail.subagents) > 0 ? { subagents: agents } : {}
+      view = { ...view, detail: { ...detail, ...waiting, background: { ...background, ...(recorded ?? { agents }) },
+        ...(detail.background_agents !== undefined ? { background_agents: agents } : {}) } }
+    }
+    if (recorded) {
+      // Zero is already a complete snapshot in the original v1 shape.
+      observation.background = { shells: null, monitors: null, tasks: null, ...observation.background, agents: recorded.agents }
+      if (recorded.agents > 0) observation.background.agent_details = recorded.agent_details
+    }
+  }
+  return { view, observation }
 }
 /** the record alone (composeRecord's view) */
 export function publishView(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, f: RecordFacts = {}): StatusView {
@@ -942,6 +973,7 @@ export class ScreenStatus {
   /** the record (as view()) and its observation, from the one composition (composeRecord): the verdict in use, the screen showing now (its counts are
    *  the observation's background even with no verdict), whether the pane runs Claude Code, and the program's facts `f` */
   record(p: StatusView, f: RecordFacts = {}, fed = false): { view: StatusView; observation: Observation } {
+    if (!this.act.listed) return programRecord(p, { self: this.d.agent, ...f, alive: null })
     const c = this.cur, a = this.answer
     const ok = this.act.on && !!c && c.alive && !gone(p) && !!a?.v && (a.hash === c.hash || !!this.inflight)
     if (fed && this.act.listed) { if (ok && a!.v!.by === 'jev') this.stats.judged_jev++; else this.stats.judged_program++ }
@@ -951,8 +983,7 @@ export class ScreenStatus {
     const own = ok && a!.hash !== c!.hash
     const sc: ScreenCtx | null = ok ? (own ? { hash: a!.hash, seen_at: a!.seenAt, facts: a!.facts, look: a!.look } : { hash: c!.hash, seen_at: c!.at, facts: c!.facts, look: c!.seq > 0 })
       : seen?.alive ? { hash: seen.hash, seen_at: seen.at, facts: seen.facts, look: seen.seq > 0 } : null
-    const r = composeRecord(ok ? a!.v! : null, ok ? (own ? a!.parts.st : c!.parts.st) : seen?.alive ? seen.parts.st : null, p, { self: this.d.agent, ...f, alive: seen ? seen.alive : null }, sc)
-    return { view: this.act.listed ? r.view : p, observation: r.observation }
+    return composeRecord(ok ? a!.v! : null, ok ? (own ? a!.parts.st : c!.parts.st) : seen?.alive ? seen.parts.st : null, p, { self: this.d.agent, ...f, alive: seen ? seen.alive : null }, sc)
   }
   /** WO-168 stage two: the record for exactly this look's screen (the one a reader is about to act on): its own verdict when the judge has answered for its
    *  hash (the answer in use, or one cached within cacheMs), else the program's facts of it; never the verdict of another screen. null when JEV_SCREEN does

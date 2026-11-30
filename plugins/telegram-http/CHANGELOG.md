@@ -1,3 +1,86 @@
+## 1.59.25 — 2026-11-29 (a main may not end its turn while its own Tasks still hold work it can do now)
+
+- **Open-work Stop for listed agents** (Chiron mesh-15529, spec `claude-chiron/knowledge/open-work-stop-20261130/SPEC.md`; Nestor #201526; Joey TG nestor:2015–2022; `open-work-stop` ecafa60…5d8aa65 by codex + one fix by sonn): machine setting `LANES_OPEN_WORK_STOP=<agents,…|*>`; off by default, and an agent not listed behaves exactly as 1.59.24. For a listed agent the main's Stop reads its own Tasks (`~/.claude/tasks/<CLAUDE_CODE_TASK_LIST_ID or session>/`): `pending` / `in_progress` items without `metadata.blocked_on`, or whose `metadata.next_check` (ISO) has passed, block the Stop with their ids and subjects, unless a background Agent is still running (the pin's count). The same snapshot is blocked once: a retry with `stop_hook_active` passes and appends a line to `<TELEGRAM_STATE_DIR>/open-work-stops.jsonl` (for Nestor's `idle.py`). Joined with the existing owed-reply reason when both hold. No list, an unreadable list or a malformed Task file passes (the last two with a warn). Every turn of a listed main gets the line 「這一則要你做的事，收下時就開成 Task；收工時程式會照這份清單檢查。」
+- Not yet: waking the main when a `next_check` comes due (it is picked up at the next Stop); background Bash does not count as running work.
+- `lanes-hooks/main-hook.py` now sends `stop_hook_active` and `CLAUDE_CODE_TASK_LIST_ID` with Stop (read fresh by every hook run: no TUI restart). Daemon wave.
+
+## 1.59.24 — 2026-11-29 (a peer answer the main gave by mail or settled by a card no longer blocks Stop)
+
+- **`mailbox_reply` meets the answer owed on that mail** (Chiron #201406; `owed-reply` 089e678 + af81a94): the main's reply to a peer's mail settled nothing, so the Stop hook kept asking 「回 X」 and forced a second message. Now the answer is met by the mail's own number (`mail_id`, or the older `req`), `by: mailbox_reply`; a reply to one mail does not settle another mail from the same peer.
+- **A decision card that says no reply is needed settles the answer**: `mailbox_decide` on a card with `no_reply` (new optional card box for lanes), or whose recommendation / next step says 「不用回」, meets the peer answer, `by: decision card no_reply`; `changed` / `declined` decisions do not. A lane's `reply_agent` that answers the card's sender counts as the reply. (Chiron's #201403 was forced out this way.)
+- Unchanged: the main's own `mailbox_check` still closes the matter, peer answer included (WO-127 item 6); a delivered `send_to_agent` still meets every answer the turn owes that peer, plus any its `reply_to` or `thread` names (PL2 / 002w). Met answers now say `by: send_to_agent` instead of `main`.
+- Daemon wave (both rails: the main's mailbox tools run in the agent-inbox daemon); no TUI restart.
+
+## 1.59.23 — 2026-11-29 (the main-line router reads a v2 `mesh-N` quote)
+
+- **An ordinary quote from a v2 (connector take) member reaches the lane that asked** (Chiron #201405; cherry-picked from `v2-rel-m1521` a122d1c): v2 senders quote an ordinary BTCC message as `mesh-N` so Core cannot file it as a Call result; the main-line router keyed its outbound/inbound maps and flood exemptions on the bare decimal, so the answer missed the asking lane. Now a mesh event's `reply_to_id` of the form `mesh-N` is read as `N` before routing. This has to be on every main-line member before chiron and lab-relay move to the next v2 copy (`wo213/take-cutover.md`, bfac416).
+- Daemon-only wave; no TUI restart.
+
+## 1.59.22 — 2026-11-29 (⚡ 立即執行 on a waiting /clear or /model)
+
+- **A waiting /clear or /model carries a "⚡ 立即執行" button** (Joey TG chiron:3296; `chiron/control-now` 5238658 + `control-now-2` e4ee502): the "正在等這個回合結束" message gets one button; only the person who sent the command can press it, once (a second press: 「已經處理」; someone else: 「只有送這條指令的人可以按」). Pressed, the connector sends Claude Code's own send-now chord (Ctrl+X Ctrl+S, no Esc); text not yet typed is typed first. Real 2.1.332: /clear during a 45 s Bash → ✅ in 0.77 s.
+- **A mid-turn /model is proven by the next main request** (Chiron's decision): when the button switches the model during a tool, Claude Code writes no "Set model to" record; now the first main request started after the press, in the same session (same pid / pane), joined to its assistant record by `requestRef`, counts when its model matches (real 2.1.332: ✅ in 8.34 s). The "Set model to" record still counts (natural turn end: 8.99 s). A mismatching first request is not made up by a later one: "沒換成 … 請再送一次 `/model <value>`" after the 45 s window. The machine-wide default model is restored by the existing scope (checked on the real run).
+- **Deploy together with the Onsen telegram-bridge** (Epeius): `telegram-bridge/outbound.ts` (draws the button, recipient in its key), `state.ts` (keeps `recipient` / `used`), `inbound.ts` (checks who pressed, resolves the Action, marks it used), and `plugins/telegram-http/control-wait.ts` (shared option id, imported by the bridge as `../control-wait.ts`).
+- Includes 1.59.21. Daemon wave; no TUI restart.
+
+## 1.59.21 — 2026-11-29 (a waiting /model survives a /clear; a failed one says to resend)
+
+- **A /model waiting for the turn to end follows the main across a /clear** (sandwich-master #201357; `model-clear` 6e91d17, 5b37848): 11-29 07:33Z Joey sent `/model` (Fable 5.2, "正在等這個回合結束") and then `/clear`; at 07:39:12Z the turn ended, the queued /clear ran first (same pid, same pane, new session), and the waiting switch answered "沒送：找不到唯一的主對話 tmux pane": Joey read it as switched while the main stayed on Opus 5.5. Now the request follows the registered session inside its original TUI (same pid and tmux pane), waits for it to be idle, sends `/model` once and verifies on the new transcript. A restart (new pid) or another pane: "沒換成：主對話已重開／主對話換成另一個 tmux pane". A success also has to come from the original pid and pane.
+- **Every unsuccessful main /model reply ends with the command to resend** (`請再送一次 \`/model <value>\``), including "已有切換進行中" (with the second request's model), a stale command from before a restart, and synchronized input.
+- Daemon-only wave; no TUI restart.
+
+## 1.59.20 — 2026-11-29 (background sub-agents are counted again under Claude Code 2.1.332)
+
+- **The pin's sub-agent count works with today's Agent calls** (Chiron mesh-14945; `chiron/status-bg-agents-fix1` 43dfa6a): Claude Code 2.1.332 no longer writes `run_in_background` on an `Agent` call (background is the default); its result carries only `status: "async_launched"`, `isAsync: true` and the `agentId`. 1.59.19 skipped calls without the field, so every pin read `agents 0` (Sonn's own test, 06:05–06:07Z). Now a successful background launch is matched to its call by `tool_use_id` and counted from that moment until its completion notice reaches the main conversation. The pin takes `agents` only, not `background.tasks`.
+- Checked by Chiron: a 4,030-line replay, 9 sample points: f990576 all 0, the fix 0,1,1,2,2,1,1,0,0; a real 2.1.332 session shows 🟢1️⃣ idle, 🟡1️⃣ busy, 🟢 after the agent hands back. pre-push 377/377.
+- Daemon-only wave; no TUI restart.
+
+## 1.59.19 — 2026-11-29 (the pin shows how many background sub-agents run)
+
+- **Background sub-agents are counted on the status pin** (Joey TG chiron:3246, 3250, 3253; `chiron/status-bg-agents` 8938d45, 17 commits from 1310d50; reviewed twice by Chiron, last `chiron/status-bg-agents-review2` 5d7ee4c = 8938d45 + a review doc): the pin starts with the status emoji plus a digit emoji for the running background agents (🔟 for ten or more); none, or the main offline, keeps the single emoji. The status record carries `background.agent_details`, which production Onsen accepts since 0.42.5 (Epeius, 05:20:41Z); the server checked the 0/1/2-agent pin text against 8938d45 word for word.
+- Accepted limit: a sub-agent woken again with SendMessage can drop from 1 to 0 for a while when its file arrives late (display only; the next restart corrects it).
+- Merged onto 1.59.18: one conflict in `server.ts` imports, both sides kept (`programRecord` + `BackgroundAgents` from this branch, `MainPaneBinding` / `ModelMain` from the model switch).
+- Daemon-only wave; no TUI restart.
+
+## 1.59.18 — 2026-11-29 (/model from Telegram or Onsen switches the main's model reliably)
+
+- **A model switch is verified, not assumed** (Joey TG chiron:3148, 3161, 3182; `chiron/model-switch-min` af7b443, 23 commits, reviewed by Chiron on `chiron/model-switch-min-review4` 3b45752): a `/model` from Telegram or Onsen is sent once to the registered main's exact tmux pane (bound to its process; synchronized input refused), drives only a complete, identified model dialog, and the result is read from the main transcript's success record. That record is the one truth: it writes `model_override`; the registered `model` is left alone. A command sent before this daemon started is not replayed; a busy main or a quota dialog gets an answer instead of a guess. Rolling the version out changes no agent's model (0 keys sent at start).
+- Known limit (accepted by Chiron): while one switch is in progress, the next `/model` answers that it was not sent.
+- TUI-side files (`.mcp.json`, plugin.json, skills, commands, hooks, lanes-hooks) unchanged: daemon-only wave, no TUI restart.
+
+## 1.59.17 — 2026-11-29 (a blocked Stop no longer ends the main's turn as interrupted)
+
+- **The main's turn stays open after the hook blocks its Stop** (Chiron mesh-14517; `heldstop` 62ca0f9, 7063f5e, 410da35): Nestor, 11-28 19:10–19:31:56Z, every 4–6 s: a Stop blocked (the daemon's `pull` re-offer, its owed hold, or a hook-side gate) → the main kept writing in the same turn, Claude Code's session file said idle and no hook event came → `statusIdle` closed the turn as interrupted after 4 s, put the 12 items back, the next Stop's `pull` blocked again (100 "turn ended without a Stop" lines; tg 1627's item cut 68 times; its Joey line was met, the main obligation never). Now a blocked Stop marks the gen `stop_held`: until the main's next hook event the idle window is `LANES_MAIN_IDLE_AFTER_HOLD_MS` (120 s), not 4 s; a status record that says interrupted still closes it at once; an ordinary turn keeps the 4 s rule.
+- **The hook reports a block with its own event `StopHeld`** (before printing the block; 1.2 s timeout, the block is printed anyway). An older daemon ignores the name, so during a rollout the new hook cannot make an old daemon run the Stop check twice (which would bind items the main never sees). `StopHeld` sets neither turn edge.
+- Hook and daemon change together; daemon-only wave (the hook file is read at each event). No TUI restart.
+
+## 1.59.16 — 2026-11-29 (chat_history says when a parameter name is wrong)
+
+- **An unknown `chat_history` parameter is refused instead of ignored** (Chiron call #14474; `chiron/chat-history-params` 480f2c8, 3 commits): 11-25..28, 9 of 150 fleet calls (6%) passed `query`, `chat_id` or `text`; the tool dropped them and answered the latest 20 messages as if that were the lookup (`claude-chiron/knowledge/recall-20261129/REPORT.md`). Now the call does not query: it returns `isError: true` with each wrong name, a hint (`query`/`text` → `q`, `chat_id` → `chat`, a one-letter slip → the close parameter) and the six valid parameters. Same on the main's server and in lanes (`OnsenClient.callChatHistoryTool`); the hook path (`/onsen/history`) only passes known keys. The tool description is unchanged from 1.59.15 (f21aee2).
+- Daemon-only wave; no TUI restart needed.
+
+## 1.59.15 — 2026-11-29 (chat_history finds the message you name)
+
+- **`chat_history(id=…)` looks up the message the caller means** (Chiron #201110, call #14438; `chiron/chat-history-id` e2fd961, merged 6c1ee38): a bare number or `tg:N` is the Telegram `message_id` in the selected chat (the tag's), `#N` (also `onsen:N`, `form-N`) is the Onsen number. Before, a bare number was tried as an Onsen number first, so `id="1406"` could return another conversation's message or a 403 that the tool reported as "Onsen 連不上". A 403 now says the message is not in a conversation you can see, a 404 says it was not found, each with the id hint; only a timeout or 5xx is "連不上". The tool's description and `id` field say which form is which.
+- Also on main since 1.59.14: codex-runner names the test bench and its tokens in a #dev brief (Epeius 5e6214d). Daemon-only wave; no TUI restart needed (the tool text reaches a session at its next start).
+- Tests: full suite on 6c1ee38 (Mac mini, `TMPDIR=/tmp`) 2085 pass / 6 skip / 1 fail (`lanes-wo144` "a hanging Onsen…" timing at load 32; 3× alone 10/0).
+
+## 1.59.14 — 2026-11-28 (a waited Call that is already final no longer resends a message Onsen rejects)
+
+- **`checkWaitingCall` stops the 5-second resend** (Epeius #201085): when a waited Call was already final and no local thread held the asker, it posted `type: 'system'` to `/v1/conversations/<id>/messages`; Onsen accepts only `type: message`, answered 400, and the waiter retried every 5 s (production since 2026-11-28 05:19:50Z, conversation 104). Now: no thread → one info line and the wait ends (`{ final }`); with a thread the notice goes through `recordThreads` as before. A Call GET answered with a permanent 4xx (not 408/429) also ends the wait, logged once (`http_<status>`).
+
+## 1.59.13 — 2026-11-28 (WO-218: a no_reply answer reaches the one who asked, at once)
+
+- **An answer to a call we sent is delivered to its owner now, not at the next digest** (WO-218, Chiron; Joey TG chiron:3052: sub-agent and Codex answers reached the main up to 50 min late). Rule 6 `mesh-no-reply` sends such answers to `case 'ledger'`, which found the owner (`threadOwnerFor`) and only recorded it. Now `ledger` and `thread_owner` share one function (`toThreadOwner`): owner main → `target: main` (no batch), an open lane → that lane, a closed lane → main; a stopped thread or the hop limit → as `thread_owner`. The FYI line stays in the activity list and nothing is owed. `urgency: silent` notices and answers with no known owner stay in the ledger, as before. The decision's thread is the answer's own when our call had none (no new local thread record).
+
+## 1.59.12 — 2026-11-28 (WO-215: /resume keeps the main)
+
+- **A session switch is not the end of the main** (Chiron 01:15Z, WO-215): SessionEnd with Claude Code's documented reasons `clear` or `resume` ("Session switched via interactive /resume") keeps the main's generation; the next SessionStart of the same process is the main, and `main-expected` follows. Any other reason (`logout`, `prompt_input_exit`, `other`) ends it at once, as before. A `/resume` typed on the screen by hand is covered the same way (its reason is `resume`).
+- **`/resume_previous` and `/resume <n>` switch by session id** (`/resume <id>`, Claude Code's own argument), not by counting rows in the picker (whose order differs from the files' times), and the switch is checked: the main lanes registers must be that session within 15 s, else the reply says it did not take and which session the main is now. `isPickerOpen`, the row count and the second Escape are gone. The roamer's two switches go by id too.
+- **A switch that did not take says so, in Chinese**: 「⚠️ 沒切成 `<target>`：主線現在是 `<now>`（或（還沒登記））。其他都沒動；用 /resume_list 再選一次。」 Tests (Chiron 02:40Z): `channel-bot-control-wo215.test.ts` (a real pane: not taken → ok:false and the line; taken → ok), and in `lanes-m2-main.test.ts` the `/resume` typed on the screen through `main-hook.py` (no hold: the reason reaches the daemon, the gen stays, the new session is the main).
+- **Nothing is offered to the main while the switch runs** (Joey 2026-05-25 msg 1572: /resume means switch now, interrupting what runs): Escape, C-c, `/resume <id>`; M1 holds its offers up to 30 s, released by the new session's start or when the switch ends either way; a message that waited goes to the new session.
+- **The agent-inbox daemon signs its Onsen calls with `ONSEN_CREDENTIAL_FILE` when it is named** (Epeius `afa62e5`, Chiron mesh-13916: the lab on the S2 bench, V0): pull, ack, send and C1's take all go through that one client, so naming the file covers each of them; the Telegram daemon's client already read it. Before, the inbox signed with the production mesh credential and the bench answered 401. Unset (every production plist): as before.
+
 ## 1.59.11 — 2026-11-28 (WO-213 C1, shipped dark: a member takes its own work from Onsen; off everywhere)
 
 - **The connector half of "one delivery mechanism"** (WO-213 C1, contract §4b settled 14–36): with `ONSEN_TAKE` listing the agent *and* Onsen answering 200 to the take probe, the tg daemon peeks its Onsen items without claiming them (`onsen-items.ts`), takes a row only when the target conversation can receive it (`onsen-receive.ts`, `onsen-take.ts`), keeps one local ledger of what it holds (`onsen-claims.ts`) and reports once how the turn ended. **Off by default and off on every machine**: unset, the daemon is the 1.59.10 daemon (Chiron's acceptance, 11-28 02:19Z: no hunk outside the take conditions changes a pull member; on the bench 0 `/items` requests). Set against today's Onsen (0.40.0) the probe gets 400: one log line, the member stays on pull.

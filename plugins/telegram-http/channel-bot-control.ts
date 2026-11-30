@@ -31,12 +31,17 @@
 
 import {
   readdirSync, readFileSync, statSync, existsSync, writeFileSync, openSync, readSync, closeSync,
-  writeSync, fsyncSync, renameSync, unlinkSync, realpathSync,
 } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
-import { markDeliberateRestart } from './lanes.ts'
+import { basename, join } from 'node:path'
+import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
+import { writeJsonAtomic } from './atomic-json.ts'
+export { writeJsonAtomic } from './atomic-json.ts'
+import { MainModelControl, withModelRetry } from './model-control.ts'
+import { SEND_NOW, SEND_NOW_LABEL, type ControlWait } from './control-wait.ts'
+import { MainModelTranscript, matchesModel } from './model-transcript.ts'
+import type { MainPaneBinding, ModelMain } from './pane-look.ts'
 
 // ---- env-var configuration -----------------------------------------------
 
@@ -319,6 +324,18 @@ const SWITCH_VERIFY_MS = 45_000
 /** Hard cap on the whole orchestration, idle-wait included. */
 const SWITCH_TOTAL_CAP_MS = 12 * 60_000
 
+// The connector has a registered main and a tier manifest. A roaming client keeps its
+// existing per-target controls. Both the typed command and a picker tap enter here.
+let mainModel: MainModelControl | undefined
+export function configureMainModel(main: () => ModelMain | null, binding: MainPaneBinding, manifest: string,
+  report: (e: unknown) => void): MainModelControl {
+  const transcript = new MainModelTranscript(manifest, TMUX_SESSION, main()?.transcript ?? null, report)
+  mainModel = new MainModelControl({ main, look: m => binding.look(m),
+    type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, ...keys) => binding.sendKeys(pane, ...keys),
+    scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
+  return mainModel
+}
+
 /** Strip context-window suffixes like `[1m]` and lowercase, for comparisons. */
 function normalizeModelId(v: string): string {
   return v.trim().toLowerCase().replace(/\[[0-9]+m\]$/, '')
@@ -339,37 +356,6 @@ function readGlobalDefaultModel(): string | null {
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
-
-/**
- * Replace a JSON file atomically: write a temp file next to it, fsync, then
- * rename over it, so another TUI's settings watcher (or claude's own writer)
- * reads the old file or the new one, never half of one. A symlinked path is
- * resolved and its target replaced (the link stays). The file mode is kept;
- * settings.json is 0600 because it carries env secrets, and the temp file is
- * created with that mode from the start. The format is claude's own
- * (`JSON.stringify(x, null, 2)` + newline), so keys we did not touch stay
- * byte-identical.
- */
-export function writeJsonAtomic(path: string, value: unknown): void {
-  let target = path
-  try { target = realpathSync(path) } catch {}
-  let mode = 0o600
-  try { mode = statSync(target).mode & 0o777 } catch {}
-  const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${Date.now()}.tmp`)
-  let fd: number | null = null
-  try {
-    fd = openSync(tmp, 'wx', mode)
-    writeSync(fd, JSON.stringify(value, null, 2) + '\n')
-    fsyncSync(fd)
-    closeSync(fd)
-    fd = null
-    renameSync(tmp, target)
-  } catch (err) {
-    if (fd !== null) { try { closeSync(fd) } catch {} }
-    try { unlinkSync(tmp) } catch {}
-    throw err
-  }
-}
 
 // ---- /effort session scope (1.27.8) ----------------------------------------
 //
@@ -543,15 +529,40 @@ function isModelScopeSession(): boolean {
 
 /** Write `model` back into ~/.claude/settings.json (null ⇒ remove the key),
  *  preserving every other key. Returns false on any error. */
-function restoreGlobalDefaultModel(prev: string | null): boolean {
+function restoreGlobalDefaultModel(prev: string | null, p = globalSettingsPath()): boolean {
   try {
-    const p = globalSettingsPath()
     const j = JSON.parse(readFileSync(p, 'utf8'))
     if (prev === null) delete j.model
     else j.model = prev
     writeJsonAtomic(p, j)
     return true
   } catch { return false }
+}
+
+/** Take the shared default just before typing. Re-read at completion so edits to
+ * other settings, and an independent change to a different model, are preserved. */
+function scopedModelDefault(value: string): () => string {
+  if (!isModelScopeSession()) return () => ''
+  const warn = '。無法還原整機的模型預設，請檢查 settings.json。'
+  const path = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'settings.json') : globalSettingsPath()
+  const read = (): string | null => {
+    try {
+      const settings = JSON.parse(readFileSync(path, 'utf8'))
+      if (!isPlainObject(settings) || settings.model != null && typeof settings.model !== 'string') throw Error('invalid model setting')
+      return settings.model ?? null
+    } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e }
+  }
+  let before: string | null
+  try { before = read() } catch { return () => warn }
+  return () => {
+    try {
+      const now = read()
+      if (now === before) return ''
+      const target = normalizeModelId(value)
+      if (now === null ? target !== 'default' : !matchesModel(target, { id: normalizeModelId(now), default: now === 'default' })) return ''
+      return restoreGlobalDefaultModel(before, path) ? '' : warn
+    } catch { return warn }
+  }
 }
 
 /**
@@ -926,13 +937,6 @@ async function runCodexGate(tmuxName: string, notify: (msg: string) => Promise<v
   }
 }
 
-/** Is claude TUI's `/resume` picker overlay currently rendered? */
-async function isPickerOpen(tmuxName: string = TMUX_SESSION): Promise<boolean> {
-  const rec = await recordRead(tmuxName)
-  if (rec) return recMenu(rec) === 'resume_picker'                      // WO-168: the record's menu kind
-  const pane = await tmuxCapturePane(tmuxName)
-  return /Resume session\s*(\(\d+ of \d+\))?/.test(pane)
-}
 
 /**
  * Busy-marker table (#15, 2026-07-10 — extracted to a constant so the marker
@@ -1270,6 +1274,43 @@ export type ClearHooks = {
   afterClear?: (okText: string) => Promise<boolean>
 }
 
+async function runMainControl(control: MainModelControl, command: string, tmux: string,
+  reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks?: ClearHooks): Promise<void> {
+  const switching = /^\/(model|effort) /.test(command)
+  const previous = switchInFlight.get(tmux)
+  if (switching && previous) {
+    const reason = '沒送：已有切換進行中（' + previous + '）'
+    await reply(command.startsWith('/model ') ? withModelRetry(reason, command.slice(7)) : reason)
+    return
+  }
+  if (switching) switchInFlight.set(tmux, command)
+
+  const delivered = Promise.withResolvers<void>()
+  let effort: EffortSnapshot | null = null
+  const finish = async () => {
+    let text = await control.command(command, async (notice, wait) => {
+      await reply(notice, wait ? { keyboard: [[{ text: SEND_NOW_LABEL, callback_data: SEND_NOW }]], wait } : undefined)
+      delivered.resolve()
+    }, () => {
+      if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
+      if (command.startsWith('/effort ') && isModelScopeSession()) effort = readGlobalEffortSnapshot()
+    })
+    if (effort) {
+      const restored = restoreGlobalEffort(effort)
+      text += text.startsWith('✅') ? effortScopeNote(restored, command.slice(8)) : effortFailureNote(restored)
+    }
+    if (command === '/clear' && text.startsWith('✅') && hooks?.afterClear) {
+      try { if (await hooks.afterClear(text)) return } catch { /* send the verified result as an ordinary reply */ }
+    }
+    await reply(text)
+  }
+  const result = finish().finally(() => { if (switching) switchInFlight.delete(tmux) })
+  // Pull accepts the delivered receipt. If there was no waiting notice (e.g.
+  // an idle /clear), the result itself is the acknowledgement.
+  await Promise.race([delivered.promise, result])
+  void result.catch(err => console.error('control result:', err))
+}
+
 /**
  * Try to handle text as one of the shared TUI commands. Sends keys to the
  * given tmux pane. Returns true if handled (so caller skips further dispatch).
@@ -1296,6 +1337,18 @@ export async function forwardSharedTuiSlash(
   const cmd = rawCmd.toLowerCase()
   const args = rest.join(' ').trim()
 
+  if (mainModel && tmuxName === TMUX_SESSION) {
+    let command: string | undefined
+    if (SHARED_TUI_SENDABLE_WITH_ARG.has(cmd) && args) {
+      if (cmd === '/effort' && !/^[a-z]+$/i.test(args)) { await replyToTg('沒送：effort 等級無效'); return true }
+      command = cmd + ' ' + args
+    } else if (cmd === '/codexgate') command = CODEX_GATE_TUI_CMD
+    else if (SHARED_TUI_SENDABLE.has(cmd) && !(cmd === '/resume' && args)) command = cmd
+    if (command) {
+      await runMainControl(mainModel, command, tmuxName, replyToTg, hooks)
+      return true
+    }
+  }
   // /codexgate — enable the Codex stop-time review gate on the attached
   // claude (types /codex:setup --enable-review-gate; TG commands can't
   // carry a colon). Busy-safe + verified in the background like /model.
@@ -1322,8 +1375,8 @@ export async function forwardSharedTuiSlash(
   }
 
   if (SHARED_TUI_SENDABLE.has(cmd)) {
-    // /resume with an argument needs Phase-3's resumePickerInlineSwitch (which
-    // drives the picker by tmux arrow keys to reach a specific session).
+    // /resume with an argument goes through resumeSessionSwitch (WO-215: by id; which
+    // types /resume <session-id>, then checks the main lanes registers).
     // The bare send-keys path here only types the command literally — it can't
     // navigate the picker and silently drops the UUID/number arg. Fall through
     // so handleControlSlash's /resume <id> branch gets it. (Joey 2026-05-26 msg
@@ -1366,19 +1419,20 @@ export async function forwardSharedTuiSlash(
         // 2026-07-10: "選單要能看出目前是哪個模型").
         const isFixed = tmuxName === TMUX_SESSION
         const cbSuffix = isFixed ? '' : `@${tmuxHash6(tmuxName)}`
-        const current = detectCurrentModel(projectsDirOverride, tmuxName)
-        const curNorm = current ? normalizeModelId(current.id) : null
+        const ctl = isFixed ? mainModel : undefined
+        const observed = await ctl?.current()
+        const current = ctl ? (observed && { id: observed.id, source: '主對話最後一次換模型的紀錄' }) : detectCurrentModel(projectsDirOverride, tmuxName)
         const keyboard: InlineButton[][] = modelChoices().map(c => {
-          const isCur = curNorm !== null && c.value !== 'default' && normalizeModelId(c.value) === curNorm
+          const isCur = observed ? matchesModel(c.value, observed) : !!current && c.value !== 'default' && normalizeModelId(c.value) === normalizeModelId(current.id)
           return [{ text: isCur ? `✅ ${c.label}（目前）` : c.label, callback_data: `model:${c.value}${cbSuffix}` }]
         })
         const curLine = current
           ? `目前模型：\`${current.id}\`（${current.source}）\n`
-          : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
+          : ctl ? '目前模型：主對話尚無換模型成功紀錄\n' : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
         await replyToTg(
           '🎛️ 點一個模型切換（或手動 `/model <id>`）：\n' +
             curLine +
-            '⚠️ claude 的 /model 會把選擇存成「全域預設」— 這台機器所有 agent 下次重啟都會用它（有 --model pin 的除外）。',
+            (ctl && isModelScopeSession() ? '這次選擇只套用於主對話。' : '⚠️ claude 的 /model 會把選擇存成「全域預設」— 這台機器所有 agent 下次重啟都會用它（有 --model pin 的除外）。'),
           { keyboard },
         )
         return true
@@ -1776,53 +1830,31 @@ export function currentSessionId(projectsDirOverride?: string): string | null {
  * (pid 31042 → 31042 across switch). Daemon's MCP transport remains
  * connected; in-flight messages don't drop.
  */
-export async function resumePickerInlineSwitch(pickerIdx: number, tmuxOverride?: string): Promise<void> {
+/** WO-215 (Chiron 01:47Z): switch the TUI in `tmuxName` to session `sessionId` with Claude Code's own `/resume <session-id>` (code.claude.com
+ *  commands: "Resume a conversation by ID or name"), not by counting picker rows: the picker's order is not ours (`/resume 423643a9` opened
+ *  e19b6246). It interrupts what is running first (Joey 2026-05-25 msg 1572: a /resume press means switch now). For this agent's own main (no
+ *  tmuxOverride, lanes on): M1 holds its offers meanwhile, so what waits goes to the session switched to; and the switch is done only when the main
+ *  lanes registers is `sessionId` (its SessionStart, source resume, in the same process). ok: true / false (`now` = the session registered instead) /
+ *  null (cannot tell: lanes off, or another agent's TUI) */
+export async function resumeSessionSwitch(sessionId: string, tmuxOverride?: string, readMain: () => string | null = mainSessionId): Promise<{ ok: boolean | null; now: string | null }> {
   const tmuxName = tmuxOverride ?? TMUX_SESSION
-
-  // Proactive cleanup instead of fragile pane-text busy-detection.
-  // Joey 2026-05-25 (msg 1572): "他們會常常改字吧？為何不就把它打斷就好了？"
-  // — busy-detection by regex on claude TUI output broke when claude
-  // changed its completion-marker format (`✻ Crunched for X` was past-tense
-  // history but my regex treated it as active). Cleaner approach: when the
-  // user clicks a /resume button they explicitly want to switch — interrupt
-  // whatever's in progress and drive the picker. Any mid-turn response is
-  // acceptable collateral; user can re-ask after switch.
-  //
-  // Sequence: Escape (dismiss any open dialog/picker) → wait → Ctrl-C
-  // (interrupt any active turn) → wait → drive picker.
-  await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
-  await new Promise(r => setTimeout(r, 200))
-  await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'C-c'])
-  await new Promise(r => setTimeout(r, 600))
-
-  await tmuxSendKeys('/resume', tmuxName)
-
-  let pickerOk = false
-  for (let attempt = 0; attempt < 6; attempt++) {
-    await new Promise(r => setTimeout(r, 500))
-    if (await isPickerOpen(tmuxName)) { pickerOk = true; break }
-  }
-  if (!pickerOk) {
+  const own = !tmuxOverride && !!readMain()
+  const wait = (ms: number) => new Promise(r => setTimeout(r, ms))
+  if (own) holdMainOffers(30_000)
+  try {
     await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
-    throw new Error('picker failed to open after /resume (3s timeout) — Escape sent for safety')
-  }
-
-  for (let i = 0; i < pickerIdx; i++) {
-    await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Down'])
-    await new Promise(r => setTimeout(r, 100))
-  }
-  await new Promise(r => setTimeout(r, 200))
-  await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Enter'])
-
-  for (let attempt = 0; attempt < 4; attempt++) {
-    await new Promise(r => setTimeout(r, 500))
-    if (!(await isPickerOpen(tmuxName))) return
-  }
-  await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'Escape'])
-  throw new Error(
-    'picker still open 2s after Enter — sent Escape for cleanup. Resume may have not completed.'
-  )
+    await wait(200)
+    await runCommand(['tmux', 'send-keys', '-t', tmuxName, 'C-c'])
+    await wait(600)
+    await tmuxSendKeys(`/resume ${sessionId}`, tmuxName)
+    if (!own) return { ok: null, now: null }
+    for (let i = 0; i < 30; i++) { await wait(500); if (readMain() === sessionId) return { ok: true, now: sessionId } }
+    return { ok: false, now: readMain() }
+  } finally { if (own) holdMainOffers(0) }
 }
+/** WO-215 (2): a switch the main did not take is not reported as done */
+export const resumeNotTaken = (target: string, now: string | null): string =>
+  `⚠️ 沒切成 \`${target.slice(0, 8)}\`：主線現在是 ${now ? `\`${now.slice(0, 8)}\`` : '（還沒登記）'}。其他都沒動；用 /resume_list 再選一次。`
 
 // ---- /resume_previous chain (walk-back history) --------------------------
 //
@@ -2080,6 +2112,7 @@ async function daemonStatus(httpPort: string): Promise<string> {
 export type InlineButton = { text: string; callback_data: string }
 
 export type ReplyOptions = {
+  wait?: ControlWait
   /**
    * Inline keyboard. Outer array = rows (TG max 100 rows; DC max 5 rows of 5).
    * Inner array = buttons in that row. server.ts callers translate to the
@@ -2104,12 +2137,16 @@ export async function handleControlSlash(
   replyToTg: (msg: string, opts?: ReplyOptions) => Promise<void>,
   hooks?: ClearHooks,   // Onsen step 2 (WO-142): /clear draws Joey's restart line first
 ): Promise<boolean> {
-  if (!isControlEnabled()) return false
   const trimmed = text.trim()
   if (!trimmed.startsWith('/')) return false
   const [rawCmd, ...rest] = trimmed.split(/\s+/)
   const cmd = rawCmd.toLowerCase()
   const args = rest.join(' ').trim()
+  if (!isControlEnabled() && !(cmd === '/model' && args && mainModel)) {
+    if (cmd !== '/model' || !mainModel) return false
+    await replyToTg(withModelRetry('沒送：找不到主對話 tmux pane', args))
+    return true
+  }
 
   const tryRun = async (label: string, fn: () => Promise<void>): Promise<void> => {
     try { await fn() } catch (err) {
@@ -2244,19 +2281,13 @@ export async function handleControlSlash(
       )
       return true
     }
-    // Picker re-sorts on each invocation; target's picker index equals
-    // chain.length - 1 because:
-    //   - all chain.length prior visits sit at the top of mtime-DESC
-    //   - BUT picker excludes the current session (= chain[last])
-    //   - so the remaining chain.length-1 prior visits occupy picker
-    //     indices 0..chain.length-2
-    //   - target = next non-visited = picker idx chain.length - 1
-    const targetPickerIdx = chain.ids.length - 1
     chain.ids.push(targetSession.id)
     chain.ts = Date.now()
 
     await tryRun('resume_previous (chain walk-back)', async () => {
-      await resumePickerInlineSwitch(targetPickerIdx)
+      // WO-215: by the session's id, checked against the main lanes registers after the switch
+      const r = await resumeSessionSwitch(targetSession.id)
+      if (r.ok === false) { await replyToTg(resumeNotTaken(targetSession.id, r.now)); return }
       saveResumeChain(chain)
       await replyToTg(formatResumeReply({
         header: `↩️ walk-back step ${chain.ids.length - 1}`,
@@ -2319,11 +2350,10 @@ export async function handleControlSlash(
       return true
     }
     const target = sessions[targetIdx]
-    await tryRun('resume via picker (tmux inline-switch)', async () => {
-      // Picker excludes current (= sessions[0]) → list idx N maps to
-      // picker idx (N - 1). targetIdx ≥ 1 guaranteed by the
-      // "already the current session" early-return above.
-      await resumePickerInlineSwitch(targetIdx - 1)
+    await tryRun('resume by session id (tmux inline-switch)', async () => {
+      // WO-215: by the session's id, checked against the main lanes registers after the switch
+      const r = await resumeSessionSwitch(target.id)
+      if (r.ok === false) { await replyToTg(resumeNotTaken(target.id, r.now)); return }
       // Explicit pick resets walk-back chain to start fresh from this session.
       saveResumeChain({ ids: [target.id], ts: Date.now() })
       await replyToTg(formatResumeReply({

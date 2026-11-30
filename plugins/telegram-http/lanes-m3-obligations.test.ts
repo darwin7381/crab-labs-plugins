@@ -364,7 +364,7 @@ test('002j P24 / 002k C4, 002q B09: a peer\'s request handed to the main: the ro
   await L.mainSentTo('eve', 'adam#t-unrelated', null, '')                                    // another thread, no text: nothing closes
   expect(obs(p.id).find(o => o.id === owed.id).state).toBe('open')
   await L.mainSentTo('eve', E().get(p.id)!.thread, null, '可以，週五前給你', '70099')
-  expect(obs(p.id).find(o => o.id === owed.id)).toMatchObject({ state: 'met', by: 'main (thread)', ref: '70099' })
+  expect(obs(p.id).find(o => o.id === owed.id)).toMatchObject({ state: 'met', by: 'send_to_agent (thread)', ref: '70099' })
   expect((E().get(p.id)!.main_sends as any[]).at(-1)).toMatchObject({ to: 'eve', ref: '70099', delivered: true, matched: 'thread' })   // 002r (C07): which message kept the promise
 })
 
@@ -462,7 +462,7 @@ test('002s C07: a message keeps an answer the main owes, never a commitment: the
   E().open('ev-s3-ans', { class: 'peer', owner: 'main', thread: 'adam#t-s3', obligations: [{ kind: 'peer', level: 'answer', owner: 'main', to: 'frank', what: 'bulk 端點週五前能有嗎', due_at: Date.now() + 1_800_000 }] })
   E().open('cm-s3s3s3', { class: 'peer', owner: 'main', thread: 'adam#t-s3', obligations: [{ kind: 'peer', level: 'commitment', owner: 'main', to: 'frank', what: '/v2/orders/bulk 週五前上線' }] })
   await L.mainSentTo('frank', 'adam#t-s3', null, '可以，週五前上線。', '7302', true)
-  expect(ob('ev-s3-ans', 'peer')).toMatchObject({ level: 'answer', state: 'met', by: 'main (thread)', ref: '7302' })
+  expect(ob('ev-s3-ans', 'peer')).toMatchObject({ level: 'answer', state: 'met', by: 'send_to_agent (thread)', ref: '7302' })
   expect(ob('cm-s3s3s3', 'peer')).toMatchObject({ level: 'commitment', state: 'open' }); expect(E().get('cm-s3s3s3')!.state).toBe('open')
   expect(await L.callMainTool('commitment_done', { commitment_id: 'cm-s3s3s3' }, mainSid)).toContain('marked done')
   expect(await L.callMainTool('commitment_done', { commitment_id: id }, mainSid)).toContain('marked done')
@@ -555,7 +555,7 @@ test('002l D16, PL2 G06 / B02 / E01: the main\'s reply is a request against the 
   await L.mainSentTo('eve', null, null, '還在確認', '7001', false)
   expect(owed().state).toBe('open')                                                           // not delivered: still owed
   await L.mainSentTo('eve', null, null, '可以，週五前給你', '7002', true)
-  expect(owed()).toMatchObject({ state: 'met', by: 'main', ref: '7002' })
+  expect(owed()).toMatchObject({ state: 'met', by: 'send_to_agent', ref: '7002' })
   expect(E().get(p.id)!.main_sends.map((x: any) => x.ref)).toEqual(['1015', '7001', '7002'])
   M1joey: {
     const meta = { chat_id: '1', message_id: '1020', user: 'joey_lab' }
@@ -753,7 +753,7 @@ test('scheduler receipt (1.36.2): a command the guard refuses completes nothing,
 // ------------------------------------------------------------------ PL1 (AUD): one store of "what happened". Every inbound event has an M3 record, whatever its route;
 // what the main must know is a field of that record; the ledger is an audit log that no view reads.
 const digestNow = () => { const d = L.__digest(); if (d) L.__journal().write('msg', `dg-pl1-${Date.now()}-${Math.random()}`, 'done', { kind: 'digest', events: d.fields.events }); return d?.text ?? '' }
-test('PL1 B04, T1-R P-201, T2-R E2/E11, T3-R E9: a no_reply notice is an M3 record (owner router, nothing owed) in the digest and the activity list; one answering our thread says so', async () => {
+test('PL1 B04, T1-R P-201, T2-R E2/E11, T3-R E9: a no_reply notice is in the digest and activity list, and an answer also reaches the lane that asked', async () => {
   digestNow()
   const d = await L.routeEvent(mk('eve', 'FYI：P-201 週五 09:00 上線，你那邊不用動。', { no_reply: true }))
   expect(d).toMatchObject({ rule: 'mesh-no-reply', target: 'ledger' })
@@ -764,9 +764,13 @@ test('PL1 B04, T1-R P-201, T2-R E2/E11, T3-R E9: a no_reply notice is an M3 reco
   const p = await start(mk('eve', '你們 mock-api 的 p95 現在多少？'))                         // a question of ours goes out on the lane's thread ...
   await call(p.tok, 'reply_agent', { line: 'call', because: 'test (the call line)', to: 'eve', text: '1.2s' }); await call(p.tok, 'notify_joey', { outcome: 'normal', text: 'Eve 問 p95，回 1.2s' }); await end(p.lane)
   const th = E().get(p.id)!.thread
-  await L.routeEvent(mk('eve', '收到，謝謝（不用回）', { no_reply: true, thread: th, hop: 2 }))   // ... and her no_reply answer on it
-  expect(E().get(`mesh-m3-${n}`)).toMatchObject({ owner: 'router', answers: p.lane, thread: th, lane: p.lane })
-  expect(digestNow()).toContain('收到，謝謝')
+  const answer = mk('eve', '收到，謝謝（不用回）', { no_reply: true, thread: th, hop: 2 })
+  expect(await L.routeEvent(answer)).toMatchObject({ rule: 'mesh-no-reply', target: 'lane', lane: p.lane })
+  expect(E().get(answer.id)).toMatchObject({ owner: 'router', answers: p.lane, thread: th, lane: p.lane, obligations: [] })
+  expect(rows().filter(r => r.event === answer.id && r.kind === 'fyi')).toMatchObject([{ lane: 'router', thread: th, refs: { answers: p.lane } }])
+  expect(L.activityList(undefined)).toContain('收到，謝謝')
+  expect(await until(() => L.__runTok(p.lane)?.evId === answer.id)).toBe(true)
+  await end(p.lane)
 })
 
 test('PL1 B02, E01, G03 e2, T6-R E1: the must-know mark of a critical alert is a field of its record, and the digest renders it from that field', async () => {

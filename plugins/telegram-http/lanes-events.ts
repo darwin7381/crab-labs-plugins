@@ -26,7 +26,7 @@ export type Ob = { id: string; kind: ObKind; level: string; state: ObState; by?:
   /** WO-128: a hand-over that can wait (a decision card): the main's, but no M1 item and no due time until it is woken (`woke`: urgent | due); `card`: the
    *  hand-over is a decision card's (not listed in open-handoffs.md: the mailbox is the list) */
   defer?: boolean; woke?: 'urgent' | 'due' | 'batch'; woke_at?: string; card?: boolean      // WO-137 甲: `batch` = the batch wake's own obligation
-  due_at?: number; ring?: boolean; rang?: boolean; told?: boolean; to?: string; run_id?: string; item?: string; handoff?: string; cls?: string; what?: string; req?: string; sent?: string
+  due_at?: number; ring?: boolean; rang?: boolean; told?: boolean; to?: string; run_id?: string; item?: string; handoff?: string; cls?: string; what?: string; req?: string; mail_id?: string; sent?: string
   /** the delivery that met it (message id, btcc id, the scheduler's answer); why the last delivery failed; the outcome a joey line was met with; the event a merged one went into */
   ref?: string; failed?: string; outcome?: Outcome; into?: string
   /** 1.41.1: a scheduler receipt recorded met on a refusal, owed again since this boot (lanes.ts restoreReceipts) */
@@ -225,7 +225,7 @@ export function createEvents(J: Journal, changed?: () => void) {
     // lane's reply becomes its own line (`message`, still met), and a new answer to that peer is owed below like any other.
     if (h.request) for (const o of [...obs]) if (o.kind === 'peer' && o.level === 'answer' && o.state === 'met' && (o.owner ?? 'lane') === 'lane' && o.by === 'reply_agent') {
       o.level = 'message'
-      obs.push({ id: obId('peer'), kind: 'peer', level: 'answer', to: o.to, state: 'open', ...(o.req ? { req: o.req } : {}) })
+      obs.push({ id: obId('peer'), kind: 'peer', level: 'answer', to: o.to, state: 'open', ...(o.req ? { req: o.req } : {}), ...(o.mail_id ? { mail_id: o.mail_id } : {}) })
     }
     for (const o of obs) if (owing(o) && (o.owner ?? 'lane') === 'lane' && o.kind !== 'main') {
       o.state = 'handed'; delete o.prev

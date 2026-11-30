@@ -155,6 +155,8 @@ def main():
         body['reason'] = str(p.get('reason') or '')
     if ev == 'Stop':
         body['phase'] = 'check'
+        body['stop_hook_active'] = p.get('stop_hook_active') is True
+        body['task_list_id'] = os.environ.get('CLAUDE_CODE_TASK_LIST_ID', '')
     r = post(body, 1.2 if ev == 'SessionEnd' else 10)
     if ev == 'SessionStart' and r.get('additionalContext'):
         out({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': r['additionalContext']}})
@@ -187,6 +189,8 @@ def main():
         held = r.get('block') or aid('main-memory-gate.py', 'reason', p, r.get('turn') or {}, r.get('proposals') or [], bool(r.get('curator'))) \
             or aid('main-answered-gate.py', 'reason', p, r.get('items') or [], r.get('outputs') or [], r.get('turn') or {}, r.get('context'))
         if held:
+            # Older daemons run the Stop check again for every phase except final.
+            post({'event': 'StopHeld', 'prompt_id': body['prompt_id'], 'session_id': body['session_id'], 'pid': body['pid']}, 1.2)
             out({'decision': 'block', 'reason': held})
             return
         body['phase'] = 'final'

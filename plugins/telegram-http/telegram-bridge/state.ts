@@ -18,7 +18,7 @@ import { join } from 'node:path'
 
 export type SentRec = { member: string; chat: string; text: number[]; files: number[]; label: string | null; at: number }
 export type ActionRec = { member: string; chat: string; msgs: number[]; text: string; at: number; done?: boolean }
-export type KeyRec = { member: string; action: string; option: string; label: string; at: number }
+export type KeyRec = { member: string; action: string; option: string; label: string; at: number; recipient?: string; used?: boolean }
 export type Progress = { text: number[]; files: number[] }
 export type RetryRec = { item: any; attempt: number; due: number; progress: Progress; lastError: string }
 export type ReportRec = { message_id: string; body: Record<string, unknown>; tries: number; due: number }

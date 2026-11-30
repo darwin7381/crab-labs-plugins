@@ -154,6 +154,10 @@ Other fields: `pid`, `session_id`, `transcript_path` (read for one question only
 prompt whose Stop made it idle (a later event of that prompt re-opens the turn; see "A turn ends at its last Stop"). `owed_hold` (the prompt) and
 `owed_events` (002q): the turn that the Stop check held because it still owed Joey a line, and those events (see "The main's Stop" below).
 
+A blocked Stop sets `stop_held` on the open turn. Until the next main hook event, idle readings must span
+`LANES_MAIN_IDLE_AFTER_HOLD_MS` (default 120,000 ms) to close that turn as interrupted. Fresh screen evidence
+of an interruption still closes it immediately.
+
 With no live gen, a registry change or the five-second tick can register the status source's main with `source: 'adopt'`.
 Its session must be expected and its OS process start must match the registry file. After 60 seconds of disagreement,
 Joey gets the agent, session, pid and reason once. Registering a live gen rearms the notice.
@@ -172,7 +176,7 @@ reads it: the Stop check's hold (step 2 below), the last-words check's `context`
 that took in nothing the owed hold asked nothing, mark_no_reply marked nothing, and the reply and the send met nothing (gap 8). The work is cleared at a
 `SessionStart` with source `clear` (the new session never saw it: inventory 24a), and when the gen ends.
 
-**The main's Stop** (`POST /lanes/main-event`, `phase: check`, then `phase: final` when nothing held the turn). The daemon's answer to a check, in order:
+**The main's Stop** (`POST /lanes/main-event`, `phase: check`, then a separate `StopHeld` event when blocked or `phase: final` when allowed). The daemon's answer to a check, in order:
 1. Items still queued are pulled into the turn: `block` 「這一輪先不要結束。…」 with them (M1).
 2. 002q (H06), 002w (B): **the turn still owes what it works on.** The events of `turnWork` (above) on which the main still owes (`events.mainObs`, the
    question `openObs` asks of a lane): a `joey` line, a peer's `answer` or a `receipt`, `handed` to it (Joey's own message to the main, a hand-over,
@@ -585,7 +589,7 @@ What the hook sends to `POST /lanes/main-event`:
 - PostToolUse of every tool: `tool_input` (each string cut to 3000 characters; `to`, `reply_to`, `text` for reply / send_to_agent), `tool_response`
   (as text, cut to 20000) and `tool_error`. The daemon keeps the running turn's calls (the last 40) for the summary gate;
 - StopFailure: `reason`, which is `last_assistant_message`;
-- Stop: `phase: "check"` first, then `phase: "final"` when nothing holds the turn.
+- Stop: `phase: "check"` first, then a separate `StopHeld` event when blocked or `phase: "final"` when allowed.
 
 What the daemon answers besides:
 - PreToolUse of the `reply` tool and the Stop check: `turn` = `{prompt_id, started_at, prev_started_at, items, calls}`: the running turn's prompt,

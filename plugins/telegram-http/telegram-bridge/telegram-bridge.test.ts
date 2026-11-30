@@ -212,6 +212,14 @@ describe('the bridge, end to end against the fakes', () => {
     expect(onsen.bad).toEqual([])
   }, T)
 
+  test('the bridge preserves the addressed bot on an incoming model command', async () => {
+    const text = '/model@other_bot opus'
+    const mid = tg.text(TOK.alpha, JOEY, text, { entities: [{ type: 'bot_command', offset: 0, length: '/model@other_bot'.length }] })
+    const written = () => onsen.messages.find(m => m.client_msg_id === String(mid))
+    await until(() => !!written(), 3000, 'addressed command written')
+    expect(written()).toMatchObject({ member: 'alpha', kind: 'command', text })
+  }, T)
+
   test('/start answered here; /status written as a command; a stranger gets a pairing code and nothing is written', async () => {
     const before = onsen.messages.length
     tg.text(TOK.alpha, JOEY, '/start')

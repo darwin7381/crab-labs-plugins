@@ -19,6 +19,7 @@ export type MailEvent = {
   meta: Record<string, string>; notif: { method: string; params: { content: string; meta: Record<string, string> } }
   line: 'mail'; no_reply: true; verified: true
   mail_id: number; lane: string | null; thread: string | null; title: string; ref: string | null
+  mail_from?: string; mail_no_reply?: boolean
   decision?: string; note?: string | null; card?: Record<string, unknown>
   deadline?: string; decide?: string; overdue?: boolean
 }
@@ -49,12 +50,25 @@ function build(kind: MailEventKind, id: string, text: string, fields: Omit<MailE
     line: 'mail', no_reply: true, verified: true, ...fields }
 }
 
+/** The decision notification itself is always no_reply. Only the original mail and its accepted card speak for the sender. */
+export function cardNeedsNoReply(card: Record<string, unknown> | undefined, mailNoReply: boolean, decision?: string, note?: string | null): boolean {
+  if (!card) return false
+  // Read instructions in the recommendation and next action. A question or a quotation in the facts cannot waive an answer.
+  const saysNoReply = (v: unknown) => typeof v === 'string' && v.split(/[。；;！!\n]/).some(part =>
+    /^(?:不攔[，,]?就)?(?:不用|不必|無需)回(?:信|覆)?$/.test(part.trim()) || part.trim() === 'no_reply')
+  if (mailNoReply || saysNoReply(note)) return true
+  if (decision === 'changed' || decision === 'declined') return false
+  return card.no_reply === true || saysNoReply(card.recommend) || saysNoReply(card.then) || saysNoReply(card.decide)
+}
+
 /** d = BTCC's answer to POST /{id}/decide */
 export function decisionEvent(d: any): MailEvent {
   const lane = d.lane ?? null, thread = d.thread ?? null
+  const waived = cardNeedsNoReply(d.card, !d.from_lane && d.no_reply === true, d.decision, d.note)
   const text = `〔信箱｜主線的決定〕#${d.id}「${d.title ?? ''}」：${decisionWords(String(d.decision), d.note)}。`
-    + (lane ? `交給 ${lane}${thread ? `（${thread}）` : ''} 照這個決定做完：回信、勾掉、補紀錄，向 Joey 回報一次。` : '照這個決定做完。')
+    + (lane ? `交給 ${lane}${thread ? `（${thread}）` : ''} 照這個決定做完：${waived ? '不用回信，' : '回信、'}勾掉、補紀錄，向 Joey 回報一次。` : waived ? '照這個決定做完，不用回信。' : '照這個決定做完。')
   return build('mail_decision', `mail-decision-${d.id}`, text, { mail_id: Number(d.id), lane, thread, title: String(d.title ?? ''), ref: d.ref ?? null,
+    ...(d.from && !d.from_lane ? { mail_from: String(d.from), mail_no_reply: d.no_reply === true } : {}),
     decision: String(d.decision), note: d.note ?? null, card: d.card ?? {} })
 }
 

@@ -1,9 +1,11 @@
 // Onsen (WO-139): the chat_history tool's definition, shared by the main's Telegram server (server.ts) and every lane (lanes.ts LANE_TOOLS).
-// A definition only: the query itself is onsen-client.ts (OnsenClient.queryHistory), handed to lanes.ts through LanesDeps.chatHistory.
+// OnsenClient in onsen-client.ts uses this definition to validate arguments before looking up history for either caller.
+
+export const HISTORY_ID_HINT = '標籤上的 message_id 用純數字或 tg:N，清單上的 Onsen 編號用 #N'
 
 export const CHAT_HISTORY_TOOL = {
   name: 'chat_history',
-  description: '查之前講過什麼：你和 Joey 在這裡的每一則問答（他說的、你回的、分身推的）都在 Onsen。不帶參數是最新 20 則；limit 指定幾則；since／until 看一段時間；q 搜內容；id 取某一則全文（Onsen 編號或那一則標籤上的 message_id 都可以）。這裡只有講過的話；你做了什麼（工具呼叫、改了哪些檔、指令的輸出）不在這裡，在 session 紀錄（~/.claude/projects/<工作區>/<session 編號>.jsonl）。先查這裡，查不到才去翻 session 紀錄。不用請 Joey 再貼一次。',
+  description: `查之前講過什麼：你和 Joey 在這裡的每一則問答（他說的、你回的、分身推的）都在 Onsen。不帶參數是最新 20 則；limit 指定幾則；since／until 看一段時間；q 搜內容；id 取某一則全文（${HISTORY_ID_HINT}）。這裡只有講過的話；你做了什麼（工具呼叫、改了哪些檔、指令的輸出）不在這裡，在 session 紀錄（~/.claude/projects/<工作區>/<session 編號>.jsonl）。先查這裡，查不到才去翻 session 紀錄。不用請 Joey 再貼一次。`,
   inputSchema: {
     type: 'object',
     properties: {
@@ -11,10 +13,39 @@ export const CHAT_HISTORY_TOOL = {
       since: { type: 'string', description: '從什麼時候起：ISO 時間，或往回算的相對時間（30m、2h、3d）' },
       until: { type: 'string', description: '到什麼時候：ISO 時間或相對時間' },
       q: { type: 'string', description: '搜內容（文字）' },
-      id: { type: 'string', description: '取某一則全文：Onsen 編號，或那一則標籤上的 message_id（tg:2166 或 2166）' },
+      id: { type: 'string', description: '3114 或 tg:3114 查指定聊天的 message_id，#47192 查 Onsen 編號（也接受 onsen:N、form-N）' },
       chat: { type: 'string', description: '哪個聊天（標籤上的 chat_id）；不填 = 你和 Joey 的私訊' },
     },
   },
+}
+
+const historyParams = Object.keys(CHAT_HISTORY_TOOL.inputSchema.properties)
+
+// Allow a single missing, extra, substituted or transposed letter in a suggestion.
+function closeSpelling(name: string, param: string): boolean {
+  if (!name || Math.abs(name.length - param.length) > 1) return false
+  if (name.length === 1 && param.length === 1) return name === param
+  let i = 0
+  while (i < name.length && name[i] === param[i]) i++
+  if (name.length < param.length) return name.slice(i) === param.slice(i + 1)
+  if (name.length > param.length) return name.slice(i + 1) === param.slice(i)
+  if (name.slice(i + 1) === param.slice(i + 1)) return true
+  return name[i] === param[i + 1] && name[i + 1] === param[i] && name.slice(i + 2) === param.slice(i + 2)
+}
+
+function historyParamHint(supplied: string): string {
+  const name = supplied.toLowerCase()
+  if (name === 'query' || name === 'text') return '搜內容用 q'
+  if (name === 'chat_id') return '指定聊天用 chat'
+  const close = historyParams.filter(param => closeSpelling(name, param))
+  return close.length === 1 ? `你可能要用 ${close[0]}` : '沒有明確相近的參數'
+}
+
+export function historyParamError(args: object): string | undefined {
+  const unknown = Object.keys(args).filter(name => !historyParams.includes(name))
+  if (!unknown.length) return
+  const issues = unknown.map(name => `${JSON.stringify(name)} 不是參數，${historyParamHint(name)}`)
+  return `${issues.join('，')}（本次未查詢，chat_history 可用參數為 ${historyParams.join('、')}）。`
 }
 
 // WO-153 (Chiron): close a page form the agent sent (Onsen POST /forms/close, the daemon's own mesh credential). The main's server (server.ts) and every lane

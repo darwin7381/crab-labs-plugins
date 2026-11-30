@@ -363,6 +363,10 @@ test('WO-128 #6: open-handoffs.md lists no cards (can wait or not, a lane item o
 // 1.41.0 final (Chiron on the ticket, 2026-11-24 13:00Z, 二): a mail-lane card with urgent_because wakes the main by itself (it no longer asks for handoff_main);
 // handoff_main stays for 「這一趟自己出了狀況、要整件交回」 (after a card that can wait: wakes the matter; after one that cannot: one more item of its hand-over)
 test('WO-128: the mail lane\'s card that can wait needs no hand-over (the lane stop does not ask; its line to Joey is the decision run\'s); one with urgent_because wakes the main by itself (no handoff_main asked; urgent_handoff); handoff_main after either still reaches the main; the 300 s count starts at the wake', async () => {
+  // Keep a live main in its own turn so the urgent card stays queued until after the deadline.
+  const m0 = await mainUp(), prompt = 'p-128-mail-card'
+  await m0.hook('UserPromptSubmit', { prompt_id: prompt })
+  L.dueTick()    // record the main's recovery before the card's due clock starts
   const k = sent.length, w0 = wakes().length
   const w = await start(reminder())
   await call(w, 'mailbox_open', { id: 8821 })
@@ -397,10 +401,9 @@ test('WO-128: the mail lane\'s card that can wait needs no hand-over (the lane s
   expect(ob(w3.id, 'main')).toMatchObject({ state: 'open', defer: true, woke: 'urgent' })
   await call(w3, 'receipt', { outcome: 'done', happened: '1 封', did: '附卡、交主線', promised: '無', needs_main: '#8825' })
   await end(w3)
-  L.dueTick(o.due_at + 1); await sleep(20)                                                             // no main: 300 s after the wake, one push as for any hand-over
-  // (WO-201: the main record of an earlier test is still idle here (gen of a /clear session), so the main can act: the push stands)
+  L.dueTick(o.due_at + 1); await sleep(20)
   expect(sent.slice(k).filter(s => s.text.includes('原本交給主線處理') && s.text.includes('#8823')).length).toBe(1)
-  const m0 = await mainUp()
+  await m0.hook('Stop', { prompt_id: prompt, phase: 'final' })
   expect(await until(() => wakes().length > w0)).toBe(true)
   expect(wakes().slice(w0)[0]).toMatchObject({ cause: 'urgent_handoff', event: w2.id })
   await m0.kill()

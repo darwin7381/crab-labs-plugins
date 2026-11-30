@@ -22,7 +22,8 @@ import { richToMarkdown } from '../rich-inbound.ts'
 import type { Agent } from './agent.ts'
 import { chatWrite, isGroup, messageKey, telegramMentions } from './groups.ts'
 import { errCode, errSaid, retryable, type Answer, type OnsenClient } from './onsen.ts'
-import type { StateStore } from './state.ts'
+import { SEND_NOW } from '../control-wait.ts'
+import type { KeyRec, StateStore } from './state.ts'
 import { approvals, dmCommandGate, doneApproval, gate, mayAct, pairingText, PAIRED_TEXT } from './tg-access.ts'
 import { displayName, mediaKindLabel, metaExcerpt, safeName } from './tg-format.ts'
 import { errText, TgError } from './tg.ts'
@@ -45,7 +46,7 @@ export type PollerDeps = {
   now?: () => number
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
   /** a button press: the Action and option behind its key (outbound.ts keeps them) */
-  buttonKey?: (key: string) => { member: string; action: string; option: string; label: string } | null
+  buttonKey?: (key: string) => KeyRec | null
   /** the endpoint list must be sent again (a write answered 404 no_endpoint) */
   reRegister?: () => void
   /** the topic names seen (stage two) */
@@ -504,17 +505,22 @@ export class Poller {
     const mk = /^oa:([0-9a-z]+)$/.exec(data)
     const k = mk ? this.d.buttonKey?.(mk[1]!) : null
     if (!k || k.member !== a.member) { await answer(mk ? '這個按鈕已經不能用了' : undefined); return }
+    if (k.option === SEND_NOW) {
+      if (!k.recipient || uid !== k.recipient) { await answer('只有送這條指令的人可以按'); return }
+      if (k.used) { await answer('已經處理'); return }
+    }
     let ans: Answer
     try {
       ans = await this.d.onsen.req('POST', `/bridge/actions/${encodeURIComponent(k.action)}/resolve`, { client_user_id: uid, option: k.option, at: new Date(this.now()).toISOString() })
     } catch (err) { this.d.log('warn', `${a.member}: resolving Action ${k.action}: ${errText(err)}`); await answer('Onsen 連不上，沒有送出；稍後再按一次'); return }
     if (ans.status >= 200 && ans.status < 300) {
       this.d.log('info', `${a.member}: Action ${k.action} answered ${k.option} by tg:${uid}`)
+      if (k.option === SEND_NOW) { k.used = true; this.d.state.dirty() }
       await answer(`已送出：${k.label}`); return
     }
     const code = errCode(ans)
     this.d.log('warn', `${a.member}: resolving Action ${k.action} with ${k.option}: HTTP ${ans.status} ${code} ${errSaid(ans)}`)
-    await answer(ans.status === 409 ? '已經有人回答了，或它已經不在了' : ans.status === 403 ? '你不能回答這一件' : retryable(ans) ? 'Onsen 連不上，沒有送出；稍後再按一次' : `沒有送出（${code || ans.status}）`)
+    await answer(ans.status === 409 ? (k.option === SEND_NOW ? '已經處理' : '已經有人回答了，或它已經不在了') : ans.status === 403 ? '你不能回答這一件' : retryable(ans) ? 'Onsen 連不上，沒有送出；稍後再按一次' : `沒有送出（${code || ans.status}）`)
   }
 
   /** /telegram:access paired someone: "Paired! Say hi to Claude." (server.ts checkApprovals) */

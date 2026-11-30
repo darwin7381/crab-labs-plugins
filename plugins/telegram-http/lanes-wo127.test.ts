@@ -545,7 +545,9 @@ test('WO-127: the fleet router has the mail rule; a router.json that predates it
   } finally { srv.close() }
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
   expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, btcc, openBy: 'lane', lane }, false)")      // the lane's card, its id back to the router
-  expect(src).toContain("if (checked && r.status === 200) await Lanes.noteMainMailChecked(Number(checked[1]))")                    // the main's check-off
+  expect(src).toContain('const laneMailBtcc = mainMailBtcc(btccMail, Lanes)')
+  const adapter = readFileSync(join(import.meta.dir, 'fleet-mail.ts'), 'utf8')
+  expect(adapter).toContain("if (checked && r.status === 200) await Lanes.noteMainMailChecked(Number(checked[1]))")                    // the main's check-off
   expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)")        // the four mailbox tools as before
 })
 

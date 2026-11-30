@@ -79,6 +79,12 @@ export type Cfg = {
   /** #dev items (Chiron mesh 13257): their own time limit (CODEX_RUNNER_DEV_TIMEOUT_S, 3600), the repo names that stand for a local path
    *  (CODEX_RUNNER_DEV_REPOS name=path,…; an absolute path to any local git repo works too), the throwaway PostgreSQL the brief names */
   devTimeoutMs: number; devRepos: Record<string, string>; devPg: string
+  /** the test bench a #dev item may use (Joey TG chiron:3105, Chiron mesh 14129: bench acceptance goes to Codex): its URL and the folder of its
+   *  identities' tokens, by absolute path (the child's HOME is Codex's own home, so ~ would not find them); unset → the brief names no bench */
+  devBench: string; devBenchTokens: string
+  /** every job's own tmux (Chiron mesh 14825): the real tmux the shim runs (CODEX_RUNNER_TMUX, else the first that exists; null: no shim),
+   *  and the folder under which each job gets its short TMUX_TMPDIR (CODEX_RUNNER_TMUX_ROOT, default /tmp) */
+  tmuxBin: string | null; tmuxRoot: string
   log?: (level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
@@ -125,6 +131,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     devTimeoutMs: num(env.CODEX_RUNNER_DEV_TIMEOUT_S, 3600) * 1000,
     devRepos: devRepos(env.CODEX_RUNNER_DEV_REPOS, home),
     devPg: (env.CODEX_RUNNER_DEV_PG || 'postgresql://postgres@127.0.0.1:55432').trim(),
+    devBench: (env.CODEX_RUNNER_DEV_BENCH || '').trim().replace(/\/+$/, ''), devBenchTokens: (env.CODEX_RUNNER_DEV_BENCH_TOKENS || '').trim().replace(/\/+$/, ''),
+    tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
     effort: effortOf(env.CODEX_RUNNER_EFFORT),
     // Chiron #200750 (11-27; Joey told, TG chiron:2929 and 2884): a #dev item thinks at max; ultra is accepted but not the default (its sharding
@@ -397,6 +405,59 @@ const alive = (pid: number | null | undefined): boolean => {
   const r = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' })
   return r.status === 0 && /codex/.test(r.stdout)
 }
+// ------------------------------------------------------------------ every job's own tmux (Chiron mesh 14825)
+// 11-29 01:51–02:0xZ (Hephaestus 14820, eslogger): a Codex test's `tmux kill-server` with no -S reached /private/tmp/tmux-501/default, the
+// one server every Mac mini agent runs in, a dozen times. Its own tmux wrapper had moved a too-long TMUX_TMPDIR to a /.vol path that tmux 3.6a
+// refuses, and tmux fell back to the default socket. So each job gets: a short TMUX_TMPDIR of its own (<root>/<label>), its TMPDIR inside it
+// (the temp paths a test makes stay short too), no TMUX, and the runner's tmux shim first on PATH, which adds -L <label> to a call that names
+// no socket. When the job ends, every tmux socket under its folder is killed by that absolute path and the folder removed: never a call that
+// could resolve to the default socket.
+const TMUX_CANDIDATES = ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux']
+export function tmuxBinOf(env: NodeJS.ProcessEnv): string | null {
+  const v = (env.CODEX_RUNNER_TMUX ?? '').trim()
+  if (v) return v.startsWith('/') && existsSync(v) ? v : null
+  return TMUX_CANDIDATES.find(p => existsSync(p)) ?? null
+}
+/** a job's tmux label and folder name: cx-<agent>-<job id>, letters, digits, - and _ only */
+export const tmuxLabel = (agent: string, id: string): string => `cx-${agent}-${id}`.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48)
+/** the shim the runner puts first on a job's PATH: a call with no -S / -L among tmux's own options (before the command) gets the job's label */
+export function tmuxShim(real: string): string {
+  const q = `'${real.replace(/'/g, `'\\''`)}'`
+  return ['#!/bin/sh',
+    '# codex-runner (Chiron mesh 14825): a Codex job\'s tmux never reaches the fleet\'s server. A call that names no socket with -S or -L',
+    '# before the command gets this job\'s label (CODEX_RUNNER_TMUX_LABEL); everything else goes to the real tmux unchanged.',
+    `real=${q}`,
+    'skip=',
+    'for a in "$@"; do',
+    '  if [ -n "$skip" ]; then skip=; continue; fi',
+    '  case "$a" in',
+    '    -S*|-L*) exec "$real" "$@" ;;',
+    '    -f|-c|-T) skip=1 ;;',
+    '    --) break ;;',
+    '    -*) ;;',
+    '    *) break ;;',
+    '  esac',
+    'done',
+    'exec "$real" -L "${CODEX_RUNNER_TMUX_LABEL:-cx-unlabelled}" "$@"', ''].join('\n')
+}
+/** the unix sockets under a folder (a few levels down: <dir>/tmux-<uid>/<name>, or where a test put one) */
+export function socketsUnder(dir: string, depth = 4): string[] {
+  const out: string[] = []
+  const walk = (d: string, left: number): void => {
+    let names: string[] = []
+    try { names = readdirSync(d) } catch { return }
+    for (const n of names) {
+      const p = join(d, n)
+      let st
+      try { st = lstatSync(p) } catch { continue }
+      if (st.isSocket()) out.push(p)
+      else if (st.isDirectory() && left > 0) walk(p, left - 1)
+    }
+  }
+  walk(dir, depth)
+  return out
+}
+
 const killGroup = (pid: number, sig: NodeJS.Signals): void => {
   try { process.kill(-pid, sig) } catch { try { process.kill(pid, sig) } catch {} }
 }
@@ -409,6 +470,8 @@ export class CodexRunner {
   private readonly puller: OnsenPuller
   private readonly obs: ObservationPut
   private procs = new Map<string, ChildProcess | null>()
+  /** the folder holding the tmux shim (first on every job's PATH); null: no real tmux found, no shim */
+  private shimDir: string | null = null
   private timers = new Set<ReturnType<typeof setTimeout>>()
   private reporting = new Set<string>()
   private stopped = false
@@ -465,6 +528,7 @@ export class CodexRunner {
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
     else this.log('info', this.cfg.codexHome ? `Codex runs with its own home ${this.cfg.codexHome} (HOME ${this.cfg.childHome})` : 'Codex runs with the inherited home (CODEX_RUNNER_CODEX_HOME=inherit)')
+    this.installTmuxShim()
     this.recover()
     this.puller.start()
     this.formsLoop = this.pullForms()
@@ -856,23 +920,67 @@ export class CodexRunner {
     return [`開發任務（codex-runner 已經準備好：./repo 是 ${d.repo} 的 clone，分支 ${d.branch}，從 ${d.base} 開）。規矩：`,
       '- 只在 ./repo 裡改，小步 commit；不要 push、不要切到 main（做完 runner 會把這個分支推上去）。',
       '- 不開任何憑證檔：.env、*.credential、auth.json、.secrets、mesh-credential。',
-      `- 網路只用在本機的測試：127.0.0.1；要資料庫用拋棄式 PostgreSQL ${this.cfg.devPg}，用你自己的 db 名（例如 ${db}）。`,
+      `- 網路只用在本機的測試：127.0.0.1${this.cfg.devBench ? '，和下一行的測試台' : ''}；要資料庫用拋棄式 PostgreSQL ${this.cfg.devPg}，用你自己的 db 名（例如 ${db}）。`,
+      ...(this.cfg.devBench ? [`- 測試台（只有測試資料，正式程式接不到）：${this.cfg.devBench}。`
+        + (this.cfg.devBenchTokens ? `身分的 token 在 ${this.cfg.devBenchTokens}/<名字>.token；只在程式裡讀，不印、不寫進檔案、commit 或回覆。` : '')
+        + '只對測試台和 127.0.0.1 連線，不碰正式機（core.kbro.ai）。'] : []),
       '- 不對任何人或任何線上服務送東西。',
       '- 最後的回覆要有：commit 清單；在這個環境跑過的測試與數字；跑不了的（和原因）；要負責人定的問題。「跑過的」和「跑不了的」分開寫。'].join('\n')
   }
   /** the child's environment: the runner's, without its own settings (CODEX_RUNNER_*, ONSEN_*), with Codex's own home and HOME */
-  childEnv(): NodeJS.ProcessEnv {
+  childEnv(j?: Job): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {}
     for (const [k, v] of Object.entries(process.env)) if (!/^(CODEX_RUNNER_|ONSEN_)/.test(k)) env[k] = v
     if (this.cfg.codexHome && this.cfg.childHome) { env.CODEX_HOME = this.cfg.codexHome; env.HOME = this.cfg.childHome }
+    if (j) {                                                     // its own tmux (Chiron mesh 14825): see tmuxShim
+      const label = tmuxLabel(this.cfg.agent, j.id), dir = this.tmuxDir(j)
+      delete env.TMUX; delete env.TMUX_PANE
+      env.TMUX_TMPDIR = dir
+      env.TMPDIR = join(dir, 'tmp')
+      env.CODEX_RUNNER_TMUX_LABEL = label
+      if (this.shimDir) env.PATH = `${this.shimDir}:${env.PATH || '/usr/bin:/bin'}`
+    }
     return env
+  }
+  /** a job's own tmux folder: <tmuxRoot>/cx-<agent>-<job id> */
+  tmuxDir(j: Job): string { return join(this.cfg.tmuxRoot, tmuxLabel(this.cfg.agent, j.id)) }
+  /** <stateDir>/bin/tmux: the shim (tmuxShim) over the real tmux; written at every start */
+  private installTmuxShim(): void {
+    if (!this.cfg.tmuxBin) { this.log('warn', 'no tmux found (CODEX_RUNNER_TMUX, ' + TMUX_CANDIDATES.join(', ') + '): no tmux shim; jobs still get their own TMUX_TMPDIR'); return }
+    try {
+      const bin = join(this.cfg.stateDir, 'bin'), f = join(bin, 'tmux'), tmp = f + '.tmp'
+      mkdirSync(bin, { recursive: true, mode: 0o700 })
+      writeFileSync(tmp, tmuxShim(this.cfg.tmuxBin), { mode: 0o755 }); renameSync(tmp, f)
+      this.shimDir = bin
+      this.log('info', `every job's tmux: TMUX_TMPDIR ${this.cfg.tmuxRoot}/cx-${this.cfg.agent}-<job>, shim ${f} → ${this.cfg.tmuxBin} (-L when no -S/-L)`)
+    } catch (e) { this.log('error', `tmux shim not written (${e}): jobs still get their own TMUX_TMPDIR`) }
+  }
+  /** the job ended: every tmux server under its own folder is killed by its socket's absolute path, then the folder goes */
+  tmuxCleanup(j: Job): void {
+    const dir = this.tmuxDir(j)
+    if (!existsSync(dir)) return
+    const killed: string[] = []
+    const label = tmuxLabel(this.cfg.agent, j.id)
+    // where tmux puts the job's label when it refuses the job's TMUX_TMPDIR (the 11-29 case): /tmp/tmux-<uid>/<label>, never the default socket
+    const fallback = label.startsWith('cx-') ? join('/tmp', `tmux-${process.getuid?.() ?? 0}`, label) : ''
+    let fallbackIsSocket = false
+    try { fallbackIsSocket = !!fallback && lstatSync(fallback).isSocket() } catch {}
+    const socks = [...socketsUnder(dir).filter(s => s.startsWith(dir + '/')), ...(fallbackIsSocket ? [fallback] : [])]   // only this job's
+    if (this.cfg.tmuxBin) for (const sock of socks) {
+      const r = spawnSync(this.cfg.tmuxBin, ['-S', sock, 'kill-server'], { timeout: 5_000, stdio: 'ignore', env: { PATH: '/usr/bin:/bin' } })
+      if (r.status === 0) killed.push(sock.startsWith(dir + '/') ? sock.slice(dir.length + 1) : sock)
+    }
+    if (fallbackIsSocket) try { rmSync(fallback, { force: true }) } catch {}
+    try { rmSync(dir, { recursive: true, force: true }) } catch (e) { this.log('warn', `${j.id}: its tmux folder ${dir} not removed: ${e}`) }
+    if (killed.length) this.log('info', `${j.id}: its tmux server(s) ended: ${killed.join(', ')}`)
   }
   private spawnRun(j: Job): void {
     const meta = join(j.dir!, '.codex-runner')
     const out = openSync(join(meta, `run-${j.n}.jsonl`), 'a', 0o600), err = openSync(join(meta, `run-${j.n}.stderr`), 'a', 0o600)
     let child: ChildProcess
     try {
-      child = spawn(this.cfg.codexBin, this.argv(j), { cwd: j.dir!, detached: true, stdio: ['ignore', out, err], env: this.childEnv() })
+      mkdirSync(join(this.tmuxDir(j), 'tmp'), { recursive: true, mode: 0o700 })
+      child = spawn(this.cfg.codexBin, this.argv(j), { cwd: j.dir!, detached: true, stdio: ['ignore', out, err], env: this.childEnv(j) })
     } finally { closeSync(out); closeSync(err) }
     j.pid = child.pid ?? null
     j.state = 'running'
@@ -925,6 +1033,7 @@ export class CodexRunner {
       this.spawnRun(j)
       return
     }
+    this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
     const adopted = code === null && signal === null && !j.why
     const ok = !j.timed_out && !j.why && (adopted ? ev.completed && !!last : code === 0)
     if (ok) {

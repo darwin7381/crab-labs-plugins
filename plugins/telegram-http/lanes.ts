@@ -45,6 +45,7 @@ import { sourceKindOf, memberStateOf } from './onsen-wake.ts'   // Onsen (WO-139
 import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previewOf, ticketOf, runOf, type KeyKind, type LastItem, type OnsenThreadEvent, type Sent, type ThreadRefs,
   type ThreadState, type ThreadView } from './lanes-threads.ts'
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
+import { cardNeedsNoReply } from './mail-events.ts'
 import { FLEET_TOOLS, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
@@ -172,6 +173,7 @@ export interface LanesDeps {
    *  old path decides */
   mainStatus?: () => { state: string; detail?: Record<string, unknown> } | null
   registry?: MainEnv['registry']
+  openWorkStop?: MainEnv['openWorkStop']
   /** 1.58.13: the person on a Telegram DM account (its chat id), for its thread's title: display name, else member name; null: not known yet (server.ts
    *  asks Onsen once and then calls refreshDmTitles) */
   dmPerson?: (chat: string) => string | null
@@ -252,7 +254,7 @@ export interface LanesDeps {
 export type MainPicker = {
   capture: () => Promise<string>
   detect: (pane: string) => { key: string; title: string; options: string[] } | null
-  drive: (idx: number, key: string) => Promise<'ok' | 'gone' | 'stuck'>
+  drive: (idx: number, key: string) => Promise<'ok' | 'gone' | 'stuck' | 'unbound' | 'synchronized'>
   rearm: () => void
 }
 
@@ -345,7 +347,7 @@ let main: MainApi
 /** M1 + M2 (lanes-main.ts) in this daemon: how they reach the main, Joey and the wall */
 function mainEnv() {
   return {
-    journal, agent: D.agent, log: D.log, registry: D.registry, itemReceiver: () => itemReceiver,
+    journal, agent: D.agent, log: D.log, registry: D.registry, openWorkStop: D.openWorkStop, itemReceiver: () => itemReceiver,
     // WO-205: the tg daemon holds no BTCC credential; its agent-inbox daemon sends the alert with its own
     registryAlert: (a: { state: 'open' | 'clear'; session?: string; pid?: number; why?: string }): void => {
       void inboxPost('/lanes/registry-alert', a).then(r => D.log(r?.ok ? 'info' : 'warn', `lanes: registry alert ${a.state}: ${r?.text ?? 'the agent-inbox daemon did not answer'}`))
@@ -632,6 +634,8 @@ export function mainTranscriptFile(dir: string): string | null {
 }
 /** called by the control commands that kill or restart the TUI on purpose (/restart, /kill_stuck): the gen ends `asked` */
 export function markDeliberateRestart(command?: import('./lanes-main.ts').StopCommand, signalOnly = false): void { main?.markEnd('asked', command, signalOnly) }
+/** WO-215 (3): the daemon is switching the main's session for a person (/resume): hold M1's offers for up to `ms` (0 = release now) */
+export function holdMainOffers(ms: number): void { main?.holdOffers(ms) }
 
 // 002y (X-5; the fleet is mostly macOS): every process fact lanes reads comes from ONE platform layer, a function per fact (lanes-proc.ts). Through
 // 002x they were Linux /proc reads here (/proc/net/tcp + /proc/<pid>/fd for a socket's process, stat, cmdline, exe): on a Mac no MCP session was ever
@@ -653,34 +657,29 @@ function claudeAncestor(pid: number): number | null {
   }
   return null
 }
-/** the claude process at the other end of this request's connection. 002y (X-5): looked up once per connection (a keep-alive connection carries many
- *  requests; on a Mac one lookup is an lsof and a few ps calls): the answer is kept on the socket. A connection whose process was not found is asked
- *  again on its next request (unknown is not an answer). */
-const peerOfSocket = new WeakMap<object, number>()
-function callerClaudePid(req: IncomingMessage): number | null {
-  const sock = req.socket as object | undefined
-  const known = sock ? peerOfSocket.get(sock) : undefined
+/** The process holding the client socket of this request. The MCP observer can match
+ * a directly connected TUI against its interactive registry even if ps is unavailable. */
+const socketHolders = new WeakMap<object, number>()
+export function socketPeerPid(req: IncomingMessage, port: number): number | null {
+  const socket = req.socket
+  if (!socket?.remotePort) return null
+  const known = socketHolders.get(socket)
   if (known) return known
-  const port = req.socket?.remotePort
-  if (!port) return null
-  const pid = PROC.peerPid(port, D.httpPort)
+  const pid = PROC.peerPid(socket.remotePort, port)
+  if (pid) socketHolders.set(socket, pid)
+  return pid
+}
+const peerOfSocket = new WeakMap<object, number>()
+export function claudePidOf(req: IncomingMessage, port: number): number | null {
+  const known = req.socket && peerOfSocket.get(req.socket)
+  if (known) return known
+  const pid = socketPeerPid(req, port)
   const claude = pid ? claudeAncestor(pid) : null
-  if (claude && sock) peerOfSocket.set(sock, claude)
+  if (claude && req.socket) peerOfSocket.set(req.socket, claude)
   return claude
 }
-
-/** Onsen 1.45.1, read only: the claude process at the other end of a request to this daemon (`port`: the daemon's), in either mode (lanes off too): the
- *  same socket lookup as callerClaudePid, kept per connection (a second ask of a connection the lanes looked up already is free). null = not found */
-export function claudePidOf(req: IncomingMessage, port: number): number | null {
-  const sock = req.socket as object | undefined
-  const known = sock ? peerOfSocket.get(sock) : undefined
-  if (known) return known
-  const rp = req.socket?.remotePort
-  if (!rp) return null
-  const pid = PROC.peerPid(rp, port)
-  const claude = pid ? claudeAncestor(pid) : null
-  if (claude && sock) peerOfSocket.set(sock, claude)
-  return claude
+function callerClaudePid(req: IncomingMessage): number | null {
+  return D ? claudePidOf(req, D.httpPort) : null
 }
 /** server.ts calls this when an MCP session's SSE stream opens (req = that GET). */
 export function noteMcpSocket(sid: string, req: IncomingMessage): void {
@@ -1212,7 +1211,8 @@ function bindThread(ev: InEvent, d: Decision, kind: string): void {
   if (!t && owner && owner !== 'main' && newLanes.includes(owner)) { const lt = S.threads[S.lanes[owner]?.thread ?? '']; if (lt && !lt.key_kind) t = lt }   // the lane opened for it
   if (!t && d.thread && S.threads[d.thread] && !S.threads[d.thread].key_kind) t = S.threads[d.thread]
   if (!t) {
-    if (!owner) return                                                       // a record with no thread to go on: nothing to bind
+    // A ledger answer can carry the peer's own thread ID even when we have no local record for it.
+    if (!owner || (ev.trigger === 'no_reply' && d.thread)) return
     t = ensureThread(newThreadId(), owner, null, 0)
   }
   if (t.alias_of && S.threads[t.alias_of]) t = S.threads[t.alias_of]
@@ -1534,7 +1534,7 @@ export type InEvent = {
   line?: Line
   /** WO-126 (mail-events.ts MailEvent): the mailbox's events carry their own fields (source 'mail'): the kind, the mail, the lane and thread that asked,
    *  the main's decision, the card, the deadline */
-  kind?: string; mail_id?: number; lane?: string | null; title?: string; ref?: string | null; decision?: string; note?: string | null
+  kind?: string; mail_id?: number; mail_from?: string; mail_no_reply?: boolean; lane?: string | null; title?: string; ref?: string | null; decision?: string; note?: string | null
   card?: Record<string, unknown>; deadline?: string; decide?: string; overdue?: boolean
   /** WO-127: the router made this event a run of the lane that asked: the main's decision it carries (the run's token reads it) */
   decided?: Decided
@@ -1615,7 +1615,8 @@ function routerCfg(): RouterCfg {
   }
 }
 
-function threadOwnerFor(ev: InEvent): { owner: string; thread: string | null; via: string; cls?: string } | null {
+type ThreadOwner = { owner: string; thread: string | null; via: string; cls?: string }
+function threadOwnerFor(ev: InEvent): ThreadOwner | null {
   if (ev.thread && S.threads[ev.thread]?.lane) {
     const t = S.threads[ev.thread]
     if (t.peer && t.peer !== ev.from) return null      // only the thread's peer may speak in it (ID1/MR3)
@@ -1885,6 +1886,10 @@ function recordOnlyRow(ev: InEvent, v: WakeVerdict): Decision {
 
 /** Router: rules from router.json, in order, first match wins. No model call. */
 export async function routeEvent(ev: InEvent): Promise<Decision> {
+  // A v2 sender quotes an ordinary BTCC message as mesh-N so Core cannot file it as a Call result.
+  // The outbound/inbound maps and flood exemptions in both router versions use the decimal key.
+  if (ev.source === 'mesh' && ev.reply_to_id && /^mesh-[1-9]\d{0,17}$/.test(ev.reply_to_id))
+    ev.reply_to_id = ev.reply_to_id.slice(5)
   if (ev.onsen_items?.some(r => r.main)) {
     return routeMainItem(ev)
   }
@@ -1896,6 +1901,9 @@ export async function routeEvent(ev: InEvent): Promise<Decision> {
   // where every event reaches the main. Nothing of the lane machinery decides any more: no hold, no flood gate (002k ran peerGate before it, and Eve's
   // message after /lanes off went to the ledger: A07 e6), no Jev screen, no rule. Lanes already running finish their event and report.
   if (D.role === 'tg' && S?.master_off) {
+    if (decisionsOn() && ev.source === 'mail' && ev.kind === 'mail_decision' && ev.mail_from &&
+        cardNeedsNoReply(ev.card, ev.mail_no_reply === true, ev.decision, ev.note))
+      meetMailAnswer(Number(ev.mail_id), ev.mail_from, 'mailbox_decide')
     const dm = decideFor(ev, cfg)                                          // WO-157: lanes-off-ring / lanes-off (the same two outcomes)
     const tagged = (rule: string, target: string) => dm ? { rule: wakeRuleTag(dm.v), decided_by: 'new', ...verdictRow(dm.v) } : { rule, decided_by: 'old', wake_target: target }
     // WO-141 phase 2: the mailbox's ring (wake mail, meta ring, server.ts /inject) exists to wake a mail lane; switched off there is none, and
@@ -2375,6 +2383,10 @@ function mailDecision(ev: InEvent): Decision {
   }
   const origin = events.rows(e => waitsOf(e).some(w => w.mail_id === m)).pop() ?? (ev.ref ? events.get(String(ev.ref)) : undefined)
   const wait = waitsOf(origin).find(w => w.mail_id === m)
+  const card = ev.card && Object.keys(ev.card).length ? ev.card : wait?.card
+  const peer = ev.mail_from ?? wait?.from
+  const noReply = cardNeedsNoReply(card, wait?.item !== 'lane_item' && (ev.mail_no_reply === true || wait?.no_reply === true), ev.decision, ev.note)
+  if (noReply) meetCardAnswer(m, peer, origin, wait)
   const thread = ev.thread ?? wait?.thread ?? (origin?.thread as string | undefined) ?? null
   let lane = thread && S.threads[thread]?.lane ? S.lanes[S.threads[thread].lane!] : undefined
   lane ??= (ev.lane ? S.lanes[String(ev.lane)] : undefined) ?? (origin?.lane ? S.lanes[String(origin.lane)] : undefined)
@@ -2390,18 +2402,19 @@ function mailDecision(ev: InEvent): Decision {
     summary = threadSummary(lane.thread)
     how = `${lane.id} ${lane.status === 'closed' ? 'is closed' : 'is too old'}: fresh lane ${target.id} on ${lane.thread} with the ledger summary`
   }
-  const decided: Decided = { mail_id: m, decision: String(ev.decision ?? ''), note: ev.note ?? null, origin: origin?.id ?? null, item: wait?.item ?? null,
-    title: String(ev.title || wait?.title || ''), card: clipCard(ev.card && Object.keys(ev.card).length ? ev.card : wait?.card), from: wait?.from ?? null,
-    ...(wait?.no_reply ? { no_reply: true } : {}) }
+  const decided: Decided = { mail_id: m, decision: String(ev.decision ?? ''), note: ev.note ?? null, origin: origin?.id ?? null, item: wait?.item ?? (ev.mail_from ? 'card' : null),
+    title: String(ev.title || wait?.title || ''), card: clipCard(card), from: peer ?? null,
+    ...(noReply ? { no_reply: true } : {}) }
   ev.decided = decided
   ev.klass = (origin?.class as EvClass | undefined) ?? 'peer'
   ev.trigger = ev.cls = wait?.cls ?? (target.kind === 'mail' ? 'mail' : 'peer')
   ev.synthetic = decisionRunText(ev, decided, target)
   // what the main owed on the asking event moves here: the Joey line (item 4: the lane reports; LANES_DECISION_REPORTER=main: it stays the main's), a peer's
   // answer, a scheduler receipt. The decision's run owes them now.
-  const owedByMain = origin ? events.mainObs(origin.id).filter(o => o.kind !== 'joey' || decisionReporter() === 'lane') : []
+  const owedByMain = origin ? events.mainObs(origin.id).filter(o =>
+    (o.kind !== 'joey' || decisionReporter() === 'lane') && (o.kind !== 'peer' || wait?.item !== 'card')) : []
   const obs: any[] = decisionReporter() === 'lane' ? [{ kind: 'joey', level: 'line' }] : []
-  for (const o of owedByMain) if (o.kind === 'peer' && o.level === 'answer') obs.push({ kind: 'peer', level: 'answer', to: o.to, ...(o.req ? { req: o.req } : {}) })
+  for (const o of owedByMain) if (o.kind === 'peer' && o.level === 'answer') obs.push({ kind: 'peer', level: 'answer', to: o.to, ...(o.req ? { req: o.req } : {}), ...(o.mail_id ? { mail_id: o.mail_id } : {}) })
     else if (o.kind === 'receipt') obs.push({ kind: 'receipt', level: 'run', run_id: o.run_id })
   events.open(ev.id, { class: ev.klass, owner: target.id, lane: target.id, thread: target.thread, from: ev.from, text: ev.text, obligations: obs,
     fields: { decision: decided.decision, decision_note: decided.note, decision_mail_id: m, decision_of: origin?.id ?? null, ...(summary ? { resumed_from: lane.id } : {}) } })
@@ -2515,11 +2528,39 @@ function handBackBlock(tok: RunTok, lane: Lane): string {
     '── 這一趟做到哪（帳本）──', ...(done.length ? done : ['- （這一趟在帳本裡還沒有紀錄）']),
     ...(used.length ? ['── 這一趟用過的工具 ──', ...used.map(u => `- ${u}`)] : [])].join('\n')
 }
+/** A mailbox receipt identifies one incoming letter. A lane thread or the current turn can carry several letters from one peer. */
+function meetMailAnswer(mailId: number, peer: string | null | undefined, tool: 'mailbox_reply' | 'mailbox_decide' | 'mailbox_check' | 'reply_agent',
+  ref = String(mailId), fromMain = true): string[] {
+  if (!Number.isSafeInteger(mailId) || mailId <= 0) return []
+  const by = tool === 'mailbox_check' ? `main (mailbox_check #${mailId})` : tool === 'mailbox_decide' ? 'decision card no_reply' : tool
+  const met: string[] = []
+  for (const e of events.rows(r => r.state === 'open')) {
+    for (const o of events.mainObs(e.id)) {
+      if (o.kind !== 'peer' || (peer && o.to !== peer.toLowerCase())) continue
+      // Older journals kept the original mailbox/BTCC message number as req. Never use the interim send's number.
+      if ((o.mail_id ?? o.req) !== String(mailId)) continue
+      events.set(e.id, o.id, { state: 'met', by, ref }, { tool })
+      if (fromMain && by === 'mailbox_reply') events.push(e.id, 'main_sends', { to: o.to, at: nowIso(), ref, delivered: true, matched: by }, true)
+      met.push(e.id)
+    }
+  }
+  return met
+}
+/** A lane item has its own mailbox ID. Its ref identifies the originating peer request. Its envelope always says no_reply. */
+function meetCardAnswer(m: number, peer: string | null | undefined, origin?: Row, wait?: Wait): void {
+  if (wait?.item !== 'lane_item') { meetMailAnswer(m, peer, 'mailbox_decide'); return }
+  if (!origin || origin.class !== 'peer') return
+  for (const o of events.mainObs(origin.id)) {
+    if (o.kind === 'peer' && o.to === String(origin.from).toLowerCase())
+      events.set(origin.id, o.id, { state: 'met', by: 'decision card no_reply', ref: String(m) }, { tool: 'mailbox_decide' })
+  }
+}
 /** item 6: a card checked off without a decision: by the main (/lanes/mail-checked, its mailbox_check) the matter is closed: the hand-over, the Joey line and
  *  a peer's answer the main owed on it are met, it leaves .lanes/open-handoffs.md, the due sweep has nothing left to remind of. By the mail lane: the card
  *  waits no more. Returns how many events had it. */
 export function mailChecked(m: number, by: string): number {
   if (D?.role !== 'tg' || !events || !decisionsOn() || !(m > 0)) return 0
+  if (by === 'main') meetMailAnswer(m, null, 'mailbox_check')
   let n = 0
   for (const e of events.rows(r => waitsOf(r).some(w => w.mail_id === m && pendingWait(w)))) {
     const waits = waitsOf(e).map(w => w.mail_id === m && pendingWait(w) ? { ...w, checked: { by, at: nowIso() } } : w)
@@ -2557,7 +2598,7 @@ function toMain(ev: InEvent, d: Decision, opt: { owesOnlyMain?: boolean } = {}):
   // main, those are `handed` (the main meets them: its reply meets the Joey line and rings a critical one's ring, the due sweep rings it if nobody did)
   ev.trigger ??= triggerClass(undefined, ev) || undefined
   const cls = evClassOf(ev)
-  recordInbound(ev, { owner: 'main', class: cls, obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : eventObligations(ev, cls)).map(o => ({ ...o, state: 'handed',
+  recordInbound(ev, { owner: 'main', class: cls, thread: d.thread ?? ev.tkey?.thread ?? (ev.flags?.includes('thread-not-yours') ? null : ev.thread), obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : eventObligations(ev, cls)).map(o => ({ ...o, state: 'handed',
     ...(o.kind === 'peer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))] })   // 002w (B, gap 9): the answer is due
   return main.enqueue(kind, notif, { via: ev.source === 'telegram' || notice ? 'tg' : 'inbox', event: ev.id, ...(ev.person_message_ids?.length ? { fields: { person_message_ids: ev.person_message_ids } } : {}), ...(ev.onsen_items ? { fields: { person_message_ids: ev.person_message_ids, onsen_items: ev.onsen_items } } : {}), ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
 }
@@ -2773,6 +2814,21 @@ export function effectiveClass(trigger: string, askedCls: string | undefined | n
   return row?.inherit === 'asking_run' && askedCls ? askedCls : trigger
 }
 
+function toThreadOwner(ev: InEvent, o: ThreadOwner, base: Pick<Decision, 'rule' | 'thread'>): Decision {
+  const t = o.thread ? S.threads[o.thread] ?? null : null
+  const quiet = stoppedQuiet(ev, t, o.owner)
+  if (quiet) return quiet
+  const gate = threadGate(t, ev)
+  if (gate) return stopThread(ev, t, gate, o.owner)
+  if (o.owner === 'main') {
+    const thread = o.thread ?? base.thread
+    saveState()
+    return { ...base, target: 'main', note: `thread ${thread ?? '-'} belongs to main`, thread }
+  }
+  ev.cls = effectiveClass(ev.trigger!, o.cls)
+  return dispatch(ev, S.lanes[o.owner], base)
+}
+
 async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
   ev.trigger = triggerClass(r, ev)
   ev.cls = ev.trigger
@@ -2807,15 +2863,21 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
       return { ...d, ...(t ? { thread: t.id } : {}), note: `${what}${d.note ? `: ${d.note}` : ''}` }
     }
     case 'ledger': {
-      // no_reply = "do not answer me", not "nobody needs to read this": when it answers something
-      // WE sent (thread / reply_to known), still open no session, but flag it for the main's digest
-      // so the asker learns the answer (found in proof 5: a peer lane closed its answer no_reply).
-      const o = (ev.thread || ev.reply_to_id) ? threadOwnerFor(ev) : null
-      // M3 (PL1): the notice has its record (information, owner router): it rides the next digest and is in the activity list
-      recordInbound(ev, { owner: 'router', lane: o && o.owner !== 'main' ? o.owner : null, thread: o?.thread ?? ev.thread ?? null, fields: o ? { answers: o.owner } : {} })
-      ledger({ lane: 'router', thread: o?.thread ?? ev.thread ?? null, event: ev.id, kind: 'fyi',
+      const o = threadOwnerFor(ev)
+      const thread = o?.thread ?? ev.thread ?? null
+      // Record the FYI before delivery so it stays in the activity list and the recipient owes no reply.
+      const record = recordInbound(ev, { owner: 'router', lane: o && o.owner !== 'main' ? o.owner : null, thread, fields: o ? { answers: o.owner } : {} })
+      ledger({ lane: 'router', thread, event: ev.id, kind: 'fyi',
         text: `${ev.from}${o ? `（回覆 ${o.owner} 的提問）` : ''}：${ev.text.slice(0, 300)}`,
         refs: { btcc_msg_id: ev.btcc_msg_id ?? null, ...(o ? { answers: o.owner } : {}) } })
+      if (o && ev.urgency !== 'silent') {
+        const d = toThreadOwner(ev, o, { ...base, thread: thread ?? undefined })
+        // M1 offers an item while its delivery is open. Finishing the main turn meets it without a reply.
+        if (d.target === 'main' && record && !record.obligations?.some((ob: Ob) => ob.kind === 'main')) {
+          events.add(ev.id, { kind: 'main', level: 'handed', owner: 'main' })
+        }
+        return d
+      }
       return { ...base, target: 'ledger', note: o ? `no session opened; answer to ${o.owner} → digest` : 'no session opened', thread: o?.thread ?? undefined }
     }
     case 'quoted_lane': {
@@ -2826,17 +2888,8 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
       const lane = S.lanes[S.topics[ev.message_thread_id!]]
       return dispatch(ev, lane, base)
     }
-    case 'thread_owner': {
-      const o = threadOwnerFor(ev)!
-      const t = o.thread ? S.threads[o.thread] ?? null : null
-      const quiet = stoppedQuiet(ev, t, o.owner)
-      if (quiet) return quiet
-      const gate = threadGate(t, ev)
-      if (gate) return stopThread(ev, t, gate, o.owner)
-      if (o.owner === 'main') { saveState(); return { ...base, target: 'main', note: `thread ${o.thread ?? '-'} belongs to main`, thread: o.thread ?? undefined } }
-      ev.cls = effectiveClass(ev.trigger, o.cls)
-      return dispatch(ev, S.lanes[o.owner], base)
-    }
+    case 'thread_owner':
+      return toThreadOwner(ev, threadOwnerFor(ev)!, base)
     case 'mail_lane': {                                           // lanes-golive (C2): an item of the mail line (pushed because the mailbox was not open)
       ev.trigger = r.trigger ?? 'mail'; ev.cls = ev.trigger
       return dispatch(ev, mailLane(), base)
@@ -3985,7 +4038,7 @@ export function pickContinueOption(options: string[]): number | null {
   const i = options.findIndex(label => PICK_WAIT.test(label) && !PICK_CONTINUE.test(label) && !NEVER_PICK.test(label))
   return i >= 0 ? i : null
 }
-export type MenuResult = { key: string; options: string[]; chose?: { idx: number; label: string }; result?: 'ok' | 'gone' | 'stuck' | 'error'; resurfaced: boolean }
+export type MenuResult = { key: string; options: string[]; chose?: { idx: number; label: string }; result?: 'ok' | 'gone' | 'stuck' | 'unbound' | 'synchronized' | 'error'; resurfaced: boolean }
 /** Look at the main's pane. drive=true: drive the passive wait option of a LIMIT menu (the pane must speak of a limit, so another menu that happens to
  *  say "continue" is not touched). A menu that is not driven, or did not clear, is re-armed for Joey. null = no pane, or no menu on it. */
 async function inspectMainMenu(drive: boolean, why: string): Promise<MenuResult | null> {
@@ -4002,7 +4055,7 @@ async function inspectMainMenu(drive: boolean, why: string): Promise<MenuResult 
   if (idx != null) {
     res.chose = { idx, label: pk.options[idx] }
     try { res.result = await mp.drive(idx, pk.key) } catch (e) { res.result = 'error'; D.log('warn', `lanes: driving the main's menu failed: ${e}`) }
-    if (res.result === 'stuck' || res.result === 'error') { mp.rearm(); res.resurfaced = true }
+    if (res.result === 'stuck' || res.result === 'unbound' || res.result === 'synchronized' || res.result === 'error') { mp.rearm(); res.resurfaced = true }
   } else { mp.rearm(); res.resurfaced = true }
   logos('lane.main_menu', { why, key: pk.key, options: pk.options, chose: res.chose ?? null, result: res.result ?? null, resurfaced: res.resurfaced })
   return res
@@ -4052,6 +4105,8 @@ export function mainMenuOwned(options: string[]): boolean {
 function menuSentence(m: MenuResult): string {
   const labels = m.options.map((l, i) => `${i + 1}. ${l}`).join('｜')
   if (m.chose && m.result === 'ok') return `主線停在一個選單（${labels}），已選「${m.chose.label}」，選單已收起。`
+  if (m.result === 'synchronized') return '這一格開著同步輸入，沒送。選項已再傳給你。'
+  if (m.result === 'unbound') return '認不出主對話那一格，沒按。選項已再傳給你。'
   if (m.chose && m.result === 'gone') return `主線停在一個選單（${labels}），要選「${m.chose.label}」時選單已經不在了（可能別處已經選掉），沒有動作。`
   if (m.chose) return `主線停在一個選單（${labels}），選了「${m.chose.label}」但選單還在，選項已再傳給你，請點一個。`
   return `主線停在一個選單（${labels}），我挑不出一個安全的選項（不碰要付費或換方案的），選項已再傳給你，請點一個。`
@@ -5593,6 +5648,7 @@ function eventObligations(ev: InEvent, cls: EvClass, task = false): any[] {
   // handed the event over, the main could not answer it either, and the event stayed open for ever with every work order.
   if (ev.source === 'mesh' && cls === 'peer' && !ev.no_reply && !ev.synthetic && ev.from && ev.from !== 'main'
       && (D.registryNames?.() ?? []).map(n => n.toLowerCase()).includes(ev.from.toLowerCase())) obs.push({ kind: 'peer', level: 'answer', to: ev.from.toLowerCase(),
+      ...(ev.onsen_items?.[0]?.mail_id ? { mail_id: ev.onsen_items[0].mail_id } : {}),
       ...(ev.btcc_msg_id ? { req: String(ev.btcc_msg_id) } : {}) })        // 002w (B): the request it answers (a later send quoting it meets it, mainSentTo)
   const run = cls === 'scheduled' && ev.meta?.run_id ? String(ev.meta.run_id) : null
   if (run) obs.push({ kind: 'receipt', level: 'run', run_id: run })
@@ -5750,7 +5806,7 @@ function itemUndone(it: Row): void {
 // M1 knows prompt → items → events: the events whose items are bound to the main's running turn are what that turn handles. A Telegram reply of the
 // main is a request against them: it meets their Joey line (handed to the main, or still owed), it rings a critical event's ring that nobody rang
 // yet, and each event records the send (`main_sends`, with main_seen: the digest does not repeat to the main what it did). A send_to_agent meets
-// the answers they owe that agent, on the delivery result. Nothing is matched by a parameter or by text.
+// the answer it quotes or the answers on its thread. Without either reference, a unique answer in the turn can be met on delivery.
 // The tier (design/notify 「用哪一級通知、什麼格式，由分流器依『類別 × 義務 × 結果』決定」): the highest tier the obligations the line meets require.
 // Joey's own message requires an ordinary (push) answer; a critical event's ring nobody rang requires a push; a lane's event handed to the main
 // requires its class's tier (a push class whose ring already rang is silent). The notify profile still rules (default = everything rings).
@@ -5848,12 +5904,14 @@ function routerToldJoey(ids: string[], messageId: number | 'onsen' | null, rule:
 /** the main sent `to` a message (send_to_agent), delivered or not: a request against the answers the events of its turn owe that agent. Met only on
  *  delivery. Returns the events it answered (none: the explicit references and the promise aid decide, mainSentTo). */
 function mainSentInTurn(to: string, ref: string, delivered: boolean): string[] {
-  const turn = mainTurn(), peer = to.toLowerCase(), hit: string[] = []
-  for (const e of turn?.events ?? []) {
-    const owed = ((e.obligations ?? []) as Ob[]).filter(o => o.kind === 'peer' && o.to === peer && (o.state === 'open' || o.state === 'handed'))
+  const turn = mainTurn(), hit: string[] = []
+  if (!turn) return hit
+  const peer = to.toLowerCase()
+  for (const e of turn.events) {
+    const owed = events.mainObs(e.id).filter(o => o.kind === 'peer' && o.to === peer)
     if (!owed.length) continue
-    if (delivered) for (const o of owed) events.set(e.id, o.id, { state: 'met', by: 'main', ref }, { tool: 'send_to_agent' })
-    events.push(e.id, 'main_sends', { to: peer, ref, at: nowIso(), delivered, prompt: turn!.prompt }, true)
+    if (delivered) for (const o of owed) events.set(e.id, o.id, { state: 'met', by: 'send_to_agent', ref }, { tool: 'send_to_agent' })
+    events.push(e.id, 'main_sends', { to: peer, ref, at: nowIso(), delivered, prompt: turn.prompt }, true)
     hit.push(e.id)
   }
   return hit
@@ -5944,39 +6002,43 @@ async function jevMatchPromise(open: OpenPromise[], peer: string, text: string):
 }
 function keepPromise(p: OpenPromise, how: string, ref: string): void {
   const late = !!p.o.told
-  events.set(p.ev.id, p.o.id, { state: 'met', by: `main (${how})`, ...(ref ? { ref } : {}) }, { tool: 'send_to_agent' })
+  events.set(p.ev.id, p.o.id, { state: 'met', by: `send_to_agent (${how})`, ...(ref ? { ref } : {}) }, { tool: 'send_to_agent' })
   events.push(p.ev.id, 'main_sends', { to: p.o.to, ref, at: nowIso(), delivered: true, matched: how }, true)   // 002r (C07): the event records the send that kept it, as a send in its own turn does
   ledger({ lane: 'router', thread: p.ev.thread ?? null, event: p.ev.id, kind: 'fyi',
     text: `主線已回覆 ${p.o.to}（${p.o.sent ? `系統告訴過對方 ${simTime(p.o.due_at!)} 前會回的那件事` : '交給主線、要回對方的那件事'}${late ? '；過了時間才回' : ''}）`, refs: { obligation: p.o.id, matched: how, late } })
   logos('lane.promise.kept', { obligation: p.o.id, peer: p.o.to, late, matched: how })
 }
-/** the main sent `to` a message (send_to_agent): first a request against the events of its turn (PL2, mainSentInTurn); else the answers it promised that
- *  agent (M3, owner main) which this message names (its thread, the message it quotes), or the promise aid (Jev) picks. Met only when delivered.
+/** A delivered send meets the answers owed to this peer in the current turn and any open answers named by its thread or quote.
+ *  With no match, use the existing promise aid.
  *  002s: an ANSWER is what a message keeps. A commitment (level `commitment`: something to deliver by a time) is closed by commitment_done only: in
  *  002s's smoke (C07 s3) the main recorded 「/v2/orders/bulk 週五前」 and one second later the message that TOLD Eve so was matched to it (the only open
  *  item of that peer, confidence 0.98) and closed it; a later message on the same thread would have closed it the same way. */
 export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true): Promise<string[]> {
   if (!events) return []
-  const inTurn = mainSentInTurn(String(to), ref, delivered)
-  if (inTurn.length || !delivered) return inTurn
+  const inTurn = mainSentInTurn(to, ref, delivered)
+  if (!delivered || (inTurn.length && !thread && replyTo == null)) return inTurn
   const peer = String(to).toLowerCase()
   const open: OpenPromise[] = []
   // 002w (B, gap 9): an answer handed to the main (owner lane, `handed`) as well as one the router promised in its name (owner main, `open`)
-  for (const ev of events.rows(r => r.state === 'open')) for (const o of (ev.obligations ?? []) as Ob[])
-    if (o.kind === 'peer' && o.level !== 'commitment' && o.to === peer && ((o.owner === 'main' && o.state === 'open') || o.state === 'handed')) open.push({ ev, o })
-  if (!open.length) return []
-  const rt = replyTo != null && String(replyTo) !== '' ? String(replyTo) : ''
-  const byThread = thread ? open.filter(p => p.ev.thread === thread) : []
-  const byReply = rt ? open.filter(p => p.o.req === rt || p.o.sent === rt) : []
-  if (byThread.length || byReply.length) {
-    const kept = [...byThread, ...byReply.filter(x => !byThread.includes(x))]
-    for (const p of kept) keepPromise(p, byThread.includes(p) ? 'thread' : 'reply_to', ref)
-    return kept.map(p => p.ev.id)
+  for (const ev of events.rows(r => r.state === 'open')) for (const o of events.mainObs(ev.id))
+    if (o.kind === 'peer' && o.to === peer) open.push({ ev, o })
+  if (!open.length) return inTurn
+  const rt = String(replyTo ?? '')
+  const eventId = rt.startsWith('m-') ? journal.get('msg', rt)?.event : rt
+  const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
+  const met = [...inTurn]
+  for (const p of open) {
+    const byThread = thread && p.ev.thread === thread
+    const byQuote = rt && (p.o.req === quotedId || p.o.sent === quotedId || p.ev.id === eventId || p.o.mail_id === quotedId)
+    if (!byThread && !byQuote) continue
+    keepPromise(p, byThread ? 'thread' : 'reply_to', ref)
+    met.push(p.ev.id)
   }
-  if (!text?.trim()) return []                                 // nothing says which request this answers: all stay open
+  if (met.length || !text?.trim()) return met
   const hit = await jevMatchPromise(open, peer, text)
-  if (hit) keepPromise(hit, 'jev', ref)
-  return hit ? [hit.ev.id] : []
+  if (!hit || !events.mainObs(hit.ev.id).some(o => o.id === hit.o.id)) return []
+  keepPromise(hit, 'jev', ref)
+  return [hit.ev.id]
 }
 
 /** the due sweep (every second): what nobody met by its due time, the router does. This one sweep replaces the critical ring (45 s), the hand-over
@@ -6596,6 +6658,8 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const ok = r?.delivered === true
       events.result(tok.evId, v.ob?.id, ok, { ref: r?.msgId ?? null, why: r ? 'not delivered to the peer\'s inbox' : 'the inbox daemon did not answer' })   // PL2: met on the delivery result
       ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${text.slice(0, 200)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
+      if (ok && tok.decision?.item === 'card' && tok.decision.from?.toLowerCase() === to && (!a.reply_to || String(a.reply_to) === String(tok.decision.mail_id)))
+        meetMailAnswer(tok.decision.mail_id, to, 'reply_agent', String(r?.msgId ?? tok.decision.mail_id), false)
       if (ok) void promiseCheck({ who: lane.id, to, text, ev: tok.evId, thread: lane.thread, ref: r.msgId ?? null, tok, relay: byJoeyRun(tok), detail: lane.transcript })   // 002w (F)
       return (r?.text ?? 'send failed: inbox daemon unreachable') + (ok ? '' : `. The answer to ${to} is still owed: send it again when it can go through.`)
     }
@@ -6619,6 +6683,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       if (name === 'mailbox_reply' || name === 'mailbox_check')
         ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: name === 'mailbox_reply' ? `回信 #${a.id}${r.to ? ` → ${r.to}` : ''}：${String(a.body ?? '').slice(0, 200)}` : `勾掉信 #${a.id}`, refs: { mail: a.id, ...(r.to ? { to: r.to } : {}) } })
       if (name === 'mailbox_check') mailChecked(Number(a.id), lane.id)            // WO-127: a card the lane checked off waits on no decision any more
+      if (name === 'mailbox_reply' && r.to) meetMailAnswer(Number(a.id), String(r.to), 'mailbox_reply', String(a.id), false)
       if (name === 'mailbox_reply' && r.to) void promiseCheck({ who: lane.id, to: String(r.to), text: String(a.body ?? ''), ev: tok.evId, thread: lane.thread, ref: `mail-${a.id}`, tok, detail: lane.transcript })
       return String(r.text ?? '')
     }
@@ -6648,7 +6713,8 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const m = Number(r.mail_id ?? (name === 'mailbox_card' ? a.id : String(r.text ?? '').match(/#(\d+)/)?.[1]))
       const w: Wait = { mail_id: m, item: name === 'decide_later' ? 'lane_item' : 'card', title: name === 'decide_later' ? String(a.title ?? '').trim().slice(0, 120) : '',
         decide: String(card?.decide ?? '').trim().slice(0, CARD_BOX_MAX), deadline: r.deadline ? String(r.deadline) : typeof card?.deadline === 'string' ? card.deadline : null,
-        at: nowIso(), lane: lane.id, thread: lane.thread, cls: tok.cls, trigger: tok.trigger, card: clipCard(card),
+        at: nowIso(), lane: lane.id, thread: lane.thread, cls: tok.cls, trigger: tok.trigger, card: { ...clipCard(card), ...(card?.no_reply === true ? { no_reply: true } : {}) },
+        ...(name === 'mailbox_card' && tok.mailSeen?.[m]?.from ? { from: tok.mailSeen[m].from } : {}),
         ...(name === 'mailbox_card' && typeof r.no_reply === 'boolean' ? { no_reply: r.no_reply } : {}),
         ...(urgency ? { urgency, ...(because ? { urgent_because: because } : {}), ...(crit ? { urgent_by: 'critical' as const } : {}) } : {}) }
       events.note(tok.evId, { waits: [...waitsOf(events.get(tok.evId)), w] })
@@ -8378,8 +8444,8 @@ function digestLine(e: Row, whole = false): DigestLine {
   if (joey) st.push(unrun(joey) ?? (joey.state === 'handed' ? '交給主線回報 Joey' : joey.state === 'requested' ? '正在通知 Joey'
     : joey.state === 'open' ? (joey.rang ? '分流器已響鈴，車道還在查' : `還沒告訴 Joey${failed(joey)}`)
     : joey.level === 'decision' ? '已請 Joey 決定，不要重複通知他' : joey.by === 'main' ? '你已回報 Joey' : `已通知 Joey（${e.joey_tier === 'push' ? '已響鈴' : '靜默'}），不要重複通知他`))
-  for (const o of obs.filter(o => o.kind === 'peer')) st.push(unrun(o) ?? (o.owner === 'main' ? `你答應回 ${o.to}${o.due_at ? `（${simTime(o.due_at)} 前）` : ''}${o.state === 'met' ? '：已回' : ''}`
-    : o.level === 'interim' ? `分流器已告訴 ${o.to} 由主線決定` : o.state === 'handed' ? `交給主線回 ${o.to}` : o.state === 'met' ? `已${o.by === 'main' ? '由你' : ''}${o.level === 'message' ? '告訴' : '回'} ${o.to}${e.answered && o.by !== 'main' ? `：「${clip(String(e.answered), 80)}」` : ''}`
+  for (const o of obs.filter(o => o.kind === 'peer')) st.push(unrun(o) ?? (o.by === 'decision card no_reply' ? `決定卡寫明不用回 ${o.to}` : o.owner === 'main' ? `你答應回 ${o.to}${o.due_at ? `（${simTime(o.due_at)} 前）` : ''}${o.state === 'met' ? '：已回' : ''}`
+    : o.level === 'interim' ? `分流器已告訴 ${o.to} 由主線決定` : o.state === 'handed' ? `交給主線回 ${o.to}` : o.state === 'met' ? `已${o.by === 'main' || o.by?.startsWith('send_to_agent') ? '由你' : ''}${o.level === 'message' ? '告訴' : '回'} ${o.to}${e.answered && o.by === 'reply_agent' ? `：「${clip(String(e.answered), 80)}」` : ''}`
     : o.state === 'requested' ? `正在送給 ${o.to}` : o.state === 'waived' ? `沒回 ${o.to}（車道結帳時判這件不用回）` : `還沒回 ${o.to}${failed(o)}`))   // WO-177: waived
   for (const o of obs.filter(o => o.kind === 'receipt')) st.push(unrun(o) ?? (o.state === 'met' ? `run ${o.run_id} 回執已送` : o.state === 'handed' ? `run ${o.run_id} 的回執交給主線${o.failed ? `（排程器沒收下：${clip(String(o.failed), 100)}）` : ''}` : `run ${o.run_id} 還沒回執${failed(o)}`))   // 1.41.1: why it is still owed
   if (e.blocked && blockFactsOn()) st.push(String(e.blocked))                    // WO-125 (B): what the guard refused in the run, as the system counted it
@@ -8436,8 +8502,8 @@ export async function routeRemote(ev: InEvent): Promise<Decision | null> {
 /** inbox role: tell the tg daemon about a mesh send made by the main (send_to_agent). */
 export async function noteMainOutbound(msgId: number | undefined, thread: string | undefined, hop: number | undefined,
   to?: string, text?: string, replyTo?: number | string, delivered = true, o: { line?: Line; ref?: string } = {}): Promise<void> {
-  if (msgId == null && !o.ref) return
-  await peerCall(TG_PORT, '/lanes/outbound', 'POST', { msgId: msgId ?? o.ref, owner: 'main', thread: thread ?? null, hop: hop ?? null, to: to ?? null, text: (text ?? '').slice(0, 400),
+  if (msgId == null && !o.ref && !delivered) return
+  await peerCall(TG_PORT, '/lanes/outbound', 'POST', { msgId: msgId ?? o.ref ?? null, owner: 'main', thread: thread ?? null, hop: hop ?? null, to: to ?? null, text: (text ?? '').slice(0, 400),
     reply_to: replyTo ?? null, delivered, line: o.line ?? 'call' })    // 002k (C4): what the send quotes; with the thread it says which promise the send answers. PL2: the delivery result
 }
 /** inbox role, WO-127 (item 6): the main checked mail #id off itself (its mailbox_check went through): a card it did not answer is closed */
@@ -8629,21 +8695,26 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       const b = await readBody(req)
       // lanes-golive (C2): a mail of the main's is answered in its mailbox, never by an /inject quoting it: only a call's id routes a reply
       const isCall = b.line == null || b.line === 'call'
-      if (isCall) S.outbound[String(b.msgId)] = { owner: String(b.owner ?? 'main'), thread: b.thread ?? null }
+      if (isCall && b.msgId != null) S.outbound[String(b.msgId)] = { owner: String(b.owner ?? 'main'), thread: b.thread ?? null }
       else if (b.line === 'mail' && String(b.owner ?? 'main') === 'main') sentMailThread(String(b.msgId).replace(/^mail-/, ''), 'main', b.reply_to != null,   // WO-164 (9)
         typeof b.title === 'string' ? b.title : typeof b.text === 'string' ? b.text.split('\n')[0] : null)   // WO-164 titles: the mail's title (laneMailBtcc's text starts with it)
       if (b.thread) { const t = ensureThread(String(b.thread), 'main', null, 0); if (b.hop) t.hops = Math.max(t.hops, Number(b.hop)) }
       // 002e: what the main itself tells another agent is part of the day's activity (002d: only the lanes' sends were)
       if (String(b.owner ?? 'main') === 'main' && b.to && b.text) {
+        const mailReply = b.line === 'mail' && b.reply_to != null
+        const tool = mailReply ? 'mailbox_reply' : `send_to_agent(${b.line ?? 'call'})`
+        const ref = b.msgId == null ? '' : String(b.msgId)
         const where = peerThread(String(b.to), b.thread ?? null, b.reply_to ?? null)   // 002k (C1): before mainSentTo closes the promise this send answers; 002l (D4): the quoted message's conversation
-        if (isCall && where.thread && !b.thread && where.from.startsWith('reply_to')) S.outbound[String(b.msgId)] = { owner: 'main', thread: where.thread }
-        ledger({ lane: 'main', thread: b.thread ?? (where.from.startsWith('reply_to') ? where.thread : null), event: `main-send-${b.msgId}`, kind: 'action',
-          text: `send_to_agent(${isCall ? 'call' : String(b.line)}) → ${String(b.to)}：${String(b.text).slice(0, 300)}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
+        if (isCall && b.msgId != null && where.thread && !b.thread && where.from.startsWith('reply_to')) S.outbound[String(b.msgId)] = { owner: 'main', thread: where.thread }
+        ledger({ lane: 'main', thread: b.thread ?? (where.from.startsWith('reply_to') ? where.thread : null), event: ref ? `main-send-${ref}` : undefined, kind: 'action',
+          text: `${tool} → ${String(b.to)}：${String(b.text).slice(0, 300)}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
         // PL2: the turn's events first; 002j/002k C4: a promise it names. 002w (F, gap 16): then the one promise check, onto the event the send is about (the
         // one it answered, else its turn's first). Not awaited: the send is long done
         const turnEv = mainTurn()?.events[0]?.id
-        void mainSentTo(String(b.to), b.thread ?? null, b.reply_to ?? null, String(b.text), String(b.msgId), b.delivered !== false)
-          .then(met => mainCommitmentCheck({ msgId: b.msgId, to: String(b.to), text: String(b.text), thread: where, ev: met[0] ?? turnEv }))
+        const answered = mailReply
+          ? Promise.resolve(b.delivered === true ? meetMailAnswer(Number(b.reply_to), String(b.to), 'mailbox_reply', ref) : [])
+          : mainSentTo(String(b.to), b.thread ?? null, b.reply_to ?? null, String(b.text), ref, b.delivered !== false)
+        void answered.then(met => mainCommitmentCheck({ msgId: b.msgId, to: String(b.to), text: String(b.text), thread: where, ev: met[0] ?? turnEv }))
       }
       saveState(); sendJson(res, 200, { ok: true }); return true
     }

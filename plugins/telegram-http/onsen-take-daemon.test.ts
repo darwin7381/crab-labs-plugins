@@ -55,6 +55,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     PATH: process.env.PATH, TMPDIR: root, HOME: join(root, 'home'), TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: state,
     AGENT_WORKSPACE_DIR: root, GENESIS_LANES: '1', LANES_AGENT: 'adam', ONSEN_HOST: 'Mac-Mini', ONSEN_TAKE: '*',
     ONSEN_OBSERVATION: 'adam', ONSEN_BASE: f.base, ONSEN_REGISTRY_CLI: '0', JEV_SCREEN: '', CRAB_LABS_PLUGINS_ENV: join(root, 'no-config'),
+    GIT_ALLOW_PROTOCOL: 'file', // The daemon checks origin at boot. Fixtures use local transports only.
     USAGE_WALL_READ: '0', HUB_SYNC: '0', TYPESAFE_KEY_FILE: join(root, 'no-key'), LANES_CLAUDE_BIN: join(import.meta.dir, 'test-fixtures/no-claude.sh'),
     ...env, ...settings,
   }
@@ -196,7 +197,7 @@ test('daemon handles a control at dispatch and immediately completes a re-served
   expect(d.journal().filter(l => l.onsen_items)).toHaveLength(0)
 })
 
-test('a group /clear reaches the control handler only from the owner and addressed to this bot', async () => {
+test('only the owner’s addressed group /clear reaches the handler, which requires a registered main', async () => {
   const chat = '-10042'
   const d = await daemon({ ONSEN_OWNER: 'joey', CHANNEL_BOT_TMUX_SESSION: 'test-pane' }, 200, root => {
     writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ allowFrom: ['1'], groups: { [chat]: { allowFrom: [] } }, pending: {} }))
@@ -216,8 +217,11 @@ test('a group /clear reaches the control handler only from the owner and address
   const owner = command('105', 'joey', '/clear@LAB_A_BOT')
   await waitFor(() => owner.state === 'completed')
   expect(d.f.calls.filter(c => c.path.endsWith('/extension-records')).map(c => c.query.get('cursor'))).toEqual([null, 'page+2'])
-  expect(readFileSync(join(d.root, 'tmux-calls'), 'utf8').split('\n').filter(l => l.includes('/clear'))).toEqual(['send-keys -t test-pane /clear Enter'])
-  expect(d.f.calls.filter(c => c.path === '/v1/messages')).toHaveLength(1)
+  const calls = join(d.root, 'tmux-calls')
+  expect(existsSync(calls) && readFileSync(calls, 'utf8').includes('send-keys')).toBe(false)
+  expect(d.f.calls.filter(c => c.path === '/v1/messages').map(c => c.body)).toEqual([
+    expect.objectContaining({ conversation_id: '42', body: expect.stringContaining('找不到唯一的主對話 tmux pane') }),
+  ])
   expect(ordinary.map(row => row.state)).toEqual(ordinary.map(() => 'waiting'))
 })
 
@@ -260,6 +264,22 @@ test('web command lookup failures log once and the next command runs after recov
   expect(warnings()).toHaveLength(1)
 })
 
+test('an addressed stale /model names the retry argument and only the intended bot handles it', async () => {
+  const d = await daemon({ ONSEN_OWNER: 'joey' })
+  d.f.conversations.set('51', 'group')
+  d.f.conversations.set('52', 'direct')
+  const guest = webCommand(d, 'guest', '51', 'tg-42', '/model@lab_a_bot haiku')
+  const foreign = webCommand(d, 'foreign', '52', 'joey', '/model@other_bot haiku')
+  const owner = webCommand(d, 'owner', '51', 'joey', '/model@LAB_A_BOT haiku')
+  const direct = webCommand(d, 'direct', '52', 'tg-42', '/model@lab_a_bot opus')
+  await waitFor(() => owner.state === 'completed' && direct.state === 'completed')
+  expect([guest.state, foreign.state]).toEqual(['waiting', 'waiting'])
+  expect(d.f.calls.filter(c => c.path === '/v1/messages').map(c => [c.body.conversation_id, c.body.body])).toEqual([
+    ['51', '這則是換版或重開前送的，沒做\n請再送一次 `/model haiku`'],
+    ['52', '這則是換版或重開前送的，沒做\n請再送一次 `/model opus`'],
+  ])
+})
+
 test('a missing owner and a missing group sender cannot authorize an addressed command', async () => {
   const d = await daemon()
   d.f.conversations.set('51', 'group')
@@ -298,6 +318,58 @@ test('a numeric Onsen chat keeps its original user metadata and replies to the c
   expect(writes[0]!.body).toMatchObject({ conversation_id: conversation, body: '@lab-b 好' })
   expect(writes[0]!.body.to).toBeUndefined()
 })
+
+function modelItem(f: ReturnType<typeof fakeItems>, id: string, model: string) {
+  const row = f.add(id)
+  Object.assign(row.payload, { kind: 'command', text: '/model ' + model, sent_at: new Date().toISOString() })
+  return row
+}
+
+test('a refused Haiku notice closes its Item on the first claim, before the newer Opus command', async () => {
+  const { f } = await daemon()
+  const writes = () => f.calls.filter(c => c.path === '/v1/messages').map(c => c.body.body)
+  f.refusals.set('/v1/messages', [403])
+  const first = modelItem(f, 'first', 'haiku')
+  await waitFor(() => f.history.some(h => h.item_id === first.id))
+  expect(first.state).toBe('completed')
+  await waitFor(() => writes().length === 2)
+  const next = modelItem(f, 'next', 'opus')
+  await waitFor(() => next.state === 'completed' && writes().length === 4)
+  f.advance(5 * 60_000 + 1)
+  expect(writes()).toEqual(['正在換成 haiku', expect.stringContaining('沒送'), '正在換成 opus', expect.stringContaining('沒送')])
+  for (const row of [first, next]) {
+    expect(row.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
+    expect(f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['completed'])
+    expect(row).toMatchObject({ state: 'completed', not_before: null, failures: 0 })
+  }
+})
+
+for (const [path, status] of [['/v1/messages', 403], ['/v1/conversations/by-chat/1', 503]] as const) {
+  test(`a model Item finishes once when both replies encounter ${status} at ${path}`, async () => {
+    const { f } = await daemon({ ONSEN_BRIDGE_RETRY_MS: '10,20' })
+    f.refusals.set(path, Array(8).fill(status))
+    const first = modelItem(f, 'refused', 'haiku')
+    // A Telegram Item with no known conversation must resolve its chat before either reply can be written.
+    if (path === '/v1/conversations/by-chat/1') delete first.payload.conversation_id
+    const writes = () => f.calls.filter(c => c.path === '/v1/messages')
+    await waitFor(() => f.history.some(h => h.item_id === first.id))
+    expect(first.state).toBe('completed')
+    await waitFor(() => f.calls.filter(c => c.path === path).length === 2)
+    expect(writes()).toHaveLength(status === 403 ? 2 : 0)
+    const before = writes().length
+    f.advance(60 * 60_000)
+    f.refusals.delete(path)
+    f.refusals.set('/v1/messages', [503])
+    const fresh = modelItem(f, 'fresh', 'haiku')
+    await waitFor(() => fresh.state === 'completed' && writes().length === before + 3)
+    const [retry, accepted, result] = writes().slice(before).map(c => c.body)
+    expect(retry).toEqual(accepted)
+    expect(accepted.body).toBe('正在換成 haiku')
+    expect(result.idem_key).not.toBe(accepted.idem_key)
+    expect(first.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
+    expect(first).toMatchObject({ state: 'completed', reason: null, failures: 0, not_before: null })
+  })
+}
 
 test('take uses the existing 30 s menu-owner heartbeat and removes only its own file on exit', async () => {
   const d = await daemon({ CHANNEL_BOT_TMUX_SESSION: 'wo213-test-pane' })

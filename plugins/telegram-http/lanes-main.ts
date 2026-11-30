@@ -23,6 +23,7 @@
 import type { Journal, Row } from './lanes-state.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
+import { OPEN_WORK_REMINDER, type OpenWorkStop } from './lanes-open-work.ts'
 
 import type { CallCheck, CallWait } from './onsen-client.ts'
 import { REG_SETTLE_MS, type Registry } from './onsen-status.ts'
@@ -36,6 +37,8 @@ export type Via = 'tg' | 'inbox'
 export type MainPhase = 'starting' | 'idle' | 'in_turn' | 'walled' | 'gone'
 export type StopCommand = { from: string; message_id: string }
 export type EndReason = 'asked' | 'killed' | 'exited' | 'replaced'
+/** WO-215: SessionEnd reasons that end a session while its process goes on (Claude Code hooks: /clear, an in-session /resume) */
+const SESSION_SWITCH: ReadonlySet<string> = new Set(['clear', 'resume'])
 type CutTurn = { at: number; why: string; retry_at?: number; background_agents?: number }
 
 import { mayTakeItem, personMember, personMessage, type ItemRef } from './onsen-items.ts'
@@ -71,6 +74,7 @@ export type MainEnv = {
   /** the session id the keeper launched (.lanes/main-expected), or a renew in progress */
   expectedSession: () => string[]
   registry?: Pick<Registry, 'mainForAdoption' | 'backgroundAgents'>
+  openWorkStop?: OpenWorkStop
   /** WO-205 (Chiron mesh-13475): the registry shows this agent's live main while M2 has no gen for REG_SETTLE_MS (`open`), or a gen registered
    *  (`clear`): a BTCC page alert to the connector's maintainer, relayed by the agent-inbox daemon with its mesh credential. Fire and forget */
   registryAlert?: (a: { state: 'open' | 'clear'; session?: string; pid?: number; why?: string }) => void
@@ -128,6 +132,7 @@ export type MainEnv = {
 
 export type MainEvent = {
   event: string; session_id?: string; prompt_id?: string; pid?: number; transcript_path?: string; source?: string
+  stop_hook_active?: boolean; task_list_id?: string
   error?: string; tool_name?: string; tool_timeout_ms?: number; tool_input?: any; tool_brief?: Record<string, string>; tool_response?: string; tool_error?: boolean; dids?: string[]; phase?: 'check' | 'final'; reason?: string
   /** 002r: the event fired inside a subagent of the main (the hook input's agent_id): not the main's turn */
   sub?: boolean
@@ -150,6 +155,8 @@ export const batchWaitMs = (): number => { const n = num('LANES_DEFER_MAX_WAIT_S
  *  still holds open is closed as interrupted (Esc fires no Stop: the lab measured M2 in_turn 131 s while the session file, the screen and statusOf said idle
  *  0.4–0.6 s after the key) */
 export let MAIN_IDLE_CONFIRM_MS = num('LANES_MAIN_IDLE_CONFIRM_MS', 4_000)
+/** A blocked Stop leaves the session file idle while the main continues writing in the same turn. */
+export const MAIN_IDLE_AFTER_HOLD_MS = num('LANES_MAIN_IDLE_AFTER_HOLD_MS', 120_000)
 export const __setMainIdleConfirmMs = (ms: number): void => { MAIN_IDLE_CONFIRM_MS = ms }
 export const __setMainStuckMs = (ms: number): void => { MAIN_STUCK_MS = ms }
 /** 002x: the offer's own bound. An idle gen binds an offer within two seconds (1,304 offers of 002v and 002w: the slowest took 1.6 s); one still
@@ -209,6 +216,7 @@ export function createMain(E: MainEnv) {
   /** boot: fold done by the caller (journal.load); pick the live gen */
   function initMain(): void {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
+    idleSince = null
     lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear()
     const live = J().rows('main', r => r.state !== 'gone')
     for (const g of live.slice(0, -1)) endGen(g, 'replaced')            // only one gen can be live
@@ -245,6 +253,10 @@ export function createMain(E: MainEnv) {
     if (g && command && g.prompt_id) J().write('main', g.id, g.state, { stop_command: { ...command, prompt: g.prompt_id } })
     if (cur && !signalOnly) pendingEnd.set(cur, reason)
   }
+  // WO-215 (3): while the daemon switches the main's session for a person (it interrupted the turn, Joey msg 1572), M1 offers nothing: what waits
+  // goes to the session he switched to. Released by that session's start, or by the switch itself when it ends either way
+  let offersHeldUntil = 0
+  function holdOffers(ms: number): void { offersHeldUntil = ms > 0 ? Date.now() + ms : 0; if (ms <= 0) void pump() }
 
   // ------------------------------------------------------------------ WO-177 一: can the main take an item now (the status record)
   /** the status record's member state now (null: no record here) */
@@ -476,7 +488,7 @@ export function createMain(E: MainEnv) {
   }
   async function offerNext(): Promise<void> {
     const g = currentGen()
-    if (!g) return
+    if (!g || Date.now() < offersHeldUntil) return
     // A keeper clear can wake the walled gen. Drive its limit menu first (002k G16a).
     const wall = wallDelivery(g)
     const probe = wall.probe
@@ -898,6 +910,9 @@ export function createMain(E: MainEnv) {
     const ev = String(b.event ?? '')
     if (ev === 'SessionStart') return withMailbox(sessionStart(b, pid))
     let g = currentGen()
+    const heldStop = ev === 'StopHeld'
+    // A held notification acknowledges a check. A late one cannot open or revive its turn.
+    if (heldStop && (!g || g.state !== 'in_turn' || !b.prompt_id || g.prompt_id !== b.prompt_id || (b.session_id && b.session_id !== g.session_id))) return {}
     // 1.53.1 (Mnemosyne #12058, Chiron #12069: builder on txmonster, 2026-11-25): a main whose SessionStart never reached this daemon (the TUI started
     // before the daemon answered, or the daemon restarted under it) was never the main again until its TUI restarted: every later event was "not the
     // main" and its hand-overs piled up unread. With no live gen, any hook event of the registered session (main-expected) adopts it, as its
@@ -912,8 +927,14 @@ export function createMain(E: MainEnv) {
     // sign of life; an idle main that leaves an offer untaken is not excused by its background agents.
     if (b.sub && g.state !== 'in_turn') return {}
     lastEventAt.set(g.id, Date.now())
+    idleSince = null
     if (stuck && !stuck.undelivered && stuck.gen === g.id) { stuck = null; E.tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck') }
     if (b.sub) return {}                                                    // in an open turn: a sign of life (and the all-clear), nothing else
+    if (heldStop) {
+      if (!g.stop_held) setMain(g, 'in_turn', { stop_held: true })
+      return {}
+    }
+    if (g.stop_held) setMain(g, g.state as MainPhase, { stop_held: null })
     const p = String(b.prompt_id ?? '')
     // WO-201 (mesh-13196): before this event binds or pulls anything, the items already bound to this prompt get M2's own output fact (noteOutput)
     if (p && (ev === 'PreToolUse' || ev === 'PostToolUse' || ev === 'Stop')) noteOutput(g, p, ev)
@@ -929,9 +950,11 @@ export function createMain(E: MainEnv) {
         // and compact do get it): the main-only rules go with the session's first prompt (a typed one, or a delivered item's) when its SessionStart could
         // not carry them, and again after a compaction (PreCompact clears the mark). Once per session.
         const row = J().get('main', g.id)!
-        if (row.rules_shown === row.session_id) return {}
+        const reminder = E.openWorkStop ? OPEN_WORK_REMINDER : ''
+        if (row.rules_shown === row.session_id) return reminder ? { additionalContext: reminder } : {}
         setMain(row, row.state as MainPhase, { rules_shown: row.session_id })
-        return withMailbox({ additionalContext: E.context(E.agent, String(row.session_id)) })
+        const context = E.context(E.agent, String(row.session_id))
+        return withMailbox({ additionalContext: reminder ? `${context}\n${reminder}` : context })
       }
       case 'PreCompact': {
         const row = J().get('main', g.id)!
@@ -975,12 +998,21 @@ export function createMain(E: MainEnv) {
         return got.length ? { additionalContext: renderPulled(got) } : {}
       }
       case 'Stop': {
-        if (!p) return {}
-        beginTurn(g, p)
+        if (p) beginTurn(g, p)
+        const session = b.session_id || g.session_id
         if (b.phase !== 'final') {
-          const mp = pullable(g) ? mentionsNow() : null                                     // WO-181: only when something is pulled now
-          const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
-          if (got.length) return { block: '這一輪先不要結束。' + renderPulled(got) }
+          if (p) {
+            const mp = pullable(g) ? mentionsNow() : null                                   // WO-181: only when something is pulled now
+            const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
+            if (currentGen() !== g || g.state !== 'in_turn' || g.prompt_id !== p) return {}
+            if (got.length) {
+              setMain(g, 'in_turn', { stop_held: true })
+              return { block: '這一輪先不要結束。' + renderPulled(got) }
+            }
+          }
+          const openWork = E.openWorkStop?.check(session, (b.task_list_id ?? process.env.CLAUDE_CODE_TASK_LIST_ID) || session, p, b.stop_hook_active === true)
+          // A hook without a prompt ID still identifies the main's Tasks. Only a named turn can bind or finish deliveries.
+          if (!p) return openWork ? { block: openWork } : {}
           const t = turnWork(g, p)
           // 002q (M3), 002w (B): the main's turn may not end silently while it still owes what the turn works on, the rule the lane stop applies to a
           // lane: a Joey line, a peer's answer, a scheduler receipt, handed to it or open on what it owns. Code, no model, before the aids; over turnWork
@@ -991,14 +1023,21 @@ export function createMain(E: MainEnv) {
             const owed = E.mainOwed(t.events)
             if (owed.length) {
               for (const r of t.items) if (r.onsen_items && owed.some(o => o.id === r.event)) E.itemReceiver?.()?.report(r.onsen_items, 'owed')
-              setMain(gen, 'in_turn', { owed_hold: p, owed_events: owed.map(o => o.id) })
-              return { block: `這一輪還欠事沒交代，先不要結束：${owed.map(o => `${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。` }
+              setMain(gen, 'in_turn', { stop_held: true, owed_hold: p, owed_events: owed.map(o => o.id) })
+              const reason = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
+              return { block: openWork ? `${reason}\n${openWork}` : reason }
             }
+          }
+          if (openWork) {
+            setMain(gen, 'in_turn', { stop_held: true })
+            return { block: openWork }
           }
           const its = t.carried ? [] : t.items.filter(r => r.state === 'bound').map(aidItem), w = t.carried ? work.get(g.id) : undefined
           return { items: its, outputs: outputs.get(p) ?? [], ...(w ? { context: { items: w.items, outputs: w.outputs } } : {}),
             turn: turnOf(J().get('main', g.id)!, p), ...(E.memory ? E.memory() : { proposals: [], curator: false }) }   // PL5: the memory gate's facts
         }
+        E.openWorkStop?.stopped(session, p)
+        if (!p) return {}
         { // 002v: the work this turn leaves for the next (the turn's items, or the outputs it adds to the work it carried on)
           const mine = items(r => r.gen === g.id && r.prompt_id === p && (r.state === 'bound' || r.state === 'done') && r.kind !== 'digest')
           const outs = outputs.get(p) ?? [], w = work.get(g.id)
@@ -1059,7 +1098,10 @@ export function createMain(E: MainEnv) {
         // one (SessionStart source clear, a new session id). The process is the main ("a SessionStart from the process of the live gen is accepted").
         // Ending the gen here left no live gen: the new session was refused ("not the registered main") and nobody was the main until the TUI
         // restarted. A session that ends while its process goes on ends no gen; the end of an older session of this process is ignored.
-        if (String(b.reason ?? '') === 'clear' || (b.session_id && g.session_id && String(b.session_id) !== String(g.session_id))) return {}
+        // WO-215 (Chiron 01:47Z): one rule, the process goes on, read from the hook itself. Claude Code's SessionEnd reasons (code.claude.com hooks):
+        // `clear` and `resume` ("Session switched via interactive /resume", typed or the daemon's) are a switch inside the process; every other reason
+        // (logout, prompt_input_exit, other) is the process ending, and the gen ends at once, as before
+        if (SESSION_SWITCH.has(String(b.reason ?? '')) || (b.session_id && g.session_id && String(b.session_id) !== String(g.session_id))) return {}
         endGen(g, pendingEnd.get(g.id) ?? 'exited'); return {}
       }
     }
@@ -1093,6 +1135,7 @@ export function createMain(E: MainEnv) {
     // another session in the same process while a turn was open (a /clear, a /resume): the turn is over; its items are settled as at a gen's end
     if (same && same.state === 'in_turn' && same.prompt_id && !goesOn) capped = settle(same, items(r => (r.state === 'offered' || r.state === 'bound') && r.gen === same.id && r.prompt_id === same.prompt_id), 'session_start').capped
     const id = String(pid)
+    offersHeldUntil = 0                                                     // WO-215 (3): the process has its next session; a switch's hold is over
     if (b.source === 'clear') work.delete(id)                               // 002w (B, 24a): the new session never saw that work
     // 002w (E, gap 13): the main's wall is an episode of the AGENT: a gen that ended walled hands its open episode to this one, whose first final Stop
     // ends it with the one wall-down notice (2a936a7: the episode ended with the gen, and Joey heard main-wall-up and never the recovery)
@@ -1105,13 +1148,14 @@ export function createMain(E: MainEnv) {
     // measure), so a resumed main gets the rules on its first prompt instead (UserPromptSubmit)
     const carried = ['startup', 'clear', 'compact'].includes(String(b.source ?? ''))
     J().write('main', id, goesOn ? 'in_turn' : E.streamOpen(pid) ? 'idle' : 'starting', { pid, session_id: sid, transcript_path: b.transcript_path ?? (goesOn ? same!.transcript_path ?? null : null),
-      source: b.source ?? null, ...(goesOn ? {} : { prompt_id: null, tool_open: null, stopped_prompt: null }), end_reason: null, rules_shown: carried ? sid : null, ...carry,
+      source: b.source ?? null, stop_held: null, ...(goesOn ? {} : { prompt_id: null, tool_open: null, stopped_prompt: null }), end_reason: null, rules_shown: carried ? sid : null, ...carry,
       cut_turn: previous?.cut_turn ?? null, resume_sent: previous?.resume_sent ?? null, resumes: previous?.resumes ?? 0,
       undelivered_since: previous?.undelivered_since ?? null })
     cur = id
     registryGap = null
     // the alert's recovery; after a daemon start it is not known whether one is open (BTCC treats a clear with none open as nothing)
     if (registryAlertOpen !== false) { registryAlertOpen = false; try { E.registryAlert?.({ state: 'clear' }) } catch (e) { E.log('warn', `lanes: registry alert: ${e}`) } }
+    idleSince = null
     lastEventAt.set(id, Date.now())
     try { E.expect?.(sid) } catch {}                                       // 002v: the main's session now (a /clear changed it): the next launch's id
     E.log('info', `lanes: main gen ${id} (session ${sid}, ${b.source ?? 'startup'})`)
@@ -1154,29 +1198,30 @@ export function createMain(E: MainEnv) {
     void pump()
   }
   /** every few seconds: kill -0 (SIGKILL fires no hook), the stuck rule, and a pump (an item no stream could take is still queued) */
-  /** WO-157b: the main's statusOf as the daemon reads it now (idle: true when its state is idle). Two readings at least MAIN_IDLE_CONFIRM_MS apart that
+  /** WO-157b: the main's statusOf as the daemon reads it now (idle: true when its state is idle). Two readings a confirmation window apart that
    *  both say idle while M2 holds the turn open, and no hook event of the gen between them: the turn ended without a Stop (Esc). It is closed as
    *  interrupted (cutTurn, as beginTurn does for a turn that never got Stop or StopFailure), M2 goes idle, the items that came in meanwhile are offered
    *  and the cut ones ride with the next delivery (WO-157c). Returns true when it closed a turn.
    *  WO-169: `interruptedAt` (ms): since when the status record has said the screen shows this turn interrupted (the judge read 「Interrupted · What
    *  should Claude do instead?」). Seen after the gen's last hook event, it is the evidence the second reading waits for: the turn is closed at once. Seen
    *  before it (a record not yet re-judged after a new turn began), it is not: the two readings as above */
-  let idleSeen: { gen: string; at: number; ev: number } | null = null
+  let idleSince: number | null = null
   function statusIdle(isIdle: boolean, now = Date.now(), interruptedAt: number | null = null): boolean {
     const g = currentGen()
-    if (!g || g.state !== 'in_turn' || !isIdle) { idleSeen = null; return false }
+    if (!g || g.state !== 'in_turn' || !isIdle) { idleSince = null; return false }
     const ev = lastEventAt.get(g.id) ?? 0
     const seen = interruptedAt != null && interruptedAt > ev
-    if (seen) idleSeen = { gen: g.id, at: now, ev }
+    if (seen) idleSince = now
     else {
-      if (!idleSeen || idleSeen.gen !== g.id || idleSeen.ev !== ev) { idleSeen = { gen: g.id, at: now, ev }; return false }
-      if (now - idleSeen.at < MAIN_IDLE_CONFIRM_MS) return false
+      if (idleSince == null) { idleSince = now; return false }
+      const confirmMs = g.stop_held ? MAIN_IDLE_AFTER_HOLD_MS : MAIN_IDLE_CONFIRM_MS
+      if (now - idleSince < confirmMs) return false
     }
-    const heldS = Math.round((now - idleSeen.at) / 1000)
-    idleSeen = null
+    const heldS = Math.round((now - idleSince) / 1000)
+    idleSince = null
     const back = cutTurn(g).filter(r => owed(r))
     openTools.delete(g.id)
-    setMain(g, 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null, ended_by: 'interrupted' })   // WO-172: the turn's end, for its turn_end facts
+    setMain(g, 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null, stop_held: null, ended_by: 'interrupted' })   // WO-172: the turn's end, for its turn_end facts
     // WO-157c (Chiron 15:25Z, 1): the cut items are held, not offered on their own (1.55.1 offered them and the main began again 4 s after Esc); what
     // came in during the turn and never reached the conversation is offered now, with them riding
     E.log('info', `lanes: main gen ${g.id}: its turn ended without a Stop (${seen ? 'the status record shows it interrupted' : `statusOf idle for ${heldS} s`}, no hook event): closed as interrupted, ${back.length} item(s) held to ride the next delivery`)
@@ -1312,7 +1357,7 @@ export function createMain(E: MainEnv) {
       J().write('msg', r.id, 'queued', { reason: 'offer_untaken', gen: null, prompt_id: null, missed_state: deliveryNow(), missed_gen: g?.id })
     }
   }
-  return { offerMissed, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, turnWork, turnStart, openTool,
+  return { offerMissed, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, turnWork, turnStart, openTool,
     replaceQueued, mainCanTake, deliveryNow, statusChanged, items: (pred: (r: Row) => boolean = () => true) => items(pred) }
 }
 
