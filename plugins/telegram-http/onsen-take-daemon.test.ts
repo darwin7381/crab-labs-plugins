@@ -151,6 +151,26 @@ async function activePerson(id: string, bind = true) {
   return { ...connected, row, stop }
 }
 
+test('open-work Stop keeps the take Item owed in the same check', async () => {
+  const { d, sid, hook, offers } = await connectedMain(() => ({ LANES_OPEN_WORK_STOP: 'adam' }))
+  const list = join(d.root, 'home/.claude/tasks', sid)
+  mkdirSync(list, { recursive: true })
+  writeFileSync(join(list, '1.json'), JSON.stringify({ id: '1', subject: '核對回執', status: 'pending' }))
+  const row = d.f.add('open-work-item')
+  await waitFor(() => offers.some(n => n.content.includes(row.id)))
+  await hook('UserPromptSubmit', { dids: [offers.find(n => n.content.includes(row.id)).meta.did] })
+  const check = await hook('Stop', { phase: 'check' })
+  expect(check.item_stop).toBe('check')
+  expect(check.block).toMatch(/這一輪還欠事沒交代.*\n你手上還有 1 件現在就能做：#1 核對回執/u)
+  await waitFor(() => row.reason === 'owed')
+  const retry = await hook('Stop', { phase: 'check', stop_hook_active: true })
+  expect(retry.block).toBeUndefined()
+  expect(retry.item_stop).toBe('done')
+  await hook('Stop', { phase: 'final' })
+  await waitFor(() => row.state === 'completed', 8000)
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'owed', 'completed'])
+}, 12000)
+
 test.each(['none', 'other PID', 'unknown PID'])('a busy main survives a late first notification GET (peer: %s)', async peerIdentity => {
   const { d, client, registryFile, entry, hook } = await connectedMain(root => {
     const file = join(root, 'home/.claude/sessions', process.pid + '.json')
@@ -2005,6 +2025,65 @@ test.each(['lane without receipt', 'main without receipt', 'main receipt', 'main
     expect(row.events?.at(-1)?.note).toBeNull()
   }
 }, 20000)
+
+test.each(['CLI after restart', 'receipt tool'])('the main files a handed schedule from a later task-notification turn (%s)', async route => {
+  const { d, hook, client, offers, transcript } = await connectedMain(root => {
+    writeFileSync(join(root, 'hold-after-handoff'), '')
+    return scriptedLane(root)
+  })
+  const run = '7768', call = '2308', summary = 'Verified the background result.'
+  const text = '[scheduled][check][run:7768] explicit handover'
+  d.f.scheduleCalls.set(call, { id: call, run, result: null })
+  const row = d.f.add('handed-schedule', 'schedule', { from: 'scheduler', call_id: call, refs: [{ kind: 'run', value: run }],
+    payload: { text, line: 'call', run_id: run, frequency: 'high' } })
+  await waitFor(() => row.claim?.session_id?.includes('.reflex.') === true)
+  writeFileSync(join(d.root, 'release-lane'), '')
+  await waitFor(() => offers.some(n => n.content.includes(text)), 10000)
+  await hook('UserPromptSubmit', { dids: offers.find(n => n.content.includes(text)).meta.did.split(',') })
+  await waitFor(() => row.claim?.session_id === 'main')
+  unlinkSync(join(d.root, 'hold-after-handoff'))
+  await waitFor(() => d.journal().some(r => r.rec === 'run' && r.state === 'exited'))
+  expect(row.state).toBe('claimed')
+  expect(d.f.scheduleCalls.get(call)!.result).toBeNull()
+  const children = join(transcript.slice(0, -'.jsonl'.length), 'subagents')
+  const child = join(children, 'agent-verify.jsonl')
+  if (route === 'receipt tool') {
+    mkdirSync(children, { recursive: true })
+    writeFileSync(child, JSON.stringify({ type: 'assistant', message: { content: 'Verifying the snapshots.' } }) + '\n')
+  }
+  await hook('Stop', { phase: 'final' })
+  if (route === 'CLI after restart') {
+    await waitFor(() => row.state === 'completed', 8000)
+    await client.close()
+    await d.restart()
+    await hook('SessionStart', { source: 'startup' })
+  } else {
+    await waitFor(() => row.reason === 'background', 8000)
+    unlinkSync(child)
+  }
+  const prompt_id = 'background-finished'
+  await hook('UserPromptSubmit', { prompt_id, source: 'task-notification', dids: [] })
+  const cli = (prompt = prompt_id) => hook('PreToolUse', { prompt_id: prompt, tool_name: 'Bash', tool_input: { command: `btcc-receipt complete ${run} --note "${summary}"` } })
+  if (route === 'CLI after restart') expect((await cli()).deny).toContain('Call result queued')
+  else {
+    const answer = await client.callTool({ name: 'receipt', arguments: { run_id: run, call_id: call, outcome: 'done', summary } })
+    expect(answer.isError).not.toBe(true)
+    expect(JSON.stringify(answer.content)).toContain('Call result queued')
+  }
+  await waitFor(() => d.f.scheduleCalls.get(call)!.result !== null)
+  expect(d.f.scheduleCalls.get(call)!.result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: summary } })
+  if (route === 'receipt tool') {
+    await hook('Stop', { prompt_id, phase: 'final' })
+    await waitFor(() => row.state === 'completed', 8000)
+  }
+  expect((await cli(route === 'receipt tool' ? '' : prompt_id)).deny).toBe('Call 2308 已經是 completed，不能再改')
+  if (route === 'receipt tool') {
+    const duplicate = await client.callTool({ name: 'receipt', arguments: { call_id: call, outcome: 'done', summary: 'another result' } })
+    expect(duplicate.isError).toBe(true)
+    expect(duplicate.content).toEqual([{ type: 'text', text: 'Call 2308 已經是 completed，不能再改' }])
+  }
+  expect(d.f.calls.filter(c => c.path === '/v1/calls/2308/state')).toHaveLength(1)
+}, 26000)
 
 test.each(['missing', 'ended', 'forbidden', 'unavailable'])('only the main claim can close a delayed Item for a %s Call', async scenario => {
   const { d, client } = await connectedMain()

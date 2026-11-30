@@ -148,7 +148,9 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
       const reply = callLookups.get(single)
       if (reply && reply.status !== 200) return error(reply.status, 'lookup')
       if (!reply && !scheduleCalls.has(single) && ![...rows.values()].some(r => r.call_id === single)) return error(404, 'not_found')
-      return detail({ id: single, state: reply?.state ?? 'running' })
+      const result = scheduleCalls.get(single)?.result ?? null
+      const completed = result !== null && [...rows.values()].some(r => r.call_id === single && r.kind === 'schedule' && r.state === 'completed')
+      return detail({ id: single, state: reply?.state ?? (completed ? 'completed' : 'running'), result })
     }
     const callId = /^\/v1\/calls\/([^/]+)\/state$/.exec(path)?.[1]
     if (callId && req.method === 'PUT') {

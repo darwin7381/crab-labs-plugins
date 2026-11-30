@@ -2464,6 +2464,85 @@ test('a completed schedule keeps the Call empty until its main files a late rece
   expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
 })
 
+test('main receipt ownership survives the lane handoff, the claim acknowledgement and a ledger reopen', async () => {
+  const r = rig(), run = '7768', call = '2308', lane = 'adam.reflex.159'
+  await r.mode.probe()
+  const row = r.f.add('handoff', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, lane, 'lane-run')
+  const result = { outcome: 'ok' }
+  await expect(r.claims.recordMainReceipt('unrelated', run, call, result)).rejects.toThrow('不能對應')
+  r.claims.report(row.id, 'reassigned')
+  expect(r.claims.recordTurnResult(row.id, 'lane-run', result)).toBe(false)
+  await r.sync()
+  expect(row.state).toBe('waiting')
+  const restored = new Claims(r.file, r.client, () => {}, () => {}, r.f.now)
+  expect(restored.held()).toEqual([])
+  const attempts = await Promise.allSettled([
+    restored.recordMainReceipt('next', run, '', result), restored.recordMainReceipt('next', '', call, result),
+  ])
+  expect(attempts.map(a => a.status).sort()).toEqual(['fulfilled', 'rejected'])
+  await r.sync()
+  expect(r.f.calls.filter(c => c.path === '/v1/calls/2308/state').map(c => c.body)).toEqual([{ result }])
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'reassigned'])
+  restored.stop()
+})
+
+test('unnumbered main receipts prefer this turn and require a number when two Calls qualify', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const rows = ['1', '2', '3'].map(call => {
+    const run = '80' + call
+    r.f.scheduleCalls.set(call, { id: call, run, result: null })
+    return r.f.add('schedule-' + run, 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  })
+  await r.receiver.receive(rows.map(row => itemRef(row)))
+  rows.forEach((row, i) => r.claims.bind(row.id, 'main', i ? 'two' : 'one'))
+  const submit = (turn: string, run = '', call = '') => r.claims.recordMainReceipt(turn, run, call, { outcome: 'ok' })
+  await expect(submit('two')).rejects.toThrow('請寫明 run 或 Call 編號；你手上的是 run 802 / Call 2、run 803 / Call 3')
+  await expect(submit('two', '802', '3')).rejects.toThrow('不能對應')
+  expect((await submit('one')).call).toBe('1')
+  expect((await submit('later', '', '2')).run).toBe('802')
+  r.f.callLookups.set('3', { status: 503 })
+  await expect(submit('two', '803')).rejects.toThrow('無法確認 Call 3')
+  r.f.callLookups.set('3', { status: 200, state: 'cancelled' })
+  await expect(submit('later', '803')).rejects.toThrow('Call 3 已經是 cancelled，不能再改')
+  await r.sync()
+  expect(r.f.calls.filter(c => c.path.endsWith('/state')).map(c => c.path).sort()).toEqual(['/v1/calls/1/state', '/v1/calls/2/state'])
+})
+
+test('an upgrade recovers a previous main’s missing receipt by Call number after the Item claim was retired', async () => {
+  const r = rig(), call = '219', run = '824'
+  await r.mode.probe()
+  const row = r.f.add('old-main-schedule', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'original-turn', crypto.randomUUID())
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  const old = JSON.parse(readFileSync(r.file, 'utf8'))
+  delete old.mainCalls
+  expect(old.claims).toEqual({})
+  writeFileSync(r.file, JSON.stringify(old))
+  const client = new OnsenClient(r.client.cfg), claims = new Claims(r.file, client, () => {}, () => {}, r.f.now)
+  clean.push(() => { claims.stop(); client.stop() })
+  expect((await claims.recordMainReceipt('background-result', '', call, { outcome: 'ok' })).run).toBe(run)
+  await client.syncNow(true)
+  expect(r.f.scheduleCalls.get(call)?.result).toEqual({ outcome: 'ok' })
+})
+
+test.each(['completed', 'failed', 'expired', 'cancelled'])('a retired Call reports its Onsen state %s when named by run or Call', async state => {
+  const r = rig(), call = '2308', run = '7768'
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  r.f.callLookups.set(call, { status: 200, state })
+  for (const [byRun, byCall] of [[run, ''], ['', call]] as const) {
+    await expect(r.claims.recordMainReceipt('other-turn', byRun, byCall, { outcome: 'ok' }))
+      .rejects.toThrow(`Call 2308 已經是 ${state}，不能再改`)
+  }
+  expect(r.f.calls.some(c => c.method === 'PUT')).toBe(false)
+})
+
 test('a receipt arriving before the queued completion is sent gets the first PUT', async () => {
   const r = rig(), run = '825', call = '220', session = crypto.randomUUID()
   const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
