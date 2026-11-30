@@ -125,7 +125,8 @@ def main():
                  'permissionDecisionReason': 'refused: the reply tool belongs to the main session; a subagent returns its result to the main, and the main answers Joey.'}})
         return
     body = {'event': ev, 'session_id': p.get('session_id'), 'prompt_id': p.get('prompt_id'), 'pid': int(pid) if pid.isdigit() else None,
-            'transcript_path': p.get('transcript_path'), 'source': p.get('source'), 'tool_name': p.get('tool_name'), 'error': p.get('error')}
+            'transcript_path': p.get('transcript_path'), 'source': p.get('source'), 'tool_name': p.get('tool_name'), 'error': p.get('error'),
+            'task_list_id': os.environ.get('CLAUDE_CODE_TASK_LIST_ID', '')}
     if ev == 'UserPromptSubmit':
         prompt = str(p.get('prompt') or '').lstrip()
         body['dids'] = DID.findall(prompt)
@@ -163,7 +164,6 @@ def main():
     if ev == 'Stop':
         body['phase'] = 'check'
         body['stop_hook_active'] = p.get('stop_hook_active') is True
-        body['task_list_id'] = os.environ.get('CLAUDE_CODE_TASK_LIST_ID', '')
     r = post(body, 1.2 if ev == 'SessionEnd' else 10)
     if ev == 'SessionStart' and r.get('additionalContext'):
         out({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': r['additionalContext']}})

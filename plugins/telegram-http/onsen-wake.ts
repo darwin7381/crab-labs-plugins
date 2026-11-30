@@ -25,6 +25,7 @@
 //                doing code did that) | old (the router's rules, the fixed paths). Onsen 0.9.4 ignores a field it does not know: until fleet-core stores it,
 //                the rule's `wake:` prefix is what tells the two apart in Onsen
 import type { InEvent, RouteTapCtx, WakeTapCtx } from './lanes.ts'
+import { TASK_CHECK_RULE } from './lanes-open-work.ts'
 
 export const SOURCE_KINDS = ['joey_tg', 'joey_edit', 'joey_form', 'peer_call', 'peer_mail', 'mail_ring', 'mail_event', 'scheduled', 'alert', 'board',
   'wd_keepwarm', 'wd_mail', 'wd_stall', 'wd_restart', 'wd_resume', 'external', 'handoff', 'card', 'batch', 'lane_exit', 'other'] as const
@@ -210,7 +211,7 @@ export function wakeItem(row: Record<string, unknown>, ctx: Pick<RouteTapCtx, 'e
  *            closed before Joey's message reached it)
  *  other     handoff-router-failed (the router threw on an event it had recorded) · handoff-thread-stop (a thread stopped at its hop / token limit) ·
  *            wake-row (an event-keyed wake line no caller named: none today) */
-export const HAND_RULES = ['handoff_main', 'handoff-woke-deferred', 'handoff-addToMain', 'handoff-synthesis', 'card-now', 'card-deferred', 'card-due', 'defer-batch',
+export const HAND_RULES = ['handoff_main', 'handoff-woke-deferred', 'handoff-addToMain', 'handoff-synthesis', TASK_CHECK_RULE, 'card-now', 'card-deferred', 'card-due', 'defer-batch',
   'exit-owes', 'exit-failed', 'exit-none', 'exit-synthesis', 'exit-curator', 'exit-closed', 'handoff-router-failed', 'handoff-thread-stop', 'wake-row']
 /** the hand-over's target: `wake` (the main idle at that moment: M1 offers its item) and a `no_wake` with an item (the main busy, walled, starting, gone)
  *  go by the main's M2 record like a route to the main; a `no_wake` with no item (a card that can wait, a run that owed nothing) is `none` */

@@ -69,7 +69,7 @@ import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.t
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents } from './background-agents.ts'
-import { OpenWorkStop } from './lanes-open-work.ts'
+import { OpenWorkStop, TASK_CHECK_RULE } from './lanes-open-work.ts'
 import { MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { RoamerItems } from './roamer-items.ts'
 import { Claims } from './onsen-claims.ts'
@@ -4409,10 +4409,13 @@ const sendLaneCall: NonNullable<Lanes.LanesDeps['meshSend']> = async (to, text, 
 // The pin and the Stop gate share the same transcript cursor, including completion notices.
 const background = new BackgroundAgents()
 const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid)
+const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
+const openWorkStop = Lanes.LANES_ON && !INBOX_ONLY && switchOn(process.env.LANES_OPEN_WORK_STOP, lanesAgent)
+  ? new OpenWorkStop(lanesAgent, STATE_DIR, sid => (backgroundAgents(sid)?.agents ?? 0) > 0, m => log('warn', m)) : undefined
 
 // 002 lanes wiring (inert unless GENESIS_LANES=1)
 if (Lanes.LANES_ON) {
-  const agent = process.env.LANES_AGENT ?? INBOX_SELF
+  const agent = lanesAgent
   Lanes.lanesInit({
     // WO-157 (Chiron 13:46Z): the one state source: the status record computed now (what goes to Onsen; WO-169: currentStatus()); null = no status here
     mainStatus: () => onsenStatusCompute ? onsenStatusCompute() : null,
@@ -4420,8 +4423,7 @@ if (Lanes.LANES_ON) {
     dmPerson,                                                             // 1.58.13: a DM thread's title names the person on that account
     role: INBOX_ONLY ? 'inbox' : 'tg',
     agent,
-    openWorkStop: !INBOX_ONLY && switchOn(process.env.LANES_OPEN_WORK_STOP, agent)
-      ? new OpenWorkStop(agent, STATE_DIR, sid => (backgroundAgents(sid)?.agents ?? 0) > 0, m => log('warn', m)) : undefined,
+    openWorkStop,
     workspaceDir: AGENT_WORKSPACE_DIR,
     transcriptDir: TRANSCRIPT_DIR,
     httpPort: HTTP_PORT as number,
@@ -4904,14 +4906,15 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
   // WO-147 (Onsen step 4a, ONSEN_WAKE_LOG): every route record (routing.jsonl line) as one wake row in Onsen (onsen-wake.ts), through the spool. Read only:
   // the row is built from the record the router already wrote and appended to the spool after the router's own step (a microtask: toMain has given the
   // event its M1 item by then, and nothing of the route waits for it); any failure is logged once an hour and that row is dropped.
-  if (Lanes.LANES_ON && OnsenWake.wakeLogOn(process.env, ONSEN_AGENT)) {
+  const allWakes = OnsenWake.wakeLogOn(process.env, ONSEN_AGENT)
+  if (Lanes.LANES_ON && (allWakes || openWorkStop)) {
     const host = (process.env.ONSEN_HOST ?? '').trim() || hostname().replace(/\.local$/, '')
     const boot = randomBytes(3).toString('hex')
     let seq = 0, warnAt = 0
     const warn = (e: unknown): void => { if (Date.now() - warnAt > 3600_000) { warnAt = Date.now(); log('warn', `onsen: wake row dropped (${e instanceof Error ? e.message : e}); routing unchanged`) } }
     /** WO-169: a wake row's member_state is the status record at that moment (the one decideWake read), else the one last handed out */
     const recordNow = (): OnsenStatus.StatusView | null => { try { return currentStatus() } catch { return lastView } }
-    Lanes.observeRoutes((row, ctx) => {
+    if (allWakes) Lanes.observeRoutes((row, ctx) => {
       if (ONSEN_TAKE_ON) return
       const now = Date.now(), at = new Date(now).toISOString(), n = ++seq
       const memberState = OnsenWake.memberStateOf(recordNow(), ctx.main)
@@ -4925,7 +4928,7 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
     // 1.49.1 (Chiron, WO-147 09:56Z): the hand-over decisions (handoff_main, a decision card, the deferred cards' batch, a lane run's end): one row per
     // event-keyed wake line of the state journal (onsen-wake.ts handItem; at = the line's ts)
     Lanes.observeWakes((line, ctx) => {
-      if (ONSEN_TAKE_ON) return
+      if (ONSEN_TAKE_ON || (!allWakes && ctx.rule !== TASK_CHECK_RULE)) return
       const now = Date.now(), n = ++seq
       const memberState = OnsenWake.memberStateOf(recordNow(), ctx.main)
       queueMicrotask(() => {
@@ -4935,8 +4938,8 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
         } catch (e) { warn(e) }
       })
     })
-    onsenWakeLog = true
-    log('info', `onsen: wake log on for ${ONSEN_AGENT} (host ${host}): every routing.jsonl row and every hand-over wake line of the state journal also as a row in Onsen (POST ${onsen.cfg.base}/wake/batch, through the spool)`)
+    onsenWakeLog = allWakes
+    if (allWakes) log('info', `onsen: wake log on for ${ONSEN_AGENT} (host ${host}): every routing.jsonl row and every hand-over wake line of the state journal also as a row in Onsen (POST ${onsen.cfg.base}/wake/batch, through the spool)`)
   }
   // WO-145 (ONSEN_FORM_LINKS): the answers to the page forms this agent sent come in by a long poll and go to the main as Joey's message would
   if (ONSEN_VISIBLE.forms) {

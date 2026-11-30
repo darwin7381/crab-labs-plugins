@@ -23,6 +23,7 @@
  */
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
+import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
 import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
 import { createMain, mainContext, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
@@ -376,6 +377,7 @@ function mainEnv() {
   return {
     journal, agent: D.agent, log: D.log, registry: D.registry, openWorkStop: D.openWorkStop, itemReceiver: () => itemReceiver, takingItems,
     writeItem: write => itemWriter?.(write), writtenItemId: key => itemClient?.writtenItemId(key), restartSession: D.restartSession,
+    taskChecks: D.openWorkStop && mainTaskChecks(D.openWorkStop),
     // WO-205: the tg daemon holds no BTCC credential; its agent-inbox daemon sends the alert with its own
     registryAlert: (a: { state: 'open' | 'clear'; session?: string; pid?: number; why?: string }): void => {
       void inboxPost('/lanes/registry-alert', a).then(r => D.log(r?.ok ? 'info' : 'warn', `lanes: registry alert ${a.state}: ${r?.text ?? 'the agent-inbox daemon did not answer'}`))
@@ -993,13 +995,16 @@ let asWakeSeq = 0                                                       // count
 export function observeWakes(fn: ((line: Record<string, unknown>, ctx: WakeTapCtx) => void) | null): void { wakeTap = fn }
 /** the newest M1 item's creation number (0: none) */
 function itemSeq(): number { let n = 0; for (const r of journal?.t.msg.values() ?? []) if (r.n > n) n = r.n; return n }
+function decideHand(c: HandDecision): WakeVerdict {
+  return decideWake({ kind: c.kind, urgency: c.urgency, sender: c.lane ?? 'router' },
+    wakeStateOf(null, { owner: null }), wakeTable(), agentWakeRules(routerCfg()))
+}
 /** run `fn` (a hand-over: sync) as decision `c`: the wake tap reads it when the event-keyed wake line is written. With no tap: just `fn()`. */
-function asWake<T>(c: HandDecision, fn: () => T): T {
+function asWake<T>(c: HandDecision, fn: () => T, verdict?: WakeVerdict): T {
   // WO-157: with LANES_WAKE_DECIDE the hand-over is decideWake's (hand: the main by the state map; hand-silent: recorded only); the hand-over code does what
   // it says (the lane already chose: handoff_main, a card that can or cannot wait, the run's end) and a hand-over that does otherwise is logged
-  let verdict: WakeVerdict | undefined
-  if (wakeDecideOn() && mainStatusNow()) {
-    try { verdict = decideWake({ kind: c.kind, ...(c.urgency ? { urgency: c.urgency } : {}), sender: c.lane ?? 'router' }, wakeStateOf(null, { owner: null }), wakeTable(), agentWakeRules(routerCfg())) } catch {}
+  if (!verdict && wakeDecideOn() && mainStatusNow()) {
+    try { verdict = decideHand(c) } catch {}
   }
   if (!wakeTap && !verdict) return fn()
   const prev = handCtx, seq0 = ++asWakeSeq
@@ -6313,11 +6318,43 @@ function addToMain(evId: string, o: Ob, lane: Lane, text: string, carry?: { cont
 }
 /** PL7 (M4): what the main is given with no inbound event of its own (a /main renew brief, the router's fallback) is an M3 record owed to the main
  *  (owner main, one main obligation) and the M1 item that carries it: the one wake rule sees it like any hand-over */
-function oweMain(id: string, kind: ItemKind, notif: Notif, o: { cls: EvClass; from: string; text: string; via?: Via; target?: string }): string {
+function oweMain(id: string, kind: ItemKind, notif: Notif, o: { cls: EvClass; from: string; text: string; via?: Via; target?: string; fields?: Record<string, unknown> }): string {
   events.open(id, { class: o.cls, owner: 'main', from: o.from, text: o.text, obligations: [{ kind: 'main', level: 'handed', owner: 'main', handoff: id }] })
-  const item = main.enqueue(kind, notif, { via: o.via ?? 'tg', event: id, ...(o.target ? { target: o.target } : {}) })
+  const item = main.enqueue(kind, notif, { via: o.via ?? 'tg', event: id, target: o.target, fields: o.fields })
   events.set(id, x => x.kind === 'main', { item })
   return item
+}
+
+/** The queued M1 message owns the deduplication keys. Its single journal write also survives a restart before the stream opens. */
+function mainTaskChecks(work: OpenWorkStop) {
+  const given = new Set<string>()
+  const remember = (row: Record<string, unknown>) => {
+    if (Array.isArray(row.task_checks)) for (const check of row.task_checks) given.add(JSON.stringify(check))
+  }
+  for (const row of journal.t.msg.values()) remember(row)
+  journal.observe((_row, line) => { if (line.rec === 'msg') remember(line) })
+  return {
+    idle(session: string): boolean {
+      const view = mainStatusNow()
+      const detail = view?.detail
+      return memberStateOf(view, null) === 'idle' && !detail?.dialog_open && !detail?.background_agents
+        && !Number((detail?.background as { agents?: number } | undefined)?.agents) && !work.backgroundRunning(session)
+    },
+    scan(session: string, list: string): void {
+      const due = work.dueChecks(list, given)
+      if (!due) return
+      const decision: HandDecision = { kind: 'handoff', rule: TASK_CHECK_RULE, urgency: 'ordered' }
+      const verdict = decideHand(decision)
+      if (verdict.target !== 'main_now') return
+      asWake(decision, () => {
+        const id = `task-check-${createHash('sha256').update(JSON.stringify(due.checks)).digest('hex')}`
+        const meta = { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: TASK_CHECK_RULE, no_reply: 'true' }
+        oweMain(id, 'carry', { method: 'notifications/claude/channel', params: { content: due.text, meta } },
+          { cls: 'followup', from: 'lanes', text: due.text, target: session, fields: { task_checks: due.checks } })
+        journal.write('wake', id, 'wake', { reason: `next_check due for ${due.checks.map(([id]) => '#' + id).join(', ')}` })
+      }, verdict)
+    },
+  }
 }
 /** M1 told us an item is done: the main obligation it carried is met */
 const metBy = (it: Row): string => `main (item ${it.id} done)`

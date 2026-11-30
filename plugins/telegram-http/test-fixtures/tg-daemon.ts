@@ -90,7 +90,7 @@ function handOver(api: BotApiMock, port: number): () => void {
 /** root: the test's temp dir (kept across a restart: the same root gives the same state); joey: the allowlisted Telegram user id. ready: by default a
  *  connector's /healthz answering, a roamer's long poll running */
 export async function startTgDaemon(api: BotApiMock, root: string, joey: number, env: Record<string, string> = {},
-  ready?: (h: any) => boolean): Promise<TgDaemon> {
+  ready?: (h: any) => boolean, preload?: string): Promise<TgDaemon> {
   const roamer = env.ROAMER_MODE === '1'
   ready ??= roamer ? (h => h?.polling === true) : (h => h?.ok === true)
   const home = join(root, 'home'), ws = join(root, 'ws'), stateDir = join(ws, '.telegram-state')
@@ -100,7 +100,8 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
   const port = await freePort(), dead = await freePort()
   // a connector runs with test-fixtures/no-telegram-probe.ts preloaded: loading grammy or roamer-telegram.ts throws (its start fails), every daemon test
   // checks that no Telegram code is loaded
-  const proc = Bun.spawn(['bun', ...(roamer ? [] : ['--preload', join(PLUGIN, 'test-fixtures', 'no-telegram-probe.ts')]), join(PLUGIN, 'server.ts')], {
+  const proc = Bun.spawn(['bun', ...(roamer ? [] : ['--preload', join(PLUGIN, 'test-fixtures', 'no-telegram-probe.ts')]),
+    ...(preload ? ['--preload', preload] : []), join(PLUGIN, 'server.ts')], {
     cwd: PLUGIN,
     env: {
       PATH: process.env.PATH ?? '', HOME: home, ...(roamer ? { TELEGRAM_BOT_TOKEN: api.token, TELEGRAM_API_ROOT: api.url } : {}), TELEGRAM_HTTP_PORT: String(port),
