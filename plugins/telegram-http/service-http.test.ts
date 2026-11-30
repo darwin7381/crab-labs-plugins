@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test'
+import net from 'node:net'
+import { expect, spyOn, test } from 'bun:test'
 import { serviceFetch } from './service-http.ts'
 
 test('three consecutive transport failures retire only that origin; an accepted write finishes once', async () => {
@@ -51,4 +52,68 @@ test('three consecutive transport failures retire only that origin; an accepted 
     finish.resolve(new Response('closing'))
     await Promise.all([server.stop(true), other.stop(true)])
   }
+})
+
+test('reads large plain and compressed replies and streams a multipart upload', async () => {
+  const payload = 'chunk'.repeat(64 * 1024), send = serviceFetch()
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    if (req.method === 'POST') {
+      const file = (await req.formData()).get('document') as File
+      return Response.json({ name: file.name, length: file.size })
+    }
+    if (new URL(req.url).pathname === '/gzip') return new Response(Bun.gzipSync(payload), { headers: { 'content-encoding': 'gzip' } })
+    return new Response(payload)
+  } })
+  try {
+    const base = 'http://127.0.0.1:' + server.port
+    for (const path of ['/', '/gzip']) expect(await (await send(base + path)).text()).toBe(payload)
+    const data = new FormData()
+    data.set('document', new Blob([payload]), 'test.txt')
+    expect(await (await send(base, { method: 'POST', body: data })).json()).toEqual({ name: 'test.txt', length: payload.length })
+  } finally { await server.stop(true) }
+})
+
+test('a redirected POST follows fetch semantics without forwarding origin credentials', async () => {
+  const send = serviceFetch(), reached: unknown[] = []
+  const dest = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    reached.push([req.method, await req.text(), req.headers.get('authorization')])
+    return new Response('ok')
+  } })
+  const source = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req =>
+    Response.redirect('http://127.0.0.1:' + dest.port, Number(new URL(req.url).pathname.slice(1))) })
+  try {
+    const base = 'http://127.0.0.1:' + source.port
+    const init = { method: 'POST', body: 'message', headers: { authorization: 'test-only' } }
+    for (const status of [301, 302, 307]) expect(await (await send(base + '/' + status, init)).text()).toBe('ok')
+    expect((await send(base + '/302', { ...init, redirect: 'manual' })).status).toBe(302)
+    await expect(send(base + '/302', { ...init, redirect: 'error' })).rejects.toThrow()
+    expect(reached).toEqual([['GET', '', null], ['GET', '', null], ['POST', 'message', null]])
+  } finally { await Promise.all([source.stop(true), dest.stop(true)]) }
+})
+
+test('AAAA first with the IPv6 route blocked: the first POST reaches IPv4 once', async () => {
+  const candidates: string[] = [], received: string[] = []
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    received.push(await req.text())
+    return new Response('ok')
+  } })
+  // Supply both DNS records in memory. node:net checks these routes before
+  // dialing, so the only socket opened by this test is to 127.0.0.1.
+  const routes = new net.BlockList()
+  routes.check = (_address, family) => { candidates.push(String(family)); return family === 'ipv6' }
+  const connect = net.connect
+  const dial = spyOn(net, 'connect').mockImplementationOnce((opts: any) => connect({
+    ...opts, host: '127.1', blockList: routes,
+    lookup(_host, options, cb) {
+      expect(opts.autoSelectFamily).toBe(true)
+      expect(options.all).toBe(true)
+      cb(null, [{ address: '::ffff:127.0.0.1', family: 6 }, { address: '127.0.0.1', family: 4 }])
+    },
+  }))
+  try {
+    const response = await serviceFetch()('http://127.0.0.1:' + server.port, { method: 'POST', body: 'one reply', signal: AbortSignal.timeout(2000) })
+    expect(await response.text()).toBe('ok')
+    expect(candidates).toEqual(['ipv6', 'ipv4'])
+    expect(received).toEqual(['one reply'])
+  } finally { dial.mockRestore(); await server.stop(true) }
 })

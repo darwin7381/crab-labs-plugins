@@ -1,7 +1,9 @@
 // Use the npm implementation explicitly. In Bun 1.3, the built-in "undici" shim and
 // node:http.Agent both use Bun's process-wide fetch pool. Replacing either wrapper
 // can still send the next request down the very same socket.
-import { Agent, DecoratorHandler, Dispatcher, EnvHttpProxyAgent, fetch as pooledFetch, type RequestInit as PoolInit } from 'undici/index.js'
+import { isIP } from 'node:net'
+import { Readable } from 'node:stream'
+import { Agent, DecoratorHandler, Dispatcher, EnvHttpProxyAgent, request } from 'undici/index.js'
 
 export type HttpFetch = (url: string | URL, init?: RequestInit) => Promise<Response>
 export type HttpLog = (level: 'info' | 'warn', line: string) => void
@@ -14,13 +16,21 @@ const NETWORK_CODES = /^(?:E(?:CONNREFUSED|CONNRESET|CONNABORTED|PIPE|TIMEDOUT|H
 function networkCode(error: Error): string | undefined {
   if (error.name === 'TimeoutError') return error.name
   const code = (error as NodeJS.ErrnoException).code
-  if (code && NETWORK_CODES.test(code)) return code
+  if (code && NETWORK_CODES.test(code)) {
+    const e = error as Error & { address?: string; socket?: { remoteAddress?: string } }
+    const address = e.address ?? e.socket?.remoteAddress
+    const family = address && isIP(address)
+    return family ? `${code} address=${address} family=IPv${family}` : code
+  }
   if (error instanceof AggregateError) return error.errors.map(networkCode).find(Boolean)
 }
 
 function newAgent(): Dispatcher {
+  // Ask node:net to try the other address family if the first route is unusable.
+  // This happens while dialing, before any request bytes are written.
+  const options = { autoSelectFamily: true }
   return process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY
-    ? new EnvHttpProxyAgent() : new Agent()
+    ? new EnvHttpProxyAgent(options) : new Agent(options)
 }
 
 // Count completed exchanges, including a disconnect in the response body. Any HTTP
@@ -53,9 +63,56 @@ class OriginPools extends Dispatcher {
   }
 }
 
+// request() preserves POST on 301/302. Match fetch's redirect semantics so a
+// redirected write cannot submit its body twice and each origin uses its own pool.
+async function exchange(dispatcher: Dispatcher, input: string | URL, init: RequestInit) {
+  let url = new URL(input), method = (init.method ?? 'GET').toUpperCase() as Dispatcher.HttpMethod
+  let payload = init.body as Dispatcher.DispatchOptions['body']
+  const headers = new Headers(init.headers)
+  if (!headers.has('accept-encoding')) headers.set('accept-encoding', 'gzip, deflate, br')
+  for (let hops = 0; ; hops++) {
+    const r = await request(url, { dispatcher, method, headers: Object.fromEntries(headers), signal: init.signal, body: payload })
+    const location = r.headers.location
+    if (!location || ![301, 302, 303, 307, 308].includes(r.statusCode) || init.redirect === 'manual') return r
+    await r.body.dump()
+    if (hops >= 20 || init.redirect === 'error') throw new TypeError('HTTP redirect refused')
+    if ((r.statusCode === 303 && method !== 'HEAD' && method !== 'GET') || (r.statusCode <= 302 && method === 'POST')) {
+      method = 'GET'
+      payload = null
+      for (const name of ['content-type', 'content-length', 'content-encoding', 'content-language', 'content-location']) headers.delete(name)
+    } else if (payload && typeof payload === 'object' && Symbol.asyncIterator in payload) {
+      throw new TypeError('cannot redirect a streamed request body')
+    }
+    const next = new URL(location, url)
+    headers.delete('host')
+    if (next.origin !== url.origin) {
+      for (const name of ['authorization', 'cookie', 'proxy-authorization', 'x-alert-token']) headers.delete(name)
+    }
+    url = next
+  }
+}
+
+// Undici's fetch body reader stalls on multi-chunk responses in Bun 1.3.11
+// (a 100-item Onsen peek page, for example). Use its socket dispatcher with a
+// Bun Response stream so files retain backpressure and their size checks.
 export function serviceFetch(log: HttpLog = stderrLog): HttpFetch {
   const dispatcher = new OriginPools(log)
-  // The clients use web request bodies and the common Response API. grammY also
-  // streams multipart uploads as a Node Readable, for which fetch requires duplex.
-  return (url, init) => pooledFetch(url, { ...init as PoolInit, dispatcher, duplex: 'half' }) as unknown as Promise<Response>
+  return async (url, init = {}) => {
+    const { statusCode: status, headers: received, body } = await exchange(dispatcher, url, init)
+    const result = new Headers()
+    for (const [name, value] of Object.entries(received)) {
+      if (Array.isArray(value)) for (const v of value) result.append(name, v)
+      else if (value != null) result.set(name, value)
+    }
+    if (init.method?.toUpperCase() === 'HEAD' || status === 204 || status === 205 || status === 304) {
+      await body.dump()
+      return new Response(null, { status, headers: result })
+    }
+    let stream = Readable.toWeb(body) as ReadableStream<Uint8Array>
+    const encoding = result.get('content-encoding')?.toLowerCase()
+    if (encoding === 'gzip' || encoding === 'deflate' || encoding === 'br') {
+      stream = stream.pipeThrough(new DecompressionStream(encoding === 'br' ? 'brotli' : encoding))
+    }
+    return new Response(stream, { status, headers: result })
+  }
 }
