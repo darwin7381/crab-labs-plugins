@@ -1,11 +1,11 @@
 import type { Journal, Row } from './lanes-state.ts'
 import { hhmmTaipei } from './usage-wall.ts'
 
-type Reason = 'absent' | 'working' | 'lane-retry' | 'lane-running' | 'handed' | 'closed' | 'batch' | 'queued'
+type Reason = 'absent' | 'working' | 'lane-retry' | 'lane-running' | 'handed' | 'handed-closed' | 'closed' | 'batch' | 'target' | 'queued'
 export type UndeliveredItem = { id: string; since: number; reason: Reason; probeAt?: number; delivered?: boolean }
 
 export function laneRetryText(n: number, probeAt: number | undefined, now: number): string {
-  return `分身撞上限，${n} 則已排回分身佇列。` + (probeAt && probeAt > now
+  return `分身撞上限，${n} 則已排回分身佇列。` + (probeAt != null && Number.isFinite(probeAt) && probeAt > now
     ? `路由器預定在 ${hhmmTaipei(probeAt)}（台北）從佇列挑一件重試。`
     : '路由器保留這些訊息，等分身重試。')
 }
@@ -13,16 +13,18 @@ export function laneRetryText(n: number, probeAt: number | undefined, now: numbe
 /** Only runs containing a waiting event can explain its delay. A later exit supersedes the previous exit, including after journal replay. */
 function rateLimitedRuns(journal: Journal, items: Row[]) {
   const wanted = new Set(items.map(item => item.event).filter(Boolean))
-  const limited = new Map<string, { lane: string; state: string }>()
+  const limited = new Map<string, Row>()
   for (const run of journal.t.run.values()) {
-    const ids = [run.event, ...(run.extra ?? []).map((e: Row) => e.id), ...(run.steered ?? []).map((e: Row) => e.id)]
+    // A coalesced event's own queue row was retired before the run carrying it reached the model.
+    if (run.state === 'exited' && run.reason === 'merged') continue
+    const ids = [run.event, ...(run.extra ?? []).map((e: { id: string }) => e.id), ...(run.steered ?? []).map((e: { id: string }) => e.id)]
     for (const id of ids) {
       if (!wanted.has(id)) continue
-      if (run.state === 'exited' ? run.reason === 'wall:rate_limit' : limited.get(id)?.lane === run.lane) {
-        limited.set(id, { lane: run.lane, state: run.state })
-      } else {
-        limited.delete(id)
-      }
+      const previous = limited.get(id)
+      const hitLimit = run.state === 'exited' && run.reason === 'wall:rate_limit'
+      const retry = run.state !== 'exited' && previous && previous.lane === run.lane
+      if (hitLimit || retry) limited.set(id, run)
+      else limited.delete(id)
     }
   }
   return limited
@@ -32,18 +34,21 @@ export function undeliveredItems(journal: Journal, items: Row[], main: Row | nul
   streamOpen: (pid: number) => boolean, nextLaneProbe?: () => number | undefined): UndeliveredItem[] {
   const common = !main ? 'absent' : member === 'busy' || member === 'stuck' ? 'working' : undefined
   const limited = common ? undefined : rateLimitedRuns(journal, items)
-  const closed = !common && items.some(it => it.via === 'tg') && !streamOpen(Number(main!.pid))
+  const closed = main && !common && items.some(it => it.via === 'tg') && streamOpen(Number(main.pid)) === false
+  const probeAt = limited?.size ? nextLaneProbe?.() : undefined
   return items.map(it => {
     const run = limited?.get(it.event)
+    const channelClosed = closed && it.via === 'tg'
     let reason: Reason
     if (common) reason = common
-    else if (run && (it.handoff || it.kind === 'handoff')) reason = 'handed'
+    else if (it.target && it.target !== main?.session_id) reason = 'target'
+    else if (run && (run.state === 'exited' || it.handoff || it.kind === 'handoff')) reason = channelClosed ? 'handed-closed' : 'handed'
     else if (run?.state === 'queued') reason = 'lane-retry'
     else if (run?.state === 'leased' || run?.state === 'running') reason = 'lane-running'
-    else if (closed && it.via === 'tg') reason = 'closed'
+    else if (channelClosed) reason = 'closed'
     else if (it.reason === 'batched') reason = 'batch'
     else reason = 'queued'
-    return { id: it.id, since: Date.parse(it.ts), reason, ...(reason === 'lane-retry' ? { probeAt: nextLaneProbe?.() } : {}) }
+    return { id: it.id, since: Date.parse(it.ts), reason, ...(reason === 'lane-retry' ? { probeAt } : {}) }
   })
 }
 
@@ -66,7 +71,9 @@ export function undeliveredText(items: UndeliveredItem[], now: number, stuckMs: 
       case 'lane-retry': lines.push(laneRetryText(n, group.at(-1)?.probeAt, now)); break
       case 'lane-running': lines.push(`分身撞上限後已開始重試，這 ${n} 則還沒交進主線。`); break
       case 'handed': lines.push(`分身撞上限，${n} 則已交由主線接手，目前仍在主線的投遞佇列。`); break
+      case 'handed-closed': lines.push(`分身撞上限，${n} 則已交由主線接手，但主線的訊息通道沒有開，最久的等了 ${mins} 分鐘。`); break
       case 'batch': lines.push(`有 ${n} 則排著還沒交進主線。路由器先留著等其他訊息一起送，現在併批已等到期限，這批可以單獨送出。`); break
+      case 'target': lines.push(`有 ${n} 則排著還沒交進主線。路由器保留給指定的主線工作階段，等它登記後再投遞。`); break
       case 'queued': lines.push(`有 ${n} 則排著還沒交進主線。路由器已保留訊息，下次檢查佇列時會再確認能否投遞。`); break
     }
   }

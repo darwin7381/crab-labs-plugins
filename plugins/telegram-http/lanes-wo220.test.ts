@@ -62,15 +62,47 @@ test('a rate-limited event queued for its lane retry, with the main idle and con
 
 test('a handed-over event reports its present owner, including an event that rode the rate-limited run', async () => {
   const b = bench()
+  b.journal.write('run', 'r3', 'queued', { event: 'lead', lane: 'reflex.144' })
+  b.journal.write('run', 'rider-queue', 'queued', { event: 'rider', lane: 'reflex.144' })
+  b.journal.write('run', 'rider-queue', 'exited', { reason: 'merged', into: 'lead' })
   b.journal.write('run', 'r3', 'exited', { event: 'lead', extra: [{ id: 'rider' }], lane: 'reflex.144', reason: 'wall:rate_limit' })
   b.add('rider', 'handoff')
   expect(await b.notice()).toBe('分身撞上限，1 則已交由主線接手，目前仍在主線的投遞佇列。')
+})
+
+test('an exited run followed only by a main queue item reports the hand-over without promising a lane retry', async () => {
+  const b = bench()
+  b.journal.write('run', 'r3', 'exited', { event: '14064', lane: 'reflex.144', reason: 'wall:rate_limit' })
+  b.add('14064')
+  expect(await b.notice()).toBe('分身撞上限，1 則已交由主線接手，目前仍在主線的投遞佇列。')
+})
+
+test('a completed hand-over also names a verified closed main stream', async () => {
+  const b = bench({ stream: false })
+  b.journal.write('run', 'r3', 'exited', { event: '14064', lane: 'reflex.144', reason: 'wall:rate_limit' })
+  b.add('14064', 'handoff')
+  expect(await b.notice()).toBe('分身撞上限，1 則已交由主線接手，但主線的訊息通道沒有開，最久的等了 11 分鐘。')
+})
+
+test('a lane retry waiting for an external clear gives no invented probe time', async () => {
+  const b = bench()
+  b.env.nextLaneProbe = () => undefined
+  b.journal.write('run', 'r3', 'exited', { event: 'lead', steered: [{ id: 'reply' }], lane: 'reflex.144', reason: 'wall:rate_limit' })
+  b.journal.write('run', 'r4', 'queued', { event: 'lead', steered: [{ id: 'reply' }], lane: 'reflex.144' })
+  b.add('reply')
+  expect(await b.notice()).toBe('分身撞上限，1 則已排回分身佇列。路由器保留這些訊息，等分身重試。')
 })
 
 test('only a confirmed closed transport gets the channel sentence', async () => {
   const b = bench({ stream: false })
   b.add('tg', 'joey')
   expect(await b.notice()).toContain('它的訊息通道沒有開，最久的等了 11 分鐘')
+})
+
+test('a renew brief waits for its designated session even when the current session has a closed stream', async () => {
+  const b = bench({ stream: false })
+  b.add('renew', 'carry', { target: 'next-main' })
+  expect(await b.notice()).toBe('有 1 則排著還沒交進主線。路由器保留給指定的主線工作階段，等它登記後再投遞。')
 })
 
 test.each([true, false])('an unsuccessful inbox write with the Telegram stream open=%s reports the queue', async stream => {

@@ -3973,10 +3973,12 @@ function wallUp(w: { kind: string; text: string }, by: string, requeued = 0): vo
   saveState()
   const waiting = [...queue.values()].filter(i => i.state === 'queued' || i.state === 'leased').length
   const every = Math.max(1, Math.round(WALL_PROBE_MS / 60_000))
-  const backoff = wallBackoffMs(w.kind, 1) > WALL_PROBE_MS ? `，還沒恢復就把間隔加倍（最多 ${Math.round(wallBackoffMs(w.kind, 99) / 60_000)} 分鐘）` : ''
-  const retry = w.kind === 'rate_limit' && requeued ? laneRetryText(requeued, nextLaneProbe(), Date.now())
-    : `我 ${every} 分鐘後自動試一次${backoff}，恢復後會接著處理並告訴你。`
-  const text = `車道${WALL_WORD[w.kind] ?? '模型無法使用'}（原文：${w.text}）。車道先暫停派工（排隊 ${waiting} 件），一件都沒有丟。${retry}嚴重警報這段期間照樣直接通知你。`
+  const laneRetry = w.kind === 'rate_limit' && requeued > 0
+  const probeAt = laneRetry ? nextLaneProbe() : undefined
+  const retry = laneRetry ? laneRetryText(requeued, probeAt, Date.now()) : `我 ${every} 分鐘後自動試一次。`
+  const backoff = (!laneRetry || probeAt != null) && wallBackoffMs(w.kind, 1) > WALL_PROBE_MS
+    ? `還沒恢復就把間隔加倍（最多 ${Math.round(wallBackoffMs(w.kind, 99) / 60_000)} 分鐘）。` : ''
+  const text = `車道${WALL_WORD[w.kind] ?? '模型無法使用'}（原文：${w.text}）。車道先暫停派工（排隊 ${waiting} 件），一件都沒有丟。${retry}${backoff}恢復後會接著處理並告訴你。嚴重警報這段期間照樣直接通知你。`
   logos('lane.wall_up', { wall: w.kind, text: w.text, by, waiting })
   wallNotice(text, 'wall-up', mainWalled())
   armProbe(WALL_PROBE_MS + 30)
