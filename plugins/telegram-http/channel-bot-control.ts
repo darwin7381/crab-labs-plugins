@@ -328,12 +328,12 @@ const SWITCH_TOTAL_CAP_MS = 12 * 60_000
 // existing per-target controls. Both the typed command and a picker tap enter here.
 let mainModel: MainModelControl | undefined
 export function configureMainModel(main: () => ModelMainLookup, binding: MainPaneBinding, manifest: string,
-  report: (e: unknown) => void): MainModelControl {
+  report: (e: unknown) => void, restart = restartClaudeTUI): MainModelControl {
   const initial = main()
   const transcript = new MainModelTranscript(manifest, TMUX_SESSION, initial && initial !== 'unidentified' ? initial.transcript : null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
     type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, ...keys) => binding.sendKeys(pane, ...keys),
-    restart: restartClaudeTUI, scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
+    restart, scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
   return mainModel
 }
 

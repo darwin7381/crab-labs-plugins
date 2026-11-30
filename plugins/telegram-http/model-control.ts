@@ -374,7 +374,7 @@ export class MainModelControl {
     if (!command.startsWith('/model ')) return (await this.execute(command, notice, () => beforeType?.()))!
     const model = command.slice(7)
     if (!validModel(model)) return withModelRetry('沒送：模型代號無效', model)
-    return this.transcript.withSelection(model, async () => {
+    return this.transcript.withSelection(model, async writeError => {
       let restore: (() => string) | undefined
       let deliveryError: unknown
       let result: string | null
@@ -388,11 +388,17 @@ export class MainModelControl {
         })
       } catch (e) {
         if (e === deliveryError) throw e // allow redelivery of a refused initial notice
-        result = '沒換成'
+        result = '沒送：' + (e instanceof Error ? e.message : String(e))
       }
       const note = restore?.() ?? ''
+      if (result?.startsWith('✅')) {
+        return result + note + (writeError === null ? '' : '（設定檔沒寫進去：' + writeError + '，重開後會回到原本的模型）')
+      }
+      if (writeError !== null) {
+        const reason = result?.replace(/^(?:沒送：(?:畫面上是)?|沒換成(?:：|，畫面上是))/, '') ?? '主對話已離線'
+        return '沒換成：設定檔寫不進去（' + writeError + '），也沒辦法直接換：' + reason + note
+      }
       if (result === null) return '主對話正在重開，已記下：開起來就用 ' + model + note
-      if (result.startsWith('✅')) return result + note
       try { await this.io.restart(source) }
       catch (e) { return '已記下 ' + model + '，強制重開失敗：' + (e instanceof Error ? e.message : String(e)) + note }
       return '直接換沒成功，已強制重開：開起來就用 ' + model + note

@@ -1,7 +1,7 @@
 ## 1.59.29 — 2026-12-01 (connector /model)
 
 - 連接器收到有效的 `/model` 選擇，先寫入 `.cc-agent.json`，再嘗試直接切換。回合進行中仍可等待或按「立即執行」。同一主對話在送出指令後顯示符合目標的「Set model to …」，或 transcript 提供原有的成功紀錄，就回報已切換。
-- 主對話離線時立即回「已記下」。主對話無法唯一辨識，或直接切換失敗時，連接器使用這隻 agent 的 `/restart` 流程，讓 supervisor 用記下的模型啟動。Roamer 的 `/model` 維持原有流程。
+- 設定檔寫入成功後，主對話離線時立即回「已記下」。主對話無法唯一辨識，或直接切換失敗時，連接器使用這隻 agent 的 `/restart` 流程，讓 supervisor 用記下的模型啟動。若設定檔寫入失敗，連接器只嘗試直接切換，並在結果中說明寫檔原因與重開後的影響。Roamer 的 `/model` 維持原有流程。
 
 ## 1.59.28 — 2026-12-01 (WO-217: Onsen group conversations with several people and agents)
 

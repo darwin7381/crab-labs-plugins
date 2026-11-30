@@ -53,8 +53,8 @@ test('an offline selection rejects an invalid CLI value or a different tmux sess
   const f = fixture(), t = f.start()
   const previous = JSON.stringify({ ...f.file(), tmux_session: 'other' })
   writeFileSync(f.manifest, previous)
-  expect(() => t.remember('Opus 5.5')).toThrow('模型代號無效')
-  expect(() => t.remember('opus')).toThrow('主對話的 .cc-agent.json 不符')
+  expect(t.remember('Opus 5.5')).toBe('模型代號無效')
+  expect(t.remember('opus')).toBe('主對話的 .cc-agent.json 不符')
   expect(readFileSync(f.manifest, 'utf8')).toBe(previous)
 })
 

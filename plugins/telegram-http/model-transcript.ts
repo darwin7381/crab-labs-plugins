@@ -203,7 +203,7 @@ export class MainModelTranscript {
   private completeThrough = 0
   private current: ModelChange | null = null
   private pending: ModelChange | null = null
-  private requested?: string
+  private requested?: { value: string; saved: boolean }
   private acceptedAt: number
   private historyRead = false
   constructor(private manifest: string, private tmux: string, initialPath: string | null,
@@ -220,8 +220,8 @@ export class MainModelTranscript {
     try {
       const hit = this.scan(path, history)
       if (this.pending) {
-        const superseded = this.requested !== undefined && !matchesModel(this.requested, this.pending)
-        if (superseded || this.apply(this.pending)) this.pending = null
+        const canSave = !this.requested || (this.requested.saved && matchesModel(this.requested.value, this.pending))
+        if (!canSave || this.apply(this.pending)) this.pending = null
       }
       return hit
     } catch (e) { this.report(e); return this.mark?.path === path ? this.current : null }
@@ -269,22 +269,25 @@ export class MainModelTranscript {
 
   // Polling continues while the TUI is busy or restarting. A receipt for another
   // model during this command must not replace the choice the supervisor will read.
-  async withSelection(value: string, switchMain: () => Promise<string>): Promise<string> {
-    this.remember(value)
-    this.requested = value
-    try { return await switchMain() }
+  async withSelection(value: string, switchMain: (writeError: string | null) => Promise<string>): Promise<string> {
+    const writeError = this.remember(value)
+    this.requested = { value, saved: writeError === null }
+    try { return await switchMain(writeError) }
     finally {
       this.acceptedAt = Math.max(this.acceptedAt, Date.now())
       this.requested = undefined
     }
   }
 
-  remember(value: string) {
-    if (!validModel(value)) throw Error('模型代號無效')
-    if (!this.apply(selection(value)!)) throw Error('主對話的 .cc-agent.json 已變動')
+  remember(value: string): string | null {
+    if (!validModel(value)) return '模型代號無效'
+    try {
+      if (!this.apply(selection(value)!)) return '主對話的 .cc-agent.json 已變動'
+    } catch (e) { return e instanceof Error ? e.message || e.name : String(e) }
     // A late read of the old TUI must not overwrite a newer command.
     this.pending = null
     this.acceptedAt = Math.max(this.acceptedAt, Date.now())
+    return null
   }
 
   private apply(change: Selection): boolean {

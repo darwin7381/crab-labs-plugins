@@ -1,6 +1,6 @@
 import { WaitButtonUnavailable, type ControlWait } from './control-wait.ts'
 import { expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { MainModelControl, modelScreen } from './model-control.ts'
@@ -134,16 +134,50 @@ test('the connector saves the selection before looking at a live pane', async ()
   expect(f.restarts).toEqual(['haiku'])
 })
 
-test('a mismatched manifest stops the switch before capture, notice, typing or restart', async () => {
-  let captures = 0
-  const f = setup(() => { captures++; return idle })
+test('a mismatched manifest still permits a transcript-confirmed switch and warns about restart', async () => {
+  const f = setup()
   writeFileSync(join(f.path, '..', '.cc-agent.json'), JSON.stringify({ tmux_session: 'other', model_override: 'previous' }))
-  await expect(f.ctl.command('/model haiku', async text => { f.messages.push(text) })).rejects.toThrow('主對話的 .cc-agent.json 不符')
-  expect(captures).toBe(0)
-  expect(f.messages).toEqual([])
-  expect(f.keys).toEqual([])
+  f.ctx.send = () => f.record('Haiku 5.5')
+  await f.request('haiku')
+  expect(f.messages).toEqual(['✅ 主對話已切換為 claude-haiku-5-5（設定檔沒寫進去：主對話的 .cc-agent.json 不符，重開後會回到原本的模型）'])
+  expect(f.keys).toEqual(['/model haiku', 'Enter'])
   expect(f.restarts).toEqual([])
   expect(f.override()).toBe('previous')
+})
+
+test('a malformed manifest and a blocked input report both causes', async () => {
+  const f = setup()
+  f.ctx.pane = draft
+  const path = join(f.path, '..', '.cc-agent.json')
+  writeFileSync(path, '{')
+  await f.request('haiku')
+  expect(f.messages).toEqual([expect.stringMatching(/^沒換成：設定檔寫不進去（.+），也沒辦法直接換：輸入框已有文字$/)])
+  expect(f.keys).toEqual([])
+  expect(f.restarts).toEqual([])
+  expect(readFileSync(path, 'utf8')).toBe('{')
+})
+
+test('a model picker tap with a missing manifest and absent main gets one reply and zero restarts', async () => {
+  const session = process.env.CHANNEL_BOT_TMUX_SESSION
+  process.env.CHANNEL_BOT_TMUX_SESSION = 'picker-test'
+  try {
+    const control = await import('./channel-bot-control.ts?missing-picker-manifest') as typeof import('./channel-bot-control.ts')
+    const f = setup(), path = join(f.path, '..', '.cc-agent.json')
+    unlinkSync(path)
+    let restarts = 0
+    control.configureMainModel(() => null, new MainPaneBinding('picker-test'), path, e => { throw e }, async () => { restarts++; return 'test restart' })
+    const buttons: string[] = []
+    await control.handleControlSlash('/model', '', async (_text, options) => {
+      for (const row of options?.keyboard ?? []) buttons.push(...row.map(button => button.callback_data))
+    })
+    expect(buttons.length).toBeGreaterThanOrEqual(2)
+    expect(await control.handleCallbackData(buttons[1]!, '', async text => { f.messages.push(text) })).toBe(true)
+    expect(f.messages).toEqual([expect.stringMatching(/^沒換成：設定檔寫不進去（.*ENOENT.*），也沒辦法直接換：主對話已離線$/)])
+    expect(restarts).toBe(0)
+  } finally {
+    if (session === undefined) delete process.env.CHANNEL_BOT_TMUX_SESSION
+    else process.env.CHANNEL_BOT_TMUX_SESSION = session
+  }
 })
 
 test('a passive watch and TG arriving on the limit share the one stop, then type once at the empty prompt', async () => {
