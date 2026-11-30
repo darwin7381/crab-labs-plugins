@@ -74,6 +74,7 @@ export class FakeTelegram {
     const f = this.fail.get(method)
     if (f && f.times > 0 && method !== 'getUpdates') { f.times--; return this.err(f.code, f.description, f.retry_after) }
     switch (method) {
+      case 'getChatMember': return this.ok({ status: 'member', user: { id: b.id, is_bot: true } })
       case 'getMe': return this.ok({ id: b.id, is_bot: true, username: b.username, first_name: b.username })
       case 'getUpdates': return this.getUpdates(b, params, req.signal)
       case 'sendRichMessage':

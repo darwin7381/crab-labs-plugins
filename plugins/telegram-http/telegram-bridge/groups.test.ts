@@ -36,6 +36,8 @@ beforeEach(async () => {
   }
   await bridge.register()
   await bridge.syncEndpoints()
+  await until(() => [a, b].every(bot => tg.callsOf(bot, 'getUpdates').length > 0), 2000, 'startup membership reports complete')
+  onsen.chatWrites.length = 0
 })
 afterEach(async () => {
   await bridge.stop()
@@ -409,4 +411,20 @@ test('group ack follows the first agent across a duplicate and ignores empty and
   await write(b, 2, ['person', 'lab-b'], true)
   expect(tg.callsOf(a, 'setMessageReaction')).toEqual([])
   expect(tg.callsOf(b, 'setMessageReaction')).toEqual([{ chat_id: '-23', message_id: 2, reaction: [{ type: 'emoji', emoji: '👀' }] }])
+})
+
+test('poller startup reports allowlisted and remembered alias chats once, and a kicked bot as left', async () => {
+  const p = bridge.pollers.get('lab-a')!
+  await p.stop()
+  bridge.state.rememberGroup('lab-a', '-456')
+  bridge.state.rememberGroup('lab-a', String(group.id))
+  tg.fail.set('getChatMember', { times: 1, code: 403, description: 'Forbidden: bot was kicked from the group chat' })
+  p.start()
+  await until(() => onsen.chatWrites.length === 3, 2000, 'three distinct group memberships')
+  await bridge.syncEndpoints()
+  expect(tg.callsOf(a, 'getChatMember').slice(2)).toEqual([group.id, supergroup.id, -456].map(id => ({ chat_id: String(id), user_id: 101 })))
+  expect(onsen.chatWrites.map(w => [w.path, w.body.state]).sort()).toEqual([
+    ['/v1/bridge/chats/-23/members/lab-a', 'left'], ['/v1/bridge/chats/-100212/members/lab-a', 'in'],
+    ['/v1/bridge/chats/-456/members/lab-a', 'in'],
+  ].sort())
 })

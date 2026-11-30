@@ -104,7 +104,7 @@ export function telegramMentions(m: any, agents: Iterable<Agent> = []): string[]
 }
 
 type ChatWrite = { kind: 'membership' | 'migration'; path: string; body: { state: 'in' | 'left'; at: string } | { moved_to: string } }
-function membership(member: any): 'in' | 'left' | undefined {
+export function membership(member: any): 'in' | 'left' | undefined {
   switch (member?.status) {
     case 'creator': case 'administrator': case 'member': return 'in'
     case 'restricted': return member.is_member ? 'in' : 'left'
@@ -124,6 +124,10 @@ export function chatWrite(a: Agent, u: any): ChatWrite | undefined {
   if (String(cm?.new_chat_member?.user?.id) !== a.botId) return
   const state = membership(cm.new_chat_member)
   if (!state || state === membership(cm.old_chat_member)) return
-  return { kind: 'membership', path: `/bridge/chats/${cm.chat.id}/members/${encodeURIComponent(a.member)}`,
-    body: { state, at: new Date(cm.date * 1000).toISOString() } }
+  return membershipWrite(a.member, String(chat.id), state, cm.date * 1000)
+}
+
+export function membershipWrite(member: string, chat: string, state: 'in' | 'left', time: number): ChatWrite {
+  return { kind: 'membership', path: `/bridge/chats/${chat}/members/${encodeURIComponent(member)}`,
+    body: { state, at: new Date(time).toISOString() } }
 }

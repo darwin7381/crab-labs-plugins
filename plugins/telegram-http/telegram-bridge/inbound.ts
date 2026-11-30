@@ -20,7 +20,7 @@ import { forwardFrom, inboundShape } from '../onsen-client.ts'
 import { mimeOf, telegramFile, TG_BOT_FILE_MAX } from '../onsen-files.ts'
 import { richToMarkdown } from '../rich-inbound.ts'
 import type { Agent } from './agent.ts'
-import { chatWrite, isGroup, messageKey, telegramMentions } from './groups.ts'
+import { chatWrite, isGroup, membership, membershipWrite, messageKey, telegramMentions } from './groups.ts'
 import { errCode, errSaid, retryable, type Answer, type OnsenClient } from './onsen.ts'
 import { SEND_NOW } from '../control-wait.ts'
 import type { KeyRec, StateStore } from './state.ts'
@@ -135,7 +135,32 @@ export class Poller {
     if (this.running) return
     this.running = true
     this.ac = new AbortController()
-    this.loopP = this.loop().catch(e => this.d.log('error', `${this.a.member}: poll loop ended: ${errText(e)}`))
+    this.loopP = this.reportMemberships().then(() => this.loop()).catch(e => this.d.log('error', `${this.a.member}: poll loop ended: ${errText(e)}`))
+  }
+  private async reportMemberships(): Promise<void> {
+    const a = this.a, access = a.access()
+    if (!access || access.dmPolicy === 'disabled') return
+    const state = this.d.state.data
+    const groups = new Set([...Object.keys(access.groups ?? {}), ...(state.inboundGroups[a.member] ?? [])])
+    for (const sent of Object.values(state.sent)) if (sent.member === a.member) groups.add(sent.chat)
+    await Promise.all([...groups].filter(chat => /^-\d+$/.test(chat)).map(async chat => {
+      try {
+        let status
+        try {
+          status = membership(await a.tg.call('getChatMember', { chat_id: chat, user_id: Number(a.botId) }, { signal: this.ac.signal, timeoutMs: 5000 }))
+        } catch (err) {
+          if (!(err instanceof TgError && /bot (?:was kicked|is not a member)/i.test(err.description))) throw err
+          status = 'left' as const
+        }
+        if (!this.running) return
+        if (!status) throw new Error('unknown Telegram membership status')
+        const change = membershipWrite(a.member, chat, status, this.now())
+        const ans = await this.d.onsen.req('PUT', change.path, change.body)
+        if (ans.status < 200 || ans.status >= 300) throw new Error(`Onsen HTTP ${ans.status} ${errSaid(ans)}`)
+      } catch (err) {
+        if (this.running) this.d.log('warn', `${a.member}: startup membership for chat ${chat}: ${errText(err)}`)
+      }
+    }))
   }
   /** stop polling (within the call in flight: it is aborted); what is done gets confirmed to Telegram first */
   async stop(): Promise<void> {
@@ -368,6 +393,7 @@ export class Poller {
     this.stats.written++
     if (what !== 'message') return
     const m = e.u.message, chat = String(m.chat.id)
+    if (isGroup(m.chat) && ans.status < 300) this.d.state.rememberGroup(this.a.member, chat)
     const duplicate = ans.json?.data?.duplicate
     if (duplicate) this.a.stats.duplicates++; else this.a.stats.written++
     this.a.pending.inbound({ chat, client_msg_id: String(m.message_id), sent_at: new Date((m.date ?? 0) * 1000).toISOString(), kind: e.cache.body?.kind ?? 'text' } as any)

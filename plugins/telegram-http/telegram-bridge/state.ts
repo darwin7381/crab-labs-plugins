@@ -35,6 +35,7 @@ export type BlockedRec = { member: string; chat: string; msg: number; at: number
 
 export type StateData = {
   feed: { after: string | null; drawn: string[] }
+  inboundGroups: Record<string, string[]>
   groupAcks: Record<string, { at: number }>
   accepted: string[]
   sent: Record<string, SentRec>
@@ -48,7 +49,7 @@ export type StateData = {
   lines: Record<string, LineRec>
   blocked: Record<string, BlockedRec>
 }
-const empty = (): StateData => ({ groupAcks: {}, feed: { after: null, drawn: [] }, accepted: [], sent: {}, actions: {}, keys: {}, keySeq: 0, retries: [], reports: [], sorry: {}, topics: {}, lines: {}, blocked: {} })
+const empty = (): StateData => ({ inboundGroups: {}, groupAcks: {}, feed: { after: null, drawn: [] }, accepted: [], sent: {}, actions: {}, keys: {}, keySeq: 0, retries: [], reports: [], sorry: {}, topics: {}, lines: {}, blocked: {} })
 
 /** keep the newest `max` of a record keyed map (by .at) */
 function trim<T extends { at: number }>(m: Record<string, T>, max: number): void {
@@ -76,6 +77,10 @@ export class StateStore {
         this.dirty()
       }
     } catch {}
+  }
+  rememberGroup(member: string, chat: string): void {
+    const groups = this.data.inboundGroups[member] ??= []
+    if (!groups.includes(chat)) { groups.push(chat); this.dirty() }
   }
   /** something changed: written within 500 ms */
   dirty(): void {
