@@ -2853,8 +2853,8 @@ mcp.setRequestHandler(CallToolRequestSchema, req => inChat(req.params.arguments?
             replyTo: formRef ? String(args.reply_to) : args.reply_to != null ? String(args.reply_to) : null, topic: topicF.message_thread_id,
             silent: !!handoffTier?.silent, turn_id: mainTurnNow() })
           if (r.held || !r.ids.length) {
-            if (Lanes.LANES_ON && !INBOX_ONLY) Lanes.mainReplied(handoffTier, `onsen:${r.onsenId}`, lanesReplyTo, text, chat_id)
-            return { content: [{ type: 'text', text: r.held ? Connector.HELD : `sent (id: onsen:${r.onsenId})` }] }
+            if (Lanes.LANES_ON && !INBOX_ONLY) Lanes.mainReplied(handoffTier, r.onsenId == null ? null : `onsen:${r.onsenId}`, lanesReplyTo, text, chat_id)
+            return { content: [{ type: 'text', text: Connector.receiptText(r) }] }
           }
           sentIds = r.ids.map(Number)
         } else {
@@ -4409,7 +4409,7 @@ if (Lanes.LANES_ON) {
           // (OnsenFirst.HeldInOnsen: pushJoey / sendLine count it as told, the lane owes nothing)
           const r = await connectorReply({ chat, sender, text: Connector.withoutOnsenLabel(fl.text, sender, ONSEN_AGENT, Lanes.kindName), redact: fl.redact, rich: useRich, files: [], replyTo: o.replyTo ?? null,
             topic: tf.message_thread_id, silent: !!o.silent, turn_id })
-          if (r.held || !r.ids.length) throw new OnsenFirst.HeldInOnsen(r.held ? Connector.HELD : `sent (id: onsen:${r.onsenId})`, Number(r.onsenId), [])
+          if (r.held || !r.ids.length) throw new OnsenFirst.HeldInOnsen(Connector.receiptText(r), r.onsenId == null ? null : Number(r.onsenId), [])
           const ids = r.ids.map(Number)
           sentIn(chat, ids, tf)
           return ids[0]!

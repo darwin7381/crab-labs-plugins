@@ -143,7 +143,13 @@ export class OnsenIds {
   get size(): { conversations: number; messages: number } { return { conversations: this.conv.size, messages: this.msg.size } }
 }
 
-export type Said = { onsenId: string; conversationId: string; ids: string[]; held: boolean; why?: string }
+export type Said = { onsenId: string | null; conversationId: string; ids: string[]; held: boolean; why?: string }
+
+export function receiptText(r: Said): string {
+  if (r.onsenId == null) return 'Onsen 已接受這則訊息，未回傳訊息編號；請勿重送。'
+  return r.held ? HELD : `sent (id: onsen:${r.onsenId})`
+}
+
 export type SayAsk = { idemKey?: string; chat: string; sender: string; text: string; kind?: string; turn_id?: string | null; replyTo?: string | null; thread?: string | null
   silent?: boolean; fileIds?: string[]; attachments?: Array<{ name: string; mime?: string; size?: number }> }
 /** WO-197 segment 2: a chat that names a person rather than a conversation (`member:<name>`): written with `to` (their direct conversation with this
@@ -174,7 +180,7 @@ export class ConnectorSay {
     let r: { status: number; json: any } | null = null, err = ''
     for (let i = 0; ; i++) {
       try { r = await this.o.request('POST', '/v1/messages', body, TRY_MS); err = '' } catch (e) { r = null; err = sendError(e) }
-      if (r && r.status < 300) break
+      if (r && r.status >= 200 && r.status < 300) break
       // WO-197 (segment 2, sonn's ruling 9): a thread Onsen does not have in this conversation (a Telegram topic number a lane kept from before the
       // switch): written again without it, once
       if (r && r.status === 400 && body.thread != null && /thread/i.test(why(r))) {
@@ -191,15 +197,14 @@ export class ConnectorSay {
       await this.sleep(waits[i]!)
     }
     const d = r!.json?.data ?? r!.json ?? {}
-    if (d.message_id == null && d.id == null) {
-      this.stats.refused++
-      const reason = `HTTP ${r!.status} without a message id; delivery unknown`
-      warnWrite(this.o.log, 'POST', '/v1/messages', { chat: a.chat }, reason)
-      throw new Error(reason)
-    }
-    const id = String(d.message_id ?? d.id), conv = String(d.conversation_id ?? cid)
-    if (to && conv) this.o.ids.know(a.chat, conv)                        // the owner's conversation, for what follows
+    const conv = String(d.conversation_id ?? cid)
+    if (to && conv) this.o.ids.know(a.chat, conv)
     if (d.duplicate) this.stats.duplicates++; else this.stats.written++
+    if (d.message_id == null && d.id == null) {
+      warnWrite(this.o.log, 'POST', '/v1/messages', { chat: a.chat }, `HTTP ${r!.status} accepted without a message id`)
+      return { onsenId: null, conversationId: conv, ids: [], held: false }
+    }
+    const id = String(d.message_id ?? d.id)
     if (d.delivery === 'sent') { this.stats.direct++; return { onsenId: id, conversationId: conv, ids: [], held: false } }   // nothing draws it
     return this.waitReport(id, conv)
   }

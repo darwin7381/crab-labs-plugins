@@ -1,7 +1,7 @@
 // WO-197 onsen-connector.ts: the switch (list or *, the machine config read again every 30 s), the numbers turned into Onsen's ids by asking Onsen
 // (cached, onsen:<id> as it is), a reply written with conversation_id and the bridge's report waited for (3 s), reactions and edits
 import { test, expect } from 'bun:test'
-import { BridgeSwitch, bridgeOn, ConnectorSay, OnsenIds, numbersOf, reactionOk, withoutOnsenLabel, memberChat, HELD, NOT_TAKEN, type Request } from './onsen-connector.ts'
+import { BridgeSwitch, bridgeOn, ConnectorSay, OnsenIds, numbersOf, reactionOk, withoutOnsenLabel, memberChat, receiptText, HELD, NOT_TAKEN, type Request } from './onsen-connector.ts'
 
 const noLog = () => {}
 
@@ -181,4 +181,19 @@ test('WO-197 segment 2 (sonn\'s ruling 4; Chiron mesh 12916 point 4): the lane\'
   expect(withoutOnsenLabel('〔adam·分身線#2〕\nx', 'adam.worker.2', 'adam', kind)).toBe('〔adam·分身線#2〕\nx')
   expect(withoutOnsenLabel('一行', 'adam.worker.1', 'adam', kind)).toBe('一行')
   expect(withoutOnsenLabel('〔adam·工作線#1〕\nx', 'main', 'adam', kind)).toBe('〔adam·工作線#1〕\nx')
+})
+
+test('HTTP 2xx with no message id is accepted without another write or a delivery lookup', async () => {
+  for (const [status, json] of [[201, { data: {} }], [204, null]] as const) {
+    const calls: string[] = [], logs: string[] = []
+    const request: Request = async (m, path) => { calls.push(m + ' ' + path); return { status, json } }
+    const say = new ConnectorSay({ agent: 'test', ids: new OnsenIds({ request }), request, log: (_l, msg) => logs.push(msg) })
+    const result = await say.say({ chat: 'onsen:9', text: 'once', sender: 'main' })
+    expect(result).toEqual({ onsenId: null, conversationId: '9', ids: [], held: false })
+    expect(receiptText(result)).toContain('已接受')
+    expect(receiptText(result)).toContain('請勿重送')
+    expect(calls).toEqual(['POST /v1/messages'])
+    expect(logs).toEqual([expect.stringContaining('accepted without a message id')])
+    expect(say.stats.refused).toBe(0)
+  }
 })
