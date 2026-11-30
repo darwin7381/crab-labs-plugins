@@ -2657,6 +2657,25 @@ test('a runtime 409 keeps due notices paused across restart', async () => {
   expect(rings()).toHaveLength(0); expect(notices()).toHaveLength(0)
 }, 10000)
 
+test('the same daemon resumes take and delivers a queued Item after the Onsen port reopens', async () => {
+  const { d, offers } = await connectedMain()
+  const health = () => fetch(d.base + '/healthz').then(r => r.json())
+  await waitFor(() => d.f.calls.some(c => c.query.has('wait')))
+  expect((await health()).connector.take_ready).toBe(true)
+  await d.f.stop()
+  await waitFor(async () => (await health()).connector.take_ready === false)
+  const item = d.f.add('queued-during-outage')
+  const before = d.f.calls.length
+  d.f.reopen()
+  await waitFor(async () => (await health()).connector.take_ready === true, 5000)
+  await waitFor(() => offers.some(n => n.content.includes(item.id)), 8000)
+  expect((await health()).pid).toBe(d.proc.pid)
+  const after = d.f.calls.slice(before)
+  expect(after.some(c => c.query.get('limit') === '1' && c.query.has('connector'))).toBe(true)
+  expect(after.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(item.id))).toHaveLength(1)
+  expect(offers.filter(n => n.content.includes(item.id))).toHaveLength(1)
+}, 20_000)
+
 for (const code of [404, 409, 0]) test('daemon waits after unconfirmed probe ' + (code || 'network error'), async () => {
   const cfg: Record<string, string> = {}
   if (!code) cfg.ONSEN_BASE = 'http://127.0.0.1:' + await freePort()

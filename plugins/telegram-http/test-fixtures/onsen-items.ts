@@ -110,7 +110,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
     const { events, ...item } = { ...row, ...s2 }
     return { ...item, takeable: { now: row.state === 'waiting' && !why, why }, ...(history ? { events } : {}) }
   }
-  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 60, async fetch(req) {
+  const listen = (port: number) => Bun.serve({ hostname: '127.0.0.1', port, idleTimeout: 60, async fetch(req) {
     syncTime()
     const url = new URL(req.url), path = url.pathname, q = url.searchParams
     const b = req.method === 'GET' ? {} : await req.json().catch(() => null) as any, key = req.headers.get('Idempotency-Key')
@@ -335,7 +335,9 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
     if (key) writes.set(idem, { body: b, response: answer.clone() })
     return answer
   } })
-  return { base: 'http://127.0.0.1:' + server.port, mail, refusals, rows, calls, scheduleCalls, resultStatuses, callLookups, history, add, change, now: () => now,
+  let server = listen(0)
+  const port = server.port!
+  return { base: 'http://127.0.0.1:' + port, reopen() { server = listen(port) }, mail, refusals, rows, calls, scheduleCalls, resultStatuses, callLookups, history, add, change, now: () => now,
     advance(ms: number) {
       now += ms; skew += ms; expire()
       // The S4 promise_due notice to the waiter of a self row whose deadline passed while it was still open.
