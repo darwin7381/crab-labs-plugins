@@ -8,7 +8,7 @@
 // the call fails with TgTimeout, which says the message MAY have been delivered (the bridge does not send that part again). getUpdates gets its
 // long-poll time plus 15 s.
 
-import { responseJson, sendError, warnSend } from '../outbound-log.ts'
+import { responseJson, sendError, unchangedTelegramEdit, warnSend } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpFetch, type HttpLog } from '../service-http.ts'
 
 export const scrub = (s: string): string => s.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<token>')
@@ -48,24 +48,26 @@ export class Tg {
     if (SENDS.has(method)) return this.o.sendTimeoutMs ?? 45_000
     return this.o.callTimeoutMs ?? 30_000
   }
-  private async go(method: string, chat: unknown, init: RequestInit, boundMs: number, outer?: AbortSignal): Promise<any> {
+  private async go(method: string, chat: unknown, init: RequestInit, boundMs: number, outer?: AbortSignal, richFallback = false): Promise<any> {
     const deadline = AbortSignal.timeout(boundMs)
     const signal = outer ? AbortSignal.any([outer, deadline]) : deadline
     try {
       const r = await this.fetch(`${this.apiRoot}/bot${this.#token}/${method}`, { ...init, signal })
       const data = await responseJson(r)
+      if (!data?.ok && unchangedTelegramEdit(method, data?.error_code, data?.description)) return true
       if (!data?.ok) throw new TgError(method, Number(data?.error_code ?? r.status), String(data?.description ?? `HTTP ${r.status}`), data?.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
       return data.result
     } catch (e) {
       const failure = outer?.aborted ? new Error(`${method}: aborted`) : deadline.aborted ? new TgTimeout(method, boundMs)
         : e instanceof TgError ? e : new Error(`${method}: ${sendError(e)}`, { cause: e })
-      if (SENDS.has(method) || UPLOADS.has(method)) warnSend(this.o.log ?? stderrLog, method, chat, failure)
+      const fallback = richFallback && failure instanceof TgError && failure.code !== 429
+      if (!fallback && (SENDS.has(method) || UPLOADS.has(method))) warnSend(this.o.log ?? stderrLog, method, chat, failure)
       throw failure
     }
   }
   /** one JSON call */
-  call<T = any>(method: string, params: Record<string, unknown> = {}, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
-    return this.go(method, params.chat_id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) }, o.timeoutMs ?? this.boundOf(method), o.signal)
+  call<T = any>(method: string, params: Record<string, unknown> = {}, o: { timeoutMs?: number; signal?: AbortSignal; richFallback?: boolean } = {}): Promise<T> {
+    return this.go(method, params.chat_id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) }, o.timeoutMs ?? this.boundOf(method), o.signal, o.richFallback)
   }
   /** sendPhoto / sendDocument with the file's bytes (multipart) */
   upload<T = any>(method: 'sendPhoto' | 'sendDocument', params: Record<string, unknown>, bytes: Uint8Array, name: string, mime?: string | null): Promise<T> {
