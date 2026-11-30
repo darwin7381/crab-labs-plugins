@@ -35,6 +35,20 @@ test('offline and transcript selections share the manifest format and preserve n
   expect(f.file()).toEqual({ model: 'opus', other: 3 })
 })
 
+test('a competing receipt cannot change the restart model during a switch, and later TUI selections still apply', async () => {
+  const f = fixture(), t = f.start(), model = 'claude-fable-5-2'
+  const outputAt = (label: string, at: number) => appendFileSync(f.path, f.row(command) + f.row(output(label), { timestamp: new Date(at).toISOString() }))
+  await t.withSelection(model, async () => {
+    outputAt('Haiku 5.5', Date.now() + 1)
+    expect(t.read(f.path)?.id).toBe('claude-haiku-5-5')
+    expect(f.file().model_override).toBe(model)
+    return 'done'
+  })
+  outputAt('Sonnet 5.5', Date.now() + 10)
+  t.read(f.path)
+  expect(f.file().model_override).toBe('claude-sonnet-5-5')
+})
+
 test('an offline selection rejects an invalid CLI value or a different tmux session without touching the file', () => {
   const f = fixture(), t = f.start()
   const previous = JSON.stringify({ ...f.file(), tmux_session: 'other' })

@@ -1,10 +1,11 @@
 import { ControlWait, WaitButtonUnavailable } from './control-wait.ts'
 import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption } from './screen-status.ts'
+import type { StopCommand } from './lanes-main.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
-import { MainModelTranscript, controlOutput, matchesModel, nextMainRequest, selection, submittedQueue, validModel } from './model-transcript.ts'
+import { MainModelTranscript, controlOutput, matchesModel, modelReceipt, nextMainRequest, selection, submittedQueue, validModel } from './model-transcript.ts'
 
-type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; queued?: string }
+type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; queued?: string; modelToast?: string }
 type Pane = Screen & { id: string }
 type BoundPane = { main: ModelMain; pane: Pane }
 type PaneFailure = { reason: string; state: 'absent' | 'unidentified' | 'changed' }
@@ -65,7 +66,9 @@ export function modelScreen(snap: Snap, busy = false): Screen {
   if (facts.menu_open) {
     return { kind: 'blocked', description: menuHeading || facts.question.split('\n')[0] || facts.options[0]?.text || '其他選單' }
   }
-  if (facts.input_typed) return { kind: 'blocked', description: '輸入框已有文字' }
+  const latest = above.at(-1)?.trim()
+  const modelToast = latest?.startsWith('Set model to ') ? latest : undefined
+  if (facts.input_typed) return { kind: 'blocked', description: '輸入框已有文字', modelToast }
   const writable = prompt && facts.input_typed === false
   const editingQueue = [...box, ...below].some(l => /Press up to edit queued messages/i.test(l))
   if (busy || screenActivity(st).busy || editingQueue) {
@@ -74,16 +77,16 @@ export function modelScreen(snap: Snap, busy = false): Screen {
     const labels = above.flatMap((l, i) => /^\s*⎿\s+Queued\s*·\s*ctrl\+x ctrl\+s to send now\s*$/i.test(l) ? [i] : [])
     const label = labels[0] ?? -1
     const queued = editingQueue && labels.length === 1 && !/^❯(?:\s|$)/.test(above[label - 2] ?? '') ? /^❯\s+(.+)$/.exec(above[label - 1] ?? '')?.[1]?.trim() : undefined
-    return { kind: 'busy', writable: writable && !editingQueue, queued: writable ? queued : undefined,
-      description: editingQueue ? (queued ? queued + ' 已排隊' : '輸入佇列有其他訊息') : (above.at(-1)?.trim().startsWith('Set model to ') ? above.at(-1)!.trim() : '回合進行中') }
+    return { kind: 'busy', modelToast, writable: writable && !editingQueue, queued: writable ? queued : undefined,
+      description: editingQueue ? (queued ? queued + ' 已排隊' : '輸入佇列有其他訊息') : (modelToast ?? '回合進行中') }
   }
-  if (prompt && facts.input_typed === false) return { kind: 'idle', description: '空白輸入框' }
+  if (prompt && facts.input_typed === false) return { kind: 'idle', description: '空白輸入框', modelToast }
   return { kind: 'blocked', description: '無法辨識的畫面' }
 }
 
 export type ControlNotice = (text: string, wait?: ControlWait) => Promise<void>
 
-// null means absent. An unresolved live registration must keep its existing refusal.
+// Only an identified registration can receive keys. null means the main is absent.
 export type ModelMainLookup = ModelMain | 'unidentified' | null
 
 type IO = {
@@ -91,6 +94,7 @@ type IO = {
   look: (main: ModelMain) => Promise<Snap | null>
   type: (pane: string, command: string) => Promise<void>
   key: (pane: string, ...keys: string[]) => Promise<void>
+  restart: (source?: StopCommand) => Promise<unknown>
   scope?: (value: string) => () => string
   idleMs: number; verifyMs: number
 }
@@ -175,6 +179,7 @@ export class MainModelControl {
   }
 
   private requestPane(main: ModelMain): Capture {
+    let bound = false
     let current: ModelMain = main
     let paneId = main.paneId
     // A request follows the registered session within its original TUI. If the
@@ -184,11 +189,11 @@ export class MainModelControl {
         const snap = await this.io.look(current)
         const now = this.io.main()
         if (now === 'unidentified') return { reason: '主對話已離線', state: 'unidentified' }
-        if (!now) return { reason: '主對話已離線', state: current === main ? 'absent' : 'changed' }
+        if (!now) return { reason: '主對話已離線', state: 'absent' }
         paneId ??= snap?.paneId
         if (now.pid !== current.pid) {
           const moved = now.paneId && paneId && now.paneId !== paneId
-          return { reason: '主對話已重開', state: current === main && !moved ? 'absent' : 'changed' }
+          return { reason: '主對話已重開', state: !bound && current === main && !moved ? 'absent' : 'changed' }
         }
         if ((now.paneId && paneId && now.paneId !== paneId) || (snap?.paneId && snap.paneId !== paneId)) {
           return { reason: '主對話換成另一個 tmux pane', state: 'changed' }
@@ -196,7 +201,7 @@ export class MainModelControl {
         if (now.sessionId === current.sessionId && now.transcript === current.transcript) {
           const pane = this.screen(snap, now)
           // An unreadable or unbound pane cannot establish absence. A captured shell can.
-          if (pane) return { main: now, pane }
+          if (pane) { bound = true; return { main: now, pane } }
           if (current !== main) return { reason: noPane, state: 'changed' }
           return { reason: noPane, state: snap?.paneId && !isClaudeCmd(snap.cmd) ? 'absent' : 'unidentified' }
         }
@@ -214,17 +219,13 @@ export class MainModelControl {
     return 'reason' in first ? first : { ...first, capture }
   }
 
-  private async execute(command: string, notice: ControlNotice, beforeType: () => void): Promise<string | { remembered: string }> {
+  private async execute(command: string, notice: ControlNotice, beforeType: () => void): Promise<string | null> {
     const model = command.startsWith('/model ') ? command.slice(7) : null
     const timeout = Date.now() + this.io.idleMs
     const first = await this.firstPane(timeout, model !== null)
-    if (model !== null && 'reason' in first && first.state === 'absent' && validModel(model)) {
-      this.transcript.remember(model)
-      return { remembered: '主對話現在沒在跑（正在重開），已記下：開起來就用 ' + model }
-    }
+    if (model !== null && 'reason' in first && first.state === 'absent') return null
     const initial = 'pane' in first ? first.pane : null
     if (initial?.kind === 'synchronized') return SYNC_INPUT
-    if (model !== null && !validModel(model)) return '沒送：模型代號無效'
     const main = 'main' in first ? first.main : null
     const press: { main?: ModelMain; read?: ReturnType<typeof nextMainRequest> } = {}
     const wait = new ControlWait(() => {
@@ -264,7 +265,7 @@ export class MainModelControl {
       let stopped = false
       for (;;) {
         const next = await capture(timeout, model !== null)
-        if ('reason' in next) return failed + '：' + next.reason
+        if ('reason' in next) return model !== null && next.state === 'absent' ? null : failed + '：' + next.reason
         bound = next
         const p = bound.pane
         description = p.description
@@ -290,35 +291,25 @@ export class MainModelControl {
         press.main.transcript === submittedMain.transcript && (!press.main.paneId || press.main.paneId === bound.pane.id)
         ? press.read : undefined
       const ownQueue = submittedQueue(submittedMain.transcript, submittedMain.sessionId, command)
-      const beforeScreen = description
       const sentAt = Date.now()
       await this.io.type(target.id, command)
       typed = true
       let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false
-      let lastModel = '', shownModel = ''
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
-        if ('reason' in next) return failed + '：' + next.reason
+        if ('reason' in next) return model !== null && next.state === 'absent' ? null : failed + '：' + next.reason
         const { main: now, pane: live } = next
         const same = now.sessionId === submittedMain.sessionId && now.transcript === submittedMain.transcript
         const followingClear = command === '/clear' && now.sessionId !== submittedMain.sessionId
         description = live.description
-        if (model && same && description.startsWith('Set model to ')) {
-          shownModel = description
-          // Claude 2.1.332 can apply /model directly while a tool keeps running.
-          // Further controls can use the prompt while we wait for transcript proof.
-          const label = /^Set model to (.+?)(?: and saved as your default for new sessions| for this session only)?$/.exec(description)?.[1]
-          const named = label && selection(label)
-          if (ownsInput && (answered || description !== beforeScreen) && named && matchesModel(model, named)) {
-            this.submitted = undefined
-            ownsInput = false
-          }
-        }
         if (model !== null) {
+          if (same && live.modelToast && live.modelToast !== bound.pane.modelToast) {
+            const named = modelReceipt(live.modelToast)
+            if (named && matchesModel(model, named)) return '✅ 主對話已切換為 ' + named.id
+          }
           const seen = this.transcript.read(now.transcript)
           if (seen && !seen.requestRef && seen.at > sentAt && seen.at <= deadline) {
             if (matchesModel(model, seen)) return '✅ 主對話已切換為 ' + seen.id
-            lastModel = seen.id
           }
           const reply = same && !sentNow && direct?.(deadline)
           if (reply && (!seen || seen.at <= sentAt)) {
@@ -326,7 +317,6 @@ export class MainModelControl {
               this.transcript.confirmRequest(now.transcript, reply)
               return '✅ 主對話已切換為 ' + reply.id
             }
-            lastModel = reply.id
           }
         } else if (command !== '/clear' || followingClear) {
           const output = controlOutput(now.transcript, now.sessionId, command, sentAt, deadline)
@@ -364,8 +354,7 @@ export class MainModelControl {
         if (Date.now() >= deadline) break
         await Bun.sleep(Math.min(200, deadline - Date.now()))
       }
-      if (shownModel && shownModel !== description) description += '，剛才顯示「' + shownModel + '」'
-      return failed + '，畫面上是' + description + (lastModel ? '。主對話紀錄是 ' + lastModel + '，要求的是 ' + model + '。' : '')
+      return failed + '，畫面上是' + description
     } catch (e) {
       if (!typed && e instanceof WaitButtonUnavailable) return '沒送：' + e.message
       if (!ownsInput && !typed) throw e // ordinary reply retry/redelivery handles a refused initial notice
@@ -381,14 +370,32 @@ export class MainModelControl {
     return this.command('/model ' + value, async () => {})
   }
 
-  async command(command: string, notice: ControlNotice, beforeType?: () => void): Promise<string> {
-    let restore: (() => string) | undefined
-    const result = await this.execute(command, notice, () => {
-      beforeType?.()
-      if (command.startsWith('/model ')) restore = this.io.scope?.(command.slice(7))
+  async command(command: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand): Promise<string> {
+    if (!command.startsWith('/model ')) return (await this.execute(command, notice, () => beforeType?.()))!
+    const model = command.slice(7)
+    if (!validModel(model)) return withModelRetry('沒送：模型代號無效', model)
+    return this.transcript.withSelection(model, async () => {
+      let restore: (() => string) | undefined
+      let deliveryError: unknown
+      let result: string | null
+      try {
+        result = await this.execute(command, async (text, wait) => {
+          try { await notice(text, wait) }
+          catch (e) { deliveryError = e; throw e }
+        }, () => {
+          beforeType?.()
+          restore = this.io.scope?.(model)
+        })
+      } catch (e) {
+        if (e === deliveryError) throw e // allow redelivery of a refused initial notice
+        result = '沒換成'
+      }
+      const note = restore?.() ?? ''
+      if (result === null) return '主對話正在重開，已記下：開起來就用 ' + model + note
+      if (result.startsWith('✅')) return result + note
+      try { await this.io.restart(source) }
+      catch (e) { return '已記下 ' + model + '，強制重開失敗：' + (e instanceof Error ? e.message : String(e)) + note }
+      return '直接換沒成功，已強制重開：開起來就用 ' + model + note
     })
-    if (typeof result !== 'string') return result.remembered
-    const text = result + (restore?.() ?? '')
-    return command.startsWith('/model ') && !result.startsWith('✅') ? withModelRetry(text, command.slice(7)) : text
   }
 }

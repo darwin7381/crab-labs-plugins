@@ -1,6 +1,7 @@
-## 1.59.29 — 2026-12-01 (/model during a main restart)
+## 1.59.29 — 2026-12-01 (connector /model)
 
-- 收到 `/model` 時若首次確認主對話離線，連接器會把選擇寫入 `.cc-agent.json`，立即回一則「已記下」並結束。TUI 啟動後就會登記。已登記但尚無法辨識的主對話（`unidentified`）仍回報失敗並保留原設定。若 supervisor 的 `jq` 已讀取舊設定，選擇剛好落在讀檔到 TUI 登記之間約一兩秒的空檔，這次啟動可能仍用舊模型，新選擇留待下次啟動生效。已確認後才斷線的這次不處理，因為等待通知已送出，該指令已綁定原來的主對話，轉送可能改到另一個 TUI。
+- 連接器收到有效的 `/model` 選擇，先寫入 `.cc-agent.json`，再嘗試直接切換。回合進行中仍可等待或按「立即執行」。同一主對話在送出指令後顯示符合目標的「Set model to …」，或 transcript 提供原有的成功紀錄，就回報已切換。
+- 主對話離線時立即回「已記下」。主對話無法唯一辨識，或直接切換失敗時，連接器使用這隻 agent 的 `/restart` 流程，讓 supervisor 用記下的模型啟動。Roamer 的 `/model` 維持原有流程。
 
 ## 1.59.28 — 2026-12-01 (WO-217: Onsen group conversations with several people and agents)
 

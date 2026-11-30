@@ -17,6 +17,11 @@ export function selection(label: string): Selection | null {
   return validModel(name) ? { id: name + (window ? '[1m]' : ''), default: isDefault || name === 'default' } : null
 }
 
+export function modelReceipt(text: string): Selection | null {
+  const hit = /^Set model to (?:`([^`<>]+)`|([^<>]+?))(?: and saved as your default for new sessions| for this session only)?(?: with `[a-z]+` effort)?$/.exec(text)
+  return hit && selection(hit[1] ?? hit[2]!)
+}
+
 export function matchesModel(value: string, seen: Selection): boolean {
   const want = value.toLowerCase()
   if (want === seen.id) return true
@@ -185,8 +190,8 @@ function newestChange(fd: number, mark: Mark, from: number) {
       // Reverse traversal: the first appended success at a given timestamp wins.
       if (!newest || output.at >= newest.at) newest = output
     }
-    const hit = typeof body === 'string' && /^<local-command-stdout>Set model to (?:`([^`<>]+)`|([^<>]+?))(?: and saved as your default for new sessions| for this session only)?(?: with `[a-z]+` effort)?<\/local-command-stdout>$/.exec(body)
-    const model = hit && selection(hit[1] ?? hit[2]!)
+    const stdout = typeof body === 'string' && /^<local-command-stdout>([^<>]+)<\/local-command-stdout>$/.exec(body)
+    const model = stdout && modelReceipt(stdout[1]!)
     const at = Date.parse(r.timestamp)
     output = model && Number.isFinite(at) && start >= from ? { ...model, at, start } : null
   }
@@ -198,6 +203,7 @@ export class MainModelTranscript {
   private completeThrough = 0
   private current: ModelChange | null = null
   private pending: ModelChange | null = null
+  private requested?: string
   private acceptedAt: number
   private historyRead = false
   constructor(private manifest: string, private tmux: string, initialPath: string | null,
@@ -213,7 +219,10 @@ export class MainModelTranscript {
     if (!path) return null
     try {
       const hit = this.scan(path, history)
-      if (this.pending && this.apply(this.pending)) this.pending = null
+      if (this.pending) {
+        const superseded = this.requested !== undefined && !matchesModel(this.requested, this.pending)
+        if (superseded || this.apply(this.pending)) this.pending = null
+      }
       return hit
     } catch (e) { this.report(e); return this.mark?.path === path ? this.current : null }
   }
@@ -258,10 +267,22 @@ export class MainModelTranscript {
     return this.current
   }
 
+  // Polling continues while the TUI is busy or restarting. A receipt for another
+  // model during this command must not replace the choice the supervisor will read.
+  async withSelection(value: string, switchMain: () => Promise<string>): Promise<string> {
+    this.remember(value)
+    this.requested = value
+    try { return await switchMain() }
+    finally {
+      this.acceptedAt = Math.max(this.acceptedAt, Date.now())
+      this.requested = undefined
+    }
+  }
+
   remember(value: string) {
     if (!validModel(value)) throw Error('模型代號無效')
     if (!this.apply(selection(value)!)) throw Error('主對話的 .cc-agent.json 已變動')
-    // A late read of the old TUI must not overwrite a newer offline command.
+    // A late read of the old TUI must not overwrite a newer command.
     this.pending = null
     this.acceptedAt = Math.max(this.acceptedAt, Date.now())
   }

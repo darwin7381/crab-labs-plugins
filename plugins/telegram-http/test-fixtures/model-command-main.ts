@@ -7,5 +7,5 @@ import { MainPaneBinding, stripAnsi } from '../pane-look.ts'
 
 const visibleAnsi = readFileSync(join(import.meta.dir, 'wo168/cc-03-typed.ansi'), 'utf8')
 const visible = stripAnsi(visibleAnsi)
-Registry.prototype.lookupModelMain = () => ({ sessionId: 'main', pid: process.pid, status: 'idle' })
+Registry.prototype.lookupModelMain = expected => ({ sessionId: expected ?? 'main', pid: process.pid, status: 'idle' })
 MainPaneBinding.prototype.look = async () => ({ cmd: '2.1.332', paneId: '%7', path: '.', inMode: false, visible, visibleAnsi, text: visible })

@@ -333,7 +333,7 @@ export function configureMainModel(main: () => ModelMainLookup, binding: MainPan
   const transcript = new MainModelTranscript(manifest, TMUX_SESSION, initial && initial !== 'unidentified' ? initial.transcript : null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
     type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, ...keys) => binding.sendKeys(pane, ...keys),
-    scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
+    restart: restartClaudeTUI, scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
   return mainModel
 }
 
@@ -1295,7 +1295,7 @@ async function runMainControl(control: MainModelControl, command: string, tmux: 
     }, () => {
       if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
       if (command.startsWith('/effort ') && isModelScopeSession()) effort = readGlobalEffortSnapshot()
-    })
+    }, hooks?.command)
     if (effort) {
       const restored = restoreGlobalEffort(effort)
       text += text.startsWith('✅') ? effortScopeNote(restored, command.slice(8)) : effortFailureNote(restored)
@@ -1534,11 +1534,16 @@ export async function forwardSharedTuiSlash(
  * window. Net: -k was strictly worse than letting the running wrapper's
  * own tick pick up the dead session.
  */
-async function restartClaudeTUI(): Promise<string> {
+async function restartClaudeTUI(source?: ClearHooks['command']): Promise<string> {
+  if (!TMUX_SESSION.trim()) throw Error('未設定主對話 tmux session')
+  markDeliberateRestart(source)
   // Step 1: kill tmux session — this triggers wrapper's "session does
   // not exist" branch and forces start_claude on next monitor tick.
-  const killResult = await runCommand(['tmux', 'kill-session', '-t', TMUX_SESSION])
-  // killResult.exitCode != 0 may just mean session was already gone — proceed regardless.
+  const killResult = await runCommand(['tmux', 'kill-session', '-t', '=' + TMUX_SESSION])
+  // A missing session already needs a respawn. Other errors mean the live TUI may still be running.
+  if (killResult.exitCode !== 0 && !/can't find session|no server running|error connecting to .*No such file or directory/i.test(killResult.stderr)) {
+    throw new Error(`tmux kill-session failed (${killResult.exitCode}): ${killResult.stderr.trim()}`)
+  }
 
   if (SERVICE_MANAGER === 'systemd-user') return ensureWrapperSystemd(killResult.exitCode)
 
@@ -2166,8 +2171,7 @@ export async function handleControlSlash(
   // ---- Phase 2: system-level control ------------------------------------
   if (cmd === '/restart') {
     await tryRun('restart claude TUI', async () => {
-      markDeliberateRestart(hooks?.command)
-      const how = await restartClaudeTUI()
+      const how = await restartClaudeTUI(hooks?.command)
       await replyToTg(`🔁 restarting — tmux session 已砍，${how}。TUI 回線約 30–60s（監控 tick + 啟動等待）。`)
     })
     return true

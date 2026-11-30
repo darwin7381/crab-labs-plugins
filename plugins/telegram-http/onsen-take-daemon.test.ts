@@ -8,6 +8,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { fakeItems } from './test-fixtures/onsen-items.ts'
 import { mayTakeItem } from './onsen-items.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+import { modelCommandEnv } from './test-fixtures/model-command-env.ts'
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
 
 const clean: Array<() => Promise<void> | void> = []
@@ -325,8 +326,15 @@ function modelItem(f: ReturnType<typeof fakeItems>, id: string, model: string) {
   return row
 }
 
+function modelItemDaemon(env: Record<string, string> = {}) {
+  return daemon(env, 200, root => {
+    writeFileSync(join(root, '.lanes/main-expected'), randomUUID())
+    return { ...modelCommandEnv(root, root), C1_MODEL_MAIN: '1' }
+  })
+}
+
 test('a refused Haiku notice closes its Item on the first claim, before the newer Opus command', async () => {
-  const { f } = await daemon()
+  const { f } = await modelItemDaemon()
   const writes = () => f.calls.filter(c => c.path === '/v1/messages').map(c => c.body.body)
   f.refusals.set('/v1/messages', [403])
   const first = modelItem(f, 'first', 'haiku')
@@ -336,7 +344,7 @@ test('a refused Haiku notice closes its Item on the first claim, before the newe
   const next = modelItem(f, 'next', 'opus')
   await waitFor(() => next.state === 'completed' && writes().length === 4)
   f.advance(5 * 60_000 + 1)
-  expect(writes()).toEqual(['正在換成 haiku', expect.stringContaining('沒送'), '正在換成 opus', expect.stringContaining('沒送')])
+  expect(writes()).toEqual(['正在換成 haiku', '直接換沒成功，已強制重開：開起來就用 haiku', '正在換成 opus', '直接換沒成功，已強制重開：開起來就用 opus'])
   for (const row of [first, next]) {
     expect(row.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
     expect(f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['completed'])
@@ -346,7 +354,7 @@ test('a refused Haiku notice closes its Item on the first claim, before the newe
 
 for (const [path, status] of [['/v1/messages', 403], ['/v1/conversations/by-chat/1', 503]] as const) {
   test(`a model Item finishes once when both replies encounter ${status} at ${path}`, async () => {
-    const { f } = await daemon({ ONSEN_BRIDGE_RETRY_MS: '10,20' })
+    const { f } = await modelItemDaemon({ ONSEN_BRIDGE_RETRY_MS: '10,20' })
     f.refusals.set(path, Array(8).fill(status))
     const first = modelItem(f, 'refused', 'haiku')
     // A Telegram Item with no known conversation must resolve its chat before either reply can be written.
