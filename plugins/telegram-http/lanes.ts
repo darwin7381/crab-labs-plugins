@@ -21,6 +21,7 @@
  * (lanes, threads, outbound/bot-message/topic maps), queue/ (leased lane events), focus.md
  * (main writes), run/ (per-run MCP configs, stderr).
  */
+import { warnSend } from './outbound-log.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -5471,7 +5472,7 @@ async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, r
     return id
   } catch (e) {
     if ((e as any)?.heldInOnsen === true) { if (held) held.said = String((e as Error).message); D.log('warn', `lanes: push to Joey: ${(e as Error).message}`); return null }
-    D.log('error', `lanes: push to Joey failed: ${e}`); return null
+    warnSend(D.log, 'push', D.joeyChatId(), e); return null
   }
 }
 function laneLabel(l: Lane): string { return `${KIND_NAME[l.kind]}#${l.n}` }

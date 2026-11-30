@@ -8,7 +8,8 @@
 // the call fails with TgTimeout, which says the message MAY have been delivered (the bridge does not send that part again). getUpdates gets its
 // long-poll time plus 15 s.
 
-import { serviceFetch, type HttpFetch, type HttpLog } from '../service-http.ts'
+import { responseJson, sendError, warnSend } from '../outbound-log.ts'
+import { serviceFetch, stderrLog, type HttpFetch, type HttpLog } from '../service-http.ts'
 
 export const scrub = (s: string): string => s.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<token>')
 export const errText = (e: unknown): string => scrub((e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ')).slice(0, 300)
@@ -47,31 +48,31 @@ export class Tg {
     if (SENDS.has(method)) return this.o.sendTimeoutMs ?? 45_000
     return this.o.callTimeoutMs ?? 30_000
   }
-  private async go(method: string, init: RequestInit, boundMs: number, outer?: AbortSignal): Promise<any> {
+  private async go(method: string, chat: unknown, init: RequestInit, boundMs: number, outer?: AbortSignal): Promise<any> {
     const deadline = AbortSignal.timeout(boundMs)
     const signal = outer ? AbortSignal.any([outer, deadline]) : deadline
-    let data: any
     try {
       const r = await this.fetch(`${this.apiRoot}/bot${this.#token}/${method}`, { ...init, signal })
-      try { data = await r.json() } catch { data = { ok: false, error_code: r.status, description: `HTTP ${r.status}` } }
+      const data = await responseJson(r)
+      if (!data?.ok) throw new TgError(method, Number(data?.error_code ?? r.status), String(data?.description ?? `HTTP ${r.status}`), data?.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
+      return data.result
     } catch (e) {
-      if (deadline.aborted && !outer?.aborted) throw new TgTimeout(method, boundMs)
-      if (outer?.aborted) throw new Error(`${method}: aborted`)
-      throw new Error(scrub(`${method}: ${errText(e)}`))
+      const failure = outer?.aborted ? new Error(`${method}: aborted`) : deadline.aborted ? new TgTimeout(method, boundMs)
+        : e instanceof TgError ? e : new Error(`${method}: ${sendError(e)}`, { cause: e })
+      if (SENDS.has(method) || UPLOADS.has(method)) warnSend(this.o.log ?? stderrLog, method, chat, failure)
+      throw failure
     }
-    if (!data?.ok) throw new TgError(method, Number(data?.error_code ?? 0), String(data?.description ?? 'unknown error'), data?.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
-    return data.result
   }
   /** one JSON call */
   call<T = any>(method: string, params: Record<string, unknown> = {}, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
-    return this.go(method, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) }, o.timeoutMs ?? this.boundOf(method), o.signal)
+    return this.go(method, params.chat_id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) }, o.timeoutMs ?? this.boundOf(method), o.signal)
   }
   /** sendPhoto / sendDocument with the file's bytes (multipart) */
   upload<T = any>(method: 'sendPhoto' | 'sendDocument', params: Record<string, unknown>, bytes: Uint8Array, name: string, mime?: string | null): Promise<T> {
     const fd = new FormData()
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) fd.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v))
     fd.append(method === 'sendPhoto' ? 'photo' : 'document', new Blob([bytes], mime ? { type: mime } : {}), name)
-    return this.go(method, { method: 'POST', body: fd }, this.boundOf(method))
+    return this.go(method, params.chat_id, { method: 'POST', body: fd }, this.boundOf(method))
   }
   /** long poll: the updates from `offset` (confirming every update below it) */
   getUpdates(offset: number | undefined, timeoutS: number, allowed: string[], signal?: AbortSignal): Promise<any[]> {

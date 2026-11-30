@@ -16,6 +16,7 @@
 //             saying it was not handed over.
 //   local     /start and /help in a DM: the bridge answers (the daemon's text). Any other /command goes to Onsen as a message, kind `command`.
 //             A button: an Action's option → POST /v1/bridge/actions/<id>/resolve; 「不要顯示這則」 under the pinned status → dismissed here.
+import { inChat } from '../outbound-log.ts'
 import { expandHiddenEntities } from '../entities.ts'
 import { forwardFrom, inboundShape } from '../onsen-client.ts'
 import { mimeOf, telegramFile, TG_BOT_FILE_MAX } from '../onsen-files.ts'
@@ -221,7 +222,7 @@ export class Poller {
       }
       if (e.done) continue
       if (e.kind === 'write') {
-        if (!held && this.albumReady(e) && this.now() >= e.nextAt) await this.write(e)
+        if (!held && this.albumReady(e) && this.now() >= e.nextAt) await inChat((e.u.message ?? e.u.edited_message ?? e.u.message_reaction)?.chat?.id, () => this.write(e))
         if (!e.done) { held = true; await this.maybeSorry(e) }
       }
     }

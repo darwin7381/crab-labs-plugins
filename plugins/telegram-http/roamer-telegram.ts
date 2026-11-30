@@ -13,6 +13,8 @@
 //   outbound   the Telegram half of every send server.ts makes for a roamer: the reply tool (parts rich → plain, files), react, edit_message,
 //              download_attachment, a text with buttons, an edit of one, the typing action, a worker topic (create, ✅ icon, mode)
 // A roamer records nothing into Onsen (1.58.32: recording is off for ROAMER_MODE=1), so nothing here writes to Onsen.
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { warnSend } from './outbound-log.ts'
 import { serviceFetch, type HttpFetch } from './service-http.ts'
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from 'grammy'
 import type { ReactionTypeEmoji } from 'grammy/types'
@@ -168,6 +170,7 @@ export class RoamerTelegram {
   private pollRunning = false
   /** lanes-topics (item 4): the ✅ topic icon's custom emoji id, once found */
   private checkIconId: string | undefined
+  private readonly sendSignal = new AsyncLocalStorage<AbortSignal>()
   private readonly fetch: HttpFetch
   private readonly apiRoot: string
 
@@ -175,9 +178,29 @@ export class RoamerTelegram {
     // genesis lab: grammy uses the same API root as the raw POST and the file downloads, so a TELEGRAM_API_ROOT mock receives getUpdates / sendMessage too
     this.apiRoot = o.apiRoot ?? 'https://api.telegram.org'
     this.fetch = serviceFetch(o.log)
-    this.bot = new Bot(o.token, { client: { fetch: this.fetch, ...(o.apiRoot ? { apiRoot: o.apiRoot } : {}) } })
-    this.bot.api.config.use((prev, method, payload, signal) =>
-      BOUNDED_SENDS.has(method) ? this.boundedSend(method, s => prev(method, payload, s), signal) : prev(method, payload, signal))
+    this.bot = new Bot(o.token, { client: { fetch: this.grammyFetch.bind(this) as typeof fetch, apiRoot: this.apiRoot } })
+    this.bot.api.config.use((prev, method, payload, signal) => {
+      if (!BOUNDED_SENDS.has(method)) return prev(method, payload, signal)
+      const chat = 'chat_id' in payload ? payload.chat_id : undefined
+      const run = (s: AbortSignal) => this.sendSignal.run(s, () => prev(method, payload, s))
+      return this.boundedSend(method, run, signal).then(answer => {
+        if (!answer.ok) warnSend(this.log, method, chat, `${answer.error_code} ${answer.description}`)
+        return answer
+      }, e => { warnSend(this.log, method, chat, e); throw e })
+    })
+  }
+
+  /** grammY creates a private abort-controller signal for its own timeout and upload
+   * errors. That polyfill drops the original reason. Forward its cancellation with
+   * our send deadline so a timed-out write counts, while bot.stop() still cancels. */
+  private grammyFetch(url: string | URL, init?: RequestInit): Promise<Response> {
+    const bound = this.sendSignal.getStore(), inner = init?.signal
+    if (!bound || !inner) return this.fetch(url, init)
+    const ac = new AbortController()
+    const abort = () => ac.abort(bound.reason ?? inner.reason)
+    if (inner.aborted) abort()
+    else inner.addEventListener('abort', abort, { once: true })
+    return this.fetch(url, { ...init, signal: ac.signal })
   }
 
   private get log(): Log { return this.o.log }
@@ -187,8 +210,9 @@ export class RoamerTelegram {
   /** run one Bot API call with the send bound; `outer`: the caller's own abort signal, kept */
   private async boundedSend<T>(method: string, run: (signal: AbortSignal) => Promise<T>, outer?: AbortSignal): Promise<T> {
     const ac = new AbortController(), t0 = Date.now()
-    const onOuter = (): void => ac.abort()
-    outer?.addEventListener('abort', onOuter)
+    const onOuter = (): void => ac.abort(outer?.reason)
+    if (outer?.aborted) onOuter()
+    else outer?.addEventListener('abort', onOuter)
     let timer: ReturnType<typeof setTimeout> | undefined
     const expired = new Promise<never>((_, rej) => {
       timer = setTimeout(() => {
@@ -204,12 +228,14 @@ export class RoamerTelegram {
   // ---- Rich Messages (Telegram Bot API 10.1, 2026-06-11): grammy 1.41.x doesn't expose sendRichMessage / editMessageText's rich_message, so the raw
   // Bot API is POSTed (with the same send bound as grammy's calls)
   async callBotApi(method: string, payload: Record<string, unknown>): Promise<any> {
-    const data = await this.boundedSend(method, async signal => {
-      const res = await this.fetch(`${this.apiRoot}/bot${this.o.token}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal })
-      return (await res.json()) as { ok: boolean; result?: any; description?: string; error_code?: number }
-    })
-    if (!data.ok) throw new Error(`${method}: ${data.error_code ?? '?'} ${data.description ?? 'unknown error'}`)
-    return data.result
+    try {
+      const data = await this.boundedSend(method, async signal => {
+        const res = await this.fetch(`${this.apiRoot}/bot${this.o.token}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal })
+        return (await res.json()) as { ok: boolean; result?: any; description?: string; error_code?: number }
+      })
+      if (!data.ok) throw new Error(`${method}: ${data.error_code ?? '?'} ${data.description ?? 'unknown error'}`)
+      return data.result
+    } catch (e) { warnSend(this.log, method, payload.chat_id, e); throw e }
   }
 
   private keyboard(spec: InlineButton[][]): InlineKeyboard {

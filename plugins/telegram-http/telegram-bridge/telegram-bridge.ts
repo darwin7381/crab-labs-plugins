@@ -159,8 +159,8 @@ export class Bridge {
   stats = { registered: 0, endpoints_put: 0, endpoint_conflicts: 0, feed_batches: 0, feed_items: 0, feed_errors: 0 }
 
   constructor(readonly cfg: Config, readonly deps: BridgeDeps = {}) {
-    this.logf = deps.log ?? ((l, m) => console.log(`${new Date().toISOString()} ${l} ${m}`))
-    this.onsen = new OnsenClient(cfg.base, cfg.credentialFile, cfg.onsenTimeoutMs, deps.fetch ?? serviceFetch(this.logf))
+    this.logf = deps.log ?? ((l, m) => console.log(`${new Date().toISOString()} [${l}] ${m}`))
+    this.onsen = new OnsenClient(cfg.base, cfg.credentialFile, cfg.onsenTimeoutMs, deps.fetch ?? serviceFetch(this.logf), undefined, this.logf)
     mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
     this.state = new StateStore(cfg.stateDir, (l, m) => this.log(l as any, m))
     this.two = new StageTwo({ onsen: this.onsen, state: this.state, log: (l, m) => this.log(l, m), now: deps.now })

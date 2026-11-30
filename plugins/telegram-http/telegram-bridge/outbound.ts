@@ -20,6 +20,7 @@
 //   observation     the pinned status message of that DM (onsen-visible.ts StatusPin: sent and pinned silently once, then edited at most every
 //                   5 s); only the newest of a batch; one older than 15 min dropped
 //   restart_line, thread, commands: stage-two.ts (DrawDeps.extra)
+import { inChat } from '../outbound-log.ts'
 import { SEND_NOW } from '../control-wait.ts'
 import type { Agent } from './agent.ts'
 import { retryable, errSaid, type OnsenClient } from './onsen.ts'
@@ -76,7 +77,7 @@ export class Drawer {
   /** one feed item, in its chat's order; resolves when its first try is over (sent, failed, or waiting for a retry) */
   enqueue(item: any): Promise<void> {
     this.stats.items++
-    return this.lane(`${item?.member}:${item?.chat}`, () => this.draw(item))
+    return this.lane(`${item?.member}:${item?.chat}`, () => inChat(item.chat, () => this.draw(item)))
   }
   /** the items of one feed batch to draw: every observation but the newest of its member and chat goes */
   static coalesce(items: any[]): any[] {
@@ -238,12 +239,12 @@ export class Drawer {
       r.due = Infinity                       // taken: not picked again while it runs
       const a = this.d.agentOf(String(r.item.member))
       if (!a) { this.st.retries = this.st.retries.filter(x => x !== r); this.d.state.dirty(); continue }
-      void this.lane(`${r.item.member}:${r.item.chat}`, () => this.drawMessage(a, r.item, r))
+      void this.lane(`${r.item.member}:${r.item.chat}`, () => inChat(r.item.chat, () => this.drawMessage(a, r.item, r)))
     }
     for (const x of [...this.st.reports]) {
       if (x.due > t) continue
       this.st.reports = this.st.reports.filter(y => y !== x)
-      await this.report(x.message_id, x.body, x.tries)
+      await inChat(this.st.sent[x.message_id]?.chat, () => this.report(x.message_id, x.body, x.tries))
     }
   }
 

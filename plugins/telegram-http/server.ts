@@ -86,6 +86,7 @@ import { parseFleetConfig } from './fleet-config.ts'
 import * as Lanes from './lanes.ts'
 import { topicLink } from './lanes-topics.ts'
 import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
+import { inChat, serviceJson, warnSend } from './outbound-log.ts'
 import { serviceFetch } from './service-http.ts'
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities } from './entities.ts'
@@ -444,15 +445,15 @@ async function connectorReply(o: { chat: string; sender: string; text: string; r
     try { size = statSync(f).size } catch {}
     const row = { name, ...(mime ? { mime } : {}), ...(size != null ? { size } : {}) }
     const one = { idem_key: OnsenFiles.fileKey(base, i, o.files.length), kind: 'document', attachments: [row] } as Onsen.OnsenItem
-    const got = await OnsenFiles.storeFiles(one, [async () => OnsenFiles.localFile(f)], onsenUpload, log).catch(() => [] as string[])
+    const got = await inChat(o.chat, () => OnsenFiles.storeFiles(one, [async () => OnsenFiles.localFile(f)], onsenUpload, log)).catch(() => [] as string[])
     if (!got[0]) throw new Error(`${Connector.NOT_TAKEN}（檔案 ${name} 沒存進 Onsen）`)
     ids.push(got[0]); rows.push(row)
   }
   // WO-197 segment 2: the topic is Onsen's thread (the lanes keep Onsen's ids; the reply tool's topic is turned into it first: connectorTopicArg); one
   // Onsen does not have in this conversation is dropped by ConnectorSay (a Telegram topic kept from before the switch)
   const kind = body.trim() || !o.files.length ? (o.rich ? 'rich' : 'text') : PHOTO_EXTS.has(extname(o.files[0]!).toLowerCase()) ? 'photo' : 'document'
-  const said = await connectorSay.say({ idemKey: Onsen.sendCtx()?.idemKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
-    silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) })
+  const said = await inChat(o.chat, () => connectorSay.say({ idemKey: Onsen.sendCtx()?.idemKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
+    silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) }))
   if (o.turn_id && said.onsenId) itemClaims?.reply(o.turn_id, said.conversationId, said.onsenId, mainTurnNow?.() === o.turn_id ? Lanes.mainSessionId() : undefined)
   return said
 }
@@ -484,9 +485,9 @@ function askees(chats: unknown[]): string[] {
 /** what has no chat of its own and went to the owner's Telegram chats (system warnings, the login watchdog, ops notices): one Onsen message with `to` */
 async function ownerSay(sender: string, text: string): Promise<void> {
   const o = connectorOwner()
-  if (!o) { log('error', `connector: ${sender} not written into Onsen (no owner): ${text.replace(/\s+/g, ' ').slice(0, 160)}`); return }
+  if (!o) { warnSend(log, 'push', undefined, 'no Onsen owner'); return }
   try { await connectorReply({ chat: Connector.memberChat(o), sender, text, redact: [], rich: false, files: [] }) }
-  catch (e) { log('error', `connector: ${sender} to ${o} not written into Onsen: ${e instanceof Error ? e.message : e}`) }
+  catch (e) { warnSend(log, 'push', Connector.memberChat(o), e) }
 }
 /** CONTRACT §7d 「指令要人選的選項」: the menu_kind of a command's choice, by its buttons: /model model_picker, which session to resume resume_picker,
  *  everything else other (one place: a different ruling changes this line) */
@@ -524,7 +525,7 @@ async function connectorAnswer(chat: string, text: string, keyboard?: InlineButt
   } catch (e) {
     // Some callers have already acted (e.g. /clear). Replaying their input because the answer was refused would repeat the action.
     if (ctx?.requireAcceptance) throw e
-    log('warn', `connector: answer in chat ${chat} not written into Onsen: ${e instanceof Error ? e.message : e}`)
+    warnSend(log, 'push', chat, e)
   }
 }
 /** the line a command's answer carries when its choice could not be asked as an Action: the handler's own typed form (a `/cmd <arg>` its text already
@@ -2206,15 +2207,15 @@ log('info', `mail: ${MAIL_ONSEN ? 'Onsen (/api/onsen/mail, MAIL_ONSEN=1)' : 'BTC
 async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; json: any }> {
   const url = mailUrl(path)
   if (!url) return { status: 503, json: { detail: 'BTCC_API_BASE is not configured on this machine' } }
-  const r = await fleetFetch(url, {
+  const r = await serviceJson(fleetFetch, log, url, {
     method,
     headers: { 'Content-Type': 'application/json', 'User-Agent': `agent-inbox/${INBOX_SELF}`, ...meshAuth() },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(10000),
-  })
+  }, body, MAIL_ONSEN ? 'onsen' : 'btcc')
   // a mail BTCC pushes because the recipient's mailbox is off: BTCC writes its Onsen copy itself (mesh.push, WO-156); the daemon's copy
   // (mirrorPushedMail, 1.51.0) was removed in 1.52.0 (WO-158)
-  return { status: r.status, json: await r.json().catch(() => ({})) }
+  return { status: r.status, json: r.json ?? {} }
 }
 // ---- feed wall (WO-92): Fleet Core /api/feed/*, same credential. Never throws: an unreachable core is
 // a status the tools explain ("改用搜尋" for ask), not a tool crash.
@@ -2225,13 +2226,13 @@ const FEED_ONSEN = (process.env.FEED_ONSEN ?? '') === '1'
 log('info', `feed: ${FEED_ONSEN ? 'Onsen (/api/onsen/feed, FEED_ONSEN=1)' : 'Fleet Core (/api/feed)'}`)
 async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = 10000): Promise<{ status: number; json: any }> {
   try {
-    const r = await fleetFetch(`${FLEET_CORE_BASE}${feedPath(path, FEED_ONSEN)}`, {
+    const r = await serviceJson(fleetFetch, log, `${FLEET_CORE_BASE}${feedPath(path, FEED_ONSEN)}`, {
       method,
       headers: { 'Content-Type': 'application/json', 'User-Agent': `agent-inbox/${INBOX_SELF}`, ...meshAuth() },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(timeoutMs),
-    })
-    return { status: r.status, json: await r.json().catch(() => ({})) }
+    }, body, FEED_ONSEN ? 'onsen' : 'feed')
+    return { status: r.status, json: r.json ?? {} }
   } catch (e) {
     return { status: 599, json: { detail: `艦隊核心連不上（${String(e).slice(0, 80)}）` } }
   }
@@ -2753,12 +2754,12 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => {
  })
 })
 
-mcp.setRequestHandler(CallToolRequestSchema, async req => {
+mcp.setRequestHandler(CallToolRequestSchema, req => inChat(req.params.arguments?.chat_id, async () => {
   const args = (req.params.arguments ?? {}) as Record<string, unknown>
   // 002w (G, gap 19): only the main sends as the main: a session that is not it gets no Telegram tool and no send_to_agent (the one check, both daemons)
   // lanes-golive (C2): in the agent-inbox daemon every tool is the main's: send_to_agent, the mailbox (an open marks mail read for good) and the wall
   if (Lanes.LANES_ON && (INBOX_ONLY ? isInboxToolName(req.params.name) : Lanes.MAIN_TELEGRAM_TOOLS.includes(req.params.name)) && await Lanes.notMainSession(serverSessionId.get(mcp))) {
-    log('warn', `lanes: ${req.params.name} refused for MCP session ${serverSessionId.get(mcp)} (not the registered main)`)      // 002m (LG1)
+    warnSend(log, req.params.name, args.chat_id, 'not the registered main')      // 002m (LG1)
     return { content: [{ type: 'text', text: Lanes.notMainRefusal(req.params.name) }], isError: true }
   }
   if (INBOX_ONLY) {
@@ -2920,12 +2921,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
+    if (['reply', 'edit_message', 'react'].includes(req.params.name)) warnSend(log, req.params.name, args.chat_id, err)
     return {
       content: [{ type: 'text', text: `${req.params.name} failed: ${msg}` }],
       isError: true,
     }
   }
-  })
+  }))
 
   return mcp
 }
@@ -2998,7 +3000,7 @@ if (isSystemAlertEnabled()) {
         void tg.sendText(chat_id, text).then(id => {
           log('info', `system-alert sent to ${chat_id} msg=${id ?? '?'}`)
         }).catch(e => {
-          log('error', `system-alert send to ${chat_id} failed: ${e}`)
+          warnSend(log, 'system-alert', chat_id, e)
         })
       }
     }),
@@ -3137,7 +3139,7 @@ if (isControlEnabled() || isRoamerEnabled()) {
       const out: { chat: string; msg: number }[] = []
       for (const chat of chats) {
         try { out.push({ chat, msg: await tg.sendText(chat, text, buttons ? { keyboard: buttons } : {}) }) }   // a roamer: Telegram
-        catch (e) { log('error', `duty-officer send to ${chat} failed: ${e}`) }
+        catch (e) { warnSend(log, 'duty-officer', chat, e) }
       }
       return out
     },
@@ -3160,14 +3162,14 @@ if (isControlEnabled() || isRoamerEnabled()) {
       const url = mailUrl('/api/mesh/mail/send')
       if (!url) return 'BTCC_API_BASE is not configured on this machine'
       try {
-        const r = await fleetFetch(url, {
+        const r = await serviceJson(fleetFetch, log, url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'User-Agent': 'duty-officer', Authorization: `Bearer ${cred}` },
           body: JSON.stringify({ to: to || DUTY_RULINGS_TO, title, body, no_reply: true }),
           signal: AbortSignal.timeout(10000),
-        })
-        const j: any = await r.json().catch(() => ({}))
-        return r.ok && j.id ? `#${j.id}` : `HTTP ${r.status} ${String(j.detail ?? '').slice(0, 120)}`
+        }, { to: to || DUTY_RULINGS_TO }, MAIL_ONSEN ? 'onsen' : 'btcc')
+        const j = r.json ?? {}
+        return r.status >= 200 && r.status < 300 && j.id ? `#${j.id}` : `HTTP ${r.status} ${String(j.detail ?? '').slice(0, 120)}`
       } catch (e) { return `failed: ${String(e).slice(0, 120)}` }
     },
     log,
@@ -3222,7 +3224,7 @@ if (isControlEnabled() || isRoamerEnabled()) {
       const access = loadAccess()
       for (const chat_id of opsRecipients(access)) {
         void tg.sendText(chat_id, text).catch(e => {
-          log('error', `login-expired alert send to ${chat_id} failed: ${e}`)
+          warnSend(log, 'login-expired', chat_id, e)
         })
       }
     }),
