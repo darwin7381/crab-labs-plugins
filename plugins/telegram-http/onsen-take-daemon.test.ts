@@ -172,6 +172,43 @@ test('open-work Stop keeps the take Item owed in the same check', async () => {
   expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'owed', 'completed'])
 }, 15000)
 
+test('an idle take main receives a due Task while its handed schedule stays owed until the next turn files a receipt', async () => {
+  const { d, sid, offers, hook, client } = await connectedMain(() => ({ LANES_OPEN_WORK_STOP: 'adam', ONSEN_WAKE_LOG: 'adam' }))
+  const call = '412', run = '713', text = 'Verify the scheduled snapshot.'
+  d.f.scheduleCalls.set(call, { id: call, run, result: null })
+  const row = d.f.add('owed-snapshot', 'schedule', { from: 'scheduler', session_id: 'main', reason: 'reassigned',
+    call_id: call, refs: [{ kind: 'run', value: run }], payload: { text, line: 'call', run_id: run } })
+  await waitFor(() => offers.some(n => n.content.includes(text)), 10000)
+  await hook('UserPromptSubmit', { dids: offers.find(n => n.content.includes(text)).meta.did.split(',') })
+  await waitFor(() => row.claim?.session_id === 'main')
+  const claim = row.claim!.id
+  await hook('Stop', { phase: 'final' })
+  await waitFor(() => row.reason === 'owed', 10000)
+
+  const next = '2020-01-01T04:00:00.000Z', list = join(d.root, 'home/.claude/tasks', sid)
+  mkdirSync(list, { recursive: true })
+  writeFileSync(join(list, '1.json'), JSON.stringify({ id: '1', subject: '核對快照', status: 'in_progress', metadata: { blocked_on: 'snapshot', next_check: next } }))
+  const reminders = () => offers.filter(n => n.meta?.kind === 'task-next-check')
+  await waitFor(() => reminders().length === 1, 42000)
+  const did = reminders()[0].meta.did
+  expect(d.journal().filter(r => r.id === did && r.task_checks).map(r => r.task_checks)).toEqual([[['1', next]]])
+  expect(row.claim?.id).toBe(claim)
+  expect(row.reason).toBe('owed')
+  expect(d.f.scheduleCalls.get(call)!.result).toBeNull()
+
+  await hook('UserPromptSubmit', { prompt_id: 'check-snapshot', dids: [did] })
+  const receipt = await client.callTool({ name: 'receipt', arguments: { run_id: run, summary: 'Snapshot verified.' } })
+  expect(receipt.isError).not.toBe(true)
+  await waitFor(() => row.state === 'completed')
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.outcome, h.body.claim_id])).toEqual([
+    ['in_session', claim], ['owed', claim], ['completed', claim],
+  ])
+  expect(d.f.calls.filter(c => c.path === '/v1/calls/' + call + '/state').map(c => c.body.result)).toEqual([
+    { outcome: 'ok', body: { format: 'markdown', text: 'Snapshot verified.' } },
+  ])
+  expect(d.f.calls.some(c => c.path === '/wake/batch')).toBe(false)
+}, 70000)
+
 test.each(['none', 'other PID', 'unknown PID'])('a busy main survives a late first notification GET (peer: %s)', async peerIdentity => {
   const { d, client, registryFile, entry, hook } = await connectedMain(root => {
     const file = join(root, 'home/.claude/sessions', process.pid + '.json')
