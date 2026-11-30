@@ -1,3 +1,15 @@
+## 1.59.27 — 2026-11-30 (open-work-stop, second version: a due next_check wakes the main once)
+
+- **A waiting Task whose `next_check` has passed wakes an idle main once** (Chiron #201760; Nestor #201757: the first version cut sandwich-duke's fully idle minutes 370 → 194, Nestor's 173 → 63; what was left was Tasks with `blocked_on` + `next_check` whose time came and nothing woke the main; `open-work-stop-2` 1c81705…ed02327 by codex). Same switch, `LANES_OPEN_WORK_STOP`; nothing changes for agents not on it. While the main is idle (no turn, no background Agent, not walled), its Tasks are read every 30 s; each `pending` / `in_progress` Task with `metadata.blocked_on` and a past ISO `metadata.next_check` is handed to the main once per `(task id, next_check value)` (kept in state across restarts; a new `next_check` value is a new check), several due at once in one item, through the existing hand-over wake (`decideWake` once, an Onsen wake row `wake:hand/task-next-check`). Words (Chiron, verbatim): 「〔你 Task #{N}「{標題}」的 next_check（{HH:MM} UTC）到了。看它在等的那件事好了沒：好了就接著做；還沒好，就把 next_check 改到下一次該看的時間。〕」; several: one line each `#{N}「{標題}」（{HH:MM}）`, the two sentences once.
+- **A batch past its wait reaches the main without a push to Joey** (Chiron #201752): `batch` is no longer an undelivered-push reason; WO-164's ceiling delivers it.
+- Daemon wave; no TUI restart.
+
+## 1.59.26 — 2026-11-30 (the "main can't receive" push says why, not always "the channel is not open")
+
+- **The undelivered push names the real cause** (board WO-220, Chiron; `wo220` 4c1d370…c93b862 by codex): when owed items wait past MAIN_STUCK_MS, the push to Joey said 「它的訊息通道沒有開」 for every case that was not "no main" or "busy". On 11-28 (chiron, TG chiron:3093–3095) the lane had hit `wall:rate_limit` (05:38Z, retried 05:58Z) and another item was waiting in a batch; the main's channel was open. Now `lanes-undelivered.ts` reads, per item: no main; the main busy; the lane's run for that event exited `wall:rate_limit` (queued again for the lane, retrying, or handed to the main); the main's channel confirmed closed (`streamOpen` false, only for items via Telegram); a batch past its wait; a target session not registered; otherwise queued. The retry time is written only when the router has one. Items of the same minute make one push, sent on the next minute's first check, with what arrived meanwhile.
+- **The `hand-over defer-batch gave the main nothing` warn** (05:53:19Z): the mailbox sweep computed the wake decision for an idle main before checking that any card was due; it now checks for a due card first.
+- Daemon wave; no TUI restart.
+
 ## 1.59.26-rc.wo217 — 2026-11-30 (WO-217 group conversations on 1.59.25)
 
 - **GB1.** Each bot forwards every group message its allowlist admits. Every write includes `mentions` as Telegram account strings (`@username` or decimal user ID), with `[]` for an unmentioned message. Bots share a write key across a group, keep their own Telegram message aliases, and only the first successful writer adds 👀.
