@@ -2,7 +2,7 @@ import type { Journal, Row } from './lanes-state.ts'
 import { hhmmTaipei } from './usage-wall.ts'
 
 type Reason = 'absent' | 'working' | 'lane-retry' | 'lane-running' | 'handed' | 'closed' | 'batch' | 'queued'
-export type UndeliveredItem = { id: string; since: number; reason: Reason; probeAt?: number }
+export type UndeliveredItem = { id: string; since: number; reason: Reason; probeAt?: number; delivered?: boolean }
 
 export function laneRetryText(n: number, probeAt: number | undefined, now: number): string {
   return `分身撞上限，${n} 則已排回分身佇列。` + (probeAt && probeAt > now

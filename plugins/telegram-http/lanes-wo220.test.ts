@@ -2,12 +2,13 @@ import { afterEach, expect, setSystemTime, test } from 'bun:test'
 import { copyFileSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { batchWaitMs, createMain, MAIN_STUCK_MS, type ItemKind, type MainEnv } from './lanes-main.ts'
+import { __setMainStuckMs, batchWaitMs, createMain, MAIN_STUCK_MS, type ItemKind, type MainEnv } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
 import { hhmmTaipei } from './usage-wall.ts'
 
 const start = Date.parse('2026-11-28T05:38:00Z')
 const alarm = start + MAIN_STUCK_MS + 1000
+const nextMinute = (ms: number) => (Math.floor(ms / 60_000) + 1) * 60_000
 afterEach(() => setSystemTime())
 
 function bench({ registered = true, member = 'idle', stream = true } = {}) {
@@ -29,6 +30,7 @@ function bench({ registered = true, member = 'idle', stream = true } = {}) {
   const notice = async (at = alarm) => {
     await Bun.sleep(0)
     await tick(at)
+    await tick(nextMinute(at))
     const sent = notices.filter(n => n.rule === 'main-undelivered')
     expect(sent).toHaveLength(1)
     return sent[0].text
@@ -39,7 +41,7 @@ function bench({ registered = true, member = 'idle', stream = true } = {}) {
 test('an unregistered main reports the queue size and oldest wait', async () => {
   const b = bench({ registered: false })
   b.add('one'); b.add('two')
-  expect(await b.notice()).toBe('主線不在：現在沒有登記中的主線，2 則訊息等它（最久的等了 10 分鐘）。警報和同事的事由車道照常處理；主線一登記我就交給它並告訴你。')
+  expect(await b.notice()).toBe('主線不在：現在沒有登記中的主線，2 則訊息等它（最久的等了 11 分鐘）。警報和同事的事由車道照常處理；主線一登記我就交給它並告訴你。')
 })
 
 test.each(['busy', 'stuck'])('the screen shows %s while the hook has no turn', async member => {
@@ -68,7 +70,7 @@ test('a handed-over event reports its present owner, including an event that rod
 test('only a confirmed closed transport gets the channel sentence', async () => {
   const b = bench({ stream: false })
   b.add('tg', 'joey')
-  expect(await b.notice()).toContain('它的訊息通道沒有開，最久的等了 10 分鐘')
+  expect(await b.notice()).toContain('它的訊息通道沒有開，最久的等了 11 分鐘')
 })
 
 test.each([true, false])('an unsuccessful inbox write with the Telegram stream open=%s reports the queue', async stream => {
@@ -88,6 +90,91 @@ test('Chiron’s batched 14063 and the rate-limited retry of 14064 keep distinct
   await b.tick(alarm)
   expect(b.notices).toBeEmpty()
   expect(await b.notice(start + batchWaitMs() + 1)).toBe('有 1 則排著還沒交進主線。路由器先留著等其他訊息一起送，現在併批已等到期限，這批可以單獨送出。')
+})
+
+test('a batch that reached the main and then hit the main’s own limit reports both transitions', async () => {
+  const b = bench()
+  const id = b.add('14063', 'peer', { batched: true })
+  b.env.offer = async () => true
+  const due = start + batchWaitMs() + 1
+  await Bun.sleep(0)
+  await b.tick(due)
+  const prompt = { pid: 22, session_id: 'main', prompt_id: 'p' }
+  await b.main.mainEvent({ ...prompt, event: 'UserPromptSubmit', dids: [id] })
+  await b.main.mainEvent({ ...prompt, event: 'StopFailure', error: 'rate_limit' })
+  expect(b.journal.get('msg', id)).toMatchObject({ state: 'queued', reason: 'stop_failure:rate_limit' })
+  await b.tick(nextMinute(due))
+  const notices = b.notices.filter(n => n.rule === 'main-undelivered' || n.rule === 'main-delivered')
+  expect(notices).toHaveLength(1)
+  expect(notices[0].text).toContain('併批已等到期限')
+  expect(notices[0].text).toEndWith('這批已有 1 則送進主線。其中 1 則之後又排回投遞佇列。')
+})
+
+test('three items arriving on different ticks of the same minute produce one notice with three unique items', async () => {
+  const b = bench({ registered: false })
+  b.add('one')
+  await b.tick(alarm)
+  setSystemTime(alarm + 15_000)
+  b.add('two')
+  await b.tick(alarm + 20_000)
+  await b.tick(alarm + 25_000)
+  setSystemTime(nextMinute(alarm) - 1)
+  b.add('three') // after the last tick inside the minute
+  expect(b.notices).toBeEmpty()
+  await b.tick(nextMinute(alarm))
+  await b.tick(nextMinute(alarm) + 65_000)
+  expect(b.notices.map(n => n.rule)).toEqual(['main-undelivered'])
+  expect(b.notices[0].text).toContain('3 則訊息等它')
+})
+
+test('three separate waits that recover in one minute survive a restart and include the recoveries in one push', async () => {
+  const b = bench(), original = MAIN_STUCK_MS
+  let main = b.main
+  __setMainStuckMs(1000)
+  try {
+    for (const i of [0, 1, 2]) {
+      const at = start + i * 15_000
+      setSystemTime(at)
+      b.env.offer = async () => false
+      b.env.streamOpen = () => i === 0
+      const id = main.enqueue('joey', { method: 'notifications/claude/channel', params: { content: String(i) } })
+      await Bun.sleep(0)
+      setSystemTime(at + 2000)
+      await main.tick()
+      b.env.streamOpen = () => true
+      b.env.offer = async () => true
+      await main.pump()
+      const prompt = { pid: 22, prompt_id: String(i), session_id: 'main' }
+      await main.mainEvent({ ...prompt, event: 'UserPromptSubmit', dids: [id] })
+      await main.mainEvent({ ...prompt, event: 'Stop', phase: 'final' })
+      if (i === 0) {
+        const journal = new Journal(b.journal.path, () => Date.now())
+        journal.load()
+        main = createMain({ ...b.env, journal, offer: (...args) => b.env.offer(...args), streamOpen: pid => b.env.streamOpen(pid) })
+        main.initMain()
+      }
+    }
+    expect(b.notices).toBeEmpty()
+    setSystemTime(nextMinute(start))
+    await main.tick()
+    await main.tick()
+    expect(b.notices.map(n => n.rule)).toEqual(['main-undelivered'])
+    const text = b.notices[0].text
+    expect(text).toContain('共有 3 則')
+    expect(text).toContain('有 1 則排著還沒交進主線')
+    expect(text).toContain('2 則訊息送不進主線（它的訊息通道沒有開')
+    expect(text).toEndWith('這批已有 3 則送進主線。')
+
+    b.env.offer = async () => false
+    main.enqueue('peer', { method: 'notifications/claude/channel', params: {} })
+    await Bun.sleep(0)
+    setSystemTime(start + 62_000)
+    await main.tick()
+    setSystemTime(start + 120_000)
+    await main.tick()
+    expect(b.notices.map(n => n.rule)).toEqual(['main-undelivered', 'main-undelivered'])
+    expect(b.notices[1].text).toContain('有 1 則排著')
+  } finally { __setMainStuckMs(original) }
 })
 
 test('a 429 from a real lane process requeues the event and tells Joey the scheduled probe with no main hand-over', async () => {

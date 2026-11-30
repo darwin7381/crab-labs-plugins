@@ -186,6 +186,7 @@ test('② (Chiron 03:41Z) the record says working while M2 is idle (a turn the S
   const before = sent.length
   await sleep(300)
   await L.__main().tick()
+  await L.__main().tick(Date.now() + 60_000)
   const told = sent.slice(before).filter(t => /主線/.test(t))
   expect(told.length).toBe(1)
   expect(told[0].split('\n').at(-1)).toBe('主線的畫面顯示在處理中，但 1 分鐘沒有任何回合事件；有 2 件排著還沒交進去。')   // the lab's 200 ms MAIN_STUCK_MS; 10 分鐘 at 600 s
@@ -209,8 +210,11 @@ test('② an idle record with a closed stream reports the channel and the wait',
     await Bun.sleep(0)
     const now = Date.now() + M.MAIN_STUCK_MS + 1
     await L.__main().tick(now)
+    const flush = (Math.floor(now / 60_000) + 1) * 60_000
+    await L.__main().tick(flush)
+    const mins = Math.round((flush - Date.parse(itemOf(msg.id).ts)) / 60_000)
     expect(sent.slice(before).map(s => s.split('\n').at(-1))).toEqual([
-      '主線收不到訊息：1 則訊息送不進主線（它的訊息通道沒有開，最久的等了 10 分鐘；行程還活著）。警報和同事的事由車道照常處理；一送進去我會告訴你。',
+      `主線收不到訊息：1 則訊息送不進主線（它的訊息通道沒有開，最久的等了 ${mins} 分鐘；行程還活著）。警報和同事的事由車道照常處理；一送進去我會告訴你。`,
     ])
   } finally { streamOpen = true }
   await L.__main().pump()

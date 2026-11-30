@@ -74,7 +74,7 @@ test('002w E, gap 4, path stuck rule: owed items queued past MAIN_STUCK_MS that 
   const ev = await joey('發票 4471 付了嗎？')
   expect(state(ev)).toBe('queued')
   await sleep(200); const k = sent.length
-  await M().tick(); await M().tick()
+  await M().tick(); await M().tick(Date.now() + 60_000)
   expect(sent.slice(k).filter(t => t.includes('主線收不到訊息')).length).toBe(1)
   expect(sent.slice(k).find(t => t.includes('主線收不到訊息'))).toContain('1 則')
   open.add(g.mcp); L.__noteMcpPid(g.mcp, g.pid)                                                        // the stream opens: delivered
@@ -91,7 +91,7 @@ test('002w E, gap 11, path no live gen: Joey\'s messages waiting with nobody reg
   const a = await joey('還在嗎？'), b = await joey('回一下')
   expect(M().currentGen()).toBeNull()
   await sleep(200); const k = sent.length
-  await M().tick(); await M().tick()
+  await M().tick(); await M().tick(Date.now() + 60_000)
   expect(sent.slice(k).filter(t => t.includes('主線不在')).length).toBe(1)
   expect(sent.slice(k).find(t => t.includes('主線不在'))).toContain('2 則')
   const g = await startMain()

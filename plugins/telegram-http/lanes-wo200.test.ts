@@ -729,8 +729,7 @@ test.each(['closed stream', 'last gen gone', 'never registered'])('WO-209 one un
   const since = T + MAIN_STUCK_MS + 1_000
   setSystemTime(since)
   await d.main.tick(since)
-  expect(notices).toHaveLength(1)
-  expect(notices[0]).toStartWith(start === 'closed stream' ? '主線收不到訊息' : '主線不在')
+  expect(notices).toHaveLength(0)
   expect(d.journal.rows('main', r => r.undelivered_since === since)).toHaveLength(1)
 
   const restart = () => {
@@ -742,6 +741,10 @@ test.each(['closed stream', 'last gen gone', 'never registered'])('WO-209 one un
   }
   let main = restart()
   await main.tick()
+  setSystemTime((Math.floor(since / 60_000) + 1) * 60_000)
+  await main.tick()
+  expect(notices).toHaveLength(1)
+  expect(notices[0]).toStartWith(start === 'closed stream' ? '主線收不到訊息' : '主線不在')
   await main.mainEvent({ event: 'SessionStart', pid: 124, session_id: sid })
   expect(main.currentGen()).toMatchObject({ state: 'starting', undelivered_since: since })
   main = restart()
