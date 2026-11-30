@@ -1,7 +1,7 @@
 import type { Journal, Row } from './lanes-state.ts'
 import { hhmmTaipei } from './usage-wall.ts'
 
-type Reason = 'absent' | 'working' | 'lane-retry' | 'lane-running' | 'handed' | 'handed-closed' | 'closed' | 'batch' | 'target' | 'queued'
+type Reason = 'absent' | 'working' | 'lane-retry' | 'lane-running' | 'handed' | 'handed-closed' | 'closed' | 'target' | 'queued'
 export type UndeliveredItem = { id: string; since: number; reason: Reason; probeAt?: number; delivered?: boolean }
 
 export function laneRetryText(n: number, probeAt: number | undefined, now: number): string {
@@ -36,7 +36,7 @@ export function undeliveredItems(journal: Journal, items: Row[], main: Row | nul
   const limited = common ? undefined : rateLimitedRuns(journal, items)
   const closed = main && !common && items.some(it => it.via === 'tg') && streamOpen(Number(main.pid)) === false
   const probeAt = limited?.size ? nextLaneProbe?.() : undefined
-  return items.map(it => {
+  return items.flatMap<UndeliveredItem>(it => {
     const run = limited?.get(it.event)
     const channelClosed = closed && it.via === 'tg'
     let reason: Reason
@@ -46,7 +46,7 @@ export function undeliveredItems(journal: Journal, items: Row[], main: Row | nul
     else if (run?.state === 'queued') reason = 'lane-retry'
     else if (run?.state === 'leased' || run?.state === 'running') reason = 'lane-running'
     else if (channelClosed) reason = 'closed'
-    else if (it.reason === 'batched') reason = 'batch'
+    else if (it.reason === 'batched') return [] // WO-164: the oldest due item leads this tick's offer.
     else reason = 'queued'
     return { id: it.id, since: Date.parse(it.ts), reason, ...(reason === 'lane-retry' ? { probeAt } : {}) }
   })
@@ -72,7 +72,6 @@ export function undeliveredText(items: UndeliveredItem[], now: number, stuckMs: 
       case 'lane-running': lines.push(`分身撞上限後已開始重試，這 ${n} 則還沒交進主線。`); break
       case 'handed': lines.push(`分身撞上限，${n} 則已交由主線接手，目前仍在主線的投遞佇列。`); break
       case 'handed-closed': lines.push(`分身撞上限，${n} 則已交由主線接手，但主線的訊息通道沒有開，最久的等了 ${mins} 分鐘。`); break
-      case 'batch': lines.push(`有 ${n} 則排著還沒交進主線。路由器先留著等其他訊息一起送，現在併批已等到期限，這批可以單獨送出。`); break
       case 'target': lines.push(`有 ${n} 則排著還沒交進主線。路由器保留給指定的主線工作階段，等它登記後再投遞。`); break
       case 'queued': lines.push(`有 ${n} 則排著還沒交進主線。路由器已保留訊息，下次檢查佇列時會再確認能否投遞。`); break
     }

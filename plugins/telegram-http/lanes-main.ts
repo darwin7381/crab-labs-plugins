@@ -226,6 +226,12 @@ export function createMain(E: MainEnv) {
     for (const g of live.slice(0, -1)) endGen(g, 'replaced')            // only one gen can be live
     const g = live[live.length - 1]
     if (g) { cur = g.id; lastEventAt.set(g.id, Date.now()) }
+    // A previous daemon may have collected a batch notice in the last minute before the upgrade.
+    const notice = latestMain()?.undelivered_notice
+    if (notice?.items.some((it: { reason: string }) => it.reason === 'batch')) {
+      const items = notice.items.filter((it: { reason: string }) => it.reason !== 'batch')
+      recordUndelivered(items.length ? { undelivered_notice: { at: notice.at, items } } : { undelivered_notice: null, undelivered_since: null })
+    }
     const at = latestMain()?.undelivered_since
     if (at != null) stuck = { gen: cur, prompt: null, at, undelivered: true }
     const restored = J().rows('msg')
@@ -1265,6 +1271,11 @@ export function createMain(E: MainEnv) {
         text += `\n這批已有 ${reached.length} 則送進主線。` + (requeued ? `其中 ${requeued} 則之後又排回投遞佇列。` : '')
       }
     }
+    if (!text) { // the items now only wait for WO-164's batch offer
+      stuck = null
+      recordUndelivered({ undelivered_since: null, undelivered_notice: null })
+      return
+    }
     recordUndelivered({ undelivered_notice: null })
     E.tellJoey(text, 'main-undelivered')
   }
@@ -1289,9 +1300,8 @@ export function createMain(E: MainEnv) {
       const owedNow = items(r => queuedForNotice(r, now))
       if (owedNow.some(r => now - Date.parse(String(r.ts)) > MAIN_STUCK_MS)) {
         const known = new Set(pending?.items.map(it => it.id))
-        const added = owedNow.filter(r => !known.has(r.id))
-        if (added.length || !stuck) {
-          const waiting = undeliveredItems(J(), added, g, m, E.streamOpen, E.nextLaneProbe)
+        const waiting = undeliveredItems(J(), owedNow.filter(r => !known.has(r.id)), g, m, E.streamOpen, E.nextLaneProbe)
+        if (waiting.length && (pending || waiting.some(it => now - it.since > MAIN_STUCK_MS))) {
           stuck ??= { gen: g?.id ?? null, prompt: null, at: now, undelivered: true }
           recordUndelivered({ undelivered_since: stuck.at, undelivered_notice: { at: pending?.at ?? now, items: [...(pending?.items ?? []), ...waiting] } })
         }

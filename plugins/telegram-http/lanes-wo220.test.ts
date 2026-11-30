@@ -114,17 +114,35 @@ test.each([true, false])('an unsuccessful inbox write with the Telegram stream o
   expect(await b.notice()).toBe('有 1 則排著還沒交進主線。路由器已保留訊息，下次檢查佇列時會再確認能否投遞。')
 })
 
-test('Chiron’s batched 14063 and the rate-limited retry of 14064 keep distinct causes', async () => {
+test('a due batch leads one offer with younger riders and no undelivered or recovery push', async () => {
+  const b = bench(), offers: string[] = []
+  b.env.offer = async notif => { offers.push((notif.params as { content: string }).content); return true }
+  const first = b.add('14063', 'peer', { batched: true })
+  await b.tick(alarm)
+  const second = b.add('second', 'peer', { batched: true })
+  const due = start + batchWaitMs()
+  await b.tick(due - 1)
+  expect(offers).toBeEmpty()
+  await b.tick(due)
+  expect(offers).toHaveLength(1)
+  for (const [id, text] of [[first, '14063'], [second, 'second']]) {
+    expect(b.journal.get('msg', id)?.state).toBe('offered')
+    expect(offers[0]).toContain(text)
+  }
+  await b.tick(nextMinute(due))
+  expect(b.notices).toBeEmpty()
+})
+
+test('Chiron’s due batch 14063 does not mask or add to the rate-limited retry of 14064', async () => {
   const b = bench()
   b.journal.write('run', 'r3', 'exited', { event: '14064', lane: 'reflex.144', reason: 'wall:rate_limit' })
   b.journal.write('run', 'r4', 'queued', { event: '14064', lane: 'reflex.144' })
   b.add('14063', 'peer', { batched: true })
-  await b.tick(alarm)
-  expect(b.notices).toBeEmpty()
-  expect(await b.notice(start + batchWaitMs() + 1)).toBe('有 1 則排著還沒交進主線。路由器先留著等其他訊息一起送，現在併批已等到期限，這批可以單獨送出。')
+  b.add('14064', 'peer', { batched: true })
+  expect(await b.notice(start + batchWaitMs())).toBe('分身撞上限，1 則已排回分身佇列。路由器保留這些訊息，等分身重試。')
 })
 
-test('a batch that reached the main and then hit the main’s own limit reports both transitions', async () => {
+test('a batch that reached the main before its own rate limit creates no undelivered episode', async () => {
   const b = bench()
   const id = b.add('14063', 'peer', { batched: true })
   b.env.offer = async () => true
@@ -137,9 +155,23 @@ test('a batch that reached the main and then hit the main’s own limit reports 
   expect(b.journal.get('msg', id)).toMatchObject({ state: 'queued', reason: 'stop_failure:rate_limit' })
   await b.tick(nextMinute(due))
   const notices = b.notices.filter(n => n.rule === 'main-undelivered' || n.rule === 'main-delivered')
-  expect(notices).toHaveLength(1)
-  expect(notices[0].text).toContain('併批已等到期限')
-  expect(notices[0].text).toEndWith('這批已有 1 則送進主線。其中 1 則之後又排回投遞佇列。')
+  expect(notices).toBeEmpty()
+})
+
+test('replaying a pending batch-only notice from 1.59.26 dispatches quietly', async () => {
+  const b = bench()
+  const id = b.add('batch from the previous daemon', 'peer', { batched: true })
+  const due = start + batchWaitMs()
+  b.journal.write('main', '22', 'idle', { undelivered_since: due, undelivered_notice: { at: due, items: [{ id, since: start, reason: 'batch' }] } })
+  const journal = new Journal(b.journal.path)
+  journal.load()
+  const main = createMain({ ...b.env, journal, offer: async () => true })
+  main.initMain()
+  setSystemTime(nextMinute(due))
+  await main.tick()
+  expect(journal.get('msg', id)?.state).toBe('offered')
+  expect(journal.get('main', '22')?.undelivered_since).toBeUndefined()
+  expect(b.notices).toBeEmpty()
 })
 
 test('three items arriving on different ticks of the same minute produce one notice with three unique items', async () => {
