@@ -1,6 +1,6 @@
 {
   "name": "crab-labs-channel-telegram-http",
-  "version": "1.59.26-rc.wo217",
+  "version": "1.59.28-rc.wo217",
   "license": "Apache-2.0",
   "type": "module",
   "bin": "./server.ts",
