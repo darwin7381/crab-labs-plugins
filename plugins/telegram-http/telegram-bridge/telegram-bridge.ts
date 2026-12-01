@@ -135,6 +135,8 @@ export class Bridge {
   readonly two: StageTwo
   readonly agents = new Map<string, Agent>()
   readonly pollers = new Map<string, Poller>()
+  private readonly startupMemberships = new Map<string, Promise<void>>()
+  private readonly unknownChatEndpoints = new Set<string>()
   /** client_meta left out until (an Onsen before 0.35.4 refuses it; shared by every poller) */
   readonly clientMeta = { offUntil: 0 }
   /** listed but not carried (no token, a token Telegram refuses, two daemons): member → why; shown as records with member null */
@@ -263,6 +265,7 @@ export class Bridge {
   private ensurePoller(a: Agent): void {
     if (this.pollers.get(a.member)?.running) return
     const p = new Poller(a, {
+      startupMemberships: this.startupMemberships, unknownChatEndpoints: this.unknownChatEndpoints, agents: this.agents,
       onsen: this.onsen, state: this.state, log: (l, msg) => this.log(l, msg), now: this.deps.now, pollTimeoutS: this.cfg.pollTimeoutS,
       buttonKey: k => this.state.data.keys[k] ?? null, reRegister: () => { this.endpointsDirty = true; this.needRegister = true },
       onHandover: ag => { void this.drop(ag.member, 'its daemon polls the bot again (Telegram 409): handed over') },
@@ -302,7 +305,9 @@ export class Bridge {
       for (let i = 0; i < 20; i++) {
         const r = await this.onsen.req('GET', `/members?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`)
         if (r.status !== 200 || !Array.isArray(r.json?.items)) { this.log('warn', `members: HTTP ${r.status || 'no credential'}; the list of members stays as it was`, `members ${r.status}`); this.membersAt = this.now() - this.cfg.membersMs + 60_000; return }
-        for (const m of r.json.items) if (typeof m?.name === 'string') names.set(m.name, typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name : m.name)
+        for (const m of r.json.items) if (typeof m?.name === 'string') {
+          names.set(m.name, typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name : m.name)
+        }
         cursor = r.json.next_cursor ?? null
         if (!cursor) break
       }

@@ -102,6 +102,7 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
       TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws, AGENT_INBOX_SELF: 'adam', GENESIS_LANES: '1', LANES_AGENT: 'adam',
       LANES_INBOX_PORT: String(dead), LANES_CLAUDE_BIN: join(PLUGIN, 'test-fixtures', 'no-claude.sh'), MCP_TOKEN_DIR: join(root, 'tok'),
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0',
+      GIT_ALLOW_PROTOCOL: 'file', // Keep the daemon's boot-time version check on local transports.
       TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env', TYPESAFE_BASE_URL: `http://127.0.0.1:${dead}`, LANES_NOTIFY_PROFILE: 'default', ...env,
     },
     stdout: 'ignore', stderr: 'ignore',

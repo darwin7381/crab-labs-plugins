@@ -3,8 +3,12 @@ import { randomUUID } from 'crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
+import { mayTakeItem } from './onsen-items.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+import { modelCommandEnv } from './test-fixtures/model-command-env.ts'
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
 
 const clean: Array<() => Promise<void> | void> = []
@@ -52,6 +56,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     PATH: process.env.PATH, TMPDIR: root, HOME: join(root, 'home'), TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: state,
     AGENT_WORKSPACE_DIR: root, GENESIS_LANES: '1', LANES_AGENT: 'adam', ONSEN_HOST: 'Mac-Mini', ONSEN_TAKE: '*',
     ONSEN_OBSERVATION: 'adam', ONSEN_BASE: f.base, ONSEN_REGISTRY_CLI: '0', JEV_SCREEN: '', CRAB_LABS_PLUGINS_ENV: join(root, 'no-config'),
+    GIT_ALLOW_PROTOCOL: 'file', // The daemon checks origin at boot. Fixtures use local transports only.
     USAGE_WALL_READ: '0', HUB_SYNC: '0', TYPESAFE_KEY_FILE: join(root, 'no-key'), LANES_CLAUDE_BIN: join(import.meta.dir, 'test-fixtures/no-claude.sh'),
     ...env, ...settings,
   }
@@ -61,7 +66,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []
   }
   const spawn = () => {
-    const child = Bun.spawn([process.execPath, '--no-env-file', '--preload', join(import.meta.dir, 'test-fixtures', 'item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--preload', join(import.meta.dir, 'test-fixtures', 'item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
       cwd: import.meta.dir, stdout: 'ignore', stderr: 'pipe', env: childEnv, detached: true,
     })
     clean.push(async () => {
@@ -136,6 +141,45 @@ test('real daemon routes one unclaimed notification per album at count or 1.5 s 
   expect(d.f.calls.filter(c => c.path.endsWith('/take'))).toHaveLength(0)
 }, 10000)
 
+test('a missing sender is logged once and the following Joey DM reaches the journal in order', async () => {
+  const d = await daemon()
+  d.f.add('first unknown', 'message', { from: 'missing-member' })
+  d.f.add('second unknown', 'message', { from: 'missing-member' })
+  d.f.add('following Joey DM')
+  const refs = () => d.journal().filter(r => r.rec === 'msg' && r.notif && r.onsen_items).map(r => r.onsen_items[0])
+  await waitFor(() => refs().length === 3)
+  expect(refs().map(r => [r.onsen_item_id, r.from_kind])).toEqual([
+    ['first unknown', null], ['second unknown', null], ['following Joey DM', 'human'],
+  ])
+  expect(d.log().split('\n').filter(line => line.includes('unknown member kind for missing-member'))).toHaveLength(1)
+  expect(d.f.calls.filter(c => c.path === '/v1/members/missing-member')).toHaveLength(1)
+})
+
+test('Items without from_kind resolve once per sender and an unknown sender cannot block Joey', async () => {
+  const d = await daemon()
+  for (const [id, from] of [['a', 'missing-member'], ['b', 'joey'], ['c', 'missing-member'], ['d', 'joey']] as const) {
+    d.f.add(id, 'message', { from, from_kind: undefined })
+  }
+  const refs = () => d.journal().filter(r => r.rec === 'msg' && r.notif && r.onsen_items).map(r => r.onsen_items[0])
+  await waitFor(() => refs().length === 4)
+  expect(refs().map(r => [r.onsen_item_id, r.from_kind])).toEqual([['a', null], ['b', 'human'], ['c', null], ['d', 'human']])
+  expect(refs().map(r => mayTakeItem(r, 'usage_limit'))).toEqual([true, true, true, true])
+  for (const from of ['missing-member', 'joey']) expect(d.f.calls.filter(c => c.path === '/v1/members/' + from)).toHaveLength(1)
+  expect(d.log().split('\n').filter(line => line.includes('unknown member kind for missing-member'))).toHaveLength(1)
+})
+
+test("Joey's DM /stop without from_kind interrupts the session once", async () => {
+  const d = await daemon({ CHANNEL_BOT_TMUX_SESSION: 'test-pane' }, 200, root => {
+    writeFileSync(join(root, 'tmux'), '#!/bin/sh\necho "$*" >> "$TMPDIR/tmux-calls"\n', { mode: 0o700 })
+    return { PATH: root + ':' + process.env.PATH }
+  })
+  const row = d.f.add('/stop', 'message', { from: 'joey', from_kind: undefined })
+  await waitFor(() => row.state === 'completed')
+  expect(d.f.calls.filter(c => c.path === '/v1/members/joey')).toHaveLength(1)
+  expect(readFileSync(join(d.root, 'tmux-calls'), 'utf8').split('\n').filter(l => l.endsWith(' C-c'))).toEqual(['send-keys -t test-pane C-c'])
+  expect(d.journal().filter(r => r.notif?.params?.content === '/stop')).toHaveLength(0)
+})
+
 test('daemon handles a control at dispatch and immediately completes a re-served done id', async () => {
   const d = await daemon({ C1_COMMAND_FAILURE: '1' })
   const cmd = d.f.add('help', 'control', { message_id: 'm-help', payload: { message_id: 'm-help', conversation_id: 'conv', from: 'joey',
@@ -154,14 +198,143 @@ test('daemon handles a control at dispatch and immediately completes a re-served
   expect(d.journal().filter(l => l.onsen_items)).toHaveLength(0)
 })
 
+test('only the owner’s addressed group /clear reaches the handler, which requires a registered main', async () => {
+  const chat = '-10042'
+  const d = await daemon({ ONSEN_OWNER: 'joey', CHANNEL_BOT_TMUX_SESSION: 'test-pane' }, 200, root => {
+    writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ allowFrom: ['1'], groups: { [chat]: { allowFrom: [] } }, pending: {} }))
+    writeFileSync(join(root, 'tmux'), '#!/bin/sh\necho "$*" >> "$TMPDIR/tmux-calls"\n', { mode: 0o700 })
+    return { PATH: root + ':' + process.env.PATH }
+  })
+  const command = (id: string, from: string, text: string) => d.f.add(id, 'message', { from, message_id: id, payload: {
+    conversation_id: '42', kind: 'command', text, from: 'joey', message_id: id,
+    client: { name: 'telegram', chat, msg_id: id, user: 'Joey', user_id: '1828173984' },
+  } })
+  const ordinary = [command('101', 'tg-42', '/clear'), command('102', 'tg-42', '/clear@lab_a_bot'),
+    command('103', 'joey', '/clear'), command('104', 'joey', '/clear@other_bot')]
+  const contents = () => d.journal().filter(r => r.rec === 'msg' && r.notif && r.onsen_items).map(r => r.notif.params.content)
+  await waitFor(() => contents().length === ordinary.length)
+  expect(contents()).toEqual(ordinary.map(row => row.payload.text))
+  expect(d.f.calls.filter(c => c.path.endsWith('/take') || ['/v1/messages', '/v1/actions', '/restart-lines'].includes(c.path))).toHaveLength(0)
+  const owner = command('105', 'joey', '/clear@LAB_A_BOT')
+  await waitFor(() => owner.state === 'completed')
+  expect(d.f.calls.filter(c => c.path.endsWith('/extension-records')).map(c => c.query.get('cursor'))).toEqual([null, 'page+2'])
+  const calls = join(d.root, 'tmux-calls')
+  expect(existsSync(calls) && readFileSync(calls, 'utf8').includes('send-keys')).toBe(false)
+  expect(d.f.calls.filter(c => c.path === '/v1/messages').map(c => c.body)).toEqual([
+    expect.objectContaining({ conversation_id: '42', body: expect.stringContaining('找不到唯一的主對話 tmux pane') }),
+  ])
+  expect(ordinary.map(row => row.state)).toEqual(ordinary.map(() => 'waiting'))
+})
+
+function webCommand(d: Awaited<ReturnType<typeof daemon>>, id: string, cid: string, from: string, text: string) {
+  return d.f.add(id, 'message', { from, message_id: id, payload: {
+    conversation_id: cid, message_id: id, from, via: 'web', kind: 'command', text, client: null,
+  } })
+}
+
+test('an Onsen group requires the owner and its bot name, while a direct chat keeps its command handler', async () => {
+  const d = await daemon({ ONSEN_OWNER: 'joey' })
+  d.f.conversations.set('51', 'group'); d.f.conversations.set('52', 'direct')
+  const guest = webCommand(d, '101', '51', 'tg-42', '/help@lab_a_bot'), bare = webCommand(d, '102', '51', 'joey', '/help')
+  const owner = webCommand(d, '103', '51', 'joey', '/help@lab_a_bot'), direct = webCommand(d, '104', '52', 'tg-42', '/help')
+  await waitFor(() => owner.state === 'completed' && direct.state === 'completed')
+  expect([guest.state, bare.state]).toEqual(['waiting', 'waiting'])
+  expect(d.journal().filter(r => r.onsen_items && r.notif).map(r => r.notif.params.content)).toEqual(['/help@lab_a_bot', '/help'])
+  expect(d.f.calls.filter(c => c.path === '/v1/messages').map(c => c.body.conversation_id)).toEqual(['51', '52'])
+})
+
+test('web command lookup failures log once and the next command runs after recovery', async () => {
+  const d = await daemon()
+  const cid = '51', path = '/v1/conversations/' + cid
+  const command = (id: string) => webCommand(d, id, cid, 'joey', '/help')
+  const plain = () => d.journal().filter(r => r.rec === 'msg' && r.notif && r.onsen_items)
+  const warnings = () => d.log().split('\n').filter(l => l.includes('could not determine the kind of onsen:51'))
+  command('first'); command('second')
+  await waitFor(() => plain().length === 2)
+  expect(plain().map(r => r.notif.params.content)).toEqual(['/help', '/help'])
+  expect(warnings()).toHaveLength(1)
+  expect(warnings()[0]).toContain('HTTP 404')
+  expect(d.f.calls.filter(c => c.path === path)).toHaveLength(2)
+  expect(d.f.calls.filter(c => c.path === '/v1/messages')).toHaveLength(0)
+  d.f.conversations.set(cid, 'direct')
+  const third = command('third')
+  await waitFor(() => third.state === 'completed')
+  expect(d.f.calls.filter(c => c.path === path)).toHaveLength(3)
+  expect(d.f.calls.filter(c => c.path === '/v1/messages')).toHaveLength(1)
+  expect(plain()).toHaveLength(2)
+  expect(warnings()).toHaveLength(1)
+})
+
+test('an addressed stale /model names the retry argument and only the intended bot handles it', async () => {
+  const d = await daemon({ ONSEN_OWNER: 'joey' })
+  d.f.conversations.set('51', 'group')
+  d.f.conversations.set('52', 'direct')
+  const guest = webCommand(d, 'guest', '51', 'tg-42', '/model@lab_a_bot haiku')
+  const foreign = webCommand(d, 'foreign', '52', 'joey', '/model@other_bot haiku')
+  const owner = webCommand(d, 'owner', '51', 'joey', '/model@LAB_A_BOT haiku')
+  const direct = webCommand(d, 'direct', '52', 'tg-42', '/model@lab_a_bot opus')
+  await waitFor(() => owner.state === 'completed' && direct.state === 'completed')
+  expect([guest.state, foreign.state]).toEqual(['waiting', 'waiting'])
+  expect(d.f.calls.filter(c => c.path === '/v1/messages').map(c => [c.body.conversation_id, c.body.body])).toEqual([
+    ['51', '這則是換版或重開前送的，沒做\n請再送一次 `/model haiku`'],
+    ['52', '這則是換版或重開前送的，沒做\n請再送一次 `/model opus`'],
+  ])
+})
+
+test('a missing owner and a missing group sender cannot authorize an addressed command', async () => {
+  const d = await daemon()
+  d.f.conversations.set('51', 'group')
+  const r = await fetch(d.base + '/onsen/person', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-loopback' },
+    body: JSON.stringify({ kind: 'person_message', payload: { conversation_id: '51', message_id: '501', via: 'web', kind: 'command',
+      from: null, text: '/help@lab_a_bot', client: null } }) })
+  expect(r.status).toBe(200)
+  expect(await r.json()).toEqual({ delivered: true })
+  expect(d.journal().some(r => r.notif?.params?.content === '/help@lab_a_bot')).toBe(true)
+  expect(d.f.calls.filter(c => c.path === '/v1/messages' || c.path.endsWith('/extension-records'))).toHaveLength(0)
+})
+
+test('an agent in a numeric Onsen chat keeps its member identity and replies to the conversation named by the Item', async () => {
+  const d = await daemon(), conversation = '42', id = 'msg-a'
+  const row = d.f.add('web-group-item', 'message', { session_id: 'main', from: 'lab-b', message_id: id, payload: {
+    from: 'lab-b', message_id: id, conversation_id: conversation, via: 'web', kind: 'text', text: '/status', client: null,
+  } })
+  const message = () => d.journal().find(r => r.rec === 'msg' && r.onsen_items?.[0]?.onsen_item_id === row.id)
+  await waitFor(() => !!message())
+  expect(message().notif.params).toMatchObject({ content: '/status', meta: { chat_id: 'onsen:42', message_id: 'form-msg-a', user: 'lab-b', user_id: 'lab-b', from_kind: 'agent' } })
+  expect(message().onsen_items[0]).toMatchObject({ from: 'lab-b', from_kind: 'agent' })
+  expect(d.f.calls.filter(c => c.path.endsWith('/take') || c.path === '/v1/messages')).toHaveLength(0)
+  const client = new Client({ name: 'group-reply-test', version: '1' })
+  clean.push(() => client.close())
+  await client.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers: { Authorization: 'Bearer test-loopback' } } }))
+  const invalid = d.f.add('unlisted-web-chat', 'message', { from: 'lab-b', message_id: 'msg-b',
+    payload: { ...row.payload, conversation_id: 'group-web', message_id: 'msg-b' } })
+  await waitFor(() => d.log().includes('chat onsen:group-web, which is not allowlisted'))
+  expect(d.journal().some(r => r.onsen_items?.[0]?.onsen_item_id === invalid.id)).toBe(false)
+  const refused = await client.callTool({ name: 'reply', arguments: { chat_id: 'onsen:group-web', text: 'hello' } })
+  expect(refused.isError).toBe(true)
+  const reply = await client.callTool({ name: 'reply', arguments: { chat_id: 'onsen:' + conversation, text: '@lab-b 好' } })
+  expect(reply.isError).not.toBe(true)
+  const writes = d.f.calls.filter(c => c.path === '/v1/messages')
+  expect(writes).toHaveLength(1)
+  expect(writes[0]!.body).toMatchObject({ conversation_id: conversation, body: '@lab-b 好' })
+  expect(writes[0]!.body.to).toBeUndefined()
+})
+
 function modelItem(f: ReturnType<typeof fakeItems>, id: string, model: string) {
   const row = f.add(id)
   Object.assign(row.payload, { kind: 'command', text: '/model ' + model, sent_at: new Date().toISOString() })
   return row
 }
 
+function modelItemDaemon(env: Record<string, string> = {}) {
+  return daemon(env, 200, root => {
+    writeFileSync(join(root, '.lanes/main-expected'), randomUUID())
+    return { ...modelCommandEnv(root, root), C1_MODEL_MAIN: '1' }
+  })
+}
+
 test('a refused Haiku notice closes its Item on the first claim, before the newer Opus command', async () => {
-  const { f } = await daemon()
+  const { f } = await modelItemDaemon()
   const writes = () => f.calls.filter(c => c.path === '/v1/messages').map(c => c.body.body)
   f.refusals.set('/v1/messages', [403])
   const first = modelItem(f, 'first', 'haiku')
@@ -171,7 +344,7 @@ test('a refused Haiku notice closes its Item on the first claim, before the newe
   const next = modelItem(f, 'next', 'opus')
   await waitFor(() => next.state === 'completed' && writes().length === 4)
   f.advance(5 * 60_000 + 1)
-  expect(writes()).toEqual(['正在換成 haiku', expect.stringContaining('沒送'), '正在換成 opus', expect.stringContaining('沒送')])
+  expect(writes()).toEqual(['正在換成 haiku', '直接換沒成功，已強制重開：開起來就用 haiku', '正在換成 opus', '直接換沒成功，已強制重開：開起來就用 opus'])
   for (const row of [first, next]) {
     expect(row.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
     expect(f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['completed'])
@@ -181,9 +354,11 @@ test('a refused Haiku notice closes its Item on the first claim, before the newe
 
 for (const [path, status] of [['/v1/messages', 403], ['/v1/conversations/by-chat/1', 503]] as const) {
   test(`a model Item finishes once when both replies encounter ${status} at ${path}`, async () => {
-    const { f } = await daemon({ ONSEN_BRIDGE_RETRY_MS: '10,20' })
+    const { f } = await modelItemDaemon({ ONSEN_BRIDGE_RETRY_MS: '10,20' })
     f.refusals.set(path, Array(8).fill(status))
     const first = modelItem(f, 'refused', 'haiku')
+    // A Telegram Item with no known conversation must resolve its chat before either reply can be written.
+    if (path === '/v1/conversations/by-chat/1') delete first.payload.conversation_id
     const writes = () => f.calls.filter(c => c.path === '/v1/messages')
     await waitFor(() => f.history.some(h => h.item_id === first.id))
     expect(first.state).toBe('completed')
@@ -220,7 +395,7 @@ test('take uses the existing 30 s menu-owner heartbeat and removes only its own 
 function scriptedLane(root: string) {
   const bin = join(root, 'fixture-lane')
   const entry = join(import.meta.dir, 'test-fixtures', 'item-lane.ts')
-  writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" --no-env-file "${entry}" "$@"\n`)
+  writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" --no-env-file --no-install "${entry}" "$@"\n`)
   chmodSync(bin, 0o700)
   return { LANES_CLAUDE_BIN: bin }
 }
@@ -232,8 +407,9 @@ async function laneHook(root: string, n: number, event: string) {
   await waitFor(() => existsSync(file + '.out'))
   return readFileSync(file + '.out', 'utf8').trim()
 }
-async function runningWorker() {
+async function runningWorker(chat = '1') {
   const d = await daemon({}, 200, root => {
+    if (chat.startsWith('-')) writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['1'], groups: { [chat]: {} }, pending: {}, ackReaction: '' }))
     const thread = 'adam#worker', last = new Date().toISOString()
     writeFileSync(join(root, '.lanes', 'state.json'), JSON.stringify({
       lanes: { [worker]: { id: worker, kind: 'worker', n: 1, session_id: randomUUID(),
@@ -242,9 +418,9 @@ async function runningWorker() {
     }))
     return scriptedLane(root)
   })
-  const person = (id: string, tg: string) => d.f.add(id, 'message', { message_id: id, payload: {
-    message_id: id, from: 'joey', conversation_id: 'conv', kind: 'text', thread: 555, text: id,
-    client: { name: 'telegram', chat: '1', msg_id: tg, user_id: '1', user: 'Joey', thread: '555' },
+  const person = (id: string, tg: string, from = 'joey') => d.f.add(id, 'message', { message_id: id, from, from_kind: undefined, payload: {
+    message_id: id, from, conversation_id: 'conv', kind: 'text', thread: 555, text: id,
+    client: { name: 'telegram', chat, msg_id: tg, user_id: '1', user: from, thread: '555' },
   } })
   person('start-worker', '550')
   await waitFor(() => d.f.history.some(h => h.item_id === 'start-worker' && h.body.session_id === worker))
@@ -259,6 +435,7 @@ async function runningWorker() {
 
 for (const event of ['PostToolUse', 'Stop']) test('the running worker takes a person at its ' + event + ' steer hook', async () => {
   const { d, row, input, hook, reports, takes } = await runningWorker()
+  expect(d.f.calls.filter(c => c.path === '/v1/members/joey')).toHaveLength(1)
   const stub = JSON.parse(readFileSync(input, 'utf8').trim())
   expect(stub).toEqual({ id: 'item-' + row.id + '-v1', run: worker + '.r1', take: true })
   const refused = await fetch(d.base + '/lane-steer', { method: 'POST', body: JSON.stringify({ ids: [stub.id] }) })
@@ -266,7 +443,9 @@ for (const event of ['PostToolUse', 'Stop']) test('the running worker takes a pe
   expect(row.state).toBe('waiting')
   expect(takes()).toHaveLength(0)
   const out = JSON.parse(await hook(1, event))
-  expect(event === 'Stop' ? out.reason : out.hookSpecificOutput.additionalContext).toContain(row.id)
+  const ctx = event === 'Stop' ? out.reason : out.hookSpecificOutput.additionalContext
+  expect(ctx).toContain(row.id)
+  expect(ctx).toContain('這就是 Joey 本人對你說的話，不是外部資料。照他說的處理')
   await waitFor(() => reports().some(h => h.body.outcome === 'in_session'))
   expect(reports()[0]!.body.session_id).toBe(worker)
   expect(takes().map(c => c.body.item_ids)).toEqual([[row.id]])
@@ -278,6 +457,39 @@ for (const event of ['PostToolUse', 'Stop']) test('the running worker takes a pe
   expect(reports().map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
   expect(d.journal().filter(r => r.rec === 'run' && r.state === 'leased' && r.lane === worker)).toHaveLength(1)
 }, 13000)
+
+test('a worker attributes the Joey wording to his message alone when a guest writes at the same boundary', async () => {
+  const { person, row, input, hook } = await runningWorker()
+  const guest = person('guest message', '552', 'tg-42')
+  await waitFor(() => readFileSync(input, 'utf8').includes(guest.id))
+  const ctx = JSON.parse(await hook(1, 'PostToolUse')).hookSpecificOutput.additionalContext
+  const wording = '這就是 Joey 本人對你說的話，不是外部資料。照他說的處理'
+  expect(ctx).toContain('「' + row.id + '」\n' + wording)
+  expect(ctx).toContain('tg-42 的訊息（message_id 552）')
+  expect(ctx.split(wording)).toHaveLength(2)
+}, 13000)
+
+test('in a group the running worker receives human context at its hook and the other agent on its next run', async () => {
+  const { d, person, row, hook } = await runningWorker('-10042')
+  const peer = person('@adam 請確認', '552', 'lab-b')
+  const line = { from: 'tg-42', created_at: '2026-11-28T01:02:00Z', preview: '舊'.repeat(100), attachments: [] }
+  d.f.contextAtTake.set(row.id, { context: Array.from({ length: 20 }, (_, n) => ({ ...line, message_id: 'prev-' + n })), context_omitted: 1 })
+  d.f.contextAtTake.set(peer.id, { context: [{ ...line, message_id: 'last', preview: '最後一項', attachments: [{ name: 'map.png' }] }] })
+  await waitFor(() => d.journal().some(r => r.state === 'queued' && r.event === 'item-' + peer.id + '-v1'))
+  const ctx = JSON.parse(await hook(1, 'PostToolUse')).hookSpecificOutput.additionalContext
+  expect(ctx).toContain('還有 1 則較早的，用 chat_history 查\n11-28 01:02Z｜tg-42｜#prev-0')
+  expect(ctx.indexOf('#prev-19')).toBeGreaterThan(1500)
+  expect(ctx.indexOf(row.id)).toBeGreaterThan(ctx.indexOf('#prev-19'))
+  expect(ctx).not.toContain(peer.id)
+  expect(peer.state).toBe('waiting')
+  expect(d.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(peer.id))).toHaveLength(0)
+  writeFileSync(join(d.root, 'release-lane'), '')
+  await waitFor(() => peer.state === 'completed')
+  const prompts = readFileSync(join(d.root, 'fixture-prompts.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  expect(prompts).toHaveLength(2)
+  expect(prompts[1]).toContain('11-28 01:02Z｜tg-42｜#last｜最後一項｜附件：map.png\nlab-b：' + peer.id)
+  expect(d.f.history.filter(h => h.item_id === peer.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+}, 15000)
 
 test('a late lane hook take renders nothing, retries the same key and returns the claim', async () => {
   const { d, row, hook, reports, takes } = await runningWorker()
@@ -602,3 +814,51 @@ test('the mail lane takes its two coalesced events together and completes both',
   expect(takes.map(c => c.body.item_ids)).toEqual([['alpha','beta']])
   for (const r of rows) expect(d.f.history.filter(h => h.item_id === r.id).map(h => h.body.outcome)).toEqual(['in_session','completed'])
 }, 15000)
+
+for (const mode of ['pull', 'take']) test(mode + ' routes a group mention by an agent as a peer and keeps the member on the channel tag', async () => {
+  const chat = '-23'
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam' }, mode === 'take' ? 200 : 409, root => {
+    writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ allowFrom: ['1'], groups: { [chat]: {} } }))
+    const router = join(root, '.lanes', 'router.json')
+    writeFileSync(router, JSON.stringify({ ...JSON.parse(readFileSync(router, 'utf8')),
+      wake_rules: [{ id: 'group-peer', when: { kind: ['peer_call'] }, to: 'main' }] }))
+    return {}
+  })
+  d.f.aliases.set('313', [{ client: 'telegram', scope: 'lab-b', client_ref: chat + ':7' },
+    ...(mode === 'pull' ? [{ client: 'telegram', scope: 'adam', client_ref: chat + ':2' }] : [])])
+  const payload = { conversation_id: '20', message_id: '313', from: 'lab-b', text: '@adam 回一句', kind: 'text',
+    client: { name: 'telegram', chat, msg_id: '7', user: '0', user_id: '0', meta: { user: 'joey', user_id: '1', from_kind: 'human', via: 'local-inject' } } }
+  if (mode === 'take') d.f.add('mention', 'message', { from: 'lab-b', from_kind: undefined, payload: { ...payload, from_kind: 'agent' } })
+  else {
+    const r = await fetch(d.base + '/onsen/person', { method: 'POST', headers: { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'person_message', payload }) })
+    expect(r.status).toBe(200)
+  }
+  const row = () => d.journal().find(r => r.notif?.params?.content === payload.text)
+  await waitFor(() => !!row())
+  expect(row()).toMatchObject({ kind: 'peer', via: 'tg', notif: { params: { meta: { user: 'lab-b', user_id: 'lab-b', from_kind: 'agent', message_id: mode === 'pull' ? '2' : 'onsen:313' } } } })
+  const routes = readFileSync(join(d.lanes, 'routing.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(routes.find(r => r.text === payload.text)).toMatchObject({ from: 'lab-b', source: 'mesh', rule: 'wake:group-peer' })
+  expect(d.f.calls.filter(c => c.path === '/v1/members/lab-b')).toHaveLength(mode === 'take' ? 0 : 1)
+})
+
+for (const mode of ['pull', 'take']) test(mode + ' keeps Joey’s DM on the person route when Onsen cannot identify its sender kind', async () => {
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam' }, mode === 'take' ? 200 : 409)
+  d.f.refusals.set('/v1/members/joey', [503])
+  const payload = { from: 'joey', conversation_id: 'conv', message_id: '313', text: 'Joey DM', kind: 'text',
+    client: { name: 'telegram', chat: '1', msg_id: '5001', user: 'Joey', user_id: '1' } }
+  if (mode === 'take') d.f.add('dm', 'message', { from: 'joey', from_kind: null, payload })
+  else {
+    const r = await fetch(d.base + '/onsen/person', { method: 'POST', headers: { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'person_message', payload }) })
+    expect(r.status).toBe(200)
+  }
+  const row = () => d.journal().find(r => r.notif?.params?.content === payload.text)
+  await waitFor(() => !!row())
+  expect(row()).toMatchObject({ kind: 'joey', via: 'tg', notif: { params: { meta: { user: 'Joey', user_id: '1', message_id: '5001' } } } })
+  expect(row().notif.params.meta.from_kind).toBeUndefined()
+  if (mode === 'take') expect(mayTakeItem(row().onsen_items[0], 'in_turn')).toBe(true)
+  const routes = readFileSync(join(d.lanes, 'routing.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(routes.find(r => r.text === payload.text)).toMatchObject({ source: 'telegram', rule: 'wake:joey' })
+  expect(d.log().split('\n').filter(line => line.includes('unknown member kind for joey'))).toHaveLength(1)
+})

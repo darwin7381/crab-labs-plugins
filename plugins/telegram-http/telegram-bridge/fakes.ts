@@ -21,7 +21,7 @@ export class FakeTelegram {
   /** the rich send is refused (the plain fallback runs) */
   refuseRich = false
   constructor() {
-    this.server = Bun.serve({ port: 0, fetch: req => this.handle(req) })
+    this.server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req => this.handle(req) })
   }
   get root(): string { return `http://127.0.0.1:${this.server.port}` }
   stop(): void { this.server.stop(true) }
@@ -74,6 +74,7 @@ export class FakeTelegram {
     const f = this.fail.get(method)
     if (f && f.times > 0 && method !== 'getUpdates') { f.times--; return this.err(f.code, f.description, f.retry_after) }
     switch (method) {
+      case 'getChatMember': return this.ok({ status: 'member', user: { id: b.id, is_bot: true } })
       case 'getMe': return this.ok({ id: b.id, is_bot: true, username: b.username, first_name: b.username })
       case 'getUpdates': return this.getUpdates(b, params, req.signal)
       case 'sendRichMessage':
@@ -120,7 +121,7 @@ export class FakeTelegram {
 type Endpoint = { extension: string; records: any[] }
 const BRIDGE_MSG_KEYS = ['member', 'client_user_id', 'client_user', 'chat', 'client_msg_id', 'sent_at', 'text', 'kind', 'attachment_file_ids', 'attachments',
   'reply_to_client_msg_id', 'reply_quote', 'reply_to_text', 'reply_to_user', 'client_thread', 'topic_name', 'forward_from', 'forward_date', 'media_group_id', 'idem_key',
-  'chat_title']
+  'chat_title', 'mentions']
 const NULLABLE = new Set(['reply_to_client_msg_id', 'reply_quote', 'reply_to_text', 'reply_to_user', 'client_thread', 'topic_name', 'forward_from', 'forward_date', 'media_group_id',
   'chat_title'])
 
@@ -147,6 +148,7 @@ export class FakeOnsen {
   resolves: Array<{ id: string; body: any }> = []
   lifts: Array<{ id: string; body: any }> = []
   threads: any[] = []
+  chatWrites: Array<{ path: string; body: any }> = []
   reports: Array<{ id: string; body: any }> = []
   files = new Map<string, { bytes: Uint8Array; name: string | null; mime: string; key: string | null }>()
   feed: any[] = []
@@ -159,7 +161,7 @@ export class FakeOnsen {
   answers: Array<{ path: RegExp; status: number; json: any }> = []
   bad: string[] = []
   requests: Array<{ method: string; path: string; who: string }> = []
-  constructor() { this.server = Bun.serve({ port: 0, fetch: (req, srv) => this.handle(req, srv) }) }
+  constructor() { this.server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (req, srv) => this.handle(req, srv) }) }
   get base(): string { return `http://127.0.0.1:${this.server.port}/api/onsen` }
   stop(): void { this.server.stop(true) }
   /** a BridgeItem into the feed (seq assigned here) */
@@ -251,6 +253,7 @@ export class FakeOnsen {
       this.check(keys.join(',') === [...BRIDGE_MSG_KEYS].sort().join(','), `bridge message keys ${keys.join(',')}`)
       for (const k of BRIDGE_MSG_KEYS) this.check(body[k] !== undefined && (body[k] !== null || NULLABLE.has(k)), `bridge message ${k} missing or null`)
       this.check(typeof body.text === 'string' && typeof body.kind === 'string' && Array.isArray(body.attachments) && Array.isArray(body.attachment_file_ids), 'bridge message types')
+      this.check(Array.isArray(body.mentions) && body.mentions.every((n: unknown) => typeof n === 'string'), 'mentions')
       this.check(typeof body.client_user === 'object' && 'username' in body.client_user && 'display_name' in body.client_user, 'client_user shape')
       for (const a of body.attachments ?? []) this.check(Object.keys(a).sort().join(',') === 'bytes,client_ref,kind,mime,name', `attachment keys ${Object.keys(a).sort().join(',')}`)
       if (this.holders.get(body.member) !== who) return this.e(404, 'no_endpoint', `${who} 沒有帶 ${body.member}`)
@@ -259,14 +262,21 @@ export class FakeOnsen {
       if (!from) return this.e(403, 'unknown_identity', '不認得這個帳號')
       if (this.notPeople.has(String(body.client_user_id))) return this.e(403, 'not_allowed', '這個帳號是 agent')
       const dup = this.messages.find(x => x.idem_key === body.idem_key)
-      if (dup) return this.d({ message_id: dup.id, conversation_id: `cv_${body.member}`, from, duplicate: true })
-      const id = String(9000 + this.messages.length + 1)
-      this.messages.push({ id, ...body, at: Date.now() })
-      return this.d({ message_id: id, conversation_id: `cv_${body.member}`, from, duplicate: false }, 201)
+      const conversation_id = `cv_${String(body.chat).startsWith('-') ? body.chat : body.member}`
+      const message = dup ?? { ...body, id: String(9000 + this.messages.length + 1), aliases: [], at: Date.now() }
+      const { member, chat, client_msg_id } = body
+      if (!message.aliases.some((a: any) => a.member === member && a.chat === chat && a.client_msg_id === client_msg_id))
+        message.aliases.push({ member, chat, client_msg_id })
+      if (!dup) this.messages.push(message)
+      return this.d({ message_id: message.id, conversation_id, from, duplicate: !!dup }, dup ? 200 : 201)
+    }
+    if (req.method === 'PUT' && /^\/v1\/bridge\/chats\/-\d+(\/members\/[^/]+)?$/.test(p)) {
+      this.chatWrites.push({ path: p, body })
+      return this.d({})
     }
     if (p === '/v1/bridge/messages/edit' && req.method === 'POST') {
       this.check(Object.keys(body ?? {}).sort().join(',') === 'chat,client_msg_id,edited_at,member,text', `edit keys ${Object.keys(body ?? {}).sort().join(',')}`)
-      const msg = this.messages.find(x => x.member === body.member && x.chat === body.chat && x.client_msg_id === body.client_msg_id)
+      const msg = this.messages.find(x => x.aliases.some((a: any) => a.member === body.member && a.chat === body.chat && a.client_msg_id === body.client_msg_id))
       if (!msg) return this.e(404, 'not_found', 'no such message')
       this.edits.push(body)
       return this.d({ message_id: msg.id, changed: true })

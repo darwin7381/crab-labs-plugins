@@ -50,6 +50,11 @@ const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000
 async function main(): Promise<void> {
   if (/\bHANGHARD\b/.test(text)) { process.on('SIGTERM', () => {}); await new Promise(() => setInterval(() => {}, 1000)) }
   if (/\bHANG\b/.test(text)) { process.on('SIGTERM', () => done(143)); await new Promise(() => setInterval(() => {}, 1000)) }
+  // STRAY: a process in its own group whose command line names this folder (Call 1197's probe): the runner's group kill misses it
+  if (/\bSTRAY\b/.test(text)) {
+    writeFileSync(join(dir, 'stray.js'), 'setInterval(() => {}, 1000)\n')
+    const k = spawn(process.execPath, [join(dir, 'stray.js')], { stdio: 'ignore', detached: true }); k.unref(); log({ ev: 'stray', pid: process.pid, stray: k.pid })
+  }
   if (/\bKID\b/.test(text)) { const k = spawn('sleep', ['30'], { stdio: 'ignore' }); k.unref(); log({ ev: 'kid', pid: process.pid, kid: k.pid }) }
   if (resume && process.env.FAKE_CODEX_RESUME_SLEEP) await new Promise(r => setTimeout(r, Number(process.env.FAKE_CODEX_RESUME_SLEEP) * 1000))
   const sl = /SLEEP:(\d+(?:\.\d+)?)/.exec(text)

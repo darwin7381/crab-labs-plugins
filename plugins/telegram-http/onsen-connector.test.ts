@@ -1,7 +1,7 @@
 // WO-197 onsen-connector.ts: the switch (list or *, the machine config read again every 30 s), the numbers turned into Onsen's ids by asking Onsen
 // (cached, onsen:<id> as it is), a reply written with conversation_id and the bridge's report waited for (3 s), reactions and edits
 import { test, expect } from 'bun:test'
-import { BridgeSwitch, bridgeOn, ConnectorSay, OnsenIds, numbersOf, reactionOk, withoutOnsenLabel, memberChat, receiptText, HELD, NOT_TAKEN, type Request } from './onsen-connector.ts'
+import { BridgeSwitch, bridgeOn, cachedBridgeBotName, ConnectorSay, OnsenIds, numbersOf, reactionOk, withoutOnsenLabel, memberChat, receiptText, HELD, NOT_TAKEN, type Request } from './onsen-connector.ts'
 
 const noLog = () => {}
 
@@ -19,6 +19,24 @@ test('the switch: none by default; a list or *; the machine config read again at
   expect(s.on()).toBe(false)
   expect(reads).toBe(2)
   expect(new BridgeSwitch({ agent: 'adam', file: 'x', plist: '*', read: () => 'ONSEN_BRIDGE=0' }).on()).toBe(true)
+})
+
+test('bot-name lookups share one request for ten minutes and refresh at expiry', async () => {
+  let time = 0, reads = 0, username = 'first_bot'
+  const botName = cachedBridgeBotName(async () => { reads++; return username }, () => time)
+  expect(await Promise.all([botName(), botName()])).toEqual(['first_bot', 'first_bot'])
+  username = 'new_bot'
+  time = 599_999
+  expect(await botName()).toBe('first_bot')
+  expect(reads).toBe(1)
+  time++
+  expect(await botName()).toBe('new_bot')
+  expect(reads).toBe(2)
+  username = ''
+  time += 600_000
+  expect(await botName()).toBe('')
+  expect(await botName()).toBe('')
+  expect(reads).toBe(3)
 })
 
 test('the reaction set: Telegram\'s; a variation selector does not matter', () => {
@@ -102,7 +120,30 @@ test('react / edit: the Telegram number turned into Onsen\'s message, then POST 
   expect(f.calls.find(c => c.m === 'PUT' && c.p === '/v1/messages/4001')!.b).toEqual({ text: '新的字' })
   expect(await f.say.react('1828', 'onsen:4002', '👍')).toBe('4002')
   await expect(f.say.edit('1828', '1', 'x')).rejects.toThrow(/not a message Onsen knows/)
-  expect(numbersOf({ aliases: [{ client_ref: '1:12' }, { client_ref: '1:3' }, { client_ref: '1:12' }] })).toEqual(['3', '12'])
+})
+
+test('only this bot’s aliases in the same chat can seed replies and reactions after migration', async () => {
+  const alias = (scope: string, client_ref: string, client = 'telegram') => ({ client, scope, client_ref })
+  const report = { delivery: { state: 'sent' }, aliases: [alias('adam', '-23:12'), alias('adam', '-23:3'), alias('adam', '-23:12'),
+    alias('lab-b', '-23:81'), alias('adam', '-10023:12'), alias('adam', '-23:2', 'other')] }
+  expect(numbersOf(report, 'adam', '-23')).toEqual(['3', '12'])
+  expect(numbersOf(report, 'lab-b', '-23')).toEqual(['81'])
+  expect(numbersOf(report, 'adam', '-10023')).toEqual(['12'])
+  const calls: string[] = []
+  const request: Request = async (_method, path) => {
+    calls.push(path)
+    if (path === '/v1/messages') return { status: 201, json: { data: { id: '501', conversation_id: '77', delivery: 'pending' } } }
+    if (path === '/messages/501') return { status: 200, json: report }
+    return { status: 404, json: {} }
+  }
+  const ids = new OnsenIds({ request })
+  ids.know('-23', '77'); ids.know('-10023', '77')
+  const say = new ConnectorSay({ request, ids, agent: 'adam', log: noLog })
+  expect((await say.say({ chat: '-23', sender: 'main', text: 'sent' })).ids).toEqual(['3', '12'])
+  expect(await ids.message('-23', '12')).toBe('501')
+  expect(await ids.message('-23', '81')).toBeNull()
+  expect(await ids.message('-10023', '12')).toBeNull()
+  expect(calls.slice(2)).toEqual(['/v1/conversations/77/messages/by-client-id/81?chat=-23', '/v1/conversations/77/messages/by-client-id/12?chat=-10023'])
 })
 
 test('WO-197 segment 2: the machine config key is the reader\'s own (ONSEN_OWNER), read again as ONSEN_BRIDGE is; the plist\'s wins', () => {
@@ -134,6 +175,33 @@ test('WO-197 segment 2: a chat member:<name> is written with `to` (the person\'s
   expect('conversation_id' in w || 'reply_to_message_id' in w).toBe(false)
   expect(w.idem_key).toMatch(/^c:adam:to-amy:out:/)
   expect(await ids.conversation('member:amy')).toBe('88')                // kept: no by-chat asked for it
+})
+
+test('the by-client-id lookup encodes both path segments and caches the returned id', async () => {
+  const calls: string[] = []
+  const ids = new OnsenIds({ request: async (method, path) => {
+    calls.push(method + ' ' + path)
+    return { status: 200, json: { data: { id: '401' } } }
+  } })
+  ids.know('-10042', 'room/2')
+  expect(await ids.message('-10042', 'post?#7')).toBe('401')
+  expect(await ids.message('-10042', 'post?#7')).toBe('401')
+  expect(calls).toEqual(['GET /v1/conversations/room%2F2/messages/by-client-id/post%3F%237?chat=-10042'])
+})
+
+test('a group reply keeps the shared conversation across Telegram and web', async () => {
+  const f = fake({})
+  f.ids.know('-10042', '42')
+  for (const chat of ['-10042', 'onsen:42']) {
+    await f.say.say({ chat, sender: 'main', text: '@lab-b 看一下' })
+  }
+  const writes = f.calls.filter(c => c.m === 'POST')
+  expect(writes.map(c => [c.p, c.b.conversation_id, c.b.to])).toEqual([
+    ['/v1/messages', '42', undefined], ['/v1/messages', '42', undefined],
+  ])
+  expect(f.calls.some(c => c.p.includes('by-chat'))).toBe(false)
+  await expect(f.say.say({ chat: '-10099', sender: 'main', text: '未知群' })).rejects.toThrow('no conversation')
+  expect(f.calls.filter(c => c.p === '/v1/messages')).toHaveLength(2)
 })
 
 test('WO-197 segment 2 (sonn\'s ruling 9): a thread Onsen refuses (a Telegram topic kept from before the switch) is dropped once and the message written; thread lookup by client_thread', async () => {
@@ -195,5 +263,26 @@ test('HTTP 2xx with no message id is accepted without another write or a deliver
     expect(calls).toEqual(['POST /v1/messages'])
     expect(logs).toEqual([expect.stringContaining('accepted without a message id')])
     expect(say.stats.refused).toBe(0)
+  }
+})
+
+test('a reply to 295 uses the receiving bot’s 2 or onsen:295 when only another bot or chat has an alias', async () => {
+  const aliases = [{ client: 'telegram', scope: 'lab-a', client_ref: '-23:733' },
+    { client: 'telegram', scope: 'lab-b', client_ref: '-10023:733' }]
+  const bodies: any[] = []
+  const request: Request = async (_method, path, body) => {
+    if (path === '/messages/295') return { status: 200, json: { aliases } }
+    if (path === '/v1/messages') { bodies.push(body); return { status: 201, json: { data: { id: '296', delivery: 'sent' } } } }
+    throw Error('unexpected request ' + path)
+  }
+  const ids = new OnsenIds({ request })
+  ids.know('-23', '20')
+  const say = new ConnectorSay({ request, ids, agent: 'lab-b', log: noLog })
+  for (const expected of ['onsen:295', '2']) {
+    const ref = await ids.groupRef('lab-b', '-23', '295')
+    expect(ref).toBe(expected)
+    await say.say({ chat: '-23', sender: 'main', text: 'OK', replyTo: ref })
+    expect(bodies.at(-1)).toMatchObject({ conversation_id: '20', reply_to_message_id: '295' })
+    aliases.push({ client: 'telegram', scope: 'lab-b', client_ref: '-23:2' })
   }
 })

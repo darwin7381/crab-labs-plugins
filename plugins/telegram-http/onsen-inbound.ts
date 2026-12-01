@@ -24,7 +24,7 @@
 //            message is written), so Onsen ends with the new text.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
-import type { OnsenItem } from './onsen-client.ts'
+import { isNonPersonKind, type OnsenItem } from './onsen-client.ts'
 
 type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
 export type Request = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any } | null>
@@ -58,11 +58,17 @@ export function inboundEffective(value: string | undefined, agent: string, partn
   return partner && inboundOn(value, agent)
 }
 
+export type ConversationAuthor = { name: string; kind: 'agent' | 'system' }
+export function authorMeta(author?: ConversationAuthor): Record<string, string> {
+  return author && isNonPersonKind(author.kind) ? { user: author.name, user_id: author.name, from_kind: author.kind } : {}
+}
+
 /** what the arrival knew of one Telegram message (all the <channel> tag is built from; plain JSON, kept on disk) */
 export type Facts = {
   item?: import('./onsen-items.ts').ItemRef
+  author?: ConversationAuthor
   chat_id: string
-  msgId?: number
+  msgId?: string | number
   /** the content as the agent reads it (entities expanded; a file's placeholder such as (photo) when it has no caption) */
   text: string
   from: { id: number; username?: string }
@@ -112,7 +118,7 @@ export function albumCountOf(f: Pick<Facts, 'albumCount' | 'clientMeta'>): numbe
  *  chat_id, message_id (reply / react / edit_message target them; the router's event id), ts (with chat_id and message_id, the key receipt.ts finds
  *  the delivered copy by), source (the tag's origin, Claude Code's), topic (the reply tool's topic and the router's lane: a reply lands there), user_id
  *  (whose message it is: the allowlist check of its delivery facts). Everything else the bridge sends wins over what the connector derived */
-export const CLIENT_META_FIXED: ReadonlySet<string> = new Set(['chat_id', 'message_id', 'ts', 'source', 'topic', 'user_id'])
+export const CLIENT_META_FIXED: ReadonlySet<string> = new Set(['chat_id', 'message_id', 'ts', 'source', 'topic', 'user_id', 'from_kind'])
 /** and image_path, image_path_<n>: a file on this machine the agent is told to Read, written only by this daemon (sonn, 16:3xZ): a client_meta that
  *  named one could point the agent at any local file. The bridge never sends it */
 export const CLIENT_META_LOCAL = /^image_path(_\d+)?$/
@@ -120,7 +126,7 @@ export const clientMetaFixed = (k: string): boolean => CLIENT_META_FIXED.has(k) 
 /** WO-197 (rule A): client.meta onto a tag, last, by whatever builds it (finishInbound; an album's flushAlbum, with its first item's): each key as is,
  *  over the tag's own value (a new key comes last), except CLIENT_META_FIXED and a local image path */
 export function applyClientMeta(meta: Record<string, string>, cm: Record<string, string> | null | undefined): void {
-  for (const [k, v] of Object.entries(cm ?? {})) if (!clientMetaFixed(k)) meta[k] = v
+  for (const [k, v] of Object.entries(cm ?? {})) if (!clientMetaFixed(k) && !(k === 'user' && meta.from_kind)) meta[k] = v
 }
 
 /** WO-197: client.meta as tag attributes: every key shaped as an attribute name (letters, digits, _; not starting with a digit), its value as is (a
@@ -131,6 +137,7 @@ export function clientMetaOf(client: unknown): Record<string, string> | null {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(m)) {
     if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k) || v == null) continue
+    if (k === 'via' && v === 'local-inject') continue // reserved for notifications originating at the daemon's /inject endpoint
     out[k] = typeof v === 'string' ? v : JSON.stringify(v)
   }
   return Object.keys(out).length ? out : null

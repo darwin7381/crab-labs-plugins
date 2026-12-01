@@ -12,6 +12,7 @@
 //                   A report Onsen does not take is sent again every 10 s.
 //   message_edit    the parts edited in place (rich, then plain); fewer parts: the extra ones deleted; more: the rest sent silently
 //   reaction        the member's reaction on the person's message (one emoji: a bot's limit); the ✍ never lands on top of it
+//   intake_ack      the group intake reaction, on the bot and Telegram message number chosen by Onsen
 //   receipt         delivered: typing; in_session: ✍ (the daemon's SeenReactor) and typing; turn_end: nothing. Older than 15 min: dropped;
 //                   typing only within 10 s. The pinned status's line 2 counts from these.
 //   action          its summary and body, a button per option (oa:<key>), or a link button for a form, in the assignee's DM; then
@@ -24,7 +25,7 @@ import { inChat } from '../outbound-log.ts'
 import { SEND_NOW } from '../control-wait.ts'
 import type { Agent } from './agent.ts'
 import { retryable, errSaid, type OnsenClient } from './onsen.ts'
-import type { Progress, RetryRec, StateStore } from './state.ts'
+import { chatScope, type Progress, type RetryRec, type StateStore } from './state.ts'
 import { editText, labelParts, MAX_CHUNK_LIMIT, sendTextParts, type Button } from './tg-format.ts'
 import { errText, TgError, TgTimeout } from './tg.ts'
 
@@ -66,7 +67,7 @@ export class Drawer {
   private now(): number { return (this.d.now ?? Date.now)() }
   private get st() { return this.d.state.data }
 
-  /** run `fn` after everything queued for the same member and chat (Telegram order within a chat); never rejects */
+  /** Run after everything queued for the same Telegram chat, including other bots in the group. */
   lane(key: string, fn: () => Promise<void>): Promise<void> {
     const prev = this.lanes.get(key) ?? Promise.resolve()
     const p = prev.then(fn).catch(e => this.d.log('error', `drawing in ${key}: ${errText(e)}`))
@@ -77,7 +78,7 @@ export class Drawer {
   /** one feed item, in its chat's order; resolves when its first try is over (sent, failed, or waiting for a retry) */
   enqueue(item: any): Promise<void> {
     this.stats.items++
-    return this.lane(`${item?.member}:${item?.chat}`, () => inChat(item.chat, () => this.draw(item)))
+    return this.lane(chatScope(String(item?.member), String(item?.chat)), () => inChat(item?.chat, () => this.draw(item)))
   }
   /** the items of one feed batch to draw: every observation but the newest of its member and chat goes */
   static coalesce(items: any[]): any[] {
@@ -94,6 +95,7 @@ export class Drawer {
         case 'message': return await this.drawMessage(a, item)
         case 'message_edit': return await this.drawEdit(a, item)
         case 'reaction': return await this.drawReaction(a, item)
+        case 'intake_ack': return await this.drawIntakeAck(a, item)
         case 'receipt': return await this.drawReceipt(a, item)
         case 'action': return await this.drawAction(a, item)
         case 'action_resolved': return await this.drawResolved(a, item)
@@ -239,7 +241,7 @@ export class Drawer {
       r.due = Infinity                       // taken: not picked again while it runs
       const a = this.d.agentOf(String(r.item.member))
       if (!a) { this.st.retries = this.st.retries.filter(x => x !== r); this.d.state.dirty(); continue }
-      void this.lane(`${r.item.member}:${r.item.chat}`, () => inChat(r.item.chat, () => this.drawMessage(a, r.item, r)))
+      void this.lane(chatScope(a.member, String(r.item.chat)), () => inChat(r.item.chat, () => this.drawMessage(a, r.item, r)))
     }
     for (const x of [...this.st.reports]) {
       if (x.due > t) continue
@@ -276,10 +278,21 @@ export class Drawer {
     await a.tg.call('setMessageReaction', { chat_id: chat, message_id: Number(id), reaction: last ? [{ type: 'emoji', emoji: last }] : [] })
   }
 
+  private async drawIntakeAck(a: Agent, item: any): Promise<void> {
+    const chat = String(item.chat), id = String(item.client_msg_id ?? ''), now = this.now()
+    if (!/^-[1-9]\d*$/.test(chat) || !/^[1-9]\d*$/.test(id) || item.message_id == null || !(now - Date.parse(item.at) <= OLD_MS)) return
+    const emoji = a.access()?.ackReaction ?? '👀'
+    if (!emoji || a.seen.alreadySeen(chat, id) || !this.d.state.settleIntake(a.member, chat, id, item.message_id, now)) return
+    const p = a.tg.call('setMessageReaction', { chat_id: chat, message_id: Number(id), reaction: [{ type: 'emoji', emoji }] })
+    a.seen.ack(chat, id, p)
+    await p
+  }
+
   async drawReceipt(a: Agent, item: any): Promise<void> {
     const age = this.now() - Date.parse(item.at)
     const chat = String(item.chat), id = String(item.client_msg_id ?? '')
-    if (!(age <= OLD_MS) || !id) return
+    // Onsen supplies this recipient's Telegram alias only if its bot received the group message.
+    if (!(age <= OLD_MS) || !id || (chat.startsWith('-') && !/^[1-9]\d*$/.test(id))) return
     const fresh = age <= 10_000
     const typing = () => a.tg.call('sendChatAction', { chat_id: chat, action: 'typing' }).catch(() => {})
     await this.retryUnblock(a, chat)
@@ -290,6 +303,7 @@ export class Drawer {
       await this.unblock(a, chat, id)
       a.pending.fact({ chat, client_msg_id: id, state: 'seen', at: item.at } as any)
       a.seen.seen(chat, id, 'main')
+      if (chat.startsWith('-') && a.seen.alreadySeen(chat, id)) this.d.state.settleIntake(a.member, chat, id, item.message_id, this.now())
       if (fresh) await typing()
     } else if (item.state === 'blocked') {
       await this.block(a, chat, id, item)

@@ -19,6 +19,45 @@ function fixture() {
   return { path, manifest, file, row, start, set, boot }
 }
 
+test('offline and transcript selections share the manifest format and preserve newer choices over older history', () => {
+  const f = fixture(), t = f.start()
+  f.set('Opus 5.5')
+  Bun.sleepSync(5)
+  t.remember('CLAUDE-SONNET-5-5[1m]')
+  const saved = readFileSync(f.manifest, 'utf8')
+  expect(f.file()).toEqual({ model: 'opus', model_override: 'claude-sonnet-5-5[1m]', other: 3 })
+  t.read(f.path)
+  expect(readFileSync(f.manifest, 'utf8')).toBe(saved)
+  appendFileSync(f.path, f.row(command) + f.row(output('Sonnet 5.5 (1M context)'), { timestamp: new Date(Date.now() + 1).toISOString() }))
+  expect(t.read(f.path)?.id).toBe('claude-sonnet-5-5[1m]')
+  expect(readFileSync(f.manifest, 'utf8')).toBe(saved)
+  t.remember('claude-opus-5-5')
+  expect(f.file()).toEqual({ model: 'opus', other: 3 })
+})
+
+test('a competing receipt cannot change the restart model during a switch, and later TUI selections still apply', async () => {
+  const f = fixture(), t = f.start(), model = 'claude-fable-5-2'
+  const outputAt = (label: string, at: number) => appendFileSync(f.path, f.row(command) + f.row(output(label), { timestamp: new Date(at).toISOString() }))
+  await t.withSelection(model, async () => {
+    outputAt('Haiku 5.5', Date.now() + 1)
+    expect(t.read(f.path)?.id).toBe('claude-haiku-5-5')
+    expect(f.file().model_override).toBe(model)
+    return 'done'
+  })
+  outputAt('Sonnet 5.5', Date.now() + 10)
+  t.read(f.path)
+  expect(f.file().model_override).toBe('claude-sonnet-5-5')
+})
+
+test('an offline selection rejects an invalid CLI value or a different tmux session without touching the file', () => {
+  const f = fixture(), t = f.start()
+  const previous = JSON.stringify({ ...f.file(), tmux_session: 'other' })
+  writeFileSync(f.manifest, previous)
+  expect(t.remember('Opus 5.5')).toBe('模型代號無效')
+  expect(t.remember('opus')).toBe('主對話的 .cc-agent.json 不符')
+  expect(readFileSync(f.manifest, 'utf8')).toBe(previous)
+})
+
 test('boot reads the last selection for display, leaving both a live mismatch and an existing override alone', () => {
   const f = fixture()
   f.set('Haiku 5.5')

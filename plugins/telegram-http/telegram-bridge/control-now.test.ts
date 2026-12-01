@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SEND_NOW, SEND_NOW_LABEL } from '../control-wait.ts'
@@ -13,15 +13,16 @@ import { StateStore } from './state.ts'
 test('only the sender can use a waiting button, even when both people are paired', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'control-button-')), sender = '1828', other = '1829'
   const tg = new FakeTelegram(), onsen = new FakeOnsen(), state = new StateStore(dir)
-  const token = '71000001:fixture', identity = 'mesh_' + 'test'.repeat(8), file = join(dir, 'identity')
-  writeFileSync(file, identity)
+  const token = '71000001:fixture', identity = 'test'
   writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: [sender, other], groups: {}, pending: {} }))
   onsen.creds.set(identity, 'telegram-bridge-test')
   tg.addBot(token, 'fixture_bot')
-  const client = new OnsenClient(onsen.base, file), log = () => {}
+  const client = new OnsenClient(onsen.base, ''), log = () => {}
+  client.token = () => identity
   const agent = new Agent('fixture', dir, 'test', { token, mtime: 1 }, { bridgeDir: dir, tgOptions: { apiRoot: tg.root }, log })
   const drawer = new Drawer({ onsen: client, state, log, agentOf: () => agent, useRich: false })
-  const poller = new Poller(agent, { onsen: client, state, log, buttonKey: k => state.data.keys[k], pollTimeoutS: 1 })
+  const poller = new Poller(agent, { onsen: client, state, log, agents: new Map([[agent.member, agent]]), unknownChatEndpoints: new Set(),
+    buttonKey: k => state.data.keys[k], pollTimeoutS: 1 })
   try {
     const text = '/clear 已排隊，正在等這個回合結束'
     await drawer.drawAction(agent, { chat: sender, assignee_client_user_id: sender, at: new Date().toISOString(),
@@ -48,5 +49,7 @@ test('only the sender can use a waiting button, even when both people are paired
     await poller.stop()
     tg.stop()
     onsen.stop()
+    state.flush()
+    rmSync(dir, { recursive: true, force: true })
   }
 })

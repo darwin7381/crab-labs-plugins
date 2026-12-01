@@ -82,6 +82,7 @@ export function sourceKindOf(row: Record<string, unknown>, ev: InEvent | null, o
   }
   if (ev.source === 'mail') return 'mail_event'
   if (ev.source !== 'mesh') return 'other'
+  if (ev.verified && meta.from_kind === 'agent') return 'peer_call'
   if (from === 'main' || ev.fanout) return 'other'                       // the main's own tools (fork, open_worker, fan_out, curate_memory)
   // WO-157b: the sender's kind field (an Onsen item's kind, lanes.ts item_kind) names it when it says more than Onsen's default peer_call (the bench run
   // 14:59Z: a scheduled and an alert item sent by sonn were routed wake:scheduled / wake:alert but recorded source_kind peer_call)

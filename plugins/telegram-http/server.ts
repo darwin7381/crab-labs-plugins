@@ -45,7 +45,7 @@ import {
   type ClearHooks,
 } from './channel-bot-control.ts'
 import { SEND_NOW, WaitButtonUnavailable, type ControlWait } from './control-wait.ts'
-import { withModelRetry } from './model-control.ts'
+import { withModelRetry, type ModelMainLookup } from './model-control.ts'
 import { orderBotMenu } from './bot-menu.ts'
 import {
   isRoamerEnabled,
@@ -69,10 +69,10 @@ import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, is
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents } from './background-agents.ts'
 import { OpenWorkStop, TASK_CHECK_RULE } from './lanes-open-work.ts'
-import { MainPaneBinding, PaneReader, snapPaneLook, type ModelMain, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
+import { MainPaneBinding, PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
-import { ItemPeek, itemRef, type ItemRef, type InboxItem } from './onsen-items.ts'
+import { ItemPeek, itemRef, personMessage, type ItemRef, type InboxItem } from './onsen-items.ts'
 import { machineName, takeRefusal, TakeMode } from './onsen-take.ts'
 import { ObservationPut } from './onsen-observation.ts'
 import { MentionCards, mentionItemText } from './onsen-mentions.ts'
@@ -89,7 +89,7 @@ import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, d
 import { inChat, serviceJson, warnSend } from './outbound-log.ts'
 import { serviceFetch } from './service-http.ts'
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
-import { expandHiddenEntities } from './entities.ts'
+import { expandHiddenEntities, telegramCommand } from './entities.ts'
 import { FORWARDERS, bearerIdentity, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
 import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
 import * as Onsen from './onsen-client.ts'
@@ -427,7 +427,7 @@ const onsenVersion: OnsenFirst.OnsenVersion | null = onsen && onsen.cfg.record &
 const msList = (v: string | undefined): number[] | undefined => { const l = String(v ?? '').split(',').map(x => Number(x.trim())).filter(x => Number.isFinite(x) && x >= 0); return l.length ? l : undefined }
 /** WO-197 (onsen-connector.ts): the connector's way into Onsen: the agent's Telegram numbers turned into Onsen's ids (asked, cached), what it says
  *  written with conversation_id and the bridge's report waited for (ONSEN_BRIDGE_WAIT_MS, 3 s); ONSEN_BRIDGE_RETRY_MS (tests) the write's retries */
-const connectorIds: Connector.OnsenIds | null = onsen ? new Connector.OnsenIds({ request: (m, p, b, t) => onsen!.request(m, p, b, t) }) : null
+const connectorIds: Connector.OnsenIds | null = onsen ? new Connector.OnsenIds({ request: onsen.request.bind(onsen) }) : null
 const connectorSay: Connector.ConnectorSay | null = connectorIds ? new Connector.ConnectorSay({ request: (m, p, b, t) => onsen!.request(m, p, b, t),
   ids: connectorIds, agent: ONSEN_AGENT, log, waitMs: Number(process.env.ONSEN_BRIDGE_WAIT_MS ?? Connector.WAIT_MS), retryMs: msList(process.env.ONSEN_BRIDGE_RETRY_MS) }) : null
 /** WO-197 (connector mode): one thing the agent says (the main's reply, a lane's line, a router notice), written into Onsen with conversation_id: its
@@ -482,7 +482,7 @@ function askees(chats: unknown[]): string[] {
   const o = connectorOwner()
   return o ? [o] : []
 }
-/** what has no chat of its own and went to the owner's Telegram chats (system warnings, the login watchdog, ops notices): one Onsen message with `to` */
+/** System warnings, login watchdog and ops notices belong to the owner's direct conversation. */
 async function ownerSay(sender: string, text: string): Promise<void> {
   const o = connectorOwner()
   if (!o) { warnSend(log, 'push', undefined, 'no Onsen owner'); return }
@@ -563,10 +563,12 @@ async function keyboardAsk(chat: string, text: string, btns: InlineButton[], whe
     return false
   }
   if (wait) {
-    wait.finished.signal.addEventListener('abort', () => {
+    const retire = () => {
       if (!wait.requested) acts.cancel(h, '已經處理')
       keyboardAsks.delete(h.key)
-    }, { once: true })
+    }
+    if (wait.finished.signal.aborted) retire()
+    else wait.finished.signal.addEventListener('abort', retire, { once: true })
   }
   log('info', `connector: a command's choice in chat ${chat} asked in Onsen as an Action (${commandMenuKind(datas)}, ${ten.length} options; ${h.id})`)
   return true
@@ -609,17 +611,42 @@ async function reportCommands(): Promise<void> {
   if (r && r.status >= 200 && r.status < 300) { commandsPut = key; log('info', `connector: ${commands.length} command(s) reported to Onsen (the client's command menu)`) }
   else log('warn', `connector: the command list was not taken by Onsen (${Connector.why(r)}); tried again in a minute`)
 }
+const failedCommandChats = new Set<string>()
+/** Telegram identifies groups by chat id. An Onsen-only chat can also be a direct conversation. */
+async function authorizedCommandChat(chat: string, sender: string | undefined, command: { name: string; target?: string }): Promise<'direct' | 'group' | undefined> {
+  const web = Connector.ONSEN_CHAT.exec(chat)
+  let group = chat.startsWith('-')
+  if (web) {
+    const r = await onsen?.request('GET', `/v1/conversations/${encodeURIComponent(web[1]!)}`, undefined, 3000).catch(() => null)
+    const kind = r?.status === 200 ? r.json?.data?.kind : undefined
+    if (!['direct', 'group', 'channel', 'call'].includes(kind)) {
+      if (!failedCommandChats.has(chat)) {
+        failedCommandChats.add(chat)
+        const why = r?.status === 200 ? 'unknown conversation kind' : r ? Connector.why(r) : 'no response'
+        log('warn', `connector: could not determine the kind of ${chat} (${why}). Delivering as text and retrying the lookup on the next command`)
+      }
+      return
+    }
+    failedCommandChats.delete(chat)
+    if (kind === 'call') return
+    group = kind !== 'direct'
+  }
+  if (group && (!command.target || !sender || sender !== connectorOwner())) return
+  if (command.target && (group || command.name === '/model') && command.target.toLowerCase() !== (await bridgeBotName()).toLowerCase()) return
+  return group ? 'group' : 'direct'
+}
 /** WO-197 segment 2 (CONTRACT §7d 「指令」): a person's slash command that came from Onsen to a connector, run by the handler the Telegram path runs
  *  (bot.command's /start /help /status, /main /lanes with lanes on; then the control plane, then the roamer's). Its answer is one Onsen message, or
  *  one Action when it offers a choice (sendTextWithMaybeKeyboard → connectorAnswer); its receipt goes to the end and the answer is its response
  *  (handledHere). /clear's reply and choice: connectorClearHooks. false: no handler took it (it goes on to the session as a message) */
 async function connectorCommand(text: string, chat: string, ref: string, userId: string, user: string, topic: number | undefined, atIso?: string,
   via?: string, item?: ItemRef, commandId?: string, sender?: string): Promise<boolean> {
-  const t = text.trim()
-  if (!/^\/[A-Za-z]/.test(t)) return false
-  const word = t.split(/\s+/)[0]!.toLowerCase()
-  const cmd = word.replace(/@\S+$/, '')
-  if (cmd === '/model' && word !== cmd && word.slice(cmd.length + 1) !== (await bridgeBotName()).toLowerCase()) return false
+  const command = telegramCommand(text)
+  if (!command) return false
+  if (item?.kind === 'message' && !personMessage(item)) return false
+  const where = await authorizedCommandChat(chat, sender, command)
+  if (!where) return false
+  const cmd = command.name, t = where === 'group' || cmd === '/model' ? command.text : text.trim()
   const here: Lanes.TopicAsk = { chat, ...(topic != null ? { topic } : {}) }
   const stale = cmd === '/model' && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
   let notice = 0
@@ -640,7 +667,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   try {
     handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
       if (stale) {
-        await reply(withModelRetry('這則是換版或重開前送的，沒做', t.slice(word.length).trim()))
+        await reply(withModelRetry('這則是換版或重開前送的，沒做', t.slice(cmd.length).trim()))
         return true
       }
       if (cmd === '/start') { await reply(START_TEXT); return true }
@@ -652,7 +679,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
         return true
       }
       if (Lanes.LANES_ON && cmd === '/lanes') { await reply(await Lanes.lanesCommand(t, name)); return true }
-      if ((isControlEnabled() || (CONNECTOR && cmd === '/model')) && await handleControlSlash(cmd === '/model' ? t.replace(/^\S+/, cmd) : t, String(HTTP_PORT), reply, { ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
+      if ((isControlEnabled() || (CONNECTOR && cmd === '/model')) && await handleControlSlash(t, String(HTTP_PORT), reply, { ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply) !== false) return true
       return false
     }), h => h !== false)
@@ -683,7 +710,7 @@ async function connectorConversation(chat: string): Promise<string> {
  *  bridge draws it (createForumTopic) or, when it cannot, puts its messages in the main chat with its name first. Never fails for Telegram */
 async function connectorOpenThread(chat: string, name: string): Promise<number> {
   const cid = await connectorConversation(chat)
-  const r = await onsen!.request('POST', `/v1/conversations/${cid}/threads`, { name: name.slice(0, 128) }, 10_000)
+  const r = await onsen!.request('POST', `/v1/conversations/${encodeURIComponent(cid)}/threads`, { name: name.slice(0, 128) }, 10_000)
   const t = r && r.status < 300 ? (r.json?.data?.thread ?? r.json?.thread) : undefined
   if (t == null || !/^\d+$/.test(String(t))) throw new Error(`Onsen did not open the thread (${Connector.why(r)})`)
   log('info', `connector: thread ${t} 「${name}」 opened in conversation ${cid} (the bridge draws it)`)
@@ -691,37 +718,43 @@ async function connectorOpenThread(chat: string, name: string): Promise<number> 
 }
 async function connectorThreadState(chat: string, thread: number, state: 'open' | 'closed', name?: string): Promise<string> {
   const cid = await connectorConversation(chat)
-  const r = await onsen!.request('PUT', `/v1/conversations/${cid}/threads/${thread}`, { state, ...(name ? { name: name.slice(0, 128) } : {}) }, 10_000)
+  const r = await onsen!.request('PUT', `/v1/conversations/${encodeURIComponent(cid)}/threads/${thread}`, { state, ...(name ? { name: name.slice(0, 128) } : {}) }, 10_000)
   if (!r || r.status >= 300) throw new Error(`Onsen did not take the thread's ${state} (${Connector.why(r)})`)
   return `thread ${thread} ${state} in Onsen (the bridge sets the topic's icon)`
 }
+/** the bot's username as the bridge carrying this agent reports it (its `endpoints` record of this member: attributes.username; CONTRACT §7b: a member
+ *  reads its own records). Check the current carrying endpoint for an addressed group command. */
+const bridgeBotName = Connector.cachedBridgeBotName(async () => {
+  const path = `/v1/members/${encodeURIComponent(CONNECTOR_AGENT)}/extension-records`
+  const seen = new Set<string>()
+  let cursor = ''
+  do {
+    seen.add(cursor)
+    const r = await onsen?.request('GET', path + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), undefined, 3_000).catch(() => null)
+    const page = r?.status === 200 ? (r.json?.data ?? r.json) : null
+    if (!Array.isArray(page?.items)) return ''
+    const endpoint = page.items.find((x: any) => x?.collection === 'endpoints' && x.member === CONNECTOR_AGENT
+      && x.state === 'ok' && x.attributes?.bot_id && typeof x.attributes.username === 'string' && x.attributes.username)
+    if (endpoint) return endpoint.attributes.username.replace(/^@/, '')
+    cursor = page.next_cursor ?? ''
+  } while (cursor && !seen.has(cursor))
+  return ''
+})
 /** WO-197 segment 2 (Chiron mesh 12869 point 5): the link open_worker gives for a thread: Telegram's once the bridge reported its topic (within 3 s,
  *  with the bot's username known), else the Onsen page's */
-const bridgeBot = { at: 0, name: '' }
-/** the bot's username as the bridge carrying this agent reports it (its `endpoints` record of this member: attributes.username; CONTRACT §7b: a member
- *  reads the records whose member is itself), asked at most every 10 min; '' not known */
-async function bridgeBotName(): Promise<string> {
-  if (Date.now() - bridgeBot.at < 600_000) return bridgeBot.name
-  bridgeBot.at = Date.now()
-  const r = await onsen?.request('GET', `/v1/members/${encodeURIComponent(CONNECTOR_AGENT)}/extension-records`, undefined, 3_000).catch(() => null)
-  const recs: any[] = r && r.status === 200 ? (r.json?.items ?? r.json?.data?.items ?? []) : []
-  const u = recs.find(x => x?.collection === 'endpoints' && x?.attributes?.username)?.attributes?.username
-  bridgeBot.name = typeof u === 'string' ? u.replace(/^@/, '') : ''
-  return bridgeBot.name
-}
 async function connectorThreadLink(chat: string, thread: number): Promise<string | null> {
   let cid = ''
   try { cid = await connectorConversation(chat) } catch { return null }
   const end = Date.now() + 3_000
   const bot = botName() || await bridgeBotName()
   while (bot) {
-    const r = await onsen!.request('GET', `/v1/conversations/${cid}/threads?limit=100`, undefined, 3_000).catch(() => null)
+    const r = await onsen!.request('GET', `/v1/conversations/${encodeURIComponent(cid)}/threads?limit=100`, undefined, 3_000).catch(() => null)
     const it = (r?.json?.items ?? r?.json?.data?.items ?? []).find((x: any) => String(x?.thread) === String(thread))
     if (it?.client_thread) return topicLink(bot, Number(it.client_thread))
     if (Date.now() + 500 > end) break
     await new Promise(res => setTimeout(res, 500))
   }
-  return `${Onsen.onsenBase(process.env).replace(/\/api\/onsen$/, '')}/onsen/next/#/conversation/${cid}`
+  return `${Onsen.onsenBase(process.env).replace(/\/api\/onsen$/, '')}/onsen/next/#/conversation/${encodeURIComponent(cid)}`
 }
 /** WO-194 (onsen-inbound.ts; ONSEN_INBOUND: a comma list of agent names or `*`; unset, empty or 0 = off; the plist, else the machine config read again at
  *  most every 30 s). 1.59.0: no Telegram message is written into Onsen here any more (a connector's come from the bridge, a roamer records nothing): the
@@ -2805,8 +2838,9 @@ mcp.setRequestHandler(CallToolRequestSchema, req => inChat(req.params.arguments?
         const text = args.text as string
         // WO-145: a page answer's id (form-<n>) is not a Telegram message: Telegram threads the reply under its echo; the lanes match the answer itself
         const formRef = ONSEN_VISIBLE.forms && FORM_REF.test(String(args.reply_to ?? ''))
-        const reply_to = formRef ? undefined : args.reply_to != null ? Number(args.reply_to) : undefined
-        const lanesReplyTo: unknown = formRef ? String(args.reply_to) : reply_to
+        const opaqueRef = formRef || (CONNECTOR && /^onsen:\d+$/.test(String(args.reply_to)))
+        const reply_to = opaqueRef ? undefined : args.reply_to != null ? Number(args.reply_to) : undefined
+        const lanesReplyTo: unknown = opaqueRef ? String(args.reply_to) : reply_to
         const files = (args.files as string[] | undefined) ?? []
         // When Rich Messages is on, an unset format defaults to 'rich' (send
         // GFM markdown natively). 'text' forces plain; 'markdownv2' = legacy.
@@ -2821,7 +2855,7 @@ mcp.setRequestHandler(CallToolRequestSchema, req => inChat(req.params.arguments?
         const quiet = handoffTier?.silent ? { disable_notification: true } : {}
         // lanes-topics (item 2): every part of the reply (each chunk, each file) carries the one topic decision; lanes off: {}
         // WO-197 segment 2: a connector turns the tag's topic (the client's) into the Onsen thread the lanes know first
-        const topicF = topicFields({ chat: chat_id, topic: CONNECTOR ? await connectorTopicArg(chat_id, args.topic) : args.topic, replyTo: reply_to, turn: true })
+        const topicF = topicFields({ chat: chat_id, topic: CONNECTOR ? await connectorTopicArg(chat_id, args.topic) : args.topic, replyTo: lanesReplyTo, turn: true })
 
         for (const f of files) {
           assertSendable(f)
@@ -3241,7 +3275,7 @@ function editedText(m: any): string {
 }
 /** Onsen step 2 (WO-142): the Telegram messages delivered into the conversation (finishInbound; an edit of one of them reaches the agent) */
 const editIndex = new OnsenEdit.DeliveredIndex()
-async function deliverEditedMessage(m: any, personIds?: string[]): Promise<void> {
+async function deliverEditedMessage(m: any, personIds?: string[], author?: OnsenInbound.ConversationAuthor): Promise<void> {
   if (!onsen) return
   const text = editedText(m)
   await OnsenEdit.deliverEdit(m, text, {
@@ -3254,7 +3288,7 @@ async function deliverEditedMessage(m: any, personIds?: string[]): Promise<void>
       return {
         user: em.from?.username ?? String(em.from?.id ?? ''), user_id: String(em.from?.id ?? ''),
         ...(inTopic != null ? { topic: String(inTopic), ...(Lanes.topicName(inTopic) ? { topic_name: metaExcerpt(Lanes.topicName(inTopic)!, 128) } : {}) } : {}),
-        ...replyForwardMeta(em, false, Lanes.LANES_ON),
+        ...replyForwardMeta(em, false, Lanes.LANES_ON), ...OnsenInbound.authorMeta(author),
       }
     },
     record: (chat, id, editDate, replaced) => onsen!.recordEditDelivered(chat, id, editDate, replaced),
@@ -3515,6 +3549,7 @@ async function finishInbound(f: OnsenInbound.Facts, how: 'local' | 'onsen', got?
     ...(msgId != null ? { message_id: String(msgId) } : {}),
     user: f.from.username ?? String(f.from.id),
     user_id: String(f.from.id),
+    ...OnsenInbound.authorMeta(f.author ?? (f.item?.from_kind === 'agent' ? { name: f.item.from, kind: 'agent' } : undefined)),
     ts: new Date((f.date ?? 0) * 1000).toISOString(),
     ...(imagePath ? { image_path: imagePath } : {}),
     ...(imageError && image ? {
@@ -3607,7 +3642,7 @@ async function dispatchInbound(chat_id: string, notification: { method: string; 
     if (INBOX_ONLY || meta.via === 'local-inject') { await laneDeliverMesh(notification); return }
     const ev: Lanes.InEvent = {
       // Onsen step 2 (WO-142): Joey's edit carries the original's message_id; its event is its own (edited_at)
-      id: `tg-${chat_id}-${meta.message_id ?? Date.now()}${meta.edited_at ? `-edit-${Date.parse(meta.edited_at) || Date.now()}-${++editEventSeq}` : ''}`, source: 'telegram', from: meta.user ?? 'joey',
+      id: `tg-${chat_id}-${meta.message_id ?? Date.now()}${meta.edited_at ? `-edit-${Date.parse(meta.edited_at) || Date.now()}-${++editEventSeq}` : ''}`, source: Onsen.isNonPersonKind(meta.from_kind) ? 'mesh' : 'telegram', from: meta.user ?? 'joey',
       text: String(p.content ?? ''), meta, notif: notification, verified: true, person_message_ids: personIds, ...(refs?.length ? { onsen_items: refs } : {}),
       reply_to_message_id: meta.reply_to_message_id, reply_to_text: meta.reply_to_text, message_thread_id: routeTopic ?? meta.topic,
     }
@@ -4430,8 +4465,7 @@ if (Lanes.LANES_ON) {
       botUsername: botName,
       topicDone: async (chat, thread) => tg ? tg.topicDone(chat, thread) : connectorThreadState(chat, thread, 'closed'),   // WO-197 segment 2: the bridge sets the ✅ icon
       topicLinkFor: async (chat, thread) => tg ? topicLink(botName(), thread) : connectorThreadLink(chat, thread),
-      // WO-197 segment 2 (Chiron mesh 12869 point 1): the first allowlisted chat while access.json has one (by-chat gives the DM `to` would); a connector
-      // without one writes to its owner (member:<owner>, `to`)
+      // Use the first allowlisted chat when present, otherwise the owner's direct conversation.
       joeyChatId: () => { const c = String(loadAccess().allowFrom[0] ?? ''); if (c || !CONNECTOR) return c; const o = connectorOwner(); return o ? Connector.memberChat(o) : '' },
       chatHistory: (a: Record<string, unknown>) => onsen ? onsen.callChatHistoryTool(a) : Promise.resolve('chat_history：這個常駐程式沒有接上 Onsen。'),   // Onsen (WO-139)
       ...(onsen?.cfg.record ? { formClose: async (a: Record<string, unknown>) => (await Onsen.formClose((m, p, b, t) => onsen.request(m, p, b, t), a)).text } : {}),   // WO-153
@@ -4459,16 +4493,17 @@ if (Lanes.LANES_ON) {
 
 // The model journal follows only the identified main. Reading its transcript is
 // independent of whether the TUI is visible, busy, or has an active TG command.
-function registeredModelMain(): ModelMain | null {
+function registeredModelMain(): ModelMainLookup {
   const gen = Lanes.LANES_ON ? Lanes.mainGenRow() : null
   const expected = Lanes.LANES_ON ? Lanes.mainSessionId() : null
   const dir = process.env.CHANNEL_BOT_PROJECTS_DIR || TRANSCRIPT_DIR
   const path = gen && Lanes.mainTranscriptFile(dir)
   const hook = expected && path && basename(path) === expected + '.jsonl'
     ? { sessionId: expected, pid: Number(gen!.pid), transcript: path } : undefined
-  if (Lanes.LANES_ON && (!expected || gen && !hook)) return null
-  const entry = registry.modelMain(expected, streams.modelPeers(streamLive), hook)
-  if (!entry || !/^[\w-]+$/.test(entry.sessionId)) return null
+  const entry = registry.lookupModelMain(expected, streams.modelPeers(streamLive), hook)
+  if (entry === 'unidentified' || Lanes.LANES_ON && gen && !hook) return 'unidentified'
+  if (!entry) return null
+  if (Lanes.LANES_ON && !expected || !/^[\w-]+$/.test(entry.sessionId)) return 'unidentified'
   return { sessionId: entry.sessionId, pid: entry.pid, paneId: /(%\d+)$/.exec(entry.tmux ?? '')?.[1],
     transcript: entry.transcript ?? join(dir, entry.sessionId + '.jsonl'), busy: gen?.state === 'in_turn' || entry.status === 'busy' }
 }
@@ -4762,17 +4797,19 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
 /** WO-145: a page answer to the main, as Joey's Telegram message in that chat would go (lanes on: the one builder, never a lane; lanes off: the same
  *  delivery as his message). Its id is form-<Onsen message id> (no Telegram id can collide); meta via=web-form, form_title, form_id. false = its chat is
  *  not allowlisted (acked and dropped, logged). */
-async function deliverFormAnswer(it: OnsenVisible.FormItem, route: 'main' | 'rules' = 'main', personIds?: string[], refs?: ItemRef[]): Promise<boolean> {
+async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: string | number }, route: 'main' | 'rules' = 'main', personIds?: string[], refs?: ItemRef[], author?: OnsenInbound.ConversationAuthor, messageRef?: string): Promise<boolean> {
   const access = loadAccess(), chat = String(it.chat)
   if (!(access.allowFrom.map(String).includes(chat) || chat in (access.groups ?? {}) || (Connector.ONSEN_CHAT.test(chat) && CONNECTOR))) {
     log('warn', `onsen: page answer ${it.id} is for chat ${chat}, which is not allowlisted: not delivered (acked)`)
     return false
   }
-  const ref = `form-${it.id}`, uid = chat.startsWith('-') ? String(access.allowFrom[0] ?? '') : chat
+  const ref = messageRef ?? `form-${it.id}`
+  const uid = chat.startsWith('-') ? (refs?.find(r => r.kind === 'message')?.from ?? String(access.allowFrom[0] ?? '')) : chat
   const ts = it.at && Number.isFinite(Date.parse(it.at)) ? new Date(it.at).toISOString() : new Date().toISOString()
   // WO-159: a message Joey wrote in Onsen: his message as he typed it, with via="onsen" and nothing else added (Chiron: the only difference an agent sees)
   const meta: Record<string, string> = it.say ? { chat_id: chat, message_id: ref, user: uid, user_id: uid, ts, via: 'onsen' }
     : { chat_id: chat, message_id: ref, user: uid, user_id: uid, ts, via: 'web-form', form_title: metaExcerpt(it.title, 128), form_id: String(it.form_id) }
+  Object.assign(meta, OnsenInbound.authorMeta(author))
   // WO-189 (Chiron, ruling A): the files of a message he wrote in Onsen, taken now with this agent's credential (Onsen's own address only), carried as a
   // Telegram message's are: image_path (_2, …), the attachment set with attachment_file_id onsen:<id>; a picture not taken: image_error, the text all the same
   if (it.say && Array.isArray(it.attachments) && it.attachments.length && onsen) {
@@ -4785,7 +4822,7 @@ async function deliverFormAnswer(it: OnsenVisible.FormItem, route: 'main' | 'rul
   // Onsen step 3: the daemon took it in (Onsen keys a page answer's delivery facts by form-<id>); seen / turn_end come from the same taps as Joey's messages
   if (onsenFacts) { try { onsenFacts.delivered(chat, ref) } catch {} }
   // WO-194: a page message that came as a person_message with ONSEN_INBOUND on goes the way a Telegram message goes (the router's rules)
-  if (Lanes.LANES_ON && route === 'main') {
+  if (Lanes.LANES_ON && route === 'main' && !author) {
     const ev: Lanes.InEvent = { id: `tg-${chat}-${ref}`, source: 'telegram', from: uid, text: String(notification.params.content), meta, notif: notification, verified: true, person_message_ids: personIds, ...(refs ? { onsen_items: refs } : {}) }
     if (Lanes.toMainForm(ev)) return true
   }
@@ -4812,25 +4849,28 @@ function pageReplyMeta(r: NonNullable<OnsenVisible.FormItem['reply_to']>): Recor
  *  inbox's `say` item is delivered (deliverFormAnswer: via="onsen", its files from Onsen), by the router's rules when ONSEN_INBOUND is on here (else
  *  to the main, as before), then echoed 〔你在 Onsen 傳的〕. Delivered whatever the switch: what Onsen gives to deliver is never dropped */
 const personBusy = new Set<string>()
-async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; dedupe?: string | null; payload?: any }): Promise<{ code: number; json: Record<string, unknown> }> {
-  const p = it.payload && typeof it.payload === 'object' ? it.payload : {}
+async function personArrived(it: { sender?: string; item?: ItemRef; kind?: string; seq?: number; dedupe?: string | null; payload?: any }): Promise<{ code: number; json: Record<string, unknown> }> {
+  let p = it.payload && typeof it.payload === 'object' ? it.payload : {}
   let c = p.client && typeof p.client === 'object' ? p.client : null
   // WO-197: a person with no app account (client null) says it in Onsen only: in connector mode its chat is the Onsen conversation (onsen:<id>), its
   // number form-<id> (as a page message's), delivered as a page message
   if (!c && CONNECTOR && p.conversation_id != null && p.message_id != null) c = { chat: `onsen:${p.conversation_id}`, msg_id: `form-${p.message_id}`, user: p.from ?? null, user_id: null }
   if (c?.chat && CONNECTOR) connectorFilesOf(p)
-  if (!inboundStore || !c?.chat || c.msg_id == null) {
+  if (!inboundStore || !c?.chat || (c.msg_id == null && !(CONNECTOR && String(c.chat).startsWith('-') && p.message_id != null))) {
     log('warn', `onsen inbound: ${it.kind} ${p.message_id ?? '?'} has no Telegram chat or number (client ${JSON.stringify(c).slice(0, 120)}): not delivered (acked)`)
     return { code: 200, json: { dropped: 'no Telegram chat' } }
   }
-  const chat = String(c.chat), ref = String(c.msg_id), access = loadAccess()
+  const chat = String(c.chat), access = loadAccess()
   if (!(access.allowFrom.map(String).includes(chat) || chat in (access.groups ?? {}) || (Connector.ONSEN_CHAT.test(chat) && CONNECTOR))) {
     log('warn', `onsen inbound: ${it.kind} ${p.message_id} is for chat ${chat}, which is not allowlisted: not delivered (acked)`)
     return { code: 200, json: { dropped: 'chat not allowlisted' } }
   }
+  const groupIds = CONNECTOR && chat.startsWith('-') && p.message_id != null ? connectorIds : null
+  const ref = groupIds ? await groupIds.groupRef(CONNECTOR_AGENT, chat, String(p.message_id)) : String(c.msg_id)
   const edit = it.kind === 'person_edit'
+  if ((it.item || groupIds) && p.conversation_id != null) connectorIds?.know(chat, String(p.conversation_id))
   const key = `${chat}:${ref}`, own = String(it.dedupe || (edit ? `pe:${p.message_id}:${p.edited_at}` : `pm:${p.message_id}`))
-  const shown = p.via === 'web' ? ref : `tg:${ref}`
+  const shown = ref.startsWith('onsen:') || p.via === 'web' ? ref : `tg:${ref}`
   if (!it.item && (inboundStore.isDone(own) || (!edit && inboundStore.isDone(key)))) {
     inboundStore.stats.duplicates++
     log('info', `onsen inbound: ${it.kind} ${p.message_id ?? '?'} (${shown}) came back from the inbox ${!edit && deliveredHere.has(key) ? 'after it was delivered here (not back in time, A.1)' : 'already delivered'}: not delivered again`)
@@ -4851,14 +4891,18 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
   const busy = edit ? [own] : [own, key]
   for (const b of busy) personBusy.add(b)
   try {
+    const sender = it.item?.from ?? it.sender ?? p.from
+    const senderKind = it.item?.kind === 'message' ? it.item.from_kind : p.from_kind ?? (sender ? await dmNames.kindOf(sender) : null)
+    const author: OnsenInbound.ConversationAuthor | undefined = sender && Onsen.isNonPersonKind(senderKind)
+      ? { name: sender, kind: senderKind } : undefined
     if (edit) {
       log('info', `onsen inbound: person_edit of ${shown} received from the inbox`)
       const at = Math.floor(Date.parse(String(p.edited_at ?? '')) / 1000)
       // the edited message as the bridge wrote it (1.59.0: no Telegram edit reaches this daemon itself any more)
-      const m = { message_id: Number(ref), chat: { id: Number(chat), type: chat.startsWith('-') ? 'supergroup' : 'private' },
+      const m = { message_id: ref, chat: { id: Number(chat), type: chat.startsWith('-') ? 'supergroup' : 'private' },
         from: { id: Number(c.user_id) || 0, is_bot: false, ...(c.user ? { username: String(c.user) } : {}) }, text: String(p.text ?? ''), ...(Number.isFinite(at) ? { edit_date: at } : {}),
         ...(c.thread != null ? { is_topic_message: true, message_thread_id: Number(c.thread) } : {}) }
-      if (/^\d+$/.test(ref)) await deliverEditedMessage(m, [String(p.message_id)])
+      if (groupIds || /^\d+$/.test(ref)) await deliverEditedMessage(m, [String(p.message_id)], author)
       inboundStore.finish([own])
       log('info', `onsen inbound: person_edit of ${shown} handed on`)
       return { code: 200, json: { delivered: true } }
@@ -4867,17 +4911,22 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
     // WO-197 segment 2 (CONTRACT §7d 「指令」; sonn's ruling 7): a connector runs a person's slash command itself (the bridge's kind command, or a page
     // message whose text is one), with today's handler; one it does not know goes on as a message
     const thread = CONNECTOR ? await connectorThreadOf(p, c, chat) : undefined
-    if (CONNECTOR && (p.kind === 'command' || /^\/[A-Za-z]/.test(String(p.text ?? '').trim()))
-      && await connectorCommand(String(p.text ?? ''), chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id), it.item?.from || p.from)) {
+    if (CONNECTOR && !author && (p.kind === 'command' || /^\/[A-Za-z]/.test(String(p.text ?? '').trim()))
+      && await connectorCommand(String(p.text ?? ''), chat, ref, String(c.user_id ?? ''), c.user != null ? String(c.user) : '', thread, p.sent_at, p.via === 'web' ? 'onsen' : undefined, it.item, String(p.message_id), sender)) {
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} is a command; the connector handled it itself`)
       return { code: 200, json: { delivered: true, handled_here: true } }
     }
+    if (groupIds && p.reply_to) {
+      const id = p.reply_to.message_id
+      const quoted = id == null ? null : await groupIds.groupRef(CONNECTOR_AGENT, chat, String(id))
+      p = { ...p, reply_to: { ...p.reply_to, client_msg_id: quoted } }
+    }
     if (p.via === 'web' || Connector.ONSEN_CHAT.test(chat)) {
-      const fi: OnsenVisible.FormItem = { id: Number(ref.replace(/^form-/, '')) || Number(p.message_id), form_id: 0, chat, title: '', body: String(p.text ?? ''),
+      const fi = { id: ref.replace(/^form-/, ''), form_id: 0, chat, title: '', body: String(p.text ?? ''),
         ...(p.sent_at ? { at: String(p.sent_at) } : {}), say: true, ...(Array.isArray(p.attachments) && p.attachments.length ? { attachments: p.attachments } : {}),
         ...(p.reply_to && typeof p.reply_to === 'object' ? { reply_to: p.reply_to } : {}) }
-      await deliverFormAnswer(fi, it.item?.main || !await onsenInboundNow() ? 'main' : 'rules', [String(p.message_id)], it.item ? [it.item] : undefined)
+      await deliverFormAnswer(fi, it.item?.main || !await onsenInboundNow() ? 'main' : 'rules', [String(p.message_id)], it.item ? [it.item] : undefined, author, groupIds ? ref : undefined)
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} handed to the ${Lanes.LANES_ON ? 'router' : 'session(s)'}`)
       return { code: 200, json: { delivered: true } }
@@ -4894,7 +4943,8 @@ async function personArrived(it: { item?: ItemRef; kind?: string; seq?: number; 
     // Onsen's text empty (voice_error, no caption): the placeholder, as before
     const voiceText = (p.voice === true || p.kind === 'voice') && typeof p.text === 'string' && p.text.trim() ? p.text : null
     if (voiceText && cm?.voice_transcript && voiceText.includes(cm.voice_transcript)) delete cm.voice_transcript
-    f = { ...f, ...(it.item ? { item: it.item } : {}), onsenId: String(p.message_id), ...(voiceText ? { text: voiceText, voiceTranscript: undefined } : {}), ...(cm ? { clientMeta: cm } : {}) }
+    if (groupIds && cm) delete cm.reply_to_message_id
+    f = { ...f, ...(groupIds ? { msgId: ref } : {}), author, ...(it.item ? { item: it.item } : {}), onsenId: String(p.message_id), ...(voiceText ? { text: voiceText, voiceTranscript: undefined } : {}), ...(cm ? { clientMeta: cm } : {}) }
     // WO-197 (Chiron mesh 12852): an album item is answered 200 (the inbox acks it) before its album goes (up to TELEGRAM_ALBUM_CAP_MS): what rebuilds
     // its tag is kept on disk until then (the arrival's facts with client.meta; a connector's, rebuilt from the person_message, with where Onsen keeps
     // its files), so a daemon stopped meanwhile delivers it after its restart, once
@@ -5132,7 +5182,9 @@ async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
     if (r.json.data.state !== 'waiting') return
     row = r.json.data
   }
-  const item = itemRef(row)
+  const suppliedKind = row.payload.from_kind ?? row.from_kind
+  const kind = row.kind === 'message' && suppliedKind == null ? await dmNames.kindOf(row.from) : suppliedKind
+  const item = itemRef(row, kind)
   if (itemClaims?.completed(row.id)) {
     const result = await itemReceiver!.receive([item])
     if (result.given.has(row.id)) itemReceiver!.report([item], 'completed')

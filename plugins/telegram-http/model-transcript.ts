@@ -1,5 +1,6 @@
 // Model selection evidence from the registered main JSONL.
-import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
+import { linesBack, transcriptMark, type Mark } from './transcript-lines.ts'
 import { basename } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 
@@ -17,6 +18,11 @@ export function selection(label: string): Selection | null {
   return validModel(name) ? { id: name + (window ? '[1m]' : ''), default: isDefault || name === 'default' } : null
 }
 
+export function modelReceipt(text: string): Selection | null {
+  const hit = /^Set model to (?:`([^`<>]+)`|([^<>]+?))(?: and saved as your default for new sessions| for this session only)?(?: with `[a-z]+` effort)?$/.exec(text)
+  return hit && selection(hit[1] ?? hit[2]!)
+}
+
 export function matchesModel(value: string, seen: Selection): boolean {
   const want = value.toLowerCase()
   if (want === seen.id) return true
@@ -27,36 +33,7 @@ export function matchesModel(value: string, seen: Selection): boolean {
   return /^(opus|sonnet|haiku|fable)$/.test(base) && seen.id.startsWith('claude-' + base + '-')
 }
 
-type Mark = { path: string; ino: number | null; size: number }
 export type ModelChange = Selection & { start: number; at: number; requestRef?: string }
-
-function transcriptMark(path: string): Mark {
-  try { const s = statSync(path); return { path, ino: s.ino, size: s.size } }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; return { path, ino: null, size: 0 } }
-}
-// Read complete rows backwards to pair each stdout with its preceding /model. Skip oversized tool results and an
-// unterminated last row. Offsets are bytes, including when a UTF-8 character spans reads.
-function* linesBack(fd: number, size: number, from = 0, maxBytes = 256 * 1024) {
-  // Include the preceding newline so a row already in progress at 'from' is excluded.
-  const floor = Math.max(0, from - 1)
-  let end = size, pos = size, complete = false
-  let parts: Buffer[] = []
-  while (pos > floor) {
-    const length = Math.min(pos - floor, 64 * 1024)
-    pos -= length
-    const buf = Buffer.allocUnsafe(length)
-    if (readSync(fd, buf, 0, length, pos) !== length) throw Error('transcript changed during read')
-    let hi = length
-    while (hi > 0) {
-      const nl = buf.lastIndexOf(10, hi - 1), start = pos + nl + 1
-      if (complete && end - start < maxBytes) parts.push(buf.subarray(nl + 1, hi))
-      if (nl < 0 && pos > floor) break
-      if (start < from) return
-      if (complete) yield { start, next: end + 1, text: end - start < maxBytes ? Buffer.concat(parts.reverse()).toString() : '' }
-      end = start - 1; hi = nl; complete = true; parts = []
-    }
-  }
-}
 
 /** Start immediately before send-keys. The chord flushes Claude's queue, so a
  * dequeue, an edit, or another enqueue invalidates this particular button. */
@@ -185,8 +162,8 @@ function newestChange(fd: number, mark: Mark, from: number) {
       // Reverse traversal: the first appended success at a given timestamp wins.
       if (!newest || output.at >= newest.at) newest = output
     }
-    const hit = typeof body === 'string' && /^<local-command-stdout>Set model to (?:`([^`<>]+)`|([^<>]+?))(?: and saved as your default for new sessions| for this session only)?(?: with `[a-z]+` effort)?<\/local-command-stdout>$/.exec(body)
-    const model = hit && selection(hit[1] ?? hit[2]!)
+    const stdout = typeof body === 'string' && /^<local-command-stdout>([^<>]+)<\/local-command-stdout>$/.exec(body)
+    const model = stdout && modelReceipt(stdout[1]!)
     const at = Date.parse(r.timestamp)
     output = model && Number.isFinite(at) && start >= from ? { ...model, at, start } : null
   }
@@ -198,6 +175,7 @@ export class MainModelTranscript {
   private completeThrough = 0
   private current: ModelChange | null = null
   private pending: ModelChange | null = null
+  private requested?: { value: string; saved: boolean }
   private acceptedAt: number
   private historyRead = false
   constructor(private manifest: string, private tmux: string, initialPath: string | null,
@@ -213,7 +191,10 @@ export class MainModelTranscript {
     if (!path) return null
     try {
       const hit = this.scan(path, history)
-      if (this.pending && this.apply(this.pending)) this.pending = null
+      if (this.pending) {
+        const canSave = !this.requested || (this.requested.saved && matchesModel(this.requested.value, this.pending))
+        if (!canSave || this.apply(this.pending)) this.pending = null
+      }
       return hit
     } catch (e) { this.report(e); return this.mark?.path === path ? this.current : null }
   }
@@ -258,7 +239,30 @@ export class MainModelTranscript {
     return this.current
   }
 
-  private apply(change: ModelChange): boolean {
+  // Polling continues while the TUI is busy or restarting. A receipt for another
+  // model during this command must not replace the choice the supervisor will read.
+  async withSelection<T>(value: string, switchMain: (writeError: string | null) => Promise<T>): Promise<T> {
+    const writeError = this.remember(value)
+    this.requested = { value, saved: writeError === null }
+    try { return await switchMain(writeError) }
+    finally {
+      this.acceptedAt = Math.max(this.acceptedAt, Date.now())
+      this.requested = undefined
+    }
+  }
+
+  remember(value: string): string | null {
+    if (!validModel(value)) return '模型代號無效'
+    try {
+      if (!this.apply(selection(value)!)) return '主對話的 .cc-agent.json 已變動'
+    } catch (e) { return e instanceof Error ? e.message || e.name : String(e) }
+    // A late read of the old TUI must not overwrite a newer command.
+    this.pending = null
+    this.acceptedAt = Math.max(this.acceptedAt, Date.now())
+    return null
+  }
+
+  private apply(change: Selection): boolean {
     const previous = readFileSync(this.manifest, 'utf8'), m = JSON.parse(previous)
     if (!m || typeof m !== 'object' || Array.isArray(m) || (this.tmux && m.tmux_session && m.tmux_session !== this.tmux)) throw Error('主對話的 .cc-agent.json 不符')
     if (matchesModel(m.model ?? 'default', change)) {

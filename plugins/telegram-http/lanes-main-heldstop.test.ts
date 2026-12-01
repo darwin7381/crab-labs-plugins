@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { copyFileSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MAIN_IDLE_AFTER_HOLD_MS } from './lanes-main.ts'
+import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
 
 const L = await import('./lanes.ts?held-stop') as typeof import('./lanes.ts')
 const dir = mkdtempSync(join(tmpdir(), 'lanes-held-stop-'))
@@ -12,7 +12,8 @@ L.lanesInit({ role: 'tg', agent: 'nestor', workspaceDir: dir, transcriptDir: dir
   log: () => {}, authOk: () => false, registryNames: () => [], sendBot: async () => 1, joeyChatId: () => '1' } as any)
 L.__setMainConnected('held-stop')
 const main = L.__main()
-const hook = (event: string, prompt_id: string, fields: object = {}) => L.__mainEvent({ event, pid: process.pid, prompt_id, ...fields })
+const transcript = join(dir, 'main.jsonl')
+const hook = (event: string, prompt_id: string, fields: object = {}) => L.__mainEvent({ event, pid: process.pid, transcript_path: transcript, prompt_id, ...fields })
 const stop = (p: string, phase: 'check' | 'final') => hook('Stop', p, { phase })
 const handoffs = () => readFileSync(L.openHandoffsFile(), 'utf8')
 let mid = 1626
@@ -45,9 +46,9 @@ for (const gate of ['pull', 'hook', 'owed'] as const) {
       expect((await stop(p, 'check')).block).toContain('這一輪還欠事沒交代')
     }
 
-    const at = Date.now()
-    expect(main.statusIdle(true, at)).toBe(false)
-    expect(main.statusIdle(true, at + 6_000)).toBe(false)
+    L.mainStatusChanged()
+    await main.tick(Date.now() + 6_000)
+    expect(main.checkTranscript()).toBe(false)
     expect(main.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
     for (const item of items) {
       expect(item).toMatchObject({ state: 'bound', prompt_id: p })
@@ -77,38 +78,23 @@ test('an item queued between the Stop check and StopHeld reaches the main at its
   await stop(p, 'final')
 })
 
-test('continuous idle after a held Stop eventually interrupts the turn and requeues its delivery', async () => {
+test('continuous idle past the former held-Stop timeout keeps the turn and binding', async () => {
   const p = 'hold-timeout', item = await message()
   await hook('UserPromptSubmit', p, { dids: [item.id] })
   await hook('StopHeld', p)
-  const at = Date.now()
-  expect(main.statusIdle(true, at)).toBe(false)
-  expect(main.statusIdle(true, at + MAIN_IDLE_AFTER_HOLD_MS - 1)).toBe(false)
-  expect(main.statusIdle(true, at + MAIN_IDLE_AFTER_HOLD_MS)).toBe(true)
-  expect(main.currentGen()).toMatchObject({ state: 'idle', ended_by: 'interrupted' })
-  expect(item).toMatchObject({ state: 'queued', reason: 'interrupted' })
+  L.mainStatusChanged()
+  await main.tick(Date.now() + 120_001)
+  L.mainStatusChanged()
+  expect(main.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
+  expect(item).toMatchObject({ state: 'bound', prompt_id: p })
+  await stop(p, 'final')
 })
 
-test('fresh interrupted screen evidence closes a held turn on the first reading', async () => {
+test('an appended tool interruption closes a held turn on the first reading', async () => {
   const p = 'held-esc'
   await hook('UserPromptSubmit', p)
   await hook('StopHeld', p)
-  const at = Date.now() + 1
-  expect(main.statusIdle(true, at, at)).toBe(true)
+  appendRow(transcript, interruptRow(main.mainSession()!.session_id, p, true))
+  expect(main.checkTranscript()).toBe(true)
   expect(main.currentGen()).toMatchObject({ state: 'idle', ended_by: 'interrupted' })
-})
-
-test('an ordinary turn and the next main tool event after a hold both require four seconds of idle', async () => {
-  for (const p of ['ordinary', 'continued']) {
-    await hook('UserPromptSubmit', p)
-    if (p === 'continued') {
-      await hook('StopHeld', p)
-      expect(main.statusIdle(true)).toBe(false)
-      await hook('PreToolUse', p, { tool_name: 'Read' })
-    }
-    const at = Date.now()
-    expect(main.statusIdle(true, at)).toBe(false)
-    expect(main.statusIdle(true, at + 3_999)).toBe(false)
-    expect(main.statusIdle(true, at + 4_000)).toBe(true)
-  }
 })

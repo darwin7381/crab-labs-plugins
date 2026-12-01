@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { modelCommandEnv } from './test-fixtures/model-command-env.ts'
 import { startTgDaemon, freePort, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startOnsenStandin } from './test-fixtures/onsen-standin.ts'
@@ -14,6 +15,8 @@ onsen.st.botUsername = 'fixture_bot'
 const api = startBotApiMock(), inboxApi = startBotApiMock()
 let tg: TgDaemon, inbox: TgDaemon
 const received: string[] = []
+const workspace = join(root, 'tg/ws')
+const forced = '直接換沒成功，已強制重開：開起來就用 opus'
 const env = { GENESIS_LANES: '0', ONSEN_CREDENTIAL_FILE: fixture, ONSEN_OWNER: 'joey', ONSEN_PEER_LOOKUP: '0',
   ONSEN_BASE: 'http://127.0.0.1:' + onsen.port + '/api/onsen', ONSEN_BRIDGE_RETRY_MS: '100,200' }
 const payload = (id: number, text: string, sent_at?: string) => ({ message_id: String(id), conversation_id: onsen.conv(chat), from: 'joey',
@@ -29,7 +32,8 @@ beforeAll(async () => {
     const web = { ...payload(id, '/model haiku', sent), via: 'web', client: null }
     onsen.put('adam', 'person_message', web, 'pm:' + id)
   }
-  tg = await startTgDaemon(api, join(root,'tg'), Number(chat), env)
+  tg = await startTgDaemon(api, join(root,'tg'), Number(chat), { ...env, ...modelCommandEnv(root, workspace) },
+    undefined, join(import.meta.dir, 'test-fixtures/model-command-main.ts'))
   const c = await tg.client()
   c.fallbackNotificationHandler = n => { if (n.method === 'notifications/claude/channel') received.push(String(n.params?.content)) }
   inbox = await startTgDaemon(inboxApi, join(root,'inbox'), Number(chat), {...env, CHANNEL_INBOX_ONLY:'1', ONSEN_PULL:'adam',
@@ -54,17 +58,18 @@ test('a foreign model mention reaches MCP as ordinary text and preserves the wri
 test('model receipt precedes HTTP 200, and a transient result failure is retried with the same message key', async () => {
   const p = payload(907,'/model@FIXTURE_BOT opus',new Date().toISOString()), before = messages().length
   let rejects = 0
-  onsen.st.messageStatus = b => b.body.startsWith('沒送') && rejects++ === 0 ? 503 : undefined
+  onsen.st.messageStatus = b => b.body === forced && rejects++ === 0 ? 503 : undefined
   const r = await post(p)
   expect(r.status).toBe(200)
   expect(messages()[before]).toBe('正在換成 opus')
   expect(await until(() => messages().length === before+2)).toBe(true)
-  const attempts = onsen.seen.filter(x => x.path === '/v1/messages' && x.body?.body?.startsWith('沒送'))
-  expect(messages().at(-1)).toEndWith('請再送一次 `/model opus`')
+  const attempts = onsen.seen.filter(x => x.path === '/v1/messages' && x.body?.body === forced)
+  expect(messages().at(-1)).toBe(forced)
   expect(attempts).toHaveLength(2)
   expect(attempts[0].body.idem_key).toBe(attempts[1].body.idem_key)
   expect(await (await post(p)).json()).toMatchObject({duplicate:true})
   expect(messages().length).toBe(before+2)
+  expect(JSON.parse(readFileSync(join(workspace, 'restarts'), 'utf8')).model_override).toBe('opus') // exactly one saved manifest at kill-session
   onsen.st.messageStatus = undefined
 })
 
@@ -80,10 +85,10 @@ test('a refused initial notice leaves the command undelivered for redelivery', a
 
 test('bare model and its declined picker fallback both wait for Onsen to accept the answer', async () => {
   const menuApi = startBotApiMock()
-  const menu = await startTgDaemon(menuApi, join(root, 'menu'), Number(chat), { ...env, CHANNEL_BOT_TMUX_SESSION: 'model-menu' })
+  const menu = await startTgDaemon(menuApi, join(root, 'menu'), Number(chat), env)
   try {
     onsen.st.actionRefuse = { adam: 400 }
-    for (const [i, receiver] of [tg, menu].entries()) {
+    for (const [i, receiver] of [menu, tg].entries()) {
       const before = messages().length
       const p = payload(920 + i, '/model', new Date().toISOString())
       onsen.st.messageStatus = () => 403
@@ -107,7 +112,7 @@ test('bare model and its declined picker fallback both wait for Onsen to accept 
 test('Onsen explicitly declining a result has the ordinary reply semantics', async () => {
   const before = messages().length
   let refused = 0
-  onsen.st.messageStatus = b => { if (b.body.startsWith('沒送')) { refused++; return 403 } }
+  onsen.st.messageStatus = b => { if (b.body === forced) { refused++; return 403 } }
   try {
     const p = payload(923, '/model opus', new Date().toISOString())
     expect((await post(p)).status).toBe(200)

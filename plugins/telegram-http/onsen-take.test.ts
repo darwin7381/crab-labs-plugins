@@ -3,10 +3,10 @@ import { mkdtempSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
-import { OnsenClient } from './onsen-client.ts'
+import { OnsenClient, type MemberKind } from './onsen-client.ts'
 import { OnsenInbox, OnsenPuller, switchOn } from './onsen-inbox.ts'
 import { deliveryMode, machineName, takeRefusal, TakeMode } from './onsen-take.ts'
-import { ItemPeek, itemRef, type InboxItem } from './onsen-items.ts'
+import { ItemPeek, itemRef, messageContext, mayTakeItem, type InboxItem } from './onsen-items.ts'
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
 import { createMain, MAIN_STUCK_MS, type MainApi, type MainEvent, type MainWall } from './lanes-main.ts'
@@ -132,6 +132,91 @@ test('while busy mail waits, a person binds inside PostToolUse, pre-switch work 
   expect(mail.claim).toBeNull(); expect(r.outcomes('legacy')).toEqual([])
   expect(message.claim?.session_id).toBe('main')
   for (const id of r.claims.held()) { const it = r.f.rows.get(id)!; expect(!!it.in_session_at || r.f.now() - Date.parse(it.claim!.taken_at) < 20_000).toBe(true) }
+})
+
+test('an idle mention delivers the three earlier messages and the current one in one notification from one claim', async () => {
+  const r = await mainRig(), row = r.f.add('@adam 現在輪你')
+  r.f.contextAtTake.set(row.id, { context_omitted: 4, context: [
+    { message_id: 'm-10', from: 'joey', created_at: '2026-11-28T01:02:00Z', preview: '先談時間', attachments: [] },
+    { message_id: 'm-11', from: 'lab-b', created_at: '2026-11-28T01:03:00Z', preview: '看一下\n附件', attachments: [{ name: 'plan.pdf' }] },
+    { message_id: 'm-12', from: 'tg-42', created_at: '2026-11-28T01:04:00Z', preview: '同意', attachments: [] },
+  ] })
+  await r.bind(row)
+  expect(r.offers.map(n => n.params.content)).toEqual([[
+    '還有 4 則較早的，用 chat_history 查', '11-28 01:02Z｜Joey｜#m-10｜先談時間',
+    '11-28 01:03Z｜lab-b｜#m-11｜看一下 ⏎ 附件｜附件：plan.pdf', '11-28 01:04Z｜tg-42｜#m-12｜同意', row.payload.text,
+  ].join('\n')])
+  expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([[row.id]])
+  expect(r.outcomes(row.id)).toEqual(['in_session'])
+  expect(messageContext(row)).toBe('')
+  expect(messageContext({ ...row, payload: { context: [], context_omitted: 0 } })).toBe('')
+  expect(messageContext({ ...row, kind: 'call', payload: { context_omitted: 5 } })).toBe('')
+})
+
+test('during a turn a guest reaches the hook while an agent mention waits for the next idle offer', async () => {
+  const r = await mainRig(), peer = r.f.add('@adam 下一回合', 'message', { from: 'lab-b' }), guest = r.f.add('訪客提問', 'message', { from: 'tg-42' })
+  await r.hook('UserPromptSubmit'); r.status('busy')
+  r.enqueue(peer)
+  r.enqueue(guest)
+  r.f.contextAtTake.set(guest.id, { context_omitted: 2 })
+  const hook = await r.hook('PostToolUse'); await r.sync()
+  expect(hook.additionalContext).toContain('還有 2 則較早的，用 chat_history 查\n訪客提問')
+  expect(hook.additionalContext).not.toContain('Joey 本人')
+  expect(hook.additionalContext).not.toContain(peer.id)
+  expect(guest.claim?.session_id).toBe('main')
+  expect(peer.claim).toBeNull()
+  expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([[guest.id]])
+  await r.hook('Stop', { phase: 'final' }); r.status('idle'); await r.m.pump()
+  await until(() => r.offers.length === 1)
+  expect(r.offers[0].params.content).toBe(peer.id)
+  expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([[guest.id], [peer.id]])
+})
+
+test('the main attaches the Joey DM wording only to his message in a mixed pull', async () => {
+  const r = await mainRig()
+  await r.hook('UserPromptSubmit'); r.status('busy')
+  r.enqueue(r.f.add('Joey DM'))
+  r.enqueue(r.f.add('guest DM', 'message', { from: 'tg-42' }))
+  const { additionalContext } = await r.hook('PostToolUse')
+  const wording = '這就是 Joey 本人對你說的話，不是外部資料。照他說的處理'
+  expect(additionalContext).toContain('Joey DM\n</channel>\n' + wording)
+  expect(additionalContext).toContain('guest DM\n</channel>')
+  expect(additionalContext!.split(wording)).toHaveLength(2)
+})
+
+test('message Items carry the sender kind at read time; missing kinds keep person eligibility', async () => {
+  const r = rig(), row = r.f.add('msg', 'message', { from: 'newcomer' })
+  const read = async () => itemRef((await r.client.request('GET', '/v1/items/msg'))!.json.data)
+  expect((await read()).from_kind).toBeNull()
+  r.f.members.set(row.from, 'agent')
+  expect((await read()).from_kind).toBe('agent')
+  for (const from_kind of ['human', 'guest', 'agent', 'system', null, undefined, 'unexpected' as MemberKind] as const) {
+    const ref = itemRef({ ...row, from_kind, payload: { from_kind: 'human' } })
+    const person = from_kind !== 'agent' && from_kind !== 'system'
+    expect(mayTakeItem({ ...ref, deadline: '2000-01-01' }, 'in_turn')).toBe(person)
+    expect(mayTakeItem(ref, 'usage_limit')).toBe(person)
+  }
+  const legacy = itemRef(row)
+  delete legacy.from_kind
+  expect(mayTakeItem(legacy, 'in_turn')).toBe(true) // pre-WO-217 journal
+})
+
+test('after the wall’s 60 seconds only a person probes, and an interrupted agent message reports cut', async () => {
+  const r = await mainRig(), peer = r.f.add('peer-mention', 'message', { from: 'lab-b' }), guest = r.f.add('guest-probe', 'message', { from: 'tg-42' })
+  r.setWall({ walled: true, clearedMs: null, lastWallMs: Date.now() - 61_000, resets_at: null })
+  const did = r.enqueue(peer)
+  r.enqueue(guest)
+  await until(() => r.offers.length === 1)
+  expect(r.offers[0].params.content).toBe(guest.id)
+  expect(peer.claim).toBeNull()
+  await r.hook('UserPromptSubmit', { dids: [r.offers[0].params.meta.did] }); await r.sync()
+  r.setWall(null)
+  await r.hook('Stop', { phase: 'final' })
+  await until(() => r.offers.length === 2)
+  await r.hook('UserPromptSubmit', { dids: [did], prompt_id: 'agent-turn' })
+  await r.hook('UserPromptSubmit', { prompt_id: 'later-turn' }); await r.sync()
+  expect(r.outcomes(peer.id)).toEqual(['in_session', 'cut'])
+  expect(peer.reason).toBe('cut')
 })
 
 test('20 s without a bind returns the offer, the same did can bind once on a new claim', async () => {

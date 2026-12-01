@@ -1,4 +1,5 @@
 import type { InboxItem } from '../onsen-items.ts'
+import type { ContextMessage, MemberKind } from '../onsen-client.ts'
 import type { ItemReport, Outcome } from '../onsen-receive.ts'
 
 const intermediate = new Set<Outcome>(['in_session', 'background', 'owed', 'stuck'])
@@ -11,6 +12,10 @@ const iso = (ms: number) => new Date(ms).toISOString()
 export function fakeItems() {
   let now = Date.now(), seq = 0, claimSeq = 0, owner = '', seen = 0
   const rows = new Map<string, Row>(), writes = new Map<string, Response>(), terminal = new Map<string, string>()
+  const members = new Map<string, MemberKind>([['adam', 'agent'], ['joey', 'human'], ['lab-b', 'agent'], ['tg-42', 'guest']])
+  const conversations = new Map<string, 'direct' | 'group' | 'channel'>()
+  const aliases = new Map<string, Array<{ client: string; scope: string; client_ref: string }>>()
+  const contextAtTake = new Map<string, { context?: ContextMessage[]; context_omitted?: number }>()
   const calls: Array<{ path: string; query: URLSearchParams; body: any; key: string | null }> = []
   const issued = new Set<string>(), reports = new Set<string>()
   const refusals = new Map<string, number[]>()
@@ -35,9 +40,10 @@ export function fakeItems() {
   }
   const add = (id: string, kind = 'message', extra: Partial<Row> = {}): Row => {
     const number = ++seq
-    const payload = kind === 'message' ? { message_id: 'm' + number, conversation_id: 'conv', kind: 'text', from: 'joey',
+    const payload = kind === 'message' ? { message_id: 'm' + number, conversation_id: 'conv', kind: 'text', from: extra.from ?? 'joey',
       via: 'telegram', text: id, client: { name: 'telegram', chat: '1', msg_id: String(number), user_id: '1', user: 'Joey' }, sent_at: iso(now) } : { text: id }
-    const row: Row = { id, number, member: 'adam', from: 'joey', session_id: null, kind, refs: [], state: 'waiting', reason: null,
+    const row: Row = { id, number, member: 'adam', from: 'joey', get from_kind() { return members.get(this.from) ?? null },
+      session_id: null, kind, refs: [], state: 'waiting', reason: null,
       half_done: false, not_before: null, deadline: null, expires_at: null, failures: 0, released: false, version: 0, events: [], claim: null,
       message_id: kind === 'message' ? 'm' + number : null, action_id: null, call_id: null, mail_id: null,
       answered: null, response_message_ids: [], in_session_at: null, updated_at: iso(now), payload, ...extra }
@@ -55,8 +61,25 @@ export function fakeItems() {
     if (refused) return error(refused, 'fixture_refusal')
     expire()
     // Existing resources used by the real tg daemon alongside the Item API.
+    if (path === '/v1/members/adam/extension-records') {
+      if (!q.has('cursor')) return Response.json({ items: [
+        { collection: 'endpoints', member: 'adam', state: 'conflict', attributes: { username: 'other_bot', bot_id: '102' } },
+      ], next_cursor: 'page+2' })
+      if (q.get('cursor') !== 'page+2') return error(400, 'invalid_request')
+      return Response.json({ items: [
+        { collection: 'endpoints', member: 'adam', state: 'ok', attributes: { username: 'lab_a_bot', bot_id: '101' } },
+      ], next_cursor: null })
+    }
+    if (req.method === 'GET' && path.startsWith('/messages/')) {
+      const rows = aliases.get(path.slice('/messages/'.length))
+      return rows ? Response.json({ aliases: rows }) : error(404, 'not_found')
+    }
+    const member = /^\/v1\/members\/([^/]+)$/.exec(path)?.[1]
+    if (member && req.method === 'GET') return members.has(member) ? detail({ name: member, kind: members.get(member) }) : error(404, 'not_found')
     if (path.endsWith('/batch')) return Response.json({ results: (b.items ?? []).map(() => ({ id: ++seq })) })
     if (path === '/v1/conversations/by-chat/1') return detail({ id: 'conv', members: ['joey', 'adam'] })
+    const cid = /^\/v1\/conversations\/([^/]+)$/.exec(path)?.[1]
+    if (cid && req.method === 'GET') return conversations.has(cid) ? detail({ id: cid, kind: conversations.get(cid) }) : error(404, 'not_found')
     if (path === '/v1/messages' && req.method === 'POST') return detail({ id: String(++seq), delivery: 'sent' })
     if (path.endsWith('/observation') && b.connector === undefined) return detail({ name: 'adam', kind: 'agent' })
     if (path.endsWith('/commands')) return detail({ name: 'adam', kind: 'agent' })
@@ -95,7 +118,8 @@ export function fakeItems() {
         change(row, 'taken')
       }
       const waiting = [...rows.values()].filter(r => r.state === 'waiting')
-      answer = detail({ claim_id, items: given, waiting: waiting.length, next_not_before: waiting.map(r => r.not_before).filter(Boolean).sort()[0] ?? null })
+      const items = given.map(r => ({ ...r, payload: { ...r.payload, ...contextAtTake.get(r.id) } }))
+      answer = detail({ claim_id, items, waiting: waiting.length, next_not_before: waiting.map(r => r.not_before).filter(Boolean).sort()[0] ?? null })
     } else if (path === '/v1/members/adam/observation' && req.method === 'PUT') {
       if (!Array.isArray(b.held_item_ids)) return error(400, 'invalid_request')
       for (const id of b.held_item_ids) { const r = rows.get(id); if (r?.claim?.connector === connector) r.claim.expires_at = iso(now + 45_000) }
@@ -135,7 +159,7 @@ export function fakeItems() {
     if (delayTake && path === base + '/take') await Bun.sleep(delayTake)
     return answer
   } })
-  return { base: 'http://127.0.0.1:' + server.port, refusals, rows, calls, history, add, change, now: () => now,
+  return { base: 'http://127.0.0.1:' + server.port, rows, members, conversations, aliases, contextAtTake, refusals, calls, history, add, change, now: () => now,
     advance(ms: number) { now += ms; expire() }, mode(status: number) { mode = status }, down(on: boolean) { unavailable = on },
     holdReports(on: boolean) { holdReports = on }, delayTake(ms: number) { delayTake = ms }, stop() { for (const wake of waiters) wake(); return server.stop(true) } }
 }

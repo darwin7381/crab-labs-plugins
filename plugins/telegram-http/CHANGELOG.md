@@ -1,3 +1,27 @@
+## 1.59.31 — 2026-12-01（車道回合結束判定）
+
+- 主回合只隨 final Stop、StopFailure、可歸屬的 transcript 中斷標記、下一個 prompt 或 session／程序結束而結算。原 PID 與 session 仍在且終止 hook 漏送時，件繼續綁在原 prompt，沿用「疑似卡死」告警。連續 idle 和畫面上的 Interrupted 都不會觸發重交。
+- Esc 核對主 transcript 的追加位置、sessionId、promptId 與中斷紀錄形狀。原 prompt 再出現 hook 或 transcript 活動時記一行 `reopened:`，保留原件與 Onsen claim。新的訊息照常喚醒主線，舊件等確認是不同 prompt 才隨交接送入。
+
+## 1.59.30 — 2026-12-01 (connector /model)
+
+- 主對話在跑回合時，若等待或驗證切換逾時，回覆「已記下」並附上「⚡ 立即執行」。按下後在原主對話直接切換。未按時，supervisor 下次啟動會使用記下的模型。主對話 idle 時直接切換失敗，仍會強制重開。
+- 驗證會比對送出前後的畫面。同一句「Set model to …」再次出現時，新的一行也能確認切換。
+
+## 1.59.29 — 2026-12-01 (connector /model)
+
+- 連接器收到有效的 `/model` 選擇，先寫入 `.cc-agent.json`，再嘗試直接切換。回合進行中仍可等待或按「立即執行」。同一主對話在送出指令後顯示符合目標的「Set model to …」，或 transcript 提供原有的成功紀錄，就回報已切換。
+- 設定檔寫入成功後，主對話離線時立即回「已記下」。主對話無法唯一辨識，或直接切換失敗時，連接器使用這隻 agent 的 `/restart` 流程，讓 supervisor 用記下的模型啟動。若設定檔寫入失敗，連接器只嘗試直接切換，並在結果中說明寫檔原因與重開後的影響。Roamer 的 `/model` 維持原有流程。
+
+## 1.59.28 — 2026-12-01 (WO-217: Onsen group conversations with several people and agents)
+
+- **GB1.** Each bot forwards every group message its allowlist admits. Every write includes `mentions` as Telegram account strings (`@username` or decimal user ID), with `[]` for an unmentioned message. Bots share a write key across a group, keep their own Telegram message aliases, and only the first successful writer adds 👀.
+- **GB2.** The speaking agent’s bot sends its message. The receiving agent’s bot draws its receipt using its own alias. Bots in the same group share Telegram topic mappings.
+- **GC1.** The connector delivers unread context and the current message together, oldest first. Agent messages wait for idle, and group replies carry the conversation ID. A group command requires the owner to address the carrying bot. A waiting control’s ⚡ 立即執行 button belongs to the original sender and can be used once.
+- Onsen assigns group acknowledgments through the bridge feed. The assigned bot reacts once on its own message number and preserves an earlier in-session reaction across restarts. Direct messages still acknowledge a fresh write.
+- Pulled and claimed conversations retain the sending agent’s member name and use peer routing with the conversation context. When the member directory cannot resolve a missing sender kind, the connector logs it and preserves person delivery, including Telegram user IDs and mid-turn messages. On startup each bot checks its membership in configured groups and groups known from message aliases. Group replies use the receiving bot’s chat-scoped Telegram number, falling back to the Onsen message ID.
+- Needs Onsen 0.42.6 and the bridge at 752f5ba (Epeius: prod 0.42.6 `0b13116` 2026-11-30 21:13:20Z; bridges on all three machines 21:14–21:15Z). Accepted by Chiron, second round (mesh 16511). Daemon wave; no TUI restart.
+
 ## 1.59.27 — 2026-11-30 (open-work-stop, second version: a due next_check wakes the main once)
 
 - **A waiting Task whose `next_check` has passed wakes an idle main once** (Chiron #201760; Nestor #201757: the first version cut sandwich-duke's fully idle minutes 370 → 194, Nestor's 173 → 63; what was left was Tasks with `blocked_on` + `next_check` whose time came and nothing woke the main; `open-work-stop-2` 1c81705…ed02327 by codex). Same switch, `LANES_OPEN_WORK_STOP`; nothing changes for agents not on it. While the main is idle (no turn, no background Agent, not walled), its Tasks are read every 30 s; each `pending` / `in_progress` Task with `metadata.blocked_on` and a past ISO `metadata.next_check` is handed to the main once per `(task id, next_check value)` (kept in state across restarts; a new `next_check` value is a new check), several due at once in one item, through the existing hand-over wake (`decideWake` once, an Onsen wake row `wake:hand/task-next-check`). Words (Chiron, verbatim): 「〔你 Task #{N}「{標題}」的 next_check（{HH:MM} UTC）到了。看它在等的那件事好了沒：好了就接著做；還沒好，就把 next_check 改到下一次該看的時間。〕」; several: one line each `#{N}「{標題}」（{HH:MM}）`, the two sentences once.

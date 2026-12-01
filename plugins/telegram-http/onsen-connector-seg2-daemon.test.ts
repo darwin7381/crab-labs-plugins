@@ -54,6 +54,7 @@ beforeAll(async () => {
   const r = tm('new-session', '-d', '-s', pane, '-x', '120', '-y', '30', 'cat')
   if (r.status !== 0) throw new Error(`tmux: ${r.stderr}`)
   onsen = startOnsenStandin({ [CRED.k]: 'k', [CRED.n]: 'n' }, await freePort())
+  onsen.st.botUsername = 'fixture_bot'
   onsen.st.version.k = '0.35.8'; onsen.st.version.n = '0.35.8'
   onsen.st.bridge.k = { on: true, delayMs: 50, next: 3000 }
   writeFileSync(join(root, 'cred-k'), CRED.k + '\n'); writeFileSync(join(root, 'cred-n'), CRED.n + '\n')
@@ -295,3 +296,21 @@ test('8. no owner (no ONSEN_OWNER, access.json maps to no member): one error lin
   expect(n.log().split('\n').filter(l => l.includes('has no owner: ONSEN_OWNER is not set')).length).toBe(1)
   expect(apiN.calls).toEqual([]); expect((await health(n)).connector.bot_api_refused).toEqual({})
 })
+
+test('the owner’s addressed group /clear reaches the registered main once across redelivery', async () => {
+  const chat = '-10042', file = join(clearDaemon.stateDir, 'access.json')
+  const access = JSON.parse(readFileSync(file, 'utf8'))
+  writeFileSync(file, JSON.stringify({ ...access, groups: { ...access.groups, [chat]: { allowFrom: [String(JOEY)] } } }))
+  const typed = join(clearDir, 'typed')
+  const before = existsSync(typed) ? readFileSync(typed, 'utf8') : ''
+  const actions = new Set(onsen.actions.keys())
+  const message = cmd(2092, '/clear@FIXTURE_BOT')
+  message.client.chat = chat
+  message.conversation_id = onsen.conv(chat)
+  expect((await hand(clearDaemon, message, 92)).json.handled_here).toBe(true)
+  expect((await hand(clearDaemon, message, 92)).json.duplicate).toBe(true)
+  expect(readFileSync(typed, 'utf8').slice(before.length)).toBe('/clear\n')
+  expect(made('k', a => !actions.has(a.id))).toMatchObject([
+    { assignees: ['joey'], body: { text: expect.stringContaining('主對話已清除') } },
+  ])
+}, 30000)
