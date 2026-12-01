@@ -115,7 +115,7 @@ plugins/telegram-http/onsen-wake.ts::decided_by: row.decided_by === 'new'
 plugins/telegram-http/server.ts::wakeFactsOf(body as unknown as Record<string, unknown>)
 plugins/telegram-http/lanes.ts::export function mainNowWords
 plugins/telegram-http/onsen-status.ts::backgroundAgents(sid: string | null)
-plugins/telegram-http/lanes-main.ts::function statusIdle(isIdle: boolean
+plugins/telegram-http/lanes-main.ts::function checkTranscript(): boolean {
 plugins/telegram-http/lanes-wake-rules.json::"id": "peer-no-reply"
 plugins/telegram-http/lanes-main.ts::export const INTERRUPTED_LINE = '〔這一則你做到一半被中斷了
 plugins/telegram-http/lanes-main.ts::const heldCut = (r: Row): boolean
@@ -378,7 +378,7 @@ plugins/telegram-http/test-fixtures/no-telegram-probe.ts::must not be loaded by 
 # requeue lines replaced (endGen's gen_end, sessionStart's session_start) held no canary. Added so a stale copy cannot bring "gen changed = re-offer all" back,
 # nor the first 1.59.1's "output = done" (Chiron mesh-13184: output already there = an interrupted turn's, holdCut; a dead process's cut item goes alone too).
 plugins/telegram-http/lanes-main.ts::function settle(g: Row, rs: Row[], why: string)
-plugins/telegram-http/lanes-main.ts::const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && b.source === 'compact'
+plugins/telegram-http/lanes-main.ts::const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && b.source === 'compact'
 plugins/telegram-http/lanes-main.ts::function failTurn(g: Row, p: string, err: string)
 plugins/telegram-http/lanes-main.ts::function holdCut(r: Row, by: string, output: string, cuts?: number)
 plugins/telegram-http/lanes-main.ts::(r.kind !== 'joey' || !!r.cut_by)
@@ -390,7 +390,7 @@ plugins/telegram-http/lanes.ts::function mainCannotAct(): boolean
 # WO-200 (1.59.2): a person's message reaches a walled main; a refused one is reported blocked; a delayed Call is checked against Onsen first
 plugins/telegram-http/lanes-main.ts::function wallDelivery(
 plugins/telegram-http/lanes-main.ts::return wall.person && r.kind === 'joey' && !refused
-plugins/telegram-http/lanes-main.ts::if (wake === 'wall-clear' || (wake === 'person' && wallDelivery().person)) wallWakePending = true
+plugins/telegram-http/lanes-main.ts::if (wake === 'interruption' || wake === 'wall-clear' || (wake === 'person' && wallDelivery().person)) pumpPending = true
 # WO-204 part 2 (1.59.4)
 plugins/telegram-http/lanes-main.ts::ready.filter(r => (!heldCut(r) || releasedCut(r))
 # WO-205 (1.59.5)
@@ -406,3 +406,4 @@ plugins/telegram-http/lanes-main.ts::undelivered_since: previous?.undelivered_si
 # WO-215: SessionEnd reasons clear/resume keep the gen (the process goes on); /resume switches by session id
 plugins/telegram-http/lanes-main.ts::new Set(['clear', 'resume'])
 plugins/telegram-http/channel-bot-control.ts::await tmuxSendKeys(`/resume ${sessionId}`, tmuxName)
+plugins/telegram-http/lanes-main.ts::lanes: reopened: main gen
