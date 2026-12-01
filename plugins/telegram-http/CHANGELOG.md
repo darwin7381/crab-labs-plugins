@@ -1,3 +1,9 @@
+## 1.59.32 — 2026-12-01（Mac mini 換網路後恢復連線，Chiron #201867）
+
+- Telegram、Onsen 和 BTCC 依服務位址分開管理 HTTP 連線。連續三次傳輸失敗後，新請求改用新連線池。已送出的編輯與進行中的輪詢保有各自的期限。inbox 在逾時後自行重試，收到回應後繼續收件與 ACK。
+- 傳送失敗會在 daemon log 留下工具、目的地與錯誤原因。Onsen 已接受訊息但未回傳編號時，連接器會回報已接受並提示勿重送。
+- 新增 npm 依賴 `undici`，鎖定版本 **6.21.3**。更新後，每份 checkout 都要在 `plugins/telegram-http` 下執行 `bun install --frozen-lockfile`，再重啟使用該份程式碼的 daemon。
+
 ## 1.59.31 — 2026-12-01（車道回合結束判定）
 
 - 主回合只隨 final Stop、StopFailure、可歸屬的 transcript 中斷標記、下一個 prompt 或 session／程序結束而結算。原 PID 與 session 仍在且終止 hook 漏送時，件繼續綁在原 prompt，沿用「疑似卡死」告警。連續 idle 和畫面上的 Interrupted 都不會觸發重交。
