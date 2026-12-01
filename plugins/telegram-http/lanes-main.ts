@@ -188,6 +188,13 @@ export function createMain(E: MainEnv) {
   let cur: string | null = null                           // the live gen (id = pid as text)
   let registryGap: { since: number; told: boolean } | null = null
   let registryAlertOpen: boolean | null = null              // WO-205: the registry alert is open; null = not known since this daemon started
+  type TurnCursor = { turn_mark: ReturnType<typeof turnMark>; interrupted_uuid: string | null; turn_since: number }
+  const cursors = new WeakMap<Row, TurnCursor>() // volatile read position for each gen's current turn
+  function startCursor(g: Row, marker: string | null = null): TurnCursor {
+    const cursor = { turn_mark: turnMark(g.transcript_path), interrupted_uuid: marker, turn_since: Date.now() }
+    cursors.set(g, cursor)
+    return cursor
+  }
   const lastEventAt = new Map<string, number>()          // gen → ms of its last hook event (silence = the stuck rule)
   const toolBound = new Map<string, number>()            // gen → ms the open tool may stay silent: its own declared timeout (0 = it declares none)
   const pendingEnd = new Map<string, EndReason>()        // gen → why it is about to end (asked: /restart; replaced: /main renew)
@@ -223,9 +230,8 @@ export function createMain(E: MainEnv) {
     if (g) {
       cur = g.id
       lastEventAt.set(g.id, Date.now())
-      // Adopt a pre-1.59.31 open turn at today's EOF, before the first poll.
-      if (g.state === 'in_turn' && g.transcript_path && !g.turn_mark)
-        setMain(g, 'in_turn', { turn_mark: turnMark(g.transcript_path), turn_since: Date.now() })
+      // A restart observes only records appended after this daemon started.
+      if (g.state === 'in_turn' || g.interrupted_prompt) startCursor(g, g.interrupted_uuid)
     }
     // A previous daemon may have collected a batch notice in the last minute before the upgrade.
     const notice = latestMain()?.undelivered_notice
@@ -842,7 +848,7 @@ export function createMain(E: MainEnv) {
       else if (!r.fail_released) { J().write('msg', r.id, 'queued', { reason: 'stop_failure_cap', ...back, fails, fail_retry_at: null }); parked.push(r) }
       else { closeItem(r, { reason: 'stop_failure_gave_up', fails, gen: null }); closed.push(r) }
     }
-    setMain(g, 'idle', { error: err, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: bareCut(g, rs, err, now) })
+    setTurn(g, 'idle', { error: err, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: bareCut(g, rs, err, now) })
     const waiting = items(r => r.state === 'queued' && typeof r.reason === 'string' && r.reason === `stop_failure:${err}` && Number(r.fail_retry_at ?? 0) > now)
     E.log('info', `lanes: main gen ${g.id}: turn ${p || '(none)'} ended in StopFailure ${err}: ${itemCount(waiting)} item(s) wait ${Math.round(backoff(err, 0) / 1000)} s or the next good turn, ${itemCount(parked)} parked at the cap (${MAIN_FAIL_MAX}), ${itemCount(closed)} closed, ${itemCount(held)} the model had answered held as an interrupted turn's`)
     if (parked.length) {
@@ -873,6 +879,9 @@ export function createMain(E: MainEnv) {
     return ACCOUNT_WALL.has(why) ? { at, why } : { at, why, retry_at: at + backoff(why, 0) }
   }
   function setMain(g: Row, state: MainPhase, fields: Record<string, unknown> = {}): void { J().write('main', g.id, state, fields) }
+  function setTurn(g: Row, state: MainPhase, fields: Record<string, unknown>): void {
+    setMain(g, state, { ...cursors.get(g), ...fields })
+  }
   function endGen(g: Row, why: EndReason): void {
     if (g.state === 'gone') return
     if (g.interrupted_prompt) cutTurn(g, g.interrupted_prompt)
@@ -888,6 +897,7 @@ export function createMain(E: MainEnv) {
       ? bareCut(g, rs.filter(r => !r.prompt_id || r.prompt_id === g.prompt_id), 'gen_end') : undefined
     const { back, capped } = settle(g, rs, 'gen_end')
     setMain(g, 'gone', { interrupted_prompt: null, end_reason: why, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: cutFact })
+    cursors.delete(g)
     if (cur === g.id) cur = null
     pendingEnd.delete(g.id); lastEventAt.delete(g.id); work.delete(g.id)
     if (stuck?.gen === g.id && !stuck.undelivered) stuck = null              // 002w (E): what nobody could take is still waiting: that episode goes on
@@ -914,8 +924,9 @@ export function createMain(E: MainEnv) {
       if (g.interrupted_prompt || g.prompt_id) cutTurn(g, g.interrupted_prompt || g.prompt_id)
       outputs.clear(); calls.clear(); openTools.delete(g.id)
       starts.set(g.id, { prompt, at: new Date().toISOString(), prev: starts.get(g.id)?.at ?? null })
-      setMain(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null, interrupted_uuid: null,
-        interrupt_wake: null, ended_by: null, turn_since: Date.now(), turn_mark: turnMark(g.transcript_path) })
+      startCursor(g)
+      setTurn(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null,
+        interrupt_wake: null, ended_by: null })
     }
     const ids = new Set((dids ?? []).flatMap(d => String(d).split(',')).map(s => s.trim()).filter(Boolean))
     // A new prompt takes the outstanding offer. A continuing prompt can take a fresh offer only if it names it.
@@ -932,8 +943,9 @@ export function createMain(E: MainEnv) {
    *  what that Stop closed is bound to it again. An item offered in the gap is not this turn's: it opens its own prompt (beginTurn). */
   function continueTurn(g: Row, prompt: string): void {
     E.itemReceiver?.()?.claims.continued(prompt)
-    setMain(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null, interrupted_uuid: null, interrupt_wake: null,
-      ended_by: null, turn_since: Date.now(), turn_mark: turnMark(g.transcript_path) })
+    startCursor(g)
+    setTurn(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null, interrupt_wake: null,
+      ended_by: null })
     const back = items(r => r.state === 'done' && r.gen === g.id && r.prompt_id === prompt)
     for (const r of back) { J().write('msg', r.id, 'bound', { reason: 'turn_continued' }); try { E.undone(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: undone hook ${r.id}: ${e}`) } }
     E.log('info', `lanes: main gen ${g.id}: turn ${prompt} went on after its Stop (another Stop hook held it); ${back.length} item(s) bound again`)
@@ -969,26 +981,30 @@ export function createMain(E: MainEnv) {
     lastEventAt.set(g.id, Date.now())
     if (stuck && !stuck.undelivered && stuck.gen === g.id) { stuck = null; E.tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck') }
     if (b.sub) return {}                                                    // in an open turn: a sign of life (and the all-clear), nothing else
+    const cursor = cursors.get(g) ?? startCursor(g, g.interrupted_uuid)
     if (b.transcript_path && b.transcript_path !== g.transcript_path) {
-      setMain(g, g.state as MainPhase, { transcript_path: b.transcript_path, turn_mark: turnMark(b.transcript_path) })
+      cursor.turn_mark = turnMark(b.transcript_path)
+      setMain(g, g.state as MainPhase, { transcript_path: b.transcript_path, turn_mark: cursor.turn_mark })
     }
     const p = String(b.prompt_id ?? '')
     if (p && ev !== 'SessionEnd' && g.interrupted_prompt === p) reopen(g, p, ev, turnMark(g.transcript_path))
     else if (p && g.prompt_id === p) {
       // A marker already on disk before this hook cannot cut the turn on the next poll.
       const mark = turnMark(g.transcript_path)
-      if (mark?.size !== g.turn_mark?.size || mark?.ino !== g.turn_mark?.ino || mark?.path !== g.turn_mark?.path)
-        setMain(g, g.state as MainPhase, { turn_mark: mark, turn_since: Date.now() })
+      const previous = cursor.turn_mark
+      if (mark?.size !== previous?.size || mark?.ino !== previous?.ino || mark?.path !== previous?.path)
+        cursor.turn_since = Date.now()
+      cursor.turn_mark = mark
     }
     if (E.openWorkStop && b.task_list_id !== undefined && (!b.session_id || b.session_id === g.session_id)) {
       const list = taskListId(g.session_id, b.task_list_id)
-      if (list !== g.task_list_id) J().write('main', g.id, g.state, { task_list_id: list })
+      if (list !== g.task_list_id) setTurn(g, g.state as MainPhase, { task_list_id: list })
     }
     if (heldStop) {
-      if (!g.stop_held) setMain(g, 'in_turn', { stop_held: true })
+      if (!g.stop_held) setTurn(g, 'in_turn', { stop_held: true })
       return {}
     }
-    if (g.stop_held) setMain(g, g.state as MainPhase, { stop_held: null })
+    if (g.stop_held) setTurn(g, g.state as MainPhase, { stop_held: null })
     // WO-201 (mesh-13196): before this event binds or pulls anything, the items already bound to this prompt get M2's own output fact (noteOutput)
     if (p && (ev === 'PreToolUse' || ev === 'PostToolUse' || ev === 'Stop')) noteOutput(g, p, ev)
     switch (ev) {
@@ -1009,18 +1025,18 @@ export function createMain(E: MainEnv) {
         const row = J().get('main', g.id)!
         const reminder = [E.openWorkStop ? OPEN_WORK_REMINDER : '', got.length ? renderPulled(got) : ''].filter(Boolean).join('\n')
         if (row.rules_shown === row.session_id) return reminder ? { additionalContext: reminder } : {}
-        setMain(row, row.state as MainPhase, { rules_shown: row.session_id })
+        setTurn(row, row.state as MainPhase, { rules_shown: row.session_id })
         const context = E.context(E.agent, String(row.session_id))
         return withMailbox({ additionalContext: reminder ? `${context}\n${reminder}` : context })
       }
       case 'PreCompact': {
         const row = J().get('main', g.id)!
-        if (row.rules_shown) setMain(row, row.state as MainPhase, { rules_shown: null })    // the compacted conversation needs the rules again
+        if (row.rules_shown) setTurn(row, row.state as MainPhase, { rules_shown: null })    // the compacted conversation needs the rules again
         return {}
       }
       case 'PreToolUse': {
         if (!p) return {}
-        beginTurn(g, p); setMain(J().get('main', g.id)!, 'in_turn', { tool_open: String(b.tool_name ?? 'tool') })
+        beginTurn(g, p); setTurn(J().get('main', g.id)!, 'in_turn', { tool_open: String(b.tool_name ?? 'tool') })
         // WO-148 (item 3; lab: the hook sent tool_input only for a btcc-receipt Bash): the hook's tool_brief, the field the call is about (lanes.ts masks it)
         openTools.set(g.id, { name: String(b.tool_name ?? 'tool'), input: b.tool_brief ?? b.tool_input ?? null, at: new Date().toISOString() })
         toolBound.set(g.id, Number(b.tool_timeout_ms) > 0 ? Math.round(Number(b.tool_timeout_ms) * 1.25) : 0)   // the tool's own bound, with a margin
@@ -1048,7 +1064,7 @@ export function createMain(E: MainEnv) {
         if (/(__reply|__send_to_agent)$/.test(n) && b.tool_input?.text) (outputs.get(p) ?? outputs.set(p, []).get(p)!).push({
           to: String(b.tool_input.to ?? (n.endsWith('__reply') ? 'Joey' : '')), reply_to: String(b.tool_input.reply_to ?? ''), text: String(b.tool_input.text) })
         { const list = calls.get(p) ?? calls.set(p, []).get(p)!; list.push({ name: n, input: b.tool_input ?? {}, result: String(b.tool_response ?? ''), error: !!b.tool_error }); if (list.length > 40) list.shift() }
-        setMain(J().get('main', g.id)!, 'in_turn', { tool_open: null }); openTools.delete(g.id)
+        setTurn(J().get('main', g.id)!, 'in_turn', { tool_open: null }); openTools.delete(g.id)
         try { E.toolDone?.(n, b.tool_input ?? {}, String(b.tool_response ?? ''), !!b.tool_error) } catch (e) { E.log('warn', `lanes: toolDone ${n}: ${e}`) }
         const mp = pullable(g) ? mentionsNow() : null                                       // WO-181: only when something is pulled now
         const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
@@ -1063,7 +1079,7 @@ export function createMain(E: MainEnv) {
             const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
             if (currentGen() !== g || g.state !== 'in_turn' || g.prompt_id !== p) return {}
             if (got.length) {
-              setMain(g, 'in_turn', { stop_held: true })
+              setTurn(g, 'in_turn', { stop_held: true })
               return { block: '這一輪先不要結束。' + renderPulled(got) }
             }
           }
@@ -1080,13 +1096,13 @@ export function createMain(E: MainEnv) {
             const owed = E.mainOwed(t.events)
             if (owed.length) {
               for (const r of t.items) if (r.onsen_items && owed.some(o => o.id === r.event)) E.itemReceiver?.()?.report(r.onsen_items, 'owed')
-              setMain(gen, 'in_turn', { stop_held: true, owed_hold: p, owed_events: owed.map(o => o.id) })
+              setTurn(gen, 'in_turn', { stop_held: true, owed_hold: p, owed_events: owed.map(o => o.id) })
               const reason = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
               return { block: openWork ? `${reason}\n${openWork}` : reason }
             }
           }
           if (openWork) {
-            setMain(gen, 'in_turn', { stop_held: true })
+            setTurn(gen, 'in_turn', { stop_held: true })
             return { block: openWork }
           }
           const its = t.carried ? [] : t.items.filter(r => r.state === 'bound').map(aidItem), w = t.carried ? work.get(g.id) : undefined
@@ -1109,7 +1125,7 @@ export function createMain(E: MainEnv) {
         const was = J().get('main', g.id)!, since = was.wall_since as string | undefined, wmenu = was.wall_menu as string | undefined
         openTools.delete(g.id)
         finalStops++
-        setMain(was, 'idle', { prompt_id: null, tool_open: null, error: null, stopped_prompt: p, cut_turn: null, resume_sent: null, ...(since ? { wall_since: null, wall_refused_at: null, wall_clear_at: null, kind: null, wall_menu: null } : {}) })
+        setTurn(was, 'idle', { prompt_id: null, tool_open: null, error: null, stopped_prompt: p, cut_turn: null, resume_sent: null, ...(since ? { wall_since: null, wall_refused_at: null, wall_clear_at: null, kind: null, wall_menu: null } : {}) })
         if (since) {
           const n = items(r => queuedForOffer(r, was) && (!heldCut(r) || accountCut(r))).length
           E.tellJoey(`主線恢復了。這次從 ${hhmmTaipei(Date.parse(since))}（台北）起不能用模型。${n ? `保留的 ${n} 則訊息等著交給它。` : ''}${wmenu ? `期間${wmenu}` : ''}`, 'main-wall-down')
@@ -1145,7 +1161,7 @@ export function createMain(E: MainEnv) {
         if (p) outputs.delete(p)
         const cur = J().get('main', g.id)!
         const first = !cur.wall_since
-        setMain(cur, 'walled', { kind: err, error: err, prompt_id: null, tool_open: null, stopped_prompt: null, wall_since: cur.wall_since ?? new Date().toISOString(), wall_refused_at: Date.now(), wall_clear_at: null,
+        setTurn(cur, 'walled', { kind: err, error: err, prompt_id: null, tool_open: null, stopped_prompt: null, wall_since: cur.wall_since ?? new Date().toISOString(), wall_refused_at: Date.now(), wall_clear_at: null,
           cut_turn: bareCut(cur, back, err) })
         if (first) E.tellJoey(`主線${WALL_WORD[err] ?? '模型無法使用'}（原文：${String(b.reason ?? err).slice(0, 200)}）。給主線的 ${items(r => r.state === 'queued' && owed(r)).length} 則訊息先保留，一件都沒有丟；之後主線一能用就交給它，恢復時我會告訴你。主線要等額度重置、換帳號或換模型才會再動。車道照常處理警報與同事的事。`, 'main-wall-up')
         return {}
@@ -1161,7 +1177,7 @@ export function createMain(E: MainEnv) {
         if (SESSION_SWITCH.has(String(b.reason ?? ''))) {
           if (g.interrupted_prompt) cutTurn(g, g.interrupted_prompt)
           if (g.prompt_id) tellCut(settle(g, unsettled(g, g.prompt_id), 'session_start').capped, 'session_start')
-          if (g.prompt_id || g.interrupted_prompt) setMain(g, 'starting', { session_ended: true, prompt_id: null,
+          if (g.prompt_id || g.interrupted_prompt) setTurn(g, 'starting', { session_ended: true, prompt_id: null,
             tool_open: null, stopped_prompt: null, interrupted_prompt: null, ended_by: 'interrupted' })
           return {}
         }
@@ -1200,6 +1216,7 @@ export function createMain(E: MainEnv) {
     let capped: Row[] = []
     // another session in the same process while a turn was open (a /clear, a /resume): the turn is over; its items are settled as at a gen's end
     if (same && same.state === 'in_turn' && same.prompt_id && !goesOn) capped = settle(same, items(r => (r.state === 'offered' || r.state === 'bound') && r.gen === same.id && r.prompt_id === same.prompt_id), 'session_start').capped
+    if (same && !goesOn) cursors.delete(same)
     const id = String(pid)
     offersHeldUntil = 0                                                     // WO-215 (3): the process has its next session; a switch's hold is over
     if (b.source === 'clear') work.delete(id)                               // 002w (B, 24a): the new session never saw that work
@@ -1266,29 +1283,31 @@ export function createMain(E: MainEnv) {
   function reopen(g: Row, prompt: string, evidence: string, mark: ReturnType<typeof turnMark>): void {
     lastEventAt.set(g.id, Date.now())
     // M1 retained the original bindings, including bound_at, via_pull and the live Onsen claims.
-    setMain(g, 'in_turn', { prompt_id: prompt, interrupted_prompt: null, ended_by: null, interrupt_wake: null,
-      tool_open: g.interrupted_tool ?? null, turn_since: Date.now(), turn_mark: mark })
+    const cursor = cursors.get(g) ?? startCursor(g, g.interrupted_uuid)
+    cursor.turn_mark = mark
+    cursor.turn_since = Date.now()
+    setTurn(g, 'in_turn', { prompt_id: prompt, interrupted_prompt: null, ended_by: null, interrupt_wake: null,
+      tool_open: g.interrupted_tool ?? null })
     E.log('info', `lanes: reopened: main gen ${g.id} prompt ${prompt} continued (${evidence}); original bindings retained`)
   }
 
-  /** Tail the registered main independently of the screen. Journal the byte boundary with the edge so
-   * daemon restarts and partial JSONL writes cannot turn an old marker into a new interruption. */
+  /** Tail complete rows in memory. Only an interruption or a reopen adds a journal row here. */
   function checkTranscript(): boolean {
     const g = currentGen()
     const p = g?.state === 'in_turn' ? g.prompt_id : g?.state === 'idle' ? g.interrupted_prompt : null
     if (!g || !p || !g.transcript_path) return false
-    const { mark, signal, uuid } = turnAppend(g.turn_mark, g.transcript_path, g.session_id, p, g.interrupted_uuid, g.turn_since)
+    const cursor = cursors.get(g) ?? startCursor(g, g.interrupted_uuid)
+    const { mark, signal, uuid } = turnAppend(cursor.turn_mark, g.transcript_path, g.session_id, p, cursor.interrupted_uuid ?? undefined, cursor.turn_since)
+    cursor.turn_mark = mark
+    if (signal === 'interrupted') cursor.interrupted_uuid = uuid ?? null
     if (signal === 'interrupted' && g.state === 'in_turn') {
-      setMain(g, 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null, stop_held: null, ended_by: 'interrupted',
-        interrupted_prompt: p, interrupted_at: Date.now(), interrupted_uuid: uuid, interrupted_tool: g.tool_open ?? null,
-        interrupt_wake: null, turn_mark: mark })
+      setTurn(g, 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null, stop_held: null, ended_by: 'interrupted',
+        interrupted_prompt: p, interrupted_at: Date.now(), interrupted_tool: g.tool_open ?? null, interrupt_wake: null })
       E.log('info', `lanes: main gen ${g.id} prompt ${p}: transcript interruption; holding its items for the next turn`)
       void pump('interruption')
       return true
     }
     if (signal === 'activity' && g.interrupted_prompt === p) reopen(g, p, 'transcript', mark)
-    else if (mark?.size !== g.turn_mark?.size || mark?.ino !== g.turn_mark?.ino || mark?.path !== g.turn_mark?.path)
-      setMain(g, g.state as MainPhase, { turn_mark: mark, ...(signal === 'interrupted' ? { interrupted_uuid: uuid ?? null } : {}) })
     return false
   }
   /** the untaken notice (an idle gen that does not take what it is given): one sentence, the stuck rule's and WO-157c's */

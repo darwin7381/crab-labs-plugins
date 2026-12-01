@@ -168,6 +168,45 @@ test('an offer nobody took: the lease retries only the fresh lead; the old paylo
   expect(b.row(a).state).toBe('bound')
 })
 
+test('300 transcript appends write main rows only at turn boundaries', async () => {
+  const b = await bench(), p = 'busy'
+  const mainRows = () => readFileSync(b.E.journal.path, 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line)).filter(row => row.rec === 'main')
+  const before = mainRows().length
+  await b.hook('UserPromptSubmit', { prompt_id: p })
+  for (let n = 0; n < 300; n++) {
+    appendRow(b.transcript, { type: 'assistant', sessionId: SID, promptId: p, uuid: String(n) })
+    expect(b.M.checkTranscript()).toBe(false)
+  }
+  expect(mainRows().length - before).toBe(1)
+  appendRow(b.transcript, { type: 'assistant', sessionId: SID, promptId: p, uuid: 'before-hook' })
+  await b.hook('PreToolUse', { prompt_id: p, tool_name: 'Read' })
+  b.esc(p)
+  appendRow(b.transcript, { ...interruptRow(SID, p), uuid: 'latest-marker' })
+  expect(b.M.checkTranscript()).toBe(false)
+  appendRow(b.transcript, { type: 'assistant', sessionId: SID, parentUuid: 'latest-marker' })
+  b.M.checkTranscript()
+  const edges = mainRows().slice(before)
+  expect(edges.map(row => row.state)).toEqual(['in_turn', 'in_turn', 'idle', 'in_turn'])
+  expect(edges[1].turn_mark.size).toBeGreaterThan(edges[0].turn_mark.size)
+  expect(edges[2].ended_by).toBe('interrupted')
+  expect(edges[3].turn_mark.size).toBeGreaterThan(edges[2].turn_mark.size)
+})
+
+test('restart takes EOF even when an open turn has an older journal mark', async () => {
+  const b = await bench(), p = 'before-restart'
+  await b.hook('UserPromptSubmit', { prompt_id: p })
+  appendRow(b.transcript, interruptRow(SID, p))
+  const journal = new Journal(b.E.journal.path)
+  journal.load()
+  const restored = createMain({ ...b.E, journal })
+  restored.initMain()
+  expect(restored.checkTranscript()).toBe(false)
+  expect(restored.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
+  appendRow(b.transcript, interruptRow(SID, p))
+  expect(restored.checkTranscript()).toBe(true)
+})
+
 test('sandwich-master gen 22678 at 12:50:01, :16, :32Z keeps ho-08734f in the same running turn', async () => {
   const base = Date.parse('2026-11-30T12:50:00Z'), p = 'f8fe35f0-f759-4e44-ad50-4f8b50910783'
   setSystemTime(base - 10_000)

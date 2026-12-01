@@ -154,7 +154,8 @@ prompt whose Stop made it idle (a later event of that prompt re-opens the turn; 
 `owed_events` (002q): the turn that the Stop check held because it still owed Joey a line, and those events (see "The main's Stop" below).
 
 A blocked Stop sets `stop_held` on the open turn. A missing terminal hook leaves it open through idle readings
-and the usual stuck alert. M2 records a transcript byte boundary (`turn_mark`) for the named prompt. An appended
+and the usual stuck alert. M2 keeps the polling offset in memory and includes `turn_mark` in turn and hook
+boundary rows. On daemon restart, polling begins at the current transcript EOF. An appended
 main user interruption marker for its session and prompt closes M2 as idle with `interrupted_prompt`. M1 preserves
 the bindings and Onsen claims. A hook or new transcript activity of that prompt restores M2 to `in_turn` and logs
 `reopened:`. A new item may wake the main immediately. The old payload rides the distinct prompt's hook once the
