@@ -407,3 +407,8 @@ plugins/telegram-http/lanes-main.ts::undelivered_since: previous?.undelivered_si
 plugins/telegram-http/lanes-main.ts::new Set(['clear', 'resume'])
 plugins/telegram-http/channel-bot-control.ts::await tmuxSendKeys(`/resume ${sessionId}`, tmuxName)
 plugins/telegram-http/lanes-main.ts::lanes: reopened: main gen
+# 1.59.33 (Joey TG 8725–8744): control commands run when they arrive — /clear released with Esc, absent main waited for, retries, no resend request
+plugins/telegram-http/model-control.ts::// Esc ends the turn, or the compaction, and Claude Code runs the queued command at once.
+plugins/telegram-http/model-control.ts::起來後自動
+plugins/telegram-http/model-control.ts::自己再試一次
+plugins/telegram-http/channel-bot-control.ts::前一個指令還在做，做完接著做
