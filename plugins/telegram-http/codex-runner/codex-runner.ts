@@ -515,8 +515,9 @@ export function reposUnder(dir: string, depth = 3): string[] {
   walk(dir, depth)
   return out
 }
-/** what in a folder no remote has: a git repo's tracked changes, or a branch or HEAD commit no remote-tracking ref reaches (after one fetch of
- *  origin, so work merged upstream since counts as saved; a repo that cannot be read or fetched counts as unsaved). Empty: nothing is lost. */
+/** what in a folder no remote has: a git repo's tracked changes, files never committed (not ignored, not node_modules), stash entries, or a
+ *  branch or HEAD commit no remote-tracking ref reaches (after one fetch of origin, so work merged upstream since counts as saved; a repo that
+ *  cannot be read or fetched counts as unsaved). Empty: nothing is lost. */
 export async function unsavedWork(dir: string, git: Git = gitAsync): Promise<string[]> {
   const out: string[] = []
   for (const r of reposUnder(dir)) {
@@ -525,6 +526,13 @@ export async function unsavedWork(dir: string, git: Git = gitAsync): Promise<str
     if (st.status !== 0) { out.push(`${rel}: not readable`); continue }
     const changed = st.stdout.split('\n').filter(l => l.trim()).length
     if (changed) out.push(`${rel}: ${changed} changed file(s)`)
+    // files never committed are unsaved too (a new source file Codex wrote and left): only what .gitignore leaves out and node_modules
+    // (a dependency install, always made again) do not count
+    const un = (await git(r, ['status', '--porcelain', '--untracked-files=normal'])).stdout.split('\n')
+      .filter(l => l.startsWith('?? ')).map(l => l.slice(3)).filter(f => !/(^|\/)node_modules\/?$/.test(f))
+    if (un.length) out.push(`${rel}: ${un.length} file(s) never committed (${un.slice(0, 2).join(', ')}${un.length > 2 ? ', …' : ''})`)
+    const stash = (await git(r, ['stash', 'list'])).stdout.split('\n').filter(l => l.trim()).length
+    if (stash) out.push(`${rel}: ${stash} stash entr${stash === 1 ? 'y' : 'ies'}`)
     const lost = async (): Promise<string[]> => {
       const tips = (await git(r, ['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads'])).stdout.split('\n').filter(Boolean)
       const head = (await git(r, ['rev-parse', '--verify', '--quiet', 'HEAD'])).stdout.trim()
