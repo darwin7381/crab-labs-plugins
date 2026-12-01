@@ -40,7 +40,8 @@ export class OnsenClient {
     return this.tok.value
   }
   /** one JSON request. `path` under /v1 unless `root` (then under the base, /api/onsen). status 0 = no credential. Throws on a network error. */
-  async req(method: 'GET' | 'PUT' | 'POST', path: string, body?: unknown, o: { root?: boolean; timeoutMs?: number; idem?: string; signal?: AbortSignal } = {}): Promise<Answer> {
+  async req(method: 'GET' | 'PUT' | 'POST', path: string, body?: unknown, o: { root?: boolean; timeoutMs?: number; idem?: string; signal?: AbortSignal
+    handledHttpError?: (answer: Answer) => boolean } = {}): Promise<Answer> {
     const t = this.token()
     if (!t) {
       if (method !== 'GET') warnWrite(this.log, method, path, body, 'no mesh credential')
@@ -53,7 +54,7 @@ export class OnsenClient {
         method, signal,
         headers: { Authorization: `Bearer ${t}`, 'User-Agent': this.ua, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(o.idem ? { 'Idempotency-Key': o.idem.slice(0, 200) } : {}) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }, body)
+      }, body, 'onsen', o.handledHttpError)
     } catch (e) {
       throw new Error(deadline.aborted && !o.signal?.aborted ? `${method} ${path.split('?')[0]}: no answer in ${Math.round((o.timeoutMs ?? this.timeoutMs) / 1000)} s` : `${method} ${path.split('?')[0]}: ${sendError(e)}`, { cause: e })
     }

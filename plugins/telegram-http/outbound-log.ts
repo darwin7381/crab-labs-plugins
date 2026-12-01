@@ -45,16 +45,18 @@ export async function responseJson(r: Response): Promise<any> {
   try { return await r.json() } catch (e) { if (e instanceof SyntaxError) return null; throw e }
 }
 
-/** One warning per attempted Onsen write, before a caller can spool, retry, or swallow it.
- * Report the status and machine-readable error code. Bodies, headers and query strings stay out of the log. */
-export async function serviceJson(send: HttpFetch, log: HttpLog, url: string, init: RequestInit, fields?: unknown, service = 'onsen'): Promise<{ status: number; json: any }> {
+/** Warn on each failed write. A caller can handle a completed HTTP refusal itself.
+ * Transport and body-read errors always reach the write warning. */
+export async function serviceJson(send: HttpFetch, log: HttpLog, url: string, init: RequestInit, fields?: unknown, service = 'onsen',
+  handledHttpError?: (answer: { status: number; json: any }) => boolean): Promise<{ status: number; json: any }> {
   const method = init.method ?? 'GET'
   const write = method !== 'GET'
   const path = new URL(url).pathname
   try {
     const r = await send(url, init)
     const json = await responseJson(r)
-    if (write && !r.ok) {
+    const answer = { status: r.status, json }
+    if (write && !r.ok && !handledHttpError?.(answer)) {
       const code = json?.error?.code
       // Older delivery endpoints describe an already settled report in detail instead of error.code.
       const detail = json?.detail ?? json?.error?.message
@@ -64,7 +66,7 @@ export async function serviceJson(send: HttpFetch, log: HttpLog, url: string, in
         || code === 'already_delivered' || settledDelivery)
       if (!routine) warnWrite(log, method, path, fields, `HTTP ${r.status}${typeof code === 'string' ? ' ' + code : ''}`, service)
     }
-    return { status: r.status, json }
+    return answer
   } catch (e) {
     if (write) warnWrite(log, method, path, fields, e, service)
     throw e

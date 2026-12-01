@@ -283,6 +283,40 @@ test('missing chat endpoints log once per kind across bots and the next message 
   expect([...bridge.pollers.values()].map(p => p.stats.failed_tries)).toEqual([0, 0])
 })
 
+test.each([
+  ['missing route', 404, 'not_found'],
+  ['lost endpoint registration', 404, 'no_endpoint'],
+  ['server failure', 503, 'unavailable'],
+  ['connection loss', 0, 'ECONNRESET'],
+] as const)('startup membership checks log %s at the right scope', async (_, status, code) => {
+  const poller = bridge.pollers.get('lab-a')!
+  await poller.stop()
+  const send = bridge.onsen.fetchImpl
+  const requests: string[] = []
+  const mock = spyOn(bridge.onsen, 'fetchImpl').mockImplementation(async (url, init) => {
+    const path = new URL(url).pathname
+    if (init?.method !== 'PUT' || !path.endsWith('/members/lab-a')) return send(url, init)
+    requests.push(path)
+    if (!status) throw new Error(code)
+    return Response.json({ error: { code } }, { status })
+  })
+  try {
+    poller.start()
+    // Each chat's first message waits for its startup membership check to finish.
+    for (const chat of [group, supergroup]) tg.text(a, from.id, 'after startup', { chat })
+    await confirmed()
+    expect(new Set(requests).size).toBe(2)
+    const warnings = logs.filter(l => l.startsWith('warn '))
+    if (code === 'not_found') {
+      expect(warnings.filter(l => l.includes('404'))).toEqual([expect.stringContaining('chat membership endpoint')])
+    } else {
+      for (const path of requests) {
+        expect(warnings.filter(l => l.includes(`path=${path} error=`) && l.includes(code))).toHaveLength(1)
+      }
+    }
+  } finally { mock.mockRestore() }
+})
+
 test('a basic group gets one outage reply even with different message numbers', async () => {
   onsen.mode = '503'
   for (const [token, id] of [[a, 7], [b, 81]] as const) tg.push(token, { message: { chat: group, from, date, text: 'offline', message_id: id } })

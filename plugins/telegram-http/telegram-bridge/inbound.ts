@@ -21,7 +21,7 @@ import { forwardFrom, inboundShape } from '../onsen-client.ts'
 import { mimeOf, telegramFile, TG_BOT_FILE_MAX } from '../onsen-files.ts'
 import { richToMarkdown } from '../rich-inbound.ts'
 import type { Agent } from './agent.ts'
-import { chatWrite, isGroup, membership, membershipWrite, messageKey, telegramMentions } from './groups.ts'
+import { chatWrite, isGroup, membership, membershipWrite, messageKey, telegramMentions, type ChatWrite } from './groups.ts'
 import { errCode, errSaid, retryable, type Answer, type OnsenClient } from './onsen.ts'
 import { SEND_NOW } from '../control-wait.ts'
 import type { KeyRec, StateStore } from './state.ts'
@@ -67,6 +67,7 @@ export type PollerDeps = {
 /** how long an album's items are waited for after its newest one arrived (server.ts ALBUM_WINDOW_MS, 1.5 s), so media_group_count is known */
 export const ALBUM_MS = 1_500
 const META_UNKNOWN = /(不收的欄位|unknown)[^；;]*client_meta/i
+const missingChatEndpoint = (answer: Answer): boolean => answer.status === 404 && errCode(answer) !== 'no_endpoint'
 
 /** the facts of a person's Telegram message that §7d's named fields do not carry, under the attribute names server.ts puts on the <channel> tag
  *  (CONTRACT §7d client_meta; the connector turns each key into that attribute). Values as the daemon writes them (strings). */
@@ -170,8 +171,8 @@ export class Poller {
       if (signal.aborted) return
       if (!status) throw new Error('unknown Telegram membership status')
       const change = membershipWrite(a.member, chat, status, this.now())
-      const ans = await this.d.onsen.req('PUT', change.path, change.body, { signal, timeoutMs: 5000 })
-      if (ans.status < 200 || ans.status >= 300) throw new Error(`Onsen HTTP ${ans.status} ${errSaid(ans)}`)
+      const ans = await this.putChatChange(change, signal)
+      if (ans && (ans.status < 200 || ans.status >= 300)) throw new Error(`Onsen HTTP ${ans.status} ${errSaid(ans)}`)
     } catch (err) {
       if (!signal.aborted) this.d.log('warn', `${a.member}: startup membership for chat ${chat}: ${errText(err)}`)
     }
@@ -341,6 +342,19 @@ export class Poller {
   }
 
   // ---- writing into Onsen ----------------------------------------------------------------------------------------------------------
+  /** A missing WO-217 route is reported once per kind across the bridge, including startup probes. */
+  private async putChatChange(change: ChatWrite, signal?: AbortSignal): Promise<Answer | null> {
+    const ans = await this.d.onsen.req('PUT', change.path, change.body, {
+      handledHttpError: missingChatEndpoint, ...(signal && { signal, timeoutMs: 5000 }),
+    })
+    if (!missingChatEndpoint(ans)) return ans
+    if (!this.d.unknownChatEndpoints.has(change.kind)) {
+      this.d.unknownChatEndpoints.add(change.kind)
+      this.d.log('warn', `Onsen answered 404 for the chat ${change.kind} endpoint; skipping this update`)
+    }
+    return null
+  }
+
   private async write(e: Entry): Promise<void> {
     e.tries++
     let ans: Answer | null = null, what = ''
@@ -352,7 +366,8 @@ export class Poller {
       if (e.cache.chatWrite) {
         const change = e.cache.chatWrite
         what = change.kind
-        ans = await this.d.onsen.req('PUT', change.path, change.body)
+        ans = await this.putChatChange(change)
+        if (!ans) { e.done = true; this.ok(); return }
       } else if (e.u.message) { what = 'message'; ans = await this.writeMessage(e) }
       else if (e.u.edited_message) { what = 'edit'; ans = await this.writeEdit(e) }
       else if (e.u.message_reaction) { what = 'reaction'; ans = await this.writeReaction(e) }
@@ -362,15 +377,6 @@ export class Poller {
     }
     if (ans.status >= 200 && ans.status < 300) return this.written(e, what, ans)
     const code = errCode(ans)
-    if (e.cache.chatWrite && ans.status === 404 && code !== 'no_endpoint') {
-      if (!this.d.unknownChatEndpoints.has(what)) {
-        this.d.unknownChatEndpoints.add(what)
-        this.d.log('warn', `Onsen answered 404 for the chat ${what} endpoint; skipping this update`)
-      }
-      e.done = true
-      this.ok()
-      return
-    }
     if (ans.status === 409 && what === 'message') {                 // the same idem_key with other content: it is in Onsen already
       if (!(ans.json?.data?.duplicate && ans.json.data.message_id != null))
         this.d.log('warn', `${this.a.member}: ${this.ref(e)} answered 409 (${errSaid(ans)}); it is in Onsen already, taken as written`)

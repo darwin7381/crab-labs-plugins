@@ -103,7 +103,7 @@ export function telegramMentions(m: any, agents: Iterable<Agent> = []): string[]
   return accounts
 }
 
-type ChatWrite = { kind: 'membership' | 'migration'; path: string; body: { state: 'in' | 'left'; at: string } | { moved_to: string } }
+export type ChatWrite = { kind: 'membership' | 'migration'; path: string; body: { state: 'in' | 'left'; at: string } | { moved_to: string } }
 export function membership(member: any): 'in' | 'left' | undefined {
   switch (member?.status) {
     case 'creator': case 'administrator': case 'member': return 'in'
