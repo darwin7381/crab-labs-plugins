@@ -2228,6 +2228,23 @@ test('a peer receipt reaches its Call before the Item completes, including a ret
   expect(completed).toBeGreaterThan(d.f.calls.indexOf(puts()[1]!))
 }, 18000)
 
+test('a lane run that holds no Call files its receipt in the local ledger, as a pulling daemon does (Chiron #202284)', async () => {
+  const summary = 'Read the mail; nothing owed.'
+  const d = await daemon({}, 200, root => {
+    writeFileSync(join(root, 'receipt-input.json'), JSON.stringify({ outcome: 'done', summary, did: 'read it', needs_main: '' }))
+    const peers = join(root, 'peers.json')
+    writeFileSync(peers, JSON.stringify({ eve: {} }))
+    return { ...scriptedLane(root), LANES_WAKE_DECIDE: 'adam', AGENT_INBOX_REGISTRY: peers }
+  })
+  const row = d.f.add('peer-mail', 'mail', { from: 'eve', payload: { text: 'peer receipt', line: 'mail', msg_id: 802, logged: true } })
+  await waitFor(() => row.claim?.session_id != null)
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const receipt = join(d.root, 'scheduler-receipt')
+  await waitFor(() => existsSync(receipt), 12000)
+  expect(readFileSync(receipt, 'utf8')).not.toContain('請寫明 run 或 Call 編號')
+  expect(d.f.calls.some(c => c.path.startsWith('/v1/calls/'))).toBe(false)
+}, 18000)
+
 for (const [callState, outcome, namedCall] of [
   ['0', 'failed', true], ['1', 'failed', false], ['1', 'nothing-to-do', true],
 ] as const) test(`C2 scheduled receipt ${outcome} supplements the Call, legacy progress ${callState}, named Call ${namedCall}`, async () => {

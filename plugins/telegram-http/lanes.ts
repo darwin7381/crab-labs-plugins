@@ -6036,6 +6036,13 @@ export function callAnswered(to: string, replyTo: unknown): CallRef | null {
 function receiptTarget(tok: RunTok, input: { run_id?: unknown; call_id?: unknown }): Promise<HeldCall> {
   return itemReceiver!.claims.laneReceiptTarget(tok.lane, tok.runId, String(input.run_id ?? '').trim(), String(input.call_id ?? '').trim())
 }
+/** Chiron #202284 (contract 4b): a run that holds no Call and names none (a mail run, a hand-over) files its receipt in the local
+ *  ledger, as a pulling daemon does; only a run that holds a Call has to match it. null = the local path */
+async function laneReceiptCall(tok: RunTok, input: { run_id?: unknown; call_id?: unknown }): Promise<HeldCall | null> {
+  const named = String(input.run_id ?? '').trim() || String(input.call_id ?? '').trim()
+  if (!named && !itemReceiver!.claims.callsInTurn(tok.lane, tok.runId).length) return null
+  return receiptTarget(tok, input)
+}
 
 function queueLaneReceipt(tok: RunTok, target: HeldCall, outcome: string, note: string, steps?: Step[] | null): { ok: boolean; text: string } {
   const result = scheduledResult(btccOutcome(outcome).replaceAll('-', '_'), stripMarkup(note), steps)
@@ -7537,7 +7544,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       return 'handed to the main: it gets your text, takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.' + told
     }
     case 'receipt': {
-      const target = takingItems() ? await receiptTarget(tok, a) : null
+      const target = takingItems() ? await laneReceiptCall(tok, a) : null
       const runIdArg = target ? target.run ?? '' : String(a.run_id ?? '').replace(/\D/g, '')
       const outcome = String(a.outcome ?? 'done')
       // WO-125 (C, B): checked before anything is recorded; a refused receipt records nothing. C: a step marked not done and a success outcome, in a
