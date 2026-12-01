@@ -24,6 +24,7 @@ export type OnsenStandin = {
     /** WO-197 (defect 3): a delay before a stored file is served (GET /v1/files/<id>: a large photo) */
     fileDelayMs?: number
     afterEdit?: () => Promise<void>
+    duringInboxPoll?: () => Promise<void>
     /** a status POST /v1/actions (a create) answers with for that credential (Onsen refuses to make the Action) */
     actionRefuse?: Record<Who, number>; botUsername?: string; messageStatus?: (body: any) => number | undefined }
   /** WO-197: the connector's writes (POST /v1/messages), reactions (POST /v1/messages/<id>/reactions) and edits (PUT /v1/messages/<id>) */
@@ -311,6 +312,7 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
     }
     if (path === '/inbox' && req.method === 'GET') {
       const after = Number(u.searchParams.get('after') ?? 0), wait = Math.min(1, Number(u.searchParams.get('wait') ?? 0))
+      if (wait > 0 && st.duringInboxPoll) await st.duringInboxPoll()
       const mine = () => inbox.filter(i => i.who === who)
       const last = mine().length
       if (after > last) return Response.json({ agent: who, items: [], reset: true, continue_after: last, last_seq: last })

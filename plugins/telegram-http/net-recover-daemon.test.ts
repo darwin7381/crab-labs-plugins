@@ -86,6 +86,11 @@ test('IPv4 handoff during accepted edits and an inbox long poll: deadlines, warn
   const proxy = await ipv4Handoff(onsen.port), base = proxy.url + '/api/onsen'
   const release = Promise.withResolvers<void>()
   onsen.st.afterEdit = () => release.promise
+  let pollInFlight = false
+  onsen.st.duringInboxPoll = () => {
+    pollInFlight = true
+    return release.promise
+  }
   onsen.heard('adam', chat, 42, 'fixture')
   const daemons: TgDaemon[] = []
   const start = async (name: string, extra: Record<string, string>) => {
@@ -96,17 +101,20 @@ test('IPv4 handoff during accepted edits and an inbox long poll: deadlines, warn
     daemons.push(d)
     return d
   }
-  const pid = (d: TgDaemon) => fetch('http://127.0.0.1:' + d.port + '/healthz').then(r => r.json()).then(h => h.pid)
+  const health = (d: TgDaemon) => fetch('http://127.0.0.1:' + d.port + '/healthz').then(r => r.json())
+  const pid = (d: TgDaemon) => health(d).then(h => h.pid)
   try {
     const connector = await start('connector', {})
     const inbox = await start('inbox', { CHANNEL_INBOX_ONLY: '1', ONSEN_PULL: '*', ONSEN_PULL_WAIT_S: '1', ONSEN_PULL_BACKOFF_MS: '250' })
     const pids = await Promise.all(daemons.map(pid))
     await connector.client()
-    expect(await until(() => onsen.seen.filter(r => r.path === '/inbox').length >= 2)).toBe(true)
+    expect(await until(() => pollInFlight)).toBe(true)
+    expect((await health(inbox)).onsen_pull.errors).toBe(0)
     const texts = ['edit one', 'edit two', 'edit three']
     const edits = Promise.all(texts.map(text => connector.call('edit_message', { chat_id: chat, message_id: 'onsen:42', text })))
     expect(await until(() => onsen.connector.length === texts.length, 3000)).toBe(true)
     expect(proxy.changeLease()).toBeGreaterThanOrEqual(4)
+    const seq = onsen.put('adam', 'peer_mail', { text: 'mail on new lease', no_reply: true, logged: true }, 'handoff-mail')
     release.resolve() // Onsen applied the edits. Only their answers disappear.
     const fresh = await fetch(base + '/v1/conversations/by-chat/' + chat, {
       headers: { authorization: 'Bearer test-member' }, signal: AbortSignal.timeout(2000),
@@ -122,8 +130,13 @@ test('IPv4 handoff during accepted edits and an inbox long poll: deadlines, warn
     expect(reply.isError).toBe(false)
     expect(onsen.connector.filter(c => c.kind === 'edit').map(c => c.body.text).sort()).toEqual(texts.sort())
     expect(onsen.connector.filter(c => c.kind === 'message').map(c => c.body.body)).toEqual(['first on new lease'])
-    // The inbox's own in-flight GET must time out and poll again on its own pool.
-    expect(await until(() => inbox.log().includes('answers again'), 25_000)).toBe(true)
+    // The connector's 5 s edit deadline does not start the inbox's recovery.
+    // Its poll has a 16 s deadline (wait + 15 s). After that first timeout the
+    // retry can still hit the baseline GET's old socket and spend another 16 s.
+    expect(await until(async () => (await health(inbox)).onsen_pull.errors > 0, 18_000)).toBe(true)
+    expect(await until(() => onsen.inbox.some(row => row.seq === seq && row.acked)
+      && inbox.log().includes(`onsen inbox: ${base} answers again`), 25_000)).toBe(true)
+    expect((await health(inbox)).onsen_pull.delivered).toBe(1)
     expect(await Promise.all(daemons.map(pid))).toEqual(pids)
   } finally {
     release.resolve()
