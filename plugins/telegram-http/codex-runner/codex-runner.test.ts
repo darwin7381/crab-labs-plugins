@@ -14,11 +14,11 @@
 // Every job's own tmux (Chiron mesh 14825): its TMUX_TMPDIR / TMPDIR / no TMUX, the shim's -L, the job's servers killed by socket path at its end.
 // No real tmux anywhere (a stand-in that logs). Run: bun test codex-runner/codex-runner.test.ts
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { CodexRunner, cleanConfig, codexHomeReady, configFromEnv, madeBy, readEvents, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, type Cfg } from './codex-runner.ts'
+import { CodexRunner, cleanConfig, codexHomeReady, configFromEnv, lastUsed, madeBy, procsUnder, readEvents, reposUnder, safeName, setupCodexHome, snapshot, socketsUnder, tmuxLabel, tmuxShim, unsavedWork, type Cfg } from './codex-runner.ts'
 import { checkObservation } from '../test-fixtures/status-v1-check.ts'
 
 const FAKE = join(import.meta.dir, 'fake-codex.ts')
@@ -1135,5 +1135,88 @@ describe('every job\'s own tmux (Chiron mesh 14825; Hephaestus 14820: a test\'s 
     const { createServer } = await import('node:net')
     const srv = createServer(); await new Promise<void>(res => srv.listen(join(d, 'tmux-501', 'default'), () => res()))
     try { expect(socketsUnder(d)).toEqual([join(d, 'tmux-501', 'default')]) } finally { srv.close() }
+  })
+})
+
+// 12-01 Hephaestus #202095: 111 finished job folders (11 GiB) stayed on the Mac mini, and two test runs outlived their jobs by days
+describe('finished folders and what outlived a job', () => {
+  const g = (cwd: string, ...args: string[]): string => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8' })
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`)
+    return (r.stdout ?? '').trim()
+  }
+  const old = (p: string, hours: number): void => {             // every entry of a folder (and its .codex-runner/) last changed `hours` ago
+    const t = new Date(Date.now() - hours * 3_600_000)
+    const walk = (d: string): void => { for (const n of readdirSync(d)) { const q = join(d, n); if (lstatSync(q).isDirectory() && n !== '.git') walk(q); utimesSync(q, t, t) } }
+    walk(p); utimesSync(p, t, t)
+  }
+  test('procsUnder: only command lines that name a path inside the folder, never a sibling that shares its prefix, never the runner', () => {
+    const list = [`  101 bun --preload /x/162/call-1197/repo/probe.ts`, ` 102 /opt/homebrew/bin/tmux -f /dev/null new-session -s a /x/162/call-1197/t.ts`,
+      ` 103 bun /x/162/call-11970/repo/a.ts`, ` 104 sleep 120`, ` ${process.pid} bun codex-runner.ts /x/162/call-1197/`].join('\n')
+    expect(procsUnder('/x/162/call-1197', list)).toEqual([101, 102])
+    expect(procsUnder('/x/162/call-1197/', list)).toEqual([101, 102])
+  })
+  test('unsavedWork: a pushed clone has nothing; a local commit, a changed file, a detached HEAD off every remote are named; work merged upstream after the clone counts as saved', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'cxr-unsaved-')); tmps.push(d)
+    const origin = join(d, 'origin.git'); g(d, 'init', '--bare', '-q', '-b', 'main', origin)
+    const seed = join(d, 'seed'); g(d, 'clone', '-q', origin, seed); writeFileSync(join(seed, 'a'), '1'); g(seed, 'add', 'a'); g(seed, 'commit', '-qm', 'a'); g(seed, 'push', '-q', 'origin', 'main')
+    const job = join(d, 'job'); mkdirSync(job); g(job, 'clone', '-q', origin, 'repo'); mkdirSync(join(job, 'repo', 'node_modules', 'x'), { recursive: true })
+    const repo = join(job, 'repo')
+    expect(reposUnder(job)).toEqual([repo])
+    expect(await unsavedWork(job)).toEqual([])
+    writeFileSync(join(repo, 'untracked'), 'x')                    // untracked files alone are a run's leftovers (tgh-run-*/, node_modules)
+    expect(await unsavedWork(job)).toEqual([])
+    g(repo, 'checkout', '-qb', 'work'); writeFileSync(join(repo, 'a'), '2'); g(repo, 'commit', '-qam', 'b')
+    const sha = g(repo, 'rev-parse', '--short=7', 'HEAD')
+    expect(await unsavedWork(job)).toEqual([`repo: work ${sha} on no remote`, `repo: HEAD ${sha} on no remote`])
+    writeFileSync(join(repo, 'a'), '3')
+    expect((await unsavedWork(job))[0]).toBe('repo: 1 changed file(s)')
+    g(repo, 'checkout', '-q', '--', 'a')
+    // someone merges the same commit upstream (the clone's own refs are stale): the one fetch finds it saved
+    g(seed, 'fetch', '-q', repo, 'work'); g(seed, 'merge', '-q', '--ff-only', 'FETCH_HEAD'); g(seed, 'push', '-q', 'origin', 'main')
+    expect(await unsavedWork(job)).toEqual([])
+    // a review copy beside ./repo, detached on a local-only commit
+    const copy = join(job, 'review', 'before'); mkdirSync(join(job, 'review')); g(join(job, 'review'), 'clone', '-q', origin, 'before')
+    writeFileSync(join(copy, 'a'), '4'); g(copy, 'commit', '-qam', 'c'); const c = g(copy, 'rev-parse', '--short=7', 'HEAD'); g(copy, 'checkout', '-q', '--detach'); g(copy, 'branch', '-qD', 'main')
+    expect(await unsavedWork(job)).toEqual([`review/before: HEAD ${c} on no remote`])
+    // a repo whose origin is gone cannot be checked: kept
+    rmSync(origin, { recursive: true, force: true })
+    expect(await unsavedWork(job)).toEqual([`review/before: origin not fetched`])
+  })
+  test('sweepFolders: an old folder with nothing unsaved goes; recent ones, one a job is in, one with unsaved work (named once) and the state dir stay', async () => {
+    const { cfg, log } = setup({ keepMs: 24 * 3_600_000 })
+    const r = runner(cfg)
+    const mk = (rel: string, hours: number): string => { const p = join(cfg.root, rel); mkdirSync(join(p, '.codex-runner'), { recursive: true }); writeFileSync(join(p, 'last-1.txt'), 'x'); old(p, hours); return p }
+    const gone = mk('162/call-1', 30), recent = mk('162/call-2', 2), busy = mk('172/call-3', 30), alone = mk('173/call-4', 48)
+    const unsaved = mk('172/call-5', 30)
+    g(unsaved, 'init', '-q', 'repo'); writeFileSync(join(unsaved, 'repo', 'f'), 'x'); g(join(unsaved, 'repo'), 'add', 'f'); g(join(unsaved, 'repo'), 'commit', '-qm', 'f'); old(unsaved, 30)
+    mkdirSync(cfg.stateDir, { recursive: true }); writeFileSync(join(cfg.stateDir, 'state.json'), '{}')
+    r.state.jobs.push({ id: 'jx', source: 'call', key: 't:x', text: '', attachments: [], state: 'queued', received_at: new Date().toISOString(), dir: busy })
+    const a = await r.sweepFolders()
+    expect(a.removed.sort()).toEqual([alone, gone].sort())
+    expect(a.kept).toEqual([unsaved])
+    for (const p of [recent, busy, unsaved, cfg.stateDir]) expect(existsSync(p)).toBe(true)
+    expect(existsSync(join(cfg.root, '173'))).toBe(false)               // its last folder went, so did it
+    expect(log.filter(l => l.includes(`folder ${unsaved} kept`))).toHaveLength(1)
+    expect(log.filter(l => l.includes(`folder ${unsaved} kept`))[0]).toContain('on no remote')
+    await r.sweepFolders()
+    expect(log.filter(l => l.includes(`folder ${unsaved} kept`))).toHaveLength(1)   // named once
+    expect(lastUsed(recent)).toBeGreaterThan(Date.now() - 3 * 3_600_000)
+    const off = runner({ ...cfg, keepMs: 0 })
+    old(recent, 100)
+    expect((await off.sweepFolders()).removed).toEqual([])
+  })
+  test('a process a job left behind outside its group gets SIGTERM after the job ends', async () => {
+    const { onsen, cfg, log } = setup({ killGraceMs: 200 })
+    const r = runner(cfg)
+    await r.start()
+    expect(onsen).toBeTruthy()
+    onsen.call('9990', 'chiron', 9990)
+    onsen.push({ sender: 'chiron', payload: { text: 'leave one behind STRAY', msg_id: 9990 }, dedupe: 'msg:9990', call_id: '9990' })
+    await until(done(onsen, '9990'), 15_000, 'Call 9990 to end')
+    await until(() => log.some(l => l.includes('outlived it')), 5_000, 'the stray to be reaped')
+    const line = log.find(l => l.includes('outlived it'))!
+    const pid = Number(/SIGTERM (\d+)/.exec(line)![1])
+    await until(() => { try { process.kill(pid, 0); return false } catch { return true } }, 5_000, 'the stray to be gone')
   })
 })

@@ -85,6 +85,9 @@ export type Cfg = {
   /** every job's own tmux (Chiron mesh 14825): the real tmux the shim runs (CODEX_RUNNER_TMUX, else the first that exists; null: no shim),
    *  and the folder under which each job gets its short TMUX_TMPDIR (CODEX_RUNNER_TMUX_ROOT, default /tmp) */
   tmuxBin: string | null; tmuxRoot: string
+  /** finished jobs' folders (Hephaestus #202095): a folder nothing used for keepMs goes, unless it holds work no remote has
+   *  (CODEX_RUNNER_KEEP_H, 24; 0 or off: never), looked at every sweepMs (CODEX_RUNNER_SWEEP_S, 3600) */
+  keepMs: number; sweepMs: number
   log?: (level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
@@ -132,6 +135,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     devRepos: devRepos(env.CODEX_RUNNER_DEV_REPOS, home),
     devPg: (env.CODEX_RUNNER_DEV_PG || 'postgresql://postgres@127.0.0.1:55432').trim(),
     devBench: (env.CODEX_RUNNER_DEV_BENCH || '').trim().replace(/\/+$/, ''), devBenchTokens: (env.CODEX_RUNNER_DEV_BENCH_TOKENS || '').trim().replace(/\/+$/, ''),
+    keepMs: /^(0|off)$/i.test((env.CODEX_RUNNER_KEEP_H ?? '').trim()) ? 0 : num(env.CODEX_RUNNER_KEEP_H, 24) * 3_600_000,
+    sweepMs: num(env.CODEX_RUNNER_SWEEP_S, 3600) * 1000,
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
     effort: effortOf(env.CODEX_RUNNER_EFFORT),
@@ -458,6 +463,90 @@ export function socketsUnder(dir: string, depth = 4): string[] {
   return out
 }
 
+/** processes whose command line names a path inside dir: what outlived its job outside the job's process group (12-01, Hephaestus #202095:
+ *  Call 1197's `bun --preload …/no-telegram-probe.ts`, parent 1, ran 2 d 14 h after its job; Call 1347's test tmux 2 d 6 h) */
+export function procsUnder(dir: string, list?: string): number[] {
+  const pre = dir.replace(/\/+$/, '') + '/'
+  const text = list ?? (spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', timeout: 10_000 }).stdout ?? '')
+  const out: number[] = []
+  for (const line of text.split('\n')) {
+    const m = /^\s*(\d+)\s+(.*)$/.exec(line)
+    if (!m) continue
+    const pid = Number(m[1])
+    if (pid !== process.pid && m[2].includes(pre)) out.push(pid)
+  }
+  return out
+}
+/** when a job folder was last used: the newest change of the folder, what sits directly in it, and its .codex-runner/ (each run writes there) */
+export function lastUsed(dir: string): number {
+  let t = 0
+  try { t = lstatSync(dir).mtimeMs } catch { return 0 }
+  for (const d of [dir, join(dir, '.codex-runner')]) {
+    let names: string[] = []
+    try { names = readdirSync(d) } catch { continue }
+    for (const n of names) try { t = Math.max(t, lstatSync(join(d, n)).mtimeMs) } catch {}
+  }
+  return t
+}
+type Git = (repo: string, args: string[], timeoutMs?: number) => Promise<{ status: number | null; stdout: string }>
+const gitAsync: Git = (repo, args, timeoutMs = 60_000) => new Promise(res => {
+  let stdout = ''
+  let done = false
+  const finish = (status: number | null): void => { if (!done) { done = true; clearTimeout(t); res({ status, stdout }) } }
+  const c = spawn('git', ['-C', repo, ...args], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } })
+  const t = setTimeout(() => { try { c.kill('SIGKILL') } catch {}; finish(null) }, timeoutMs)
+  c.stdout?.on('data', b => { stdout += b })
+  c.on('error', () => finish(null))
+  c.on('close', code => finish(code))
+})
+/** the git repos in a folder, a few levels down (./repo, review copies beside it), never inside .git or node_modules */
+export function reposUnder(dir: string, depth = 3): string[] {
+  const out: string[] = []
+  const walk = (d: string, left: number): void => {
+    let names: string[] = []
+    try { names = readdirSync(d) } catch { return }
+    if (names.includes('.git')) out.push(d)
+    if (left <= 0) return
+    for (const n of names) {
+      if (n === '.git' || n === 'node_modules') continue
+      try { if (lstatSync(join(d, n)).isDirectory()) walk(join(d, n), left - 1) } catch {}
+    }
+  }
+  walk(dir, depth)
+  return out
+}
+/** what in a folder no remote has: a git repo's tracked changes, or a branch or HEAD commit no remote-tracking ref reaches (after one fetch of
+ *  origin, so work merged upstream since counts as saved; a repo that cannot be read or fetched counts as unsaved). Empty: nothing is lost. */
+export async function unsavedWork(dir: string, git: Git = gitAsync): Promise<string[]> {
+  const out: string[] = []
+  for (const r of reposUnder(dir)) {
+    const rel = relative(dir, r) || '.'
+    const st = await git(r, ['status', '--porcelain', '--untracked-files=no'])
+    if (st.status !== 0) { out.push(`${rel}: not readable`); continue }
+    const changed = st.stdout.split('\n').filter(l => l.trim()).length
+    if (changed) out.push(`${rel}: ${changed} changed file(s)`)
+    const lost = async (): Promise<string[]> => {
+      const tips = (await git(r, ['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads'])).stdout.split('\n').filter(Boolean)
+      const head = (await git(r, ['rev-parse', '--verify', '--quiet', 'HEAD'])).stdout.trim()
+      if (head) tips.push(`${head} HEAD`)
+      const no: string[] = []
+      for (const t of tips) {
+        const [sha, name] = t.split(' ')
+        const n = await git(r, ['rev-list', '--count', sha, '--not', '--remotes'])
+        if (n.status !== 0 || n.stdout.trim() !== '0') no.push(`${name} ${sha.slice(0, 7)}`)
+      }
+      return no
+    }
+    let no = await lost()
+    if (no.length && (await git(r, ['remote'])).stdout.split('\n').includes('origin')) {
+      if ((await git(r, ['fetch', '--quiet', 'origin'], 120_000)).status !== 0) { out.push(`${rel}: origin not fetched`); continue }
+      no = await lost()
+    }
+    for (const x of no) out.push(`${rel}: ${x} on no remote`)
+  }
+  return out
+}
+
 const killGroup = (pid: number, sig: NodeJS.Signals): void => {
   try { process.kill(-pid, sig) } catch { try { process.kill(pid, sig) } catch {} }
 }
@@ -472,6 +561,9 @@ export class CodexRunner {
   private procs = new Map<string, ChildProcess | null>()
   /** the folder holding the tmux shim (first on every job's PATH); null: no real tmux found, no shim */
   private shimDir: string | null = null
+  /** folders the sweep kept for unsaved work, named in the log once each */
+  private keptNamed = new Set<string>()
+  private sweeping = false
   private timers = new Set<ReturnType<typeof setTimeout>>()
   private reporting = new Set<string>()
   private stopped = false
@@ -535,6 +627,59 @@ export class CodexRunner {
     this.changed()
     this.pump()
     this.later(1_000, () => void this.declareWork(0))
+    if (this.cfg.keepMs > 0) this.later(60_000, () => void this.sweepLoop())
+  }
+  private async sweepLoop(): Promise<void> {
+    try { await this.sweepFolders() } catch (e) { this.log('warn', `folder sweep: ${e}`) }
+    this.later(this.cfg.sweepMs, () => void this.sweepLoop())
+  }
+  /** finished jobs' folders (12-01, Hephaestus #202095: 111 of them kept for days, 11 GiB on the Mac mini). A folder stays for its thread's
+   *  follow-ups while something used it in the last keepMs; after that it goes, unless unsavedWork finds work no remote has: that folder is
+   *  kept and named once in the log. A folder a job is in (queued to running) is never touched. */
+  async sweepFolders(): Promise<{ removed: string[]; kept: string[] }> {
+    const removed: string[] = [], kept: string[] = []
+    if (!(this.cfg.keepMs > 0) || this.sweeping) return { removed, kept }
+    this.sweeping = true
+    try {
+      const busy = (d: string): boolean => this.state.jobs.some(j => j.dir === d && !['done', 'failed', 'skipped'].includes(j.state))
+      let tops: string[] = []
+      try { tops = readdirSync(this.cfg.root) } catch { return { removed, kept } }
+      for (const t of tops) {
+        const top = join(this.cfg.root, t)
+        if (t.startsWith('.') || top === this.cfg.stateDir) continue
+        let subs: string[] = []
+        try { if (!lstatSync(top).isDirectory()) continue; subs = readdirSync(top) } catch { continue }
+        for (const s of subs) {
+          const d = join(top, s)
+          try { if (!lstatSync(d).isDirectory()) continue } catch { continue }
+          if (busy(d) || this.now() - lastUsed(d) < this.cfg.keepMs) continue
+          const why = await unsavedWork(d)
+          if (why.length) {
+            kept.push(d)
+            if (!this.keptNamed.has(d)) { this.keptNamed.add(d); this.log('warn', `folder ${d} kept (not used for ${dur(this.cfg.keepMs)}, holds work no remote has): ${why.slice(0, 4).join('; ')}`) }
+            continue
+          }
+          if (this.stopped || busy(d) || this.now() - lastUsed(d) < this.cfg.keepMs) continue    // a job came for it while git ran
+          try { rmSync(d, { recursive: true, force: true }); removed.push(d) } catch (e) { this.log('warn', `folder ${d} not removed: ${e}`) }
+        }
+        try { if (!readdirSync(top).length) rmSync(top, { recursive: true, force: true }) } catch {}
+      }
+      if (removed.length) this.log('info', `${removed.length} folder(s) not used for ${dur(this.cfg.keepMs)} removed: ${removed.map(d => relative(this.cfg.root, d)).join(', ')}`)
+    } finally { this.sweeping = false }
+    return { removed, kept }
+  }
+  /** after a job: what still runs from inside its folder outside its process group gets SIGTERM, SIGKILL a grace later (never while the
+   *  folder's next job runs in it) */
+  private reapStrays(j: Job): void {
+    const d = j.dir
+    if (!d) return
+    const next = (): boolean => this.state.jobs.some(o => o !== j && o.dir === d && o.state === 'running')
+    if (next()) return
+    const pids = procsUnder(d)
+    if (!pids.length) return
+    for (const p of pids) try { process.kill(p, 'SIGTERM') } catch {}
+    this.log('warn', `${j.id}: ${pids.length} process(es) outlived it in ${d}: SIGTERM ${pids.join(', ')}`)
+    this.later(this.cfg.killGraceMs, () => { if (!next()) for (const p of procsUnder(d)) try { process.kill(p, 'SIGKILL') } catch {} })
   }
   /** Onsen 0.29.2: codex takes work (members.takes_work), so a reply to its answer is a Call of its own. Declared once at start (its first status
    *  report makes the member: a 404 is asked again); an Onsen that does not know the field (400) is told once: follow-ups are then taken without a
@@ -1034,6 +1179,7 @@ export class CodexRunner {
       return
     }
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
+    this.later(this.cfg.killGraceMs + 1_000, () => this.reapStrays(j))   // after the group's SIGKILL: what left the group (Call 1197)
     const adopted = code === null && signal === null && !j.why
     const ok = !j.timed_out && !j.why && (adopted ? ev.completed && !!last : code === 0)
     if (ok) {
