@@ -955,6 +955,25 @@ export function createMain(E: MainEnv) {
   const ACCOUNT_WALL = new Set(['rate_limit', 'billing_error', 'account_on_hold', 'authentication_failed', 'oauth_org_not_allowed', 'cloud_credential_error'])
   const backoff = (kind: string, failures: number): number => E.wallBackoff ? E.wallBackoff(kind, failures) : Math.min(1_800_000, 300_000 * 2 ** Math.min(20, failures))
 
+  function outboundToolReply(g: Row, p: string, b: MainEvent): MainReply {
+    const send = /__send_to_agent$/.test(String(b.tool_name ?? ''))
+    if (!send && !/__reply$/.test(String(b.tool_name ?? ''))) return {}
+    let mark: string | undefined, markReplyTo: string | null = null
+    // lanes-golive (A5): the WO-99 lines. no_reply is a mail field; a call ends a conversation as the answer to a call (reply_to, auto no_reply);
+    // a feed post has no addressee. Already ending (or not a send to anyone): no mark.
+    const line = String(b.tool_input?.line ?? '')
+    const ends = line === 'feed' || (line === 'call' ? !!b.tool_input?.reply_to : b.tool_input?.no_reply === true)
+    if (send && !ends && E.stoppedPeers) {
+      // 002v (002s r2 C04, u002s-C04-s2-r2-20261119-215937): the thread gate stopped the conversation and handed its last message to this turn; the
+      // main's answer to that peer ends it. "不用回" is the router's to enforce (identity.md), not the model's to remember: the hook marks the send.
+      const to = String(b.tool_input?.to ?? '').trim().toLowerCase()
+      if (to && E.stoppedPeers(turnWork(g, p).events).includes(to)) mark = `the conversation with ${to} was stopped by the thread gate; this answer ends it`
+      if (mark && line === 'call') { markReplyTo = E.stoppedRequest?.(turnWork(g, p).events, to) ?? null; if (!markReplyTo) mark = undefined }   // a call ends only as an answer (reply_to)
+    }
+    // PL5: the summary gate judges the reply against this turn; 002w (F, gap 18): its C16 claims check judges a send_to_agent the same way
+    return { turn: turnOf(g, p), ...(mark ? { mark_no_reply: mark } : {}), ...(markReplyTo ? { mark_reply_to: markReplyTo } : {}) }
+  }
+
   /** /lanes/main-event: every hook event of the main. The reply is what the hook prints. */
   async function mainEvent(b: MainEvent): Promise<MainReply> {
     const pid = Number(b.pid) || 0
@@ -973,10 +992,17 @@ export function createMain(E: MainEnv) {
       if (r.accepted !== false) { E.log('info', `lanes: main adopted on ${ev} (no SessionStart reached this daemon) session=${b.session_id} pid=${pid}`); g = currentGen() }
     }
     if (!g || !pid || Number(g.pid) !== pid) return {}                       // not the main: nothing of it is tracked
+    if (g.session_ended && ev !== 'SessionEnd') return {}
+    if (b.session_id && b.session_id !== g.session_id) {
+      // The main PID and open prompt identify the turn for the outbound claims check.
+      // A hook from another session may read that turn but cannot advance its cursor or reopen it.
+      if (!b.sub && ev === 'PreToolUse' && g.state === 'in_turn' && b.prompt_id && b.prompt_id === g.prompt_id)
+        return outboundToolReply(g, b.prompt_id, b)
+      return {}
+    }
     // 002r (H05): a subagent's tool call. It starts, continues and ends no turn of the main, opens no tool of the main and is no boundary to pull at
     // (the pulled message would land in the subagent). While the main's turn is open (it waits on its Agent call) the subagent's work is the gen's
     // sign of life; an idle main that leaves an offer untaken is not excused by its background agents.
-    if ((b.session_id && b.session_id !== g.session_id) || (g.session_ended && ev !== 'SessionEnd')) return {}
     if (b.sub && g.state !== 'in_turn') return {}
     lastEventAt.set(g.id, Date.now())
     if (stuck && !stuck.undelivered && stuck.gen === g.id) { stuck = null; E.tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck') }
@@ -1041,21 +1067,7 @@ export function createMain(E: MainEnv) {
         openTools.set(g.id, { name: String(b.tool_name ?? 'tool'), input: b.tool_brief ?? b.tool_input ?? null, at: new Date().toISOString() })
         toolBound.set(g.id, Number(b.tool_timeout_ms) > 0 ? Math.round(Number(b.tool_timeout_ms) * 1.25) : 0)   // the tool's own bound, with a margin
         { const deny = E.toolGate?.(String(b.tool_name ?? ''), b.tool_input ?? {}); if (deny) return { deny } }     // 002w (D): refused before it runs
-        const send = /__send_to_agent$/.test(String(b.tool_name ?? ''))
-        let mark: string | undefined, markReplyTo: string | null = null
-        // lanes-golive (A5): the WO-99 lines. no_reply is a mail field; a call ends a conversation as the answer to a call (reply_to, auto no_reply);
-        // a feed post has no addressee. Already ending (or not a send to anyone): no mark.
-        const line = String(b.tool_input?.line ?? '')
-        const ends = line === 'feed' || (line === 'call' ? !!b.tool_input?.reply_to : b.tool_input?.no_reply === true)
-        if (send && !ends && E.stoppedPeers) {
-          // 002v (002s r2 C04, u002s-C04-s2-r2-20261119-215937): the thread gate stopped the conversation and handed its last message to this turn; the
-          // main's answer to that peer ends it. "不用回" is the router's to enforce (identity.md), not the model's to remember: the hook marks the send.
-          const to = String(b.tool_input?.to ?? '').trim().toLowerCase()
-          if (to && E.stoppedPeers(turnWork(g, p).events).includes(to)) mark = `the conversation with ${to} was stopped by the thread gate; this answer ends it`
-          if (mark && line === 'call') { markReplyTo = E.stoppedRequest?.(turnWork(g, p).events, to) ?? null; if (!markReplyTo) mark = undefined }   // a call ends only as an answer (reply_to)
-        }
-        // PL5: the summary gate judges the reply against this turn; 002w (F, gap 18): its C16 claims check judges a send_to_agent the same way
-        return send || /__reply$/.test(String(b.tool_name ?? '')) ? { turn: turnOf(J().get('main', g.id)!, p), ...(mark ? { mark_no_reply: mark } : {}), ...(markReplyTo ? { mark_reply_to: markReplyTo } : {}) } : {}
+        return outboundToolReply(g, p, b)
       }
       case 'PostToolUse': {
         if (!p) return {}

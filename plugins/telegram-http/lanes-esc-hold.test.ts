@@ -168,6 +168,26 @@ test('an offer nobody took: the lease retries only the fresh lead; the old paylo
   expect(b.row(a).state).toBe('bound')
 })
 
+test('outbound PreToolUse can read the live PID and prompt for C16 across a session mismatch, without reopening it', async () => {
+  const b = await bench(), prompt = 'claims'
+  const id = await b.send('joey', 'restart mock-api')
+  await b.hook('UserPromptSubmit', { prompt_id: prompt, dids: [id] })
+  await b.hook('PostToolUse', { prompt_id: prompt, tool_name: 'Bash', tool_response: '{"error":"forbidden"}' })
+  const event = { prompt_id: prompt, session_id: 'different-session', tool_name: 'mcp__inbox__send_to_agent' }
+  const before = readFileSync(b.E.journal.path, 'utf8')
+  for (const tool_name of [event.tool_name, 'mcp__telegram__reply']) {
+    const reply = await b.hook('PreToolUse', { ...event, tool_name })
+    expect(reply.turn).toMatchObject({ prompt_id: prompt, items: [{ id }], calls: [{ name: 'Bash', result: '{"error":"forbidden"}' }] })
+  }
+  for (const other of [{ pid: PID + 1 }, { prompt_id: 'old' }, { sub: true }, { tool_name: 'Bash' }]) {
+    expect(await b.hook('PreToolUse', { ...event, ...other })).toEqual({})
+  }
+  expect(readFileSync(b.E.journal.path, 'utf8')).toBe(before)
+  b.esc(prompt)
+  expect(await b.hook('PreToolUse', event)).toEqual({})
+  expect(b.M.currentGen()).toMatchObject({ state: 'idle', interrupted_prompt: prompt })
+})
+
 test('300 transcript appends write main rows only at turn boundaries', async () => {
   const b = await bench(), p = 'busy'
   const mainRows = () => readFileSync(b.E.journal.path, 'utf8').trim().split('\n')
