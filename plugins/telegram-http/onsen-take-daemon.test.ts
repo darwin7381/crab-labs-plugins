@@ -346,7 +346,7 @@ test('a refused Haiku notice closes its Item on the first claim, before the newe
   const next = modelItem(f, 'next', 'opus')
   await waitFor(() => next.state === 'completed' && writes().length === 4)
   f.advance(5 * 60_000 + 1)
-  expect(writes()).toEqual(['正在換成 haiku', '直接換沒成功（輸入框已有文字），已強制重開：開起來就用 haiku', '正在換成 opus', '直接換沒成功（輸入框已有文字），已強制重開：開起來就用 opus'])
+  expect(writes()).toEqual(['正在換成 haiku', '已記下：haiku（開起來就用）。直接換沒成功（輸入框已有文字），沒替它重開。', '正在換成 opus', '已記下：opus（開起來就用）。直接換沒成功（輸入框已有文字），沒替它重開。'])
   for (const row of [first, next]) {
     expect(row.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
     expect(f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['completed'])

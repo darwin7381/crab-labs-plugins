@@ -35,7 +35,7 @@ import {
 import { basename, join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { homedir } from 'node:os'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
 import { MainModelControl, type ModelMainLookup } from './model-control.ts'
@@ -335,9 +335,15 @@ export function configureMainModel(main: () => ModelMainLookup, binding: MainPan
   const transcript = new MainModelTranscript(manifest, TMUX_SESSION, initial && initial !== 'unidentified' ? initial.transcript : null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
     type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, ...keys) => binding.sendKeys(pane, ...keys),
-    restart, scope: scopedModelDefault, idleMs: controlWait > 0 ? controlWait : SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS,
+    restart, scope: scopedModelDefault, launched: launchedModel, idleMs: controlWait > 0 ? controlWait : SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS,
     ...(controlWait > 0 ? { pollMs: Math.min(1000, Math.max(20, controlWait / 10)) } : {}), ...timing }, transcript)
   return mainModel
+}
+
+/** The --model argument a main process was started with (the supervisor passes model_override). */
+function launchedModel(pid: number): string | null {
+  const ps = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 })
+  return /\s--model[ =](\S+)/.exec(ps.stdout ?? '')?.[1] ?? null
 }
 
 /** Strip context-window suffixes like `[1m]` and lowercase, for comparisons. */

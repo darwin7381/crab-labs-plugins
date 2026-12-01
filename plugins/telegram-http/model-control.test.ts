@@ -41,6 +41,7 @@ const remembered = (value: string) => expect.stringMatching(new RegExp('^主對�
 const saved = (value: string) => expect.stringMatching(new RegExp('^已記下：' + esc(value) + '（之後重開也會用）。直接換沒成功（.+）；它還在跑這個回合，沒替它重開。$'))
 const resultText = (result: Awaited<ReturnType<MainModelControl['command']>>) => typeof result === 'string' ? result : result.text
 
+const kept = (value: string) => expect.stringMatching(new RegExp('^已記下：' + esc(value) + '（開起來就用）。直接換沒成功（.+），沒替它重開。$'))
 const restarted = (value: string) => expect.stringMatching(new RegExp('^直接換沒成功（.+），已強制重開：開起來就用 ' + esc(value) + '$'))
 
 for (const state of ['unregistered', 'dead registration', 'shell'] as const) {
@@ -84,14 +85,14 @@ test('disconnection or a new PID during the first capture can still save the sel
   }
 })
 
-test('a session changing to an unreadable pane during the first capture restarts with the saved selection', async () => {
+test('a session changing to an unreadable pane during the first capture keeps the saved selection and is not restarted', async () => {
   const f = setup(session => {
     if (session === 'main') { f.ctx.sessionId = 'cleared'; return idle }
     return null
   })
   await f.request()
-  expect(f.messages).toEqual([restarted('opus')])
-  expect(f.restarts).toEqual(['opus'])
+  expect(f.messages).toEqual([kept('opus')])
+  expect(f.restarts).toEqual([])
   expect(f.override()).toBe('opus')
   expect(f.keys).toEqual([])
 })
@@ -125,7 +126,7 @@ test('an absent main gets /clear run when it is back, not a failure', async () =
   expect(f.keys).toEqual(['/clear', 'Enter'])
 })
 
-test('two live candidates or an unreadable registered pane restart once with the saved model', async () => {
+test('two live candidates or an unreadable registered pane keep the saved model without a restart (the supervisor starts it)', async () => {
   const registry = new Registry({ dir: '', workspace: '/workspace', transcripts: () => null, connected: () => true, alive: () => true })
   registry.files = () => ({ entries: [101, 102].map(pid => ({ pid, sessionId: String(pid), kind: 'interactive', cwd: '/workspace', status: 'idle' })), bad: [], unsettled: new Set() })
   for (const peers of [new Set([101, 102]), new Set<number>()]) {
@@ -136,8 +137,8 @@ test('two live candidates or an unreadable registered pane restart once with the
       f.ctx.unidentified = unidentified
       const replies: string[] = []
       replies.push(resultText(await f.ctl.command('/model opus', async text => { replies.push(text) })))
-      expect(replies).toEqual([away('opus'), restarted('opus')])
-      expect(f.restarts).toEqual(['opus'])
+      expect(replies).toEqual([away('opus'), kept('opus')])
+      expect(f.restarts).toEqual([])
       expect(f.override()).toBe('opus')
       expect(f.keys).toEqual([])
     }
@@ -150,7 +151,7 @@ test('the connector saves the selection before looking at a live pane', async ()
   await f.request('haiku')
   expect(observed).toEqual(['haiku', 'haiku'])
   expect(f.keys).toEqual([])
-  expect(f.restarts).toEqual(['haiku'])
+  expect(f.restarts).toEqual([]) // a draft is a person's; nothing was typed, so no restart
 })
 
 test('a mismatched manifest still permits a transcript-confirmed switch and warns about restart', async () => {
@@ -276,7 +277,7 @@ test('startup never sends keys, including on a real quota menu and old options a
   }
   const f = setup(); f.ctx.pane = help; await f.request()
   expect(f.keys).toEqual([])
-  expect(f.messages.at(-1)).toEqual(restarted('opus'))
+  expect(f.messages.at(-1)).toEqual(kept('opus'))
   f.ctx.bound = false
   expect(await f.ctl.dismissLimit()).toBe('unbound')
 })
@@ -363,7 +364,7 @@ test('a session change during capture rechecks the new screen before typing', as
   await f.request()
   expect(sessions).toEqual(['main', 'cleared', 'cleared']) // recheck after delivering the receipt
   expect(f.keys).toEqual([])
-  expect(f.messages[0]).toEqual(restarted('opus'))
+  expect(f.messages[0]).toEqual(kept('opus'))
 })
 
 test('verification after /clear reads only the new session and never sends /model again', async () => {
@@ -402,7 +403,7 @@ test('synchronized input refuses before the receipt or before a later confirmati
   await f.request()
   expect(await f.ctl.dismissLimit()).toBe('synchronized')
   expect(f.keys).toEqual([])
-  expect(f.messages).toEqual([restarted('opus')])
+  expect(f.messages).toEqual([kept('opus')])
   const g = setup()
   g.ctx.send = () => { g.ctx.pane = { ...confirm('Opus 5.5'), synchronized: true } }
   await g.request()
@@ -635,16 +636,19 @@ test('an effort confirmation only accepts the level named by that command', asyn
 
 test('restart preserves a scope warning; an invalid argument is refused without a restart', async () => {
   const f = setup(undefined, () => () => '。無法還原整機的模型預設。', 50)
-  f.ctx.send = () => { throw Error('tmux failed') }
+  // typed into an idle main and never confirmed: the one case that is restarted
   await f.request('claude-fable-5-2')
   expect(f.messages[0]).toEqual(expect.stringMatching(/^直接換沒成功（.+），已強制重開：開起來就用 claude-fable-5-2。無法還原整機的模型預設。$/))
-  f.ctx.unidentified = true // an unresolved target is still a failed switch
+  f.ctx.send = () => { throw Error('tmux failed') }
+  await f.request('haiku') // the keys never went in: kept, not restarted
+  expect(f.messages[1]).toEqual(expect.stringMatching(/^已記下：haiku（開起來就用）。直接換沒成功（.+），沒替它重開。無法還原整機的模型預設。$/))
+  f.ctx.unidentified = true // an unresolved target is waited for, then kept
   await f.request('opus')
-  expect(f.messages[1]).toEqual(restarted('opus'))
+  expect(f.messages[2]).toEqual(kept('opus'))
   await f.request('bad value')
-  expect(f.restarts).toEqual([fable, 'opus'])
+  expect(f.restarts).toEqual([fable])
   expect(f.override()).toBe('opus')
-  expect(f.messages[2]).toBe('沒送：模型代號無效（bad value）')
+  expect(f.messages[3]).toBe('沒送：模型代號無效（bad value）')
 })
 
 test('a second connector request while one runs is acknowledged and runs right after it', async () => {
@@ -688,4 +692,39 @@ test('a /clear that Esc put back into the input box is submitted once', async ()
   }
   expect(await f.ctl.command('/clear', async () => {})).toBe('✅ 主對話已清除')
   expect(f.keys).toEqual(['/clear', 'Enter', 'Escape', 'Enter'])
+})
+
+test('a main that comes back on the requested model (supervisor launched it with the saved choice) is confirmed without keys', async () => {
+  const f = setup()
+  f.ctx.bound = false
+  const launchedWith = new Map<number, string>()
+  ;(f.ctl as any).io.launched = (pid: number) => launchedWith.get(pid) ?? null
+  const notices: string[] = []
+  const done = f.ctl.command('/model claude-fable-5-2', async text => { notices.push(text) })
+  await Bun.sleep(60)
+  expect(f.override()).toBe('claude-fable-5-2')
+  f.ctx.pid = 202; launchedWith.set(202, 'claude-fable-5-2') // the supervisor's restart used the override
+  f.ctx.bound = true
+  expect(await done).toBe('✅ 主對話已用 claude-fable-5-2 開起來')
+  expect(notices).toEqual([away('claude-fable-5-2')])
+  expect(f.keys).toEqual([])
+  expect(f.restarts).toEqual([])
+})
+
+test('a main that comes back booting (pane not tied yet, startup screen) is waited for, never restarted (12-01 21:25 三明治)', async () => {
+  const f = setup(undefined, undefined, 3000, 3)
+  f.ctx.bound = false
+  f.ctx.send = () => f.record('Fable 5.2')
+  const done = f.ctl.command('/model claude-fable-5-2', async () => {})
+  await Bun.sleep(50)
+  f.ctx.bound = true; f.ctx.pane = { ...idle, cmd: 'zsh' }      // registered, pane still a shell
+  await Bun.sleep(150)
+  f.ctx.pane = snap(fixture('cc-05-model.ansi'))                // a startup menu on screen
+  await Bun.sleep(150)
+  expect(f.keys).toEqual([])
+  expect(f.restarts).toEqual([])
+  f.ctx.pane = idle                                             // booted
+  expect(await done).toBe('✅ 主對話已切換為 claude-fable-5-2')
+  expect(f.keys).toEqual(['/model claude-fable-5-2', 'Enter'])
+  expect(f.restarts).toEqual([])
 })

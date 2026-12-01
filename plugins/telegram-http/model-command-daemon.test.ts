@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { modelCommandEnv } from './test-fixtures/model-command-env.ts'
@@ -16,7 +16,8 @@ const api = startBotApiMock(), inboxApi = startBotApiMock()
 let tg: TgDaemon, inbox: TgDaemon
 const received: string[] = []
 const workspace = join(root, 'tg/ws')
-const forced = '直接換沒成功（輸入框已有文字），已強制重開：開起來就用 opus'
+// A draft in the box: nothing typed, so the choice is kept for the next start and the main is not restarted.
+const forced = '已記下：opus（開起來就用）。直接換沒成功（輸入框已有文字），沒替它重開。'
 const env = { GENESIS_LANES: '0', ONSEN_CREDENTIAL_FILE: fixture, ONSEN_OWNER: 'joey', ONSEN_PEER_LOOKUP: '0',
   ONSEN_BASE: 'http://127.0.0.1:' + onsen.port + '/api/onsen', ONSEN_BRIDGE_RETRY_MS: '100,200' }
 const payload = (id: number, text: string, sent_at?: string) => ({ message_id: String(id), conversation_id: onsen.conv(chat), from: 'joey',
@@ -70,7 +71,8 @@ test('model receipt precedes HTTP 200, and a transient result failure is retried
   expect(attempts[0].body.idem_key).toBe(attempts[1].body.idem_key)
   expect(await (await post(p)).json()).toMatchObject({duplicate:true})
   expect(messages().length).toBe(before+2)
-  expect(JSON.parse(readFileSync(join(workspace, 'restarts'), 'utf8')).model_override).toBe('opus') // exactly one saved manifest at kill-session
+  expect(existsSync(join(workspace, 'restarts'))).toBe(false) // never restarted
+  expect(JSON.parse(readFileSync(join(workspace, '.cc-agent.json'), 'utf8')).model_override).toBe('opus') // the saved choice
   onsen.st.messageStatus = undefined
 })
 

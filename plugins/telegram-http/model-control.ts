@@ -13,7 +13,8 @@ type BoundPane = { main: ModelMain; pane: Pane }
 type PaneFailure = { reason: string; state: 'absent' | 'unidentified' | 'changed' }
 type QueuedModel = { main: ModelMain; check: ReturnType<typeof submittedQueue>; sentNow: boolean }
 // receipted: the request already has its receipt (an earlier attempt sent it), so this attempt sends none.
-type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean }
+// typed: this attempt typed the command into an identified pane. waited: it waited for a main that was not there.
+type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean; typed?: boolean; waited?: boolean }
 export type ControlResult = string
 
 type Capture = (until: number, followSession: boolean) => Promise<BoundPane | PaneFailure>
@@ -132,6 +133,7 @@ type IO = {
   // idleMs bounds one request, including the wait for a main that is restarting.
   idleMs: number; verifyMs: number
   pollMs?: number       // how often a request looks for a main that is not there (default 1 s)
+  launched?: (pid: number) => string | null // the --model a main process was started with (ps argv)
   tries?: number        // attempts per request before the result is reported as a failure (default 3)
   retryDelayMs?: number // pause between attempts (default 2 s)
 }
@@ -140,7 +142,6 @@ type IO = {
 function retryable(result: string): boolean {
   return result !== SYNC_INPUT && !result.includes('輸入框已有文字') && !result.includes('模型代號無效')
 }
-const UNSETTLED_WAIT_MS = 60_000
 const waited = (ms: number) => ms >= 60_000 ? Math.round(ms / 60_000) + ' 分鐘' : Math.max(1, Math.round(ms / 1000)) + ' 秒'
 const failureReason = (result: string) => result.replace(/^(?:沒送：(?:畫面上是)?|沒換成(?:：|，畫面上是)|沒清掉(?:：|，畫面上是)|\S+ 沒執行(?:：|，畫面上是))/, '')
 
@@ -277,19 +278,28 @@ export class MainModelControl {
     if (immediate) recordPress(immediate)
     const failed = model !== null ? '沒換成' : command === '/clear' ? '沒清掉' : command + ' 沒執行'
     let first = await this.firstPane(timeout, model !== null && !immediate, attempt)
-    // A main that is restarting comes back by itself (supervisor, wrapper): wait for it and say so
-    // once, instead of handing the command back to the person. Two candidates or a pane that cannot
-    // be tied to the registration usually settle within seconds; they get a minute.
+    // A main that is restarting comes back by itself (supervisor, wrapper; a fleet restart can hold
+    // it in the boot queue for minutes): wait for it and say so once, instead of handing the command
+    // back to the person. A main that just registered and whose pane cannot be tied to it yet is still
+    // booting: wait for that too (12-01 21:25, 三明治: giving up there restarted a booting TUI twice).
     const started = Date.now()
-    const settle = Math.min(timeout, started + UNSETTLED_WAIT_MS)
     let away = false
-    while (!immediate && 'reason' in first && Date.now() < (first.state === 'absent' ? timeout : settle)) {
+    while (!immediate && 'reason' in first && Date.now() < timeout) {
       if (!away) {
         away = true
         await notice('主對話現在不在（正在重開），起來後自動' + (model !== null ? '換成 ' + model : '執行 ' + command) + '，做完回報')
       }
       await Bun.sleep(Math.max(1, Math.min(this.io.pollMs ?? 1000, timeout - Date.now())))
       first = await this.firstPane(timeout, model !== null, attempt)
+    }
+    if (away && attempt) attempt.waited = true
+    // The proper path for a main that was away: the selection is saved before anything else, and the
+    // supervisor starts the main with it (--model from model_override). A main that came back on the
+    // requested model needs no keys; the launch argument is the proof.
+    if (away && model !== null && 'main' in first) {
+      const at = this.io.launched?.(first.main.pid)
+      const named = at ? selection(at) : null
+      if (named && matchesModel(model, named)) return '✅ 主對話已用 ' + named.id + ' 開起來'
     }
     if (immediate && ('reason' in first || !sameTarget(immediate, first))) return '沒換成：無法確認原本的主對話'
     if ('reason' in first) {
@@ -367,6 +377,11 @@ export class MainModelControl {
           stopped = true
           continue
         }
+        // A main that just came back shows startup screens for a while: wait them out, never fail on them.
+        if (away && p.kind === 'blocked' && Date.now() < timeout) {
+          await Bun.sleep(Math.max(1, Math.min(this.io.pollMs ?? 1000, timeout - Date.now())))
+          continue
+        }
         if (p.kind !== 'busy' || Date.now() >= timeout || wait.requested || !deferred) {
           return (wait.requested ? failed + '，畫面上是' : '沒送：畫面上是') + description
         }
@@ -386,6 +401,7 @@ export class MainModelControl {
       const sentAt = Date.now()
       if (!queued) await this.io.type(target.id, command)
       typed = true
+      if (attempt) attempt.typed = true
       let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false, resubmitted = false
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
@@ -518,7 +534,7 @@ export class MainModelControl {
     attempt: ModelAttempt = {}): Promise<ControlResult> {
     return this.transcript.withSelection(model, async writeError => {
       const tries = attempt.immediate ? 1 : Math.max(1, this.io.tries ?? 3)
-      let result: string | null = null, note = '', busy = false, made = 0
+      let result: string | null = null, note = '', busy = false, made = 0, typedAny = false
       for (let n = 1; ; n++) {
         made = n
         let restore: (() => string) | undefined
@@ -538,6 +554,7 @@ export class MainModelControl {
         }
         note = restore?.() ?? note
         busy = !!current.busyTarget
+        typedAny ||= !!current.typed
         if (result === null || result.startsWith('✅') || n >= tries || !this.retry(result)) break
         await this.again(n, result, notice)
       }
@@ -550,7 +567,10 @@ export class MainModelControl {
       if (attempt.immediate) return result + '。已記下：' + model + '，沒替它重開。' + note
       const tried = made > 1 ? '直接換 ' + made + ' 次都沒成功' : '直接換沒成功'
       // A running turn is never cut by a restart (nestor/三明治 real-money turns, Chiron 17388).
-      if (busy) return '已記下：' + model + '（之後重開也會用）。' + tried + '（' + reason + '）；它還在跑這個回合，沒替它重開。' + note
+      if (busy) return '已記下：' + model + '（之後重開也會用）。' + tried + '（' + reason + '）；它還在跑這個回合，沒替它重開' + (note || '。')
+      // A restart only helps a main that was up, took the command and did not switch. A main that was
+      // away, booting or never took keys is the supervisor's to start, and it starts with the saved model.
+      if (!typedAny) return '已記下：' + model + '（開起來就用）。' + tried + '（' + reason + '），沒替它重開' + (note || '。')
       try { await this.io.restart(source) }
       catch (e) { return '已記下 ' + model + '，' + tried + '（' + reason + '），強制重開失敗：' + (e instanceof Error ? e.message : String(e)) + note }
       return tried + '（' + reason + '），已強制重開：開起來就用 ' + model + note
