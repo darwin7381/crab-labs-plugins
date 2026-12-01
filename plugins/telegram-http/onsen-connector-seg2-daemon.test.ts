@@ -215,7 +215,7 @@ test('4b. /clear with no Action (Onsen refused it): the reply is one Onsen messa
   expect(apiK.calls).toEqual([]); expect((await health(clearDaemon)).connector.bot_api_refused).toEqual({})
 }, 30000)
 
-test('a waiting model option belongs to its sender through the picker and accepts one native escalation', async () => {
+test('a picker option chosen in a running turn is applied at once for its sender, without a button or cutting the turn', async () => {
   const by = 'member-two'
   writeFileSync(join(clearDir, 'busy'), '')
   expect(await until(() => tm('capture-pane', '-p', '-t', clearPane).stdout.includes('esc to interrupt'), 3000)).toBe(true)
@@ -225,21 +225,28 @@ test('a waiting model option belongs to its sender through the picker and accept
   expect(picker.assignees).toEqual([by])
   const fable = picker.options.find((o: any) => o.label.includes('Fable'))!
   await control(clearDaemon, onsen.press(picker.id, fable.id, by))
-  const waiting = () => made('k', a => !old.has(a.id) && a.options[0].id === 'control-now')[0]
-  expect(await until(() => !!waiting())).toBe(true)
-  const w = waiting()
-  expect(w.assignees).toEqual([by])
-  expect(w.body.text).toBe('正在換成 claude-fable-5-2，正在等這個回合結束')
-  expect(w.options).toEqual([{ id: 'control-now', label: '⚡ 立即執行' }])
-  // A control delivered without a resolution by this person cannot spend the button.
-  await control(clearDaemon, onsen.press(w.id, 'control-now', 'joey'))
-  await sleep(350)
-  expect(readFileSync(join(clearDir, 'typed'), 'utf8')).not.toContain('/model')
-  const mine = onsen.press(w.id, 'control-now', by)
-  await Promise.all([control(clearDaemon, mine), control(clearDaemon, mine)])
   expect(await until(() => said().some(x => x.body === '✅ 主對話已切換為 claude-fable-5-2'))).toBe(true)
   expect(readFileSync(join(clearDir, 'typed'), 'utf8').match(/\/model claude-fable-5-2/g)).toHaveLength(1)
-  expect(acall(w.id, 'applied')).toHaveLength(1)
+  expect(made('k', a => !old.has(a.id) && a.options?.[0]?.id === 'control-now')).toHaveLength(0)
+  expect(existsSync(join(clearDir, 'busy'))).toBe(true) // the running turn was not interrupted
+  rmSync(join(clearDir, 'busy'), { force: true })
+  expect(await until(() => !tm('capture-pane', '-p', '-t', clearPane).stdout.includes('esc to interrupt'), 3000)).toBe(true)
+}, 25000)
+
+test('a /clear sent into a running turn is released with Esc and clears at once', async () => {
+  writeFileSync(join(clearDir, 'busy'), '')
+  expect(await until(() => tm('capture-pane', '-p', '-t', clearPane).stdout.includes('esc to interrupt'), 3000)).toBe(true)
+  const keysFile = join(clearDir, 'keys'), keysBefore = existsSync(keysFile) ? readFileSync(keysFile, 'utf8') : ''
+  const old = new Set(onsen.actions.keys()), saidBefore = said().length
+  expect((await hand(clearDaemon, cmd(2093, '/clear'), 93)).json.handled_here).toBe(true)
+  const cleared = () => made('k', a => !old.has(a.id) && String(a.body?.text ?? '').includes('主對話已清除')).length +
+    said().slice(saidBefore).filter(b => String(b.body).includes('主對話已清除')).length
+  const ok = await until(() => cleared() === 1, 10000)
+  if (!ok) console.error('keys:', existsSync(keysFile) ? readFileSync(keysFile, 'utf8') : '(none)', 'said:', said().slice(saidBefore).map(b => b.body),
+    'pane:', tm('capture-pane', '-p', '-t', clearPane).stdout)
+  expect(ok).toBe(true)
+  expect(readFileSync(keysFile, 'utf8').slice(keysBefore.length)).toBe('Escape\n')
+  expect(existsSync(join(clearDir, 'busy'))).toBe(false)
 }, 25000)
 
 test('5. a page message "/status" (via web, kind text) is a command too; "/nosuch x" goes on to the session as a message', async () => {

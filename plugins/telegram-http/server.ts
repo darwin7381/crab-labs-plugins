@@ -45,7 +45,7 @@ import {
   type ClearHooks,
 } from './channel-bot-control.ts'
 import { SEND_NOW, WaitButtonUnavailable, type ControlWait } from './control-wait.ts'
-import { withModelRetry, type ModelMainLookup } from './model-control.ts'
+import { type ModelMainLookup } from './model-control.ts'
 import { orderBotMenu } from './bot-menu.ts'
 import {
   isRoamerEnabled,
@@ -164,6 +164,7 @@ const INBOX_ONLY = process.env.CHANNEL_INBOX_ONLY === '1'
 const CONNECTOR_AGENT = Onsen.agentName(process.env, process.env.AGENT_WORKSPACE_DIR ?? dirname(STATE_DIR))
 const ROAMER = !INBOX_ONLY && Onsen.isRoamerEnv(process.env)
 const DAEMON_STARTED_MS = Math.floor(performance.timeOrigin)
+const STALE_MODEL_MS = 10 * 60_000 // a /model this much older than the daemon is not replayed
 const CONNECTOR = !INBOX_ONLY && !ROAMER
 if (!TOKEN && ROAMER) {
   process.stderr.write(
@@ -648,7 +649,10 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   if (!where) return false
   const cmd = command.name, t = where === 'group' || cmd === '/model' ? command.text : text.trim()
   const here: Lanes.TopicAsk = { chat, ...(topic != null ? { topic } : {}) }
-  const stale = cmd === '/model' && !(Date.parse(atIso ?? '') >= DAEMON_STARTED_MS)
+  // A /model sent shortly before a restart or an update still runs (Joey TG 8725: never ask him to send it again);
+  // one sent long before is not replayed.
+  const sentAt = Date.parse(atIso ?? '')
+  const stale = cmd === '/model' && !(sentAt >= DAEMON_STARTED_MS - STALE_MODEL_MS)
   let notice = 0
   const reply = (msg: string, opts?: ReplyOptions) => {
     const send = () => sendTextWithMaybeKeyboard(chat, msg, opts?.keyboard, here, { sender, wait: opts?.wait })
@@ -667,7 +671,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
   try {
     handled = await handledHere({ chat, id: ref, from: userId, ...(via ? { via } : {}) }, 'command', () => Onsen.withSender('system:control', async () => {
       if (stale) {
-        await reply(withModelRetry('這則是換版或重開前送的，沒做', t.slice(cmd.length).trim()))
+        await reply('沒做：這則 /model 是換版或重開之前' + (Number.isFinite(sentAt) ? ' ' + Math.round((DAEMON_STARTED_MS - sentAt) / 60_000) + ' 分鐘' : '') + '送的，太舊了')
         return true
       }
       if (cmd === '/start') { await reply(START_TEXT); return true }

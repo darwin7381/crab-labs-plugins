@@ -5,23 +5,20 @@ import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
 import { MainModelTranscript, controlOutput, matchesModel, modelReceipt, nextMainRequest, selection, submittedQueue, validModel } from './model-transcript.ts'
 
-type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; queued?: string; modelToast?: string }
+// writable: the input box takes a new message without joining a queue of other messages.
+// typable: the input box takes keys at all (an empty box, also under queued messages).
+type Screen = { kind: 'idle' | 'busy' | 'blocked' | 'limit' | 'confirm' | 'synchronized'; description: string; setting?: 'model' | 'effort'; target?: string; options?: MenuOption[]; choice?: number; writable?: boolean; typable?: boolean; queued?: string; modelToast?: string; effortToast?: string; draft?: string }
 type Pane = Screen & { id: string; text: string }
 type BoundPane = { main: ModelMain; pane: Pane }
 type PaneFailure = { reason: string; state: 'absent' | 'unidentified' | 'changed' }
 type QueuedModel = { main: ModelMain; check: ReturnType<typeof submittedQueue>; sentNow: boolean }
-type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel }
-export type ControlResult = string | { text: string; applyNow: () => Promise<ControlResult> }
+// receipted: the request already has its receipt (an earlier attempt sent it), so this attempt sends none.
+type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean }
+export type ControlResult = string
 
 type Capture = (until: number, followSession: boolean) => Promise<BoundPane | PaneFailure>
 const noPane = '找不到唯一的主對話 tmux pane'
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
-
-export function withModelRetry(message: string, value: string): string {
-  const argument = validModel(value) ? value : '<value>'
-  const command = value ? '/model ' + argument : '/model'
-  return message + '\n請再送一次 `' + command + '`'
-}
 
 export function modelScreen(snap: Snap, busy = false): Screen {
   if (snap.synchronized) return { kind: 'synchronized', description: SYNC_INPUT }
@@ -70,9 +67,12 @@ export function modelScreen(snap: Snap, busy = false): Screen {
   if (facts.menu_open) {
     return { kind: 'blocked', description: menuHeading || facts.question.split('\n')[0] || facts.options[0]?.text || '其他選單' }
   }
-  const latest = above.at(-1)?.trim()
-  const modelToast = latest?.startsWith('Set model to ') ? latest : undefined
-  if (facts.input_typed) return { kind: 'blocked', description: '輸入框已有文字', modelToast }
+  // Mid-turn the toast stands alone above the box; on an idle prompt it is the ⎿ output of the command.
+  const latest = toastLine(above.at(-1) ?? '')
+  const modelToast = latest.startsWith('Set model to ') ? latest : undefined
+  // Mid-turn /effort leaves no transcript record (2.1.332, lab 12-01): its toast is the proof.
+  const effortToast = latest.startsWith('Set effort level to ') ? latest : undefined
+  if (facts.input_typed) return { kind: 'blocked', description: '輸入框已有文字', modelToast, draft: /^\s*❯\s?(.*)$/.exec(box[0] ?? '')?.[1]?.trim() }
   const writable = prompt && facts.input_typed === false
   const editingQueue = [...box, ...below].some(l => /Press up to edit queued messages/i.test(l))
   if (busy || screenActivity(st).busy || editingQueue) {
@@ -81,11 +81,15 @@ export function modelScreen(snap: Snap, busy = false): Screen {
     const labels = above.flatMap((l, i) => /^\s*⎿\s+Queued\s*·\s*ctrl\+x ctrl\+s to send now\s*$/i.test(l) ? [i] : [])
     const label = labels[0] ?? -1
     const queued = editingQueue && labels.length === 1 && !/^❯(?:\s|$)/.test(above[label - 2] ?? '') ? /^❯\s+(.+)$/.exec(above[label - 1] ?? '')?.[1]?.trim() : undefined
-    return { kind: 'busy', modelToast, writable: writable && !editingQueue, queued: writable ? queued : undefined,
+    return { kind: 'busy', modelToast, effortToast, writable: writable && !editingQueue, typable: writable, queued: writable ? queued : undefined,
       description: editingQueue ? (queued ? queued + ' 已排隊' : '輸入佇列有其他訊息') : (modelToast ?? '回合進行中') }
   }
-  if (prompt && facts.input_typed === false) return { kind: 'idle', description: '空白輸入框', modelToast }
+  if (prompt && facts.input_typed === false) return { kind: 'idle', description: '空白輸入框', modelToast, effortToast }
   return { kind: 'blocked', description: '無法辨識的畫面' }
+}
+
+function toastLine(row: string): string {
+  return row.trim().replace(/^⎿\s+/, '')
 }
 
 // An old toast can become the last output again on redraw. Look for an extra
@@ -94,7 +98,7 @@ function freshToast(before: string, after: string, toast: string, command: strin
   function occurrences(text: string) {
     let lines = 0, pairs = 0, previous = ''
     for (const row of text.split('\n')) {
-      const line = row.trim()
+      const line = toastLine(row)
       if (!line) continue
       if (line === toast) {
         lines++
@@ -125,8 +129,20 @@ type IO = {
   key: (pane: string, ...keys: string[]) => Promise<void>
   restart: (source?: StopCommand) => Promise<unknown>
   scope?: (value: string) => () => string
+  // idleMs bounds one request, including the wait for a main that is restarting.
   idleMs: number; verifyMs: number
+  pollMs?: number       // how often a request looks for a main that is not there (default 1 s)
+  tries?: number        // attempts per request before the result is reported as a failure (default 3)
+  retryDelayMs?: number // pause between attempts (default 2 s)
 }
+
+// A failure another attempt cannot change: a person is typing in the pane or the request itself is wrong.
+function retryable(result: string): boolean {
+  return result !== SYNC_INPUT && !result.includes('輸入框已有文字') && !result.includes('模型代號無效')
+}
+const UNSETTLED_WAIT_MS = 60_000
+const waited = (ms: number) => ms >= 60_000 ? Math.round(ms / 60_000) + ' 分鐘' : Math.max(1, Math.round(ms / 1000)) + ' 秒'
+const failureReason = (result: string) => result.replace(/^(?:沒送：(?:畫面上是)?|沒換成(?:：|，畫面上是)|沒清掉(?:：|，畫面上是)|\S+ 沒執行(?:：|，畫面上是))/, '')
 
 export class MainModelControl {
   private closing?: { pane: string; work: Promise<'ok' | 'stuck' | 'synchronized'> }
@@ -259,16 +275,34 @@ export class MainModelControl {
       press.read = nextMainRequest(main.transcript, main.sessionId, Date.now())
     }
     if (immediate) recordPress(immediate)
-    const first = await this.firstPane(timeout, model !== null && !immediate, attempt)
+    const failed = model !== null ? '沒換成' : command === '/clear' ? '沒清掉' : command + ' 沒執行'
+    let first = await this.firstPane(timeout, model !== null && !immediate, attempt)
+    // A main that is restarting comes back by itself (supervisor, wrapper): wait for it and say so
+    // once, instead of handing the command back to the person. Two candidates or a pane that cannot
+    // be tied to the registration usually settle within seconds; they get a minute.
+    const started = Date.now()
+    const settle = Math.min(timeout, started + UNSETTLED_WAIT_MS)
+    let away = false
+    while (!immediate && 'reason' in first && Date.now() < (first.state === 'absent' ? timeout : settle)) {
+      if (!away) {
+        away = true
+        await notice('主對話現在不在（正在重開），起來後自動' + (model !== null ? '換成 ' + model : '執行 ' + command) + '，做完回報')
+      }
+      await Bun.sleep(Math.max(1, Math.min(this.io.pollMs ?? 1000, timeout - Date.now())))
+      first = await this.firstPane(timeout, model !== null, attempt)
+    }
     if (immediate && ('reason' in first || !sameTarget(immediate, first))) return '沒換成：無法確認原本的主對話'
+    if ('reason' in first) {
+      if (model !== null && first.state === 'absent') return null
+      return failed + '：主對話等了 ' + waited(Date.now() - started) + '都沒起來（' + first.reason + '）'
+    }
     const observe = (bound: BoundPane) => {
       if (attempt && (bound.main.busy || bound.pane.kind === 'busy')) attempt.busyTarget = { ...bound.main, paneId: bound.pane.id }
     }
-    if ('pane' in first) observe(first)
-    if (model !== null && 'reason' in first && first.state === 'absent') return null
-    const initial = 'pane' in first ? first.pane : null
-    if (initial?.kind === 'synchronized') return SYNC_INPUT
-    const main = 'main' in first ? first.main : null
+    observe(first)
+    const initial = first.pane
+    if (initial.kind === 'synchronized') return SYNC_INPUT
+    const main = first.main
     const wait = new ControlWait(() => {
       if (!model || immediate) return
       const current = this.io.main()
@@ -276,9 +310,12 @@ export class MainModelControl {
     })
     if (immediate) wait.press()
     const effort = command.startsWith('/effort ')
-    const deferred = model !== null || effort || command.startsWith('/codex:setup ')
+    // Joey TG 8725–8744: /clear, /model and /effort run when they arrive. Claude Code 2.1.332 applies
+    // /model and /effort mid-turn (confirm dialog, then the toast); it queues /clear, and Esc runs the
+    // queued /clear at once, also during compaction. ctrl+x ctrl+s does not release it.
+    const runNow = model !== null || effort || command === '/clear'
+    const deferred = command.startsWith('/codex:setup ')
     const starting = model !== null ? '正在換成 ' + model : '正在執行 ' + command
-    const failed = model !== null ? '沒換成' : command === '/clear' ? '沒清掉' : command + ' 沒執行'
     let offered = !!immediate, ownsInput = false, typed = false, description = noPane
     const offer = async (text: string) => {
       if (offered) return
@@ -292,13 +329,13 @@ export class MainModelControl {
     try {
       // Acknowledgement must arrive before the first key. Capture the main before
       // offering the button so a later reconnect cannot redirect the command.
-      if (!immediate && deferred && (model === null || initial)) {
-        if (initial?.kind === 'busy') await offer(starting + '，正在等這個回合結束')
+      // The receipt goes out before the first key: if Onsen refuses it, nothing was done and the
+      // command can be redelivered. /model and /effort always get one; /clear's result is its receipt.
+      if (!immediate && deferred) {
+        if (initial.kind === 'busy') await offer(starting + '，正在等這個回合結束')
         else await notice(starting)
-      }
-      if ('reason' in first) {
-        if (first.reason !== noPane) return failed + '：' + first.reason
-        return (command === '/clear' ? '沒清掉，畫面上是' : '沒送：') + noPane
+      } else if (!immediate && (model !== null || effort) && !away && !attempt?.receipted) {
+        await notice(starting)
       }
       const { capture, pane: target } = first
       let bound: BoundPane = first
@@ -306,7 +343,7 @@ export class MainModelControl {
       let queued: QueuedModel | undefined
       for (;;) {
         const next = await capture(timeout, model !== null && !immediate)
-        if ('reason' in next) return model !== null && next.state === 'absent' ? null : failed + '：' + next.reason
+        if ('reason' in next) return failed + '：' + next.reason
         observe(next)
         bound = next
         const p = bound.pane
@@ -318,7 +355,13 @@ export class MainModelControl {
           queued = previous
           break
         }
-        if (p.kind === 'idle' || p.kind === 'busy' && p.writable && (!deferred || wait.requested)) break
+        // The same command already waits in Claude Code's queue (an earlier request typed it):
+        // release that one instead of typing a second copy behind it.
+        if (runNow && p.kind === 'busy' && p.queued === command) {
+          queued = { main: { ...bound.main, paneId: p.id }, check: submittedQueue(bound.main.transcript, bound.main.sessionId, command), sentNow: false }
+          break
+        }
+        if (p.kind === 'idle' || p.kind === 'busy' && (deferred ? p.writable && wait.requested : runNow ? p.typable : p.writable)) break
         if (model !== null && p.kind === 'limit' && !stopped) {
           if (await this.stopLimit(bound.main, p) === 'synchronized') return SYNC_INPUT
           stopped = true
@@ -343,10 +386,10 @@ export class MainModelControl {
       const sentAt = Date.now()
       if (!queued) await this.io.type(target.id, command)
       typed = true
-      let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false
+      let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false, resubmitted = false
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
-        if ('reason' in next) return model !== null && next.state === 'absent' ? null : failed + '：' + next.reason
+        if ('reason' in next) return failed + '：' + next.reason
         observe(next)
         const { main: now, pane: live } = next
         const same = now.sessionId === submittedMain.sessionId && now.transcript === submittedMain.transcript
@@ -368,13 +411,32 @@ export class MainModelControl {
               return '✅ 主對話已切換為 ' + reply.id
             }
           }
+        } else if (effort && same && live.effortToast && live.effortToast.toLowerCase().startsWith('set effort level to ' + command.slice(8).toLowerCase()) &&
+            freshToast(bound.pane.text, live.text, live.effortToast, command)) {
+          return '✅ 已執行 ' + command + '：' + live.effortToast
         } else if (command !== '/clear' || followingClear) {
           const output = controlOutput(now.transcript, now.sessionId, command, sentAt, deadline)
           if (output !== null) return command === '/clear' ? '✅ 主對話已清除' : '✅ 已執行 ' + command + (output ? '：' + output : '')
         }
         if (live.kind === 'synchronized') return SYNC_INPUT
-        if (ownsInput && same && live.queued === command) {
-          if (!sentNow && Date.now() < timeout) {
+        // If Esc put our queued command back into the input box instead of running it, submit it.
+        if (sentNow && !resubmitted && same && live.kind === 'blocked' && live.draft === command) {
+          resubmitted = true
+          await this.io.key(target.id, 'Enter')
+          deadline = Date.now() + this.io.verifyMs
+        }
+        // A /clear typed into a running turn is queued; when the label is not readable (other
+        // messages queued with it), a /clear still busy after 1.5 s is in that queue too.
+        const ownQueued = ownsInput && same && !sentNow && (live.queued === command ||
+          command === '/clear' && live.kind === 'busy' && Date.now() - sentAt >= Math.min(1500, this.io.verifyMs / 3))
+        if (ownQueued && Date.now() < timeout) {
+          if (runNow) {
+            // Esc ends the turn, or the compaction, and Claude Code runs the queued command at once.
+            sentNow = true
+            if (attempt?.queue) attempt.queue.sentNow = true
+            await this.io.key(target.id, 'Escape')
+            deadline = Date.now() + this.io.verifyMs
+          } else {
             if (!wait.requested) deadline = Math.max(deadline, Math.min(timeout, Date.now() + this.io.verifyMs))
             if (!offered) {
               await offer(command + ' 已排隊，正在等這個回合結束')
@@ -385,7 +447,7 @@ export class MainModelControl {
             if (queue === 'ours') {
               sentNow = true
               if (attempt?.queue) attempt.queue.sentNow = true
-              await this.io.key(target.id, 'C-x', 'C-s')
+              await this.io.key(target.id, 'Escape') // ctrl+x ctrl+s does not release a queued command (2.1.332)
               deadline = Date.now() + this.io.verifyMs
             }
           }
@@ -423,48 +485,75 @@ export class MainModelControl {
   }
 
   async command(command: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand): Promise<ControlResult> {
-    if (!command.startsWith('/model ')) return (await this.execute(command, notice, () => beforeType?.()))!
+    if (!command.startsWith('/model ')) {
+      // Joey TG 8725: a failed attempt is reported and tried again here, never handed back to him.
+      const tries = Math.max(1, this.io.tries ?? 3)
+      for (let n = 1; ; n++) {
+        let result: string | null
+        try { result = await this.execute(command, notice, () => beforeType?.(), { receipted: n > 1 }) }
+        catch (e) {
+          if (n === 1) throw e // a refused first notice is redelivered with the whole command
+          result = command + ' 沒執行：' + (e instanceof Error ? e.message : String(e))
+        }
+        if (result === null || result.startsWith('✅') || n >= tries || !this.retry(result)) return result ?? command + ' 沒執行'
+        await this.again(n, result, notice)
+      }
+    }
     const model = command.slice(7)
-    if (!validModel(model)) return withModelRetry('沒送：模型代號無效', model)
+    if (!validModel(model)) return '沒送：模型代號無效（' + model + '）'
     return this.switchModel(model, notice, beforeType, source)
+  }
+
+  private retry(result: string): boolean {
+    return retryable(result) && !result.includes('都沒起來')
+  }
+
+  private async again(n: number, result: string, notice: ControlNotice): Promise<void> {
+    try { await notice('第 ' + n + ' 次沒成功（' + failureReason(result) + '），自己再試一次') }
+    catch { /* the next attempt runs whether or not this line was delivered */ }
+    await Bun.sleep(this.io.retryDelayMs ?? 2000)
   }
 
   private async switchModel(model: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand,
     attempt: ModelAttempt = {}): Promise<ControlResult> {
     return this.transcript.withSelection(model, async writeError => {
-      let restore: (() => string) | undefined
-      let deliveryError: unknown
-      let result: string | null
-      try {
-        result = await this.execute('/model ' + model, async (text, wait) => {
-          try { await notice(text, wait) }
-          catch (e) { deliveryError = e; throw e }
-        }, () => {
-          beforeType?.()
-          restore = this.io.scope?.(model)
-        }, attempt)
-      } catch (e) {
-        if (e === deliveryError) throw e // allow redelivery of a refused initial notice
-        result = '沒送：' + (e instanceof Error ? e.message : String(e))
+      const tries = attempt.immediate ? 1 : Math.max(1, this.io.tries ?? 3)
+      let result: string | null = null, note = '', busy = false, made = 0
+      for (let n = 1; ; n++) {
+        made = n
+        let restore: (() => string) | undefined
+        let deliveryError: unknown
+        const current: ModelAttempt = n === 1 ? attempt : { receipted: true }
+        try {
+          result = await this.execute('/model ' + model, async (text, wait) => {
+            try { await notice(text, wait) }
+            catch (e) { deliveryError = e; throw e }
+          }, () => {
+            beforeType?.()
+            restore = this.io.scope?.(model)
+          }, current)
+        } catch (e) {
+          if (e === deliveryError && n === 1) throw e // allow redelivery of a refused initial notice
+          result = '沒送：' + (e instanceof Error ? e.message : String(e))
+        }
+        note = restore?.() ?? note
+        busy = !!current.busyTarget
+        if (result === null || result.startsWith('✅') || n >= tries || !this.retry(result)) break
+        await this.again(n, result, notice)
       }
-      const note = restore?.() ?? ''
       if (result?.startsWith('✅')) {
         return result + note + (writeError === null ? '' : '（設定檔沒寫進去：' + writeError + '，重開後會回到原本的模型）')
       }
-      if (writeError !== null) {
-        const reason = result?.replace(/^(?:沒送：(?:畫面上是)?|沒換成(?:：|，畫面上是))/, '') ?? '主對話已離線'
-        return '沒換成：設定檔寫不進去（' + writeError + '），也沒辦法直接換：' + reason + note
-      }
-      if (result === null) return '主對話正在重開，已記下：開起來就用 ' + model + note
+      const reason = result === null ? '主對話等了 ' + waited(this.io.idleMs) + '都沒起來' : failureReason(result)
+      if (writeError !== null) return '沒換成：設定檔寫不進去（' + writeError + '），也沒辦法直接換：' + reason + note
+      if (result === null) return reason + '，已記下：開起來就用 ' + model + note
       if (attempt.immediate) return result + '。已記下：' + model + '，沒替它重開。' + note
-      const target = attempt.busyTarget
-      if (target) return {
-        text: '已記下：' + model + '。它還在跑這個回合，沒替它重開。' + note,
-        applyNow: () => this.switchModel(model, notice, beforeType, source, { immediate: target, queue: attempt.queue }),
-      }
+      const tried = made > 1 ? '直接換 ' + made + ' 次都沒成功' : '直接換沒成功'
+      // A running turn is never cut by a restart (nestor/三明治 real-money turns, Chiron 17388).
+      if (busy) return '已記下：' + model + '（之後重開也會用）。' + tried + '（' + reason + '）；它還在跑這個回合，沒替它重開。' + note
       try { await this.io.restart(source) }
-      catch (e) { return '已記下 ' + model + '，強制重開失敗：' + (e instanceof Error ? e.message : String(e)) + note }
-      return '直接換沒成功，已強制重開：開起來就用 ' + model + note
+      catch (e) { return '已記下 ' + model + '，' + tried + '（' + reason + '），強制重開失敗：' + (e instanceof Error ? e.message : String(e)) + note }
+      return tried + '（' + reason + '），已強制重開：開起來就用 ' + model + note
     })
   }
 }

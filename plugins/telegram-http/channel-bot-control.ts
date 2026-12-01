@@ -32,15 +32,14 @@
 import {
   readdirSync, readFileSync, statSync, existsSync, writeFileSync, openSync, readSync, closeSync,
 } from 'node:fs'
-import { AsyncLocalStorage } from 'node:async_hooks'
 import { basename, join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
-import { MainModelControl, withModelRetry, type ControlResult, type ModelMainLookup } from './model-control.ts'
-import { SEND_NOW, SEND_NOW_LABEL, ControlWait, WaitButtonUnavailable } from './control-wait.ts'
+import { MainModelControl, type ModelMainLookup } from './model-control.ts'
+import { SEND_NOW, SEND_NOW_LABEL, ControlWait } from './control-wait.ts'
 import { MainModelTranscript, matchesModel } from './model-transcript.ts'
 import type { MainPaneBinding } from './pane-look.ts'
 
@@ -318,7 +317,7 @@ export function transcriptConfirmsSwitch(recs: unknown[], cmd: string, value: st
 // (5) sends a follow-up TG message reporting confirmed / unconfirmed
 // honestly. The immediate "已送" reply no longer claims success.
 
-/** How long we're willing to wait for claude to go idle before typing. */
+/** How long one control request may take, including the wait for a main that is restarting. */
 const SWITCH_IDLE_WAIT_MS = 10 * 60_000
 /** Post-type verification window (extended while the command sits queued). */
 const SWITCH_VERIFY_MS = 45_000
@@ -329,12 +328,15 @@ const SWITCH_TOTAL_CAP_MS = 12 * 60_000
 // existing per-target controls. Both the typed command and a picker tap enter here.
 let mainModel: MainModelControl | undefined
 export function configureMainModel(main: () => ModelMainLookup, binding: MainPaneBinding, manifest: string,
-  report: (e: unknown) => void, restart = restartClaudeTUI): MainModelControl {
+  report: (e: unknown) => void, restart = restartClaudeTUI, timing: { idleMs?: number; pollMs?: number; retryDelayMs?: number } = {}): MainModelControl {
+  // CHANNEL_BOT_CONTROL_WAIT_MS: a shorter bound for one request (daemon tests); production uses SWITCH_IDLE_WAIT_MS.
+  const controlWait = Number(process.env.CHANNEL_BOT_CONTROL_WAIT_MS ?? '')
   const initial = main()
   const transcript = new MainModelTranscript(manifest, TMUX_SESSION, initial && initial !== 'unidentified' ? initial.transcript : null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
     type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, ...keys) => binding.sendKeys(pane, ...keys),
-    restart, scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
+    restart, scope: scopedModelDefault, idleMs: controlWait > 0 ? controlWait : SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS,
+    ...(controlWait > 0 ? { pollMs: Math.min(1000, Math.max(20, controlWait / 10)) } : {}), ...timing }, transcript)
   return mainModel
 }
 
@@ -1276,51 +1278,42 @@ export type ClearHooks = {
   afterClear?: (okText: string) => Promise<boolean>
 }
 
-const savedModelButtons = new Map<string, ControlWait>()
+// One control command at a time per pane. A command that arrives while another one runs is
+// acknowledged at once and runs right after it: never refused, never handed back (Joey TG 8725).
+const controlTail = new Map<string, Promise<void>>()
 
 async function runMainControl(control: MainModelControl, command: string, tmux: string,
-  reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks?: ClearHooks, applyNow?: () => Promise<ControlResult>): Promise<void> {
-  const switching = /^\/(model|effort) /.test(command)
-  const previous = switchInFlight.get(tmux)
-  if (switching && previous) {
-    const reason = '沒送：已有切換進行中（' + previous + '）'
-    await reply(command.startsWith('/model ') ? withModelRetry(reason, command.slice(7)) : reason)
+  reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks?: ClearHooks): Promise<void> {
+  const ahead = controlTail.get(tmux)
+  const done = Promise.withResolvers<void>()
+  const tail = (ahead ?? Promise.resolve()).then(() => done.promise)
+  controlTail.set(tmux, tail)
+  void tail.finally(() => { if (controlTail.get(tmux) === tail) controlTail.delete(tmux) })
+  if (ahead) {
+    try { await reply('前一個指令還在做，做完接著做 ' + command) }
+    catch (e) { done.resolve(); throw e } // a refused acknowledgement is redelivered with the command
+    void ahead.then(() => runMainControlNow(control, command, tmux, reply, hooks, done.resolve))
+      .catch(err => { done.resolve(); console.error('control result:', err) })
     return
   }
-  if (switching) {
-    savedModelButtons.get(tmux)?.finished.abort()
-    savedModelButtons.delete(tmux)
-    switchInFlight.set(tmux, command)
-  }
+  try { await runMainControlNow(control, command, tmux, reply, hooks, done.resolve) }
+  catch (e) { done.resolve(); throw e }
+}
 
+async function runMainControlNow(control: MainModelControl, command: string, tmux: string,
+  reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks: ClearHooks | undefined, settled: () => void): Promise<void> {
   const delivered = Promise.withResolvers<void>()
   let effort: EffortSnapshot | null = null
-  let released = false
   const finish = async () => {
     const sendNotice = async (notice: string, wait?: ControlWait) => {
       await reply(notice, wait ? { keyboard: [[{ text: SEND_NOW_LABEL, callback_data: SEND_NOW }]], wait } : undefined)
       delivered.resolve()
     }
-    const result = applyNow ? await applyNow() : await control.command(command, sendNotice, () => {
+    const result = await control.command(command, sendNotice, () => {
       if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
-      if (command.startsWith('/effort ') && isModelScopeSession()) effort = readGlobalEffortSnapshot()
+      // A retried /effort types again: keep the snapshot from before the first attempt.
+      if (command.startsWith('/effort ') && isModelScopeSession() && !effort) effort = readGlobalEffortSnapshot()
     }, hooks?.command)
-    if (typeof result !== 'string') {
-      switchInFlight.delete(tmux)
-      released = true
-      // The late result still answers the original command in its Onsen turn.
-      const wait = new ControlWait(AsyncLocalStorage.bind(() => {
-        void runMainControl(control, command, tmux, reply, hooks, result.applyNow).catch(err => console.error('control result:', err))
-      }))
-      savedModelButtons.set(tmux, wait)
-      try { await sendNotice(result.text, wait) }
-      catch (e) {
-        wait.finished.abort()
-        if (!(e instanceof WaitButtonUnavailable)) throw e
-        await reply(result.text + e.message)
-      }
-      return
-    }
     let text = result
     if (effort) {
       const restored = restoreGlobalEffort(effort)
@@ -1331,7 +1324,7 @@ async function runMainControl(control: MainModelControl, command: string, tmux: 
     }
     await reply(text)
   }
-  const result = finish().finally(() => { if (switching && !released) switchInFlight.delete(tmux) })
+  const result = finish().finally(settled)
   // Pull accepts the delivered receipt. If there was no waiting notice (e.g.
   // an idle /clear), the result itself is the acknowledgement.
   await Promise.race([delivered.promise, result])
@@ -2176,7 +2169,8 @@ export async function handleControlSlash(
   const args = rest.join(' ').trim()
   if (!isControlEnabled() && !(cmd === '/model' && args && mainModel)) {
     if (cmd !== '/model' || !mainModel) return false
-    await replyToTg(withModelRetry('沒送：找不到主對話 tmux pane', args))
+    // Only a bare /model reaches here (no tmux pane configured, so no picker to show).
+    await replyToTg('用法：/model <模型代號>，例如 /model claude-fable-5-2')
     return true
   }
 

@@ -16,7 +16,7 @@ const api = startBotApiMock(), inboxApi = startBotApiMock()
 let tg: TgDaemon, inbox: TgDaemon
 const received: string[] = []
 const workspace = join(root, 'tg/ws')
-const forced = '直接換沒成功，已強制重開：開起來就用 opus'
+const forced = '直接換沒成功（輸入框已有文字），已強制重開：開起來就用 opus'
 const env = { GENESIS_LANES: '0', ONSEN_CREDENTIAL_FILE: fixture, ONSEN_OWNER: 'joey', ONSEN_PEER_LOOKUP: '0',
   ONSEN_BASE: 'http://127.0.0.1:' + onsen.port + '/api/onsen', ONSEN_BRIDGE_RETRY_MS: '100,200' }
 const payload = (id: number, text: string, sent_at?: string) => ({ message_id: String(id), conversation_id: onsen.conv(chat), from: 'joey',
@@ -43,8 +43,9 @@ afterAll(async () => { await inbox?.stop(); await tg?.stop(); api.stop(); inboxA
 
 test('the first pull acknowledges old or undated Telegram and web model commands with one refusal each', async () => {
   expect(await until(() => onsen.inbox.length === 5 && onsen.inbox.every(i => i.acked),15000)).toBe(true)
-  expect(messages().sort()).toEqual(['haiku', 'haiku', 'haiku', 'opus', 'opus'].map(value =>
-    '這則是換版或重開前送的，沒做\n請再送一次 `/model ' + value + '`'))
+  // Old (an hour before the daemon) or undated: refused once, without asking Joey to send it again.
+  expect(messages().sort()).toEqual([...Array(3).fill('沒做：這則 /model 是換版或重開之前 60 分鐘送的，太舊了'),
+    ...Array(2).fill('沒做：這則 /model 是換版或重開之前送的，太舊了')].sort())
   expect(received).toEqual([])
 },20000)
 
@@ -97,7 +98,7 @@ test('bare model and its declined picker fallback both wait for Onsen to accept 
       onsen.st.messageStatus = undefined
       expect((await post(p, receiver)).status).toBe(200)
       expect(messages()).toHaveLength(before + 1)
-      expect(messages().at(-1)).toContain(i ? '選項沒辦法列出來' : '沒送')
+      expect(messages().at(-1)).toContain(i ? '選項沒辦法列出來' : '用法：/model')
       expect(await (await post(p, receiver)).json()).toMatchObject({ duplicate: true })
     }
     expect(onsen.actions.size).toBe(0)

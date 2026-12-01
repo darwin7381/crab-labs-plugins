@@ -200,7 +200,7 @@ test('daemon handles a control at dispatch and immediately completes a re-served
 
 test('only the owner’s addressed group /clear reaches the handler, which requires a registered main', async () => {
   const chat = '-10042'
-  const d = await daemon({ ONSEN_OWNER: 'joey', CHANNEL_BOT_TMUX_SESSION: 'test-pane' }, 200, root => {
+  const d = await daemon({ ONSEN_OWNER: 'joey', CHANNEL_BOT_TMUX_SESSION: 'test-pane', CHANNEL_BOT_CONTROL_WAIT_MS: '300' }, 200, root => {
     writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ allowFrom: ['1'], groups: { [chat]: { allowFrom: [] } }, pending: {} }))
     writeFileSync(join(root, 'tmux'), '#!/bin/sh\necho "$*" >> "$TMPDIR/tmux-calls"\n', { mode: 0o700 })
     return { PATH: root + ':' + process.env.PATH }
@@ -216,11 +216,13 @@ test('only the owner’s addressed group /clear reaches the handler, which requi
   expect(contents()).toEqual(ordinary.map(row => row.payload.text))
   expect(d.f.calls.filter(c => c.path.endsWith('/take') || ['/v1/messages', '/v1/actions', '/restart-lines'].includes(c.path))).toHaveLength(0)
   const owner = command('105', 'joey', '/clear@LAB_A_BOT')
-  await waitFor(() => owner.state === 'completed')
+  await waitFor(() => owner.state === 'completed' && d.f.calls.filter(c => c.path === '/v1/messages').length === 2)
   expect(d.f.calls.filter(c => c.path.endsWith('/extension-records')).map(c => c.query.get('cursor'))).toEqual([null, 'page+2'])
   const calls = join(d.root, 'tmux-calls')
   expect(existsSync(calls) && readFileSync(calls, 'utf8').includes('send-keys')).toBe(false)
   expect(d.f.calls.filter(c => c.path === '/v1/messages').map(c => c.body)).toEqual([
+    // no main: said once that it waits, then (after the bound) why it could not run
+    expect.objectContaining({ conversation_id: '42', body: '主對話現在不在（正在重開），起來後自動執行 /clear，做完回報' }),
     expect.objectContaining({ conversation_id: '42', body: expect.stringContaining('找不到唯一的主對話 tmux pane') }),
   ])
   expect(ordinary.map(row => row.state)).toEqual(ordinary.map(() => 'waiting'))
@@ -265,7 +267,7 @@ test('web command lookup failures log once and the next command runs after recov
   expect(warnings()).toHaveLength(1)
 })
 
-test('an addressed stale /model names the retry argument and only the intended bot handles it', async () => {
+test('an addressed stale /model is refused once without a resend request and only the intended bot handles it', async () => {
   const d = await daemon({ ONSEN_OWNER: 'joey' })
   d.f.conversations.set('51', 'group')
   d.f.conversations.set('52', 'direct')
@@ -276,8 +278,8 @@ test('an addressed stale /model names the retry argument and only the intended b
   await waitFor(() => owner.state === 'completed' && direct.state === 'completed')
   expect([guest.state, foreign.state]).toEqual(['waiting', 'waiting'])
   expect(d.f.calls.filter(c => c.path === '/v1/messages').map(c => [c.body.conversation_id, c.body.body])).toEqual([
-    ['51', '這則是換版或重開前送的，沒做\n請再送一次 `/model haiku`'],
-    ['52', '這則是換版或重開前送的，沒做\n請再送一次 `/model opus`'],
+    ['51', '沒做：這則 /model 是換版或重開之前送的，太舊了'],
+    ['52', '沒做：這則 /model 是換版或重開之前送的，太舊了'],
   ])
 })
 
@@ -344,7 +346,7 @@ test('a refused Haiku notice closes its Item on the first claim, before the newe
   const next = modelItem(f, 'next', 'opus')
   await waitFor(() => next.state === 'completed' && writes().length === 4)
   f.advance(5 * 60_000 + 1)
-  expect(writes()).toEqual(['正在換成 haiku', '直接換沒成功，已強制重開：開起來就用 haiku', '正在換成 opus', '直接換沒成功，已強制重開：開起來就用 opus'])
+  expect(writes()).toEqual(['正在換成 haiku', '直接換沒成功（輸入框已有文字），已強制重開：開起來就用 haiku', '正在換成 opus', '直接換沒成功（輸入框已有文字），已強制重開：開起來就用 opus'])
   for (const row of [first, next]) {
     expect(row.events?.filter(e => e.kind === 'taken')).toHaveLength(1)
     expect(f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['completed'])
