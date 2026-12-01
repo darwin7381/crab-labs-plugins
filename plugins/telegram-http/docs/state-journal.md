@@ -11,9 +11,8 @@ the agent-inbox daemon). Every other component asks the tg daemon.
 | M4 | wake rule | `wake` lines, which log decisions and are not folded | M2 phase × what M3 owes the main |
 | M5 | run record | one `run` per lane run | the lane process: spawn, its result JSON, its exit code |
 
-No mechanism reads a transcript to learn a state, with one exception (WO-201, below): when a turn of the main ends with no normal end (its gen ends, its
-process starts another session, a non-account StopFailure) while an item is bound to it, M1 asks the gen's transcript one question: did the model produce
-genuine output after the item was bound?
+M2 checks the main transcript for an interruption of its current prompt and for activity that reopens it.
+When a turn ends without a normal Stop, M1 also checks for genuine output after each binding (WO-201 below).
 
 ## The file
 
@@ -82,7 +81,7 @@ the first cut in `cut_by`.
   stop_failure_cap`, no retry time) and opens the stuck episode: one `main-stuck` line to Joey. The gen's next final `Stop` (the model answers again) clears
   every `fail_retry_at` and lets each parked item go once (`stop_failure_released`, `fail_released`); a released item that fails again is closed (`done`,
   `stop_failure_gave_up`) and Joey is told which. The account wall (`rate_limit`, …) is unchanged.
-- An interrupted turn by Esc (statusIdle) or a new prompt with no Stop (beginTurn) holds its items the same way (`cut_by` cleared), as before.
+- A different prompt settles the previous interrupted turn with `cut_by` cleared. During a reversible Esc, the items retain their original bindings and claims.
 
 **A turn ends at its last Stop.** Claude Code runs every Stop hook of the session in parallel, and the turn goes on, under the same `prompt_id`,
 when any one of them blocks (decision `block` or exit 2; the next Stop then has `stop_hook_active: true`). main-hook.py cannot see the others'
@@ -150,13 +149,17 @@ Fields:
 | `walled` | the MAIN's own wall: its turn ended in a StopFailure of an account kind (`kind`: `rate_limit`, `billing_error`, `account_on_hold`, `authentication_failed`, `oauth_org_not_allowed`, `cloud_credential_error`) |
 | `gone` | `end_reason`: `asked` (/restart, /kill_stuck), `killed` (`kill -0` failed), `exited` (SessionEnd), or `replaced` (another process took the role, or /main renew) |
 
-Other fields: `pid`, `session_id`, `transcript_path` (read for one question only: WO-201's output after the binding, above), `source`, `error`, and `stopped_prompt` on an `idle` gen: the
+Other fields: `pid`, `session_id`, `transcript_path`, `source`, `error`, and `stopped_prompt` on an `idle` gen: the
 prompt whose Stop made it idle (a later event of that prompt re-opens the turn; see "A turn ends at its last Stop"). `owed_hold` (the prompt) and
 `owed_events` (002q): the turn that the Stop check held because it still owed Joey a line, and those events (see "The main's Stop" below).
 
-A blocked Stop sets `stop_held` on the open turn. Until the next main hook event, idle readings must span
-`LANES_MAIN_IDLE_AFTER_HOLD_MS` (default 120,000 ms) to close that turn as interrupted. Fresh screen evidence
-of an interruption still closes it immediately.
+A blocked Stop sets `stop_held` on the open turn. A missing terminal hook leaves it open through idle readings
+and the usual stuck alert. M2 records a transcript byte boundary (`turn_mark`) for the named prompt. An appended
+main user interruption marker for its session and prompt closes M2 as idle with `interrupted_prompt`. M1 preserves
+the bindings and Onsen claims. A hook or new transcript activity of that prompt restores M2 to `in_turn` and logs
+`reopened:`. A new item may wake the main immediately. The old payload rides the distinct prompt's hook once the
+prompt is known. After the existing untaken interval, a colleague's interrupted work can send a payload-free wake.
+Joey's interrupted work waits for the next delivery. A session or process end also commits the held cut.
 
 With no live gen, a registry change or the five-second tick can register the status source's main with `source: 'adopt'`.
 Its session must be expected and its OS process start must match the registry file. After 60 seconds of disagreement,

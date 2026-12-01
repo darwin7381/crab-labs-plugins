@@ -1,3 +1,8 @@
+## 1.59.31 — 2026-12-01（車道回合結束判定）
+
+- 主回合只隨 final Stop、StopFailure、可歸屬的 transcript 中斷標記、下一個 prompt 或 session／程序結束而結算。原 PID 與 session 仍在且終止 hook 漏送時，件繼續綁在原 prompt，沿用「疑似卡死」告警。連續 idle 和畫面上的 Interrupted 都不會觸發重交。
+- Esc 核對主 transcript 的追加位置、sessionId、promptId 與中斷紀錄形狀。原 prompt 再出現 hook 或 transcript 活動時記一行 `reopened:`，保留原件與 Onsen claim。新的訊息照常喚醒主線，舊件等確認是不同 prompt 才隨交接送入。
+
 ## 1.59.30 — 2026-12-01 (connector /model)
 
 - 主對話在跑回合時，若等待或驗證切換逾時，回覆「已記下」並附上「⚡ 立即執行」。按下後在原主對話直接切換。未按時，supervisor 下次啟動會使用記下的模型。主對話 idle 時直接切換失敗，仍會強制重開。

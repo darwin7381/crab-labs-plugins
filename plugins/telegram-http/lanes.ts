@@ -333,7 +333,7 @@ export function lanesInit(deps: LanesDeps): void {
     setInterval(sweepQueue, 10_000).unref()
     setInterval(followupTick, 1_000).unref()
     setInterval(() => { void main.tick() }, 5_000).unref()       // M2: kill -0, the stuck rule; M1: the offer
-    setInterval(() => idleCheck(), 2_000).unref()                // WO-157b: a turn statusOf shows ended with no Stop (Esc) is closed as interrupted
+    setInterval(checkMainTranscript, 2_000).unref()
     setInterval(() => dueTick(), 1_000).unref()        // M3: the one due sweep (critical ring, hand-over not taken, promised answers, commitments)
     setInterval(() => floodTick(), 10_000).unref()      // 002k (H14): a flood episode that went quiet, a hold that ran out
     if (S.wall) armProbe(Math.max(1_000, S.wall.probe_at - Date.now()))
@@ -1721,26 +1721,16 @@ function kindRoster(): string[] {
   try { names = D?.registryNames?.() ?? [] } catch {}
   return D?.agent && !names.includes(D.agent) ? [...names, D.agent] : names
 }
-/** WO-157b (Chiron status-latency-lab 「會判錯的」 3; fleet-wide, not behind LANES_WAKE_DECIDE): M2 keeps a turn open when no Stop comes (Esc). The status
- *  record is read every 2 s (WO-169: and at each change of it); idle twice, MAIN_IDLE_CONFIRM_MS apart, with no hook event between: M1 closes the turn as
- *  interrupted and the held items are offered. WO-169: a record that says idle and interrupted (the screen shows the turn cut) since after the turn's
- *  last hook event closes it at once. The status tap is told as if a final Stop came (its turn edges and tool) */
-let interruptedSince: number | null = null
-function idleCheck(): void {
+/** The screen may prompt a fresh transcript read. Only the transcript supplies the Esc evidence. */
+function checkMainTranscript(): void {
   if (D?.role !== 'tg' || !main) return
   try {
-    const v = mainStatusNow()
-    if (!v) return
-    const intr = v.state === 'idle' && (v.detail as Record<string, unknown> | undefined)?.interrupted === true
-    interruptedSince = intr ? interruptedSince ?? Date.now() : null
     const g = main.currentGen()
-    if (main.statusIdle(v.state === 'idle', Date.now(), interruptedSince) && g) { try { onsenTap?.mainEvent?.({ event: 'Stop', phase: 'final', pid: Number(g.pid), interrupted: true }) } catch {} }
-  } catch (e) { D.log('warn', `lanes: idle check: ${e}`) }
+    if (main.checkTranscript() && g) onsenTap?.mainEvent?.({ event: 'Stop', phase: 'final', pid: Number(g.pid), interrupted: true })
+  } catch (e) { D.log('warn', `lanes: main transcript check: ${e}`) }
 }
-/** WO-169: the status record changed (server.ts, at each record it hands out whose member state or interruption differs): the Esc wrap-up reads it now.
- *  WO-177 一: and M1, which offers an item it held the moment the record says the main can take one */
 export function mainStatusChanged(): void {
-  idleCheck()
+  checkMainTranscript()
   if (D?.role === 'tg' && main) { try { main.statusChanged() } catch (e) { D.log('warn', `lanes: status change: ${e}`) } }
 }
 export function mainRegistryChanged(): void { main?.registryChanged() }

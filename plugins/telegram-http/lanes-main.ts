@@ -20,6 +20,7 @@
  *     pull into a turn) and keeps the turn's edges. Held items stay queued and are offered the moment the record turns idle.
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
+import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import type { Journal, Row } from './lanes-state.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
@@ -156,13 +157,6 @@ const num = (k: string, d: number): number => { const n = Number(process.env[k] 
 export let MAIN_STUCK_MS = num('LANES_MAIN_STUCK_MS', 600_000)
 /** WO-164: how long a batched item waits for a delivery before it leads one itself (LANES_DEFER_MAX_WAIT_S, the cards' batch window; 0 = no limit) */
 export const batchWaitMs = (): number => { const n = num('LANES_DEFER_MAX_WAIT_S', 2700); return n > 0 ? n * 1000 : 0 }
-/** WO-157b (Chiron status-latency-lab, 「會判錯的」 3): how long statusOf must keep reading idle, with no hook event of the gen meanwhile, before a turn M2
- *  still holds open is closed as interrupted (Esc fires no Stop: the lab measured M2 in_turn 131 s while the session file, the screen and statusOf said idle
- *  0.4–0.6 s after the key) */
-export let MAIN_IDLE_CONFIRM_MS = num('LANES_MAIN_IDLE_CONFIRM_MS', 4_000)
-/** A blocked Stop leaves the session file idle while the main continues writing in the same turn. */
-export const MAIN_IDLE_AFTER_HOLD_MS = num('LANES_MAIN_IDLE_AFTER_HOLD_MS', 120_000)
-export const __setMainIdleConfirmMs = (ms: number): void => { MAIN_IDLE_CONFIRM_MS = ms }
 export const __setMainStuckMs = (ms: number): void => { MAIN_STUCK_MS = ms }
 /** 002x: the offer's own bound. An idle gen binds an offer within two seconds (1,304 offers of 002v and 002w: the slowest took 1.6 s); one still
  *  unbound after this long was lost on the client side (002w r1 A05, r2 I04: written half a second after the gen's stream opened, never bound, and
@@ -211,7 +205,7 @@ export function createMain(E: MainEnv) {
   let offering = false
   // A final Stop can arrive during an awaited stream write. Its cleared guard must stay cleared.
   let finalStops = 0
-  let wallWakePending = false
+  let pumpPending = false
   let seq = 0
   let restoredThrough = 0
   let nextTaskScan = 0
@@ -222,12 +216,17 @@ export function createMain(E: MainEnv) {
   /** boot: fold done by the caller (journal.load); pick the live gen */
   function initMain(): void {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
-    idleSince = null
     lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear()
     const live = J().rows('main', r => r.state !== 'gone')
     for (const g of live.slice(0, -1)) endGen(g, 'replaced')            // only one gen can be live
     const g = live[live.length - 1]
-    if (g) { cur = g.id; lastEventAt.set(g.id, Date.now()) }
+    if (g) {
+      cur = g.id
+      lastEventAt.set(g.id, Date.now())
+      // Adopt a pre-1.59.31 open turn at today's EOF, before the first poll.
+      if (g.state === 'in_turn' && g.transcript_path && !g.turn_mark)
+        setMain(g, 'in_turn', { turn_mark: turnMark(g.transcript_path), turn_since: Date.now() })
+    }
     // A previous daemon may have collected a batch notice in the last minute before the upgrade.
     const notice = latestMain()?.undelivered_notice
     if (notice?.items.some((it: { reason: string }) => it.reason === 'batch')) {
@@ -364,7 +363,7 @@ export function createMain(E: MainEnv) {
   }
   const owed = (r: Row): boolean => E.owed ? E.owed(r) : r.kind !== 'digest'
   const forGen = (r: Row, g: Row): boolean => !r.target || r.target === g.session_id
-  /** WO-157c (Chiron 15:25Z, 1): an item of a turn that was interrupted (Esc: statusIdle; a turn that never got Stop: beginTurn), queued again and waiting
+  /** WO-157c (Chiron 15:25Z, 1): an item of a turn that was interrupted (Esc: checkTranscript; a turn that never got Stop: beginTurn), queued again and waiting
    *  to ride the next thing the main is given (an offer, or a pull into a turn). It never opens a turn on its own: the main would start again what Joey
    *  just stopped. A colleague's, a scheduler's, an alert's item that no new turn took within MAIN_STUCK_MS is let go (tick: 'interrupted_untaken'). */
   const heldCut = (r: Row): boolean => r.state === 'queued' && r.reason === 'interrupted'
@@ -457,20 +456,20 @@ export function createMain(E: MainEnv) {
   }
 
   /** the gen is idle and has nothing offered: offer it the oldest owed item, with the information riding on it */
-  async function pump(wake?: 'person' | 'wall-clear'): Promise<void> {
+  async function pump(wake?: 'person' | 'wall-clear' | 'interruption'): Promise<void> {
     if (!E) return
     if (offering) {
-      // Only a person's wall probe or the keeper's clear needs an immediate pass after this one.
+      // A newly idle turn or a wall probe can become eligible during an in-flight pass.
       // Stream registration and ordinary enqueues keep the existing one-offer ordering.
-      if (wake === 'wall-clear' || (wake === 'person' && wallDelivery().person)) wallWakePending = true
+      if (wake === 'interruption' || wake === 'wall-clear' || (wake === 'person' && wallDelivery().person)) pumpPending = true
       return
     }
     offering = true
     try {
       do {
-        wallWakePending = false
+        pumpPending = false
         await offerNext()
-      } while (wallWakePending)
+      } while (pumpPending)
     } finally { offering = false }
   }
   function readyInTurn(r: Row): boolean {
@@ -649,9 +648,10 @@ export function createMain(E: MainEnv) {
    *  fetched for it (pullable() first said there is something to pull) */
   const queuedForPull = (r: Row, g: Row): boolean => r.state === 'queued' && !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
   const pullable = (g: Row): boolean => items(r => queuedForPull(r, g)).length > 0
-  async function pull(g: Row, prompt: string, mb: { text: string; posts: string[] } | null = null): Promise<Row[]> {
+  async function pull(g: Row, prompt: string, mb: { text: string; posts: string[] } | null = null, only?: Set<string>): Promise<Row[]> {
     const wall = wallDelivery(g)
-    let got = items(r => queuedForPull(r, g) && wallAllows(r, wall))     // WO-201: a failed turn's item waits for its retry time
+    if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
+    let got = items(r => (!only || only.has(r.id)) && queuedForPull(r, g) && wallAllows(r, wall))     // WO-201: a failed turn's item waits for its retry time
     const verified = checked(got, g, wall.clear)
     if (verified instanceof Promise) {
       got = await verified
@@ -664,7 +664,7 @@ export function createMain(E: MainEnv) {
       if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
     }
     if (!got.length) return []
-    const dg = wallDelivery(g).active ? null : attachInfo(mb)
+    const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
     const all = dg ? [...got, dg] : got
     const at = new Date().toISOString()                                                           // WO-201: bound_at, what "output after it" is measured from
     for (const r of all) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, via_pull: true, bound_at: at })
@@ -716,9 +716,9 @@ export function createMain(E: MainEnv) {
     closeItem(r, { reason: outcome, gen: null })
     return true
   }
-  function cutTurn(g: Row): Row[] {
-    if (g.prompt_id) for (const r of unsettled(g, g.prompt_id)) endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')
-    return g.prompt_id ? requeue(r => r.gen === g.id && r.prompt_id === g.prompt_id, 'interrupted', { cut_at: new Date().toISOString(), cut_by: null }) : []
+  function cutTurn(g: Row, prompt = g.prompt_id): Row[] {
+    if (prompt) for (const r of unsettled(g, prompt)) endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')
+    return prompt ? requeue(r => r.gen === g.id && r.prompt_id === prompt, 'interrupted', { cut_at: new Date().toISOString(), cut_by: null }) : []
   }
   /** Record the answered item's cut and its evidence together. cut_by determines when it can lead an offer. */
   function holdCut(r: Row, by: string, output: string, cuts?: number): void {
@@ -875,6 +875,7 @@ export function createMain(E: MainEnv) {
   function setMain(g: Row, state: MainPhase, fields: Record<string, unknown> = {}): void { J().write('main', g.id, state, fields) }
   function endGen(g: Row, why: EndReason): void {
     if (g.state === 'gone') return
+    if (g.interrupted_prompt) cutTurn(g, g.interrupted_prompt)
     // 002j (5018d39), kept as data: a restart Joey asked for does not hand the cut turn back to the new main; Joey gets one line instead.
     // SPECIAL CASE (kept, see RBP report): these items end done without a Stop because the owner decided a deliberate restart closes them.
     const stopping = why === 'asked' && g.prompt_id ? unsettled(g, g.prompt_id).filter(r => r.onsen_items && r.state === 'bound') : []
@@ -886,7 +887,7 @@ export function createMain(E: MainEnv) {
     const cutFact = why !== 'asked' && g.prompt_id && (g.state === 'in_turn' || (g.state === 'walled' && !g.cut_turn))
       ? bareCut(g, rs.filter(r => !r.prompt_id || r.prompt_id === g.prompt_id), 'gen_end') : undefined
     const { back, capped } = settle(g, rs, 'gen_end')
-    setMain(g, 'gone', { end_reason: why, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: cutFact })
+    setMain(g, 'gone', { interrupted_prompt: null, end_reason: why, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: cutFact })
     if (cur === g.id) cur = null
     pendingEnd.delete(g.id); lastEventAt.delete(g.id); work.delete(g.id)
     if (stuck?.gen === g.id && !stuck.undelivered) stuck = null              // 002w (E): what nobody could take is still waiting: that episode goes on
@@ -906,15 +907,20 @@ export function createMain(E: MainEnv) {
     try { E.genChanged(null) } catch {}
   }
   function beginTurn(g: Row, prompt: string, dids?: string[]): void {
-    if (g.prompt_id === prompt) return
-    if (g.stopped_prompt === prompt) return continueTurn(g, prompt)
-    if (g.prompt_id) cutTurn(g)                                     // a turn that never got Stop or StopFailure: its items ride this turn (pull, WO-157c)
-    outputs.clear(); calls.clear(); openTools.delete(g.id)                                          // the aids look at this prompt's calls only
-    starts.set(g.id, { prompt, at: new Date().toISOString(), prev: starts.get(g.id)?.at ?? null })
-    setMain(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null })
+    const continuing = g.prompt_id === prompt
+    if (continuing && !dids?.length) return
+    if (!continuing) {
+      if (g.stopped_prompt === prompt) return continueTurn(g, prompt)
+      if (g.interrupted_prompt || g.prompt_id) cutTurn(g, g.interrupted_prompt || g.prompt_id)
+      outputs.clear(); calls.clear(); openTools.delete(g.id)
+      starts.set(g.id, { prompt, at: new Date().toISOString(), prev: starts.get(g.id)?.at ?? null })
+      setMain(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null, interrupted_uuid: null,
+        interrupt_wake: null, ended_by: null, turn_since: Date.now(), turn_mark: turnMark(g.transcript_path) })
+    }
     const ids = new Set((dids ?? []).flatMap(d => String(d).split(',')).map(s => s.trim()).filter(Boolean))
-    // what the prompt names (its did="…"), and whatever was offered to this gen: one offer opens one turn, so it is this turn's
-    const bind = items(r => (r.state === 'offered' && r.gen === g.id) || (ids.has(r.id) && r.state === 'queued' && forGen(r, g)))
+    // A new prompt takes the outstanding offer. A continuing prompt can take a fresh offer only if it names it.
+    const bind = items(r => (r.state === 'offered' && r.gen === g.id && (!continuing || ids.has(r.id)))
+      || (ids.has(r.id) && r.state === 'queued' && forGen(r, g)))
     const receiver = E.itemReceiver?.()
     const accepted = bind.filter(r => !r.onsen_items || r.onsen_items.every((ref: ItemRef) => receiver?.claims.owns(ref.onsen_item_id)))
     for (const r of accepted) if (r.onsen_items) receiver?.bind(r.onsen_items, 'main', prompt, g.session_id)
@@ -926,7 +932,8 @@ export function createMain(E: MainEnv) {
    *  what that Stop closed is bound to it again. An item offered in the gap is not this turn's: it opens its own prompt (beginTurn). */
   function continueTurn(g: Row, prompt: string): void {
     E.itemReceiver?.()?.claims.continued(prompt)
-    setMain(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null })
+    setMain(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null, interrupted_uuid: null, interrupt_wake: null,
+      ended_by: null, turn_since: Date.now(), turn_mark: turnMark(g.transcript_path) })
     const back = items(r => r.state === 'done' && r.gen === g.id && r.prompt_id === prompt)
     for (const r of back) { J().write('msg', r.id, 'bound', { reason: 'turn_continued' }); try { E.undone(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: undone hook ${r.id}: ${e}`) } }
     E.log('info', `lanes: main gen ${g.id}: turn ${prompt} went on after its Stop (another Stop hook held it); ${back.length} item(s) bound again`)
@@ -943,8 +950,8 @@ export function createMain(E: MainEnv) {
     if (ev === 'SessionStart') return withMailbox(sessionStart(b, pid))
     let g = currentGen()
     const heldStop = ev === 'StopHeld'
-    // A held notification acknowledges a check. A late one cannot open or revive its turn.
-    if (heldStop && (!g || g.state !== 'in_turn' || !b.prompt_id || g.prompt_id !== b.prompt_id || (b.session_id && b.session_id !== g.session_id))) return {}
+    // A held notification acknowledges only the matching open or provisionally interrupted turn.
+    if (heldStop && (!g || !b.prompt_id || (g.prompt_id !== b.prompt_id && g.interrupted_prompt !== b.prompt_id))) return {}
     // 1.53.1 (Mnemosyne #12058, Chiron #12069: builder on txmonster, 2026-11-25): a main whose SessionStart never reached this daemon (the TUI started
     // before the daemon answered, or the daemon restarted under it) was never the main again until its TUI restarted: every later event was "not the
     // main" and its hand-overs piled up unread. With no live gen, any hook event of the registered session (main-expected) adopts it, as its
@@ -957,11 +964,22 @@ export function createMain(E: MainEnv) {
     // 002r (H05): a subagent's tool call. It starts, continues and ends no turn of the main, opens no tool of the main and is no boundary to pull at
     // (the pulled message would land in the subagent). While the main's turn is open (it waits on its Agent call) the subagent's work is the gen's
     // sign of life; an idle main that leaves an offer untaken is not excused by its background agents.
+    if ((b.session_id && b.session_id !== g.session_id) || (g.session_ended && ev !== 'SessionEnd')) return {}
     if (b.sub && g.state !== 'in_turn') return {}
     lastEventAt.set(g.id, Date.now())
-    idleSince = null
     if (stuck && !stuck.undelivered && stuck.gen === g.id) { stuck = null; E.tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck') }
     if (b.sub) return {}                                                    // in an open turn: a sign of life (and the all-clear), nothing else
+    if (b.transcript_path && b.transcript_path !== g.transcript_path) {
+      setMain(g, g.state as MainPhase, { transcript_path: b.transcript_path, turn_mark: turnMark(b.transcript_path) })
+    }
+    const p = String(b.prompt_id ?? '')
+    if (p && ev !== 'SessionEnd' && g.interrupted_prompt === p) reopen(g, p, ev, turnMark(g.transcript_path))
+    else if (p && g.prompt_id === p) {
+      // A marker already on disk before this hook cannot cut the turn on the next poll.
+      const mark = turnMark(g.transcript_path)
+      if (mark?.size !== g.turn_mark?.size || mark?.ino !== g.turn_mark?.ino || mark?.path !== g.turn_mark?.path)
+        setMain(g, g.state as MainPhase, { turn_mark: mark, turn_since: Date.now() })
+    }
     if (E.openWorkStop && b.task_list_id !== undefined && (!b.session_id || b.session_id === g.session_id)) {
       const list = taskListId(g.session_id, b.task_list_id)
       if (list !== g.task_list_id) J().write('main', g.id, g.state, { task_list_id: list })
@@ -971,7 +989,6 @@ export function createMain(E: MainEnv) {
       return {}
     }
     if (g.stop_held) setMain(g, g.state as MainPhase, { stop_held: null })
-    const p = String(b.prompt_id ?? '')
     // WO-201 (mesh-13196): before this event binds or pulls anything, the items already bound to this prompt get M2's own output fact (noteOutput)
     if (p && (ev === 'PreToolUse' || ev === 'PostToolUse' || ev === 'Stop')) noteOutput(g, p, ev)
     switch (ev) {
@@ -981,12 +998,16 @@ export function createMain(E: MainEnv) {
           const late = items(r => ids.has(r.id) && r.onsen_items && r.state === 'queued')
           if (late.length) await receiveRows(late, true, () => currentGen() === g, true)
         }
+        // Keep the cut payload out of the stream offer. Only a distinct prompt may receive it.
+        const riders = p && g.interrupted_prompt && b.dids?.length
+          ? new Set(unsettled(g, g.interrupted_prompt).map(r => r.id)) : null
         if (p) beginTurn(g, p, b.dids)
+        const got = riders?.size ? await pull(g, p, null, riders) : []
         // lanes-golive (Chiron line8-delivery-20261122: on --resume a SessionStart hook's context reached the conversation in 25 of 334 resumes; startup, clear
         // and compact do get it): the main-only rules go with the session's first prompt (a typed one, or a delivered item's) when its SessionStart could
         // not carry them, and again after a compaction (PreCompact clears the mark). Once per session.
         const row = J().get('main', g.id)!
-        const reminder = E.openWorkStop ? OPEN_WORK_REMINDER : ''
+        const reminder = [E.openWorkStop ? OPEN_WORK_REMINDER : '', got.length ? renderPulled(got) : ''].filter(Boolean).join('\n')
         if (row.rules_shown === row.session_id) return reminder ? { additionalContext: reminder } : {}
         setMain(row, row.state as MainPhase, { rules_shown: row.session_id })
         const context = E.context(E.agent, String(row.session_id))
@@ -1137,7 +1158,13 @@ export function createMain(E: MainEnv) {
         // WO-215 (Chiron 01:47Z): one rule, the process goes on, read from the hook itself. Claude Code's SessionEnd reasons (code.claude.com hooks):
         // `clear` and `resume` ("Session switched via interactive /resume", typed or the daemon's) are a switch inside the process; every other reason
         // (logout, prompt_input_exit, other) is the process ending, and the gen ends at once, as before
-        if (SESSION_SWITCH.has(String(b.reason ?? '')) || (b.session_id && g.session_id && String(b.session_id) !== String(g.session_id))) return {}
+        if (SESSION_SWITCH.has(String(b.reason ?? ''))) {
+          if (g.interrupted_prompt) cutTurn(g, g.interrupted_prompt)
+          if (g.prompt_id) tellCut(settle(g, unsettled(g, g.prompt_id), 'session_start').capped, 'session_start')
+          if (g.prompt_id || g.interrupted_prompt) setMain(g, 'starting', { session_ended: true, prompt_id: null,
+            tool_open: null, stopped_prompt: null, interrupted_prompt: null, ended_by: 'interrupted' })
+          return {}
+        }
         endGen(g, pendingEnd.get(g.id) ?? 'exited'); return {}
       }
     }
@@ -1166,7 +1193,10 @@ export function createMain(E: MainEnv) {
     // WO-201 (point 3; inventory L7): a compaction inside a turn is not its end. Measured on every lanes journal of the Mac mini and txmonster (2026-11-27):
     // 82 of 82 compactions of a running turn went on under the SAME prompt_id; until 1.59.0 its items were queued again here (`session_start`, 112 copies
     // in 4 days, nearly all answered twice). The turn stays open (in_turn, its prompt): its items end at its Stop like any turn's.
-    const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && b.source === 'compact'
+    if (same?.interrupted_prompt && b.source === 'compact' && same.session_id === sid && b.prompt_id === same.interrupted_prompt)
+      reopen(same, b.prompt_id!, 'SessionStart compact', turnMark(same.transcript_path))
+    const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && b.source === 'compact'
+    if (same?.interrupted_prompt) cutTurn(same, same.interrupted_prompt)
     let capped: Row[] = []
     // another session in the same process while a turn was open (a /clear, a /resume): the turn is over; its items are settled as at a gen's end
     if (same && same.state === 'in_turn' && same.prompt_id && !goesOn) capped = settle(same, items(r => (r.state === 'offered' || r.state === 'bound') && r.gen === same.id && r.prompt_id === same.prompt_id), 'session_start').capped
@@ -1185,14 +1215,13 @@ export function createMain(E: MainEnv) {
     const carried = ['startup', 'clear', 'compact'].includes(String(b.source ?? ''))
     J().write('main', id, goesOn ? 'in_turn' : E.streamOpen(pid) ? 'idle' : 'starting', { pid, session_id: sid, transcript_path: b.transcript_path ?? (goesOn ? same!.transcript_path ?? null : null),
       ...(E.openWorkStop ? { task_list_id: taskListId(sid, b.task_list_id ?? (previous?.session_id === sid ? previous.task_list_id : undefined)) } : {}),
-      source: b.source ?? null, stop_held: null, ...(goesOn ? {} : { prompt_id: null, tool_open: null, stopped_prompt: null }), end_reason: null, rules_shown: carried ? sid : null, ...carry,
+      source: b.source ?? null, session_ended: null, stop_held: null, ...(goesOn ? {} : { prompt_id: null, tool_open: null, stopped_prompt: null, interrupted_prompt: null, turn_mark: null }), end_reason: null, rules_shown: carried ? sid : null, ...carry,
       cut_turn: previous?.cut_turn ?? null, resume_sent: previous?.resume_sent ?? null, resumes: previous?.resumes ?? 0,
       undelivered_since: previous?.undelivered_since ?? null, undelivered_notice: previous?.undelivered_notice ?? null })
     cur = id
     registryGap = null
     // the alert's recovery; after a daemon start it is not known whether one is open (BTCC treats a clear with none open as nothing)
     if (registryAlertOpen !== false) { registryAlertOpen = false; try { E.registryAlert?.({ state: 'clear' }) } catch (e) { E.log('warn', `lanes: registry alert: ${e}`) } }
-    idleSince = null
     lastEventAt.set(id, Date.now())
     try { E.expect?.(sid) } catch {}                                       // 002v: the main's session now (a /clear changed it): the next launch's id
     E.log('info', `lanes: main gen ${id} (session ${sid}, ${b.source ?? 'startup'})`)
@@ -1231,39 +1260,36 @@ export function createMain(E: MainEnv) {
   /** the tg daemon's MCP stream of the main opened: a starting gen can now be offered */
   function streamOpened(pid: number): void {
     const g = currentGen()
-    if (g && Number(g.pid) === pid && g.state === 'starting') setMain(g, 'idle')
+    if (g && Number(g.pid) === pid && g.state === 'starting' && !g.session_ended) setMain(g, 'idle')
     void pump()
   }
-  /** every few seconds: kill -0 (SIGKILL fires no hook), the stuck rule, and a pump (an item no stream could take is still queued) */
-  /** WO-157b: the main's statusOf as the daemon reads it now (idle: true when its state is idle). Two readings a confirmation window apart that
-   *  both say idle while M2 holds the turn open, and no hook event of the gen between them: the turn ended without a Stop (Esc). It is closed as
-   *  interrupted (cutTurn, as beginTurn does for a turn that never got Stop or StopFailure), M2 goes idle, the items that came in meanwhile are offered
-   *  and the cut ones ride with the next delivery (WO-157c). Returns true when it closed a turn.
-   *  WO-169: `interruptedAt` (ms): since when the status record has said the screen shows this turn interrupted (the judge read 「Interrupted · What
-   *  should Claude do instead?」). Seen after the gen's last hook event, it is the evidence the second reading waits for: the turn is closed at once. Seen
-   *  before it (a record not yet re-judged after a new turn began), it is not: the two readings as above */
-  let idleSince: number | null = null
-  function statusIdle(isIdle: boolean, now = Date.now(), interruptedAt: number | null = null): boolean {
+  function reopen(g: Row, prompt: string, evidence: string, mark: ReturnType<typeof turnMark>): void {
+    lastEventAt.set(g.id, Date.now())
+    // M1 retained the original bindings, including bound_at, via_pull and the live Onsen claims.
+    setMain(g, 'in_turn', { prompt_id: prompt, interrupted_prompt: null, ended_by: null, interrupt_wake: null,
+      tool_open: g.interrupted_tool ?? null, turn_since: Date.now(), turn_mark: mark })
+    E.log('info', `lanes: reopened: main gen ${g.id} prompt ${prompt} continued (${evidence}); original bindings retained`)
+  }
+
+  /** Tail the registered main independently of the screen. Journal the byte boundary with the edge so
+   * daemon restarts and partial JSONL writes cannot turn an old marker into a new interruption. */
+  function checkTranscript(): boolean {
     const g = currentGen()
-    if (!g || g.state !== 'in_turn' || !isIdle) { idleSince = null; return false }
-    const ev = lastEventAt.get(g.id) ?? 0
-    const seen = interruptedAt != null && interruptedAt > ev
-    if (seen) idleSince = now
-    else {
-      if (idleSince == null) { idleSince = now; return false }
-      const confirmMs = g.stop_held ? MAIN_IDLE_AFTER_HOLD_MS : MAIN_IDLE_CONFIRM_MS
-      if (now - idleSince < confirmMs) return false
+    const p = g?.state === 'in_turn' ? g.prompt_id : g?.state === 'idle' ? g.interrupted_prompt : null
+    if (!g || !p || !g.transcript_path) return false
+    const { mark, signal, uuid } = turnAppend(g.turn_mark, g.transcript_path, g.session_id, p, g.interrupted_uuid, g.turn_since)
+    if (signal === 'interrupted' && g.state === 'in_turn') {
+      setMain(g, 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null, stop_held: null, ended_by: 'interrupted',
+        interrupted_prompt: p, interrupted_at: Date.now(), interrupted_uuid: uuid, interrupted_tool: g.tool_open ?? null,
+        interrupt_wake: null, turn_mark: mark })
+      E.log('info', `lanes: main gen ${g.id} prompt ${p}: transcript interruption; holding its items for the next turn`)
+      void pump('interruption')
+      return true
     }
-    const heldS = Math.round((now - idleSince) / 1000)
-    idleSince = null
-    const back = cutTurn(g).filter(r => owed(r))
-    openTools.delete(g.id)
-    setMain(g, 'idle', { prompt_id: null, tool_open: null, stopped_prompt: null, stop_held: null, ended_by: 'interrupted' })   // WO-172: the turn's end, for its turn_end facts
-    // WO-157c (Chiron 15:25Z, 1): the cut items are held, not offered on their own (1.55.1 offered them and the main began again 4 s after Esc); what
-    // came in during the turn and never reached the conversation is offered now, with them riding
-    E.log('info', `lanes: main gen ${g.id}: its turn ended without a Stop (${seen ? 'the status record shows it interrupted' : `statusOf idle for ${heldS} s`}, no hook event): closed as interrupted, ${back.length} item(s) held to ride the next delivery`)
-    void pump()
-    return true
+    if (signal === 'activity' && g.interrupted_prompt === p) reopen(g, p, 'transcript', mark)
+    else if (mark?.size !== g.turn_mark?.size || mark?.ino !== g.turn_mark?.ino || mark?.path !== g.turn_mark?.path)
+      setMain(g, g.state as MainPhase, { turn_mark: mark, ...(signal === 'interrupted' ? { interrupted_uuid: uuid ?? null } : {}) })
+    return false
   }
   /** the untaken notice (an idle gen that does not take what it is given): one sentence, the stuck rule's and WO-157c's */
   const untakenText = (mins: number, menu: string | null, queued: number, again: boolean): string =>
@@ -1404,6 +1430,27 @@ export function createMain(E: MainEnv) {
       }
     }
     await pump()
+    // WO-157c: only non-person work may wake an interrupted main after the untaken interval.
+    // Send a wake without the held payload. The prompt hook determines whether the turn is new.
+    if (g?.state === 'idle' && g.interrupted_prompt && !held && canTake(g, now) && !offering && !g.interrupt_wake
+        && now - Math.max(g.interrupted_at, takeSince?.at ?? 0) > MAIN_STUCK_MS
+        && !items(r => r.gen === g.id && r.state === 'offered').length) {
+      checkTranscript()
+      if (!g.interrupted_prompt) return
+      const waiting = unsettled(g, g.interrupted_prompt).filter(r => owed(r) && (r.kind !== 'joey' || r.onsen_items?.some((ref: ItemRef) => !personMessage(ref))))
+      if (!waiting.length) return
+      const prompt = g.interrupted_prompt
+      offering = true
+      try {
+        const sent = await E.offer({ method: 'notifications/claude/channel', params: { content: '車道有先前中斷的待辦，請接收下一回合的交接。',
+          meta: { chat_id: 'lanes', user: 'lanes', did: 'interrupt-wake', no_reply: 'true' } } }, waiting[0]!.via as Via, Number(g.pid))
+        if (sent && g.interrupted_prompt === prompt && currentGen() === g) {
+          setMain(g, 'idle', { interrupt_wake: true })
+          stuck = { gen: g.id, prompt: null, at: now }
+          E.tellJoey(untakenText(Math.round(MAIN_STUCK_MS / 60_000), null, waiting.length, true), 'main-stuck')
+        }
+      } catch (e) { E.log('warn', `lanes: interrupted turn wake: ${e}`) } finally { offering = false; if (pumpPending) void pump() }
+    }
   }
 
 
@@ -1431,7 +1478,7 @@ export function createMain(E: MainEnv) {
       J().write('msg', r.id, 'queued', { reason: 'offer_untaken', gen: null, prompt_id: null, missed_state: deliveryNow(), missed_gen: g?.id })
     }
   }
-  return { offerMissed, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, turnWork, turnStart, openTool,
+  return { offerMissed, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, checkTranscript, turnWork, turnStart, openTool,
     replaceQueued, mainCanTake, deliveryNow, statusChanged, items: (pred: (r: Row) => boolean = () => true) => items(pred) }
 }
 
