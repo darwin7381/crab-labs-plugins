@@ -38,10 +38,10 @@ import { homedir } from 'node:os'
 import { spawn, spawnSync } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
-import { MainModelControl, type ModelMainLookup } from './model-control.ts'
+import { MainModelControl, modelStatusLines, type ModelMainLookup, type SeenModel } from './model-control.ts'
 import { SEND_NOW, SEND_NOW_LABEL, ControlWait } from './control-wait.ts'
 import { MainModelTranscript, matchesModel } from './model-transcript.ts'
-import type { MainPaneBinding } from './pane-look.ts'
+import type { MainPaneBinding, ModelMain } from './pane-look.ts'
 
 // ---- env-var configuration -----------------------------------------------
 
@@ -328,14 +328,15 @@ const SWITCH_TOTAL_CAP_MS = 12 * 60_000
 // existing per-target controls. Both the typed command and a picker tap enter here.
 let mainModel: MainModelControl | undefined
 export function configureMainModel(main: () => ModelMainLookup, binding: MainPaneBinding, manifest: string,
-  report: (e: unknown) => void, restart = restartClaudeTUI, timing: { idleMs?: number; pollMs?: number; retryDelayMs?: number } = {}): MainModelControl {
+  report: (e: unknown) => void, restart = restartClaudeTUI,
+  timing: { idleMs?: number; pollMs?: number; retryDelayMs?: number; children?: (main: ModelMain) => string[] } = {}): MainModelControl {
   // CHANNEL_BOT_CONTROL_WAIT_MS: a shorter bound for one request (daemon tests); production uses SWITCH_IDLE_WAIT_MS.
   const controlWait = Number(process.env.CHANNEL_BOT_CONTROL_WAIT_MS ?? '')
   const initial = main()
   const transcript = new MainModelTranscript(manifest, TMUX_SESSION, initial && initial !== 'unidentified' ? initial.transcript : null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
     type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, ...keys) => binding.sendKeys(pane, ...keys),
-    restart, scope: scopedModelDefault, launched: launchedModel, idleMs: controlWait > 0 ? controlWait : SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS,
+    restart, scope: scopedModelDefault, launched: launchedModel, startedAt: launchedAt, load: loadSeenModel, save: saveSeenModel, idleMs: controlWait > 0 ? controlWait : SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS,
     ...(controlWait > 0 ? { pollMs: Math.min(1000, Math.max(20, controlWait / 10)) } : {}), ...timing }, transcript)
   return mainModel
 }
@@ -344,6 +345,34 @@ export function configureMainModel(main: () => ModelMainLookup, binding: MainPan
 function launchedModel(pid: number): string | null {
   const ps = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 })
   return /\s--model[ =](\S+)/.exec(ps.stdout ?? '')?.[1] ?? null
+}
+
+/** When a main process was started (ms), from ps. LC_ALL=C: lstart is then "Tue Dec  1 21:29:28 2026", local time. */
+export function launchedAt(pid: number): number | null {
+  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' } })
+  const at = Date.parse((ps.stdout ?? '').trim().replace(/\s+/g, ' '))
+  return Number.isFinite(at) ? at : null
+}
+
+// What the main was last seen on, kept in the daemon's state dir: a release restarts the daemon while the TUI
+// stays up, and a conversation that was cleared has no answer in it to read the model from.
+function seenModelPath(): string | null {
+  const stateDir = process.env.TELEGRAM_STATE_DIR ?? process.env.DISCORD_STATE_DIR ?? ''
+  return stateDir ? join(stateDir, 'model-observed.json') : null
+}
+function loadSeenModel(): SeenModel | null {
+  const path = seenModelPath()
+  if (!path) return null
+  let v: any
+  try { v = JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
+  const m = v?.model
+  return Number.isInteger(v?.pid) && typeof v.started === 'number' && m && typeof m.id === 'string' && typeof m.at === 'number' &&
+    (m.source === 'reply' || m.source === 'command' || m.source === 'launch')
+    ? { pid: v.pid, started: v.started, model: { id: m.id, default: m.default === true, at: m.at, source: m.source, ...(typeof m.answered === 'number' ? { answered: m.answered } : {}) } } : null
+}
+function saveSeenModel(seen: SeenModel): void {
+  const path = seenModelPath()
+  if (path) writeJsonAtomic(path, seen)
 }
 
 /** Strip context-window suffixes like `[1m]` and lowercase, for comparisons. */
@@ -1446,15 +1475,17 @@ export async function forwardSharedTuiSlash(
         const isFixed = tmuxName === TMUX_SESSION
         const cbSuffix = isFixed ? '' : `@${tmuxHash6(tmuxName)}`
         const ctl = isFixed ? mainModel : undefined
-        const observed = await ctl?.current()
-        const current = ctl ? (observed && { id: observed.id, source: '主對話最後一次換模型的紀錄' }) : detectCurrentModel(projectsDirOverride, tmuxName)
+        // Joey TG 8800 (12-01): the main's line is what it is answering with (its newest answer), not the last /model
+        // record, which a restart on another model, a mid-turn switch and a fallback all leave behind.
+        const status = ctl?.status()
+        const observed = status?.observed
+        const current = ctl ? null : detectCurrentModel(projectsDirOverride, tmuxName)
         const keyboard: InlineButton[][] = modelChoices().map(c => {
           const isCur = observed ? matchesModel(c.value, observed) : !!current && c.value !== 'default' && normalizeModelId(c.value) === normalizeModelId(current.id)
           return [{ text: isCur ? `✅ ${c.label}（目前）` : c.label, callback_data: `model:${c.value}${cbSuffix}` }]
         })
-        const curLine = current
-          ? `目前模型：\`${current.id}\`（${current.source}）\n`
-          : ctl ? '目前模型：主對話尚無換模型成功紀錄\n' : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
+        const curLine = status ? modelStatusLines(status.observed, status.desired, status.children)
+          : current ? `目前模型：\`${current.id}\`（${current.source}）\n` : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
         await replyToTg(
           '🎛️ 點一個模型切換（或手動 `/model <id>`）：\n' +
             curLine +

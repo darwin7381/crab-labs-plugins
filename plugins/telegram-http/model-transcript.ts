@@ -35,6 +35,43 @@ export function matchesModel(value: string, seen: Selection): boolean {
 
 export type ModelChange = Selection & { start: number; at: number; requestRef?: string }
 
+/** The model a transcript's newest answer was made with: what is answering, whatever was typed, saved or launched.
+ *  main: only the main thread's own answers (no sub-agent rows, no API error rows). Rows over 256 KB are passed over.
+ *  at: when the request for that answer was started (its api-request row), so an answer that was already on its
+ *  way when the model was switched does not count as newer than the switch; answered: when the answer was written. */
+export function lastAnswerModel(path: string, main = true, maxBytes = 64 * 1024 * 1024): { id: string; at: number; answered: number } | null {
+  let fd: number
+  try { fd = openSync(path, 'r') } catch { return null }
+  try {
+    const size = fstatSync(fd).size, sid = basename(path, '.jsonl')
+    const requests = new Map<string, number>()
+    let hit: { id: string; at: number; answered: number; ref?: string; start: number } | null = null
+    for (const { start, text } of linesBack(fd, size)) {
+      if (size - start > maxBytes) break
+      // Claude Code writes the request row next to its answer, before or after it: look a little further for it.
+      if (hit && hit.start - start > 1024 * 1024) break
+      const request = text.includes('"api-request"'), answer = !hit && text.includes('"assistant"')
+      if (!request && !answer) continue
+      let r
+      try { r = JSON.parse(text) } catch { continue }
+      const at = Date.parse(r?.timestamp)
+      if (!Number.isFinite(at)) continue
+      if (r.type === 'api-request' && typeof r.id === 'string') {
+        if (hit?.ref === r.id) { hit.at = Math.min(hit.at, at); break }
+        requests.set(r.id, at)
+        continue
+      }
+      if (hit || r.type !== 'assistant' || r.isApiErrorMessage || !validModel(r.message?.model)) continue
+      if (main && (r.isSidechain || r.agentId || (r.sessionId && r.sessionId !== sid) || (r.querySource && r.querySource !== 'repl_main_thread'))) continue
+      hit = { id: r.message.model, at, answered: at, ref: typeof r.requestRef === 'string' ? r.requestRef : undefined, start }
+      const asked = hit.ref ? requests.get(hit.ref) : undefined
+      if (asked !== undefined) hit.at = Math.min(hit.at, asked)
+      if (!hit.ref || asked !== undefined) break
+    }
+    return hit && { id: hit.id, at: hit.at, answered: hit.answered }
+  } catch { return null } finally { closeSync(fd) }
+}
+
 /** Start immediately before send-keys. The chord flushes Claude's queue, so a
  * dequeue, an edit, or another enqueue invalidates this particular button. */
 export function submittedQueue(path: string, sid: string, command: string): () => 'pending' | 'ours' | 'changed' {
@@ -249,6 +286,15 @@ export class MainModelTranscript {
       this.acceptedAt = Math.max(this.acceptedAt, Date.now())
       this.requested = undefined
     }
+  }
+
+  /** What the manifest says the main starts with: model_override, else model (the supervisor's and the wrapper's rule). */
+  desired(): string | null {
+    try {
+      const m = JSON.parse(readFileSync(this.manifest, 'utf8'))
+      const value = m?.model_override ?? m?.model
+      return validModel(value) ? value : null
+    } catch { return null }
   }
 
   remember(value: string): string | null {

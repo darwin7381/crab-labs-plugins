@@ -728,3 +728,177 @@ test('a main that comes back booting (pane not tied yet, startup screen) is wait
   expect(f.keys).toEqual(['/model claude-fable-5-2', 'Enter'])
   expect(f.restarts).toEqual([])
 })
+
+// ---- the model the main is on (Joey TG 8800, 12-01) ----
+import { modelStatusLines, childrenLine, whenTaipei, type ObservedModel } from './model-control.ts'
+
+const answer = (f: ReturnType<typeof setup>, model: string, at: number, more: Record<string, unknown> = {}) =>
+  appendFileSync(join(f.path, '..', f.ctx.sessionId + '.jsonl'), JSON.stringify({ sessionId: f.ctx.sessionId, type: 'assistant', timestamp: new Date(at).toISOString(), message: { model, content: [] }, ...more }) + '\n')
+function launch(f: ReturnType<typeof setup>, model: string, at: number) {
+  ;(f.ctl as any).io.launched = () => model
+  ;(f.ctl as any).io.startedAt = () => at
+}
+
+test('a main restarted on another model is named by its launch, then by its answers, never by the old /model record (12-01 三明治)', () => {
+  const f = setup(), now = Math.floor(performance.timeOrigin) - 1000 // all of it happened before this daemon started
+  answer(f, 'claude-opus-5-5', now - 9000)
+  f.record('Opus 5.5', new Date(now - 8000))          // 15:29 the picker's Opus
+  answer(f, 'claude-opus-5-5', now - 7000)
+  f.ctx.pid = 202; launch(f, 'claude-fable-5-2', now - 5000) // 21:29 restarted with --model claude-fable-5-2
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'launch', at: now - 5000 })
+  answer(f, 'claude-fable-5-2', now - 3000)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'reply', answered: now - 3000 })
+  expect(f.override()).toBe('previous')                // an old record is display only: the manifest is not touched
+})
+
+test('an answer on another model than the one typed or launched is what the main is on (a fallback)', () => {
+  const f = setup(), now = Date.now()
+  launch(f, 'claude-fable-5-2', now - 5000)
+  answer(f, 'claude-opus-4-8', now - 1000)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-opus-4-8', source: 'reply' })
+})
+
+test('a mid-turn switch is named at once; an answer already on its way does not undo it, the next one confirms it', async () => {
+  const f = setup(), target = 'claude-fable-5-2'
+  launch(f, 'claude-opus-5-5', Date.now() - 60_000)
+  answer(f, 'claude-opus-5-5', Date.now() - 2000)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'reply' })
+  f.ctx.busy = true
+  f.ctx.send = () => { f.ctx.pane = confirm('Fable 5.2') }
+  f.ctx.press = () => { f.ctx.pane = snap([modelToast, '─'.repeat(70), '❯ ', '─'.repeat(70), 'esc to interrupt'].join('\n')) }
+  const asked = Date.now() - 500                        // the request of the answer that is still streaming
+  expect(await f.ctl.command('/model ' + target, async () => {})).toBe('✅ 主對話已切換為 ' + target)
+  expect(f.ctl.observed()).toMatchObject({ id: target, source: 'command' })
+  appendFileSync(f.path, JSON.stringify({ sessionId: 'main', type: 'api-request', id: 'old', querySource: 'repl_main_thread', timestamp: new Date(asked).toISOString() }) + '\n')
+  answer(f, 'claude-opus-5-5', Date.now() + 50, { requestRef: 'old' })
+  expect(f.ctl.observed()).toMatchObject({ id: target, source: 'command' })
+  appendFileSync(f.path, JSON.stringify({ sessionId: 'main', type: 'api-request', id: 'new', querySource: 'repl_main_thread', timestamp: new Date(Date.now() + 100).toISOString() }) + '\n')
+  answer(f, target, Date.now() + 200, { requestRef: 'new' })
+  expect(f.ctl.observed()).toMatchObject({ id: target, source: 'reply' })
+})
+
+test('after /clear the new conversation has no answer yet: the main is still on what this TUI last answered with', async () => {
+  const f = setup(), now = Date.now()
+  launch(f, 'claude-opus-5-5', now - 60_000)
+  f.record('Fable 5.2', new Date(now - 4000))          // switched after the start
+  answer(f, 'claude-fable-5-2', now - 3000)
+  await f.ctl.poll()                                    // the daemon's 1 s watch reads it
+  clearInto(f)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'reply' })
+  f.ctx.pid = 303                                       // a restart is another TUI: its launch argument
+  launch(f, 'claude-opus-5-5', now)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'launch' })
+})
+
+test('no registered main: nothing is named', () => {
+  const f = setup()
+  f.ctx.bound = false
+  expect(f.ctl.observed()).toBeNull()
+  expect(modelStatusLines(null, 'claude-fable-5-2', [])).toBe('目前模型：讀不到（主對話沒有登記，或它還沒有回過話）\n')
+})
+
+test('the picker lines say how the model is known, the manifest when it differs, and the open sub-agents', () => {
+  const now = Date.UTC(2026, 11, 1, 15, 9, 9)           // 23:09 Taipei
+  const at = Date.UTC(2026, 11, 1, 15, 8, 0), o = (source: ObservedModel['source'], id = 'claude-fable-5-2'): ObservedModel => ({ id, default: false, at, answered: at, source })
+  expect(modelStatusLines(o('reply'), 'claude-fable-5-2', [], now)).toBe('目前模型：`claude-fable-5-2`（最近一則回話用的，23:08）\n')
+  expect(modelStatusLines(o('command'), 'fable', [], now)).toBe('目前模型：`claude-fable-5-2`（23:08 換的，之後還沒有新的回話）\n')
+  expect(modelStatusLines(o('launch'), null, [], now)).toBe('目前模型：`claude-fable-5-2`（23:08 啟動時指定的，之後還沒有回話）\n')
+  expect(modelStatusLines(o('reply', 'claude-opus-5-5'), 'claude-fable-5-2[1m]', [], now)).toBe(
+    '目前模型：`claude-opus-5-5`（最近一則回話用的，23:08）\n⚠️ 設定檔記的是 `claude-fable-5-2[1m]`，跟實際在跑的不一樣；下次重開會用設定檔的。\n')
+  expect(modelStatusLines(o('reply'), 'claude-fable-5-2[1m]', [], now)).not.toContain('設定檔')
+  expect(modelStatusLines(o('reply'), null, ['claude-fable-5-2', 'claude-opus-5-5', 'claude-opus-5-5'], now)).toBe(
+    '目前模型：`claude-fable-5-2`（最近一則回話用的，23:08）\n' +
+    '開著的子 agent：1 支 `claude-fable-5-2`、2 支 `claude-opus-5-5`。⚠️ 其中 2 支不是主對話的模型：換模型不會改到已經開著的子 agent，要它們換得請它把那幾支停掉重開。\n')
+  expect(childrenLine(['claude-fable-5-2'], 'claude-fable-5-2')).toBe('開著的子 agent：1 支 `claude-fable-5-2`。\n')
+  expect(childrenLine([], 'claude-fable-5-2')).toBe('')
+  expect(whenTaipei(Date.UTC(2026, 10, 28, 14, 21, 45), now)).toBe('11-28 22:21')
+  expect(whenTaipei(Date.UTC(2026, 11, 1, 16, 5, 0), Date.UTC(2026, 11, 1, 16, 6, 0))).toBe('00:05')
+})
+
+test('a switch receipt names the sub-agents that stay on another model; the picker status lists them', async () => {
+  const f = setup()
+  ;(f.ctl as any).io.children = () => ['claude-opus-5-5', 'claude-opus-5-5']
+  f.ctx.send = () => f.record('Fable 5.2')
+  expect(await f.ctl.command('/model claude-fable-5-2', async () => {})).toBe(
+    '✅ 主對話已切換為 claude-fable-5-2\n開著的子 agent：2 支 `claude-opus-5-5`。⚠️ 其中 2 支不是主對話的模型：換模型不會改到已經開著的子 agent，要它們換得請它把那幾支停掉重開。')
+  expect(f.ctl.status()).toMatchObject({ observed: { id: 'claude-fable-5-2' }, desired: 'claude-fable-5-2', children: ['claude-opus-5-5', 'claude-opus-5-5'] })
+  ;(f.ctl as any).io.children = () => ['claude-fable-5-2']   // all on the new model: nothing to add
+  f.ctx.send = () => f.record('Fable 5.2', new Date(Date.now() + 50))
+  expect(await f.ctl.command('/model claude-fable-5-2', async () => {})).toBe('✅ 主對話已切換為 claude-fable-5-2')
+  ;(f.ctl as any).io.children = () => { throw Error('unreadable') }
+  expect(f.ctl.status().children).toEqual([])
+})
+
+// ---- /clear is typed once (12-01 23:10: it worked, was reported failed, and was typed again) ----
+test('the registration is between two sessions right after /clear: it is waited out, one /clear, ✅', async () => {
+  const f = setup(undefined, undefined, 2000, 3)
+  f.ctx.send = () => {
+    f.ctx.unidentified = true                           // the old session is gone, the new one not registered yet
+    setTimeout(() => { clearInto(f); f.ctx.unidentified = false }, 150)
+  }
+  const notices: string[] = []
+  expect(await f.ctl.command('/clear', async text => { notices.push(text) })).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter'])
+  expect(notices).toEqual([])
+})
+
+test('a /clear whose proof was missed is not typed again once the TUI is on another session', async () => {
+  const f = setup(undefined, undefined, 2000, 3)
+  f.ctx.send = () => {                                  // the session changed; its transcript has no /clear output to read
+    f.ctx.sessionId = 'cleared'
+    writeFileSync(join(f.path, '..', 'cleared.jsonl'), '')
+  }
+  const notices: string[] = []
+  expect(await f.ctl.command('/clear', async text => { notices.push(text) })).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter'])
+  expect(notices).toEqual([])
+})
+
+test('a /clear that really did nothing is still tried again', async () => {
+  const f = setup(undefined, undefined, 2000, 2)
+  let typed = 0
+  f.ctx.send = () => { if (++typed === 2) clearInto(f) }
+  const notices: string[] = []
+  expect(await f.ctl.command('/clear', async text => { notices.push(text) })).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter', '/clear', 'Enter'])
+  expect(notices.length).toBe(1)
+})
+
+test('what the main was last seen on survives a daemon restart, for the same main process only', async () => {
+  const f = setup(), now = Date.now()
+  let file: unknown = null
+  const io = (ctl: unknown) => (ctl as any).io
+  io(f.ctl).load = () => file; io(f.ctl).save = (seen: unknown) => { file = JSON.parse(JSON.stringify(seen)) }
+  launch(f, 'claude-opus-5-5', now - 60_000)
+  f.ctx.send = () => f.record('Fable 5.2')
+  expect(await f.ctl.command('/model claude-fable-5-2', async () => {})).toBe('✅ 主對話已切換為 claude-fable-5-2')
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'command' })
+  expect(file).toMatchObject({ pid: 101, started: now - 60_000, model: { id: 'claude-fable-5-2' } })
+  clearInto(f)                                          // the new conversation has no answer and no /model record
+  // a new daemon: nothing in memory, the same TUI
+  const again = (pid: number, started: number) => {
+    const t = new MainModelTranscript(join(f.path, '..', '.cc-agent.json'), 'bot', join(f.path, '..', 'cleared.jsonl'), e => { throw e })
+    return new MainModelControl({ ...io(f.ctl), main: () => ({ pid, sessionId: 'cleared', transcript: join(f.path, '..', 'cleared.jsonl'), busy: false }),
+      launched: () => 'claude-opus-5-5', startedAt: () => started }, t)
+  }
+  expect(again(101, now - 60_000).observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'command' })
+  expect(again(101, now - 1000).observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'launch' })  // the pid was reused by a later process
+  expect(again(202, now - 60_000).observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'launch' }) // another process
+  io(f.ctl).load = () => { throw Error('unreadable') }
+  expect(again(101, now - 60_000).observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'launch' })
+})
+
+test('ps is asked once per main process, and the answer is read again only when the transcript changed', () => {
+  const f = setup(), now = Date.now()
+  let ps = 0
+  ;(f.ctl as any).io.launched = () => { ps++; return 'claude-opus-5-5' }
+  ;(f.ctl as any).io.startedAt = () => now - 60_000
+  answer(f, 'claude-opus-5-5', now - 1000)
+  for (let i = 0; i < 5; i++) expect(f.ctl.observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'reply' })
+  expect(ps).toBe(1)
+  answer(f, 'claude-fable-5-2', now - 500)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'reply' })
+  f.ctx.pid = 202
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2' })
+  expect(ps).toBe(2)
+})

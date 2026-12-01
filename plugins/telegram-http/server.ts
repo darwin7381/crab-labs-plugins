@@ -32,7 +32,7 @@ import { join, extname, sep, dirname, basename } from 'path'
 import { spawnSync } from 'child_process'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'http'
 import {
-  handleControlSlash, configureMainModel,
+  handleControlSlash, configureMainModel, launchedAt,
   handleCallbackData,
   isControlEnabled,
   controlCommandsForBotApi, sharedTuiCommands,
@@ -67,7 +67,8 @@ import { opsRecipients } from './ops-recipients.ts'
 import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
-import { BackgroundAgents } from './background-agents.ts'
+import { BackgroundAgents, openChildModels } from './background-agents.ts'
+import { lastAnswerModel } from './model-transcript.ts'
 import { OpenWorkStop, TASK_CHECK_RULE } from './lanes-open-work.ts'
 import { MainPaneBinding, PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
@@ -4513,7 +4514,15 @@ function registeredModelMain(): ModelMainLookup {
 }
 if (CONNECTOR) {
   const report = (e: unknown) => log('warn', `model control: ${e instanceof Error ? e.message : e}`)
-  const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report)
+  // The sub-agents open under the main, by the model each last answered with: the pin's own cursor when the main's
+  // transcript is where the pin reads it, so a long transcript is not read a second time.
+  const otherDirAgents = new BackgroundAgents()
+  const children = (main: { pid: number; sessionId: string; transcript: string }) => {
+    const dir = dirname(main.transcript)
+    return openChildModels(dir === TRANSCRIPT_DIR ? background : otherDirAgents, dir, main.sessionId, launchedAt(main.pid),
+      file => lastAnswerModel(file, false, 8 * 1024 * 1024)?.id ?? null)
+  }
+  const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report, undefined, { children })
   if (ownPaneTmux || existsSync(join(AGENT_WORKSPACE_DIR, '.cc-agent.json'))) {
     let reading = false
     const poll = () => {

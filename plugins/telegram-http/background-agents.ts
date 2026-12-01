@@ -149,6 +149,17 @@ class Transcript {
     }
     return { agents: pending.size, agent_details }
   }
+
+  /** The children the history holds open, by id, with the time each one's own transcript was last written. */
+  open(): Array<{ id: string; last_write_at: string | null }> {
+    this.sidecars.refresh()
+    const out: Array<{ id: string; last_write_at: string | null }> = []
+    for (const child of this.history.pending.values()) {
+      const id = child.id ?? this.sidecars.id(child.tool)
+      if (id) out.push({ id, last_write_at: this.sidecars.lastWrite(id) })
+    }
+    return out
+  }
 }
 
 /** Read only this main's transcript. An empty readable file is authoritative after /clear. */
@@ -172,4 +183,27 @@ export class BackgroundAgents {
       return null
     } finally { if (fd !== undefined) closeSync(fd) }
   }
+
+  /** The children still open under this main (read() first, same cursor): [] when there are none or it cannot be read. */
+  open(dir: string | null, sid: string | null): Array<{ id: string; last_write_at: string | null }> {
+    return this.read(dir, sid) && this.current ? this.current.open() : []
+  }
+}
+
+/** A child's own transcript: <dir>/<main session>/subagents/agent-<id>.jsonl */
+export function childTranscript(dir: string, sid: string, id: string): string {
+  return join(dir, sid, 'subagents', `agent-${id}.jsonl`)
+}
+
+/** The model each sub-agent still open under a main last answered with. since: when the main process was started;
+ *  a child whose own transcript was not written after that belongs to an earlier process and is not running in this one. */
+export function openChildModels(reader: BackgroundAgents, dir: string, sid: string, since: number | null,
+  modelOf: (transcript: string) => string | null): string[] {
+  const out: string[] = []
+  for (const child of reader.open(dir, sid)) {
+    if (since !== null && (!child.last_write_at || Date.parse(child.last_write_at) < since)) continue
+    const model = modelOf(childTranscript(dir, sid, child.id))
+    if (model) out.push(model)
+  }
+  return out
 }

@@ -235,3 +235,61 @@ test('an assistant appended one poll ahead of its request metadata confirms only
   append({ type: 'api-request', timestamp: new Date(f.boot + 1).toISOString(), querySource: 'repl_main_thread', id: 'local', params: { model } })
   expect(read(until)?.id).toBe(model)
 })
+
+// ---- the newest answer's model (Joey TG 8800, 12-01) ----
+import { lastAnswerModel } from './model-transcript'
+
+function answers(rows: Array<Record<string, unknown>>) {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-answer-')), path = join(dir, 'main.jsonl')
+  writeFileSync(path, rows.map(r => JSON.stringify({ sessionId: 'main', ...r })).join('\n') + (rows.length ? '\n' : ''))
+  return path
+}
+const iso = (s: number) => new Date(Date.UTC(2026, 11, 1, 13, 0, s)).toISOString()
+const said = (model: string, s: number, more: Record<string, unknown> = {}) => ({ type: 'assistant', timestamp: iso(s), message: { model, content: [] }, ...more })
+
+test('the newest answer of the main thread names the model: sub-agent rows, API errors and synthetic rows do not', () => {
+  expect(lastAnswerModel(answers([]))).toBeNull()
+  expect(lastAnswerModel(join(tmpdir(), 'no-such-main.jsonl'))).toBeNull()
+  const path = answers([
+    said('claude-opus-5-5', 1),
+    said('claude-fable-5-2', 2),
+    said('claude-sonnet-5-5', 3, { isSidechain: true }),
+    said('claude-sonnet-5-5', 4, { agentId: 'a1' }),
+    said('claude-haiku-5-5', 5, { sessionId: 'another' }),
+    said('claude-haiku-5-5', 6, { querySource: 'compact' }),
+    said('<synthetic>', 7, { isApiErrorMessage: true }),
+    said('<synthetic>', 8),
+    { type: 'user', timestamp: iso(9), message: { content: '<command-name>/model</command-name>' } },
+  ])
+  expect(lastAnswerModel(path)).toEqual({ id: 'claude-fable-5-2', at: Date.parse(iso(2)), answered: Date.parse(iso(2)) })
+  // a child's own transcript: every row is a sub-agent row
+  expect(lastAnswerModel(path, false)?.id).toBe('claude-haiku-5-5')
+})
+
+test('an answer is as old as its request: the request row may be written before or after it', () => {
+  const before = answers([
+    { type: 'api-request', id: 'r1', querySource: 'repl_main_thread', timestamp: iso(10), params: { model: 'claude-opus-5-5' } },
+    said('claude-opus-5-5', 40, { requestRef: 'r1' }),
+  ])
+  expect(lastAnswerModel(before)).toEqual({ id: 'claude-opus-5-5', at: Date.parse(iso(10)), answered: Date.parse(iso(40)) })
+  const after = answers([
+    said('claude-opus-5-5', 40, { requestRef: 'r1' }),
+    { type: 'api-request', id: 'r1', querySource: 'repl_main_thread', timestamp: iso(10), params: { model: 'claude-opus-5-5' } },
+    { type: 'api-request', id: 'r2', querySource: 'repl_main_thread', timestamp: iso(41), params: { model: 'claude-fable-5-2' } },
+  ])
+  expect(lastAnswerModel(after)).toEqual({ id: 'claude-opus-5-5', at: Date.parse(iso(10)), answered: Date.parse(iso(40)) })
+  // no request row at all (older Claude Code): the answer's own time
+  expect(lastAnswerModel(answers([said('claude-opus-5-5', 40, { requestRef: 'gone' })]))?.at).toBe(Date.parse(iso(40)))
+})
+
+test('the manifest names what the main starts with: the override, else the pin', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-desired-')), manifest = join(dir, '.cc-agent.json')
+  const t = new MainModelTranscript(manifest, 'bot', null, e => { throw e })
+  expect(t.desired()).toBeNull()
+  writeFileSync(manifest, JSON.stringify({ model: 'claude-opus-5-5' }))
+  expect(t.desired()).toBe('claude-opus-5-5')
+  writeFileSync(manifest, JSON.stringify({ model: 'claude-opus-5-5', model_override: 'claude-fable-5-2' }))
+  expect(t.desired()).toBe('claude-fable-5-2')
+  writeFileSync(manifest, '{ not json')
+  expect(t.desired()).toBeNull()
+})

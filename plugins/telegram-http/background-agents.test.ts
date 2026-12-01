@@ -295,3 +295,29 @@ test('all task-id fields belong to the handback even after a summary; child outp
     + '<result>example <task-notification><task-id>c</task-id></result><task-id>b</task-id><status>stopped</status></task-notification>'))
   expect(s.read()?.agent_details.map(d => d.description)).toEqual(['c'])
 })
+
+// ---- the open children's models (Joey TG 8800, 12-01: sub-agents opened before a model switch stay on the old model) ----
+import { openChildModels, childTranscript } from './background-agents.ts'
+import { lastAnswerModel } from './model-transcript.ts'
+
+test('the open children are listed by the model each last answered with; one from before this main process is left out', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'idle-agents-')), file = join(dir, 'main.jsonl'), sub = join(dir, 'main', 'subagents')
+  mkdirSync(sub, { recursive: true })
+  const said = (model: string) => JSON.stringify({ type: 'assistant', isSidechain: true, agentId: 'x', timestamp: '2026-12-01T11:19:00Z', message: { model, content: [] } }) + '\n'
+  writeFileSync(file, lines(dispatch('a', 'rules'), launch('a', 'kid-a'), dispatch('b', 'wiring'), launch('b', 'kid-b'),
+    dispatch('c', 'old'), launch('c', 'kid-c'), dispatch('d', 'silent'), launch('d', 'kid-d'), dispatch('e', 'done'), launch('e', 'kid-e'), delivered(notice('kid-e', 'e'))))
+  writeFileSync(childTranscript(dir, 'main', 'kid-a'), said('claude-opus-5-5') + said('claude-opus-5-5'))
+  writeFileSync(childTranscript(dir, 'main', 'kid-b'), said('claude-opus-5-5') + said('claude-fable-5-2'))
+  writeFileSync(childTranscript(dir, 'main', 'kid-c'), said('claude-haiku-5-5'))
+  writeFileSync(childTranscript(dir, 'main', 'kid-d'), '')                       // opened, has not answered yet
+  writeFileSync(childTranscript(dir, 'main', 'kid-e'), said('claude-haiku-5-5')) // handed back: not open
+  const started = new Date('2026-12-01T13:29:28Z'), before = new Date(+started - 3_600_000), after = new Date(+started + 60_000)
+  for (const id of ['kid-a', 'kid-b', 'kid-d', 'kid-e']) utimesSync(childTranscript(dir, 'main', id), after, after)
+  utimesSync(childTranscript(dir, 'main', 'kid-c'), before, before)              // not written since this TUI started
+  const reader = new BackgroundAgents(), modelOf = (path: string) => lastAnswerModel(path, false)?.id ?? null
+  expect(reader.open(dir, 'main').map(c => c.id)).toEqual(['kid-a', 'kid-b', 'kid-c', 'kid-d'])
+  expect(openChildModels(reader, dir, 'main', +started, modelOf)).toEqual(['claude-opus-5-5', 'claude-fable-5-2'])
+  expect(openChildModels(reader, dir, 'main', null, modelOf)).toEqual(['claude-opus-5-5', 'claude-fable-5-2', 'claude-haiku-5-5'])
+  expect(reader.read(dir, 'main')?.agents).toBe(4)                               // the pin's count is the same reader, unchanged
+  expect(openChildModels(new BackgroundAgents(), dir, 'none', null, modelOf)).toEqual([])
+})

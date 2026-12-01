@@ -415,3 +415,8 @@ plugins/telegram-http/channel-bot-control.ts::前一個指令還在做，做完�
 # 1.59.34: a returning main is confirmed by its launch --model; a main that never took keys is not restarted
 plugins/telegram-http/model-control.ts::✅ 主對話已用
 plugins/telegram-http/model-control.ts::if (!typedAny) return
+# 1.59.35 (Joey TG 8800): the picker's model is what the main answers with; a /clear that worked is not typed again
+plugins/telegram-http/model-control.ts::最近一則回話用的
+plugins/telegram-http/model-control.ts::Never type a second /clear
+plugins/telegram-http/channel-bot-control.ts::modelStatusLines(status.observed
+plugins/telegram-http/model-transcript.ts::export function lastAnswerModel

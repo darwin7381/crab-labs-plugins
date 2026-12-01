@@ -3,7 +3,8 @@ import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption 
 import type { StopCommand } from './lanes-main.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
-import { MainModelTranscript, controlOutput, matchesModel, modelReceipt, nextMainRequest, selection, submittedQueue, validModel } from './model-transcript.ts'
+import { MainModelTranscript, controlOutput, lastAnswerModel, matchesModel, modelReceipt, nextMainRequest, selection, submittedQueue, validModel, type Selection } from './model-transcript.ts'
+import { transcriptMark, type Mark } from './transcript-lines.ts'
 
 // writable: the input box takes a new message without joining a queue of other messages.
 // typable: the input box takes keys at all (an empty box, also under queued messages).
@@ -14,11 +15,56 @@ type PaneFailure = { reason: string; state: 'absent' | 'unidentified' | 'changed
 type QueuedModel = { main: ModelMain; check: ReturnType<typeof submittedQueue>; sentNow: boolean }
 // receipted: the request already has its receipt (an earlier attempt sent it), so this attempt sends none.
 // typed: this attempt typed the command into an identified pane. waited: it waited for a main that was not there.
-type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean; typed?: boolean; waited?: boolean }
+// typedMain: the main the command was typed into.
+type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean; typed?: boolean; typedMain?: ModelMain; waited?: boolean }
 export type ControlResult = string
 
 type Capture = (until: number, followSession: boolean) => Promise<BoundPane | PaneFailure>
 const noPane = '找不到唯一的主對話 tmux pane'
+// While Claude Code swaps the session (/clear) the registration changes hands: for this long an unidentified
+// or absent main says nothing about a command that was just typed.
+const REGISTRATION_SETTLE_MS = 5000
+
+/** The model the main is on, with the newest evidence for it (Joey TG 8800: the picker named the last /model
+ *  record while every answer came from another model). reply: its newest answer was made with it. command, launch:
+ *  a /model or a start newer than its newest answer, which no answer has shown yet. at orders the evidence (for a
+ *  reply: when its request was started); answered is when that reply was written. */
+export type ObservedModel = Selection & { at: number; source: 'reply' | 'command' | 'launch'; answered?: number }
+/** started: when that main process was started, so a reused pid is not mistaken for it. */
+export type SeenModel = { pid: number; started: number | null; model: ObservedModel }
+
+const bare = (v: string) => v.trim().toLowerCase().replace(/\[1m\]$/, '')
+const taipei = (ms: number, o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei', hourCycle: 'h23', ...o }).format(new Date(ms))
+/** HH:MM in Taipei, with the date when it is not today's. */
+export function whenTaipei(at: number, now = Date.now()): string {
+  const day = (ms: number) => taipei(ms, { year: 'numeric', month: '2-digit', day: '2-digit' })
+  const time = taipei(at, { hour: '2-digit', minute: '2-digit' })
+  return day(at) === day(now) ? time : day(at).slice(5) + ' ' + time
+}
+
+/** The sub-agents still open under the main, by the model each one last answered with. A model switch does not
+ *  reach a sub-agent that is already open (12-01: 三明治's two stayed on Opus 5.5 after its main went back to Fable). */
+export function childrenLine(children: string[], current: string): string {
+  if (!children.length) return ''
+  const counts = new Map<string, number>()
+  for (const m of children) counts.set(m, (counts.get(m) ?? 0) + 1)
+  const other = children.filter(m => bare(m) !== bare(current)).length
+  return '開著的子 agent：' + [...counts].map(([m, n]) => n + ' 支 `' + m + '`').join('、') +
+    (other ? '。⚠️ 其中 ' + other + ' 支不是主對話的模型：換模型不會改到已經開著的子 agent，要它們換得請它把那幾支停掉重開。' : '。') + '\n'
+}
+
+/** What the picker says under its heading: the model the main is on and how that is known, the manifest when it
+ *  says something else, and the open sub-agents. */
+export function modelStatusLines(observed: ObservedModel | null, desired: string | null, children: string[], now = Date.now()): string {
+  if (!observed) return '目前模型：讀不到（主對話沒有登記，或它還沒有回過話）\n'
+  const how = observed.source === 'reply' ? '最近一則回話用的，' + whenTaipei(observed.answered ?? observed.at, now)
+    : observed.source === 'command' ? whenTaipei(observed.at, now) + ' 換的，之後還沒有新的回話'
+    : whenTaipei(observed.at, now) + ' 啟動時指定的，之後還沒有回話'
+  const differs = desired && !matchesModel(bare(desired), { ...observed, id: bare(observed.id) })
+  return '目前模型：`' + observed.id + '`（' + how + '）\n' +
+    (differs ? '⚠️ 設定檔記的是 `' + desired + '`，跟實際在跑的不一樣；下次重開會用設定檔的。\n' : '') +
+    childrenLine(children, observed.id)
+}
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
 
 export function modelScreen(snap: Snap, busy = false): Screen {
@@ -134,6 +180,10 @@ type IO = {
   idleMs: number; verifyMs: number
   pollMs?: number       // how often a request looks for a main that is not there (default 1 s)
   launched?: (pid: number) => string | null // the --model a main process was started with (ps argv)
+  startedAt?: (pid: number) => number | null // when that main process was started (ms)
+  children?: (main: ModelMain) => string[]   // the model each sub-agent still open under this main last answered with
+  load?: () => SeenModel | null              // what the daemon before this one last saw the main on
+  save?: (seen: SeenModel) => void
   tries?: number        // attempts per request before the result is reported as a failure (default 3)
   retryDelayMs?: number // pause between attempts (default 2 s)
 }
@@ -149,7 +199,81 @@ export class MainModelControl {
   private closing?: { pane: string; work: Promise<'ok' | 'stuck' | 'synchronized'> }
   private stoppedPane?: string
   private submitted?: string
+  private switched?: { pid: number; model: ObservedModel } // this control's own confirmed switch
+  // What this TUI was last seen on. It outlives the conversation (/clear leaves a transcript with no answer in it)
+  // and, saved, this daemon (a release restarts the daemon, not the TUI).
+  private last?: SeenModel
+  private loaded = false
+  private answer?: { mark: Mark; scanned: number; model: ObservedModel | null }
+  private processes = new Map<number, { model: string | null; at: number | null }>()
   constructor(private io: IO, private transcript: MainModelTranscript) {}
+
+  // A process's arguments and start time do not change: ps is asked once per main.
+  private process(pid: number): { model: string | null; at: number | null } {
+    const known = this.processes.get(pid)
+    if (known) return known
+    const read = { model: this.io.launched?.(pid) ?? null, at: this.io.startedAt?.(pid) ?? null }
+    if (read.at !== null) {
+      this.processes.clear()
+      this.processes.set(pid, read)
+    }
+    return read
+  }
+
+  // The newest answer in the registered transcript, read again only when the file changed (or a wider look is asked).
+  private newestAnswer(main: ModelMain, maxBytes: number): ObservedModel | null {
+    let mark: Mark
+    try { mark = transcriptMark(main.transcript) } catch { return null }
+    const a = this.answer
+    if (a && a.mark.path === mark.path && a.mark.ino === mark.ino && a.mark.size === mark.size && (a.model || a.scanned >= maxBytes)) return a.model
+    const hit = lastAnswerModel(main.transcript, true, maxBytes)
+    const model = hit && { id: hit.id, default: false, at: hit.at, answered: hit.answered, source: 'reply' as const }
+    this.answer = { mark, scanned: maxBytes, model }
+    return model
+  }
+
+  /** What the main is on: the newest of its last answer, the last /model receipt, this control's own confirmed
+   *  switch, the --model it was started with, and what this same TUI was last seen on. The one source for the picker
+   *  and for anything that names the model. history: also read /model receipts from before this daemon started. */
+  observed(history = true, maxBytes = 64 * 1024 * 1024): ObservedModel | null {
+    const main = this.io.main()
+    if (!main || main === 'unidentified') return null
+    const proc = this.process(main.pid)
+    if (!this.loaded) {
+      this.loaded = true
+      try {
+        const saved = this.io.load?.()
+        if (saved && saved.pid === main.pid && saved.started !== null && saved.started === proc.at) this.last = saved
+      } catch { /* an unreadable file is no evidence */ }
+    }
+    const candidates: ObservedModel[] = []
+    const answer = this.newestAnswer(main, maxBytes)
+    if (answer) candidates.push(answer)
+    const command = this.transcript.read(main.transcript, history)
+    if (command) candidates.push({ id: command.id, default: command.default, at: command.at, source: 'command' })
+    if (this.switched?.pid === main.pid) candidates.push(this.switched.model)
+    const named = proc.model ? selection(proc.model) : null
+    if (named && proc.at !== null) candidates.push({ ...named, at: proc.at, source: 'launch' })
+    if (this.last?.pid === main.pid && this.last.started === proc.at) candidates.push(this.last.model)
+    let newest: ObservedModel | null = null
+    for (const c of candidates) if (!newest || c.at > newest.at) newest = c
+    if (newest && newest !== this.last?.model) {
+      const changed = this.last?.pid !== main.pid || this.last.started !== proc.at || this.last.model.id !== newest.id
+      this.last = { pid: main.pid, started: proc.at, model: newest }
+      if (changed && proc.at !== null) try { this.io.save?.(this.last) } catch { /* the next change saves again */ }
+    }
+    return newest
+  }
+
+  private openChildren(main: ModelMain): string[] {
+    try { return this.io.children?.(main) ?? [] } catch { return [] }
+  }
+
+  /** What the picker shows about the main: the model it is on, the manifest's, its open sub-agents'. */
+  status(): { observed: ObservedModel | null; desired: string | null; children: string[] } {
+    const main = this.io.main()
+    return { observed: this.observed(), desired: this.transcript.desired(), children: main && main !== 'unidentified' ? this.openChildren(main) : [] }
+  }
 
   async current(history = true) {
     const main = this.io.main()
@@ -222,6 +346,18 @@ export class MainModelControl {
   }
   async poll() {
     await this.current(false)
+    this.observed(false, 4 * 1024 * 1024) // keeps what the main was last seen on, for the conversation after a /clear
+  }
+
+  // After a failed /clear: the registered main is the same TUI on another session, so the clear did happen.
+  private async clearedSince(typed: ModelMain): Promise<boolean> {
+    const until = Date.now() + Math.min(REGISTRATION_SETTLE_MS, this.io.verifyMs)
+    for (;;) {
+      const now = this.io.main()
+      if (now && now !== 'unidentified') return now.pid === typed.pid && now.sessionId !== typed.sessionId
+      if (Date.now() >= until) return false
+      await Bun.sleep(Math.min(100, Math.max(1, until - Date.now())))
+    }
   }
 
   private requestPane(main: ModelMain): Capture {
@@ -401,11 +537,23 @@ export class MainModelControl {
       const sentAt = Date.now()
       if (!queued) await this.io.type(target.id, command)
       typed = true
-      if (attempt) attempt.typed = true
-      let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false, resubmitted = false
+      if (attempt) { attempt.typed = true; attempt.typedMain = submittedMain }
+      let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false, resubmitted = false, unsettledUntil = 0
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
-        if ('reason' in next) return failed + '：' + next.reason
+        if ('reason' in next) {
+          // 12-01 23:10: a /clear that had worked was reported as failed and typed a second time, because the
+          // registration was between the two sessions when this looked. Wait that moment out before judging.
+          if (next.state !== 'changed') {
+            unsettledUntil ||= Math.min(deadline, Date.now() + REGISTRATION_SETTLE_MS)
+            if (Date.now() < unsettledUntil) {
+              await Bun.sleep(Math.min(100, Math.max(1, unsettledUntil - Date.now())))
+              continue
+            }
+          }
+          return failed + '：' + next.reason
+        }
+        unsettledUntil = 0
         observe(next)
         const { main: now, pane: live } = next
         const same = now.sessionId === submittedMain.sessionId && now.transcript === submittedMain.transcript
@@ -506,11 +654,14 @@ export class MainModelControl {
       const tries = Math.max(1, this.io.tries ?? 3)
       for (let n = 1; ; n++) {
         let result: string | null
-        try { result = await this.execute(command, notice, () => beforeType?.(), { receipted: n > 1 }) }
+        const current: ModelAttempt = { receipted: n > 1 }
+        try { result = await this.execute(command, notice, () => beforeType?.(), current) }
         catch (e) {
           if (n === 1) throw e // a refused first notice is redelivered with the whole command
           result = command + ' 沒執行：' + (e instanceof Error ? e.message : String(e))
         }
+        // Never type a second /clear into a conversation the first one already replaced.
+        if (command === '/clear' && result !== null && !result.startsWith('✅') && current.typedMain && await this.clearedSince(current.typedMain)) return '✅ 主對話已清除'
         if (result === null || result.startsWith('✅') || n >= tries || !this.retry(result)) return result ?? command + ' 沒執行'
         await this.again(n, result, notice)
       }
@@ -559,7 +710,14 @@ export class MainModelControl {
         await this.again(n, result, notice)
       }
       if (result?.startsWith('✅')) {
-        return result + note + (writeError === null ? '' : '（設定檔沒寫進去：' + writeError + '，重開後會回到原本的模型）')
+        const main = this.io.main(), done = /^✅ 主對話已切換為 (\S+)$/.exec(result)?.[1]
+        let open = ''
+        if (done && main && main !== 'unidentified') {
+          this.switched = { pid: main.pid, model: { ...(selection(done) ?? { id: done, default: false }), at: Date.now(), source: 'command' } }
+          const children = this.openChildren(main)
+          if (children.some(m => bare(m) !== bare(done))) open = '\n' + childrenLine(children, done).trimEnd()
+        }
+        return result + note + (writeError === null ? '' : '（設定檔沒寫進去：' + writeError + '，重開後會回到原本的模型）') + open
       }
       const reason = result === null ? '主對話等了 ' + waited(this.io.idleMs) + '都沒起來' : failureReason(result)
       if (writeError !== null) return '沒換成：設定檔寫不進去（' + writeError + '），也沒辦法直接換：' + reason + note
