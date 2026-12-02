@@ -428,3 +428,5 @@ plugins/telegram-http/lanes-hooks/main-answered-gate.py::def log_dir_for
 # 1.59.37 (Epeius #202460): a wall-cut turn's digest does not count its cards as told
 plugins/telegram-http/lanes.ts::function cardsUntold
 plugins/telegram-http/lanes-main.ts::E.wallCut?.(back)
+# 1.59.38 (Chiron #202633): a same-process same-session SessionStart startup inside a turn is not a cut
+plugins/telegram-http/lanes-main.ts::b.source === 'startup' && Number(same.pid) === pid

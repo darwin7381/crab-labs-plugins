@@ -199,6 +199,8 @@ export function createMain(E: MainEnv) {
     return cursor
   }
   const lastEventAt = new Map<string, number>()          // gen → ms of its last hook event (silence = the stuck rule)
+  /** 1.59.38: prompt ids this daemon life saw a hook event of (a turn it watched run; a restart starts empty) */
+  const seenPrompts = new Set<string>()
   const toolBound = new Map<string, number>()            // gen → ms the open tool may stay silent: its own declared timeout (0 = it declares none)
   const pendingEnd = new Map<string, EndReason>()        // gen → why it is about to end (asked: /restart; replaced: /main renew)
   const outputs = new Map<string, Output[]>()            // prompt id → the reply / send_to_agent calls of that turn (answered gate)
@@ -226,7 +228,7 @@ export function createMain(E: MainEnv) {
   /** boot: fold done by the caller (journal.load); pick the live gen */
   function initMain(): void {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
-    lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear()
+    lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear(); seenPrompts.clear()
     const live = J().rows('main', r => r.state !== 'gone')
     for (const g of live.slice(0, -1)) endGen(g, 'replaced')            // only one gen can be live
     const g = live[live.length - 1]
@@ -1010,6 +1012,7 @@ export function createMain(E: MainEnv) {
     lastEventAt.set(g.id, Date.now())
     if (stuck && !stuck.undelivered && stuck.gen === g.id) { stuck = null; E.tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck') }
     if (b.sub) return {}                                                    // in an open turn: a sign of life (and the all-clear), nothing else
+    if (b.prompt_id) { if (seenPrompts.size > 2000) seenPrompts.clear(); seenPrompts.add(String(b.prompt_id)) }   // 1.59.38: this daemon watched this turn run
     const cursor = cursors.get(g) ?? startCursor(g, g.interrupted_uuid)
     if (b.transcript_path && b.transcript_path !== g.transcript_path) {
       cursor.turn_mark = turnMark(b.transcript_path)
@@ -1227,7 +1230,13 @@ export function createMain(E: MainEnv) {
     // in 4 days, nearly all answered twice). The turn stays open (in_turn, its prompt): its items end at its Stop like any turn's.
     if (same?.interrupted_prompt && b.source === 'compact' && same.session_id === sid && b.prompt_id === same.interrupted_prompt)
       reopen(same, b.prompt_id!, 'SessionStart compact', turnMark(same.transcript_path))
-    const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && b.source === 'compact'
+    // 1.59.38 (Chiron #202633; WO-201 remeasure 12-02): nor is a SessionStart startup naming the SAME session from the SAME process while its turn runs.
+    // sandwich-master 12-02 01:16:43Z: a SessionStart startup named gen 19456's own session while that turn was in a Bash (01:15:35Z → 01:17:03Z;
+    // no SessionStart in its transcript); its three items were queued again and bound again 20 s later into the same gen and prompt. 65 such rows on
+    // sandwich-master, 2 on plutus in 1.37 days (all source startup). A /clear names another session and a /resume is source resume (cut as before);
+    // a new process is a gen's end (endGen above). Only a turn THIS daemon life watched run (a hook event of its prompt): after a daemon restart the
+    // journal's open turn may have ended while no daemon listened, and the main's re-registration (a startup) ends it as before (lanes-open-work-stop)
+    const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && (b.source === 'compact' || (b.source === 'startup' && Number(same.pid) === pid && seenPrompts.has(String(same.prompt_id))))
     if (same?.interrupted_prompt) cutTurn(same, same.interrupted_prompt)
     let capped: Row[] = []
     // another session in the same process while a turn was open (a /clear, a /resume): the turn is over; its items are settled as at a gen's end
@@ -1258,7 +1267,8 @@ export function createMain(E: MainEnv) {
     lastEventAt.set(id, Date.now())
     try { E.expect?.(sid) } catch {}                                       // 002v: the main's session now (a /clear changed it): the next launch's id
     E.log('info', `lanes: main gen ${id} (session ${sid}, ${b.source ?? 'startup'})`)
-    if (goesOn) E.log('info', `lanes: main gen ${id}: compaction inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (WO-201)`)
+    if (goesOn) E.log('info', b.source === 'compact' ? `lanes: main gen ${id}: compaction inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (WO-201)`
+      : `lanes: main gen ${id}: SessionStart ${b.source ?? '(no source)'} of its own session inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (#202633)`)
     tellCut(capped, 'session_start')
     try { E.genChanged(pid) } catch {}
     void pump()

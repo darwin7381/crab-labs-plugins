@@ -1,3 +1,11 @@
+## 1.59.38 — 2026-12-03（回合在跑時，同一個程序、同一段對話的 SessionStart startup 不算切斷；Chiron #202633）
+
+- Chiron 12-02 重量（1.37 天）：「被判中斷又重交」24 次，10 次是同一種，全在 sandwich-master：回合還在跑（例如 01:16:43Z 正在跑一個 Bash，01:15:35Z 送出、01:17:03Z 回結果），連接器收到一個 SessionStart，source startup、程序和對話都是這一代自己的，件被放回佇列，20 秒後又綁回同一代、同一個 prompt。`cut_by: session_start` 共 67 列（sandwich-master 65、plutus 2）。
+- 現在：回合在跑、SessionStart 是同一個程序、同一段對話、source startup，跟整理上下文（compact）一樣不算切斷，件不放回佇列，回合照舊等它的 Stop。`/clear`（別的對話）、`/resume`（source resume）、換了程序（一代結束）照舊。
+- 只限這個 daemon 這次開著時親眼看過的回合（收過它的 hook 事件）。daemon 剛重開、沒看過的回合，主對話重新登記（startup）照舊結束它：那個回合可能在沒有 daemon 聽的時候就結束了（全套 lanes-open-work-stop 抓到的情形）。
+- 這個 startup 從哪裡來還沒查到：不是子 agent、不是用量上限偵測、不是連接器自己補的，主對話的紀錄裡也沒有。
+- daemon 換版即可，不用重開 agent。
+
 ## 1.59.37 — 2026-12-03（用量上限切斷的那一回合，送進去的信箱鈴不算「已告訴主線」；上限解除後再送一次；Epeius #202460）
 
 - 12-01 23:17:29Z hephaestus：信箱的一批（#202443）叫醒主線、交進回合；一秒後回合以「You've hit your weekly limit」結束。車道照規則把這一回合的件放回佇列，但那一批的卡在「送出」時就記成已告訴主線，0.4 秒後整理那一批時判定「卡都告訴過了」，把叫醒主線的那一件結掉。23:48 上限解除、主線重開後，沒有任何東西再送進去。
