@@ -367,6 +367,7 @@ function mainEnv() {
     // WO-181: the unread mentions ride the main's deliveries with the digest (onsen-mentions.ts, server.ts); the main only: a lane's run gets none
     ...(D.mentions ? { mentions: () => D.mentions!(), mentionsDelivered: (posts: string[]) => D.mentionsRead?.(posts) } : {}),
     blocked: D.blocked,
+    wallCut: cardsUntold,                                                           // 1.59.37 (Epeius #202460)
     callId: (event: string) => callOfEvent(event)?.id ?? events?.get(event)?.call_id,
     checkCall: D.checkWaitingCall && ((id: string, why: CallWait, r: Row) => D.checkWaitingCall!(id, why, eventThreads.get(String(r.event)) ?? events?.get(String(r.event))?.thread ?? undefined)),
     done: itemDone,
@@ -2196,6 +2197,8 @@ type Wait = { mail_id: number; item: 'lane_item' | 'card'; title: string; decide
   /** WO-137 甲 (items 2, 6): when a delivery first told the main about this card (a digest that listed it reached the main: offered, bound or done), the
    *  seconds from the card placed (`at`) to then, and what that delivery woke the main for (main_wake's causes: batch | due | urgent_handoff | other) */
   told_at?: string; told_s?: number; told_via?: string
+  /** 1.59.37: the digest whose offer told it (cardsUntold takes back only that digest's telling) */
+  told_by?: string
   /** WO-128 (Chiron 13:00Z, 四): who said it cannot wait: `critical` = the system (the run handles a critical alert, its own or one merged into it), whatever
    *  the lane wrote; absent = the lane's urgent_because */
   urgent_by?: 'critical' }
@@ -2278,10 +2281,11 @@ function cardsTold(withItems: Row[]): void {
   const causes = withItems.map(wakeCause)
   const via = (['batch', 'due', 'urgent_handoff', 'other'] as const).find(c => causes.includes(c)) ?? 'other'
   const at = new Map<number, number>()                                            // mail id → when it was first told (the digest's own transition time)
+  const by = new Map<number, string>()                                            // mail id → the digest that told it then (1.59.37: cardsUntold)
   for (const d of ds) {
     toldDigests.add(d.id)
     const t = Date.parse(String(d.ts)) || Date.now()
-    for (const m of d.cards as unknown[]) { const k = Number(m); if (Number.isFinite(k) && (!at.has(k) || t < at.get(k)!)) at.set(k, t) }
+    for (const m of d.cards as unknown[]) { const k = Number(m); if (Number.isFinite(k) && (!at.has(k) || t < at.get(k)!)) { at.set(k, t); by.set(k, String(d.id)) } }
   }
   if (toldDigests.size > 5000) toldDigests.clear()
   const evs = events.rows(r => waitsOf(r).some(w => pendingWait(w) && !w.told_at && at.has(w.mail_id)))
@@ -2296,7 +2300,7 @@ function cardsTold(withItems: Row[]): void {
       const waits = waitsOf(e).map(w => {
         if (!pendingWait(w) || w.told_at || !at.has(w.mail_id)) return w
         const t = at.get(w.mail_id)!, s0 = Date.parse(w.at)
-        const x = { ...w, told_at: new Date(t).toISOString(), told_s: Number.isFinite(s0) ? Math.max(0, Math.round((t - s0) / 1000)) : undefined, told_via: via }
+        const x = { ...w, told_at: new Date(t).toISOString(), told_s: Number.isFinite(s0) ? Math.max(0, Math.round((t - s0) / 1000)) : undefined, told_via: via, told_by: by.get(w.mail_id) }
         told.push(x); return x
       })
       events.note(e.id, { waits }, seen)
@@ -2307,6 +2311,31 @@ function cardsTold(withItems: Row[]): void {
     }
   }
   settleBatch()
+}
+/** 1.59.37 (Epeius #202460, WO-120 criterion 2): the items of a main turn an account wall cut went back to queued (lanes-main StopFailure). A digest among
+ *  them told its cards when it was offered (cardsTold), but the main never answered that turn: what that digest told is taken back (told_at and the rest
+ *  removed from the waits it told, told_by), so settleBatch does not meet the batch wake that carried them, and M1 offers it again once the wall clears.
+ *  hephaestus 12-01 23:17:29Z: the batch wake for #202443 was bound, the turn ended 「You've hit your weekly limit」 a second later, the items were queued
+ *  again, and 0.4 s after that settleBatch met the batch as told; after the wall cleared (23:48Z) nothing was offered. A card told by another digest
+ *  before this one keeps its telling */
+function cardsUntold(items: Row[]): void {
+  if (!events) return
+  const ds = new Set(items.filter(r => r.kind === 'digest' && Array.isArray(r.cards)).map(r => String(r.id)))
+  if (!ds.size) return
+  for (const id of ds) toldDigests.delete(id)
+  for (const e of events.rows(r => waitsOf(r).some(w => !!w.told_at && !!w.told_by && ds.has(w.told_by)))) {
+    const back: number[] = []
+    const waits = waitsOf(e).map(w => {
+      if (!w.told_at || !w.told_by || !ds.has(w.told_by)) return w
+      const { told_at: _a, told_s: _s, told_via: _v, told_by: _b, ...rest } = w
+      back.push(w.mail_id); return rest as Wait
+    })
+    events.note(e.id, { waits }, false)
+    for (const m of back) {
+      appendJsonl('lanes.jsonl', { lane: 'main', kind: 'card_untold', mail_id: m, event: e.id, why: 'wall_cut' })
+      logos('lane.card_untold', { mail_id: m, event: e.id, why: 'wall_cut' })
+    }
+  }
 }
 /** the batch wake's own record: an event of the main (owner main: not in any digest or view) with `batch` (the cards it was for, the earliest card's time),
  *  one main obligation `woke: batch` with no due time (an unhandled batch wake is never pushed to Joey, item 4) and its M1 item */

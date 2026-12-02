@@ -425,3 +425,6 @@ plugins/telegram-http/screen-status.ts::screen_overruled
 plugins/telegram-http/screen-status.ts::esc_to_interrupt: (idx.length >= 2 ? below.join
 plugins/telegram-http/run-log-dir.ts::export function runLogDir
 plugins/telegram-http/lanes-hooks/main-answered-gate.py::def log_dir_for
+# 1.59.37 (Epeius #202460): a wall-cut turn's digest does not count its cards as told
+plugins/telegram-http/lanes.ts::function cardsUntold
+plugins/telegram-http/lanes-main.ts::E.wallCut?.(back)

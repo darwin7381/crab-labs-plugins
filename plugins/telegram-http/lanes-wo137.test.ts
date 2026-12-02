@@ -401,3 +401,37 @@ test('WO-137 甲 #8: LANES_DEFER_MAX_WAIT_S=0 = 1.41.0: no batch wake however lo
     settle(id, j.id); await turn(m0, j.id); await m0.kill()
   } finally { delete process.env.LANES_DEFER_MAX_WAIT_S }
 }, 40000)
+
+// ------------------------------------------------------------------ 9 (1.59.37, Epeius #202460): a batch wake an account wall cut is not told
+test('1.59.37 #9: the batch wake is bound and the turn ends at the account wall (StopFailure rate_limit): its card is not told (card_untold), the batch wake stays owed though the sweep runs, and the next main (after the wall) is offered it again', async () => {
+  const m0 = await mainUp()
+  const w0 = wakes().length, o0 = offers.length, b0 = batches().length
+  nextDeadline = hourOut(24 * 60)
+  const { id, m } = await asked('ACL 那一行要不要加')
+  nextDeadline = null
+  placedAgo(id, m, 45 * MIN + 1000); L.dueTick()
+  expect(await until(() => offers.length > o0 && wakes().length > w0)).toBe(true)
+  expect(batches().length).toBe(b0 + 1)
+  const bid = batches().at(-1).batch
+  expect(waitOf(id, m)).toMatchObject({ told_via: 'batch' })
+  const offered = M().items(r => r.state === 'offered').map(r => r.id)
+  const p = `p-${randomUUID().slice(0, 6)}`
+  await m0.hook('UserPromptSubmit', { prompt_id: p, dids: offered })
+  await m0.hook('StopFailure', { prompt_id: p, error: 'rate_limit', reason: "You've hit your weekly limit · resets 11am" })
+  expect(waitOf(id, m).told_at).toBeUndefined()                                                       // the main never answered: not told
+  expect(laneRows().filter(x => x.kind === 'card_untold' && x.mail_id === m)).toMatchObject([{ event: id, why: 'wall_cut' }])
+  L.dueTick(); await sleep(50)                                                                         // the sweep runs settleBatch: it does not meet the batch
+  const ob = () => E().get(bid)!.obligations.find((o: any) => o.kind === 'main')
+  expect(ob()).toMatchObject({ state: 'open', woke: 'batch' })
+  expect(M().items(r => r.event === bid)[0]).toMatchObject({ state: 'queued' })
+  // the wall clears the way hephaestus's did: the walled TUI exits, a new one comes up idle
+  await m0.kill()
+  const o1 = offers.length
+  const m1 = await mainUp()
+  await M().pump()
+  expect(await until(() => offers.slice(o1).some(n => contentOf(n).includes(BATCH_HEAD)))).toBe(true)
+  expect(waitOf(id, m)).toMatchObject({ told_via: expect.any(String) })                               // told again by this delivery
+  await turn(m1, bid)
+  expect(ob()).toMatchObject({ state: 'met' })
+  settle(id); await m1.kill()
+}, 40000)

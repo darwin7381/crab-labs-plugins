@@ -58,6 +58,9 @@ export type MainEnv = {
   streamOpen: (pid: number) => boolean
   /** the information that rides a delivery (the digest): its text and its item fields (`events`: event id → the record version shown; `items`); null = nothing new */
   info: () => { text: string; fields: Record<string, unknown> } | null
+  /** 1.59.37 (Epeius #202460): these items of a main turn an account wall cut were handed back (queued again): what their offer told the main is not
+   *  told (lanes.ts cardsUntold: a digest's cards) */
+  wallCut?: (items: Row[]) => void
   /** an item reached done */
   done: (item: Row) => void
   /** an item left done: its turn went on after the Stop that closed it (whatever `done` set is undone) */
@@ -1170,6 +1173,7 @@ export function createMain(E: MainEnv) {
           J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, waited: 'wall',
             ...(refused ? { wall_blocked: p || r.id } : {}) })
         }
+        try { E.wallCut?.(back) } catch (e) { E.log('warn', `lanes-main: wallCut: ${e}`) }   // 1.59.37: before settleBatch can meet the batch these items carried
         if (p) outputs.delete(p)
         const cur = J().get('main', g.id)!
         const first = !cur.wall_since
