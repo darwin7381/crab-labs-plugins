@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import type { StatusView } from './onsen-status.ts'
 import { cut, isVerdictMenu, isVerdictState, lastLines, publishView, redactRegions, screenActivity, screenHash, screenRegions, type Parts, type Regions, type ScreenJudge,
   type ScreenVerdict } from './screen-status.ts'
+import { runLogDir } from './run-log-dir.ts'
 
 // ------------------------------------------------------------------ Chiron's questions file
 export const QUESTIONS_PATH_DEFAULT = (home: string): string => join(home, 'Development', 'Joey-Crablabs-Skills', 'screen-status', 'questions.json')
@@ -214,8 +215,8 @@ export class JevJudge implements ScreenJudge {
   private writeQuestions(q: Questions): void {
     if (this.qWritten.has(q.sha)) return
     this.qWritten.add(q.sha)
-    const f = join(this.d.lanesDir, 'run', `screen-questions-${q.sha}.json`)
-    try { if (!existsSync(f)) { mkdirSync(join(this.d.lanesDir, 'run'), { recursive: true }); writeFileSync(f, readFileSync(q.path, 'utf8')) } } catch {}
+    const f = join(runLogDir(this.d.lanesDir), `screen-questions-${q.sha}.json`)
+    try { if (!existsSync(f)) { mkdirSync(runLogDir(this.d.lanesDir), { recursive: true }); writeFileSync(f, readFileSync(q.path, 'utf8')) } } catch {}
   }
   private exception(kinds: string[], parts: Parts, st: Regions, jev: JevRead | null, q: Questions, call: Record<string, unknown>, prog?: StatusView): void {
     const now = this.now()
@@ -231,9 +232,9 @@ export class JevJudge implements ScreenJudge {
       program: { state: program.state, detail: program.detail ?? null },
       published: (() => { try { const v = this.d.published(program); return { state: v.state, judged_by: v.detail?.judged_by ?? null } } catch { return null } })(),
       hash: screenHash(parts), questions: { version: q.version, sha: q.sha } }
-    const f = join(this.d.lanesDir, 'run', 'screen-exceptions.jsonl')
+    const f = join(runLogDir(this.d.lanesDir), 'screen-exceptions.jsonl')
     try {
-      mkdirSync(join(this.d.lanesDir, 'run'), { recursive: true })
+      mkdirSync(runLogDir(this.d.lanesDir), { recursive: true })
       try { if (statSync(f).size > 20 * 1024 * 1024) renameSync(f, `${f}.1`) } catch {}
       appendFileSync(f, JSON.stringify(rec) + '\n')
     } catch {}

@@ -2,6 +2,7 @@
 import { appendFileSync, existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { mock, spyOn } from 'bun:test'
+import * as fs from 'node:fs'
 import * as identity from '../mesh-identity.ts'
 import * as mcpAuth from '../mcp-auth.ts'
 
@@ -16,6 +17,12 @@ const mesh = { ...identity, readOwnCredential: () => 'test-member', readCredenti
 const auth = { ...mcpAuth, ensureToken: () => 'test-loopback' }
 mock.module('../mesh-identity.ts', () => mesh)
 mock.module('../mcp-auth.ts', () => auth)
+// The scripted lane talks to the daemon with its in-memory run token. It never consumes an MCP config.
+const write = fs.writeFileSync
+const writeFileSync: typeof write = (path, data, options) =>
+  write(path, /\.mcp\.json\.\d+\.tmp$/.test(String(path)) ? '{}' : data, options)
+const fixtureFs = { ...fs, writeFileSync }
+mock.module('fs', () => fixtureFs)
 if (process.env.C1_COMMAND_FAILURE === '1') {
   const lanes = await import('../lanes.ts')
   spyOn(lanes, 'lanesCommand').mockImplementation(async () => { throw new Error('fixture command failed') })
@@ -56,14 +63,24 @@ if (process.env.RESTART_CAPTURE) {
   const control = await import('../channel-bot-control.ts')
   const lanes = await import('../lanes.ts')
   spyOn(lanes, 'claudePidOf').mockImplementation(req => Number(req.headers['x-test-claude-pid'] ?? process.ppid) || null)
-  spyOn(control, 'restartClaudeTUI').mockImplementation(async (exact, pid) => {
-    appendFileSync(process.env.RESTART_CAPTURE!, JSON.stringify({ exact, pid }) + '\n')
+  spyOn(control, 'restartClaudeTUI').mockImplementation(async (_source, pid, deliberate) => {
+    appendFileSync(process.env.RESTART_CAPTURE!, JSON.stringify({ pid, deliberate }) + '\n')
     return 'wrapper requested'
   })
 }
-const transport = globalThis.fetch
-globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+if (process.env.C1_MODEL_MAIN === '1') await import('./model-command-main.ts')
+function requireLoopback(input: string | URL | Request): void {
   const url = new URL(input instanceof Request ? input.url : String(input))
   if (url.hostname !== '127.0.0.1') throw new Error('test daemon requires a loopback destination')
+}
+const transport = globalThis.fetch
+globalThis.fetch = Object.assign((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+  requireLoopback(input)
   return transport(input, init)
 }, transport)
+const http = await import('../service-http.ts')
+const makeFetch = http.serviceFetch
+mock.module('../service-http.ts', () => ({ ...http, serviceFetch(log: Parameters<typeof makeFetch>[0]) {
+  const send = makeFetch(log)
+  return (input: string | URL, init?: RequestInit) => { requireLoopback(input); return send(input, init) }
+} }))

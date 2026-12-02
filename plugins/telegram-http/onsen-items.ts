@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { isTakePage, type TakeMode } from './onsen-take.ts'
+import { contextMessageLine, isNonPersonKind, memberOfTg, type MemberKind } from './onsen-client.ts'
 
 export const claudeSessionId = (id?: string | null): boolean =>
   !!id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
@@ -11,7 +12,7 @@ export function roamerSessionId(member: string, uuid: string): string {
 }
 
 export type InboxItem = {
-  id: string; number: number; member: string; session_id: string | null; kind: string; from: string; waiter?: string
+  id: string; number: number; member: string; session_id: string | null; kind: string; from: string; from_kind?: MemberKind | null; waiter?: string
   state: string; reason: string | null; note?: string | null; released?: boolean; failures?: number; version: number; created_at?: string; updated_at: string; not_before?: string | null
   in_session_at?: string | null; deadline?: string | null; half_done?: boolean; relay?: string | null; refs: Array<{ kind: string; value: string }>
   message_id?: string | null; action_id?: string | null; call_id?: string | null; mail_id?: string | null
@@ -26,7 +27,7 @@ export type ItemRef = {
   destination?: string | null
   target?: ReceivingTarget
   onsen_item_id: string; onsen_version: number; kind: string; from: string; deadline?: string; main?: boolean; refused_lane?: string
-  note?: string; reason?: string; half_done?: true; conversation?: string; mail_id?: string; waiter?: string; not_before?: string
+  note?: string; reason?: string; half_done?: true; conversation?: string; from_kind?: MemberKind | null; mail_id?: string; waiter?: string; not_before?: string
 }
 export function callSenders(refs: ItemRef[]): Set<string> {
   return new Set(refs.filter(r => r.kind === 'call').map(r => r.from))
@@ -34,12 +35,13 @@ export function callSenders(refs: ItemRef[]): Set<string> {
 export function hasCallFrom(refs: ItemRef[] | undefined, senders: Set<string>): boolean {
   return refs?.some(r => r.kind === 'call' && senders.has(r.from)) === true
 }
-export function itemRef(it: InboxItem): ItemRef {
+export function itemRef(it: InboxItem, kind = it.from_kind): ItemRef {
   const handoff = it.reason === 'reassigned' ? it
     : it.session_id === 'main' ? it.events?.findLast(e => e.kind === 'reassigned') : undefined
   // A cut preserves the last main destination even after the take cleared the handoff note.
   const main = !!handoff || (it.session_id === 'main' && it.reason === 'cut')
   return { onsen_item_id: it.id, onsen_version: it.version, kind: it.kind, from: it.from,
+    ...(it.kind === 'message' ? { from_kind: kind === 'human' || kind === 'guest' || kind === 'agent' || kind === 'system' ? kind : null } : {}),
     ...(it.kind === 'mail' && it.mail_id != null ? { mail_id: String(it.mail_id) } : {}),
     ...(it.waiter ? { waiter: it.waiter } : {}),
     ...(it.kind === 'keepwarm' && it.not_before ? { not_before: it.not_before } : {}),
@@ -53,6 +55,32 @@ export function itemRef(it: InboxItem): ItemRef {
 // the response body, leaving two seconds for transit beyond the server's long-poll interval.
 const PEEK_WAIT_SECONDS = 3
 const PEEK_TIMEOUT_MS = PEEK_WAIT_SECONDS * 1000 + 2000
+
+/** Older servers and journals may omit the kind. Use the person path until the sender is identified as an agent or system. */
+export function personMessage(ref: ItemRef): boolean {
+  return ref.kind === 'message' && !isNonPersonKind(ref.from_kind)
+}
+/** The author of a person message or album. Legacy Telegram DMs identify the person by their account. */
+export function personMember(refs: ItemRef[] | undefined, meta: Record<string, string>): string | null {
+  if (refs?.length) {
+    const author = refs[0]!.from
+    return refs.every(ref => personMessage(ref) && ref.from === author) ? author : null
+  }
+  return /^\d+$/.test(meta.chat_id ?? '') ? memberOfTg(meta.user_id || meta.chat_id) : null
+}
+export function mayTakeItem(ref: ItemRef, phase: 'in_turn' | 'usage_limit'): boolean {
+  if (ref.kind === 'message') return personMessage(ref)
+  return phase === 'in_turn' && (ref.kind === 'call' || ref.kind === 'control' || Date.parse(ref.deadline ?? '') <= Date.now())
+}
+
+/** The server supplies these rows oldest first on the claim that advances this member's read position. */
+export function messageContext(it: InboxItem): string {
+  if (it.kind !== 'message') return ''
+  const { context, context_omitted } = it.payload
+  const lines = context_omitted > 0 ? [`還有 ${context_omitted} 則較早的，用 chat_history 查`] : []
+  if (Array.isArray(context)) lines.push(...context.map(contextMessageLine))
+  return lines.join('\n')
+}
 
 export class ItemPeek {
   private generation = 0

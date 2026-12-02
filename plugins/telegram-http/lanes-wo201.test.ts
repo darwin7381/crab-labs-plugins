@@ -545,3 +545,25 @@ test('WO-201 liveness.genuineAssistantAfterFile: a block of a response begun bef
   w(big)
   expect(genuineAssistantAfterFile(f, bound)).toBe(bound + 1)
 })
+
+test('1.59.38 (Chiron #202633): a SessionStart startup naming the SAME session from the SAME process while its turn runs is not a cut: the items stay bound, nothing offered again, the turn ends at its Stop; a SessionStart of another session still cuts', async () => {
+  const g = await startMain()
+  const id = await joey('ss: 三明治的 gate 進度')
+  const p = P()
+  await hook(g, 'UserPromptSubmit', { prompt_id: p, dids: [id] })
+  answers(g)
+  await hook(g, 'PreToolUse', { prompt_id: p, tool_name: 'Bash' })
+  const k = offers.length
+  expect((await hook(g, 'SessionStart', { source: 'startup', transcript_path: g.tr })).accepted).toBe(true)   // sandwich-master 01:16:43Z: mid-Bash
+  expect(state(id)).toBe('bound')
+  expect(linesOf('msg', id).some(l => l.reason === 'interrupted' || l.cut_by === 'session_start')).toBe(false)
+  expect(M().currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
+  await M().pump(); await M().tick()
+  expect(offers.length).toBe(k)
+  await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Bash' })
+  await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
+  expect(row(id)).toMatchObject({ state: 'done', received: 'stop' })
+  expect(offeredTimes(id)).toBe(1)
+  await kill(g)
+  settleAll()
+})

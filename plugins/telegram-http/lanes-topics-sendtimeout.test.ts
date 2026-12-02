@@ -1,7 +1,7 @@
 // lanes-topics item 7 (always on, lanes on or off): a Telegram send that gets no answer fails in bounded time. 2026-11-23 19:19 TPE the channel bot's
 // reply (rich text: callBotApi's bare fetch) had no result for over 120 s, with nothing in the log. Every send to a chat has TELEGRAM_SEND_TIMEOUT_S
 // (default 45; 1 here): the tool call errors with words that say the message MAY have been delivered, nothing is sent again (no rich → plain retry), one
-// log line per timeout; every reply message delivered is one info line (never the text). Long polling (getUpdates) is not bounded.
+// log line per timeout; every reply message delivered is one info line (never the text). Long polling has a separate deadline.
 // A real tg daemon with lanes OFF, against the Bot API stand-in. 1.59.0: a roamer (ROAMER_MODE=1): the only daemon that sends to Telegram itself
 // (roamer-telegram.ts); a connector's words are drawn by the bridge.
 import { test, expect, afterAll, beforeAll } from 'bun:test'

@@ -33,7 +33,7 @@ beforeAll(async () => {
   writeFileSync(join(root, 'cred'), CRED + '\n')
   onsen.conv(String(JOEY))                                               // the conversation of Joey's chat (the bridge made it)
   onsen.st.bridge.adam = { on: true, delayMs: 20, next: 900 }              // the bridge draws what the connector says
-  d = await startTgDaemon(api, root, JOEY, { GENESIS_LANES: '0', CHANNEL_BOT_TMUX_SESSION: TMUX, TMUX_TMPDIR: sock,
+  d = await startTgDaemon(api, root, JOEY, { GENESIS_LANES: '0', CHANNEL_BOT_TMUX_SESSION: TMUX, TMUX_TMPDIR: sock, CHANNEL_BOT_CONTROL_WAIT_MS: '300',
     ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_CREDENTIAL_FILE: join(root, 'cred'), ONSEN_PEER_LOOKUP: '0' })
 }, 40000)
 afterAll(async () => { await d?.stop(); api?.stop(); onsen?.stop(); tm('kill-server') })
@@ -57,7 +57,7 @@ function expectHandledHere(n: number, how: string): void {
 
 test('/clear (the control plane): the stand-in gets delivered and turn_end (done, by daemon) for that Telegram message id; nothing reaches a session', async () => {
   api.push(dm(JOEY, 7100, '/clear', { command: true }))
-  expect(await until(() => outs().some((i: any) => i.body === '沒清掉，畫面上是找不到唯一的主對話 tmux pane'), 15000)).toBe(true)
+  expect(await until(() => outs().some((i: any) => i.body === '沒清掉：主對話等了 1 秒都沒起來（找不到唯一的主對話 tmux pane）'), 15000)).toBe(true)
   expect(await until(() => factsOf(7100).some((f: any) => f.state === 'turn_end'), 10000)).toBe(true)
   await sleep(300)
   expectHandledHere(7100, 'command')
@@ -77,8 +77,8 @@ test('/status (bot.command, answered by the daemon): delivered and turn_end done
 }, 30000)
 
 test('/clear\'s answer is in its turn too; a plain message\'s turn is not given to anything the daemon says', async () => {
-  expect(await until(() => outs().some((i: any) => i.body === '沒清掉，畫面上是找不到唯一的主對話 tmux pane'), 8000)).toBe(true)
-  expect(outs().find((i: any) => i.body === '沒清掉，畫面上是找不到唯一的主對話 tmux pane')!.turn_id).toBe(`daemon:${JOEY}:7100`)
+  expect(await until(() => outs().some((i: any) => i.body === '沒清掉：主對話等了 1 秒都沒起來（找不到唯一的主對話 tmux pane）'), 8000)).toBe(true)
+  expect(outs().find((i: any) => i.body === '沒清掉：主對話等了 1 秒都沒起來（找不到唯一的主對話 tmux pane）')!.turn_id).toBe(`daemon:${JOEY}:7100`)
   expect(outs().filter((i: any) => String(i.turn_id ?? '').startsWith('daemon:')).every((i: any) => /^daemon:1828:710[01]$/.test(i.turn_id))).toBe(true)
 }, 15000)
 

@@ -1,3 +1,4 @@
+import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
 import { afterEach, expect, setSystemTime, test } from 'bun:test'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -609,7 +610,12 @@ test('WO-209 (6) a bare model error waits for the item backoff and for program d
 test.each(['Esc', 'asked', 'clear', 'resume', 'new prompt'])('WO-209 (7) %s does not request continuation', async end => {
   const d = liveMain()
   await d.hook('UserPromptSubmit', 'old')
-  if (end === 'Esc') expect(d.main.statusIdle(true, T + 1, T + 1)).toBe(true)
+  if (end === 'Esc') {
+    const path = join(mkdtempSync(join(tmpdir(), 'esc-')), 'main.jsonl')
+    await d.hook('PreToolUse', 'old', { transcript_path: path })
+    appendRow(path, interruptRow(sid, 'old'))
+    expect(d.main.checkTranscript()).toBe(true)
+  }
   else if (end === 'asked') {
     d.main.markEnd('asked')
     await d.hook('SessionEnd', '')

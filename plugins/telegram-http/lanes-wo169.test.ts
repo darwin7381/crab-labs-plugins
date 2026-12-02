@@ -1,5 +1,6 @@
+import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
 // WO-169 section 四 (Chiron's ticket): the lanes' readers of the main's state read the one status record (server.ts currentStatus(), handed in as
-// mainStatus), not statusOf: decideWake's member, the 此刻 line, the same-matter gate, the Esc wrap-up. The router runs in this process (lanes.ts, role tg,
+// mainStatus), not statusOf: decideWake's member, the 此刻 line, the same-matter gate. An edge also triggers a transcript check for Esc. The router runs in this process (lanes.ts, role tg,
 // LANES_WAKE_DECIDE on for this agent); the record is composed here as server.ts does: publishView(the judge's verdict, the regions, statusOf's view).
 // The wake row's member_state (server.ts) is checked by screen-status-daemon.test.ts.
 import { test, expect, afterAll } from 'bun:test'
@@ -41,7 +42,8 @@ function mesh(from: string, text: string, o: Record<string, unknown> = {}): any 
 }
 const pid = process.pid
 let p = 0
-const turn = async () => { await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: `p169-${++p}` }); await L.__mainEvent({ event: 'PreToolUse', pid, prompt_id: `p169-${p}`, tool_name: 'Bash', tool_input: { command: 'sleep 60' } }) }
+const transcript = join(dir, 'main.jsonl')
+const turn = async () => { await L.__mainEvent({ event: 'UserPromptSubmit', pid, transcript_path: transcript, prompt_id: `p169-${++p}` }); await L.__mainEvent({ event: 'PreToolUse', pid, prompt_id: `p169-${p}`, tool_name: 'Bash', tool_input: { command: 'sleep 60' } }) }
 const stop = async () => { await L.__mainEvent({ event: 'Stop', pid }) }
 const phase = () => L.__main().mainPhase()
 
@@ -83,7 +85,7 @@ test('the 此刻 line and the same-matter gate read the record: waiting, stuck (
   verdict = null; await stop()
 })
 
-test('the Esc wrap-up: a record that says idle + interrupted (seen after the turn\'s last hook) closes the turn at its change, at once; the item that waited is offered', async () => {
+test('the Esc wrap-up: a fresh interrupted screen keeps the turn open; a matching transcript marker closes it and releases the waiting offer', async () => {
   await stop()
   program = { state: 'busy', detail: { queued_joey: 0 }, last_activity_at: new Date().toISOString() }
   shown = BUSY; verdict = V('working')
@@ -102,6 +104,10 @@ test('the Esc wrap-up: a record that says idle + interrupted (seen after the tur
   // Esc: statusOf and the screen say idle; the screen judge read 「Interrupted」
   program = { state: 'idle', detail: { queued_joey: 0 }, last_activity_at: new Date().toISOString() }
   shown = INTR; verdict = V('interrupted')
+  L.mainStatusChanged()
+  expect(phase()).toBe('in_turn')
+  expect(item().state).toBe('queued')
+  appendRow(transcript, interruptRow(L.__main().mainSession()!.session_id, `p169-${p}`))
   const t0 = Date.now()
   L.mainStatusChanged()
   expect(phase()).toBe('idle')
@@ -110,7 +116,7 @@ test('the Esc wrap-up: a record that says idle + interrupted (seen after the tur
   expect(Date.now() - t0).toBeLessThan(2000)
 })
 
-test('the Esc wrap-up: idle with no interruption seen still takes two readings MAIN_IDLE_CONFIRM_MS apart; an interruption seen BEFORE the turn\'s last hook (a record not re-judged yet) is no evidence', async () => {
+test('the Esc wrap-up: idle readings and an interrupted screen from the prior turn leave the turn open', async () => {
   await stop()
   await turn()
   // idle, not interrupted: one reading does not close

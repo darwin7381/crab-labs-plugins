@@ -11,7 +11,7 @@
 //   retries   feed `message` items whose send failed, waiting for their next try (10 s, 30 s, 2 min; a 429's retry_after)
 //   reports   delivery reports Onsen did not take yet (sent again every 10 s)
 //   sorry     the messages that got the Onsen-down sentence (once each, across restarts)
-//   topics    stage two: a thread → its Telegram topic (member:chat:thread)
+//   topics    a Telegram topic and its Onsen thread, shared by the bots of a group
 //   lines     stage two: a restart line → its message with the lift button (member:line id)
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -22,14 +22,24 @@ export type KeyRec = { member: string; action: string; option: string; label: st
 export type Progress = { text: number[]; files: number[] }
 export type RetryRec = { item: any; attempt: number; due: number; progress: Progress; lastError: string }
 export type ReportRec = { message_id: string; body: Record<string, unknown>; tries: number; due: number }
-export type TopicRec = { member: string; chat: string; thread: string; client_thread: string; name: string; state: string; at: number }
+export type TopicRec = { member: string; chat: string; thread: string | null; client_thread: string; name: string; state: string; at: number }
+/** Telegram group chats are shared. A person's positive chat number identifies a different DM at each bot. */
+export function chatScope(member: string, chat: string): string { return chat.startsWith('-') ? chat : `${member}:${chat}` }
+export function topicKey(t: Pick<TopicRec, 'member' | 'chat' | 'thread' | 'client_thread'>): string {
+  return `${chatScope(t.member, t.chat)}:${t.client_thread || 'thread:' + t.thread}`
+}
 export type LineRec = { member: string; chat: string; msg: number; lift_until: number | null; lifted: boolean; at: number; id: string; pressed?: boolean }
 
 /** WO-199: the ⚠️ line a bridge put under a person's message blocked by a usage limit (removed once the message is taken in again) */
 export type BlockedRec = { member: string; chat: string; msg: number; at: number; gone?: boolean; tries?: number }
 
+// Cover the 15-minute feed window, including a later intake decision after an in-session receipt.
+const INTAKE_RETENTION_MS = 30 * 60_000
+
 export type StateData = {
   feed: { after: string | null; drawn: string[] }
+  inboundGroups: Record<string, string[]>
+  intakeUntil: Record<string, number>
   accepted: string[]
   sent: Record<string, SentRec>
   actions: Record<string, ActionRec>
@@ -42,7 +52,7 @@ export type StateData = {
   lines: Record<string, LineRec>
   blocked: Record<string, BlockedRec>
 }
-const empty = (): StateData => ({ feed: { after: null, drawn: [] }, accepted: [], sent: {}, actions: {}, keys: {}, keySeq: 0, retries: [], reports: [], sorry: {}, topics: {}, lines: {}, blocked: {} })
+const empty = (): StateData => ({ inboundGroups: {}, intakeUntil: {}, feed: { after: null, drawn: [] }, accepted: [], sent: {}, actions: {}, keys: {}, keySeq: 0, retries: [], reports: [], sorry: {}, topics: {}, lines: {}, blocked: {} })
 
 /** keep the newest `max` of a record keyed map (by .at) */
 function trim<T extends { at: number }>(m: Record<string, T>, max: number): void {
@@ -55,14 +65,55 @@ function trim<T extends { at: number }>(m: Record<string, T>, max: number): void
 export class StateStore {
   readonly file: string
   data: StateData
+  private nextIntakePrune = 0
   private timer: ReturnType<typeof setTimeout> | null = null
   constructor(readonly dir: string, private log: (l: string, m: string) => void = () => {}) {
     this.file = join(dir, 'state.json')
     this.data = empty()
     try {
       const j = JSON.parse(readFileSync(this.file, 'utf8'))
-      if (j && typeof j === 'object') this.data = { ...empty(), ...j, feed: { ...empty().feed, ...(j.feed ?? {}) } }
+      if (j && typeof j === 'object') {
+        const { groupAcks, ...saved } = j
+        this.data = { ...empty(), ...saved, feed: { ...empty().feed, ...(j.feed ?? {}) } }
+        // The previous WO-217 candidate remembered groups it had already acknowledged at write time.
+        if (groupAcks) {
+          for (const [key, rec] of Object.entries(groupAcks as Record<string, { at: number }>)) {
+            const until = rec.at + INTAKE_RETENTION_MS
+            if (until <= Date.now()) continue
+            const [member, chat, id] = JSON.parse(key)
+            this.data.intakeUntil[JSON.stringify([member, chat, 'onsen', String(id)])] = until
+          }
+          this.dirty()
+        }
+      }
+      // Older bridges stored member:chat:thread. When two bots knew the same topic keep its newest record.
+      const topics = Object.entries(this.data.topics)
+      if (topics.some(([key, t]) => key !== topicKey(t))) {
+        this.data.topics = {}
+        for (const [, t] of topics.sort((a, b) => a[1].at - b[1].at)) this.data.topics[topicKey(t)] = t
+        this.dirty()
+      }
     } catch {}
+  }
+  rememberGroup(member: string, chat: string): void {
+    const groups = this.data.inboundGroups[member] ??= []
+    if (!groups.includes(chat)) { groups.push(chat); this.dirty() }
+  }
+  /** Reserve before calling Telegram. A feed replay can have a new seq; a receipt may know only the bot-local alias. */
+  settleIntake(member: string, chat: string, alias: string, messageId: unknown, now: number): boolean {
+    const keys = [JSON.stringify([member, chat, 'telegram', alias])]
+    if (messageId != null) keys.push(JSON.stringify([member, chat, 'onsen', String(messageId)]))
+    const saved = this.data.intakeUntil
+    if (keys.some(key => saved[key] >= now)) return false
+    for (const key of keys) saved[key] = now + INTAKE_RETENTION_MS
+    // Retain every marker while a fresh event can be replayed, even in a busy group.
+    if (now >= this.nextIntakePrune) {
+      for (const [key, until] of Object.entries(saved)) if (until < now) delete saved[key]
+      this.nextIntakePrune = now + 60_000
+    }
+    if (this.flush()) return true
+    for (const key of keys) delete saved[key]
+    return false
   }
   /** something changed: written within 500 ms */
   dirty(): void {
@@ -70,7 +121,7 @@ export class StateStore {
     this.timer = setTimeout(() => { this.timer = null; this.flush() }, 500)
     ;(this.timer as any).unref?.()
   }
-  flush(): void {
+  flush(): boolean {
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
     const d = this.data
     trim(d.sent, 3000); trim(d.actions, 1000); trim(d.keys, 3000); trim(d.topics, 2000); trim(d.lines, 500); trim(d.blocked ?? {}, 500)
@@ -81,6 +132,7 @@ export class StateStore {
       const tmp = `${this.file}.${process.pid}.tmp`
       writeFileSync(tmp, JSON.stringify(d), { mode: 0o600 })
       renameSync(tmp, this.file)
-    } catch (e) { this.log('warn', `state: could not write ${this.file} (${(e as Error).message})`) }
+      return true
+    } catch (e) { this.log('warn', `state: could not write ${this.file} (${(e as Error).message})`); return false }
   }
 }

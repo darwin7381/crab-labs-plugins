@@ -1,0 +1,124 @@
+import { expect, test } from 'bun:test'
+import { createServer, type AddressInfo, type Socket } from 'node:net'
+import { KEEP_ALIVE, serviceFetch } from './service-http.ts'
+
+test('direct and proxy clients keep idle connections for 60 seconds', () => {
+  expect(KEEP_ALIVE).toEqual({ keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_000 })
+})
+
+test('a server with no Keep-Alive hint receives the next request on the same socket after six idle seconds', async () => {
+  const sockets = new Set<Socket>()
+  const arrivals: Socket[] = []
+  const server = createServer(socket => {
+    sockets.add(socket)
+    let headers = ''
+    socket.on('data', chunk => {
+      headers += chunk.toString()
+      if (!headers.endsWith('\r\n\r\n')) return
+      headers = ''
+      arrivals.push(socket)
+      socket.write('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+    })
+  })
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+  try {
+    const send = serviceFetch(), url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port
+    const get = async () => (await send(url, { signal: AbortSignal.timeout(2000) })).text()
+    expect(await get()).toBe('ok')
+    await Bun.sleep(6000)
+    expect(await get()).toBe('ok')
+    expect(arrivals[1]).toBe(arrivals[0])
+  } finally {
+    for (const socket of sockets) socket.destroy()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+}, 15_000)
+
+test('three consecutive transport failures retire only that origin; an accepted write finishes once', async () => {
+  const resets: string[] = []
+  const send = serviceFetch((_level, line) => resets.push(line))
+  let accepted = 0, oldPort = 0, newPort = 0
+  const held = Promise.withResolvers<void>(), finish = Promise.withResolvers<Response>()
+  const drain = Promise.withResolvers<void>()
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req, srv) {
+    switch (new URL(req.url).pathname) {
+      case '/hold':
+        accepted++
+        oldPort = srv.requestIP(req)!.port
+        held.resolve()
+        return finish.promise
+      case '/stall': return drain.promise.then(() => new Response(null))
+      case '/limited': return new Response(null, { status: 429 })
+      default: newPort = srv.requestIP(req)!.port; return new Response('back')
+    }
+  } })
+  const other = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('other') })
+  const url = 'http://127.0.0.1:' + server.port
+  const stall = () => send(url + '/stall', { method: 'POST', signal: AbortSignal.timeout(50) })
+  try {
+    const pending = send(url + '/hold', { method: 'POST', body: 'one' }).then(r => r.text())
+    await held.promise
+    for (let i = 0; i < 2; i++) await expect(stall()).rejects.toThrow()
+    expect((await send(url + '/limited')).status).toBe(429)
+    for (let i = 0; i < 2; i++) await expect(stall()).rejects.toThrow()
+    const ac = new AbortController()
+    const cancelled = send(url + '/stall', { signal: ac.signal })
+    setTimeout(() => ac.abort(), 10)
+    await expect(cancelled).rejects.toThrow()
+    expect(resets).toEqual([])
+    expect(await (await send('http://127.0.0.1:' + other.port)).text()).toBe('other')
+    await expect(stall()).rejects.toThrow()
+    expect(resets).toHaveLength(1)
+    expect(resets[0]).toContain('failures=3 error=TimeoutError')
+
+    for (let i = 0; i < 2; i++) await expect(stall()).rejects.toThrow()
+    finish.resolve(new Response('accepted'))
+    expect(await pending).toBe('accepted')
+    expect(accepted).toBe(1)
+    await expect(stall()).rejects.toThrow() // the old response cannot clear this pool's count
+    expect(resets).toHaveLength(2)
+    expect(await (await send(url)).text()).toBe('back')
+    expect(newPort).not.toBe(oldPort)
+  } finally {
+    drain.resolve()
+    finish.resolve(new Response('closing'))
+    await Promise.all([server.stop(true), other.stop(true)])
+  }
+})
+
+test('reads large plain and compressed replies and streams a multipart upload', async () => {
+  const payload = 'chunk'.repeat(64 * 1024), send = serviceFetch()
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    if (req.method === 'POST') {
+      const file = (await req.formData()).get('document') as File
+      return Response.json({ name: file.name, length: file.size })
+    }
+    if (new URL(req.url).pathname === '/gzip') return new Response(Bun.gzipSync(payload), { headers: { 'content-encoding': 'gzip' } })
+    return new Response(payload)
+  } })
+  try {
+    const base = 'http://127.0.0.1:' + server.port
+    for (const path of ['/', '/gzip']) expect(await (await send(base + path)).text()).toBe(payload)
+    const data = new FormData()
+    data.set('document', new Blob([payload]), 'test.txt')
+    expect(await (await send(base, { method: 'POST', body: data })).json()).toEqual({ name: 'test.txt', length: payload.length })
+  } finally { await server.stop(true) }
+})
+
+test('a redirected POST follows fetch semantics without forwarding origin credentials', async () => {
+  const send = serviceFetch(), reached: unknown[] = []
+  const dest = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    reached.push([req.method, await req.text(), req.headers.get('authorization')])
+    return new Response('ok')
+  } })
+  const source = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req =>
+    Response.redirect('http://127.0.0.1:' + dest.port, Number(new URL(req.url).pathname.slice(1))) })
+  try {
+    const base = 'http://127.0.0.1:' + source.port
+    const init = { method: 'POST', body: 'message', headers: { authorization: 'test-only' } }
+    for (const status of [301, 302, 307]) expect(await (await send(base + '/' + status, init)).text()).toBe('ok')
+    expect((await send(base + '/302', { ...init, redirect: 'manual' })).status).toBe(302)
+    await expect(send(base + '/302', { ...init, redirect: 'error' })).rejects.toThrow()
+    expect(reached).toEqual([['GET', '', null], ['GET', '', null], ['POST', 'message', null]])
+  } finally { await Promise.all([source.stop(true), dest.stop(true)]) }
+})

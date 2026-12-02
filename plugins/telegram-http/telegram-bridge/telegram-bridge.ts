@@ -14,6 +14,7 @@
 //              polled, and it is asked for again every 5 min. Onsen not answering at start: the members it took last time (state.json) are polled meanwhile.
 //   in         inbound.ts (one long poll per bot, all in this process). out: outbound.ts, from one long poll of GET /v1/bridge/feed (the cursor
 //              in state.json; a restart goes on from it).
+import { serviceFetch } from '../service-http.ts'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -134,6 +135,8 @@ export class Bridge {
   readonly two: StageTwo
   readonly agents = new Map<string, Agent>()
   readonly pollers = new Map<string, Poller>()
+  private readonly startupMemberships = new Map<string, Promise<void>>()
+  private readonly unknownChatEndpoints = new Set<string>()
   /** client_meta left out until (an Onsen before 0.35.4 refuses it; shared by every poller) */
   readonly clientMeta = { offUntil: 0 }
   /** listed but not carried (no token, a token Telegram refuses, two daemons): member → why; shown as records with member null */
@@ -158,8 +161,8 @@ export class Bridge {
   stats = { registered: 0, endpoints_put: 0, endpoint_conflicts: 0, feed_batches: 0, feed_items: 0, feed_errors: 0 }
 
   constructor(readonly cfg: Config, readonly deps: BridgeDeps = {}) {
-    this.logf = deps.log ?? ((l, m) => console.log(`${new Date().toISOString()} ${l} ${m}`))
-    this.onsen = new OnsenClient(cfg.base, cfg.credentialFile, cfg.onsenTimeoutMs, deps.fetch ?? fetch)
+    this.logf = deps.log ?? ((l, m) => console.log(`${new Date().toISOString()} [${l}] ${m}`))
+    this.onsen = new OnsenClient(cfg.base, cfg.credentialFile, cfg.onsenTimeoutMs, deps.fetch ?? serviceFetch(this.logf), undefined, this.logf)
     mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 })
     this.state = new StateStore(cfg.stateDir, (l, m) => this.log(l as any, m))
     this.two = new StageTwo({ onsen: this.onsen, state: this.state, log: (l, m) => this.log(l, m), now: deps.now })
@@ -231,7 +234,7 @@ export class Bridge {
         if (!have.username) await this.getMe(have)
         continue
       }
-      const a = new Agent(m, w.stateDir, w.source, tok, { bridgeDir: this.cfg.stateDir, tgOptions: { ...this.cfg.tg, fetch: this.deps.fetch }, log: (l, msg) => this.log(l, msg), now: this.deps.now,
+      const a = new Agent(m, w.stateDir, w.source, tok, { bridgeDir: this.cfg.stateDir, tgOptions: { ...this.cfg.tg, fetch: this.deps.fetch, log: this.logf }, log: (l, msg) => this.log(l, msg), now: this.deps.now,
         pinCheckMs: this.cfg.pinCheckMs, pinMinEditMs: this.cfg.pinMinEditMs })
       a.accepted = this.state.data.accepted.includes(m)
       a.displayName = this.known?.get(m) ?? null
@@ -269,6 +272,7 @@ export class Bridge {
   private ensurePoller(a: Agent): void {
     if (this.pollers.get(a.member)?.running) return
     const p = new Poller(a, {
+      startupMemberships: this.startupMemberships, unknownChatEndpoints: this.unknownChatEndpoints, agents: this.agents,
       onsen: this.onsen, state: this.state, log: (l, msg) => this.log(l, msg), now: this.deps.now, pollTimeoutS: this.cfg.pollTimeoutS,
       buttonKey: k => this.state.data.keys[k] ?? null, reRegister: () => { this.endpointsDirty = true; this.needRegister = true },
       onHandover: ag => { void this.drop(ag.member, 'its daemon polls the bot again (Telegram 409): handed over') },
@@ -308,7 +312,9 @@ export class Bridge {
       for (let i = 0; i < 20; i++) {
         const r = await this.onsen.req('GET', `/members?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`)
         if (r.status !== 200 || !Array.isArray(r.json?.items)) { this.log('warn', `members: HTTP ${r.status || 'no credential'}; the list of members stays as it was`, `members ${r.status}`); this.membersAt = this.now() - this.cfg.membersMs + 60_000; return }
-        for (const m of r.json.items) if (typeof m?.name === 'string') names.set(m.name, typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name : m.name)
+        for (const m of r.json.items) if (typeof m?.name === 'string') {
+          names.set(m.name, typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name : m.name)
+        }
         cursor = r.json.next_cursor ?? null
         if (!cursor) break
       }

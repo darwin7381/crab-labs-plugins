@@ -28,6 +28,8 @@
 import { OnsenSender } from './onsen-inbox.ts'
 import { mailOpenPath, type BtccCall, type CallReply } from './fleet-mail.ts'
 import { writeResultFile, type PeerResult, type PeerResultHandoff } from './peer-results.ts'
+import { serviceJson, responseJson, sendError, warnWrite } from './outbound-log.ts'
+import { serviceFetch, type HttpFetch } from './service-http.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
@@ -442,7 +444,7 @@ export type OnsenConfig = {
   /** where the credential is expected (for the one warning an hour; never its content) */
   credentialWhere?: string
   log: Log
-  fetch?: typeof fetch
+  fetch?: HttpFetch
   intervalMs?: number
   maxBackoffMs?: number
   rotateBytes?: number
@@ -663,7 +665,7 @@ export class OnsenClient {
     const sender = this.peerSender ??= new OnsenSender({ log: this.cfg.log, req: async (_method, path, body, timeout, headers) => {
       const cred = this.cfg.credential()
       const named = (body as { refs?: { call?: string } }).refs?.call
-      return cred ? this.post(path, body, cred, timeout, headers, !named) : null
+      return cred ? this.post(path, body, cred, timeout, headers, { livePeerQuote: !named }) : null
     } })
     const facts = { ...peer.facts, refs: { ...peer.facts.refs, ...(call && { call }) }, no_reply: true }
     const payload = { ...peer.payload, no_reply: true, reply_to_id: reply_to }
@@ -893,11 +895,15 @@ export class OnsenClient {
   /** 1.58.32: the records Onsen refused for good (a 4xx; also counted in `rejected`) and the last of them; /healthz onsen.skipped */
   readonly skipped = { count: 0, last: null as (SkippedInfo & { at: string; key: string }) | null }
 
+  private readonly pooled: HttpFetch
+  /** read at each request: a test may set cfg.fetch after construction */
+  private get f(): HttpFetch { return this.cfg.fetch ?? this.pooled }
   private readResults(): Record<string, PendingResult> {
     try { return JSON.parse(readFileSync(join(this.cfg.dir, 'scheduled-results.json'), 'utf8')) }
     catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw e }
   }
   constructor(readonly cfg: OnsenConfig) {
+    this.pooled = serviceFetch(cfg.log)
     this.spool = join(cfg.dir, 'spool.jsonl')
     this.spoolOld = join(cfg.dir, 'spool.1.jsonl')
     this.cursorFile = join(cfg.dir, 'cursor.json')
@@ -938,16 +944,25 @@ export class OnsenClient {
     this.linesFile = join(cfg.dir, 'lines.json')
     this.itemWrites = new ItemWrites(join(cfg.dir, 'item-ids'), cfg.agent, (...args) => this.request(...args))
   }
+  /** A fresh connector message and its uploads/form links are independent of inbox ownership.
+   *  Recheck every other write at dispatch: a pause can arrive during a FIFO or claim operation. */
+  private gated(url: string, method: string | undefined, livePeerQuote = false): Error | undefined {
+    if (!method || method === 'GET' || this.cfg.canSync?.() !== false) return
+    const path = url.slice(this.cfg.base.length)
+    if (method !== 'POST' || !(livePeerQuote && path === '/send' || ['/v1/messages', '/v1/files', '/forms'].includes(path)))
+      return new Error('waiting for take confirmation')
+  }
   private fetchCore(url: string, init: RequestInit, livePeerQuote = false): Promise<Response> {
-    // A fresh connector message and its uploads/form links are independent of inbox ownership.
-    // Recheck every other write at dispatch: a pause can arrive during a FIFO or claim operation.
-    if (init.method && init.method !== 'GET' && this.cfg.canSync?.() === false) {
-      const path = url.slice(this.cfg.base.length)
-      if (init.method !== 'POST' || !(livePeerQuote && path === '/send' || ['/v1/messages', '/v1/files', '/forms'].includes(path)))
-        return Promise.reject(new Error('waiting for take confirmation'))
-    }
-    return this.withConnectionRecovery(() => (this.cfg.fetch ?? fetch)(url,
-      this.useFreshConnections ? { ...init, keepalive: false } : init), init.signal)
+    const blocked = this.gated(url, init.method, livePeerQuote)
+    if (blocked) return Promise.reject(blocked)
+    return this.withConnectionRecovery(() => this.useFreshConnections ? (this.cfg.fetch ?? fetch)(url, { ...init, keepalive: false }) : this.f(url, init), init.signal)
+  }
+  /** 1.59.32: every failed write leaves a [warn] with its destination (serviceJson). Through fetchCore: the take gate, and a transport failure in the
+   *  request or its body moves this client to fresh connections. A write the gate holds throws before anything is sent or logged. */
+  private async jsonCall(url: string, init: RequestInit, fields?: unknown, livePeerQuote = false): Promise<{ status: number; json: any }> {
+    const blocked = this.gated(url, init.method, livePeerQuote)
+    if (blocked) throw blocked
+    return this.withConnectionRecovery(() => serviceJson((u, i) => this.fetchCore(String(u), i ?? {}, livePeerQuote), this.cfg.log, url, init, fields), init.signal)
   }
 
   private async withConnectionRecovery<T>(operation: () => Promise<T>, signal?: AbortSignal | null): Promise<T> {
@@ -1000,8 +1015,12 @@ export class OnsenClient {
    *  Content-Type (an image's is left to Onsen, which reads it from the bytes), the name in X-File-Name (percent-encoded), Idempotency-Key `key` (the
    *  same key and file answer the same File: a retry never stores it twice). Over ONSEN_FILE_MAX (25 MB) or empty: not sent. This agent's credential,
    *  Onsen's own base only. Never throws: the File's id, or why not */
-  async uploadFile(bytes: Uint8Array, o: { key: string; name?: string | null; mime?: string | null }, timeoutMs = 90_000): Promise<{ id: string; url: string | null } | { error: string }> {
-    const no = (error: string) => { this.stats.files_upload_failed++; return { error } }
+  async uploadFile(bytes: Uint8Array, o: { key: string; callerLogsFailure?: boolean; name?: string | null; mime?: string | null }, timeoutMs = 90_000): Promise<{ id: string; url: string | null } | { error: string }> {
+    const no = (error: string, reason = error) => {
+      this.stats.files_upload_failed++
+      if (!o.callerLogsFailure) warnWrite(this.cfg.log, 'POST', '/v1/files', undefined, reason)
+      return { error }
+    }
     if (!bytes.byteLength) return no('the file is empty')
     if (bytes.byteLength > ONSEN_FILE_MAX) return no(`over Onsen's 25 MB (${bytes.byteLength} bytes)`)
     const cred = this.cfg.credential()
@@ -1012,14 +1031,14 @@ export class OnsenClient {
       'Idempotency-Key': o.key.slice(0, 200), ...(o.name && headerName(o.name) ? { 'X-File-Name': headerName(o.name) } : {}) }
     try {
       const r = await this.fetchCore(`${this.cfg.base}/v1/files`, { method: 'POST', headers, body: bytes, signal: AbortSignal.timeout(timeoutMs) })
-      const { json } = await this.jsonReply(r)
+      const json = await this.withConnectionRecovery(() => responseJson(r))
       const d = json?.data ?? json
       if (r.status >= 200 && r.status < 300 && d?.id != null && /^\d{1,18}$/.test(String(d.id))) {
         this.stats.files_uploaded++
         return { id: String(d.id), url: typeof d.url === 'string' ? d.url : null }
       }
-      return no(`POST /v1/files answered HTTP ${r.status}${json ? ` (${callSaid(json)})` : ''}`)
-    } catch (e) { return no(`POST /v1/files: ${errText(e)}`) }
+      return no(`POST /v1/files answered HTTP ${r.status}${json ? ` (${callSaid(json)})` : ''}`, r.ok ? 'missing file id' : `HTTP ${r.status}`)
+    } catch (e) { return no(`POST /v1/files: ${sendError(e)}`) }
   }
   /** WO-190: the ids to send with a message marked fw: known ones at once; an upload still running is waited for up to filesWaitMs from its start;
    *  none (its upload was lost with a restart, or did not end in time): [] and one log line, the message goes without them */
@@ -1370,21 +1389,21 @@ export class OnsenClient {
    *  request headers (an Idempotency-Key) */
   async request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, timeoutMs = 15_000, headers?: Record<string, string>, cancel?: AbortSignal): Promise<{ status: number; json: any } | null> {
     const cred = this.cfg.credential()
-    if (!cred) return null
+    if (!cred) {
+      if (method !== 'GET') warnWrite(this.cfg.log, method, path, body, 'no mesh credential')
+      return null
+    }
     if (method === 'POST') return this.post(path, body ?? {}, cred, timeoutMs, headers)
-    if (method === 'PUT') return this.put(path, body ?? {}, cred, timeoutMs)      // WO-197: the connector's edit (PUT /v1/messages/<id>)
+    if (method === 'PUT') return this.put(path, body ?? {}, cred, timeoutMs, headers)      // WO-197: the connector's edit (PUT /v1/messages/<id>)
     const timeout = AbortSignal.timeout(timeoutMs)
     const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout
-    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method, headers: this.headers(cred, headers), body: method === 'DELETE' ? JSON.stringify(body) : undefined,
-      signal })
-    return this.jsonReply(r, signal)
+    return this.jsonCall(`${this.cfg.base}${path}`, { method, headers: this.headers(cred, headers), body: method === 'DELETE' ? JSON.stringify(body) : undefined, signal }, body)
   }
   /** WO-172: a PUT whose body is bytes (an avatar), with this agent's credential; null: no credential; throws on a network error or the timeout */
   async putBytes(path: string, bytes: Uint8Array, contentType: string, timeoutMs = 20_000, headers?: Record<string, string>): Promise<{ status: number; json: any } | null> {
     const cred = this.cfg.credential()
-    if (!cred) return null
-    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, { 'Content-Type': contentType, ...headers }), body: bytes, signal: AbortSignal.timeout(timeoutMs) })
-    return this.jsonReply(r)
+    if (!cred) { warnWrite(this.cfg.log, 'PUT', path, undefined, 'no mesh credential'); return null }
+    return this.jsonCall(`${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, { 'Content-Type': contentType, ...headers }), body: bytes, signal: AbortSignal.timeout(timeoutMs) })
   }
   /** WO-189: a file Onsen keeps (an attachment's `url`, Onsen's File.url) with this agent's credential. Only Onsen's own address (the origin and path of
    *  this client's base): the credential never goes anywhere else, another address throws. null: no credential. Throws on a network error, the
@@ -1406,15 +1425,35 @@ export class OnsenClient {
   }
   /** WO-175: a JSON PUT with this agent's credential (a Call's state) */
   private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
-    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'PUT', redirect, headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) })
-    const raw = await this.withConnectionRecovery(() => r.text())
-    let json: any = null
-    try { json = JSON.parse(raw) } catch { if (!r.ok) json = { error: raw } }
-    return { status: r.status, json }
+    // A plain-text refusal stays on one connector error line ({ error: <text> }); a manual redirect is the caller's answer, not a failed write.
+    let raw = ''
+    const send: HttpFetch = async (url, init) => {
+      const r = await this.fetchCore(String(url), init ?? {})
+      raw = await this.withConnectionRecovery(() => r.text())
+      return new Response([101, 204, 205, 304].includes(r.status) ? null : raw, { status: r.status, headers: r.headers })
+    }
+    const url = `${this.cfg.base}${path}`
+    const init: RequestInit = { method: 'PUT', redirect, headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }
+    const blocked = this.gated(url, init.method)
+    if (blocked) throw blocked
+    const answer = await serviceJson(send, this.cfg.log, url, init, body, 'onsen', a => redirect === 'manual' && a.status >= 300 && a.status < 400)
+    if (answer.json == null && !(answer.status >= 200 && answer.status < 300) && raw) answer.json = { error: raw }
+    return answer
   }
-  private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, livePeerQuote = false): Promise<{ status: number; json: any }> {
-    const r = await this.fetchCore(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, livePeerQuote)
-    return this.jsonReply(r)
+  private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>,
+    o: { livePeerQuote?: boolean; retryWithoutFiles?: boolean } = {}): Promise<{ status: number; json: any }> {
+    const r = await this.jsonCall(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers),
+      body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, body, o.livePeerQuote)
+    // Batch writes can refuse individual records inside HTTP 200, including on the fast status path.
+    if (r.status >= 200 && r.status < 300 && (path === '/messages/batch' || Object.values(BATCH_PATH).includes(path))) {
+      const items = (body as { items: OnsenItem[] }).items, results = r.json?.results
+      if (!Array.isArray(items) || !Array.isArray(results) || results.length !== items.length) warnWrite(this.cfg.log, 'POST', path, body, 'missing batch results')
+      else results.forEach((result, i) => {
+        if (o.retryWithoutFiles && items[i]?.attachment_file_ids) return // withoutFiles logs this refusal and its recovery
+        if (result?.error != null || result?.id == null) warnWrite(this.cfg.log, 'POST', path, items[i], `item ${i + 1} refused: ${result?.error ?? 'missing id'}`)
+      })
+    }
+    return r
   }
 
   /** the lines after the cursor (complete lines only), each with the offset just past it */
@@ -1587,7 +1626,7 @@ export class OnsenClient {
       }
       if (t.line.k === 'blocked') {
         const receipt = t.line.r
-        const ids = new OnsenIds({ request: (m, p, b, ms) => this.request(m, p, b, ms) })
+        const ids = new OnsenIds({ request: this.request.bind(this) })
         const id = 'message_id' in receipt ? receipt.message_id : /^form-(\d+)$/.exec(receipt.client_msg_id)?.[1] ?? await ids.message(receipt.chat, receipt.client_msg_id)
         const path = id ? `/v1/messages/${encodeURIComponent(id)}/receipt` : ''
         const r = id ? await this.put(path, { handling: { state: 'blocked', blocked_by: 'usage_limit', retry_after: receipt.retry_after } }, cred)
@@ -1731,7 +1770,7 @@ export class OnsenClient {
       const run: Array<{ line: SpoolLine; end: number }> = []
       while (i < todo.length && run.length < 500 && todo[i]!.line?.k === 'm') { run.push({ line: todo[i]!.line!, end: todo[i]!.end }); i++ }
       const items = await this.withFiles(run.map(x => x.line))         // WO-190: a message's files (attachment_file_ids), once stored
-      const r = await this.post('/messages/batch', { items }, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
+      const r = await this.post('/messages/batch', { items }, cred, undefined, undefined, { retryWithoutFiles: true }).catch(e => ({ status: 0, json: { error: errText(e) } }))
       if (r.status >= 200 && r.status < 300 && Array.isArray(r.json?.results) && r.json.results.length === run.length) {
         for (let k = 0; k < run.length; k++) {
           const res = r.json.results[k]
@@ -2132,6 +2171,16 @@ function lineOf(m: any, joey: string, cutAt = CUT): string {
   const flags = `${m.status === 'failed' ? '（沒送出）' : ''}${m.edited ? '（改過）' : ''}`
   return `${whenUtc(m.at)}｜${whoOf(m, joey)}｜${ref(m)}｜${flags}${body}${m.truncated || over ? '…（全文用 id 取）' : ''}`
 }
+type AttachmentLabel = { name?: string | null; mime?: string | null; file_id?: string | null; kind?: string; id?: string }
+export type ContextMessage = { message_id: string; from: string; created_at: string; preview: string; attachments?: AttachmentLabel[] }
+function attachmentNames(attachments: AttachmentLabel[]): string {
+  return attachments.map(a => oneLine(String(a.name ?? a.mime ?? a.file_id ?? a.kind ?? a.id ?? '?'))).join('、')
+}
+/** A §4c context entry uses the message history line, with its attachments on that same line. */
+export function contextMessageLine(m: ContextMessage): string {
+  const line = lineOf({ id: m.message_id, sender: m.from, at: m.created_at, body: m.preview }, '', Infinity)
+  return m.attachments?.length ? line + '｜附件：' + attachmentNames(m.attachments) : line
+}
 /** step 2 (WO-142): the line at the top of a list the restart line cut */
 export function restartHead(at: unknown): string { return `Joey 在 ${whenUtc(at)} 叫你重新開始：線之前的對話不顯示（他引用的那則照樣看得到）` }
 /** step 2: an id lookup of a message before the line */
@@ -2168,7 +2217,7 @@ export function formatFull(m: any, joey = ''): string {
   const extra = [m.kind && m.kind !== 'text' ? m.kind : '', m.status === 'failed' ? `沒送出${m.error ? `：${m.error}` : ''}` : '', m.edited ? '改過' : '',
     m.reply_to_client_msg_id != null ? `回覆 tg:${m.reply_to_client_msg_id}` : '', m.forward_from ? `轉傳自 ${forwardName(m.forward_from)}` : '', m.thread ? `話題 ${m.thread}` : '']
     .filter(Boolean).join('，')
-  const att = Array.isArray(m.attachments) && m.attachments.length ? `\n附件：${m.attachments.map((x: any) => x.name ?? x.mime ?? x.file_id ?? '?').join('、')}` : ''
+  const att = Array.isArray(m.attachments) && m.attachments.length ? `\n附件：${attachmentNames(m.attachments)}` : ''
   const evs = Array.isArray(m.events) ? m.events : []
   const evLines = evs.map((e: any) => {
     const who = whoOf({ sender: e.actor, sender_part: e.actor_part }, joey)
@@ -2241,31 +2290,61 @@ export type ActionControl = { action_id: string; option_id: string; version: num
 /** Telegram user ids → Onsen member names (fleet-core onsen.py HUMAN_ALIASES); anyone else has no name Onsen knows */
 export const TG_MEMBERS: Readonly<Record<string, string>> = { '1828173984': 'joey', '6736970916': 'joey-test' }
 export const memberOfTg = (id: unknown): string | null => TG_MEMBERS[String(id ?? '')] ?? null
+export type MemberKind = 'human' | 'guest' | 'agent' | 'system'
+export function isNonPersonKind(kind: unknown): kind is 'agent' | 'system' {
+  return kind === 'agent' || kind === 'system'
+}
 /** 1.58.13: the person on a Telegram account, for a DM thread's title (lanes-threads.ts): the Onsen member that account is (memberOfTg, the mapping the
  *  blockers' person and every Action's assignees go through; an account that is no member: Onsen's guest name tg-<id>), by its display name (GET
  *  /v1/members/<name>), else its member name. personOf → null while it is not known yet: asked once per member; when the answer (or no answer) is in,
  *  `changed` runs (server.ts: Lanes.refreshDmTitles) */
 export class MemberNames {
-  private names = new Map<string, string | null>()                      // member → display name ('' none, or not answered; null: being asked)
-  constructor(readonly o: { get: (name: string) => Promise<{ status: number; json: any } | null>; changed: () => void; log?: (m: string) => void }) {}
+  private members = new Map<string, { display: string; kind?: MemberKind; retryAfter: number }>()
+  private requests = new Map<string, Promise<void>>()
+  private warnedUnknown = new Set<string>()
+  constructor(readonly o: { get: (name: string) => Promise<{ status: number; json: any } | null>; changed: () => void; log?: (m: string) => void; now?: () => number }) {}
+
+  noteUnknownKind(member: string, lookupError?: unknown): void {
+    if (this.warnedUnknown.has(member)) return
+    this.warnedUnknown.add(member)
+    const detail = lookupError === undefined ? '' : ` (${errText(lookupError)}). Using the member name for its DM title`
+    this.o.log?.(`onsen: unknown member kind for ${member}${detail}. Using the person message route`)
+  }
+
+  private lookup(member: string): Promise<void> {
+    const pending = this.requests.get(member)
+    if (pending) return pending
+    const request = this.read(member).finally(() => this.requests.delete(member))
+    this.requests.set(member, request)
+    return request
+  }
+
+  private async read(member: string): Promise<void> {
+    let m
+    try {
+      const r = await this.o.get(member)
+      if (r?.status === 200) m = r.json?.data ?? r.json
+    } catch (e) { this.noteUnknownKind(member, e) }
+    const display = typeof m?.display_name === 'string' ? m.display_name.replace(/\s+/g, ' ').trim().slice(0, 40) : ''
+    const kind = ['human', 'guest', 'agent', 'system'].includes(m?.kind) ? m.kind : undefined
+    this.members.set(member, { display, kind, retryAfter: (this.o.now ?? Date.now)() + 30_000 })
+    try { this.o.changed() } catch {}
+  }
+
   personOf(chat: string): string | null {
     const member = memberOfTg(chat) ?? `tg-${chat}`
-    if (!this.names.has(member)) {
-      this.names.set(member, null)
-      void (async () => {
-        let d = ''
-        try {
-          const r = await this.o.get(member)
-          const m = r && r.status === 200 ? (r.json?.data ?? r.json) : null
-          if (m && typeof m.display_name === 'string') d = m.display_name.replace(/\s+/g, ' ').trim().slice(0, 40)
-        } catch (e) { this.o.log?.(`onsen: the display name of ${member}: no answer (${errText(e)}); its member name is used`) }
-        this.names.set(member, d)
-        try { this.o.changed() } catch {}
-      })()
-      return null
-    }
-    const d = this.names.get(member)
-    return d == null ? null : (d || member)
+    const record = this.members.get(member)
+    if (record) return record.display || member
+    void this.lookup(member)
+    return null
+  }
+
+  async kindOf(member: string): Promise<MemberKind | null> {
+    const record = this.members.get(member)
+    if (!record || (!record.kind && record.retryAfter <= (this.o.now ?? Date.now)())) await this.lookup(member)
+    const kind = this.members.get(member)?.kind ?? null
+    if (!kind) this.noteUnknownKind(member)
+    return kind
   }
 }
 /** the assignees of a question sent to these Telegram chats: the members among them (in order, once each), else joey */

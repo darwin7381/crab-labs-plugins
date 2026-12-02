@@ -23,6 +23,8 @@ export type OnsenStandin = {
   st: { version: Record<Who, string>; a500: Record<Who, boolean>; aDelayMs: number; bridge: Record<Who, { on: boolean; delayMs: number; next: number }>
     /** WO-197 (defect 3): a delay before a stored file is served (GET /v1/files/<id>: a large photo) */
     fileDelayMs?: number
+    afterEdit?: () => Promise<void>
+    duringInboxPoll?: () => Promise<void>
     /** a status POST /v1/actions (a create) answers with for that credential (Onsen refuses to make the Action) */
     actionRefuse?: Record<Who, number>; botUsername?: string; messageStatus?: (body: any) => number | undefined }
   /** WO-197: the connector's writes (POST /v1/messages), reactions (POST /v1/messages/<id>/reactions) and edits (PUT /v1/messages/<id>) */
@@ -188,13 +190,16 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
       }
       return aerr(404, 'no route')
     }
+    if (path === '/v1/members/joey') return Response.json({ data: { name: 'joey', kind: 'human' } })
     if (path === '/v1/meta') return Response.json({ api_version: 1, data: { server_version: st.version[who] ?? '0.31.0', commit: 'test', deployed_at: '2026-11-26T10:00:43Z' } })
     // WO-197: the connector's side of CONTRACT §7d (Onsen 0.35.2)
+    if (path === '/v1/conversations' && req.method === 'POST') return Response.json({ error: { code: 'not_authorized' } }, { status: 403 })
     const bc = path.match(/^\/v1\/conversations\/by-chat\/([^/]+)$/)
-    if (bc) {
-      const chat = decodeURIComponent(bc[1]!)
-      if (!msgs.some(m => m.who === who && String(m.item.chat) === chat) && !convs.includes(chat)) return Response.json({ error: { code: 'not_found', message: `no ${chat}` } }, { status: 404 })
-      return Response.json({ api_version: 1, data: { id: String(convOf(chat)), kind: 'direct' } })
+    const byId = path.match(/^\/v1\/conversations\/(\d+)$/)
+    if (req.method === 'GET' && (bc || byId)) {
+      const chat = bc ? decodeURIComponent(bc[1]!) : chatOf(Number(byId![1]))
+      if (!chat || (!convs.includes(chat) && !msgs.some(m => m.who === who && String(m.item.chat) === chat))) return Response.json({ error: { code: 'not_found', message: `no ${chat}` } }, { status: 404 })
+      return Response.json({ api_version: 1, data: { id: String(convOf(chat)), kind: chat.startsWith('-') ? 'group' : 'direct' } })
     }
     const bm = path.match(/^\/v1\/conversations\/(\d+)\/messages\/by-client-id\/([^/]+)$/)
     if (bm) {
@@ -236,8 +241,10 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
       if (body?.conversation_id != null && (body.client != null || body.chat != null || body.agent != null)) return Response.json({ detail: 'conversation_id or client / chat, not both' }, { status: 400 })
       lines.push({ who, body, at: Date.now() }); return Response.json({ id: 900 + lines.length, at: body?.at ?? new Date().toISOString(), duplicate: false })
     }
-    if (path.endsWith('/extension-records') && st.botUsername) {
-      return Response.json({items: [{collection: 'endpoints', attributes: {username: st.botUsername}}]})
+    const endpoints = path.match(/^\/v1\/members\/([^/]+)\/extension-records$/)
+    if (endpoints && st.botUsername) {
+      return Response.json({ items: [{ collection: 'endpoints', member: decodeURIComponent(endpoints[1]!), state: 'ok',
+        attributes: { bot_id: '123456', username: st.botUsername } }] })
     }
     if (path === '/v1/messages' && req.method === 'POST') {
       const status = st.messageStatus?.(body)
@@ -245,10 +252,10 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
       if (st.a500[who]) return Response.json({ error: { message: 'database is down' } }, { status: 500 })
       const bad = ['client', 'chat', 'delivery', 'client_msg_id', 'backfilled', 'deliver'].filter(k => k in (body ?? {}))
       if (bad.length || (body?.conversation_id == null) === (body?.to == null)) return Response.json({ error: { message: `with conversation_id / to, no ${bad.join(', ')}` } }, { status: 400 })
-      const had = msgs.find(m => m.who === who && m.item.idem_key === body.idem_key)
-      if (had) return Response.json({ api_version: 1, data: { message_id: String(had.id), conversation_id: String(body.conversation_id), duplicate: true, delivery: had.delivery?.state ?? 'sent' } })
       // WO-197 segment 2: `to` (a person: their direct conversation with this agent, one per person); a thread must be one of the conversation's
       const cref = body.to != null ? String(convOf(`to:${body.to}`)) : String(body.conversation_id)
+      const had = msgs.find(m => m.who === who && m.item.idem_key === body.idem_key)
+      if (had) return Response.json({ api_version: 1, data: { message_id: String(had.id), conversation_id: cref, duplicate: true, delivery: had.delivery?.state ?? 'sent' } })
       if (body.thread != null && !threads.some(x => x.cid === cref && x.thread === String(body.thread)))
         return Response.json({ error: { code: 'invalid_request', message: `thread ${body.thread}: not a thread of conversation ${cref}` } }, { status: 400 })
       const cid = Number(cref), chat = chatOf(cid) ?? `onsen-${cid}`
@@ -263,7 +270,11 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
     const cr = path.match(/^\/v1\/messages\/(\d+)\/reactions$/)
     if (cr && req.method === 'POST') { connector.push({ who, kind: 'reaction', id: Number(cr[1]), body }); return Response.json({ api_version: 1, data: { message_id: cr[1], emojis: body?.emojis } }) }
     const ce = path.match(/^\/v1\/messages\/(\d+)$/)
-    if (ce && req.method === 'PUT') { connector.push({ who, kind: 'edit', id: Number(ce[1]), body }); return Response.json({ api_version: 1, data: { message_id: ce[1], changed: true } }) }
+    if (ce && req.method === 'PUT') {
+      connector.push({ who, kind: 'edit', id: Number(ce[1]), body })
+      if (st.afterEdit) await st.afterEdit()
+      return Response.json({ api_version: 1, data: { message_id: ce[1], changed: true } })
+    }
     if (path === '/messages' && req.method === 'POST') {
       if (st.aDelayMs) await sleep(st.aDelayMs)
       if (st.a500[who]) return Response.json({ detail: 'database is down' }, { status: 500 })
@@ -301,6 +312,7 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
     }
     if (path === '/inbox' && req.method === 'GET') {
       const after = Number(u.searchParams.get('after') ?? 0), wait = Math.min(1, Number(u.searchParams.get('wait') ?? 0))
+      if (wait > 0 && st.duringInboxPoll) await st.duringInboxPoll()
       const mine = () => inbox.filter(i => i.who === who)
       const last = mine().length
       if (after > last) return Response.json({ agent: who, items: [], reset: true, continue_after: last, last_seq: last })

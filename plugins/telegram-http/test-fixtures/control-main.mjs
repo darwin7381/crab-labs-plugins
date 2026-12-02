@@ -1,5 +1,8 @@
 // Interactive main for connector tests. The MCP stream, registry, pane and
 // transcript all belong to this process. The terminal implements two commands.
+// Mid-turn it behaves like Claude Code 2.1.332 (measured 2026-12-01 in a lab pane):
+// /model applies at once and the turn runs on; anything else is queued; Esc ends
+// the turn and runs the queued command; ctrl+x ctrl+s does not release it.
 import { appendFileSync, existsSync, writeFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -40,15 +43,19 @@ process.stdin.setEncoding('utf8')
 process.stdin.on('data', data => {
   for (const key of data) {
     if (key === '\x18') { chord = true; continue }
-    if (key === '\x13' && chord && queued) {
-      record({ type: 'queue-operation', operation: 'dequeue' })
-      busy = false
-      unlinkSync(busyFile)
-      apply(queued)
-      queued = ''
+    if (key === '\x13' && chord) {
+      // ctrl+x ctrl+s: no effect on a queued command in 2.1.332
+    } else if (key === '\x1b') {
+      appendFileSync(join(dir, 'keys'), 'Escape\n')
+      if (busy) {
+        busy = false
+        if (existsSync(busyFile)) unlinkSync(busyFile)
+        if (queued) { record({ type: 'queue-operation', operation: 'dequeue' }); apply(queued); queued = '' }
+        register()
+      }
     } else if (key === '\r') {
       appendFileSync(join(dir, 'typed'), draft + '\n')
-      if (busy) { queued = draft; record({ type: 'queue-operation', operation: 'enqueue', content: draft }) }
+      if (busy && !draft.startsWith('/model ')) { queued = draft; record({ type: 'queue-operation', operation: 'enqueue', content: draft }) }
       else apply(draft)
       draft = ''
     } else draft += key

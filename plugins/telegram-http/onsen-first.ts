@@ -126,7 +126,7 @@ export class OnsenVersion {
  *  is said (not a failure, not to be sent again by the caller); `message` is the sentence for whoever sent it. lanes.ts reads `heldInOnsen` */
 export class HeldInOnsen extends Error {
   readonly heldInOnsen = true
-  constructor(message: string, readonly onsenId: number, readonly sentIds: number[]) { super(message) }
+  constructor(message: string, readonly onsenId: number | null, readonly sentIds: number[]) { super(message) }
 }
 
 /** one Telegram message of a reply (a text part, a file): sends it, gives its message_id */

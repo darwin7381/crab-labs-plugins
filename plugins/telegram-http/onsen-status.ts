@@ -1355,26 +1355,36 @@ export class Registry implements StatusSource {
   }
   main(): RegEntry | null { return (this.lastMain = this.pick(this.entries())) }
   /** Model evidence needs an identified main. A newer interactive sibling is not a tie-breaker. */
-  modelMain(expected: string | null, peers: ReadonlySet<number>, hook?: {sessionId: string; pid: number; transcript: string}):
-      (Pick<RegEntry, 'sessionId' | 'pid' | 'tmux'> & {transcript?: string; status?: string}) | null {
-    if (!peers.size || !expected && peers.size !== 1) return null
+  modelMain(expected: string | null, peers: ReadonlySet<number>, hook?: {sessionId: string; pid: number; transcript: string}) {
+    const result = this.lookupModelMain(expected, peers, hook)
+    return result === 'unidentified' ? null : result
+  }
+  lookupModelMain(expected: string | null, peers: ReadonlySet<number>, hook?: {sessionId: string; pid: number; transcript: string}):
+      (Pick<RegEntry, 'sessionId' | 'pid' | 'tmux'> & {transcript?: string; status?: string}) | 'unidentified' | null {
     const files = this.files(true)
-    if (files.unsettled.size) return null
-    const eligible = (e: RegEntry) => peers.has(e.pid) && mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
+    if (files.unsettled.size) return 'unidentified'
+    const candidate = (e: RegEntry) => mainCandidate(e) && samePath(e.cwd, this.o.workspace) &&
       (!expected || e.sessionId === expected) && (!this.o.tmux || !e.tmux || e.tmux.split(':')[0] === this.o.tmux) &&
       this.alive(e.pid) && (!e.procStart || compareStart(this.startOf(e.pid) ?? '', e.procStart) !== false)
+    const eligible = (e: RegEntry) => peers.has(e.pid) && candidate(e)
     const matches = files.entries.filter(eligible)
-    if (hook) {
-      if (hook.sessionId !== expected || !peers.has(hook.pid) || !this.alive(hook.pid)) return null
+    if (!expected && peers.size > 1) return 'unidentified'
+    if (hook && this.alive(hook.pid)) {
+      if (hook.sessionId !== expected || !peers.has(hook.pid)) return 'unidentified'
       const live = files.entries.find(e => e.pid === hook.pid)
-      if ((live && !eligible(live)) || matches.some(e => e.pid !== hook.pid)) return null
+      if ((live && !eligible(live)) || matches.some(e => e.pid !== hook.pid)) return 'unidentified'
       return { ...hook, ...(live?.tmux ? { tmux: live.tmux } : {}), ...(live ? { status: live.status } : {}) }
     }
-    if (matches.length !== 1) return null
+    if (!matches.length) {
+      // A live registration without a usable stream (or with conflicting CLI evidence)
+      // is unresolved. Only a missing/dead registration can take an offline selection.
+      return files.entries.some(candidate) || this.v.via === 'cli' && this.cliRead.some(candidate) ? 'unidentified' : null
+    }
+    if (hook || matches.length !== 1) return 'unidentified'
     const main = matches[0]!
     if (this.v.via === 'cli') {
       const cli = this.cliRead.filter(eligible)
-      if (cli.length !== 1 || cli[0].pid !== main.pid || cli[0].sessionId !== main.sessionId) return null
+      if (cli.length !== 1 || cli[0].pid !== main.pid || cli[0].sessionId !== main.sessionId) return 'unidentified'
     }
     return main
   }

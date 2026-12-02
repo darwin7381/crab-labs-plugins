@@ -36,11 +36,11 @@ import { basename, join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
 import { osProcStart, pidAlive } from './onsen-status.ts'
 import { homedir } from 'node:os'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
-import { MainModelControl, withModelRetry } from './model-control.ts'
-import { SEND_NOW, SEND_NOW_LABEL, type ControlWait } from './control-wait.ts'
+import { MainModelControl, modelStatusLines, type ModelMainLookup, type SeenModel } from './model-control.ts'
+import { SEND_NOW, SEND_NOW_LABEL, ControlWait } from './control-wait.ts'
 import { MainModelTranscript, matchesModel } from './model-transcript.ts'
 import type { MainPaneBinding, ModelMain } from './pane-look.ts'
 
@@ -318,7 +318,7 @@ export function transcriptConfirmsSwitch(recs: unknown[], cmd: string, value: st
 // (5) sends a follow-up TG message reporting confirmed / unconfirmed
 // honestly. The immediate "已送" reply no longer claims success.
 
-/** How long we're willing to wait for claude to go idle before typing. */
+/** How long one control request may take, including the wait for a main that is restarting. */
 const SWITCH_IDLE_WAIT_MS = 10 * 60_000
 /** Post-type verification window (extended while the command sits queued). */
 const SWITCH_VERIFY_MS = 45_000
@@ -328,13 +328,52 @@ const SWITCH_TOTAL_CAP_MS = 12 * 60_000
 // The connector has a registered main and a tier manifest. A roaming client keeps its
 // existing per-target controls. Both the typed command and a picker tap enter here.
 let mainModel: MainModelControl | undefined
-export function configureMainModel(main: () => ModelMain | null, binding: MainPaneBinding, manifest: string,
-  report: (e: unknown) => void): MainModelControl {
-  const transcript = new MainModelTranscript(manifest, TMUX_SESSION, main()?.transcript ?? null, report)
+export function configureMainModel(main: () => ModelMainLookup, binding: MainPaneBinding, manifest: string,
+  report: (e: unknown) => void, restart = restartClaudeTUI,
+  timing: { idleMs?: number; pollMs?: number; retryDelayMs?: number; children?: (main: ModelMain) => string[] } = {}): MainModelControl {
+  // CHANNEL_BOT_CONTROL_WAIT_MS: a shorter bound for one request (daemon tests); production uses SWITCH_IDLE_WAIT_MS.
+  const controlWait = Number(process.env.CHANNEL_BOT_CONTROL_WAIT_MS ?? '')
+  const initial = main()
+  const transcript = new MainModelTranscript(manifest, TMUX_SESSION, initial && initial !== 'unidentified' ? initial.transcript : null, report)
   mainModel = new MainModelControl({ main, look: m => binding.look(m),
     type: (pane, command) => binding.sendKeys(pane, command, 'Enter'), key: (pane, ...keys) => binding.sendKeys(pane, ...keys),
-    scope: scopedModelDefault, idleMs: SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS }, transcript)
+    restart, scope: scopedModelDefault, launched: launchedModel, startedAt: launchedAt, load: loadSeenModel, save: saveSeenModel, idleMs: controlWait > 0 ? controlWait : SWITCH_IDLE_WAIT_MS, verifyMs: SWITCH_VERIFY_MS,
+    ...(controlWait > 0 ? { pollMs: Math.min(1000, Math.max(20, controlWait / 10)) } : {}), ...timing }, transcript)
   return mainModel
+}
+
+/** The --model argument a main process was started with (the supervisor passes model_override). */
+function launchedModel(pid: number): string | null {
+  const ps = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 })
+  return /\s--model[ =](\S+)/.exec(ps.stdout ?? '')?.[1] ?? null
+}
+
+/** When a main process was started (ms), from ps. LC_ALL=C: lstart is then "Tue Dec  1 21:29:28 2026", local time. */
+export function launchedAt(pid: number): number | null {
+  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' } })
+  const at = Date.parse((ps.stdout ?? '').trim().replace(/\s+/g, ' '))
+  return Number.isFinite(at) ? at : null
+}
+
+// What the main was last seen on, kept in the daemon's state dir: a release restarts the daemon while the TUI
+// stays up, and a conversation that was cleared has no answer in it to read the model from.
+function seenModelPath(): string | null {
+  const stateDir = process.env.TELEGRAM_STATE_DIR ?? process.env.DISCORD_STATE_DIR ?? ''
+  return stateDir ? join(stateDir, 'model-observed.json') : null
+}
+function loadSeenModel(): SeenModel | null {
+  const path = seenModelPath()
+  if (!path) return null
+  let v: any
+  try { v = JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
+  const m = v?.model
+  return Number.isInteger(v?.pid) && typeof v.started === 'number' && m && typeof m.id === 'string' && typeof m.at === 'number' &&
+    (m.source === 'reply' || m.source === 'command' || m.source === 'launch')
+    ? { pid: v.pid, started: v.started, model: { id: m.id, default: m.default === true, at: m.at, source: m.source, ...(typeof m.answered === 'number' ? { answered: m.answered } : {}) } } : null
+}
+function saveSeenModel(seen: SeenModel): void {
+  const path = seenModelPath()
+  if (path) writeJsonAtomic(path, seen)
 }
 
 /** Strip context-window suffixes like `[1m]` and lowercase, for comparisons. */
@@ -1190,6 +1229,7 @@ export function modelChoices(): Array<{ label: string; value: string }> {
 }
 const SHARED_TUI_CTRL_KEY: Record<string, string> = {
   '/sigint': 'C-c',
+  '/stop': 'C-c',
   '/cancel': 'C-c',
 }
 
@@ -1278,31 +1318,52 @@ export type ClearHooks = {
   afterClear?: (okText: string) => Promise<boolean>
 }
 
+// One control command at a time per pane. A command that arrives while another one runs is
+// acknowledged at once and runs right after it: never refused, never handed back (Joey TG 8725).
+const controlTail = new Map<string, Promise<void>>()
+
 async function runMainControl(control: MainModelControl, command: string, tmux: string,
   reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks?: ClearHooks): Promise<void> {
-  const switching = /^\/(model|effort) /.test(command)
-  const previous = switchInFlight.get(tmux)
-  if (switching && previous) {
-    hooks?.switchResult?.(Promise.resolve(false))
-    const reason = '沒送：已有切換進行中（' + previous + '）'
-    await reply(command.startsWith('/model ') ? withModelRetry(reason, command.slice(7)) : reason)
+  const ahead = controlTail.get(tmux)
+  const done = Promise.withResolvers<void>()
+  const tail = (ahead ?? Promise.resolve()).then(() => done.promise)
+  controlTail.set(tmux, tail)
+  void tail.finally(() => { if (controlTail.get(tmux) === tail) controlTail.delete(tmux) })
+  if (ahead) {
+    try { await reply('前一個指令還在做，做完接著做 ' + command) }
+    catch (e) { done.resolve(); throw e } // a refused acknowledgement is redelivered with the command
+    void ahead.then(() => runMainControlNow(control, command, tmux, reply, hooks, done.resolve))
+      .catch(err => { done.resolve(); console.error('control result:', err) })
     return
   }
-  if (switching) switchInFlight.set(tmux, command)
+  try { await runMainControlNow(control, command, tmux, reply, hooks, done.resolve) }
+  catch (e) { done.resolve(); throw e }
+}
 
+async function runMainControlNow(control: MainModelControl, command: string, tmux: string,
+  reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks: ClearHooks | undefined, settled: () => void): Promise<void> {
   const delivered = Promise.withResolvers<void>()
   let effort: EffortSnapshot | null = null
+  const switching = /^\/(model|effort) /.test(command)
+  const switched = Promise.withResolvers<boolean>()
+  let switchTold = false
   const finish = async () => {
-    const outcome = control.command(command, async (notice, wait) => {
+    const sendNotice = async (notice: string, wait?: ControlWait) => {
       await reply(notice, wait ? { keyboard: [[{ text: SEND_NOW_LABEL, callback_data: SEND_NOW }]], wait } : undefined)
       delivered.resolve()
-    }, () => {
+    }
+    const result = await control.command(command, sendNotice, () => {
       if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
-      if (command.startsWith('/effort ') && isModelScopeSession()) effort = readGlobalEffortSnapshot()
-    }, () => {
-      if (switching) hooks?.switchResult?.(outcome.then(text => text.startsWith('✅'), () => false))
-    })
-    let text = await outcome
+      // A retried /effort types again: keep the snapshot from before the first attempt.
+      if (command.startsWith('/effort ') && isModelScopeSession() && !effort) effort = readGlobalEffortSnapshot()
+    }, hooks?.command, () => {
+      // v2 take: a taken control Item waits for the switch's own result once the main's pane is bound (retries bind again: told once)
+      if (!switching || switchTold) return
+      switchTold = true
+      hooks?.switchResult?.(switched.promise)
+    }).catch(e => { switched.resolve(false); throw e })
+    switched.resolve(result.startsWith('✅'))
+    let text = result
     if (effort) {
       const restored = restoreGlobalEffort(effort)
       text += text.startsWith('✅') ? effortScopeNote(restored, command.slice(8)) : effortFailureNote(restored)
@@ -1312,7 +1373,7 @@ async function runMainControl(control: MainModelControl, command: string, tmux: 
     }
     await reply(text)
   }
-  const result = finish().finally(() => { if (switching) switchInFlight.delete(tmux) })
+  const result = finish().finally(settled)
   // Pull accepts the delivered receipt. If there was no waiting notice (e.g.
   // an idle /clear), the result itself is the acknowledgement.
   await Promise.race([delivered.promise, result])
@@ -1428,15 +1489,17 @@ export async function forwardSharedTuiSlash(
         const isFixed = tmuxName === TMUX_SESSION
         const cbSuffix = isFixed ? '' : `@${tmuxHash6(tmuxName)}`
         const ctl = isFixed ? mainModel : undefined
-        const observed = await ctl?.current()
-        const current = ctl ? (observed && { id: observed.id, source: '主對話最後一次換模型的紀錄' }) : detectCurrentModel(projectsDirOverride, tmuxName)
+        // Joey TG 8800 (12-01): the main's line is what it is answering with (its newest answer), not the last /model
+        // record, which a restart on another model, a mid-turn switch and a fallback all leave behind.
+        const status = ctl?.status()
+        const observed = status?.observed
+        const current = ctl ? null : detectCurrentModel(projectsDirOverride, tmuxName)
         const keyboard: InlineButton[][] = modelChoices().map(c => {
           const isCur = observed ? matchesModel(c.value, observed) : !!current && c.value !== 'default' && normalizeModelId(c.value) === normalizeModelId(current.id)
           return [{ text: isCur ? `✅ ${c.label}（目前）` : c.label, callback_data: `model:${c.value}${cbSuffix}` }]
         })
-        const curLine = current
-          ? `目前模型：\`${current.id}\`（${current.source}）\n`
-          : ctl ? '目前模型：主對話尚無換模型成功紀錄\n' : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
+        const curLine = status ? modelStatusLines(status.observed, status.desired, status.children)
+          : current ? `目前模型：\`${current.id}\`（${current.source}）\n` : '目前模型：無法判定（尚無本 session 回覆紀錄）\n'
         await replyToTg(
           '🎛️ 點一個模型切換（或手動 `/model <id>`）：\n' +
             curLine +
@@ -1516,11 +1579,16 @@ export async function forwardSharedTuiSlash(
 }
 
 /** The name may already belong to the wrapper's replacement when a take restart retries. */
-async function stopTuiForRestart(exactSession: boolean, retryPid?: number): Promise<string> {
+async function stopTuiForRestart(retryPid?: number): Promise<string> {
   if (retryPid === undefined) {
-    const target = exactSession ? '=' + TMUX_SESSION : TMUX_SESSION
+    // Step 1: kill tmux session — this triggers wrapper's "session does
+    // not exist" branch and forces start_claude on next monitor tick. The exact target (=name) never matches a sibling.
+    const target = '=' + TMUX_SESSION
     const kill = await runCommand(['tmux', 'kill-session', '-t', target])
-    if (exactSession && kill.exitCode !== 0) throw new Error(`tmux kill-session ${target} failed (${kill.exitCode}): ${kill.stderr.trim()}`)
+    // A missing session already needs a respawn. Other errors mean the live TUI may still be running.
+    if (kill.exitCode !== 0 && !/can't find session|no server running|error connecting to .*No such file or directory/i.test(kill.stderr)) {
+      throw new Error(`tmux kill-session ${target} failed (${kill.exitCode}): ${kill.stderr.trim()}`)
+    }
     return `tmux kill: ${kill.exitCode}`
   }
   if (!Number.isSafeInteger(retryPid) || retryPid <= 1 || retryPid === process.pid) throw new Error(`invalid main PID: ${retryPid}`)
@@ -1564,9 +1632,11 @@ async function stopTuiForRestart(exactSession: boolean, retryPid?: number): Prom
  * window. Net: -k was strictly worse than letting the running wrapper's
  * own tick pick up the dead session.
  */
-export async function restartClaudeTUI(exactSession = false, retryPid?: number): Promise<string> {
-  if (!TMUX_SESSION) throw new Error('CHANNEL_BOT_TMUX_SESSION is not set — no TUI to restart')
-  const stopped = await stopTuiForRestart(exactSession, retryPid)
+// deliberate=false (v2 take: lanes-main's own stuck / usage-limit recovery, retried against the lingering PID): no person asked, the end is not marked asked
+export async function restartClaudeTUI(source?: ClearHooks['command'], retryPid?: number, deliberate = true): Promise<string> {
+  if (!TMUX_SESSION.trim()) throw Error('未設定主對話 tmux session')
+  if (deliberate) markDeliberateRestart(source)
+  const stopped = await stopTuiForRestart(retryPid)
   const action = retryPid === undefined ? 'TUI tmux session closed' : 'TUI restart'
   // A manual /restart also checks the wrapper when its old session was already gone.
 
@@ -2176,7 +2246,8 @@ export async function handleControlSlash(
   const args = rest.join(' ').trim()
   if (!isControlEnabled() && !(cmd === '/model' && args && mainModel)) {
     if (cmd !== '/model' || !mainModel) return false
-    await replyToTg(withModelRetry('沒送：找不到主對話 tmux pane', args))
+    // Only a bare /model reaches here (no tmux pane configured, so no picker to show).
+    await replyToTg('用法：/model <模型代號>，例如 /model claude-fable-5-2')
     return true
   }
 
@@ -2197,8 +2268,7 @@ export async function handleControlSlash(
   // ---- Phase 2: system-level control ------------------------------------
   if (cmd === '/restart') {
     await tryRun('restart claude TUI', async () => {
-      markDeliberateRestart(hooks?.command)
-      const how = await restartClaudeTUI()
+      const how = await restartClaudeTUI(hooks?.command)
       await replyToTg(`🔁 restarting — tmux session 已砍，${how}。TUI 回線約 30–60s（監控 tick + 啟動等待）。`)
     })
     return true

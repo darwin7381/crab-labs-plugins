@@ -1,9 +1,11 @@
 import { WaitButtonUnavailable, type ControlWait } from './control-wait.ts'
-import { expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { expect, setSystemTime, test } from 'bun:test'
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { tmpdir } from 'node:os'
 import { MainModelControl, modelScreen } from './model-control.ts'
+import { Registry } from './onsen-status.ts'
 import { MainModelTranscript } from './model-transcript.ts'
 import { MainPaneBinding, stripAnsi, type Snap } from './pane-look.ts'
 
@@ -12,24 +14,193 @@ const snap = (ansi: string): Snap => ({ cmd: '2.1.332', path: '.', inMode: false
 const idle = snap(fixture('cc-02-idle.ansi')), draft = snap(fixture('cc-03-typed.ansi')), limit = snap(fixture('lab-limit-options-menu.txt'))
 const confirm = (label: string) => snap(fixture('yes-no-confirm-2.txt').replaceAll('Opus 5', label))
 
-function setup(capture?: (mainSession: string) => Snap | null, scope?: () => () => string) {
+function setup(capture?: (mainSession: string) => Snap | null, scope?: () => () => string, idleMs = 2000, tries = 1) {
   const dir = mkdtempSync(join(tmpdir(), 'tg-model-')), manifest = join(dir, '.cc-agent.json'), path = join(dir, 'main.jsonl')
   writeFileSync(path, '')
   writeFileSync(manifest, JSON.stringify({ model: 'sonnet', model_override: 'previous' }))
   const transcript = new MainModelTranscript(manifest, 'bot', path, e => { throw e })
-  const keys: string[] = [], messages: string[] = []
-  const ctx = { pid: 101, sessionId: 'main', pane: idle, bound: true, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
+  const keys: string[] = [], messages: string[] = [], restarts: Array<string | undefined> = []
+  const ctx = { pid: 101, sessionId: 'main', pane: idle, bound: true, unidentified: false, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
   const record = (label: string, at = new Date(Date.now() + 1)) => {
     const texts = ['<command-name>/model</command-name>', '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>']
     for (const content of texts) appendFileSync(join(dir, ctx.sessionId + '.jsonl'), JSON.stringify({ sessionId: ctx.sessionId, type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
   }
-  const ctl = new MainModelControl({ main: () => ctx.bound ? { pid: ctx.pid, sessionId: ctx.sessionId, transcript: join(dir, ctx.sessionId + '.jsonl'), busy: ctx.busy } : null, look: async main => capture ? capture(main.sessionId) : ctx.pane,
+  const ctl = new MainModelControl({ main: () => ctx.unidentified ? 'unidentified' : ctx.bound ? { pid: ctx.pid, sessionId: ctx.sessionId, transcript: join(dir, ctx.sessionId + '.jsonl'), busy: ctx.busy } : null, look: async main => capture ? capture(main.sessionId) : ctx.pane,
     type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
-    scope, key: async (p, ...k) => { expect(p).toBe('%7'); keys.push(...k); k.forEach(ctx.press) }, idleMs: 2000, verifyMs: 600 }, transcript)
+    restart: async () => { restarts.push(override()) },
+    scope, key: async (p, ...k) => { expect(p).toBe('%7'); keys.push(...k); k.forEach(ctx.press) }, idleMs, verifyMs: 600, pollMs: 10, tries, retryDelayMs: 10 }, transcript)
   const request = async (target = 'opus') => messages.push(await ctl.request(target))
   const override = () => JSON.parse(readFileSync(manifest, 'utf8')).model_override
-  return { ctx, ctl, keys, messages, record, request, override, path }
+  return { ctx, ctl, keys, messages, restarts, record, request, override, path }
 }
+
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const away = (value: string) => '主對話現在不在（正在重開），起來後自動換成 ' + value + '，做完回報'
+const remembered = (value: string) => expect.stringMatching(new RegExp('^主對話等了 .+都沒起來，已記下：開起來就用 ' + esc(value) + '$'))
+
+const saved = (value: string) => expect.stringMatching(new RegExp('^已記下：' + esc(value) + '（之後重開也會用）。直接換沒成功（.+）；它還在跑這個回合，沒替它重開。$'))
+const resultText = (result: Awaited<ReturnType<MainModelControl['command']>>) => typeof result === 'string' ? result : result.text
+
+const kept = (value: string) => expect.stringMatching(new RegExp('^已記下：' + esc(value) + '（開起來就用）。直接換沒成功（.+），沒替它重開。$'))
+const restarted = (value: string) => expect.stringMatching(new RegExp('^直接換沒成功（.+），已強制重開：開起來就用 ' + esc(value) + '$'))
+
+for (const state of ['unregistered', 'dead registration', 'shell'] as const) {
+  test(`an offline model selection sets or clears the override with one receipt (${state})`, async () => {
+    const registry = new Registry({ dir: '', workspace: '/workspace', transcripts: () => null, connected: () => false, alive: () => false })
+    registry.files = () => ({ entries: [{ sessionId: 'main', pid: 101, kind: 'interactive', cwd: '/workspace', status: 'idle' }], bad: [], unsettled: new Set() })
+    const f = setup(undefined, undefined, 5)
+    if (state === 'shell') f.ctx.pane = { ...idle, cmd: 'zsh' }
+    else if (state === 'dead registration') {
+      const main = registry.lookupModelMain('main', new Set([101]))
+      expect(main).toBeNull()
+      f.ctx.bound = !!main
+    } else f.ctx.bound = false
+    for (const [value, override] of [['claude-opus-5-5[1m]', 'claude-opus-5-5[1m]'], ['sonnet', undefined]] as const) {
+      const replies: string[] = []
+      replies.push(resultText(await f.ctl.command('/model ' + value, async text => { replies.push(text) })))
+      expect(replies).toEqual([away(value), remembered(value)])
+      expect(f.restarts).toEqual([])
+      expect(f.override()).toBe(override)
+      expect(f.keys).toEqual([])
+    }
+  })
+}
+
+test('disconnection or a new PID during the first capture can still save the selection', async () => {
+  for (const state of ['disconnected', 'restarted']) {
+    let first = true
+    const f = setup(() => {
+      if (first) {
+        first = false
+        if (state === 'disconnected') f.ctx.bound = false
+        else f.ctx.pid++
+        return idle
+      }
+      return { ...idle, cmd: 'zsh' }
+    }, undefined, 5)
+    f.messages.push(resultText(await f.ctl.command('/model haiku', async text => { f.messages.push(text) })))
+    expect(f.messages).toEqual([away('haiku'), remembered('haiku')])
+    expect(f.keys).toEqual([])
+    expect(f.override()).toBe('haiku')
+  }
+})
+
+test('a session changing to an unreadable pane during the first capture keeps the saved selection and is not restarted', async () => {
+  const f = setup(session => {
+    if (session === 'main') { f.ctx.sessionId = 'cleared'; return idle }
+    return null
+  })
+  await f.request()
+  expect(f.messages).toEqual([kept('opus')])
+  expect(f.restarts).toEqual([])
+  expect(f.override()).toBe('opus')
+  expect(f.keys).toEqual([])
+})
+
+test('an absent main is waited for, told once, and switched when it is back (Joey TG 8725)', async () => {
+  const f = setup()
+  f.ctx.bound = false
+  f.ctx.send = () => f.record('Opus 5.5')
+  const notices: string[] = []
+  const done = f.ctl.command('/model claude-opus-5-5', async text => { notices.push(text) })
+  await Bun.sleep(60)
+  expect(f.override()).toBe('claude-opus-5-5') // saved before anything else
+  expect(f.keys).toEqual([])
+  f.ctx.bound = true
+  expect(await done).toBe('✅ 主對話已切換為 claude-opus-5-5')
+  expect(notices).toEqual([away('claude-opus-5-5')])
+  expect(f.keys).toEqual(['/model claude-opus-5-5', 'Enter'])
+  expect(f.restarts).toEqual([])
+})
+
+test('an absent main gets /clear run when it is back, not a failure', async () => {
+  const f = setup()
+  f.ctx.bound = false
+  f.ctx.send = () => clearInto(f)
+  const notices: string[] = []
+  const done = f.ctl.command('/clear', async text => { notices.push(text) })
+  await Bun.sleep(60)
+  f.ctx.bound = true
+  expect(await done).toBe('✅ 主對話已清除')
+  expect(notices).toEqual(['主對話現在不在（正在重開），起來後自動執行 /clear，做完回報'])
+  expect(f.keys).toEqual(['/clear', 'Enter'])
+})
+
+test('two live candidates or an unreadable registered pane keep the saved model without a restart (the supervisor starts it)', async () => {
+  const registry = new Registry({ dir: '', workspace: '/workspace', transcripts: () => null, connected: () => true, alive: () => true })
+  registry.files = () => ({ entries: [101, 102].map(pid => ({ pid, sessionId: String(pid), kind: 'interactive', cwd: '/workspace', status: 'idle' })), bad: [], unsettled: new Set() })
+  for (const peers of [new Set([101, 102]), new Set<number>()]) {
+    const main = registry.lookupModelMain(null, peers)
+    expect(main).toBe('unidentified')
+    for (const unidentified of [main === 'unidentified', false]) {
+      const f = setup(() => null, undefined, 50)
+      f.ctx.unidentified = unidentified
+      const replies: string[] = []
+      replies.push(resultText(await f.ctl.command('/model opus', async text => { replies.push(text) })))
+      expect(replies).toEqual([away('opus'), kept('opus')])
+      expect(f.restarts).toEqual([])
+      expect(f.override()).toBe('opus')
+      expect(f.keys).toEqual([])
+    }
+  }
+})
+
+test('the connector saves the selection before looking at a live pane', async () => {
+  const observed: string[] = []
+  const f = setup(() => { observed.push(f.override()); return draft })
+  await f.request('haiku')
+  expect(observed).toEqual(['haiku', 'haiku'])
+  expect(f.keys).toEqual([])
+  expect(f.restarts).toEqual([]) // a draft is a person's; nothing was typed, so no restart
+})
+
+test('a mismatched manifest still permits a transcript-confirmed switch and warns about restart', async () => {
+  const f = setup()
+  writeFileSync(join(f.path, '..', '.cc-agent.json'), JSON.stringify({ tmux_session: 'other', model_override: 'previous' }))
+  f.ctx.send = () => f.record('Haiku 5.5')
+  await f.request('haiku')
+  expect(f.messages).toEqual(['✅ 主對話已切換為 claude-haiku-5-5（設定檔沒寫進去：主對話的 .cc-agent.json 不符，重開後會回到原本的模型）'])
+  expect(f.keys).toEqual(['/model haiku', 'Enter'])
+  expect(f.restarts).toEqual([])
+  expect(f.override()).toBe('previous')
+})
+
+test('a malformed manifest and a blocked input report both causes', async () => {
+  const f = setup()
+  f.ctx.pane = draft
+  const path = join(f.path, '..', '.cc-agent.json')
+  writeFileSync(path, '{')
+  await f.request('haiku')
+  expect(f.messages).toEqual([expect.stringMatching(/^沒換成：設定檔寫不進去（.+），也沒辦法直接換：輸入框已有文字$/)])
+  expect(f.keys).toEqual([])
+  expect(f.restarts).toEqual([])
+  expect(readFileSync(path, 'utf8')).toBe('{')
+})
+
+test('a model picker tap with a missing manifest and absent main gets one reply and zero restarts', async () => {
+  const session = process.env.CHANNEL_BOT_TMUX_SESSION
+  process.env.CHANNEL_BOT_TMUX_SESSION = 'picker-test'
+  try {
+    const control = await import('./channel-bot-control.ts?missing-picker-manifest') as typeof import('./channel-bot-control.ts')
+    const f = setup(), path = join(f.path, '..', '.cc-agent.json')
+    unlinkSync(path)
+    let restarts = 0
+    control.configureMainModel(() => null, new MainPaneBinding('picker-test'), path, e => { throw e }, async () => { restarts++; return 'test restart' }, { idleMs: 50, pollMs: 5 })
+    const buttons: string[] = []
+    await control.handleControlSlash('/model', '', async (_text, options) => {
+      for (const row of options?.keyboard ?? []) buttons.push(...row.map(button => button.callback_data))
+    })
+    expect(buttons.length).toBeGreaterThanOrEqual(2)
+    expect(await control.handleCallbackData(buttons[1]!, '', async text => { f.messages.push(text) })).toBe(true)
+    for (let i = 0; i < 100 && f.messages.length < 2; i++) await Bun.sleep(10) // the result follows the notice
+    expect(f.messages).toEqual([expect.stringMatching(/^主對話現在不在（正在重開），起來後自動換成 .+，做完回報$/),
+      expect.stringMatching(/^沒換成：設定檔寫不進去（.*ENOENT.*），也沒辦法直接換：主對話等了 .+都沒起來$/)])
+    expect(restarts).toBe(0)
+  } finally {
+    if (session === undefined) delete process.env.CHANNEL_BOT_TMUX_SESSION
+    else process.env.CHANNEL_BOT_TMUX_SESSION = session
+  }
+})
 
 test('a passive watch and TG arriving on the limit share the one stop, then type once at the empty prompt', async () => {
   const f = setup()
@@ -40,23 +211,6 @@ test('a passive watch and TG arriving on the limit share the one stop, then type
   expect(f.keys).toEqual(['Enter', '/model opus', 'Enter'])
   expect(f.messages).toEqual(['✅ 主對話已切換為 claude-opus-5-5'])
   expect(f.override()).toBe('claude-opus-5-5')
-})
-
-test('after one busy notice a draft, a menu or a lost main ends the request without typing', async () => {
-  for (const next of [draft, snap(fixture('cc-05-model.ansi')), null]) {
-    const f = setup(); f.ctx.busy = true
-    const done = f.ctl.command('/model opus', async (msg, wait) => {
-      expect(msg).toBe('正在換成 opus，正在等這個回合結束'); expect(wait).toBeDefined()
-    }).then(msg => f.messages.push(msg))
-    await Bun.sleep(50)
-    if (next) f.ctx.pane = next
-    else f.ctx.bound = false
-    f.ctx.busy = false
-    await done
-    expect(f.keys).toEqual([])
-    expect(f.messages).toEqual([expect.stringContaining(next ? '沒送' : '沒換成')])
-    expect(f.override()).toBe('previous')
-  }
 })
 
 test('only a dialog naming the requested model is confirmed, once even when it stays up', async () => {
@@ -72,17 +226,18 @@ test('only a dialog naming the requested model is confirmed, once even when it s
     g.ctx.send = () => { g.ctx.pane = pane }
     await g.request()
     expect(g.keys).toEqual(['/model opus', 'Enter'])
-    expect(g.messages).toEqual([expect.stringContaining('沒換成')])
+    expect(g.messages).toEqual([restarted('opus')])
   }
 })
 
-test('an older matching record and a fresh screen echo cannot confirm or resend a timed out request', async () => {
+test('old matching history and a line in scrollback cannot confirm the switch or replace the saved choice', async () => {
   const f = setup(); f.record('Opus 5.5', new Date(Date.now() - 20)); await f.ctl.poll()
   f.ctx.send = () => { f.ctx.pane = snap('❯ /model opus\n  Set model to Opus 5.5\n' + idle.visibleAnsi); f.record('Haiku 5.5') }
   await f.request()
-  expect(f.messages).toEqual([expect.stringContaining('沒換成')])
+  expect(f.messages).toEqual([restarted('opus')])
   expect(f.keys).toEqual(['/model opus', 'Enter'])
-  expect(f.override()).toBe('claude-haiku-5-5')
+  expect(f.restarts).toEqual(['opus'])
+  expect(f.override()).toBe('opus')
 })
 
 test('a preexisting confirm or tmux copy mode never receives a key', async () => {
@@ -100,8 +255,8 @@ test('restoring an old matching transcript record after submission cannot produc
   f.ctx.send = () => f.record('Opus 5.5', new Date('2020-01-01'))
   await f.request()
   expect(f.keys).toEqual(['/model opus', 'Enter'])
-  expect(f.messages).toEqual([expect.stringContaining('沒換成')])
-  expect(f.override()).toBe('previous')
+  expect(f.messages).toEqual([restarted('opus')])
+  expect(f.override()).toBe('opus')
 })
 
 test('fresh success from the same main after inode replacement confirms the submitted command', async () => {
@@ -122,7 +277,7 @@ test('startup never sends keys, including on a real quota menu and old options a
   }
   const f = setup(); f.ctx.pane = help; await f.request()
   expect(f.keys).toEqual([])
-  expect(f.messages.at(-1)).toContain('Help')
+  expect(f.messages.at(-1)).toEqual(kept('opus'))
   f.ctx.bound = false
   expect(await f.ctl.dismissLimit()).toBe('unbound')
 })
@@ -136,24 +291,66 @@ test('box drawing in a draft, wrapped or visibly truncated model choices never r
     const g = setup(); g.ctx.send = () => { g.ctx.pane = snap(s) }
     await g.request()
     expect(g.keys).toEqual(['/model opus','Enter'])
-    expect(g.messages.at(-1)).toContain('沒換成')
+    expect(g.messages.at(-1)).toEqual(restarted('opus'))
   }
 })
 
-test('a queued /clear while busy follows the new transcript and sends once when idle', async () => {
+test('/model is typed into a running turn at once after its receipt, the turn keeps running', async () => {
   const f = setup()
   f.ctx.busy = true
   f.ctx.send = () => f.record('Fable 5.2')
-  const done = f.request('claude-fable-5-2')
-  await Bun.sleep(50)
-  f.ctx.sessionId = 'cleared'
-  await Bun.sleep(450)
-  expect(f.keys).toEqual([])
-  f.ctx.busy = false
-  await done
+  const notices: string[] = []
+  const result = await f.ctl.command('/model claude-fable-5-2', async text => { notices.push(text) })
+  expect(result).toBe('✅ 主對話已切換為 claude-fable-5-2')
+  expect(notices).toEqual(['正在換成 claude-fable-5-2'])
   expect(f.keys).toEqual(['/model claude-fable-5-2', 'Enter'])
-  expect(f.messages).toEqual(['✅ 主對話已切換為 claude-fable-5-2'])
+  expect(f.restarts).toEqual([])
   expect(f.override()).toBe('claude-fable-5-2')
+})
+
+test('/model goes in even when other messages are queued in the running turn', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  f.ctx.pane = queued('look at this')
+  f.ctx.send = () => f.record('Fable 5.2')
+  expect(await f.ctl.command('/model ' + fable, async () => {})).toBe('✅ 主對話已切換為 ' + fable)
+  expect(f.keys).toEqual(['/model ' + fable, 'Enter']) // never Esc: the running turn is not cut
+})
+
+test('a failed attempt is reported and tried again, then succeeds', async () => {
+  const f = setup(undefined, undefined, 2000, 3)
+  let attempts = 0
+  f.ctx.send = () => { if (++attempts === 2) f.record('Opus 5.5') }
+  const notices: string[] = []
+  const result = await f.ctl.command('/model opus', async text => { notices.push(text) })
+  expect(result).toBe('✅ 主對話已切換為 claude-opus-5-5')
+  expect(attempts).toBe(2)
+  expect(notices).toEqual(['正在換成 opus', expect.stringMatching(/^第 1 次沒成功（.+），自己再試一次$/)]) // one receipt per request
+  expect(f.restarts).toEqual([])
+})
+
+test('a draft in the input box is not retried and gets no restart while busy', async () => {
+  const f = setup(undefined, undefined, 2000, 3)
+  f.ctx.busy = true
+  f.ctx.pane = draft
+  const notices: string[] = []
+  const result = await f.ctl.command('/model opus', async text => { notices.push(text) })
+  expect(result).toEqual(saved('opus'))
+  expect(notices).toEqual(['正在換成 opus'])
+  expect(f.keys).toEqual([])
+  expect(f.restarts).toEqual([])
+})
+
+test('a busy main whose switch never shows proof keeps the saved choice and is not restarted', async () => {
+  const f = setup(undefined, undefined, 2000, 2)
+  f.ctx.busy = true
+  const notices: string[] = []
+  const result = await f.ctl.command('/model opus', async text => { notices.push(text) })
+  expect(result).toEqual(expect.stringMatching(/^已記下：opus（之後重開也會用）。直接換 2 次都沒成功（.+）；它還在跑這個回合，沒替它重開。$/))
+  expect(notices).toEqual(['正在換成 opus', expect.stringMatching(/^第 1 次沒成功/)])
+  expect(f.keys).toEqual(['/model opus', 'Enter', '/model opus', 'Enter'])
+  expect(f.restarts).toEqual([])
+  expect(f.override()).toBe('opus')
 })
 
 test('a session change during capture rechecks the new screen before typing', async () => {
@@ -167,25 +364,8 @@ test('a session change during capture rechecks the new screen before typing', as
   await f.request()
   expect(sessions).toEqual(['main', 'cleared', 'cleared']) // recheck after delivering the receipt
   expect(f.keys).toEqual([])
-  expect(f.messages[0]).toContain('輸入框已有文字')
+  expect(f.messages[0]).toEqual(kept('opus'))
 })
-
-for (const change of ['pid', 'pane'] as const) {
-  test(`a different ${change} during the wait stops the request before typing`, async () => {
-    const f = setup()
-    f.ctx.busy = true
-    const done = f.request()
-    await Bun.sleep(50)
-    if (change === 'pid') f.ctx.pid++
-    else f.ctx.pane = { ...idle, paneId: '%8' }
-    f.ctx.busy = false
-    await done
-    expect(f.messages[0]).toContain(change === 'pid' ? '沒換成：主對話已重開' : '沒換成：主對話換成另一個 tmux pane')
-    expect(f.messages[0]).toEndWith('請再送一次 `/model opus`')
-    expect(f.keys).toEqual([])
-    expect(f.override()).toBe('previous')
-  })
-}
 
 test('verification after /clear reads only the new session and never sends /model again', async () => {
   for (const newProof of [true, false]) {
@@ -196,9 +376,9 @@ test('verification after /clear reads only the new session and never sends /mode
       if (newProof) f.record('Opus 5.5')
     }
     await f.request()
-    expect(f.messages[0]).toContain(newProof ? '✅ 主對話已切換為 claude-opus-5-5' : '沒換成')
+    expect(f.messages[0]).toEqual(newProof ? '✅ 主對話已切換為 claude-opus-5-5' : restarted('opus'))
     expect(f.keys).toEqual(['/model opus', 'Enter'])
-    expect(f.override()).toBe(newProof ? 'claude-opus-5-5' : 'previous')
+    expect(f.override()).toBe(newProof ? 'claude-opus-5-5' : 'opus')
   }
 })
 
@@ -211,9 +391,9 @@ test('a restarted TUI or a different pane cannot verify even a matching record f
       else f.ctx.pane = { ...idle, paneId: '%8' }
     }
     await f.request()
-    expect(f.messages[0]).toContain('沒換成')
+    expect(f.messages[0]).toEqual(restarted('opus'))
     expect(f.keys).toEqual(['/model opus', 'Enter'])
-    expect(f.override()).toBe('previous')
+    expect(f.override()).toBe('opus')
   }
 })
 
@@ -223,11 +403,11 @@ test('synchronized input refuses before the receipt or before a later confirmati
   await f.request()
   expect(await f.ctl.dismissLimit()).toBe('synchronized')
   expect(f.keys).toEqual([])
-  expect(f.messages).toEqual(['這一格開著同步輸入，沒送\n請再送一次 `/model opus`'])
+  expect(f.messages).toEqual([kept('opus')])
   const g = setup()
   g.ctx.send = () => { g.ctx.pane = { ...confirm('Opus 5.5'), synchronized: true } }
   await g.request()
-  expect(g.messages).toEqual(['這一格開著同步輸入，沒送\n請再送一次 `/model opus`'])
+  expect(g.messages).toEqual([restarted('opus')])
   expect(g.keys).toEqual(['/model opus', 'Enter'])
 })
 
@@ -241,24 +421,6 @@ function enqueue(f: ReturnType<typeof setup>, cmd: string) {
   appendFileSync(f.path, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', sessionId: 'main', content: cmd }) + '\n')
 }
 
-test('forcing a waiting model types once and sends the native chord only after its queue appears', async () => {
-  const f = setup(), notices: string[] = []
-  f.ctx.busy = true
-  f.ctx.send = cmd => enqueue(f, cmd)
-  f.ctx.press = k => { if (k === 'C-s') f.record('Fable 5.2') }
-  let button: ControlWait | undefined
-  const result = await f.ctl.command('/model claude-fable-5-2', async (text, wait) => {
-    notices.push(text); button = wait
-    expect(f.keys).toEqual([])
-    expect(wait!.press()).toBe(true)
-    expect(wait!.press()).toBe(false)
-  })
-  expect(notices).toEqual(['正在換成 claude-fable-5-2，正在等這個回合結束'])
-  expect(result).toBe('✅ 主對話已切換為 claude-fable-5-2')
-  expect(f.keys).toEqual(['/model claude-fable-5-2', 'Enter', 'C-x', 'C-s'])
-  expect(button!.press()).toBe(false)
-})
-
 test('2.1.332 can show a mid-turn model toast without a queue or transcript receipt', async () => {
   const f = setup(), target = 'claude-fable-5-2'
   f.ctx.busy = true
@@ -266,18 +428,66 @@ test('2.1.332 can show a mid-turn model toast without a queue or transcript rece
   const toast = 'Set model to Fable 5.2 and saved as your default for new sessions'
   f.ctx.press = () => {
     f.ctx.pane = snap([toast, '─'.repeat(70), '❯ ', '─'.repeat(70), 'esc to interrupt'].join('\n'))
-    appendFileSync(f.path, JSON.stringify({ type: 'assistant', sessionId: 'main', timestamp: new Date().toISOString(),
-      message: { model: target, content: [] } }) + '\n')
   }
-  const result = await f.ctl.command('/model ' + target, async (_text, wait) => { wait!.press() })
-  expect(result).toContain('沒換成')
-  expect(result).toContain(toast)
+  const result = await f.ctl.command('/model ' + target, async (_text, wait) => { expect(wait).toBeUndefined() })
+  expect(result).toBe('✅ 主對話已切換為 ' + target)
+  expect(f.restarts).toEqual([])
+  expect(readFileSync(f.path, 'utf8')).toBe('')
   expect(f.keys).toEqual(['/model ' + target, 'Enter', 'Enter'])
-  expect(f.override()).toBe('previous')
+  expect(f.override()).toBe(fable)
 })
 
 const fable = 'claude-fable-5-2'
 const modelToast = 'Set model to Fable 5.2 and saved as your default for new sessions'
+
+test('only a new matching toast from the submitted session confirms the model', async () => {
+  const toast = (text: string) => snap([text, '─'.repeat(70), '❯ ', '─'.repeat(70)].join('\n'))
+  for (const state of ['idle', 'stale', 'wrong session', 'wrong model']) {
+    const f = setup()
+    if (state === 'stale') f.ctx.pane = toast(modelToast)
+    f.ctx.send = () => {
+      expect(f.override()).toBe(fable)
+      if (state === 'wrong session') f.ctx.sessionId = 'cleared'
+      f.ctx.pane = toast(state === 'wrong model' ? 'Set model to Opus 5.5' : modelToast)
+    }
+    await f.request(fable)
+    expect(f.messages).toEqual([state === 'idle' ? '✅ 主對話已切換為 ' + fable : restarted(fable)])
+    expect(f.restarts).toEqual(state === 'idle' ? [] : [fable])
+  }
+})
+
+test('an identical toast is neutral until a second matching line appears after typing', async () => {
+  const toast = (output: string) => snap([output, '─'.repeat(70), '❯ ', '─'.repeat(70)].join('\n'))
+  let postTypeReads = 0
+  const f = setup(() => {
+    if (!f.keys.length) return toast(modelToast)
+    return toast(++postTypeReads === 1 ? modelToast : [modelToast, '❯ /model ' + fable, modelToast].join('\n'))
+  })
+  await f.request(fable)
+  expect(postTypeReads).toBe(2)
+  expect(f.messages).toEqual(['✅ 主對話已切換為 ' + fable])
+  expect(f.restarts).toEqual([])
+})
+
+test('a new command/receipt pair can replace an identical old toast on a full pane', async () => {
+  const toast = (output: string) => snap([output, '─'.repeat(70), '❯ ', '─'.repeat(70)].join('\n'))
+  const f = setup()
+  f.ctx.pane = toast(modelToast)
+  f.ctx.send = command => { f.ctx.pane = toast('❯ ' + command + '\n' + modelToast) }
+  await f.request(fable)
+  expect(f.messages).toEqual(['✅ 主對話已切換為 ' + fable])
+  expect(f.restarts).toEqual([])
+})
+
+test('exposing an older toast as the last line after submission still needs fresh proof', async () => {
+  const toast = (output: string) => snap([output, '─'.repeat(70), '❯ ', '─'.repeat(70)].join('\n'))
+  const f = setup()
+  f.ctx.pane = toast(modelToast + '\nold output')
+  f.ctx.send = () => { f.ctx.pane = toast(modelToast) }
+  await f.request(fable)
+  expect(f.messages).toEqual([restarted(fable)])
+  expect(f.restarts).toEqual([fable])
+})
 
 function modelExchange(path: string, model: string, ref: string, at: number, sid = 'main') {
   const append = (r: object) => appendFileSync(path, JSON.stringify({ sessionId: sid, ...r }) + '\n')
@@ -286,50 +496,38 @@ function modelExchange(path: string, model: string, ref: string, at: number, sid
     timestamp: new Date(Math.max(at, Date.now())).toISOString() })
 }
 
-test('the mid-tool button waits for the next main request and its own assistant, and restores the machine default', async () => {
+test('a mid-turn /model is confirmed by its toast and the machine default is restored', async () => {
   const f = setup()
-  const dir = mkdtempSync(join(tmpdir(), 'send-now-settings-')), settings = join(dir, 'settings.json')
+  const dir = mkdtempSync(join(tmpdir(), 'mid-turn-settings-')), settings = join(dir, 'settings.json')
   writeFileSync(settings, JSON.stringify({ model: 'opus', theme: 'dark' }))
   const config = process.env.CLAUDE_CONFIG_DIR, scope = process.env.CHANNEL_BOT_MODEL_SCOPE
   process.env.CLAUDE_CONFIG_DIR = dir
   process.env.CHANNEL_BOT_MODEL_SCOPE = 'session'
   try {
-    const { configureMainModel, forwardSharedTuiSlash } = await import('./channel-bot-control.ts?send-now-default') as typeof import('./channel-bot-control.ts')
+    const { configureMainModel, forwardSharedTuiSlash } = await import('./channel-bot-control.ts?mid-turn-default') as typeof import('./channel-bot-control.ts')
     const binding = new MainPaneBinding('')
     const keys: string[] = []
     binding.look = async () => f.ctx.pane
-    const confirmed = Promise.withResolvers<void>()
     binding.sendKeys = async (_id, ...k) => {
       keys.push(...k)
       if (k[0] === '/model ' + fable) f.ctx.pane = confirm('Fable 5.2')
       else {
+        // Claude Code 2.1.332: Enter on the dialog saves the machine default and shows the toast; the turn runs on.
         writeFileSync(settings, JSON.stringify({ model: fable, theme: 'light' }))
-        f.ctx.pane = snap([modelToast, '─'.repeat(70), '❯ ', '─'.repeat(70), 'esc to interrupt'].join('\n'))
-        confirmed.resolve()
+        f.ctx.pane = snap([modelToast, '─'.repeat(70), '❯ ', '─'.repeat(70), 'esc to interrupt'].join('\n'))
       }
     }
-    const model = configureMainModel(() => ({ pid: 101, paneId: '%7', sessionId: 'main', transcript: f.path, busy: true }),
+    configureMainModel(() => ({ pid: 101, paneId: '%7', sessionId: 'main', transcript: f.path, busy: true }),
       binding, join(f.path, '..', '.cc-agent.json'), e => { throw e })
-    const staleReply = modelExchange(f.path, fable, 'in-flight', Date.now() - 1000)
-    const result = Promise.withResolvers<string>()
     const replies: string[] = []
     await forwardSharedTuiSlash('/model ' + fable, process.env.CHANNEL_BOT_TMUX_SESSION ?? '', async (text, opts) => {
+      expect(opts?.wait).toBeUndefined()
       replies.push(text)
-      if (!opts?.wait) { result.resolve(text); return }
-      expect(opts.keyboard).toEqual([[{ text: '⚡ 立即執行', callback_data: 'control-now' }]])
-      expect(opts.wait.press()).toBe(true)
     })
-    await confirmed.promise
-    staleReply()
-    const reply = modelExchange(f.path, fable, 'after-button', Date.now() + 1)
-    await Bun.sleep(240)
-    expect(replies).toEqual(['正在換成 ' + fable + '，正在等這個回合結束'])
-    expect(f.override()).toBe('previous')
-    reply()
-    expect(await result.promise).toBe('✅ 主對話已切換為 ' + fable)
+    for (let i = 0; i < 100 && replies.length < 2; i++) await Bun.sleep(10)
+    expect(replies).toEqual(['正在換成 ' + fable, '✅ 主對話已切換為 ' + fable])
     expect(keys).toEqual(['/model ' + fable, 'Enter', 'Enter'])
     expect(f.override()).toBe(fable)
-    expect((await model.current())?.id).toBe(fable)
     expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ model: 'opus', theme: 'light' })
   } finally {
     if (config === undefined) delete process.env.CLAUDE_CONFIG_DIR
@@ -339,119 +537,73 @@ test('the mid-tool button waits for the next main request and its own assistant,
   }
 })
 
-test('when the tool ends naturally the native receipt confirms the switch and retires the button', async () => {
+test('a running turn gets /model with a plain receipt, no button', async () => {
   const f = setup()
   f.ctx.busy = true
   f.ctx.send = () => f.record('Fable 5.2')
-  let button: ControlWait | undefined
-  const result = await f.ctl.command('/model ' + fable, async (_text, wait) => { button = wait; f.ctx.busy = false })
+  const notices: Array<string | undefined> = []
+  const result = await f.ctl.command('/model ' + fable, async (text, wait) => { notices.push(text); expect(wait).toBeUndefined() })
   expect(result).toBe('✅ 主對話已切換為 ' + fable)
+  expect(notices).toEqual(['正在換成 ' + fable])
   expect(f.keys).toEqual(['/model ' + fable, 'Enter'])
-  expect(button!.press()).toBe(false)
 })
 
 test('a matching exchange without a press cannot verify an ordinary /model request', async () => {
   const f = setup()
   f.ctx.send = () => modelExchange(f.path, fable, 'without-press', Date.now() + 1)()
   await f.request(fable)
-  expect(f.messages[0]).toStartWith('沒換成')
-  expect(f.messages[0]).toEndWith('請再送一次 `/model ' + fable + '`')
-  expect(f.override()).toBe('previous')
+  expect(f.messages[0]).toEqual(restarted(fable))
+  expect(f.restarts).toEqual([fable])
+  expect(f.override()).toBe(fable)
 })
 
-for (const change of ['wrong model', 'session', 'pid', 'pane'] as const) {
-  test('a pressed /model requires a resend after ' + change, async () => {
-    const f = setup()
-    f.ctx.busy = true
-    f.ctx.send = () => {
-      if (change === 'session') f.ctx.sessionId = 'cleared'
-      if (change === 'pid') f.ctx.pid++
-      if (change === 'pane') f.ctx.pane = { ...idle, paneId: '%9' }
-      const path = join(f.path, '..', f.ctx.sessionId + '.jsonl'), at = Date.now() + 1
-      modelExchange(path, change === 'wrong model' ? 'claude-opus-5-5' : fable, 'first', at, f.ctx.sessionId)()
-      modelExchange(path, fable, 'later', at + 2, f.ctx.sessionId)()
-    }
-    const result = await f.ctl.command('/model ' + fable, async (_msg, wait) => { wait!.press() })
-    expect(result).toStartWith('沒換成')
-    expect(result).toEndWith('請再送一次 `/model ' + fable + '`')
-    expect(f.keys).toEqual(['/model ' + fable, 'Enter'])
-    expect(f.override()).toBe('previous')
-  })
+function clearInto(f: ReturnType<typeof setup>) {
+  f.ctx.sessionId = 'cleared'
+  const at = new Date().toISOString()
+  const rows = [
+    { type: 'user', uuid: 'cmd', message: { content: '<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>' } },
+    { type: 'system', subtype: 'local_command', level: 'info', parentUuid: 'cmd', content: '<local-command-stdout></local-command-stdout>' },
+  ]
+  writeFileSync(join(f.path, '..', 'cleared.jsonl'), rows.map(r => JSON.stringify({ ...r, timestamp: at, sessionId: 'cleared' })).join('\n') + '\n')
+  f.ctx.pane = idle
+  f.ctx.busy = false
 }
 
-test('an already queued clear sends only the chord and needs the new main transcript’s native output', async () => {
+test('a /clear queued behind a running turn is released with Esc at once and needs the new session’s output', async () => {
   const f = setup()
   f.ctx.busy = true
   f.ctx.send = cmd => enqueue(f, cmd)
-  f.ctx.press = k => {
-    if (k !== 'C-s') return
-    f.ctx.sessionId = 'cleared'
-    const cleared = join(f.path, '..', 'cleared.jsonl')
-    const at = new Date().toISOString()
-    const rows = [
-      { type: 'user', uuid: 'cmd', message: { content: '<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>' } },
-      { type: 'system', subtype: 'local_command', level: 'info', parentUuid: 'cmd', content: '<local-command-stdout></local-command-stdout>' },
-    ]
-    writeFileSync(cleared, rows.map(r => JSON.stringify({ ...r, timestamp: at, sessionId: 'cleared' })).join('\n') + '\n')
-    f.ctx.pane = idle
-  }
-  const result = await f.ctl.command('/clear', async (text, wait) => {
-    expect(text).toBe('/clear 已排隊，正在等這個回合結束')
-    expect(f.keys).toEqual(['/clear', 'Enter'])
-    wait!.press()
-  })
+  f.ctx.press = k => { if (k === 'Escape') clearInto(f) }
+  const notices: string[] = []
+  const result = await f.ctl.command('/clear', async text => { notices.push(text) })
   expect(result).toBe('✅ 主對話已清除')
-  expect(f.keys).toEqual(['/clear', 'Enter', 'C-x', 'C-s'])
+  expect(notices).toEqual([])
+  expect(f.keys).toEqual(['/clear', 'Enter', 'Escape'])
 })
 
-test('a changed pane, draft or a different queue cannot be forced by a late click', async () => {
-  for (const next of [draft, queued('/compact'), { ...idle, synchronized: true }, { ...idle, paneId: '%8' }]) {
-    const f = setup(); f.ctx.busy = true
-    f.ctx.send = cmd => enqueue(f, cmd)
-    const result = await f.ctl.command('/clear', async (_msg, wait) => { f.ctx.pane = next; wait!.press() })
-    expect(f.keys).toEqual(['/clear', 'Enter'])
-    expect(result).not.toContain('✅')
+test('a /clear already waiting in the queue is released, not typed a second time', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  enqueue(f, '/clear')
+  f.ctx.press = k => { if (k === 'Escape') clearInto(f) }
+  expect(await f.ctl.command('/clear', async () => {})).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['Escape'])
+})
+
+test('a /clear queued with other messages (no readable label) still gets Esc after 1.5 s', async () => {
+  const f = setup(undefined, undefined, 4000)
+  f.ctx.busy = true
+  const label = '  ⎿  Queued · ctrl+x ctrl+s to send now'
+  f.ctx.send = () => {
+    f.ctx.pane = snap(['❯ /compact', label, '❯ /clear', label, '✶ Working…', '─'.repeat(70),
+      '\x1b[38;5;246m❯ \x1b[7m\x1b[39mP\x1b[0;2mress up to edit queued messages\x1b[0m', '─'.repeat(70), 'esc to interrupt'].join('\n'))
   }
+  f.ctx.press = k => { if (k === 'Escape') clearInto(f) }
+  expect(await f.ctl.command('/clear', async () => {})).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter', 'Escape'])
 })
 
-test('a second queued message or a re-queued copy invalidates the chord even if the label still matches', async () => {
-  for (const replaced of [false, true]) {
-    const f = setup()
-    f.ctx.busy = true
-    f.ctx.send = cmd => enqueue(f, cmd)
-    const result = await f.ctl.command('/clear', async (_text, wait) => {
-      if (replaced) appendFileSync(f.path, JSON.stringify({ type: 'queue-operation', sessionId: 'main', operation: 'dequeue' }) + '\n')
-      enqueue(f, replaced ? '/clear' : '/compact')
-      f.ctx.pane = queued('/clear')
-      wait!.press()
-    })
-    expect(f.keys).toEqual(['/clear', 'Enter'])
-    expect(result).toContain('沒清掉')
-  }
-})
-
-test('a refused wait button ends an untyped switch and an already queued clear still reports its outcome', async () => {
-  for (const command of ['/model opus', '/clear']) {
-    const f = setup(), messages: string[] = []
-    f.ctx.busy = true
-    f.ctx.send = cmd => enqueue(f, cmd)
-    const result = await f.ctl.command(command, async (text, wait) => {
-      if (wait) throw new WaitButtonUnavailable()
-      messages.push(text)
-      f.ctx.pane = idle
-    })
-    if (command === '/clear') {
-      expect(f.keys).toEqual(['/clear', 'Enter'])
-      expect(messages).toEqual(['無法送出「⚡ 立即執行」按鈕。Claude Code 處理後會回報結果。'])
-      expect(result).toContain('沒清掉')
-    } else {
-      expect(f.keys).toEqual([])
-      expect(result).toBe('沒送：無法送出「⚡ 立即執行」按鈕\n請再送一次 `/model opus`')
-    }
-  }
-})
-
-test('normal turn completion retires the button and types each deferred control once', async () => {
+test('/effort runs in a running turn at once; /codex:setup still waits for the turn with its button', async () => {
   for (const [command, output] of [['/effort high', 'Set effort level to high'], ['/codex:setup --enable-review-gate', 'Review gate enabled']]) {
     const f = setup(); f.ctx.busy = true
     let button: ControlWait | undefined
@@ -465,7 +617,8 @@ test('normal turn completion retires the button and types each deferred control 
     }
     const result = await f.ctl.command(command, async (_text, wait) => { button = wait; f.ctx.busy = false })
     expect(result).toContain('✅')
-    expect(button!.press()).toBe(false)
+    if (command.startsWith('/effort')) expect(button).toBeUndefined()
+    else expect(button!.press()).toBe(false)
     expect(f.keys).toEqual([command, 'Enter'])
   }
 })
@@ -481,30 +634,271 @@ test('an effort confirmation only accepts the level named by that command', asyn
   }
 })
 
-test('failed switches end with the retry command even after a scope warning', async () => {
-  const f = setup(undefined, () => () => '。無法還原整機的模型預設。')
-  f.ctx.send = () => { throw Error('tmux failed') }
+test('restart preserves a scope warning; an invalid argument is refused without a restart', async () => {
+  const f = setup(undefined, () => () => '。無法還原整機的模型預設。', 50)
+  // typed into an idle main and never confirmed: the one case that is restarted
   await f.request('claude-fable-5-2')
-  expect(f.messages[0]).toBe('沒送：tmux failed。無法還原整機的模型預設。\n請再送一次 `/model claude-fable-5-2`')
-  f.ctx.bound = false
+  expect(f.messages[0]).toEqual(expect.stringMatching(/^直接換沒成功（.+），已強制重開：開起來就用 claude-fable-5-2。無法還原整機的模型預設。$/))
+  f.ctx.send = () => { throw Error('tmux failed') }
+  await f.request('haiku') // the keys never went in: kept, not restarted
+  expect(f.messages[1]).toEqual(expect.stringMatching(/^已記下：haiku（開起來就用）。直接換沒成功（.+），沒替它重開。無法還原整機的模型預設。$/))
+  f.ctx.unidentified = true // an unresolved target is waited for, then kept
   await f.request('opus')
-  expect(f.messages[1]).toEndWith('請再送一次 `/model opus`')
+  expect(f.messages[2]).toEqual(kept('opus'))
   await f.request('bad value')
-  expect(f.messages[2]).toBe('沒送：模型代號無效\n請再送一次 `/model <value>`')
+  expect(f.restarts).toEqual([fable])
+  expect(f.override()).toBe('opus')
+  expect(f.messages[3]).toBe('沒送：模型代號無效（bad value）')
 })
 
-test('a connector request refused by an in-flight switch names the command to retry', async () => {
+test('a second connector request while one runs is acknowledged and runs right after it', async () => {
   const control = await import('./channel-bot-control.ts?model-clear') as typeof import('./channel-bot-control.ts')
-  control.configureMainModel(() => null, new MainPaneBinding(''), '', e => { throw e })
+  const f = setup()
+  const binding = new MainPaneBinding('')
+  binding.look = async () => idle
+  let second: Promise<boolean> | undefined
   const replies: string[] = []
-  const finished = Promise.withResolvers<void>()
-  await control.handleControlSlash('/model opus', '', async message => {
-    if (message.startsWith('正在換成')) {
-      await control.handleControlSlash('/model haiku', '', async reply => { replies.push(reply) })
-    } else {
-      finished.resolve()
-    }
-  })
-  await finished.promise
-  expect(replies.at(-1)).toBe('沒送：已有切換進行中（/model opus）\n請再送一次 `/model haiku`')
+  binding.sendKeys = async (_pane, cmd) => {
+    if (cmd === '/model opus' && !second) second = control.handleControlSlash('/model haiku', '', async reply => { replies.push(reply) })
+    f.record(cmd === '/model opus' ? 'Opus 5.5' : 'Haiku 5.5')
+  }
+  control.configureMainModel(() => ({ sessionId: 'main', pid: 101, transcript: f.path }), binding, join(f.path, '..', '.cc-agent.json'), e => { throw e })
+  const first: string[] = []
+  await control.handleControlSlash('/model opus', '', async reply => { first.push(reply) })
+  await second
+  for (let i = 0; i < 100 && replies.length < 3; i++) await Bun.sleep(20)
+  expect(first).toEqual(['正在換成 opus', '✅ 主對話已切換為 claude-opus-5-5'])
+  expect(replies).toEqual(['前一個指令還在做，做完接著做 /model haiku', '正在換成 haiku', '✅ 主對話已切換為 claude-haiku-5-5'])
+})
+
+test('a mid-turn /effort is proven by its toast (2.1.332 writes no transcript record mid-turn)', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  const toast = 'Set effort level to low (saved as your default for new sessions): Quick, straightforward implementation with minimal overhead'
+  f.ctx.send = () => { f.ctx.pane = snap([toast, '─'.repeat(70), '❯ ', '─'.repeat(70), 'esc to interrupt'].join('\n')) }
+  const notices: string[] = []
+  expect(await f.ctl.command('/effort low', async text => { notices.push(text) })).toBe('✅ 已執行 /effort low：' + toast)
+  expect(notices).toEqual(['正在執行 /effort low'])
+  expect(f.keys).toEqual(['/effort low', 'Enter'])
+})
+
+test('a /clear that Esc put back into the input box is submitted once', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  f.ctx.send = cmd => enqueue(f, cmd)
+  f.ctx.press = k => {
+    if (k === 'Escape') { f.ctx.busy = false; f.ctx.pane = snap(fixture('cc-03-typed.ansi').replace('hello there', '/clear')) }
+    if (k === 'Enter') clearInto(f)
+  }
+  expect(await f.ctl.command('/clear', async () => {})).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter', 'Escape', 'Enter'])
+})
+
+test('a main that comes back on the requested model (supervisor launched it with the saved choice) is confirmed without keys', async () => {
+  const f = setup()
+  f.ctx.bound = false
+  const launchedWith = new Map<number, string>()
+  ;(f.ctl as any).io.launched = (pid: number) => launchedWith.get(pid) ?? null
+  const notices: string[] = []
+  const done = f.ctl.command('/model claude-fable-5-2', async text => { notices.push(text) })
+  await Bun.sleep(60)
+  expect(f.override()).toBe('claude-fable-5-2')
+  f.ctx.pid = 202; launchedWith.set(202, 'claude-fable-5-2') // the supervisor's restart used the override
+  f.ctx.bound = true
+  expect(await done).toBe('✅ 主對話已用 claude-fable-5-2 開起來')
+  expect(notices).toEqual([away('claude-fable-5-2')])
+  expect(f.keys).toEqual([])
+  expect(f.restarts).toEqual([])
+})
+
+test('a main that comes back booting (pane not tied yet, startup screen) is waited for, never restarted (12-01 21:25 三明治)', async () => {
+  const f = setup(undefined, undefined, 3000, 3)
+  f.ctx.bound = false
+  f.ctx.send = () => f.record('Fable 5.2')
+  const done = f.ctl.command('/model claude-fable-5-2', async () => {})
+  await Bun.sleep(50)
+  f.ctx.bound = true; f.ctx.pane = { ...idle, cmd: 'zsh' }      // registered, pane still a shell
+  await Bun.sleep(150)
+  f.ctx.pane = snap(fixture('cc-05-model.ansi'))                // a startup menu on screen
+  await Bun.sleep(150)
+  expect(f.keys).toEqual([])
+  expect(f.restarts).toEqual([])
+  f.ctx.pane = idle                                             // booted
+  expect(await done).toBe('✅ 主對話已切換為 claude-fable-5-2')
+  expect(f.keys).toEqual(['/model claude-fable-5-2', 'Enter'])
+  expect(f.restarts).toEqual([])
+})
+
+// ---- the model the main is on (Joey TG 8800, 12-01) ----
+import { modelStatusLines, childrenLine, whenTaipei, type ObservedModel } from './model-control.ts'
+
+const answer = (f: ReturnType<typeof setup>, model: string, at: number, more: Record<string, unknown> = {}) =>
+  appendFileSync(join(f.path, '..', f.ctx.sessionId + '.jsonl'), JSON.stringify({ sessionId: f.ctx.sessionId, type: 'assistant', timestamp: new Date(at).toISOString(), message: { model, content: [] }, ...more }) + '\n')
+function launch(f: ReturnType<typeof setup>, model: string, at: number) {
+  ;(f.ctl as any).io.launched = () => model
+  ;(f.ctl as any).io.startedAt = () => at
+}
+
+test('a main restarted on another model is named by its launch, then by its answers, never by the old /model record (12-01 三明治)', () => {
+  const f = setup(), now = Math.floor(performance.timeOrigin) - 1000 // all of it happened before this daemon started
+  answer(f, 'claude-opus-5-5', now - 9000)
+  f.record('Opus 5.5', new Date(now - 8000))          // 15:29 the picker's Opus
+  answer(f, 'claude-opus-5-5', now - 7000)
+  f.ctx.pid = 202; launch(f, 'claude-fable-5-2', now - 5000) // 21:29 restarted with --model claude-fable-5-2
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'launch', at: now - 5000 })
+  answer(f, 'claude-fable-5-2', now - 3000)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'reply', answered: now - 3000 })
+  expect(f.override()).toBe('previous')                // an old record is display only: the manifest is not touched
+})
+
+test('an answer on another model than the one typed or launched is what the main is on (a fallback)', () => {
+  const f = setup(), now = Date.now()
+  launch(f, 'claude-fable-5-2', now - 5000)
+  answer(f, 'claude-opus-4-8', now - 1000)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-opus-4-8', source: 'reply' })
+})
+
+test('a mid-turn switch is named at once; an answer already on its way does not undo it, the next one confirms it', async () => {
+  const f = setup(), target = 'claude-fable-5-2'
+  launch(f, 'claude-opus-5-5', Date.now() - 60_000)
+  answer(f, 'claude-opus-5-5', Date.now() - 2000)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'reply' })
+  f.ctx.busy = true
+  f.ctx.send = () => { f.ctx.pane = confirm('Fable 5.2') }
+  f.ctx.press = () => { f.ctx.pane = snap([modelToast, '─'.repeat(70), '❯ ', '─'.repeat(70), 'esc to interrupt'].join('\n')) }
+  const asked = Date.now() - 500                        // the request of the answer that is still streaming
+  expect(await f.ctl.command('/model ' + target, async () => {})).toBe('✅ 主對話已切換為 ' + target)
+  expect(f.ctl.observed()).toMatchObject({ id: target, source: 'command' })
+  appendFileSync(f.path, JSON.stringify({ sessionId: 'main', type: 'api-request', id: 'old', querySource: 'repl_main_thread', timestamp: new Date(asked).toISOString() }) + '\n')
+  answer(f, 'claude-opus-5-5', Date.now() + 50, { requestRef: 'old' })
+  expect(f.ctl.observed()).toMatchObject({ id: target, source: 'command' })
+  appendFileSync(f.path, JSON.stringify({ sessionId: 'main', type: 'api-request', id: 'new', querySource: 'repl_main_thread', timestamp: new Date(Date.now() + 100).toISOString() }) + '\n')
+  answer(f, target, Date.now() + 200, { requestRef: 'new' })
+  expect(f.ctl.observed()).toMatchObject({ id: target, source: 'reply' })
+})
+
+test('after /clear the new conversation has no answer yet: the main is still on what this TUI last answered with', async () => {
+  const f = setup(), now = Date.now()
+  launch(f, 'claude-opus-5-5', now - 60_000)
+  f.record('Fable 5.2', new Date(now - 4000))          // switched after the start
+  answer(f, 'claude-fable-5-2', now - 3000)
+  await f.ctl.poll()                                    // the daemon's 1 s watch reads it
+  clearInto(f)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'reply' })
+  f.ctx.pid = 303                                       // a restart is another TUI: its launch argument
+  launch(f, 'claude-opus-5-5', now)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'launch' })
+})
+
+test('no registered main: nothing is named', () => {
+  const f = setup()
+  f.ctx.bound = false
+  expect(f.ctl.observed()).toBeNull()
+  expect(modelStatusLines(null, 'claude-fable-5-2', [])).toBe('目前模型：讀不到（主對話沒有登記，或它還沒有回過話）\n')
+})
+
+test('the picker lines say how the model is known, the manifest when it differs, and the open sub-agents', () => {
+  const now = Date.UTC(2026, 11, 1, 15, 9, 9)           // 23:09 Taipei
+  const at = Date.UTC(2026, 11, 1, 15, 8, 0), o = (source: ObservedModel['source'], id = 'claude-fable-5-2'): ObservedModel => ({ id, default: false, at, answered: at, source })
+  expect(modelStatusLines(o('reply'), 'claude-fable-5-2', [], now)).toBe('目前模型：`claude-fable-5-2`（最近一則回話用的，23:08）\n')
+  expect(modelStatusLines(o('command'), 'fable', [], now)).toBe('目前模型：`claude-fable-5-2`（23:08 換的，之後還沒有新的回話）\n')
+  expect(modelStatusLines(o('launch'), null, [], now)).toBe('目前模型：`claude-fable-5-2`（23:08 啟動時指定的，之後還沒有回話）\n')
+  expect(modelStatusLines(o('reply', 'claude-opus-5-5'), 'claude-fable-5-2[1m]', [], now)).toBe(
+    '目前模型：`claude-opus-5-5`（最近一則回話用的，23:08）\n⚠️ 設定檔記的是 `claude-fable-5-2[1m]`，跟實際在跑的不一樣；下次重開會用設定檔的。\n')
+  expect(modelStatusLines(o('reply'), 'claude-fable-5-2[1m]', [], now)).not.toContain('設定檔')
+  expect(modelStatusLines(o('reply'), null, ['claude-fable-5-2', 'claude-opus-5-5', 'claude-opus-5-5'], now)).toBe(
+    '目前模型：`claude-fable-5-2`（最近一則回話用的，23:08）\n' +
+    '開著的子 agent：1 支 `claude-fable-5-2`、2 支 `claude-opus-5-5`。⚠️ 其中 2 支不是主對話的模型：換模型不會改到已經開著的子 agent，要它們換得請它把那幾支停掉重開。\n')
+  expect(childrenLine(['claude-fable-5-2'], 'claude-fable-5-2')).toBe('開著的子 agent：1 支 `claude-fable-5-2`。\n')
+  expect(childrenLine([], 'claude-fable-5-2')).toBe('')
+  expect(whenTaipei(Date.UTC(2026, 10, 28, 14, 21, 45), now)).toBe('11-28 22:21')
+  expect(whenTaipei(Date.UTC(2026, 11, 1, 16, 5, 0), Date.UTC(2026, 11, 1, 16, 6, 0))).toBe('00:05')
+})
+
+test('a switch receipt names the sub-agents that stay on another model; the picker status lists them', async () => {
+  const f = setup()
+  ;(f.ctl as any).io.children = () => ['claude-opus-5-5', 'claude-opus-5-5']
+  f.ctx.send = () => f.record('Fable 5.2')
+  expect(await f.ctl.command('/model claude-fable-5-2', async () => {})).toBe(
+    '✅ 主對話已切換為 claude-fable-5-2\n開著的子 agent：2 支 `claude-opus-5-5`。⚠️ 其中 2 支不是主對話的模型：換模型不會改到已經開著的子 agent，要它們換得請它把那幾支停掉重開。')
+  expect(f.ctl.status()).toMatchObject({ observed: { id: 'claude-fable-5-2' }, desired: 'claude-fable-5-2', children: ['claude-opus-5-5', 'claude-opus-5-5'] })
+  ;(f.ctl as any).io.children = () => ['claude-fable-5-2']   // all on the new model: nothing to add
+  f.ctx.send = () => f.record('Fable 5.2', new Date(Date.now() + 50))
+  expect(await f.ctl.command('/model claude-fable-5-2', async () => {})).toBe('✅ 主對話已切換為 claude-fable-5-2')
+  ;(f.ctl as any).io.children = () => { throw Error('unreadable') }
+  expect(f.ctl.status().children).toEqual([])
+})
+
+// ---- /clear is typed once (12-01 23:10: it worked, was reported failed, and was typed again) ----
+test('the registration is between two sessions right after /clear: it is waited out, one /clear, ✅', async () => {
+  const f = setup(undefined, undefined, 2000, 3)
+  f.ctx.send = () => {
+    f.ctx.unidentified = true                           // the old session is gone, the new one not registered yet
+    setTimeout(() => { clearInto(f); f.ctx.unidentified = false }, 150)
+  }
+  const notices: string[] = []
+  expect(await f.ctl.command('/clear', async text => { notices.push(text) })).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter'])
+  expect(notices).toEqual([])
+})
+
+test('a /clear whose proof was missed is not typed again once the TUI is on another session', async () => {
+  const f = setup(undefined, undefined, 2000, 3)
+  f.ctx.send = () => {                                  // the session changed; its transcript has no /clear output to read
+    f.ctx.sessionId = 'cleared'
+    writeFileSync(join(f.path, '..', 'cleared.jsonl'), '')
+  }
+  const notices: string[] = []
+  expect(await f.ctl.command('/clear', async text => { notices.push(text) })).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter'])
+  expect(notices).toEqual([])
+})
+
+test('a /clear that really did nothing is still tried again', async () => {
+  const f = setup(undefined, undefined, 2000, 2)
+  let typed = 0
+  f.ctx.send = () => { if (++typed === 2) clearInto(f) }
+  const notices: string[] = []
+  expect(await f.ctl.command('/clear', async text => { notices.push(text) })).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter', '/clear', 'Enter'])
+  expect(notices.length).toBe(1)
+})
+
+test('what the main was last seen on survives a daemon restart, for the same main process only', async () => {
+  const f = setup(), now = Date.now()
+  let file: unknown = null
+  const io = (ctl: unknown) => (ctl as any).io
+  io(f.ctl).load = () => file; io(f.ctl).save = (seen: unknown) => { file = JSON.parse(JSON.stringify(seen)) }
+  launch(f, 'claude-opus-5-5', now - 60_000)
+  f.ctx.send = () => f.record('Fable 5.2')
+  expect(await f.ctl.command('/model claude-fable-5-2', async () => {})).toBe('✅ 主對話已切換為 claude-fable-5-2')
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'command' })
+  expect(file).toMatchObject({ pid: 101, started: now - 60_000, model: { id: 'claude-fable-5-2' } })
+  clearInto(f)                                          // the new conversation has no answer and no /model record
+  // a new daemon: nothing in memory, the same TUI
+  const again = (pid: number, started: number) => {
+    const t = new MainModelTranscript(join(f.path, '..', '.cc-agent.json'), 'bot', join(f.path, '..', 'cleared.jsonl'), e => { throw e })
+    return new MainModelControl({ ...io(f.ctl), main: () => ({ pid, sessionId: 'cleared', transcript: join(f.path, '..', 'cleared.jsonl'), busy: false }),
+      launched: () => 'claude-opus-5-5', startedAt: () => started }, t)
+  }
+  expect(again(101, now - 60_000).observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'command' })
+  expect(again(101, now - 1000).observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'launch' })  // the pid was reused by a later process
+  expect(again(202, now - 60_000).observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'launch' }) // another process
+  io(f.ctl).load = () => { throw Error('unreadable') }
+  expect(again(101, now - 60_000).observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'launch' })
+})
+
+test('ps is asked once per main process, and the answer is read again only when the transcript changed', () => {
+  const f = setup(), now = Date.now()
+  let ps = 0
+  ;(f.ctl as any).io.launched = () => { ps++; return 'claude-opus-5-5' }
+  ;(f.ctl as any).io.startedAt = () => now - 60_000
+  answer(f, 'claude-opus-5-5', now - 1000)
+  for (let i = 0; i < 5; i++) expect(f.ctl.observed()).toMatchObject({ id: 'claude-opus-5-5', source: 'reply' })
+  expect(ps).toBe(1)
+  answer(f, 'claude-fable-5-2', now - 500)
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2', source: 'reply' })
+  f.ctx.pid = 202
+  expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2' })
+  expect(ps).toBe(2)
 })

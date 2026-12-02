@@ -1,3 +1,86 @@
+## 1.59.38 — 2026-12-03（回合在跑時，同一個程序、同一段對話的 SessionStart startup 不算切斷；Chiron #202633）
+
+- Chiron 12-02 重量（1.37 天）：「被判中斷又重交」24 次，10 次是同一種，全在 sandwich-master：回合還在跑（例如 01:16:43Z 正在跑一個 Bash，01:15:35Z 送出、01:17:03Z 回結果），連接器收到一個 SessionStart，source startup、程序和對話都是這一代自己的，件被放回佇列，20 秒後又綁回同一代、同一個 prompt。`cut_by: session_start` 共 67 列（sandwich-master 65、plutus 2）。
+- 現在：回合在跑、SessionStart 是同一個程序、同一段對話、source startup，跟整理上下文（compact）一樣不算切斷，件不放回佇列，回合照舊等它的 Stop。`/clear`（別的對話）、`/resume`（source resume）、換了程序（一代結束）照舊。
+- 只限這個 daemon 這次開著時親眼看過的回合（收過它的 hook 事件）。daemon 剛重開、沒看過的回合，主對話重新登記（startup）照舊結束它：那個回合可能在沒有 daemon 聽的時候就結束了（全套 lanes-open-work-stop 抓到的情形）。
+- 這個 startup 從哪裡來還沒查到：不是子 agent、不是用量上限偵測、不是連接器自己補的，主對話的紀錄裡也沒有。
+- daemon 換版即可，不用重開 agent。
+
+## 1.59.37 — 2026-12-03（用量上限切斷的那一回合，送進去的信箱鈴不算「已告訴主線」；上限解除後再送一次；Epeius #202460）
+
+- 12-01 23:17:29Z hephaestus：信箱的一批（#202443）叫醒主線、交進回合；一秒後回合以「You've hit your weekly limit」結束。車道照規則把這一回合的件放回佇列，但那一批的卡在「送出」時就記成已告訴主線，0.4 秒後整理那一批時判定「卡都告訴過了」，把叫醒主線的那一件結掉。23:48 上限解除、主線重開後，沒有任何東西再送進去。
+- 現在：帳號類的上限（StopFailure：rate_limit、billing_error、account_on_hold、authentication_failed 等）切斷的回合，裡面那份摘要記下的「已告訴」收回（只收回這份摘要記的，別的摘要先前告訴過的照舊），lanes.jsonl 寫一列 `card_untold`。那一批叫醒的件照樣在佇列裡、照樣欠著，上限解除（或主線重開）就再送一次。
+- Joey 的訊息和交接本來就照這條路放回佇列、解除後再送，這版沒改它們。
+- daemon 換版即可，不用重開 agent。
+
+## 1.59.36 — 2026-12-03（「忙不忙」以 Claude Code 自己的登記為準；畫面上的字騙不了判定；讀畫面紀錄搬出工作區；Chiron #202729／#202733，Joey TG 8882）
+
+- 12-02 08:16–21:15（UTC）Elsa 被判「忙」約 10 小時，Joey 的 3 則訊息一直沒交進去。Claude Code 自己的登記（`~/.claude/sessions/<pid>.json`）同一段時間都是 idle。
+- 原因：連接器把讀畫面的紀錄寫在 agent 自己的工作區（`.lanes/run/`）。Claude Code 會把一次 Bash 期間工作區裡被改過的檔印到對話上（tool result 的 bashEditDiff），畫面上就出現了紀錄裡的「esc to interrupt」「working」。舊版在輸入框上面也找「esc to interrupt」，讀到自己的紀錄判忙，再寫一筆，繞成迴圈。
+- 「esc to interrupt」只認輸入框下面的狀態列（有輸入框時）。用 28 隻 agent 存下的 11,769 張有活動行的畫面重算：真的在忙的沒有一張只靠輸入框上面的這幾個字，靠它判忙的 4 張全是 Elsa 這次的誤判。
+- Claude Code 的登記檔說 idle、連續超過 60 秒（`SCREEN_REGISTRY_GRACE_MS`），畫面判的 working／compacting（Jev 的或程式的）就不再讓主對話算忙；紀錄 detail 寫 `screen_overruled`（畫面說什麼、誰判的、登記閒了幾秒）。statusOf 自己從「登記寫 busy、但 hook 顯示回合已結束」推出來的 idle（registry_stale，另一個 Stop hook 把回合推回去的情形）和 dialog_open 不算，畫面照舊優先。
+- 機器設定（`~/.config/crab-labs-plugins/env`）有 `LANES_LOG_ROOT` 時，daemon 啟動就把讀畫面和 Jev 的紀錄（jev-calls.jsonl、screen-verdicts.jsonl、screen-exceptions.jsonl、triage-shadow.jsonl、screen-questions-*.json）改寫到 `<LANES_LOG_ROOT>/<agent>/`，並在 `<lanes>/run/log-dir` 留一行路徑；主對話的兩個 hook（main-answered-gate.py、main-summary-gate.py）照這個路徑寫 jev-calls.jsonl。沒有設定（測試、還沒設的機器）就跟以前一樣寫在 `<lanes>/run/`。舊檔留在原處，不搬。
+- daemon 換版即可，不用重開 agent。
+
+## 1.59.35 — 2026-12-01（模型選單的「目前」讀實際回話的模型；/clear 只清一次；Joey TG 8800／8802）
+
+- 12-01 23:09 三明治、Nestor：選單顯示「目前 Opus 5.5」，兩隻從 21:29／21:24 起每一則回話都是 Fable 5.2。選單讀的是 transcript 裡最後一筆 `/model` 紀錄（15:27／15:29 的 Opus）；用別的模型重開、回合中換模型、Claude Code 自己降級，都不會留下那筆紀錄。
+- 「目前模型」改成一個來源（`MainModelControl.observed()`），取時間最新的一項：主對話最近一則回話的模型（以那次請求發出的時間排序，換模型前已在路上的回話不算新）、最後一筆 `/model` 紀錄、連接器自己確認過的切換、啟動參數 `--model`（以行程啟動時間排序）。選單寫明來源：「最近一則回話用的，HH:MM」「HH:MM 換的，之後還沒有新的回話」「HH:MM 啟動時指定的，之後還沒有回話」。
+- 這隻最後確認在哪個模型存進 state 目錄 `model-observed.json`（pid＋行程啟動時間）。`/clear` 後的新對話沒有回話、daemon 又剛重啟時，從這個檔讀回，不退回啟動參數。
+- 設定檔（`model_override`，沒有就 `model`）跟實際在跑的不一樣時，選單多一行寫出來。
+- 選單列出還開著的子 agent 各自最後回話的模型；換模型成功的回覆在有子 agent 仍是別的模型時也附這一行。只算這次主對話啟動之後還有寫紀錄的子 agent。
+- `/clear`：打進去之後主對話的登記會在兩個 session 之間短暫換手，1.59.33 把這一瞬間判成「主對話已離線」→ 回報失敗 → 再打一次（12-01 23:10 sonn 被清兩次）。現在驗證時先等登記換完（最多 5 秒）；重試前再看一次，同一個 TUI 已經在別的 session 就回「✅ 主對話已清除」，不再打第二次。
+- 真機（2.1.332）對照：換成 Sonnet 後用 Haiku 重開，1.59.34 顯示 Sonnet、這版顯示 Haiku；回合中換 Opus，1.59.34 仍顯示 Sonnet、這版顯示 Opus。daemon 換版即可，不用重開 agent。
+
+## 1.59.34 — 2026-12-01（/model 等主對話回來的正規路徑；不再重開開機中的主對話；Joey TG 8774–8779）
+
+- 12-01 21:23／21:26 三明治：切帳號後主對話在 supervisor 的開機佇列裡，1.59.33 等到它剛登記、pane 還認不出來就放棄，然後強制重開，把開到一半的 TUI 砍掉兩次。
+- 主對話不在時一直等到請求上限（10 分鐘），剛登記、pane 認不出、開機畫面都算還在開機，照等，不再有 1 分鐘的放棄線。
+- 選擇先寫進 `.cc-agent.json`，supervisor 用它開（`--model` 來自 model_override）。主對話回來時先看它的啟動參數：已經是要的模型就直接回「✅ 主對話已用 X 開起來」，不按任何鍵；不是才打 `/model`。
+- 強制重開只剩一種：主對話開著、閒著、`/model` 打進去了卻沒換成。主對話不在、開機中、沒打進去（輸入框有字、選單、同步輸入）一律只記下、不重開。
+- 搭配 supervisor 3ba0a94：開機名額（同時 4 隻）搶不到時原地等 20 秒，不等下一輪巡檢；整隊重開約 1 分鐘排完。
+
+## 1.59.33 — 2026-12-01（/clear、/model 收到就做；Joey TG 8725–8744）
+
+- 依 Claude Code 2.1.332 實測：回合中 `/model`、`/effort` 會直接生效（確認框→提示列，回合不中斷），`/clear` 會排隊，ctrl+x ctrl+s 放不出排隊的指令，Esc 會結束回合或整理上下文並立刻執行排隊的 `/clear`。
+- `/model`、`/effort` 先回收據「正在換成／正在執行」，接著直接打進主對話，不等回合結束；成功以提示列或 transcript 為準。回合中的 `/effort` 不寫 transcript，改看提示列。
+- `/clear` 打進去後如果在排隊，馬上按 Esc 放行（其他訊息一起排隊、看不到標籤時，1.5 秒後仍在忙也按）；已經排著的 `/clear` 直接放行，不再多打一份；Esc 把它放回輸入框時補按一次 Enter。
+- 主對話不在（重開中）：回一句「起來後自動…」，等它起來再做（上限 10 分鐘；無法唯一辨識的 pane 上限 1 分鐘），不再回失敗。
+- 沒成功就回報原因、自己再試，最多 3 次；輸入框有人打的字、同步輸入、模型代號無效不重試。主對話在跑回合時不會被強制重開。
+- 同一個 pane 的控制指令一個接一個做：第二個先回「前一個指令還在做，做完接著做」，不再拒絕；「⚡ 立即執行」按鈕和「請再送一次」拿掉。
+- daemon 重開前 10 分鐘內送的 `/model` 照做；更早的回一次「太舊了」，不叫人重送。
+- 測試用的假主對話（test-fixtures/control-main.mjs）改成 2.1.332 的行為。daemon 換版即可，不用重開 agent。
+
+## 1.59.32 — 2026-12-01（Mac mini 換網路後恢復連線，Chiron #201867）
+
+- Telegram、Onsen 和 BTCC 依服務位址分開管理 HTTP 連線。連續三次傳輸失敗後，新請求改用新連線池。已送出的編輯與進行中的輪詢保有各自的期限。inbox 在逾時後自行重試，收到回應後繼續收件與 ACK。
+- 傳送失敗會在 daemon log 留下工具、目的地與錯誤原因。Onsen 已接受訊息但未回傳編號時，連接器會回報已接受並提示勿重送。
+- 新增 npm 依賴 `undici`，鎖定版本 **6.21.3**。更新後，每份 checkout 都要在 `plugins/telegram-http` 下執行 `bun install --frozen-lockfile`，再重啟使用該份程式碼的 daemon。
+
+## 1.59.31 — 2026-12-01（車道回合結束判定）
+
+- 主回合只隨 final Stop、StopFailure、可歸屬的 transcript 中斷標記、下一個 prompt 或 session／程序結束而結算。原 PID 與 session 仍在且終止 hook 漏送時，件繼續綁在原 prompt，沿用「疑似卡死」告警。連續 idle 和畫面上的 Interrupted 都不會觸發重交。
+- Esc 核對主 transcript 的追加位置、sessionId、promptId 與中斷紀錄形狀。原 prompt 再出現 hook 或 transcript 活動時記一行 `reopened:`，保留原件與 Onsen claim。新的訊息照常喚醒主線，舊件等確認是不同 prompt 才隨交接送入。
+
+## 1.59.30 — 2026-12-01 (connector /model)
+
+- 主對話在跑回合時，若等待或驗證切換逾時，回覆「已記下」並附上「⚡ 立即執行」。按下後在原主對話直接切換。未按時，supervisor 下次啟動會使用記下的模型。主對話 idle 時直接切換失敗，仍會強制重開。
+- 驗證會比對送出前後的畫面。同一句「Set model to …」再次出現時，新的一行也能確認切換。
+
+## 1.59.29 — 2026-12-01 (connector /model)
+
+- 連接器收到有效的 `/model` 選擇，先寫入 `.cc-agent.json`，再嘗試直接切換。回合進行中仍可等待或按「立即執行」。同一主對話在送出指令後顯示符合目標的「Set model to …」，或 transcript 提供原有的成功紀錄，就回報已切換。
+- 設定檔寫入成功後，主對話離線時立即回「已記下」。主對話無法唯一辨識，或直接切換失敗時，連接器使用這隻 agent 的 `/restart` 流程，讓 supervisor 用記下的模型啟動。若設定檔寫入失敗，連接器只嘗試直接切換，並在結果中說明寫檔原因與重開後的影響。Roamer 的 `/model` 維持原有流程。
+
+## 1.59.28 — 2026-12-01 (WO-217: Onsen group conversations with several people and agents)
+
+- **GB1.** Each bot forwards every group message its allowlist admits. Every write includes `mentions` as Telegram account strings (`@username` or decimal user ID), with `[]` for an unmentioned message. Bots share a write key across a group, keep their own Telegram message aliases, and only the first successful writer adds 👀.
+- **GB2.** The speaking agent’s bot sends its message. The receiving agent’s bot draws its receipt using its own alias. Bots in the same group share Telegram topic mappings.
+- **GC1.** The connector delivers unread context and the current message together, oldest first. Agent messages wait for idle, and group replies carry the conversation ID. A group command requires the owner to address the carrying bot. A waiting control’s ⚡ 立即執行 button belongs to the original sender and can be used once.
+- Onsen assigns group acknowledgments through the bridge feed. The assigned bot reacts once on its own message number and preserves an earlier in-session reaction across restarts. Direct messages still acknowledge a fresh write.
+- Pulled and claimed conversations retain the sending agent’s member name and use peer routing with the conversation context. When the member directory cannot resolve a missing sender kind, the connector logs it and preserves person delivery, including Telegram user IDs and mid-turn messages. On startup each bot checks its membership in configured groups and groups known from message aliases. Group replies use the receiving bot’s chat-scoped Telegram number, falling back to the Onsen message ID.
+- Needs Onsen 0.42.6 and the bridge at 752f5ba (Epeius: prod 0.42.6 `0b13116` 2026-11-30 21:13:20Z; bridges on all three machines 21:14–21:15Z). Accepted by Chiron, second round (mesh 16511). Daemon wave; no TUI restart.
+
 ## 1.59.27 — 2026-11-30 (open-work-stop, second version: a due next_check wakes the main once)
 
 - **A waiting Task whose `next_check` has passed wakes an idle main once** (Chiron #201760; Nestor #201757: the first version cut sandwich-duke's fully idle minutes 370 → 194, Nestor's 173 → 63; what was left was Tasks with `blocked_on` + `next_check` whose time came and nothing woke the main; `open-work-stop-2` 1c81705…ed02327 by codex). Same switch, `LANES_OPEN_WORK_STOP`; nothing changes for agents not on it. While the main is idle (no turn, no background Agent, not walled), its Tasks are read every 30 s; each `pending` / `in_progress` Task with `metadata.blocked_on` and a past ISO `metadata.next_check` is handed to the main once per `(task id, next_check value)` (kept in state across restarts; a new `next_check` value is a new check), several due at once in one item, through the existing hand-over wake (`decideWake` once, an Onsen wake row `wake:hand/task-next-check`). Words (Chiron, verbatim): 「〔你 Task #{N}「{標題}」的 next_check（{HH:MM} UTC）到了。看它在等的那件事好了沒：好了就接著做；還沒好，就把 next_check 改到下一次該看的時間。〕」; several: one line each `#{N}「{標題}」（{HH:MM}）`, the two sentences once.

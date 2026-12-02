@@ -49,6 +49,7 @@ export type ClaimStore = {
   wasOwed(id: string): boolean
   missingReceipt(id: string): boolean
   taken(row: InboxItem, ref: ItemRef, forMain?: boolean): void
+  contextPrefix(refs?: ItemRef[]): string
   bind(id: string, session: string, turn: string, registrySession?: string, text?: string): void
   report(id: string, outcome: Outcome, fields?: ReportFields): boolean
   finalStop(session: string, turn: string): void

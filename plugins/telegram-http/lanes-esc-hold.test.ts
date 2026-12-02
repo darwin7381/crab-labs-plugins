@@ -1,34 +1,27 @@
-// WO-157c (Chiron, WO-157 comment 15:25Z, item 1): an item whose turn was interrupted (Esc: statusIdle closes the turn; a turn that never got Stop: the
-// next prompt's beginTurn) does not open a turn on its own. It rides the next thing the main is given, after it, with Chiron's line in front:
-//   - nothing sent after Esc: no offer, no alarm (1.55.1 offered it again and the main began a new turn 4 s after Esc)
-//   - a message that came in after Esc (or during the cut turn) is offered at once, the cut item riding; one offer, one turn
-//   - a turn the main starts by itself pulls the cut item at its first boundary, with the line
-//   - a colleague's / scheduler's / alert's cut item that no new turn took within MAIN_STUCK_MS goes the untaken path (Joey told, offered once more);
-//     Joey's own never does
-//   - an offer nobody took gives the rider its hold back (the lease)
-// M1 + M2 alone (createMain over a fresh journal): no daemon, no network.
-import { test, expect, afterAll } from 'bun:test'
-import { mkdtempSync } from 'fs'
+// WO-157c: an Esc-held item rides a different turn, and a person's item never leads a wake.
+import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
+import { test, expect, setSystemTime } from 'bun:test'
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { createMain, INTERRUPTED_LINE, MAIN_STUCK_MS, OFFER_LEASE_MS, __setMainIdleConfirmMs } from './lanes-main.ts'
+import { createMain, INTERRUPTED_LINE, MAIN_STUCK_MS, OFFER_LEASE_MS, type MainEnv } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
 
-__setMainIdleConfirmMs(0)
-afterAll(() => __setMainIdleConfirmMs(4_000))
 const SID = 'a20fb7c0-f35a-4365-9a21-9e16e9f78fed', PID = 424242
 let np = 0, nm = 500
 
-async function bench() {
+async function bench(pid = PID, overrides: Partial<MainEnv> = {}) {
   const offers: any[] = [], told: Array<{ text: string; rule: string }> = []
-  const E = { journal: new Journal(join(mkdtempSync(join(tmpdir(), 'esc-hold-')), 'state.jsonl')), agent: 'adam', log: () => {},
+  const dir = mkdtempSync(join(tmpdir(), 'esc-hold-')), transcript = join(dir, 'main.jsonl')
+  const logs: string[] = []
+  const E = { journal: new Journal(join(dir, 'state.jsonl')), agent: 'adam', log: (_level: string, msg: string) => { logs.push(msg) },
     offer: async (notif: any) => { offers.push(notif); return true }, streamOpen: () => true, info: () => null, done: () => {}, undone: () => {},
     tellJoey: (text: string, rule: string) => { told.push({ text, rule }) }, expectedSession: () => [SID], pidAlive: () => true, refused: () => {},
-    genChanged: () => {}, context: () => 'rules' }
-  const M = createMain(E as any)
+    genChanged: () => {}, context: () => 'rules', ...overrides }
+  const M = createMain(E)
   M.initMain()
-  await M.mainEvent({ event: 'SessionStart', pid: PID, session_id: SID, source: 'startup' })
-  const hook = (event: string, o: Record<string, unknown> = {}) => M.mainEvent({ event, pid: PID, session_id: SID, ...o } as any)
+  await M.mainEvent({ event: 'SessionStart', pid, session_id: SID, transcript_path: transcript, source: 'startup' })
+  const hook = (event: string, o: Record<string, unknown> = {}) => M.mainEvent({ event, pid, session_id: SID, ...o } as any)
   const send = async (kind: 'joey' | 'peer', text: string): Promise<string> => {
     const mid = String(++nm)
     const meta = kind === 'joey' ? { chat_id: '1', message_id: mid, user: 'joey' } : { chat_id: 'eve', user: 'eve', btcc_msg_id: mid }
@@ -38,26 +31,25 @@ async function bench() {
   }
   const row = (id: string) => M.items(r => r.id === id)[0]
   const dids = (n: any): string[] => String(n.params.meta.did).split(',')
-  /** the main takes the offer in (its prompt names the dids), opens a tool, and Joey presses Esc: statusOf idle twice, no hook event between */
+  const esc = (p: string) => { appendRow(transcript, interruptRow(SID, p)); expect(M.checkTranscript()).toBe(true) }
+  /** the main takes the offer in (its prompt names the dids), opens a tool, and Joey presses Esc: the transcript gains the interruption marker */
   const takeAndEsc = async (): Promise<string> => {
     const p = `p-${++np}`
     await hook('UserPromptSubmit', { prompt_id: p, dids: dids(offers.at(-1)) })
     await hook('PreToolUse', { prompt_id: p, tool_name: 'Bash', tool_input: { command: 'sleep 60' } })
-    expect(M.statusIdle(true)).toBe(false)
-    expect(M.statusIdle(true)).toBe(true)
+    esc(p)
     expect(M.mainPhase()).toBe('idle')
     return p
   }
-  return { M, offers, told, hook, send, row, dids, takeAndEsc }
+  return { M, offers, told, hook, send, row, dids, takeAndEsc, esc, logs, transcript, E }
 }
 
-test('Esc, then nothing: the cut item is held (queued, reason interrupted, cut_at); no offer and no alarm, even past MAIN_STUCK_MS', async () => {
+test('Esc, then nothing: the cut item retains its original binding; no offer and no alarm, even past MAIN_STUCK_MS', async () => {
   const b = await bench()
   const a = await b.send('joey', '數 60 秒的 sha256')
   expect(b.offers.length).toBe(1)
-  await b.takeAndEsc()
-  expect(b.row(a)).toMatchObject({ state: 'queued', reason: 'interrupted' })
-  expect(typeof b.row(a).cut_at).toBe('string')
+  const p = await b.takeAndEsc()
+  expect(b.row(a)).toMatchObject({ state: 'bound', prompt_id: p })
   await b.M.pump(); await b.M.tick()
   await b.M.tick(Date.now() + MAIN_STUCK_MS + 60_000)
   expect(b.offers.length).toBe(1)                                          // the main is not woken to do again what Joey stopped
@@ -71,14 +63,12 @@ test('Esc, then a new message: offered within the same pump, the cut item riding
   const c = await b.send('joey', '收到 2 嗎')
   expect(b.offers.length).toBe(2)
   const n = b.offers[1], text = String(n.params.content)
-  expect(b.dids(n)).toEqual([c, a])
-  expect(n.params.meta.message_id).toBe(String(nm))                        // the offer is the new message's own
-  expect(text.startsWith('收到 2 嗎\n')).toBe(true)
-  expect(text).toContain(`\n${INTERRUPTED_LINE}\n<channel source="telegram" `)
-  expect(text.indexOf(INTERRUPTED_LINE)).toBeLessThan(text.indexOf('數 60 秒的 sha256'))
-  expect(text).toContain(`did="${a}"`)
+  expect(b.dids(n)).toEqual([c])
+  expect(text).not.toContain('數 60 秒的 sha256')
   const p = `p-${++np}`
-  await b.hook('UserPromptSubmit', { prompt_id: p, dids: b.dids(n) })
+  const r = await b.hook('UserPromptSubmit', { prompt_id: p, dids: b.dids(n) })
+  expect(r.additionalContext).toContain(INTERRUPTED_LINE)
+  expect(r.additionalContext).toContain('數 60 秒的 sha256')
   expect([b.row(a).state, b.row(c).state]).toEqual(['bound', 'bound'])
   expect([b.row(a).prompt_id, b.row(c).prompt_id]).toEqual([p, p])
 })
@@ -91,11 +81,14 @@ test('a message that came in during the cut turn (never in the conversation) is 
   await b.hook('PreToolUse', { prompt_id: p, tool_name: 'Bash' })
   const c = await b.send('joey', '第二則')                                  // the main is in its turn: queued, not offered
   expect(b.offers.length).toBe(1)
-  expect(b.M.statusIdle(true)).toBe(false); expect(b.M.statusIdle(true)).toBe(true)
+  b.esc(p)
   await b.M.pump()
   expect(b.offers.length).toBe(2)
-  expect(b.dids(b.offers[1])).toEqual([c, a])
-  expect(String(b.offers[1].params.content)).toMatch(new RegExp(`^第二則\\n${INTERRUPTED_LINE.replace(/[()（）]/g, '.')}\\n<channel `))
+  expect(b.dids(b.offers[1])).toEqual([c])
+  expect(b.offers[1].params.content).not.toContain('第一則')
+  const next = await b.hook('UserPromptSubmit', { prompt_id: 'next', dids: [c] })
+  expect(next.additionalContext).toContain('第一則')
+  expect(b.row(a).prompt_id).toBe('next')
 })
 
 test('a turn the main starts by itself pulls the cut item at its first boundary, the line in front of it', async () => {
@@ -137,11 +130,12 @@ test('a colleague\'s cut item no new turn took within MAIN_STUCK_MS: the untaken
   expect(b.told[0].rule).toBe('main-stuck')
   expect(b.told[0].text).toMatch(/^主線疑似卡死：交給它的訊息 \d+ 分鐘沒有被接手（行程還活著，但沒有開始新的回合）。有 1 則訊息等它，我再交給它一次。$/)
   expect(b.offers.length).toBe(2)
-  expect(b.dids(b.offers[1])).toEqual([a])
-  expect(String(b.offers[1].params.content)).toBe(`${INTERRUPTED_LINE}\neve：幫我跑一下備份`)
-  expect(b.row(a)).toMatchObject({ state: 'offered', reason: 'interrupted_untaken' })
-  await b.M.tick(later + 1_000)
-  expect(b.told.length).toBe(1)                                            // one notice per episode
+  expect(b.offers[1].params.content).not.toContain('eve：幫我跑一下備份')
+  const next = await b.hook('UserPromptSubmit', { prompt_id: 'new-after-timeout', dids: b.dids(b.offers[1]) })
+  expect(next.additionalContext).toContain(INTERRUPTED_LINE)
+  expect(next.additionalContext).toContain('eve：幫我跑一下備份')
+  expect(b.row(a)).toMatchObject({ state: 'bound', prompt_id: 'new-after-timeout' })
+  expect(b.told.map(x => x.rule)).toEqual(['main-stuck', 'main-unstuck'])                                            // one notice per episode
 
   const j = await bench()                                                  // Joey's and a colleague's item cut in one turn
   const x = await j.send('joey', 'Joey 的')
@@ -150,22 +144,246 @@ test('a colleague\'s cut item no new turn took within MAIN_STUCK_MS: the untaken
   const y = await j.send('peer', '同事的')
   await j.hook('PostToolUse', { prompt_id: p, tool_name: 'Read' })        // pulled into the turn
   await j.hook('PreToolUse', { prompt_id: p, tool_name: 'Bash' })
-  expect(j.M.statusIdle(true)).toBe(false); expect(j.M.statusIdle(true)).toBe(true)
-  await j.M.pump()                                                         // the pump statusIdle started (one offer at a time) is over
+  j.esc(p)
+  await j.M.pump()
   expect(j.offers.length).toBe(1)
   await j.M.tick(Date.now() + MAIN_STUCK_MS + 1_000)
-  expect(j.dids(j.offers[1])).toEqual([y, x])                              // the colleague's leads; Joey's rides it, never alone
+  const riding = await j.hook('UserPromptSubmit', { prompt_id: 'both', dids: j.dids(j.offers[1]) })
+  expect(riding.additionalContext).toContain('Joey 的')
+  expect(riding.additionalContext).toContain('同事的')
+  expect(j.row(y).prompt_id).toBe('both')
   expect(j.row(x).reason).toBe('interrupted')
 })
 
-test('an offer nobody took: the lease writes the rider back held, so the next offer carries it again', async () => {
+test('an offer nobody took: the lease retries only the fresh lead; the old payload stays bound', async () => {
   const b = await bench()
   const a = await b.send('joey', '第一則')
   await b.takeAndEsc()
   const c = await b.send('joey', '第二則')
-  expect(b.dids(b.offers[1])).toEqual([c, a])
+  expect(b.dids(b.offers[1])).toEqual([c])
   await b.M.tick(Date.now() + OFFER_LEASE_MS + 1_000)
   expect(b.row(a).reason).not.toBe('offer_untaken')
   expect(b.offers.length).toBe(3)
-  expect(b.dids(b.offers[2])).toEqual([c, a])
+  expect(b.dids(b.offers[2])).toEqual([c])
+  expect(b.row(a).state).toBe('bound')
+})
+
+test('outbound PreToolUse can read the live PID and prompt for C16 across a session mismatch, without reopening it', async () => {
+  const b = await bench(), prompt = 'claims'
+  const id = await b.send('joey', 'restart mock-api')
+  await b.hook('UserPromptSubmit', { prompt_id: prompt, dids: [id] })
+  await b.hook('PostToolUse', { prompt_id: prompt, tool_name: 'Bash', tool_response: '{"error":"forbidden"}' })
+  const event = { prompt_id: prompt, session_id: 'different-session', tool_name: 'mcp__inbox__send_to_agent' }
+  const before = readFileSync(b.E.journal.path, 'utf8')
+  for (const tool_name of [event.tool_name, 'mcp__telegram__reply']) {
+    const reply = await b.hook('PreToolUse', { ...event, tool_name })
+    expect(reply.turn).toMatchObject({ prompt_id: prompt, items: [{ id }], calls: [{ name: 'Bash', result: '{"error":"forbidden"}' }] })
+  }
+  for (const other of [{ pid: PID + 1 }, { prompt_id: 'old' }, { sub: true }, { tool_name: 'Bash' }]) {
+    expect(await b.hook('PreToolUse', { ...event, ...other })).toEqual({})
+  }
+  expect(readFileSync(b.E.journal.path, 'utf8')).toBe(before)
+  b.esc(prompt)
+  expect(await b.hook('PreToolUse', event)).toEqual({})
+  expect(b.M.currentGen()).toMatchObject({ state: 'idle', interrupted_prompt: prompt })
+})
+
+test('300 transcript appends write main rows only at turn boundaries', async () => {
+  const b = await bench(), p = 'busy'
+  const mainRows = () => readFileSync(b.E.journal.path, 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line)).filter(row => row.rec === 'main')
+  const before = mainRows().length
+  await b.hook('UserPromptSubmit', { prompt_id: p })
+  for (let n = 0; n < 300; n++) {
+    appendRow(b.transcript, { type: 'assistant', sessionId: SID, promptId: p, uuid: String(n) })
+    expect(b.M.checkTranscript()).toBe(false)
+  }
+  expect(mainRows().length - before).toBe(1)
+  appendRow(b.transcript, { type: 'assistant', sessionId: SID, promptId: p, uuid: 'before-hook' })
+  await b.hook('PreToolUse', { prompt_id: p, tool_name: 'Read' })
+  b.esc(p)
+  appendRow(b.transcript, { ...interruptRow(SID, p), uuid: 'latest-marker' })
+  expect(b.M.checkTranscript()).toBe(false)
+  appendRow(b.transcript, { type: 'assistant', sessionId: SID, parentUuid: 'latest-marker' })
+  b.M.checkTranscript()
+  const edges = mainRows().slice(before)
+  expect(edges.map(row => row.state)).toEqual(['in_turn', 'in_turn', 'idle', 'in_turn'])
+  expect(edges[1].turn_mark.size).toBeGreaterThan(edges[0].turn_mark.size)
+  expect(edges[2].ended_by).toBe('interrupted')
+  expect(edges[3].turn_mark.size).toBeGreaterThan(edges[2].turn_mark.size)
+})
+
+test('restart takes EOF even when an open turn has an older journal mark', async () => {
+  const b = await bench(), p = 'before-restart'
+  await b.hook('UserPromptSubmit', { prompt_id: p })
+  appendRow(b.transcript, interruptRow(SID, p))
+  const journal = new Journal(b.E.journal.path)
+  journal.load()
+  const restored = createMain({ ...b.E, journal })
+  restored.initMain()
+  expect(restored.checkTranscript()).toBe(false)
+  expect(restored.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
+  appendRow(b.transcript, interruptRow(SID, p))
+  expect(restored.checkTranscript()).toBe(true)
+})
+
+test('sandwich-master gen 22678 at 12:50:01, :16, :32Z keeps ho-08734f in the same running turn', async () => {
+  const base = Date.parse('2026-11-30T12:50:00Z'), p = 'f8fe35f0-f759-4e44-ad50-4f8b50910783'
+  setSystemTime(base - 10_000)
+  try {
+    const b = await bench(22678)
+    await b.hook('UserPromptSubmit', { prompt_id: p })
+    const work = await b.send('peer', 'ho-08734f')
+    const first = await b.hook('PostToolUse', { prompt_id: p })
+    const replies = [first.additionalContext!]
+    expect(b.row(work)).toMatchObject({ state: 'bound', prompt_id: p })
+    for (const [idle, pull] of [[1, 10], [16, 25], [32, 34]]) {
+      setSystemTime(base + (idle - 4) * 1000)
+      b.M.statusChanged()
+      expect(b.M.checkTranscript()).toBe(false)
+      setSystemTime(base + idle * 1000)
+      b.M.statusChanged()
+      expect(b.M.checkTranscript()).toBe(false)
+      expect(b.M.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
+      const fresh = await b.send('peer', 'new arrival ' + idle)
+      setSystemTime(base + pull * 1000)
+      const result = await b.hook('PostToolUse', { prompt_id: p })
+      expect(result.additionalContext).toContain(fresh)
+      replies.push(result.additionalContext!)
+      expect(b.row(work)).toMatchObject({ state: 'bound', prompt_id: p })
+    }
+    expect(replies.filter(text => text.includes('ho-08734f'))).toHaveLength(1)
+    const journal = readFileSync(b.E.journal.path, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    expect(journal.filter(l => l.id === work && l.reason === 'pulled into the running turn ' + p)).toHaveLength(1)
+    expect(journal.filter(l => l.id === work && l.reason === 'interrupted')).toBeEmpty()
+    expect(b.offers).toBeEmpty()
+  } finally { setSystemTime() }
+})
+
+test('a missing terminal hook leaves the original binding in place through the stuck alert', async () => {
+  const b = await bench(), id = await b.send('joey', 'slow tool')
+  await b.hook('UserPromptSubmit', { prompt_id: 'silent', dids: [id] })
+  await b.hook('PreToolUse', { prompt_id: 'silent', tool_name: 'Bash' })
+  await b.M.tick(Date.now() + MAIN_STUCK_MS + 1)
+  expect(b.told.map(x => x.rule)).toEqual(['main-stuck'])
+  expect(b.row(id)).toMatchObject({ state: 'bound', prompt_id: 'silent' })
+  expect(b.offers).toHaveLength(1)
+  b.E.pidAlive = () => false
+  await b.M.tick()
+  expect(b.M.mainPhase()).toBe('gone')
+  expect(b.row(id)).toMatchObject({ state: 'queued', reason: 'interrupted', cut_by: 'gen_end' })
+})
+
+test('only a complete, newly appended main user marker for this session and prompt cuts the turn', async () => {
+  const b = await bench(), p = 'matched', marker = interruptRow(SID, p)
+  appendRow(b.transcript, marker)
+  appendFileSync(b.transcript, JSON.stringify(marker).slice(0, -1))
+  await b.hook('UserPromptSubmit', { prompt_id: p })
+  appendFileSync(b.transcript, '}\n')
+  for (const override of [
+    { sessionId: 'another', session_id: SID }, { promptId: 'older' }, { promptId: undefined },
+    { isSidechain: true }, { agentId: 'worker' }, { interruptedMessageId: undefined },
+    { type: 'assistant' }, { rowSource: 'user' }, { message: { role: 'user', content: [{ type: 'tool_result', content: marker.message.content }] } },
+  ]) appendRow(b.transcript, { ...marker, ...override })
+  expect(b.M.checkTranscript()).toBe(false)
+  appendFileSync(b.transcript, JSON.stringify(marker))
+  expect(b.M.checkTranscript()).toBe(false)
+  appendFileSync(b.transcript, '\n')
+  expect(b.M.checkTranscript()).toBe(true)
+  expect(b.M.checkTranscript()).toBe(false)
+})
+
+test.each(['hook', 'transcript'] as const)('same-prompt %s reopens with original bindings; an already offered lead has no copy of the old payload', async path => {
+  const b = await bench(), id = await b.send('joey', 'original payload')
+  const p = await b.takeAndEsc(), at = b.row(id).bound_at
+  const lead = await b.send('joey', 'fresh lead')
+  expect(b.offers[1].params.content).not.toContain('original payload')
+  await b.hook('PreToolUse', { prompt_id: p, session_id: 'old-session' })
+  await b.hook('PostToolUse', { prompt_id: p, sub: true })
+  appendRow(b.transcript, { type: 'assistant', sessionId: SID, promptId: 'other' })
+  expect(b.M.checkTranscript()).toBe(false)
+  expect(b.M.mainPhase()).toBe('idle')
+  if (path === 'transcript') {
+    appendRow(b.transcript, { type: 'assistant', sessionId: SID, promptId: p })
+    b.M.checkTranscript()
+    expect(b.M.mainPhase()).toBe('in_turn')
+  }
+  const result = await b.hook('PostToolUse', { prompt_id: p })
+  expect(result.additionalContext).toBeUndefined()
+  expect(b.M.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
+  expect(b.row(id)).toMatchObject({ state: 'bound', prompt_id: p, bound_at: at })
+  expect(b.row(lead).state).toBe('offered')
+  await b.hook('UserPromptSubmit', { prompt_id: p, dids: [lead] })
+  expect(b.row(lead)).toMatchObject({ state: 'bound', prompt_id: p })
+  expect(b.row(id).bound_at).toBe(at)
+  expect(b.logs.filter(l => l.includes('reopened:'))).toHaveLength(1)
+  await b.hook('Stop', { prompt_id: p, phase: 'final' })
+  expect(b.row(id).state).toBe('done')
+  expect(b.offers.filter(n => n.params.content.includes('original payload'))).toHaveLength(1)
+})
+
+test('a marker overtaken by a same-prompt hook, or replayed in a replaced transcript, cannot cut the turn', async () => {
+  const b = await bench(), p = 'ordering', marker = interruptRow(SID, p)
+  await b.hook('UserPromptSubmit', { prompt_id: p })
+  appendRow(b.transcript, marker)
+  await b.hook('PreToolUse', { prompt_id: p })
+  expect(b.M.checkTranscript()).toBe(false)
+  renameSync(b.transcript, b.transcript + '.old')
+  writeFileSync(b.transcript, JSON.stringify(marker) + '\n')
+  expect(b.M.checkTranscript()).toBe(false)
+  appendRow(b.transcript, { ...marker, uuid: 'interrupt' })
+  expect(b.M.checkTranscript()).toBe(true)
+  const journal = new Journal(b.E.journal.path)
+  journal.load()
+  const restored = createMain({ ...b.E, journal })
+  restored.initMain()
+  appendRow(b.transcript, { type: 'assistant', sessionId: SID, parentUuid: 'interrupt' })
+  restored.checkTranscript()
+  expect(restored.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
+  expect(restored.checkTranscript()).toBe(false)
+})
+
+test('a reversible Esc retains its Onsen claim until a distinct prompt commits the cut', async () => {
+  const reports: string[] = [], bindings: string[] = []
+  // v2 take: the main also asks the claims whether a spooled claim blocks takes, a hand-back is in this turn, and a held Call is still open
+  const receiver = { mode: { active: true }, claims: { owns: () => true, contextPrefix: () => '', blocked: () => false, handbackInTurn: () => false,
+    checkMainCall: async () => 'open', inSession: () => false, completed: () => false, callsInTurn: () => [], waitingForMainCall: () => false },
+    receive: async () => ({ given: new Set(['claim']), gone: new Set() }),
+    bind: (_refs: unknown, _session: string, prompt: string) => bindings.push(prompt),
+    report: (_refs: unknown, outcome: string) => reports.push(outcome) }
+  const b = await bench(PID, { itemReceiver: () => receiver as any })
+  const id = b.M.enqueue('joey', { method: 'notifications/claude/channel', params: { content: 'claimed', meta: {} } },
+    { fields: { onsen_items: [{ kind: 'message', from: 'joey', from_kind: 'human', onsen_item_id: 'claim' }] } })
+  await Bun.sleep(0)
+  const p = await b.takeAndEsc()
+  expect(reports).toEqual([])
+  await b.hook('PostToolUse', { prompt_id: p })
+  expect(b.row(id)).toMatchObject({ state: 'bound', prompt_id: p })
+  expect(bindings).toEqual([p])
+  expect(reports).toEqual([])
+  expect(b.offers).toHaveLength(1)
+  b.esc(p)
+  await b.hook('UserPromptSubmit', { prompt_id: 'other' })
+  expect(reports).toEqual(['cut_person'])
+})
+
+test.each(['clear', 'resume'])('a %s SessionEnd ends the open turn while retaining the original process', async reason => {
+  const b = await bench(), id = await b.send('joey', 'old session')
+  await b.hook('UserPromptSubmit', { prompt_id: 'p', dids: [id] })
+  await b.hook('SessionEnd', { reason })
+  b.M.streamOpened(PID)
+  expect(b.M.mainPid()).toBe(PID)
+  expect(b.M.mainPhase()).toBe('starting')
+  expect(b.row(id).state).toBe('queued')
+  await b.hook('SessionStart', { source: reason, session_id: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' })
+  expect(b.M.mainPhase()).toBe('idle')
+})
+
+test('when the marker and its assistant child arrive in one poll the prompt is still running', async () => {
+  const b = await bench(), p = 'same-append'
+  await b.hook('UserPromptSubmit', { prompt_id: p })
+  appendRow(b.transcript, { ...interruptRow(SID, p), uuid: 'marker' })
+  appendRow(b.transcript, { type: 'assistant', sessionId: SID, parentUuid: 'marker' })
+  expect(b.M.checkTranscript()).toBe(false)
+  expect(b.M.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
 })

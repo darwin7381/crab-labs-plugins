@@ -211,23 +211,14 @@ test('mail #200018 (Chiron mesh-12125): the agent\'s own no_reply call, no reply
   expect((await L.routeEvent(call)).rule).toBe('wake:peer-call')
 })
 
-test('status-latency-lab 3: a turn closed by Esc (no Stop) is closed as interrupted once statusOf reads idle twice, no hook event between', async () => {
-  const M = L.__main()
+test('status-latency-lab 3: repeated idle status without a transcript marker keeps the turn', async () => {
   await idle(); await busy()
-  expect(String(M.currentGen()?.state)).toBe('in_turn')
-  const { __setMainIdleConfirmMs } = await import('./lanes-main.ts')
-  __setMainIdleConfirmMs(0)
-  try {
-    expect(M.statusIdle(false)).toBe(false)                              // busy reading: nothing
-    expect(M.statusIdle(true)).toBe(false)                               // first idle reading: remembered
-    expect(M.statusIdle(true)).toBe(true)                                // second, no hook event between: closed
-    expect(String(M.currentGen()?.state)).toBe('idle')
-    await busy()
-    expect(M.statusIdle(true)).toBe(false)
-    await L.__mainEvent({ event: 'PreToolUse', pid, tool_name: 'Bash' })   // a hook event between the readings: the turn is alive
-    expect(M.statusIdle(true)).toBe(false)
-    expect(String(M.currentGen()?.state)).toBe('in_turn')
-  } finally { __setMainIdleConfirmMs(4_000); await idle() }
+  member = 'idle'
+  L.mainStatusChanged()
+  await L.__main().tick(Date.now() + 4_001)
+  L.mainStatusChanged()
+  expect(L.__main().mainPhase()).toBe('in_turn')
+  await idle()
 })
 
 test('status-latency-lab 5: an idle main with a dialog open: the 此刻 line names the menu', () => {

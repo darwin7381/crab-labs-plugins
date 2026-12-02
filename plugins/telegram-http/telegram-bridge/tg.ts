@@ -8,6 +8,9 @@
 // the call fails with TgTimeout, which says the message MAY have been delivered (the bridge does not send that part again). getUpdates gets its
 // long-poll time plus 15 s.
 
+import { responseJson, sendError, unchangedTelegramEdit, warnSend } from '../outbound-log.ts'
+import { serviceFetch, stderrLog, type HttpFetch, type HttpLog } from '../service-http.ts'
+
 export const scrub = (s: string): string => s.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<token>')
 export const errText = (e: unknown): string => scrub((e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ')).slice(0, 300)
 
@@ -24,7 +27,7 @@ export class TgTimeout extends Error {
   }
 }
 
-export type TgOptions = { apiRoot?: string; fetch?: typeof fetch; sendTimeoutMs?: number; uploadTimeoutMs?: number; callTimeoutMs?: number }
+export type TgOptions = { apiRoot?: string; fetch?: HttpFetch; log?: HttpLog; sendTimeoutMs?: number; uploadTimeoutMs?: number; callTimeoutMs?: number }
 const SENDS = new Set(['sendMessage', 'sendRichMessage', 'sendChatAction', 'editMessageText', 'editMessageReplyMarkup', 'setMessageReaction',
   'createForumTopic', 'editForumTopic', 'pinChatMessage', 'deleteMessage', 'answerCallbackQuery'])
 const UPLOADS = new Set(['sendPhoto', 'sendDocument'])
@@ -32,11 +35,11 @@ const UPLOADS = new Set(['sendPhoto', 'sendDocument'])
 export class Tg {
   readonly #token: string
   readonly apiRoot: string
-  private f: typeof fetch
+  readonly fetch: HttpFetch
   constructor(token: string, readonly o: TgOptions = {}) {
     this.#token = token
     this.apiRoot = (o.apiRoot ?? 'https://api.telegram.org').replace(/\/+$/, '')
-    this.f = o.fetch ?? fetch
+    this.fetch = o.fetch ?? serviceFetch(o.log)
   }
   /** the bot's numeric id (the part before the colon; not secret) */
   get botId(): string { return this.#token.split(':')[0] ?? '' }
@@ -45,33 +48,33 @@ export class Tg {
     if (SENDS.has(method)) return this.o.sendTimeoutMs ?? 45_000
     return this.o.callTimeoutMs ?? 30_000
   }
-  private async go(method: string, init: RequestInit, boundMs: number, outer?: AbortSignal): Promise<any> {
-    const ac = new AbortController()
-    const onOuter = () => ac.abort()
-    outer?.addEventListener('abort', onOuter)
-    const t = setTimeout(() => ac.abort(), boundMs)
-    let data: any
+  private async go(method: string, chat: unknown, init: RequestInit, boundMs: number, outer?: AbortSignal, richFallback = false): Promise<any> {
+    const deadline = AbortSignal.timeout(boundMs)
+    const signal = outer ? AbortSignal.any([outer, deadline]) : deadline
     try {
-      const r = await this.f(`${this.apiRoot}/bot${this.#token}/${method}`, { ...init, signal: ac.signal })
-      try { data = await r.json() } catch { data = { ok: false, error_code: r.status, description: `HTTP ${r.status}` } }
+      const r = await this.fetch(`${this.apiRoot}/bot${this.#token}/${method}`, { ...init, signal })
+      const data = await responseJson(r)
+      if (!data?.ok && unchangedTelegramEdit(method, data?.error_code, data?.description)) return true
+      if (!data?.ok) throw new TgError(method, Number(data?.error_code ?? r.status), String(data?.description ?? `HTTP ${r.status}`), data?.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
+      return data.result
     } catch (e) {
-      if (ac.signal.aborted && !outer?.aborted) throw new TgTimeout(method, boundMs)
-      if (outer?.aborted) throw new Error(`${method}: aborted`)
-      throw new Error(scrub(`${method}: ${errText(e)}`))
-    } finally { clearTimeout(t); outer?.removeEventListener('abort', onOuter) }
-    if (!data?.ok) throw new TgError(method, Number(data?.error_code ?? 0), String(data?.description ?? 'unknown error'), data?.parameters?.retry_after != null ? Number(data.parameters.retry_after) : undefined)
-    return data.result
+      const failure = outer?.aborted ? new Error(`${method}: aborted`) : deadline.aborted ? new TgTimeout(method, boundMs)
+        : e instanceof TgError ? e : new Error(`${method}: ${sendError(e)}`, { cause: e })
+      const fallback = richFallback && failure instanceof TgError && failure.code !== 429
+      if (!fallback && (SENDS.has(method) || UPLOADS.has(method))) warnSend(this.o.log ?? stderrLog, method, chat, failure)
+      throw failure
+    }
   }
   /** one JSON call */
-  call<T = any>(method: string, params: Record<string, unknown> = {}, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
-    return this.go(method, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) }, o.timeoutMs ?? this.boundOf(method), o.signal)
+  call<T = any>(method: string, params: Record<string, unknown> = {}, o: { timeoutMs?: number; signal?: AbortSignal; richFallback?: boolean } = {}): Promise<T> {
+    return this.go(method, params.chat_id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) }, o.timeoutMs ?? this.boundOf(method), o.signal, o.richFallback)
   }
   /** sendPhoto / sendDocument with the file's bytes (multipart) */
   upload<T = any>(method: 'sendPhoto' | 'sendDocument', params: Record<string, unknown>, bytes: Uint8Array, name: string, mime?: string | null): Promise<T> {
     const fd = new FormData()
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) fd.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v))
     fd.append(method === 'sendPhoto' ? 'photo' : 'document', new Blob([bytes], mime ? { type: mime } : {}), name)
-    return this.go(method, { method: 'POST', body: fd }, this.boundOf(method))
+    return this.go(method, params.chat_id, { method: 'POST', body: fd }, this.boundOf(method))
   }
   /** long poll: the updates from `offset` (confirming every update below it) */
   getUpdates(offset: number | undefined, timeoutS: number, allowed: string[], signal?: AbortSignal): Promise<any[]> {

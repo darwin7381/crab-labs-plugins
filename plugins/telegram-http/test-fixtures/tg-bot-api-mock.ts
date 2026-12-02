@@ -28,7 +28,7 @@ export const ICON_CHECK = '5237699328843200968'
 
 /** pollHoldMs: how long an empty getUpdates is held open (a real long poll holds up to its timeout). idleTimeout (s; WO-197): how long an idle
  *  keep-alive connection stays open (Bun's default 10; 0: never closed by this side, as Telegram keeps them) */
-export function startBotApiMock(me: Record<string, any> = {}, o: { pollHoldMs?: number; idleTimeout?: number } = {}): BotApiMock {
+export function startBotApiMock(me: Record<string, any> = {}, o: { port?: number; pollHoldMs?: number; idleTimeout?: number } = {}): BotApiMock {
   const token = '123456:TEST-not-a-real-token'
   const calls: Call[] = []
   const polls: Array<{ start: number; end?: number; port?: number }> = []
@@ -47,7 +47,7 @@ export function startBotApiMock(me: Record<string, any> = {}, o: { pollHoldMs?: 
     return { message_id: ++nextMsg, date: Math.floor(Date.now() / 1000), chat: { id: Number(b.chat_id), type: 'private' }, from: { id: state.id, is_bot: true, first_name: 'lab' },
       ...(b.text != null ? { text: String(b.text) } : {}), ...(thread != null ? { message_thread_id: thread, is_topic_message: true } : {}) }
   }
-  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', ...(o.idleTimeout != null ? { idleTimeout: o.idleTimeout } : {}), async fetch(req, srv) {
+  const server = Bun.serve({ port: o.port ?? 0, hostname: '127.0.0.1', ...(o.idleTimeout != null ? { idleTimeout: o.idleTimeout } : {}), async fetch(req, srv) {
     const fm = new URL(req.url).pathname.match(/^\/file\/bot([^/]+)\/(.+)$/)
     if (fm) {
       downloads.push(fm[2])

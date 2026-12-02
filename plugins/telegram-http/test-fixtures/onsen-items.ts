@@ -1,4 +1,5 @@
 import type { InboxItem } from '../onsen-items.ts'
+import type { ContextMessage, MemberKind } from '../onsen-client.ts'
 import type { ItemReport, Outcome } from '../onsen-receive.ts'
 
 const intermediate = new Set<Outcome | 'deferred'>(['in_session', 'background', 'owed', 'stuck', 'deferred'])
@@ -59,6 +60,10 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
   const overdue = new Set<string>(), written = new Set<string>(), elsewhere = new Set<string>()
   const givenByPull = new Set<Row>()
   let pullAcked = 0
+  const members = new Map<string, MemberKind>([['adam', 'agent'], ['joey', 'human'], ['lab-b', 'agent'], ['tg-42', 'guest'], [member, 'agent']])
+  const conversations = new Map<string, 'direct' | 'group' | 'channel'>()
+  const aliases = new Map<string, Array<{ client: string; scope: string; client_ref: string }>>()
+  const contextAtTake = new Map<string, { context?: ContextMessage[]; context_omitted?: number }>()
   const calls: Array<{ method: string; path: string; query: URLSearchParams; body: any; key: string | null }> = []
   const issued = new Set<string>(), reports = new Set<string>()
   const refusals = new Map<string, number[]>()
@@ -85,9 +90,10 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
   const add = (id: string, kind = 'message', extra: Partial<Row> = {}): Row => {
     syncTime()
     const number = ++seq
-    const payload = kind === 'message' ? { message_id: 'm' + number, conversation_id: 'conv', kind: 'text', from: 'joey',
+    const payload = kind === 'message' ? { message_id: 'm' + number, conversation_id: 'conv', kind: 'text', from: extra.from ?? 'joey',
       via: 'telegram', text: id, client: { name: 'telegram', chat: '1', msg_id: String(number), user_id: '1', user: 'Joey' }, sent_at: iso(now) } : { text: id }
-    const row: Row = { id, number, member, from: 'joey', session_id: kind === 'message' || extra.message_id ? 'main' : null, note: null, kind, refs: [], state: 'waiting', reason: null,
+    const row: Row = { id, number, member, from: 'joey', get from_kind() { return members.get(this.from) ?? null },
+      session_id: kind === 'message' || extra.message_id ? 'main' : null, note: null, kind, refs: [], state: 'waiting', reason: null,
       waiter: extra.from ?? 'joey', relay: null, preview: String(extra.payload?.text ?? payload.text), line: id,
       created_at: iso(now), completed_at: null, cancelled_at: null, about_item_id: null, edit_of_item_id: null,
       half_done: false, not_before: null, deadline: null, expires_at: null, failures: 0, released: false, version: 0, events: [], claim: null,
@@ -171,6 +177,21 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
       call.result ??= b.result
       return detail(call)
     }
+    if (path === `/v1/members/${member}/extension-records`) {
+      if (!q.has('cursor')) return Response.json({ items: [
+        { collection: 'endpoints', member, state: 'conflict', attributes: { username: 'other_bot', bot_id: '102' } },
+      ], next_cursor: 'page+2' })
+      if (q.get('cursor') !== 'page+2') return error(400, 'invalid_request')
+      return Response.json({ items: [
+        { collection: 'endpoints', member, state: 'ok', attributes: { username: 'lab_a_bot', bot_id: '101' } },
+      ], next_cursor: null })
+    }
+    if (req.method === 'GET' && path.startsWith('/messages/')) {
+      const rows = aliases.get(path.slice('/messages/'.length))
+      return rows ? Response.json({ aliases: rows }) : error(404, 'not_found')
+    }
+    const memberPath = /^\/v1\/members\/([^/]+)$/.exec(path)?.[1]
+    if (memberPath && req.method === 'GET') return members.has(memberPath) ? detail({ name: memberPath, kind: members.get(memberPath) }) : error(404, 'not_found')
     if (path.endsWith('/batch')) return Response.json({ results: (b.items ?? []).map(() => ({ id: ++seq })) })
     if (path === '/v1/conversations/by-chat/1') return detail({ id: 'conv', members: ['joey', member] })
     if (path === '/v1/conversations/by-chat/6736970916') return detail({ id: 'test-account-dm', participants: ['joey-test', member] })
@@ -179,6 +200,8 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
       const match = [...rows.values()].find(r => r.payload.conversation_id === quoted[1] && r.payload.client?.msg_id === decodeURIComponent(quoted[2]!))
       return match ? detail({ id: match.message_id }) : error(404, 'not_found')
     }
+    const cid = /^\/v1\/conversations\/([^/]+)$/.exec(path)?.[1]
+    if (cid && req.method === 'GET') return conversations.has(cid) ? detail({ id: cid, kind: conversations.get(cid) }) : error(404, 'not_found')
     if (path === '/v1/messages' && req.method === 'POST') return detail({ id: String(++seq), delivery: 'sent' })
     if (path.endsWith('/observation') && b.connector === undefined) return detail({ name: member, kind: 'agent' })
     if (path.endsWith('/commands')) return detail({ name: member, kind: 'agent' })
@@ -280,7 +303,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
         change(row, 'claimed')
       }
       const waiting = [...rows.values()].filter(r => !elsewhere.has(r.id) && r.state === 'waiting')
-      answer = detail({ claim_id, items: given.map(r => view(r, false)), waiting: waiting.length, next_not_before: waiting.map(r => r.not_before).filter(Boolean).sort()[0] ?? null })
+      answer = detail({ claim_id, items: given.map(r => { const v = view(r, false); return { ...v, payload: { ...v.payload, ...contextAtTake.get(r.id) } } }), waiting: waiting.length, next_not_before: waiting.map(r => r.not_before).filter(Boolean).sort()[0] ?? null })
       if (claim_id) takes.set(idem, { claim: claim_id, body: b, result: answer.clone() })
       if (delayTake) await Bun.sleep(delayTake)
       return answer
@@ -337,7 +360,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
   } })
   let server = listen(0)
   const port = server.port!
-  return { base: 'http://127.0.0.1:' + port, reopen() { server = listen(port) }, mail, refusals, rows, calls, scheduleCalls, resultStatuses, callLookups, history, add, change, now: () => now,
+  return { base: 'http://127.0.0.1:' + port, reopen() { server = listen(port) }, mail, refusals, rows, members, conversations, aliases, contextAtTake, calls, scheduleCalls, resultStatuses, callLookups, history, add, change, now: () => now,
     advance(ms: number) {
       now += ms; skew += ms; expire()
       // The S4 promise_due notice to the waiter of a self row whose deadline passed while it was still open.

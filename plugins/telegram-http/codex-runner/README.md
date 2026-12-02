@@ -20,6 +20,8 @@ Codex (OpenAI Codex CLI) is the Onsen member `codex`. This program is the part o
    - Joey on the page has one session per DM, ongoing.
 3. **Accept.** For a Call, it PUTs `accepted` to `/v1/calls/<id>/state`.
    - The session's folder is `~/onsen-codex/<Onsen conversation id>/<sub>/`. `<sub>` is the item's thread, `call-<id>` for a session started by a Call with no thread, or `dm` for Joey's DM. Two sessions never share a folder, so neither sees the other's new files.
+   - A folder stays for its thread's follow-ups. Once nothing has used it for `CODEX_RUNNER_KEEP_H` hours (24), the hourly sweep removes it, unless a git repo in it holds work no remote has: tracked changes, files never committed (not ignored by `.gitignore`, not `node_modules`), stash entries, or a branch or HEAD commit no remote-tracking ref reaches after one fetch of origin. A kept folder is named once in the log (`folder … kept`). A folder a job is in is never touched (12-01, Hephaestus #202095: 111 folders, 11 GiB).
+   - When a job ends, a process still running whose command line names a path inside its folder, outside its process group, gets SIGTERM, then SIGKILL after the grace period (Call 1197's probe lived 2 d 14 h).
    - The item's attachments are downloaded into that folder with the credential, only from Onsen's own origin.
 4. **Run.** For a Call, it PUTs `running`. Then it runs:
 
@@ -123,6 +125,8 @@ bun codex-runner.ts --profile       # once: display name Codex, role 外部模�
 | `CODEX_RUNNER_CHILD_HOME` | `<codex home>/home` | the child's `HOME` |
 | `CODEX_RUNNER_AUTH_FROM` | `~/.codex` | `--setup`: the personal home whose `auth.json` is linked and whose sessions are carried over |
 | `CODEX_RUNNER_TMUX` | the first of `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux`, `/usr/bin/tmux` | the real tmux behind the per-job shim (below); none found: no shim |
+| `CODEX_RUNNER_KEEP_H` | `24` | hours a finished folder stays unused before the sweep removes it (`0`/`off`: never) |
+| `CODEX_RUNNER_SWEEP_S` | `3600` | how often the sweep looks |
 | `CODEX_RUNNER_TMUX_ROOT` | `/tmp` | each job's own `TMUX_TMPDIR` is `<root>/cx-<agent>-<job>` |
 
 ## Every job's own tmux (Chiron mesh 14825)

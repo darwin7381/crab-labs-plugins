@@ -5,7 +5,7 @@ import { runOf } from './lanes-threads.ts'
 import type { ItemResultLine, OnsenClient } from './onsen-client.ts'
 import type { Journal } from './lanes-state.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
-import { claudeSessionId, roamerSessionId, type InboxItem, type ItemRef, type ReceivingState, type ReceivingTarget } from './onsen-items.ts'
+import { claudeSessionId, messageContext, roamerSessionId, type InboxItem, type ItemRef, type ReceivingState, type ReceivingTarget } from './onsen-items.ts'
 import { ImmutableReceiptError, receiptMismatch, type ClaimStore, type HeldCall, type ItemReport, type Outcome, type ReportFields, type RetryDelivery } from './onsen-receive.ts'
 
 const intermediate = new Set<Outcome>(['in_session', 'owed', 'background', 'stuck', 'deferred'])
@@ -14,6 +14,7 @@ type Claim = {
   claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   mail_id?: string; mailText?: string
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
+  context?: string
   peerResultKeyFree?: true; alertCall?: true
   awaitingReceipt?: true // The turn ended. A later receipt can now complete this same claim.
   pendingSwitch?: 'control' | 'command'; scheduled?: boolean; run_id?: string; call_id?: string; handback?: true; forMain?: true; intakeAt?: string; target?: ReceivingTarget
@@ -255,8 +256,11 @@ export class Claims implements ClaimStore {
     this.save()
     this.clock(id)
     if (control) this.report(id, 'deferred')
+    // A typed command gets one attempt (1.59.29+: a choice that did not switch now is saved and used at the next start, and
+    // the person is told so): a redelivery would run it again, so its Item completes either way. An Action press reports
+    // whether the switch applied.
     const finish = (applied: boolean) => {
-      if (this.rows[id]?.claim_id === row.claim_id) this.report(id, applied ? 'completed' : control ? 'not_applied' : 'error')
+      if (this.rows[id]?.claim_id === row.claim_id) this.report(id, applied || !control ? 'completed' : 'not_applied')
     }
     void verified.then(finish, () => finish(false))
   }
@@ -277,15 +281,20 @@ export class Claims implements ClaimStore {
     const claim = row.claim!
     if (this.rows[row.id]?.claim_id === claim.id) return
     const message = row.message_id ?? row.payload?.message_id
+    const context = messageContext(row)
     const run = row.kind === 'schedule' || row.kind === 'alert' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
     // A reply's call_id belongs to its addressee as caller. Its own Item still needs delivery.
     const call = row.call_id && !row.refs.some(ref => ref.kind === 'call' && ref.value === row.call_id) ? row.call_id : null
     this.rows[row.id] = { ...(row.kind === 'call' && call && { peerResultKeyFree: true }), ...(run && { run_id: run }), ...(call && { call_id: call }), claim_id: claim.id, taken_at: claim.taken_at, offer_version: ref.onsen_version, ...(ref.main ? { handback: true } : {}), ...(forMain ? { forMain: true } : {}), conversation: ref.conversation, target: ref.target, ...(row.kind === 'schedule' ? { scheduled: true } : {}),
       ...(row.kind === 'alert' && call && { alertCall: true }),
       ...(row.kind === 'mail' && row.mail_id && row.payload.ring !== true && row.payload.wake !== 'mail' && { mail_id: row.mail_id }),
-      ...(message != null ? { message_id: String(message) } : {}) }
+      ...(message != null ? { message_id: String(message) } : {}), ...(context ? { context } : {}) }
     this.rememberMainCall(row.id, this.rows[row.id]!)
     this.save(); this.clock(row.id); this.changed()
+  }
+  contextPrefix(refs?: ItemRef[]): string {
+    const context = refs?.map(r => this.rows[r.onsen_item_id]?.context).filter(Boolean).join('\n')
+    return context ? context + '\n' : ''
   }
   /** Only an observed claim from the transcript of the offered target can bind a row. */
   targets(): ReceivingTarget[] {

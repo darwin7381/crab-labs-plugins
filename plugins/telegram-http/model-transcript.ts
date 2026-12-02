@@ -1,5 +1,6 @@
 // Model selection evidence from the registered main JSONL.
-import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
+import { linesBack, transcriptMark, type Mark } from './transcript-lines.ts'
 import { basename } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 
@@ -17,6 +18,11 @@ export function selection(label: string): Selection | null {
   return validModel(name) ? { id: name + (window ? '[1m]' : ''), default: isDefault || name === 'default' } : null
 }
 
+export function modelReceipt(text: string): Selection | null {
+  const hit = /^Set model to (?:`([^`<>]+)`|([^<>]+?))(?: and saved as your default for new sessions| for this session only)?(?: with `[a-z]+` effort)?$/.exec(text)
+  return hit && selection(hit[1] ?? hit[2]!)
+}
+
 export function matchesModel(value: string, seen: Selection): boolean {
   const want = value.toLowerCase()
   if (want === seen.id) return true
@@ -27,35 +33,43 @@ export function matchesModel(value: string, seen: Selection): boolean {
   return /^(opus|sonnet|haiku|fable)$/.test(base) && seen.id.startsWith('claude-' + base + '-')
 }
 
-type Mark = { path: string; ino: number | null; size: number }
 export type ModelChange = Selection & { start: number; at: number; requestRef?: string }
 
-function transcriptMark(path: string): Mark {
-  try { const s = statSync(path); return { path, ino: s.ino, size: s.size } }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; return { path, ino: null, size: 0 } }
-}
-// Read complete rows backwards to pair each stdout with its preceding /model. Skip oversized tool results and an
-// unterminated last row. Offsets are bytes, including when a UTF-8 character spans reads.
-function* linesBack(fd: number, size: number, from = 0, maxBytes = 256 * 1024) {
-  // Include the preceding newline so a row already in progress at 'from' is excluded.
-  const floor = Math.max(0, from - 1)
-  let end = size, pos = size, complete = false
-  let parts: Buffer[] = []
-  while (pos > floor) {
-    const length = Math.min(pos - floor, 64 * 1024)
-    pos -= length
-    const buf = Buffer.allocUnsafe(length)
-    if (readSync(fd, buf, 0, length, pos) !== length) throw Error('transcript changed during read')
-    let hi = length
-    while (hi > 0) {
-      const nl = buf.lastIndexOf(10, hi - 1), start = pos + nl + 1
-      if (complete && end - start < maxBytes) parts.push(buf.subarray(nl + 1, hi))
-      if (nl < 0 && pos > floor) break
-      if (start < from) return
-      if (complete) yield { start, next: end + 1, text: end - start < maxBytes ? Buffer.concat(parts.reverse()).toString() : '' }
-      end = start - 1; hi = nl; complete = true; parts = []
+/** The model a transcript's newest answer was made with: what is answering, whatever was typed, saved or launched.
+ *  main: only the main thread's own answers (no sub-agent rows, no API error rows). Rows over 256 KB are passed over.
+ *  at: when the request for that answer was started (its api-request row), so an answer that was already on its
+ *  way when the model was switched does not count as newer than the switch; answered: when the answer was written. */
+export function lastAnswerModel(path: string, main = true, maxBytes = 64 * 1024 * 1024): { id: string; at: number; answered: number } | null {
+  let fd: number
+  try { fd = openSync(path, 'r') } catch { return null }
+  try {
+    const size = fstatSync(fd).size, sid = basename(path, '.jsonl')
+    const requests = new Map<string, number>()
+    let hit: { id: string; at: number; answered: number; ref?: string; start: number } | null = null
+    for (const { start, text } of linesBack(fd, size)) {
+      if (size - start > maxBytes) break
+      // Claude Code writes the request row next to its answer, before or after it: look a little further for it.
+      if (hit && hit.start - start > 1024 * 1024) break
+      const request = text.includes('"api-request"'), answer = !hit && text.includes('"assistant"')
+      if (!request && !answer) continue
+      let r
+      try { r = JSON.parse(text) } catch { continue }
+      const at = Date.parse(r?.timestamp)
+      if (!Number.isFinite(at)) continue
+      if (r.type === 'api-request' && typeof r.id === 'string') {
+        if (hit?.ref === r.id) { hit.at = Math.min(hit.at, at); break }
+        requests.set(r.id, at)
+        continue
+      }
+      if (hit || r.type !== 'assistant' || r.isApiErrorMessage || !validModel(r.message?.model)) continue
+      if (main && (r.isSidechain || r.agentId || (r.sessionId && r.sessionId !== sid) || (r.querySource && r.querySource !== 'repl_main_thread'))) continue
+      hit = { id: r.message.model, at, answered: at, ref: typeof r.requestRef === 'string' ? r.requestRef : undefined, start }
+      const asked = hit.ref ? requests.get(hit.ref) : undefined
+      if (asked !== undefined) hit.at = Math.min(hit.at, asked)
+      if (!hit.ref || asked !== undefined) break
     }
-  }
+    return hit && { id: hit.id, at: hit.at, answered: hit.answered }
+  } catch { return null } finally { closeSync(fd) }
 }
 
 /** Start immediately before send-keys. The chord flushes Claude's queue, so a
@@ -185,8 +199,8 @@ function newestChange(fd: number, mark: Mark, from: number) {
       // Reverse traversal: the first appended success at a given timestamp wins.
       if (!newest || output.at >= newest.at) newest = output
     }
-    const hit = typeof body === 'string' && /^<local-command-stdout>Set model to (?:`([^`<>]+)`|([^<>]+?))(?: and saved as your default for new sessions| for this session only)?(?: with `[a-z]+` effort)?<\/local-command-stdout>$/.exec(body)
-    const model = hit && selection(hit[1] ?? hit[2]!)
+    const stdout = typeof body === 'string' && /^<local-command-stdout>([^<>]+)<\/local-command-stdout>$/.exec(body)
+    const model = stdout && modelReceipt(stdout[1]!)
     const at = Date.parse(r.timestamp)
     output = model && Number.isFinite(at) && start >= from ? { ...model, at, start } : null
   }
@@ -198,6 +212,7 @@ export class MainModelTranscript {
   private completeThrough = 0
   private current: ModelChange | null = null
   private pending: ModelChange | null = null
+  private requested?: { value: string; saved: boolean }
   private acceptedAt: number
   private historyRead = false
   constructor(private manifest: string, private tmux: string, initialPath: string | null,
@@ -213,7 +228,10 @@ export class MainModelTranscript {
     if (!path) return null
     try {
       const hit = this.scan(path, history)
-      if (this.pending && this.apply(this.pending)) this.pending = null
+      if (this.pending) {
+        const canSave = !this.requested || (this.requested.saved && matchesModel(this.requested.value, this.pending))
+        if (!canSave || this.apply(this.pending)) this.pending = null
+      }
       return hit
     } catch (e) { this.report(e); return this.mark?.path === path ? this.current : null }
   }
@@ -258,7 +276,39 @@ export class MainModelTranscript {
     return this.current
   }
 
-  private apply(change: ModelChange): boolean {
+  // Polling continues while the TUI is busy or restarting. A receipt for another
+  // model during this command must not replace the choice the supervisor will read.
+  async withSelection<T>(value: string, switchMain: (writeError: string | null) => Promise<T>): Promise<T> {
+    const writeError = this.remember(value)
+    this.requested = { value, saved: writeError === null }
+    try { return await switchMain(writeError) }
+    finally {
+      this.acceptedAt = Math.max(this.acceptedAt, Date.now())
+      this.requested = undefined
+    }
+  }
+
+  /** What the manifest says the main starts with: model_override, else model (the supervisor's and the wrapper's rule). */
+  desired(): string | null {
+    try {
+      const m = JSON.parse(readFileSync(this.manifest, 'utf8'))
+      const value = m?.model_override ?? m?.model
+      return validModel(value) ? value : null
+    } catch { return null }
+  }
+
+  remember(value: string): string | null {
+    if (!validModel(value)) return '模型代號無效'
+    try {
+      if (!this.apply(selection(value)!)) return '主對話的 .cc-agent.json 已變動'
+    } catch (e) { return e instanceof Error ? e.message || e.name : String(e) }
+    // A late read of the old TUI must not overwrite a newer command.
+    this.pending = null
+    this.acceptedAt = Math.max(this.acceptedAt, Date.now())
+    return null
+  }
+
+  private apply(change: Selection): boolean {
     const previous = readFileSync(this.manifest, 'utf8'), m = JSON.parse(previous)
     if (!m || typeof m !== 'object' || Array.isArray(m) || (this.tmux && m.tmux_session && m.tmux_session !== this.tmux)) throw Error('主對話的 .cc-agent.json 不符')
     if (matchesModel(m.model ?? 'default', change)) {

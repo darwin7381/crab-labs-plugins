@@ -84,7 +84,7 @@ export async function sendTextParts(tg: Tg, chat: string, parts: { rich: string[
     }
     if (o.useRich) {
       try {
-        const r = await tg.call('sendRichMessage', { ...common, rich_message: { markdown: parts.rich[i] } })
+        const r = await tg.call('sendRichMessage', { ...common, rich_message: { markdown: parts.rich[i] } }, { richFallback: true })
         ids.push(Number(r.message_id))
         continue
       } catch (e) {
@@ -103,7 +103,7 @@ export async function sendTextParts(tg: Tg, chat: string, parts: { rich: string[
 export async function editText(tg: Tg, chat: string, id: number, text: { rich: string; plain: string }, useRich: boolean, keyboard?: Button[][] | null): Promise<void> {
   const markup = keyboard === undefined ? {} : { reply_markup: { inline_keyboard: keyboard ?? [] } }
   if (useRich) {
-    try { await tg.call('editMessageText', { chat_id: chat, message_id: id, rich_message: { markdown: text.rich }, ...markup }); return } catch (e) {
+    try { await tg.call('editMessageText', { chat_id: chat, message_id: id, rich_message: { markdown: text.rich }, ...markup }, { richFallback: true }); return } catch (e) {
       if (e instanceof TgTimeout) throw e
       if (e instanceof TgError && /message is not modified/i.test(e.description)) return
     }

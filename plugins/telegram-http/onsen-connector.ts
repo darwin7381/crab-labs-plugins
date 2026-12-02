@@ -16,6 +16,7 @@
 //             by-client-id/<n>, Onsen ≥ 0.35.2), cached; no table of our own, no client name sent. `onsen:<conversation id>` is a chat as it is.
 //   react     POST /v1/messages/<id>/reactions {emojis}; Telegram's reaction set is checked here (REACTIONS), as Telegram refused before.
 //   edit      PUT /v1/messages/<id> {text}.
+import { sendError, warnWrite } from './outbound-log.ts'
 import { randomUUID } from 'crypto'
 import { readFileSync } from 'fs'
 import { parseFleetConfig } from './fleet-config.ts'
@@ -68,6 +69,16 @@ export class BridgeSwitch {
   fresh(): boolean { this.at = -Infinity; return this.on() }
 }
 
+// Group commands and thread links share one endpoint lookup, including calls made while it is in flight.
+export function cachedBridgeBotName(read: () => Promise<string>, now = Date.now): () => Promise<string> {
+  let cached: { name: Promise<string>; expires: number } | undefined
+  return () => {
+    const at = now()
+    if (!cached || at >= cached.expires) cached = { name: read(), expires: at + CACHE_MS }
+    return cached.name
+  }
+}
+
 /** a Bot API call the connector refused to make (its bot is the bridge's now) */
 export class NoTelegram extends Error {
   readonly noTelegram = true
@@ -99,7 +110,7 @@ export class OnsenIds {
     const r = await this.o.request('GET', `/v1/conversations/by-chat/${encodeURIComponent(chat)}`, undefined, TRY_MS)
     const id = r && r.status === 200 ? r.json?.data?.id : undefined
     if (id == null) throw new Error(`Onsen has no conversation for chat ${chat} (${why(r)})`)
-    this.conv.set(chat, { id: String(id), at: (this.o.now ?? Date.now)() })
+    this.know(chat, String(id))
     return String(id)
   }
   /** the Onsen message a client message number stands for (`onsen:<id>` as it is), or null when Onsen has none */
@@ -109,16 +120,25 @@ export class OnsenIds {
     if (direct) return direct[1]!
     if (!s) return null
     const cid = await this.conversation(chat)
-    const key = `${cid}:${s}`, had = this.msg.get(key)
+    const key = this.messageKey(chat, s), had = this.msg.get(key)
     if (had && this.fresh(had)) return had.id
-    const r = await this.o.request('GET', `/v1/conversations/${cid}/messages/by-client-id/${encodeURIComponent(s)}`, undefined, TRY_MS)
+    const path = `/v1/conversations/${encodeURIComponent(cid)}/messages/by-client-id/${encodeURIComponent(s)}`
+    const scopedPath = chat.startsWith('-') ? path + '?chat=' + encodeURIComponent(chat) : path
+    const r = await this.o.request('GET', scopedPath, undefined, TRY_MS)
     if (r && r.status === 404) return null
     const id = r && r.status === 200 ? r.json?.data?.id : undefined
     if (id == null) throw new Error(`Onsen did not say which message ${s} is (${why(r)})`)
     this.msg.set(key, { id: String(id), at: (this.o.now ?? Date.now)() })
     return String(id)
   }
-  /** WO-197 segment 2: the conversation a chat stands for, as Onsen answered a write (`member:<name>` → their direct conversation) */
+  /** A group payload can carry the first writer's number. Read the raw Onsen message for the receiving bot's alias. */
+  async groupRef(member: string, chat: string, id: string): Promise<string> {
+    const r = await this.o.request('GET', '/messages/' + encodeURIComponent(id), undefined, TRY_MS).catch(() => null)
+    const numbers = r?.status === 200 ? numbersOf(r.json, member, chat) : []
+    this.learn(chat, numbers, id)
+    return numbers[0] ?? `onsen:${id}`
+  }
+  /** The conversation Onsen identified for this chat in a lookup or an incoming Item. */
   know(chat: string, id: string): void { this.conv.set(chat, { id, at: (this.o.now ?? Date.now)() }) }
   /** WO-197 segment 2: a conversation's thread for a client thread (the topic number a person's message carried): person_message's own `thread`
    *  (learned as they come), else GET /v1/conversations/<id>/threads?client_thread=<n>; null when Onsen has none */
@@ -128,25 +148,31 @@ export class OnsenIds {
     const cid = await this.conversation(chat)
     const key = `${cid}:${clientThread}`, had = this.threads.get(key)
     if (had && this.fresh(had)) return had.id
-    const r = await this.o.request('GET', `/v1/conversations/${cid}/threads?client_thread=${encodeURIComponent(clientThread)}`, undefined, TRY_MS)
+    const r = await this.o.request('GET', `/v1/conversations/${encodeURIComponent(cid)}/threads?client_thread=${encodeURIComponent(clientThread)}`, undefined, TRY_MS)
     const it = r && r.status === 200 ? (r.json?.items ?? r.json?.data?.items ?? [])[0] : undefined
     if (!it?.thread) return null
     this.learnThread(cid, clientThread, String(it.thread))
     return String(it.thread)
   }
-  /** the numbers a message became on its client are known (the bridge's report): each stands for it */
-  learn(cid: string, nums: string[], id: string): void {
+  /** Each connector serves one bot. Distinct Telegram chats can resolve to the same Onsen conversation after migration. */
+  private messageKey(chat: string, n: string): string { return JSON.stringify([chat, n]) }
+  learn(chat: string, nums: string[], id: string): void {
     const at = (this.o.now ?? Date.now)()
-    for (const n of nums) this.msg.set(`${cid}:${n}`, { id, at })
+    for (const n of nums) this.msg.set(this.messageKey(chat, n), { id, at })
   }
   get size(): { conversations: number; messages: number } { return { conversations: this.conv.size, messages: this.msg.size } }
 }
 
-export type Said = { onsenId: string; conversationId: string; replyToMessageId?: string; ids: string[]; held: boolean; why?: string }
+export type Said = { onsenId: string | null; conversationId: string; replyToMessageId?: string; ids: string[]; held: boolean; why?: string }
+
+export function receiptText(r: Said): string {
+  if (r.onsenId == null) return 'Onsen 已接受這則訊息，未回傳訊息編號；請勿重送。'
+  return r.held ? HELD : `sent (id: onsen:${r.onsenId})`
+}
+
 export type SayAsk = { idemKey?: string; chat: string; sender: string; text: string; kind?: string; turn_id?: string | null; replyTo?: string | null; thread?: string | null
   silent?: boolean; fileIds?: string[]; attachments?: Array<{ name: string; mime?: string; size?: number }> }
-/** WO-197 segment 2: a chat that names a person rather than a conversation (`member:<name>`): written with `to` (their direct conversation with this
- *  agent, CONTRACT §7d), for what has no chat of its own (the agent's owner: system warnings, ops notices) */
+/** The owner's direct conversation for system warnings and ops notices. */
 export const MEMBER_CHAT = /^member:([a-z0-9][a-z0-9_.-]{0,63})$/
 export const memberChat = (name: string): string => `member:${name}`
 
@@ -172,8 +198,8 @@ export class ConnectorSay {
     const waits = this.o.retryMs ?? RETRY_MS
     let r: { status: number; json: any } | null = null, err = ''
     for (let i = 0; ; i++) {
-      try { r = await this.o.request('POST', '/v1/messages', body, TRY_MS); err = '' } catch (e) { r = null; err = e instanceof Error ? e.message : String(e) }
-      if (r && r.status < 300) break
+      try { r = await this.o.request('POST', '/v1/messages', body, TRY_MS); err = '' } catch (e) { r = null; err = sendError(e) }
+      if (r && r.status >= 200 && r.status < 300) break
       // WO-197 (segment 2, sonn's ruling 9): a thread Onsen does not have in this conversation (a Telegram topic number a lane kept from before the
       // switch): written again without it, once
       if (r && r.status === 400 && body.thread != null && /thread/i.test(why(r))) {
@@ -190,26 +216,32 @@ export class ConnectorSay {
       await this.sleep(waits[i]!)
     }
     const d = r!.json?.data ?? r!.json ?? {}
-    const id = String(d.message_id ?? d.id), conv = String(d.conversation_id ?? cid)
-    if (to && conv) this.o.ids.know(a.chat, conv)                        // the owner's conversation, for what follows
+    const conv = String(d.conversation_id ?? cid)
+    if (to && conv) this.o.ids.know(a.chat, conv)
     if (d.duplicate) this.stats.duplicates++; else this.stats.written++
+    if (d.message_id == null && d.id == null) {
+      warnWrite(this.o.log, 'POST', '/v1/messages', { chat: a.chat }, `HTTP ${r!.status} accepted without a message id`)
+      return { onsenId: null, conversationId: conv, ...(reply != null ? { replyToMessageId: reply } : {}), ids: [], held: false }
+    }
+    const id = String(d.message_id ?? d.id)
     let said: Said
-    if (d.delivery === 'sent') { this.stats.direct++; said = { onsenId: id, conversationId: conv, ids: [], held: false } }
-    else said = await this.waitReport(id, conv)
+    if (d.delivery === 'sent') { this.stats.direct++; said = { onsenId: id, conversationId: conv, ids: [], held: false } }   // nothing draws it
+    else said = await this.waitReport(id, conv, a.chat)
     if (reply != null) said.replyToMessageId = reply
     return said
   }
 
   /** the bridge's report: GET /messages/<id> until delivery leaves pending (WAIT_MS at most) */
-  async waitReport(id: string, conv: string): Promise<Said> {
+  async waitReport(id: string, conv: string, chat: string): Promise<Said> {
     const end = Date.now() + (this.o.waitMs ?? WAIT_MS)
     let last = 'pending'
     while (true) {
       const r = await this.o.request('GET', `/messages/${id}`, undefined, Math.max(500, Math.min(TRY_MS, end - Date.now()))).catch(() => null)
       const st = r?.status === 200 ? r.json?.delivery?.state : undefined
       if (st === 'sent') {
-        const nums = numbersOf(r!.json)
-        this.o.ids.learn(conv, nums, id)
+        const reportedChat = ONSEN_CHAT.test(chat) || MEMBER_CHAT.test(chat) ? String(r!.json.chat ?? '') : chat
+        const nums = numbersOf(r!.json, this.o.agent, reportedChat)
+        this.o.ids.learn(reportedChat, nums, id)
         this.stats.delivered++
         return { onsenId: id, conversationId: conv, ids: nums, held: false }
       }
@@ -241,14 +273,16 @@ export class ConnectorSay {
   }
 }
 
-/** the client numbers of a message (GET /messages/<id>: aliases [{client_ref: "<chat>:<n>"}]), in order */
-export function numbersOf(m: any): string[] {
-  const out: string[] = []
+/** GET /messages/<id> can include multiple clients, bots and chats. A Telegram number belongs to exactly one such scope. */
+export function numbersOf(m: any, member: string, chat: string): string[] {
+  if (!chat) return []
+  const out = new Set<string>()
   for (const a of Array.isArray(m?.aliases) ? m.aliases : []) {
-    const ref = String(a?.client_ref ?? ''), n = ref.slice(ref.lastIndexOf(':') + 1)
-    if (n && !out.includes(n)) out.push(n)
+    if (a?.client !== 'telegram' || a.scope !== member || typeof a.client_ref !== 'string') continue
+    const [aliasChat, n, extra] = a.client_ref.split(':')
+    if (aliasChat === chat && n && extra === undefined && /^[1-9]\d*$/.test(n)) out.add(n)
   }
-  return out.sort((x, y) => (/^\d+$/.test(x) && /^\d+$/.test(y) ? Number(x) - Number(y) : x < y ? -1 : x > y ? 1 : 0))
+  return [...out].sort((x, y) => Number(x) - Number(y))
 }
 
 /** WO-197 segment 2 (sonn's ruling 4): Onsen draws a lane's or the router's label itself (fleet-core onsen_bridge.author_label of the sender part:

@@ -11,6 +11,7 @@
 //   ONSEN_FILES (filesOn): the switch, both directions; off by default. The `in` half needs Onsen ≥ 0.29.4 (an older one refuses attachment_file_ids on
 //   an `in` message: the sync then records it again without them, OnsenClient.withoutFiles); the `out` half Onsen ≥ 0.29.1.
 // A sticker is not stored (Telegram's own artwork, not a file anyone sent).
+import type { HttpFetch } from './service-http.ts'
 import { readFileSync, statSync } from 'fs'
 import { basename, extname } from 'path'
 import { ONSEN_FILE_MAX, type OnsenItem } from './onsen-client.ts'
@@ -51,7 +52,7 @@ export function mimeOf(name: string | null | undefined, given?: string | null): 
 
 export type Got = { bytes: Uint8Array; name?: string | null } | { why: string }
 export type Source = () => Promise<Got>
-export type Upload = (bytes: Uint8Array, o: { key: string; name?: string | null; mime?: string | null }) => Promise<{ id: string } | { error: string }>
+export type Upload = (bytes: Uint8Array, o: { key: string; callerLogsFailure?: boolean; name?: string | null; mime?: string | null }) => Promise<{ id: string } | { error: string }>
 
 /** a local file (a photo's inbox copy, a reply's file): its bytes, unless it is over Onsen's 25 MB or cannot be read */
 export function localFile(path: string): Got {
@@ -66,7 +67,7 @@ export function localFile(path: string): Got {
 /** a file from Telegram, fetched by the daemon itself (getFile, then its file path), into memory only. `size`: the message's own file_size (a file over
  *  the 20 MB a bot may download is not asked for) */
 export async function telegramFile(o: { fileId: string; size?: number; getFile: (id: string) => Promise<{ file_path?: string; file_size?: number }>
-  fileUrl: (path: string) => string; fetch?: typeof fetch; timeoutMs?: number }): Promise<Got> {
+  fileUrl: (path: string) => string; fetch?: HttpFetch; timeoutMs?: number }): Promise<Got> {
   const over = (n: number) => `over the 20 MB a bot may download from Telegram (${n} bytes)`
   if (o.size != null && o.size > TG_BOT_FILE_MAX) return { why: over(o.size) }
   try {
@@ -94,7 +95,7 @@ export async function storeFiles(item: OnsenItem, sources: Source[], upload: Upl
     try { got = await sources[i]!() } catch (e) { got = { why: errText(e) } }
     if ('why' in got) { not(got.why); continue }
     const name = a.name ?? got.name ?? null
-    const r = await upload(got.bytes, { key, name, mime: mimeOf(name, a.mime) }).catch(e => ({ error: errText(e) }))
+    const r = await upload(got.bytes, { key, name, callerLogsFailure: true, mime: mimeOf(name, a.mime) }).catch(e => ({ error: errText(e) }))
     if ('error' in r) { not(r.error); continue }
     ids.push(r.id)
     log('info', `onsen: files: ${key} stored as Onsen file ${r.id} (${got.bytes.byteLength} bytes)`)

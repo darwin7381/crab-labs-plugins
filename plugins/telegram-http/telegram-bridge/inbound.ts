@@ -1,26 +1,27 @@
 // inbound.ts: one bot's long poll inside telegram-bridge (WO-196 part B, ticket item 2): Telegram → Onsen's bridge interface (CONTRACT §7d 「進」).
 //
-//   poll      getUpdates with allowed_updates message, edited_message, callback_query, message_reaction (Telegram sends a person's reactions only
+//   poll      getUpdates with allowed_updates message, edited_message, callback_query, my_chat_member, message_reaction (Telegram sends a person's reactions only
 //             when asked). An update is confirmed to Telegram (the next call's offset passes it) only once it is done: written into Onsen, or
 //             one that needs no write (a button, /start, a pairing reply, a dropped message). The first update not done holds the offset, so
 //             nothing unwritten is ever confirmed: a restart gets it again.
-//   gate      that agent's own access.json, as its daemon reads it (tg-access.ts): DM allowlist and pairing, group policy and mentions.
+//   gate      that agent's own access.json (tg-access.ts): DM allowlist and pairing, group and sender allowlists.
 //   write     a person's message: its file fetched from Telegram (≤ 20 MB, onsen-files.ts telegramFile) and stored with POST /v1/files,
-//             then POST /v1/bridge/messages (idem_key
-//             tg:<agent>:<chat>:<message id>). Only when Onsen took it: 👀 (access.json ackReaction; unset = 👀, '' = none) and done. An edit:
+//             then POST /v1/bridge/messages (§4c group key, bot-local DM key). A fresh DM write adds the configured 👀. Group acknowledgments arrive on the feed. An edit:
 //             POST /v1/bridge/messages/edit; a reaction: POST /v1/bridge/reactions. Writes go strictly in order, one at a time per bot.
 //   Onsen down a write Onsen does not take (no answer, 5xx, 429, 401, 404 no_endpoint) is tried again (2 s, 4 s, then every 5 s) and holds every
 //             later write of this bot. A person's message not written 15 s after it came gets one reply: 「Onsen 現在連不上，這一則還沒交給 <agent>；
 //             連上會自動補交，不用重傳。」 (once per message, remembered across restarts). Nothing is dropped and nothing written twice (the idem_key).
 //   refused   403 not_allowed (unknown_identity before Onsen 0.35.1): not tried again, nothing answered, done. 400: not tried again; in a DM one reply
 //             saying it was not handed over.
-//   local     /start and /help in a DM: the bridge answers (the daemon's text). Any other /command goes to Onsen as a message, kind `command`.
+//   local     /start and /help in a DM: the bridge answers (the daemon's text). Group commands need a bot target.
 //             A button: an Action's option → POST /v1/bridge/actions/<id>/resolve; 「不要顯示這則」 under the pinned status → dismissed here.
-import { expandHiddenEntities } from '../entities.ts'
+import { inChat } from '../outbound-log.ts'
+import { expandHiddenEntities, telegramCommand } from '../entities.ts'
 import { forwardFrom, inboundShape } from '../onsen-client.ts'
 import { mimeOf, telegramFile, TG_BOT_FILE_MAX } from '../onsen-files.ts'
 import { richToMarkdown } from '../rich-inbound.ts'
 import type { Agent } from './agent.ts'
+import { chatWrite, isGroup, membership, membershipWrite, messageKey, telegramMentions, type ChatWrite } from './groups.ts'
 import { errCode, errSaid, retryable, type Answer, type OnsenClient } from './onsen.ts'
 import { SEND_NOW } from '../control-wait.ts'
 import type { KeyRec, StateStore } from './state.ts'
@@ -29,7 +30,7 @@ import { displayName, mediaKindLabel, metaExcerpt, safeName } from './tg-format.
 import { errText, TgError } from './tg.ts'
 
 type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
-export const ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', 'message_reaction']
+export const ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', 'message_reaction', 'my_chat_member']
 export const SORRY_MS = 15_000
 export const sorryText = (name: string): string => `Onsen 現在連不上，這一則還沒交給 ${name}；連上會自動補交，不用重傳。`
 export const START_TEXT = `This bot bridges Telegram to a Claude Code session.\n\nTo pair:\n1. DM me anything — you'll get a 6-char code\n2. In Claude Code: /telegram:access pair <code>\n\nAfter that, DMs here reach that session.`
@@ -40,6 +41,9 @@ type Entry = { u: any; id: number; done: boolean; kind: 'write' | 'local'; arriv
 export type PollerDeps = {
   onsen: OnsenClient
   state: StateStore
+  unknownChatEndpoints: Set<string>
+  startupMemberships?: Map<string, Promise<void>>
+  agents: ReadonlyMap<string, Agent>
   log: Log
   now?: () => number
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
@@ -63,6 +67,7 @@ export type PollerDeps = {
 /** how long an album's items are waited for after its newest one arrived (server.ts ALBUM_WINDOW_MS, 1.5 s), so media_group_count is known */
 export const ALBUM_MS = 1_500
 const META_UNKNOWN = /(不收的欄位|unknown)[^；;]*client_meta/i
+const missingChatEndpoint = (answer: Answer): boolean => answer.status === 404 && errCode(answer) !== 'no_endpoint'
 
 /** the facts of a person's Telegram message that §7d's named fields do not carry, under the attribute names server.ts puts on the <channel> tag
  *  (CONTRACT §7d client_meta; the connector turns each key into that attribute). Values as the daemon writes them (strings). */
@@ -124,7 +129,8 @@ export class Poller {
   failingSince: number | null = null
   private backoff = 0
   readonly stats = { polls: 0, updates: 0, written: 0, failed_tries: 0, conflicts: 0 }
-  constructor(readonly a: Agent, readonly d: PollerDeps) {}
+  private readonly startupMemberships: Map<string, Promise<void>>
+  constructor(readonly a: Agent, readonly d: PollerDeps) { this.startupMemberships = d.startupMemberships ?? new Map() }
   private now(): number { return (this.d.now ?? Date.now)() }
   private sleep(ms: number): Promise<void> { return (this.d.sleep ?? defaultSleep)(ms, this.ac.signal) }
 
@@ -132,7 +138,44 @@ export class Poller {
     if (this.running) return
     this.running = true
     this.ac = new AbortController()
+    this.reportMemberships()
     this.loopP = this.loop().catch(e => this.d.log('error', `${this.a.member}: poll loop ended: ${errText(e)}`))
+  }
+  private reportMemberships(): void {
+    const a = this.a, access = a.access()
+    if (!access || access.dmPolicy === 'disabled') return
+    const state = this.d.state.data
+    const groups = new Set([...Object.keys(access.groups ?? {}), ...(state.inboundGroups[a.member] ?? [])])
+    for (const sent of Object.values(state.sent)) if (sent.member === a.member) groups.add(sent.chat)
+    for (const chat of groups) {
+      if (!/^-\d+$/.test(chat)) continue
+      const pending = this.startupMemberships.get(chat)
+      const probe = inChat(chat, () => this.reportMembership(chat, this.ac.signal))
+      // Onsen resolves mentions at write time. Wait only for the bots checking this particular group.
+      const ready = pending ? Promise.all([pending, probe]).then(() => {}) : probe
+      this.startupMemberships.set(chat, ready)
+      void ready.then(() => { if (this.startupMemberships.get(chat) === ready) this.startupMemberships.delete(chat) })
+    }
+  }
+  private async reportMembership(chat: string, signal: AbortSignal): Promise<void> {
+    const a = this.a
+    try {
+      let status
+      try {
+        status = membership(await a.tg.call('getChatMember', { chat_id: chat, user_id: Number(a.botId) }, { signal, timeoutMs: 5000 }))
+      } catch (err) {
+        if (!(err instanceof TgError && /bot (?:was kicked|is not a member)/i.test(err.description))) throw err
+        status = 'left' as const
+        this.d.log('info', `${a.member}: startup membership for chat ${chat}: ${err.description}; reporting left`)
+      }
+      if (signal.aborted) return
+      if (!status) throw new Error('unknown Telegram membership status')
+      const change = membershipWrite(a.member, chat, status, this.now())
+      const ans = await this.putChatChange(change, signal)
+      if (ans && (ans.status < 200 || ans.status >= 300)) throw new Error(`Onsen HTTP ${ans.status} ${errSaid(ans)}`)
+    } catch (err) {
+      if (!signal.aborted) this.d.log('warn', `${a.member}: startup membership for chat ${chat}: ${errText(err)}`)
+    }
   }
   /** stop polling (within the call in flight: it is aborted); what is done gets confirmed to Telegram first */
   async stop(): Promise<void> {
@@ -203,7 +246,7 @@ export class Poller {
     for (const e of this.entries.values()) {
       if (e.done || e.kind !== 'write') continue
       w = Math.min(w, Math.max(200, e.nextAt - t))
-      if (e.u.message && !e.cache.sorry) w = Math.min(w, Math.max(200, e.arrivedAt + (this.d.sorryMs ?? SORRY_MS) - t))
+      if (e.u.message && !e.cache.chatWrite && !e.cache.sorry) w = Math.min(w, Math.max(200, e.arrivedAt + (this.d.sorryMs ?? SORRY_MS) - t))
     }
     return w
   }
@@ -221,7 +264,7 @@ export class Poller {
       }
       if (e.done) continue
       if (e.kind === 'write') {
-        if (!held && this.albumReady(e) && this.now() >= e.nextAt) await this.write(e)
+        if (!held && this.albumReady(e) && this.now() >= e.nextAt) await inChat((e.u.my_chat_member ?? e.u.message ?? e.u.edited_message ?? e.u.message_reaction)?.chat?.id, () => this.write(e))
         if (!e.done) { held = true; await this.maybeSorry(e) }
       }
     }
@@ -247,6 +290,12 @@ export class Poller {
     const u = e.u, a = this.a
     if (process.env.TELEGRAM_BRIDGE_DEBUG) this.d.log('info', `${a.member}: update ${e.id} keys=${Object.keys(u).join(',')} chat=${u.message?.chat?.id ?? ''} from=${u.message?.from?.id ?? ''} text=${typeof u.message?.text === 'string' ? u.message.text.length : '-'}`)
     if (u.callback_query) { await this.button(u.callback_query); e.done = true; return }
+    if (u.my_chat_member || u.message?.migrate_to_chat_id != null) {
+      e.cache.chatWrite = chatWrite(a, u)
+      if (e.cache.chatWrite) e.kind = 'write'
+      else e.done = true
+      return
+    }
     if (u.edited_message) {
       const m = u.edited_message, acc = a.access()
       if (!m.from || m.from.is_bot || !acc || !mayAct(acc, m.chat, String(m.from.id))) { e.done = true; return }
@@ -269,12 +318,12 @@ export class Poller {
     // WO-196 (Chiron 11-27): the person wrote to the bot in a DM (/start included), so the chat exists: a chat marked gone for the pinned status
     // has it again (pinAllowed still asks allowFrom)
     if (m.chat?.type === 'private') a.chatAlive(String(m.chat.id))
-    if (cmd === 'start' || cmd === 'help') {
+    if (m.chat?.type === 'private' && (cmd === 'start' || cmd === 'help')) {
       // the bridge answers these two itself, in a DM, to whoever the daemon answered (no pairing side effects); never written (as the daemon)
       if (dmCommandGate(a.stateDir, m)) await this.send(String(m.chat.id), cmd === 'start' ? START_TEXT : HELP_TEXT)
       e.done = true; return
     }
-    const g = gate(a.stateDir, m, a.username)
+    const g = gate(a.stateDir, m)
     if (g.action === 'drop') { if (process.env.TELEGRAM_BRIDGE_DEBUG) this.d.log('info', `${a.member}: update ${e.id} dropped by the gate`); e.done = true; return }
     if (g.action === 'pair') {
       a.stats.pairing++
@@ -293,11 +342,33 @@ export class Poller {
   }
 
   // ---- writing into Onsen ----------------------------------------------------------------------------------------------------------
+  /** A missing WO-217 route is reported once per kind across the bridge, including startup probes. */
+  private async putChatChange(change: ChatWrite, signal?: AbortSignal): Promise<Answer | null> {
+    const ans = await this.d.onsen.req('PUT', change.path, change.body, {
+      handledHttpError: missingChatEndpoint, ...(signal && { signal, timeoutMs: 5000 }),
+    })
+    if (!missingChatEndpoint(ans)) return ans
+    if (!this.d.unknownChatEndpoints.has(change.kind)) {
+      this.d.unknownChatEndpoints.add(change.kind)
+      this.d.log('warn', `Onsen answered 404 for the chat ${change.kind} endpoint; skipping this update`)
+    }
+    return null
+  }
+
   private async write(e: Entry): Promise<void> {
     e.tries++
     let ans: Answer | null = null, what = ''
     try {
-      if (e.u.message) { what = 'message'; ans = await this.writeMessage(e) }
+      const chat = (e.u.my_chat_member ?? e.u.message ?? e.u.edited_message ?? e.u.message_reaction)?.chat
+      const membershipReady = chat && this.startupMemberships.get(String(chat.id))
+      if (membershipReady) await membershipReady
+      if (!this.running && this.ac.signal.aborted) return
+      if (e.cache.chatWrite) {
+        const change = e.cache.chatWrite
+        what = change.kind
+        ans = await this.putChatChange(change)
+        if (!ans) { e.done = true; this.ok(); return }
+      } else if (e.u.message) { what = 'message'; ans = await this.writeMessage(e) }
       else if (e.u.edited_message) { what = 'edit'; ans = await this.writeEdit(e) }
       else if (e.u.message_reaction) { what = 'reaction'; ans = await this.writeReaction(e) }
       else { e.done = true; return }
@@ -307,7 +378,8 @@ export class Poller {
     if (ans.status >= 200 && ans.status < 300) return this.written(e, what, ans)
     const code = errCode(ans)
     if (ans.status === 409 && what === 'message') {                 // the same idem_key with other content: it is in Onsen already
-      this.d.log('warn', `${this.a.member}: ${this.ref(e)} answered 409 (${errSaid(ans)}); it is in Onsen already, taken as written`)
+      if (!(ans.json?.data?.duplicate && ans.json.data.message_id != null))
+        this.d.log('warn', `${this.a.member}: ${this.ref(e)} answered 409 (${errSaid(ans)}); it is in Onsen already, taken as written`)
       return this.written(e, what, ans)
     }
     if (ans.status === -1 || retryable(ans)) {
@@ -335,6 +407,7 @@ export class Poller {
     if (this.failingSince != null) { this.d.log('info', `${this.a.member}: Onsen takes writes again (after ${Math.round((this.now() - this.failingSince) / 1000)} s)`); this.failingSince = null }
   }
   private ref(e: Entry): string {
+    if (e.cache.chatWrite) return `PUT ${e.cache.chatWrite.path}`
     const m = e.u.message ?? e.u.edited_message ?? e.u.message_reaction
     return `${e.u.message ? 'message' : e.u.edited_message ? 'the edit of' : 'a reaction on'} tg:${m?.message_id} in chat ${m?.chat?.id}`
   }
@@ -344,21 +417,29 @@ export class Poller {
     this.stats.written++
     if (what !== 'message') return
     const m = e.u.message, chat = String(m.chat.id)
-    if (ans.json?.data?.duplicate) this.a.stats.duplicates++; else this.a.stats.written++
+    const data = ans.json?.data
+    const duplicate = data?.duplicate
+    const recordedGroup = isGroup(m.chat) && (ans.status < 300 || (duplicate && data.message_id != null))
+    if (recordedGroup) this.d.state.rememberGroup(this.a.member, chat)
+    if (duplicate) this.a.stats.duplicates++; else this.a.stats.written++
     this.a.pending.inbound({ chat, client_msg_id: String(m.message_id), sent_at: new Date((m.date ?? 0) * 1000).toISOString(), kind: e.cache.body?.kind ?? 'text' } as any)
-    // 👀: Onsen has it (the daemon's ackReaction; unset: 👀; '': none)
+    if (e.cache.sorry) this.d.log('info', `${this.a.member}: tg:${m.message_id} in chat ${chat} handed over after the Onsen-down sentence`)
+    if (isGroup(m.chat)) {
+      if (Array.isArray(data?.to)) this.d.log('info', `${this.a.member}: group message ${data.message_id} in chat ${chat}, to=${JSON.stringify(data.to)}`)
+      return
+    }
+    if (ans.status === 409 || duplicate) return
     const ack = this.a.access()?.ackReaction ?? '👀'
     if (ack) {
       const p = this.a.tg.call('setMessageReaction', { chat_id: chat, message_id: m.message_id, reaction: [{ type: 'emoji', emoji: ack }] })
       this.a.seen.ack(chat, m.message_id, p)
       void p.catch(err => this.d.log('warn', `${this.a.member}: ${ack} on tg:${m.message_id} failed: ${errText(err)}`))
     }
-    if (e.cache.sorry) this.d.log('info', `${this.a.member}: tg:${m.message_id} in chat ${chat} handed over after the Onsen-down sentence`)
   }
   private async maybeSorry(e: Entry): Promise<void> {
     const m = e.u.message
-    if (!m || e.cache.sorry || this.failingSince == null || this.now() - e.arrivedAt < (this.d.sorryMs ?? SORRY_MS)) return
-    const key = `${this.a.member}:${m.chat.id}:${m.message_id}`
+    if (!m || e.cache.chatWrite || e.cache.sorry || this.failingSince == null || this.now() - e.arrivedAt < (this.d.sorryMs ?? SORRY_MS)) return
+    const key = messageKey(this.a.member, m)
     e.cache.sorry = true
     if (this.d.state.data.sorry[key]) return
     this.d.state.data.sorry[key] = this.now(); this.d.state.dirty()
@@ -382,6 +463,10 @@ export class Poller {
       else text = ''
       const rt = m.reply_to_message && !m.reply_to_message.forum_topic_created ? m.reply_to_message : null
       const thread = m.message_thread_id != null && m.is_topic_message !== false ? String(m.message_thread_id) : null
+      const createdName = m.reply_to_message?.forum_topic_created?.name
+      const storedName = thread ? this.d.topicName?.(a.member, chat, thread) : null
+      const group = isGroup(m.chat)
+      const topicName = group ? storedName ?? createdName : createdName ?? storedName
       let att = shape.attachments?.[0] ?? null, attK = attKind(shape.kind)
       // a text (or rich) message with no file of its own that replies to one with a file: that file comes with it (server.ts replyAttachment; the
       // tag then says attachment_origin="reply")
@@ -391,23 +476,23 @@ export class Poller {
       } else e.cache.photo = shape.kind === 'photo'
       const fo = m.forward_origin
       e.cache.body = {
-        member: a.member, client_user_id: String(m.from.id),
+        member: a.member, client_user_id: String(m.from.id), mentions: telegramMentions(m, this.d.agents.values()),
         client_user: { username: m.from.username ?? null, display_name: [m.from.first_name, m.from.last_name].filter(Boolean).join(' ') || null },
         chat, client_msg_id: String(m.message_id), sent_at: new Date((m.date ?? 0) * 1000).toISOString(), text,
         // WO-179 (Onsen 0.39.5): a group's own name, for display (the conversation's title); null in a DM
-        chat_title: (m.chat?.type === 'group' || m.chat?.type === 'supergroup') && typeof m.chat.title === 'string' && m.chat.title.trim() ? m.chat.title : null,
-        kind: shape.kind, attachment_file_ids: [] as string[],
+        chat_title: group && typeof m.chat.title === 'string' && m.chat.title.trim() ? m.chat.title : null,
+        kind: shape.kind === 'command' && group && !telegramCommand(m.text)?.target ? 'text' : shape.kind, attachment_file_ids: [] as string[],
         attachments: att ? [{ kind: attK, name: att.name ?? null, mime: att.mime ?? mimeOf(att.name) ?? null, bytes: att.size ?? null, client_ref: att.file_id ?? null }] : [],
         reply_to_client_msg_id: rt ? String(rt.message_id) : null,
         reply_quote: m.quote?.text ? metaExcerpt(m.quote.text) : null,
         reply_to_text: rt ? ((t => t ? metaExcerpt(t) : null)(rt.text ?? rt.caption ?? (rt.rich_message ? richToMarkdown(rt.rich_message) || undefined : undefined) ?? mediaKindLabel(rt))) : null,
         reply_to_user: rt ? (rt.from ? displayName(rt.from) : rt.sender_chat ? (safeName(rt.sender_chat.title ?? rt.sender_chat.username) || String(rt.sender_chat.id)) : null) : null,
         client_thread: thread,
-        topic_name: thread ? (m.reply_to_message?.forum_topic_created?.name ?? this.d.topicName?.(a.member, chat, thread) ?? null) : null,
+        topic_name: thread ? topicName ?? null : null,
         forward_from: tagForwardFrom(m),                                   // the daemon tag's value (Chiron 15:40Z ruling, §7d)
         forward_date: fo?.date || m.forward_date ? new Date(Number(fo?.date ?? m.forward_date) * 1000).toISOString() : null,
         media_group_id: m.media_group_id ? String(m.media_group_id) : null,
-        idem_key: `tg:${a.member}:${chat}:${m.message_id}`,
+        idem_key: `tg:${messageKey(a.member, m)}`,
       }
       if (thread && e.cache.body.topic_name) this.d.noteTopic?.(a.member, chat, thread, e.cache.body.topic_name)
     }
@@ -416,7 +501,7 @@ export class Poller {
     const att = body.attachments[0]
     if (att?.client_ref && !e.cache.fileDone) {
       if (!e.cache.got) {
-        const got = await telegramFile({ fileId: att.client_ref, size: att.bytes ?? undefined, getFile: id => a.tg.getFile(id), fileUrl: p => a.tg.fileUrl(p) })
+        const got = await telegramFile({ fileId: att.client_ref, size: att.bytes ?? undefined, getFile: id => a.tg.getFile(id), fileUrl: p => a.tg.fileUrl(p), fetch: a.tg.fetch })
         if ('why' in got) {
           this.d.log('warn', `${a.member}: the file of tg:${m.message_id} is not stored in Onsen: ${got.why}; written with its name and Telegram id only`)
           e.cache.fileDone = true; e.cache.notStored = true
@@ -444,10 +529,12 @@ export class Poller {
   }
   async writeEdit(e: Entry): Promise<Answer> {
     const m = e.u.edited_message
+    // Edits address the receiving bot's alias, even when supergroup numbers coincide.
+    const key = `${this.a.member}:${m.chat.id}:${m.message_id}`
     const text = m.text != null ? expandHiddenEntities(String(m.text), m.entities) : m.caption != null ? expandHiddenEntities(String(m.caption), m.caption_entities)
       : m.rich_message ? (richToMarkdown(m.rich_message) || '') : ''
     const ans = await this.d.onsen.req('POST', '/bridge/messages/edit', { member: this.a.member, chat: String(m.chat.id), client_msg_id: String(m.message_id), text,
-      edited_at: new Date((Number(m.edit_date) || Math.floor(this.now() / 1000)) * 1000).toISOString() }, { idem: `tg:${this.a.member}:${m.chat.id}:${m.message_id}:edit:${m.edit_date ?? ''}` })
+      edited_at: new Date((Number(m.edit_date) || Math.floor(this.now() / 1000)) * 1000).toISOString() }, { idem: `tg:${key}:edit:${m.edit_date ?? ''}` })
     if (ans.status === 404 && errCode(ans) !== 'no_endpoint') return { status: 200, json: { data: { changed: false, unknown: true } } }   // a message Onsen never had
     return ans
   }
