@@ -1,3 +1,12 @@
+## 1.59.36 — 2026-12-03（「忙不忙」以 Claude Code 自己的登記為準；畫面上的字騙不了判定；讀畫面紀錄搬出工作區；Chiron #202729／#202733，Joey TG 8882）
+
+- 12-02 08:16–21:15（UTC）Elsa 被判「忙」約 10 小時，Joey 的 3 則訊息一直沒交進去。Claude Code 自己的登記（`~/.claude/sessions/<pid>.json`）同一段時間都是 idle。
+- 原因：連接器把讀畫面的紀錄寫在 agent 自己的工作區（`.lanes/run/`）。Claude Code 會把一次 Bash 期間工作區裡被改過的檔印到對話上（tool result 的 bashEditDiff），畫面上就出現了紀錄裡的「esc to interrupt」「working」。舊版在輸入框上面也找「esc to interrupt」，讀到自己的紀錄判忙，再寫一筆，繞成迴圈。
+- 「esc to interrupt」只認輸入框下面的狀態列（有輸入框時）。用 28 隻 agent 存下的 11,769 張有活動行的畫面重算：真的在忙的沒有一張只靠輸入框上面的這幾個字，靠它判忙的 4 張全是 Elsa 這次的誤判。
+- Claude Code 的登記檔說 idle、連續超過 60 秒（`SCREEN_REGISTRY_GRACE_MS`），畫面判的 working／compacting（Jev 的或程式的）就不再讓主對話算忙；紀錄 detail 寫 `screen_overruled`（畫面說什麼、誰判的、登記閒了幾秒）。statusOf 自己從「登記寫 busy、但 hook 顯示回合已結束」推出來的 idle（registry_stale，另一個 Stop hook 把回合推回去的情形）和 dialog_open 不算，畫面照舊優先。
+- 機器設定（`~/.config/crab-labs-plugins/env`）有 `LANES_LOG_ROOT` 時，daemon 啟動就把讀畫面和 Jev 的紀錄（jev-calls.jsonl、screen-verdicts.jsonl、screen-exceptions.jsonl、triage-shadow.jsonl、screen-questions-*.json）改寫到 `<LANES_LOG_ROOT>/<agent>/`，並在 `<lanes>/run/log-dir` 留一行路徑；主對話的兩個 hook（main-answered-gate.py、main-summary-gate.py）照這個路徑寫 jev-calls.jsonl。沒有設定（測試、還沒設的機器）就跟以前一樣寫在 `<lanes>/run/`。舊檔留在原處，不搬。
+- daemon 換版即可，不用重開 agent。
+
 ## 1.59.35 — 2026-12-01（模型選單的「目前」讀實際回話的模型；/clear 只清一次；Joey TG 8800／8802）
 
 - 12-01 23:09 三明治、Nestor：選單顯示「目前 Opus 5.5」，兩隻從 21:29／21:24 起每一則回話都是 Fable 5.2。選單讀的是 transcript 裡最後一筆 `/model` 紀錄（15:27／15:29 的 Opus）；用別的模型重開、回合中換模型、Claude Code 自己降級，都不會留下那筆紀錄。

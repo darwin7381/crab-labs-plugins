@@ -23,6 +23,7 @@ import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { StatusView } from './onsen-status.ts'
 import type { AgentActivity, BackgroundAgentSummary } from './background-agents.ts'
 import type { PaneLook } from './pane-look.ts'
+import { runLogDir } from './run-log-dir.ts'
 
 // ------------------------------------------------------------------ regions (port of jev_screen.py regions(), 2026-11-26)
 const RULE = /^\s*[─━]{20,}\s*$/
@@ -101,7 +102,11 @@ export function regionParts(text: string): Parts {
     interrupted_is_latest_output: latestIs(INTERRUPTED, [COMMAND, INCOMING]),
     finished_marker_comes_after_it: !!(actI.length && finI.length && finI[finI.length - 1]! > actI[actI.length - 1]!),
     tool_running_line: above.slice(-10).some(r => r.includes('Running…')),
-    esc_to_interrupt: blob.includes('esc to interrupt'),
+    // 1.59.36 (Chiron #202729; Joey TG sonn:8882): with an input box, only the footer under it. Claude Code prints 「· esc to interrupt」 there while a
+    // turn runs; above the box it is conversation text, and Elsa's screen showed the reader's own log (「"esc to interrupt":true」) there for ten hours.
+    // Re-read over the 28 agents' question banks (12-03, 11,769 screens with a live activity line): no working screen had it above the box only, the
+    // four busy that way were all Elsa's false ones
+    esc_to_interrupt: (idx.length >= 2 ? below.join('\n') : blob).includes('esc to interrupt'),
   }
   return { st: { ...st, counted_by_program: { running_agents: agents, shells, monitors, background_tasks }, found_by_program: found }, above, box, below }
 }
@@ -605,6 +610,21 @@ function recordView(judged: ScreenVerdict | null, st: Regions | null, prog: Stat
   // WO-168 (Chiron #200727; sandwich-master 11-27 13:00Z): a judge that calls the usage-limit line under the prompt a menu is not taken: the input box is
   // there and nothing else on the screen is a dialog; the program's own reading of the screen stands instead
   if (v && st && v.state === 'waiting_for_human' && st.has_input_box && facts?.usage_notice) v = programVerdict(st, facts)
+  // 1.59.36 (Chiron #202729; Joey TG sonn:8882): Claude Code's own registry outranks the screen for 「busy」. A working or compacting verdict (Jev's or the
+  // program's) does not hold a main busy that Claude Code's session file has said is idle, without a break, for registryGraceMs() (60 s): the screen
+  // can show work that is not there (Elsa 12-02: its own log text, ten hours, three of Joey's messages held). Not when the idle is statusOf's own
+  // reading of a file that said busy (registry_stale: a Stop another hook pushed back, the screen is right there) or a dialog the file reported
+  const pd0 = (prog.detail ?? {}) as Record<string, any>
+  const fileIdle = prog.state === 'idle' && pd0.registry_stale == null && pd0.dialog_open !== true
+  const idleSince = f.since ? f.since('registry_file_idle', fileIdle ? 'idle' : 'not') : null
+  if (v && st && (v.state === 'working' || v.state === 'compacting') && fileIdle && idleSince != null) {
+    const idleMs = (f.now ?? Date.now()) - idleSince
+    if (idleMs >= registryGraceMs()) {
+      const pv = programView(prog)
+      const seen0 = sc ? { ...(sc.look !== false ? { screen: { hash: sc.hash, seen_at: isoMs(sc.seen_at) } } : {}) } : {}
+      return { ...pv, detail: { ...pv.detail, ...seen0, screen_overruled: { said: v.state, by: v.by, registry_idle_s: Math.round(idleMs / 1000) } } }
+    }
+  }
   // WO-168: which screen this record is for, and whether real text is typed in its input box
   const seen = st && sc ? { ...(sc.look !== false ? { screen: { hash: sc.hash, seen_at: isoMs(sc.seen_at) } } : {}), ...(st.has_input_box && facts?.input_typed != null ? { input_typed: facts.input_typed } : {}) } : {}
   const pd = (prog.detail ?? {}) as Record<string, any>
@@ -727,6 +747,9 @@ function observe(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, 
     queue: { pending: f.queue?.pending ?? null, unread_by_member: f.queue?.unread_by_member ?? null }, last_activity_at: prog.last_activity_at ?? null,
     reported_at: isoMs(now), evidence: v ? { source: v.by === 'jev' ? 'classifier' : 'runtime', confidence: v.p } : { source: 'runtime', confidence: null } }
 }
+/** 1.59.36: how long Claude Code's session file must have said idle before a working screen no longer holds the main busy (SCREEN_REGISTRY_GRACE_MS,
+ *  default 60 s; a turn's start is in the file within about 0.5 s) */
+export const registryGraceMs = (): number => { const n = Number(process.env.SCREEN_REGISTRY_GRACE_MS ?? 60_000); return Number.isFinite(n) && n >= 0 ? n : 60_000 }
 /** a since memory: when each key first had its present value (a value that changes starts again) */
 export class Since {
   private m = new Map<string, { v: string; at: number }>()
@@ -1013,7 +1036,7 @@ export class ScreenStatus {
    *  are read back from the file's tail at start and when the day turns, so a restart does not write a screen twice */
   private bankIt(c: Cur, v: ScreenVerdict, ver: string | null): void {
     const now = this.now(), day = iso(now).slice(0, 10)
-    const f = join(this.d.lanesDir, 'run', 'screen-verdicts.jsonl')
+    const f = join(runLogDir(this.d.lanesDir), 'screen-verdicts.jsonl')   // 1.59.36: outside the workspace (run-log-dir.ts)
     if (!this.bank || this.bank.day !== day) this.bank = { day, hashes: bankedOn(f, day) }
     const key = bankKey(c.hash, ver)
     if (this.bank.hashes.has(key)) return
@@ -1022,7 +1045,7 @@ export class ScreenStatus {
     const rec = { ts: iso(now), agent: this.d.agent, hash: c.hash, judge_version: ver, has_input_box: st.has_input_box, screen: screenRegions(st),
       counted_by_program: st.counted_by_program, found_by_program: st.found_by_program, verdict: verdictFields(v) }
     try {
-      mkdirSync(join(this.d.lanesDir, 'run'), { recursive: true })
+      mkdirSync(runLogDir(this.d.lanesDir), { recursive: true })
       try { if (statSync(f).size > BANK_MAX) renameSync(f, `${f}.1`) } catch {}
       appendFileSync(f, JSON.stringify(rec) + '\n')
       this.stats.banked++

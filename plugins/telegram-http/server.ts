@@ -29,6 +29,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, statSync, renameSync, realpathSync, chmodSync, appendFileSync, openSync, closeSync, readSync, existsSync } from 'fs'
 import { homedir, hostname } from 'os'
 import { join, extname, sep, dirname, basename } from 'path'
+import { agentLogDir, LOG_DIR_POINTER, moveRunLogs, runLogDir } from './run-log-dir.ts'
 import { spawnSync } from 'child_process'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'http'
 import {
@@ -1260,6 +1261,25 @@ function persistInbound(notif: { method: string; params: unknown }): string | nu
 // If the transcript dir can't be resolved (AGENT_WORKSPACE_DIR env override →
 // STATE_DIR-parent heuristic), falls back to legacy ack-on-write.
 const AGENT_WORKSPACE_DIR = process.env.AGENT_WORKSPACE_DIR ?? dirname(STATE_DIR)
+// 1.59.36 (Chiron #202729 / #202733; Joey TG sonn:8882): the screen and Jev logs leave the agent's workspace when the machine config names a root
+// (LANES_LOG_ROOT; run-log-dir.ts): Claude Code printed them back onto the very screen the reader reads (Elsa held as busy for ten hours)
+{
+  const root = (process.env.LANES_LOG_ROOT ?? '').trim().replace(/^~(?=\/|$)/, homedir())
+  const dir = root ? agentLogDir(root, ONSEN_AGENT) : null
+  if (dir) {
+    const lanesDirAtStart = process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes')
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      moveRunLogs(lanesDirAtStart, dir)
+      // the main's hooks (main-answered-gate.py, main-summary-gate.py) write jev-calls.jsonl too: they follow this pointer
+      mkdirSync(join(lanesDirAtStart, 'run'), { recursive: true, mode: 0o700 })
+      const ptr = join(lanesDirAtStart, 'run', LOG_DIR_POINTER)
+      let had = ''
+      try { had = readFileSync(ptr, 'utf8').trim() } catch {}
+      if (had !== dir) writeFileSync(ptr, dir + '\n')
+    } catch (e) { process.stderr.write(`telegram-http: lanes log dir ${dir}: ${e}\n`) }
+  }
+}
 // Claude Code names a project dir by replacing every character other than a letter or digit with '-'
 // ("/Users/JL/Development/crab_labs" → "-Users-JL-Development-crab-labs"); '/' and '.' alone missed '_' and spaces.
 const TRANSCRIPT_DIR = join(homedir(), '.claude', 'projects', AGENT_WORKSPACE_DIR.replace(/[^a-zA-Z0-9]/g, '-'))
@@ -4608,7 +4628,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   // WO-180 (Chiron's ticket; Joey TG chiron:2549): that observation, as /healthz shows it, goes to Onsen (onsen-observation.ts): PUT
   // /v1/members/<agent>/observation with the credential of /status/batch, as the record is handed out (feed) when it changed, else every 15 s (the
   // record computed again); one in flight, the newest after it, nothing queued, no spool. ONSEN_OBSERVATION lists the agent (re-read as JEV_SCREEN)
-  const obsExceptions = join(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), 'run', 'screen-exceptions.jsonl')
+  const obsExceptions = join(runLogDir(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes')), 'screen-exceptions.jsonl')   // 1.59.36: run-log-dir.ts
   const obsPut = new ObservationPut({ agent: ONSEN_AGENT, on: () => takeMode?.observationRequired || switchOn(liveSetting('ONSEN_OBSERVATION'), ONSEN_AGENT),
     put: async (body, timeoutMs) => {
       const r = await onsen.putBytes(`/v1/members/${encodeURIComponent(ONSEN_AGENT)}/observation`, new TextEncoder().encode(JSON.stringify(body)), 'application/json', timeoutMs,

@@ -420,3 +420,8 @@ plugins/telegram-http/model-control.ts::最近一則回話用的
 plugins/telegram-http/model-control.ts::Never type a second /clear
 plugins/telegram-http/channel-bot-control.ts::modelStatusLines(status.observed
 plugins/telegram-http/model-transcript.ts::export function lastAnswerModel
+# 1.59.36 (Chiron #202729/#202733, Joey TG 8882): esc only in the footer; the registry's idle outranks a working screen; logs out of the workspace
+plugins/telegram-http/screen-status.ts::screen_overruled
+plugins/telegram-http/screen-status.ts::esc_to_interrupt: (idx.length >= 2 ? below.join
+plugins/telegram-http/run-log-dir.ts::export function runLogDir
+plugins/telegram-http/lanes-hooks/main-answered-gate.py::def log_dir_for

@@ -86,13 +86,26 @@ def iso_utc(sec):
     return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(sec)) + '.%03dZ' % int((sec % 1) * 1000)
 
 
+def log_dir_for(d):
+    """telegram-http 1.59.36 (Chiron #202733): the daemon writes its Jev log outside the agent's workspace when the machine config names a root
+    (run-log-dir.ts) and leaves the directory in <run dir>/log-dir; follow it, else the run dir as before. Never raises."""
+    try:
+        with open(os.path.join(d, 'log-dir'), encoding='utf-8') as f:
+            p = f.read().strip()
+        if p and os.path.isdir(p):
+            return p
+    except Exception:
+        pass
+    return d
+
+
 def jev_log(d, site, question, inputs, answer, p, ms, err):
     """One line in <run dir>/jev-calls.jsonl, in the shape of lanes-triage.ts jevLog: ts (real), sim (this process's clock), site, question,
     inputs, answer, p, ms, err. The lab's collect_logs.py passes the file through. Never raises."""
     try:
         rec = {'ts': iso_utc(real_now(d)), 'sim': iso_utc(time.time()), 'site': site, 'question': question, 'inputs': inputs,
                'answer': answer, 'p': p, 'ms': ms, 'err': err}
-        with open(os.path.join(d, 'jev-calls.jsonl'), 'a', encoding='utf-8') as f:
+        with open(os.path.join(log_dir_for(d), 'jev-calls.jsonl'), 'a', encoding='utf-8') as f:
             f.write(json.dumps(rec, ensure_ascii=False) + '\n')
     except Exception:
         pass

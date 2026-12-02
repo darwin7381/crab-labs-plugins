@@ -10,6 +10,7 @@
 import { appendFileSync, readFileSync, mkdirSync, writeFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { runLogDir } from './run-log-dir.ts'
 
 const MODEL = process.env.TYPESAFE_DEFAULT_MODEL ?? 'jev-1.14.0'
 const api = (): string => (process.env.TYPESAFE_BASE_URL ?? 'https://api.typesafe.ai').replace(/\/+$/, '') + '/v1/systemone'
@@ -41,11 +42,11 @@ export type JevCall = { site: string; question: unknown; inputs?: unknown; answe
 export function jevLog(lanesDir: string, rec: JevCall): void {
   if (!lanesDir) return
   try {
-    mkdirSync(join(lanesDir, 'run'), { recursive: true })
+    mkdirSync(runLogDir(lanesDir), { recursive: true })
     const line = { ts: new Date(realNowMs(lanesDir)).toISOString(), sim: new Date().toISOString(), site: rec.site, question: rec.question,
       inputs: rec.inputs ?? null, answer: rec.answer ?? null, p: typeof rec.p === 'number' && Number.isFinite(rec.p) ? rec.p : null, ms: rec.ms, err: rec.err ?? null,
       ...(rec.usage != null ? { usage: rec.usage } : {}), ...(rec.model ? { model: rec.model } : {}) }
-    appendFileSync(join(lanesDir, 'run', 'jev-calls.jsonl'), JSON.stringify(line) + '\n')
+    appendFileSync(join(runLogDir(lanesDir), 'jev-calls.jsonl'), JSON.stringify(line) + '\n')   // 1.59.36: outside the workspace (run-log-dir.ts)
   } catch {}
 }
 const clip = (s: unknown, n = 200): string => String(s ?? '').slice(0, n)
@@ -152,8 +153,8 @@ export function triageRecord(lanesDir: string, ev: TriageEvent, r: TriageRouter,
   if (asked.jev) { rec.jev = asked.jev; rec.agree_kind = kinds.length && asked.jev.kind ? kinds.includes(asked.jev.kind) : null }
   else rec.error = asked.error ?? 'not asked'
   try {
-    mkdirSync(join(lanesDir, 'run'), { recursive: true })
-    appendFileSync(join(lanesDir, 'run', 'triage-shadow.jsonl'), JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n')
+    mkdirSync(runLogDir(lanesDir), { recursive: true })
+    appendFileSync(join(runLogDir(lanesDir), 'triage-shadow.jsonl'), JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n')
   } catch {}
   return rec
 }
@@ -190,8 +191,8 @@ export async function triageShadow(lanesDir: string, ev: TriageEvent, r: TriageR
   jevLog(lanesDir, { site: 'triage-shadow', question: triageQuestions(), inputs: { event: ev.id, from: ev.from, verified: ev.verified === true, thread: ev.thread ?? null, text: clip(ev.text),
     router: { rule: r.rule, target: r.target, cls: r.cls } }, answer: raw, p: rec.jev ? (rec.jev.instructs_agent as number | null) : null, ms: rec.ms, err: rec.error ?? null })
   try {
-    mkdirSync(join(lanesDir, 'run'), { recursive: true })
-    appendFileSync(join(lanesDir, 'run', 'triage-shadow.jsonl'), JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n')
+    mkdirSync(runLogDir(lanesDir), { recursive: true })
+    appendFileSync(join(runLogDir(lanesDir), 'triage-shadow.jsonl'), JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n')
   } catch {}
   return rec
 }
