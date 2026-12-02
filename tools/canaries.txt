@@ -378,7 +378,7 @@ plugins/telegram-http/test-fixtures/no-telegram-probe.ts::must not be loaded by 
 # requeue lines replaced (endGen's gen_end, sessionStart's session_start) held no canary. Added so a stale copy cannot bring "gen changed = re-offer all" back,
 # nor the first 1.59.1's "output = done" (Chiron mesh-13184: output already there = an interrupted turn's, holdCut; a dead process's cut item goes alone too).
 plugins/telegram-http/lanes-main.ts::function settle(g: Row, rs: Row[], why: string)
-plugins/telegram-http/lanes-main.ts::const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && b.source === 'compact'
+plugins/telegram-http/lanes-main.ts::const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && (b.source === 'compact' ||
 plugins/telegram-http/lanes-main.ts::function failTurn(g: Row, p: string, err: string)
 plugins/telegram-http/lanes-main.ts::function holdCut(r: Row, by: string, output: string, cuts?: number)
 plugins/telegram-http/lanes-main.ts::(r.kind !== 'joey' || !!r.cut_by)
@@ -428,3 +428,5 @@ plugins/telegram-http/lanes-hooks/main-answered-gate.py::def log_dir_for
 # 1.59.37 (Epeius #202460): a wall-cut turn's digest does not count its cards as told
 plugins/telegram-http/lanes.ts::function cardsUntold
 plugins/telegram-http/lanes-main.ts::E.wallCut?.(back)
+# 1.59.38 (Chiron #202633): a same-process same-session SessionStart startup inside a turn is not a cut
+plugins/telegram-http/lanes-main.ts::b.source === 'startup' && Number(same.pid) === pid
