@@ -51,10 +51,10 @@ export function itemRef(it: InboxItem, kind = it.from_kind): ItemRef {
     ...(it.payload.conversation_id != null ? { conversation: String(it.payload.conversation_id) } : {}) }
 }
 
-// An established TCP connection can stay silent across a Wi-Fi change. Bound the wait including
-// the response body, leaving two seconds for transit beyond the server's long-poll interval.
-const PEEK_WAIT_SECONDS = 3
-const PEEK_TIMEOUT_MS = PEEK_WAIT_SECONDS * 1000 + 2000
+// The server holds the long poll up to 25 s; the request, its body included, is bounded at 35 s (as before f557b1c). A poll that
+// fails (a silent socket after a network change) is logged and asks the take mode to recheck ownership in 2 s (TakeMode.unconfirmed).
+const PEEK_WAIT_SECONDS = 25
+const PEEK_TIMEOUT_MS = 35_000
 
 /** Older servers and journals may omit the kind. Use the person path until the sender is identified as an agent or system. */
 export function personMessage(ref: ItemRef): boolean {
@@ -159,7 +159,10 @@ export class ItemPeek {
       if (this.changedAfter) q.set('changed_after', this.changedAfter)
       if (this.page) q.set('cursor', this.page)
       this.request = new AbortController()
-      const r = await this.mode.req('GET', this.mode.path + '?' + q, undefined, PEEK_TIMEOUT_MS, undefined, this.request.signal).catch(() => undefined)
+      const r = await this.mode.req('GET', this.mode.path + '?' + q, undefined, PEEK_TIMEOUT_MS, undefined, this.request.signal).catch(err => {
+        if (g === this.generation) this.mode.log('onsen take: peek failed: ' + err)
+        return undefined
+      })
       if (g !== this.generation || !this.mode.canReceive) return
       if (!isTakePage(r)) { this.mode.unconfirmed(r); return }
       const known = this.index()

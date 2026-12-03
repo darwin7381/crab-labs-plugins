@@ -31,7 +31,8 @@ test('after a DHCP handoff, mention cards, take and the status spool recover on 
         const asOf = new Date().toISOString()
         const items = !holdReplies && url.searchParams.get('wait') === '25'
           ? [{ id: 'after-handoff', member: 'adam', kind: 'mail', state: 'waiting', version: 1, updated_at: asOf, payload: {} }] : []
-        return reply({ items, as_of: asOf })
+        // v2 take: a connector listing carries its changed_after cursor
+        return reply({ items, as_of: asOf, changed_after: asOf })
       }
       case '/status/batch': {
         const { items } = await req.json()
@@ -46,7 +47,10 @@ test('after a DHCP handoff, mention cards, take and the status spool recover on 
   const client = new OnsenClient({ dir, base: proxy.url, agent: 'adam', record: true, credential: () => 'test-member',
     log, fastStatus: false, intervalMs: 100 })
   const req = client.request.bind(client)
-  const mode = new TakeMode('adam', req, () => {}, msg => log('info', msg), 'fixture')
+  // v2 take: a failed peek pauses intake and the mode rechecks ownership in 2 s; once it may receive again the peek
+  // starts over (server.ts wires the same). Before the handoff the test drives the peek itself.
+  let follow = false
+  const mode = new TakeMode('adam', req, ready => { if (follow && ready) peek.reset() }, msg => log('info', msg), 'fixture')
   const peek = new ItemPeek(mode, () => receivedItems, async item => { receivedItems.set(item.id, item.version) }, () => true)
   const mentions = new MentionCards({ on: () => true, req, log })
   try {
@@ -60,6 +64,7 @@ test('after a DHCP handoff, mention cards, take and the status spool recover on 
     // Four live paths share the old pool. Use their production deadlines: mentions
     // 2 s, mode probe 5 s, spool POST 15 s, and take's 25 s long poll bounded at 35 s.
     holdReplies = true
+    follow = true
     const stalledPeek = peek.poll()
     const cards = mentions.fetchIfOn()
     const probe = deliveryMode(req, mode.path, mode.connector)
@@ -69,14 +74,15 @@ test('after a DHCP handoff, mention cards, take and the status spool recover on 
     holdReplies = false
     release.resolve()
     expect(await cards).toBeNull()
-    expect(await probe).toBe('pull')
+    expect((await probe).mode).toBe('unavailable')
     expect(logs.some(l => l.includes('mention cards: GET /v1/notifications') && l.includes('failed'))).toBe(true)
 
     expect(await until(() => client.pendingBytes() === 0, 20_000)).toBe(true)
     expect(logs.filter(l => l.includes('[warn] tool=onsen.POST') && l.includes('/status/batch error='))).toHaveLength(1)
-    expect(logs.filter(l => l.includes('http pool reset') && l.includes('failures=3'))).toHaveLength(1)
+    // v2 (Call 2507 review): the first transport failure the client sees retires the pool; requests still on it change nothing
+    expect(logs.filter(l => l.includes('http pool reset'))).toHaveLength(1)
     expect(batches).toEqual([keys, keys]) // the unacknowledged batch is retried with identical idempotency keys
-    expect(await deliveryMode(req, mode.path, mode.connector)).toBe('take')
+    expect((await deliveryMode(req, mode.path, mode.connector)).mode).toBe('take')
     expect((await mentions.fetchIfOn())?.posts).toEqual(['7'])
 
     await stalledPeek

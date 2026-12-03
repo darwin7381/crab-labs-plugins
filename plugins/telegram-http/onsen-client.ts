@@ -29,7 +29,7 @@ import { OnsenSender } from './onsen-inbox.ts'
 import { mailOpenPath, type BtccCall, type CallReply } from './fleet-mail.ts'
 import { writeResultFile, type PeerResult, type PeerResultHandoff } from './peer-results.ts'
 import { serviceJson, responseJson, sendError, warnWrite } from './outbound-log.ts'
-import { serviceFetch, type HttpFetch } from './service-http.ts'
+import { serviceFetch, type HttpFetch, type ServiceFetch } from './service-http.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
@@ -532,7 +532,8 @@ export class OnsenClient {
   readonly fastStats = { sent: 0, failed: 0 }
   private interval: ReturnType<typeof setInterval> | null = null
   private backoffMs = 0
-  private useFreshConnections = false
+  /** performance.now() of the last pool retirement this client asked for (withConnectionRecovery) */
+  private retiredAt = -Infinity
   private nextTryAt = 0
   private credWarnAt = 0
   private appendWarnAt = 0
@@ -955,35 +956,41 @@ export class OnsenClient {
   private fetchCore(url: string, init: RequestInit, livePeerQuote = false): Promise<Response> {
     const blocked = this.gated(url, init.method, livePeerQuote)
     if (blocked) return Promise.reject(blocked)
-    return this.withConnectionRecovery(() => this.useFreshConnections ? (this.cfg.fetch ?? fetch)(url, { ...init, keepalive: false }) : this.f(url, init), init.signal)
+    return this.withConnectionRecovery(() => this.f(url, init), init.signal)
   }
   /** 1.59.32: every failed write leaves a [warn] with its destination (serviceJson). Through fetchCore: the take gate, and a transport failure in the
    *  request or its body moves this client to fresh connections. A write the gate holds throws before anything is sent or logged. */
   private async jsonCall(url: string, init: RequestInit, fields?: unknown, livePeerQuote = false): Promise<{ status: number; json: any }> {
     const blocked = this.gated(url, init.method, livePeerQuote)
     if (blocked) throw blocked
-    return this.withConnectionRecovery(() => serviceJson((u, i) => this.fetchCore(String(u), i ?? {}, livePeerQuote), this.cfg.log, url, init, fields), init.signal)
+    const began = performance.now()
+    return this.withConnectionRecovery(() => serviceJson((u, i) => this.fetchCore(String(u), i ?? {}, livePeerQuote), this.cfg.log, url, init, fields), init.signal, began)
   }
 
-  private async withConnectionRecovery<T>(operation: () => Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  /** Call 2507 on main's pools (1.59.32): a transport failure (not a deliberate cancel, not an HTTP answer) retires Onsen's pool at once.
+   *  The next request opens a fresh connection and, once it answers, that connection is the pool again: the stale sockets an old pool
+   *  kept after a network change are never chosen again, and an idle client keeps one connection, not a new one per request. A request
+   *  that began before the last retirement ran on the old pool and retires nothing. `began`: when the request (not its body read) began. */
+  private async withConnectionRecovery<T>(operation: () => Promise<T>, signal?: AbortSignal | null, began = performance.now()): Promise<T> {
     try { return await operation() }
     catch (err) {
-      // A cursor reset deliberately aborts its peek. After a transport failure Bun can still select
-      // other half-open sockets over a minute later. Keep this client off that pool.
       const cancelled = signal?.aborted ? signal.reason?.name !== 'TimeoutError' : err instanceof Error && err.name === 'AbortError'
-      if (!cancelled) this.useFreshConnections = true
+      if (!cancelled && began >= this.retiredAt) {
+        this.retiredAt = performance.now()
+        ;(this.f as Partial<ServiceFetch>).retire?.(this.cfg.base, err instanceof Error ? err.name : 'error')
+      }
       throw err
     }
   }
 
-  private async jsonReply(r: Response, signal?: AbortSignal): Promise<{ status: number; json: any }> {
+  private async jsonReply(r: Response, signal?: AbortSignal, began?: number): Promise<{ status: number; json: any }> {
     const json = await this.withConnectionRecovery(async () => {
       try { return await r.json() }
       catch (err) {
         if (r.ok && !(err instanceof SyntaxError)) throw err  // headers alone cannot confirm a write or a listing
         return null
       }
-    }, signal)
+    }, signal, began)
     return { status: r.status, json }
   }
 
@@ -1030,8 +1037,9 @@ export class OnsenClient {
     const headers: Record<string, string> = { Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}`, 'Content-Type': type,
       'Idempotency-Key': o.key.slice(0, 200), ...(o.name && headerName(o.name) ? { 'X-File-Name': headerName(o.name) } : {}) }
     try {
-      const r = await this.fetchCore(`${this.cfg.base}/v1/files`, { method: 'POST', headers, body: bytes, signal: AbortSignal.timeout(timeoutMs) })
-      const json = await this.withConnectionRecovery(() => responseJson(r))
+      const began = performance.now(), signal = AbortSignal.timeout(timeoutMs)
+      const r = await this.fetchCore(`${this.cfg.base}/v1/files`, { method: 'POST', headers, body: bytes, signal })
+      const json = await this.withConnectionRecovery(() => responseJson(r), signal, began)
       const d = json?.data ?? json
       if (r.status >= 200 && r.status < 300 && d?.id != null && /^\d{1,18}$/.test(String(d.id))) {
         this.stats.files_uploaded++
@@ -1414,12 +1422,13 @@ export class OnsenClient {
     if (u.origin !== b.origin || !u.pathname.startsWith(`${b.pathname.replace(/\/+$/, '')}/`)) throw new Error("not Onsen's own address")
     const cred = this.cfg.credential()
     if (!cred) return null
-    const r = await this.fetchCore(u.toString(), { headers: { Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}` }, signal: AbortSignal.timeout(timeoutMs) })
+    const began = performance.now(), signal = AbortSignal.timeout(timeoutMs)
+    const r = await this.fetchCore(u.toString(), { headers: { Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}` }, signal })
     const mime = r.headers.get('content-type')
     if (!r.ok) { try { await r.body?.cancel() } catch {} return { status: r.status, bytes: null, mime } }
     const len = Number(r.headers.get('content-length') ?? NaN)
     if (Number.isFinite(len) && len > maxBytes) { try { await r.body?.cancel() } catch {} throw new Error(`too large (${len} bytes)`) }
-    const bytes = new Uint8Array(await this.withConnectionRecovery(() => r.arrayBuffer()))
+    const bytes = new Uint8Array(await this.withConnectionRecovery(() => r.arrayBuffer(), signal, began))
     if (bytes.byteLength > maxBytes) throw new Error(`too large (${bytes.byteLength} bytes)`)
     return { status: r.status, bytes, mime }
   }
@@ -1427,9 +1436,10 @@ export class OnsenClient {
   private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
     // A plain-text refusal stays on one connector error line ({ error: <text> }); a manual redirect is the caller's answer, not a failed write.
     let raw = ''
+    const began = performance.now()
     const send: HttpFetch = async (url, init) => {
       const r = await this.fetchCore(String(url), init ?? {})
-      raw = await this.withConnectionRecovery(() => r.text())
+      raw = await this.withConnectionRecovery(() => r.text(), init?.signal, began)
       return new Response([101, 204, 205, 304].includes(r.status) ? null : raw, { status: r.status, headers: r.headers })
     }
     const url = `${this.cfg.base}${path}`
@@ -2051,8 +2061,9 @@ export class OnsenClient {
     return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound }, why, joey)
   }
   private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
-    const r = await this.fetchCore(`${this.cfg.base}${path}`, { redirect, headers: this.headers(cred, { 'X-Onsen-Via': via }), signal: AbortSignal.timeout(timeoutMs) })
-    return this.jsonReply(r)
+    const began = performance.now(), signal = AbortSignal.timeout(timeoutMs)
+    const r = await this.fetchCore(`${this.cfg.base}${path}`, { redirect, headers: this.headers(cred, { 'X-Onsen-Via': via }), signal })
+    return this.jsonReply(r, signal, began)
   }
   /** The scoped alias returns either the full message or its Onsen id. */
   private async getTelegramMessage(id: string, chat: string, cred: string, via: 'tool' | 'hook', tmo: number) {
