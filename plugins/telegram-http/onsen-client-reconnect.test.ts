@@ -29,6 +29,9 @@ test.each(['headers', 'body'])('mention and send use live sockets after a write 
     }
     if (path === '/v1/messages') writes.push(port)
     else restored.push(port)
+    // The pool may open a fifth connection for the write instead of reusing a warm one (undici, 1.59.32):
+    // the write's own socket goes silent too, so the write always loses its response.
+    if (path === '/v1/messages') oldPorts.add(port)
     if (oldPorts.has(port)) {
       if (phase === 'headers') {
         await new Promise<void>(resolve => req.signal.addEventListener('abort', () => resolve(), { once: true }))
