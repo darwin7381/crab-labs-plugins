@@ -155,6 +155,23 @@ test('a colleague\'s cut item no new turn took within MAIN_STUCK_MS: the untaken
   expect(j.row(x).reason).toBe('interrupted')
 })
 
+test('a take member gets the same wake for a colleague\'s cut item; Onsen, not the connector, tells Joey', async () => {
+  const receiver = { mode: { active: true }, claims: { owns: () => true, contextPrefix: () => '', blocked: () => false, handbackInTurn: () => false,
+    checkMainCall: async () => 'open', inSession: () => false, completed: () => false, callsInTurn: () => [], waitingForMainCall: () => false },
+    receive: async () => ({ given: new Set(), gone: new Set() }), bind: () => {}, report: () => 0 }
+  const b = await bench(PID, { itemReceiver: () => receiver as any })
+  await b.send('peer', 'eve：幫我跑一下備份')
+  await b.takeAndEsc()
+  await b.M.tick(Date.now() + MAIN_STUCK_MS - 60_000)
+  expect(b.offers.length).toBe(1)
+  await b.M.tick(Date.now() + MAIN_STUCK_MS + 1_000)
+  expect(b.offers.length).toBe(2)
+  expect(b.offers[1].params.meta.did).toBe('interrupt-wake')
+  expect(b.told).toEqual([])
+  const next = await b.hook('UserPromptSubmit', { prompt_id: 'new-after-timeout', dids: b.dids(b.offers[1]) })
+  expect(next.additionalContext).toContain('eve：幫我跑一下備份')
+})
+
 test('an offer nobody took: the lease retries only the fresh lead; the old payload stays bound', async () => {
   const b = await bench()
   const a = await b.send('joey', '第一則')

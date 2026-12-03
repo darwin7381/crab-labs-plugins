@@ -1672,6 +1672,7 @@ export function createMain(E: MainEnv) {
         }
       }
       await pump()
+      await interruptWake(g, now, held)
       return
     }
     const canReport = !held && (!g || ((g.state === 'idle' || g.state === 'starting') && !items(r => r.state === 'offered' && r.gen === g.id).length))
@@ -1762,8 +1763,12 @@ export function createMain(E: MainEnv) {
       }
     }
     await pump()
-    // WO-157c: only non-person work may wake an interrupted main after the untaken interval.
-    // Send a wake without the held payload. The prompt hook determines whether the turn is new.
+    await interruptWake(g, now, held)
+  }
+  /** 1.59.31 (WO-157c): only non-person work may wake an interrupted main after the untaken interval: a wake without the held payload; the
+   *  prompt hook determines whether the turn is new. A take member gets it too (its held Items keep their claims until a distinct prompt);
+   *  Onsen tells Joey for a take member (tellJoey). */
+  async function interruptWake(g: Row | null, now: number, held: boolean): Promise<void> {
     if (g?.state === 'idle' && g.interrupted_prompt && !held && canTake(g, now) && !offering && !g.interrupt_wake
         && now - Math.max(g.interrupted_at, takeSince?.at ?? 0) > MAIN_STUCK_MS
         && !items(r => r.gen === g.id && r.state === 'offered').length) {
@@ -1779,7 +1784,7 @@ export function createMain(E: MainEnv) {
         if (sent && g.interrupted_prompt === prompt && currentGen() === g) {
           setMain(g, 'idle', { interrupt_wake: true })
           stuck = { gen: g.id, prompt: null, at: now }
-          E.tellJoey(untakenText(Math.round(MAIN_STUCK_MS / 60_000), null, waiting.length, true), 'main-stuck')
+          tellJoey(untakenText(Math.round(MAIN_STUCK_MS / 60_000), null, waiting.length, true), 'main-stuck')
         }
       } catch (e) { E.log('warn', `lanes: interrupted turn wake: ${e}`) } finally { offering = false; if (pumpPending) void pump() }
     }
