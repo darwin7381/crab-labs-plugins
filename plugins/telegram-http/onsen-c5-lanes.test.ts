@@ -249,7 +249,10 @@ test('a lane receipt names only a Call held in this run; implicit receipts requi
   L.__events().open(event, { class: 'peer', owner: lane, thread, obligations: [] })
   const tok = { runId: 'turn-764', lane, evId: event, closers: [] } as any
   const submit = (ids: object) => L.callLaneTool(tok, 'receipt', { ...ids, outcome: 'done', summary: 'checked 764', steps: [{ step: 'read', done: true }] })
-  await expect(submit({})).rejects.toThrow('請寫明 run')
+  // db9a39f (Chiron #202284, contract 4b): a run that holds no Call and names none files its receipt in the local ledger.
+  const bare = { runId: 'turn-763', lane, evId: event, closers: [] } as any
+  expect(await L.callLaneTool(bare, 'receipt', { outcome: 'done', summary: 'checked 763', steps: [{ step: 'read', done: true }] })).not.toContain('請寫明 run')
+  expect(bare.receipt).toMatchObject({ outcome: 'done' })
   const schedule = async (run: string, turn: string) => {
     const call = '10' + run
     const row = f.add('schedule-' + run, 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
