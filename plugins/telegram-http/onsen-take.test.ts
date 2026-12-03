@@ -1397,8 +1397,36 @@ test('batched mail waits in Onsen and rides the next M1 take or leads after the 
     else r.enqueue(r.f.add('next'))
     await r.m.pump()
     await until(() => mail.state === 'claimed')
-    expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([timeout ? ['mail'] : ['next', 'mail']])
+    // A rider is taken once its lead is held (a lead Onsen refuses must not hand its riders back untaken).
+    expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual(timeout ? [['mail']] : [['next'], ['mail']])
   }
+})
+
+test('a lead Onsen will not give never takes its batched riders, so they are not parked behind it (chiron 15686)', async () => {
+  const r = await mainRig()
+  const takes = (id: string) => r.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(id)).length
+  // chiron 12-02: an older batched mail parked in Onsen (later finished elsewhere) still led every M1 pass on an idle main.
+  // Each 5 s tick took the next batched mail as its rider, handed it back not_taken, and Onsen parked it after three.
+  const stale = r.f.add('stale-lead', 'mail', { reason: 'parked', failures: 3 })
+  r.enqueue(stale)
+  await until(() => takes(stale.id) === 1 && r.f.calls.some(c => c.path === '/v1/items/' + stale.id))
+  await Bun.sleep(50)
+  expect(stale.state).toBe('waiting')
+  const mail = r.f.add('mail', 'mail')
+  r.m.enqueue('peer', { method: 'notifications/claude/channel', params: { content: 'mail', meta: {} } },
+    { batched: true, fields: { onsen_items: [itemRef(mail)] } })
+  for (let tick = 0; tick < 4; tick++) { await Bun.sleep(100); await r.sync(); await r.m.pump() }
+  await Bun.sleep(100); await r.sync()
+  expect(r.outcomes(mail.id)).toEqual([])
+  expect(mail).toMatchObject({ state: 'waiting', reason: null, failures: 0 })
+  expect(takes(mail.id)).toBe(0)
+  expect(r.offers).toHaveLength(0)
+  // A lead Onsen gives still takes its riders with it.
+  const next = r.f.add('next')
+  r.enqueue(next)
+  await until(() => mail.state === 'claimed' && r.offers.length === 1)
+  expect(r.offers[0].params.meta.did.split(',')).toHaveLength(2)
+  expect(next.state).toBe('claimed')
 })
 
 test('a Task reminder releases batched mail if its main becomes busy after take', async () => {
@@ -1427,7 +1455,7 @@ test('a Task reminder releases batched mail if its main becomes busy after take'
   expect(r.journal.get('msg', reminder)?.state).toBe('queued')
 })
 
-test('a peer’s waiting calls share one take; its later call waits for the next main turn', async () => {
+test('a peer’s waiting calls ride one offer; its later call waits for the next main turn', async () => {
   const r = await mainRig()
   r.status('busy')
   const calls = ['first', 'second', 'later'].map(id => r.f.add(id, 'call', { from: 'eve' }))
@@ -1435,7 +1463,9 @@ test('a peer’s waiting calls share one take; its later call waits for the next
   await r.sync()
   r.status('idle'); await r.m.pump()
   await until(() => r.m.items(row => row.state === 'offered').length === 2)
-  expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([['first', 'second']])
+  // The lead is taken first, then the call riding with it.
+  expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([['first'], ['second']])
+  expect(r.offers).toHaveLength(1)
   await r.hook('UserPromptSubmit', { dids }); await r.sync()
   r.enqueue(calls[2]); r.status('busy')
   await r.hook('PostToolUse', { tool_name: 'Read' }); await r.sync()

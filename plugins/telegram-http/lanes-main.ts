@@ -709,7 +709,16 @@ export function createMain(E: MainEnv) {
       }
       if (group.some(r => r.onsen_items)) {
         if (via === 'tg' && !E.streamOpen(Number(g.pid))) continue
-        group = await receiveRows(group, false, () => stillReady() && (!it.task_checks || eligible(it)))
+        const ready = () => stillReady() && (!it.task_checks || eligible(it))
+        if (it.onsen_items && group.some(r => r !== it && r.onsen_items)) {
+          // Onsen counts an Item handed back untaken (not_taken) as a failure and parks it at three. A rider is taken only once its
+          // lead is held: a lead Onsen does not give (parked, finished elsewhere, another claim) must not take its riders with it
+          // (chiron 12-02: a parked mail led every 5 s tick and its batched rider, Item 15686, was handed back three times).
+          if (!(await receiveRows([it], false, ready)).includes(it)) continue
+          const taken = await receiveRows(group.filter(r => r !== it), false, ready)
+          if (!ready() || it.state !== 'queued') { E.itemReceiver?.()?.report(it.onsen_items, 'not_taken'); for (const r of taken) if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'not_taken'); continue }
+          group = [it, ...taken]
+        } else group = await receiveRows(group, false, ready)
       }
       if (!group.includes(it) || (it.task_checks && !eligible(it))) {
         for (const r of group) if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'not_taken')
