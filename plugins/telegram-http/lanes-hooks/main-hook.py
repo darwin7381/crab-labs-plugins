@@ -30,6 +30,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.request
 
@@ -127,6 +128,16 @@ def main():
     body = {'event': ev, 'session_id': p.get('session_id'), 'prompt_id': p.get('prompt_id'), 'pid': int(pid) if pid.isdigit() else None,
             'transcript_path': p.get('transcript_path'), 'source': p.get('source'), 'tool_name': p.get('tool_name'), 'error': p.get('error'),
             'task_list_id': os.environ.get('CLAUDE_CODE_TASK_LIST_ID', '')}
+    if ev == 'SessionStart' and not p.get('source'):
+        # telegram-http 1.59.40 (Chiron #203028): a SessionStart with no source and no transcript_path reaches the daemon mid-turn (sandwich-master
+        # 12-02 01:16:43Z, 12-03 07:35:13Z). Say what it carried and who ran this hook, so its sender can be found (the daemon logs it)
+        try:
+            ppid = os.getppid()
+            parent = subprocess.run(['ps', '-o', 'pid=,ppid=,command=', '-p', str(ppid)], capture_output=True, text=True, timeout=2).stdout.strip()[:300]
+        except Exception:
+            parent = ''
+        body['diag'] = {'keys': sorted(p.keys()), 'claude_pid': pid, 'hook_parent': parent, 'entrypoint': os.environ.get('CLAUDE_CODE_ENTRYPOINT', ''),
+                        'lane_id': os.environ.get('LANE_ID', ''), 'other': {k: str(v)[:120] for k, v in p.items() if k not in ('session_id', 'hook_event_name', 'cwd')}}
     if ev == 'UserPromptSubmit':
         prompt = str(p.get('prompt') or '').lstrip()
         body['dids'] = DID.findall(prompt)

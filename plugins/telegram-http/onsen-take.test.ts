@@ -3367,3 +3367,20 @@ test('a thread stop hands the triggering Item to main once and the next main del
     else process.env.LANES_DIR = originalDir
   }
 })
+
+test('1.59.40 (Epeius #203032; contract §4): a row handed back (not_taken) is not claimed again until the conversation changes', async () => {
+  let ok = false
+  const r = await mainRig(undefined, async () => ok), row = r.f.add('back')
+  const did = r.enqueue(row)                                            // the write into the main fails: handed back once
+  await until(() => r.offers.length === 1); await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['not_taken'])
+  for (let i = 0; i < 5; i++) await r.m.pump()
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['not_taken'])                    // chiron 12-04 01:26Z: three in 8 s, then parked
+  expect(r.offers.length).toBe(1)
+  ok = true
+  r.m.statusChanged()                                                   // the status record changed: it may be claimed again
+  await until(() => r.offers.length === 2)
+  await r.hook('UserPromptSubmit', { dids: [did] }); await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['not_taken', 'in_session'])
+})

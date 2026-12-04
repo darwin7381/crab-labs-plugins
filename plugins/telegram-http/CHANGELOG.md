@@ -1,3 +1,16 @@
+## 1.59.40 — 2026-12-04（沒帶 source 的 SessionStart 也不切回合；退回的件等對話變了才再領；Chiron #203028、Epeius #203032）
+
+- Chiron 12-04 重量：1.59.38 那條規則全隊 0 次，sandwich-master 12-03 07:35:13Z 還是被切一次。那一刻的 SessionStart **沒有 source、也沒有 transcript_path**（state.jsonl `"source":null`），日誌卻印 `?? 'startup'`，看起來像 startup。現在：同程序、同對話、這個 daemon 看過的回合，source 是 startup **或沒有**，都不算切斷。日誌改印 `(no source)`。
+- 查來源：main-hook.py 收到沒有 source 的 SessionStart 時，把它的輸入欄位名、跑這個 hook 的父程序、CLAUDE_CODE_ENTRYPOINT、LANE_ID 一起送給 daemon（`diag`），daemon 寫進 `lanes: main gen …` 那一行。hook 檔每次事件現讀，pull-live 就生效。
+- Epeius 12-04（契約 §4 not_taken）：chiron 把同一封信 8 秒內領了 3 次、每次 50 ms 內退回，Onsen 照規則停領（18810；14679、15686、15862 gave_up）。現在退回（not_taken）時記下當時的狀態；狀態沒變（主線沒有任何 hook 事件、狀態紀錄沒變、同一代、串流開關沒變）就不再領同一列。
+- daemon 換版即可，不用重開 agent。
+
+## 1.59.39 — 2026-12-03（fleet-launch.ts：一支程式組出每隻 agent 的啟動指令；daemon 沒變；Joey TG 8829 第 1 題）
+
+- 新增 `fleet-launch.ts`（command／start／stale／compare）。從每隻 agent 的 `.cc-agent.json` 組出完整的 `claude …`（頻道、旗標、環境變數、`--model`＝model_override // model、接哪段對話：下一次參數檔、fresh 記號、`.lanes/enabled` → lanes-launch，失敗就接上一段、不會靜悄悄開新對話）；`start` 等 daemon /healthz、照平台開 tmux、安全處理信任提問、寫狀態檔；`stale` 比守護程式啟動時間和它的檔案。
+- 這一版還沒有任何守護程式呼叫它。`compare` 對過三台每隻正在跑的 agent：Mac mini 28、txmonster 17、MBP 1，組出的指令跟正在跑的一樣（只差參數順序）。設計與盤點：Sonn workspace `knowledge/launcher-design-20261203.md`、`knowledge/launcher-inventory-20261203.md`。
+- daemon 不用重開。
+
 ## 1.59.38 — 2026-12-03（回合在跑時，同一個程序、同一段對話的 SessionStart startup 不算切斷；Chiron #202633）
 
 - Chiron 12-02 重量（1.37 天）：「被判中斷又重交」24 次，10 次是同一種，全在 sandwich-master：回合還在跑（例如 01:16:43Z 正在跑一個 Bash，01:15:35Z 送出、01:17:03Z 回結果），連接器收到一個 SessionStart，source startup、程序和對話都是這一代自己的，件被放回佇列，20 秒後又綁回同一代、同一個 prompt。`cut_by: session_start` 共 67 列（sandwich-master 65、plutus 2）。

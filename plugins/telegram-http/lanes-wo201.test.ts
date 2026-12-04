@@ -567,3 +567,24 @@ test('1.59.38 (Chiron #202633): a SessionStart startup naming the SAME session f
   await kill(g)
   settleAll()
 })
+
+test('1.59.40 (Chiron #203028): a SessionStart with NO source (and no transcript_path) from the same process naming the same session, inside a turn this daemon watched, is not a cut either', async () => {
+  const g = await startMain()
+  const id = await joey('ssn: 三明治的 gate 進度（沒有 source）')
+  const p = P()
+  await hook(g, 'UserPromptSubmit', { prompt_id: p, dids: [id] })
+  answers(g)
+  await hook(g, 'PreToolUse', { prompt_id: p, tool_name: 'Bash' })
+  const k = offers.length
+  expect((await hook(g, 'SessionStart', { diag: { keys: ['hook_event_name', 'session_id'] } })).accepted).toBe(true)   // sandwich-master 12-03 07:35:13Z: source null
+  expect(state(id)).toBe('bound')
+  expect(linesOf('msg', id).some(l => l.reason === 'interrupted' || l.cut_by === 'session_start')).toBe(false)
+  expect(M().currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
+  await M().pump(); await M().tick()
+  expect(offers.length).toBe(k)
+  await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
+  expect(row(id)).toMatchObject({ state: 'done', received: 'stop' })
+  expect(offeredTimes(id)).toBe(1)
+  await kill(g)
+  settleAll()
+})
