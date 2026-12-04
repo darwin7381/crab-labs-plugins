@@ -429,6 +429,9 @@ plugins/telegram-http/lanes-hooks/main-answered-gate.py::def log_dir_for
 plugins/telegram-http/lanes.ts::function cardsUntold
 plugins/telegram-http/lanes-main.ts::E.wallCut?.(back)
 # 1.59.38 (Chiron #202633): a same-process same-session SessionStart startup inside a turn is not a cut
-plugins/telegram-http/lanes-main.ts::b.source === 'startup' && Number(same.pid) === pid
 # 1.59.39 (Joey TG 8829): one launcher builds every agent's claude launch from its manifest
 plugins/telegram-http/fleet-launch.ts::export function
+# 1.59.40 (Chiron #203028, Epeius #203032): a source-less SessionStart is taken like startup; a handed-back row waits for a change
+plugins/telegram-http/lanes-main.ts::(b.source === 'startup' || b.source == null) && Number(same.pid) === pid
+plugins/telegram-http/lanes-main.ts::const handedBack = new Map<string, string>()
+plugins/telegram-http/lanes-hooks/main-hook.py::if ev == 'SessionStart' and not p.get('source'):

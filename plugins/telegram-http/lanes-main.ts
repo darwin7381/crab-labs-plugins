@@ -145,6 +145,8 @@ export type MainEvent = {
   error?: string; tool_name?: string; tool_timeout_ms?: number; tool_input?: any; tool_brief?: Record<string, string>; tool_response?: string; tool_error?: boolean; dids?: string[]; phase?: 'check' | 'final'; reason?: string
   /** 002r: the event fired inside a subagent of the main (the hook input's agent_id): not the main's turn */
   sub?: boolean
+  /** 1.59.40 (Chiron #203028): main-hook.py's description of a SessionStart that came with no source (its input's keys, the process's parent): logged */
+  diag?: Record<string, unknown>
 }
 /** PL5: the turn the main's aids judge, from M1/M2 (they read no transcript): its prompt, when it and the turn before it started, the items bound to
  *  it (the digest's content is the digest), and its tool calls with their results (main-hook.py posts every PostToolUse) */
@@ -330,6 +332,7 @@ export function createMain(E: MainEnv) {
   /** WO-177 一: the status record changed (lanes.ts mainStatusChanged, at each record server.ts hands out whose member state or interruption differs): an
    *  item held while the main could not take it is offered at that moment, not at the next tick */
   function statusChanged(clearedMs?: number | null): void {
+    takeEpoch++                                                             // 1.59.40: a handed-back row may be claimed again
     const g = currentGen()
     // The keeper timestamps a clear to whole seconds. Preserve an observed transition even when
     // the local refusal has milliseconds in that same second, and after the keeper file ages out.
@@ -489,19 +492,48 @@ export function createMain(E: MainEnv) {
     return !refs || refs.every(ref => mayTakeItem(ref, 'in_turn'))
   }
 
-  /** An album is one notification. If just some of its rows were given, return the claims without writing it. */
-  async function receiveRows(rows: Row[], hook: boolean, ready: () => boolean, binding = false): Promise<Row[]> {
+  /** 1.59.40 (Epeius #203032; contract §4, not_taken): a row handed back (not_taken) is claimed again only once its conversation's state changed. chiron
+   *  12-04 01:26:12–:20Z: item 18810 claimed and handed back three times in 8 s with nothing changed, and Onsen parked it (three failures). 「Changed」:
+   *  any hook event of the main or change of its status record since (takeEpoch counts them; a turn and back to idle is a change though both ends look
+   *  alike), another gen, or its stream opened or closed */
+  const handedBack = new Map<string, string>()
+  let takeEpoch = 0
+  const takeState = (): string => {
+    const g = currentGen()
+    let open = false
+    try { open = !!g && E.streamOpen(Number(g.pid)) } catch {}
+    return `${takeEpoch}|${g?.id ?? ''}|${open}`
+  }
+  /** report these rows' claims not_taken and remember the state they were handed back under */
+  function handBack(rows: Row[], refsOf: (r: Row) => ItemRef[] = r => r.onsen_items ?? []): void {
     const receiver = E.itemReceiver?.()
-    const refs: ItemRef[] = rows.flatMap(r => r.onsen_items ?? [])
-    if (!receiver) return rows.filter(r => !r.onsen_items)
+    if (!receiver) return
+    const at = takeState()
+    if (handedBack.size > 5000) handedBack.clear()
+    for (const r of rows) {
+      const refs = refsOf(r)
+      if (!refs.length) continue
+      receiver.report(refs, 'not_taken')
+      handedBack.set(String(r.id), at)
+    }
+  }
+  /** An album is one notification. If just some of its rows were given, return the claims without writing it. */
+  async function receiveRows(rows0: Row[], hook: boolean, ready: () => boolean, binding = false): Promise<Row[]> {
+    const receiver = E.itemReceiver?.()
+    if (!receiver) return rows0.filter(r => !r.onsen_items)
     if (!ready()) return []
+    // 1.59.40: a row handed back under the state that holds now is not claimed again (it waits for the conversation to change)
+    const now = takeState()
+    const rows = rows0.filter(r => !r.onsen_items || handedBack.get(String(r.id)) !== now)
+    const refs: ItemRef[] = rows.flatMap(r => r.onsen_items ?? [])
+    if (!refs.length) return rows
     const { given, gone } = await receiver.receive(refs, hook, binding)
     const valid = ready()
     return rows.filter(r => {
       const own: ItemRef[] | undefined = r.onsen_items
       if (!own) return valid
       if (valid && r.state === 'queued' && own.every(ref => given.has(ref.onsen_item_id))) return true
-      receiver.report(own.filter(ref => given.has(ref.onsen_item_id)), 'not_taken')
+      handBack([r], () => own.filter(ref => given.has(ref.onsen_item_id)))
       if (own.some(ref => gone.has(ref.onsen_item_id))) {
         closeItem(r, { reason: 'onsen_no_longer_waiting' })
         if (own.length > 1) receiver.revisit?.()
@@ -569,7 +601,7 @@ export function createMain(E: MainEnv) {
         if (it.via === 'tg' && !E.streamOpen(Number(g.pid))) continue
         const group = await receiveRows([it, ...riders], false, () => stillReady() && (!it.task_checks || eligible(it)))
         if (!group.includes(it)) {
-          for (const r of group) if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'not_taken')
+          handBack(group)
           continue
         }
         riders = group.filter(r => r !== it)
@@ -593,7 +625,7 @@ export function createMain(E: MainEnv) {
       const now = currentGen()
       if (!now || now.id !== g.id) return
       if (!ok) {
-        for (const r of [it, ...riders]) if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'not_taken')
+        handBack([it, ...riders])
         down.add(String(it.via))
         if (it.last_no_wake !== 'unreachable') { J().write('msg', it.id, 'queued', { last_no_wake: 'unreachable' }); J().write('wake', it.id, 'no_wake', { reason: `main gen ${g.id} has no open ${it.via} stream` }) }
         continue
@@ -981,6 +1013,7 @@ export function createMain(E: MainEnv) {
 
   /** /lanes/main-event: every hook event of the main. The reply is what the hook prints. */
   async function mainEvent(b: MainEvent): Promise<MainReply> {
+    takeEpoch++                                                             // 1.59.40: a handed-back row may be claimed again
     const pid = Number(b.pid) || 0
     const ev = String(b.event ?? '')
     if (ev === 'SessionStart') return withMailbox(sessionStart(b, pid))
@@ -1230,13 +1263,15 @@ export function createMain(E: MainEnv) {
     // in 4 days, nearly all answered twice). The turn stays open (in_turn, its prompt): its items end at its Stop like any turn's.
     if (same?.interrupted_prompt && b.source === 'compact' && same.session_id === sid && b.prompt_id === same.interrupted_prompt)
       reopen(same, b.prompt_id!, 'SessionStart compact', turnMark(same.transcript_path))
+    // 1.59.40 (Chiron #203028, WO-201 remeasure 12-04): the stray ones carry NO source (and no transcript_path): sandwich-master 12-03 07:35:13Z
+    // gen 8151 `"source":null`; the log printed `?? 'startup'`. A source-less one is taken like startup (same process, same session, a watched turn).
     // 1.59.38 (Chiron #202633; WO-201 remeasure 12-02): nor is a SessionStart startup naming the SAME session from the SAME process while its turn runs.
     // sandwich-master 12-02 01:16:43Z: a SessionStart startup named gen 19456's own session while that turn was in a Bash (01:15:35Z → 01:17:03Z;
     // no SessionStart in its transcript); its three items were queued again and bound again 20 s later into the same gen and prompt. 65 such rows on
     // sandwich-master, 2 on plutus in 1.37 days (all source startup). A /clear names another session and a /resume is source resume (cut as before);
     // a new process is a gen's end (endGen above). Only a turn THIS daemon life watched run (a hook event of its prompt): after a daemon restart the
     // journal's open turn may have ended while no daemon listened, and the main's re-registration (a startup) ends it as before (lanes-open-work-stop)
-    const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && (b.source === 'compact' || (b.source === 'startup' && Number(same.pid) === pid && seenPrompts.has(String(same.prompt_id))))
+    const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && (b.source === 'compact' || ((b.source === 'startup' || b.source == null) && Number(same.pid) === pid && seenPrompts.has(String(same.prompt_id))))
     if (same?.interrupted_prompt) cutTurn(same, same.interrupted_prompt)
     let capped: Row[] = []
     // another session in the same process while a turn was open (a /clear, a /resume): the turn is over; its items are settled as at a gen's end
@@ -1266,7 +1301,7 @@ export function createMain(E: MainEnv) {
     if (registryAlertOpen !== false) { registryAlertOpen = false; try { E.registryAlert?.({ state: 'clear' }) } catch (e) { E.log('warn', `lanes: registry alert: ${e}`) } }
     lastEventAt.set(id, Date.now())
     try { E.expect?.(sid) } catch {}                                       // 002v: the main's session now (a /clear changed it): the next launch's id
-    E.log('info', `lanes: main gen ${id} (session ${sid}, ${b.source ?? 'startup'})`)
+    E.log('info', `lanes: main gen ${id} (session ${sid}, ${b.source ?? '(no source)'}${b.diag ? `; diag ${JSON.stringify(b.diag).slice(0, 600)}` : ''})`)   // 1.59.40: no `?? 'startup'` (Chiron #203028: it hid a source-less SessionStart)
     if (goesOn) E.log('info', b.source === 'compact' ? `lanes: main gen ${id}: compaction inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (WO-201)`
       : `lanes: main gen ${id}: SessionStart ${b.source ?? '(no source)'} of its own session inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (#202633)`)
     tellCut(capped, 'session_start')

@@ -40,8 +40,8 @@ async function mainRig() {
   await r.mode.probe()
   const journal = new Journal(join(r.dir, 'state.jsonl')), offers: any[] = [], notices: string[] = []
   const sid = crypto.randomUUID(), pid = 1051
-  let member = 'idle', bg = 0, owes = false, wall: MainWall | null = null
-  const m = createMain({ journal, agent: 'adam', itemReceiver: () => r.receiver, log: () => {}, offer: async n => { offers.push(n); return true },
+  let member = 'idle', bg = 0, owes = false, wall: MainWall | null = null, offerOk = true
+  const m = createMain({ journal, agent: 'adam', itemReceiver: () => r.receiver, log: () => {}, offer: async n => { offers.push(n); return offerOk },
     streamOpen: () => true, memberState: () => member, expectedSession: () => [sid], pidAlive: () => true, context: () => '', info: () => null,
     genChanged: () => {}, refused: () => {}, done: () => {}, undone: () => {}, tellJoey: (_s, rule) => notices.push(rule), genuineAfter: () => 1,
     mainOwed: ids => owes ? ids.map(id => ({ id, from: 'joey', text: id, owes: ['reply'] })) : [], usageWall: () => wall })
@@ -59,7 +59,7 @@ async function mainRig() {
     return did
   }
   return { ...r, m, journal, offers, notices, hook, enqueue, bind, sid, setWall(value: MainWall | null) { wall = value }, status(s: string, n = 0) { member = s; bg = n; r.claims.statusRecord(s, () => bg, REGISTRY_SETTLE_MS) },
-    owing(value: boolean) { owes = value } }
+    owing(value: boolean) { owes = value }, offerOk(value: boolean) { offerOk = value } }
 }
 
 test('switch, prerequisites, stable machine/member and all probe refusals', async () => {
@@ -413,4 +413,23 @@ test('an inclusive timestamp shared by two pages does not route unchanged gated 
   peek.reset()
   await until(() => r.f.calls.filter(c => c.query.has('changed_after') && c.query.has('cursor')).length >= 2)
   expect(versions).toEqual(rows.map(row => row.id))
+})
+
+test('1.59.40 (Epeius #203032; contract §4): a row handed back (not_taken) is not claimed again until the conversation changes', async () => {
+  const r = await mainRig(), row = r.f.add('back')
+  r.offerOk(false)                                                      // the write into the main fails: handed back once
+  const did = r.enqueue(row)
+  await until(() => r.offers.length === 1); await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['not_taken'])
+  const claims = () => r.f.calls.filter(c => c.method === 'POST' && /claim|take/.test(c.path)).length
+  const c0 = claims()
+  for (let i = 0; i < 5; i++) { await r.m.pump(); await r.m.tick?.() }
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['not_taken'])                    // chiron 12-04 01:26Z: three in 8 s, then parked
+  expect(r.offers.length).toBe(1); expect(claims()).toBe(c0)
+  r.offerOk(true)
+  r.m.statusChanged()                                                   // the status record changed: it may be claimed again
+  await until(() => r.offers.length === 2)
+  await r.hook('UserPromptSubmit', { dids: [did] }); await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['not_taken', 'in_session'])
 })
