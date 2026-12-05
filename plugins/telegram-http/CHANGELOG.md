@@ -1,3 +1,10 @@
+## 1.59.41 — 2026-12-05（子 agent 的 SessionStart 不當成主線的；Chiron #203365）
+
+- Chiron 12-05 重量：1.59.40 之後回合中途被切 0 次；「the turn goes on (#202633)」4 行全在 sandwich-master、全是 `(no source)`，而且都沒有 `diag`。原因：main-hook.py 對帶 `agent_id` 的事件（子 agent 的）只送 `{event, session_id, pid, sub: true}` 就結束，到不了寫 diag 那一段；daemon 這頭 `mainEvent` 在看 `sub` 之前就把 SessionStart 交給 `sessionStart()`。12-03 起 8 次沒有 source 的 SessionStart，每次都在同一段對話的子 agent 自動壓縮後 0.1–0.5 秒。
+- 現在：帶 `sub` 的 SessionStart 不進 `sessionStart()`，跟子 agent 其他事件一樣：主線回合中＝還活著，閒著＝不理。以前主線閒著、或回合不是這個 daemon 看過的，子 agent 一壓縮，主線那一列的 transcript_path、prompt_id、source 會被清掉；現在不會。日誌記一行 `SessionStart of a subagent … (#203365)`。
+- 1.59.40 對沒有 source 的放行留著，當沒標 `sub` 的那種的保險。
+- daemon 換版即可，不用重開 agent。
+
 ## 1.59.40 — 2026-12-04（沒帶 source 的 SessionStart 也不切回合；退回的件等對話變了才再領；Chiron #203028、Epeius #203032）
 
 - Chiron 12-04 重量：1.59.38 那條規則全隊 0 次，sandwich-master 12-03 07:35:13Z 還是被切一次。那一刻的 SessionStart **沒有 source、也沒有 transcript_path**（state.jsonl `"source":null`），日誌卻印 `?? 'startup'`，看起來像 startup。現在：同程序、同對話、這個 daemon 看過的回合，source 是 startup **或沒有**，都不算切斷。日誌改印 `(no source)`。

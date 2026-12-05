@@ -588,3 +588,32 @@ test('1.59.40 (Chiron #203028): a SessionStart with NO source (and no transcript
   await kill(g)
   settleAll()
 })
+
+test('1.59.41 (Chiron #203365): a subagent\'s SessionStart (sub:true, no source: its own auto-compaction) is not the main\'s: inside the main\'s turn a sign of life (no cut, the row unchanged); with the main idle nothing (the row keeps its transcript and source)', async () => {
+  const g = await startMain()
+  const id = await joey('sub-ss: 三明治的子 agent 壓縮')
+  const p = P()
+  await hook(g, 'UserPromptSubmit', { prompt_id: p, dids: [id] })
+  answers(g)
+  await hook(g, 'PreToolUse', { prompt_id: p, tool_name: 'Agent' })
+  const k = offers.length
+  const before = { ...M().currentGen() }
+  await hook(g, 'SessionStart', { sub: true })                             // main-hook.py:120: agent_id set → {event, session_id, pid, sub}
+  expect(M().currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p, source: 'startup', transcript_path: g.tr, session_id: g.sid })
+  expect(M().currentGen()!.source).toBe(before.source)
+  expect(state(id)).toBe('bound')
+  expect(linesOf('msg', id).some(l => l.reason === 'interrupted' || l.cut_by === 'session_start')).toBe(false)
+  await M().pump(); await M().tick()
+  expect(offers.length).toBe(k)
+  await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Agent' })
+  await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
+  expect(row(id)).toMatchObject({ state: 'done', received: 'stop' })
+  expect(offeredTimes(id)).toBe(1)
+  // idle: a background subagent compacts while the main waits (until 1.59.41 the row lost its transcript_path and source)
+  const idle = { ...M().currentGen() }
+  expect(idle.state).not.toBe('in_turn')
+  await hook(g, 'SessionStart', { sub: true })
+  expect(M().currentGen()).toMatchObject({ state: idle.state, source: 'startup', transcript_path: g.tr, session_id: g.sid })
+  await kill(g)
+  settleAll()
+})

@@ -435,3 +435,5 @@ plugins/telegram-http/fleet-launch.ts::export function
 plugins/telegram-http/lanes-main.ts::(b.source === 'startup' || b.source == null) && Number(same.pid) === pid
 plugins/telegram-http/lanes-main.ts::const handedBack = new Map<string, string>()
 plugins/telegram-http/lanes-hooks/main-hook.py::if ev == 'SessionStart' and not p.get('source'):
+# 1.59.41 (Chiron #203365): a subagent's SessionStart is not the main's
+plugins/telegram-http/lanes-main.ts::if (ev === 'SessionStart' && !b.sub) return withMailbox(sessionStart(b, pid))

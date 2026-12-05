@@ -1016,7 +1016,14 @@ export function createMain(E: MainEnv) {
     takeEpoch++                                                             // 1.59.40: a handed-back row may be claimed again
     const pid = Number(b.pid) || 0
     const ev = String(b.event ?? '')
-    if (ev === 'SessionStart') return withMailbox(sessionStart(b, pid))
+    // 1.59.41 (Chiron #203365, WO-201 remeasure 12-05): main-hook.py sends a subagent's event as sub:true and nothing more (no source, no transcript_path,
+    // no prompt_id). A subagent's own auto-compaction fires a SessionStart: the 8 source-less SessionStarts on sandwich-master since 12-03 each came
+    // 0.1–0.5 s after a compaction of a subagent of the same session. Taken as the main's it re-registered the main's row: inside a watched turn
+    // 1.59.40's source==null pass kept the turn, but idle, or in a turn this daemon life did not watch, it dropped the row's transcript_path,
+    // prompt_id and cursor. It is the subagent's: like its other events a sign of life in an open turn, nothing when idle. (1.59.40's pass stays
+    // in sessionStart as a guard for a source-less SessionStart that is not marked sub.)
+    if (ev === 'SessionStart' && !b.sub) return withMailbox(sessionStart(b, pid))
+    if (ev === 'SessionStart') E.log('info', `lanes: SessionStart of a subagent (session ${b.session_id ?? '?'}, pid ${pid}): not the main's; a sign of life only (#203365)`)
     let g = currentGen()
     const heldStop = ev === 'StopHeld'
     // A held notification acknowledges only the matching open or provisionally interrupted turn.
