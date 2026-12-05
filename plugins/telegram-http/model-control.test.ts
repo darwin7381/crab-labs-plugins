@@ -603,6 +603,35 @@ test('a /clear queued with other messages (no readable label) still gets Esc aft
   expect(f.keys).toEqual(['/clear', 'Enter', 'Escape'])
 })
 
+test('Joey TG 9023: a /clear overtaken after Esc by a queued background notification gets Esc again at once', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  f.ctx.send = cmd => enqueue(f, cmd)
+  let n = 0
+  f.ctx.press = k => {
+    if (k !== 'Escape') return
+    if (++n === 1) {
+      // Nestor 12-06 07:09: the turn ended, but the task notification queued ahead of /clear started a new one.
+      const at = new Date(Date.now() + 20).toISOString()
+      appendFileSync(f.path, JSON.stringify({ type: 'user', sessionId: 'main', timestamp: at, message: { content: '<task-notification>done</task-notification>' } }) + '\n')
+      appendFileSync(f.path, JSON.stringify({ type: 'api-request', sessionId: 'main', timestamp: at }) + '\n')
+    } else clearInto(f)
+  }
+  const started = Date.now()
+  expect(await f.ctl.command('/clear', async () => {})).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter', 'Escape', 'Escape'])
+  expect(Date.now() - started).toBeLessThan(600) // well inside one verify window, not after it
+})
+
+test('after Esc, no second Esc unless the old conversation really took another request', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  f.ctx.send = cmd => enqueue(f, cmd)
+  const result = await f.ctl.command('/clear', async () => {})
+  expect(result).not.toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter', 'Escape'])
+})
+
 test('/effort runs in a running turn at once; /codex:setup still waits for the turn with its button', async () => {
   for (const [command, output] of [['/effort high', 'Set effort level to high'], ['/codex:setup --enable-review-gate', 'Review gate enabled']]) {
     const f = setup(); f.ctx.busy = true

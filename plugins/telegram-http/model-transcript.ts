@@ -97,6 +97,30 @@ export function submittedQueue(path: string, sid: string, command: string): () =
   }
 }
 
+/** Did this conversation start another model request after `since` (epoch ms)? After Esc ends a turn, an item
+ * queued ahead of a queued command (a background-task notification, Nestor 12-06 07:09) can start a new turn in
+ * the same conversation instead of the command. Rows after a /clear land in the new session's file, never here. */
+export function requestSince(path: string, sid: string, since: number): boolean {
+  let end: Mark
+  try { end = transcriptMark(path) } catch { return false }
+  if (end.ino === null) return false
+  let fd: number
+  try { fd = openSync(path, 'r') } catch { return false }
+  try {
+    for (const { text } of linesBack(fd, end.size)) {
+      let r
+      try { r = JSON.parse(text) } catch { continue }
+      const at = Date.parse(r?.timestamp ?? '')
+      if (!Number.isFinite(at)) continue
+      if (at < since - 5000) break // rows are written nearly in time order; stop well before the Esc
+      if (r.sessionId !== sid || r.isSidechain) continue
+      const main = r.type === 'assistant' || r.type === 'api-request' && (!r.querySource || r.querySource === 'repl_main_thread')
+      if (main && at > since) return true
+    }
+    return false
+  } finally { closeSync(fd) }
+}
+
 /** Observe the first main request after this click. Claude's local api-request.id
  * is the assistant's requestRef (the provider's requestId is a different ID). */
 export function nextMainRequest(path: string, sid: string, pressedAt: number) {

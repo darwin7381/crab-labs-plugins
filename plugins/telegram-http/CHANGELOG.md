@@ -1,3 +1,11 @@
+## 1.59.42 — 2026-12-06（/clear 被插隊時馬上再按 Esc；Joey TG 9023）
+
+- Joey 12-06 07:09 對 Nestor 送 /clear，07:09:55 才清掉，等了 47 秒。Nestor 的對話紀錄：07:09:06 /clear 排進佇列、Esc 打斷回合。但佇列裡排在 /clear 前面的背景工作通知先被處理，開了新的回合（07:09:07 舊對話出現新的 `api-request`），Nestor 在裡面想了 48 秒。程式按過一次 Esc 之後就不再按，一直等到 45 秒的驗證時限到了，失敗再重來，才又按 Esc。
+- 現在：按過 Esc 之後，主對話還是同一段、畫面還在跑，而且舊對話在 Esc 之後又送出了主線請求（`api-request`，querySource 是 repl_main_thread，或 assistant 列），就是有東西插隊、我們的指令還沒跑。間隔 1.5 秒以上就再按一次 Esc，最多 10 次。/clear 一跑，之後的列都寫在新對話的檔案裡，不會誤按到新對話上。沒有這個訊號就照舊等，不會亂按（Esc 連按兩次在閒著的畫面上會開回溯選單）。
+- 實測 Claude Code 2.1.332（haiku 實驗 session）：佇列順序是 [背景通知, /clear]，Esc 後通知先跑，畫面上「Press up to edit queued messages」；第二次 Esc 後 /clear 0.48 秒跑完、換成新對話。
+- 測試：model-control 加兩條（被插隊 → 第二次 Esc、0.6 秒內 ✅；沒有新請求 → 不再按）。舊程式跑新測試會回「沒清掉，畫面上是/clear 已排隊」。
+- daemon 換版即可，不用重開 agent。
+
 ## 1.59.41 — 2026-12-05（子 agent 的 SessionStart 不當成主線的；Chiron #203365）
 
 - Chiron 12-05 重量：1.59.40 之後回合中途被切 0 次；「the turn goes on (#202633)」4 行全在 sandwich-master、全是 `(no source)`，而且都沒有 `diag`。原因：main-hook.py 對帶 `agent_id` 的事件（子 agent 的）只送 `{event, session_id, pid, sub: true}` 就結束，到不了寫 diag 那一段；daemon 這頭 `mainEvent` 在看 `sub` 之前就把 SessionStart 交給 `sessionStart()`。12-03 起 8 次沒有 source 的 SessionStart，每次都在同一段對話的子 agent 自動壓縮後 0.1–0.5 秒。

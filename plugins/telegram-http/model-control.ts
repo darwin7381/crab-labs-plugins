@@ -3,7 +3,7 @@ import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption 
 import type { StopCommand } from './lanes-main.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
-import { MainModelTranscript, controlOutput, lastAnswerModel, matchesModel, modelReceipt, nextMainRequest, selection, submittedQueue, validModel, type Selection } from './model-transcript.ts'
+import { MainModelTranscript, controlOutput, lastAnswerModel, matchesModel, modelReceipt, nextMainRequest, requestSince, selection, submittedQueue, validModel, type Selection } from './model-transcript.ts'
 import { transcriptMark, type Mark } from './transcript-lines.ts'
 
 // writable: the input box takes a new message without joining a queue of other messages.
@@ -24,6 +24,8 @@ const noPane = '找不到唯一的主對話 tmux pane'
 // While Claude Code swaps the session (/clear) the registration changes hands: for this long an unidentified
 // or absent main says nothing about a command that was just typed.
 const REGISTRATION_SETTLE_MS = 5000
+const ESC_AGAIN_MS = 1500 // after an Esc, wait this long before deciding something else took the turn
+const ESC_AGAIN_MAX = 10
 
 /** The model the main is on, with the newest evidence for it (Joey TG 8800: the picker named the last /model
  *  record while every answer came from another model). reply: its newest answer was made with it. command, launch:
@@ -538,7 +540,7 @@ export class MainModelControl {
       if (!queued) await this.io.type(target.id, command)
       typed = true
       if (attempt) { attempt.typed = true; attempt.typedMain = submittedMain }
-      let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false, resubmitted = false, unsettledUntil = 0
+      let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false, resubmitted = false, unsettledUntil = 0, escAt = 0, escapes = 0
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
         if ('reason' in next) {
@@ -599,6 +601,7 @@ export class MainModelControl {
             sentNow = true
             if (attempt?.queue) attempt.queue.sentNow = true
             await this.io.key(target.id, 'Escape')
+            escAt = Date.now()
             deadline = Date.now() + this.io.verifyMs
           } else {
             if (!wait.requested) deadline = Math.max(deadline, Math.min(timeout, Date.now() + this.io.verifyMs))
@@ -612,9 +615,19 @@ export class MainModelControl {
               sentNow = true
               if (attempt?.queue) attempt.queue.sentNow = true
               await this.io.key(target.id, 'Escape') // ctrl+x ctrl+s does not release a queued command (2.1.332)
+              escAt = Date.now()
               deadline = Date.now() + this.io.verifyMs
             }
           }
+        } else if (ownsInput && sentNow && escAt && same && live.kind === 'busy' && escapes < ESC_AGAIN_MAX && Date.now() < timeout &&
+            Date.now() - escAt >= Math.min(ESC_AGAIN_MS, this.io.verifyMs / 3) && requestSince(now.transcript, now.sessionId, escAt)) {
+          // Joey TG 9023 (Nestor 12-06 07:09): Esc ended the turn, but a background-task notification queued ahead
+          // of our /clear started a new turn and the /clear waited 48 s behind it. The old conversation taking
+          // another request means ours has not run: Esc again until it does.
+          escapes++
+          await this.io.key(target.id, 'Escape')
+          escAt = Date.now()
+          deadline = Date.now() + this.io.verifyMs
         } else if (ownsInput && (same || model !== null) && live.kind === 'confirm') {
           const correct = (s: Pane) => {
             if (s.kind !== 'confirm') return false
