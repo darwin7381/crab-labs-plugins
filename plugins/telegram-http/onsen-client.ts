@@ -1308,7 +1308,7 @@ export class OnsenClient {
         }
       }
     }
-    return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound }, why, joey)
+    return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound, via }, why, joey)
   }
   private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000): Promise<{ status: number; json: any }> {
     const r = await this.f(`${this.cfg.base}${path}`, { headers: this.headers(cred, { 'X-Onsen-Via': via }), signal: AbortSignal.timeout(timeoutMs) })
@@ -1330,7 +1330,7 @@ export class OnsenClient {
   }
 
   /** the local answer: this daemon's spool (and its previous generation), messages with their edits applied */
-  private localHistory(o: { limit: number; since?: string; until?: string; q?: string; id?: string; telegramId?: string; chat?: string; cut?: number; inbound?: Set<string> }, why: string, joey: string): string {
+  private localHistory(o: { limit: number; since?: string; until?: string; q?: string; id?: string; telegramId?: string; chat?: string; cut?: number; inbound?: Set<string>; via?: 'tool' | 'hook' }, why: string, joey: string): string {
     const lines: SpoolLine[] = []
     for (const p of [this.spoolOld, this.spool]) {
       if (!existsSync(p)) continue
@@ -1365,7 +1365,9 @@ export class OnsenClient {
       const v = lineCache.get(chat)!
       return Number.isFinite(v) ? v : null
     }
-    const after = (m: any): boolean => { const l = lineAt(m.chat); return l == null || Date.parse(m.at) > l }
+    // Joey TG 9032 (12-06): /clear only means "do not load what comes attached by default". A line trims only what a hook puts back;
+    // the agent's own lookups (chat_history, by id) always reach everything, as Onsen 0.42.7 answers them.
+    const after = (m: any): boolean => { if (o.via !== 'hook') return true; const l = lineAt(m.chat); return l == null || Date.parse(m.at) > l }
     if (o.id) {
       const m = o.telegramId && o.chat ? byTg.get(`${o.chat}:${o.telegramId}`) : undefined
       if (m && !after(m) && ![...msgs.values()].some(x => x.chat === m.chat && after(x) && x.reply_to_client_msg_id != null && x.reply_to_client_msg_id === m.client_msg_id))
@@ -1384,7 +1386,7 @@ export class OnsenClient {
     })
     noteInbound(rows, o.inbound)                                                 // WO-148 lab: as Onsen's answer
     const cut = [...new Set(o.chat ? [o.chat] : inScope.map(m => m.chat))].map(c => lineAt(c)).filter((x): x is number => x != null)
-    const rl = cut.length ? `${restartHead(new Date(Math.max(...cut)).toISOString())}\n` : ''
+    const rl = o.via === 'hook' && cut.length ? `${restartHead(new Date(Math.max(...cut)).toISOString())}\n` : ''
     return `${head}\n${rl}${formatList(rows, all.length, joey, cutAt)}`
   }
 }
