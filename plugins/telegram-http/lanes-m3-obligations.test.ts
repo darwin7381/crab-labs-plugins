@@ -1250,3 +1250,23 @@ test('002q: a give-up hand-over (「由你回報 Joey 一次」) and no report: 
   expect(ob(s.id, 'joey').state).toBe('handed')                                               // the line is still owed to Joey
   expect(E().get(s.id)!.state).toBe('open')
 })
+
+test('Chiron #204724 (sandwich-duke 12-05 17:24Z): a second handoff_main of a handed event is a correction, one more item marked 更正; a blocked reply_agent is an action in the ledger (沒送出)', async () => {
+  const p = await start(mk('eve', '幫我把 870 顆轉過去，轉完回我'))
+  // the lane's send is stopped (it claims the matter went to Joey while nobody has it): nothing went out, and the ledger says so
+  const before = rows().length
+  expect(await call(p.tok, 'reply_agent', { line: 'call', because: 'test (the call line)', to: 'eve', text: '這件事我轉給 Joey 決定。' })).toContain('the event record says')
+  const blockedRow = rows().slice(before).find(r => r.kind === 'action' && String(r.text).includes('被擋，沒送出'))
+  expect(blockedRow).toBeTruthy(); expect(blockedRow.text).toContain('reply_agent → eve'); expect(blockedRow.refs).toMatchObject({ delivered: false, blocked: true })
+  // the first hand-over says it was sent; the correction is not refused: it reaches the main with the same hand-over id, marked 更正
+  expect(await call(p.tok, 'handoff_main', { text: '已寄給 eve，要主線轉 870 顆' })).toContain('handed to the main')
+  const hid = ob(p.id, 'main').handoff
+  expect(hid).toMatch(/^ho-/)
+  const out = await call(p.tok, 'handoff_main', { text: '更正：給 eve 的回覆被擋，沒有送出' })
+  expect(out).toContain(`as a correction of ${hid}`)
+  const items = handed(p.id)
+  expect(items.length).toBe(2)
+  expect(JSON.stringify(items.at(-1))).toContain('〔更正｜同一件事先前交給你的那則〕更正：給 eve 的回覆被擋，沒有送出')
+  expect(items.every(i => JSON.stringify(i).includes(hid))).toBe(true)
+  await end(p.lane)
+})

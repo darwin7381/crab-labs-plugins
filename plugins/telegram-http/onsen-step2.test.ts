@@ -185,7 +185,7 @@ describe('chat_history shows the line', () => {
     const out = await c.queryHistory({})
     const ls = out.split('\n')
     expect(ls[0]).toBe(restartHead(new Date((T0 + 12) * 1000 + 300).toISOString()))
-    expect(ls[0]).toMatch(/^Joey 在 \d\d-\d\d \d\d:\d\dZ 叫你重新開始：線之前的對話不顯示（他引用的那則照樣看得到）$/)
+    expect(ls[0]).toMatch(/^Joey 在 \d\d-\d\d \d\d:\d\dZ 叫你重新開始：這次開機沒附上那之前的對話；要看，用 chat_history 自己查（查得到全部）$/)
     expect(out).toContain('線之後 Joey 說的'); expect(out).not.toContain('線之前 main 回的'); expect(out).not.toContain('/clear')
     expect(ls.at(-1)).toBe('共 2 則，顯示 2 則')
     const [reason, hint] = (await c.queryHistory({ id: 'tg:11' })).split('\n')

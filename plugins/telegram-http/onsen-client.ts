@@ -1448,7 +1448,8 @@ export function contextMessageLine(m: ContextMessage): string {
   return m.attachments?.length ? line + '｜附件：' + attachmentNames(m.attachments) : line
 }
 /** step 2 (WO-142): the line at the top of a list the restart line cut */
-export function restartHead(at: unknown): string { return `Joey 在 ${whenUtc(at)} 叫你重新開始：線之前的對話不顯示（他引用的那則照樣看得到）` }
+/** Chiron #204724 / Joey TG 9032: the line only trims what a hook puts back at session start; the agent's own lookups reach everything */
+export function restartHead(at: unknown): string { return `Joey 在 ${whenUtc(at)} 叫你重新開始：這次開機沒附上那之前的對話；要看，用 chat_history 自己查（查得到全部）` }
 /** step 2: an id lookup of a message before the line */
 export function behindLine(at: unknown): string { return `這一則在 Joey 叫你重新開始（${whenUtc(at)}）之前，看不到` }
 /** the list: rows newest first as the API gives them, shown oldest first */

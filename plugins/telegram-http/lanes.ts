@@ -29,7 +29,7 @@ import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
 import { createMain, mainContext, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { isNonPersonKind, whoOf, type CallCheck, type CallRef, type CallWait } from './onsen-client.ts'
-import { createEvents, matterKey, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
+import { createEvents, matterKey, owing, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
 import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } from './lanes-topics.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
 import {
@@ -6697,16 +6697,23 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
     case 'reply_agent': {
       // lanes-golive (C2): the three lines, with fleet-mail.ts's rules and words (mail by default; a call only with a because, or as the answer to a call)
       a = answerToCallArgs(a, queue.get(tok.evId)?.ev)      // WO-140: no line, answering the call that started this run → a call back (reply_to filled in)
+      // Chiron #204724 (sandwich-duke 12-05 17:24Z): a reply_agent that was stopped before it went out is an action in the ledger too, marked 沒送出 with
+      // the reason, so the main reading the ledger can tell a send that went from one that did not (the lane's hand-over had said 「已寄」)
+      const blocked = (why: string): string => {
+        ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent → ${String(a?.to ?? '?')}（被擋，沒送出）：${why.slice(0, 200)}`,
+          refs: { delivered: false, blocked: true, line: String(a?.line ?? '') || null } })
+        return why
+      }
       const chk = laneSendArgs(a)
-      if (!chk.ok) return `reply_agent refused - nothing was sent: ${chk.why}`
+      if (!chk.ok) return blocked(`reply_agent refused - nothing was sent: ${chk.why}`)
       const { f, to, text } = chk
-      { const h = heldRefusal(tok, 'reply_agent', [`to:${to}`]); if (h) return h }            // WO-148 (item 2): an earlier refusal of this run that holds
-      { const g = await mainSameMatterGate(tok, lane, 'reply_agent', a); if (g) return g }   // WO-144 point 8: the main is in a turn on this matter
-      { const back = await reportCheck(lane, tok, 'reply_agent', text); if (back) return back }
-      { const w = ownerClaimWarning(tok, events.get(tok.evId), text, 'reply_agent', `to:${to}`); if (w) return w }
+      { const h = heldRefusal(tok, 'reply_agent', [`to:${to}`]); if (h) return blocked(h) }            // WO-148 (item 2): an earlier refusal of this run that holds
+      { const g = await mainSameMatterGate(tok, lane, 'reply_agent', a); if (g) return blocked(g) }   // WO-144 point 8: the main is in a turn on this matter
+      { const back = await reportCheck(lane, tok, 'reply_agent', text); if (back) return blocked(back) }
+      { const w = ownerClaimWarning(tok, events.get(tok.evId), text, 'reply_agent', `to:${to}`); if (w) return blocked(w) }
       if (f.line === 'feed') {
         const pd = await peerDisclosureCheck(lane.id, 'the feed wall', `${f.title}\n${text}`, 'reply_agent', { thread: lane.thread, event: tok.evId, once: `${tok.runId}:reply_agent:feed`, answersRequest: true, lane: true })   // 1.34.2: a lane's reply_agent always answers a request
-        if (pd.refuse) throw new Error(pd.refuse)
+        if (pd.refuse) { blocked(pd.refuse); throw new Error(pd.refuse) }
         const r = await laneMeshSend({ to: '', text, lane: lane.id, owner: ownerOf(tok.evId), ...f })
         ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(feed)「${f.title}」：${text.slice(0, 200)}`, refs: { line: 'feed', delivered: r?.delivered === true } })
         return r?.text ?? 'feed post failed: the agent-inbox daemon did not answer'
@@ -6714,14 +6721,14 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const call = f.line === 'call'
       const noReply = call ? a.reply_to != null && String(a.reply_to) !== '' : a.no_reply === true      // fleet: a call is no_reply only as the answer to a call
       const gate = call ? outboundGate(th, (th?.hops ?? 0) + 1, noReply, queue.get(tok.evId)?.ev, lane.id) : { ok: true, count: false }    // 002w (C): the one gate (a call's thread)
-      if (!gate.ok) return th?.stopped && !gate.why?.startsWith('hop') ? `blocked: thread ${lane.thread} was stopped (${th.stopped}). Escalate instead.`
-        : `blocked: hop limit ${HOP_LIMIT} reached in thread ${lane.thread}: the router stopped the conversation (it told ${to} so, no_reply) and handed this event to the main. Do not retry.`
+      if (!gate.ok) return blocked(th?.stopped && !gate.why?.startsWith('hop') ? `blocked: thread ${lane.thread} was stopped (${th.stopped}). Escalate instead.`
+        : `blocked: hop limit ${HOP_LIMIT} reached in thread ${lane.thread}: the router stopped the conversation (it told ${to} so, no_reply) and handed this event to the main. Do not retry.`)
       const hop = gate.count ? (th?.hops ?? 0) + 1 : th?.hops ?? 0
       // M3 (PL2): the request is journaled first (requested, or a refusal line: M3's refusal costs no Jev call); an agent the event did not owe gets its own obligation
       const v = events.request(tok.evId, 'reply_agent', { kind: 'peer', level: 'answer', to }, undefined, { answered: text.slice(0, 200) })
-      if (!v.ok) return v.why!
+      if (!v.ok) return blocked(v.why!)
       // 002k (K2): after the program's own refusals (they cost no call and must not use up the once), before anything is counted or sent
-      { const pd = await peerDisclosureCheck(lane.id, to, text, 'reply_agent', { thread: lane.thread, event: tok.evId, once: `${tok.runId}:reply_agent:${to}`, answersRequest: true, lane: true }); if (pd.refuse) { events.result(tok.evId, v.ob?.id, false, { why: 'refused by the disclosure check' }); throw new Error(pd.refuse) } }
+      { const pd = await peerDisclosureCheck(lane.id, to, text, 'reply_agent', { thread: lane.thread, event: tok.evId, once: `${tok.runId}:reply_agent:${to}`, answersRequest: true, lane: true }); if (pd.refuse) { events.result(tok.evId, v.ob?.id, false, { why: 'refused by the disclosure check' }); blocked(pd.refuse); throw new Error(pd.refuse) } }
       if (th && call) { th.last = nowIso(); if (gate.count) th.ask_cls = tok.cls; if (!th.peer) th.peer = to }
       saveState()
       const answered = call ? callAnswered(to, a.reply_to) : null           // WO-175 item 2: the Call this answers, named in the send's refs
@@ -6968,6 +6975,17 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null, woke: 'urgent', added: true })
         return `handed to the main: your text goes to it with the hand-over its card already woke it for (${hid}). It takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.`
+      }
+      // Chiron #204724 (sandwich-duke 12-05 17:24Z): the lane handed a matter over saying 「已寄」, its reply_agent had been stopped, and its corrected
+      // handoff_main was refused as already handed: the main acted on the first, wrong text. A second handoff_main of an event the main already owns is
+      // a correction: one more item of the same hand-over, marked 更正, which the main gets with (or right after) the first.
+      // A decision run hands the whole matter back its own way (handBackBlock below) and a card that can wait is the main's decision, not a hand-over.
+      const handed = tok.decision ? undefined : ((events.get(tok.evId)?.obligations ?? []) as Ob[]).find(o => o.kind === 'main' && owing(o) && !o.defer && !o.card)
+      if (handed) {
+        const hid = asWake({ kind: 'handoff', rule: 'handoff-addToMain', urgency: 'ordered', lane: lane.id }, () => addToMain(tok.evId, handed, lane, `〔更正｜同一件事先前交給你的那則〕${text}`))
+        tok.handedOver = true
+        logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null, added: true, correction: true })
+        return `handed to the main as a correction of ${hid}: it gets this text marked 更正 with the earlier hand-over. It takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.`
       }
       const v = events.request(tok.evId, 'handoff_main', { kind: 'main', level: 'handed' })        // accepted or refused (journaled); the hand-over is ONE transition
       if (!v.ok) return v.why!

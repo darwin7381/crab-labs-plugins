@@ -1,3 +1,11 @@
+## 1.59.43 — 2026-12-07（交接可以更正；被擋的送信也記帳本；/clear 的字照現在的行為寫；Chiron #204724）
+
+- **交接可以更正**（公爵信 #203776，sandwich-duke 12-05 17:24Z）：反射線同一回合先 `reply_agent` 再 `handoff_main`，交接寫「已寄」，但 reply_agent 被擋了；它再送一次 `handoff_main` 更正，被拒成 already handed，主線照錯的那則轉告 Joey，真錢上線晚了約 5 分鐘。現在同一件事已交給主線（主線欠的、不是等決定的卡、不是決定後交回的那一趟）再送 `handoff_main`，不拒收：用同一個交接編號再給主線一則，開頭標「〔更正｜同一件事先前交給你的那則〕」。
+- **被擋的 reply_agent 也記帳本**：每個擋下的出口（參數不對、這一趟先前被擋、主線正在處理同一件、回報檢查、負責人說法不對、對話線停了或 hop 上限、事件紀錄拒收、對外揭露檢查）都寫一筆 action「reply_agent → X（被擋，沒送出）：原因」，refs `delivered: false, blocked: true`。主線查帳本分得出送了沒。
+- **/clear 的字**（Joey TG 9032）：`restartHead` 改成「Joey 在 … 叫你重新開始：這次開機沒附上那之前的對話；要看，用 chat_history 自己查（查得到全部）」（只出現在開機附帶那份）；/clear 回覆底下的按鈕從「不要讓它看到之前的」改成「開機不再附上之前的對話」。
+- 測試：lanes-m3-obligations 加一條（舊程式失敗）；onsen-step2、onsen-connector-seg2 照新字改。
+- daemon 換版即可，不用重開 agent。
+
 ## 1.59.42 — 2026-12-06（/clear 被插隊時馬上再按 Esc；重新開始線不再擋 agent 查對話紀錄；Joey TG 9023、9032）
 
 - **重新開始線不再擋查詢（Joey TG 9032）**：「clear 只是不要載入預設附帶」。Onsen 0.42.7（fleet-core 5fe68ff）起，線只修剪 hook 開機時放回的那份（`X-Onsen-Via: …hook`），agent 自己的查詢（chat_history 列表、查單則）一律查得到全部。daemon 的本機暫存（Onsen 沒回應時）同樣：只有 `via: 'hook'` 才套線，也才印「叫你重新開始」那一行；查單則不再回「在重新開始之前，看不到」。onsen-step2 測試改成新規則。
