@@ -75,7 +75,7 @@ function record(): StatusView {
 const usageWall = (sinceMs: number) => {
   const w = reader.state()
   if (!w) return null
-  if (w.walled) return { walled: true, clearedMs: null }
+  if (w.walled) return { walled: true, clearedMs: null, lastWallMs: w.lastWallMs, resets_at: w.resets_at }   // as server.ts (the probe pace reads lastWallMs)
   return w.clearedMs != null && w.clearedMs >= sinceMs - 60_000 ? { walled: false, clearedMs: w.clearedMs, by: w.cleared_by } : null
 }
 const mesh: any[] = []
@@ -110,7 +110,7 @@ async function stillHeld(ev: any): Promise<void> {
 
 test('Call 401\'s path: held while the wall is up; at the clear (probe_after_switch) offered in that step, the limit message still on the screen; its Call goes on to running and completed', async () => {
   episode++
-  writeWall({})
+  writeWall({ last_transcript_wall: new Date().toISOString() })     // a wall just hit: an item waits the probe pace (Joey TG 9090: programs probe too, not before a minute)
   expect(reader.state()?.walled).toBe(true)
   expect(record()).toMatchObject({ state: 'walled' })
   const ev = scheduled('401')
