@@ -389,7 +389,8 @@ plugins/telegram-http/liveness.ts::export function genuineAssistantAfterFile(pat
 plugins/telegram-http/lanes.ts::function mainCannotAct(): boolean
 # WO-200 (1.59.2): a person's message reaches a walled main; a refused one is reported blocked; a delayed Call is checked against Onsen first
 plugins/telegram-http/lanes-main.ts::function wallDelivery(
-plugins/telegram-http/lanes-main.ts::return wall.person && r.kind === 'joey' && !refused
+# 1.59.45 (Joey TG 9090): any item not yet refused by the wall probes it, not only a person's
+plugins/telegram-http/lanes-main.ts::return wall.person && !refused && (!r.onsen_items
 plugins/telegram-http/lanes-main.ts::if (wake === 'interruption' || wake === 'wall-clear' || (wake === 'person' && wallDelivery().person)) pumpPending = true
 # WO-204 part 2 (1.59.4)
 plugins/telegram-http/lanes-main.ts::ready.filter(r => (!heldCut(r) || releasedCut(r))
