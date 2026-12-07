@@ -44,19 +44,9 @@ export function whenTaipei(at: number, now = Date.now()): string {
   return day(at) === day(now) ? time : day(at).slice(5) + ' ' + time
 }
 
-/** The sub-agents still open under the main, by the model each one last answered with. A model switch does not
- *  reach a sub-agent that is already open (12-01: 三明治's two stayed on Opus 5.5 after its main went back to Fable). */
-export function childrenLine(children: string[], current: string): string {
-  if (!children.length) return ''
-  const counts = new Map<string, number>()
-  for (const m of children) counts.set(m, (counts.get(m) ?? 0) + 1)
-  const other = children.filter(m => bare(m) !== bare(current)).length
-  return '開著的子 agent：' + [...counts].map(([m, n]) => n + ' 支 `' + m + '`').join('、') +
-    (other ? '。⚠️ 其中 ' + other + ' 支不是主對話的模型：換模型不會改到已經開著的子 agent，要它們換得請它把那幾支停掉重開。' : '。') + '\n'
-}
-
-/** What the picker says under its heading: the model the main is on and how that is known, the manifest when it
- *  says something else, and the open sub-agents. */
+/** What the picker says under its heading: the model the main is on and how that is known, and the manifest when it
+ *  says something else. Joey TG 9078 (12-07): /model is the main's alone; a sub-agent's model is the main's choice when it
+ *  opens one, so the picker no longer lists sub-agents or asks for them to be restarted. */
 export function modelStatusLines(observed: ObservedModel | null, desired: string | null, children: string[], now = Date.now()): string {
   if (!observed) return '目前模型：讀不到（主對話沒有登記，或它還沒有回過話）\n'
   const how = observed.source === 'reply' ? '最近一則回話用的，' + whenTaipei(observed.answered ?? observed.at, now)
@@ -64,8 +54,7 @@ export function modelStatusLines(observed: ObservedModel | null, desired: string
     : whenTaipei(observed.at, now) + ' 啟動時指定的，之後還沒有回話'
   const differs = desired && !matchesModel(bare(desired), { ...observed, id: bare(observed.id) })
   return '目前模型：`' + observed.id + '`（' + how + '）\n' +
-    (differs ? '⚠️ 設定檔記的是 `' + desired + '`，跟實際在跑的不一樣；下次重開會用設定檔的。\n' : '') +
-    childrenLine(children, observed.id)
+    (differs ? '⚠️ 設定檔記的是 `' + desired + '`，跟實際在跑的不一樣；下次重開會用設定檔的。\n' : '')
 }
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
 
@@ -724,13 +713,10 @@ export class MainModelControl {
       }
       if (result?.startsWith('✅')) {
         const main = this.io.main(), done = /^✅ 主對話已切換為 (\S+)$/.exec(result)?.[1]
-        let open = ''
         if (done && main && main !== 'unidentified') {
           this.switched = { pid: main.pid, model: { ...(selection(done) ?? { id: done, default: false }), at: Date.now(), source: 'command' } }
-          const children = this.openChildren(main)
-          if (children.some(m => bare(m) !== bare(done))) open = '\n' + childrenLine(children, done).trimEnd()
         }
-        return result + note + (writeError === null ? '' : '（設定檔沒寫進去：' + writeError + '，重開後會回到原本的模型）') + open
+        return result + note + (writeError === null ? '' : '（設定檔沒寫進去：' + writeError + '，重開後會回到原本的模型）')
       }
       const reason = result === null ? '主對話等了 ' + waited(this.io.idleMs) + '都沒起來' : failureReason(result)
       if (writeError !== null) return '沒換成：設定檔寫不進去（' + writeError + '），也沒辦法直接換：' + reason + note

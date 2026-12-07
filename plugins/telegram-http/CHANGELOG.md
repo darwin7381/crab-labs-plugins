@@ -1,3 +1,9 @@
+## 1.59.44 — 2026-12-07（/model 只講主對話；Joey TG 9078）
+
+- Joey 12-07 16:45 對 Nestor 送 /model，選單和結果都列「開著的子 agent：1 支 claude-opus-5-5…⚠️ 要它們換得請它把那幾支停掉重開」。程式從來沒去切子 agent，但這句話把子 agent 寫成應該跟著主對話換。Joey：「這應該只對主 session 主人格；子 agent 哪個模型應該由主 agent 自己開的時候自己決定」。
+- 現在：/model 的選單（目前模型那幾行）和切換結果都不再提子 agent。`childrenLine` 拿掉；`status().children` 還在（置頂的背景子 agent 計數另有來源，不受影響）。
+- daemon 換版即可，不用重開 agent。
+
 ## 1.59.43 — 2026-12-07（交接可以更正；被擋的送信也記帳本；/clear 的字照現在的行為寫；Chiron #204724）
 
 - **交接可以更正**（公爵信 #203776，sandwich-duke 12-05 17:24Z）：反射線同一回合先 `reply_agent` 再 `handoff_main`，交接寫「已寄」，但 reply_agent 被擋了；它再送一次 `handoff_main` 更正，被拒成 already handed，主線照錯的那則轉告 Joey，真錢上線晚了約 5 分鐘。現在同一件事已交給主線（主線欠的、不是等決定的卡、不是決定後交回的那一趟）再送 `handoff_main`，不拒收：用同一個交接編號再給主線一則，開頭標「〔更正｜同一件事先前交給你的那則〕」。
