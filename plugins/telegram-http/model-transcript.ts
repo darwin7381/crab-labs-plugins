@@ -216,10 +216,9 @@ export function controlOutput(path: string, sid: string, command: string, since:
 }
 
 /** Bind a refusal to the submitted /model and its fresh stdout, even if a previous press used the same millisecond. */
-export function watchModelRefusal(path: string, sid: string, command: string, since: number) {
-  const before = transcriptMark(path)
+export function watchModelRefusal(before: Mark, sid: string, command: string, since: number) {
   return (until: number): string | null => {
-    const output = controlOutput(path, sid, command, since, until, before)
+    const output = controlOutput(before.path, sid, command, since, until, before)
     return output && modelNotChanged.test(output) ? output.replace(/\s*[\r\n]+\s*/g, ' ') : null
   }
 }
@@ -307,9 +306,13 @@ export class MainModelTranscript {
       } finally { closeSync(fd) }
     }
     const hit = batch.hit
-    if (hit && (!this.current || hit.at > this.current.at)) {
+    // Consecutive requests can receive different stdout rows in the same millisecond.
+    // Only the active choice can break a timestamp tie, with a later append in this inode.
+    const requestedTie = hit && sameFile && hit.start >= from && this.current?.at === hit.at &&
+      hit.start > this.current.start && this.requested?.acceptReceipts && matchesModel(this.requested.value, hit)
+    if (hit && (!this.current || hit.at > this.current.at || requestedTie)) {
       this.current = hit
-      if (hit.start >= from && hit.at > this.acceptedAt) {
+      if (hit.start >= from && (hit.at > this.acceptedAt || requestedTie && hit.at === this.acceptedAt)) {
         this.acceptedAt = hit.at
         this.pending = hit
       }

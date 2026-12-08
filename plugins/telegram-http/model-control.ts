@@ -526,7 +526,8 @@ export class MainModelControl {
       const ownQueue = queued?.check ?? submittedQueue(submittedMain.transcript, submittedMain.sessionId, command)
       if (attempt) attempt.queue = { main: { ...bound.main, paneId: bound.pane.id }, check: ownQueue, sentNow: false }
       const sentAt = Date.now()
-      const refusal = model !== null ? watchModelRefusal(submittedMain.transcript, submittedMain.sessionId, command, sentAt) : undefined
+      const before = model !== null ? transcriptMark(submittedMain.transcript) : undefined
+      const refusal = before && watchModelRefusal(before, submittedMain.sessionId, command, sentAt)
       if (!queued) await this.io.type(target.id, command)
       typed = true
       if (attempt) { attempt.typed = true; attempt.typedMain = submittedMain }
@@ -559,8 +560,10 @@ export class MainModelControl {
             if (named && matchesModel(model, named)) return '✅ 主對話已切換為 ' + named.id
           }
           const seen = this.transcript.read(now.transcript)
-          if (seen && !seen.requestRef && seen.at > sentAt && seen.at <= deadline) {
-            if (matchesModel(model, seen)) return '✅ 主對話已切換為 ' + seen.id
+          if (seen && !seen.requestRef && seen.at >= sentAt && seen.at <= deadline && matchesModel(model, seen)) {
+            const appended = same && before && seen.start >= before.size &&
+              (before.ino === null || transcriptMark(now.transcript).ino === before.ino)
+            if (seen.at > sentAt || appended) return '✅ 主對話已切換為 ' + seen.id
           }
           const reply = same && !sentNow && direct?.(deadline)
           if (reply && (!seen || seen.at <= sentAt)) {

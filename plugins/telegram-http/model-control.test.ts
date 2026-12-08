@@ -873,17 +873,22 @@ test('a second connector request while one runs is acknowledged and runs right a
   binding.look = async () => idle
   let second: Promise<boolean> | undefined
   const replies: string[] = []
+  // Both receipts are appended after their respective commands, but Claude can timestamp them alike.
+  const receiptAt = new Date()
   binding.sendKeys = async (_pane, cmd) => {
     if (cmd === '/model opus' && !second) second = control.handleControlSlash('/model haiku', '', async reply => { replies.push(reply) })
-    f.record(cmd === '/model opus' ? 'Opus 5.5' : 'Haiku 5.5')
+    f.record(cmd === '/model opus' ? 'Opus 5.5' : 'Haiku 5.5', receiptAt)
   }
   control.configureMainModel(() => ({ sessionId: 'main', pid: 101, transcript: f.path }), binding, join(f.path, '..', '.cc-agent.json'), e => { throw e })
   const first: string[] = []
-  await control.handleControlSlash('/model opus', '', async reply => { first.push(reply) })
-  await second
-  for (let i = 0; i < 100 && replies.length < 3; i++) await Bun.sleep(20)
-  expect(first).toEqual(['正在換成 opus', '✅ 主對話已切換為 claude-opus-5-5'])
-  expect(replies).toEqual(['前一個指令還在做，做完接著做 /model haiku', '正在換成 haiku', '✅ 主對話已切換為 claude-haiku-5-5'])
+  setSystemTime(receiptAt)
+  try {
+    await control.handleControlSlash('/model opus', '', async reply => { first.push(reply) })
+    await second
+    for (let i = 0; i < 100 && replies.length < 3; i++) await Bun.sleep(20)
+    expect(first).toEqual(['正在換成 opus', '✅ 主對話已切換為 claude-opus-5-5'])
+    expect(replies).toEqual(['前一個指令還在做，做完接著做 /model haiku', '正在換成 haiku', '✅ 主對話已切換為 claude-haiku-5-5'])
+  } finally { setSystemTime() }
 })
 
 test('a mid-turn /effort is proven by its toast (2.1.332 writes no transcript record mid-turn)', async () => {
