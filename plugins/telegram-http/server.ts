@@ -67,6 +67,7 @@ import { isSystemAlertEnabled, startSystemAlertWatcher, handleOtlpLogs, sendOpsA
 import { opsRecipients } from './ops-recipients.ts'
 import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
+import { agentListArgs } from './session-finder.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents, openChildModels } from './background-agents.ts'
 import { lastAnswerModel } from './model-transcript.ts'
@@ -3190,7 +3191,7 @@ if (isControlEnabled() || isRoamerEnabled()) {
       return { ...t, label: own ? t.tmux : t.label, projectsDir: own ? (process.env.CHANNEL_BOT_PROJECTS_DIR || null) : null }
     }),
     tmux: realTmux,
-    model: askModelCli,
+    model: (bundle, prompt, timeout, model) => askModelCli(bundle, prompt, timeout, model, AGENT_WORKSPACE_DIR),
     ...(onsenActions ? { actions: menuActions(onsenActions) } : {}),        // WO-176: its menus as Onsen Actions
     recipients: () => opsRecipients(loadAccess()),
     send: async (chats, text, buttons) => {
@@ -4272,7 +4273,7 @@ const registry = new OnsenStatus.Registry({
     const claudeBin = process.env.ONSEN_CLAUDE_BIN || [join(homedir(), '.local', 'bin', 'claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'].find(p => existsSync(p)) || 'claude'
     const shared = new OnsenStatus.SharedCli({ dir: process.env.ONSEN_SHARED_DIR || join(homedir(), '.claude', 'onsen-shared'),
       // the run's own deadline (perl alarm, 15 s) holds even if this daemon dies mid-run; this daemon's SIGKILL at 18 s is the second line
-      run: onSpawn => OnsenStatus.runCli(...OnsenStatus.withDeadline(claudeBin, ['agents', '--json'], OnsenStatus.CLI_DEADLINE_S), 18_000, { onSpawn }) })
+      run: onSpawn => OnsenStatus.runCli(...OnsenStatus.withDeadline(claudeBin, agentListArgs(AGENT_WORKSPACE_DIR), OnsenStatus.CLI_DEADLINE_S), 18_000, { onSpawn }) })
     return (notBefore: number) => shared.read(notBefore)
   })() }),
 })

@@ -35,6 +35,7 @@ import {
   type InlineButton as CBCInlineButton,
 } from './channel-bot-control.ts'
 import { versionLine } from './version-check.ts'
+import { prepareWorkspacePin } from './fleet-launch.ts'
 // WO-183: the session finder (claudeAgents, findTmuxForPid) moved to session-finder.ts, the one copy, shared with claude-code-host.ts
 import { claudeAgents, findTmuxForPid, type ClaudeAgent } from './session-finder.ts'
 
@@ -606,10 +607,11 @@ function findLatestNonEmptySessionForCwd(cwd: string): string | null {
  * the most meaningful session. Returns null when TELEGRAM_HTTP_PORT is
  * missing (can't bridge without our own port).
  */
-function buildChannelClaudeLaunch(
+export function buildChannelClaudeLaunch(
   cwd: string,
   sessionId: string,
   replayFlags?: ReplayFlag[],
+  tmuxName?: string,
 ): { cmd: string; hasHistory: boolean; resumedSid: string | null; replayed: string[]; replaySkipped: string[] } | null {
   // Prefer the LATEST non-empty session in this project folder — gives
   // the user continuity with their most recent real conversation, instead
@@ -631,6 +633,7 @@ function buildChannelClaudeLaunch(
   // lowest-port order). Falls back to single-channels if no DC roamer alive.
   const dcPort = findPartnerPort('discord')
   const loadDc = dcPort !== null
+  const pin = prepareWorkspacePin(cwd, tmuxName, undefined, rlog)
 
   // #4: merge captured whitelisted flags into the launch. Builder-computed
   // flags win where they overlap (bridge --channels, freshest --resume,
@@ -664,6 +667,7 @@ function buildChannelClaudeLaunch(
     loadDc ? `--channels plugin:discord-http@crab-labs-plugins` : '',
     `--disallowedTools ${mergedDisallowed}`,
     '--dangerously-skip-permissions',
+    pin ? `--settings ${shellQuote(pin)}` : '',
     resumeSid ? `--resume ${resumeSid}` : '',
     ...extraFlagParts,
   ].filter(Boolean).join(' ')
@@ -695,7 +699,7 @@ async function spawnTmuxWithChannelClaude(
   sessionId: string,
   replayFlags?: ReplayFlag[],
 ): Promise<SpawnResult> {
-  const launch = buildChannelClaudeLaunch(cwd, sessionId, replayFlags)
+  const launch = buildChannelClaudeLaunch(cwd, sessionId, replayFlags, tmuxName)
   if (!launch) return { ok: false, hasHistory: false, resumedSid: null, replayed: [], replaySkipped: [] }
   const newRes = await runCommand(['tmux', 'new-session', '-d', '-s', tmuxName], 5000)
   if (newRes.exitCode !== 0) return { ok: false, hasHistory: launch.hasHistory, resumedSid: null, replayed: [], replaySkipped: [] }
@@ -720,7 +724,7 @@ async function respawnPaneWithChannelClaude(
   sessionId: string,
   replayFlags?: ReplayFlag[],
 ): Promise<SpawnResult> {
-  const launch = buildChannelClaudeLaunch(cwd, sessionId, replayFlags)
+  const launch = buildChannelClaudeLaunch(cwd, sessionId, replayFlags, tmuxName)
   if (!launch) return { ok: false, hasHistory: false, resumedSid: null, replayed: [], replaySkipped: [] }
   // Target the session's first pane (mirrors findClaudePidInTmux's assumption
   // that roamer targets are single-pane sessions).

@@ -39,6 +39,7 @@ import {
 import { homedir, hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PaneLook } from './pane-look.ts'
+import { prepareWorkspacePin } from './fleet-launch.ts'
 
 // ---------------------------------------------------------------- constants (Chiron's interim values)
 export const MODEL = 'claude-opus-5-5'
@@ -603,7 +604,7 @@ export function modelArgs(systemPrompt: string, model = MODEL): string[] {
 }
 
 /** One headless `claude -p` from a fresh empty directory; the bundle goes on stdin. */
-export function askModelCli(bundle: Record<string, unknown>, systemPrompt: string, timeoutMs: number, model = MODEL): Promise<ModelResult> {
+export function askModelCli(bundle: Record<string, unknown>, systemPrompt: string, timeoutMs: number, model = MODEL, workspace = process.env.AGENT_WORKSPACE_DIR ?? process.cwd()): Promise<ModelResult> {
   const sent = Object.fromEntries(Object.entries(bundle).filter(([k]) => !k.startsWith('_')))
   const env: Record<string, string> = {}
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !SCRUB_ENV.includes(k)) env[k] = v
@@ -624,8 +625,12 @@ export function askModelCli(bundle: Record<string, unknown>, systemPrompt: strin
     }
     let p: ReturnType<typeof spawn>
     try {
-      p = spawn(claudeBin(), modelArgs(systemPrompt, model), { cwd: scratch, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
+      const pin = prepareWorkspacePin(workspace, process.env.CHANNEL_BOT_TMUX_SESSION ?? process.env.LANES_AGENT)
+      const args = modelArgs(systemPrompt, model)
+      if (pin) args.push('--settings', pin)
+      p = spawn(claudeBin(), args, { cwd: scratch, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
     } catch (e) {
+      rmSync(scratch, { recursive: true, force: true })
       resolve({ decision: null, meta: {}, fail: `could not run claude: ${String(e).slice(0, 120)}` })
       return
     }

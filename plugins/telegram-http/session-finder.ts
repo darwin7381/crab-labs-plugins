@@ -12,6 +12,8 @@
 // Read-only by construction: every command goes through runReadOnly, which starts only those three listings (and tmux list-sessions) and
 // refuses anything else without starting it. Nothing here sends keys, starts, stops or restarts anything.
 import { spawn } from 'node:child_process'
+import { basename, dirname } from 'node:path'
+import { pinFile, prepareWorkspacePin } from './fleet-launch.ts'
 
 /** an entry of `claude agents --json` as the roamer types it */
 export type ClaudeAgent = {
@@ -48,7 +50,12 @@ export type FoundSession = AgentEntry & { tmux: string | null }
 
 // ---- running a listing --------------------------------------------------------------------------------------------------------
 
-/** the argv a listing may be: [<claude>, agents, --json]; [tmux, (-S|-L <x>)?, list-panes|list-sessions, …]; [ps, -o, pid=,ppid=, -A] */
+export function agentListArgs(workspace = process.env.AGENT_WORKSPACE_DIR || (process.env.TELEGRAM_STATE_DIR ? dirname(process.env.TELEGRAM_STATE_DIR) : process.cwd())): string[] {
+  const pin = prepareWorkspacePin(workspace, process.env.CHANNEL_BOT_TMUX_SESSION ?? process.env.LANES_AGENT)
+  return [...(pin ? ['--settings', pin] : []), 'agents', '--json']
+}
+
+/** The Claude listing may additionally name its canonical account file. All other commands keep their original allowlist. */
 export function isReadOnlyListing(argv: string[]): boolean {
   if (argv.length === 0) return false
   const bin = argv[0].split('/').pop() ?? ''
@@ -58,7 +65,11 @@ export function isReadOnlyListing(argv: string[]): boolean {
     if ((argv[1] === '-S' || argv[1] === '-L') && argv.length > 2) i = 3
     return argv[i] === 'list-panes' || argv[i] === 'list-sessions'
   }
-  return argv.length === 3 && argv[1] === 'agents' && argv[2] === '--json' && /claude/i.test(bin)
+  if (!/claude/i.test(bin) || argv.at(-2) !== 'agents' || argv.at(-1) !== '--json') return false
+  if (argv.length === 3) return true
+  if (argv.length !== 5 || argv[1] !== '--settings' || !argv[2].endsWith('.json')) return false
+  const id = basename(argv[2], '.json')
+  return !!id && id !== '.' && id !== '..' && !id.includes('\0') && argv[2] === pinFile(id)
 }
 
 function spawnCapture(argv: string[], timeoutMs: number): Promise<RunResult> {
@@ -105,7 +116,7 @@ const runner = (o: FinderOptions): Runner => o.run ?? runReadOnly
 /** the roamer's list, exactly as roamer-control.ts had it: the interactive sessions with a pid, a session id and a folder; [] when the
  *  command failed or its output was not a JSON array */
 export async function claudeAgents(o: FinderOptions = {}): Promise<ClaudeAgent[]> {
-  const r = await runner(o)([o.claudeBin ?? 'claude', 'agents', '--json'], 8000)
+  const r = await runner(o)([o.claudeBin ?? 'claude', ...agentListArgs()], 8000)
   if (r.exitCode !== 0) return []
   try {
     const parsed = JSON.parse(r.stdout)
@@ -117,7 +128,7 @@ export async function claudeAgents(o: FinderOptions = {}): Promise<ClaudeAgent[]
 /** every entry of `claude agents --json` with a session id (any folder, any kind); null when the command failed or its output was not a
  *  JSON array (the caller must not take that for an empty machine) */
 export async function listAgents(o: FinderOptions = {}): Promise<AgentEntry[] | null> {
-  const r = await runner(o)([o.claudeBin ?? 'claude', 'agents', '--json'], 8000)
+  const r = await runner(o)([o.claudeBin ?? 'claude', ...agentListArgs()], 8000)
   if (r.exitCode !== 0) return null
   let parsed: unknown
   try { parsed = JSON.parse(r.stdout) } catch { return null }
