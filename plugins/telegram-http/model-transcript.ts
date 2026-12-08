@@ -256,7 +256,7 @@ export class MainModelTranscript {
   private completeThrough = 0
   private current: ModelChange | null = null
   private pending: ModelChange | null = null
-  private requested?: { value: string; saved: boolean }
+  private requested?: { value: string; acceptReceipts: boolean; launchModel: string | null }
   private acceptedAt: number
   private historyRead = false
   constructor(private manifest: string, private tmux: string, initialPath: string | null,
@@ -273,7 +273,7 @@ export class MainModelTranscript {
     try {
       const hit = this.scan(path, history)
       if (this.pending) {
-        const canSave = !this.requested || (this.requested.saved && matchesModel(this.requested.value, this.pending))
+        const canSave = !this.requested || (this.requested.acceptReceipts && matchesModel(this.requested.value, this.pending))
         if (!canSave || this.apply(this.pending)) this.pending = null
       }
       return hit
@@ -324,7 +324,7 @@ export class MainModelTranscript {
   // model during this command must not replace the choice the supervisor will read.
   async withSelection<T>(value: string, switchMain: (writeError: string | null) => Promise<T>): Promise<T> {
     const writeError = this.remember(value)
-    this.requested = { value, saved: writeError === null }
+    this.requested = { value, acceptReceipts: writeError === null, launchModel: this.desired() }
     try { return await switchMain(writeError) }
     finally {
       this.acceptedAt = Math.max(this.acceptedAt, Date.now())
@@ -352,10 +352,24 @@ export class MainModelTranscript {
     return null
   }
 
-  private apply(change: Selection): boolean {
+  // Direct /model receipts may elide an override when the base is a family alias.
+  // A refused command needs the exact requested CLI argument, even in that case.
+  pinForRestart(value: string): string | null {
+    const request = this.requested
+    if (!request || request.value !== value) return '換模型的要求已變更'
+    request.acceptReceipts = false
+    try {
+      return this.apply(selection(value)!, request) ? null : '主對話的 .cc-agent.json 已變動'
+    } catch (e) { return e instanceof Error ? e.message : String(e) }
+  }
+
+  private apply(change: Selection, pin?: { launchModel: string | null }): boolean {
     const previous = readFileSync(this.manifest, 'utf8'), m = JSON.parse(previous)
     if (!m || typeof m !== 'object' || Array.isArray(m) || (this.tmux && m.tmux_session && m.tmux_session !== this.tmux)) throw Error('主對話的 .cc-agent.json 不符')
-    if (matchesModel(m.model ?? 'default', change)) {
+    if (pin && (m.model_override ?? m.model ?? null) !== pin.launchModel) {
+      throw Error('設定檔已改為 ' + (m.model_override ?? m.model ?? '未指定'))
+    }
+    if (!pin && matchesModel(m.model ?? 'default', change)) {
       if (!Object.hasOwn(m, 'model_override')) return true
       delete m.model_override
     } else {

@@ -378,10 +378,10 @@ test('CC-REFUSED: Claude Code can append just the refusal stdout after the keys'
   expect(f.override()).toBe('opus')
 })
 
-for (const [value, prior] of [['opus', 'previous'], ['haiku', undefined], ['sonnet', 'previous']] as const) {
+for (const [value, prior] of [['opus', 'previous'], ['haiku', undefined], ['sonnet', 'previous'], ['claude-sonnet-5-5', 'previous']] as const) {
   test(`CC-REFUSED: /model ${value} keeps the selection, restarts once with its --model and reports the confirmed reply`, async () => {
     const f = refusedSwitch()
-    const manifest = join(f.path, '..', '.cc-agent.json')
+    const { manifest } = f
     writeFileSync(manifest, JSON.stringify({ tmux_session: 'bot', model: 'sonnet', model_override: prior }))
     f.ctx.send = () => {
       recordRefusal(f.path, value)
@@ -392,7 +392,7 @@ for (const [value, prior] of [['opus', 'previous'], ['haiku', undefined], ['sonn
     const result = await f.ctl.command('/model ' + value, async text => { notices.push(text) })
     expect({ result, notices, keys: f.keys, restarts: f.restarts, override: f.override() }).toEqual({
       result: quotaRefusal + '，已用重開換成 ' + value + '。',
-      notices: ['正在換成 ' + value], keys: ['/model ' + value, 'Enter'], restarts: [value === 'sonnet' ? undefined : value], override: value === 'sonnet' ? undefined : value,
+      notices: ['正在換成 ' + value], keys: ['/model ' + value, 'Enter'], restarts: [value], override: value,
     })
     expect(JSON.parse(readFileSync(manifest, 'utf8')).other).toBe('edited during switch')
     expect(f.argv).toHaveLength(1)
@@ -462,6 +462,18 @@ test('CC-REFUSED: restart waits for the running turn to finish without typing ag
   await done
   expect(f.restarts).toEqual(['opus'])
   expect(f.keys).toEqual(['/model opus', 'Enter'])
+  expect(f.messages).toEqual([quotaRefusal + '，已用重開換成 opus。'])
+})
+
+test('CC-REFUSED: an idle fallback menu can be restarted without pressing its choices', async () => {
+  const f = refusedSwitch()
+  f.ctx.send = () => {
+    recordRefusal(f.path, 'opus')
+    f.ctx.pane = snap(fixture('refusal-fallback-2.txt'))
+  }
+  await f.request()
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
+  expect(f.restarts).toEqual(['opus'])
   expect(f.messages).toEqual([quotaRefusal + '，已用重開換成 opus。'])
 })
 

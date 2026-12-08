@@ -690,15 +690,15 @@ export class MainModelControl {
     const capture = this.requestPane(original)
     const pollMs = this.io.pollMs ?? 1000
     for (;;) {
-      const live = await capture(Date.now(), false)
+      let live: Awaited<ReturnType<Capture>>
+      try { live = await capture(Date.now(), false) }
+      catch (e) { return '未重開：' + (e instanceof Error ? e.message : String(e)) }
       if ('reason' in live) return '未重開：' + live.reason
       const desired = this.transcript.desired()
       if (!desired) return '未重開：讀不到設定檔的模型。'
-      if (!matchesModel(model, selection(desired)!)) return '設定檔已改為 ' + desired + '，未重開。'
-      if (!live.main.busy && live.pane.kind !== 'busy') {
-        if (live.pane.kind !== 'idle' && live.pane.kind !== 'limit') return '未重開：' + live.pane.description
-        break
-      }
+      if (desired.toLowerCase() !== model.toLowerCase()) return '設定檔已改為 ' + desired + '，未重開。'
+      // A quota/fallback menu can cover the prompt. Restarting needs no input into it.
+      if (!live.main.busy && live.pane.kind !== 'busy') break
       await Bun.sleep(pollMs)
     }
 
@@ -763,8 +763,9 @@ export class MainModelControl {
         note = restore?.() ?? note
         if (current.refused && result !== null) {
           const why = /\b(?:429|rate limit|quota)\b/i.test(result) ? 'Claude Code 因額度拒絕 /model' : 'Claude Code 拒絕 /model'
-          const outcome = writeError === null ? await this.restartAfterRefusal(model, current.refused, source)
-            : '設定檔寫不進去，未重開：' + writeError
+          const saveError = writeError ?? this.transcript.pinForRestart(model)
+          const outcome = saveError === null ? await this.restartAfterRefusal(model, current.refused, source)
+            : saveError + '，未重開。'
           return why + '（' + result + '），' + outcome + note
         }
         busy = !!current.busyTarget
