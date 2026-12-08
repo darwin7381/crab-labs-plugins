@@ -39,7 +39,7 @@ import {
 import { homedir, hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PaneLook } from './pane-look.ts'
-import { prepareWorkspacePin } from './fleet-launch.ts'
+import { helperSettings, prepareWorkspacePin } from './fleet-launch.ts'
 
 // ---------------------------------------------------------------- constants (Chiron's interim values)
 export const MODEL = 'claude-opus-5-5'
@@ -625,7 +625,7 @@ export function askModelCli(bundle: Record<string, unknown>, systemPrompt: strin
     }
     let p: ReturnType<typeof spawn>
     try {
-      const pin = prepareWorkspacePin(workspace, process.env.CHANNEL_BOT_TMUX_SESSION ?? process.env.LANES_AGENT)
+      const pin = helperSettings(prepareWorkspacePin(workspace, process.env.CHANNEL_BOT_TMUX_SESSION ?? process.env.LANES_AGENT), 'main', process.env.LANES_DIR ?? join(workspace, '.lanes'))
       const args = modelArgs(systemPrompt, model)
       if (pin) args.push('--settings', pin)
       p = spawn(claudeBin(), args, { cwd: scratch, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })

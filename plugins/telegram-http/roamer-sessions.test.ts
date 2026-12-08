@@ -40,7 +40,7 @@ beforeAll(async () => {
   writeFileSync(join(dir, 'ps.txt'), ps.join('\n') + '\n')
   const script = (body: string) => `#!/bin/sh\nD='${dir}'\n${body}\n`
   writeFileSync(join(bin, 'claude'), script(`echo "claude $*" >> "$D/calls.log"
-if [ "$1" = --settings ] && [ "$2" = "$D/.claude/fleet-pins/claude-roamer.json" ] && [ -f "$2" ]; then shift 2; fi
+if [ "$1" = --settings ] && [ "$2" = "$D/.claude/fleet-pins/claude-roamer.main.json" ] && [ -f "$2" ]; then shift 2; fi
 if [ "$#" = 2 ] && [ "$1" = agents ] && [ "$2" = --json ]; then cat "$D/agents.json"; exit 0; fi
 exit 1`))
   writeFileSync(join(bin, 'tmux'), script(`echo "tmux $*" >> "$D/calls.log"\ncase "$1" in\n  list-panes) cat "$D/panes.txt"; exit 0;;\n  has-session) exit 0;;\nesac\nexit 1`))
@@ -88,7 +88,9 @@ describe('the roamer\'s /roam list (WO-183 pin: the same before and after the mo
   test('the listing from a manifest workspace starts Claude with its account file', async () => {
     writeFileSync(join(dir, '.cc-agent.json'), JSON.stringify({ name: 'claude-roamer' }))
     expect(await listRoamableSessions()).toHaveLength(5)
+    writeFileSync(join(dir, '.claude', 'fleet-pins', 'claude-roamer.json'), JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture' } }))
+    expect(await listRoamableSessions()).toHaveLength(5)
     expect(readFileSync(join(dir, 'calls.log'), 'utf8').split('\n')).toContain(
-      `claude --settings ${join(dir, '.claude', 'fleet-pins', 'claude-roamer.json')} agents --json`)
+      `claude --settings ${join(dir, '.claude', 'fleet-pins', 'claude-roamer.main.json')} agents --json`)
   })
 })

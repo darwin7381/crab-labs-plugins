@@ -35,7 +35,7 @@ import {
   type InlineButton as CBCInlineButton,
 } from './channel-bot-control.ts'
 import { versionLine } from './version-check.ts'
-import { prepareWorkspacePin } from './fleet-launch.ts'
+import { helperSettings, prepareWorkspacePin } from './fleet-launch.ts'
 // WO-183: the session finder (claudeAgents, findTmuxForPid) moved to session-finder.ts, the one copy, shared with claude-code-host.ts
 import { claudeAgents, findTmuxForPid, type ClaudeAgent } from './session-finder.ts'
 
@@ -633,7 +633,7 @@ export function buildChannelClaudeLaunch(
   // lowest-port order). Falls back to single-channels if no DC roamer alive.
   const dcPort = findPartnerPort('discord')
   const loadDc = dcPort !== null
-  const pin = prepareWorkspacePin(cwd, tmuxName, undefined, rlog)
+  const pin = helperSettings(prepareWorkspacePin(cwd, tmuxName, undefined, rlog), 'main', join(cwd, '.lanes'))
 
   // #4: merge captured whitelisted flags into the launch. Builder-computed
   // flags win where they overlap (bridge --channels, freshest --resume,

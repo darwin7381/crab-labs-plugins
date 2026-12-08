@@ -12,8 +12,8 @@
 // Read-only by construction: every command goes through runReadOnly, which starts only those three listings (and tmux list-sessions) and
 // refuses anything else without starting it. Nothing here sends keys, starts, stops or restarts anything.
 import { spawn } from 'node:child_process'
-import { basename, dirname } from 'node:path'
-import { pinFile, prepareWorkspacePin } from './fleet-launch.ts'
+import { basename, dirname, join } from 'node:path'
+import { helperSettings, pinFile, prepareWorkspacePin } from './fleet-launch.ts'
 
 /** an entry of `claude agents --json` as the roamer types it */
 export type ClaudeAgent = {
@@ -51,11 +51,11 @@ export type FoundSession = AgentEntry & { tmux: string | null }
 // ---- running a listing --------------------------------------------------------------------------------------------------------
 
 export function agentListArgs(workspace = process.env.AGENT_WORKSPACE_DIR || (process.env.TELEGRAM_STATE_DIR ? dirname(process.env.TELEGRAM_STATE_DIR) : process.cwd())): string[] {
-  const pin = prepareWorkspacePin(workspace, process.env.CHANNEL_BOT_TMUX_SESSION ?? process.env.LANES_AGENT)
+  const pin = helperSettings(prepareWorkspacePin(workspace, process.env.CHANNEL_BOT_TMUX_SESSION ?? process.env.LANES_AGENT), 'main', process.env.LANES_DIR ?? join(workspace, '.lanes'))
   return [...(pin ? ['--settings', pin] : []), 'agents', '--json']
 }
 
-/** The Claude listing may additionally name its canonical account file. All other commands keep their original allowlist. */
+/** The Claude listing may additionally name its canonical merged main settings. All other commands keep their original allowlist. */
 export function isReadOnlyListing(argv: string[]): boolean {
   if (argv.length === 0) return false
   const bin = argv[0].split('/').pop() ?? ''
@@ -67,9 +67,9 @@ export function isReadOnlyListing(argv: string[]): boolean {
   }
   if (!/claude/i.test(bin) || argv.at(-2) !== 'agents' || argv.at(-1) !== '--json') return false
   if (argv.length === 3) return true
-  if (argv.length !== 5 || argv[1] !== '--settings' || !argv[2].endsWith('.json')) return false
-  const id = basename(argv[2], '.json')
-  return !!id && id !== '.' && id !== '..' && !id.includes('\0') && argv[2] === pinFile(id)
+  if (argv.length !== 5 || argv[1] !== '--settings' || !argv[2].endsWith('.main.json')) return false
+  const id = basename(argv[2], '.main.json')
+  return !!id && id !== '.' && id !== '..' && !id.includes('\0') && argv[2] === pinFile(id).slice(0, -5) + '.main.json'
 }
 
 function spawnCapture(argv: string[], timeoutMs: number): Promise<RunResult> {

@@ -68,6 +68,9 @@ console.log(JSON.stringify(a.filter(e => !cwd || e.cwd === cwd || e.cwd.startsWi
   const workspace = join(root, 'off', 'ws')
   mkdirSync(workspace, { recursive: true })
   writeFileSync(join(workspace, '.cc-agent.json'), JSON.stringify({ name: 'claude-inventory' }))
+  const pins = join(root, 'off', 'home', '.claude', 'fleet-pins')
+  mkdirSync(pins, { recursive: true, mode: 0o700 })
+  writeFileSync(join(pins, 'claude-inventory.json'), JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture' } }), { mode: 0o600 })
   off = await startTgDaemon(api, join(root, 'off'), JOEY, { ...env, GENESIS_LANES: '0', ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: join(root, 'fake-claude'),
     ONSEN_REGISTRY_FIRST_CHECK_MS: '300', ONSEN_SHARED_DIR: (sharedDir = join(root, 'shared')) })
 }, 40000)
@@ -162,7 +165,7 @@ test('lanes off: delivered (after the message), in_session when written into the
   // 1.48.3: the comparison went through the machine's shared read (one run at a time, answer in the cache file), the CLI run without --cwd
   expect(JSON.parse(readFileSync(join(sharedDir, 'agents-cli.json'), 'utf8'))).toMatchObject({ at: expect.any(Number), out: expect.stringContaining('[') })
   expect(JSON.parse(readFileSync(join(off.home, 'inventory-argv.json'), 'utf8'))).toEqual({
-    args: ['--settings', join(off.home, '.claude', 'fleet-pins', 'claude-inventory.json'), 'agents', '--json'], pinReady: true,
+    args: ['--settings', join(off.home, '.claude', 'fleet-pins', 'claude-inventory.main.json'), 'agents', '--json'], pinReady: true,
   })
   expect(existsSync(join(sharedDir, 'agents-cli.lock'))).toBe(false)
   expect(off.log()).toContain('onsen: step 3 on')

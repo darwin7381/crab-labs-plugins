@@ -5,7 +5,7 @@
 // Now the clear ends the lanes' wall in the same step and the queued mail lane starts within seconds; while the daemon says walled the lanes probe
 // nothing of their own; a clear nothing backs makes them probe at once; each clear is followed once. The lane process is a script; no model, no network.
 import { test, expect, afterAll } from 'bun:test'
-import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, existsSync, rmSync } from 'fs'
+import { mkdirSync, mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, existsSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 process.env.LANES_FLOOD_CONTROL = '0'
@@ -15,6 +15,8 @@ const savedHome = process.env.HOME
 process.env.HOME = dir
 writeFileSync(join(dir, '.cc-agent-tg.json'), JSON.stringify({ name: 'claude-plutus' }))
 const pin = join(dir, '.claude', 'fleet-pins', 'claude-plutus.json')
+mkdirSync(join(dir, '.claude', 'fleet-pins'), { recursive: true, mode: 0o700 })
+writeFileSync(pin, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture-pin' } }), { mode: 0o600 })
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
@@ -82,10 +84,12 @@ test('the plutus timeline: the daemon\'s clear (probe_after_switch) ends the lan
   await finish()
   const [argv] = rows('argv.jsonl') as string[][]
   expect(argv.filter(a => a === '--settings')).toHaveLength(1)
-  expect(argv[argv.indexOf('--settings') + 1]).toBe(pin)
-  expect(readFileSync(pin, 'utf8')).toBe('{}')
-  expect(JSON.parse(readFileSync(join(argv[argv.indexOf('--plugin-dir') + 1], 'hooks', 'hooks.json'), 'utf8')).hooks)
-    .toEqual(JSON.parse(readFileSync(join(dir, 'lane-settings.json'), 'utf8')).hooks)
+  const selected = argv[argv.indexOf('--settings') + 1]
+  expect(selected).toBe(join(dir, '.claude', 'fleet-pins', 'claude-plutus.lane.json'))
+  const original = JSON.parse(readFileSync(join(dir, 'lane-settings.json'), 'utf8'))
+  expect(JSON.parse(readFileSync(selected, 'utf8'))).toEqual({
+    ...original, env: { ...original.env, CLAUDE_CODE_OAUTH_TOKEN: 'fixture-pin' },
+  })
 })
 
 test('a clear nothing backs (the state no longer fresh): the lanes probe at once (one run), and its answer takes the wall down', async () => {
@@ -126,7 +130,7 @@ test('each clear is followed once: a lane that walls again after it keeps its ow
   expect(await until(() => runs().includes('bare'), 3000)).toBe(true)
   const calls = rows('argv.jsonl') as string[][]
   const probe = calls.findLast(a => a.includes('Reply with the single word OK.'))!
-  expect(probe.slice(probe.indexOf('--settings'), probe.indexOf('--settings') + 2)).toEqual(['--settings', pin])
+  expect(probe.slice(probe.indexOf('--settings'), probe.indexOf('--settings') + 2)).toEqual(['--settings', pin.slice(0, -5) + '.lane.json'])
   writeFileSync(GO, 'ok')
   expect(await until(() => !L.wallActive(), 5000)).toBe(true)
   // no fresh state at all: the lanes' own probe, as before

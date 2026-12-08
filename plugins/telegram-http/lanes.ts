@@ -22,7 +22,7 @@
  * (main writes), run/ (per-run MCP configs, stderr).
  */
 import { warnSend } from './outbound-log.ts'
-import { hookPlugin, prepareWorkspacePin } from './fleet-launch.ts'
+import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -4053,7 +4053,7 @@ function bareProbe(model: string, actor: string, cb: (walled: { kind: string; te
   const finish = (ok: boolean) => { if (!done) { done = true; cb(walled, ok && !walled) } }
   let child: ChildProcess
   try {
-    const pin = lanePin()
+    const pin = helperSettings(lanePin(), 'lane', LANES_DIR)
     child = spawn(CLAUDE_BIN, ['-p', 'Reply with the single word OK.', '--model', model, '--output-format', 'stream-json', '--verbose', ...(pin ? ['--settings', pin] : [])],
       { cwd: join(LANES_DIR, 'run'), env: laneEnv({ id: actor, thread: '' } as Lane), stdio: ['ignore', 'pipe', 'ignore'] })
   } catch (e) { D.log('warn', `lanes: could not start account probe: ${e}`); finish(false); return }
@@ -5162,7 +5162,7 @@ function receivedRun(it: QItem, given: Set<string>, gone: Set<string>, receiver:
   if (readyRun !== it && waitingRun !== it) endRun(it, 'dropped', { why: 'Onsen item no longer waiting' })
   return readyRun
 }
-function startRun(it: QItem, acquiredSettings?: string[]): void {
+function startRun(it: QItem, acquired = false): void {
   const lane = S.lanes[it.lane]
   if (!lane) {                                                             // 002w (A, gap 22): what its event set owes goes to the main
     endRun(it, 'died', { why: 'lane gone' })
@@ -5193,26 +5193,25 @@ function startRun(it: QItem, acquiredSettings?: string[]): void {
     saveState(); return
   }
   const refs = runEvents(it).flatMap(ev => ev.onsen_items ?? [])
-  let settingsArgs = acquiredSettings
-  if (!settingsArgs) {
-    try {
-      const pin = lanePin(), settings = join(LANES_DIR, 'lane-settings.json')
-      settingsArgs = pin ? ['--plugin-dir', hookPlugin(settings), '--settings', pin] : ['--settings', settings]
-    } catch (e) {
-      D.log('error', `lanes: cannot prepare settings for ${lane.id}: ${e}`)
-      it.not_before = Date.now() + RETRY_BACKOFF_MS
-      setTimeout(pump, RETRY_BACKOFF_MS + 20).unref()
-      return
-    }
+  let settingsArgs: string[]
+  try {
+    const settings = join(LANES_DIR, 'lane-settings.json')
+    settingsArgs = ['--settings', launchSettings(lanePin(), 'lane', settings)!]
+  } catch (e) {
+    if (acquired) itemReceiver?.report(refs, 'not_taken')
+    D.log('error', `lanes: cannot prepare settings for ${lane.id}: ${e}`)
+    it.not_before = Date.now() + RETRY_BACKOFF_MS
+    setTimeout(pump, RETRY_BACKOFF_MS + 20).unref()
+    return
   }
-  if (refs.length && !acquiredSettings) {
+  if (refs.length && !acquired) {
     if (!itemReceiver?.mode.active) return
     const receiver = itemReceiver
     startingItems.add(lane.id)
     void receiver.receive(refs).then(({ given, gone }) => {
       if (it.state === 'queued' && lane.status !== 'closed' && !th?.stopped && !sessionBusy(it)) {
         const received = receivedRun(it, given, gone, receiver)
-        if (received) startRun(received, settingsArgs)
+        if (received) startRun(received, true)
       } else {
         const taken = refs.filter(ref => given.has(ref.onsen_item_id))
         if (lane.status === 'closed' || th?.stopped) receiver.report(taken, 'reassigned', { note: `${lane.id} 在收下這件事之前已關閉。` })

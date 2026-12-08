@@ -28,12 +28,14 @@ console.log(JSON.stringify({ structured_output: { action: 'none' } }))
     expect(await run('first')).not.toContain('--settings')
     writeFileSync(join(ws, '.cc-agent.json'), JSON.stringify({ name: 'claude-owner' }))
     const pin = join(home, '.claude', 'fleet-pins', 'claude-owner.json')
+    expect(await run('first')).not.toContain('--settings')
+    writeFileSync(pin, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture-owner' } }))
     for (const model of ['first', 'fallback']) {
       const argv = await run(model)
-      expect(argv[argv.indexOf('--settings') + 1]).toBe(pin)
+      expect(argv[argv.indexOf('--settings') + 1]).toBe(pin.slice(0, -5) + '.main.json')
       expect(argv[argv.indexOf('--model') + 1]).toBe(model)
     }
-    expect(readFileSync(pin, 'utf8')).toBe('{}')
+
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v
   }
@@ -52,9 +54,12 @@ test('roamer resolves the target manifest for new and resumed panes and quotes t
     expect(argv()).not.toContain('--settings')
     writeFileSync(join(ws, '.cc-agent.json'), JSON.stringify({ name: 'other' }))
     writeFileSync(join(ws, '.cc-agent-target.json'), JSON.stringify({ name: "target's agent", tmux_session: 'target-tmux' }))
-    const args = argv(), pin = join(home, '.claude', 'fleet-pins', "target's agent.json")
-    expect(args[args.indexOf('--settings') + 1]).toBe(pin)
+    expect(argv()).not.toContain('--settings')
+    const pin = join(home, '.claude', 'fleet-pins', "target's agent.json")
     expect(readFileSync(pin, 'utf8')).toBe('{}')
+    writeFileSync(pin, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture-owner' } }))
+    const args = argv()
+    expect(args[args.indexOf('--settings') + 1]).toBe(pin.slice(0, -5) + '.main.json')
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v
   }
@@ -69,8 +74,11 @@ test('agent inventory allows only the canonical settings path before its read-on
     const { agentListArgs, isReadOnlyListing } = await import('./session-finder.ts')
     expect(agentListArgs(ws)).toEqual(['agents', '--json'])
     writeFileSync(join(ws, '.cc-agent.json'), '{}')
+    expect(agentListArgs(ws)).toEqual(['agents', '--json'])
+    const pin = join(home, '.claude', 'fleet-pins', 'owner.json')
+    writeFileSync(pin, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture-owner' } }))
     const args = agentListArgs(ws)
-    expect(args).toEqual(['--settings', join(home, '.claude', 'fleet-pins', 'owner.json'), 'agents', '--json'])
+    expect(args).toEqual(['--settings', join(home, '.claude', 'fleet-pins', 'owner.main.json'), 'agents', '--json'])
     expect(isReadOnlyListing(['claude', ...args])).toBe(true)
     expect(isReadOnlyListing(['claude', '--settings', '/elsewhere.json', 'agents', '--json'])).toBe(false)
     expect(isReadOnlyListing(['claude', ...args, '-p'])).toBe(false)
