@@ -37,6 +37,10 @@ if (call.name === 'receipt') writeFileSync('scheduler-receipt', JSON.stringify(r
 if (prompt.includes('peer receipt')) await client.callTool({ name: 'notify_joey', arguments: { text: 'The fixture caller was handled.', outcome: 'normal' } })
 if (call.name === 'handoff_main') {
   while (existsSync('hold-after-handoff') && Date.now() < end) await Bun.sleep(30)
+  if (existsSync('handoff-correction')) {
+    const correction = await client.callTool({ name: 'handoff_main', arguments: { text: readFileSync('handoff-correction', 'utf8') } })
+    writeFileSync('correction-result', JSON.stringify(correction.content))
+  }
 }
 await client.close()
 console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'fixture completed' }))

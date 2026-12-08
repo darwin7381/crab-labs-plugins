@@ -1431,6 +1431,33 @@ test('C3: while the lane is still exiting, the idle main takes its hand-back wit
   expect(offers.filter(n => n.content.includes(text))).toHaveLength(1)
 }, 22000)
 
+test('a second handoff of a taken Item delivers the correction on its own main claim', async () => {
+  const text = 'The reply to the caller was blocked.'
+  const { d, offers, hook } = await connectedMain(root => {
+    writeFileSync(join(root, 'hold-after-handoff'), '')
+    writeFileSync(join(root, 'handoff-correction'), text)
+    return { ...scriptedLane(root), LANES_WAKE_DECIDE: 'adam' }
+  })
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const original = d.f.add('first-handoff', 'call', { from: 'eve', payload: { text: 'explicit handover of the original call', line: 'call' } })
+  const first = () => offers.find(n => n.content.includes(original.payload.text))
+  expect(await until(() => !!first(), 10000), JSON.stringify(d.f.history.map(h => h.body.outcome))).toBe(true)
+  await hook('UserPromptSubmit', { dids: first().meta.did.split(',') })
+  await waitFor(() => original.claim?.session_id === 'main')
+  unlinkSync(join(d.root, 'hold-after-handoff'))
+  await waitFor(() => existsSync(join(d.root, 'correction-result')))
+  const hid = readFileSync(join(d.root, 'correction-result'), 'utf8').match(/as a correction of (ho-[\w-]+)/)?.[1]
+  expect(hid).toBeTruthy()
+  await hook('Stop', { phase: 'final' })
+  await waitFor(() => offers.length === 2, 8000)
+  expect(offers[1].content).toContain(`〔交給主線｜${hid}〕〔更正｜同一件事先前交給你的那則〕${text}`)
+  await hook('UserPromptSubmit', { dids: offers[1].meta.did.split(','), prompt_id: 'correction' })
+  const [correction] = [...d.f.rows.values()].filter(r => r.kind === 'self')
+  await waitFor(() => correction?.claim?.session_id === 'main')
+  expect(correction.refs).toEqual([{ kind: 'item', value: original.id }])
+  expect(d.f.history.filter(h => h.item_id === original.id && h.body.outcome === 'reassigned')).toHaveLength(1)
+}, 25000)
+
 test('two hand-backs waiting across a restart take separate main turns and keep their notes', async () => {
   const { d, hook, entry, registryFile, offers } = await connectedMain()
   writeFileSync(registryFile, JSON.stringify({ ...entry, status: 'busy', statusUpdatedAt: Date.now() }))
