@@ -96,11 +96,12 @@ test('the channel wrapper merges expanded settings once and keeps the original w
   }
   const original = ['/bin/claude', '--continue']
   expect(await run('--continue')).toEqual(['env', ...original])
-  expect(await run('--settings', base, '--continue')).toEqual(['env', ...original, '--settings', base])
+  expect(await run('--settings', base, '--continue')).toEqual(['env', '/bin/claude', '--settings', base, '--continue'])
+  expect(await run('--settings=' + base, '--continue')).toEqual(['env', '/bin/claude', '--settings=' + base, '--continue'])
   writeFileSync(pin, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'wrapper-fixture' } }))
   const dest = join(home, '.claude', 'fleet-pins', 'wrapper.main.json')
-  expect(await run('--settings', base, '--continue', '--settings=' + pin)).toEqual(['env', ...original, '--settings', dest])
-  expect(await run('--settings', dest, '--continue')).toEqual(['env', ...original, '--settings', dest])
+  expect(await run('--settings', base, '--continue', '--settings=' + pin)).toEqual(['env', '/bin/claude', '--settings', dest, '--continue'])
+  expect(await run('--settings', dest, '--continue')).toEqual(['env', '/bin/claude', '--settings', dest, '--continue'])
   expect(JSON.parse(readFileSync(dest, 'utf8'))).toEqual({ hooks: {}, env: { KEEP: 'original', CLAUDE_CODE_OAUTH_TOKEN: 'wrapper-fixture' } })
 })
 

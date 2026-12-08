@@ -242,14 +242,19 @@ function wrapperCommand(pin: string, words: string[]): string {
   const args: string[] = []
   const merged = mergedPath(pin, 'main')
   let base: string | undefined, prepared = false
+  let position: number | undefined, inline = false
   for (let i = 0; i < words.length; i++) {
     const word = words[i]
     if (word !== '--settings' && !word.startsWith('--settings=')) { args.push(word); continue }
     const value = word === '--settings' ? words[++i] : word.slice('--settings='.length)
     if (!value) throw new Error('missing Claude settings path')
-    if (value === pin) continue
-    if (value === merged) { prepared = true; continue }
+    if (value === pin || value === merged) {
+      position ??= args.length
+      if (value === merged) prepared = true
+      continue
+    }
     if (base && base !== value) throw new Error('wrapper has conflicting Claude settings')
+    if (!base) { position = args.length; inline = word !== '--settings' }
     base = value
   }
   if (prepared && !base) {
@@ -257,7 +262,7 @@ function wrapperCommand(pin: string, words: string[]): string {
     if (existsSync(original)) base = original
   }
   const selected = launchSettings(pin, 'main', base)
-  if (selected) args.push('--settings', selected)
+  if (selected) args.splice(position ?? args.length, 0, ...(inline ? ['--settings=' + selected] : ['--settings', selected]))
   // env also handles any leading NAME=value words in the manifest command.
   return ['env', ...args].map(shq).join(' ')
 }
