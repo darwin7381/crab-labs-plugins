@@ -263,7 +263,7 @@ export type MainPicker = {
 
 let D: LanesDeps
 /** lanes-golive (C2): what a lane's send carries besides to / text (the three lines of send_to_agent) */
-import { mayTakeItem, personMember, type ItemRef } from './onsen-items.ts'
+import { mayTakeItem, personMember, personMessage, type ItemRef } from './onsen-items.ts'
 
 export type LaneSendFields = { line: Line; title?: string; ask?: string; because?: string; deadline?: string; touches?: string[]; ref?: string }
 let LANES_DIR = ''
@@ -5689,7 +5689,7 @@ function eventObligations(ev: InEvent, cls: EvClass, task = false): any[] {
   if (!task && !hf) {
     const item = ev.onsen_items?.[0]
     const peerMessage = (!item || item.kind === 'message') && isNonPersonKind(item?.from_kind ?? ev.meta?.from_kind)
-    if (peerMessage) obs.push({ kind: 'peer', level: 'line', to: ev.meta?.chat_id || (item?.conversation ? `onsen:${item.conversation}` : ev.from) })
+    if (peerMessage) obs.push({ kind: 'peer', level: 'line', to: ev.meta?.chat_id || (item?.conversation ? `onsen:${item.conversation}` : item?.from ?? ev.from) })
     else obs.push({ kind: 'joey', level: 'line', ...(cls === 'critical' ? { ring: true, due_at: Date.now() + (S.wall ? 0 : CRITICAL_DEADLINE_MS) } : {}) })
   }
   // 002t (station 4, A03 live): an answer is owed only to a sender the agent can answer: an agent of the mesh registry. A [board][WO-n] work
@@ -5905,10 +5905,13 @@ export type MainTier = { silent: boolean; rule: string; events: string[] }
 const peerChatLine = (o: Ob): boolean => o.kind === 'peer' && o.level === 'line'
 /** A chat reply meets the line in that conversation. A mesh answer to the same sender is a separate obligation. */
 function lineInChat(e: Row, o: Ob, chat: unknown): boolean {
-  if (o.kind !== 'joey' && !peerChatLine(o)) return false
+  const peer = peerChatLine(o)
+  if (o.kind !== 'joey' && !peer) return false
   if (chat == null || chat === '') return true
-  const target = peerChatLine(o) ? o.to : e.tg?.chat_id ?? D.joeyChatId?.()
-  return !target || String(chat) === String(target) || !!e.onsen_items?.some((r: ItemRef) => r.conversation && String(chat) === `onsen:${r.conversation}`)
+  const target = peer ? o.to : e.tg?.chat_id ?? D.joeyChatId?.()
+  if (!target || String(chat) === String(target)) return true
+  return !!e.onsen_items?.some((r: ItemRef) => r.kind === 'message' && isNonPersonKind(r.from_kind) === peer &&
+    r.conversation && String(chat) === `onsen:${r.conversation}`)
 }
 /** the events a reply of the main is a request against (`events`), and the events whose obligations give its tier (`about`).
  *  - It quotes an item of the turn (reply_to = its message id): that item's event, named by the reply itself.
@@ -5959,12 +5962,15 @@ export function mainReplyTier(a: { reply_to?: unknown; chat_id?: unknown }): Mai
 /** messageId: the Telegram id of its first message; WO-192: `onsen:<id>` for a reply written into Onsen whose Telegram send is still to come (said) */
 export function mainReplied(t: MainTier | null, messageId: number | string | null, replyTo?: unknown, text?: string, chat?: unknown): void {
   if (D?.role !== 'tg' || !S || !events) return
-  // WO-148 (item 3): the main's latest reply to Joey (his DM), what a long turn's 「在處理」 reads (mainNewest); kept in the state, saved with it
-  if (messageId != null && text?.trim() && (chat == null || !D.joeyChatId || String(chat) === String(D.joeyChatId()))) S.main_reply = { text: clip(text.trim(), 300), at: nowIso() }
   const x = replyTargets(replyTo, chat)
   const peerLine = ((x?.events[0]?.obligations ?? []) as Ob[]).find(peerChatLine)
   const destination = String(chat ?? peerLine?.to ?? '')
-  const to = !destination || (!peerLine && destination === D.joeyChatId?.()) ? 'joey' : destination
+  const joeyChat = D.joeyChatId?.()
+  const joeyAlias = destination.startsWith('onsen:') && joeyChat && x?.events.some(e => String(e.tg?.chat_id) === joeyChat &&
+    e.onsen_items?.some((r: ItemRef) => personMessage(r) && r.conversation && destination === `onsen:${r.conversation}`))
+  const to = !destination || destination === joeyChat || joeyAlias ? 'joey' : destination
+  // WO-148 (item 3): mainNewest reads the main's latest reply in Joey's DM.
+  if (to === 'joey' && messageId != null && text?.trim()) S.main_reply = { text: clip(text.trim(), 300), at: nowIso() }
   // The promise check and send record refer to the same recipient.
   if (messageId != null && text?.trim()) void promiseCheck({ who: 'main', to, text, ev: (x?.events[0] ?? x?.turn.events[0])?.id, thread: null, ref: messageId })
   for (const e of x?.events ?? []) {

@@ -410,7 +410,7 @@ async function laneHook(root: string, n: number, event: string) {
   await waitFor(() => existsSync(file + '.out'))
   return readFileSync(file + '.out', 'utf8').trim()
 }
-async function runningWorker(chat = '1') {
+async function runningWorker(chat = '1', mainSession?: string) {
   const d = await daemon({}, 200, root => {
     if (chat.startsWith('-')) writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: ['1'], groups: { [chat]: {} }, pending: {}, ackReaction: '' }))
     const thread = 'adam#worker', last = new Date().toISOString()
@@ -419,7 +419,7 @@ async function runningWorker(chat = '1') {
         thread, status: 'idle', created: last, last, transcript: join(root, 'worker.jsonl'), runs: 0, tokens_in: 0, tokens_out: 0, topic: 555 } },
       threads: { [thread]: { id: thread, lane: worker, peer: null, hops: 0, tokens: 0, created: last, last } }, topics: { '555': worker },
     }))
-    return scriptedLane(root)
+    return { ...scriptedLane(root), ...(mainSession ? registerMain(root, mainSession) : {}) }
   })
   const person = (id: string, tg: string, from = 'joey') => d.f.add(id, 'message', { message_id: id, from, from_kind: undefined, payload: {
     message_id: id, from, conversation_id: 'conv', kind: 'text', thread: 555, text: id,
@@ -472,6 +472,17 @@ test('a worker attributes the Joey wording to his message alone when a guest wri
   expect(ctx.split(wording)).toHaveLength(2)
 }, 13000)
 
+function registerMain(root: string, session: string) {
+  writeFileSync(join(root, '.lanes', 'main-expected'), session)
+  mkdirSync(join(root, 'home', '.claude', 'projects', root.replace(/[^a-zA-Z0-9]/g, '-'), session, 'subagents'), { recursive: true })
+  const sessions = join(root, 'sessions')
+  mkdirSync(sessions)
+  writeFileSync(join(sessions, process.pid + '.json'), JSON.stringify({
+    pid: process.pid, procStart: osProcStart(process.pid), sessionId: session, cwd: root, kind: 'interactive', status: 'busy', startedAt: Date.now(),
+  }))
+  return { ONSEN_SESSIONS_DIR: sessions, ONSEN_PEER_LOOKUP: '0' }
+}
+
 async function mainClient(base: string, session: string) {
   const client = new Client({ name: 'main-take-test', version: '1' })
   clean.push(() => client.close())
@@ -489,15 +500,9 @@ async function mainClient(base: string, session: string) {
 
 test('take delivers the labelled group history before the assigned message in the main prompt', async () => {
   const chat = '-10042', session = randomUUID()
-  const d = await daemon({ ONSEN_PEER_LOOKUP: '0' }, 200, root => {
+  const d = await daemon({}, 200, root => {
     writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ allowFrom: ['1'], groups: { [chat]: {} } }))
-    writeFileSync(join(root, '.lanes', 'main-expected'), session)
-    const sessions = join(root, 'sessions')
-    mkdirSync(sessions)
-    writeFileSync(join(sessions, process.pid + '.json'), JSON.stringify({
-      pid: process.pid, procStart: osProcStart(process.pid), sessionId: session, cwd: root, kind: 'interactive', status: 'busy', startedAt: Date.now(),
-    }))
-    return { ONSEN_SESSIONS_DIR: sessions }
+    return registerMain(root, session)
   })
   const { hook } = await mainClient(d.base, session)
   await hook('UserPromptSubmit')
@@ -529,6 +534,7 @@ for (const kind of ['agent', 'system'] as const) test(`a main reply to a group I
     client: { name: 'telegram', chat, msg_id: '758', user: '0', user_id: '0' },
   } })
   const dm = d.f.add('dm', 'message', { session_id: 'main' })
+  dm.payload.conversation_id = '7'
   const queued = () => d.journal().filter(r => r.rec === 'msg' && r.state === 'queued' && r.onsen_items)
   await waitFor(() => queued().length === 2)
   await hook('UserPromptSubmit', { dids: queued().map(r => r.id) })
@@ -543,13 +549,15 @@ for (const kind of ['agent', 'system'] as const) test(`a main reply to a group I
   expect(event(group.id).main_sends).toEqual([expect.objectContaining({ to: chat, ref: line(group.id).ref })])
   expect(line(dm.id)).toMatchObject({ kind: 'joey', state: 'handed' })
   expect(event(dm.id).main_sends).toBeUndefined()
-  expect((await client.callTool({ name: 'reply', arguments: { chat_id: '1', text: '收到私訊' } })).isError).not.toBe(true)
+  const dmChat = kind === 'agent' ? '1' : 'onsen:7'
+  expect((await client.callTool({ name: 'reply', arguments: { chat_id: dmChat, text: '收到私訊' } })).isError).not.toBe(true)
   expect(event(dm.id).main_sends).toEqual([expect.objectContaining({ to: 'joey', ref: line(dm.id).ref })])
   expect(event(group.id).main_sends).toHaveLength(1)
 })
 
 test('in a group the running worker receives human context at its hook and the other agent on its next run', async () => {
-  const { d, person, row, hook } = await runningWorker('-10042')
+  const chat = '-10042', session = randomUUID()
+  const { d, person, row, hook } = await runningWorker(chat, session)
   const peer = person('@adam 請確認', '552', 'lab-b')
   const line = { from: 'tg-42', created_at: '2026-11-28T01:02:00Z', preview: '舊'.repeat(100), attachments: [] }
   d.f.contextAtTake.set(row.id, { context: Array.from({ length: 20 }, (_, n) => ({ ...line, message_id: 'prev-' + n })), context_omitted: 1 })
@@ -563,11 +571,26 @@ test('in a group the running worker receives human context at its hook and the o
   expect(peer.state).toBe('waiting')
   expect(d.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(peer.id))).toHaveLength(0)
   writeFileSync(join(d.root, 'release-lane'), '')
-  await waitFor(() => peer.state === 'completed')
+  // This worker only calls notify_joey. Its outstanding group reply goes to the main.
+  const outcomes = () => d.f.history.filter(h => h.item_id === peer.id).map(h => h.body.outcome)
+  await waitFor(() => outcomes().includes('reassigned'))
   const prompts = readFileSync(join(d.root, 'fixture-prompts.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
   expect(prompts).toHaveLength(2)
   expect(prompts[1]).toContain('11-28 01:02Z｜tg-42｜#last｜最後一項｜附件：map.png\n〔交給你的是下面這一則：〕\nlab-b：' + peer.id)
-  expect(d.f.history.filter(h => h.item_id === peer.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+  expect(outcomes()).toEqual(['in_session', 'reassigned'])
+  const { client, hook: mainHook } = await mainClient(d.base, session)
+  await waitFor(() => d.f.calls.some(c => c.path.endsWith('/observation') && c.body.presence === 'online'))
+  const delivery = () => d.journal().find(r => r.rec === 'msg' && r.onsen_items?.[0]?.onsen_item_id === peer.id)
+  await waitFor(() => !!delivery())
+  await mainHook('UserPromptSubmit', { dids: [delivery().id] })
+  await waitFor(() => d.f.history.some(h => h.item_id === peer.id && h.body.session_id === 'main'))
+  const reply = await client.callTool({ name: 'reply', arguments: { chat_id: chat, text: '群組確認完畢' } })
+  expect(reply.isError).not.toBe(true)
+  await mainHook('Stop', { phase: 'final' })
+  const registry = join(d.root, 'sessions', process.pid + '.json')
+  writeFileSync(registry, JSON.stringify({ ...JSON.parse(readFileSync(registry, 'utf8')), status: 'idle' }))
+  await waitFor(() => peer.state === 'completed', 9000)
+  expect(outcomes()).toEqual(['in_session', 'reassigned', 'in_session', 'completed'])
 }, 15000)
 
 test('a late lane hook take renders nothing, retries the same key and returns the claim', async () => {

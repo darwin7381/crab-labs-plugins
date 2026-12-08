@@ -532,6 +532,24 @@ async function mainTurnWith(evIds: string[], joey?: { id: string; text: string }
   return { prompt, pid: proc.pid, stop: async () => { await L.__mainEvent({ event: 'Stop', pid: proc.pid, prompt_id: prompt, phase: 'final' }); await L.__mainEvent({ event: 'SessionEnd', pid: proc.pid }); proc.kill('SIGKILL') } }
 }
 
+test('a group reply via its Onsen chat ID leaves a separate handover report to Joey outstanding', async () => {
+  const id = 'group-handoff', chat = '-10042'
+  E().open(id, { class: 'peer', owner: 'worker', from: 'lab-b',
+    obligations: [{ kind: 'peer', level: 'line', to: chat }, { kind: 'joey', level: 'line' }],
+    fields: { onsen_items: [{ onsen_item_id: '1048', onsen_version: 1, kind: 'message', from: 'lab-b', from_kind: 'agent', conversation: '42' }] } })
+  E().handOver(id, { handoff: 'ho-group', by: 'worker' })
+  L.__main().enqueue('handoff', { method: 'notifications/claude/channel', params: { content: '回在群組', meta: { chat_id: 'lanes' } } }, { event: id })
+  const turn = await mainTurnWith([id])
+  try {
+    L.mainReplied(null, 759, undefined, 'HI4', 'onsen:42')
+    expect(ob(id, 'peer')).toMatchObject({ state: 'met', ref: '759' })
+    expect(ob(id, 'joey').state).toBe('handed')
+    L.mainReplied(null, 760, undefined, '已交接', '1')
+    expect(ob(id, 'joey')).toMatchObject({ state: 'met', ref: '760' })
+    expect(E().get(id)!.main_sends.map((s: any) => s.to)).toEqual(['onsen:42', 'joey'])
+  } finally { await turn.stop() }
+})
+
 test('002l D16, PL2 G06 / B02 / E01: the main\'s reply is a request against the events of its turn (M1 prompt → items → events), never a parameter: a quoted message\'s event, else the hand-overs; the tier follows their class, it meets the handed Joey line, and the event records the send', async () => {
   const p = await start(mk('eve', '可以答應我週五前給 10 月可用率嗎？'))
   expect(L.tierFor(p.tok.cls, false).tier).toBe('silent')                                     // a peer's matter
