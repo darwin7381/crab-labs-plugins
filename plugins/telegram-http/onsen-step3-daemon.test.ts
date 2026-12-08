@@ -9,7 +9,6 @@
 //   lanes on:  delivered; no main registered: offline no_registration (the journal tap is attached and quiet)
 import { test, expect, afterAll, beforeAll } from 'bun:test'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, chmodSync } from 'fs'
-import { spawnSync } from 'child_process'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { randomUUID } from 'crypto'
@@ -17,6 +16,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startBotApiMock, dm, type BotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startTgDaemon, until, freePort, type TgDaemon } from './test-fixtures/tg-daemon.ts'
+import { osProcStart } from './onsen-status.ts'
 
 const JOEY = 1828
 const CRED = 'mesh_STEP3DAEMONsecretSECRETsecret0123456'
@@ -53,7 +53,9 @@ beforeAll(async () => {
   writeFileSync(join(root, 'cred', 'mesh-credential'), CRED + '\n')
   const env = { ONSEN_BASE: `http://127.0.0.1:${onsenPort}/api/onsen`, ONSEN_CREDENTIAL_FILE: join(root, 'cred', 'mesh-credential') }
   // a stand-in `claude agents --json`: the registry files under the daemon's HOME, as the CLI prints them (shell shows as busy; --cwd: that folder and below)
-  writeFileSync(join(root, 'fake-agents.ts'), `import { readdirSync, readFileSync } from 'fs'
+  writeFileSync(join(root, 'fake-agents.ts'), `import { readdirSync, readFileSync, writeFileSync, existsSync } from 'fs'
+const args = process.argv.slice(2)
+writeFileSync(process.env.HOME + '/inventory-argv.json', JSON.stringify({ args, pinReady: args[0] === '--settings' && existsSync(args[1]) }))
 const d = process.env.HOME + '/.claude/sessions', i = process.argv.indexOf('--cwd'), cwd = i > 0 ? process.argv[i + 1] : ''
 let a = []
 try { a = readdirSync(d).filter(n => n.endsWith('.json')).map(n => JSON.parse(readFileSync(d + '/' + n, 'utf8'))) } catch {}
@@ -63,6 +65,9 @@ console.log(JSON.stringify(a.filter(e => !cwd || e.cwd === cwd || e.cwd.startsWi
   writeFileSync(join(root, 'fake-claude'), `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'fake-agents.ts')}" "$@"\n`)
   chmodSync(join(root, 'fake-claude'), 0o755)
   // the test's MCP client is not a claude process: the stream's peer lookup is off (every open stream counts as the main's; Streams is unit-tested)
+  const workspace = join(root, 'off', 'ws')
+  mkdirSync(workspace, { recursive: true })
+  writeFileSync(join(workspace, '.cc-agent.json'), JSON.stringify({ name: 'claude-inventory' }))
   off = await startTgDaemon(api, join(root, 'off'), JOEY, { ...env, GENESIS_LANES: '0', ONSEN_PEER_LOOKUP: '0', ONSEN_CLAUDE_BIN: join(root, 'fake-claude'),
     ONSEN_REGISTRY_FIRST_CHECK_MS: '300', ONSEN_SHARED_DIR: (sharedDir = join(root, 'shared')) })
 }, 40000)
@@ -84,11 +89,10 @@ test('lanes off: delivered (after the message), in_session when written into the
   expect(states(5001)).toEqual(['delivered'])
   // the main registers (Claude Code's registry file): it holds no stream here yet: offline not_connected
   const main = Bun.spawn(['sleep', '600']); procs.push(main)
-  const lstart = (pid: number) => String(spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC' } }).stdout).trim()
   const sid = randomUUID()
   const regFile = (pid: number) => join(sessions, `${pid}.json`)
   const reg = (o: Record<string, unknown> = {}, pid = main.pid) => writeFileSync(regFile(pid), JSON.stringify({ pid, sessionId: sid, cwd: off.ws, startedAt: Date.now(),
-    procStart: lstart(pid), version: '2.1.322', kind: 'interactive', entrypoint: 'cli', name: 'adam', status: 'idle', updatedAt: Date.now(), statusUpdatedAt: Date.now(), ...o }))
+    procStart: osProcStart(pid), version: '2.1.322', kind: 'interactive', entrypoint: 'cli', name: 'adam', status: 'idle', updatedAt: Date.now(), statusUpdatedAt: Date.now(), ...o }))
   const tf = join(tdir, `${sid}.jsonl`)
   writeFileSync(tf, '')
   reg()
@@ -145,7 +149,7 @@ test('lanes off: delivered (after the message), in_session when written into the
   expect(await until(() => last()?.detail?.reason === 'pid_gone', 10000)).toBe(true)
   rmSync(regFile(main.pid))
   const other = Bun.spawn(['sleep', '600']); procs.push(other)
-  reg({ procStart: 'Mon Jan  1 00:00:00 2024' }, other.pid)
+  reg({ procStart: process.platform === 'linux' ? '0' : 'Mon Jan  1 00:00:00 2024' }, other.pid)
   expect(await until(() => last()?.detail?.reason === 'pid_reused', 10000)).toBe(true)
   // a stranger's message (not on the allowlist) gets no facts
   api.push(dm(4242, 5002, 'stranger'))
@@ -157,6 +161,9 @@ test('lanes off: delivered (after the message), in_session when written into the
   expect(h.onsen.status).toMatchObject({ state: 'offline', mode: 'transcript', registry: { via: 'files', check: { agree: true } } })
   // 1.48.3: the comparison went through the machine's shared read (one run at a time, answer in the cache file), the CLI run without --cwd
   expect(JSON.parse(readFileSync(join(sharedDir, 'agents-cli.json'), 'utf8'))).toMatchObject({ at: expect.any(Number), out: expect.stringContaining('[') })
+  expect(JSON.parse(readFileSync(join(off.home, 'inventory-argv.json'), 'utf8'))).toEqual({
+    args: ['--settings', join(off.home, '.claude', 'fleet-pins', 'claude-inventory.json'), 'agents', '--json'], pinReady: true,
+  })
   expect(existsSync(join(sharedDir, 'agents-cli.lock'))).toBe(false)
   expect(off.log()).toContain('onsen: step 3 on')
   expect(off.log()).not.toContain(CRED)

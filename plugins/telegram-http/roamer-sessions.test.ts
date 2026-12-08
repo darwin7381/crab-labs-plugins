@@ -11,12 +11,11 @@ import { join } from 'node:path'
 
 const dir = mkdtempSync(join(tmpdir(), 'roamer-pin-'))
 const bin = join(dir, 'bin')
-const home = homedir()
-const saved = { PATH: process.env.PATH, ROAMER_REGISTRY_FILE: process.env.ROAMER_REGISTRY_FILE, TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE }
+const saved = { HOME: process.env.HOME, AGENT_WORKSPACE_DIR: process.env.AGENT_WORKSPACE_DIR, PATH: process.env.PATH, ROAMER_REGISTRY_FILE: process.env.ROAMER_REGISTRY_FILE, TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE }
 let listRoamableSessions: () => Promise<any[]>
 
 // the machine as the fakes describe it
-const agents = [
+const agents = (home: string) => [
   { pid: 5101, cwd: '/srv/proj/alpha', kind: 'interactive', startedAt: 1, sessionId: 'aaaa-1', status: 'idle', name: 'alpha' },     // tmux alpha-tmux (via 5100)
   { pid: 5201, cwd: join(home, 'cc-workspaces', 'claude-x'), kind: 'interactive', startedAt: 2, sessionId: 'sys-1', status: 'idle' }, // an agent: not roamable
   { pid: 5301, cwd: '/tmp/naked', kind: 'interactive', startedAt: 3, sessionId: 'naked-1', status: 'busy' },                       // no tmux
@@ -33,12 +32,17 @@ const panes = ['9999:zeta', '5100:alpha-tmux', '5699:beta', '5700:gamma', '5800:
 const ps = ['  5101  5100', ' 5100     1', '5301 1', '5701 5700', '5700 5699', '5699 1', '5801 5800', '5800 1', '5901 1', '9999 1', '5201 1']
 
 beforeAll(async () => {
+  process.env.HOME = dir
+  process.env.AGENT_WORKSPACE_DIR = dir
   require('node:fs').mkdirSync(bin)
-  writeFileSync(join(dir, 'agents.json'), JSON.stringify(agents))
+  writeFileSync(join(dir, 'agents.json'), JSON.stringify(agents(homedir())))
   writeFileSync(join(dir, 'panes.txt'), panes.join('\n') + '\n')
   writeFileSync(join(dir, 'ps.txt'), ps.join('\n') + '\n')
   const script = (body: string) => `#!/bin/sh\nD='${dir}'\n${body}\n`
-  writeFileSync(join(bin, 'claude'), script(`echo "claude $*" >> "$D/calls.log"\nif [ "$1" = agents ] && [ "$2" = --json ]; then cat "$D/agents.json"; exit 0; fi\nexit 1`))
+  writeFileSync(join(bin, 'claude'), script(`echo "claude $*" >> "$D/calls.log"
+if [ "$1" = --settings ] && [ "$2" = "$D/.claude/fleet-pins/claude-roamer.json" ] && [ -f "$2" ]; then shift 2; fi
+if [ "$#" = 2 ] && [ "$1" = agents ] && [ "$2" = --json ]; then cat "$D/agents.json"; exit 0; fi
+exit 1`))
   writeFileSync(join(bin, 'tmux'), script(`echo "tmux $*" >> "$D/calls.log"\ncase "$1" in\n  list-panes) cat "$D/panes.txt"; exit 0;;\n  has-session) exit 0;;\nesac\nexit 1`))
   writeFileSync(join(bin, 'ps'), script(`echo "ps $*" >> "$D/calls.log"\nif [ "$*" = "-o pid=,ppid= -A" ]; then cat "$D/ps.txt"; exit 0; fi\nexit 1`))
   for (const b of ['claude', 'tmux', 'ps']) chmodSync(join(bin, b), 0o755)
@@ -53,7 +57,8 @@ beforeAll(async () => {
   process.env.ROAMER_REGISTRY_FILE = join(dir, 'registry.json')
   delete process.env.TMUX
   delete process.env.TMUX_PANE
-  ;({ listRoamableSessions } = await import('./roamer-control.ts'))
+  // The registry path is captured at import, including when another suite has loaded the roamer first.
+  ;({ listRoamableSessions } = await import('./roamer-control.ts?roam-list-fixture') as typeof import('./roamer-control.ts'))
 })
 
 afterAll(() => {
@@ -78,5 +83,12 @@ describe('the roamer\'s /roam list (WO-183 pin: the same before and after the mo
     expect(calls.filter(c => !/^(claude agents --json|tmux list-panes -a -F .*|tmux has-session -t .*|ps -o pid=,ppid= -A)$/.test(c))).toEqual([])
     expect(calls.some(c => c.startsWith('tmux list-panes'))).toBe(true)
     expect(Object.keys(JSON.parse(readFileSync(join(dir, 'registry.json'), 'utf8'))).sort()).toEqual(['dc_bot', 'other_bot'])
+  })
+
+  test('the listing from a manifest workspace starts Claude with its account file', async () => {
+    writeFileSync(join(dir, '.cc-agent.json'), JSON.stringify({ name: 'claude-roamer' }))
+    expect(await listRoamableSessions()).toHaveLength(5)
+    expect(readFileSync(join(dir, 'calls.log'), 'utf8').split('\n')).toContain(
+      `claude --settings ${join(dir, '.claude', 'fleet-pins', 'claude-roamer.json')} agents --json`)
   })
 })
