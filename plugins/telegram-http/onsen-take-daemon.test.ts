@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
 import { mayTakeItem } from './onsen-items.ts'
+import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { modelCommandEnv } from './test-fixtures/model-command-env.ts'
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
@@ -471,6 +472,45 @@ test('a worker attributes the Joey wording to his message alone when a guest wri
   expect(ctx.split(wording)).toHaveLength(2)
 }, 13000)
 
+test('take delivers the labelled group history before the assigned message in the main prompt', async () => {
+  const chat = '-10042', session = randomUUID()
+  const d = await daemon({ ONSEN_PEER_LOOKUP: '0' }, 200, root => {
+    writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ allowFrom: ['1'], groups: { [chat]: {} } }))
+    writeFileSync(join(root, '.lanes', 'main-expected'), session)
+    const sessions = join(root, 'sessions')
+    mkdirSync(sessions)
+    writeFileSync(join(sessions, process.pid + '.json'), JSON.stringify({
+      pid: process.pid, procStart: osProcStart(process.pid), sessionId: session, cwd: root, kind: 'interactive', status: 'busy', startedAt: Date.now(),
+    }))
+    return { ONSEN_SESSIONS_DIR: sessions }
+  })
+  const client = new Client({ name: 'main-context-test', version: '1' })
+  clean.push(() => client.close())
+  const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' }
+  await client.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers } }))
+  const hook = async (event: string) => {
+    const r = await fetch(d.base + '/lanes/main-event', { method: 'POST', headers,
+      body: JSON.stringify({ event, session_id: session, pid: process.pid, prompt_id: 'group-turn' }) })
+    expect(r.status).toBe(200)
+    return r.json()
+  }
+  await hook('SessionStart')
+  await hook('UserPromptSubmit')
+  await waitFor(() => d.f.calls.some(c => c.path.endsWith('/observation') && c.body.presence === 'online'))
+  const row = d.f.add('現在請你確認', 'message', { session_id: 'main' })
+  row.payload.client.chat = chat
+  d.f.contextAtTake.set(row.id, { context_omitted: 3, context: [
+    { message_id: 'earlier', from: 'lab-b', created_at: '2026-11-28T01:02:00Z', preview: '之前討論的事', attachments: [] },
+  ] })
+  await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.onsen_items?.[0]?.onsen_item_id === row.id))
+  const { additionalContext } = await hook('PostToolUse')
+  expect(additionalContext).toContain([
+    '〔這段群組對話裡，你上次看過之後其他人說的 1 則，給你當脈絡，不是交給你的事：〕',
+    '〔更早還有 3 則沒列出來，要看用 chat_history。〕', '11-28 01:02Z｜lab-b｜#earlier｜之前討論的事',
+    '〔交給你的是下面這一則：〕', row.payload.text,
+  ].join('\n'))
+})
+
 test('in a group the running worker receives human context at its hook and the other agent on its next run', async () => {
   const { d, person, row, hook } = await runningWorker('-10042')
   const peer = person('@adam 請確認', '552', 'lab-b')
@@ -479,7 +519,7 @@ test('in a group the running worker receives human context at its hook and the o
   d.f.contextAtTake.set(peer.id, { context: [{ ...line, message_id: 'last', preview: '最後一項', attachments: [{ name: 'map.png' }] }] })
   await waitFor(() => d.journal().some(r => r.state === 'queued' && r.event === 'item-' + peer.id + '-v1'))
   const ctx = JSON.parse(await hook(1, 'PostToolUse')).hookSpecificOutput.additionalContext
-  expect(ctx).toContain('還有 1 則較早的，用 chat_history 查\n11-28 01:02Z｜tg-42｜#prev-0')
+  expect(ctx).toContain('〔更早還有 1 則沒列出來，要看用 chat_history。〕\n11-28 01:02Z｜tg-42｜#prev-0')
   expect(ctx.indexOf('#prev-19')).toBeGreaterThan(1500)
   expect(ctx.indexOf(row.id)).toBeGreaterThan(ctx.indexOf('#prev-19'))
   expect(ctx).not.toContain(peer.id)
@@ -489,7 +529,7 @@ test('in a group the running worker receives human context at its hook and the o
   await waitFor(() => peer.state === 'completed')
   const prompts = readFileSync(join(d.root, 'fixture-prompts.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
   expect(prompts).toHaveLength(2)
-  expect(prompts[1]).toContain('11-28 01:02Z｜tg-42｜#last｜最後一項｜附件：map.png\nlab-b：' + peer.id)
+  expect(prompts[1]).toContain('11-28 01:02Z｜tg-42｜#last｜最後一項｜附件：map.png\n〔交給你的是下面這一則：〕\nlab-b：' + peer.id)
   expect(d.f.history.filter(h => h.item_id === peer.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
 }, 15000)
 

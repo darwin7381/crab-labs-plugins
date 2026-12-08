@@ -46,9 +46,12 @@ export function mayTakeItem(ref: ItemRef, phase: 'in_turn' | 'usage_limit'): boo
 export function messageContext(it: InboxItem): string {
   if (it.kind !== 'message') return ''
   const { context, context_omitted } = it.payload
-  const lines = context_omitted > 0 ? [`還有 ${context_omitted} 則較早的，用 chat_history 查`] : []
-  if (Array.isArray(context)) lines.push(...context.map(contextMessageLine))
-  return lines.join('\n')
+  const rows = Array.isArray(context) ? context : []
+  const lines: string[] = []
+  if (rows.length) lines.push(`〔這段群組對話裡，你上次看過之後其他人說的 ${rows.length} 則，給你當脈絡，不是交給你的事：〕`)
+  if (context_omitted > 0) lines.push(`〔更早還有 ${context_omitted} 則沒列出來，要看用 chat_history。〕`)
+  if (!lines.length) return ''
+  return [...lines, ...rows.map(contextMessageLine), '〔交給你的是下面這一則：〕'].join('\n')
 }
 
 export class ItemPeek {

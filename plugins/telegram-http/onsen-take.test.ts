@@ -134,6 +134,20 @@ test('while busy mail waits, a person binds inside PostToolUse, pre-switch work 
   for (const id of r.claims.held()) { const it = r.f.rows.get(id)!; expect(!!it.in_session_at || r.f.now() - Date.parse(it.claim!.taken_at) < 20_000).toBe(true) }
 })
 
+for (const omitted of [0, 4]) test(`group context labels the listed messages and the assignment (${omitted} omitted)`, () => {
+  const row = rig().f.add('mention')
+  const context = [
+    { message_id: 'm1', from: 'lab-b', created_at: '2026-11-28T01:02:00Z', preview: '上半場' },
+    { message_id: 'm2', from: 'joey', created_at: '2026-11-28T01:03:00Z', preview: '下半場' },
+  ]
+  expect(messageContext({ ...row, payload: { context, context_omitted: omitted } }).split('\n')).toEqual([
+    '〔這段群組對話裡，你上次看過之後其他人說的 2 則，給你當脈絡，不是交給你的事：〕',
+    ...(omitted ? ['〔更早還有 4 則沒列出來，要看用 chat_history。〕'] : []),
+    '11-28 01:02Z｜lab-b｜#m1｜上半場', '11-28 01:03Z｜Joey｜#m2｜下半場',
+    '〔交給你的是下面這一則：〕',
+  ])
+})
+
 test('an idle mention delivers the three earlier messages and the current one in one notification from one claim', async () => {
   const r = await mainRig(), row = r.f.add('@adam 現在輪你')
   r.f.contextAtTake.set(row.id, { context_omitted: 4, context: [
@@ -143,8 +157,10 @@ test('an idle mention delivers the three earlier messages and the current one in
   ] })
   await r.bind(row)
   expect(r.offers.map(n => n.params.content)).toEqual([[
-    '還有 4 則較早的，用 chat_history 查', '11-28 01:02Z｜Joey｜#m-10｜先談時間',
-    '11-28 01:03Z｜lab-b｜#m-11｜看一下 ⏎ 附件｜附件：plan.pdf', '11-28 01:04Z｜tg-42｜#m-12｜同意', row.payload.text,
+    '〔這段群組對話裡，你上次看過之後其他人說的 3 則，給你當脈絡，不是交給你的事：〕',
+    '〔更早還有 4 則沒列出來，要看用 chat_history。〕', '11-28 01:02Z｜Joey｜#m-10｜先談時間',
+    '11-28 01:03Z｜lab-b｜#m-11｜看一下 ⏎ 附件｜附件：plan.pdf', '11-28 01:04Z｜tg-42｜#m-12｜同意',
+    '〔交給你的是下面這一則：〕', row.payload.text,
   ].join('\n')])
   expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([[row.id]])
   expect(r.outcomes(row.id)).toEqual(['in_session'])
@@ -160,7 +176,7 @@ test('during a turn a guest reaches the hook while an agent mention waits for th
   r.enqueue(guest)
   r.f.contextAtTake.set(guest.id, { context_omitted: 2 })
   const hook = await r.hook('PostToolUse'); await r.sync()
-  expect(hook.additionalContext).toContain('還有 2 則較早的，用 chat_history 查\n訪客提問')
+  expect(hook.additionalContext).toContain('〔更早還有 2 則沒列出來，要看用 chat_history。〕\n〔交給你的是下面這一則：〕\n訪客提問')
   expect(hook.additionalContext).not.toContain('Joey 本人')
   expect(hook.additionalContext).not.toContain(peer.id)
   expect(guest.claim?.session_id).toBe('main')
