@@ -6,6 +6,7 @@
 // change without being restarted itself.
 //
 //   bun fleet-launch.ts command --manifest <path> [--dry] [--json]   print the launch: a shell line (cd + env + argv), or JSON with the reasons
+//   bun fleet-launch.ts pin-path --manifest <path>                    prepare the pin for a legacy wrapper and print its absolute path
 //   bun fleet-launch.ts start   --manifest <path> [--replace] [--healthz-wait <s>] [--background-trust] [--json]
 //   bun fleet-launch.ts stale   --keeper-pid <pid> --script <path>[,<path>…]   exit 1 + one line when the process started before a file changed
 //   bun fleet-launch.ts compare [--manifest <path>]… [--only] [--json]   every manifest on this machine (--only: just these): `command --dry`
@@ -79,7 +80,9 @@ export function readManifest(path: string): Manifest {
 
 const agentId = (m: Manifest, path: string) => m.name || basename(dirname(path))
 
-export function pinFile(agent: string, home = homedir()): string {
+const launchHome = () => process.env.HOME || homedir()
+
+export function pinFile(agent: string, home = launchHome()): string {
   if (!agent || basename(agent) !== agent || agent === '.' || agent === '..' || agent.includes('\0')) throw new Error('invalid agent id in manifest')
   return resolve(home, '.claude', 'fleet-pins', agent + '.json')
 }
@@ -108,7 +111,7 @@ export function ensurePinFile(path: string): void {
 const missingManifestLogged = new Set<string>()
 
 /** A lane name can be shorter than the manifest name. Use it only to disambiguate a shared workspace. */
-export function prepareWorkspacePin(workspace: string, hint?: string, home = homedir(), log: (s: string) => void = console.error): string | undefined {
+export function prepareWorkspacePin(workspace: string, hint?: string, home = launchHome(), log: (s: string) => void = console.error): string | undefined {
   const dir = resolve(workspace)
   const candidates = manifestsIn(dir).map(path => {
     const m = readManifest(path)
@@ -495,7 +498,7 @@ export type LaunchPlan = {
 export type BuildOpts = { dry?: boolean; consume?: boolean; home?: string; env?: NodeJS.ProcessEnv; newId?: () => string; now?: () => number; host?: string; platform?: string }
 
 export async function buildLaunch(manifestPath: string, o: BuildOpts = {}): Promise<LaunchPlan> {
-  const home = o.home ?? homedir()
+  const home = o.home ?? launchHome()
   const env = o.env ?? process.env
   const path = resolve(manifestPath)
   const m = readManifest(path)
@@ -761,7 +764,7 @@ export async function startAgent(manifestPath: string, o: StartOpts = {}): Promi
   if (tm('has-session', '-t', `=${session}`).code === 0) {
     const cmd = tm('list-panes', '-t', `=${session}:`, '-F', '#{pane_current_command}').stdout.split('\n')[0]?.trim() ?? ''
     if (!SHELLS.has(cmd) && !o.replace) return { ok: false, reason: `tmux session ${session} is running ${cmd || 'something'}; pass --replace to restart it` }
-    const home = o.home ?? homedir()
+    const home = o.home ?? launchHome()
     ensurePinFile(pinFile(name, home)) // a pin error must leave the running pane intact
     const dir = o.snapshotDir ?? join(dirname(stateFileOf(m, workspaceOf(m, path, home), home)), 'crashes')
     try {
@@ -1039,7 +1042,7 @@ export type CompareRow = {
 
 /** only: compare just the given manifests (no discovery, no rows for other panes) */
 export async function compareAll(o: { home?: string; manifests?: string[]; only?: boolean; tmux?: string; platform?: string } = {}): Promise<CompareRow[]> {
-  const home = o.home ?? homedir()
+  const home = o.home ?? launchHome()
   const platform = o.platform ?? process.platform
   const tmuxBin = o.tmux ?? tmuxBinary()
   const panes = listPanes(tmuxBin)
@@ -1111,6 +1114,7 @@ export function formatCompare(rows: CompareRow[], host = hostname()): string {
 
 const USAGE = `usage:
   bun fleet-launch.ts command --manifest <path> [--dry] [--json]
+  bun fleet-launch.ts pin-path --manifest <path>
   bun fleet-launch.ts start   --manifest <path> [--replace] [--healthz-wait <s>] [--background-trust] [--snapshot-dir <dir>] [--json]
   bun fleet-launch.ts stale   --keeper-pid <pid> --script <path>[,<path>…]
   bun fleet-launch.ts compare [--manifest <path>]… [--only] [--json]`
@@ -1124,6 +1128,13 @@ async function main(argv: string[]): Promise<number> {
   const err = (s: string) => process.stderr.write(`fleet-launch: ${s}\n`)
   try {
     switch (cmd) {
+      case 'pin-path': {
+        const mf = val('--manifest'); if (!mf) { err('pin-path needs --manifest <path>'); return 2 }
+        const path = resolve(mf), pin = pinFile(agentId(readManifest(path), path))
+        ensurePinFile(pin)
+        out(pin)
+        return 0
+      }
       case 'command': {
         const mf = val('--manifest'); if (!mf) { err('command needs --manifest <path>'); return 2 }
         const plan = await buildLaunch(mf, { dry: has('--dry') })

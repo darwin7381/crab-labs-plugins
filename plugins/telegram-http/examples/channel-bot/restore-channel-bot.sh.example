@@ -32,6 +32,7 @@ export PATH="$HOME/.bun/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:
 # Change in ONE place — all paths sync. See Obsidian:
 #   System Operation/Claude Code Global Config/Agent Manifest as Single Source of Truth.md
 MANIFEST="$HOME/path/to/your/workspace/.cc-agent.json"
+FLEET_LAUNCH="$HOME/.claude/plugins/marketplaces/crab-labs-plugins/plugins/telegram-http/fleet-launch.ts"
 
 if [ ! -f "$MANIFEST" ]; then
   echo "FATAL: manifest not found at $MANIFEST" >&2
@@ -81,6 +82,8 @@ NEXT_ARGS_FILE="/tmp/channel-bot-next-args"
 FRESH_SENTINEL="/tmp/channel-bot-fresh"
 
 build_claude_cmd() {
+  local pin
+  pin=$(bun "$FLEET_LAUNCH" pin-path --manifest "$MANIFEST") || return 1
   local extra=""
   local resume="--continue"   # default: resume most recent session in $WORKDIR
   if [ -f "$NEXT_ARGS_FILE" ]; then
@@ -100,10 +103,8 @@ DISCORD_HTTP_PORT=$DISCORD_HTTP_PORT \
 DISABLE_AUTOUPDATER=1 \
 $CLAUDE_CMD_BASE \
 $resume \
-$extra"
+$extra --settings ${(q)pin}"
 }
-# Default; build_claude_cmd will rebuild on every start.
-build_claude_cmd
 
 # ─── LOGGING ───────────────────────────────────────────────────────────────
 LOG_DIR="$WORKDIR/logs"
@@ -166,10 +167,10 @@ snapshot_pane() {
 }
 
 start_claude() {
+  build_claude_cmd || { log "could not prepare Claude launch for $MANIFEST"; return 1; }
   snapshot_pane
   tmux kill-session -t "$SESSION" 2>/dev/null || true
   sleep 1
-  build_claude_cmd  # consume any pending --resume args
   tmux new-session -d -s "$SESSION" -c "$WORKDIR"
   sleep 2
   tmux send-keys -t "$SESSION" "$CLAUDE_CMD" Enter

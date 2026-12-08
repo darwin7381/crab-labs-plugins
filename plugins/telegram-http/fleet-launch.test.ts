@@ -68,6 +68,21 @@ test('pin initialization publishes {} privately, tightens the directory and leav
   expect(() => pinFile('../another-agent', home)).toThrow()
 })
 
+test('concurrent wrapper starts prepare one pin for the explicit manifest, even when its workspace lives elsewhere', async () => {
+  const { home } = machine()
+  const { mf } = agent(home, 'manifest-dir', () => ({ workspace_dir: tmp('elsewhere-') }))
+  const pin = join(home, '.claude', 'fleet-pins', 'manifest-dir.json')
+  const commands = Array.from({ length: 8 }, () => Bun.spawn([process.execPath, SELF, 'pin-path', '--manifest', mf], {
+    env: { ...process.env, HOME: home }, stdout: 'pipe', stderr: 'pipe',
+  }))
+  for (const p of commands) {
+    expect(await p.exited).toBe(0)
+    expect((await new Response(p.stdout).text()).trim()).toBe(pin)
+  }
+  expect(readFileSync(pin, 'utf8')).toBe('{}')
+  expect(readdirSync(join(home, '.claude', 'fleet-pins'))).toEqual(['manifest-dir.json'])
+})
+
 test('workspace lookup uses manifest names, including variants and the directory fallback; missing or ambiguous owners never borrow a pin', () => {
   const { home } = machine(), ws = tmp('shared-')
   const logs: string[] = []
