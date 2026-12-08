@@ -1,3 +1,42 @@
+## 1.59.45 — 2026-12-07（額度上限不再扣訊息；Joey TG 9090）
+
+- sandwich-master 12-07 21:09（13:09Z）撞 Fable 週上限。用量牆只讓 Joey 本人的訊息進去試，程式送給主線的（車道交接、警報、同事的信）全部扣住，等牆解除。21:52 主對話換成 Opus 5.5，其實已經能動了，但牆只認「成功回完一個回合」才解除；東西都被扣住，主線沒事可做、不會有回合，就這樣卡到 22:49 Joey 本人傳訊息進去，22:50 才解開。Joey：「不要拿額度上限問題擋訊息」。
+- 現在：牆期間，任何還沒被這道牆拒絕過的訊息（人的、程式的都算）都會進去試，節奏跟人的訊息原本一樣：最近一次撞牆滿一分鐘之後才送，剛撞上的那一分鐘送進去只會被吃掉。已經被牆拒絕或吃掉的那一則，等解除後照舊補送（1.59.37），不會一直重撞。牆的選單照舊先處理掉才送。
+- 節奏的起點多算一個：主對話自己的 StopFailure 讓它進入牆的那一刻（`wall_since`），不只看 keeper 和被拒的時間。
+- 測試：lanes-wo200 五條照新規則改寫（程式自己試、一分鐘節奏、Call 先查再送）；lanes-wo175-wall 的牆 stub 跟 server.ts 一樣帶 lastWallMs，Call 401 用剛撞上的牆。用量牆相關 9 個檔 144/0。
+- daemon 換版即可，不用重開 agent。
+
+## 1.59.44 — 2026-12-07（/model 只講主對話；Joey TG 9078）
+
+- Joey 12-07 16:45 對 Nestor 送 /model，選單和結果都列「開著的子 agent：1 支 claude-opus-5-5…⚠️ 要它們換得請它把那幾支停掉重開」。程式從來沒去切子 agent，但這句話把子 agent 寫成應該跟著主對話換。Joey：「這應該只對主 session 主人格；子 agent 哪個模型應該由主 agent 自己開的時候自己決定」。
+- 現在：/model 的選單（目前模型那幾行）和切換結果都不再提子 agent。`childrenLine` 拿掉；`status().children` 還在（置頂的背景子 agent 計數另有來源，不受影響）。
+- daemon 換版即可，不用重開 agent。
+
+## 1.59.43 — 2026-12-07（交接可以更正；被擋的送信也記帳本；/clear 的字照現在的行為寫；Chiron #204724）
+
+- **交接可以更正**（公爵信 #203776，sandwich-duke 12-05 17:24Z）：反射線同一回合先 `reply_agent` 再 `handoff_main`，交接寫「已寄」，但 reply_agent 被擋了；它再送一次 `handoff_main` 更正，被拒成 already handed，主線照錯的那則轉告 Joey，真錢上線晚了約 5 分鐘。現在同一件事已交給主線（主線欠的、不是等決定的卡、不是決定後交回的那一趟）再送 `handoff_main`，不拒收：用同一個交接編號再給主線一則，開頭標「〔更正｜同一件事先前交給你的那則〕」。
+- **被擋的 reply_agent 也記帳本**：每個擋下的出口（參數不對、這一趟先前被擋、主線正在處理同一件、回報檢查、負責人說法不對、對話線停了或 hop 上限、事件紀錄拒收、對外揭露檢查）都寫一筆 action「reply_agent → X（被擋，沒送出）：原因」，refs `delivered: false, blocked: true`。主線查帳本分得出送了沒。
+- **/clear 的字**（Joey TG 9032）：`restartHead` 改成「Joey 在 … 叫你重新開始：這次開機沒附上那之前的對話；要看，用 chat_history 自己查（查得到全部）」（只出現在開機附帶那份）；/clear 回覆底下的按鈕從「不要讓它看到之前的」改成「開機不再附上之前的對話」。
+- 測試：lanes-m3-obligations 加一條（舊程式失敗）；onsen-step2、onsen-connector-seg2 照新字改。
+- daemon 換版即可，不用重開 agent。
+
+## 1.59.42 — 2026-12-06（/clear 被插隊時馬上再按 Esc；重新開始線不再擋 agent 查對話紀錄；Joey TG 9023、9032）
+
+- **重新開始線不再擋查詢（Joey TG 9032）**：「clear 只是不要載入預設附帶」。Onsen 0.42.7（fleet-core 5fe68ff）起，線只修剪 hook 開機時放回的那份（`X-Onsen-Via: …hook`），agent 自己的查詢（chat_history 列表、查單則）一律查得到全部。daemon 的本機暫存（Onsen 沒回應時）同樣：只有 `via: 'hook'` 才套線，也才印「叫你重新開始」那一行；查單則不再回「在重新開始之前，看不到」。onsen-step2 測試改成新規則。
+
+- Joey 12-06 07:09 對 Nestor 送 /clear，07:09:55 才清掉，等了 47 秒。Nestor 的對話紀錄：07:09:06 /clear 排進佇列、Esc 打斷回合。但佇列裡排在 /clear 前面的背景工作通知先被處理，開了新的回合（07:09:07 舊對話出現新的 `api-request`），Nestor 在裡面想了 48 秒。程式按過一次 Esc 之後就不再按，一直等到 45 秒的驗證時限到了，失敗再重來，才又按 Esc。
+- 現在：按過 Esc 之後，主對話還是同一段、畫面還在跑，而且舊對話在 Esc 之後又送出了主線請求（`api-request`，querySource 是 repl_main_thread，或 assistant 列），就是有東西插隊、我們的指令還沒跑。間隔 1.5 秒以上就再按一次 Esc，最多 10 次。/clear 一跑，之後的列都寫在新對話的檔案裡，不會誤按到新對話上。沒有這個訊號就照舊等，不會亂按（Esc 連按兩次在閒著的畫面上會開回溯選單）。
+- 實測 Claude Code 2.1.332（haiku 實驗 session）：佇列順序是 [背景通知, /clear]，Esc 後通知先跑，畫面上「Press up to edit queued messages」；第二次 Esc 後 /clear 0.48 秒跑完、換成新對話。
+- 測試：model-control 加兩條（被插隊 → 第二次 Esc、0.6 秒內 ✅；沒有新請求 → 不再按）。舊程式跑新測試會回「沒清掉，畫面上是/clear 已排隊」。
+- daemon 換版即可，不用重開 agent。
+
+## 1.59.41 — 2026-12-05（子 agent 的 SessionStart 不當成主線的；Chiron #203365）
+
+- Chiron 12-05 重量：1.59.40 之後回合中途被切 0 次；「the turn goes on (#202633)」4 行全在 sandwich-master、全是 `(no source)`，而且都沒有 `diag`。原因：main-hook.py 對帶 `agent_id` 的事件（子 agent 的）只送 `{event, session_id, pid, sub: true}` 就結束，到不了寫 diag 那一段；daemon 這頭 `mainEvent` 在看 `sub` 之前就把 SessionStart 交給 `sessionStart()`。12-03 起 8 次沒有 source 的 SessionStart，每次都在同一段對話的子 agent 自動壓縮後 0.1–0.5 秒。
+- 現在：帶 `sub` 的 SessionStart 不進 `sessionStart()`，跟子 agent 其他事件一樣：主線回合中＝還活著，閒著＝不理。以前主線閒著、或回合不是這個 daemon 看過的，子 agent 一壓縮，主線那一列的 transcript_path、prompt_id、source 會被清掉；現在不會。日誌記一行 `SessionStart of a subagent … (#203365)`。
+- 1.59.40 對沒有 source 的放行留著，當沒標 `sub` 的那種的保險。
+- daemon 換版即可，不用重開 agent。
+
 ## 1.59.40 — 2026-12-04（沒帶 source 的 SessionStart 也不切回合；退回的件等對話變了才再領；Chiron #203028、Epeius #203032）
 
 - Chiron 12-04 重量：1.59.38 那條規則全隊 0 次，sandwich-master 12-03 07:35:13Z 還是被切一次。那一刻的 SessionStart **沒有 source、也沒有 transcript_path**（state.jsonl `"source":null`），日誌卻印 `?? 'startup'`，看起來像 startup。現在：同程序、同對話、這個 daemon 看過的回合，source 是 startup **或沒有**，都不算切斷。日誌改印 `(no source)`。

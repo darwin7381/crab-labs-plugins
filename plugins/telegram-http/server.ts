@@ -1036,7 +1036,7 @@ const CLEAR_KEEP_S = 5
  *  no cancel for it (its own 5 s cancel came 0.6 s after Onsen's expiry on the lab: version_conflict, Action 211). Pressed inside the 5 s: the line drawn at
  *  the /clear's time in its conversation (POST /restart-lines with conversation_id, Onsen 0.35.8: a person with no app account too); Onsen queues
  *  restart_line, the bridge draws the line and its lift button; a lift made elsewhere is not told to the daemon (Onsen applies it when asked) */
-const CLEAR_OPTION = '不要讓它看到之前的'        // Chiron mesh 12878: no 「（5 秒內）」; the bridge draws the seconds left from expires_at
+const CLEAR_OPTION = '開機不再附上之前的對話'   // Chiron mesh 12878: no 「（5 秒內）」; the bridge draws the seconds left from expires_at. 1.59.43 (Joey TG 9032): the line only trims what comes attached at start; chat_history always reaches everything
 const CLEAR_NOT_PRESSED = '沒按：新的一段看得到之前的對話'
 type ClearAsk = { h: Onsen.ActionHandle; chat: string; clearMsgId: string; at: string; until: number; by: string; done: boolean }
 const clearAsks = new Map<string, ClearAsk>()
@@ -1473,7 +1473,7 @@ function mainWallNoticeOwned(rule: 'main-wall-up' | 'main-wall-down', kind: stri
 }
 function onWallChange(prev: WallState | null, next: WallState | null): void {
   // 1.59.4 (WO-204 part 2): one line per transition (the WO-120 parking that used to log these is gone); what waits and what goes is M1's (lanes-main)
-  if (!prev?.walled && next?.walled) log('info', `usage wall: ${next.episode} (${next.kind ?? '?'}, since ${next.since}) — a person's message is the probe (WO-200); programs wait for the clear`)
+  if (!prev?.walled && next?.walled) log('info', `usage wall: ${next.episode} (${next.kind ?? '?'}, since ${next.since}) — any new item is a probe (WO-200; Joey TG 9090: nothing is held for a quota wall)`)
   // 1.59.8 (Chiron, 1.59.7 lab 20:31:23Z): a clear the keeper writes after its state had gone stale (prev not walled) gets its own line, so a later offer
   // lines up with it; a clear read at start (older than a minute) is not logged
   if (!prev?.walled && next && !next.walled && next.clearedMs != null && next.clearedMs !== prev?.clearedMs && Date.now() - next.clearedMs < 60_000)

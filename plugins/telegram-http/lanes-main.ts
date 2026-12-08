@@ -5,7 +5,7 @@
  *     The session registry can supply a missing gen. Its turn edges come from the main's hooks, and a dead pid ends it even without a hook.
  *     The main's wall is ITS record (PL4): an account-kind StopFailure walls it and starts a wall episode (wall_since); it leaves `walled` only on its
  *     own next hook event, and the episode ends at its next Stop. The lanes' wall (lanes.ts S.wall) is another record and never moves this one.
- *     The keeper's clear releases one program offer. A person's new message can probe the wall under WO-200.
+ *     The keeper's clear releases one program offer. Any new item (a person's message or a program's) can probe the wall (WO-200; Joey TG 9090).
  * M1. One record per item meant for the main: queued → offered(gen) → bound(gen, prompt_id) → done.
  *     The one rule: an item is done only when the turn it was bound to ends with Stop. How a turn that had no normal end ended decides the rest
  *     (WO-201, Chiron mesh-13184): a compaction inside it is no end (the turn goes on); no genuine model output after the item was bound (liveness.ts,
@@ -363,7 +363,8 @@ export function createMain(E: MainEnv) {
     const clear = wall?.walled ? null : wall?.clearedMs != null && wall.clearedMs >= refused ? wall.clearedMs : observed ?? null
     const probe = g?.state === 'walled' && (clear ?? 0) > Number(g.uw_clear_used ?? 0)
     const active = !!wall?.walled || (g?.state === 'walled' && !probe) || member() === 'walled'
-    const last = Math.max(wall?.lastWallMs ?? 0, refused)
+    // the pace of a probe counts from the latest refusal: the keeper's, a refused offer's, or the main's own StopFailure that walled this gen
+    const last = Math.max(wall?.lastWallMs ?? 0, refused, g?.state === 'walled' ? Date.parse(String(g?.wall_since ?? '')) || 0 : 0)
     return { active, person: active && personCanProbe(last || null), clear, probe }
   }
   const accountFailure = (reason: unknown): boolean => typeof reason === 'string' && reason.startsWith('stop_failure:') && ACCOUNT_WALL.has(reason.slice('stop_failure:'.length))
@@ -374,8 +375,10 @@ export function createMain(E: MainEnv) {
     if (!wall.active || probe) return true
     // A queued refusal from an older journal only carries its stop_failure reason.
     const refused = accountFailure(r.reason) || accountCut(r)
-    return wall.person && r.kind === 'joey' && !refused && !r.onsen_items?.some((ref: ItemRef) => ref.reason?.startsWith('usage_limit'))
-      && (!r.onsen_items || r.onsen_items.every((ref: ItemRef) => mayTakeItem(ref, 'usage_limit')))
+    // A fresh item can probe at the person's pace. A taken Item that this wall already
+    // refused waits for a clear, including when its refusal was recorded before this boot.
+    return wall.person && !refused && (!r.onsen_items || r.onsen_items.every((ref: ItemRef) =>
+      !ref.reason?.startsWith('usage_limit') && mayTakeItem(ref, 'usage_limit')))
   }
   /** WO-177 一: mainCanTake() for the live gen (false: no gen) */
   function mainCanTake(): boolean { const g = currentGen(); return !!g && canTake(g) }
@@ -430,7 +433,7 @@ export function createMain(E: MainEnv) {
     else if (o.batched) J().write('wake', id, 'no_wake', { reason: `batched: rides the next delivery to the main and never wakes it alone${batchWaitMs() ? ` (it leads one after ${Math.round(batchWaitMs() / 60_000)} min)` : ''}` })
     else if (!g || g.state !== 'idle') J().write('wake', id, 'no_wake', { reason: !g ? 'main gone: offered to the next gen' : g.state === 'in_turn' ? 'main in a turn: pulled at its next tool boundary or Stop' : `main ${g.state}` })
     else if (!canTake(g)) J().write('wake', id, 'no_wake', { reason: `main ${member()} (the status record): offered when the record says it can take it` })   // WO-177 一
-    if (kind !== 'digest') void pump(kind === 'joey' ? 'person' : undefined)
+    if (kind !== 'digest') void pump('person')                            // Joey TG 9090: every new item may probe a wall, not only Joey's
     return id
   }
   function resumeDelivered(id: string): boolean {
@@ -1242,7 +1245,14 @@ export function createMain(E: MainEnv) {
     takeEpoch++                                                             // 1.59.40: a handed-back row may be claimed again
     const pid = Number(b.pid) || 0
     const ev = String(b.event ?? '')
-    if (ev === 'SessionStart') return withMailbox(sessionStart(b, pid))
+    // 1.59.41 (Chiron #203365, WO-201 remeasure 12-05): main-hook.py sends a subagent's event as sub:true and nothing more (no source, no transcript_path,
+    // no prompt_id). A subagent's own auto-compaction fires a SessionStart: the 8 source-less SessionStarts on sandwich-master since 12-03 each came
+    // 0.1–0.5 s after a compaction of a subagent of the same session. Taken as the main's it re-registered the main's row: inside a watched turn
+    // 1.59.40's source==null pass kept the turn, but idle, or in a turn this daemon life did not watch, it dropped the row's transcript_path,
+    // prompt_id and cursor. It is the subagent's: like its other events a sign of life in an open turn, nothing when idle. (1.59.40's pass stays
+    // in sessionStart as a guard for a source-less SessionStart that is not marked sub.)
+    if (ev === 'SessionStart' && !b.sub) return withMailbox(sessionStart(b, pid))
+    if (ev === 'SessionStart') E.log('info', `lanes: SessionStart of a subagent (session ${b.session_id ?? '?'}, pid ${pid}): not the main's; a sign of life only (#203365)`)
     let g = currentGen()
     const heldStop = ev === 'StopHeld'
     // A held notification acknowledges only the matching open or provisionally interrupted turn.

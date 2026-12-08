@@ -76,17 +76,11 @@ test('WO-200 (b) human probes once at the 60-second boundary', async () => {
   expect(d.offers).toEqual([[item]])
 })
 
-test('WO-200 (c) program waits through a human probe and is offered once on clear', async () => {
-  const d = daemon(), call = d.add('peer', '5'), person = d.add('joey', '101')
+test('Joey TG 9090: a program item probes the wall itself, like a person\'s message (nothing is held for a quota wall)', async () => {
+  const d = daemon(), call = d.add('peer', '5')
   d.calls.set('5', 'accepted')
   await d.flush()
-  expect(d.offers).toEqual([[person]])
-  await d.hook('UserPromptSubmit', 'p', { dids: [person] })
-  expect((await d.hook('PostToolUse', 'p', { tool_name: 'Read' })).additionalContext).toBeUndefined()
-  await d.hook('Stop', 'p', { phase: 'final' }); await d.flush()
-  expect(d.offers).toEqual([[person]])
-  d.clear(); await d.flush(); await d.main.tick()
-  expect(d.offers).toEqual([[person], [call]])
+  expect(d.offers).toEqual([[call]])
 })
 
 test('WO-200 ordinary registration keeps an older handoff out of a prompt naming a human message', async () => {
@@ -103,30 +97,29 @@ test('WO-200 ordinary registration keeps an older handoff out of a prompt naming
   expect(d.journal.get('msg', handoff)?.state).toBe('offered')
 })
 
-test('WO-200 a human probe and a keeper clear each wake an overlapping offer pass', async () => {
-  for (const wake of ['person', 'clear']) {
+test('WO-200 a new item and a keeper clear each wake an offer pass (Joey TG 9090: the program item is the probe)', async () => {
+  for (const wake of ['item', 'clear']) {
     const d = daemon()
     d.calls.set('9', 'accepted')
     const program = d.add('peer', '9')
-    // The first pass is still in flight. No manual pump or timer drives the second delivery.
-    const expected = wake === 'person' ? d.add('joey', '109') : program
     if (wake === 'clear') d.clear()
     await Bun.sleep(0)
-    expect(d.offers).toEqual([[expected]])
+    expect(d.offers).toEqual([[program]])
   }
 })
 
-test('WO-200 a program item waits while the keeper reports a wall', async () => {
-  const d = daemon()
+test('Joey TG 9090: a program item waits only the probe pace of a fresh wall (a minute), then probes it', async () => {
+  const d = daemon(0)                                   // the keeper's wall was hit just now
   d.calls.set('9', 'accepted')
-  d.add('peer', '9')
-  setSystemTime(T + 3_600_001)
+  const item = d.add('peer', '9')
+  await d.flush()
+  expect(d.offers).toEqual([])                         // into a wall hit seconds ago it would only be eaten
+  setSystemTime(T + 61_000)
   await d.main.tick(); await d.flush()
-  expect(d.offers).toEqual([])
-  expect(d.requests).toEqual([])
+  expect(d.offers).toEqual([[item]])
 })
 
-test('WO-209 a walled gen without a keeper never spends a timed probe, even with a legacy deadline', async () => {
+test('WO-209 a walled gen without a keeper never spends a timed probe, even with a legacy deadline; its queued item probes it (Joey TG 9090)', async () => {
   const d = daemon()
   d.env.usageWall = () => null
   // Replay an M2 record from 1.59.5 whose scheduled probe is now overdue.
@@ -138,13 +131,9 @@ test('WO-209 a walled gen without a keeper never spends a timed probe, even with
   await d.flush()
   setSystemTime(T + 86_400_000)
   await d.main.tick(); await d.main.tick()
-  expect(d.offers).toEqual([])
-  expect(menuReads).toBe(0)
-  expect(d.requests).toEqual([])
-  expect(d.journal.get('msg', item)?.state).toBe('queued')
-  const person = d.add('joey', 'person')
-  await d.flush()
-  expect(d.offers).toEqual([[person]])
+  expect(d.offers).toEqual([[item]])                   // the item is the probe, once; no timer re-offers it
+  await d.main.tick(); await d.main.tick()
+  expect(d.offers).toEqual([[item]])
 })
 
 test('WO-200 a keeper clear in the same second releases a refused message', async () => {
@@ -224,10 +213,10 @@ test('WO-200 (f) final Call gets one thread line and only the open Call reaches 
   const d = daemon(300_000, 'walled', 'asker-thread')
   d.calls.set('5', 'failed'); d.calls.set('6', 'accepted')
   const stale = d.add('peer', '5'), open = d.add('peer', '6')
-  await d.flush()
-  expect(d.requests).toEqual([])
-  d.clear(); await d.flush(); await d.main.tick()
+  await d.flush()                                      // Joey TG 9090: the Calls are checked and the open one probes the wall now
   expect(d.offers).toEqual([[open]])
+  d.clear(); await d.flush(); await d.main.tick()
+  expect(d.offers).toEqual([[open]])                   // the clear does not offer it a second time
   expect(d.journal.get('msg', stale)).toMatchObject({ state: 'done', reason: 'call_already_final' })
   expect(d.threadEvents).toEqual([expect.objectContaining({ thread: 'asker-thread', event: 'item', dedupe: 'waited-call:5:failed',
     item: expect.objectContaining({ id: 'waited-call:5:failed', kind: 'notice', text: '上限解除時這件已經是 failed，沒有交給主線' }) })])

@@ -2058,7 +2058,7 @@ export class OnsenClient {
         }
       }
     }
-    return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound }, why, joey)
+    return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound, via }, why, joey)
   }
   private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
     const began = performance.now(), signal = AbortSignal.timeout(timeoutMs)
@@ -2077,7 +2077,7 @@ export class OnsenClient {
   }
 
   /** the local answer: this daemon's spool (and its previous generation), messages with their edits applied */
-  private localHistory(o: { limit: number; since?: string; until?: string; q?: string; id?: string; telegramId?: string; chat?: string; cut?: number; inbound?: Set<string> }, why: string, joey: string): string {
+  private localHistory(o: { limit: number; since?: string; until?: string; q?: string; id?: string; telegramId?: string; chat?: string; cut?: number; inbound?: Set<string>; via?: 'tool' | 'hook' }, why: string, joey: string): string {
     const lines: SpoolLine[] = []
     for (const p of [this.spoolOld, this.spool]) {
       if (!existsSync(p)) continue
@@ -2112,7 +2112,9 @@ export class OnsenClient {
       const v = lineCache.get(chat)!
       return Number.isFinite(v) ? v : null
     }
-    const after = (m: any): boolean => { const l = lineAt(m.chat); return l == null || Date.parse(m.at) > l }
+    // Joey TG 9032 (12-06): /clear only means "do not load what comes attached by default". A line trims only what a hook puts back;
+    // the agent's own lookups (chat_history, by id) always reach everything, as Onsen 0.42.7 answers them.
+    const after = (m: any): boolean => { if (o.via !== 'hook') return true; const l = lineAt(m.chat); return l == null || Date.parse(m.at) > l }
     if (o.id) {
       const m = o.telegramId && o.chat ? byTg.get(`${o.chat}:${o.telegramId}`) : undefined
       if (m && !after(m) && ![...msgs.values()].some(x => x.chat === m.chat && after(x) && x.reply_to_client_msg_id != null && x.reply_to_client_msg_id === m.client_msg_id))
@@ -2131,7 +2133,7 @@ export class OnsenClient {
     })
     noteInbound(rows, o.inbound)                                                 // WO-148 lab: as Onsen's answer
     const cut = [...new Set(o.chat ? [o.chat] : inScope.map(m => m.chat))].map(c => lineAt(c)).filter((x): x is number => x != null)
-    const rl = cut.length ? `${restartHead(new Date(Math.max(...cut)).toISOString())}\n` : ''
+    const rl = o.via === 'hook' && cut.length ? `${restartHead(new Date(Math.max(...cut)).toISOString())}\n` : ''
     return `${head}\n${rl}${formatList(rows, all.length, joey, cutAt)}`
   }
 }
@@ -2193,7 +2195,8 @@ export function contextMessageLine(m: ContextMessage): string {
   return m.attachments?.length ? line + '｜附件：' + attachmentNames(m.attachments) : line
 }
 /** step 2 (WO-142): the line at the top of a list the restart line cut */
-export function restartHead(at: unknown): string { return `Joey 在 ${whenUtc(at)} 叫你重新開始：線之前的對話不顯示（他引用的那則照樣看得到）` }
+/** Chiron #204724 / Joey TG 9032: the line only trims what a hook puts back at session start; the agent's own lookups reach everything */
+export function restartHead(at: unknown): string { return `Joey 在 ${whenUtc(at)} 叫你重新開始：這次開機沒附上那之前的對話；要看，用 chat_history 自己查（查得到全部）` }
 /** step 2: an id lookup of a message before the line */
 export function behindLine(at: unknown): string { return `這一則在 Joey 叫你重新開始（${whenUtc(at)}）之前，看不到` }
 /** the list: rows newest first as the API gives them, shown oldest first */

@@ -603,6 +603,35 @@ test('a /clear queued with other messages (no readable label) still gets Esc aft
   expect(f.keys).toEqual(['/clear', 'Enter', 'Escape'])
 })
 
+test('Joey TG 9023: a /clear overtaken after Esc by a queued background notification gets Esc again at once', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  f.ctx.send = cmd => enqueue(f, cmd)
+  let n = 0
+  f.ctx.press = k => {
+    if (k !== 'Escape') return
+    if (++n === 1) {
+      // Nestor 12-06 07:09: the turn ended, but the task notification queued ahead of /clear started a new one.
+      const at = new Date(Date.now() + 20).toISOString()
+      appendFileSync(f.path, JSON.stringify({ type: 'user', sessionId: 'main', timestamp: at, message: { content: '<task-notification>done</task-notification>' } }) + '\n')
+      appendFileSync(f.path, JSON.stringify({ type: 'api-request', sessionId: 'main', timestamp: at }) + '\n')
+    } else clearInto(f)
+  }
+  const started = Date.now()
+  expect(await f.ctl.command('/clear', async () => {})).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter', 'Escape', 'Escape'])
+  expect(Date.now() - started).toBeLessThan(600) // well inside one verify window, not after it
+})
+
+test('after Esc, no second Esc unless the old conversation really took another request', async () => {
+  const f = setup()
+  f.ctx.busy = true
+  f.ctx.send = cmd => enqueue(f, cmd)
+  const result = await f.ctl.command('/clear', async () => {})
+  expect(result).not.toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter', 'Escape'])
+})
+
 test('/effort runs in a running turn at once; /codex:setup still waits for the turn with its button', async () => {
   for (const [command, output] of [['/effort high', 'Set effort level to high'], ['/codex:setup --enable-review-gate', 'Review gate enabled']]) {
     const f = setup(); f.ctx.busy = true
@@ -730,7 +759,7 @@ test('a main that comes back booting (pane not tied yet, startup screen) is wait
 })
 
 // ---- the model the main is on (Joey TG 8800, 12-01) ----
-import { modelStatusLines, childrenLine, whenTaipei, type ObservedModel } from './model-control.ts'
+import { modelStatusLines, whenTaipei, type ObservedModel } from './model-control.ts'
 
 const answer = (f: ReturnType<typeof setup>, model: string, at: number, more: Record<string, unknown> = {}) =>
   appendFileSync(join(f.path, '..', f.ctx.sessionId + '.jsonl'), JSON.stringify({ sessionId: f.ctx.sessionId, type: 'assistant', timestamp: new Date(at).toISOString(), message: { model, content: [] }, ...more }) + '\n')
@@ -806,21 +835,17 @@ test('the picker lines say how the model is known, the manifest when it differs,
   expect(modelStatusLines(o('reply', 'claude-opus-5-5'), 'claude-fable-5-2[1m]', [], now)).toBe(
     '目前模型：`claude-opus-5-5`（最近一則回話用的，23:08）\n⚠️ 設定檔記的是 `claude-fable-5-2[1m]`，跟實際在跑的不一樣；下次重開會用設定檔的。\n')
   expect(modelStatusLines(o('reply'), 'claude-fable-5-2[1m]', [], now)).not.toContain('設定檔')
-  expect(modelStatusLines(o('reply'), null, ['claude-fable-5-2', 'claude-opus-5-5', 'claude-opus-5-5'], now)).toBe(
-    '目前模型：`claude-fable-5-2`（最近一則回話用的，23:08）\n' +
-    '開著的子 agent：1 支 `claude-fable-5-2`、2 支 `claude-opus-5-5`。⚠️ 其中 2 支不是主對話的模型：換模型不會改到已經開著的子 agent，要它們換得請它把那幾支停掉重開。\n')
-  expect(childrenLine(['claude-fable-5-2'], 'claude-fable-5-2')).toBe('開著的子 agent：1 支 `claude-fable-5-2`。\n')
-  expect(childrenLine([], 'claude-fable-5-2')).toBe('')
+  // Joey TG 9078 (12-07): /model is the main's alone; open sub-agents are not listed
+  expect(modelStatusLines(o('reply'), null, ['claude-fable-5-2', 'claude-opus-5-5', 'claude-opus-5-5'], now)).toBe('目前模型：`claude-fable-5-2`（最近一則回話用的，23:08）\n')
   expect(whenTaipei(Date.UTC(2026, 10, 28, 14, 21, 45), now)).toBe('11-28 22:21')
   expect(whenTaipei(Date.UTC(2026, 11, 1, 16, 5, 0), Date.UTC(2026, 11, 1, 16, 6, 0))).toBe('00:05')
 })
 
-test('a switch receipt names the sub-agents that stay on another model; the picker status lists them', async () => {
+test('Joey TG 9078: a switch receipt is about the main only, whatever models its open sub-agents run', async () => {
   const f = setup()
   ;(f.ctl as any).io.children = () => ['claude-opus-5-5', 'claude-opus-5-5']
   f.ctx.send = () => f.record('Fable 5.2')
-  expect(await f.ctl.command('/model claude-fable-5-2', async () => {})).toBe(
-    '✅ 主對話已切換為 claude-fable-5-2\n開著的子 agent：2 支 `claude-opus-5-5`。⚠️ 其中 2 支不是主對話的模型：換模型不會改到已經開著的子 agent，要它們換得請它把那幾支停掉重開。')
+  expect(await f.ctl.command('/model claude-fable-5-2', async () => {})).toBe('✅ 主對話已切換為 claude-fable-5-2')
   expect(f.ctl.status()).toMatchObject({ observed: { id: 'claude-fable-5-2' }, desired: 'claude-fable-5-2', children: ['claude-opus-5-5', 'claude-opus-5-5'] })
   ;(f.ctl as any).io.children = () => ['claude-fable-5-2']   // all on the new model: nothing to add
   f.ctx.send = () => f.record('Fable 5.2', new Date(Date.now() + 50))

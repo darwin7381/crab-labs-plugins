@@ -160,7 +160,7 @@ test('4. /clear: typed on the pane; ONE message: 「不要讓它看到之前的�
   expect((await hand(clearDaemon, cmd(2003, '/clear', { sent_at: t0 }), 3)).json.handled_here).toBe(true)
   expect(await until(() => made('k', x => x.options?.[0]?.id === 'line').length === 1, 8000)).toBe(true)
   const a = made('k', x => x.options?.[0]?.id === 'line')[0]!
-  expect(a).toMatchObject({ source: 'menu', menu_kind: 'other', options: [{ id: 'line', label: '不要讓它看到之前的' }], assignees: ['joey'] })
+  expect(a).toMatchObject({ source: 'menu', menu_kind: 'other', options: [{ id: 'line', label: '開機不再附上之前的對話' }], assignees: ['joey'] })
   // Chiron's rule 18:48Z point 2 (lab round 5 on 1.58.29): the reply sentence is the Action's body; no Onsen message for it
   expect(a.body).toEqual({ format: 'markdown', text: expect.stringContaining('主對話已清除') })
   expect(a.body.text.endsWith('。它還查得到之前的對話。')).toBe(true)

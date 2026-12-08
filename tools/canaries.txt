@@ -66,7 +66,7 @@ plugins/telegram-http/lanes.ts::export function mainChatBlock(
 plugins/telegram-http/server.ts::mainChat: (a, o) => onsen ? onsen.queryHistory(a, 'hook', o)
 plugins/telegram-http/lanes-boundary.ts::export const BOUNDARY_LOOK_LINE
 plugins/telegram-http/lanes.ts::async function mainSameMatterGate(
-plugins/telegram-http/lanes.ts::{ const g = await mainSameMatterGate(tok, lane, 'reply_agent', a); if (g) return g }
+plugins/telegram-http/lanes.ts::{ const g = await mainSameMatterGate(tok, lane, 'reply_agent', a); if (g) return blocked(g) }
 plugins/telegram-http/lanes.ts::{ const g = await mainSameMatterGate(tok, lane, name, a); if (g) return g }
 plugins/telegram-http/lanes-boundary.ts::export function mainSameMatterRefusal(
 plugins/telegram-http/lanes.ts::&& !tok.sameRefused?.length && !tok.mailHandoffWarned
@@ -390,7 +390,8 @@ plugins/telegram-http/liveness.ts::export function genuineAssistantAfterFile(pat
 plugins/telegram-http/lanes.ts::function mainCannotAct(): boolean
 # WO-200 (1.59.2): a person's message reaches a walled main; a refused one is reported blocked; a delayed Call is checked against Onsen first
 plugins/telegram-http/lanes-main.ts::function wallDelivery(
-plugins/telegram-http/lanes-main.ts::return wall.person && r.kind === 'joey' && !refused
+# 1.59.45 (Joey TG 9090): any item not yet refused by the wall probes it, not only a person's
+plugins/telegram-http/lanes-main.ts::return wall.person && !refused && (!r.onsen_items
 plugins/telegram-http/lanes-main.ts::if (wake === 'interruption' || wake === 'resume-ready' || wake === 'wall-clear' || (wake === 'person' && wallDelivery().person)) pumpPending = true
 # WO-204 part 2 (1.59.4)
 plugins/telegram-http/lanes-main.ts::ready.filter(r => (!heldCut(r) || releasedCut(r))
@@ -439,3 +440,5 @@ plugins/telegram-http/fleet-launch.ts::export function
 plugins/telegram-http/lanes-main.ts::(b.source === 'startup' || b.source == null) && Number(same.pid) === pid
 plugins/telegram-http/lanes-main.ts::const handedBack = new Map<string, string>()
 plugins/telegram-http/lanes-hooks/main-hook.py::if ev == 'SessionStart' and not p.get('source'):
+# 1.59.41 (Chiron #203365): a subagent's SessionStart is not the main's
+plugins/telegram-http/lanes-main.ts::if (ev === 'SessionStart' && !b.sub) return withMailbox(sessionStart(b, pid))

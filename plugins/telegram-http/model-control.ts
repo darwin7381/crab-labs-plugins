@@ -3,7 +3,7 @@ import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption 
 import type { StopCommand } from './lanes-main.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
-import { MainModelTranscript, controlOutput, lastAnswerModel, matchesModel, modelReceipt, nextMainRequest, selection, submittedQueue, validModel, type Selection } from './model-transcript.ts'
+import { MainModelTranscript, controlOutput, lastAnswerModel, matchesModel, modelReceipt, nextMainRequest, requestSince, selection, submittedQueue, validModel, type Selection } from './model-transcript.ts'
 import { transcriptMark, type Mark } from './transcript-lines.ts'
 
 // writable: the input box takes a new message without joining a queue of other messages.
@@ -25,6 +25,8 @@ const noPane = '找不到唯一的主對話 tmux pane'
 // While Claude Code swaps the session (/clear) the registration changes hands: for this long an unidentified
 // or absent main says nothing about a command that was just typed.
 const REGISTRATION_SETTLE_MS = 5000
+const ESC_AGAIN_MS = 1500 // after an Esc, wait this long before deciding something else took the turn
+const ESC_AGAIN_MAX = 10
 
 /** The model the main is on, with the newest evidence for it (Joey TG 8800: the picker named the last /model
  *  record while every answer came from another model). reply: its newest answer was made with it. command, launch:
@@ -43,19 +45,9 @@ export function whenTaipei(at: number, now = Date.now()): string {
   return day(at) === day(now) ? time : day(at).slice(5) + ' ' + time
 }
 
-/** The sub-agents still open under the main, by the model each one last answered with. A model switch does not
- *  reach a sub-agent that is already open (12-01: 三明治's two stayed on Opus 5.5 after its main went back to Fable). */
-export function childrenLine(children: string[], current: string): string {
-  if (!children.length) return ''
-  const counts = new Map<string, number>()
-  for (const m of children) counts.set(m, (counts.get(m) ?? 0) + 1)
-  const other = children.filter(m => bare(m) !== bare(current)).length
-  return '開著的子 agent：' + [...counts].map(([m, n]) => n + ' 支 `' + m + '`').join('、') +
-    (other ? '。⚠️ 其中 ' + other + ' 支不是主對話的模型：換模型不會改到已經開著的子 agent，要它們換得請它把那幾支停掉重開。' : '。') + '\n'
-}
-
-/** What the picker says under its heading: the model the main is on and how that is known, the manifest when it
- *  says something else, and the open sub-agents. */
+/** What the picker says under its heading: the model the main is on and how that is known, and the manifest when it
+ *  says something else. Joey TG 9078 (12-07): /model is the main's alone; a sub-agent's model is the main's choice when it
+ *  opens one, so the picker no longer lists sub-agents or asks for them to be restarted. */
 export function modelStatusLines(observed: ObservedModel | null, desired: string | null, children: string[], now = Date.now()): string {
   if (!observed) return '目前模型：讀不到（主對話沒有登記，或它還沒有回過話）\n'
   const how = observed.source === 'reply' ? '最近一則回話用的，' + whenTaipei(observed.answered ?? observed.at, now)
@@ -63,8 +55,7 @@ export function modelStatusLines(observed: ObservedModel | null, desired: string
     : whenTaipei(observed.at, now) + ' 啟動時指定的，之後還沒有回話'
   const differs = desired && !matchesModel(bare(desired), { ...observed, id: bare(observed.id) })
   return '目前模型：`' + observed.id + '`（' + how + '）\n' +
-    (differs ? '⚠️ 設定檔記的是 `' + desired + '`，跟實際在跑的不一樣；下次重開會用設定檔的。\n' : '') +
-    childrenLine(children, observed.id)
+    (differs ? '⚠️ 設定檔記的是 `' + desired + '`，跟實際在跑的不一樣；下次重開會用設定檔的。\n' : '')
 }
 const stopLabel = /^Stop and wait for (?:the )?limit to reset\.?$/i
 
@@ -540,7 +531,7 @@ export class MainModelControl {
       if (!queued) await this.io.type(target.id, command)
       typed = true
       if (attempt) { attempt.typed = true; attempt.typedMain = submittedMain }
-      let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false, resubmitted = false, unsettledUntil = 0
+      let deadline = sentAt + this.io.verifyMs, answered = false, sentNow = false, resubmitted = false, unsettledUntil = 0, escAt = 0, escapes = 0
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
         if ('reason' in next) {
@@ -601,6 +592,7 @@ export class MainModelControl {
             sentNow = true
             if (attempt?.queue) attempt.queue.sentNow = true
             await this.io.key(target.id, 'Escape')
+            escAt = Date.now()
             deadline = Date.now() + this.io.verifyMs
           } else {
             if (!wait.requested) deadline = Math.max(deadline, Math.min(timeout, Date.now() + this.io.verifyMs))
@@ -614,9 +606,19 @@ export class MainModelControl {
               sentNow = true
               if (attempt?.queue) attempt.queue.sentNow = true
               await this.io.key(target.id, 'Escape') // ctrl+x ctrl+s does not release a queued command (2.1.332)
+              escAt = Date.now()
               deadline = Date.now() + this.io.verifyMs
             }
           }
+        } else if (ownsInput && sentNow && escAt && same && live.kind === 'busy' && escapes < ESC_AGAIN_MAX && Date.now() < timeout &&
+            Date.now() - escAt >= Math.min(ESC_AGAIN_MS, this.io.verifyMs / 3) && requestSince(now.transcript, now.sessionId, escAt)) {
+          // Joey TG 9023 (Nestor 12-06 07:09): Esc ended the turn, but a background-task notification queued ahead
+          // of our /clear started a new turn and the /clear waited 48 s behind it. The old conversation taking
+          // another request means ours has not run: Esc again until it does.
+          escapes++
+          await this.io.key(target.id, 'Escape')
+          escAt = Date.now()
+          deadline = Date.now() + this.io.verifyMs
         } else if (ownsInput && (same || model !== null) && live.kind === 'confirm') {
           const correct = (s: Pane) => {
             if (s.kind !== 'confirm') return false
@@ -713,13 +715,10 @@ export class MainModelControl {
       }
       if (result?.startsWith('✅')) {
         const main = this.io.main(), done = /^✅ 主對話已切換為 (\S+)$/.exec(result)?.[1]
-        let open = ''
         if (done && main && main !== 'unidentified') {
           this.switched = { pid: main.pid, model: { ...(selection(done) ?? { id: done, default: false }), at: Date.now(), source: 'command' } }
-          const children = this.openChildren(main)
-          if (children.some(m => bare(m) !== bare(done))) open = '\n' + childrenLine(children, done).trimEnd()
         }
-        return result + note + (writeError === null ? '' : '（設定檔沒寫進去：' + writeError + '，重開後會回到原本的模型）') + open
+        return result + note + (writeError === null ? '' : '（設定檔沒寫進去：' + writeError + '，重開後會回到原本的模型）')
       }
       const reason = result === null ? '主對話等了 ' + waited(this.io.idleMs) + '都沒起來' : failureReason(result)
       if (writeError !== null) return '沒換成：設定檔寫不進去（' + writeError + '），也沒辦法直接換：' + reason + note

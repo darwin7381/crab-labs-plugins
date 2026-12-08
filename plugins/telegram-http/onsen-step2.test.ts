@@ -185,7 +185,7 @@ describe('chat_history shows the line', () => {
     const out = await c.queryHistory({})
     const ls = out.split('\n')
     expect(ls[0]).toBe(restartHead(new Date((T0 + 12) * 1000 + 300).toISOString()))
-    expect(ls[0]).toMatch(/^Joey 在 \d\d-\d\d \d\d:\d\dZ 叫你重新開始：線之前的對話不顯示（他引用的那則照樣看得到）$/)
+    expect(ls[0]).toMatch(/^Joey 在 \d\d-\d\d \d\d:\d\dZ 叫你重新開始：這次開機沒附上那之前的對話；要看，用 chat_history 自己查（查得到全部）$/)
     expect(out).toContain('線之後 Joey 說的'); expect(out).not.toContain('線之前 main 回的'); expect(out).not.toContain('/clear')
     expect(ls.at(-1)).toBe('共 2 則，顯示 2 則')
     const [reason, hint] = (await c.queryHistory({ id: 'tg:11' })).split('\n')
@@ -197,18 +197,20 @@ describe('chat_history shows the line', () => {
     const back = await c.queryHistory({})
     expect(back.split('\n')[0]).not.toContain('叫你重新開始'); expect(back).toContain('線之前 main 回的')
   })
-  test('the local spool (Onsen silent) respects the line this daemon drew the same way', async () => {
+  test('the local spool (Onsen silent): a hook read respects the line this daemon drew the same way', async () => {
     const { o, c, line } = await seeded()
     o.st.down = true
-    const out = await c.queryHistory({})
+    const out = await c.queryHistory({}, 'hook')
     const ls = out.split('\n')
     expect(ls[0]).toContain('本機暫存')
     expect(ls[1]).toBe(restartHead(new Date((T0 + 12) * 1000 + 300).toISOString()))
     expect(out).toContain('線之後 Joey 說的'); expect(out).toContain('回你線之前那則')
     expect(out).not.toContain('線之前 main 回的'); expect(out).not.toContain('｜/clear')
     expect(ls.at(-1)).toBe('共 2 則，顯示 2 則')
-    const one = await c.queryHistory({ id: 'tg:11' })
-    expect(one.split('\n')[1]).toBe(behindLine(new Date((T0 + 12) * 1000 + 300).toISOString()))
+    // Joey TG 9032 (12-06): the agent's own lookups are never cut by the line
+    const mine = await c.queryHistory({})
+    expect(mine).toContain('線之前 main 回的'); expect(mine).not.toContain('叫你重新開始')
+    expect(await c.queryHistory({ id: 'tg:11' })).toContain('線之前 main 回的')
     expect(await c.queryHistory({ id: 'tg:10' })).toContain('線之前 Joey 說的')
     await c.liftLine({ chat: JOEY, lineId: line!.id, clientMsgId: 12, by: `tg:${JOEY}` })   // Onsen down: lifted locally at once (and queued)
     const back = await c.queryHistory({})
