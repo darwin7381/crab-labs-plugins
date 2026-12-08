@@ -36,7 +36,8 @@
 //   "launch": { "claude_bin", "plugin_dir", "lanes": true|false, "lanes_agent", "channels": [...], "disallowed_tools": [...],
 //               "skip_permissions", "extra_args": [...], "env": {...}, "telemetry", "machine_defaults", "next_args_file", "fresh_marker", "state_file" }
 
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { randomUUID } from 'crypto'
 import { homedir, hostname, tmpdir } from 'os'
 import { basename, dirname, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
@@ -74,6 +75,88 @@ export function readManifest(path: string): Manifest {
   let text: string
   try { text = readFileSync(path, 'utf8') } catch (e) { throw new Error(`cannot read manifest ${path}: ${e instanceof Error ? e.message : e}`) }
   try { return JSON.parse(text) } catch (e) { throw new Error(`manifest ${path} is not JSON: ${e instanceof Error ? e.message : e}`) }
+}
+
+const agentId = (m: Manifest, path: string) => m.name || basename(dirname(path))
+
+export function pinFile(agent: string, home = homedir()): string {
+  if (!agent || basename(agent) !== agent || agent === '.' || agent === '..' || agent.includes('\0')) throw new Error('invalid agent id in manifest')
+  return resolve(home, '.claude', 'fleet-pins', agent + '.json')
+}
+
+/** Publish a complete {} only if the name is free. An executor may replace the pin at any time. */
+export function ensurePinFile(path: string): void {
+  const dir = dirname(path)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const st = lstatSync(dir)
+  if (!st.isDirectory()) throw new Error(`pin directory is not a directory: ${dir}`)
+  if ((st.mode & 0o777) !== 0o700) chmodSync(dir, 0o700)
+  const existing = lstatSync(path, { throwIfNoEntry: false })
+  if (existing) {
+    if (!existing.isFile()) throw new Error(`pin is not a regular file: ${path}`)
+    return
+  }
+  const tmp = join(dir, `.${randomUUID()}.tmp`)
+  const fd = openSync(tmp, 'wx', 0o600)
+  try {
+    writeFileSync(fd, '{}')
+    // rename would overwrite a pin installed since the lstat. link is atomic and refuses to replace it.
+    try { linkSync(tmp, path) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e }
+  } finally { closeSync(fd); unlinkSync(tmp) }
+}
+
+const missingManifestLogged = new Set<string>()
+
+/** A lane name can be shorter than the manifest name. Use it only to disambiguate a shared workspace. */
+export function prepareWorkspacePin(workspace: string, hint?: string, home = homedir(), log: (s: string) => void = console.error): string | undefined {
+  const dir = resolve(workspace)
+  const candidates = manifestsIn(dir).map(path => {
+    const m = readManifest(path)
+    return { id: agentId(m, path), tmux: m.tmux_session }
+  })
+  const matches = candidates.filter(c => hint && (c.id === hint || c.tmux === hint))
+  const selected = candidates.length === 1 ? candidates : matches.length ? matches : candidates.filter(c => c.id.replace(/^claude-/, '') === hint)
+  if (selected.length !== 1) {
+    if (!missingManifestLogged.has(dir)) {
+      log(`fleet-pins: ${candidates.length ? 'ambiguous manifests' : 'no manifest'} in ${dir}; launching without an account pin`)
+      missingManifestLogged.add(dir)
+    }
+    return
+  }
+  const path = pinFile(selected[0].id, home)
+  ensurePinFile(path)
+  return path
+}
+
+/** Claude accepts one --settings. Load the generated lane hooks as a session plugin when that slot holds a pin. */
+export function hookPlugin(settings: string, dry = false): string {
+  const plugin = join(dirname(settings), basename(settings, '-settings.json') + '-hooks')
+  if (dry) return plugin
+  const { hooks = {}, env } = JSON.parse(readFileSync(settings, 'utf8'))
+  // main-settings also supplies LANES_AGENT to its hooks (notably memory-commit-hook.py).
+  if (env?.LANES_AGENT) {
+    for (const groups of Object.values(hooks) as { hooks: { type: string; command: string }[] }[][]) {
+      for (const group of groups) for (const h of group.hooks) {
+        if (h.type === 'command') h.command = `LANES_AGENT=${shq(env.LANES_AGENT)} ${h.command}`
+      }
+    }
+  }
+  const file = join(plugin, 'hooks', 'hooks.json')
+  const text = JSON.stringify({ hooks }, null, 2)
+  if (readTrim(file) !== text) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    const tmp = `${file}.${randomUUID()}.tmp`
+    try { writeFileSync(tmp, text + '\n', { mode: 0o600 }); renameSync(tmp, file) } finally { rmSync(tmp, { force: true }) }
+  }
+  return plugin
+}
+
+/** Also accepts the session arguments produced by an older copy of lanes-launch. */
+export function mainPinArgs(sessionArgs: string[], settings: string, pin: string, dry = false): string[] {
+  if (sessionArgs[0] === '--settings' && sessionArgs[1] === settings) {
+    return ['--plugin-dir', hookPlugin(settings, dry), '--settings', pin, ...sessionArgs.slice(2)]
+  }
+  return ['--settings', pin, ...sessionArgs]
 }
 
 /** the tmux session; a manifest without one is not a tmux claude agent (Pattern C launchd bridges) */
@@ -340,7 +423,7 @@ export async function chooseSession(si: SessionInput): Promise<SessionChoice> {
 
   if (si.lanesOn) {
     if (extra.some(sessionFlag)) { warnings.push(`lanes choose the session: dropped ${extra.filter(sessionFlag).join(' ')} from ${si.nextArgsFile}`); extra = dropSessionFlags(extra); base.extra = extra }
-    const o: Record<string, unknown> = { workspace: si.workspace, agent: si.lanesAgent, session: nextId, fresh: !!fresh, home: si.home, ...(si.newId ? { newId: si.newId } : {}) }
+    const o: Record<string, unknown> = { workspace: si.workspace, agent: si.lanesAgent, session: nextId, fresh: !!fresh, home: si.home, pinManagedByFleet: true, ...(si.newId ? { newId: si.newId } : {}) }
     try {
       const mod = await loadLanes(si.pluginDir)
       const r = si.dry ? dryLanes(mod, o, lanesDir) : mod.launchMain(o)
@@ -419,7 +502,8 @@ export async function buildLaunch(manifestPath: string, o: BuildOpts = {}): Prom
   const L = m.launch ?? {}
   const notes: string[] = []
   const tmux = sessionOf(m, path)
-  const name = m.name || basename(dirname(path))
+  const name = agentId(m, path)
+  const pin = pinFile(name, home)
   const short = name.replace(/^claude-/, '')
   const parsed = m.claude_command ? parseClaudeCommand(m.claude_command) : undefined
   if (parsed?.dropped.length) notes.push(`dropped from claude_command: ${parsed.dropped.join(' ')}`)
@@ -482,6 +566,7 @@ export async function buildLaunch(manifestPath: string, o: BuildOpts = {}): Prom
   const freshMarker = L.fresh_marker ?? (channelBot ? '/tmp/channel-bot-fresh' : undefined)
   const stateFile = stateFileOf(m, workspace, home)
 
+  if (!o.dry) ensurePinFile(pin)
   const session = await chooseSession({
     workspace, home, env, lanesOn, lanesWhy, pluginDir: plugin.dir, lanesAgent, nextArgsFile, freshMarker,
     dry: !!o.dry, consume: !!o.consume && !o.dry, newId: o.newId, now: o.now,
@@ -501,17 +586,30 @@ export async function buildLaunch(manifestPath: string, o: BuildOpts = {}): Prom
   // argv
   const disallowed = L.disallowed_tools ?? parsed?.disallowed ?? DEFAULT_DISALLOWED
   const skip = L.skip_permissions ?? (parsed ? parsed.skipPermissions : true)
+  // A keeper may already supply this pin. A different custom settings source cannot silently replace it.
+  const extras = (words: string[]): string[] => {
+    const out: string[] = []
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i]
+      if (word === '--settings' || word.startsWith('--settings=')) {
+        if ((word === '--settings' ? words[++i] : word.slice('--settings='.length)) !== pin) {
+          throw new Error('custom --settings conflicts with the manifest account pin')
+        }
+      } else out.push(word)
+    }
+    return out
+  }
   const argv = [
     L.claude_bin ?? parsed?.bin ?? 'claude',
     ...channels.flatMap(c => ['--channels', c]),
     ...(disallowed.length ? ['--disallowedTools', ...disallowed] : []),
     ...(skip ? ['--dangerously-skip-permissions'] : []),
-    ...(parsed?.extra ?? []),
-    ...machine.args,
-    ...(L.extra_args ?? []),
+    ...extras(parsed?.extra ?? []),
+    ...extras(machine.args),
+    ...extras(L.extra_args ?? []),
     ...(model ? ['--model', model] : []),
-    ...session.args,
-    ...session.extra,
+    ...mainPinArgs(session.args, join(lanesDir, 'main-settings.json'), pin, o.dry),
+    ...extras(session.extra),
   ]
   return {
     manifest: path, name, tmux_session: tmux, workspace, host: o.host ?? hostname(), platform: o.platform ?? process.platform,
@@ -657,13 +755,14 @@ export async function startAgent(manifestPath: string, o: StartOpts = {}): Promi
   const path = resolve(manifestPath)
   const m = readManifest(path)
   const session = sessionOf(m, path)
-  const name = m.name || basename(dirname(path))
+  const name = agentId(m, path)
   let snapshot: string | undefined
 
   if (tm('has-session', '-t', `=${session}`).code === 0) {
     const cmd = tm('list-panes', '-t', `=${session}:`, '-F', '#{pane_current_command}').stdout.split('\n')[0]?.trim() ?? ''
     if (!SHELLS.has(cmd) && !o.replace) return { ok: false, reason: `tmux session ${session} is running ${cmd || 'something'}; pass --replace to restart it` }
     const home = o.home ?? homedir()
+    ensurePinFile(pinFile(name, home)) // a pin error must leave the running pane intact
     const dir = o.snapshotDir ?? join(dirname(stateFileOf(m, workspaceOf(m, path, home), home)), 'crashes')
     try {
       mkdirSync(dir, { recursive: true })
@@ -794,7 +893,8 @@ export function argvGroups(argv: string[]): string[] {
   return out
 }
 
-export type ArgvVerdict = 'same' | 'same (order)' | 'session only' | 'differs'
+export const PIN_NEXT_START = 'same except --settings (takes effect at next start)'
+export type ArgvVerdict = 'same' | 'same (order)' | typeof PIN_NEXT_START | 'session only' | 'differs'
 
 function multisetMinus(a: string[], b: string[]): string[] {
   const left = [...b], out: string[] = []
@@ -818,6 +918,15 @@ export function compareArgv(newArgv: string[], liveArgv: string[]): { verdict: A
     onlyNew = onlyNew.filter(g => g !== sn); onlyLive = onlyLive.filter(g => g !== sl)
   }
   if (!onlyNew.length && !onlyLive.length) return { verdict: 'same (order)', only_new: [], only_live: [], notes }
+  const pins = onlyNew.filter(g => /^--settings .*\/\.claude\/fleet-pins\/[^/]+\.json$/.test(g))
+  if (pins.length === 1 && !gb.some(g => g === pins[0])) {
+    const other = onlyNew.filter(g => g !== pins[0])
+    // Before pins, the same generated hooks occupied --settings themselves.
+    const oldHooks = other.length === 1 && other[0].match(/^--plugin-dir (.+)\/main-hooks$/)
+    if ((!other.length && !onlyLive.length) || (oldHooks && onlyLive.length === 1 && onlyLive[0] === `--settings ${oldHooks[1]}/main-settings.json`)) {
+      return { verdict: PIN_NEXT_START, only_new: onlyNew, only_live: onlyLive, notes }
+    }
+  }
   const isSess = (g: string) => sess.test(g)
   if (onlyNew.every(isSess) && onlyLive.every(isSess)) return { verdict: 'session only', only_new: onlyNew, only_live: onlyLive, notes }
   return { verdict: 'differs', only_new: onlyNew, only_live: onlyLive, notes }
@@ -897,7 +1006,7 @@ function listPanes(tmuxBin: string): Pane[] {
   return out
 }
 
-const MANIFEST_NAME = /^\.cc-agent(-[^/]*)?\.json$/
+const MANIFEST_NAME = /^\.cc-agent[^/]*\.json$/
 function manifestsIn(dir: string): string[] {
   try { return readdirSync(dir).filter(f => MANIFEST_NAME.test(f)).map(f => join(dir, f)) } catch { return [] }
 }
@@ -942,7 +1051,7 @@ export async function compareAll(o: { home?: string; manifests?: string[]; only?
   for (const mf of manifests) {
     let m: Manifest
     try { m = readManifest(mf) } catch (e) { rows.push({ name: basename(dirname(mf)), manifest: mf, status: 'error', notes: [String(e instanceof Error ? e.message : e)] }); continue }
-    const name = m.name || basename(dirname(mf))
+    const name = agentId(m, mf)
     const tmux = (m.tmux_session ?? '').trim()
     if (!tmux) { rows.push({ name, manifest: mf, status: 'skipped', notes: [`no tmux_session${m.managed_by ? ` (managed_by ${m.managed_by})` : ''}`] }); continue }
     covered.add(tmux)
@@ -992,9 +1101,9 @@ export function formatCompare(rows: CompareRow[], host = hostname()): string {
     for (const n of r.notes) out.push(`  note: ${n}`)
   }
   const count = (s: string) => rows.filter(r => r.status === s).length
-  const live = rows.filter(r => ['same', 'same (order)', 'session only', 'differs', 'error'].includes(r.status) && r.pid)
+  const live = rows.filter(r => ['same', 'same (order)', PIN_NEXT_START, 'session only', 'differs', 'error'].includes(r.status) && r.pid)
   const envDiff = rows.filter(r => r.env && r.env !== 'unreadable' && !r.env.same).length
-  out.push('', `summary: ${live.length} live with a manifest: same ${count('same')}, same (order) ${count('same (order)')}, session only ${count('session only')}, differs ${count('differs')}, error ${count('error')}; env differs ${envDiff}; no manifest ${count('no manifest')}; not running ${count('not running')}; skipped ${count('skipped')}`)
+  out.push('', `summary: ${live.length} live with a manifest: same ${count('same')}, same (order) ${count('same (order)')}, pin at next start ${count(PIN_NEXT_START)}, session only ${count('session only')}, differs ${count('differs')}, error ${count('error')}; env differs ${envDiff}; no manifest ${count('no manifest')}; not running ${count('not running')}; skipped ${count('skipped')}`)
   return out.join('\n')
 }
 

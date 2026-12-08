@@ -40,6 +40,19 @@ test('launchMain: the registered main (main-expected) is resumed when its transc
   expect(r.args.slice(2)).toEqual(['--resume', ids[0]]); expect(r.resume).toBe(true)
 })
 
+test('a wrapper and fleet-launch select the same pin and preserve the main hooks and session', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wrapper-')), manifest = join(dir, '.cc-agent-alt.json')
+  writeFileSync(manifest, JSON.stringify({ name: 'channel-bot', tmux_session: 'tg', launch: { lanes: true, lanes_agent: 'sonn' } }))
+  const r = launchMain({ workspace: dir, home, agent: 'sonn', newId: () => ids[0] })
+  const pin = join(home, '.claude', 'fleet-pins', 'channel-bot.json'), plugin = join(dir, '.lanes', 'main-hooks')
+  expect(r.args).toEqual(['--plugin-dir', plugin, '--settings', pin, '--session-id', ids[0]])
+  expect(readFileSync(pin, 'utf8')).toBe('{}')
+  const hooks = JSON.parse(readFileSync(join(plugin, 'hooks', 'hooks.json'), 'utf8')).hooks
+  expect(hooks.PostToolUse[1].hooks[0].command).toMatch(/^LANES_AGENT=sonn .*memory-commit-hook\.py$/)
+  const { buildLaunch } = await import('./fleet-launch.ts')
+  expect((await buildLaunch(manifest, { home, dry: true })).argv.slice(-6)).toEqual(r.args)
+})
+
 test('launchMain: /new (--fresh or the run/fresh marker, consumed) → a new id; /main renew → its id; an explicit --session wins over main-expected', () => {
   writeFileSync(join(ws, '.lanes', 'run', 'fresh'), '')
   const f = launchMain({ workspace: ws, home, newId })

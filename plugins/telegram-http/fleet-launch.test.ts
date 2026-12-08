@@ -7,7 +7,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawn, spawnSync } from 'child_process'
 import {
-  MARKETPLACE_PLUGIN, SELF, argvGroups, buildLaunch, chooseSession, compareAll, compareArgv, compareEnv, discoverManifests, findClaude, liveManagedEnv,
+  MARKETPLACE_PLUGIN, PIN_NEXT_START, SELF, argvGroups, buildLaunch, chooseSession, compareAll, compareArgv, compareEnv, discoverManifests, ensurePinFile, findClaude, formatCompare, liveManagedEnv, pinFile, prepareWorkspacePin,
   parseClaudeCommand, parseLstart, processStartEpoch, readMachineDefaults, shellLine, shellWords, staleCheck, startAgent, tmuxBinary, trustAction, trustWatch,
   type LaunchPlan,
 } from './fleet-launch.ts'
@@ -26,7 +26,7 @@ const tmp = (p: string) => realpathSync(mkdtempSync(join(tmpdir(), p)))
 function machine(conf?: string) {
   const home = tmp('fl-home-')
   const market = join(home, MARKETPLACE_PLUGIN)
-  mkdirSync(market, { recursive: true }); copyFileSync(REPO_LANES, join(market, 'lanes-launch.ts'))
+  mkdirSync(market, { recursive: true }); copyFileSync(REPO_LANES, join(market, 'lanes-launch.ts')); copyFileSync(SELF, join(market, 'fleet-launch.ts'))
   mkdirSync(join(home, '.claude'), { recursive: true })
   if (conf !== undefined) writeFileSync(join(home, '.claude', 'launch-defaults.conf'), conf)
   return { home, market }
@@ -47,6 +47,50 @@ function agent(home: string, name: string, manifest: (ws: string) => object, o: 
   return { ws, mf, proj }
 }
 const envOf = (p: LaunchPlan) => Object.fromEntries(p.env)
+const mainArgs = (home: string, ws: string, id: string) => ['--plugin-dir', join(ws, '.lanes', 'main-hooks'), '--settings', join(home, '.claude', 'fleet-pins', id + '.json')]
+
+test('pin initialization publishes {} privately, tightens the directory and leaves an existing file untouched', () => {
+  const { home } = machine()
+  const dir = join(home, '.claude', 'fleet-pins'), path = pinFile('claude-a', home)
+  mkdirSync(dir); chmodSync(dir, 0o755)
+  ensurePinFile(path)
+  expect(statSync(dir).mode & 0o777).toBe(0o700)
+  expect(statSync(path).mode & 0o777).toBe(0o600)
+  expect(readFileSync(path, 'utf8')).toBe('{}')
+  writeFileSync(path, '{"opaque":"executor fixture"}')
+  chmodSync(path, 0o000)
+  const before = statSync(path)
+  ensurePinFile(path)
+  expect(statSync(path)).toMatchObject({ mode: before.mode, mtimeMs: before.mtimeMs, ino: before.ino })
+  chmodSync(path, 0o600)
+  expect(readFileSync(path, 'utf8')).toBe('{"opaque":"executor fixture"}')
+  expect(readdirSync(dir)).toEqual(['claude-a.json'])
+  expect(() => pinFile('../another-agent', home)).toThrow()
+})
+
+test('workspace lookup uses manifest names, including variants and the directory fallback; missing or ambiguous owners never borrow a pin', () => {
+  const { home } = machine(), ws = tmp('shared-')
+  const logs: string[] = []
+  const lookup = (hint?: string) => prepareWorkspacePin(ws, hint, home, m => logs.push(m))
+  expect(lookup('alias')).toBeUndefined()
+  expect(lookup('alias')).toBeUndefined()
+  expect(logs).toHaveLength(1)
+  expect(existsSync(join(home, '.claude', 'fleet-pins'))).toBe(false)
+  writeFileSync(join(ws, '.cc-agent-primary.json'), '{}')
+  expect(lookup('alias')).toBe(pinFile(ws.split('/').pop()!, home))
+  writeFileSync(join(ws, '.cc-agent-alt.json'), JSON.stringify({ name: 'claude-b' }))
+  expect(lookup('b')).toBe(pinFile('claude-b', home))
+  expect(lookup('unknown')).toBeUndefined()
+})
+
+test('compare reports a missing pin separately, preserving real settings, binary and model differences', () => {
+  const a = ['claude', '--settings', '/h/.claude/fleet-pins/a.json', '--model', 'm']
+  expect(compareArgv(a, ['claude', '--model', 'm']).verdict).toBe(PIN_NEXT_START)
+  for (const live of [['claude', '--model', 'x'], ['other', '--model', 'm'], ['claude', '--settings', '/h/.claude/fleet-pins/b.json', '--model', 'm']]) {
+    expect(compareArgv(a, live).verdict).toBe('differs')
+  }
+  expect(formatCompare([{ name: 'a', status: PIN_NEXT_START, notes: [], pid: 1 }])).toContain('pin at next start 1')
+})
 const count = (xs: string[], x: string) => xs.filter(y => y === x).length
 /** every file under a directory: name → content + mtime */
 function snapshot(dir: string): Record<string, string> {
@@ -84,7 +128,7 @@ describe('command: the launch built from today\'s manifests', () => {
     const { ws, mf, proj } = agent(home, 'claude-athena', supervisorManifest(home, 'athena', 17643, 17664), { lanes: true, main: A, transcripts: [A] })
     const p = await buildLaunch(mf, { home, env: {} })
     expect(p.argv).toEqual(['claude', '--channels', TG, '--channels', IN, '--disallowedTools', 'AskUserQuestion', 'ExitPlanMode', '--dangerously-skip-permissions',
-      '--model', 'claude-opus-5-5', '--settings', join(ws, '.lanes', 'main-settings.json'), '--resume', A])
+      '--model', 'claude-opus-5-5', ...mainArgs(home, ws, 'claude-athena'), '--resume', A])
     expect(p.env.map(([k]) => k)).toEqual(['TELEGRAM_HTTP_PORT', 'AGENT_INBOX_PORT', 'DISABLE_AUTOUPDATER', 'CLAUDE_CODE_ENABLE_TELEMETRY', 'OTEL_METRICS_EXPORTER', 'OTEL_LOGS_EXPORTER', 'OTEL_EXPORTER_OTLP_LOGS_PROTOCOL', 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT'])
     expect(envOf(p)).toMatchObject({ TELEGRAM_HTTP_PORT: '17643', AGENT_INBOX_PORT: '17664', DISABLE_AUTOUPDATER: '1', OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'http://127.0.0.1:17643/v1/logs' })
     expect(envOf(p).AGENT_INBOX_HTTP_PORT).toBeUndefined()
@@ -96,7 +140,7 @@ describe('command: the launch built from today\'s manifests', () => {
     expect(existsSync(proj)).toBe(true)
     // the live supervisor argv puts the lanes args before --dangerously-skip-permissions and --model last: same options, another order
     const live = `claude --channels ${TG} --channels ${IN} --disallowedTools AskUserQuestion ExitPlanMode --settings ${ws}/.lanes/main-settings.json --resume ${A} --dangerously-skip-permissions --model claude-opus-5-5`.split(' ')
-    expect(compareArgv(p.argv, live).verdict).toBe('same (order)')
+    expect(compareArgv(p.argv, live).verdict).toBe(PIN_NEXT_START)
   })
 
   test('supervisor manifest without .lanes/enabled: lanes-launch still runs (it is in claude_command; the supervisor never gated it)', async () => {
@@ -121,7 +165,7 @@ describe('command: the launch built from today\'s manifests', () => {
     const p = await buildLaunch(mf, { home, env: {}, dry: true })
     expect(count(p.argv, '--model')).toBe(1)
     expect(p.argv).toEqual(['claude', '--channels', TG, '--channels', DC, '--channels', IN, '--disallowedTools', 'AskUserQuestion', 'ExitPlanMode',
-      '--dangerously-skip-permissions', '--model', 'claude-fable-5-2', '--settings', join(ws, '.lanes', 'main-settings.json'), '--resume', A])
+      '--dangerously-skip-permissions', '--model', 'claude-fable-5-2', ...mainArgs(home, ws, 'channel-bot'), '--resume', A])
     expect(p.model_source).toBe('manifest model_override')
     expect(envOf(p)).toMatchObject({ TELEGRAM_HTTP_PORT: '17631', DISCORD_HTTP_PORT: '17641', AGENT_INBOX_PORT: '17654', OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'http://127.0.0.1:17631/v1/logs' })
     expect(p.session.lanes.agent).toBe('sonn')
@@ -163,7 +207,7 @@ describe('command: the launch built from today\'s manifests', () => {
     expect(p.notes.join('\n')).toMatch(/agent_inbox port 17670 from claude_command/)
     // txmonster wrapper L56: … --dangerously-skip-permissions --model $MODEL $CONT $NEXT
     const live = `claude --channels ${TG} --channels ${IN} --disallowedTools AskUserQuestion ExitPlanMode --dangerously-skip-permissions --model claude-opus-5-5 --settings ${ws}/.lanes/main-settings.json --resume ${C}`.split(' ')
-    expect(compareArgv(p.argv, live).verdict).toBe('same')
+    expect(compareArgv(p.argv, live).verdict).toBe(PIN_NEXT_START)
   })
 
   test('a manifest with structured fields only (the corrected txmonster shape, no claude_command): channels from .channels, the defaults for the rest', async () => {
@@ -174,7 +218,7 @@ describe('command: the launch built from today\'s manifests', () => {
     }), { lanes: true, main: D, transcripts: [D] })
     const p = await buildLaunch(mf, { home, env: {}, dry: true })
     expect(p.argv).toEqual(['claude', '--channels', TG, '--channels', IN, '--disallowedTools', 'AskUserQuestion', 'ExitPlanMode', '--dangerously-skip-permissions',
-      '--model', 'claude-opus-5-5', '--settings', join(ws, '.lanes', 'main-settings.json'), '--resume', D])
+      '--model', 'claude-opus-5-5', ...mainArgs(home, ws, 'claude-monster-steropes'), '--resume', D])
     expect(p.session.lanes.agent).toBe('monster-steropes')
     expect(p.notes).toEqual([])
   })
@@ -188,17 +232,17 @@ describe('command: the launch built from today\'s manifests', () => {
     }), { lanes: true, main: A, transcripts: [A], lanesAgent: 'mbp', dir: join(home, 'Development', 'crab_labs') })
     const p = await buildLaunch(mf, { home, env: {}, dry: true })
     expect(p.argv).toEqual(['/Users/JL/.local/bin/claude', '--channels', TG, '--channels', DC, '--channels', IN, '--disallowedTools', 'AskUserQuestion', 'ExitPlanMode',
-      '--dangerously-skip-permissions', '--model', 'claude-opus-5-5', '--settings', join(ws, '.lanes', 'main-settings.json'), '--resume', A])
+      '--dangerously-skip-permissions', '--model', 'claude-opus-5-5', ...mainArgs(home, ws, 'daddy-claude'), '--resume', A])
     expect(Object.keys(envOf(p))).toEqual(['TELEGRAM_HTTP_PORT', 'DISCORD_HTTP_PORT', 'DISABLE_AUTOUPDATER', 'CLAUDE_CODE_ENABLE_TELEMETRY', 'OTEL_METRICS_EXPORTER', 'OTEL_LOGS_EXPORTER', 'OTEL_EXPORTER_OTLP_LOGS_PROTOCOL', 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT'])
     expect(p.session.lanes.agent).toBe('mbp')
     const live = `/Users/JL/.local/bin/claude --channels ${TG} --channels ${DC} --disallowedTools AskUserQuestion ExitPlanMode --dangerously-skip-permissions --channels ${IN} --model claude-opus-5-5 --settings ${ws}/.lanes/main-settings.json --resume ${A}`.split(' ')
-    expect(compareArgv(p.argv, live).verdict).toBe('same (order)')
+    expect(compareArgv(p.argv, live).verdict).toBe(PIN_NEXT_START)
   })
 
   test('chiron on a plugin copy: lanes-launch is the copy\'s (through its `current` symlink, as `bun <path>` resolves it); launch.plugin_dir wins over claude_command', async () => {
     const { home } = machine()
     const copy = join(home, 'plugin-copies', 'v2rel', 'db9a39f', 'plugins', 'telegram-http')
-    mkdirSync(copy, { recursive: true }); copyFileSync(REPO_LANES, join(copy, 'lanes-launch.ts'))
+    mkdirSync(copy, { recursive: true }); copyFileSync(REPO_LANES, join(copy, 'lanes-launch.ts')); copyFileSync(SELF, join(copy, 'fleet-launch.ts'))
     symlinkSync(join(home, 'plugin-copies', 'v2rel', 'db9a39f'), join(home, 'plugin-copies', 'v2rel', 'current'))
     const viaCurrent = join(home, 'plugin-copies', 'v2rel', 'current', 'plugins', 'telegram-http')
     const { ws, mf } = agent(home, 'claude-chiron', ws => ({
@@ -212,7 +256,7 @@ describe('command: the launch built from today\'s manifests', () => {
     const p = await buildLaunch(mf, { home, env: {} })
     const hook = JSON.parse(readFileSync(join(ws, '.lanes', 'main-settings.json'), 'utf8')).hooks.Stop[0].hooks[0].command as string
     expect(hook).toContain(join(copy, 'lanes-hooks', 'main-hook.py'))
-    expect(p.argv.slice(-4)).toEqual(['--settings', join(ws, '.lanes', 'main-settings.json'), '--resume', A])
+    expect(p.argv.slice(-6)).toEqual([...mainArgs(home, ws, 'claude-chiron'), '--resume', A])
     expect((await buildLaunch(mf, { home, env: {}, dry: true })).session.lanes.settings_would_change).toBe(false)
     // a structured plugin_dir beats the path in claude_command
     const m = JSON.parse(readFileSync(mf, 'utf8')); m.launch = { plugin_dir: join(home, MARKETPLACE_PLUGIN) }; writeFileSync(mf, JSON.stringify(m))
@@ -242,7 +286,7 @@ describe('command: the launch built from today\'s manifests', () => {
     expect(shellLine(p)).toContain("--model 'claude-opus-5-5[1m]'")
   })
 
-  test('--dry writes nothing: no main-settings.json, main-expected untouched, the lanes fresh marker stays; command without --dry writes only the two lanes files', async () => {
+  test('--dry writes nothing: no main-settings.json, main-expected untouched, the lanes fresh marker stays; the generated hook plugin and pin are prepared on a non-dry launch', async () => {
     const { home } = machine()
     const { ws, mf } = agent(home, 'claude-kot', supervisorManifest(home, 'kot', 17715, 17716), { lanes: true, main: A, transcripts: [A] })
     writeFileSync(join(ws, '.lanes', 'run', 'fresh'), '')
@@ -251,12 +295,13 @@ describe('command: the launch built from today\'s manifests', () => {
     const p = await buildLaunch(mf, { home, env: {}, dry: true, newId: () => B })
     expect(p.session).toMatchObject({ source: 'lanes', session_id: B, resume: false })   // lanes-launch's own fresh marker, honoured …
     expect(p.argv.slice(-2)).toEqual(['--session-id', B])
+    expect(existsSync(join(home, '.claude', 'fleet-pins'))).toBe(false)
     expect(snapshot(ws)).toEqual(before)                                                  // … on a copy
     const q = await buildLaunch(mf, { home, env: {}, newId: () => C })
     expect(q.session.session_id).toBe(C)
     const after = snapshot(ws)
     const changed = Object.keys({ ...before, ...after }).filter(k => before[k] !== after[k]).map(k => k.slice(ws.length + 1)).sort()
-    expect(changed).toEqual([join('.lanes', 'main-expected'), join('.lanes', 'main-settings.json'), join('.lanes', 'run', 'fresh')])
+    expect(changed).toEqual([join('.lanes', 'main-expected'), join('.lanes', 'main-hooks', 'hooks', 'hooks.json'), join('.lanes', 'main-settings.json'), join('.lanes', 'run', 'fresh')])
     expect(existsSync(join(ws, '.lanes', 'run', 'fresh'))).toBe(false)
   })
 
@@ -281,7 +326,7 @@ describe('command: the launch built from today\'s manifests', () => {
     const { mf } = agent(home, 'claude-y', ws => ({ name: 'claude-y', tmux_session: 'claude-y', workspace_dir: ws, channels: { telegram: { http_port: 17100 } }, model: 'claude-opus-5-5',
       launch: { claude_bin: '/opt/claude', extra_args: ['--verbose'], env: { FOO: 'bar' }, telemetry: false, disallowed_tools: ['AskUserQuestion'], skip_permissions: false, lanes: false } }))
     const p = await buildLaunch(mf, { home, env: {}, dry: true })
-    expect(p.argv).toEqual(['/opt/claude', '--channels', TG, '--disallowedTools', 'AskUserQuestion', '--verbose', '--model', 'claude-opus-5-5'])
+    expect(p.argv).toEqual(['/opt/claude', '--channels', TG, '--disallowedTools', 'AskUserQuestion', '--verbose', '--model', 'claude-opus-5-5', '--settings', join(home, '.claude', 'fleet-pins', 'claude-y.json')])
     expect(p.env).toEqual([['TELEGRAM_HTTP_PORT', '17100'], ['DISABLE_AUTOUPDATER', '1'], ['FOO', 'bar']])
     expect(p.session).toMatchObject({ source: 'new' })
   })
@@ -455,6 +500,7 @@ describe('compare', () => {
       expect(r.only_new).toContain(`--model claude-opus-5-5`)
       expect(r.env).toEqual({ same: false, diffs: ['-AGENT_INBOX_HTTP_PORT=1', '+DISABLE_AUTOUPDATER=1', '+CLAUDE_CODE_ENABLE_TELEMETRY=1', '+OTEL_METRICS_EXPORTER=none',
         '+OTEL_LOGS_EXPORTER=otlp', '+OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json', '+OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:17999/v1/logs'] })
+      expect(existsSync(join(home, '.claude', 'fleet-pins'))).toBe(false)
       expect(r.started).toMatch(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}$/)
       expect(rows.find(x => x.name === 'stray')).toMatchObject({ status: 'no manifest', pid: orphan.pid })
       expect(rows.find(x => x.name === 'shell')).toBeUndefined()
@@ -588,7 +634,7 @@ describe('start', () => {
       expect(words.slice(0, 3)).toEqual(['cd', ws, '&&'])
       const argv = words.slice(3).filter(w => !/^[A-Z_]+=/.test(w))
       expect(argv).toEqual(r.plan!.argv)
-      expect(argv.slice(-6)).toEqual(['--settings', join(ws, '.lanes', 'main-settings.json'), '--resume', B, '--append-system-prompt', "it's fine"])
+      expect(argv.slice(-8)).toEqual([...mainArgs(home, ws, 'claude-builder'), '--resume', B, '--append-system-prompt', "it's fine"])
       expect(readdirSync(keep).filter(f => f.startsWith('builder-next-args.used.'))).toHaveLength(1)
       const st = JSON.parse(readFileSync(join(ws, '.fleet-launch', 'state.json'), 'utf8'))
       expect(st).toMatchObject({ version: 1, name: 'claude-builder', tmux_session: 'claude-builder', argv: r.plan!.argv, model: 'claude-opus-5-5',

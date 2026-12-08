@@ -8,9 +8,8 @@
 //
 // which (1) writes <dir>/.lanes/main-settings.json (the main's hooks, absolute plugin paths), (2) chooses the session id and writes it to
 // <dir>/.lanes/main-expected (the daemon accepts the SessionStart of that id; it keeps the file current itself after each accepted start, e.g. a
-// /clear), and (3) prints the extra claude arguments, one line:
-//   --settings <dir>/.lanes/main-settings.json --resume <id>        the chosen id has a transcript
-//   --settings <dir>/.lanes/main-settings.json --session-id <id>    a new conversation (or an id that has none yet)
+// /clear), and (3) prints the extra claude arguments. With a manifest these include --plugin-dir <main hooks> --settings <account pin>;
+// without one, --settings still loads main-settings.json. The session flag is --resume <id> when its transcript exists, else --session-id <id>.
 // --json prints {"args": [...], "session_id", "resume", "why", "settings", "expected"} instead.
 //
 // The id, in this order (the lab keeper's order, minus its lab-only fork file):
@@ -27,6 +26,7 @@ import { homedir } from 'os'
 import { dirname, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
 import { randomUUID } from 'crypto'
+import { mainPinArgs, prepareWorkspacePin } from './fleet-launch.ts'
 
 export const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -56,7 +56,7 @@ export function mainSettings(python = process.env.LANES_PYTHON || 'python3', plu
   }
 }
 
-export type LaunchOpts = { workspace: string; fresh?: boolean; session?: string; agent?: string; home?: string; python?: string; pluginDir?: string; newId?: () => string }
+export type LaunchOpts = { workspace: string; fresh?: boolean; session?: string; agent?: string; home?: string; python?: string; pluginDir?: string; newId?: () => string; pinManagedByFleet?: boolean }
 export type Launch = { args: string[]; session_id: string; resume: boolean; why: string; settings: string; expected: string }
 
 function readTrim(p: string): string { try { return readFileSync(p, 'utf8').trim() } catch { return '' } }
@@ -64,6 +64,7 @@ function readTrim(p: string): string { try { return readFileSync(p, 'utf8').trim
 /** writes main-settings.json and main-expected, returns the arguments (see the header) */
 export function launchMain(o: LaunchOpts): Launch {
   const ws = resolve(o.workspace)
+  const pin = o.pinManagedByFleet ? undefined : prepareWorkspacePin(ws, o.agent, o.home)
   const lanesDir = process.env.LANES_DIR ?? join(ws, '.lanes')
   mkdirSync(join(lanesDir, 'run'), { recursive: true, mode: 0o700 })
   const settings = join(lanesDir, 'main-settings.json')
@@ -89,7 +90,8 @@ export function launchMain(o: LaunchOpts): Launch {
   if (!resume && why === 'the registered main (main-expected)') why += ', no transcript yet: started under the same id'
   const expected = join(lanesDir, 'main-expected')
   writeFileSync(`${expected}.tmp`, sid + '\n', { mode: 0o600 }); renameSync(`${expected}.tmp`, expected)
-  return { args: ['--settings', settings, resume ? '--resume' : '--session-id', sid], session_id: sid, resume, why, settings, expected }
+  const args = ['--settings', settings, resume ? '--resume' : '--session-id', sid]
+  return { args: pin ? mainPinArgs(args, settings, pin) : args, session_id: sid, resume, why, settings, expected }
 }
 
 if (import.meta.main) {
