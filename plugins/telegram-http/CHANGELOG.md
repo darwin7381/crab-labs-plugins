@@ -1,3 +1,10 @@
+## 1.59.46 — 2026-12-08（每隻 agent 可指定 Claude 帳號，Joey TG 9143／9144）
+
+- 主對話、車道、額度探針、值班判讀與 roamer 開 Claude 時，都用 manifest 的 agent id 選取 `~/.claude/fleet-pins/<id>.json`。第一次啟動會在 0700 目錄建立 0600 的 `{}`，之後由 executor 管理。同一個工作目錄找不到可辨識的 manifest 時，子程序沿用原啟動方式，日誌記一次。
+- Claude 的 `--settings` 留給帳號檔，主對話及車道原有的 hooks 由 `--plugin-dir` 載入。車道仍沿用原本的工具限制和使用者 guard。主對話下次啟動生效，分身每趟讀當時的帳號檔。
+- `fleet-launch command --dry` 與 `compare` 可預覽新路徑。舊程序只差帳號釘選時，`compare` 顯示 `same except --settings (takes effect at next start)`。若 keeper 另給不同的 `--settings`，啟動器會在替換既有 pane 前報錯。
+- 啟動相關 8 個測試檔共 104 條通過。本機 Claude Code 2.1.322 對回環位址的模擬 API 驗證了跟隨、改釘、解除及值班模式下的設定優先順序。
+
 ## 1.59.45 — 2026-12-07（額度上限不再扣訊息；Joey TG 9090）
 
 - sandwich-master 12-07 21:09（13:09Z）撞 Fable 週上限。用量牆只讓 Joey 本人的訊息進去試，程式送給主線的（車道交接、警報、同事的信）全部扣住，等牆解除。21:52 主對話換成 Opus 5.5，其實已經能動了，但牆只認「成功回完一個回合」才解除；東西都被扣住，主線沒事可做、不會有回合，就這樣卡到 22:49 Joey 本人傳訊息進去，22:50 才解開。Joey：「不要拿額度上限問題擋訊息」。
