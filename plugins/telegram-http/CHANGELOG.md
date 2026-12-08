@@ -1,9 +1,9 @@
 ## 1.59.46 — 2026-12-08（每隻 agent 可指定 Claude 帳號，Joey TG 9143／9144）
 
 - 主對話、車道、額度探針、值班判讀與 roamer 開 Claude 時，都用 manifest 的 agent id 選取 `~/.claude/fleet-pins/<id>.json`。第一次啟動會在 0700 目錄建立 0600 的 `{}`，之後由 executor 管理。同一個工作目錄找不到可辨識的 manifest 時，子程序沿用原啟動方式，日誌記一次。
-- Claude 的 `--settings` 留給帳號檔，主對話及車道原有的 hooks 由 `--plugin-dir` 載入。車道仍沿用原本的工具限制和使用者 guard。主對話下次啟動生效，分身每趟讀當時的帳號檔。
-- `fleet-launch command --dry` 與 `compare` 可預覽新路徑。舊程序只差帳號釘選時，`compare` 顯示 `same except --settings (takes effect at next start)`。若 keeper 另給不同的 `--settings`，啟動器會在替換既有 pane 前報錯。
-- 啟動相關 8 個測試檔共 104 條通過。本機 Claude Code 2.1.322 對回環位址的模擬 API 驗證了跟隨、改釘、解除及值班模式下的設定優先順序。
+- 跟隨艦隊時沿用原有的啟動參數。釘選時以一個 `--settings` 載入 `<id>.main.json` 或 `<id>.lane.json`，合併檔在帳號目錄以 0600 暫存檔原子換入。主線與車道保留完整的原設定、環境和 hook matcher；車道仍使用 `--setting-sources project,local`。
+- 額度探針使用車道設定，值班判讀、roamer 與清單查詢使用主線設定。未釘選時這些入口維持原來的參數。
+- `command --dry` 與 `compare` 可以預覽而不寫檔。`compare` 接受同一隻 agent 的原設定路徑和合併路徑；不同 agent 的設定仍顯示差異。
 
 ## 1.59.45 — 2026-12-07（額度上限不再扣訊息；Joey TG 9090）
 
