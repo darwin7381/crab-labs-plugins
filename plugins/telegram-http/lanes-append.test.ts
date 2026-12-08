@@ -2,7 +2,7 @@
 // was there stays byte for byte; Write, Edit and shell writes to a declared file are refused for every lane kind; an undeclared file is refused as
 // before; what is never declarable stays closed even when declared; two writers at once lose no line; no declaration = today's behaviour.
 import { test, expect, afterAll } from 'bun:test'
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, existsSync, chmodSync, copyFileSync } from 'fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, existsSync, chmodSync, copyFileSync, rmSync } from 'fs'
 import { spawn, spawnSync } from 'child_process'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -112,6 +112,23 @@ L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: ldir, transcriptDir: ldir
 afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restore); delete process.env.LANES_FLOOD_CONTROL })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
+
+test('the lane card lists its declared appendable files and omits the section without a declaration', () => {
+  const declaration = join(ldir, '.lanes', 'appendable.txt')
+  const heading = '# 你可以往後加內容的檔（主線宣告的）'
+  const lane = { id: 'adam.reflex.1', kind: 'reflex', n: 1, thread: 'thread-1' } as Parameters<typeof L.laneContext>[0]
+  const ev = { id: 'append-card', source: 'mesh', from: 'eve', text: '', meta: {}, notif: { method: '', params: {} } } as Parameters<typeof L.routeEvent>[0]
+  const card = () => L.laneContext(lane, { ev })
+  try {
+    writeFileSync(declaration, 'state/log.md\nstate/events.csv\nCLAUDE.md\n')
+    const section = card().split(heading + '\n')[1]?.split('\n')[0] ?? ''
+    expect(section).toContain('state/log.md、state/events.csv')
+    expect(section).not.toContain('CLAUDE.md')
+  } finally { rmSync(declaration, { force: true }) }
+  const without = card()
+  expect(without).not.toContain(heading)
+  expect(without).not.toContain('用 append_file(path, text)')
+})
 
 test('a reflex lane: append_file adds to a declared file and writes the ledger; an undeclared or never-declarable path is refused with nothing written', async () => {
   writeFileSync(join(ldir, 'state', 'situation.md'), '既有\n'); writeFileSync(join(ldir, 'CLAUDE.md'), 'persona\n'); writeFileSync(join(ldir, 'other.md'), 'o\n')
