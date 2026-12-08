@@ -6,7 +6,6 @@ import { writeJsonAtomic } from './atomic-json.ts'
 
 export const validModel = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9][a-z0-9._:-]*(?:\[1m\])?$/i.test(v)
 export type Selection = { id: string; default: boolean }
-type OverrideEdit = { before: unknown; after: unknown }
 
 export function selection(label: string): Selection | null {
   const isDefault = /\s+\(default\)$/i.test(label)
@@ -221,12 +220,7 @@ export function watchModelRefusal(path: string, sid: string, command: string, si
   const before = transcriptMark(path)
   return (until: number): string | null => {
     const output = controlOutput(path, sid, command, since, until, before)
-    const refused = output && modelNotChanged.exec(output)
-    if (!refused) return null
-    const reason = refused[1]?.trim()
-    if (!reason) return 'Claude Code 拒絕切換模型（model not changed）'
-    const limited = /\b(?:429|rate limit|quota)\b/i.test(reason)
-    return (limited ? 'Claude Code 因用量限制拒絕切換模型：' : 'Claude Code 拒絕切換模型：') + reason
+    return output && modelNotChanged.test(output) ? output.replace(/\s*[\r\n]+\s*/g, ' ') : null
   }
 }
 
@@ -328,20 +322,10 @@ export class MainModelTranscript {
 
   // Polling continues while the TUI is busy or restarting. A receipt for another
   // model during this command must not replace the choice the supervisor will read.
-  async withSelection<T>(value: string, switchMain: (writeError: string | null, undo: () => string | null) => Promise<T>): Promise<T> {
-    let saved: OverrideEdit | undefined
-    const writeError = this.remember(value, edit => { saved = edit })
-    const undo = (): string | null => {
-      if (!saved || saved.before === saved.after) return null
-      const { before, after } = saved
-      try {
-        // Re-read the manifest: keep other fields and any model chosen since we typed.
-        if (!this.editOverride(m => m.model_override === after ? before : m.model_override)) return '主對話的 .cc-agent.json 已變動'
-        return null
-      } catch (e) { return e instanceof Error ? e.message : String(e) }
-    }
+  async withSelection<T>(value: string, switchMain: (writeError: string | null) => Promise<T>): Promise<T> {
+    const writeError = this.remember(value)
     this.requested = { value, saved: writeError === null }
-    try { return await switchMain(writeError, undo) }
+    try { return await switchMain(writeError) }
     finally {
       this.acceptedAt = Math.max(this.acceptedAt, Date.now())
       this.requested = undefined
@@ -357,12 +341,10 @@ export class MainModelTranscript {
     } catch { return null }
   }
 
-  remember(value: string, onSave?: (edit: OverrideEdit) => void): string | null {
+  remember(value: string): string | null {
     if (!validModel(value)) return '模型代號無效'
     try {
-      const edit = this.apply(selection(value)!)
-      if (!edit) return '主對話的 .cc-agent.json 已變動'
-      onSave?.(edit)
+      if (!this.apply(selection(value)!)) return '主對話的 .cc-agent.json 已變動'
     } catch (e) { return e instanceof Error ? e.message || e.name : String(e) }
     // A late read of the old TUI must not overwrite a newer command.
     this.pending = null
@@ -370,19 +352,16 @@ export class MainModelTranscript {
     return null
   }
 
-  private apply(change: Selection) {
-    return this.editOverride(m => matchesModel(m.model ?? 'default', change) ? undefined : change.id)
-  }
-
-  private editOverride(next: (manifest: { model?: string; model_override?: unknown }) => unknown): OverrideEdit | null {
+  private apply(change: Selection): boolean {
     const previous = readFileSync(this.manifest, 'utf8'), m = JSON.parse(previous)
     if (!m || typeof m !== 'object' || Array.isArray(m) || (this.tmux && m.tmux_session && m.tmux_session !== this.tmux)) throw Error('主對話的 .cc-agent.json 不符')
-    const before = m.model_override, after = next(m)
-    if (before !== after) {
-      if (after === undefined) delete m.model_override
-      else m.model_override = after
-      if (!writeJsonAtomic(this.manifest, m, previous)) return null
+    if (matchesModel(m.model ?? 'default', change)) {
+      if (!Object.hasOwn(m, 'model_override')) return true
+      delete m.model_override
+    } else {
+      if (m.model_override === change.id) return true
+      m.model_override = change.id
     }
-    return { before, after }
+    return writeJsonAtomic(this.manifest, m, previous)
   }
 }

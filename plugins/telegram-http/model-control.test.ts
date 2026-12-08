@@ -4,6 +4,7 @@ import { appendFileSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writ
 import { join } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { tmpdir } from 'node:os'
+import { buildLaunch } from './fleet-launch.ts'
 import { MainModelControl, modelScreen } from './model-control.ts'
 import { Registry } from './onsen-status.ts'
 import { MainModelTranscript } from './model-transcript.ts'
@@ -340,24 +341,48 @@ function recordModelOutput(path: string, value: string, output: string, extra = 
 const recordRefusal = (path: string, value: string, reason = rateLimit, extra = {}) =>
   recordModelOutput(path, value, reason + ' · model not changed', extra)
 
+const quotaRefusal = 'Claude Code 因額度拒絕 /model（' + rateLimit + ' · model not changed）'
+function refusedSwitch(replyModel?: string | null) {
+  const f = setup(undefined, undefined, 400, 3)
+  const manifest = join(f.path, '..', '.cc-agent.json')
+  const argv: string[][] = []
+  writeFileSync(manifest, JSON.stringify({ tmux_session: 'bot', model: 'sonnet', model_override: 'previous' }))
+  const io = (f.ctl as any).io
+  io.verifyMs = 120
+  io.restart = async () => {
+    f.restarts.push(f.override())
+    const plan = await buildLaunch(manifest, { home: join(f.path, '..'), env: {}, dry: true })
+    argv.push(plan.argv)
+    const model = plan.argv[plan.argv.indexOf('--model') + 1]!
+    f.ctx.pid++
+    launch(f, model, Date.now())
+    if (replyModel !== null) {
+      await Bun.sleep(2)
+      answer(f, replyModel ?? model, Date.now())
+    }
+  }
+  f.ctx.send = command => recordRefusal(f.path, command.slice(7))
+  return { ...f, manifest, argv }
+}
+
 test('CC-REFUSED: Claude Code can append just the refusal stdout after the keys', async () => {
-  const f = setup(undefined, undefined, 2000, 3)
+  const f = refusedSwitch()
   f.ctx.send = () => {
     const content = '<local-command-stdout>' + rateLimit + ' · model not changed</local-command-stdout>'
     appendFileSync(f.path, JSON.stringify({ type: 'user', sessionId: 'main', timestamp: new Date().toISOString(), message: { content } }) + '\n')
   }
   await f.request()
-  expect(f.messages).toEqual(['Claude Code 因用量限制拒絕切換模型：' + rateLimit])
+  expect(f.messages).toEqual([quotaRefusal + '，已用重開換成 opus。'])
   expect(f.keys).toEqual(['/model opus', 'Enter'])
-  expect(f.restarts).toEqual([])
-  expect(f.override()).toBe('previous')
+  expect(f.restarts).toEqual(['opus'])
+  expect(f.override()).toBe('opus')
 })
 
 for (const [value, prior] of [['opus', 'previous'], ['haiku', undefined], ['sonnet', 'previous']] as const) {
-  test(`CC-REFUSED: /model ${value} reports the 429 once and preserves the prior override`, async () => {
-    const f = setup(undefined, undefined, 2000, 3)
+  test(`CC-REFUSED: /model ${value} keeps the selection, restarts once with its --model and reports the confirmed reply`, async () => {
+    const f = refusedSwitch()
     const manifest = join(f.path, '..', '.cc-agent.json')
-    writeFileSync(manifest, JSON.stringify({ model: 'sonnet', model_override: prior }))
+    writeFileSync(manifest, JSON.stringify({ tmux_session: 'bot', model: 'sonnet', model_override: prior }))
     f.ctx.send = () => {
       recordRefusal(f.path, value)
       const m = JSON.parse(readFileSync(manifest, 'utf8'))
@@ -366,11 +391,15 @@ for (const [value, prior] of [['opus', 'previous'], ['haiku', undefined], ['sonn
     const notices: string[] = []
     const result = await f.ctl.command('/model ' + value, async text => { notices.push(text) })
     expect({ result, notices, keys: f.keys, restarts: f.restarts, override: f.override() }).toEqual({
-      result: 'Claude Code 因用量限制拒絕切換模型：' + rateLimit,
-      notices: ['正在換成 ' + value], keys: ['/model ' + value, 'Enter'], restarts: [], override: prior,
+      result: quotaRefusal + '，已用重開換成 ' + value + '。',
+      notices: ['正在換成 ' + value], keys: ['/model ' + value, 'Enter'], restarts: [value === 'sonnet' ? undefined : value], override: value === 'sonnet' ? undefined : value,
     })
     expect(JSON.parse(readFileSync(manifest, 'utf8')).other).toBe('edited during switch')
-    expect(f.ctl.observed()).toBeNull()
+    expect(f.argv).toHaveLength(1)
+    const args = f.argv[0]!
+    expect(args.filter(arg => arg === '--model')).toHaveLength(1)
+    expect(args[args.indexOf('--model') + 1]).toBe(value)
+    expect(f.ctl.observed()).toMatchObject({ id: value, source: 'reply' })
   })
 }
 
@@ -381,13 +410,13 @@ test('CC-REFUSED: another cause and a newer override both survive the refusal', 
     recordRefusal(f.path, 'opus', 'Error: Model unavailable for this account')
   }
   await f.request()
-  expect(f.messages).toEqual(['Claude Code 拒絕切換模型：Error: Model unavailable for this account'])
+  expect(f.messages).toEqual(['Claude Code 拒絕 /model（Error: Model unavailable for this account · model not changed），設定檔已改為 newer，未重開。'])
   expect(f.override()).toBe('newer')
   expect(f.restarts).toEqual([])
 })
 
 test('CC-REFUSED: a local command with no reason reports only what Claude Code said', async () => {
-  const f = setup()
+  const f = refusedSwitch()
   f.ctx.send = () => {
     const timestamp = new Date().toISOString()
     const command = '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>opus</command-args>'
@@ -398,9 +427,9 @@ test('CC-REFUSED: a local command with no reason reports only what Claude Code s
     for (const row of rows) appendFileSync(f.path, JSON.stringify({ ...row, timestamp, sessionId: 'main' }) + '\n')
   }
   await f.request()
-  expect(f.messages).toEqual(['Claude Code 拒絕切換模型（model not changed）'])
-  expect(f.override()).toBe('previous')
-  expect(f.restarts).toEqual([])
+  expect(f.messages).toEqual(['Claude Code 拒絕 /model（model not changed），已用重開換成 opus。'])
+  expect(f.override()).toBe('opus')
+  expect(f.restarts).toEqual(['opus'])
 })
 
 test('CC-REFUSED: old, unrelated and sidechain refusals do not cancel a successful switch', async () => {
@@ -416,6 +445,62 @@ test('CC-REFUSED: old, unrelated and sidechain refusals do not cancel a successf
   await f.request()
   expect(f.messages).toEqual(['✅ 主對話已切換為 claude-opus-5-5'])
   expect(f.override()).toBe('claude-opus-5-5')
+})
+
+test('CC-REFUSED: restart waits for the running turn to finish without typing again', async () => {
+  const f = refusedSwitch()
+  const typed = Promise.withResolvers<void>()
+  f.ctx.busy = true
+  f.ctx.send = () => { recordRefusal(f.path, 'opus'); typed.resolve() }
+  const done = f.request()
+  await typed.promise
+  await Bun.sleep(40)
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
+  expect(f.override()).toBe('opus')
+  expect(f.restarts).toEqual([])
+  f.ctx.busy = false
+  await done
+  expect(f.restarts).toEqual(['opus'])
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
+  expect(f.messages).toEqual([quotaRefusal + '，已用重開換成 opus。'])
+})
+
+test('CC-REFUSED: a replacement launched with opus but answering with Fable reports the mismatch', async () => {
+  const f = refusedSwitch('claude-fable-5-2')
+  await f.request()
+  expect(f.restarts).toEqual(['opus'])
+  expect(f.messages).toEqual([quotaRefusal + '，已重開，但主對話實際使用 claude-fable-5-2，與選的 opus 不符。'])
+  expect(f.override()).toBe('opus')
+})
+
+test('CC-REFUSED: a matching launch argument and an old answer in a resumed transcript do not confirm the model', async () => {
+  const f = refusedSwitch(null)
+  answer(f, 'opus', Date.now() - 1000)
+  await f.request()
+  expect(f.restarts).toEqual(['opus'])
+  expect(f.messages).toEqual([quotaRefusal + '，已重開，尚無新回話可確認是否使用 opus。'])
+})
+
+test('CC-REFUSED: the restart error is reported once and the choice remains saved', async () => {
+  const f = refusedSwitch()
+  ;(f.ctl as any).io.restart = async () => { f.restarts.push(f.override()); throw Error('wrapper unavailable') }
+  await f.request()
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
+  expect(f.restarts).toEqual(['opus'])
+  expect(f.messages).toEqual([quotaRefusal + '，強制重開失敗：wrapper unavailable'])
+  expect(f.override()).toBe('opus')
+})
+
+test('CC-REFUSED: if the original PID stays registered its answers cannot verify a restart', async () => {
+  const f = refusedSwitch()
+  ;(f.ctl as any).io.restart = async () => {
+    f.restarts.push(f.override())
+    await Bun.sleep(2)
+    answer(f, 'opus', Date.now())
+  }
+  await f.request()
+  expect(f.restarts).toEqual(['opus'])
+  expect(f.messages).toEqual([quotaRefusal + '，已要求重開，等候逾時仍未看到新的主對話。'])
 })
 
 test('a draft in the input box is not retried and gets no restart while busy', async () => {

@@ -16,7 +16,7 @@ type QueuedModel = { main: ModelMain; check: ReturnType<typeof submittedQueue>; 
 // receipted: the request already has its receipt (an earlier attempt sent it), so this attempt sends none.
 // typed: this attempt typed the command into an identified pane. waited: it waited for a main that was not there.
 // typedMain: the main the command was typed into.
-type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean; typed?: boolean; typedMain?: ModelMain; waited?: boolean; refused?: boolean }
+type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean; typed?: boolean; typedMain?: ModelMain; waited?: boolean; refused?: ModelMain }
 export type ControlResult = string
 
 type Capture = (until: number, followSession: boolean) => Promise<BoundPane | PaneFailure>
@@ -553,7 +553,7 @@ export class MainModelControl {
         description = live.description
         if (model !== null) {
           const refused = same && refusal?.(deadline)
-          if (refused) { attempt.refused = true; return refused }
+          if (refused) { attempt.refused = { ...now, paneId: live.id }; return refused }
           if (same && live.modelToast && freshToast(bound.pane.text, live.text, live.modelToast, command)) {
             const named = modelReceipt(live.modelToast)
             if (named && matchesModel(model, named)) return '✅ 主對話已切換為 ' + named.id
@@ -686,9 +686,61 @@ export class MainModelControl {
     await Bun.sleep(this.io.retryDelayMs ?? 2000)
   }
 
+  private async restartAfterRefusal(model: string, original: ModelMain, source?: StopCommand): Promise<string> {
+    const capture = this.requestPane(original)
+    const pollMs = this.io.pollMs ?? 1000
+    for (;;) {
+      const live = await capture(Date.now(), false)
+      if ('reason' in live) return '未重開：' + live.reason
+      const desired = this.transcript.desired()
+      if (!desired) return '未重開：讀不到設定檔的模型。'
+      if (!matchesModel(model, selection(desired)!)) return '設定檔已改為 ' + desired + '，未重開。'
+      if (!live.main.busy && live.pane.kind !== 'busy') {
+        if (live.pane.kind !== 'idle' && live.pane.kind !== 'limit') return '未重開：' + live.pane.description
+        break
+      }
+      await Bun.sleep(pollMs)
+    }
+
+    const requestedAt = Date.now()
+    try { await this.io.restart(source) }
+    catch (e) { return '強制重開失敗：' + (e instanceof Error ? e.message : String(e)) }
+
+    let deadline = Date.now() + this.io.idleMs
+    let replacement: number | undefined
+    let launchModel: string | null = null
+    for (;;) {
+      const main = this.io.main()
+      if (main && main !== 'unidentified' && main.pid !== original.pid) {
+        if (replacement === undefined) {
+          replacement = main.pid
+          deadline = Date.now() + this.io.verifyMs
+          launchModel = this.process(main.pid).model
+        }
+        if (main.pid !== replacement) return '重開後主對話再次更換，無法確認實際模型。'
+        // A supervised restart can resume the old transcript. A saved selection, a matching
+        // --model, or an answer to a pre-restart request cannot confirm the replacement's model.
+        const reply = this.newestAnswer(main, 4 * 1024 * 1024)
+        if (reply && reply.at > requestedAt && reply.at >= (this.process(main.pid).at ?? 0)) {
+          return matchesModel(model, reply) ? '已用重開換成 ' + model + '。'
+            : '已重開，但主對話實際使用 ' + reply.id + '，與選的 ' + model + ' 不符。'
+        }
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        if (replacement === undefined) return '已要求重開，等候逾時仍未看到新的主對話。'
+        if (!main || main === 'unidentified' || main.pid !== replacement) return '重開後主對話已離線，無法確認實際模型。'
+        const named = launchModel && selection(launchModel)
+        if (named && !matchesModel(model, named)) return '已重開，但啟動參數是 ' + named.id + '，尚無新回話可確認實際模型。'
+        return '已重開，尚無新回話可確認是否使用 ' + model + '。'
+      }
+      await Bun.sleep(Math.min(pollMs, remaining))
+    }
+  }
+
   private async switchModel(model: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand,
     attempt: ModelAttempt = {}): Promise<ControlResult> {
-    return this.transcript.withSelection(model, async (writeError, undo) => {
+    return this.transcript.withSelection(model, async writeError => {
       const tries = attempt.immediate ? 1 : Math.max(1, this.io.tries ?? 3)
       let result: string | null = null, note = '', busy = false, made = 0, typedAny = false
       for (let n = 1; ; n++) {
@@ -710,8 +762,10 @@ export class MainModelControl {
         }
         note = restore?.() ?? note
         if (current.refused && result !== null) {
-          const undoError = undo()
-          return result + note + (undoError ? '（設定檔的模型無法還原：' + undoError + '）' : '')
+          const why = /\b(?:429|rate limit|quota)\b/i.test(result) ? 'Claude Code 因額度拒絕 /model' : 'Claude Code 拒絕 /model'
+          const outcome = writeError === null ? await this.restartAfterRefusal(model, current.refused, source)
+            : '設定檔寫不進去，未重開：' + writeError
+          return why + '（' + result + '），' + outcome + note
         }
         busy = !!current.busyTarget
         typedAny ||= !!current.typed
