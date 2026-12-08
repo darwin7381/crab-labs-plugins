@@ -8023,6 +8023,11 @@ async function openWorkerLane(title: string, brief: string, o: { joeyWords?: str
 // main's turn that opened it) and the brief. The lane's 〔車道資訊〕 names it (read first, update at checkpoints); the guard lets that lane write that path
 // and nothing else under knowledge/; open_worker's result gives the main the path for REANCHOR.md.
 export const ANCHOR_DIR = join('knowledge', 'lines')
+function workerAnchorNote(lane: Lane): string {
+  return lane.anchor
+    ? `Its anchor file is ${lane.anchor} (the worker writes it; nothing else under knowledge/): list it in knowledge/REANCHOR.md now, one line「${lane.topic_name ?? lane.title ?? lane.id}：定錨檔：${lane.anchor}」(you are REANCHOR.md's only writer), and take it off when the line is closed and done.`
+    : 'Its anchor file could not be written (see the daemon log): keep this line in your own anchor file.'
+}
 function writeAnchor(lane: Lane, brief: string, words: string[]): string | undefined {
   const taken = new Set(Object.values(S.lanes).filter(l => l.id !== lane.id && l.kind === 'worker' && l.status !== 'closed' && l.anchor).map(l => l.anchor!))
   const base = anchorSlug(lane.title, `worker-${lane.n}`)
@@ -8205,8 +8210,7 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
       const link = D.topicLinkFor ? await D.topicLinkFor(D.joeyChatId?.() ?? '', lane.topic!).catch(() => null) : topicLink(D.botUsername?.(), lane.topic!)
       return `worker ${lane.id} opened in topic #${lane.topic} 「${lane.topic_name ?? title}」 (${link ?? 'link: the bot username is not known yet'}); thread ${lane.thread}. `
         + 'Joey can talk to it inside that topic. When the work is done, close it with lane_close: the topic gets a ✅ icon and stays (never deleted); what he types there afterwards comes to you, and your reply lands in that topic.'
-        + (lane.anchor ? ` Its anchor file is ${lane.anchor} (the worker writes it; nothing else under knowledge/): list it in knowledge/REANCHOR.md now, one line「${lane.topic_name ?? title}：定錨檔：${lane.anchor}」(you are REANCHOR.md's only writer), and take it off when the line is closed and done.`
-          : ' Its anchor file could not be written (see the daemon log): keep this line in your own anchor file.')
+        + ' ' + workerAnchorNote(lane)
     }
     case 'fork': {
       const task = String(a.task ?? '').trim()
@@ -8479,19 +8483,26 @@ export async function lanesCommand(text: string, who: string): Promise<string> {
 // that; a digest item that goes back to queued (its turn failed) shows nothing yet.
 function digestInfo(): { text: string; fields: Record<string, unknown> } | null {
   const shown: Record<string, number> = {}
-  for (const r of main.items(r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound')))
+  const shownAnchors = new Set<string>()
+  for (const r of main.items(r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound'))) {
     for (const [id, v] of Object.entries((r.events ?? {}) as Record<string, number>)) shown[id] = Math.max(Number(shown[id]) || 0, Number(v) || 0)
+    for (const id of r.worker_anchors ?? []) shownAnchors.add(id)
+  }
+  // Only workers opened by the router are indexed by ticket. Their anchor instructions ride a delivery even when the event list overflows.
+  const workers = Object.values(S.tickets).map(id => S.lanes[id]).filter(l => l && l.status !== 'closed' && !shownAnchors.has(l.id))
   const changed = events.rows(e => inViews(e) && e.version > Math.max(Number(shown[e.id]) || 0, Number(e.main_seen) || 0))   // main_seen: what the main changed itself
   const standing = standingLines()
   const boxed = mailboxWaits()
   const box = mailboxLines(boxed)                                                 // WO-128 (item 1): what waits on the main's decision rides every delivery
-  if (!changed.length && !standing.proposals.length && !box.length) return null    // a hold alone is not news: it rides with something that is
+  if (!changed.length && !standing.proposals.length && !box.length && !workers.length) return null    // a hold alone is not news: it rides with something that is
   const long = boundaryLong()                                                     // WO-125 (A.4): rides like a hold, never news alone
-  const d = renderEvents(changed.map(e => digestLine(e)), [...standing.proposals, ...standing.holds, ...box, ...(long ? [boundaryReminder(long.lines)] : [])], 'digest')
+  const anchors = workers.map(l => `分流器開了工作線「${l.topic_name ?? l.title ?? l.id}」。 ${workerAnchorNote(l)}`)
+  const d = renderEvents(changed.map(e => digestLine(e)), [...standing.proposals, ...standing.holds, ...box, ...anchors, ...(long ? [boundaryReminder(long.lines)] : [])], 'digest')
   if (!d) return null
   routeRow({ event: `digest-${Date.now()}`, source: 'ledger', rule: 'digest', target: 'main', note: `${changed.length} event(s)` })
   logos('lane.digest', { items: d.items, events: changed.length, text: d.text })
   return { text: d.text, fields: { events: Object.fromEntries(changed.map(e => [e.id, e.version])), items: d.items,
+    worker_anchors: workers.map(l => l.id),
     proposals: proposalsOf(p => p.joey && !p.decision).map(({ p }) => p.id),   // 002v: the standing Joey proposals it carried (the memory gate's `shown`)
     ...(long ? { boundary_card: long.hash } : {}),                              // WO-125 (A.4): this boundary.md's reminder (told once a digest carrying it reached the main)
     ...(batchWakeOn() ? { cards: boxed.map(w => w.mail_id) } : {}) } }          // WO-137 甲 (item 2): the cards it lists (told once it reached the main: cardsTold)

@@ -105,3 +105,29 @@ test('a reflex, mail or fork lane gets no anchor file; a worker the router opens
   expect(existsSync(join(dir, 'knowledge', 'lines', '工單-wo-88.md'))).toBe(true)
   for (const l of Object.values(L.__lanesState().lanes)) if (l.kind !== 'worker') expect(l.anchor).toBeUndefined()
 })
+
+test('a router-opened ticket worker gives the next main delivery its REANCHOR entry once, without a wake', async () => {
+  const sid = crypto.randomUUID(), pid = process.pid, prompt_id = 'ticket-anchor'
+  writeFileSync(join(dir, '.lanes', 'main-expected'), sid)
+  await L.__mainEvent({ event: 'SessionStart', session_id: sid, pid })
+  await L.__mainEvent({ event: 'UserPromptSubmit', prompt_id, pid })
+  try {
+    const before = L.__main().items().map(r => r.id)
+    const text = '[board][WO-9144] 請 adam 處理'
+    const d = await L.routeEvent({ id: 'mesh-anchor-9144', source: 'mesh', from: 'board', verified: true, line: 'call', text,
+      meta: {}, notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } })
+    expect(d).toMatchObject({ rule: 'mesh-board', target: 'lane' })
+    expect(L.__main().items().map(r => r.id)).toEqual(before)
+    const lane = L.__lanesState().lanes[d.lane!]!
+    const entry = `${lane.topic_name}：定錨檔：${lane.anchor}`
+    const meta = { chat_id: '1', user: 'joey', message_id: '9145' }
+    await L.routeEvent({ id: 'tg-1-9145', from: 'joey', source: 'telegram', text: '另外一件事', meta, verified: true,
+      notif: { method: 'notifications/claude/channel', params: { content: '另外一件事', meta } } })
+    const next = await L.__mainEvent({ event: 'PostToolUse', pid, prompt_id, tool_name: 'Bash' })
+    expect(next.additionalContext).toContain(entry)
+    expect(next.additionalContext).toContain('knowledge/REANCHOR.md')
+    expect(next.additionalContext).toContain('take it off when the line is closed and done')
+    expect(L.__main().items(r => r.kind === 'digest' && r.notif.params.content.includes(entry))).toHaveLength(1)
+    expect(L.__digest()?.text ?? '').not.toContain(entry)
+  } finally { await L.__mainEvent({ event: 'SessionEnd', pid }) }
+})
