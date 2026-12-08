@@ -40,7 +40,7 @@ import { writeJsonAtomic } from './atomic-json.ts'
 export { writeJsonAtomic } from './atomic-json.ts'
 import { MainModelControl, modelStatusLines, type ModelMainLookup, type SeenModel } from './model-control.ts'
 import { SEND_NOW, SEND_NOW_LABEL, ControlWait } from './control-wait.ts'
-import { MainModelTranscript, matchesModel } from './model-transcript.ts'
+import { MainModelTranscript, matchesModel, watchModelRefusal } from './model-transcript.ts'
 import type { MainPaneBinding, ModelMain } from './pane-look.ts'
 
 // ---- env-var configuration -----------------------------------------------
@@ -319,7 +319,7 @@ export function transcriptConfirmsSwitch(recs: unknown[], cmd: string, value: st
 
 /** How long one control request may take, including the wait for a main that is restarting. */
 const SWITCH_IDLE_WAIT_MS = 10 * 60_000
-/** Post-type verification window (extended while the command sits queued). */
+/** Post-type verification window. A receipt or refusal ends it early, and a queued command can extend it. */
 const SWITCH_VERIFY_MS = 45_000
 /** Hard cap on the whole orchestration, idle-wait included. */
 const SWITCH_TOTAL_CAP_MS = 12 * 60_000
@@ -604,16 +604,6 @@ function scopedModelDefault(value: string): () => string {
   }
 }
 
-/**
- * #7 (2026-07-10): per-tmux switch-in-flight lock. runTuiSwitchCommand can
- * legitimately run for MINUTES (waits out a busy turn before typing). A second
- * /model fired during that window used to start a SECOND orchestrator against
- * the same pane — two idle-waiters racing to type, double confirm-Enters, and
- * interleaved notifications. Now the second command is refused immediately
- * with the in-flight target named. Value = human-readable `cmd value` string.
- */
-const switchInFlight = new Map<string, string>()  // tmuxName → "/model X"
-
 /** Where we remember the last CONFIRMED /model switch (per-daemon). */
 function lastSwitchStatePath(): string {
   const stateDir = process.env.TELEGRAM_STATE_DIR ?? process.env.DISCORD_STATE_DIR ?? ''
@@ -780,6 +770,7 @@ async function runTuiSwitchCommand(opts: {
     const effortScoped = cmd === '/effort' && isModelScopeSession()
     if (effortScoped) effortSnap = readGlobalEffortSnapshot()
     const typedAt = Date.now()
+    const refusal = cmd === '/model' && transcriptPath ? watchModelRefusal(transcriptPath, basename(transcriptPath, '.jsonl'), full, typedAt) : undefined
     await tmuxSendKeys(full, tmuxName, true)
 
     // Phase 3 — watch for outcome. Confirm the Yes/No picker whenever it
@@ -797,6 +788,8 @@ async function runTuiSwitchCommand(opts: {
     let confirmed: string | null = null
     while (Date.now() < deadline && Date.now() - t0 < SWITCH_TOTAL_CAP_MS) {
       await new Promise(r => setTimeout(r, 400))
+      const refused = refusal?.(deadline)
+      if (refused) { await notify(refused); return }
 
       // #9: Enter ONLY when the picker carries this command's keyword
       // (`Switch model?` / `effort`) — a keyword-less Yes/No dialog that
@@ -913,9 +906,6 @@ async function runTuiSwitchCommand(opts: {
     const effortNote = effortSnap ? effortFailureNote(restoreGlobalEffort(effortSnap)) : ''
     effortSnap = null
     await notify(`❌ \`${full}\` 執行過程出錯: ${err instanceof Error ? err.message : err}${effortNote}`).catch(() => {})
-  } finally {
-    // #7: release the per-tmux in-flight lock no matter how we exited.
-    switchInFlight.delete(tmuxName)
   }
 }
 
@@ -1317,8 +1307,8 @@ export type ClearHooks = {
 // acknowledged at once and runs right after it: never refused, never handed back (Joey TG 8725).
 const controlTail = new Map<string, Promise<void>>()
 
-async function runMainControl(control: MainModelControl, command: string, tmux: string,
-  reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks?: ClearHooks): Promise<void> {
+async function queueControl(command: string, tmux: string, reply: (text: string) => Promise<void>,
+  run: (settled: () => void) => Promise<void>): Promise<void> {
   const ahead = controlTail.get(tmux)
   const done = Promise.withResolvers<void>()
   const tail = (ahead ?? Promise.resolve()).then(() => done.promise)
@@ -1327,11 +1317,11 @@ async function runMainControl(control: MainModelControl, command: string, tmux: 
   if (ahead) {
     try { await reply('前一個指令還在做，做完接著做 ' + command) }
     catch (e) { done.resolve(); throw e } // a refused acknowledgement is redelivered with the command
-    void ahead.then(() => runMainControlNow(control, command, tmux, reply, hooks, done.resolve))
+    void ahead.then(() => run(done.resolve))
       .catch(err => { done.resolve(); console.error('control result:', err) })
     return
   }
-  try { await runMainControlNow(control, command, tmux, reply, hooks, done.resolve) }
+  try { await run(done.resolve) }
   catch (e) { done.resolve(); throw e }
 }
 
@@ -1392,7 +1382,8 @@ export async function forwardSharedTuiSlash(
   const cmd = rawCmd.toLowerCase()
   const args = rest.join(' ').trim()
 
-  if (mainModel && tmuxName === TMUX_SESSION) {
+  const control = tmuxName === TMUX_SESSION ? mainModel : undefined
+  if (control) {
     let command: string | undefined
     if (SHARED_TUI_SENDABLE_WITH_ARG.has(cmd) && args) {
       if (cmd === '/effort' && !/^[a-z]+$/i.test(args)) { await replyToTg('沒送：effort 等級無效'); return true }
@@ -1400,7 +1391,7 @@ export async function forwardSharedTuiSlash(
     } else if (cmd === '/codexgate') command = CODEX_GATE_TUI_CMD
     else if (SHARED_TUI_SENDABLE.has(cmd) && !(cmd === '/resume' && args)) command = cmd
     if (command) {
-      await runMainControl(mainModel, command, tmuxName, replyToTg, hooks)
+      await queueControl(command, tmuxName, replyToTg, settled => runMainControlNow(control, command, tmuxName, replyToTg, hooks, settled))
       return true
     }
   }
@@ -1524,35 +1515,16 @@ export async function forwardSharedTuiSlash(
       return true
     }
     try {
-      // #7 (2026-07-10): one switch orchestration per tmux at a time. A second
-      // /model|/effort while one is still in flight (possibly minutes of
-      // idle-waiting) is refused with the in-flight target named — otherwise
-      // two orchestrators race the same pane (double type, double Enter).
-      const inFlight = switchInFlight.get(tmuxName)
-      if (inFlight) {
+      await queueControl(`${cmd} ${args}`, tmuxName, replyToTg, async settled => {
+        const busyNow = await isClaudeBusy(tmuxName)
         await replyToTg(
-          `⏳ 已有切換進行中（目標 \`${inFlight}\`）— 等它完成（成功/失敗都會通知）後再下 \`${cmd} ${args}\`。`,
+          busyNow
+            ? `🕐 claude 正在跑 turn — \`${cmd} ${args}\` 已排程，等 turn 結束後執行（最多等 ${Math.round(SWITCH_IDLE_WAIT_MS / 60000)} 分鐘），結果會再通知`
+            : `📤 已送 \`${cmd} ${args}\` 到 ${tmuxName} — 生效與否稍後通知`,
         )
-        return true
-      }
-      switchInFlight.set(tmuxName, `${cmd} ${args}`)
-      // 2026-07-10 (P1/P4 rework): do NOT type immediately — claude 2.1.206
-      // queues a mid-turn slash as a chat message instead of executing it, and
-      // the confirm picker can appear only after the current turn ends (past
-      // any short auto-confirm window) → stuck picker + "switch failed".
-      // runTuiSwitchCommand waits for idle, types, confirms the picker whenever
-      // it appears, VERIFIES the switch (settings.json / pane), and follows up
-      // with an honest ✅/⚠️ notification. We reply immediately so the user
-      // knows the command was accepted (but no longer claim it was "sent").
-      const busyNow = await isClaudeBusy(tmuxName)
-      await replyToTg(
-        busyNow
-          ? `🕐 claude 正在跑 turn — \`${cmd} ${args}\` 已排程，等 turn 結束後執行（最多等 ${Math.round(SWITCH_IDLE_WAIT_MS / 60000)} 分鐘），結果會再通知`
-          : `📤 已送 \`${cmd} ${args}\` 到 ${tmuxName} — 生效與否稍後通知`,
-      )
-      void runTuiSwitchCommand({ cmd, value: args, tmuxName, notify: msg => replyToTg(msg), projectsDir: projectsDirOverride })
+        void runTuiSwitchCommand({ cmd, value: args, tmuxName, notify: replyToTg, projectsDir: projectsDirOverride }).finally(settled)
+      })
     } catch (err) {
-      switchInFlight.delete(tmuxName)  // don't leave a stale lock if the pre-flight reply threw
       await replyToTg(`❌ ${cmd} 失敗: ${err instanceof Error ? err.message : err}`)
     }
     return true
