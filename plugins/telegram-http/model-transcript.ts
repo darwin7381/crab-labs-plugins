@@ -6,6 +6,7 @@ import { writeJsonAtomic } from './atomic-json.ts'
 
 export const validModel = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9][a-z0-9._:-]*(?:\[1m\])?$/i.test(v)
 export type Selection = { id: string; default: boolean }
+type OverrideEdit = { before: unknown; after: unknown }
 
 export function selection(label: string): Selection | null {
   const isDefault = /\s+\(default\)$/i.test(label)
@@ -169,28 +170,32 @@ export function nextMainRequest(path: string, sid: string, pressedAt: number) {
 
 /** A native command writes its command-name/args followed by stdout. In 2.1.332
  * /clear writes an empty system/local_command stdout in the *new* session. */
-export function controlOutput(path: string, sid: string, command: string, since: number, until: number): string | null {
+export function controlOutput(path: string, sid: string, command: string, since: number, until: number, before?: Mark): string | null {
   if (basename(path) !== sid + '.jsonl') return null
   const [name, ...args] = command.split(' ')
   let fd: number
   try { fd = openSync(path, 'r') } catch { return null }
   try {
-    const size = fstatSync(fd).size
+    const { size, ino } = fstatSync(fd)
     let output: { text: string; local: boolean; parent?: string } | undefined
-    for (const { start, text } of linesBack(fd, size)) {
+    for (const { start, text } of linesBack(fd, size, before?.ino === ino ? before.size : 0)) {
       if (size - start > 1024 * 1024) break
       let r
       try { r = JSON.parse(text) } catch { output = undefined; continue }
-      if (r?.sessionId !== sid || r.isSidechain || r.isApiErrorMessage || r.querySource && r.querySource !== 'repl_main_thread') continue
-      const local = r.type === 'system' && r.subtype === 'local_command' && r.level === 'info'
+      if (!r || r.isSidechain || r.agentId || r.isApiErrorMessage || r.querySource && r.querySource !== 'repl_main_thread') continue
+      // Older /model rows omit sessionId. The named transcript and the fresh command/args pair still bind the output.
+      if (r.sessionId !== sid && !(name === '/model' && r.sessionId == null)) continue
+      const local = r.type === 'system' && r.subtype === 'local_command' && (name === '/model' || r.level === 'info')
       if (!local && r.type !== 'user' && r.type !== 'assistant') continue
       const at = Date.parse(r.timestamp)
       if (at < since) break
       if (!Number.isFinite(at) || at > until) { output = undefined; continue }
-      const body = local ? r.content : r.message?.content
+      const content = local ? r.content : r.message?.content
+      const body = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' ? content[0].text : content
       if (r.type === 'user' && typeof body === 'string' && output && (!output.parent || output.parent === r.uuid)) {
         const cmd = /^<command-name>([^<]+)<\/command-name>\s*<command-message>[^<]*<\/command-message>\s*<command-args>([^<]*)<\/command-args>$/.exec(body)
         if (cmd?.[1] === name && cmd[2] === args.join(' ')) {
+          if (name === '/model') return output.text // a refusal can itself begin with "Error"
           if (name === '/clear') return output.local && output.parent && output.parent === r.uuid && output.text === '' ? '' : null
           if (name === '/effort' && (/^Set effort level to `?(\w+)/i.exec(output.text)?.[1]?.toLowerCase() !== args[0]?.toLowerCase()) &&
               !(args[0]?.toLowerCase() === 'auto' && /^Effort level set to auto\b/i.test(output.text))) return null
@@ -202,6 +207,20 @@ export function controlOutput(path: string, sid: string, command: string, since:
     }
   } finally { closeSync(fd) }
   return null
+}
+
+/** Bind a refusal to the submitted /model and its fresh stdout, even if a previous press used the same millisecond. */
+export function watchModelRefusal(path: string, sid: string, command: string, since: number) {
+  const before = transcriptMark(path)
+  return (until: number): string | null => {
+    const output = controlOutput(path, sid, command, since, until, before)
+    const refused = output && /^(?:([\s\S]+?)\s*·\s*)?model not changed[.!]?$/i.exec(output)
+    if (!refused) return null
+    const reason = refused[1]?.trim()
+    if (!reason) return 'Claude Code 拒絕切換模型（model not changed）'
+    const limited = /\b(?:429|rate limit|quota)\b/i.test(reason)
+    return (limited ? 'Claude Code 因用量限制拒絕切換模型：' : 'Claude Code 拒絕切換模型：') + reason
+  }
 }
 
 function newestChange(fd: number, mark: Mark, from: number) {
@@ -302,10 +321,20 @@ export class MainModelTranscript {
 
   // Polling continues while the TUI is busy or restarting. A receipt for another
   // model during this command must not replace the choice the supervisor will read.
-  async withSelection<T>(value: string, switchMain: (writeError: string | null) => Promise<T>): Promise<T> {
-    const writeError = this.remember(value)
+  async withSelection<T>(value: string, switchMain: (writeError: string | null, undo: () => string | null) => Promise<T>): Promise<T> {
+    let saved: OverrideEdit | undefined
+    const writeError = this.remember(value, edit => { saved = edit })
+    const undo = (): string | null => {
+      if (!saved || saved.before === saved.after) return null
+      const { before, after } = saved
+      try {
+        // Re-read the manifest: keep other fields and any model chosen since we typed.
+        if (!this.editOverride(m => m.model_override === after ? before : m.model_override)) return '主對話的 .cc-agent.json 已變動'
+        return null
+      } catch (e) { return e instanceof Error ? e.message : String(e) }
+    }
     this.requested = { value, saved: writeError === null }
-    try { return await switchMain(writeError) }
+    try { return await switchMain(writeError, undo) }
     finally {
       this.acceptedAt = Math.max(this.acceptedAt, Date.now())
       this.requested = undefined
@@ -321,10 +350,12 @@ export class MainModelTranscript {
     } catch { return null }
   }
 
-  remember(value: string): string | null {
+  remember(value: string, onSave?: (edit: OverrideEdit) => void): string | null {
     if (!validModel(value)) return '模型代號無效'
     try {
-      if (!this.apply(selection(value)!)) return '主對話的 .cc-agent.json 已變動'
+      const edit = this.apply(selection(value)!)
+      if (!edit) return '主對話的 .cc-agent.json 已變動'
+      onSave?.(edit)
     } catch (e) { return e instanceof Error ? e.message || e.name : String(e) }
     // A late read of the old TUI must not overwrite a newer command.
     this.pending = null
@@ -332,16 +363,19 @@ export class MainModelTranscript {
     return null
   }
 
-  private apply(change: Selection): boolean {
+  private apply(change: Selection) {
+    return this.editOverride(m => matchesModel(m.model ?? 'default', change) ? undefined : change.id)
+  }
+
+  private editOverride(next: (manifest: { model?: string; model_override?: unknown }) => unknown): OverrideEdit | null {
     const previous = readFileSync(this.manifest, 'utf8'), m = JSON.parse(previous)
     if (!m || typeof m !== 'object' || Array.isArray(m) || (this.tmux && m.tmux_session && m.tmux_session !== this.tmux)) throw Error('主對話的 .cc-agent.json 不符')
-    if (matchesModel(m.model ?? 'default', change)) {
-      if (!Object.hasOwn(m, 'model_override')) return true
-      delete m.model_override
-    } else {
-      if (m.model_override === change.id) return true
-      m.model_override = change.id
+    const before = m.model_override, after = next(m)
+    if (before !== after) {
+      if (after === undefined) delete m.model_override
+      else m.model_override = after
+      if (!writeJsonAtomic(this.manifest, m, previous)) return null
     }
-    return writeJsonAtomic(this.manifest, m, previous)
+    return { before, after }
   }
 }

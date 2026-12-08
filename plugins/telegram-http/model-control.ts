@@ -3,7 +3,7 @@ import { regionParts, screenActivity, screenFacts, menuOptions, type MenuOption 
 import type { StopCommand } from './lanes-main.ts'
 import { isClaudeCmd } from './duty-officer.ts'
 import { SYNC_INPUT, type ModelMain, type Snap } from './pane-look.ts'
-import { MainModelTranscript, controlOutput, lastAnswerModel, matchesModel, modelReceipt, nextMainRequest, requestSince, selection, submittedQueue, validModel, type Selection } from './model-transcript.ts'
+import { MainModelTranscript, controlOutput, lastAnswerModel, matchesModel, modelReceipt, nextMainRequest, requestSince, selection, submittedQueue, validModel, watchModelRefusal, type Selection } from './model-transcript.ts'
 import { transcriptMark, type Mark } from './transcript-lines.ts'
 
 // writable: the input box takes a new message without joining a queue of other messages.
@@ -16,7 +16,7 @@ type QueuedModel = { main: ModelMain; check: ReturnType<typeof submittedQueue>; 
 // receipted: the request already has its receipt (an earlier attempt sent it), so this attempt sends none.
 // typed: this attempt typed the command into an identified pane. waited: it waited for a main that was not there.
 // typedMain: the main the command was typed into.
-type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean; typed?: boolean; typedMain?: ModelMain; waited?: boolean }
+type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean; typed?: boolean; typedMain?: ModelMain; waited?: boolean; refused?: boolean }
 export type ControlResult = string
 
 type Capture = (until: number, followSession: boolean) => Promise<BoundPane | PaneFailure>
@@ -393,7 +393,7 @@ export class MainModelControl {
     return 'reason' in first ? first : { ...first, capture }
   }
 
-  private async execute(command: string, notice: ControlNotice, beforeType: () => void, attempt?: ModelAttempt): Promise<string | null> {
+  private async execute(command: string, notice: ControlNotice, beforeType: () => void, attempt: ModelAttempt): Promise<string | null> {
     const model = command.startsWith('/model ') ? command.slice(7) : null
     const timeout = Date.now() + this.io.idleMs
     const immediate = attempt?.immediate
@@ -526,6 +526,7 @@ export class MainModelControl {
       const ownQueue = queued?.check ?? submittedQueue(submittedMain.transcript, submittedMain.sessionId, command)
       if (attempt) attempt.queue = { main: { ...bound.main, paneId: bound.pane.id }, check: ownQueue, sentNow: false }
       const sentAt = Date.now()
+      const refusal = model !== null ? watchModelRefusal(submittedMain.transcript, submittedMain.sessionId, command, sentAt) : undefined
       if (!queued) await this.io.type(target.id, command)
       typed = true
       if (attempt) { attempt.typed = true; attempt.typedMain = submittedMain }
@@ -551,6 +552,8 @@ export class MainModelControl {
         const followingClear = command === '/clear' && now.sessionId !== submittedMain.sessionId
         description = live.description
         if (model !== null) {
+          const refused = same && refusal?.(deadline)
+          if (refused) { attempt.refused = true; return refused }
           if (same && live.modelToast && freshToast(bound.pane.text, live.text, live.modelToast, command)) {
             const named = modelReceipt(live.modelToast)
             if (named && matchesModel(model, named)) return '✅ 主對話已切換為 ' + named.id
@@ -685,7 +688,7 @@ export class MainModelControl {
 
   private async switchModel(model: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand,
     attempt: ModelAttempt = {}): Promise<ControlResult> {
-    return this.transcript.withSelection(model, async writeError => {
+    return this.transcript.withSelection(model, async (writeError, undo) => {
       const tries = attempt.immediate ? 1 : Math.max(1, this.io.tries ?? 3)
       let result: string | null = null, note = '', busy = false, made = 0, typedAny = false
       for (let n = 1; ; n++) {
@@ -706,6 +709,10 @@ export class MainModelControl {
           result = '沒送：' + (e instanceof Error ? e.message : String(e))
         }
         note = restore?.() ?? note
+        if (current.refused && result !== null) {
+          const undoError = undo()
+          return result + note + (undoError ? '（設定檔的模型無法還原：' + undoError + '）' : '')
+        }
         busy = !!current.busyTarget
         typedAny ||= !!current.typed
         if (result === null || result.startsWith('✅') || n >= tries || !this.retry(result)) break

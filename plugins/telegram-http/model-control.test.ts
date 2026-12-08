@@ -329,6 +329,82 @@ test('a failed attempt is reported and tried again, then succeeds', async () => 
   expect(f.restarts).toEqual([])
 })
 
+const rateLimit = "API error: 429 This request would exceed your account's rate limit. Please try again later"
+function recordModelOutput(path: string, value: string, output: string, extra = {}) {
+  const row = { type: 'user', sessionId: 'main', timestamp: new Date().toISOString(), ...extra }
+  const command = `<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>${value}</command-args>`
+  for (const content of [command, `<local-command-stdout>${output}</local-command-stdout>`]) {
+    appendFileSync(path, JSON.stringify({ ...row, message: { content } }) + '\n')
+  }
+}
+const recordRefusal = (path: string, value: string, reason = rateLimit, extra = {}) =>
+  recordModelOutput(path, value, reason + ' · model not changed', extra)
+
+for (const [value, prior] of [['opus', 'previous'], ['haiku', undefined], ['sonnet', 'previous']] as const) {
+  test(`CC-REFUSED: /model ${value} reports the 429 once and preserves the prior override`, async () => {
+    const f = setup(undefined, undefined, 2000, 3)
+    const manifest = join(f.path, '..', '.cc-agent.json')
+    writeFileSync(manifest, JSON.stringify({ model: 'sonnet', model_override: prior }))
+    f.ctx.send = () => {
+      recordRefusal(f.path, value)
+      const m = JSON.parse(readFileSync(manifest, 'utf8'))
+      writeFileSync(manifest, JSON.stringify({ ...m, other: 'edited during switch' }))
+    }
+    const notices: string[] = []
+    const result = await f.ctl.command('/model ' + value, async text => { notices.push(text) })
+    expect({ result, notices, keys: f.keys, restarts: f.restarts, override: f.override() }).toEqual({
+      result: 'Claude Code 因用量限制拒絕切換模型：' + rateLimit,
+      notices: ['正在換成 ' + value], keys: ['/model ' + value, 'Enter'], restarts: [], override: prior,
+    })
+    expect(JSON.parse(readFileSync(manifest, 'utf8')).other).toBe('edited during switch')
+    expect(f.ctl.observed()).toBeNull()
+  })
+}
+
+test('CC-REFUSED: another cause and a newer override both survive the refusal', async () => {
+  const f = setup()
+  f.ctx.send = () => {
+    writeFileSync(join(f.path, '..', '.cc-agent.json'), JSON.stringify({ model: 'sonnet', model_override: 'newer' }))
+    recordRefusal(f.path, 'opus', 'Error: Model unavailable for this account')
+  }
+  await f.request()
+  expect(f.messages).toEqual(['Claude Code 拒絕切換模型：Error: Model unavailable for this account'])
+  expect(f.override()).toBe('newer')
+  expect(f.restarts).toEqual([])
+})
+
+test('CC-REFUSED: a local command with no reason reports only what Claude Code said', async () => {
+  const f = setup()
+  f.ctx.send = () => {
+    const timestamp = new Date().toISOString()
+    const command = '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>opus</command-args>'
+    const rows = [
+      { type: 'user', uuid: 'cmd', message: { content: [{ type: 'text', text: command }] } },
+      { type: 'system', subtype: 'local_command', level: 'error', parentUuid: 'cmd', content: '<local-command-stdout>model not changed</local-command-stdout>' },
+    ]
+    for (const row of rows) appendFileSync(f.path, JSON.stringify({ ...row, timestamp, sessionId: 'main' }) + '\n')
+  }
+  await f.request()
+  expect(f.messages).toEqual(['Claude Code 拒絕切換模型（model not changed）'])
+  expect(f.override()).toBe('previous')
+  expect(f.restarts).toEqual([])
+})
+
+test('CC-REFUSED: old, unrelated and sidechain refusals do not cancel a successful switch', async () => {
+  const f = setup()
+  recordRefusal(f.path, 'opus')
+  f.ctx.send = () => {
+    recordRefusal(f.path, 'haiku')
+    recordRefusal(f.path, 'opus', rateLimit, { isSidechain: true })
+    recordRefusal(f.path, 'opus', rateLimit, { sessionId: 'sibling' })
+    recordRefusal(f.path, 'opus', rateLimit, { agentId: 'lane' })
+    f.record('Opus 5.5')
+  }
+  await f.request()
+  expect(f.messages).toEqual(['✅ 主對話已切換為 claude-opus-5-5'])
+  expect(f.override()).toBe('claude-opus-5-5')
+})
+
 test('a draft in the input box is not retried and gets no restart while busy', async () => {
   const f = setup(undefined, undefined, 2000, 3)
   f.ctx.busy = true
