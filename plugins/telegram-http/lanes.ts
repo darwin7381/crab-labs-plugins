@@ -26,7 +26,7 @@ import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
 import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
-import { createMain, mainContext, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
+import { createMain, itemCanProbeWall, mainContext, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { isNonPersonKind, scheduledResult, whoOf } from './onsen-client.ts'
 import { heldDescription, ImmutableReceiptError, type HeldCall } from './onsen-receive.ts'
@@ -949,7 +949,7 @@ function lastMainItem(id: string): { id: string; n: number } | null {
 function personTarget(ev: InEvent | null | undefined, state: string, ready: boolean, offered: boolean): WakeState['personTarget'] {
   if (ev?.source !== 'telegram' || ev.synthetic) return undefined
   if (state === 'starting') return 'held:starting'
-  if (!ready || ev.onsen_items?.some(ref => !mayTakeItem(ref, 'usage_limit'))) return 'held:wall'
+  if (!ready || ev.onsen_items?.some(ref => !itemCanProbeWall(ref))) return 'held:wall'
   return state === 'in_turn' || offered ? 'main_after_step' : 'main_now'
 }
 function tapRoute(row: Record<string, unknown>, ev?: InEvent): void {
@@ -4556,7 +4556,7 @@ function laneMayTake(it: QItem): boolean {
     it.keeperProbe = clear
     return true
   }
-  if (keeper?.walled && !refs.every(r => r.kind === 'message' && !r.reason?.startsWith('usage_limit'))) return false
+  if (keeper?.walled && !refs.every(itemCanProbeWall)) return false
   const refused = Math.max(last ?? 0, keeper?.lastWallMs ?? 0)
   if (personCanProbe(refused)) return true
   itemReceiver!.dueAt(new Date(refused + 60_000).toISOString())

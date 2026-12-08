@@ -48,6 +48,9 @@ import { takeModeActive } from './onsen-take.ts'
 import type { ItemReceiver, Outcome, ReportFields } from './onsen-receive.ts'
 import { ACCOUNT_WALL, ResumeItems, resumeNotification, resumeText, type CutTurn, type ResumeLine } from './onsen-resume.ts'
 
+/** A claimed Item carries its earlier quota refusal across daemon restarts. */
+export function itemCanProbeWall(ref: ItemRef): boolean { return !ref.reason?.startsWith('usage_limit') }
+
 export type MainEnv = {
   takingItems?: () => boolean
   writeItem?: import('./onsen-item-writes.ts').ItemWriter
@@ -377,8 +380,7 @@ export function createMain(E: MainEnv) {
     const refused = accountFailure(r.reason) || accountCut(r)
     // A fresh item can probe at the person's pace. A taken Item that this wall already
     // refused waits for a clear, including when its refusal was recorded before this boot.
-    return wall.person && !refused && (!r.onsen_items || r.onsen_items.every((ref: ItemRef) =>
-      !ref.reason?.startsWith('usage_limit') && mayTakeItem(ref, 'usage_limit')))
+    return wall.person && !refused && (!r.onsen_items || r.onsen_items.every(itemCanProbeWall))
   }
   /** WO-177 一: mainCanTake() for the live gen (false: no gen) */
   function mainCanTake(): boolean { const g = currentGen(); return !!g && canTake(g) }

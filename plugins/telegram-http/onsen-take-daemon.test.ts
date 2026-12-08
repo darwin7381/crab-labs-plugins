@@ -2799,6 +2799,19 @@ test('a lane on the keeper model probes once per fresh clear', async () => {
   expect(d.f.calls.filter(c => c.path === '/v1/messages')).toHaveLength(0)
 })
 
+test('a fresh alert probes a minute-old keeper wall on the lane model', async () => {
+  const d = await daemon({}, 200, root => {
+    const env = wallFixture(root, 'lane-model')
+    keeperWall(root, true, new Date(Date.now() - 60_000).toISOString())
+    rmSync(join(root, 'refuse'))
+    return env
+  })
+  const row = incident(d, '104')
+  await waitFor(() => row.in_session_at != null)
+  expect(d.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([[row.id]])
+  expect(d.f.history.find(h => h.item_id === row.id && h.body.outcome === 'in_session')?.body.session_id).toMatch(/^adam\.reflex\./)
+}, 12_000)
+
 test('a lane-only 429 lets a real alert probe after 60 s and clears only that lane on success', async () => {
   const d = await daemon({}, 200, root => {
     const env = wallFixture(root, 'other-model')

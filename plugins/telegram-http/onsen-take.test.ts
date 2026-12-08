@@ -1651,22 +1651,36 @@ test('message Items carry the sender kind at read time; missing kinds keep perso
   expect(mayTakeItem(legacy, 'in_turn')).toBe(true) // pre-WO-217 journal
 })
 
-test('after the wall’s 60 seconds only a person probes, and an interrupted agent message reports cut', async () => {
-  const r = await mainRig(), peer = r.f.add('peer-mention', 'message', { from: 'lab-b' }), guest = r.f.add('guest-probe', 'message', { from: 'tg-42' })
-  r.setWall({ walled: true, clearedMs: null, lastWallMs: Date.now() - 61_000, resets_at: null })
+test('after the wall’s 60 seconds a fresh agent message probes and an interrupted agent message reports cut', async () => {
+  const r = await mainRig(), peer = r.f.add('peer-mention', 'message', { from: 'lab-b' })
+  r.setWall({ walled: true, clearedMs: null, lastWallMs: Date.now() - 61_000 })
   const did = r.enqueue(peer)
-  r.enqueue(guest)
   await until(() => r.offers.length === 1)
-  expect(r.offers[0].params.content).toBe(guest.id)
-  expect(peer.claim).toBeNull()
-  await r.hook('UserPromptSubmit', { dids: [r.offers[0].params.meta.did] }); await r.sync()
+  expect(r.offers[0].params.content).toBe(peer.id)
+  await r.hook('UserPromptSubmit', { dids: [did], prompt_id: 'agent-turn' }); await r.sync()
   r.setWall(null)
-  await r.hook('Stop', { phase: 'final' })
-  await until(() => r.offers.length === 2)
-  await r.hook('UserPromptSubmit', { dids: [did], prompt_id: 'agent-turn' })
   await r.hook('UserPromptSubmit', { prompt_id: 'later-turn' }); await r.sync()
   expect(r.outcomes(peer.id)).toEqual(['in_session', 'cut'])
   expect(peer.reason).toBe('cut')
+})
+
+test('a program Item probes a quota wall at the same pace and binds to the local session; previously refused Items wait', async () => {
+  const r = await mainRig()
+  const refused = r.f.add('refused', 'mail', { reason: 'usage_limit_probe' })
+  const mail = r.f.add('fresh-mail', 'mail')
+  r.setWall({ walled: true, clearedMs: null, lastWallMs: Date.now() })
+  r.enqueue(refused)
+  const did = r.enqueue(mail)
+  await r.m.pump()
+  expect(r.claims.held()).toEqual([])
+  r.setWall({ walled: true, clearedMs: null, lastWallMs: Date.now() - 60_000 })
+  await r.m.tick()
+  await until(() => r.offers.length === 1)
+  expect(r.offers[0].params.meta.did).toBe(did)
+  expect(r.f.calls.filter(c => c.path.endsWith('/take')).map(c => c.body.item_ids)).toEqual([[mail.id]])
+  await r.hook('UserPromptSubmit', { dids: [did] }); await r.sync()
+  expect(JSON.parse(readFileSync(r.file, 'utf8')).claims[mail.id]).toMatchObject({ session_id: 'main', registry_session: r.sid, turn: 'turn' })
+  expect(refused.claim).toBeNull()
 })
 
 test('20 s without a bind returns the offer, the same did can bind once on a new claim', async () => {
