@@ -22,6 +22,7 @@
  * (main writes), run/ (per-run MCP configs, stderr).
  */
 import { warnSend } from './outbound-log.ts'
+import { hookPlugin, prepareWorkspacePin } from './fleet-launch.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -4042,15 +4043,20 @@ function probeTick(): void {
     else wallUp(walled ?? { kind: S.wall.kind, text: S.wall.text }, 'probe')
   })
 }
+function lanePin(): string | undefined {
+  return prepareWorkspacePin(D.workspaceDir, D.agent, undefined, msg => D.log('warn', msg))
+}
+
 /** A one-line run with no tools: does a model call get through at all? cb(walled, ok): ok = it does. */
 function bareProbe(model: string, actor: string, cb: (walled: { kind: string; text: string } | null, ok: boolean) => void): void {
   let walled: { kind: string; text: string } | null = null, buf = '', done = false
   const finish = (ok: boolean) => { if (!done) { done = true; cb(walled, ok && !walled) } }
   let child: ChildProcess
   try {
-    child = spawn(CLAUDE_BIN, ['-p', 'Reply with the single word OK.', '--model', model, '--output-format', 'stream-json', '--verbose'],
+    const pin = lanePin()
+    child = spawn(CLAUDE_BIN, ['-p', 'Reply with the single word OK.', '--model', model, '--output-format', 'stream-json', '--verbose', ...(pin ? ['--settings', pin] : [])],
       { cwd: join(LANES_DIR, 'run'), env: laneEnv({ id: actor, thread: '' } as Lane), stdio: ['ignore', 'pipe', 'ignore'] })
-  } catch { finish(false); return }
+  } catch (e) { D.log('warn', `lanes: could not start account probe: ${e}`); finish(false); return }
   const limit = setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 120_000)
   child.stdout!.setEncoding('utf8')
   child.stdout!.on('data', (chunk: string) => {
@@ -5156,7 +5162,7 @@ function receivedRun(it: QItem, given: Set<string>, gone: Set<string>, receiver:
   if (readyRun !== it && waitingRun !== it) endRun(it, 'dropped', { why: 'Onsen item no longer waiting' })
   return readyRun
 }
-function startRun(it: QItem, acquired = false): void {
+function startRun(it: QItem, acquiredSettings?: string[]): void {
   const lane = S.lanes[it.lane]
   if (!lane) {                                                             // 002w (A, gap 22): what its event set owes goes to the main
     endRun(it, 'died', { why: 'lane gone' })
@@ -5187,14 +5193,26 @@ function startRun(it: QItem, acquired = false): void {
     saveState(); return
   }
   const refs = runEvents(it).flatMap(ev => ev.onsen_items ?? [])
-  if (refs.length && !acquired) {
+  let settingsArgs = acquiredSettings
+  if (!settingsArgs) {
+    try {
+      const pin = lanePin(), settings = join(LANES_DIR, 'lane-settings.json')
+      settingsArgs = pin ? ['--plugin-dir', hookPlugin(settings), '--settings', pin] : ['--settings', settings]
+    } catch (e) {
+      D.log('error', `lanes: cannot prepare settings for ${lane.id}: ${e}`)
+      it.not_before = Date.now() + RETRY_BACKOFF_MS
+      setTimeout(pump, RETRY_BACKOFF_MS + 20).unref()
+      return
+    }
+  }
+  if (refs.length && !acquiredSettings) {
     if (!itemReceiver?.mode.active) return
     const receiver = itemReceiver
     startingItems.add(lane.id)
     void receiver.receive(refs).then(({ given, gone }) => {
       if (it.state === 'queued' && lane.status !== 'closed' && !th?.stopped && !sessionBusy(it)) {
         const received = receivedRun(it, given, gone, receiver)
-        if (received) startRun(received, true)
+        if (received) startRun(received, settingsArgs)
       } else {
         const taken = refs.filter(ref => given.has(ref.onsen_item_id))
         if (lane.status === 'closed' || th?.stopped) receiver.report(taken, 'reassigned', { note: `${lane.id} 在收下這件事之前已關閉。` })
@@ -5224,7 +5242,7 @@ function startRun(it: QItem, acquired = false): void {
   const args = ['-p', runPrompt(it, lane, cardUpdate, bc, chat), '--model', lm.model, ...sess]
   args.push('--strict-mcp-config', '--mcp-config', mcpCfg,
     '--append-system-prompt-file', laneSystemPromptFile(lane.kind),        // 002l (D15): card + CLAUDE.md context + memory index, one file per kind
-    '--settings', join(LANES_DIR, 'lane-settings.json'), '--setting-sources', 'project,local',   // the plugin's lane settings, never the user's (writeLaneSettings)
+    ...settingsArgs, '--setting-sources', 'project,local',
     '--output-format', 'stream-json', '--verbose',
     '--dangerously-skip-permissions',
     '--disable-slash-commands', '--tools', laneBuiltinTools(lane.kind),     // 002k (B1)

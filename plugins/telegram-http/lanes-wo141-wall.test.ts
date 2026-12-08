@@ -11,6 +11,10 @@ import { join } from 'path'
 process.env.LANES_FLOOD_CONTROL = '0'
 const L = await import('./lanes.ts?wo141-wall') as typeof import('./lanes.ts')
 const dir = mkdtempSync(join(tmpdir(), 'lanes-wo141-wall-'))
+const savedHome = process.env.HOME
+process.env.HOME = dir
+writeFileSync(join(dir, '.cc-agent-tg.json'), JSON.stringify({ name: 'claude-plutus' }))
+const pin = join(dir, '.claude', 'fleet-pins', 'claude-plutus.json')
 process.env.LANES_DIR = dir
 copyFileSync(process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json', join(dir, 'router.json'))
 const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
@@ -18,6 +22,7 @@ const GO = join(dir, 'go'), bin = join(dir, 'lane.py')
 writeFileSync(bin, `#!/usr/bin/env python3
 import json, os, sys, time
 argv = sys.argv[1:]
+with open('${dir}/argv.jsonl', 'a') as f: f.write(json.dumps(argv) + '\\n')
 open('${dir}/runs.log', 'a').write(('bare' if 'Reply with the single word OK.' in argv else 'run') + '\\n')
 print(json.dumps({'type': 'assistant', 'message': {'id': 'm1', 'usage': {'input_tokens': 10, 'output_tokens': 2}, 'content': [{'type': 'text', 'text': 'ok'}]}}), flush=True)
 t0 = time.time()
@@ -35,7 +40,8 @@ const sent: string[] = []
 L.lanesInit({ role: 'tg', agent: 'plutus', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, deliverToMain: () => {}, authOk: () => false,
   registryNames: () => ['eve'], sendBot: async (_c: string, t: string) => { sent.push(t); return 900 + sent.length }, joeyChatId: () => '1',
   usageWall: () => uw } as any)
-afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restoreBin); L.__setWallProbe(300_000); delete process.env.LANES_FLOOD_CONTROL })
+afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restoreBin); L.__setWallProbe(300_000); delete process.env.LANES_FLOOD_CONTROL
+  if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(fn: () => boolean, ms = 8000): Promise<boolean> { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await sleep(20) } return fn() }
 const rows = (n: string): any[] => { try { return readFileSync(join(dir, n), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
@@ -74,6 +80,12 @@ test('the plutus timeline: the daemon\'s clear (probe_after_switch) ends the lan
   expect(follows().at(-1)).toMatchObject({ why: 'clear', cleared_by: 'probe_after_switch', then: 'down' })
   expect(rows('lanes.jsonl').some(r => r.kind === 'wall_probe')).toBe(false)   // the lanes' own back-off never ran
   await finish()
+  const [argv] = rows('argv.jsonl') as string[][]
+  expect(argv.filter(a => a === '--settings')).toHaveLength(1)
+  expect(argv[argv.indexOf('--settings') + 1]).toBe(pin)
+  expect(readFileSync(pin, 'utf8')).toBe('{}')
+  expect(JSON.parse(readFileSync(join(argv[argv.indexOf('--plugin-dir') + 1], 'hooks', 'hooks.json'), 'utf8')).hooks)
+    .toEqual(JSON.parse(readFileSync(join(dir, 'lane-settings.json'), 'utf8')).hooks)
 })
 
 test('a clear nothing backs (the state no longer fresh): the lanes probe at once (one run), and its answer takes the wall down', async () => {
@@ -111,7 +123,10 @@ test('each clear is followed once: a lane that walls again after it keeps its ow
   await sleep(600)
   expect(follows().length).toBe(before + 1)                                // the same clear: not followed again
   expect(L.wallActive()).toBe(true)                                        // its own probe (a bare run here) decides
-  await until(() => runs().includes('bare'), 3000)
+  expect(await until(() => runs().includes('bare'), 3000)).toBe(true)
+  const calls = rows('argv.jsonl') as string[][]
+  const probe = calls.findLast(a => a.includes('Reply with the single word OK.'))!
+  expect(probe.slice(probe.indexOf('--settings'), probe.indexOf('--settings') + 2)).toEqual(['--settings', pin])
   writeFileSync(GO, 'ok')
   expect(await until(() => !L.wallActive(), 5000)).toBe(true)
   // no fresh state at all: the lanes' own probe, as before

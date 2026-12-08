@@ -69,5 +69,8 @@ test('a lane run: --setting-sources project,local (the user\'s settings, their h
   const a: string[] = got.argv
   expect(a[a.indexOf('--setting-sources') + 1]).toBe('project,local')
   expect(a[a.indexOf('--settings') + 1]).toBe(join(dir, 'lane-settings.json'))
+  expect(a.filter(arg => arg === '--settings')).toHaveLength(1)
+  expect(a).not.toContain('--plugin-dir')
+  expect(logs.filter(l => l.includes('no manifest'))).toHaveLength(1)
   expect(got.login).toBe('test-login'); expect(got.autoupd).toBe('1')
 })
