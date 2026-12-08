@@ -28,7 +28,8 @@
 //   env          TELEGRAM_HTTP_PORT / DISCORD_HTTP_PORT / AGENT_INBOX_PORT (the manifest's .channels → claude_command's assignments),
 //                DISABLE_AUTOUPDATER=1, telemetry with the endpoint at the telegram daemon's /v1/logs (launch.telemetry=false: none), claude_command's
 //                other assignments, launch.env
-//   session      chooseSession(): the one place for --settings / --resume / --session-id / --continue
+//   account      the manifest name (or its directory name) selects ~/.claude/fleet-pins/<id>.json
+//   session      chooseSession(): the main hooks and --resume / --session-id / --continue
 //
 // Order of the argv: binary, --channels…, --disallowedTools…, --dangerously-skip-permissions, other flags, --model, session args, the rest of the
 // next-args file. Claude Code does not care about the order; `compare` reports an order-only difference as "same (order)".
@@ -37,7 +38,7 @@
 //   "launch": { "claude_bin", "plugin_dir", "lanes": true|false, "lanes_agent", "channels": [...], "disallowed_tools": [...],
 //               "skip_permissions", "extra_args": [...], "env": {...}, "telemetry", "machine_defaults", "next_args_file", "fresh_marker", "state_file" }
 
-import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, fchmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { homedir, hostname, tmpdir } from 'os'
 import { basename, dirname, join, resolve } from 'path'
@@ -102,6 +103,7 @@ export function ensurePinFile(path: string): void {
   const tmp = join(dir, `.${randomUUID()}.tmp`)
   const fd = openSync(tmp, 'wx', 0o600)
   try {
+    fchmodSync(fd, 0o600)
     writeFileSync(fd, '{}')
     // rename would overwrite a pin installed since the lstat. link is atomic and refuses to replace it.
     try { linkSync(tmp, path) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e }
@@ -113,15 +115,27 @@ const missingManifestLogged = new Set<string>()
 /** A lane name can be shorter than the manifest name. Use it only to disambiguate a shared workspace. */
 export function prepareWorkspacePin(workspace: string, hint?: string, home = launchHome(), log: (s: string) => void = console.error): string | undefined {
   const dir = resolve(workspace)
-  const candidates = manifestsIn(dir).map(path => {
-    const m = readManifest(path)
-    return { id: agentId(m, path), tmux: m.tmux_session }
+  const files = manifestsIn(dir)
+  const candidates = files.flatMap(path => {
+    try {
+      const m = readManifest(path)
+      if (!m || typeof m !== 'object' || Array.isArray(m) || (m.name != null && typeof m.name !== 'string')) return []
+      return [{ id: agentId(m, path), m }]
+    } catch { return [] }
   })
-  const matches = candidates.filter(c => hint && (c.id === hint || c.tmux === hint))
-  const selected = candidates.length === 1 ? candidates : matches.length ? matches : candidates.filter(c => c.id.replace(/^claude-/, '') === hint)
-  if (selected.length !== 1) {
+  let selected = candidates
+  if (files.length > 1) {
+    selected = candidates.filter(c => hint && (c.id === hint || c.m.tmux_session === hint))
+    if (!selected.length && hint) selected = candidates.filter(({ id, m }) => {
+      if (id.replace(/^claude-/, '') === hint || m.launch?.lanes_agent === hint) return true
+      try { return !!m.claude_command && parseClaudeCommand(m.claude_command).lanes?.agent === hint } catch { return false }
+    })
+  }
+  const ids = new Set(selected.map(c => c.id))
+  if (ids.size !== 1) {
     if (!missingManifestLogged.has(dir)) {
-      log(`fleet-pins: ${candidates.length ? 'ambiguous manifests' : 'no manifest'} in ${dir}; launching without an account pin`)
+      const why = !files.length ? 'no manifest' : !candidates.length ? 'no readable manifest' : 'ambiguous manifests'
+      log(`fleet-pins: ${why} in ${dir}; launching without an account pin`)
       missingManifestLogged.add(dir)
     }
     return
@@ -154,12 +168,25 @@ export function hookPlugin(settings: string, dry = false): string {
   return plugin
 }
 
-/** Also accepts the session arguments produced by an older copy of lanes-launch. */
-export function mainPinArgs(sessionArgs: string[], settings: string, pin: string, dry = false): string[] {
-  if (sessionArgs[0] === '--settings' && sessionArgs[1] === settings) {
-    return ['--plugin-dir', hookPlugin(settings, dry), '--settings', pin, ...sessionArgs.slice(2)]
+/** A keeper may already supply this pin. A different settings source cannot silently replace it. */
+function withoutDuplicatePin(words: string[], pin: string): string[] {
+  const out: string[] = []
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]
+    if (word !== '--settings' && !word.startsWith('--settings=')) { out.push(word); continue }
+    const value = word === '--settings' ? words[++i] : word.slice('--settings='.length)
+    if (value !== pin) throw new Error('custom --settings conflicts with the manifest account pin')
   }
-  return ['--settings', pin, ...sessionArgs]
+  return out
+}
+
+/** The session flags of both old and current lanes-launch copies start with their generated main-settings.json. */
+export function mainPinArgs(sessionArgs: string[], pin: string, dry = false): string[] {
+  const [first, settings, ...rest] = sessionArgs
+  if (first === '--settings' && settings && basename(settings) === 'main-settings.json' && dirname(settings) !== dirname(pin)) {
+    return ['--plugin-dir', hookPlugin(settings, dry), '--settings', pin, ...withoutDuplicatePin(rest, pin)]
+  }
+  return ['--settings', pin, ...withoutDuplicatePin(sessionArgs, pin)]
 }
 
 /** the tmux session; a manifest without one is not a tmux claude agent (Pattern C launchd bridges) */
@@ -346,7 +373,7 @@ export type SessionChoice = {
 export type SessionInput = {
   workspace: string; home: string; env: NodeJS.ProcessEnv
   lanesOn: boolean; lanesWhy: string; pluginDir: string; lanesAgent: string
-  nextArgsFile: string; freshMarker?: string
+  nextArgsFile: string; freshMarker?: string; pin?: string
   dry: boolean                  // lanes-launch runs against a copy of the lanes files: nothing in the workspace is written
   consume: boolean              // take the keeper's next-args file and fresh marker (start only)
   newId?: () => string; now?: () => number
@@ -396,9 +423,12 @@ export async function chooseSession(si: SessionInput): Promise<SessionChoice> {
   const warnings: string[] = []
   const lanes: SessionChoice['lanes'] = { on: si.lanesOn, why_on: si.lanesWhy, plugin_dir: si.pluginDir, agent: si.lanesAgent }
 
+  let extra: string[] = []
   let next: SessionChoice['next_args']
   if (existsSync(si.nextArgsFile)) {
     const text = readTrim(si.nextArgsFile).replace(/\s*\n\s*/g, ' ')
+    extra = shellWords(text)
+    if (si.pin) extra = withoutDuplicatePin(extra, si.pin)
     let consumed = false
     if (si.consume) {
       try { renameSync(si.nextArgsFile, `${si.nextArgsFile}.used.${Math.floor(now() / 1000)}`); consumed = true } catch {
@@ -414,7 +444,6 @@ export async function chooseSession(si: SessionInput): Promise<SessionChoice> {
     if (si.consume) { try { rmSync(si.freshMarker); consumed = true } catch {} }
     fresh = { file: si.freshMarker, consumed }
   }
-  let extra = next?.text ? shellWords(next.text) : []
   let nextId: string | undefined
   for (let i = 0; i < extra.length; i++) {
     const t = extra[i]
@@ -569,11 +598,14 @@ export async function buildLaunch(manifestPath: string, o: BuildOpts = {}): Prom
   const freshMarker = L.fresh_marker ?? (channelBot ? '/tmp/channel-bot-fresh' : undefined)
   const stateFile = stateFileOf(m, workspace, home)
 
+  const extraArgs = withoutDuplicatePin([...(parsed?.extra ?? []), ...machine.args, ...(L.extra_args ?? [])], pin)
   if (!o.dry) ensurePinFile(pin)
   const session = await chooseSession({
-    workspace, home, env, lanesOn, lanesWhy, pluginDir: plugin.dir, lanesAgent, nextArgsFile, freshMarker,
+    workspace, home, env, lanesOn, lanesWhy, pluginDir: plugin.dir, lanesAgent, nextArgsFile, freshMarker, pin,
     dry: !!o.dry, consume: !!o.consume && !o.dry, newId: o.newId, now: o.now,
   })
+
+  session.args = mainPinArgs(session.args, pin, o.dry)
 
   // env
   const envOut = new Map<string, string>()
@@ -589,30 +621,15 @@ export async function buildLaunch(manifestPath: string, o: BuildOpts = {}): Prom
   // argv
   const disallowed = L.disallowed_tools ?? parsed?.disallowed ?? DEFAULT_DISALLOWED
   const skip = L.skip_permissions ?? (parsed ? parsed.skipPermissions : true)
-  // A keeper may already supply this pin. A different custom settings source cannot silently replace it.
-  const extras = (words: string[]): string[] => {
-    const out: string[] = []
-    for (let i = 0; i < words.length; i++) {
-      const word = words[i]
-      if (word === '--settings' || word.startsWith('--settings=')) {
-        if ((word === '--settings' ? words[++i] : word.slice('--settings='.length)) !== pin) {
-          throw new Error('custom --settings conflicts with the manifest account pin')
-        }
-      } else out.push(word)
-    }
-    return out
-  }
   const argv = [
     L.claude_bin ?? parsed?.bin ?? 'claude',
     ...channels.flatMap(c => ['--channels', c]),
     ...(disallowed.length ? ['--disallowedTools', ...disallowed] : []),
     ...(skip ? ['--dangerously-skip-permissions'] : []),
-    ...extras(parsed?.extra ?? []),
-    ...extras(machine.args),
-    ...extras(L.extra_args ?? []),
+    ...extraArgs,
     ...(model ? ['--model', model] : []),
-    ...mainPinArgs(session.args, join(lanesDir, 'main-settings.json'), pin, o.dry),
-    ...extras(session.extra),
+    ...session.args,
+    ...session.extra,
   ]
   return {
     manifest: path, name, tmux_session: tmux, workspace, host: o.host ?? hostname(), platform: o.platform ?? process.platform,
@@ -747,7 +764,7 @@ export function startState(p: LaunchPlan, extra: Record<string, unknown>): Recor
   }
 }
 
-/** kill a dead (or, with replace, a live) session, build the launch for real (takes the next-args file and fresh marker; lanes-launch writes),
+/** Build the launch for real (takes the next-args file and fresh marker; lanes-launch writes), replace the old session,
  *  wait for the telegram daemon's /healthz, start the TUI the platform's way, write the state file, answer the trust dialog */
 export async function startAgent(manifestPath: string, o: StartOpts = {}): Promise<StartResult> {
   const platform = o.platform ?? process.platform
@@ -761,12 +778,15 @@ export async function startAgent(manifestPath: string, o: StartOpts = {}): Promi
   const name = agentId(m, path)
   let snapshot: string | undefined
 
-  if (tm('has-session', '-t', `=${session}`).code === 0) {
+  const hasSession = tm('has-session', '-t', `=${session}`).code === 0
+  if (hasSession) {
     const cmd = tm('list-panes', '-t', `=${session}:`, '-F', '#{pane_current_command}').stdout.split('\n')[0]?.trim() ?? ''
     if (!SHELLS.has(cmd) && !o.replace) return { ok: false, reason: `tmux session ${session} is running ${cmd || 'something'}; pass --replace to restart it` }
-    const home = o.home ?? launchHome()
-    ensurePinFile(pinFile(name, home)) // a pin error must leave the running pane intact
-    const dir = o.snapshotDir ?? join(dirname(stateFileOf(m, workspaceOf(m, path, home), home)), 'crashes')
+  }
+  // Validate the settings and prepare the pin and hooks before replacing a running pane.
+  const plan = await buildLaunch(path, { ...o, dry: false, consume: true, platform })
+  if (hasSession) {
+    const dir = o.snapshotDir ?? join(dirname(plan.files.state), 'crashes')
     try {
       mkdirSync(dir, { recursive: true })
       const pane = tm('capture-pane', '-pt', `=${session}:`, '-S', '-5000')
@@ -781,7 +801,6 @@ export async function startAgent(manifestPath: string, o: StartOpts = {}): Promi
     await sleep(1000)
   }
 
-  const plan = await buildLaunch(path, { ...o, dry: false, consume: true, platform })
   for (const l of describePlan(plan)) log(l)
   const line = shellLine(plan)
   const wait = o.healthzWaitSecs ?? (Number(process.env.FLEET_LAUNCH_HEALTHZ_WAIT) || 120)

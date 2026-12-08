@@ -91,7 +91,7 @@ export function launchMain(o: LaunchOpts): Launch {
   const expected = join(lanesDir, 'main-expected')
   writeFileSync(`${expected}.tmp`, sid + '\n', { mode: 0o600 }); renameSync(`${expected}.tmp`, expected)
   const args = ['--settings', settings, resume ? '--resume' : '--session-id', sid]
-  return { args: pin ? mainPinArgs(args, settings, pin) : args, session_id: sid, resume, why, settings, expected }
+  return { args: pin ? mainPinArgs(args, pin) : args, session_id: sid, resume, why, settings, expected }
 }
 
 if (import.meta.main) {

@@ -96,6 +96,11 @@ test('workspace lookup uses manifest names, including variants and the directory
   writeFileSync(join(ws, '.cc-agent-alt.json'), JSON.stringify({ name: 'claude-b' }))
   expect(lookup('b')).toBe(pinFile('claude-b', home))
   expect(lookup('unknown')).toBeUndefined()
+  writeFileSync(join(ws, '.cc-agent-other.json'), JSON.stringify({ name: 'channel-bot', launch: { lanes_agent: 'sonn' } }))
+  expect(lookup('sonn')).toBe(pinFile('channel-bot', home))
+  writeFileSync(join(ws, '.cc-agent-broken.json'), '{')
+  expect(lookup('unknown')).toBeUndefined()
+  expect(lookup('b')).toBe(pinFile('claude-b', home))
 })
 
 test('compare reports a missing pin separately, preserving real settings, binary and model differences', () => {
@@ -105,6 +110,27 @@ test('compare reports a missing pin separately, preserving real settings, binary
     expect(compareArgv(a, live).verdict).toBe('differs')
   }
   expect(formatCompare([{ name: 'a', status: PIN_NEXT_START, notes: [], pid: 1 }])).toContain('pin at next start 1')
+})
+
+test('a keeper can supply the same pin; a conflicting setting leaves its resume request and running pane intact', async () => {
+  const { home } = machine()
+  const next = join(home, 'next-args'), pin = pinFile('owner', home)
+  const { mf } = agent(home, 'owner', () => ({
+    tmux_session: 'pane', claude_command: `claude --settings=${pin}`,
+    launch: { lanes: false, extra_args: ['--settings', pin], next_args_file: next },
+  }))
+  writeFileSync(next, `--settings ${pin} --resume ${A}`)
+  const plan = await buildLaunch(mf, { home, dry: true })
+  expect(plan.argv.filter(w => w === '--settings')).toHaveLength(1)
+  expect(plan.argv.slice(-4)).toEqual(['--settings', pin, '--resume', A])
+  const tm = fakeTmux()
+  writeFileSync(next, `--resume ${A} --settings custom.json`)
+  process.env.FAKE_TMUX_HAS = '1'
+  try {
+    await expect(startAgent(mf, { home, tmux: tm.bin, replace: true })).rejects.toThrow('conflicts with the manifest account pin')
+    expect(tm.calls().map(c => c[0])).toEqual(['has-session', 'list-panes'])
+    expect(readFileSync(next, 'utf8')).toBe(`--resume ${A} --settings custom.json`)
+  } finally { delete process.env.FAKE_TMUX_HAS }
 })
 const count = (xs: string[], x: string) => xs.filter(y => y === x).length
 /** every file under a directory: name → content + mtime */
@@ -164,7 +190,7 @@ describe('command: the launch built from today\'s manifests', () => {
     const p = await buildLaunch(mf, { home, env: {}, dry: true })
     expect(p.session.lanes).toMatchObject({ on: true, agent: 'lynceus' })
     expect(p.session.lanes.why_on).toContain('claude_command runs lanes-launch')
-    expect(p.session.args.slice(2)).toEqual(['--resume', A])
+    expect(p.session.args.slice(-2)).toEqual(['--resume', A])
   })
 
   test("Sonn's channel bot: claude_command's own --model is replaced (one --model), three channels and ports, lanes agent from the last main-settings.json", async () => {
@@ -187,7 +213,7 @@ describe('command: the launch built from today\'s manifests', () => {
     // the next-args file: `--resume <id>` is the session (lanes-launch --session); command never takes the keeper's file, start does
     writeFileSync(join(keep, 'channel-bot-next-args'), `--resume ${B}\n`)
     const q = await buildLaunch(mf, { home, env: {} })
-    expect(q.session.args.slice(2)).toEqual(['--resume', B])
+    expect(q.session.args.slice(-2)).toEqual(['--resume', B])
     expect(q.session.next_args).toMatchObject({ consumed: false, text: `--resume ${B}` })
     expect(existsSync(join(keep, 'channel-bot-next-args'))).toBe(true)
     expect(readFileSync(join(ws, '.lanes', 'main-expected'), 'utf8').trim()).toBe(B)     // lanes-launch's own write (kept)
