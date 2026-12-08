@@ -8,8 +8,7 @@
 //
 // which (1) writes <dir>/.lanes/main-settings.json (the main's hooks, absolute plugin paths), (2) chooses the session id and writes it to
 // <dir>/.lanes/main-expected (the daemon accepts the SessionStart of that id; it keeps the file current itself after each accepted start, e.g. a
-// /clear), and (3) prints the extra claude arguments. With a manifest these include --plugin-dir <main hooks> --settings <account pin>;
-// without one, --settings still loads main-settings.json. The session flag is --resume <id> when its transcript exists, else --session-id <id>.
+// /clear), and (3) prints the extra claude arguments. A pinned account uses the merged main settings, otherwise the original main-settings.json. The session flag is --resume <id> when its transcript exists, else --session-id <id>.
 // --json prints {"args": [...], "session_id", "resume", "why", "settings", "expected"} instead.
 //
 // The id, in this order (the lab keeper's order, minus its lab-only fork file):

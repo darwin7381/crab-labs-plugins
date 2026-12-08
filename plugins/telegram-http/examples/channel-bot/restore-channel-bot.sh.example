@@ -82,28 +82,26 @@ NEXT_ARGS_FILE="/tmp/channel-bot-next-args"
 FRESH_SENTINEL="/tmp/channel-bot-fresh"
 
 build_claude_cmd() {
-  local pin
-  pin=$(bun "$FLEET_LAUNCH" pin-path --manifest "$MANIFEST") || return 1
   local extra=""
   local resume="--continue"   # default: resume most recent session in $WORKDIR
   if [ -f "$NEXT_ARGS_FILE" ]; then
     extra=$(<"$NEXT_ARGS_FILE")
     extra="${extra//$'\n'/ }"  # collapse newlines to spaces
-    log "found $NEXT_ARGS_FILE → explicit args (override --continue): $extra"
-    mv "$NEXT_ARGS_FILE" "$NEXT_ARGS_FILE.used.$(date +%s)" 2>/dev/null || rm -f "$NEXT_ARGS_FILE"
+    log "found $NEXT_ARGS_FILE → explicit session arguments override --continue"
     resume=""   # explicit args (e.g. --resume <id>) replace the default --continue
   elif [ -f "$FRESH_SENTINEL" ]; then
     log "found $FRESH_SENTINEL → FRESH session (suppress --continue)"
-    rm -f "$FRESH_SENTINEL"
     resume=""   # intentional brand-new session
   fi
-  CLAUDE_CMD="cd $WORKDIR && \
-TELEGRAM_HTTP_PORT=$TELEGRAM_HTTP_PORT \
-DISCORD_HTTP_PORT=$DISCORD_HTTP_PORT \
-DISABLE_AUTOUPDATER=1 \
-$CLAUDE_CMD_BASE \
-$resume \
-$extra --settings ${(q)pin}"
+  # Expand the trusted manifest's shell substitutions once, then normalize the complete argv before retiring the old pane.
+  local line
+  line=$(cd "$WORKDIR" && /bin/zsh -c "bun ${(q)FLEET_LAUNCH} wrapper-command --manifest ${(q)MANIFEST} -- $CLAUDE_CMD_BASE $resume $extra") || return 1
+  if [ -f "$NEXT_ARGS_FILE" ]; then
+    mv "$NEXT_ARGS_FILE" "$NEXT_ARGS_FILE.used.$(date +%s)" 2>/dev/null || rm -f "$NEXT_ARGS_FILE"
+  elif [ -f "$FRESH_SENTINEL" ]; then
+    rm -f "$FRESH_SENTINEL"
+  fi
+  CLAUDE_CMD="cd ${(q)WORKDIR} && TELEGRAM_HTTP_PORT=${(q)TELEGRAM_HTTP_PORT} DISCORD_HTTP_PORT=${(q)DISCORD_HTTP_PORT} DISABLE_AUTOUPDATER=1 $line"
 }
 
 # ─── LOGGING ───────────────────────────────────────────────────────────────

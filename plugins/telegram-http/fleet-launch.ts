@@ -145,27 +145,74 @@ export function prepareWorkspacePin(workspace: string, hint?: string, home = lau
   return path
 }
 
-/** Claude accepts one --settings. Load the generated lane hooks as a session plugin when that slot holds a pin. */
-export function hookPlugin(settings: string, dry = false): string {
-  const plugin = join(dirname(settings), basename(settings, '-settings.json') + '-hooks')
-  if (dry) return plugin
-  const { hooks = {}, env } = JSON.parse(readFileSync(settings, 'utf8'))
-  // main-settings also supplies LANES_AGENT to its hooks (notably memory-commit-hook.py).
-  if (env?.LANES_AGENT) {
-    for (const groups of Object.values(hooks) as { hooks: { type: string; command: string }[] }[][]) {
-      for (const group of groups) for (const h of group.hooks) {
-        if (h.type === 'command') h.command = `LANES_AGENT=${shq(env.LANES_AGENT)} ${h.command}`
-      }
-    }
+type Settings = Record<string, unknown>
+const object = (value: unknown): value is Settings => !!value && typeof value === 'object' && !Array.isArray(value)
+
+function settingsObject(path: string): Settings {
+  // JSON.parse diagnostics can include the input. Only the file's purpose may escape to callers.
+  try {
+    const value: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    if (object(value)) return value
+  } catch {}
+  throw new Error('cannot read a valid Claude settings object')
+}
+
+function accountOverride(pin: string, dry: boolean): Settings | null {
+  if (dry && !lstatSync(pin, { throwIfNoEntry: false })) return null
+  if (!lstatSync(pin).isFile()) throw new Error('invalid Claude account file')
+  const account = settingsObject(pin)
+  if (!Object.keys(account).length) return null
+  if (!object(account.env) || typeof account.env.CLAUDE_CODE_OAUTH_TOKEN !== 'string' || !account.env.CLAUDE_CODE_OAUTH_TOKEN)
+    throw new Error('invalid Claude account settings')
+  return account
+}
+
+function mergedPath(pin: string, kind: 'main' | 'lane'): string {
+  return pin.slice(0, -'.json'.length) + '.' + kind + '.json'
+}
+
+/** Keep the complete base settings. Hook groups from a second settings source follow the original groups for each event. */
+function withAccount(base: Settings, account: Settings): Settings {
+  if (base.env !== undefined && !object(base.env)) throw new Error('invalid Claude settings env')
+  const result = { ...base, env: { ...base.env as Settings, CLAUDE_CODE_OAUTH_TOKEN: (account.env as Settings).CLAUDE_CODE_OAUTH_TOKEN } }
+  if (account.hooks === undefined) return result
+  if (!object(account.hooks) || (base.hooks !== undefined && !object(base.hooks))) throw new Error('invalid Claude hooks')
+  const hooks = { ...base.hooks as Settings }
+  for (const [event, groups] of Object.entries(account.hooks)) {
+    const previous = hooks[event] ?? []
+    if (!Array.isArray(previous) || !Array.isArray(groups)) throw new Error('invalid Claude hook groups')
+    hooks[event] = [...previous, ...groups]
   }
-  const file = join(plugin, 'hooks', 'hooks.json')
-  const text = JSON.stringify({ hooks }, null, 2)
-  if (readTrim(file) !== text) {
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    const tmp = `${file}.${randomUUID()}.tmp`
-    try { writeFileSync(tmp, text + '\n', { mode: 0o600 }); renameSync(tmp, file) } finally { rmSync(tmp, { force: true }) }
+  return { ...result, hooks }
+}
+
+/** Publish one immutable-at-open settings snapshot with a private, same-directory rename. */
+export function launchSettings(pin: string | undefined, kind: 'main' | 'lane', base?: string, dry = false,
+  account = pin ? accountOverride(pin, dry) : undefined): string | undefined {
+  if (!pin || !account) return base
+  const path = mergedPath(pin, kind)
+  if (!dry) {
+    const settings = withAccount(base ? settingsObject(base) : {}, account)
+    const tmp = join(dirname(pin), `.${randomUUID()}.tmp`)
+    const fd = openSync(tmp, 'wx', 0o600)
+    try {
+      try {
+        fchmodSync(fd, 0o600)
+        writeFileSync(fd, JSON.stringify(settings))
+      } finally { closeSync(fd) }
+      renameSync(tmp, path)
+    } finally { rmSync(tmp, { force: true }) }
   }
-  return plugin
+  return path
+}
+
+/** Helpers normally start without settings. When pinned, share the role's complete settings, including any generated hooks. */
+export function helperSettings(pin: string | undefined, kind: 'main' | 'lane', lanesDir: string): string | undefined {
+  if (!pin) return
+  const account = accountOverride(pin, false)
+  if (!account) return
+  const source = join(lanesDir, kind + '-settings.json')
+  return launchSettings(pin, kind, existsSync(source) ? source : undefined, false, account)
 }
 
 /** A keeper may already supply this pin. A different settings source cannot silently replace it. */
@@ -181,12 +228,38 @@ function withoutDuplicatePin(words: string[], pin: string): string[] {
 }
 
 /** The session flags of both old and current lanes-launch copies start with their generated main-settings.json. */
-export function mainPinArgs(sessionArgs: string[], pin: string, dry = false): string[] {
-  const [first, settings, ...rest] = sessionArgs
-  if (first === '--settings' && settings && basename(settings) === 'main-settings.json' && dirname(settings) !== dirname(pin)) {
-    return ['--plugin-dir', hookPlugin(settings, dry), '--settings', pin, ...withoutDuplicatePin(rest, pin)]
+export function mainPinArgs(sessionArgs: string[], pin: string, dry = false, account = accountOverride(pin, dry)): string[] {
+  const [first, settings] = sessionArgs
+  const base = first === '--settings' && settings && basename(settings) === 'main-settings.json' && dirname(settings) !== dirname(pin) ? settings : undefined
+  const rest = withoutDuplicatePin(base ? sessionArgs.slice(2) : sessionArgs, pin)
+  const selected = launchSettings(pin, 'main', base, dry, account)
+  return selected ? ['--settings', selected, ...rest] : rest
+}
+
+/** The shell has already expanded the wrapper's manifest command (including lanes-launch and fleet suffixes). */
+function wrapperCommand(pin: string, words: string[]): string {
+  if (!words.length) throw new Error('wrapper command needs a Claude executable')
+  const args: string[] = []
+  const merged = mergedPath(pin, 'main')
+  let base: string | undefined, prepared = false
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]
+    if (word !== '--settings' && !word.startsWith('--settings=')) { args.push(word); continue }
+    const value = word === '--settings' ? words[++i] : word.slice('--settings='.length)
+    if (!value) throw new Error('missing Claude settings path')
+    if (value === pin) continue
+    if (value === merged) { prepared = true; continue }
+    if (base && base !== value) throw new Error('wrapper has conflicting Claude settings')
+    base = value
   }
-  return ['--settings', pin, ...withoutDuplicatePin(sessionArgs, pin)]
+  if (prepared && !base) {
+    const original = join(process.env.LANES_DIR ?? join(process.cwd(), '.lanes'), 'main-settings.json')
+    if (existsSync(original)) base = original
+  }
+  const selected = launchSettings(pin, 'main', base)
+  if (selected) args.push('--settings', selected)
+  // env also handles any leading NAME=value words in the manifest command.
+  return ['env', ...args].map(shq).join(' ')
 }
 
 /** the tmux session; a manifest without one is not a tmux claude agent (Pattern C launchd bridges) */
@@ -510,6 +583,7 @@ function dropSessionFlags(words: string[]): string[] {
 // ─── the launch ──────────────────────────────────────────────────────────────
 
 export type LaunchPlan = {
+  accountSettings?: { original?: string; merged: string }
   manifest: string; name: string; tmux_session: string; workspace: string; host: string; platform: string
   env: [string, string][]                     // ordered NAME=value
   argv: string[]
@@ -600,12 +674,14 @@ export async function buildLaunch(manifestPath: string, o: BuildOpts = {}): Prom
 
   const extraArgs = withoutDuplicatePin([...(parsed?.extra ?? []), ...machine.args, ...(L.extra_args ?? [])], pin)
   if (!o.dry) ensurePinFile(pin)
+  const account = accountOverride(pin, !!o.dry)
   const session = await chooseSession({
     workspace, home, env, lanesOn, lanesWhy, pluginDir: plugin.dir, lanesAgent, nextArgsFile, freshMarker, pin,
     dry: !!o.dry, consume: !!o.consume && !o.dry, newId: o.newId, now: o.now,
   })
 
-  session.args = mainPinArgs(session.args, pin, o.dry)
+  const originalSettings = session.args[0] === '--settings' ? session.args[1] : undefined
+  session.args = mainPinArgs(session.args, pin, o.dry, account)
 
   // env
   const envOut = new Map<string, string>()
@@ -632,6 +708,7 @@ export async function buildLaunch(manifestPath: string, o: BuildOpts = {}): Prom
     ...session.extra,
   ]
   return {
+    accountSettings: { original: originalSettings, merged: mergedPath(pin, 'main') },
     manifest: path, name, tmux_session: tmux, workspace, host: o.host ?? hostname(), platform: o.platform ?? process.platform,
     env: [...envOut], argv, model, model_source, ports, plugin_dir: plugin.dir, plugin_dir_source: plugin.source, session,
     startup_wait_secs: Number.isFinite(Number(m.startup_wait_secs)) && Number(m.startup_wait_secs) > 0 ? Number(m.startup_wait_secs) : 25,
@@ -926,11 +1003,12 @@ function multisetMinus(a: string[], b: string[]): string[] {
 
 /** same: token for token. same (order): the same options and values in another order. session only: everything else is the same and only the
  *  --resume/--session-id id differs (a --resume X vs --session-id X for the same id is no difference: the transcript appeared after the start). */
-export function compareArgv(newArgv: string[], liveArgv: string[]): { verdict: ArgvVerdict; only_new: string[]; only_live: string[]; notes: string[] } {
+export function compareArgv(newArgv: string[], liveArgv: string[], settings?: LaunchPlan['accountSettings']): { verdict: ArgvVerdict; only_new: string[]; only_live: string[]; notes: string[] } {
   const a = newArgv.join(' ').split(/\s+/).filter(Boolean), b = liveArgv.join(' ').split(/\s+/).filter(Boolean)
   const notes: string[] = []
   if (a.join(' ') === b.join(' ')) return { verdict: 'same', only_new: [], only_live: [], notes }
-  const ga = argvGroups(a), gb = argvGroups(b)
+  const normalize = (group: string) => settings?.original && group === `--settings ${settings.merged}` ? `--settings ${settings.original}` : group
+  const ga = argvGroups(a).map(normalize), gb = argvGroups(b).map(normalize)
   let onlyNew = multisetMinus(ga, gb), onlyLive = multisetMinus(gb, ga)
   if (a[0] !== b[0]) { onlyNew.unshift(`(binary) ${a[0]}`); onlyLive.unshift(`(binary) ${b[0]}`) }
   const sess = /^(--resume|--session-id) (\S+)$/
@@ -939,13 +1017,14 @@ export function compareArgv(newArgv: string[], liveArgv: string[]): { verdict: A
     notes.push(`same session ${sn.match(sess)![2]}: ${sl.split(' ')[0]} at launch, ${sn.split(' ')[0]} now`)
     onlyNew = onlyNew.filter(g => g !== sn); onlyLive = onlyLive.filter(g => g !== sl)
   }
+  if (!settings?.original && settings && !onlyNew.length && onlyLive.length === 1 && onlyLive[0] === `--settings ${settings.merged}`) {
+    return { verdict: PIN_NEXT_START, only_new: onlyNew, only_live: onlyLive, notes }
+  }
   if (!onlyNew.length && !onlyLive.length) return { verdict: 'same (order)', only_new: [], only_live: [], notes }
   const pins = onlyNew.filter(g => /^--settings .*\/\.claude\/fleet-pins\/[^/]+\.json$/.test(g))
   if (pins.length === 1 && !gb.some(g => g === pins[0])) {
     const other = onlyNew.filter(g => g !== pins[0])
-    // Before pins, the same generated hooks occupied --settings themselves.
-    const oldHooks = other.length === 1 && other[0].match(/^--plugin-dir (.+)\/main-hooks$/)
-    if ((!other.length && !onlyLive.length) || (oldHooks && onlyLive.length === 1 && onlyLive[0] === `--settings ${oldHooks[1]}/main-settings.json`)) {
+    if (!other.length && !onlyLive.length) {
       return { verdict: PIN_NEXT_START, only_new: onlyNew, only_live: onlyLive, notes }
     }
   }
@@ -1086,7 +1165,7 @@ export async function compareAll(o: { home?: string; manifests?: string[]; only?
       rows.push({ name, manifest: mf, tmux_session: tmux, pid: proc.pid, status: 'error', live_argv: proc.args.split(/\s+/), notes: [String(e instanceof Error ? e.message : e)] }); continue
     }
     const live = proc.args.split(/\s+/).filter(Boolean)
-    const v = compareArgv(plan.argv, live)
+    const v = compareArgv(plan.argv, live, plan.accountSettings)
     const le = liveManagedEnv(proc.pid, platform)
     const start = processStartEpoch(proc.pid, platform)
     rows.push({
@@ -1134,6 +1213,7 @@ export function formatCompare(rows: CompareRow[], host = hostname()): string {
 const USAGE = `usage:
   bun fleet-launch.ts command --manifest <path> [--dry] [--json]
   bun fleet-launch.ts pin-path --manifest <path>
+  bun fleet-launch.ts wrapper-command --manifest <path> -- <expanded Claude command>
   bun fleet-launch.ts start   --manifest <path> [--replace] [--healthz-wait <s>] [--background-trust] [--snapshot-dir <dir>] [--json]
   bun fleet-launch.ts stale   --keeper-pid <pid> --script <path>[,<path>…]
   bun fleet-launch.ts compare [--manifest <path>]… [--only] [--json]`
@@ -1147,6 +1227,14 @@ async function main(argv: string[]): Promise<number> {
   const err = (s: string) => process.stderr.write(`fleet-launch: ${s}\n`)
   try {
     switch (cmd) {
+      case 'wrapper-command': {
+        const mf = val('--manifest'), split = argv.indexOf('--')
+        if (!mf || split < 0) throw new Error('wrapper-command needs --manifest and -- command')
+        const path = resolve(mf), pin = pinFile(agentId(readManifest(path), path))
+        ensurePinFile(pin)
+        out(wrapperCommand(pin, argv.slice(split + 1)))
+        return 0
+      }
       case 'pin-path': {
         const mf = val('--manifest'); if (!mf) { err('pin-path needs --manifest <path>'); return 2 }
         const path = resolve(mf), pin = pinFile(agentId(readManifest(path), path))

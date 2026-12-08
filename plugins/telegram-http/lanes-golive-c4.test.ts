@@ -44,13 +44,19 @@ test('a wrapper and fleet-launch select the same pin and preserve the main hooks
   const dir = mkdtempSync(join(tmpdir(), 'wrapper-')), manifest = join(dir, '.cc-agent-alt.json')
   writeFileSync(manifest, JSON.stringify({ name: 'channel-bot', tmux_session: 'tg', launch: { lanes: true, lanes_agent: 'sonn' } }))
   const r = launchMain({ workspace: dir, home, agent: 'sonn', newId: () => ids[0] })
-  const pin = join(home, '.claude', 'fleet-pins', 'channel-bot.json'), plugin = join(dir, '.lanes', 'main-hooks')
-  expect(r.args).toEqual(['--plugin-dir', plugin, '--settings', pin, '--session-id', ids[0]])
+  const pin = join(home, '.claude', 'fleet-pins', 'channel-bot.json')
+  expect(r.args).toEqual(['--settings', r.settings, '--session-id', ids[0]])
   expect(readFileSync(pin, 'utf8')).toBe('{}')
-  const hooks = JSON.parse(readFileSync(join(plugin, 'hooks', 'hooks.json'), 'utf8')).hooks
-  expect(hooks.PostToolUse[1].hooks[0].command).toMatch(/^LANES_AGENT=sonn .*memory-commit-hook\.py$/)
+  writeFileSync(pin, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'fixture-pin' } }))
+  const pinned = launchMain({ workspace: dir, home, agent: 'sonn' })
+  const merged = join(home, '.claude', 'fleet-pins', 'channel-bot.main.json')
+  expect(pinned.args).toEqual(['--settings', merged, '--session-id', ids[0]])
+  const original = JSON.parse(readFileSync(r.settings, 'utf8'))
+  expect(JSON.parse(readFileSync(merged, 'utf8'))).toEqual({
+    ...original, env: { ...original.env, CLAUDE_CODE_OAUTH_TOKEN: 'fixture-pin' },
+  })
   const { buildLaunch } = await import('./fleet-launch.ts')
-  expect((await buildLaunch(manifest, { home, dry: true })).argv.slice(-6)).toEqual(r.args)
+  expect((await buildLaunch(manifest, { home, dry: true })).argv.slice(-4)).toEqual(pinned.args)
 })
 
 test('launchMain: /new (--fresh or the run/fresh marker, consumed) → a new id; /main renew → its id; an explicit --session wins over main-expected', () => {
