@@ -92,10 +92,12 @@ test('lanes off: delivered (after the message), in_session when written into the
   expect(states(5001)).toEqual(['delivered'])
   // the main registers (Claude Code's registry file): it holds no stream here yet: offline not_connected
   const main = Bun.spawn(['sleep', '600']); procs.push(main)
+  const mainStart = osProcStart(main.pid)
+  expect(mainStart).toMatch(process.platform === 'linux' ? /^\d+$/ : /\d{2}:\d{2}:\d{2}/)
   const sid = randomUUID()
   const regFile = (pid: number) => join(sessions, `${pid}.json`)
   const reg = (o: Record<string, unknown> = {}, pid = main.pid) => writeFileSync(regFile(pid), JSON.stringify({ pid, sessionId: sid, cwd: off.ws, startedAt: Date.now(),
-    procStart: osProcStart(pid), version: '2.1.322', kind: 'interactive', entrypoint: 'cli', name: 'adam', status: 'idle', updatedAt: Date.now(), statusUpdatedAt: Date.now(), ...o }))
+    procStart: mainStart, version: '2.1.322', kind: 'interactive', entrypoint: 'cli', name: 'adam', status: 'idle', updatedAt: Date.now(), statusUpdatedAt: Date.now(), ...o }))
   const tf = join(tdir, `${sid}.jsonl`)
   writeFileSync(tf, '')
   reg()
@@ -152,7 +154,7 @@ test('lanes off: delivered (after the message), in_session when written into the
   expect(await until(() => last()?.detail?.reason === 'pid_gone', 10000)).toBe(true)
   rmSync(regFile(main.pid))
   const other = Bun.spawn(['sleep', '600']); procs.push(other)
-  reg({ procStart: process.platform === 'linux' ? '0' : 'Mon Jan  1 00:00:00 2024' }, other.pid)
+  reg({}, other.pid)   // the live PID now belongs to other, but the registry still holds main's start (Linux ticks or macOS UTC date)
   expect(await until(() => last()?.detail?.reason === 'pid_reused', 10000)).toBe(true)
   // a stranger's message (not on the allowlist) gets no facts
   api.push(dm(4242, 5002, 'stranger'))
