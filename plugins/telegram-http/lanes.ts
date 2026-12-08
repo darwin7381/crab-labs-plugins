@@ -388,7 +388,7 @@ function mainEnv() {
       const held: { said?: string } = {}
       void pushJoey(undefined, text, false, undefined, undefined, held).then(id => {
         const said = id == null && !!held.said
-        routerToldJoey(evs, said ? 'onsen' : id, rule)
+        recordRouterReply(evs, 'joey', said ? 'onsen' : id, rule)
         logos('lane.notify', { escalated: true, tier: 'push', tier_rule: rule, message_id: id, events: evs, ...(said ? { onsen_first: 'telegram-pending' } : {}) })
       })
     },
@@ -429,6 +429,7 @@ function mainEnv() {
     // receipt, handed to it or open on what it owns; met, requested, dropped or merged owes nothing). Who asked (Joey for his own messages), the first words.
     mainOwed: (ids: string[]) => ids.flatMap(id => {
       const e = events?.get(id), os = e ? events.mainObs(id) : []
+      if (e) os.push(...events.obsOf(e).filter(o => peerChatLine(o) && (o.state === 'handed' || (o.state === 'open' && e.owner === 'main'))))
       return e && os.length ? [{ id, from: e.class === 'joey' ? 'Joey' : String(e.from ?? '?'), text: String(e.text ?? ''),
         owes: [...new Set(os.map(o => o.kind === 'joey' ? '回 Joey 一句' : o.kind === 'peer' ? `回 ${o.to}` : `排程 run ${o.run_id} 的回執（btcc-receipt complete ${o.run_id}）`))],
         kinds: [...new Set(os.map(o => String(o.kind)))] }] : []                    // 002y (X-4): the same facts, by kind (the asked-restart notice reads joey)
@@ -2634,7 +2635,7 @@ function toMain(ev: InEvent, d: Decision, opt: { owesOnlyMain?: boolean } = {}):
   ev.trigger ??= triggerClass(undefined, ev) || undefined
   const cls = evClassOf(ev)
   recordInbound(ev, { owner: 'main', class: cls, thread: d.thread ?? ev.tkey?.thread ?? (ev.flags?.includes('thread-not-yours') ? null : ev.thread), obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : eventObligations(ev, cls)).map(o => ({ ...o, state: 'handed',
-    ...(o.kind === 'peer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))] })   // 002w (B, gap 9): the answer is due
+    ...(o.kind === 'peer' && o.level === 'answer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))] })   // 002w (B, gap 9): the answer is due
   return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice ? 'tg' : 'inbox', event: ev.id, ...(ev.person_message_ids?.length ? { fields: { person_message_ids: ev.person_message_ids } } : {}), ...(ev.onsen_items ? { fields: { person_message_ids: ev.person_message_ids, onsen_items: ev.onsen_items } } : {}), ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
 }
 function itemEventId(ref: ItemRef): string {
@@ -5685,7 +5686,12 @@ function eventObligations(ev: InEvent, cls: EvClass, task = false): any[] {
   const obs: any[] = []
   // PL5: the scheduler's run id and frequency travel as event meta (the /inject body's run_id and frequency): no text is parsed for them
   const hf = cls === 'scheduled' && String(ev.meta?.frequency ?? '').toLowerCase() === 'high'
-  if (!task && !hf) obs.push({ kind: 'joey', level: 'line', ...(cls === 'critical' ? { ring: true, due_at: Date.now() + (S.wall ? 0 : CRITICAL_DEADLINE_MS) } : {}) })
+  if (!task && !hf) {
+    const item = ev.onsen_items?.[0]
+    const peerMessage = (!item || item.kind === 'message') && isNonPersonKind(item?.from_kind ?? ev.meta?.from_kind)
+    if (peerMessage) obs.push({ kind: 'peer', level: 'line', to: ev.meta?.chat_id || (item?.conversation ? `onsen:${item.conversation}` : ev.from) })
+    else obs.push({ kind: 'joey', level: 'line', ...(cls === 'critical' ? { ring: true, due_at: Date.now() + (S.wall ? 0 : CRITICAL_DEADLINE_MS) } : {}) })
+  }
   // 002t (station 4, A03 live): an answer is owed only to a sender the agent can answer: an agent of the mesh registry. A [board][WO-n] work
   // order comes from the board, which is answered on the ticket, not by reply_agent: the worker's reply_agent failed (unknown agent "board"), it
   // handed the event over, the main could not answer it either, and the event stayed open for ever with every work order.
@@ -5896,13 +5902,19 @@ function mainTurn(): { prompt: string; items: Row[]; events: Row[] } | null {
   return { prompt: String(g.prompt_id), items: t.items, events: t.events.map(id => events.get(id)).filter((e): e is Row => !!e) }
 }
 export type MainTier = { silent: boolean; rule: string; events: string[] }
-/** what a reply to Joey can still meet on an event: a Joey line nobody met (open, or handed to the main), or a ring nobody rang */
-const owesJoey = (e: Row): boolean => ((e.obligations ?? []) as Ob[]).some(o => o.kind === 'joey' && (o.state === 'open' || o.state === 'handed' || (!!o.ring && !o.rang)))
+const peerChatLine = (o: Ob): boolean => o.kind === 'peer' && o.level === 'line'
+/** A chat reply meets the line in that conversation. A mesh answer to the same sender is a separate obligation. */
+function lineInChat(e: Row, o: Ob, chat: unknown): boolean {
+  if (o.kind !== 'joey' && !peerChatLine(o)) return false
+  if (chat == null || chat === '') return true
+  const target = peerChatLine(o) ? o.to : e.tg?.chat_id ?? D.joeyChatId?.()
+  return !target || String(chat) === String(target) || !!e.onsen_items?.some((r: ItemRef) => r.conversation && String(chat) === `onsen:${r.conversation}`)
+}
 /** the events a reply of the main is a request against (`events`), and the events whose obligations give its tier (`about`).
  *  - It quotes an item of the turn (reply_to = its message id): that item's event, named by the reply itself.
  *  - Otherwise (002q, T7-R / T8-R: one line answered three of Joey's questions and Eve's hand-over, and 002p bound it to the hand-over alone, at the
- *    hand-over's silent tier, so Joey's three events closed with their line still owed): EVERY event bound to the turn whose Joey line is still open
- *    (owesJoey). A line that meets nothing is a request against nothing (A05: the main's second line, about an alert it read in the digest): no event
+ *    hand-over's silent tier, so Joey's three events closed with their line still owed): EVERY event bound to the turn whose line is still open
+ *    in the destination chat. A line that meets nothing is a request against nothing (A05: the main's second line, about an alert it read in the digest): no event
  *    records it; its tier follows the turn's events (a later line about them keeps their tier). */
 function replyTargets(replyTo: unknown, chat?: unknown): { turn: NonNullable<ReturnType<typeof mainTurn>>; events: Row[]; about: Row[]; quoted: boolean } | null {
   const t = mainTurn()
@@ -5923,7 +5935,8 @@ function replyTargets(replyTo: unknown, chat?: unknown): { turn: NonNullable<Ret
     const evs = [...new Map([...byItem, ...byTg].map(e => [e.id, e] as const)).values()]
     return { turn: t, events: evs, about: evs, quoted: true }
   }
-  const meets = t.events.filter(owesJoey)
+  const meets = t.events.filter(e => ((e.obligations ?? []) as Ob[]).some(o => lineInChat(e, o, chat) &&
+    (o.state === 'open' || o.state === 'handed' || (o.ring && !o.rang))))
   return { turn: t, events: meets, about: meets.length ? meets : t.events, quoted: false }
 }
 /** the tier one event's obligations require of a line about it: Joey's own message (or a quoted one) ordinary; otherwise its class's tier, silent once
@@ -5949,31 +5962,38 @@ export function mainReplied(t: MainTier | null, messageId: number | string | nul
   // WO-148 (item 3): the main's latest reply to Joey (his DM), what a long turn's 「在處理」 reads (mainNewest); kept in the state, saved with it
   if (messageId != null && text?.trim() && (chat == null || !D.joeyChatId || String(chat) === String(D.joeyChatId()))) S.main_reply = { text: clip(text.trim(), 300), at: nowIso() }
   const x = replyTargets(replyTo, chat)
-  // 002w (F, gap 16): what the main tells Joey it will do goes through the one promise check, onto the event the line is about
-  if (messageId != null && text?.trim()) void promiseCheck({ who: 'main', to: 'joey', text, ev: (x?.events[0] ?? x?.turn.events[0])?.id, thread: null, ref: messageId })
+  const peerLine = ((x?.events[0]?.obligations ?? []) as Ob[]).find(peerChatLine)
+  const destination = String(chat ?? peerLine?.to ?? '')
+  const to = !destination || (!peerLine && destination === D.joeyChatId?.()) ? 'joey' : destination
+  // The promise check and send record refer to the same recipient.
+  if (messageId != null && text?.trim()) void promiseCheck({ who: 'main', to, text, ev: (x?.events[0] ?? x?.turn.events[0])?.id, thread: null, ref: messageId })
   for (const e of x?.events ?? []) {
     if (messageId == null) continue
     for (const o of (e.obligations ?? []) as Ob[]) {
-      if (o.kind === 'joey' && (o.state === 'open' || o.state === 'handed')) events.set(e.id, o.id, { state: 'met', by: 'main', ref: String(messageId), ...(o.ring && !o.rang && !t?.silent ? { rang: true } : {}) }, { tool: 'reply' })
+      if (!lineInChat(e, o, chat)) continue
+      if (o.state === 'open' || o.state === 'handed') events.set(e.id, o.id, { state: 'met', by: 'main', ref: String(messageId), ...(o.ring && !o.rang && !t?.silent ? { rang: true } : {}) }, { tool: 'reply' })
       else if (o.kind === 'joey' && o.ring && !o.rang && !t?.silent) events.set(e.id, o.id, { rang: true, by: 'main' }, { tool: 'reply' })
     }
-    events.push(e.id, 'main_sends', { to: 'joey', ref: String(messageId), at: nowIso(), tier: t?.silent ? 'silent' : 'push', prompt: x!.turn.prompt }, true)
+    events.push(e.id, 'main_sends', { to, ref: String(messageId), at: nowIso(), tier: t?.silent ? 'silent' : 'push', prompt: x!.turn.prompt }, true)
   }
   const ids = x?.events.map(e => e.id) ?? []
-  ledger({ lane: 'main', kind: 'notify', text: `[${t?.silent ? 'silent' : 'push'}] 主線回覆 Joey（${ids.join(', ') || '-'}）${t ? '：分流器依那些事的類別靜音送出' : ''}`,
+  ledger({ lane: 'main', kind: 'notify', text: `[${t?.silent ? 'silent' : 'push'}] 主線回覆 ${to === 'joey' ? 'Joey' : to}（${ids.join(', ') || '-'}）${t ? '：分流器依那些事的類別靜音送出' : ''}`,
     refs: { tier: t?.silent ? 'silent' : 'push', tier_rule: t?.rule ?? 'main-reply', events: ids, message_id: messageId } })
   logos('lane.notify', { lane: 'main', tier: t?.silent ? 'silent' : 'push', tier_rule: t?.rule ?? 'main-reply', events: ids, message_id: messageId })
 }
 /** 002q (T8-R): a router line that is about named events (the asked-restart notice) is their Joey line: delivered, it meets each one's Joey line still owed
  *  (`by: router (<rule>)`) and the event records it (`router_sends`) */
-function routerToldJoey(ids: string[], messageId: number | 'onsen' | null, rule: string): void {   // 'onsen' (WO-192): said in Onsen, Telegram later
+function recordRouterReply(ids: string[], to: string, messageId: number | 'onsen' | null, rule: string): void {   // 'onsen' (WO-192): said in Onsen, Telegram later
   if (!events || messageId == null) return
   for (const id of ids) {
     const e = events.get(id)
     if (!e) continue
-    const o = ((e.obligations ?? []) as Ob[]).find(x => x.kind === 'joey' && (x.state === 'open' || x.state === 'handed'))
+    const lines = ((e.obligations ?? []) as Ob[]).filter(o => o.kind === 'joey' || peerChatLine(o))
+    const matching = lines.filter(o => (o.kind === 'joey' ? 'joey' : o.to) === to)
+    if (lines.length && !matching.length) continue
+    const o = matching.find(o => o.state === 'open' || o.state === 'handed')
     if (o) events.set(id, o.id, { state: 'met', by: `router (${rule})`, ref: String(messageId) }, { tool: rule })
-    events.push(id, 'router_sends', { to: 'joey', ref: String(messageId), at: nowIso(), rule })
+    events.push(id, 'router_sends', { to, ref: String(messageId), at: nowIso(), rule })
   }
 }
 /** the main sent `to` a message (send_to_agent), delivered or not: a request against the answers the events of its turn owe that agent. Met only on
@@ -6129,7 +6149,8 @@ function mainOnIt(e: Row, o: Ob): 'turn' | 'replied' | null {
   const g = main?.currentGen(), it = o.item ? journal?.get('msg', String(o.item)) : undefined
   if (g && it && it.gen === g.id && (it.state === 'offered' || it.state === 'bound')) return 'turn'
   const since = String(o.at ?? '')
-  return ((e.main_sends ?? []) as Array<{ to?: string; at?: string }>).some(s => s?.to === 'joey' && (!since || String(s.at ?? '') >= since)) ? 'replied' : null
+  return ((e.main_sends ?? []) as Array<{ to?: string; tier?: Tier; at?: string }>).some(s =>
+    (s.to === 'joey' || s.tier === 'push' || s.tier === 'silent') && (!since || String(s.at ?? '') >= since)) ? 'replied' : null
 }
 const heldDue = new Set<string>()                                        // the hand-overs whose push waited (logged once each)
 /** WO-201 (point 5; inventory L18; Chiron resend audit 2026-11-27): the main cannot act now: its own record (M2) is walled or there is no live main, or the

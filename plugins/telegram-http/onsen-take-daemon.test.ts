@@ -472,6 +472,21 @@ test('a worker attributes the Joey wording to his message alone when a guest wri
   expect(ctx.split(wording)).toHaveLength(2)
 }, 13000)
 
+async function mainClient(base: string, session: string) {
+  const client = new Client({ name: 'main-take-test', version: '1' })
+  clean.push(() => client.close())
+  const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' }
+  await client.connect(new StreamableHTTPClientTransport(new URL(base + '/mcp'), { requestInit: { headers } }))
+  const hook = async (event: string, fields: Record<string, unknown> = {}) => {
+    const r = await fetch(base + '/lanes/main-event', { method: 'POST', headers,
+      body: JSON.stringify({ event, session_id: session, pid: process.pid, prompt_id: 'group-turn', ...fields }) })
+    expect(r.status).toBe(200)
+    return r.json()
+  }
+  await hook('SessionStart')
+  return { client, hook }
+}
+
 test('take delivers the labelled group history before the assigned message in the main prompt', async () => {
   const chat = '-10042', session = randomUUID()
   const d = await daemon({ ONSEN_PEER_LOOKUP: '0' }, 200, root => {
@@ -484,17 +499,7 @@ test('take delivers the labelled group history before the assigned message in th
     }))
     return { ONSEN_SESSIONS_DIR: sessions }
   })
-  const client = new Client({ name: 'main-context-test', version: '1' })
-  clean.push(() => client.close())
-  const headers = { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' }
-  await client.connect(new StreamableHTTPClientTransport(new URL(d.base + '/mcp'), { requestInit: { headers } }))
-  const hook = async (event: string) => {
-    const r = await fetch(d.base + '/lanes/main-event', { method: 'POST', headers,
-      body: JSON.stringify({ event, session_id: session, pid: process.pid, prompt_id: 'group-turn' }) })
-    expect(r.status).toBe(200)
-    return r.json()
-  }
-  await hook('SessionStart')
+  const { hook } = await mainClient(d.base, session)
   await hook('UserPromptSubmit')
   await waitFor(() => d.f.calls.some(c => c.path.endsWith('/observation') && c.body.presence === 'online'))
   const row = d.f.add('現在請你確認', 'message', { session_id: 'main' })
@@ -509,6 +514,38 @@ test('take delivers the labelled group history before the assigned message in th
     '〔更早還有 3 則沒列出來，要看用 chat_history。〕', '11-28 01:02Z｜lab-b｜#earlier｜之前討論的事',
     '〔交給你的是下面這一則：〕', row.payload.text,
   ].join('\n'))
+})
+
+for (const kind of ['agent', 'system'] as const) test(`a main reply to a group Item from_kind=${kind} settles the line in its own chat`, async () => {
+  const session = randomUUID(), chat = '-10042', from = kind === 'agent' ? 'lab-b' : 'group-bot'
+  const d = await daemon({}, 200, root => {
+    writeFileSync(join(root, 'tg', 'access.json'), JSON.stringify({ allowFrom: ['1'], groups: { [chat]: {} } }))
+    writeFileSync(join(root, '.lanes', 'main-expected'), session)
+    return {}
+  })
+  const { client, hook } = await mainClient(d.base, session)
+  const group = d.f.add('1048', 'message', { session_id: 'main', from, from_kind: kind, message_id: '313', payload: {
+    from, message_id: '313', conversation_id: '42', via: 'telegram', text: '@adam 回 HI4', kind: 'text',
+    client: { name: 'telegram', chat, msg_id: '758', user: '0', user_id: '0' },
+  } })
+  const dm = d.f.add('dm', 'message', { session_id: 'main' })
+  const queued = () => d.journal().filter(r => r.rec === 'msg' && r.state === 'queued' && r.onsen_items)
+  await waitFor(() => queued().length === 2)
+  await hook('UserPromptSubmit', { dids: queued().map(r => r.id) })
+  const event = (id: string) => d.journal().filter(r => r.rec === 'event' && r.id === 'item-' + id + '-v1').at(-1)
+  const line = (id: string) => event(id).obligations.find((o: any) => o.level === 'line')
+  expect(line(group.id)).toMatchObject({ kind: 'peer', to: chat, state: 'handed' })
+  const reply = await client.callTool({ name: 'reply', arguments: { chat_id: chat, text: 'HI4',
+    ...(kind === 'system' ? { reply_to: queued().find(r => r.event === 'item-1048-v1').notif.params.meta.message_id } : {}) } })
+  expect(reply.isError).not.toBe(true)
+  expect(d.f.calls.find(c => c.path === '/v1/messages' && c.body.body === 'HI4')?.body.conversation_id).toBe('42')
+  expect(line(group.id)).toMatchObject({ state: 'met', by: 'main' })
+  expect(event(group.id).main_sends).toEqual([expect.objectContaining({ to: chat, ref: line(group.id).ref })])
+  expect(line(dm.id)).toMatchObject({ kind: 'joey', state: 'handed' })
+  expect(event(dm.id).main_sends).toBeUndefined()
+  expect((await client.callTool({ name: 'reply', arguments: { chat_id: '1', text: '收到私訊' } })).isError).not.toBe(true)
+  expect(event(dm.id).main_sends).toEqual([expect.objectContaining({ to: 'joey', ref: line(dm.id).ref })])
+  expect(event(group.id).main_sends).toHaveLength(1)
 })
 
 test('in a group the running worker receives human context at its hook and the other agent on its next run', async () => {
