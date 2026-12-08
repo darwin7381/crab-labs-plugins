@@ -35,7 +35,7 @@ import { createServer as createHttpServer, type IncomingMessage, type ServerResp
 import {
   handleControlSlash, configureMainModel, launchedAt,
   handleCallbackData,
-  isControlEnabled,
+  isControlEnabled, ownClaudePids,
   controlCommandsForBotApi, sharedTuiCommands,
   controlStatusText,
   startLoginExpiredWatchdog,
@@ -4253,9 +4253,12 @@ const mentionCards: MentionCards | null = INBOX_ONLY || !onsen ? null : new Ment
 // which claude process holds each MCP stream: the socket lookup (lanes-proc: lsof on a Mac, /proc on Linux), once per stream. ONSEN_PEER_LOOKUP=0: none
 // (every open stream counts as the main's)
 const streams = new OnsenStatus.Streams({ open: () => sseOpen.entries() })
+let startupMainPid: number | null = null
 const noteStreamPeer = (sid: string, req: IncomingMessage) => {
   const claude = Lanes.claudePidOf(req, HTTP_PORT!)
-  streams.note(sid, claude, claude ?? (CONNECTOR ? Lanes.socketPeerPid(req, HTTP_PORT!) : null))
+  const peer = claude ?? (CONNECTOR ? Lanes.socketPeerPid(req, HTTP_PORT!) : null)
+  streams.note(sid, claude, peer)
+  if (peer === startupMainPid) startupMainPid = null
 }
 if (CONNECTOR && process.env.ONSEN_PEER_LOOKUP !== '0') onsenPeer = noteStreamPeer
 const registry = new OnsenStatus.Registry({
@@ -5832,11 +5835,85 @@ httpServer.on('error', err => {
   log('error', `http server error: ${err}`)
 })
 
+async function startupKeeperRunning(label: string, tmux: string): Promise<boolean> {
+  if (!/^[\w][\w.@:-]*$/.test(label)) return false
+  // A shared supervisor can be running on a host with unmanaged members.
+  if (/supervisor/i.test(label)) {
+    try {
+      const member = JSON.parse(readFileSync(join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), 'utf8'))
+      if (member.enabled !== true || member.tmux_session !== tmux || member.managed_by && !/supervisor/i.test(member.managed_by)) return false
+    } catch { return false }
+  }
+  const manager = (process.env.CHANNEL_BOT_SERVICE_MANAGER ?? (process.platform === 'linux' ? 'systemd-user' : 'launchd')).trim()
+  if (manager === 'systemd-user') {
+    const state = await OnsenStatus.runCli('systemctl', ['--user', 'is-active', label], 5000)
+    return state?.trim() === 'active'
+  }
+  if (manager !== 'launchd' || !process.getuid) return false
+  const job = await OnsenStatus.runCli('launchctl', ['print', `gui/${process.getuid()}/${label}`], 5000)
+  return job?.match(/^[ \t]*state = (.+)$/m)?.[1]?.trim() === 'running'
+}
+
+async function recoverStartupMain(main: OnsenStatus.RegEntry, started: string | null, grace: number): Promise<void> {
+  const stillDisconnected = () => {
+    if (shuttingDown || startupMainPid !== main.pid) return false
+    if ([...sseOpen.keys()].some(streamLive)) {
+      const peers = streams.modelPeers(streamLive)
+      if (!peers.size || peers.has(main.pid)) return false // a GET whose owner is still unknown could be the main
+    }
+    const current = registry.main(), expected = Lanes.LANES_ON && Lanes.mainSessionId()
+    return current?.pid === main.pid && current.sessionId === main.sessionId && (!expected || expected === main.sessionId)
+      && !!started && OnsenStatus.osProcStart(main.pid) === started && (!current.procStart || OnsenStatus.sameStart(current.procStart, started))
+  }
+  if (!stillDisconnected()) return
+  const tmux = ownPaneTmux, label = process.env.CHANNEL_BOT_WRAPPER_LABEL?.trim()
+  const warn = (reason: string) => log('warn', `main MCP reconnect: pid ${main.pid} has no notification stream after ${grace} ms; ${reason}`)
+  if (!tmux || !label) { warn('no keeper configured for this TUI'); return }
+
+  // Bind the request to this tmux session ID. A keeper can reuse its name for a replacement while the probes run.
+  const target = (await OnsenStatus.runCli('tmux', ['display-message', '-p', '-t', `=${tmux}:`, '#{session_id}'], 5000))?.trim()
+  if (!target || !/^\$\d+$/.test(target) || !(await ownClaudePids(tmux)).includes(String(main.pid))) {
+    if (stillDisconnected()) warn(`cannot confirm the main in tmux session ${tmux}`)
+    return
+  }
+  const keeper = await startupKeeperRunning(label, tmux)
+  if (!stillDisconnected()) return
+  if (!keeper) { warn(`no active keeper confirmed for ${tmux} (${label})`); return }
+  // The wrapper's next tick restores its missing session, as for /restart.
+  const stopped = await OnsenStatus.runCli('tmux', ['kill-session', '-t', target], 5000)
+  if (stopped === null) warn(`could not close tmux session ${target} for keeper ${label}`)
+  else log('info', `main MCP reconnect: requested restart of ${tmux} (pid ${main.pid}) through keeper ${label}`)
+}
+
+function watchStartupMain(): void {
+  if (!CONNECTOR) return
+  const configured = Number(process.env.MCP_STARTUP_RECONNECT_MS)
+  const grace = Number.isFinite(configured) && configured > 0 ? configured : 60_000
+  const deadline = Date.now() + grace
+  function arm() {
+    if (shuttingDown) return
+    const main = registry.main()
+    if (!main) {
+      const left = deadline - Date.now()
+      if (left > 0) setTimeout(arm, Math.min(left, 1000)).unref()
+      else log('warn', `main MCP reconnect: no registered main after ${grace} ms`)
+      return
+    }
+    startupMainPid = main.pid
+    const started = OnsenStatus.osProcStart(main.pid)
+    setTimeout(() => {
+      void recoverStartupMain(main, started, grace).catch(e => log('warn', `main MCP reconnect: ${e}`)).finally(() => { startupMainPid = null })
+    }, grace).unref()
+  }
+  arm()
+}
+
 function startListen(): void {
   httpServer.listen(HTTP_PORT!, HTTP_HOST, () => {
     if (bindAttempts > 0) {
       log('info', `port ${HTTP_PORT} acquired after ${bindAttempts} retry attempt(s)`)
     }
+    watchStartupMain()
     log('info', `MCP HTTP daemon listening on http://${HTTP_HOST}:${HTTP_PORT}/mcp`)
     log('info', `machine config ${FLEET_CONFIG_PATH}: ${fleetConfigApplied.length ? 'applied ' + fleetConfigApplied.join(', ') : 'nothing applied (missing, or every key already set)'}`)
     // Joey rule 2026-07-12: never silently run stale code — self-report version
