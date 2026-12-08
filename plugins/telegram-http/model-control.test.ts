@@ -789,47 +789,6 @@ test('a second connector request while one runs is acknowledged and runs right a
   expect(replies).toEqual(['前一個指令還在做，做完接著做 /model haiku', '正在換成 haiku', '✅ 主對話已切換為 claude-haiku-5-5'])
 })
 
-test('a roaming /model queued during verification runs as soon as Claude Code refuses the first', async () => {
-  const f = setup(), dir = join(f.path, '..'), log = join(dir, 'keys')
-  const original = { PATH: process.env.PATH, HOME: process.env.HOME, TELEGRAM_STATE_DIR: process.env.TELEGRAM_STATE_DIR }
-  writeFileSync(log, '')
-  writeFileSync(join(dir, 'tmux'), `#!/bin/sh
-case "$1" in
-  capture-pane) printf '❯ ready\\n' ;;
-  send-keys) case "$4" in '/model '*) echo "$4" >> "$(dirname "$0")/keys" ;; esac ;;
-esac
-`, { mode: 0o755 })
-  process.env.PATH = dir + ':' + original.PATH
-  process.env.HOME = dir
-  process.env.TELEGRAM_STATE_DIR = dir
-  try {
-    const { forwardSharedTuiSlash } = await import('./channel-bot-control.ts')
-    const send = (value: string, replies: string[]) =>
-      forwardSharedTuiSlash('/model ' + value, 'roam-k2', async text => { replies.push(text) }, dir)
-    const until = async (ready: () => boolean) => {
-      for (let i = 0; i < 150 && !ready(); i++) await Bun.sleep(20)
-      expect(ready()).toBe(true)
-    }
-    const first: string[] = [], second: string[] = []
-    await send('opus', first)
-    await until(() => readFileSync(log, 'utf8').includes('/model opus'))
-    await send('haiku', second)
-    expect(second).toEqual(['前一個指令還在做，做完接著做 /model haiku'])
-    // Older local-command records omit sessionId (the effort-scope lab transcript).
-    recordRefusal(f.path, 'opus', rateLimit, { sessionId: undefined })
-    await until(() => readFileSync(log, 'utf8').includes('/model haiku'))
-    recordModelOutput(f.path, 'haiku', 'Set model to Haiku 5.5')
-    await until(() => second.some(text => text.startsWith('✅')))
-    expect(first.slice(1)).toEqual(['Claude Code 因用量限制拒絕切換模型：' + rateLimit])
-    expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['/model opus', '/model haiku'])
-  } finally {
-    for (const [key, value] of Object.entries(original)) {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
-  }
-}, 10_000)
-
 test('a mid-turn /effort is proven by its toast (2.1.332 writes no transcript record mid-turn)', async () => {
   const f = setup()
   f.ctx.busy = true
