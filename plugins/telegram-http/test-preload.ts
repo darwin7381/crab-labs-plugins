@@ -6,13 +6,14 @@
 //   again before every test (hook children inherit it too).
 // - A fetch to the real TypeSafe host fails at once, whatever the env says (the code treats it as a failed call: the action goes through).
 import { afterAll, beforeEach } from 'bun:test'
-import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 // - Every run has its own temp folder, removed when the run ends (Hephaestus #200970, 11-28: the suite had left 194k folders, 28 GiB, in the Mac mini's
 //   user TMPDIR: tests mkdtempSync(join(tmpdir(), '<prefix>')) and many never remove them). tmpdir() in this process, and every child given process.env,
 //   lands in it. A run that was killed leaves its folder; the next run removes run folders untouched for 6 h.
-const TMP_ROOT = tmpdir(), RUN_PREFIX = 'tgh-run-'
+// Private tmux sockets live below RUN_TMP. macOS's per-user TMPDIR can already fill sun_path (104 bytes).
+const TMP_ROOT = process.platform === 'win32' ? tmpdir() : '/tmp', RUN_PREFIX = 'tgh-run-'
 try {
   for (const n of readdirSync(TMP_ROOT)) {
     if (!n.startsWith(RUN_PREFIX)) continue
@@ -22,6 +23,11 @@ try {
 } catch {}
 const RUN_TMP = mkdtempSync(join(TMP_ROOT, RUN_PREFIX))
 process.env.TMPDIR = RUN_TMP
+if (!process.env.CRAB_LABS_PLUGINS_ENV) {
+  const config = join(RUN_TMP, 'fleet-config')
+  writeFileSync(config, '')
+  process.env.CRAB_LABS_PLUGINS_ENV = config
+}
 // bun test runs a preload's afterAll once, after the last file (its process 'exit' handlers do not run); 'exit' stays for a plain `bun` run of a test
 const dropRunTmp = (): void => { try { rmSync(RUN_TMP, { recursive: true, force: true }) } catch {} }
 afterAll(dropRunTmp)
