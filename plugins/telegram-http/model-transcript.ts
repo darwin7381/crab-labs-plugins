@@ -24,6 +24,8 @@ export function modelReceipt(text: string): Selection | null {
   return hit && selection(hit[1] ?? hit[2]!)
 }
 
+const modelNotChanged = /^(?:([\s\S]+?)\s*·\s*)?model not changed[.!]?$/i
+
 export function matchesModel(value: string, seen: Selection): boolean {
   const want = value.toLowerCase()
   if (want === seen.id) return true
@@ -178,8 +180,9 @@ export function controlOutput(path: string, sid: string, command: string, since:
   try {
     const { size, ino } = fstatSync(fd)
     let output: { text: string; local: boolean; parent?: string } | undefined
+    let mainRows = 0
     for (const { start, text } of linesBack(fd, size, before?.ino === ino ? before.size : 0)) {
-      if (size - start > 1024 * 1024) break
+      if (size - start > 1024 * 1024) return null
       let r
       try { r = JSON.parse(text) } catch { output = undefined; continue }
       if (!r || r.isSidechain || r.agentId || r.isApiErrorMessage || r.querySource && r.querySource !== 'repl_main_thread') continue
@@ -187,8 +190,9 @@ export function controlOutput(path: string, sid: string, command: string, since:
       if (r.sessionId !== sid && !(name === '/model' && r.sessionId == null)) continue
       const local = r.type === 'system' && r.subtype === 'local_command' && (name === '/model' || r.level === 'info')
       if (!local && r.type !== 'user' && r.type !== 'assistant') continue
+      mainRows++
       const at = Date.parse(r.timestamp)
-      if (at < since) break
+      if (at < since) return null
       if (!Number.isFinite(at) || at > until) { output = undefined; continue }
       const content = local ? r.content : r.message?.content
       const body = Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' ? content[0].text : content
@@ -205,6 +209,9 @@ export function controlOutput(path: string, sid: string, command: string, since:
       const m = (local || r.type === 'user') && typeof body === 'string' && /^<local-command-stdout>([^<>]*)<\/local-command-stdout>$/.exec(body)
       output = m ? { text: m[1]!.trim(), local, parent: r.parentUuid } : undefined
     }
+    // The only new main row can be the native refusal itself, without a command echo.
+    if (name === '/model' && before && (before.ino === null || before.ino === ino) &&
+        mainRows === 1 && output && modelNotChanged.test(output.text)) return output.text
   } finally { closeSync(fd) }
   return null
 }
@@ -214,7 +221,7 @@ export function watchModelRefusal(path: string, sid: string, command: string, si
   const before = transcriptMark(path)
   return (until: number): string | null => {
     const output = controlOutput(path, sid, command, since, until, before)
-    const refused = output && /^(?:([\s\S]+?)\s*·\s*)?model not changed[.!]?$/i.exec(output)
+    const refused = output && modelNotChanged.exec(output)
     if (!refused) return null
     const reason = refused[1]?.trim()
     if (!reason) return 'Claude Code 拒絕切換模型（model not changed）'

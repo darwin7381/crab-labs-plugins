@@ -340,6 +340,19 @@ function recordModelOutput(path: string, value: string, output: string, extra = 
 const recordRefusal = (path: string, value: string, reason = rateLimit, extra = {}) =>
   recordModelOutput(path, value, reason + ' · model not changed', extra)
 
+test('CC-REFUSED: Claude Code can append just the refusal stdout after the keys', async () => {
+  const f = setup(undefined, undefined, 2000, 3)
+  f.ctx.send = () => {
+    const content = '<local-command-stdout>' + rateLimit + ' · model not changed</local-command-stdout>'
+    appendFileSync(f.path, JSON.stringify({ type: 'user', sessionId: 'main', timestamp: new Date().toISOString(), message: { content } }) + '\n')
+  }
+  await f.request()
+  expect(f.messages).toEqual(['Claude Code 因用量限制拒絕切換模型：' + rateLimit])
+  expect(f.keys).toEqual(['/model opus', 'Enter'])
+  expect(f.restarts).toEqual([])
+  expect(f.override()).toBe('previous')
+})
+
 for (const [value, prior] of [['opus', 'previous'], ['haiku', undefined], ['sonnet', 'previous']] as const) {
   test(`CC-REFUSED: /model ${value} reports the 429 once and preserves the prior override`, async () => {
     const f = setup(undefined, undefined, 2000, 3)
