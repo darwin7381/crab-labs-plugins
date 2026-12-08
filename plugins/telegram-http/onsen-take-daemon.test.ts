@@ -97,7 +97,8 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
 }
 
 const reconnectGrace = 900
-async function reconnectFixture(manager: 'systemd-user' | 'launchd', label: string, active: boolean, supervised = false, registered = true) {
+async function reconnectFixture(manager: 'systemd-user' | 'launchd', label: string, active: boolean,
+  options: { supervised?: boolean; registered?: boolean; machineLabel?: boolean; peerLookup?: boolean; keeperExited?: boolean } = {}) {
   const tui = Bun.spawn(['bash', '-c', 'exec -a claude sleep 90'])
   clean.push(async () => { tui.kill(); await tui.exited })
   const main = randomUUID(), tmux = 'fixture-main'
@@ -105,9 +106,11 @@ async function reconnectFixture(manager: 'systemd-user' | 'launchd', label: stri
     const sessions = join(root, 'home/.claude/sessions')
     mkdirSync(sessions, { recursive: true })
     writeFileSync(join(root, '.lanes/main-expected'), main)
-    if (registered) writeFileSync(join(sessions, tui.pid + '.json'), JSON.stringify({ pid: tui.pid, procStart: osProcStart(tui.pid),
+    if (options.registered !== false) writeFileSync(join(sessions, tui.pid + '.json'), JSON.stringify({ pid: tui.pid, procStart: osProcStart(tui.pid),
       sessionId: main, cwd: root, tmux, kind: 'interactive', entrypoint: 'cli', status: 'idle' }))
-    writeFileSync(join(root, '.cc-agent.json'), JSON.stringify({ tmux_session: tmux, enabled: supervised }))
+    writeFileSync(join(root, '.cc-agent.json'), JSON.stringify({ tmux_session: tmux, enabled: !!options.supervised }))
+    const machineConfig = join(root, 'machine-config')
+    writeFileSync(machineConfig, options.machineLabel ? 'CHANNEL_BOT_WRAPPER_LABEL=' + label + '\n' : '')
     const bin = (name: string, script: string) => writeFileSync(join(root, name), '#!/bin/sh\n' + script, { mode: 0o700 })
     bin('tmux', `case "$*" in
       'list-panes -t =fixture-main: -F #{pane_pid}') echo "$RECONNECT_MAIN_PID" ;;
@@ -119,10 +122,12 @@ async function reconnectFixture(manager: 'systemd-user' | 'launchd', label: stri
     const probe = `echo "$*" >> "$TMPDIR/probes"
       while [ -f "$TMPDIR/hold-probe" ]; do sleep 0.02; done
       [ "$KEEPER_ACTIVE" = 1 ] || exit 3\n`
-    bin('systemctl', '[ "$*" = "--user is-active $CHANNEL_BOT_WRAPPER_LABEL" ] || exit 1\n' + probe + 'echo active\n')
+    bin('systemctl', '[ "$*" = "--user show --property=ActiveState,SubState $CHANNEL_BOT_WRAPPER_LABEL" ] || exit 1\n'
+      + probe + `echo ActiveState=active\necho SubState=${options.keeperExited ? 'exited' : 'running'}\n`)
     bin('launchctl', `[ "$*" = "print gui/$(id -u)/$CHANNEL_BOT_WRAPPER_LABEL" ] || exit 1\n` + probe + 'echo "  state = running"\n')
     return { PATH: root + ':' + process.env.PATH, CHANNEL_BOT_TMUX_SESSION: tmux, CHANNEL_BOT_SERVICE_MANAGER: manager,
-      CHANNEL_BOT_WRAPPER_LABEL: label, KEEPER_ACTIVE: active ? '1' : '0', RECONNECT_MAIN_PID: String(tui.pid),
+      CRAB_LABS_PLUGINS_ENV: machineConfig, ...(!options.machineLabel && { CHANNEL_BOT_WRAPPER_LABEL: label }),
+      KEEPER_ACTIVE: active ? '1' : '0', RECONNECT_MAIN_PID: String(tui.pid), ONSEN_PEER_LOOKUP: options.peerLookup === false ? '0' : '1',
       MCP_STARTUP_RECONNECT_MS: String(reconnectGrace), MCP_READY_DELAY_MS: '20' }
   })
   const lines = (name: string) => existsSync(join(d.root, name)) ? readFileSync(join(d.root, name), 'utf8').trim().split('\n') : []
@@ -157,12 +162,12 @@ test('startup reconnect gives the main a grace period, then requests its keeper 
   expect(lines('restarts')).toEqual([])
   await waitFor(() => tui.exitCode !== null || tui.signalCode !== null)
   await Bun.sleep(reconnectGrace + 100)
-  expect(lines('probes')).toEqual(['--user is-active claude-agent@adam.service'])
+  expect(lines('probes')).toEqual(['--user show --property=ActiveState,SubState claude-agent@adam.service'])
   expect(lines('restarts')).toEqual(['kill-session -t $17'])
 }, 15000)
 
 test('startup reconnect recognizes a supervised main even with another process streaming', async () => {
-  const { tui, connect, lines } = await reconnectFixture('launchd', 'test.agent-supervisor', true, true)
+  const { tui, connect, lines } = await reconnectFixture('launchd', 'test.agent-supervisor', true, { supervised: true })
   await connect(process.pid)
   await waitFor(() => lines('restarts').length > 0)
   expect(lines('probes')).toEqual([`print gui/${process.getuid!()}/test.agent-supervisor`])
@@ -197,12 +202,39 @@ test('startup reconnect leaves a main that reconnects while its keeper is being 
 }, 10000)
 
 test('startup reconnect with no registered main leaves a streaming peer alone', async () => {
-  const { tui, connect, lines, warnings } = await reconnectFixture('systemd-user', 'claude-agent@adam.service', true, false, false)
+  const { tui, connect, lines, warnings } = await reconnectFixture('systemd-user', 'claude-agent@adam.service', true, { registered: false })
   await connect(process.pid)
   await Bun.sleep(2 * reconnectGrace + 100)
   expect(warnings()).toHaveLength(1)
   expect(warnings()[0]).toContain('no registered main')
   expect(lines('probes')).toEqual([])
+  expect(lines('restarts')).toEqual([])
+  expect(tui.signalCode).toBeNull()
+}, 10000)
+
+test.each(['machine config', 'daemon environment'])('startup reconnect ignores another member’s unit in the %s', async source => {
+  const { tui, lines, warnings } = await reconnectFixture('systemd-user', 'claude-agent@other.service', true, { machineLabel: source === 'machine config' })
+  await Bun.sleep(2 * reconnectGrace + 100)
+  expect(lines('restarts')).toEqual([])
+  expect(warnings()).toHaveLength(1)
+  expect(warnings()[0]).toContain('keeper')
+  expect(tui.signalCode).toBeNull()
+}, 10000)
+
+test('startup reconnect with an active systemd unit whose keeper exited leaves the TUI alive', async () => {
+  const { tui, lines, warnings } = await reconnectFixture('systemd-user', 'claude-agent@adam.service', true, { keeperExited: true })
+  await Bun.sleep(2 * reconnectGrace + 100)
+  expect(lines('probes')).toHaveLength(1)
+  expect(lines('restarts')).toEqual([])
+  expect(warnings()).toHaveLength(1)
+  expect(tui.signalCode).toBeNull()
+}, 10000)
+
+test('startup reconnect with an unidentified open GET warns once and leaves the TUI alive', async () => {
+  const { tui, connect, lines, warnings } = await reconnectFixture('launchd', 'test.channel-bot-wrapper', true, { peerLookup: false })
+  await connect(tui.pid)
+  await Bun.sleep(2 * reconnectGrace + 100)
+  expect(warnings()).toHaveLength(1)
   expect(lines('restarts')).toEqual([])
   expect(tui.signalCode).toBeNull()
 }, 10000)

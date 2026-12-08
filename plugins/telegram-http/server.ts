@@ -5836,18 +5836,27 @@ httpServer.on('error', err => {
 })
 
 async function startupKeeperRunning(label: string, tmux: string): Promise<boolean> {
-  if (!/^[\w][\w.@:-]*$/.test(label)) return false
-  // A shared supervisor can be running on a host with unmanaged members.
-  if (/supervisor/i.test(label)) {
+  if (!/^\w(?:[\w.@:-]|\\x[\da-fA-F]{2})*$/.test(label)) return false
+  const manager = (process.env.CHANNEL_BOT_SERVICE_MANAGER ?? (process.platform === 'linux' ? 'systemd-user' : 'launchd')).trim()
+  const instance = manager === 'systemd-user' && /^claude-agent@(.+?)(?:\.service)?$/.exec(label)
+  const supervisor = !instance && /supervisor/i.test(label)
+  const needsOwner = instance ? instance[1] !== ONSEN_AGENT : fleetConfigApplied.includes('CHANNEL_BOT_WRAPPER_LABEL')
+  // A shared supervisor or a machine-wide wrapper label can also be visible to unmanaged members.
+  if (supervisor || needsOwner) {
     try {
       const member = JSON.parse(readFileSync(join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), 'utf8'))
-      if (member.enabled !== true || member.tmux_session !== tmux || member.managed_by && !/supervisor/i.test(member.managed_by)) return false
+      if (member.tmux_session !== tmux) return false
+      if (supervisor) {
+        if (member.enabled !== true || (member.managed_by && !/supervisor/i.test(member.managed_by))) return false
+      } else {
+        const service = (manager === 'systemd-user' ? 'systemd:' : 'launchd:') + label
+        if (member.managed_by !== service && !(member.managed_by === 'channel-bot-wrapper' && /channel-bot/.test(label))) return false
+      }
     } catch { return false }
   }
-  const manager = (process.env.CHANNEL_BOT_SERVICE_MANAGER ?? (process.platform === 'linux' ? 'systemd-user' : 'launchd')).trim()
   if (manager === 'systemd-user') {
-    const state = await OnsenStatus.runCli('systemctl', ['--user', 'is-active', label], 5000)
-    return state?.trim() === 'active'
+    const state = await OnsenStatus.runCli('systemctl', ['--user', 'show', '--property=ActiveState,SubState', label], 5000)
+    return !!state && /^ActiveState=active$/m.test(state) && /^SubState=running$/m.test(state)
   }
   if (manager !== 'launchd' || !process.getuid) return false
   const job = await OnsenStatus.runCli('launchctl', ['print', `gui/${process.getuid()}/${label}`], 5000)
@@ -5855,11 +5864,13 @@ async function startupKeeperRunning(label: string, tmux: string): Promise<boolea
 }
 
 async function recoverStartupMain(main: OnsenStatus.RegEntry, started: string | null, grace: number): Promise<void> {
+  const warn = (reason: string) => log('warn', `main MCP reconnect: pid ${main.pid} after ${grace} ms: ${reason}`)
   const stillDisconnected = () => {
     if (shuttingDown || startupMainPid !== main.pid) return false
     if ([...sseOpen.keys()].some(streamLive)) {
       const peers = streams.modelPeers(streamLive)
-      if (!peers.size || peers.has(main.pid)) return false // a GET whose owner is still unknown could be the main
+      if (peers.has(main.pid)) return false
+      if (!peers.size) { warn('cannot identify the open notification stream; leaving the TUI running'); return false }
     }
     const current = registry.main(), expected = Lanes.LANES_ON && Lanes.mainSessionId()
     return current?.pid === main.pid && current.sessionId === main.sessionId && (!expected || expected === main.sessionId)
@@ -5867,7 +5878,6 @@ async function recoverStartupMain(main: OnsenStatus.RegEntry, started: string | 
   }
   if (!stillDisconnected()) return
   const tmux = ownPaneTmux, label = process.env.CHANNEL_BOT_WRAPPER_LABEL?.trim()
-  const warn = (reason: string) => log('warn', `main MCP reconnect: pid ${main.pid} has no notification stream after ${grace} ms; ${reason}`)
   if (!tmux || !label) { warn('no keeper configured for this TUI'); return }
 
   // Bind the request to this tmux session ID. A keeper can reuse its name for a replacement while the probes run.
