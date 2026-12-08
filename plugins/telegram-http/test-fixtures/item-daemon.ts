@@ -8,6 +8,10 @@ const mesh = { ...identity, readOwnCredential: () => 'test-member', readCredenti
 const auth = { ...mcpAuth, ensureToken: () => 'test-loopback' }
 mock.module('../mesh-identity.ts', () => mesh)
 mock.module('../mcp-auth.ts', () => auth)
+if (process.env.RECONNECT_MAIN_PID) {
+  const lanes = await import('../lanes.ts')
+  spyOn(lanes, 'claudePidOf').mockImplementation(req => Number(req.headers['x-test-claude-pid']) || null)
+}
 // The scripted lane talks to the daemon with its in-memory run token. It never consumes an MCP config.
 const write = fs.writeFileSync
 const writeFileSync: typeof write = (path, data, options) =>
