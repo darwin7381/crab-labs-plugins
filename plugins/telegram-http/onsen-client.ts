@@ -608,6 +608,14 @@ export class OnsenClient {
   }
   /** WO-175: one moment of a Call (onsen-status.ts CallFacts), PUT /v1/calls/<id>/state when the spool reaches it. false = not spooled */
   recordBlocked(r: BlockedReceipt): boolean { return this.append({ k: 'blocked', r }) }
+  /** Opening a mailbox item still records its read receipt when background recording is disabled. */
+  async recordMailRead(id: string, session: string): Promise<void> {
+    const line = { k: 'mail_read', r: { id, session } } as const
+    if (this.append(line)) return
+    const cred = this.cfg.credential()
+    if (cred) await this.mailRead(id, session, line, cred)
+    else this.cfg.log('warn', `onsen: no credential for mail #${id} read receipt`)
+  }
   recordCall(c: CallStateLine): boolean { const ok = this.append({ k: 'c', r: c }); if (ok) this.stats.calls_spooled++; return ok }
   /** WO-175 (Chiron 05:55Z): wait for what Onsen says to Call line `idem` (spooled already): the spool is tried at once and three more times within
    *  `ms`, whatever its backoff, as btcc-receipt does. A line sent before keeps its fate; one still unsent after `ms` stays in the spool (pending) */

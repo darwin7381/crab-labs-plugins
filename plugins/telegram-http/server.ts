@@ -4316,7 +4316,7 @@ if (Lanes.LANES_ON) {
     openWorkStop,
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
-      readMail: (id: string, session: string) => onsen.recordLine({ k: 'mail_read', r: { id, session } }),
+      readMail: (id: string, session: string) => { void onsen.recordMailRead(id, session).catch(e => log('warn', `onsen: mail #${id} read receipt: ${e}`)) },
     } : {}),
     workspaceDir: AGENT_WORKSPACE_DIR,
     transcriptDir: TRANSCRIPT_DIR,

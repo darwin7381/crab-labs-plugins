@@ -270,6 +270,19 @@ describe('spool and sync', () => {
     c.recordMessage(inboundItem(AGENT, tgMsg(1, 'x'), 'x'))
     expect(existsSync(join(dir, 'spool.jsonl'))).toBe(false)
   })
+
+  test.each([true, false])('WO-227: the asking session gets the mail read receipt with recording %p', async record => {
+    const sent: unknown[] = []
+    const fetchMail = (async (url, init) => {
+      sent.push([new URL(String(url)).pathname, init?.method, JSON.parse(String(init?.body))])
+      return Response.json({})
+    }) as typeof fetch
+    const cfg = client(tmp(), fetchMail).cfg
+    const c = new OnsenClient({ ...cfg, record })
+    await c.recordMailRead('206588', 'main')
+    if (record) await c.syncNow(true)
+    expect(sent).toEqual([['/api/onsen/v1/mail/206588/receipt', 'PUT', { read: true, session_id: 'main' }]])
+  })
 })
 
 describe('chat_history', () => {
