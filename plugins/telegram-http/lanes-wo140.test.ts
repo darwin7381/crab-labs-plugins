@@ -146,7 +146,7 @@ test('WO-140 (1): the router\'s interim to the peer (handoff_main on a peer\'s r
   const interim = meshed.slice(k).filter(m => m.owner === '主線')
   expect(interim.length).toBe(1)
   expect(interim[0]).toMatchObject({ to: 'eve', reply_to: ev.btcc_msg_id, no_reply: true })
-  expect(interim[0].text).toContain('主線會在')
+  expect(interim[0].text).toContain('由主線接手處理')
 })
 
 test('WO-140 (2): the disclosure questions are the two decided ones; asking with answersRequest true or false is the same request', async () => {

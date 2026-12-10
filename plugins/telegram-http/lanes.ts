@@ -717,14 +717,15 @@ export function handoverBrief(gen: number): string {
   const commitments = (events?.rows(e => Array.isArray(e.promised)) ?? []).flatMap(e => (e.promised as unknown[]).map(t => `- ${promiseOf(t, e).text.slice(0, 240)}`)).slice(-12)   // M3 (PL1)
   const mainObs = events.rows(e => e.state === 'open').flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.owner === 'main' && o.state === 'open').map(o => ({ e, o })))
   const pend = mainObs.filter(x => x.o.kind === 'main').slice(-8).map(x => `- ${x.o.told ? '（已直接告訴 Joey）' : ''}〔${x.o.handoff ?? x.o.id}〕${handoffWhat(x.o, x.e.text, 240)}`)
-  const promises = mainObs.filter(x => x.o.kind === 'peer' || x.o.level === 'commitment').map(x => `- 答應 ${x.o.to}：${x.o.due_at ? `${simTime(x.o.due_at)} 前` : ''}「${String(x.o.what ?? '').slice(0, 120)}」（${x.o.told ? '已過時' : '未到期'}）`)
+  const replies = mainObs.filter(x => x.o.kind === 'peer' || x.o.level === 'commitment').map(({ o }) =>
+    `- ${o.level === 'commitment' ? '答應' : '待回覆'} ${o.to}：「${String(o.what ?? '').slice(0, 120)}」${o.due_at ? `（${o.level === 'commitment' ? '期限' : '提醒時間'} ${simTime(o.due_at)}）` : ''}`)
   const lanes = Object.values(S.lanes).filter(l => l.status !== 'closed').map(l => `- ${laneLabel(l)}（${l.id}）${l.title ? `「${l.title}」` : ''} ${running.has(l.id) ? '執行中' : '閒置'}`)
   return [
     `〔系統通知｜主線交接〕你是 ${D.agent} 的主線（第 ${gen} 代）。Joey 要求把主線換成新的 session，你就是新的主線；上一代 session 已經結束，它的對話不在你的 context 裡。`,
     '下面是交接內容，全部來自磁碟上的焦點卡與帳本。要細節用 ledger_query。先把焦點卡讀過，接著做手上的事；不用回覆這則通知。',
     '', '## 焦點卡（上一代主線寫的）', focusCard(),
     '', '## 答應過別人的事', commitments.length ? commitments.join('\n') : '（帳本裡沒有）',
-    ...(promises.length ? ['', '## 系統替你答應的回覆期限', promises.join('\n')] : []),
+    ...(replies.length ? ['', '## 主線待回覆與承諾', replies.join('\n')] : []),
     '', '## 交給主線、還要你處理的事', pend.length ? pend.join('\n') : '（沒有）',
     '', '## 開著的車道', lanes.length ? lanes.join('\n') : '（沒有）',
     '', '## 最近 24 小時的活動清單', activityList(undefined),
@@ -6034,9 +6035,10 @@ export const __runSteer = (laneId: string, ev: InEvent): void => { const r = run
 /** tests only (002w A): the event set of the run going on in this lane (its event, what rides in it, Joey's messages steered into it) */
 export const __runEvents = (laneId: string): string[] => { const r = running.get(laneId); return r ? runEventIds(r.tok) : [] }
 const laneMeshSend = (b: unknown): Promise<any> => meshSendHook ? meshSendHook(b) : inboxPost('/lanes/send', b)
-export function interimText(due: number): string {
+export function interimText(): string {
   const card = focusText()
-  return `這件事要 ${D.agent} 的主線決定。我是 ${D.agent} 的車道，不能代為答應或拒絕。已經交給主線，主線會在 ${simTime(due)} 前直接回你。`
+  const status = main.wallDelivery().active ? '主線目前受用量或帳號限制，恢復後才能處理。' : '由主線接手處理。'
+  return `這件事已經交給 ${D.agent} 的主線。${status}`
     + (card ? `主線目前的焦點卡：「${card.replace(/\s+/g, ' ').slice(0, 300)}」` : '')   // 002r (B09): what the main is busy with and until when, in the router's own line
 }
 /** WO-177 (Chiron 02:22Z, the 01:29:44Z / 01:29:46Z pair of lab-relay.reflex.21): a thread's hop count is advanced by a DELIVERED call only (a lane's
@@ -6054,7 +6056,7 @@ async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: numbe
   const hop = (th?.hops ?? 0) + 1
   if (!outboundGate(th, hop, false, ev, lane.id).ok) return null           // 002w (C): past the limit the conversation is stopped (stopThread), not skipped silently
   const due = dueAt ?? Date.now() + PROMISE_MIN * 60_000                  // WO-128: a card that can wait: the main answers by the card's deadline
-  const text = interimText(due)
+  const text = interimText()
   if (th) { th.last = nowIso(); if (!th.peer) th.peer = from }
   // WO-140 (Chiron): the interim owes the peer nothing (the main's answer comes later): it goes out no_reply, so the peer's end-of-turn check asks for no answer
   // WO-157 (decision 1): a notice of the daemon's own, marked by its sender: the receiver records it, wakes nobody (urgency silent; the text unchanged)
@@ -6066,12 +6068,11 @@ async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: numbe
   events.set(tok.evId, answer.id, { state: 'open', owner: 'main', due_at: due, handoff: hid, what: ev.text.slice(0, 160),
     ...(ev.btcc_msg_id ? { req: String(ev.btcc_msg_id) } : {}), ...(r?.msgId != null ? { sent: String(r.msgId) } : {}) }, { tool: 'router' })
   if (r?.delivered === true) events.add(tok.evId, { kind: 'peer', level: 'interim', to: from, owner: 'router', state: 'met', by: 'router', ref: String(r.msgId ?? '') }, { tool: 'router' })
-  ledger({ lane: 'router', thread: lane.thread, event: tok.evId, kind: 'commitment',
-    text: commitmentText({ who: from, what: `主線直接回覆 ${from} 這件事（答應或拒絕）。分流器已經告訴 ${from}：「${text}」`, by: `${simTime(due)} 前` }),
-    refs: { who: from, by: simTime(due), from: 'handoff-interim', obligation: answer.id, due: new Date(due).toISOString(), btcc_msg_id: r?.msgId ?? null, sent: text } })
-  logos('lane.promise', { obligation: answer.id, peer: from, thread: lane.thread, event: tok.evId, due: new Date(due).toISOString(), handoff: hid, sent: r?.msgId != null })
+  ledger({ lane: 'router', thread: lane.thread, event: tok.evId, kind: 'action',
+    text: `交接通知 → ${from}（${r?.delivered === true ? '已送出' : '沒送出'}）：${text}`,
+    refs: { from: 'handoff-interim', handoff: hid, obligation: answer.id, delivered: r?.delivered === true, btcc_msg_id: r?.msgId ?? null } })
   saveState()
-  return { to: from, text }
+  return r?.delivered === true ? { to: from, text } : null
 }
 // 002k (C4, 002j group C): a main send answers a promise only when it says so: its thread is the promise's thread, or it quotes the peer's request or the
 // router's interim message (reply_to), or, when neither matches, Jev chooses among the OPEN promises of that peer by their texts (model aid; "none" is an
@@ -6217,9 +6218,8 @@ export function dueTick(now = Date.now()): void {
       : o.kind === 'main'
       ? `這件事原本交給主線處理（${o.handoff ?? o.id}），${Math.max(1, Math.round((now - (o.due_at! - HANDOFF_DUE_MS())) / 60_000))} 分鐘了主線還沒處理完${main.mainPhase() === 'walled' ? '（主線現在不能用模型）' : main.mainPhase() === 'gone' ? '（主線現在不在線）' : ''}，先直接讓你知道：\n${handoffWhat(o, e.text, 600)}`
       : o.level === 'commitment' ? `主線答應的事過了時限，還沒有標完成：答應 ${o.to}：${o.what}（時限 ${simTime(o.due_at!)}；${e.id}）。做完了主線會用 commitment_done 標掉。`
-      : o.sent ? `${o.to} 在等主線回覆：「${o.what ?? ''}」。車道把這件事交給主線時，系統告訴過 ${o.to} 主線會在 ${simTime(o.due_at!)} 前回。時間到了，主線還沒有回 ${o.to}。`
       : `${o.to} 在等主線回覆：「${o.what ?? ''}」。這件事交給主線了，到 ${simTime(o.due_at!)} 主線還沒有回 ${o.to}。`      // 002w (B, gap 9): an answer handed to the main
-    const rule = o.kind === 'main' ? 'handoff-due' : o.level === 'commitment' ? 'commitment-due' : o.sent ? 'promise-due' : 'answer-due'
+    const rule = o.kind === 'main' ? 'handoff-due' : o.level === 'commitment' ? 'commitment-due' : 'answer-due'
     ledger({ lane: 'router', thread: e.thread ?? null, event: e.id, kind: 'notify', text: `[push] ${text.slice(0, 600)}`, refs: { tier: 'push', tier_rule: rule, escalated: true, obligation: o.id } })
     void pushJoey(o.kind === 'main' ? lane : undefined, text, false).then(id => logos('lane.notify', { escalated: true, tier: 'push', tier_rule: rule, message_id: id, obligation: o.id }))
   }
@@ -6360,11 +6360,12 @@ export async function promiseCheck(o: { who: string; to: string; text: string; e
   // (a thread the send named, quoted, or kept a promise on; the peer's newest live thread is a guess, peerThread's `peer-thread`, and is not used: 002l D4)
   const conv = o.thread && o.thread_from !== 'peer-thread' && o.thread_from !== 'none' ? o.thread : null
   const pev = (byMain && conv ? threadEvent(S.threads[conv])?.id : undefined) ?? o.ev
+  const id = byMain && !pev ? `cm-${shortId()}` : undefined
   if (pev) recordPromise(pev, { by: o.who, to, text: commitmentText(cm), thread: byMain ? conv : o.thread, ref: o.ref })
-  else if (byMain) events.open(`cm-${shortId()}`, { class: to === 'joey' ? 'joey' : 'peer', owner: 'main', thread: o.thread, text: cm.what,
+  else if (id) events.open(id, { class: to === 'joey' ? 'joey' : 'peer', owner: 'main', thread: o.thread, text: cm.what,
     obligations: [{ kind: to === 'joey' ? 'joey' : 'peer', level: 'commitment', owner: 'main', to, what: cm.what, by: 'promise-check' }] })
   ledger({ lane: byMain ? 'main' : o.who, thread: o.thread, event: o.ev ?? (byMain ? `main-send-${o.ref}` : undefined), kind: 'commitment', text: commitmentText(cm),
-    refs: { ...cm, from: o.relay ? 'owner-relay' : byMain ? 'main-send' : 'lane-send', auto: true, ...(ask ? { p: ask.p } : {}), ...(dl != null ? { deadline: dl } : {}),
+    refs: { ...cm, ...(id ? { id } : {}), from: o.relay ? 'owner-relay' : byMain ? 'main-send' : 'lane-send', auto: true, ...(ask ? { p: ask.p } : {}), ...(dl != null ? { deadline: dl } : {}),
       btcc_msg_id: o.ref ?? null, ...(o.thread_from ? { thread_from: o.thread_from } : {}) }, ...(o.detail ? { detail: o.detail } : {}) })
   logos('lane.commitment_auto', { who: o.who, to, p: ask?.p ?? null, deadline: dl, thread: o.thread, event: o.ev ?? null, relay: !!o.relay })
   return 'written'
@@ -8549,7 +8550,7 @@ function digestLine(e: Row, whole = false): DigestLine {
   if (joey) st.push(unrun(joey) ?? (joey.state === 'handed' ? '交給主線回報 Joey' : joey.state === 'requested' ? '正在通知 Joey'
     : joey.state === 'open' ? (joey.rang ? '分流器已響鈴，車道還在查' : `還沒告訴 Joey${failed(joey)}`)
     : joey.level === 'decision' ? '已請 Joey 決定，不要重複通知他' : joey.by === 'main' ? '你已回報 Joey' : `已通知 Joey（${e.joey_tier === 'push' ? '已響鈴' : '靜默'}），不要重複通知他`))
-  for (const o of obs.filter(o => o.kind === 'peer')) st.push(unrun(o) ?? (o.by === 'decision card no_reply' ? `決定卡寫明不用回 ${o.to}` : o.owner === 'main' ? `你答應回 ${o.to}${o.due_at ? `（${simTime(o.due_at)} 前）` : ''}${o.state === 'met' ? '：已回' : ''}`
+  for (const o of obs.filter(o => o.kind === 'peer')) st.push(unrun(o) ?? (o.by === 'decision card no_reply' ? `決定卡寫明不用回 ${o.to}` : o.owner === 'main' ? `主線接手回覆 ${o.to}${o.state === 'met' ? '：已回' : ''}`
     : o.level === 'interim' ? `分流器已告訴 ${o.to} 由主線決定` : o.state === 'handed' ? `交給主線回 ${o.to}` : o.state === 'met' ? `已${o.by === 'main' || o.by?.startsWith('send_to_agent') ? '由你' : ''}${o.level === 'message' ? '告訴' : '回'} ${o.to}${e.answered && o.by === 'reply_agent' ? `：「${clip(String(e.answered), 80)}」` : ''}`
     : o.state === 'requested' ? `正在送給 ${o.to}` : o.state === 'waived' ? `沒回 ${o.to}（車道結帳時判這件不用回）` : `還沒回 ${o.to}${failed(o)}`))   // WO-177: waived
   for (const o of obs.filter(o => o.kind === 'receipt')) st.push(unrun(o) ?? (o.state === 'met' ? `run ${o.run_id} 回執已送` : o.state === 'handed' ? `run ${o.run_id} 的回執交給主線${o.failed ? `（排程器沒收下：${clip(String(o.failed), 100)}）` : ''}` : `run ${o.run_id} 還沒回執${failed(o)}`))   // 1.41.1: why it is still owed

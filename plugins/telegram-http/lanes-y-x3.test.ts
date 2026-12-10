@@ -51,7 +51,7 @@ async function ownReply(tok: any, text: string): Promise<string> {
   const r = await L.callLaneTool(tok, 'reply_agent', { line: 'call', because: 'test (the call line)', to: 'eve', text })
   return r.startsWith('not sent') ? L.callLaneTool(tok, 'reply_agent', { line: 'call', because: 'test (the call line)', to: 'eve', text }) : r
 }
-const interims = (k: number) => mesh.slice(k).filter(m => m.owner === '主線' && String(m.text).includes('主線會在'))
+const interims = (k: number) => mesh.slice(k).filter(m => m.owner === '主線' && String(m.text).includes('由主線接手處理'))
 /** what the duty asks, whichever call came first: the peer was told once when the main answers (the router's interim, met); the answer is the main's
  *  (owner main, open, due, the request it answers); the lane's reply is its own line (message, met); the main's Stop check asks for the answer */
 function mainOwes(id: string, req: string, lanesOwnLine = true): void {

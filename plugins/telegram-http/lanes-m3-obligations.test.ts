@@ -58,7 +58,8 @@ const restore = L.__setClaudeBin(bin)
 L.__setRetryBackoff(20)
 const sent: Array<{ text: string; silent: boolean; replyTo?: number }> = [], mesh: any[] = []
 L.__setMeshSend(async b => { mesh.push(b); return { text: `sent to ${b.to}`, msgId: 70000 + mesh.length, delivered: true } })
-L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve', 'cain'],
+let mainWalled = false
+L.lanesInit({ role: 'tg', agent: 'adam', usageWall: () => ({ walled: mainWalled }), workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve', 'cain'],
   sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent, replyTo: o?.replyTo }); return 9000 + sent.length }, joeyChatId: () => '1',
   createTopic: async () => 4400 + sent.length } as any)          // lanes-golive: a worker lane needs a real topic (no topic = the main does the work)
 afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; schedSrv.close(); jevSrv.close(); laneSrv.close(); L.__setClaudeBin(restore); L.__setRetryBackoff(5000); delete process.env.LANES_FLOOD_CONTROL; delete process.env.LANES_RECEIPT_STEPS })
@@ -344,10 +345,10 @@ test('002j P24 / 002k C4, 002q B09: a peer\'s request handed to the main: the ro
   writeFileSync(join(dir, 'focus.md'), '進行中：日誌基準統計。別碰：mock-api 設定。預計 +6m 完成。\n')   // 002r (B09): the router's interim carries the main's focus card
   const out = await call(p.tok, 'handoff_main', { text: 'Eve 要 10 月可用率，週五前；要主線決定答不答應' })
   expect(out).toContain('The router told eve'); expect(out).toContain('your own part')
-  expect(mesh.at(-1)).toMatchObject({ to: 'eve', reply_to: '50008', no_reply: true }); expect(mesh.at(-1).text).toContain('主線會在')   // WO-140: the interim owes no reply
+  expect(mesh.at(-1)).toMatchObject({ to: 'eve', reply_to: '50008', no_reply: true }); expect(mesh.at(-1).text).toContain('由主線接手處理')   // WO-140: the interim owes no reply
   expect(mesh.at(-1).text).toContain('主線目前的焦點卡：「進行中：日誌基準統計。別碰：mock-api 設定。預計 +6m 完成。」')
-  rmSync(join(dir, 'focus.md')); expect(L.interimText(Date.now())).not.toContain('焦點卡')              // no card, no sentence
-  writeFileSync(join(dir, 'focus.md'), '（主線還沒有寫焦點卡。）\n'); expect(L.interimText(Date.now())).not.toContain('焦點卡')   // the placeholder a new workspace starts with is no card (002r smoke C07)
+  rmSync(join(dir, 'focus.md')); expect(L.interimText()).not.toContain('焦點卡')              // no card, no sentence
+  writeFileSync(join(dir, 'focus.md'), '（主線還沒有寫焦點卡。）\n'); expect(L.interimText()).not.toContain('焦點卡')   // the placeholder a new workspace starts with is no card (002r smoke C07)
   rmSync(join(dir, 'focus.md'))
   const peerObs = obs(p.id).filter(o => o.kind === 'peer')
   expect(peerObs.length).toBe(2)                                                               // the answer (now the main's) and the router's line: no third
@@ -1269,4 +1270,24 @@ test('Chiron #204724 (sandwich-duke 12-05 17:24Z): a second handoff_main of a ha
   expect(JSON.stringify(items.at(-1))).toContain('〔更正｜同一件事先前交給你的那則〕更正：給 eve 的回覆被擋，沒有送出')
   expect(items.every(i => JSON.stringify(i).includes(hid))).toBe(true)
   await end(p.lane)
+})
+
+test('WO-227 #3: the 22:48Z handoff at a usage wall promises no 07:18 reply; real commitments keep their closing id', async () => {
+  const p = await start(mk('eve', '請主線裁定部位'))
+  try {
+    mainWalled = true
+    await call(p.tok, 'handoff_main', { text: '12-10 22:48Z，交給主線決定。' })
+    expect(mesh.at(-1).text).toContain('主線目前受用量或帳號限制')
+    expect(mesh.at(-1).text).not.toMatch(/\d{1,2}:\d{2} 前/)
+    expect(L.handoverBrief(2)).toContain('待回覆 eve')
+    expect(L.activityList(undefined)).toContain('主線接手回覆 eve')
+    expect(readFileSync(join(dir, 'ledger.jsonl'), 'utf8').split('\n').filter(Boolean).map(s => JSON.parse(s))
+      .filter(r => r.event === p.id && r.kind === 'commitment')).toHaveLength(0)
+    const sid = 'mcp-wo227'
+    L.__setMainConnected(sid)
+    const recorded = await L.callMainTool('commitment', { who: 'eve', what: '核對部位', by: '08:00' }, sid)
+    const id = recorded.match(/cm-[a-f0-9]+/)![0]
+    expect(L.ledgerQueryTool({ kind: 'commitment', text: '核對部位' })).toContain(id)
+    expect(await L.callMainTool('commitment_done', { commitment_id: id }, sid)).toContain('marked done')
+  } finally { mainWalled = false; L.__setMainConnected(null); await end(p.lane) }
 })

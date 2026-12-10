@@ -84,7 +84,7 @@ test('decision 1: the daemon\'s own notice — the router\'s interim — leaves 
   const interim = meshed.slice(k).filter(m => m.owner === '主線')
   expect(interim.length).toBe(1)
   expect(interim[0]).toMatchObject({ to: 'eve', no_reply: true, urgency: 'silent' })
-  expect(interim[0].text).toContain('主線會在')                                        // the text unchanged
+  expect(interim[0].text).toContain('由主線接手處理')                                        // the text unchanged
   // such a notice arriving here (the sender marked it): recorded only, even with a reply_to we own
   st.outbound['88002'] = { owner: 'main', thread: null } as any
   const notice = mesh('eve', '這件事要 eve 的主線決定。我是 eve 的車道，不能代為答應或拒絕。已經交給主線，主線會在 18:00 前直接回你。', { no_reply: true, reply_to_id: '88002', urgency: 'silent' })

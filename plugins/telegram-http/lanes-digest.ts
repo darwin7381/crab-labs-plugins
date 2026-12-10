@@ -17,7 +17,7 @@ export const LEDGER_KINDS = ['action', 'commitment', 'escalation', 'memory_propo
 export function parseLedgerLine(l: string): LedgerRec | null {
   try {
     const r = JSON.parse(l)
-    return r && typeof r === 'object' && typeof r.kind === 'string' ? { ...r, text: String(r.text ?? ''), lane: String(r.lane ?? ''), ts: String(r.ts ?? '') } as LedgerRec : null
+    return r && typeof r === 'object' && typeof r.kind === 'string' ? { ...r, kind: r.kind === 'commitment' && r.refs?.from === 'handoff-interim' ? 'action' : r.kind, text: String(r.text ?? ''), lane: String(r.lane ?? ''), ts: String(r.ts ?? '') } as LedgerRec : null
   } catch { return null }
 }
 
@@ -190,8 +190,12 @@ const isTold = (r: LedgerRec): boolean => r.kind === 'action' && /^(reply_agent|
  *  falls back the same way; as a last resort the newest entries are shown. */
 /** one ledger row as the query shows it. 002u (station 5, zero-token D01 probe): a memory proposal or decision row names its proposal id (refs.proposal_id),
  *  the id memory_decide takes; the row showed the lane's text only, and the main could not decide a proposal that was not Joey's. */
-const ledgerRow = (r: LedgerRec): string =>
-  `${stamp(r.ts)}｜${r.kind}｜${laneName(r.lane)}${r.thread ? `｜${r.thread}` : ''}｜${r.refs?.proposal_id ? `${r.refs.proposal_id}｜` : ''}${r.refs?.handoff && r.kind === 'escalation' ? handoffPreview(r.text, LEDGER_QUERY_TEXT_MAX, r.refs.handoff) : clip(r.text, LEDGER_QUERY_TEXT_MAX)}`
+function ledgerRow(r: LedgerRec): string {
+  const id = r.kind === 'commitment' ? r.refs?.id : r.refs?.proposal_id
+  const preview = r.refs?.handoff && r.kind === 'escalation'
+    ? handoffPreview(r.text, LEDGER_QUERY_TEXT_MAX, r.refs.handoff) : clip(r.text, LEDGER_QUERY_TEXT_MAX)
+  return `${stamp(r.ts)}｜${r.kind}｜${laneName(r.lane)}${r.thread ? `｜${r.thread}` : ''}｜${id ? `${id}｜` : ''}${preview}`
+}
 /** 002y (X-2): a record the ledger writes as two lines (a lane's restart: `refs.record` when it is sent, then a line with `refs.settles` naming it when its
  *  result comes back or its run ends without it) is ONE entry: the latest settling line's text and refs replace the record's, which keeps its time (when
  *  it was sent). A settling line whose record is not in the ledger stays an entry of its own. */

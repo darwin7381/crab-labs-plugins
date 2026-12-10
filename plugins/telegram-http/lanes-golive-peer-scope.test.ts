@@ -238,7 +238,7 @@ test('(f) WO-140 (1): the router\'s interim reaches the peer through the agent-i
   L.__putQueue({ ev, lane: 'adam.reflex.2', state: 'leased', lease_until: 0, attempts: 1, priority: 1, enqueued: '' })
   const t = { runId: 'adam.reflex.2.r1', lane: 'adam.reflex.2', evId: ev.id, closers: [], critical: false, trigger: 'peer', cls: 'peer', escalated: false, pushed: false } as any
   expect(await L.callLaneTool(t, 'handoff_main', { text: 'Eve 要 10 月可用率，週五前；要主線決定答不答應' })).toContain('The router told eve')
-  const inj = sentTo(/^POST \/inject$/).filter(r => String(r.body?.text ?? '').includes('主線會在'))
+  const inj = sentTo(/^POST \/inject$/).filter(r => String(r.body?.text ?? '').includes('由主線接手處理'))
   expect(inj.length).toBe(1)
   expect(inj[0].body).toMatchObject({ from: 'adam', reply_to_id: 4301, no_reply: true })
 }, 20000)

@@ -161,7 +161,7 @@ test('WO-128 #1, #8, #9: a can-wait card does not wake the main (no item, no pus
   expect(offers.length).toBe(o0); expect(wakes().length).toBe(w0)
   expect(ob(r.id, 'main')).toMatchObject({ state: 'open', defer: true, card: true }); expect(ob(r.id, 'main').due_at).toBeUndefined(); expect(ob(r.id, 'main').item).toBeUndefined()
   expect(ob(r.id, 'joey')).toMatchObject({ state: 'handed' })                                         // the main's until the decision comes back
-  expect(meshOut.at(-1)).toMatchObject({ to: 'eve' }); expect(meshOut.at(-1).text).toContain('主線會在')   // the router's interim: answered by the card's deadline
+  expect(meshOut.at(-1)).toMatchObject({ to: 'eve' }); expect(meshOut.at(-1).text).toContain('由主線接手處理')   // the router's interim: answered by the card's deadline
   expect(exit).toMatchObject({ reason: 'normal', card_urgency: 'defer', decide_later_mail_id: m })
   expect(sent.slice(k)).toEqual([])                                                                   // #8: no push when the card is opened
   L.dueTick(Date.now() + 40 * 60_000); await sleep(20)
