@@ -93,11 +93,12 @@ export type SpoolLine = { k: 'm'; r: OnsenItem; fw?: 1 } | { k: 'e'; r: OnsenEve
   /** WO-175: one moment of a Call this agent received (onsen-status.ts CallFacts), PUT /v1/calls/<id>/state */
   | { k: 'c'; r: CallStateLine }
   | { k: 'ir'; r: ItemReport }
+  | { k: 'mail_read'; r: { id: string; session: string } }
   | { k: 'blocked'; r: BlockedReceipt }
   /** WO-192: what Telegram did with a reply written into Onsen first (onsen-first.ts), POST /messages/<message_id>/delivery */
   | { k: 'r'; r: DeliveryReportLine }
 type BlockedReceipt = ({ message_id: string } | { chat: string; client_msg_id: string }) & { retry_after: string | null }
-const SPOOL_KINDS = new Set(['ir', 'blocked', 'm', 'e', 'l', 'u', 'd', 's', 'a', 'w', 't', 'c', 'r'])
+const SPOOL_KINDS = new Set(['ir', 'mail_read', 'blocked', 'm', 'e', 'l', 'u', 'd', 's', 'a', 'w', 't', 'c', 'r'])
 /** WO-192 (Onsen 0.31.0, WO-191 B): one delivery report: the Onsen message A wrote, and the body Onsen takes */
 export type DeliveryReportLine = { message_id: number
   body: { client: 'telegram'; state: 'sent' | 'failed'; client_msg_ids: string[]; at: string; error?: string } }
@@ -968,6 +969,10 @@ export class OnsenClient {
         this.writeCursor(t.end); this.ok(); i++
         continue
       }
+      if (t.line.k === 'mail_read') {
+        if (!await this.mailRead(t.line.r.id, t.line.r.session, t.line, cred)) return
+        this.writeCursor(t.end); this.ok(); i++; continue
+      }
       if (t.line.k === 'ir') {
         const line = t.line.r, body = line.body
         const path = '/v1/items/' + encodeURIComponent(line.item_id) + '/report'
@@ -980,6 +985,8 @@ export class OnsenClient {
           else if (refusedForGood(r)) this.reject(t.line, `PUT ${path}: HTTP ${r.status} ${callSaid(r.json)}`, { kind: 'ir', path, status: r.status, code })
           else return this.failStatus(r, path)
         }
+        // A call answer carried as mail was read by the session that took the Item. A queued offer has no read receipt.
+        if (ok && line.read_mail && body.outcome === 'in_session' && body.session_id && !await this.mailRead(line.read_mail, body.session_id, t.line, cred)) return
         this.itemAck?.(line, ok)
         this.writeCursor(t.end)
         this.itemReports = Math.max(0, this.itemReports - 1)
@@ -1065,6 +1072,15 @@ export class OnsenClient {
     }
     this.again = true          // more may be past the read window, or appended meanwhile
   }
+  private async mailRead(id: string, session: string, line: SpoolLine, cred: string): Promise<boolean> {
+    const path = `/v1/mail/${encodeURIComponent(id)}/receipt`
+    const r = await this.put(path, { read: true, session_id: session }, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
+    if (r.status === 200) return true
+    if (!refusedForGood(r)) { this.failStatus(r, path); return false }
+    this.reject(line, `PUT ${path}: HTTP ${r.status} ${callSaid(r.json)}`, { kind: 'mail_read', path, status: r.status, code: errCode(r.json) })
+    return true
+  }
+
   private failStatus(r: { status: number; json: any }, path: string): void {
     if (credentialRefused(r)) {
       if (Date.now() - this.authWarnAt > HOUR) { this.authWarnAt = Date.now(); this.cfg.log('warn', `onsen: ${path} answered ${r.status}: the credential was not accepted`) }

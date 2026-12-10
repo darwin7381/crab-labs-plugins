@@ -103,6 +103,7 @@ export function fakeItems() {
       const all = select(), start = Number(q.get('cursor')), end = start + Number(q.get('limit') ?? 50)
       return page(all.slice(start, end), end < all.length ? String(end) : null)
     }
+    if (/^\/v1\/mail\/\d+\/receipt$/.test(path) && req.method === 'PUT') return detail({ read: b.read })
     if (req.method !== 'GET' && !key) return error(400, 'invalid_request')
     const idem = path + '|' + key
     if (key && writes.has(idem)) return writes.get(idem)!.clone()

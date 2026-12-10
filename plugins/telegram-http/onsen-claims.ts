@@ -8,7 +8,7 @@ const week = 7 * 86400_000
 type Claim = {
   claim_id: string; taken_at: string; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   turn?: string; registry_session?: string; conversation?: string; replies?: string[]
-  context?: string
+  context?: string; read_mail?: string
   stop?: { turn: string; at: number }
 }
 type Done = { item_id: string; claim_id: string; at: number }
@@ -68,7 +68,7 @@ export class Claims implements ClaimStore {
     const claim = row.claim!
     if (this.rows[row.id]?.claim_id === claim.id) return
     const context = messageContext(row)
-    this.rows[row.id] = { claim_id: claim.id, taken_at: claim.taken_at, conversation: ref.conversation, ...(context ? { context } : {}) }
+    this.rows[row.id] = { claim_id: claim.id, taken_at: claim.taken_at, conversation: ref.conversation, ...(ref.mail_call_reply ? { read_mail: ref.mail_id } : {}), ...(context ? { context } : {}) }
     this.save(); this.clock(row.id); this.changed()
   }
   contextPrefix(refs?: ItemRef[]): string {
@@ -85,7 +85,8 @@ export class Claims implements ClaimStore {
     const row = this.rows[id]
     if (!this.owns(id) || row.last_outcome === outcome) return
     const body = { claim_id: row.claim_id, outcome, at: new Date(this.now()).toISOString(), ...fields }
-    if (!this.spool.recordItemReport({ item_id: id, body })) throw new Error('could not spool item report for ' + id)
+    const line = { item_id: id, body, ...(outcome === 'in_session' && row.read_mail ? { read_mail: row.read_mail } : {}) }
+    if (!this.spool.recordItemReport(line)) throw new Error('could not spool item report for ' + id)
     this.replay({ item_id: id, body })
     this.save(); this.clock(id)
   }

@@ -803,6 +803,32 @@ for (const code of [404, 409, 0]) test('daemon stays on pull after probe ' + (co
   expect(d.f.calls.filter(c => c.path.endsWith('/items'))).toHaveLength(code ? 1 : 0)
 })
 
+test('WO-227: a take-mode mail carrying the Onsen call reference is read in the asking worker session', async () => {
+  const thread = 'adam#t-c011'
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam' }, 200, root => {
+    const at = new Date().toISOString()
+    writeFileSync(join(root, '.lanes', 'state.json'), JSON.stringify({
+      lanes: { [worker]: { id: worker, kind: 'worker', session_id: randomUUID(), thread, status: 'idle', created: at, last: at,
+        transcript: join(root, 'worker.jsonl'), runs: 0, tokens_in: 0, tokens_out: 0 } },
+      threads: { [thread]: { id: thread, lane: worker, peer: 'kot', state: 'open', hops: 0, tokens: 0, created: at, last: at } },
+    }))
+    return scriptedLane(root)
+  })
+  const sent = await fetch(d.base + '/lanes/outbound', { method: 'POST',
+    headers: { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ owner: worker, thread, to: 'kot', line: 'call', callId: '422', delivered: true }) })
+  expect(sent.status).toBe(200)
+  const row = d.f.add('native-call-answer', 'mail', { from: 'kot', mail_id: '206588', refs: [{ kind: 'mail', value: 'call:422' }],
+    payload: { text: '無需動作，供公爵與馬保國算淨額用。淨額為 25。', line: 'mail', no_reply: true, logged: true, msg_id: 206588 } })
+  const receipt = () => d.f.calls.filter(c => c.path === '/v1/mail/206588/receipt')
+  await waitFor(() => receipt().length > 0)
+  expect(receipt().map(c => c.body)).toEqual([{ read: true, session_id: worker }])
+  expect(row.claim?.session_id).toBe(worker)
+  writeFileSync(join(d.root, 'release-lane'), '')
+  await waitFor(() => row.state === 'completed')
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+}, 15000)
+
 test('the mail lane takes its two coalesced events together and completes both', async () => {
   const d = await daemon({ LANES_MAX: '1' }, 200, scriptedLane)
   const first = d.f.add('occupy', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] occupy slot', line: 'call' } })
