@@ -36,14 +36,14 @@ const io = (got: unknown[], idle = true) => ({ mainConnected: async () => true, 
 // ------------------------------------------------------------------ (ii) the main's reply hook: digest items Joey did not ask about
 const HOOK = join(import.meta.dir, 'lanes-hooks', 'main-summary-gate.py')
 const REPLY = 'mcp__plugin_telegram-http_telegram-http__reply'
-let server: any, calls: any[] = [], failAll = false, relayP = 0.1
+let server: any, calls: any[] = [], failAll = false, relayP = 0.1, whichSentence = ''
 beforeAll(() => {
   server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const body = await req.json() as any
     calls.push(body)
     if (failAll) return new Response('<html>blocked</html>', { status: 403 })
     const answers: Record<string, unknown> = {}
-    for (const k of Object.keys(body.questions)) answers[k] = k === 'relay' ? { type: 'noul', noul: relayP } : { type: 'choice', choice: 'says_nothing', confidence: 0.9 }
+    for (const k of Object.keys(body.questions)) answers[k] = k === 'relay' ? { type: 'noul', noul: relayP } : { type: 'choice', choice: k === 'which' ? whichSentence : 'says_nothing', confidence: 0.9 }
     return Response.json({ model: 'jev-1.14.0', answers })
   } })
 })
@@ -81,7 +81,7 @@ async function gate(s: { d: string; tp: string; turn: object }, reply: string, e
 }
 const lines = (path: string): any[] => existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []
 const relayCalls = () => calls.filter(c => c.questions?.relay)
-const fresh = (p = 0.1) => { calls = []; failAll = false; relayP = p }
+const fresh = (p = 0.1) => { calls = []; failAll = false; relayP = p; whichSentence = '' }
 
 test('T3-R #8: a reply that relays a digest item Joey did not ask about is sent back once (code found it, Jev p >= 0.8); the same reply again goes out', async () => {
   fresh(0.93)
@@ -123,6 +123,36 @@ test('WO-227 item 10: the digest refusal quotes the complete matching sentence f
   expect(result.reason).not.toContain('晚點再聊')
   expect((await gate(s, reply)).reason).toBeNull()
   expect(relayCalls()).toHaveLength(1)
+})
+
+test('WO-227 item 44, nestor:9565/9580 at 02:22Z: six digest entries share the id in one promised update', async () => {
+  fresh(0.93)
+  const items = Array.from({ length: 6 }, (_, i) => '• nestor.reflex.' + (i + 1) + '｜交易台｜發生：查過郵件 #206615')
+  const s = setup(carried('收到。', items), 'nestor:9565')
+  const promised = '照我先前答應你的，#206615 的結算回報已核對。'
+  const reply = '早安。' + promised + '等下一輪開盤。'
+  const r = await gate(s, reply)
+  expect(r.decision).toBe('deny')
+  expect(r.reason).toContain('「' + promised + '」')
+  expect(r.reason?.match(/#206615/g)).toHaveLength(1)
+  expect(r.reason).not.toContain('早安')
+  expect(lines(join(s.run, 'digest-relay.jsonl')).at(-1).code).toHaveLength(6)
+  expect((await gate(s, reply)).reason).toBeNull()
+  expect(relayCalls()).toHaveLength(1)
+})
+
+test('WO-227 item 44: when two sentences share digest evidence, the notice can identify one or show the original candidates', async () => {
+  for (const which of ['S2', 'multiple_or_unclear']) {
+    fresh(0.81); whichSentence = which
+    const s = setup(carried('先說延遲。', [ITEM_P95, ITEM_BACKUP]))
+    const latency = 'mock-api p95 2600ms。', backup = '我答應的 A-1103 備份好了。'
+    const r = await gate(s, latency + backup)
+    expect(r.decision).toBe('deny')
+    expect(r.reason).toContain('「' + backup + '」')
+    expect(r.reason?.includes('「' + latency + '」')).toBe(which !== 'S2')
+    expect(calls.find(c => c.questions?.which).state.sentences).toEqual({ S1: latency, S2: backup })
+    expect(relayCalls()).toHaveLength(1)
+  }
 })
 
 test('A06 / C03: Joey asked about it ("剛剛那個延遲是怎樣？", "有什麼新消息？"): Jev says asked, the reply citing the lane\'s finding goes out', async () => {
