@@ -184,13 +184,9 @@ def main():
             out({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': deny}})
         elif r.get('mark_no_reply') and isinstance(p.get('tool_input'), dict):
             # 002v: updatedInput replaces the whole input (hooks reference, PreToolUse decision control): the main's own input, ended.
-            # lanes-golive (A5): a mail ends with no_reply; a call only as the answer to the stopped call (reply_to: the call line ignores no_reply);
-            # the old shape (no line: a call before WO-99) with no_reply, as before
-            ti, line = p['tool_input'], str(p['tool_input'].get('line') or '')
-            if line == 'call':
-                if r.get('mark_reply_to'):
-                    out({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'updatedInput': {**ti, 'reply_to': str(r['mark_reply_to'])}}})
-            elif line != 'feed':
+            # Only mail / legacy sends use no_reply. A call quotes exactly what the caller supplied.
+            ti = p['tool_input']
+            if ti.get('line') not in ('feed', 'call'):
                 out({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'updatedInput': {**ti, 'no_reply': True}}})
     elif ev == 'PreToolUse' and str(p.get('tool_name') or '').endswith('__reply') and isinstance(r.get('turn'), dict):
         deny = aid('main-summary-gate.py', 'reason', p, r['turn'])

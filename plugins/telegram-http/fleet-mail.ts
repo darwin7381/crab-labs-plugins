@@ -352,8 +352,8 @@ export function takeAfterSend(responses: any[]): AfterSend[] {
   return out
 }
 
-/** a call's answer that is not an error: delivered, or (WO-158) queued in the recipient's Onsen inbox while its daemon is not polling (server.ts sendToAgent) */
-const SENT_RE = /^(delivered|queued in )/
+/** Successful dispositions reported by sendToAgent, including an inbox or session queue and a record-only notice. */
+const SENT_RE = /^(delivered|queued in |accepted by )/
 export async function callTool(name: string, args: Record<string, unknown>, deps: FleetDeps) {
   switch (name) {
     case 'call': {

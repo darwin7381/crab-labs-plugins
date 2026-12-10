@@ -80,7 +80,7 @@ test('a peer answer to an open lane’s call is queued for that lane with nothin
 test('a peer answer to a closed lane’s call goes to the main', async () => {
   const { reply_to_id, thread } = laneCall(2, 'closed')
   const ev = answer('closed', { reply_to_id })
-  expect(await L.routeEvent(ev)).toMatchObject({ target: 'main', note: 'lane missing/closed → main', thread })
+  expect(await L.routeEvent(ev)).toMatchObject({ target: 'main', rule: 'closed-thread', thread })
   expect(items(ev.id)).toHaveLength(1)
   expect(L.__events().mainObs(ev.id)).toEqual([])
   state.outbound[reply_to_id].thread = null
@@ -96,15 +96,15 @@ test('a no_reply notice with no thread or reply_to_id stays in the ledger', asyn
   expect(items(ev.id)).toHaveLength(0)
 })
 
-test('an answer on a stopped thread gets the same quiet decision as thread_owner', async () => {
-  const { lane, thread, reply_to_id } = laneCall(3, 'idle')
+test('an answer on a stopped thread reaches the main like an ordinary call, with no further reply owed', async () => {
+  const { thread, reply_to_id } = laneCall(3, 'idle')
   state.threads[thread].stopped = 'hop limit'
   const control = await L.routeEvent(answer('ordinary', { no_reply: false, reply_to_id }))
-  expect(control).toMatchObject({ rule: 'thread-gate', target: 'ledger', lane, thread })
+  expect(control).toMatchObject({ rule: 'closed-thread', target: 'main', thread })
   const ev = answer('stopped', { reply_to_id })
   expect(await L.routeEvent(ev)).toEqual(control)
-  expect(L.__events().get(ev.id)).toMatchObject({ stop: { why: 'already-stopped' }, obligations: [] })
-  expect(items(ev.id)).toHaveLength(0)
+  expect(L.__events().mainObs(ev.id)).toEqual([])
+  expect(items(ev.id)).toHaveLength(1)
 })
 
 test('a silent notice quoting the main’s call stays in the ledger and gives the main zero items', async () => {

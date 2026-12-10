@@ -2551,9 +2551,10 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // BTCC held it (the same thing from you already reached two agents in the last 30 min): deliver nothing.
   // BTCC unreachable is not a hold — delivery goes on as before.
   if (held) return `send held — nothing was sent to ${target}. ${held}`
-  // delivered | queued (in the recipient's Onsen inbox, its daemon not polling: it takes it when it comes back) | failed
-  let delivery: 'delivered' | 'queued' | 'failed' = 'failed'
+  // The push route can name a destination. Onsen confirms only that it queued the call.
+  let delivery: 'queued' | 'failed' = 'failed'
   let detail = ''
+  let receipt = ''
   let recipient: Record<string, unknown> | null = null                    // WO-163 point 7: the recipient's state Onsen answered with (when it does)
   const payload: Record<string, unknown> = { text: body, logged: msgId != null,
     ...(msgId != null ? { msg_id: msgId } : {}),
@@ -2576,25 +2577,37 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
         body: JSON.stringify({ text: body, from: INBOX_SELF, ...payload }),
         signal: AbortSignal.timeout(8000),
       })
-      const j = await r.json().catch(() => ({})) as { injected?: boolean; active_sessions?: number }
-      if (r.ok && j.injected) delivery = 'delivered'
-      else detail = ` (inbox ${r.status})`
+      const j = await r.json().catch(() => ({})) as { injected?: boolean; routed?: string; lane?: string; stored?: boolean }
+      if (r.ok && j.injected) {
+        if (j.routed === 'ledger') {
+          receipt = `send to ${target} FAILED — recorded in its router ledger (no session queued)`
+        } else {
+          delivery = 'queued'
+          if (j.routed === 'main') receipt = `queued in ${target}'s main conversation`
+          else if (j.routed === 'lane') receipt = `queued in ${target}'s lane ${j.lane || 'queue'}`
+          else if (j.stored) receipt = `queued in ${target}'s mailbox (session delivery unconfirmed)`
+          else receipt = `accepted by ${target}'s inbox (session delivery unconfirmed)`
+        }
+      } else detail = ` (inbox ${r.status})`
     } catch (e) {
       detail = ` (${e})`
     }
   } else {
     // WO-158: the recipient's Onsen inbox, the only write (awaited). The key is msg:<BTCC id>, else a fresh call:<uuid>; a message that still reaches
-    // the recipient another way with the same key is delivered once (onsen-inbox.ts dedupe). Stored and the recipient's daemon pulling (Onsen 0.9.1
-    // `pulling`: it polled in the last 90 s) = delivered; stored, not pulling = queued; not stored = failed, with Onsen's reason.
+    // the recipient another way with the same key is delivered once (onsen-inbox.ts dedupe). A recent poll is not an acknowledgement of this message.
     const onsenKey = msgId != null ? `msg:${msgId}` : `call:${randomUUID()}`
     const facts = { refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
       ...(extra?.call ? { call: extra.call } : {}) },                    // WO-175 item 2 (CONTRACT §4): a reply names the Call it answers; Onsen takes it before the BTCC number
       no_reply: !!noReply }
     const o = await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
     recipient = o.recipient ?? null
-    if (o.stored) delivery = o.pulling ? 'delivered' : 'queued'
+    if (o.stored) {
+      delivery = 'queued'
+      receipt = `queued in ${target}'s Onsen inbox${msgId != null ? ' (logged to BTCC Comms)' : ''}: `
+        + (o.pulling ? 'recipient daemon is polling; session delivery unconfirmed.' : `${target}'s daemon is not taking messages right now; it gets this when it comes back. Do not send it again.`)
+    }
     else detail = ` (Onsen: ${o.error ?? 'not stored'})`
-    log('info', `send to ${target}: ${o.stored ? `in Onsen (${onsenKey}${o.duplicate ? ', already there' : ''}); the recipient's daemon ${o.pulling ? 'is pulling: delivered' : 'is not pulling: queued'}` : `not written to Onsen${detail}: failed`}`)
+    log('info', `send to ${target}: ${o.stored ? `in Onsen (${onsenKey}${o.duplicate ? ', already there' : ''}); the recipient's daemon ${o.pulling ? 'is pulling: queued' : 'is not pulling: queued'}` : `not written to Onsen${detail}: failed`}`)
   }
   // settle the delivery status on the minted row (best effort)
   if (msgId != null) {
@@ -2617,9 +2630,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // WO-164 point 7 (Chiron 15:56Z, his words): after the original sentence, the recipient's state as Onsen answered it (walled, offline, on a menu,
   // not reporting); nothing for any other state (onsen-inbox.ts recipientNote)
   const rNote = ((n: string) => n ? ` ${n}` : '')(recipientNote(target, recipient))
-  if (delivery === 'delivered') return `delivered to ${target}'s inbox (queued durably${msgId != null ? '; logged to BTCC Comms' : ''})${opNote}${rNote}`
-  // fleet-mail.ts reads 「queued in 」 like 「delivered」: not an error
-  if (delivery === 'queued') return `queued in ${target}'s Onsen inbox${msgId != null ? ' (logged to BTCC Comms)' : ''}: ${target}'s daemon is not taking messages right now; it gets this when it comes back. Do not send it again.${opNote}${rNote}`
+  if (receipt) return receipt + opNote + rNote
   return `send to ${target} FAILED${detail} — message NOT delivered`
 }
 
@@ -5125,7 +5136,7 @@ async function deliverInboundTaken(body: InboundBody, text: string, opRef: strin
     try {
       // awaited (not fire-and-forget): the minted row id travels in the channel
       // meta as btcc_msg_id so the receiving agent can quote-reply to this message
-      const row = { from_agent: from, to_agent: INBOX_SELF, kind, body: logBody.slice(0, 4000), delivery: 'delivered', reply_to_id: body?.reply_to_id ?? null, sender_verified: verdict.verified, ...(opRef ? { op: opRef } : {}) }
+      const row = { from_agent: from, to_agent: INBOX_SELF, kind, body: logBody.slice(0, 4000), delivery: 'queued', reply_to_id: body?.reply_to_id ?? null, sender_verified: verdict.verified, ...(opRef ? { op: opRef } : {}) }
       const id = item ? (await Lanes.inboxPost('/lanes/inbound-log', row))?.id : await logPeerArrival(row)
       if (typeof id === 'number') btccMsgId = id
     } catch {}
@@ -5171,7 +5182,7 @@ async function deliverInboundTaken(body: InboundBody, text: string, opRef: strin
       log('warn', `ring from ${from} NOT delivered: no lanes router to ask (the mailbox tries again later)`)
       return { code: 200, json: { injected: false, error: 'lanes router unreachable: ring not delivered' } }
     }
-    return { code: 200, json: { injected: true, routed: d?.target ?? 'main', lane: d?.lane ?? null, rule: d?.rule ?? 'router-unreachable' } }
+    return { code: 200, json: { injected: true, routed: d?.handoff ? 'main' : d?.target ?? 'inbox', lane: d?.lane ?? null, rule: d?.rule ?? 'router-unreachable' } }
   }
   if (ring) {
     log('info', `ring from ${from} dropped: lanes off here (no mail lane to wake; the mailbox stays as it is, the watchdog reminds): ${text.slice(0, 60)}`)

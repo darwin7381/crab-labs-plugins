@@ -110,8 +110,6 @@ export type MainEnv = {
   /** 002v (C04): of these events, the senders of those the router's thread gate stopped (the event record's `stop`): the main's answer to them
    *  in the turn that took the stop in is the last line of that conversation, so the router marks it no_reply ("不用回" is the router's) */
   stoppedPeers?: (events: string[]) => string[]
-  /** lanes-golive (A5): the btcc id of the newest of these events from `peer` that the thread gate stopped (the call the main's answer quotes), or null */
-  stoppedRequest?: (events: string[], peer: string) => string | null
   /** 002w (D): a tool call of the main went through (its PostToolUse): the daemon meets what it completed (a scheduler receipt) */
   toolDone?: (name: string, input: any, response: string, error: boolean) => void
   /** 002w (D): a tool call of the main the daemon refuses before it runs (a scheduler run completed twice): the hook's deny reason, or null */
@@ -154,7 +152,7 @@ export type Turn = { prompt_id: string; started_at: string | null; prev_started_
   items: Array<{ id: string; kind: string; content: string; user: string }>; calls: Array<{ name: string; input: any; result: string; error: boolean }> }
 type AidItem = { mid: string; kind: string; user: string; no_reply: boolean; system: boolean; body: string }
 export type MainReply = { accepted?: boolean; additionalContext?: string; block?: string; turn?: Turn; proposals?: unknown[]; curator?: boolean
-  items?: AidItem[]; outputs?: Output[]; context?: { items: AidItem[]; outputs: Output[] }; mark_no_reply?: string; mark_reply_to?: string; deny?: string }
+  items?: AidItem[]; outputs?: Output[]; context?: { items: AidItem[]; outputs: Output[] }; mark_no_reply?: string; deny?: string }
 type Output = { to: string; reply_to: string; text: string }
 
 const num = (k: string, d: number): number => { const n = Number(process.env[k] ?? d); return Number.isFinite(n) ? n : d }
@@ -999,20 +997,20 @@ export function createMain(E: MainEnv) {
   function outboundToolReply(g: Row, p: string, b: MainEvent): MainReply {
     const send = /__send_to_agent$/.test(String(b.tool_name ?? ''))
     if (!send && !/__reply$/.test(String(b.tool_name ?? ''))) return {}
-    let mark: string | undefined, markReplyTo: string | null = null
+    let mark: string | undefined
     // lanes-golive (A5): the WO-99 lines. no_reply is a mail field; a call ends a conversation as the answer to a call (reply_to, auto no_reply);
     // a feed post has no addressee. Already ending (or not a send to anyone): no mark.
     const line = String(b.tool_input?.line ?? '')
-    const ends = line === 'feed' || (line === 'call' ? !!b.tool_input?.reply_to : b.tool_input?.no_reply === true)
-    if (send && !ends && E.stoppedPeers) {
+    // A call without reply_to starts a new exchange, even in a turn carrying this peer's stop.
+    const canMark = line !== 'feed' && line !== 'call' && b.tool_input?.no_reply !== true
+    if (send && canMark && E.stoppedPeers) {
       // 002v (002s r2 C04, u002s-C04-s2-r2-20261119-215937): the thread gate stopped the conversation and handed its last message to this turn; the
       // main's answer to that peer ends it. "不用回" is the router's to enforce (identity.md), not the model's to remember: the hook marks the send.
       const to = String(b.tool_input?.to ?? '').trim().toLowerCase()
       if (to && E.stoppedPeers(turnWork(g, p).events).includes(to)) mark = `the conversation with ${to} was stopped by the thread gate; this answer ends it`
-      if (mark && line === 'call') { markReplyTo = E.stoppedRequest?.(turnWork(g, p).events, to) ?? null; if (!markReplyTo) mark = undefined }   // a call ends only as an answer (reply_to)
     }
     // PL5: the summary gate judges the reply against this turn; 002w (F, gap 18): its C16 claims check judges a send_to_agent the same way
-    return { turn: turnOf(g, p), ...(mark ? { mark_no_reply: mark } : {}), ...(markReplyTo ? { mark_reply_to: markReplyTo } : {}) }
+    return { turn: turnOf(g, p), ...(mark ? { mark_no_reply: mark } : {}) }
   }
 
   /** /lanes/main-event: every hook event of the main. The reply is what the hook prints. */

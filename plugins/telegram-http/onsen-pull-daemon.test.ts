@@ -93,6 +93,7 @@ let root = '', apiOn: BotApiMock, apiOff: BotApiMock, on: TgDaemon, off: TgDaemo
 type Inbox = { port: number; stateDir: string; proc: { kill(): void; exited: Promise<number> }; log: () => string; health: () => Promise<any> }
 let inOn: Inbox, inOff: Inbox, snd: Inbox, sndClient: Client, pat: Inbox, patClient: Client
 let eveStub: ReturnType<typeof Bun.serve>, btccStub: ReturnType<typeof Bun.serve>
+let pushRoute: 'main' | 'ledger' | 'lane' = 'main'
 const eveGot: any[] = [], sndSeen: Array<{ content: string; meta: Record<string, string> }> = []
 let commsMode: 'ok' | 'down' = 'ok', commsId = 8100
 let mailAnswer: any = null
@@ -134,7 +135,7 @@ beforeAll(async () => {
     hashes: { [sha(CRED_EVE)]: 'eve', [sha(CRED_RX)]: 'oncall-receiver', [sha(CRED_SND)]: 'zed' } }))
   eveStub = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     eveGot.push(await req.json().catch(() => ({})))
-    return Response.json({ injected: true, active_sessions: 1 })
+    return Response.json({ injected: true, routed: pushRoute, lane: pushRoute === 'lane' ? 'eve.worker.2' : null, active_sessions: 0 })
   } })
   btccStub = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const u = new URL(req.url)
@@ -293,23 +294,23 @@ test('(e) the sender (WO-158): Onsen only; delivered / queued / failed; a mailbo
     payload: { text: '因為：測試\nWO158 e1', logged: true, msg_id: id1 }, refs: { btcc_msg_id: id1 } })
   expect(await until(() => statusOf(id1).length > 0, 5000)).toBe(true)
   expect(statusOf(id1)).toEqual(['queued'])
-  // eve's daemon polls again: delivered (today's text), still nothing at the roster url
+  // eve's daemon polls again: this individual item is still only queued
   store.polledAt.set('eve', Date.now())
   const d = await call(sndClient, { line: 'call', to: 'eve', because: '測試', text: 'WO158 e2' })
   const id2 = commsId
-  expect(d).toEqual({ text: "delivered to eve's inbox (queued durably; logged to BTCC Comms)", isError: false })
+  expect(d).toEqual({ text: "queued in eve's Onsen inbox (logged to BTCC Comms): recipient daemon is polling; session delivery unconfirmed.", isError: false })
   expect(await until(() => statusOf(id2).length > 0, 5000)).toBe(true)
-  expect(statusOf(id2)).toEqual(['delivered'])
+  expect(statusOf(id2)).toEqual(['queued'])
   // BTCC unreachable: a fresh call:<uuid>, no 「logged」 part
   commsMode = 'down'
-  expect((await call(sndClient, { line: 'call', to: 'eve', because: '測試', text: 'WO158 e3' })).text).toBe("delivered to eve's inbox (queued durably)")
+  expect((await call(sndClient, { line: 'call', to: 'eve', because: '測試', text: 'WO158 e3' })).text).toBe("queued in eve's Onsen inbox: recipient daemon is polling; session delivery unconfirmed.")
   expect(sendOf('因為：測試\nWO158 e3').dedupe).toMatch(/^call:[0-9a-f-]{36}$/)
   expect(sendOf('因為：測試\nWO158 e3').payload).toEqual({ text: '因為：測試\nWO158 e3', logged: false })
   commsMode = 'ok'
   // adam's daemon pulls: delivered into adam's session through Onsen, nothing pushed to adam's roster url (nobody listens there anyway)
-  expect((await call(sndClient, { line: 'call', to: 'adam', because: '測試', text: 'WO158 e4' })).text).toMatch(/^delivered to adam's inbox/)
+  expect((await call(sndClient, { line: 'call', to: 'adam', because: '測試', text: 'WO158 e4' })).text).toMatch(/^queued in adam's Onsen inbox/)
   expect(await until(() => rowsOf(on, '因為：測試\nWO158 e4').length > 0, 15000)).toBe(true)
-  expect(snd.log()).toMatch(/send to adam: in Onsen \(msg:\d+\); the recipient's daemon is pulling: delivered/)
+  expect(snd.log()).toMatch(/send to adam: in Onsen \(msg:\d+\); the recipient's daemon is pulling: queued/)
   // Onsen down: failed, with Onsen's reason; the row settles failed; an error
   onsenSrv!.stop(true)
   const f = await call(sndClient, { line: 'call', to: 'eve', because: '測試', text: 'WO158 e5' })
@@ -322,7 +323,7 @@ test('(e) the sender (WO-158): Onsen only; delivered / queued / failed; a mailbo
   expect(eveGot.length).toBe(0)                                                   // the roster url got nothing, ever
   // a mailbox-type identity: today's push to its BTCC url, nothing into Onsen
   const m = await call(sndClient, { line: 'call', to: 'codex-mbx', because: '測試', text: 'WO158 e6' })
-  expect(m.text).toBe("delivered to codex-mbx's inbox (queued durably; logged to BTCC Comms)")
+  expect(m.text).toBe("queued in codex-mbx's mailbox (session delivery unconfirmed)")
   expect(mailboxGot.at(-1)).toEqual({ text: '因為：測試\nWO158 e6', from: 'zed', logged: true, msg_id: commsId })
   expect(store.sends.some(s => s.to === 'codex-mbx')).toBe(false)
   // an unknown name: unchanged
@@ -342,8 +343,19 @@ test('(e) the sender (WO-158): Onsen only; delivered / queued / failed; a mailbo
   expect(h.onsen_pull).toMatchObject({ on: true })
   // ONSEN_SEND off (pat): the push to the roster url, nothing into Onsen
   const p = await call(patClient, { line: 'call', to: 'eve', because: '測試', text: 'WO158 e8' })
-  expect(p.text).toBe("delivered to eve's inbox (queued durably; logged to BTCC Comms)")
+  expect(p).toEqual({ text: "queued in eve's main conversation", isError: false })
   expect(eveGot.at(-1)).toEqual({ text: '因為：測試\nWO158 e8', from: 'pat', logged: true, msg_id: commsId })
+  try {
+    for (const route of ['lane', 'ledger'] as const) {
+      pushRoute = route
+      const sent = await call(patClient, { line: 'call', to: 'eve', because: '測試', text: 'WO227 ' + route })
+      const id = commsId
+      expect(sent).toEqual(route === 'lane' ? { text: "queued in eve's lane eve.worker.2", isError: false }
+        : { text: 'send to eve FAILED — recorded in its router ledger (no session queued)', isError: true })
+      expect(await until(() => statusOf(id).length > 0, 5000)).toBe(true)
+      expect(statusOf(id)).toEqual([route === 'lane' ? 'queued' : 'failed'])
+    }
+  } finally { pushRoute = 'main' }
   expect(store.sends.some(s => s.caller === 'pat')).toBe(false)
   expect((await pat.health()).onsen_send).toEqual({ on: false })
 }, 60000)
@@ -366,7 +378,7 @@ test('(f) an item Onsen marks unverified reaches the session as verified="false"
 test('(g) WO-164 point 7 (Chiron 15:56Z, his words): the recipient\'s state Onsen answers with follows the original sentence of send_to_agent (call; mail when its answer carries it); idle adds nothing', async () => {
   const call = async (args: Record<string, unknown>) => { const r: any = await sndClient.callTool({ name: 'send_to_agent', arguments: args }); return { text: String(r.content?.[0]?.text ?? ''), isError: !!r.isError } }
   store.polledAt.set('eve', Date.now())                                          // eve's daemon pulls: delivered
-  const ORIG = "delivered to eve's inbox (queued durably; logged to BTCC Comms)"
+  const ORIG = "queued in eve's Onsen inbox (logged to BTCC Comms): recipient daemon is polling; session delivery unconfirmed."
   const want: Array<[any, string]> = [
     [{ state: 'idle', reporting: 'live', reported_s_ago: 3 }, ''],
     [{ state: 'busy', reporting: 'live', reported_s_ago: 3 }, ''],

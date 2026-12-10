@@ -91,18 +91,18 @@ test('a lane\'s reply naming its Call: /send carries refs.call; reply_to an even
 test('the main\'s send_to_agent with reply_to: the daemon asks the router which Call that names, as the main gave it; refs.call when one, none otherwise', async () => {
   const send = async (args: Record<string, unknown>) => String(((await client!.callTool({ name: 'send_to_agent', arguments: args })) as any).content?.[0]?.text ?? '')
   const k = asked.length
-  expect(await send({ line: 'call', to: 'chiron', reply_to: '12601', text: '161' })).toMatch(/^delivered/)
+  expect(await send({ line: 'call', to: 'chiron', reply_to: '12601', text: '161' })).toMatch(/^queued in /)
   expect(asked.slice(k)).toEqual([{ to: 'chiron', reply_to: '12601' }])
   expect(lastSend()).toMatchObject({ to: 'chiron', refs: { call: '424' }, payload: { reply_to_id: 12601, no_reply: true }, no_reply: true })
   // the did of its delivery (not a number: a call that is no answer to fleet-mail's rule, so it needs a because) still names the Call
-  expect(await send({ line: 'call', to: 'chiron', reply_to: 'm-mwxajn16-1', because: 'chiron 在等結果', text: '161' })).toMatch(/^delivered/)
+  expect(await send({ line: 'call', to: 'chiron', reply_to: 'm-mwxajn16-1', because: 'chiron 在等結果', text: '161' })).toMatch(/^queued in /)
   expect(asked.at(-1)).toEqual({ to: 'chiron', reply_to: 'm-mwxajn16-1' })
   expect(lastSend().refs).toMatchObject({ call: '431' })
   expect(lastSend().payload.reply_to_id).toBeUndefined()
   const n = asked.length
-  expect(await send({ line: 'call', to: 'eve', because: 'eve 在等', text: '新的事' })).toMatch(/^delivered/)
+  expect(await send({ line: 'call', to: 'eve', because: 'eve 在等', text: '新的事' })).toMatch(/^queued in /)
   expect(asked.length).toBe(n)                                                              // no reply_to: nothing to ask
   expect(lastSend().refs?.call).toBeUndefined()
-  expect(await send({ line: 'call', to: 'eve', reply_to: '12601', text: '回 eve' })).toMatch(/^delivered/)
+  expect(await send({ line: 'call', to: 'eve', reply_to: '12601', text: '回 eve' })).toMatch(/^queued in /)
   expect(lastSend().refs?.call).toBeUndefined()                                             // the router names no Call of eve's
 }, 30000)

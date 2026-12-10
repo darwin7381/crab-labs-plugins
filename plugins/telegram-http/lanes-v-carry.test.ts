@@ -80,9 +80,9 @@ test('002v C04, 002w B (gap 8, path mark_no_reply of a turn that took in nothing
   const d1 = await L.routeEvent(mk('eve', '週三 14:00 維護，確定嗎？'))
   const th = L.__lanesState().lanes[d1.lane!].thread
   L.__lanesState().threads[th].hops = 6
-  const stopped = await L.routeEvent(mk('eve', '再確認一次（第 3 次）', { thread: th, hop: 7, reply_to_id: 'x' }))
+  const stopped = await L.routeEvent(mk('eve', '再確認一次（第 3 次）', { thread: th, hop: 7, reply_to_id: 'x', id: 'mesh-34482', btcc_msg_id: '34482' }))
   expect(stopped).toMatchObject({ rule: 'thread-gate', thread: th })
-  const stopId = `mesh-vc-${n}`
+  const stopId = 'mesh-34482'
   await until(() => M().items(r => r.event === stopId).length > 0)
   const ho = M().items(r => r.event === stopId)[0]
   expect(ho.content ?? JSON.stringify(ho.notif)).toContain('分流器會標成「不用回」')
@@ -95,6 +95,10 @@ test('002v C04, 002w B (gap 8, path mark_no_reply of a turn that took in nothing
   // 002w (B, gap 8): a later turn that took in nothing carries on that work (turnWork): its answer to eve still ends the stopped conversation
   const p2 = P(); await hook(gg, 'UserPromptSubmit', { prompt_id: p2 })
   expect((await hook(gg, 'PreToolUse', { prompt_id: p2, tool_name: SEND, tool_input: { to: 'eve' } })).mark_no_reply).toContain('eve')
+  // mesh 34483: the next call to that peer is a new assignment even when the turn carries its stop.
+  const call = await hook(gg, 'PreToolUse', { prompt_id: p2, tool_name: SEND, tool_input: { line: 'call', to: 'eve', because: '新交辦', text: '核對部位' } })
+  expect(call.mark_no_reply).toBeUndefined()
+  expect(call.mark_reply_to).toBeUndefined()
   await stop(gg, p2); await hook(gg, 'Stop', { prompt_id: p2, phase: 'final' })
   // a later turn with items of its own: a new conversation is the main's to open
   const meta = { chat_id: '1', message_id: '9002', user: 'joey_lab' }

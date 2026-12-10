@@ -141,7 +141,7 @@ test('(a) a main\'s self-initiated mail naming a key file\'s path and a port is 
   expect(tgBodies.at(-1)).toMatchObject({ from: 'main', to: 'eve', answers_request: false })
   expect(sentTo(/^POST \/api\/mesh\/mail\/send$/).at(-1)?.body).toMatchObject({ to: 'eve', body: KEYFILE })
   const c = await main('send_to_agent', { line: 'call', to: 'eve', because: 'Joey is waiting', text: KEYFILE })
-  expect(c.isError).toBe(false); expect(c.text).toMatch(/^delivered to eve/)
+  expect(c.isError).toBe(false); expect(c.text).toBe("accepted by eve's inbox (session delivery unconfirmed)")
   expect(asked()).toEqual(TWO); expect(tgBodies.at(-1)).toMatchObject({ answers_request: false })
   const f = await main('send_to_agent', { line: 'feed', title: 'adam: key 檔換位置', text: KEYFILE })
   expect(f.isError).toBe(false); expect(f.text).toContain('已貼出')
@@ -152,7 +152,7 @@ test('(a) a main\'s self-initiated mail naming a key file\'s path and a port is 
 test('(b) WO-140: a main\'s send_to_agent with reply_to that gives a hostname and port goes out as written (asked the two questions; answers_request still sent); its mailbox_reply too', async () => {
   reset()
   const a = await main('send_to_agent', { line: 'call', to: 'eve', reply_to: '4242', text: HOST })
-  expect(a.isError).toBe(false); expect(a.text).toMatch(/^delivered to eve/)
+  expect(a.isError).toBe(false); expect(a.text).toBe("accepted by eve's inbox (session delivery unconfirmed)")
   expect(jev.length).toBe(1); expect(asked()).toEqual(TWO); expect(tgBodies.at(-1)).toMatchObject({ from: 'main', to: 'eve', answers_request: true })
   expect(sentTo(/^POST \/inject$/).at(-1)?.body).toMatchObject({ text: HOST, reply_to_id: 4242 })
   // the main's mailbox_reply answers a mail: asked the same two, and it goes out
@@ -166,7 +166,7 @@ test('(b) WO-140: a main\'s send_to_agent with reply_to that gives a hostname an
 test('(c) WO-140: a lane\'s reply_agent naming a host and a port goes out on every line (asked the two questions); the mail lane\'s mailbox_reply too', async () => {
   reset()
   const c = await L.callLaneTool(tok('adam.reflex.1'), 'reply_agent', { line: 'call', because: 'eve is waiting', to: 'eve', text: HOST })
-  expect(c).toMatch(/^delivered to eve/)
+  expect(c).toBe("accepted by eve's inbox (session delivery unconfirmed)")
   expect(asked()).toEqual(TWO)
   expect(jev.at(-1).questions.gives_machine_details).toBeUndefined()
   expect(sentTo(/^POST \/inject$/).at(-1)?.body).toMatchObject({ text: `因為：eve is waiting\n${HOST}` })
@@ -188,7 +188,7 @@ test('(c2) WO-140: a refusal names the rule and says to send again on the same l
   expect(a.text).toBe('send_to_agent blocked - nothing was sent: this message gives a credential (a key, token or password) (Jev 0.95). ' + RULE)
   expect(sentTo(/\/inject$|\/api\/comms\/log$/).length).toBe(0)
   const b = await main('send_to_agent', { line: 'call', to: 'eve', reply_to: '4244', text: CRED })
-  expect(b.isError).toBe(false); expect(b.text).toMatch(/^delivered to eve/)
+  expect(b.isError).toBe(false); expect(b.text).toBe("accepted by eve's inbox (session delivery unconfirmed)")
   expect(jev.length).toBe(1)                                                                   // the once: no second Jev call
   // a lane's send: no free second pass (WO-148), so its refusal says it is checked again
   const LANE_RULE = RULE.replace('(your next message to eve goes out as you write it)', '(it is checked again; the same text is refused again)')

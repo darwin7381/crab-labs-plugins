@@ -132,33 +132,32 @@ test('002f: every time the main is shown is local (UTC+8) and the list says so; 
   expect(parseSince('昨天', 0)).toBe('bad')
 })
 
-test('002f: a stopped thread stays stopped: the stop wakes the main once, later messages on it are recorded and wake nobody', async () => {
+test('WO-227 #1: Nestor mesh 34483 (01:57Z) and a no_reply delivery on the stopped thread reach the main once each', async () => {
   reset()
   const st = __lanesState()
-  st.lanes['adam.reflex.90'] = { id: 'adam.reflex.90', kind: 'reflex', n: 90, session_id: 's', thread: 'adam#t-loop', status: 'idle', created: '', last: '', transcript: '/x', runs: 1, tokens_in: 0, tokens_out: 0 } as any
-  st.threads['adam#t-loop'] = { id: 'adam#t-loop', lane: 'adam.reflex.90', peer: 'eve', hops: 6, tokens: 0, created: '', last: '' } as any
-  const msg = (hop: number, text: string) => ({ id: `mesh-loop-${hop}`, source: 'mesh', from: 'eve', text, meta: {}, thread: 'adam#t-loop', hop, verified: true,
+  st.lanes['adam.reflex.90'] = { id: 'adam.reflex.90', kind: 'reflex', n: 90, session_id: 's', thread: 'nestor#t-cc8967', status: 'idle', created: '', last: '', transcript: '/x', runs: 1, tokens_in: 0, tokens_out: 0 } as any
+  st.threads['nestor#t-cc8967'] = { id: 'nestor#t-cc8967', lane: 'adam.reflex.90', peer: 'nestor', hops: 6, tokens: 0, created: '', last: '' } as any
+  const msg = (hop: number, text: string) => ({ id: hop === 8 ? 'mesh-34483' : `mesh-loop-${hop}`, btcc_msg_id: hop === 8 ? '34483' : '34484', no_reply: hop === 9, source: 'mesh', from: 'nestor', text, meta: {}, thread: 'nestor#t-cc8967', hop, verified: true,
     notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } }) as any
   const d1 = await routeEvent(msg(7, '那再確認一次？'))                    // over the hop limit: the thread is cut
   expect(d1.target).toBe('ledger')
-  expect(st.threads['adam#t-loop'].stopped).toBeTruthy()
+  expect(st.threads['nestor#t-cc8967'].stopped).toBeTruthy()
   let rows = ledgerRows()
   expect(rows.filter(r => r.kind === 'stop').length).toBe(1)
-  expect(__events().get('mesh-loop-7')!.stop).toMatchObject({ why: 'hop', thread: 'adam#t-loop' })   // PL1: the stop is on the event's M3 record, once
+  expect(__events().get('mesh-loop-7')!.stop).toMatchObject({ why: 'hop', thread: 'nestor#t-cc8967' })   // PL1: the stop is on the event's M3 record, once
   expect(rows.find(r => r.kind === 'stop').text).toContain('不要帶 reply_to')
   const handed = () => __main().items(r => r.kind === 'handoff' && String(r.event) === 'mesh-loop-7')
   expect(handed().length).toBe(1)                                         // M1: the stop is one item for the main
-  const d2 = await routeEvent(msg(8, '還在嗎？'))                          // the peer keeps talking on the cut thread
-  const d3 = await routeEvent(msg(9, '哈囉？'))
-  expect(d2.target).toBe('ledger'); expect(d3.target).toBe('ledger')
-  expect(d2.note).toContain('already stopped')
-  rows = ledgerRows()
-  expect(rows.filter(r => r.kind === 'stop').length).toBe(1)              // no second stop
-  expect(rows.filter(r => r.kind === 'fyi' && r.thread === 'adam#t-loop').length).toBe(2)   // both are on the record
-  expect(rows.slice(-2).some(r => r.kind === 'stop')).toBe(false)         // and neither is a stop
-  expect(__main().items(r => r.kind === 'handoff' && /mesh-loop-[89]/.test(String(r.event))).length).toBe(0)   // nothing to wake it for
-  expect(handed().length).toBe(1)
-  const ride = __digest()!                                                // they ride along with whatever reaches the main next
-  expect(ride.text).toContain('已關閉的對話線又收到 eve 的訊息')
-  expect(Object.values(st.lanes).filter((l: any) => l.thread === 'adam#t-loop' && l.status === 'running').length).toBe(0)   // no lane was started
+  const assignment = '01:57Z 交辦：請回報馬保國的部位。'
+  const result = '已完成核對，附交件。'
+  for (const [hop, id, message] of [[8, 'mesh-34483', assignment], [9, 'mesh-loop-9', result]] as const) {
+    expect(await routeEvent(msg(hop, message))).toMatchObject({ target: 'main', thread: 'nestor#t-cc8967' })
+    const items = __main().items(r => r.event === id)
+    expect(items).toHaveLength(1)
+    expect(items[0].notif.params.content).toBe(message)
+    expect(__events().get(id)?.owner).toBe('main')
+  }
+  expect(ledgerRows().filter(r => r.kind === 'stop')).toHaveLength(1)
+  expect(st.threads['nestor#t-cc8967'].stopped).toBeTruthy()
+  expect(handed()).toHaveLength(1)
 })

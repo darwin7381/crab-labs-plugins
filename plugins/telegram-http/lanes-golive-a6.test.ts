@@ -57,13 +57,12 @@ async function hook(input: Record<string, unknown>): Promise<any> {
   const out = await new Response(p.stdout).text(); await p.exited
   return out.trim() ? JSON.parse(out) : null
 }
-test('A5: the stop mark per line: a mail gets no_reply, a call gets reply_to (the stopped call it answers), a feed post nothing', async () => {
+test('A5: the stop mark per line: a mail gets no_reply, a fresh call keeps its own reply_to even against an old daemon, a feed post nothing', async () => {
   reply = { turn: { prompt_id: 'p' }, mark_no_reply: 'stopped', mark_reply_to: '8801' }
   const mail = await hook({ line: 'mail', to: 'eve', title: 't', ask: 'a', text: 'x' })
   expect(mail.hookSpecificOutput.updatedInput).toMatchObject({ line: 'mail', no_reply: true })
   const call = await hook({ line: 'call', to: 'eve', because: 'b', text: 'x' })
-  expect(call.hookSpecificOutput.updatedInput).toMatchObject({ line: 'call', reply_to: '8801' })
-  expect(call.hookSpecificOutput.updatedInput.no_reply).toBeUndefined()
+  expect(call).toBeNull()
   expect(await hook({ line: 'feed', title: 't', text: 'x' })).toBeNull()
   reply = { turn: { prompt_id: 'p' }, mark_no_reply: 'stopped' }                         // no stopped call to quote: a call is left as it is
   expect(await hook({ line: 'call', to: 'eve', because: 'b', text: 'x' })).toBeNull()

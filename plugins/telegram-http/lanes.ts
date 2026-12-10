@@ -441,16 +441,6 @@ function mainEnv() {
     memory: () => memoryFacts(),
     // 002v (C04): the senders of the events the thread gate stopped (stopThread writes `stop` on the event record)
     stoppedPeers: (ids: string[]) => [...new Set(ids.flatMap(id => { const e = events?.get(id); return e?.stop && e.from ? [String(e.from).toLowerCase()] : [] }))],
-    // lanes-golive (A5): the stopped call the main's answer quotes (its reply_to): the peer's request on the record, else the mesh id of the event
-    stoppedRequest: (ids: string[], peer: string) => {
-      for (const id of [...ids].reverse()) {
-        const e = events?.get(id)
-        if (!e?.stop || String(e.from ?? '').toLowerCase() !== peer) continue
-        const req = ((e.obligations ?? []) as Ob[]).find(o => o.kind === 'peer' && o.req)?.req ?? id.match(/^mesh-(\d+)$/)?.[1]
-        if (req) return String(req)
-      }
-      return null
-    },
     toolDone: mainToolDone,
     toolGate: mainToolGate,
     woke: mainWoke,                                                                 // WO-128 (item 9): one main_wake row per wake (switch on)
@@ -1593,7 +1583,7 @@ export function lineOf(v: unknown): Line | null {
   const s = String(v ?? '').trim().toLowerCase()
   return s === 'feed' || s === 'mail' || s === 'call' ? s : s === 'page' ? 'call' : null
 }
-export type Decision = { rule: string; target: 'main' | 'ledger' | 'lane'; lane?: string; note?: string; critical?: boolean
+export type Decision = { handoff?: boolean; rule: string; target: 'main' | 'ledger' | 'lane'; lane?: string; note?: string; critical?: boolean
   /** the owner's thread: the conversation the event belongs to after routing (the lane's thread, the stopped thread) */
   thread?: string
   /** 002k (A6): a line the main reads before the message: why the router sent it there for checking */
@@ -1988,8 +1978,8 @@ export async function routeEvent(ev: InEvent): Promise<Decision> {
     // WO-157: decideWake decides; the doing code of today's router does what it says (which lane, the thread gates, the repeat / incident merge)
     newLanes = []
     d = await applyRule(ruleForVerdict(decided.v, ev, decided.item, decided.st, cfg), ev)
-    d.rule = wakeRuleTag(decided.v, d.rule)
-    if (ev.tkey) bindThread(ev, d, String(decided.item.kind))              // WO-164: the item is on its thread (key, owner, newest item)
+    if (ev.tkey && d.rule !== 'closed-thread') bindThread(ev, d, String(decided.item.kind))
+    d.rule = wakeRuleTag(decided.v, d.rule)              // WO-164: the item is on its thread (key, owner, newest item)
   } else if (ev.source === 'telegram' && !ev.synthetic && main?.wallDelivery().active) {
     d = { rule: 'person-wall', target: 'main' }
   } else {
@@ -2740,7 +2730,7 @@ function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'
   if (t) { t.stopped = why; drainStoppedThread(t.id, why) }
   saveState()
   const text = `停止投遞：${why}（thread ${t?.id ?? ev.thread ?? '-'}，寄件者 ${ev.from}）。內容：${ev.text.slice(0, 160)}`
-    + `\n這條對話線已經關閉：對方之後在這條線上再傳的訊息只會記進帳本，不會再開車道，也不會再叫醒你。你在這一回合回 ${ev.from} 的話，分流器會標成「不用回」，這段往來就停在你這一句。之後還需要跟對方談，就用 send_to_agent 另開一則新的（不要帶 reply_to）。`
+    + `\n這條對話線已經關閉：對方之後在這條線上再傳的交件會直接交給主線。要回 ${ev.from} 這一則請帶 reply_to，分流器會標成「不用回」。之後還需要跟對方談，就用 send_to_agent 另開一則新的（不要帶 reply_to）。`
   ledger({ lane: laneId ?? 'router', thread: t?.id ?? ev.thread ?? null, event: ev.id, kind: 'stop', text })
   // 002r (C04): the peer is told once, in the router's fixed words, marked no_reply (as a flood is): its last message is with the main, this line ends the exchange
   if (owesPeer && D.role === 'tg' && events) void laneMeshSend({ to: ev.from, no_reply: true, urgency: 'silent', reply_to: ev.btcc_msg_id, thread: t?.id ?? ev.thread ?? undefined, lane: 'router',
@@ -2750,21 +2740,8 @@ function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'
     }).catch(() => {})
   // M3: the peer's message is owed an answer nobody else can give now: the main gets it, once (M4 wakes it through M1)
   if (D.role === 'tg' && events) asWake({ kind: 'other', rule: 'handoff-thread-stop', urgency: 'ordered', lane: laneId ?? null }, () => handToMain(ev.id, laneId ? S.lanes[laneId] : undefined, text, undefined, undefined, 1000, false))   // WO-147
-  return { rule: 'thread-gate', target: 'ledger', lane: laneId ?? undefined, note: why, thread: t?.id ?? ev.thread ?? undefined }
+  return { rule: 'thread-gate', target: 'ledger', handoff: true, lane: laneId ?? undefined, note: why, thread: t?.id ?? ev.thread ?? undefined }
 }
-/** 002f: a stopped thread stays stopped. The stop itself was handed to the main once (kind=stop wakes it). What the peer sends on
- *  that thread afterwards is recorded and rides along with the main's next digest; it opens no lane, wakes nobody and is not a
- *  second stop (002e: every further message on a cut thread made a new stop entry and woke the main again). */
-function stoppedQuiet(ev: InEvent, t: Thread | null, laneId: string | null): Decision | null {
-  if (!t?.stopped || ev.source !== 'mesh') return null
-  t.hops = Math.max(ev.hop ?? 0, (t.hops ?? 0) + 1); t.last = nowIso(); saveState()
-  const text = `已關閉的對話線又收到 ${ev.from} 的訊息：沒有投遞，沒有回覆（當初關閉的原因：${t.stopped}）。內容：${ev.text.slice(0, 160)}`
-  ledger({ lane: laneId ?? 'router', thread: t.id, event: ev.id, kind: 'fyi', text })
-  // M3: a record that owes nothing (information: it rides the main's next digest, it wakes nobody)
-  recordInbound(ev, { owner: 'router', lane: laneId && laneId !== 'main' ? laneId : null, thread: t.id, fields: { stop: { why: 'already-stopped', thread: t.id, note: t.stopped }, did: text } })
-  return { rule: 'thread-gate', target: 'ledger', lane: laneId ?? undefined, note: `already stopped (${t.stopped}): recorded, nobody woken`, thread: t.id }
-}
-
 /** 002w (C, gaps 1, 15): THE outbound gate of a conversation, for a lane's reply_agent, the router's interim and the main's send_to_agent alike: may a send
  *  on thread `t` at hop `hop` go out? A no_reply send passes a stopped or over-limit thread and counts no hop (`count` false): it asks for nothing, so it
  *  cannot extend the loop (the main's closing answer on a stopped conversation, marked no_reply at its PreToolUse). A send past the hop limit stops the
@@ -2852,8 +2829,6 @@ export function effectiveClass(trigger: string, askedCls: string | undefined | n
 
 function toThreadOwner(ev: InEvent, o: ThreadOwner, base: Pick<Decision, 'rule' | 'thread'>): Decision {
   const t = o.thread ? S.threads[o.thread] ?? null : null
-  const quiet = stoppedQuiet(ev, t, o.owner)
-  if (quiet) return quiet
   const gate = threadGate(t, ev)
   if (gate) return stopThread(ev, t, gate, o.owner)
   if (o.owner === 'main') {
@@ -2870,13 +2845,23 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
   ev.cls = ev.trigger
   const base = { rule: r.id }
   const batch = r.batch ? { batch: true } : {}                          // WO-164: a mail on the main's thread rides the next delivery
-  switch (r.to) {
+  // A closed peer conversation has no lane to resume. Keep automatic silent notices
+  // on the ledger, but give the main the original call (including a no_reply result).
+  let closed: Decision | undefined
+  if (ev.source === 'mesh' && (ev.line ?? 'call') === 'call') {
+    const id = ev.tkey?.thread ?? threadOwnerFor(ev)?.thread ?? ev.thread
+    const t = id && S.threads[id]
+    if (t && (!t.peer || t.peer === ev.from) && (t.stopped || t.state === 'closed' || (t.lane && S.lanes[t.lane]?.status === 'closed'))) {
+      const target = ev.urgency === 'silent' ? 'ledger' : 'main'
+      closed = { rule: 'closed-thread', target, thread: t.id, note: `already stopped: routed to ${target}` }
+      if (target === 'main' && !ev.no_reply && r.to !== 'ledger') return closed
+    }
+  }
+  switch (closed ? 'ledger' : r.to) {
     case 'main': {
       if (ev.thread || ev.reply_to_id) {
         const o = threadOwnerFor(ev)
         if (o?.owner === 'main' && o.thread) {
-          const quiet = stoppedQuiet(ev, S.threads[o.thread] ?? null, 'main')
-          if (quiet) return quiet
           const gate = threadGate(S.threads[o.thread] ?? null, ev); saveState()
           if (gate) return stopThread(ev, S.threads[o.thread] ?? null, gate, 'main')
           return { ...base, target: 'main', thread: o.thread, ...batch }
@@ -2889,8 +2874,6 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
       const runLane = ev.tkey?.lane && S.lanes[ev.tkey.lane]?.status !== 'closed' ? ev.tkey.lane : null      // Chiron 16:50Z (7): the lane of the same run
       const owner = runLane ?? (t ? threadOwner(t) : null)
       if (!owner || (!t && !runLane)) return { ...base, target: 'main', note: `thread ${ev.tkey?.thread ?? '-'} has no owner now: the main` }
-      const quiet = t ? stoppedQuiet(ev, t, owner) : null
-      if (quiet) return quiet
       const what = runLane ? `run ${runOf(ev.refs, ev.meta?.run_id)} is still ${runLane}'s` : `thread ${t!.id} (${t!.key_kind}:${t!.key}) belongs to ${owner}`
       if (owner === 'main') return { ...base, target: 'main', ...(t ? { thread: t.id } : {}), note: what }
       const lane = S.lanes[owner]
@@ -2900,21 +2883,21 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
     }
     case 'ledger': {
       const o = threadOwnerFor(ev)
-      const thread = o?.thread ?? ev.thread ?? null
+      const thread = closed?.thread ?? o?.thread ?? ev.thread ?? null
       // Record the FYI before delivery so it stays in the activity list and the recipient owes no reply.
-      const record = recordInbound(ev, { owner: 'router', lane: o && o.owner !== 'main' ? o.owner : null, thread, fields: o ? { answers: o.owner } : {} })
+      const record = recordInbound(ev, { owner: closed?.target === 'main' ? 'main' : 'router', lane: o && o.owner !== 'main' ? o.owner : null, thread, fields: o ? { answers: o.owner } : {} })
       ledger({ lane: 'router', thread, event: ev.id, kind: 'fyi',
         text: `${ev.from}${o ? `（回覆 ${o.owner} 的提問）` : ''}：${ev.text.slice(0, 300)}`,
         refs: { btcc_msg_id: ev.btcc_msg_id ?? null, ...(o ? { answers: o.owner } : {}) } })
-      if (o && ev.urgency !== 'silent') {
-        const d = toThreadOwner(ev, o, { ...base, thread: thread ?? undefined })
+      if ((o || closed) && ev.urgency !== 'silent') {
+        const d = closed ?? toThreadOwner(ev, o!, { ...base, thread: thread ?? undefined })
         // M1 offers an item while its delivery is open. Finishing the main turn meets it without a reply.
         if (d.target === 'main' && record && !record.obligations?.some((ob: Ob) => ob.kind === 'main')) {
           events.add(ev.id, { kind: 'main', level: 'handed', owner: 'main' })
         }
         return d
       }
-      return { ...base, target: 'ledger', note: o ? `no session opened; answer to ${o.owner} → digest` : 'no session opened', thread: o?.thread ?? undefined }
+      return closed ?? { ...base, target: 'ledger', note: o ? `no session opened; answer to ${o.owner} → digest` : 'no session opened', thread: o?.thread ?? undefined }
     }
     case 'quoted_lane': {
       const lane = S.lanes[S.botmsgs[ev.reply_to_message_id!]]
@@ -5693,7 +5676,7 @@ function recordRoute(ev: InEvent, d: Decision): void {
   recordInbound(ev, { owner: d.target === 'main' ? 'main' : d.target === 'lane' && lane ? lane : 'router', lane, thread: d.thread ?? (lane ? S.lanes[lane].thread : ev.thread ?? null) })
   // WO-175: the Call is handed to a session (main, or the lane's full id), or recorded only (no session: accepted and completed at once)
   const call = callOfEvent(ev.id)
-  if (call) { try { onsenTap?.calls?.routed(ev.id, call, d.target === 'main' ? 'main' : d.target === 'lane' && lane ? lane : null) } catch {} }
+  if (call) { try { onsenTap?.calls?.routed(ev.id, call, d.target === 'main' || d.handoff ? 'main' : d.target === 'lane' && lane ? lane : null) } catch {} }
 }
 /** the obligations an event opens with, from its class and the router's own fields (never from the prompt text), whoever gets it (a lane, or the main:
  *  toMain hands them over): Joey a line (a critical event's line rings, due CRITICAL_DEADLINE_MS), the asking peer an answer, the scheduler run its receipt.
