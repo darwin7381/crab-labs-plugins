@@ -7,7 +7,7 @@
 // The tests are named after the ticket's acceptance list (怎樣算完成 1-10). The mailbox (BTCC) is a stand-in that answers as BTCC does; mail-events.ts builds
 // the events the agent-inbox daemon hands the router; the main is a stand-in process whose Telegram stream is open (an idle main is offered items: that
 // offer is a wake) and whose turns the test drives through its hook events.
-import { test, expect, afterAll } from 'bun:test'
+import { beforeEach, test, expect, afterAll } from 'bun:test'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -43,6 +43,11 @@ const restore = L.__setClaudeBin(bin)
 // the mailbox, as BTCC answers through fleet-mail.ts; each card's deadline is an hour out (the lane item's default) unless the test sets one
 type Item = { id: number; lane: string; thread: string; ref: string | null; card: any; title: string; deadline: string }
 const box = new Map<number, Item>()
+// The lab mailbox normally agrees with the routed decisions. A test may supply an independent snapshot.
+beforeEach(() => L.__setMailWaiting(async () => ({ ok: true, items: L.__events().rows(() => true)
+  .flatMap(e => (e.waits ?? []).filter((w: any) => !w.checked && !w.decided))
+  .map((w: any) => ({ id: w.mail_id, decide: w.decide, title: w.title, deadline: w.deadline })) })))
+
 const mailCalls: any[] = []
 let nextId = 12800, nextDeadline: string | null = null
 const hourOut = (min = 60) => new Date(Date.now() + min * 60_000).toISOString()
@@ -330,7 +335,7 @@ test('WO-128 #5: after a /clear, a compaction and a restart (and on a resumed ma
     expect(j).toEqual({ ok: true, items })
   } finally { srv.close() }
   const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
-  expect(src).toContain("const r = await btccMail('GET', `/api/mesh/mail/due?within=${7 * 86400}`).catch(() => null)")
+  expect(src).toContain("const r = await btccMail('GET', '/api/mesh/mail/list').catch(() => null)")
   L.__setMailWaiting(null)
   await m0.kill()
 }, 30000)
@@ -469,4 +474,38 @@ test('WO-128 #7: every card decided in these tests was decided before its deadli
   for (const e of E().rows(r => Array.isArray(r.waits))) for (const w of e.waits as any[]) if (w.decided && w.deadline && Date.parse(w.decided.at) > Date.parse(w.deadline)) late.push(`#${w.mail_id}`)
   expect(E().rows(r => Array.isArray(r.waits)).flatMap(e => (e.waits as any[]).filter(w => w.decided)).length).toBeGreaterThanOrEqual(5)
   expect(late).toEqual([])
+})
+
+test('WO-227 #4: the 02:11Z mailbox check of #206648 is visible on the next two main deliveries', async () => {
+  const { waitingMailCards } = await import('./fleet-mail.ts')
+  const m = await mainUp()
+  const old = { id: 206648, title: '舊卡', decide: '核對部位' }
+  const live = { id: 206649, title: '新卡', decide: '請選方向' }
+  const id = 'mesh-wo227-206648'
+  E().open(id, { owner: 'router', class: 'peer', obligations: [], fields: { waits: [{ mail_id: old.id, title: old.title, decide: old.decide }] } })
+  const listed = (m: typeof old) => ({ ...m, card: { decide: m.decide, deadline: '2027-01-10T02:00:00Z' } })
+  let snapshot = [listed(old), listed(live)]
+  L.__setMailWaiting(async () => ({ ok: true, items: waitingMailCards([...snapshot, { id: 206650 }, { ...listed(live), id: 206651, decision: 'changed' }]) }))
+  try {
+    const first = joey('02:10Z 核對交接')
+    const start = offers.length
+    await L.routeEvent(first)
+    expect(await until(() => offers.length > start)).toBe(true)
+    expect(contentOf(offers.at(-1))).toContain('• #206648')
+    await takes(m, [first.id], 'p-227-before')
+    snapshot = [listed(live)] // agent-inbox checked the mail. The router missed its notification.
+    const next = joey('02:11Z 下一則交接')
+    await L.routeEvent(next)
+    const pulled = await m.hook('PostToolUse', { prompt_id: 'p-227-before', tool_name: 'Read' })
+    await m.hook('Stop', { prompt_id: 'p-227-before', phase: 'final' })
+    const k = offers.length
+    const last = joey('02:13Z 下一則交接')
+    await L.routeEvent(last)
+    expect(await until(() => offers.length > k)).toBe(true)
+    for (const got of [pulled.additionalContext, contentOf(offers.at(-1))]) {
+      expect(got).toContain('信箱有 1 件等你決定')
+      expect(got).toContain('• #206649')
+      expect(got).not.toContain('• #206648')
+    }
+  } finally { settle(id); await m.kill() }
 })

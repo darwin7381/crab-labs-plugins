@@ -24,6 +24,7 @@ test('an idle main gets one main_now hand-over for a due batch, including the ca
     const now = Date.now(), due = now + deferMaxWaitS() * 1000
     L.batchTick(now)  // empty mailbox
     const card = { mail_id: 220, urgency: 'defer', at: new Date(now).toISOString(), item: 'card', title: '測試卡', decide: '是否接受', card: {} }
+    L.__setMailWaiting(async () => ({ ok: true, items: [{ id: card.mail_id, title: card.title, decide: card.decide }] }))
     L.__events().open('card-220', { class: 'peer', owner: 'lane', obligations: [], fields: { waits: [card] } })
     L.batchTick(due - 1)
     expect(offers).toBeEmpty()

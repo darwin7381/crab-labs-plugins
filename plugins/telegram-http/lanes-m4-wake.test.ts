@@ -81,6 +81,7 @@ test('002m aid (c) 1fb35ef, 002b, A06/C03: lane events that end with their oblig
   const meta = { chat_id: '1', message_id: '777', user: 'joey_lab' }
   await L.routeEvent({ id: 'tg-1-777', source: 'telegram', from: 'joey', text: '今天怎樣？', meta, verified: true, notif: { method: 'notifications/claude/channel', params: { content: '今天怎樣？', meta } } } as any)
   await M().pump()
+  expect(await until(() => offers.length > k)).toBe(true)   // the in-flight offer reads the live mailbox
   expect(offers.length).toBe(k + 1)
   expect(offers.at(-1).params.content).toContain('〔車道摘要'); expect(offers.at(-1).params.content).toContain('今天怎樣？')
   await mainTurn()
@@ -97,6 +98,7 @@ test('002d: a line that rings Joey (a critical alert the lane reported) is infor
 test('C2: handoff_main while the main is idle is offered at once (one wake); while it is busy it is pulled at the next tool boundary, never pushed; one wake each, never two', async () => {
   const k = offers.length
   const a = await laneDoes(mk('eve', '能答應週五給報表嗎？'), async t => { await L.callLaneTool(t, 'handoff_main', { text: 'Eve 要週五報表，要主線決定' }) })
+  expect(await until(() => offers.length > k)).toBe(true)
   expect(offers.length).toBe(k + 1); expect(offers.at(-1).params.content).toContain('Eve 要週五報表')
   const item = M().items(r => r.kind === 'handoff' && r.event === a)[0]
   expect(item.state).toBe('offered')

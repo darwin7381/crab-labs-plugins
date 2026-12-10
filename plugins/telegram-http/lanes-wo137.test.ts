@@ -6,7 +6,7 @@
 // placing a card's `at` back (the batch clock is the card's own placing time) and by the due sweep's `now`.
 // The mailbox is a stand-in that answers as BTCC does through fleet-mail.ts; the main is a stand-in process whose Telegram stream is open (an idle main is
 // offered items: that offer is a wake) and whose turns the test drives through its hook events.
-import { test, expect, afterAll } from 'bun:test'
+import { beforeEach, test, expect, afterAll } from 'bun:test'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -39,6 +39,11 @@ chmodSync(bin, 0o755)
 const restore = L.__setClaudeBin(bin)
 type Item = { id: number; lane: string; thread: string; ref: string | null; card: any; title: string; deadline: string }
 const box = new Map<number, Item>()
+// The lab mailbox normally agrees with the routed decisions. A test may supply an independent snapshot.
+beforeEach(() => L.__setMailWaiting(async () => ({ ok: true, items: L.__events().rows(() => true)
+  .flatMap(e => (e.waits ?? []).filter((w: any) => !w.checked && !w.decided))
+  .map((w: any) => ({ id: w.mail_id, decide: w.decide, title: w.title, deadline: w.deadline })) })))
+
 let nextId = 13700, nextDeadline: string | null = null
 const MIN = 60_000, H = 3600_000
 const iso = (ms: number) => new Date(ms).toISOString()

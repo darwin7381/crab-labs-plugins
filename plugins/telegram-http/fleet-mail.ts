@@ -352,7 +352,16 @@ export function takeAfterSend(responses: any[]): AfterSend[] {
   return out
 }
 
-/** Successful dispositions reported by sendToAgent, including an inbox or session queue and a record-only notice. */
+type MailListEntry = { id: number; title?: string; status?: string; card?: { decide?: string; deadline?: string }; decision?: unknown }
+/** The mailbox list contains unchecked mail. A card stays pending until the main decides it, regardless of its deadline. */
+export function waitingMailCards(mail: MailListEntry[], now = Date.now()) {
+  return mail.flatMap(m => {
+    if (!m?.card || m.decision || m.status === 'checked') return []
+    const deadline = String(m.card.deadline ?? '')
+    return [{ id: Number(m.id), title: String(m.title ?? ''), decide: String(m.card.decide ?? ''), deadline, overdue: Date.parse(deadline) < now }]
+  })
+}
+/** Successful inbox acceptance or a confirmed destination queue from sendToAgent. */
 const SENT_RE = /^(delivered|queued in |accepted by )/
 export async function callTool(name: string, args: Record<string, unknown>, deps: FleetDeps) {
   switch (name) {
@@ -400,7 +409,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const head = laneRead
         ? `${unread} 封未讀、${laneRead} 封車道讀過（等主線）、${mail.length - unread - laneRead} 封已讀還沒勾掉：`
         : `${unread} 封未讀、${mail.length - unread} 封已讀還沒勾掉：`
-      const waiting = mail.filter(m => m.card && !m.decision).length
+      const waiting = waitingMailCards(mail).length
       return text(`${head}${waiting ? `\n其中 ${waiting} 件等你決定（mailbox_decide 回）。` : ''}\n${lines.join('\n')}`)
     }
     case 'mailbox_open': {

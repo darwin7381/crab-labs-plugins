@@ -14,7 +14,7 @@ import { FLEET_CONFIG_PATH, fleetConfigApplied } from './fleet-config.ts'
 import { ensureToken, makeGate, refusal } from './mcp-auth.ts'
 import { receiptKeys, receivedIn, recentReceiptLines, receiptLinesIn } from './receipt.ts'
 import { drainLeftoverDoorbells } from './hub-sync.ts'
-import { callInboxTool, feedPath, mainMailBtcc, handleFleetRpc, DECIDE_TOOL, INBOX_TOOLS, isReplyRef, laneOpenQuery, takeAfterSend, type FleetDeps } from './fleet-mail.ts'
+import { callInboxTool, feedPath, mainMailBtcc, handleFleetRpc, DECIDE_TOOL, INBOX_TOOLS, isReplyRef, laneOpenQuery, takeAfterSend, waitingMailCards, type FleetDeps } from './fleet-mail.ts'
 import { ONSEN_TEXT_DEFAULT, withOnsenFormat } from './fleet-text.ts'
 import { MailEvents, decisionEvent, WITHIN_S as MAIL_DUE_WITHIN_S } from './mail-events.ts'
 import { INBOX_TEXT } from './inbox-text.ts'
@@ -4426,11 +4426,10 @@ if (Lanes.LANES_ON) {
         const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)   // WO-126: a lane item / a card names the lane
         return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}) }
       },
-      // WO-128 (item 4): the cards that wait on the main's decision, for the context the main gets back after a /clear, a compaction or a restart: BTCC /due
-      // over the longest window it takes (7 days), the past due included (seam: claude-epeius/knowledge/lane-mailbox-seam.md)
+      // Use the same unchecked list as mailbox_list. The due endpoint covers only a deadline window.
       mailWaiting: async () => {
-        const r = await btccMail('GET', `/api/mesh/mail/due?within=${7 * 86400}`).catch(() => null)
-        if (r?.status === 200 && Array.isArray(r.json?.due)) return { ok: true, items: r.json.due.map((d: any) => ({ id: Number(d.id), title: String(d.title ?? ''), decide: String(d.decide ?? ''), deadline: String(d.deadline ?? ''), overdue: d.overdue === true })) }
+        const r = await btccMail('GET', '/api/mesh/mail/list').catch(() => null)
+        if (r?.status === 200 && Array.isArray(r.json?.mail)) return { ok: true, items: waitingMailCards(r.json.mail) }
         return { ok: false, why: r ? `BTCC ${r.status}` : 'BTCC 連不上' }
       },
       schedulerCall: async (runId, action, outcome, note) => {

@@ -31,6 +31,9 @@ import { isNonPersonKind, type CallCheck, type CallWait } from './onsen-client.t
 import { REG_SETTLE_MS, type Registry } from './onsen-status.ts'
 import { hhmmTaipei, personCanProbe } from './usage-wall.ts'
 
+export type MailboxView = { lines: string[]; cards: number[] }
+type DeliveryInfo = { mailbox?: MailboxView; mentions: { text: string; posts: string[] } | null }
+
 export type MainWall = { walled: boolean; clearedMs: number | null; lastWallMs?: number | null; resets_at?: string | null }
 
 export type Notif = { method: string; params: unknown }
@@ -57,7 +60,8 @@ export type MainEnv = {
   /** the tg daemon's SDK transport holds a GET stream of process `pid` (an offer can be written): the one signal that a starting gen can take input */
   streamOpen: (pid: number) => boolean
   /** the information that rides a delivery (the digest): its text and its item fields (`events`: event id → the record version shown; `items`); null = nothing new */
-  info: () => { text: string; fields: Record<string, unknown> } | null
+  mailboxForDigest?: () => Promise<MailboxView> | null
+  info: (mailbox?: MailboxView) => { text: string; fields: Record<string, unknown> } | null
   /** 1.59.37 (Epeius #202460): these items of a main turn an account wall cut were handed back (queued again): what their offer told the main is not
    *  told (lanes.ts cardsUntold: a digest's cards) */
   wallCut?: (items: Row[]) => void
@@ -404,8 +408,9 @@ export function createMain(E: MainEnv) {
   /** the digest that rides this delivery: the one queued digest item, refreshed, or a new one; null = nothing to tell. WO-181: `mb`, the unread mentions
    *  fetched for this delivery, ride in it as one block after the digest's own text (alone when the digest has nothing); the item keeps their posts
    *  (`mentions`), marked read once it reached the main */
-  function attachInfo(mb: { text: string; posts: string[] } | null = null): Row | null {
-    const inf = E.info()
+  function attachInfo(extra: DeliveryInfo | null): Row | null {
+    const mb = extra?.mentions
+    const inf = E.info(extra?.mailbox)
     if (!inf && !mb) return null
     const text = [inf?.text, mb?.text].filter(Boolean).join('\n')
     const fields = { ...(inf?.fields ?? {}), mentions: mb ? mb.posts : null }
@@ -424,6 +429,11 @@ export function createMain(E: MainEnv) {
     let p: Promise<{ text: string; posts: string[] } | null> | null = null
     try { p = E.mentions ? E.mentions() : null } catch (e) { E.log('warn', `lanes: mention cards: ${e}`) }
     return p ? p.catch(e => { E.log('warn', `lanes: mention cards: ${e}`); return null }) : null
+  }
+  function deliveryInfo(): Promise<DeliveryInfo> | null {
+    const mentions = mentionsNow()
+    const mailbox = E.mailboxForDigest?.()
+    return mentions || mailbox ? Promise.all([mentions, mailbox]).then(([m, box]) => ({ mentions: m, mailbox: box ?? undefined })) : null
   }
   /** WO-181: the digest `dg` reached the main: the mention posts it carried are marked read */
   function mentionsReached(dg: Row | null): void {
@@ -576,7 +586,7 @@ export function createMain(E: MainEnv) {
     }
     const cands = candidates()
     if (!cands.length && !resume) return
-    const mp = cands.length && !(wall.active && !probe) ? mentionsNow() : null
+    const mp = cands.length && !(wall.active && !probe) ? deliveryInfo() : null
     const mb = mp ? await mp : null
     if (mp && !stillReady()) return
     let menu: { text: string; asks: boolean } | null = null
@@ -693,7 +703,7 @@ export function createMain(E: MainEnv) {
    *  fetched for it (pullable() first said there is something to pull) */
   const queuedForPull = (r: Row, g: Row): boolean => r.state === 'queued' && !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
   const pullable = (g: Row): boolean => items(r => queuedForPull(r, g)).length > 0
-  async function pull(g: Row, prompt: string, mb: { text: string; posts: string[] } | null = null, only?: Set<string>): Promise<Row[]> {
+  async function pull(g: Row, prompt: string, mb: DeliveryInfo | null = null, only?: Set<string>): Promise<Row[]> {
     const wall = wallDelivery(g)
     if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
     let got = items(r => (!only || only.has(r.id)) && queuedForPull(r, g) && wallAllows(r, wall))     // WO-201: a failed turn's item waits for its retry time
@@ -1126,7 +1136,7 @@ export function createMain(E: MainEnv) {
         { const list = calls.get(p) ?? calls.set(p, []).get(p)!; list.push({ name: n, input: b.tool_input ?? {}, result: String(b.tool_response ?? ''), error: !!b.tool_error }); if (list.length > 40) list.shift() }
         setTurn(J().get('main', g.id)!, 'in_turn', { tool_open: null }); openTools.delete(g.id)
         try { E.toolDone?.(n, b.tool_input ?? {}, String(b.tool_response ?? ''), !!b.tool_error) } catch (e) { E.log('warn', `lanes: toolDone ${n}: ${e}`) }
-        const mp = pullable(g) ? mentionsNow() : null                                       // WO-181: only when something is pulled now
+        const mp = pullable(g) ? deliveryInfo() : null                                       // WO-181: only when something is pulled now
         const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
         return got.length ? { additionalContext: renderPulled(got) } : {}
       }
@@ -1135,7 +1145,7 @@ export function createMain(E: MainEnv) {
         const session = b.session_id || g.session_id
         if (b.phase !== 'final') {
           if (p) {
-            const mp = pullable(g) ? mentionsNow() : null                                   // WO-181: only when something is pulled now
+            const mp = pullable(g) ? deliveryInfo() : null                                   // WO-181: only when something is pulled now
             const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
             if (currentGen() !== g || g.state !== 'in_turn' || g.prompt_id !== p) return {}
             if (got.length) {

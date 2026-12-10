@@ -27,7 +27,7 @@ import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
 import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
-import { createMain, mainContext, type MainApi, type MainEnv, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
+import { createMain, mainContext, type MainApi, type MainEnv, type MailboxView, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { isNonPersonKind, whoOf, type CallCheck, type CallRef, type CallWait } from './onsen-client.ts'
 import { createEvents, matterKey, owing, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
@@ -365,6 +365,7 @@ function mainEnv() {
     streamOpen: (pid: number): boolean => { const sid = sessionOfPid(pid); return !!sid && !!D.streamOpen?.(sid) },
     nextLaneProbe,
     info: digestInfo,
+    mailboxForDigest: () => deferDecisionsOn() && (INBOX_PORT || mailWaitingHook) ? mailboxView() : null,
     // WO-181: the unread mentions ride the main's deliveries with the digest (onsen-mentions.ts, server.ts); the main only: a lane's run gets none
     ...(D.mentions ? { mentions: () => D.mentions!(), mentionsDelivered: (posts: string[]) => D.mentionsRead?.(posts) } : {}),
     blocked: D.blocked,
@@ -474,24 +475,28 @@ function wakeCause(it: Row): 'batch' | 'due' | 'urgent_handoff' | 'other' {
 }
 /** WO-128 (item 4): the lines the main gets back with its context (registration on startup / clear / compact, a resumed main's first prompt, the first prompt
  *  after a compaction): the count and titles of what waits on its decision, read from the mailbox through the agent-inbox daemon. Unreadable: one line saying
- *  so, with the cards the router knows. */
+ *  so, without listing unverified cards. */
 let mailWaitingHook: (() => Promise<any>) | null = null
 export const __setMailWaiting = (f: (() => Promise<any>) | null): void => { mailWaitingHook = f }      // tests only
 const MAILBOX_READ_MS = (): number => num('LANES_MAILBOX_READ_MS', 4_000)
-async function mailboxContext(): Promise<string> {
+async function mailboxView(): Promise<MailboxView> {
   const read: Promise<any> = (mailWaitingHook ? mailWaitingHook() : inboxPost('/lanes/mail-waiting', {})).catch(() => null)
   let timer: ReturnType<typeof setTimeout> | undefined
   const r = await Promise.race([read, new Promise(res => { timer = setTimeout(() => res('timeout'), MAILBOX_READ_MS()) })]).finally(() => clearTimeout(timer))
   if (r && r !== 'timeout' && r.ok && Array.isArray(r.items)) {
     const items = r.items as Array<{ id: number; title?: string; decide?: string; deadline?: string; overdue?: boolean }>
-    if (!items.length) return '〔信箱〕現在沒有等你決定的件。'
-    return [`〔信箱有 ${items.length} 件等你決定（從信箱讀的；等得起的不會單獨叫醒你，快到期才會；用 mailbox_decide 回，要看卡用 mailbox_open）〕`,
-      ...items.slice(0, 10).map(it => `• #${it.id}${it.title ? `「${clip(String(it.title), 60)}」` : ''}｜要你決定：${clip(String(it.decide ?? '（卡上沒寫）'), 160)}｜期限 ${it.deadline ? stamp(String(it.deadline)) : '—'}${it.overdue ? '（已過期）' : ''}`),
-      ...(items.length > 10 ? [`另有 ${items.length - 10} 件：用 mailbox_list 看`] : [])].join('\n')
+    if (!items.length) return { lines: [], cards: [] }
+    const shown = items.slice(0, 10)
+    return { cards: shown.map(it => it.id), lines: [`〔信箱有 ${items.length} 件等你決定（從信箱讀的；等得起的不會單獨叫醒你，快到期才會；用 mailbox_decide 回，要看卡用 mailbox_open）〕`,
+      ...shown.map(it => `• #${it.id}${it.title ? `「${clip(String(it.title), 60)}」` : ''}｜要你決定：${clip(String(it.decide ?? '（卡上沒寫）'), 160)}｜期限 ${it.deadline ? stamp(String(it.deadline)) : '—'}${it.overdue ? '（已過期）' : ''}`),
+      ...(items.length > 10 ? [`另有 ${items.length - 10} 件：用 mailbox_list 看`] : [])] }
   }
   const why = r === 'timeout' ? `${Math.round(MAILBOX_READ_MS() / 1000)} 秒內沒有回應` : r?.why ? String(r.why).slice(0, 120) : 'agent-inbox daemon 沒有回應'
-  const known = [...new Map((events?.rows(e => waitsOf(e).some(pendingWait)) ?? []).flatMap(e => waitsOf(e).filter(pendingWait)).map(w => [w.mail_id, w])).values()]
-  return `〔信箱〕等你決定的件現在讀不到（${why}）${known.length ? `；分流器記得 ${known.length} 件：${known.slice(0, 10).map(w => `#${w.mail_id}「${clip(w.title || w.decide, 40)}」`).join('、')}` : ''}；用 mailbox_list 看。`
+  return { lines: [`〔信箱〕等你決定的件現在讀不到（${why}）；用 mailbox_list 看。`], cards: [] }
+}
+async function mailboxContext(): Promise<string> {
+  const { lines } = await mailboxView()
+  return lines.join('\n') || '〔信箱〕現在沒有等你決定的件。'
 }
 /** lanes-golive (C3): the main's turn took these items in (M1 bound). For a scheduler run handed to the main that is its start receipt (開工回執): the
  *  fleet acks a run when the transcript shows the delivery consumed; with lanes on M1 is the one that knows (a lane's run is acked when the lane takes
@@ -8469,15 +8474,14 @@ export async function lanesCommand(text: string, who: string): Promise<string> {
 // The digest is information: it is never offered alone; M1 attaches it to whatever it offers or the main's hook pulls (lanes-main.ts). It shows each event
 // record whose version is past what any digest item that reached the main shows: done, offered or bound (its `events`). The journal is the one record of
 // that; a digest item that goes back to queued (its turn failed) shows nothing yet.
-function digestInfo(): { text: string; fields: Record<string, unknown> } | null {
+function digestInfo(mailbox?: MailboxView): { text: string; fields: Record<string, unknown> } | null {
   const shown: Record<string, number> = {}
   for (const r of main.items(r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound')))
     for (const [id, v] of Object.entries((r.events ?? {}) as Record<string, number>)) shown[id] = Math.max(Number(shown[id]) || 0, Number(v) || 0)
   const changed = events.rows(e => inViews(e) && e.version > Math.max(Number(shown[e.id]) || 0, Number(e.main_seen) || 0))   // main_seen: what the main changed itself
   const standing = standingLines()
-  const boxed = mailboxWaits()
-  const box = mailboxLines(boxed)                                                 // WO-128 (item 1): what waits on the main's decision rides every delivery
-  if (!changed.length && !standing.proposals.length && !box.length) return null    // a hold alone is not news: it rides with something that is
+  const box = mailbox?.lines ?? []
+  if (!changed.length && !standing.proposals.length && !mailbox?.cards.length) return null    // a hold or mailbox read error rides only with actual news
   const long = boundaryLong()                                                     // WO-125 (A.4): rides like a hold, never news alone
   const d = renderEvents(changed.map(e => digestLine(e)), [...standing.proposals, ...standing.holds, ...box, ...(long ? [boundaryReminder(long.lines)] : [])], 'digest')
   if (!d) return null
@@ -8486,23 +8490,7 @@ function digestInfo(): { text: string; fields: Record<string, unknown> } | null 
   return { text: d.text, fields: { events: Object.fromEntries(changed.map(e => [e.id, e.version])), items: d.items,
     proposals: proposalsOf(p => p.joey && !p.decision).map(({ p }) => p.id),   // 002v: the standing Joey proposals it carried (the memory gate's `shown`)
     ...(long ? { boundary_card: long.hash } : {}),                              // WO-125 (A.4): this boundary.md's reminder (told once a digest carrying it reached the main)
-    ...(batchWakeOn() ? { cards: boxed.map(w => w.mail_id) } : {}) } }          // WO-137 甲 (item 2): the cards it lists (told once it reached the main: cardsTold)
-}
-/** WO-128 (item 1): 「信箱有 N 件等你決定」 and one line per card (#id, what to decide, deadline), soonest first: every card the router knows still waits on the main's
- *  decision (can wait or not). It makes the digest of the main's next delivery (whatever wakes it), never a wake of its own. Off (LANES_DEFER_DECISIONS=0): none. */
-const MAILBOX_LINES_MAX = 8
-/** every card the router knows still waits on the main's decision, soonest deadline first (one per mail) */
-function mailboxWaits(): Wait[] {
-  if (!deferDecisionsOn() || !events) return []
-  const by = new Map<number, Wait>()
-  for (const e of events.rows(r => waitsOf(r).some(pendingWait))) for (const w of waitsOf(e).filter(pendingWait)) by.set(w.mail_id, w)
-  return [...by.values()].sort((a, b) => (Date.parse(a.deadline ?? '') || Infinity) - (Date.parse(b.deadline ?? '') || Infinity) || a.mail_id - b.mail_id)
-}
-function mailboxLines(ws: Wait[] = mailboxWaits()): string[] {
-  if (!ws.length) return []
-  return [`〔信箱有 ${ws.length} 件等你決定（等得起的不會單獨叫醒你，快到期才會；用 mailbox_decide 回，要看卡用 mailbox_open）〕`,
-    ...ws.slice(0, MAILBOX_LINES_MAX).map(w => `• #${w.mail_id}${w.title ? `「${clip(w.title, 60)}」` : ''}｜要你決定：${clip(w.decide || '（卡上沒寫）', 160)}｜期限 ${w.deadline ? stamp(w.deadline) : '—'}`),
-    ...(ws.length > MAILBOX_LINES_MAX ? [`另有 ${ws.length - MAILBOX_LINES_MAX} 件：用 mailbox_list 看`] : [])]
+    ...(batchWakeOn() ? { cards: mailbox?.cards ?? [] } : {}) } }          // WO-137 甲 (item 2): the cards it lists (told once it reached the main: cardsTold)
 }
 /** WO-125 (A.4): the boundary card the last run got is longer than BOUNDARY_WARN_LINES and the main has not been told about this boundary.md yet (a digest
  *  that carried the line reached it: offered, bound or done; one that went back to the queue carries it again). At most once per content of the file. */
