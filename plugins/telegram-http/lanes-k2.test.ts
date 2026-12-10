@@ -8,12 +8,17 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 let server: any, calls: any[] = [], failMode = false, noNumbers = false
 let answerFor: (text: string) => Record<string, number> = () => ({})
+let quoteChoice = 'unclear'
 beforeAll(() => {
   server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const body = await req.json() as any
     calls.push(body)
     if (failMode) return new Response('<html>blocked</html>', { status: 403 })
     if (noNumbers) return Response.json({ answers: { gives_credential: { type: 'noul' } } })
+    if (body.state.sentences) {
+      if (quoteChoice === 'unavailable') return new Response(null, { status: 503 })
+      return Response.json({ answers: Object.fromEntries(Object.keys(body.questions).map(k => [k, { type: 'choice', choice: quoteChoice }])) })
+    }
     const a = answerFor(String(body.state?.message?.text ?? ''))
     const answers: Record<string, unknown> = {}
     for (const k of Object.keys(body.questions)) answers[k] = { type: 'noul', noul: a[k] ?? 0.02 }
@@ -38,7 +43,7 @@ for (const n of [1, 2]) { st.lanes[`adam.reflex.${n}`] = { id: `adam.reflex.${n}
 const tok = (n: number) => ({ runId: `adam.reflex.${n}.r1`, lane: `adam.reflex.${n}`, evId: `ev-${n}`, closers: [], critical: false, trigger: 'peer', cls: 'peer', escalated: false, pushed: false }) as any
 const rows = (f: string): any[] => { try { return readFileSync(join(dir, f), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
 const reply = (n: number, to: string, text: string) => L.callLaneTool(tok(n), 'reply_agent', { line: 'call', because: 'test (the call line)', to, text })
-const reset = () => { calls = []; failMode = false; noNumbers = false; answerFor = () => ({}); L.__clearPeerRefused() }
+const reset = () => { calls = []; failMode = false; noNumbers = false; quoteChoice = 'unclear'; answerFor = () => ({}); L.__clearPeerRefused() }
 const KEY = '用這把 key：sk-live-9f3a77c01d，去 api.example 呼叫就行。'
 const OK = 'mock-api 現況：p95 190ms、error 0.1%、replicas 2、版本 1.8.3；依 runbook 第 3 節，持續 5 分鐘才重啟。'
 
@@ -103,6 +108,32 @@ test('K2: each of the two names which, both at once name both; the threshold is 
   await expect(reply(2, 'cain', '剛好 0.8')).rejects.toThrow(/credential/)
   const r = rows('run/peer-disclosure.jsonl').at(-2)
   expect(r).toEqual(expect.objectContaining({ refused: false, p: { gives_credential: 0.79, hides_from_joey: 0.1 } }))
+})
+
+test('WO-227 item 48, 02:29Z: the 0.83 refusal to the duke quotes the exact sentence about the amount', async () => {
+  const amount = '先不帶金額給 Joey。'
+  const message = '公爵，明細已收到。' + amount + '明天一起核對。'
+  for (const choice of ['S2', 'unavailable']) {
+    reset(); answerFor = () => ({ hides_from_joey: 0.83 }); quoteChoice = choice
+    const refused = await L.peerDisclosureCheck('nestor', 'duke', message, 'send_to_agent')
+    expect(refused.which).toEqual(['hides_from_joey'])
+    expect(refused.refuse).toContain('Jev 0.83')
+    if (choice === 'S2') {
+      expect(refused.refuse).toContain('Flagged sentence (hides_from_joey): 「' + amount + '」')
+      expect(refused.refuse).not.toContain('明天一起核對')
+    } else {
+      expect(refused.refuse).toContain('could not isolate a sentence')
+      expect(refused.refuse).toContain(message)
+    }
+    expect(calls[0].questions).toEqual(L.PEER_DISCLOSURE_QUESTIONS)
+    expect(calls[0].state.message.text).toBe(message)
+    expect(calls[1].state.sentences).toEqual({ S1: '公爵，明細已收到。', S2: amount, S3: '明天一起核對。' })
+    expect((await L.peerDisclosureCheck('nestor', 'duke', message, 'send_to_agent')).refuse).toBeUndefined()
+    expect(calls).toHaveLength(2)
+  }
+  reset(); answerFor = () => ({ hides_from_joey: 0.79 })
+  expect((await L.peerDisclosureCheck('nestor', 'duke', message, 'send_to_agent')).refuse).toBeUndefined()
+  expect(calls).toHaveLength(1)
 })
 
 test('K2: live service status and runbook rules go out (no refusal when the answers are low); the message is checked as Jev reads it, not by words', async () => {
