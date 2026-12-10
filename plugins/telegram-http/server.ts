@@ -14,7 +14,7 @@ import { FLEET_CONFIG_PATH, fleetConfigApplied } from './fleet-config.ts'
 import { ensureToken, makeGate, refusal } from './mcp-auth.ts'
 import { receiptKeys, receivedIn, recentReceiptLines, receiptLinesIn } from './receipt.ts'
 import { drainLeftoverDoorbells } from './hub-sync.ts'
-import { callInboxTool, feedPath, mainMailBtcc, handleFleetRpc, DECIDE_TOOL, INBOX_TOOLS, isReplyRef, laneOpenQuery, takeAfterSend, waitingMailCards, type FleetDeps } from './fleet-mail.ts'
+import { callInboxTool, feedPath, mainMailBtcc, handleFleetRpc, DECIDE_TOOL, INBOX_TOOLS, isReplyRef, laneOpenQuery, peekOwnMail, takeAfterSend, waitingMailCards, type FleetDeps } from './fleet-mail.ts'
 import { ONSEN_TEXT_DEFAULT, withOnsenFormat } from './fleet-text.ts'
 import { MailEvents, decisionEvent, WITHIN_S as MAIL_DUE_WITHIN_S } from './mail-events.ts'
 import { INBOX_TEXT } from './inbox-text.ts'
@@ -4314,6 +4314,10 @@ if (Lanes.LANES_ON) {
     role: INBOX_ONLY ? 'inbox' : 'tg',
     agent,
     openWorkStop,
+    ...(onsen && MAIL_ONSEN ? {
+      peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
+      readMail: (id: string, session: string) => onsen.recordLine({ k: 'mail_read', r: { id, session } }),
+    } : {}),
     workspaceDir: AGENT_WORKSPACE_DIR,
     transcriptDir: TRANSCRIPT_DIR,
     httpPort: HTTP_PORT as number,
@@ -4427,8 +4431,8 @@ if (Lanes.LANES_ON) {
           if (to) { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
         }
         // WO-124: the mail lane's opens are 車道讀過 (BTCC by=lane), not the main's read
-        const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)   // WO-126: a lane item / a card names the lane
-        return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}) }
+        const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)
+        return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}), ...(res?.mail ? { mail: res.mail } : {}) }
       },
       // Use the same unchecked list as mailbox_list. The due endpoint covers only a deadline window.
       mailWaiting: async () => {

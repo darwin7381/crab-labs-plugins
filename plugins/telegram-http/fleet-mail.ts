@@ -46,6 +46,18 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
 
 export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any }>
 export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) => Promise<string>
+export type OpenedMail = { id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
+  reply_to_id?: number | string; conversation_id?: string }
+/** The v1 read is side-effect free. Only the recipient's own envelope can be routed into its sessions. */
+export async function peekOwnMail(id: number, member: string, get: (path: string) => Promise<{ status: number; json: any } | null>): Promise<OpenedMail | null> {
+  const r = await get(`/v1/mail/${id}`)
+  if (r?.status === 404 || r?.status === 405) return null   // pre-v1 mailbox
+  const m = r?.json?.data
+  if (r?.status !== 200 || String(m?.id) !== String(id) || !m.to?.includes(member))
+    throw new Error(`讀取信 #${id} 的關聯失敗，保留在信箱。`)
+  return { id, from: m.from, title: m.title, ask: m.ask, body: m.body.text, no_reply: m.reply_policy !== 'required',
+    conversation_id: m.refs?.find((ref: { kind: string }) => ref.kind === 'mail')?.value }
+}
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall
   /** The lane router identified the call this mail answers. Mail chain ids and call ids have separate namespaces. */
@@ -427,8 +439,8 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       // a lane item's ask is its card's decide: shown once, on the card
       const head = `#${m.id} 來自 ${m.from}｜${m.title}\n${m.ask && !m.from_lane ? `要你：${m.ask}\n` : ''}期限 ${hm(m.deadline)}｜等了 ${m.waited}${m.no_reply ? '｜不用回' : ''}${m.reply_to_id ? `｜回覆 #${m.reply_to_id}` : ''}${who}`
       // WO-126: the card and the original; a lane item's body is its card, shown once
-      if (m.card) return text(m.from_lane ? `${head}\n\n${cardBlock(m)}` : `${head}\n\n${cardBlock(m)}\n\n── 原信 ──\n${m.body}`)
-      return text(`${head}\n\n${m.body}`)
+      const body = m.card ? cardBlock(m) + (m.from_lane ? '' : `\n\n── 原信 ──\n${m.body}`) : m.body
+      return { ...text(`${head}\n\n${body}`), ...(deps.openBy === 'lane' ? { mail: m as OpenedMail } : {}) }
     }
     case 'mailbox_check': {
       const id = intId(args.id)

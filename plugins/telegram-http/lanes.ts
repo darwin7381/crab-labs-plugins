@@ -50,7 +50,7 @@ import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previ
   type ThreadState, type ThreadView } from './lanes-threads.ts'
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import { cardNeedsNoReply } from './mail-events.ts'
-import { FLEET_TOOLS, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL } from './fleet-mail.ts'
+import { FLEET_TOOLS, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
 import { createHash, randomBytes, randomUUID } from 'crypto'
@@ -206,6 +206,8 @@ export interface LanesDeps {
    *  else the Onsen page's); unset: t.me/<bot username>/<topic> */
   topicLinkFor?: (chat_id: string, thread: number) => Promise<string | null>
   joeyChatId?: () => string
+  peekMail?: (id: number) => Promise<OpenedMail | null>
+  readMail?: (id: string, session: string) => void
   /** inbox role: mesh send with lane extras; resolves the minted btcc id */
   meshSend?: (to: string, text: string, replyTo: number | undefined, noReply: boolean,
               extra: { thread?: string; hop?: number; lane?: string; owner?: string; urgency?: 'silent'; turn_id?: string; call?: string },
@@ -213,7 +215,7 @@ export interface LanesDeps {
               send?: LaneSendFields) => Promise<{ text: string; msgId?: number; callId?: string; delivered: boolean; isError?: boolean }>
   /** inbox role, lanes-golive (C2): one of the agent's mailbox tools for the mail lane `lane` (fleet-mail.ts callInboxTool); `to` = the original sender of a
    *  mail it replies to (the disclosure check ran on it) */
-  mailTool?: (name: string, args: Record<string, unknown>, lane: string) => Promise<{ text: string; isError: boolean; to?: string; mail_id?: number; deadline?: string; no_reply?: boolean }>
+  mailTool?: (name: string, args: Record<string, unknown>, lane: string) => Promise<{ text: string; isError: boolean; to?: string; mail?: OpenedMail; mail_id?: number; deadline?: string; no_reply?: boolean }>
   /** receipt note (btcc-ack-auth): `note` is the run's one line, BTCC's field (scheduler.py complete_run reads note, stores outcome_note; it never read summary) */
   schedulerCall?: (runId: string, action: 'ack' | 'complete', outcome?: string, note?: string) => Promise<string>
   /** inbox role, WO-205 (Chiron mesh-13475): M2's registry disagreement as a BTCC page alert (POST /api/fleet/main-registry, this daemon's mesh credential) */
@@ -505,6 +507,7 @@ const ackedRuns = new Set<string>()
 export let __ackHook: ((runId: string) => void) | null = null
 export const __setAckHook = (f: ((runId: string) => void) | null): void => { __ackHook = f }          // tests only
 function mainTookItems(items: Row[]): void {
+  for (const it of items) confirmMailRead(it.event, it.notif?.params?.meta?.reply_to_id, 'main')
   cardsTold(items.filter(r => r.kind !== 'digest'))                               // WO-137 甲 (item 2): a digest taken in with these items (pulled, or bound to a turn)
   // WO-175: with the Call moments on, a run bound into the main's turn is its Call's `running` (the tap): BTCC reads that as the start receipt
   if (onsenTap?.calls) return
@@ -1672,6 +1675,30 @@ function mailReplyKey(ev: InEvent): string | undefined {
   return key
 }
 
+/** A legacy mailbox ring carries no answer text. Route the opened envelope through the same router as a pushed mail.
+ *  Take-mode members already receive a versioned Item with this mail id and own its claim there. */
+async function routeOpenedMail(mail: OpenedMail, peeked = false): Promise<string | null> {
+  const id = String(mail.id)
+  const text = [`【信 #${id}】${mail.title}`, mail.ask && `要你：${mail.ask}`, mail.body].filter(Boolean).join('\n')
+  const meta = { chat_id: D.joeyChatId?.() ?? 'local-inject', user: mail.from, verified: 'true', btcc_msg_id: id, line: 'mail', ...(mail.no_reply ? { no_reply: 'true' } : {}) }
+  const ev: InEvent = { id: `mail-${id}`, source: 'mesh', from: mail.from, verified: true, line: 'mail', item_kind: 'peer_mail',
+    btcc_msg_id: id, no_reply: !!mail.no_reply, refs: { conversation: mail.conversation_id }, reply_to_id: mail.reply_to_id != null ? String(mail.reply_to_id) : undefined,
+    text, meta, notif: { method: 'notifications/claude/channel', params: { content: text, meta } } }
+  const key = mailReplyKey(ev)
+  if (!key) return null
+  const sent = S.outbound[key]
+  if (sent.answer === ev.id || (peeked && itemReceiver?.mode.active)) return sent.owner
+  const dest = await routeEvent(ev)
+  if (dest.target === 'ledger') throw new Error(`信 #${id} 尚未交給提問的線，保留在信箱。`)
+  if (sent.answer !== ev.id) return null
+  return dest.lane ?? 'main'
+}
+
+/** Unclaimed answers routed from the mailbox have a stable mail-N event id. Taken Items carry their own receipt. */
+function confirmMailRead(event: unknown, call: string | undefined, session: string): void {
+  const id = call && S.outbound[call] && typeof event === 'string' && /^mail-([1-9]\d*)$/.exec(event)?.[1]
+  if (id) D.readMail?.(id, session)
+}
 
 type ThreadOwner = { owner: string; thread: string | null; via: string; cls?: string }
 function threadOwnerFor(ev: InEvent): ThreadOwner | null {
@@ -3615,6 +3642,7 @@ function syncSteer(laneId: string, restored?: QItem): void {
       runRec(q, 'running', { [field]: members.map(lightEv) })
     }
     itemReceiver?.bind(refs, laneId, s.run)
+    confirmMailRead(s.ev.id, s.ev.mail_call, laneId)
   }
   if (left.length !== list.length) { setPendingSteer(laneId, left); saveState() }
 }
@@ -3825,6 +3853,7 @@ type RunTok = { runId: string; lane: string; evId: string; closers: string[]; cr
   mainAskWarned?: boolean; notifyDeduped?: boolean
   /** WO-144 point 8: the mails this mail-lane run listed or opened (id → what it saw); the gate's Jev verdict per subject (`mail:<id>` or `event`; one call
    *  each, failures included) */
+  mailRouted?: Record<number, string>
   mailSeen?: Record<number, { text: string; from: string; opened: boolean; n: number }>; sameMatter?: Record<string, Promise<SameMatterVerdict>>
   /** WO-144 point 8 (retest t2): the subjects the gate refused in this run (`mail:<id>` / `event`); a mail-lane run with one hands over without opening a mail */
   sameRefused?: string[]
@@ -5368,6 +5397,7 @@ function startRun(it: QItem, acquired = false): void {
   }, LANE_MAX_RUN_MS)
   const openTools: OpenTools = new Map()                                // WO-177 六: what the run is doing now (runningLanes: the observation's doing)
   if (refs.length) itemReceiver?.bind(refs, lane.id, runId)
+  if (child.pid) for (const ev of [it.ev, ...(it.extra ?? [])]) confirmMailRead(ev.id, ev.mail_call, lane.id)
   running.set(lane.id, { child, evId: it.ev.id, runId, tok, at: nowIso(), tools: openTools })
   lane.status = 'running'; lane.last = nowIso(); saveState()
   const started = Date.now()
@@ -6885,17 +6915,41 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       if (name === 'mailbox_reply') { const h = heldRefusal(tok, 'mailbox_reply', [`mail:${Number(a?.id)}`]); if (h) return h }   // WO-148 (item 2)
       { const g = await mainSameMatterGate(tok, lane, name, a); if (g) return g }       // WO-144 point 8: check / reply on the mail the main is handling now
       if (name === 'mailbox_reply') { const w = ownerClaimWarning(tok, events.get(tok.evId), String(a.body ?? ''), 'mailbox_reply', `mail:${Number(a?.id)}`); if (w) return w }
-      if (name === 'mailbox_open') tok.mailOpenTried = true                     // WO-148: what the held hand-over waits for (a failed open counts)
-      const r = mailToolHook ? await mailToolHook({ name, args: a, lane: lane.id }) : await inboxPost('/lanes/mail-tool', { name, args: a, lane: lane.id })
+      const mailId = Number(a?.id)
+      const callMailbox = (tool: string) => mailToolHook ? mailToolHook({ name: tool, args: a, lane: lane.id })
+        : inboxPost('/lanes/mail-tool', { name: tool, args: a, lane: lane.id })
+      const handed = (owner: string) => `信 #${mailId} 是呼叫的答案，交由${owner === 'main' ? '主線' : owner}處理。保留在信箱，跳過這封。`
+      if (name === 'mailbox_open') tok.mailOpenTried = true
+      if (name === 'mailbox_open' || name === 'mailbox_check') {
+        const routed = tok.mailRouted?.[mailId]
+        if (routed) return handed(routed)
+        // A reader can check a title directly. Inspect the envelope first when this peer could be answering a call.
+        const seen = tok.mailSeen?.[mailId]
+        if (Number.isSafeInteger(mailId) && mailId > 0 && !seen?.opened && Object.values(S.outbound).some(o => o.awaiting !== false
+          && (!o.answer || o.answer === `mail-${mailId}`) && (!seen?.from || !o.peer || o.peer === seen.from.toLowerCase()))) {
+          let mail = await D.peekMail?.(mailId)
+          const peeked = !!mail
+          if (!mail && name === 'mailbox_check') {
+            const opened = await callMailbox('mailbox_open')
+            if (!opened || opened.isError) throw new Error(opened?.text || `信 #${mailId} 讀取失敗，還沒勾掉。`)
+            mail = opened.mail
+          }
+          const owner = mail && await routeOpenedMail(mail, peeked)
+          if (owner) { (tok.mailRouted ??= {})[mailId] = owner; return handed(owner) }
+        }
+      }
+      const r = await callMailbox(name)
       if ((!r || r.isError) && name === 'mailbox_list') tok.mailOpenTried = true   // the mailbox cannot be read: nothing can be opened
       if (!r) throw new Error('the agent-inbox daemon did not answer: the mailbox cannot be read now. Leave the mail as it is (the next 讀信箱 reminder dispatches the mail lane again) and close with receipt.')
       if (r.isError) throw new Error(String(r.text ?? 'mailbox error'))
+      const owner = name === 'mailbox_open' && r.mail ? await routeOpenedMail(r.mail) : null
       if (name === 'mailbox_list' || name === 'mailbox_open') noteMailSeen(tok, name, a, String(r.text ?? ''))   // WO-144 point 8: the gate's subject
       if (name === 'mailbox_open') {
         tok.mailOpened = (tok.mailOpened ?? 0) + 1
         const e = events.get(tok.evId)             // an opened mail: the run owes Joey its one line (inbox text 「打開過信的回合…跟 Joey 說你讀了幾封、各怎麼處理」)
         if (e && !((e.obligations ?? []) as Ob[]).some(o => o.kind === 'joey')) events.add(tok.evId, { kind: 'joey', level: 'line' })
       }
+      if (owner) { (tok.mailRouted ??= {})[mailId] = owner; return handed(owner) }
       if (name === 'mailbox_reply' || name === 'mailbox_check')
         ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: name === 'mailbox_reply' ? `回信 #${a.id}${r.to ? ` → ${r.to}` : ''}：${String(a.body ?? '').slice(0, 200)}` : `勾掉信 #${a.id}`, refs: { mail: a.id, ...(r.to ? { to: r.to } : {}) } })
       if (name === 'mailbox_check') mailChecked(Number(a.id), lane.id)            // WO-127: a card the lane checked off waits on no decision any more
@@ -7717,7 +7771,7 @@ function kindLines(kind: LaneKind): string[] {
     // lines 1, 2, 3 and 6: Chiron's wording (mail #10841, 2026-11-23; his count of the day: 35 mail-lane runs, 34 handed back, 19 of them without opening
     // the mail, so the main still had to read it; about 8 pure notices handed back). Open every mail, close what the lane can, hand over ready to decide.
     `- 你被叫起來，是因為 ${D.agent} 的信箱有信（「讀信箱」提醒）。信箱就是你的工作清單：先 mailbox_list 看清單，然後每一封都打開讀（mailbox_open）；只有看標題就確定不用讀的不打開、直接勾掉。你讀信，是替主線省下讀信的那一步。你打開，寄件人看到的是「車道讀過」，不是主線已讀；到期提醒看的是主線有沒有接手、或這封有沒有勾掉，所以放心打開。`,
-    `- 每一封讀完，三種結果選一種。①你能結掉的：回信（mailbox_reply：自動連到原信、自動標不用回），或做完它要的可逆小事，然後勾掉（mailbox_check）。②純知會（對方沒有要 ${D.agent} 動手、回答或決定）：勾掉，把內容寫一句進 receipt；不交回主線。③要主線的：照下一條交回。`,
+    `- 每一封讀完，三種結果選一種。①你能結掉的：回信（mailbox_reply：自動連到原信、自動標不用回），或做完它要的可逆小事，然後勾掉（mailbox_check）。②工具標明回覆呼叫、交由提問的線處理的信，保留並跳過。純知會（對方沒有要 ${D.agent} 動手、回答或決定）：勾掉，把內容寫一句進 receipt；不交回主線。③要主線的：照下一條交回。`,
     // WO-131 (1.38.3, Chiron mail #11046, verbatim): the decision card is the way a mail goes to the main (LANES_DECISIONS=0: the 1.37 line, no card tool)
     // WO-128 (1.41.0, Chiron on the ticket 2026-11-24 13:00Z, verbatim): every mail for the main gets a card; can it wait decides whether the main is woken
     // (LANES_DEFER_DECISIONS=0: the 1.38.3 line)

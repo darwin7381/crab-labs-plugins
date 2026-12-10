@@ -9,15 +9,17 @@
 import { test, expect, afterAll, beforeAll } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
+import { createServer } from 'http'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { until, freePort } from './test-fixtures/tg-daemon.ts'
+import { peekOwnMail } from './fleet-mail.ts'
 
 const CRED = 'mesh_REPLYREFsecretSECRETsecretSECRET012345'
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
 let oldOnsen = false
-const sends: any[] = [], asked: any[] = [], mails: any[] = [], outbound: any[] = []
+const sends: any[] = [], asked: any[] = [], mails: any[] = [], checked: number[] = [], opened: number[] = [], outbound: any[] = []
 let seq = 0
 const callOf: Record<string, string> = { '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
 let onsen: ReturnType<typeof Bun.serve>, tg: ReturnType<typeof Bun.serve>
@@ -33,6 +35,24 @@ beforeAll(async () => {
     if (path === '/mail/send' && req.method === 'POST') {
       mails.push(await req.json())
       return Response.json({ id: 206587 + mails.length, stored: true })
+    }
+    const mailId = /^\/mail\/(\d+)(\/check)?$/.exec(path)
+    const lookup = /^\/v1\/mail\/(\d+)$/.exec(path)
+    if (lookup) {
+      const id = Number(lookup[1]), m = mails[id - 206588]
+      if (!m) return Response.json({}, { status: 404 })
+      return Response.json({ data: { id: String(id), from: 'kot', to: [m.to], title: m.title, ask: m.ask,
+        body: { text: m.body }, reply_policy: m.no_reply ? 'optional' : 'required',
+        refs: [{ kind: 'mail', value: m.refs?.conversation ?? String(id) }] } })
+    }
+    if (mailId) {
+      const id = Number(mailId[1]), m = mails[id - 206588]
+      if (!m) return Response.json({}, { status: 404 })
+      if (mailId[2]) checked.push(id)
+      else opened.push(id)
+      // Onsen's /mail/send stores the conversation. Opening it returns conversation_id and no mail parent.
+      return Response.json({ id, from: 'kot', to: m.to, title: m.title, ask: m.ask, body: m.body,
+        conversation_id: m.refs?.conversation ?? String(id), reply_to_id: null, no_reply: m.no_reply })
     }
     if (path === '/send' && req.method === 'POST') {
       const b: any = await req.json()
@@ -53,13 +73,13 @@ beforeAll(async () => {
   const home = join(root, 'home'), ws = join(root, 'ws'), stateDir = join(ws, '.agent-inbox-state')
   for (const d of [home, ws, stateDir, join(root, 'tok')]) mkdirSync(d, { recursive: true })
   writeFileSync(join(stateDir, 'mesh-credential'), CRED + '\n')
-  writeFileSync(join(root, 'registry.json'), JSON.stringify({ chiron: { url: 'http://127.0.0.1:9/inject' }, eve: { url: 'http://127.0.0.1:9/inject' }, adam: { url: 'http://127.0.0.1:9/inject' } }))
+  writeFileSync(join(root, 'registry.json'), JSON.stringify({ chiron: { url: 'http://127.0.0.1:9/inject' }, eve: { url: 'http://127.0.0.1:9/inject' }, kot: { url: 'http://127.0.0.1:9/inject' } }))
   port = await freePort()
   proc = Bun.spawn(['bun', join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: { PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env',
-      ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'adam', MAIL_ONSEN: '1', FLEET_CORE_BASE: `http://127.0.0.1:${onsen.port}`, AGENT_INBOX_SELF: 'adam', GENESIS_LANES: '1', LANES_AGENT: 'adam',
+      ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'kot', MAIL_ONSEN: '1', FLEET_CORE_BASE: `http://127.0.0.1:${onsen.port}`, AGENT_INBOX_SELF: 'kot', GENESIS_LANES: '1', LANES_AGENT: 'kot',
       LANES_TG_PORT: String(tg.port), LANES_DIR: join(root, 'lanes'), MCP_TOKEN_DIR: join(root, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json') },
     stdout: 'ignore', stderr: 'ignore',
   })
@@ -70,19 +90,22 @@ beforeAll(async () => {
 afterAll(async () => { try { await client?.close() } catch {}; try { proc?.kill() } catch {}; onsen?.stop(true); tg?.stop(true) })
 
 /** what the Telegram daemon's router sends for a lane's reply_agent (lanes.ts reply_agent → laneMeshSend → /lanes/send) */
-async function laneSend(body: Record<string, unknown>): Promise<any> {
+async function inboxRpc(path: string, body: Record<string, unknown>): Promise<any> {
   const tok = readFileSync(join(root, 'tok', String(port)), 'utf8').trim()
-  const r = await fetch(`http://127.0.0.1:${port}/lanes/send`, { method: 'POST', headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ lane: 'adam.reflex.38', owner: 'adam.reflex.38', thread: 'adam#t-0cc100', hop: 1, turn_id: 'adam.reflex.38.r1', line: 'call', ...body }) })
+  const r = await fetch(`http://127.0.0.1:${port}/lanes/${path}`, { method: 'POST', headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body) })
   expect(r.status).toBe(200)
   return r.json()
 }
+const laneSend = (body: Record<string, unknown>) => inboxRpc('send', {
+  lane: 'kot.reflex.38', owner: 'kot.reflex.38', thread: 'kot#t-0cc100', hop: 1, turn_id: 'kot.reflex.38.r1', line: 'call', ...body,
+})
 const lastSend = () => sends.at(-1)
 
 test('a lane\'s reply naming its Call: /send carries refs.call; reply_to an event id gives no reply_to_id, a BTCC number gives both; none named, no refs.call', async () => {
   const a = await laneSend({ to: 'chiron', text: '23 × 7 = 161', reply_to: 'mesh-1795681792065-0cc1', no_reply: true, call: '422' })
   expect(a.delivered).toBe(true)
-  expect(lastSend()).toMatchObject({ to: 'chiron', kind: 'peer_call', refs: { call: '422', thread: 'adam#t-0cc100' }, no_reply: true })
+  expect(lastSend()).toMatchObject({ to: 'chiron', kind: 'peer_call', refs: { call: '422', thread: 'kot#t-0cc100' }, no_reply: true })
   expect(lastSend().payload.reply_to_id).toBeUndefined()
   expect(lastSend().payload.text).toBe('23 × 7 = 161')
   await laneSend({ to: 'chiron', text: '23 × 8 = 184', reply_to: '12601', no_reply: true, call: '424' })
@@ -102,6 +125,96 @@ test('WO-227: the mailbox receives the call reference on replies and a fresh env
   expect((await laneSend({ ...mail, to: 'eve' })).delivered).toBe(true)
   expect(mails.at(-1).reply_to_id).toBeUndefined()
   expect(mails.at(-1).refs).toBeUndefined()
+})
+
+for (const peek of [false, true]) test('WO-227 #206588: KOT mails the result of Nestor’s 00:43Z main call, once (' + (peek ? 'v1 mailbox' : 'legacy open') + ')', async () => {
+  mails.length = checked.length = opened.length = 0
+  const read: { id: string; session: string }[] = []
+  const kot = await import(`./lanes.ts?wo227-kot-${peek}`) as typeof import('./lanes.ts')
+  const nestor = await import(`./lanes.ts?wo227-nestor-${peek}`) as typeof import('./lanes.ts')
+  const prevDir = process.env.LANES_DIR, prevWake = process.env.LANES_WAKE_DECIDE
+  process.env.LANES_WAKE_DECIDE = 'nestor'
+  const id = '34050', answer = '核對後淨額為 25。', ask = '無需動作，供公爵與馬保國算淨額用'
+  const startLaneRun = (agent: typeof kot, name: string, kind: 'mail' | 'reflex', ev: any) => {
+    const dir = join(root, name + '-' + peek), lane = name + '.' + kind + '.1', thread = name + '#t-1234'
+    mkdirSync(dir)
+    process.env.LANES_DIR = dir
+    writeFileSync(join(dir, 'router.json'), readFileSync(join(import.meta.dir, 'lanes-router.fleet.json')))
+    agent.lanesInit({ role: 'tg', agent: name, workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
+      authOk: () => true, mainStatus: () => ({ state: 'idle' }), registryNames: () => ['kot', 'nestor'], joeyChatId: () => '1',
+      ...(peek ? { peekMail: (id: number) => peekOwnMail(id, name, async path => {
+        const r = await fetch(`http://127.0.0.1:${onsen.port}${path}`, { headers: { authorization: `Bearer ${CRED}` } })
+        return { status: r.status, json: await r.json() }
+      }), readMail: (id: string, session: string) => { read.push({ id, session }) } } : {}) })
+    const st = agent.__lanesState(), at = new Date().toISOString()
+    st.lanes[lane] = { id: lane, kind, n: 1, session_id: 's', thread, status: 'running', created: at, last: at,
+      transcript: join(dir, 'lane.jsonl'), runs: 1, tokens_in: 0, tokens_out: 0 }
+    st.threads[thread] = { id: thread, lane, peer: null, hops: 0, tokens: 0, created: at, last: at }
+    agent.__putQueue({ ev, lane, state: 'leased', attempts: 1, priority: 1, enqueued: at })
+    return { runId: lane + '.r1', lane, evId: ev.id, closers: [], trigger: kind === 'mail' ? 'mail' : 'peer', cls: 'peer' } as any
+  }
+  const call = { id: 'mesh-' + id, btcc_msg_id: id, from: 'nestor', source: 'mesh', line: 'call', item_kind: 'peer_call', verified: true,
+    text: '請核對淨額', meta: { ts: '2026-12-10T00:43:00Z' }, notif: { method: '', params: {} } }
+  const caller = startLaneRun(kot, 'kot', 'reflex', call)
+  const reader = startLaneRun(nestor, 'nestor', 'mail', { ...call, id: 'mail-ring', from: 'mailbox', line: 'mail', wake: 'mail', text: '讀信箱' })
+  const router = createServer((req, res) => { void nestor.handleLanesHttp(new URL(req.url!, 'http://127.0.0.1'), req, res) })
+  await new Promise<void>(resolve => router.listen(0, '127.0.0.1', resolve))
+  try {
+    const port = (router.address() as { port: number }).port
+    const sent = await fetch(`http://127.0.0.1:${port}/lanes/outbound`, { method: 'POST',
+      body: JSON.stringify({ owner: 'main', to: 'kot', line: 'call', msgId: Number(id), text: call.text, delivered: true }) })
+    expect(sent.status).toBe(200)
+    kot.__setMeshSend(laneSend)
+    nestor.__setMailTool(b => inboxRpc('mail-tool', b))
+    const mailId = 206588
+    const result = await kot.callLaneTool(caller, 'reply_agent', { line: 'mail', to: 'nestor', title: '淨額', ask, text: answer, no_reply: true })
+    expect(result).toContain('#' + mailId)
+    expect(kot.__events().get(call.id)?.obligations).toContainEqual(expect.objectContaining({ kind: 'peer', state: 'met' }))
+    if (peek) {
+      // A ring can overlap take mode. A legacy open/check would complete the waiting Item before the main could claim it.
+      nestor.useItemReceiver({ mode: { active: true } } as any)
+      try {
+        expect(await nestor.callLaneTool({ ...reader }, 'mailbox_check', { id: mailId })).toContain('交由主線')
+        expect(nestor.__main().items(r => r.event === 'mail-' + mailId)).toHaveLength(0)
+        expect(checked).not.toContain(mailId)
+        expect(opened).not.toContain(mailId)
+      } finally { nestor.useItemReceiver(null) }
+      expect(await nestor.callLaneTool(reader, 'mailbox_check', { id: mailId })).toContain('交由主線')
+    }
+    expect(await nestor.callLaneTool(reader, 'mailbox_open', { id: mailId })).toContain('交由主線')
+    expect(await nestor.callLaneTool(reader, 'mailbox_check', { id: mailId })).toContain('交由主線')
+    const nextRun = { ...reader, mailSeen: undefined, mailRouted: undefined }
+    expect(await nestor.callLaneTool(nextRun, 'mailbox_check', { id: mailId })).toContain('交由主線')
+    const entries = nestor.__main().items(r => r.event === 'mail-' + mailId)
+    expect(entries).toHaveLength(1)
+    expect(entries[0]!.notif.params.content).toContain(answer)
+    expect(entries[0]).toMatchObject({ state: 'queued', notif: { params: { meta: { reply_to_id: id, no_reply: 'true' } } } })
+    expect(entries[0]!.reason).not.toBe('batched')
+    expect(nestor.__lanesState().outbound[id]?.answer).toBe('mail-' + mailId)
+    expect(nestor.__events().get('mail-' + mailId)?.obligations?.some(o => o.kind === 'peer')).toBe(false)
+    expect(checked).not.toContain(mailId)
+    expect(read).toHaveLength(0)
+    if (peek) expect(opened).not.toContain(mailId)
+    const ordinary = 206588 + mails.length
+    nestor.__lanesState().outbound['34051'] = { owner: 'main', thread: null, peer: 'kot', awaiting: true }
+    mails.push({ to: 'nestor', title: '知會', ask, body: '例行通知', no_reply: true })
+    await nestor.callLaneTool(nextRun, 'mailbox_check', { id: ordinary })
+    expect(checked).toContain(ordinary)
+    if (peek) expect(opened).not.toContain(ordinary)
+    expect(nestor.__main().items(r => r.event === 'mail-' + ordinary)).toHaveLength(0)
+    nestor.__setMainConnected('nestor-main')
+    const turn = { pid: process.pid, prompt_id: 'nestor-net' }
+    await nestor.__mainEvent({ event: 'UserPromptSubmit', ...turn })
+    const delivered = await nestor.__mainEvent({ event: 'PostToolUse', tool_name: 'Read', ...turn })
+    expect(delivered.additionalContext).toContain(answer)
+    expect(nestor.__main().items(r => r.event === 'mail-' + mailId)[0]).toMatchObject({ state: 'bound', prompt_id: turn.prompt_id })
+    if (peek) expect(read).toEqual([{ id: String(mailId), session: 'main' }])
+  } finally {
+    kot.__setMeshSend(null); nestor.__setMailTool(null)
+    await new Promise<void>(resolve => router.close(() => resolve()))
+    if (prevDir === undefined) delete process.env.LANES_DIR; else process.env.LANES_DIR = prevDir
+    if (prevWake === undefined) delete process.env.LANES_WAKE_DECIDE; else process.env.LANES_WAKE_DECIDE = prevWake
+  }
 })
 
 test('the main\'s send_to_agent with reply_to: the daemon asks the router which Call that names, as the main gave it; refs.call when one, none otherwise', async () => {
