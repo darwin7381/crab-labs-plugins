@@ -17,7 +17,7 @@ import { until, freePort } from './test-fixtures/tg-daemon.ts'
 const CRED = 'mesh_REPLYREFsecretSECRETsecretSECRET012345'
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
 let oldOnsen = false
-const sends: any[] = [], asked: any[] = []
+const sends: any[] = [], asked: any[] = [], mails: any[] = []
 let seq = 0
 const callOf: Record<string, string> = { '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
 let onsen: ReturnType<typeof Bun.serve>, tg: ReturnType<typeof Bun.serve>
@@ -30,6 +30,10 @@ beforeAll(async () => {
   onsen = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname.replace(/^\/api\/onsen/, '')
     if (req.headers.get('authorization') !== `Bearer ${CRED}`) return Response.json({ detail: 'auth' }, { status: 401 })
+    if (path === '/mail/send' && req.method === 'POST') {
+      mails.push(await req.json())
+      return Response.json({ id: 206587 + mails.length, stored: true })
+    }
     if (path === '/send' && req.method === 'POST') {
       const b: any = await req.json()
       sends.push(b)
@@ -54,7 +58,7 @@ beforeAll(async () => {
     cwd: import.meta.dir,
     env: { PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env',
-      ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'adam', AGENT_INBOX_SELF: 'adam', GENESIS_LANES: '1', LANES_AGENT: 'adam',
+      ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'adam', MAIL_ONSEN: '1', FLEET_CORE_BASE: `http://127.0.0.1:${onsen.port}`, AGENT_INBOX_SELF: 'adam', GENESIS_LANES: '1', LANES_AGENT: 'adam',
       LANES_TG_PORT: String(tg.port), LANES_DIR: join(root, 'lanes'), MCP_TOKEN_DIR: join(root, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json') },
     stdout: 'ignore', stderr: 'ignore',
   })
@@ -86,6 +90,17 @@ test('a lane\'s reply naming its Call: /send carries refs.call; reply_to an even
   expect(lastSend().refs?.call).toBeUndefined()
   await laneSend({ to: 'chiron', text: '不是號碼的 call', reply_to: 'x', no_reply: true, call: 'not-a-number' })
   expect(lastSend().refs?.call).toBeUndefined()
+})
+
+test('WO-227: the mailbox receives the call reference on replies and a fresh envelope for a third party', async () => {
+  const mail = { line: 'mail', to: 'nestor', title: '淨額核對', ask: '無需動作，供公爵與馬保國算淨額用', text: '核對後淨額為 25。' }
+  expect((await laneSend({ ...mail, reply_to: '34050' })).delivered).toBe(true)
+  expect(mails.at(-1)).toMatchObject({ to: 'nestor', ask: mail.ask, body: mail.text, reply_to_id: 34050, refs: { conversation: 'mesh-34050' } })
+  expect((await laneSend({ ...mail, reply_to: 'item-61-v1', call: '422' })).delivered).toBe(true)
+  expect(mails.at(-1).refs).toEqual({ conversation: 'call:422' })
+  expect((await laneSend({ ...mail, to: 'eve' })).delivered).toBe(true)
+  expect(mails.at(-1).reply_to_id).toBeUndefined()
+  expect(mails.at(-1).refs).toBeUndefined()
 })
 
 test('the main\'s send_to_agent with reply_to: the daemon asks the router which Call that names, as the main gave it; refs.call when one, none otherwise', async () => {

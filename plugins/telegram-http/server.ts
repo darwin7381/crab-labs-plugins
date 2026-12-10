@@ -4385,7 +4385,9 @@ if (Lanes.LANES_ON) {
         // lanes-golive (C2): mail and feed go through the agent-inbox tool's own rules (fleet-mail.ts), with this agent's credential; the tg daemon has
         // already run the lane checks. The hub's answer gives the id and whether it was stored or delivered.
         let got: { status: number; json: any } | null = null
-        const deps: FleetDeps = { ...fleetDeps,
+        const mailCallReply = replyTo != null ? { conversation: `mesh-${replyTo}`, reply_to_id: replyTo }
+          : extra.call ? { conversation: `call:${extra.call}` } : undefined
+        const deps: FleetDeps = { ...fleetDeps, mailCallReply,
           btcc: async (m, path, b) => { const r = await btccMail(m, path, b); if (m === 'POST' && path === '/api/mesh/mail/send') got = r; return r },
           core: async (m, path, b, t) => { const r = await coreFeed(m, path, b, t); if (m === 'POST' && path === '/api/feed/posts') got = r; return r } }
         const res: any = await callInboxTool('send_to_agent', { line: send.line, to, text, title: send.title, ask: send.ask, deadline: send.deadline,

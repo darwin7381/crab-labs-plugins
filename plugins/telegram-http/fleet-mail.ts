@@ -48,6 +48,8 @@ export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, ti
 export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) => Promise<string>
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall
+  /** The lane router identified the call this mail answers. Mail chain ids and call ids have separate namespaces. */
+  mailCallReply?: { conversation: string; reply_to_id?: number }
   /** WO-124: who opens mail through these tools. 'lane' = the agent's mail lane (lanes mode): its open is 車道讀過, not 主線已讀 */
   openBy?: 'lane'
   /** WO-126: the lane (lane.id) calling, when openBy is 'lane': a lane item or a card names it */
@@ -381,6 +383,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       if (!to || !title || !body) return text('send_mail: to、title、body 都要填', true)
       const r = await deps.btcc('POST', '/api/mesh/mail/send', {
         to, title, body, deadline: hoursOrIso(args.deadline), no_reply: args.no_reply === true,
+        ...(deps.mailCallReply ? { reply_to_id: deps.mailCallReply.reply_to_id, refs: { conversation: deps.mailCallReply.conversation } } : {}),
         ...(args.ask ? { ask: String(args.ask).trim() } : {}),
         ...(args.op ? { op: String(args.op) } : {}),
       })

@@ -6285,7 +6285,7 @@ export const LANE_TOOLS = [
   { name: 'notify_joey', description: 'Report a result to Joey in your conversation with him, once per event. Put the one line Joey needs first. The router decides whether it rings and how much of it he reads (by the kind of event and your outcome); your lane is prefixed automatically.',
     // WO-164 (Chiron 21:10Z): Onsen's text format on the field the words are written in (fleet-text.ts ONSEN_TEXT_FORMAT); the same on ask_joey and reply_agent
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: withOnsenFormat() }, outcome: { type: 'string', enum: ['normal', 'changed', 'failed', 'needs_you'], description: 'required. normal: nothing new (Joey reads your first line). changed: something changed (he reads it all). failed: it failed (he reads it all). needs_you: Joey has to decide or do something before this matter can move (it rings, the same as ask_joey).' }, service: { type: 'string', description: 'the service the line is about (e.g. btcc-api); empty when it is about no service' }, check: { type: 'string', description: 'what about it (e.g. health, latency, backup): with service, the matter. Joey gets one line per matter and outcome across events: a repeat is not sent' } }, required: ['text', 'outcome'] } },
-  { name: 'reply_agent', description: 'Send to another agent as this agent, on one of the three lines (the agent-inbox rules). No line: the answer to the call that started this run goes back as a call (reply_to filled in); otherwise mail. line=mail: a letter in its mailbox, read within the hour; fill to, title (50 chars: who, about what, what you want), ask (what it must do, answer or decide: one line), text; optional deadline, no_reply (it only needs to know). line=call: pushed into its session now, only when something breaks within the hour or someone is waiting for the result; fill to, because (what breaks or who waits: one line), text; answering a call: reply_to = its btcc_msg_id (no because needed; the answer is no_reply). line=feed: a post on the wall that notifies nobody; fill title and text. thread and hop are attached to a call automatically.',
+  { name: 'reply_agent', description: 'Send to another agent as this agent, on one of the three lines (the agent-inbox rules). No line: the answer to the call that started this run goes back as a call (reply_to filled in); otherwise mail. line=mail: a letter in its mailbox, linked to the triggering call when addressed to its caller; fill to, title (50 chars: who, about what, what you want), ask (what it must do, answer or decide: one line), text; optional deadline, no_reply (it only needs to know). line=call: pushed into its session now, only when something breaks within the hour or someone is waiting for the result; fill to, because (what breaks or who waits: one line), text; answering a call: reply_to = its btcc_msg_id (no because needed; the answer is no_reply). line=feed: a post on the wall that notifies nobody; fill title and text. thread and hop are attached to a call automatically.',
     inputSchema: { type: 'object', properties: { line: { type: 'string', enum: ['mail', 'call', 'feed'], description: 'mail | call | feed. None: a call back when answering the call that started this run, else mail' }, to: { type: 'string', description: 'mail and call' }, title: { type: 'string', description: 'mail and feed, 50 chars' },
       ask: { type: 'string', description: 'mail: required, one line' }, because: { type: 'string', description: 'call: required unless reply_to' }, text: { type: 'string', description: withOnsenFormat() }, reply_to: { type: 'string', description: 'call: the btcc_msg_id of the call you answer' },
       no_reply: { type: 'boolean', description: 'mail only' }, deadline: { type: 'string', description: 'mail only: ISO time or hours' }, touches: { type: 'array', items: { type: 'string' }, description: 'feed only' }, ref: { type: 'string', description: 'feed only' } }, required: ['text'] } },
@@ -6686,19 +6686,19 @@ export function laneSendArgs(a: any): { ok: true; f: LaneSendFields; to: string;
   if (!to || !text) return { ok: false, why: 'line=call 要填 to、because、text。' }
   return { ok: true, to, text, f: { line, ...str('because') } }
 }
-/** WO-140 (item 3, Chiron): reply_agent with no line, in a run whose event is a peer's CALL (source mesh; line call, or none: a push with no line is a call)
- *  that carries its btcc_msg_id, sent to that same peer (case-insensitive): the answer to the call goes back as a call, reply_to = the call's btcc_msg_id
- *  (an explicit reply_to is kept). An explicit line is always honoured; everything else is unchanged (no line = mail). Before: 2026-11-24T22:14:42Z
- *  sonn.reflex.9, running on chiron's call mesh-11413, answered with reply_agent(to, title, ask, text) and no line: laneSendArgs made it a mail, the peer
- *  check refused it, and the 22:14:49Z resend was a mail again; chiron's call got no answer on its own line.
- *  WO-175 item 2: a call that came with no BTCC number but is an Onsen Call (its record names the Call) is answered the same way, reply_to = its event id
- *  (callAnswered names the Call from it). Chiron's lab 08:29Z: lab-relay.reflex.38's first reply_agent (no line) to Call 422 became a mail and was refused. */
+/** A lane answering its triggering call uses that call's message id (or its event id for an Onsen-only Call).
+ *  An explicit mail keeps the mailbox delivery and may only link to this caller. */
 export function answerToCallArgs(a: any, ev: InEvent | undefined): any {
   const has = (v: unknown) => v != null && String(v).trim() !== ''
-  if (has(a?.line) || !ev || ev.source !== 'mesh' || (ev.line ?? 'call') !== 'call' || ev.no_reply) return a   // a call marked no_reply owes no answer: a send to it stays a mail
-  if (!has(ev.btcc_msg_id) && !callOfEvent(ev.id)) return a
-  if (String(ev.from ?? '').trim().toLowerCase() !== String(a?.to ?? '').trim().toLowerCase()) return a
-  return { ...a, line: 'call', reply_to: has(a?.reply_to) ? a.reply_to : has(ev.btcc_msg_id) ? String(ev.btcc_msg_id) : ev.id }
+  const mail = lineOf(a?.line) === 'mail'
+  if (has(a?.line) && !mail) return a
+  const to = String(a?.to ?? '').trim().toLowerCase()
+  if (ev && to && meshCall(ev) && !ev.no_reply && !ev.wake && !ev.synthetic && to === ev.from.trim().toLowerCase()) {
+    const ref = has(ev.btcc_msg_id) ? String(ev.btcc_msg_id) : callOfEvent(ev.id) ? ev.id : null
+    if (ref) return { ...a, line: mail ? 'mail' : 'call', reply_to: !mail && has(a?.reply_to) ? a.reply_to : ref }
+  }
+  if (a?.reply_to != null) { const { reply_to, ...unlinked } = a; return unlinked }
+  return a
 }
 // WO-148 (review of WO-153, the coordinator): form_close takes a question off Joey's 「等你決定」 and his old link then says it is closed, with no way back for
 // the lane; Onsen's "only your own" is the agent's (main and lanes share the credential), so a lane can close a form the main sent. For a lane it is now:
@@ -6777,12 +6777,12 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       { const pd = await peerDisclosureCheck(lane.id, to, text, 'reply_agent', { thread: lane.thread, event: tok.evId, once: `${tok.runId}:reply_agent:${to}`, answersRequest: true, lane: true }); if (pd.refuse) { events.result(tok.evId, v.ob?.id, false, { why: 'refused by the disclosure check' }); blocked(pd.refuse); throw new Error(pd.refuse) } }
       if (th && call) { th.last = nowIso(); if (gate.count) th.ask_cls = tok.cls; if (!th.peer) th.peer = to }
       saveState()
-      const answered = call ? callAnswered(to, a.reply_to) : null           // WO-175 item 2: the Call this answers, named in the send's refs
+      const answered = call ? callAnswered(to, a.reply_to) : a.reply_to ? callOfEvent(tok.evId) : null           // WO-175 item 2: the Call this answers, named in the send's refs
       const r = await laneMeshSend({ to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread: lane.thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
         ...(answered ? { call: answered.id } : {}), ...f })   // WO-172: the run is its turn
       if (call) hopDelivered(th, hop, r)
       if (call && r?.msgId != null) { S.outbound[String(r.msgId)] = { owner: lane.id, thread: lane.thread, cls: tok.cls }; saveState() }
-      else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, false, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
+      else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, a.reply_to != null, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
       const ok = r?.delivered === true
       events.result(tok.evId, v.ob?.id, ok, { ref: r?.msgId ?? null, why: r ? 'not delivered to the peer\'s inbox' : 'the inbox daemon did not answer' })   // PL2: met on the delivery result
       ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${text.slice(0, 200)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
