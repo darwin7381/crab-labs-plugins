@@ -24,7 +24,7 @@ writeFileSync(join(dir, 'ledger.jsonl'), [
 test('B20: ledger_query is a lane tool with the same filters as the main\'s', () => {
   const t = L.LANE_TOOLS.find(x => x.name === 'ledger_query')!
   expect(t).toBeTruthy()
-  expect(Object.keys((t.inputSchema as any).properties)).toEqual(['since', 'kind', 'text'])
+  expect(Object.keys((t.inputSchema as any).properties)).toEqual(['handoff', 'since', 'kind', 'text'])
   const m = L.mainToolDefs().find(x => x.name === 'ledger_query')
   expect(Object.keys(m.inputSchema.properties)).toEqual(Object.keys((t.inputSchema as any).properties))
   expect(t.description).toContain('read only'); expect(t.description.length).toBeLessThan(800)       // loaded in every call of every lane

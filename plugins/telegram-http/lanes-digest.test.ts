@@ -145,5 +145,5 @@ test('ledger_query tool reads the LIVE ledger at call time (a missing file = emp
   expect(await callMainTool('ledger_query', {}, undefined)).toStartWith('refused:')    // a session that is not the registered main
   expect(await callMainTool('ledger_query', {}, 'some-other-session')).toStartWith('refused:')
   const def = mainToolDefs().find((t: any) => t.name === 'ledger_query')
-  expect(Object.keys(def.inputSchema.properties)).toEqual(['since', 'kind', 'text'])
+  expect(Object.keys(def.inputSchema.properties)).toEqual(['handoff', 'since', 'kind', 'text'])
 })

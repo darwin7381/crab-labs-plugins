@@ -63,6 +63,11 @@ export function clip(s: string, n: number): string {
   const t = String(s).replace(/\s+/g, ' ').trim()
   return t.length > n ? t.slice(0, n - 1) + '…' : t
 }
+export function handoffPreview(text: string, max: number, id: string, omitted = 0): string {
+  if (text.length <= max && !omitted) return text
+  const head = text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '')
+  return `${head}〔後面還有 ${omitted + Array.from(text.slice(head.length)).length} 字，全文見 ledger_query(handoff=${JSON.stringify(id)})〕`
+}
 /** 002q (T1-R): a record's text in a view. The activity list (`n` = Infinity) shows it whole: the record bounds it when it is written. A digest line
  *  keeps its budget but ends at a sentence or clause, never inside one, and says the rest is in ledger_query: 002p cut a lane's `did` mid-sentence
  *  just before "./bin/svc POST mock-api/restart", and the main told Joey twice there had been no restart. */
@@ -186,7 +191,7 @@ const isTold = (r: LedgerRec): boolean => r.kind === 'action' && /^(reply_agent|
 /** one ledger row as the query shows it. 002u (station 5, zero-token D01 probe): a memory proposal or decision row names its proposal id (refs.proposal_id),
  *  the id memory_decide takes; the row showed the lane's text only, and the main could not decide a proposal that was not Joey's. */
 const ledgerRow = (r: LedgerRec): string =>
-  `${stamp(r.ts)}｜${r.kind}｜${laneName(r.lane)}${r.thread ? `｜${r.thread}` : ''}｜${r.refs?.proposal_id ? `${r.refs.proposal_id}｜` : ''}${clip(r.text, LEDGER_QUERY_TEXT_MAX)}`
+  `${stamp(r.ts)}｜${r.kind}｜${laneName(r.lane)}${r.thread ? `｜${r.thread}` : ''}｜${r.refs?.proposal_id ? `${r.refs.proposal_id}｜` : ''}${r.refs?.handoff && r.kind === 'escalation' ? handoffPreview(r.text, LEDGER_QUERY_TEXT_MAX, r.refs.handoff) : clip(r.text, LEDGER_QUERY_TEXT_MAX)}`
 /** 002y (X-2): a record the ledger writes as two lines (a lane's restart: `refs.record` when it is sent, then a line with `refs.settles` naming it when its
  *  result comes back or its run ends without it) is ONE entry: the latest settling line's text and refs replace the record's, which keeps its time (when
  *  it was sent). A settling line whose record is not in the ledger stays an entry of its own. */
@@ -242,7 +247,11 @@ function queryLedgerBase(raw: string | null, q: { since?: unknown; kind?: unknow
 /** The main's (and, read-only, a lane's) ledger lookup. 002k (C3): kind=commitment ALSO lists what was told to peers in the same window
  *  (the action entries of reply_agent / send_to_agent), so a relay or an answer that was not recorded as a commitment still shows (group C:
  *  Joey's "tell Eve" was only an action line). The window is `since`, the narrowing is `text`, as for the commitments above. */
-export function queryLedger(raw: string | null, q: { since?: unknown; kind?: unknown; text?: unknown }, now: number): string {
+export function queryLedger(raw: string | null, q: { since?: unknown; kind?: unknown; text?: unknown; handoff?: string }, now: number): string {
+  if (q.handoff) {
+    const rows = (raw ?? '').split('\n').map(parseLedgerLine).filter(r => r?.kind === 'escalation' && r.refs?.handoff === q.handoff)
+    return rows.length ? rows.map(r => r!.text).join('\n\n') : `帳本沒有交接 ${q.handoff} 的紀錄。`
+  }
   const base = queryLedgerBase(raw, q, now)
   const kindIn = typeof q.kind === 'string' ? q.kind.trim().toLowerCase() : ''
   const since = parseSince(q.since, now)

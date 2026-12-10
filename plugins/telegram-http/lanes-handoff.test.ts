@@ -9,7 +9,7 @@ import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, rmSync } from '
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
-import { lanesInit, callLaneTool, identityCard, laneContext, routeEvent, LANE_TOOLS, __lanesState, __setMainConnected, __main, __digest, __events } from './lanes.ts'
+import { lanesInit, callLaneTool, identityCard, laneContext, routeEvent, LANE_TOOLS, __lanesState, __setMainConnected, __main, __digest, __events, openHandoffsLines, handoverBrief } from './lanes.ts'
 import { queryLedger, stamp, parseSince, type LedgerRec } from './lanes-digest.ts'
 
 const ROUTER = process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json'
@@ -160,4 +160,26 @@ test('WO-227 #1: Nestor mesh 34483 (01:57Z) and a no_reply delivery on the stopp
   expect(ledgerRows().filter(r => r.kind === 'stop')).toHaveLength(1)
   expect(st.threads['nestor#t-cc8967'].stopped).toBeTruthy()
   expect(handed()).toHaveLength(1)
+})
+
+test('WO-227 #2: Kairos 34628 table survives the 1000-character handoff and the 600-character ledger view', async () => {
+  reset()
+  const tok = { ...run('peer'), evId: 'mesh-34628' }
+  __events().open(tok.evId, { owner: tok.lane, lane: tok.lane, class: 'peer', from: 'kairos', text: '交件', obligations: [{ kind: 'joey', level: 'line' }] })
+  const table = '欄'.repeat(999) + '🟢\n| 最後一列 | 34437 |'
+  await callLaneTool(tok, 'handoff_main', { text: table })
+  const row = ledgerRows().find(r => r.kind === 'escalation' && r.event === tok.evId)
+  const hid = row.refs.handoff
+  const item = __main().items(r => r.event === tok.evId && r.kind === 'handoff')[0]
+  const query = `ledger_query(handoff="${hid}")`
+  expect(item.notif.params.content).toContain(`後面還有 ${Array.from(table.slice(999)).length} 字，全文見 ${query}`)
+  expect(__events().get(tok.evId)!.obligations.find((o: any) => o.handoff === hid).what).toContain(query)
+  for (const [preview, len] of [[openHandoffsLines().join('\n'), 160], [handoverBrief(2), 240], [__digest()?.text, 200]] as const) {
+    expect(preview).toContain(`後面還有 ${Array.from(table).length - len} 字，全文見 ${query}`)
+  }
+  expect(await callLaneTool(tok, 'ledger_query', { text: hid })).toContain(query)
+  expect(await callLaneTool(tok, 'ledger_query', { handoff: hid })).toBe(`〔${hid}〕${table}`)
+  const correction = '更'.repeat(4200) + '第二次核對完畢。'
+  await callLaneTool(tok, 'handoff_main', { text: correction })
+  expect(await callLaneTool(tok, 'ledger_query', { handoff: hid })).toContain(correction)
 })
