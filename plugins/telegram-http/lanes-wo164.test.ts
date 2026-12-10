@@ -347,3 +347,26 @@ test('switch off for the agent: no thread keys (the old rules; nothing told to O
     expect(L.runningLanes().every(r => r.thread === undefined)).toBe(true)
   } finally { process.env.LANES_WAKE_DECIDE = `someone-else,${AGENT}` }
 })
+
+test('WO-227 #6: compare a linked delivery to a separate no_reply mail after the 00:43Z assignment (KOT #206588)', async () => {
+  const req = '34050'
+  st.outbound[req] = { owner: 'main', thread: null }
+  const mail = (id: string, fields: object, text = '收到交辦，預計 08:00 交件，目前還在核對。') => mesh('kot', text, {
+    id: 'mesh-' + id, btcc_msg_id: id, no_reply: true, line: 'mail', item_kind: 'peer_mail',
+    meta: { ts: '2026-12-10T00:44:00Z' }, ...fields,
+  })
+  const linked = await L.routeEvent(mail('220001', { reply_to_id: req }))
+  expect(linked.target).toBe('main')
+  expect(L.__main().items(r => r.event === 'mesh-220001')).toHaveLength(1)
+  const separate = await L.routeEvent(mail('206588', {}))
+  expect(separate.target).toBe('lane')
+  expect(st.lanes[separate.lane!].kind).toBe('mail')
+  expect(L.__main().items(r => r.event === 'mesh-206588')).toHaveLength(0)
+  const completed = await L.routeEvent(mail('220004', {}, '已完成核對，結果見附表。'))
+  expect(completed.target).toBe('lane')
+  expect(st.lanes[completed.lane!].kind).toBe('mail')
+  // A reply on the conversation of an assignment the main mailed also follows its owner.
+  L.__mainMailThread('220002')
+  const conversation = await L.routeEvent(mail('220003', { refs: { conversation: '220002' } }))
+  expect(conversation).toMatchObject({ target: 'main', batch: true })
+})
