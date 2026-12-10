@@ -364,7 +364,7 @@ export type SendFacts = { refs?: { btcc_msg_id?: number; thread?: string; op?: s
     call?: string }; no_reply?: boolean }
 
 /** error: why it was not stored (only when stored is false) */
-export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; error?: string
+export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; callId?: string; error?: string
   /** WO-163 point 7 (Epeius; Chiron WO-164 point 7): the recipient's state as Onsen holds it, when /send answers it ({state, reporting, reported_s_ago,
    *  walled_until?, waiting_for?}); absent from an Onsen that does not send it */
   recipient?: Record<string, unknown> }
@@ -412,7 +412,8 @@ export class OnsenSender {
         if (duplicate) this.stats.duplicate++
         if (!pulling) this.stats.not_pulling++
         const rec = res[0]?.recipient ?? r?.json?.recipient
-        return { stored: true, duplicate, pulling, ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
+        const callId = String(res[0]?.call_id ?? '')
+        return { stored: true, duplicate, pulling, ...(/^[1-9]\d{0,17}$/.test(callId) ? { callId } : {}), ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
       }
       throw new Error(r ? `HTTP ${r.status}${r.json?.detail ? ` ${String(r.json.detail).slice(0, 120)}` : ''}` : 'no mesh credential')
     } catch (e) {

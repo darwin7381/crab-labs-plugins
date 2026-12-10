@@ -210,7 +210,7 @@ export interface LanesDeps {
   meshSend?: (to: string, text: string, replyTo: number | undefined, noReply: boolean,
               extra: { thread?: string; hop?: number; lane?: string; owner?: string; urgency?: 'silent'; turn_id?: string; call?: string },
               /** lanes-golive (C2): the line and its fields (fleet-mail.ts send_to_agent); absent = a call (the router's own replies) */
-              send?: LaneSendFields) => Promise<{ text: string; msgId?: number; delivered: boolean; isError?: boolean }>
+              send?: LaneSendFields) => Promise<{ text: string; msgId?: number; callId?: string; delivered: boolean; isError?: boolean }>
   /** inbox role, lanes-golive (C2): one of the agent's mailbox tools for the mail lane `lane` (fleet-mail.ts callInboxTool); `to` = the original sender of a
    *  mail it replies to (the disclosure check ran on it) */
   mailTool?: (name: string, args: Record<string, unknown>, lane: string) => Promise<{ text: string; isError: boolean; to?: string; mail_id?: number; deadline?: string; no_reply?: boolean }>
@@ -815,11 +815,13 @@ type AlertFp = { thread: string; event?: string; sev: string; repeats: number; f
 type AlertVal = { v: number; low: boolean; raw: string } | null
 type Wall = { since: string; kind: string; text: string; probe_at: number; probes: number; told?: boolean }
 type Fanout = { id: string; brief: string; tasks: string[]; members: string[]; results: Record<string, string>; created: string; synthesis?: string; done?: string }
+type OutboundCall = { owner: string; thread: string | null; cls?: string; peer?: string; callId?: string
+  awaiting?: boolean; answer?: string }
 type State = {
   counters: Record<string, number>
   lanes: Record<string, Lane>
   threads: Record<string, Thread>
-  outbound: Record<string, { owner: string; thread: string | null; cls?: string }>   // btcc msg id → owner lane | 'main' (+ asking run's class)
+  outbound: Record<string, OutboundCall>   // BTCC message id, or call:<Onsen id> for an Onsen-only call
   botmsgs: Record<string, string>                                      // bot message id → lane id
   topics: Record<string, string>                                       // message_thread_id → worker lane id
   tickets: Record<string, string>                                      // WO-n → worker lane id
@@ -1512,7 +1514,7 @@ export type InEvent = {
   id: string; source: 'telegram' | 'mesh' | 'mail'; from: string; text: string
   meta: Record<string, string>; notif: Notif
   verified?: boolean; thread?: string; hop?: number; lane_marker?: string
-  reply_to_id?: string; btcc_msg_id?: string; no_reply?: boolean
+  reply_to_id?: string; btcc_msg_id?: string; local_msg_id?: boolean; no_reply?: boolean
   reply_to_message_id?: string; message_thread_id?: string; reply_to_text?: string
   synthetic?: string
   /** WO-157: what the sender wrote as fields (never in the meta the session reads): the item's kind (an Onsen item's `kind`, WO-147 names) and how
@@ -1630,6 +1632,11 @@ function routerCfg(): RouterCfg {
     D.log('warn', `lanes: router.json unreadable (${e}) — everything goes to main`)
     return { version: 0, alert_senders: [], rules: [{ id: 'fallback', match: {}, to: 'main' }] }
   }
+}
+
+function rememberOutbound(msgId: string | number | undefined, callId: string | undefined, sent: OutboundCall): void {
+  const key = msgId != null ? String(msgId) : callId ? `call:${callId}` : null
+  if (key) S.outbound[key] = { ...S.outbound[key], ...sent, ...(callId ? { callId } : {}) }
 }
 
 type ThreadOwner = { owner: string; thread: string | null; via: string; cls?: string }
@@ -6092,7 +6099,7 @@ async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: numbe
   const r = await laneMeshSend({ to: from, text, reply_to: ev.btcc_msg_id, no_reply: true, urgency: 'silent', thread: lane.thread, hop, lane: lane.id, owner: '主線',
     ...((c => c ? { call: c.id } : {})(callAnswered(from, ev.id))) })      // WO-175 item 2: the interim answers that Call (Onsen keeps it as an event on it)
   hopDelivered(th, hop, r)
-  if (r?.msgId != null) S.outbound[String(r.msgId)] = { owner: lane.id, thread: lane.thread, cls: tok.cls }
+  if (r?.msgId != null) rememberOutbound(r.msgId, undefined, { owner: lane.id, thread: lane.thread, cls: tok.cls, peer: from.toLowerCase(), awaiting: false })
   // the answer is the main's now, with a due time; the router's line is its own obligation (met on the delivery)
   events.set(tok.evId, answer.id, { state: 'open', owner: 'main', due_at: due, handoff: hid, what: ev.text.slice(0, 160),
     ...(ev.btcc_msg_id ? { req: String(ev.btcc_msg_id) } : {}), ...(r?.msgId != null ? { sent: String(r.msgId) } : {}) }, { tool: 'router' })
@@ -6693,8 +6700,10 @@ export function answerToCallArgs(a: any, ev: InEvent | undefined): any {
   const mail = lineOf(a?.line) === 'mail'
   if (has(a?.line) && !mail) return a
   const to = String(a?.to ?? '').trim().toLowerCase()
-  if (ev && to && meshCall(ev) && !ev.no_reply && !ev.wake && !ev.synthetic && to === ev.from.trim().toLowerCase()) {
-    const ref = has(ev.btcc_msg_id) ? String(ev.btcc_msg_id) : callOfEvent(ev.id) ? ev.id : null
+  if (ev && to && meshCall(ev) && !ev.no_reply && !ev.wake && !ev.synthetic && (!mail || !ev.item_kind || ev.item_kind === 'peer_call') && to === ev.from.trim().toLowerCase()) {
+    const call = callOfEvent(ev.id)
+    const sharedMessage = has(ev.btcc_msg_id) && !(mail && ev.local_msg_id && call)
+    const ref = sharedMessage ? String(ev.btcc_msg_id) : call ? ev.id : null
     if (ref) return { ...a, line: mail ? 'mail' : 'call', reply_to: !mail && has(a?.reply_to) ? a.reply_to : ref }
   }
   if (a?.reply_to != null) { const { reply_to, ...unlinked } = a; return unlinked }
@@ -6742,6 +6751,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
     case 'form_close': return laneFormClose(tok, lane, a ?? {})                // WO-153; WO-148 review: reflex and mail lanes, gated, recorded
     case 'reply_agent': {
       // lanes-golive (C2): the three lines, with fleet-mail.ts's rules and words (mail by default; a call only with a because, or as the answer to a call)
+      const suppliedReply = a?.reply_to
       a = answerToCallArgs(a, queue.get(tok.evId)?.ev)      // WO-140: no line, answering the call that started this run → a call back (reply_to filled in)
       // Chiron #204724 (sandwich-duke 12-05 17:24Z): a reply_agent that was stopped before it went out is an action in the ledger too, marked 沒送出 with
       // the reason, so the main reading the ledger can tell a send that went from one that did not (the lane's hand-over had said 「已寄」)
@@ -6781,12 +6791,16 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const r = await laneMeshSend({ to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread: lane.thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
         ...(answered ? { call: answered.id } : {}), ...f })   // WO-172: the run is its turn
       if (call) hopDelivered(th, hop, r)
-      if (call && r?.msgId != null) { S.outbound[String(r.msgId)] = { owner: lane.id, thread: lane.thread, cls: tok.cls }; saveState() }
+      if (call && (r?.msgId != null || r?.callId && !noReply)) {
+        rememberOutbound(r.msgId, noReply ? undefined : r.callId, { owner: lane.id, thread: lane.thread, cls: tok.cls, peer: to, awaiting: r.delivered === true && !noReply })
+        saveState()
+      }
       else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, a.reply_to != null, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
       const ok = r?.delivered === true
       events.result(tok.evId, v.ob?.id, ok, { ref: r?.msgId ?? null, why: r ? 'not delivered to the peer\'s inbox' : 'the inbox daemon did not answer' })   // PL2: met on the delivery result
       ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${text.slice(0, 200)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
-      if (ok && tok.decision?.item === 'card' && tok.decision.from?.toLowerCase() === to && (!a.reply_to || String(a.reply_to) === String(tok.decision.mail_id)))
+      const cardReply = a.reply_to ?? suppliedReply
+      if (ok && tok.decision?.item === 'card' && tok.decision.from?.toLowerCase() === to && (!cardReply || String(cardReply) === String(tok.decision.mail_id)))
         meetMailAnswer(tok.decision.mail_id, to, 'reply_agent', String(r?.msgId ?? tok.decision.mail_id), false)
       if (ok) void promiseCheck({ who: lane.id, to, text, ev: tok.evId, thread: lane.thread, ref: r.msgId ?? null, tok, relay: byJoeyRun(tok), detail: lane.transcript })   // 002w (F)
       return (r?.text ?? 'send failed: inbox daemon unreachable') + (ok ? '' : `. The answer to ${to} is still owed: send it again when it can go through.`)
@@ -8683,10 +8697,10 @@ export async function routeRemote(ev: InEvent): Promise<Decision | null> {
 }
 /** inbox role: tell the tg daemon about a mesh send made by the main (send_to_agent). */
 export async function noteMainOutbound(msgId: number | undefined, thread: string | undefined, hop: number | undefined,
-  to?: string, text?: string, replyTo?: number | string, delivered = true, o: { line?: Line; ref?: string } = {}): Promise<void> {
+  to?: string, text?: string, replyTo?: number | string, delivered = true, o: { line?: Line; ref?: string; noReply?: boolean; callId?: string } = {}): Promise<void> {
   if (msgId == null && !o.ref && !delivered) return
   await peerCall(TG_PORT, '/lanes/outbound', 'POST', { msgId: msgId ?? o.ref ?? null, owner: 'main', thread: thread ?? null, hop: hop ?? null, to: to ?? null, text: (text ?? '').slice(0, 400),
-    reply_to: replyTo ?? null, delivered, line: o.line ?? 'call' })    // 002k (C4): what the send quotes; with the thread it says which promise the send answers. PL2: the delivery result
+    reply_to: replyTo ?? null, delivered, line: o.line ?? 'call', ...(o.noReply ? { no_reply: true } : {}), ...(o.callId ? { callId: o.callId } : {}) })    // 002k (C4): what the send quotes; with the thread it says which promise the send answers. PL2: the delivery result
 }
 /** inbox role, WO-127 (item 6): the main checked mail #id off itself (its mailbox_check went through): a card it did not answer is closed */
 export async function noteMainMailChecked(mailId: number): Promise<void> {
@@ -8877,7 +8891,11 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       const b = await readBody(req)
       // lanes-golive (C2): a mail of the main's is answered in its mailbox, never by an /inject quoting it: only a call's id routes a reply
       const isCall = b.line == null || b.line === 'call'
-      if (isCall && b.msgId != null) S.outbound[String(b.msgId)] = { owner: String(b.owner ?? 'main'), thread: b.thread ?? null }
+      if (isCall) {
+        const asks = b.reply_to == null && !b.no_reply
+        rememberOutbound(b.msgId, asks ? b.callId : undefined, { owner: String(b.owner ?? 'main'), thread: b.thread ?? null,
+          peer: b.to?.toLowerCase(), awaiting: b.delivered !== false && asks })
+      }
       else if (b.line === 'mail' && String(b.owner ?? 'main') === 'main') sentMailThread(String(b.msgId).replace(/^mail-/, ''), 'main', b.reply_to != null,   // WO-164 (9)
         typeof b.title === 'string' ? b.title : typeof b.text === 'string' ? b.text.split('\n')[0] : null)   // WO-164 titles: the mail's title (laneMailBtcc's text starts with it)
       if (b.thread) { const t = ensureThread(String(b.thread), 'main', null, 0); if (b.hop) t.hops = Math.max(t.hops, Number(b.hop)) }
@@ -8887,7 +8905,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
         const tool = mailReply ? 'mailbox_reply' : `send_to_agent(${b.line ?? 'call'})`
         const ref = b.msgId == null ? '' : String(b.msgId)
         const where = peerThread(String(b.to), b.thread ?? null, b.reply_to ?? null)   // 002k (C1): before mainSentTo closes the promise this send answers; 002l (D4): the quoted message's conversation
-        if (isCall && b.msgId != null && where.thread && !b.thread && where.from.startsWith('reply_to')) S.outbound[String(b.msgId)] = { owner: 'main', thread: where.thread }
+        if (isCall && b.msgId != null && where.thread && !b.thread && where.from.startsWith('reply_to')) S.outbound[String(b.msgId)].thread = where.thread
         ledger({ lane: 'main', thread: b.thread ?? (where.from.startsWith('reply_to') ? where.thread : null), event: ref ? `main-send-${ref}` : undefined, kind: 'action',
           text: `${tool} → ${String(b.to)}：${String(b.text).slice(0, 300)}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
         // PL2: the turn's events first; 002j/002k C4: a promise it names. 002w (F, gap 16): then the one promise check, onto the event the send is about (the

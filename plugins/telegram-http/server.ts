@@ -2363,14 +2363,14 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
       // 002k (K2): disclosure check before anything is sent, as for a lane's reply_agent; a refusal is an isError result (callInboxTool: not "delivered").
       // 1.34.2: a call that carries reply_to answers that call
       { const refused = await Lanes.checkPeerSend('main', to, text, replyTo != null || isReplyRef(args.reply_to)); if (refused) return refused }   // WO-175: a reply named by event id / did too
-      let minted: number | undefined, delivered = false
+      let minted: number | undefined, callId: string | undefined, delivered = false
       const turnId = await Lanes.mainTurnId()                                // WO-172: the main's turn, as the tg daemon has it
       // WO-175 item 2: the Call it answers, from the reply_to the main gave as it gave it (a BTCC number, an event id, its delivery's did), asked of the router
       const call = await Lanes.callForReply(to, args.reply_to ?? replyTo)
       const result = await sendToAgent(to, text, replyTo, noReply, op, 'call',
-        { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, ...(call ? { call } : {}), minted: (id, ok) => { minted = id; delivered = ok } })
+        { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, ...(call ? { call } : {}), minted: (id, ok, cid) => { minted = id; delivered = ok; callId = cid } })
       const quoted = isReplyRef(args.reply_to) ? String(args.reply_to) : replyTo
-      await Lanes.noteMainOutbound(minted, thread, hop, to, text, quoted, delivered)   // PL2: met on the delivery
+      await Lanes.noteMainOutbound(minted, thread, hop, to, text, quoted, delivered, { callId, noReply })   // PL2: met on the delivery
       return result + (thread ? ` [thread ${thread} hop ${hop}]` : '')
     },
   }
@@ -2405,7 +2405,7 @@ async function inboxDecide(args: Record<string, unknown>): Promise<{ text: strin
 // field yet (wakeKind: the watchdog's marker).
 /** WO-157: what the sender wrote as fields for the receiver's decideWake (an Onsen item's kind, the urgency of a daemon's own notice). Never put in the
  *  meta: the session reads the meta as the channel tag's attributes, and nothing an agent reads changes */
-type WakeFacts = { onsen_items?: ItemRef[]; item_kind?: string; urgency?: 'interrupt' | 'ordered' | 'silent'; refs?: ThreadRefs; call_id?: string; answers_call?: string }
+type WakeFacts = { local_msg_id?: boolean; onsen_items?: ItemRef[]; item_kind?: string; urgency?: 'interrupt' | 'ordered' | 'silent'; refs?: ThreadRefs; call_id?: string; answers_call?: string }
 const URGENCY_FIELDS = new Set(['interrupt', 'ordered', 'silent'])
 function wakeFactsOf(body: Record<string, unknown> | null | undefined): WakeFacts {
   const k = typeof body?.item_kind === 'string' && /^[a-z_]{1,24}$/.test(body.item_kind) ? body.item_kind : undefined
@@ -2418,7 +2418,7 @@ function wakeFactsOf(body: Record<string, unknown> | null | undefined): WakeFact
   const answers = Onsen.answeredCall(body?.refs) ?? undefined
   const call = !answers && body?.call_id != null && /^\d{1,18}$/.test(String(body.call_id)) ? String(body.call_id) : undefined
   return { ...(k ? { item_kind: k } : {}), ...(u ? { urgency: u } : {}), ...(refs ? { refs } : {}), ...(call ? { call_id: call } : {}),
-    ...(answers ? { answers_call: answers } : {}) }
+    ...(answers ? { answers_call: answers } : {}), ...(call && body?.msg_id == null ? { local_msg_id: true } : {}) }
 }
 function laneEventOf(n: { method: string; params: unknown }, verified?: boolean, facts: WakeFacts = {}): Lanes.InEvent {
   const p = (n.params ?? {}) as { content?: unknown; meta?: Record<string, string> }
@@ -2469,7 +2469,7 @@ const OP_REF_RE = /^[A-Za-z0-9#-]{1,48}$/
 
 // `extra` is only ever passed with lanes on (002): thread / hop / sending-lane marker ride along
 // in the comms log and the /inject body, and `minted` reports the BTCC id + delivery outcome.
-type LaneSendExtra = { thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean) => void
+type LaneSendExtra = { thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean, callId?: string) => void
   /** WO-157 (decision 1): a notice of the daemon's own (the router's interim, a thread-stop notice, the flood reply): the receiver records it only */
   urgency?: 'silent'
   /** WO-172: the turn the call is sent in (the main's prompt id, a lane's run id); Onsen keeps it in the call's payload. A notice of the daemon's own: none */
@@ -2555,6 +2555,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   let delivery: 'queued' | 'failed' = 'failed'
   let detail = ''
   let receipt = ''
+  let callId: string | undefined
   let recipient: Record<string, unknown> | null = null                    // WO-163 point 7: the recipient's state Onsen answered with (when it does)
   const payload: Record<string, unknown> = { text: body, logged: msgId != null,
     ...(msgId != null ? { msg_id: msgId } : {}),
@@ -2600,6 +2601,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
       ...(extra?.call ? { call: extra.call } : {}) },                    // WO-175 item 2 (CONTRACT §4): a reply names the Call it answers; Onsen takes it before the BTCC number
       no_reply: !!noReply }
     const o = await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
+    callId = o.callId
     recipient = o.recipient ?? null
     if (o.stored) {
       delivery = 'queued'
@@ -2626,7 +2628,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   }
   const opNote = opWarn ? ` — ⚠ ${opWarn}` : ''
   // queued counts as sent for the lanes (the answer is in the recipient's inbox: a lane is not told to send it again)
-  extra?.minted?.(msgId, delivery !== 'failed')
+  extra?.minted?.(msgId, delivery !== 'failed', callId)
   // WO-164 point 7 (Chiron 15:56Z, his words): after the original sentence, the recipient's state as Onsen answered it (walled, offline, on a menu,
   // not reporting); nothing for any other state (onsen-inbox.ts recipientNote)
   const rNote = ((n: string) => n ? ` ${n}` : '')(recipientNote(target, recipient))
@@ -4375,12 +4377,12 @@ if (Lanes.LANES_ON) {
     },   // WO-120: WallAlerts is the one sender of the main's usage-wall pushes; WO-141 follow-up: the lanes' wall reads it too (by: cleared_by)
     ...(INBOX_ONLY ? {
       meshSend: async (to, text, replyTo, noReply, extra, send) => {
-        let msgId: number | undefined, delivered = false
+        let msgId: number | undefined, callId: string | undefined, delivered = false
         if (!send || send.line === 'call') {
           // a call: the WO-99 call rail (tier 'call') with the lanes thread / hop / sending-lane marker; the receiver reads why it can't wait first (fleet-mail.ts)
           const body = send?.because ? `因為：${send.because}\n${text}` : text
-          const out = await sendToAgent(to, body, replyTo, noReply, undefined, 'call', { ...extra, minted: (id, ok) => { msgId = id; delivered = ok } })
-          return { text: out, msgId, delivered }
+          const out = await sendToAgent(to, body, replyTo, noReply, undefined, 'call', { ...extra, minted: (id, ok, cid) => { msgId = id; delivered = ok; callId = cid } })
+          return { text: out, msgId, callId, delivered }
         }
         // lanes-golive (C2): mail and feed go through the agent-inbox tool's own rules (fleet-mail.ts), with this agent's credential; the tg daemon has
         // already run the lane checks. The hub's answer gives the id and whether it was stored or delivered.

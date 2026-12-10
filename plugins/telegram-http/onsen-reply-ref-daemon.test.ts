@@ -17,7 +17,7 @@ import { until, freePort } from './test-fixtures/tg-daemon.ts'
 const CRED = 'mesh_REPLYREFsecretSECRETsecretSECRET012345'
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
 let oldOnsen = false
-const sends: any[] = [], asked: any[] = [], mails: any[] = []
+const sends: any[] = [], asked: any[] = [], mails: any[] = [], outbound: any[] = []
 let seq = 0
 const callOf: Record<string, string> = { '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
 let onsen: ReturnType<typeof Bun.serve>, tg: ReturnType<typeof Bun.serve>
@@ -39,7 +39,7 @@ beforeAll(async () => {
       sends.push(b)
       const bad = Object.keys(b.refs ?? {}).filter(k => !(oldOnsen ? REF_KEYS : [...REF_KEYS, 'call']).includes(k)).sort()
       if (bad.length) return Response.json({ detail: `unknown ${bad.length === 1 ? 'field' : 'fields'} ${bad.join(', ')} in refs; allowed: ${REF_KEYS.join(', ')}` }, { status: 400 })
-      return Response.json({ results: [{ to: b.to, seq: ++seq, duplicate: false, pulling: true }] })
+      return Response.json({ results: [{ to: b.to, seq: ++seq, duplicate: false, pulling: true, ...(!b.no_reply ? { call_id: '422' } : {}) }] })
     }
     return Response.json({ detail: 'no route' }, { status: 404 })
   } })
@@ -47,6 +47,7 @@ beforeAll(async () => {
     const path = new URL(req.url).pathname
     const b: any = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
     if (path === '/lanes/call-answered') { asked.push(b); return Response.json({ call: b.to === 'chiron' ? callOf[String(b.reply_to)] ?? null : null }) }
+    if (path === '/lanes/outbound') outbound.push(b)
     return Response.json({})
   } })
   const home = join(root, 'home'), ws = join(root, 'ws'), stateDir = join(ws, '.agent-inbox-state')
@@ -86,7 +87,7 @@ test('a lane\'s reply naming its Call: /send carries refs.call; reply_to an even
   expect(lastSend().payload.text).toBe('23 × 7 = 161')
   await laneSend({ to: 'chiron', text: '23 × 8 = 184', reply_to: '12601', no_reply: true, call: '424' })
   expect(lastSend()).toMatchObject({ refs: { call: '424' }, payload: { reply_to_id: 12601, no_reply: true } })
-  await laneSend({ to: 'chiron', text: '一則新的呼叫', because: 'chiron 在等' })
+  expect((await laneSend({ to: 'chiron', text: '一則新的呼叫', because: 'chiron 在等' })).callId).toBe('422')
   expect(lastSend().refs?.call).toBeUndefined()
   await laneSend({ to: 'chiron', text: '不是號碼的 call', reply_to: 'x', no_reply: true, call: 'not-a-number' })
   expect(lastSend().refs?.call).toBeUndefined()
@@ -116,6 +117,7 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
   expect(lastSend().payload.reply_to_id).toBeUndefined()
   const n = asked.length
   expect(await send({ line: 'call', to: 'eve', because: 'eve 在等', text: '新的事' })).toMatch(/^queued in /)
+  expect(outbound.at(-1)).toMatchObject({ owner: 'main', to: 'eve', callId: '422', delivered: true })
   expect(asked.length).toBe(n)                                                              // no reply_to: nothing to ask
   expect(lastSend().refs?.call).toBeUndefined()
   expect(await send({ line: 'call', to: 'eve', reply_to: '12601', text: '回 eve' })).toMatch(/^queued in /)
