@@ -163,3 +163,23 @@ test('daemon: createForumTopic with the plain name; the close looks the ✅ up, 
     expect(String(items()[0].notif.params.meta.topic_anchor)).toMatch(/^knowledge\/lines\/.+\.md$/)   // and is told where that line's hand-over file is
   } finally { await d.stop(); api.stop() }
 }, 60000)
+
+test('WO-227 #5: list a closed desk worker with its original anchor and close time, and the stopped main-only thread', async () => {
+  const sid = 'mcp-wo227'
+  L.__setMainConnected(sid)
+  const s = L.__lanesState(), now = new Date().toISOString(), anchor = 'knowledge/lines/desk.md'
+  const worker = 'adam.worker.227', thread = 'adam#t-a227'
+  s.lanes[worker] = { id: worker, kind: 'worker', n: 227, session_id: 's', status: 'idle', created: now, last: '2026-12-08T00:00:00Z',
+    thread, anchor, transcript: '', runs: 1, tokens_in: 0, tokens_out: 0 }
+  s.threads['nestor#t-cc8967'] = { id: 'nestor#t-cc8967', lane: 'main', peer: 'nestor', hops: 7, tokens: 0, created: now, last: now, stopped: 'hop limit' }
+  expect(await L.callMainTool('lanes_list', {}, sid)).toContain(worker)
+  await L.callMainTool('lane_close', { lane_id: worker }, sid)
+  const at = s.lanes[worker].closed_at
+  expect(Date.parse(at!)).toBeGreaterThanOrEqual(Date.parse(now))
+  expect(await L.callMainTool('lanes_list', {}, sid)).not.toContain(worker)
+  for (const state of ['closed', 'all']) {
+    const result = await L.callMainTool('lanes_list', { state }, sid)
+    expect(result).toContain(`closed_at=${at} anchor=${anchor}`)
+    expect(result).toContain('thread=nestor#t-cc8967 closed_at=unknown')
+  }
+})

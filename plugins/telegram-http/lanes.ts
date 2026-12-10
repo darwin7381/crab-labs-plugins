@@ -766,6 +766,7 @@ const KIND_NAME: Record<LaneKind, string> = { reflex: '反射線', worker: '工�
 export const kindName = (k: string): string => (KIND_NAME as Record<string, string>)[k] ?? k
 type Lane = {
   id: string; kind: LaneKind; n: number; session_id: string; thread: string
+  closed_at?: string
   status: 'new' | 'running' | 'idle' | 'closed'
   created: string; last: string; transcript: string; runs: number
   tokens_in: number; tokens_out: number; topic?: number; title?: string; critical?: boolean
@@ -785,7 +786,7 @@ type Lane = {
   /** WO-148: the opening block lines this lane's session was given (its session id, the message keys and restart lines; chatForRun) */
   chat_seen?: { sid: string; keys: string[]; heads: string[] }
 }
-type Thread = { id: string; lane: string | null; peer: string | null; hops: number; tokens: number; created: string; last: string; stopped?: string
+type Thread = { id: string; lane: string | null; peer: string | null; hops: number; tokens: number; created: string; last: string; stopped?: string; stopped_at?: string
   /** 002l (D1, D7): fresh tokens (freshTokens) the thread's runs spent: what the thread budget counts. `tokens` stays the input-side total, for the record. */
   fresh?: number
   ask_cls?: string                                                     // event class of the lane run that last asked a peer here
@@ -2083,7 +2084,8 @@ function mailRotateWhy(l: Lane): string | null {
 /** WO-131: the mail lane is closed by its renewal rule (the next mail event opens a fresh one, mailLane) */
 function retireMailLane(l: Lane, why: string, where: 'event' | 'start' | 'cut' | 'boot', to?: string): void {
   l.status = 'closed'
-  l.rotated = { why, at: nowIso(), where }
+  l.closed_at ??= nowIso()
+  l.rotated = { why, at: l.closed_at, where }
   saveState()
   appendJsonl('lanes.jsonl', { lane: l.id, kind: 'mail_lane_rotated', why, where, thread: l.thread, thread_fresh: S.threads[l.thread]?.fresh ?? 0,
     last_fresh: l.runs > 0 ? lastRunFresh(l) : null, runs: l.runs, to: to ?? null })
@@ -2096,7 +2098,7 @@ function mailLane(): Lane {
   const stale = !!l && l.runs > 0 && Date.now() - Date.parse(l.last) > RESUME_MAX_AGE_MS && !laneBusy(l.id)
   const rotate = !!l && !stale && l.status !== 'closed' && !laneBusy(l.id) ? mailRotateWhy(l) : null   // WO-131: a busy lane's next event is moved at its start
   if (!l || l.status === 'closed' || stale || rotate) {
-    if (l && stale) { l.status = 'closed'; appendJsonl('lanes.jsonl', { lane: l.id, kind: 'mail_lane_renewed', why: `idle since ${l.last}` }) }
+    if (l && stale) { l.status = 'closed'; l.closed_at = nowIso(); appendJsonl('lanes.jsonl', { lane: l.id, kind: 'mail_lane_renewed', why: `idle since ${l.last}` }) }
     const prev = l
     l = newLane('mail', { title: '信箱', ...(prev && (rotate || prev.rotated) ? { prev_thread: prev.thread } : {}) })
     if (prev && rotate) retireMailLane(prev, rotate, 'event', l.id)
@@ -2741,7 +2743,7 @@ function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'
   const owesPeer = ev.source === 'mesh' && !ev.no_reply && !ev.synthetic && !!ev.from && ev.from !== 'main'
   recordInbound(ev, { owner: laneId ?? 'main', lane: laneId && laneId !== 'main' ? laneId : null, thread: t?.id ?? ev.thread ?? null,
     obligations: owesPeer ? [{ kind: 'peer', level: 'answer', to: ev.from.toLowerCase() }] : [], fields: { stop: { why: gate.why, thread: t?.id ?? ev.thread ?? null, note: why } } })
-  if (t) { t.stopped = why; drainStoppedThread(t.id, why) }
+  if (t) { t.stopped = why; t.stopped_at ??= nowIso(); drainStoppedThread(t.id, why) }
   saveState()
   const text = `停止投遞：${why}（thread ${t?.id ?? ev.thread ?? '-'}，寄件者 ${ev.from}）。內容：${ev.text}`
     + `\n這條對話線已經關閉：對方之後在這條線上再傳的交件會直接交給主線。要回 ${ev.from} 這一則請帶 reply_to，分流器會標成「不用回」。之後還需要跟對方談，就用 send_to_agent 另開一則新的（不要帶 reply_to）。`
@@ -2766,7 +2768,7 @@ function outboundGate(t: Thread | null | undefined, hop: number, noReply: boolea
   if (hop <= HOP_LIMIT) return { ok: true, count: true }
   const note = `hop ${hop} > limit ${HOP_LIMIT}`
   if (ev) stopThread(ev, t ?? null, { why: 'hop', note }, laneId)
-  else if (t) { t.stopped = note; drainStoppedThread(t.id, note); saveState() }       // nothing inbound to answer on it: the thread alone is stopped
+  else if (t) { t.stopped = note; t.stopped_at ??= nowIso(); drainStoppedThread(t.id, note); saveState() }       // nothing inbound to answer on it: the thread alone is stopped
   return { ok: false, count: false, why: note }
 }
 /** the message the main's send on thread `t` answers: the newest event a peer sent on it (its record; the request id from its answer obligation) */
@@ -7955,7 +7957,8 @@ export function mainToolDefs(): any[] {
       inputSchema: { type: 'object', properties: { title: { type: 'string' }, brief: { type: 'string', description: 'Everything the worker needs: goal, constraints, what done looks like.' } }, required: ['title', 'brief'] } },
     { name: 'fork', description: '[lanes · main only] Fork this session (full context so far) into a fork lane to work on a side task. Its result lands in the ledger and your next digest; it never merges back silently.',
       inputSchema: { type: 'object', properties: { task: { type: 'string' } }, required: ['task'] } },
-    { name: 'lanes_list', description: '[lanes · main only] List this agent\'s lanes (id, kind, thread, status, tokens).', inputSchema: { type: 'object', properties: {} } },
+    { name: 'lanes_list', description: '[lanes · main only] List live lanes by default. Closed history includes the close time and anchor when recorded.',
+      inputSchema: { type: 'object', properties: { state: { type: 'string', enum: ['live', 'closed', 'all'], default: 'live' } } } },
     { name: 'append_file', description: '[lanes · main] ' + APPEND_TOOL_DESCRIPTION + ' The main declares those files in .lanes/' + APPENDABLE_FILE + ' (one workspace-relative path per line) and, when it adds to one itself, uses this tool or the shell\'s >> so that a lane\'s line written at the same moment is kept.', inputSchema: APPEND_TOOL_SCHEMA },
     { name: 'fan_out', description: '[lanes · main only] Split a task into parts checked in parallel: one lane per part, then one synthesis lane reads all results and delivers ONE conclusion to you. You read one result, not N. Each part is a lane with a lane\'s limits (it only looks things up and does small reversible actions, and hands its result to the synthesis, not to you or Joey). Work that changes files, runs builds or tests, needs your full tool rights, or whose output you will verify piece by piece goes to a sub-agent (Agent tool) instead.', inputSchema: { type: 'object', properties: { tasks: { type: 'array', items: { type: 'string' } }, conclusion: { type: 'string', description: 'what the one conclusion must contain' } }, required: ['tasks', 'conclusion'] } },
     { name: 'curate_memory', description: '[lanes · main only] Hand the memory write right to a curator lane that works through the memory proposals in the ledger. It never deletes what you wrote (it marks 建議刪除 instead) and returns the right when done.', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } },
@@ -8184,6 +8187,35 @@ export function memoryRevert(a: any): string {
   logos('lane.memory_revert', { sha, commit: nsha })
   return `reverted ${sha} (${subj}) with commit ${nsha} in your name; the memory files are back to what they were before it.`
 }
+function listLanes(filter: string): string {
+  if (!['live', 'closed', 'all'].includes(filter)) return 'lanes_list: state must be live, closed, or all.'
+  const rows: string[] = []
+  const listed = new Set<string>()
+  let oldCloses: Map<string, string> | undefined
+  function closedAt(l: Lane): string | undefined {
+    if (l.closed_at || l.rotated?.at) return l.closed_at ?? l.rotated?.at
+    // Pre-WO-227 lanes did not keep closed_at. Their last run may predate their close.
+    oldCloses ??= new Map(readJsonl('lanes.jsonl').filter(r => ['closed', 'mail_lane_renewed', 'mail_lane_rotated'].includes(r.kind)).map(r => [r.lane, r.ts]))
+    return oldCloses.get(l.id)
+  }
+  for (const l of Object.values(S.lanes)) {
+    listed.add(l.thread)
+    const t = S.threads[l.thread]
+    const closed = l.status === 'closed' || !!l.topic_done || !!t?.stopped || t?.state === 'closed'
+    if (filter !== 'all' && closed !== (filter === 'closed')) continue
+    const status = closed ? 'closed' : l.status
+    const at = closed ? closedAt(l) ?? t?.stopped_at : undefined
+    rows.push(`${l.id} ${l.kind} ${status} thread=${l.thread} runs=${l.runs} in=${l.tokens_in}${l.topic ? ' topic=' + l.topic : ''}`
+      + (closed ? ` closed_at=${at ?? 'unknown'}` : '') + ` anchor=${l.anchor ?? '-'}`)
+  }
+  if (filter !== 'live') for (const t of Object.values(S.threads)) {
+    if (!listed.has(t.id) && (t.stopped || t.state === 'closed')) {
+      rows.push(`${t.lane ?? '-'} closed thread=${t.id} closed_at=${t.stopped_at ?? 'unknown'} anchor=-`)
+    }
+  }
+  return rows.join('\n') || '(no lanes)'
+}
+
 export async function callMainTool(name: string, a: any, mcpSid: string | undefined): Promise<string> {
   if (!isMainMcpSession(mcpSid)) return `refused: ${name} is only available to ${D.agent}'s registered main session (you are not it).`
   switch (name) {
@@ -8216,10 +8248,7 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
       routeRow({ event: ev.id, source: 'main', from: 'main', ...ownTag('fork', lane.id), target: 'lane', lane: lane.id, thread: lane.thread, note: `fork of ${mainReg.session_id}` }, ev)
       return `fork ${lane.id} started from your session ${mainReg.session_id}; its result arrives in your digest.`
     }
-    case 'lanes_list': {
-      const rows = Object.values(S.lanes).map(l => `${l.id} ${l.kind} ${l.status} thread=${l.thread} runs=${l.runs} in=${l.tokens_in}${l.topic ? ' topic=' + l.topic : ''}`)
-      return rows.join('\n') || '(no lanes)'
-    }
+    case 'lanes_list': return listLanes(a.state ?? 'live')
     case 'ledger_query': return ledgerQueryTool(a)
     case 'memory_decide': return memoryDecide(a)                // 002k (D1)
     case 'memory_history': return memoryHistory(a)              // 002l (N2)
@@ -8329,6 +8358,7 @@ function closeLane(l: Lane, who: string, via: 'joey' | 'main'): { running: boole
   const last = (events?.rows(e => e.lane === l.id) ?? []).slice(-3).map(e => digestLine(e).line.replace(/^• /, ''))   // M3 (PL1): its events' lines
   const run = running.get(l.id)
   l.status = 'closed'
+  l.closed_at ??= nowIso()
   if (S.steering?.[l.id]?.some(s => s.ev.onsen_items?.length)) {
     syncSteer(l.id)
     setPendingSteer(l.id, releaseClosedSteering(l, S.steering?.[l.id] ?? []))
