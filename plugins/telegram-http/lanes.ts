@@ -787,6 +787,8 @@ type Lane = {
   chat_seen?: { sid: string; keys: string[]; heads: string[] }
 }
 type Thread = { id: string; lane: string | null; peer: string | null; hops: number; tokens: number; created: string; last: string; stopped?: string; stopped_at?: string
+  /** Whether a reply-required call at or after this hop/budget stop has already been handed to the main. */
+  stop_call_handed?: boolean
   /** 002l (D1, D7): fresh tokens (freshTokens) the thread's runs spent: what the thread budget counts. `tokens` stays the input-side total, for the record. */
   fresh?: number
   ask_cls?: string                                                     // event class of the lane run that last asked a peer here
@@ -1686,7 +1688,7 @@ function matches(r: Rule, ev: InEvent, cfg: RouterCfg): boolean {
 function noteInbound(ev: InEvent, d: Decision): void {
   if (D.role !== 'tg' || !S || ev.source !== 'mesh' || !ev.btcc_msg_id || ev.synthetic) return
   const thread = ev.tkey?.thread && S.threads[ev.tkey.thread] ? ev.tkey.thread                       // WO-164: the thread the item was bound to
-    : d.lane ? S.lanes[d.lane]?.thread ?? null : ev.thread && S.threads[ev.thread] ? ev.thread
+    : d.thread && S.threads[d.thread] ? d.thread : d.lane ? S.lanes[d.lane]?.thread ?? null : ev.thread && S.threads[ev.thread] ? ev.thread
     : ev.reply_to_id && S.outbound[ev.reply_to_id] ? S.outbound[ev.reply_to_id].thread : null
   S.inbound ??= {}
   S.inbound[String(ev.btcc_msg_id)] = { peer: String(ev.from ?? '').toLowerCase(), thread, at: nowIso() }
@@ -2020,7 +2022,7 @@ export async function routeEvent(ev: InEvent): Promise<Decision> {
   const cls = d.target === 'main' ? null : (ev.cls ?? ev.trigger ?? null)
   const base_tier = d.target === 'ledger' ? (cls ? tierFor(cls, false).tier : 'ledger') : cls ? tierFor(cls, false).tier : null
   routeRow({ event: ev.id, source: ev.source, from: ev.from, text: ev.text, rule: d.rule, target: d.target, lane: d.lane ?? null,
-    thread: d.thread ?? (d.lane ? S.lanes[d.lane]?.thread : null) ?? null, peer_thread: ev.thread ?? null, hop: ev.hop ?? null, note: d.note ?? null,
+    thread: d.thread ?? (d.lane ? S.lanes[d.lane]?.thread : null) ?? null, peer_thread: ev.thread ?? null, hop: ev.hop ?? null, note: d.note ?? null, ...(d.batch ? { batch: true } : {}),
     class: cls, base_tier, btcc_msg_id: ev.btcc_msg_id ?? null, tg_message_id: ev.meta?.message_id ?? null,
     decided_by: decided ? 'new' : 'old', ...(decided ? verdictRow(decided.v) : {}) }, ev)
   D.log('info', `lanes: route ${ev.id} (${ev.source} from ${ev.from}) rule=${d.rule} → ${d.target}${d.lane ? ' ' + d.lane : ''}${d.note ? ' — ' + d.note : ''}`)
@@ -2737,17 +2739,29 @@ export function stopNoticeText(why: 'hop' | 'budget'): string {
   return `這條對話已經到自動往來的上限（${why === 'hop' ? '轉手次數' : 'token 預算'}），系統先停在這裡：之後在這條線上的訊息不會有自動回覆。`
     + `你最後這一則已經交給 ${D.agent} 的主線，由主線決定怎麼回你。這是系統自動通知，不用回。`
 }
+const meshCall = (ev: InEvent): boolean => ev.source === 'mesh' && (ev.line ?? 'call') === 'call'
 function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'; note: string }, laneId: string | null): Decision {
   const why = gate.note
+  const call = meshCall(ev)
+  const quiet = call && (ev.no_reply || ev.urgency === 'silent')
+  // The peer can supply a thread already over the limit on its very first call.
+  if (!t && call && ev.thread && !S.threads[ev.thread]) t = ensureThread(ev.thread, laneId ?? 'main', ev.from, ev.hop ?? 0)
   // M3 (PL1): the stopped event's record says why and where (the router opens it here, with what it owes; the hand-over below moves it to the main)
-  const owesPeer = ev.source === 'mesh' && !ev.no_reply && !ev.synthetic && !!ev.from && ev.from !== 'main'
-  recordInbound(ev, { owner: laneId ?? 'main', lane: laneId && laneId !== 'main' ? laneId : null, thread: t?.id ?? ev.thread ?? null,
+  const owesPeer = ev.source === 'mesh' && !ev.no_reply && !quiet && !ev.synthetic && !!ev.from && ev.from !== 'main'
+  recordInbound(ev, { owner: quiet ? 'router' : laneId ?? 'main', lane: laneId && laneId !== 'main' ? laneId : null, thread: t?.id ?? ev.thread ?? null,
     obligations: owesPeer ? [{ kind: 'peer', level: 'answer', to: ev.from.toLowerCase() }] : [], fields: { stop: { why: gate.why, thread: t?.id ?? ev.thread ?? null, note: why } } })
-  if (t) { t.stopped = why; t.stopped_at ??= nowIso(); drainStoppedThread(t.id, why) }
+  if (t) {
+    t.stopped = why
+    t.stopped_at ??= nowIso()
+    t.stop_call_handed ??= call && owesPeer
+    drainStoppedThread(t.id, why)
+  }
   saveState()
-  const text = `停止投遞：${why}（thread ${t?.id ?? ev.thread ?? '-'}，寄件者 ${ev.from}）。內容：${ev.text}`
-    + `\n這條對話線已經關閉：對方之後在這條線上再傳的交件會直接交給主線。要回 ${ev.from} 這一則請帶 reply_to，分流器會標成「不用回」。之後還需要跟對方談，就用 send_to_agent 另開一則新的（不要帶 reply_to）。`
+  const route: Decision = { rule: 'thread-gate', target: 'ledger', lane: laneId ?? undefined, note: why, thread: t?.id ?? ev.thread ?? undefined }
+  const text = `停止投遞：${why}（thread ${route.thread ?? '-'}，寄件者 ${ev.from}）。內容：${ev.text}`
+    + (quiet ? '' : `\n這條對話線已經關閉：對方之後在這條線上再傳的交件，需要回覆的會併批交給主線。要回 ${ev.from} 這一則請帶 reply_to，分流器會標成「不用回」。之後還需要跟對方談，就用 send_to_agent 另開一則新的（不要帶 reply_to）。`)
   ledger({ lane: laneId ?? 'router', thread: t?.id ?? ev.thread ?? null, event: ev.id, kind: 'stop', text })
+  if (quiet) return route
   // 002r (C04): the peer is told once, in the router's fixed words, marked no_reply (as a flood is): its last message is with the main, this line ends the exchange
   if (owesPeer && D.role === 'tg' && events) void laneMeshSend({ to: ev.from, no_reply: true, urgency: 'silent', reply_to: ev.btcc_msg_id, thread: t?.id ?? ev.thread ?? undefined, lane: 'router',
     ...((c => c ? { call: c.id } : {})(callAnswered(ev.from, ev.id))),        // WO-175 item 2: the notice answers that Call (Onsen keeps it as an event on it)
@@ -2756,7 +2770,7 @@ function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'
     }).catch(() => {})
   // M3: the peer's message is owed an answer nobody else can give now: the main gets it, once (M4 wakes it through M1)
   if (D.role === 'tg' && events) asWake({ kind: 'other', rule: 'handoff-thread-stop', urgency: 'ordered', lane: laneId ?? null }, () => handToMain(ev.id, laneId ? S.lanes[laneId] : undefined, text, undefined, undefined, 1000, false))   // WO-147
-  return { rule: 'thread-gate', target: 'ledger', handoff: true, lane: laneId ?? undefined, note: why, thread: t?.id ?? ev.thread ?? undefined }
+  return { ...route, handoff: true }
 }
 /** 002w (C, gaps 1, 15): THE outbound gate of a conversation, for a lane's reply_agent, the router's interim and the main's send_to_agent alike: may a send
  *  on thread `t` at hop `hop` go out? A no_reply send passes a stopped or over-limit thread and counts no hop (`count` false): it asks for nothing, so it
@@ -2861,15 +2875,23 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
   ev.cls = ev.trigger
   const base = { rule: r.id }
   const batch = r.batch ? { batch: true } : {}                          // WO-164: a mail on the main's thread rides the next delivery
-  // A closed peer conversation has no lane to resume. Keep automatic silent notices
-  // on the ledger, but give the main the original call (including a no_reply result).
   let closed: Decision | undefined
-  if (ev.source === 'mesh' && (ev.line ?? 'call') === 'call') {
+  if (meshCall(ev)) {
     const id = ev.tkey?.thread ?? threadOwnerFor(ev)?.thread ?? ev.thread
-    const t = id && S.threads[id]
-    if (t && (!t.peer || t.peer === ev.from) && (t.stopped || t.state === 'closed' || (t.lane && S.lanes[t.lane]?.status === 'closed'))) {
-      const target = ev.urgency === 'silent' ? 'ledger' : 'main'
+    const t = id ? S.threads[id] : undefined
+    const laneClosed = t?.state === 'closed' || (t?.lane && S.lanes[t.lane]?.status === 'closed')
+    if (t && (!t.peer || t.peer === ev.from) && (t.stopped || laneClosed)) {
+      const gated = t.stopped && !laneClosed
+      const target = ev.urgency === 'silent' || (gated && ev.no_reply) ? 'ledger' : 'main'
       closed = { rule: 'closed-thread', target, thread: t.id, note: `already stopped: routed to ${target}` }
+      if (gated && target === 'main') {
+        // Older state has no flag. Its event journal records the stop and any call already handed to the main.
+        const handed = t.stop_call_handed ?? events.rows(e => e.thread === t.id && (e.stop || (t.stopped_at && e.created >= t.stopped_at))
+          && e.obligations?.some((o: Ob) => o.kind === 'main') && e.obligations?.some((o: Ob) => o.kind === 'peer' && o.level === 'answer')).length > 0
+        if (!t.stop_call_handed) { t.stop_call_handed = true; saveState() }
+        return handed ? { ...closed, batch: true, note: '已交主線，併批' } : closed
+      }
+      // A lane that simply closed still forwards its non-silent results, including no_reply.
       if (target === 'main' && !ev.no_reply && r.to !== 'ledger') return closed
     }
   }

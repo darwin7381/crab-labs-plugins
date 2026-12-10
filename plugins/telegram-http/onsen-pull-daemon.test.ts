@@ -131,10 +131,14 @@ beforeAll(async () => {
   startOnsen()
   root = mkdtempSync(join(tmpdir(), 'onsen-pull-daemon-'))
   writeFileSync(join(root, 'mesh-credentials.json'), JSON.stringify({
-    identities: { eve: { kind: 'agent', signing: true }, 'oncall-receiver': { kind: 'system', signing: true }, zed: { kind: 'agent', signing: true } },
-    hashes: { [sha(CRED_EVE)]: 'eve', [sha(CRED_RX)]: 'oncall-receiver', [sha(CRED_SND)]: 'zed' } }))
+    identities: { eve: { kind: 'agent', signing: true }, 'oncall-receiver': { kind: 'system', signing: true }, zed: { kind: 'agent', signing: true }, pat: { kind: 'agent', signing: true } },
+    hashes: { [sha(CRED_EVE)]: 'eve', [sha(CRED_RX)]: 'oncall-receiver', [sha(CRED_SND)]: 'zed', [sha(CRED_PAT)]: 'pat' } }))
   eveStub = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
-    eveGot.push(await req.json().catch(() => ({})))
+    const body = await req.json()
+    // Supply the peer's thread envelope. The recipient's /inject and router decide the receipt.
+    if (new URL(req.url).pathname === '/adam/inject')
+      return Response.json(await inject(inOff, { ...body, thread: 'pat#t-ab227', hop: 7 }, CRED_PAT))
+    eveGot.push(body)
     return Response.json({ injected: true, routed: pushRoute, lane: pushRoute === 'lane' ? 'eve.worker.2' : null, active_sessions: 0 })
   } })
   btccStub = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
@@ -148,10 +152,8 @@ beforeAll(async () => {
     if (m && req.method === 'GET') return mailRecord[m[1]!] ? Response.json(mailRecord[m[1]!]) : Response.json({ detail: 'no mail' }, { status: 404 })
     return Response.json({})
   } })
-  writeFileSync(join(root, 'registry.json'), JSON.stringify({ eve: { url: 'http://127.0.0.1:9/inject' }, adam: { url: 'http://127.0.0.1:9/inject' } }))
-  // the roster as agent-registry-sync writes it: eve's url answers (it must get nothing: Onsen only), adam's has nobody behind it, codex-mbx is a
-  // mailbox-type identity (BTCC's mailbox inject)
-  writeFileSync(join(root, 'registry-snd.json'), JSON.stringify({ eve: { url: `http://127.0.0.1:${eveStub.port}/inject` }, adam: { url: `http://127.0.0.1:${await freePort()}/inject` },
+  writeFileSync(join(root, 'registry.json'), JSON.stringify({ eve: { url: 'http://127.0.0.1:9/inject' }, adam: { url: 'http://127.0.0.1:9/inject' }, pat: { url: 'http://127.0.0.1:9/inject' } }))
+  writeFileSync(join(root, 'registry-snd.json'), JSON.stringify({ eve: { url: `http://127.0.0.1:${eveStub.port}/inject` }, adam: { url: `http://127.0.0.1:${eveStub.port}/adam/inject` },
     'codex-mbx': { url: `http://127.0.0.1:${btccStub.port}/api/mesh/mailbox/codex-mbx/inject`, delivery: 'mailbox', kind: 'agent' } }))
   // first start: 3 items already wait in adam's inbox (sent before its daemon's first poll; nobody acked them)
   for (let i = 1; i <= 3; i++) enqueue('iris-slack', null, 'other', { text: `WO151 old-${i}`, no_reply: true })
@@ -281,6 +283,23 @@ test('(c) Onsen down while 5 items are queued, then up: all 5 delivered in order
   expect(h.acked_seq).toBe(h.last_seq)
   expect(inOn.log()).toContain('answers again')
 }, 60000)
+
+test('WO-227: the sender sees one main receipt, two batched receipts and a ledger-only result on the same stopped thread', async () => {
+  const send = (text: string, reply_to?: number) => patClient.callTool({ name: 'send_to_agent',
+    arguments: { line: 'call', to: 'adam', because: '測試', text, ...(reply_to ? { reply_to } : {}) } })
+  let firstId = 0
+  for (const n of [1, 2, 3]) {
+    const receipt = await send('停線交件 ' + n)
+    const id = commsId
+    if (n === 1) firstId = id
+    expect(receipt.isError).toBeFalsy()
+    expect(receipt.content).toEqual([{ type: 'text', text: "queued in adam's main conversation" + (n === 1 ? '' : '（已交主線，併批）') }])
+    expect(await until(() => logStatus.some(s => s.id === id && s.delivery === 'queued'), 5000)).toBe(true)
+  }
+  const notice = await send('停線結案通知', firstId)
+  expect(notice.content).toEqual([{ type: 'text', text: 'send to adam FAILED — recorded in its router ledger (no session queued)' }])
+  expect(rowsOf(off, '因為：測試\n停線結案通知')).toMatchObject([{ target: 'ledger', thread: 'pat#t-ab227' }])
+})
 
 test('(e) the sender (WO-158): Onsen only; delivered / queued / failed; a mailbox-type recipient keeps its BTCC url; no copy of a pushed mail; no hub polling; ONSEN_SEND off pushes', async () => {
   const call = async (c: Client, args: Record<string, unknown>) => { const r: any = await c.callTool({ name: 'send_to_agent', arguments: args }); return { text: String(r.content?.[0]?.text ?? ''), isError: !!r.isError } }

@@ -132,7 +132,7 @@ test('002f: every time the main is shown is local (UTC+8) and the list says so; 
   expect(parseSince('昨天', 0)).toBe('bad')
 })
 
-test('WO-227 #1: Nestor mesh 34483 (01:57Z) and a no_reply delivery on the stopped thread reach the main once each', async () => {
+test('WO-227 #1: Nestor mesh 34483 (01:57Z) joins the main batch after the hop stop; a no_reply result stays on the ledger', async () => {
   reset()
   const st = __lanesState()
   st.lanes['adam.reflex.90'] = { id: 'adam.reflex.90', kind: 'reflex', n: 90, session_id: 's', thread: 'nestor#t-cc8967', status: 'idle', created: '', last: '', transcript: '/x', runs: 1, tokens_in: 0, tokens_out: 0 } as any
@@ -149,14 +149,12 @@ test('WO-227 #1: Nestor mesh 34483 (01:57Z) and a no_reply delivery on the stopp
   const handed = () => __main().items(r => r.kind === 'handoff' && String(r.event) === 'mesh-loop-7')
   expect(handed().length).toBe(1)                                         // M1: the stop is one item for the main
   const assignment = '01:57Z 交辦：請回報馬保國的部位。'
-  const result = '已完成核對，附交件。'
-  for (const [hop, id, message] of [[8, 'mesh-34483', assignment], [9, 'mesh-loop-9', result]] as const) {
-    expect(await routeEvent(msg(hop, message))).toMatchObject({ target: 'main', thread: 'nestor#t-cc8967' })
-    const items = __main().items(r => r.event === id)
-    expect(items).toHaveLength(1)
-    expect(items[0].notif.params.content).toBe(message)
-    expect(__events().get(id)?.owner).toBe('main')
-  }
+  expect(await routeEvent(msg(8, assignment))).toMatchObject({ target: 'main', batch: true, thread: 'nestor#t-cc8967' })
+  expect(__main().items(r => r.event === 'mesh-34483')).toMatchObject([{ reason: 'batched', notif: { params: { content: assignment } } }])
+  expect(__events().get('mesh-34483')?.owner).toBe('main')
+  expect(await routeEvent(msg(9, '已完成核對，附交件。'))).toMatchObject({ target: 'ledger', thread: 'nestor#t-cc8967' })
+  expect(__main().items(r => r.event === 'mesh-loop-9')).toHaveLength(0)
+  expect(__events().get('mesh-loop-9')).toMatchObject({ owner: 'router', obligations: [] })
   expect(ledgerRows().filter(r => r.kind === 'stop')).toHaveLength(1)
   expect(st.threads['nestor#t-cc8967'].stopped).toBeTruthy()
   expect(handed()).toHaveLength(1)

@@ -6,7 +6,11 @@ import type { InEvent } from './lanes.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'wo218-'))
 copyFileSync(join(import.meta.dir, 'lanes-router.fleet.json'), join(dir, 'router.json'))
-const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => Response.json({ offered: true }) })
+const offers: string[] = []
+const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+  if (new URL(req.url).pathname === '/lanes/offer') offers.push((await req.json()).notif.params.content)
+  return Response.json({ offered: true })
+} })
 const saved = Object.fromEntries(['LANES_DIR', 'LANES_INBOX_PORT', 'LANES_MAX', 'LANES_WAKE_DECIDE'].map(k => [k, process.env[k]]))
 process.env.LANES_DIR = dir
 process.env.LANES_INBOX_PORT = String(inbox.port)
@@ -77,12 +81,90 @@ test('a peer answer to an open lane’s call is queued for that lane with nothin
   expect(items(ev.id)).toHaveLength(0)
 })
 
+test('WO-227: three calls on a budget-stopped thread reach one main turn, no_reply and silent only reach the ledger', async () => {
+  const { thread, reply_to_id } = laneCall(3, 'idle')
+  state.threads[thread].fresh = 1_000_000_000
+  const pid = process.pid
+  await L.__mainEvent({ event: 'Stop', pid })
+  // A no_reply at the budget limit stops the thread without using its first wake.
+  expect(await L.routeEvent(answer('budget-notice', { thread }))).toMatchObject({ target: 'ledger', rule: 'thread-gate' })
+  expect(L.__events().get('budget-notice')?.stop.why).toBe('budget')
+  expect(items('budget-notice')).toHaveLength(0)
+  const calls = ['first call', 'second call', 'third call'].map((id, i) =>
+    answer(id, { reply_to_id: i === 0 ? reply_to_id : String(22700 + i), no_reply: false, btcc_msg_id: String(22701 + i) }))
+  L.holdMainOffers(60_000)
+  const start = offers.length
+  try {
+    for (const [i, ev] of calls.entries()) {
+      const d = await L.routeEvent(ev)
+      expect(d).toMatchObject({ target: 'main', thread })
+      expect(d.batch).toBe(i === 0 ? undefined : true)
+      expect(items(ev.id)).toHaveLength(1)
+      expect(L.__events().mainObs(ev.id)).toContainEqual(expect.objectContaining({ kind: 'peer', req: ev.btcc_msg_id }))
+    }
+    for (const ev of [answer('no reply', { thread }), answer('silent', { thread, no_reply: false, urgency: 'silent' })]) {
+      expect(await L.routeEvent(ev)).toMatchObject({ target: 'ledger', thread })
+      expect(L.__events().get(ev.id)).toMatchObject({ owner: 'router', obligations: [] })
+      expect(items(ev.id)).toHaveLength(0)
+    }
+  } finally { L.holdMainOffers(0) }
+  for (let i = 0; i < 100 && items(calls[0].id)[0].state !== 'offered'; i++) await Bun.sleep(10)
+  expect(offers.slice(start)).toHaveLength(1)
+  const dids = calls.map(ev => {
+    expect(offers[start]).toContain(ev.text)
+    expect(items(ev.id)[0].state).toBe('offered')
+    return items(ev.id)[0].id
+  })
+  await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: 'batched', dids })
+  for (const ev of calls) expect(items(ev.id)[0].state).toBe('bound')
+  await L.__mainEvent({ event: 'Stop', pid, prompt_id: 'batched', phase: 'final' })
+})
+
+test('WO-227: after the first wake, later calls on the stopped thread share one deadline wake', async () => {
+  const { thread, reply_to_id } = laneCall(4, 'idle')
+  state.threads[thread].stopped = 'hop limit'
+  state.threads[thread].stopped_at = new Date().toISOString()
+  const pid = process.pid, start = offers.length
+  process.env.LANES_WAKE_DECIDE = 'adam'
+  try {
+    // This thread was already stopped without a recorded handoff.
+    const first = answer('first after stop', { reply_to_id, no_reply: false })
+    expect((await L.routeEvent(first)).batch).toBeUndefined()
+    for (let i = 0; i < 100 && items(first.id)[0]?.state !== 'offered'; i++) await Bun.sleep(10)
+    expect(offers.slice(start)).toHaveLength(1)
+    await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: 'first', dids: [items(first.id)[0].id] })
+    await L.__mainEvent({ event: 'Stop', pid, prompt_id: 'first', phase: 'final' })
+    delete state.threads[thread].stop_call_handed  // pre-upgrade state: the first delivery is in the journal
+    const later = ['waiting A', 'waiting B'].map(id => answer(id, { thread, no_reply: false }))
+    for (const d of await Promise.all(later.map(ev => L.routeEvent(ev)))) expect(d).toMatchObject({ target: 'main', batch: true, thread })
+    await L.__main().pump()
+    expect(offers.slice(start)).toHaveLength(1)
+    for (const ev of later) expect(items(ev.id)).toMatchObject([{ state: 'queued', reason: 'batched' }])
+    // Advance the oldest item's wait past the batch window.
+    L.__journal().write('msg', items(later[0].id)[0].id, 'queued', { batched_at: '2000-01-01T00:00:00Z' })
+    await L.__main().pump()
+    expect(offers.slice(start)).toHaveLength(2)
+    for (const ev of later) expect(offers[start + 1]).toContain(ev.text)
+    await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: 'deadline', dids: later.map(ev => items(ev.id)[0].id) })
+    await L.__mainEvent({ event: 'Stop', pid, prompt_id: 'deadline', phase: 'final' })
+  } finally { delete process.env.LANES_WAKE_DECIDE }
+})
+
 test('a peer answer to a closed lane’s call goes to the main', async () => {
   const { reply_to_id, thread } = laneCall(2, 'closed')
   const ev = answer('closed', { reply_to_id })
-  expect(await L.routeEvent(ev)).toMatchObject({ target: 'main', rule: 'closed-thread', thread })
+  const route = await L.routeEvent(ev)
+  expect(route).toMatchObject({ target: 'main', rule: 'closed-thread', thread })
+  expect(route.batch).toBeUndefined()
   expect(items(ev.id)).toHaveLength(1)
   expect(L.__events().mainObs(ev.id)).toEqual([])
+  state.threads[thread].stopped = 'hop limit'   // a lane explicitly closed after a previous stop
+  for (const id of ['closed assignment', 'closed follow-up']) {
+    const next = await L.routeEvent(answer(id, { reply_to_id, no_reply: false }))
+    expect(next).toMatchObject({ target: 'main', thread })
+    expect(next.batch).toBeUndefined()
+  }
+  expect(await L.routeEvent(answer('closed result', { reply_to_id }))).toMatchObject({ target: 'main', thread })
   state.outbound[reply_to_id].thread = null
   const later = answer('closed-fresh-thread', { reply_to_id, thread: 'eve#t-de03' })
   expect(await L.routeEvent(later)).toMatchObject({ target: 'main', thread: later.thread })
@@ -94,17 +176,6 @@ test('a no_reply notice with no thread or reply_to_id stays in the ledger', asyn
   const ev = answer('announcement')
   expect(await L.routeEvent(ev)).toMatchObject({ rule: 'mesh-no-reply', target: 'ledger' })
   expect(items(ev.id)).toHaveLength(0)
-})
-
-test('an answer on a stopped thread reaches the main like an ordinary call, with no further reply owed', async () => {
-  const { thread, reply_to_id } = laneCall(3, 'idle')
-  state.threads[thread].stopped = 'hop limit'
-  const control = await L.routeEvent(answer('ordinary', { no_reply: false, reply_to_id }))
-  expect(control).toMatchObject({ rule: 'closed-thread', target: 'main', thread })
-  const ev = answer('stopped', { reply_to_id })
-  expect(await L.routeEvent(ev)).toEqual(control)
-  expect(L.__events().mainObs(ev.id)).toEqual([])
-  expect(items(ev.id)).toHaveLength(1)
 })
 
 test('a silent notice quoting the main’s call stays in the ledger and gives the main zero items', async () => {

@@ -2577,13 +2577,13 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
         body: JSON.stringify({ text: body, from: INBOX_SELF, ...payload }),
         signal: AbortSignal.timeout(8000),
       })
-      const j = await r.json().catch(() => ({})) as { injected?: boolean; routed?: string; lane?: string; stored?: boolean }
+      const j = await r.json().catch(() => ({})) as { injected?: boolean; routed?: string; batched?: boolean; lane?: string; stored?: boolean }
       if (r.ok && j.injected) {
         if (j.routed === 'ledger') {
           receipt = `send to ${target} FAILED — recorded in its router ledger (no session queued)`
         } else {
           delivery = 'queued'
-          if (j.routed === 'main') receipt = `queued in ${target}'s main conversation`
+          if (j.routed === 'main') receipt = `queued in ${target}'s main conversation${j.batched ? '（已交主線，併批）' : ''}`
           else if (j.routed === 'lane') receipt = `queued in ${target}'s lane ${j.lane || 'queue'}`
           else if (j.stored) receipt = `queued in ${target}'s mailbox (session delivery unconfirmed)`
           else receipt = `accepted by ${target}'s inbox (session delivery unconfirmed)`
@@ -5181,7 +5181,7 @@ async function deliverInboundTaken(body: InboundBody, text: string, opRef: strin
       log('warn', `ring from ${from} NOT delivered: no lanes router to ask (the mailbox tries again later)`)
       return { code: 200, json: { injected: false, error: 'lanes router unreachable: ring not delivered' } }
     }
-    return { code: 200, json: { injected: true, routed: d?.handoff ? 'main' : d?.target ?? 'inbox', lane: d?.lane ?? null, rule: d?.rule ?? 'router-unreachable' } }
+    return { code: 200, json: { injected: true, routed: d?.handoff ? 'main' : d?.target ?? 'inbox', ...(d?.batch ? { batched: true } : {}), lane: d?.lane ?? null, rule: d?.rule ?? 'router-unreachable' } }
   }
   if (ring) {
     log('info', `ring from ${from} dropped: lanes off here (no mail lane to wake; the mailbox stays as it is, the watchdog reminds): ${text.slice(0, 60)}`)

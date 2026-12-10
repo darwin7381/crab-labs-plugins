@@ -175,6 +175,7 @@ export function refsOf(row: Record<string, unknown>, ev: InEvent | null, did: st
  *  target the doing code's */
 function verdictTarget(row: Record<string, unknown>, ctx: Pick<RouteTapCtx, 'main' | 'laneKind'>): string {
   const did = targetOf(row, ctx), v = typeof row.wake_target === 'string' ? row.wake_target : ''
+  if (row.batch && !v.startsWith('held:') && (did === 'main_now' || did === 'main_after_step')) return 'main_after_step:batch'
   if (row.decided_by !== 'new' || !v) return did
   const cls = (t: string) => t.startsWith('main_') ? 'main' : t.startsWith('lane:') ? 'lane' : t
   if (v.startsWith('held:')) return did === 'ledger' || did === 'none' ? did : v

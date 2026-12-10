@@ -39,6 +39,15 @@ const rowOf = (ev: any, rule: string, target: string, x: Record<string, unknown>
 
 // ================================================================== part 1: the mapping
 describe('part 1: one route record → one wake row', () => {
+  test('WO-227: a stopped-thread batch reports its actual destination even while the main is idle', () => {
+    const ev = mesh('mesh-227', 'eve', '再補一件')
+    const row = rowOf(ev, 'closed-thread', 'main', { batch: true, note: '已交主線，併批' })
+    const ctx = { ...ctx0, ev, main: { state: 'idle', offered: false } }
+    for (const verdict of [{}, { decided_by: 'new', wake_target: 'lane:reflex' }])
+      expect(W.wakeItem({ ...row, ...verdict }, ctx, o)).toMatchObject({ target: 'main_after_step:batch', note: '已交主線，併批' })
+    expect(W.wakeItem({ ...row, decided_by: 'new', wake_target: 'held:waiting' }, ctx, o).target).toBe('held:waiting')
+  })
+
   test('WO-157b: an Onsen item\'s kind field names the row\'s source_kind (not the sender\'s roster name); peer_call and a wake field are derived', () => {
     const ev = { ...mesh('mesh-k1', 'eve', '測試排程', { line: 'call' }), item_kind: 'scheduled' }
     expect(W.sourceKindOf({ source: 'mesh', from: 'eve' }, ev, { alertSenders: AS, roster: ROSTER })).toBe('scheduled')

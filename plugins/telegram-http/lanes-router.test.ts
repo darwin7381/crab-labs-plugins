@@ -60,7 +60,8 @@ test('PL6 P18 (C04, H04): the thread-gate row carries the stopped (owner\'s) thr
   expect(told.length).toBe(1); expect(told[0]).toMatchObject({ thread: th, lane: 'router' }); expect(told[0].text).toContain('轉手次數'); expect(told[0].text).toContain('不用回')
   expect((L.__events().get(stopId)!.obligations as any[]).find(o => o.level === 'stop-notice')).toMatchObject({ kind: 'peer', to: 'eve', owner: 'router', state: 'met', by: 'router' })
   const later = await L.routeEvent(mk('eve', '還在嗎', { thread: th, hop: 8, reply_to_id: 'x' }))
-  expect(routing().find(r => r.event === `mesh-rt-${n}`)).toMatchObject({ rule: 'closed-thread', target: 'main', thread: th }); expect(later.note).toContain('already stopped')
+  expect(routing().find(r => r.event === `mesh-rt-${n}`)).toMatchObject({ rule: 'closed-thread', target: 'main', thread: th, note: '已交主線，併批' })
+  expect(later.batch).toBe(true)
   await sleep(50); expect(meshOut.filter(m => m.to === 'eve' && m.no_reply === true).length).toBe(1)   // a message on a stopped thread is not told again
   writeFileSync(GO, 'ok'); await until(() => !L.__runTok(d1.lane!))
 })
