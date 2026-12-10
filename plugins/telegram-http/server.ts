@@ -5259,8 +5259,10 @@ async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
   }
   const kinds: Record<string, string> = { call: 'peer_call', mail: 'peer_mail', schedule: 'scheduled', keepwarm: 'wd_keepwarm' }
   if (row.call_id != null) payload.call_id = row.call_id
+  const refs = Object.fromEntries(row.refs.map(r => [r.kind, r.value]))
+  if (row.kind === 'mail' && refs.mail) refs.conversation ??= refs.mail
   const result = await deliverPulled({ seq: row.number, kind: kinds[row.kind] ?? row.kind, sender: row.from, relay: row.relay,
-    dedupe: 'item:' + row.id, refs: Object.fromEntries(row.refs.map(r => [r.kind, r.value])), payload }, false, item)
+    dedupe: 'item:' + row.id, refs, payload }, false, item)
   if (result === 'later') throw new Error('peer delivery did not reach the router for ' + row.id)
 }
 async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promise<HandResult> {

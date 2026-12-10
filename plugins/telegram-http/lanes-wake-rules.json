@@ -193,6 +193,14 @@
       "doc": "WO-181 (Chiron 06:19Z): Onsen's item of a mention for this agent (kind mention, only a post_id; one while it is not taken) goes to the main batched: it never wakes the main alone, it rides the next delivery to the main (the mention block rides that delivery: lanes-main.ts, LANES_MENTION_CARDS), and after LANES_DEFER_MAX_WAIT_S (the decision cards' 45 minutes) it leads one delivery for the batch. No timer of its own."
     },
     {
+      "id": "mail-call-reply",
+      "when": { "kind": ["peer_mail"], "sub": ["call_reply"], "owner": "any", "urgency": ["interrupt", "ordered", "state"] },
+      "to": "owner",
+      "map": "main",
+      "replaces": ["owner-mail-main and mail for an answer to an open call"],
+      "doc": "A mail answering an open call wakes the line that asked, including when the sender requires no reply."
+    },
+    {
       "id": "owner-mail-main",
       "when": {
         "kind": [

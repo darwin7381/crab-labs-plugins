@@ -13,7 +13,7 @@ export type InboxItem = {
 /** Only references travel in the M1 and lane journals. A waiting reference owns no claim. */
 export type ItemRef = {
   onsen_item_id: string; onsen_version: number; kind: string; from: string; deadline?: string; main?: true
-  note?: string; reason?: string; half_done?: true; conversation?: string; from_kind?: MemberKind | null; mail_id?: string
+  note?: string; reason?: string; half_done?: true; conversation?: string; from_kind?: MemberKind | null; mail_id?: string; mail_call_reply?: true
 }
 export function itemRef(it: InboxItem, kind = it.from_kind): ItemRef {
   const note = it.events?.findLast(e => e.kind === 'reassigned')?.note

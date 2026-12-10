@@ -1138,6 +1138,12 @@ export type ThreadKeyRes = { thread: string | null; key_kind: KeyKind; key: stri
 /** WO-164 point 1: threadKeyOf over the router's tables. `kind` = the item's kind as decideWake reads it */
 function resolveThread(ev: InEvent, kind: string): ThreadKeyRes {
   const from = String(ev.from ?? '').toLowerCase()
+  if (ev.mail_call) {
+    const sent = S.outbound[ev.mail_call]
+    const t = ensureThread(sent.thread ?? newThreadId(), sent.owner, from, 0)
+    sent.thread = t.id
+    return { thread: t.id, ...keyOfThread(t, true), via: 'reply_to' }
+  }
   const r = threadKeyOf({ id: ev.id, source: ev.meta?.from_kind ? 'telegram' : ev.source, kind, refs: ev.refs, thread: ev.thread, reply_to_id: ev.reply_to_id, btcc_msg_id: ev.btcc_msg_id,
     chat: ev.meta?.chat_id, topic: ev.message_thread_id, reply_to_message_id: ev.reply_to_message_id }, {
     callThread: th => {
@@ -1146,7 +1152,7 @@ function resolveThread(ev: InEvent, kind: string): ThreadKeyRes {
       return t.peer && t.peer !== ev.from ? null : (t.alias_of ?? t.id)             // only the thread's peer may speak in it (ID1/MR3)
     },
     replyThread: id => {
-      const o = S.outbound[id]
+      const o = !peerMail(ev) && S.outbound[id]
       if (o) {
         // our send it quotes: its thread; a send that carried none (the main's call) gets one now, its sender's
         if (!o.thread) { const t = ensureThread(newThreadId(), o.owner, ev.source === 'mesh' ? from : null, 1); keyOfThread(t, true); o.thread = t.id }
@@ -1515,6 +1521,8 @@ export type InEvent = {
   meta: Record<string, string>; notif: Notif
   verified?: boolean; thread?: string; hop?: number; lane_marker?: string
   reply_to_id?: string; btcc_msg_id?: string; local_msg_id?: boolean; no_reply?: boolean
+  /** Local outbound call key after validating the mail's reply link. */
+  mail_call?: string
   reply_to_message_id?: string; message_thread_id?: string; reply_to_text?: string
   synthetic?: string
   /** WO-157: what the sender wrote as fields (never in the meta the session reads): the item's kind (an Onsen item's `kind`, WO-147 names) and how
@@ -1638,9 +1646,39 @@ function rememberOutbound(msgId: string | number | undefined, callId: string | u
   const key = msgId != null ? String(msgId) : callId ? `call:${callId}` : null
   if (key) S.outbound[key] = { ...S.outbound[key], ...sent, ...(callId ? { callId } : {}) }
 }
+const peerMail = (ev: InEvent): boolean => ev.source === 'mesh' && (ev.line === 'mail' || ev.item_kind === 'peer_mail')
+const mailReceiptId = (ev: InEvent): string => `mail-${ev.onsen_items?.[0]?.mail_id ?? ev.btcc_msg_id ?? ev.id}`
+
+function outboundKey(ref: string | undefined): string | undefined {
+  const key = ref?.replace(/^mesh-/, '')
+  if (!key || !/^(call:)?[1-9]\d{0,17}$/.test(key)) return
+  if (S.outbound[key]) return key
+  if (key.startsWith('call:')) return Object.keys(S.outbound).find(k => S.outbound[k].callId === key.slice(5))
+}
+
+/** Mail ids and comms ids can have the same digits. Only a call-tagged conversation or an explicit reply is a candidate. */
+function mailReplyKey(ev: InEvent): string | undefined {
+  if (!peerMail(ev) || !ev.verified || ev.wake || ev.urgency === 'silent') return
+  const conversation = ev.refs?.conversation ?? ''
+  const tagged = /^(mesh-|call:)[1-9]\d{0,17}$/.test(conversation)
+  if (!tagged && conversation && threadByKey('mail', conversation)) return
+  const key = outboundKey(tagged ? conversation : ev.reply_to_id)
+  const o = key ? S.outbound[key] : null
+  if (!o || o.awaiting === false || (o.answer && o.answer !== mailReceiptId(ev))) return
+  const t = o.thread ? S.threads[o.thread] : undefined
+  const peer = o.peer ?? t?.peer
+  if (peer && peer.toLowerCase() !== ev.from.toLowerCase()) return
+  if (t?.state === 'closed' || t?.stopped || (o.owner !== 'main' && (!S.lanes[o.owner] || S.lanes[o.owner].status === 'closed'))) return
+  return key
+}
+
 
 type ThreadOwner = { owner: string; thread: string | null; via: string; cls?: string }
 function threadOwnerFor(ev: InEvent): ThreadOwner | null {
+  if (ev.mail_call) {
+    const o = S.outbound[ev.mail_call]
+    return { owner: o.owner, thread: o.thread, via: 'reply_to', cls: o.cls }
+  }
   if (ev.meta?.from_kind === 'agent') {
     const owner = (ev.reply_to_message_id && S.botmsgs[ev.reply_to_message_id]) || (ev.message_thread_id && S.topics[ev.message_thread_id])
     const lane = owner && S.lanes[owner]
@@ -1652,7 +1690,7 @@ function threadOwnerFor(ev: InEvent): ThreadOwner | null {
     const o = ev.reply_to_id ? S.outbound[ev.reply_to_id] : undefined
     return { owner: t.lane!, thread: t.id, via: 'thread', cls: o?.cls ?? t.ask_cls }
   }
-  if (ev.reply_to_id && S.outbound[ev.reply_to_id]) {
+  if (!peerMail(ev) && ev.reply_to_id && S.outbound[ev.reply_to_id]) {
     const o = S.outbound[ev.reply_to_id]
     return { owner: o.owner, thread: o.thread, via: 'reply_to', cls: o.cls }
   }
@@ -1800,7 +1838,7 @@ function wakeStateOf(ev: InEvent | null, extra: Partial<WakeState> = {}): WakeSt
       }
     }
   }
-  if (ev && st.owner === undefined) st.owner = ev.tkey ? tkeyOwner(ev.tkey) : convOwnerOf(ev)     // WO-164: the owner of the item's thread
+  if (ev && st.owner === undefined) st.owner = ev.tkey && !ev.mail_call ? tkeyOwner(ev.tkey) : convOwnerOf(ev)     // WO-164: the owner of the item's thread
   if (S?.master_off) st.lanes_off = true
   return st
 }
@@ -1822,7 +1860,7 @@ function wakeItemOf(ev: InEvent, cfg: RouterCfg): WakeItem {
   // watchdog's STALL through BTCC, a program's notice too), so it is derived like an item with no kind; a wake-up field (wake=…) wins over any kind
   const sent = ev.item_kind && ev.item_kind !== 'peer_call' && !ev.wake && (WAKE_KINDS as readonly string[]).includes(ev.item_kind) ? ev.item_kind : null
   const kind = sent ?? sourceKindOf({ source: ev.source, from: ev.from }, ev, { alertSenders: cfg.alert_senders ?? [], roster: kindRoster })
-  const sub = ev.source === 'mail' ? (ev.kind === 'mail_decision' ? 'decision' : ev.kind === 'mail_due' ? 'due' : String(ev.kind ?? '')) : undefined
+  const sub = ev.mail_call ? 'call_reply' : ev.source === 'mail' ? (ev.kind === 'mail_decision' ? 'decision' : ev.kind === 'mail_due' ? 'due' : String(ev.kind ?? '')) : undefined
   return { kind, ...(ev.urgency ? { urgency: ev.urgency } : {}), ...(ev.no_reply ? { no_reply: true } : {}), sender: ev.from, ...(sub ? { sub } : {}),
     ...(ev.source === 'mesh' && ev.verified !== true ? { unverified: true } : {}),
     refs: { event_id: ev.id, ...(ev.thread ? { thread: ev.thread } : {}), ...(ev.reply_to_id ? { reply_to: ev.reply_to_id } : {}),
@@ -1846,7 +1884,7 @@ function ruleForVerdict(v: WakeVerdict, ev: InEvent, item: WakeItem, st: WakeSta
   if (dest === 'ledger') return { id, match: {}, to: 'ledger', trigger: 'no_reply' }
   // WO-164: a mail on the main's thread, batched (owner-mail-main); WO-181: a mention item (mention). Any rule whose map is `batch` is (the table says it)
   if (batchRule(v.rule, cfg)) return { id, match: {}, to: 'main', batch: true }
-  const byOwner = v.rule === 'owner' || v.rule === 'owner-rest' || v.rule === 'joey-owner' || (v.origin.startsWith('legacy:') && st.owner && dest === `lane:${st.owner}`)
+  const byOwner = v.rule === 'mail-call-reply' || v.rule === 'owner' || v.rule === 'owner-rest' || v.rule === 'joey-owner' || (v.origin.startsWith('legacy:') && st.owner && dest === `lane:${st.owner}`)
   if (byOwner && ev.source === 'telegram') return { id, match: {}, to: ev.reply_to_message_id && S.botmsgs[ev.reply_to_message_id] ? 'quoted_lane' : 'topic_worker', trigger: 'joey' }
   if (byOwner && st.owner && (ev.tkey?.thread || ev.tkey?.lane)) {
     // WO-164: an alert of an incident a lane owns goes through the alert path (its repeat gate and the incident merge, keyed by the field); a thread the
@@ -1903,15 +1941,49 @@ function recordOnlyRow(ev: InEvent, v: WakeVerdict): Decision {
   return d
 }
 
-/** Router: rules from router.json, in order, first match wins. No model call. */
+/** Two mails may arrive on the same open call while the first is being screened or dispatched. */
+const routingMailCalls = new Map<string, Promise<Decision>>()
 export async function routeEvent(ev: InEvent): Promise<Decision> {
   // A v2 sender quotes an ordinary BTCC message as mesh-N so Core cannot file it as a Call result.
   // The outbound/inbound maps and flood exemptions in both router versions use the decimal key.
   if (ev.source === 'mesh' && ev.reply_to_id && /^mesh-[1-9]\d{0,17}$/.test(ev.reply_to_id))
     ev.reply_to_id = ev.reply_to_id.slice(5)
-  if (ev.onsen_items?.some(r => r.main)) {
-    return routeMainItem(ev)
+  const key = D.role === 'tg' && S ? mailReplyKey(ev) : undefined
+  if (key) {
+    while (routingMailCalls.has(key)) await routingMailCalls.get(key)!.catch(() => {})
   }
+  ev.mail_call = key && mailReplyKey(ev)
+  const delivery = routeResolvedEvent(ev)
+  if (key) routingMailCalls.set(key, delivery)
+  try {
+    const d = await delivery
+    if (D.role === 'tg' && S && ev.source === 'mesh' && ev.verified && ev.urgency !== 'silent' && d.target !== 'ledger') {
+      const reply = peerMail(ev) ? ev.mail_call : outboundKey(ev.reply_to_id) ?? (ev.answers_call ? outboundKey('call:' + ev.answers_call) : undefined)
+      const sent = reply ? S.outbound[reply] : undefined
+      if (sent && !sent.answer && (!sent.peer || sent.peer === ev.from.toLowerCase())) {
+        sent.answer = peerMail(ev) ? mailReceiptId(ev) : ev.id
+        saveState()
+      }
+    }
+    return d
+  } finally { if (key) routingMailCalls.delete(key) }
+}
+
+async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
+  if (ev.mail_call) {
+    const sent = S.outbound[ev.mail_call]
+    if (!ev.onsen_items?.length && sent.answer === mailReceiptId(ev)) {
+      return { rule: 'mail-call-reply', target: sent.owner === 'main' ? 'main' : 'lane', ...(sent.owner !== 'main' ? { lane: sent.owner } : {}), thread: sent.thread ?? undefined }
+    }
+    for (const ref of ev.onsen_items ?? []) if (ref.mail_id) ref.mail_call_reply = true
+    ev.reply_to_id = ev.mail_call
+    ev.meta = { ...ev.meta, reply_to_id: ev.mail_call }
+    if (ev.notif) {
+      const p = ev.notif.params as { content?: string; meta?: Record<string, string> }
+      ev.notif = { ...ev.notif, params: { ...p, meta: { ...p?.meta, reply_to_id: ev.mail_call } } }
+    }
+  }
+  if (ev.onsen_items?.some(r => r.main)) return routeMainItem(ev)
   if (ev.onsen_items?.length) ev.id = itemEventId(ev.onsen_items[0]!)
   const cfg = routerCfg()
   // lanes-topics (item 2): where Joey's message is (a topic, or outside topics): a reply to it goes there (targetTopic)
@@ -2004,6 +2076,8 @@ export async function routeEvent(ev: InEvent): Promise<Decision> {
     d = await applyRule(ruleForVerdict(decided.v, ev, decided.item, decided.st, cfg), ev)
     if (ev.tkey && d.rule !== 'closed-thread') bindThread(ev, d, String(decided.item.kind))
     d.rule = wakeRuleTag(decided.v, d.rule)              // WO-164: the item is on its thread (key, owner, newest item)
+  } else if (ev.mail_call) {
+    d = await applyRule({ id: 'mail-call-reply', match: {}, to: 'thread_owner', trigger: 'thread' }, ev)
   } else if (ev.source === 'telegram' && !ev.synthetic && main?.wallDelivery().active) {
     d = { rule: 'person-wall', target: 'main' }
   } else {
@@ -2866,7 +2940,7 @@ export function effectiveClass(trigger: string, askedCls: string | undefined | n
 
 function toThreadOwner(ev: InEvent, o: ThreadOwner, base: Pick<Decision, 'rule' | 'thread'>): Decision {
   const t = o.thread ? S.threads[o.thread] ?? null : null
-  const gate = threadGate(t, ev)
+  const gate = ev.mail_call ? null : threadGate(t, ev)
   if (gate) return stopThread(ev, t, gate, o.owner)
   if (o.owner === 'main') {
     const thread = o.thread ?? base.thread

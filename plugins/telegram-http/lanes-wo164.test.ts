@@ -30,7 +30,7 @@ let member: string = 'idle'
 const status = () => ({ state: member, detail: {} })
 L.lanesInit({ role: 'tg', agent: AGENT, workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false,
   notifySession: async () => true, streamOpen: () => true,
-  registryNames: () => ['chiron', 'eve'], sendBot: async () => 1, joeyChatId: () => '1828', mainStatus: status } as any)
+  registryNames: () => ['chiron', 'eve', 'kot'], sendBot: async () => 1, joeyChatId: () => '1828', mainStatus: status } as any)
 L.__setMainConnected('mcp-main')
 const meshed: any[] = []
 L.__setMeshSend(async b => { meshed.push(b); return { msgId: 96000 + meshed.length, text: `sent to ${b.to}`, delivered: true } })
@@ -190,7 +190,7 @@ test('Chiron 16:50Z (9): a mail\'s key is refs.conversation, always: a lane\'s n
   const lane = `${AGENT}.reflex.99`, thread = `${AGENT}#t-990099`
   st.lanes[lane] = { id: lane, kind: 'reflex', n: 99, session_id: 's99', thread, status: 'idle', created: '', last: new Date().toISOString(), transcript: join(dir, 'l99.jsonl'), runs: 1, tokens_in: 0, tokens_out: 0 } as any
   st.threads[thread] = { id: thread, lane, peer: null, hops: 0, tokens: 0, created: '', last: '' } as any
-  const ev: any = mesh('chiron', '週報的格式？')
+  const ev: any = mesh('eve', '請向 Chiron 確認週報格式。')
   L.__putQueue({ ev, lane, state: 'leased', lease_until: 0, attempts: 1, priority: 1, enqueued: '' })
   const tok = { runId: `${lane}.r1`, lane, evId: ev.id, closers: [], critical: false, trigger: 'peer', cls: 'peer', escalated: false, pushed: false }
   const k = meshed.length
@@ -348,25 +348,43 @@ test('switch off for the agent: no thread keys (the old rules; nothing told to O
   } finally { process.env.LANES_WAKE_DECIDE = `someone-else,${AGENT}` }
 })
 
-test('WO-227 #6: compare a linked delivery to a separate no_reply mail after the 00:43Z assignment (KOT #206588)', async () => {
-  const req = '34050'
-  st.outbound[req] = { owner: 'main', thread: null }
-  const mail = (id: string, fields: object, text = '收到交辦，預計 08:00 交件，目前還在核對。') => mesh('kot', text, {
-    id: 'mesh-' + id, btcc_msg_id: id, no_reply: true, line: 'mail', item_kind: 'peer_mail',
-    meta: { ts: '2026-12-10T00:44:00Z' }, ...fields,
+test('WO-227: a verified answer wakes the asking lane only while its call is open', async () => {
+  const start = await L.routeEvent(mesh('kot', '請查另一筆交易', { item_kind: 'peer_call' }))
+  const lane = st.lanes[start.lane!]
+  expect(lane.kind).toBe('reflex')
+  const req = '34051', ref = { conversation: `mesh-${req}` }
+  st.outbound[req] = { owner: lane.id, thread: lane.thread, peer: 'kot', awaiting: true }
+  const mail = (id: string, from = 'kot', fields: object = {}) => mesh(from, '無需動作，核對後淨額為 25。', {
+    id: 'mesh-' + id, btcc_msg_id: id, no_reply: true, line: 'mail', item_kind: 'peer_mail', refs: ref, ...fields,
   })
-  const linked = await L.routeEvent(mail('220001', { reply_to_id: req }))
-  expect(linked.target).toBe('main')
-  expect(L.__main().items(r => r.event === 'mesh-220001')).toHaveLength(1)
-  const separate = await L.routeEvent(mail('206588', {}))
-  expect(separate.target).toBe('lane')
-  expect(st.lanes[separate.lane!].kind).toBe('mail')
-  expect(L.__main().items(r => r.event === 'mesh-206588')).toHaveLength(0)
-  const completed = await L.routeEvent(mail('220004', {}, '已完成核對，結果見附表。'))
-  expect(completed.target).toBe('lane')
-  expect(st.lanes[completed.lane!].kind).toBe('mail')
-  // A reply on the conversation of an assignment the main mailed also follows its owner.
-  L.__mainMailThread('220002')
-  const conversation = await L.routeEvent(mail('220003', { refs: { conversation: '220002' } }))
-  expect(conversation).toMatchObject({ target: 'main', batch: true })
+  const wrong = await L.routeEvent(mail('220000', 'eve'))
+  expect(st.lanes[wrong.lane!].kind).toBe('mail')
+  expect(st.outbound[req].answer).toBeUndefined()
+  const [linked, later] = await Promise.all([L.routeEvent(mail('220001')), L.routeEvent(mail('220002'))])
+  expect(linked).toMatchObject({ target: 'lane', lane: lane.id, thread: lane.thread })
+  expect(st.outbound[req].answer).toBe('mail-220001')
+  expect(L.__events().get('mesh-220001')?.obligations?.some(o => o.kind === 'peer')).toBe(false)
+  expect(st.lanes[later.lane!].kind).toBe('mail')
+  for (const ev of [mail('220003', 'kot', { refs: {} }), mail('220004', 'kot', { refs: { conversation: req } })]) {
+    const separate = await L.routeEvent(ev)
+    expect(st.lanes[separate.lane!].kind).toBe('mail')
+  }
+  // The numeric reply_to shape also works without a conversation, including on pre-upgrade outbound rows.
+  st.outbound['34052'] = { owner: 'main', thread: null }
+  const plain = await L.routeEvent(mail('220007', 'kot', { refs: {}, no_reply: false, reply_to_id: '34052' }))
+  expect(plain).toMatchObject({ target: 'main', rule: 'wake:mail-call-reply' })
+  expect(plain.batch).toBeUndefined()
+  for (const [n, sent] of [
+    ['34053', { owner: 'main', thread: null, awaiting: false }],
+    ['34054', { owner: 'main', thread: 'closed-mail-call' }],
+  ] as const) {
+    st.threads['closed-mail-call'] = { id: 'closed-mail-call', lane: 'main', state: 'closed', peer: 'kot', hops: 1, tokens: 0, created: '', last: '' }
+    st.outbound[n] = sent
+    const unlinked = await L.routeEvent(mail('23' + n, 'kot', { refs: {}, reply_to_id: n }))
+    expect(st.lanes[unlinked.lane!].kind).toBe('mail')
+    expect(st.threads['closed-mail-call'].state).toBe('closed')
+  }
+  // Ordinary replies on the conversation of a mail the main sent still use mailbox batching.
+  L.__mainMailThread('220005')
+  expect(await L.routeEvent(mail('220006', 'kot', { refs: { conversation: '220005' } }))).toMatchObject({ target: 'main', batch: true })
 })
