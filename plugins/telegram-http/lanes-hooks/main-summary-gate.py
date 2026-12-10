@@ -436,6 +436,26 @@ DIGEST_Q = {'relay': {'type': 'noul', 'instructions': 'Does `reply` report items
                                             'for news or what happened), or the reply mentions no `digest` item'}}}
 
 
+def digest_quotes(reply, hits):
+    """Locate the already-recorded overlaps in the author's text, keeping punctuation and internal spacing."""
+    evidence = [t for _, _, t in hits]
+    sentences, start = [], 0
+    for end in re.finditer(r'''(?:[。！？!?]+|\.(?=\s|$|[」』”’"]))[」』”’"）)]*|\n+|\Z''', reply):
+        sentence = reply[start:end.end()].strip()
+        start = end.end()
+        if not sentence:
+            continue
+        norm = _norm(sentence)
+        if any(any(i in sentence for i in t['ids']) or (t['verbatim'] and t['verbatim'] in norm)
+               or any((tok in norm if CJK_RUN.fullmatch(tok) else tok.lower() in sentence.lower()) for tok in t['tokens'])
+               for t in evidence):
+            sentences.append(sentence)
+    if sentences:
+        return '回覆中對到摘要的原句：\n' + '\n'.join(f'• 「{s}」' for s in sentences)
+    # A normalized overlap can span a line break. Preserve the checked passage in that case.
+    return '命中跨句或無法單獨定位，送檢的回覆原文：\n' + reply
+
+
 def digest_relay_check(p, reply, d, turn):
     """T3-R #8: the deny reason for a reply to Joey that relays digest items his message did not ask about, or ''."""
     if not DIGEST_CHECK or not reply.strip():
@@ -504,7 +524,7 @@ def digest_relay_check(p, reply, d, turn):
         return ''
     log(decision='sent_back', p=pr, ms=ms, code=code)
     names = '\n'.join(f"• {h[1]}" + (f"（你寫到 {'、'.join((h[2]['ids'] + ([h[2]['verbatim']] if h[2]['verbatim'] else []))[:3])}）" if h[2]['ids'] or h[2]['verbatim'] else '') for h in hits[:6])
-    return ('這則回覆先不送：這一輪 Joey 的訊息前面附了車道摘要，你的回覆把其中他沒問到的事也轉述給他了。可能是這幾件：\n' + names + '\n'
+    return ('這則回覆先不送：這一輪 Joey 的訊息前面附了車道摘要，你的回覆把其中他沒問到的事也轉述給他了。\n' + digest_quotes(reply, hits) + '\n可能是這幾件：\n' + names + '\n'
             '車道摘要是給你知道的，不是要你轉告 Joey：那些事車道已經處理，或已經直接通知過他。只回答他問的，把他沒問到的拿掉再送一次。'
             '如果他其實問到了（例如問「有什麼新消息」），照原樣再送一次即可。（這一次會照你寫的送出。）')
 

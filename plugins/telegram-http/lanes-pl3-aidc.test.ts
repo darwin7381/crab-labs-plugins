@@ -111,6 +111,20 @@ test('T3-R #8: a reply that relays a digest item Joey did not ask about is sent 
   expect((await gate(s, '備份沒事。順帶一提 mock-api p95 2600ms 那次已經排了 11:09 再查。')).decision).toBe('deny')
 })
 
+test('WO-227 item 10: the digest refusal quotes the complete matching sentence from the reply', async () => {
+  fresh(0.80)
+  const s = setup(carried('版本是哪一版？', [ITEM_BACKUP]))
+  const matched = '另外，備份 A-1103  重跑了兩次才恢復！'
+  const reply = '版本是 v1.8.3。' + matched + '晚點再聊。'
+  const result = await gate(s, reply)
+  expect(result.decision).toBe('deny')
+  expect(result.reason).toContain('• 「' + matched + '」')
+  expect(result.reason).not.toContain('版本是 v1.8.3')
+  expect(result.reason).not.toContain('晚點再聊')
+  expect((await gate(s, reply)).reason).toBeNull()
+  expect(relayCalls()).toHaveLength(1)
+})
+
 test('A06 / C03: Joey asked about it ("剛剛那個延遲是怎樣？", "有什麼新消息？"): Jev says asked, the reply citing the lane\'s finding goes out', async () => {
   fresh(0.08)
   const s = setup(carried('剛剛那個延遲是怎樣？順便把 mock-api 重啟一下。', [ITEM_P95]))
