@@ -542,7 +542,7 @@ def digest_relay_check(p, reply, d, turn):
         return ''
     log(decision='sent_back', p=pr, ms=ms, code=code)
     names = '、'.join(list(dict.fromkeys(label for _, label, _ in hits))[:6])
-    return ('這則回覆先不送。檢查判定回覆向 Joey 轉述了摘要裡他沒問到的事。\n' + digest_quotes(reply, hits, state, rd) + '\n相關摘要：' + names + '\n'
+    return ('這則回覆先不送。檢查判定回覆向 Joey 轉述了摘要裡他沒問到的事。\n' + digest_quotes(reply, hits, state, rd) + '\n相關摘要：\n' + names + '\n'
             '車道摘要是給你知道的，不是要你轉告 Joey：那些事車道已經處理，或已經直接通知過他。只回答他問的，把他沒問到的拿掉再送一次。'
             '如果他其實問到了（例如問「有什麼新消息」），照原樣再送一次即可。（這一次會照你寫的送出。）')
 

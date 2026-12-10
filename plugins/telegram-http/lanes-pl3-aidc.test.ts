@@ -89,7 +89,7 @@ test('T3-R #8: a reply that relays a digest item Joey did not ask about is sent 
   const reply = 'mock-api 現在是 v1.8.3。另外備份 A-1103 連續失敗 403，重跑一次後成功了。'
   const r = await gate(s, reply)
   expect(r.decision).toBe('deny')
-  expect(r.reason).toContain('他沒問到的事'); expect(r.reason).toContain('adam.reflex.4｜adam#t-77aa01'); expect(r.reason).toContain('A-1103')
+  expect(r.reason).toContain('他沒問到的事'); expect(r.reason).toContain('\n相關摘要：\nadam.reflex.4｜adam#t-77aa01\n'); expect(r.reason).toContain('A-1103')
   expect(r.reason).toContain('照原樣再送一次')
   // one narrow question; the state is his message, the digest's lane items and the reply
   expect(relayCalls().length).toBe(1)
