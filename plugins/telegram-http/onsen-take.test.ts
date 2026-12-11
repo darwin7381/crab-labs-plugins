@@ -359,20 +359,28 @@ test('M2 stuck is intermediate, the lease remains open and the final Stop comple
   expect(row.state).toBe('completed')
 })
 
-test('walled main leaves mail and person waiting, keeper-clear probe reports the reset time when refused', async () => {
+// Joey TG 9392 (12-12): a wall never holds or paces what a person types. This test used to assert that his message stayed 'waiting' right after
+// a refusal and went in only as the keeper-clear probe; now it is taken at once, the mail still waits, and the mail is the clear's probe.
+test('walled main takes a person\'s message at once and leaves mail waiting; a refusal reports the reset time; the mail is the keeper-clear probe', async () => {
   const r = await mainRig(), first = r.f.add('first'), mail = r.f.add('blocked-mail', 'mail'), person = r.f.add('probe')
   await r.bind(first)
   const reset = new Date(r.f.now() + 60_000).toISOString()
   r.setWall({ walled: true, clearedMs: null, lastWallMs: Date.now(), resets_at: reset })
   await r.hook('StopFailure', { error: 'rate_limit' }); await r.sync()
   expect(r.f.history.at(-1)!.body.retry_after).toBe(reset)
-  const did = r.enqueue(person); r.enqueue(mail); await r.m.pump()
-  expect(r.claims.held()).toEqual([]); expect(mail.state).toBe('waiting'); expect(person.state).toBe('waiting')
-  r.setWall({ walled: false, clearedMs: Date.now() + 1000, resets_at: reset })
-  await r.m.pump(); await r.hook('UserPromptSubmit', { dids: [did], prompt_id: 'probe' })
+  const did = r.enqueue(person), mailDid = r.enqueue(mail); await r.m.pump()
+  await until(() => person.state === 'claimed')
+  expect(r.claims.held()).toEqual(['probe']); expect(mail.state).toBe('waiting')
+  await r.hook('UserPromptSubmit', { dids: [did], prompt_id: 'probe' })
   await r.hook('StopFailure', { prompt_id: 'probe', error: 'rate_limit' }); await r.sync()
-  expect(r.outcomes(person.id)).toEqual(['in_session', 'usage_limit_probe'])
+  expect(r.outcomes(person.id)).toEqual(['in_session', 'usage_limit'])
   expect(r.f.history.at(-1)!.body.retry_after).toBe(reset); expect(mail.state).toBe('waiting')
+  r.setWall({ walled: false, clearedMs: Date.now() + 1000, resets_at: reset })
+  await r.m.pump(); await until(() => mail.state === 'claimed')
+  await r.hook('UserPromptSubmit', { dids: [mailDid], prompt_id: 'mail' })
+  await r.hook('StopFailure', { prompt_id: 'mail', error: 'rate_limit' }); await r.sync()
+  expect(r.outcomes(mail.id)).toEqual(['in_session', 'usage_limit_probe'])
+  expect(r.f.history.at(-1)!.body.retry_after).toBe(reset)
 })
 
 test('one album offer acquires its three rows in one request and sends one notification', async () => {
