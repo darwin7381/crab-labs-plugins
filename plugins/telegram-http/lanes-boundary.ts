@@ -529,7 +529,7 @@ export function schedulerAnswerOk(text: unknown): { ok: boolean; already?: boole
   if (/^(?:complete|ack) run \S+ failed: /.test(t) || t === 'BTCC_API_BASE not set' || t === 'no scheduler') return { ok: false }
   return { ok: true }
 }
-function receiptObject(text: string): Record<string, any> | undefined {
+function receiptObject(text: string): Record<string, unknown> | undefined {
   if (text.startsWith('{')) try { return JSON.parse(text) } catch {}
 }
 
@@ -546,16 +546,21 @@ export function receiptCliAnswer(response: unknown, exitCode?: number, toolError
   const failed = { ok: false, text: text.slice(0, 200) || 'btcc-receipt produced no output' }
   if (!text || text === 'null' || shell?.interrupted || shell?.timed_out) return failed
 
+  const http = text.match(/^[ \t]*(?:btcc-receipt:[ \t]+)?HTTP[ \t]+([45]\d{2})\b([^\n]*)/im)
+  if (http) {
+    const body = http[2].trim() || text.slice(http.index! + http[0].length).trim()
+    const reply = receiptObject(body)
+    const completed = reply ? reply.state === 'completed' || /\bis completed\b/i.test(String(reply.detail ?? '')) : /\bis completed\b/i.test(body.split('\n', 1)[0])
+    return http[1] === '409' && completed ? { ok: true, already: true, text: text.slice(http.index).slice(0, 200) } : failed
+  }
+  if (toolError || shell?.is_error || (status != null && status !== 0)) return failed
+
   // A compound Bash command can print other lines around BTCC's JSON. Parse the reply itself so a note or nested state cannot confirm a run.
   const start = text.search(/^[ \t]*\{/m), end = text.lastIndexOf('}') + 1
   const json = start >= 0 ? text.slice(start, end).trim() : ''
   const reply = receiptObject(json)
   const diagnostics = reply ? text.slice(0, start) + '\n' + text.slice(end) : text
-  const http = text.match(/^[ \t]*(?:btcc-receipt: )?HTTP ([45]\d{2})\b[^\n]*/im)
-  if (http) return http[1] === '409' && ALREADY_COMPLETED.test(http[0])
-    ? { ok: true, already: true, text: http[0].slice(0, 200) } : failed
-  if (toolError || shell?.is_error || (status != null && status !== 0)) return failed
-  if (/^\s*(?:usage:|error:|btcc-receipt(?: complete)?:|timeout\b)|\b(?:command not found|timed out|TimeoutError)\b|:\s*(?:not found|no such file or directory)\b/im.test(diagnostics)) return failed
+  if (/^\s*(?:usage:|error:|btcc-receipt(?: complete)?:|timeout\b)|\b(?:command not found|no such file or directory|timed out|TimeoutError|TimeoutExpired)\b|:\s*not found\b/im.test(diagnostics)) return failed
   if (reply && (reply.ok === false || reply.error || ('state' in reply && reply.state !== 'completed') || (reply.detail && reply.state !== 'completed'))) return failed
   return { ok: status === 0 || reply?.state === 'completed', text: (reply ? json : text).slice(0, 200) }
 }

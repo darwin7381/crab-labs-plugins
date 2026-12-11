@@ -48,8 +48,10 @@ test('PostToolUse: every tool\'s input (strings cut to 3000) and result (text, c
   expect(posted[0]).toMatchObject({ event: 'PostToolUse', session_id: 's1', prompt_id: 'p1', tool_name: 'Bash', tool_response: 'part one, part two', tool_error: true, tool_exit_code: 2 })
   expect(posted[0].tool_input.command.length).toBe(3000); expect(posted[0].tool_input.timeout).toBe(30)
   fresh()
-  await hook(w, { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_response: { stdout: 'receipt sent', stderr: '', exitCode: 0 } })
+  await hook(w, { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'btcc-receipt complete 9389' },
+    tool_response: { stdout: 'x'.repeat(21000), stderr: 'btcc-receipt: HTTP 422 refused', exitCode: 0, content: [{ type: 'text', text: 'ok' }] } })
   expect(posted[0].tool_exit_code).toBe(0)
+  expect(posted[0].tool_response).toStartWith('btcc-receipt: HTTP 422 refused\n')
   fresh()
   await hook(w, { hook_event_name: 'PostToolUse', tool_name: 'Read', tool_input: { file_path: '/a' }, tool_response: 'y'.repeat(25000) })
   expect(posted[0].tool_response.length).toBe(20000); expect(posted[0].tool_error).toBe(false)

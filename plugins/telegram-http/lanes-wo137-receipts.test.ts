@@ -134,6 +134,7 @@ const badOutcome = "usage: btcc-receipt complete [-h] [--outcome {ok,nothing-to-
 test('Hephaestus #207195: Bash must show a successful receipt, including when the shell masks a CLI error', () => {
   const done = '{"state":"completed","outcome":"failed"}'
   for (const output of [badOutcome, 'bash: btcc-receipt: command not found', 'sh: btcc-receipt: not found',
+    "python3: can't open file 'btcc-receipt': [Errno 2] No such file or directory",
     'Command timed out after 30s', 'btcc-receipt: HTTP 422 {"detail":"bad outcome"}', 'btcc-receipt: URLError: timed out',
     '{"ok":false,"error":"unauthorized"}', '{"state":"acked"}', '', '  \n']) {
     expect(B.receiptCliAnswer(output, 0).ok).toBe(false)
@@ -145,6 +146,8 @@ test('Hephaestus #207195: Bash must show a successful receipt, including when th
   expect(B.receiptCliAnswer(JSON.stringify({ stdout: done, stderr: '' })).ok).toBe(true)
   expect(B.receiptCliAnswer(done, 2).ok).toBe(false)
   expect(B.receiptCliAnswer('Exit code 2\n' + done).ok).toBe(false)
+  expect(B.receiptCliAnswer('btcc-receipt: HTTP 409\n{"detail":"run is completed, not completable"}', 1)).toMatchObject({ ok: true, already: true })
+  expect(B.receiptCliAnswer('btcc-receipt: HTTP 409 {"detail":"run is acked","previous":{"state":"completed"}}', 0).ok).toBe(false)
   expect(B.receiptCliAnswer('{"state":"completed",oops}').ok).toBe(false)
   expect(B.receiptCliAnswer('{"previous":{"state":"completed"}}').ok).toBe(false)
 })

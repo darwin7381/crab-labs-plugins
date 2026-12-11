@@ -168,6 +168,10 @@ def main():
                 body['tool_exit_code'] = code
             if result.get('interrupted') or result.get('timed_out'):
                 body['tool_error'] = True
+            if 'btcc-receipt' in str(body['tool_input'].get('command', '')) and ('stdout' in result or 'stderr' in result):
+                # Keep a refusal on stderr even when the hook also supplies display content or very long stdout.
+                streams = (result.get('stderr'), result.get('stdout'))
+                body['tool_response'] = '\n'.join(s for s in streams if isinstance(s, str) and s.strip())[:20000]
     if ev == 'StopFailure':
         body['reason'] = str(p.get('last_assistant_message') or '')[:300]
     if ev == 'SessionEnd':                               # 002v: why it ended (clear: the process goes on with a new session)
