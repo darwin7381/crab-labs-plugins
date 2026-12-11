@@ -1,7 +1,7 @@
 // Onsen step 3, the half Joey sees (WO-145): the three features' parts with fakes (no Telegram, no network, a fake clock where time matters).
 //   switches; SeenReactor (✍ at the main's seen; never a lane's; never over the agent's own; REACTION_INVALID once); DeliveryFacts onSeen;
 //   statusLine / pendingLine (the exact texts); SinceTracker; PendingTracker (Onsen's /pending from the spool's lines); StatusPin (send + pin silently once,
-//   edit on a change ≥ 5 s apart, last value wins, unpinned / deleted → off with a marker file, a restart keeps the message);
+//   edit on a change ≥ 5 s apart, re-pin at most once per day, replace a deleted message, remember a dismissal across restarts);
 //   rewriteFormLinks / withKey / formTitle (query, fragment, markdown, punctuation, timeout) and the record without the key (outboundRecord + redact);
 //   formBodyText / formEchoText; FormInbox (deliver → echo → ack; delivered once across a restart; ack spooled; 404); the spool's form ack line.
 import { test, expect, describe } from 'bun:test'
@@ -10,7 +10,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { OnsenClient, outboundRecord, redactText, type SendCtx } from './onsen-client.ts'
 import { DeliveryFacts, type StatusView } from './onsen-status.ts'
-import { FormInbox, PendingTracker, SeenReactor, SinceTracker, StatusPin, clearStatusOff, formBodyText, formEchoText, formHosts, formTitle, pendingLine,
+import { FormInbox, PendingTracker, SeenReactor, SinceTracker, StatusPin, formBodyText, formEchoText, formHosts, formTitle, pendingLine,
   rewriteFormLinks, statusLine, statusText, switchOn, tpe, withKey, type FormItem, type PinApi } from './onsen-visible.ts'
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -218,7 +218,7 @@ describe('the pinned status message', () => {
       send: async (c, text) => { if (st.sendFail) throw new Error('Forbidden: bot was blocked by the user'); const id = ++next; calls.push(`send ${c} ${id} ${text}`); return id },
       pin: async (c, id) => { calls.push(`pin ${c} ${id}`); if (st.pinFail) throw new Error('Bad Request: not enough rights'); st.pinned.set(c, id) },
       edit: async (c, id, text) => { calls.push(`edit ${c} ${id} ${text}`); if (st.deleted.has(id)) throw new Error('Call to editMessageText failed! (400: Bad Request: message to edit not found)'); if (text === 'SAME') throw new Error('Bad Request: message is not modified') },
-      pinnedId: async c => { calls.push(`getChat ${c}`); return st.pinned.get(c) ?? null },
+      getChat: async c => { calls.push(`getChat ${c}`); const id = st.pinned.get(c); return id == null ? {} : { pinned_message: { message_id: id } } },
     }
     const pin = new StatusPin({ dir, api, log, now: () => clock.t, minEditMs: 5_000, pinCheckMs: 60_000 })
     return { pin, calls, st, dir, clock }
@@ -228,13 +228,13 @@ describe('the pinned status message', () => {
     const calls: string[] = [], at: number[] = []
     const note = (c: string) => { calls.push(c); at.push(Date.now()) }
     const api: PinApi = { send: async (c, t) => { note(`send ${c} 901 ${t}`); return 901 }, pin: async (c, id) => { note(`pin ${c} ${id}`) },
-      edit: async (c, id, t) => { note(`edit ${c} ${id} ${t}`) }, pinnedId: async () => 901 }
+      edit: async (c, id, t) => { note(`edit ${c} ${id} ${t}`) }, getChat: async () => ({ pinned_message: { message_id: 901 } }) }
     return { pin: new StatusPin({ dir: mkdtempSync(join(tmpdir(), 'onsen-vis-pinr-')), api, log, minEditMs: 300 }), calls, at }
   }
   test('WO-197: paused (the agent is a connector, the bridge draws the pin): nothing sent, edited, pinned or checked; what waited is dropped (lab: plutus refused every 5 s after the switch)', async () => {
     const calls: string[] = []; let paused = false
     const api: PinApi = { send: async (c, t) => { calls.push(`send ${c} ${t}`); return 901 }, pin: async (c, id) => { calls.push(`pin ${c} ${id}`) },
-      edit: async (c, id, t) => { calls.push(`edit ${c} ${id} ${t}`) }, pinnedId: async c => { calls.push(`getChat ${c}`); return 901 } }
+      edit: async (c, id, t) => { calls.push(`edit ${c} ${id} ${t}`) }, getChat: async c => { calls.push(`getChat ${c}`); return { pinned_message: { message_id: 901 } } } }
     const pin = new StatusPin({ dir: mkdtempSync(join(tmpdir(), 'onsen-vis-pinp-')), api, log, minEditMs: 300, paused: () => paused })
     pin.update('1828', 'A'); await sleep(50)
     const before = calls.length
@@ -285,41 +285,131 @@ describe('the pinned status message', () => {
     expect(real.at[2]! - real.at[0]!).toBeGreaterThanOrEqual(290)
     expect(real.pin.view()['1828']).toEqual({ message_id: 901, pinned: true, text: 'D' })
   })
-  test('deleted: the edit is refused "not found" → off for that chat (a marker file), nothing more; the marker deleted: a new message', async () => {
-    const { pin, calls, st, dir, clock } = mk()
+  test('deleted: a refused edit waits for the next change, which sends and pins a new message', async () => {
+    const { pin, calls, st, clock } = mk()
     pin.update('1828', 'A'); await flush()
     st.deleted.add(901)
     clock.t += 6_000; pin.update('1828', 'B'); await flush()
-    expect(calls.at(-1)).toBe('edit 1828 901 B')
-    expect(existsSync(pin.offFile('1828'))).toBe(true)
+    expect(calls).toEqual(['send 1828 901 A', 'pin 1828 901', 'edit 1828 901 B'])
     expect(JSON.parse(readFileSync(pin.offFile('1828'), 'utf8'))).toMatchObject({ chat: '1828', why: 'deleted', message_id: 901 })
     const n = calls.length
+    pin.update('1828', 'B'); await flush()
+    expect(calls.length).toBe(n)
     clock.t += 6_000; pin.update('1828', 'C'); await flush()
-    expect(calls.length).toBe(n)
-    // a restart: still off
-    const again = new StatusPin({ dir, api: (pin as any).o.api, log, now: () => clock.t })
+    expect(calls.slice(n)).toEqual(['send 1828 902 C', 'pin 1828 902'])
+    expect(existsSync(pin.offFile('1828'))).toBe(false)
+    const again = new StatusPin(pin.o)
     again.update('1828', 'D'); await flush()
-    expect(calls.length).toBe(n)
-    clearStatusOff(dir, '1828')
-    again.update('1828', 'E'); await flush()
-    expect(calls.slice(n)).toEqual(['send 1828 902 E', 'pin 1828 902'])
+    expect(calls.slice(-2)).toEqual(['getChat 1828', 'edit 1828 902 D'])
   })
-  test('unpinned: checked before an edit at most every 60 s (getChat pinned_message not ours) → off', async () => {
+  test('unpinned: check at most every 60 s, re-pin once per 24 h across restarts, keep editing throughout', async () => {
     const { pin, calls, st, clock } = mk()
     pin.update('1828', 'A'); await flush()
     clock.t += 6_000; pin.update('1828', 'B'); await flush()
     expect(calls.filter(c => c.startsWith('getChat')).length).toBe(0)                  // checked at the send: not again within 60 s
     clock.t += 61_000; pin.update('1828', 'C'); await flush()
     expect(calls.slice(-2)).toEqual(['getChat 1828', 'edit 1828 901 C'])
-    st.pinned.delete('1828')                                                           // Joey unpins it
+    st.pinned.delete('1828')
     clock.t += 30_000; pin.update('1828', 'D'); await flush()
     expect(calls.at(-1)).toBe('edit 1828 901 D')                                      // within 60 s of the last check: not checked yet
     clock.t += 61_000; pin.update('1828', 'E'); await flush()
-    expect(calls.at(-1)).toBe('getChat 1828')                                          // checked: not ours → off, no edit
-    expect(JSON.parse(readFileSync(pin.offFile('1828'), 'utf8'))).toMatchObject({ why: 'unpinned' })
-    st.pinned.set('1828', 5)                                                           // another message pinned: still off
-    clock.t += 61_000; pin.update('1828', 'F'); await flush()
-    expect(calls.at(-1)).toBe('getChat 1828')
+    expect(calls.slice(-3)).toEqual(['getChat 1828', 'pin 1828 901', 'edit 1828 901 E'])
+    const repinnedAt = clock.t
+    const saved = () => JSON.parse(readFileSync(pin.file, 'utf8')).chats['1828']
+    expect(saved()).toMatchObject({ pinned: true, repinned_at: repinnedAt })
+    st.pinned.delete('1828')
+    const restarted = new StatusPin(pin.o)
+    clock.t += 60_000; restarted.update('1828', 'F'); await flush()
+    expect(calls.slice(-2)).toEqual(['getChat 1828', 'edit 1828 901 F'])
+    expect(saved()).toMatchObject({ pinned: false, pin_given_up: true, repinned_at: repinnedAt })
+    const again = new StatusPin(pin.o)
+    clock.t = repinnedAt + 24 * 3600_000 - 60_000; again.update('1828', 'G'); await flush()
+    expect(calls.slice(-2)).toEqual(['getChat 1828', 'edit 1828 901 G'])
+    clock.t += 60_000; again.update('1828', 'H'); await flush()
+    expect(calls.slice(-3)).toEqual(['getChat 1828', 'pin 1828 901', 'edit 1828 901 H'])
+    expect(saved()).toMatchObject({ pinned: true, pin_given_up: false, repinned_at: clock.t })
+    expect(existsSync(pin.offFile('1828'))).toBe(false)
+  })
+  test('another message is pinned: keep editing the original, leave the other pin alone and log its change once', async () => {
+    const { pin, calls, st, clock } = mk()
+    pin.update('1828', 'A'); await flush()
+    st.pinned.set('1828', 5)
+    const before = logs.length
+    clock.t += 60_000; pin.update('1828', 'B'); await flush()
+    clock.t += 60_000; pin.update('1828', 'C'); await flush()
+    expect(calls.slice(2)).toEqual(['getChat 1828', 'edit 1828 901 B', 'getChat 1828', 'edit 1828 901 C'])
+    expect(st.pinned.get('1828')).toBe(5)
+    expect(existsSync(pin.offFile('1828'))).toBe(false)
+    expect(logs.slice(before)).toHaveLength(1)
+  })
+  test('a refused re-pin uses the daily attempt; even after the deadline a newer pin is left alone', async () => {
+    const { pin, calls, st, clock } = mk()
+    pin.update('1828', 'A'); await flush()
+    st.pinned.delete('1828')
+    st.pinFail = true
+    clock.t += 60_000; pin.update('1828', 'B'); await flush()
+    expect(calls.slice(2)).toEqual(['getChat 1828', 'pin 1828 901', 'edit 1828 901 B'])
+    st.pinFail = false
+    clock.t += 60_000; pin.update('1828', 'C'); await flush()
+    st.pinned.set('1828', 5)
+    clock.t += 24 * 3600_000; pin.update('1828', 'D'); await flush()
+    expect(calls.slice(5)).toEqual(['getChat 1828', 'edit 1828 901 C', 'getChat 1828', 'edit 1828 901 D'])
+    st.pinned.delete('1828')
+    clock.t += 60_000; pin.update('1828', 'E'); await flush()
+    expect(calls.slice(-3)).toEqual(['getChat 1828', 'pin 1828 901', 'edit 1828 901 E'])
+  })
+  test('startup removes only the legacy unpinned marker; a legacy deletion recovers on update and a dismissal stays off', async () => {
+    const { dir, pin, calls } = mk()
+    for (const [chat, why] of [['1', 'unpinned'], ['2', 'dismissed'], ['3', 'deleted']] as const) {
+      writeFileSync(pin.offFile(chat), JSON.stringify({ chat, why, message_id: 800 }))
+    }
+    const stale = { message_id: 800, pinned: true, text: 'stale' }
+    writeFileSync(pin.file, JSON.stringify({ chats: { '1': stale, '2': stale, '3': stale } }))
+    const before = logs.length
+    const again = new StatusPin(pin.o)
+    expect(existsSync(pin.offFile('1'))).toBe(false)
+    expect(logs.slice(before)).toHaveLength(1)
+    expect(logs.at(-1)).toContain('chat 1')
+    expect(again.isOff('2')).toBe(true)
+    again.update('1', 'A'); again.update('2', 'B'); await flush()
+    again.update('3', 'C'); await flush()
+    expect(calls).toEqual(['send 1 901 A', 'pin 1 901', 'send 3 902 C', 'pin 3 902'])
+    expect(existsSync(pin.offFile('2'))).toBe(true)
+    expect(existsSync(pin.offFile('3'))).toBe(false)
+  })
+  test('getChat failure leaves the pin alone and the edit goes through; the next check repairs an empty pin', async () => {
+    const { pin, calls, st, clock } = mk()
+    pin.update('1828', 'A'); await flush()
+    st.pinned.delete('1828')
+    const getChat = pin.o.api.getChat
+    pin.o.api.getChat = async () => { throw new Error('getChat unavailable') }
+    clock.t += 60_000; pin.update('1828', 'B'); await flush()
+    expect(calls.slice(2)).toEqual(['edit 1828 901 B'])
+    pin.o.api.getChat = getChat
+    clock.t += 60_000; pin.update('1828', 'C'); await flush()
+    expect(calls.slice(3)).toEqual(['getChat 1828', 'pin 1828 901', 'edit 1828 901 C'])
+  })
+  test('a status change during a refused edit replaces the deleted message with the latest text', async () => {
+    const { pin, calls, clock } = mk()
+    pin.update('1828', 'A'); await flush()
+    const edit = Promise.withResolvers<void>()
+    pin.o.api.edit = () => edit.promise
+    clock.t += 6_000; pin.update('1828', 'B'); pin.update('1828', 'C')
+    edit.reject(new Error('message to edit not found')); await flush()
+    expect(calls.slice(2)).toEqual(['send 1828 902 C', 'pin 1828 902'])
+  })
+  test.each(['current', 'restarted'])('a dismissal by the %s instance survives an in-flight message-not-found response', async instance => {
+    const { pin, calls, clock } = mk()
+    pin.update('1828', 'A'); await flush()
+    const edit = Promise.withResolvers<void>()
+    pin.o.api.edit = () => edit.promise
+    clock.t += 6_000; pin.update('1828', 'B')
+    const receiver = instance === 'current' ? pin : new StatusPin(pin.o)
+    await receiver.dismiss('1828')
+    edit.reject(new Error('message to edit not found')); await flush()
+    new StatusPin(pin.o).update('1828', 'C'); await flush()
+    expect(JSON.parse(readFileSync(pin.offFile('1828'), 'utf8')).why).toBe('dismissed')
+    expect(calls.slice(2)).toEqual([])
   })
   test('a restart keeps the message (edits it, checks the pin first); "not modified" is no failure; a failed pin is tried again', async () => {
     const a = mk()
