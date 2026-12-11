@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { launchedAt } from './channel-bot-control.ts'
@@ -31,8 +31,10 @@ function transcript(start: number, padding: boolean) {
     + launch('one', titles[0]!, at) + pad + launch('two', titles[1]!, at) + launch('three', titles[2]!, at)
 }
 
-for (const [lanes, delivery] of [[true, 'PostToolUse'], [false, 'SessionStart'], [false, 'UserPromptSubmit']] as const) {
-  test('three owner-ended descriptions once across registration and daemon restart, lanes ' + (lanes ? 'on' : 'off') + ', ' + delivery, async () => {
+const deliveries = [[true, 'startup', 'PostToolUse'], [false, 'startup', 'SessionStart'], [false, 'startup', 'UserPromptSubmit'],
+  [true, 'resume', 'UserPromptSubmit'], [false, 'resume', 'PostToolUse']] as const
+for (const [lanes, source, delivery] of deliveries) {
+  test('three owner-ended descriptions once across registration and daemon restart, lanes ' + (lanes ? 'on' : 'off') + ', ' + source + ' to ' + delivery, async () => {
     const root = mkdtempSync(join(tmpdir(), 'restart-note-')), api = startBotApiMock(), sid = randomUUID()
     const main = Bun.spawn(['sleep', '60'])
     const since = launchedAt(main.pid)!
@@ -43,12 +45,12 @@ for (const [lanes, delivery] of [[true, 'PostToolUse'], [false, 'SessionStart'],
       const project = join(d.home, '.claude', 'projects', d.ws.replace(/[^a-zA-Z0-9]/g, '-'))
       const reg = join(d.home, '.claude', 'sessions'), path = join(project, sid + '.jsonl')
       mkdirSync(project, { recursive: true }); mkdirSync(reg, { recursive: true })
-      writeFileSync(path, transcript(since, delivery !== 'SessionStart'))
+      writeFileSync(path, transcript(since, source === 'startup' && delivery !== 'SessionStart'))
       writeFileSync(join(reg, main.pid + '.json'), JSON.stringify({ pid: main.pid, sessionId: sid, cwd: d.ws,
         kind: 'interactive', entrypoint: 'cli', status: 'idle', startedAt: since, procStart: osProcStart(main.pid) }))
       if (lanes) writeFileSync(join(d.ws, '.lanes', 'main-expected'), sid)
       async function hook(event: string, extra: Record<string, string> = {}, pid = main.pid) {
-        const input = { hook_event_name: event, session_id: sid, source: 'startup', transcript_path: path,
+        const input = { hook_event_name: event, session_id: sid, source, transcript_path: path,
           prompt_id: 'p', tool_name: 'Read', ...extra }
         const args = lanes ? ['python3', join(import.meta.dir, 'lanes-hooks/main-hook.py')]
           : ['sh', '-c', JSON.parse(readFileSync(join(import.meta.dir, 'hooks/hooks.json'), 'utf8')).hooks[event][0].hooks[0].command]
@@ -82,7 +84,7 @@ for (const [lanes, delivery] of [[true, 'PostToolUse'], [false, 'SessionStart'],
       expect(JSON.parse(readFileSync(join(d.stateDir, 'main-shell-restart.json'), 'utf8')).announced).toBe(main.pid + '/' + since)
       expect(await hook('SessionStart')).not.toContain('上一個行程')
       expect(await hook('PostToolUse')).not.toContain('上一個行程')
-    } finally { await d?.stop(); main.kill(); await main.exited; api.stop() }
+    } finally { await d?.stop(); main.kill(); await main.exited; api.stop(); rmSync(root, { recursive: true, force: true }) }
   }, 30_000)
 }
 

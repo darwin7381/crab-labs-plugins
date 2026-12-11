@@ -80,7 +80,7 @@ import { MESSAGE_TOOL, MessageTool } from './message-tool.ts'
 import { WatchWork } from './watch-work.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
-import type { MainEvent } from './lanes-main.ts'
+import { SESSION_START_WITH_CONTEXT, type MainEvent } from './lanes-main.ts'
 import { MainShellNotice } from './main-shell-notice.ts'
 import { lastAnswerModel } from './model-transcript.ts'
 import { OpenWorkStop, readOpenTasks, taskListId, TASK_CHECK_RULE } from './lanes-open-work.ts'
@@ -5504,7 +5504,9 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
     if (!INBOX_ONLY && req.method === 'POST' && (u.pathname === '/watch/main-restart' || !Lanes.LANES_ON && u.pathname === '/lanes/main-event')) {
       if (!watchAuthorized(req.socket.remoteAddress, req.headers.authorization, mcpToken)) { res.writeHead(403).end(); return }
       const b = await readJsonBody(req) as MainEvent | undefined
-      const note = !Lanes.LANES_ON && b && !b.sub && ['SessionStart', 'UserPromptSubmit', 'PostToolUse'].includes(b.event)
+      const carriesContext = b?.event === 'SessionStart' ? SESSION_START_WITH_CONTEXT.has(b.source ?? '')
+        : b?.event === 'UserPromptSubmit' || b?.event === 'PostToolUse'
+      const note = !Lanes.LANES_ON && b && !b.sub && carriesContext
         ? restartNote(Number(b.pid), String(b.session_id ?? '')) : ''
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(note ? { additionalContext: note } : {}))
       return

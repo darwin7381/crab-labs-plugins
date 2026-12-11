@@ -123,7 +123,7 @@ def main():
     pid = os.environ.get('CLAUDE_PID') or ''
     if standalone:
         if ev in ('SessionStart', 'UserPromptSubmit', 'PostToolUse') and pid.isdigit() and not p.get('agent_id'):
-            r = post({'event': ev, 'session_id': p.get('session_id'), 'pid': int(pid)}, 2, '/watch/main-restart')
+            r = post({'event': ev, 'source': p.get('source'), 'session_id': p.get('session_id'), 'pid': int(pid)}, 2, '/watch/main-restart')
             if r.get('additionalContext'):
                 out({'hookSpecificOutput': {'hookEventName': ev, 'additionalContext': r['additionalContext']}})
         return

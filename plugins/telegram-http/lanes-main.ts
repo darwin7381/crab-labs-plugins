@@ -45,6 +45,7 @@ export type StopCommand = { from: string; message_id: string }
 export type EndReason = 'asked' | 'killed' | 'exited' | 'replaced'
 /** WO-215: SessionEnd reasons that end a session while its process goes on (Claude Code hooks: /clear, an in-session /resume) */
 const SESSION_SWITCH: ReadonlySet<string> = new Set(['clear', 'resume'])
+export const SESSION_START_WITH_CONTEXT: ReadonlySet<string> = new Set(['startup', 'clear', 'compact'])
 type CutTurn = { at: number; why: string; retry_at?: number; background_agents?: number }
 type UndeliveredNotice = { at: number; items: UndeliveredItem[] }
 
@@ -1339,7 +1340,7 @@ export function createMain(E: MainEnv) {
     for (const r of ended) J().write('main', r.id, 'gone', { wall_since: null, wall_menu: null })
     // lanes-golive: the SessionStart context reaches the conversation on startup, clear and compact; on resume it is all but lost (25 of 334, Chiron's
     // measure), so a resumed main gets the rules on its first prompt instead (UserPromptSubmit)
-    const carried = ['startup', 'clear', 'compact'].includes(String(b.source ?? ''))
+    const carried = SESSION_START_WITH_CONTEXT.has(b.source ?? '')
     J().write('main', id, goesOn ? 'in_turn' : E.streamOpen(pid) ? 'idle' : 'starting', { pid, session_id: sid, transcript_path: b.transcript_path ?? (goesOn ? same!.transcript_path ?? null : null),
       ...(E.openWorkStop || b.task_list_id ? { task_list_id: taskListId(sid, b.task_list_id ?? (previous?.session_id === sid ? previous.task_list_id : undefined)) } : {}),
       source: b.source ?? null, session_ended: null, stop_held: null, ...(goesOn ? {} : { prompt_id: null, tool_open: null, stopped_prompt: null, interrupted_prompt: null, turn_mark: null }), end_reason: null, rules_shown: carried ? sid : null, ...carry,
