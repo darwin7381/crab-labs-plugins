@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs'
+import { closeSync, fstatSync, openSync, realpathSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildUsage, USAGE_BYTES_PER_COMPOSITION, type ChildTokens } from './children-usage.ts'
@@ -168,6 +168,34 @@ export class ChildrenReader {
   private view: ChildrenView | null = null
 
   constructor(private readonly sources: Sources) {}
+
+  /** Resolve an opaque watch target exclusively against this daemon's registered owners.
+   * A symlink inside an owner's project cannot redirect a peek to another transcript. */
+  transcriptFor(target: string): string | null {
+    if (!/^[\w-][\w.:-]{0,127}$/.test(target)) return null
+    const main = this.sources.main()
+    if (!main || !fileId(main.session_id)) return null
+    const owned = (dir: string, ...parts: string[]): string | null => {
+      try {
+        const expected = join(realpathSync(dir), ...parts)
+        return realpathSync(expected) === expected && statSync(expected).isFile() ? expected : null
+      } catch { return null }
+    }
+    if (target === 'main') return owned(main.dir, main.session_id + '.jsonl')
+    const lanes = this.sources.lanes().filter(l => fileId(l.session_id) && isAbsolute(l.transcript)
+      && basename(l.transcript) === l.session_id + '.jsonl')
+    const lane = lanes.find(l => l.id === target)
+    if (lane) return owned(dirname(lane.transcript), lane.session_id + '.jsonl')
+    if (!fileId(target)) return null
+    const sub = 'agent-' + target + '.jsonl'
+    const path = owned(main.dir, main.session_id, 'subagents', sub)
+    if (path) return path
+    for (const l of lanes) {
+      const path = owned(dirname(l.transcript), l.session_id, 'subagents', sub)
+      if (path) return path
+    }
+    return null
+  }
 
   read(): ChildrenView | null {
     const now = (this.sources.now ?? Date.now)()

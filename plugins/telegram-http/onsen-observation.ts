@@ -27,6 +27,7 @@ export interface ObservationPutDeps {
   /** one PUT of `body` with the agent's credential, aborted at timeoutMs; null: no credential (nothing sent); throws on a network error or the timeout */
   put(body: Observation, timeoutMs: number): Promise<PutAnswer>
   /** compute the status record now (the tick's own step): the observation it composes is handed in through update() */
+  peek?(requests: unknown[]): Promise<void>
   refresh?(): void
   /** one line for run/screen-exceptions.jsonl */
   exception(line: Record<string, unknown>): void
@@ -119,7 +120,17 @@ export class ObservationPut {
       return
     }
     this.stats.last_status = r.status
-    if (r.status >= 200 && r.status < 300) { this.stats.last_ok_at = new Date(this.now()).toISOString(); this.stats.last_error = null; return }
+    if (r.status >= 200 && r.status < 300) {
+      this.stats.last_ok_at = new Date(this.now()).toISOString(); this.stats.last_error = null
+      const answer = r.json?.data ?? r.json
+      if (!this.stopped && this.d.on()) {
+        if (Array.isArray(answer?.peek) && answer.peek.length) void this.d.peek?.(answer.peek).catch(() => {})
+        const sooner = answer?.peek_again_s
+        if (typeof sooner === 'number' && Number.isFinite(sooner) && sooner > 0 && sooner * 1000 < this.heartbeatMs)
+          this.arm(Math.max(100, sooner * 1000))
+      }
+      return
+    }
     const e = r.json?.error, code = typeof e?.code === 'string' ? e.code : null
     const message = typeof e?.message === 'string' ? e.message : `HTTP ${r.status}`
     this.stats.last_error = code ? `${code}: ${message}` : message
@@ -133,7 +144,7 @@ export class ObservationPut {
   }
   /** the beat: HEARTBEAT_MS after the last one sent, the record computed again (refresh hands it in: it goes, its reported_at new); if refresh handed
    *  nothing in, the held one goes while it is fresh; else nothing until the next update() (the beat being overdue, it goes then) */
-  private arm(): void {
+  private arm(delayMs = this.heartbeatMs): void {
     this.disarm()
     if (this.stopped) return
     this.beat = setTimeout(() => {
@@ -142,7 +153,7 @@ export class ObservationPut {
       this.beatNow = true
       try { this.d.refresh?.() } catch {}
       this.flush()
-    }, Math.max(0, this.sentAt + this.heartbeatMs - this.now()))
+    }, Math.max(0, this.sentAt + delayMs - this.now()))
     ;(this.beat as any).unref?.()
   }
   private disarm(): void { if (this.beat) clearTimeout(this.beat); this.beat = null }

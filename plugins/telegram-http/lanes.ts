@@ -46,6 +46,7 @@ import {
 import { callUsage, maxUsage, type CallUsage } from './transcript-usage.ts'
 export { callUsage, freshTokens, maxUsage, type CallUsage } from './transcript-usage.ts'
 import { genuineAssistantModelFile } from './liveness.ts'
+import { WATCH_TOOL } from './watch-tool.ts'
 import { CHAT_HISTORY_TOOL, FORM_CLOSE_TOOL } from './onsen-tool.ts'
 import { decideWake, legacyAgentRules, loadWakeTable, WAKE_KINDS, type WakeItem, type WakeRule, type WakeState, type WakeTable, type WakeVerdict } from './wake-decide.ts'
 import { sourceKindOf, memberStateOf } from './onsen-wake.ts'   // Onsen (WO-139): the definition only; the query comes through LanesDeps.chatHistory
@@ -237,6 +238,7 @@ export interface LanesDeps {
   /** WO-181: the delivery carrying these mention posts reached the main: mark them read in Onsen */
   mentionsRead?: (posts: string[]) => void
   /** Onsen (WO-139): the chat_history tool's answer (server.ts: onsen-client.ts queryHistory); absent = no Onsen here */
+  watch?: (args: Record<string, unknown>) => Promise<string>
   chatHistory?: (args: Record<string, unknown>) => Promise<string>
   /** WO-153: form_close's answer (server.ts: onsen-tool.ts formClose, POST /forms/close); absent = Onsen recording off here, and lanes do not list the tool */
   formClose?: (args: Record<string, unknown>) => Promise<string>
@@ -6409,6 +6411,7 @@ export const LANE_TOOLS = [
     inputSchema: { type: 'object', properties: { after_minutes: { type: 'number', description: 'minutes from now (1-240)' }, note: { type: 'string', description: 'what to check again, what to do if it still holds, the scheduler run_id if any' } }, required: ['after_minutes', 'note'] } },
   { name: 'ask_joey', description: 'Ask Joey to decide, or tell him something he must know now (critical, suspicious, beyond what you can fix and it cannot wait). Always rings, so use it once per event and say everything in that one message: what happened, what you found, what you did, what he must decide. The main reads it in its next digest; do NOT also hand it to the main.',
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: withOnsenFormat() }, outcome: { type: 'string', enum: ['normal', 'changed', 'failed'], description: 'normal (nothing new: Joey reads your first line), changed, or failed (he reads it all)' }, service: { type: 'string', description: 'the service the line is about (e.g. btcc-api); empty when it is about no service' }, check: { type: 'string', description: 'what about it (e.g. health, latency, backup): with service, the matter. Joey gets one line per matter and outcome across events: a repeat is not sent' } }, required: ['text'] } },
+  WATCH_TOOL,
   CHAT_HISTORY_TOOL,   // Onsen (WO-139): the conversation's history, read only (D.chatHistory)
   { name: 'handoff_main', description: 'Hand this work to the main session (a promise on behalf of the agent, an irreversible action, something that needs the main\'s context or tools). The main is woken with your text, takes over and reports to Joey itself. Do NOT notify Joey about it yourself.',
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'everything the main needs: who asked what (ids, exact text), what you found, what is left to do' } }, required: ['text'] } },
@@ -6852,6 +6855,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
   const th = S.threads[lane.thread]
   switch (name) {
     case 'notify_joey': return joeyLine(tok, lane, 'notify_joey', a)
+    case 'watch': return D.watch ? D.watch(a ?? {}) : '常駐程式暫時無法讀取現況。'
     case 'chat_history': return D.chatHistory ? D.chatHistory(a ?? {}) : 'chat_history：這個常駐程式沒有接上 Onsen。'   // Onsen (WO-139)
     case 'form_close': return laneFormClose(tok, lane, a ?? {})                // WO-153; WO-148 review: reflex and mail lanes, gated, recorded
     case 'reply_agent': {

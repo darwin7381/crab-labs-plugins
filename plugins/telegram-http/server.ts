@@ -72,6 +72,7 @@ import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudg
 import { BackgroundAgents, openChildModels } from './background-agents.ts'
 import { agentRowsEnabled } from './onsen-agent-rows.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
+import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
 import { lastAnswerModel } from './model-transcript.ts'
@@ -2825,6 +2826,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => {
       },
     },
     ...(Lanes.LANES_ON ? [...Lanes.mainToolDefs(), noteDecideListed(serverSessionId.get(mcp))] : []),
+    WATCH_TOOL,
     ...(onsen ? [Onsen.CHAT_HISTORY_TOOL] : []),   // Onsen (WO-139): not main-only; every lane has it too (lanes.ts LANE_TOOLS)
     ...(onsen?.cfg.record ? [Onsen.FORM_CLOSE_TOOL] : []),   // WO-153: close a page form it sent (recording on only); every lane has it too (LanesDeps.formClose)
   ],
@@ -2868,6 +2870,9 @@ mcp.setRequestHandler(CallToolRequestSchema, req => inChat(req.params.arguments?
     return { content: [{ type: 'text', text: r.text }], ...(r.isError ? { isError: true } : {}) }
   }
   try {
+    if (req.params.name === WATCH_TOOL.name) {
+      return { content: [{ type: 'text', text: await watchTool.call(args) }] }
+    }
     if (onsen && req.params.name === Onsen.CHAT_HISTORY_TOOL.name) {
       const text = await onsen.callChatHistoryTool(args)
       return { content: [{ type: 'text', text }] }
@@ -4300,8 +4305,11 @@ const registry = new OnsenStatus.Registry({
 // The pin and the Stop gate share the same transcript cursor, including completion notices.
 const background = new BackgroundAgents()
 const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt)
-const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid)
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
+const watchTool = new Watch({ agent: ONSEN_AGENT || lanesAgent, children: () => childrenView.read(), transcript: target => childrenView.transcriptFor(target),
+  request: onsen ? (method, path, body, timeout) => onsen.request(method, path, body, timeout) : undefined,
+  localStatus: () => ({ ...(onsenStatusNow?.() as object ?? {}), verdict: localVerdict }) })
+const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid)
 const openWorkStop = Lanes.LANES_ON && !INBOX_ONLY && switchOn(process.env.LANES_OPEN_WORK_STOP, lanesAgent)
   ? new OpenWorkStop(lanesAgent, STATE_DIR, sid => (backgroundAgents(sid)?.agents ?? 0) > 0, m => log('warn', m)) : undefined
 
@@ -4518,6 +4526,7 @@ if (Lanes.LANES_ON) {
       topicLinkFor: async (chat, thread) => tg ? topicLink(botName(), thread) : connectorThreadLink(chat, thread),
       // Use the first allowlisted chat when present, otherwise the owner's direct conversation.
       joeyChatId: () => { const c = String(loadAccess().allowFrom[0] ?? ''); if (c || !CONNECTOR) return c; const o = connectorOwner(); return o ? Connector.memberChat(o) : '' },
+      watch: args => watchTool.call(args),
       chatHistory: (a: Record<string, unknown>) => onsen ? onsen.callChatHistoryTool(a) : Promise.resolve('chat_history：這個常駐程式沒有接上 Onsen。'),   // Onsen (WO-139)
       ...(onsen?.cfg.record ? { formClose: async (a: Record<string, unknown>) => (await Onsen.formClose((m, p, b, t) => onsen.request(m, p, b, t), a)).text } : {}),   // WO-153
       // WO-144: the block of a lane run's opening: the same query (the default chat, Joey's restart line applied, the spool when Onsen is silent), with the
@@ -4657,7 +4666,10 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   // /v1/members/<agent>/observation with the credential of /status/batch, as the record is handed out (feed) when it changed, else every 15 s (the
   // record computed again); one in flight, the newest after it, nothing queued, no spool. ONSEN_OBSERVATION lists the agent (re-read as JEV_SCREEN)
   const obsExceptions = join(runLogDir(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes')), 'screen-exceptions.jsonl')   // 1.59.36: run-log-dir.ts
+  const peekResponder = new PeekResponder((target, minutes) => watchTool.ownSteps(target, minutes),
+    (method, path, body, timeout) => onsen.request(method, path, body, timeout))
   const obsPut = new ObservationPut({ agent: ONSEN_AGENT, on: () => takeMode?.observationRequired || switchOn(liveSetting('ONSEN_OBSERVATION'), ONSEN_AGENT),
+    peek: requests => peekResponder.answer(requests),
     put: async (body, timeoutMs) => {
       const r = await onsen.putBytes(`/v1/members/${encodeURIComponent(ONSEN_AGENT)}/observation`, new TextEncoder().encode(JSON.stringify(body)), 'application/json', timeoutMs,
         body.connector ? { 'Idempotency-Key': randomBytes(16).toString('hex') } : undefined)
