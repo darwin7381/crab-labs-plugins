@@ -7857,34 +7857,56 @@ const laneTransports = new Map<string, { transport: StreamableHTTPServerTranspor
 // (002l D14, 002m L6B4: a run completed twice). Whichever comes first meets it; the second is refused with what is still open. This is the only place that
 // completes a run at the scheduler for a lane. 002w (D, gap 17): a receipt handed to the main is met the same way (meetReceipt) when the main completes the
 // run itself (its ./bin/btcc-receipt complete N, seen at its PostToolUse: mainToolDone); the main has no lane guard, so its CLI is what reached the scheduler.
-/** 1.41.1 (Metis mail #11280), once at boot: a scheduler receipt that a lane's receipt or btcc-receipt recorded met while the scheduler's answer refused it
- *  (「complete run N: HTTP 422」 and the like; schedulerAnswerOk) is owed again. The lane's run is long over, so it is handed to the main, the way the exit rule
- *  hands what a run still owes (no item, no wake, no push): the event is open again, the main's next digest shows 「run N 的回執交給主線（排程器沒收下：…）」,
- *  and its own btcc-receipt complete N goes through the gate and meets it. On the fleet's journals 11-23 to 11-24: metis 6804, angelia 6865, cadmus 6969 /
- *  6994, elsa 6972, pheme 6989. A receipt the main's btcc-receipt met (mainToolDone) is not touched: its record is the Bash output, which cannot show
- *  whether the run was completed (chiron 6985, the one known wrong one, was completed at BTCC by hand at 13:17:13Z). LANES_RECEIPT_RESTORE=0: not done. */
+const MAIN_CLI_RECEIPT = 'main (btcc-receipt)'
+type RunReceipt = { e: Row; o: Ob }
+
+function runReceipts(run: string): RunReceipt[] {
+  return events.rows().flatMap(e => events.obsOf(e).filter(o => o.kind === 'receipt' && String(o.run_id) === run).map(o => ({ e, o })))
+}
+
+function refusedLaneReceipt(o: Ob): boolean {
+  return (o.by === 'receipt' || o.by === 'btcc-receipt') && o.ref != null && !schedulerAnswerOk(o.ref).ok
+}
+
+function unconfirmedMainReceipt(o: Ob): boolean {
+  return o.by === MAIN_CLI_RECEIPT && !o.cli_confirmed && !receiptCliAnswer(o.ref).ok
+}
+
+/** Hand one original receipt back to the main. Journal copies from stall-nudges follow that original.
+ *  A separate completion or an in-flight request still owns the run. */
+function restoreReceipt(run: string, held: RunReceipt[], unconfirmed: (o: Ob) => boolean): boolean {
+  const met = held.filter(({ o }) => o.state === 'met')
+  const first = met.find(({ o }) => unconfirmed(o))
+  if (!first || held.some(({ o }) => o.state === 'requested')) return false
+  if (met.some(({ o }) => !unconfirmed(o) && !/^(?:already )?completed by /.test(o.by ?? ''))) return false
+
+  const why = String(first.o.ref ?? '').slice(0, 200) || 'no completion evidence'
+  const reason = first.o.by === MAIN_CLI_RECEIPT ? '舊的主線紀錄缺少成功證據' : '排程器沒收下'
+  const others = met.filter(x => x !== first)
+  // Merge copies first so a restart can still find the original and finish the repair.
+  for (const { e, o } of others) events.set(e.id, o.id, { state: 'merged', into: first.e.id, by: "router (restored with the run's receipt)" })
+  events.set(first.e.id, first.o.id, { state: 'handed', by: 'router (unconfirmed receipt)', failed: why, ref: undefined, met_at: undefined, restored: nowIso() })
+  ledger({ lane: 'router', thread: (first.e.thread as string) ?? null, event: first.e.id, kind: 'fyi',
+    text: `排程 run ${run} 的回執先前記成已送，但${reason}（「${why}」），交給主線重試（主線用 btcc-receipt complete ${run} 回執）。`,
+    refs: { run_id: run, restored: true, answer: why } })
+  appendJsonl('lanes.jsonl', { lane: 'router', kind: 'receipt_restored', event: first.e.id, run_id: run, answer: why, met_at: first.o.met_at ?? null, merged: others.map(x => x.e.id) })
+  logos('lane.receipt_restored', { event: first.e.id, run_id: run, answer: why })
+  return true
+}
+
+/** Boot repair for lane receipts recorded on a scheduler refusal (Metis #11280). */
 function restoreReceipts(): void {
   if (process.env.LANES_RECEIPT_RESTORE === '0' || !events) return
-  const recs = events.rows(r => ((r.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && o.state === 'met'))
-  const metOf = (run: string) => recs.flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.kind === 'receipt' && o.state === 'met' && String(o.run_id) === run).map(o => ({ e, o })))
-  const laneSent = (o: Ob): boolean => o.by === 'receipt' || o.by === 'btcc-receipt'
-  const refused = (o: Ob): boolean => laneSent(o) && o.ref != null && !schedulerAnswerOk(o.ref).ok
-  const runs = new Set(recs.flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.kind === 'receipt' && o.state === 'met' && refused(o)).map(o => String(o.run_id))))
-  for (const run of runs) {
-    const all = metOf(run)
-    // completed after all: a lane's receipt the scheduler took, or the main's own btcc-receipt (its record cannot be checked; left as it is)
-    if (all.some(x => (laneSent(x.o) && !refused(x.o)) || x.o.by === 'main (btcc-receipt)')) continue
-    const [first, ...rest] = all.filter(x => refused(x.o))
-    const why = String(first.o.ref).slice(0, 200)
-    events.set(first.e.id, first.o.id, { state: 'handed', failed: why, by: 'router (1.41.1: the scheduler refused this receipt; it had been recorded as sent)', restored: nowIso() })
-    // the run's other records that only followed it (a stall-nudge's 「already completed by …」, a second refused receipt): handled in that one
-    for (const x of [...rest, ...all.filter(y => !laneSent(y.o))]) events.set(x.e.id, x.o.id, { state: 'merged', into: first.e.id, by: 'router (1.41.1: restored with the run\'s receipt)' })
-    ledger({ lane: 'router', thread: (first.e.thread as string) ?? null, event: first.e.id, kind: 'fyi',
-      text: `排程 run ${run} 的回執先前記成已送，但排程器沒收下（「${why}」），run 沒有完成：改回還欠，交給主線（主線用 btcc-receipt complete ${run} 回執）。`,
-      refs: { run_id: run, restored: true, answer: why } })
-    appendJsonl('lanes.jsonl', { lane: 'router', kind: 'receipt_restored', event: first.e.id, run_id: run, answer: why, met_at: first.o.met_at ?? null, merged: [...rest, ...all.filter(y => !laneSent(y.o))].map(x => x.e.id) })
-    logos('lane.receipt_restored', { event: first.e.id, run_id: run, answer: why })
-  }
+  const runs = new Set(events.rows().flatMap(e => events.obsOf(e).filter(o => o.kind === 'receipt' && o.state === 'met' && refusedLaneReceipt(o)).map(o => String(o.run_id))))
+  for (const run of runs) restoreReceipt(run, runReceipts(run), refusedLaneReceipt)
+}
+
+/** Older main hooks recorded even empty output as “completed”. Reconsider the run when someone attempts its receipt. */
+function receiptsForRetry(run: string): RunReceipt[] {
+  const held = runReceipts(run)
+  if (held.some(({ o }) => o.state === 'met' && unconfirmedMainReceipt(o))
+    && restoreReceipt(run, held, o => unconfirmedMainReceipt(o) || refusedLaneReceipt(o))) return runReceipts(run)
+  return held
 }
 /** the scheduler's answer to a completion: `ok` = the run is completed (now, or already: `already`); `text` = what it said */
 type RunAnswer = { ok: boolean; text: string; already?: boolean }
@@ -7895,7 +7917,7 @@ async function meetReceipt(evId: string, runId: string, outcome: string, via: st
   // 1.41.1 (Metis mail #11280, run 6804): met only when the scheduler completed the run. Any answer used to count: metis.reflex.1's 「complete run 6804:
   // HTTP 422」 was recorded met, its retry and the main's own completion were refused as repeats, and BTCC kept the run stalled_no_complete.
   const ok = !!a?.ok
-  events.result(evId, v.ob?.id, ok, { ref: a?.text.slice(0, 200) ?? null, why: a ? a.text.slice(0, 200) : 'the scheduler did not answer' })
+  events.result(evId, v.ob?.id, ok, { cli_confirmed: via === MAIN_CLI_RECEIPT, ref: a?.text.slice(0, 200) ?? null, why: a ? a.text.slice(0, 200) : 'the scheduler did not answer' })
   if (ok) settleRunReceipts(runId, evId)
   if (!a) return { ok: false, text: `the scheduler did not answer: run ${runId} is not completed yet (the receipt is still owed; try again)` }
   if (!ok) {
@@ -7917,8 +7939,8 @@ function settleRunReceipts(runId: string, by: string): void {
  *  and does not complete it. True when run `runId`'s receipt is handed to the main on some event and met or being sent on none. */
 export function receiptLeftForMain(runId: string): boolean {
   if (!events || !runId) return false
-  const held = events.rows(() => true).flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.kind === 'receipt' && String(o.run_id) === runId))
-  return held.some(o => o.state === 'handed') && !held.some(o => o.state === 'met' || o.state === 'requested')
+  const held = receiptsForRetry(runId)
+  return held.some(({ o }) => o.state === 'handed') && !held.some(({ o }) => o.state === 'met' || o.state === 'requested')
 }
 /** the ledger's line and the lane's answer when its receipt leaves the run to the main */
 const LEFT_FOR_MAIN_LINE = (run: string): string => `排程 run ${run} 沒有在這裡完成：這件事交給主線了，主線做完由它回執。`
@@ -8044,9 +8066,9 @@ function mainToolDone(name: string, input: any, response: string, error: boolean
   if (!runs.length) return
   const ans = receiptCliAnswer(response, exitCode, error)
   for (const run of runs) {
-    const live = events.rows(r => ((r.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === run && (o.state === 'open' || o.state === 'handed')))
+    const live = receiptsForRetry(run).filter(({ o }) => o.state === 'open' || o.state === 'handed').map(({ e }) => e)
     const e = live.find(x => events.mainObs(x.id).some(o => o.kind === 'receipt' && String(o.run_id) === run)) ?? live.find(x => !laneHolds(x.id))
-    if (e) void meetReceipt(e.id, run, 'done', 'main (btcc-receipt)', async () => ans)
+    if (e) void meetReceipt(e.id, run, 'done', MAIN_CLI_RECEIPT, async () => ans)
   }
 }
 /** a lane is on this event now: a run of it is running (the event is in its set) or queued */
@@ -8062,7 +8084,7 @@ function laneHolds(evId: string): boolean {
 export function mainToolGate(name: string, input: any): string | null {
   if (name !== 'Bash' || !events) return null
   for (const run of new Set(receiptCliRuns(String(input?.command ?? '')))) {       // 1.41.1: a mention is not a call (Chiron mail #11236)
-    const held = events.rows(() => true).flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.kind === 'receipt' && String(o.run_id) === run).map(o => ({ e, o })))
+    const held = receiptsForRetry(run)
     if (!held.length) continue
     const done = held.find(x => x.o.state === 'met' || x.o.state === 'requested')
     if (done) return `排程 run ${run} 已經回執過了（${done.o.by ?? done.e.owner ?? '車道'} 送的），排程器每個 run 只收一次回執。不要再執行這個指令；其餘的事照常做。`
