@@ -73,9 +73,18 @@ export function peerPreview(text: string, max: number, id: unknown, line: string
   const ref = /^[1-9]\d{0,17}$/.test(n) && (line === 'call' || line === 'mail') ? (line === 'mail' ? 'mail-' + n : n) : null
   return text.slice(0, max) + (text.length > max && ref ? fullMarker(ref) : '')
 }
+/** At most `max` characters, ending on a sentence or a line when one ends in the last third of them: a handover cut at exactly `max` stopped
+ *  inside a number or a sentence (a desk supervisor's four real-money deliveries on 12-10, twelve on 12-11), and the half sentence was read
+ *  as the whole. No such end nearby (one long line, a table row): the cut at `max`, as before. */
+function sentenceCut(text: string, max: number): string {
+  const head = text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '')
+  let end = -1
+  for (const m of head.matchAll(/[。！？；]|[.!?;](?=\s)|\n/g)) end = m.index! + m[0].length
+  return end >= Math.floor(max * 2 / 3) ? head.slice(0, end) : head
+}
 export function handoffPreview(text: string, max: number, id: string, omitted = 0): string {
   if (text.length <= max && !omitted) return text
-  const head = text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '')
+  const head = text.length <= max ? text : sentenceCut(text, max)
   return `${head}〔後面還有 ${omitted + Array.from(text.slice(head.length)).length} 字〕${fullMarker(id)}`
 }
 // Re-clipping a saved handover counts from the original, including previews made before message() existed.
