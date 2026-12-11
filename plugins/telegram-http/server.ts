@@ -73,6 +73,7 @@ import { BackgroundAgents, openChildModels } from './background-agents.ts'
 import { agentRowsEnabled } from './onsen-agent-rows.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
+import { watchHttp } from './watch-http.ts'
 import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
@@ -2874,7 +2875,7 @@ mcp.setRequestHandler(CallToolRequestSchema, req => inChat(req.params.arguments?
   }
   try {
     if (req.params.name === WATCH_TOOL.name) {
-      return { content: [{ type: 'text', text: await watchTool.call(args) }] }
+      return { content: [{ type: 'text', text: await watchTool.call(args, serverSessionId.get(mcp)) }] }
     }
     if (onsen && req.params.name === Onsen.CHAT_HISTORY_TOOL.name) {
       const text = await onsen.callChatHistoryTool(args)
@@ -4332,8 +4333,8 @@ function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
     noRunningSince: watchSince.at('watch.children', JSON.stringify([sid, waitsForChildren(r.view, r.observation) && !!children && !children.children.some(c => c.kind === 'subagent' && c.state === 'running')]), now),
     clearedWallMs: wallReader.state()?.clearedMs }, now, watchSettings())
 }
-const watchTool = new Watch({ agent: ONSEN_AGENT || lanesAgent, children: () => childrenView.read(), transcript: target => childrenView.transcriptFor(target),
-  request: onsen ? (method, path, body, timeout) => onsen.request(method, path, body, timeout) : undefined,
+const watchTool = new Watch({ stateDir: STATE_DIR, agent: ONSEN_AGENT || lanesAgent, children: () => childrenView.read(), transcript: target => childrenView.transcriptFor(target),
+  request: onsen ? (method, path, body, timeout, signal) => onsen.request(method, path, body, timeout, undefined, signal) : undefined,
   localStatus: () => {
     refreshStandalone?.()
     return { ...(standaloneRecord?.view ?? {}), observation: standaloneRecord?.observation, ...(onsenStatusNow?.() as object ?? {}), verdict: localVerdict }
@@ -4360,7 +4361,7 @@ if (Lanes.LANES_ON) {
     agent,
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
-    crawlHint: command => crawlHints.afterBash(command),
+    crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
       readMail: (id: string, session: string) => { void onsen.recordMailRead(id, session).catch(e => log('warn', `onsen: mail #${id} read receipt: ${e}`)) },
@@ -4558,7 +4559,7 @@ if (Lanes.LANES_ON) {
       topicLinkFor: async (chat, thread) => tg ? topicLink(botName(), thread) : connectorThreadLink(chat, thread),
       // Use the first allowlisted chat when present, otherwise the owner's direct conversation.
       joeyChatId: () => { const c = String(loadAccess().allowFrom[0] ?? ''); if (c || !CONNECTOR) return c; const o = connectorOwner(); return o ? Connector.memberChat(o) : '' },
-      watch: args => watchTool.call(args),
+      watch: (args, caller) => watchTool.call(args, caller),
       chatHistory: (a: Record<string, unknown>) => onsen ? onsen.callChatHistoryTool(a) : Promise.resolve('chat_history：這個常駐程式沒有接上 Onsen。'),   // Onsen (WO-139)
       ...(onsen?.cfg.record ? { formClose: async (a: Record<string, unknown>) => (await Onsen.formClose((m, p, b, t) => onsen.request(m, p, b, t), a)).text } : {}),   // WO-153
       // WO-144: the block of a lane run's opening: the same query (the default chat, Joey's restart line applied, the spool when Onsen is silent), with the
@@ -5451,6 +5452,11 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
   try {
     if (!req.url) { res.writeHead(404).end('not found'); return }
     const u = new URL(req.url, `http://${HTTP_HOST}:${HTTP_PORT}`)
+
+    if (!INBOX_ONLY && (u.pathname === '/watch' || u.pathname === '/watch/wait')) {
+      await watchHttp(req, res, u, watchTool, mcpToken)
+      return
+    }
 
     // /healthz — daemon health probe for supervisor. Returns 200 + JSON. Cheap,
     // unauthenticated; relies on 127.0.0.1 bind for security (LAN-firewalled).

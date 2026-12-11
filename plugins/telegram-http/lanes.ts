@@ -242,7 +242,7 @@ export interface LanesDeps {
   /** WO-181: the delivery carrying these mention posts reached the main: mark them read in Onsen */
   mentionsRead?: (posts: string[]) => void
   /** Onsen (WO-139): the chat_history tool's answer (server.ts: onsen-client.ts queryHistory); absent = no Onsen here */
-  watch?: (args: Record<string, unknown>) => Promise<string>
+  watch?: (args: Record<string, unknown>, caller: string) => Promise<string>
   chatHistory?: (args: Record<string, unknown>) => Promise<string>
   /** WO-153: form_close's answer (server.ts: onsen-tool.ts formClose, POST /forms/close); absent = Onsen recording off here, and lanes do not list the tool */
   formClose?: (args: Record<string, unknown>) => Promise<string>
@@ -6950,7 +6950,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
   const th = S.threads[lane.thread]
   switch (name) {
     case 'notify_joey': return joeyLine(tok, lane, 'notify_joey', a)
-    case 'watch': return D.watch ? D.watch(a ?? {}) : '常駐程式暫時無法讀取現況。'
+    case 'watch': return D.watch ? D.watch(a ?? {}, lane.session_id) : '常駐程式暫時無法讀取現況。'
     case 'chat_history': return D.chatHistory ? D.chatHistory(a ?? {}) : 'chat_history：這個常駐程式沒有接上 Onsen。'   // Onsen (WO-139)
     case 'form_close': return laneFormClose(tok, lane, a ?? {})                // WO-153; WO-148 review: reflex and mail lanes, gated, recorded
     case 'reply_agent': {
