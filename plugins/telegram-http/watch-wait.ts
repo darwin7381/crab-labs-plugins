@@ -24,8 +24,8 @@ export function timeoutSeconds(value: string | null) {
 
 type Hit = { member: string; cond: string; row?: string | null; text?: string | null }
 const terminal = (state: string) => ['finished','ended','stopped','done','completed','succeeded','failed','cancelled'].includes(state)
-const idle = (m: WatchMember) => m.state === 'idle' || m.verdict?.kind === 'idle' && m.state === 'unknown'
-const active = (m: WatchMember) => ['running','working','busy','waiting'].includes(m.state) || m.verdict?.kind === 'working'
+const idle = (m: WatchMember) => (m.state === 'idle' || m.verdict?.kind === 'idle' && m.state === 'unknown')
+  && !m.running && !m.shells && !m.monitors && !m.rows.some(r => r.state === 'running')
 const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.filter(r => r.for ? r.for === self : m.id === self) : m.rows
 
 /** done and changed need an edge since this wait began. A previously finished row cannot wake a new wait. */
@@ -40,14 +40,14 @@ export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, 
         if (!previous) break
         const row = rows.find(r => r.id && terminal(r.state) && !previous.rows.some(p => p.id === r.id && terminal(p.state)))
         if (row) return hit(row)
-        if (!mine && idle(m) && active(previous)) return hit()
+        if (!mine && idle(m) && !idle(previous)) return hit()
         break
       }
       case 'changed':
         if (watchingMember && previous && m.verdict?.kind !== previous.verdict?.kind) return hit()
         break
       case 'idle':
-        if (watchingMember && idle(m) && !m.running && !m.shells && !m.monitors && !rows.some(r => r.state === 'running') &&
+        if (watchingMember && idle(m) &&
             (age(m.state_since,now) ?? (seconds ? -1 : 0)) >= seconds) return hit()
         break
       case 'stuck':
@@ -112,7 +112,8 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
     const remote = first.members.map(m => m.id).filter(id => id !== self)
     const local = mine || first.members.some(m => m.id === self)
     if (local) { const hit = check(watch.localMember()); if (hit) return hit }
-    for (const m of first.members.filter(m => m.id !== self)) { const hit = check(m); if (hit) return hit }
+    // Only the upstream wait may decide a remote hit until it reports the endpoint is unavailable.
+    for (const m of first.members) if (m.id !== self) latest.set(m.id,m)
     let nextLocal = local ? watch.now() + 2000 : Infinity
     const upstream = first.upstream && (remote.length > 0 || mine)
     let nextRemote = upstream ? watch.now() : Infinity
@@ -137,15 +138,9 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       const member = clean(h.member,120), cond = clean(h.cond,60), row = clean(typeof h.row === 'string' ? h.row : h.row?.id,128)
       if (!member || !cond || !conds.some(c => c.kind === cond.split(':')[0]) || (!mine && !remote.includes(member))) return { type: 'poll' }
       const watched = latest.get(member)
-      if (mine) {
-        if (!row && ['done','quiet'].includes(cond.split(':')[0]!)) return { type: 'poll' }
-        const hasJob = (m?: WatchMember) => m?.rows.some(r => r.for === self && (!row || r.id === row))
-        if (!hasJob(watched)) {
-          // A job may have been launched since the initial snapshot.
-          const updated = await refresh()
-          if (!updated.members.some(m => m.id === member && hasJob(m))) return { type: 'poll' }
-        }
-      }
+      // The server scopes mine to the caller, including a job that began and ended
+      // entirely between snapshots. A fresh member listing cannot validate that edge.
+      if (mine && !row && ['done','quiet'].includes(cond.split(':')[0]!)) return { type: 'poll' }
       const showRow = mine || !watched?.reduced
       return { type: 'poll', hit: { member, cond, row: showRow ? row : null, text: cond === 'done' && showRow ? clean(h.text,300) : null } }
 
@@ -173,19 +168,23 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       if (!event) continue
       if (event.type === 'final') {
         finalRead = undefined
-        for (const m of event.members) { const hit = check(m); if (hit) return hit }
+        for (const m of event.members) {
+          if (fallback) { const hit = check(m); if (hit) return hit }
+          else latest.set(m.id,m)
+        }
         continue
       }
       pending = undefined
       if (event.type === 'snapshot') {
         for (const m of event.members) { const hit = check(m); if (hit) return hit }
-        nextRemote = fallback ? watch.now() + 10_000 : Math.max(lastPollEnd,watch.now())
+        nextRemote = watch.now() + 10_000
       } else if (event.type === 'poll') {
         if (event.hit) return { code: 0, text: hitLine(event.hit) }
-        fallback ||= !!event.fallback
-        if (fallback) nextRemote = Math.min(end,now + 10_000)
-        else if (!finalStarted) pending = refresh() // compare across the gap between successive upstream polls
-        else nextRemote = end
+        if (event.fallback) {
+          fallback = true
+          for (const m of latest.values()) if (m.id !== self) { const hit = check(m); if (hit) return hit }
+          nextRemote = Math.min(end,watch.now() + 10_000)
+        } else nextRemote = Math.max(lastPollEnd,watch.now())
       }
     }
     // Read at the deadline as well: a completion between polls wins over timeout.
