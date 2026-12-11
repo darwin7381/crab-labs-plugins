@@ -1,3 +1,7 @@
+## Unreleased — children view
+
+- `/healthz` 的 `children` 列出主線、各層子代理與車道之間的父子關係。每個子項目包含標題、狀態、執行中的工具或步驟，以及結束時的最後一段回覆。執行中優先，保留最近 30 分鐘的結束紀錄，最多顯示 60 筆。
+
 ## 1.59.46 — 2026-12-08（每隻 agent 可指定 Claude 帳號，Joey TG 9143／9144）
 
 - 主對話、車道、額度探針、值班判讀與 roamer 開 Claude 時，都用 manifest 的 agent id 選取 `~/.claude/fleet-pins/<id>.json`。第一次啟動會在 0700 目錄建立 0600 的 `{}`，之後由 executor 管理。同一個工作目錄找不到可辨識的 manifest 時，子程序沿用原啟動方式，日誌記一次。

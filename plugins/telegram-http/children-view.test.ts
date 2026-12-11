@@ -2,6 +2,10 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { appendFileSync, mkdirSync, mkdtempSync, readSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { childLaneOwners } from './children-daemon.ts'
+import { osProcStart } from './onsen-status.ts'
+import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
 import { ChildTranscripts } from './children-transcript.ts'
 import { ChildrenReader, type ChildLane, type MainOwner } from './children-view.ts'
 
@@ -234,3 +238,50 @@ test('the two-second cache, terminal sidecars, and malformed or missing files ar
   expect(after.running).toBe(0)
   expect(after.children.map(c => [c.title, c.state])).toEqual([['marked', 'finished'], ['updated title', 'finished']])
 })
+
+test('the daemon joins the live or last actual run and uses a first fork’s registered session', () => {
+  const fork = { ...lane('fork', { state: 'running', at: first }), kind: 'fork', runs: 0, status: 'running', last: first }
+  const closed = { ...fork, id: 'closed', runs: 1, status: 'idle', last: done }
+  const never = { ...fork, id: 'never', status: 'new' }
+  const owners = childLaneOwners([fork, closed, never], [{ id: fork.id, run: 'fork.r1', since: first }], [
+    { lane: 'fork', run: 'fork.r1', ts: first, state: 'running', pid: 123, event: 'e', ev: { from: 'main', text: 'fork item' } },
+    { lane: 'fork', ts: step, state: 'queued', event: 'waiting' },
+    { lane: 'closed', run: 'closed.r1', ts: done, state: 'exited', reason: 'normal', event: 'previous' },
+    { lane: 'closed', ts: done, state: 'exited', reason: 'dropped', event: 'dropped before spawn' },
+  ], [{ sessionId: 'actual-id', pid: 123, cwd: root, kind: 'interactive', status: 'busy', entrypoint: 'sdk-cli' }])
+  expect(owners).toHaveLength(2)
+  expect(owners[0]).toMatchObject({ id: 'fork', session_id: 'actual-id', transcript: join(root, 'lane-project', 'actual-id.jsonl'),
+    run: { state: 'running', event: 'e', item: { from: 'main', text: 'fork item' }, at: first } })
+  expect(owners[1]).toMatchObject({ id: 'closed', run: { state: 'finished', event: 'previous', at: done } })
+})
+
+test('/healthz serves children with Onsen and lanes off, including null for an unknown main', async () => {
+  const api = startBotApiMock()
+  let daemon: Awaited<ReturnType<typeof startTgDaemon>> | undefined
+  try {
+    daemon = await startTgDaemon(api, root, 111, { GENESIS_LANES: '0', ONSEN_RECORD: '0', ONSEN_OBSERVATION: '0',
+      ONSEN_BASE: api.url, ONSEN_REGISTRY_CLI: '0' })
+    const health = () => fetch('http://127.0.0.1:' + daemon!.port + '/healthz').then(r => r.json())
+    expect((await health()).children).toBeNull()
+    const sid = 'fixture-session', at = new Date().toISOString()
+    const registry = join(daemon.home, '.claude', 'sessions')
+    const dir = join(daemon.home, '.claude', 'projects', daemon.ws.replace(/[^a-zA-Z0-9]/g, '-'))
+    putChild({ dir, session_id: sid }, 'review', { description: 'Review tests' },
+      jsonl(assistant([tool('Read', { file_path: 'README.md' })], at)), at)
+    // An already completed lane remains visible after new lane runs are disabled.
+    const ended = lane('agent.reflex.2', { state: 'ended', at })
+    utimesSync(ended.transcript, new Date(at), new Date(at))
+    writeFileSync(join(daemon.ws, '.lanes', 'state.json'), JSON.stringify({ lanes: {
+      [ended.id]: { id: ended.id, kind: ended.kind, session_id: ended.session_id, transcript: ended.transcript, last: at, runs: 1, status: 'idle' },
+    } }))
+    mkdirSync(registry, { recursive: true })
+    writeFileSync(join(registry, process.pid + '.json'), JSON.stringify({ pid: process.pid, sessionId: sid, cwd: daemon.ws,
+      kind: 'interactive', status: 'busy', startedAt: Date.parse(at) - 1000, procStart: osProcStart(process.pid) ?? 'unknown' }))
+    expect(await until(async () => (await health()).children?.running === 1)).toBe(true)
+    const h = await health()
+    expect(h.children.children[0]).toMatchObject({ id: 'review', title: 'Review tests', parent: 'main', state: 'running',
+      doing: { kind: 'tool', tool: 'Read', what: 'README.md', since: at } })
+    expect(h.children.children[1]).toMatchObject({ id: ended.id, state: 'ended', last_text: 'work report' })
+    expect(h.onsen?.status?.children).toBeUndefined()
+  } finally { await daemon?.stop(); api.stop() }
+}, 30_000)

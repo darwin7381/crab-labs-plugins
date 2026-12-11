@@ -70,6 +70,7 @@ import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, is
 import { agentListArgs } from './session-finder.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents, openChildModels } from './background-agents.ts'
+import { daemonChildren } from './children-daemon.ts'
 import { lastAnswerModel } from './model-transcript.ts'
 import { OpenWorkStop, TASK_CHECK_RULE } from './lanes-open-work.ts'
 import { MainPaneBinding, PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
@@ -4280,6 +4281,7 @@ const registry = new OnsenStatus.Registry({
 
 // The pin and the Stop gate share the same transcript cursor, including completion notices.
 const background = new BackgroundAgents()
+const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt)
 const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid)
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const openWorkStop = Lanes.LANES_ON && !INBOX_ONLY && switchOn(process.env.LANES_OPEN_WORK_STOP, lanesAgent)
@@ -5371,6 +5373,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         uptime_s: Math.floor(process.uptime()),
         mem_rss_mb: Math.round(process.memoryUsage().rss / 1024 / 1024),
         active_sessions: activeServers.size,
+        children: childrenView.read(),
         sessions_with_open_sse: [...sseOpen.values()].filter(Boolean).length,  // issue #3: live vs zombie
         ...(Lanes.LANES_ON && !INBOX_ONLY ? { mailbox_decide_listed: decideListed } : {}),   // WO-126: the main listed mailbox_decide (when, which session)
         // Onsen (WO-139): recording on, bytes waiting in the spool, last sync; step 3 (WO-143): deliveries_recorded, status_recorded, the status now
