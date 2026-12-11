@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, openSync, realpathSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildUsage, USAGE_BYTES_PER_COMPOSITION, type ChildTokens } from './children-usage.ts'
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
@@ -301,7 +301,7 @@ export class ChildrenReader {
       // One malformed lane row is left out; it does not empty the view (the main's own sub-agents are above).
       const lanes = this.sources.lanes().filter(l => l && typeof l.id === 'string' && typeof l.transcript === 'string'
         && l.run && typeof l.run === 'object' && fileId(l.session_id) && isAbsolute(l.transcript)
-        && basename(l.transcript) === l.session_id + '.jsonl' && (l.run.state === 'running' || Date.parse(l.run.at) >= cutoff))
+        && l.transcript.endsWith('.jsonl') && (l.run.state === 'running' || Date.parse(l.run.at) >= cutoff))
       let titles = new Map<string, Title>()
       try { titles = this.titles.read(lanes, this.sources.routingFile) } catch { /* lanes are listed untitled */ }
       for (const l of lanes) {
