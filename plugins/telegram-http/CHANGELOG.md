@@ -1,7 +1,7 @@
 ## 1.59.50 — 2026-12-11
 
 - `watch` 可一次點名多位成員，接受暱稱與唯一前綴。顯示回報新鮮度，支援工作明細、短代號、歷史、異常篩選與 JSON。每個呼叫者的變更游標會保留到常駐程式重啟之後。
-- 本機 `bin/watch` 使用 hook 的授權查詢同一份現況。`watch wait --mine --until done,stuck` 可在背景等結果，條件成立時列出成員與結束文字。
+- 本機 `bin/agent-watch` 使用 hook 的授權查詢同一份現況。`agent-watch wait --mine --until done,stuck` 可在背景等結果，條件成立時列出成員與結束文字。
 - 主線的 Bash 用 sleep 輪詢其他成員時，hook 會提示可用的等待指令，並將對象和 `wait_loop` 類別記進 `crawl-log.jsonl`。同一位對象每十分鐘最多提示一次。
 
 ## Unreleased — owed-confirm
@@ -10,13 +10,13 @@
 - 同事提問、請主線決定或指定期限時，Stop 會列出來件編號及原因。主線當輪用 `commitment` 明確答應同事的事會提醒一次，承諾編號可用 `commitment_done` 結清。Joey 自己的訊息仍依原有規則回覆。
 ## Unreleased — watch-work
 
-- `/healthz` 的 `work` 顯示主線模型、輸入側 context tokens、最近一次 SessionStart、焦點卡、進行中 Tasks 和未完成的承諾。機器設定 `ONSEN_WORK` 預設關閉，列出成員或設為 `*` 可將同一份資料加入 observation。
+- `/healthz` 的 `work` 顯示主線模型、輸入側 context tokens、最近一次 SessionStart、焦點卡、進行中 Tasks 和未完成的承諾。Onsen 回報接受 `work` 後，下一份 observation 會帶這份資料。`ONSEN_WORK` 可指定成員、強制開啟或關閉。
 - 主線和所有車道可用 `message(id)` 讀取一則通話、信件或交接全文。截短的預覽附上該則查詢，超過六萬字可用 `part` 接續。
-- `ONSEN_WORK` 啟用時，codex-runner 在 observation 的工作列顯示委託人、任務和最近活動，完成或停止後保留結果十分鐘。
+- Onsen 接受 `rows.job` 後，codex-runner 的工作列顯示委託人、任務與最近活動。接受 `rows.detail` 後，可看十分鐘內的完成或停止結果。
 ## Unreleased — watch-jobs
 
 - `/healthz` 的 `children` 列出本工作區的 Codex 工作與主線、車道的背景 Bash。每列顯示開始、最後活動與結束時間。Codex 完成後可看遮罩過的結果摘要，背景指令只顯示呼叫時的說明。執行數分別列在 `running_jobs` 與 `running_shells`。
-- 機器設定 `ONSEN_JOB_ROWS=1` 可讓 Onsen 的 `background.agent_details` 在子代理後面列出這兩類工作，沿用 20 列上限。預設關閉。
+- Onsen 以 `rows.job`、`rows.shell` 分別選取兩種工作列，最多 20 列。`ONSEN_JOB_ROWS` 可強制開啟或關閉。背景指令在常駐程式重啟後會分次補讀，讀取進度與畫面計數差異可在 `agent-watch` 查看。
 
 ## 1.59.49 — 2026-12-11
 

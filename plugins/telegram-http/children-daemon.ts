@@ -3,11 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildrenReader, type ChildLane } from './children-view.ts'
-import { FLEET_CONFIG_PATH, fleetConfigApplied } from './fleet-config.ts'
 import type * as Lanes from './lanes.ts'
-import { jobRowsEnabled } from './onsen-agent-rows.ts'
-import { agentName } from './onsen-client.ts'
-import { BridgeSwitch } from './onsen-connector.ts'
 import { osProcStart, pickMain, pidAlive, sameStart, type RegEntry, type Registry } from './onsen-status.ts'
 
 type LaneInfo = Omit<ChildLane, 'run'> & { runs: number; last: string; status: string }
@@ -77,13 +73,9 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
   let sessions: RegEntry[] = []
   let launch: { pid: number; sid: string; at: number | null } | undefined
   const isAlive = registry.o.alive ?? pidAlive
-  const agent = agentName(process.env, registry.o.workspace)
-  const jobRows = new BridgeSwitch({ agent, key: 'ONSEN_JOB_ROWS', file: FLEET_CONFIG_PATH,
-    plist: fleetConfigApplied.includes('ONSEN_JOB_ROWS') ? undefined : process.env.ONSEN_JOB_ROWS })
   return new ChildrenReader({
     jobs: { workspace: registry.o.workspace,
       stateRoot: join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'plugins', 'data', 'codex-openai-codex', 'state') },
-    jobRowsFor: () => jobRowsEnabled(jobRows.value()) ? agent : null,
     main: () => {
       sessions = registry.entries()
       const gen = lanes.LANES_ON ? lanes.mainGenRow() : null
@@ -100,12 +92,15 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
         if (os && !sameStart(os, match.procStart)) alive = false
       }
       let since = match?.startedAt
-      if (alive && since == null) {
+      if (alive) {
         if (launch?.pid !== pid || launch.sid !== sid) launch = { pid, sid, at: launchedAt(pid) }
-        since = launch.at ?? undefined
+        since ??= launch.at ?? undefined
       }
       const path = hook?.transcript_path
-      return { dir: typeof path === 'string' && isAbsolute(path) && path.endsWith('.jsonl') ? dirname(path) : dir, session_id: sid, alive, since }
+      const processSince = alive ? launch?.at ?? since : undefined
+      const sameProcess = processSince == null ? undefined : pid + '/' + processSince
+      const previous = processSince == null ? undefined : lanes.__journal()?.mainTranscripts(pid, processSince)
+      return { processKey: sameProcess, processSince, previous, dir: typeof path === 'string' && isAbsolute(path) && path.endsWith('.jsonl') ? dirname(path) : dir, session_id: sid, alive, since }
     },
     lanes: () => {
       const table = lanes.LANES_ON && lanes.__lanesState()?.lanes

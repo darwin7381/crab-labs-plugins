@@ -21,6 +21,13 @@ export class Journal {
   readonly t: Record<Table, Map<string, Row>> = { msg: new Map(), main: new Map(), event: new Map(), run: new Map() }
   /** Last registered gen, including after it ended. Map insertion order is not registration order when a pid is reused. */
   lastMain: Row | null = null
+  // Registrations survive /clear in the append-only journal. Its folded main row is keyed
+  // by PID, so keep the paths while applying those same lines (including boot replay).
+  private sessionFiles = new Map<string, { session_id: string; transcript: string; at: number }>()
+  private registrationPid = 0
+  mainTranscripts(pid: number, since: number) {
+    return this.registrationPid === pid ? [...this.sessionFiles.values()].filter(f => f.at >= since) : []
+  }
   private n = 0
   /** Onsen step 3 (WO-143): read-only observers of each write (the folded row after it, and the line as written); not called by load(). Never throw into a write. */
   private observers: Array<(row: Row, line: Record<string, unknown>) => void> = []
@@ -64,6 +71,10 @@ export class Journal {
     for (const [k, v] of Object.entries(line)) { if (k === 'version') continue; if (v === null) delete row[k]; else row[k] = v }
     if (line.rec === 'main' && line.pid != null) {
       row.session_started_at = line.ts   // a new registration can reuse a pid (including /clear); later turn writes only advance row.ts
+      const pid = Number(line.pid)
+      if (pid !== this.registrationPid) { this.registrationPid = pid; this.sessionFiles.clear() }
+      if (typeof line.session_id === 'string' && typeof line.transcript_path === 'string')
+        this.sessionFiles.set(line.session_id, { session_id: line.session_id, transcript: line.transcript_path, at: Date.parse(line.ts) })
       this.lastMain = row
     }
     row.version++

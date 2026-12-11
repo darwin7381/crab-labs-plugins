@@ -27,6 +27,8 @@ export interface ObservationPutDeps {
   /** one PUT of `body` with the agent's credential, aborted at timeoutMs; null: no credential (nothing sent); throws on a network error or the timeout */
   put(body: Observation, timeoutMs: number): Promise<PutAnswer>
   /** compute the status record now (the tick's own step): the observation it composes is handed in through update() */
+  /** Replace negotiated features after a 200. True means a queued report needs recomposition. */
+  accepts?(list: unknown): boolean
   peek?(requests: unknown[]): Promise<void>
   refresh?(): void
   /** one line for run/screen-exceptions.jsonl */
@@ -124,10 +126,17 @@ export class ObservationPut {
       this.stats.last_ok_at = new Date(this.now()).toISOString(); this.stats.last_error = null
       const peek = r.json?.peek ?? r.json?.data?.peek
       if (!this.stopped && this.d.on()) {
+        const changed = r.status === 200 && this.d.accepts?.(r.json?.accepts)
         if (Array.isArray(peek) && peek.length) void this.d.peek?.(peek).catch(() => {})
         const sooner = r.json?.peek_again_s ?? r.json?.data?.peek_again_s
         if (typeof sooner === 'number' && Number.isFinite(sooner) && sooner > 0 && sooner * 1000 < this.heartbeatMs)
           this.arm(Math.max(100, sooner * 1000))
+        if (changed) {
+          // A queued observation was composed against the previous answer. Rebuild it
+          // before flush can send it, especially on downgrade to a legacy server.
+          this.latest = null
+          this.d.refresh?.()
+        }
       }
       return
     }

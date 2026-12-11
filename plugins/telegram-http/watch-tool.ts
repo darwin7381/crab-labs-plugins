@@ -176,7 +176,9 @@ export class Watch {
     const m = memberView({ reported_at: new Date(now).toISOString(), ...this.d.localStatus() as object, agent: this.d.agent },now,quotaTextAllowed(this.d.agent))
     const children = this.d.children()
     if (children) {
-      m.rows = [...children.children.map(r => watchRow(r,m.id,now)), ...m.rows.filter(r => r.kind === 'job')]
+      m.rows = children.children.map(r => watchRow(r,m.id,now))
+      m.shells_scanning = !!children.shells_scanning
+      m.shells_history_limited = !!children.shells_history_limited
       m.running = children.running
     }
     return m
@@ -204,7 +206,7 @@ export class Watch {
    * Use /status's per-member permission before taking private fields from that card. */
   private async legacy(r: WatchRequest, asked: string[], signal?: AbortSignal) {
     const area = await this.get('/status?agent=*',signal)
-    if (area && ![200,403].includes(area.status)) throw new WatchError('無法取得區域成員。',503)
+    if (area && ![200,403].includes(area.status) && !(r.mine && [400,404].includes(area.status))) throw new WatchError('無法取得區域成員。',503)
     const areaRows: any[] = area?.status === 200 ? payload(area)?.agents ?? [] : []
     // the member list is paged (50 a page): a name on a later page was not found, and its member read as 「狀態未明」
     const publicRows: any[] = []
@@ -224,14 +226,11 @@ export class Watch {
       if (found.id) ids.add(found.id)
       else unknown.push({ asked: name, close: found.close })
     }
-    if (!asked.length) {
-      for (const row of areaRows) ids.add(memberId(row))
-      if (r.mine) for (const card of publicRows) {
-        const jobs = card.status?.background?.agent_details
-        if (Array.isArray(jobs) && jobs.some(job => job?.kind === 'job' && job.for === this.d.agent)) ids.add(memberId(card))
-      }
+    if (!asked.length && !r.mine) for (const row of areaRows) ids.add(memberId(row))
+    if (r.mine) for (const card of [...areaRows, ...publicRows]) {
+      if (memberView(card, this.now(), false, true, this.d.agent).rows.length) ids.add(memberId(card))
     }
-    if (!ids.size && !asked.length) ids.add(this.d.agent)
+    if (!ids.size && !asked.length && !r.mine) ids.add(this.d.agent)
     const members = await Promise.all([...ids].filter(idOK).map(async id => {
       let raw = areaRows.find(row => memberId(row) === id)
       const hist = r.since ? '&history=2000&since=' + encodeURIComponent(r.since) : ''
@@ -269,8 +268,9 @@ export class Watch {
     if (!selfOnly) {
       let result: Answer
       try { result = await this.get('/v1/watch' + (q.size ? '?' + q : ''),signal) } catch { result = null }
-      upstream = result?.status === 200 || result?.status === 404
-      if (result?.status === 404) {
+      const legacyWatch = result?.status === 404 || !!r.mine && result?.status === 400
+      upstream = result?.status === 200 || legacyWatch
+      if (legacyWatch) {
         const legacy = await this.legacy(r,asked,signal)
         members = legacy.members
         unknown = legacy.unknown
@@ -287,9 +287,12 @@ export class Watch {
           if (found.id) ids.add(found.id)
           else unknown.push({ asked: name, close: found.close })
         }
-        members = rows.filter((row: any) => idOK(memberId(row)) && (!asked.length || ids.has(memberId(row))))
+        members = rows.filter((row: any) => idOK(memberId(row)))
           .map((row: any) => memberView({ ...row, display_name: row.display_name ?? roster.get(memberId(row))?.[0],
-            history: row.history ?? (asked.length === 1 ? data.history : undefined) },now,quotaTextAllowed(self),false,r.mine ? self : undefined))
+            history: row.history ?? (asked.length === 1 ? data.history : undefined) },now,quotaTextAllowed(self),
+            // Fleet-core projects peers without an access flag. Full watch cards always carry sessions.
+            Object.hasOwn(row,'reported_s_ago') && !Array.isArray(row.sessions) && row.full !== true,r.mine ? self : undefined))
+          .filter((m: WatchMember) => ids.has(m.id) || (!asked.length && !r.mine) || (r.mine && m.rows.some(row => row.for === self)))
         if (ids.has(self) && !members.some(m => m.id === self)) members.push(this.own(now))
       } else if (asked.some(n => n !== self) || result && result.status !== 200) {
         throw new WatchError(result?.status === 403 ? '你沒有權限查看這次的現況。' : '無法向 Onsen 取得現況。',result?.status === 403 ? 403 : 503)
@@ -298,20 +301,24 @@ export class Watch {
     if (!members.length && !unknown.length && (!asked.length || asked.includes(self))) members.push(this.own(now))
     if (r.since && !upstream) for (const m of members) m.note = '無法取得狀態歷史。'
     if (!asked.length && !r.mine) this.desk = { names: members.map(m => m.id).filter(id => id !== self), at: now }
-    const jobs = members.flatMap(m => m.rows.filter(row => row.kind === 'job' && row.for === self))
     for (const m of members) {
       if (m.id === self) {
         const own = this.own(now)
-        m.rows = [...own.rows.filter(row => row.kind !== 'job'),...m.rows.filter(row => row.kind === 'job')]
+        m.rows = own.rows
+        m.shells_scanning = own.shells_scanning; m.shells_history_limited = own.shells_history_limited
         if (own.running !== null) m.running = own.running
       }
       this.handles.assign(m.id,m.rows,this.now())
     }
-    // mine = everything this agent launched: its own rows (a Codex job of its own workspace carries no `for`, or its own name) and the rows other
-    // members report as done for it. Read on a real session: 11 Codex jobs of the workspace were missing here because only `for === self` counted.
-    const ownRows = (members.find(m => m.id === self) ?? this.localMember()).rows.filter(row => row.kind !== 'job' || !row.for || row.for === self)
-    const mine = r.mine ? [...ownRows,...jobs.filter(row => row.member !== self)] : []
-    return { members: members.sort(compareMembers), mine, unknown, roster, upstream }
+    const mine: WatchRow[] = []
+    let mineCoverage: Snapshot['mineCoverage']
+    if (r.mine) {
+      const own = members.find(m => m.id === self) ?? this.localMember()
+      mineCoverage = { shells_scanning: own.shells_scanning, shells_history_limited: own.shells_history_limited }
+      mine.push(...own.rows.filter(row => !row.for || row.for === self))
+      for (const m of members) if (m.id !== self) mine.push(...m.rows.filter(row => row.for === self))
+    }
+    return { members: members.sort(compareMembers), mine, mineCoverage, unknown, roster, upstream }
   }
 
   async reply(args: Record<string,unknown>, caller = 'cli') {
@@ -382,6 +389,8 @@ export class Watch {
     try {
       const posted = await entry.opened
       if (posted?.status === 403) return forbidden(who)
+      const error = posted?.json?.error
+      if (posted?.status === 409 && (error?.code ?? error) === 'peek_unavailable') return '對方的常駐程式太舊／不在線，看不了最近幾分鐘'
       const id = payload(posted)?.id
       if (!posted || posted.status < 200 || posted.status >= 300 || !peekId(id)) return '無法向 ' + who + ' 取得步驟。'
       keep = true

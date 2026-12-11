@@ -15,8 +15,8 @@ export const duration = (s: number) => s < 60 ? s + ' 秒' : s < 3600 ? Math.flo
   : s < 86400 ? Math.floor(s / 3600) + ' 小時' + (Math.floor(s % 3600 / 60) ? ' ' + Math.floor(s % 3600 / 60) + ' 分' : '')
   : Math.floor(s / 86400) + ' 天' + (Math.floor(s % 86400 / 3600) ? ' ' + Math.floor(s % 86400 / 3600) + ' 小時' : '')
 /** a time on another day carries its date (12-10 23:41): a history line or a session start may be days old */
-const dayTime = (v: string | null, now: number) => { if (!v) return '—'; const t = Date.parse(v), d = (x: number) => new Date(x + 8 * 3600_000).toISOString().slice(5, 10)
-  return (d(t) === d(now) ? '' : d(t) + ' ') + hhmmTaipei(t) }
+const dayTime = (v: string | null, now: number) => { if (!v) return '—'; const t = Date.parse(v), d = (x: number) => new Date(x + 8 * 3600_000).toISOString().slice(0, 10)
+  return (d(t) === d(now) ? '' : d(t).slice(5) + ' ') + hhmmTaipei(t) }
 const starts: Record<string, string> = { startup: '新開', resume: '接續', clear: '清空後', compact: '壓縮後' }
 const count = (v: unknown): number | null => Number.isSafeInteger(v) && Number(v) >= 0 ? Number(v) : null
 const list = (v: unknown): any[] => Array.isArray(v) ? v.filter(x => x && typeof x === 'object') : []
@@ -33,7 +33,7 @@ export function watchRow(raw: any, member: string, now: number) {
     title: clean(raw.title || raw.description), state: clean(raw.state ?? raw.activity) ?? 'unknown', parent: clean(raw.parent, 128), model: clean(raw.model, 120),
     started_at: stamp(raw.started_at ?? raw.turn?.started_at ?? raw.activity_since), last_activity_at: last, ended_at: stamp(raw.ended_at),
     quiet_s: count(raw.quiet_s) ?? age(last, now), doing: clean(step?.tool ?? step?.name ?? (step?.kind === 'thinking' ? '思考中' : step?.kind === 'writing' ? '撰寫中' : null)),
-    what: clean(step?.what ?? raw.what, 120), last_text: clean(raw.result ?? raw.last_text), steps: null as Steps | null, note: null as string | null }
+    what: clean(step?.what ?? raw.what, 120), last_text: clean(raw.result ?? raw.last_text, 300), steps: null as Steps | null, note: null as string | null }
 }
 export type WatchRow = ReturnType<typeof watchRow>
 function workView(w: any) {
@@ -50,34 +50,42 @@ export function memberId(row: any): string { return row?.agent ?? row?.id ?? row
 export function memberView(raw: any, now: number, quotaText: boolean, reduced = false, jobOwner?: string) {
   const id = memberId(raw), status = raw.status ?? raw, detail = status.detail ?? {}
   const obs = raw.observation ?? status.observation ?? status
-  reduced ||= [raw.access,raw.scope,raw.visibility].some(v => v === 'reduced' || v === 'peer') || raw.full === false
+  reduced ||= raw.reduced === true || [raw.access,raw.scope,raw.visibility,raw.view].some(v => v === 'reduced' || v === 'peer') || raw.full === false
   const sessions = list(obs.sessions), main = sessions.find(s => s.kind === 'main')
   const state = clean(status.state ?? raw.state ?? (obs.presence === 'offline' ? 'offline' : obs.rollup?.activity ?? main?.activity)) ?? 'unknown'
   const v = raw.verdict ?? status.verdict ?? obs.verdict ?? detail.verdict
   const kind = kindOf(v?.kind ?? v), since = stamp(v?.since ?? raw.verdict_since ?? status.since ?? main?.activity_since)
   const verdict = kind ? { kind, since, level: kind === 'walled' ? 1 : ['idle','working'].includes(kind) ? 0 : 2,
     evidence: reduced || kind === 'walled' && !quotaText ? null : clean(v.evidence,160) } : null
-  const bg = obs.background ?? detail.background ?? {}, q = obs.queue ?? detail.queue ?? {}
+  const bg = obs.background ?? detail.background ?? raw.background ?? {}, q = obs.queue ?? detail.queue ?? {}
   const details = list(bg.agent_details ?? raw.rows)
-  const children = reduced ? details.filter(r => jobOwner && r.kind === 'job' && r.for === jobOwner) : details
-  const rows = [...children, ...sessions.filter(s => !reduced && s.kind === 'lane' && !children.some(c => c.id === s.id))].map(r => watchRow(r,id,now))
+  const children = reduced ? details.filter(r => jobOwner && r.for === jobOwner) : details
+  const rows = [...children, ...sessions.filter(s => !reduced && s.kind === 'lane' && !children.some(c => c.id === s.id))].map(r => watchRow(reduced ? {
+    id: r.id, kind: r.kind, for: r.for, state: r.state, description: r.description, started_at: r.started_at,
+    last_activity_at: r.last_activity_at, quiet_s: r.quiet_s, last_tool: r.last_tool, what: r.what, result: r.result, model: r.model,
+  } : r,id,now))
   const reportAge = count(raw.reported_s_ago ?? raw.report_age_s ?? raw.age_s)
   const reported = stamp(obs.reported_at ?? raw.reported_at ?? status.at ?? raw.updated_at) ?? (reportAge === null ? null : new Date(now - reportAge * 1000).toISOString())
   const age_s = age(reported,now)
   return { id, name: clean(raw.display_name,120) || id, state, state_since: stamp(status.since ?? main?.activity_since ?? since), verdict, since,
     reported_at: reported, age_s, stale: age_s === null || age_s > 60, reduced, rows,
-    running: reduced ? null : count(bg.agents) ?? (rows.length ? rows.filter(r => r.state === 'running' && r.kind !== 'job').length : null),
-    shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors),
+    running: reduced ? null : count(bg.agents) ?? (rows.length ? rows.filter(r => r.state === 'running' && (r.kind === 'subagent' || r.kind === 'lane')).length : null),
+    shells_scanning: !reduced && raw.shells_scanning === true, shells_history_limited: !reduced && raw.shells_history_limited === true,
+    shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors), tasks: reduced ? null : count(bg.tasks),
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
       items: (reduced ? [] : list(q.items)).map(i => ({ at: stamp(i.at), from: clean(i.from,120), kind: clean(i.kind,32), preview: clean(i.preview,80) }))
         .sort((a,b) => oldestFirst(a.at,b.at)).slice(0,5) },
-    work: reduced ? null : workView(obs.work ?? raw.work), history: list(raw.history ?? status.history).map(h => ({
+    work: reduced ? null : workView(obs.work ?? raw.work), history: (reduced ? [] : list(raw.history ?? status.history)).map(h => ({
       at: stamp(h.at ?? h.since), state: clean(h.state), verdict: kindOf(h.verdict?.kind ?? h.detail?.verdict?.kind ?? h.verdict_kind ?? h.verdict) })),
     steps: null as Steps | null, note: null as string | null }
 }
 export type WatchMember = ReturnType<typeof memberView>
 export type UnknownName = { asked: string; close: string[] }
-export type Snapshot = { members: WatchMember[]; mine: WatchRow[]; unknown: UnknownName[] }
+type ShellCoverage = Pick<WatchMember, 'shells_scanning' | 'shells_history_limited'>
+export function shellCoverage(m?: ShellCoverage): string {
+  return [m?.shells_scanning && '背景指令讀取中', m?.shells_history_limited && '背景指令只涵蓋最近 64 MB 的紀錄'].filter(Boolean).join('　')
+}
+export type Snapshot = { mineCoverage?: ShellCoverage; members: WatchMember[]; mine: WatchRow[]; unknown: UnknownName[] }
 export const walled = (m: WatchMember) => m.verdict?.kind === 'walled' || !m.verdict && m.state === 'walled'
 export const problem = (m: WatchMember) => m.verdict?.level === 2 || m.stale
 const priority = (m: WatchMember) => walled(m) ? 2 : problem(m) ? 0 : 1
@@ -85,18 +93,21 @@ export const compareMembers = (a: WatchMember, b: WatchMember) => priority(a) - 
 const quietMark = (r: WatchRow) => r.state !== 'running' || r.quiet_s === null ? '' : r.quiet_s > watchSettings().quietRed ? '🔴' : r.quiet_s > watchSettings().quietWarn ? '🟡' : ''
 export function memberLine(m: WatchMember, now: number, detail = false) {
   const elapsed = age(m.since,now), oldest = age(m.queue.oldest_at,now)
+  const shellDetails = m.rows.filter(r => r.kind === 'shell' && r.state === 'running').length
   const name = m.name === m.id ? m.id : m.name + '（' + m.id + '）'
   const verdict = m.verdict ? verdicts[m.verdict.kind] : label(m.state) + '（沒有判定）'
   const issues = m.rows.filter(r => quietMark(r) === '🔴' || r.state === 'stuck' || r.state === 'stopped').length
   return [[walled(m) ? '' : problem(m) ? '🔴 ' : '· ', name].join('') + '　' + (detail && m.verdict && !walled(m) && label(m.state) !== verdict ? label(m.state) + '／' : '') + verdict,
     elapsed === null ? null : time(m.since) + ' 起（' + duration(elapsed) + '）', m.verdict?.evidence,
     m.reduced ? null : '子 agent ' + (m.running ?? '—') + ' 執行／' + (m.running === null && !m.rows.length ? '—' : issues) + ' 異常',
+    m.shells ? '背景指令 ' + m.shells + (shellDetails < m.shells ? '（' + shellDetails + ' 個有明細）' : '') : null,
+    m.monitors ? '監看 ' + m.monitors : null, shellCoverage(m),
     '佇列 ' + (m.queue.pending ?? '—') + (oldest === null ? '' : '（最早 ' + duration(oldest) + '前）'),
     m.age_s === null ? '（沒有回報時間）' : m.stale ? '（' + Math.floor(m.age_s / 60) + ' 分鐘沒回報）' : duration(m.age_s) + '前回報'].filter(Boolean).join('　')
 }
-export function rowLine(r: WatchRow) {
+export function rowLine(r: WatchRow, now = Date.now()) {
   return [r.handle, r.title || r.id || '子 agent', r.title && r.id ? '[' + r.id + ']' : null, label(r.state), r.kind,
-    r.parent ? '上層 ' + r.parent : null, r.model, r.started_at ? time(r.started_at) + ' 開始' : null,
+    r.parent ? '上層 ' + r.parent : null, r.model, r.started_at ? dayTime(r.started_at, now) + ' 開始' : null,
     // a running row: how long it has been silent; one that is over: how long ago it stopped moving (「靜默 1,781 秒」 on a finished job read as a stall)
     [r.doing,r.what].filter(Boolean).join(' '), r.quiet_s === null ? null : r.state === 'running' ? quietMark(r) + '靜默 ' + duration(r.quiet_s) : duration(r.quiet_s) + '前停',
     r.last_text ? '結果 ' + r.last_text : null].filter(Boolean).join('　')
@@ -122,13 +133,13 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
   const total = s.members.length, walls = s.members.filter(walled).length, bad = s.members.filter(m => !walled(m) && problem(m)).length
   const ages = s.members.flatMap(m => m.age_s === null ? [] : [m.age_s])
   const oldest = ages.length ? '資料最舊 ' + duration(Math.max(...ages)) + '前' : '資料時間未明'
-  add(opts.mine ? '自己交辦 ' + s.mine.length + ' 件' : total + ' 位：' + bad + ' 位要看、' + walls + ' 位額度受限、' + (total - walls - bad) + ' 位正常' + (total ? '；' + oldest : ''))
+  add(opts.mine ? ['自己交辦 ' + s.mine.length + ' 件', shellCoverage(s.mineCoverage)].filter(Boolean).join('　') : total + ' 位：' + bad + ' 位要看、' + walls + ' 位額度受限、' + (total - walls - bad) + ' 位正常' + (total ? '；' + oldest : ''))
   for (const u of s.unknown) add(unknownLine(u))
   for (const m of s.members) {
     const out: WatchMember = { ...m, rows: [], queue: { ...m.queue, items: [] }, history: [], steps: null, work: null, note: null }
     add(memberLine(m,opts.now,opts.detail), () => json.members.push(out))
     if (opts.detail) {
-      for (const r of m.rows) add('  ' + rowLine(r), () => out.rows.push(r))
+      for (const r of m.rows) add('  ' + rowLine(r,opts.now), () => out.rows.push(r))
       for (const q of m.queue.items) add('  ' + ['排隊 ' + time(q.at),q.from,q.kind,q.preview].filter(Boolean).join('　'), () => out.queue.items.push(q))
       const w = m.work
       if (w) {
@@ -161,7 +172,7 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
   }
   for (const row of s.mine) {
     const out = { ...row, steps: null as Steps | null, note: null as string | null }
-    add(row.member + '　' + rowLine(row), () => json.mine.push(out))
+    add(row.member + '　' + rowLine(row,opts.now), () => json.mine.push(out))
     if (row.steps) addSteps(row.member,row.steps,out)
     if (row.note) add(row.note, () => { out.note = row.note })
   }

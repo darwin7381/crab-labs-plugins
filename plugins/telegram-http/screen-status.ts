@@ -459,8 +459,8 @@ export type ObsSession = { id: string; kind: 'main' | 'lane'; thread_id: string 
   activity_since: string | null; turn: TurnFact | null; doing: { kind: 'thinking' | 'tool' | 'compacting' | 'waiting_subagents'; tool: string | null; since: string } | null
   blockers: Blocker[]; last_turn: LastTurn | null }
 export type JobActivity = { id: string; kind: 'job'; for?: string; description: string; started_at: string; last_activity_at: string
-  state: 'running' | 'stopped' | 'finished'; result: string | null }
-export type Observation = { work?: Work; verdict?: Verdict | null; connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
+  state: 'running' | 'stopped' | 'finished'; result?: string | null; parent?: string; depth?: number }
+export type Observation = { capabilities?: string[]; work?: Work; verdict?: Verdict | null; connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
   main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null; agent_details?: (AgentActivity | JobActivity)[] } | null
   queue: ObservationQueue; last_activity_at: string | null; reported_at: string
   evidence: { source: 'classifier' | 'runtime'; confidence: number | null } }
@@ -468,7 +468,7 @@ export type Observation = { work?: Work; verdict?: Verdict | null; connector?: s
 export type RecordFacts = {
   /** Outstanding dispatches in this main's transcript. Read for every online main. */
   backgroundAgents?: () => BackgroundAgentSummary | null
-  agentRows?: (agents: number | null, hasTranscript: boolean) => AgentActivity[]
+  agentRows?: (agents: number | null, hasTranscript: boolean, pinned: AgentActivity[]) => AgentActivity[]
   /** the text of a limit the program (usage_wall.py's state) cleared after the newest limit message in the transcript: that same text still on the
    *  screen is the cleared wall's, not a new one (11-26 07:13Z: chiron, eurymedon, angelia held as walled for 20 min after probe_after_switch) */
   cleared_limit_text?: string | null
@@ -581,7 +581,7 @@ function finishRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusV
   }
   if (f.agentRows) {
     const bg = observation.background
-    const rows = f.agentRows(bg?.agents ?? null, !!recorded)
+    const rows = f.agentRows(bg?.agents ?? null, !!recorded, bg?.agent_details ?? [])
     if (rows.length || (bg?.agents ?? 0) > 0) {
       observation.background = { shells: null, monitors: null, tasks: null, agents: null, ...bg, agent_details: rows }
     }

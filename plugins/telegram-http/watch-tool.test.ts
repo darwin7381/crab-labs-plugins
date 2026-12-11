@@ -345,3 +345,88 @@ test('a pending peek can actually expire or finish on a later watch without open
   state = 'pending'; await watch.call(args); state = 'done'
   expect(await watch.call(args)).toContain('themis／main'); expect(posts).toBe(2)
 })
+
+test('screen shell and monitor counts distinguish partial details and an unfinished cold scan', async () => {
+  const watch = new Watch({ agent: 'self', transcript: () => null,
+    localStatus: () => ({ background: { shells: 2, monitors: 3 } }),
+    children: () => ({ running: 0, shells_scanning: true, shells_history_limited: true,
+      children: [{ id: 's', kind: 'shell', state: 'running' } as any], truncated: false, read_at: new Date().toISOString() }) })
+  const text = await watch.call({ who: 'self' })
+  expect(text).toContain('背景指令 2（1 個有明細）'); expect(text).toContain('監看 3')
+  expect(text).toContain('背景指令讀取中'); expect(text).toContain('64 MB')
+  const mine = await watch.call({ mine: true })
+  expect(mine).toContain('背景指令讀取中'); expect(mine).toContain('64 MB')
+  watch.d.localStatus = () => ({ background: { shells: 1, monitors: 0 } })
+  const equal = await watch.call({ who: 'self' })
+  expect(equal).toContain('背景指令 1'); expect(equal).not.toContain('個有明細'); expect(equal).not.toContain('監看')
+})
+
+for (const error of ['peek_unavailable', {code: 'peek_unavailable'}]) test('peek_unavailable (' + typeof error + ') is printed immediately and opens no long poll', async () => {
+  const paths: string[] = []
+  const watch = new Watch({ agent: 'self', children: () => null, transcript: () => null, localStatus: () => ({}),
+    request: async (method, path) => {
+      paths.push(method + ' ' + path)
+      return method === 'POST' ? { status: 409, json: { error, why: 'offline' } } :
+        { status: 200, json: { data: { members: [{ id: 'peer', full: true }] } } }
+    } })
+  expect(await watch.call({ who: 'peer', minutes: 3 })).toContain('對方的常駐程式太舊／不在線，看不了最近幾分鐘')
+  expect(paths.filter(p => p.startsWith('GET /v1/peek/'))).toEqual([])
+})
+
+test('mine with who receives the named member and a reduced commissioned row from a different member; own rows stay local', async () => {
+  const calls: string[] = []
+  const jobs = [{ id: 'work', kind: 'lane', for: 'nestor', description: '核對成交', state: 'finished', model: 'm',
+    started_at: at(90), last_activity_at: at(10), quiet_s: 10, last_tool: { name: 'Read', at: at(10) },
+    what: 'reports.csv', result: '交'.repeat(270), parent: 'private-parent' },
+    { id: 'another', kind: 'job', for: 'other', description: 'private-work', state: 'running' }]
+  const localJob = { ...child, id: 'local-codex', kind: 'job' }
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+    const u = new URL(req.url); calls.push(u.pathname + u.search)
+    return Response.json({ data: { members: [
+      { id: 'desk', full: true, state: 'idle', reported_at: at(1) },
+      { agent: 'runner', state: 'busy', since: at(90), verdict: null, queue: { pending: 0 }, reported_s_ago: 0, background: { agent_details: jobs } },
+      { id: 'nestor', full: true, background: { agent_details: [{ id: 'stale-remote', kind: 'job', for: 'nestor' }] } },
+    ] } })
+  } })
+  try {
+    const watch = new Watch({ ...options, children: () => ({ children: [localJob], running: 0, read_at: at(0), truncated: false }) as any,
+      request: async (_, path) => { const res = await fetch(server.url.origin + path); return { status: res.status, json: await res.json() } } })
+    const snap = await watch.snapshot({ who: ['desk','nestor'], mine: true })
+    expect(calls).toEqual(['/v1/watch?who=desk%2Cnestor&mine=1'])
+    expect(snap.members.map(m => m.id).sort()).toEqual(['desk','nestor','runner'])
+    expect(snap.members.find(m => m.id === 'runner')?.reduced).toBe(true)
+    expect(snap.mine.map(r => r.id)).toEqual(['local-codex','work'])
+    expect(snap.mine[1]).toMatchObject({ member: 'runner', kind: 'lane', for: 'nestor', title: '核對成交', state: 'finished',
+      doing: 'Read', what: 'reports.csv', last_text: '交'.repeat(270), quiet_s: 10, parent: null })
+    expect(JSON.stringify(snap.mine)).not.toMatch(/private-|stale-remote|another/)
+  } finally { server.stop(true) }
+})
+
+for (const status of [400,404]) test('mine scans legacy member cards on HTTP ' + status + ' and leaves the desk out without who', async () => {
+  const paths: string[] = []
+  const watch = new Watch({ ...options, request: async (_,path) => {
+    paths.push(path)
+    if (path.startsWith('/v1/watch')) return { status, json: {} }
+    if (path === '/status?agent=*') return ok({ agents: [{ agent: 'desk', state: 'idle' }] })
+    if (path.startsWith('/v1/members?')) return ok({ data: { items: [{ id: 'runner', status: { background: { agent_details: [
+      { id: 'mine', kind: 'shell', for: 'nestor', state: 'running', description: 'owned' },
+      { id: 'theirs', kind: 'job', for: 'other', state: 'finished' }] } } }] } })
+    return { status: 403, json: {} }
+  } })
+  const snap = await watch.snapshot({ mine: true })
+  expect(snap.members.map(m => m.id)).toEqual(['runner'])
+  expect(snap.mine.map(r => r.id)).toEqual(['a7','mine'])
+  expect(paths).not.toContain('/v1/members/desk')
+  const combined = await watch.snapshot({ who: 'desk', mine: true })
+  expect(combined.members.map(m => m.id).sort()).toEqual(['desk','runner'])
+})
+
+test('row starts use the Taipei date on another day and only the time on the current day, including mine', async () => {
+  const clock = Date.parse('2026-12-11T17:00:00Z') // Dec 12 at 01:00 in Taipei
+  const rows = [{ ...child, started_at: '2026-12-11T02:56:00Z' }, { ...child, id: 'today', started_at: '2026-12-11T16:01:00Z' }]
+  const watch = new Watch({ ...options, now: () => clock, children: () => ({ children: rows as any, running: 2, read_at: new Date(clock).toISOString(), truncated: false }) })
+  for (const args of [{ who: 'nestor', detail: true }, { mine: true }]) {
+    const text = await watch.call(args)
+    expect(text).toContain('12-11 10:56 開始'); expect(text).toContain('00:01 開始'); expect(text).not.toContain('12-12 00:01')
+  }
+})

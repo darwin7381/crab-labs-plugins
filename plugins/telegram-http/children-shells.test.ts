@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readSync, rmSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ChildShells, type ShellOwner } from './children-shells.ts'
+import { ChildShells, SHELL_READ_BYTES, SHELL_UNKNOWN_BYTES, type ShellOwner } from './children-shells.ts'
+import { Journal } from './lanes-state.ts'
 import { TRANSCRIPT_TAIL_BYTES } from './liveness.ts'
 
 const start = '2026-12-11T17:00:00.000Z', last = '2026-12-11T17:01:00.000Z', end = '2026-12-11T17:02:00.000Z'
@@ -75,12 +76,12 @@ test('an exited or replaced owner ends a shell once; a disappeared owner stays v
   expect(read([{ ...owner, since: Date.parse(last) }])[0]).toMatchObject({ state: 'ended', ended_at: last })
 })
 
-test('a cold tail skips an old launch; a warm cursor retains it and drains notices even across a long append', () => {
+test('a cold scan recovers the launch and a warm cursor retains it across a long append', () => {
   add(use('a', 'A'), receipt('a', 'sa'))
   expect(read()[0]?.state).toBe('running')
   add({ type: 'assistant', uuid: 'oversized', data: 'x'.repeat(TRANSCRIPT_TAIL_BYTES + 200) })
   expect(read()[0]?.state).toBe('running')
-  expect(new ChildShells().read([owner], now, now - windowMs)).toEqual([])
+  expect(new ChildShells().read([owner], now, now - windowMs)[0]?.state).toBe('running')
   add({ ...notice('sa', 'completed'), uuid: 'returned', parentUuid: 'oversized' },
     { type: 'progress', data: 'y'.repeat(TRANSCRIPT_TAIL_BYTES * 2) })
   read()
@@ -96,3 +97,92 @@ test('a partial receipt is committed at its newline; a transcript replacement dr
   writeFileSync(path, lines(use('b'), receipt('b', 'sb')))
   expect(read().map(r => r.id)).toEqual(['sb'])
 })
+
+test('a launch 20 MiB before the tail survives cold start; seeking and draining share the byte and time budgets', () => {
+  const old = '2026-12-09T00:00:00Z'
+  const padding = (timestamp: string) => lines({ type: 'progress', timestamp, data: 'x'.repeat(8000) }).repeat(2700)
+  writeFileSync(path, padding(old))
+  add(use('a','報表'), receipt('a','long-running'))
+  appendFileSync(path, padding(last))
+  let bytes = 0, calls = 0
+  reader = new ChildShells((fd, buf, off, len, pos) => { bytes += len; return readSync(fd, buf, off, len, pos) }, () => 0)
+  const o = { ...owner, since: Date.parse(start) - 1000 }
+  let rows
+  do {
+    bytes = 0; rows = read([o]); calls++
+    expect(bytes).toBeLessThanOrEqual(SHELL_READ_BYTES)
+  } while (reader.scanning && calls < 60)
+  expect(calls).toBeGreaterThan(1); expect(calls).toBeLessThan(18)
+  expect(rows).toMatchObject([{ id: 'long-running', state: 'running' }])
+  // A recently restarted process has no reason to drain the previous process's 20 MiB,
+  // even when that other process was working within the display window.
+  bytes = 0
+  reader = new ChildShells((fd, buf, off, len, pos) => { bytes += len; return readSync(fd, buf, off, len, pos) }, () => 0)
+  read([{ ...o, since: Date.parse(last) + 1 }])
+  expect(reader.scanning).toBe(false); expect(bytes).toBeLessThan(1024 * 1024)
+  let tick = 0; bytes = 0
+  reader = new ChildShells((fd, buf, off, len, pos) => { bytes += len; return readSync(fd, buf, off, len, pos) }, () => tick++ * 5)
+  read([o])
+  expect(reader.scanning).toBe(true); expect(bytes).toBeLessThan(SHELL_READ_BYTES)
+})
+
+test('unknown process start reports its 64 MiB coverage; a Monitor receipt cannot create a Bash row', () => {
+  const other = use('monitor','an observer'); other.message.content[0]!.name = 'Monitor'
+  add(other, receipt('monitor','sm'))
+  expect(read()).toEqual([])
+  truncateSync(path, SHELL_UNKNOWN_BYTES + 8192)
+  reader = new ChildShells()
+  read()
+  expect(reader.historyLimited).toBe(true); expect(reader.scanning).toBe(true)
+})
+
+test('a /clear keeps live commands with the same process and a notice in its new transcript closes the old launch', () => {
+  const before = { ...owner, processKey: '12/start' }
+  add(use('a','old shell'), receipt('a','sa'))
+  expect(read([before])[0]?.state).toBe('running')
+  const after = { ...before, session_id: 'next', transcript: join(root, 'next.jsonl') }
+  writeFileSync(after.transcript, '')
+  expect(read([after])[0]?.state).toBe('running')
+  writeFileSync(after.transcript, lines(notice('sa','completed')))
+  expect(read([after])[0]?.state).toBe('finished')
+})
+
+test('journal replay recovers only transcript registrations since the current process start', () => {
+  let at = now - 1000
+  const journal = new Journal(join(root, 'journal'), () => at)
+  for (const sid of ['reused-pid-session', 'before-clear', 'after-clear']) {
+    journal.write('main', '42', 'idle', { pid: 42, session_id: sid, transcript_path: join(root, sid + '.jsonl') })
+    at += 1000
+  }
+  const restarted = new Journal(journal.path); restarted.load()
+  expect(restarted.mainTranscripts(42, now).map(f => f.session_id)).toEqual(['before-clear','after-clear'])
+  expect(restarted.mainTranscripts(43, now)).toEqual([])
+})
+
+test('a fork from a neutral row retracts the launch on the abandoned branch', () => {
+  add({ ...use('one'), uuid: 'u1' }, { ...receipt('one','one'), uuid: 'r1', parentUuid: 'u1' },
+    { type: 'assistant', uuid: 'neutral', parentUuid: 'r1', message: { content: [] } },
+    { ...use('two'), uuid: 'u2', parentUuid: 'neutral' }, { ...receipt('two','two'), uuid: 'r2', parentUuid: 'u2' })
+  expect(read().length).toBe(2)
+  add({ type: 'assistant', uuid: 'fork', parentUuid: 'neutral', message: { content: [] } })
+  expect(read().map(c => c.id)).toEqual(['one'])
+})
+
+for (const finalRow of [{ type: 'assistant', message: { content: [], stop_reason: 'end_turn' } }, { type: 'system', subtype: 'turn_duration' }]) {
+  test('the real Bash receipt separates the output pathname from its instructions and ends turn-bound work on ' + finalRow.type, () => {
+    out = join(root, 'output with spaces.output')
+    writeFileSync(out, output); utimesSync(out, new Date(last), new Date(last))
+    const result = (tool: string, id: string, notice: string) => {
+      const r = receipt(tool, id)
+      r.message.content[0]!.content[0]!.text += '. ' + notice
+      return r
+    }
+    add(use('bounded', 'one turn'), result('bounded', 's1', 'If it exits while you are still working you will be notified, but it is terminated when you give your final response and no notification can follow that — so do not end your turn to wait for it.'),
+      use('persistent', 'more than one turn'), result('persistent', 's2', 'You will be notified when it completes, even after your final response.'))
+    expect(read().map(c => [c.state, c.last_activity_at])).toEqual([['running',last],['running',last]])
+    add({ ...finalRow, timestamp: end })
+    expect(read().map(c => [c.id,c.state,c.ended_at])).toEqual([['s1','ended',end],['s2','running',null]])
+    add(notice('s1','completed'))
+    expect(read()[0]?.state).toBe('finished')
+  })
+}

@@ -210,3 +210,60 @@ test('daemon GET and MCP read the same rows, the CLI waits for done and returns 
     const unknown = await runner(['a','absent']); expect(unknown.code).toBe(3); expect(unknown.stdout).toContain('接近的有')
   } finally { await daemon?.stop(); onsen.stop(true); api.stop() }
 },20_000)
+
+test('mine wait sends only the explicit who and scans owned rows when the old wait rejects mine', async () => {
+  for (const old of [false,true]) {
+    let clock = epoch, queries: URLSearchParams[] = []
+    const watch = new Watch({ ...base, now: () => clock, request: async (_,path) => {
+      const url = new URL(path, 'http://127.0.0.1')
+      if (url.pathname.endsWith('/wait')) {
+        queries.push(url.searchParams)
+        return old ? { status: 400, json: {} } : ok({ data: { hit: { member: 'runner', cond: 'done', row: 's', text: '完成' } } })
+      }
+      const state = clock === epoch ? 'running' : 'finished'
+      return ok({ data: { members: [{ id: 'runner', full: false, state: 'busy', reported_at: iso(clock), background: {
+        agent_details: [{ id: 's', kind: 'shell', for: 'self', state, result: '完成' }] } }] } })
+    } })
+    const out = await waitForWatch(watch,{ mine: true },'done',20,undefined,ticking(ms => { clock+=ms }))
+    expect(out).toEqual({ code: 0, text: 'done　runner／s　完成' })
+    expect(queries).toHaveLength(1); expect(queries[0]!.get('mine')).toBe('1'); expect(queries[0]!.has('who')).toBe(false)
+  }
+})
+
+test('an idle main with a running child, shell or monitor cannot satisfy a rowless done or idle', () => {
+  const view = (state: string, background: any) => memberView({ id: 'remote', state, reported_at: iso(epoch), background }, epoch, false)
+  const busy = view('busy',{}), idle = view('idle',{})
+  const rows = [undefined,'running','busy','paused','stuck','walled'].map(state => ({ agents: 0, agent_details: [{ id: 'w', kind: 'job', state }] }))
+  for (const b of [{ agents: 1 }, { shells: 1 }, { monitors: 1 }, { tasks: 1 }, ...rows]) {
+    const held = view('idle',b)
+    expect(evaluateWait(held,busy,conditions('done,idle'),epoch,'self',false)).toBeNull()
+    expect(evaluateWait(idle,held,conditions('done'),epoch,'self',false)?.cond).toBe('done')
+  }
+  const unknown = memberView({ id: 'remote', verdict: { kind: 'idle' }, reported_at: iso(epoch) },epoch,false)
+  expect(evaluateWait(unknown,busy,conditions('done,idle'),epoch,'self',false)).toBeNull()
+})
+
+test('a 200 wait owns every remote decision including the initial condition and the final snapshot after the 25-second boundary', async () => {
+  for (const rule of ['done','idle','quiet:1']) {
+    let clock = epoch, polls = 0, reads = 0
+    const watch = new Watch({ ...base, now: () => clock, request: async (_, path) => {
+      if (path.startsWith('/v1/watch/wait')) { polls++; return ok({ data: { hit: null } }) }
+      reads++
+      return ok({ data: { members: [{ id: 'remote', state: reads === 1 && rule === 'done' ? 'busy' : 'idle',
+        reported_at: iso(clock), background: { agents: 0, agent_details: rule === 'quiet:1' || reads > 1 ?
+          [{ id: 'c', state: reads > 1 ? 'finished' : 'running', kind: 'job', quiet_s: 900, result: 'late snapshot' }] : [] } }] } })
+    } })
+    const out = await waitForWatch(watch,{ who: 'remote' },rule,28,undefined,ticking(ms => { clock+=ms }))
+    expect(out.code).toBe(2); expect(polls).toBe(2); expect(reads).toBe(2)
+  }
+})
+
+test('a scoped mine hit can name work that started and finished between two listings', async () => {
+  let reads = 0
+  const watch = new Watch({ ...base, request: async (_,path) => {
+    if (path.startsWith('/v1/watch/wait')) return ok({ data: { hit: { member: 'late-runner', cond: 'done', row: 'j', text: '核對完畢' } } })
+    reads++; return ok({ data: { members: [] } })
+  } })
+  expect(await waitForWatch(watch,{ mine: true },'done',3)).toEqual({ code: 0, text: 'done　late-runner／j　核對完畢' })
+  expect(reads).toBe(1)
+})

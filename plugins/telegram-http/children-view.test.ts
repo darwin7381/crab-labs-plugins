@@ -6,7 +6,7 @@ import { childLaneOwners } from './children-daemon.ts'
 import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
-import { agentRowsEnabled, validAgentRow } from './onsen-agent-rows.ts'
+import { validAgentRow } from './onsen-agent-rows.ts'
 import { BackgroundAgents } from './background-agents.ts'
 import { formatStatusLine } from './onsen-visible.ts'
 import { programRecord } from './screen-status.ts'
@@ -15,6 +15,8 @@ import { ChildUsage, USAGE_BYTES_PER_COMPOSITION } from './children-usage.ts'
 import { ChildTranscripts } from './children-transcript.ts'
 import { ChildrenReader, type ChildLane, type MainOwner } from './children-view.ts'
 
+import { featureOn } from './onsen-accepts.ts'
+const detailed = { detail: true, job: false, shell: false, member: 'self' }
 const first = '2026-12-11T14:48:00.000Z'
 const step = '2026-12-11T14:49:00.000Z'
 const done = '2026-12-11T14:50:00.000Z'
@@ -326,7 +328,7 @@ for (const count of [0, 1, 2, 5, 25]) {
     const bg = new BackgroundAgents()
     const observe = (setting?: string) => programRecord({ state: 'idle' }, {
       now: data.clock, backgroundAgents: () => bg.read(main.dir, main.session_id),
-      agentRows: agentRowsEnabled(setting) ? n => view.agentRows(n, bg.pinOrder(), () => { throw Error('invalid row') }) : undefined,
+      agentRows: featureOn(true, setting, 'self') ? n => view.agentRows(n, bg.pinOrder(), [], detailed, () => { throw Error('invalid row') }) : undefined,
     }).observation
     const before = observe('0'), after = observe()
     expect(JSON.stringify(observe('off'))).toBe(JSON.stringify(before))
@@ -354,17 +356,17 @@ test('Onsen includes nested and lane children, enforces the count, and expires s
   const l = lane('worker', { state: 'running', at: first })
   data.lanes.push(l)
   putChild({ dir: join(root, 'lane-project'), session_id: l.session_id }, 'lane-child', {}, jsonl(assistant([text('work')])), done)
-  const rows = (n: number) => view.agentRows(n, [], () => { throw Error('invalid row') })
-  expect(rows(20).map(r => [r.id, r.state])).toEqual([['lane-child', 'running'], ['inner', 'running'], ['outer', 'running'], ['wall', 'walled'], ['stopped', 'stopped']])
-  expect(rows(20)[3]?.last_tool).toEqual({ name: 'Bash', at: step })
-  expect(rows(1).map(r => r.id)).toEqual(['lane-child', 'stopped'])
+  const rows = (n: number) => view.agentRows(n, [], [], detailed, () => { throw Error('invalid row') })
+  expect(rows(20).map(r => [r.id, r.state])).toEqual([['lane-child', 'running'], ['inner', 'running'], ['outer', 'running'], ['worker', 'running'], ['wall', 'walled'], ['stopped', 'stopped'], ['finished', 'finished']])
+  expect(rows(20).find(r => r.id === 'wall')?.last_tool).toEqual({ name: 'Bash', at: step })
+  expect(rows(1).map(r => r.id)).toEqual(['lane-child', 'stopped', 'finished'])
   const offline = programRecord({ state: 'offline' }, { agentRows: () => rows(0) }).observation
-  expect(offline.background?.agent_details?.map(r => r.id)).toEqual(['stopped'])
+  expect(offline.background?.agent_details?.map(r => r.id)).toEqual(['stopped','finished'])
   expect(checkObservation(offline)).toEqual([])
   data.clock += 10 * 60_000 - 1
-  expect(rows(20)).toHaveLength(5)
+  expect(rows(20)).toHaveLength(6)
   data.clock += 2000
-  expect(rows(20).map(r => r.id)).toEqual(['lane-child', 'inner', 'outer'])
+  expect(rows(20).map(r => r.id)).toEqual(['lane-child', 'inner', 'outer', 'worker'])
 })
 
 test('a malformed child is logged and dropped independently; the local validator checks the wire fields', () => {
@@ -372,7 +374,7 @@ test('a malformed child is logged and dropped independently; the local validator
   putChild(main, 'good')
   putChild(main, 'broken', { toolUseId: 'x'.repeat(121) })
   const warnings: string[] = []
-  const rows = view.agentRows(1, [], m => warnings.push(m))
+  const rows = view.agentRows(1, [], [], detailed, m => warnings.push(m))
   expect(warnings).toHaveLength(1)
   expect(rows.map(r => r.id)).toEqual(['good'])
   const a = rows[0]!
@@ -387,7 +389,7 @@ function usageRow(id: string, input: number, output: number) {
     usage: { input_tokens: input, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: output } } }
 }
 
-test('health counts each genuine message ID once, including later usage snapshots, and keeps tokens local', () => {
+test('health counts each genuine message ID once, including later usage snapshots, and reports tokens when the server accepts detail', () => {
   const { main, data, view } = fixture()
   const one = usageRow('msg1', 10, 1)
   const synthetic = usageRow('placeholder', 100, 50)
@@ -397,7 +399,7 @@ test('health counts each genuine message ID once, including later usage snapshot
   const transcript = meta.replace('.meta.json', '.jsonl')
   const get = () => view.read()!.children[0]!.tokens
   expect(get()).toEqual({ in: 27, out: 10 })
-  expect(view.agentRows(1, [], () => {})[0]).not.toHaveProperty('tokens')
+  expect(view.agentRows(1, [], [], detailed, () => {})[0]).toHaveProperty('tokens')
   const row = Buffer.from(JSON.stringify(usageRow('msg3', 3, 1)))
   const split = row.indexOf(Buffer.from('進')) + 1
   appendFileSync(transcript, row.subarray(0, split))
@@ -445,4 +447,36 @@ test('usage has one byte budget across children and reads only newly appended by
   appendFileSync(paths[1]!, addition)
   expect(run()).toEqual({ tokens: [total, { in: 13, out: 5 }], bytes: Buffer.byteLength(addition) })
   expect(offsets.at(-1)).toBe(size)
+})
+
+test('negotiated details include whitelisted targets, parent, tokens and masked terminal results for ten minutes', () => {
+  const { main, data, view } = fixture()
+  putChild(main, 'outer', { toolUseId: 'dispatch' }, jsonl(assistant([tool('Read', { file_path: 'reports/daily.csv', content: 'secret-body' })])), done)
+  putChild(main, 'closed', { parentAgentId: 'outer', finished: true }, jsonl(assistant([text('交回 TOKEN=abc123secret ' + '好'.repeat(350))])), done)
+  putChild(main, 'shell-copy', {}, jsonl(assistant([tool('Bash', { command: 'echo private', description: 'echo private' })])), done)
+  putChild(main, 'prompt-copy', {}, jsonl(assistant([tool('Agent', { prompt: 'private prompt', description: 'private prompt' })])), done)
+  const get = (n: number) => view.agentRows(n, [], [], { detail: true, job: false, shell: false, member: 'self' }, () => {})
+  const rows = get(3)
+  expect(rows.find(r => r.id === 'dispatch')).toMatchObject({ kind: 'subagent', parent: 'main', depth: 1, what: 'reports/daily.csv',
+    tokens: { in: 0, out: 0 }, last_tool: { name: 'Read', at: step }, state: 'running' })
+  const closed = rows.at(-1)!
+  expect(closed).toMatchObject({ id: 'closed', parent: 'dispatch', depth: 2, state: 'finished' })
+  expect(Array.from(closed.result!)).toHaveLength(300)
+  expect(JSON.stringify(rows)).not.toMatch(/abc123secret|secret-body|echo private|private prompt/)
+  expect(get(0).map(r => r.id)).toEqual(['closed'])
+  for (const extra of [{ depth: 0 }, { depth: 10 }, { what: 'x'.repeat(121) }, { result: 'x'.repeat(301) },
+    { tokens: { in: -1, out: 2 } }, { tokens: { in: 0 } }, { tokens: null }]) expect(validAgentRow({ ...closed, ...extra })).toBe(false)
+  data.clock = Date.parse(done) + 10*60_000 + 1
+  expect(get(0)).toEqual([])
+})
+
+test('a lane that just ended stays on the wire for ten minutes even if its last output is old', () => {
+  const { data, view } = fixture()
+  const l = lane('recently-finished', { state: 'finished', at: done })
+  utimesSync(l.transcript, new Date(Date.parse(done) - 3600_000), new Date(Date.parse(done) - 3600_000))
+  data.lanes.push(l)
+  const get = () => view.agentRows(0, [], [], detailed, () => {})
+  expect(get()).toMatchObject([{ id: 'recently-finished', kind: 'lane', state: 'finished' }])
+  data.clock += 10 * 60_000 + 1
+  expect(get()).toEqual([])
 })

@@ -5,7 +5,7 @@ import { readCodexJobs } from './children-jobs.ts'
 import { ChildShells, type ShellOwner } from './children-shells.ts'
 import { ChildUsage, USAGE_BYTES_PER_COMPOSITION, type ChildTokens } from './children-usage.ts'
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
-import { MAX_AGENT_ROWS, selectAgentRows, validAgentRow, type ChildAgentRow } from './onsen-agent-rows.ts'
+import { watchAgentRows, type AgentActivity, type ReportChild, type RowFeatures } from './onsen-agent-rows.ts'
 import { redact } from './duty-officer.ts'
 import { linesBack } from './transcript-lines.ts'
 
@@ -28,18 +28,18 @@ export type Child = {
   last_text: string | null
 }
 
-export type ChildrenView = { running: number; running_jobs?: number; running_shells?: number; children: Child[]; truncated: boolean; read_at: string }
+export type ChildrenView = { running: number; running_jobs?: number; running_shells?: number; shells_scanning?: boolean; shells_history_limited?: boolean; children: Child[]; truncated: boolean; read_at: string }
 export const CHILDREN_RECENT_MS = 30 * 60_000
 const LIMIT = 60
 
-export type MainOwner = { dir: string; session_id: string; alive: boolean; since?: number | null }
+export type MainOwner = { processKey?: string; processSince?: number; previous?: {session_id: string; transcript: string}[]; dir: string; session_id: string; alive: boolean; since?: number | null }
 type Item = { from?: string; text?: string }
 export type ChildLane = {
   id: string; kind: string; session_id: string; transcript: string; title?: string; topic_name?: string
   run: { state: Child['state']; at: string; event?: string; item?: Item }
 }
 type Sources = { main(): MainOwner | null; lanes(): ChildLane[]; routingFile: string; now?: () => number
-  jobs?: { stateRoot: string; workspace: string }; jobRowsFor?: () => string | null }
+  jobs?: { stateRoot: string; workspace: string } }
 type Title = Pick<Child, 'title' | 'title_source'>
 type Identity = Pick<Child, 'id' | 'kind' | 'parent' | 'depth' | 'agent_type' | 'state'> & Title
 
@@ -167,8 +167,7 @@ export class ChildrenReader {
   private readonly transcripts = new ChildTranscripts()
   private readonly usage = new ChildUsage()
   private readonly shells = new ChildShells()
-  private rows: ChildAgentRow[] = []
-  private work: Child[] = []
+  private reports: ReportChild[] = []
   private composed = -Infinity
   private view: Required<ChildrenView> | null = null
 
@@ -216,44 +215,31 @@ export class ChildrenReader {
     return this.view
   }
 
-  agentRows(agents: number | null, pinOrder: readonly string[], warn: (message: string) => void): ChildAgentRow[] {
-    if (!this.read()) return []
-    const rows = selectAgentRows(this.rows, agents, pinOrder, (this.sources.now ?? Date.now)(), warn)
-    const member = this.sources.jobRowsFor?.()
-    if (!member) return rows
-    for (const c of this.work) {
-      if (rows.length === MAX_AGENT_ROWS) break
-      const row: ChildAgentRow = { id: c.id, ...(c.kind === 'job' ? { kind: 'job', for: member } : { kind: 'shell' }),
-        description: c.title, state: c.state === 'running' ? 'running' : 'stopped', started_at: c.started_at,
-        last_activity_at: c.last_activity_at, last_tool: c.doing?.kind === 'tool' ? { name: c.doing.tool, at: c.doing.since } : null }
-      if (validAgentRow(row)) rows.push(row)
-      else warn('onsen: dropped an invalid background ' + c.kind + ' row')
-    }
-    return rows
+  agentRows(agents: number | null, pinOrder: readonly string[], pinned: AgentActivity[], features: RowFeatures, warn: (message: string) => void): AgentActivity[] {
+    if (!this.read()) return features.detail ? [] : pinned
+    return watchAgentRows(this.reports, features, agents, pinOrder, pinned, (this.sources.now ?? Date.now)(), warn)
   }
 
   private compose(now: number): Required<ChildrenView> | null {
     const children: Child[] = [], metas = new Set<string>(), transcripts = new Set<string>()
-    this.rows = []
+    this.reports = []
     const usageBudget = { remaining: USAGE_BYTES_PER_COMPOSITION }
     const cutoff = now - CHILDREN_RECENT_MS
     const add = (id: Identity, path: string, st: Stats | null, since?: number | null, ended?: string, toolUseId?: string | null) => {
       const running = id.state === 'running'
-      if (!running && (!st || st.mtimeMs < cutoff)) return
+      const endedMs = ended ? Date.parse(ended) : NaN
+      if (!running && !(st && st.mtimeMs >= cutoff) && !(endedMs >= cutoff)) return
       const last_activity_at = st?.mtime.toISOString() ?? null
       let details
       try { details = st ? this.transcripts.read(path, st) : null } catch { return }
       transcripts.add(path)
-      if (id.kind === 'subagent' && id.state !== 'finished') {
-        this.rows.push({ id: toolUseId ?? id.id, description: id.title, started_at: details?.started_at ?? null,
-          last_activity_at, last_tool: details?.last_tool ?? null, model: details?.model ?? null,
-          state: !running ? 'stopped' : details?.walled ? 'walled' : 'running' })
-      }
       const doing = details?.doing
-      children.push({ ...id, tokens: st ? this.usage.read(path, st, usageBudget) : null, model: details?.model ?? null, started_at: details?.started_at ?? null,
+      const child: Child = { ...id, tokens: st ? this.usage.read(path, st, usageBudget) : null, model: details?.model ?? null, started_at: details?.started_at ?? null,
         last_activity_at, ended_at: running ? null : ended ?? last_activity_at,
         doing: running && doing && (since == null || Date.parse(doing.since) >= since) ? doing : null,
-        last_text: running ? null : details?.last_text ?? null })
+        last_text: running ? null : details?.last_text ?? null }
+      children.push(child)
+      this.reports.push({ child, id: toolUseId ?? id.id, lastTool: details?.last_tool, walled: running && !!details?.walled })
     }
     const scan = (dir: string, owner: string, alive: boolean, since?: number | null) => {
       const byId = this.sidecars.list(dir, metas)
@@ -315,7 +301,10 @@ export class ChildrenReader {
       const owners: ShellOwner[] = []
       if (knownMain) {
         scan(join(main.dir, main.session_id, 'subagents'), 'main', main.alive, main.since)
-        owners.push({ ...main, parent: 'main', transcript: join(main.dir, main.session_id + '.jsonl') })
+        for (const old of main.previous ?? []) {
+          if (old.session_id !== main.session_id && dirname(old.transcript) === main.dir) owners.push({ ...main, ...old, since: main.processSince ?? main.since, parent: 'main' })
+        }
+        owners.push({ ...main, since: main.processSince ?? main.since, parent: 'main', transcript: join(main.dir, main.session_id + '.jsonl') })
       }
       // One malformed lane row is left out; it does not empty the view (the main's own sub-agents are above).
       const allLanes = this.sources.lanes().filter(l => l && typeof l.id === 'string' && typeof l.transcript === 'string'
@@ -345,14 +334,15 @@ export class ChildrenReader {
         children.push(...readCodexJobs(jobs.stateRoot, jobs.workspace, laneBySession, cutoff))
       }
       children.push(...this.shells.read(owners, now, cutoff))
-      if (!knownMain && !children.length) return null
+      if (!knownMain && !children.length && !this.shells.scanning && !this.shells.historyLimited) return null
       children.sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running')
         || (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id.localeCompare(b.id))
-      this.work = children.filter(c => c.kind === 'job' || c.kind === 'shell')
+      for (const child of children) if (child.kind === 'job' || child.kind === 'shell') this.reports.push({ child, id: child.id,
+        lastTool: child.doing?.kind === 'tool' ? { name: child.doing.tool, at: child.doing.since } : null })
       const running = children.filter(c => c.state === 'running')
       return { running: running.filter(c => c.kind === 'subagent' || c.kind === 'lane').length,
         running_jobs: running.filter(c => c.kind === 'job').length, running_shells: running.filter(c => c.kind === 'shell').length,
-        children: children.slice(0, LIMIT),
+        shells_scanning: this.shells.scanning, shells_history_limited: this.shells.historyLimited, children: children.slice(0, LIMIT),
         truncated: children.length > LIMIT, read_at: new Date(now).toISOString() }
     } finally {
       this.sidecars.retain(metas)

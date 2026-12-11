@@ -15,7 +15,10 @@ export function checkObservation(s: any): string[] {
     const diff = [...got].filter(k => !w.has(k)).concat([...w].filter(k => !got.has(k)))
     check(!diff.length, `${what}: keys differ ${JSON.stringify(diff)}`)
   }
-  keys(s, KEYS, 'observation')
+  const { capabilities, ...record } = s
+  if (capabilities !== undefined) check(Array.isArray(capabilities) && capabilities.length <= 16 &&
+    capabilities.every((v: unknown) => typeof v === 'string' && Array.from(v).length <= 32), 'capabilities')
+  keys(record, KEYS, 'observation')
   check(['online', 'offline'].includes(s.presence), `presence ${s.presence}`)                 // away is a person's; unknown is Onsen's
   check(['ready', 'starting', 'stopped'].includes(s.lifecycle), `lifecycle ${s.lifecycle}`)
   if (s.presence === 'online') check(s.presence_reason === null, 'online with a reason')
@@ -33,7 +36,7 @@ export function checkObservation(s: any): string[] {
     if (agent_details !== undefined) {
       check(Array.isArray(agent_details) && agent_details.length <= 20, 'background agent_details')
       if (Array.isArray(agent_details)) {
-        check(agent_details.filter(a => a?.kind !== 'job' && a?.kind !== 'shell' && a?.state !== 'stopped').length <= (counts.agents ?? 0), 'background live count')
+        check(agent_details.filter(a => a?.kind !== 'job' && a?.kind !== 'shell' && a?.state !== 'stopped' && a?.state !== 'finished').length <= (counts.agents ?? 0), 'background live count')
         for (const a of agent_details) check(validAgentRow(a), 'background agent activity')
       }
     }
