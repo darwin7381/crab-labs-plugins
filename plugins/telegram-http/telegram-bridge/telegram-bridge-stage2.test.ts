@@ -1,7 +1,7 @@
 // telegram-bridge-stage2.test.ts (board WO-196 part B, stage two: the command menu, threads and topics, the restart line, the person's
 // reactions, groups). Same fakes as stage one (fakes.ts); a home of its own.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { FakeOnsen, FakeTelegram, until } from './fakes.ts'
@@ -225,24 +225,34 @@ describe('stage two', () => {
     expect(existsSync(join(pinDir, `status-pin-off-${chat}.json`))).toBe(false)
   }, T)
 
-  test('the person unpins the status message: the next redraw after the pin check stops editing it, writes the off file, logs it', async () => {
+  test('an empty pin is repaired once; a second unpin leaves the same status message updating', async () => {
     const pinDir = join(root, 'state', 'pins', 'gamma')
+    const observe = (tool: string) => onsen.push({ type: 'observation', member: 'gamma', conversation_id: 'cv', chat, status: {
+      presence: 'online', lifecycle: 'ready', main_session_id: 'main',
+      sessions: [{ id: 'main', kind: 'main', activity: 'running', activity_since: new Date().toISOString(), doing: { kind: 'tool', tool }, blockers: [] }],
+    } })
+    const latest = (id: number) => tg.callsOf(TOK, 'editMessageText').filter(p => p.message_id === id).at(-1)?.text
+      ?? tg.sentTo(TOK, chat).find(m => m.message_id === id)?.text
+    observe('Grep')
+    await until(() => !!latest(tg.bots.get(TOK)!.pinned.get(chat)!)?.includes('Grep'), 3000, 'initial status pinned')
     const pid = tg.bots.get(TOK)!.pinned.get(chat)!
     tg.bots.get(TOK)!.pinned.delete(chat)                                                       // unpinned in Telegram: getChat has no pinned_message
     await Bun.sleep(400)                                                                         // past the pin check interval (0.3 s here, 60 s live)
-    const edits = () => tg.callsOf(TOK, 'editMessageText').filter(p => p.message_id === pid).length
-    const before = edits()
-    const busy = (n: string) => ({ presence: 'online', presence_reason: null, lifecycle: 'ready', main_session_id: 'main',
-      sessions: [{ id: 'main', kind: 'main', activity: 'running', activity_since: new Date().toISOString(), doing: { kind: 'tool', tool: n, since: new Date().toISOString() }, blockers: [] }] })
-    onsen.push({ type: 'observation', member: 'gamma', conversation_id: 'cv', chat, status: busy('Bash') })
-    await until(() => existsSync(join(pinDir, `status-pin-off-${chat}.json`)), 3000, 'off file')
-    expect(JSON.parse(readFileSync(join(pinDir, `status-pin-off-${chat}.json`), 'utf8'))).toMatchObject({ chat, why: 'unpinned', message_id: pid })
-    expect(edits()).toBe(before)                                                                 // not edited once the check saw it gone
-    expect(logs.filter(l => l.includes(`status message ${pid} in chat ${chat} was unpinned`)).length).toBe(1)
-    expect(logs.some(l => l.includes(`pin check in chat ${chat}: Telegram says nothing is pinned (the status message is ${pid})`))).toBe(true)
-    onsen.push({ type: 'observation', member: 'gamma', conversation_id: 'cv', chat, status: busy('Read') })
-    await Bun.sleep(500)
-    expect(edits()).toBe(before)
+    const pins = () => tg.callsOf(TOK, 'pinChatMessage').filter(p => p.message_id === pid).length
+    const before = pins()
+    observe('Bash')
+    await until(() => !!latest(pid)?.includes('Bash'), 3000, 'edited after re-pin')
+    expect(tg.bots.get(TOK)!.pinned.get(chat)).toBe(pid)
+    expect(pins()).toBe(before + 1)
+    expect(logs.filter(l => l.includes(`re-pinned status message ${pid} in chat ${chat}`))).toHaveLength(1)
+    tg.bots.get(TOK)!.pinned.delete(chat)
+    await Bun.sleep(400)
+    observe('Read')
+    await until(() => !!latest(pid)?.includes('Read'), 3000, 'edited while unpinned')
+    expect(tg.bots.get(TOK)!.pinned.has(chat)).toBe(false)
+    expect(pins()).toBe(before + 1)
+    expect(existsSync(join(pinDir, `status-pin-off-${chat}.json`))).toBe(false)
+    expect(logs.filter(l => l.includes(`status message ${pid} in chat ${chat} is unpinned again`))).toHaveLength(1)
     expect(tg.sentTo(TOK, chat).filter(x => x.params.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'opin:off').length).toBe(1)   // no new one either
   }, T)
 
