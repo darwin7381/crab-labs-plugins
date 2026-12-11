@@ -96,6 +96,20 @@ test('a 5 MiB transcript widens once and unchanged reads cost zero bytes', () =>
   expect(bytes).toBeLessThanOrEqual(64 * 1024 + 1)
 })
 
+test('a cold read with a long first row and trailing blob shares one 576 KiB budget', () => {
+  let bytes = 0
+  const reader = new ChildTranscripts((fd, buf, off, len, pos) => {
+    const n = readSync(fd, buf, off, len, pos)
+    bytes += n
+    return n
+  })
+  writeFileSync(path, jsonl({ type: 'user', data: 'x'.repeat(240 * 1024), timestamp: first },
+    { type: 'api-request-blob', data: 'x'.repeat(5 * 1024 * 1024) },
+    assistant([text('handback')]), { type: 'attachment', data: 'x'.repeat(250 * 1024) }))
+  expect(read(reader)).toMatchObject({ started_at: first, last_text: 'handback' })
+  expect(bytes).toBeLessThanOrEqual((512 + 64) * 1024)
+})
+
 test('birthtime is used only for an oversized first line', () => {
   writeFileSync(path, jsonl({ type: 'user', data: 'x'.repeat(256 * 1024), timestamp: first }, assistant([text('ok')])))
   const st = statSync(path)
