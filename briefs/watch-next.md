@@ -1,6 +1,6 @@
 # watch-next: what the desk supervisor still pays for (connector side)
 
-Branch `codex/watch-next` from `sonn/rel-1550-wip` @ 0a5f4bf (1.59.50 as it will be released: full suite 2624 pass / 0 fail; 23/23 against a real fleet-core 0.44.5). Version **1.59.51**. **No deploy: push the branch only. Hard stop: push by 20:50Z today (2026-12-11).** Suite green at every commit; what is not finished is listed. Files are in `plugins/telegram-http/`.
+Branch `codex/watch-next` from `sonn/rel-1550-wip` @ 0a5f4bf (1.59.50 as it will be released: full suite 2624 pass / 0 fail; 23/23 against a real fleet-core 0.44.5). Version **1.59.51**. **No deploy: push the branch only. Hard stop: push by 22:00Z today (2026-12-11).** Suite green at every commit; what is not finished is listed. Files are in `plugins/telegram-http/`.
 
 An independent pass mapped the supervisor's requirements page (49 rows) against 1.59.50: 14 met, 16 partly, 16 not, 3 out by the owner's rules. These three parts are the costliest of what is left, in his own incidents.
 
