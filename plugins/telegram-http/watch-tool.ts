@@ -106,10 +106,12 @@ export function stepsText(member: string, value: Steps): string {
 }
 
 export class Watch {
+  private desk: { names: string[]; at: number } | null = null
+  private loading?: Promise<any[]>
   constructor(readonly d: Deps) {}
   private now() { return (this.d.now ?? Date.now)() }
 
-  async members(): Promise<any[]> {
+  private async fetchMembers(): Promise<any[]> {
     const get = (who: string) => this.d.request?.('GET', '/status?agent=' + encodeURIComponent(who), undefined, 3_000)
     const r = await get('*')
     const list = r?.status === 200 && payload(r)?.agents
@@ -120,6 +122,23 @@ export class Watch {
       if (own?.status === 200 && Array.isArray(payload(own)?.agents)) return payload(own).agents.filter((a: any) => a?.agent === this.d.agent)
     }
     throw Error('無法取得成員清單')
+  }
+
+  private members(): Promise<any[]> {
+    if (!this.loading) this.loading = this.fetchMembers().then(rows => {
+      this.desk = { names: [...new Set(rows.map(r => r?.agent ?? r?.name).filter((n): n is string => idOK(n) && n !== this.d.agent))], at: this.now() }
+      return rows
+    }).catch(err => { this.desk = { names: [], at: this.now() }; throw err }).finally(() => { this.loading = undefined })
+    return this.loading
+  }
+
+  async sessionLine(): Promise<string> {
+    if (!this.desk || this.now() - this.desk.at >= 60_000) {
+      try { await this.members() } catch {}
+    }
+    const names = this.desk?.names ?? []
+    return names.length ? `你有 ${names.length} 位下屬（${names.join('、')}）。看他們的現況用 watch()，看某一位最近幾分鐘用 watch(member, minutes)。不用翻他們的紀錄檔或進度檔。`
+      : '你派出去的子 agent 和分身在做什麼：watch()。'
   }
 
   ownSteps(target: string, minutes: number): Steps | null {

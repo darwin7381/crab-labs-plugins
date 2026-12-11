@@ -86,6 +86,8 @@ export type MainEnv = {
   /** the session id the keeper launched (.lanes/main-expected), or a renew in progress */
   expectedSession: () => string[]
   registry?: Pick<Registry, 'mainForAdoption' | 'backgroundAgents'>
+  watchLine?: () => Promise<string>
+  crawlHint?: (command: unknown) => string
   openWorkStop?: OpenWorkStop
   taskChecks?: { idle: (session: string) => boolean; scan: (session: string, list: string) => void }
   /** WO-205 (Chiron mesh-13475): the registry shows this agent's live main while M2 has no gen for REG_SETTLE_MS (`open`), or a gen registered
@@ -1138,7 +1140,9 @@ export function createMain(E: MainEnv) {
         try { E.toolDone?.(n, b.tool_input ?? {}, String(b.tool_response ?? ''), !!b.tool_error) } catch (e) { E.log('warn', `lanes: toolDone ${n}: ${e}`) }
         const mp = pullable(g) ? deliveryInfo() : null                                       // WO-181: only when something is pulled now
         const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
-        return got.length ? { additionalContext: renderPulled(got) } : {}
+        const hint = n === 'Bash' ? E.crawlHint?.(b.tool_input?.command) : ''
+        const additionalContext = [got.length ? renderPulled(got) : '', hint].filter(Boolean).join('\n')
+        return additionalContext ? { additionalContext } : {}
       }
       case 'Stop': {
         if (p) beginTurn(g, p)
@@ -1260,9 +1264,9 @@ export function createMain(E: MainEnv) {
   /** WO-128 (item 4): the context the main gets back (its rules: registration, a resumed main's first prompt, after a compaction) carries what waits on its
    *  decision in the mailbox. Not added to a refusal. */
   async function withMailbox(r: MainReply): Promise<MainReply> {
-    if (!E.mailbox || r.accepted === false || !r.additionalContext) return r
-    const m = await E.mailbox().catch(() => '')
-    return m ? { ...r, additionalContext: `${r.additionalContext}\n${m}` } : r
+    if (r.accepted === false || !r.additionalContext) return r
+    const [mail, watch] = await Promise.all([E.mailbox?.().catch(() => ''), E.watchLine?.().catch(() => '')])
+    return { ...r, additionalContext: [r.additionalContext, mail, watch].filter(Boolean).join('\n') }
   }
   function sessionStart(b: MainEvent, pid: number): MainReply {
     const sid = String(b.session_id ?? '')

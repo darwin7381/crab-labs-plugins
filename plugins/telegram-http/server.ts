@@ -72,6 +72,7 @@ import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudg
 import { BackgroundAgents, openChildModels } from './background-agents.ts'
 import { agentRowsEnabled } from './onsen-agent-rows.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
+import { CrawlHints } from './watch-harness.ts'
 import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
@@ -4316,6 +4317,7 @@ const openWorkStop = Lanes.LANES_ON && !INBOX_ONLY && switchOn(process.env.LANES
 // 002 lanes wiring (inert unless GENESIS_LANES=1)
 if (Lanes.LANES_ON) {
   const agent = lanesAgent
+  const crawlHints = new CrawlHints(STATE_DIR, agent)
   const tokOk = (a: string | undefined) => {
     if (!mcpToken || !a) return false
     const got = Buffer.from(a), want = Buffer.from(`Bearer ${mcpToken}`)
@@ -4329,6 +4331,8 @@ if (Lanes.LANES_ON) {
     role: INBOX_ONLY ? 'inbox' : 'tg',
     agent,
     openWorkStop,
+    watchLine: () => watchTool.sessionLine(),
+    crawlHint: command => crawlHints.afterBash(command),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
       readMail: (id: string, session: string) => { void onsen.recordMailRead(id, session).catch(e => log('warn', `onsen: mail #${id} read receipt: ${e}`)) },
