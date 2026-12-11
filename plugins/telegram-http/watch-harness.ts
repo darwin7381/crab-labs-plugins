@@ -160,7 +160,7 @@ export class CrawlHints {
       if (!this.enabled() || now - (this.last.get(key) ?? -Infinity) < cooldown) continue
       this.last.set(key, now)
       if (hit.class === 'wait_loop') {
-        lines.push(`你在用 sleep 迴圈等 ${hit.agent}。這種等法 \`watch wait ${hit.agent} --until done,stuck\` 會在條件成立時叫醒你，等的時候不花額度。`)
+        lines.push(`你在用 sleep 迴圈等 ${hit.agent}。這種等法 \`agent-watch wait ${hit.agent} --until done,stuck\` 會在條件成立時叫醒你，等的時候不花額度。`)
         continue
       }
       const target = JSON.stringify(hit.agent), file = hit.class === 'progress' ? '進度檔' : '紀錄檔'

@@ -129,7 +129,7 @@ test('mine verifies the owner of a runner hit and exposes only the job commissio
   expect(calls).toBe(1)
 })
 
-const binary = join(import.meta.dir,'bin/watch')
+const binary = join(import.meta.dir,'bin/agent-watch')
 async function cli(port: number, dir: string, args: string[]) {
   const proc = Bun.spawn(['python3',binary,...args],{ env: { PATH: process.env.PATH, MCP_TOKEN_DIR: dir, TELEGRAM_HTTP_PORT: String(port) }, stdout: 'pipe', stderr: 'pipe' })
   const [code,stdout,stderr] = await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()])

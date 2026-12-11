@@ -21,7 +21,7 @@ export type WatchRequest = { who?: string | string[]; member?: string; mine?: bo
   since?: string; only?: 'problems'; changed?: boolean; limit?: number; format?: 'text' | 'json' }
 export const WATCH_TOOL = {
   name: 'watch',
-  description: '點名一位或多位成員看現況，沒填名字就看自己這一區。mine 看自己交辦的工作。detail 列出分身、佇列和工作，minutes 看指定成員或短代號最近的步驟。交辦之後要等結果：在背景跑 `watch wait <名字> --until done,stuck`，條件成立它才結束並叫醒你，不用自己寫 sleep 迴圈。',
+  description: '點名一位或多位成員看現況，沒填名字就看自己這一區。mine 看自己交辦的工作。detail 列出分身、佇列和工作，minutes 看指定成員或短代號最近的步驟。交辦之後要等結果：在背景跑 `agent-watch wait <名字> --until done,stuck`（shell 指令 `agent-watch`，用法同這個工具，加 `--json` 給程式讀），條件成立它才結束並叫醒你，不用自己寫 sleep 迴圈。',
   inputSchema: { type: 'object', additionalProperties: false, properties: {
     who: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1 }], description: '成員代號、顯示名稱或暱稱，可一次指定多位' },
     member: { type: 'string', description: 'who 的單一名稱別名' }, mine: { type: 'boolean' }, detail: { type: 'boolean' },
