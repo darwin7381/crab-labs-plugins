@@ -276,7 +276,8 @@ describe('part 2: the router (lanes.ts, role tg) with the tap', () => {
     await hook('StopFailure', { prompt_id: 'p1', error: 'rate_limit', reason: '429' })
     expect(x.L.__main().mainPhase()).toBe('walled')
     await x.L.routeEvent(tg(7103, '三'))
-    expect(seen.at(-1)).toMatchObject({ refs: { event_id: 'tg-1828-7103' }, target: 'held:wall' })
+    // Joey TG 9392 (12-12): a person's message is not held for the wall (it was 'held:wall' 3 s after a refusal: the one-a-minute pace); it goes in now
+    expect(seen.at(-1)).toMatchObject({ refs: { event_id: 'tg-1828-7103' }, target: 'main_now' })
     // a tap that throws: the route and its record are unchanged
     const before = x.routing().length
     x.L.observeRoutes(() => { throw new Error('tap boom') })

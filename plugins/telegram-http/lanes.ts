@@ -933,7 +933,7 @@ function tapRoute(row: Record<string, unknown>, ev?: InEvent): void {
     routeTap!(row, {
       ev: ev ?? null,
       main: g ? { state: wall?.active ? 'walled' : String(g.state), offered,
-        personTarget: wall?.active ? personTarget(ev, g.state, wall.person, offered) : undefined } : null,
+        personTarget: wall?.active ? personTarget(ev, g.state, true, offered) : undefined } : null,   // Joey TG 9392: a person's message is never held for the wall's pace
       laneKind: lane?.kind ?? null,
       alertSenders: routerCache?.cfg.alert_senders ?? ['alert-dispatcher'],
       roster: () => kindRoster(),
@@ -1782,7 +1782,7 @@ function wakeStateOf(ev: InEvent | null, extra: Partial<WakeState> = {}): WakeSt
     if (wall.active) {
       st.member = 'walled'
       if (ev.source === 'telegram' && !ev.synthetic) {
-        st.personTarget = personTarget(ev, g.state, wall.person, main.items(r => r.state === 'offered' && r.gen === g.id).length > 0)
+        st.personTarget = personTarget(ev, g.state, true, main.items(r => r.state === 'offered' && r.gen === g.id).length > 0)   // Joey TG 9392
       }
     }
   }
