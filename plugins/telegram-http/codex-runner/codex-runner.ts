@@ -52,9 +52,10 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, extname, join, relative } from 'node:path'
-import { OnsenInbox, OnsenPuller, itemKey, type HandResult, type PullItem } from '../onsen-inbox.ts'
+import { OnsenInbox, OnsenPuller, itemKey, switchOn, type HandResult, type PullItem } from '../onsen-inbox.ts'
+import { redact } from '../duty-officer.ts'
 import { ObservationPut } from '../onsen-observation.ts'
-import type { Observation } from '../screen-status.ts'
+import type { JobActivity, Observation } from '../screen-status.ts'
 
 // ------------------------------------------------------------------ configuration
 export const ROLE = '外部模型（OpenAI Codex CLI）：審設計、寫程式、生圖'
@@ -67,6 +68,7 @@ const SAY_MAX = 100_000               // an answer recorded in Joey's conversati
 
 export type Cfg = {
   agent: string; base: string; credentialFile: string; host: string; root: string; stateDir: string; logFile: string
+  workRows?: boolean
   codexBin: string; sandbox: string; max: number; timeoutMs: number; killGraceMs: number; waitS: number
   maxFiles: number; maxFileBytes: number; lookupDelayMs: number; retryMs: number; adoptPollMs: number
   /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null: the inherited ones (CODEX_RUNNER_CODEX_HOME=inherit) */
@@ -122,8 +124,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
   const home = env.HOME || homedir()
   const root = (env.CODEX_RUNNER_ROOT || join(home, 'onsen-codex')).replace(/\/+$/, '')
   const stateDir = env.CODEX_RUNNER_STATE_DIR || join(root, '.runner')
+  const agent = (env.CODEX_RUNNER_AGENT || 'codex').trim()
   return {
-    agent: (env.CODEX_RUNNER_AGENT || 'codex').trim(),
+    agent, workRows: env.ONSEN_WORK === '1' || switchOn(env.ONSEN_WORK, agent),
     base: ((env.ONSEN_BASE ?? '').trim() || 'https://core.kbro.ai/api/onsen').replace(/\/+$/, ''),
     credentialFile: env.CODEX_RUNNER_CREDENTIAL_FILE || join(home, '.config/mesh/codex.credential'),
     host: (env.ONSEN_HOST || '').trim() || hostname().replace(/\.local$/, ''),
@@ -291,6 +294,7 @@ export type Job = {
   conversation_id?: string; via?: string; fact_ref?: FactRef | null; context?: string[]
   dir?: string; n?: number; resumed?: string | null; images?: string[]; notes?: string[]
   started_at?: string; ended_at?: string; pid?: number | null; exit?: number | null; signal?: string | null; timed_out?: boolean
+  updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
   uploads?: Record<string, string>; steps?: Record<string, boolean>; why?: string
@@ -308,6 +312,33 @@ export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, S
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'starting', 'running', 'finishing'])
 const KEEP_DONE = 200
+const JOB_VISIBLE_MS = 10 * 60_000
+
+function jobEventAt(j: Job): number {
+  return Math.max(...[j.received_at, j.started_at, j.ended_at, j.updated_at, j.state === 'skipped' && !j.updated_at ? j.lookup_at : undefined]
+    .map(at => Date.parse(at ?? '') || 0))
+}
+
+const rowText = (s: string, max: number) => Array.from(redact(s).replace(/\s+/g, ' ').trim()).slice(0, max).join('')
+
+function jobRows(jobs: Job[], now: number): JobActivity[] {
+  const rows: JobActivity[] = []
+  for (const j of jobs) {
+    const open = OPEN.has(j.state), eventAt = jobEventAt(j)
+    if (!open && now - eventAt >= JOB_VISIBLE_MS) continue
+    const dev = j.dev ?? devAsk(j.text)
+    const description = dev?.repo ? `#dev repo=${dev.repo}${dev.branch ? ' branch=' + dev.branch : ''}` : j.text
+    const state = open ? 'running' : j.state === 'done' ? 'finished' : 'stopped'
+    const result = state === 'running' ? null : state === 'finished' ? j.dev?.pushed ?? j.dev?.push_error ?? '已完成'
+      : j.why ?? j.result_text?.split('\n', 1)[0] ?? '已停止'
+    // A later job may reuse the same session folder. Its writes do not extend a settled row's lifetime.
+    const activity = open && j.dir ? Math.max(eventAt, lastUsed(j.dir)) : eventAt
+    rows.push({ id: j.id, kind: 'job', ...(j.caller ? { for: rowText(j.caller, 120) } : {}),
+      description: rowText(description, dev?.repo ? 300 : 80), started_at: j.first_started_at ?? j.started_at ?? j.received_at,
+      last_activity_at: new Date(Math.min(activity, now)).toISOString(), state, result: result === null ? null : rowText(result, 160) })
+  }
+  return rows
+}
 
 const MIME: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
   '.svg': 'image/svg+xml', '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown', '.json': 'application/json', '.csv': 'text/csv',
@@ -616,7 +647,11 @@ export class CodexRunner {
     if (this.stopped && !force) return
     const s = this.state
     const done = s.jobs.filter(j => !OPEN.has(j.state))
-    if (done.length > KEEP_DONE) { const drop = new Set(done.slice(0, done.length - KEEP_DONE).map(j => j.id)); s.jobs = s.jobs.filter(j => !drop.has(j.id)) }
+    if (done.length > KEEP_DONE) {
+      const cutoff = this.now() - JOB_VISIBLE_MS
+      const drop = new Set(done.slice(0, done.length - KEEP_DONE).filter(j => !this.cfg.workRows || jobEventAt(j) <= cutoff).map(j => j.id))
+      s.jobs = s.jobs.filter(j => !drop.has(j.id))
+    }
     if (s.says.length > 2000) s.says = s.says.slice(-2000)
     const f = join(this.cfg.stateDir, 'state.json'), tmp = f + '.tmp'
     try { writeFileSync(tmp, JSON.stringify(s, null, 1), { mode: 0o600 }); renameSync(tmp, f) } catch (e) { this.log('error', `state not written: ${e}`) }
@@ -723,7 +758,11 @@ export class CodexRunner {
     const t = setTimeout(() => { this.timers.delete(t); if (!this.stopped) fn() }, Math.max(0, ms))
     this.timers.add(t)
   }
-  private changed(): void { this.save(); if (!this.stopped) this.obs.update(this.observation()) }
+  private changed(job?: Job): void {
+    if (job) job.updated_at = this.iso()
+    this.save()
+    if (!this.stopped) this.obs.update(this.observation())
+  }
 
   // ---------------------------------------------------------------- take: the Calls
   /** a pulled item → a job (written before Onsen hears the ack), or nothing */
@@ -768,7 +807,7 @@ export class CodexRunner {
     this.stats.taken++
     this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
     if (!thread && followUp) this.log('warn', `${j.id}: a reply with no thread: Codex cannot tell which session it continues (the caller's daemon fills the thread in for a reply_to it remembers; thread=<codex#t-…> always works): a new session`)
-    this.changed()                                                // the job is on disk before its key is (a crash between: taken again, not lost)
+    this.changed(j)                                                // the job is on disk before its key is (a crash between: taken again, not lost)
     if (key) this.inbox.record(key)
     if (!callId) this.later(this.cfg.lookupDelayMs, () => void this.lookup(j))
     this.pump()
@@ -787,7 +826,7 @@ export class CodexRunner {
       j.state = 'skipped'; j.why = r ? 'no Call for it (a poke or a notice): not work' : 'Onsen did not answer the lookup'
       this.log('info', `${j.id}: ${j.why}`)
     }
-    this.changed()
+    this.changed(j)
     this.pump()
   }
 
@@ -818,7 +857,7 @@ export class CodexRunner {
       + `${atts.some(a => !a.url) ? ` (${atts.filter(a => !a.url).length} without a url)` : ''}: queued`)
     if (!j.fact_ref) this.log('warn', `${j.id}: no client numbers on message ${mid} (client ${JSON.stringify(cl)}): no delivery facts for it`)
     void this.facts(j, ['delivered'])
-    this.changed()                                                // the job is on disk before its key is
+    this.changed(j)                                                // the job is on disk before its key is
     if (key) this.inbox.record(key)
     this.pump()
     return 'delivered'
@@ -903,7 +942,7 @@ export class CodexRunner {
     j.state = 'starting'
     this.openSpan(j)
     this.state.last_activity_at = this.iso()
-    this.changed()
+    this.changed(j)
     try {
       const conv = await this.session(j)
       if (j.source === 'call') {
@@ -932,7 +971,7 @@ export class CodexRunner {
       j.started_at ??= this.iso()
       j.ended_at = this.iso(); j.outcome = 'failed'; j.result_text = `Codex 這一件沒開始：codex-runner 準備時出錯（${e instanceof Error ? e.message : e}）。`
       j.state = 'finishing'
-      this.changed()
+      this.changed(j)
       void this.report(j)
     }
   }
@@ -1143,7 +1182,7 @@ export class CodexRunner {
     this.stats.runs++
     this.procs.set(j.id, child)
     this.log('info', `${j.id}: codex ${j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
-    this.changed()
+    this.changed(j)
     child.on('error', e => { if (j.state === 'running') { j.why = `無法啟動 codex（${e.message}）`; this.exited(j, null, null) } })
     child.on('exit', (code, signal) => this.exited(j, code, signal))
     this.armTimeout(j)
@@ -1178,6 +1217,7 @@ export class CodexRunner {
     // #dev (Chiron mesh 13257): the first time its limit stops it, it goes on once in the same session instead of failing
     if (j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
       j.dev.continued = true
+      j.first_started_at ??= j.started_at
       j.timed_out = false
       conv.runs++
       j.n = conv.runs
@@ -1185,7 +1225,7 @@ export class CodexRunner {
       j.text = `時間到了（${dur(this.limit(j))}），你被停下來了。請在同一個分支接著把剩下的做完，做完照原本的格式回覆（commit 清單、跑過的、跑不了的、要負責人定的）。`
       j.started_at = this.iso()
       this.log('info', `${j.id}: #dev stopped at its limit: going on once in the same session (run ${j.n})`)
-      this.changed()
+      this.changed(j)
       this.spawnRun(j)
       return
     }
@@ -1227,7 +1267,7 @@ export class CodexRunner {
     j.state = 'finishing'
     if (j.dev) this.pushDev(j)                                   // whatever it committed goes up, also when the run failed
     this.log('info', `${j.id}: codex ended (${code !== null ? `exit ${code}` : signal ?? 'gone'}${j.timed_out ? ', timed out' : ''}): ${j.outcome}${j.files?.length ? `, ${j.files.length} file(s)` : ''}`)
-    this.changed()
+    this.changed(j)
     void this.report(j)
   }
 
@@ -1300,7 +1340,7 @@ export class CodexRunner {
     this.state.last_activity_at = this.iso()
     this.closeSpanIfIdle(j.outcome === 'failed' ? 'failed' : 'done')
     this.log('info', `${j.id}: ${j.state}${j.why && j.state === 'skipped' ? ` (${j.why})` : ''}`)
-    this.changed()
+    this.changed(j)
     this.pump()
   }
   /** PUT /v1/calls/<id>/state; 'gone' when Onsen says the Call can no longer take it (over, not ours), 'retry' on no answer */
@@ -1516,7 +1556,8 @@ export class CodexRunner {
       sessions: [{ id: 'main', kind: 'main', thread_id: null, activity: run ? 'running' : 'idle', activity_since: run ? s.span!.started_at : (s.idle_since ?? reported),
         turn: run ? { id: s.span!.id, started_at: s.span!.started_at, trigger: s.span!.trigger } : null,
         doing: run ? { kind: 'tool', tool: TOOL, since: s.span!.started_at } : null, blockers: [], last_turn: s.last_turn }],
-      background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0 }, queue: { pending: queued, unread_by_member: 0 },
+      background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(this.cfg.workRows ? { agent_details: jobRows(s.jobs, this.now()) } : {}) },
+      queue: { pending: queued, unread_by_member: 0 },
       last_activity_at: s.last_activity_at, reported_at: reported, evidence: { source: 'runtime', confidence: null } } as Observation
   }
   health(): Record<string, unknown> {

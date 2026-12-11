@@ -686,10 +686,13 @@ test('a second connector request while one runs is acknowledged and runs right a
   const binding = new MainPaneBinding('')
   binding.look = async () => idle
   let second: Promise<boolean> | undefined
+  let receiptAt = 0
   const replies: string[] = []
   binding.sendKeys = async (_pane, cmd) => {
     if (cmd === '/model opus' && !second) second = control.handleControlSlash('/model haiku', '', async reply => { replies.push(reply) })
-    f.record(cmd === '/model opus' ? 'Opus 5.5' : 'Haiku 5.5')
+    // Both mock commands can run in one millisecond. Give each successive model receipt its own timestamp.
+    receiptAt = Math.max(Date.now() + 1, receiptAt + 1)
+    f.record(cmd === '/model opus' ? 'Opus 5.5' : 'Haiku 5.5', new Date(receiptAt))
   }
   control.configureMainModel(() => ({ sessionId: 'main', pid: 101, transcript: f.path }), binding, join(f.path, '..', '.cc-agent.json'), e => { throw e })
   const first: string[] = []

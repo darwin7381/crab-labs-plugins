@@ -2,6 +2,7 @@
 
 - `/healthz` 的 `work` 顯示主線模型、輸入側 context tokens、最近一次 SessionStart、焦點卡、進行中 Tasks 和未完成的承諾。機器設定 `ONSEN_WORK` 預設關閉，列出成員或設為 `*` 可將同一份資料加入 observation。
 - 主線和所有車道可用 `message(id)` 讀取一則通話、信件或交接全文。截短的預覽附上該則查詢，超過六萬字可用 `part` 接續。
+- `ONSEN_WORK` 啟用時，codex-runner 在 observation 的工作列顯示委託人、任務和最近活動，完成或停止後保留結果十分鐘。
 
 ## 1.59.49 — 2026-12-11
 
