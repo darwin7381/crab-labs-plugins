@@ -52,7 +52,9 @@ function fakeOnsen() {
     const readError = readErrors.get(path)
     if (readError != null) return json(readError, {})
     if (path.startsWith('/messages?')) {
-      const rows = [...store.values()].filter(r => !url.searchParams.get('chat') || r.chat === url.searchParams.get('chat'))
+      const rows = [...store.values()].filter(r => r.agent === url.searchParams.get('agent'))
+        .filter(r => !url.searchParams.get('before') || r.id < Number(url.searchParams.get('before')))
+        .filter(r => !url.searchParams.get('chat') || r.chat === url.searchParams.get('chat'))
         .filter(r => !url.searchParams.get('q') || r.body.includes(url.searchParams.get('q')!))
         .sort((a, b) => b.id - a.id)
       const lim = Number(url.searchParams.get('limit') ?? 20)
@@ -327,6 +329,38 @@ describe('chat_history', () => {
       { agent: AGENT, limit: '20', chat: JOEY },
       { agent: AGENT, limit: '3', chat: '-10042', since, until, q: 'needle' },
     ])
+  })
+
+  test('a supervisor reads the chosen member with the caller credential, by filter, Onsen id or Telegram alias', async () => {
+    const on = fakeOnsen(), c = client(tmp(), on.f), member = 'worker'
+    const other = new OnsenClient({ ...c.cfg, agent: member, dir: tmp() })
+    for (const [who, agent] of [[c, AGENT], [other, member]] as const) {
+      who.recordMessage(inboundItem(agent, tgMsg(123, agent), agent))
+      await who.syncNow(true)
+    }
+    const args = { agent: member, q: member, limit: 2, since: '2026-01-01T00:00:00Z', until: '2026-12-31T00:00:00Z' }
+    expect(await c.callChatHistoryTool(args)).toContain(member)
+    const query = Object.fromEntries(new URLSearchParams(on.calls.at(-1)!.path.split('?')[1]))
+    expect(query).toEqual({ ...args, limit: '2', chat: JOEY, since: new Date(args.since).toISOString(), until: new Date(args.until).toISOString() })
+    for (const id of ['tg:123', '#2', 'onsen:2', 'form-2']) expect(await c.callChatHistoryTool({ agent: member, id })).toEndWith(member)
+    expect(on.calls.some(r => r.path === `/alias/telegram/${member}/${JOEY}/123`)).toBe(true)
+    expect(await c.callChatHistoryTool({ agent: member, id: '#1' })).toContain('找不到')
+    expect(on.calls.at(-1)?.path).toBe('/messages?agent=worker&before=2&limit=1')
+    expect(on.calls.at(-1)?.headers.authorization).toBe(`Bearer ${CRED}`)
+  })
+
+  test('a cross-member 403 at any endpoint is one sentence; failures never substitute the local conversation', async () => {
+    const on = fakeOnsen(), c = client(tmp(), on.f), agent = 'worker'
+    c.recordMessage(inboundItem(AGENT, tgMsg(123, 'local only'), 'local only'))
+    const deny = '你不是 worker 的主管或稽核，讀不到它的對話。'
+    const paths = [`/messages?agent=worker&limit=20&chat=${JOEY}`, `/alias/telegram/worker/${JOEY}/123`, '/messages?agent=worker&before=2&limit=1']
+    for (const path of paths) on.readErrors.set(path, 403)
+    for (const id of [undefined, 'tg:123', '#1']) expect(await c.callChatHistoryTool({ agent, id })).toBe(deny)
+    on.st.down = true
+    expect(await c.callChatHistoryTool({ agent, id: 'tg:123' })).not.toMatch(/本機暫存|local only/)
+    const before = on.calls.length
+    await expect(c.callChatHistoryTool({ agent, agnt: 'other' } as any)).rejects.toThrow('不是參數')
+    expect(on.calls).toHaveLength(before)
   })
 
   test('list: oldest first, UTC, who / #id tg:n / text, truncation marked, the count line; the agent credential and X-Onsen-Via: tool go with it', async () => {

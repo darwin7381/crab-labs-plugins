@@ -369,7 +369,7 @@ export type OnsenConfig = {
   /** WO-190: how long the sync waits for a message's files to be stored before it sends the message without them (default FILES_WAIT_MS) */
   filesWaitMs?: number
 }
-export type HistoryArgs = { limit?: unknown; since?: unknown; until?: unknown; q?: unknown; id?: unknown; chat?: unknown }
+export type HistoryArgs = { limit?: unknown; since?: unknown; until?: unknown; q?: unknown; id?: unknown; chat?: unknown; agent?: unknown }
 /** WO-144: a caller's own bounds on one query (the lane opening's block): how long Onsen gets before the spool answers, and where a body is cut */
 /** `inbound` (WO-148 lab): a caller's set; queryHistory adds the key (`tg:<id>`, else `#<Onsen id>`) of every listed message that came in from a person
  *  (direction in, not a system:* sender), Onsen's answer and the spool's alike, so the caller can tell the DM human's lines by direction whatever name
@@ -1279,6 +1279,10 @@ export class OnsenClient {
     let since: string | undefined, until: string | undefined
     try { since = parseWhen(a.since); until = parseWhen(a.until) } catch (e) { return errText(e) }
     const q = str(a.q)
+    const requested = str(a.agent)?.trim()
+    const agent = requested || this.cfg.agent
+    const foreign = agent !== this.cfg.agent
+    const denied = `你不是 ${agent} 的主管或稽核，讀不到它的對話。`
     const joey = this.cfg.joeyChat?.() ?? ''
     const chat = str(a.chat) ?? (joey || undefined)
     const id = str(a.id)?.trim()
@@ -1292,9 +1296,22 @@ export class OnsenClient {
         if (id) {
           // #N is the list's Onsen id; reply and page tags also use onsen:N and form-N.
           const onsenId = id.replace(/^(?:#|onsen:|form-)(\d+)$/, '$1')
-          const r = telegramId && chat
-            ? await this.getTelegramMessage(telegramId, chat, cred, via, tmo)
-            : await this.get(`/messages/${encodeURIComponent(onsenId)}`, cred, via, tmo)
+          let r
+          if (telegramId && chat) {
+            r = await this.getTelegramMessage(telegramId, chat, cred, via, tmo, agent)
+          } else if (foreign) {
+            // A global id has no member parameter. Check the member's list first, including when
+            // an auditor can read both conversations and the full message redacts its owner.
+            if (!/^\d+$/.test(onsenId)) return `找不到這一則（${id}）。`
+            const p = new URLSearchParams({ agent, before: String(BigInt(onsenId) + 1n), limit: '1' })
+            r = await this.get(`/messages?${p}`, cred, via, tmo)
+            if (r.status === 200) {
+              r = String(r.json?.messages?.[0]?.id) === onsenId ? await this.get(`/messages/${onsenId}`, cred, via, tmo) : null
+            }
+          } else {
+            r = await this.get(`/messages/${encodeURIComponent(onsenId)}`, cred, via, tmo)
+          }
+          if (r?.status === 403 && requested) return denied
           if (r?.status === 200 && r.json && typeof r.json === 'object') return formatFull(r.json.message ?? r.json, joey)
           if (r && (r.status === 408 || r.status >= 500)) throw new Error(`HTTP ${r.status}`)
 
@@ -1310,12 +1327,13 @@ export class OnsenClient {
           }
           return `${reason}\n${HISTORY_ID_HINT}。`
         }
-        const p = new URLSearchParams({ agent: this.cfg.agent, limit: String(limit) })
+        const p = new URLSearchParams({ agent, limit: String(limit) })
         if (chat) p.set('chat', chat)
         if (since) p.set('since', since)
         if (until) p.set('until', until)
         if (q) p.set('q', q)
         const r = await this.get(`/messages?${p}`, cred, via, tmo)
+        if (r.status === 403 && requested) return denied
         if (r.status === 200 && Array.isArray(r.json?.messages)) {
           const rows = r.json.messages as any[]
           noteInbound(rows, o.inbound)                                           // WO-148 lab: the DM human's lines, by direction
@@ -1332,6 +1350,7 @@ export class OnsenClient {
         }
       }
     }
+    if (foreign) return `讀不到 ${agent} 的對話（${why}）。`
     return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound, via }, why, joey)
   }
   private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000): Promise<{ status: number; json: any }> {
@@ -1343,8 +1362,8 @@ export class OnsenClient {
     return { status: r.status, json }
   }
   /** The scoped alias returns either the full message or its Onsen id. */
-  private async getTelegramMessage(id: string, chat: string, cred: string, via: 'tool' | 'hook', tmo: number) {
-    const r = await this.get(`/alias/telegram/${encodeURIComponent(this.cfg.agent)}/${encodeURIComponent(chat)}/${id}`, cred, via, tmo)
+  private async getTelegramMessage(id: string, chat: string, cred: string, via: 'tool' | 'hook', tmo: number, agent: string) {
+    const r = await this.get(`/alias/telegram/${encodeURIComponent(agent)}/${encodeURIComponent(chat)}/${id}`, cred, via, tmo)
     if (r.status !== 200) return r
     const row = r.json?.message ?? r.json
     if (row?.body != null || Array.isArray(row?.events)) return r

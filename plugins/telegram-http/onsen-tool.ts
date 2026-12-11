@@ -5,7 +5,7 @@ export const HISTORY_ID_HINT = '標籤上的 message_id 用純數字或 tg:N，�
 
 export const CHAT_HISTORY_TOOL = {
   name: 'chat_history',
-  description: `查之前講過什麼：你和 Joey 在這裡的每一則問答（他說的、你回的、分身推的）都在 Onsen。不帶參數是最新 20 則；limit 指定幾則；since／until 看一段時間；q 搜內容；id 取某一則全文（${HISTORY_ID_HINT}）。這裡只有講過的話；你做了什麼（工具呼叫、改了哪些檔、指令的輸出）不在這裡，在 session 紀錄（~/.claude/projects/<工作區>/<session 編號>.jsonl）。先查這裡，查不到才去翻 session 紀錄。不用請 Joey 再貼一次。`,
+  description: `查之前講過什麼：你和 Joey 在這裡的每一則問答（他說的、你回的、分身推的）都在 Onsen。不帶參數是最新 20 則；limit 指定幾則；since／until 看一段時間；q 搜內容；id 取某一則全文（${HISTORY_ID_HINT}）。這裡只有講過的話；你做了什麼（工具呼叫、改了哪些檔、指令的輸出）不在這裡，在 session 紀錄（~/.claude/projects/<工作區>/<session 編號>.jsonl）。先查這裡，查不到才去翻 session 紀錄。不用請 Joey 再貼一次。主管或稽核可用 agent 指定成員，查它和 Joey 的對話。`,
   inputSchema: {
     type: 'object',
     properties: {
@@ -15,6 +15,7 @@ export const CHAT_HISTORY_TOOL = {
       q: { type: 'string', description: '搜內容（文字）' },
       id: { type: 'string', description: '3114 或 tg:3114 查指定聊天的 message_id，#47192 查 Onsen 編號（也接受 onsen:N、form-N）' },
       chat: { type: 'string', description: '哪個聊天（標籤上的 chat_id）；不填 = 你和 Joey 的私訊' },
+      agent: { type: 'string', description: '要查詢的成員名稱' },
     },
   },
 }
