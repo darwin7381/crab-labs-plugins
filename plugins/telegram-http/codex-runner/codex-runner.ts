@@ -52,8 +52,12 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, appendFileSync, lstatSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, extname, join, relative } from 'node:path'
-import { OnsenInbox, OnsenPuller, itemKey, switchOn, type HandResult, type PullItem } from '../onsen-inbox.ts'
+import { OnsenInbox, OnsenPuller, itemKey, type HandResult, type PullItem } from '../onsen-inbox.ts'
 import { redact } from '../duty-officer.ts'
+import { ObservationAccepts, featureOn } from '../onsen-accepts.ts'
+import { BridgeSwitch } from '../onsen-connector.ts'
+import { fleetConfigApplied } from '../fleet-config.ts'
+import { MAX_AGENT_ROWS } from '../onsen-agent-rows.ts'
 import { ObservationPut } from '../onsen-observation.ts'
 import type { JobActivity, Observation } from '../screen-status.ts'
 
@@ -66,9 +70,11 @@ const RESULT_MAX = 4000               // a Call's result body: Onsen's result.bo
 const RESULT_ATTACH_AT = 3500         // an answer longer than this goes along whole as a file (the body keeps room for the notes)
 const SAY_MAX = 100_000               // an answer recorded in Joey's conversation (Onsen keeps up to 200 000)
 
+type RowSetting = 'ONSEN_JOB_ROWS' | 'ONSEN_AGENT_ROWS' | 'ONSEN_WORK'
 export type Cfg = {
   agent: string; base: string; credentialFile: string; host: string; root: string; stateDir: string; logFile: string
   workRows?: boolean
+  rowSetting?: (key: RowSetting) => string | undefined
   codexBin: string; sandbox: string; max: number; timeoutMs: number; killGraceMs: number; waitS: number
   maxFiles: number; maxFileBytes: number; lookupDelayMs: number; retryMs: number; adoptPollMs: number
   /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null: the inherited ones (CODEX_RUNNER_CODEX_HOME=inherit) */
@@ -125,8 +131,16 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
   const root = (env.CODEX_RUNNER_ROOT || join(home, 'onsen-codex')).replace(/\/+$/, '')
   const stateDir = env.CODEX_RUNNER_STATE_DIR || join(root, '.runner')
   const agent = (env.CODEX_RUNNER_AGENT || 'codex').trim()
+  const file = env.CRAB_LABS_PLUGINS_ENV ?? join(home, '.config', 'crab-labs-plugins', 'env')
+  const fixed = (key: RowSetting) => env === process.env && fleetConfigApplied.includes(key) ? undefined : env[key]
+  const switches = new Map<RowSetting, BridgeSwitch>()
+  const rowSetting = (key: RowSetting) => {
+    if (!switches.has(key)) switches.set(key, new BridgeSwitch({ agent, key, file, plist: fixed(key) }))
+    return switches.get(key)!.value()
+  }
+  const legacy = fixed('ONSEN_WORK')
   return {
-    agent, workRows: env.ONSEN_WORK === '1' || switchOn(env.ONSEN_WORK, agent),
+    agent, rowSetting, workRows: legacy?.trim() ? featureOn(false, legacy, agent) : undefined,
     base: ((env.ONSEN_BASE ?? '').trim() || 'https://core.kbro.ai/api/onsen').replace(/\/+$/, ''),
     credentialFile: env.CODEX_RUNNER_CREDENTIAL_FILE || join(home, '.config/mesh/codex.credential'),
     host: (env.ONSEN_HOST || '').trim() || hostname().replace(/\.local$/, ''),
@@ -321,7 +335,7 @@ function jobEventAt(j: Job): number {
 
 const rowText = (s: string, max: number) => Array.from(redact(s).replace(/\s+/g, ' ').trim()).slice(0, max).join('')
 
-function jobRows(jobs: Job[], now: number): JobActivity[] {
+function jobRows(jobs: Job[], now: number, detail: boolean): JobActivity[] {
   const rows: JobActivity[] = []
   for (const j of jobs) {
     const open = OPEN.has(j.state), eventAt = jobEventAt(j)
@@ -335,9 +349,11 @@ function jobRows(jobs: Job[], now: number): JobActivity[] {
     const activity = open && j.dir ? Math.max(eventAt, lastUsed(j.dir)) : eventAt
     rows.push({ id: j.id, kind: 'job', ...(j.caller ? { for: rowText(j.caller, 120) } : {}),
       description: rowText(description, dev?.repo ? 300 : 80), started_at: j.first_started_at ?? j.started_at ?? j.received_at,
-      last_activity_at: new Date(Math.min(activity, now)).toISOString(), state, result: result === null ? null : rowText(result, 160) })
+      last_activity_at: new Date(Math.min(activity, now)).toISOString(), state: !detail && state === 'finished' ? 'stopped' : state,
+      ...(detail ? { parent: 'main', depth: 1, ...(result === null ? {} : { result: rowText(result, 300) }) } : {}) })
   }
-  return rows
+  return rows.sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running')
+    || b.last_activity_at.localeCompare(a.last_activity_at) || a.id.localeCompare(b.id)).slice(0, MAX_AGENT_ROWS)
 }
 
 const MIME: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
@@ -599,6 +615,7 @@ export class CodexRunner {
   state: State
   private readonly inbox: OnsenInbox
   private readonly puller: OnsenPuller
+  private readonly accepts = new ObservationAccepts()
   private readonly obs: ObservationPut
   private procs = new Map<string, ChildProcess | null>()
   /** the folder holding the tmux shim (first on every job's PATH); null: no real tmux found, no shim */
@@ -621,7 +638,7 @@ export class CodexRunner {
     this.puller = new OnsenPuller({ req: (m, p, b, t) => this.onsen.req(m, p, b, t), base: cfg.base, inbox: this.inbox, host: cfg.host,
       deliver: it => this.deliver(it), log: (l, m) => this.log(l, m), waitS: cfg.waitS })
     this.obs = new ObservationPut({ agent: cfg.agent, on: () => !this.stopped, put: (o, t) => this.onsen.req('PUT', `/v1/members/${cfg.agent}/observation`, o, t),
-      refresh: () => this.obs.update(this.observation()), exception: line => this.log('warn', `observation rejected: ${JSON.stringify(line).slice(0, 500)}`),
+      accepts: list => this.accepts.replace(list), refresh: () => this.obs.update(this.observation()), exception: line => this.log('warn', `observation rejected: ${JSON.stringify(line).slice(0, 500)}`),
       log: (l, m) => this.log(l, m), now: cfg.now }, cfg.heartbeatMs ? { heartbeatMs: cfg.heartbeatMs } : {})
   }
   private now(): number { return (this.cfg.now ?? Date.now)() }
@@ -649,7 +666,7 @@ export class CodexRunner {
     const done = s.jobs.filter(j => !OPEN.has(j.state))
     if (done.length > KEEP_DONE) {
       const cutoff = this.now() - JOB_VISIBLE_MS
-      const drop = new Set(done.slice(0, done.length - KEEP_DONE).filter(j => !this.cfg.workRows || jobEventAt(j) <= cutoff).map(j => j.id))
+      const drop = new Set(done.slice(0, done.length - KEEP_DONE).filter(j => jobEventAt(j) <= cutoff).map(j => j.id))
       s.jobs = s.jobs.filter(j => !drop.has(j.id))
     }
     if (s.says.length > 2000) s.says = s.says.slice(-2000)
@@ -1552,11 +1569,16 @@ export class CodexRunner {
       sessions: [{ id: 'main', kind: 'main', thread_id: null, activity: 'unknown', activity_since: null, turn: null, doing: null, blockers: [], last_turn: s.last_turn }],
       background: null, queue: { pending: queued, unread_by_member: 0 }, last_activity_at: s.last_activity_at, reported_at: reported, evidence: { source: 'runtime', confidence: null } } as any
     const run = !!busy.length && !!s.span
+    const legacy = this.cfg.workRows == null ? this.cfg.rowSetting?.('ONSEN_WORK') : String(this.cfg.workRows)
+    const jobSetting = this.cfg.rowSetting?.('ONSEN_JOB_ROWS')?.trim() || undefined
+    const sendJobs = this.accepts.allows('rows.job', jobSetting ?? legacy, this.cfg.agent)
+    const detail = this.accepts.allows('rows.detail', this.cfg.rowSetting?.('ONSEN_AGENT_ROWS') ?? (jobSetting ? undefined : legacy), this.cfg.agent)
     return { presence: 'online', presence_reason: null, lifecycle: 'ready', main_session_id: 'main',
       sessions: [{ id: 'main', kind: 'main', thread_id: null, activity: run ? 'running' : 'idle', activity_since: run ? s.span!.started_at : (s.idle_since ?? reported),
         turn: run ? { id: s.span!.id, started_at: s.span!.started_at, trigger: s.span!.trigger } : null,
         doing: run ? { kind: 'tool', tool: TOOL, since: s.span!.started_at } : null, blockers: [], last_turn: s.last_turn }],
-      background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(this.cfg.workRows ? { agent_details: jobRows(s.jobs, this.now()) } : {}) },
+      background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(sendJobs ? { agent_details: jobRows(s.jobs, this.now(), detail) } : {}) },
+      ...(this.accepts.has('capabilities') ? { capabilities: [] } : {}), // this runner has no peek responder
       queue: { pending: queued, unread_by_member: 0 },
       last_activity_at: s.last_activity_at, reported_at: reported, evidence: { source: 'runtime', confidence: null } } as Observation
   }

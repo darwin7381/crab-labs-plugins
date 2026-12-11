@@ -70,7 +70,7 @@ import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, is
 import { agentListArgs } from './session-finder.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents, openChildModels } from './background-agents.ts'
-import { agentRowsEnabled } from './onsen-agent-rows.ts'
+import { ObservationAccepts } from './onsen-accepts.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
 import { watchHttp } from './watch-http.ts'
@@ -4316,20 +4316,22 @@ const registry = new OnsenStatus.Registry({
 
 // The pin and the Stop gate share the same transcript cursor, including completion notices.
 const background = new BackgroundAgents()
+const watchAccepts = new ObservationAccepts()
 const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt)
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
 const watchWork = new WatchWork(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), TRANSCRIPT_DIR,
   Lanes.mainGenRow, () => registry.mainSessionId() ?? (Lanes.LANES_ON ? Lanes.mainSessionId() : null), sid => watchHistory.taskListFor(sid))
 type WatchRecord = { view: OnsenStatus.StatusView; observation: Observation }
-let standaloneRecord: WatchRecord | null = null
+let localWatchRecord: WatchRecord | null = null
 let refreshStandalone: (() => void) | undefined
 function watchHook(b: any): void {
   const g = Lanes.mainGenRow()
   if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
 }
 function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
-  watchWork.publish(r.observation, liveSetting('ONSEN_WORK'), ONSEN_AGENT)
+  watchWork.publish(r.observation, liveSetting('ONSEN_WORK'), ONSEN_AGENT, watchAccepts.has('work'))
+  if (watchAccepts.has('capabilities')) r.observation.capabilities = ['peek']
   const now = f.now ?? Date.now(), sid = f.session_id ?? ''
   const children = childrenView.read(), gen = Lanes.mainGenRow()
   const hookPath = gen?.session_id === sid ? gen.transcript_path : null
@@ -4348,7 +4350,7 @@ const watchTool = new Watch({ stateDir: STATE_DIR, agent: ONSEN_AGENT || lanesAg
   request: onsen ? (method, path, body, timeout, signal) => onsen.request(method, path, body, timeout, undefined, signal) : undefined,
   localStatus: () => {
     refreshStandalone?.()
-    return { ...(standaloneRecord?.view ?? {}), observation: standaloneRecord?.observation, ...(onsenStatusNow?.() as object ?? {}), verdict: localVerdict }
+    return { ...(localWatchRecord?.view ?? {}), ...(onsenStatusNow?.() as object ?? {}), observation: localWatchRecord?.observation, verdict: localVerdict }
   } })
 const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid)
 const openWorkStop = Lanes.LANES_ON && !INBOX_ONLY && switchOn(process.env.LANES_OPEN_WORK_STOP, lanesAgent)
@@ -4653,9 +4655,10 @@ if (CONNECTOR) {
  *  (the observation goes to Onsen: a comma list of agent names or `*`) the same way. WO-194: ONSEN_INBOUND too. 1.59.0: ONSEN_FILES and ONSEN_FIRST
  *  are not read any more (the Telegram files and the Onsen-first send were the daemon's own Telegram path; a connector's words and files always go
  *  through Onsen) */
-type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND' | 'ONSEN_AGENT_ROWS' | 'ONSEN_VERDICT' | 'ONSEN_WORK'
+type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND' | 'ONSEN_AGENT_ROWS' | 'ONSEN_VERDICT' | 'ONSEN_WORK' | 'ONSEN_JOB_ROWS'
 const LIVE_PLIST: Record<LiveKey, string | undefined> = { JEV_SCREEN: fleetConfigApplied.includes('JEV_SCREEN') ? undefined : process.env.JEV_SCREEN,
   SCREEN_JUDGE: fleetConfigApplied.includes('SCREEN_JUDGE') ? undefined : process.env.SCREEN_JUDGE,
+  ONSEN_JOB_ROWS: fleetConfigApplied.includes('ONSEN_JOB_ROWS') ? undefined : process.env.ONSEN_JOB_ROWS,
   ONSEN_WORK: fleetConfigApplied.includes('ONSEN_WORK') ? undefined : process.env.ONSEN_WORK,
   ONSEN_VERDICT: fleetConfigApplied.includes('ONSEN_VERDICT') ? undefined : process.env.ONSEN_VERDICT,
   ONSEN_AGENT_ROWS: fleetConfigApplied.includes('ONSEN_AGENT_ROWS') ? undefined : process.env.ONSEN_AGENT_ROWS,
@@ -4689,8 +4692,8 @@ if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
     }
     const f: RecordFacts = { now, session_id: sid, backgroundAgents: () => backgroundAgents(sid),
       since: (key, value) => watchSince.at(key, value, now), queue: Lanes.LANES_ON ? Lanes.mainQueueCounts(true) : null }
-    standaloneRecord = programRecord(OnsenStatus.statusOf(inputs), f)
-    updateWatchVerdict(standaloneRecord, f)
+    localWatchRecord = programRecord(OnsenStatus.statusOf(inputs), f)
+    updateWatchVerdict(localWatchRecord, f)
   }
   setInterval(refreshStandalone, 15_000).unref()
 }
@@ -4734,6 +4737,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   const peekResponder = new PeekResponder((target, minutes) => watchTool.ownSteps(target, minutes),
     (method, path, body, timeout) => onsen.request(method, path, body, timeout))
   const obsPut = new ObservationPut({ agent: ONSEN_AGENT, on: () => takeMode?.observationRequired || switchOn(liveSetting('ONSEN_OBSERVATION'), ONSEN_AGENT),
+    accepts: list => watchAccepts.replace(list),
     peek: requests => peekResponder.answer(requests),
     put: async (body, timeoutMs) => {
       const r = await onsen.putBytes(`/v1/members/${encodeURIComponent(ONSEN_AGENT)}/observation`, new TextEncoder().encode(JSON.stringify(body)), 'application/json', timeoutMs,
@@ -4753,9 +4757,10 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     publishVerdict(r, localVerdict, setting === '1' || switchOn(setting, ONSEN_AGENT))
     const pub = r.view
     if (takeMode?.active) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.held() })
-    lastView = pub; lastObservation = r.observation
+    localWatchRecord = r
+    lastView = pub; lastObservation = watchAccepts.forWire(r.observation)
     status.update(pub)
-    if (!takeMode?.checking) obsPut.update(r.observation)                                          // WO-180: the same point, the same object (sent only if it changed or the beat is due)
+    if (!takeMode?.checking) obsPut.update(lastObservation)                                          // WO-180: the same point, the same object (sent only if it changed or the beat is due)
     screenStatus?.programChanged(v)
     // the Esc wrap-up reads the record when it changes, not only at its 2 s tick (WO-169 criterion 4: the next item within 2 s of an interruption seen).
     // WO-177 一: and M1 offers what it held the moment the record says the main can take it: the edge is the member state (decideWake's: a wall or a
@@ -4817,9 +4822,12 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     let sid: string | null = null
     try { sid = registry.mainSessionId() } catch {}
     if (!sid && Lanes.LANES_ON) { try { sid = Lanes.mainSessionId() } catch {} }
+    const jobs = liveSetting('ONSEN_JOB_ROWS')
+    const features = { member: ONSEN_AGENT, detail: watchAccepts.allows('rows.detail', liveSetting('ONSEN_AGENT_ROWS'), ONSEN_AGENT),
+      job: watchAccepts.allows('rows.job', jobs, ONSEN_AGENT), shell: watchAccepts.allows('rows.shell', jobs, ONSEN_AGENT) }
     return { session_id: sid, backgroundAgents: () => backgroundAgents(sid),
-      agentRows: agentRowsEnabled(liveSetting('ONSEN_AGENT_ROWS'))
-        ? (agents, hasTranscript) => childrenView.agentRows(agents, hasTranscript ? background.pinOrder() : [], m => log('warn', m)) : undefined,
+      agentRows: features.detail || features.job || features.shell
+        ? (agents, hasTranscript, pinned) => childrenView.agentRows(agents, hasTranscript ? background.pinOrder() : [], pinned, features, m => log('warn', m)) : undefined,
       cleared_limit_text: clearedLimitText() }
   }
   const recordFacts = (): RecordFacts => {

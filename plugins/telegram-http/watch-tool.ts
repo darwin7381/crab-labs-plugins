@@ -381,6 +381,7 @@ export class Watch {
     try {
       const posted = await entry.opened
       if (posted?.status === 403) return forbidden(who)
+      if (posted?.status === 409 && posted.json?.error?.code === 'peek_unavailable') return '對方的常駐程式太舊／不在線，看不了最近幾分鐘'
       const id = payload(posted)?.id
       if (!posted || posted.status < 200 || posted.status >= 300 || !peekId(id)) return '無法向 ' + who + ' 取得步驟。'
       keep = true

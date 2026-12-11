@@ -50,27 +50,7 @@ export function validAgentRow(a: any): a is AgentActivity {
       && Object.keys(tool).every(k => k === 'name' || k === 'at') && short(tool.name) && time(tool.at)))
 }
 
-export type ChildAgentRow = AgentActivity & { id: string; state: 'running' | 'walled' | 'stopped' }
-export const agentRowsEnabled = (value?: string): boolean => !/^(0|off|false)$/i.test(value?.trim() ?? '')
-export const jobRowsEnabled = (value?: string): boolean => /^(1|on|true)$/i.test(value?.trim() ?? '')
 export const MAX_AGENT_ROWS = 20
-const priority = { running: 0, walled: 1, stopped: 2 }
-
-export function selectAgentRows(rows: ChildAgentRow[], agents: number | null, pinOrder: readonly string[],
-  now: number, warn: (message: string) => void): ChildAgentRow[] {
-  const eligible = rows.filter(row => {
-    if (!validAgentRow(row)) { warn('onsen: dropped an invalid background agent row'); return false }
-    return row.state === 'running' || Date.parse(row.last_activity_at ?? '') >= now - 10 * 60_000
-  })
-  eligible.sort((a, b) => priority[a.state] - priority[b.state]
-    || (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id.localeCompare(b.id))
-  let live = 0
-  const selected = eligible.filter(row => row.state === 'stopped' || ++live <= (agents ?? 0)).slice(0, MAX_AGENT_ROWS)
-  // Pick the newest eligible children before restoring the display order of the pin's two surviving rows.
-  const pinRank = (id: string) => { const i = pinOrder.indexOf(id); return i < 0 ? pinOrder.length : i }
-  return selected.sort((a, b) => priority[a.state] - priority[b.state] || pinRank(a.id) - pinRank(b.id))
-}
-
 
 export type RowFeatures = { detail: boolean; job: boolean; shell: boolean; member: string }
 export type ReportChild = { child: Child; id: string; lastTool: AgentActivity['last_tool']; walled?: boolean }

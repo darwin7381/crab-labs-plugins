@@ -1,0 +1,34 @@
+import type { Observation } from './screen-status.ts'
+import { switchOn } from './fleet-config.ts'
+
+const names = ['work', 'rows.detail', 'rows.job', 'rows.shell', 'capabilities'] as const
+type Feature = typeof names[number]
+
+/** A blank machine setting follows the server. Keep the existing member lists as explicit overrides. */
+export function featureOn(accepted: boolean, setting: string | undefined, agent: string): boolean {
+  const v = setting?.trim()
+  if (!v) return accepted
+  if (/^(?:1|true|on)$/i.test(v)) return true
+  if (/^(?:0|false|off)$/i.test(v)) return false
+  return switchOn(v, agent)
+}
+
+export class ObservationAccepts {
+  private accepted = new Set<Feature>()
+  has(feature: Feature): boolean { return this.accepted.has(feature) }
+  allows(feature: Feature, setting: string | undefined, agent: string): boolean {
+    return featureOn(this.has(feature), setting, agent)
+  }
+  forWire(o: Observation): Observation {
+    // 1.59.46 sent exactly these two queue fields. Keep richer queue data in the
+    // local watch record; a server advertising watch extensions understands it.
+    if (this.accepted.size || !('oldest_at' in o.queue || 'items' in o.queue)) return o
+    return { ...o, queue: { pending: o.queue.pending, unread_by_member: o.queue.unread_by_member } }
+  }
+  replace(list: unknown): boolean {
+    const next = new Set(names.filter(f => Array.isArray(list) && list.includes(f)))
+    if (next.size === this.accepted.size && [...next].every(f => this.accepted.has(f))) return false
+    this.accepted = next
+    return true
+  }
+}

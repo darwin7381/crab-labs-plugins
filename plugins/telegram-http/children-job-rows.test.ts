@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { ChildrenReader } from './children-view.ts'
-import { jobRowsEnabled, validAgentRow } from './onsen-agent-rows.ts'
+import { validAgentRow } from './onsen-agent-rows.ts'
+import { ObservationAccepts } from './onsen-accepts.ts'
 import { osProcStart } from './onsen-status.ts'
 import { programRecord } from './screen-status.ts'
 import { checkObservation } from './test-fixtures/status-v1-check.ts'
@@ -54,19 +55,20 @@ test('health counts agents and lanes separately from work; the off wire bytes an
   shell(root, 'lane', at)
   jobs(stateRoot, workspace, at)
   let setting: string | undefined
-  const view = new ChildrenReader({ ...sources, jobs: { stateRoot, workspace },
-    jobRowsFor: () => jobRowsEnabled(setting) ? 'adam' : null })
+  const accepts = new ObservationAccepts()
+  const view = new ChildrenReader({ ...sources, jobs: { stateRoot, workspace } })
   const warn = () => { throw Error('unexpected invalid row') }
   const observe = () => programRecord({ state: 'idle' }, { now: Date.parse(at),
-    backgroundAgents: () => ({ agents: 1, agent_details: [] }), agentRows: n => view.agentRows(n, [], warn) }).observation
+    backgroundAgents: () => ({ agents: 1, agent_details: [{ description: 'child', last_activity_at: at }] }),
+    agentRows: (n, _, pin) => view.agentRows(n, [], pin, { member: 'adam', detail: accepts.has('rows.detail'),
+      job: accepts.allows('rows.job', setting, 'adam'), shell: accepts.allows('rows.shell', setting, 'adam') }, warn) }).observation
   expect(view.read()).toMatchObject({ running: 2, running_jobs: 1, running_shells: 1, truncated: false })
   expect(view.read()!.children.find(c => c.kind === 'shell')?.parent).toBe('review')
-  const before = '[{"id":"child","description":"child","started_at":"' + at + '","last_activity_at":"' + at
-    + '","last_tool":null,"model":null,"state":"running"}]'
+  const before = JSON.stringify([{ description: 'child', last_activity_at: at }])
   for (setting of [undefined, '', '0', 'off', 'false']) expect(JSON.stringify(observe().background?.agent_details)).toBe(before)
   setting = '1'
   const observation = observe(), rows = observation.background!.agent_details!
-  expect(rows.map(r => [r.id, r.kind, r.for])).toEqual([['child', undefined, undefined], ['b-report', 'shell', undefined], ['codex-0', 'job', 'adam']])
+  expect(rows.map(r => [r.id, r.kind, r.for])).toEqual([[undefined, undefined, undefined], ['b-report', 'shell', undefined], ['codex-0', 'job', 'adam']])
   expect(observation.background?.agents).toBe(1)
   expect(checkObservation(observation)).toEqual([])
   expect(checkObservation({ ...observation, background: { ...observation.background, agents: 0 } })).toContain('background live count')
@@ -81,14 +83,14 @@ test('the 20-row wire cap gives sub-agents priority and the local 60-row cap doe
   jobs(stateRoot, workspace, at, 65)
   subagent(root, 'last-agent')
   const view = new ChildrenReader({ main: () => ({ dir: root, session_id: sid, alive: true }), lanes: () => [],
-    routingFile: '', now: () => Date.parse(at), jobs: { stateRoot, workspace }, jobRowsFor: () => 'adam' })
+    routingFile: '', now: () => Date.parse(at), jobs: { stateRoot, workspace } })
   expect(view.read()).toMatchObject({ running: 1, running_jobs: 65, running_shells: 0, truncated: true })
   expect(view.read()!.children).toHaveLength(60)
-  const rows = view.agentRows(1, [], () => {})
+  const rows = view.agentRows(1, [], [], { member: 'adam', detail: true, job: true, shell: true }, () => {})
   expect(rows).toHaveLength(20)
   expect(rows[0]?.id).toBe('last-agent')
   expect(rows.slice(1).every(r => r.kind === 'job' && r.for === 'adam')).toBe(true)
-  expect(view.agentRows(0, [], () => {}).every(r => r.kind === 'job')).toBe(true)
+  expect(view.agentRows(0, [], [], { member: 'adam', detail: true, job: true, shell: true }, () => {}).every(r => r.kind === 'job')).toBe(true)
 })
 
 test('an independent Codex process remains visible with no main and can belong to a lane outside the display window', () => {
@@ -130,5 +132,43 @@ test('the daemon serves a job and a shell over /healthz and PUTs both to a loopb
     expect(observation.background.agent_details).toContainEqual(expect.objectContaining({ id: 'codex-0', kind: 'job', for: 'adam' }))
     expect(observation.background.agent_details).toContainEqual(expect.objectContaining({ id: 'b-report', kind: 'shell' }))
     expect(observation.background.agents ?? 0).toBe(0)
+  } finally { await daemon?.stop(); api.stop(); onsen.stop(true) }
+}, 30_000)
+
+test('the real connector follows each last observation answer, independently adds features and downgrades to the first shape', async () => {
+  const ws = join(root, 'ws'), claude = join(root, 'home', '.claude'), timestamp = new Date().toISOString()
+  const dir = join(claude, 'projects', ws.replace(/[^a-zA-Z0-9]/g, '-'))
+  jobs(join(claude, 'plugins', 'data', 'codex-openai-codex', 'state'), ws, timestamp)
+  shell(dir, sid, timestamp)
+  mkdirSync(join(claude, 'sessions'), { recursive: true })
+  writeFileSync(join(claude, 'sessions', process.pid + '.json'), JSON.stringify({ pid: process.pid, sessionId: sid, cwd: ws,
+    kind: 'interactive', status: 'busy', startedAt: Date.parse(timestamp) - 1000, procStart: osProcStart(process.pid) }))
+  const ticket = join(root, 'stand-in')
+  writeFileSync(ticket, 'mesh_' + 'localfixture'.repeat(4))
+  const observations: any[] = [], replies = [['rows.job','rows.detail','work','capabilities'], ['rows.shell'], undefined]
+  const onsen = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    if (req.method === 'PUT' && new URL(req.url).pathname.endsWith('/observation')) {
+      observations.push(await req.json())
+      return Response.json({ data: { accepts: replies.shift() } })
+    }
+    return Response.json({ data: { name: 'adam' }, results: [], agents: [] })
+  } })
+  const api = startBotApiMock()
+  let daemon: Awaited<ReturnType<typeof startTgDaemon>> | undefined
+  try {
+    daemon = await startTgDaemon(api, root, 111, { GENESIS_LANES: '0', ONSEN_BASE: 'http://127.0.0.1:' + onsen.port + '/api/onsen',
+      ONSEN_CREDENTIAL_FILE: ticket, ONSEN_RECORD: '1', ONSEN_OBSERVATION: '*', ONSEN_REGISTRY_CLI: '0' })
+    expect(await until(() => observations.length >= 4, 18_000)).toBe(true)
+    const [first, details, shellOnly, legacy] = observations
+    for (const o of [first, legacy]) {
+      expect(Object.keys(o.queue)).toEqual(['pending','unread_by_member'])
+      expect(o.work).toBeUndefined(); expect(o.capabilities).toBeUndefined(); expect(o.background?.agent_details).toBeUndefined()
+    }
+    expect(details.capabilities).toEqual(['peek']); expect(details.work).toHaveProperty('model')
+    expect(details.background.agent_details.map((r: any) => r.kind)).toEqual(['job'])
+    expect(details.background.agent_details[0]).toMatchObject({ for: 'adam', parent: 'main', depth: 1, what: 'verifying' })
+    expect(shellOnly.background.agent_details.map((r: any) => r.kind)).toEqual(['shell'])
+    expect(shellOnly.background.agent_details[0].depth).toBeUndefined()
+    expect(shellOnly.work).toBeUndefined(); expect(shellOnly.capabilities).toBeUndefined()
   } finally { await daemon?.stop(); api.stop(); onsen.stop(true) }
 }, 30_000)

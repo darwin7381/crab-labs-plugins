@@ -42,6 +42,7 @@ class FakeOnsen {
   records: any[] = []
   facts: any[] = []
   observations: any[] = []
+  observationAccepts: (string[] | undefined)[] = []
   profiles: any[] = []
   profileStatus: number[] = []                                                // answers to give the profile PUTs, in order (then 200)
   unauthorized = 0
@@ -132,7 +133,7 @@ class FakeOnsen {
     }
     if (m === 'POST' && p === '/deliveries/batch') { const b = await req.json() as any; this.facts.push(...b.items); return this.j(200, { results: b.items.map((_: any, i: number) => ({ id: i })) }) }
     if (m === 'PUT' && p === '/v1/members/codex/profile') { this.profiles.push(await req.json()); const st = this.profileStatus.shift() ?? 200; return this.j(st, st === 200 ? { data: { name: 'codex' } } : { error: { code: 'not_found' } }) }
-    if (m === 'PUT' && p === '/v1/members/codex/observation') { this.observations.push(await req.json()); return this.j(200, { data: { name: 'codex' } }) }
+    if (m === 'PUT' && p === '/v1/members/codex/observation') { this.observations.push(await req.json()); return this.j(200, { data: { name: 'codex', accepts: this.observationAccepts.shift() } }) }
     return this.j(404, { error: { code: 'not_found', message: `${m} ${p}` } })
   }
 }
@@ -702,23 +703,41 @@ describe('status', () => {
       { ...job, id: 'j3', state: 'failed', result_text: '程序逾時\n不應顯示的錯誤輸出', text: '檢查', ended_at: ago(2000) },
       { ...job, id: 'j4', state: 'queued', text: '因為：有人在等\n#dev repo=desk branch=codex/next\n修正' },
     ]
-    expect(cfg.workRows).toBe(false)
+    expect(cfg.workRows).toBeUndefined()
     const legacy = JSON.stringify(r.observation())
     expect(r.observation().background).toEqual({ agents: 0, shells: 0, tasks: 1, monitors: 0 })
     expect(configFromEnv({ ONSEN_WORK: 'another' }).workRows).toBe(false)
     cfg.workRows = configFromEnv({ ONSEN_WORK: 'desk,codex' }).workRows
     const on = r.observation(), rows = on.background!.agent_details!
-    expect(rows[0]).toEqual({ id: 'j1', kind: 'job', for: 'nestor', description: '字'.repeat(80), started_at: ago(5000),
-      last_activity_at: ago(1000), state: 'running', result: null })
-    expect(rows[1]).toMatchObject({ id: 'j2', state: 'finished', description: '#dev repo=desk branch=codex/report', result: 'codex/report @ c0ffee1' })
-    expect(rows[2]).toMatchObject({ id: 'j3', state: 'stopped', result: '程序逾時' })
-    expect(rows[3]).toMatchObject({ id: 'j4', state: 'running', started_at: job.received_at, description: '#dev repo=desk branch=codex/next' })
+    expect(rows.find(r => r.id === 'j1')).toEqual({ id: 'j1', kind: 'job', for: 'nestor', description: '字'.repeat(80), started_at: ago(5000),
+      last_activity_at: ago(1000), state: 'running', parent: 'main', depth: 1 })
+    expect(rows.find(r => r.id === 'j2')).toMatchObject({ id: 'j2', state: 'finished', description: '#dev repo=desk branch=codex/report', result: 'codex/report @ c0ffee1' })
+    expect(rows.find(r => r.id === 'j3')).toMatchObject({ id: 'j3', state: 'stopped', result: '程序逾時' })
+    expect(rows.find(r => r.id === 'j4')).toMatchObject({ id: 'j4', state: 'running', started_at: job.received_at, description: '#dev repo=desk branch=codex/next' })
     delete on.background!.agent_details
     expect(JSON.stringify(on)).toBe(legacy)
     now++
-    expect(r.observation().background?.agent_details?.map(row => row.id)).toEqual(['j1', 'j3', 'j4'])
+    expect(r.observation().background?.agent_details?.map(row => row.id)).toEqual(['j1', 'j4', 'j3'])
     now += 600000
     expect(r.observation().background?.agent_details?.map(row => row.id)).toEqual(['j1', 'j4'])
+  })
+
+  test('the runner negotiates its job rows and returns to the old shape after a downgrade', async () => {
+    const { onsen, cfg } = setup()
+    const r = runner(cfg)
+    const at = new Date().toISOString()
+    r.state.jobs = [{ id: 'j1', source: 'call', key: 'k', caller: 'nestor', text: 'review', state: 'done',
+      received_at: at, ended_at: at, attachments: [] }]
+    onsen.observationAccepts = [['rows.job'], ['rows.job','rows.detail','capabilities'], undefined]
+    await r.start()
+    await until(() => onsen.observations.length >= 4, 5000, 'the upgrade and downgrade')
+    const [first, jobs, detail, old] = onsen.observations
+    expect(first.background.agent_details).toBeUndefined()
+    expect(jobs.background.agent_details[0].state).toBe('stopped')
+    expect(jobs.background.agent_details[0].result).toBeUndefined()
+    expect(detail.background.agent_details[0]).toMatchObject({ state: 'finished', result: '已完成', for: 'nestor' })
+    expect(detail.capabilities).toEqual([])
+    expect(old.background.agent_details).toBeUndefined()
   })
 
   test('[6] idle, running 「codex exec」, idle again, offline at a clean stop: each a valid observation', async () => {

@@ -2,7 +2,7 @@ import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { redact } from './duty-officer.ts'
-import { switchOn } from './fleet-config.ts'
+import { featureOn } from './onsen-accepts.ts'
 import { parseLedgerLine } from './lanes-digest.ts'
 import { readOpenTasks, taskListId } from './lanes-open-work.ts'
 import { lastGenuineAssistantFile } from './liveness.ts'
@@ -109,9 +109,8 @@ export class WatchWork {
     return work
   }
 
-  publish(observation: { work?: Work }, setting: string | undefined, agent: string): void {
-    const work = this.read()
-    if (setting === '1' || switchOn(setting, agent)) observation.work = work
+  publish(observation: { work?: Work }, setting: string | undefined, agent: string, accepted = false): void {
+    if (featureOn(accepted, setting, agent)) observation.work = this.read()
     else delete observation.work
   }
 }

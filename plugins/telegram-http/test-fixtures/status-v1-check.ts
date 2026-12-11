@@ -15,7 +15,10 @@ export function checkObservation(s: any): string[] {
     const diff = [...got].filter(k => !w.has(k)).concat([...w].filter(k => !got.has(k)))
     check(!diff.length, `${what}: keys differ ${JSON.stringify(diff)}`)
   }
-  keys(s, KEYS, 'observation')
+  const { capabilities, ...record } = s
+  if (capabilities !== undefined) check(Array.isArray(capabilities) && capabilities.length <= 16 &&
+    capabilities.every((v: unknown) => typeof v === 'string' && Array.from(v).length <= 32), 'capabilities')
+  keys(record, KEYS, 'observation')
   check(['online', 'offline'].includes(s.presence), `presence ${s.presence}`)                 // away is a person's; unknown is Onsen's
   check(['ready', 'starting', 'stopped'].includes(s.lifecycle), `lifecycle ${s.lifecycle}`)
   if (s.presence === 'online') check(s.presence_reason === null, 'online with a reason')

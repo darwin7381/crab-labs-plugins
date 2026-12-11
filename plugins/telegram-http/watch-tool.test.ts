@@ -346,3 +346,15 @@ test('screen shell and monitor counts distinguish partial details and an unfinis
   const equal = await watch.call({ who: 'self' })
   expect(equal).toContain('背景指令 1'); expect(equal).not.toContain('個有明細'); expect(equal).not.toContain('監看')
 })
+
+test('peek_unavailable is printed immediately and opens no long poll', async () => {
+  const paths: string[] = []
+  const watch = new Watch({ agent: 'self', children: () => null, transcript: () => null, localStatus: () => ({}),
+    request: async (method, path) => {
+      paths.push(method + ' ' + path)
+      return method === 'POST' ? { status: 409, json: { error: { code: 'peek_unavailable' } } } :
+        { status: 200, json: { data: { members: [{ id: 'peer', full: true }] } } }
+    } })
+  expect(await watch.call({ who: 'peer', minutes: 3 })).toContain('對方的常駐程式太舊／不在線，看不了最近幾分鐘')
+  expect(paths.filter(p => p.startsWith('GET /v1/peek/'))).toEqual([])
+})

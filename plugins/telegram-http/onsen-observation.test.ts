@@ -2,6 +2,7 @@
 // one every heartbeat with the record computed again; one request in flight and the newest after it (nothing between, nothing queued); a 400 is counted
 // and written once per message, the same observation not sent again; a put that fails or hangs never throws and never holds the slot; the switch off
 // sends nothing. Every observation used here passes Chiron's status_v1_check.py port.
+import { ObservationAccepts } from './onsen-accepts.ts'
 import { describe, expect, test } from 'bun:test'
 import { ObservationPut, changeKey, HEARTBEAT_MS, TIMEOUT_MS, type PutAnswer } from './onsen-observation.ts'
 import type { Observation } from './screen-status.ts'
@@ -21,11 +22,11 @@ function obs(ms: number, tool: string | null = null): Observation {
 }
 type Call = { body: Observation; timeoutMs: number; resolve: (a: PutAnswer) => void; reject: (e: unknown) => void }
 /** a sender with a stand-in put whose answers the test gives (auto: answer 200 at once); counts the requests in flight at once */
-function rig(o: { on?: () => boolean; now?: () => number; auto?: PutAnswer | ((b: Observation) => PutAnswer) | null; heartbeatMs?: number; timeoutMs?: number; refresh?: (s: ObservationPut) => void } = {}) {
+function rig(o: { accepts?: (list: unknown) => boolean; on?: () => boolean; now?: () => number; auto?: PutAnswer | ((b: Observation) => PutAnswer) | null; heartbeatMs?: number; timeoutMs?: number; refresh?: (s: ObservationPut) => void } = {}) {
   const calls: Call[] = [], exceptions: Array<Record<string, unknown>> = [], logs: string[] = []
   let inFlight = 0, maxInFlight = 0
   const ref: { s?: ObservationPut } = {}
-  const s = new ObservationPut({ agent: 'adam', on: o.on ?? (() => true), now: o.now,
+  const s = new ObservationPut({ agent: 'adam', accepts: o.accepts, on: o.on ?? (() => true), now: o.now,
     put: (body, timeoutMs) => new Promise<PutAnswer>((resolve, reject) => {
       inFlight++; maxInFlight = Math.max(maxInFlight, inFlight)
       let settled = false
@@ -235,4 +236,30 @@ describe('WO-180 the observation sender', () => {
     r.s.update(obs(T0 + 1, 'Bash'))
     expect(r.calls.length).toBe(n)
   })
+})
+
+test('only a 200 replaces accepts; a queued snapshot is rebuilt before a revoked capability can be sent', async () => {
+  const server = new ObservationAccepts()
+  let tool: string | null = null
+  const make = () => ({ ...obs(T0, tool), ...(server.has('capabilities') ? { capabilities: ['peek'] } : {}) })
+  const { s, calls } = rig({ accepts: list => server.replace(list), refresh: sender => sender.update(make()) })
+  try {
+    s.update(make())
+    calls[0]!.resolve({ status: 200, json: { data: { accepts: ['capabilities','rows.job','unknown'] } } })
+    await sleep(5)
+    expect(calls[1]!.body.capabilities).toEqual(['peek'])
+    tool = 'Read'; s.update(make())
+    calls[1]!.resolve({ status: 200, json: { data: {} } })
+    await sleep(5)
+    expect(calls).toHaveLength(3); expect(calls[2]!.body.capabilities).toBeUndefined()
+    expect(calls[2]!.body.sessions[0]!.doing?.tool).toBe('Read')
+    calls[2]!.resolve({ status: 400, json: { data: { accepts: ['work'] } } })
+    await sleep(5)
+    expect(server.has('work')).toBe(false)
+    for (const v of ['1','true','ON','adam','*']) expect(server.allows('rows.job',v,'adam')).toBe(true)
+    server.replace(['work','rows.shell'])
+    for (const v of ['0','false','OFF','elsewhere']) expect(server.allows('work',v,'adam')).toBe(false)
+    expect(server.allows('rows.shell',undefined,'adam')).toBe(true); expect(server.allows('rows.job',undefined,'adam')).toBe(false)
+    expect(server.replace(['rows.shell','work','work'])).toBe(false)
+  } finally { s.stop() }
 })
