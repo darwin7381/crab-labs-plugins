@@ -101,7 +101,7 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
           const hit = check(watch.localMember())
           if (hit) return hit
           if (watch.now() >= end) {
-            const lines = liveRows(latest.get(self)!,self,true).map(row => self + '　' + rowLine(row))
+            const lines = liveRows(latest.get(self)!,self,true).map(row => self + '　' + rowLine(row,watch.now()))
             return { code: 2, text: lines.join('\n') || '自己交辦的工作：無。' }
           }
         }
@@ -192,7 +192,7 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
     const lines = [...latest.values()].flatMap(m => {
       m.age_s = age(m.reported_at,watch.now())
       m.stale = m.age_s === null || m.age_s > 60
-      return mine ? liveRows(m,self,true).map(row => m.id + '　' + rowLine(row)) : [memberLine(m,watch.now())]
+      return mine ? liveRows(m,self,true).map(row => m.id + '　' + rowLine(row,watch.now())) : [memberLine(m,watch.now())]
     })
     return { code: 2, text: lines.join('\n') || '自己交辦的工作：無。' }
   } finally { controller.abort(); signal.removeEventListener('abort',stop) }

@@ -15,8 +15,8 @@ export const duration = (s: number) => s < 60 ? s + ' 秒' : s < 3600 ? Math.flo
   : s < 86400 ? Math.floor(s / 3600) + ' 小時' + (Math.floor(s % 3600 / 60) ? ' ' + Math.floor(s % 3600 / 60) + ' 分' : '')
   : Math.floor(s / 86400) + ' 天' + (Math.floor(s % 86400 / 3600) ? ' ' + Math.floor(s % 86400 / 3600) + ' 小時' : '')
 /** a time on another day carries its date (12-10 23:41): a history line or a session start may be days old */
-const dayTime = (v: string | null, now: number) => { if (!v) return '—'; const t = Date.parse(v), d = (x: number) => new Date(x + 8 * 3600_000).toISOString().slice(5, 10)
-  return (d(t) === d(now) ? '' : d(t) + ' ') + hhmmTaipei(t) }
+const dayTime = (v: string | null, now: number) => { if (!v) return '—'; const t = Date.parse(v), d = (x: number) => new Date(x + 8 * 3600_000).toISOString().slice(0, 10)
+  return (d(t) === d(now) ? '' : d(t).slice(5) + ' ') + hhmmTaipei(t) }
 const starts: Record<string, string> = { startup: '新開', resume: '接續', clear: '清空後', compact: '壓縮後' }
 const count = (v: unknown): number | null => Number.isSafeInteger(v) && Number(v) >= 0 ? Number(v) : null
 const list = (v: unknown): any[] => Array.isArray(v) ? v.filter(x => x && typeof x === 'object') : []
@@ -102,9 +102,9 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
     '佇列 ' + (m.queue.pending ?? '—') + (oldest === null ? '' : '（最早 ' + duration(oldest) + '前）'),
     m.age_s === null ? '（沒有回報時間）' : m.stale ? '（' + Math.floor(m.age_s / 60) + ' 分鐘沒回報）' : duration(m.age_s) + '前回報'].filter(Boolean).join('　')
 }
-export function rowLine(r: WatchRow) {
+export function rowLine(r: WatchRow, now = Date.now()) {
   return [r.handle, r.title || r.id || '子 agent', r.title && r.id ? '[' + r.id + ']' : null, label(r.state), r.kind,
-    r.parent ? '上層 ' + r.parent : null, r.model, r.started_at ? time(r.started_at) + ' 開始' : null,
+    r.parent ? '上層 ' + r.parent : null, r.model, r.started_at ? dayTime(r.started_at, now) + ' 開始' : null,
     // a running row: how long it has been silent; one that is over: how long ago it stopped moving (「靜默 1,781 秒」 on a finished job read as a stall)
     [r.doing,r.what].filter(Boolean).join(' '), r.quiet_s === null ? null : r.state === 'running' ? quietMark(r) + '靜默 ' + duration(r.quiet_s) : duration(r.quiet_s) + '前停',
     r.last_text ? '結果 ' + r.last_text : null].filter(Boolean).join('　')
@@ -136,7 +136,7 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
     const out: WatchMember = { ...m, rows: [], queue: { ...m.queue, items: [] }, history: [], steps: null, work: null, note: null }
     add(memberLine(m,opts.now,opts.detail), () => json.members.push(out))
     if (opts.detail) {
-      for (const r of m.rows) add('  ' + rowLine(r), () => out.rows.push(r))
+      for (const r of m.rows) add('  ' + rowLine(r,opts.now), () => out.rows.push(r))
       for (const q of m.queue.items) add('  ' + ['排隊 ' + time(q.at),q.from,q.kind,q.preview].filter(Boolean).join('　'), () => out.queue.items.push(q))
       const w = m.work
       if (w) {
@@ -169,7 +169,7 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
   }
   for (const row of s.mine) {
     const out = { ...row, steps: null as Steps | null, note: null as string | null }
-    add(row.member + '　' + rowLine(row), () => json.mine.push(out))
+    add(row.member + '　' + rowLine(row,opts.now), () => json.mine.push(out))
     if (row.steps) addSteps(row.member,row.steps,out)
     if (row.note) add(row.note, () => { out.note = row.note })
   }

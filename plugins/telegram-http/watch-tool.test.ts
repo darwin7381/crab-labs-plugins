@@ -405,3 +405,13 @@ for (const status of [400,404]) test('mine scans legacy member cards on HTTP ' +
   const combined = await watch.snapshot({ who: 'desk', mine: true })
   expect(combined.members.map(m => m.id).sort()).toEqual(['desk','runner'])
 })
+
+test('row starts use the Taipei date on another day and only the time on the current day, including mine', async () => {
+  const clock = Date.parse('2026-12-11T17:00:00Z') // Dec 12 at 01:00 in Taipei
+  const rows = [{ ...child, started_at: '2026-12-11T02:56:00Z' }, { ...child, id: 'today', started_at: '2026-12-11T16:01:00Z' }]
+  const watch = new Watch({ ...options, now: () => clock, children: () => ({ children: rows as any, running: 2, read_at: new Date(clock).toISOString(), truncated: false }) })
+  for (const args of [{ who: 'nestor', detail: true }, { mine: true }]) {
+    const text = await watch.call(args)
+    expect(text).toContain('12-11 10:56 開始'); expect(text).toContain('00:01 開始'); expect(text).not.toContain('12-12 00:01')
+  }
+})
