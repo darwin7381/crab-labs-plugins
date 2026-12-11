@@ -154,7 +154,7 @@ plugins/telegram-http/onsen-status.ts::if (this.last?.id === this.turn.prompt) t
 plugins/telegram-http/onsen-status.ts::...(by ? { by } : {}), ...(detail && Object.keys(detail).length ? { detail } : {}), ...turnFields(turn) })
 plugins/telegram-http/server.ts::turn_id: String(extra.turn_id).slice(0, 120)
 plugins/telegram-http/lanes.ts::if (p === '/lanes/turn' && req.method === 'GET')
-plugins/telegram-http/lanes-main.ts::const mayOffer = () => (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? wall.person : canTake(g)))
+plugins/telegram-http/lanes-main.ts::const mayOffer = () => (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
 plugins/telegram-http/lanes.ts::memberState: memberNow,
 plugins/telegram-http/screen-judge-jev.ts::export function contradiction(
 plugins/telegram-http/onsen-wake.ts::row.decided_by === 'new' && isUrgency(row.wake_urgency)
@@ -391,7 +391,7 @@ plugins/telegram-http/lanes.ts::function mainCannotAct(): boolean
 plugins/telegram-http/lanes-main.ts::function wallDelivery(
 # 1.59.45 (Joey TG 9090): any item not yet refused by the wall probes it, not only a person's
 plugins/telegram-http/lanes-main.ts::return wall.person && !refused && (!r.onsen_items
-plugins/telegram-http/lanes-main.ts::if (wake === 'interruption' || wake === 'wall-clear' || (wake === 'person' && wallDelivery().person)) pumpPending = true
+plugins/telegram-http/lanes-main.ts::if (wake === 'interruption' || wake === 'wall-clear' || wake === 'own' || (wake === 'person' && wallDelivery().person)) pumpPending = true
 # WO-204 part 2 (1.59.4)
 plugins/telegram-http/lanes-main.ts::ready.filter(r => (!heldCut(r) || releasedCut(r))
 # WO-205 (1.59.5)
@@ -438,3 +438,10 @@ plugins/telegram-http/lanes-main.ts::const handedBack = new Map<string, string>(
 plugins/telegram-http/lanes-hooks/main-hook.py::if ev == 'SessionStart' and not p.get('source'):
 # 1.59.41 (Chiron #203365): a subagent's SessionStart is not the main's
 plugins/telegram-http/lanes-main.ts::if (ev === 'SessionStart' && !b.sub) return withMailbox(sessionStart(b, pid))
+# 1.59.46-p1 (Joey TG 9392, 12-12): a usage wall never holds or paces what a person types to an agent
+plugins/telegram-http/lanes-main.ts::function personNow(r: Row, g = currentGen()): boolean {
+plugins/telegram-http/lanes-main.ts::if (personNow(r, g)) return true
+plugins/telegram-http/lanes-main.ts::void pump(kind === 'joey' ? 'own' : 'person')
+plugins/telegram-http/lanes-main.ts::wall_gen: g.id
+plugins/telegram-http/lanes.ts::personTarget(ev, g.state, true, offered)
+plugins/telegram-http/usage-wall.ts::你打給它的訊息照樣直接送進去，不會被扣

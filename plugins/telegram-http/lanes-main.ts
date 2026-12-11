@@ -317,10 +317,26 @@ export function createMain(E: MainEnv) {
   }
   const accountFailure = (reason: unknown): boolean => typeof reason === 'string' && reason.startsWith('stop_failure:') && ACCOUNT_WALL.has(reason.slice('stop_failure:'.length))
   const accountCut = (r: Row): boolean => heldCut(r) && accountFailure(r.cut_by)
-  /** An item already refused or interrupted by this wall waits for the clear. */
-  function wallAllows(r: Row, wall: ReturnType<typeof wallDelivery>, probe = false): boolean {
+  /** the process (gen) of the main whose wall refused this item; null: never refused, or refused before 1.59.46-p1 recorded it */
+  const refusedBy = (r: Row): string | null => (accountFailure(r.reason) || accountCut(r)) && r.wall_gen != null ? String(r.wall_gen) : null
+  /** Joey TG 9392 (12-12 01:15 台北): 「額度上限禁止擋我打字給他們的路…你只能警告和紀錄有沒有被他們已讀」. A person's own message goes into the
+   *  session at once whatever the wall says: no pace, no waiting for a clear. The night it was written for: his 00:50:38 message sat 53 s behind the
+   *  one-probe-a-minute pace, and both of his messages, refused once by the old process, sat another 49 s after the main had already been restarted on
+   *  an account with quota (restart 00:52:38, offered 00:53:27, only when the keeper's probe cleared). One that this very process already refused is
+   *  not typed in again and again: it goes in again when the process is another one (a restart: another account or model may be under it) or at the
+   *  clear, and he is told it was refused. */
+  function personNow(r: Row, g = currentGen()): boolean {
+    if (r.kind !== 'joey') return false
+    if (r.onsen_items && !r.onsen_items.every((ref: ItemRef) => mayTakeItem(ref, 'usage_limit'))) return false
+    if (!(accountFailure(r.reason) || accountCut(r))) return true
+    const by = refusedBy(r)
+    return by != null && !!g && by !== String(g.id)
+  }
+  /** An item already refused or interrupted by this wall waits for the clear. A person's own message never waits (personNow). */
+  function wallAllows(r: Row, wall: ReturnType<typeof wallDelivery>, probe = false, g = currentGen()): boolean {
     if (r.cut_by === 'gen_end') return !wall.active
     if (!wall.active || probe) return true
+    if (personNow(r, g)) return true
     // A queued refusal from an older journal only carries its stop_failure reason.
     const refused = accountFailure(r.reason) || accountCut(r)
     // Joey TG 9090 (12-07, sandwich-master): holding program items behind a wall deadlocked it. The main switched from Fable to Opus at 13:52Z and
@@ -381,7 +397,7 @@ export function createMain(E: MainEnv) {
     else if (o.batched) J().write('wake', id, 'no_wake', { reason: `batched: rides the next delivery to the main and never wakes it alone${batchWaitMs() ? ` (it leads one after ${Math.round(batchWaitMs() / 60_000)} min)` : ''}` })
     else if (!g || g.state !== 'idle') J().write('wake', id, 'no_wake', { reason: !g ? 'main gone: offered to the next gen' : g.state === 'in_turn' ? 'main in a turn: pulled at its next tool boundary or Stop' : `main ${g.state}` })
     else if (!canTake(g)) J().write('wake', id, 'no_wake', { reason: `main ${member()} (the status record): offered when the record says it can take it` })   // WO-177 一
-    if (kind !== 'digest') void pump('person')                            // Joey TG 9090: every new item may probe a wall, not only Joey's
+    if (kind !== 'digest') void pump(kind === 'joey' ? 'own' : 'person')   // Joey TG 9090: every new item may probe a wall; TG 9392: his own goes in at once, unpaced
     return id
   }
   const owed = (r: Row): boolean => E.owed ? E.owed(r) : r.kind !== 'digest'
@@ -486,12 +502,12 @@ export function createMain(E: MainEnv) {
   }
 
   /** the gen is idle and has nothing offered: offer it the oldest owed item, with the information riding on it */
-  async function pump(wake?: 'person' | 'wall-clear' | 'interruption'): Promise<void> {
+  async function pump(wake?: 'person' | 'own' | 'wall-clear' | 'interruption'): Promise<void> {
     if (!E) return
     if (offering) {
       // A newly idle turn or a wall probe can become eligible during an in-flight pass.
       // Stream registration and ordinary enqueues keep the existing one-offer ordering.
-      if (wake === 'interruption' || wake === 'wall-clear' || (wake === 'person' && wallDelivery().person)) pumpPending = true
+      if (wake === 'interruption' || wake === 'wall-clear' || wake === 'own' || (wake === 'person' && wallDelivery().person)) pumpPending = true
       return
     }
     offering = true
@@ -563,7 +579,9 @@ export function createMain(E: MainEnv) {
     // A keeper clear can wake the walled gen. Drive its limit menu first (002k G16a).
     const wall = wallDelivery(g)
     const probe = wall.probe
-    const mayOffer = () => (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? wall.person : canTake(g)))
+    // Joey TG 9392: the one-probe-a-minute pace is for programs' items; a person's own message waiting (personNow) opens the offer at once
+    const own = () => items(r => r.state === 'queued' && personNow(r, g)).length > 0
+    const mayOffer = () => (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
     if (!mayOffer()) return
     const version = g.version
     const stillReady = () => {
@@ -571,7 +589,7 @@ export function createMain(E: MainEnv) {
       return currentGen() === g && g.version === version && fresh.active === wall.active && fresh.person === wall.person
         && fresh.probe === probe && mayOffer()
     }
-    const eligible = (r: Row) => wallAllows(r, wall, probe)
+    const eligible = (r: Row) => wallAllows(r, wall, probe, g)
       && (!r.task_checks || (g.state === 'idle' && !wall.active && E.taskChecks?.idle(g.session_id)))
     if (items(r => r.state === 'offered' && r.gen === g.id).length) return            // one offer opens one turn
     // 002w (E, gap 4): the oldest owed item whose own stream (its `via`) can take it. An item whose stream is down waits without holding the rest:
@@ -1227,11 +1245,12 @@ export function createMain(E: MainEnv) {
           const output = r.state === 'bound' && r.kind !== 'digest' ? outputOf(g, r) : null
           if (hasOutput(output)) {
             holdCut(r, reason, outputBy(output))
+            J().write('msg', r.id, 'queued', { wall_gen: g.id })              // Joey TG 9392: which process refused it (personNow)
             continue
           }
           const refused = r.state === 'bound' && r.kind === 'joey'
           if (refused) E.blocked?.(r, wall?.resets_at ?? null)
-          J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, waited: 'wall',
+          J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, waited: 'wall', wall_gen: g.id,
             ...(refused ? { wall_blocked: p || r.id } : {}) })
         }
         try { E.wallCut?.(back) } catch (e) { E.log('warn', `lanes-main: wallCut: ${e}`) }   // 1.59.37: before settleBatch can meet the batch these items carried
@@ -1240,7 +1259,7 @@ export function createMain(E: MainEnv) {
         const first = !cur.wall_since
         setTurn(cur, 'walled', { kind: err, error: err, prompt_id: null, tool_open: null, stopped_prompt: null, wall_since: cur.wall_since ?? new Date().toISOString(), wall_refused_at: Date.now(), wall_clear_at: null,
           cut_turn: bareCut(cur, back, err) })
-        if (first) E.tellJoey(`主線${WALL_WORD[err] ?? '模型無法使用'}（原文：${String(b.reason ?? err).slice(0, 200)}）。給主線的 ${items(r => r.state === 'queued' && owed(r)).length} 則訊息先保留，一件都沒有丟；之後主線一能用就交給它，恢復時我會告訴你。主線要等額度重置、換帳號或換模型才會再動。車道照常處理警報與同事的事。`, 'main-wall-up')
+        if (first) E.tellJoey(`主線${WALL_WORD[err] ?? '模型無法使用'}（原文：${String(b.reason ?? err).slice(0, 200)}）。你打給它的訊息照樣直接送進去，不會被扣；被拒絕的那幾則標成未讀，它一重開或一能用就再送，恢復時我會告訴你。主線要等額度重置、換帳號或換模型才會再動。車道照常處理警報與同事的事。`, 'main-wall-up')
         return {}
       }
       case 'SessionEnd': {

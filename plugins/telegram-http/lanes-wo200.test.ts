@@ -66,15 +66,52 @@ test('WO-200 (a) human probes an old wall immediately', async () => {
   expect(decideWake({ kind: 'joey_tg' }, { member: 'walled', personTarget: 'main_now' }, loadWakeTable()).target).toBe('main_now')
 })
 
-test('WO-200 (b) human probes once at the 60-second boundary', async () => {
+// Joey TG 9392 (12-12 01:15 台北): 「額度上限禁止擋我打字給他們的路…你只能警告和紀錄有沒有被他們已讀」. 1.59.45 let every item probe a wall but paced
+// all of them, a person's too, at one a minute: his 00:50:38 message went in at 00:51:31. (WO-200 (b) asserted that wait; it is gone.)
+test('Joey TG 9392: a person\'s message goes in at once, 10 s after the wall\'s last refusal (no pace for what a person types)', async () => {
   const d = daemon(10_000), item = d.add('joey', '101')
   await d.flush()
-  setSystemTime(T + 49_999)
-  await d.main.tick()
-  expect(d.offers).toEqual([])
-  setSystemTime(T + 50_000)
-  await d.main.tick(); await d.main.tick()
   expect(d.offers).toEqual([[item]])
+})
+
+test('Joey TG 9392: a second message of his right after his first was refused goes in at once; a program item still waits the pace', async () => {
+  const d = daemon(), first = d.add('joey', '9370')
+  await d.flush()
+  await d.hook('UserPromptSubmit', '9370', { dids: [first] })
+  await d.hook('StopFailure', '9370', { error: 'rate_limit' })
+  setSystemTime(Date.now() + 12_000)                                       // 12 s after the refusal (his were 13 s apart)
+  const call = d.add('peer', '7')
+  d.calls.set('7', 'accepted')
+  await d.flush()
+  expect(d.offers).toEqual([[first]])                                      // the program's item is paced as before
+  const second = d.add('joey', '9372')
+  await d.flush()
+  expect(d.offers).toEqual([[first], [second]])
+  expect(d.journal.get('msg', call)).toMatchObject({ state: 'queued' })
+})
+
+test('Joey TG 9392: a message this process refused is not typed in again by itself; a restarted process gets it at once, before any clear', async () => {
+  const d = daemon(), item = d.add('joey', '9370')
+  await d.flush()
+  await d.hook('UserPromptSubmit', '9370', { dids: [item] })
+  await d.hook('StopFailure', '9370', { error: 'rate_limit' })
+  expect(d.journal.get('msg', item)).toMatchObject({ state: 'queued', wall_gen: '123' })
+  for (const ms of [5_000, 60_000, 180_000]) { setSystemTime(T + ms); await d.main.tick(); await d.flush() }
+  expect(d.offers).toEqual([[item]])                                       // same process, the wall still up: no loop of the same text
+  // the main is restarted (Joey moved it to another account: 00:52:38); the keeper has not probed yet and still says walled
+  await d.hook('SessionEnd', '')
+  await d.hook('SessionStart', '', { pid: 124 })
+  await d.flush()
+  expect(d.wall.walled).toBe(true)
+  expect(d.offers).toEqual([[item], [item]])
+  // the new process refuses it too (the new account is also out): it waits again, for this process
+  await d.main.mainEvent({ event: 'UserPromptSubmit', prompt_id: 'again', session_id: sid, pid: 124, dids: [item] })
+  await d.main.mainEvent({ event: 'StopFailure', prompt_id: 'again', session_id: sid, pid: 124, error: 'rate_limit' })
+  expect(d.journal.get('msg', item)).toMatchObject({ state: 'queued', wall_gen: '124' })
+  setSystemTime(T + 400_000); await d.main.tick(); await d.flush()
+  expect(d.offers).toHaveLength(2)
+  d.clear(); await d.flush()
+  expect(d.offers).toHaveLength(3)
 })
 
 test('Joey TG 9090: a program item probes the wall itself, like a person\'s message (nothing is held for a quota wall)', async () => {
