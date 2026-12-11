@@ -5,14 +5,14 @@
 //                     in a turn; WO-165: no longer the notification written into the session's stream, which is in_session and leaves 👀), the
 //                     reaction on it becomes ✍. The daemon's 👀 (taken in) is unchanged; a lane's seen leaves 👀; the agent's own reaction is never
 //                     replaced (and a later one of its own wins, as today). Line 2 of the pin counts by seen too: "not in yet" = not in a turn yet.
-//   ONSEN_STATUS_PIN  StatusPin: one message per DM chat of an allowlisted person, sent and pinned without a notification, then only edited: line 1 the
+//   ONSEN_STATUS_PIN  StatusPin: one message per DM chat of an allowlisted person, sent and pinned without a notification: line 1 the
 //                     main's status (statusOf's view; statusLine), line 2 Joey's messages not in yet / seen and not answered (PendingTracker, from this
-//                     daemon's own spool: works with Onsen down). Edited only when the text changes, at least 5 s apart. Joey unpins or deletes it: that
-//                     chat is off (a marker file, status-pin-off-<chat>.json; delete it to start again).
+//                     daemon's own spool: works with Onsen down). Edits continue when unpinned, at least 5 s apart. A deleted message is replaced
+//                     on the next change. Only the 「不要顯示這則」 button turns the status off across restarts.
 //   ONSEN_FORM_LINKS  rewriteFormLinks: in a reply's text (the main's, a lane's line), every link to one of our pages (ONSEN_FORM_HOSTS) gets a one-time
 //                     form key `k` (POST /forms); Telegram gets the keyed text, Onsen records it without the keys (SendCtx.redact). FormInbox: the answers
 //                     (GET /forms/inbox long poll) go to the main as Joey's message would, are echoed in the chat without a notification, then acked.
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import type { DeliveryFact, OnsenItem, SpoolLine } from './onsen-client.ts'
 import type { StatusView } from './onsen-status.ts'
@@ -278,21 +278,21 @@ export type PinApi = {
   pin: (chat: string, id: number) => Promise<unknown>
   /** editMessageText */
   edit: (chat: string, id: number, text: string) => Promise<unknown>
-  /** getChat(chat).pinned_message?.message_id (null: nothing pinned) */
-  pinnedId: (chat: string) => Promise<number | null>
+  /** getChat, including the most recent pin if there is one */
+  getChat: (chat: string) => Promise<{ pinned_message?: { message_id: number } }>
   /** deleteMessage (the 「不要顯示這則」 button) */
   del?: (chat: string, id: number) => Promise<unknown>
 }
-type Slot = { message_id: number | null; pinned: boolean; text: string | null; want: string | null; lastEditAt: number; lastCheckAt: number; busy: boolean
+type SavedPin = { message_id: number | null; pinned: boolean; text: string | null; repinned_at?: number; pin_given_up?: boolean }
+type Slot = SavedPin & { want: string | null; lastEditAt: number; lastCheckAt: number; observedPin?: number | null; busy: boolean
   timer: ReturnType<typeof setTimeout> | null; retryAt: number }
 const GONE = /message to edit not found|MESSAGE_ID_INVALID|message not found/i
 const SAME = /message is not modified/i
-/** one status message per DM chat: sent and pinned silently once, then only edited. State in <dir>/status-pin.json (the message per chat, the state's
- *  since); a chat Joey unpinned or whose message he deleted has <dir>/status-pin-off-<chat>.json and gets nothing more until that file is deleted. */
+/** One status message per DM chat. The saved slot follows the message across pin changes and daemon restarts. */
 export class StatusPin {
   readonly file: string
   private slots = new Map<string, Slot>()
-  private saved: { chats: Record<string, { message_id: number; pinned: boolean; text: string | null }>; since?: { state: string; since: number; at: number } }
+  private saved: { chats: Record<string, SavedPin>; since?: { state: string; since: number; at: number } }
   private warnAt = new Map<string, number>()
   readonly stats = { sent: 0, edits: 0, pin_checks: 0, stopped: 0, errors: 0 }
   constructor(readonly o: { dir: string; api: PinApi; log: Log; now?: Now; minEditMs?: number; pinCheckMs?: number; retryMs?: number
@@ -301,10 +301,32 @@ export class StatusPin {
     this.file = join(o.dir, 'status-pin.json')
     this.saved = { chats: {} }
     try { const j = JSON.parse(readFileSync(this.file, 'utf8')); if (j && typeof j === 'object' && j.chats) this.saved = j } catch {}
+    this.restoreUnpinned()
   }
   private now(): number { return (this.o.now ?? Date.now)() }
   offFile(chat: string): string { return join(this.o.dir, `status-pin-off-${String(chat).replace(/[^0-9-]/g, '_')}.json`) }
-  isOff(chat: string): boolean { return existsSync(this.offFile(chat)) }
+  private marker(chat: string): { why: string; text?: string } | null {
+    const file = this.offFile(chat)
+    if (!existsSync(file)) return null
+    try { return JSON.parse(readFileSync(file, 'utf8')) }
+    catch (e) { this.warn(`marker:${chat}`, `onsen: could not read ${file} (${errText(e)})`); return null }
+  }
+  private restoreUnpinned(): void {
+    if (!existsSync(this.o.dir)) return
+    let files: string[]
+    try { files = readdirSync(this.o.dir) }
+    catch (e) { this.o.log('warn', `onsen: could not list status markers in ${this.o.dir} (${errText(e)})`); return }
+    for (const file of files) {
+      const chat = /^status-pin-off-([0-9_-]+)\.json$/.exec(file)?.[1]
+      if (!chat || this.marker(chat)?.why !== 'unpinned') continue
+      this.forget(chat)
+      try {
+        rmSync(this.offFile(chat))
+        this.o.log('info', `onsen: removed the old unpinned marker in chat ${chat}; its status resumes on the next update`)
+      } catch (e) { this.warn(`marker:${chat}`, `onsen: could not remove ${file} (${errText(e)})`) }
+    }
+  }
+  isOff(chat: string): boolean { return this.marker(chat)?.why === 'dismissed' }
   /** the since tracker's own record (one per agent), in the same file */
   sinceStore(): { load: () => { state: string; since: number; at: number } | null; save: (x: { state: string; since: number; at: number }) => void } {
     let lastWrite = 0
@@ -332,54 +354,108 @@ export class StatusPin {
     let s = this.slots.get(chat)
     if (!s) {
       const v = this.saved.chats[chat]
-      s = { message_id: v?.message_id ?? null, pinned: !!v?.pinned, text: v?.text ?? null, want: null, lastEditAt: 0, lastCheckAt: 0, busy: false, timer: null, retryAt: 0 }
+      s = { message_id: v?.message_id ?? null, pinned: !!v?.pinned, text: v?.text ?? null, repinned_at: v?.repinned_at, pin_given_up: !!v?.pin_given_up,
+        observedPin: v?.pinned ? v.message_id : undefined, want: null, lastEditAt: 0, lastCheckAt: 0, busy: false, timer: null, retryAt: 0 }
       this.slots.set(chat, s)
     }
     return s
   }
   private save(chat: string, s: Slot): void {
     if (s.message_id == null) delete this.saved.chats[chat]
-    else this.saved.chats[chat] = { message_id: s.message_id, pinned: s.pinned, text: s.text }
+    else this.saved.chats[chat] = { message_id: s.message_id, pinned: s.pinned, text: s.text, repinned_at: s.repinned_at, pin_given_up: s.pin_given_up }
     this.persist()
   }
-  /** Joey does not want it in this chat: the marker file, the message forgotten (deleting the marker starts a new one) */
-  /** the 「不要顯示這則」 button (Chiron WO-145 point 5, 06:04Z): stop in this chat as an unpin would (the marker, remembered across restarts), and
-   *  delete the message. The message id it deleted, or null when there was none. */
+  private forget(chat: string): void {
+    const s = this.slots.get(chat)
+    if (s?.timer) clearTimeout(s.timer)
+    this.slots.delete(chat)
+    if (this.saved.chats[chat]) { delete this.saved.chats[chat]; this.persist() }
+  }
+  /** The 「不要顯示這則」 button remembers the dismissal and removes the message. */
   async dismiss(chat: string): Promise<number | null> {
-    const v = this.saved.chats[chat]
-    const s: Slot = this.slots.get(chat) ?? { message_id: v?.message_id ?? null, pinned: !!v?.pinned, text: v?.text ?? null, want: null, lastEditAt: 0, lastCheckAt: 0,
-      busy: false, timer: null, retryAt: 0 }
-    const id = s.message_id
-    this.stop(chat, s, 'dismissed')
-    if (id != null && this.o.api.del) { try { await this.o.api.del(chat, id) } catch (e) { this.o.log('warn', `onsen: deleting the status message ${id} in chat ${chat} failed (${errText(e)})`) } }
+    const id = this.slot(chat).message_id
+    this.stop(chat, id, 'dismissed')
+    if (id != null) await this.deleteMessage(chat, id)
     return id
   }
-  private stop(chat: string, s: Slot, why: 'unpinned' | 'deleted' | 'dismissed'): void {
+  private async deleteMessage(chat: string, id: number): Promise<void> {
+    try { await this.o.api.del?.(chat, id) }
+    catch (e) { this.o.log('warn', `onsen: deleting the status message ${id} in chat ${chat} failed (${errText(e)})`) }
+  }
+  private stop(chat: string, id: number | null, why: 'deleted' | 'dismissed', text?: string): void {
+    const note = why === 'dismissed' ? 'The status is off in this chat. Delete this file to start again.' : 'The next status change sends a new message.'
+    const file = this.offFile(chat)
     try {
       mkdirSync(this.o.dir, { recursive: true, mode: 0o700 })
-      writeFileSync(this.offFile(chat), JSON.stringify({ chat, why, message_id: s.message_id, at: new Date(this.now()).toISOString(),
-        note: 'Joey unpinned or deleted the status message: none is sent or edited in this chat. Delete this file to start again.' }, null, 2), { mode: 0o600 })
-    } catch (e) { this.o.log('warn', `onsen: could not write ${this.offFile(chat)} (${errText(e)})`) }
-    this.o.log('info', `onsen: status message ${s.message_id} in chat ${chat} was ${why} by Joey: no status message there any more (${this.offFile(chat)})`)
+      const tmp = `${file}.${process.pid}.tmp`
+      writeFileSync(tmp, JSON.stringify({ chat, why, message_id: id, at: new Date(this.now()).toISOString(), text, note }, null, 2), { mode: 0o600 })
+      renameSync(tmp, file)
+    } catch (e) { this.o.log('warn', `onsen: could not write ${file} (${errText(e)})`) }
+    this.o.log('info', `onsen: status message ${id} in chat ${chat} was ${why}. ${note}`)
     this.stats.stopped++
-    if (s.timer) clearTimeout(s.timer)
-    this.slots.delete(chat)
-    delete this.saved.chats[chat]
-    this.persist()
+    this.forget(chat)
   }
   /** the next update in this chat sends at once, not after the wait a failed send set (telegram-bridge: the person wrote to the bot) */
   retryNow(chat: string): void { const s = this.slots.get(chat); if (s) s.retryAt = 0 }
   /** the text this chat's status message should show now */
   update(chat: string, text: string): void {
-    if (this.isOff(chat)) {
-      const s = this.slots.get(chat)
-      if (s) { if (s.timer) clearTimeout(s.timer); this.slots.delete(chat) }
-      if (this.saved.chats[chat]) { delete this.saved.chats[chat]; this.persist() }
-      return
+    const marker = this.marker(chat)
+    if (marker?.why === 'dismissed') return this.forget(chat)
+    if (marker?.why === 'deleted') {
+      this.forget(chat)
+      if (marker.text === text) return
+      try { rmSync(this.offFile(chat), { force: true }) }
+      catch (e) { this.warn(`marker:${chat}`, `onsen: could not remove ${this.offFile(chat)} (${errText(e)})`); return }
     }
     const s = this.slot(chat)
     s.want = text
     void this.pump(chat, s)
+  }
+  private async checkPin(chat: string, s: Slot, id: number): Promise<void> {
+    this.stats.pin_checks++
+    let top: number | null
+    try {
+      const messageId = (await this.o.api.getChat(chat))?.pinned_message?.message_id
+      top = messageId == null ? null : Number(messageId)
+    } catch (e) { this.warn(`check:${chat}`, `onsen: getChat ${chat} failed (${errText(e)}); the pin is checked again later`); return }
+    if (this.slots.get(chat) !== s) return
+    const previous = s.observedPin
+    s.observedPin = top
+    if (top !== null) {
+      if (top === id) { s.pinned = true; s.pin_given_up = false }
+      if (top !== previous) this.o.log('info', `onsen: message ${top} is pinned in chat ${chat}; continuing to edit status message ${id}`)
+      return
+    }
+
+    if (s.repinned_at != null && this.now() - s.repinned_at < 24 * HOUR) {
+      if (!s.pin_given_up) {
+        s.pinned = false
+        s.pin_given_up = true
+        this.save(chat, s)
+        this.o.log('info', `onsen: status message ${id} in chat ${chat} is unpinned again; editing continues, with no re-pin for the rest of the 24 h window`)
+      }
+      return
+    }
+
+    // Retry a failed initial pin normally. A repair of a previously pinned message gets one attempt per 24 h.
+    await this.pinMessage(chat, s, id, s.pinned || s.pin_given_up)
+  }
+  private async pinMessage(chat: string, s: Slot, id: number, repair = false): Promise<void> {
+    if (repair) { s.repinned_at = this.now(); this.save(chat, s) }
+    try {
+      await this.o.api.pin(chat, id)
+      if (this.slots.get(chat) !== s) return
+      s.pinned = true
+      s.pin_given_up = false
+      s.observedPin = id
+      this.o.log('info', `onsen: ${repair ? 're-pinned' : 'pinned'} status message ${id} in chat ${chat}`)
+    } catch (e) {
+      if (this.slots.get(chat) !== s) return
+      s.pinned = false
+      s.pin_given_up = repair
+      this.warn(`pin:${chat}`, `onsen: pinning the status message ${id} in chat ${chat} failed (${errText(e)}); editing continues`)
+    }
+    this.save(chat, s)
   }
   private async pump(chat: string, s: Slot): Promise<void> {
     if (this.o.paused?.()) { if (s.timer) { clearTimeout(s.timer); s.timer = null } s.want = null; return }   // WO-197 (lab: plutus refused every 5 s after the switch)
@@ -392,10 +468,10 @@ export class StatusPin {
       try {
         const id = await this.o.api.send(chat, text)
         this.stats.sent++
+        if (this.slots.get(chat) !== s) { await this.deleteMessage(chat, id); return }
         s.message_id = id; s.text = text; s.lastEditAt = this.now(); s.lastCheckAt = this.now()
         this.save(chat, s)
-        try { await this.o.api.pin(chat, id); s.pinned = true } catch (e) { this.warn(`pin:${chat}`, `onsen: pinning the status message ${id} in chat ${chat} failed (${errText(e)}); tried again at the next check`) }
-        this.save(chat, s)
+        await this.pinMessage(chat, s, id)
       } catch (e) {
         this.stats.errors++
         s.retryAt = this.now() + (this.o.retryMs ?? 600_000)
@@ -413,13 +489,8 @@ export class StatusPin {
     try {
       if (now - s.lastCheckAt >= (this.o.pinCheckMs ?? 60_000)) {
         s.lastCheckAt = now
-        this.stats.pin_checks++
-        let pid: number | null | undefined
-        try { pid = await this.o.api.pinnedId(chat) } catch (e) { pid = undefined; this.warn(`check:${chat}`, `onsen: getChat ${chat} failed (${errText(e)}); the pin is checked again later`) }
-        if (pid !== undefined) {
-          if (s.pinned && pid !== s.message_id) { s.busy = false; return this.stop(chat, s, 'unpinned') }
-          if (!s.pinned) { try { await this.o.api.pin(chat, s.message_id); s.pinned = true; this.save(chat, s) } catch (e) { this.warn(`pin:${chat}`, `onsen: pinning the status message ${s.message_id} in chat ${chat} failed again (${errText(e)})`) } }
-        }
+        await this.checkPin(chat, s, s.message_id)
+        if (this.slots.get(chat) !== s) return
       }
       const text = s.want
       try {
@@ -427,11 +498,18 @@ export class StatusPin {
         this.stats.edits++
         s.text = text
       } catch (e) {
+        if (this.slots.get(chat) !== s) return
         const why = errText(e)
-        if (GONE.test(why)) { s.busy = false; return this.stop(chat, s, 'deleted') }
+        if (GONE.test(why)) {
+          if (this.isOff(chat)) return this.forget(chat)
+          this.stop(chat, s.message_id, 'deleted', text)
+          if (s.want !== text && s.want != null) this.update(chat, s.want)
+          return
+        }
         if (SAME.test(why)) s.text = text
         else { this.stats.errors++; this.warn(`edit:${chat}`, `onsen: editing the status message ${s.message_id} in chat ${chat} failed (${why}); tried again with the next change`) }
       }
+      if (this.slots.get(chat) !== s) return
       s.lastEditAt = this.now()
       this.save(chat, s)
     } finally { s.busy = false }

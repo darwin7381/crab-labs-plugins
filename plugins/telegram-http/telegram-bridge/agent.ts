@@ -66,7 +66,7 @@ export class Agent {
       } catch (e) { this.o.log('warn', `${this.member}: the daemon's pinned-status record was not copied (${(e as Error).message}); a new status message is pinned`) }
     }
     const kb = { inline_keyboard: [[{ text: '不要顯示這則', callback_data: 'opin:off' }]] }
-    this.pinObj = new StatusPin({ dir, log: this.o.log, now: this.o.now, pinCheckMs: this.o.pinCheckMs, minEditMs: this.o.pinMinEditMs, api: {
+    this.pinObj = new StatusPin({ dir, log: (level, msg) => this.o.log(level, `${this.member}: ${msg}`), now: this.o.now, pinCheckMs: this.o.pinCheckMs, minEditMs: this.o.pinMinEditMs, api: {
       send: async (chat, text) => {
         try { return Number((await this.tg.call('sendMessage', { chat_id: chat, text, disable_notification: true, reply_markup: kb })).message_id) }
         catch (e) { this.markGone(chat, e); throw e }
@@ -74,15 +74,7 @@ export class Agent {
       pin: (chat, id) => this.tg.call('pinChatMessage', { chat_id: chat, message_id: id, disable_notification: true }),
       edit: (chat, id, text) => this.tg.call('editMessageText', { chat_id: chat, message_id: id, text, reply_markup: kb }),
       del: (chat, id) => this.tg.call('deleteMessage', { chat_id: chat, message_id: id }),
-      // the pin check (StatusPin, at most once a minute, only when it is about to edit): what Telegram says is pinned in this chat, one line each
-      // time, so a pin the person took away is seen in the log even when Telegram's answer does not show it (WO-197 lab round 2)
-      pinnedId: async chat => {
-        const c: any = await this.tg.call('getChat', { chat_id: chat })
-        const id = c?.pinned_message?.message_id ?? null
-        const ours = this.pinObj?.view()[chat]?.message_id ?? null
-        this.o.log('info', `${this.member}: pin check in chat ${chat}: Telegram says ${id == null ? 'nothing is pinned' : `message ${id} is pinned`} (the status message is ${ours ?? 'none'})`)
-        return id == null ? null : Number(id)
-      },
+      getChat: chat => this.tg.call('getChat', { chat_id: chat }),
     } })
     this.since = new SinceTracker({ ...this.pinObj.sinceStore(), now: this.o.now })
     return this.pinObj
