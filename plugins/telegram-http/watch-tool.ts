@@ -15,6 +15,7 @@ import { quotaTextAllowed } from './fleet-config.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
 import { MAX_MINUTES, recentSteps, type Step, type Steps } from './watch-steps.ts'
 import { clean, compareMembers, idOK, memberId, memberView, problem, renderWatch, watchRow, type Snapshot, type UnknownName, type WatchMember, type WatchRow } from './watch-view.ts'
+import { orgNames } from './watch-names.ts'
 export { stepsText } from './watch-view.ts'
 
 export type WatchRequest = { who?: string | string[]; member?: string; mine?: boolean; detail?: boolean; target?: string; minutes?: number;
@@ -83,18 +84,22 @@ function rosterOf(rows: any[], names: any, self: string): Roster {
     if (idOK(id)) roster.set(id,[row.display_name, ...(Array.isArray(row.nicknames) ? row.nicknames : [])].filter(validName))
   }
   for (const [id,aliases] of Object.entries(names ?? {})) if (idOK(id) && Array.isArray(aliases)) roster.set(id,aliases.filter(validName))
+  // the organisation chart's names (三明治大師 → sandwich-master): an id Onsen did not list is still resolved, and asked for by its id
+  for (const [id,aliases] of orgNames()) if (idOK(id)) roster.set(id,[...new Set([...(roster.get(id) ?? []), ...aliases.filter(validName)])])
   return roster
 }
 function resolve(asked: string, roster: Roster): { id?: string; close: string[] } {
   if (roster.has(asked)) return { id: asked, close: [] }
   const lower = asked.toLowerCase(), entries = [...roster]
   const match = (test: (name: string) => boolean) => entries.filter(([id,aliases]) => [id,...aliases].some(test)).map(([id]) => id)
-  for (const test of [(n: string) => n === asked, (n: string) => n.toLowerCase() === lower, (n: string) => n.toLowerCase().startsWith(lower)]) {
+  // exact, then without case, then a prefix, then a part of the name (「大師」): one member → that one; several → they are listed, never guessed
+  for (const test of [(n: string) => n === asked, (n: string) => n.toLowerCase() === lower, (n: string) => n.toLowerCase().startsWith(lower),
+    (n: string) => n.toLowerCase().includes(lower)]) {
     const ids = match(test)
-    if (ids.length) return ids.length === 1 ? { id: ids[0], close: [] } : { close: ids }
+    if (ids.length) return ids.length === 1 ? { id: ids[0], close: [] } : { close: ids.slice(0,8) }
   }
-  const close = match(n => n.toLowerCase().includes(lower) || n[0]?.toLowerCase() === lower[0])
-  return { close: (close.length ? close : [...roster.keys()]).slice(0,5) }
+  // nothing resembles it: say so, instead of listing members that have nothing to do with the name
+  return { close: match(n => n[0]?.toLowerCase() === lower[0]).slice(0,5) }
 }
 class Handles {
   private members = new Map<string, { next: number; ids: Map<string,number> }>()
