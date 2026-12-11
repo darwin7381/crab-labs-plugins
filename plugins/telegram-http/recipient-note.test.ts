@@ -14,14 +14,26 @@ const L = await import('./lanes.ts?recipient-note') as typeof import('./lanes.ts
 const ws = mkdtempSync(join(tmpdir(), 'recipient-note-'))
 L.lanesInit({ role: 'inbox', agent: 'adam', workspaceDir: ws, transcriptDir: ws, httpPort: 0, log: () => {}, authOk: () => false } as any)
 
-test('point 7: a wall — with the time it ends (HH:MM in the lanes\' zone), and without one', () => {
-  // 2026-11-25T07:30:00Z = 15:30 in Asia/Taipei (LANES_TZ default)
-  expect(recipientNote('eve', { state: 'busy', reporting: 'live', reported_s_ago: 3, walled_until: '2026-11-25T07:30:00Z' }))
-    .toBe('eve 現在撞到用量上限，約 15:30 恢復。你的訊息排著，它恢復後才會看到。')
-  expect(recipientNote('eve', { state: 'idle', reporting: 'live', walled_until: Date.parse('2026-11-25T07:30:00Z') }))
-    .toBe('eve 現在撞到用量上限，約 15:30 恢復。你的訊息排著，它恢復後才會看到。')
-  expect(recipientNote('eve', { state: 'busy', reporting: 'live', walled: { until: null } })).toBe('eve 現在撞到用量上限。你的訊息排著，它恢復後才會看到。')
-  expect(recipientNote('eve', { state: 'walled', reporting: 'live' })).toBe('eve 現在撞到用量上限。你的訊息排著，它恢復後才會看到。')
+test('a walled recipient: only a listed sender sees the reason and the reset time when known', () => {
+  const original = process.env.QUOTA_TEXT_AGENTS
+  const until = '2026-11-25T07:30:00Z', plain = 'eve 現在沒有在收訊息。你的訊息排著，它能收了才會看到。'
+  const timed = 'eve 現在撞到用量上限，約 15:30 恢復。你的訊息排著，它恢復後才會看到。'
+  const untimed = 'eve 現在撞到用量上限。你的訊息排著，它恢復後才會看到。'
+  try {
+    process.env.QUOTA_TEXT_AGENTS = 'eve, adam'
+    for (const [rec, allowed] of [
+      [{ state: 'busy', walled_until: until }, timed], [{ state: 'idle', walled_until: Date.parse(until) }, timed],
+      [{ walled: { until } }, timed], [{ walled: { until: null } }, untimed], [{ walled: true }, untimed], [{ state: 'walled' }, untimed],
+    ] as const) {
+      expect(recipientNote('eve', rec, 'cain')).toBe(plain)
+      expect(recipientNote('eve', rec, 'adam')).toBe(allowed)
+    }
+    process.env.QUOTA_TEXT_AGENTS = '*'
+    expect(recipientNote('eve', { walled_until: until }, 'cain')).toBe(timed)
+  } finally {
+    if (original === undefined) delete process.env.QUOTA_TEXT_AGENTS
+    else process.env.QUOTA_TEXT_AGENTS = original
+  }
 })
 test('point 7: the main offline; the main on a menu; the daemon not reporting (N seconds)', () => {
   expect(recipientNote('adam', { state: 'offline', reporting: 'live', reported_s_ago: 4 }))

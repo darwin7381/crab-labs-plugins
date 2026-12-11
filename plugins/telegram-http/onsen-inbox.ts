@@ -28,6 +28,8 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
 import { stamp } from './lanes-digest.ts'
+import { quotaTextAllowed } from './fleet-config.ts'
+export { switchOn } from './fleet-config.ts'
 
 type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
 export type Answer = { status: number; json: any } | null
@@ -43,12 +45,6 @@ export type PullItem = { seq: number; sender: string; relay?: string | null; kin
   unverified?: boolean
   /** Onsen 0.9.3 / 0.12.0: the sender's facts (btcc_msg_id, run_id, ticket, alert, thread, op, form; WO-163: schedule, run, incident, conversation) */
   refs?: Record<string, unknown> | null }
-
-/** A switch (ONSEN_PULL, ONSEN_SEND): a comma list of agent names or `*`; unset or empty = off */
-export function switchOn(value: string | undefined, agent: string): boolean {
-  const list = String(value ?? '').split(',').map(x => x.trim()).filter(Boolean)
-  return list.includes('*') || list.includes(agent)
-}
 
 /** The key one message has in both paths: the sender's explicit dedupe (trimmed, ≤200), else msg:<msg_id> when msg_id is an integer, else null */
 export function dedupeKeyOf(dedupe: unknown, msgId: unknown): string | null {
@@ -374,7 +370,7 @@ export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolea
  *  is said. The 1.52.0 sentence 「X's daemon is not taking messages right now」 stays for its own case (the recipient's daemon is not taking from Onsen).
  *  Reporting lost first (the state shown is then the last one sent, not the present); a wall: walled_until, a `walled` field or state; HH:MM in the lanes'
  *  zone (LANES_TZ, as the 此刻 line) when the time is known. */
-export function recipientNote(to: string, rec: unknown): string {
+export function recipientNote(to: string, rec: unknown, sender?: string): string {
   if (!rec || typeof rec !== 'object') return ''
   const r = rec as Record<string, any>
   const x = String(to ?? '').trim() || '對方'
@@ -384,6 +380,7 @@ export function recipientNote(to: string, rec: unknown): string {
   }
   const wall = r.walled_until ?? (r.walled && typeof r.walled === 'object' ? r.walled.until : undefined)
   if (wall != null || r.walled === true || (r.walled && typeof r.walled === 'object') || r.state === 'walled') {
+    if (!quotaTextAllowed(sender)) return `${x} 現在沒有在收訊息。你的訊息排著，它能收了才會看到。`
     const ms = typeof wall === 'number' ? wall : typeof wall === 'string' ? Date.parse(wall) : NaN
     const hm = Number.isFinite(ms) && ms > 0 ? stamp(new Date(ms).toISOString()).slice(6) : ''
     return `${x} 現在撞到用量上限${hm ? `，約 ${hm} 恢復` : ''}。你的訊息排著，它恢復後才會看到。`

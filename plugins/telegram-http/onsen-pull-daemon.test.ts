@@ -13,7 +13,7 @@
 //     polling; ONSEN_SEND off = the push
 // (f) an item Onsen marks unverified: verified="false" in the session (a name that signs: forged, dropped); a verified item: verified="true"
 import { test, expect, afterAll, beforeAll } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import { createHash } from 'crypto'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -165,7 +165,8 @@ beforeAll(async () => {
     MCP_TOKEN_DIR: join(root, who, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json') })
   inOn = await bootInbox('on', { ...lanes(on, 'on'), ONSEN_PULL: 'someone, adam' }, CRED_ON)
   inOff = await bootInbox('off', lanes(off, 'off'), CRED_OFF)
-  snd = await bootInbox('snd', { AGENT_INBOX_SELF: 'zed', MCP_TOKEN_DIR: join(root, 'snd', 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry-snd.json'),
+  writeFileSync(join(root, 'sender-config'), 'QUOTA_TEXT_AGENTS=eve\n')
+  snd = await bootInbox('snd', { AGENT_INBOX_SELF: 'zed', CRAB_LABS_PLUGINS_ENV: join(root, 'sender-config'), MCP_TOKEN_DIR: join(root, 'snd', 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry-snd.json'),
     BTCC_API_BASE: `http://127.0.0.1:${btccStub.port}`, ONSEN_SEND: 'zed', ONSEN_PULL: 'zed' }, CRED_SND)
   sndClient = new Client({ name: 'onsen-pull-snd', version: '0' }, { capabilities: {} })
   sndClient.fallbackNotificationHandler = async nn => {
@@ -401,7 +402,7 @@ test('(g) WO-164 point 7 (Chiron 15:56Z, his words): the recipient\'s state Onse
   const want: Array<[any, string]> = [
     [{ state: 'idle', reporting: 'live', reported_s_ago: 3 }, ''],
     [{ state: 'busy', reporting: 'live', reported_s_ago: 3 }, ''],
-    [{ state: 'busy', reporting: 'live', reported_s_ago: 3, walled_until: '2026-11-25T07:30:00Z' }, ' eve 現在撞到用量上限，約 15:30 恢復。你的訊息排著，它恢復後才會看到。'],
+    [{ state: 'busy', reporting: 'live', reported_s_ago: 3, walled_until: '2026-11-25T07:30:00Z' }, ' eve 現在沒有在收訊息。你的訊息排著，它能收了才會看到。'],
     [{ state: 'offline', reporting: 'live', reported_s_ago: 3 }, ' eve 的主線現在不在線上。例行的事它的分身照常處理；要主線決定的，等它回來才會看到。'],
     [{ state: 'waiting', reporting: 'live', reported_s_ago: 3, waiting_for: 'permission prompt' }, ' eve 的主線停在一個選單上等 Joey 按，按完之前看不到你的訊息；例行的事它的分身照常處理。'],
     [{ state: 'idle', reporting: 'lost', reported_s_ago: 120 }, ' eve 已經 120 秒沒有回報狀態，可能沒在跑。訊息排著。'],
@@ -424,4 +425,16 @@ test('(g) WO-164 point 7 (Chiron 15:56Z, his words): the recipient\'s state Onse
     .toBe('已放進 eve 的信箱（#7002）。它一小時內會知道有信；讀了沒用 mail_sent 查。eve 的主線現在不在線上。例行的事它的分身照常處理；要主線決定的，等它回來才會看到。')
   mailAnswer = { id: 7003, stored: true }
   expect((await call({ line: 'mail', to: 'eve', title: '備份', ask: '今天內確認', text: 'WO164 g11' })).text).toBe('已放進 eve 的信箱（#7003）。它一小時內會知道有信；讀了沒用 mail_sent 查。')
+  // Re-read the sender's grant in both delivery rails, including revocation while this daemon is running.
+  const wall = { state: 'busy', walled_until: '2026-11-25T07:30:00Z' }
+  recipientOf.set('eve', wall)
+  mailAnswer = { id: 7004, stored: true, recipient: wall }
+  for (const granted of [true, false]) {
+    if (granted) writeFileSync(join(root, 'sender-config'), 'QUOTA_TEXT_AGENTS="eve, zed"\n')
+    else unlinkSync(join(root, 'sender-config'))
+    const tail = granted ? 'eve 現在撞到用量上限，約 15:30 恢復。你的訊息排著，它恢復後才會看到。' : 'eve 現在沒有在收訊息。你的訊息排著，它能收了才會看到。'
+    expect((await call({ line: 'call', to: 'eve', because: '測試', text: `call ${granted}` })).text).toEndWith(tail)
+    expect((await call({ line: 'mail', to: 'eve', title: '備份', ask: '今天內確認', text: `mail ${granted}` })).text).toEndWith(tail)
+  }
+  recipientOf.delete('eve')
 }, 30000)

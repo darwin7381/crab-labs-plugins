@@ -2301,6 +2301,7 @@ async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, ti
 // A2A_LEGACY=0 in the machine config turns the old shapes off.
 const A2A_LEGACY = (process.env.A2A_LEGACY ?? '1').trim() !== '0'
 const fleetDeps: FleetDeps = {
+  sender: INBOX_SELF,
   call: (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) =>
     sendToAgent(to, text, replyTo, noReply, op, 'call'),
   btcc: btccMail,
@@ -2631,7 +2632,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   extra?.minted?.(msgId, delivery !== 'failed', callId)
   // WO-164 point 7 (Chiron 15:56Z, his words): after the original sentence, the recipient's state as Onsen answered it (walled, offline, on a menu,
   // not reporting); nothing for any other state (onsen-inbox.ts recipientNote)
-  const rNote = ((n: string) => n ? ` ${n}` : '')(recipientNote(target, recipient))
+  const rNote = ((n: string) => n ? ` ${n}` : '')(recipientNote(target, recipient, INBOX_SELF))
   if (receipt) return receipt + opNote + rNote
   return `send to ${target} FAILED${detail} — message NOT delivered`
 }
