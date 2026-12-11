@@ -74,12 +74,14 @@ import { ObservationAccepts } from './onsen-accepts.ts'
 import { ensureCommandLink } from './watch-install.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
-import { watchHttp } from './watch-http.ts'
+import { watchAuthorized, watchHttp } from './watch-http.ts'
 import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
 import { MESSAGE_TOOL, MessageTool } from './message-tool.ts'
 import { WatchWork } from './watch-work.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
+import type { MainEvent } from './lanes-main.ts'
+import { MainShellNotice } from './main-shell-notice.ts'
 import { lastAnswerModel } from './model-transcript.ts'
 import { OpenWorkStop, readOpenTasks, taskListId, TASK_CHECK_RULE } from './lanes-open-work.ts'
 import { MainPaneBinding, PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
@@ -4322,7 +4324,11 @@ const watchAccepts = new ObservationAccepts()
 // checkout (the marketplace clone every machine pulls) takes over an existing link.
 { const linked = ensureCommandLink(join(import.meta.dir, 'bin', 'agent-watch'), join(homedir(), '.local', 'bin', 'agent-watch'), import.meta.dir.includes('/.claude/plugins/marketplaces/'))
   if (linked !== 'ok') log(linked === 'failed' ? 'warn' : 'info', `agent-watch command link: ${linked}`) }
-const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt)
+const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt,
+  INBOX_ONLY ? undefined : new MainShellNotice(join(STATE_DIR, 'main-shell-restart.json')))
+function restartNote(pid: number, sid: string): string {
+  try { return childrenView.restartNote(pid, sid) } catch (err) { log('warn', `main shell restart notice: ${err}`); return '' }
+}
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
 const watchWork = new WatchWork(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), TRANSCRIPT_DIR,
@@ -4379,6 +4385,7 @@ if (Lanes.LANES_ON) {
     agent,
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
+    restartNote,
     crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
@@ -5483,6 +5490,17 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
 
     if (!INBOX_ONLY && (u.pathname === '/watch' || u.pathname === '/watch/wait')) {
       await watchHttp(req, res, u, watchTool, mcpToken)
+      return
+    }
+
+    // A lanes-off launcher has no lanes main settings. The plugin's three context
+    // hooks use the same registered main and the same durable delivery marker.
+    if (!INBOX_ONLY && req.method === 'POST' && (u.pathname === '/watch/main-restart' || !Lanes.LANES_ON && u.pathname === '/lanes/main-event')) {
+      if (!watchAuthorized(req.socket.remoteAddress, req.headers.authorization, mcpToken)) { res.writeHead(403).end(); return }
+      const b = await readJsonBody(req) as MainEvent | undefined
+      const note = !Lanes.LANES_ON && b && !b.sub && ['SessionStart', 'UserPromptSubmit', 'PostToolUse'].includes(b.event)
+        ? restartNote(Number(b.pid), String(b.session_id ?? '')) : ''
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(note ? { additionalContext: note } : {}))
       return
     }
 

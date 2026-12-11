@@ -8,6 +8,7 @@ import { ChildTranscripts, clipped, type ChildDoing } from './children-transcrip
 import { watchAgentRows, type AgentActivity, type ReportChild, type RowFeatures } from './onsen-agent-rows.ts'
 import { redact } from './duty-officer.ts'
 import { linesBack } from './transcript-lines.ts'
+import type { MainShellNotice } from './main-shell-notice.ts'
 
 export type { ChildDoing } from './children-transcript.ts'
 export type Child = {
@@ -24,6 +25,7 @@ export type Child = {
   started_at: string | null
   last_activity_at: string | null
   ended_at: string | null
+  ended_by?: 'owner'
   doing: ChildDoing | null
   last_text: string | null
 }
@@ -32,7 +34,7 @@ export type ChildrenView = { running: number; running_jobs?: number; running_she
 export const CHILDREN_RECENT_MS = 30 * 60_000
 const LIMIT = 60
 
-export type MainOwner = { processKey?: string; processSince?: number; previous?: {session_id: string; transcript: string}[]; dir: string; session_id: string; alive: boolean; since?: number | null }
+export type MainOwner = { pid?: number; processKey?: string; processSince?: number; previous?: {session_id: string; transcript: string}[]; dir: string; session_id: string; alive: boolean; since?: number | null }
 type Item = { from?: string; text?: string }
 export type ChildLane = {
   id: string; kind: string; session_id: string; transcript: string; title?: string; topic_name?: string
@@ -170,8 +172,23 @@ export class ChildrenReader {
   private reports: ReportChild[] = []
   private composed = -Infinity
   private view: Required<ChildrenView> | null = null
+  private composedMain: MainOwner | null = null
 
-  constructor(private readonly sources: Sources) {}
+  constructor(private readonly sources: Sources, private readonly notice?: MainShellNotice) {}
+
+  /** A hook can arrive before the next status tick. Check its registered process and
+   * session, and never consume a cached result that was composed for another main. */
+  restartNote(pid: number, sid: string): string {
+    if (!this.notice || !fileId(sid)) return ''
+    const main = this.sources.main(), now = (this.sources.now ?? Date.now)()
+    if (!main?.alive || main.pid !== pid || main.session_id !== sid || !main.processKey || main.processSince == null) return ''
+    this.notice.observe(main.processKey, main.processSince)
+    if (this.notice.scanSince(main.processKey, now) === undefined) return ''
+    if (this.composedMain?.processKey !== main.processKey || this.composedMain.session_id !== sid) this.composed = -Infinity
+    const view = this.read()
+    if (!view || view.shells_scanning || this.composedMain?.processKey !== main.processKey || this.composedMain.session_id !== sid) return ''
+    return this.notice.take(main.processKey, this.shells.restartTitles, now)
+  }
 
   /** Resolve an opaque watch target exclusively against this daemon's registered owners.
    * A symlink inside an owner's project cannot redirect a peek to another transcript. */
@@ -298,13 +315,20 @@ export class ChildrenReader {
 
     try {
       const main = this.sources.main(), knownMain = main?.dir && fileId(main.session_id)
+      this.composedMain = main
       const owners: ShellOwner[] = []
       if (knownMain) {
         scan(join(main.dir, main.session_id, 'subagents'), 'main', main.alive, main.since)
-        for (const old of main.previous ?? []) {
-          if (old.session_id !== main.session_id && dirname(old.transcript) === main.dir) owners.push({ ...main, ...old, since: main.processSince ?? main.since, parent: 'main' })
+        let restartSince: number | undefined
+        if (this.notice && main.alive && main.processKey && main.processSince != null) {
+          this.notice.observe(main.processKey, main.processSince)
+          restartSince = this.notice.scanSince(main.processKey, now)
         }
-        owners.push({ ...main, since: main.processSince ?? main.since, parent: 'main', transcript: join(main.dir, main.session_id + '.jsonl') })
+        const owner = { ...main, since: main.processSince ?? main.since, restartSince, parent: 'main' }
+        for (const old of main.previous ?? []) {
+          if (old.session_id !== main.session_id && dirname(old.transcript) === main.dir) owners.push({ ...owner, ...old })
+        }
+        owners.push({ ...owner, transcript: join(main.dir, main.session_id + '.jsonl') })
       }
       // One malformed lane row is left out; it does not empty the view (the main's own sub-agents are above).
       const allLanes = this.sources.lanes().filter(l => l && typeof l.id === 'string' && typeof l.transcript === 'string'

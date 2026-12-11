@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildrenReader, type ChildLane } from './children-view.ts'
+import type { MainShellNotice } from './main-shell-notice.ts'
 import type * as Lanes from './lanes.ts'
 import { osProcStart, pickMain, pidAlive, sameStart, type RegEntry, type Registry } from './onsen-status.ts'
 
@@ -67,11 +68,11 @@ class StoredLanes {
 
 type LaneSource = Pick<typeof Lanes, 'LANES_ON' | 'mainGenRow' | 'mainSessionId' | 'runningLanes' | '__journal' | '__lanesState'>
 
-export function daemonChildren(dir: string, registry: Registry, lanes: LaneSource, launchedAt: (pid: number) => number | null): ChildrenReader {
+export function daemonChildren(dir: string, registry: Registry, lanes: LaneSource, launchedAt: (pid: number) => number | null, notice?: MainShellNotice): ChildrenReader {
   const lanesDir = process.env.LANES_DIR ?? join(registry.o.workspace, '.lanes')
   const stored = new StoredLanes()
   let sessions: RegEntry[] = []
-  let launch: { pid: number; sid: string; at: number | null } | undefined
+  let launch: { pid: number; sid: string; procStart?: string; at: number | null } | undefined
   const isAlive = registry.o.alive ?? pidAlive
   return new ChildrenReader({
     jobs: { workspace: registry.o.workspace,
@@ -93,14 +94,15 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
       }
       let since = match?.startedAt
       if (alive) {
-        if (launch?.pid !== pid || launch.sid !== sid) launch = { pid, sid, at: launchedAt(pid) }
+        if (launch?.pid !== pid || launch.sid !== sid || launch.procStart !== match?.procStart)
+          launch = { pid, sid, procStart: match?.procStart, at: launchedAt(pid) }
         since ??= launch.at ?? undefined
       }
       const path = hook?.transcript_path
       const processSince = alive ? launch?.at ?? since : undefined
       const sameProcess = processSince == null ? undefined : pid + '/' + processSince
       const previous = processSince == null ? undefined : lanes.__journal()?.mainTranscripts(pid, processSince)
-      return { processKey: sameProcess, processSince, previous, dir: typeof path === 'string' && isAbsolute(path) && path.endsWith('.jsonl') ? dirname(path) : dir, session_id: sid, alive, since }
+      return { pid, processKey: sameProcess, processSince, previous, dir: typeof path === 'string' && isAbsolute(path) && path.endsWith('.jsonl') ? dirname(path) : dir, session_id: sid, alive, since }
     },
     lanes: () => {
       const table = lanes.LANES_ON && lanes.__lanesState()?.lanes
@@ -115,5 +117,5 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
         lanes.__journal()?.t.run.values() ?? [], sessions)
     },
     routingFile: join(lanesDir, 'routing.jsonl'),
-  })
+  }, notice)
 }

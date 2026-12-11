@@ -110,7 +110,7 @@ class ShellHistory extends TranscriptHistory<ShellEvent> {
   protected reset(): void { this.shells.clear(); this.pending.clear(); this.early.clear(); this.returns.clear(); this.turnBound.clear() }
 }
 
-export type ShellOwner = { parent: string; session_id: string; transcript: string; alive: boolean; since?: number | null; ended_at?: string; processKey?: string }
+export type ShellOwner = { parent: string; session_id: string; transcript: string; alive: boolean; since?: number | null; ended_at?: string; processKey?: string; restartSince?: number }
 const BLOCK = 32 * 1024, MAX_LINE = 256 * 1024
 export const SHELL_READ_BYTES = 2 * 1024 * 1024, SHELL_UNKNOWN_BYTES = 64 * 1024 * 1024
 type ReadAt = (fd: number, buf: Buffer, offset: number, length: number, position: number) => number
@@ -188,7 +188,7 @@ function update(owner: ShellOwner, budget: Budget, prev?: Cursor): Cursor | unde
       const next = owner.since == null ? Math.max(0, st.size - SHELL_UNKNOWN_BYTES) : 0
       c = { owner, history: new ShellHistory(true), ino: st.ino, size: st.size, mtime: st.mtimeMs,
         next: Math.max(0, next - 1), limited: next > 0, discard: next > 0, partial: empty, gone: null,
-        seek: owner.since == null ? undefined : { low: 0, high: st.size, since: owner.since } }
+        seek: owner.since == null ? undefined : { low: 0, high: st.size, since: owner.restartSince ?? owner.since } }
     }
     c.owner = owner; c.size = st.size; c.mtime = st.mtimeMs
     while ((c.seek || c.next < st.size) && budget.bytes >= BLOCK && budget.clock() < budget.until) {
@@ -210,6 +210,7 @@ export class ChildShells {
   constructor(private readonly readAt: ReadAt = readSync, private readonly clock = () => performance.now()) {}
   scanning = false
   historyLimited = false
+  restartTitles: string[] = []
   private turn = 0
   private cursors = new Map<string, Cursor>()
 
@@ -219,6 +220,7 @@ export class ChildShells {
     const processes = new Set(owners.filter(o => o.alive && o.processKey).map(o => o.processKey))
     const children: Child[] = []
     this.scanning = false; this.historyLimited = false
+    this.restartTitles = []
     const budget = { bytes: SHELL_READ_BYTES, until: this.clock() + 12, readAt: this.readAt, clock: this.clock }
     const returns = new Map<string, Map<string, End>>()
     const paths = [...new Set([...current.keys(), ...this.cursors.keys()])]
@@ -248,12 +250,17 @@ export class ChildShells {
         const gone = owner.since != null && Date.parse(at) < owner.since ? owner.since : c.gone
         if (!shell.end && !shell.ownerEnd && gone !== null) shell.ownerEnd = { state: 'ended', at: new Date(gone).toISOString() }
         const delivered = owner.processKey ? returns.get(owner.processKey)?.get(id) : undefined
-        const end = shell.end ?? (delivered && delivered.at >= at ? delivered : undefined) ?? shell.turnEnd ?? shell.ownerEnd
+        // A resumed process's final response cannot end the old process's turn-bound shell.
+        const turnEnd = shell.turnEnd && (!shell.ownerEnd || Date.parse(shell.turnEnd.at) <= Date.parse(shell.ownerEnd.at)) ? shell.turnEnd : undefined
+        const end = shell.end ?? (delivered && delivered.at >= at ? delivered : undefined) ?? turnEnd ?? shell.ownerEnd
         if (end && Date.parse(end.at) < cutoff) { c.history.shells.delete(id); continue }
+        const ownerEnded = !!end && end === shell.ownerEnd
+        if (ownerEnded && current.has(owner.transcript) && owner.alive && owner.restartSince != null &&
+            Date.parse(at) >= owner.restartSince && Date.parse(at) < owner.since!) this.restartTitles.push(title ?? '背景指令')
         children.push({ id, kind: 'shell', parent: owner.parent, depth: 1, title: title ?? '背景指令',
           title_source: title ? 'description' : 'none', agent_type: null, tokens: null, model: null,
           state: end?.state ?? 'running', started_at: at, last_activity_at: lastOutput(shell.file) ?? at,
-          ended_at: end?.at ?? null, doing: null, last_text: null })
+          ended_at: end?.at ?? null, ...(ownerEnded ? { ended_by: 'owner' as const } : {}), doing: null, last_text: null })
       }
     }
     return children

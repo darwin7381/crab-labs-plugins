@@ -172,6 +172,7 @@ export interface LanesDeps {
   mainStatus?: () => { state: string; detail?: Record<string, unknown> } | null
   registry?: MainEnv['registry']
   watchLine?: MainEnv['watchLine']
+  restartNote?: MainEnv['restartNote']
   crawlHint?: MainEnv['crawlHint']
   openWorkStop?: MainEnv['openWorkStop']
   /** 1.58.13: the person on a Telegram DM account (its chat id), for its thread's title: display name, else member name; null: not known yet (server.ts
@@ -425,7 +426,7 @@ function mainEnv() {
       if (handled) ledger({ lane: 'router', kind: 'notify', text: `[ledger] ${menuSentence(m)}`, refs: { tier: 'ledger', tier_rule: 'main-menu+handled' } })
       return { text: menuSentence(m), asks: !handled }
     },
-    context: mainContext, watchLine: D.watchLine, crawlHint: D.crawlHint,
+    context: mainContext, watchLine: D.watchLine, restartNote: D.restartNote, crawlHint: D.crawlHint,
     // PL7 (M4): an item is owed to the main (offered, pulled, wakes) only while its event carries an open main obligation
     owed: itemOwed,
     // 002q (M3), 002w (B, gap 9): the main's Stop check: of these events, what the main still owes on each (events.mainObs: a Joey line, a peer's answer, a

@@ -47,11 +47,11 @@ def token(port):
         return ''
 
 
-def post(body, timeout):
+def post(body, timeout, path='/lanes/main-event'):
     port = os.environ.get('TELEGRAM_HTTP_PORT')
     if not port:
         return {}
-    req = urllib.request.Request(f'http://127.0.0.1:{port}/lanes/main-event', data=json.dumps(body, ensure_ascii=False).encode('utf-8'), method='POST',
+    req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', data=json.dumps(body, ensure_ascii=False).encode('utf-8'), method='POST',
                                  headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {token(port)}'})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -112,12 +112,21 @@ def out(o):
 
 
 def main():
+    standalone = '--watch-restart' in sys.argv
+    if standalone and (not os.environ.get('TELEGRAM_HTTP_PORT') or os.environ.get('LANE_ID') or os.environ.get('GENESIS_LANES') == '1'):
+        return
     try:
         p = json.load(sys.stdin)
     except Exception:
         return
     ev = p.get('hook_event_name') or ''
     pid = os.environ.get('CLAUDE_PID') or ''
+    if standalone:
+        if ev in ('SessionStart', 'UserPromptSubmit', 'PostToolUse') and pid.isdigit() and not p.get('agent_id'):
+            r = post({'event': ev, 'session_id': p.get('session_id'), 'pid': int(pid)}, 2, '/watch/main-restart')
+            if r.get('additionalContext'):
+                out({'hookSpecificOutput': {'hookEventName': ev, 'additionalContext': r['additionalContext']}})
+        return
     if p.get('agent_id'):                    # 002r (H05): a subagent's (or teammate's) tool call, not the main's turn: the daemon only notes the process works
         post({'event': ev, 'session_id': p.get('session_id'), 'pid': int(pid) if pid.isdigit() else None, 'sub': True}, 5)
         if ev == 'PreToolUse' and str(p.get('tool_name') or '').endswith('__reply'):

@@ -88,6 +88,7 @@ export type MainEnv = {
   expectedSession: () => string[]
   registry?: Pick<Registry, 'mainForAdoption' | 'backgroundAgents'>
   watchLine?: () => Promise<string>
+  restartNote?: (pid: number, sid: string) => string
   crawlHint?: (command: unknown) => string
   openWorkStop?: OpenWorkStop
   taskChecks?: { idle: (session: string) => boolean; scan: (session: string, list: string) => void }
@@ -1057,7 +1058,7 @@ export function createMain(E: MainEnv) {
     // 1.59.40's source==null pass kept the turn, but idle, or in a turn this daemon life did not watch, it dropped the row's transcript_path,
     // prompt_id and cursor. It is the subagent's: like its other events a sign of life in an open turn, nothing when idle. (1.59.40's pass stays
     // in sessionStart as a guard for a source-less SessionStart that is not marked sub.)
-    if (ev === 'SessionStart' && !b.sub) return withMailbox(sessionStart(b, pid))
+    if (ev === 'SessionStart' && !b.sub) return withMailbox(sessionStart(b, pid), b)
     if (ev === 'SessionStart') E.log('info', `lanes: SessionStart of a subagent (session ${b.session_id ?? '?'}, pid ${pid}): not the main's; a sign of life only (#203365)`)
     let g = currentGen()
     const heldStop = ev === 'StopHeld'
@@ -1131,10 +1132,10 @@ export function createMain(E: MainEnv) {
         // not carry them, and again after a compaction (PreCompact clears the mark). Once per session.
         const row = J().get('main', g.id)!
         const reminder = [E.openWorkStop ? OPEN_WORK_REMINDER : '', got.length ? renderPulled(got) : ''].filter(Boolean).join('\n')
-        if (row.rules_shown === row.session_id) return reminder ? { additionalContext: reminder } : {}
+        if (row.rules_shown === row.session_id) return withRestartNote(reminder ? { additionalContext: reminder } : {}, b)
         setTurn(row, row.state as MainPhase, { rules_shown: row.session_id })
         const context = E.context(E.agent, String(row.session_id))
-        return withMailbox({ additionalContext: reminder ? `${context}\n${reminder}` : context })
+        return withMailbox({ additionalContext: reminder ? `${context}\n${reminder}` : context }, b)
       }
       case 'PreCompact': {
         const row = J().get('main', g.id)!
@@ -1151,7 +1152,7 @@ export function createMain(E: MainEnv) {
         return outboundToolReply(g, p, b)
       }
       case 'PostToolUse': {
-        if (!p) return {}
+        if (!p) return withRestartNote({}, b)
         beginTurn(g, p)
         const n = String(b.tool_name ?? '')
         if (/(__reply|__send_to_agent)$/.test(n) && b.tool_input?.text) (outputs.get(p) ?? outputs.set(p, []).get(p)!).push({
@@ -1163,7 +1164,7 @@ export function createMain(E: MainEnv) {
         const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
         const hint = n === 'Bash' ? E.crawlHint?.(b.tool_input?.command) : ''
         const additionalContext = [got.length ? renderPulled(got) : '', hint].filter(Boolean).join('\n')
-        return additionalContext ? { additionalContext } : {}
+        return withRestartNote(additionalContext ? { additionalContext } : {}, b)
       }
       case 'Stop': {
         if (p) beginTurn(g, p)
@@ -1283,12 +1284,16 @@ export function createMain(E: MainEnv) {
     }
     return {}
   }
+  function withRestartNote(r: MainReply, b: MainEvent): MainReply {
+    const note = E.restartNote?.(Number(b.pid), String(b.session_id ?? ''))
+    return note ? { ...r, additionalContext: [r.additionalContext, note].filter(Boolean).join('\n') } : r
+  }
   /** WO-128 (item 4): the context the main gets back (its rules: registration, a resumed main's first prompt, after a compaction) carries what waits on its
    *  decision in the mailbox. Not added to a refusal. */
-  async function withMailbox(r: MainReply): Promise<MainReply> {
+  async function withMailbox(r: MainReply, b: MainEvent): Promise<MainReply> {
     if (r.accepted === false || !r.additionalContext) return r
     const [mail, watch] = await Promise.all([E.mailbox?.().catch(() => ''), E.watchLine?.().catch(() => '')])
-    return { ...r, additionalContext: [r.additionalContext, mail, watch].filter(Boolean).join('\n') }
+    return withRestartNote({ ...r, additionalContext: [r.additionalContext, mail, watch].filter(Boolean).join('\n') }, b)
   }
   function sessionStart(b: MainEvent, pid: number): MainReply {
     const sid = String(b.session_id ?? '')

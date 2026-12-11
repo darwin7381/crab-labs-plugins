@@ -69,7 +69,7 @@ test('failed, killed and nonzero exits end a shell; an early task notice still m
 test('an exited or replaced owner ends a shell once; a disappeared owner stays visible for the display window', () => {
   add(use('a', 'A'), receipt('a', 'sa'))
   expect(read()[0]?.state).toBe('running')
-  expect(read([{ ...owner, alive: false, ended_at: last }])[0]).toMatchObject({ state: 'ended', ended_at: last })
+  expect(read([{ ...owner, alive: false, ended_at: last }])[0]).toMatchObject({ state: 'ended', ended_at: last, ended_by: 'owner' })
   expect(read([])[0]).toMatchObject({ state: 'ended', ended_at: last })
   expect(read([], now + windowMs)).toEqual([])
   reader = new ChildShells()
