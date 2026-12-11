@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, openSync, realpathSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs'
-import { dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildUsage, USAGE_BYTES_PER_COMPOSITION, type ChildTokens } from './children-usage.ts'
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
