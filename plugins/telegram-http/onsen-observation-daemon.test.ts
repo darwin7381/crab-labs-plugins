@@ -107,7 +107,8 @@ test('ONSEN_OBSERVATION: the observation /healthz shows goes to Onsen at start, 
   // bea: one exception line, and its PUTs were the changes and the beats only (not a retry loop)
   expect(lines(exc)).toHaveLength(1)
   expect(of('bea').length).toBeLessThan(10)
-  expect((await health(bea)).put.rejected).toBe(of('bea').length)
+  // The stand-in records a PUT before the connector receives its 400 and updates /healthz.
+  expect(await until(async () => (await health(bea)).put.rejected === of('bea').length, 2_000)).toBe(true)
   // cyd: on without a restart
   expect(await until(() => of('cyd').length >= 1, 35_000)).toBe(true)
   expect(of('cyd')[0]!.auth).toBe(`Bearer ${CRED}`)
