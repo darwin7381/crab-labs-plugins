@@ -70,6 +70,7 @@ import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, is
 import { agentListArgs } from './session-finder.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents, openChildModels } from './background-agents.ts'
+import { agentRowsEnabled } from './onsen-agent-rows.ts'
 import { daemonChildren } from './children-daemon.ts'
 import { lastAnswerModel } from './model-transcript.ts'
 import { OpenWorkStop, TASK_CHECK_RULE } from './lanes-open-work.ts'
@@ -4594,9 +4595,10 @@ if (CONNECTOR) {
  *  (the observation goes to Onsen: a comma list of agent names or `*`) the same way. WO-194: ONSEN_INBOUND too. 1.59.0: ONSEN_FILES and ONSEN_FIRST
  *  are not read any more (the Telegram files and the Onsen-first send were the daemon's own Telegram path; a connector's words and files always go
  *  through Onsen) */
-type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND'
+type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND' | 'ONSEN_AGENT_ROWS'
 const LIVE_PLIST: Record<LiveKey, string | undefined> = { JEV_SCREEN: fleetConfigApplied.includes('JEV_SCREEN') ? undefined : process.env.JEV_SCREEN,
   SCREEN_JUDGE: fleetConfigApplied.includes('SCREEN_JUDGE') ? undefined : process.env.SCREEN_JUDGE,
+  ONSEN_AGENT_ROWS: fleetConfigApplied.includes('ONSEN_AGENT_ROWS') ? undefined : process.env.ONSEN_AGENT_ROWS,
   ONSEN_OBSERVATION: fleetConfigApplied.includes('ONSEN_OBSERVATION') ? undefined : process.env.ONSEN_OBSERVATION,
   LANES_MENTION_CARDS: fleetConfigApplied.includes('LANES_MENTION_CARDS') ? undefined : process.env.LANES_MENTION_CARDS,   // WO-181
   ONSEN_INBOUND: fleetConfigApplied.includes('ONSEN_INBOUND') ? undefined : process.env.ONSEN_INBOUND }   // WO-194
@@ -4730,7 +4732,10 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     let sid: string | null = null
     try { sid = registry.mainSessionId() } catch {}
     if (!sid && Lanes.LANES_ON) { try { sid = Lanes.mainSessionId() } catch {} }
-    return { session_id: sid, backgroundAgents: () => backgroundAgents(sid), cleared_limit_text: clearedLimitText() }
+    return { session_id: sid, backgroundAgents: () => backgroundAgents(sid),
+      agentRows: agentRowsEnabled(liveSetting('ONSEN_AGENT_ROWS'))
+        ? (agents, hasTranscript) => childrenView.agentRows(agents, hasTranscript ? background.pinOrder() : [], m => log('warn', m)) : undefined,
+      cleared_limit_text: clearedLimitText() }
   }
   const recordFacts = (): RecordFacts => {
     const now = Date.now()

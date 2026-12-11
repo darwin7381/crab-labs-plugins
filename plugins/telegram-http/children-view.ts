@@ -2,6 +2,7 @@ import { closeSync, fstatSync, openSync, readdirSync, readFileSync, statSync, ty
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
+import { selectAgentRows, type ChildAgentRow } from './onsen-agent-rows.ts'
 import { linesBack } from './transcript-lines.ts'
 
 export type { ChildDoing } from './children-transcript.ts'
@@ -91,7 +92,7 @@ class LaneTitles {
   }
 }
 
-type Meta = { parent: string | null; spawnDepth?: number; title: string; agentType: string | null; finished: boolean }
+type Meta = { toolUseId: string | null; parent: string | null; spawnDepth?: number; title: string; agentType: string | null; finished: boolean }
 class Sidecars {
   private cache = new Map<string, { version: string; meta: Meta | null }>()
 
@@ -105,6 +106,7 @@ class Sidecars {
       try {
         const v = JSON.parse(readFileSync(path, 'utf8'))
         if (v && typeof v === 'object' && !Array.isArray(v)) meta = {
+          toolUseId: typeof v.toolUseId === 'string' && v.toolUseId ? v.toolUseId : null,
           parent: typeof v.parentAgentId === 'string' && v.parentAgentId ? v.parentAgentId : null,
           spawnDepth: Number.isSafeInteger(v.spawnDepth) ? v.spawnDepth : undefined,
           title: typeof v.description === 'string' ? v.description : '',
@@ -144,6 +146,7 @@ export class ChildrenReader {
   private readonly sidecars = new Sidecars()
   private readonly titles = new LaneTitles()
   private readonly transcripts = new ChildTranscripts()
+  private rows: ChildAgentRow[] = []
   private composed = -Infinity
   private view: ChildrenView | null = null
 
@@ -157,16 +160,27 @@ export class ChildrenReader {
     return this.view
   }
 
+  agentRows(agents: number | null, pinOrder: readonly string[], warn: (message: string) => void): ChildAgentRow[] {
+    if (!this.read()) return []
+    return selectAgentRows(this.rows, agents, pinOrder, (this.sources.now ?? Date.now)(), warn)
+  }
+
   private compose(now: number): ChildrenView | null {
     const children: Child[] = [], metas = new Set<string>(), transcripts = new Set<string>()
+    this.rows = []
     const cutoff = now - CHILDREN_RECENT_MS
-    const add = (id: Identity, path: string, st: Stats | null, since?: number | null, ended?: string) => {
+    const add = (id: Identity, path: string, st: Stats | null, since?: number | null, ended?: string, toolUseId?: string | null) => {
       const running = id.state === 'running'
       if (!running && (!st || st.mtimeMs < cutoff)) return
       const last_activity_at = st?.mtime.toISOString() ?? null
       let details
       try { details = st ? this.transcripts.read(path, st) : null } catch { return }
       transcripts.add(path)
+      if (id.kind === 'subagent' && id.state !== 'finished') {
+        this.rows.push({ id: toolUseId ?? id.id, description: id.title, started_at: details?.started_at ?? null,
+          last_activity_at, last_tool: details?.last_tool ?? null, model: details?.model ?? null,
+          state: !running ? 'stopped' : details?.walled ? 'walled' : 'running' })
+      }
       const doing = details?.doing
       children.push({ ...id, model: details?.model ?? null, started_at: details?.started_at ?? null,
         last_activity_at, ended_at: running ? null : ended ?? last_activity_at,
@@ -193,7 +207,7 @@ export class ChildrenReader {
         const live = ownerAlive && (since == null || !st || st.mtimeMs >= since)
         const state = m.finished ? 'finished' : live ? 'running' : 'ended'
         if (st) add({ id, parent: m.parent ?? owner, depth, state, kind: 'subagent', agent_type: m.agentType,
-          title: m.title, title_source: m.title ? 'description' : 'none' }, path, st, since)
+          title: m.title, title_source: m.title ? 'description' : 'none' }, path, st, since, undefined, m.toolUseId)
         for (const child of descendants.get(id) ?? []) queue.push({ id: child, depth: depth + 1, ownerAlive: state === 'running' })
       }
     }

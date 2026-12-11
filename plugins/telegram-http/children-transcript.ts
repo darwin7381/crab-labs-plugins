@@ -1,6 +1,8 @@
 import { closeSync, fstatSync, openSync, readSync, type Stats } from 'node:fs'
 import { isGenuineAssistant, TRANSCRIPT_TAIL_BYTES } from './liveness.ts'
 
+import { isWallRecord } from './usage-wall.ts'
+
 export type ChildDoing =
   | { kind: 'tool'; tool: string; what: string | null; since: string }
   | { kind: 'thinking' | 'writing'; since: string }
@@ -38,9 +40,9 @@ function timestamp(value: unknown): string | null {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null
 }
 
-type Summary = { model: string | null; doing: ChildDoing | null; last_text: string | null }
+type Summary = { model: string | null; doing: ChildDoing | null; last_text: string | null; last_tool: { name: string; at: string | null } | null; walled: boolean | null }
 function summarize(bytes: Buffer, offset: number): Summary & { relevant: boolean } {
-  const result: Summary & { relevant: boolean } = { model: null, doing: null, last_text: null, relevant: false }
+  const result: Summary & { relevant: boolean } = { model: null, doing: null, last_text: null, last_tool: null, walled: null, relevant: false }
   // At a nonzero offset the first bytes may be inside a JSON value. Neither
   // that fragment nor the unterminated line at EOF is a transcript record.
   const lines = bytes.toString('utf8').split('\n')
@@ -51,7 +53,10 @@ function summarize(bytes: Buffer, offset: number): Summary & { relevant: boolean
     const since = timestamp(row?.timestamp)
     if (row?.type === 'assistant') {
       result.relevant = true
+      result.walled = isWallRecord(row)
       if (isGenuineAssistant(row)) {
+        const tool = Array.isArray(blocks) && blocks.findLast(b => b?.type === 'tool_use' && typeof b.name === 'string')
+        if (tool) result.last_tool = { name: tool.name, at: since }
         result.model = typeof row.message?.model === 'string' ? row.message.model : null
         const last = Array.isArray(blocks) && blocks.findLast(b => b?.type === 'text')
         result.last_text = clipped(last?.text, 300)
@@ -129,7 +134,9 @@ export class ChildTranscripts {
       }
       const started_at = cached?.ino === st.ino && cached.size < st.size && cached.details.started_at
         || this.firstTimestamp(fd, st, bytes, start)
-      const details = { started_at, model: summary.model, last_text: summary.last_text, doing: summary.doing }
+      const previous = start && cached?.ino === st.ino && cached.size < st.size ? cached.details : null
+      const details = { started_at, last_tool: summary.last_tool ?? previous?.last_tool ?? null,
+        walled: summary.walled ?? previous?.walled ?? false, model: summary.model, last_text: summary.last_text, doing: summary.doing }
       this.cache.set(path, { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, details })
       return details
     } finally { closeSync(fd) }

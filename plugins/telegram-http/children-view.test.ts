@@ -6,6 +6,11 @@ import { childLaneOwners } from './children-daemon.ts'
 import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
+import { agentRowsEnabled, validAgentRow } from './onsen-agent-rows.ts'
+import { BackgroundAgents } from './background-agents.ts'
+import { formatStatusLine } from './onsen-visible.ts'
+import { programRecord } from './screen-status.ts'
+import { checkObservation } from './test-fixtures/status-v1-check.ts'
 import { ChildTranscripts } from './children-transcript.ts'
 import { ChildrenReader, type ChildLane, type MainOwner } from './children-view.ts'
 
@@ -51,6 +56,7 @@ test('a partial line and unrelated results leave the open tool in progress', () 
   writeFileSync(path, jsonl(user([]), assistant([tool('Bash', { command: 'TOKEN=abc123secret' })]), result('other')) +
     JSON.stringify(result('open')))
   expect(read(reader)).toEqual({ model: 'fixture-model', started_at: first, last_text: null,
+    walled: false, last_tool: { name: 'Bash', at: step },
     doing: { kind: 'tool', tool: 'Bash', what: null, since: step } })
   appendFileSync(path, '\n' + jsonl({ type: 'attachment' }) + '{"type":"assistant"')
   expect(read(reader).doing).toEqual({ kind: 'thinking', since: done })
@@ -285,3 +291,72 @@ test('/healthz serves children with Onsen and lanes off, including null for an u
     expect(h.onsen?.status?.children).toBeUndefined()
   } finally { await daemon?.stop(); api.stop() }
 }, 30_000)
+
+for (const count of [0, 1, 2, 5, 25]) {
+  test(`Onsen reports ${count} dispatches, preserving the two names on the pin`, () => {
+    const { main, data, view } = fixture()
+    mkdirSync(main.dir, { recursive: true })
+    const ids = Array.from({ length: count }, (_, i) => 'child-' + i)
+    const blocks = ids.map((id, i) => {
+      const at = new Date(data.clock - (count - i) * 1000).toISOString()
+      putChild(main, id, { toolUseId: 'task-' + id }, jsonl(user([]), assistant([tool('Read', {})]), assistant([text('report')])), at)
+      return { type: 'tool_use', id: 'task-' + id, name: 'Task', input: { run_in_background: true, description: id } }
+    })
+    writeFileSync(join(main.dir, main.session_id + '.jsonl'), jsonl({ type: 'assistant', sessionId: main.session_id, message: { content: blocks } }))
+    const bg = new BackgroundAgents()
+    const observe = (setting?: string) => programRecord({ state: 'idle' }, {
+      now: data.clock, backgroundAgents: () => bg.read(main.dir, main.session_id),
+      agentRows: agentRowsEnabled(setting) ? n => view.agentRows(n, bg.pinOrder(), () => { throw Error('invalid row') }) : undefined,
+    }).observation
+    const before = observe('0'), after = observe()
+    expect(JSON.stringify(observe('off'))).toBe(JSON.stringify(before))
+    const oldRows = ids.slice(0, 2).map((id, i) => ({ description: id, last_activity_at: new Date(data.clock - (count - i) * 1000).toISOString() }))
+    expect(before.background).toEqual({ agents: count, shells: null, tasks: null, monitors: null, ...(count ? { agent_details: oldRows } : {}) })
+    expect(after.background?.agents).toBe(count)
+    const rows = after.background?.agent_details ?? []
+    expect(rows.map(r => r.description)).toEqual([...ids.slice(0, 2), ...ids.slice(2).reverse()].slice(0, 20))
+    for (const r of rows) expect(r).toMatchObject({ id: 'task-' + r.description, state: 'running', model: 'fixture-model',
+      started_at: first, last_tool: { name: 'Read', at: step } })
+    expect(checkObservation(after)).toEqual([])
+    expect(formatStatusLine('🟢', '閒置', after.background)).toBe(formatStatusLine('🟢', '閒置', before.background))
+  })
+}
+
+test('Onsen includes nested and lane children, enforces the count, and expires stopped and walled rows', () => {
+  const { main, data, view } = fixture()
+  putChild(main, 'outer', {})
+  putChild(main, 'inner', { parentAgentId: 'outer' })
+  const wall = { ...assistant([text('try later')]), isApiErrorMessage: true, apiErrorStatus: 429 }
+  putChild(main, 'wall', {}, jsonl(assistant([tool('Bash', {}), text('next')]), wall, result('open')), done)
+  putChild(main, 'stopped', { parentAgentId: 'gone' }, undefined, done)
+  putChild(main, 'finished', { finished: true })
+  const l = lane('worker', { state: 'running', at: first })
+  data.lanes.push(l)
+  putChild({ dir: join(root, 'lane-project'), session_id: l.session_id }, 'lane-child', {}, jsonl(assistant([text('work')])), done)
+  const rows = (n: number) => view.agentRows(n, [], () => { throw Error('invalid row') })
+  expect(rows(20).map(r => [r.id, r.state])).toEqual([['lane-child', 'running'], ['inner', 'running'], ['outer', 'running'], ['wall', 'walled'], ['stopped', 'stopped']])
+  expect(rows(20)[3]?.last_tool).toEqual({ name: 'Bash', at: step })
+  expect(rows(1).map(r => r.id)).toEqual(['lane-child', 'stopped'])
+  const offline = programRecord({ state: 'offline' }, { agentRows: () => rows(0) }).observation
+  expect(offline.background?.agent_details?.map(r => r.id)).toEqual(['stopped'])
+  expect(checkObservation(offline)).toEqual([])
+  data.clock += 10 * 60_000 - 1
+  expect(rows(20)).toHaveLength(5)
+  data.clock += 2000
+  expect(rows(20).map(r => r.id)).toEqual(['lane-child', 'inner', 'outer'])
+})
+
+test('a malformed child is logged and dropped independently; the local validator checks the wire fields', () => {
+  const { main, view } = fixture()
+  putChild(main, 'good')
+  putChild(main, 'broken', { toolUseId: 'x'.repeat(121) })
+  const warnings: string[] = []
+  const rows = view.agentRows(1, [], m => warnings.push(m))
+  expect(warnings).toHaveLength(1)
+  expect(rows.map(r => r.id)).toEqual(['good'])
+  const a = rows[0]!
+  for (const invalid of [{ other: 1 }, { state: 'ended' }, { started_at: '2026-01-01' }, { last_activity_at: '2026-02-30T11:00:00Z' },
+    { model: 'x'.repeat(121) }, { id: null }, { last_tool: { name: 'Read' } }, { last_tool: { at: null, name: 'Read', input: {} } }]) {
+    expect(validAgentRow({ ...a, ...invalid })).toBe(false)
+  }
+})

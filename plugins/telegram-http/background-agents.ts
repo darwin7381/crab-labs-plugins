@@ -2,7 +2,8 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, st
 import { join } from 'node:path'
 import { BackgroundAgentHistory, descriptionOf, fileId, type AgentMeta } from './background-agent-history.ts'
 
-export type AgentActivity = { description: string; last_activity_at: string | null }
+import type { AgentActivity } from './onsen-agent-rows.ts'
+export type { AgentActivity } from './onsen-agent-rows.ts'
 export type BackgroundAgentSummary = { agents: number; agent_details: AgentActivity[] }
 
 // Sidecars provide a tool-to-child association, never evidence that a child is running.
@@ -150,6 +151,15 @@ class Transcript {
     return { agents: pending.size, agent_details }
   }
 
+  pinOrder(): string[] {
+    const ids: string[] = []
+    for (const child of this.history.pending.values()) {
+      ids.push(child.tool, child.id ?? child.tool)
+      if (ids.length === 4) break
+    }
+    return ids
+  }
+
   /** The children the history holds open, by id, with the time each one's own transcript was last written. */
   open(): Array<{ id: string; last_write_at: string | null }> {
     this.sidecars.refresh()
@@ -183,6 +193,9 @@ export class BackgroundAgents {
       return null
     } finally { if (fd !== undefined) closeSync(fd) }
   }
+
+  /** Identifiers of the first two pending dispatches in the pin's existing order (after read). */
+  pinOrder(): string[] { return this.current?.pinOrder() ?? [] }
 
   /** The children still open under this main (read() first, same cursor): [] when there are none or it cannot be read. */
   open(dir: string | null, sid: string | null): Array<{ id: string; last_write_at: string | null }> {

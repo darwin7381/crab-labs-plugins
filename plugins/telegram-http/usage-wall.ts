@@ -270,10 +270,13 @@ export class WallAlerts {
 export function isWallRecordLine(line: string): boolean {
   if (!line.includes('"isApiErrorMessage":true')) return false
   try {
-    const r = JSON.parse(line)
-    return r?.type === 'assistant' && r?.isApiErrorMessage === true
-      && (r?.error === 'rate_limit' || r?.error === 'billing_error' || r?.apiErrorStatus === 429)
+    return isWallRecord(JSON.parse(line))
   } catch { return false }
+}
+
+export function isWallRecord(r: { type?: string; isApiErrorMessage?: boolean; error?: string; apiErrorStatus?: number } | null): boolean {
+  return r?.type === 'assistant' && r.isApiErrorMessage === true
+    && (r.error === 'rate_limit' || r.error === 'billing_error' || r.apiErrorStatus === 429)
 }
 
 /** Does this episode cover a wall record written at tsMs (the state owns it, so it is not forwarded on its own)? */

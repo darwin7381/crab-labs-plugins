@@ -463,6 +463,7 @@ export type Observation = { connector?: string; held_item_ids?: string[]; presen
 export type RecordFacts = {
   /** Outstanding dispatches in this main's transcript. Read for every online main. */
   backgroundAgents?: () => BackgroundAgentSummary | null
+  agentRows?: (agents: number | null, hasTranscript: boolean) => AgentActivity[]
   /** the text of a limit the program (usage_wall.py's state) cleared after the newest limit message in the transcript: that same text still on the
    *  screen is the cleared wall's, not a new one (11-26 07:13Z: chiron, eurymedon, angelia held as walled for 20 min after probe_after_switch) */
   cleared_limit_text?: string | null
@@ -556,8 +557,8 @@ export function programRecord(prog: StatusView, f: RecordFacts) {
 }
 function finishRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, view: StatusView, f: RecordFacts) {
   const observation = observe(v, st, prog, view, f)
+  const recorded = observation.presence === 'online' ? f.backgroundAgents?.() : null
   if (observation.presence === 'online') {
-    const recorded = f.backgroundAgents?.()
     const agents = recorded?.agents ?? observation.background?.agents
     if (recorded || Number(agents) > 0) {
       const detail = view.detail ?? {}
@@ -571,6 +572,13 @@ function finishRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusV
       // Zero is already a complete snapshot in the original v1 shape.
       observation.background = { shells: null, monitors: null, tasks: null, ...observation.background, agents: recorded.agents }
       if (recorded.agents > 0) observation.background.agent_details = recorded.agent_details
+    }
+  }
+  if (f.agentRows) {
+    const bg = observation.background
+    const rows = f.agentRows(bg?.agents ?? null, !!recorded)
+    if (rows.length || (bg?.agents ?? 0) > 0) {
+      observation.background = { shells: null, monitors: null, tasks: null, agents: null, ...bg, agent_details: rows }
     }
   }
   return { view, observation }

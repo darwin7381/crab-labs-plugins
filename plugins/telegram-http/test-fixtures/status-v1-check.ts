@@ -2,6 +2,8 @@
 // daemon observes, plus the optional background.agent_details extension carried from the connector to the pin.
 // Left out, as Onsen adds them or they need its data: valid_until, rollup, phrase / line, action_id's Action and the member / thread / message
 // references. Returns the list of what is wrong ([] = it passes).
+import { validAgentRow } from '../onsen-agent-rows.ts'
+
 const KEYS = 'presence presence_reason lifecycle main_session_id sessions background queue last_activity_at reported_at evidence'
 const SESSION = 'id kind thread_id activity activity_since turn doing blockers last_turn'
 const T = (v: unknown): boolean => typeof v === 'string' && !Number.isNaN(Date.parse(v))
@@ -29,10 +31,10 @@ export function checkObservation(s: any): string[] {
     keys(counts, 'agents shells tasks monitors', 'background')
     check(Object.values(counts).every(v => v === null || (Number.isInteger(v) && (v as number) >= 0)), 'background counts')
     if (agent_details !== undefined) {
-      check(Array.isArray(agent_details) && agent_details.length <= Math.min(counts.agents ?? 0, 2), 'background agent_details')
-      for (const a of Array.isArray(agent_details) ? agent_details : []) {
-        keys(a, 'description last_activity_at', 'background agent')
-        check(typeof a?.description === 'string' && (a.last_activity_at === null || T(a.last_activity_at)), 'background agent activity')
+      check(Array.isArray(agent_details) && agent_details.length <= 20, 'background agent_details')
+      if (Array.isArray(agent_details)) {
+        check(agent_details.filter(a => a?.state !== 'stopped').length <= (counts.agents ?? 0), 'background live count')
+        for (const a of agent_details) check(validAgentRow(a), 'background agent activity')
       }
     }
   }
