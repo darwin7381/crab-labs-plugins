@@ -29,6 +29,7 @@ test('area ordered by severity and time, older member, local children, and self 
   expect(lines[0]).toBe('🔴 themis　工具逾時　15:53 起（7 分）　Bash，已 7 分　子 agent 1 執行／1 異常　佇列 2（最早 3 分前）')
   expect(lines[1]).toContain('iris　閒置（沒有判定）')
   expect(lines[2]).toContain('ℹ atlas　額度受限')
+  expect(lines[2]).not.toContain('17:00')   // the limit's end time is not shown to a reader Joey has not named (QUOTA_TEXT_AGENTS)
   expect(lines[4]).toContain('核對佇列　[a7]'); expect(lines[4]).toContain('Read queue.ts　靜默 12 秒')
   expect(lines[5]).toContain('watch(member="themis", minutes=3)')
   requests = []

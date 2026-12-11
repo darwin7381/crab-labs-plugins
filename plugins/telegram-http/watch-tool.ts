@@ -1,6 +1,7 @@
 import { clipped } from './children-transcript.ts'
 import type { ChildrenView } from './children-view.ts'
 import { redact } from './duty-officer.ts'
+import { quotaTextAllowed } from './fleet-config.ts'
 import { hhmmTaipei } from './usage-wall.ts'
 import { MAX_MINUTES, recentSteps, type Steps } from './watch-steps.ts'
 import { watchSettings, type VerdictKind } from './watch-verdict.ts'
@@ -56,13 +57,14 @@ function quietMark(row: any, now: number) {
   const s = childQuiet(row, now), limits = watchSettings()
   return row.state !== 'running' || s === null ? '' : s > limits.quietRed ? '🔴' : s > limits.quietWarn ? '🟡' : ''
 }
-function areaLine(m: Member, now: number, withState = false) {
+/** A limit's reason and end time are Joey's to hand out (QUOTA_TEXT_AGENTS): any other reader sees only that the member is limited. */
+function areaLine(m: Member, now: number, withState = false, quotaText = false) {
   const elapsed = age(m.since, now), oldest = age(m.queue.oldest_at, now)
   const rows = Array.isArray(m.bg.agent_details) ? m.bg.agent_details : []
   const problems = rows.filter((r: any) => r && (quietMark(r, now) === '🔴' || r.state === 'stuck' || r.state === 'stopped')).length
   const running = m.bg.agents ?? (rows.length ? rows.filter((r: any) => r?.state === 'running').length : null)
   return [`${['🔴','·','ℹ'][priority(m)]} ${m.name}　${withState && m.verdict ? label(m.state) + '／' : ''}${verdictLabel(m)}`, elapsed === null ? '' : `${time(m.since)} 起（${duration(elapsed)}）`,
-    clean(m.verdict?.evidence, 160), `子 agent ${count(running)} 執行／${running == null && !rows.length ? '—' : problems} 異常`,
+    m.verdict?.kind === 'walled' && !quotaText ? '' : clean(m.verdict?.evidence, 160), `子 agent ${count(running)} 執行／${running == null && !rows.length ? '—' : problems} 異常`,
     `佇列 ${count(m.queue.pending)}${oldest !== null ? `（最早 ${duration(oldest)}前）` : ''}`].filter(Boolean).join('　')
 }
 function childLine(c: any, now: number) {
@@ -74,8 +76,8 @@ function childLine(c: any, now: number) {
     clean(c.model), `${time(c.started_at)} 開始`, [clean(doing), clean(step?.what ?? c.what, 120)].filter(Boolean).join(' '),
     s === null ? '' : `${quietMark(c, now)}靜默 ${s} 秒`, result ? `結果 ${clean(result)}` : ''].filter(Boolean).join('　')
 }
-function detail(m: Member, now: number): string {
-  const lines = [areaLine(m, now, true)]
+function detail(m: Member, now: number, quotaText = false): string {
+  const lines = [areaLine(m, now, true, quotaText)]
   const rows = Array.isArray(m.bg.agent_details) ? m.bg.agent_details.filter(Boolean) : []
   for (const row of rows) lines.push(childLine(row, now))
   for (const lane of m.sessions) if (lane?.kind === 'lane' && !rows.some((r: any) => r.id === lane.id))
@@ -154,7 +156,7 @@ export class Watch {
     if (!rows.length) rows = [{ agent: this.d.agent, ...this.d.localStatus() as object }]
     const members = rows.map(memberView).filter(m => m.name).sort((a, b) => priority(a) - priority(b)
       || (age(b.since, now) ?? -1) - (age(a.since, now) ?? -1) || a.name.localeCompare(b.name))
-    lines.push(...members.map(m => areaLine(m, now)))
+    lines.push(...members.map(m => areaLine(m, now, false, quotaTextAllowed(this.d.agent))))
     const own = this.d.children()
     lines.push(own?.children.length ? '自己的子 agent 和分身' : own ? '自己的子 agent 和分身：無' : '自己的子 agent 和分身：暫無資料')
     for (const c of own?.children ?? []) lines.push(childLine(c, now))
@@ -183,7 +185,7 @@ export class Watch {
         const r = await request('GET', path, undefined, 5_000)
         if (r?.status === 403) return forbidden(who)
         if (r?.status !== 200 || !payload(r)) return `無法取得 ${who} 的現況。`
-        return detail(memberView({ ...payload(r), name: who }), this.now())
+        return detail(memberView({ ...payload(r), name: who }), this.now(), quotaTextAllowed(this.d.agent))
       }
       return await this.peek(who, target, Math.min(minutes as number, MAX_MINUTES), request)
     } catch { return '暫時讀不到這次 watch 的紀錄。' }
