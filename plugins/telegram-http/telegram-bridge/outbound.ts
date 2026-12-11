@@ -315,7 +315,7 @@ export class Drawer {
   }
 
   /** WO-199 (Chiron 07:10Z; Joey TG chiron:2865 ⚠️, which Telegram refuses as a reaction): a person's message blocked by a usage limit gets one
-   *  silent line under it, quoting it — 「⚠️ 被額度上限擋下，通了自動重送」 (and the reset, when Onsen knows it); its reaction is not touched. Once
+   *  silent line under it, quoting it — 「⚠️ 送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送」 (and the reset, when Onsen knows it); its reaction is not touched. Once
    *  the message is taken in again (in_session) or its turn ends, that line is deleted. One line per message: a second blocked keeps it. */
   async block(a: Agent, chat: string, id: string, item: any): Promise<void> {
     const key = `${a.member}:${chat}:${id}`
@@ -323,7 +323,9 @@ export class Drawer {
     const had = this.st.blocked[key]
     if (had && !had.gone) return
     if (had?.gone) { had.gone = false; this.d.state.dirty(); return }       // blocked again before its old line went: keep that line
-    const why = item.blocked_by === 'usage_limit' ? '被額度上限擋下，通了自動重送' : '被擋下，阻礙解除後自動重送'
+    // Joey TG 9392 (12-12): nothing he types is held for a limit; this line says what happened to the message: it went in, the limit refused it,
+    // it is unread, and it is sent again when the agent restarts or can answer
+    const why = item.blocked_by === 'usage_limit' ? '送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送' : '被擋下，阻礙解除後自動重送'
     const until = item.retry_after ? Date.parse(String(item.retry_after)) : NaN
     const d = new Date(until + 8 * 3_600_000), p2 = (n: number) => String(n).padStart(2, '0')
     const reset = Number.isFinite(until) ? `（重置 ${d.getUTCMonth() + 1}/${d.getUTCDate()} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}）` : ''

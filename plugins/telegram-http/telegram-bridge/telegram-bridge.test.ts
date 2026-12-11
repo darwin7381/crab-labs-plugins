@@ -436,7 +436,7 @@ describe('the bridge, end to end against the fakes', () => {
       blocked_by: 'usage_limit', retry_after: '2026-12-03T15:00:00Z' })
     await until(() => lines().length === 1, 3000, 'the ⚠️ line')
     const l = lines()[0]
-    expect(l.text).toBe('⚠️ 被額度上限擋下，通了自動重送（重置 12/3 23:00）')
+    expect(l.text).toBe('⚠️ 送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送（重置 12/3 23:00）')
     expect(l.disable_notification).toBe(true)
     expect(l.reply_parameters?.message_id).toBe(7001)
     expect(tg.callsOf(t, 'setMessageReaction').length).toBe(r0)
@@ -449,7 +449,7 @@ describe('the bridge, end to end against the fakes', () => {
     await until(() => tg.callsOf(t, 'deleteMessage').some(p => Number(p.message_id) === sent.message_id), 3000, 'the line deleted')
     onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b2', client_msg_id: '7002', state: 'blocked', blocked_by: 'usage_limit' })
     await until(() => lines().length === 2, 3000, 'a second message: its own line')
-    expect(lines()[1].text).toBe('⚠️ 被額度上限擋下，通了自動重送')
+    expect(lines()[1].text).toBe('⚠️ 送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送')
     const second = tg.sentTo(t, chat).filter(x => String(x.text ?? '').startsWith('⚠️'))[1]!
     tg.fail.set('deleteMessage', { code: 500, description: 'Internal Server Error', times: 1 })
     onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b2', client_msg_id: '7002', state: 'turn_end' })
