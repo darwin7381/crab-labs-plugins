@@ -349,6 +349,17 @@ function launchedModel(pid: number): string | null {
 
 /** When a main process was started (ms), from ps. LC_ALL=C: lstart is then "Tue Dec  1 21:29:28 2026", local time. */
 export function launchedAt(pid: number): number | null {
+  if (process.platform === 'linux') {
+    // /proc, no process started for it: the children view asks this on the daemon's status tick for each new main, and `ps` took about 100 ms
+    // on a loaded box, which showed as one late heartbeat (1,104 ms where the beat is 1,000). Field 22 of stat is the start in clock ticks
+    // (100 a second) since boot; btime is the boot second.
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19])
+      const boot = Number(/^btime (\d+)$/m.exec(readFileSync('/proc/stat', 'utf8'))?.[1])
+      if (Number.isFinite(ticks) && ticks >= 0 && Number.isFinite(boot) && boot > 0) return Math.round((boot + ticks / 100) * 1000)
+    } catch { /* the process is gone, or no /proc: ps answers */ }
+  }
   const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' } })
   const at = Date.parse((ps.stdout ?? '').trim().replace(/\s+/g, ' '))
   return Number.isFinite(at) ? at : null

@@ -15,6 +15,8 @@ test.skipIf(!installed)('the registered pane survives split and window focus cha
   const create = (s: string, label: string) => tmux(s, 'new-session','-d','-s',name,'-P','-F','#{pane_id} #{pane_pid}', 'printf "%s\\n" "'+label+'"; exec sleep 120')
   try {
     const [id, pid] = create(socket, 'Fable 5.2').split(' ')
+    // the pane's command prints its label after tmux returns: on a loaded machine a look taken at once saw an empty pane
+    for (let i = 0; i < 100 && !tmux(socket, 'capture-pane', '-p', '-t', id!).includes('Fable 5.2'); i++) await new Promise(r => setTimeout(r, 30))
     const main = { sessionId:'main', pid:Number(pid), transcript:join(dir,'main.jsonl') }
     const binding = new MainPaneBinding(name, socket)
     const read = () => binding.look(main)
