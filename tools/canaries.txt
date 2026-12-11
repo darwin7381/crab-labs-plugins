@@ -57,7 +57,7 @@ plugins/telegram-http/channel-bot-control.ts::hooks.afterClear(ok)
 plugins/telegram-http/server.ts::reply, { ...connectorClearHooks(chat, ref,
 plugins/telegram-http/server.ts::await deliverEditedMessage(m, [String(p.message_id)], author)
 plugins/telegram-http/onsen-client.ts::async drawLine(
-plugins/telegram-http/server.ts::onsenFacts.delivered(chat_id, msgId)
+plugins/telegram-http/server.ts::onsenFacts.delivered(chat_id, msgId, undefined,
 plugins/telegram-http/server.ts::Lanes.observeLanes({ journal:
 plugins/telegram-http/lanes.ts::export function observeLanes(
 plugins/telegram-http/lanes-state.ts::observe(fn: (row: Row
@@ -437,7 +437,7 @@ plugins/telegram-http/lanes-main.ts::(b.source === 'startup' || b.source == null
 plugins/telegram-http/lanes-main.ts::const handedBack = new Map<string, string>()
 plugins/telegram-http/lanes-hooks/main-hook.py::if ev == 'SessionStart' and not p.get('source'):
 # 1.59.41 (Chiron #203365): a subagent's SessionStart is not the main's
-plugins/telegram-http/lanes-main.ts::if (ev === 'SessionStart' && !b.sub) return withMailbox(sessionStart(b, pid))
+plugins/telegram-http/lanes-main.ts::if (ev === 'SessionStart' && !b.sub) return withMailbox(sessionStart(b, pid), b)
 # 1.59.46-p1 (Joey TG 9392, 12-12): a usage wall never holds or paces what a person types to an agent
 plugins/telegram-http/lanes-main.ts::function personNow(r: Row, g = currentGen()): boolean {
 plugins/telegram-http/lanes-main.ts::if (personNow(r, g)) return true
