@@ -72,7 +72,7 @@ export function watchAgentRows(children: ReportChild[], features: RowFeatures, a
     row.kind = c.kind
     if (c.kind === 'job') row.for = features.member
     if (features.detail) {
-      row.parent = clipped(redact(ids.get(c.parent) ?? c.parent), 120) ?? 'main'
+      row.parent = clipped(redact(c.parent === 'main' ? 'main' : ids.get(c.parent) ?? c.parent), 120) ?? 'main'
       row.depth = Math.min(9, c.depth)
       if (c.model !== null) row.model = c.model
       if (c.tokens) row.tokens = c.tokens
@@ -85,12 +85,14 @@ export function watchAgentRows(children: ReportChild[], features: RowFeatures, a
     if (!live) ended.push({ row, at })
     else (work ? jobs : active).push(row)
   }
-  const newest = (a: AgentActivity, b: AgentActivity) => (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id!.localeCompare(b.id!)
+  const activityAt = (r: AgentActivity) => r.last_activity_at ? Date.parse(r.last_activity_at) : -Infinity
+  const newest = (a: AgentActivity, b: AgentActivity) => activityAt(b) - activityAt(a) || a.id!.localeCompare(b.id!)
   const rank = (r: AgentActivity) => { const i = pinOrder.indexOf(r.id!); return i < 0 ? pinOrder.length : i }
   active.sort((a, b) => Number(a.state === 'walled') - Number(b.state === 'walled') || newest(a, b))
   const live = features.detail ? active.slice(0, Math.min(MAX_AGENT_ROWS, agents ?? 0)) : [...pinned]
   if (features.detail) live.sort((a, b) => Number(a.state === 'walled') - Number(b.state === 'walled') || rank(a) - rank(b))
   jobs.sort(newest)
   ended.sort((a, b) => b.at - a.at || newest(a.row, b.row))
-  return [...live, ...jobs, ...ended.map(e => e.row)].slice(0, MAX_AGENT_ROWS)
+  const current = features.detail ? [...live.filter(r => r.state === 'running'), ...jobs, ...live.filter(r => r.state === 'walled')] : [...live, ...jobs]
+  return [...current, ...ended.map(e => e.row)].slice(0, MAX_AGENT_ROWS)
 }

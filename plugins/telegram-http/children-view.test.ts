@@ -469,3 +469,14 @@ test('negotiated details include whitelisted targets, parent, tokens and masked 
   data.clock = Date.parse(done) + 10*60_000 + 1
   expect(get(0)).toEqual([])
 })
+
+test('a lane that just ended stays on the wire for ten minutes even if its last output is old', () => {
+  const { data, view } = fixture()
+  const l = lane('recently-finished', { state: 'finished', at: done })
+  utimesSync(l.transcript, new Date(Date.parse(done) - 3600_000), new Date(Date.parse(done) - 3600_000))
+  data.lanes.push(l)
+  const get = () => view.agentRows(0, [], [], detailed, () => {})
+  expect(get()).toMatchObject([{ id: 'recently-finished', kind: 'lane', state: 'finished' }])
+  data.clock += 10 * 60_000 + 1
+  expect(get()).toEqual([])
+})

@@ -227,7 +227,8 @@ export class ChildrenReader {
     const cutoff = now - CHILDREN_RECENT_MS
     const add = (id: Identity, path: string, st: Stats | null, since?: number | null, ended?: string, toolUseId?: string | null) => {
       const running = id.state === 'running'
-      if (!running && (!st || st.mtimeMs < cutoff)) return
+      const endedMs = ended ? Date.parse(ended) : NaN
+      if (!running && !(st && st.mtimeMs >= cutoff) && !(endedMs >= cutoff)) return
       const last_activity_at = st?.mtime.toISOString() ?? null
       let details
       try { details = st ? this.transcripts.read(path, st) : null } catch { return }
