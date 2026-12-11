@@ -8,6 +8,9 @@ import { randomUUID } from 'crypto'
 import { callInboxTool, mainMailBtcc, type FleetDeps } from './fleet-mail.ts'
 import { cardNeedsNoReply, decisionEvent } from './mail-events.ts'
 import { itemRef, type InboxItem } from './onsen-items.ts'
+import type { InEvent } from './lanes.ts'
+import { Journal } from './lanes-state.ts'
+import { createEvents } from './lanes-events.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'owed-reply-'))
 const env = { LANES_DIR: dir, LANES_TG_PORT: '49219', LANES_MAIN_COMMITMENTS: '0', LANES_PEER_DISCLOSURE_CHECK: '0',
@@ -18,7 +21,7 @@ writeFileSync(join(dir, env.LANES_TG_PORT), 'test')
 const L = await import('./lanes.ts?owed-reply') as typeof import('./lanes.ts')
 const sid = randomUUID(), pid = process.pid
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
-  authOk: (v: string) => v === 'Bearer test', registryNames: () => ['chiron', 'sonn'],
+  authOk: (v: string) => v === 'Bearer test', registryNames: () => ['chiron', 'sonn', 'sandwich-master', 'sandwich-duke'],
   notifySession: async () => true, streamOpen: () => true, toolsChanged: () => {}, sendBot: async () => 1, joeyChatId: () => '1' } as any)
 writeFileSync(join(dir, 'main-expected'), sid)
 L.__noteMcpPid('mcp-main', pid)
@@ -54,16 +57,19 @@ function letter(card?: Record<string, unknown>, from = 'chiron', item = false, t
   return { id, event, record, card, from }
 }
 async function turn(...letters: ReturnType<typeof letter>[]) {
+  return bindTurn(letters.map(m => m.event), true)
+}
+async function bindTurn(events: string[], reportToJoey = false) {
   await L.__main().pump()
   const prompt = randomUUID()
-  const dids = L.__main().items(r => letters.some(m => m.event === r.event)).map(r => r.id)
+  const dids = L.__main().items(r => events.includes(r.event)).map(r => r.id)
   await hook('UserPromptSubmit', { prompt_id: prompt, dids })
-  L.mainReplied(null, 21)  // the separate Joey line is already delivered
+  if (reportToJoey) L.mainReplied(null, 21)
   const stop = async () => {
     let verdict = await hook('Stop', { prompt_id: prompt })
     // A fresh delivery during the turn reaches Stop before the obligation check.
     if (verdict.block?.includes('交給主線｜')) {
-      L.mainReplied(null, 22)
+      if (reportToJoey) L.mainReplied(null, 22)
       verdict = await hook('Stop', { prompt_id: prompt })
     }
     return verdict
@@ -83,6 +89,147 @@ function mailbox(m: ReturnType<typeof letter>, stored = true, postStatus = 200) 
   } } as FleetDeps
   return (name: string, args: object = {}) => callInboxTool(name, { id: m.id, ...args }, deps, false)
 }
+
+function peerMessage(id: string, text: string, fields: Partial<InEvent> = {}): InEvent {
+  const meta = { btcc_msg_id: id, user: 'chiron' }
+  return { id: 'mesh-' + id, btcc_msg_id: id, source: 'mesh', line: 'call', from: 'chiron', verified: true, text, meta,
+    notif: { method: 'notifications/claude/channel', params: { content: text, meta } }, ...fields }
+}
+
+// Representative wording for the five reported message shapes.
+const reports = [
+  ['37038', 'sandwich-master', '收到，照你定的 15:00Z。'],
+  ['37107', 'sandwich-master', '確認 15:20，照原定時間。'],
+  ['37143', 'sandwich-master', '好，15:40 前我交給你。'],
+  ['37157', 'sandwich-duke', '交件：對帳表已上傳，結果在附件。'],
+  ['37173', 'sandwich-duke', '本輪淨額核對已完成。附上清單。'],
+] as const
+
+const lane = 'adam.reflex.900'
+function laneDelivery(ev: InEvent) {
+  const s = L.__lanesState()
+  s.lanes[lane] ??= { id: lane, kind: 'reflex', status: 'running', thread: 'adam#t-900a' } as any
+  const copy = { ...ev, id: 'lane-' + ev.id }
+  L.__putQueue({ ev: copy, lane, state: 'leased', attempts: 1 })
+  return { evId: copy.id, runId: copy.id + '.r1', lane, cls: 'peer', trigger: 'peer', closers: [] } as any
+}
+
+test('lane and main Stop agree on twelve deliveries, including both no-reply forms and a deadline', async () => {
+  const cases: [InEvent, string | null][] = [
+    ...reports.map(([id, from, text]): [InEvent, null] => [peerMessage(id, text, { from }), null]),
+    [peerMessage('9101', '收到，15:00Z 可以嗎？'), '同事提問'],
+    [peerMessage('9102', '報告已交付。請你定。'), '請你做決定'],
+    [peerMessage('9103', '交件。請在 16:00 前回我。'), '同事指定期限'],
+    [peerMessage('9104', '你看完了嗎？', { no_reply: true }), null],
+    [peerMessage('9105', '不用回這一則。'), null],
+    [peerMessage('9106', '交件。', { deadline: '2026-12-11T16:00:00Z' }), '同事指定期限'],
+    [peerMessage('9107', '已提交。Can you review it?'), '同事提問'],
+  ]
+  for (const [ev, reason] of cases) {
+    const tok = laneDelivery(ev)
+    // Check both Stops before any receipt or reply can discharge the peer's answer.
+    if (reason) E.set(tok.evId, o => o.kind === 'joey', { state: 'met', by: 'notify_joey' })
+    expect(!!L.laneStop(tok), ev.text).toBe(!!reason)
+    L.toMainDirect(ev)
+    const t = await bindTurn([ev.id], !!reason)
+    const s = await t.stop()
+    if (reason) {
+      expect(s.block).toContain('#' + ev.btcc_msg_id)
+      expect(s.block).toContain(reason)
+    } else {
+      expect(s.block, ev.text).toBeUndefined()
+      expect(s.items?.[0]?.no_reply).toBe(true)
+    }
+    await t.end()
+  }
+})
+
+test('a question or decision appended to each report still holds the main, including beyond the journal preview', async () => {
+  for (const [id, from, text] of reports) for (const [suffix, reason] of [['主線可以驗收嗎？', '同事提問'], ['請你定。', '請你做決定']]) {
+    const ev = peerMessage(id + (++next), text + '明細。'.repeat(110) + suffix, { from })
+    L.toMainDirect(ev)
+    const t = await bindTurn([ev.id], true)
+    const block = (await t.stop()).block
+    expect(block).toContain('#' + ev.btcc_msg_id)
+    expect(block).toContain(reason)
+    await t.end()
+  }
+})
+
+test('a reply inherits only the named main send to that peer, with distinct mail and call ids', async () => {
+  await L.noteMainOutbound(9201, undefined, undefined, 'chiron', '交件。不用回這一則。')
+  await L.noteMainOutbound(undefined, undefined, undefined, 'chiron', '照這個時程', undefined, true,
+    { line: 'mail', ref: 'mail-9202', noReply: true })
+  for (const [id, quote, from, line, owes] of [
+    ['9203', '9201', 'chiron', 'call', false], ['9204', '9201', 'sonn', 'call', true],
+    ['9205', '9202', 'chiron', 'mail', false], ['9206', '9202', 'chiron', 'call', true],
+    ['9207', '9299', 'chiron', 'call', true],
+  ] as const) {
+    const ev = peerMessage(id, '請你定。', { reply_to_id: quote, from, line })
+    L.toMainDirect(ev)
+    const t = await bindTurn([ev.id], owes)
+    expect(!!(await t.stop()).block, id).toBe(owes)
+    await t.end()
+  }
+})
+
+test('a hand-in handed to the main creates no router promise, while the main’s explicit commitment holds its turn', async () => {
+  const ev = peerMessage('9301', '報告已交付。')
+  const tok = laneDelivery(ev)
+  const sends: unknown[] = []
+  L.__setMeshSend(async b => { sends.push(b); return { delivered: true, msgId: 9399 } })
+  try {
+    expect(await L.callLaneTool(tok, 'handoff_main', { text: '本輪交件備查。' })).toContain('handed to the main')
+    const t = await bindTurn([tok.evId])
+    expect(sends).toHaveLength(0)
+    expect(E.mainObs(tok.evId)).toEqual([])
+    expect((await t.stop()).block).toBeUndefined()
+    const saved = await L.callMainTool('commitment', { who: 'chiron', what: '交給你覆核結果', by: '16:00Z' }, 'mcp-main')
+    const id = saved.match(/id (cm-[\w-]+)/)?.[1]
+    expect(id).toBeTruthy()
+    const reason = (await t.stop()).block
+    expect(reason).toContain('#9301')
+    expect(reason).toContain(id!)
+    expect(reason).toContain('主線已用 commitment 承諾')
+    expect(await L.callMainTool('commitment_done', { commitment_id: id }, 'mcp-main')).toContain('marked done')
+    await t.end()
+  } finally { L.__setMeshSend(null) }
+})
+
+test('Joey’s unanswered confirmation still holds even when his text waives a reply', async () => {
+  const ev = peerMessage('9401', '收到，不用回這一則。', { source: 'telegram', from: 'Joey', meta: { chat_id: '1', message_id: '9401' } })
+  L.toMainDirect(ev)
+  const t = await bindTurn([ev.id])
+  const block = (await t.stop()).block
+  expect(block).toContain('#9401')
+  expect(block).toContain('回 Joey 一句')
+  await t.end()
+})
+
+test('restart waives a previously promised hand-in and preserves a question beyond the old preview', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'owed-restart-'))
+  const j = new Journal(join(root, 'lanes', 'state.jsonl'))
+  const old = createEvents(j)
+  for (const [id, text] of [['9501', '交件：已交付清單。'], ['9502', '交件。' + '明細。'.repeat(110) + '請你定。']]) {
+    const ev = peerMessage(id!, text!)
+    j.write('run', 'run-' + id, 'exited', { event: ev.id, ev })
+    old.open(ev.id, { class: 'peer', from: ev.from, owner: 'main', text: ev.text, obligations: [
+      { kind: 'peer', level: 'answer', owner: 'main', to: ev.from, req: id, due_at: 1, sent: 'router-interim' },
+      { kind: 'peer', level: 'interim', owner: 'router', to: ev.from, state: 'met' },
+    ] })
+  }
+  const restarted = await import('./lanes.ts?owed-restart') as typeof L
+  process.env.LANES_DIR = root
+  try {
+    restarted.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: 0,
+      registryNames: () => ['chiron'], log: () => {} } as any)
+    const records = restarted.__events()
+    expect(records.mainObs('mesh-9501')).toEqual([])
+    expect(records.get('mesh-9501')?.state).toBe('closed')
+    expect(records.mainObs('mesh-9502')).toHaveLength(1)
+    expect(records.get('mesh-9502')?.peer_reply).toBe('decision')
+  } finally { process.env.LANES_DIR = dir }
+})
 
 test('mailbox_reply settles only the original letter on delivery, even when two from Chiron share the turn', async () => {
   const one = letter(), two = letter(), t = await turn(one, two)
@@ -220,4 +367,14 @@ test('a recommendation must be accepted; the decision notification and a mention
   expect(cardNeedsNoReply({ recommend: '若驗收失敗，不用回' }, false)).toBe(false)
   expect(cardNeedsNoReply(undefined, true)).toBe(false)
   expect(decisionEvent({ id: 1, lane: 'mail', decision: 'as_recommended', card: { recommend: '不用回信' } }).text).toContain('不用回信，勾掉')
+})
+
+test('a mailbox read-by timestamp on a hand-in creates no lane or main reply obligation', () => {
+  const ev = peerMessage('9251', '對帳報告已提交。', { line: 'mail', onsen_items: [
+    { onsen_item_id: 'item-9251', onsen_version: 1, from: 'chiron', kind: 'mail', mail_id: '9251', deadline: '2026-12-12T16:00:00Z' },
+  ] })
+  expect(L.laneStop(laneDelivery(ev))).toBeNull()
+  L.toMainDirect(ev)
+  expect(E.get(ev.id)?.peer_reply).toBe('none')
+  expect(E.mainObs(ev.id)).toEqual([])
 })

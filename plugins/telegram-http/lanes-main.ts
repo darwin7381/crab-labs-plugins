@@ -108,7 +108,7 @@ export type MainEnv = {
   owed?: (item: Row) => boolean
   /** 002q (M3), 002w (B): of these events, what the main still owes on each (a Joey line, a peer's answer, a scheduler receipt: handed to it, or open on
    *  what it owns), the rule the lane stop applies to a lane: the Stop check's facts, one entry per event, `owes` naming each */
-  mainOwed?: (events: string[]) => Array<{ id: string; from: string; text: string; owes: string[]; kinds?: string[] }>
+  mainOwed?: (events: string[], prompt?: string) => Array<{ id: string; messageId?: string; from: string; text: string; owes: string[]; kinds?: string[] }>
   /** the memory gate's facts (M3): the open Joey-sourced proposals, and whether a curator lane holds the write right */
   memory?: () => { proposals: Array<{ id: string; ts: string; lane: string; text: string }>; curator: boolean }
   /** 002v (C04): of these events, the senders of those the router's thread gate stopped (the event record's `stop`): the main's answer to them
@@ -228,7 +228,8 @@ export function createMain(E: MainEnv) {
 
   const J = (): Journal => E.journal
   const aidItem = (r: Row): AidItem => { const m = metaOf(r.notif); return { mid: m.message_id || m.btcc_msg_id || r.id, kind: m.message_id ? 'tg' : m.btcc_msg_id ? 'mesh' : 'sys',
-    user: String(m.user ?? ''), no_reply: m.no_reply === 'true', system: m.user === 'lanes' || r.kind === 'handoff' || r.kind === 'carry', body: contentOf(r).slice(0, BODY_MAX) } }
+    user: String(m.user ?? ''), no_reply: m.no_reply === 'true' || J().get('event', r.event)?.peer_reply === 'none',
+    system: m.user === 'lanes' || r.kind === 'handoff' || r.kind === 'carry', body: contentOf(r).slice(0, BODY_MAX) } }
   /** boot: fold done by the caller (journal.load); pick the live gen */
   function initMain(): void {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
@@ -1163,11 +1164,11 @@ export function createMain(E: MainEnv) {
           // the same turn ends it, and what is still owed stays open on its event.
           const gen = J().get('main', g.id)!
           if (E.mainOwed && gen.owed_hold !== p) {
-            const owed = E.mainOwed(t.events)
+            const owed = E.mainOwed(t.events, p)
             if (owed.length) {
               for (const r of t.items) if (r.onsen_items && owed.some(o => o.id === r.event)) E.itemReceiver?.()?.report(r.onsen_items, 'owed')
               setTurn(gen, 'in_turn', { stop_held: true, owed_hold: p, owed_events: owed.map(o => o.id) })
-              const reason = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
+              const reason = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `#${o.messageId ?? o.id} ${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
               return { block: openWork ? `${reason}\n${openWork}` : reason }
             }
           }

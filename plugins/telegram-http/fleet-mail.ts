@@ -39,7 +39,8 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
     if (to) { const refused = await Lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } } }
     const r = await btccMail(method, path, body)
     if (r.status === 200 && to && typeof r.json?.id === 'number')
-      await Lanes.noteMainOutbound(undefined, undefined, undefined, to, text, reply ? reply[1] : undefined, r.json.stored === true || r.json.delivered === true, { line: 'mail', ref: `mail-${r.json.id}` })
+      await Lanes.noteMainOutbound(undefined, undefined, undefined, to, text, reply ? reply[1] : undefined, r.json.stored === true || r.json.delivered === true,
+        { line: 'mail', ref: `mail-${r.json.id}`, noReply: b.no_reply === true || !!reply })
     return r
   }
 }
