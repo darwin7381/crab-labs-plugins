@@ -174,10 +174,14 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       const member = clean(h.member,120), cond = clean(h.cond,60), row = clean(typeof h.row === 'string' ? h.row : h.row?.id,128)
       if (!member || !cond || (!mine && !remote.includes(member))) return { type: 'poll' }
       const watched = latest.get(member)
-      if (cond === 'offline' && offline.length) {
+      // the server labels a hit with the condition as asked (offline:20, stuck:30) and says why: reason offline = the member went silent.
+      // Read on a real server (0.44.6): `offline:20` and a silent `stuck:20` printed only the label, with no last report time.
+      const kind = cond.split(':')[0]
+      if ((kind === 'offline' || h.reason === 'offline') && offline.length) {
         const when = typeof h.at === 'string' ? Date.parse(h.at) : NaN
-        return { type: 'poll', hit: offlineHit(member, h.last_reported_at === undefined ? watched?.reported_at ?? null : h.last_reported_at,
-          Number.isFinite(when) ? when : watch.now()) }
+        const silent = offlineHit(member, h.last_reported_at === undefined ? watched?.reported_at ?? null : h.last_reported_at,
+          Number.isFinite(when) ? when : watch.now())
+        return { type: 'poll', hit: kind === 'stuck' ? { ...silent, cond: 'stuck', text: '不再回報，' + silent.text } : silent }
       }
       if (!conds.some(c => c.kind === cond.split(':')[0])) return { type: 'poll' }
       // The server scopes mine to the caller, including a job that began and ended

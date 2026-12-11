@@ -121,6 +121,16 @@ test('native offline hits are available to peers and use the report time carried
   }
 })
 
+test('the server\'s labelled answers (offline:20, a silent stuck:20 with reason offline) print the last report time', async () => {
+  for (const [rule, cond, line] of [['offline:20', 'offline:20', 'offline　peer　最後回報 15:58（2 分前）'],
+    ['stuck:20', 'stuck:20', 'stuck　peer　不再回報，最後回報 15:58（2 分前）']] as const) {
+    const watch = new Watch({ ...base, now: () => epoch, request: async (_, path) => path.startsWith('/v1/watch/wait')
+      ? ok({ data: { hit: { member: 'peer', cond, reason: 'offline', at: iso(epoch), last_reported_at: iso(epoch - 120_000) } } })
+      : ok({ members: [{ id: 'peer', reported_s_ago: 1 }] }) })
+    expect(await waitForWatch(watch, { who: 'peer' }, rule, 5)).toEqual({ code: 0, text: line })
+  }
+})
+
 test('a named member omitted from later snapshots wakes a fallback wait at its last report plus the threshold', async () => {
   let now = epoch
   const watch = new Watch({ ...base, now: () => now, request: async (_, path) => path.startsWith('/v1/watch/wait')
