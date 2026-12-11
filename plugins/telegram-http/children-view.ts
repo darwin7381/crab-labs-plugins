@@ -10,7 +10,7 @@ import { linesBack } from './transcript-lines.ts'
 export type { ChildDoing } from './children-transcript.ts'
 export type Child = {
   id: string
-  kind: 'subagent' | 'lane'
+  kind: 'subagent' | 'lane' | 'job'
   parent: string
   depth: number
   title: string
