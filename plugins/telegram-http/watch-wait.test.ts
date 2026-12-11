@@ -15,6 +15,14 @@ const ok = (data: any) => ({ status: 200, json: data })
 const base = { agent: 'self', children: () => null, transcript: () => null, localStatus: () => ({ state: 'idle' }) }
 const row = (state: string, id = 'r1') => ({ id, state, title: '核對結果', kind: 'subagent', last_activity_at: iso(epoch-20_000), last_text: '核對完成' })
 
+// Resolved I/O wins the race. Advance the injected clock only when the timer fires.
+function ticking(advance: (ms: number) => void) {
+  return (ms: number,signal: AbortSignal) => new Promise<void>(resolve => {
+    const t = setTimeout(() => { advance(ms); resolve() },2)
+    signal.addEventListener('abort',() => clearTimeout(t),{ once: true })
+  })
+}
+
 test('done, idle, stuck, changed and quiet check the precise edge, age and scope', () => {
   const view = (state: string, kind: string, rows: any[] = [], fields: any = {}) => memberView({ agent: 'a', state, reported_at: iso(epoch),
     since: iso(epoch-120_000), verdict: { kind, since: iso(epoch-120_000) }, background: { agents: rows.filter(r => r.state === 'running').length, agent_details: rows }, ...fields },epoch,false)
@@ -36,6 +44,18 @@ test('done, idle, stuck, changed and quiet check the precise edge, age and scope
   expect(timeoutSeconds('20m')).toBe(1200); expect(() => timeoutSeconds('-1')).toThrow()
 })
 
+test('member-level conditions in --mine apply only to an owner of watched work, including a job returned in a reduced card', () => {
+  const card = (kind: string, owner: string, state = 'busy') => memberView({ id: 'runner', full: false, state, reported_at: iso(epoch), since: iso(epoch-200_000),
+    verdict: { kind, since: iso(epoch-200_000) }, background: { agent_details: [{ ...row('finished'), kind: 'job', for: owner }] } },epoch,false,false,'self')
+  const busy = card('working','self'), stuck = card('tool_hung','self')
+  const hit = (m: typeof busy, rule: string) => evaluateWait(m,busy,conditions(rule),epoch,'self',true)
+  expect(hit(stuck,'stuck')?.cond).toBe('stuck')
+  expect(hit(stuck,'changed')?.cond).toBe('changed')
+  expect(hit(card('idle','self','idle'),'idle:180')?.cond).toBe('idle')
+  expect(hit(card('tool_hung','other'),'stuck')).toBeNull()
+  expect(hit(card('idle','self','idle'),'done')).toBeNull()
+})
+
 test('two-second local read wins while a runner long poll is still open and cancels it', async () => {
   let now = epoch, polled = 0, cancelled = 0
   const watch = new Watch({ ...base, now: () => now, children: () => ({ running: Number(now === epoch), children: [row(now === epoch ? 'running' : 'finished')], read_at: iso(now), truncated: false }) as any,
@@ -45,7 +65,7 @@ test('two-second local read wins while a runner long poll is still open and canc
       return new Promise(resolve => signal!.addEventListener('abort',() => { cancelled++; resolve(ok({ hit: null })) },{ once: true }))
     } })
   const ticks: number[] = []
-  const out = await waitForWatch(watch,{ mine: true },'done,stuck',20,undefined,async ms => { now += ms; ticks.push(ms) })
+  const out = await waitForWatch(watch,{ mine: true },'done,stuck',20,undefined,ticking(ms => { now += ms; ticks.push(ms) }))
   expect(ticks).toEqual([2000]); expect([polled,cancelled]).toEqual([1,1])
   expect(out).toEqual({ code: 0, text: 'done　self／r1　核對完成' })
 })
@@ -54,7 +74,7 @@ test('a local-only mine wait runs without an Onsen identity; an unreachable long
   let clock = epoch
   const watch = new Watch({ ...base, now: () => clock, children: () => ({ children: [row(clock === epoch ? 'running' : 'finished')], running: 1, truncated: false, read_at: iso(clock) }) as any,
     request: async () => null })
-  const advance = async (ms: number) => { clock += ms }
+  const advance = ticking(ms => { clock += ms })
   expect((await waitForWatch(watch,{ mine: true },'done',5,undefined,advance)).code).toBe(0)
   let first = true, cancelled = 0
   const offline = new Watch({ ...base, now: () => clock, request: async (_,path,_body,_ms,signal) => {
@@ -65,6 +85,15 @@ test('a local-only mine wait runs without an Onsen identity; an unreachable long
   expect((await waitForWatch(offline,{ who: 'a' },'done',3,undefined,advance)).code).toBe(2)
   expect(clock-start).toBe(3000); expect(cancelled).toBe(2)
 })
+test('a slow initial roster cannot hide a local completion or delay its wakeup', async () => {
+  let clock = epoch, cancelled = false
+  const watch = new Watch({ ...base, now: () => clock, children: () => ({ children: [row(clock === epoch ? 'running' : 'finished')], running: Number(clock === epoch), truncated: false, read_at: iso(clock) }) as any,
+    request: async (_,path,_body,_ms,signal) => new Promise(resolve => signal!.addEventListener('abort',() => { cancelled = true; resolve(null) },{ once: true })) })
+  const out = await waitForWatch(watch,{ mine: true },'done',30,undefined,ticking(ms => { clock += ms }))
+  expect(clock-epoch).toBe(2000); expect(cancelled).toBe(true)
+  expect(out).toEqual({ code: 0, text: 'done　self／r1　核對完成' })
+})
+
 test('remote wait uses member ids and ≤25 second polls; a 404 polls snapshots at ten seconds without changing look cursors', async () => {
   let now = epoch, legacy = false, untilHit = true
   const reads: number[] = [], polls: string[] = []
@@ -77,11 +106,7 @@ test('remote wait uses member ids and ≤25 second polls; a 404 polls snapshots 
     const state = untilHit && now-epoch >= 20_000 ? 'idle' : 'busy'
     return ok({ members: [{ id: 'a', state, verdict: { kind: state === 'idle' ? 'idle' : 'working' }, reported_at: iso(now) }], names: { a: ['甲'] } })
   } })
-  // The test clock advances only if the poll did not resolve on this turn.
-  const sleep = (ms: number,signal: AbortSignal) => new Promise<void>(resolve => {
-    const t = setTimeout(() => { now += ms; resolve() },2)
-    signal.addEventListener('abort',() => clearTimeout(t),{ once: true })
-  })
+  const sleep = ticking(ms => { now += ms })
   await watch.reply({ who: 'a' })
   expect(await waitForWatch(watch,{ who: '甲' },'done',60,undefined,sleep)).toEqual({ code: 0, text: 'done　a／r1　回傳內容' })
   expect(new URL(polls[0]!, 'http://local').searchParams.get('timeout')).toBe('25')

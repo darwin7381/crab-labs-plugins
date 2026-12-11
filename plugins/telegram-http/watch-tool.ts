@@ -226,7 +226,11 @@ export class Watch {
       const view = detail?.status === 200 ? payload(detail) : card
       if (!raw && !view && id === this.d.agent) return this.own(this.now())
       const m = memberView({ ...view, ...raw, agent: id, status: { ...raw, ...view?.status }, history: raw?.history },
-        this.now(),quotaTextAllowed(this.d.agent),!full || detail?.status === 403)
+        this.now(),quotaTextAllowed(this.d.agent),!full || detail?.status === 403,r.mine ? this.d.agent : undefined)
+      if (r.since && Array.isArray(raw?.history)) {
+        m.history.sort((a,b) => Date.parse(a.at ?? '') - Date.parse(b.at ?? ''))
+        m.history = m.history.filter((h,i,rows) => !i || h.state !== rows[i-1]!.state || h.verdict !== rows[i-1]!.verdict)
+      }
       if (r.since && !Array.isArray(raw?.history)) m.note = m.reduced ? forbidden(id) : '無法取得狀態歷史。'
       return m
     }))
@@ -266,13 +270,14 @@ export class Watch {
         }
         members = rows.filter((row: any) => idOK(memberId(row)) && (!asked.length || ids.has(memberId(row))))
           .map((row: any) => memberView({ ...row, display_name: row.display_name ?? roster.get(memberId(row))?.[0],
-            history: row.history ?? (asked.length === 1 ? data.history : undefined) },now,quotaTextAllowed(self)))
+            history: row.history ?? (asked.length === 1 ? data.history : undefined) },now,quotaTextAllowed(self),false,r.mine ? self : undefined))
         if (ids.has(self) && !members.some(m => m.id === self)) members.push(this.own(now))
       } else if (asked.some(n => n !== self) || result && result.status !== 200) {
         throw new WatchError(result?.status === 403 ? '你沒有權限查看這次的現況。' : '無法向 Onsen 取得現況。',result?.status === 403 ? 403 : 503)
       }
     }
     if (!members.length && !unknown.length && (!asked.length || asked.includes(self))) members.push(this.own(now))
+    if (r.since && !upstream) for (const m of members) m.note = '無法取得狀態歷史。'
     if (!asked.length && !r.mine) this.desk = { names: members.map(m => m.id).filter(id => id !== self), at: now }
     const jobs = members.flatMap(m => m.rows.filter(row => row.kind === 'job' && row.for === self))
     for (const m of members) {
@@ -323,6 +328,11 @@ export class Watch {
       : s.members.map(m => [m.id,[m.verdict?.kind ?? null,m.state,rowStates(m.rows),m.queue.pending]]))
     if (r.mine) {
       if (r.changed) { unchanged = owners.length - cursor.changed.size; s.mine = s.mine.filter(row => cursor.changed.has('mine/' + row.member)) }
+      if (r.only) {
+        const problemIds = new Set(s.members.filter(problem).map(m => m.id))
+        if (!s.members.some(m => m.id === this.d.agent) && problem(this.localMember())) problemIds.add(this.d.agent)
+        s.mine = s.mine.filter(row => problemIds.has(row.member))
+      }
       s.members = []
     } else {
       if (r.changed) { unchanged = s.members.length - cursor.changed.size; s.members = s.members.filter(m => cursor.changed.has(m.id)) }

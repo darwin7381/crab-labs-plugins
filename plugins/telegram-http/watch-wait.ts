@@ -32,6 +32,7 @@ const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.
 export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, conds: WaitCondition[], now: number, self: string, mine: boolean): Hit | null {
   if (m.stale && m.id !== self) return null
   const rows = liveRows(m,self,mine)
+  const watchingMember = !mine || rows.length > 0
   for (const { kind,seconds } of conds) {
     const hit = (row?: WatchRow): Hit => ({ member: m.id, cond: kind, row: row?.id, text: kind === 'done' ? row?.last_text : null })
     switch (kind) {
@@ -43,14 +44,14 @@ export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, 
         break
       }
       case 'changed':
-        if (!mine && previous && m.verdict?.kind !== previous.verdict?.kind) return hit()
+        if (watchingMember && previous && m.verdict?.kind !== previous.verdict?.kind) return hit()
         break
       case 'idle':
-        if (!mine && idle(m) && !m.running && !m.shells && !m.monitors && !rows.some(r => r.state === 'running') &&
+        if (watchingMember && idle(m) && !m.running && !m.shells && !m.monitors && !rows.some(r => r.state === 'running') &&
             (age(m.state_since,now) ?? (seconds ? -1 : 0)) >= seconds) return hit()
         break
       case 'stuck':
-        if (!mine && m.verdict?.level === 2 && (age(m.verdict.since,now) ?? -1) >= seconds) return hit()
+        if (watchingMember && m.verdict?.level === 2 && (age(m.verdict.since,now) ?? -1) >= seconds) return hit()
         break
       case 'quiet': {
         const row = rows.find(r => r.state === 'running' && (r.quiet_s ?? age(r.last_activity_at,now) ?? -1) >= seconds)
@@ -66,7 +67,7 @@ type Pause = (ms: number, signal: AbortSignal) => Promise<void>
 const pause: Pause = (ms,signal) => delay(ms,undefined,{signal})
 type Poll = { type: 'poll'; hit?: Hit; fallback?: boolean } | { type: 'snapshot' | 'final'; members: WatchMember[] }
 
-/** One outstanding upstream call per wait. A long poll for the runner never delays the two-second local read. */
+/** Keep the upstream long poll alive across local ticks. Bound the final state read by the same deadline. */
 export async function waitForWatch(watch: Watch, args: Record<string,unknown>, until: string | null, timeout: number,
   signal = new AbortController().signal, sleep: Pause = pause): Promise<{ code: number; text: string }> {
   const started = watch.now(), end = started + timeout * 1000, conds = conditions(until)
@@ -78,16 +79,38 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
   signal.throwIfAborted()
   signal.addEventListener('abort',stop,{ once: true })
   try {
-    const first = await watch.snapshot(query,controller.signal)
-    if (first.unknown.length) return { code: 3, text: first.unknown.map(unknownLine).join('\n') }
-    const remote = first.members.map(m => m.id).filter(id => id !== self)
-    const local = mine || first.members.some(m => m.id === self)
     const latest = new Map<string,WatchMember>()
     const check = (m: WatchMember) => {
       const found = evaluateWait(m,latest.get(m.id),conds,watch.now(),self,mine)
       latest.set(m.id,m)
       return found && { code: 0, text: hitLine(found) }
     }
+    const lookup = watch.snapshot(query,controller.signal)
+    let first: Awaited<typeof lookup> | undefined
+    // A quick child can finish while the roster request is in flight. Start its
+    // baseline and its two-second clock immediately, even if Onsen is offline.
+    if (mine && !r.who) {
+      const initial = check(watch.localMember())
+      if (initial) { void lookup.catch(() => {}); return initial }
+      while (!first && watch.now() < end) {
+        const timer = new AbortController()
+        try {
+          first = await Promise.race([lookup,sleep(Math.min(2000,end-watch.now()),AbortSignal.any([controller.signal,timer.signal])).then(() => undefined)])
+        } finally { timer.abort() }
+        if (!first) {
+          const hit = check(watch.localMember())
+          if (hit) return hit
+          if (watch.now() >= end) {
+            const lines = liveRows(latest.get(self)!,self,true).map(row => self + '　' + rowLine(row))
+            return { code: 2, text: lines.join('\n') || '自己交辦的工作：無。' }
+          }
+        }
+      }
+    }
+    first ??= await lookup
+    if (first.unknown.length) return { code: 3, text: first.unknown.map(unknownLine).join('\n') }
+    const remote = first.members.map(m => m.id).filter(id => id !== self)
+    const local = mine || first.members.some(m => m.id === self)
     if (local) { const hit = check(watch.localMember()); if (hit) return hit }
     for (const m of first.members.filter(m => m.id !== self)) { const hit = check(m); if (hit) return hit }
     let nextLocal = local ? watch.now() + 2000 : Infinity
@@ -113,12 +136,18 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       const member = clean(h.member,120), cond = clean(h.cond,60), row = clean(typeof h.row === 'string' ? h.row : h.row?.id,128)
       if (!member || !cond || !conds.some(c => c.kind === cond.split(':')[0]) || (!mine && !remote.includes(member))) return { type: 'poll' }
       const watched = latest.get(member)
-      if (mine && (!row || !watched?.rows.some(r => r.id === row && r.kind === 'job' && r.for === self))) {
-        // A job can be launched after the initial snapshot. Confirm its owner before exposing its text.
-        const updated = await refresh()
-        if (!updated.members.some(m => m.id === member && m.rows.some(r => r.id === row && r.kind === 'job' && r.for === self))) return { type: 'poll' }
+      if (mine) {
+        if (!row && ['done','quiet'].includes(cond.split(':')[0]!)) return { type: 'poll' }
+        const hasJob = (m?: WatchMember) => m?.rows.some(r => r.kind === 'job' && r.for === self && (!row || r.id === row))
+        if (!hasJob(watched)) {
+          // A job may have been launched since the initial snapshot.
+          const updated = await refresh()
+          if (!updated.members.some(m => m.id === member && hasJob(m))) return { type: 'poll' }
+        }
       }
-      return { type: 'poll', hit: { member, cond, row: watched?.reduced ? null : row, text: cond === 'done' && !watched?.reduced ? clean(h.text) : null } }
+      const showRow = mine || !watched?.reduced
+      return { type: 'poll', hit: { member, cond, row: showRow ? row : null, text: cond === 'done' && showRow ? clean(h.text) : null } }
+
     }
     while (watch.now() < end) {
       controller.signal.throwIfAborted()
@@ -149,11 +178,13 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       pending = undefined
       if (event.type === 'snapshot') {
         for (const m of event.members) { const hit = check(m); if (hit) return hit }
-        nextRemote = watch.now() + 10_000
+        nextRemote = fallback ? watch.now() + 10_000 : Math.max(lastPollEnd,watch.now())
       } else if (event.type === 'poll') {
         if (event.hit) return { code: 0, text: hitLine(event.hit) }
         fallback ||= !!event.fallback
-        nextRemote = fallback ? Math.min(end,now + 10_000) : Math.max(lastPollEnd,watch.now())
+        if (fallback) nextRemote = Math.min(end,now + 10_000)
+        else if (!finalStarted) pending = refresh() // compare across the gap between successive upstream polls
+        else nextRemote = end
       }
     }
     // Read at the deadline as well: a completion between polls wins over timeout.
