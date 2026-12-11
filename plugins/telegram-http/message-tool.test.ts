@@ -1,0 +1,112 @@
+import { expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { MessageTool } from './message-tool.ts'
+import { handoffPreview, peerPreview, savedHandoffPreview } from './lanes-digest.ts'
+import { laneToolsFor } from './lanes.ts'
+import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+import { startTgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const at = '2026-12-11T15:12:00.000Z'
+const body = '第二批對帳完成。\n兩筆差額已附在報表。'
+const call = { number: 37042, from: 'kairos', to: 'nestor', line: 'call', at, text: body }
+const output = 'kairos → nestor｜call｜' + at + '｜mesh 37042\n' + body
+function fixture(req?: (path: string) => Promise<{ status: number; json: any } | null>) {
+  const root = mkdtempSync(join(tmpdir(), 'message-'))
+  return { root, tool: new MessageTool('nestor', root, root, root, req) }
+}
+
+test('visible numbers address exactly the stored inbound call or mail, even while the old inbox item is still pending', async () => {
+  const paths: string[] = []
+  const { root, tool } = fixture(async p => { paths.push(p); return null })
+  writeFileSync(join(root, 'onsen-inbox.json'), JSON.stringify({ pending: [
+    { seq: 12, kind: 'peer_call', sender: 'kairos', at, refs: { btcc_msg_id: 37042 }, payload: { text: body, reply_to_id: 15 } },
+    { seq: 13, kind: 'peer_mail', sender: 'iris', at, payload: { mail_id: '206874', text: '來信全文' } },
+    { seq: 15, kind: 'person_message', sender: 'joey', payload: { msg_id: 15, text: '人員對話' } },
+  ] }))
+  for (const id of [37042, '37042', 'mesh 37042', 'mesh-37042', 'btcc_msg_id:37042']) expect(await tool.call({ id })).toBe(output)
+  for (const id of ['#206874', 'mail-206874', 206874]) expect(await tool.call({ id })).toBe(`iris → nestor｜mail｜${at}｜#206874\n來信全文`)
+  expect(paths).toEqual([])
+  expect(await tool.call({ id: 15 })).not.toContain('人員對話')
+  expect(paths).toEqual(['/v1/messages/15/full'])
+})
+
+test('a successful send and an opened letter retain their bodies for later reads, and colliding numbers require a line', async () => {
+  const { root, tool } = fixture()
+  tool.remember('call', 8, 'nestor', 'iris', 'a'.repeat(3500), at)
+  tool.mail('GET', '/api/mesh/mail/8?by=lane', {}, { status: 200, json: { id: 8, from: 'iris', to: 'nestor', created_at: at, body: '信件全文' } })
+  tool.mail('POST', '/api/mesh/mail/8/reply', { body: '回覆全文' }, { status: 200, json: { id: 9, stored: true } })
+  const restarted = new MessageTool('nestor', root, root, root)
+  expect(await restarted.call({ id: 8 })).toContain('請指定 mesh 8 或 mail-8')
+  expect(await restarted.call({ id: 'mesh 8' })).toContain('a'.repeat(3500))
+  expect(await restarted.call({ id: '#8' })).toContain('信件全文')
+  expect(await restarted.call({ id: '#9' })).toMatch(/nestor → iris.*\n回覆全文$/)
+  tool.item({ id: 'item-10', number: 15, member: 'nestor', from: 'iris', kind: 'mail', mail_id: '10', session_id: null,
+    state: 'waiting', reason: null, version: 1, updated_at: at, refs: [], payload: { body, text: '新信通知', sent_at: at } }, 'agent')
+  tool.received({ text: '新信通知', item_kind: 'peer_mail' }, 'iris', undefined, '10')
+  expect(await restarted.call({ id: '#10' })).toBe('iris → nestor｜mail｜' + at + '｜#10\n' + body)
+  tool.remember('call', 22, 'other', 'stranger', 'foreign')
+  expect(await restarted.call({ id: 22 })).not.toContain('foreign')
+})
+
+test('legacy run envelope and short outgoing ledger hit, a capped ledger preview and reply_to do not claim another message', async () => {
+  const { root, tool } = fixture()
+  mkdirSync(join(root, 'lanes'))
+  writeFileSync(join(root, 'lanes', 'state.jsonl'), JSON.stringify({ ts: at, rec: 'run', ev: { id: 'mesh-37042', btcc_msg_id: 37042, source: 'mesh', from: 'kairos', line: 'call', text: body } }) + '\n')
+  const sent = (id: number, text: string) => ({ ts: at, kind: 'action', lane: 'main', text: 'send_to_agent(call) → iris：' + text, refs: { line: 'call', btcc_msg_id: id, reply_to: 333 } })
+  writeFileSync(join(root, 'ledger.jsonl'), [sent(37043, '已收'), sent(37044, 'A'.repeat(300))].map(r => JSON.stringify(r)).join('\n') + '\n')
+  expect(await tool.call({ id: 37042 })).toBe(output)
+  expect(await tool.call({ id: 37043 })).toEndWith('\n已收')
+  expect(await tool.call({ id: 37044 })).not.toContain('AAAA')
+  expect(await tool.call({ id: 333 })).not.toContain('已收')
+})
+
+test('remote full text checks the number and line, with distinct denied, unknown and old-server replies', async () => {
+  let answer: { status: number; json: any } = { status: 200, json: { data: call } }
+  const paths: string[] = [], { tool } = fixture(async p => { paths.push(p); return answer })
+  expect(await tool.call({ id: 'mesh 37042' })).toBe(output)
+  expect(paths).toEqual(['/v1/messages/37042/full'])
+  expect(await tool.call({ id: '#37042' })).toContain('查無訊息')
+  expect(await tool.call({ id: 42 })).not.toContain(body)
+  answer = { status: 403, json: {} }
+  expect(await tool.call({ id: 99 })).toBe('你不是這一則的寄件人、收件人或他們的主管，讀不到全文。')
+  for (const json of [{ detail: 'Not Found' }, { error: { code: 'not_found', message: 'v1 沒有這個端點：/messages/99/full' } }]) {
+    answer = { status: 404, json }
+    expect(await tool.call({ id: 99 })).toContain('這個版本的 Onsen 還不能提供訊息全文')
+  }
+  answer = { status: 404, json: { error: { code: 'not_found', message: '查無此訊息' } } }
+  expect(await tool.call({ id: 99 })).toBe('查無訊息 99。')
+  const n = paths.length
+  for (const id of [0, '../42', '1e2', 'mesh 42A', Number.MAX_SAFE_INTEGER + 1]) expect(await tool.call({ id })).toContain('完整的訊息編號')
+  expect(paths).toHaveLength(n)
+})
+
+test('60,000 Unicode characters per part with exact remainder, and markers for new and persisted previews', async () => {
+  const { tool } = fixture()
+  const first = '字'.repeat(59_999) + '🙂', second = '🙂'.repeat(60_000)
+  tool.received({ msg_id: 37042, text: first + second + '尾' }, 'kairos', 37042)
+  expect(await tool.call({ id: 37042 })).toEndWith('\n' + first + '\n…（還有 60001 字，續讀：message(37042, part=2)）')
+  expect(await tool.call({ id: 37042, part: 2 })).toEndWith('\n' + second + '\n…（還有 1 字，續讀：message(37042, part=3)）')
+  expect(await tool.call({ id: 37042, part: 3 })).toEndWith('\n尾')
+  expect(await tool.call({ id: 37042, part: 4 })).toContain('共 3 部分')
+  for (const part of [-1, 0, 1.5, '2']) expect(await tool.call({ id: 37042, part })).toContain('整數')
+  expect(peerPreview('abcdef', 3, 37042, 'call')).toBe('abc…（全文：message(37042)）')
+  expect(peerPreview('abcdef', 3, 'mail-8', 'mail')).toBe('abc…（全文：message("mail-8")）')
+  const old = '12345〔後面還有 4 字，全文見 ledger_query(handoff="ho-abcd")〕'
+  expect(savedHandoffPreview(old, 3, 'ho-abcd')).toBe(handoffPreview('123456789', 3, 'ho-abcd'))
+  for (const kind of ['worker', 'fork', 'reflex', 'curator', 'synthesis', 'mail'] as const) expect(laneToolsFor(kind).some(t => t.name === 'message')).toBe(true)
+})
+
+test('the main MCP tool reads a local inbox original with Onsen recording off', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'message-main-')), api = startBotApiMock()
+  let daemon
+  try {
+    daemon = await startTgDaemon(api, root, 111, { LANES_AGENT: 'nestor', AGENT_INBOX_SELF: 'nestor', GENESIS_LANES: '0', ONSEN_RECORD: '0', ONSEN_BASE: 'http://127.0.0.1:1' })
+    const inbox = join(daemon.ws, '.agent-inbox-state')
+    const writer = new MessageTool('nestor', join(daemon.ws, '.lanes'), inbox, daemon.stateDir)
+    writer.remember('call', 37042, 'kairos', 'nestor', body, at)
+    expect((await (await daemon.client()).listTools()).tools.some(t => t.name === 'message')).toBe(true)
+    expect((await daemon.call('message', { id: 37042 })).text).toBe(output)
+  } finally { await daemon?.stop(); api.stop() }
+}, 20_000)

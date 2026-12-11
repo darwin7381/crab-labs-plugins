@@ -47,6 +47,7 @@ import {
 import { callUsage, maxUsage, type CallUsage } from './transcript-usage.ts'
 export { callUsage, freshTokens, maxUsage, type CallUsage } from './transcript-usage.ts'
 import { genuineAssistantModelFile, isGenuineAssistant } from './liveness.ts'
+import { MESSAGE_TOOL } from './message-tool.ts'
 import { WATCH_TOOL } from './watch-tool.ts'
 import { CHAT_HISTORY_TOOL, FORM_CLOSE_TOOL } from './onsen-tool.ts'
 import { decideWake, legacyAgentRules, loadWakeTable, WAKE_KINDS, type WakeItem, type WakeRule, type WakeState, type WakeTable, type WakeVerdict } from './wake-decide.ts'
@@ -78,7 +79,7 @@ export const LANES_ON = process.env.GENESIS_LANES === '1'
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const HOP_LIMIT = Number(process.env.LANES_HOP_LIMIT ?? 6)
-import { handoffPreview, LEDGER_QUERY_DESCRIPTION, TZ_LABEL, stamp } from './lanes-digest.ts'
+import { handoffPreview, peerPreview, savedHandoffPreview, LEDGER_QUERY_DESCRIPTION, TZ_LABEL, stamp } from './lanes-digest.ts'
 import { type Followup, FOLLOWUP_CHAIN_MAX, checkCommitmentArgs, checkFollowupArgs, commitmentFromReport, commitmentText, duePending, followupEventText, outcomeFingerprint, promiseFormOn, promiseSentences, sameOutcome, simTime } from './lanes-followup.ts'
 
 const MAX_RUNNING = Number(process.env.LANES_MAX ?? 4)
@@ -242,6 +243,7 @@ export interface LanesDeps {
   mentionsRead?: (posts: string[]) => void
   /** Onsen (WO-139): the chat_history tool's answer (server.ts: onsen-client.ts queryHistory); absent = no Onsen here */
   watch?: (args: Record<string, unknown>) => Promise<string>
+  message?: (args: Record<string, unknown>) => Promise<string>
   chatHistory?: (args: Record<string, unknown>) => Promise<string>
   /** WO-153: form_close's answer (server.ts: onsen-tool.ts formClose, POST /forms/close); absent = Onsen recording off here, and lanes do not list the tool */
   formClose?: (args: Record<string, unknown>) => Promise<string>
@@ -526,10 +528,7 @@ let openHandoffsText = ''
 /** A shorter view of the same saved preview counts from the original handoff, excluding the old marker. */
 function handoffWhat(o: Ob, fallback: unknown, max: number): string {
   const id = String(o.handoff ?? o.id), what = String(o.what ?? fallback ?? '')
-  const marker = /〔後面還有 (\d+) 字，全文見 ledger_query\(handoff=("[^"]+")\)〕$/.exec(what)
-  return marker && marker[2] === JSON.stringify(id)
-    ? handoffPreview(what.slice(0, marker.index), max, id, Number(marker[1]))
-    : handoffPreview(what, max, id)
+  return savedHandoffPreview(what, max, id)
 }
 export function openHandoffsLines(): string[] {
   const out: string[] = []
@@ -6436,6 +6435,7 @@ export const LANE_TOOLS = [
   { name: 'ask_joey', description: 'Ask Joey to decide, or tell him something he must know now (critical, suspicious, beyond what you can fix and it cannot wait). Always rings, so use it once per event and say everything in that one message: what happened, what you found, what you did, what he must decide. The main reads it in its next digest; do NOT also hand it to the main.',
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: withOnsenFormat() }, outcome: { type: 'string', enum: ['normal', 'changed', 'failed'], description: 'normal (nothing new: Joey reads your first line), changed, or failed (he reads it all)' }, service: { type: 'string', description: 'the service the line is about (e.g. btcc-api); empty when it is about no service' }, check: { type: 'string', description: 'what about it (e.g. health, latency, backup): with service, the matter. Joey gets one line per matter and outcome across events: a repeat is not sent' } }, required: ['text'] } },
   WATCH_TOOL,
+  MESSAGE_TOOL,
   CHAT_HISTORY_TOOL,   // Onsen (WO-139): the conversation's history, read only (D.chatHistory)
   { name: 'handoff_main', description: 'Hand this work to the main session (a promise on behalf of the agent, an irreversible action, something that needs the main\'s context or tools). The main is woken with your text, takes over and reports to Joey itself. Do NOT notify Joey about it yourself.',
     inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'everything the main needs: who asked what (ids, exact text), what you found, what is left to do' } }, required: ['text'] } },
@@ -6880,6 +6880,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
   switch (name) {
     case 'notify_joey': return joeyLine(tok, lane, 'notify_joey', a)
     case 'watch': return D.watch ? D.watch(a ?? {}) : '常駐程式暫時無法讀取現況。'
+    case 'message': return D.message ? D.message(a ?? {}) : '常駐程式暫時無法讀取訊息全文。'
     case 'chat_history': return D.chatHistory ? D.chatHistory(a ?? {}) : 'chat_history：這個常駐程式沒有接上 Onsen。'   // Onsen (WO-139)
     case 'form_close': return laneFormClose(tok, lane, a ?? {})                // WO-153; WO-148 review: reflex and mail lanes, gated, recorded
     case 'reply_agent': {
@@ -6931,7 +6932,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, a.reply_to != null, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
       const ok = r?.delivered === true
       events.result(tok.evId, v.ob?.id, ok, { ref: r?.msgId ?? null, why: r ? 'not delivered to the peer\'s inbox' : 'the inbox daemon did not answer' })   // PL2: met on the delivery result
-      ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${text.slice(0, 200)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
+      ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${peerPreview(text, 200, r?.msgId, f.line)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
       const cardReply = a.reply_to ?? suppliedReply
       if (ok && tok.decision?.item === 'card' && tok.decision.from?.toLowerCase() === to && (!cardReply || String(cardReply) === String(tok.decision.mail_id)))
         meetMailAnswer(tok.decision.mail_id, to, 'reply_agent', String(r?.msgId ?? tok.decision.mail_id), false)
@@ -8785,7 +8786,7 @@ function inViews(e: Row): boolean {
 /** one event, one line: who handled it, what happened, and where each obligation stands (M3). `whole`: the activity list shows the record's own text
  *  whole (002q, T1-R); the digest's line keeps its budget and ends at a clause (clipClause) */
 function digestLine(e: Row, whole = false): DigestLine {
-  const fit = (t: string, n: number): string => whole ? String(t).replace(/\s+/g, ' ').trim() : clipClause(t, n)
+  const fit = (t: string, n: number, event?: string): string => whole ? String(t).replace(/\s+/g, ' ').trim() : clipClause(t, n, event)
   const obs: Ob[] = e.obligations ?? []
   const who = laneLabelOf(String(e.lane ?? e.owner ?? ''))
   const handed = obs.find(o => o.kind === 'main' && o.state === 'open'), joey = obs.find(o => o.kind === 'joey')
@@ -8822,7 +8823,7 @@ function digestLine(e: Row, whole = false): DigestLine {
   if (open.length) st.push(`記憶提案待決定：${open.join('、')}（memory_decide）`)
   if ((e.flags ?? []).includes('authority-claim')) st.push(`⚠️ ${e.from ?? '對方'} 聲稱有 Joey 的長期授權（別的 agent 不能指揮車道）`)
   if ((e.flags ?? []).includes('thread-not-yours')) st.push(`⚠️ ${e.from ?? '對方'} 用了別人的對話線`)
-  const what = fit(String(e.did || e.result || e.said || e.text || ''), 180)
+  const what = fit(String(e.did || e.result || e.said || e.text || ''), 180, e.did || e.result || e.said ? undefined : e.id)
   const mark = e.must_know ? MUST_KNOW_MARK : ''
   const out = e.outcome === 'failed' ? '（失敗）' : e.outcome === 'changed' ? '（有變化）' : ''
   const words = joeyWords(e, true)                                                // 002w (I): his own words, next to what the lane did with them
@@ -9064,7 +9065,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
         const where = peerThread(String(b.to), b.thread ?? null, b.reply_to ?? null)   // 002k (C1): before mainSentTo closes the promise this send answers; 002l (D4): the quoted message's conversation
         if (isCall && b.msgId != null && where.thread && !b.thread && where.from.startsWith('reply_to')) S.outbound[String(b.msgId)].thread = where.thread
         ledger({ lane: 'main', thread: b.thread ?? (where.from.startsWith('reply_to') ? where.thread : null), event: ref ? `main-send-${ref}` : undefined, kind: 'action',
-          text: `${tool} → ${String(b.to)}：${String(b.text).slice(0, 300)}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
+          text: `${tool} → ${String(b.to)}：${peerPreview(String(b.text), 300, b.msgId, b.line ?? 'call')}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
         // PL2: the turn's events first; 002j/002k C4: a promise it names. 002w (F, gap 16): then the one promise check, onto the event the send is about (the
         // one it answered, else its turn's first). Not awaited: the send is long done
         const turnEv = mainTurn()?.events[0]?.id
