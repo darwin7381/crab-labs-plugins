@@ -8,13 +8,15 @@ export type LinkResult = 'linked' | 'relinked' | 'ok' | 'kept' | 'failed'
 
 /** link → target. Absent: made. A symlink to something else (an older checkout): replaced in one rename. A real file or directory there:
  *  left alone (someone installed their own). Never throws. */
-export function ensureCommandLink(target: string, link: string): LinkResult {
+export function ensureCommandLink(target: string, link: string, replace = true): LinkResult {
   try {
     let was: 'none' | 'other' = 'none'
     try {
       const st = lstatSync(link)
       if (!st.isSymbolicLink()) return 'kept'
       if (readlinkSync(link) === target) return 'ok'
+      // replace = false: a daemon run from a lab or a bench checkout makes the link when there is none, and never takes it from the fleet's
+      if (!replace) return 'kept'
       was = 'other'
     } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') return 'failed' }
     mkdirSync(dirname(link), { recursive: true })

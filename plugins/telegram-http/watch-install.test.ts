@@ -11,6 +11,8 @@ test('the command link is made, kept when right, replaced when it points at anot
   expect(ensureCommandLink(a, link)).toBe('linked')          // the directory did not exist either
   expect(readlinkSync(link)).toBe(a)
   expect(ensureCommandLink(a, link)).toBe('ok')
+  expect(ensureCommandLink(b, link, false)).toBe('kept')       // a lab checkout does not take the fleet's link
+  expect(readlinkSync(link)).toBe(a)
   expect(ensureCommandLink(b, link)).toBe('relinked')
   expect(readlinkSync(link)).toBe(b)
   const own = join(root, 'home', '.local', 'bin', 'mine')

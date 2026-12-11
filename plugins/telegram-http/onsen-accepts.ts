@@ -1,7 +1,8 @@
 import type { Observation } from './screen-status.ts'
 import { switchOn } from './fleet-config.ts'
 
-const names = ['work', 'rows.detail', 'rows.job', 'rows.shell', 'capabilities'] as const
+// verdict: accepted since Onsen 0.44.1, listed from 0.44.5; its own switch (ONSEN_VERDICT) had been default off like the others
+const names = ['verdict', 'work', 'rows.detail', 'rows.job', 'rows.shell', 'capabilities'] as const
 type Feature = typeof names[number]
 
 /** A blank machine setting follows the server. Keep the existing member lists as explicit overrides. */

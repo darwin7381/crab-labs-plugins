@@ -71,6 +71,7 @@ import { agentListArgs } from './session-finder.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents, openChildModels } from './background-agents.ts'
 import { ObservationAccepts } from './onsen-accepts.ts'
+import { ensureCommandLink } from './watch-install.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
 import { watchHttp } from './watch-http.ts'
@@ -4317,6 +4318,10 @@ const registry = new OnsenStatus.Registry({
 // The pin and the Stop gate share the same transcript cursor, including completion notices.
 const background = new BackgroundAgents()
 const watchAccepts = new ObservationAccepts()
+// `agent-watch` where an agent's Bash finds it (watch-install.ts): the watch tool's description tells agents to run it. Only the fleet's own
+// checkout (the marketplace clone every machine pulls) takes over an existing link.
+{ const linked = ensureCommandLink(join(import.meta.dir, 'bin', 'agent-watch'), join(homedir(), '.local', 'bin', 'agent-watch'), import.meta.dir.includes('/.claude/plugins/marketplaces/'))
+  if (linked !== 'ok') log(linked === 'failed' ? 'warn' : 'info', `agent-watch command link: ${linked}`) }
 const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt)
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
@@ -4754,7 +4759,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     const r = screenStatus ? screenStatus.record(v, f, true) : programRecord(v, f)
     updateWatchVerdict(r, f)
     const setting = liveSetting('ONSEN_VERDICT')
-    publishVerdict(r, localVerdict, setting === '1' || switchOn(setting, ONSEN_AGENT))
+    publishVerdict(r, localVerdict, watchAccepts.allows('verdict', setting, ONSEN_AGENT))   // unset: sent when the server lists it; 1 / a list: sent; 0: never
     const pub = r.view
     if (takeMode?.active) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.held() })
     localWatchRecord = r
