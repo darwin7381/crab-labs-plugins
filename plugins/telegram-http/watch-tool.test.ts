@@ -349,12 +349,12 @@ test('screen shell and monitor counts distinguish partial details and an unfinis
   expect(equal).toContain('背景指令 1'); expect(equal).not.toContain('個有明細'); expect(equal).not.toContain('監看')
 })
 
-test('peek_unavailable is printed immediately and opens no long poll', async () => {
+for (const error of ['peek_unavailable', {code: 'peek_unavailable'}]) test('peek_unavailable (' + typeof error + ') is printed immediately and opens no long poll', async () => {
   const paths: string[] = []
   const watch = new Watch({ agent: 'self', children: () => null, transcript: () => null, localStatus: () => ({}),
     request: async (method, path) => {
       paths.push(method + ' ' + path)
-      return method === 'POST' ? { status: 409, json: { error: { code: 'peek_unavailable' } } } :
+      return method === 'POST' ? { status: 409, json: { error, why: 'offline' } } :
         { status: 200, json: { data: { members: [{ id: 'peer', full: true }] } } }
     } })
   expect(await watch.call({ who: 'peer', minutes: 3 })).toContain('對方的常駐程式太舊／不在線，看不了最近幾分鐘')
@@ -372,7 +372,7 @@ test('mine with who receives the named member and a reduced commissioned row fro
     const u = new URL(req.url); calls.push(u.pathname + u.search)
     return Response.json({ data: { members: [
       { id: 'desk', full: true, state: 'idle', reported_at: at(1) },
-      { id: 'runner', reduced: true, status: { state: 'busy' }, reported_at: at(0), background: { agent_details: jobs } },
+      { agent: 'runner', state: 'busy', since: at(90), verdict: null, queue: { pending: 0 }, reported_s_ago: 0, background: { agent_details: jobs } },
       { id: 'nestor', full: true, background: { agent_details: [{ id: 'stale-remote', kind: 'job', for: 'nestor' }] } },
     ] } })
   } })
@@ -382,6 +382,7 @@ test('mine with who receives the named member and a reduced commissioned row fro
     const snap = await watch.snapshot({ who: ['desk','nestor'], mine: true })
     expect(calls).toEqual(['/v1/watch?who=desk%2Cnestor&mine=1'])
     expect(snap.members.map(m => m.id).sort()).toEqual(['desk','nestor','runner'])
+    expect(snap.members.find(m => m.id === 'runner')?.reduced).toBe(true)
     expect(snap.mine.map(r => r.id)).toEqual(['local-codex','work'])
     expect(snap.mine[1]).toMatchObject({ member: 'runner', kind: 'lane', for: 'nestor', title: '核對成交', state: 'finished',
       doing: 'Read', what: 'reports.csv', last_text: '交'.repeat(270), quiet_s: 10, parent: null })

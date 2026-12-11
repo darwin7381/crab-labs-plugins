@@ -24,8 +24,8 @@ export function timeoutSeconds(value: string | null) {
 
 type Hit = { member: string; cond: string; row?: string | null; text?: string | null }
 const terminal = (state: string) => ['finished','ended','stopped','done','completed','succeeded','failed','cancelled'].includes(state)
-const idle = (m: WatchMember) => (m.state === 'idle' || m.verdict?.kind === 'idle' && m.state === 'unknown')
-  && !m.running && !m.shells && !m.monitors && !m.shells_scanning && !m.rows.some(r => r.state === 'running')
+const idle = (m: WatchMember) => m.state === 'idle' && !m.running && !m.shells && !m.monitors && !m.tasks && !m.shells_scanning
+  && !m.rows.some(r => ['unknown','running','busy','paused','stuck','walled'].includes(r.state))
 const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.filter(r => r.for ? r.for === self : m.id === self) : m.rows
 
 function mineLines(m: WatchMember, self: string, now: number): string[] {

@@ -285,7 +285,9 @@ export class Watch {
         }
         members = rows.filter((row: any) => idOK(memberId(row)))
           .map((row: any) => memberView({ ...row, display_name: row.display_name ?? roster.get(memberId(row))?.[0],
-            history: row.history ?? (asked.length === 1 ? data.history : undefined) },now,quotaTextAllowed(self),false,r.mine ? self : undefined))
+            history: row.history ?? (asked.length === 1 ? data.history : undefined) },now,quotaTextAllowed(self),
+            // Fleet-core projects peers without an access flag. Full watch cards always carry sessions.
+            Object.hasOwn(row,'reported_s_ago') && !Array.isArray(row.sessions) && row.full !== true,r.mine ? self : undefined))
           .filter((m: WatchMember) => ids.has(m.id) || (!asked.length && !r.mine) || (r.mine && m.rows.some(row => row.for === self)))
         if (ids.has(self) && !members.some(m => m.id === self)) members.push(this.own(now))
       } else if (asked.some(n => n !== self) || result && result.status !== 200) {
@@ -383,7 +385,8 @@ export class Watch {
     try {
       const posted = await entry.opened
       if (posted?.status === 403) return forbidden(who)
-      if (posted?.status === 409 && posted.json?.error?.code === 'peek_unavailable') return '對方的常駐程式太舊／不在線，看不了最近幾分鐘'
+      const error = posted?.json?.error
+      if (posted?.status === 409 && (error?.code ?? error) === 'peek_unavailable') return '對方的常駐程式太舊／不在線，看不了最近幾分鐘'
       const id = payload(posted)?.id
       if (!posted || posted.status < 200 || posted.status >= 300 || !peekId(id)) return '無法向 ' + who + ' 取得步驟。'
       keep = true

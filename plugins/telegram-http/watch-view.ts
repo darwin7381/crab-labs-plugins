@@ -71,7 +71,7 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
     reported_at: reported, age_s, stale: age_s === null || age_s > 60, reduced, rows,
     running: reduced ? null : count(bg.agents) ?? (rows.length ? rows.filter(r => r.state === 'running' && (r.kind === 'subagent' || r.kind === 'lane')).length : null),
     shells_scanning: !reduced && raw.shells_scanning === true, shells_history_limited: !reduced && raw.shells_history_limited === true,
-    shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors),
+    shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors), tasks: reduced ? null : count(bg.tasks),
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
       items: (reduced ? [] : list(q.items)).map(i => ({ at: stamp(i.at), from: clean(i.from,120), kind: clean(i.kind,32), preview: clean(i.preview,80) }))
         .sort((a,b) => oldestFirst(a.at,b.at)).slice(0,5) },

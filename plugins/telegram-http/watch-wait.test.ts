@@ -233,11 +233,14 @@ test('mine wait sends only the explicit who and scans owned rows when the old wa
 test('an idle main with a running child, shell or monitor cannot satisfy a rowless done or idle', () => {
   const view = (state: string, background: any) => memberView({ id: 'remote', state, reported_at: iso(epoch), background }, epoch, false)
   const busy = view('busy',{}), idle = view('idle',{})
-  for (const b of [{ agents: 1 }, { shells: 1 }, { monitors: 1 }, { agents: 0, agent_details: [{ id: 'w', kind: 'job', state: 'running' }] }]) {
+  const rows = [undefined,'running','busy','paused','stuck','walled'].map(state => ({ agents: 0, agent_details: [{ id: 'w', kind: 'job', state }] }))
+  for (const b of [{ agents: 1 }, { shells: 1 }, { monitors: 1 }, { tasks: 1 }, ...rows]) {
     const held = view('idle',b)
     expect(evaluateWait(held,busy,conditions('done,idle'),epoch,'self',false)).toBeNull()
     expect(evaluateWait(idle,held,conditions('done'),epoch,'self',false)?.cond).toBe('done')
   }
+  const unknown = memberView({ id: 'remote', verdict: { kind: 'idle' }, reported_at: iso(epoch) },epoch,false)
+  expect(evaluateWait(unknown,busy,conditions('done,idle'),epoch,'self',false)).toBeNull()
 })
 
 test('a 200 wait owns every remote decision including the initial condition and the final snapshot after the 25-second boundary', async () => {
