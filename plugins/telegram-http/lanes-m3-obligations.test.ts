@@ -1277,7 +1277,7 @@ test('WO-227 #3: the 22:48Z handoff at a usage wall promises no 07:18 reply; rea
   try {
     mainWalled = true
     await call(p.tok, 'handoff_main', { text: '12-10 22:48Z，交給主線決定。' })
-    expect(mesh.at(-1).text).toContain('主線目前受用量或帳號限制')
+    expect(mesh.at(-1).text).toContain('主線現在收不到東西，能收了才會處理。')
     expect(mesh.at(-1).text).not.toMatch(/\d{1,2}:\d{2} 前/)
     expect(L.handoverBrief(2)).toContain('待回覆 eve')
     expect(L.activityList(undefined)).toContain('主線接手回覆 eve')
@@ -1290,4 +1290,23 @@ test('WO-227 #3: the 22:48Z handoff at a usage wall promises no 07:18 reply; rea
     expect(L.ledgerQueryTool({ kind: 'commitment', text: '核對部位' })).toContain(id)
     expect(await L.callMainTool('commitment_done', { commitment_id: id }, sid)).toContain('marked done')
   } finally { mainWalled = false; L.__setMainConnected(null); await end(p.lane) }
+})
+
+test.each(['eve', 'adam'])('only the reader listed in %s can receive a detailed handoff', async granted => {
+  const original = process.env.QUOTA_TEXT_AGENTS
+  const p = await start(mk('eve', '請主線確認交接'))
+  try {
+    mainWalled = true
+    process.env.QUOTA_TEXT_AGENTS = granted
+    const reply = await call(p.tok, 'handoff_main', { text: '請主線確認。' })
+    const status = granted === 'eve' ? '主線目前受用量或帳號限制，恢復後才能處理。' : '主線現在收不到東西，能收了才會處理。'
+    expect(mesh.at(-1)).toMatchObject({ to: 'eve', text: `這件事已經交給 adam 的主線。${status}` })
+    expect(reply).toContain('The router told eve')
+    expect(reply).not.toContain('受用量或帳號限制')
+  } finally {
+    if (original === undefined) delete process.env.QUOTA_TEXT_AGENTS
+    else process.env.QUOTA_TEXT_AGENTS = original
+    mainWalled = false
+    await end(p.lane)
+  }
 })

@@ -138,9 +138,9 @@ test('decision 2 (13:46Z): the 此刻 line and the same-matter gate read statusO
   expect(L.mainTurnNow()).not.toBeNull()
   member = 'compacting'; expect(L.mainNowLine()).toBe('主線：正在壓縮對話，壓完才收得到東西。')
   member = 'offline'; expect(L.mainNowLine()).toBe('主線：不在線。交給它的事會留著，等它回來。'); expect(L.mainTurnNow()).toBeNull()
-  member = 'walled'; expect(L.mainNowLine()).toBe('主線：撞上限，解除前收不到東西。')
+  member = 'walled'; expect(L.mainNowLine()).toBe('主線：現在收不到東西。')
   // the words for the states the stand-in above does not make
-  expect(L.mainNowWords({ state: 'busy', detail: { walled: { until: '2026-11-25T15:30:00.000Z' } } })).toMatch(/^主線：撞上限，\d\d:\d\d 前收不到東西。$/)
+  expect(L.mainNowWords({ state: 'busy', detail: { walled: { until: '2026-11-25T15:30:00.000Z' } } })).toBe('主線：現在收不到東西。')
   expect(L.mainNowWords({ state: 'waiting', detail: { waitingFor: 'permission prompt' } })).toBe('主線：停在一個選單上等 Joey 按（permission prompt）。交給它的事要等 Joey 按了才會看到。')
   expect(L.mainNowWords({ state: 'stuck', detail: { threshold_s: 600 }, last_activity_at: new Date(Date.now() - 12 * 60_000).toISOString() }))
     .toBe('主線：回合開著，但 12 分鐘 沒有任何動靜，可能卡住了。交給它的事不一定會被看到。')
@@ -150,6 +150,30 @@ test('decision 2 (13:46Z): the 此刻 line and the same-matter gate read statusO
   try { member = 'idle'; expect(L.mainNowLine()).toMatch(/^主線：回合中/) } finally { process.env.LANES_WAKE_DECIDE = `someone-else,${AGENT}` }
   member = 'idle'
   await idle()
+})
+
+test('the lane reader controls quota wording from M2, a wall with no reset, and an account menu', async () => {
+  const prevGrant = process.env.QUOTA_TEXT_AGENTS, prevWake = process.env.LANES_WAKE_DECIDE
+  const { id, state, wall_since } = L.__main().currentGen()!
+  try {
+    process.env.LANES_WAKE_DECIDE = ''
+    L.__journal().write('main', id, 'walled', { wall_since: '2026-11-25T15:30:00Z' })
+    for (const granted of [false, true]) {
+      process.env.QUOTA_TEXT_AGENTS = granted ? AGENT : 'another-agent'
+      expect(L.mainNowLine()).toBe(granted ? '主線：暫時不能用模型（自 23:30 起）' : '主線：現在收不到東西。')
+      expect(L.mainNowWords({ state: 'walled' })).toBe(granted ? '主線：撞上限，解除前收不到東西。' : '主線：現在收不到東西。')
+      for (const waitingFor of ['usage_limit_options', 'login']) {
+        expect(L.mainNowWords({ state: 'waiting', detail: { waitingFor } })).toBe(granted
+          ? `主線：停在一個選單上等 Joey 按（${waitingFor}）。交給它的事要等 Joey 按了才會看到。` : '主線：現在收不到東西。')
+      }
+    }
+  } finally {
+    L.__journal().write('main', id, state, { wall_since: wall_since ?? null })
+    if (prevGrant === undefined) delete process.env.QUOTA_TEXT_AGENTS
+    else process.env.QUOTA_TEXT_AGENTS = prevGrant
+    if (prevWake === undefined) delete process.env.LANES_WAKE_DECIDE
+    else process.env.LANES_WAKE_DECIDE = prevWake
+  }
 })
 
 test('no status computed here (Onsen step 3 off): the old path decides, decided_by old', async () => {

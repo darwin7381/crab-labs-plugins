@@ -22,6 +22,7 @@
  * (main writes), run/ (per-run MCP configs, stderr).
  */
 import { warnSend } from './outbound-log.ts'
+import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
 import { queueDetails, queueItem, type ObservationQueue } from './onsen-queue.ts'
 import { Journal, type Row } from './lanes-state.ts'
@@ -45,7 +46,7 @@ import {
 } from './lanes-boundary.ts'
 import { callUsage, maxUsage, type CallUsage } from './transcript-usage.ts'
 export { callUsage, freshTokens, maxUsage, type CallUsage } from './transcript-usage.ts'
-import { genuineAssistantModelFile } from './liveness.ts'
+import { genuineAssistantModelFile, isGenuineAssistant } from './liveness.ts'
 import { WATCH_TOOL } from './watch-tool.ts'
 import { CHAT_HISTORY_TOOL, FORM_CLOSE_TOOL } from './onsen-tool.ts'
 import { decideWake, legacyAgentRules, loadWakeTable, WAKE_KINDS, type WakeItem, type WakeRule, type WakeState, type WakeTable, type WakeVerdict } from './wake-decide.ts'
@@ -4799,6 +4800,7 @@ export function mainTurnNow(): { doing: string; prompt: string | null; from: 'tu
     return g ? { ...doingNow(g, MAIN_SAME_DOING_MAX), prompt: g.prompt_id ? String(g.prompt_id) : null } : { doing: '', prompt: null, from: 'turn' }
   } catch { return null }
 }
+const MAIN_NOT_RECEIVING = '主線：現在收不到東西。'
 export function mainNowLine(): string {
   const g = main?.currentGen()
   // WO-157 (Chiron 13:46Z, 2; his words, mesh-12112): with LANES_WAKE_DECIDE on, the state is statusOf's (the value Onsen gets), one line per state.
@@ -4812,7 +4814,10 @@ export function mainNowLine(): string {
     const parts = [...(at ? [`自 ${hhmm(at)} 起`] : []), ...(doing ? [`在處理：${doing}`] : [])]
     return `主線：回合中${parts.length ? `（${parts.join('，')}）` : ''}`
   }
-  if (ph === 'walled') return `主線：暫時不能用模型${g!.wall_since ? `（自 ${hhmm(String(g!.wall_since))} 起）` : ''}`
+  if (ph === 'walled') {
+    if (!quotaTextAllowed(D?.agent)) return MAIN_NOT_RECEIVING
+    return `主線：暫時不能用模型${g!.wall_since ? `（自 ${hhmm(String(g!.wall_since))} 起）` : ''}`
+  }
   return ph === 'starting' ? '主線：正在啟動' : '主線：目前沒有在跑'
 }
 /** WO-157: Chiron's 此刻 line for each of statusOf's seven states (mesh-12112, verbatim; nothing added) */
@@ -4822,11 +4827,15 @@ export function mainNowWords(v: { state: string; detail?: Record<string, unknown
   if (st === 'idle' && d.dialog_open) return '主線：停在一個選單上等 Joey 按（dialog open）。交給它的事要等 Joey 按了才會看到。'
   if (st === 'idle') return '主線：閒置。交給它的事馬上會看到。'
   if (st === 'walled') {
+    if (!quotaTextAllowed(D?.agent)) return MAIN_NOT_RECEIVING
     const until = typeof d.walled?.until === 'string' && !Number.isNaN(Date.parse(d.walled.until)) ? hhmm(d.walled.until) : null
     return until ? `主線：撞上限，${until} 前收不到東西。` : '主線：撞上限，解除前收不到東西。'
   }
   if (st === 'compacting') return '主線：正在壓縮對話，壓完才收得到東西。'
-  if (st === 'waiting') return `主線：停在一個選單上等 Joey 按${d.waitingFor ? `（${d.waitingFor}）` : ''}。交給它的事要等 Joey 按了才會看到。`
+  if (st === 'waiting') {
+    if ((d.waitingFor === 'usage_limit_options' || d.waitingFor === 'login') && !quotaTextAllowed(D?.agent)) return MAIN_NOT_RECEIVING
+    return `主線：停在一個選單上等 Joey 按${d.waitingFor ? `（${d.waitingFor}）` : ''}。交給它的事要等 Joey 按了才會看到。`
+  }
   if (st === 'stuck') {
     const t = v.last_activity_at ? Date.parse(v.last_activity_at) : NaN
     const mins = Number.isFinite(t) ? Math.max(1, Math.round((Date.now() - t) / 60_000)) : Math.max(1, Math.round((Number(d.threshold_s) || 600) / 60))
@@ -5418,6 +5427,7 @@ function startRun(it: QItem, acquired = false): void {
   let result = '', sessionSeen = '', buf = ''
   let resultJson: any = null                                           // M5: the run's own result record; its exit reason is read from it
   let lastText = ''
+  let lastModelText = ''
   let budgetStop: { total: number; at: number } | null = null          // 002k (H11): this run was stopped by the thread budget, in the run
   let warnedTurns = false, warnedBudget = false                        // 002l (D8, N4): the limit notices of this run
   let resultUsage: any = null                                           // 002m (L6CEH1): the run's own totals, from its result event
@@ -5459,7 +5469,10 @@ function startRun(it: QItem, acquired = false): void {
               pendingRec()
             }
           }
-          else if (c?.type === 'text' && String(c.text ?? '').trim()) lastText = String(c.text)
+          else if (c?.type === 'text' && String(c.text ?? '').trim()) {
+            lastText = String(c.text)
+            if (!j.error && isGenuineAssistant(j)) lastModelText = lastText
+          }
         }
         if (!budgetStop && THREAD_BUDGET > 0) {                          // 002k (H11): the budget is checked after every assistant turn, not only before the run
           let sofar = 0
@@ -5584,9 +5597,13 @@ function startRun(it: QItem, acquired = false): void {
     D.log('info', `lanes: exit ${runId} ${reason} code=${code}${signal ? ' signal=' + signal : ''} calls=${usage.size} in=${tin} out=${tout} closers=${closers.join(',') || '(none)'}`)
     endRun(it, reason, { exit_code: code, signal: signal ?? null, run: runId, tokens: { in: tin, out: tout, fresh: tfresh, calls: usage.size }, budget: budgetOf(lane.thread) })
     // what the run reached, as each reason records it; what follows is decided in ONE place (runEnded, 002w A)
-    const last = (lastText || result).replace(/\s+/g, ' ').trim()
+    // A lane closed during an account refusal can hand its unfinished work straight to the main or synthesis lane.
+    // Keep genuine progress in that handoff. The close record and Joey's notice still have the original provider text.
+    const hideError = resultJson?.is_error && [401, 402, 403, 429].includes(Number(resultJson.api_error_status)) && !quotaTextAllowed(D.agent)
+    const finalText = hideError ? lastModelText : result
+    const last = (hideError ? lastModelText : lastText || result).replace(/\s+/g, ' ').trim()
     let said = reason === 'closed' ? `${lane.id} 在執行中被關閉（${laneLabel(lane)}）${last ? `，最後寫的是：${last.slice(0, 300)}` : ''}`
-      : `${lane.id} 這一趟結束了${result ? `，最後寫的是：${result.replace(/\s+/g, ' ').slice(0, 300)}` : ''}`
+      : `${lane.id} 這一趟結束了${finalText ? `，最後寫的是：${finalText.replace(/\s+/g, ' ').slice(0, 300)}` : ''}`
     let reached = last.slice(0, 900)
     if (reason === 'budget' || reason === 'cap_turns' || reason === 'cap_usd') {
       // 002k (H11): a cap or the thread budget is a stop, not a failure to retry. 002l (D8): the partial keeps the last tool results too
@@ -6180,9 +6197,10 @@ export const __runSteer = (laneId: string, ev: InEvent): void => { const r = run
 /** tests only (002w A): the event set of the run going on in this lane (its event, what rides in it, Joey's messages steered into it) */
 export const __runEvents = (laneId: string): string[] => { const r = running.get(laneId); return r ? runEventIds(r.tok) : [] }
 const laneMeshSend = (b: unknown): Promise<any> => meshSendHook ? meshSendHook(b) : inboxPost('/lanes/send', b)
-export function interimText(): string {
+export function interimText(peer?: string, walled = main.wallDelivery().active): string {
   const card = focusText()
-  const status = main.wallDelivery().active ? '主線目前受用量或帳號限制，恢復後才能處理。' : '由主線接手處理。'
+  const status = !walled ? '由主線接手處理。' : quotaTextAllowed(peer)
+    ? '主線目前受用量或帳號限制，恢復後才能處理。' : '主線現在收不到東西，能收了才會處理。'
   return `這件事已經交給 ${D.agent} 的主線。${status}`
     + (card ? `主線目前的焦點卡：「${card.replace(/\s+/g, ' ').slice(0, 300)}」` : '')   // 002r (B09): what the main is busy with and until when, in the router's own line
 }
@@ -6192,7 +6210,7 @@ export function interimText(): string {
 function hopDelivered(th: Thread | undefined, hop: number, r: any): void {
   if (th && r?.delivered === true && hop > (th.hops ?? 0)) { th.hops = hop; saveState() }
 }
-async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: number): Promise<{ to: string; text: string } | null> {
+async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: number): Promise<{ to: string; receipt: string } | null> {
   const ev = queue.get(tok.evId)?.ev
   const answer = (events.get(tok.evId)?.obligations ?? []).find((o: Ob) => o.kind === 'peer' && o.level === 'answer' && o.state === 'handed' && (o.owner ?? 'lane') === 'lane') as Ob | undefined
   if (!ev || !answer) return null                                       // only an event that owes a peer an answer
@@ -6201,7 +6219,8 @@ async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: numbe
   const hop = (th?.hops ?? 0) + 1
   if (!outboundGate(th, hop, false, ev, lane.id).ok) return null           // 002w (C): past the limit the conversation is stopped (stopThread), not skipped silently
   const due = dueAt ?? Date.now() + PROMISE_MIN * 60_000                  // WO-128: a card that can wait: the main answers by the card's deadline
-  const text = interimText()
+  const walled = main.wallDelivery().active
+  const text = interimText(from, walled)
   if (th) { th.last = nowIso(); if (!th.peer) th.peer = from }
   // WO-140 (Chiron): the interim owes the peer nothing (the main's answer comes later): it goes out no_reply, so the peer's end-of-turn check asks for no answer
   // WO-157 (decision 1): a notice of the daemon's own, marked by its sender: the receiver records it, wakes nobody (urgency silent; the text unchanged)
@@ -6217,7 +6236,10 @@ async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: numbe
     text: `交接通知 → ${from}（${r?.delivered === true ? '已送出' : '沒送出'}）：${text}`,
     refs: { from: 'handoff-interim', handoff: hid, obligation: answer.id, delivered: r?.delivered === true, btcc_msg_id: r?.msgId ?? null } })
   saveState()
-  return r?.delivered === true ? { to: from, text } : null
+  if (r?.delivered !== true) return null
+  // The peer and the calling lane can have different grants. Only quote a wall notice back to a permitted lane.
+  const receipt = walled && !quotaTextAllowed(D.agent) ? `The router told ${from} about the handoff.` : `The router told ${from}: "${text}"`
+  return { to: from, receipt }
 }
 // 002k (C4, 002j group C): a main send answers a promise only when it says so: its thread is the promise's thread, or it quotes the peer's request or the
 // router's interim message (reply_to), or, when neither matches, Jev chooses among the OPEN promises of that peer by their texts (model aid; "none" is an
@@ -7047,7 +7069,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, mail_id: m, main_phase: main?.mainPhase() ?? null, defer: true })
         let told = ''
-        try { const t = await interimToPeer(lane, tok, hid, dueMs); if (t) told = ` The router told ${t.to}: "${t.text}"` } catch (e) { D.log('warn', `lanes: interim reply failed: ${e}`) }
+        try { const t = await interimToPeer(lane, tok, hid, dueMs); if (t) told = ` ${t.receipt}` } catch (e) { D.log('warn', `lanes: interim reply failed: ${e}`) }
         return `${String(r.text ?? '')} It can wait: the main is not woken for it (hand-over ${hid} waits in its mailbox). The main sees it the next time it is woken (its digest lists `
           + 'what waits on its decision) and is woken alone shortly before the deadline; the decision comes back to this thread as a new run, which finishes the matter and tells Joey. '
           + `Do not tell Joey about it now; close this run with receipt.${told}`
@@ -7060,7 +7082,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, mail_id: m, main_phase: main?.mainPhase() ?? null,
         ...(crit ? { urgent_by: 'critical' } : {}) })
       let told = ''
-      try { const t = await interimToPeer(lane, tok, hid); if (t) told = ` The router told ${t.to}: "${t.text}"` } catch (e) { D.log('warn', `lanes: interim reply failed: ${e}`) }
+      try { const t = await interimToPeer(lane, tok, hid); if (t) told = ` ${t.receipt}` } catch (e) { D.log('warn', `lanes: interim reply failed: ${e}`) }
       return `${String(r.text ?? '')} The main was woken with your card${critNote} (hand-over ${hid}). It answers once with mailbox_decide; the decision comes back to this thread as a new run, which finishes the matter and tells Joey. `
         + `Do not tell Joey about it now; close this run with receipt.${told}`
     }
@@ -7200,7 +7222,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       // 002j: when another agent is waiting for this, the router tells it who decides and by when (fixed words, the router's own line); the answer is
       // the main's, with a due time (002q: the lane's own reply to the peer stays its own)
       let told = ''
-      try { const t = await interimToPeer(lane, tok, hid); if (t) told = ` The router told ${t.to}: "${t.text}" The answer is the main's now. You may still tell ${t.to} your own part (what you are doing, by when) with reply_agent, once; do not answer for the main.` } catch (e) { D.log('warn', `lanes: interim reply failed: ${e}`) }
+      try { const t = await interimToPeer(lane, tok, hid); if (t) told = ` ${t.receipt} The answer is the main's now. You may still tell ${t.to} your own part (what you are doing, by when) with reply_agent, once; do not answer for the main.` } catch (e) { D.log('warn', `lanes: interim reply failed: ${e}`) }
       return 'handed to the main: it gets your text, takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.' + told
     }
     case 'receipt': {

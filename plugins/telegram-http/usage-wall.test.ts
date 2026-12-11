@@ -153,7 +153,7 @@ describe('alerts: two per episode', () => {
     expect(c('ok_turn')).toBe('✅ nestor 用量上限解除（09:05，恢復回應）。')
     expect(c('probe_after_switch')).toContain('換帳號')
     expect(c('probe_retry')).toContain('重試通了')
-    expect(enterText({ ...base, text: null, kind: 'weekly' })).toContain('用量上限（weekly）')
+    expect(enterText({ ...base, text: null, kind: 'weekly' })).toBe('⚠️ 系統警告（claude TUI 自身輸出，非 AI 回覆）\n用量上限（weekly）\n(usage-wall nestor)')
   })
 })
 

@@ -34,13 +34,14 @@ export function parseFleetConfig(text: string): Record<string, string> {
   return out
 }
 
-/** Copy the file's values into env without overriding anything already set. Returns the keys applied. */
+/** Copy startup settings into env without overriding anything already set. Returns the keys applied. */
 export function applyFleetConfig(path: string, env: NodeJS.ProcessEnv = process.env): string[] {
   let text: string
   try { text = readFileSync(path, 'utf8') } catch { return [] }
   const applied: string[] = []
   for (const [k, v] of Object.entries(parseFleetConfig(text))) {
-    if (env[k] !== undefined) continue
+    // This grant is read at delivery. Do not let a child daemon inherit an obsolete file value as an env override.
+    if (k === 'QUOTA_TEXT_AGENTS' || env[k] !== undefined) continue
     env[k] = v
     applied.push(k)
   }
@@ -50,3 +51,19 @@ export function applyFleetConfig(path: string, env: NodeJS.ProcessEnv = process.
 export const FLEET_CONFIG_PATH = process.env.CRAB_LABS_PLUGINS_ENV
   ?? join(homedir(), '.config', 'crab-labs-plugins', 'env')
 export const fleetConfigApplied = applyFleetConfig(FLEET_CONFIG_PATH)
+
+/** A comma list of agent names or `*`; unset or empty = off. */
+export function switchOn(value: string | undefined, agent: string): boolean {
+  const list = String(value ?? '').split(',').map(x => x.trim()).filter(Boolean)
+  return list.includes('*') || list.includes(agent)
+}
+
+/** Joey's grant belongs to the agent reading the text. A file edit takes effect on the next delivery. */
+export function quotaTextAllowed(reader?: string): boolean {
+  if (!reader) return false
+  let value = process.env.QUOTA_TEXT_AGENTS
+  if (value === undefined) {
+    try { value = parseFleetConfig(readFileSync(FLEET_CONFIG_PATH, 'utf8')).QUOTA_TEXT_AGENTS } catch { return false }
+  }
+  return switchOn(value, reader)
+}
