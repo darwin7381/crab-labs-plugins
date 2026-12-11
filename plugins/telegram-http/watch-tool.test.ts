@@ -80,7 +80,7 @@ test('legacy 404 uses the desk and the public roster, checking status authority 
   const watch = new Watch({ ...options, request: async (_,p) => {
     requests.push(p)
     if (p.startsWith('/v1/watch')) return missing
-    if (p === '/v1/members') return ok({ items: [card,peer] })
+    if (p === '/v1/members?limit=100') return ok({ items: [card,peer] })
     if (p === '/v1/members/themis') return ok({ data: card })
     if (p === '/status?agent=*') return ok({ agents: members })
     if (p.includes('history=')) return ok({ agents: [{ ...members[2], history: [{ at: at(100), state: 'busy' }] }] })
@@ -94,6 +94,37 @@ test('legacy 404 uses the desk and the public roster, checking status authority 
   expect(await watch.call({ who: 'themis', since: '2h' })).toContain(at(100))
   expect(requests.some(p => p.includes('since=2026-12-11T06'))).toBe(true)
   expect(requests).not.toContain('/v1/members/peer')
+})
+test('legacy: a name on a later page of the member list is found, and a member the list does not carry is read from its own card', async () => {
+  const requests: string[] = []
+  const row = (name: string, display_name: string) => ({ name, display_name, status: { rollup: { activity: 'running' }, queue: { pending: 2 }, reported_at: at(5) } })
+  const watch = new Watch({ ...options, request: async (_,p) => {
+    requests.push(p)
+    if (p.startsWith('/v1/watch')) return missing
+    if (p === '/v1/members?limit=100') return ok({ items: [row('alpha','甲')], next_cursor: 'c2' })
+    if (p === '/v1/members?limit=100&cursor=c2') return ok({ items: [row('zeta','乙')], next_cursor: null })
+    if (p === '/v1/members/ghost') return ok({ data: row('ghost','丙') })
+    return { status: 403, json: {} }
+  } })
+  const later = await watch.call({ who: '乙' })
+  expect(later).toContain('zeta')
+  expect(later).not.toContain('狀態未明')
+  expect(later).toContain('0 位要看')
+  expect(requests).toContain('/v1/members?limit=100&cursor=c2')
+  expect(requests).not.toContain('/v1/members/zeta')
+  const unlisted = JSON.parse(await watch.call({ who: 'ghost', format: 'json' }))
+  expect(unlisted.unknown).toEqual([{ asked: 'ghost', close: [] }])
+  // the organisation chart knows 「丙」 is ghost: asked by that name, its own card is read; private fields stay out (not a reader)
+  const dir = mkdtempSync(join(tmpdir(), 'org-')), before = process.env.ORG_CHART_PATH
+  writeFileSync(join(dir, 'ORG-CHART.md'), '| **丙**（mesh id `ghost`） | x |\n')
+  process.env.ORG_CHART_PATH = join(dir, 'ORG-CHART.md')
+  try {
+    const named = await watch.call({ who: '丙' })
+    expect(named).toContain('ghost')
+    expect(named).not.toContain('狀態未明')
+    expect(named).toContain('佇列 2')
+    expect(requests).toContain('/v1/members/ghost')
+  } finally { if (before === undefined) delete process.env.ORG_CHART_PATH; else process.env.ORG_CHART_PATH = before }
 })
 test('404 and a forbidden wildcard fall back to self; an unconnected daemon reads local children', async () => {
   const requests: string[] = []

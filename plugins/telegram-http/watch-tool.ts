@@ -202,8 +202,16 @@ export class Watch {
     const area = await this.get('/status?agent=*',signal)
     if (area && ![200,403].includes(area.status)) throw new WatchError('無法取得區域成員。',503)
     const areaRows: any[] = area?.status === 200 ? payload(area)?.agents ?? [] : []
-    const cards = asked.length || r.mine ? await this.get('/v1/members',signal) : null
-    const publicRows: any[] = cards?.status === 200 ? payload(cards)?.items ?? [] : []
+    // the member list is paged (50 a page): a name on a later page was not found, and its member read as 「狀態未明」
+    const publicRows: any[] = []
+    if (asked.length || r.mine) for (let cursor = '', pages = 0; pages < 10; pages++) {
+      const cards = await this.get('/v1/members?limit=100' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''),signal)
+      if (cards?.status !== 200) break
+      const page = payload(cards)
+      if (Array.isArray(page?.items)) publicRows.push(...page.items)
+      if (typeof page?.next_cursor !== 'string' || !page.next_cursor || page.next_cursor === cursor) break
+      cursor = page.next_cursor
+    }
     const roster = rosterOf([...areaRows,...publicRows],null,this.d.agent)
     const unknown: UnknownName[] = []
     const ids = new Set<string>()
@@ -226,8 +234,10 @@ export class Watch {
       const status = !raw || hist ? await this.get('/status?agent=' + encodeURIComponent(id) + hist,signal) : null
       raw = payload(status)?.agents?.find((row: any) => memberId(row) === id) ?? raw
       const full = id === this.d.agent || !!raw && status?.status !== 403
-      const card = publicRows.find(row => memberId(row) === id)
+      let card = publicRows.find(row => memberId(row) === id)
       const detail = (r.detail || r.mine || r.target || r.changed || !raw) && full ? await this.get('/v1/members/' + encodeURIComponent(id),signal) : null
+      // a named member the list did not carry (the organisation chart knew the name): its own card, read as a peer reads it
+      if (!card && !raw && !detail) { const one = await this.get('/v1/members/' + encodeURIComponent(id),signal); if (one?.status === 200) card = payload(one) }
       const view = detail?.status === 200 ? payload(detail) : card
       if (!raw && !view && id === this.d.agent) return this.own(this.now())
       const m = memberView({ ...view, ...raw, agent: id, status: { ...raw, ...view?.status }, history: raw?.history },
