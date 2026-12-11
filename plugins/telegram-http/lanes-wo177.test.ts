@@ -109,6 +109,27 @@ test('一 a /model menu open while the main is idle: the decision says held:wait
   expect(lines(itemOf(m.id).id).some(l => l.reason === 'interrupted')).toBe(false)
 })
 
+test('the queue counts only what the main is still owed: an item whose obligation was met another way stays queued in M1 and is not counted', async () => {
+  await stop()
+  shown = MENU; verdict = V('waiting_for_human', 'model_picker')
+  program = { state: 'idle', detail: { queued_joey: 0, dialog_open: true }, last_activity_at: new Date().toISOString() }
+  changed()
+  const before = L.mainQueueCounts()!.pending!
+  const kept = joey('還欠主線的一則'), met = joey('已經用別的方式處理掉的一則')
+  await L.routeEvent(kept); await L.routeEvent(met)
+  await sleep(10)
+  expect(L.mainQueueCounts()!.pending).toBe(before + 2)
+  // the obligation is met without the item ever being offered (a lane answered it, the main handled it through another message)
+  L.__events().set(met.id, (o: any) => o.kind === 'main', { state: 'met', by: 'test' })
+  expect(itemOf(met.id).state).toBe('queued')                              // M1's row is still there
+  expect(L.mainQueueCounts()!.pending).toBe(before + 1)
+  const items = L.mainQueueCounts(true)!.items!.map(i => i.preview)
+  expect(items).toContain(kept.text); expect(items).not.toContain(met.text)
+  idleNow()
+  expect(await until(() => itemOf(kept.id).state === 'offered', 1000)).toBe(true)
+  await take(kept.id)
+})
+
 test('一 the offer\'s lease counts only the time the record says the main can take it: an offer out before a menu opened is not offered again while the menu is open; from the record\'s idle on, the lease runs as before', async () => {
   M.__setOfferLeaseMs(150)
   idleNow()

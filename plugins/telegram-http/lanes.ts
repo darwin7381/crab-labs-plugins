@@ -427,7 +427,7 @@ function mainEnv() {
     },
     context: mainContext, watchLine: D.watchLine, crawlHint: D.crawlHint,
     // PL7 (M4): an item is owed to the main (offered, pulled, wakes) only while its event carries an open main obligation
-    owed: (r: Row): boolean => r.kind !== 'digest' && !!r.event && ((events?.get(String(r.event))?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === r.id)),
+    owed: itemOwed,
     // 002q (M3), 002w (B, gap 9): the main's Stop check: of these events, what the main still owes on each (events.mainObs: a Joey line, a peer's answer, a
     // receipt, handed to it or open on what it owns; met, requested, dropped or merged owes nothing). Who asked (Joey for his own messages), the first words.
     mainOwed,
@@ -1275,11 +1275,17 @@ export function triggerOfItem(row: Record<string, any>): { trigger: TurnTrigger;
   if (row?.kind !== 'alert' && thread && !meta.wake) return { trigger: { kind: 'thread', thread_id: thread }, thread }
   return { trigger: { kind: 'other' }, thread }
 }
-/** WO-169 (the observation's queue): the main's items not yet handed into its conversation (queued) / handed in, not yet in a turn (offered) */
+/** PL7 (M4): an item is owed to the main (offered, pulled, wakes) only while its event carries an open main obligation */
+function itemOwed(r: Row): boolean {
+  return r.kind !== 'digest' && !!r.event && ((events?.get(String(r.event))?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === r.id))
+}
+/** WO-169 (the observation's queue): the main's items not yet handed into its conversation (queued) / handed in, not yet in a turn (offered).
+ *  Only what is still owed to it: a row whose obligation was met or dropped another way stays `queued` in M1 and is never offered. Counting those,
+ *  a trading desk main read 「佇列 255」 for two weeks (2026-12-12: 255 queued rows, 196 met, 58 dropped, 1 owed), and its five 「oldest」 were all of them. */
 export function mainQueueCounts(withItems = false): ObservationQueue | null {
   try {
     if (D?.role !== 'tg' || !main) return null
-    const rows = main.items(r => r.kind !== 'digest' && (r.state === 'queued' || r.state === 'offered'))
+    const rows = main.items(r => (r.state === 'queued' || r.state === 'offered') && itemOwed(r))
     const pending = rows.filter(r => r.state === 'queued').length
     const counts = { pending, unread_by_member: rows.length - pending }
     if (!withItems) return counts
