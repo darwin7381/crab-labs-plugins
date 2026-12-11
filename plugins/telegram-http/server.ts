@@ -75,6 +75,8 @@ import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
 import { watchHttp } from './watch-http.ts'
 import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
+import { MESSAGE_TOOL, MessageTool } from './message-tool.ts'
+import { WatchWork } from './watch-work.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
 import { lastAnswerModel } from './model-transcript.ts'
@@ -2145,6 +2147,8 @@ function permOffScreen(p: PermPrompt, reason: string): void {
 const INBOX_REGISTRY_PATH = process.env.AGENT_INBOX_REGISTRY
   ?? join(process.env.HOME ?? '', '.claude', 'agent-inbox', 'registry.json')
 const INBOX_SELF = process.env.AGENT_INBOX_SELF ?? 'unknown-agent'
+const messageTool = new MessageTool(ONSEN_AGENT, process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'),
+  join(AGENT_WORKSPACE_DIR, '.agent-inbox-state'), STATE_DIR, onsen ? path => onsen.request('GET', path) : undefined)
 // BTCC control plane (Comms log, Scheduler run acks). Deliberately no built-in default:
 // the deployment sets BTCC_API_BASE (machine config, see fleet-config.ts). Unset = these
 // features are off; mesh delivery itself still works.
@@ -2280,6 +2284,7 @@ async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown): P
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(10000),
   }, body, MAIL_ONSEN ? 'onsen' : 'btcc')
+  messageTool.mail(method, path, body, r)
   // a mail BTCC pushes because the recipient's mailbox is off: BTCC writes its Onsen copy itself (mesh.push, WO-156); the daemon's copy
   // (mirrorPushedMail, 1.51.0) was removed in 1.52.0 (WO-158)
   return { status: r.status, json: r.json ?? {} }
@@ -2638,6 +2643,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   }
   const opNote = opWarn ? ` — ⚠ ${opWarn}` : ''
   // queued counts as sent for the lanes (the answer is in the recipient's inbox: a lane is not told to send it again)
+  if (delivery !== 'failed') messageTool.remember('call', msgId, INBOX_SELF, target, body)
   extra?.minted?.(msgId, delivery !== 'failed', callId)
   // WO-164 point 7 (Chiron 15:56Z, his words): after the original sentence, the recipient's state as Onsen answered it (walled, offline, on a menu,
   // not reporting); nothing for any other state (onsen-inbox.ts recipientNote)
@@ -2831,6 +2837,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => {
     },
     ...(Lanes.LANES_ON ? [...Lanes.mainToolDefs(), noteDecideListed(serverSessionId.get(mcp))] : []),
     WATCH_TOOL,
+    MESSAGE_TOOL,
     ...(onsen ? [Onsen.CHAT_HISTORY_TOOL] : []),   // Onsen (WO-139): not main-only; every lane has it too (lanes.ts LANE_TOOLS)
     ...(onsen?.cfg.record ? [Onsen.FORM_CLOSE_TOOL] : []),   // WO-153: close a page form it sent (recording on only); every lane has it too (LanesDeps.formClose)
   ],
@@ -2877,6 +2884,7 @@ mcp.setRequestHandler(CallToolRequestSchema, req => inChat(req.params.arguments?
     if (req.params.name === WATCH_TOOL.name) {
       return { content: [{ type: 'text', text: await watchTool.call(args, serverSessionId.get(mcp)) }] }
     }
+    if (req.params.name === MESSAGE_TOOL.name) return { content: [{ type: 'text', text: await messageTool.call(args) }] }
     if (onsen && req.params.name === Onsen.CHAT_HISTORY_TOOL.name) {
       const text = await onsen.callChatHistoryTool(args)
       return { content: [{ type: 'text', text }] }
@@ -4311,6 +4319,8 @@ const background = new BackgroundAgents()
 const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt)
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
+const watchWork = new WatchWork(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), TRANSCRIPT_DIR,
+  Lanes.mainGenRow, () => registry.mainSessionId() ?? (Lanes.LANES_ON ? Lanes.mainSessionId() : null), sid => watchHistory.taskListFor(sid))
 type WatchRecord = { view: OnsenStatus.StatusView; observation: Observation }
 let standaloneRecord: WatchRecord | null = null
 let refreshStandalone: (() => void) | undefined
@@ -4319,6 +4329,7 @@ function watchHook(b: any): void {
   if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
 }
 function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
+  watchWork.publish(r.observation, liveSetting('ONSEN_WORK'), ONSEN_AGENT)
   const now = f.now ?? Date.now(), sid = f.session_id ?? ''
   const children = childrenView.read(), gen = Lanes.mainGenRow()
   const hookPath = gen?.session_id === sid ? gen.transcript_path : null
@@ -4560,6 +4571,7 @@ if (Lanes.LANES_ON) {
       // Use the first allowlisted chat when present, otherwise the owner's direct conversation.
       joeyChatId: () => { const c = String(loadAccess().allowFrom[0] ?? ''); if (c || !CONNECTOR) return c; const o = connectorOwner(); return o ? Connector.memberChat(o) : '' },
       watch: (args, caller) => watchTool.call(args, caller),
+      message: args => messageTool.call(args),
       chatHistory: (a: Record<string, unknown>) => onsen ? onsen.callChatHistoryTool(a) : Promise.resolve('chat_history：這個常駐程式沒有接上 Onsen。'),   // Onsen (WO-139)
       ...(onsen?.cfg.record ? { formClose: async (a: Record<string, unknown>) => (await Onsen.formClose((m, p, b, t) => onsen.request(m, p, b, t), a)).text } : {}),   // WO-153
       // WO-144: the block of a lane run's opening: the same query (the default chat, Joey's restart line applied, the spool when Onsen is silent), with the
@@ -4641,9 +4653,10 @@ if (CONNECTOR) {
  *  (the observation goes to Onsen: a comma list of agent names or `*`) the same way. WO-194: ONSEN_INBOUND too. 1.59.0: ONSEN_FILES and ONSEN_FIRST
  *  are not read any more (the Telegram files and the Onsen-first send were the daemon's own Telegram path; a connector's words and files always go
  *  through Onsen) */
-type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND' | 'ONSEN_AGENT_ROWS' | 'ONSEN_VERDICT'
+type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND' | 'ONSEN_AGENT_ROWS' | 'ONSEN_VERDICT' | 'ONSEN_WORK'
 const LIVE_PLIST: Record<LiveKey, string | undefined> = { JEV_SCREEN: fleetConfigApplied.includes('JEV_SCREEN') ? undefined : process.env.JEV_SCREEN,
   SCREEN_JUDGE: fleetConfigApplied.includes('SCREEN_JUDGE') ? undefined : process.env.SCREEN_JUDGE,
+  ONSEN_WORK: fleetConfigApplied.includes('ONSEN_WORK') ? undefined : process.env.ONSEN_WORK,
   ONSEN_VERDICT: fleetConfigApplied.includes('ONSEN_VERDICT') ? undefined : process.env.ONSEN_VERDICT,
   ONSEN_AGENT_ROWS: fleetConfigApplied.includes('ONSEN_AGENT_ROWS') ? undefined : process.env.ONSEN_AGENT_ROWS,
   ONSEN_OBSERVATION: fleetConfigApplied.includes('ONSEN_OBSERVATION') ? undefined : process.env.ONSEN_OBSERVATION,
@@ -5229,6 +5242,7 @@ async function deliverInboundTaken(body: InboundBody, text: string, opRef: strin
       if (typeof id === 'number') btccMsgId = id
     } catch {}
   }
+  if (verdict.verified && !item?.note && !item?.half_done) messageTool.received(body, from, btccMsgId, item?.mail_id)
   // Default chat_id = first allowFrom (the owner): if the agent finishes and
   // reports via the reply tool, the report lands with the boss per contract.
   const chatId = String(body?.chat_id ?? loadAccess().allowFrom[0] ?? 'local-inject')
@@ -5323,6 +5337,7 @@ async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
     if (result.given.has(row.id)) itemReceiver!.report([item], 'completed')
     return
   }
+  messageTool.item(row, kind)
   const payload = { ...row.payload }
   const prefix = [item.note, item.half_done ? '上一回合被打斷，接著做。' : ''].filter(Boolean).join('\n')
   if (prefix) payload.text = prefix + '\n' + (payload.text ?? '')
@@ -5480,6 +5495,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         active_sessions: activeServers.size,
         children: childrenView.read(),
         verdict: localVerdict,
+        work: watchWork.read(),
         sessions_with_open_sse: [...sseOpen.values()].filter(Boolean).length,  // issue #3: live vs zombie
         ...(Lanes.LANES_ON && !INBOX_ONLY ? { mailbox_decide_listed: decideListed } : {}),   // WO-126: the main listed mailbox_decide (when, which session)
         // Onsen (WO-139): recording on, bytes waiting in the spool, last sync; step 3 (WO-143): deliveries_recorded, status_recorded, the status now

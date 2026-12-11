@@ -62,7 +62,10 @@ export class Journal {
     let row = tab.get(line.id)
     if (!row) { row = { created: line.ts, n: ++this.n, version: 0 } as Row; tab.set(line.id, row) }
     for (const [k, v] of Object.entries(line)) { if (k === 'version') continue; if (v === null) delete row[k]; else row[k] = v }
-    if (line.rec === 'main' && line.pid != null) this.lastMain = row
+    if (line.rec === 'main' && line.pid != null) {
+      row.session_started_at = line.ts   // a new registration can reuse a pid (including /clear); later turn writes only advance row.ts
+      this.lastMain = row
+    }
     row.version++
     return row
   }

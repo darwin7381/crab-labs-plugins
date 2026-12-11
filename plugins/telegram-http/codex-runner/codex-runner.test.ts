@@ -684,6 +684,43 @@ describe('Codex\'s own home (Chiron 08:49Z note 2)', () => {
 })
 
 describe('status', () => {
+  test('work rows show the caller, request and latest write; closing a job keeps its result for ten minutes', () => {
+    let now = Date.parse('2030-01-02T12:00:00Z')
+    const ago = (ms: number) => new Date(now - ms).toISOString()
+    const { cfg, dir } = setup({ now: () => now })
+    const r = new CodexRunner(cfg)
+    const folder = join(dir, 'job-dir')
+    mkdirSync(folder)
+    const output = join(folder, 'last-1.txt')
+    writeFileSync(output, 'done')
+    utimesSync(output, new Date(ago(1000)), new Date(ago(1000)))
+    const job = { source: 'call' as const, key: 'session', caller: 'nestor', received_at: ago(9000), attachments: [] }
+    r.state.jobs = [
+      { ...job, id: 'j1', state: 'running', dir: folder, started_at: ago(5000), text: '字'.repeat(90) },
+      { ...job, id: 'j2', state: 'done', text: 'work', ended_at: ago(599999), received_at: ago(700000),
+        dev: { repo: 'desk', branch: 'codex/report', pushed: 'codex/report @ c0ffee1', clone: '', base: '', local: '', origin: '' } },
+      { ...job, id: 'j3', state: 'failed', result_text: '程序逾時\n不應顯示的錯誤輸出', text: '檢查', ended_at: ago(2000) },
+      { ...job, id: 'j4', state: 'queued', text: '因為：有人在等\n#dev repo=desk branch=codex/next\n修正' },
+    ]
+    expect(cfg.workRows).toBe(false)
+    const legacy = JSON.stringify(r.observation())
+    expect(r.observation().background).toEqual({ agents: 0, shells: 0, tasks: 1, monitors: 0 })
+    expect(configFromEnv({ ONSEN_WORK: 'another' }).workRows).toBe(false)
+    cfg.workRows = configFromEnv({ ONSEN_WORK: 'desk,codex' }).workRows
+    const on = r.observation(), rows = on.background!.agent_details!
+    expect(rows[0]).toEqual({ id: 'j1', kind: 'job', for: 'nestor', description: '字'.repeat(80), started_at: ago(5000),
+      last_activity_at: ago(1000), state: 'running', result: null })
+    expect(rows[1]).toMatchObject({ id: 'j2', state: 'finished', description: '#dev repo=desk branch=codex/report', result: 'codex/report @ c0ffee1' })
+    expect(rows[2]).toMatchObject({ id: 'j3', state: 'stopped', result: '程序逾時' })
+    expect(rows[3]).toMatchObject({ id: 'j4', state: 'running', started_at: job.received_at, description: '#dev repo=desk branch=codex/next' })
+    delete on.background!.agent_details
+    expect(JSON.stringify(on)).toBe(legacy)
+    now++
+    expect(r.observation().background?.agent_details?.map(row => row.id)).toEqual(['j1', 'j3', 'j4'])
+    now += 600000
+    expect(r.observation().background?.agent_details?.map(row => row.id)).toEqual(['j1', 'j4'])
+  })
+
   test('[6] idle, running 「codex exec」, idle again, offline at a clean stop: each a valid observation', async () => {
     const { onsen, cfg } = setup()
     const r = runner(cfg)
@@ -696,7 +733,8 @@ describe('status', () => {
     expect(checkObservation(idle)).toEqual([])
     onsen.call('201', 'chiron', 901)
     onsen.push({ sender: 'chiron', payload: { text: 'SLEEP:0.8 work', msg_id: 901 }, dedupe: 'msg:901', call_id: '201' })
-    await until(() => onsen.observations.some(o => o.sessions[0].activity === 'running'), 5_000, 'running')
+    await until(() => onsen.observations.some(o => o.sessions[0].activity === 'running')
+      && onsen.puts.some(p => p.call === '201' && p.state === 'running'), 5_000, 'running observation and Call state')
     const run = onsen.observations.find(o => o.sessions[0].activity === 'running')
     expect(run.sessions[0].doing).toEqual({ kind: 'tool', tool: 'codex exec', since: run.sessions[0].turn.started_at })
     expect(run.sessions[0].turn.trigger).toEqual({ kind: 'other' })

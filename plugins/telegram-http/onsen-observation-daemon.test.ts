@@ -54,7 +54,7 @@ const lines = (f: string): any[] => { try { return readFileSync(f, 'utf8').trim(
 test('ONSEN_OBSERVATION: the observation /healthz shows goes to Onsen at start, at a change and every 15 s; a 400 is written once; off sends nothing; the machine config line is re-read', async () => {
   const [adam, bea, cyd] = await Promise.all([
     startTgDaemon(apis[0]!, join(root, 'adam'), JOEY, env('adam', { ONSEN_OBSERVATION: 'adam' })),
-    startTgDaemon(apis[1]!, join(root, 'bea'), JOEY, env('bea', { ONSEN_OBSERVATION: '*' })),
+    startTgDaemon(apis[1]!, join(root, 'bea'), JOEY, env('bea', { ONSEN_OBSERVATION: '*', ONSEN_WORK: 'bea' })),
     startTgDaemon(apis[2]!, join(root, 'cyd'), JOEY, env('cyd')),
   ])
   ds.push(adam, bea, cyd)
@@ -74,6 +74,12 @@ test('ONSEN_OBSERVATION: the observation /healthz shows goes to Onsen at start, 
   expect(adam.log()).toContain('onsen: observation on for adam')
   // bea: 400 → rejected, one exception line, not sent again and again
   expect(await until(async () => (await health(bea)).put?.rejected >= 1, 8000)).toBe(true)
+  for (const daemon of [adam, bea]) {
+    const h: any = await fetch(`http://127.0.0.1:${daemon.port}/healthz`).then(r => r.json())
+    expect(h.work).toMatchObject({ model: null, focus: null, tasks: null, commitments: [] })
+    if (daemon === bea) expect(of('bea')[0]!.body.work).toEqual(h.work)
+    else expect(first.body).not.toHaveProperty('work')
+  }
   const exc = join(bea.ws, '.lanes', 'run', 'screen-exceptions.jsonl')
   expect(lines(exc)).toEqual([{ ts: expect.any(String), agent: 'bea', kind: 'observation_rejected', kinds: ['observation_rejected'], status: 400, code: 'invalid_request',
     message: REJECT, observation: expect.objectContaining({ reported_at: expect.any(String) }) }])

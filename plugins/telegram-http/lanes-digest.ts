@@ -63,20 +63,37 @@ export function clip(s: string, n: number): string {
   const t = String(s).replace(/\s+/g, ' ').trim()
   return t.length > n ? t.slice(0, n - 1) + '…' : t
 }
+function messageArg(id: string): string {
+  const call = /^(?:mesh-)?([1-9]\d{0,17})$/.exec(id)
+  return call && Number.isSafeInteger(Number(call[1])) ? call[1]! : JSON.stringify(id)
+}
+const fullMarker = (id: string) => `…（全文：message(${messageArg(id)})）`
+export function peerPreview(text: string, max: number, id: unknown, line: string): string {
+  const n = String(id ?? '').replace(/^mail-/, '')
+  const ref = /^[1-9]\d{0,17}$/.test(n) && (line === 'call' || line === 'mail') ? (line === 'mail' ? 'mail-' + n : n) : null
+  return text.slice(0, max) + (text.length > max && ref ? fullMarker(ref) : '')
+}
 export function handoffPreview(text: string, max: number, id: string, omitted = 0): string {
   if (text.length <= max && !omitted) return text
   const head = text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '')
-  return `${head}〔後面還有 ${omitted + Array.from(text.slice(head.length)).length} 字，全文見 ledger_query(handoff=${JSON.stringify(id)})〕`
+  return `${head}〔後面還有 ${omitted + Array.from(text.slice(head.length)).length} 字〕${fullMarker(id)}`
+}
+// Re-clipping a saved handover counts from the original, including previews made before message() existed.
+export function savedHandoffPreview(what: string, max: number, id: string): string {
+  const marker = /〔後面還有 (\d+) 字(?:〕…（全文：message\(("[^"]+")\)）|，全文見 ledger_query\(handoff=("[^"]+")\)〕)$/.exec(what)
+  return marker && (marker[2] ?? marker[3]) === JSON.stringify(id)
+    ? handoffPreview(what.slice(0, marker.index), max, id, Number(marker[1]))
+    : handoffPreview(what, max, id)
 }
 /** 002q (T1-R): a record's text in a view. The activity list (`n` = Infinity) shows it whole: the record bounds it when it is written. A digest line
  *  keeps its budget but ends at a sentence or clause, never inside one, and says the rest is in ledger_query: 002p cut a lane's `did` mid-sentence
  *  just before "./bin/svc POST mock-api/restart", and the main told Joey twice there had been no restart. */
-export function clipClause(s: string, n: number): string {
+export function clipClause(s: string, n: number, event?: string): string {
   const t = String(s).replace(/\s+/g, ' ').trim()
   if (t.length <= n) return t
   const head = t.slice(0, n)
   const at = Math.max(...['。', '；', ';', '！', '？', '. '].map(b => head.lastIndexOf(b)))
-  return (at >= n / 3 ? head.slice(0, at + 1) : head.slice(0, n - 1)) + '…（其餘見 ledger_query()）'
+  return (at >= n / 3 ? head.slice(0, at + 1) : head.slice(0, n - 1)) + (event && /^(?:mesh|mail)-[1-9]\d{0,17}$/.test(event) ? fullMarker(event) : '…（其餘見 ledger_query()）')
 }
 const laneName = (l: string) => (l === 'router' ? '分流器' : l)
 /** 002f: every time shown to the model is LOCAL and the list says which zone. The lanes write their own text in local time

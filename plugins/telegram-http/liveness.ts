@@ -66,7 +66,10 @@ export function genuineAssistantAtFile(path: string): number {
   } catch { return 0 }
 }
 
-type GenuineCandidate = { type?: string; isApiErrorMessage?: boolean; timestamp?: string; message?: { model?: string } }
+type GenuineCandidate = {
+  type?: string; isApiErrorMessage?: boolean; timestamp?: string; sessionId?: string; isSidechain?: boolean; agentId?: string; querySource?: string
+  message?: { model?: string; usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } }
+}
 /** THE predicate: an assistant record a model really produced */
 export function isGenuineAssistant(r: GenuineCandidate | null | undefined): boolean {
   if (r?.type !== 'assistant') return false
@@ -130,6 +133,11 @@ export function genuineAssistantAfterFile(path: string, sinceMs: number): number
 /** lanes-topics (item 3): the model of the LAST genuine assistant record of one transcript (the session's model as it really ran), or null. Reads the
  *  tail, widening (64KB, 1MB, 8MB) until it finds one: a turn of big tool results can push the last assistant record far from the end. */
 export function genuineAssistantModelFile(path: string): string | null {
+  const row = lastGenuineAssistantFile(path, r => typeof r.message?.model === 'string' && !!r.message.model.trim())
+  return row?.message?.model?.trim() ?? null
+}
+
+export function lastGenuineAssistantFile(path: string, accept: (r: GenuineCandidate) => boolean): GenuineCandidate | null {
   try {
     const size = statSync(path).size
     for (const want of [TRANSCRIPT_TAIL_BYTES, 1024 * 1024, 8 * 1024 * 1024]) {
@@ -144,7 +152,7 @@ export function genuineAssistantModelFile(path: string): string | null {
         if (!lines[i] || !lines[i].includes('"assistant"')) continue
         let r: GenuineCandidate
         try { r = JSON.parse(lines[i]) } catch { continue }
-        if (isGenuineAssistant(r) && typeof r.message?.model === 'string' && r.message.model.trim()) return r.message.model.trim()
+        if (isGenuineAssistant(r) && accept(r)) return r
       }
       if (start === 0) return null
     }

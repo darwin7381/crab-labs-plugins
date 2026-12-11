@@ -10,6 +10,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
 import { lanesInit, callLaneTool, identityCard, laneContext, routeEvent, LANE_TOOLS, __lanesState, __setMainConnected, __main, __digest, __events, openHandoffsLines, handoverBrief } from './lanes.ts'
+import { MessageTool } from './message-tool.ts'
 import { queryLedger, stamp, parseSince, type LedgerRec } from './lanes-digest.ts'
 
 const ROUTER = process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json'
@@ -19,9 +20,10 @@ copyFileSync(ROUTER, join(dir, 'router.json'))
 writeFileSync(join(dir, 'main.json'), JSON.stringify({ session_id: 'a20fb7c0-f35a-4365-9a21-9e16e9f78fed', transcript_path: join(dir, 'main.jsonl'),
   claude_pid: 1, registered_at: new Date().toISOString() }))
 const sent: Array<{ text: string; silent: boolean }> = []
+const messages = new MessageTool('adam', dir, dir, dir)
 let nextId = 1000
 lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
-  authOk: () => false, registryNames: () => ['eve', 'cain'],
+  message: (a: Record<string, unknown>) => messages.call(a), authOk: () => false, registryNames: () => ['eve', 'cain'],
   sendBot: async (_chat: string, text: string, opts: { silent?: boolean }) => { sent.push({ text, silent: !!opts.silent }); return nextId++ },
   joeyChatId: () => '1' } as any)
 
@@ -169,15 +171,17 @@ test('WO-227 #2: Kairos 34628 table survives the 1000-character handoff and the 
   const row = ledgerRows().find(r => r.kind === 'escalation' && r.event === tok.evId)
   const hid = row.refs.handoff
   const item = __main().items(r => r.event === tok.evId && r.kind === 'handoff')[0]
-  const query = `ledger_query(handoff="${hid}")`
-  expect(item.notif.params.content).toContain(`後面還有 ${Array.from(table.slice(999)).length} 字，全文見 ${query}`)
+  const query = `message("${hid}")`
+  expect(item.notif.params.content).toContain(`後面還有 ${Array.from(table.slice(999)).length} 字〕…（全文：${query}）`)
   expect(__events().get(tok.evId)!.obligations.find((o: any) => o.handoff === hid).what).toContain(query)
   for (const [preview, len] of [[openHandoffsLines().join('\n'), 160], [handoverBrief(2), 240], [__digest()?.text, 200]] as const) {
-    expect(preview).toContain(`後面還有 ${Array.from(table).length - len} 字，全文見 ${query}`)
+    expect(preview).toContain(`後面還有 ${Array.from(table).length - len} 字〕…（全文：${query}）`)
   }
   expect(await callLaneTool(tok, 'ledger_query', { text: hid })).toContain(query)
   expect(await callLaneTool(tok, 'ledger_query', { handoff: hid })).toBe(`〔${hid}〕${table}`)
+  expect((await callLaneTool(tok, 'message', { id: hid })).split('\n').slice(1).join('\n')).toBe(table)
   const correction = '更'.repeat(4200) + '第二次核對完畢。'
   await callLaneTool(tok, 'handoff_main', { text: correction })
   expect(await callLaneTool(tok, 'ledger_query', { handoff: hid })).toContain(correction)
+  expect(await callLaneTool(tok, 'message', { id: hid })).toContain(table + '\n\n〔更正｜同一件事先前交給你的那則〕' + correction)
 })

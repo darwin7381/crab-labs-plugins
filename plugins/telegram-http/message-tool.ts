@@ -1,0 +1,194 @@
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { writeJsonAtomic } from './atomic-json.ts'
+import type { InboxItem } from './onsen-items.ts'
+import { linesBack } from './transcript-lines.ts'
+
+export const MESSAGE_TOOL = {
+  name: 'message', description: '依編號讀一則 agent 通話、信件或交接的全文。可用 mesh 37042、#206874、mail-206874、btcc_msg_id 或交接編號。超過六萬字的下一頁用 part。',
+  inputSchema: { type: 'object', required: ['id'], properties: {
+    id: { anyOf: [{ type: 'integer', minimum: 1 }, { type: 'string' }], description: '畫面顯示的訊息編號' },
+    part: { type: 'integer', minimum: 1, description: '第幾部分，從 1 開始' },
+  } },
+}
+
+type Line = 'call' | 'mail' | 'handoff'
+type Ref = { number: string; line?: Line }
+type Message = { number: string; from: string; to: string; line: Line; at: string; text: string }
+type Answer = { status: number; json: any } | null
+const DENIED = '你不是這一則的寄件人、收件人或他們的主管，讀不到全文。'
+const PAGE = 60_000
+const digits = (v: unknown): string | null => (typeof v === 'string' || Number.isSafeInteger(v)) && /^[1-9]\d{0,17}$/.test(String(v)) ? String(v) : null
+
+function reference(id: unknown): Ref | null {
+  if (typeof id !== 'string') { const number = digits(id); return number ? { number } : null }
+  const s = id.trim()
+  if (/^ho-[\w-]{1,100}$/.test(s)) return { number: s, line: 'handoff' }
+  const m = /^(?:(mesh[ -]|mail-|#|btcc_msg_id[\s:=]+))?([1-9]\d{0,17})$/i.exec(s)
+  if (!m) return null
+  return { number: m[2]!, line: !m[1] ? undefined : /^(?:mail-|#)$/i.test(m[1]) ? 'mail' : 'call' }
+}
+
+function show(m: Message, part: number, arg: unknown): string {
+  const chars = Array.from(m.text), pages = Math.max(1, Math.ceil(chars.length / PAGE))
+  if (part > pages) return `這則訊息共 ${pages} 部分，沒有第 ${part} 部分。`
+  const end = part * PAGE, rest = chars.length - end
+  const label = m.line === 'call' ? 'mesh ' + m.number : m.line === 'mail' ? '#' + m.number : m.number
+  const header = [`${m.from} → ${m.to}`, m.line, m.at || '時間不詳', label].map(v => v.replace(/[\r\n]+/g, ' ')).join('｜')
+  return header + '\n' + chars.slice(end - PAGE, end).join('') +
+    (rest > 0 ? `\n…（還有 ${rest} 字，續讀：message(${JSON.stringify(arg)}, part=${part + 1})）` : '')
+}
+
+function readJson(path: string): any {
+  try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
+}
+
+// Only called on demand. Read backwards so a recent hit needn't load a member's whole history.
+function* matchingRows(path: string, id: string) {
+  let fd: number
+  try { fd = openSync(path, 'r') } catch { return }
+  try {
+    for (const { text } of linesBack(fd, fstatSync(fd).size, 0, Infinity)) {
+      if (!text.includes(id)) continue
+      try { const row = JSON.parse(text); if (row && typeof row === 'object') yield row } catch {}
+    }
+  } catch {} finally { closeSync(fd) }
+}
+
+function fullResponse(row: any, ref: Ref): Message | null {
+  const line: unknown = row?.line ?? row?.kind
+  const rail = line === 'peer_call' || line === 'mesh' ? 'call' : line === 'peer_mail' ? 'mail' : line
+  if (rail !== 'call' && rail !== 'mail' && rail !== 'handoff' || ref.line && ref.line !== rail) return null
+  const id = reference(row.number ?? row.btcc_msg_id ?? row.mail_id ?? row.id)
+  const text = row.text ?? row.body?.text ?? row.body
+  const from = row.from ?? row.sender ?? row.from_agent, to = row.to ?? row.recipient ?? row.to_agent
+  if (id?.number !== ref.number || id.line && id.line !== rail || typeof text !== 'string' || typeof from !== 'string' || typeof to !== 'string') return null
+  return { number: ref.number, line: rail, from, to, at: String(row.at ?? row.sent_at ?? row.created_at ?? row.time ?? row.ts ?? ''), text }
+}
+
+export class MessageTool {
+  constructor(private agent: string, private lanesDir: string, private inboxDir: string, private stateDir: string,
+    private request?: (path: string) => Promise<Answer>) {}
+
+  private file(line: Line, number: string): string { return join(this.inboxDir, 'full-messages', line + '-' + number + '.json') }
+
+  // The old outbound ledger preserves 200/300 characters and the inbox drops acknowledged items.
+  // Keep an addressed copy at the point where the daemon still has the original body.
+  remember(line: 'call' | 'mail', id: unknown, from: unknown, to: unknown, text: unknown, at?: string): void {
+    const number = digits(id)
+    if (!number || typeof from !== 'string' || !from || typeof to !== 'string' || !to || typeof text !== 'string' ||
+        (from !== this.agent && to !== this.agent)) return
+    try {
+      mkdirSync(join(this.inboxDir, 'full-messages'), { recursive: true, mode: 0o700 })
+      writeJsonAtomic(this.file(line, number), { number, line, from, to, at: at ?? new Date().toISOString(), text })
+    } catch { /* delivery can proceed on a read-only or full disk */ }
+  }
+
+  received(body: any, from: string, minted: unknown, mailId?: string): void {
+    // A versioned letter was captured by item() before its body became a delivery notice.
+    if (mailId != null || body.ring || body.item_kind && !['peer_mail', 'peer_call'].includes(body.item_kind)) return
+    const mail = body.item_kind === 'peer_mail' || body.line === 'mail'
+    const id = (mail ? body.mail_id ?? body.refs?.mail_id : null) ?? minted ?? body.msg_id ?? body.refs?.btcc_msg_id
+    this.remember(mail ? 'mail' : 'call', id, from, this.agent, mail && typeof body.body === 'string' ? body.body : body.text, body.sent_at)
+  }
+
+  item(row: InboxItem, kind: unknown): void {
+    if (row.kind === 'mail') this.remember('mail', row.mail_id, row.from, row.member, row.payload.body ?? row.payload.text, row.payload.sent_at)
+    else if (row.kind === 'call' || row.kind === 'message' && kind === 'agent') {
+      const id = row.refs.find(r => r.kind === 'btcc_msg_id')?.value ?? row.payload.msg_id
+      this.remember('call', id, row.from, row.member, row.payload.text, row.payload.sent_at)
+    }
+  }
+
+  mail(method: string, path: string, body: any, result: Answer): void {
+    if (result?.status !== 200) return
+    const r = result.json
+    const mail = /^\/api\/mesh\/mail\/([1-9]\d*)(?:\?.*)?$/.exec(path)
+    if (method === 'GET' && mail && digits(r?.id) === mail[1]) {
+      this.remember('mail', mail[1], r.from, r.to ?? this.agent, r.body, r.sent_at ?? r.created_at)
+    } else if (method === 'POST' && (r?.stored || r?.delivered)) {
+      const reply = /^\/api\/mesh\/mail\/([1-9]\d*)\/reply$/.exec(path)
+      if (path !== '/api/mesh/mail/send' && !reply) return
+      const to = body?.to ?? r.to ?? (reply ? readJson(this.file('mail', reply[1]!))?.from : null)
+      this.remember('mail', r.id, this.agent, to, body?.body)
+    }
+  }
+
+  private handoff(id: string): Message | null {
+    const bodies: string[] = []
+    let first: any
+    for (const row of matchingRows(join(this.lanesDir, 'ledger.jsonl'), id)) {
+      if (row.kind !== 'escalation' || row.refs?.handoff !== id || typeof row.text !== 'string') continue
+      const prefix = '〔' + id + '〕'
+      bodies.push(row.text.startsWith(prefix) ? row.text.slice(prefix.length) : row.text)
+      first = row
+    }
+    return first ? { number: id, line: 'handoff', from: String(first.lane), to: this.agent, at: String(first.ts ?? ''), text: bodies.reverse().join('\n\n') } : null
+  }
+
+  private local(ref: Ref): Message[] {
+    if (ref.line === 'handoff') { const m = this.handoff(ref.number); return m ? [m] : [] }
+    const hits = new Map<Line, Message>()
+    const add = (row: any) => {
+      const m = fullResponse(row, ref)
+      if (m && (m.from === this.agent || m.to === this.agent) && !hits.has(m.line)) hits.set(m.line, m)
+    }
+    for (const line of ref.line ? [ref.line] : ['call', 'mail'] as const) add(readJson(this.file(line, ref.number)))
+    if (ref.line && hits.size) return [...hits.values()]
+    const pending = readJson(join(this.inboxDir, 'onsen-inbox.json'))?.pending
+    for (const it of Array.isArray(pending) ? pending : []) {
+      if (it?.unverified || !['peer_call', 'peer_mail'].includes(it?.kind)) continue
+      const p = it.payload
+      add({ number: (it.kind === 'peer_mail' ? p?.mail_id ?? it.refs?.mail_id : null) ?? p?.msg_id ?? it.refs?.btcc_msg_id,
+        line: it.kind, from: it.sender, to: this.agent, at: it.at, text: it.kind === 'peer_mail' && typeof p?.body === 'string' ? p.body : p?.text })
+    }
+    // Pre-upgrade run records carry the event before display formatting. M1 also keeps the peer notification.
+    for (const r of matchingRows(join(this.stateDir, 'lanes', 'state.jsonl'), ref.number)) {
+      if (ref.line && hits.has(ref.line)) break
+      if (r.rec === 'run' && r.ev) {
+        for (const e of [r.ev, ...(Array.isArray(r.extra) ? r.extra : []), ...(Array.isArray(r.steered) ? r.steered : [])]) {
+          if (e?.source !== 'mesh' || e.synthetic || e.local_msg_id || typeof e.text !== 'string' || e.text.length === 4000) continue
+          add({ number: e.btcc_msg_id ?? e.id, line: e.line ?? 'call', from: e.from, to: this.agent, at: e.meta?.ts ?? r.ts, text: e.text })
+        }
+      } else if (r.rec === 'msg' && r.kind === 'peer') {
+        const p = r.notif?.params, meta = p?.meta
+        if (meta?.via === 'local-inject' && typeof p.content === 'string' && p.content.length < 4000)
+          add({ number: meta.btcc_msg_id, line: meta.line ?? 'call', from: meta.user, to: this.agent, at: meta.ts ?? r.ts, text: p.content })
+      }
+    }
+    // The exact id of a send lives in refs. An old preview at the writer's cap is never passed off as a complete message.
+    for (const r of matchingRows(join(this.lanesDir, 'ledger.jsonl'), ref.number)) {
+      if (ref.line && hits.has(ref.line)) break
+      if (r.kind !== 'action' || r.refs?.delivered === false || reference(r.refs?.btcc_msg_id)?.number !== ref.number) continue
+      const m = /^(send_to_agent\((?:mail|call)\)|mailbox_reply|reply_agent\((?:mail|call)\)) → ([^：（\s]+)(?:（hop \d+）)?：([\s\S]*)$/.exec(r.text)
+      if (m && m[3]!.length < (m[1]!.startsWith('reply_agent') ? 200 : 300)) {
+        add({ number: r.refs.btcc_msg_id, line: r.refs.line, from: this.agent, to: m[2], at: r.ts, text: m[3] })
+      }
+    }
+    return [...hits.values()]
+  }
+
+  async call(args: Record<string, unknown>): Promise<string> {
+    const ref = reference(args.id), part = args.part === undefined ? 1 : args.part
+    if (!ref) return '請提供完整的訊息編號，例如 mesh 37042、#206874 或交接編號。'
+    if (typeof part !== 'number' || !Number.isSafeInteger(part) || part < 1) return 'part 要填從 1 開始的整數。'
+    const hits = this.local(ref)
+    if (hits.length === 1) return show(hits[0]!, part, args.id)
+    if (hits.length > 1) return `通話和信件都有編號 ${ref.number}，請指定 mesh ${ref.number} 或 mail-${ref.number}。`
+    const missing = `查無訊息 ${String(args.id)}。`
+    if (ref.line === 'handoff') return missing
+    let r: Answer
+    try { r = await this.request?.('/v1/messages/' + ref.number + '/full') ?? null } catch { r = null }
+    if (!r) return '本機查無這則訊息，目前無法向 Onsen 取得全文。'
+    if (r.status === 403) return DENIED
+    if (r.status === 404) {
+      const e = r.json?.error
+      if ((e?.code === 'not_found' && !/沒有這個端點|endpoint|route/i.test(String(e.message ?? ''))) || e?.code === 'message_not_found') return missing
+      return '本機查無這則訊息，這個版本的 Onsen 還不能提供訊息全文。'
+    }
+    if (r.status !== 200) return `Onsen 暫時無法提供訊息全文（HTTP ${r.status}）。`
+    const data = r.json?.data ?? r.json
+    const m = fullResponse(data?.message ?? data, ref)
+    return m ? show(m, part, args.id) : missing
+  }
+}
