@@ -208,7 +208,8 @@ test('only recent finished children are listed; all running children count befor
   putChild(main, 'old', { finished: true }, undefined, when(31))
   putChild(main, 'recent', { finished: true }, undefined, when(29))
   expect(view.read()!.children.map(c => c.id)).toEqual(['recent'])
-  for (let i = 0; i < 70; i++) putChild(main, String(i), {}, undefined, when(i + 1))
+  // half-minute steps: all 70 stay inside CHILD_STALE_MS (an unmarked child silent for an hour is ended, not running)
+  for (let i = 0; i < 70; i++) putChild(main, String(i), {}, undefined, when((i + 1) / 2))
   data.clock += 2000
   const v = view.read()!
   expect(v).toMatchObject({ truncated: true, running: 70 })

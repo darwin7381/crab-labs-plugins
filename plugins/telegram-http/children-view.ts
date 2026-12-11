@@ -2,6 +2,7 @@ import { closeSync, fstatSync, openSync, readdirSync, readFileSync, statSync, ty
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
+import { redact } from './duty-officer.ts'
 import { linesBack } from './transcript-lines.ts'
 
 export type { ChildDoing } from './children-transcript.ts'
@@ -36,10 +37,19 @@ type Sources = { main(): MainOwner | null; lanes(): ChildLane[]; routingFile: st
 type Title = Pick<Child, 'title' | 'title_source'>
 type Identity = Pick<Child, 'id' | 'kind' | 'parent' | 'depth' | 'agent_type' | 'state'> & Title
 
+/** A child with no `finished` mark whose own transcript and every descendant's have been silent this long is not running
+ *  (review 12-11: 12 of 186 real children ended without the mark: interrupted or killed; under a main that stays up they
+ *  would read `running` for days). Its next write makes it running again. */
+export const CHILD_STALE_MS = 60 * 60_000
+const ROUTING_BACK_BYTES = 1024 * 1024
+
 function triggerTitle(item?: Item): string | null {
-  if (typeof item?.from !== 'string' || !item.from.trim() || typeof item.text !== 'string') return null
-  const line = clipped(item.text.split(/[\r\n]/, 1)[0], 60)
-  return line ? item.from.trim() + '：' + line : null
+  const from = clipped(item?.from, 40)
+  if (!from || typeof item?.text !== 'string') return null
+  // The first line of a routed message is message text, not a whitelisted field: what looks like a credential is hidden
+  // before the cut, so a token is never shown half.
+  const line = clipped(redact(item.text.slice(0, 2000).split(/[\r\n]/, 1)[0]!), 60)
+  return line ? from + '：' + line : null
 }
 
 class LaneTitles {
@@ -55,7 +65,10 @@ class LaneTitles {
       const routes = new Map<string, string>()
       const fd = openSync(path, 'r')
       try {
-        for (const { text } of linesBack(fd, fstatSync(fd).size)) {
+        // Only the newest part of the routing log: a lane shown here ran within the display window, and the file reaches
+        // 11 MB on a busy agent (a lane with no matching row made this read all of it at every change).
+        const size = fstatSync(fd).size
+        for (const { text } of linesBack(fd, size, Math.max(0, size - ROUTING_BACK_BYTES))) {
           let row
           try { row = JSON.parse(text) } catch { continue }
           const lane = wanted.get(row?.lane)
@@ -78,8 +91,9 @@ class LaneTitles {
   read(lanes: ChildLane[], path: string): Map<string, Title> {
     const titles = new Map<string, Title>(), wanted = new Map<string, ChildLane>()
     for (const l of lanes) {
-      if (l.title?.trim()) titles.set(l.id, { title: l.title, title_source: 'lane_title' })
-      else if (l.topic_name?.trim()) titles.set(l.id, { title: l.topic_name, title_source: 'topic' })
+      const title = clipped(l.title, 120), topic = clipped(l.topic_name, 120)
+      if (title) titles.set(l.id, { title, title_source: 'lane_title' })
+      else if (topic) titles.set(l.id, { title: topic, title_source: 'topic' })
       else {
         const title = triggerTitle(l.run.item)
         if (title) titles.set(l.id, { title, title_source: 'trigger' })
@@ -107,7 +121,7 @@ class Sidecars {
         if (v && typeof v === 'object' && !Array.isArray(v)) meta = {
           parent: typeof v.parentAgentId === 'string' && v.parentAgentId ? v.parentAgentId : null,
           spawnDepth: Number.isSafeInteger(v.spawnDepth) ? v.spawnDepth : undefined,
-          title: typeof v.description === 'string' ? v.description : '',
+          title: clipped(v.description, 200) ?? '',
           agentType: typeof v.agentType === 'string' ? v.agentType : null, finished: v.finished === true,
         }
       } catch { /* an unfinished write can be retried when its stat changes */ }
@@ -181,20 +195,48 @@ export class ChildrenReader {
       // old finished parent still determines the state of its recent children.
       for (const [id, m] of byId) {
         if (!m.parent || !byId.has(m.parent)) {
-          queue.push({ id, depth: m.parent ? Math.max(2, m.spawnDepth ?? 2) : 1, ownerAlive: !m.parent && alive })
+          // A parent whose meta is unreadable right now (half-written) says nothing about this child: the owner's state decides.
+          queue.push({ id, depth: m.parent ? Math.max(2, m.spawnDepth ?? 2) : 1, ownerAlive: alive })
         } else {
           const kids = descendants.get(m.parent) ?? []
           kids.push(id)
           descendants.set(m.parent, kids)
         }
       }
-      for (const { id, depth, ownerAlive } of queue) {
-        const m = byId.get(id)!, path = join(dir, 'agent-' + id + '.jsonl'), st = fileStat(path)
-        const live = ownerAlive && (since == null || !st || st.mtimeMs >= since)
-        const state = m.finished ? 'finished' : live ? 'running' : 'ended'
-        if (st) add({ id, parent: m.parent ?? owner, depth, state, kind: 'subagent', agent_type: m.agentType,
-          title: m.title, title_source: m.title ? 'description' : 'none' }, path, st, since)
-        for (const child of descendants.get(id) ?? []) queue.push({ id: child, depth: depth + 1, ownerAlive: state === 'running' })
+      const stats = new Map<string, Stats | null>()
+      const statOf = (id: string) => {
+        if (!stats.has(id)) stats.set(id, fileStat(join(dir, 'agent-' + id + '.jsonl')))
+        return stats.get(id)!
+      }
+      // The newest write of a child or anything under it (a parent waiting on its own child writes nothing meanwhile).
+      const newest = (id: string, seen = new Set<string>()): number => {
+        if (seen.has(id)) return 0
+        seen.add(id)
+        let t = statOf(id)?.mtimeMs ?? 0
+        for (const child of descendants.get(id) ?? []) t = Math.max(t, newest(child, seen))
+        return t
+      }
+      const visited = new Set<string>()
+      const drain = (from: number) => {
+        for (let i = from; i < queue.length; i++) {
+          const { id, depth, ownerAlive } = queue[i]!
+          if (visited.has(id)) continue
+          visited.add(id)
+          const m = byId.get(id)!, path = join(dir, 'agent-' + id + '.jsonl'), st = statOf(id)
+          const live = ownerAlive && (since == null || !st || st.mtimeMs >= since) && (!st || now - newest(id) <= CHILD_STALE_MS)
+          const state = m.finished ? 'finished' : live ? 'running' : 'ended'
+          if (st) add({ id, parent: m.parent ?? owner, depth, state, kind: 'subagent', agent_type: m.agentType,
+            title: m.title, title_source: m.title ? 'description' : 'none' }, path, st, since)
+          for (const child of descendants.get(id) ?? []) queue.push({ id: child, depth: depth + 1, ownerAlive: state === 'running' })
+        }
+      }
+      drain(0)
+      // Parents that name each other (a → b → a) have no root: each is listed as the owner's own instead of vanishing.
+      for (const [id, m] of byId) {
+        if (visited.has(id)) continue
+        const at = queue.length
+        queue.push({ id, depth: Math.max(2, m.spawnDepth ?? 2), ownerAlive: alive })
+        drain(at)
       }
     }
 
@@ -202,14 +244,22 @@ export class ChildrenReader {
       const main = this.sources.main()
       if (!main?.dir || !fileId(main.session_id)) return null
       scan(join(main.dir, main.session_id, 'subagents'), 'main', main.alive, main.since)
-      const lanes = this.sources.lanes().filter(l => fileId(l.session_id) && isAbsolute(l.transcript)
+      // One malformed lane row is left out; it does not empty the view (the main's own sub-agents are above).
+      const lanes = this.sources.lanes().filter(l => l && typeof l.id === 'string' && typeof l.transcript === 'string'
+        && l.run && typeof l.run === 'object' && fileId(l.session_id) && isAbsolute(l.transcript)
         && basename(l.transcript) === l.session_id + '.jsonl' && (l.run.state === 'running' || Date.parse(l.run.at) >= cutoff))
-      const titles = this.titles.read(lanes, this.sources.routingFile)
+      let titles = new Map<string, Title>()
+      try { titles = this.titles.read(lanes, this.sources.routingFile) } catch { /* lanes are listed untitled */ }
       for (const l of lanes) {
-        const running = l.run.state === 'running', since = running ? Date.parse(l.run.at) : null
-        add({ id: l.id, parent: 'main', depth: 1, kind: 'lane', agent_type: l.kind, state: l.run.state,
-          ...(titles.get(l.id) ?? { title: '', title_source: 'none' }) }, l.transcript, fileStat(l.transcript), since, l.run.at)
-        scan(join(dirname(l.transcript), l.session_id, 'subagents'), l.id, running, since)
+        try {
+          const running = l.run.state === 'running', at = Date.parse(l.run.at)
+          // An unreadable run time is "no lower bound", not a bound nothing passes.
+          const since = running && Number.isFinite(at) ? at : null
+          add({ id: l.id, parent: 'main', depth: 1, kind: 'lane', agent_type: clipped(l.kind, 40), state: l.run.state,
+            ...(titles.get(l.id) ?? { title: '', title_source: 'none' }) }, l.transcript, fileStat(l.transcript), since,
+            Number.isFinite(at) ? l.run.at : undefined)
+          scan(join(dirname(l.transcript), l.session_id, 'subagents'), l.id, running, since)
+        } catch { /* this lane only */ }
       }
       children.sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running')
         || (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id.localeCompare(b.id))
