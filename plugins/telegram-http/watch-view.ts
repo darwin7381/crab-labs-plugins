@@ -10,7 +10,14 @@ const stamp = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.pars
 export const age = (v: string | null, now: number) => v === null ? null : Math.max(0, Math.floor((now - Date.parse(v)) / 1000))
 const time = (v: string | null) => v ? hhmmTaipei(Date.parse(v)) : '—'
 const oldestFirst = (a: string | null, b: string | null) => (a ? Date.parse(a) : Infinity) - (b ? Date.parse(b) : Infinity)
-const duration = (s: number) => s < 60 ? s + ' 秒' : Math.floor(s / 60) + ' 分'
+// 3 小時 5 分, 2 天 4 小時: a reader does not divide 1,445 分 in its head
+export const duration = (s: number) => s < 60 ? s + ' 秒' : s < 3600 ? Math.floor(s / 60) + ' 分'
+  : s < 86400 ? Math.floor(s / 3600) + ' 小時' + (Math.floor(s % 3600 / 60) ? ' ' + Math.floor(s % 3600 / 60) + ' 分' : '')
+  : Math.floor(s / 86400) + ' 天' + (Math.floor(s % 86400 / 3600) ? ' ' + Math.floor(s % 86400 / 3600) + ' 小時' : '')
+/** a time on another day carries its date (12-10 23:41): a history line or a session start may be days old */
+const dayTime = (v: string | null, now: number) => { if (!v) return '—'; const t = Date.parse(v), d = (x: number) => new Date(x + 8 * 3600_000).toISOString().slice(5, 10)
+  return (d(t) === d(now) ? '' : d(t) + ' ') + hhmmTaipei(t) }
+const starts: Record<string, string> = { startup: '新開', resume: '接續', clear: '清空後', compact: '壓縮後' }
 const count = (v: unknown): number | null => Number.isSafeInteger(v) && Number(v) >= 0 ? Number(v) : null
 const list = (v: unknown): any[] => Array.isArray(v) ? v.filter(x => x && typeof x === 'object') : []
 const verdicts: Record<VerdictKind, string> = { working: '工作中', idle: '閒置', sleep_wait: '睡眠或反覆輪詢', waiting_on_done: '仍在等已結束的子 agent',
@@ -123,13 +130,21 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
       for (const q of m.queue.items) add('  ' + ['排隊 ' + time(q.at),q.from,q.kind,q.preview].filter(Boolean).join('　'), () => out.queue.items.push(q))
       const w = m.work
       if (w) {
-        add('  工作　' + [w.model, w.context_tokens === null ? null : w.context_tokens + ' tokens', w.session_start, w.session_started_at, w.focus,
-          w.tasks && '待辦 ' + (w.tasks.open ?? '—') + '　' + w.tasks.in_progress.join('、')].filter(Boolean).join('　'), () => { out.work = { ...w, commitments: [] } })
-        for (const c of w.commitments) add('  承諾　' + [c.id,c.who,c.what,c.due].filter(Boolean).join('　'), () => out.work?.commitments.push(c))
+        // every part says what it is; a work block with nothing in it prints no line (the JSON keeps the object)
+        const parts = [w.model, w.context_tokens === null ? null : '脈絡 ' + w.context_tokens.toLocaleString('en-US') + ' tokens',
+          w.session_started_at ? '這一段 ' + dayTime(w.session_started_at,opts.now) + ' 起' + (w.session_start ? '（' + (starts[w.session_start] ?? w.session_start) + '）' : '') : null,
+          w.focus ? '焦點：' + w.focus : null,
+          w.tasks ? '待辦 ' + (w.tasks.open ?? '—') + ' 件' + (w.tasks.in_progress.length ? '，進行中：' + w.tasks.in_progress.join('、') : '') : null].filter(Boolean)
+        if (parts.length) add('  工作　' + parts.join('　'), () => { out.work = { ...w, commitments: [] } })
+        else out.work = { ...w, commitments: [] }
+        for (const c of w.commitments) add('  承諾　' + [c.id,'對 ' + (c.who ?? '—'),c.what,c.due ? '期限 ' + dayTime(c.due,opts.now) : null].filter(Boolean).join('　'), () => out.work?.commitments.push(c))
       }
     }
     if (opts.since) {
-      for (const h of m.history) add('  ' + [h.at, h.state && label(h.state), h.verdict && verdicts[h.verdict]].filter(Boolean).join('　'), () => out.history.push(h))
+      for (const h of m.history) {
+        const state = h.state ? label(h.state) : null, verdict = h.verdict ? verdicts[h.verdict] : null
+        add('  ' + [dayTime(h.at,opts.now), state, verdict !== state ? verdict : null].filter(Boolean).join('　'), () => out.history.push(h))
+      }
       if (!m.history.length && !m.note) add('  這段時間沒有狀態變化。')
     }
     if (m.steps) addSteps(m.name,m.steps,out)

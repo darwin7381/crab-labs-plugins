@@ -91,7 +91,7 @@ test('legacy 404 uses the desk and the public roster, checking status authority 
   const reduced = await watch.call({ who: '同伴', detail: true, format: 'json' })
   expect(reduced).not.toMatch(/核對佇列|私有|工作焦點|lane\.1/)
   expect(JSON.parse(reduced).members[0].queue.pending).toBe(1)
-  expect(await watch.call({ who: 'themis', since: '2h' })).toContain(at(100))
+  expect(await watch.call({ who: 'themis', since: '2h' })).toContain('  15:58　工作中')   // a history line: the hour, not the raw ISO string
   expect(requests.some(p => p.includes('since=2026-12-11T06'))).toBe(true)
   expect(requests).not.toContain('/v1/members/peer')
 })
@@ -125,6 +125,20 @@ test('legacy: a name on a later page of the member list is found, and a member t
     expect(named).toContain('佇列 2')
     expect(requests).toContain('/v1/members/ghost')
   } finally { if (before === undefined) delete process.env.ORG_CHART_PATH; else process.env.ORG_CHART_PATH = before }
+})
+test('the work line labels its parts, is absent when the block is empty, and long spans read in hours and days', async () => {
+  const { duration } = await import('./watch-view.ts')
+  expect([59, 60, 3599, 3600, 11100, 86400, 187200].map(duration)).toEqual(['59 秒', '1 分', '59 分', '1 小時', '3 小時 5 分', '1 天', '2 天 4 小時'])
+  const base = { name: 'themis', status: { rollup: { activity: 'running' }, queue: { pending: 0 }, reported_at: at(5) } }
+  const serve = (work: unknown) => new Watch({ ...options, request: async (_,p) => p.startsWith('/v1/watch') ? missing
+    : p === '/status?agent=*' ? ok({ agents: [{ agent: 'themis', state: 'busy', work }] }) : p === '/v1/members/themis' ? ok({ data: base }) : { status: 403, json: {} } })
+  const full = await serve({ model: 'claude-x', context_tokens: 8931, session_started_at: at(7200), session_start: 'clear', focus: '盤後對帳\n核對兩筆差額',
+    tasks: { open: 2, in_progress: ['核對成交回報'] }, commitments: [{ id: 'cm-1', who: 'kairos', what: '交付差額明細', due: at(-3600) }] }).call({ who: 'themis', detail: true })
+  expect(full).toContain('  工作　claude-x　脈絡 8,931 tokens　這一段 14:00 起（清空後）　焦點：盤後對帳 核對兩筆差額　待辦 2 件，進行中：核對成交回報')
+  expect(full).toContain('  承諾　cm-1　對 kairos　交付差額明細　期限 17:00')
+  const empty = await serve({ model: null, context_tokens: null, session_started_at: null, session_start: null, focus: null, tasks: null, commitments: [] }).call({ who: 'themis', detail: true })
+  expect(empty).not.toContain('工作　')
+  expect(empty.split('\n').some(l => l.trim() === '工作')).toBe(false)
 })
 test('404 and a forbidden wildcard fall back to self; an unconnected daemon reads local children', async () => {
   const requests: string[] = []
