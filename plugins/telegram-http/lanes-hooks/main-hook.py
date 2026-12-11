@@ -157,9 +157,9 @@ def main():
                 if isinstance(value, str) and value:
                     body['watch_hash'] = hashlib.sha256(value.encode()).hexdigest()
                     break
-            # The ordinary brief cuts at 300 characters. Only the local wait classifier needs the remainder.
+            # A truncated command is not enough to classify a wait. Its digest can join the full local transcript row.
             if p.get('tool_name') == 'Bash' and isinstance(ti.get('command'), str) and len(ti['command']) > 300:
-                body['watch_command'] = ti['command']
+                body['watch_command_clipped'] = True
         b = brief(ti)
         if b:
             body['tool_brief'] = b

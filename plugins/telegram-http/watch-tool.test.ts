@@ -54,11 +54,12 @@ test('local resolver binds main, lane and subagent to owned files, including sid
   const line = JSON.stringify({ type: 'assistant', timestamp: at(10), isSidechain: true, message: { content: [{ type: 'text', text: '已核對' }] } }) + '\n'
   mkdirSync(join(dir, 's', 'subagents'), { recursive: true }); mkdirSync(join(dir, 'worker', 'subagents'), { recursive: true })
   for (const f of ['s.jsonl', 'worker.jsonl','s/subagents/agent-a.jsonl','worker/subagents/agent-b.jsonl','outside.jsonl']) writeFileSync(join(dir,f), line)
+  writeFileSync(join(dir, 's/subagents/agent-a.meta.json'), JSON.stringify({ toolUseId: 'toolu_dispatch' }))
   symlinkSync(join(dir, 'outside.jsonl'), join(dir, 's/subagents/agent-link.jsonl'))
   const children = new ChildrenReader({ main: () => ({ dir, session_id: 's', alive: true }), routingFile: '',
     lanes: () => [{ id: 'lane.1', kind: 'reflex', session_id: 'worker', transcript: join(dir, 'worker.jsonl'), run: { state: 'running', at: at(120) } }] })
   const watch = new Watch({ ...options, transcript: t => children.transcriptFor(t) })
-  for (const target of ['main','a','b','lane.1']) {
+  for (const target of ['main','a','b','lane.1','toolu_dispatch']) {
     const text = await watch.call({ minutes: 2, target })
     expect(text).toContain(`nestor／${target}　15:58–16:00`); expect(text).toContain('15:59　已核對')
   }
@@ -88,7 +89,7 @@ test('observation response answers owned targets once, shortens one heartbeat an
   const observation = programRecord({ state: 'idle' }, {}).observation
   const peek = [{ id: 'p1', target: 'main', minutes: 2 },{ id: 'p2', target: 'outsider', minutes: 2 }]
   const sender = new ObservationPut({ agent: 'me', on: () => true, log() {}, exception() {},
-    put: async () => ({ status: 200, json: ++reports === 1 ? { peek, peek_again_s: .15 } : {} }), peek: r => responder.answer(r),
+    put: async () => ({ status: 200, json: ++reports === 1 ? { data: { name: 'me' }, peek, peek_again_s: .15 } : {} }), peek: r => responder.answer(r),
     refresh: () => sender.update(observation) }, { heartbeatMs: 10_000 })
   try {
     sender.update(observation)
@@ -135,3 +136,35 @@ test('real connector exposes watch through MCP and publishes its local verdict a
     expect((await daemon.call('watch', { minutes: 2 })).text).toContain('完成檢查')
   } finally { await daemon?.stop(); api.stop(); fake.stop(true) }
 }, 25_000)
+
+test('local health computes a verdict with Onsen recording disabled', async () => {
+  const api = startBotApiMock(), root = mkdtempSync(join(tmpdir(), 'watch-local-'))
+  let daemon
+  try {
+    daemon = await startTgDaemon(api, root, 111, { GENESIS_LANES: '0', ONSEN_RECORD: '0', ONSEN_BASE: 'http://127.0.0.1:1',
+      ONSEN_CREDENTIAL_FILE: join(root, 'unused'), ONSEN_PEER_LOOKUP: '0' })
+    const reg = join(daemon.home, '.claude', 'sessions')
+    mkdirSync(reg, { recursive: true })
+    writeFileSync(join(reg,process.pid+'.json'), JSON.stringify({ sessionId: 'local-main', pid: process.pid, cwd: daemon.ws,
+      status: 'idle', kind: 'interactive', procStart: osProcStart(process.pid), startedAt: Date.now() - 1000 }))
+    await daemon.client()
+    const health: any = await fetch('http://127.0.0.1:' + daemon.port + '/healthz').then(r => r.json())
+    expect(health.verdict).toMatchObject({ kind: 'idle', level: 0 })
+    expect(health.onsen.status).toBeUndefined()
+  } finally { await daemon?.stop(); api.stop() }
+}, 20_000)
+
+test('a pending peek can actually expire or finish on a later watch without opening another request', async () => {
+  let posts = 0, state = 'pending', clock = now
+  const watch = new Watch({ ...options, now: () => clock, request: async (method, path) => {
+    if (method === 'POST') return { status: 201, json: { id: ++posts } }
+    return { status: 200, json: { state, steps: { target: 'main', from: at(120), to: at(0), steps: [], truncated: false } } }
+  } })
+  const args = { member: 'themis', minutes: 2 }
+  const callers = await Promise.all([watch.call(args), watch.call(args)])
+  expect(callers.every(text => text.includes('相同參數'))).toBe(true); expect(posts).toBe(1)
+  clock += 120_000; state = 'expired'
+  expect(await watch.call(args)).toBe('themis 的常駐程式沒有回應（版本太舊或不在線）。'); expect(posts).toBe(1)
+  state = 'pending'; await watch.call(args); state = 'done'
+  expect(await watch.call(args)).toContain('themis／main'); expect(posts).toBe(2)
+})

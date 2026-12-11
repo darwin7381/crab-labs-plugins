@@ -188,11 +188,17 @@ export class ChildrenReader {
     if (lane) return owned(dirname(lane.transcript), lane.session_id + '.jsonl')
     if (!fileId(target)) return null
     const sub = 'agent-' + target + '.jsonl'
-    const path = owned(main.dir, main.session_id, 'subagents', sub)
-    if (path) return path
-    for (const l of lanes) {
-      const path = owned(dirname(l.transcript), l.session_id, 'subagents', sub)
+    const owners: [string, string][] = [[main.dir, main.session_id], ...lanes.map((l): [string, string] => [dirname(l.transcript), l.session_id])]
+    for (const [dir, sid] of owners) {
+      const path = owned(dir, sid, 'subagents', sub)
       if (path) return path
+    }
+    // 1.59.48 agent_details.id is frequently the dispatch's toolUseId. Resolve that public ID
+    // through the owner's sidecar, exactly as agentRows associated it with the transcript.
+    for (const [dir, sid] of owners) {
+      const metas = this.sidecars.list(join(dir, sid, 'subagents'), new Set())
+      for (const [id, meta] of metas) if (meta.toolUseId === target && fileId(id))
+        return owned(dir, sid, 'subagents', 'agent-' + id + '.jsonl')
     }
     return null
   }

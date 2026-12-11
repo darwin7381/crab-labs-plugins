@@ -79,7 +79,7 @@ export function recentSteps(transcriptPath: string, minutes: number, nowMs = Dat
         for (const b of blocks) {
           if (b?.type === 'tool_use' && typeof b.name === 'string') {
             const tool: Extract<Step, { kind: 'tool' }> = { at, kind: 'tool', tool: clipped(b.name, 120) ?? 'tool',
-              what: toolWhat(b.name, b.input), ms: null, ok: null }
+              what: toolWhat(b.name, b.input, true), ms: null, ok: null }
             if (typeof b.id === 'string') open.set(b.id, tool)
             add(tool)
           } else if (b?.type === 'text' && typeof b.text === 'string') {

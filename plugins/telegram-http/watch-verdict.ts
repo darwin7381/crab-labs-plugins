@@ -4,7 +4,7 @@ import { clipped } from './children-transcript.ts'
 import type { ChildrenView } from './children-view.ts'
 import { linesBack } from './transcript-lines.ts'
 import { isWallRecord, hhmmTaipei } from './usage-wall.ts'
-import type { Observation } from './screen-status.ts'
+import { isVerdictMenu, type Observation } from './screen-status.ts'
 import type { StatusView } from './onsen-status.ts'
 
 export type VerdictKind = 'working' | 'idle' | 'sleep_wait' | 'waiting_on_done' | 'idle_with_work' | 'menu_wait'
@@ -32,8 +32,7 @@ export function bashWait(command: unknown): Wait | null {
     const seconds = parts.reduce((n, p) => { const m = duration.exec(p)!; return n + Number(m[1]) * sleepUnit[m[2]!]! }, 0)
     return { seconds: Number.isFinite(seconds) ? seconds : null }
   }
-  if (/^(?:while|until)\s+[\s\S]+?(?:;|\n)\s*do\s+[\s\S]*?\bdone\s*;?$/.test(s)
-    && /(?:\bdo\s+|[;\n]\s*)sleep\s+\d+(?:\.\d+)?[smhd]?(?:\s*[;\n])/.test(s)) return { seconds: null }
+  if (/^(?:while|until)\s+[\s\S]+?(?:;|\n)\s*do\s+sleep\s+\d+(?:\.\d+)?[smhd]?\s*(?:;|\n)\s*done\s*;?$/.test(s)) return { seconds: null }
   return null
 }
 type Call = { name: string; hash: string | null; at: number }
@@ -96,13 +95,15 @@ export class WatchHistory {
   private calls: Call[] = []
   private results: Outcome[] = []
   private bash: Wait | null = null
+  private clippedCommand: string | null = null
   private hookAt = -Infinity
-  taskList: string | undefined
+  private taskList: string | undefined
+  taskListFor(sid: string): string | undefined { return sid === this.session ? this.taskList : undefined }
 
   /** Called only for the registered main's hooks. A repeated PreToolUse is a separate call. */
   hook(sid: string, b: any, at: number): void {
     if (sid !== this.session) {
-      this.session = sid; this.calls = []; this.results = []; this.bash = null; this.hookAt = -Infinity; this.taskList = undefined
+      this.session = sid; this.calls = []; this.results = []; this.bash = null; this.clippedCommand = null; this.hookAt = -Infinity; this.taskList = undefined
     }
     if (typeof b.task_list_id === 'string') this.taskList = b.task_list_id
     const name = toolName(b.tool_name)
@@ -111,14 +112,15 @@ export class WatchHistory {
       const hash = /^[a-f0-9]{64}$/.test(b.watch_hash ?? '') ? b.watch_hash : callHash(input)
       this.calls.push({ name, hash, at })
       if (this.calls.length > 8) this.calls.shift()
-      this.bash = name === 'Bash' ? bashWait(b.watch_command ?? input?.command) : null
+      this.bash = name === 'Bash' && !b.watch_command_clipped ? bashWait(input?.command) : null
+      this.clippedCommand = name === 'Bash' && b.watch_command_clipped === true ? hash : null
       this.hookAt = at
     } else if (b.event === 'PostToolUse' || b.event === 'PostToolUseFailure') {
       this.results.push({ name, error: b.tool_error === true || b.event === 'PostToolUseFailure', at })
       if (this.results.length > 3) this.results.shift()
-      this.bash = null; this.hookAt = at
+      this.bash = null; this.clippedCommand = null; this.hookAt = at
     } else if (b.event === 'StopFailure' || b.event === 'SessionEnd' || b.event === 'Stop' && b.phase === 'final') {
-      this.bash = null; this.hookAt = at
+      this.bash = null; this.clippedCommand = null; this.hookAt = at
     }
   }
   read(path: string | null, sid: string): History {
@@ -131,7 +133,8 @@ export class WatchHistory {
     if (this.session !== sid) return h
     return { assistants: h.assistants, calls: this.calls.length ? this.calls : h.calls,
       results: this.results.length >= 3 && this.results.at(-1)!.at >= (h.results.at(-1)?.at ?? 0) ? this.results : h.results,
-      bash: this.hookAt >= (h.calls.at(-1)?.at ?? 0) ? this.bash : h.bash }
+      bash: this.clippedCommand && this.clippedCommand === h.calls.at(-1)?.hash ? h.bash
+        : this.hookAt >= (h.calls.at(-1)?.at ?? 0) ? this.bash : h.bash }
   }
 }
 
@@ -182,26 +185,33 @@ export function watchVerdict(f: VerdictFacts, now: number, settings = watchSetti
   const children = f.children?.children.filter(c => c.kind === 'subagent') ?? []
   const running = children.filter(c => c.state === 'running')
   const complete = f.children && (!f.children.truncated || f.children.running <= f.children.children.filter(c => c.state === 'running').length)
-  const waiting = main?.doing?.kind === 'waiting_subagents' || Number(d.subagents) > 0 || (idle && Number(bg?.agents) > 0)
+  const waiting = waitsForChildren(view, o)
   const doneAt = Math.max(f.noRunningSince, since)
   if (complete && waiting && !running.length && now - doneAt > 60_000)
-    return result('waiting_on_done', doneAt, `等 ${Math.max(Number(bg?.agents) || 0, Number(d.subagents) || 0, children.length)} 支，都已結束`)
+    return result('waiting_on_done', doneAt, `等 ${Math.max(Number(bg?.agents) || 0, Number(d.subagents) || 0) || children.length} 支，都已結束`)
   const times = running.map(c => atMs(c.last_activity_at ?? c.started_at))
   if (complete && times.length && times.every(t => now - t > settings.quietRed * 1000))
     return result('children_quiet', Math.max(...times), `${times.length} 支，最久安靜 ${minutes(now - Math.min(...times))} 分`)
   const shells = Number(bg?.shells) || Number(!!d.background_shell), monitors = Number(bg?.monitors) || 0
   const pending = o.queue.pending ?? 0
   if (idle && now - since > settings.idle * 1000 && !running.length && !Number(bg?.agents) && !shells && !monitors
-    && (f.openTasks > 0 || pending > 0) && !f.children?.truncated)
+    && (f.openTasks > 0 || pending > 0) && (!f.children || complete))
     return result('idle_with_work', since, `閒 ${minutes(now - since)} 分；Task ${f.openTasks} 件；佇列 ${pending}`)
   if (!idle && (main?.turn || view.state === 'busy' || view.state === 'stuck')) return result('working', since, tool?.name ? toolName(tool.name) : '')
   return result('idle', since, [shells ? `背景 shell ${shells}` : '', monitors ? `監看 ${monitors}` : ''].filter(Boolean).join('、'))
 }
 
+export function waitsForChildren(view: StatusView, o: Observation): boolean {
+  return o.sessions.find(s => s.kind === 'main')?.doing?.kind === 'waiting_subagents' || Number(view.detail?.subagents) > 0
+    || view.state === 'idle' && Number(o.background?.agents) > 0
+}
+
 export function menuOf(v: StatusView, o: Observation): string | null {
   const blocker = o.sessions.find(s => s.kind === 'main')?.blockers.find(b => b.menu_kind)
-  if (typeof v.detail?.waitingFor === 'string' && v.detail.waitingFor && (v.state === 'waiting' || v.state === 'walled' || v.detail.walled))
-    return clipped(v.detail.waitingFor, 80)
+  if (v.detail?.waitingFor && (v.state === 'waiting' || v.state === 'walled' || v.detail.walled)) {
+    const kind = v.detail.waitingFor
+    return isVerdictMenu(kind) && kind !== 'none' ? kind : blocker?.menu_kind ?? 'other'
+  }
   return blocker?.menu_kind ?? null
 }
 

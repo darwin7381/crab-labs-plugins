@@ -74,7 +74,7 @@ import { agentRowsEnabled } from './onsen-agent-rows.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
 import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
-import { WatchHistory, watchVerdict, watchSettings, menuOf, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
+import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
 import { lastAnswerModel } from './model-transcript.ts'
 import { OpenWorkStop, readOpenTasks, taskListId, TASK_CHECK_RULE } from './lanes-open-work.ts'
@@ -4307,9 +4307,35 @@ const registry = new OnsenStatus.Registry({
 const background = new BackgroundAgents()
 const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt)
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
+const watchHistory = new WatchHistory(), watchSince = new Since()
+type WatchRecord = { view: OnsenStatus.StatusView; observation: Observation }
+let standaloneRecord: WatchRecord | null = null
+let refreshStandalone: (() => void) | undefined
+function watchHook(b: any): void {
+  const g = Lanes.mainGenRow()
+  if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
+}
+function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
+  const now = f.now ?? Date.now(), sid = f.session_id ?? ''
+  const children = childrenView.read(), gen = Lanes.mainGenRow()
+  const hookPath = gen?.session_id === sid ? gen.transcript_path : null
+  const path = validFileId(sid) ? (typeof hookPath === 'string' && basename(hookPath) === sid + '.jsonl' ? hookPath : join(TRANSCRIPT_DIR, sid + '.jsonl')) : null
+  let openTasks = 0
+  if (r.view.state === 'idle' && sid) {
+    try { openTasks = readOpenTasks(taskListId(sid, watchHistory.taskListFor(sid) ?? (gen?.session_id === sid ? gen.task_list_id : undefined)), now).length } catch {}
+  }
+  localVerdict = watchVerdict({ view: r.view, observation: r.observation, children, history: watchHistory.read(path, sid), openTasks,
+    menuSince: watchSince.at('watch.menu', JSON.stringify([sid, menuOf(r.view, r.observation)]), now),
+    wallSince: watchSince.at('watch.wall', JSON.stringify([sid, !!r.view.detail?.walled || r.view.state === 'walled']), now),
+    noRunningSince: watchSince.at('watch.children', JSON.stringify([sid, waitsForChildren(r.view, r.observation) && !!children && !children.children.some(c => c.kind === 'subagent' && c.state === 'running')]), now),
+    clearedWallMs: wallReader.state()?.clearedMs }, now, watchSettings())
+}
 const watchTool = new Watch({ agent: ONSEN_AGENT || lanesAgent, children: () => childrenView.read(), transcript: target => childrenView.transcriptFor(target),
   request: onsen ? (method, path, body, timeout) => onsen.request(method, path, body, timeout) : undefined,
-  localStatus: () => ({ ...(onsenStatusNow?.() as object ?? {}), verdict: localVerdict }) })
+  localStatus: () => {
+    refreshStandalone?.()
+    return { ...(standaloneRecord?.view ?? {}), observation: standaloneRecord?.observation, ...(onsenStatusNow?.() as object ?? {}), verdict: localVerdict }
+  } })
 const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid)
 const openWorkStop = Lanes.LANES_ON && !INBOX_ONLY && switchOn(process.env.LANES_OPEN_WORK_STOP, lanesAgent)
   ? new OpenWorkStop(lanesAgent, STATE_DIR, sid => (backgroundAgents(sid)?.agents ?? 0) > 0, m => log('warn', m)) : undefined
@@ -4633,6 +4659,25 @@ function liveSetting(k: LiveKey): string | undefined {
 void takeMode?.probe()
 const jevScreenValue = (): string | undefined => liveSetting('JEV_SCREEN')
 if (!INBOX_ONLY && (Lanes.LANES_ON || onsen?.cfg.record)) registry.start()
+// With reporting disabled, the local health and MCP views still use the registry and the same verdict rules.
+if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
+  if (Lanes.LANES_ON) Lanes.observeLanes({ mainEvent: watchHook })
+  refreshStandalone = () => {
+    const now = Date.now(), w = wallReader.state(), gen = Lanes.mainGenRow()
+    const inputs = registry.inputs({ queuedJoey: Lanes.LANES_ON ? Lanes.mainQueuedJoey() : 0,
+      wall: w?.walled ? { walled: true, until: w.resets_at, kind: w.kind } : null })
+    const sid = registry.mainSessionId() ?? gen?.session_id ?? null
+    if (gen?.session_id === sid && gen?.state === 'in_turn') {
+      const tool = gen.tool_open
+      inputs.turn = { turn_started_at: gen.ts, subagents: 0, tool: tool ? { name: tool, started_at: gen.ts } : null }
+    }
+    const f: RecordFacts = { now, session_id: sid, backgroundAgents: () => backgroundAgents(sid),
+      since: (key, value) => watchSince.at(key, value, now), queue: Lanes.LANES_ON ? Lanes.mainQueueCounts(true) : null }
+    standaloneRecord = programRecord(OnsenStatus.statusOf(inputs), f)
+    updateWatchVerdict(standaloneRecord, f)
+  }
+  setInterval(refreshStandalone, 15_000).unref()
+}
 if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   // WO-175 (ONSEN_CALL_STATE, on unless 0; lanes on): the Calls this agent received (the call id its pulled item carries, Onsen 0.24.1), their moments
   // as PUT /v1/calls/<id>/state through the spool. The router's and a lane run's end come from lanes.ts, the turn moments from the journal tap
@@ -4683,24 +4728,11 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     refresh: () => { try { feed(compute()) } catch (e) { log('warn', `onsen: status: ${e}`) } },
     exception: line => { try { mkdirSync(dirname(obsExceptions), { recursive: true }); appendFileSync(obsExceptions, JSON.stringify(line) + '\n') } catch {} },
     log: (lv, m) => log(lv, m) })
-  const watchHistory = new WatchHistory()
   const feed = (v: OnsenStatus.StatusView): void => {
     let f: RecordFacts = {}
     try { f = recordFacts() } catch (e) { log('warn', `onsen: status facts: ${e}`) }
     const r = screenStatus ? screenStatus.record(v, f, true) : programRecord(v, f)
-    const now = f.now ?? Date.now(), sid = f.session_id ?? ''
-    const children = childrenView.read(), gen = Lanes.mainGenRow()
-    const hookPath = gen?.session_id === sid ? gen.transcript_path : null
-    const path = validFileId(sid) ? (typeof hookPath === 'string' && basename(hookPath) === sid + '.jsonl' ? hookPath : join(TRANSCRIPT_DIR, sid + '.jsonl')) : null
-    let openTasks = 0
-    if (r.view.state === 'idle' && sid) {
-      try { openTasks = readOpenTasks(taskListId(sid, watchHistory.taskList), now).length } catch {}
-    }
-    localVerdict = watchVerdict({ view: r.view, observation: r.observation, children, history: watchHistory.read(path, sid), openTasks,
-      menuSince: sinceMem.at('watch.menu', JSON.stringify([sid, menuOf(r.view, r.observation)]), now),
-      wallSince: sinceMem.at('watch.wall', JSON.stringify([sid, !!r.view.detail?.walled || r.view.state === 'walled']), now),
-      noRunningSince: sinceMem.at('watch.children', JSON.stringify([sid, children ? children.children.some(c => c.kind === 'subagent' && c.state === 'running') : null]), now),
-      clearedWallMs: wallReader.state()?.clearedMs }, now, watchSettings())
+    updateWatchVerdict(r, f)
     const setting = liveSetting('ONSEN_VERDICT')
     publishVerdict(r, localVerdict, setting === '1' || switchOn(setting, ONSEN_AGENT))
     const pub = r.view
@@ -4726,11 +4758,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   const turnEnded = (t: OnsenStatus.TurnEnded): void => log('info', `onsen: turn_end ${t.session} ${t.turn_id} ${t.outcome} bound=[${t.bound.join(',')}] facts=${t.facts}`)
   const tap = Lanes.LANES_ON ? new OnsenStatus.LanesTap({ facts, joey: onsenJoeyOf, gen: () => Lanes.mainGenRow(), changed: kick, trigger: row => Lanes.triggerOfItem(row), turnEnded,
     calls, callOf: id => Lanes.callOfEvent(id) }) : null
-  if (tap) Lanes.observeLanes({ journal: (r, l) => tap.journal(r, l), mainEvent: b => {
-    const g = Lanes.mainGenRow()
-    if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
-    tap.mainEvent(b)
-  }, calls })
+  if (tap) Lanes.observeLanes({ journal: (r, l) => tap.journal(r, l), mainEvent: b => { watchHook(b); tap.mainEvent(b) }, calls })
   // WO-165: seen (lanes off) comes from this read; it follows the registry's main session (its <session id>.jsonl) at once, so a new session's first
   // message is not seen only at the next 10 s rescan (registry is set up below: read only once the block has run)
   const watch = tap ? null : new OnsenStatus.TurnWatch({ dir: () => consumptionCheckAvailable() ? TRANSCRIPT_DIR : null, facts, joey: onsenJoeyOf, changed: kick,
@@ -5425,6 +5453,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
     // /healthz — daemon health probe for supervisor. Returns 200 + JSON. Cheap,
     // unauthenticated; relies on 127.0.0.1 bind for security (LAN-firewalled).
     if (u.pathname === '/healthz') {
+      refreshStandalone?.()
       const body = {
         ok: true,
         plugin: 'telegram-http',

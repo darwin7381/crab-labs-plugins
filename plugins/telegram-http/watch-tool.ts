@@ -108,6 +108,7 @@ export function stepsText(member: string, value: Steps): string {
 export class Watch {
   private desk: { names: string[]; at: number } | null = null
   private loading?: Promise<any[]>
+  private peeks = new Map<string, { at: number; opened: Promise<Answer> }>()
   constructor(readonly d: Deps) {}
   private now() { return (this.d.now ?? Date.now)() }
 
@@ -184,19 +185,39 @@ export class Watch {
         if (r?.status !== 200 || !payload(r)) return `無法取得 ${who} 的現況。`
         return detail(memberView({ ...payload(r), name: who }), this.now())
       }
-      const posted = await request('POST', path + '/peek', { target, minutes: Math.min(minutes as number, MAX_MINUTES) }, 5_000)
+      return await this.peek(who, target, Math.min(minutes as number, MAX_MINUTES), request)
+    } catch { return '暫時讀不到這次 watch 的紀錄。' }
+  }
+  private async peek(who: string, target: string, minutes: number, request: Request): Promise<string> {
+    // A long poll is shorter than the request lifetime. Rechecking the same session must
+    // collect its original result or expiry, even when two callers start together.
+    const now = this.now(), key = JSON.stringify([who, target, minutes])
+    for (const [k, entry] of this.peeks) if (now - entry.at > 12 * 60_000) this.peeks.delete(k)
+    let entry = this.peeks.get(key)
+    if (!entry) {
+      entry = { at: now, opened: request('POST', '/v1/members/' + encodeURIComponent(who) + '/peek', { target, minutes }, 5_000) }
+      this.peeks.set(key, entry)
+    }
+    let keep = false
+    try {
+      const posted = await entry.opened
       if (posted?.status === 403) return forbidden(who)
       const id = payload(posted)?.id
       if (!posted || posted.status < 200 || posted.status >= 300 || !peekId(id)) return `無法向 ${who} 取得步驟。`
+      keep = true // a transport timeout can be retried with this same id
       const r = await request('GET', '/v1/peek/' + encodeURIComponent(id) + '?wait=25', undefined, 26_000)
-      if (r?.status === 403) return forbidden(who)
       const answer = payload(r)
+      if (r?.status === 200 && answer?.state === 'pending') return `${who} 的常駐程式仍未回覆，已等待 25 秒。用相同參數可再查看。`
+      keep = false
+      if (r?.status === 403) return forbidden(who)
       if (r?.status === 410 || answer?.state === 'expired') return expired(who)
       if (r?.status === 200 && answer?.state === 'done' && Array.isArray(answer.steps?.steps)) return stepsText(who, answer.steps)
-      if (r?.status === 200 && answer?.state === 'pending') return `${who} 的常駐程式仍未回覆，已等待 25 秒。`
       return `無法取得 ${who} 的步驟。`
-    } catch { return '暫時讀不到這次 watch 的紀錄。' }
+    } finally {
+      if (!keep && this.peeks.get(key) === entry) this.peeks.delete(key)
+    }
   }
+
 }
 function peekId(id: unknown): id is string | number {
   return typeof id === 'number' ? Number.isSafeInteger(id) && id >= 0 : idOK(id)

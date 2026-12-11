@@ -1,6 +1,7 @@
 import { closeSync, fstatSync, openSync, readSync, type Stats } from 'node:fs'
 import { isGenuineAssistant, TRANSCRIPT_TAIL_BYTES } from './liveness.ts'
 
+import { redact } from './duty-officer.ts'
 import { isWallRecord } from './usage-wall.ts'
 
 export type ChildDoing =
@@ -18,17 +19,21 @@ export function clipped(value: unknown, limit: number): string | null {
   return Array.from(flat.slice(0, limit * 2)).slice(0, limit).join('') || null
 }
 
-export function toolWhat(tool: string, input: any): string | null {
+export function toolWhat(tool: string, input: any, mask = false): string | null {
+  const show = (v: unknown, limit: number) => clipped(mask ? redact(v) : v, limit)
   switch (tool) {
-    case 'Read': case 'Edit': case 'Write': return clipped(input?.file_path, 120)
-    case 'NotebookEdit': return clipped(input?.notebook_path ?? input?.file_path, 120)   // its path field is notebook_path
-    case 'Bash': case 'Agent': case 'Task': return clipped(input?.description, 120)
-    case 'Grep': case 'Glob': return clipped(input?.pattern, 80)
-    case 'WebSearch': return clipped(input?.query, 80)
-    case 'Skill': return clipped(input?.skill, 120)
+    case 'Read': case 'Edit': case 'Write': return show(input?.file_path, 120)
+    case 'NotebookEdit': return show(input?.notebook_path ?? input?.file_path, 120)   // its path field is notebook_path
+    case 'Bash':
+      if (mask && typeof input?.command === 'string' && input.command.trim() && input.description?.includes?.(input.command.trim())) return null
+      return show(input?.description, 120)
+    case 'Agent': case 'Task': return show(input?.description, 120)
+    case 'Grep': case 'Glob': return show(input?.pattern, 80)
+    case 'WebSearch': return show(input?.query, 80)
+    case 'Skill': return show(input?.skill, 120)
     case 'WebFetch':
       if (typeof input?.url !== 'string') return null
-      try { return clipped(new URL(input.url).host, 120) } catch { return null }
+      try { return show(new URL(input.url).host, 120) } catch { return null }
     default: return null
   }
 }

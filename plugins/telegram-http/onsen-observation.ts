@@ -122,10 +122,10 @@ export class ObservationPut {
     this.stats.last_status = r.status
     if (r.status >= 200 && r.status < 300) {
       this.stats.last_ok_at = new Date(this.now()).toISOString(); this.stats.last_error = null
-      const answer = r.json?.data ?? r.json
+      const peek = r.json?.peek ?? r.json?.data?.peek
       if (!this.stopped && this.d.on()) {
-        if (Array.isArray(answer?.peek) && answer.peek.length) void this.d.peek?.(answer.peek).catch(() => {})
-        const sooner = answer?.peek_again_s
+        if (Array.isArray(peek) && peek.length) void this.d.peek?.(peek).catch(() => {})
+        const sooner = r.json?.peek_again_s ?? r.json?.data?.peek_again_s
         if (typeof sooner === 'number' && Number.isFinite(sooner) && sooner > 0 && sooner * 1000 < this.heartbeatMs)
           this.arm(Math.max(100, sooner * 1000))
       }

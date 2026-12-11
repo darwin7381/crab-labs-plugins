@@ -50,6 +50,7 @@ test('tool timeout takes precedence over waits; no timeout has the 15-minute bou
   expect(bashWait('until test -f done; do sleep 2; done')).toEqual({ seconds: null })
   expect(bashWait('sleep 2 && echo done')).toBeNull()
   expect(bashWait('echo sleep 600')).toBeNull()
+  expect(bashWait('while true; do make all; sleep 2; done')).toBeNull()
 })
 
 test('hook polling is a contiguous suffix of eight digests in ten minutes, isolated by session', () => {
@@ -105,4 +106,15 @@ test('wire switch off preserves both legacy payloads byte for byte; switching on
   publishVerdict(f, verdict, true); status.update(f.view)
   expect(f.observation.verdict).toEqual(verdict); expect(writes[1].verdict).toEqual(verdict); expect(status.current()?.verdict).toEqual(verdict)
   status.stop()
+})
+
+test('long Bash hooks join the full local transcript by digest without storing the command', () => {
+  const command = 'TOKEN=' + 'x'.repeat(401) + '; sleep 600', path = join(mkdtempSync(join(tmpdir(), 'watch-hash-')), 's.jsonl')
+  writeFileSync(path, JSON.stringify({ type: 'assistant', timestamp: iso(past), message: { content: [{ type: 'tool_use', id: 't', name: 'Bash', input: { command } }] } }) + '\n')
+  const h = new WatchHistory(), hash = new Bun.CryptoHasher('sha256').update(command).digest('hex')
+  h.hook('s', { event: 'PreToolUse', tool_name: 'Bash', tool_brief: { command: command.slice(0, 300) }, watch_command_clipped: true, watch_hash: hash }, past + 10)
+  expect(h.read(path, 's').bash).toEqual({ seconds: 600 })
+  expect(JSON.stringify(h.read(path, 's'))).not.toContain('TOKEN')
+  h.hook('s', { event: 'PostToolUse', tool_name: 'Bash' }, now)
+  expect(h.read(path, 's').bash).toBeNull()
 })

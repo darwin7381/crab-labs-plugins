@@ -52,3 +52,13 @@ test('the 2 MiB byte boundary discards the partial leading row; uncommitted EOF 
     + row(-1000, 'assistant', [{ type: 'thinking' }]) + row(0, 'assistant', [{ type: 'text', text: 'partial' }]).trimEnd())
   expect(recentSteps(path, 2, now)).toMatchObject({ steps: [{ at: iso(-1000), kind: 'thinking' }], truncated: true })
 })
+
+test('tool descriptions cannot echo a Bash command or a credential crossing the preview bound', () => {
+  const path = file(row(-1000, 'assistant', [
+    { type: 'tool_use', name: 'Bash', input: { command: 'private command', description: 'Run private command' } },
+    { type: 'tool_use', name: 'Read', input: { file_path: '/work/' + 'x/'.repeat(50) + 'sk-ant-' + 'A1b'.repeat(24) } },
+  ]))
+  const r = recentSteps(path, 2, now)
+  expect(r.steps[0]).toMatchObject({ what: null })
+  expect(JSON.stringify(r.steps[1])).not.toContain('sk-ant-')
+})
