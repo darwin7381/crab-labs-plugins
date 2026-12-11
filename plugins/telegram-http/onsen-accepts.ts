@@ -2,7 +2,7 @@ import type { Observation } from './screen-status.ts'
 import { switchOn } from './fleet-config.ts'
 
 // verdict: accepted since Onsen 0.44.1, listed from 0.44.5; its own switch (ONSEN_VERDICT) had been default off like the others
-const names = ['verdict', 'work', 'rows.detail', 'rows.job', 'rows.shell', 'capabilities'] as const
+const names = ['verdict', 'work', 'rows.detail', 'rows.job', 'rows.shell', 'capabilities', 'queue.priority'] as const
 type Feature = typeof names[number]
 
 /** A blank machine setting follows the server. Keep the existing member lists as explicit overrides. */
@@ -23,8 +23,12 @@ export class ObservationAccepts {
   forWire(o: Observation): Observation {
     // 1.59.46 sent exactly these two queue fields. Keep richer queue data in the
     // local watch record; a server advertising watch extensions understands it.
-    if (this.accepted.size || !('oldest_at' in o.queue || 'items' in o.queue)) return o
-    return { ...o, queue: { pending: o.queue.pending, unread_by_member: o.queue.unread_by_member } }
+    if (!this.accepted.size) return { ...o, queue: { pending: o.queue.pending, unread_by_member: o.queue.unread_by_member } }
+    if (!this.has('queue.priority') && ('from_owner' in o.queue || 'from_supervisor' in o.queue)) {
+      const { from_owner, from_supervisor, ...queue } = o.queue
+      return { ...o, queue }
+    }
+    return o
   }
   replace(list: unknown): boolean {
     const next = new Set(names.filter(f => Array.isArray(list) && list.includes(f)))

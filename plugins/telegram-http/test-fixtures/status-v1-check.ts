@@ -41,8 +41,10 @@ export function checkObservation(s: any): string[] {
       }
     }
   }
-  const { oldest_at, items, ...queueCounts } = s.queue ?? {}
+  const { oldest_at, items, from_owner, from_supervisor, ...queueCounts } = s.queue ?? {}
   keys(queueCounts, 'pending unread_by_member', 'queue')
+  if (from_owner !== undefined || from_supervisor !== undefined)
+    check([from_owner, from_supervisor].every(v => Number.isSafeInteger(v) && v >= 0), 'queue priority counts')
   if (oldest_at !== undefined) check(oldest_at === null || isObservationTime(oldest_at), 'queue oldest_at')
   if (items !== undefined && items !== null) {
     check(Array.isArray(items) && items.length <= 5, 'queue items')

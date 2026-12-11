@@ -145,7 +145,7 @@ test('the real connector follows each last observation answer, independently add
     kind: 'interactive', status: 'busy', startedAt: Date.parse(timestamp) - 1000, procStart: osProcStart(process.pid) }))
   const ticket = join(root, 'stand-in')
   writeFileSync(ticket, 'mesh_' + 'localfixture'.repeat(4))
-  const observations: any[] = [], replies = [['work','rows.detail','rows.job','rows.shell'], ['rows.shell','capabilities'], undefined]
+  const observations: any[] = [], replies = [['work','rows.detail','rows.job','rows.shell','queue.priority'], ['rows.shell','capabilities'], undefined]
   const onsen = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
     if (req.method === 'PUT' && new URL(req.url).pathname.endsWith('/observation')) {
       observations.push(await req.json())
@@ -164,6 +164,8 @@ test('the real connector follows each last observation answer, independently add
       expect(Object.keys(o.queue)).toEqual(['pending','unread_by_member'])
       expect(o.work).toBeUndefined(); expect(o.capabilities).toBeUndefined(); expect(o.background?.agent_details).toBeUndefined()
     }
+    expect(details.queue).toMatchObject({ from_owner: 0, from_supervisor: 0 })
+    expect(Object.keys(shellOnly.queue)).toEqual(['oldest_at','items','pending','unread_by_member'])
     expect(details.capabilities).toBeUndefined(); expect(details.work).toHaveProperty('model')
     expect(details.background.agent_details.map((r: any) => r.kind).sort()).toEqual(['job','shell'])
     expect(details.background.agent_details.find((r: any) => r.kind === 'job')).toMatchObject({ for: 'adam', parent: 'main', depth: 1, what: 'verifying' })

@@ -125,9 +125,32 @@ test('the queue counts only what the main is still owed: an item whose obligatio
   expect(L.mainQueueCounts()!.pending).toBe(before + 1)
   const items = L.mainQueueCounts(true)!.items!.map(i => i.preview)
   expect(items).toContain(kept.text); expect(items).not.toContain(met.text)
+  const prioritized = L.mainQueueCounts(true, { withPriorityCounts: true })!
+  expect(prioritized.from_owner).toBe(1); expect(prioritized.from_supervisor).toBe(0)
   idleNow()
   expect(await until(() => itemOf(kept.id).state === 'offered', 1000)).toBe(true)
   await take(kept.id)
+})
+
+test('the main queue prioritizes the sender and keeps the oldest arrival even outside its five samples', () => {
+  const journal = L.__journal(), at = (i: number) => new Date(Date.UTC(2026, 11, 10, 12, i)).toISOString()
+  const names = ['peer', 'lead', 'peer', 'lead', 'peer', 'lead', 'peer', 'lead', 'joey', 'peer', 'lead', 'peer']
+  try {
+    names.forEach((from, i) => {
+      const id = 'priority-' + i
+      journal.write('event', id, 'open', { obligations: [{ kind: 'main', state: 'open', item: id }] })
+      journal.write('msg', id, i === 1 ? 'offered' : 'queued', {
+        kind: 'mesh', event: id, created: at(i), source_kind: 'peer_call', from, notif: { params: { content: '訊息 ' + i } } })
+    })
+    const q = L.mainQueueCounts(true, { supervisor: 'lead', withPriorityCounts: true })!
+    expect(q).toMatchObject({ pending: 11, unread_by_member: 1, oldest_at: at(0), from_owner: 1, from_supervisor: 5 })
+    expect(q.items?.map(i => i.at)).toEqual([8, 1, 3, 5, 7].map(at))
+  } finally {
+    for (const i of names.keys()) {
+      journal.write('msg', 'priority-' + i, 'done')
+      journal.write('event', 'priority-' + i, 'closed', { obligations: [] })
+    }
+  }
 })
 
 test('一 the offer\'s lease counts only the time the record says the main can take it: an offer out before a menu opened is not offered again while the menu is open; from the record\'s idle on, the lease runs as before', async () => {

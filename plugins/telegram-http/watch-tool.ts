@@ -35,7 +35,7 @@ export const WATCH_TOOL = {
 type Answer = { status: number; json: any } | null
 export type WatchTransport = (method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, timeoutMs?: number, cancel?: AbortSignal) => Promise<Answer>
 type Deps = { agent: string; request?: WatchTransport; children: () => ChildrenView | null; transcript: (target: string) => string | null;
-  localStatus: () => unknown; stateDir?: string; now?: () => number }
+  localStatus: () => unknown; registry?: () => Record<string, { reports_to?: string }>; stateDir?: string; now?: () => number }
 const payload = (r: Answer) => r?.json?.data ?? r?.json
 export class WatchError extends Error { constructor(message: string, readonly status = 400) { super(message) } }
 const forbidden = (who: string) => '你沒有權限查看 ' + who + ' 的明細。'
@@ -173,7 +173,9 @@ export class Watch {
   now() { return (this.d.now ?? Date.now)() }
   private get(path: string, signal?: AbortSignal) { return this.d.request?.('GET',path,undefined,5000,signal) ?? Promise.resolve(null) }
   private own(now: number): WatchMember {
-    const m = memberView({ reported_at: new Date(now).toISOString(), ...this.d.localStatus() as object, agent: this.d.agent },now,quotaTextAllowed(this.d.agent))
+    const self = this.d.agent
+    const m = memberView({ reported_at: new Date(now).toISOString(), ...this.d.localStatus() as object, agent: self },
+      now, quotaTextAllowed(self), false, undefined, this.d.registry?.()?.[self]?.reports_to)
     const children = this.d.children()
     if (children) {
       m.rows = children.children.map(r => watchRow(r,m.id,now))
@@ -231,6 +233,7 @@ export class Watch {
       if (memberView(card, this.now(), false, true, this.d.agent).rows.length) ids.add(memberId(card))
     }
     if (!ids.size && !asked.length && !r.mine) ids.add(this.d.agent)
+    const registry = this.d.registry?.()
     const members = await Promise.all([...ids].filter(idOK).map(async id => {
       let raw = areaRows.find(row => memberId(row) === id)
       const hist = r.since ? '&history=2000&since=' + encodeURIComponent(r.since) : ''
@@ -244,7 +247,7 @@ export class Watch {
       const view = detail?.status === 200 ? payload(detail) : card
       if (!raw && !view && id === this.d.agent) return this.own(this.now())
       const m = memberView({ ...view, ...raw, agent: id, status: { ...raw, ...view?.status }, history: raw?.history },
-        this.now(),quotaTextAllowed(this.d.agent),!full || detail?.status === 403,r.mine ? this.d.agent : undefined)
+        this.now(),quotaTextAllowed(this.d.agent),!full || detail?.status === 403,r.mine ? this.d.agent : undefined,registry?.[id]?.reports_to)
       if (r.since && Array.isArray(raw?.history)) {
         m.history.sort((a,b) => Date.parse(a.at ?? '') - Date.parse(b.at ?? ''))
         m.history = m.history.filter((h,i,rows) => !i || h.state !== rows[i-1]!.state || h.verdict !== rows[i-1]!.verdict)
@@ -287,11 +290,12 @@ export class Watch {
           if (found.id) ids.add(found.id)
           else unknown.push({ asked: name, close: found.close })
         }
+        const registry = this.d.registry?.()
         members = rows.filter((row: any) => idOK(memberId(row)))
           .map((row: any) => memberView({ ...row, display_name: row.display_name ?? roster.get(memberId(row))?.[0],
             history: row.history ?? (asked.length === 1 ? data.history : undefined) },now,quotaTextAllowed(self),
             // Fleet-core projects peers without an access flag. Full watch cards always carry sessions.
-            Object.hasOwn(row,'reported_s_ago') && !Array.isArray(row.sessions) && row.full !== true,r.mine ? self : undefined))
+            Object.hasOwn(row,'reported_s_ago') && !Array.isArray(row.sessions) && row.full !== true,r.mine ? self : undefined,registry?.[memberId(row)]?.reports_to))
           .filter((m: WatchMember) => ids.has(m.id) || (!asked.length && !r.mine) || (r.mine && m.rows.some(row => row.for === self)))
         if (ids.has(self) && !members.some(m => m.id === self)) members.push(this.own(now))
       } else if (asked.some(n => n !== self) || result && result.status !== 200) {

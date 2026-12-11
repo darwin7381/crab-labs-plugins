@@ -2229,7 +2229,7 @@ if (INBOX_ONLY) log('info', `onsen inbox: pull ${onsenPuller ? 'on' : 'off'}, se
 
 /** The roster (agent-registry-sync's copy of agent-registry.json). WO-158: with ONSEN_SEND on only the names are needed (send_to_agent's name check,
  *  the lanes' peer list); `url` is read only for a mailbox-type identity (BTCC's mailbox inject) and, with ONSEN_SEND off, for the push. */
-function loadInboxRegistry(): Record<string, { url?: string; desc?: string }> {
+function loadInboxRegistry(): Record<string, { url?: string; desc?: string; reports_to?: string }> {
   try { return JSON.parse(readFileSync(INBOX_REGISTRY_PATH, 'utf8')) } catch { return {} }
 }
 
@@ -4320,6 +4320,9 @@ const registry = new OnsenStatus.Registry({
 // The pin and the Stop gate share the same transcript cursor, including completion notices.
 const background = new BackgroundAgents()
 const watchAccepts = new ObservationAccepts()
+function queuePriority() {
+  return { supervisor: loadInboxRegistry()?.[ONSEN_AGENT]?.reports_to, withPriorityCounts: watchAccepts.has('queue.priority') }
+}
 // `agent-watch` where an agent's Bash finds it (watch-install.ts): the watch tool's description tells agents to run it. Only the fleet's own
 // checkout (the marketplace clone every machine pulls) takes over an existing link.
 { const linked = ensureCommandLink(join(import.meta.dir, 'bin', 'agent-watch'), join(homedir(), '.local', 'bin', 'agent-watch'), import.meta.dir.includes('/.claude/plugins/marketplaces/'))
@@ -4358,6 +4361,7 @@ function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
     clearedWallMs: wallReader.state()?.clearedMs }, now, watchSettings())
 }
 const watchTool = new Watch({ stateDir: STATE_DIR, agent: ONSEN_AGENT || lanesAgent, children: () => childrenView.read(), transcript: target => childrenView.transcriptFor(target),
+  registry: loadInboxRegistry,
   request: onsen ? (method, path, body, timeout, signal) => onsen.request(method, path, body, timeout, undefined, signal) : undefined,
   localStatus: () => {
     refreshStandalone?.()
@@ -4703,7 +4707,7 @@ if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
       inputs.turn = { turn_started_at: gen.ts, subagents: 0, tool: tool ? { name: tool, started_at: gen.ts } : null }
     }
     const f: RecordFacts = { now, session_id: sid, backgroundAgents: () => backgroundAgents(sid),
-      since: (key, value) => watchSince.at(key, value, now), queue: Lanes.LANES_ON ? Lanes.mainQueueCounts(true) : null }
+      since: (key, value) => watchSince.at(key, value, now), queue: Lanes.LANES_ON ? Lanes.mainQueueCounts(true, queuePriority()) : null }
     localWatchRecord = programRecord(OnsenStatus.statusOf(inputs), f)
     updateWatchVerdict(localWatchRecord, f)
   }
@@ -4844,11 +4848,13 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   }
   const recordFacts = (): RecordFacts => {
     const now = Date.now()
+    const priority = queuePriority()
     const t = tap ? tap.turnFacts() : watch?.turnFacts() ?? null
     const ownTmux = (process.env.CHANNEL_BOT_TMUX_SESSION ?? '').trim()
     return { ...mainFacts(), now, since: (k, val) => sinceMem.at(k, val, now), turn: t ? { id: t.id, started_at: t.started_at, trigger: t.trigger } : null,
       turn_thread: t?.thread ?? null, last_turn: tap ? tap.lastTurn() : watch?.lastTurn() ?? null,
-      queue: tap ? Lanes.mainQueueCounts(!takeMode?.active) : facts.counts(true), scheduleThread: th => Lanes.LANES_ON && Lanes.threadKeyKind(th) === 'schedule',
+      queue: tap ? Lanes.mainQueueCounts(!takeMode?.active || priority.withPriorityCounts, priority) : facts.counts(true, priority),
+      scheduleThread: th => Lanes.LANES_ON && Lanes.threadKeyKind(th) === 'schedule',
       // WO-180 (Chiron 04:42Z): who a menu waits on (screen-status.ts assigned): the duty officer while it watches the pane, the person it asked once it
       // asked (that question's Action), a permission prompt the person it went to on Telegram; the person is access.json's, as the Actions' assignees
       dutyWatches: !!ownTmux && !!dutyOfficer?.handles(ownTmux), person: mainPerson(),

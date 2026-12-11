@@ -24,7 +24,7 @@
 import { warnSend } from './outbound-log.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
-import { queueDetails, queueItem, type ObservationQueue } from './onsen-queue.ts'
+import { queueDetails, queueItem, type ObservationQueue, type QueuePriority } from './onsen-queue.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -1283,19 +1283,20 @@ function itemOwed(r: Row): boolean {
 /** WO-169 (the observation's queue): the main's items not yet handed into its conversation (queued) / handed in, not yet in a turn (offered).
  *  Only what is still owed to it: a row whose obligation was met or dropped another way stays `queued` in M1 and is never offered. Counting those,
  *  a trading desk main read 「佇列 255」 for two weeks (2026-12-12: 255 queued rows, 196 met, 58 dropped, 1 owed), and its five 「oldest」 were all of them. */
-export function mainQueueCounts(withItems = false): ObservationQueue | null {
+export function mainQueueCounts(withItems = false, priority?: QueuePriority): ObservationQueue | null {
   try {
     if (D?.role !== 'tg' || !main) return null
     const rows = main.items(r => (r.state === 'queued' || r.state === 'offered') && itemOwed(r))
     const pending = rows.filter(r => r.state === 'queued').length
     const counts = { pending, unread_by_member: rows.length - pending }
     if (!withItems) return counts
-    return { ...counts, ...queueDetails(rows, r => r.created, (r, at) => {
+    const entries = rows.map(r => {
       const p = r.notif?.params
       const ev = r.event ? events?.get(r.event) : null
-      return queueItem(r.source_kind ?? p?.meta?.kind ?? ev?.call?.kind ?? r.kind,
-        r.from ?? p?.meta?.user ?? ev?.from, at, p?.content)
-    }) }
+      return { at: r.created, kind: r.source_kind ?? p?.meta?.kind ?? ev?.call?.kind ?? r.kind,
+        from: r.from ?? p?.meta?.user ?? ev?.from, text: p?.content }
+    })
+    return { ...counts, ...queueDetails(entries, (r, at) => queueItem(r.kind, r.from, at, r.text), priority) }
   } catch { return null }
 }
 /** WO-164 point 4: a schedule's run ended: the thread lets its lane go (the next run opens a reflex lane of its own on it; no session is resumed for a schedule) */

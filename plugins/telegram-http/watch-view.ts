@@ -3,6 +3,7 @@ import { redact } from './duty-officer.ts'
 import { hhmmTaipei } from './usage-wall.ts'
 import { watchSettings, type VerdictKind } from './watch-verdict.ts'
 import type { Steps } from './watch-steps.ts'
+import { queueRank } from './onsen-queue.ts'
 
 export const clean = (v: unknown, max = 200) => typeof v === 'string' ? clipped(redact(v), max) : null
 export const idOK = (v: unknown): v is string => typeof v === 'string' && /^[\w-][\w.:-]{0,127}$/.test(v)
@@ -47,7 +48,7 @@ const kindOf = (v: any): VerdictKind | null => typeof v === 'string' && Object.h
 export function memberId(row: any): string { return row?.agent ?? row?.id ?? row?.member ?? row?.name ?? '' }
 
 /** Project both the watch envelope and legacy status/observation onto an allowlist before text, JSON or cursor handling. */
-export function memberView(raw: any, now: number, quotaText: boolean, reduced = false, jobOwner?: string) {
+export function memberView(raw: any, now: number, quotaText: boolean, reduced = false, jobOwner?: string, supervisor?: string) {
   const id = memberId(raw), status = raw.status ?? raw, detail = status.detail ?? {}
   const obs = raw.observation ?? status.observation ?? status
   reduced ||= raw.reduced === true || [raw.access,raw.scope,raw.visibility,raw.view].some(v => v === 'reduced' || v === 'peer') || raw.full === false
@@ -67,14 +68,17 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
   const reportAge = count(raw.reported_s_ago ?? raw.report_age_s ?? raw.age_s)
   const reported = stamp(obs.reported_at ?? raw.reported_at ?? status.at ?? raw.updated_at) ?? (reportAge === null ? null : new Date(now - reportAge * 1000).toISOString())
   const age_s = age(reported,now)
+  const items = (reduced ? [] : list(q.items)).map(i => ({ at: stamp(i.at), from: clean(i.from,120), kind: clean(i.kind,32),
+    preview: clean(i.preview,80), rank: queueRank(i, supervisor) })).sort((a,b) => a.rank - b.rank || oldestFirst(a.at,b.at)).slice(0,5)
+    .map(({ rank, ...item }) => ({ ...item, ...(rank < 2 ? { priority: rank === 0 ? 'owner' : 'supervisor' } : {}) }))
+  const owner = count(q.from_owner), boss = count(q.from_supervisor)
   return { id, name: clean(raw.display_name,120) || id, state, state_since: stamp(status.since ?? main?.activity_since ?? since), verdict, since,
     reported_at: reported, age_s, stale: age_s === null || age_s > 60, reduced, rows,
     running: reduced ? null : count(bg.agents) ?? (rows.length ? rows.filter(r => r.state === 'running' && (r.kind === 'subagent' || r.kind === 'lane')).length : null),
     shells_scanning: !reduced && raw.shells_scanning === true, shells_history_limited: !reduced && raw.shells_history_limited === true,
     shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors), tasks: reduced ? null : count(bg.tasks),
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
-      items: (reduced ? [] : list(q.items)).map(i => ({ at: stamp(i.at), from: clean(i.from,120), kind: clean(i.kind,32), preview: clean(i.preview,80) }))
-        .sort((a,b) => oldestFirst(a.at,b.at)).slice(0,5) },
+      ...(!reduced && owner !== null && boss !== null ? { from_owner: owner, from_supervisor: boss } : {}), items },
     work: reduced ? null : workView(obs.work ?? raw.work), history: (reduced ? [] : list(raw.history ?? status.history)).map(h => ({
       at: stamp(h.at ?? h.since), state: clean(h.state), verdict: kindOf(h.verdict?.kind ?? h.detail?.verdict?.kind ?? h.verdict_kind ?? h.verdict) })),
     steps: null as Steps | null, note: null as string | null }
@@ -93,6 +97,10 @@ export const compareMembers = (a: WatchMember, b: WatchMember) => priority(a) - 
 const quietMark = (r: WatchRow) => r.state !== 'running' || r.quiet_s === null ? '' : r.quiet_s > watchSettings().quietRed ? '🔴' : r.quiet_s > watchSettings().quietWarn ? '🟡' : ''
 export function memberLine(m: WatchMember, now: number, detail = false) {
   const elapsed = age(m.since,now), oldest = age(m.queue.oldest_at,now)
+  const owner = m.queue.from_owner ?? m.queue.items.filter(i => i.priority === 'owner').length
+  const supervisor = m.queue.from_supervisor ?? m.queue.items.filter(i => i.priority === 'supervisor').length
+  const from = owner || supervisor ? '　其中 Joey ' + owner + '／主管 ' + supervisor
+    + (m.queue.from_owner === undefined ? '（列出的 ' + m.queue.items.length + ' 筆）' : '') : ''
   const shellDetails = m.rows.filter(r => r.kind === 'shell' && r.state === 'running').length
   const name = m.name === m.id ? m.id : m.name + '（' + m.id + '）'
   const verdict = m.verdict ? verdicts[m.verdict.kind] : label(m.state) + '（沒有判定）'
@@ -102,7 +110,7 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
     m.reduced ? null : '子 agent ' + (m.running ?? '—') + ' 執行／' + (m.running === null && !m.rows.length ? '—' : issues) + ' 異常',
     m.shells ? '背景指令 ' + m.shells + (shellDetails < m.shells ? '（' + shellDetails + ' 個有明細）' : '') : null,
     m.monitors ? '監看 ' + m.monitors : null, shellCoverage(m),
-    '佇列 ' + (m.queue.pending ?? '—') + (oldest === null ? '' : '（最早 ' + duration(oldest) + '前）'),
+    '佇列 ' + (m.queue.pending ?? '—') + from + (oldest === null ? '' : '（最早 ' + duration(oldest) + '前）'),
     m.age_s === null ? '（沒有回報時間）' : m.stale ? '（' + Math.floor(m.age_s / 60) + ' 分鐘沒回報）' : duration(m.age_s) + '前回報'].filter(Boolean).join('　')
 }
 export function rowLine(r: WatchRow, now = Date.now()) {
@@ -140,7 +148,11 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
     add(memberLine(m,opts.now,opts.detail), () => json.members.push(out))
     if (opts.detail) {
       for (const r of m.rows) add('  ' + rowLine(r,opts.now), () => out.rows.push(r))
-      for (const q of m.queue.items) add('  ' + ['排隊 ' + time(q.at),q.from,q.kind,q.preview].filter(Boolean).join('　'), () => out.queue.items.push(q))
+      for (const q of m.queue.items) {
+        const waited = age(q.at, opts.now)
+        const label = q.priority ? '🔴 排隊 ' + (waited === null ? '時間未明' : duration(waited)) : '  排隊 ' + time(q.at)
+        add([label, q.from, q.kind, q.preview].filter(Boolean).join('　'), () => out.queue.items.push(q))
+      }
       const w = m.work
       if (w) {
         // every part says what it is; a work block with nothing in it prints no line (the JSON keeps the object)

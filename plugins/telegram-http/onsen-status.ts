@@ -17,7 +17,7 @@ import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, read
   type FSWatcher } from 'fs'
 import { basename, join } from 'path'
 import { idemDelivery, idemStatus, type CallLineFate, type CallRef, type CallStateLine, type CallStateName, type DeliveryFact, type DeliveryState, type RunCallLookup, type StatusFact, type StatusState } from './onsen-client.ts'
-import { queueDetails, queueItem, type ObservationQueue, type QueueItem } from './onsen-queue.ts'
+import { queueDetails, queueItem, type ObservationQueue, type QueueItem, type QueuePriority } from './onsen-queue.ts'
 import type { Row } from './lanes-state.ts'
 
 type Now = () => number
@@ -154,12 +154,12 @@ export class DeliveryFacts {
   /** Joey's messages taken in by the daemon and not yet into a turn (mode seen: the main's transcript is read) / not yet handed to the session (mode
    *  in_session: no transcript to read); older than 6 h: dropped. WO-165 renamed the modes with the facts; the counts are what 'taken' / 'seen' were */
   /** WO-169 (the observation's queue): Joey's messages not yet handed into the session / handed in and not yet in a turn */
-  counts(withItems = false): ObservationQueue {
+  counts(withItems = false, priority?: QueuePriority): ObservationQueue {
     const old = this.now() - 6 * 3600_000
     const rows = [...this.open.values()].filter(e => e.at >= old && (!e.session || !e.turn))
     const pending = rows.filter(e => !e.session).length
     return { pending, unread_by_member: rows.length - pending,
-      ...(withItems ? queueDetails(rows, e => e.item?.at, e => e.item) : {}) }
+      ...(withItems ? queueDetails(rows.map(e => e.item), item => item, priority) : {}) }
   }
   queued(mode: 'seen' | 'in_session'): number {
     const old = this.now() - 6 * 3600_000
