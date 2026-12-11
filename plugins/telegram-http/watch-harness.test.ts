@@ -74,6 +74,47 @@ test('registered main receives the SessionStart line and the Bash PostToolUse hi
     await hook('PreToolUse', bash)
     expect(await hook('PostToolUse', bash)).toContain('watch(member="iris", minutes=3)')
     expect(await hook('PostToolUse', { ...bash, agent_id: 'sub' })).toBeUndefined()
-    expect(readFileSync(join(daemon.stateDir,'crawl-log.jsonl'),'utf8').trim().split('\n')).toHaveLength(1)
+    const wait = { tool_name: 'Bash', tool_input: { command: 'until test -f /cc-workspaces/claude-iris/result; do sleep 3; done' } }
+    await hook('PreToolUse', wait)
+    expect(await hook('PostToolUse', wait)).toContain('watch wait iris --until done,stuck')
+    expect(readFileSync(join(daemon.stateDir,'crawl-log.jsonl'),'utf8').trim().split('\n').map(line => JSON.parse(line).class)).toEqual(['session','wait_loop'])
   } finally { await daemon?.stop(); api.stop() }
 }, 20_000)
+
+test('wait-loop hint identifies the peer or runner, logs one row per wait, rate limits across restart and excludes shell text', () => {
+  let clock = Date.now()
+  const dir = mkdtempSync(join(tmpdir(),'watch-loops-')), file = join(dir,'crawl-log.jsonl')
+  const make = () => new CrawlHints(dir,'me',() => true,() => clock)
+  const h = make(), roster = () => ['iris','atlas','me']
+  const loop = 'until tail ' + sessionPath + ' | rg private-marker; do sleep 5; done'
+  expect(h.afterBash(loop,roster)).toBe('你在用 sleep 迴圈等 iris。這種等法 `watch wait iris --until done,stuck` 會在條件成立時叫醒你，等的時候不花額度。')
+  expect(h.afterBash(loop,roster)).toBe(''); expect(make().afterBash(loop,roster)).toBe('')
+  expect(h.afterBash('python3 /scripts/desk_status.py wait --agent atlas',roster)).toContain('watch wait atlas')
+  const runner = 'for i in 1 2 3; do git ls-remote origin refs/heads/codex/private-branch; sleep 30; done'
+  expect(h.afterBash(runner,roster)).toContain('watch wait onsen-codex')
+  clock += 600_000
+  expect(h.afterBash(loop,roster)).toContain('watch wait iris')
+  const text = readFileSync(file,'utf8'), rows = text.trim().split('\n').map(s => JSON.parse(s))
+  expect(rows).toHaveLength(6); expect(rows.every(r => r.class === 'wait_loop')).toBe(true)
+  expect(rows.every(r => Object.keys(r).sort().join(',') === 'agent,at,class')).toBe(true)
+  expect(text).not.toMatch(/private|ls-remote|tail|sleep|desk_status|\.claude/)
+})
+test('wait-loop positive and negative shell forms stay scoped to the loop and a peer', () => {
+  const h = new CrawlHints(mkdtempSync(join(tmpdir(),'watch-loops-')),'me',() => true)
+  const roster = () => ['iris','atlas','me']
+  for (const [command,peer] of [
+    ['while check --peer iris; do sleep 1; done','iris'],
+    ['for i in 1 2; do test -f /x/cc-workspaces/claude-atlas/result; sleep 1; done','atlas'],
+    ['until check /tmp/onsen-codex-main/job; do\n/bin/sleep 2\ndone','onsen-codex'],
+  ]) expect(h.afterBash(command,roster)).toContain('watch wait '+peer)
+  for (const command of ['sleep 20', 'sleep 2; status iris', 'while true; do sleep 2; done; status atlas',
+    'while inspect me; do sleep 2; done','while test -e /tmp/foo; do sleep 1; done','while inspect iris; do echo sleep; done',
+    'echo "while check atlas; do sleep 2; done"','echo nope # while check atlas; do sleep 2; done',
+    'watch wait iris --until done','time_guard.py wait unknown-argument','python3 desk_status.py list iris','python3 other.py wait atlas',
+    'until git ls-remote origin refs/heads/main; do sleep 1; done','time_guard.py wait me']) {
+    const fresh = new CrawlHints(mkdtempSync(join(tmpdir(),'watch-nonloop-')),'me')
+    expect(fresh.afterBash(command,roster)).toBe('')
+  }
+  expect(new CrawlHints(mkdtempSync(join(tmpdir(),'watch-shell-')),'me').afterBash("bash -lc 'until rg ok /cc-workspaces/claude-iris/report; do sleep 2; done'",roster)).toContain('watch wait iris')
+  expect(new CrawlHints(mkdtempSync(join(tmpdir(),'watch-script-')),'me').afterBash('time_guard.py wait iris',roster)).toContain('watch wait iris')
+})

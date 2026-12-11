@@ -4360,7 +4360,7 @@ if (Lanes.LANES_ON) {
     agent,
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
-    crawlHint: command => crawlHints.afterBash(command),
+    crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
       readMail: (id: string, session: string) => { void onsen.recordMailRead(id, session).catch(e => log('warn', `onsen: mail #${id} read receipt: ${e}`)) },
