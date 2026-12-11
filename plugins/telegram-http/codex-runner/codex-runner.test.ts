@@ -133,7 +133,7 @@ class FakeOnsen {
     }
     if (m === 'POST' && p === '/deliveries/batch') { const b = await req.json() as any; this.facts.push(...b.items); return this.j(200, { results: b.items.map((_: any, i: number) => ({ id: i })) }) }
     if (m === 'PUT' && p === '/v1/members/codex/profile') { this.profiles.push(await req.json()); const st = this.profileStatus.shift() ?? 200; return this.j(st, st === 200 ? { data: { name: 'codex' } } : { error: { code: 'not_found' } }) }
-    if (m === 'PUT' && p === '/v1/members/codex/observation') { this.observations.push(await req.json()); return this.j(200, { data: { name: 'codex', accepts: this.observationAccepts.shift() } }) }
+    if (m === 'PUT' && p === '/v1/members/codex/observation') { this.observations.push(await req.json()); return this.j(200, { data: { name: 'codex' }, accepts: this.observationAccepts.shift() }) }
     return this.j(404, { error: { code: 'not_found', message: `${m} ${p}` } })
   }
 }

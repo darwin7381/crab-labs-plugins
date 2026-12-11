@@ -245,15 +245,15 @@ test('only a 200 replaces accepts; a queued snapshot is rebuilt before a revoked
   const { s, calls } = rig({ accepts: list => server.replace(list), refresh: sender => sender.update(make()) })
   try {
     s.update(make())
-    calls[0]!.resolve({ status: 200, json: { data: { accepts: ['capabilities','rows.job','unknown'] } } })
+    calls[0]!.resolve({ status: 200, json: { data: { accepts: ['work'] }, accepts: ['capabilities','rows.job','unknown'] } })
     await sleep(5)
     expect(calls[1]!.body.capabilities).toEqual(['peek'])
     tool = 'Read'; s.update(make())
-    calls[1]!.resolve({ status: 200, json: { data: {} } })
+    calls[1]!.resolve({ status: 200, json: { data: { accepts: ['capabilities'] } } })
     await sleep(5)
     expect(calls).toHaveLength(3); expect(calls[2]!.body.capabilities).toBeUndefined()
     expect(calls[2]!.body.sessions[0]!.doing?.tool).toBe('Read')
-    calls[2]!.resolve({ status: 400, json: { data: { accepts: ['work'] } } })
+    calls[2]!.resolve({ status: 400, json: { accepts: ['work'] } })
     await sleep(5)
     expect(server.has('work')).toBe(false)
     for (const v of ['1','true','ON','adam','*']) expect(server.allows('rows.job',v,'adam')).toBe(true)
@@ -261,5 +261,18 @@ test('only a 200 replaces accepts; a queued snapshot is rebuilt before a revoked
     for (const v of ['0','false','OFF','elsewhere']) expect(server.allows('work',v,'adam')).toBe(false)
     expect(server.allows('rows.shell',undefined,'adam')).toBe(true); expect(server.allows('rows.job',undefined,'adam')).toBe(false)
     expect(server.replace(['rows.shell','work','work'])).toBe(false)
+  } finally { s.stop() }
+})
+
+test('the fleet-core response advertises shell and job rows alongside peek', async () => {
+  const server = new ObservationAccepts()
+  const { s, calls } = rig({ accepts: list => server.replace(list) })
+  try {
+    s.update(obs(T0))
+    calls[0]!.resolve({ status: 200, json: { data: { name: 'adam' }, peek: [],
+      accepts: ['work','rows.detail','rows.job','rows.shell'] } })
+    await sleep(5)
+    for (const feature of ['work','rows.detail','rows.job','rows.shell'] as const) expect(server.has(feature)).toBe(true)
+    expect(server.has('capabilities')).toBe(false)
   } finally { s.stop() }
 })

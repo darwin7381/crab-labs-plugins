@@ -145,11 +145,11 @@ test('the real connector follows each last observation answer, independently add
     kind: 'interactive', status: 'busy', startedAt: Date.parse(timestamp) - 1000, procStart: osProcStart(process.pid) }))
   const ticket = join(root, 'stand-in')
   writeFileSync(ticket, 'mesh_' + 'localfixture'.repeat(4))
-  const observations: any[] = [], replies = [['rows.job','rows.detail','work','capabilities'], ['rows.shell'], undefined]
+  const observations: any[] = [], replies = [['work','rows.detail','rows.job','rows.shell'], ['rows.shell','capabilities'], undefined]
   const onsen = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
     if (req.method === 'PUT' && new URL(req.url).pathname.endsWith('/observation')) {
       observations.push(await req.json())
-      return Response.json({ data: { accepts: replies.shift() } })
+      return Response.json({ data: { name: 'adam' }, peek: [], accepts: replies.shift() })
     }
     return Response.json({ data: { name: 'adam' }, results: [], agents: [] })
   } })
@@ -164,11 +164,11 @@ test('the real connector follows each last observation answer, independently add
       expect(Object.keys(o.queue)).toEqual(['pending','unread_by_member'])
       expect(o.work).toBeUndefined(); expect(o.capabilities).toBeUndefined(); expect(o.background?.agent_details).toBeUndefined()
     }
-    expect(details.capabilities).toEqual(['peek']); expect(details.work).toHaveProperty('model')
-    expect(details.background.agent_details.map((r: any) => r.kind)).toEqual(['job'])
-    expect(details.background.agent_details[0]).toMatchObject({ for: 'adam', parent: 'main', depth: 1, what: 'verifying' })
+    expect(details.capabilities).toBeUndefined(); expect(details.work).toHaveProperty('model')
+    expect(details.background.agent_details.map((r: any) => r.kind).sort()).toEqual(['job','shell'])
+    expect(details.background.agent_details.find((r: any) => r.kind === 'job')).toMatchObject({ for: 'adam', parent: 'main', depth: 1, what: 'verifying' })
     expect(shellOnly.background.agent_details.map((r: any) => r.kind)).toEqual(['shell'])
     expect(shellOnly.background.agent_details[0].depth).toBeUndefined()
-    expect(shellOnly.work).toBeUndefined(); expect(shellOnly.capabilities).toBeUndefined()
+    expect(shellOnly.work).toBeUndefined(); expect(shellOnly.capabilities).toEqual(['peek'])
   } finally { await daemon?.stop(); api.stop(); onsen.stop(true) }
 }, 30_000)
