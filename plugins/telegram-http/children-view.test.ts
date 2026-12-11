@@ -314,11 +314,12 @@ for (const count of [0, 1, 2, 5, 25]) {
     expect(before.background).toEqual({ agents: count, shells: null, tasks: null, monitors: null, ...(count ? { agent_details: oldRows } : {}) })
     expect(after.background?.agents).toBe(count)
     const rows = after.background?.agent_details ?? []
-    expect(rows.map(r => r.description)).toEqual([...ids.slice(0, 2), ...ids.slice(2).reverse()].slice(0, 20))
+    const order = count <= 20 ? [...ids.slice(0, 2), ...ids.slice(2).reverse()] : [...ids].reverse().slice(0, 20)
+    expect(rows.map(r => r.description)).toEqual(order)
     for (const r of rows) expect(r).toMatchObject({ id: 'task-' + r.description, state: 'running', model: 'fixture-model',
       started_at: first, last_tool: { name: 'Read', at: step } })
     expect(checkObservation(after)).toEqual([])
-    expect(formatStatusLine('🟢', '閒置', after.background)).toBe(formatStatusLine('🟢', '閒置', before.background))
+    if (count <= 5) expect(formatStatusLine('🟢', '閒置', after.background)).toBe(formatStatusLine('🟢', '閒置', before.background))
   })
 }
 

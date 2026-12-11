@@ -43,10 +43,11 @@ export function selectAgentRows(rows: ChildAgentRow[], agents: number | null, pi
     if (!validAgentRow(row)) { warn('onsen: dropped an invalid background agent row'); return false }
     return row.state === 'running' || Date.parse(row.last_activity_at ?? '') >= now - 10 * 60_000
   })
-  const pinRank = (id: string) => { const i = pinOrder.indexOf(id); return i < 0 ? Infinity : i }
   eligible.sort((a, b) => priority[a.state] - priority[b.state]
-    || pinRank(a.id) - pinRank(b.id)
     || (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id.localeCompare(b.id))
   let live = 0
-  return eligible.filter(row => row.state === 'stopped' || ++live <= (agents ?? 0)).slice(0, 20)
+  const selected = eligible.filter(row => row.state === 'stopped' || ++live <= (agents ?? 0)).slice(0, 20)
+  // Pick the newest eligible children before restoring the display order of the pin's two surviving rows.
+  const pinRank = (id: string) => { const i = pinOrder.indexOf(id); return i < 0 ? pinOrder.length : i }
+  return selected.sort((a, b) => priority[a.state] - priority[b.state] || pinRank(a.id) - pinRank(b.id))
 }
