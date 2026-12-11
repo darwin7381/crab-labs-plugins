@@ -63,6 +63,15 @@ test('counts, stale and quota visibility, only problems, line budget and matchin
     expect(await watch.call({ who: 'atlas', format: 'json' })).toContain('至 17:00')
   } finally { if (old === undefined) delete process.env.QUOTA_TEXT_AGENTS; else process.env.QUOTA_TEXT_AGENTS = old }
 })
+test('equal severity and the oldest queue items are sorted by instant across RFC 3339 offsets', async () => {
+  const earlier = '2026-12-11T12:00:00+08:00', later = '2026-12-11T07:00:00Z'
+  const member = (id: string, since: string) => ({ id, since, state: 'idle', reported_at: at(0),
+    queue: { items: [{ at: later, preview: 'later' },{ at: earlier, preview: 'earlier' }] } })
+  const watch = new Watch({ ...options, request: async () => ok({ members: [member('b',later),member('a',earlier)] }) })
+  const { json } = await watch.reply({ detail: true })
+  expect(json.members.map(m => m.id)).toEqual(['a','b'])
+  expect(json.members[0]!.queue.items.map(q => q.preview)).toEqual(['earlier','later'])
+})
 test('legacy 404 uses the desk and the public roster, checking status authority before rendering private data', async () => {
   const requests: string[] = []
   const card = { name: 'themis', display_name: '大師', status: { background: { agent_details: [child] }, queue: { pending: 1, items: [{ at: at(30), preview: '私有' }] },

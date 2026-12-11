@@ -9,6 +9,7 @@ export const idOK = (v: unknown): v is string => typeof v === 'string' && /^[\w-
 const stamp = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null
 export const age = (v: string | null, now: number) => v === null ? null : Math.max(0, Math.floor((now - Date.parse(v)) / 1000))
 const time = (v: string | null) => v ? hhmmTaipei(Date.parse(v)) : '—'
+const oldestFirst = (a: string | null, b: string | null) => (a ? Date.parse(a) : Infinity) - (b ? Date.parse(b) : Infinity)
 const duration = (s: number) => s < 60 ? s + ' 秒' : Math.floor(s / 60) + ' 分'
 const count = (v: unknown): number | null => Number.isSafeInteger(v) && Number(v) >= 0 ? Number(v) : null
 const list = (v: unknown): any[] => Array.isArray(v) ? v.filter(x => x && typeof x === 'object') : []
@@ -62,7 +63,7 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
     shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors),
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
       items: (reduced ? [] : list(q.items)).map(i => ({ at: stamp(i.at), from: clean(i.from,120), kind: clean(i.kind,32), preview: clean(i.preview,80) }))
-        .sort((a,b) => (a.at ?? '').localeCompare(b.at ?? '')).slice(0,5) },
+        .sort((a,b) => oldestFirst(a.at,b.at)).slice(0,5) },
     work: reduced ? null : workView(obs.work ?? raw.work), history: list(raw.history ?? status.history).map(h => ({
       at: stamp(h.at ?? h.since), state: clean(h.state), verdict: kindOf(h.verdict?.kind ?? h.detail?.verdict?.kind ?? h.verdict_kind ?? h.verdict) })),
     steps: null as Steps | null, note: null as string | null }
@@ -73,7 +74,7 @@ export type Snapshot = { members: WatchMember[]; mine: WatchRow[]; unknown: Unkn
 export const walled = (m: WatchMember) => m.verdict?.kind === 'walled' || !m.verdict && m.state === 'walled'
 export const problem = (m: WatchMember) => m.verdict?.level === 2 || m.stale
 const priority = (m: WatchMember) => walled(m) ? 2 : problem(m) ? 0 : 1
-export const compareMembers = (a: WatchMember, b: WatchMember) => priority(a) - priority(b) || (a.since ?? '~').localeCompare(b.since ?? '~') || a.id.localeCompare(b.id)
+export const compareMembers = (a: WatchMember, b: WatchMember) => priority(a) - priority(b) || oldestFirst(a.since,b.since) || a.id.localeCompare(b.id)
 const quietMark = (r: WatchRow) => r.state !== 'running' || r.quiet_s === null ? '' : r.quiet_s > watchSettings().quietRed ? '🔴' : r.quiet_s > watchSettings().quietWarn ? '🟡' : ''
 export function memberLine(m: WatchMember, now: number, detail = false) {
   const elapsed = age(m.since,now), oldest = age(m.queue.oldest_at,now)
