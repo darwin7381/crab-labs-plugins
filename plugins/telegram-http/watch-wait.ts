@@ -26,7 +26,7 @@ type Hit = { member: string; cond: string; row?: string | null; text?: string | 
 const terminal = (state: string) => ['finished','ended','stopped','done','completed','succeeded','failed','cancelled'].includes(state)
 const idle = (m: WatchMember) => m.state === 'idle' || m.verdict?.kind === 'idle' && m.state === 'unknown'
 const active = (m: WatchMember) => ['running','working','busy','waiting'].includes(m.state) || m.verdict?.kind === 'working'
-const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.filter(r => r.kind === 'job' && r.for ? r.for === self : m.id === self) : m.rows
+const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.filter(r => r.for ? r.for === self : m.id === self) : m.rows
 
 /** done and changed need an edge since this wait began. A previously finished row cannot wake a new wait. */
 export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, conds: WaitCondition[], now: number, self: string, mine: boolean): Hit | null {
@@ -126,10 +126,11 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
     }
     const longPoll = async (seconds: number): Promise<Poll> => {
       const q = new URLSearchParams({ until: until!, timeout: String(seconds) })
-      if (remote.length) q.set('who',remote.join(','))
+      if (mine && r.who) q.set('who', Array.isArray(r.who) ? r.who.join(',') : r.who)
+      if (!mine && remote.length) q.set('who',remote.join(','))
       if (mine) q.set('mine','1')
       const response = await watch.d.request!('GET','/v1/watch/wait?' + q,undefined,(seconds+1)*1000,controller.signal)
-      if (response?.status === 404) return { type: 'poll', fallback: true }
+      if (response?.status === 404 || mine && response?.status === 400) return { type: 'poll', fallback: true }
       if (response?.status !== 200) throw new WatchError('無法向 Onsen 等候成員回報。',503)
       const data = response.json?.data ?? response.json, h = data?.hit
       if (!h) return { type: 'poll' }
@@ -138,7 +139,7 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       const watched = latest.get(member)
       if (mine) {
         if (!row && ['done','quiet'].includes(cond.split(':')[0]!)) return { type: 'poll' }
-        const hasJob = (m?: WatchMember) => m?.rows.some(r => r.kind === 'job' && r.for === self && (!row || r.id === row))
+        const hasJob = (m?: WatchMember) => m?.rows.some(r => r.for === self && (!row || r.id === row))
         if (!hasJob(watched)) {
           // A job may have been launched since the initial snapshot.
           const updated = await refresh()
@@ -146,7 +147,7 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
         }
       }
       const showRow = mine || !watched?.reduced
-      return { type: 'poll', hit: { member, cond, row: showRow ? row : null, text: cond === 'done' && showRow ? clean(h.text) : null } }
+      return { type: 'poll', hit: { member, cond, row: showRow ? row : null, text: cond === 'done' && showRow ? clean(h.text,300) : null } }
 
     }
     while (watch.now() < end) {

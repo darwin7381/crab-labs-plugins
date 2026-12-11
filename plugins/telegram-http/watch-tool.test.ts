@@ -358,3 +358,50 @@ test('peek_unavailable is printed immediately and opens no long poll', async () 
   expect(await watch.call({ who: 'peer', minutes: 3 })).toContain('對方的常駐程式太舊／不在線，看不了最近幾分鐘')
   expect(paths.filter(p => p.startsWith('GET /v1/peek/'))).toEqual([])
 })
+
+test('mine with who receives the named member and a reduced commissioned row from a different member; own rows stay local', async () => {
+  const calls: string[] = []
+  const jobs = [{ id: 'work', kind: 'lane', for: 'nestor', description: '核對成交', state: 'finished', model: 'm',
+    started_at: at(90), last_activity_at: at(10), quiet_s: 10, last_tool: { name: 'Read', at: at(10) },
+    what: 'reports.csv', result: '交'.repeat(270), parent: 'private-parent' },
+    { id: 'another', kind: 'job', for: 'other', description: 'private-work', state: 'running' }]
+  const localJob = { ...child, id: 'local-codex', kind: 'job' }
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+    const u = new URL(req.url); calls.push(u.pathname + u.search)
+    return Response.json({ data: { members: [
+      { id: 'desk', full: true, state: 'idle', reported_at: at(1) },
+      { id: 'runner', reduced: true, status: { state: 'busy' }, reported_at: at(0), background: { agent_details: jobs } },
+      { id: 'nestor', full: true, background: { agent_details: [{ id: 'stale-remote', kind: 'job', for: 'nestor' }] } },
+    ] } })
+  } })
+  try {
+    const watch = new Watch({ ...options, children: () => ({ children: [localJob], running: 0, read_at: at(0), truncated: false }) as any,
+      request: async (_, path) => { const res = await fetch(server.url.origin + path); return { status: res.status, json: await res.json() } } })
+    const snap = await watch.snapshot({ who: ['desk','nestor'], mine: true })
+    expect(calls).toEqual(['/v1/watch?who=desk%2Cnestor&mine=1'])
+    expect(snap.members.map(m => m.id).sort()).toEqual(['desk','nestor','runner'])
+    expect(snap.mine.map(r => r.id)).toEqual(['local-codex','work'])
+    expect(snap.mine[1]).toMatchObject({ member: 'runner', kind: 'lane', for: 'nestor', title: '核對成交', state: 'finished',
+      doing: 'Read', what: 'reports.csv', last_text: '交'.repeat(270), quiet_s: 10, parent: null })
+    expect(JSON.stringify(snap.mine)).not.toMatch(/private-|stale-remote|another/)
+  } finally { server.stop(true) }
+})
+
+for (const status of [400,404]) test('mine scans legacy member cards on HTTP ' + status + ' and leaves the desk out without who', async () => {
+  const paths: string[] = []
+  const watch = new Watch({ ...options, request: async (_,path) => {
+    paths.push(path)
+    if (path.startsWith('/v1/watch')) return { status, json: {} }
+    if (path === '/status?agent=*') return ok({ agents: [{ agent: 'desk', state: 'idle' }] })
+    if (path.startsWith('/v1/members?')) return ok({ data: { items: [{ id: 'runner', status: { background: { agent_details: [
+      { id: 'mine', kind: 'shell', for: 'nestor', state: 'running', description: 'owned' },
+      { id: 'theirs', kind: 'job', for: 'other', state: 'finished' }] } } }] } })
+    return { status: 403, json: {} }
+  } })
+  const snap = await watch.snapshot({ mine: true })
+  expect(snap.members.map(m => m.id)).toEqual(['runner'])
+  expect(snap.mine.map(r => r.id)).toEqual(['a7','mine'])
+  expect(paths).not.toContain('/v1/members/desk')
+  const combined = await watch.snapshot({ who: 'desk', mine: true })
+  expect(combined.members.map(m => m.id).sort()).toEqual(['desk','runner'])
+})

@@ -33,7 +33,7 @@ export function watchRow(raw: any, member: string, now: number) {
     title: clean(raw.title || raw.description), state: clean(raw.state ?? raw.activity) ?? 'unknown', parent: clean(raw.parent, 128), model: clean(raw.model, 120),
     started_at: stamp(raw.started_at ?? raw.turn?.started_at ?? raw.activity_since), last_activity_at: last, ended_at: stamp(raw.ended_at),
     quiet_s: count(raw.quiet_s) ?? age(last, now), doing: clean(step?.tool ?? step?.name ?? (step?.kind === 'thinking' ? '思考中' : step?.kind === 'writing' ? '撰寫中' : null)),
-    what: clean(step?.what ?? raw.what, 120), last_text: clean(raw.result ?? raw.last_text), steps: null as Steps | null, note: null as string | null }
+    what: clean(step?.what ?? raw.what, 120), last_text: clean(raw.result ?? raw.last_text, 300), steps: null as Steps | null, note: null as string | null }
 }
 export type WatchRow = ReturnType<typeof watchRow>
 function workView(w: any) {
@@ -50,17 +50,20 @@ export function memberId(row: any): string { return row?.agent ?? row?.id ?? row
 export function memberView(raw: any, now: number, quotaText: boolean, reduced = false, jobOwner?: string) {
   const id = memberId(raw), status = raw.status ?? raw, detail = status.detail ?? {}
   const obs = raw.observation ?? status.observation ?? status
-  reduced ||= [raw.access,raw.scope,raw.visibility].some(v => v === 'reduced' || v === 'peer') || raw.full === false
+  reduced ||= raw.reduced === true || [raw.access,raw.scope,raw.visibility,raw.view].some(v => v === 'reduced' || v === 'peer') || raw.full === false
   const sessions = list(obs.sessions), main = sessions.find(s => s.kind === 'main')
   const state = clean(status.state ?? raw.state ?? (obs.presence === 'offline' ? 'offline' : obs.rollup?.activity ?? main?.activity)) ?? 'unknown'
   const v = raw.verdict ?? status.verdict ?? obs.verdict ?? detail.verdict
   const kind = kindOf(v?.kind ?? v), since = stamp(v?.since ?? raw.verdict_since ?? status.since ?? main?.activity_since)
   const verdict = kind ? { kind, since, level: kind === 'walled' ? 1 : ['idle','working'].includes(kind) ? 0 : 2,
     evidence: reduced || kind === 'walled' && !quotaText ? null : clean(v.evidence,160) } : null
-  const bg = obs.background ?? detail.background ?? {}, q = obs.queue ?? detail.queue ?? {}
+  const bg = obs.background ?? detail.background ?? raw.background ?? {}, q = obs.queue ?? detail.queue ?? {}
   const details = list(bg.agent_details ?? raw.rows)
-  const children = reduced ? details.filter(r => jobOwner && r.kind === 'job' && r.for === jobOwner) : details
-  const rows = [...children, ...sessions.filter(s => !reduced && s.kind === 'lane' && !children.some(c => c.id === s.id))].map(r => watchRow(r,id,now))
+  const children = reduced ? details.filter(r => jobOwner && r.for === jobOwner) : details
+  const rows = [...children, ...sessions.filter(s => !reduced && s.kind === 'lane' && !children.some(c => c.id === s.id))].map(r => watchRow(reduced ? {
+    id: r.id, kind: r.kind, for: r.for, state: r.state, description: r.description, started_at: r.started_at,
+    last_activity_at: r.last_activity_at, quiet_s: r.quiet_s, last_tool: r.last_tool, what: r.what, result: r.result, model: r.model,
+  } : r,id,now))
   const reportAge = count(raw.reported_s_ago ?? raw.report_age_s ?? raw.age_s)
   const reported = stamp(obs.reported_at ?? raw.reported_at ?? status.at ?? raw.updated_at) ?? (reportAge === null ? null : new Date(now - reportAge * 1000).toISOString())
   const age_s = age(reported,now)
@@ -72,7 +75,7 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
       items: (reduced ? [] : list(q.items)).map(i => ({ at: stamp(i.at), from: clean(i.from,120), kind: clean(i.kind,32), preview: clean(i.preview,80) }))
         .sort((a,b) => oldestFirst(a.at,b.at)).slice(0,5) },
-    work: reduced ? null : workView(obs.work ?? raw.work), history: list(raw.history ?? status.history).map(h => ({
+    work: reduced ? null : workView(obs.work ?? raw.work), history: (reduced ? [] : list(raw.history ?? status.history)).map(h => ({
       at: stamp(h.at ?? h.since), state: clean(h.state), verdict: kindOf(h.verdict?.kind ?? h.detail?.verdict?.kind ?? h.verdict_kind ?? h.verdict) })),
     steps: null as Steps | null, note: null as string | null }
 }

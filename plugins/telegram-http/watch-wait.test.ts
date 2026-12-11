@@ -210,3 +210,22 @@ test('daemon GET and MCP read the same rows, the CLI waits for done and returns 
     const unknown = await runner(['a','absent']); expect(unknown.code).toBe(3); expect(unknown.stdout).toContain('接近的有')
   } finally { await daemon?.stop(); onsen.stop(true); api.stop() }
 },20_000)
+
+test('mine wait sends only the explicit who and scans owned rows when the old wait rejects mine', async () => {
+  for (const old of [false,true]) {
+    let clock = epoch, queries: URLSearchParams[] = []
+    const watch = new Watch({ ...base, now: () => clock, request: async (_,path) => {
+      const url = new URL(path, 'http://127.0.0.1')
+      if (url.pathname.endsWith('/wait')) {
+        queries.push(url.searchParams)
+        return old ? { status: 400, json: {} } : ok({ data: { hit: { member: 'runner', cond: 'done', row: 's', text: '完成' } } })
+      }
+      const state = clock === epoch ? 'running' : 'finished'
+      return ok({ data: { members: [{ id: 'runner', full: false, state: 'busy', reported_at: iso(clock), background: {
+        agent_details: [{ id: 's', kind: 'shell', for: 'self', state, result: '完成' }] } }] } })
+    } })
+    const out = await waitForWatch(watch,{ mine: true },'done',20,undefined,ticking(ms => { clock+=ms }))
+    expect(out).toEqual({ code: 0, text: 'done　runner／s　完成' })
+    expect(queries).toHaveLength(1); expect(queries[0]!.get('mine')).toBe('1'); expect(queries[0]!.has('who')).toBe(false)
+  }
+})
