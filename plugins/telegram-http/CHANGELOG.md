@@ -13,6 +13,10 @@
 - `/healthz` 的 `work` 顯示主線模型、輸入側 context tokens、最近一次 SessionStart、焦點卡、進行中 Tasks 和未完成的承諾。機器設定 `ONSEN_WORK` 預設關閉，列出成員或設為 `*` 可將同一份資料加入 observation。
 - 主線和所有車道可用 `message(id)` 讀取一則通話、信件或交接全文。截短的預覽附上該則查詢，超過六萬字可用 `part` 接續。
 - `ONSEN_WORK` 啟用時，codex-runner 在 observation 的工作列顯示委託人、任務和最近活動，完成或停止後保留結果十分鐘。
+## Unreleased — watch-jobs
+
+- `/healthz` 的 `children` 列出本工作區的 Codex 工作與主線、車道的背景 Bash。每列顯示開始、最後活動與結束時間。Codex 完成後可看遮罩過的結果摘要，背景指令只顯示呼叫時的說明。執行數分別列在 `running_jobs` 與 `running_shells`。
+- 機器設定 `ONSEN_JOB_ROWS=1` 可讓 Onsen 的 `background.agent_details` 在子代理後面列出這兩類工作，沿用 20 列上限。預設關閉。
 
 ## 1.59.49 — 2026-12-11
 

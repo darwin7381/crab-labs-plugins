@@ -1,16 +1,18 @@
 import { closeSync, fstatSync, openSync, realpathSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
+import { readCodexJobs } from './children-jobs.ts'
+import { ChildShells, type ShellOwner } from './children-shells.ts'
 import { ChildUsage, USAGE_BYTES_PER_COMPOSITION, type ChildTokens } from './children-usage.ts'
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
-import { selectAgentRows, type ChildAgentRow } from './onsen-agent-rows.ts'
+import { MAX_AGENT_ROWS, selectAgentRows, validAgentRow, type ChildAgentRow } from './onsen-agent-rows.ts'
 import { redact } from './duty-officer.ts'
 import { linesBack } from './transcript-lines.ts'
 
 export type { ChildDoing } from './children-transcript.ts'
 export type Child = {
   id: string
-  kind: 'subagent' | 'lane'
+  kind: 'subagent' | 'lane' | 'job' | 'shell'
   parent: string
   depth: number
   title: string
@@ -26,7 +28,7 @@ export type Child = {
   last_text: string | null
 }
 
-export type ChildrenView = { running: number; children: Child[]; truncated: boolean; read_at: string }
+export type ChildrenView = { running: number; running_jobs?: number; running_shells?: number; children: Child[]; truncated: boolean; read_at: string }
 export const CHILDREN_RECENT_MS = 30 * 60_000
 const LIMIT = 60
 
@@ -36,7 +38,8 @@ export type ChildLane = {
   id: string; kind: string; session_id: string; transcript: string; title?: string; topic_name?: string
   run: { state: Child['state']; at: string; event?: string; item?: Item }
 }
-type Sources = { main(): MainOwner | null; lanes(): ChildLane[]; routingFile: string; now?: () => number }
+type Sources = { main(): MainOwner | null; lanes(): ChildLane[]; routingFile: string; now?: () => number
+  jobs?: { stateRoot: string; workspace: string }; jobRowsFor?: () => string | null }
 type Title = Pick<Child, 'title' | 'title_source'>
 type Identity = Pick<Child, 'id' | 'kind' | 'parent' | 'depth' | 'agent_type' | 'state'> & Title
 
@@ -163,9 +166,11 @@ export class ChildrenReader {
   private readonly titles = new LaneTitles()
   private readonly transcripts = new ChildTranscripts()
   private readonly usage = new ChildUsage()
+  private readonly shells = new ChildShells()
   private rows: ChildAgentRow[] = []
+  private work: Child[] = []
   private composed = -Infinity
-  private view: ChildrenView | null = null
+  private view: Required<ChildrenView> | null = null
 
   constructor(private readonly sources: Sources) {}
 
@@ -203,7 +208,7 @@ export class ChildrenReader {
     return null
   }
 
-  read(): ChildrenView | null {
+  read(): Required<ChildrenView> | null {
     const now = (this.sources.now ?? Date.now)()
     if (now >= this.composed && now - this.composed < 2000) return this.view
     this.composed = now
@@ -213,10 +218,21 @@ export class ChildrenReader {
 
   agentRows(agents: number | null, pinOrder: readonly string[], warn: (message: string) => void): ChildAgentRow[] {
     if (!this.read()) return []
-    return selectAgentRows(this.rows, agents, pinOrder, (this.sources.now ?? Date.now)(), warn)
+    const rows = selectAgentRows(this.rows, agents, pinOrder, (this.sources.now ?? Date.now)(), warn)
+    const member = this.sources.jobRowsFor?.()
+    if (!member) return rows
+    for (const c of this.work) {
+      if (rows.length === MAX_AGENT_ROWS) break
+      const row: ChildAgentRow = { id: c.id, ...(c.kind === 'job' ? { kind: 'job', for: member } : { kind: 'shell' }),
+        description: c.title, state: c.state === 'running' ? 'running' : 'stopped', started_at: c.started_at,
+        last_activity_at: c.last_activity_at, last_tool: c.doing?.kind === 'tool' ? { name: c.doing.tool, at: c.doing.since } : null }
+      if (validAgentRow(row)) rows.push(row)
+      else warn('onsen: dropped an invalid background ' + c.kind + ' row')
+    }
+    return rows
   }
 
-  private compose(now: number): ChildrenView | null {
+  private compose(now: number): Required<ChildrenView> | null {
     const children: Child[] = [], metas = new Set<string>(), transcripts = new Set<string>()
     this.rows = []
     const usageBudget = { remaining: USAGE_BYTES_PER_COMPOSITION }
@@ -295,13 +311,17 @@ export class ChildrenReader {
     }
 
     try {
-      const main = this.sources.main()
-      if (!main?.dir || !fileId(main.session_id)) return null
-      scan(join(main.dir, main.session_id, 'subagents'), 'main', main.alive, main.since)
+      const main = this.sources.main(), knownMain = main?.dir && fileId(main.session_id)
+      const owners: ShellOwner[] = []
+      if (knownMain) {
+        scan(join(main.dir, main.session_id, 'subagents'), 'main', main.alive, main.since)
+        owners.push({ ...main, parent: 'main', transcript: join(main.dir, main.session_id + '.jsonl') })
+      }
       // One malformed lane row is left out; it does not empty the view (the main's own sub-agents are above).
-      const lanes = this.sources.lanes().filter(l => l && typeof l.id === 'string' && typeof l.transcript === 'string'
+      const allLanes = this.sources.lanes().filter(l => l && typeof l.id === 'string' && typeof l.transcript === 'string'
         && l.run && typeof l.run === 'object' && fileId(l.session_id) && isAbsolute(l.transcript)
-        && l.transcript.endsWith('.jsonl') && (l.run.state === 'running' || Date.parse(l.run.at) >= cutoff))
+        && l.transcript.endsWith('.jsonl'))
+      const lanes = allLanes.filter(l => l.run.state === 'running' || Date.parse(l.run.at) >= cutoff)
       let titles = new Map<string, Title>()
       try { titles = this.titles.read(lanes, this.sources.routingFile) } catch { /* lanes are listed untitled */ }
       for (const l of lanes) {
@@ -309,15 +329,30 @@ export class ChildrenReader {
           const running = l.run.state === 'running', at = Date.parse(l.run.at)
           // An unreadable run time is "no lower bound", not a bound nothing passes.
           const since = running && Number.isFinite(at) ? at : null
+          owners.push({ parent: l.id, session_id: l.session_id, transcript: l.transcript, alive: running, since,
+            ended_at: running ? undefined : l.run.at })
+          if (!knownMain) continue
           add({ id: l.id, parent: 'main', depth: 1, kind: 'lane', agent_type: clipped(l.kind, 40), state: l.run.state,
             ...(titles.get(l.id) ?? { title: '', title_source: 'none' }) }, l.transcript, fileStat(l.transcript), since,
             Number.isFinite(at) ? l.run.at : undefined)
           scan(join(dirname(l.transcript), l.session_id, 'subagents'), l.id, running, since)
         } catch { /* this lane only */ }
       }
+      const jobs = this.sources.jobs
+      if (jobs) {
+        const laneBySession = new Map(allLanes.map(l => [l.session_id, l.id]))
+        if (main) laneBySession.delete(main.session_id)
+        children.push(...readCodexJobs(jobs.stateRoot, jobs.workspace, laneBySession, cutoff))
+      }
+      children.push(...this.shells.read(owners, now, cutoff))
+      if (!knownMain && !children.length) return null
       children.sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running')
         || (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id.localeCompare(b.id))
-      return { running: children.filter(c => c.state === 'running').length, children: children.slice(0, LIMIT),
+      this.work = children.filter(c => c.kind === 'job' || c.kind === 'shell')
+      const running = children.filter(c => c.state === 'running')
+      return { running: running.filter(c => c.kind === 'subagent' || c.kind === 'lane').length,
+        running_jobs: running.filter(c => c.kind === 'job').length, running_shells: running.filter(c => c.kind === 'shell').length,
+        children: children.slice(0, LIMIT),
         truncated: children.length > LIMIT, read_at: new Date(now).toISOString() }
     } finally {
       this.sidecars.retain(metas)

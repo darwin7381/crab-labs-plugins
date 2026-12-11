@@ -6,16 +6,17 @@ type Event =
   | { kind: 'launch'; tool: string; description: string; name: string; background: boolean }
   | { kind: 'send'; tool: string; to: string }
   | { kind: 'result'; tool: string; failed: boolean; asyncLaunch: boolean; synchronous: boolean; id: string | null; description: string; sent: boolean }
-  | { kind: 'returned'; ids: string[]; tool?: string; run?: string }
-type History = { parent: History | null; events: Event[] }
+  | TaskReturn
+export type TaskReturn = { kind: 'returned'; ids: string[]; tool?: string; run?: string; state: 'finished' | 'ended' }
+type History<E> = { parent: History<E> | null; events: E[] }
 
 export const fileId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]+$/.test(id)
 export const descriptionOf = (s: unknown): string => typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : ''
-const textOf = (c: any): string => typeof c === 'string' ? c : Array.isArray(c)
+export const textOf = (c: any): string => typeof c === 'string' ? c : Array.isArray(c)
   ? c.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : ''
 const terminal = /^(?:completed|finished|failed|killed|stopped|cancell?ed)$/i
 
-function* notifications(text: string, runs: unknown[], run?: string): Generator<Event> {
+function* notifications(text: string, runs: unknown[], run?: string): Generator<TaskReturn> {
   // Consume whole payload fields. A result can quote other IDs, entire envelopes, or an unmatched XML tag.
   const tags = /<\/?task-notification>|<(task-id|tool-use-id|status|summary|result|usage|output-file)>([\s\S]*?)<\/\1>/g
   let depth = 0, index = 0, ids: string[] = [], tool: string | undefined, status = '', summary = ''
@@ -25,8 +26,13 @@ function* notifications(text: string, runs: unknown[], run?: string): Generator<
     } else if (tag[0] === '</task-notification>') {
       if (!depth || --depth) continue
       const runId = runs[index++] ?? run
-      const done = status ? terminal.test(status) : /\b(?:completed|finished|failed|killed|stopped|cancell?ed)\b/i.test(summary.replace(/"[^"]*"/g, ''))
-      if (done && ids.length) yield { kind: 'returned', ids, tool, run: typeof runId === 'string' ? runId : undefined }
+      const outcome = summary.replace(/"[^"]*"/g, '')
+      const done = status ? terminal.test(status) : /\b(?:completed|finished|failed|killed|stopped|cancell?ed)\b/i.test(outcome)
+      if (done && ids.length) {
+        const success = /\b(?:completed|finished)\b/i.test(status || outcome)
+          && !/\b(?:exit code|exited with code)\s+(?!0\b)-?\d+/i.test(outcome)
+        yield { kind: 'returned', ids, tool, run: typeof runId === 'string' ? runId : undefined, state: success ? 'finished' : 'ended' }
+      }
     } else if (depth === 1) {
       const value = tag[2]!.trim()
       if (tag[1] === 'task-id' && fileId(value)) ids.push(value)
@@ -64,6 +70,10 @@ function* eventsOf(row: any): Generator<Event> {
         sent: !r?.inlineHandback && (r?.success === true || !!r?.revivedAgentId || !!r?.resumedAgentId || (!r && !b.is_error)) }
     }
   }
+  yield* taskReturns(row)
+}
+
+export function* taskReturns(row: any): Generator<TaskReturn> {
   const queued = row.type === 'attachment' && row.attachment?.type === 'queued_command'
   if (row.type !== 'user' && !queued) return
   const source = queued ? row.attachment : row
@@ -72,10 +82,54 @@ function* eventsOf(row: any): Generator<Event> {
   if (queued && source.commandMode && source.commandMode !== 'task-notification') return
   const system = queued || row.turnOrigin === 'task_notification' || row.promptSource === 'system' || row.isMeta || Array.isArray(row.joinedNoticeLengths)
   if (origin ? origin !== 'task-notification' : !system) return
-  yield* notifications(textOf(queued ? source.prompt : content), row.joinedNoticeRunIds ?? [], source.origin?.runId ?? source.runId)
+  yield* notifications(textOf(queued ? source.prompt : row.message?.content), row.joinedNoticeRunIds ?? [], source.origin?.runId ?? source.runId)
 }
 
-export class BackgroundAgentHistory {
+// Both readers follow the selected transcript branch and retain only lifecycle events on it.
+export abstract class TranscriptHistory<E> {
+  private at = new Map<string, History<E> | null>()
+  private tip: History<E> | null = null
+  protected abstract eventsOf(row: any): Iterable<E>
+  protected abstract apply(event: E): boolean
+  protected abstract reset(): void
+  constructor(private readonly partial = false) {}
+
+  private restore(parent: History<E> | null): void {
+    if (parent === this.tip) return
+    this.reset()
+    const path: History<E>[] = []
+    for (let p = parent; p; p = p.parent) path.push(p)
+    for (let i = path.length - 1; i >= 0; i--) for (const event of path[i]!.events) this.apply(event)
+    this.tip = parent
+  }
+
+  record(row: any, sid: string): void {
+    if (!row || row.isSidechain || (row.sessionId ?? row.session_id ?? sid) !== sid) return
+    const linked = typeof row.uuid === 'string'
+    if (linked && this.at.has(row.uuid)) return
+    const compact = row.isCompactSummary || row.subtype === 'compact_boundary'
+    const parentId = compact ? row.logicalParentUuid ?? row.parentUuid : row.parentUuid
+    // A compaction starts a new message tree in the same session. Its summary does not retract open work.
+    let parent = this.tip
+    if (linked && parentId !== undefined) {
+      if (this.at.has(parentId)) parent = this.at.get(parentId)!
+      // A bounded reader can skip an oversized linking row. Only a known branch point or an
+      // explicit root retracts its observed launches; an unknown predecessor cannot do so.
+      else if (!compact && (!this.partial || parentId == null)) parent = null
+    }
+    const message = row.type === 'assistant' || row.type === 'user' || (row.type === 'attachment' && row.attachment?.type === 'queued_command')
+    if (!message || row.isVisibleInTranscriptOnly || compact) {
+      if (linked) this.at.set(row.uuid, parent)
+      return
+    }
+    this.restore(parent)
+    const events = Array.from(this.eventsOf(row)).filter(e => this.apply(e))
+    if (events.length) this.tip = { parent, events }
+    if (linked) this.at.set(row.uuid, this.tip)
+  }
+}
+
+export class BackgroundAgentHistory extends TranscriptHistory<Event> {
   readonly pending = new Map<string, Dispatch>()
   // Claude Code can launch in the background without an input flag. Wait for that call's own receipt.
   private awaitingReceipt = new Map<string, Dispatch>()
@@ -86,10 +140,22 @@ export class BackgroundAgentHistory {
   private sends = new Map<string, string>()
   private results = new Set<string>()
   private returnedRuns = new Set<string>()
-  private at = new Map<string, History | null>()
-  private tip: History | null = null
 
-  constructor(private readonly meta: (id: string) => AgentMeta | null) {}
+  constructor(private readonly meta: (id: string) => AgentMeta | null) { super() }
+
+  protected eventsOf = eventsOf
+
+  protected reset(): void {
+    this.pending.clear()
+    this.awaitingReceipt.clear()
+    this.launches.clear()
+    this.byId.clear()
+    this.unbound.clear()
+    this.unboundReturns.clear()
+    this.sends.clear()
+    this.results.clear()
+    this.returnedRuns.clear()
+  }
 
   bind(task: Dispatch, id: string): void {
     if (task.id !== null) return
@@ -143,7 +209,7 @@ export class BackgroundAgentHistory {
     this.pending.set(task.tool, task)
   }
 
-  private apply(e: Event): boolean {
+  protected apply(e: Event): boolean {
     if (e.kind === 'launch') {
       if (this.launches.has(e.tool) || this.awaitingReceipt.has(e.tool) || this.results.has(e.tool)) return false
       const task = { tool: e.tool, description: e.description, name: e.name, id: null }
@@ -200,43 +266,4 @@ export class BackgroundAgentHistory {
     return true
   }
 
-  private restore(parent: History | null): void {
-    if (parent === this.tip) return
-    this.pending.clear()
-    this.awaitingReceipt.clear()
-    this.launches.clear()
-    this.byId.clear()
-    this.unbound.clear()
-    this.unboundReturns.clear()
-    this.sends.clear()
-    this.results.clear()
-    this.returnedRuns.clear()
-    const path: History[] = []
-    for (let p = parent; p; p = p.parent) path.push(p)
-    for (let i = path.length - 1; i >= 0; i--) for (const event of path[i]!.events) this.apply(event)
-    this.tip = parent
-  }
-
-  record(row: any, sid: string): void {
-    if (!row || row.isSidechain || (row.sessionId ?? row.session_id ?? sid) !== sid) return
-    const linked = typeof row.uuid === 'string'
-    if (linked && this.at.has(row.uuid)) return
-    const compact = row.isCompactSummary || row.subtype === 'compact_boundary'
-    const parentId = compact ? row.logicalParentUuid ?? row.parentUuid : row.parentUuid
-    // A compaction starts a new message tree in the same session. Its summary does not retract open work.
-    let parent = this.tip
-    if (linked && parentId !== undefined) {
-      if (this.at.has(parentId)) parent = this.at.get(parentId)!
-      else if (!compact) parent = null
-    }
-    const message = row.type === 'assistant' || row.type === 'user' || (row.type === 'attachment' && row.attachment?.type === 'queued_command')
-    if (!message || row.isVisibleInTranscriptOnly || compact) {
-      if (linked) this.at.set(row.uuid, parent)
-      return
-    }
-    this.restore(parent)
-    const events = Array.from(eventsOf(row)).filter(e => this.apply(e))
-    if (events.length) this.tip = { parent, events }
-    if (linked) this.at.set(row.uuid, this.tip)
-  }
 }
