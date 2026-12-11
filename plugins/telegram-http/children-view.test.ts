@@ -11,6 +11,7 @@ import { BackgroundAgents } from './background-agents.ts'
 import { formatStatusLine } from './onsen-visible.ts'
 import { programRecord } from './screen-status.ts'
 import { checkObservation } from './test-fixtures/status-v1-check.ts'
+import { ChildUsage, USAGE_BYTES_PER_COMPOSITION } from './children-usage.ts'
 import { ChildTranscripts } from './children-transcript.ts'
 import { ChildrenReader, type ChildLane, type MainOwner } from './children-view.ts'
 
@@ -286,7 +287,7 @@ test('/healthz serves children with Onsen and lanes off, including null for an u
     expect(await until(async () => (await health()).children?.running === 1)).toBe(true)
     const h = await health()
     expect(h.children.children[0]).toMatchObject({ id: 'review', title: 'Review tests', parent: 'main', state: 'running',
-      doing: { kind: 'tool', tool: 'Read', what: 'README.md', since: at } })
+      tokens: { in: 0, out: 0 }, doing: { kind: 'tool', tool: 'Read', what: 'README.md', since: at } })
     expect(h.children.children[1]).toMatchObject({ id: ended.id, state: 'ended', last_text: 'work report' })
     expect(h.onsen?.status?.children).toBeUndefined()
   } finally { await daemon?.stop(); api.stop() }
@@ -360,4 +361,69 @@ test('a malformed child is logged and dropped independently; the local validator
     { model: 'x'.repeat(121) }, { id: null }, { last_tool: { name: 'Read' } }, { last_tool: { at: null, name: 'Read', input: {} } }]) {
     expect(validAgentRow({ ...a, ...invalid })).toBe(false)
   }
+})
+
+function usageRow(id: string, input: number, output: number) {
+  return { type: 'assistant', timestamp: step, message: { id, model: 'fixture-model', content: [text('進度')],
+    usage: { input_tokens: input, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: output } } }
+}
+
+test('health counts each genuine message ID once, including later usage snapshots, and keeps tokens local', () => {
+  const { main, data, view } = fixture()
+  const one = usageRow('msg1', 10, 1)
+  const synthetic = usageRow('placeholder', 100, 50)
+  synthetic.message.model = '<synthetic>'
+  const meta = putChild(main, 'review', {}, jsonl(user([]), one, { ...one, isApiErrorMessage: true, message: usageRow('error', 200, 100).message },
+    synthetic, usageRow('msg1', 10, 8), usageRow('msg2', 7, 2), one))
+  const transcript = meta.replace('.meta.json', '.jsonl')
+  const get = () => view.read()!.children[0]!.tokens
+  expect(get()).toEqual({ in: 27, out: 10 })
+  expect(view.agentRows(1, [], () => {})[0]).not.toHaveProperty('tokens')
+  const row = Buffer.from(JSON.stringify(usageRow('msg3', 3, 1)))
+  const split = row.indexOf(Buffer.from('進')) + 1
+  appendFileSync(transcript, row.subarray(0, split))
+  data.clock += 2000
+  expect(get()).toBeNull()
+  appendFileSync(transcript, Buffer.concat([row.subarray(split), Buffer.from('\n')]))
+  data.clock += 2000
+  expect(get()).toEqual({ in: 35, out: 11 })
+  writeFileSync(transcript, jsonl(usageRow('msg1', 2, 4)))
+  data.clock += 2000
+  expect(get()).toEqual({ in: 7, out: 4 })
+})
+
+test('a 6 MB child yields null then the whole total on the second composition', () => {
+  const { main, view, data } = fixture()
+  putChild(main, 'large', {}, jsonl(usageRow('one', 1, 1), { type: 'attachment', data: 'x'.repeat(6_000_000) },
+    usageRow('one', 1, 5), usageRow('two', 2, 7)))
+  expect(view.read()!.children[0]!.tokens).toBeNull()
+  data.clock += 1999
+  expect(view.read()!.children[0]!.tokens).toBeNull()
+  data.clock++
+  expect(view.read()!.children[0]!.tokens).toEqual({ in: 13, out: 12 })
+})
+
+test('usage has one byte budget across children and reads only newly appended bytes after catching up', () => {
+  const offsets: number[] = []
+  const counter = new ChildUsage((fd, buf, offset, length, pos) => {
+    offsets.push(pos)
+    return readSync(fd, buf, offset, length, pos)
+  })
+  const paths = [join(root, 'one'), join(root, 'two')]
+  for (const p of paths) writeFileSync(p, jsonl({ type: 'attachment', data: 'x'.repeat(2_999_900) }, usageRow('same-id', 3, 4)))
+  const run = () => {
+    const budget = { remaining: USAGE_BYTES_PER_COMPOSITION }
+    const tokens = paths.map(p => counter.read(p, statSync(p), budget))
+    return { tokens, bytes: USAGE_BYTES_PER_COMPOSITION - budget.remaining }
+  }
+  const size = statSync(paths[0]!).size, total = { in: 8, out: 4 }
+  expect(run()).toEqual({ tokens: [total, null], bytes: 4_000_000 })
+  offsets.length = 0
+  expect(run()).toEqual({ tokens: [total, total], bytes: size * 2 - 4_000_000 })
+  expect(offsets[0]).toBe(4_000_000 - size)
+  expect(run().bytes).toBe(0)
+  const addition = jsonl(usageRow('next', 0, 1))
+  appendFileSync(paths[1]!, addition)
+  expect(run()).toEqual({ tokens: [total, { in: 13, out: 5 }], bytes: Buffer.byteLength(addition) })
+  expect(offsets.at(-1)).toBe(size)
 })

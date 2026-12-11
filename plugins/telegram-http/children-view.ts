@@ -1,6 +1,7 @@
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
+import { ChildUsage, USAGE_BYTES_PER_COMPOSITION, type ChildTokens } from './children-usage.ts'
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
 import { selectAgentRows, type ChildAgentRow } from './onsen-agent-rows.ts'
 import { linesBack } from './transcript-lines.ts'
@@ -15,6 +16,7 @@ export type Child = {
   title_source: 'description' | 'lane_title' | 'topic' | 'trigger' | 'none'
   agent_type: string | null
   model: string | null
+  tokens: ChildTokens | null
   state: 'running' | 'finished' | 'ended'
   started_at: string | null
   last_activity_at: string | null
@@ -146,6 +148,7 @@ export class ChildrenReader {
   private readonly sidecars = new Sidecars()
   private readonly titles = new LaneTitles()
   private readonly transcripts = new ChildTranscripts()
+  private readonly usage = new ChildUsage()
   private rows: ChildAgentRow[] = []
   private composed = -Infinity
   private view: ChildrenView | null = null
@@ -168,6 +171,7 @@ export class ChildrenReader {
   private compose(now: number): ChildrenView | null {
     const children: Child[] = [], metas = new Set<string>(), transcripts = new Set<string>()
     this.rows = []
+    const usageBudget = { remaining: USAGE_BYTES_PER_COMPOSITION }
     const cutoff = now - CHILDREN_RECENT_MS
     const add = (id: Identity, path: string, st: Stats | null, since?: number | null, ended?: string, toolUseId?: string | null) => {
       const running = id.state === 'running'
@@ -182,7 +186,7 @@ export class ChildrenReader {
           state: !running ? 'stopped' : details?.walled ? 'walled' : 'running' })
       }
       const doing = details?.doing
-      children.push({ ...id, model: details?.model ?? null, started_at: details?.started_at ?? null,
+      children.push({ ...id, tokens: st ? this.usage.read(path, st, usageBudget) : null, model: details?.model ?? null, started_at: details?.started_at ?? null,
         last_activity_at, ended_at: running ? null : ended ?? last_activity_at,
         doing: running && doing && (since == null || Date.parse(doing.since) >= since) ? doing : null,
         last_text: running ? null : details?.last_text ?? null })
@@ -232,6 +236,7 @@ export class ChildrenReader {
     } finally {
       this.sidecars.retain(metas)
       this.transcripts.retain(transcripts)
+      this.usage.retain(transcripts)
     }
   }
 }
