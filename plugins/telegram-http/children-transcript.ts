@@ -18,7 +18,7 @@ export function clipped(value: unknown, limit: number): string | null {
   return Array.from(flat.slice(0, limit * 2)).slice(0, limit).join('') || null
 }
 
-function toolWhat(tool: string, input: any): string | null {
+export function toolWhat(tool: string, input: any): string | null {
   switch (tool) {
     case 'Read': case 'Edit': case 'Write': return clipped(input?.file_path, 120)
     case 'NotebookEdit': return clipped(input?.notebook_path ?? input?.file_path, 120)   // its path field is notebook_path
