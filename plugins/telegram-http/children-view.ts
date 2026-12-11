@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
 import { linesBack } from './transcript-lines.ts'
@@ -78,8 +78,8 @@ class LaneTitles {
   read(lanes: ChildLane[], path: string): Map<string, Title> {
     const titles = new Map<string, Title>(), wanted = new Map<string, ChildLane>()
     for (const l of lanes) {
-      if (l.title?.trim()) titles.set(l.id, { title: l.title, title_source: 'lane_title' })
-      else if (l.topic_name?.trim()) titles.set(l.id, { title: l.topic_name, title_source: 'topic' })
+      if (typeof l.title === 'string' && l.title.trim()) titles.set(l.id, { title: l.title, title_source: 'lane_title' })
+      else if (typeof l.topic_name === 'string' && l.topic_name.trim()) titles.set(l.id, { title: l.topic_name, title_source: 'topic' })
       else {
         const title = triggerTitle(l.run.item)
         if (title) titles.set(l.id, { title, title_source: 'trigger' })
@@ -202,8 +202,8 @@ export class ChildrenReader {
       const main = this.sources.main()
       if (!main?.dir || !fileId(main.session_id)) return null
       scan(join(main.dir, main.session_id, 'subagents'), 'main', main.alive, main.since)
-      const lanes = this.sources.lanes().filter(l => fileId(l.session_id) && isAbsolute(l.transcript)
-        && basename(l.transcript) === l.session_id + '.jsonl' && (l.run.state === 'running' || Date.parse(l.run.at) >= cutoff))
+      const lanes = this.sources.lanes().filter(l => fileId(l.session_id) && typeof l.transcript === 'string'
+        && isAbsolute(l.transcript) && l.transcript.endsWith('.jsonl') && (l.run.state === 'running' || Date.parse(l.run.at) >= cutoff))
       const titles = this.titles.read(lanes, this.sources.routingFile)
       for (const l of lanes) {
         const running = l.run.state === 'running', since = running ? Date.parse(l.run.at) : null

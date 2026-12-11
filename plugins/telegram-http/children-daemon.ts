@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildrenReader, type ChildLane } from './children-view.ts'
 import type * as Lanes from './lanes.ts'
@@ -94,7 +94,7 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
         since = launch.at ?? undefined
       }
       const path = hook?.transcript_path
-      return { dir: typeof path === 'string' && basename(path) === sid + '.jsonl' ? dirname(path) : dir, session_id: sid, alive, since }
+      return { dir: typeof path === 'string' && isAbsolute(path) && path.endsWith('.jsonl') ? dirname(path) : dir, session_id: sid, alive, since }
     },
     lanes: () => {
       const table = lanes.LANES_ON && lanes.__lanesState()?.lanes

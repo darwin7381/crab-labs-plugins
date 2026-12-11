@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdirSync, mkdtempSync, readSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { childLaneOwners } from './children-daemon.ts'
@@ -185,6 +185,10 @@ test('a restarted main cannot own an unfinished transcript from its previous pro
 test('lane trees use their own project directory, with running and recent owners', () => {
   const { data, view } = fixture()
   const active = lane('agent.worker.1', { state: 'running', at: first }, { kind: 'worker', title: 'Review' })
+  // The stored transcript locates the lane's steps. Its session id locates its subagents.
+  const recordedPath = join(root, 'lane-project', 'recorded-transcript.jsonl')
+  renameSync(active.transcript, recordedPath)
+  active.transcript = recordedPath
   const finished = lane('agent.worker.2', { state: 'finished', at: done }, { kind: 'worker' })
   const stale = lane('agent.worker.3', { state: 'ended', at: first.replace('14:', '13:') })
   data.lanes.push(active, finished, stale)
