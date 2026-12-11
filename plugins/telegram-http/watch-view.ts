@@ -25,7 +25,7 @@ export function watchRow(raw: any, member: string, now: number) {
     title: clean(raw.title || raw.description), state: clean(raw.state ?? raw.activity) ?? 'unknown', parent: clean(raw.parent, 128), model: clean(raw.model, 120),
     started_at: stamp(raw.started_at ?? raw.turn?.started_at ?? raw.activity_since), last_activity_at: last, ended_at: stamp(raw.ended_at),
     quiet_s: count(raw.quiet_s) ?? age(last, now), doing: clean(step?.tool ?? step?.name ?? (step?.kind === 'thinking' ? '思考中' : step?.kind === 'writing' ? '撰寫中' : null)),
-    what: clean(step?.what ?? raw.what, 120), last_text: clean(raw.result ?? raw.last_text) }
+    what: clean(step?.what ?? raw.what, 120), last_text: clean(raw.result ?? raw.last_text), steps: null as Steps | null, note: null as string | null }
 }
 export type WatchRow = ReturnType<typeof watchRow>
 function workView(w: any) {
@@ -42,7 +42,7 @@ export function memberId(row: any): string { return row?.agent ?? row?.id ?? row
 export function memberView(raw: any, now: number, quotaText: boolean, reduced = false) {
   const id = memberId(raw), status = raw.status ?? raw, detail = status.detail ?? {}
   const obs = raw.observation ?? status.observation ?? status
-  reduced ||= raw.access === 'reduced' || raw.scope === 'reduced' || raw.full === false
+  reduced ||= [raw.access,raw.scope,raw.visibility].some(v => v === 'reduced' || v === 'peer') || raw.full === false
   const sessions = list(obs.sessions), main = sessions.find(s => s.kind === 'main')
   const state = clean(status.state ?? raw.state ?? (obs.presence === 'offline' ? 'offline' : obs.rollup?.activity ?? main?.activity)) ?? 'unknown'
   const v = raw.verdict ?? status.verdict ?? obs.verdict ?? detail.verdict
@@ -79,7 +79,7 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
   const name = m.name === m.id ? m.id : m.name + '（' + m.id + '）'
   const verdict = m.verdict ? verdicts[m.verdict.kind] : label(m.state) + '（沒有判定）'
   const issues = m.rows.filter(r => quietMark(r) === '🔴' || r.state === 'stuck' || r.state === 'stopped').length
-  return [[walled(m) ? '' : problem(m) ? '🔴 ' : '· ', name].join('') + '　' + (detail && m.verdict && !walled(m) ? label(m.state) + '／' : '') + verdict,
+  return [[walled(m) ? '' : problem(m) ? '🔴 ' : '· ', name].join('') + '　' + (detail && m.verdict && !walled(m) && label(m.state) !== verdict ? label(m.state) + '／' : '') + verdict,
     elapsed === null ? null : time(m.since) + ' 起（' + duration(elapsed) + '）', m.verdict?.evidence,
     m.reduced ? null : '子 agent ' + (m.running ?? '—') + ' 執行／' + (m.running === null && !m.rows.length ? '—' : issues) + ' 異常',
     '佇列 ' + (m.queue.pending ?? '—') + (oldest === null ? '' : '（最早 ' + duration(oldest) + '前）'),
@@ -109,7 +109,8 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
   const lines: { text: string; show?: () => void }[] = []
   const add = (text: string, show?: () => void) => lines.push({ text, show })
   const total = s.members.length, walls = s.members.filter(walled).length, bad = s.members.filter(m => !walled(m) && problem(m)).length
-  const ages = s.members.map(m => m.age_s), oldest = ages.includes(null) || !ages.length ? '資料時間未明' : '資料最舊 ' + duration(Math.max(...ages as number[])) + '前'
+  const ages = s.members.flatMap(m => m.age_s === null ? [] : [m.age_s])
+  const oldest = ages.length ? '資料最舊 ' + duration(Math.max(...ages)) + '前' : '資料時間未明'
   add(opts.mine ? '自己交辦 ' + s.mine.length + ' 件' : total + ' 位：' + bad + ' 位要看、' + walls + ' 位額度受限、' + (total - walls - bad) + ' 位正常' + (total ? '；' + oldest : ''))
   for (const u of s.unknown) add(unknownLine(u))
   for (const m of s.members) {
@@ -129,14 +130,22 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
       for (const h of m.history) add('  ' + [h.at, h.state && label(h.state), h.verdict && verdicts[h.verdict]].filter(Boolean).join('　'), () => out.history.push(h))
       if (!m.history.length && !m.note) add('  這段時間沒有狀態變化。')
     }
-    if (m.steps) {
-      const steps = m.steps, parts = stepsText(m.name,steps).split('\n')
-      add(parts[0]!, () => { out.steps = { ...steps, steps: [] } })
-      for (const [i,line] of parts.slice(1).entries()) add('  ' + line, () => { if (steps.steps[i]) out.steps?.steps.push(steps.steps[i]!) })
-    }
+    if (m.steps) addSteps(m.name,m.steps,out)
     if (m.note) add(m.note, () => { out.note = m.note })
   }
-  for (const row of s.mine) add(row.member + '　' + rowLine(row), () => json.mine.push(row))
+  function addSteps(name: string, steps: Steps, out: { steps: Steps | null }) {
+    const parts = stepsText(name,steps).split('\n')
+    add(parts[0]!, () => { out.steps = { ...steps, steps: [] } })
+    for (const [i,line] of parts.slice(1).entries()) {
+      add('  ' + line, () => { if (steps.steps[i]) out.steps?.steps.push(steps.steps[i]!) })
+    }
+  }
+  for (const row of s.mine) {
+    const out = { ...row, steps: null as Steps | null, note: null as string | null }
+    add(row.member + '　' + rowLine(row), () => json.mine.push(out))
+    if (row.steps) addSteps(row.member,row.steps,out)
+    if (row.note) add(row.note, () => { out.note = row.note })
+  }
   if (opts.unchanged !== null) add('其餘 ' + opts.unchanged + ' 位沒有變化')
   if (lines.length > opts.limit) {
     json.left_out = lines.length - opts.limit + 1

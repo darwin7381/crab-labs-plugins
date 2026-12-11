@@ -1,0 +1,187 @@
+import { expect, test } from 'bun:test'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Watch } from './watch-tool.ts'
+import { memberView } from './watch-view.ts'
+import { conditions, evaluateWait, timeoutSeconds, waitForWatch } from './watch-wait.ts'
+import { watchAuthorized } from './watch-http.ts'
+import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+import { startTgDaemon } from './test-fixtures/tg-daemon.ts'
+
+const epoch = Date.parse('2026-12-11T08:00:00Z')
+const iso = (ms: number) => new Date(ms).toISOString()
+const ok = (data: any) => ({ status: 200, json: data })
+const base = { agent: 'self', children: () => null, transcript: () => null, localStatus: () => ({ state: 'idle' }) }
+const row = (state: string, id = 'r1') => ({ id, state, title: '核對結果', kind: 'subagent', last_activity_at: iso(epoch-20_000), last_text: '核對完成' })
+
+test('done, idle, stuck, changed and quiet check the precise edge, age and scope', () => {
+  const view = (state: string, kind: string, rows: any[] = [], fields: any = {}) => memberView({ agent: 'a', state, reported_at: iso(epoch),
+    since: iso(epoch-120_000), verdict: { kind, since: iso(epoch-120_000) }, background: { agents: rows.filter(r => r.state === 'running').length, agent_details: rows }, ...fields },epoch,false)
+  const busy = view('busy','working',[row('running')]), idle = view('idle','idle'), stuck = view('busy','tool_hung')
+  const done = view('busy','working',[row('finished')])
+  const hit = (rule: string, current: typeof busy, prev?: typeof busy) => evaluateWait(current,prev,conditions(rule),epoch,'self',false)
+  expect(hit('done',done,busy)).toMatchObject({ cond: 'done', member: 'a', row: 'r1', text: '核對完成' })
+  expect(hit('done',done,done)).toBeNull(); expect(hit('done',idle)).toBeNull(); expect(hit('done',idle,busy)?.cond).toBe('done')
+  expect(hit('idle:120',idle)?.cond).toBe('idle'); expect(hit('idle:121',idle)).toBeNull()
+  expect(hit('idle',view('idle','idle',[row('running')]))).toBeNull()
+  expect(hit('idle',view('idle','idle',[],{ background: { shells: 1 } }))).toBeNull()
+  expect(hit('stuck',stuck)?.cond).toBe('stuck'); expect(hit('stuck:121',stuck)).toBeNull()
+  expect(hit('stuck:0',view('busy','walled'))).toBeNull()
+  expect(hit('changed',stuck,busy)?.cond).toBe('changed'); expect(hit('changed',busy,busy)).toBeNull()
+  expect(hit('quiet:20',busy)?.row).toBe('r1'); expect(hit('quiet:21',busy)).toBeNull(); expect(hit('quiet:1',done)).toBeNull()
+  expect(hit('done,stuck:90',stuck)?.cond).toBe('stuck')
+  expect(hit('stuck',view('busy','tool_hung',[],{ reported_at: iso(epoch-80_000) }))).toBeNull()
+  for (const bad of ['quiet','done:3','changed:1','stuck:-1','unknown','done,']) expect(() => conditions(bad)).toThrow()
+  expect(timeoutSeconds('20m')).toBe(1200); expect(() => timeoutSeconds('-1')).toThrow()
+})
+
+test('two-second local read wins while a runner long poll is still open and cancels it', async () => {
+  let now = epoch, polled = 0, cancelled = 0
+  const watch = new Watch({ ...base, now: () => now, children: () => ({ running: Number(now === epoch), children: [row(now === epoch ? 'running' : 'finished')], read_at: iso(now), truncated: false }) as any,
+    request: async (_,p,_body,_timeout,signal) => {
+      if (!p.startsWith('/v1/watch/wait')) return ok({ members: [{ id: 'runner' }] })
+      polled++
+      return new Promise(resolve => signal!.addEventListener('abort',() => { cancelled++; resolve(ok({ hit: null })) },{ once: true }))
+    } })
+  const ticks: number[] = []
+  const out = await waitForWatch(watch,{ mine: true },'done,stuck',20,undefined,async ms => { now += ms; ticks.push(ms) })
+  expect(ticks).toEqual([2000]); expect([polled,cancelled]).toEqual([1,1])
+  expect(out).toEqual({ code: 0, text: 'done　self／r1　核對完成' })
+})
+
+test('a local-only mine wait runs without an Onsen identity; an unreachable long poll cannot overrun the timeout', async () => {
+  let clock = epoch
+  const watch = new Watch({ ...base, now: () => clock, children: () => ({ children: [row(clock === epoch ? 'running' : 'finished')], running: 1, truncated: false, read_at: iso(clock) }) as any,
+    request: async () => null })
+  const advance = async (ms: number) => { clock += ms }
+  expect((await waitForWatch(watch,{ mine: true },'done',5,undefined,advance)).code).toBe(0)
+  let first = true, cancelled = 0
+  const offline = new Watch({ ...base, now: () => clock, request: async (_,path,_body,_ms,signal) => {
+    if (first) { first = false; return ok({ members: [{ id: 'a', state: 'busy', reported_at: iso(clock) }] }) }
+    return new Promise(resolve => signal!.addEventListener('abort',() => { cancelled++; resolve(null) },{ once: true }))
+  } })
+  const start = clock
+  expect((await waitForWatch(offline,{ who: 'a' },'done',3,undefined,advance)).code).toBe(2)
+  expect(clock-start).toBe(3000); expect(cancelled).toBe(2)
+})
+test('remote wait uses member ids and ≤25 second polls; a 404 polls snapshots at ten seconds without changing look cursors', async () => {
+  let now = epoch, legacy = false, untilHit = true
+  const reads: number[] = [], polls: string[] = []
+  const watch = new Watch({ ...base, now: () => now, request: async (_,path) => {
+    if (path.startsWith('/v1/watch/wait')) {
+      polls.push(path)
+      return legacy ? { status: 404, json: {} } : ok({ hit: { member: 'a', cond: 'done', row: 'r1', text: '回傳內容' } })
+    }
+    reads.push((now-epoch)/1000)
+    const state = untilHit && now-epoch >= 20_000 ? 'idle' : 'busy'
+    return ok({ members: [{ id: 'a', state, verdict: { kind: state === 'idle' ? 'idle' : 'working' }, reported_at: iso(now) }], names: { a: ['甲'] } })
+  } })
+  // The test clock advances only if the poll did not resolve on this turn.
+  const sleep = (ms: number,signal: AbortSignal) => new Promise<void>(resolve => {
+    const t = setTimeout(() => { now += ms; resolve() },2)
+    signal.addEventListener('abort',() => clearTimeout(t),{ once: true })
+  })
+  await watch.reply({ who: 'a' })
+  expect(await waitForWatch(watch,{ who: '甲' },'done',60,undefined,sleep)).toEqual({ code: 0, text: 'done　a／r1　回傳內容' })
+  expect(new URL(polls[0]!, 'http://local').searchParams.get('timeout')).toBe('25')
+  expect(polls[0]).toContain('who=a')
+  reads.length = 0; legacy = true
+  expect(await waitForWatch(watch,{ who: '甲' },'done',24,undefined,sleep)).toEqual({ code: 0, text: 'done　a' })
+  expect(reads).toEqual([0,10,20])
+  expect((await watch.reply({ who: 'a', changed: true })).json.members.map(m => m.id)).toEqual(['a'])
+  untilHit = false
+  const timeout = await waitForWatch(watch,{ who: '甲' },'stuck',3,undefined,sleep)
+  expect(timeout.code).toBe(2); expect(timeout.text).toContain('工作中')
+})
+test('mine verifies the owner of a runner hit and exposes only the job commissioned by this agent', async () => {
+  let calls = 0
+  const watch = new Watch({ ...base, request: async (_,path) => {
+    if (path.startsWith('/v1/watch/wait')) { calls++; return ok({ hit: { cond: 'done', member: 'runner', row: 'job', text: '通過' } }) }
+    return ok({ members: [{ id: 'runner', background: { agent_details: [{ ...row('running','job'), kind: 'job', for: 'self' }] } }] })
+  } })
+  expect(await waitForWatch(watch,{ mine: true },'done',3)).toEqual({ code: 0, text: 'done　runner／job　通過' })
+  expect(calls).toBe(1)
+})
+
+const binary = join(import.meta.dir,'bin/watch')
+async function cli(port: number, dir: string, args: string[]) {
+  const proc = Bun.spawn(['python3',binary,...args],{ env: { PATH: process.env.PATH, MCP_TOKEN_DIR: dir, TELEGRAM_HTTP_PORT: String(port) }, stdout: 'pipe', stderr: 'pipe' })
+  const [code,stdout,stderr] = await Promise.all([proc.exited,new Response(proc.stdout).text(),new Response(proc.stderr).text()])
+  return { code, stdout: stdout.trimEnd(), stderr: stderr.trimEnd() }
+}
+test('real Python executable against a fake daemon has four exits, sends repeated who and the hook bearer, and stays on loopback', async () => {
+  const dir = mkdtempSync(join(tmpdir(),'watch-bin-')), key = 'watch-fixture', seen: URL[] = []
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
+    expect(req.headers.get('authorization')).toBe('Bearer ' + key)
+    const url = new URL(req.url); seen.push(url)
+    const timeout = url.pathname === '/watch/wait', unknown = url.searchParams.get('who') === 'bad'
+    return new Response(timeout ? 'a　工作中' : unknown ? '找不到 bad，接近的有 a' : 'a 與 b', { headers: { 'x-watch-exit': timeout ? '2' : unknown ? '3' : '0' } })
+  } })
+  const port = server.port!
+  writeFileSync(join(dir,String(port)),key)
+  try {
+    expect(await cli(port,dir,['a','--detail','b','--json'])).toEqual({ code: 0, stdout: 'a 與 b', stderr: '' })
+    expect(seen[0]!.searchParams.getAll('who')).toEqual(['a','b'])
+    expect(seen[0]!.searchParams.get('format')).toBe('json')
+    expect((await cli(port,dir,['wait','--mine','--until','done','--timeout','2m'])).code).toBe(2)
+    expect(seen[1]!.searchParams.get('timeout')).toBe('120')
+    expect((await cli(1,dir,['--port',String(port),'bad'])).code).toBe(3)
+    const help = await cli(port,dir,['--help']); expect(help.stdout.split('\n').length).toBeLessThan(24)
+  } finally { server.stop(true) }
+  const offline = await cli(port,dir,['a']); expect(offline.code).toBe(4); expect(offline.stderr).toContain('127.0.0.1:' + port)
+  expect(watchAuthorized('192.0.2.1','Bearer ' + key,key)).toBe(false)
+  expect(watchAuthorized('127.0.0.1','Bearer wrong',key)).toBe(false)
+})
+
+test('daemon GET and MCP read the same rows, the CLI waits for done and returns a timeout line per member', async () => {
+  const dir = mkdtempSync(join(tmpdir(),'watch-cli-')), api = startBotApiMock()
+  let open = true, finish: (() => void) | undefined
+  let observing!: () => void
+  const listening = new Promise<void>(resolve => { observing = resolve })
+  const onsen = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+    const u = new URL(req.url), now = Date.now()
+    if (u.pathname.endsWith('/watch/wait')) return new Promise<Response>(resolve => {
+      finish = () => { open = false; resolve(Response.json({ hit: { member: 'a', cond: 'done', row: 'r1', text: '核對完成' } })) }
+      observing()
+    })
+    if (u.pathname.endsWith('/watch')) return Response.json({ members: [
+      { id: 'a', state: open ? 'busy' : 'idle', since: iso(now-120_000), verdict: { kind: open ? 'working' : 'idle', since: iso(now-120_000) },
+        reported_at: iso(now-4000), queue: { pending: 0 }, background: { agents: open ? 1 : 0, agent_details: [{ ...row(open ? 'running' : 'finished'),
+          started_at: iso(now-120_000), last_activity_at: iso(now-5000), last_text: open ? null : '核對完成' }] } },
+      { id: 'b', state: 'idle', since: iso(now-60_000), verdict: { kind: 'idle', since: iso(now-60_000) }, reported_at: iso(now-5000),
+        background: { agents: 0 }, queue: { pending: 0 } } ] })
+    return Response.json({})
+  } })
+  writeFileSync(join(dir,'identity'),'mesh_' + 'test'.repeat(10))
+  let daemon
+  try {
+    daemon = await startTgDaemon(api,dir,111,{ GENESIS_LANES: '0', ONSEN_BASE: onsen.url.origin, ONSEN_RECORD: '0', ONSEN_PEER_LOOKUP: '0', ONSEN_CREDENTIAL_FILE: join(dir,'identity') })
+    const url = 'http://127.0.0.1:' + daemon.port
+    for (const path of ['/watch','/watch/wait']) expect((await fetch(url+path)).status).toBe(403)
+    expect((await fetch(url+'/watch',{ headers: { Authorization: 'Bearer wrong', 'X-Forwarded-For': '127.0.0.1' } })).status).toBe(403)
+    const runner = async (args: string[]) => cli(daemon!.port,join(dir,'tok'),args)
+    const group = await runner(['a','b']), detail = await runner(['a','--detail'])
+    expect(group.code).toBe(0); expect(group.stdout.split('\n')).toHaveLength(3)
+    expect(detail.stdout).toContain('#1　核對結果')
+    const viaMcp = JSON.parse((await daemon.call('watch',{ who: 'a', detail: true, format: 'json' })).text)
+    const viaCli = JSON.parse((await runner(['a','--detail','--json'])).stdout)
+    expect(viaMcp.members[0].rows[0].id).toBe(viaCli.members[0].rows[0].id)
+    open = false
+    const changed = await runner(['--changed'])
+    expect(changed.stdout).toContain('其餘 1 位沒有變化')
+    open = true
+    const waiting = runner(['wait','a','--until','done','--timeout','5s'])
+    await listening
+    finish!()
+    const waited = await waiting
+    expect(waited).toEqual({ code: 0, stdout: 'done　a／r1　核對完成', stderr: '' })
+    if (process.env.WATCH_SHOW_EXAMPLES === '1') {
+      for (const [args,result] of [['a b',group],['a --detail',detail],['--changed',changed],['wait a --until done --timeout 5s',waited]] as const)
+        console.log('$ watch ' + args + '\n' + result.stdout)
+    }
+    const timed = await runner(['wait','a','b','--until','stuck','--timeout','0s'])
+    expect(timed.code).toBe(2); expect(timed.stdout.split('\n')).toHaveLength(2)
+    const unknown = await runner(['a','absent']); expect(unknown.code).toBe(3); expect(unknown.stdout).toContain('接近的有')
+  } finally { await daemon?.stop(); onsen.stop(true); api.stop() }
+},20_000)

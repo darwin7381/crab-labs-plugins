@@ -21,7 +21,7 @@ export type WatchRequest = { who?: string | string[]; member?: string; mine?: bo
   since?: string; only?: 'problems'; changed?: boolean; limit?: number; format?: 'text' | 'json' }
 export const WATCH_TOOL = {
   name: 'watch',
-  description: '點名一位或多位成員看現況，沒填名字就看自己這一區。mine 看自己交辦的工作。detail 列出分身、佇列和工作，minutes 看指定成員或短代號最近的步驟。',
+  description: '點名一位或多位成員看現況，沒填名字就看自己這一區。mine 看自己交辦的工作。detail 列出分身、佇列和工作，minutes 看指定成員或短代號最近的步驟。交辦之後要等結果：在背景跑 `watch wait <名字> --until done,stuck`，條件成立它才結束並叫醒你，不用自己寫 sleep 迴圈。',
   inputSchema: { type: 'object', additionalProperties: false, properties: {
     who: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1 }], description: '成員代號、顯示名稱或暱稱，可一次指定多位' },
     member: { type: 'string', description: 'who 的單一名稱別名' }, mine: { type: 'boolean' }, detail: { type: 'boolean' },
@@ -121,16 +121,25 @@ class Cursors {
       for (const [caller,rows] of Object.entries(saved)) if (rows && typeof rows === 'object') this.callers.set(caller,new Map(Object.entries(rows)))
     } catch { /* a new reader has no previous look */ }
   }
-  look(caller: string, rows: [string,unknown][]) {
-    let cursor = this.callers.get(caller)
-    if (!cursor) this.callers.set(caller,cursor = new Map())
-    const changed = new Set<string>()
+  compare(caller: string, rows: [string,unknown][]) {
+    const previous = this.callers.get(caller), hashes = new Map<string,string>()
     for (const [id,data] of rows) {
       const hash = createHash('sha256').update(JSON.stringify(data)).digest('hex')
-      if (hash !== cursor.get(id)) { cursor.set(id,hash); changed.add(id) }
+      if (hash !== previous?.get(id)) hashes.set(id,hash)
     }
-    if (changed.size && this.file) writeJsonAtomic(this.file,Object.fromEntries([...this.callers].map(([key,c]) => [key,Object.fromEntries(c)])))
-    return changed
+    return {
+      changed: new Set(hashes.keys()),
+      // A caller who hit --limit has not yet seen the members beyond that page.
+      save: (visible: Set<string>) => {
+        const updates = [...hashes].filter(([id]) => visible.has(id))
+        if (!updates.length) return
+        const next = new Map(previous)
+        for (const [id,hash] of updates) next.set(id,hash)
+        const callers = new Map(this.callers).set(caller,next)
+        if (this.file) writeJsonAtomic(this.file,Object.fromEntries([...callers].map(([key,c]) => [key,Object.fromEntries(c)])))
+        this.callers = callers
+      },
+    }
   }
 }
 const rowStates = (rows: WatchRow[]) => rows.map(r => [r.id,r.state]).sort(([a],[b]) => (a ?? '').localeCompare(b ?? ''))
@@ -143,7 +152,7 @@ function maskSteps(s: Steps): Steps {
     else if (r.kind === 'thinking') steps.push({ at: r.at, kind: r.kind })
     else if (['text','prompt','error'].includes(r.kind)) steps.push({ at: r.at, kind: r.kind, text: clean(r.text) ?? '' })
   }
-  return { target: clean(s.target,128) ?? 'main', from: s.from, to: s.to, steps, truncated: !!s.truncated }
+  return { target: clean(s.target,128) ?? 'main', from: isObservationTime(s.from) ? s.from : '', to: isObservationTime(s.to) ? s.to : '', steps, truncated: !!s.truncated }
 }
 
 export class Watch {
@@ -155,7 +164,7 @@ export class Watch {
   now() { return (this.d.now ?? Date.now)() }
   private get(path: string, signal?: AbortSignal) { return this.d.request?.('GET',path,undefined,5000,signal) ?? Promise.resolve(null) }
   private own(now: number): WatchMember {
-    const m = memberView({ ...this.d.localStatus() as object, agent: this.d.agent },now,quotaTextAllowed(this.d.agent))
+    const m = memberView({ reported_at: new Date(now).toISOString(), ...this.d.localStatus() as object, agent: this.d.agent },now,quotaTextAllowed(this.d.agent))
     const children = this.d.children()
     if (children) {
       m.rows = [...children.children.map(r => watchRow(r,m.id,now)), ...m.rows.filter(r => r.kind === 'job')]
@@ -198,7 +207,13 @@ export class Watch {
       if (found.id) ids.add(found.id)
       else unknown.push({ asked: name, close: found.close })
     }
-    if (!asked.length) for (const row of r.mine ? [...areaRows,...publicRows] : areaRows) ids.add(memberId(row))
+    if (!asked.length) {
+      for (const row of areaRows) ids.add(memberId(row))
+      if (r.mine) for (const card of publicRows) {
+        const jobs = card.status?.background?.agent_details
+        if (Array.isArray(jobs) && jobs.some(job => job?.kind === 'job' && job.for === this.d.agent)) ids.add(memberId(card))
+      }
+    }
     if (!ids.size && !asked.length) ids.add(this.d.agent)
     const members = await Promise.all([...ids].filter(idOK).map(async id => {
       let raw = areaRows.find(row => memberId(row) === id)
@@ -218,7 +233,7 @@ export class Watch {
     return { members, roster, unknown }
   }
 
-  async snapshot(r: WatchRequest, signal?: AbortSignal): Promise<Snapshot & { roster: Roster }> {
+  async snapshot(r: WatchRequest, signal?: AbortSignal): Promise<Snapshot & { roster: Roster; upstream: boolean }> {
     const asked = namesOf(r), self = this.d.agent, now = this.now()
     if (!asked.length && !r.mine && (r.minutes || r.since)) asked.push(self)
     const q = new URLSearchParams()
@@ -227,11 +242,16 @@ export class Watch {
     if (r.mine) q.set('mine','1')
     let members: WatchMember[] = [], unknown: UnknownName[] = [], roster = rosterOf([],null,self)
     const selfOnly = !r.since && !r.mine && asked.length === 1 && asked[0] === self
+    let upstream = false
     if (!selfOnly) {
       let result: Answer
       try { result = await this.get('/v1/watch' + (q.size ? '?' + q : ''),signal) } catch { result = null }
+      upstream = result?.status === 200 || result?.status === 404
       if (result?.status === 404) {
-        ;({ members, unknown, roster } = await this.legacy(r,asked,signal))
+        const legacy = await this.legacy(r,asked,signal)
+        members = legacy.members
+        unknown = legacy.unknown
+        roster = legacy.roster
       } else if (result?.status === 200 && Array.isArray(payload(result)?.members)) {
         const data = payload(result), rows = data.members
         roster = rosterOf(rows,data.names,self)
@@ -264,39 +284,52 @@ export class Watch {
       this.handles.assign(m.id,m.rows)
     }
     const mine = r.mine ? [...(members.find(m => m.id === self) ?? this.localMember()).rows.filter(row => row.kind !== 'job'),...jobs] : []
-    return { members: members.sort(compareMembers), mine, unknown, roster }
+    return { members: members.sort(compareMembers), mine, unknown, roster, upstream }
   }
 
   async reply(args: Record<string,unknown>, caller = 'cli') {
     const now = this.now(), r = parseWatch(args,now), s = await this.snapshot(r)
-    if (r.target && s.members.length > 1) throw new WatchError('target 一次看一位成員。')
-    if (r.minutes) await Promise.all(s.members.map(async m => {
-      const handle = qualified(r.target)
-      let target = r.target ?? 'main'
-      if (handle) {
-        const owner = handle[1] ? resolve(handle[1],s.roster).id : m.id
-        const row = m.rows.find(row => row.handle === '#' + handle[2])
-        if (owner !== m.id || !row?.id) { m.note = '找不到 ' + m.name + ' 的短代號 ' + target + '。'; return }
-        target = row.id
-      }
-      if (m.reduced) { m.note = forbidden(m.id); return }
-      const result = m.id === this.d.agent ? this.ownSteps(target,r.minutes!) ?? '找不到自己的 ' + target + ' 紀錄。'
-        : await this.peek(m.id,target,r.minutes!)
-      if (typeof result === 'string') m.note = result
-      else m.steps = result
-    }))
+    const handle = qualified(r.target)
+    const owner = handle && handle[1] ? resolve(handle[1],s.roster).id : undefined
+    const readSteps = async (id: string, target: string) => id === this.d.agent
+      ? this.ownSteps(target,r.minutes!) ?? '找不到自己的 ' + target + ' 紀錄。' : this.peek(id,target,r.minutes!)
+    if (r.mine && r.minutes) {
+      const askedOwner = namesOf(r)[0]
+      const mineOwner = handle && handle[1] ? owner : askedOwner ? resolve(askedOwner,s.roster).id : this.d.agent
+      const rows = s.mine.filter(row => handle ? row.member === mineOwner && row.handle === '#' + handle[2] : row.id === r.target)
+      if (rows.length !== 1 || !rows[0]?.id) throw new WatchError('mine 搭配 minutes 請指定一個自己交辦的工作代號。')
+      const row = rows[0], result = await readSteps(row.member,row.id!)
+      if (typeof result === 'string') row.note = result
+      else row.steps = result
+      s.mine = [row]
+    } else if (r.minutes) {
+      if (r.target && !owner && s.members.length > 1) throw new WatchError('target 請指定一位成員或使用「名字#代號」。')
+      await Promise.all(s.members.filter(m => !owner || m.id === owner).map(async m => {
+        let target = r.target ?? 'main'
+        if (m.reduced) { m.note = forbidden(m.id); return }
+        if (handle) {
+          const row = m.rows.find(row => row.handle === '#' + handle[2])
+          if (handle[1] && m.id !== owner || !row?.id) { m.note = '找不到 ' + m.name + ' 的短代號 ' + target + '。'; return }
+          target = row.id
+        }
+        const result = await readSteps(m.id,target)
+        if (typeof result === 'string') m.note = result
+        else m.steps = result
+      }))
+    }
     let unchanged: number | null = null
+    const owners = [...new Set(s.mine.map(row => row.member))]
+    const cursor = this.cursors.compare(caller,r.mine ? owners.map(id => ['mine/' + id,rowStates(s.mine.filter(row => row.member === id))])
+      : s.members.map(m => [m.id,[m.verdict?.kind ?? null,m.state,rowStates(m.rows),m.queue.pending]]))
     if (r.mine) {
-      const owners = new Set(s.mine.map(row => row.member))
-      const changed = this.cursors.look(caller,[...owners].map(id => ['mine/' + id,rowStates(s.mine.filter(row => row.member === id))]))
-      if (r.changed) { unchanged = owners.size - changed.size; s.mine = s.mine.filter(row => changed.has('mine/' + row.member)) }
+      if (r.changed) { unchanged = owners.length - cursor.changed.size; s.mine = s.mine.filter(row => cursor.changed.has('mine/' + row.member)) }
       s.members = []
     } else {
-      const changed = this.cursors.look(caller,s.members.map(m => [m.id,[m.verdict?.kind ?? null,m.state,rowStates(m.rows),m.queue.pending]]))
-      if (r.changed) { unchanged = s.members.length - changed.size; s.members = s.members.filter(m => changed.has(m.id)) }
+      if (r.changed) { unchanged = s.members.length - cursor.changed.size; s.members = s.members.filter(m => cursor.changed.has(m.id)) }
       if (r.only) s.members = s.members.filter(problem)
     }
     const out = renderWatch(s,{ now, detail: !!r.detail, mine: !!r.mine, unchanged, since: r.since, limit: r.limit ?? 40 })
+    cursor.save(new Set(r.mine ? out.json.mine.map(row => 'mine/' + row.member) : out.json.members.map(m => m.id)))
     return { ...out, code: s.unknown.length ? 3 : 0 }
   }
   async call(args: Record<string,unknown>, caller = 'cli'): Promise<string> {

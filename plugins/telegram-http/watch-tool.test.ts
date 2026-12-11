@@ -132,6 +132,17 @@ test('changed compares row states, verdict, state and queue across calls and res
   expect((await make().reply({ changed: true },'two')).json.members).toHaveLength(3)
   expect(readFileSync(join(dir,'watch-cursor.json'),'utf8')).not.toContain('核對佇列')
 })
+test('a short page does not advance unseen cursors, and qualified handles also work in a batch', async () => {
+  const watch = new Watch({ ...options, request: async (method,path) => {
+    if (path.startsWith('/v1/watch')) return ok({ members: [{ ...members[2], reported_at: at(2), background: { agent_details: [child] } },...area().slice(0,2)], names: { themis: ['大師'] } })
+    return method === 'POST' ? ok({ id: 'p' }) : ok({ state: 'done', steps: { target: 'a7', steps: [], from: at(60), to: at(0) } })
+  } })
+  expect((await watch.reply({ limit: 3 })).json.members.map(m => m.id)).toEqual(['themis'])
+  expect((await watch.reply({ changed: true })).json.members.map(m => m.id)).toEqual(['iris','atlas'])
+  const seen = await watch.reply({ who: ['大師','iris'], target: '大師#1', minutes: 2 })
+  expect(seen.json.members.find(m => m.id === 'themis')?.steps?.target).toBe('a7')
+  expect(seen.json.members.find(m => m.id === 'iris')?.steps).toBeNull()
+})
 test('local resolver binds main, lane and subagent to owned files, including sidechains; unknown targets stay local', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'watch-owner-'))
   const line = JSON.stringify({ type: 'assistant', timestamp: at(10), isSidechain: true, message: { content: [{ type: 'text', text: '已核對' }] } }) + '\n'

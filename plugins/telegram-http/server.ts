@@ -73,6 +73,7 @@ import { BackgroundAgents, openChildModels } from './background-agents.ts'
 import { agentRowsEnabled } from './onsen-agent-rows.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
+import { watchHttp } from './watch-http.ts'
 import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
@@ -5450,6 +5451,11 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
   try {
     if (!req.url) { res.writeHead(404).end('not found'); return }
     const u = new URL(req.url, `http://${HTTP_HOST}:${HTTP_PORT}`)
+
+    if (!INBOX_ONLY && (u.pathname === '/watch' || u.pathname === '/watch/wait')) {
+      await watchHttp(req, res, u, watchTool, mcpToken)
+      return
+    }
 
     // /healthz — daemon health probe for supervisor. Returns 200 + JSON. Cheap,
     // unauthenticated; relies on 127.0.0.1 bind for security (LAN-firewalled).
