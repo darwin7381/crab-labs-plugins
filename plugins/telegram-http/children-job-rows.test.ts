@@ -71,7 +71,7 @@ test('health counts agents and lanes separately from work; the off wire bytes an
   expect(checkObservation(observation)).toEqual([])
   expect(checkObservation({ ...observation, background: { ...observation.background, agents: 0 } })).toContain('background live count')
   expect(JSON.stringify(rows)).not.toMatch(/TOKEN|abc123secret|private shell output/)
-  for (const extra of [{ kind: 'bogus' }, { kind: 'shell', for: 'adam' }, { kind: 'job', for: 'x'.repeat(121) }]) {
+  for (const extra of [{ kind: 'bogus' }, { kind: 'shell', for: 42 }, { kind: 'job', for: 'x'.repeat(121) }]) {
     expect(validAgentRow({ ...rows[0], ...extra })).toBe(false)
   }
 })

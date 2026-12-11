@@ -28,7 +28,9 @@ export function toolWhat(tool: string, input: any, mask = false): string | null 
     case 'Bash':
       if (mask && typeof input?.command === 'string' && input.command.trim() && input.description?.includes?.(input.command.trim())) return null
       return show(input?.description, 120)
-    case 'Agent': case 'Task': return show(input?.description, 120)
+    case 'Agent': case 'Task':
+      if (mask && typeof input?.prompt === 'string' && input.prompt.trim() && input.description?.includes?.(input.prompt.trim())) return null
+      return show(input?.description, 120)
     case 'Grep': case 'Glob': return show(input?.pattern, 80)
     case 'WebSearch': return show(input?.query, 80)
     case 'Skill': return show(input?.skill, 120)
@@ -66,7 +68,7 @@ function summarize(bytes: Buffer, offset: number): Summary & { relevant: boolean
         if (tool) result.last_tool = { name: tool.name, at: since }
         result.model = typeof row.message?.model === 'string' ? row.message.model : null
         const last = Array.isArray(blocks) && blocks.findLast(b => b?.type === 'text')
-        result.last_text = clipped(last?.text, 300)
+        result.last_text = clipped(redact(last?.text), 300)
       }
       pending = null
       const end = Array.isArray(blocks) && blocks.at(-1)
@@ -74,7 +76,7 @@ function summarize(bytes: Buffer, offset: number): Summary & { relevant: boolean
       if (!since) continue
       if (end?.type === 'tool_use' && typeof end.id === 'string' && typeof end.name === 'string') {
         pending = end.id
-        result.doing = { kind: 'tool', tool: clipped(end.name, 120) ?? 'tool', what: toolWhat(end.name, end.input), since }
+        result.doing = { kind: 'tool', tool: clipped(end.name, 120) ?? 'tool', what: toolWhat(end.name, end.input, true), since }
       } else if (end?.type === 'thinking' || end?.type === 'text') {
         result.doing = { kind: end.type === 'thinking' ? 'thinking' : 'writing', since }
       }

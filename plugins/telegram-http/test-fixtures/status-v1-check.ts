@@ -33,7 +33,7 @@ export function checkObservation(s: any): string[] {
     if (agent_details !== undefined) {
       check(Array.isArray(agent_details) && agent_details.length <= 20, 'background agent_details')
       if (Array.isArray(agent_details)) {
-        check(agent_details.filter(a => a?.kind !== 'job' && a?.kind !== 'shell' && a?.state !== 'stopped').length <= (counts.agents ?? 0), 'background live count')
+        check(agent_details.filter(a => a?.kind !== 'job' && a?.kind !== 'shell' && a?.state !== 'stopped' && a?.state !== 'finished').length <= (counts.agents ?? 0), 'background live count')
         for (const a of agent_details) check(validAgentRow(a), 'background agent activity')
       }
     }

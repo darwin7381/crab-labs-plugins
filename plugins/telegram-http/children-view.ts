@@ -5,7 +5,7 @@ import { readCodexJobs } from './children-jobs.ts'
 import { ChildShells, type ShellOwner } from './children-shells.ts'
 import { ChildUsage, USAGE_BYTES_PER_COMPOSITION, type ChildTokens } from './children-usage.ts'
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
-import { MAX_AGENT_ROWS, selectAgentRows, validAgentRow, type ChildAgentRow } from './onsen-agent-rows.ts'
+import { MAX_AGENT_ROWS, selectAgentRows, validAgentRow, watchAgentRows, type AgentActivity, type ChildAgentRow, type ReportChild, type RowFeatures } from './onsen-agent-rows.ts'
 import { redact } from './duty-officer.ts'
 import { linesBack } from './transcript-lines.ts'
 
@@ -167,6 +167,7 @@ export class ChildrenReader {
   private readonly transcripts = new ChildTranscripts()
   private readonly usage = new ChildUsage()
   private readonly shells = new ChildShells()
+  private reports: ReportChild[] = []
   private rows: ChildAgentRow[] = []
   private work: Child[] = []
   private composed = -Infinity
@@ -232,9 +233,14 @@ export class ChildrenReader {
     return rows
   }
 
+  observationRows(agents: number | null, pinOrder: readonly string[], pinned: AgentActivity[], features: RowFeatures, warn: (message: string) => void): AgentActivity[] {
+    if (!this.read()) return features.detail ? [] : pinned
+    return watchAgentRows(this.reports, features, agents, pinOrder, pinned, (this.sources.now ?? Date.now)(), warn)
+  }
+
   private compose(now: number): Required<ChildrenView> | null {
     const children: Child[] = [], metas = new Set<string>(), transcripts = new Set<string>()
-    this.rows = []
+    this.rows = []; this.reports = []
     const usageBudget = { remaining: USAGE_BYTES_PER_COMPOSITION }
     const cutoff = now - CHILDREN_RECENT_MS
     const add = (id: Identity, path: string, st: Stats | null, since?: number | null, ended?: string, toolUseId?: string | null) => {
@@ -250,10 +256,12 @@ export class ChildrenReader {
           state: !running ? 'stopped' : details?.walled ? 'walled' : 'running' })
       }
       const doing = details?.doing
-      children.push({ ...id, tokens: st ? this.usage.read(path, st, usageBudget) : null, model: details?.model ?? null, started_at: details?.started_at ?? null,
+      const child: Child = { ...id, tokens: st ? this.usage.read(path, st, usageBudget) : null, model: details?.model ?? null, started_at: details?.started_at ?? null,
         last_activity_at, ended_at: running ? null : ended ?? last_activity_at,
         doing: running && doing && (since == null || Date.parse(doing.since) >= since) ? doing : null,
-        last_text: running ? null : details?.last_text ?? null })
+        last_text: running ? null : details?.last_text ?? null }
+      children.push(child)
+      this.reports.push({ child, id: toolUseId ?? id.id, lastTool: details?.last_tool, walled: running && !!details?.walled })
     }
     const scan = (dir: string, owner: string, alive: boolean, since?: number | null) => {
       const byId = this.sidecars.list(dir, metas)
@@ -352,6 +360,8 @@ export class ChildrenReader {
       children.sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running')
         || (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id.localeCompare(b.id))
       this.work = children.filter(c => c.kind === 'job' || c.kind === 'shell')
+      for (const child of this.work) this.reports.push({ child, id: child.id,
+        lastTool: child.doing?.kind === 'tool' ? { name: child.doing.tool, at: child.doing.since } : null })
       const running = children.filter(c => c.state === 'running')
       return { running: running.filter(c => c.kind === 'subagent' || c.kind === 'lane').length,
         running_jobs: running.filter(c => c.kind === 'job').length, running_shells: running.filter(c => c.kind === 'shell').length,

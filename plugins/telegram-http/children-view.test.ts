@@ -446,3 +446,24 @@ test('usage has one byte budget across children and reads only newly appended by
   expect(run()).toEqual({ tokens: [total, { in: 13, out: 5 }], bytes: Buffer.byteLength(addition) })
   expect(offsets.at(-1)).toBe(size)
 })
+
+test('negotiated details include whitelisted targets, parent, tokens and masked terminal results for ten minutes', () => {
+  const { main, data, view } = fixture()
+  putChild(main, 'outer', { toolUseId: 'dispatch' }, jsonl(assistant([tool('Read', { file_path: 'reports/daily.csv', content: 'secret-body' })])), done)
+  putChild(main, 'closed', { parentAgentId: 'outer', finished: true }, jsonl(assistant([text('交回 TOKEN=abc123secret ' + '好'.repeat(350))])), done)
+  putChild(main, 'shell-copy', {}, jsonl(assistant([tool('Bash', { command: 'echo private', description: 'echo private' })])), done)
+  putChild(main, 'prompt-copy', {}, jsonl(assistant([tool('Agent', { prompt: 'private prompt', description: 'private prompt' })])), done)
+  const get = (n: number) => view.observationRows(n, [], [], { detail: true, job: false, shell: false, member: 'self' }, () => {})
+  const rows = get(3)
+  expect(rows.find(r => r.id === 'dispatch')).toMatchObject({ kind: 'subagent', parent: 'main', depth: 1, what: 'reports/daily.csv',
+    tokens: { in: 0, out: 0 }, last_tool: { name: 'Read', at: step }, state: 'running' })
+  const closed = rows.at(-1)!
+  expect(closed).toMatchObject({ id: 'closed', parent: 'dispatch', depth: 2, state: 'finished' })
+  expect(Array.from(closed.result!)).toHaveLength(300)
+  expect(JSON.stringify(rows)).not.toMatch(/abc123secret|secret-body|echo private|private prompt/)
+  expect(get(0).map(r => r.id)).toEqual(['closed'])
+  for (const extra of [{ depth: 0 }, { depth: 10 }, { what: 'x'.repeat(121) }, { result: 'x'.repeat(301) },
+    { tokens: { in: -1, out: 2 } }, { tokens: { in: 0 } }, { tokens: null }]) expect(validAgentRow({ ...closed, ...extra })).toBe(false)
+  data.clock = Date.parse(done) + 10*60_000 + 1
+  expect(get(0)).toEqual([])
+})
