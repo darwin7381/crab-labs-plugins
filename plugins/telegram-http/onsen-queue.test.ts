@@ -1,5 +1,11 @@
 import { expect, test } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
+import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
 import { DeliveryFacts } from './onsen-status.ts'
+import { queueOrigin, queueRank } from './onsen-queue.ts'
 import { ObservationAccepts } from './onsen-accepts.ts'
 import { Watch } from './watch-tool.ts'
 import { programRecord } from './screen-status.ts'
@@ -80,7 +86,7 @@ test('priority totals follow only queue.priority; a revocation restores the 1.59
   const facts = new DeliveryFacts({ agent: 'a', sink() {} })
   facts.delivered('c', 1, at(0), { kind: 'joey_form', from: 'account', text: '回覆' })
   const plain = facts.counts(true)
-  const full = programRecord({ state: 'idle' }, { queue: facts.counts(true, { supervisor: 'account', withPriorityCounts: true }) }).observation
+  const full = programRecord({ state: 'idle' }, { queue: facts.counts(true, { supervisor: 'chief', withPriorityCounts: true }) }).observation
   const old = programRecord({ state: 'idle' }, { queue: plain }).observation.queue
   expect(JSON.stringify(accepts.forWire(full).queue)).toBe(JSON.stringify({ pending: 1, unread_by_member: 0 }))
   accepts.replace(['work'])
@@ -91,3 +97,44 @@ test('priority totals follow only queue.priority; a revocation restores the 1.59
   accepts.replace(['rows.shell'])
   expect(JSON.stringify(accepts.forWire(full).queue)).toBe(JSON.stringify(old))
 })
+
+test('a Telegram or web inbox can carry guest, system and supervisor authors as well as Joey', () => {
+  const source = (name: string, kind: string) => queueOrigin('joey_tg', '111', { from: name, from_kind: kind })
+  for (const [who, kind] of [['service', 'system'], ['visitor', 'guest'], ['other-person', 'human']]) {
+    expect(queueRank(source(who!, kind!), 'chief')).toBe(2)
+  }
+  expect(source('joey', 'human')).toEqual({ kind: 'joey_tg', from: 'joey' })
+  expect(queueRank(source('joey', 'human'), 'chief')).toBe(0)
+  expect(queueRank(source('chief', 'agent'), 'chief')).toBe(1)
+  expect(queueRank({ kind: 'joey_form', from: 'chief' }, 'chief')).toBe(1)
+  expect(queueRank(queueOrigin('joey_form', '111'), 'chief')).toBe(0)
+})
+
+test('a real connector counts the authors of web messages sharing a Telegram chat', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'queue-authors-')), api = startBotApiMock()
+  const identity = join(root, 'identity'), registry = join(root, 'registry.json')
+  writeFileSync(identity, 'mesh_' + 'localfixture'.repeat(4))
+  writeFileSync(registry, JSON.stringify({ adam: { reports_to: 'chief' } }))
+  let queue: any
+  const onsen = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    if (req.method === 'PUT' && new URL(req.url).pathname.endsWith('/observation')) queue = (await req.json()).queue
+    return Response.json({ data: { name: 'adam' }, accepts: ['queue.priority'], results: [], agents: [] })
+  } })
+  let daemon: Awaited<ReturnType<typeof startTgDaemon>> | undefined
+  try {
+    daemon = await startTgDaemon(api, root, 111, { GENESIS_LANES: '0', ONSEN_CREDENTIAL_FILE: identity, AGENT_INBOX_REGISTRY: registry,
+      ONSEN_BASE: onsen.url.origin, ONSEN_REGISTRY_CLI: '0', ONSEN_RECORD: '1', ONSEN_OBSERVATION: '*' })
+    const headers = { authorization: 'Bearer ' + readFileSync(join(root, 'tok', String(daemon.port)), 'utf8').trim(), 'content-type': 'application/json' }
+    const authors = [['service', 'system'], ['visitor', 'guest'], ['chief', 'agent'], ['joey', 'human']]
+    for (const [i, [from, from_kind]] of authors.entries()) {
+      const id = String(i + 1)
+      const item = { seq: i + 1, kind: 'person_message', sender: from, payload: { from, from_kind, via: 'web', message_id: id,
+        conversation_id: '123', kind: 'text', text: '測試 ' + id, client: { name: 'telegram', chat: '111', msg_id: id, user_id: '111' } } }
+      const res = await fetch('http://127.0.0.1:' + daemon.port + '/onsen/person', { method: 'POST', headers, body: JSON.stringify(item) })
+      expect(await res.json()).toMatchObject({ delivered: true })
+    }
+    expect(await until(() => queue?.pending === 4 && queue.from_supervisor === 1, 18_000)).toBe(true)
+    expect(queue.from_owner).toBe(1)
+    expect(queue.items.map((item: any) => item.from)).toEqual(['joey', 'chief', 'service', 'visitor'])
+  } finally { await daemon?.stop(); api.stop(); onsen.stop(true); rmSync(root, { recursive: true, force: true }) }
+}, 30_000)

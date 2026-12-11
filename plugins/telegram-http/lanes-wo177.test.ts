@@ -140,7 +140,10 @@ test('the main queue prioritizes the sender and keeps the oldest arrival even ou
       const id = 'priority-' + i
       journal.write('event', id, 'open', { obligations: [{ kind: 'main', state: 'open', item: id }] })
       journal.write('msg', id, i === 1 ? 'offered' : 'queued', {
-        kind: 'mesh', event: id, created: at(i), source_kind: 'peer_call', from, notif: { params: { content: '訊息 ' + i } } })
+        kind: 'mesh', event: id, created: at(i), source_kind: 'peer_call', from,
+        ...(i === 0 ? { source_kind: 'joey_tg', from: '42', onsen_items: [{ kind: 'message', from: 'visitor', from_kind: 'guest' }] } : {}),
+        ...(i === 2 ? { source_kind: 'joey_form', from: '42', queue_sender: { from: 'service', from_kind: 'system' } } : {}),
+        notif: { params: { content: '訊息 ' + i } } })
     })
     const q = L.mainQueueCounts(true, { supervisor: 'lead', withPriorityCounts: true })!
     expect(q).toMatchObject({ pending: 11, unread_by_member: 1, oldest_at: at(0), from_owner: 1, from_supervisor: 5 })

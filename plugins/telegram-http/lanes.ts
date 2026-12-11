@@ -24,7 +24,7 @@
 import { warnSend } from './outbound-log.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
-import { queueDetails, queueItem, type ObservationQueue, type QueuePriority } from './onsen-queue.ts'
+import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -1293,8 +1293,9 @@ export function mainQueueCounts(withItems = false, priority?: QueuePriority): Ob
     const entries = rows.map(r => {
       const p = r.notif?.params
       const ev = r.event ? events?.get(r.event) : null
-      return { at: r.created, kind: r.source_kind ?? p?.meta?.kind ?? ev?.call?.kind ?? r.kind,
-        from: r.from ?? p?.meta?.user ?? ev?.from, text: p?.content }
+      const sender = r.queue_sender ?? (Array.isArray(r.onsen_items) ? r.onsen_items.find((ref: ItemRef) => ref?.kind === 'message') : undefined)
+      const origin = queueOrigin(r.source_kind ?? p?.meta?.kind ?? ev?.call?.kind ?? r.kind, r.from ?? p?.meta?.user ?? ev?.from, sender)
+      return { at: r.created, ...origin, text: p?.content }
     })
     return { ...counts, ...queueDetails(entries, (r, at) => queueItem(r.kind, r.from, at, r.text), priority) }
   } catch { return null }
@@ -1527,6 +1528,7 @@ function runBoundary(): BoundaryCard | null { return boundaryCardOn() ? boundary
 
 // ================================================================== router
 export type InEvent = {
+  queue_sender?: QueueSender
   onsen_items?: ItemRef[]
   id: string; source: 'telegram' | 'mesh' | 'mail'; from: string; text: string
   meta: Record<string, string>; notif: Notif
@@ -2788,6 +2790,7 @@ function toMain(ev: InEvent, d: Decision, opt: { owesOnlyMain?: boolean } = {}):
     ...(o.kind === 'peer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))] })   // 002w (B, gap 9): the answer is due
   return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice ? 'tg' : 'inbox', event: ev.id,
     fields: { source_kind: wakeItemOf(ev, routerCfg()).kind, from: ev.from,
+      ...(ev.queue_sender && !ev.onsen_items?.length ? { queue_sender: ev.queue_sender } : {}),
       ...(ev.person_message_ids?.length ? { person_message_ids: ev.person_message_ids } : {}), ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}) }, ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
 }
 function itemEventId(ref: ItemRef): string {

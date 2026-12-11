@@ -24,6 +24,7 @@
 //            message is written), so Onsen ends with the new text.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
+import type { QueueSender } from './onsen-queue.ts'
 import { isNonPersonKind, type OnsenItem } from './onsen-client.ts'
 
 type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
@@ -67,6 +68,7 @@ export function authorMeta(author?: ConversationAuthor): Record<string, string> 
 export type Facts = {
   item?: import('./onsen-items.ts').ItemRef
   author?: ConversationAuthor
+  queueSender?: QueueSender
   chat_id: string
   msgId?: string | number
   /** the content as the agent reads it (entities expanded; a file's placeholder such as (photo) when it has no caption) */

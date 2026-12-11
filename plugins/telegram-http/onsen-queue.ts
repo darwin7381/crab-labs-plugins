@@ -8,10 +8,24 @@ export type QueuePriority = { supervisor?: string | null; withPriorityCounts?: b
 
 /** The connector also records Joey's Telegram account name, numeric ID and form
  * answers under these source kinds. A message mentioning Joey has no priority. */
+const ownerKind = (kind: unknown) => kind === 'joey_tg' || kind === 'joey_form' || kind === 'joey_edit' || kind === 'joey'
+export type QueueSender = { from: string; from_kind?: string | null }
+
+/** Onsen knows who wrote a person_message even when it arrived through Joey's
+ * Telegram or form path. Keep this identity with the queue across a restart. */
+export function queueOrigin(kind: string, from: string, sender?: QueueSender) {
+  if (typeof sender?.from !== 'string' || !sender.from.trim()) return { kind, from }
+  if (ownerKind(kind) && sender.from.toLowerCase() !== 'joey') {
+    kind = sender.from_kind === 'agent' ? 'peer_call' : 'other'
+  }
+  return { kind, from: sender.from }
+}
+
 export function queueRank(item: { kind?: unknown; from?: unknown }, supervisor?: string | null): 0 | 1 | 2 {
   const from = typeof item.from === 'string' ? item.from.trim().toLowerCase() : ''
-  if (from === 'joey' || item.kind === 'joey_tg' || item.kind === 'joey_form' || item.kind === 'joey_edit' || item.kind === 'joey') return 0
-  return from && typeof supervisor === 'string' && from === supervisor.trim().toLowerCase() ? 1 : 2
+  if (from === 'joey') return 0
+  if (from && typeof supervisor === 'string' && from === supervisor.trim().toLowerCase()) return 1
+  return ownerKind(item.kind) ? 0 : 2
 }
 
 export function queueItem(kind: unknown, from: unknown, at: string, text: unknown): QueueItem | null {

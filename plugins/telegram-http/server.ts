@@ -80,6 +80,7 @@ import { MESSAGE_TOOL, MessageTool } from './message-tool.ts'
 import { WatchWork } from './watch-work.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
+import { queueOrigin, type QueueSender } from './onsen-queue.ts'
 import { SESSION_START_WITH_CONTEXT, type MainEvent } from './lanes-main.ts'
 import { MainShellNotice } from './main-shell-notice.ts'
 import { lastAnswerModel } from './model-transcript.ts'
@@ -3662,7 +3663,7 @@ async function finishInbound(f: OnsenInbound.Facts, how: 'local' | 'onsen', got?
   // Onsen step 3 (WO-143): the daemon took Joey's message in (it goes to the router / the queues next): `delivered`, after the message's own record
   // (onsenIn above). A command the daemon answered itself and a permission reply returned before this line: they are not delivered to the agent.
   if (onsenFacts && msgId != null) { try { if (onsenJoeyOf({ chat_id, message_id: String(msgId), user_id: String(f.from.id) })) onsenFacts.delivered(chat_id, msgId, undefined,
-    { kind: 'joey_tg', from: f.item?.from ?? f.author?.name ?? Onsen.memberOfTg(f.from.id) ?? meta.user, text }) } catch {} }
+    { ...queueOrigin('joey_tg', f.author?.name ?? Onsen.memberOfTg(f.from.id) ?? meta.user, f.item ?? f.queueSender), text }) } catch {} }
   // Documents aggregate too (2026-08-23, Atlas lost 2 of 3 album statements):
   // a document album previously fell through here one-by-one — each item got
   // media_group_id in meta but never media_group_count/numbered fields, so the
@@ -3675,7 +3676,7 @@ async function finishInbound(f: OnsenInbound.Facts, how: 'local' | 'onsen', got?
         ? { imagePath, ...(photo ? { photo } : {}), fileId: image.file_id, size: image.size }
         : { fileId: attachment!.file_id, size: attachment!.size, docKind: attachment!.kind,
             docMime: attachment!.mime, docName: attachment!.name }),
-      item: f.item, onsenId: f.onsenId, meta, ...(f.clientMeta ? { clientMeta: f.clientMeta } : {}), keys, ...(inTopic != null ? { routeTopic: String(inTopic) } : {}),
+      item: f.item, onsenId: f.onsenId, queueSender: f.queueSender, meta, ...(f.clientMeta ? { clientMeta: f.clientMeta } : {}), keys, ...(inTopic != null ? { routeTopic: String(inTopic) } : {}),
     }, OnsenInbound.albumCountOf(f))
     restartAlbumItems(chat_id, String(mgid))
     return true
@@ -3684,7 +3685,7 @@ async function finishInbound(f: OnsenInbound.Facts, how: 'local' | 'onsen', got?
   await dispatchInbound(chat_id, {
     method: 'notifications/claude/channel',
     params: { content: text, meta },
-  }, inTopic != null ? String(inTopic) : undefined, f.onsenId ? [f.onsenId] : undefined, f.item ? [f.item] : undefined)
+  }, inTopic != null ? String(inTopic) : undefined, f.onsenId ? [f.onsenId] : undefined, f.item ? [f.item] : undefined, f.queueSender)
   return false
 }
 
@@ -3695,7 +3696,7 @@ async function finishInbound(f: OnsenInbound.Facts, how: 'local' | 'onsen', got?
  *  queue entry was overwritten). A per-process counter makes each edit's event its own. */
 let editEventSeq = 0
 /** `routeTopic` (WO-197 segment 2): the topic the router and the lanes know the message by, when it is not the tag's (a connector: Onsen's thread) */
-async function dispatchInbound(chat_id: string, notification: { method: string; params: unknown }, routeTopic?: string, personIds?: string[], refs?: ItemRef[]): Promise<void> {
+async function dispatchInbound(chat_id: string, notification: { method: string; params: unknown }, routeTopic?: string, personIds?: string[], refs?: ItemRef[], queueSender?: QueueSender): Promise<void> {
   // 002: the router decides (quoted lane message → that lane; worker topic → that worker;
   // everything else → the registered main only). Never a broadcast.
   if (Lanes.LANES_ON) {
@@ -3708,7 +3709,7 @@ async function dispatchInbound(chat_id: string, notification: { method: string; 
     const ev: Lanes.InEvent = {
       // Onsen step 2 (WO-142): Joey's edit carries the original's message_id; its event is its own (edited_at)
       id: `tg-${chat_id}-${meta.message_id ?? Date.now()}${meta.edited_at ? `-edit-${Date.parse(meta.edited_at) || Date.now()}-${++editEventSeq}` : ''}`, source: Onsen.isNonPersonKind(meta.from_kind) ? 'mesh' : 'telegram', from: meta.user ?? 'joey',
-      text: String(p.content ?? ''), meta, notif: notification, verified: true, person_message_ids: personIds, ...(refs?.length ? { onsen_items: refs } : {}),
+      text: String(p.content ?? ''), meta, notif: notification, verified: true, ...(queueSender ? { queue_sender: queueSender } : {}), person_message_ids: personIds, ...(refs?.length ? { onsen_items: refs } : {}),
       reply_to_message_id: meta.reply_to_message_id, reply_to_text: meta.reply_to_text, message_thread_id: routeTopic ?? meta.topic,
     }
     const d = await Lanes.routeEvent(ev).catch(err => { log('error', `lanes: router failed (${err}) — main`); return null })
@@ -3779,7 +3780,7 @@ type AlbumEntry = {
   items: Array<{ imagePath?: string; photo?: Promise<string | undefined>; fileId: string; size?: number;
                  docKind?: string; docMime?: string; docName?: string
                  /** WO-197: its Telegram message id, caption, tag and client.meta (an album put together across a restart is put in order at the flush) */
-                 item?: ItemRef; onsenId?: string; n?: number; caption?: string; meta?: Record<string, string>; clientMeta?: Record<string, string> }>
+                 item?: ItemRef; onsenId?: string; queueSender?: QueueSender; n?: number; caption?: string; meta?: Record<string, string>; clientMeta?: Record<string, string> }>
   baseMeta: Record<string, string>
   /** WO-197 (rule A): the first item's client.meta, applied again after the album's own fields (media_group_count, the positional files) are built */
   clientMeta?: Record<string, string>
@@ -3800,7 +3801,7 @@ const albumBuffers = new Map<string, AlbumEntry>()
 function bufferAlbumItem(
   chatId: string,
   mgid: string,
-  item: { item?: ItemRef; onsenId?: string; caption?: string; imagePath?: string; photo?: Promise<string | undefined>; fileId: string; size?: number;
+  item: { item?: ItemRef; onsenId?: string; queueSender?: QueueSender; caption?: string; imagePath?: string; photo?: Promise<string | undefined>; fileId: string; size?: number;
           docKind?: string; docMime?: string; docName?: string; meta: Record<string, string>; clientMeta?: Record<string, string>; keys?: string[]; routeTopic?: string },
   count: number | null = null,
 ): void {
@@ -3817,7 +3818,7 @@ function bufferAlbumItem(
   if (entry.timer) clearTimeout(entry.timer)
   entry.timer = null
   if (item.caption) entry.captions.push(item.caption)
-  entry.items.push({ item: item.item, onsenId: item.onsenId, imagePath: item.imagePath, ...(item.photo ? { photo: item.photo } : {}), fileId: item.fileId, size: item.size,
+  entry.items.push({ item: item.item, onsenId: item.onsenId, queueSender: item.queueSender, imagePath: item.imagePath, ...(item.photo ? { photo: item.photo } : {}), fileId: item.fileId, size: item.size,
                      docKind: item.docKind, docMime: item.docMime, docName: item.docName,
                      ...(/^\d+$/.test(item.meta.message_id ?? '') ? { n: Number(item.meta.message_id) } : {}), ...(item.caption ? { caption: item.caption } : {}),
                      meta: item.meta, ...(item.clientMeta ? { clientMeta: item.clientMeta } : {}) })
@@ -3923,7 +3924,7 @@ async function flushAlbum(key: string, why: 'window' | 'all' | 'cap'): Promise<v
     await dispatchInbound(entry.chatId, {
       method: 'notifications/claude/channel',
       params: { content, meta },
-    }, entry.routeTopic, entry.items.flatMap(it => it.onsenId ? [it.onsenId] : []), entry.items.flatMap(it => it.item ? [it.item] : []))
+    }, entry.routeTopic, entry.items.flatMap(it => it.onsenId ? [it.onsenId] : []), entry.items.flatMap(it => it.item ? [it.item] : []), entry.items[0]?.queueSender)
   } catch (err) { log('error', `album flush dispatch failed: ${err}`) }
   // WO-197 (Chiron mesh 12852): delivered: its items' kept facts go now (a restart before this line delivers the album from them, once)
   for (const k of entry.keys) albumHeld.delete(k)
@@ -4967,7 +4968,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
 /** WO-145: a page answer to the main, as Joey's Telegram message in that chat would go (lanes on: the one builder, never a lane; lanes off: the same
  *  delivery as his message). Its id is form-<Onsen message id> (no Telegram id can collide); meta via=web-form, form_title, form_id. false = its chat is
  *  not allowlisted (acked and dropped, logged). */
-async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: string | number }, route: 'main' | 'rules' = 'main', personIds?: string[], refs?: ItemRef[], author?: OnsenInbound.ConversationAuthor, messageRef?: string): Promise<boolean> {
+async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: string | number }, route: 'main' | 'rules' = 'main', personIds?: string[], refs?: ItemRef[], author?: OnsenInbound.ConversationAuthor, messageRef?: string, queueSender?: QueueSender): Promise<boolean> {
   const access = loadAccess(), chat = String(it.chat)
   if (!(access.allowFrom.map(String).includes(chat) || chat in (access.groups ?? {}) || (Connector.ONSEN_CHAT.test(chat) && CONNECTOR))) {
     log('warn', `onsen: page answer ${it.id} is for chat ${chat}, which is not allowlisted: not delivered (acked)`)
@@ -4991,14 +4992,13 @@ async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: s
   const notification = { method: 'notifications/claude/channel', params: { content: it.say ? it.body : OnsenVisible.formBodyText(it.body), meta } }
   // Onsen step 3: the daemon took it in (Onsen keys a page answer's delivery facts by form-<id>); seen / turn_end come from the same taps as Joey's messages
   if (onsenFacts) { try { onsenFacts.delivered(chat, ref, undefined,
-    { kind: author?.kind === 'agent' ? 'peer_call' : it.say ? 'joey_tg' : 'joey_form',
-      from: author?.name ?? Onsen.memberOfTg(uid) ?? meta.user, text: it.body }) } catch {} }
+    { ...queueOrigin(it.say ? 'joey_tg' : 'joey_form', author?.name ?? Onsen.memberOfTg(uid) ?? meta.user, refs?.[0] ?? queueSender), text: it.body }) } catch {} }
   // WO-194: a page message that came as a person_message with ONSEN_INBOUND on goes the way a Telegram message goes (the router's rules)
   if (Lanes.LANES_ON && route === 'main' && !author) {
-    const ev: Lanes.InEvent = { id: `tg-${chat}-${ref}`, source: 'telegram', from: uid, text: String(notification.params.content), meta, notif: notification, verified: true, person_message_ids: personIds, ...(refs ? { onsen_items: refs } : {}) }
+    const ev: Lanes.InEvent = { id: `tg-${chat}-${ref}`, source: 'telegram', from: uid, text: String(notification.params.content), meta, notif: notification, verified: true, ...(queueSender ? { queue_sender: queueSender } : {}), person_message_ids: personIds, ...(refs ? { onsen_items: refs } : {}) }
     if (Lanes.toMainForm(ev)) return true
   }
-  await dispatchInbound(chat, notification, undefined, personIds, refs)
+  await dispatchInbound(chat, notification, undefined, personIds, refs, queueSender)
   return true
 }
 /** WO-194 (Chiron, mesh 12695): the reply attributes of a page message (Onsen's reply_to {message_id, client_msg_id, from, text}), as a Telegram reply
@@ -5065,6 +5065,7 @@ async function personArrived(it: { sender?: string; item?: ItemRef; kind?: strin
   try {
     const sender = it.item?.from ?? it.sender ?? p.from
     const senderKind = it.item?.kind === 'message' ? it.item.from_kind : p.from_kind ?? (sender ? await dmNames.kindOf(sender) : null)
+    const queueSender = typeof sender === 'string' && sender ? { from: sender, from_kind: senderKind } : undefined
     const author: OnsenInbound.ConversationAuthor | undefined = sender && Onsen.isNonPersonKind(senderKind)
       ? { name: sender, kind: senderKind } : undefined
     if (edit) {
@@ -5098,7 +5099,7 @@ async function personArrived(it: { sender?: string; item?: ItemRef; kind?: strin
       const fi = { id: ref.replace(/^form-/, ''), form_id: 0, chat, title: '', body: String(p.text ?? ''),
         ...(p.sent_at ? { at: String(p.sent_at) } : {}), say: true, ...(Array.isArray(p.attachments) && p.attachments.length ? { attachments: p.attachments } : {}),
         ...(p.reply_to && typeof p.reply_to === 'object' ? { reply_to: p.reply_to } : {}) }
-      await deliverFormAnswer(fi, it.item?.main || !await onsenInboundNow() ? 'main' : 'rules', [String(p.message_id)], it.item ? [it.item] : undefined, author, groupIds ? ref : undefined)
+      await deliverFormAnswer(fi, it.item?.main || !await onsenInboundNow() ? 'main' : 'rules', [String(p.message_id)], it.item ? [it.item] : undefined, author, groupIds ? ref : undefined, queueSender)
       inboundStore.finish([key, own])
       log('info', `onsen inbound: ${shown} handed to the ${Lanes.LANES_ON ? 'router' : 'session(s)'}`)
       return { code: 200, json: { delivered: true } }
@@ -5116,7 +5117,7 @@ async function personArrived(it: { sender?: string; item?: ItemRef; kind?: strin
     const voiceText = (p.voice === true || p.kind === 'voice') && typeof p.text === 'string' && p.text.trim() ? p.text : null
     if (voiceText && cm?.voice_transcript && voiceText.includes(cm.voice_transcript)) delete cm.voice_transcript
     if (groupIds && cm) delete cm.reply_to_message_id
-    f = { ...f, ...(groupIds ? { msgId: ref } : {}), author, ...(it.item ? { item: it.item } : {}), onsenId: String(p.message_id), ...(voiceText ? { text: voiceText, voiceTranscript: undefined } : {}), ...(cm ? { clientMeta: cm } : {}) }
+    f = { ...f, ...(groupIds ? { msgId: ref } : {}), author, queueSender, ...(it.item ? { item: it.item } : {}), onsenId: String(p.message_id), ...(voiceText ? { text: voiceText, voiceTranscript: undefined } : {}), ...(cm ? { clientMeta: cm } : {}) }
     // WO-197 (Chiron mesh 12852): an album item is answered 200 (the inbox acks it) before its album goes (up to TELEGRAM_ALBUM_CAP_MS): what rebuilds
     // its tag is kept on disk until then (the arrival's facts with client.meta; a connector's, rebuilt from the person_message, with where Onsen keeps
     // its files), so a daemon stopped meanwhile delivers it after its restart, once
