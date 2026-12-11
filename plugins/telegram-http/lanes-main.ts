@@ -115,7 +115,7 @@ export type MainEnv = {
    *  in the turn that took the stop in is the last line of that conversation, so the router marks it no_reply ("不用回" is the router's) */
   stoppedPeers?: (events: string[]) => string[]
   /** 002w (D): a tool call of the main went through (its PostToolUse): the daemon meets what it completed (a scheduler receipt) */
-  toolDone?: (name: string, input: any, response: string, error: boolean) => void
+  toolDone?: (name: string, input: any, response: string, error: boolean, exitCode?: number) => void
   /** 002w (D): a tool call of the main the daemon refuses before it runs (a scheduler run completed twice): the hook's deny reason, or null */
   toolGate?: (name: string, input: any) => string | null
   /** lanes-golive (C3): items the main's turn took in (bound: offered and opened a turn, or pulled at a boundary): with lanes on this is the one evidence
@@ -144,7 +144,7 @@ export type MainEnv = {
 export type MainEvent = {
   event: string; session_id?: string; prompt_id?: string; pid?: number; transcript_path?: string; source?: string
   stop_hook_active?: boolean; task_list_id?: string
-  error?: string; tool_name?: string; tool_timeout_ms?: number; tool_input?: any; tool_brief?: Record<string, string>; tool_response?: string; tool_error?: boolean; dids?: string[]; phase?: 'check' | 'final'; reason?: string
+  error?: string; tool_name?: string; tool_timeout_ms?: number; tool_input?: any; tool_brief?: Record<string, string>; tool_response?: string; tool_error?: boolean; tool_exit_code?: number; dids?: string[]; phase?: 'check' | 'final'; reason?: string
   /** 002r: the event fired inside a subagent of the main (the hook input's agent_id): not the main's turn */
   sub?: boolean
   /** 1.59.40 (Chiron #203028): main-hook.py's description of a SessionStart that came with no source (its input's keys, the process's parent): logged */
@@ -1135,7 +1135,7 @@ export function createMain(E: MainEnv) {
           to: String(b.tool_input.to ?? (n.endsWith('__reply') ? 'Joey' : '')), reply_to: String(b.tool_input.reply_to ?? ''), text: String(b.tool_input.text) })
         { const list = calls.get(p) ?? calls.set(p, []).get(p)!; list.push({ name: n, input: b.tool_input ?? {}, result: String(b.tool_response ?? ''), error: !!b.tool_error }); if (list.length > 40) list.shift() }
         setTurn(J().get('main', g.id)!, 'in_turn', { tool_open: null }); openTools.delete(g.id)
-        try { E.toolDone?.(n, b.tool_input ?? {}, String(b.tool_response ?? ''), !!b.tool_error) } catch (e) { E.log('warn', `lanes: toolDone ${n}: ${e}`) }
+        try { E.toolDone?.(n, b.tool_input ?? {}, String(b.tool_response ?? ''), !!b.tool_error, b.tool_exit_code) } catch (e) { E.log('warn', `lanes: toolDone ${n}: ${e}`) }
         const mp = pullable(g) ? deliveryInfo() : null                                       // WO-181: only when something is pulled now
         const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
         return got.length ? { additionalContext: renderPulled(got) } : {}

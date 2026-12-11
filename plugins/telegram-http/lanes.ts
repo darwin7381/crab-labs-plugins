@@ -8035,14 +8035,14 @@ function receiptFiled(run: string): boolean {
 /** 002w (D, gap 17): a tool call of the main went through (PostToolUse): a ./bin/btcc-receipt complete N in it completed scheduler run N, so the receipt the
  *  main owes for N (handed to it) is met, through the same transition as a lane's (meetReceipt).
  *  1.41.1 (Chiron mail #11236, run 6985): only a btcc-receipt the command really runs counts (receiptCliRuns reads its words as the guard does; the regex
- *  over the whole text took a heredoc's mention for a call), and only when the CLI did not print a refusal (receiptCliAnswer: 「btcc-receipt: HTTP 422 …」
- *  leaves the receipt owed; a 409 「run is completed」 meets it). The run's receipt still owed on any event (the main's, or one no lane holds any more) is
+ *  over the whole text took a heredoc's mention for a call), and only when receiptCliAnswer confirms the completion.
+ *  The run's receipt still owed on any event (the main's, or one no lane holds any more) is
  *  met: the run is completed at the scheduler. */
-function mainToolDone(name: string, input: any, response: string, error: boolean): void {
-  if (name !== 'Bash' || error || !events) return
+function mainToolDone(name: string, input: any, response: string, error: boolean, exitCode?: number): void {
+  if (name !== 'Bash' || !events) return
   const runs = [...new Set(receiptCliRuns(String(input?.command ?? '')))]
   if (!runs.length) return
-  const ans = receiptCliAnswer(response)
+  const ans = receiptCliAnswer(response, exitCode, error)
   for (const run of runs) {
     const live = events.rows(r => ((r.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === run && (o.state === 'open' || o.state === 'handed')))
     const e = live.find(x => events.mainObs(x.id).some(o => o.kind === 'receipt' && String(o.run_id) === run)) ?? live.find(x => !laneHolds(x.id))

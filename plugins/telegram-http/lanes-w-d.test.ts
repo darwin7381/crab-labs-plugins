@@ -87,7 +87,7 @@ test('002w D, gap 17, path the main\'s ./bin/btcc-receipt complete N (PostToolUs
   expect((await stopCheck(pr)).block).toContain('排程 run 9301 的回執')
   const RC = { prompt_id: pr, tool_name: 'Bash', tool_input: { command: 'cd /w && ./bin/btcc-receipt complete 9301 --outcome done' } }
   expect((await hook('PreToolUse', RC)).deny).toBeUndefined()                                        // 002w (T3-R): the main holds this receipt: its completion goes through
-  await hook('PostToolUse', { prompt_id: pr, tool_name: 'Bash', tool_input: { command: 'cd /w && ./bin/btcc-receipt complete 9301 --outcome done' }, tool_response: 'completed run 9301', tool_error: false })
+  await hook('PostToolUse', { ...RC, tool_response: 'completed run 9301', tool_error: false, tool_exit_code: 0 })
   await new Promise(r => setTimeout(r, 20))
   expect(ob('mesh-9301', 'receipt')).toMatchObject({ state: 'met', by: 'main (btcc-receipt)' })
   await hook('PostToolUse', { prompt_id: pr, tool_name: 'Bash', tool_input: { command: './bin/btcc-receipt ack 9301' }, tool_response: 'ok', tool_error: false })   // an ack is not a completion

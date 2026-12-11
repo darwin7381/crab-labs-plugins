@@ -157,7 +157,7 @@ test('#11023-1, replay of run 6916: handoff_main, then the lane\'s receipt(run_i
   expect((await stopCheck(m, pr)).block).toContain('排程 run 6916 的回執（btcc-receipt complete 6916）')
   const RC = { prompt_id: pr, tool_name: 'Bash', tool_input: { command: "~/.claude/tools/btcc-receipt complete 6916 --outcome ok --note '主線做完（車道交回 ho-88afbc）'" } }
   expect((await m.hook('PreToolUse', RC)).deny).toBeUndefined()
-  await m.hook('PostToolUse', { ...RC, tool_response: 'completed run 6916', tool_error: false })
+  await m.hook('PostToolUse', { ...RC, tool_response: 'completed run 6916', tool_error: false, tool_exit_code: 0 })
   await sleep(20)
   expect(ob(r.id, 'receipt')).toMatchObject({ state: 'met', by: 'main (btcc-receipt)' })
   expect((await m.hook('PreToolUse', RC)).deny).toContain('已經回執過了')                                // once per run, as before

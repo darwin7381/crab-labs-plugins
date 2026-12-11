@@ -128,6 +128,47 @@ test('1.41.1, the words of a receipt: outcome in the scheduler\'s words; the sch
     expect(B.receiptCliRuns(c)).toEqual([r])
 })
 
+const badOutcome = "usage: btcc-receipt complete [-h] [--outcome {ok,nothing-to-do,failed}] run_id\n"
+  + "btcc-receipt complete: error: argument --outcome: invalid choice: '晨檢完成'"
+
+test('Hephaestus #207195: Bash must show a successful receipt, including when the shell masks a CLI error', () => {
+  const done = '{"state":"completed","outcome":"failed"}'
+  for (const output of [badOutcome, 'bash: btcc-receipt: command not found', 'sh: btcc-receipt: not found',
+    'Command timed out after 30s', 'btcc-receipt: HTTP 422 {"detail":"bad outcome"}', 'btcc-receipt: URLError: timed out',
+    '{"ok":false,"error":"unauthorized"}', '{"state":"acked"}', '', '  \n']) {
+    expect(B.receiptCliAnswer(output, 0).ok).toBe(false)
+  }
+  expect(B.receiptCliAnswer('completed run 9389').ok).toBe(false)
+  expect(B.receiptCliAnswer('completed run 9389', 0).ok).toBe(true)
+  expect(B.receiptCliAnswer(JSON.stringify({ stdout: '', stderr: '', exitCode: 0 })).ok).toBe(false)
+  expect(B.receiptCliAnswer(JSON.stringify({ stdout: done, stderr: '', interrupted: true })).ok).toBe(false)
+  expect(B.receiptCliAnswer(JSON.stringify({ stdout: done, stderr: '' })).ok).toBe(true)
+  expect(B.receiptCliAnswer(done, 2).ok).toBe(false)
+  expect(B.receiptCliAnswer('Exit code 2\n' + done).ok).toBe(false)
+  expect(B.receiptCliAnswer('{"state":"completed",oops}').ok).toBe(false)
+  expect(B.receiptCliAnswer('{"previous":{"state":"completed"}}').ok).toBe(false)
+})
+
+test('Hephaestus #207197: run 9389 stays owed after argparse rejects the outcome; the valid retry meets it once', async () => {
+  const m = await mainUp()
+  const id = 'mesh-hephaestus-9389', prompt_id = 'morning-check'
+  E().open(id, { class: 'scheduled', owner: 'main', obligations: [{ kind: 'receipt', level: 'run', run_id: '9389' }] })
+  await m.hook('UserPromptSubmit', { prompt_id })
+  const cli = (outcome: string) => ({ prompt_id, tool_name: 'Bash', tool_input: { command: `btcc-receipt complete 9389 --outcome "${outcome}"` } })
+  try {
+    expect((await m.hook('PreToolUse', cli('晨檢完成'))).deny).toBeUndefined()
+    await m.hook('PostToolUse', { ...cli('晨檢完成'), tool_response: badOutcome, tool_exit_code: 2 })
+    expect(ob(id, 'receipt').state).toBe('open')
+    expect((await m.hook('PreToolUse', cli('ok'))).deny).toBeUndefined()
+    await m.hook('PostToolUse', { ...cli('ok'), tool_response: 'btcc-receipt: HTTP 503 unavailable', tool_exit_code: 0 })
+    expect(ob(id, 'receipt').state).toBe('open')
+    expect((await m.hook('PreToolUse', cli('ok'))).deny).toBeUndefined()
+    await m.hook('PostToolUse', { ...cli('ok'), tool_response: '{"state":"completed","outcome":"ok"}', tool_exit_code: 0 })
+    expect(ob(id, 'receipt')).toMatchObject({ state: 'met', by: 'main (btcc-receipt)', ref: '{"state":"completed","outcome":"ok"}' })
+    expect((await m.hook('PreToolUse', cli('ok'))).deny).toContain('已經回執過了')
+  } finally { await m.kill() }
+})
+
 // ------------------------------------------------------------------ Metis #11280: the receipt's `done` and a scheduler that refuses
 test('Metis #11280, replay of run 6804: the lane\'s receipt(outcome done) reaches the scheduler as ok and is met on its 200 (11-23: `done` → HTTP 422 recorded met)', async () => {
   const r = await start(sched(6804, 'fleet-sweep'))
@@ -201,7 +242,7 @@ test('Metis #11280: a scheduler that refuses the receipt (HTTP 422): the receipt
   expect(ob(r.id, 'receipt')).toMatchObject({ state: 'handed' }); expect(ob(r.id, 'receipt').failed).toContain('HTTP 422')
   completed.add('6811')                                                                                 // someone completed it meanwhile
   expect((await m.hook('PreToolUse', RC)).deny).toBeUndefined()
-  await m.hook('PostToolUse', { ...RC, tool_response: 'btcc-receipt: HTTP 409 {"detail":"run is completed, not completable"}', tool_error: false })
+  await m.hook('PostToolUse', { ...RC, tool_response: 'btcc-receipt: HTTP 409 {"detail":"run is completed, not completable"}', tool_error: true, tool_exit_code: 1 })
   await sleep(30)
   expect(ob(r.id, 'receipt')).toMatchObject({ state: 'met', by: 'main (btcc-receipt)' })
   L.mainReplied(L.mainReplyTier({}), 6890)

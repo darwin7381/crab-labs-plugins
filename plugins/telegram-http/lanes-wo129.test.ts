@@ -172,7 +172,7 @@ test('WO-129 #3: a lane\'s btcc-receipt complete is refused by the guard with th
   await m.hook('UserPromptSubmit', { prompt_id: pr, dids: M().items(q => q.state !== 'done' && q.event === r.id).map(q => q.id) })
   const RC = { prompt_id: pr, tool_name: 'Bash', tool_input: { command: "~/.claude/tools/btcc-receipt complete 7003 --outcome ok --note '主線寫好了'" } }
   expect((await m.hook('PreToolUse', RC)).deny).toBeUndefined()
-  await m.hook('PostToolUse', { ...RC, tool_response: 'completed run 7003', tool_error: false })
+  await m.hook('PostToolUse', { ...RC, tool_response: 'completed run 7003', tool_error: false, tool_exit_code: 0 })
   await sleep(20)
   expect(ob(r.id, 'receipt')).toMatchObject({ state: 'met', by: 'main (btcc-receipt)' })
   await m.hook('Stop', { prompt_id: pr, phase: 'final' })
