@@ -55,6 +55,7 @@ import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previ
   type ThreadState, type ThreadView } from './lanes-threads.ts'
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import { cardNeedsNoReply } from './mail-events.ts'
+import { asksForNoReply, peerReply, replyReason, type PeerReply } from './peer-reply.ts'
 import { FLEET_TOOLS, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
@@ -316,6 +317,7 @@ export function lanesInit(deps: LanesDeps): void {
     main = createMain(mainEnv())
     main.initMain()
     events = createEvents(journal, writeOpenHandoffs)
+    restorePeerReplies()
     restoreReceipts()                               // 1.41.1 (Metis mail #11280): a receipt recorded met on a scheduler refusal is owed again
     writeOpenHandoffs()
     writeLaneSettings()
@@ -426,12 +428,7 @@ function mainEnv() {
     owed: (r: Row): boolean => r.kind !== 'digest' && !!r.event && ((events?.get(String(r.event))?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === r.id)),
     // 002q (M3), 002w (B, gap 9): the main's Stop check: of these events, what the main still owes on each (events.mainObs: a Joey line, a peer's answer, a
     // receipt, handed to it or open on what it owns; met, requested, dropped or merged owes nothing). Who asked (Joey for his own messages), the first words.
-    mainOwed: (ids: string[]) => ids.flatMap(id => {
-      const e = events?.get(id), os = e ? events.mainObs(id) : []
-      return e && os.length ? [{ id, from: e.class === 'joey' ? 'Joey' : String(e.from ?? '?'), text: String(e.text ?? ''),
-        owes: [...new Set(os.map(o => o.kind === 'joey' ? '回 Joey 一句' : o.kind === 'peer' ? `回 ${o.to}` : `排程 run ${o.run_id} 的回執（btcc-receipt complete ${o.run_id}）`))],
-        kinds: [...new Set(os.map(o => String(o.kind)))] }] : []                    // 002y (X-4): the same facts, by kind (the asked-restart notice reads joey)
-    }),
+    mainOwed,
     // PL5: the memory gate's facts come from M3 (it reads neither the ledger nor state.json)
     // 002v (002u r1 D02, u002u-D02-s2-r1-20261119-231449): `shown` = a digest that carried the proposal's event reached the main (bound or done): the
     // main has seen it. The gate used "filed before the main's previous turn started" as a stand-in for that, which gives the main a whole extra
@@ -813,7 +810,7 @@ type AlertFp = { thread: string; event?: string; sev: string; repeats: number; f
 type AlertVal = { v: number; low: boolean; raw: string } | null
 type Wall = { since: string; kind: string; text: string; probe_at: number; probes: number; told?: boolean }
 type Fanout = { id: string; brief: string; tasks: string[]; members: string[]; results: Record<string, string>; created: string; synthesis?: string; done?: string }
-type OutboundCall = { owner: string; thread: string | null; cls?: string; peer?: string; callId?: string
+type OutboundCall = { owner: string; thread: string | null; cls?: string; peer?: string; callId?: string; no_reply?: boolean
   awaiting?: boolean; answer?: string }
 type State = {
   counters: Record<string, number>
@@ -1527,7 +1524,7 @@ export type InEvent = {
   id: string; source: 'telegram' | 'mesh' | 'mail'; from: string; text: string
   meta: Record<string, string>; notif: Notif
   verified?: boolean; thread?: string; hop?: number; lane_marker?: string
-  reply_to_id?: string; btcc_msg_id?: string; local_msg_id?: boolean; no_reply?: boolean
+  reply_to_id?: string; btcc_msg_id?: string; local_msg_id?: boolean; no_reply?: boolean; ask?: string
   /** Local outbound call key after validating the mail's reply link. */
   mail_call?: string
   reply_to_message_id?: string; message_thread_id?: string; reply_to_text?: string
@@ -1663,6 +1660,32 @@ function outboundKey(ref: string | undefined): string | undefined {
   if (key.startsWith('call:')) return Object.keys(S.outbound).find(k => S.outbound[k].callId === key.slice(5))
 }
 
+/** Mail ids and comms ids are separate. A thread or another reader's quote cannot waive this peer's answer. */
+function quotesMainWaiver(ev: InEvent): boolean {
+  const ref = ev.reply_to_id ?? ev.meta?.reply_to_id
+  const conversation = ev.refs?.conversation
+  if (!ref && !ev.answers_call) return false
+  const callRef = ev.answers_call ? `call:${ev.answers_call}`
+    : peerMail(ev) && conversation === `mesh-${ref}` ? conversation : undefined
+  const key = peerMail(ev) && !callRef && !/^(mesh-|call:)/.test(ref ?? '')
+    ? `mail-${ref?.replace(/^mail-/, '')}` : outboundKey(callRef ?? ref)
+  const parent = key && S.outbound[key]
+  if (parent) {
+    if (parent.owner !== 'main' || parent.peer !== ev.from.toLowerCase()) return false
+    if (parent.no_reply) return true
+  }
+  return !!ref && ev.verified === true && ev.meta?.reply_to_from?.toLowerCase() === D.agent.toLowerCase()
+    && asksForNoReply(ev.meta?.reply_to_text ?? ev.reply_to_text ?? '')
+}
+
+function inboundPeerReply(ev: InEvent): PeerReply {
+  const text = ev.text ?? String((ev.notif?.params as { content?: unknown })?.content ?? '')
+  // A mail Item's automatic read-by time also exists on a hand-in. Only the sender can assign an answer deadline.
+  const item = ev.onsen_items?.[0]
+  return peerReply(text, { noReply: ev.no_reply || ev.meta?.no_reply === 'true' || quotesMainWaiver(ev),
+    ask: ev.ask, deadline: ev.deadline ?? (item?.kind === 'mail' ? undefined : item?.deadline) })
+}
+
 /** Mail ids and comms ids can have the same digits. Only a call-tagged conversation or an explicit reply is a candidate. */
 function mailReplyKey(ev: InEvent): string | undefined {
   if (!peerMail(ev) || !ev.verified || ev.wake || ev.urgency === 'silent') return
@@ -1687,7 +1710,7 @@ async function routeOpenedMail(mail: OpenedMail, peeked = false): Promise<string
   const meta = { chat_id: D.joeyChatId?.() ?? 'local-inject', user: mail.from, verified: 'true', btcc_msg_id: id, line: 'mail', ...(mail.no_reply ? { no_reply: 'true' } : {}) }
   const ev: InEvent = { id: `mail-${id}`, source: 'mesh', from: mail.from, verified: true, line: 'mail', item_kind: 'peer_mail',
     btcc_msg_id: id, no_reply: !!mail.no_reply, refs: { conversation: mail.conversation_id }, reply_to_id: mail.reply_to_id != null ? String(mail.reply_to_id) : undefined,
-    text, meta, notif: { method: 'notifications/claude/channel', params: { content: text, meta } } }
+    ask: mail.ask, text, meta, notif: { method: 'notifications/claude/channel', params: { content: text, meta } } }
   const key = mailReplyKey(ev)
   if (!key) return null
   const sent = S.outbound[key]
@@ -2861,9 +2884,10 @@ function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'
   // The peer can supply a thread already over the limit on its very first call.
   if (!t && call && ev.thread && !S.threads[ev.thread]) t = ensureThread(ev.thread, laneId ?? 'main', ev.from, ev.hop ?? 0)
   // M3 (PL1): the stopped event's record says why and where (the router opens it here, with what it owes; the hand-over below moves it to the main)
-  const owesPeer = ev.source === 'mesh' && !ev.no_reply && !quiet && !ev.synthetic && !!ev.from && ev.from !== 'main'
-  recordInbound(ev, { owner: quiet ? 'router' : laneId ?? 'main', lane: laneId && laneId !== 'main' ? laneId : null, thread: t?.id ?? ev.thread ?? null,
-    obligations: owesPeer ? [{ kind: 'peer', level: 'answer', to: ev.from.toLowerCase() }] : [], fields: { stop: { why: gate.why, thread: t?.id ?? ev.thread ?? null, note: why } } })
+  const peer = ev.source === 'mesh' && !ev.no_reply && !quiet && !ev.synthetic && !!ev.from && ev.from !== 'main'
+  const record = recordInbound(ev, { owner: quiet ? 'router' : laneId ?? 'main', lane: laneId && laneId !== 'main' ? laneId : null, thread: t?.id ?? ev.thread ?? null,
+    obligations: peer ? [{ kind: 'peer', level: 'answer', to: ev.from.toLowerCase(), req: ev.btcc_msg_id }] : [], fields: { stop: { why: gate.why, thread: t?.id ?? ev.thread ?? null, note: why } } })
+  const owesPeer = peer && record?.peer_reply !== 'none'
   if (t) {
     t.stopped = why
     t.stopped_at ??= nowIso()
@@ -5837,8 +5861,58 @@ function recordInbound(ev: InEvent, o: { owner: string; lane?: string | null; th
   if (was) { if (Object.keys(f).some(k => JSON.stringify(was[k]) !== JSON.stringify(f[k]))) events.note(ev.id, f); return events.get(ev.id) }
   const lane = o.lane ? S.lanes[o.lane] : undefined
   const cls = o.class ?? evClassOf(ev, lane)
-  return events.open(ev.id, { class: cls, owner: o.owner, lane: o.lane ?? null, thread: o.thread ?? null, from: ev.from, text: ev.text, obligations: o.obligations ?? [],
-    fields: { ...(cls === 'critical' ? { must_know: true } : {}), ...f } })
+  const reply = cls === 'peer' && !ev.wake && isPeerEvent(ev) ? inboundPeerReply(ev) : undefined
+  const obs = o.obligations ?? []
+  return events.open(ev.id, { class: cls, owner: o.owner, lane: o.lane ?? null, thread: o.thread ?? null, from: ev.from, text: ev.text,
+    obligations: reply === 'none' ? obs.filter(x => x.kind !== 'peer' || x.level !== 'answer')
+      .map(x => x.kind === 'joey' && x.level === 'line' ? { ...x, state: 'waived', by: 'peer notice' } : x) : obs,
+    fields: { ...(cls === 'critical' ? { must_know: true } : {}), ...(reply ? { peer_reply: reply,
+      peer_message_id: ev.onsen_items?.[0]?.mail_id ?? (ev.local_msg_id ? ev.call_id : ev.btcc_msg_id) ?? ev.id } : {}), ...f } })
+}
+
+/** The hook checks the work bound to this turn and explicit peer promises made in this turn. */
+function mainOwed(ids: string[], prompt?: string) {
+  const promises = prompt ? events.rows(e => e.state === 'open' && e.commitment_prompt === prompt) : []
+  return [...ids, ...promises.map(e => e.id)].flatMap(id => {
+    const e = events.get(id)
+    if (!e) return []
+    const ownPromise = !!prompt && e.commitment_prompt === prompt
+    const os = ownPromise ? events.obsOf(e).filter(o => o.level === 'commitment' && o.state === 'open') : events.mainObs(id)
+    if (!os.length) return []
+    const answer = os.find(o => o.kind === 'peer')
+    const owes = os.map(o => {
+      if (o.level === 'commitment') return `主線已用 commitment 承諾（${id}，完成後用 commitment_done 結清）`
+      if (o.kind === 'peer') return `回 ${o.to}（${replyReason[e.peer_reply as keyof typeof replyReason] ?? replyReason.request}）`
+      return o.kind === 'joey' ? '回 Joey 一句' : `排程 run ${o.run_id} 的回執（btcc-receipt complete ${o.run_id}）`
+    })
+    return [{ id, messageId: e.peer_message_id ?? answer?.mail_id ?? answer?.req ?? e.tg?.message_id ?? id,
+      from: ownPromise ? '主線' : e.class === 'joey' ? 'Joey' : String(e.from ?? '?'), text: String(e.text ?? ''),
+      owes: [...new Set(owes)], kinds: [...new Set(os.map(o => o.kind))] }]
+  })
+}
+
+/** Upgrade outstanding peer answers, including deadlines added by the old router. Use the original delivery if the event only kept a preview. */
+function restorePeerReplies(): void {
+  const peers = new Set((D.registryNames?.() ?? []).map(n => n.toLowerCase()))
+  const old = events.rows(e => e.state === 'open' && e.class === 'peer' && !e.peer_reply && typeof e.from === 'string' &&
+    events.obsOf(e).some(o => (o.state === 'open' || o.state === 'handed') && !o.failed &&
+      ((o.kind === 'peer' && o.level === 'answer' && o.to === e.from.toLowerCase()) ||
+       (o.kind === 'joey' && o.level === 'line' && peers.has(e.from.toLowerCase())))))
+  if (!old.length) return
+  const runs = new Map<string, InEvent>()
+  for (const r of journal.rows('run')) for (const ev of [r.ev, ...(r.extra ?? [])]) if (ev?.id) runs.set(ev.id, ev)
+  const direct = new Map(main.items(r => r.kind === 'peer').map(r => [r.event, r.notif?.params]))
+  for (const e of old) {
+    const p = direct.get(e.id)
+    const ev = runs.get(e.id)
+    // The 300-character preview can cut off a question. Missing evidence preserves the open answer.
+    if (!ev && !p?.content && String(e.text ?? '').length >= 300) continue
+    const reply = inboundPeerReply(ev ?? { id: e.id, source: 'mesh', from: e.from, text: p?.content ?? e.text ?? '',
+      meta: p?.meta ?? {}, verified: p?.meta?.verified === 'true', line: p?.meta?.line, onsen_items: e.onsen_items, notif: { method: '', params: {} } })
+    if (reply === 'none') events.set(e.id, o => (o.state === 'open' || o.state === 'handed') && !o.failed &&
+      ((o.kind === 'peer' && o.level === 'answer') || (o.kind === 'joey' && o.level === 'line')), { state: 'waived', by: 'peer notice' }, { peer_reply: reply })
+    else events.note(e.id, { peer_reply: reply })
+  }
 }
 /** after routing: the event has its record (the route opened it, or this does, as information), with the router's marks on it */
 function recordRoute(ev: InEvent, d: Decision): void {
@@ -5873,10 +5947,7 @@ function openLaneEvent(ev: InEvent, lane: Lane): void {
   const cls = evClassOf(ev, lane)
   const task = !!ev.fanout || lane.kind === 'curator' || lane.kind === 'synthesis'     // a fan-out part reports to its synthesis, a curator to the main: policy, not Joey
     || lane.kind === 'mail'                                                            // lanes-golive (C2): the mail lane owes Joey a line once it opened a mail (mailbox_open)
-  const obs = eventObligations(ev, cls, task)
-  // 002k (B2), PL1: a critical alert is marked for the main once, when its event opens: `must_know` is a field of its record (the digest renders the mark)
-  events.open(ev.id, { class: cls, owner: lane.id, obligations: obs, thread: lane.thread, lane: lane.id, from: ev.from, text: ev.text,
-    fields: { ...(cls === 'critical' ? { must_know: true } : {}), ...evFields(ev) } })
+  recordInbound(ev, { class: cls, owner: lane.id, lane: lane.id, thread: lane.thread, obligations: eventObligations(ev, cls, task) })
 }
 /** the event a run's Joey line answers: Joey's last message of the run's event set (steered into it, in this run or an earlier attempt, or riding in it)
  *  whose line is still owed, else the run's own event (E4; 002w A: the set, not this run's token) */
@@ -8490,9 +8561,13 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
       if (dueMs != null && !a.by) chk.c.by = `${simTime(dueMs)} 前`
       const where = peerThread(chk.c.who)
       const id = `cm-${shortId()}`
+      const peer = !/^joey$/i.test(chk.c.who)
+      const turn = peer ? mainTurn() : null
+      const origins = turn?.events.filter(e => e.class === 'peer' && e.from?.toLowerCase() === chk.c.who.toLowerCase())
       // M3: the promise is an obligation of the main with a due time; the due sweep tells Joey once when it is past due and not done
-      events.open(id, { class: /^joey$/i.test(chk.c.who) ? 'joey' : 'peer', owner: 'main', thread: where.thread, text: chk.c.what,
-        obligations: [{ kind: /^joey$/i.test(chk.c.who) ? 'joey' : 'peer', level: 'commitment', owner: 'main', to: chk.c.who, what: chk.c.what, ...(dueMs != null ? { due_at: dueMs } : {}) }] })
+      events.open(id, { class: peer ? 'peer' : 'joey', owner: 'main', thread: where.thread, text: chk.c.what,
+        fields: { ...(turn ? { commitment_prompt: turn.prompt } : {}), ...(origins?.length === 1 ? { peer_message_id: origins[0]!.peer_message_id ?? origins[0]!.id } : {}) },
+        obligations: [{ kind: peer ? 'peer' : 'joey', level: 'commitment', owner: 'main', to: chk.c.who, what: chk.c.what, ...(dueMs != null ? { due_at: dueMs } : {}) }] })
       ledger({ lane: 'main', thread: where.thread, kind: 'commitment', text: commitmentText(chk.c),
         refs: { ...chk.c, id, from: 'main-tool', thread_from: where.from, ...(dueMs != null ? { due: new Date(dueMs).toISOString() } : {}) } })
       return `ledger: commitment recorded (id ${id}; ${chk.c.who}: ${chk.c.what}; by ${chk.c.by})${dueMs != null ? `. Joey is rung once if it is past ${new Date(dueMs).toISOString()} and not marked done: mark it with commitment_done(${id}).` : ''}`
@@ -8857,7 +8932,8 @@ export async function noteMainOutbound(msgId: number | undefined, thread: string
   to?: string, text?: string, replyTo?: number | string, delivered = true, o: { line?: Line; ref?: string; noReply?: boolean; callId?: string } = {}): Promise<void> {
   if (msgId == null && !o.ref && !delivered) return
   await peerCall(TG_PORT, '/lanes/outbound', 'POST', { msgId: msgId ?? o.ref ?? null, owner: 'main', thread: thread ?? null, hop: hop ?? null, to: to ?? null, text: (text ?? '').slice(0, 400),
-    reply_to: replyTo ?? null, delivered, line: o.line ?? 'call', ...(o.noReply ? { no_reply: true } : {}), ...(o.callId ? { callId: o.callId } : {}) })    // 002k (C4): what the send quotes; with the thread it says which promise the send answers. PL2: the delivery result
+    reply_to: replyTo ?? null, delivered, line: o.line ?? 'call', ...(o.noReply ? { no_reply: true } : {}),
+    ...(text && asksForNoReply(text) ? { asked_no_reply: true } : {}), ...(o.callId ? { callId: o.callId } : {}) })
 }
 /** inbox role, WO-127 (item 6): the main checked mail #id off itself (its mailbox_check went through): a card it did not answer is closed */
 export async function noteMainMailChecked(mailId: number): Promise<void> {
@@ -9048,13 +9124,17 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       const b = await readBody(req)
       // lanes-golive (C2): a mail of the main's is answered in its mailbox, never by an /inject quoting it: only a call's id routes a reply
       const isCall = b.line == null || b.line === 'call'
+      const noReply = b.delivered !== false && (b.no_reply === true || b.asked_no_reply === true || b.reply_to != null)
       if (isCall) {
         const asks = b.reply_to == null && !b.no_reply
-        rememberOutbound(b.msgId, asks ? b.callId : undefined, { owner: String(b.owner ?? 'main'), thread: b.thread ?? null,
-          peer: b.to?.toLowerCase(), awaiting: b.delivered !== false && asks })
+        rememberOutbound(b.msgId, b.callId, { owner: String(b.owner ?? 'main'), thread: b.thread ?? null,
+          peer: b.to?.toLowerCase(), awaiting: b.delivered !== false && asks, ...(noReply ? { no_reply: true } : {}) })
       }
-      else if (b.line === 'mail' && String(b.owner ?? 'main') === 'main') sentMailThread(String(b.msgId).replace(/^mail-/, ''), 'main', b.reply_to != null,   // WO-164 (9)
-        typeof b.title === 'string' ? b.title : typeof b.text === 'string' ? b.text.split('\n')[0] : null)   // WO-164 titles: the mail's title (laneMailBtcc's text starts with it)
+      else if (b.line === 'mail' && String(b.owner ?? 'main') === 'main') {
+        const id = String(b.msgId).replace(/^mail-/, '')
+        sentMailThread(id, 'main', b.reply_to != null, typeof b.title === 'string' ? b.title : typeof b.text === 'string' ? b.text.split('\n')[0] : null)
+        if (noReply && b.msgId != null) rememberOutbound(`mail-${id}`, undefined, { owner: 'main', peer: b.to?.toLowerCase(), thread: null, no_reply: true })
+      }
       if (b.thread) { const t = ensureThread(String(b.thread), 'main', null, 0); if (b.hop) t.hops = Math.max(t.hops, Number(b.hop)) }
       // 002e: what the main itself tells another agent is part of the day's activity (002d: only the lanes' sends were)
       if (String(b.owner ?? 'main') === 'main' && b.to && b.text) {

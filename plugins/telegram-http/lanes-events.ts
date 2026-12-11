@@ -231,14 +231,13 @@ export function createEvents(J: Journal, changed?: () => void) {
       o.state = 'handed'; delete o.prev
       if (o.kind === 'peer' && o.level === 'answer' && h.answer_due != null && o.due_at == null) { o.due_at = h.answer_due; o.what ??= String(e.text ?? '').slice(0, 160) }   // 002w (B)
     }
-    if (!obs.some(o => o.kind === 'joey')) obs.push({ id: obId('joey'), kind: 'joey', level: 'line', state: 'handed', by: h.by })
+    if (e.peer_reply !== 'none' && !obs.some(o => o.kind === 'joey')) obs.push({ id: obId('joey'), kind: 'joey', level: 'line', state: 'handed', by: h.by })
     obs.push(ob)
     write(e, obs, { tool: h.by, refused: null })
     return ob
   }
-  /** WO-177 (Chiron 02:22Z, 六 last point): THE rule for an answer a lane owes a peer. The router opens one for every peer item that is not marked no_reply
-   *  (the sender's flag is the router's to read: eventObligations); whether the item needs one (a result for the sender, a thing the lane cannot do,
-   *  something it needs from the sender) only its reader can tell. The lane's receipt closes its account of the run (the card: the last call, after every
+  /** WO-177: after the router checks the peer's message, a lane can settle its remaining answer by reporting how it handled the item.
+   *  The lane's receipt closes its account of the run (the card: the last call, after every
    *  send): an answer it has not sent by then, it judged not owed (waived, by receipt). Still owed: an answer it tried to send and could not deliver
    *  (`failed`: it had something for the sender), and every answer when its receipt says it could not do the thing (outcome failed: the sender is owed
    *  word of that). A send after the receipt is an answer like any other (request). A run that ends without its receipt (cut, a cap, failed) closed
