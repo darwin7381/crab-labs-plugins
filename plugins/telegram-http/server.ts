@@ -74,6 +74,7 @@ import { agentRowsEnabled } from './onsen-agent-rows.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
 import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
+import { WatchWork } from './watch-work.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
 import { lastAnswerModel } from './model-transcript.ts'
@@ -4309,6 +4310,8 @@ const background = new BackgroundAgents()
 const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt)
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
+const watchWork = new WatchWork(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), TRANSCRIPT_DIR,
+  Lanes.mainGenRow, () => registry.mainSessionId() ?? (Lanes.LANES_ON ? Lanes.mainSessionId() : null), sid => watchHistory.taskListFor(sid))
 type WatchRecord = { view: OnsenStatus.StatusView; observation: Observation }
 let standaloneRecord: WatchRecord | null = null
 let refreshStandalone: (() => void) | undefined
@@ -4317,6 +4320,7 @@ function watchHook(b: any): void {
   if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
 }
 function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
+  watchWork.publish(r.observation, liveSetting('ONSEN_WORK'), ONSEN_AGENT)
   const now = f.now ?? Date.now(), sid = f.session_id ?? ''
   const children = childrenView.read(), gen = Lanes.mainGenRow()
   const hookPath = gen?.session_id === sid ? gen.transcript_path : null
@@ -4639,9 +4643,10 @@ if (CONNECTOR) {
  *  (the observation goes to Onsen: a comma list of agent names or `*`) the same way. WO-194: ONSEN_INBOUND too. 1.59.0: ONSEN_FILES and ONSEN_FIRST
  *  are not read any more (the Telegram files and the Onsen-first send were the daemon's own Telegram path; a connector's words and files always go
  *  through Onsen) */
-type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND' | 'ONSEN_AGENT_ROWS' | 'ONSEN_VERDICT'
+type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND' | 'ONSEN_AGENT_ROWS' | 'ONSEN_VERDICT' | 'ONSEN_WORK'
 const LIVE_PLIST: Record<LiveKey, string | undefined> = { JEV_SCREEN: fleetConfigApplied.includes('JEV_SCREEN') ? undefined : process.env.JEV_SCREEN,
   SCREEN_JUDGE: fleetConfigApplied.includes('SCREEN_JUDGE') ? undefined : process.env.SCREEN_JUDGE,
+  ONSEN_WORK: fleetConfigApplied.includes('ONSEN_WORK') ? undefined : process.env.ONSEN_WORK,
   ONSEN_VERDICT: fleetConfigApplied.includes('ONSEN_VERDICT') ? undefined : process.env.ONSEN_VERDICT,
   ONSEN_AGENT_ROWS: fleetConfigApplied.includes('ONSEN_AGENT_ROWS') ? undefined : process.env.ONSEN_AGENT_ROWS,
   ONSEN_OBSERVATION: fleetConfigApplied.includes('ONSEN_OBSERVATION') ? undefined : process.env.ONSEN_OBSERVATION,
@@ -5473,6 +5478,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         active_sessions: activeServers.size,
         children: childrenView.read(),
         verdict: localVerdict,
+        work: watchWork.read(),
         sessions_with_open_sse: [...sseOpen.values()].filter(Boolean).length,  // issue #3: live vs zombie
         ...(Lanes.LANES_ON && !INBOX_ONLY ? { mailbox_decide_listed: decideListed } : {}),   // WO-126: the main listed mailbox_decide (when, which session)
         // Onsen (WO-139): recording on, bytes waiting in the spool, last sync; step 3 (WO-143): deliveries_recorded, status_recorded, the status now

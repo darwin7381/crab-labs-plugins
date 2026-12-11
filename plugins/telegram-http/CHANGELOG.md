@@ -1,3 +1,7 @@
+## Unreleased — watch-work
+
+- `/healthz` 的 `work` 顯示主線模型、輸入側 context tokens、最近一次 SessionStart、焦點卡、進行中 Tasks 和未完成的承諾。機器設定 `ONSEN_WORK` 預設關閉，列出成員或設為 `*` 可將同一份資料加入 observation。
+
 ## 1.59.49 — 2026-12-11
 
 - 主管可主動用 `watch()` 看區域成員和自己的子 agent、分身，用 `watch(member="…")` 看成員的工作與佇列。加上 `minutes` 可以看指定對話最近的步驟，遠端由對方的常駐程式讀取，每次最多 30 分鐘、60 步、2 MiB。
