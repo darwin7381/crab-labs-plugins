@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { createMain, MAIN_STUCK_MS, type ItemKind, type MainEnv, type MainWall } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
 import { OnsenClient } from './onsen-client.ts'
+import { recipientNote } from './onsen-inbox.ts'
 import { DeliveryFacts, LanesTap } from './onsen-status.ts'
 import { decideWake, loadWakeTable } from './wake-decide.ts'
 
@@ -193,20 +194,24 @@ test('WO-200 (d) two refusals write blocked receipts and replay in order once', 
   expect(d.notices).toEqual(['main-wall-up', 'main-wall-down'])
 })
 
-const accountCutLine = '〔這一則你做到一半被打斷了（用量上限）：先看已經做了什麼，接著做沒做完的；已經送出去的回覆和已經做完的動作不要重做。〕'
+const accountCutLine = '〔這一則你做到一半被打斷了：先看已經做了什麼，接著做沒做完的；已經送出去的回覆和已經做完的動作不要重做。〕'
 
-test('WO-200 (e) the keeper clear immediately offers an account cut with the interrupted line', async () => {
+async function interruptedOffer(error: string) {
   const d = daemon(), item = d.add('joey', '107')
   await d.flush()
   await d.hook('UserPromptSubmit', 'work', { dids: [item] })
   await d.hook('PreToolUse', 'work', { tool_name: 'Read' })
-  await d.hook('StopFailure', 'work', { error: 'rate_limit' })
-  expect(d.journal.get('msg', item)).toMatchObject({ state: 'queued', reason: 'interrupted', cut_by: 'stop_failure:rate_limit' })
+  await d.hook('StopFailure', 'work', { error })
+  expect(d.journal.get('msg', item)).toMatchObject({ state: 'queued', reason: 'interrupted', cut_by: 'stop_failure:' + error })
   await d.main.tick()
   expect(d.offers).toEqual([[item]])
   d.clear(); await Bun.sleep(0)
   expect(d.offers).toEqual([[item], [item]])
-  expect(d.texts[1]).toStartWith(accountCutLine)
+  return d.texts[1]
+}
+
+test('WO-200 (e) the keeper clear immediately offers an account cut with the interrupted line', async () => {
+  expect(await interruptedOffer('rate_limit')).toBe(accountCutLine + '\n107')
 })
 
 test('WO-200 (f) final Call gets one thread line and only the open Call reaches main', async () => {
@@ -278,13 +283,51 @@ test('WO-200 a wall returning during Call lookup keeps the program queued', asyn
   expect(d.offers).toEqual([[item]])
 })
 
-const resumeText = '上一回合 11:00（台北）被打斷（用量上限），接著做沒做完的；沒有要接的就直接結束這一回合。'
-async function bareRefusal() {
+const resumeText = '上一回合 11:00（台北）被打斷，接著做沒做完的；沒有要接的就直接結束這一回合。'
+async function bareRefusal(error = 'rate_limit') {
   const d = daemon(0, 'idle')
   await d.hook('UserPromptSubmit', 'work')
-  await d.hook('StopFailure', 'work', { error: 'rate_limit' })
+  await d.hook('StopFailure', 'work', { error })
   return d
 }
+
+test.each(['', 'adam, eve'])('all five automatic deliveries honor QUOTA_TEXT_AGENTS="%s"', async grants => {
+  const L = await import('./lanes.ts?quota-text') as typeof import('./lanes.ts')
+  const original = process.env.QUOTA_TEXT_AGENTS, prevDir = process.env.LANES_DIR
+  const dir = mkdtempSync(join(tmpdir(), 'quota-delivery-'))
+  const until = '2026-12-02T07:00:00Z' // 15:00 Taipei; the interruption itself was at 11:00.
+  try {
+    process.env.QUOTA_TEXT_AGENTS = grants
+    process.env.LANES_DIR = dir
+    L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false,
+      usageWall: () => ({ walled: true, resets_at: until, clearedMs: null }) } as any)
+    const line = await interruptedOffer('authentication_failed')
+    const d = await bareRefusal('billing_error')
+    d.clear(); await d.flush()
+    const messages = [
+      recipientNote('eve', { walled_until: until }, 'adam'), L.mainNowWords({ state: 'busy', detail: { walled: { until } } }),
+      line, d.texts[0], L.interimText('eve'),
+    ]
+    if (grants) {
+      expect(messages).toEqual([
+        'eve 現在撞到用量上限，約 15:00 恢復。你的訊息排著，它恢復後才會看到。', '主線：撞上限，15:00 前收不到東西。',
+        accountCutLine.replace('打斷了', '打斷了（用量上限）') + '\n107', resumeText.replace('打斷', '打斷（用量上限）'),
+        '這件事已經交給 adam 的主線。主線目前受用量或帳號限制，恢復後才能處理。',
+      ])
+    } else {
+      expect(messages).toEqual([
+        'eve 現在沒有在收訊息。你的訊息排著，它能收了才會看到。', '主線：現在收不到東西。', accountCutLine + '\n107', resumeText,
+        '這件事已經交給 adam 的主線。主線現在收不到東西，能收了才會處理。',
+      ])
+      for (const msg of messages) expect(msg).not.toMatch(/用量|額度|上限|受限|撞|帳號|limit|quota|15:00|07:00|2026-12-02/i)
+    }
+  } finally {
+    if (original === undefined) delete process.env.QUOTA_TEXT_AGENTS
+    else process.env.QUOTA_TEXT_AGENTS = original
+    if (prevDir === undefined) delete process.env.LANES_DIR
+    else process.env.LANES_DIR = prevDir
+  }
+})
 
 test('WO-204 (a,d) the menu precedes a bare resume, once across repeated refusals and daemon restart', async () => {
   const d = await bareRefusal()
@@ -577,7 +620,7 @@ test('WO-209 (6) a bare model error waits for the item backoff and for program d
   await d.main.tick()
   expect(d.texts).toBeEmpty()
   d.clear(); await d.flush()
-  expect(d.texts).toEqual([resumeText.replace('用量上限', '模型回應錯誤 overloaded')])
+  expect(d.texts).toEqual([resumeText.replace('打斷', '打斷（模型回應錯誤 overloaded）')])
   await fail('resume')
   await d.hook('Stop', 'subagent', { phase: 'final', sub: true })
   await d.hook('Stop', 'still-open', { phase: 'check' })
@@ -629,7 +672,7 @@ test.each([2, 0, null, 'unreadable'])('WO-209 (8) a gen end snapshots its own ba
   d.env.registry.backgroundAgents = () => 9  // the new gen's count is irrelevant
   await d.hook('SessionStart', '', { pid: 124 })
   await d.flush()
-  expect(d.texts).toEqual([resumeText.replace('用量上限', '對話結束') + (count === 2 ? '當時有 2 個背景工作在跑，重開後已經不在。' : '')])
+  expect(d.texts).toEqual([resumeText.replace('打斷', '打斷（對話結束）') + (count === 2 ? '當時有 2 個背景工作在跑，重開後已經不在。' : '')])
 })
 
 test.each([0, 2])('WO-209 (9) wall-down reports Taipei time and only the %i messages still held', async n => {

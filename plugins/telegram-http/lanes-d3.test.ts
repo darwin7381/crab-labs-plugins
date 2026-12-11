@@ -22,6 +22,12 @@ for i in range(1, 200):
     print(json.dumps({'type': 'assistant', 'message': {'id': 'm%d' % i, 'content': [{'type': 'tool_use', 'id': 't%d' % i, 'name': 'Bash', 'input': {'command': 'fetch page %d' % i}}], 'usage': {'input_tokens': 5, 'output_tokens': 5}}}), flush=True)
     print(json.dumps({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 't%d' % i, 'content': 'page %d of 20 done' % i}]}}), flush=True)
     time.sleep(0.1)
+    if mode == 'account' and os.path.exists(steer) and '關閉了這條車道' in open(steer).read():
+        print(json.dumps({'type': 'assistant', 'message': {'id': 'progress', 'content': [{'type': 'text', 'text': '已整理第一頁'}]}}), flush=True)
+        error = 'Usage limit resets at 19:42'
+        print(json.dumps({'type': 'assistant', 'isApiErrorMessage': True, 'message': {'id': 'error', 'content': [{'type': 'text', 'text': error}]}}), flush=True)
+        print(json.dumps({'type': 'result', 'is_error': True, 'terminal_reason': 'api_error', 'api_error_status': 429, 'result': error}), flush=True)
+        sys.exit(1)
     if mode == 'obey' and os.path.exists(steer) and '關閉了這條車道' in open(steer).read():
         print(json.dumps({'type': 'assistant', 'message': {'id': 'n1', 'content': [{'type': 'tool_use', 'id': 'n1', 'name': 'mcp__lane__notify_joey', 'input': {'text': 'WO-227 進度 %d/20 頁，其餘沒做' % i}}], 'usage': {'input_tokens': 5, 'output_tokens': 5}}}), flush=True)
         print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'stopped at page %d' % i}), flush=True)
@@ -39,6 +45,28 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(25) } return f() }
 const ev = (id: string) => ({ id, source: 'mesh', from: 'eve', verified: true, text: 'WO-227 二十頁都整理一下', meta: {}, notif: { method: '', params: {} } } as any)
 const closeRows = (lane: string) => rows('ledger.jsonl').filter(r => r.refs?.closed === lane)
+
+test.each(['eve', 'adam'])('a closing lane hands its main genuine progress or the full account refusal according to %s', async granted => {
+  const original = process.env.QUOTA_TEXT_AGENTS
+  const id = 'closing-account-' + granted
+  try {
+    process.env.QUOTA_TEXT_AGENTS = granted
+    process.env.LANES_CLOSE_GRACE_MS = '5000'
+    writeFileSync(join(dir, 'mode'), 'account')
+    const d = await L.routeEvent(ev(id))
+    expect(await until(() => !!L.__runTok(d.lane!))).toBe(true)
+    await L.callMainTool('lane_close', { lane_id: d.lane }, 'mcp-main')
+    const handoff = () => L.__main().items(r => r.event === id && r.kind === 'handoff')[0]
+    expect(await until(() => !!handoff())).toBe(true)
+    const text = handoff().notif.params.content
+    if (granted === 'adam') expect(text).toContain('Usage limit resets at 19:42')
+    else { expect(text).toContain('已整理第一頁'); expect(text).not.toMatch(/limit|19:42/i) }
+    expect(closeRows(d.lane!)[0].text).toContain('Usage limit resets at 19:42')
+  } finally {
+    if (original === undefined) delete process.env.QUOTA_TEXT_AGENTS
+    else process.env.QUOTA_TEXT_AGENTS = original
+  }
+})
 
 test('D3: a running lane told to close reports where it is within the grace; the close row comes after it ended and carries its report', async () => {
   writeFileSync(join(dir, 'mode'), 'obey'); process.env.LANES_CLOSE_GRACE_MS = '5000'

@@ -21,6 +21,7 @@
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
+import { quotaTextAllowed } from './fleet-config.ts'
 import type { Journal, Row } from './lanes-state.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
@@ -398,11 +399,12 @@ export function createMain(E: MainEnv) {
   const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' && !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !batchedRider(r) && !waitsRetry(r)
   /** the reason an offered item goes back with when nobody took the offer: a held item keeps its hold (it rides the next offer again) */
   const backReason = (r: Row, why: string): string => r.reason === 'interrupted' ? 'interrupted' : r.reason === 'batched' ? 'batched' : why
+  const accountCutLabel = (): string => quotaTextAllowed(E.agent) ? '（用量上限）' : ''
   /** an item that was in an interrupted turn: Chiron's line goes in front of it each time it reaches the main (cut_at, set when the turn was cut) */
   function cutText(r: Row, text: string): string {
     if (!r.cut_at) return text
-    const reason = r.cut_by === 'gen_end' ? '對話結束' : accountFailure(r.cut_by) ? '用量上限' : null
-    const line = reason ? `〔這一則你做到一半被打斷了（${reason}）：先看已經做了什麼，接著做沒做完的；已經送出去的回覆和已經做完的動作不要重做。〕` : INTERRUPTED_LINE
+    const label = r.cut_by === 'gen_end' ? '（對話結束）' : accountFailure(r.cut_by) ? accountCutLabel() : null
+    const line = label !== null ? `〔這一則你做到一半被打斷了${label}：先看已經做了什麼，接著做沒做完的；已經送出去的回覆和已經做完的動作不要重做。〕` : INTERRUPTED_LINE
     return `${line}\n${text}`
   }
   /** the digest that rides this delivery: the one queued digest item, refreshed, or a new one; null = nothing to tell. WO-181: `mb`, the unread mentions
@@ -658,9 +660,9 @@ export function createMain(E: MainEnv) {
     }
     // A final Call has been closed by checked(). A disconnected stream or an unverified Call is still owed.
     if (resume && !candidates().length && stillReady()) {
-      const reason = ACCOUNT_WALL.has(cut.why) ? '用量上限' : cut.why === 'gen_end' ? '對話結束' : `模型回應錯誤 ${cut.why}`
+      const label = ACCOUNT_WALL.has(cut.why) ? accountCutLabel() : cut.why === 'gen_end' ? '（對話結束）' : `（模型回應錯誤 ${cut.why}）`
       const background = cut.background_agents ? `當時有 ${cut.background_agents} 個背景工作在跑，重開後已經不在。` : ''
-      const content = `上一回合 ${hhmmTaipei(cut.at)}（台北）被打斷（${reason}），接著做沒做完的；沒有要接的就直接結束這一回合。${background}`
+      const content = `上一回合 ${hhmmTaipei(cut.at)}（台北）被打斷${label}，接著做沒做完的；沒有要接的就直接結束這一回合。${background}`
       const notif = { method: 'notifications/claude/channel', params: { content, meta: { chat_id: 'lanes', user: 'lanes', via: 'lanes', no_reply: 'true' } } }
       const before = finalStops
       const sent = await E.offer(notif, 'tg', Number(g.pid)).catch(e => { E.log('warn', `lanes: resume offer failed: ${e}`); return false })
