@@ -529,16 +529,40 @@ export function schedulerAnswerOk(text: unknown): { ok: boolean; already?: boole
   if (/^(?:complete|ack) run \S+ failed: /.test(t) || t === 'BTCC_API_BASE not set' || t === 'no scheduler') return { ok: false }
   return { ok: true }
 }
-/** what the btcc-receipt CLI printed (the main's Bash result): on a refusal or an error it prints 「btcc-receipt: HTTP <code> <body>」 or 「btcc-receipt:
- *  <Error>: …」 and exits 1; otherwise BTCC's answer. ok = no such line, or a 409 that says the run is completed; `text`: the line, or BTCC's answer. */
-export function receiptCliAnswer(response: unknown): { ok: boolean; already?: boolean; text: string } {
-  const r = String(response ?? '')
-  const http = r.match(/btcc-receipt: HTTP (\d{3})[^\n"]*(?:"[^\n]*)?/)
-  if (http) return Number(http[1]) === 409 && ALREADY_COMPLETED.test(http[0]) ? { ok: true, already: true, text: http[0].slice(0, 200) } : { ok: false, text: http[0].slice(0, 200) }
-  const err = r.match(/btcc-receipt: [A-Za-z]*(?:Error|Exception)\b[^\n]*/)
-  if (err) return { ok: false, text: err[0].slice(0, 200) }
-  const done = r.match(/\{[^\n{}]*"state"\s*:\s*"completed"[^\n{}]*\}/)
-  return { ok: true, text: (done ? done[0] : r).slice(0, 200) || 'completed' }
+function receiptObject(text: string): Record<string, unknown> | undefined {
+  if (text.startsWith('{')) try { return JSON.parse(text) } catch {}
+}
+
+/** Bash may supply an exit status, or just BTCC's output. A completed run may also be reported as HTTP 409 with a nonzero exit. */
+export function receiptCliAnswer(response: unknown, exitCode?: number, toolError = false): { ok: boolean; already?: boolean; text: string } {
+  const raw = typeof response === 'string' ? response.trim() : JSON.stringify(response ?? null)
+  const result = receiptObject(raw)
+  // main-hook.py serializes Bash's stdout/stderr envelope as JSON. Other hook versions send just the output.
+  const shell = result && ('stdout' in result || 'stderr' in result || 'exitCode' in result || 'exit_code' in result) ? result : undefined
+  const output = shell ? [shell.stdout, shell.stderr].filter(s => typeof s === 'string' && s.trim()).join('\n').trim() : raw
+  const header = output.match(/^Exit code:?[ \t]+(-?\d+)[ \t]*(?:\r?\n|$)/i)
+  const status = exitCode ?? shell?.exitCode ?? shell?.exit_code ?? (header ? Number(header[1]) : undefined)
+  const text = output.slice(header?.[0].length ?? 0).trim()
+  const failed = { ok: false, text: text.slice(0, 200) || 'btcc-receipt produced no output' }
+  if (!text || text === 'null' || shell?.interrupted || shell?.timed_out) return failed
+
+  const http = text.match(/^[ \t]*(?:btcc-receipt:[ \t]+)?HTTP[ \t]+([45]\d{2})\b([^\n]*)/im)
+  if (http) {
+    const body = http[2].trim() || text.slice(http.index! + http[0].length).trim()
+    const reply = receiptObject(body)
+    const completed = reply ? reply.state === 'completed' || /\bis completed\b/i.test(String(reply.detail ?? '')) : /\bis completed\b/i.test(body.split('\n', 1)[0])
+    return http[1] === '409' && completed ? { ok: true, already: true, text: text.slice(http.index).slice(0, 200) } : failed
+  }
+  if (toolError || shell?.is_error || (status != null && status !== 0)) return failed
+
+  // A compound Bash command can print other lines around BTCC's JSON. Parse the reply itself so a note or nested state cannot confirm a run.
+  const start = text.search(/^[ \t]*\{/m), end = text.lastIndexOf('}') + 1
+  const json = start >= 0 ? text.slice(start, end).trim() : ''
+  const reply = receiptObject(json)
+  const diagnostics = reply ? text.slice(0, start) + '\n' + text.slice(end) : text
+  if (/^\s*(?:usage:|error:|btcc-receipt(?: complete)?:|timeout\b)|\b(?:command not found|no such file or directory|timed out|TimeoutError|TimeoutExpired)\b|:\s*not found\b/im.test(diagnostics)) return failed
+  if (reply && (reply.ok === false || reply.error || ('state' in reply && reply.state !== 'completed') || (reply.detail && reply.state !== 'completed'))) return failed
+  return { ok: status === 0 || reply?.state === 'completed', text: (reply ? json : text).slice(0, 200) }
 }
 /** the programs a command line runs through before the one it names (the guard's WRAPPERS, lane-guard-hook.py), shell keywords, and the shells whose -c runs a line */
 const RUN_WRAPPERS = new Set(['sudo', 'time', 'timeout', 'nohup', 'exec', 'env', 'command', 'nice', 'stdbuf', 'setsid', 'xargs', 'watch', 'builtin'])

@@ -128,6 +128,71 @@ test('1.41.1, the words of a receipt: outcome in the scheduler\'s words; the sch
     expect(B.receiptCliRuns(c)).toEqual([r])
 })
 
+const badOutcome = "usage: btcc-receipt complete [-h] [--outcome {ok,nothing-to-do,failed}] run_id\n"
+  + "btcc-receipt complete: error: argument --outcome: invalid choice: '晨檢完成'"
+
+test('Hephaestus #207195: Bash must show a successful receipt, including when the shell masks a CLI error', () => {
+  const done = '{"state":"completed","outcome":"failed"}'
+  for (const output of [badOutcome, 'bash: btcc-receipt: command not found', 'sh: btcc-receipt: not found',
+    "python3: can't open file 'btcc-receipt': [Errno 2] No such file or directory",
+    'Command timed out after 30s', 'btcc-receipt: HTTP 422 {"detail":"bad outcome"}', 'btcc-receipt: URLError: timed out',
+    '{"ok":false,"error":"unauthorized"}', '{"state":"acked"}', '', '  \n']) {
+    expect(B.receiptCliAnswer(output, 0).ok).toBe(false)
+  }
+  expect(B.receiptCliAnswer('completed run 9389').ok).toBe(false)
+  expect(B.receiptCliAnswer('completed run 9389', 0).ok).toBe(true)
+  expect(B.receiptCliAnswer(JSON.stringify({ stdout: '', stderr: '', exitCode: 0 })).ok).toBe(false)
+  expect(B.receiptCliAnswer(JSON.stringify({ stdout: done, stderr: '', interrupted: true })).ok).toBe(false)
+  expect(B.receiptCliAnswer(JSON.stringify({ stdout: done, stderr: '' })).ok).toBe(true)
+  expect(B.receiptCliAnswer(done, 2).ok).toBe(false)
+  expect(B.receiptCliAnswer('Exit code 2\n' + done).ok).toBe(false)
+  expect(B.receiptCliAnswer('btcc-receipt: HTTP 409\n{"detail":"run is completed, not completable"}', 1)).toMatchObject({ ok: true, already: true })
+  expect(B.receiptCliAnswer('btcc-receipt: HTTP 409 {"detail":"run is acked","previous":{"state":"completed"}}', 0).ok).toBe(false)
+  expect(B.receiptCliAnswer('{"state":"completed",oops}').ok).toBe(false)
+  expect(B.receiptCliAnswer('{"previous":{"state":"completed"}}').ok).toBe(false)
+})
+
+test('Hephaestus #207197: run 9389 stays owed after argparse rejects the outcome; the valid retry meets it once', async () => {
+  const m = await mainUp()
+  const id = 'mesh-hephaestus-9389', prompt_id = 'morning-check'
+  E().open(id, { class: 'scheduled', owner: 'main', obligations: [{ kind: 'receipt', level: 'run', run_id: '9389' }] })
+  await m.hook('UserPromptSubmit', { prompt_id })
+  const cli = (outcome: string) => ({ prompt_id, tool_name: 'Bash', tool_input: { command: `btcc-receipt complete 9389 --outcome "${outcome}"` } })
+  try {
+    expect((await m.hook('PreToolUse', cli('晨檢完成'))).deny).toBeUndefined()
+    await m.hook('PostToolUse', { ...cli('晨檢完成'), tool_response: badOutcome, tool_exit_code: 2 })
+    expect(ob(id, 'receipt').state).toBe('open')
+    expect((await m.hook('PreToolUse', cli('ok'))).deny).toBeUndefined()
+    await m.hook('PostToolUse', { ...cli('ok'), tool_response: 'btcc-receipt: HTTP 503 unavailable', tool_exit_code: 0 })
+    expect(ob(id, 'receipt').state).toBe('open')
+    expect((await m.hook('PreToolUse', cli('ok'))).deny).toBeUndefined()
+    await m.hook('PostToolUse', { ...cli('ok'), tool_response: '{"state":"completed","outcome":"ok"}', tool_exit_code: 0 })
+    expect(ob(id, 'receipt')).toMatchObject({ state: 'met', by: 'main (btcc-receipt)', ref: '{"state":"completed","outcome":"ok"}' })
+    expect((await m.hook('PreToolUse', cli('ok'))).deny).toContain('已經回執過了')
+  } finally { await m.kill() }
+})
+
+test('a pre-1.59.48 main receipt and its stall-nudge let a retry replace the bad journal ref', async () => {
+  const m = await mainUp()
+  const run = '93890', id = 'legacy-main-9389', nudge = 'legacy-nudge-9389', prompt_id = 'retry-morning-check'
+  const cli = { prompt_id, tool_name: 'Bash', tool_input: { command: `btcc-receipt complete ${run} --outcome ok` } }
+  const receipt = { kind: 'receipt' as const, level: 'run', run_id: run }
+  E().open(id, { class: 'scheduled', owner: 'main', obligations: [{ ...receipt, state: 'met', by: 'main (btcc-receipt)', ref: badOutcome.slice(0, 200) }] })
+  E().open(nudge, { class: 'scheduled', owner: 'main', obligations: [receipt] })
+  expect(ob(nudge, 'receipt')).toMatchObject({ state: 'met', by: `already completed by ${id}` })
+  await m.hook('UserPromptSubmit', { prompt_id })
+  try {
+    expect((await m.hook('PreToolUse', cli)).deny).toBeUndefined()
+    await m.hook('PostToolUse', { ...cli, tool_response: 'btcc-receipt: HTTP 422 refused', tool_exit_code: 0 })
+    expect(ob(id, 'receipt').state).toBe('handed')
+    expect((await m.hook('PreToolUse', cli)).deny).toBeUndefined()
+    await m.hook('PostToolUse', { ...cli, tool_response: 'receipt accepted', tool_exit_code: 0 })
+    expect(ob(id, 'receipt')).toMatchObject({ state: 'met', by: 'main (btcc-receipt)', ref: 'receipt accepted' })
+    expect((await m.hook('PreToolUse', cli)).deny).toContain('已經回執過了')
+    expect(ob(nudge, 'receipt')).toMatchObject({ state: 'merged', into: id })
+  } finally { await m.kill() }
+})
+
 // ------------------------------------------------------------------ Metis #11280: the receipt's `done` and a scheduler that refuses
 test('Metis #11280, replay of run 6804: the lane\'s receipt(outcome done) reaches the scheduler as ok and is met on its 200 (11-23: `done` → HTTP 422 recorded met)', async () => {
   const r = await start(sched(6804, 'fleet-sweep'))
@@ -201,7 +266,7 @@ test('Metis #11280: a scheduler that refuses the receipt (HTTP 422): the receipt
   expect(ob(r.id, 'receipt')).toMatchObject({ state: 'handed' }); expect(ob(r.id, 'receipt').failed).toContain('HTTP 422')
   completed.add('6811')                                                                                 // someone completed it meanwhile
   expect((await m.hook('PreToolUse', RC)).deny).toBeUndefined()
-  await m.hook('PostToolUse', { ...RC, tool_response: 'btcc-receipt: HTTP 409 {"detail":"run is completed, not completable"}', tool_error: false })
+  await m.hook('PostToolUse', { ...RC, tool_response: 'btcc-receipt: HTTP 409 {"detail":"run is completed, not completable"}', tool_error: true, tool_exit_code: 1 })
   await sleep(30)
   expect(ob(r.id, 'receipt')).toMatchObject({ state: 'met', by: 'main (btcc-receipt)' })
   L.mainReplied(L.mainReplyTier({}), 6890)
@@ -256,7 +321,10 @@ test('1.41.1 boot: a receipt a lane recorded met on a refusal (metis 6804 「com
       ev('mesh-1795401818723-58ec', '6804', { id: 'receipt-mwsnvxio-4', state: 'met', by: 'receipt', ref: 'complete run 6804: HTTP 422', met_at: '2026-11-23T02:43:53.793Z' }, '[scheduled][fleet-sweep][run:6804] 跨艦隊巡檢'),
       ev('mesh-1795405424787-fcfd', '6804', { id: 'receipt-nudge', state: 'met', by: 'already completed by mesh-1795401818723-58ec' }, '[scheduled][fleet-sweep][run:6804] stall-nudge'),
       ev('mesh-ok-6900', '6900', { id: 'receipt-ok', state: 'met', by: 'receipt', ref: 'complete run 6900: HTTP 200' }, '[scheduled][x][run:6900]'),
+      ev('mesh-bad-main-6900', '6900', { id: 'receipt-bad', state: 'met', by: 'main (btcc-receipt)', ref: badOutcome }, '[scheduled][x][run:6900]'),
       ev('mesh-main-6985', '6985', { id: 'receipt-main', state: 'met', by: 'main (btcc-receipt)', ref: 'anchor sum 4667' }, '[scheduled][y][run:6985]'),
+      ev('mesh-main-9389', '9389', { id: 'receipt-9389', state: 'met', by: 'main (btcc-receipt)', ref: JSON.stringify({ stdout: '', stderr: badOutcome }).slice(0, 200) }, '[scheduled][morning-check][run:9389]'),
+      ev('mesh-good-main', '9391', { id: 'receipt-good', state: 'met', by: 'main (btcc-receipt)', ref: '{"state":"completed"}' }, '[scheduled][z][run:9391]'),
     ].join('\n') + '\n')
     if (!restore) process.env.LANES_RECEIPT_RESTORE = '0'
     process.env.LANES_DIR = d2
@@ -281,6 +349,9 @@ test('1.41.1 boot: a receipt a lane recorded met on a refusal (metis 6804 「com
   expect(R.__digest()!.text).toContain('run 6804 的回執交給主線（排程器沒收下：complete run 6804: HTTP 422）')
   expect(R.mainToolGate('Bash', { command: '~/.claude/tools/btcc-receipt complete 6804 --outcome ok' })).toBeNull()   // 11-23 14:45Z: refused
   expect(R.mainToolGate('Bash', { command: '~/.claude/tools/btcc-receipt complete 6900' })).toContain('已經回執過了')
+  expect(R.mainToolGate('Bash', { command: 'btcc-receipt complete 9389 --outcome ok' })).toBeNull()
+  expect(rob('mesh-main-9389')).toMatchObject({ state: 'handed' })
+  expect(R.mainToolGate('Bash', { command: 'btcc-receipt complete 9391' })).toContain('已經回執過了')
   // a second boot on the same journal restores nothing more
   const before = jsonl(join(on.d2, 'lanes.jsonl')).filter(x => x.kind === 'receipt_restored').length
   process.env.LANES_DIR = on.d2

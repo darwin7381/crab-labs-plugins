@@ -172,6 +172,17 @@ def main():
         tr = p.get('tool_response')
         body['tool_response'] = response_text(tr)
         body['tool_error'] = bool(tr.get('is_error')) if isinstance(tr, dict) else False
+        if p.get('tool_name') == 'Bash':
+            result = tr if isinstance(tr, dict) else {}
+            code = result.get('exit_code', result.get('exitCode', p.get('exit_code')))
+            if type(code) is int:
+                body['tool_exit_code'] = code
+            if result.get('interrupted') or result.get('timed_out'):
+                body['tool_error'] = True
+            if 'btcc-receipt' in str(body['tool_input'].get('command', '')) and ('stdout' in result or 'stderr' in result):
+                # Keep a refusal on stderr even when the hook also supplies display content or very long stdout.
+                streams = (result.get('stderr'), result.get('stdout'))
+                body['tool_response'] = '\n'.join(s for s in streams if isinstance(s, str) and s.strip())[:20000]
     if ev == 'StopFailure':
         body['reason'] = str(p.get('last_assistant_message') or '')[:300]
     if ev == 'SessionEnd':                               # 002v: why it ended (clear: the process goes on with a new session)

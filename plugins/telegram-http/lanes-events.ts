@@ -29,6 +29,8 @@ export type Ob = { id: string; kind: ObKind; level: string; state: ObState; by?:
   due_at?: number; ring?: boolean; rang?: boolean; told?: boolean; to?: string; run_id?: string; item?: string; handoff?: string; cls?: string; what?: string; req?: string; mail_id?: string; sent?: string
   /** the delivery that met it (message id, btcc id, the scheduler's answer); why the last delivery failed; the outcome a joey line was met with; the event a merged one went into */
   ref?: string; failed?: string; outcome?: Outcome; into?: string
+  /** The main hook verified this CLI completion before its output was shortened for ref. */
+  cli_confirmed?: boolean
   /** 1.41.1: a scheduler receipt recorded met on a refusal, owed again since this boot (lanes.ts restoreReceipts) */
   restored?: string
   /** 002q (B08): a Joey line's matter (`<service>/<check>`, from the call's structured service and check) and when it was met */
@@ -197,13 +199,16 @@ export function createEvents(J: Journal, changed?: () => void) {
   }
   /** the delivery of a requested obligation: met on success (ref = the message id / btcc id / the scheduler's answer), else back to what it was with
    *  `failed` (so the lane's retry is a request like the first one, not a repeat) */
-  function result(id: string, obId_: string | undefined, ok: boolean, d: { ref?: string | number | null; why?: string } = {}, f: Record<string, unknown> = {}): Row | null {
+  function result(id: string, obId_: string | undefined, ok: boolean, d: { ref?: string | number | null; why?: string; cli_confirmed?: boolean } = {}, f: Record<string, unknown> = {}): Row | null {
     const e = get(id)
     if (!e) return null
     const obs = obsOf(e)
     const o = obId_ ? obs.find(x => x.id === obId_) : undefined
     if (!o || o.state !== 'requested') return null
-    if (ok) { o.state = 'met'; o.ref = d.ref != null ? String(d.ref) : undefined; o.met_at = new Date().toISOString(); delete o.prev; delete o.failed }
+    if (ok) {
+      o.state = 'met'; o.ref = d.ref != null ? String(d.ref) : undefined; o.met_at = new Date().toISOString(); delete o.prev; delete o.failed
+      if (d.cli_confirmed) o.cli_confirmed = true
+    }
     else { const p = o.prev ?? { state: 'open' as ObState, level: o.level }; o.state = p.state; o.level = p.level; o.outcome = p.outcome; o.by = p.by; o.failed = d.why ?? 'not delivered'; delete o.prev }
     return write(e, obs, { tool: ok ? 'delivered' : 'not-delivered', ...f })
   }
