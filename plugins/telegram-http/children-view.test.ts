@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChildTranscripts } from './children-transcript.ts'
+import { ChildrenReader, type ChildLane, type MainOwner } from './children-view.ts'
 
 const first = '2026-12-11T14:48:00.000Z'
 const step = '2026-12-11T14:49:00.000Z'
@@ -93,4 +94,143 @@ test('birthtime is used only for an oversized first line', () => {
   expect(read(reader).started_at).toBeNull()
   appendFileSync(path, ',"timestamp":"' + first + '"}\n')
   expect(read(reader).started_at).toBe(first)
+})
+
+function fixture() {
+  const main: MainOwner = { dir: join(root, 'main-project'), session_id: 'session', alive: true }
+  const data = { main: main as MainOwner | null, lanes: [] as ChildLane[], clock: Date.parse(done) }
+  const routingFile = join(root, 'routing.jsonl')
+  const view = new ChildrenReader({ main: () => data.main, lanes: () => data.lanes, routingFile, now: () => data.clock })
+  return { main, data, routingFile, view }
+}
+function putChild(owner: { dir: string; session_id: string }, id: string, meta: object = {}, rows = jsonl(user([]), assistant([text('done')])), at = step) {
+  const dir = join(owner.dir, owner.session_id, 'subagents')
+  mkdirSync(dir, { recursive: true })
+  const sidecar = join(dir, 'agent-' + id + '.meta.json'), transcript = join(dir, 'agent-' + id + '.jsonl')
+  writeFileSync(sidecar, JSON.stringify({ description: id, agentType: 'general-purpose', ...meta }))
+  writeFileSync(transcript, rows)
+  utimesSync(transcript, new Date(at), new Date(at))
+  return sidecar
+}
+function lane(id: string, run: ChildLane['run'], extra: Partial<ChildLane> = {}): ChildLane {
+  const dir = join(root, 'lane-project'), session_id = 'session-' + id.replaceAll('.', '-')
+  const transcript = join(dir, session_id + '.jsonl')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(transcript, jsonl(user([]), assistant([text('work report')])))
+  utimesSync(transcript, new Date(step), new Date(step))
+  return { id, kind: 'reflex', session_id, transcript, run, ...extra }
+}
+
+test('a main lists all three children, exposes only the tool description, and keeps the finished handback', () => {
+  const { main, view } = fixture()
+  putChild(main, 'read', {}, jsonl(user([]), assistant([tool('Read', { file_path: 'README.md' })])))
+  putChild(main, 'shell', {}, jsonl(assistant([tool('Bash', { command: 'TOKEN=abc123secret' })])))
+  putChild(main, 'report', { finished: true }, jsonl(assistant([text(' first '), text('Tests\n   passed.')])), done)
+  const v = view.read()!
+  expect(v.running).toBe(2)
+  expect(v.children.map(c => c.id)).toEqual(['read', 'shell', 'report'])
+  expect(v.children[0]).toMatchObject({ parent: 'main', depth: 1, title: 'read', title_source: 'description',
+    doing: { kind: 'tool', tool: 'Read', what: 'README.md', since: step }, ended_at: null, last_text: null })
+  expect(v.children[1]!.doing).toMatchObject({ tool: 'Bash', what: null })
+  expect(v.children[2]).toMatchObject({ state: 'finished', doing: null, last_text: 'Tests passed.', ended_at: done })
+  expect(JSON.stringify(v)).not.toContain('abc123secret')
+})
+
+test('depth and liveness follow each parent, even when an ancestor is outside the display window', () => {
+  const { data, main, view } = fixture()
+  putChild(main, 'parent')
+  putChild(main, 'middle', { parentAgentId: 'parent' })
+  putChild(main, 'leaf', { parentAgentId: 'middle' })
+  putChild(main, 'old', { finished: true }, undefined, first.replace('14:', '13:'))
+  putChild(main, 'abandoned', { parentAgentId: 'old' })
+  putChild(main, 'handed-back', { parentAgentId: 'old', finished: true })
+  const v = view.read()!
+  expect(v.running).toBe(3)
+  expect(v.children.find(c => c.id === 'leaf')).toMatchObject({ parent: 'middle', depth: 3, state: 'running' })
+  expect(v.children.find(c => c.id === 'abandoned')).toMatchObject({ parent: 'old', depth: 2, state: 'ended', last_text: 'done' })
+  expect(v.children.find(c => c.id === 'handed-back')).toMatchObject({ parent: 'old', depth: 2, state: 'finished' })
+  expect(v.children.some(c => c.id === 'old')).toBe(false)
+  main.alive = false
+  data.clock += 2000
+  expect(view.read()!.running).toBe(0)
+  expect(view.read()!.children.find(c => c.id === 'middle')).toMatchObject({ state: 'ended', doing: null })
+})
+
+test('a restarted main cannot own an unfinished transcript from its previous process', () => {
+  const { main, view } = fixture()
+  main.since = Date.parse(step)
+  putChild(main, 'earlier', {}, undefined, first)
+  putChild(main, 'current', {}, undefined, done)
+  expect(view.read()!.children.map(c => [c.id, c.state])).toEqual([['current', 'running'], ['earlier', 'ended']])
+})
+
+test('lane trees use their own project directory, with running and recent owners', () => {
+  const { data, view } = fixture()
+  const active = lane('agent.worker.1', { state: 'running', at: first }, { kind: 'worker', title: 'Review' })
+  const finished = lane('agent.worker.2', { state: 'finished', at: done }, { kind: 'worker' })
+  const stale = lane('agent.worker.3', { state: 'ended', at: first.replace('14:', '13:') })
+  data.lanes.push(active, finished, stale)
+  for (const l of data.lanes) putChild({ dir: join(root, 'lane-project'), session_id: l.session_id }, l.id + '-sub')
+  putChild({ dir: join(root, 'lane-project'), session_id: active.session_id }, 'deep', { parentAgentId: active.id + '-sub' })
+  const v = view.read()!
+  expect(v.running).toBe(3)
+  expect(v.children.find(c => c.id === active.id)).toMatchObject({ kind: 'lane', parent: 'main', depth: 1, title: 'Review',
+    title_source: 'lane_title', doing: { kind: 'writing', since: step }, model: 'fixture-model' })
+  expect(v.children.find(c => c.id === active.id + '-sub')).toMatchObject({ parent: active.id, depth: 1, state: 'running' })
+  expect(v.children.find(c => c.id === 'deep')).toMatchObject({ parent: active.id + '-sub', depth: 2, state: 'running' })
+  expect(v.children.find(c => c.id === finished.id)).toMatchObject({ state: 'finished', ended_at: done, last_text: 'work report' })
+  expect(v.children.find(c => c.id === finished.id + '-sub')!.state).toBe('ended')
+  expect(v.children.some(c => c.id.startsWith(stale.id))).toBe(false)
+})
+
+test('lane titles prefer a title, topic and the run item, then its matching route', () => {
+  const { data, routingFile, view } = fixture()
+  const run = { state: 'running' as const, at: first, event: 'original' }
+  const item = { from: 'Joey', text: 'in memory\nsecond line' }
+  data.lanes.push(lane('worker', run, { title: 'worker title', topic_name: 'topic' }), lane('topic', run, { topic_name: 'topic' }),
+    lane('in-memory', { ...run, item }), lane('routed', run), lane('untitled', run))
+  writeFileSync(routingFile, jsonl(
+    { lane: 'in-memory', event: 'original', from: 'wrong', text: 'from disk' },
+    { lane: 'routed', event: 'original', from: 'Joey', text: '界'.repeat(80) + '\nnext' },
+    { lane: 'routed', event: 'queued-later', from: 'wrong', text: 'still queued' }))
+  const titles = Object.fromEntries(view.read()!.children.map(c => [c.id, [c.title_source, c.title]]))
+  expect(titles).toEqual({ worker: ['lane_title', 'worker title'], topic: ['topic', 'topic'], 'in-memory': ['trigger', 'Joey：in memory'],
+    routed: ['trigger', 'Joey：' + '界'.repeat(60)], untitled: ['none', ''] })
+})
+
+test('only recent finished children are listed; all running children count before the cap', () => {
+  const { data, main, view } = fixture()
+  const when = (minutes: number) => new Date(data.clock - minutes * 60_000).toISOString()
+  putChild(main, 'old', { finished: true }, undefined, when(31))
+  putChild(main, 'recent', { finished: true }, undefined, when(29))
+  expect(view.read()!.children.map(c => c.id)).toEqual(['recent'])
+  for (let i = 0; i < 70; i++) putChild(main, String(i), {}, undefined, when(i + 1))
+  data.clock += 2000
+  const v = view.read()!
+  expect(v).toMatchObject({ truncated: true, running: 70 })
+  expect(v.children.map(c => c.id)).toEqual(Array.from({ length: 60 }, (_, i) => String(i)))
+})
+
+test('the two-second cache, terminal sidecars, and malformed or missing files are independent', () => {
+  const { data, main, view } = fixture()
+  data.main = null
+  expect(view.read()).toBeNull()
+  data.main = main
+  const pending = putChild(main, 'pending')
+  const marked = putChild(main, 'marked', { finished: true })
+  const broken = putChild(main, 'broken')
+  writeFileSync(broken, '{')
+  const missing = putChild(main, 'missing')
+  rmSync(missing.replace('.meta.json', '.jsonl'))
+  data.clock += 2000
+  const before = view.read()!
+  expect(before.children.map(c => c.id)).toEqual(['pending', 'marked'])
+  writeFileSync(pending, JSON.stringify({ finished: true, description: 'updated title' }))
+  writeFileSync(marked, '{}')
+  data.clock += 1999
+  expect(view.read()).toBe(before)
+  data.clock++
+  const after = view.read()!
+  expect(after.running).toBe(0)
+  expect(after.children.map(c => [c.title, c.state])).toEqual([['marked', 'finished'], ['updated title', 'finished']])
 })
