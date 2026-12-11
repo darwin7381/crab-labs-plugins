@@ -71,9 +71,11 @@ import { agentListArgs } from './session-finder.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
 import { BackgroundAgents, openChildModels } from './background-agents.ts'
 import { agentRowsEnabled } from './onsen-agent-rows.ts'
+import { fileId as validFileId } from './background-agent-history.ts'
+import { WatchHistory, watchVerdict, watchSettings, menuOf, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
 import { lastAnswerModel } from './model-transcript.ts'
-import { OpenWorkStop, TASK_CHECK_RULE } from './lanes-open-work.ts'
+import { OpenWorkStop, readOpenTasks, taskListId, TASK_CHECK_RULE } from './lanes-open-work.ts'
 import { MainPaneBinding, PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
@@ -855,6 +857,7 @@ let onsenStep3Stop: (() => void) | null = null
 let formInbox: OnsenVisible.FormInbox | null = null
 /** Onsen 1.45.1: an MCP stream opened (sid, its GET): which claude process holds it (the status's not_connected check); null = recording off */
 let onsenPeer: ((sid: string, req: IncomingMessage) => void) | null = null
+let localVerdict: WatchVerdict | null = null
 let onsenStatusNow: (() => unknown) | null = null
 /** WO-147 (ONSEN_WAKE_LOG): the route tap is attached (set up with step 3) */
 let onsenWakeLog = false
@@ -4596,9 +4599,10 @@ if (CONNECTOR) {
  *  (the observation goes to Onsen: a comma list of agent names or `*`) the same way. WO-194: ONSEN_INBOUND too. 1.59.0: ONSEN_FILES and ONSEN_FIRST
  *  are not read any more (the Telegram files and the Onsen-first send were the daemon's own Telegram path; a connector's words and files always go
  *  through Onsen) */
-type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND' | 'ONSEN_AGENT_ROWS'
+type LiveKey = 'JEV_SCREEN' | 'SCREEN_JUDGE' | 'ONSEN_OBSERVATION' | 'LANES_MENTION_CARDS' | 'ONSEN_INBOUND' | 'ONSEN_AGENT_ROWS' | 'ONSEN_VERDICT'
 const LIVE_PLIST: Record<LiveKey, string | undefined> = { JEV_SCREEN: fleetConfigApplied.includes('JEV_SCREEN') ? undefined : process.env.JEV_SCREEN,
   SCREEN_JUDGE: fleetConfigApplied.includes('SCREEN_JUDGE') ? undefined : process.env.SCREEN_JUDGE,
+  ONSEN_VERDICT: fleetConfigApplied.includes('ONSEN_VERDICT') ? undefined : process.env.ONSEN_VERDICT,
   ONSEN_AGENT_ROWS: fleetConfigApplied.includes('ONSEN_AGENT_ROWS') ? undefined : process.env.ONSEN_AGENT_ROWS,
   ONSEN_OBSERVATION: fleetConfigApplied.includes('ONSEN_OBSERVATION') ? undefined : process.env.ONSEN_OBSERVATION,
   LANES_MENTION_CARDS: fleetConfigApplied.includes('LANES_MENTION_CARDS') ? undefined : process.env.LANES_MENTION_CARDS,   // WO-181
@@ -4663,10 +4667,26 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     refresh: () => { try { feed(compute()) } catch (e) { log('warn', `onsen: status: ${e}`) } },
     exception: line => { try { mkdirSync(dirname(obsExceptions), { recursive: true }); appendFileSync(obsExceptions, JSON.stringify(line) + '\n') } catch {} },
     log: (lv, m) => log(lv, m) })
+  const watchHistory = new WatchHistory()
   const feed = (v: OnsenStatus.StatusView): void => {
     let f: RecordFacts = {}
     try { f = recordFacts() } catch (e) { log('warn', `onsen: status facts: ${e}`) }
     const r = screenStatus ? screenStatus.record(v, f, true) : programRecord(v, f)
+    const now = f.now ?? Date.now(), sid = f.session_id ?? ''
+    const children = childrenView.read(), gen = Lanes.mainGenRow()
+    const hookPath = gen?.session_id === sid ? gen.transcript_path : null
+    const path = validFileId(sid) ? (typeof hookPath === 'string' && basename(hookPath) === sid + '.jsonl' ? hookPath : join(TRANSCRIPT_DIR, sid + '.jsonl')) : null
+    let openTasks = 0
+    if (r.view.state === 'idle' && sid) {
+      try { openTasks = readOpenTasks(taskListId(sid, watchHistory.taskList), now).length } catch {}
+    }
+    localVerdict = watchVerdict({ view: r.view, observation: r.observation, children, history: watchHistory.read(path, sid), openTasks,
+      menuSince: sinceMem.at('watch.menu', JSON.stringify([sid, menuOf(r.view, r.observation)]), now),
+      wallSince: sinceMem.at('watch.wall', JSON.stringify([sid, !!r.view.detail?.walled || r.view.state === 'walled']), now),
+      noRunningSince: sinceMem.at('watch.children', JSON.stringify([sid, children ? children.children.some(c => c.kind === 'subagent' && c.state === 'running') : null]), now),
+      clearedWallMs: wallReader.state()?.clearedMs }, now, watchSettings())
+    const setting = liveSetting('ONSEN_VERDICT')
+    publishVerdict(r, localVerdict, setting === '1' || switchOn(setting, ONSEN_AGENT))
     const pub = r.view
     if (takeMode?.active) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.held() })
     lastView = pub; lastObservation = r.observation
@@ -4690,7 +4710,11 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   const turnEnded = (t: OnsenStatus.TurnEnded): void => log('info', `onsen: turn_end ${t.session} ${t.turn_id} ${t.outcome} bound=[${t.bound.join(',')}] facts=${t.facts}`)
   const tap = Lanes.LANES_ON ? new OnsenStatus.LanesTap({ facts, joey: onsenJoeyOf, gen: () => Lanes.mainGenRow(), changed: kick, trigger: row => Lanes.triggerOfItem(row), turnEnded,
     calls, callOf: id => Lanes.callOfEvent(id) }) : null
-  if (tap) Lanes.observeLanes({ journal: (r, l) => tap.journal(r, l), mainEvent: b => tap.mainEvent(b), calls })
+  if (tap) Lanes.observeLanes({ journal: (r, l) => tap.journal(r, l), mainEvent: b => {
+    const g = Lanes.mainGenRow()
+    if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
+    tap.mainEvent(b)
+  }, calls })
   // WO-165: seen (lanes off) comes from this read; it follows the registry's main session (its <session id>.jsonl) at once, so a new session's first
   // message is not seen only at the next 10 s rescan (registry is set up below: read only once the block has run)
   const watch = tap ? null : new OnsenStatus.TurnWatch({ dir: () => consumptionCheckAvailable() ? TRANSCRIPT_DIR : null, facts, joey: onsenJoeyOf, changed: kick,
@@ -5402,6 +5426,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         mem_rss_mb: Math.round(process.memoryUsage().rss / 1024 / 1024),
         active_sessions: activeServers.size,
         children: childrenView.read(),
+        verdict: localVerdict,
         sessions_with_open_sse: [...sseOpen.values()].filter(Boolean).length,  // issue #3: live vs zombie
         ...(Lanes.LANES_ON && !INBOX_ONLY ? { mailbox_decide_listed: decideListed } : {}),   // WO-126: the main listed mailbox_decide (when, which session)
         // Onsen (WO-139): recording on, bytes waiting in the spool, last sync; step 3 (WO-143): deliveries_recorded, status_recorded, the status now

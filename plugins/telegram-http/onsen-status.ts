@@ -293,7 +293,7 @@ export class CallFacts {
 // ------------------------------------------------------------------ status
 /** 1.45.1: the main's status. The state is Claude Code's own (its session registry, through a StatusSource); what the hooks (lanes on) or the transcript
  *  (lanes off) see of the turn, the usage wall, a compaction and Joey's held messages ride as detail only. */
-export type StatusView = { state: StatusState; detail?: Record<string, unknown>; last_activity_at?: string | null }
+export type StatusView = { verdict?: StatusFact['verdict']; state: StatusState; detail?: Record<string, unknown>; last_activity_at?: string | null }
 export type BusyInput = { turn_started_at: string | null; tool: { name: string; started_at: string | null; timeout_s?: number | null } | null; subagents: number }
 export type OfflineReason = 'no_registration' | 'pid_gone' | 'pid_reused' | 'not_connected'
 /** what the daemon knows beside the source (detail only): the usage wall (or the lanes main's own), Joey's messages it holds, the turn, a compaction */
@@ -385,7 +385,7 @@ export class StatusFacts {
   private stopped = false
   /** WO-169: the last report as Onsen keeps it (member_status_now): its state, at, detail as sent, since (the at of the first report of this state),
    *  last_activity_at (the newest one any report carried) */
-  private sent: { state: StatusState; at: string; since: string; detail: Record<string, unknown>; last_activity_at: string | null } | null = null
+  private sent: { verdict?: StatusFact['verdict']; state: StatusState; at: string; since: string; detail: Record<string, unknown>; last_activity_at: string | null } | null = null
   /** throttleMs: last_activity_at alone moving is written at most this often (default 1 s); heartbeatMs: the longest gap between two reports (default
    *  HEARTBEAT_MS; 0 = no heartbeat, no heartbeat_s); freshMs: the heartbeat repeats the latest view only if it was handed in within the larger of
    *  this (default 5 s; the daemon computes one every 2 s) and heartbeatMs; since (WO-169): where the last report's state and since are kept across a
@@ -406,7 +406,7 @@ export class StatusFacts {
   update(v: StatusView): void {
     if (this.stopped) return
     this.latest = { v, ms: this.now() }
-    const key = JSON.stringify(v.detail ?? null), act = v.last_activity_at ?? null
+    const key = this.changeKey(v), act = v.last_activity_at ?? null
     if (!this.last || this.last.state !== v.state || this.last.key !== key) return this.send(v)
     if (this.beatMs && this.now() - this.last.ms >= this.beatMs) return this.send(v)
     if (this.last.act === act) { this.pending = null; return }
@@ -418,14 +418,18 @@ export class StatusFacts {
       ;(this.timer as any).unref?.()
     }
   }
+  private changeKey(v: StatusView): string {
+    return JSON.stringify([v.detail ?? null, v.verdict === undefined ? false : v.verdict])
+  }
   private send(v: StatusView): void {
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
     this.pending = null
     const ms = Math.max(this.now(), (this.last?.ms ?? 0) + 1)          // one idem key per write
-    this.last = { state: v.state, key: JSON.stringify(v.detail ?? null), act: v.last_activity_at ?? null, ms }
+    this.last = { state: v.state, key: this.changeKey(v), act: v.last_activity_at ?? null, ms }
     const beat = this.beatMs
     const detail = beat ? { ...(v.detail ?? {}), heartbeat_s: beat / 1000 } : v.detail
     try { this.o.sink({ idem_key: idemStatus(this.o.agent, ms, v.state), agent: this.o.agent, state: v.state, at: iso(ms), ...(detail ? { detail } : {}),
+      ...(v.verdict === undefined ? {} : { verdict: v.verdict }),
       last_activity_at: v.last_activity_at ?? null }) } catch {}
     this.noteSent(v, ms, detail)
     this.arm()
@@ -436,7 +440,7 @@ export class StatusFacts {
     if (!prev) { try { prev = this.o.since?.load() ?? null } catch { prev = null } }
     const keep = !!prev && prev.state === v.state && typeof prev.since === 'string' && !Number.isNaN(Date.parse(prev.since))
     const since = keep ? String(prev!.since) : iso(ms)
-    this.sent = { state: v.state, at: iso(ms), since, detail: detail ?? {}, last_activity_at: v.last_activity_at ?? this.sent?.last_activity_at ?? null }
+    this.sent = { state: v.state, at: iso(ms), since, ...(v.verdict === undefined ? {} : { verdict: v.verdict }), detail: detail ?? {}, last_activity_at: v.last_activity_at ?? this.sent?.last_activity_at ?? null }
     if (!keep) { try { this.o.since?.save({ state: v.state, since }) } catch {} }
     if (first) { this.firstSince = since; this.askRemote() }
   }
@@ -470,7 +474,7 @@ export class StatusFacts {
     ;(this.beat as any).unref?.()
   }
   /** WO-169: the last report as Onsen holds it (/status: state, since, at, detail, last_activity_at) */
-  current(): { state: StatusState; at: string; since: string; detail: Record<string, unknown>; last_activity_at: string | null } | null {
+  current(): { verdict?: StatusFact['verdict']; state: StatusState; at: string; since: string; detail: Record<string, unknown>; last_activity_at: string | null } | null {
     return this.sent ? { ...this.sent, detail: { ...this.sent.detail } } : null
   }
   stop(): void {

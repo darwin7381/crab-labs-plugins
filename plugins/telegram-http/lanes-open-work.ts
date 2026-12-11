@@ -17,7 +17,7 @@ export function taskListId(session: string, hookList?: string): string {
 const shortSubject = (s: string): string => Array.from(s.replace(/\s+/g, ' ').trim()).slice(0, 60).join('')
 
 /** A Stop uses one complete list. A bad member invalidates the read even if other files were actionable. */
-function readOpenTasks(list: string, now: number): OpenTask[] {
+export function readOpenTasks(list: string, now: number): OpenTask[] {
   if (!list || list === '.' || list === '..' || /[/\\\0]/.test(list)) throw Error('invalid task list ID')
   const dir = join(homedir(), '.claude', 'tasks', list)
   if (!lstatSync(dir).isDirectory()) throw Error('invalid task list directory')

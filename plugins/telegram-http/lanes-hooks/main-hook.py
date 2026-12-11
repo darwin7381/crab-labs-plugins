@@ -26,6 +26,7 @@ A hook event that carries `agent_id` fired inside a subagent (Claude Code runs t
 the main's turn. It is posted as `sub: true`, nothing is printed, and the daemon only keeps an open turn alive by it (002r).
 CLAUDE_PID (set by Claude Code) names the process.
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -149,7 +150,17 @@ def main():
         if 'btcc-receipt' in str(ti.get('command') or ''):   # 002w (D): the daemon may refuse a second completion of a scheduler run
             body['tool_input'] = {'command': str(ti.get('command'))[:3000]}
     if ev == 'PreToolUse':                               # WO-148 lab: what the open tool is about (the daemon's 「在處理」 of a long turn); tool_input is unchanged
-        b = brief(p.get('tool_input'))
+        ti = p.get('tool_input') or {}
+        if isinstance(ti, dict):
+            for key in ('command', 'file_path', 'notebook_path', 'path', 'url', 'pattern', 'query', 'target', 'to', 'id', 'task_id', 'skill'):
+                value = ti.get(key)
+                if isinstance(value, str) and value:
+                    body['watch_hash'] = hashlib.sha256(value.encode()).hexdigest()
+                    break
+            # The ordinary brief cuts at 300 characters. Only the local wait classifier needs the remainder.
+            if p.get('tool_name') == 'Bash' and isinstance(ti.get('command'), str) and len(ti['command']) > 300:
+                body['watch_command'] = ti['command']
+        b = brief(ti)
         if b:
             body['tool_brief'] = b
     if ev == 'PreToolUse' and str(p.get('tool_name') or '').endswith('__send_to_agent'):   # 002v: the router may mark it (a stopped conversation)
