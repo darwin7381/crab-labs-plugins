@@ -43,7 +43,7 @@ test('log records every detected read, with per-peer and per-class hint cooldown
 test('the SessionStart line uses the same desk and caches its names, including empty and unreachable', async () => {
   let reads = 0, now = Date.now(), agents = ['self','iris','atlas']
   const watch = new Watch({ agent: 'self', children: () => null, transcript: () => null, localStatus: () => null, now: () => now,
-    request: async () => { reads++; return { status: 200, json: { agents: agents.map(agent => ({ agent })) } } } })
+    request: async () => { reads++; return { status: 200, json: { members: agents.map(agent => ({ agent })) } } } })
   await watch.call({})
   expect(await watch.sessionLine()).toBe('你有 2 位下屬（iris、atlas）。看他們的現況用 watch()，看某一位最近幾分鐘用 watch(member, minutes)。不用翻他們的紀錄檔或進度檔。')
   expect(reads).toBe(1)

@@ -1,0 +1,148 @@
+import { clipped } from './children-transcript.ts'
+import { redact } from './duty-officer.ts'
+import { hhmmTaipei } from './usage-wall.ts'
+import { watchSettings, type VerdictKind } from './watch-verdict.ts'
+import type { Steps } from './watch-steps.ts'
+
+export const clean = (v: unknown, max = 200) => typeof v === 'string' ? clipped(redact(v), max) : null
+export const idOK = (v: unknown): v is string => typeof v === 'string' && /^[\w-][\w.:-]{0,127}$/.test(v)
+const stamp = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : null
+export const age = (v: string | null, now: number) => v === null ? null : Math.max(0, Math.floor((now - Date.parse(v)) / 1000))
+const time = (v: string | null) => v ? hhmmTaipei(Date.parse(v)) : '—'
+const duration = (s: number) => s < 60 ? s + ' 秒' : Math.floor(s / 60) + ' 分'
+const count = (v: unknown): number | null => Number.isSafeInteger(v) && Number(v) >= 0 ? Number(v) : null
+const list = (v: unknown): any[] => Array.isArray(v) ? v.filter(x => x && typeof x === 'object') : []
+const verdicts: Record<VerdictKind, string> = { working: '工作中', idle: '閒置', sleep_wait: '睡眠或反覆輪詢', waiting_on_done: '仍在等已結束的子 agent',
+  idle_with_work: '閒置但有待辦', menu_wait: '等待選單', tool_hung: '工具逾時', error_loop: '反覆出錯', children_quiet: '子 agent 全部靜默', walled: '額度受限' }
+const states: Record<string, string> = { busy: '工作中', running: '執行中', finished: '已完成', ended: '已結束', stopped: '已停止',
+  idle: '閒置', waiting: '等待中', paused: '暫停', stuck: '停滯', walled: '額度受限', offline: '離線', online: '在線', starting: '啟動中', unknown: '狀態未明' }
+const label = (s: string) => states[s] ?? clean(s) ?? '狀態未明'
+
+export function watchRow(raw: any, member: string, now: number) {
+  const step = raw.doing ?? raw.last_tool
+  const last = stamp(raw.last_activity_at ?? step?.since ?? raw.activity_since ?? raw.started_at)
+  return { member, id: clean(raw.id, 128), handle: null as string | null, kind: clean(raw.kind) ?? 'subagent', for: clean(raw.for, 120),
+    title: clean(raw.title || raw.description), state: clean(raw.state ?? raw.activity) ?? 'unknown', parent: clean(raw.parent, 128), model: clean(raw.model, 120),
+    started_at: stamp(raw.started_at ?? raw.turn?.started_at ?? raw.activity_since), last_activity_at: last, ended_at: stamp(raw.ended_at),
+    quiet_s: count(raw.quiet_s) ?? age(last, now), doing: clean(step?.tool ?? step?.name ?? (step?.kind === 'thinking' ? '思考中' : step?.kind === 'writing' ? '撰寫中' : null)),
+    what: clean(step?.what ?? raw.what, 120), last_text: clean(raw.result ?? raw.last_text) }
+}
+export type WatchRow = ReturnType<typeof watchRow>
+function workView(w: any) {
+  if (!w || typeof w !== 'object') return null
+  return { model: clean(w.model, 120), context_tokens: count(w.context_tokens), session_started_at: stamp(w.session_started_at),
+    session_start: clean(w.session_start, 16), focus: clean(w.focus, 300), tasks: w.tasks ? { open: count(w.tasks.open),
+      in_progress: (Array.isArray(w.tasks.in_progress) ? w.tasks.in_progress : []).slice(0,3).map((x: unknown) => clean(x,120)).filter(Boolean) as string[] } : null,
+    commitments: list(w.commitments).slice(0,5).map(c => ({ id: clean(c.id, 120), who: clean(c.who,120), what: clean(c.what,160), due: stamp(c.due) })) }
+}
+const kindOf = (v: any): VerdictKind | null => typeof v === 'string' && Object.hasOwn(verdicts, v) ? v as VerdictKind : null
+export function memberId(row: any): string { return row?.agent ?? row?.id ?? row?.member ?? row?.name ?? '' }
+
+/** Project both the watch envelope and legacy status/observation onto an allowlist before text, JSON or cursor handling. */
+export function memberView(raw: any, now: number, quotaText: boolean, reduced = false) {
+  const id = memberId(raw), status = raw.status ?? raw, detail = status.detail ?? {}
+  const obs = raw.observation ?? status.observation ?? status
+  reduced ||= raw.access === 'reduced' || raw.scope === 'reduced' || raw.full === false
+  const sessions = list(obs.sessions), main = sessions.find(s => s.kind === 'main')
+  const state = clean(status.state ?? raw.state ?? (obs.presence === 'offline' ? 'offline' : obs.rollup?.activity ?? main?.activity)) ?? 'unknown'
+  const v = raw.verdict ?? status.verdict ?? obs.verdict ?? detail.verdict
+  const kind = kindOf(v?.kind ?? v), since = stamp(v?.since ?? raw.verdict_since ?? status.since ?? main?.activity_since)
+  const verdict = kind ? { kind, since, level: kind === 'walled' ? 1 : ['idle','working'].includes(kind) ? 0 : 2,
+    evidence: reduced || kind === 'walled' && !quotaText ? null : clean(v.evidence,160) } : null
+  const bg = obs.background ?? detail.background ?? {}, q = obs.queue ?? detail.queue ?? {}
+  const children = reduced ? [] : list(bg.agent_details ?? raw.rows)
+  const rows = [...children, ...sessions.filter(s => !reduced && s.kind === 'lane' && !children.some(c => c.id === s.id))].map(r => watchRow(r,id,now))
+  const reportAge = count(raw.reported_s_ago ?? raw.report_age_s ?? raw.age_s)
+  const reported = stamp(obs.reported_at ?? raw.reported_at ?? status.at ?? raw.updated_at) ?? (reportAge === null ? null : new Date(now - reportAge * 1000).toISOString())
+  const age_s = age(reported,now)
+  return { id, name: clean(raw.display_name,120) || id, state, state_since: stamp(status.since ?? main?.activity_since ?? since), verdict, since,
+    reported_at: reported, age_s, stale: age_s === null || age_s > 60, reduced, rows,
+    running: reduced ? null : count(bg.agents) ?? (rows.length ? rows.filter(r => r.state === 'running' && r.kind !== 'job').length : null),
+    shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors),
+    queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
+      items: (reduced ? [] : list(q.items)).map(i => ({ at: stamp(i.at), from: clean(i.from,120), kind: clean(i.kind,32), preview: clean(i.preview,80) }))
+        .sort((a,b) => (a.at ?? '').localeCompare(b.at ?? '')).slice(0,5) },
+    work: reduced ? null : workView(obs.work ?? raw.work), history: list(raw.history ?? status.history).map(h => ({
+      at: stamp(h.at ?? h.since), state: clean(h.state), verdict: kindOf(h.verdict?.kind ?? h.verdict_kind ?? h.verdict) })),
+    steps: null as Steps | null, note: null as string | null }
+}
+export type WatchMember = ReturnType<typeof memberView>
+export type UnknownName = { asked: string; close: string[] }
+export type Snapshot = { members: WatchMember[]; mine: WatchRow[]; unknown: UnknownName[] }
+export const walled = (m: WatchMember) => m.verdict?.kind === 'walled' || !m.verdict && m.state === 'walled'
+export const problem = (m: WatchMember) => m.verdict?.level === 2 || m.stale
+const priority = (m: WatchMember) => walled(m) ? 2 : problem(m) ? 0 : 1
+export const compareMembers = (a: WatchMember, b: WatchMember) => priority(a) - priority(b) || (a.since ?? '~').localeCompare(b.since ?? '~') || a.id.localeCompare(b.id)
+const quietMark = (r: WatchRow) => r.state !== 'running' || r.quiet_s === null ? '' : r.quiet_s > watchSettings().quietRed ? '🔴' : r.quiet_s > watchSettings().quietWarn ? '🟡' : ''
+export function memberLine(m: WatchMember, now: number, detail = false) {
+  const elapsed = age(m.since,now), oldest = age(m.queue.oldest_at,now)
+  const name = m.name === m.id ? m.id : m.name + '（' + m.id + '）'
+  const verdict = m.verdict ? verdicts[m.verdict.kind] : label(m.state) + '（沒有判定）'
+  const issues = m.rows.filter(r => quietMark(r) === '🔴' || r.state === 'stuck' || r.state === 'stopped').length
+  return [[walled(m) ? '' : problem(m) ? '🔴 ' : '· ', name].join('') + '　' + (detail && m.verdict && !walled(m) ? label(m.state) + '／' : '') + verdict,
+    elapsed === null ? null : time(m.since) + ' 起（' + duration(elapsed) + '）', m.verdict?.evidence,
+    m.reduced ? null : '子 agent ' + (m.running ?? '—') + ' 執行／' + (m.running === null && !m.rows.length ? '—' : issues) + ' 異常',
+    '佇列 ' + (m.queue.pending ?? '—') + (oldest === null ? '' : '（最早 ' + duration(oldest) + '前）'),
+    m.age_s === null ? '（沒有回報時間）' : m.stale ? '（' + Math.floor(m.age_s / 60) + ' 分鐘沒回報）' : duration(m.age_s) + '前回報'].filter(Boolean).join('　')
+}
+export function rowLine(r: WatchRow) {
+  return [r.handle, r.title || r.id || '子 agent', r.title && r.id ? '[' + r.id + ']' : null, label(r.state), r.kind,
+    r.parent ? '上層 ' + r.parent : null, r.model, r.started_at ? time(r.started_at) + ' 開始' : null,
+    [r.doing,r.what].filter(Boolean).join(' '), r.quiet_s === null ? null : quietMark(r) + '靜默 ' + r.quiet_s + ' 秒', r.last_text ? '結果 ' + r.last_text : null].filter(Boolean).join('　')
+}
+export function stepsText(member: string, value: Steps): string {
+  const lines = [member + '／' + clean(value.target,128) + '　' + time(value.from) + '–' + time(value.to) + '（UTC+8）']
+  for (const s of value.steps.slice(-60)) {
+    const what = s.kind === 'tool' ? [clean(s.tool,120), clean(s.what,120), s.ms === null ? '執行中' : (s.ok ? '成功 ' : '失敗 ') + Math.max(0,s.ms) / 1000 + ' 秒'].filter(Boolean).join('　')
+      : s.kind === 'thinking' ? '思考中' : (s.kind === 'prompt' ? '開始回合　' : s.kind === 'error' ? 'API 錯誤　' : '') + (clean(s.text) ?? '')
+    lines.push(time(s.at) + '　' + what)
+  }
+  if (!value.steps.length) lines.push('這段時間沒有步驟。')
+  if (value.truncated) lines.push('已達讀取上限，只列最近可見的步驟。')
+  return lines.join('\n')
+}
+export const unknownLine = (u: UnknownName) => '找不到或無法唯一辨認「' + u.asked + '」' + (u.close.length ? '，接近的有 ' + u.close.join('、') : '') + '。'
+
+/** Each rendered line adds exactly its data to the JSON page. This keeps nested rows, steps and work inside the same line budget. */
+export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; mine: boolean; unchanged: number | null; limit: number; since?: string }) {
+  const json = { v: 1, asked_at: new Date(opts.now).toISOString(), members: [] as WatchMember[], mine: [] as WatchRow[], unknown: s.unknown, left_out: 0 }
+  const lines: { text: string; show?: () => void }[] = []
+  const add = (text: string, show?: () => void) => lines.push({ text, show })
+  const total = s.members.length, walls = s.members.filter(walled).length, bad = s.members.filter(m => !walled(m) && problem(m)).length
+  const ages = s.members.map(m => m.age_s), oldest = ages.includes(null) || !ages.length ? '資料時間未明' : '資料最舊 ' + duration(Math.max(...ages as number[])) + '前'
+  add(opts.mine ? '自己交辦 ' + s.mine.length + ' 件' : total + ' 位：' + bad + ' 位要看、' + walls + ' 位額度受限、' + (total - walls - bad) + ' 位正常' + (total ? '；' + oldest : ''))
+  for (const u of s.unknown) add(unknownLine(u))
+  for (const m of s.members) {
+    const out: WatchMember = { ...m, rows: [], queue: { ...m.queue, items: [] }, history: [], steps: null, work: null, note: null }
+    add(memberLine(m,opts.now,opts.detail), () => json.members.push(out))
+    if (opts.detail) {
+      for (const r of m.rows) add('  ' + rowLine(r), () => out.rows.push(r))
+      for (const q of m.queue.items) add('  ' + ['排隊 ' + time(q.at),q.from,q.kind,q.preview].filter(Boolean).join('　'), () => out.queue.items.push(q))
+      const w = m.work
+      if (w) {
+        add('  工作　' + [w.model, w.context_tokens === null ? null : w.context_tokens + ' tokens', w.session_start, w.session_started_at, w.focus,
+          w.tasks && '待辦 ' + (w.tasks.open ?? '—') + '　' + w.tasks.in_progress.join('、')].filter(Boolean).join('　'), () => { out.work = { ...w, commitments: [] } })
+        for (const c of w.commitments) add('  承諾　' + [c.id,c.who,c.what,c.due].filter(Boolean).join('　'), () => out.work?.commitments.push(c))
+      }
+    }
+    if (opts.since) {
+      for (const h of m.history) add('  ' + [h.at, h.state && label(h.state), h.verdict && verdicts[h.verdict]].filter(Boolean).join('　'), () => out.history.push(h))
+      if (!m.history.length && !m.note) add('  這段時間沒有狀態變化。')
+    }
+    if (m.steps) {
+      const steps = m.steps, parts = stepsText(m.name,steps).split('\n')
+      add(parts[0]!, () => { out.steps = { ...steps, steps: [] } })
+      for (const [i,line] of parts.slice(1).entries()) add('  ' + line, () => { if (steps.steps[i]) out.steps?.steps.push(steps.steps[i]!) })
+    }
+    if (m.note) add(m.note, () => { out.note = m.note })
+  }
+  for (const row of s.mine) add(row.member + '　' + rowLine(row), () => json.mine.push(row))
+  if (opts.unchanged !== null) add('其餘 ' + opts.unchanged + ' 位沒有變化')
+  if (lines.length > opts.limit) {
+    json.left_out = lines.length - opts.limit + 1
+    lines.length = opts.limit - 1
+    add('省略 ' + json.left_out + ' 行，可用 only=problems 或指定名字縮小範圍。')
+  }
+  for (const line of lines) line.show?.()
+  return { json, text: lines.map(l => l.text).join('\n') }
+}

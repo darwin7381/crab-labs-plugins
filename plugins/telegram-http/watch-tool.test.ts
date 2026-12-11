@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChildrenReader } from './children-view.ts'
@@ -21,34 +21,116 @@ const members = [
 ]
 const options = { agent: 'nestor', now: () => now, children: () => ({ children: [child], running: 1, read_at: at(0), truncated: false }) as any,
   transcript: () => null, localStatus: () => ({ state: 'idle' }) }
-test('area ordered by severity and time, older member, local children, and self fallback on a denied wildcard', async () => {
-  let requests: string[] = []
-  const watch = new Watch({ ...options, request: async (_m, p) => { requests.push(p); return { status: 200, json: { agents: members } } } })
-  const lines = (await watch.call({})).split('\n')
-  expect(requests).toEqual(['/status?agent=*'])
-  expect(lines[0]).toBe('🔴 themis　工具逾時　15:53 起（7 分）　Bash，已 7 分　子 agent 1 執行／1 異常　佇列 2（最早 3 分前）')
-  expect(lines[1]).toContain('iris　閒置（沒有判定）')
-  expect(lines[2]).toContain('ℹ atlas　額度受限')
-  expect(lines[2]).not.toContain('17:00')   // the limit's end time is not shown to a reader Joey has not named (QUOTA_TEXT_AGENTS)
-  expect(lines[4]).toContain('核對佇列　[a7]'); expect(lines[4]).toContain('Read queue.ts　靜默 12 秒')
-  expect(lines[5]).toContain('watch(member="themis", minutes=3)')
-  requests = []
-  const own = new Watch({ ...options, request: async (_m, p) => {
-    requests.push(p); return p.endsWith('*') ? { status: 403, json: {} } : { status: 200, json: { agents: [{ agent: 'nestor', state: 'idle' }] } }
+const ok = (json: unknown) => ({ status: 200, json })
+const missing = { status: 404, json: {} }
+const area = () => members.map(m => ({ ...m, reported_at: at(12) }))
+test('batch resolves one or three names by id, nickname, case and unique prefix, keeping close candidates beside valid answers', async () => {
+  const seen: string[] = []
+  const watch = new Watch({ ...options, request: async (_,p) => {
+    seen.push(p)
+    return ok({ members: area(), names: { themis: ['大師','天秤'], iris: ['花神','虹'], atlas: ['大力神'] } })
   } })
-  expect(await own.call({})).toContain('nestor　閒置')
-  expect(requests).toEqual(['/status?agent=*','/status?agent=nestor'])
-  expect(await new Watch(options).call({})).toContain('核對佇列')
+  const json = async (args: any) => JSON.parse(await watch.call({ ...args, format: 'json' }))
+  const all = await json({ who: ['IRIS','天秤','atl'] })
+  expect(seen).toHaveLength(1); expect(new URL(seen[0]!, 'http://local').searchParams.get('who')).toBe('IRIS,天秤,atl')
+  expect(Object.keys(all)).toEqual(['v','asked_at','members','mine','unknown','left_out'])
+  expect(all.members.map((m: any) => m.id)).toEqual(['themis','iris','atlas'])
+  expect((await json({ who: '虹' })).members[0].id).toBe('iris')
+  expect(await json({ member: '虹' })).toEqual(await json({ who: '虹' }))
+  const mixed = await json({ who: ['大','iris','tq'] })
+  expect(mixed.members.map((m: any) => m.id)).toEqual(['iris'])
+  expect(mixed.unknown[0].close.sort()).toEqual(['atlas','themis']); expect(mixed.unknown[1].close).toContain('themis')
+  expect(await watch.sessionLine()).toContain('下屬')
 })
-test('member envelope, extended child rows, lanes, queue and 403', async () => {
-  const watch = new Watch({ ...options, request: async (_m, p) => p.endsWith('/themis') ? { status: 200, json: { data: { name: 'themis', status: {
-    ...members[2], background: { agents: 1, agent_details: [{ ...child, model: 'sonnet', last_tool: { name: 'Read', what: 'queue.ts' }, doing: null,
-      result: '已核對', quiet_s: 185 }] }, sessions: [{ id: 'lane.1', kind: 'lane', activity: 'running' }],
-    queue: { pending: 1, items: [{ kind: 'message', from: 'joey', at: at(180), preview: '核對進度' }] },
-  } } } } : { status: 403, json: {} } })
-  const text = await watch.call({ member: 'themis' })
-  for (const v of ['工作中', '工具逾時', '上層 main', 'sonnet', '15:58 開始', 'Read queue.ts', '🟡靜默 185 秒', '結果 已核對', 'lane.1', '排隊 15:57', '核對進度']) expect(text).toContain(v)
-  expect(await watch.call({ member: 'no' })).toBe('你沒有權限查看 no 的現況。')
+test('counts, stale and quota visibility, only problems, line budget and matching JSON page', async () => {
+  const rows = area()
+  rows[1]!.reported_at = at(121)
+  const watch = new Watch({ ...options, request: async () => ok({ members: rows }) })
+  const old = process.env.QUOTA_TEXT_AGENTS
+  try {
+    process.env.QUOTA_TEXT_AGENTS = ''
+    const lines = (await watch.call({})).split('\n')
+    expect(lines[0]).toBe('3 位：2 位要看、1 位額度受限、0 位正常；資料最舊 2 分前')
+    expect(lines[1]).toContain('themis　工具逾時'); expect(lines[2]).toContain('（2 分鐘沒回報）')
+    expect(lines[3]).toStartWith('atlas　額度受限'); expect(lines.join('')).not.toContain('17:00')
+    expect(await watch.call({ format: 'json' })).not.toContain('17:00')
+    expect(await watch.call({ only: 'problems' })).not.toContain('atlas')
+    expect((await watch.call({ limit: 3 })).split('\n')).toHaveLength(3)
+    const limited = await watch.reply({ limit: 3 }); expect(limited.json.left_out).toBe(2)
+    expect(limited.json.members.map(m => m.id)).toEqual(['themis']); expect(limited.text).toContain('省略 2 行')
+    process.env.QUOTA_TEXT_AGENTS = 'nestor'
+    expect(await watch.call({ who: 'atlas' })).toContain('至 17:00')
+    expect(await watch.call({ who: 'atlas', format: 'json' })).toContain('至 17:00')
+  } finally { if (old === undefined) delete process.env.QUOTA_TEXT_AGENTS; else process.env.QUOTA_TEXT_AGENTS = old }
+})
+test('legacy 404 uses the desk and the public roster, checking status authority before rendering private data', async () => {
+  const requests: string[] = []
+  const card = { name: 'themis', display_name: '大師', status: { background: { agent_details: [child] }, queue: { pending: 1, items: [{ at: at(30), preview: '私有' }] },
+    sessions: [{ id: 'lane.1', kind: 'lane', activity: 'running' }], work: { focus: '工作焦點' }, reported_at: at(10) } }
+  const peer = { ...card, name: 'peer', display_name: '同伴' }
+  const watch = new Watch({ ...options, request: async (_,p) => {
+    requests.push(p)
+    if (p.startsWith('/v1/watch')) return missing
+    if (p === '/v1/members') return ok({ items: [card,peer] })
+    if (p === '/v1/members/themis') return ok({ data: card })
+    if (p === '/status?agent=*') return ok({ agents: members })
+    if (p.includes('history=')) return ok({ agents: [{ ...members[2], history: [{ at: at(100), state: 'busy' }] }] })
+    return { status: 403, json: {} }
+  } })
+  const text = await watch.call({ who: '大師', detail: true })
+  for (const v of ['工作中','工具逾時','上層 main','15:58 開始','Read queue.ts','lane.1','私有','工作焦點']) expect(text).toContain(v)
+  const reduced = await watch.call({ who: '同伴', detail: true, format: 'json' })
+  expect(reduced).not.toMatch(/核對佇列|私有|工作焦點|lane\.1/)
+  expect(JSON.parse(reduced).members[0].queue.pending).toBe(1)
+  expect(await watch.call({ who: 'themis', since: '2h' })).toContain(at(100))
+  expect(requests.some(p => p.includes('since=2026-12-11T06'))).toBe(true)
+  expect(requests).not.toContain('/v1/members/peer')
+})
+test('404 and a forbidden wildcard fall back to self; an unconnected daemon reads local children', async () => {
+  const requests: string[] = []
+  const watch = new Watch({ ...options, request: async (_,p) => {
+    requests.push(p); return p === '/v1/watch' ? missing : p.endsWith('*') ? { status: 403, json: {} } : ok({ agents: [{ agent: 'nestor', state: 'idle' }] })
+  } })
+  expect(await watch.call({})).toContain('nestor　閒置')
+  expect(requests).toEqual(['/v1/watch','/status?agent=*','/status?agent=nestor'])
+  expect(await new Watch(options).call({ mine: true })).toContain('核對佇列')
+})
+test('short handles survive reorder and retirement, both forms select the same opaque peek id', async () => {
+  let rows = [child, { ...child, id: 'b8', title: '二號' }], posted = ''
+  const watch = new Watch({ ...options, request: async (method,path,body) => {
+    if (path.startsWith('/v1/watch')) return ok({ members: [{ agent: 'themis', background: { agent_details: rows } }], names: { themis: ['大師'] } })
+    if (method === 'POST') { posted = (body as any).target; return ok({ id: 'peek' }) }
+    return ok({ state: 'done', steps: { target: posted, steps: [], from: at(60), to: at(0) } })
+  } })
+  expect(await watch.call({ who: 'themis', detail: true })).toContain('#2　二號')
+  rows.reverse()
+  expect(await watch.call({ who: '大師', detail: true })).toContain('#2　二號')
+  for (const arg of [{ target: '大師#2' }, { who: 'themis', target: '#2' }]) {
+    expect(await watch.call({ ...arg, minutes: 2 })).toContain('大師／b8'); expect(posted).toBe('b8')
+  }
+  rows = [{ ...child, id: 'c9', title: '新來的' }]
+  expect(await watch.call({ who: 'themis', detail: true })).toContain('#3　新來的')
+  expect(await watch.call({ who: 'themis', target: '#2', minutes: 1 })).toContain('找不到')
+})
+test('mine returns local rows and only jobs launched for self', async () => {
+  const jobs = ['nestor','other'].map(name => ({ id: name + '-job', kind: 'job', for: name, state: 'running' }))
+  const watch = new Watch({ ...options, request: async () => ok({ members: [{ agent: 'runner', background: { agent_details: [...jobs,child] } }] }) })
+  const { json, text } = await watch.reply({ mine: true })
+  expect(json.mine.map(row => row.id)).toEqual(['a7','nestor-job']); expect(json.members).toEqual([])
+  expect(text).not.toContain('other-job')
+})
+test('changed compares row states, verdict, state and queue across calls and restarts, independently per caller', async () => {
+  const dir = mkdtempSync(join(tmpdir(),'watch-cursor-')), rows: any[] = area()
+  const make = () => new Watch({ ...options, stateDir: dir, request: async () => ok({ members: rows }) })
+  const first = make()
+  await first.call({},'one')
+  rows[2].background.agent_details = [{ ...child, state: 'finished' }]
+  const diff = await first.reply({ changed: true },'one')
+  expect(diff.json.members.map(m => m.id)).toEqual(['themis']); expect(diff.text).toContain('其餘 2 位沒有變化')
+  rows[1].reported_at = at(1)
+  expect((await make().reply({ changed: true },'one')).json.members).toEqual([])
+  expect((await make().reply({ changed: true },'two')).json.members).toHaveLength(3)
+  expect(readFileSync(join(dir,'watch-cursor.json'),'utf8')).not.toContain('核對佇列')
 })
 test('local resolver binds main, lane and subagent to owned files, including sidechains; unknown targets stay local', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'watch-owner-'))
@@ -70,6 +152,7 @@ test('remote minutes post and long poll; done, pending, expired, 403, rejected p
   const seen: any[] = []
   let state = 'done', fail = ''
   const watch = new Watch({ ...options, request: async (m, p, body, timeout) => {
+    if (p.startsWith('/v1/watch')) return ok({ members: [members[2]] })
     seen.push([m,p,body,timeout])
     if (m === fail) return { status: 403, json: {} }
     return m === 'POST' ? { status: 201, json: { id: 'peek-1' } } : { status: 200, json: { state, steps: {
@@ -79,9 +162,9 @@ test('remote minutes post and long poll; done, pending, expired, 403, rejected p
   expect(await watch.call({ ...args, minutse: 1 })).toContain('不是參數'); expect(seen).toEqual([])
   expect(await watch.call(args)).toContain('themis／lane.1')
   expect(seen).toEqual([['POST','/v1/members/themis/peek',{ target: 'lane.1', minutes: 2 },5000],['GET','/v1/peek/peek-1?wait=25',undefined,26000]])
-  state = 'expired'; expect(await watch.call(args)).toBe('themis 的常駐程式沒有回應（版本太舊或不在線）。')
+  state = 'expired'; expect(await watch.call(args)).toContain('themis 的常駐程式沒有回應（版本太舊或不在線）。')
   state = 'pending'; expect(await watch.call(args)).toContain('仍未回覆')
-  for (fail of ['GET','POST']) expect(await watch.call(args)).toBe('你沒有權限查看 themis 的現況。')
+  for (fail of ['GET','POST']) expect(await watch.call(args)).toContain('你沒有權限查看 themis 的明細。')
 })
 test('observation response answers owned targets once, shortens one heartbeat and accepts a legacy response', async () => {
   let reports = 0, answers: any[] = []
@@ -112,6 +195,7 @@ test('real connector exposes watch through MCP and publishes its local verdict a
       if (o.verdict?.kind === 'idle') { requested = true; return Response.json({ peek: [{ id: 'p', target: 'main', minutes: 2 }] }) }
     }
     if (path.endsWith('/peek/p')) puts.push(await req.json())
+    if (path.endsWith('/v1/watch')) return Response.json({ members: area() })
     if (path.endsWith('/status')) return Response.json({ agents: members })
     return Response.json({})
   } })
@@ -158,6 +242,7 @@ test('local health computes a verdict with Onsen recording disabled', async () =
 test('a pending peek can actually expire or finish on a later watch without opening another request', async () => {
   let posts = 0, state = 'pending', clock = now
   const watch = new Watch({ ...options, now: () => clock, request: async (method, path) => {
+    if (path.startsWith('/v1/watch')) return ok({ members: [members[2]] })
     if (method === 'POST') return { status: 201, json: { id: ++posts } }
     return { status: 200, json: { state, steps: { target: 'main', from: at(120), to: at(0), steps: [], truncated: false } } }
   } })
@@ -165,7 +250,7 @@ test('a pending peek can actually expire or finish on a later watch without open
   const callers = await Promise.all([watch.call(args), watch.call(args)])
   expect(callers.every(text => text.includes('相同參數'))).toBe(true); expect(posts).toBe(1)
   clock += 120_000; state = 'expired'
-  expect(await watch.call(args)).toBe('themis 的常駐程式沒有回應（版本太舊或不在線）。'); expect(posts).toBe(1)
+  expect(await watch.call(args)).toContain('themis 的常駐程式沒有回應（版本太舊或不在線）。'); expect(posts).toBe(1)
   state = 'pending'; await watch.call(args); state = 'done'
   expect(await watch.call(args)).toContain('themis／main'); expect(posts).toBe(2)
 })
