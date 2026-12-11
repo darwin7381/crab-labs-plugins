@@ -1,8 +1,13 @@
 import { readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { ChildrenReader, type ChildLane } from './children-view.ts'
+import { FLEET_CONFIG_PATH, fleetConfigApplied } from './fleet-config.ts'
 import type * as Lanes from './lanes.ts'
+import { jobRowsEnabled } from './onsen-agent-rows.ts'
+import { agentName } from './onsen-client.ts'
+import { BridgeSwitch } from './onsen-connector.ts'
 import { osProcStart, pickMain, pidAlive, sameStart, type RegEntry, type Registry } from './onsen-status.ts'
 
 type LaneInfo = Omit<ChildLane, 'run'> & { runs: number; last: string; status: string }
@@ -72,7 +77,13 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
   let sessions: RegEntry[] = []
   let launch: { pid: number; sid: string; at: number | null } | undefined
   const isAlive = registry.o.alive ?? pidAlive
+  const agent = agentName(process.env, registry.o.workspace)
+  const jobRows = new BridgeSwitch({ agent, key: 'ONSEN_JOB_ROWS', file: FLEET_CONFIG_PATH,
+    plist: fleetConfigApplied.includes('ONSEN_JOB_ROWS') ? undefined : process.env.ONSEN_JOB_ROWS })
   return new ChildrenReader({
+    jobs: { workspace: registry.o.workspace,
+      stateRoot: join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'plugins', 'data', 'codex-openai-codex', 'state') },
+    jobRowsFor: () => jobRowsEnabled(jobRows.value()) ? agent : null,
     main: () => {
       sessions = registry.entries()
       const gen = lanes.LANES_ON ? lanes.mainGenRow() : null

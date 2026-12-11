@@ -1,3 +1,8 @@
+## Unreleased — watch-jobs
+
+- `/healthz` 的 `children` 列出本工作區的 Codex 工作與主線、車道的背景 Bash。每列顯示開始、最後活動與結束時間。Codex 完成後可看遮罩過的結果摘要，背景指令只顯示呼叫時的說明。執行數分別列在 `running_jobs` 與 `running_shells`。
+- 機器設定 `ONSEN_JOB_ROWS=1` 可讓 Onsen 的 `background.agent_details` 在子代理後面列出這兩類工作，沿用 20 列上限。預設關閉。
+
 ## 1.59.49 — 2026-12-11
 
 - 主管可主動用 `watch()` 看區域成員和自己的子 agent、分身，用 `watch(member="…")` 看成員的工作與佇列。加上 `minutes` 可以看指定對話最近的步驟，遠端由對方的常駐程式讀取，每次最多 30 分鐘、60 步、2 MiB。

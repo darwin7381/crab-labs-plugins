@@ -7,6 +7,8 @@ export type AgentActivity = {
   last_tool?: { name: string; at: string | null } | null
   state?: 'running' | 'walled' | 'stopped' | null
   model?: string | null
+  kind?: 'job' | 'shell'
+  for?: string
 }
 
 export function isObservationTime(v: unknown): v is string {
@@ -18,7 +20,7 @@ export function isObservationTime(v: unknown): v is string {
   return day >= 1 && day <= ([31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0)
 }
 
-const fields = new Set(['description', 'last_activity_at', 'id', 'started_at', 'last_tool', 'state', 'model'])
+const fields = new Set(['description', 'last_activity_at', 'id', 'started_at', 'last_tool', 'state', 'model', 'kind', 'for'])
 const short = (v: unknown) => typeof v === 'string' && Array.from(v).length <= 120
 const time = (v: unknown) => v === null || isObservationTime(v)
 
@@ -26,6 +28,8 @@ export function validAgentRow(a: any): a is AgentActivity {
   if (!a || typeof a !== 'object' || Array.isArray(a) || !Object.keys(a).every(k => fields.has(k))) return false
   const tool = a.last_tool
   return typeof a.description === 'string' && time(a.last_activity_at)
+    && (!('kind' in a) || a.kind === 'job' || a.kind === 'shell')
+    && (!('for' in a) || (a.kind === 'job' && short(a.for)))
     && (!('id' in a) || short(a.id)) && (!('started_at' in a) || time(a.started_at))
     && (!('model' in a) || a.model === null || short(a.model))
     && (!('state' in a) || [null, 'running', 'walled', 'stopped'].includes(a.state))
@@ -35,6 +39,8 @@ export function validAgentRow(a: any): a is AgentActivity {
 
 export type ChildAgentRow = AgentActivity & { id: string; state: 'running' | 'walled' | 'stopped' }
 export const agentRowsEnabled = (value?: string): boolean => !/^(0|off|false)$/i.test(value?.trim() ?? '')
+export const jobRowsEnabled = (value?: string): boolean => /^(1|on|true)$/i.test(value?.trim() ?? '')
+export const MAX_AGENT_ROWS = 20
 const priority = { running: 0, walled: 1, stopped: 2 }
 
 export function selectAgentRows(rows: ChildAgentRow[], agents: number | null, pinOrder: readonly string[],
@@ -46,7 +52,7 @@ export function selectAgentRows(rows: ChildAgentRow[], agents: number | null, pi
   eligible.sort((a, b) => priority[a.state] - priority[b.state]
     || (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id.localeCompare(b.id))
   let live = 0
-  const selected = eligible.filter(row => row.state === 'stopped' || ++live <= (agents ?? 0)).slice(0, 20)
+  const selected = eligible.filter(row => row.state === 'stopped' || ++live <= (agents ?? 0)).slice(0, MAX_AGENT_ROWS)
   // Pick the newest eligible children before restoring the display order of the pin's two surviving rows.
   const pinRank = (id: string) => { const i = pinOrder.indexOf(id); return i < 0 ? pinOrder.length : i }
   return selected.sort((a, b) => priority[a.state] - priority[b.state] || pinRank(a.id) - pinRank(b.id))
