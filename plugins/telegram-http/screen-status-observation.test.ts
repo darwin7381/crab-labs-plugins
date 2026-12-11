@@ -156,7 +156,7 @@ describe("Chiron's table, field by field", () => {
   test('background: the screen\'s four counts, also with no verdict; nothing read: null (never 0); queue and evidence; no percentage anywhere', () => {
     expect(obs(null, ST, prog('idle')).background).toEqual({ agents: 1, shells: 1, tasks: 0, monitors: 0 })
     expect(obs(null, null, prog('idle')).background).toBeNull()
-    expect(obs(null, null, prog('idle'), F({ queue: null })).queue).toEqual({ pending: null, unread_by_member: null })
+    expect(obs(null, null, prog('idle'), F({ queue: null })).queue).toEqual({ pending: null, unread_by_member: null, oldest_at: null, items: null })
     expect(obs(V('idle', 'none', 'jev', 0.83), ST, prog('idle')).evidence).toEqual({ source: 'classifier', confidence: 0.83 })
     expect(obs(V('idle', 'none', 'program', 1), ST, prog('idle')).evidence).toEqual({ source: 'runtime', confidence: 1 })
     expect(obs(null, null, prog('idle')).evidence).toEqual({ source: 'runtime', confidence: null })

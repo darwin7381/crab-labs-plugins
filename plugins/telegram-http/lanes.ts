@@ -23,6 +23,7 @@
  */
 import { warnSend } from './outbound-log.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
+import { queueDetails, queueItem, type ObservationQueue } from './onsen-queue.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -1285,10 +1286,19 @@ export function triggerOfItem(row: Record<string, any>): { trigger: TurnTrigger;
   return { trigger: { kind: 'other' }, thread }
 }
 /** WO-169 (the observation's queue): the main's items not yet handed into its conversation (queued) / handed in, not yet in a turn (offered) */
-export function mainQueueCounts(): { pending: number; unread_by_member: number } | null {
+export function mainQueueCounts(withItems = false): ObservationQueue | null {
   try {
     if (D?.role !== 'tg' || !main) return null
-    return { pending: main.items(r => r.kind !== 'digest' && r.state === 'queued').length, unread_by_member: main.items(r => r.kind !== 'digest' && r.state === 'offered').length }
+    const rows = main.items(r => r.kind !== 'digest' && (r.state === 'queued' || r.state === 'offered'))
+    const pending = rows.filter(r => r.state === 'queued').length
+    const counts = { pending, unread_by_member: rows.length - pending }
+    if (!withItems) return counts
+    return { ...counts, ...queueDetails(rows, r => r.created, (r, at) => {
+      const p = r.notif?.params
+      const ev = r.event ? events?.get(r.event) : null
+      return queueItem(r.source_kind ?? p?.meta?.kind ?? ev?.call?.kind ?? r.kind,
+        r.from ?? p?.meta?.user ?? ev?.from, at, p?.content)
+    }) }
   } catch { return null }
 }
 /** WO-164 point 4: a schedule's run ended: the thread lets its lane go (the next run opens a reflex lane of its own on it; no session is resumed for a schedule) */
@@ -2752,7 +2762,9 @@ function toMain(ev: InEvent, d: Decision, opt: { owesOnlyMain?: boolean } = {}):
   const cls = evClassOf(ev)
   recordInbound(ev, { owner: 'main', class: cls, thread: d.thread ?? ev.tkey?.thread ?? (ev.flags?.includes('thread-not-yours') ? null : ev.thread), obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : eventObligations(ev, cls)).map(o => ({ ...o, state: 'handed',
     ...(o.kind === 'peer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))] })   // 002w (B, gap 9): the answer is due
-  return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice ? 'tg' : 'inbox', event: ev.id, ...(ev.person_message_ids?.length ? { fields: { person_message_ids: ev.person_message_ids } } : {}), ...(ev.onsen_items ? { fields: { person_message_ids: ev.person_message_ids, onsen_items: ev.onsen_items } } : {}), ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
+  return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice ? 'tg' : 'inbox', event: ev.id,
+    fields: { source_kind: wakeItemOf(ev, routerCfg()).kind, from: ev.from,
+      ...(ev.person_message_ids?.length ? { person_message_ids: ev.person_message_ids } : {}), ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}) }, ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
 }
 function itemEventId(ref: ItemRef): string {
   const id = 'item-' + ref.onsen_item_id + '-v' + ref.onsen_version

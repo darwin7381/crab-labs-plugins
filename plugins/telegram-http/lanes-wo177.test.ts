@@ -90,6 +90,9 @@ test('一 a /model menu open while the main is idle: the decision says held:wait
   expect(offeredLines(itemOf(m.id).id)).toHaveLength(0)
   expect(lines(itemOf(m.id).id).find(l => l.rec === 'wake')).toMatchObject({ state: 'no_wake', reason: 'main waiting (the status record): offered when the record says it can take it' })
   expect(L.mainQueueCounts()).toEqual({ pending: 1, unread_by_member: 0 })
+  const arrived = itemOf(m.id).created
+  const queueItems = [{ kind: 'joey_tg', from: 'joey', at: arrived, preview: m.text }]
+  expect(L.mainQueueCounts(true)).toEqual({ pending: 1, unread_by_member: 0, oldest_at: arrived, items: queueItems })
   await L.__main().tick()                                                  // the 5 s tick changes nothing while the menu is open
   expect(itemOf(m.id).state).toBe('queued')
   // the menu closes (the duty officer's Esc): the record turns idle; the item goes out at that change, not at the next tick
@@ -98,6 +101,7 @@ test('一 a /model menu open while the main is idle: the decision says held:wait
   expect(await until(() => itemOf(m.id).state === 'offered', 1000)).toBe(true)
   expect(Date.now() - t0).toBeLessThan(1000)
   expect(L.mainQueueCounts()).toEqual({ pending: 0, unread_by_member: 1 })
+  expect(L.mainQueueCounts(true)).toEqual({ pending: 0, unread_by_member: 1, oldest_at: arrived, items: queueItems })
   expect(lines(itemOf(m.id).id).filter(l => l.rec === 'wake').at(-1)).toMatchObject({ state: 'wake' })
   await take(m.id)
   expect(itemOf(m.id).state).toBe('done')

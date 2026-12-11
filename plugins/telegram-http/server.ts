@@ -3638,7 +3638,8 @@ async function finishInbound(f: OnsenInbound.Facts, how: 'local' | 'onsen', got?
   editIndex.note(chat_id, msgId, f.date)   // Onsen step 2 (WO-142): delivered into the conversation; an edit of it reaches the agent
   // Onsen step 3 (WO-143): the daemon took Joey's message in (it goes to the router / the queues next): `delivered`, after the message's own record
   // (onsenIn above). A command the daemon answered itself and a permission reply returned before this line: they are not delivered to the agent.
-  if (onsenFacts && msgId != null) { try { if (onsenJoeyOf({ chat_id, message_id: String(msgId), user_id: String(f.from.id) })) onsenFacts.delivered(chat_id, msgId) } catch {} }
+  if (onsenFacts && msgId != null) { try { if (onsenJoeyOf({ chat_id, message_id: String(msgId), user_id: String(f.from.id) })) onsenFacts.delivered(chat_id, msgId, undefined,
+    { kind: 'joey_tg', from: f.item?.from ?? f.author?.name ?? Onsen.memberOfTg(f.from.id) ?? meta.user, text }) } catch {} }
   // Documents aggregate too (2026-08-23, Atlas lost 2 of 3 album statements):
   // a document album previously fell through here one-by-one — each item got
   // media_group_id in meta but never media_group_count/numbered fields, so the
@@ -4743,7 +4744,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     const ownTmux = (process.env.CHANNEL_BOT_TMUX_SESSION ?? '').trim()
     return { ...mainFacts(), now, since: (k, val) => sinceMem.at(k, val, now), turn: t ? { id: t.id, started_at: t.started_at, trigger: t.trigger } : null,
       turn_thread: t?.thread ?? null, last_turn: tap ? tap.lastTurn() : watch?.lastTurn() ?? null,
-      queue: tap ? Lanes.mainQueueCounts() : facts.counts(), scheduleThread: th => Lanes.LANES_ON && Lanes.threadKeyKind(th) === 'schedule',
+      queue: tap ? Lanes.mainQueueCounts(!takeMode?.active) : facts.counts(true), scheduleThread: th => Lanes.LANES_ON && Lanes.threadKeyKind(th) === 'schedule',
       // WO-180 (Chiron 04:42Z): who a menu waits on (screen-status.ts assigned): the duty officer while it watches the pane, the person it asked once it
       // asked (that question's Action), a permission prompt the person it went to on Telegram; the person is access.json's, as the Actions' assignees
       dutyWatches: !!ownTmux && !!dutyOfficer?.handles(ownTmux), person: mainPerson(),
@@ -4879,7 +4880,9 @@ async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: s
   if (it.say && it.reply_to && typeof it.reply_to === 'object') Object.assign(meta, pageReplyMeta(it.reply_to))
   const notification = { method: 'notifications/claude/channel', params: { content: it.say ? it.body : OnsenVisible.formBodyText(it.body), meta } }
   // Onsen step 3: the daemon took it in (Onsen keys a page answer's delivery facts by form-<id>); seen / turn_end come from the same taps as Joey's messages
-  if (onsenFacts) { try { onsenFacts.delivered(chat, ref) } catch {} }
+  if (onsenFacts) { try { onsenFacts.delivered(chat, ref, undefined,
+    { kind: author?.kind === 'agent' ? 'peer_call' : it.say ? 'joey_tg' : 'joey_form',
+      from: author?.name ?? Onsen.memberOfTg(uid) ?? meta.user, text: it.body }) } catch {} }
   // WO-194: a page message that came as a person_message with ONSEN_INBOUND on goes the way a Telegram message goes (the router's rules)
   if (Lanes.LANES_ON && route === 'main' && !author) {
     const ev: Lanes.InEvent = { id: `tg-${chat}-${ref}`, source: 'telegram', from: uid, text: String(notification.params.content), meta, notif: notification, verified: true, person_message_ids: personIds, ...(refs ? { onsen_items: refs } : {}) }

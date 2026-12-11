@@ -17,6 +17,7 @@ import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, read
   type FSWatcher } from 'fs'
 import { basename, join } from 'path'
 import { idemDelivery, idemStatus, type CallLineFate, type CallRef, type CallStateLine, type CallStateName, type DeliveryFact, type DeliveryState, type RunCallLookup, type StatusFact, type StatusState } from './onsen-client.ts'
+import { queueDetails, queueItem, type ObservationQueue, type QueueItem } from './onsen-queue.ts'
 import type { Row } from './lanes-state.ts'
 
 type Now = () => number
@@ -46,7 +47,7 @@ export class DeliveryFacts {
   private later = new Map<string, { chat: string; id: string; by: string; at: string; detail?: Record<string, unknown>; turn?: TurnFields; stopMs: number }>()
   /** Joey's messages taken in and not yet into a turn (lanes off: the queued count). session: handed to the session (in_session), sessionAt when;
    *  turn: into a turn (seen, or WO-162's turnBegan for the count alone) */
-  private open = new Map<string, { at: number; session: boolean; turn: boolean; sessionAt?: number }>()
+  private open = new Map<string, { at: number; session: boolean; turn: boolean; sessionAt?: number; item: QueueItem | null }>()
   /** onSeen (WO-145, the ✍ reaction): every `seen` report (WO-165: the message entered a turn; in_session never calls it), for each message of it
    *  (an album: every item), the recipient named; a repeat too (the caller keeps its own once) */
   /** changed (WO-162): the queued count may have changed (a message taken in, written into the stream, into a turn, its turn ended): the status is
@@ -76,10 +77,14 @@ export class DeliveryFacts {
       } catch {}
     }
   }
-  delivered(chat: string, id: string | number, at?: string): void {
+  delivered(chat: string, id: string | number, at?: string, source?: { kind: string; from: string; text: string }): void {
     const s = String(id)
     this.emit(chat, s, 'delivered', undefined, at)
-    if (!this.open.has(k2(chat, s))) this.open.set(k2(chat, s), { at: this.now(), session: false, turn: false })
+    if (!this.open.has(k2(chat, s))) {
+      const now = this.now()
+      this.open.set(k2(chat, s), { at: now, session: false, turn: false,
+        item: source ? queueItem(source.kind, source.from, at ?? iso(now), source.text) : null })
+    }
     if (this.open.size > 2_000) this.open.delete(this.open.keys().next().value!)
     this.changed()
   }
@@ -149,11 +154,12 @@ export class DeliveryFacts {
   /** Joey's messages taken in by the daemon and not yet into a turn (mode seen: the main's transcript is read) / not yet handed to the session (mode
    *  in_session: no transcript to read); older than 6 h: dropped. WO-165 renamed the modes with the facts; the counts are what 'taken' / 'seen' were */
   /** WO-169 (the observation's queue): Joey's messages not yet handed into the session / handed in and not yet in a turn */
-  counts(): { pending: number; unread_by_member: number } {
+  counts(withItems = false): ObservationQueue {
     const old = this.now() - 6 * 3600_000
-    let pending = 0, unread = 0
-    for (const e of this.open.values()) { if (e.at < old) continue; if (!e.session) pending++; else if (!e.turn) unread++ }
-    return { pending, unread_by_member: unread }
+    const rows = [...this.open.values()].filter(e => e.at >= old && (!e.session || !e.turn))
+    const pending = rows.filter(e => !e.session).length
+    return { pending, unread_by_member: rows.length - pending,
+      ...(withItems ? queueDetails(rows, e => e.item?.at, e => e.item) : {}) }
   }
   queued(mode: 'seen' | 'in_session'): number {
     const old = this.now() - 6 * 3600_000

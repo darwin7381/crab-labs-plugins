@@ -21,6 +21,7 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, s
 import { join } from 'node:path'
 import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { StatusView } from './onsen-status.ts'
+import type { ObservationQueue } from './onsen-queue.ts'
 import type { AgentActivity, BackgroundAgentSummary } from './background-agents.ts'
 import type { PaneLook } from './pane-look.ts'
 import { runLogDir } from './run-log-dir.ts'
@@ -457,7 +458,7 @@ export type ObsSession = { id: string; kind: 'main' | 'lane'; thread_id: string 
   blockers: Blocker[]; last_turn: LastTurn | null }
 export type Observation = { connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
   main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null; agent_details?: AgentActivity[] } | null
-  queue: { pending: number | null; unread_by_member: number | null }; last_activity_at: string | null; reported_at: string
+  queue: ObservationQueue; last_activity_at: string | null; reported_at: string
   evidence: { source: 'classifier' | 'runtime'; confidence: number | null } }
 /** what the program knows beside statusOf's view and the screen, for the record and its observation */
 export type RecordFacts = {
@@ -481,7 +482,7 @@ export type RecordFacts = {
   turn_thread?: string | null
   last_turn?: LastTurn | null
   /** the main's queue: not yet handed into its conversation / handed in, not yet in a turn; null: not known */
-  queue?: { pending: number | null; unread_by_member: number | null } | null
+  queue?: ObservationQueue | null
   /** a lane's thread is a schedule's (its run's trigger is the schedule) */
   scheduleThread?: (thread: string) => boolean
   /** WO-180 (Chiron 04:42Z, 1): the duty officer watches the main's pane: every menu on it is the officer's first */
@@ -752,7 +753,7 @@ function observe(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, 
   const c = st?.counted_by_program
   return { presence, presence_reason, lifecycle, main_session_id: known ? mainId : null, sessions,
     background: c && presence === 'online' ? { agents: c.running_agents, shells: c.shells, tasks: c.background_tasks, monitors: c.monitors } : null,
-    queue: { pending: f.queue?.pending ?? null, unread_by_member: f.queue?.unread_by_member ?? null }, last_activity_at: prog.last_activity_at ?? null,
+    queue: { oldest_at: null, items: null, pending: null, unread_by_member: null, ...f.queue }, last_activity_at: prog.last_activity_at ?? null,
     reported_at: isoMs(now), evidence: v ? { source: v.by === 'jev' ? 'classifier' : 'runtime', confidence: v.p } : { source: 'runtime', confidence: null } }
 }
 /** 1.59.36: how long Claude Code's session file must have said idle before a working screen no longer holds the main busy (SCREEN_REGISTRY_GRACE_MS,
