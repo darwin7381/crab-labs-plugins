@@ -52,7 +52,7 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
   const obs = raw.observation ?? status.observation ?? status
   reduced ||= raw.reduced === true || [raw.access,raw.scope,raw.visibility,raw.view].some(v => v === 'reduced' || v === 'peer') || raw.full === false
   const sessions = list(obs.sessions), main = sessions.find(s => s.kind === 'main')
-  const state = clean(status.state ?? raw.state ?? (obs.presence === 'offline' ? 'offline' : obs.rollup?.activity ?? main?.activity)) ?? 'unknown'
+  const state = clean(obs.presence === 'offline' ? 'offline' : status.state ?? raw.state ?? obs.rollup?.activity ?? main?.activity) ?? 'unknown'
   const v = raw.verdict ?? status.verdict ?? obs.verdict ?? detail.verdict
   const kind = kindOf(v?.kind ?? v), since = stamp(v?.since ?? raw.verdict_since ?? status.since ?? main?.activity_since)
   const verdict = kind ? { kind, since, level: kind === 'walled' ? 1 : ['idle','working'].includes(kind) ? 0 : 2,

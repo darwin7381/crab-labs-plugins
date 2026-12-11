@@ -148,6 +148,10 @@ Running multiple bots = multiple daemons + multiple plists + multiple ports. cla
 
 ## Observability
 
+`agent-watch wait <member> --until offline` ends when the member reports going offline or goes 90 seconds without a report. Use `offline:N` to change the threshold. A member that has never reported matches immediately. `stuck:N` also matches silence after the longer of N and 90 seconds. The output names the condition that woke the wait and exits with code 0.
+
+The connector forwards `GET /v1/watch/wait?who=<member>&until=offline[:N]`. An offline hit carries `{hit: {member, cond: "offline", at, last_reported_at}}` and is available to peers. The connector checks snapshots for silence when the server returns 400 for this condition. A missing wait endpoint (404) uses snapshots for all conditions.
+
 - `$TELEGRAM_STATE_DIR/server.log` — structured log with boot info, MCP session lifecycle, heartbeats every 30s, polling errors, exit reasons.
 - `$TELEGRAM_STATE_DIR/launchd.{out,err}.log` — raw launchd capture (mainly for catching startup failures before our logger initializes).
 - `$TELEGRAM_STATE_DIR/bot.lock` — advisory lock holding the pid of the active daemon.

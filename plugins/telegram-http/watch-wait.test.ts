@@ -56,6 +56,79 @@ test('member-level conditions in --mine apply only to an owner of watched work, 
   expect(hit(card('idle','self','idle'),'done')).toBeNull()
 })
 
+test('offline uses the last report or an explicit offline state, including a reduced peer and a member who never reported', () => {
+  const peer = (seconds: number | null, fields = {}) => memberView({ agent: 'peer', reported_s_ago: seconds, state: 'idle', ...fields }, epoch, false, true)
+  const check = (seconds: number | null, rule: string, fields = {}) => evaluateWait(peer(seconds, fields), undefined, conditions(rule), epoch, 'self', false)
+  expect(conditions('offline')[0]?.seconds).toBe(90)
+  expect(check(89, 'offline')).toBeNull()
+  expect(check(90, 'offline')).toEqual({ member: 'peer', cond: 'offline', text: '最後回報 15:58（1 分前）' })
+  expect(check(3, 'offline:3')?.cond).toBe('offline')
+  expect(check(0, 'stuck:300', { observation: { presence: 'offline' } })?.cond).toBe('offline')
+  expect(check(null, 'offline')?.text).toBe('從未回報')
+  expect(check(89, 'stuck:10')).toBeNull()
+  expect(check(90, 'stuck:10')?.cond).toBe('offline')
+  expect(check(119, 'stuck')).toBeNull()
+  expect(check(120, 'stuck')?.cond).toBe('offline')
+  expect(evaluateWait(peer(null), undefined, conditions('offline'), epoch, 'self', true)).toBeNull()
+})
+
+test('a member can stop reporting mid-wait, including when the old server accepts stuck but rejects offline', async () => {
+  for (const [rule, status, threshold] of [['offline:12', 404, 12], ['stuck:3', 400, 90], ['stuck', 400, 120]] as const) {
+    let now = epoch
+    const polls: string[] = []
+    const watch = new Watch({ ...base, now: () => now, request: async (_, path) => {
+      if (path.startsWith('/v1/watch/wait')) {
+        const q = new URL(path, 'http://127.0.0.1').searchParams.get('until')!
+        polls.push(q)
+        return q.includes('offline') ? { status, json: {} } : ok({ hit: null })
+      }
+      // Last heartbeat at t=10s. Re-reading this member does not reset its report clock.
+      return ok({ members: [{ agent: 'peer', state: 'busy', reported_s_ago: Math.max(0, (now - epoch) / 1000 - 10) }] })
+    } })
+    const result = await waitForWatch(watch, { who: 'peer' }, rule, 180, undefined, ticking(ms => { now += ms }))
+    expect(result).toEqual({ code: 0, text: 'offline　peer　最後回報 16:00（' + Math.floor(threshold / 60) + ' 分前）' })
+    expect(now - epoch).toBe((10 + threshold) * 1000)
+    expect(polls[0]).toBe(rule.startsWith('stuck') ? rule + ',offline:' + threshold : rule)
+  }
+})
+
+test('a 400 for offline wakes a never-reporting peer immediately; other conditions still use upstream edges', async () => {
+  let now = epoch, never = true
+  const polls: string[] = []
+  const watch = new Watch({ ...base, now: () => now, request: async (_, path) => {
+    if (!path.startsWith('/v1/watch/wait')) return ok({ members: [{ id: 'peer', state: 'idle', reported_s_ago: never ? null : 1 }] })
+    const q = new URL(path, 'http://127.0.0.1').searchParams.get('until')!
+    polls.push(q)
+    return q.includes('offline') ? { status: 400, json: {} } : ok({ hit: { member: 'peer', cond: 'done' } })
+  } })
+  const wait = (rule: string) => waitForWatch(watch, { who: 'peer' }, rule, 25, undefined, ticking(ms => { now += ms }))
+  expect(await wait('offline')).toEqual({ code: 0, text: 'offline　peer　從未回報' })
+  expect(now).toBe(epoch)
+  never = false
+  expect(await wait('done,stuck')).toEqual({ code: 0, text: 'done　peer' })
+  expect(polls).toEqual(['offline', 'done,stuck,offline:120', 'done,stuck'])
+})
+
+test('native offline hits are available to peers and use the report time carried by the hit', async () => {
+  for (const rule of ['offline:120','stuck']) {
+    const watch = new Watch({ ...base, now: () => epoch, request: async (_, path) => {
+      if (!path.startsWith('/v1/watch/wait')) return ok({ members: [{ id: 'peer', reported_s_ago: 1 }] })
+      expect(new URL(path, 'http://127.0.0.1').searchParams.get('until')).toContain('offline:120')
+      return ok({ data: { hit: { member: 'peer', cond: 'offline', at: iso(epoch), last_reported_at: iso(epoch - 120_000),
+        row: 'private', text: 'private' } } })
+    } })
+    expect(await waitForWatch(watch, { who: 'peer' }, rule, 5)).toEqual({ code: 0, text: 'offline　peer　最後回報 15:58（2 分前）' })
+  }
+})
+
+test('a named member omitted from later snapshots wakes a fallback wait at its last report plus the threshold', async () => {
+  let now = epoch
+  const watch = new Watch({ ...base, now: () => now, request: async (_, path) => path.startsWith('/v1/watch/wait')
+    ? { status: 400, json: {} } : ok({ members: now === epoch ? [{ id: 'peer', reported_s_ago: 0 }] : [] }) })
+  const result = await waitForWatch(watch, { who: 'peer' }, 'offline:15', 120, undefined, ticking(ms => { now += ms }))
+  expect(result.code).toBe(0); expect(now - epoch).toBe(15_000)
+})
+
 test('two-second local read wins while a runner long poll is still open and cancels it', async () => {
   let now = epoch, polled = 0, cancelled = 0
   const watch = new Watch({ ...base, now: () => now, children: () => ({ running: Number(now === epoch), children: [row(now === epoch ? 'running' : 'finished')], read_at: iso(now), truncated: false }) as any,

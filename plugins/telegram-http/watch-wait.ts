@@ -1,15 +1,17 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import { hhmmTaipei } from './usage-wall.ts'
 import { Watch, WatchError, parseWatch, type WatchRequest } from './watch-tool.ts'
 import { age, clean, memberLine, rowLine, shellCoverage, unknownLine, type WatchMember, type WatchRow } from './watch-view.ts'
 
-export type WaitCondition = { kind: 'done' | 'idle' | 'stuck' | 'changed' | 'quiet'; seconds: number }
+const OFFLINE_SECONDS = 90
+export type WaitCondition = { kind: 'done' | 'idle' | 'stuck' | 'offline' | 'changed' | 'quiet'; seconds: number }
 export function conditions(value: string | null): WaitCondition[] {
   return (value ?? '').split(',').map(word => {
-    const match = /^(done|idle|stuck|changed|quiet)(?::(\d+))?$/.exec(word.trim())
+    const match = /^(done|idle|stuck|offline|changed|quiet)(?::(\d+))?$/.exec(word.trim())
     if (!match || match[2] && ['done','changed'].includes(match[1]!) || match[1] === 'quiet' && !match[2]) {
-      throw new WatchError('until 請填 done、idle[:秒]、stuck[:秒]、changed 或 quiet:秒，可以逗號並列。')
+      throw new WatchError('until 請填 done、idle[:秒]、stuck[:秒]、offline[:秒]、changed 或 quiet:秒，可以逗號並列。')
     }
-    const seconds = Number(match[2] ?? (match[1] === 'stuck' ? 120 : 0))
+    const seconds = Number(match[2] ?? (match[1] === 'stuck' ? 120 : match[1] === 'offline' ? OFFLINE_SECONDS : 0))
     if (!Number.isSafeInteger(seconds)) throw new WatchError('等待秒數超出範圍。')
     return { kind: match[1] as WaitCondition['kind'], seconds }
   })
@@ -23,6 +25,12 @@ export function timeoutSeconds(value: string | null) {
 }
 
 type Hit = { member: string; cond: string; row?: string | null; text?: string | null }
+const silenceSeconds = (c: WaitCondition) => c.kind === 'offline' ? c.seconds : c.kind === 'stuck' ? Math.max(c.seconds, OFFLINE_SECONDS) : Infinity
+function offlineHit(member: string, reported: unknown, now: number): Hit {
+  const at = typeof reported === 'string' ? Date.parse(reported) : NaN
+  return { member, cond: 'offline', text: Number.isFinite(at)
+    ? `最後回報 ${hhmmTaipei(at)}（${Math.max(0, Math.floor((now - at) / 60_000))} 分前）` : '從未回報' }
+}
 const terminal = (state: string) => ['finished','ended','stopped','done','completed','succeeded','failed','cancelled'].includes(state)
 const idle = (m: WatchMember) => m.state === 'idle' && !m.running && !m.shells && !m.monitors && !m.tasks && !m.shells_scanning
   && !m.rows.some(r => ['unknown','running','busy','paused','stuck','walled'].includes(r.state))
@@ -37,10 +45,14 @@ function mineLines(m: WatchMember, self: string, now: number): string[] {
 
 /** done and changed need an edge since this wait began. A previously finished row cannot wake a new wait. */
 export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, conds: WaitCondition[], now: number, self: string, mine: boolean): Hit | null {
-  if (m.stale && m.id !== self) return null
   const rows = liveRows(m,self,mine)
   const watchingMember = !mine || rows.length > 0
-  for (const { kind,seconds } of conds) {
+  const reportAge = age(m.reported_at, now)
+  for (const condition of conds) {
+    const { kind, seconds } = condition
+    if (watchingMember && (kind === 'offline' || kind === 'stuck') &&
+        (m.state === 'offline' || reportAge === null || reportAge >= silenceSeconds(condition))) return offlineHit(m.id, m.reported_at, now)
+    if (m.id !== self && (reportAge === null || reportAge > 60)) continue
     const hit = (row?: WatchRow): Hit => ({ member: m.id, cond: kind, row: row?.id, text: kind === 'done' ? row?.last_text : null })
     switch (kind) {
       case 'done': {
@@ -72,7 +84,7 @@ export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, 
 const hitLine = (hit: Hit) => [hit.cond,hit.member + (hit.row ? '／' + hit.row : ''), hit.text].filter(Boolean).join('　')
 type Pause = (ms: number, signal: AbortSignal) => Promise<void>
 const pause: Pause = (ms,signal) => delay(ms,undefined,{signal})
-type Poll = { type: 'poll'; hit?: Hit; fallback?: boolean } | { type: 'snapshot' | 'final'; members: WatchMember[] }
+type Poll = { type: 'poll'; hit?: Hit; fallback?: 'offline' | 'all' } | { type: 'snapshot' | 'final'; members: WatchMember[] }
 
 /** Keep the upstream long poll alive across local ticks. Bound the final state read by the same deadline. */
 export async function waitForWatch(watch: Watch, args: Record<string,unknown>, until: string | null, timeout: number,
@@ -87,8 +99,8 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
   signal.addEventListener('abort',stop,{ once: true })
   try {
     const latest = new Map<string,WatchMember>()
-    const check = (m: WatchMember) => {
-      const found = evaluateWait(m,latest.get(m.id),conds,watch.now(),self,mine)
+    const check = (m: WatchMember, rules = conds) => {
+      const found = evaluateWait(m,latest.get(m.id),rules,watch.now(),self,mine)
       latest.set(m.id,m)
       return found && { code: 0, text: hitLine(found) }
     }
@@ -124,7 +136,23 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
     let nextLocal = local ? watch.now() + 2000 : Infinity
     const upstream = first.upstream && (remote.length > 0 || mine)
     let nextRemote = upstream ? watch.now() : Infinity
-    let fallback = false, pending: Promise<Poll> | undefined, lastPollEnd = 0
+    const silence = Math.min(...conds.map(silenceSeconds))
+    const offline: WaitCondition[] = Number.isFinite(silence) ? [{ kind: 'offline', seconds: silence }] : []
+    // Spell out stuck's silence threshold so a server with the old meaning of stuck
+    // either handles offline or explicitly declines it, even for existing callers.
+    let wireUntil = until!
+    if (offline.length && !conds.some(c => c.kind === 'offline' && c.seconds <= silence)) wireUntil += ',offline:' + silence
+    let localRules: WaitCondition[] = [], nextSnapshot = Infinity
+    let pending: Promise<Poll> | undefined, snapshot: Promise<Poll> | undefined, lastPollEnd = 0
+    const nextSnapshotAt = () => {
+      const now = watch.now()
+      let at = now + 10_000
+      for (const m of latest.values()) {
+        const due = m.reported_at ? Date.parse(m.reported_at) + silence * 1000 : Infinity
+        if (m.id !== self && due > now) at = Math.min(at, due)
+      }
+      return at
+    }
     // Start the last status read before the deadline. An unresponsive server cannot extend a wait.
     const finalAt = upstream ? Math.max(started,end - 1000) : Infinity
     let finalStarted = false, finalRead: Promise<Poll> | undefined
@@ -133,18 +161,25 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       return { type, members: s.members.filter(m => m.id !== self) }
     }
     const longPoll = async (seconds: number): Promise<Poll> => {
-      const q = new URLSearchParams({ until: until!, timeout: String(seconds) })
+      const q = new URLSearchParams({ until: wireUntil, timeout: String(seconds) })
       if (mine && r.who) q.set('who', Array.isArray(r.who) ? r.who.join(',') : r.who)
       if (!mine && remote.length) q.set('who',remote.join(','))
       if (mine) q.set('mine','1')
       const response = await watch.d.request!('GET','/v1/watch/wait?' + q,undefined,(seconds+1)*1000,controller.signal)
-      if (response?.status === 404 || mine && response?.status === 400) return { type: 'poll', fallback: true }
+      if (response?.status === 404) return { type: 'poll', fallback: 'all' }
+      if (response?.status === 400) return { type: 'poll', fallback: wireUntil.includes('offline') ? 'offline' : 'all' }
       if (response?.status !== 200) throw new WatchError('無法向 Onsen 等候成員回報。',503)
       const data = response.json?.data ?? response.json, h = data?.hit
       if (!h) return { type: 'poll' }
       const member = clean(h.member,120), cond = clean(h.cond,60), row = clean(typeof h.row === 'string' ? h.row : h.row?.id,128)
-      if (!member || !cond || !conds.some(c => c.kind === cond.split(':')[0]) || (!mine && !remote.includes(member))) return { type: 'poll' }
+      if (!member || !cond || (!mine && !remote.includes(member))) return { type: 'poll' }
       const watched = latest.get(member)
+      if (cond === 'offline' && offline.length) {
+        const when = typeof h.at === 'string' ? Date.parse(h.at) : NaN
+        return { type: 'poll', hit: offlineHit(member, h.last_reported_at === undefined ? watched?.reported_at ?? null : h.last_reported_at,
+          Number.isFinite(when) ? when : watch.now()) }
+      }
+      if (!conds.some(c => c.kind === cond.split(':')[0])) return { type: 'poll' }
       // The server scopes mine to the caller, including a job that began and ended
       // entirely between snapshots. A fresh member listing cannot validate that edge.
       if (mine && !row && ['done','quiet'].includes(cond.split(':')[0]!)) return { type: 'poll' }
@@ -159,43 +194,55 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       if (!pending && now >= nextRemote) {
         const seconds = Math.min(25,Math.ceil((end-now)/1000))
         lastPollEnd = now + seconds * 1000
-        pending = fallback ? refresh() : longPoll(seconds)
+        pending = longPoll(seconds)
       }
+      if (!snapshot && now >= nextSnapshot && now < finalAt) snapshot = refresh()
       if (!finalStarted && now >= finalAt) {
         finalStarted = true
         finalRead = refresh('final').catch(() => ({ type: 'final', members: [] }))
       }
-      const wake = Math.min(end,nextLocal,pending ? Infinity : nextRemote,finalStarted ? Infinity : finalAt)
+      const wake = Math.min(end,nextLocal,pending ? Infinity : nextRemote,snapshot || finalStarted ? Infinity : nextSnapshot,finalStarted ? Infinity : finalAt)
       const timer = new AbortController(), tickSignal = AbortSignal.any([controller.signal,timer.signal])
       let event: Poll | undefined
       try {
         const tick = sleep(Math.max(0,wake-watch.now()),tickSignal).then(() => undefined)
-        event = await Promise.race([tick,...(pending ? [pending] : []),...(finalRead ? [finalRead] : [])])
+        event = await Promise.race([tick,...(pending ? [pending] : []),...(snapshot ? [snapshot] : []),...(finalRead ? [finalRead] : [])])
       } finally { timer.abort() }
       if (!event) continue
-      if (event.type === 'final') {
-        finalRead = undefined
+      if (event.type !== 'poll') {
+        if (event.type === 'final') finalRead = undefined
+        else snapshot = undefined
         for (const m of event.members) {
-          if (fallback) { const hit = check(m); if (hit) return hit }
-          else latest.set(m.id,m)
+          const hit = check(m, localRules)
+          if (hit) return hit
         }
+        // Older rosters may omit a silent member. Its last known report still
+        // dates the silence. A disappearing --mine job alone cannot speak for its host.
+        if (localRules.length && offline.length && !mine) {
+          const present = new Set(event.members.map(m => m.id))
+          for (const m of latest.values()) if (m.id !== self && !present.has(m.id)) {
+            const hit = check(m, offline); if (hit) return hit
+          }
+        }
+        if (localRules.length) nextSnapshot = nextSnapshotAt()
         continue
       }
       pending = undefined
-      if (event.type === 'snapshot') {
-        for (const m of event.members) { const hit = check(m); if (hit) return hit }
-        nextRemote = watch.now() + 10_000
-      } else if (event.type === 'poll') {
-        if (event.hit) return { code: 0, text: hitLine(event.hit) }
-        if (event.fallback) {
-          fallback = true
-          for (const m of latest.values()) if (m.id !== self) { const hit = check(m); if (hit) return hit }
-          nextRemote = Math.min(end,watch.now() + 10_000)
-        } else nextRemote = Math.max(lastPollEnd,watch.now())
-      }
+      if (event.hit) return { code: 0, text: hitLine(event.hit) }
+      if (event.fallback) {
+        localRules = event.fallback === 'all' ? conds : offline
+        // Keep the server's done/changed edges when only offline was refused.
+        wireUntil = event.fallback === 'all' ? '' : until!.split(',').filter(c => !c.trim().startsWith('offline')).join(',')
+        nextRemote = wireUntil ? watch.now() : Infinity
+        for (const m of latest.values()) if (m.id !== self) { const hit = check(m, localRules); if (hit) return hit }
+        nextSnapshot = nextSnapshotAt()
+      } else nextRemote = Math.max(lastPollEnd,watch.now())
     }
     // Read at the deadline as well: a completion between polls wins over timeout.
     if (local) { const hit = check(watch.localMember()); if (hit) return hit }
+    if (localRules.length && offline.length) for (const m of latest.values()) if (m.id !== self) {
+      const hit = check(m, offline); if (hit) return hit
+    }
     const lines = [...latest.values()].flatMap(m => {
       m.age_s = age(m.reported_at,watch.now())
       m.stale = m.age_s === null || m.age_s > 60

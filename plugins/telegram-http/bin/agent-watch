@@ -13,7 +13,8 @@ HELP = """agent-watch [名字 …] [--mine] [--detail] [--minutes N] [--target �
 agent-watch wait <名字 … | --mine> --until 條件[,條件…] [--timeout 20m]
 
 名字接受代號、顯示名稱、暱稱與唯一前綴。--port 可覆寫 TELEGRAM_HTTP_PORT。
-等待條件有 done、idle[:秒]、stuck[:秒]（預設 120）、changed、quiet:秒。
+等待條件有 done、idle[:秒]、stuck[:秒]（預設 120）、offline[:秒]（預設 90）、changed、quiet:秒。
+成員回報離線或逾時未回報就符合 offline。stuck 也會在成員離線時結束，未回報門檻取指定秒數與 90 秒中較長的。
 結束碼 0 已取得結果，2 等候逾時，3 名字未辨認，4 無法使用常駐程式。
 
   agent-watch 大師 iris --detail
