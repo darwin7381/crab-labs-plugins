@@ -39,6 +39,10 @@ test('an item of unknown origin or arrival keeps the counts and reports unknown 
   facts.delivered('chat', 1)
   const unknown = { pending: 1, unread_by_member: 0, oldest_at: null, items: null }
   expect(facts.counts(true)).toEqual(unknown)
+  facts.delivered('chat', 3, at(0), { kind: 'peer_call', from: 'chief', text: '請看' })
+  expect(facts.counts(true, { supervisor: 'chief', withPriorityCounts: true })).toEqual({
+    ...unknown, pending: 2, from_owner: 0, from_supervisor: 1 })
+  facts.seen('chat', 3, 'main')
   facts.seen('chat', 1, 'main')
   facts.delivered('chat', 2, 'yesterday', { kind: 'joey_tg', from: 'joey', text: 'hi' })
   expect(facts.counts(true)).toEqual(unknown)

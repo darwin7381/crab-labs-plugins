@@ -39,10 +39,9 @@ export function queueItem(kind: unknown, from: unknown, at: string, text: unknow
 export function queueDetails<T extends { kind: unknown; from: unknown; at: unknown }>(rows: readonly (T | null)[],
   describe: (row: T, at: string) => QueueItem | null, priority: QueuePriority = {}): QueueDetails {
   let oldest: { at: string; ms: number } | undefined
-  let from_owner = 0, from_supervisor = 0, knownSenders = true
+  let from_owner = 0, from_supervisor = 0
   const dated: { row: T; at: string; ms: number; rank: number }[] = []
   for (const row of rows) {
-    if (!row || typeof row.from !== 'string' || !row.from) knownSenders = false
     if (!row) continue
     const rank = queueRank(row, priority.supervisor)
     if (rank === 0) from_owner++
@@ -52,7 +51,7 @@ export function queueDetails<T extends { kind: unknown; from: unknown; at: unkno
     if (!oldest || oldest.ms > ms) oldest = { at, ms }
     dated.push({ row, at, ms, rank })
   }
-  const totals = priority.withPriorityCounts && knownSenders ? { from_owner, from_supervisor } : {}
+  const totals = priority.withPriorityCounts ? { from_owner, from_supervisor } : {}
   if (dated.length !== rows.length) return { oldest_at: null, items: null, ...totals }
   dated.sort((a, b) => a.rank - b.rank || a.ms - b.ms)
   const items: QueueItem[] = []
