@@ -173,6 +173,8 @@ export class Watch {
     const children = this.d.children()
     if (children) {
       m.rows = [...children.children.map(r => watchRow(r,m.id,now)), ...m.rows.filter(r => r.kind === 'job')]
+      m.shells_scanning = !!children.shells_scanning
+      m.shells_history_limited = !!children.shells_history_limited
       m.running = children.running
     }
     return m
@@ -299,6 +301,7 @@ export class Watch {
       if (m.id === self) {
         const own = this.own(now)
         m.rows = [...own.rows.filter(row => row.kind !== 'job'),...m.rows.filter(row => row.kind === 'job')]
+        m.shells_scanning = own.shells_scanning; m.shells_history_limited = own.shells_history_limited
         if (own.running !== null) m.running = own.running
       }
       this.handles.assign(m.id,m.rows)

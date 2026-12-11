@@ -100,12 +100,15 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
         if (os && !sameStart(os, match.procStart)) alive = false
       }
       let since = match?.startedAt
-      if (alive && since == null) {
+      if (alive) {
         if (launch?.pid !== pid || launch.sid !== sid) launch = { pid, sid, at: launchedAt(pid) }
-        since = launch.at ?? undefined
+        since ??= launch.at ?? undefined
       }
       const path = hook?.transcript_path
-      return { dir: typeof path === 'string' && isAbsolute(path) && path.endsWith('.jsonl') ? dirname(path) : dir, session_id: sid, alive, since }
+      const processSince = alive ? launch?.at ?? since : undefined
+      const sameProcess = processSince == null ? undefined : pid + '/' + processSince
+      const previous = processSince == null ? undefined : lanes.__journal()?.mainTranscripts(pid, processSince)
+      return { processKey: sameProcess, processSince, previous, dir: typeof path === 'string' && isAbsolute(path) && path.endsWith('.jsonl') ? dirname(path) : dir, session_id: sid, alive, since }
     },
     lanes: () => {
       const table = lanes.LANES_ON && lanes.__lanesState()?.lanes

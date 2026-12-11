@@ -333,3 +333,16 @@ test('a pending peek can actually expire or finish on a later watch without open
   state = 'pending'; await watch.call(args); state = 'done'
   expect(await watch.call(args)).toContain('themis／main'); expect(posts).toBe(2)
 })
+
+test('screen shell and monitor counts distinguish partial details and an unfinished cold scan', async () => {
+  const watch = new Watch({ agent: 'self', transcript: () => null,
+    localStatus: () => ({ background: { shells: 2, monitors: 3 } }),
+    children: () => ({ running: 0, shells_scanning: true, shells_history_limited: true,
+      children: [{ id: 's', kind: 'shell', state: 'running' } as any], truncated: false, read_at: new Date().toISOString() }) })
+  const text = await watch.call({ who: 'self' })
+  expect(text).toContain('背景指令 2（1 個有明細）'); expect(text).toContain('監看 3')
+  expect(text).toContain('背景指令讀取中'); expect(text).toContain('64 MB')
+  watch.d.localStatus = () => ({ background: { shells: 1, monitors: 0 } })
+  const equal = await watch.call({ who: 'self' })
+  expect(equal).toContain('背景指令 1'); expect(equal).not.toContain('個有明細'); expect(equal).not.toContain('監看')
+})

@@ -1,11 +1,9 @@
-import { closeSync, constants, fstatSync, openSync, statSync } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs'
 import { basename, isAbsolute } from 'node:path'
 import { fileId, taskReturns, textOf, TranscriptHistory, type TaskReturn } from './background-agent-history.ts'
 import { toolWhat } from './children-transcript.ts'
 import type { Child } from './children-view.ts'
-import { TRANSCRIPT_TAIL_BYTES } from './liveness.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
-import { linesBack } from './transcript-lines.ts'
 
 type Launch = { kind: 'launch'; tool: string; title: string | null; at: string }
 type Receipt = { kind: 'receipt'; tool: string; id: string; file: string }
@@ -15,9 +13,28 @@ type Shell = { launch: Launch; file: string; end?: End; ownerEnd?: End }
 const receipt = /^Command running in background with ID:\s*([\w-]+)\.\s*Output is being written to:\s*([^\r\n\0]+)/
 
 class ShellHistory extends TranscriptHistory<ShellEvent> {
+  readonly returns = new Map<string, End>()
   readonly shells = new Map<string, Shell>()
   private pending = new Map<string, Launch>()
   private early = new Map<string, End>()
+
+  recordLine(text: string, sid: string): void {
+    if (lifecycle.test(text) || (this.pending.size && text.includes('"tool_result"') &&
+        [...this.pending.keys()].some(id => text.includes(JSON.stringify(id))))) {
+      try { this.record(JSON.parse(text), sid) } catch { /* malformed transcript row */ }
+      return
+    }
+    // A neutral row can be a later fork's parent. Keep its envelope links without
+    // decoding its message, command or output. Escaped text cannot supply a key.
+    const uuid = /(?<!\\)"uuid"\s*:\s*"([\w-]+)"/.exec(text)?.[1]
+    if (!uuid) return
+    const parent = /(?<!\\)"parentUuid"\s*:\s*(?:null|"([\w-]+)")/.exec(text)
+    this.record({ uuid, parentUuid: parent ? parent[1] ?? null : undefined,
+      sessionId: /(?<!\\)"sessionId"\s*:\s*"([\w-]+)"/.exec(text)?.[1],
+      type: /(?<!\\)"type"\s*:\s*"(assistant|user)"/.exec(text)?.[1],
+      isCompactSummary: text.includes('"compact_boundary"') || /"isCompactSummary"\s*:\s*true/.test(text),
+      isSidechain: /"isSidechain"\s*:\s*true/.test(text), isVisibleInTranscriptOnly: /"isVisibleInTranscriptOnly"\s*:\s*true/.test(text) }, sid)
+  }
 
   protected *eventsOf(row: any): Generator<ShellEvent> {
     const content = row.message?.content, at = row.timestamp
@@ -47,6 +64,8 @@ class ShellHistory extends TranscriptHistory<ShellEvent> {
     else if (e.kind === 'end') {
       let used = false
       for (const id of e.ids) {
+        this.returns.set(id, e.end)
+        used = true
         const shell = this.shells.get(id)
         if (shell && !shell.end) { shell.end = e.end; used = true }
         else if (!shell && this.pending.size) { this.early.set(id, e.end); used = true }
@@ -65,34 +84,96 @@ class ShellHistory extends TranscriptHistory<ShellEvent> {
     return true
   }
 
-  protected reset(): void { this.shells.clear(); this.pending.clear(); this.early.clear() }
+  protected reset(): void { this.shells.clear(); this.pending.clear(); this.early.clear(); this.returns.clear() }
 }
 
-export type ShellOwner = { parent: string; session_id: string; transcript: string; alive: boolean; since?: number | null; ended_at?: string }
-type Cursor = { owner: ShellOwner; history: ShellHistory; ino: number; size: number; mtime: number; next: number; readTo: number; gone: number | null }
+export type ShellOwner = { parent: string; session_id: string; transcript: string; alive: boolean; since?: number | null; ended_at?: string; processKey?: string }
+const BLOCK = 32 * 1024, MAX_LINE = 256 * 1024
+export const SHELL_READ_BYTES = 2 * 1024 * 1024, SHELL_UNKNOWN_BYTES = 64 * 1024 * 1024
+type ReadAt = (fd: number, buf: Buffer, offset: number, length: number, position: number) => number
+type Budget = { bytes: number; until: number; readAt: ReadAt; clock: () => number }
+type Cursor = { owner: ShellOwner; history: ShellHistory; ino: number; size: number; mtime: number; next: number;
+  seek?: { low: number; high: number; since: number }; partial: Buffer; discard: boolean; limited: boolean; gone: number | null }
+const empty = Buffer.alloc(0)
 
-function update(owner: ShellOwner, prev?: Cursor): Cursor | undefined {
+function block(fd: number, pos: number, size: number, budget: Budget): Buffer {
+  const length = Math.min(BLOCK, size - pos, budget.bytes)
+  const buf = Buffer.allocUnsafe(length)
+  const n = budget.readAt(fd, buf, 0, length, pos)
+  budget.bytes -= length
+  return buf.subarray(0, n)
+}
+
+// Probe complete rows in timestamp order. The low bound is always a known line start.
+// If a probe hits a giant row or a gap in timestamps, drain from the last proven bound.
+function seekStart(fd: number, c: Cursor, budget: Budget): void {
+  const seek = c.seek!
+  if (seek.high - seek.low > 2 * BLOCK) {
+    const mid = Math.floor((seek.low + seek.high) / 2)
+    const buf = block(fd, mid, seek.high, budget)
+    let begin = buf.indexOf(10) + 1
+    while (begin > 0) {
+      const end = buf.indexOf(10, begin)
+      if (end < 0) break
+      const line = buf.toString('utf8', begin, end)
+      if (line.includes('"timestamp"')) {
+        try {
+          const t = Date.parse(JSON.parse(line).timestamp)
+          if (Number.isFinite(t)) {
+            if (t < seek.since) seek.low = mid + begin
+            else seek.high = mid + begin
+            return
+          }
+        } catch { /* malformed probe row */ }
+      }
+      begin = end + 1
+    }
+  }
+  c.next = seek.low
+  delete c.seek
+}
+
+const lifecycle = /run_in_background|Command running in background|<task-notification>/
+function consume(c: Cursor, bytes: Buffer): void {
+  let start = 0
+  while (start < bytes.length) {
+    const nl = bytes.indexOf(10, start), part = bytes.subarray(start, nl < 0 ? bytes.length : nl)
+    if (c.partial.length + part.length > MAX_LINE) { c.discard = true; c.partial = empty }
+    if (!c.discard) {
+      const line = c.partial.length ? Buffer.concat([c.partial, part]) : part
+      if (nl < 0) c.partial = line
+      else {
+        c.history.recordLine(line.toString('utf8'), c.owner.session_id)
+      }
+    }
+    if (nl < 0) break
+    c.partial = empty; c.discard = false; start = nl + 1
+  }
+}
+
+function update(owner: ShellOwner, cutoff: number, budget: Budget, prev?: Cursor): Cursor | undefined {
   let fd: number | undefined
   try {
     fd = openSync(owner.transcript, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const st = fstatSync(fd)
     if (!st.isFile()) return prev
     let c = prev
-    if (!c || c.ino !== st.ino || st.size < c.size || (st.size === c.size && st.mtimeMs !== c.mtime)) {
-      c = { owner, history: new ShellHistory(true), ino: st.ino, size: -1, mtime: 0,
-        next: Math.max(0, st.size - TRANSCRIPT_TAIL_BYTES), readTo: -1, gone: null }
+    if (!c || c.ino !== st.ino || st.size < c.size || (st.size === c.size && st.mtimeMs !== c.mtime)
+        || (c.limited && owner.since != null && c.owner.since == null)) {
+      const next = owner.since == null ? Math.max(0, st.size - SHELL_UNKNOWN_BYTES) : 0
+      c = { owner, history: new ShellHistory(true), ino: st.ino, size: st.size, mtime: st.mtimeMs,
+        next, limited: next > 0, discard: next > 0, partial: empty, gone: null,
+        // Also keep recently-ended launches immediately before a process restart.
+        seek: owner.since == null ? undefined : { low: 0, high: st.size, since: Math.min(owner.since, cutoff) } }
     }
-    if (c.readTo === st.size) return c
-    // Cold start at the tail; while attached, advance from the last complete line. A burst spanning
-    // several windows is drained incrementally so its completion notices cannot fall through a gap.
-    const end = Math.min(st.size, c.next + TRANSCRIPT_TAIL_BYTES)
-    const rows = Array.from(linesBack(fd, end, c.next))
-    for (const row of rows.reverse()) {
-      try { c.history.record(JSON.parse(row.text), owner.session_id) } catch { /* one malformed line */ }
-      c.next = row.next
+    c.owner = owner; c.size = st.size; c.mtime = st.mtimeMs
+    while ((c.seek || c.next < st.size) && budget.bytes >= BLOCK && budget.clock() < budget.until) {
+      if (c.seek) { seekStart(fd, c, budget); continue }
+      const bytes = block(fd, c.next, st.size, budget)
+      if (!bytes.length) break
+      consume(c, bytes)
+      c.next += bytes.length
     }
-    if (!rows.length && end - c.next >= TRANSCRIPT_TAIL_BYTES) c.next = end // oversized line
-    c.readTo = end; c.size = st.size; c.mtime = st.mtimeMs
     return c
   } catch { return prev } finally { if (fd !== undefined) closeSync(fd) }
 }
@@ -102,27 +183,48 @@ function lastOutput(path: string): string | null {
 }
 
 export class ChildShells {
+  constructor(private readonly readAt: ReadAt = readSync, private readonly clock = () => performance.now()) {}
+  scanning = false
+  historyLimited = false
+  private turn = 0
   private cursors = new Map<string, Cursor>()
 
   read(owners: ShellOwner[], now: number, cutoff: number): Child[] {
     const current = new Map(owners.filter(o => fileId(o.session_id) && isAbsolute(o.transcript)
       && basename(o.transcript) === o.session_id + '.jsonl').map(o => [o.transcript, o]))
+    const processes = new Set(owners.filter(o => o.alive && o.processKey).map(o => o.processKey))
     const children: Child[] = []
-    for (const path of new Set([...current.keys(), ...this.cursors.keys()])) {
+    this.scanning = false; this.historyLimited = false
+    const budget = { bytes: SHELL_READ_BYTES, until: this.clock() + 12, readAt: this.readAt, clock: this.clock }
+    const returns = new Map<string, Map<string, End>>()
+    const paths = [...new Set([...current.keys(), ...this.cursors.keys()])]
+    const first = this.turn++ % (paths.length || 1)
+    for (const path of [...paths.slice(first), ...paths.slice(0, first)]) {
       const previous = this.cursors.get(path)
-      const owner = current.get(path) ?? { ...previous!.owner, alive: false }
-      const c = update(owner, previous)
+      const owner = current.get(path) ?? { ...previous!.owner, alive: !!previous!.owner.processKey && processes.has(previous!.owner.processKey) }
+      const c = update(owner, cutoff, budget, previous)
       if (!c) continue
       c.gone = owner.alive ? null : c.gone ?? (isObservationTime(owner.ended_at) ? Date.parse(owner.ended_at) : previous ? now : c.mtime)
       c.owner = owner
       if (!current.has(path) && c.gone !== null && c.gone < cutoff) { this.cursors.delete(path); continue }
       this.cursors.set(path, c)
+      this.scanning ||= !!c.seek || c.next < c.size
+      this.historyLimited ||= c.limited
+      if (owner.processKey) {
+        const byId = returns.get(owner.processKey) ?? new Map<string, End>()
+        for (const [id, end] of c.history.returns) if (!byId.has(id) || end.at > byId.get(id)!.at) byId.set(id, end)
+        returns.set(owner.processKey, byId)
+      }
+    }
+    for (const c of this.cursors.values()) {
+      const owner = c.owner
       for (const [id, shell] of c.history.shells) {
         const { title, at } = shell.launch
         // A resumed session may have the same file and id but a different owning process.
         const gone = owner.since != null && Date.parse(at) < owner.since ? owner.since : c.gone
         if (!shell.end && !shell.ownerEnd && gone !== null) shell.ownerEnd = { state: 'ended', at: new Date(gone).toISOString() }
-        const end = shell.end ?? shell.ownerEnd
+        const delivered = owner.processKey ? returns.get(owner.processKey)?.get(id) : undefined
+        const end = shell.end ?? (delivered && delivered.at >= at ? delivered : undefined) ?? shell.ownerEnd
         if (end && Date.parse(end.at) < cutoff) { c.history.shells.delete(id); continue }
         children.push({ id, kind: 'shell', parent: owner.parent, depth: 1, title: title ?? '背景指令',
           title_source: title ? 'description' : 'none', agent_type: null, tokens: null, model: null,

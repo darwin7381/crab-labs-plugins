@@ -66,7 +66,8 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
   const age_s = age(reported,now)
   return { id, name: clean(raw.display_name,120) || id, state, state_since: stamp(status.since ?? main?.activity_since ?? since), verdict, since,
     reported_at: reported, age_s, stale: age_s === null || age_s > 60, reduced, rows,
-    running: reduced ? null : count(bg.agents) ?? (rows.length ? rows.filter(r => r.state === 'running' && r.kind !== 'job').length : null),
+    running: reduced ? null : count(bg.agents) ?? (rows.length ? rows.filter(r => r.state === 'running' && (r.kind === 'subagent' || r.kind === 'lane')).length : null),
+    shells_scanning: !reduced && raw.shells_scanning === true, shells_history_limited: !reduced && raw.shells_history_limited === true,
     shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors),
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
       items: (reduced ? [] : list(q.items)).map(i => ({ at: stamp(i.at), from: clean(i.from,120), kind: clean(i.kind,32), preview: clean(i.preview,80) }))
@@ -85,12 +86,16 @@ export const compareMembers = (a: WatchMember, b: WatchMember) => priority(a) - 
 const quietMark = (r: WatchRow) => r.state !== 'running' || r.quiet_s === null ? '' : r.quiet_s > watchSettings().quietRed ? '🔴' : r.quiet_s > watchSettings().quietWarn ? '🟡' : ''
 export function memberLine(m: WatchMember, now: number, detail = false) {
   const elapsed = age(m.since,now), oldest = age(m.queue.oldest_at,now)
+  const shellDetails = m.rows.filter(r => r.kind === 'shell' && r.state === 'running').length
   const name = m.name === m.id ? m.id : m.name + '（' + m.id + '）'
   const verdict = m.verdict ? verdicts[m.verdict.kind] : label(m.state) + '（沒有判定）'
   const issues = m.rows.filter(r => quietMark(r) === '🔴' || r.state === 'stuck' || r.state === 'stopped').length
   return [[walled(m) ? '' : problem(m) ? '🔴 ' : '· ', name].join('') + '　' + (detail && m.verdict && !walled(m) && label(m.state) !== verdict ? label(m.state) + '／' : '') + verdict,
     elapsed === null ? null : time(m.since) + ' 起（' + duration(elapsed) + '）', m.verdict?.evidence,
     m.reduced ? null : '子 agent ' + (m.running ?? '—') + ' 執行／' + (m.running === null && !m.rows.length ? '—' : issues) + ' 異常',
+    m.shells ? '背景指令 ' + m.shells + (shellDetails < m.shells ? '（' + shellDetails + ' 個有明細）' : '') : null,
+    m.monitors ? '監看 ' + m.monitors : null, m.shells_scanning ? '背景指令讀取中' : null,
+    m.shells_history_limited ? '背景指令只涵蓋最近 64 MB 的紀錄' : null,
     '佇列 ' + (m.queue.pending ?? '—') + (oldest === null ? '' : '（最早 ' + duration(oldest) + '前）'),
     m.age_s === null ? '（沒有回報時間）' : m.stale ? '（' + Math.floor(m.age_s / 60) + ' 分鐘沒回報）' : duration(m.age_s) + '前回報'].filter(Boolean).join('　')
 }

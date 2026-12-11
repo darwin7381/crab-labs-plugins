@@ -28,11 +28,11 @@ export type Child = {
   last_text: string | null
 }
 
-export type ChildrenView = { running: number; running_jobs?: number; running_shells?: number; children: Child[]; truncated: boolean; read_at: string }
+export type ChildrenView = { running: number; running_jobs?: number; running_shells?: number; shells_scanning?: boolean; shells_history_limited?: boolean; children: Child[]; truncated: boolean; read_at: string }
 export const CHILDREN_RECENT_MS = 30 * 60_000
 const LIMIT = 60
 
-export type MainOwner = { dir: string; session_id: string; alive: boolean; since?: number | null }
+export type MainOwner = { processKey?: string; processSince?: number; previous?: {session_id: string; transcript: string}[]; dir: string; session_id: string; alive: boolean; since?: number | null }
 type Item = { from?: string; text?: string }
 export type ChildLane = {
   id: string; kind: string; session_id: string; transcript: string; title?: string; topic_name?: string
@@ -315,7 +315,10 @@ export class ChildrenReader {
       const owners: ShellOwner[] = []
       if (knownMain) {
         scan(join(main.dir, main.session_id, 'subagents'), 'main', main.alive, main.since)
-        owners.push({ ...main, parent: 'main', transcript: join(main.dir, main.session_id + '.jsonl') })
+        for (const old of main.previous ?? []) {
+          if (old.session_id !== main.session_id && dirname(old.transcript) === main.dir) owners.push({ ...main, ...old, since: main.processSince ?? main.since, parent: 'main' })
+        }
+        owners.push({ ...main, since: main.processSince ?? main.since, parent: 'main', transcript: join(main.dir, main.session_id + '.jsonl') })
       }
       // One malformed lane row is left out; it does not empty the view (the main's own sub-agents are above).
       const allLanes = this.sources.lanes().filter(l => l && typeof l.id === 'string' && typeof l.transcript === 'string'
@@ -345,14 +348,14 @@ export class ChildrenReader {
         children.push(...readCodexJobs(jobs.stateRoot, jobs.workspace, laneBySession, cutoff))
       }
       children.push(...this.shells.read(owners, now, cutoff))
-      if (!knownMain && !children.length) return null
+      if (!knownMain && !children.length && !this.shells.scanning && !this.shells.historyLimited) return null
       children.sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running')
         || (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id.localeCompare(b.id))
       this.work = children.filter(c => c.kind === 'job' || c.kind === 'shell')
       const running = children.filter(c => c.state === 'running')
       return { running: running.filter(c => c.kind === 'subagent' || c.kind === 'lane').length,
         running_jobs: running.filter(c => c.kind === 'job').length, running_shells: running.filter(c => c.kind === 'shell').length,
-        children: children.slice(0, LIMIT),
+        shells_scanning: this.shells.scanning, shells_history_limited: this.shells.historyLimited, children: children.slice(0, LIMIT),
         truncated: children.length > LIMIT, read_at: new Date(now).toISOString() }
     } finally {
       this.sidecars.retain(metas)
