@@ -305,12 +305,14 @@ export class Watch {
       this.handles.assign(m.id,m.rows)
     }
     const mine: WatchRow[] = []
+    let mineCoverage: Snapshot['mineCoverage']
     if (r.mine) {
       const own = members.find(m => m.id === self) ?? this.localMember()
+      mineCoverage = { shells_scanning: own.shells_scanning, shells_history_limited: own.shells_history_limited }
       mine.push(...own.rows.filter(row => !row.for || row.for === self))
       for (const m of members) if (m.id !== self) mine.push(...m.rows.filter(row => row.for === self))
     }
-    return { members: members.sort(compareMembers), mine, unknown, roster, upstream }
+    return { members: members.sort(compareMembers), mine, mineCoverage, unknown, roster, upstream }
   }
 
   async reply(args: Record<string,unknown>, caller = 'cli') {

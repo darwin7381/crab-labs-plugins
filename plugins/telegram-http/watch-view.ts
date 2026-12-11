@@ -81,7 +81,11 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
 }
 export type WatchMember = ReturnType<typeof memberView>
 export type UnknownName = { asked: string; close: string[] }
-export type Snapshot = { members: WatchMember[]; mine: WatchRow[]; unknown: UnknownName[] }
+type ShellCoverage = Pick<WatchMember, 'shells_scanning' | 'shells_history_limited'>
+export function shellCoverage(m?: ShellCoverage): string {
+  return [m?.shells_scanning && '背景指令讀取中', m?.shells_history_limited && '背景指令只涵蓋最近 64 MB 的紀錄'].filter(Boolean).join('　')
+}
+export type Snapshot = { mineCoverage?: ShellCoverage; members: WatchMember[]; mine: WatchRow[]; unknown: UnknownName[] }
 export const walled = (m: WatchMember) => m.verdict?.kind === 'walled' || !m.verdict && m.state === 'walled'
 export const problem = (m: WatchMember) => m.verdict?.level === 2 || m.stale
 const priority = (m: WatchMember) => walled(m) ? 2 : problem(m) ? 0 : 1
@@ -97,8 +101,7 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
     elapsed === null ? null : time(m.since) + ' 起（' + duration(elapsed) + '）', m.verdict?.evidence,
     m.reduced ? null : '子 agent ' + (m.running ?? '—') + ' 執行／' + (m.running === null && !m.rows.length ? '—' : issues) + ' 異常',
     m.shells ? '背景指令 ' + m.shells + (shellDetails < m.shells ? '（' + shellDetails + ' 個有明細）' : '') : null,
-    m.monitors ? '監看 ' + m.monitors : null, m.shells_scanning ? '背景指令讀取中' : null,
-    m.shells_history_limited ? '背景指令只涵蓋最近 64 MB 的紀錄' : null,
+    m.monitors ? '監看 ' + m.monitors : null, shellCoverage(m),
     '佇列 ' + (m.queue.pending ?? '—') + (oldest === null ? '' : '（最早 ' + duration(oldest) + '前）'),
     m.age_s === null ? '（沒有回報時間）' : m.stale ? '（' + Math.floor(m.age_s / 60) + ' 分鐘沒回報）' : duration(m.age_s) + '前回報'].filter(Boolean).join('　')
 }
@@ -130,7 +133,7 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
   const total = s.members.length, walls = s.members.filter(walled).length, bad = s.members.filter(m => !walled(m) && problem(m)).length
   const ages = s.members.flatMap(m => m.age_s === null ? [] : [m.age_s])
   const oldest = ages.length ? '資料最舊 ' + duration(Math.max(...ages)) + '前' : '資料時間未明'
-  add(opts.mine ? '自己交辦 ' + s.mine.length + ' 件' : total + ' 位：' + bad + ' 位要看、' + walls + ' 位額度受限、' + (total - walls - bad) + ' 位正常' + (total ? '；' + oldest : ''))
+  add(opts.mine ? ['自己交辦 ' + s.mine.length + ' 件', shellCoverage(s.mineCoverage)].filter(Boolean).join('　') : total + ' 位：' + bad + ' 位要看、' + walls + ' 位額度受限、' + (total - walls - bad) + ' 位正常' + (total ? '；' + oldest : ''))
   for (const u of s.unknown) add(unknownLine(u))
   for (const m of s.members) {
     const out: WatchMember = { ...m, rows: [], queue: { ...m.queue, items: [] }, history: [], steps: null, work: null, note: null }

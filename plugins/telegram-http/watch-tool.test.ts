@@ -342,6 +342,8 @@ test('screen shell and monitor counts distinguish partial details and an unfinis
   const text = await watch.call({ who: 'self' })
   expect(text).toContain('背景指令 2（1 個有明細）'); expect(text).toContain('監看 3')
   expect(text).toContain('背景指令讀取中'); expect(text).toContain('64 MB')
+  const mine = await watch.call({ mine: true })
+  expect(mine).toContain('背景指令讀取中'); expect(mine).toContain('64 MB')
   watch.d.localStatus = () => ({ background: { shells: 1, monitors: 0 } })
   const equal = await watch.call({ who: 'self' })
   expect(equal).toContain('背景指令 1'); expect(equal).not.toContain('個有明細'); expect(equal).not.toContain('監看')

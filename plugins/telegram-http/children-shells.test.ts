@@ -114,6 +114,12 @@ test('a launch 20 MiB before the tail survives cold start; seeking and draining 
   } while (reader.scanning && calls < 60)
   expect(calls).toBeGreaterThan(1); expect(calls).toBeLessThan(18)
   expect(rows).toMatchObject([{ id: 'long-running', state: 'running' }])
+  // A recently restarted process has no reason to drain the previous process's 20 MiB,
+  // even when that other process was working within the display window.
+  bytes = 0
+  reader = new ChildShells((fd, buf, off, len, pos) => { bytes += len; return readSync(fd, buf, off, len, pos) }, () => 0)
+  read([{ ...o, since: Date.parse(last) + 1 }])
+  expect(reader.scanning).toBe(false); expect(bytes).toBeLessThan(1024 * 1024)
   let tick = 0; bytes = 0
   reader = new ChildShells((fd, buf, off, len, pos) => { bytes += len; return readSync(fd, buf, off, len, pos) }, () => tick++ * 5)
   read([o])
@@ -161,3 +167,22 @@ test('a fork from a neutral row retracts the launch on the abandoned branch', ()
   add({ type: 'assistant', uuid: 'fork', parentUuid: 'neutral', message: { content: [] } })
   expect(read().map(c => c.id)).toEqual(['one'])
 })
+
+for (const finalRow of [{ type: 'assistant', message: { content: [], stop_reason: 'end_turn' } }, { type: 'system', subtype: 'turn_duration' }]) {
+  test('the real Bash receipt separates the output pathname from its instructions and ends turn-bound work on ' + finalRow.type, () => {
+    out = join(root, 'output with spaces.output')
+    writeFileSync(out, output); utimesSync(out, new Date(last), new Date(last))
+    const result = (tool: string, id: string, notice: string) => {
+      const r = receipt(tool, id)
+      r.message.content[0]!.content[0]!.text += '. ' + notice
+      return r
+    }
+    add(use('bounded', 'one turn'), result('bounded', 's1', 'If it exits while you are still working you will be notified, but it is terminated when you give your final response and no notification can follow that — so do not end your turn to wait for it.'),
+      use('persistent', 'more than one turn'), result('persistent', 's2', 'You will be notified when it completes, even after your final response.'))
+    expect(read().map(c => [c.state, c.last_activity_at])).toEqual([['running',last],['running',last]])
+    add({ ...finalRow, timestamp: end })
+    expect(read().map(c => [c.id,c.state,c.ended_at])).toEqual([['s1','ended',end],['s2','running',null]])
+    add(notice('s1','completed'))
+    expect(read()[0]?.state).toBe('finished')
+  })
+}

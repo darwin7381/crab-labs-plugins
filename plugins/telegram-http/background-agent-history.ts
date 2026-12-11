@@ -103,6 +103,10 @@ export abstract class TranscriptHistory<E> {
     this.tip = parent
   }
 
+  protected tracks(row: any): boolean {
+    return row.type === 'assistant' || row.type === 'user' || (row.type === 'attachment' && row.attachment?.type === 'queued_command')
+  }
+
   record(row: any, sid: string): void {
     if (!row || row.isSidechain || (row.sessionId ?? row.session_id ?? sid) !== sid) return
     const linked = typeof row.uuid === 'string'
@@ -117,8 +121,7 @@ export abstract class TranscriptHistory<E> {
       // explicit root retracts its observed launches; an unknown predecessor cannot do so.
       else if (!compact && (!this.partial || parentId == null)) parent = null
     }
-    const message = row.type === 'assistant' || row.type === 'user' || (row.type === 'attachment' && row.attachment?.type === 'queued_command')
-    if (!message || row.isVisibleInTranscriptOnly || compact) {
+    if (!this.tracks(row) || row.isVisibleInTranscriptOnly || compact) {
       if (linked) this.at.set(row.uuid, parent)
       return
     }

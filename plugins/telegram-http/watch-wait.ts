@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { Watch, WatchError, parseWatch, type WatchRequest } from './watch-tool.ts'
-import { age, clean, memberLine, rowLine, unknownLine, type WatchMember, type WatchRow } from './watch-view.ts'
+import { age, clean, memberLine, rowLine, shellCoverage, unknownLine, type WatchMember, type WatchRow } from './watch-view.ts'
 
 export type WaitCondition = { kind: 'done' | 'idle' | 'stuck' | 'changed' | 'quiet'; seconds: number }
 export function conditions(value: string | null): WaitCondition[] {
@@ -25,8 +25,15 @@ export function timeoutSeconds(value: string | null) {
 type Hit = { member: string; cond: string; row?: string | null; text?: string | null }
 const terminal = (state: string) => ['finished','ended','stopped','done','completed','succeeded','failed','cancelled'].includes(state)
 const idle = (m: WatchMember) => (m.state === 'idle' || m.verdict?.kind === 'idle' && m.state === 'unknown')
-  && !m.running && !m.shells && !m.monitors && !m.rows.some(r => r.state === 'running')
+  && !m.running && !m.shells && !m.monitors && !m.shells_scanning && !m.rows.some(r => r.state === 'running')
 const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.filter(r => r.for ? r.for === self : m.id === self) : m.rows
+
+function mineLines(m: WatchMember, self: string, now: number): string[] {
+  const lines = liveRows(m,self,true).map(row => m.id + '　' + rowLine(row,now))
+  const coverage = shellCoverage(m)
+  if (coverage) lines.push(m.id + '　' + coverage)
+  return lines
+}
 
 /** done and changed need an edge since this wait began. A previously finished row cannot wake a new wait. */
 export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, conds: WaitCondition[], now: number, self: string, mine: boolean): Hit | null {
@@ -101,7 +108,7 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
           const hit = check(watch.localMember())
           if (hit) return hit
           if (watch.now() >= end) {
-            const lines = liveRows(latest.get(self)!,self,true).map(row => self + '　' + rowLine(row,watch.now()))
+            const lines = mineLines(latest.get(self)!,self,watch.now())
             return { code: 2, text: lines.join('\n') || '自己交辦的工作：無。' }
           }
         }
@@ -192,7 +199,7 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
     const lines = [...latest.values()].flatMap(m => {
       m.age_s = age(m.reported_at,watch.now())
       m.stale = m.age_s === null || m.age_s > 60
-      return mine ? liveRows(m,self,true).map(row => m.id + '　' + rowLine(row,watch.now())) : [memberLine(m,watch.now())]
+      return mine ? mineLines(m,self,watch.now()) : [memberLine(m,watch.now())]
     })
     return { code: 2, text: lines.join('\n') || '自己交辦的工作：無。' }
   } finally { controller.abort(); signal.removeEventListener('abort',stop) }

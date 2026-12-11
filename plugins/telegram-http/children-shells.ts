@@ -6,21 +6,28 @@ import type { Child } from './children-view.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
 
 type Launch = { kind: 'launch'; tool: string; title: string | null; at: string }
-type Receipt = { kind: 'receipt'; tool: string; id: string; file: string }
+type Receipt = { kind: 'receipt'; tool: string; id: string; file: string; turnBound: boolean }
 type End = { at: string; state: TaskReturn['state'] }
-type ShellEvent = Launch | Receipt | { kind: 'discard'; tool: string } | { kind: 'end'; ids: string[]; end: End }
-type Shell = { launch: Launch; file: string; end?: End; ownerEnd?: End }
+type ShellEvent = Launch | Receipt | { kind: 'turn-end'; at: string } | { kind: 'discard'; tool: string } | { kind: 'end'; ids: string[]; end: End }
+type Shell = { launch: Launch; file: string; end?: End; turnEnd?: End; ownerEnd?: End }
 const receipt = /^Command running in background with ID:\s*([\w-]+)\.\s*Output is being written to:\s*([^\r\n\0]+)/
+
+// Claude Code 2.1.322 appends delivery instructions to the same line after the output pathname.
+const turnBoundNotice = 'If it exits while you are still working you will be notified, but it is terminated when you give your final response'
 
 class ShellHistory extends TranscriptHistory<ShellEvent> {
   readonly returns = new Map<string, End>()
   readonly shells = new Map<string, Shell>()
   private pending = new Map<string, Launch>()
   private early = new Map<string, End>()
+  private turnBound = new Set<string>()
+
+  protected tracks(row: any): boolean { return super.tracks(row) || row.type === 'system' && row.subtype === 'turn_duration' }
 
   recordLine(text: string, sid: string): void {
-    if (lifecycle.test(text) || (this.pending.size && text.includes('"tool_result"') &&
-        [...this.pending.keys()].some(id => text.includes(JSON.stringify(id))))) {
+    const receiptPending = this.pending.size && text.includes('"tool_result"') &&
+      [...text.matchAll(/"tool_use_id"\s*:\s*"([\w-]+)"/g)].some(m => this.pending.has(m[1]!))
+    if (lifecycle.test(text) || receiptPending || this.turnBound.size && /"end_turn"|"turn_duration"/.test(text)) {
       try { this.record(JSON.parse(text), sid) } catch { /* malformed transcript row */ }
       return
     }
@@ -49,21 +56,36 @@ class ShellHistory extends TranscriptHistory<ShellEvent> {
       for (const b of content) {
         if (b?.type !== 'tool_result' || !this.pending.has(b.tool_use_id)) continue
         const match = !b.is_error && receipt.exec(textOf(b.content).trimStart())
-        const file = match && match[2]!.trim()
-        if (file && isAbsolute(file)) yield { kind: 'receipt', tool: b.tool_use_id, id: match[1]!, file }
+        const tail = match && match[2]!.trim()
+        // Task output paths end in .output. Older receipts can end directly at the path.
+        // Other punctuation and spaces inside a path belong to its name.
+        const pathEnd = tail && /\.output\.(?=\s|$)/.exec(tail)
+        const file = tail && (pathEnd ? tail.slice(0, pathEnd.index + '.output'.length) : tail.replace(/\.(?:$| (?=(?:If |You |To |No |Use ))[\s\S]*$)/, ''))
+        if (file && isAbsolute(file)) yield { kind: 'receipt', tool: b.tool_use_id, id: match[1]!, file,
+          turnBound: tail.slice(file.length).trimStart().startsWith('. ' + turnBoundNotice) }
         else yield { kind: 'discard', tool: b.tool_use_id }
       }
     }
     if (isObservationTime(at)) {
+      if ((row.type === 'assistant' && !row.isApiErrorMessage && row.message?.stop_reason === 'end_turn') ||
+          (row.type === 'system' && row.subtype === 'turn_duration')) yield { kind: 'turn-end', at }
       for (const n of taskReturns(row)) yield { kind: 'end', ids: n.ids, end: { state: n.state, at } }
     }
   }
 
   protected apply(e: ShellEvent): boolean {
     if (e.kind === 'launch') this.pending.set(e.tool, e)
-    else if (e.kind === 'end') {
+    else if (e.kind === 'turn-end') {
+      if (!this.turnBound.size) return false
+      for (const id of this.turnBound) {
+        const shell = this.shells.get(id)
+        if (shell && e.at >= shell.launch.at) shell.turnEnd = { state: 'ended', at: e.at }
+      }
+      this.turnBound.clear()
+    } else if (e.kind === 'end') {
       let used = false
       for (const id of e.ids) {
+        this.turnBound.delete(id)
         this.returns.set(id, e.end)
         used = true
         const shell = this.shells.get(id)
@@ -76,6 +98,7 @@ class ShellHistory extends TranscriptHistory<ShellEvent> {
       if (!launch) return false
       if (e.kind === 'receipt' && !this.shells.has(e.id)) {
         this.shells.set(e.id, { launch, file: e.file, end: this.early.get(e.id) })
+        if (e.turnBound && !this.early.has(e.id)) this.turnBound.add(e.id)
         this.early.delete(e.id)
       }
       this.pending.delete(e.tool)
@@ -84,7 +107,7 @@ class ShellHistory extends TranscriptHistory<ShellEvent> {
     return true
   }
 
-  protected reset(): void { this.shells.clear(); this.pending.clear(); this.early.clear(); this.returns.clear() }
+  protected reset(): void { this.shells.clear(); this.pending.clear(); this.early.clear(); this.returns.clear(); this.turnBound.clear() }
 }
 
 export type ShellOwner = { parent: string; session_id: string; transcript: string; alive: boolean; since?: number | null; ended_at?: string; processKey?: string }
@@ -105,7 +128,7 @@ function block(fd: number, pos: number, size: number, budget: Budget): Buffer {
 }
 
 // Probe complete rows in timestamp order. The low bound is always a known line start.
-// If a probe hits a giant row or a gap in timestamps, drain from the last proven bound.
+// An undated probe moves the upper bound left; only a verified older timestamp advances the start.
 function seekStart(fd: number, c: Cursor, budget: Budget): void {
   const seek = c.seek!
   if (seek.high - seek.low > 2 * BLOCK) {
@@ -121,13 +144,15 @@ function seekStart(fd: number, c: Cursor, budget: Budget): void {
           const t = Date.parse(JSON.parse(line).timestamp)
           if (Number.isFinite(t)) {
             if (t < seek.since) seek.low = mid + begin
-            else seek.high = mid + begin
+            else seek.high = mid
             return
           }
         } catch { /* malformed probe row */ }
       }
       begin = end + 1
     }
+    seek.high = mid
+    return
   }
   c.next = seek.low
   delete c.seek
@@ -151,7 +176,7 @@ function consume(c: Cursor, bytes: Buffer): void {
   }
 }
 
-function update(owner: ShellOwner, cutoff: number, budget: Budget, prev?: Cursor): Cursor | undefined {
+function update(owner: ShellOwner, budget: Budget, prev?: Cursor): Cursor | undefined {
   let fd: number | undefined
   try {
     fd = openSync(owner.transcript, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -162,9 +187,8 @@ function update(owner: ShellOwner, cutoff: number, budget: Budget, prev?: Cursor
         || (c.limited && owner.since != null && c.owner.since == null)) {
       const next = owner.since == null ? Math.max(0, st.size - SHELL_UNKNOWN_BYTES) : 0
       c = { owner, history: new ShellHistory(true), ino: st.ino, size: st.size, mtime: st.mtimeMs,
-        next, limited: next > 0, discard: next > 0, partial: empty, gone: null,
-        // Also keep recently-ended launches immediately before a process restart.
-        seek: owner.since == null ? undefined : { low: 0, high: st.size, since: Math.min(owner.since, cutoff) } }
+        next: Math.max(0, next - 1), limited: next > 0, discard: next > 0, partial: empty, gone: null,
+        seek: owner.since == null ? undefined : { low: 0, high: st.size, since: owner.since } }
     }
     c.owner = owner; c.size = st.size; c.mtime = st.mtimeMs
     while ((c.seek || c.next < st.size) && budget.bytes >= BLOCK && budget.clock() < budget.until) {
@@ -202,7 +226,7 @@ export class ChildShells {
     for (const path of [...paths.slice(first), ...paths.slice(0, first)]) {
       const previous = this.cursors.get(path)
       const owner = current.get(path) ?? { ...previous!.owner, alive: !!previous!.owner.processKey && processes.has(previous!.owner.processKey) }
-      const c = update(owner, cutoff, budget, previous)
+      const c = update(owner, budget, previous)
       if (!c) continue
       c.gone = owner.alive ? null : c.gone ?? (isObservationTime(owner.ended_at) ? Date.parse(owner.ended_at) : previous ? now : c.mtime)
       c.owner = owner
@@ -224,7 +248,7 @@ export class ChildShells {
         const gone = owner.since != null && Date.parse(at) < owner.since ? owner.since : c.gone
         if (!shell.end && !shell.ownerEnd && gone !== null) shell.ownerEnd = { state: 'ended', at: new Date(gone).toISOString() }
         const delivered = owner.processKey ? returns.get(owner.processKey)?.get(id) : undefined
-        const end = shell.end ?? (delivered && delivered.at >= at ? delivered : undefined) ?? shell.ownerEnd
+        const end = shell.end ?? (delivered && delivered.at >= at ? delivered : undefined) ?? shell.turnEnd ?? shell.ownerEnd
         if (end && Date.parse(end.at) < cutoff) { c.history.shells.delete(id); continue }
         children.push({ id, kind: 'shell', parent: owner.parent, depth: 1, title: title ?? '背景指令',
           title_source: title ? 'description' : 'none', agent_type: null, tokens: null, model: null,
