@@ -154,6 +154,18 @@ test('mine: the workspace\'s own Codex jobs and background commands are listed w
   for (const v of ['核對佇列', 'Codex rescue：寫分析工具', '跑回測', '給 nestor 的']) expect(text).toContain(v)
   expect(text).not.toContain('給別人的')
 })
+test('a row keeps its short code when another call lists fewer of the member\'s rows', async () => {
+  const two = [child, { ...child, id: 'b9', title: '第二件' }]
+  let rows: any[] = two
+  const watch = new Watch({ ...options, children: () => ({ children: rows, running: rows.length, read_at: at(0), truncated: false }) as any })
+  const first = await watch.call({ who: 'nestor', detail: true })
+  expect(first).toContain('#1　核對佇列'); expect(first).toContain('#2　第二件')
+  rows = [two[0]]                                   // a view of the same member without the second row
+  await watch.call({ who: 'nestor', detail: true })
+  rows = [...two, { ...child, id: 'c3', title: '第三件' }]
+  const later = await watch.call({ who: 'nestor', detail: true })
+  expect(later).toContain('#1　核對佇列'); expect(later).toContain('#2　第二件'); expect(later).toContain('#3　第三件')
+})
 test('404 and a forbidden wildcard fall back to self; an unconnected daemon reads local children', async () => {
   const requests: string[] = []
   const watch = new Watch({ ...options, request: async (_,p) => {

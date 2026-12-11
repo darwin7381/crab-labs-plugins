@@ -101,18 +101,22 @@ function resolve(asked: string, roster: Roster): { id?: string; close: string[] 
   // nothing resembles it: say so, instead of listing members that have nothing to do with the name
   return { close: match(n => n[0]?.toLowerCase() === lower[0]).slice(0,5) }
 }
+/** #1, #2…: a row keeps its code for as long as it is being listed, and an hour after it was last seen. A call that shows only some of a
+ *  member's rows (a peer's view, mine, a wait's poll) must not renumber the rest: in the first real run the same two rows went from #2 #3
+ *  to #7 #8 between two commands, and `--target '#2'` would have pointed at nothing. A code is never given to another row. */
 class Handles {
-  private members = new Map<string, { next: number; ids: Map<string,number> }>()
-  assign(member: string, rows: WatchRow[]) {
+  private members = new Map<string, { next: number; ids: Map<string,{ n: number; seen: number }> }>()
+  assign(member: string, rows: WatchRow[], now = Date.now()) {
     let h = this.members.get(member)
     if (!h) this.members.set(member,h = { next: 1, ids: new Map() })
-    const live = new Set<string>()
     for (const row of rows) if (row.id) {
-      live.add(row.id)
-      if (!h.ids.has(row.id)) h.ids.set(row.id,h.next++)
-      row.handle = '#' + h.ids.get(row.id)
+      const known = h.ids.get(row.id) ?? { n: h.next++, seen: now }
+      known.seen = now
+      h.ids.set(row.id,known)
+      row.handle = '#' + known.n
     }
-    for (const id of h.ids.keys()) if (!live.has(id)) h.ids.delete(id)
+    for (const [id,known] of h.ids) if (now - known.seen > 3600_000) h.ids.delete(id)
+    while (h.ids.size > 500) h.ids.delete(h.ids.keys().next().value!)
   }
 }
 class Cursors {
@@ -179,7 +183,7 @@ export class Watch {
   }
   localMember() {
     const m = this.own(this.now())
-    this.handles.assign(m.id,m.rows)
+    this.handles.assign(m.id,m.rows,this.now())
     return m
   }
   async sessionLine(): Promise<string> {
@@ -301,7 +305,7 @@ export class Watch {
         m.rows = [...own.rows.filter(row => row.kind !== 'job'),...m.rows.filter(row => row.kind === 'job')]
         if (own.running !== null) m.running = own.running
       }
-      this.handles.assign(m.id,m.rows)
+      this.handles.assign(m.id,m.rows,this.now())
     }
     // mine = everything this agent launched: its own rows (a Codex job of its own workspace carries no `for`, or its own name) and the rows other
     // members report as done for it. Read on a real session: 11 Codex jobs of the workspace were missing here because only `for === self` counted.
