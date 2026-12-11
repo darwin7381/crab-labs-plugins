@@ -20,7 +20,8 @@ export function clipped(value: unknown, limit: number): string | null {
 
 function toolWhat(tool: string, input: any): string | null {
   switch (tool) {
-    case 'Read': case 'Edit': case 'Write': case 'NotebookEdit': return clipped(input?.file_path, 120)
+    case 'Read': case 'Edit': case 'Write': return clipped(input?.file_path, 120)
+    case 'NotebookEdit': return clipped(input?.notebook_path ?? input?.file_path, 120)   // its path field is notebook_path
     case 'Bash': case 'Agent': case 'Task': return clipped(input?.description, 120)
     case 'Grep': case 'Glob': return clipped(input?.pattern, 80)
     case 'WebSearch': return clipped(input?.query, 80)
@@ -67,7 +68,7 @@ function summarize(bytes: Buffer, offset: number): Summary & { relevant: boolean
       if (!since) continue
       if (end?.type === 'tool_use' && typeof end.id === 'string' && typeof end.name === 'string') {
         pending = end.id
-        result.doing = { kind: 'tool', tool: end.name, what: toolWhat(end.name, end.input), since }
+        result.doing = { kind: 'tool', tool: clipped(end.name, 120) ?? 'tool', what: toolWhat(end.name, end.input), since }
       } else if (end?.type === 'thinking' || end?.type === 'text') {
         result.doing = { kind: end.type === 'thinking' ? 'thinking' : 'writing', since }
       }
