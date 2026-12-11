@@ -140,6 +140,20 @@ test('the work line labels its parts, is absent when the block is empty, and lon
   expect(empty).not.toContain('工作　')
   expect(empty.split('\n').some(l => l.trim() === '工作')).toBe(false)
 })
+test('mine: the workspace\'s own Codex jobs and background commands are listed with its sub-agents; a runner\'s job for someone else is not', async () => {
+  const job = { id: 'task-1', kind: 'job', title: 'Codex rescue：寫分析工具', parent: 'main', state: 'running', started_at: at(60), last_activity_at: at(3),
+    doing: { kind: 'tool', tool: 'codex', what: 'verifying' } }
+  const shell = { id: 'b-1', kind: 'shell', title: '跑回測', parent: 'main', state: 'running', started_at: at(30), last_activity_at: at(1) }
+  const runner = { name: 'codex', status: { reported_at: at(2), background: { agent_details: [
+    { id: 'r1', kind: 'job', for: 'nestor', state: 'running', description: '給 nestor 的', last_activity_at: at(4) },
+    { id: 'r2', kind: 'job', for: 'iris', state: 'running', description: '給別人的', last_activity_at: at(4) }] } } }
+  const watch = new Watch({ ...options, children: () => ({ children: [child, job, shell], running: 1, read_at: at(0), truncated: false }) as any,
+    request: async (_,p) => p.startsWith('/v1/watch') ? missing : p.startsWith('/v1/members?') ? ok({ items: [runner] }) : { status: 403, json: {} } })
+  const text = await watch.call({ mine: true })
+  expect(text.split('\n')[0]).toBe('自己交辦 4 件')
+  for (const v of ['核對佇列', 'Codex rescue：寫分析工具', '跑回測', '給 nestor 的']) expect(text).toContain(v)
+  expect(text).not.toContain('給別人的')
+})
 test('404 and a forbidden wildcard fall back to self; an unconnected daemon reads local children', async () => {
   const requests: string[] = []
   const watch = new Watch({ ...options, request: async (_,p) => {

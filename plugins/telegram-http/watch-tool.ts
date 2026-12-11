@@ -303,7 +303,10 @@ export class Watch {
       }
       this.handles.assign(m.id,m.rows)
     }
-    const mine = r.mine ? [...(members.find(m => m.id === self) ?? this.localMember()).rows.filter(row => row.kind !== 'job'),...jobs] : []
+    // mine = everything this agent launched: its own rows (a Codex job of its own workspace carries no `for`, or its own name) and the rows other
+    // members report as done for it. Read on a real session: 11 Codex jobs of the workspace were missing here because only `for === self` counted.
+    const ownRows = (members.find(m => m.id === self) ?? this.localMember()).rows.filter(row => row.kind !== 'job' || !row.for || row.for === self)
+    const mine = r.mine ? [...ownRows,...jobs.filter(row => row.member !== self)] : []
     return { members: members.sort(compareMembers), mine, unknown, roster, upstream }
   }
 

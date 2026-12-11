@@ -8,7 +8,8 @@ import { redact } from './duty-officer.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
 import { pidAlive } from './onsen-status.ts'
 
-const MAX_JSON = 256 * 1024
+// the plugin keeps up to 50 jobs, each with its whole request (seen: 19 jobs = 94 KB on a trading desk workspace)
+const MAX_JSON = 2 * 1024 * 1024
 
 function smallJson(path: string): any {
   let fd: number | undefined
@@ -31,8 +32,17 @@ function logActivity(path: string): string | null {
   try { const st = lstatSync(path); return st.isFile() ? st.mtime.toISOString() : null } catch { return null }
 }
 
-function resultSummary(job: any): string | null {
-  return clipped(redact(job?.resultSummary ?? job?.result?.summary ?? job?.result), 300)
+const firstLine = (v: unknown): string | null => typeof v === 'string' ? v.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? null : null
+/** what was asked: the first line of the request's prompt. `summary` starts as the same text and is rewritten with the outcome when the job ends
+ *  (codex-companion's state on a Mac mini, 2026-12-12: request {cwd, model, effort, prompt, write, resumeLast, jobId}) */
+const asked = (job: any): string | null => firstLine(job?.request?.prompt)
+
+/** the outcome of a finished job: `summary` once it no longer repeats the request, else the first line of jobs/<id>.json's result.rawOutput
+ *  (the real file: result {rawOutput, reasoningSummary, status, threadId, touchedFiles}); the older guesses stay as fallbacks */
+function resultSummary(job: any, request: string | null): string | null {
+  const summary = typeof job?.summary === 'string' ? job.summary.trim() : ''
+  const outcome = summary && !(request && request.startsWith(summary.slice(0, 40))) ? summary : null
+  return clipped(redact(outcome ?? firstLine(job?.result?.rawOutput) ?? job?.resultSummary ?? job?.result?.summary ?? (typeof job?.result === 'string' ? job.result : null)), 300)
 }
 
 function workspaceState(stateRoot: string, root: string): string | null {
@@ -66,12 +76,14 @@ export function readCodexJobs(stateRoot: string, workspace: string, laneBySessio
     // stale logFile from a moved workspace cannot redirect the heartbeat to another job.
     const log = hasFiles ? logActivity(join(jobsDir, job.id + '.log')) : null
     const label = clipped(redact(job.kindLabel), 40) ?? 'job'
-    const summary = clipped(redact(job.summary), 60)
-    let result = state === 'finished' ? resultSummary(job) : null
+    const request = asked(job)
+    // the title is the request for the whole life of the job: `summary` alone turned into the outcome at the end, and the row changed its name
+    const summary = clipped(redact(request ?? job.summary), 60)
+    let result = state === 'finished' ? resultSummary(job, request) : null
     if (state === 'finished' && !result && hasFiles) {
       const detail = smallJson(join(jobsDir, job.id + '.json'))
       if (detail && (detail.workspaceRoot == null || detail.workspaceRoot === root) && (detail.id == null || detail.id === job.id)) {
-        result = resultSummary(detail)
+        result = resultSummary(detail, request)
       }
     }
     children.push({ id: job.id, kind: 'job', parent: laneBySession.get(job.sessionId) ?? 'main', depth: 1,

@@ -97,7 +97,9 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
 export function rowLine(r: WatchRow) {
   return [r.handle, r.title || r.id || '子 agent', r.title && r.id ? '[' + r.id + ']' : null, label(r.state), r.kind,
     r.parent ? '上層 ' + r.parent : null, r.model, r.started_at ? time(r.started_at) + ' 開始' : null,
-    [r.doing,r.what].filter(Boolean).join(' '), r.quiet_s === null ? null : quietMark(r) + '靜默 ' + r.quiet_s + ' 秒', r.last_text ? '結果 ' + r.last_text : null].filter(Boolean).join('　')
+    // a running row: how long it has been silent; one that is over: how long ago it stopped moving (「靜默 1,781 秒」 on a finished job read as a stall)
+    [r.doing,r.what].filter(Boolean).join(' '), r.quiet_s === null ? null : r.state === 'running' ? quietMark(r) + '靜默 ' + duration(r.quiet_s) : duration(r.quiet_s) + '前停',
+    r.last_text ? '結果 ' + r.last_text : null].filter(Boolean).join('　')
 }
 export function stepsText(member: string, value: Steps): string {
   const lines = [member + '／' + clean(value.target,128) + '　' + time(value.from) + '–' + time(value.to) + '（UTC+8）']

@@ -26,7 +26,7 @@ type Hit = { member: string; cond: string; row?: string | null; text?: string | 
 const terminal = (state: string) => ['finished','ended','stopped','done','completed','succeeded','failed','cancelled'].includes(state)
 const idle = (m: WatchMember) => m.state === 'idle' || m.verdict?.kind === 'idle' && m.state === 'unknown'
 const active = (m: WatchMember) => ['running','working','busy','waiting'].includes(m.state) || m.verdict?.kind === 'working'
-const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.filter(r => r.kind === 'job' ? r.for === self : m.id === self) : m.rows
+const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.filter(r => r.kind === 'job' && r.for ? r.for === self : m.id === self) : m.rows
 
 /** done and changed need an edge since this wait began. A previously finished row cannot wake a new wait. */
 export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, conds: WaitCondition[], now: number, self: string, mine: boolean): Hit | null {
