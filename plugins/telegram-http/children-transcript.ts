@@ -7,6 +7,7 @@ export type ChildDoing =
 
 const WIDE_TAIL = 512 * 1024
 const FIRST_LINE = 256 * 1024
+const READ_BUDGET = WIDE_TAIL + TRANSCRIPT_TAIL_BYTES
 type ReadAt = (fd: number, buf: Buffer, offset: number, length: number, position: number) => number
 
 export function clipped(value: unknown, limit: number): string | null {
@@ -91,23 +92,25 @@ export class ChildTranscripts {
     return buf
   }
 
-  private firstTimestamp(fd: number, st: Stats, tail: Buffer, start: number): string | null {
+  private firstTimestamp(fd: number, st: Stats, tail: Buffer, start: number): { at: string | null; bytesRead: number } {
     const limit = Math.min(st.size, FIRST_LINE + 1)
     const chunks: Buffer[] = []
+    let bytesRead = 0
     // On a small file the tail already contains the first line. On a large
     // one stop at its first newline, usually in the first 4 KiB.
     for (let pos = 0; pos < limit;) {
       const chunk = pos >= start ? tail.subarray(pos - start, limit - start)
         : this.range(fd, pos, Math.min(4096, limit - pos, start - pos))
+      if (pos < start) bytesRead += chunk.length
       const nl = chunk.indexOf(10)
       if (nl >= 0) {
         chunks.push(chunk.subarray(0, nl))
-        return timestamp(parse(Buffer.concat(chunks).toString('utf8'))?.timestamp)
+        return { at: timestamp(parse(Buffer.concat(chunks).toString('utf8'))?.timestamp), bytesRead }
       }
       chunks.push(chunk)
       pos += chunk.length
     }
-    return st.size > FIRST_LINE && st.birthtimeMs > 0 ? st.birthtime.toISOString() : null
+    return { at: st.size > FIRST_LINE && st.birthtimeMs > 0 ? st.birthtime.toISOString() : null, bytesRead }
   }
 
   read(path: string, st: Stats): Details {
@@ -120,16 +123,19 @@ export class ChildTranscripts {
       // Include the delimiter before the window so a row starting exactly at its boundary counts.
       let start = Math.max(0, st.size - TRANSCRIPT_TAIL_BYTES - 1)
       let bytes = this.range(fd, start, st.size - start)
+      const first = cached?.ino === st.ino && cached.size < st.size && cached.details.started_at
+        ? { at: cached.details.started_at, bytesRead: 0 } : this.firstTimestamp(fd, st, bytes, start)
       let summary = summarize(bytes, start)
       if (start && !summary.relevant) {
-        const wider = Math.max(0, st.size - WIDE_TAIL - 1)
+        // A long first row and a long tail can both need widening on a cold
+        // read. Share the total budget and never reread the initial tail.
+        const window = Math.min(WIDE_TAIL + 1, READ_BUDGET - first.bytesRead)
+        const wider = Math.max(0, st.size - window)
         bytes = Buffer.concat([this.range(fd, wider, start - wider), bytes])
         start = wider
         summary = summarize(bytes, start)
       }
-      const started_at = cached?.ino === st.ino && cached.size < st.size && cached.details.started_at
-        || this.firstTimestamp(fd, st, bytes, start)
-      const details = { started_at, model: summary.model, last_text: summary.last_text, doing: summary.doing }
+      const details = { started_at: first.at, model: summary.model, last_text: summary.last_text, doing: summary.doing }
       this.cache.set(path, { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, details })
       return details
     } finally { closeSync(fd) }
