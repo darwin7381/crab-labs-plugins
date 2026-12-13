@@ -8558,7 +8558,7 @@ export function mainToolDefs(): any[] {
     { name: 'peer_hold', description: '[lanes · main only] Put a peer agent on hold: ALL its events go to the ledger only (no lane, no reply, nothing woken) until the time runs out or the hold is lifted. Use it when you have decided not to answer an agent. The hold shows in the digest. minutes: how long; until_lifted: true to hold until it is lifted (peer_hold again with minutes 0, or Joey /lanes release <peer>).',
       inputSchema: { type: 'object', properties: { peer: { type: 'string', description: 'the agent name, e.g. cain' }, minutes: { type: 'number', description: 'minutes to hold; 0 lifts the hold' }, until_lifted: { type: 'boolean', description: 'true: hold until it is lifted' }, reason: { type: 'string', description: 'why (one line)' } }, required: ['peer', 'reason'] } },
     { name: 'commitment_reschedule', description: '[lanes · main only] Change the deadline of an open promise. Keep its id, record why and replace the reminder to Joey.',
-      inputSchema: { type: 'object', properties: { commitment_id: { type: 'string' }, due: { type: 'string', description: 'New ISO date and time, local if no zone is given' },
+      inputSchema: { type: 'object', properties: { commitment_id: { type: 'string' }, due: { type: 'string', description: 'New ISO date and time at least 1 minute ahead, local if no zone is given' },
         reason: { type: 'string', description: 'Why the deadline changed' } }, required: ['commitment_id', 'due', 'reason'] } },
     { name: 'commitment_done', description: '[lanes · main only] Mark a promise of yours done (the id commitment returned). A done promise is not rung for.',
       inputSchema: { type: 'object', properties: { commitment_id: { type: 'string' }, note: { type: 'string', description: 'what was done (one line, optional)' } }, required: ['commitment_id'] } },
@@ -8871,6 +8871,7 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
         const zoned = /(?:Z|[+-]\d\d:\d\d)$/i.test(iso)
         const dueMs = isObservationTime(zoned ? iso : iso + 'Z') ? parseLocal(iso) : NaN
         if (!reason || !Number.isFinite(dueMs)) return 'commitment_reschedule refused: supply a new ISO due time and a reason.'
+        if (dueMs < Date.now() + 60_000) return 'commitment_reschedule refused: choose a due time at least 1 minute in the future. The deadline is unchanged.'
         if (!id.startsWith('cm-') || c.owner !== 'main' || !c.to || !c.what) return 'commitment_reschedule refused: use the id returned by commitment.'
         const due = new Date(dueMs).toISOString()
         if (dueMs === c.due_at) return `commitment ${id} is already due ${due}.`
