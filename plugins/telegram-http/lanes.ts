@@ -60,6 +60,7 @@ import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previ
   type ThreadState, type ThreadView } from './lanes-threads.ts'
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import { cardNeedsNoReply, type DecisionDelivery } from './mail-events.ts'
+import { mailReadTime } from './mail-deadline.ts'
 import { asksForNoReply, peerReply, replyReason, type PeerReply } from './peer-reply.ts'
 import { FLEET_TOOLS, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
@@ -1738,6 +1739,8 @@ export type InEvent = {
   reply_to_id?: string; btcc_msg_id?: string; local_msg_id?: boolean; no_reply?: boolean; ask?: string
   /** Local outbound call key after validating the mail's reply link. */
   mail_call?: string
+  /** Read-by time is separate from a peer's request for an answer. */
+  mail_timing?: ReturnType<typeof mailReadTime>; sent_at?: string; sender_tz?: string
   reply_to_message_id?: string; message_thread_id?: string; reply_to_text?: string
   synthetic?: string
   /** WO-157: what the sender wrote as fields (never in the meta the session reads): the item's kind (an Onsen item's `kind`, WO-147 names) and how
@@ -1832,7 +1835,7 @@ export type Decision = { handoff?: boolean; rule: string; target: 'main' | 'ledg
   /** 002k (A6): a line the main reads before the message: why the router sent it there for checking */
   warn?: string
   /** WO-164: the main gets it batched: it rides the next delivery to the main and never wakes the main alone (a mail on a thread the main owns) */
-  batch?: boolean }
+  batch?: boolean; wake_at?: number }
 
 type Rule = { id: string; match: Record<string, unknown>; to: string; critical_regex?: string; info_regex?: string; trigger?: string; note?: string
   /** WO-164: to the main, batched (decideWake's owner-mail-main) */
@@ -1923,7 +1926,7 @@ async function routeOpenedMail(mail: OpenedMail, peeked = false): Promise<string
   const meta = { chat_id: D.joeyChatId?.() ?? 'local-inject', user: mail.from, verified: 'true', btcc_msg_id: id, line: 'mail', ...(mail.no_reply ? { no_reply: 'true' } : {}) }
   const ev: InEvent = { id: `mail-${id}`, source: 'mesh', from: mail.from, verified: true, line: 'mail', item_kind: 'peer_mail',
     btcc_msg_id: id, no_reply: !!mail.no_reply, refs: { conversation: mail.conversation_id }, reply_to_id: mail.reply_to_id != null ? String(mail.reply_to_id) : undefined,
-    ask: mail.ask, text, meta, notif: { method: 'notifications/claude/channel', params: { content: text, meta } } }
+    ask: mail.ask, mail_timing: mailReadTime(mail, Date.now()), text, meta, notif: { method: 'notifications/claude/channel', params: { content: text, meta } } }
   const key = mailReplyKey(ev)
   if (!key) return null
   const sent = S.outbound[key]
@@ -2130,6 +2133,7 @@ function wakeItemOf(ev: InEvent, cfg: RouterCfg): WakeItem {
   const kind = sent ?? sourceKindOf({ source: ev.source, from: ev.from }, ev, { alertSenders: cfg.alert_senders ?? [], roster: kindRoster })
   const sub = ev.mail_call ? 'call_reply' : ev.source === 'mail' ? (ev.kind === 'mail_decision' ? 'decision' : ev.kind === 'mail_due' ? 'due' : String(ev.kind ?? '')) : undefined
   return { kind, ...(ev.urgency ? { urgency: ev.urgency } : {}), ...(ev.no_reply ? { no_reply: true } : {}), sender: ev.from, ...(sub ? { sub } : {}),
+    ...(ev.mail_timing?.read_by ? { deadline: ev.mail_timing.read_by } : {}),
     ...(ev.source === 'mesh' && ev.verified !== true ? { unverified: true } : {}),
     refs: { event_id: ev.id, ...(ev.thread ? { thread: ev.thread } : {}), ...(ev.reply_to_id ? { reply_to: ev.reply_to_id } : {}),
       ...(ev.btcc_msg_id ? { btcc_msg_id: ev.btcc_msg_id } : {}), ...(ev.meta?.run_id ? { run_id: String(ev.meta.run_id) } : {}) } }
@@ -2212,6 +2216,14 @@ function recordOnlyRow(ev: InEvent, v: WakeVerdict): Decision {
 /** Two mails may arrive on the same open call while the first is being screened or dispatched. */
 const routingMailCalls = new Map<string, Promise<Decision>>()
 export async function routeEvent(ev: InEvent): Promise<Decision> {
+  if (peerMail(ev) && !ev.wake) {
+    const timing = ev.mail_timing ??= mailReadTime({ body: ev.text, sent_at: ev.sent_at ?? ev.meta?.ts, sender_tz: ev.sender_tz, deadline: ev.deadline }, Date.now())
+    // An Item's own window may already be shorter. A busy main can take it when due.
+    for (const ref of ev.onsen_items ?? []) if (ref.kind === 'mail') {
+      if (ref.deadline && (!timing.read_by || Date.parse(ref.deadline) < Date.parse(timing.read_by))) timing.read_by = ref.deadline
+      else if (timing.read_by) ref.deadline = timing.read_by
+    }
+  }
   // A v2 sender quotes an ordinary BTCC message as mesh-N so Core cannot file it as a Call result.
   // The outbound/inbound maps and flood exemptions in both router versions use the decimal key.
   if (ev.source === 'mesh' && ev.reply_to_id && /^mesh-[1-9]\d{0,17}$/.test(ev.reply_to_id))
@@ -2342,6 +2354,7 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
     // WO-157: decideWake decides; the doing code of today's router does what it says (which lane, the thread gates, the repeat / incident merge)
     newLanes = []
     d = await applyRule(ruleForVerdict(decided.v, ev, decided.item, decided.st, cfg), ev)
+    if (d.batch && decided.v.wake_at != null) d.wake_at = decided.v.wake_at
     if (ev.tkey && d.rule !== 'closed-thread') bindThread(ev, d, String(decided.item.kind))
     d.rule = wakeRuleTag(decided.v, d.rule)              // WO-164: the item is on its thread (key, owner, newest item)
   } else if (ev.mail_call) {
@@ -3002,6 +3015,7 @@ function toMain(ev: InEvent, d: Decision, opt: { owesOnlyMain?: boolean } = {}):
     ...(o.kind === 'peer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))] })   // 002w (B, gap 9): the answer is due
   return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice ? 'tg' : 'inbox', event: ev.id,
     fields: { source_kind: wakeItemOf(ev, routerCfg()).kind, from: ev.from,
+      ...(d.wake_at != null ? { wake_at: d.wake_at } : {}),
       ...(ev.queue_sender && !ev.onsen_items?.length ? { queue_sender: ev.queue_sender } : {}),
       ...(ev.person_message_ids?.length ? { person_message_ids: ev.person_message_ids } : {}), ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}) }, ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
 }
@@ -6103,6 +6117,7 @@ export async function callForReply(to: string, replyTo: unknown): Promise<string
 }
 /** what the router marked on an event, as fields of its record (PL1) */
 const evFields = (ev: InEvent): Record<string, unknown> => ({ ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}), ...(ev.flags?.length ? { flags: [...new Set(ev.flags)] } : {}), ...(ev.claim ? { claim: ev.claim } : {}),
+  ...(ev.mail_timing?.body_deadline ? { body_deadline: ev.mail_timing.body_deadline } : {}),
   ...(ev.call_id && !ev.answers_call ? { call_id: ev.call_id } : {}),
   ...((c => c ? { call: c } : {})(callRefOf(ev))),                                           // WO-175: the Call it is, on its record
   ...(ev.screen_p != null ? { screen_p: ev.screen_p } : {}),

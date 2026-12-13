@@ -113,10 +113,16 @@ export function mailTiming(mail: MailClock, received: number) {
   const stamp = mail.sent_at || mail.created_at || ''
   const start = Date.parse(stamp)
   const sent = Number.isFinite(start) ? start : received
-  const zone = mail.sender_tz || mail.sender_timezone || mail.timezone || mail.tz || /[+\-]\d\d:?\d\d$/.exec(stamp)?.[0]
+  const zone = [mail.sender_tz, mail.sender_timezone, mail.timezone, mail.tz].find(s => typeof s === 'string' && s) || /[+\-]\d\d:?\d\d$/.exec(stamp)?.[0]
   const parsed = parseMailDeadline(typeof mail.body === 'string' ? mail.body : '', sent, zone)
   const field = mail.deadline
   const ms = deadlineMs(field, sent)
   const earlier = parsed && (!Number.isFinite(ms) || Date.parse(parsed.at) < ms)
   return { deadline: earlier ? parsed.at : field, deadline_ms: earlier ? Date.parse(parsed.at) : ms, body_deadline: parsed }
+}
+
+/** Send only the scheduling facts to the router, even when the original full mail is longer than its notice. */
+export function mailReadTime(mail: MailClock, received: number) {
+  const { deadline_ms, body_deadline } = mailTiming(mail, received)
+  return { read_by: Math.abs(deadline_ms) <= 8.64e15 ? new Date(deadline_ms).toISOString() : undefined, body_deadline }
 }

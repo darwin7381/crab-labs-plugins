@@ -4,6 +4,7 @@ import { writeJsonAtomic } from './atomic-json.ts'
 import type { InboxItem } from './onsen-items.ts'
 import { laneHistory } from './lanes-history.ts'
 import { linesBack } from './transcript-lines.ts'
+import { mailTiming, type BodyDeadline, type MailClock } from './mail-deadline.ts'
 
 export const MESSAGE_TOOL = {
   name: 'message', description: '依編號讀一則 agent 通話、信件或交接的全文。可用 mesh 37042、#206874、mail-206874、btcc_msg_id 或交接編號。超過六萬字的下一頁用 part。',
@@ -15,7 +16,7 @@ export const MESSAGE_TOOL = {
 
 type Line = 'call' | 'mail' | 'handoff'
 type Ref = { number: string; line?: Line }
-type Message = { number: string; from: string; to: string; line: Line; at: string; text: string }
+type Message = { number: string; from: string; to: string; line: Line; at: string; text: string; body_deadline?: BodyDeadline }
 type Answer = { status: number; json: any } | null
 const DENIED = '你不是這一則的寄件人、收件人或他們的主管，讀不到全文。'
 const PAGE = 60_000
@@ -36,7 +37,8 @@ function show(m: Message, part: number, arg: unknown): string {
   const end = part * PAGE, rest = chars.length - end
   const label = m.line === 'call' ? 'mesh ' + m.number : m.line === 'mail' ? '#' + m.number : m.number
   const header = [`${m.from} → ${m.to}`, m.line, m.at || '時間不詳', label].map(v => v.replace(/[\r\n]+/g, ' ')).join('｜')
-  return header + '\n' + chars.slice(end - PAGE, end).join('') +
+  const due = m.body_deadline
+  return header + (due ? `｜內文期限「${due.phrase}」→ ${due.at}` : '') + '\n' + chars.slice(end - PAGE, end).join('') +
     (rest > 0 ? `\n…（還有 ${rest} 字，續讀：message(${JSON.stringify(arg)}, part=${part + 1})）` : '')
 }
 
@@ -64,7 +66,9 @@ function fullResponse(row: any, ref: Ref): Message | null {
   const text = row.text ?? row.body?.text ?? row.body
   const from = row.from ?? row.sender ?? row.from_agent, to = row.to ?? row.recipient ?? row.to_agent
   if (id?.number !== ref.number || id.line && id.line !== rail || typeof text !== 'string' || typeof from !== 'string' || typeof to !== 'string') return null
-  return { number: ref.number, line: rail, from, to, at: String(row.at ?? row.sent_at ?? row.created_at ?? row.time ?? row.ts ?? ''), text }
+  const at = String(row.at ?? row.sent_at ?? row.created_at ?? row.time ?? row.ts ?? '')
+  const body_deadline = rail === 'mail' ? row.body_deadline ?? mailTiming({ ...row, body: text, sent_at: at }, Date.parse(at)).body_deadline : undefined
+  return { number: ref.number, line: rail, from, to, at, text, body_deadline }
 }
 
 export class MessageTool {
@@ -75,13 +79,15 @@ export class MessageTool {
 
   // The old outbound ledger preserves 200/300 characters and the inbox drops acknowledged items.
   // Keep an addressed copy at the point where the daemon still has the original body.
-  remember(line: 'call' | 'mail', id: unknown, from: unknown, to: unknown, text: unknown, at?: string): void {
+  remember(line: 'call' | 'mail', id: unknown, from: unknown, to: unknown, text: unknown, at?: string, clock?: MailClock): void {
     const number = digits(id)
     if (!number || typeof from !== 'string' || !from || typeof to !== 'string' || !to || typeof text !== 'string' ||
         (from !== this.agent && to !== this.agent)) return
     try {
       mkdirSync(join(this.inboxDir, 'full-messages'), { recursive: true, mode: 0o700 })
-      writeJsonAtomic(this.file(line, number), { number, line, from, to, at: at ?? new Date().toISOString(), text })
+      at ??= new Date().toISOString()
+      const body_deadline = line === 'mail' ? mailTiming({ ...clock, body: text, sent_at: at }, Date.now()).body_deadline : undefined
+      writeJsonAtomic(this.file(line, number), { number, line, from, to, at, text, body_deadline })
     } catch { /* delivery can proceed on a read-only or full disk */ }
   }
 
@@ -90,11 +96,11 @@ export class MessageTool {
     if (mailId != null || body.ring || body.item_kind && !['peer_mail', 'peer_call'].includes(body.item_kind)) return
     const mail = body.item_kind === 'peer_mail' || body.line === 'mail'
     const id = (mail ? body.mail_id ?? body.refs?.mail_id : null) ?? minted ?? body.msg_id ?? body.refs?.btcc_msg_id
-    this.remember(mail ? 'mail' : 'call', id, from, this.agent, mail && typeof body.body === 'string' ? body.body : body.text, body.sent_at)
+    this.remember(mail ? 'mail' : 'call', id, from, this.agent, mail && typeof body.body === 'string' ? body.body : body.text, body.sent_at ?? body.created_at, body)
   }
 
   item(row: InboxItem, kind: unknown): void {
-    if (row.kind === 'mail') this.remember('mail', row.mail_id, row.from, row.member, row.payload.body ?? row.payload.text, row.payload.sent_at)
+    if (row.kind === 'mail') this.remember('mail', row.mail_id, row.from, row.member, row.payload.body ?? row.payload.text, row.payload.sent_at ?? row.payload.created_at ?? row.updated_at, row.payload)
     else if (row.kind === 'call' || row.kind === 'message' && kind === 'agent') {
       const id = row.refs.find(r => r.kind === 'btcc_msg_id')?.value ?? row.payload.msg_id
       this.remember('call', id, row.from, row.member, row.payload.text, row.payload.sent_at)
@@ -106,12 +112,12 @@ export class MessageTool {
     const r = result.json
     const mail = /^\/api\/mesh\/mail\/([1-9]\d*)(?:\?.*)?$/.exec(path)
     if (method === 'GET' && mail && digits(r?.id) === mail[1]) {
-      this.remember('mail', mail[1], r.from, r.to ?? this.agent, r.body, r.sent_at ?? r.created_at)
+      this.remember('mail', mail[1], r.from, r.to ?? this.agent, r.body, r.sent_at ?? r.created_at, r)
     } else if (method === 'POST' && (r?.stored || r?.delivered)) {
       const reply = /^\/api\/mesh\/mail\/([1-9]\d*)\/reply$/.exec(path)
       if (path !== '/api/mesh/mail/send' && !reply) return
       const to = body?.to ?? r.to ?? (reply ? readJson(this.file('mail', reply[1]!))?.from : null)
-      this.remember('mail', r.id, this.agent, to, body?.body)
+      this.remember('mail', r.id, this.agent, to, body?.body, r.sent_at ?? r.created_at, { sender_tz: process.env.LANES_TZ || 'Asia/Taipei' })
     }
   }
 
@@ -145,7 +151,7 @@ export class MessageTool {
       if (it?.unverified || !['peer_call', 'peer_mail'].includes(it?.kind)) continue
       const p = it.payload
       add({ number: (it.kind === 'peer_mail' ? p?.mail_id ?? it.refs?.mail_id : null) ?? p?.msg_id ?? it.refs?.btcc_msg_id,
-        line: it.kind, from: it.sender, to: this.agent, at: it.at, text: it.kind === 'peer_mail' && typeof p?.body === 'string' ? p.body : p?.text })
+        line: it.kind, from: it.sender, to: this.agent, at: p?.sent_at ?? it.at, sender_tz: p?.sender_tz, text: it.kind === 'peer_mail' && typeof p?.body === 'string' ? p.body : p?.text })
     }
     // Pre-upgrade run records carry the event before display formatting. M1 also keeps the peer notification.
     for (const r of matchingRows(join(this.stateDir, 'lanes', 'state.jsonl'), ref.number)) {

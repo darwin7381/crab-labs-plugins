@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MessageTool } from './message-tool.ts'
@@ -30,6 +30,29 @@ test('visible numbers address exactly the stored inbound call or mail, even whil
   expect(paths).toEqual([])
   expect(await tool.call({ id: 15 })).not.toContain('人員對話')
   expect(paths).toEqual(['/v1/messages/15/full'])
+})
+
+test('mail body deadline is recorded with the full letter and visible after restart without editing the body', async () => {
+  const { root, tool } = fixture()
+  const body = '> within 1m\n開錄後 15 分鐘交第一版'
+  const sent_at = '2026-12-09T11:06:00Z'
+  tool.mail('GET', '/api/mesh/mail/206210?by=lane', {}, { status: 200, json: {
+    id: 206210, from: 'iris', sent_at, deadline: '2026-12-09T12:30:00Z', body,
+  } })
+  const expected = { phrase: '15 分鐘', at: '2026-12-09T11:21:00.000Z' }
+  expect(JSON.parse(readFileSync(join(root, 'full-messages', 'mail-206210.json'), 'utf8'))).toMatchObject({ body_deadline: expected, text: body })
+  tool.received({ line: 'mail', mail_id: '206211', text: '通知', body: 'by 14:30', sent_at, sender_tz: 'Europe/London' }, 'iris', undefined)
+  tool.item({ id: 'item-12', number: 17, member: 'nestor', from: 'iris', kind: 'mail', mail_id: '12', session_id: null,
+    state: 'waiting', reason: null, version: 1, updated_at: at, refs: [], payload: { body, text: '新信通知', sent_at } }, 'agent')
+  tool.remember('call', 13, 'iris', 'nestor', body, sent_at)
+  const restarted = new MessageTool('nestor', root, root, root)
+  for (const id of ['#206210', '#12']) {
+    const result = await restarted.call({ id })
+    expect(result.split('\n')[0]).toContain('內文期限「15 分鐘」→ 2026-12-09T11:21:00.000Z')
+    expect(result.split('\n').slice(1).join('\n')).toBe(body)
+  }
+  expect(await restarted.call({ id: '#206211' })).toContain('內文期限「by 14:30」→ 2026-12-09T14:30:00.000Z')
+  expect(await restarted.call({ id: 'mesh 13' })).not.toContain('內文期限')
 })
 
 test('a successful send and an opened letter retain their bodies for later reads, and colliding numbers require a line', async () => {

@@ -17,6 +17,7 @@ import { drainLeftoverDoorbells } from './hub-sync.ts'
 import { callInboxTool, feedPath, mainMailBtcc, handleFleetRpc, DECIDE_TOOL, INBOX_TOOLS, isReplyRef, laneOpenQuery, peekOwnMail, takeAfterSend, waitingMailCards, type FleetDeps } from './fleet-mail.ts'
 import { ONSEN_TEXT_DEFAULT, withOnsenFormat } from './fleet-text.ts'
 import { MailEvents, decisionEvent, WITHIN_S as MAIL_DUE_WITHIN_S } from './mail-events.ts'
+import { mailReadTime } from './mail-deadline.ts'
 import { INBOX_TEXT } from './inbox-text.ts'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
@@ -2430,7 +2431,7 @@ async function inboxDecide(args: Record<string, unknown>): Promise<{ text: strin
 // field yet (wakeKind: the watchdog's marker).
 /** WO-157: what the sender wrote as fields for the receiver's decideWake (an Onsen item's kind, the urgency of a daemon's own notice). Never put in the
  *  meta: the session reads the meta as the channel tag's attributes, and nothing an agent reads changes */
-type WakeFacts = { local_msg_id?: boolean; onsen_items?: ItemRef[]; item_kind?: string; urgency?: 'interrupt' | 'ordered' | 'silent'; refs?: ThreadRefs; call_id?: string; answers_call?: string; ask?: string; deadline?: string }
+type WakeFacts = { local_msg_id?: boolean; onsen_items?: ItemRef[]; item_kind?: string; urgency?: 'interrupt' | 'ordered' | 'silent'; refs?: ThreadRefs; call_id?: string; answers_call?: string; ask?: string; deadline?: string; mail_timing?: Lanes.InEvent['mail_timing'] }
 const URGENCY_FIELDS = new Set(['interrupt', 'ordered', 'silent'])
 function wakeFactsOf(body: Record<string, unknown> | null | undefined): WakeFacts {
   const k = typeof body?.item_kind === 'string' && /^[a-z_]{1,24}$/.test(body.item_kind) ? body.item_kind : undefined
@@ -2442,7 +2443,10 @@ function wakeFactsOf(body: Record<string, unknown> | null | undefined): WakeFact
   // but it is no Call of this agent's: its state is the recipient's (a caller's PUT …/state is 403); the event keeps answers_call, not call_id
   const answers = Onsen.answeredCall(body?.refs) ?? undefined
   const call = !answers && body?.call_id != null && /^\d{1,18}$/.test(String(body.call_id)) ? String(body.call_id) : undefined
+  const mail = body && (k === 'peer_mail' || (body.line ?? body.tier) === 'mail') && !body.ring
+    ? mailReadTime({ ...body, body: typeof body.body === 'string' ? body.body : String(body.text ?? '') }, Date.now()) : null
   return { ...(k ? { item_kind: k } : {}), ...(u ? { urgency: u } : {}), ...(refs ? { refs } : {}), ...(call ? { call_id: call } : {}),
+    ...(mail ? { mail_timing: mail } : {}),
     ...(typeof body?.ask === 'string' ? { ask: body.ask } : {}), ...(typeof body?.deadline === 'string' ? { deadline: body.deadline } : {}),
     ...(answers ? { answers_call: answers } : {}), ...(call && body?.msg_id == null ? { local_msg_id: true } : {}) }
 }
@@ -5379,6 +5383,10 @@ async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
   }
   messageTool.item(row, kind)
   const payload = { ...row.payload }
+  if (row.kind === 'mail') {
+    payload.body ??= payload.text
+    payload.sent_at ??= payload.created_at ?? row.updated_at
+  }
   const prefix = [item.note, item.half_done ? '上一回合被打斷，接著做。' : ''].filter(Boolean).join('\n')
   if (prefix) payload.text = prefix + '\n' + (payload.text ?? '')
   if (row.kind === 'message' || row.message_id) {
@@ -5413,6 +5421,7 @@ async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promi
   // the sender's facts in Onsen's own fields (0.9.3) count as much as the payload's: an item whose no_reply is only a top-level fact is still a
   // no-reply answer to the router (Chiron WO-158 11:56Z: a no_reply peer_call sent that way opened a lane)
   const p = { ...((it.payload ?? {}) as InboundBody), ...((it as { no_reply?: unknown }).no_reply === true ? { no_reply: true } : {}),
+    ...(it.kind === 'peer_mail' && !it.payload?.sent_at && !it.payload?.created_at && it.at ? { sent_at: it.at } : {}),
     // WO-157: the item's kind (Onsen's WO-147 names) is the sender's field the receiver's decideWake reads; the payload's own kind field, if any, wins
     ...(typeof it.kind === 'string' && !(it.payload as Record<string, unknown> | undefined)?.item_kind ? { item_kind: it.kind } : {}),
     // WO-164: the item's refs (Onsen's own field: the thread keys, the scheduler's run_id, the board's ticket) go on as the body's refs (the router reads them)
