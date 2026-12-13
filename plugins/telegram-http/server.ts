@@ -2395,7 +2395,8 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
         { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, ...(call ? { call } : {}), minted: (id, ok, cid) => { minted = id; delivered = ok; callId = cid } })
       const quoted = isReplyRef(args.reply_to) ? String(args.reply_to) : replyTo
       await Lanes.noteMainOutbound(minted, thread, hop, to, text, quoted, delivered, { callId, noReply })   // PL2: met on the delivery
-      return result + (thread ? ` [thread ${thread} hop ${hop}]` : '')
+      const warning = delivered ? Lanes.hopWarning(hop, minted) : ''
+      return result + (thread ? ` [thread ${thread} hop ${hop}]` : '') + (warning ? '\n' + warning : '')
     },
   }
 }

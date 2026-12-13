@@ -211,6 +211,18 @@ test('quiet deliveries on stopped or closed threads ride the next wake once, eve
   } finally { delete process.env.LANES_WAKE_DECIDE }
 })
 
+test('the main sees the warning on the effective fifth hop, even without a wire hop', async () => {
+  const thread = 'adam#t-abca'
+  state.threads[thread] = { id: thread, lane: 'main', peer: 'eve', hops: 4, tokens: 0, created: '', last: '' }
+  const ev = answer('fifth', { thread, btcc_msg_id: '34514', no_reply: false })
+  expect((await L.routeEvent(ev)).target).toBe('main')
+  expect(items(ev.id)[0].notif.params.content).toMatch(/下一則.*最後一則.*新線.*message\(34514\)/)
+  const last = answer('sixth', { thread, btcc_msg_id: '34515', no_reply: false })
+  expect((await L.routeEvent(last)).target).toBe('main')
+  expect(items(last.id)[0].notif.params.content).toBe(last.text)
+  expect(state.threads[thread].hops).toBe(6)
+})
+
 test('a no_reply notice with no thread or reply_to_id stays in the ledger', async () => {
   const ev = answer('announcement')
   expect(await L.routeEvent(ev)).toMatchObject({ rule: 'mesh-no-reply', target: 'ledger' })
