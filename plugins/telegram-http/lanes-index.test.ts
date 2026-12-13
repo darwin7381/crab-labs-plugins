@@ -24,6 +24,11 @@ afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: tru
 test('startup catches up with an active reader in another process and leaves an up-to-date cursor alone', async () => {
   const { dir, rows, archive, index } = fixture()
   archive.close()
+  // Model the first startup after 1.59.53, with the previous journal mode
+  // still in effect while the inbox has an open cursor.
+  const legacy = new Database(index)
+  legacy.exec('PRAGMA journal_mode=DELETE')
+  legacy.close()
   appendFileSync(archive.path, JSON.stringify({ ...rows[0], runs: 3 }) + '\n')
   const reader = Bun.spawn([process.execPath, '--no-env-file', '-e', `
     import { Database } from 'bun:sqlite'
@@ -119,7 +124,7 @@ test('stale offsets miss once and repair both tables, including the read-only ch
     expect(archive.read('w1')).toEqual(rows[1])
     db.exec("UPDATE thread SET start=0 WHERE id='t1'")
     expect(archive.readThread('t1')).toBeUndefined()
-    expect(archive.readThread('t1')).toEqual(threads.get('w1'))
+    expect(archive.readThread('t1')).toEqual(threads.get('w1')!)
     db.close()
     const text = readFileSync(archive.path, 'utf8')
     writeFileSync(archive.path, '!' + text.slice(1))
