@@ -1,0 +1,61 @@
+// The Telegram and agent-inbox daemons share the agent's lanes directory. Keep
+// only Onsen inbox ids here. Mail and call numbers come from different sequences.
+import { Database } from 'bun:sqlite'
+import { existsSync, mkdirSync } from 'fs'
+import { dirname, join } from 'path'
+import type { ItemRef } from './onsen-items.ts'
+import type { PeerGuard } from './onsen-inbox.ts'
+
+export class PeerDeliveries {
+  private db?: Database
+  private file: string
+  constructor(private agent: string, dir: string, private warn: (message: string) => void) {
+    this.file = join(dir, 'peer-deliveries.sqlite')
+  }
+  private open() {
+    if (this.db) return this.db
+    const db = new Database(this.file, { create: true })
+    db.exec(`PRAGMA busy_timeout=1000;
+      CREATE TABLE IF NOT EXISTS delivered (
+        agent TEXT, session TEXT, peer TEXT, id INTEGER, PRIMARY KEY(agent,session,peer,id)
+      ) WITHOUT ROWID`)
+    return this.db = db
+  }
+
+  // Only call at the handoff into a session. Pull metadata is stamped by
+  // Onsen. In take mode a delivery (including a batch) has its own Item refs.
+  delivered = (session: string, meta?: Record<string, string>, refs?: ItemRef[]) => {
+    if (meta?.onsen_peer_id) this.record(session, meta.user, meta.onsen_peer_id)
+    for (const ref of refs ?? []) {
+      if (ref.kind === 'call' || ref.kind === 'mail' || (ref.kind === 'message' && ref.from_kind === 'agent'))
+        this.record(session, ref.from, 'cm' + ref.onsen_item_id)
+    }
+  }
+  record(session: string, peer: string, id?: string) {
+    if (!peer || !id || !/^cm[1-9]\d{0,18}$/.test(id)) return
+    try {
+      if (!this.db) mkdirSync(dirname(this.file), { recursive: true })
+      const db = this.open(), key = [this.agent, session, peer.toLowerCase()]
+      db.transaction(() => {
+        db.query('INSERT OR IGNORE INTO delivered VALUES (?,?,?,?)').run(...key, id.slice(2))
+        db.query(`DELETE FROM delivered WHERE agent=? AND session=? AND peer=? AND id <
+          (SELECT id FROM delivered WHERE agent=? AND session=? AND peer=? ORDER BY id DESC LIMIT 1 OFFSET 99)`).run(...key, ...key)
+      })()
+    } catch (e) { this.warn('onsen: recording peer delivery failed: ' + e) }
+  }
+
+  options(session: string, peer: string, guard?: PeerGuard) {
+    let ids: string[] = []
+    try {
+      if (this.db || existsSync(this.file)) {
+        const lane = session === this.agent + '.main' ? 'main' : session
+        ids = this.open().query<{ id: string }, [string, string, string]>(
+          "SELECT 'cm'||id AS id FROM delivered WHERE agent=? AND session=? AND peer=? ORDER BY delivered.id DESC LIMIT 100"
+        ).all(this.agent, lane, peer.trim().toLowerCase()).map(r => r.id)
+      }
+    } catch (e) { this.warn('onsen: reading peer deliveries failed: ' + e) }
+    // Keep 'seen' for server-side receipt fallback if this connector has no id.
+    return { ...(guard != null ? { if_no_newer_from: guard === 'seen' ? ids[0] ?? guard : guard } : {}),
+      ...(ids.length ? { seen_ids: ids } : {}) }
+  }
+}

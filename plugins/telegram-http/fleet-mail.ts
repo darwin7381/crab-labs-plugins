@@ -21,7 +21,7 @@ const CUT_NOTE = `標題超過 ${TITLE_MAX} 字，已截短，完整標題在內
 
 export const PEER_GUARD = { anyOf: [{ type: 'string' }, { type: 'integer', minimum: 1 }], description: '對方寄來的訊息編號，或 seen（這條對話看過的最新一則）。有更新的訊息就不寄。' }
 
-export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown, peek?: boolean) => Promise<{ status: number; json: any }>
+export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown, peek?: boolean, replyPeer?: string) => Promise<{ status: number; json: any }>
 /** The main mailbox's pre-send checks and post-delivery receipts for the TG daemon. Lane tools use their own adapter. */
 export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./lanes.ts'), 'checkPeerSend' | 'noteMainOutbound' | 'noteMainMailChecked'>): BtccCall {
   return async (method, path, body) => {
@@ -43,7 +43,7 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
     }
     const text = [b.title, b.ask, b.body].filter(x => typeof x === 'string' && x).join('\n')
     if (to) { const refused = await Lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } } }
-    const r = await btccMail(method, path, body)
+    const r = await btccMail(method, path, body, false, to)
     if (r.status === 200 && to && typeof r.json?.id === 'number')
       await Lanes.noteMainOutbound(undefined, undefined, undefined, to, text, reply ? reply[1] : undefined, r.json.stored === true || r.json.delivered === true,
         { line: 'mail', ref: `mail-${r.json.id}`, noReply: b.no_reply === true || !!reply })
@@ -53,7 +53,7 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
 
 export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any }>
 export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, guard?: PeerGuard) => Promise<string>
-export type OpenedMail = { id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
+export type OpenedMail = { peer_message_id?: string; id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
   reply_to_id?: number | string; conversation_id?: string }
 /** The v1 read is side-effect free. Only the recipient's own envelope can be routed into its sessions. */
 export async function peekOwnMail(id: number, member: string, get: (path: string) => Promise<{ status: number; json: any } | null>): Promise<OpenedMail | null> {
@@ -62,12 +62,14 @@ export async function peekOwnMail(id: number, member: string, get: (path: string
   const m = r?.json?.data
   if (r?.status !== 200 || String(m?.id) !== String(id) || !m.to?.includes(member))
     throw new Error(`讀取信 #${id} 的關聯失敗，保留在信箱。`)
-  return { id, from: m.from, title: m.title, ask: m.ask, body: m.body.text, no_reply: m.reply_policy !== 'required',
+  return { id, ...(m.peer_message_id ? { peer_message_id: m.peer_message_id } : {}), from: m.from, title: m.title, ask: m.ask, body: m.body.text, no_reply: m.reply_policy !== 'required',
     conversation_id: m.refs?.find((ref: { kind: string }) => ref.kind === 'mail')?.value }
 }
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall
   sender?: string
+  opened?: (mail: OpenedMail) => void
+  replyPeer?: string
   /** The lane router identified the call this mail answers. Mail chain ids and call ids have separate namespaces. */
   mailCallReply?: { conversation: string; reply_to_id?: number }
   /** WO-124: who opens mail through these tools. 'lane' = the agent's mail lane (lanes mode): its open is 車道讀過, not 主線已讀 */
@@ -447,6 +449,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const r = await deps.btcc('GET', `/api/mesh/mail/${id}${deps.openBy === 'lane' ? laneOpenQuery(deps.lane) : ''}`)
       if (r.status !== 200) return text(errText(r), true)
       const m = r.json
+      if (!deps.lane) deps.opened?.(m)
       const who = deps.openBy === 'lane' ? '｜車道讀過（寄件人看到的是車道讀過，不是主線已讀）'
         : m.lane_read_at ? `｜車道 ${hm(m.lane_read_at)} 先讀過` : ''
       // a lane item's ask is its card's decide: shown once, on the card
@@ -467,7 +470,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const body = String(args.body ?? '').trim()
       if (!id || !body) return text('mailbox_reply: id 和 body 都要填', true)
       const title = args.title ? String(args.title).trim() : undefined
-      const r = await deps.btcc('POST', `/api/mesh/mail/${id}/reply`, { ...sendOptions, body, ...(title ? { title } : {}) })
+      const r = await deps.btcc('POST', `/api/mesh/mail/${id}/reply`, { ...sendOptions, body, ...(title ? { title } : {}) }, false, deps.replyPeer)
       if (r.status === 409 && r.json?.detail?.code === 'newer_from') return text('沒有寄出。' + inFlightNote(r.json.detail), true)
       if (r.status !== 200) return text(`沒有寄出：${errText(r)}`, true)
       const j = r.json

@@ -1,3 +1,4 @@
+import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 // WO-175 item 2, the agent-inbox daemon's half end to end: a real agent-inbox daemon (server.ts, lanes on, ONSEN_SEND) against a stand-in Onsen (onsen5.py's
 // /send: refs is a key → value object; an Onsen that does not know a key answers 400 「unknown field … in refs」) and a stand-in Telegram daemon (its
 // router's /lanes/call-answered, the one place that knows which Call a reply_to names). No BTCC here: an item answered has no BTCC number, as on the lab.
@@ -311,4 +312,36 @@ test('the lane inbox adapter preserves guards on both rails', async () => {
   expect(lastSend()).toMatchObject({ if_no_newer_from: 'cm71', payload: { lane: 'kot.reflex.38' } })
   expect((await laneSend({ ...guard, line: 'mail', title: '確認', ask: '執行' })).text).toContain(retraction.preview)
   expect(guarded.at(-1)).toMatchObject({ if_no_newer_from: 'cm71', sender_session: 'kot.reflex.38' })
+})
+
+test('main and lane sends and mailbox replies use the same per-session deliveries across daemons', async () => {
+  const tg = new PeerDeliveries('kot', join(root, 'lanes'), console.warn)
+  tg.record('main', 'eve', 'cm105')
+  tg.record('kot.reflex.38', 'eve', 'cm104')
+  tg.record('kot.mail.4', 'eve', 'cm91')
+  tg.record('main', 'eve', 'cm99') // delayed delivery, smaller inbox id
+  tg.record('main', 'chiron', 'cm115')
+  const args = { to: 'eve', text: 'GO', if_no_newer_from: 'seen', because: '等結果', title: '確認', ask: '確認' }
+  const reply = { id: 81, body: 'GO', if_no_newer_from: 'seen' }
+  await client!.callTool({ name: 'send_to_agent', arguments: { ...args, line: 'call' } })
+  expect(lastSend()).toMatchObject({ if_no_newer_from: 'cm105', seen_ids: ['cm105', 'cm99'] })
+  await client!.callTool({ name: 'mailbox_reply', arguments: reply })
+  expect(guarded.at(-1)).toMatchObject({ if_no_newer_from: 'cm105' })
+  await inboxRpc('mail-tool', { name: 'mailbox_reply', args: reply, lane: 'kot.mail.4' })
+  expect(guarded.at(-1)).toMatchObject({ if_no_newer_from: 'cm91' })
+  await laneSend({ ...args, line: 'mail' })
+  expect(guarded.at(-1)).toMatchObject({ if_no_newer_from: 'cm104' })
+  await laneSend(args)
+  expect(lastSend()).toMatchObject({ if_no_newer_from: 'cm104' })
+}, 30000)
+
+test('out-of-order or duplicate deliveries preserve the latest 100 exact ids and never leak to another agent', () => {
+  const dir = join(root, 'bounded')
+  const a = new PeerDeliveries('kot', dir, console.warn)
+  for (let n = 120; n >= 1; n--) a.record('main', 'eve', 'cm' + n)
+  a.record('main', 'eve', 'cm30')
+  a.record('main', 'eve', '501')
+  expect(new PeerDeliveries('kot', dir, console.warn).options('kot.main', 'eve', 'seen')).toEqual({
+    if_no_newer_from: 'cm120', seen_ids: Array.from({ length: 100 }, (_, i) => 'cm' + (120 - i)) })
+  expect(new PeerDeliveries('adam', dir, console.warn).options('main', 'eve', 'seen')).toEqual({ if_no_newer_from: 'seen' })
 })

@@ -73,7 +73,7 @@ function startOnsen(): void {
       }
       // the item carries its dedupe key (the server change this daemon reads: onsen5.py _item + "dedupe")
       return Response.json({ agent: caller, last_seq: store.last.get(caller) ?? 0, acked_seq: store.acked.get(caller) ?? 0,
-        items: rows.map(i => ({ seq: i.seq, sender: i.sender, relay: i.relay, kind: i.kind, payload: i.payload, dedupe: i.dedupe, unverified: i.unverified, no_reply: i.no_reply ?? null, at: new Date().toISOString(), given: 1 })) })
+        items: rows.map(i => ({ seq: i.seq, peer_message_id: 'cm' + (10000 + i.seq), sender: i.sender, relay: i.relay, kind: i.kind, payload: i.payload, dedupe: i.dedupe, unverified: i.unverified, no_reply: i.no_reply ?? null, at: new Date().toISOString(), given: 1 })) })
     }
     if (path === '/inbox/ack' && req.method === 'POST') {
       let n = 0
@@ -167,7 +167,7 @@ beforeAll(async () => {
   inOff = await bootInbox('off', lanes(off, 'off'), CRED_OFF)
   writeFileSync(join(root, 'sender-config'), 'QUOTA_TEXT_AGENTS=eve\n')
   snd = await bootInbox('snd', { AGENT_INBOX_SELF: 'zed', CRAB_LABS_PLUGINS_ENV: join(root, 'sender-config'), MCP_TOKEN_DIR: join(root, 'snd', 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry-snd.json'),
-    BTCC_API_BASE: `http://127.0.0.1:${btccStub.port}`, ONSEN_SEND: 'zed', ONSEN_PULL: 'zed' }, CRED_SND)
+    BTCC_API_BASE: `http://127.0.0.1:${btccStub.port}`, ONSEN_SEND: 'zed', ONSEN_PULL: 'zed', ONSEN_RECORD: '0' }, CRED_SND)
   sndClient = new Client({ name: 'onsen-pull-snd', version: '0' }, { capabilities: {} })
   sndClient.fallbackNotificationHandler = async nn => {
     if (nn.method === 'notifications/claude/channel') { const p = nn.params as any; sndSeen.push({ content: String(p?.content), meta: p?.meta ?? {} }) }
@@ -437,4 +437,23 @@ test('(g) WO-164 point 7 (Chiron 15:56Z, his words): the recipient\'s state Onse
     expect((await call({ line: 'mail', to: 'eve', title: '備份', ask: '今天內確認', text: `mail ${granted}` })).text).toEndWith(tail)
   }
   recipientOf.delete('eve')
+}, 30000)
+
+test('pull with recording off resolves seen from actual stream deliveries, including replies and pushed mail', async () => {
+  for (const [kind, payload] of [
+    ['peer_call', { text: '可以，做', msg_id: 8912, reply_to_id: 8101, no_reply: true }],
+    ['peer_mail', { text: '補充細節', msg_id: 321, line: 'mail' }],
+    ['peer_call', { text: '無外部編號' }],
+  ] as const) {
+    const { seq } = put('zed', 'eve', null, kind, { ...payload, logged: true })
+    expect(await until(() => sndSeen.some(n => n.content === payload.text), 8000)).toBe(true)
+    const command = { line: 'call', to: 'eve', because: '等確認', text: 'GO', if_no_newer_from: 'seen' }
+    const result = await sndClient.callTool({ name: 'send_to_agent', arguments: command })
+    expect(result.isError).not.toBe(true)
+    const id = 'cm' + (10000 + seq)
+    expect(store.sends.at(-1).if_no_newer_from).toBe(id)
+    expect(store.sends.at(-1).seen_ids).toContain(id)
+    await sndClient.callTool({ name: 'send_to_agent', arguments: { ...command, if_no_newer_from: 77 } })
+    expect(store.sends.at(-1).if_no_newer_from).toBe(77)
+  }
 }, 30000)

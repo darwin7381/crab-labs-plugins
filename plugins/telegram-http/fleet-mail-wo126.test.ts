@@ -120,7 +120,7 @@ test('tool shapes: the main\'s list is unchanged (mailbox_decide is added by ser
   expect(src).toContain("let noReply: boolean | undefined = typeof j?.no_reply === 'boolean' ? j.no_reply : undefined")
   expect(src).toContain("mailEvent: (decided: any) => mailEvents.emit(decisionEvent(decided))")
   expect(src).toContain("btccMail('GET', `/api/mesh/mail/due?within=${MAIL_DUE_WITHIN_S}`)")
-  expect(src).toContain("{ ...fleetDeps, openBy: 'lane', lane }")
+  expect(src).toContain("{ ...fleetDeps, openBy: 'lane', lane, replyPeer: to }")
   // a session that reconnects after a daemon restart is told once to list its tools again (live on epeius 11-23 23:2xZ: mailbox_decide appeared 3 s later)
   expect(src).toContain('if (Lanes.LANES_ON && !toldToolList.has(sessionId)) {')
   expect(src).toContain('void s.sendToolListChanged().catch(err => log(\'warn\', `tools/list_changed to ${sessionId} failed: ${err}`))')

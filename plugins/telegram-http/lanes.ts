@@ -176,6 +176,7 @@ export interface LanesDeps {
    *  此刻 line, the same-matter gate, the Esc wrap-up (and, in server.ts, the wake rows' member_state); null = no status here (Onsen step 3 off): the
    *  old path decides */
   mainStatus?: () => { state: string; detail?: Record<string, unknown> } | null
+  peerDelivery?: MainEnv['peerDelivery']
   registry?: MainEnv['registry']
   watchLine?: MainEnv['watchLine']
   modelRefused?: MainEnv['modelRefused']
@@ -378,7 +379,7 @@ let main: MainApi
 /** M1 + M2 (lanes-main.ts) in this daemon: how they reach the main, Joey and the wall */
 function mainEnv() {
   return {
-    journal, agent: D.agent, log: D.log, registry: D.registry, openWorkStop: D.openWorkStop, itemReceiver: () => itemReceiver,
+    journal, agent: D.agent, log: D.log, peerDelivery: D.peerDelivery, registry: D.registry, openWorkStop: D.openWorkStop, itemReceiver: () => itemReceiver,
     taskChecks: D.openWorkStop && mainTaskChecks(D.openWorkStop),
     // WO-205: the tg daemon holds no BTCC credential; its agent-inbox daemon sends the alert with its own
     registryAlert: (a: { state: 'open' | 'clear'; session?: string; pid?: number; why?: string }): void => {
@@ -1919,7 +1920,7 @@ function mailReplyKey(ev: InEvent): string | undefined {
 async function routeOpenedMail(mail: OpenedMail, peeked = false): Promise<string | null> {
   const id = String(mail.id)
   const text = [`【信 #${id}】${mail.title}`, mail.ask && `要你：${mail.ask}`, mail.body].filter(Boolean).join('\n')
-  const meta = { chat_id: D.joeyChatId?.() ?? 'local-inject', user: mail.from, verified: 'true', btcc_msg_id: id, line: 'mail', ...(mail.no_reply ? { no_reply: 'true' } : {}) }
+  const meta = { chat_id: D.joeyChatId?.() ?? 'local-inject', user: mail.from, ...(mail.peer_message_id ? { onsen_peer_id: mail.peer_message_id } : {}), verified: 'true', btcc_msg_id: id, line: 'mail', ...(mail.no_reply ? { no_reply: 'true' } : {}) }
   const ev: InEvent = { id: `mail-${id}`, source: 'mesh', from: mail.from, verified: true, line: 'mail', item_kind: 'peer_mail',
     btcc_msg_id: id, no_reply: !!mail.no_reply, refs: { conversation: mail.conversation_id }, reply_to_id: mail.reply_to_id != null ? String(mail.reply_to_id) : undefined,
     ask: mail.ask, text, meta, notif: { method: 'notifications/claude/channel', params: { content: text, meta } } }
@@ -3895,6 +3896,7 @@ function syncSteer(laneId: string, restored?: QItem): void {
       runRec(q, 'running', { [field]: members.map(lightEv) })
     }
     itemReceiver?.bind(refs, laneId, s.run)
+    D.peerDelivery?.(laneId, s.ev.meta, refs)
     confirmMailRead(s.ev.id, s.ev.mail_call, laneId)
   }
   if (left.length !== list.length) { setPendingSteer(laneId, left); saveState() }
@@ -5658,7 +5660,10 @@ function startRun(it: QItem, acquired = false): void {
   }, LANE_MAX_RUN_MS)
   const openTools: OpenTools = new Map()                                // WO-177 六: what the run is doing now (runningLanes: the observation's doing)
   if (refs.length) itemReceiver?.bind(refs, lane.id, runId)
-  if (child.pid) for (const ev of [it.ev, ...(it.extra ?? [])]) confirmMailRead(ev.id, ev.mail_call, lane.id)
+  if (child.pid) for (const ev of [it.ev, ...(it.extra ?? [])]) {
+    D.peerDelivery?.(lane.id, ev.meta, ev.onsen_items)
+    confirmMailRead(ev.id, ev.mail_call, lane.id)
+  }
   running.set(lane.id, { child, evId: it.ev.id, runId, tok, at: nowIso(), tools: openTools })
   lane.status = 'running'; lane.last = nowIso(); saveState()
   const started = Date.now()
@@ -7285,6 +7290,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         if (e && !((e.obligations ?? []) as Ob[]).some(o => o.kind === 'joey')) events.add(tok.evId, { kind: 'joey', level: 'line' })
       }
       if (owner) { (tok.mailRouted ??= {})[mailId] = owner; return handed(owner) }
+      if (name === 'mailbox_open' && r.mail?.peer_message_id) D.peerDelivery?.(lane.id, { user: r.mail.from, onsen_peer_id: r.mail.peer_message_id })
       if (name === 'mailbox_reply' || name === 'mailbox_check')
         ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: name === 'mailbox_reply' ? `回信 #${a.id}${r.to ? ` → ${r.to}` : ''}：${String(a.body ?? '').slice(0, 200)}` : `勾掉信 #${a.id}`, refs: { mail: a.id, ...(r.to ? { to: r.to } : {}) } })
       if (name === 'mailbox_check') mailChecked(Number(a.id), lane.id)            // WO-127: a card the lane checked off waits on no decision any more

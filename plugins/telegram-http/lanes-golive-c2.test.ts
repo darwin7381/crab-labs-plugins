@@ -1,3 +1,4 @@
+import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 // lanes-golive C2: mail is read by a lane (Chiron's needs, rescue-site inbox-tiers.html 第 2 題). The 讀信箱 reminder dispatches the mail lane; the
 // mailbox is its work queue; it has the mailbox tools (list, open, check, reply) through the agent-inbox daemon; an opened mail owes Joey the run's one
 // line; reply_agent is mail by default and a call only with a because (or as the answer to a call); the main's mail and feed pass the lanes checks too.
@@ -25,8 +26,9 @@ const restore = L.__setClaudeBin(bin)
 const meshOut: any[] = [], mailCalls: any[] = []
 L.__setMeshSend(async b => { meshOut.push(b); return { text: `sent to ${b.to}`, msgId: 61000 + meshOut.length, delivered: true } })
 L.__setMailTool(async b => { mailCalls.push(b); return b.name === 'mailbox_reply' ? { text: '回信放進對方信箱了（#9001，不用回）。', isError: false, to: 'eve' }
-  : b.name === 'mailbox_open' ? { text: '#77 來自 eve｜維護時段\n要你：回時段\n\n下週幾？', isError: false } : { text: '1 封未讀、0 封已讀還沒勾掉：\n#77｜eve｜維護時段', isError: false } })
-L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve', 'cain'],
+  : b.name === 'mailbox_open' ? { mail: { id: 77, from: 'eve', peer_message_id: 'cm91' }, text: '#77 來自 eve｜維護時段\n要你：回時段\n\n下週幾？', isError: false } : { text: '1 封未讀、0 封已讀還沒勾掉：\n#77｜eve｜維護時段', isError: false } })
+const deliveries = new PeerDeliveries('adam', dir, console.warn)
+L.lanesInit({ peerDelivery: deliveries.delivered, role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve', 'cain'],
   sendBot: async () => 1, joeyChatId: () => '1' } as any)
 afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; L.__setClaudeBin(restore); L.__setMailTool(null); delete process.env.LANES_FLOOD_CONTROL })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -64,6 +66,7 @@ test('C2: a mail-lane run owes Joey nothing for a list; an opened mail owes the 
   expect(await L.callLaneTool(tok, 'mailbox_list', {})).toContain('#77')
   expect(obs()).not.toContain('joey')
   expect(await L.callLaneTool(tok, 'mailbox_open', { id: 77 })).toContain('下週幾')
+  expect(deliveries.options(d.lane!, 'eve', 'seen').if_no_newer_from).toBe('cm91')
   expect(obs()).toContain('joey')
   expect(await L.callLaneTool(tok, 'mailbox_reply', { id: 77, body: '每週三 02:00' })).toContain('#9001')
   expect(mailCalls.map(c => c.name)).toEqual(['mailbox_list', 'mailbox_open', 'mailbox_reply'])
@@ -104,7 +107,7 @@ test('C2 server.ts: the agent-inbox not-main guard covers every inbox tool; the 
   expect(adapter).toContain("await Lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } }")   // 1.34.2: a reply answers the mail
   expect(src).toContain("await Lanes.checkPeerSend('main', 'the feed wall'")
   expect(src).toContain("handleFleetRpc(m, Lanes.LANES_ON ? laneMainDeps((m as any)?.params?.arguments ?? {}) : fleetDeps)")
-  expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)")   // WO-124: the lane's open is 車道讀過; WO-126: the lane id
+  expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane, replyPeer: to }, false)")   // WO-124: the lane's open is 車道讀過; WO-126: the lane id
   expect(src).toContain("await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true)")
 })
 
@@ -126,3 +129,14 @@ test('both lane send tools keep the guard on mail and calls and refuse a guarded
     }
   }
 }, 30000)
+
+test('lane injection advances only the receiving lane', async () => {
+  const ev = peer('值班人呢？')
+  ev.meta = ev.notif.params.meta = { user: 'eve', onsen_peer_id: 'cm80' }
+  const d = await L.routeEvent(ev)
+  expect(await until(() => !!L.__runTok(d.lane!))).toBe(true)
+  try {
+    expect(deliveries.options(d.lane!, 'eve', 'seen').if_no_newer_from).toBe('cm80')
+    expect(deliveries.options('main', 'eve', 'seen').if_no_newer_from).toBe('seen')
+  } finally { await done(d.lane!) }
+})

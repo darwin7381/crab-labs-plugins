@@ -39,7 +39,7 @@ export type Req = (method: 'GET' | 'POST', path: string, body?: unknown, timeout
 /** one item of the caller's inbox, as GET /inbox gives it (onsen5.py _item). `dedupe`: the sender's key, when Onsen returns it */
 /** `kind` (WO-176): `action_control` (sender onsen, payload {action_id, option_id, version}, no text) is a press in Onsen for this agent's Telegram daemon,
  *  never handed to a session (server.ts controlPulled) */
-export type PullItem = { seq: number; sender: string; relay?: string | null; kind?: string; payload: Record<string, unknown>; at?: string; given?: number
+export type PullItem = { peer_message_id?: string | null; seq: number; sender: string; relay?: string | null; kind?: string; payload: Record<string, unknown>; at?: string; given?: number
   dedupe?: string | null; dedupe_key?: string | null
   /** Onsen 0.9.4: a relay passed on a name it could not verify (a BTCC console release); the daemon delivers it as verified=false */
   unverified?: boolean
@@ -378,7 +378,7 @@ export function inFlightNote(result: any): string {
 /** the sender's facts in their own fields (Onsen 0.9.3, Chiron WO-151 11:15Z); the text stays as the agent reads it */
 export type SendFacts = { refs?: { btcc_msg_id?: number; thread?: string; op?: string
     /** WO-175 item 2 (CONTRACT §4): the Call a reply answers (its call id) */
-    call?: string }; no_reply?: boolean; if_no_newer_from?: PeerGuard }
+    call?: string }; no_reply?: boolean; seen_ids?: string[]; if_no_newer_from?: PeerGuard }
 
 /** error: why it was not stored (only when stored is false) */
 export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; callId?: string; error?: string; inFlight?: string
@@ -421,6 +421,7 @@ export class OnsenSender {
     try {
       const refs = facts.refs && Object.keys(facts.refs).length ? facts.refs : undefined
       const post = () => this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
+        ...(facts.seen_ids?.length ? { seen_ids: facts.seen_ids } : {}),
         ...(facts.if_no_newer_from != null ? { if_no_newer_from: facts.if_no_newer_from } : {}),
         ...(facts.no_reply ? { no_reply: true } : {}) }, 10_000)
       const r = await post()

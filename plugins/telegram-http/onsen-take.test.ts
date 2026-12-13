@@ -1,3 +1,4 @@
+import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
@@ -41,7 +42,8 @@ async function mainRig() {
   const journal = new Journal(join(r.dir, 'state.jsonl')), offers: any[] = [], notices: string[] = []
   const sid = crypto.randomUUID(), pid = 1051
   let member = 'idle', bg = 0, owes = false, wall: MainWall | null = null, offerOk = true
-  const m = createMain({ journal, agent: 'adam', itemReceiver: () => r.receiver, log: () => {}, offer: async n => { offers.push(n); return offerOk },
+  const deliveries = new PeerDeliveries('adam', r.dir, console.warn)
+  const m = createMain({ journal, peerDelivery: deliveries.delivered, agent: 'adam', itemReceiver: () => r.receiver, log: () => {}, offer: async n => { offers.push(n); return offerOk },
     streamOpen: () => true, memberState: () => member, expectedSession: () => [sid], pidAlive: () => true, context: () => '', info: () => null,
     genChanged: () => {}, refused: () => {}, done: () => {}, undone: () => {}, tellJoey: (_s, rule) => notices.push(rule), genuineAfter: () => 1,
     mainOwed: ids => owes ? ids.map(id => ({ id, from: 'joey', text: id, owes: ['reply'] })) : [], usageWall: () => wall })
@@ -58,7 +60,7 @@ async function mainRig() {
     expect(r.outcomes(row.id)).toContain('in_session')
     return did
   }
-  return { ...r, m, journal, offers, notices, hook, enqueue, bind, sid, setWall(value: MainWall | null) { wall = value }, status(s: string, n = 0) { member = s; bg = n; r.claims.statusRecord(s, () => bg, REGISTRY_SETTLE_MS) },
+  return { ...r, deliveries, m, journal, offers, notices, hook, enqueue, bind, sid, setWall(value: MainWall | null) { wall = value }, status(s: string, n = 0) { member = s; bg = n; r.claims.statusRecord(s, () => bg, REGISTRY_SETTLE_MS) },
     owing(value: boolean) { owes = value }, offerOk(value: boolean) { offerOk = value } }
 }
 
@@ -440,4 +442,21 @@ test('1.59.40 (Epeius #203032; contract §4): a row handed back (not_taken) is n
   await until(() => r.offers.length === 2)
   await r.hook('UserPromptSubmit', { dids: [did] }); await r.sync()
   expect(r.outcomes(row.id)).toEqual(['not_taken', 'in_session'])
+})
+
+test('take resolves seen for delivered reply and pushed mail Items only, even without Call receipts', async () => {
+  for (const kind of ['call', 'mail']) {
+    const r = await mainRig()
+    const row = r.f.add('210', kind, { from: 'eve', payload: { text: '可以，做', no_reply: true, reply_to_id: 12 } })
+    const guard = () => r.deliveries.options('main', 'eve', 'seen').if_no_newer_from
+    r.offerOk(false)
+    r.enqueue(row)
+    await until(() => r.offers.length === 1); await r.sync()
+    expect(guard()).toBe('seen')
+    r.offerOk(true)
+    r.m.statusChanged()
+    await until(() => r.offers.length === 2)
+    expect(guard()).toBe('cm210')
+    expect(r.deliveries.options('adam.mail.1', 'eve', 'seen').if_no_newer_from).toBe('seen')
+  }
 })

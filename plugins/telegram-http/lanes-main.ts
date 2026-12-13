@@ -53,6 +53,7 @@ import { mayTakeItem, personMember, personMessage, type ItemRef } from './onsen-
 import type { ItemReceiver, Outcome, ReportFields } from './onsen-receive.ts'
 
 export type MainEnv = {
+  peerDelivery?: (session: string, meta?: Record<string, string>, refs?: ItemRef[]) => void
   itemReceiver?: () => ItemReceiver | undefined
   journal: Journal
   agent: string
@@ -702,6 +703,10 @@ export function createMain(E: MainEnv) {
   }
   /** 002w (E, gaps 4, 11): an item reached the main (offered, or bound at a boundary): an episode of owed items nobody could take is over */
   function delivered(ids: string[]): void {
+    if (E.peerDelivery) for (const id of ids) {
+      const row = J().get('msg', id)
+      if (row) E.peerDelivery('main', row.notif?.params?.meta, row.onsen_items)
+    }
     const pending = pendingUndelivered()
     if (!pending && !stuck?.undelivered) return
     const arrivals = new Set(ids)
