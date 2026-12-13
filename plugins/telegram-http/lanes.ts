@@ -6599,7 +6599,7 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
 }
 
 /** the due sweep (every second): what nobody met by its due time, the router does. This one sweep replaces the critical ring (45 s), the hand-over
- *  fallback, the promise due and the commitment due. PL3: it acts only on the due_at an obligation got when it was created; nothing rewrites one
+ *  fallback, the promise due and the commitment due. PL3: it acts on due_at. Only an explicit commitment_reschedule changes a promise's deadline
  *  (the main being away is M1's business: what it was given waits for it, and the wall / stuck notice already told Joey once). */
 /** 1.38.2 (Chiron mail #11023 item 2, WO-128 point 3): a hand-over is not "unhandled" while the main works on it: its M1 item is offered to the live main
  *  or bound to its turn, or the main has sent Joey a reply about it since it was handed over (the event's `main_sends`, written by mainReplied). Evidence:
@@ -8523,6 +8523,9 @@ export function mainToolDefs(): any[] {
       inputSchema: { type: 'object', properties: { who: { type: 'string', description: 'to whom (name)' }, what: { type: 'string', description: 'what was promised' }, by: { type: 'string', description: 'by when, in words (e.g. 明天 10:00 前); filled from `due` when left empty' }, due: { type: 'string', description: 'optional: the due time as an ISO time (2026-11-15T10:00:00+08:00; without a zone it is read as the lab\'s local time). Past this time, and not done, Joey is rung once.' } }, required: ['who', 'what'] } },
     { name: 'peer_hold', description: '[lanes · main only] Put a peer agent on hold: ALL its events go to the ledger only (no lane, no reply, nothing woken) until the time runs out or the hold is lifted. Use it when you have decided not to answer an agent. The hold shows in the digest. minutes: how long; until_lifted: true to hold until it is lifted (peer_hold again with minutes 0, or Joey /lanes release <peer>).',
       inputSchema: { type: 'object', properties: { peer: { type: 'string', description: 'the agent name, e.g. cain' }, minutes: { type: 'number', description: 'minutes to hold; 0 lifts the hold' }, until_lifted: { type: 'boolean', description: 'true: hold until it is lifted' }, reason: { type: 'string', description: 'why (one line)' } }, required: ['peer', 'reason'] } },
+    { name: 'commitment_reschedule', description: '[lanes · main only] Change the deadline of an open promise. Keep its id, record why and replace the reminder to Joey.',
+      inputSchema: { type: 'object', properties: { commitment_id: { type: 'string' }, due: { type: 'string', description: 'New ISO date and time, local if no zone is given' },
+        reason: { type: 'string', description: 'Why the deadline changed' } }, required: ['commitment_id', 'due', 'reason'] } },
     { name: 'commitment_done', description: '[lanes · main only] Mark a promise of yours done (the id commitment returned). A done promise is not rung for.',
       inputSchema: { type: 'object', properties: { commitment_id: { type: 'string' }, note: { type: 'string', description: 'what was done (one line, optional)' } }, required: ['commitment_id'] } },
     { name: 'lane_close', description: '[lanes · main only] Close a lane: it gets no further events (its thread falls back to a fresh reflex lane / main).', inputSchema: { type: 'object', properties: { lane_id: { type: 'string' } }, required: ['lane_id'] } },
@@ -8530,7 +8533,7 @@ export function mainToolDefs(): any[] {
       inputSchema: { type: 'object', properties: LEDGER_QUERY_PROPS } },
   ]
 }
-export function isMainTool(name: string): boolean { return ['open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
+export function isMainTool(name: string): boolean { return ['open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'commitment_reschedule', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
 
 /** lanes-golive: a worker lane bound to a new topic in Joey's private chat (createForumTopic with his user id; Bot API 10.5 private-chat topics), or null when
  *  the bot cannot open one (LANES_WORKER_TOPICS=off, no Telegram in this daemon, the bot's topic mode is off or lets the user open topics, or the API
@@ -8817,12 +8820,28 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
         refs: { ...chk.c, id, from: 'main-tool', thread_from: where.from, ...(dueMs != null ? { due: new Date(dueMs).toISOString() } : {}) } })
       return `ledger: commitment recorded (id ${id}; ${chk.c.who}: ${chk.c.what}; by ${chk.c.by})${dueMs != null ? `. Joey is rung once if it is past ${new Date(dueMs).toISOString()} and not marked done: mark it with commitment_done(${id}).` : ''}`
     }
+    case 'commitment_reschedule':
     case 'commitment_done': {                                  // 002k (G10)
       const id = String(a.commitment_id ?? '').trim()
       const e = id ? events.get(id) : undefined
       const c: Ob | undefined = (e?.obligations ?? []).find((o: Ob) => o.level === 'commitment')
-      if (!e || !c) return `commitment_done refused: no commitment ${id || '(no id given)'} of yours. commitment returns the id.`
-      if (c.state !== 'open') return `commitment_done refused: ${id} was already marked done (${String(c.by ?? '')}).`
+      if (!e || !c) return `${name} refused: no commitment ${id || '(no id given)'} of yours. commitment returns the id.`
+      if (c.state !== 'open') return `${name} refused: ${id} was already marked done (${String(c.by ?? '')}).`
+      if (name === 'commitment_reschedule') {
+        const reason = typeof a.reason === 'string' ? a.reason.replace(/\s+/g, ' ').trim().slice(0, 300) : ''
+        const dueMs = typeof a.due === 'string' ? parseLocal(a.due) : NaN
+        if (!reason || !Number.isFinite(dueMs)) return 'commitment_reschedule refused: supply a new ISO due time and a reason.'
+        if (!id.startsWith('cm-') || c.owner !== 'main' || !c.to || !c.what) return 'commitment_reschedule refused: use the id returned by commitment.'
+        const due = new Date(dueMs).toISOString()
+        if (dueMs === c.due_at) return `commitment ${id} is already due ${due}.`
+        const previous_due = c.due_at == null ? null : new Date(c.due_at).toISOString()
+        // The sweep reads this one obligation. The ledger folds main-tool revisions by the same id.
+        events.set(id, c.id, { due_at: dueMs, told: false }, { tool: name, reason, previous_due })
+        const cm = { who: c.to, what: c.what, by: `${simTime(dueMs)} 前` }
+        ledger({ lane: 'main', thread: e.thread ?? null, kind: 'commitment', text: `承諾改期 ${id}：${commitmentText(cm)}。原因：${reason}`,
+          refs: { ...cm, id, from: 'main-tool', due, previous_due, reason } })
+        return `commitment ${id} rescheduled to ${due}. Joey is rung once if still open then.`
+      }
       const late = !!c.told
       events.set(id, c.id, { state: 'met', by: 'main: commitment_done' }, { tool: 'commitment_done' })
       const note = String(a.note ?? '').replace(/\s+/g, ' ').trim().slice(0, 300)
