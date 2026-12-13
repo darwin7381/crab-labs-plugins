@@ -2359,7 +2359,7 @@ async function inboxDeliveryMode(probeEmptyPull = false): Promise<{ selected: bo
   return { selected: inboxUsesTake, ready: peer.connector.take_ready === true }
 }
 async function inboxCallReply(to: string, ref: unknown, explicitWork = false) {
-  const selected = inboxUsesTake ?? (await inboxDeliveryMode()).selected
+  const selected = ONSEN_SEND_ON && (inboxUsesTake ?? (await inboxDeliveryMode()).selected)
   if (selected) return Lanes.resolveMainCall(to, ref, explicitWork)
   if (!Lanes.LANES_ON || !isReplyRef(ref)) return null
   const call = await Lanes.callForReply(to, ref)
