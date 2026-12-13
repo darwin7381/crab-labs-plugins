@@ -309,6 +309,7 @@ export class Watch {
       if (m.id === self) {
         const own = this.own(now)
         m.rows = own.rows
+        if (own.sessions.length) { m.sessions = own.sessions; m.work = own.work }
         m.shells_scanning = own.shells_scanning; m.shells_history_limited = own.shells_history_limited
         if (own.running !== null) m.running = own.running
       }

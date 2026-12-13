@@ -430,3 +430,29 @@ test('row starts use the Taipei date on another day and only the time on the cur
     expect(text).toContain('12-11 10:56 開始'); expect(text).toContain('00:01 開始'); expect(text).not.toContain('12-12 00:01')
   }
 })
+
+test('context and refusals are visible in full and reduced watch cards, with only the allowed session fields', async () => {
+  const iso = '2026-12-13T08:13:00.000Z', now = Date.parse(iso)
+  const work = { model: 'claude-fixture', context_tokens: 820000, context_limit: 1000000, context_pct: 82,
+    context_at: iso, compactions: { count: 6, last_at: iso, last_trigger: 'auto', last_pre_tokens: 968224, last_post_tokens: 19401 },
+    session_start: 'clear', session_start_by: 'nestor', session_started_at: iso, focus: 'fixture-private', seven_day_pct: null }
+  const blocker = { reason: 'model_refused', count: 2, since: iso, last_at: iso, category: 'reasoning_extraction',
+    summary: 'fixture-private-summary', apiRefusalExplanation: 'fixture-private-explanation', requestId: 'fixture-private-id' }
+  const card = { id: 'desk', reported_at: iso, state: 'idle', sessions: [{ kind: 'main', id: 'main', work, blockers: [blocker] }] }
+  for (const reduced of [false, true]) {
+    const raw = reduced ? { id: 'desk', reduced, reported_at: iso, ...work, blockers: [blocker] } : card
+    const watch = new Watch({ agent: 'self', localStatus: () => ({}), children: () => null, transcript: () => null, now: () => now,
+      request: async () => ({ status: 200, json: { data: { members: [raw] } } }) })
+    const out = await watch.reply({ who: 'desk', detail: true, only: 'problems' })
+    expect(out.text.split('\n')[1]).toStartWith('⛔ 被模型擋下 2 次 16:13')
+    expect(out.text).toContain('ctx 82%')
+    if (!reduced) expect(out.text).toContain('context 820k／1M（82%，16:13）　壓縮 6 次（最近 12-13 16:13，auto 968k→19k）　開始：clear（nestor 16:13）')
+    const bytes = JSON.stringify(out)
+    expect(bytes).not.toMatch(/seven_day_pct|apiRefusalExplanation|requestId|fixture-private-(?:summary|explanation|id)/)
+    if (reduced) expect(bytes).not.toContain('fixture-private')
+    expect(out.json.members[0]?.sessions[0]?.blockers[0]?.count).toBe(2)
+  }
+  const watch = new Watch({ agent: 'desk', localStatus: () => ({ ...card, sessions: [{ ...card.sessions[0],
+    work: { ...work, context_pct: null } }] }), children: () => null, transcript: () => null })
+  expect(await watch.call({ who: 'desk', detail: true })).not.toMatch(/\d%/)
+})
