@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import { join, basename } from 'node:path'
 import { heapStats } from 'bun:jsc'
 const out = process.env.PROBE_DIR!
+const profiled = process.env.MEM_HISTORY_OS_ONLY !== '1'
 const calls: Record<string, [number, number]> = Object.create(null)
 const read = fs.readFileSync, stringify = JSON.stringify, parse = JSON.parse
 function count(op: string, n: number) {
@@ -16,17 +17,19 @@ const denied = (path: unknown) => String(path).split('/').some(p => p === '.env'
 const loadFile = (...args: Parameters<typeof read>) => {
   if (denied(args[0])) throw Object.assign(new Error('private path unavailable'), { code: 'ENOENT' })
   const v = read(...args)
-  count('read ' + basename(String(args[0])).replace(/^[0-9a-f-]{36}\.jsonl$/, 'transcript.jsonl'), Buffer.byteLength(v))
+  if (profiled) count('read ' + basename(String(args[0])).replace(/^[0-9a-f-]{36}\.jsonl$/, 'transcript.jsonl'), Buffer.byteLength(v))
   return v
 }
 const wrapped = { ...fs, readFileSync: loadFile }
 mock.module('fs', () => wrapped)
 mock.module('node:fs', () => wrapped)
-JSON.parse = function(s, rev) { count('parse', typeof s === 'string' ? Buffer.byteLength(s) : 0); return parse(s, rev) }
-JSON.stringify = function(...args) {
-  const text = Reflect.apply(stringify, JSON, args)
-  if (text?.length >= 16384) count('stringify', Buffer.byteLength(text))
-  return text
+if (profiled) {
+  JSON.parse = function(s, rev) { count('parse', typeof s === 'string' ? Buffer.byteLength(s) : 0); return parse(s, rev) }
+  JSON.stringify = function(...args) {
+    const text = Reflect.apply(stringify, JSON, args)
+    if (text?.length >= 16384) count('stringify', Buffer.byteLength(text))
+    return text
+  }
 }
 const transport = globalThis.fetch
 function local(i: any) {
@@ -43,7 +46,7 @@ mock.module(join(plugin, 'service-http.ts'), () => ({
 }))
 await import(join(plugin, 'test-fixtures/main-peer.ts'))
 fs.writeFileSync(join(out, 'pid'), String(process.pid))
-process.on('SIGUSR2', () => {
+if (profiled) process.on('SIGUSR2', () => {
   const h = heapStats()
   fs.appendFileSync(join(out, 'heap.jsonl'), stringify({ at: Date.now(), heap: h.heapSize, capacity: h.heapCapacity, extra: h.extraMemorySize, objects: h.objectCount }) + '\n')
   fs.writeFileSync(join(out, 'counters.json.tmp'), stringify(calls))

@@ -1,12 +1,15 @@
-// Linux-only 15-minute incident replay. The output directory must be new.
+// Linux-only incident replay (15 minutes by default). The output directory must be new.
 import { appendFileSync, chmodSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 
-const [checkout, input, destination, agent] = process.argv.slice(2)
-if (!checkout || !input || !destination || !agent)
-  throw Error('usage: bun --no-env-file mem-history-replay.ts <telegram-http checkout> <private lanes copy> <new private run directory> <agent>')
+const [checkout, input, destination, agent, ...options] = process.argv.slice(2)
+const osOnly = options.includes('--os-only')
+const minutes = Number(options.find(o => o.startsWith('--minutes='))?.slice('--minutes='.length) ?? 15)
+const knownOptions = options.every(o => o === '--os-only' || /^--minutes=\d+$/.test(o))
+if (!checkout || !input || !destination || !agent || !knownOptions || !Number.isSafeInteger(minutes * 6) || minutes < 1)
+  throw Error('usage: bun --no-env-file mem-history-replay.ts <telegram-http checkout> <private lanes copy> <new private run directory> <agent> [--os-only] [--minutes=N]')
 const root = join(realpathSync(dirname(resolve(destination))), basename(destination))
-const source = realpathSync(input), plugin = realpathSync(checkout), steps = 90
+const source = realpathSync(input), plugin = realpathSync(checkout), steps = minutes * 6
 if (root === source || root.startsWith(source + sep)) throw Error('choose an output directory outside the input')
 mkdirSync(root, { mode: 0o700 })
 const forbidden = (name: string) => ['.env', '.secrets', 'auth.json', 'mesh-credential'].includes(name) || name.endsWith('.credential')
@@ -31,7 +34,7 @@ makeWritable(work)
 writeFileSync(join(work, 'main-expected'), sid)
 const api = startBotApiMock()
 const d = await startTgDaemon(api, root, 1828, {
-  TEST_MAIN_PID: String(process.pid), LANES_CLAUDE_BIN: fakeLane, PROBE_DIR: root,
+  TEST_MAIN_PID: String(process.pid), LANES_CLAUDE_BIN: fakeLane, PROBE_DIR: root, MEM_HISTORY_OS_ONLY: osOnly ? '1' : '0',
   LANES_AGENT: agent, AGENT_INBOX_SELF: agent, ONSEN_BASE_URL: 'http://127.0.0.1:1', GENESIS_LOGOS_URL: '',
   HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1', LANES_WAKE_DECIDE: '', TYPESAFE_KEY_FILE: join(root, 'unused'),
 }, undefined, join(import.meta.dir, 'mem-history-profile.ts'))
@@ -52,8 +55,10 @@ try {
   const sample = async (i: number) => {
     const at = Date.now() - start, st = readFileSync('/proc/' + id + '/status', 'utf8'), sm = readFileSync('/proc/' + id + '/smaps_rollup', 'utf8')
     appendFileSync(join(root, 'rss.jsonl'), JSON.stringify({ i, ms: at, rss: digits(st, 'VmRSS'), pss: digits(sm, 'Pss'), priv: digits(sm, 'Private_Clean') + digits(sm, 'Private_Dirty'), swap: digits(sm, 'Swap') }) + '\n')
-    if (i === 12 || i === 72) writeFileSync(join(root, 'snapshot'), '')
-    process.kill(id, 'SIGUSR2')
+    if (!osOnly) {
+      if (i === 12 || i === 72) writeFileSync(join(root, 'snapshot'), '')
+      process.kill(id, 'SIGUSR2')
+    }
   }
   const sampling = (async () => {
     for (let i = 0; i <= steps; i++) {
@@ -96,6 +101,10 @@ try {
   }
   await sampling
   await sleep(500)
-  if (counts.mesh !== 45 || counts.lane !== 45 || counts.ledger !== 45 || counts.hooks !== 181 || counts.queries !== 8 || counts.closed !== 3) throw Error('traffic mismatch: ' + JSON.stringify(counts))
+  const runs = steps / 2
+  if (counts.mesh !== runs || counts.lane !== runs || counts.ledger !== runs || counts.hooks !== 1 + 4 * runs ||
+      counts.queries !== Math.ceil(steps / 12) || counts.closed !== Math.ceil(steps / 30)) {
+    throw Error('traffic mismatch: ' + JSON.stringify(counts))
+  }
   console.log(JSON.stringify(counts))
 } finally { await d.stop(); api.stop() }
