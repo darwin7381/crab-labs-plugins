@@ -1,0 +1,103 @@
+import { afterEach, expect, test } from 'bun:test'
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { KeptWatches, type WatchNotice } from './watch-keep.ts'
+import { Watch } from './watch-tool.ts'
+import { until } from './test-fixtures/tg-daemon.ts'
+
+const running: KeptWatches[] = []
+afterEach(() => { for (const w of running.splice(0)) w.shutdown() })
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'kept-watches-')), file = join(dir, 'watch-keep.json')
+  const notices: WatchNotice[] = []
+  let ready = true
+  const make = (agent = 'self') => {
+    const watch = new Watch({ agent, localStatus: () => ({ state: 'idle' }), children: () => null, transcript: () => null })
+    const kept = new KeptWatches({ dir, workspace: dir, watch, warn: () => {},
+      async deliver(n) { if (!ready) return false; notices.push(n); return true } })
+    running.push(kept)
+    return kept
+  }
+  return { dir, file, make, kept: make(), notices, ready: (v: boolean) => { ready = v } }
+}
+
+test('exit reports the last twelve lines, both streams and the exit code, without handing down service settings', async () => {
+  const { kept, dir, notices, file } = setup()
+  const command = 'pwd > location; seq 1 25; echo "${CRAB_LABS_PLUGINS_ENV:-unset}" >&2; exit 7'
+  const job = kept.call({ name: '驗收', command })
+  expect(JSON.stringify(kept.list())).not.toContain('location')
+  expect(statSync(file).mode & 0o777).toBe(0o600)
+  expect(await until(() => notices.length === 1, 3_000)).toBe(true)
+  expect(readFileSync(join(dir, 'location'), 'utf8').trim()).toBe(dir)
+  expect(notices[0].id).toBe(job.id)
+  expect(notices[0].text).toContain('exit code 7')
+  expect(notices[0].text.split('\n').slice(-12)).toEqual([...Array.from({ length: 11 }, (_, i) => String(i + 15)), 'unset'])
+  expect(kept.list()).toHaveLength(0)
+  expect(readFileSync(file, 'utf8')).not.toContain('location')
+})
+
+test('match across chunks, timeout and explicit stop each close a process group and finish once', async () => {
+  const { kept, notices, dir } = setup()
+  kept.call({ name: '成交', command: 'printf "價"; sleep 0.1; echo "格已更新"; sleep 2; touch stray', match: '價格' })
+  kept.call({ name: '到期', command: 'echo waiting; sleep 2; touch late', timeout: '1s' })
+  const { id } = kept.call({ name: '取消', command: 'touch started; sleep 2; touch cancelled' })
+  expect(await until(() => existsSync(join(dir, 'started')), 1000)).toBe(true)
+  kept.call({ action: 'stop', id })
+  expect(() => kept.call({ action: 'stop', id })).toThrow()
+  expect(await until(() => notices.length === 3, 2000)).toBe(true)
+  const text = notices.map(n => n.text).join('\n')
+  expect(text).toContain('「成交」matched')
+  expect(text).toContain('價格已更新')
+  expect(text).toContain('「到期」timeout')
+  expect(text).toContain('waiting')
+  expect(text).toContain('「取消」stopped')
+  await Bun.sleep(1400)
+  for (const file of ['stray', 'late', 'cancelled']) expect(existsSync(join(dir, file))).toBe(false)
+  expect(notices).toHaveLength(3)
+})
+
+test('native waits use the watch evaluator, validate scope and honor the per-agent and lifetime limits', async () => {
+  const { kept, notices } = setup()
+  const wait = { who: 'self', until: 'idle' }, name = '等候'
+  for (const bad of [{}, { command: ' ' }, { command: 'true', wait }, { wait, match: 'x' }, { wait: { until: 'done' } },
+    { wait: { ...wait, until: 'bogus' } }, { wait, timeout: '0' }, { wait, timeout: '604801s' }])
+    expect(() => kept.call({ name, ...bad })).toThrow()
+  kept.call({ name, wait })
+  expect(await until(() => notices.length === 1)).toBe(true)
+  expect(notices[0].text).toContain('matched (exit code 0)')
+  expect(notices[0].text).toContain('idle　self')
+  const slow = { name, wait: { who: 'self', until: 'changed' } }
+  for (let i = 0; i < 19; i++) kept.call(slow)
+  kept.call({ ...slow, timeout: '7d' })
+  const list = kept.list(), lifetime = (i: number) => Date.parse(list[i].expires_at) - Date.parse(list[i].started_at)
+  expect(lifetime(0)).toBe(86400_000)
+  expect(lifetime(19)).toBe(7 * 86400_000)
+  expect(() => kept.call(slow)).toThrow(/20/)
+  kept.call({ action: 'stop', id: list[0].id })
+  kept.call(slow)
+  expect(kept.list()).toHaveLength(20)
+})
+
+test('a pending notice survives downtime, expired entries never launch, and another agent cannot adopt the file', async () => {
+  const { kept, make, notices, file, ready, dir } = setup()
+  ready(false)
+  kept.call({ name: '完成', command: 'echo private' })
+  expect(await until(() => kept.list().length === 0)).toBe(true)
+  kept.shutdown()
+  const state = JSON.parse(readFileSync(file, 'utf8'))
+  state.running.push({ id: crypto.randomUUID(), name: '超時', command: 'touch expired', started: 1000, deadline: 3000 })
+  writeFileSync(file, JSON.stringify(state))
+  expect(() => make('other')).toThrow()
+  ready(true)
+  const next = make()
+  next.resume(); next.resume()
+  expect(await until(() => notices.length === 2)).toBe(true)
+  expect(notices[0].text).toContain('private')
+  expect(notices[1].text).toContain('timeout')
+  expect(existsSync(join(dir, 'expired'))).toBe(false)
+  next.shutdown()
+  make().resume()
+  expect(notices).toHaveLength(2)
+})

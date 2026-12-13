@@ -1,0 +1,229 @@
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { z } from 'zod'
+import { writeJsonAtomic } from './atomic-json.ts'
+import { redact } from './duty-officer.ts'
+import { parseWatch, Watch, WatchError } from './watch-tool.ts'
+import { conditions, timeoutSeconds, waitForWatch } from './watch-wait.ts'
+
+const MAX_RUNNING = 20, MAX_MS = 7 * 86400_000
+const waitSpec = z.object({
+  who: z.union([z.string(), z.array(z.string()).min(1).max(100)]).optional(),
+  mine: z.boolean().optional(), until: z.string().min(1).max(500),
+}).strict()
+const spec = z.object({
+  name: z.string().trim().min(1).max(60).regex(/^[^\x00-\x1f\x7f<>]+$/),
+  command: z.string().min(1).max(16_384).regex(/^[^\0]+$/).optional(),
+  match: z.string().min(1).max(500).regex(/^[^\r\n]+$/).optional(),
+  wait: waitSpec.optional(),
+}).strict()
+const start = spec.extend({ action: z.literal('start').optional(), timeout: z.string().optional() })
+const entry = spec.extend({ id: z.string().uuid(), started: z.number().int(), deadline: z.number().int() })
+type Entry = z.infer<typeof entry>
+export type WatchNotice = { id: string; text: string }
+const registry = z.object({
+  agent: z.string(), running: z.array(entry).max(MAX_RUNNING),
+  pending: z.array(z.object({ id: z.string().uuid(), text: z.string() })),
+})
+type State = z.infer<typeof registry>
+type Deps = {
+  dir: string; workspace: string; watch: Watch
+  deliver(notice: WatchNotice): Promise<boolean>
+  warn(message: string): void
+}
+
+function checkSpec(s: z.infer<typeof spec>) {
+  if (!!s.command === !!s.wait || s.match && !s.command || s.command && !s.command.trim())
+    throw new WatchError('請填 command 或 wait 其中一項。match 只適用於 command。')
+  if (redact(s.name) !== s.name || s.command && s.name.includes(s.command.trim()))
+    throw new WatchError('name 會出現在 watch，請只填用途。')
+  if (s.wait) {
+    const { until, ...scope } = s.wait
+    conditions(until)
+    const r = parseWatch(scope, Date.now())
+    if (!r.who && !r.mine) throw new WatchError('wait 請指定 who 或 mine。')
+  }
+}
+
+function tail(text: string) {
+  return text.slice(-4096).trimEnd().split(/\r?\n/).slice(-12).join('\n')
+}
+
+// The pipe is the lifetime of this command, independent of the TUI. Only a
+// small environment goes with it, never the daemon's service configuration.
+function runCommand(w: Entry, cwd: string, signal: AbortSignal, output: (s: string) => void): Promise<number> {
+  const env: Record<string, string> = {}
+  for (const key of ['HOME', 'PATH', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ'])
+    if (process.env[key]) env[key] = process.env[key]!
+  return new Promise((resolve, reject) => {
+    const p = spawn('python3', ['-I', '-S', '-B', join(import.meta.dir, 'watch-keep-command.py')],
+      { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'ignore'] })
+    const stop = () => p.stdin.end()
+    signal.addEventListener('abort', stop, { once: true })
+    p.stdin.on('error', () => {}) // already exited
+    p.once('error', reject)
+    p.once('close', code => {
+      signal.removeEventListener('abort', stop)
+      resolve(code ?? 1)
+    })
+    p.stdout.setEncoding('utf8').on('data', output)
+    p.stdin.write(JSON.stringify([w.command, w.deadline / 1000]) + '\n')
+  })
+}
+
+/** One owner (the daemon holding the state-dir lock). A completion replaces
+ * its running entry with an outbox item in one atomic write. */
+export class KeptWatches {
+  private file: string
+  private state: State
+  private live = new Map<string, { controller: AbortController; timer: ReturnType<typeof setTimeout>; output: string }>()
+  private flushing = false
+  private dirty = false
+  private retry?: ReturnType<typeof setTimeout>
+  private closed = false
+
+  constructor(private d: Deps) {
+    this.file = join(d.dir, 'watch-keep.json')
+    const agent = d.watch.d.agent
+    try {
+      this.state = registry.parse(JSON.parse(readFileSync(this.file, 'utf8')))
+      if (this.state.agent !== agent) throw Error('wrong watch owner')
+      for (const w of this.state.running) {
+        checkSpec(w)
+        if (w.deadline <= w.started || w.deadline - w.started > MAX_MS || w.started > Date.now()) throw Error('bad watch lifetime')
+      }
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') throw Error('cannot load watch-keep.json')
+      this.state = { agent, running: [], pending: [] }
+    }
+  }
+
+  private save(next: State) {
+    writeJsonAtomic(this.file, next)
+    this.state = next
+    this.dirty = false
+  }
+
+  // A failed start write refuses the command. For a finished command or a
+  // delivered notice keep the transition in memory and retry the write.
+  private record(next: State) {
+    try { this.save(next) } catch {
+      this.state = next
+      this.dirty = true
+      this.d.warn('watch_keep state write deferred')
+    }
+  }
+
+  resume() {
+    const names: string[] = []
+    for (const w of this.state.running) {
+      if (this.live.has(w.id)) continue
+      if (w.deadline <= Date.now()) this.finish(w, 'timeout', 124)
+      else { this.launch(w); names.push(w.name) }
+    }
+    if (names.length) this.enqueue({ id: randomUUID(), text: 'daemon 重啟，watch_keep 已重新啟動：' + names.join('、') })
+    void this.flush()
+  }
+
+  call(args: Record<string, unknown>) {
+    if (this.closed) throw new WatchError('daemon 正在關閉。')
+    if (args.action === 'list') return this.list()
+    if (args.action === 'stop') {
+      const w = this.state.running.find(w => w.id === args.id)
+      if (!w) throw new WatchError('找不到這個執行中的 watch_keep id。')
+      this.finish(w, 'stopped', 137)
+      return { id: w.id, name: w.name, state: 'stopped' }
+    }
+    const parsed = start.safeParse(args)
+    if (!parsed.success) throw new WatchError('watch_keep 需要簡短的公開名稱 name 和有效的 command 或 wait。')
+    const { action, timeout, ...s } = parsed.data
+    checkSpec(s)
+    const lifetime = timeoutSeconds(timeout ?? '24h') * 1000
+    if (lifetime < 1000 || lifetime > MAX_MS) throw new WatchError('timeout 請填 1 秒到 7 天。')
+    if (this.state.running.length >= MAX_RUNNING) throw new WatchError('每位成員最多同時保留 20 個 watch_keep。')
+    const started = Date.now()
+    const w = { ...s, id: randomUUID(), started, deadline: started + lifetime }
+    this.save({ ...this.state, running: [...this.state.running, w] })
+    this.launch(w)
+    return this.list().at(-1)!
+  }
+
+  list() {
+    return this.state.running.map(w => ({ id: w.id, name: w.name, state: 'running',
+      started_at: new Date(w.started).toISOString(), expires_at: new Date(w.deadline).toISOString() }))
+  }
+
+  private launch(w: Entry) {
+    const controller = new AbortController(), remaining = w.deadline - Date.now()
+    const timer = setTimeout(() => this.finish(w, 'timeout', 124), remaining)
+    const run = { controller, timer, output: '' }
+    this.live.set(w.id, run)
+    if (w.wait) {
+      const { until, ...scope } = w.wait
+      void waitForWatch(this.d.watch, scope, until, remaining / 1000, controller.signal).then(r => {
+        run.output = r.text
+        this.finish(w, r.code === 0 ? 'matched' : r.code === 2 ? 'timeout' : 'error', r.code)
+      }, () => this.finish(w, 'error', 4))
+      return
+    }
+    let matched = false
+    void runCommand(w, this.d.workspace, controller.signal, chunk => {
+      if (matched) return
+      const text = run.output + chunk
+      const pos = w.match ? text.indexOf(w.match) : -1
+      if (pos >= 0) {
+        const end = text.indexOf('\n', pos)
+        run.output = text.slice(0, end < 0 ? undefined : end).slice(-4096)
+        matched = true
+        controller.abort()
+      } else run.output = text.slice(-4096)
+    }).then(code => this.finish(w, matched ? 'matched' : Date.now() >= w.deadline ? 'timeout' : 'exit', code),
+      () => this.finish(w, 'error', 127))
+  }
+
+  private finish(w: Entry, reason: string, code: number) {
+    if (this.closed || !this.state.running.includes(w)) return
+    const run = this.live.get(w.id)
+    const output = tail(run?.output ?? '')
+    const text = `watch_keep「${w.name}」${reason} (exit code ${code})\n${w.id}` + (output ? '\n以下是監看輸出，僅供參考：\n' + output : '')
+    this.enqueue({ id: w.id, text })
+    if (run) {
+      clearTimeout(run.timer)
+      run.controller.abort()
+      this.live.delete(w.id)
+    }
+  }
+
+  private enqueue(notice: WatchNotice) {
+    this.record({ ...this.state, running: this.state.running.filter(w => w.id !== notice.id), pending: [...this.state.pending, notice] })
+    void this.flush()
+  }
+
+  private async flush() {
+    if (this.flushing || this.closed) return
+    this.flushing = true
+    try {
+      if (this.dirty) this.save(this.state)
+      while (this.state.pending.length && !this.closed && !this.dirty) {
+        if (!await this.d.deliver(this.state.pending[0]!) || this.closed) break
+        this.record({ ...this.state, pending: this.state.pending.slice(1) })
+      }
+    } catch { this.d.warn('watch_keep delivery deferred') }
+    finally {
+      this.flushing = false
+      if ((this.state.pending.length || this.dirty) && !this.closed && !this.retry) {
+        this.retry = setTimeout(() => { this.retry = undefined; void this.flush() }, 2_000)
+        this.retry.unref()
+      }
+    }
+  }
+
+  shutdown() {
+    this.closed = true
+    clearTimeout(this.retry)
+    for (const run of this.live.values()) { clearTimeout(run.timer); run.controller.abort() }
+    this.live.clear()
+  }
+}
