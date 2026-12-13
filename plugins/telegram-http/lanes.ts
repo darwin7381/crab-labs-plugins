@@ -352,7 +352,6 @@ export function lanesInit(deps: LanesDeps): void {
       if ((line.rec === 'main' && !('peer_claims' in line)) || (line.rec === 'msg' && line.state === 'bound')) journalMainPeerClaims()
     })
     main.initMain()
-    events = createEvents(journal, writeOpenHandoffs)
     restorePeerReplies()
     restoreRejectedReminders()
     restoreReceipts()                               // 1.41.1 (Metis mail #11280): a receipt recorded met on a scheduler refusal is owed again
@@ -6848,9 +6847,9 @@ export const __runSteer = (laneId: string, ev: InEvent): void => { const r = run
 /** tests only (002w A): the event set of the run going on in this lane (its event, what rides in it, Joey's messages steered into it) */
 export const __runEvents = (laneId: string): string[] => { const r = running.get(laneId); return r ? runEventIds(r.tok) : [] }
 const laneMeshSend = (b: unknown): Promise<any> => meshSendHook ? meshSendHook(b) : inboxPost('/lanes/send', b)
-export function interimText(peer?: string, walled = main.wallDelivery().active): string {
+export function interimText(peer?: string, walled = main.wallDelivery().active, due?: number): string {
   const card = focusText()
-  const status = !walled ? '由主線接手處理。' : quotaTextAllowed(peer)
+  const status = !walled ? (due === undefined ? '由主線接手處理。' : `主線會在 ${simTime(due)} 前直接回你。`) : quotaTextAllowed(peer)
     ? '主線目前受用量或帳號限制，恢復後才能處理。' : '主線現在收不到東西，能收了才會處理。'
   return `這件事已經交給 ${D.agent} 的主線。${status}`
     + (card ? `主線目前的焦點卡：「${card.replace(/\s+/g, ' ').slice(0, 300)}」` : '')   // 002r (B09): what the main is busy with and until when, in the router's own line
@@ -6871,7 +6870,7 @@ async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: numbe
   if (!outboundGate(th, hop, false, ev, lane.id).ok) return null           // 002w (C): past the limit the conversation is stopped (stopThread), not skipped silently
   const due = dueAt ?? Date.now() + PROMISE_MIN * 60_000                  // WO-128: a card that can wait: the main answers by the card's deadline
   const walled = main.wallDelivery().active
-  const text = interimText(from, walled)
+  const text = interimText(from, walled, takingItems() ? due : undefined)
   if (th) { th.last = nowIso(); if (!th.peer) th.peer = from }
   // WO-140 (Chiron): the interim owes the peer nothing (the main's answer comes later): it goes out no_reply, so the peer's end-of-turn check asks for no answer
   // WO-157 (decision 1): a notice of the daemon's own, marked by its sender: the receiver records it, wakes nobody (urgency silent; the text unchanged)
