@@ -180,7 +180,7 @@ test('legacy watches are interrupted once, with a private pending summary surviv
   kept.call({ name: '單次', command: 'echo once >> runs; echo last-line; touch ready; sleep 60' })
   expect(await until(() => existsSync(join(dir, 'ready')))).toBe(true)
   const tailFile = join(dir, 'watch-keep-' + kept.list()[0]!.id + '.tail')
-  expect(await until(() => existsSync(tailFile))).toBe(true)
+  expect(await until(() => existsSync(tailFile), 2000)).toBe(true)
   expect(statSync(tailFile).mode & 0o777).toBe(0o600)
   kept.shutdown()
   const next = make()

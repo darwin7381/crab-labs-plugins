@@ -177,8 +177,17 @@ for (const lanes of [true, false]) {
       expect(runs()).toBe('started\n')
       expect(l.messages).toHaveLength(0)
       await d.kill()
+      if (record) {
+        // A malformed opt-in in the same registry must not hide the MCP tool,
+        // launch this command or suppress the valid watches' restart summary.
+        const file = join(d.stateDir, 'watch-keep.json'), state = JSON.parse(readFileSync(file, 'utf8'))
+        state.running.unshift({ ...state.running[0], id: randomUUID(), name: '錯誤設定',
+          command: 'touch rejected-command-only', rerun_on_restart: 'true' })
+        writeFileSync(file, JSON.stringify(state))
+      }
       d = await l.boot()
       await l.register(second, 'resume')
+      expect((await (await d.client()).listTools()).tools.some(t => t.name === 'watch_keep')).toBe(true)
       expect(await until(() => runs() === 'started\nstarted\n')).toBe(true)
       expect(await list()).toEqual([job])
       expect(await until(() => l.messages.some(m => m.content.includes('重新啟動：報價更新')))).toBe(true)
@@ -189,6 +198,12 @@ for (const lanes of [true, false]) {
       expect(summary).toContain('「等壓縮」interrupted')
       expect(summary).toContain('17\n18\nprivate-before-restart')
       expect(summary).not.toContain('1\n2\n3\n')
+      if (record) {
+        expect(summary).toContain('錯誤設定')
+        expect(summary).toContain('rerun_on_restart')
+        expect(summary).not.toContain('rejected-command-only')
+        expect(existsSync(join(d.ws, 'rejected-command-only'))).toBe(false)
+      }
       expect(readFileSync(join(d.ws, 'attempts'), 'utf8')).toBe('once\n')
       if (lanes) {
         // One inbound offer opens one turn. Accept the restart summary before the result.
@@ -211,9 +226,11 @@ for (const lanes of [true, false]) {
       expect(readFileSync(join(d.ws, 'ends'), 'utf8')).toBe('ended\n')
       expect(await list()).toEqual([])
       await onsen?.pull('stopped')
-      const publicViews = [d.log(), lanes ? await l.state() : '', onsen?.check() ?? '',
+      const recorded = onsen?.check() ?? ''
+      expect(recorded).not.toContain(job.id)
+      const publicViews = [d.log(), lanes ? await l.state() : '', recorded,
         await (await fetch('http://127.0.0.1:' + d.port + '/healthz')).text()]
-      for (const view of publicViews) for (const marker of ['private-command-only', 'private-before-restart', 'secret-result'])
+      for (const view of publicViews) for (const marker of ['private-command-only', 'private-before-restart', 'secret-result', 'rejected-command-only'])
         expect(view).not.toContain(marker)
     } finally { await l.close(); await onsen?.close() }
   }, 30_000)
