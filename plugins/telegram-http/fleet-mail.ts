@@ -38,8 +38,8 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
     let to = send ? String(b.to ?? '').trim().toLowerCase() : ''
     if (reply) {
       const m = await btccMail('GET', `/api/mesh/mail/${reply[1]}`, undefined, true).catch(() => null)
-      if (m?.status !== 200 || !m.json?.from) return { status: 400, json: { detail: '查不到原信的寄件人。' } }
-      to = String(m.json.from).toLowerCase()
+      if (m?.status === 200 && m.json?.from) to = String(m.json.from).toLowerCase()
+      else if (b.if_no_newer_from != null) return { status: 400, json: { detail: '查不到原信的寄件人。' } }
     }
     const text = [b.title, b.ask, b.body].filter(x => typeof x === 'string' && x).join('\n')
     if (to) { const refused = await Lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } } }

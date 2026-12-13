@@ -21,6 +21,7 @@ const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'f
 let oldOnsen = false
 const retraction = { id: '34412', at: '2026-12-10T02:07:11Z', preview: '撤回，先停' }
 const guarded: any[] = []
+const replies: string[] = [], laneOpens: string[] = []
 const sends: any[] = [], asked: any[] = [], mails: any[] = [], checked: number[] = [], opened: number[] = [], outbound: any[] = []
 let seq = 0
 const callOf: Record<string, string> = { '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
@@ -34,6 +35,15 @@ beforeAll(async () => {
   onsen = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname.replace(/^\/api\/onsen/, '')
     if (req.headers.get('authorization') !== `Bearer ${CRED}`) return Response.json({ detail: 'auth' }, { status: 401 })
+    if (path === '/v1/mail/88') return Response.json({}, { status: 503 })
+    if (path === '/mail/88/reply') {
+      replies.push(path)
+      return Response.json({ id: 89, stored: true })
+    }
+    if (path === '/mail/81' && new URL(req.url).searchParams.get('by') === 'lane') {
+      laneOpens.push(new URL(req.url).search)
+      return Response.json({ id: 81, from: 'eve' })
+    }
     if (path === '/v1/mail/81') return Response.json({ data: { id: '81', from: 'eve', to: ['kot'] } })
     if (path === '/mail/81') opened.push(81)
     if (path === '/mail/81/reply') return Response.json({ id: 82, stored: true, in_flight: [retraction] })
@@ -278,3 +288,19 @@ test('show in-flight traffic on success and refusal, without reading the parent 
   const tools = (await client!.listTools()).tools
   for (const name of ['send_to_agent', 'mailbox_reply']) expect(tools.find(t => t.name === name)?.inputSchema.properties).toHaveProperty('if_no_newer_from')
 }, 30_000)
+
+test('unguarded main and lane replies survive an unavailable lookup, guarded ones stop and successful lane replies mark lane_read', async () => {
+  for (const guard of [undefined, 'seen']) {
+    const args = { id: 88, body: '回答', if_no_newer_from: guard }
+    const main: any = await client!.callTool({ name: 'mailbox_reply', arguments: args })
+    const lane = await inboxRpc('mail-tool', { name: 'mailbox_reply', args, lane: 'kot.mail.4' })
+    expect(!!main.isError).toBe(!!guard)
+    expect(!!lane.isError).toBe(!!guard)
+    expect(replies).toHaveLength(2)
+  }
+  expect(logOf()).toContain('mailbox_reply #88')
+  expect(laneOpens).toHaveLength(0)
+  const lane = await inboxRpc('mail-tool', { name: 'mailbox_reply', args: { id: 81, body: '回答' }, lane: 'kot.mail.4' })
+  expect(!!lane.isError).toBe(false)
+  expect(laneOpens).toEqual(['?by=lane&lane=kot.mail.4'])
+}, 30000)

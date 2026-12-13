@@ -2300,8 +2300,15 @@ async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, pe
     headers: { 'Content-Type': 'application/json', 'User-Agent': `agent-inbox/${INBOX_SELF}`, ...meshAuth() },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(10000),
-  }, body, MAIL_ONSEN ? 'onsen' : 'btcc')
-  if (peek && MAIL_ONSEN) return { status: r.status, json: r.json?.data ?? {} }
+  }, body, MAIL_ONSEN ? 'onsen' : 'btcc').catch(e => {
+    if (!peek) throw e
+    return { status: 599, json: null }
+  })
+  if (peek) {
+    const json = (MAIL_ONSEN ? r.json?.data : r.json) ?? {}
+    if (r.status !== 200 || !json.from) log('warn', `mailbox_reply #${path.split('/').pop()!.split('?')[0]} sender lookup failed (HTTP ${r.status})`)
+    return { status: r.status, json }
+  }
   messageTool.mail(method, path, body, r)
   // a mail BTCC pushes because the recipient's mailbox is off: BTCC writes its Onsen copy itself (mesh.push, WO-156); the daemon's copy
   // (mirrorPushedMail, 1.51.0) was removed in 1.52.0 (WO-158)
@@ -4536,11 +4543,16 @@ if (Lanes.LANES_ON) {
           // Sonn #11115: the lane reads the original only to know whom the reply goes to; by=lane, so the main's 「主線已讀」 stays the main's (WO-124)
           const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`, undefined, true).catch(() => null)
           to = m?.status === 200 && m.json?.from ? String(m.json.from) : undefined
-          if (!to) return { text: '查不到原信的寄件人，沒有寄出。', isError: true }
-          { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
+          if (!to && args.if_no_newer_from != null) return { text: '查不到原信的寄件人，沒有寄出。', isError: true }
+          if (to) { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
         }
         // WO-124: the mail lane's opens are 車道讀過 (BTCC by=lane), not the main's read
         const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)
+        // Preserve the lane read receipt without advancing it before Onsen checks a guarded reply.
+        if (MAIL_ONSEN && name === 'mailbox_reply' && !res?.isError) {
+          const opened = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`).catch(() => null)
+          if (opened?.status !== 200) log('warn', `mailbox_reply #${args.id} lane read receipt failed`)
+        }
         return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}), ...(res?.mail ? { mail: res.mail } : {}) }
       },
       // Use the same unchecked list as mailbox_list. The due endpoint covers only a deadline window.
