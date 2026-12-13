@@ -34,6 +34,8 @@ import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { isNonPersonKind, whoOf, type CallCheck, type CallRef, type CallWait } from './onsen-client.ts'
 import { createEvents, matterKey, owing, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
 import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } from './lanes-topics.ts'
+import { laneHistory } from './lanes-history.ts'
+import { journalLimit, journalNames, rotateJournal, fileLines } from './journal-files.ts'
 import { writeLaneState } from './lanes-state-file.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
 import {
@@ -283,12 +285,17 @@ function writeJsonAtomic(p: string, v: unknown, mode = 0o600): void {
   writeFileSync(tmp, JSON.stringify(v, null, 2), { mode })
   renameSync(tmp, p)
 }
-function appendJsonl(name: string, rec: Record<string, unknown>): void {
-  try { appendFileSync(join(LANES_DIR, name), JSON.stringify({ ts: nowIso(), ...rec }) + '\n') } catch (e) {
+function appendJsonl(name: `${typeof journalNames[number]}.jsonl`, rec: Record<string, unknown>): void {
+  try {
+    const text = JSON.stringify({ ts: nowIso(), ...rec }) + '\n', path = join(LANES_DIR, name)
+    rotateJournal(path, Buffer.byteLength(text), journalLimit())
+    appendFileSync(path, text, { mode: 0o600 })
+    history().sync(name.slice(0, -'.jsonl'.length) as typeof journalNames[number])
+  } catch (e) {
     D?.log('error', `lanes: append ${name} failed: ${e}`)
   }
 }
-const ledgerPath = () => join(LANES_DIR, 'ledger.jsonl')
+const history = () => laneHistory(LANES_DIR)
 /** PL6: the ONE writer of a route record: routing.jsonl and its Logos mirror (lane.route) get the same row. `thread` is the owner's thread (the
  *  conversation the event belongs to after routing); `peer_thread` is the thread the sender supplied. */
 function routeRow(r: Record<string, unknown> & { event: string; rule: string }, ev?: InEvent): void {
@@ -314,6 +321,10 @@ export function lanesInit(deps: LanesDeps): void {
   setJevKeyDefault(join(deps.workspaceDir, '.secrets', 'typesafe.env'))      // lanes-golive: the fleet's key place (the agent's workspace .secrets)
   for (const d of ['', 'run']) mkdirSync(join(LANES_DIR, d), { recursive: true, mode: 0o700 })
   if (deps.role === 'tg') {
+    for (const name of journalNames) {
+      rotateJournal(join(LANES_DIR, name + '.jsonl'), 0, journalLimit())
+      history().sync(name)
+    }
     loadState()
     if (retitleThreads('start')) saveState()        // WO-164 titles: the open threads get their titles from the key (Onsen: at the handshake's sync)
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.jsonl'))
@@ -2218,8 +2229,7 @@ const MAIL_ROTATE_FRESH = (): number => num('LANES_MAIL_ROTATE_FRESH', 100_000)
 /** the fresh tokens of the lane's last run: its record, else (a lane of a version before 1.38.3) its last exit row in lanes.jsonl */
 function lastRunFresh(l: Lane): number {
   if (typeof l.last_fresh === 'number') return l.last_fresh
-  const row = readJsonl('lanes.jsonl').filter(r => r.lane === l.id && r.kind === 'exit' && typeof r.tokens_fresh === 'number').pop()
-  return row ? Number(row.tokens_fresh) : 0
+  return history().sync('lanes').lastFresh(l.id)
 }
 /** why this mail lane is due for renewal, or null: its thread's fresh tokens, its last run's, or its thread over the budget itself */
 function mailRotateWhy(l: Lane): string | null {
@@ -2711,7 +2721,7 @@ function cardWake(tok: RunTok, lane: Lane, w: Wait, bl: Blocked | null): string 
 /** item 5: a decision's run hands the matter back: the card, and what this run did (its ledger rows, then the tools it used) */
 function handBackBlock(tok: RunTok, lane: Lane): string {
   const d = tok.decision!
-  const done = readJsonl('ledger.jsonl').filter(r => r.event === tok.evId && r.lane === lane.id && ['action', 'commitment', 'notify', 'receipt', 'fyi'].includes(String(r.kind)))
+  const done = history().sync('ledger').actions(tok.evId, lane.id)
     .map(r => `- ${clip(String(r.text ?? ''), 200)}`)
   const used = (tok.calls ?? []).filter(c => c.name !== 'mcp__lane__handoff_main').map(c => toolBrief(c)).slice(-10)
   return ['', `〔系統附上｜一來一回〕主線先前回的決定：${decisionWords(d.decision, d.note)}（信箱 #${d.mail_id}${d.title ? `「${d.title}」` : ''}）。分身照決定做不下去，整件交回你；這件事不會再問第二次。`,
@@ -3607,7 +3617,9 @@ function steerRun(ev: InEvent, lane: Lane, base: { rule: string; critical?: bool
   return { ...base, target: 'lane', lane: lane.id, note: `steering: handed to the running ${run.runId}; delivered at its next tool boundary (not queued behind it)` }
 }
 function readJsonlFile(path: string): any[] {
-  try { return readFileSync(path, 'utf8').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) } catch { return [] }
+  const rows: any[] = []
+  try { for (const { text } of fileLines(path, true)) { try { rows.push(JSON.parse(text)) } catch {} } } catch {}
+  return rows
 }
 function setPendingSteer(lane: string, pending: SteerRec[]): void {
   if (pending.length) S.steering![lane] = pending
@@ -8411,9 +8423,7 @@ export const __topicFinishing = (): Promise<void> => Promise.all([...topicFinish
  *  file is an empty ledger). */
 export function ledgerQueryTool(a: any): string {
   if (!a?.handoff && !String(a?.kind ?? '').trim() && !String(a?.text ?? '').trim()) return activityList(a?.since)
-  let raw: string | null = null
-  try { raw = readFileSync(ledgerPath(), 'utf8') } catch { raw = null }
-  return queryLedger(raw, a ?? {}, Date.now())
+  return queryLedger(history().sync('ledger').lookup(), a ?? {}, Date.now())
 }
 
 // ------------------------------------------------------------------ 002k (D1): the main decides memory proposals
@@ -8528,13 +8538,8 @@ function listLanes(filter: string): string {
   if (!['live', 'closed', 'all'].includes(filter)) return 'lanes_list: state must be live, closed, or all.'
   const rows: string[] = []
   const listed = new Set<string>()
-  let oldCloses: Map<string, string> | undefined
-  function closedAt(l: Lane): string | undefined {
-    if (l.closed_at || l.rotated?.at) return l.closed_at ?? l.rotated?.at
-    // Pre-WO-227 lanes did not keep closed_at. Their last run may predate their close.
-    oldCloses ??= new Map(readJsonl('lanes.jsonl').filter(r => ['closed', 'mail_lane_renewed', 'mail_lane_rotated'].includes(r.kind)).map(r => [r.lane, r.ts]))
-    return oldCloses.get(l.id)
-  }
+  const life = history().sync('lanes')
+  const closedAt = (l: Lane) => l.closed_at ?? l.rotated?.at ?? life.closedAt(l.id)
   for (const l of Object.values(S.lanes)) {
     listed.add(l.thread)
     const t = S.threads[l.thread]
@@ -8749,15 +8754,12 @@ function closeRecord(lane: Lane, run: { runId: string; evId: string; tools: Arra
   void finishTopic(lane, who2)                                                       // lanes-topics (item 4): after the run's own last line
 }
 const KIND_EN: Record<string, string> = { reflex: 'reflex', worker: 'worker', fork: 'fork', curator: 'curator', synthesis: 'synthesis' }
-function openedBy(l: Lane): string {
-  const r = readJsonl('routing.jsonl').find(x => x.lane === l.id)
+function openedBy(l: Pick<Lane,'id'>): string {
+  const r = history().sync('routing').opener(l.id)
   if (!r) return '?'
   if (r.rule === 'open_worker') return '主線開的'
   if (r.rule === 'fork') return '主線分身'
-  return `分流器（${r.from ?? r.source ?? '?'}・${r.rule}）`
-}
-function readJsonl(name: string): any[] {
-  try { return readFileSync(join(LANES_DIR, name), 'utf8').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) } catch { return [] }
+  return `分流器（${r.sender}・${r.rule}）`
 }
 function findLane(arg: string): Lane | null {
   const a = arg.trim().toLowerCase()

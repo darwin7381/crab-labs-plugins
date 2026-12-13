@@ -236,65 +236,87 @@ export function foldSettled(rows: LedgerRec[]): LedgerRec[] {
   }
   return out
 }
-function queryLedgerBase(raw: string | null, q: { since?: unknown; kind?: unknown; text?: unknown }, now: number): string {
+type SearchResult = { total: number; rows: LedgerRec[] }
+export interface LedgerLookup {
+  counts(): Record<string, number>
+  search(kind: string, since: number | null, limit: number, match?: (r: LedgerRec) => boolean, told?: boolean): SearchResult
+  handoff(id: string): string[]
+}
+function memoryLedger(raw: string | null): LedgerLookup {
+  const original = (raw ?? '').split('\n').map(parseLedgerLine).filter((r): r is LedgerRec => !!r)
+  const all = foldSettled(original)
+  return {
+    counts() {
+      const out: Record<string, number> = Object.create(null)
+      for (const row of all) out[row.kind] = (out[row.kind] ?? 0) + 1
+      return out
+    },
+    search(kind, since, limit, match, told) {
+      const hits = all.filter(r => (!kind || r.kind === kind) && (since === null || Date.parse(r.ts) >= since)
+        && (!match || match(r)) && (!told || isTold(r)))
+      return { total: hits.length, rows: hits.slice(-limit) }
+    },
+    handoff: id => original.filter(r => r.kind === 'escalation' && r.refs?.handoff === id).map(r => r.text),
+  }
+}
+function matching(needle: string): ((row: LedgerRec) => boolean) | undefined {
+  if (!needle) return
+  const match = textMatcher(needle)
+  return r => match(`${r.text} ${r.lane} ${r.thread ?? ''} ${r.refs ? JSON.stringify(r.refs) : ''}`)
+}
+function queryLedgerBase(source: LedgerLookup, q: { since?: unknown; kind?: unknown; text?: unknown }, now: number): string {
   const kindIn = typeof q.kind === 'string' ? q.kind.trim().toLowerCase() : ''
   const kindKnown = !kindIn || (LEDGER_KINDS as readonly string[]).includes(kindIn)
   const since = parseSince(q.since, now)
   if (since === 'bad') return `since 格式不對：${String(q.since)}。用時間（2026-11-13 12:00；不寫時區就當成 ${TZ_LABEL}）或相對時間（-4h、-30m、-2d）。`
   const text = typeof q.text === 'string' ? q.text.trim() : ''
   const echo = `since=${typeof q.since === 'string' && q.since.trim() ? q.since.trim() : '-'} kind=${kindIn || '-'} text=${text ? clip(text, 80) : '-'}`
-  const all = foldSettled((raw ?? '').split('\n').filter(Boolean).map(parseLedgerLine).filter((r): r is LedgerRec => !!r))
-  if (!all.length) return `帳本還沒有任何紀錄（ledger.jsonl 不存在或是空的）。${echo}`
-  const counts = LEDGER_KINDS.map(k => `${k} ${all.filter(r => r.kind === k).length}`).join('、')
-  const find = (kind: string, needle: string): LedgerRec[] => {
-    const match = needle ? textMatcher(needle) : null
-    return all.filter(r => {
-      if (kind && r.kind !== kind) return false
-      if (since !== null && !(Date.parse(r.ts) >= since)) return false
-      return !match || match(`${r.text} ${r.lane} ${r.thread ?? ''} ${r.refs ? JSON.stringify(r.refs) : ''}`)
-    })
-  }
+  const byKind = source.counts(), total = Object.values(byKind).reduce((sum, n) => sum + n, 0)
+  if (!total) return `帳本還沒有任何紀錄（ledger.jsonl 不存在或是空的）。${echo}`
+  const counts = LEDGER_KINDS.map(k => `${k} ${byKind[k] ?? 0}`).join('、')
+  const find = (kind: string, needle: string) => source.search(kind, since, LEDGER_QUERY_MAX, matching(needle))
   const notes: string[] = []
-  let hit = find(kindKnown ? kindIn : '', text)
+  let hit: SearchResult
   if (!kindKnown) {
     notes.push(`kind「${kindIn}」不是帳本的種類。可用的種類：${LEDGER_KINDS.join(' | ')}（帳本現有筆數：${counts}）。已改成在全部種類裡做全文比對「${text || kindIn}」。`)
     hit = find('', text || kindIn)
-  } else if (!hit.length && kindIn) {
+  } else hit = find(kindIn, text)
+  if (kindKnown && !hit.total && kindIn) {
     notes.push(`帳本裡沒有符合的 kind=${kindIn} 紀錄。可用的種類：${LEDGER_KINDS.join(' | ')}（帳本現有筆數：${counts}）。已改成在全部種類裡比對${text ? `「${text}」` : '（不限內容）'}。`)
     hit = find('', text)
   }
-  if (!hit.length && kindIn) {            // a kind was asked for and nothing at all matched: show the newest entries, never an empty answer
-    notes.push(`在指定的範圍內沒有符合的紀錄（帳本共 ${all.length} 筆；各種類：${counts}）。改列帳本最新的 ${Math.min(LEDGER_FALLBACK_ROWS, all.length)} 筆。`)
-    hit = all.slice(-LEDGER_FALLBACK_ROWS)
+  if (!hit.total && kindIn) {            // a kind was asked for and nothing at all matched: show the newest entries, never an empty answer
+    notes.push(`在指定的範圍內沒有符合的紀錄（帳本共 ${total} 筆；各種類：${counts}）。改列帳本最新的 ${Math.min(LEDGER_FALLBACK_ROWS, total)} 筆。`)
+    const fallback = source.search('', null, LEDGER_FALLBACK_ROWS)
+    hit = { rows: fallback.rows, total: fallback.rows.length }
   }
-  if (!hit.length) return `帳本查詢：沒有符合的紀錄（帳本共 ${all.length} 筆；各種類現有筆數：${counts}）。${echo}`
-  const shown = hit.slice(-LEDGER_QUERY_MAX)
+  if (!hit.total) return `帳本查詢：沒有符合的紀錄（帳本共 ${total} 筆；各種類現有筆數：${counts}）。${echo}`
+  const shown = hit.rows
   const rows = shown.map(ledgerRow)
-  return [...notes, `帳本查詢：符合 ${hit.length} 筆${hit.length > shown.length ? `，只顯示最新 ${shown.length} 筆` : ''}（舊→新，時間為 ${TZ_LABEL}）。${echo}`, ...rows,
+  return [...notes, `帳本查詢：符合 ${hit.total} 筆${hit.total > shown.length ? `，只顯示最新 ${shown.length} 筆` : ''}（舊→新，時間為 ${TZ_LABEL}）。${echo}`, ...rows,
     `（以上只是符合條件的紀錄。帳本各種類現有筆數：${counts}。整天每件事一行的完整清單：ledger_query() 不帶參數。）`].join('\n')
 }
 
 /** The main's (and, read-only, a lane's) ledger lookup. 002k (C3): kind=commitment ALSO lists what was told to peers in the same window
  *  (the action entries of reply_agent / send_to_agent), so a relay or an answer that was not recorded as a commitment still shows (group C:
  *  Joey's "tell Eve" was only an action line). The window is `since`, the narrowing is `text`, as for the commitments above. */
-export function queryLedger(raw: string | null, q: { since?: unknown; kind?: unknown; text?: unknown; handoff?: string }, now: number): string {
+export function queryLedger(raw: string | null | LedgerLookup, q: { since?: unknown; kind?: unknown; text?: unknown; handoff?: string }, now: number): string {
+  const source = raw !== null && typeof raw === 'object' ? raw : memoryLedger(raw)
   if (q.handoff) {
-    const rows = (raw ?? '').split('\n').map(parseLedgerLine).filter(r => r?.kind === 'escalation' && r.refs?.handoff === q.handoff)
-    return rows.length ? rows.map(r => r!.text).join('\n\n') : `帳本沒有交接 ${q.handoff} 的紀錄。`
+    const rows = source.handoff(q.handoff)
+    return rows.length ? rows.join('\n\n') : `帳本沒有交接 ${q.handoff} 的紀錄。`
   }
-  const base = queryLedgerBase(raw, q, now)
+  const base = queryLedgerBase(source, q, now)
   const kindIn = typeof q.kind === 'string' ? q.kind.trim().toLowerCase() : ''
   const since = parseSince(q.since, now)
   if (kindIn !== 'commitment' || since === 'bad') return base
   const text = typeof q.text === 'string' ? q.text.trim() : ''
-  const match = text ? textMatcher(text) : null
-  const told = (raw ?? '').split('\n').filter(Boolean).map(parseLedgerLine).filter((r): r is LedgerRec => !!r && isTold(r))
-    .filter(r => (since === null || Date.parse(r.ts) >= since) && (!match || match(`${r.text} ${r.lane} ${r.thread ?? ''} ${r.refs ? JSON.stringify(r.refs) : ''}`)))
-  const shown = told.slice(-LEDGER_QUERY_MAX)
+  const told = source.search('action', since, LEDGER_QUERY_MAX, matching(text), true)
+  const shown = told.rows
   const rows = shown.map(ledgerRow)
   const fresh = rows.filter(r => !base.includes(r))                  // the widened answer above may already list some of them
   return [base,
-    `〔窗口內對 peer 說過的話：${told.length} 筆${told.length > shown.length ? `，只顯示最新 ${shown.length} 筆` : ''}（reply_agent / send_to_agent 的 action 紀錄；沒有記成承諾的轉述或答應也在這裡，要自己看一眼；舊→新，時間為 ${TZ_LABEL}）〕`,
+    `〔窗口內對 peer 說過的話：${told.total} 筆${told.total > shown.length ? `，只顯示最新 ${shown.length} 筆` : ''}（reply_agent / send_to_agent 的 action 紀錄；沒有記成承諾的轉述或答應也在這裡，要自己看一眼；舊→新，時間為 ${TZ_LABEL}）〕`,
     ...(fresh.length ? fresh : [rows.length ? '（都已列在上面）' : '（這個範圍內沒有）'])].join('\n')
 }
 

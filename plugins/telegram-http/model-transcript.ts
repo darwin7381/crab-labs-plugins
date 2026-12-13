@@ -46,8 +46,7 @@ export function lastAnswerModel(path: string, main = true, maxBytes = 64 * 1024 
     const size = fstatSync(fd).size, sid = basename(path, '.jsonl')
     const requests = new Map<string, number>()
     let hit: { id: string; at: number; answered: number; ref?: string; start: number } | null = null
-    for (const { start, text } of linesBack(fd, size)) {
-      if (size - start > maxBytes) break
+    for (const { start, text } of linesBack(fd, size, Math.max(0, size - maxBytes))) {
       // Claude Code writes the request row next to its answer, before or after it: look a little further for it.
       if (hit && hit.start - start > 1024 * 1024) break
       const request = text.includes('"api-request"'), answer = !hit && text.includes('"assistant"')
@@ -84,8 +83,7 @@ export function submittedQueue(path: string, sid: string, command: string): () =
     try {
       if (fstatSync(fd).ino !== end.ino) return 'changed'
       let found = false
-      for (const { start, text } of linesBack(fd, end.size)) {
-        if (start < before.size) break
+      for (const { text } of linesBack(fd, end.size, before.size)) {
         let r
         try { r = JSON.parse(text) } catch { continue }
         if (r?.type !== 'queue-operation' || r.sessionId !== sid || r.isSidechain) continue
@@ -107,7 +105,7 @@ export function requestSince(path: string, sid: string, since: number): boolean 
   let fd: number
   try { fd = openSync(path, 'r') } catch { return false }
   try {
-    for (const { text } of linesBack(fd, end.size)) {
+    for (const { text } of linesBack(fd, end.size, Math.max(0, end.size - 8 * 1024 * 1024))) {
       let r
       try { r = JSON.parse(text) } catch { continue }
       const at = Date.parse(r?.timestamp ?? '')
@@ -177,8 +175,7 @@ export function controlOutput(path: string, sid: string, command: string, since:
   try {
     const size = fstatSync(fd).size
     let output: { text: string; local: boolean; parent?: string } | undefined
-    for (const { start, text } of linesBack(fd, size)) {
-      if (size - start > 1024 * 1024) break
+    for (const { text } of linesBack(fd, size, Math.max(0, size - 1024 * 1024))) {
       let r
       try { r = JSON.parse(text) } catch { output = undefined; continue }
       if (r?.sessionId !== sid || r.isSidechain || r.isApiErrorMessage || r.querySource && r.querySource !== 'repl_main_thread') continue
@@ -208,7 +205,7 @@ function newestChange(fd: number, mark: Mark, from: number) {
   const sid = basename(mark.path, '.jsonl')
   let output: ModelChange | null = null, newest: ModelChange | null = null
   let completeThrough = 0
-  for (const { start, next, text } of linesBack(fd, mark.size)) {
+  for (const { start, next, text } of linesBack(fd, mark.size, Math.max(0, mark.size - 8 * 1024 * 1024, from - 256 * 1024))) {
     if (!completeThrough) completeThrough = next
     if (start < from && !output) break
     let r

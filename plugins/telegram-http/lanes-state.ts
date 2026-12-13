@@ -9,7 +9,8 @@
  * `version` = how many lines the record has, so "changed since version v" is exact (a timestamp is not: two lines can share a millisecond).
  * `wake` lines (M4) are a log of decisions, not a record: they are not folded.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs'
+import { appendFileSync, existsSync, mkdirSync } from 'fs'
+import { fileLines } from './journal-files.ts'
 import { dirname } from 'path'
 
 export type RecKind = 'msg' | 'main' | 'event' | 'run' | 'wake'
@@ -42,7 +43,7 @@ export class Journal {
   load(): number {
     if (!existsSync(this.path)) return 0
     let k = 0
-    for (const l of readFileSync(this.path, 'utf8').split('\n')) {
+    for (const { text: l } of fileLines(this.path, true)) {
       if (!l) continue
       let j: any
       try { j = JSON.parse(l) } catch { continue }

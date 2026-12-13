@@ -7,7 +7,7 @@ import { ChildUsage, USAGE_BYTES_PER_COMPOSITION, type ChildTokens } from './chi
 import { ChildTranscripts, clipped, type ChildDoing } from './children-transcript.ts'
 import { watchAgentRows, type AgentActivity, type ReportChild, type RowFeatures } from './onsen-agent-rows.ts'
 import { redact } from './duty-officer.ts'
-import { linesBack } from './transcript-lines.ts'
+import { journalFiles, journalTail } from './journal-files.ts'
 import type { MainShellNotice } from './main-shell-notice.ts'
 
 export type { ChildDoing } from './children-transcript.ts'
@@ -67,29 +67,29 @@ class LaneTitles {
   private fallback(path: string, wanted: Map<string, ChildLane>): Map<string, string> {
     if (!wanted.size) return new Map()
     try {
-      const st = statSync(path)
+      const files = journalFiles(path)
+      const latest = files.at(-1)
+      if (!latest) return new Map()
+      const st = statSync(latest)
       const key = JSON.stringify([st.ino, st.size, st.mtimeMs, ...Array.from(wanted.values(), l => [l.id, l.run.event, l.run.at])])
       if (this.key === key) return this.routes
       const routes = new Map<string, string>()
-      const fd = openSync(path, 'r')
-      try {
-        // Only the newest part of the routing log: a lane shown here ran within the display window, and the file reaches
-        // 11 MB on a busy agent (a lane with no matching row made this read all of it at every change).
-        const size = fstatSync(fd).size
-        for (const { text } of linesBack(fd, size, Math.max(0, size - ROUTING_BACK_BYTES))) {
-          let row
-          try { row = JSON.parse(text) } catch { continue }
-          const lane = wanted.get(row?.lane)
-          if (!lane || row.target && row.target !== 'lane') continue
-          // Match the event that actually started the run. Another item may
-          // have been routed to this same lane while it was busy.
-          if (lane.run.event ? row.event !== lane.run.event : Date.parse(row.ts) > Date.parse(lane.run.at)) continue
-          const title = triggerTitle(row)
-          if (title) routes.set(lane.id, title)
-          wanted.delete(lane.id)
-          if (!wanted.size) break
-        }
-      } finally { closeSync(fd) }
+
+      // Only the newest part of the routing log: a lane shown here ran within the display window, and the file reaches
+      // 11 MB on a busy agent (a lane with no matching row made this read all of it at every change).
+      for (const { text } of journalTail(files, ROUTING_BACK_BYTES)) {
+        let row
+        try { row = JSON.parse(text) } catch { continue }
+        const lane = wanted.get(row?.lane)
+        if (!lane || row.target && row.target !== 'lane') continue
+        // Match the event that actually started the run. Another item may
+        // have been routed to this same lane while it was busy.
+        if (lane.run.event ? row.event !== lane.run.event : Date.parse(row.ts) > Date.parse(lane.run.at)) continue
+        const title = triggerTitle(row)
+        if (title) routes.set(lane.id, title)
+        wanted.delete(lane.id)
+        if (!wanted.size) break
+      }
       this.key = key
       this.routes = routes
       return routes

@@ -1,16 +1,15 @@
-import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, extname, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { redact } from './duty-officer.ts'
 import { featureOn } from './onsen-accepts.ts'
-import { parseLedgerLine } from './lanes-digest.ts'
+import { laneHistory } from './lanes-history.ts'
 import { readOpenTasks, taskListId } from './lanes-open-work.ts'
 import { readContext, type ContextSample } from './watch-context.ts'
 import { WatchTranscript, type Compactions } from './watch-transcript.ts'
 import { withModelRefusal, withoutModelRefusal, type Observation } from './screen-status.ts'
 import { HEARTBEAT_MS } from './onsen-observation.ts'
-import { linesBack } from './transcript-lines.ts'
 
 type Start = 'startup' | 'resume' | 'clear' | 'compact'
 type Commitment = { id: string; who: string; what: string; due: string | null }
@@ -43,51 +42,18 @@ function tasks(sid: string | null, list: string | undefined, now: number): Work[
   } catch { return null }
 }
 
-// The ledger is append-only. Fold complete new lines only, keeping the open tool promises across reads.
-class Commitments {
-  private inode = -1
-  private offset = 0
-  private open = new Map<string, { value: Commitment; created: number; offset: number }>()
-
-  read(path: string): Commitment[] {
-    let fd: number
-    try { fd = openSync(path, 'r') } catch { return [] }
-    try {
-      const stat = fstatSync(fd)
-      if (stat.ino !== this.inode || stat.size < this.offset) {
-        this.open.clear()
-        this.offset = 0
-        this.inode = stat.ino
-      }
-      if (stat.size > this.offset) {
-        const seen = new Set<string>()
-        let next = this.offset
-        for (const line of linesBack(fd, stat.size, this.offset)) {
-          next = Math.max(next, line.next)
-          const row = parseLedgerLine(line.text)
-          if (row?.lane !== 'main') continue
-          const refs = row.refs
-          const done = row.kind === 'action' && typeof refs?.commitment_done === 'string'
-          const id = done ? refs.commitment_done : row.kind === 'commitment' && refs?.from === 'main-tool' ? refs.id : null
-          if (typeof id !== 'string' || !id || seen.has(id)) continue
-          seen.add(id)  // newest change to this promise wins
-          if (done) this.open.delete(id)
-          else if (typeof refs.who === 'string' && typeof refs.what === 'string') {
-            const due = typeof refs.due === 'string' && Number.isFinite(Date.parse(refs.due)) ? new Date(refs.due).toISOString() : null
-            this.open.set(id, { value: { id: redact(id), who: redact(refs.who), what: masked(refs.what, 160), due }, created: Date.parse(row.ts) || 0, offset: line.start })
-          }
-        }
-        this.offset = next // an incomplete last line is retried after its newline arrives
-      }
-      const dueTime = (c: Commitment) => c.due ? Date.parse(c.due) : Infinity
-      return [...this.open.values()].sort((a, b) => dueTime(a.value) - dueTime(b.value) ||
-        b.created - a.created || b.offset - a.offset).slice(0, 5).map(c => c.value)
-    } catch { return [] } finally { closeSync(fd) }
-  }
+function commitments(dir: string): Commitment[] {
+  try {
+    const rows = laneHistory(dir).sync('ledger').promises().filter(r => r.refs?.id && typeof r.refs.who === 'string' && typeof r.refs.what === 'string')
+    const due = (r: typeof rows[number]) => typeof r.refs.due === 'string' && Number.isFinite(Date.parse(r.refs.due)) ? Date.parse(r.refs.due) : Infinity
+    return rows.sort((a,b) => due(a) - due(b) || (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0,5).map(r => ({
+      id: redact(r.refs.id), who: redact(r.refs.who), what: masked(r.refs.what,160),
+      due: Number.isFinite(due(r)) ? new Date(due(r)).toISOString() : null,
+    }))
+  } catch { return [] }
 }
 
 export class WatchWork {
-  private commitments = new Commitments()
   private main = new WatchTranscript()
   private lanes = new Map<string, WatchTranscript>()
   private cached?: { at: number; sid: string | null; registration: string; work: Work }
@@ -117,7 +83,7 @@ export class WatchWork {
       session_start: isStart(reg?.source) ? reg.source : null,
       focus: focus(this.lanesDir),
       tasks: tasks(sid, (sid && this.hookTaskList(sid)) || reg?.task_list_id, now),
-      commitments: this.commitments.read(join(this.lanesDir, 'ledger.jsonl')),
+      commitments: commitments(this.lanesDir),
     }
     this.cached = { at: now, sid, registration, work }
     return work
