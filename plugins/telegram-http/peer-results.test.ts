@@ -192,7 +192,7 @@ test('historical Call evidence follows file order at equal timestamps and waits 
   expect(past).toThrow(/incomplete peer claim evidence/)
   appendFileSync(path, '"id":"e","ts":"' + at + '","btcc_msg_id":null}\n')
   expect(past().get('event', 'e')?.btcc_msg_id).toBeUndefined()
-  rmSync(join(dirname(path), 'journal-index.sqlite'))
+  rmSync(join(dirname(path), 'journal-index.v2.sqlite'))
   expect(past().lastMain?.id).toBe('g')
   writeFileSync(path, '')
   expect(past().lastMain).toBeNull()

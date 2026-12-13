@@ -177,8 +177,10 @@ export class LaneArchive {
       const fd = openSync(tmp, 'wx', 0o600)
       try {
         let copied = 0
+        // A lane-only update must not move its earlier thread past another
+        // owner of the same key. Keep the thread's place in the JSONL.
         const sql = `SELECT l.id,l.start,l.bytes,t.start AS savedStart,t.bytes AS savedBytes
-          FROM lane l LEFT JOIN thread t ON l.thread=t.id AND l.id=t.lane ORDER BY l.rowid`
+          FROM lane l LEFT JOIN thread t ON l.thread=t.id AND l.id=t.lane ORDER BY COALESCE(t.start,l.start)`
         for (const ref of this.db.query<Offset & { id: string; savedStart: number | null; savedBytes: number }, []>(sql).iterate()) {
           const row = readRecord(input, ref)
           if (row.id !== ref.id) throw Error('unsafe lane offset during compaction')
@@ -233,7 +235,10 @@ export class LaneArchive {
   readThread(id: string): SavedThread | undefined {
     return this.record('thread', id)?.archived_thread
   }
-  threadKey(key: string) { return this.db.query<{ id: string }, [string]>('SELECT id FROM thread WHERE indexed_key=? ORDER BY rowid DESC LIMIT 1').get(key)?.id }
+  threadKey(key: string) {
+    return this.db.query<{ id: string }, [string]>(
+      "SELECT id FROM thread WHERE indexed_key=? ORDER BY state IS 'closed', start DESC LIMIT 1").get(key)?.id
+  }
   thread(id: string) { return this.db.query<ThreadSummary, [string]>(`SELECT ${threadColumns} FROM thread WHERE id=?`).get(id) }
   *threads(peer?: string) {
     const select = `SELECT ${threadColumns} FROM thread`

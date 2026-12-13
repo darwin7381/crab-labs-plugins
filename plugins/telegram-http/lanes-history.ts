@@ -6,7 +6,7 @@ import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from '
 import { basename, join } from 'node:path'
 import { parseLedgerLine, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
 import { journalFiles, journalLines, journalNames, type JournalName } from './journal-files.ts'
-import { openLaneIndex, setAsideIndex } from './lanes-index.ts'
+import { journalIndexName, openLaneIndex, setAsideIndex } from './lanes-index.ts'
 
 type Source = { id: number; bytes: number; size: number; mtime: number; tail: string; name: string }
 type FileMark = { key: string; version: string }
@@ -28,25 +28,12 @@ export class LaneHistory {
   constructor(readonly dir: string) {
     this.db = LaneHistory.openIndex(dir)
   }
-  // Both the workspace journals and the state journal use this schema. A
-  // 1.59.54 offset index keeps its ledger rows and cursors on first take boot.
+  // The Telegram and inbox daemons can each reach the index first. Add
+  // take's tables atomically alongside the 1.59.54 offsets, leaving both
+  // 1.59.53's full-text database and any legacy peer index untouched.
   static openIndex(dir: string): Database {
-    const path = join(dir, 'journal-index.sqlite')
-    return openLaneIndex(path, db => {
-      // 1.59.53 and the earlier take branch stored the text and refs. Drop only that
-      // projection and its cursors, and return the freed pages to the OS.
-      const legacy = () => db.query("SELECT 1 FROM pragma_table_info('ledger') WHERE name='text'").get()
-      if (legacy()) {
-        let migrated = false
-        db.transaction(() => {
-          // Another daemon may have upgraded the ledger while we waited.
-          if (!legacy()) return
-          db.exec("DROP VIEW IF EXISTS folded; DROP TABLE ledger; DELETE FROM src WHERE journal='ledger'")
-          migrated = true
-        }).immediate()
-        if (migrated) db.exec('VACUUM')
-      }
-      db.exec(`
+    return openLaneIndex(join(dir, journalIndexName), db => {
+      db.transaction(() => db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
       CREATE TABLE IF NOT EXISTS peer_cursor(file TEXT, bytes INTEGER, mtime REAL, tail TEXT, invalid INTEGER);
@@ -74,7 +61,7 @@ export class LaneHistory {
           (SELECT MAX(x.id) FROM ledger x WHERE x.settles=l.record AND x.id>l.id AND x.id <
             COALESCE((SELECT MIN(y.id) FROM ledger y WHERE y.record=l.record AND y.id>l.id),9223372036854775807))
         WHERE l.settles IS NULL OR NOT EXISTS(SELECT 1 FROM ledger p WHERE p.record=l.settles AND p.id<l.id);
-      `)
+      `)).immediate()
     })
   }
   hasLedger() { return !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
@@ -241,7 +228,10 @@ export function laneHistory(dir: string): LaneHistory {
  * Steady-state writes and all reads stay in the daemon. */
 export function prepareLaneHistory(dir: string): void {
   const history = laneHistory(dir)
+  const path = join(dir, journalIndexName)
+  let original: Stats | null = null
   try {
+    original = stat(path)
     const large = !history.hasLedger() && journalNames.some(name =>
       journalFiles(join(dir, name + '.jsonl')).some(path => (stat(path)?.size ?? 0) >= 8 * 1024 * 1024))
     if (large) {
@@ -252,7 +242,7 @@ export function prepareLaneHistory(dir: string): void {
   } catch (e) {
     history.close()
     current = undefined
-    setAsideIndex(join(dir, 'journal-index.sqlite'), e)
+    setAsideIndex(path, e, original)
     for (const name of journalNames) laneHistory(dir).sync(name)
   }
 }

@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { journalFiles, journalTail, rotateJournal } from './journal-files.ts'
@@ -72,24 +72,30 @@ test('an edited batch item in a rotated segment wins over more than a page of ne
   } finally { h.close() }
 })
 
-test('offset index migrates stored text and resolves settlements, promises and messages across segments', () => {
-  const root = dir(), path = join(root, 'ledger.jsonl'), index = join(root, 'journal-index.sqlite')
+function legacyIndex(path: string) {
+  const db = new Database(path)
+  db.exec(`CREATE TABLE src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT, bytes INTEGER DEFAULT 0,
+    size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
+    CREATE TABLE ledger(id INTEGER PRIMARY KEY, src INTEGER REFERENCES src ON DELETE CASCADE, ts TEXT, ms INTEGER,
+      lane TEXT, thread TEXT, event TEXT, kind TEXT, text TEXT, refs TEXT, record TEXT, settles TEXT, handoff TEXT, msg TEXT)`)
+  return db
+}
+
+test('the offset index leaves the legacy database intact and resolves settlements, promises and messages across segments', () => {
+  const root = dir(), path = join(root, 'ledger.jsonl'), legacyPath = join(root, 'journal-index.sqlite')
   const row = (text: string, refs: object, kind = 'action') => JSON.stringify({ kind, refs, lane: 'main', text, ts: '2026-12-01' }) + '\n'
   const old = row('start', { record: 'r' }) + row('promise', { from: 'main-tool', id: 'p' }, 'commitment')
     + row('handoff', { handoff: 'h' }, 'escalation') + row('sent', { btcc_msg_id: 'mesh-77' })
   const fresh = row('done', { settles: 'r', result: '找到了' }) + row('close', { commitment_done: 'p' })
     + row('next', { from: 'main-tool', id: 'q' }, 'commitment')
   writeFileSync(path, old)
-  const legacy = new Database(index)
-  legacy.exec(`CREATE TABLE src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT, bytes INTEGER DEFAULT 0,
-    size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
-    CREATE TABLE ledger(id INTEGER PRIMARY KEY, src INTEGER REFERENCES src ON DELETE CASCADE, ts TEXT, ms INTEGER,
-      lane TEXT, thread TEXT, event TEXT, kind TEXT, text TEXT, refs TEXT, record TEXT, settles TEXT, handoff TEXT, msg TEXT)`)
+  const legacy = legacyIndex(legacyPath)
   const st = statSync(path)
   legacy.query("INSERT INTO src(journal,ident,name,bytes,size,mtime) VALUES('ledger',?,'ledger.jsonl',?,?,?)")
     .run(st.dev + ':' + st.ino, st.size, st.size, st.mtimeMs)
   legacy.exec("INSERT INTO ledger(src,kind,text) VALUES(1,'action','obsolete')")
   legacy.close()
+  const before = readFileSync(legacyPath)
   const h = new LaneHistory(root)
   try {
     expect(h.hasLedger()).toBe(false)
@@ -102,7 +108,8 @@ test('offset index migrates stored text and resolves settlements, promises and m
     expect(lookup.handoff('h')).toEqual(['handoff'])
     for (const q of [{ kind: 'action' }, { text: '找到了' }, { kind: 'commitment' }])
       expect(queryLedger(lookup, q, 0)).toEqual(queryLedger(old + fresh, q, 0))
-    const check = new Database(index, { readonly: true })
+    expect(readFileSync(legacyPath)).toEqual(before)
+    const check = new Database(join(root, 'journal-index.v2.sqlite'), { readonly: true })
     try {
       expect(check.query("SELECT name FROM pragma_table_info('ledger') WHERE name IN ('text','refs')").all()).toEqual([])
     } finally { check.close() }
@@ -110,7 +117,7 @@ test('offset index migrates stored text and resolves settlements, promises and m
 })
 
 test('take adds peer evidence to a warm 1.59.54 index without resetting ledger offsets', () => {
-  const root = dir(), path = join(dir(), 'state.jsonl'), index = join(root, 'journal-index.sqlite')
+  const root = dir(), path = join(dir(), 'state.jsonl'), index = join(root, 'journal-index.v2.sqlite')
   const at = '2026-12-14T00:00:00.000Z', j = new Journal(path, () => Date.parse(at))
   const claim = { item: '9', call: '42', claim: 'old', event: 'original' }
   j.write('event', claim.event, 'open', { from: 'eve', btcc_msg_id: '88' })
@@ -158,4 +165,69 @@ test('a peer index failure midway through boot folds each line once and leaves r
     db.exec('DROP TRIGGER stop_index')
     expect(Journal.peerTurn(path, at, '', root).lastMain?.prompt_id).toBe('p')
   } finally { db.close() }
+})
+
+test.skipIf(!process.env.LANES_15953_DIR)('1.59.53 starts and reads both sides of a 1.59.55 append without rollback prep', () => {
+  const root = dir(), legacy = process.env.LANES_15953_DIR!
+  writeFileSync(join(root, 'ledger.jsonl'), '{"ts":"2026-12-01","kind":"action","lane":"main","text":"before upgrade"}\n')
+  function boot(plugin: string, append = false) {
+    const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
+      import { appendFileSync } from 'node:fs'
+      import { join } from 'node:path'
+      import { lanesInit, ledgerQueryTool } from './lanes.ts'
+      const dir = process.env.LANES_DIR
+      lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log() {} })
+      console.log(ledgerQueryTool({ kind: 'action' }))
+      // Leave the new line for the downgraded daemon to index at startup.
+      if (process.argv[1] === 'append') appendFileSync(join(dir, 'ledger.jsonl'),
+        JSON.stringify({ ts: '2026-12-02', kind: 'action', lane: 'main', text: 'after upgrade' }) + '\\n')
+      process.exit(0)
+    `, append ? 'append' : 'read'], { cwd: plugin, env: { ...process.env, HOME: root, LANES_DIR: root,
+      LANES_WAKE_DECIDE: '', LANES_JOURNAL_MAX_BYTES: '1048576', GENESIS_LOGOS_URL: '' } })
+    expect(result.stderr.toString()).toBe('')
+    expect(result.success).toBe(true)
+    return result.stdout.toString()
+  }
+  const original = boot(legacy)
+  expect(original).toContain('before upgrade')
+  expect(boot(import.meta.dir, true)).toBe(original)
+  const restored = boot(legacy)
+  expect(restored).toContain('before upgrade')
+  expect(restored).toContain('after upgrade')
+  expect(boot(import.meta.dir)).toBe(restored)
+})
+
+test('two daemons bootstrap one offset index while a legacy reader holds its database', async () => {
+  const root = dir(), old = join(root, 'journal-index.sqlite')
+  const legacy = legacyIndex(old)
+  legacy.exec(`PRAGMA journal_mode=WAL; INSERT INTO ledger(text) VALUES('original');
+    BEGIN; SELECT * FROM ledger`)
+  const ino = statSync(old).ino
+  writeFileSync(join(root, 'ledger.jsonl'), '{"ts":"2026-12-01","lane":"main","kind":"action","text":"first"}\n')
+  const boot = async () => {
+    const p = Bun.spawn([process.execPath, '--no-env-file', '-e', `
+      import { LaneHistory } from './lanes-history.ts'
+      const h = new LaneHistory(process.argv[1])
+      console.log(JSON.stringify(h.sync('ledger').lookup().counts()))
+      h.close()
+    `, root], { cwd: import.meta.dir, stdout: 'pipe', stderr: 'pipe' })
+    return Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
+  }
+  try {
+    const results = await Promise.all([boot(), boot()])
+    for (const [output, errors, code] of results) {
+      expect(errors).toBe('')
+      expect(code).toBe(0)
+      expect(JSON.parse(output)).toEqual({ action: 1 })
+    }
+    legacy.exec('COMMIT')
+    expect(statSync(old).ino).toBe(ino)
+    expect(legacy.query('SELECT text FROM ledger').all()).toEqual([{ text: 'original' }])
+    expect(readdirSync(root).filter(name => name.includes('.bad-'))).toEqual([])
+    const check = new Database(join(root, 'journal-index.v2.sqlite'), { readonly: true })
+    try {
+      expect(check.query('SELECT count(*) AS n FROM ledger').get()).toEqual({ n: 1 })
+      expect(check.query('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' })
+    } finally { check.close() }
+  } finally { legacy.close() }
 })

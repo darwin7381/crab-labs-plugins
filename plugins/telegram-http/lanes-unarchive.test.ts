@@ -1,28 +1,85 @@
 import { afterEach, expect, test } from 'bun:test'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { journalFiles, journalNames } from './journal-files.ts'
 
 const dirs: string[] = []
+function runTool(...args: string[]) {
+  return Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'tools/lanes-unarchive.ts'), ...args])
+}
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'rollback-'))
   dirs.push(dir)
-  const pid = join(dir, 'test.pid')
-  const run = () => Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'tools/lanes-unarchive.ts'), dir, pid])
-  return { dir, pid, run }
+  const stateDir = join(dir, 'channel-state'), pid = join(stateDir, 'bot.pid')
+  mkdirSync(stateDir)
+  writeFileSync(pid, '2147483647\n') // stale daemon PID
+  const run = (...args: string[]) => runTool(dir, stateDir, ...args)
+  return { dir, stateDir, pid, run }
 }
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 test('offline rollback refuses a live PID before touching any source', () => {
-  const { dir, pid, run } = fixture()
+  const { dir, stateDir, pid, run } = fixture()
   writeFileSync(pid, String(process.pid))
   writeFileSync(join(dir, 'ledger.20261214.jsonl'), '{}\n')
   expect(run().stderr.toString()).toContain('is alive')
   rmSync(pid)
-  writeFileSync(join(dir, 'bot.lock'), JSON.stringify({ pid: process.pid }))
+  writeFileSync(join(stateDir, 'bot.lock'), JSON.stringify({ pid: process.pid }))
   expect(run().stderr.toString()).toContain('is alive')
   expect(existsSync(join(dir, 'ledger.jsonl'))).toBe(false)
+})
+
+test('rollback requires the state directory and an explicit override for a missing PID', () => {
+  const { dir, stateDir, pid, run } = fixture()
+  rmSync(pid)
+  writeFileSync(join(dir, 'ledger.20261214.jsonl'), 'before\n')
+  expect(runTool(dir).stderr.toString()).toContain('<state-dir>')
+  expect(runTool(dir, '--no-daemon-check').success).toBe(false)
+  expect(run().stderr.toString()).toContain('No bot.pid')
+  writeFileSync(join(stateDir, 'bot.lock'), '2147483647')
+  expect(run().success).toBe(false)
+  expect(existsSync(join(dir, 'ledger.jsonl'))).toBe(false)
+  expect(run('--no-daemon-check').success).toBe(true)
+  expect(readFileSync(join(dir, 'ledger.jsonl'), 'utf8')).toBe('before\n')
+})
+
+test('a listening state-directory port blocks rollback even with a stale or missing PID', async () => {
+  const { dir, stateDir, pid, run } = fixture()
+  const server = createServer(socket => socket.destroy())
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const port = (server.address() as { port: number }).port
+    writeFileSync(join(stateDir, 'port'), String(port) + '\n')
+    writeFileSync(join(dir, 'ledger.20261214.jsonl'), 'before\n')
+    expect(run().stderr.toString()).toContain('listening')
+    rmSync(pid)
+    expect(run('--no-daemon-check').stderr.toString()).toContain('listening')
+    expect(existsSync(join(dir, 'ledger.jsonl'))).toBe(false)
+  } finally { server.close() }
+  expect(run('--no-daemon-check').success).toBe(true)
+})
+
+test('rollback warns on a torn archive tail and backs up the original bytes', () => {
+  const { dir, run } = fixture()
+  const source = '{"id":"worker","runs":3}\n{"id":"worker","runs":'
+  writeFileSync(join(dir, 'state.json'), '{}')
+  writeFileSync(join(dir, 'lanes-archive.jsonl'), source)
+  const result = run()
+  expect(result.stderr.toString()).toContain('skipping torn archive tail at byte')
+  expect(result.success).toBe(true)
+  expect(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')).lanes.worker.runs).toBe(3)
+  const backup = result.stdout.toString().trim().split('Backup in ')[1]!
+  expect(readFileSync(join(backup, 'lanes-archive.jsonl'), 'utf8')).toBe(source)
+})
+
+test('rollback still rejects a malformed complete archive record without replacing state', () => {
+  const { dir, run } = fixture()
+  writeFileSync(join(dir, 'state.json'), '{}')
+  writeFileSync(join(dir, 'lanes-archive.jsonl'), 'bad\n{"id":"worker"}\n')
+  expect(run().stderr.toString()).toContain('Malformed archive JSON at byte 0')
+  expect(readFileSync(join(dir, 'state.json'), 'utf8')).toBe('{}')
 })
 
 test('a retry after retiring a segment finishes the staged merge exactly once', () => {
@@ -58,6 +115,8 @@ test('archive and rotate, roll back twice and read the complete history with leg
   const original = { lanes: { [live.id]: live }, threads: {}, tickets: { 'WO-42': lane.id } }
   const state = join(dir, 'state.json')
   writeFileSync(state, JSON.stringify(original))
+  const indexes = ['journal-index.sqlite', 'journal-index.v2.sqlite', 'journal-index.v2.sqlite-wal']
+  for (const name of indexes) writeFileSync(join(dir, name), name)
   const history = new Map<string, string>()
   for (const name of journalNames) {
     const path = join(dir, name + '.jsonl')
@@ -75,6 +134,10 @@ test('archive and rotate, roll back twice and read the complete history with leg
   expect(first.stderr.toString()).toBe('')
   expect(first.success).toBe(true)
   const backup = first.stdout.toString().trim().split('Backup in ')[1]!
+  for (const name of indexes) {
+    expect(existsSync(join(dir, name))).toBe(false)
+    expect(readFileSync(join(backup, name), 'utf8')).toBe(name)
+  }
   expect(JSON.parse(readFileSync(join(backup, 'state.json'), 'utf8'))).toEqual(original)
   expect(existsSync(join(backup, 'lanes-archive.jsonl'))).toBe(true)
   expect(journalFiles(join(backup, 'ledger.jsonl'))).toHaveLength(4)
