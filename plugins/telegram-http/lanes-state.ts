@@ -29,6 +29,10 @@ export class Journal {
   mainTranscripts(pid: number, since: number) {
     return this.registrationPid === pid ? [...this.sessionFiles.values()].filter(f => f.at >= since) : []
   }
+  // Older ACKs dropped the POST body. Carry its sentence across transitions and
+  // PID changes only while the key is still in the main's pending resume list.
+  private resumeTexts = new Map<string, string>()
+  resumeText(key: string): string | undefined { return this.resumeTexts.get(key) }
   private n = 0
   /** Onsen step 3 (WO-143): read-only observers of each write (the folded row after it, and the line as written); not called by load(). Never throw into a write. */
   private observers: Array<(row: Row, line: Record<string, unknown>) => void> = []
@@ -71,6 +75,14 @@ export class Journal {
     let row = tab.get(line.id)
     if (!row) { row = { created: line.ts, n: ++this.n, version: 0 } as Row; tab.set(line.id, row) }
     for (const [k, v] of Object.entries(line)) { if (k === 'version') continue; if (v === null) delete row[k]; else row[k] = v }
+    if (line.rec === 'main' && 'resume_items' in line) {
+      const pending = new Map<string, string>()
+      for (const e of line.resume_items ?? []) {
+        const text = e.create?.body?.text ?? e.text ?? this.resumeTexts.get(e.key)
+        if (text && !e.withdrawn && !e.superseded) pending.set(e.key, text)
+      }
+      this.resumeTexts = pending
+    }
     if (line.rec === 'main' && line.pid != null) {
       row.session_started_at = line.ts   // a new registration can reuse a pid (including /clear); later turn writes only advance row.ts
       const pid = Number(line.pid)

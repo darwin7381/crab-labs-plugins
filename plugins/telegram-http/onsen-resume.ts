@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import type { Row } from './lanes-state.ts'
+import type { Journal, Row } from './lanes-state.ts'
 import type { ItemReceiver } from './onsen-receive.ts'
 import { itemRef, type InboxItem } from './onsen-items.ts'
 import type { ItemWrite } from './onsen-item-writes.ts'
@@ -45,23 +44,16 @@ export class ResumeItems {
   private entries(): Resume[] { return this.current()?.resume_items ?? [] }
 
   /** Before settled 59, the acknowledgement dropped the text. Its original POST is in the same journal. */
-  restoreLines(path: string, receipts: Row[]): void {
+  restoreLines(journal: Journal, receipts: Row[]): void {
     const entries = this.entries(), missing = entries.filter(e => e.id && !e.create && !e.text && !e.withdrawn && !e.superseded)
     if (!missing.length) return
+    const wanted = new Set(missing.map(e => e.id!))
     const texts = new Map<string, string>()
     for (const r of receipts) {
       const id = r.onsen_items?.[0]?.onsen_item_id, text = r.notif?.params?.content
-      if (id && text) texts.set(id, text)
+      if (wanted.has(id) && text) texts.set(id, text)
     }
-    if (missing.some(e => !texts.has(e.id!))) {
-      for (const line of readFileSync(path, 'utf8').split('\n')) {
-        if (!line.includes('"resume_items"') || !line.includes('"create"')) continue
-        let row
-        try { row = JSON.parse(line) } catch { continue }
-        for (const e of row.resume_items ?? []) if (e.create?.body?.text) texts.set(e.key, e.create.body.text)
-      }
-    }
-    const restored = new Map(missing.map(e => [e, texts.get(e.key) ?? texts.get(e.id!)]))
+    const restored = new Map(missing.map(e => [e, texts.get(e.id!) ?? journal.resumeText(e.key)]))
     if (missing.some(e => restored.get(e))) this.save(entries.map(e => restored.get(e) ? { ...e, text: restored.get(e) } : e))
   }
 

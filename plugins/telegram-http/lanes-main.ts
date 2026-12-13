@@ -318,7 +318,7 @@ export function createMain(E: MainEnv) {
     const at = latestMain()?.undelivered_since
     if (at != null) stuck = { gen: cur, prompt: null, at, undelivered: true }
     const restored = J().rows('msg')
-    resumes.restoreLines(J().path, restored)
+    resumes.restoreLines(J(), restored)
     restoredThrough = restored.at(-1)?.n ?? 0
     seq = restored.length
   }
