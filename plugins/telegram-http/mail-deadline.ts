@@ -1,0 +1,122 @@
+/** A body's deadline is for scheduling the read. Keep the sender's text and reply policy intact. */
+export type BodyDeadline = { phrase: string; at: string; zone?: string }
+export type MailClock = {
+  body?: string; sent_at?: string; created_at?: string; deadline?: string | number | null
+  sender_tz?: string; sender_timezone?: string; timezone?: string; tz?: string
+}
+
+const MINUTE = 60_000
+const DAY = 24 * 60 * MINUTE
+
+// Keep a separator where material was removed. "by" and a time on opposite sides of a quote aren't one instruction.
+function prose(body: string): string {
+  const lines: string[] = []
+  let fence = ''
+  for (const line of body.split(/\r?\n/)) {
+    const mark = /^\s*(`{3,}|~{3,})/.exec(line)?.[1]
+    if (fence) {
+      if (mark?.startsWith(fence) && line.trim() === mark) fence = ''
+      continue
+    }
+    if (mark && !line.trim().slice(mark.length).includes(mark)) { fence = mark; continue }
+    if (/^(?:\s*[>＞]| {4}|\t)/.test(line)) continue
+    if (/^\s*(?:On .+ wrote:|-+\s*Original Message\s*-+)\s*$/i.test(line)) break
+    lines.push(line)
+  }
+  return lines.join('\n')
+    .replace(/<(blockquote|pre|code)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, '\0')
+    .replace(/(`+)[\s\S]*?(?:\1|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|"(?:\\.|[^"\\])*(?:"|$)|(?<!\w)'[^']*(?:'|$)/g, '\0')
+}
+
+const chineseDigits = '零一二三四五六七八九'
+function quantity(s: string): number {
+  if (/^an?$/i.test(s)) return 1
+  if (s === '半') return 0.5
+  if (Number.isFinite(Number(s))) return Number(s)
+  const [tens, ones] = s.replace('兩', '二').replace('两', '二').split('十')
+  return ones === undefined ? chineseDigits.indexOf(tens!) : (tens ? chineseDigits.indexOf(tens) : 1) * 10 + chineseDigits.indexOf(ones)
+}
+
+const zhRelative = /(?<![\d.\-])([0-9]+(?:\.[0-9]+)?|半|[一二兩两三四五六七八九]?十[一二三四五六七八九]?|[一二兩两三四五六七八九])[ \t]*(分[鐘钟]?|小[時时])[ \t]*(?:之?[內内後后]|(?=交(?:付|件|第)|回報|回覆))/g
+const enRelative = /\b(?:within|in)[ \t]+(?:the next[ \t]+)?(\d+(?:\.\d+)?|an?)[ \t]*(minutes?|mins?|m|hours?|hrs?|h)\b/gi
+const zonePattern = /(?:UTC|GMT)?[+\-]\d{1,2}(?::?\d{2})?|UTC|GMT|Z\b|[A-Za-z_]+(?:\/[A-Za-z0-9_+\-]+)+|[台臺]北時間/
+const clockPattern = new RegExp(
+  /(?<![\w:])(?:(by\b|before\b|due\b|deadline\b|期限|截止)[ \t]*[：:]?[ \t]*)?(?:(today\b|tomorrow\b|今天|今日|明天)[ \t]*)?/.source
+  + '(?:(' + zonePattern.source + ')[ \\t]*)?'
+  + /([01]?\d|2[0-3])[:：]([0-5]\d)(?![\d:])/.source
+  + '(?:[ \\t]*[(（]?(' + zonePattern.source + ')[)）]?)?'
+  + /(?:[ \t]*(之?前|以前))?/.source, 'gi')
+
+// Work in the sender's calendar day even across midnight. Convert wall time back to UTC using the offset
+// at the requested time (which can differ from the offset at sending across a daylight-saving transition).
+function clockTime(sent: number, zone: string, day: string, hour: number, minute: number): number {
+  const fixed = /^(?:UTC|GMT)?([+\-])(\d{1,2})(?::?(\d{2}))?$/i.exec(zone)
+  let wall: (ms: number) => number
+  if (fixed) {
+    const h = Number(fixed[2]), m = Number(fixed[3] ?? 0)
+    if (h > 14 || m > 59 || (h === 14 && m)) return NaN
+    const delta = (fixed[1] === '-' ? -1 : 1) * (60 * h + m) * MINUTE
+    wall = ms => ms + delta
+  } else if (/^(?:UTC|GMT|Z)$/i.test(zone)) wall = ms => ms
+  else {
+    let fmt: Intl.DateTimeFormat
+    try {
+      fmt = new Intl.DateTimeFormat('en-GB', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    } catch { return NaN }
+    wall = ms => {
+      const p = Object.fromEntries(fmt.formatToParts(ms).map(part => [part.type, Number(part.value)]))
+      return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute)
+    }
+  }
+  const local = wall(Math.floor(sent / MINUTE) * MINUTE)
+  let goal = Math.floor(local / DAY) * DAY + (hour * 60 + minute) * MINUTE
+  if (/^(?:明天|tomorrow)$/i.test(day) || (!day && goal < local)) goal += DAY
+  let utc = goal
+  for (let i = 0; i < 3; i++) {
+    const delta = goal - wall(utc)
+    if (!delta) return utc
+    utc += delta
+  }
+  return NaN // no such local time
+}
+
+export function parseMailDeadline(body: string, sent: number, senderZone?: string): BodyDeadline | undefined {
+  if (!body || !Number.isFinite(sent)) return
+  const text = prose(body)
+  let first = Infinity, parsed: BodyDeadline | undefined
+  function consider(phrase: string, ms: number, zone?: string) {
+    if (!(ms < first && Math.abs(ms) <= 8.64e15)) return
+    first = ms
+    parsed = { phrase: phrase.trim(), at: new Date(ms).toISOString(), ...(zone ? { zone } : {}) }
+  }
+  for (const re of [zhRelative, enRelative]) for (const m of text.matchAll(re)) {
+    const n = quantity(m[1]!)
+    if (n > 0) consider(m[0], sent + n * (/^(?:h|小)/i.test(m[2]!) ? 60 : 1) * MINUTE)
+  }
+  for (const m of text.matchAll(clockPattern)) {
+    const [, cue, day, before, hour, minute, after, suffix] = m
+    if ((!cue && !suffix) || (before && after)) continue
+    const explicit = before ?? after
+    const zone = explicit && /^[台臺]北/.test(explicit) ? 'Asia/Taipei' : explicit || senderZone || (/\p{Script=Han}/u.test(text) ? 'Asia/Taipei' : 'UTC')
+    consider(m[0], clockTime(sent, zone, day ?? '', Number(hour), Number(minute)), zone)
+  }
+  return parsed
+}
+
+/** A numeric mailbox deadline is in hours. */
+export function deadlineMs(field: MailClock['deadline'], sent: number): number {
+  return typeof field === 'number' || /^-?\d+(?:\.\d+)?$/.test(String(field)) ? sent + Number(field) * 3600_000 : Date.parse(String(field ?? ''))
+}
+
+/** Preserve the original field (including its wire type) unless the body is earlier. */
+export function mailTiming(mail: MailClock, received: number) {
+  const stamp = mail.sent_at || mail.created_at || ''
+  const start = Date.parse(stamp)
+  const sent = Number.isFinite(start) ? start : received
+  const zone = mail.sender_tz || mail.sender_timezone || mail.timezone || mail.tz || /[+\-]\d\d:?\d\d$/.exec(stamp)?.[0]
+  const parsed = parseMailDeadline(typeof mail.body === 'string' ? mail.body : '', sent, zone)
+  const field = mail.deadline
+  const ms = deadlineMs(field, sent)
+  const earlier = parsed && (!Number.isFinite(ms) || Date.parse(parsed.at) < ms)
+  return { deadline: earlier ? parsed.at : field, deadline_ms: earlier ? Date.parse(parsed.at) : ms, body_deadline: parsed }
+}
