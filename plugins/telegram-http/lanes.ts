@@ -293,10 +293,12 @@ function appendJsonl(name: `${typeof journalNames[number]}.jsonl`, rec: Record<s
     const text = JSON.stringify({ ts: nowIso(), ...rec }) + '\n', path = join(LANES_DIR, name)
     rotateJournal(path, Buffer.byteLength(text), journalLimit())
     appendFileSync(path, text, { mode: 0o600 })
-    history().sync(name.slice(0, -'.jsonl'.length) as typeof journalNames[number])
   } catch (e) {
     D?.log('error', `lanes: append ${name} failed: ${e}`)
+    return
   }
+  try { history().sync(name.slice(0, -'.jsonl'.length) as typeof journalNames[number]) }
+  catch (e) { D?.log('warn', `lanes: index sync for ${name} failed: ${e}`) }
 }
 const history = () => laneHistory(LANES_DIR)
 /** PL6: the ONE writer of a route record: routing.jsonl and its Logos mirror (lane.route) get the same row. `thread` is the owner's thread (the
@@ -325,9 +327,11 @@ export function lanesInit(deps: LanesDeps): void {
   for (const d of ['', 'run']) mkdirSync(join(LANES_DIR, d), { recursive: true, mode: 0o700 })
   if (deps.role === 'tg') {
     for (const name of journalNames) {
-      rotateJournal(join(LANES_DIR, name + '.jsonl'), 0, journalLimit())
+      try { rotateJournal(join(LANES_DIR, name + '.jsonl'), 0, journalLimit()) }
+      catch (e) { D.log('warn', `lanes: rotation of ${name} failed: ${e}`) }
     }
-    prepareLaneHistory(LANES_DIR)
+    try { prepareLaneHistory(LANES_DIR) }
+    catch (e) { D.log('warn', `lanes: journal index unavailable: ${e}`) }
     loadState()
     if (retitleThreads('start')) saveState()        // WO-164 titles: the open threads get their titles from the key (Onsen: at the handshake's sync)
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.jsonl'))
@@ -994,7 +998,9 @@ function loadState(): void {
   rowFile?.close()
   rowFile = undefined
   archive?.close()
-  archive = existsSync(join(LANES_DIR,'lanes-archive.jsonl')) ? new LaneArchive(LANES_DIR) : undefined
+  archive = undefined
+  try { if (existsSync(join(LANES_DIR, 'lanes-archive.jsonl'))) archive = new LaneArchive(LANES_DIR) }
+  catch (e) { D.log('warn', `lanes: archive index unavailable: ${e}`) }
   S = readJson<State>(statePath(), null as unknown as State) ?? ({} as State)
   S.counters ??= {}; S.lanes ??= {}; S.threads ??= {}; S.outbound ??= {}; S.botmsgs ??= {}; S.topics ??= {}; S.tickets ??= {}; S.pushes ??= {}; S.followups ??= {}
   for (const l of Object.values(S.lanes)) if (l.status === 'running') l.status = 'idle'   // processes died with the old daemon
@@ -2377,7 +2383,8 @@ const MAIL_ROTATE_FRESH = (): number => num('LANES_MAIL_ROTATE_FRESH', 100_000)
 /** the fresh tokens of the lane's last run: its record, else (a lane of a version before 1.38.3) its last exit row in lanes.jsonl */
 function lastRunFresh(l: Lane): number {
   if (typeof l.last_fresh === 'number') return l.last_fresh
-  return history().sync('lanes').lastFresh(l.id)
+  try { return history().sync('lanes').lastFresh(l.id) }
+  catch (e) { D.log('warn', `lanes: last exit unavailable: ${e}`); return 0 }
 }
 /** why this mail lane is due for renewal, or null: its thread's fresh tokens, its last run's, or its thread over the budget itself */
 function mailRotateWhy(l: Lane): string | null {

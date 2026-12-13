@@ -6,6 +6,7 @@ import { closeSync, existsSync, fstatSync, openSync, readSync, statSync, type St
 import { basename, join } from 'node:path'
 import { parseLedgerLine, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
 import { journalFiles, journalLines, journalNames, type JournalName } from './journal-files.ts'
+import { openLaneIndex, setAsideIndex } from './lanes-index.ts'
 
 type Source = { id: number; bytes: number; size: number; mtime: number; tail: string; name: string }
 type FileMark = { key: string; version: string }
@@ -26,12 +27,7 @@ export class LaneHistory {
   private live = new Map<JournalName, FileMark>()
   constructor(readonly dir: string) {
     const path = join(dir, 'journal-index.sqlite')
-    closeSync(openSync(path, 'a', 0o600))
-    this.db = new Database(path)
-    this.db.exec(`
-      PRAGMA busy_timeout=5000;
-      PRAGMA journal_mode=WAL;
-      PRAGMA foreign_keys=ON;
+    this.db = openLaneIndex(path, db => db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
       CREATE TABLE IF NOT EXISTS life(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, kind TEXT, ts TEXT, fresh INTEGER);
@@ -55,7 +51,7 @@ export class LaneHistory {
           (SELECT MAX(x.id) FROM ledger x WHERE x.settles=l.record AND x.id>l.id AND x.id <
             COALESCE((SELECT MIN(y.id) FROM ledger y WHERE y.record=l.record AND y.id>l.id),9223372036854775807))
         WHERE l.settles IS NULL OR NOT EXISTS(SELECT 1 FROM ledger p WHERE p.record=l.settles AND p.id<l.id);
-    `)
+    `))
   }
   close() { this.db.close() }
 
@@ -165,7 +161,7 @@ export class LaneHistory {
 
 let current: LaneHistory | undefined
 export function laneHistory(dir: string): LaneHistory {
-  if (current?.dir !== dir) { current?.close(); current = new LaneHistory(dir) }
+  if (current?.dir !== dir) { current?.close(); current = undefined; current = new LaneHistory(dir) }
   return current
 }
 
@@ -180,7 +176,15 @@ export function prepareLaneHistory(dir: string): void {
     const result = Bun.spawnSync([process.execPath, '--no-env-file', import.meta.path, dir], { stdout: 'ignore', stderr: 'pipe' })
     if (!result.success) console.warn('lane journal bootstrap exited %s, resuming from its committed index cursor', result.exitCode)
   }
-  for (const name of journalNames) laneHistory(dir).sync(name)
+  const history = laneHistory(dir)
+  try {
+    for (const name of journalNames) history.sync(name)
+  } catch (e) {
+    history.close()
+    current = undefined
+    setAsideIndex(join(dir, 'journal-index.sqlite'), e)
+    for (const name of journalNames) laneHistory(dir).sync(name)
+  }
 }
 
 if (import.meta.main) {

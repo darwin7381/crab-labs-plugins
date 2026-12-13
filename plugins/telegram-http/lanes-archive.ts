@@ -4,6 +4,7 @@ import { Database } from 'bun:sqlite'
 import { closeSync, existsSync, fstatSync, fsyncSync, openSync, readSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { journalLines } from './journal-files.ts'
+import { openLaneIndex } from './lanes-index.ts'
 import type { Sent } from './lanes-threads.ts'
 import type { Lane, Thread } from './lanes.ts'
 
@@ -33,6 +34,7 @@ export function* recentArchivedLanes(dir: string, since: string): Generator<Lane
   if (!existsSync(index)) return
   const db = new Database(index, { readonly: true })
   try {
+    db.exec('PRAGMA busy_timeout=5000')
     const fd = openSync(join(dir, 'lanes-archive.jsonl'), 'r')
     try {
       for (const ref of db.query<Offset, [string]>('SELECT start,bytes FROM lane WHERE last>=?').iterate(since)) {
@@ -49,8 +51,12 @@ export class LaneArchive {
   constructor(dir: string) {
     this.path = join(dir, 'lanes-archive.jsonl')
     const index = join(dir, 'lanes-archive-index.sqlite')
-    closeSync(openSync(index, 'a', 0o600))
-    this.db = new Database(index)
+    this.db = openLaneIndex(index, db => {
+      this.db = db
+      this.initialize()
+    })
+  }
+  private initialize() {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS cursor(ino TEXT, bytes INTEGER);
       CREATE TABLE IF NOT EXISTS lane(id TEXT PRIMARY KEY,kind TEXT,n INTEGER,thread TEXT,status TEXT,last TEXT,
@@ -63,7 +69,8 @@ export class LaneArchive {
       CREATE INDEX IF NOT EXISTS thread_peer ON thread(peer);
     `)
     // Rebuild projections from the append-only source after an index upgrade.
-    this.db.transaction(() => {
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('thread') WHERE name='last'").get()
+      || !this.db.query("SELECT 1 FROM pragma_table_info('lane') WHERE name='created'").get()) this.db.transaction(() => {
       if (!this.db.query("SELECT 1 FROM pragma_table_info('thread') WHERE name='last'").get()) {
         this.db.exec('ALTER TABLE thread ADD COLUMN last TEXT; ALTER TABLE thread ADD COLUMN key_kind TEXT; ALTER TABLE thread ADD COLUMN alias_of TEXT; DELETE FROM cursor')
       }
@@ -71,11 +78,15 @@ export class LaneArchive {
         this.db.exec('ALTER TABLE lane ADD COLUMN created TEXT; DELETE FROM cursor')
       }
     }).immediate()
+    this.sync()
+  }
+  private sync(rebuild = false) {
     const fd = openSync(this.path, 'a+', 0o600)
     try {
       const st = fstatSync(fd), ino = st.dev + ':' + st.ino
+      const cursor = !rebuild ? this.db.query<{ ino: string; bytes: number }, []>('SELECT * FROM cursor').get() : null
+      if (cursor?.ino === ino && cursor.bytes === st.size) return
       this.db.transaction(() => {
-        const cursor = this.db.query<{ ino: string; bytes: number }, []>('SELECT * FROM cursor').get()
         let end = cursor?.bytes ?? 0
         if (cursor?.ino !== ino || end > st.size) { this.db.exec('DELETE FROM lane; DELETE FROM thread'); end = 0 }
         for (const line of journalLines(fd, end, st.size)) {
@@ -144,12 +155,16 @@ export class LaneArchive {
   }
   threadKey(key: string) { return this.db.query<{ id: string }, [string]>('SELECT id FROM thread WHERE indexed_key=? ORDER BY rowid DESC LIMIT 1').get(key)?.id }
   thread(id: string) { return this.db.query<ThreadSummary, [string]>(`SELECT ${threadColumns} FROM thread WHERE id=?`).get(id) }
-  threads(peer?: string) {
+  *threads(peer?: string) {
     const select = `SELECT ${threadColumns} FROM thread`
-    return peer === undefined ? this.db.query<ThreadSummary, []>(select).iterate()
-      : this.db.query<ThreadSummary, [string]>(select + ' WHERE peer=?').iterate(peer)
+    const stmt = this.db.prepare<ThreadSummary, string[]>(select + (peer === undefined ? '' : ' WHERE peer=?'))
+    try { yield* stmt.iterate(...(peer === undefined ? [] : [peer])) } finally { stmt.finalize() }
   }
   summary(id: string) { return this.db.query<LaneSummary, [string]>(`SELECT ${columns} FROM lane WHERE id=?`).get(id) }
-  summaries() { return this.db.query<LaneSummary, []>(`SELECT ${columns} FROM lane ORDER BY rowid`).iterate() }
+  *summaries() {
+    // A backpressured status export can pause while another listing starts.
+    const stmt = this.db.prepare<LaneSummary, []>(`SELECT ${columns} FROM lane ORDER BY rowid`)
+    try { yield* stmt.iterate() } finally { stmt.finalize() }
+  }
   topic(topic: number) { return this.db.query<LaneSummary, [number]>(`SELECT ${columns} FROM lane WHERE topic=? AND kind='worker' ORDER BY n DESC`).all(topic) }
 }
