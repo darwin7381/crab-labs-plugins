@@ -182,7 +182,7 @@ bun --no-env-file tools/lanes-unarchive.ts "$LANES_DIR" "$TELEGRAM_STATE_DIR"
 
 ### 跨版本驗證
 
-將 `LANES_15953_DIR` 與 `LANES_15952_DIR` 分別指向 `a8875aa` 和 `657b03b` 的 telegram-http 目錄（含相依套件），執行 `bun test --no-env-file lanes-history.test.ts lanes-unarchive.test.ts`。第一組從 1.59.53 升級後追加一筆帳本，直接回到 1.59.53 啟動並查詢，再次升級比對結果。第二組用 1.59.53 歸檔和輪替、連跑兩次還原工具，再用 1.59.52 啟動，核對 topic、開線來源、thread、帳本及 watch 承諾。
+將 `LANES_15954_DIR`、`LANES_15953_DIR` 與 `LANES_15952_DIR` 分別指向 `b92b4b4`、`a8875aa` 和 `657b03b` 的 telegram-http 目錄（含相依套件），執行 `bun test --no-env-file lanes-history.test.ts lanes-unarchive.test.ts`。第一組分別從 1.59.54 與 1.59.53 升級到 1.59.55，追加一筆帳本並建好 Call 索引，直接換回各自舊版查詢兩筆帳本，再次升級後比對結果和原持有人。第二組用 1.59.53 歸檔和輪替、連跑兩次還原工具，再用 1.59.52 啟動，核對 topic、開線來源、thread、帳本及 watch 承諾。
 
 ## Onsen replay
 

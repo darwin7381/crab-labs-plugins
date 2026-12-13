@@ -167,8 +167,8 @@ test('a peer index failure midway through boot folds each line once and leaves r
   } finally { db.close() }
 })
 
-test.skipIf(!process.env.LANES_15953_DIR)('1.59.53 starts and reads both sides of a 1.59.55 append without rollback prep', () => {
-  const root = dir(), legacy = process.env.LANES_15953_DIR!
+function checkDowngrade(legacy: string) {
+  const root = dir()
   writeFileSync(join(root, 'ledger.jsonl'), '{"ts":"2026-12-01","kind":"action","lane":"main","text":"before upgrade"}\n')
   function boot(plugin: string, append = false) {
     const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
@@ -176,7 +176,7 @@ test.skipIf(!process.env.LANES_15953_DIR)('1.59.53 starts and reads both sides o
       import { join } from 'node:path'
       import { lanesInit, ledgerQueryTool } from './lanes.ts'
       const dir = process.env.LANES_DIR
-      lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log() {} })
+      lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, stateDir: join(dir, 'bot'), transcriptDir: dir, httpPort: 0, log() {} })
       console.log(ledgerQueryTool({ kind: 'action' }))
       // Leave the new line for the downgraded daemon to index at startup.
       if (process.argv[1] === 'append') appendFileSync(join(dir, 'ledger.jsonl'),
@@ -191,11 +191,35 @@ test.skipIf(!process.env.LANES_15953_DIR)('1.59.53 starts and reads both sides o
   const original = boot(legacy)
   expect(original).toContain('before upgrade')
   expect(boot(import.meta.dir, true)).toBe(original)
+  // Populate the shared index before the old daemon opens it. A later
+  // release of the claim must not change ownership at submission time.
+  const state = join(root, 'bot', 'lanes', 'state.jsonl')
+  const j = new Journal(state, () => Date.parse('2026-12-01T00:00:00Z'))
+  const claim = { item: '9', call: '42', claim: 'original', event: 'request' }
+  const at = j.write('main', 'g', 'in_turn', { pid: 12, peer_claims: [claim] })!.ts
+  new Journal(state).load(true, root, message => { throw new Error(message) })
+  const index = join(root, 'journal-index.v2.sqlite')
+  const ino = statSync(index).ino
+  const db = new Database(index, { readonly: true })
+  try {
+    expect(db.query('SELECT bytes FROM peer_cursor').get()).toEqual({ bytes: statSync(state).size })
+  } finally { db.close() }
   const restored = boot(legacy)
   expect(restored).toContain('before upgrade')
   expect(restored).toContain('after upgrade')
+  new Journal(state, () => Date.parse(at) + 1).write('main', 'g', 'idle', { peer_claims: null })
   expect(boot(import.meta.dir)).toBe(restored)
-})
+  expect(Journal.peerTurn(state, at, '', root).lastMain?.peer_claims).toEqual([claim])
+  expect(statSync(index).ino).toBe(ino)
+  expect(readdirSync(root).filter(name => name.includes('.bad-'))).toEqual([])
+}
+
+for (const [version, checkout] of [['1.59.53', process.env.LANES_15953_DIR], ['1.59.54', process.env.LANES_15954_DIR]] as const) {
+  test.skipIf(!checkout)(`${version} starts and reads both sides of a 1.59.55 append without rollback prep`, () => {
+    expect(JSON.parse(readFileSync(join(checkout!, 'package.json'), 'utf8')).version).toBe(version)
+    checkDowngrade(checkout!)
+  })
+}
 
 test('two daemons bootstrap one offset index while a legacy reader holds its database', async () => {
   const root = dir(), old = join(root, 'journal-index.sqlite')
