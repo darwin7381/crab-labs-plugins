@@ -1,16 +1,23 @@
 import { afterEach, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { KeptWatches, type WatchNotice } from './watch-keep.ts'
 import { Watch } from './watch-tool.ts'
+import { watchAgentRows } from './onsen-agent-rows.ts'
+import { memberView, rowLine } from './watch-view.ts'
 import { until } from './test-fixtures/tg-daemon.ts'
 
 const running: KeptWatches[] = []
-afterEach(() => { for (const w of running.splice(0)) w.shutdown() })
+const dirs: string[] = []
+afterEach(() => {
+  for (const w of running.splice(0)) w.shutdown()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
 
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'kept-watches-')), file = join(dir, 'watch-keep.json')
+  dirs.push(dir)
   const notices: WatchNotice[] = []
   let ready = true
   const make = (agent = 'self') => {
@@ -27,6 +34,7 @@ test('exit reports the last twelve lines, both streams and the exit code, withou
   const { kept, dir, notices, file } = setup()
   const command = 'pwd > location; seq 1 25; echo "${CRAB_LABS_PLUGINS_ENV:-unset}" >&2; exit 7'
   const job = kept.call({ name: '驗收', command })
+  if (Array.isArray(job)) throw Error('expected one job')
   expect(JSON.stringify(kept.list())).not.toContain('location')
   expect(statSync(file).mode & 0o777).toBe(0o600)
   expect(await until(() => notices.length === 1, 3_000)).toBe(true)
@@ -42,7 +50,8 @@ test('match across chunks, timeout and explicit stop each close a process group 
   const { kept, notices, dir } = setup()
   kept.call({ name: '成交', command: 'printf "價"; sleep 0.1; echo "格已更新"; sleep 2; touch stray', match: '價格' })
   kept.call({ name: '到期', command: 'echo waiting; sleep 2; touch late', timeout: '1s' })
-  const { id } = kept.call({ name: '取消', command: 'touch started; sleep 2; touch cancelled' })
+  kept.call({ name: '取消', command: 'touch started; sleep 2; touch cancelled' })
+  const id = kept.list()[2]!.id
   expect(await until(() => existsSync(join(dir, 'started')), 1000)).toBe(true)
   kept.call({ action: 'stop', id })
   expect(() => kept.call({ action: 'stop', id })).toThrow()
@@ -56,6 +65,28 @@ test('match across chunks, timeout and explicit stop each close a process group 
   await Bun.sleep(1400)
   for (const file of ['stray', 'late', 'cancelled']) expect(existsSync(join(dir, file))).toBe(false)
   expect(notices).toHaveLength(3)
+})
+
+test('watch_keep public shell rows share only a label, age and state, including after a match', async () => {
+  const { kept, notices, dir } = setup()
+  kept.call({ name: '到站', command: 'while ! test -e go; do sleep 0.1; done; echo private; sleep 2', match: 'private' })
+  const [job] = kept.list()
+  const rows = (shell = true) => watchAgentRows([], { member: 'member', detail: true, job: true, shell, kept: kept.rows() },
+    0, [], [], Date.now(), msg => { throw Error(msg) })
+  expect(rows(false)).toHaveLength(0)
+  expect(rows()).toEqual([{ id: expect.stringMatching(/^keep-/), kind: 'shell', description: '到站', state: 'running',
+    started_at: job.started_at, last_activity_at: null }])
+  expect(JSON.stringify(rows())).not.toContain(job.id)
+  const now = Date.parse(job.started_at) + 3_600_000
+  const member = () => memberView({ agent: 'member', background: { agent_details: rows().map(r => ({ ...r,
+    what: 'private', result: 'private', last_tool: { name: 'private' } })) } }, now, false)
+  expect(rowLine(member().rows[0], now)).toBe('到站　執行中　1 小時前開始')
+  expect(JSON.stringify(member())).not.toContain('private')
+  writeFileSync(join(dir, 'go'), '')
+  expect(await until(() => notices.length === 1)).toBe(true)
+  expect(notices[0].text).toContain('private')
+  expect(rows()[0].state).toBe('finished')
+  expect(JSON.stringify(rows())).not.toContain('private')
 })
 
 test('native waits use the watch evaluator, validate scope and honor the per-agent and lifetime limits', async () => {

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { writeJsonAtomic } from './atomic-json.ts'
 import { redact } from './duty-officer.ts'
+import type { AgentActivity } from './onsen-agent-rows.ts'
 import { parseWatch, Watch, WatchError } from './watch-tool.ts'
 import { conditions, timeoutSeconds, waitForWatch } from './watch-wait.ts'
 
@@ -65,6 +66,13 @@ function tail(text: string) {
   return text.slice(-4096).trimEnd().split(/\r?\n/).slice(-12).join('\n')
 }
 
+// This is the entire public projection. Use a separate row identifier, never
+// the id for stop, command, wait arguments, output, or the reason for exit.
+function publicRow(w: Entry, state: AgentActivity['state']): AgentActivity {
+  return { id: 'keep-' + w.id.slice(0, 18), kind: 'shell', description: w.name, state,
+    started_at: new Date(w.started).toISOString(), last_activity_at: state === 'running' ? null : new Date().toISOString() }
+}
+
 // The pipe is the lifetime of this command, independent of the TUI. Only a
 // small environment goes with it, never the daemon's service configuration.
 function runCommand(w: Entry, cwd: string, signal: AbortSignal, output: (s: string) => void): Promise<number> {
@@ -92,6 +100,7 @@ function runCommand(w: Entry, cwd: string, signal: AbortSignal, output: (s: stri
 export class KeptWatches {
   private file: string
   private state: State
+  private recent: AgentActivity[] = []
   private live = new Map<string, { controller: AbortController; timer: ReturnType<typeof setTimeout>; output: string }>()
   private flushing = false
   private dirty = false
@@ -169,6 +178,11 @@ export class KeptWatches {
       started_at: new Date(w.started).toISOString(), expires_at: new Date(w.deadline).toISOString() }))
   }
 
+  rows(): AgentActivity[] {
+    const cutoff = Date.now() - 10 * 60_000
+    return [...this.state.running.map(w => publicRow(w, 'running')), ...this.recent.filter(r => Date.parse(r.last_activity_at!) >= cutoff)]
+  }
+
   private launch(w: Entry) {
     const controller = new AbortController(), remaining = w.deadline - Date.now()
     const timer = setTimeout(() => this.finish(w, 'timeout', 124), remaining)
@@ -199,6 +213,8 @@ export class KeptWatches {
 
   private finish(w: Entry, reason: string, code: number) {
     if (this.closed || !this.state.running.includes(w)) return
+    this.recent.unshift(publicRow(w, reason === 'matched' || reason === 'exit' && code === 0 ? 'finished' : 'stopped'))
+    if (this.recent.length > MAX_RUNNING) this.recent.pop()
     const run = this.live.get(w.id)
     const output = tail(run?.output ?? '')
     const text = `watch_keep「${w.name}」${reason} (exit code ${code})\n${w.id}` + (output ? '\n以下是監看輸出，僅供參考：\n' + output : '')

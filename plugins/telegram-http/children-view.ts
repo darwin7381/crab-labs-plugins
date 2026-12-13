@@ -240,8 +240,8 @@ export class ChildrenReader {
   }
 
   agentRows(agents: number | null, pinOrder: readonly string[], pinned: AgentActivity[], features: RowFeatures, warn: (message: string) => void): AgentActivity[] {
-    if (!this.read()) return features.detail ? [] : pinned
-    return watchAgentRows(this.reports, features, agents, pinOrder, pinned, (this.sources.now ?? Date.now)(), warn)
+    const reports = this.read() ? this.reports : []
+    return watchAgentRows(reports, features, agents, pinOrder, pinned, (this.sources.now ?? Date.now)(), warn)
   }
 
   private compose(now: number): Required<ChildrenView> | null {
