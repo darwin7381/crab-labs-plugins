@@ -47,11 +47,11 @@ const worker = {
 }
 const closed = { ...worker, id: 'desk.worker.2', n: 2, thread: 'closed-thread', status: 'closed', topic: 222 }
 const recent = { ...worker, id: 'desk.worker.3', n: 3, thread: 'recent-thread', topic: 333, last: now }
-const thread = (l: typeof worker) => ({ id: l.thread, lane: l.id, peer: 'eve', created: ago, last: l.last, hops: 1, tokens: 42 })
+const thread = (l: typeof worker) => ({ id: l.thread, lane: l.id, peer: l.id === worker.id ? 'eve' : 'other', created: ago, last: l.last, hops: 1, tokens: 42 })
 const lanes = [worker, closed, recent]
 const main = randomUUID()
 Object.assign(process.env, {
-  LANES_DIR: dir, LANES_ARCHIVE_DAYS: '7', LANES_JOURNAL_MAX_BYTES: '8388608', LANES_CLAUDE_BIN: join(import.meta.dir, 'no-claude.sh'),
+  LANES_DIR: dir, LANES_ARCHIVE_DAYS: '7', LANES_JOURNAL_MAX_BYTES: '65536', LANES_CLAUDE_BIN: join(import.meta.dir, 'no-claude.sh'),
   LANES_WAKE_DECIDE: '', LANES_FLOOD_CONTROL: '0', TYPESAFE_KEY_FILE: path('unused'), GENESIS_LANES: '1'
 })
 for (const n of ['enabled', 'main-expected', 'state.json']) {
@@ -107,6 +107,8 @@ try {
   assert.deepEqual(status.threads[worker.thread], thread(worker))
   assert.equal(s.lanes[worker.id], undefined)
 } finally { server.close() }
+assert.equal(L.peerThread('eve').thread, worker.thread)
+assert.equal(s.threads[worker.thread], undefined)
 assert.ok(hourly)
 s.lanes[recent.id]!.last = ago
 hourly()

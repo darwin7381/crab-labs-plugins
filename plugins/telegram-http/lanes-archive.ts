@@ -7,12 +7,13 @@ import { journalLines } from './journal-files.ts'
 import type { Sent } from './lanes-threads.ts'
 import type { Lane, Thread } from './lanes.ts'
 
-export type LaneSummary = Pick<Lane, 'id' | 'kind' | 'n' | 'thread' | 'status' | 'last' | 'runs' | 'tokens_in' | 'topic' | 'title' | 'anchor' | 'closed_at' | 'topic_done'>
+export type LaneSummary = Pick<Lane, 'id' | 'kind' | 'n' | 'thread' | 'status' | 'created' | 'last' | 'runs' | 'tokens_in' | 'topic' | 'title' | 'anchor' | 'closed_at' | 'topic_done'>
 export type SavedThread = { value: Thread; sent?: Sent; indexedKey?: string }
 type ArchiveRecord = Lane & { archived_thread?: SavedThread }
-type ThreadSummary = Pick<Thread, 'id' | 'lane' | 'peer' | 'state' | 'stopped' | 'stopped_at'>
+type ThreadSummary = Pick<Thread, 'id' | 'lane' | 'peer' | 'state' | 'stopped' | 'stopped_at' | 'last' | 'key_kind' | 'alias_of'>
 type Offset = { start: number; bytes: number }
-const columns = 'id,kind,n,thread,status,last,runs,tokens_in,topic,title,anchor,closed_at,topic_done'
+const columns = 'id,kind,n,thread,status,last,runs,tokens_in,topic,title,anchor,closed_at,topic_done,created'
+const threadColumns = 'id,lane,peer,state,stopped,stopped_at,last,key_kind,alias_of'
 
 function readRecord(fd: number, ref: Offset): ArchiveRecord {
   const buf = Buffer.allocUnsafe(ref.bytes)
@@ -53,14 +54,23 @@ export class LaneArchive {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS cursor(ino TEXT, bytes INTEGER);
       CREATE TABLE IF NOT EXISTS lane(id TEXT PRIMARY KEY,kind TEXT,n INTEGER,thread TEXT,status TEXT,last TEXT,
-        runs INTEGER,tokens_in INTEGER,topic INTEGER,title TEXT,anchor TEXT,closed_at TEXT,topic_done TEXT,start INTEGER,bytes INTEGER);
+        runs INTEGER,tokens_in INTEGER,topic INTEGER,title TEXT,anchor TEXT,closed_at TEXT,topic_done TEXT,start INTEGER,bytes INTEGER,created TEXT);
       CREATE INDEX IF NOT EXISTS lane_topic ON lane(topic);
       CREATE INDEX IF NOT EXISTS lane_last ON lane(last);
       CREATE TABLE IF NOT EXISTS thread(id TEXT PRIMARY KEY, lane TEXT, peer TEXT, state TEXT, stopped TEXT, stopped_at TEXT,
-        indexed_key TEXT, start INTEGER, bytes INTEGER);
+        indexed_key TEXT, start INTEGER, bytes INTEGER, last TEXT, key_kind TEXT, alias_of TEXT);
       CREATE INDEX IF NOT EXISTS thread_key ON thread(indexed_key);
       CREATE INDEX IF NOT EXISTS thread_peer ON thread(peer);
     `)
+    // Rebuild projections from the append-only source after an index upgrade.
+    this.db.transaction(() => {
+      if (!this.db.query("SELECT 1 FROM pragma_table_info('thread') WHERE name='last'").get()) {
+        this.db.exec('ALTER TABLE thread ADD COLUMN last TEXT; ALTER TABLE thread ADD COLUMN key_kind TEXT; ALTER TABLE thread ADD COLUMN alias_of TEXT; DELETE FROM cursor')
+      }
+      if (!this.db.query("SELECT 1 FROM pragma_table_info('lane') WHERE name='created'").get()) {
+        this.db.exec('ALTER TABLE lane ADD COLUMN created TEXT; DELETE FROM cursor')
+      }
+    }).immediate()
     const fd = openSync(this.path, 'a+', 0o600)
     try {
       const st = fstatSync(fd), ino = st.dev + ':' + st.ino
@@ -86,12 +96,12 @@ export class LaneArchive {
     this.db.query('INSERT INTO cursor VALUES(?,?)').run(ino, bytes)
   }
   private index(l: ArchiveRecord, start: number, next: number) {
-    this.db.query('INSERT OR REPLACE INTO lane VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(l.id, l.kind, l.n, l.thread, l.status, l.last,
-      l.runs, l.tokens_in, l.topic ?? null, l.title ?? null, l.anchor ?? null, l.closed_at ?? l.rotated?.at ?? null, l.topic_done ?? null, start, next - start)
+    this.db.query('INSERT OR REPLACE INTO lane VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(l.id, l.kind, l.n, l.thread, l.status, l.last,
+      l.runs, l.tokens_in, l.topic ?? null, l.title ?? null, l.anchor ?? null, l.closed_at ?? l.rotated?.at ?? null, l.topic_done ?? null, start, next - start, l.created)
     if (l.archived_thread) {
       const { value: t, indexedKey } = l.archived_thread
-      this.db.query('INSERT OR REPLACE INTO thread VALUES(?,?,?,?,?,?,?,?,?)').run(t.id, t.lane, t.peer, t.state ?? null,
-        t.stopped ?? null, t.stopped_at ?? null, indexedKey ?? null, start, next - start)
+      this.db.query('INSERT OR REPLACE INTO thread VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(t.id, t.lane, t.peer, t.state ?? null,
+        t.stopped ?? null, t.stopped_at ?? null, indexedKey ?? null, start, next - start, t.last, t.key_kind ?? null, t.alias_of ?? null)
     }
   }
   append(lanes: Iterable<Lane>, threads = new Map<string, SavedThread>()) {
@@ -133,9 +143,9 @@ export class LaneArchive {
     return saved
   }
   threadKey(key: string) { return this.db.query<{ id: string }, [string]>('SELECT id FROM thread WHERE indexed_key=? ORDER BY rowid DESC LIMIT 1').get(key)?.id }
-  thread(id: string) { return this.db.query<ThreadSummary, [string]>('SELECT id,lane,peer,state,stopped,stopped_at FROM thread WHERE id=?').get(id) }
+  thread(id: string) { return this.db.query<ThreadSummary, [string]>(`SELECT ${threadColumns} FROM thread WHERE id=?`).get(id) }
   threads(peer?: string) {
-    const select = 'SELECT id,lane,peer,state,stopped,stopped_at FROM thread'
+    const select = `SELECT ${threadColumns} FROM thread`
     return peer === undefined ? this.db.query<ThreadSummary, []>(select).iterate()
       : this.db.query<ThreadSummary, [string]>(select + ' WHERE peer=?').iterate(peer)
   }

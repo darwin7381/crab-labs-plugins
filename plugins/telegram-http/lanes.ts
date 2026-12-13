@@ -885,7 +885,7 @@ type SteerRec = { ev: InEvent; sent: number; run: string; merged?: boolean }
 type PeerFlood = { bucket: number; bucket_at: number; usage: Array<[number, number]>; admits?: number[]
   episode?: { start: string; last_at: number; count: number; first: string; last: string; samples: string[]; answered: number; reasons: Record<string, number>; replied_at: number } }
 type PeerHold = { peer: string; since: string; until: number | null; reason: string; by: string; count: number; first?: string; last?: string; samples: string[] }
-const threadViewFields = ['id', 'lane', 'peer', 'state', 'stopped', 'stopped_at', 'key_kind', 'key', 'alias_of', 'title_v'] as const
+const threadViewFields = ['id', 'lane', 'peer', 'last', 'state', 'stopped', 'stopped_at', 'key_kind', 'key', 'alias_of', 'title_v'] as const
 let S: State
 let rowFile: StateRowFile | undefined
 let archive: LaneArchive | undefined
@@ -1608,6 +1608,11 @@ async function threadHandshake(): Promise<void> {
   for (const row of rows) {
     const id = String(row.thread ?? '')
     if (!id || !row.key_kind || row.key == null) continue
+    const archived = !Object.hasOwn(S.threads, id) && archive?.readThread(id)?.sent
+    if (archived) {
+      const remote = sentOf(row, archived.n)
+      if (remote.owner === archived.owner && remote.state === archived.state && remote.item === archived.item && remote.title === archived.title) continue
+    }
     let t = threadById(id)
     if (!t) {
       const owner = row.owner && laneSummary(row.owner)
@@ -1625,7 +1630,9 @@ async function threadHandshake(): Promise<void> {
   }
   if (took) retitleThreads('handshake')                                      // WO-164 titles: a thread taken in from Onsen gets its title from its key too
   S.thread_sync_at = started
-  appendJsonl('lanes.jsonl', { lane: 'router', kind: 'thread_handshake', onsen_rows: rows.length, taken_in: took, differ, local_keyed: Object.values(S.threads).filter(t => t.key_kind && !t.alias_of).length })
+  let keyed = 0
+  for (const t of threadSummaries()) if (t.key_kind && !t.alias_of) keyed++
+  appendJsonl('lanes.jsonl', { lane: 'router', kind: 'thread_handshake', onsen_rows: rows.length, taken_in: took, differ, local_keyed: keyed })
   D.log('info', `lanes: thread handshake: Onsen ${rows.length} row(s) ${after ? `changed since ${after}` : '(all)'}, ${took} taken in, ${differ} to correct`)
   saveState()                                                                 // syncThreads tells Onsen what it lacks or holds differently
 }
@@ -1652,7 +1659,10 @@ const refusedThreads = new Map<string, number>()
 export function threadRefused(ev: OnsenThreadEvent): void {
   const n = (refusedThreads.get(ev.thread) ?? 0) + 1
   refusedThreads.set(ev.thread, n)
-  if (n <= 2 && S?.thread_sent) delete S.thread_sent[ev.thread]
+  if (n <= 2 && S?.thread_sent) {
+    threadById(ev.thread)
+    delete S.thread_sent[ev.thread]
+  }
 }
 /** tests only */
 export const __threadByKey = (kk: KeyKind, key: string): Thread | null => threadByKey(kk, key)
@@ -8920,8 +8930,11 @@ function findLane(arg: string): Lane | null {
   }
   const wo = a.match(/^wo-?(\d+)$/)
   if (wo) {
-    const found = [...all].filter(l => S.tickets[`WO-${wo[1]}`] === l.id || (l.title ?? '').toLowerCase().includes(`wo-${wo[1]}`)).pop()
-    return found ? laneById(found.id) ?? null : null
+    const key = 'WO-' + wo[1], owner = S.tickets[key] && laneById(S.tickets[key])
+    if (owner) return owner
+    let newest: LaneSummary | undefined
+    for (const l of all) if (l.title?.toLowerCase().includes(key.toLowerCase()) && (!newest || l.created >= newest.created)) newest = l
+    return newest ? laneById(newest.id) ?? null : null
   }
   return laneById(a) ?? null
 }
@@ -9222,7 +9235,8 @@ export function peerThread(peer: string, sendThread?: string | null, replyTo?: s
   if (promise) return { thread: promise.e.thread, from: 'promise' }
   const handoff = (events?.rows(e => !!e.thread && threadMetadata(e.thread)?.peer === p && (e.obligations ?? []).some((o: Ob) => o.kind === 'main')) ?? []).pop()
   if (handoff) return { thread: handoff.thread, from: 'handoff' }
-  const th = Object.values(S?.threads ?? {}).filter(t => t.peer === p && !t.stopped).sort((a, b) => b.last.localeCompare(a.last))[0]
+  let th: { id: string; last: string } | undefined
+  if (S?.threads) for (const t of threadSummaries(p)) if (!t.stopped && (!th || t.last > th.last)) th = t
   return th ? { thread: th.id, from: 'peer-thread' } : { thread: null, from: 'none' }
 }
 /** the answers the main owes peer `p` (M3), oldest first */

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 
 // Fields shared by the list, topic and recent-child views.
-export const laneViewFields = ['id', 'kind', 'n', 'thread', 'status', 'last', 'runs', 'tokens_in', 'topic', 'title',
+export const laneViewFields = ['id', 'kind', 'n', 'thread', 'status', 'created', 'last', 'runs', 'tokens_in', 'topic', 'title',
   'anchor', 'closed_at', 'topic_done', 'topic_close', 'session_id', 'transcript', 'topic_name', 'rotated'] as const
 
 // Recently idle rows still belong in state.json. Keep their encoded bytes in

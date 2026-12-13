@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { LaneArchive, recentArchivedLanes } from './lanes-archive.ts'
+import { LaneArchive, recentArchivedLanes, type SavedThread } from './lanes-archive.ts'
 import type { Lane } from './lanes.ts'
 
 test('archive offsets survive a torn tail, a second archival and deletion of the disposable index', () => {
@@ -13,7 +13,10 @@ test('archive offsets survive a torn tail, a second archival and deletion of the
     transcript: 'old.jsonl', runs: 2, tokens_in: 0, tokens_out: 0, title: '跨行\n文字🙂', anchor: 'knowledge/lines/a.md'
   }
   try {
-    archive.append([row])
+    const thread: SavedThread = { value: { id: row.thread, lane: row.id, peer: 'desk', hops: 2, tokens: 7,
+      created: 'old', last: 'old', key_kind: 'item', key: 'task', state: 'open' }, indexedKey: 'item/task',
+      sent: { owner: row.id, state: 'open', item: null, n: 4 } }
+    archive.append([row], new Map([[row.id, thread]]))
     expect(archive.read(row.id)).toEqual(row)
     expect([...recentArchivedLanes(dir, 'n')]).toEqual([row])
     expect([...recentArchivedLanes(dir, 'z')]).toEqual([])
@@ -26,6 +29,9 @@ test('archive offsets survive a torn tail, a second archival and deletion of the
     archive = new LaneArchive(dir)
     expect(archive.read(row.id)).toEqual({ ...row, runs: 3 })
     expect([...archive.summaries()]).toHaveLength(1)
+    expect(archive.threadKey('item/task')).toBe(row.thread)
+    expect(archive.readThread(row.thread)).toEqual(thread)
+    expect([...archive.threads('desk')].map(t => t.last)).toEqual(['old'])
   } finally { archive.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
