@@ -1,6 +1,6 @@
 // Offline rollback to a reader that only knows state.json and the live journals.
 // bun --no-env-file tools/lanes-unarchive.ts <lanes-dir> [path-to-bot.pid]
-import { closeSync, copyFileSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileLines, journalFiles, journalNames } from '../journal-files.ts'
 import type { SavedThread } from '../lanes-archive.ts'
@@ -10,6 +10,9 @@ function requireStopped(path: string) {
   let text: string
   try { text = readFileSync(path, 'utf8').trim() }
   catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e }
+  // The exclusive server lock is acquired before the best-effort PID write.
+  // Older locks contain a bare PID.
+  if (text.startsWith('{')) text = String(JSON.parse(text).pid)
   const pid = Number(text)
   if (!/^\d+$/.test(text) || !Number.isSafeInteger(pid) || pid < 1) throw Error('Invalid PID in ' + path)
   try { process.kill(pid, 0) }
@@ -24,7 +27,10 @@ function mergeState(path: string, archive: string) {
   // records are independent, just like the two tables in the archive index.
   for (const { text, start } of fileLines(archive, true)) {
     if (!text.trim()) continue
-    const { archived_thread: saved, ...lane } = JSON.parse(text) as Lane & { archived_thread?: SavedThread }
+    let record: Lane & { archived_thread?: SavedThread }
+    try { record = JSON.parse(text) }
+    catch { throw Error('Malformed archive JSON at byte ' + start) }
+    const { archived_thread: saved, ...lane } = record
     if (!lane.id || typeof lane.id !== 'string' || (saved && typeof saved.value?.id !== 'string'))
       throw Error('Invalid archive record at byte ' + start)
     lanes.set(lane.id, lane)
@@ -69,7 +75,11 @@ function concatenate(fd: number, files: string[]) {
 }
 
 export function unarchive(dir: string, pidFile = join(process.env.TELEGRAM_STATE_DIR ?? join(dirname(dir), '.telegram-state'), 'bot.pid')) {
-  const check = () => { requireStopped(pidFile); requireStopped(join(dir, 'bot.pid')) }
+  const check = () => {
+    requireStopped(pidFile)
+    requireStopped(join(dirname(pidFile), 'bot.lock'))
+    requireStopped(join(dir, 'bot.pid'))
+  }
   check()
   const pending = join(dir, '.lanes-unarchive.pending')
   const archive = join(dir, 'lanes-archive.jsonl')
@@ -81,18 +91,23 @@ export function unarchive(dir: string, pidFile = join(process.env.TELEGRAM_STATE
   if (!existsSync(pending)) {
     if (!existsSync(archive) && !rolls.length) return
     const tmp = mkdtempSync(join(dir, '.lanes-unarchive-'))
-    const state = join(dir, 'state.json')
-    if (existsSync(archive)) {
-      const merged = mergeState(state, archive)
-      copyFileSync(state, join(tmp, 'state.json'))
-      stage(join(tmp, 'state.json.new'), fd => writeFileSync(fd, merged))
+    try {
+      const state = join(dir, 'state.json')
+      if (existsSync(archive)) {
+        const merged = mergeState(state, archive)
+        copyFileSync(state, join(tmp, 'state.json'))
+        stage(join(tmp, 'state.json.new'), fd => writeFileSync(fd, merged))
+      }
+      for (const { live, files } of rolls) {
+        if (existsSync(live)) copyFileSync(live, join(tmp, basename(live)))
+        stage(join(tmp, basename(live) + '.new'), fd => concatenate(fd, files))
+      }
+      check()
+      renameSync(tmp, pending)
+    } catch (error) {
+      rmSync(tmp, { recursive: true, force: true })
+      throw error
     }
-    for (const { live, files } of rolls) {
-      if (existsSync(live)) copyFileSync(live, join(tmp, basename(live)))
-      stage(join(tmp, basename(live) + '.new'), fd => concatenate(fd, files))
-    }
-    check()
-    renameSync(tmp, pending)
   }
   // Only a fully staged operation is visible here. On retry finish the moves
   // before considering a new merge, so no segment can be concatenated twice.

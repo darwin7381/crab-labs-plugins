@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { journalFiles, journalNames } from './journal-files.ts'
@@ -19,7 +19,24 @@ test('offline rollback refuses a live PID before touching any source', () => {
   writeFileSync(pid, String(process.pid))
   writeFileSync(join(dir, 'ledger.20261214.jsonl'), '{}\n')
   expect(run().stderr.toString()).toContain('is alive')
+  rmSync(pid)
+  writeFileSync(join(dir, 'bot.lock'), JSON.stringify({ pid: process.pid }))
+  expect(run().stderr.toString()).toContain('is alive')
   expect(existsSync(join(dir, 'ledger.jsonl'))).toBe(false)
+})
+
+test('a retry after retiring a segment finishes the staged merge exactly once', () => {
+  const { dir, run } = fixture()
+  const pending = join(dir, '.lanes-unarchive.pending')
+  mkdirSync(pending)
+  writeFileSync(join(pending, 'ledger.20261214.jsonl'), 'one\n')
+  writeFileSync(join(dir, 'ledger.1.20261214.jsonl'), 'two\n')
+  writeFileSync(join(pending, 'ledger.jsonl.new'), 'one\ntwo\nthree\n')
+  writeFileSync(join(pending, 'ledger.jsonl'), 'three\n')
+  writeFileSync(join(dir, 'ledger.jsonl'), 'three\n')
+  expect(run().success).toBe(true)
+  expect(run().success).toBe(true)
+  expect(readFileSync(join(dir, 'ledger.jsonl'), 'utf8')).toBe('one\ntwo\nthree\n')
 })
 
 // For the cross-version run, set both variables to the respective telegram-http
