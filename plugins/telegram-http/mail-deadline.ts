@@ -7,6 +7,7 @@ export type MailClock = {
 
 const MINUTE = 60_000
 const DAY = 24 * 60 * MINUTE
+const BODY_LIMIT = 8192
 
 // Keep a separator where material was removed. "by" and a time on opposite sides of a quote aren't one instruction.
 function prose(body: string): string {
@@ -57,7 +58,8 @@ function quantity(s: string): number {
 const zhRelative = /(?<![\d.\-])([0-9]+(?:\.[0-9]+)?|半|[一二兩两三四五六七八九]?十[一二三四五六七八九]?|[一二兩两三四五六七八九])[ \t]*(分[鐘钟]?|(?:[個个]半?)?小[時时]半?)[ \t]*(?:之?[內内後后]|(?=交(?:付|件|第)|回報|回覆))/g
 const enRelative = /\b(?:within|in)[ \t]+(?:the next[ \t]+)?(\d+(?:\.\d+)?|an?)[ \t]*(minutes?|mins?|m|hours?|hrs?|h)\b/gi
 const fromNow = /\b(\d+(?:\.\d+)?|an?)[ \t]*(minutes?|mins?|m|hours?|hrs?|h)[ \t]+from now\b/gi
-const zonePattern = /(?:UTC|GMT)?[+\-]\d{1,2}(?::?\d{2})?|UTC|GMT|Z\b|[A-Za-z_]+(?:\/[A-Za-z0-9_+\-]+)+|[台臺]北時間|Taipei time/
+// A bounded token, even for a long path or a word with no slash. Intl validates the name.
+const zonePattern = /(?:UTC|GMT)?[+\-]\d{1,2}(?::?\d{2})?|UTC|GMT|Z\b|[A-Za-z_]{1,32}(?:\/[A-Za-z0-9_+\-]{1,32}){1,3}(?![\w/])|[台臺]北時間|Taipei time/
 const clockPattern = new RegExp(
   /(?<![\w:])(?:(by\b|before\b|due\b|deadline\b|期限|截止)[ \t]*[：:]?[ \t]*)?(?:(today\b|tomorrow\b|今天|今日|明天)[ \t]*)?/.source
   + '(?:(' + zonePattern.source + ')[ \\t]*)?'
@@ -100,7 +102,8 @@ function clockTime(sent: number, zone: string, day: string, hour: number, minute
 
 export function parseMailDeadline(body: string, sent: number, senderZone?: string): BodyDeadline | undefined {
   if (!body || !Number.isFinite(sent)) return
-  const text = prose(body)
+  const text = prose(body.slice(0, BODY_LIMIT))
+  const clocks = new Set<string>()
   let first = Infinity, parsed: BodyDeadline | undefined
   function consider(phrase: string, ms: number, zone?: string) {
     if (!(ms < first && Math.abs(ms) <= 8.64e15)) return
@@ -121,6 +124,10 @@ export function parseMailDeadline(body: string, sent: number, senderZone?: strin
       if (h < 1 || h > 12) continue
       h = h % 12 + (/^(?:下午|晚上|pm)$/i.test(period ?? ampm!) ? 12 : 0)
     }
+    // Bound expensive time-zone conversions even for a list of distinct invalid zones.
+    if (clocks.has(m[0])) continue
+    if (clocks.size >= 32) break
+    clocks.add(m[0])
     consider(m[0], clockTime(sent, zone, day ?? dayAfter ?? '', h, Number(minute)), zone)
   }
   return parsed
@@ -131,13 +138,21 @@ export function deadlineMs(field: MailClock['deadline'], sent: number): number {
   return typeof field === 'number' || /^-?\d+(?:\.\d+)?$/.test(String(field)) ? sent + Number(field) * 3600_000 : Date.parse(String(field ?? ''))
 }
 
+// The archive, router and card reader see separate copies of an envelope. Cache misses too.
+const recent = new Map<string, BodyDeadline | undefined>()
 /** Preserve the original field (including its wire type) unless the body is earlier. */
 export function mailTiming(mail: MailClock, received: number) {
   const stamp = mail.sent_at || mail.created_at || ''
   const start = Date.parse(stamp)
   const sent = Number.isFinite(start) ? start : received
   const zone = [mail.sender_tz, mail.sender_timezone, mail.timezone, mail.tz].find(s => typeof s === 'string' && s) || /[+\-]\d\d:?\d\d$/.exec(stamp)?.[0]
-  const parsed = parseMailDeadline(typeof mail.body === 'string' ? mail.body : '', sent, zone)
+  const body = typeof mail.body === 'string' ? mail.body.slice(0, BODY_LIMIT) : ''
+  const key = JSON.stringify([sent, zone, process.env.LANES_TZ, body])
+  if (!recent.has(key)) {
+    if (recent.size >= 128) recent.delete(recent.keys().next().value!)
+    recent.set(key, parseMailDeadline(body, sent, zone))
+  }
+  const parsed = recent.get(key)
   const field = mail.deadline
   const ms = deadlineMs(field, sent)
   const earlier = parsed && (!Number.isFinite(ms) || Date.parse(parsed.at) < ms)

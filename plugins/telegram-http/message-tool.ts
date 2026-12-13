@@ -67,7 +67,8 @@ function fullResponse(row: any, ref: Ref): Message | null {
   const from = row.from ?? row.sender ?? row.from_agent, to = row.to ?? row.recipient ?? row.to_agent
   if (id?.number !== ref.number || id.line && id.line !== rail || typeof text !== 'string' || typeof from !== 'string' || typeof to !== 'string') return null
   const at = String(row.at ?? row.sent_at ?? row.created_at ?? row.time ?? row.ts ?? '')
-  const body_deadline = rail === 'mail' ? row.body_deadline ?? mailTiming({ ...row, body: text, sent_at: at }, Date.parse(at)).body_deadline : undefined
+  const body_deadline = rail !== 'mail' ? undefined : 'body_deadline' in row ? row.body_deadline
+    : mailTiming({ ...row, body: text, sent_at: at }, Date.parse(at)).body_deadline
   return { number: ref.number, line: rail, from, to, at, text, body_deadline }
 }
 
@@ -87,7 +88,7 @@ export class MessageTool {
       mkdirSync(join(this.inboxDir, 'full-messages'), { recursive: true, mode: 0o700 })
       at ??= new Date().toISOString()
       const body_deadline = line === 'mail' ? mailTiming({ ...clock, body: text, sent_at: at }, Date.now()).body_deadline : undefined
-      writeJsonAtomic(this.file(line, number), { number, line, from, to, at, text, body_deadline })
+      writeJsonAtomic(this.file(line, number), { number, line, from, to, at, text, ...(line === 'mail' ? { body_deadline: body_deadline ?? null } : {}) })
     } catch { /* delivery can proceed on a read-only or full disk */ }
   }
 

@@ -63,3 +63,20 @@ test('ordinary durations, non-deadline times, invalid clocks or zones do not wak
     expect(parseMailDeadline(s, sent)).toBeUndefined()
   }
 })
+
+test('60 KiB of zone-shaped tokens and repeated clock text stay under 50 ms per body', () => {
+  for (const token of ['a/', 'a', 'by 14:30 America/New_York ', 'by 14:30 Mars/Olympus ']) {
+    const body = token.repeat(Math.ceil(60 * 1024 / token.length))
+    const start = performance.now()
+    parseMailDeadline(body, sent)
+    expect(performance.now() - start).toBeLessThan(50)
+  }
+}, 90000)
+
+test('the parser bounds the body and shares one parse across copies of the same envelope', () => {
+  expect(at('a'.repeat(60 * 1024) + ' please reply within 1h')).toBeUndefined()
+  const m = { sent_at: new Date(sent).toISOString(), body: 'please reply within 1h' }
+  const first = mailTiming(m, sent)
+  expect(mailTiming({ ...m }, sent + 1000).body_deadline).toBe(first.body_deadline)
+  expect(mailTiming({ ...m, body: 'please reply within 2h' }, sent).body_deadline).not.toEqual(first.body_deadline)
+})
