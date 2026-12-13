@@ -42,13 +42,16 @@ const start = spec.extend({ action: z.literal('start').optional(), timeout: z.st
 const timestamp = z.number().int().nonnegative().max(8.64e15)
 const entry = spec.extend({ id: z.string().uuid(), started: timestamp, deadline: timestamp })
 type Entry = z.infer<typeof entry>
-const notice = z.object({ id: z.string().uuid(), text: z.string().min(1) })
+const offer = z.object({ first: timestamp, at: timestamp, attempts: z.number().int().positive() })
+const notice = z.object({ id: z.string().uuid(), text: z.string().min(1), offer: offer.optional() })
 export type WatchNotice = z.infer<typeof notice>
+export type RecordOffer = (sent: z.infer<typeof offer>) => void
 type State = { agent: string; running: Entry[]; pending: WatchNotice[] }
 type Rejected = { location: string; reason: string; value: unknown }
 type Deps = {
   dir: string; workspace: string; watch: Watch
-  deliver(notice: WatchNotice): Promise<boolean>
+  received?(pending: WatchNotice[]): Set<string>
+  deliver(notice: WatchNotice, recordOffer: RecordOffer): Promise<boolean>
   warn(message: string): void
 }
 
@@ -326,9 +329,16 @@ export class KeptWatches {
     this.flushing = true
     try {
       if (this.dirty) this.save(this.state)
-      while (this.state.pending.length && !this.closed && !this.dirty) {
-        if (!await this.d.deliver(this.state.pending[0]!) || this.closed) break
-        this.record({ ...this.state, pending: this.state.pending.slice(1) })
+      const confirmed = this.d.received?.(this.state.pending)
+      if (confirmed?.size) this.save({ ...this.state, pending: this.state.pending.filter(n => !confirmed.has(n.id)) })
+      // A slow receipt must not hold back other results. The lanes journal
+      // takes durable ownership immediately. A direct push stays here.
+      for (const n of this.state.pending) {
+        if (this.closed || this.dirty) break
+        const accepted = await this.d.deliver(n, offer => {
+          this.save({ ...this.state, pending: this.state.pending.map(p => p === n ? { ...p, offer } : p) })
+        })
+        if (accepted && !this.closed) this.record({ ...this.state, pending: this.state.pending.filter(p => p.id !== n.id) })
       }
     } catch { this.d.warn('watch_keep delivery deferred') }
     finally {

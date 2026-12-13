@@ -168,6 +168,8 @@ Stopping a command sends SIGTERM to its process group, then SIGKILL to any survi
 
 If a registry entry is invalid, the daemon moves it to `watch-keep.rejected.json` (mode `0600`) and tells the main which entry it skipped and why. Valid watches and pending results are recovered independently.
 
+With lanes off, a result stays in the private outbox until the main's transcript shows its channel receipt. The connector waits for the client to be ready and retries missing receipts after the usual grace period. After the retry limit, delivery waits for a new stream.
+
 ## Observability
 
 `agent-watch wait <member> --until offline` ends when the member reports going offline or goes 90 seconds without a report. Use `offline:N` to change the threshold. A member that has never reported matches immediately. `stuck:N` also matches silence after the longer of N and 90 seconds. The output names the condition that woke the wait and exits with code 0.

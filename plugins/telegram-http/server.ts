@@ -77,7 +77,7 @@ import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
 import { watchAuthorized, watchHttp } from './watch-http.ts'
 import { WATCH_TOOL, Watch, WatchError, PeekResponder } from './watch-tool.ts'
-import { KeptWatches, WATCH_KEEP_TOOL, type WatchNotice } from './watch-keep.ts'
+import { KeptWatches, WATCH_KEEP_TOOL, type RecordOffer, type WatchNotice } from './watch-keep.ts'
 import { MESSAGE_TOOL, MessageTool } from './message-tool.ts'
 import { WatchStarts } from './watch-starts.ts'
 import { WatchWork } from './watch-work.ts'
@@ -1544,6 +1544,14 @@ async function replayPendingFromDisk(server: Server): Promise<number> {
   replayRunning = true
   try { return await replayPendingFromDiskLocked(server) } finally { replayRunning = false }
 }
+async function pushReady(server: Server, notif: { method: string; params: unknown }, beforeWrite?: () => void): Promise<boolean> {
+  const sid = serverSessionId.get(server)
+  if (!sid || !sseReady(sid)) return false
+  beforeWrite?.()
+  await server.notification(notif as Parameters<Server['notification']>[0])
+  return true
+}
+
 async function replayPendingFromDiskLocked(server: Server): Promise<number> {
   // 🔴 SSE-open gate. `server.notification()` RESOLVES even when the SSE stream
   // is not yet open — the write lands in a stream nobody is reading — and this
@@ -1577,7 +1585,7 @@ async function replayPendingFromDiskLocked(server: Server): Promise<number> {
         // lanes-golive (C3): a parked delivery goes back through the one entrance (the router), never straight into whichever session is open
         if (!(await laneRedeliver(notif))) break
       } else {
-        await server.notification(notif as Parameters<Server['notification']>[0])
+        if (!await pushReady(server, notif)) break
         recordDelivery(notif)
       }
       try { rmSync(fullPath) } catch {}
@@ -4412,16 +4420,40 @@ function watchMainPid(sid?: string): number | null {
   // Lanes off, use the same unambiguous interactive peer as model controls.
   return registry.modelMain(null, streams.modelPeers(streamLive))?.pid ?? null
 }
-async function deliverWatchNotice({ id, text }: WatchNotice): Promise<boolean> {
+function watchNotification({ id, text }: WatchNotice, first: number) {
+  return { method: 'notifications/claude/channel', params: { content: text,
+    meta: { chat_id: 'watch_keep', user: 'watch_keep', user_id: 'watch_keep', kind: 'watch_keep', no_reply: 'true',
+      message_id: id, ts: new Date(first).toISOString() } } }
+}
+
+// Use the same transcript evidence as sweepDeliveries, once per batch. The
+// ordinary recordDelivery fallback can broadcast a retry or ack on write,
+// neither of which is safe for a private result.
+function receivedWatchNotices(pending: WatchNotice[]): Set<string> {
+  const confirmed = new Set<string>()
+  const offered = pending.filter(n => n.offer)
+  if (!offered.length) return confirmed
+  const lines = receiptLines(Math.min(...offered.map(n => n.offer!.first)))
+  for (const n of offered) {
+    const keys = receiptKeys(watchNotification(n, n.offer!.first))
+    if (keys && receivedIn(lines, keys)) confirmed.add(n.id)
+  }
+  return confirmed
+}
+
+async function deliverWatchNotice({ id, text, offer }: WatchNotice, recordOffer: RecordOffer): Promise<boolean> {
   if (Lanes.LANES_ON) return Lanes.deliverWatchNotice(id, text)
-  // No M1 here. Leave the notice in the private outbox until the registered
-  // interactive process has a ready stream. Never use the broadcast queue.
+  const at = Date.now()
+  if (offer && at - offer.at < RECEIPT_GRACE_MS) return false
   for (const s of activeServers) {
     const sid = serverSessionId.get(s)
-    if (!watchMainPid(sid)) continue
-    await s.notification({ method: 'notifications/claude/channel', params: { content: text,
-      meta: { chat_id: 'watch_keep', user: 'watch_keep', user_id: 'watch_keep', kind: 'watch_keep', no_reply: 'true', message_id: id } } })
-    return true
+    if (!sid || !watchMainPid(sid)) continue
+    // Keep capped results private until a new stream. A retry retains the
+    // original receipt keys even across a daemon restart.
+    const attempts = offer && offer.at >= (sseReadyAt.get(sid) ?? Infinity) ? offer.attempts : 0
+    if (attempts && attempts >= MAX_REDELIVERIES) return false
+    const first = offer?.first ?? at
+    if (await pushReady(s, watchNotification({ id, text }, first), () => recordOffer({ first, at, attempts: attempts + 1 }))) break
   }
   return false
 }
@@ -6075,7 +6107,7 @@ function startListen(): void {
     if (CONNECTOR) {
       try {
         keptWatches = new KeptWatches({ dir: STATE_DIR, workspace: AGENT_WORKSPACE_DIR, watch: watchTool,
-          deliver: deliverWatchNotice, warn: message => log('warn', message) })
+          deliver: deliverWatchNotice, received: receivedWatchNotices, warn: message => log('warn', message) })
         keptWatches.resume()
       } catch { log('warn', 'watch_keep could not recover the local registry') }
     }

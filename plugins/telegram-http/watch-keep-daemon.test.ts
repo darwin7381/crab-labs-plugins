@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -10,7 +10,18 @@ import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startTgDaemon, until, type TgDaemon } from './test-fixtures/tg-daemon.ts'
 
-function lab(lanes: boolean) {
+function receipt(d: TgDaemon, session: string, message: any) {
+  const projects = join(d.home, '.claude', 'projects', d.ws.replace(/[^a-zA-Z0-9]/g, '-'))
+  mkdirSync(projects, { recursive: true })
+  const meta = Object.entries(message.meta).map(([k, v]) => `${k}="${v}"`).join(' ')
+  appendFileSync(join(projects, session + '.jsonl'), JSON.stringify({ type: 'queue-operation', operation: 'enqueue',
+    content: `<channel source="telegram-http" ${meta}>\n${message.content}\n</channel>` }) + '\n')
+}
+function pending(d: TgDaemon) {
+  return JSON.parse(readFileSync(join(d.stateDir, 'watch-keep.json'), 'utf8')).pending
+}
+
+function lab(lanes: boolean, extra: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'watch-keep-')), api = startBotApiMock()
   const messages: any[] = [], pid = process.pid
   let d: TgDaemon
@@ -21,7 +32,8 @@ function lab(lanes: boolean) {
   }
   async function boot(peer = pid) {
     d = await startTgDaemon(api, root, 111, { GENESIS_LANES: lanes ? '1' : '0', TEST_MAIN_PID: String(peer),
-      MCP_READY_DELAY_MS: '900', ONSEN_RECORD: '0', ONSEN_BASE: 'http://127.0.0.1:1', ONSEN_CREDENTIAL_FILE: join(root, 'unused') },
+      TELEGRAM_STATE_DIR: join(root, 'daemon-state'), MCP_READY_DELAY_MS: '900', ONSEN_RECORD: '0',
+      ONSEN_BASE: 'http://127.0.0.1:1', ONSEN_CREDENTIAL_FILE: join(root, 'unused'), ...extra },
       undefined, join(import.meta.dir, 'test-fixtures', 'main-peer.ts'))
     listen(await d.client())
     return d
@@ -50,6 +62,42 @@ function lab(lanes: boolean) {
   }
   return { boot, messages, register, hook, listen, state, async close() { await d?.stop(); api.stop(); rmSync(root, { recursive: true, force: true }) } }
 }
+
+test('lanes off waits for a late reconnect handler and retains the private result until its transcript receipt', async () => {
+  const l = lab(false, { RECEIPT_GRACE_MS: '1500' }), next = new Client({ name: 'reconnecting-main', version: '0' })
+  try {
+    const d = await l.boot(), sid = randomUUID()
+    await l.register(sid, 'startup')
+    const command = 'while ! test -e go; do sleep 0.05; done; echo window-tail'
+    const job = JSON.parse((await d.call('watch_keep', { name: '重接', command })).text)
+    await (await d.client()).close()
+    await Bun.sleep(150)
+    const start = Date.now()
+    await next.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + d.port + '/mcp')))
+    writeFileSync(join(d.ws, 'go'), '')
+    await Bun.sleep(650) // Claude Code attaches the receiver after the GET stream opens
+    expect(pending(d)).toHaveLength(1)
+    l.listen(next)
+    expect(await until(() => l.messages.length === 1)).toBe(true)
+    expect(Date.now() - start).toBeGreaterThanOrEqual(900)
+    const first = l.messages[0]
+    expect(first.content).toContain('window-tail')
+    expect(pending(d)).toHaveLength(1) // a successful SSE write is insufficient
+    expect(typeof first.meta.ts).toBe('string')
+    expect(first.meta).toMatchObject({ message_id: job.id, chat_id: 'watch_keep' })
+    receipt(d, sid, { ...first, meta: { ...first.meta, message_id: randomUUID() } })
+    expect(await until(() => l.messages.length === 2, 5000)).toBe(true)
+    expect(l.messages[1]).toEqual(first)
+    expect(pending(d)).toHaveLength(1)
+    receipt(d, sid, first)
+    await next.close()
+    await d.kill()
+    const resumed = await l.boot()
+    await l.register(sid, 'resume')
+    expect(await until(() => pending(resumed).length === 0)).toBe(true)
+    expect(l.messages).toHaveLength(2)
+  } finally { await next.close(); await l.close() }
+}, 20_000)
 
 for (const lanes of [true, false]) {
   test('watch_keep denies subagents sharing the main MCP client, lanes ' + lanes, () => {
@@ -109,7 +157,7 @@ for (const lanes of [true, false]) {
         const prompt_id = randomUUID()
         await l.hook(second, { event: 'UserPromptSubmit', prompt_id, dids: [l.messages[0].meta.did] })
         await l.hook(second, { event: 'Stop', prompt_id, phase: 'final' })
-      }
+      } else receipt(d, second, l.messages[0])
       writeFileSync(join(d.ws, 'release'), '')
       expect(await until(() => l.messages.some(m => m.content.includes('secret-result')), 10_000)).toBe(true)
       await Bun.sleep(400)
@@ -119,6 +167,10 @@ for (const lanes of [true, false]) {
       expect(results).toHaveLength(1)
       expect(results[0].content).toContain('exit code 5')
       expect(results[0].meta).toMatchObject({ kind: 'watch_keep', no_reply: 'true' })
+      if (!lanes) {
+        receipt(d, second, results[0])
+        expect(await until(() => pending(d).length === 0)).toBe(true)
+      }
       expect(readFileSync(join(d.ws, 'ends'), 'utf8')).toBe('ended\n')
       expect(await list()).toEqual([])
       expect(d.log()).not.toContain('secret-result')
