@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LaneArchive, recentArchivedLanes, type SavedThread } from './lanes-archive.ts'
 import { LaneHistory } from './lanes-history.ts'
-import { openLaneIndex } from './lanes-index.ts'
+import { openLaneIndex, setAsideIndex } from './lanes-index.ts'
 import type { Lane } from './lanes.ts'
 
 const dirs: string[] = []
@@ -89,6 +89,20 @@ test('a failed initializer never moves the index out from under a second daemon'
     const reader = new LaneHistory(dir)
     try { expect(reader.lookup().counts()).toEqual({ action: 1 }) } finally { reader.close() }
   } finally { history.close() }
+})
+
+test('a late corruption report cannot move a journal index another daemon has just repaired', () => {
+  const { dir, archive } = fixture()
+  archive.close()
+  const path = join(dir, 'journal-index.v2.sqlite')
+  writeFileSync(path, 'damaged')
+  const original = statSync(path)
+  // Both processes saw the same damaged inode. The first already recovered.
+  new LaneHistory(dir).close()
+  const repaired = statSync(path)
+  setAsideIndex(path, { code: 'SQLITE_NOTADB' }, original)
+  expect(statSync(path).ino).toBe(repaired.ino)
+  expect(readdirSync(dir).filter(f => f.includes('.bad-'))).toHaveLength(1)
 })
 
 test('damaged indexes are kept for inspection and rebuilt from JSONL on open', () => {

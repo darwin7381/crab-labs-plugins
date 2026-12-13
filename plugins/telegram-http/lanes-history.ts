@@ -214,7 +214,10 @@ export function laneHistory(dir: string): LaneHistory {
  * Steady-state writes and all reads stay in the daemon. */
 export function prepareLaneHistory(dir: string): void {
   const history = laneHistory(dir)
+  const path = join(dir, journalIndexName)
+  let original: Stats | null = null
   try {
+    original = stat(path)
     const large = !history.hasLedger() && journalNames.some(name =>
       journalFiles(join(dir, name + '.jsonl')).some(path => (stat(path)?.size ?? 0) >= 8 * 1024 * 1024))
     if (large) {
@@ -225,7 +228,7 @@ export function prepareLaneHistory(dir: string): void {
   } catch (e) {
     history.close()
     current = undefined
-    setAsideIndex(join(dir, journalIndexName), e)
+    setAsideIndex(path, e, original)
     for (const name of journalNames) laneHistory(dir).sync(name)
   }
 }

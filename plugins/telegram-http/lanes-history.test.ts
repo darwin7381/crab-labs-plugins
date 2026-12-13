@@ -82,7 +82,7 @@ test('the offset index leaves the legacy database intact and resolves settlement
     expect(lookup.handoff('h')).toEqual(['handoff'])
     for (const q of [{ kind: 'action' }, { text: '找到了' }, { kind: 'commitment' }])
       expect(queryLedger(lookup, q, 0)).toEqual(queryLedger(old + fresh, q, 0))
-    expect(readFileSync(legacyPath).equals(before)).toBe(true)
+    expect(readFileSync(legacyPath)).toEqual(before)
     const check = new Database(join(root, 'journal-index.v2.sqlite'), { readonly: true })
     try {
       expect(check.query("SELECT name FROM pragma_table_info('ledger') WHERE name IN ('text','refs')").all()).toEqual([])
