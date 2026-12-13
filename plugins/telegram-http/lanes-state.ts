@@ -45,14 +45,20 @@ export class Journal {
   observeLines(fn: (line: Record<string, unknown>) => void): void { this.lineObservers.push(fn) }
 
   /** fold the file (boot); returns how many lines were read */
-  load(indexPeers = false): number {
+  load(indexPeers = false, indexDir = dirname(this.path), warn: (message: string) => void = console.warn): number {
     if (!existsSync(this.path)) return 0
-    let k = 0
+    let k = 0, from = 0
     if (indexPeers) {
-      peerHistory(this.path, { fold: line => { this.apply(line); k++ } })
-      return k
+      try {
+        peerHistory(indexDir, this.path, { fold: (line, next) => { this.apply(line); k++; from = next } })
+        return k
+      } catch (e) {
+        // Index writes can fail after part of the journal has already been
+        // folded. Finish the boot fold exactly once. Retries still need proof.
+        warn(`lanes: peer index unavailable: ${e}`)
+      }
     }
-    for (const { text: l } of fileLines(this.path, true)) {
+    for (const { text: l } of fileLines(this.path, true, from)) {
       if (!l) continue
       let j: any
       try { j = JSON.parse(l) } catch { continue }
@@ -62,9 +68,9 @@ export class Journal {
   }
 
   /** Only the submitting turn and the quoted message are needed for a peer retry. */
-  static peerTurn(path: string, at: string, ref: string): Journal {
+  static peerTurn(path: string, at: string, ref: string, indexDir = dirname(path)): Journal {
     const past = new Journal(path)
-    if (existsSync(path)) peerHistory(path, { at, ref: String(ref ?? '').trim(), apply: line => past.apply(line) })
+    if (existsSync(path)) peerHistory(indexDir, path, { at, ref: String(ref ?? '').trim(), apply: line => past.apply(line) })
     return past
   }
 

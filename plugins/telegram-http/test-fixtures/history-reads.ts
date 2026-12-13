@@ -149,7 +149,7 @@ const at = turn.ts
 fs.appendFileSync(j.path, (JSON.stringify({ ts: at, rec: 'wake', id: 'padding', note: '字'.repeat(400) }) + '\n').repeat(2000))
 new Journal(j.path, () => Date.parse(at) + 1).write('main', 'old', 'gone', { peer_claims: [], resume_items: [{ ...entry, id: 'ack' }] })
 const boot = new Journal(j.path, () => Date.parse(at) + 2)
-boot.load(true)
+boot.load(true, dir)
 const resumes = new ResumeItems(() => boot.lastMain!, entries => { boot.lastMain!.resume_items = entries },
   () => undefined, () => false, () => false, () => {}, () => {}, () => {}, () => undefined)
 await bounded('restoreLines', () => resumes.restoreLines(boot, boot.rows('msg')))

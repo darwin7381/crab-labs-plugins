@@ -26,19 +26,33 @@ export class LaneHistory {
   private db: Database
   private live = new Map<JournalName, FileMark>()
   constructor(readonly dir: string) {
+    this.db = LaneHistory.openIndex(dir)
+  }
+  // Both the workspace journals and the state journal use this schema. A
+  // 1.59.54 offset index keeps its ledger rows and cursors on first take boot.
+  static openIndex(dir: string): Database {
     const path = join(dir, 'journal-index.sqlite')
-    this.db = openLaneIndex(path, db => {
-      // 1.59.53 stored an extra copy of the text and refs. Discard only that
+    return openLaneIndex(path, db => {
+      // 1.59.53 and the earlier take branch stored the text and refs. Drop only that
       // projection and its cursors, and return the freed pages to the OS.
-      if (db.query("SELECT 1 FROM pragma_table_info('ledger') WHERE name='text'").get()) {
-        db.transaction(() => {
+      const legacy = () => db.query("SELECT 1 FROM pragma_table_info('ledger') WHERE name='text'").get()
+      if (legacy()) {
+        const migrated = db.transaction(() => {
+          // Another daemon may have upgraded the ledger while we waited.
+          if (!legacy()) return false
           db.exec("DROP VIEW IF EXISTS folded; DROP TABLE ledger; DELETE FROM src WHERE journal='ledger'")
+          return true
         }).immediate()
-        db.exec('VACUUM')
+        if (migrated) db.exec('VACUUM')
       }
       db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
+      CREATE TABLE IF NOT EXISTS peer_cursor(file TEXT, bytes INTEGER, mtime REAL, tail TEXT, invalid INTEGER);
+      CREATE TABLE IF NOT EXISTS peer_change(rec TEXT, id TEXT, field TEXT, pos INTEGER, ts TEXT, value TEXT,
+        PRIMARY KEY(rec,id,field,pos)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS peer_registration ON peer_change(pos) WHERE field='pid';
+      CREATE INDEX IF NOT EXISTS peer_binding ON peer_change(value,id) WHERE rec='msg' AND field='gen';
       CREATE TABLE IF NOT EXISTS life(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, kind TEXT, ts TEXT, fresh INTEGER);
       CREATE INDEX IF NOT EXISTS life_lane ON life(lane,kind);
       CREATE TABLE IF NOT EXISTS route(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, rule TEXT, sender TEXT);
