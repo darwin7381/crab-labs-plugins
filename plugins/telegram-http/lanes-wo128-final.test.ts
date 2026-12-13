@@ -63,7 +63,7 @@ async function btcc(method: 'GET' | 'POST', path: string, body?: any): Promise<{
     if (!x) return { status: 404, json: { detail: 'no mail' } }
     if (x.card) return { status: 409, json: { detail: 'one card per mail' } }
     // attach_card: fallback = r["deadline"] or now + mail_deadline_h (24 h); the card's own deadline wins
-    const deadline = body.card?.deadline ? iso(Date.parse(body.card.deadline)) : x.deadline ?? iso(Date.now() + 24 * H)
+    const deadline = body.card?.deadline ? iso(Number(body.card.deadline) > 0 ? Date.now() + Number(body.card.deadline) * H : Date.parse(body.card.deadline)) : x.deadline ?? iso(Date.now() + 24 * H)
     x.card = { ...body.card, deadline }; x.card_lane = body.lane; x.card_thread = body.thread ?? null
     return { status: 200, json: { id: x.id, status: 'lane_read', card_at: iso(Date.now()), deadline, no_reply: x.no_reply } }
   }
@@ -289,6 +289,11 @@ test('mail body deadline on an opened letter caps a later card and wakes the mai
   const w = await start(reminder())
   const before = wakes().length
   await call(w, 'mailbox_open', { id })
+  // Numeric card deadlines are hours from now. Do not replace an earlier six-minute deadline.
+  mails.set(id + 2, { ...letter, id: id + 2 })
+  await call(w, 'mailbox_open', { id: id + 2 })
+  await call(w, 'mailbox_card', { id: id + 2, card: { ...card, deadline: '0.1' } })
+  expect(mailCalls.at(-1).args.card.deadline).toBe('0.1')
   await call(w, 'mailbox_card', { id, card: { ...card, deadline: later } })
   await call(w, 'receipt', { outcome: 'done', happened: '讀信', did: '附卡', promised: '無', needs_main: '#206210' })
   await end(w)

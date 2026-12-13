@@ -2578,7 +2578,7 @@ type Wait = { mail_id: number; item: 'lane_item' | 'card'; title: string; decide
 const waitsOf = (e: Row | undefined): Wait[] => (Array.isArray(e?.waits) ? e!.waits : []) as Wait[]
 const pendingWait = (w: Wait): boolean => !w.decided && !w.checked
 /** WO-128: a card's deadline in ms (BTCC's ISO); unreadable or past: an hour from now (the lane item's default) */
-const deadlineMs = (s: string | null | undefined): number => { const t = Date.parse(String(s ?? '')); return Number.isFinite(t) && t > Date.now() ? t : Date.now() + 3600_000 }
+const cardAnswerDue = (s: string | null | undefined): number => { const t = Date.parse(String(s ?? '')); return Number.isFinite(t) && t > Date.now() ? t : Date.now() + 3600_000 }
 /** WO-128 (Chiron 13:00Z, 三): a mail card with no deadline on a mail with none: this many hours from when it is attached (BTCC's default for a lane's own
  *  item, `lane_item_deadline_h` 1; BTCC gives a card on such a mail `mail_deadline_h`, 24, so the agent-inbox daemon fills it before the card goes) */
 export const CARD_DEFAULT_DEADLINE_H = 1
@@ -7432,7 +7432,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any, decisionRe
           if (!((events.get(tok.evId)?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && (o.state === 'open' || o.state === 'requested')))
             asWake({ kind: 'card', rule: 'card-deferred', urgency: 'silent', lane: lane.id, mail_id: m },                      // WO-147
               () => handToMain(tok.evId, lane, `${laneLabel(lane)} 在信 #${m} 附了決定卡（等得起）：要你決定：${w.decide}`, `ho-${shortId()}`, tok.cls, true, undefined, false,
-                { defer: true, card: true, answerDue: deadlineMs(w.deadline) }))
+                { defer: true, card: true, answerDue: cardAnswerDue(w.deadline) }))
           tok.parked = true
           return `${String(r.text ?? '')} It can wait: the main is not woken for it. It sees the card the next time it is woken (its digest lists what waits on its decision) and is woken `
             + 'alone shortly before the deadline; the decision comes back to the mail lane as a run that finishes it (reply, check off, one line to Joey). Do not hand this card over with '
@@ -7449,7 +7449,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any, decisionRe
       if (bl) noteBlocked(tok)                                                     // (and the event's record: a card that can wait carries it at its due wake)
       if (urgency === 'defer') {
         // WO-128 (item 1): it can wait: handed to the main (its Joey line, a peer's answer, a receipt are the main's until the decision comes back), not woken
-        const dueMs = deadlineMs(w.deadline)
+        const dueMs = cardAnswerDue(w.deadline)
         const hid = asWake({ kind: 'card', rule: 'card-deferred', urgency: 'silent', lane: lane.id, mail_id: m },              // WO-147
           () => handToMain(tok.evId, lane, `${laneLabel(lane)} 把要主線決定的事放進信箱 #${m}「${w.title}」（等得起）：要你決定：${w.decide}`, hid0, tok.cls, true, undefined, true,
             { defer: true, card: true, answerDue: dueMs }))
