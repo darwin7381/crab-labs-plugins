@@ -178,6 +178,12 @@ describe('record: the screen layer\'s new fields', () => {
     const o = composeRecord(null, p.st, prog('idle'), { session_id: 's', now: T0 }, { hash: screenHash(p), seen_at: T0, facts: screenFacts(t, null, p.st) }).observation
     expect(o.sessions[0]!.blockers.map(b => b.menu_kind)).toEqual(['usage_limit_options'])   // the program's kind reaches the blocker
   })
+  test('stage 3: one source for the kind: the judge says other, the program knows the resume picker → waitingFor and the blocker both resume_picker', () => {
+    const t = fx('lab-resume-picker.txt'), p = regionParts(t), ctx = { hash: screenHash(p), seen_at: T0, facts: screenFacts(t, null, p.st) }
+    const r = composeRecord(V('waiting_for_human', 'other'), p.st, prog('idle'), { session_id: 's', now: T0 }, ctx)
+    expect((r.view.detail as any).waitingFor).toBe('resume_picker')
+    expect(r.observation.sessions[0]!.blockers.map(b => b.menu_kind)).toEqual(['resume_picker'])   // was ['other'] (Chiron 11-28 01:16Z)
+  })
 })
 
 describe('item 6: questions v7 and v8, and a kind newer than both', () => {
