@@ -34,3 +34,27 @@ test('inactive state copies to the next snapshot, while nested edits and replace
     expect(saved.rows['key-299']).toEqual(source['key-299'])
   } finally { backing.close(); rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('passive views are frozen, including after a row becomes mutable', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'state-view-'))
+  const file = new StateRowFile(dir)
+  try {
+    const fields = ['n'] as const
+    const rows = packStateRows(Object.fromEntries(Array.from({ length: 300 }, (_, n) => [n, { n }])), file, fields)
+    expect(Object.isFrozen(stateView(rows, '7', fields))).toBe(true)
+    rows['7']!.n++
+    expect(Object.isFrozen(stateView(rows, '7', fields))).toBe(true)
+    rows['7']!.n++
+    expect(stateView(rows, '7', fields)).toEqual({ n: 9 })
+  } finally { file.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('wake sync leaves unchanged threads and sent rows packed and notices live and archived owners', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'thread-views-'))
+  try {
+    const run = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/thread-sync.ts')],
+      { env: { ...process.env, HOME: dir, LANES_DIR: dir, LANES_WAKE_DECIDE: '*', LANES_ARCHIVE_DAYS: '7', GENESIS_LOGOS_URL: '' } })
+    expect(run.stderr.toString()).toBe('')
+    expect(run.success).toBe(true)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

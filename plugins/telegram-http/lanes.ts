@@ -37,7 +37,7 @@ import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } f
 import { LaneArchive, type LaneSummary, type SavedThread } from './lanes-archive.ts'
 import { laneHistory, prepareLaneHistory } from './lanes-history.ts'
 import { journalLimit, journalNames, rotateJournal, fileLines } from './journal-files.ts'
-import { StateRowFile, laneViewFields, packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
+import { StateRowFile, isPackedRow, laneViewFields, packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
 import {
   BOUNDARY_WARN_LINES, blockFactsOn, blockedFacts, blockedLine, blockedReceiptRefusal, bashWritesPath, boundaryCard, boundaryCardOn, boundaryReminder, isSuccess,
@@ -969,9 +969,9 @@ function archiveOldLanes(): void {
     // Archive a thread only with its current owner and after its last activity.
     const threads = new Map<string, SavedThread>()
     for (const l of cold) {
-      const t = S.threads[l.thread]
+      const t = peekStateRow(S.threads, l.thread)
       if (!t || t.lane !== l.id || shared.has(t.id) || !(Date.parse(t.last) < cutoff)) continue
-      const sent = S.thread_sent?.[t.id]
+      const sent = S.thread_sent && peekStateRow(S.thread_sent, t.id)
       // A DM can be retitled later by the person lookup. Keep pending title
       // migrations and changes still owed to the thread spool in the live table.
       if (t.key_kind && (!sent || dmKey(t) || t.title_v !== TITLE_V || sent.owner !== threadOwner(t)
@@ -981,9 +981,11 @@ function archiveOldLanes(): void {
       threads.set(l.id, { value: t, sent, indexedKey: key && S.thread_keys?.[key] === t.id ? key : undefined })
     }
     archive.append(cold, threads)
+    archivedOwners.clear()
     for (const lane of cold) delete S.lanes[lane.id]
     for (const { value, indexedKey } of threads.values()) {
       delete S.threads[value.id]
+      syncedOwners.delete(value.id)
       if (S.thread_sent) delete S.thread_sent[value.id]
       if (indexedKey) delete S.thread_keys![indexedKey]
     }
@@ -995,6 +997,8 @@ function archiveOldLanes(): void {
 }
 const statePath = () => join(LANES_DIR, 'state.json')
 function loadState(): void {
+  archivedOwners.clear()
+  syncedOwners.clear()
   rowFile?.close()
   rowFile = undefined
   archive?.close()
@@ -1014,6 +1018,14 @@ function loadState(): void {
       const lanes = packStateRows(S.lanes, file, laneViewFields), threads = packStateRows(S.threads, file, threadViewFields)
       const outbound = packStateRows(S.outbound, file), inbound = S.inbound && packStateRows(S.inbound, file)
       const sent = S.thread_sent && packStateRows(S.thread_sent, file)
+      // Compare the two snapshots before discarding decoded rows. Until either
+      // row is touched, only an owner lane's status can change independently.
+      if (threadKeysOn() && sent && sent !== S.thread_sent && threads !== S.threads) {
+        for (const t of Object.values(S.threads)) {
+          const was = S.thread_sent![t.id]
+          if (was && threadMatches(t, was)) syncedOwners.set(t.id, was.owner)
+        }
+      }
       Object.assign(S, { lanes, threads, outbound, inbound, thread_sent: sent })
       rowFile = file
     } catch (e) { file?.close(); D.log('warn', `lanes: keeping decoded state after cache initialization failed: ${e}`) }
@@ -1270,10 +1282,18 @@ function keyOfThread(t: Thread, peerish = false): { key_kind: KeyKind; key: stri
   return { key_kind: (t.key_kind ?? 'item') as KeyKind, key: t.key ?? t.id }
 }
 /** the owner Onsen is told: 'main', a lane that is not closed, or null */
-function threadOwner(t: Thread): string | null {
+const archivedOwners = new Map<string, string | null>()
+function threadOwner(t: Pick<Thread, 'lane'>): string | null {
   if (t.lane === 'main') return 'main'
-  const l = t.lane ? laneSummary(t.lane) : undefined
-  return l && l.status !== 'closed' ? l.id : null
+  if (!t.lane) return null
+  const live = stateView(S.lanes, t.lane, laneViewFields)
+  if (live) return live.status === 'closed' ? null : live.id
+  if (!archive) return null
+  if (!archivedOwners.has(t.lane)) {
+    const l = archive.summary(t.lane)
+    archivedOwners.set(t.lane, l && l.status !== 'closed' ? l.id : null)
+  }
+  return archivedOwners.get(t.lane)!
 }
 /** the item a thread was resolved to (routeEvent, before decideWake): an existing thread, or the key a thread will be opened on */
 export type ThreadKeyRes = { thread: string | null; key_kind: KeyKind; key: string; via: string
@@ -1582,6 +1602,11 @@ export function setThreadSink(sink: ThreadSink | null, o: { waitMs?: number; ste
     await threadHandshake()
   })().catch(e => D.log('warn', `lanes: thread handshake failed (${e}); the threads go on locally and to Onsen as they change`))
 }
+const syncedOwners = new Map<string, string | null>()
+function threadMatches(t: Thread, was: Sent): boolean {
+  return was.state === (t.state ?? 'open') && (!t.last_item || t.last_item.id === was.item)
+    && (was.title === undefined || !t.title || was.title === t.title || t.state === 'closed')
+}
 /** every keyed thread whose owner, state or newest item differs from what Onsen was last told: its events, in one spool append */
 function syncThreads(): void {
   if (!threadSink || !S?.threads) return
@@ -1589,12 +1614,13 @@ function syncThreads(): void {
   S.thread_epoch ??= randomBytes(4).toString('hex')
   const out: OnsenThreadEvent[] = []
   const at = nowIso()
-  for (const t of Object.values(S.threads)) {
-    if (!t.key_kind || !t.key || t.alias_of) continue
-    const v: ThreadView = { thread: t.id, key_kind: t.key_kind, key: t.key, title: t.title ?? null, owner: threadOwner(t), state: t.state ?? 'open', last_item: t.last_item ?? null }
-    const was = S.thread_sent[t.id]
-    if (was && was.owner === v.owner && was.state === v.state && (was.item ?? null) === (v.last_item?.id ?? was.item ?? null)
-      && (was.title === undefined || !v.title || was.title === v.title || v.state === 'closed')) continue
+  for (const view of viewStateRows(S.threads, threadViewFields)) {
+    if (!view.key_kind || !view.key || view.alias_of) continue
+    const owner = threadOwner(view)
+    if (syncedOwners.get(view.id) === owner && isPackedRow(S.threads, view.id) && isPackedRow(S.thread_sent, view.id)) continue
+    const t = S.threads[view.id], was = S.thread_sent[view.id]
+    if (was && was.owner === owner && threadMatches(t, was)) continue
+    const v: ThreadView = { thread: t.id, key_kind: view.key_kind, key: view.key, title: t.title ?? null, owner, state: t.state ?? 'open', last_item: t.last_item ?? null }
     const r = threadEvents(v, was, { at, epoch: S.thread_epoch })
     if (!r.events.length) continue
     out.push(...r.events)
@@ -1619,7 +1645,9 @@ async function threadHandshake(): Promise<void> {
       const remote = sentOf(row, archived.n)
       if (remote.owner === archived.owner && remote.state === archived.state && remote.item === archived.item && remote.title === archived.title) continue
     }
-    let t = threadById(id)
+    // The handshake only inspects an existing local thread. An unchanged
+    // remote row should leave both packed bodies eligible for range copies.
+    let t = peekStateRow(S.threads, id) ?? threadById(id)
     if (!t) {
       const owner = row.owner && laneSummary(row.owner)
       const lane = row.owner === 'main' ? 'main' : owner && owner.status !== 'closed' ? String(row.owner) : null
@@ -1629,10 +1657,12 @@ async function threadHandshake(): Promise<void> {
       if (t.state !== 'closed' && !threadByKey(t.key_kind!, t.key!)) S.thread_keys![keyId(t.key_kind!, t.key!)] = id
       took++
     }
-    const sent = sentOf(row, S.thread_sent[id]?.n ?? 0)
+    const previous = peekStateRow(S.thread_sent, id)
+    const sent = sentOf(row, previous?.n ?? 0)
     const now = { owner: threadOwner(t), state: t.state ?? 'open', item: t.last_item?.id ?? null }
     if (now.owner !== sent.owner || now.state !== sent.state || (now.item && now.item !== sent.item) || (t.title && now.state !== 'closed' && t.title !== sent.title)) differ++
-    S.thread_sent[id] = sent
+    if (!previous || previous.owner !== sent.owner || previous.state !== sent.state || previous.item !== sent.item || previous.title !== sent.title)
+      S.thread_sent[id] = sent
   }
   if (took) retitleThreads('handshake')                                      // WO-164 titles: a thread taken in from Onsen gets its title from its key too
   S.thread_sync_at = started
@@ -5970,7 +6000,7 @@ export function topicLine(thread: unknown): { anchor?: string; state: 'open' | '
   const k = topicId(thread)
   if (k == null || !S) return undefined
   const lanes: LaneSummary[] = []
-  for (const l of viewStateRows(S.lanes, laneViewFields)) if (l.kind === 'worker' && l.topic === k) lanes.push(l)
+  for (const l of viewStateRows(S.lanes, laneViewFields)) if (l.kind === 'worker' && String(l.topic) === String(k)) lanes.push(l)
   if (archive) lanes.push(...archive.topic(k).filter(l => !Object.hasOwn(S.lanes, l.id)))
   lanes.sort((a,b) => a.n - b.n)
   const lane = lanes.find(l => l.status !== 'closed') ?? lanes[lanes.length - 1]
@@ -8943,7 +8973,8 @@ function findLane(arg: string): Lane | null {
     for (const l of all) if (l.title?.toLowerCase().includes(key.toLowerCase()) && (!newest || l.created >= newest.created)) newest = l
     return newest ? laneById(newest.id) ?? null : null
   }
-  return laneById(a) ?? null
+  for (const l of all) if (l.id.toLowerCase() === a) return laneById(l.id) ?? null
+  return null
 }
 function laneRow(l: LaneSummary): string {
   const kind = KIND_EN[l.kind] ?? l.kind

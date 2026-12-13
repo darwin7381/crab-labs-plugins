@@ -65,6 +65,15 @@ export class StateRowFile {
 type Packed = { data: Record<string, object | number>; file: StateRowFile; offsets: Float64Array;
   views?: Record<string, object>; fields?: readonly string[] }
 const packed = new WeakMap<object, Packed>()
+export function isPackedRow(table: object, id: string) {
+  return typeof packed.get(table)?.data[id] === 'number'
+}
+
+function projection<T extends object, K extends keyof T>(row: T, fields: readonly K[]): Pick<T, K> {
+  const view = {} as Pick<T, K>
+  for (const key of fields) if (row[key] !== undefined) view[key] = row[key]
+  return Object.freeze(view)
+}
 
 // Ordinary property access materializes a mutable row exactly once. A passive
 // list uses its small projection. set/delete invalidate that projection.
@@ -76,11 +85,7 @@ export function packStateRows<T extends object, K extends Extract<keyof T, strin
   const offsets = file.encode(rows, ids)
   for (const [i, id] of ids.entries()) {
     data[id] = i
-    if (views && fields) {
-      const view = {} as Pick<T, K>, row = rows[id]!
-      for (const key of fields) if (row[key] !== undefined) view[key] = row[key]
-      views[id] = view
-    }
+    if (views && fields) views[id] = projection(rows[id]!, fields)
   }
   const invalidate = (key: PropertyKey) => { if (views && typeof key === 'string') delete views[key] }
   const table = new Proxy(data, {
@@ -114,7 +119,8 @@ export function peekStateRow<T extends object>(rows: Record<string, T>, id: stri
 export function stateView<T extends object, K extends Extract<keyof T, string>>(rows: Record<string, T>, id: string, fields: readonly K[]): Pick<T, K> | undefined {
   const stored = packed.get(rows)
   if (stored?.fields === fields && stored.views?.[id]) return stored.views[id] as Pick<T, K>
-  return peekStateRow(rows, id)
+  const row = peekStateRow(rows, id)
+  if (row) return projection(row, fields)
 }
 
 export function* viewStateRows<T extends object, K extends Extract<keyof T, string>>(rows: Record<string, T>, fields: readonly K[]): Generator<Pick<T, K>> {
