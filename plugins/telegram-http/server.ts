@@ -4342,6 +4342,12 @@ function restartNote(pid: number, sid: string): string {
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
 const watchStarts = new WatchStarts(STATE_DIR)
+function sessionRegistered(pid: number, sid: string, source: string | null, at: string, before?: string) {
+  const previous = watchStarts.register(pid, sid, source, at, before)
+  if (source !== 'clear' || !previous || previous === sid) return
+  const started = launchedAt(pid)
+  if (started != null) childrenView.clear(pid, started, previous, sid, Date.parse(at))
+}
 const watchWork = new WatchWork(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), TRANSCRIPT_DIR,
   () => {
     const gen = Lanes.mainGenRow(), start = watchStarts.registration(gen?.session_id ?? registry.mainSessionId())
@@ -4402,7 +4408,7 @@ if (Lanes.LANES_ON) {
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
     modelRefused: sid => !!watchWork.mainRefusal(sid),
-    restartNote, sessionRegistered: (...args) => watchStarts.register(...args),
+    restartNote, sessionRegistered,
     crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
@@ -5520,7 +5526,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       if (!Lanes.LANES_ON && !b?.sub && b?.event === 'SessionStart') {
         const main = registry.main(), sid = b.session_id
         if (main && main.pid === b.pid && validFileId(sid) && (main.sessionId === sid || b.source === 'clear' && watchStarts.leaving(main.pid, main.sessionId))) {
-          watchStarts.register(main.pid, sid, b.source ?? null, new Date().toISOString())
+          sessionRegistered(main.pid, sid, b.source ?? null, new Date().toISOString())
         }
       }
       const carriesContext = b?.event === 'SessionStart' ? SESSION_START_WITH_CONTEXT.has(b.source ?? '')
