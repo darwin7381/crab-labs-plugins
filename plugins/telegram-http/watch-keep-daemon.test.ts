@@ -21,8 +21,45 @@ function pending(d: TgDaemon) {
   return JSON.parse(readFileSync(join(d.stateDir, 'watch-keep.json'), 'utf8')).pending
 }
 
+// The second connector pulls exactly what the owner's daemon PUT, including
+// shell details. Keep every request to check the other recording paths too.
+function recording() {
+  const records: { path: string; body: any }[] = []
+  let latest: any
+  const api = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    const url = new URL(req.url), body = req.body ? await req.json() as any : null
+    records.push({ path: url.pathname + url.search, body })
+    if (url.pathname === '/v1/members/adam/observation') {
+      latest = body
+      return Response.json({ accepts: ['rows.detail', 'rows.shell', 'work', 'verdict'] })
+    }
+    if (url.pathname === '/v1/watch') return Response.json({ members: [{ agent: 'adam', ...latest }] })
+    if (url.pathname === '/status') return Response.json({ agents: [] })
+    return Response.json({ results: (body?.items ?? []).map(() => ({ id: 1, duplicate: false })) })
+  } })
+  const base = String(api.url).replace(/\/$/, '')
+  const supervisor = lab(false, { ONSEN_BASE: base, AGENT_INBOX_SELF: 'lead', LANES_AGENT: 'lead' })
+  const env = { ONSEN_RECORD: '1', ONSEN_BASE: base, ONSEN_OBSERVATION: '*', ONSEN_REGISTRY_CLI: '0', ONSEN_WAKE_LOG: '*' }
+  const views: string[] = []
+  let lead: TgDaemon | undefined
+  return { env, async pull(state: string) {
+    lead ??= await supervisor.boot()
+    expect(await until(() => latest?.background?.agent_details?.some((r: any) => r.description === '報價更新' && r.state === state))).toBe(true)
+    const view = await lead.call('watch', { who: 'adam', detail: true, format: 'json' })
+    expect(view.isError).toBe(false)
+    expect(view.text).toContain('報價更新')
+    views.push(view.text)
+  }, check() {
+    expect(records.some(r => r.path === '/status/batch')).toBe(true)
+    expect(records.some(r => r.path.startsWith('/v1/watch?'))).toBe(true)
+    expect(supervisor.messages).toHaveLength(0)
+    return JSON.stringify({ records, views })
+  }, async close() { await supervisor.close(); api.stop(true) } }
+}
+
 function lab(lanes: boolean, extra: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'watch-keep-')), api = startBotApiMock()
+  if (extra.ONSEN_BASE) writeFileSync(join(root, 'identity'), 'mesh_' + 'test'.repeat(10))
   const messages: any[] = [], pid = process.pid
   let d: TgDaemon
   function listen(client: Client) {
@@ -33,7 +70,7 @@ function lab(lanes: boolean, extra: Record<string, string> = {}) {
   async function boot(peer = pid) {
     d = await startTgDaemon(api, root, 111, { GENESIS_LANES: lanes ? '1' : '0', TEST_MAIN_PID: String(peer),
       TELEGRAM_STATE_DIR: join(root, 'daemon-state'), MCP_READY_DELAY_MS: '900', ONSEN_RECORD: '0',
-      ONSEN_BASE: 'http://127.0.0.1:1', ONSEN_CREDENTIAL_FILE: join(root, 'unused'), ...extra },
+      ONSEN_BASE: 'http://127.0.0.1:1', ONSEN_CREDENTIAL_FILE: join(root, 'identity'), ...extra },
       undefined, join(import.meta.dir, 'test-fixtures', 'main-peer.ts'))
     listen(await d.client())
     return d
@@ -111,8 +148,8 @@ for (const lanes of [true, false]) {
     expect(JSON.parse(r.stdout.toString()).hookSpecificOutput.permissionDecision).toBe('deny')
   })
 
-  test('watch_keep survives /clear, batches interruptions after SIGKILL and only relaunches opted-in watches, lanes ' + lanes, async () => {
-    const l = lab(lanes)
+  for (const record of [false, true]) test(`watch_keep survives /clear, batches interruptions after SIGKILL and only relaunches opted-in watches, lanes ${lanes}, record ${record}`, async () => {
+    const onsen = record ? recording() : null, l = lab(lanes, onsen?.env)
     try {
       let d = await l.boot()
       const first = randomUUID(), second = randomUUID()
@@ -121,9 +158,9 @@ for (const lanes of [true, false]) {
       const once = await d.call('watch_keep', { name: '只執行一次', command:
         'echo once >> attempts; seq 1 18; echo private-before-restart; touch written; sleep 60' })
       expect(once.isError).toBe(false)
-      const wait = await d.call('watch_keep', { name: '等變化', wait: { who: 'adam', until: 'changed' } })
+      const wait = await d.call('watch_keep', { name: '等壓縮', wait: { who: 'adam', until: 'compacted' } })
       expect(wait.isError).toBe(false)
-      const command = 'echo started >> runs; while ! test -e release; do sleep 0.1; done; echo secret-result; echo ended >> ends; exit 5'
+      const command = 'echo started >> runs; while ! test -e release; do sleep 0.1; done; printf "secret-%s\\n" result; echo ended >> ends; exit 5 # private-command-only'
       const start = await d.call('watch_keep', { name: '報價更新', command, timeout: '2m', rerun_on_restart: true })
       expect(start.isError).toBe(false)
       const job = JSON.parse(start.text)
@@ -136,6 +173,7 @@ for (const lanes of [true, false]) {
       expect(view.text).toContain('報價更新')
       expect(view.text).not.toContain('secret-result')
       expect(view.text).not.toContain(job.id)
+      await onsen?.pull('running')
       expect(runs()).toBe('started\n')
       expect(l.messages).toHaveLength(0)
       await d.kill()
@@ -148,7 +186,7 @@ for (const lanes of [true, false]) {
       const summary = l.messages[0].content
       expect(summary).toContain('常駐程式重開，這支沒有重跑；要的話重新掛')
       expect(summary).toContain('「只執行一次」interrupted')
-      expect(summary).toContain('「等變化」interrupted')
+      expect(summary).toContain('「等壓縮」interrupted')
       expect(summary).toContain('17\n18\nprivate-before-restart')
       expect(summary).not.toContain('1\n2\n3\n')
       expect(readFileSync(join(d.ws, 'attempts'), 'utf8')).toBe('once\n')
@@ -157,7 +195,8 @@ for (const lanes of [true, false]) {
         const prompt_id = randomUUID()
         await l.hook(second, { event: 'UserPromptSubmit', prompt_id, dids: [l.messages[0].meta.did] })
         await l.hook(second, { event: 'Stop', prompt_id, phase: 'final' })
-      } else receipt(d, second, l.messages[0])
+      }
+      receipt(d, second, l.messages[0])
       writeFileSync(join(d.ws, 'release'), '')
       expect(await until(() => l.messages.some(m => m.content.includes('secret-result')), 10_000)).toBe(true)
       await Bun.sleep(400)
@@ -167,16 +206,16 @@ for (const lanes of [true, false]) {
       expect(results).toHaveLength(1)
       expect(results[0].content).toContain('exit code 5')
       expect(results[0].meta).toMatchObject({ kind: 'watch_keep', no_reply: 'true' })
-      if (!lanes) {
-        receipt(d, second, results[0])
-        expect(await until(() => pending(d).length === 0)).toBe(true)
-      }
+      receipt(d, second, results[0])
+      if (!lanes) expect(await until(() => pending(d).length === 0)).toBe(true)
       expect(readFileSync(join(d.ws, 'ends'), 'utf8')).toBe('ended\n')
       expect(await list()).toEqual([])
-      expect(d.log()).not.toContain('secret-result')
-      if (lanes) expect(await l.state()).not.toContain('secret-result')
-      expect(await (await fetch('http://127.0.0.1:' + d.port + '/healthz')).text()).not.toContain('secret-result')
-    } finally { await l.close() }
+      await onsen?.pull('stopped')
+      const publicViews = [d.log(), lanes ? await l.state() : '', onsen?.check() ?? '',
+        await (await fetch('http://127.0.0.1:' + d.port + '/healthz')).text()]
+      for (const view of publicViews) for (const marker of ['private-command-only', 'private-before-restart', 'secret-result'])
+        expect(view).not.toContain(marker)
+    } finally { await l.close(); await onsen?.close() }
   }, 30_000)
 
   test('watch_keep holds a completion while the main is disconnected and offers it once on the new stream, lanes ' + lanes, async () => {
