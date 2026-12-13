@@ -3534,6 +3534,7 @@ async function deliverEditedMessage(m: any, personIds?: string[], author?: Onsen
   if (!onsen) return
   const text = editedText(m)
   await OnsenEdit.deliverEdit(m, text, {
+    missingTime: takeModeActive(takeMode) ? '' : undefined,
     // delivered by this daemon (its index; after a restart, its spool: an `in` item that is not a command)
     delivered: (chat, id) => editIndex.has(chat, id) || (() => { const it = onsen!.findInbound(chat, id); return !!it && it.kind !== 'command' })(),
     replaceQueued: (chat, id, rw) => replaceQueuedEdit(chat, id, rw),
@@ -3849,7 +3850,7 @@ async function finishInbound(f: OnsenInbound.Facts, how: 'local' | 'onsen', got?
   // completely unaffected. Reply-sourced images never aggregate (the album id
   // belongs to the outer message, not the root's photo).
   const mgid = f.mgid
-  editIndex.note(chat_id, msgId, f.date)   // Onsen step 2 (WO-142): delivered into the conversation; an edit of it reaches the agent
+  editIndex.note(chat_id, msgId, f.date, f.onsenId)   // Onsen step 2 (WO-142): delivered into the conversation; an edit of it reaches the agent
   // Onsen step 3 (WO-143): the daemon took Joey's message in (it goes to the router / the queues next): `delivered`, after the message's own record
   // (onsenIn above). A command the daemon answered itself and a permission reply returned before this line: they are not delivered to the agent.
   if (onsenFacts && msgId != null) { try { if (onsenJoeyOf({ chat_id, message_id: String(msgId), user_id: String(f.from.id) })) onsenFacts.delivered(chat_id, msgId, undefined,
@@ -5312,7 +5313,9 @@ async function personArrived(it: { sender?: string; item?: ItemRef; kind?: strin
     if (edit) {
       log('info', `onsen inbound: person_edit of ${shown} received from the inbox`)
       const at = Math.floor(Date.parse(String(p.edited_at ?? '')) / 1000)
-      const date = editIndex.sentAt(chat, ref) || inboundStore.get(key)?.date || Date.parse(onsen?.findInbound(chat, ref)?.sent_at ?? '') / 1000
+      const originalId = String(p.message_id), parked = inboundStore.get(key)
+      const date = editIndex.sentAt(chat, ref, originalId) || (parked?.onsenId === originalId ? parked.date : undefined)
+        || (takeModeActive(takeMode) ? Date.parse(onsen?.findInbound(chat, ref)?.sent_at ?? '') / 1000 : undefined)
       // the edited message as the bridge wrote it (1.59.0: no Telegram edit reaches this daemon itself any more)
       const m = { message_id: ref, ...(Number.isFinite(date) ? { date } : {}), chat: { id: Number(chat), type: chat.startsWith('-') ? 'supergroup' : 'private' },
         from: { id: Number(c.user_id) || 0, is_bot: false, ...(c.user ? { username: String(c.user) } : {}) }, text: String(p.text ?? ''), ...(Number.isFinite(at) ? { edit_date: at } : {}),

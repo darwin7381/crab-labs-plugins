@@ -515,6 +515,9 @@ test('a pulled person_edit without a date uses the retained original arrival', a
   await post('person_edit', { message_id: 'message-id', client: from, text: 'edited text', edited_at: '2020-01-14T08:23:00Z' })
   await waitFor(() => delivered.some(n => n.meta.edited === 'true'))
   expect(delivered.find(n => n.meta.edited === 'true').content).toBe('〔@joey 改了他 01-12 03:17Z 那一則（tg:4400）〕\nedited text')
+  await post('person_edit', { message_id: 'different-message', client: from, text: 'different original', edited_at: '2020-01-14T08:24:00Z' })
+  await waitFor(() => delivered.some(n => n.content.endsWith('different original')))
+  expect(delivered.find(n => n.content.endsWith('different original')).content).toBe('〔@joey 改了他 ??:??Z 那一則（tg:4400）〕\ndifferent original')
 }, 15_000)
 
 test('the inbox daemon follows take_member and serves the take relays with its local switch unset', async () => {
