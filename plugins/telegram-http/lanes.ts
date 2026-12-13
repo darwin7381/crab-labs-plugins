@@ -37,7 +37,7 @@ import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } f
 import { LaneArchive, type LaneSummary, type SavedThread } from './lanes-archive.ts'
 import { laneHistory, prepareLaneHistory } from './lanes-history.ts'
 import { journalLimit, journalNames, rotateJournal, fileLines } from './journal-files.ts'
-import { StateRowFile, isPackedRow, laneViewFields, packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
+import { StateRowFile, bindStateSnapshot, isPackedRow, laneViewFields, packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
 import {
   BOUNDARY_WARN_LINES, blockFactsOn, blockedFacts, blockedLine, blockedReceiptRefusal, bashWritesPath, boundaryCard, boundaryCardOn, boundaryReminder, isSuccess,
@@ -1028,13 +1028,15 @@ function loadState(): void {
         }
       }
       Object.assign(S, { lanes, threads, outbound, inbound, thread_sent: sent })
+      bindStateSnapshot(statePath(), S, stateWarning)
       rowFile = file
     } catch (e) { file?.close(); D.log('warn', `lanes: keeping decoded state after cache initialization failed: ${e}`) }
   }
 }
+const stateWarning = (message: string) => D.log('warn', message)
 function saveState(): void {
   if (threadSink) { try { syncThreads() } catch (e) { D.log('warn', `lanes: thread sync: ${e}`) } }     // WO-164: what changed goes to Onsen (the spool)
-  try { writeLaneState(statePath(), S) } catch (e) { D.log('error', `lanes: state save failed: ${e}`) }
+  try { writeLaneState(statePath(), S, stateWarning) } catch (e) { D.log('error', `lanes: state save failed: ${e}`) }
 }
 /** tests only: the live state object */
 export const __lanesState = (): State => S
