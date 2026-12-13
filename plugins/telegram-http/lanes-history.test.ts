@@ -1,10 +1,11 @@
 import { Database } from 'bun:sqlite'
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { journalFiles, journalTail, rotateJournal } from './journal-files.ts'
 import { LaneHistory } from './lanes-history.ts'
+import { Journal } from './lanes-state.ts'
 import { queryLedger } from './lanes-digest.ts'
 
 const roots: string[] = []
@@ -84,9 +85,14 @@ test('offset index migrates stored text and resolves settlements, promises and m
     size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
     CREATE TABLE ledger(id INTEGER PRIMARY KEY, src INTEGER REFERENCES src ON DELETE CASCADE, ts TEXT, ms INTEGER,
       lane TEXT, thread TEXT, event TEXT, kind TEXT, text TEXT, refs TEXT, record TEXT, settles TEXT, handoff TEXT, msg TEXT)`)
+  const st = statSync(path)
+  legacy.query("INSERT INTO src(journal,ident,name,bytes,size,mtime) VALUES('ledger',?,'ledger.jsonl',?,?,?)")
+    .run(st.dev + ':' + st.ino, st.size, st.size, st.mtimeMs)
+  legacy.exec("INSERT INTO ledger(src,kind,text) VALUES(1,'action','obsolete')")
   legacy.close()
   const h = new LaneHistory(root)
   try {
+    expect(h.hasLedger()).toBe(false)
     h.sync('ledger')
     rotateJournal(path, 1, 1)
     writeFileSync(path, fresh)
@@ -101,4 +107,55 @@ test('offset index migrates stored text and resolves settlements, promises and m
       expect(check.query("SELECT name FROM pragma_table_info('ledger') WHERE name IN ('text','refs')").all()).toEqual([])
     } finally { check.close() }
   } finally { h.close() }
+})
+
+test('take adds peer evidence to a warm 1.59.54 index without resetting ledger offsets', () => {
+  const root = dir(), path = join(dir(), 'state.jsonl'), index = join(root, 'journal-index.sqlite')
+  const at = '2026-12-14T00:00:00.000Z', j = new Journal(path, () => Date.parse(at))
+  const claim = { item: '9', call: '42', claim: 'old', event: 'original' }
+  j.write('event', claim.event, 'open', { from: 'eve', btcc_msg_id: '88' })
+  j.write('main', 'g', 'in_turn', { pid: 12, peer_claims: [claim] })
+  writeFileSync(join(root, 'ledger.jsonl'), JSON.stringify({ ts: at, kind: 'fyi', text: '原件', refs: { summary_item: 'item-9' } }) + '\n')
+  new LaneHistory(root).sync('ledger').close()
+  // Recreate the offset-only schema. An unusual row id distinguishes reuse from a rebuild.
+  const old = new Database(index)
+  old.exec('DROP TABLE peer_change; DROP TABLE peer_cursor; UPDATE ledger SET id=87')
+  old.close()
+  const boot = new Journal(path)
+  expect(boot.load(true, root)).toBe(2)
+  new Journal(path, () => Date.parse(at) + 1).write('main', 'g', 'idle', { peer_claims: null })
+  const h = new LaneHistory(root)
+  try {
+    expect(Journal.peerTurn(path, at, '', root).lastMain?.peer_claims).toEqual([claim])
+    expect(queryLedger(h.sync('ledger').lookup(), { text: 'item-9' }, 0)).toContain('原件')
+    const db = new Database(index, { readonly: true })
+    try {
+      expect(db.query('SELECT id FROM ledger').all()).toEqual([{ id: 87 }])
+      expect(db.query('SELECT bytes FROM peer_cursor').all()).toEqual([{ bytes: statSync(path).size }])
+      expect(db.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' })
+      expect(db.query('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' })
+    } finally { db.close() }
+  } finally { h.close() }
+})
+
+test('a peer index failure midway through boot folds each line once and leaves retries pending', () => {
+  const root = dir(), path = join(dir(), 'state.jsonl'), j = new Journal(path)
+  j.write('main', 'g', 'idle', { pid: 1 })
+  const at = j.write('main', 'g', 'in_turn', { prompt_id: 'p', peer_claims: [] })!.ts
+  j.write('event', 'last', 'open', { from: 'eve' })
+  const db = LaneHistory.openIndex(root)
+  try {
+    db.exec(`CREATE TRIGGER stop_index BEFORE INSERT ON peer_change WHEN new.pos > 0
+      BEGIN SELECT RAISE(ABORT,'fixture failure'); END`)
+    const boot = new Journal(path), warnings: string[] = []
+    expect(boot.load(true, root, s => warnings.push(s))).toBe(3)
+    expect(warnings.join(' ')).toContain('fixture failure')
+    expect(boot.snapshot()).toEqual(j.snapshot())
+    expect(boot.lastMain?.version).toBe(2)
+    expect(() => Journal.peerTurn(path, at, '', root)).toThrow('fixture failure')
+    expect(db.query('SELECT * FROM peer_cursor').all()).toEqual([])
+    expect(db.query('SELECT * FROM peer_change').all()).toEqual([])
+    db.exec('DROP TRIGGER stop_index')
+    expect(Journal.peerTurn(path, at, '', root).lastMain?.prompt_id).toBe('p')
+  } finally { db.close() }
 })
