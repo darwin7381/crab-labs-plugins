@@ -116,3 +116,13 @@ test('a body deadline alone cannot lead a main batch, an earlier explicit field 
   expect(await until(() => items(earlier.id)[0].state === 'offered')).toBe(true)
   await takeTurn()
 })
+
+test('a decision call returns to the original mail conversation even with a colliding call number', async () => {
+  L.__mainMailThread('8799')
+  const thread = L.__threadByKey('mail', '8799')!.id
+  L.__lanesState().outbound['8802'] = { owner: 'main', thread: null, peer: 'eve', awaiting: true }
+  const r = mesh('eve', '週四可以', { reply_to_id: 'mail-8802', refs: { conversation: '8799' }, no_reply: true })
+  expect(await L.routeEvent(r)).toMatchObject({ target: 'main', thread })
+  expect(L.__events().mainObs(r.id)).toEqual([])
+  expect(L.__lanesState().outbound['8802'].answer).toBeUndefined()
+})

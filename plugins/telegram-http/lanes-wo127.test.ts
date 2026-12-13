@@ -69,7 +69,7 @@ L.__setMailTool(async b => {
     return { text: `#${id} 附上決定卡了（決定期限 11-25 01:00Z）。主線的清單會列出它；主線回決定後交回這條線做完。`, isError: false, mail_id: id, deadline }
   }
   if (b.name === 'mailbox_check') return { text: `#${a.id} 勾掉了，不在清單上了。`, isError: false }
-  if (b.name === 'mailbox_reply') return { text: '回信放進對方信箱了（#9901，不用回）。', isError: false, to: 'eve' }
+  if (b.name === 'mailbox_reply') return { text: '回信放進對方信箱了（#9901，不用回）。', isError: false, to: 'eve', conversation_id: '8799' }
   if (b.name === 'mailbox_open') return { text: `#${a.id} 來自 eve｜要你決定\n\n內容 ${a.id}`, isError: false }
   return { text: '3 封未讀', isError: false }
 })
@@ -272,26 +272,27 @@ test('WO-127 #4 (mail lane): a decision\'s run on the mail lane cannot card agai
   settle(w.id, dr.id)
 }, 30000)
 
-test('a call decision changes only the selected mail reply and never publishes the private card', async () => {
+for (const [id, body, no_reply] of [[8802, '週四可以', true], [8803, '週四可以，請你確認時間？', false]] as const)
+test('a decision call replies on the mail conversation, no_reply=' + no_reply, async () => {
   const w = await start(reminder())
-  const id = 8802
   await call(w, 'mailbox_open', { id })
   await call(w, 'mailbox_card', { id, card: { decide: '週五交規格', recommend: '答應', facts: '內部資訊' } })
-  await call(w, 'handoff_main', { text: '#8802 Eve 要週五交規格' })
+  await call(w, 'handoff_main', { text: `#${id} Eve 要週五交規格` })
   await end(w)
   const runs = runsOf().length, k = meshOut.length
   const event = decisionEvent({ ...box.get(id)!, decision: 'changed', note: '週四', delivery: { line: 'call', because: 'Eve 等著排程' } })
   const d = await L.routeEvent(event as any)
-  const dr = await runOf(d.lane!, runs, 'mail-decision-8802')
+  const dr = await runOf(d.lane!, runs, 'mail-decision-' + id)
   expect(dr.prompt).toContain('呼叫')
-  expect(await call(dr, 'mailbox_reply', { id, body: '週四可以' })).toContain('sent to eve')
-  expect(meshOut.slice(k)).toMatchObject([{ to: 'eve', line: 'call', text: '週四可以', because: 'Eve 等著排程', no_reply: false }])
-  expect(meshOut[k].reply_to).toBeUndefined()
-  expect(meshOut[k].thread).not.toBe(L.__lanesState().lanes[dr.lane].thread)
-  expect(meshOut[k].hop).toBe(1)
-  expect(ledger().find(x => x.event === dr.id && x.refs?.line === 'call')).toMatchObject({ thread: meshOut[k].thread, refs: { mail: id } })
+  const threads = Object.keys(L.__lanesState().threads)
+  expect(await call(dr, 'mailbox_reply', { id, body })).toContain('sent to eve')
+  expect(meshOut.slice(k)).toMatchObject([{ to: 'eve', line: 'call', text: body, because: 'Eve 等著排程', no_reply,
+    reply_to: id, refs: { conversation: '8799' } }])
+  expect(Object.keys(L.__lanesState().threads)).toEqual(threads)
+  expect(L.__lanesState().outbound[String(71001 + k)]?.awaiting).toBe(false)
+  expect(ledger().find(x => x.event === dr.id && x.refs?.line === 'call')).toMatchObject({ refs: { mail: id, conversation: '8799' } })
   expect(dr.tok.calls.filter((c: any) => c.name === 'mcp__lane__reply_agent')).toHaveLength(0)
-  expect(mailCalls.some(c => c.name === 'mailbox_reply' && c.args.id === id)).toBe(false)
+  expect(mailCalls.filter(c => c.name === 'mailbox_reply' && c.args.id === id)).toMatchObject([{ args: { id, body } }])
   await call(dr, 'mailbox_check', { id })
   await call(dr, 'notify_joey', { outcome: 'changed', text: '已回 Eve：週四可以' })
   await end(dr)

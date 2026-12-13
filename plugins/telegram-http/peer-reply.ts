@@ -30,6 +30,12 @@ function assignsDeadline(clause: string): boolean {
 const CONFIRMATION = /(?:^|[，,：:\s])(?:已?收到|收訖|已?確認|(?:時間|時段)(?:確認|沒問題)|(?:[0-2]?\d:[0-5]\dZ?\s*)?(?:沒問題|照原定時間)|好(?:的|(?=$|[，,。！!\s]))|照你(?:說|定|排)的|依你(?:定|排)的)|\b(?:confirmed|acknowledged|got it|sounds good|works for me|ok(?:ay)?)\b/i
 const HAND_IN = /(?:(?:^|[\s，,。；;：:【])(?:交件|交卷|交付)(?=$|[\s，,。；;：:】])|已(?:經)?(?:交付|交回|繳交|提交|上傳|送達|完成|附上)|(?:報告|結果|成品|清單|附件)(?:如下|在此|已交)|附上(?:了|報告|結果|清單|附件)|(?:報告|結果|交件|檔案)(?:已送出|已附|已放在)|\b(?:handed in|submitted|attached (?:is|the)|report attached)\b)/i
 
+/** A decision closes its mail unless its author explicitly asks for something else. */
+export function asksForResponse(text: string): boolean {
+  const words = ownWords(text).replace(/請查收(?=[。，,！!\s]|$)/g, '')
+  return !asksForNoReply(text) && (QUESTION.test(words) || DECISION.test(words) || REQUEST.test(words) || assignsDeadline(words))
+}
+
 export function peerReply(text: string, facts: { noReply?: boolean; deadline?: string; ask?: string } = {}): PeerReply {
   if (facts.noReply) return 'none'
   const ask = facts.ask?.trim()

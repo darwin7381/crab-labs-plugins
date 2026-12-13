@@ -2439,7 +2439,8 @@ function wakeFactsOf(body: Record<string, unknown> | null | undefined): WakeFact
   const k = typeof body?.item_kind === 'string' && /^[a-z_]{1,24}$/.test(body.item_kind) ? body.item_kind : undefined
   const u = typeof body?.urgency === 'string' && URGENCY_FIELDS.has(body.urgency) ? body.urgency as WakeFacts['urgency'] : undefined
   // WO-164: the sender's thread-key fields (an Onsen item's refs, an /inject body's refs): the router reads them, never the session (not in the meta)
-  const refs = threadRefsOf(body?.refs)
+  const refs = typeof body?.thread === 'string' && body.thread.startsWith('mail-') && String(body.reply_to_id).startsWith('mail-')
+    ? { ...threadRefsOf(body.refs), conversation: body.thread.slice(5, 125) } : threadRefsOf(body?.refs)
   // WO-175: the Call the item is (Onsen's call id on the pulled item, when it carries one): it rides the event into the router and the lane
   // 1.58.32: an answer that names the Call it answers (refs.call; Onsen 0.33.1 takes it only for a Call this agent made) carries that Call's id too,
   // but it is no Call of this agent's: its state is the recipient's (a caller's PUT …/state is 403); the event keeps answers_call, not call_id
@@ -2501,7 +2502,7 @@ const OP_REF_RE = /^[A-Za-z0-9#-]{1,48}$/
 
 // `extra` is only ever passed with lanes on (002): thread / hop / sending-lane marker ride along
 // in the comms log and the /inject body, and `minted` reports the BTCC id + delivery outcome.
-type LaneSendExtra = { thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean, callId?: string) => void
+type LaneSendExtra = { mail_conversation?: string; thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean, callId?: string) => void
   /** WO-157 (decision 1): a notice of the daemon's own (the router's interim, a thread-stop notice, the flood reply): the receiver records it only */
   urgency?: 'silent'
   /** WO-172: the turn the call is sent in (the main's prompt id, a lane's run id); Onsen keeps it in the call's payload. A notice of the daemon's own: none */
@@ -2591,7 +2592,9 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   let recipient: Record<string, unknown> | null = null                    // WO-163 point 7: the recipient's state Onsen answered with (when it does)
   const payload: Record<string, unknown> = { text: body, logged: msgId != null,
     ...(msgId != null ? { msg_id: msgId } : {}),
-    ...(replyTo != null ? { reply_to_id: replyTo } : {}),
+    ...(replyTo != null ? { reply_to_id: extra?.mail_conversation ? `mail-${replyTo}` : replyTo } : {}),
+    // /items projects conversation refs for mail only. Carry this mail key on the call payload too.
+    ...(extra?.mail_conversation ? { thread: `mail-${extra.mail_conversation}` } : {}),
     ...(opRef ? { op: opRef } : {}),
     ...(noReply ? { no_reply: true } : {}),
     ...laneFields(extra),
@@ -2630,6 +2633,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     // the recipient another way with the same key is delivered once (onsen-inbox.ts dedupe). A recent poll is not an acknowledgement of this message.
     const onsenKey = msgId != null ? `msg:${msgId}` : `call:${randomUUID()}`
     const facts = { refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
+      ...(extra?.mail_conversation ? { conversation: extra.mail_conversation } : {}),
       ...(extra?.call ? { call: extra.call } : {}) },                    // WO-175 item 2 (CONTRACT §4): a reply names the Call it answers; Onsen takes it before the BTCC number
       no_reply: !!noReply }
     const o = await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
@@ -4520,16 +4524,17 @@ if (Lanes.LANES_ON) {
           return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(j && typeof j.id === 'number' ? { mail_id: j.id, ...(j.deadline ? { deadline: String(j.deadline) } : {}),
             ...(noReply !== undefined ? { no_reply: noReply } : {}) } : {}) }
         }
-        let to: string | undefined
+        let to: string | undefined, conversation_id: string | undefined
         if (name === 'mailbox_reply' && Number(args.id) > 0) {
           // Sonn #11115: the lane reads the original only to know whom the reply goes to; by=lane, so the main's 「主線已讀」 stays the main's (WO-124)
           const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`).catch(() => null)
           to = m?.status === 200 && m.json?.from ? String(m.json.from) : undefined
+          if (to && m?.json?.conversation_id) conversation_id = String(m.json.conversation_id)
           if (to) { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
         }
         // WO-124: the mail lane's opens are 車道讀過 (BTCC by=lane), not the main's read
         const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)
-        return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}), ...(res?.mail ? { mail: res.mail } : {}) }
+        return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}), ...(conversation_id ? { conversation_id } : {}), ...(res?.mail ? { mail: res.mail } : {}) }
       },
       // Use the same unchecked list as mailbox_list. The due endpoint covers only a deadline window.
       mailWaiting: async () => {
