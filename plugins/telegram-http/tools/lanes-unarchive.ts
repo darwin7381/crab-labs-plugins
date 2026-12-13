@@ -1,24 +1,45 @@
 // Offline rollback to a reader that only knows state.json and the live journals.
-// bun --no-env-file tools/lanes-unarchive.ts <lanes-dir> [path-to-bot.pid]
-import { closeSync, copyFileSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+// bun --no-env-file tools/lanes-unarchive.ts <lanes-dir> <state-dir> [--no-daemon-check]
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createConnection } from 'node:net'
+import { basename, join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
 import { fileLines, journalFiles, journalNames } from '../journal-files.ts'
 import { journalIndexName } from '../lanes-index.ts'
 import type { SavedThread } from '../lanes-archive.ts'
 import type { Lane } from '../lanes.ts'
 
-function requireStopped(path: string) {
-  let text: string
-  try { text = readFileSync(path, 'utf8').trim() }
+function optionalText(path: string) {
+  try { return readFileSync(path, 'utf8').trim() }
   catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e }
+}
+
+function checkPid(path: string): boolean {
+  let text = optionalText(path)
+  if (text === undefined) return false
   // The exclusive server lock is acquired before the best-effort PID write.
   // Older locks contain a bare PID.
   if (text.startsWith('{')) text = String(JSON.parse(text).pid)
   const pid = Number(text)
-  if (!/^\d+$/.test(text) || !Number.isSafeInteger(pid) || pid < 1) throw Error('Invalid PID in ' + path)
+  if (!/^\d+$/.test(text) || pid < 1 || pid > 2147483647) throw Error('Invalid PID in ' + path)
   try { process.kill(pid, 0) }
-  catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') return; throw e }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') return true; throw e }
   throw Error('Daemon PID ' + pid + ' is alive. Stop it before unarchiving.')
+}
+
+// Connect to loopback only. Any listener is enough to make an offline merge unsafe.
+function checkPort(path: string, text: string) {
+  const port = Number(text)
+  if (!/^\d+$/.test(text) || port < 1 || port > 65535) throw Error('Invalid port in ' + path)
+  return new Promise<void>((resolve, reject) => {
+    const socket = createConnection({ host: '127.0.0.1', port })
+    socket.setTimeout(1500, () => socket.destroy(Error('Timed out checking ' + path)))
+    socket.once('connect', () => {
+      socket.destroy()
+      reject(Error('A process is listening on port ' + port + '. Stop it before unarchiving.'))
+    })
+    socket.once('error', (e: NodeJS.ErrnoException) => e.code === 'ECONNREFUSED' ? resolve() : reject(e))
+  })
 }
 
 function mergeState(path: string, archive: string) {
@@ -26,11 +47,15 @@ function mergeState(path: string, archive: string) {
   const lanes = new Map<string, Lane>(), threads = new Map<string, SavedThread>()
   // A revived lane can be archived again without its thread. The two newest
   // records are independent, just like the two tables in the archive index.
-  for (const { text, start } of fileLines(archive, true)) {
+  for (const { text, start, terminated } of fileLines(archive, true)) {
     if (!text.trim()) continue
     let record: Lane & { archived_thread?: SavedThread }
     try { record = JSON.parse(text) }
-    catch { throw Error('Malformed archive JSON at byte ' + start) }
+    catch {
+      if (terminated) throw Error('Malformed archive JSON at byte ' + start)
+      console.warn('lanes-unarchive: skipping torn archive tail at byte ' + start)
+      continue
+    }
     const { archived_thread: saved, ...lane } = record
     if (!lane.id || typeof lane.id !== 'string' || (saved && typeof saved.value?.id !== 'string'))
       throw Error('Invalid archive record at byte ' + start)
@@ -75,13 +100,20 @@ function concatenate(fd: number, files: string[]) {
   }
 }
 
-export function unarchive(dir: string, pidFile = join(process.env.TELEGRAM_STATE_DIR ?? join(dirname(dir), '.telegram-state'), 'bot.pid')) {
-  const check = () => {
-    requireStopped(pidFile)
-    requireStopped(join(dirname(pidFile), 'bot.lock'))
-    requireStopped(join(dir, 'bot.pid'))
+export async function unarchive(dir: string, stateDir: string, allowMissingPid = false) {
+  const check = async () => {
+    if (!statSync(stateDir).isDirectory()) throw Error('Expected a state directory: ' + stateDir)
+    for (const name of ['port', 'bot.port', 'http.port', 'http-port']) {
+      const path = join(stateDir, name), text = optionalText(path)
+      if (text !== undefined) await checkPort(path, text)
+    }
+    const found = checkPid(join(stateDir, 'bot.pid'))
+    checkPid(join(stateDir, 'bot.lock'))
+    if (dir !== stateDir) checkPid(join(dir, 'bot.pid'))
+    if (!found && !allowMissingPid)
+      throw Error('No bot.pid in ' + stateDir + '. Verify the daemons are stopped before using --no-daemon-check.')
   }
-  check()
+  await check()
   const pending = join(dir, '.lanes-unarchive.pending')
   const archive = join(dir, 'lanes-archive.jsonl')
   const rolls = journalNames.map(name => {
@@ -103,7 +135,7 @@ export function unarchive(dir: string, pidFile = join(process.env.TELEGRAM_STATE
         if (existsSync(live)) copyFileSync(live, join(tmp, basename(live)))
         stage(join(tmp, basename(live) + '.new'), fd => concatenate(fd, files))
       }
-      check()
+      await check()
       renameSync(tmp, pending)
     } catch (error) {
       rmSync(tmp, { recursive: true, force: true })
@@ -127,8 +159,10 @@ export function unarchive(dir: string, pidFile = join(process.env.TELEGRAM_STATE
 }
 
 if (import.meta.main) {
-  const [dir, pid, extra] = process.argv.slice(2)
-  if (!dir || extra) throw Error('usage: lanes-unarchive.ts <lanes-dir> [path-to-bot.pid]')
-  const backup = unarchive(resolve(dir), pid)
+  const { positionals, values } = parseArgs({ allowPositionals: true, options: { 'no-daemon-check': { type: 'boolean' } } })
+  const [dir, stateDir] = positionals
+  if (!dir || !stateDir || positionals.length !== 2)
+    throw Error('usage: lanes-unarchive.ts <lanes-dir> <state-dir> [--no-daemon-check]')
+  const backup = await unarchive(resolve(dir), resolve(stateDir), values['no-daemon-check'])
   console.log(backup ? 'Restored unsegmented history. Backup in ' + backup : 'Already unarchived.')
 }
