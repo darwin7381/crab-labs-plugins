@@ -89,6 +89,7 @@ import { OpenWorkStop, readOpenTasks, taskListId, TASK_CHECK_RULE } from './lane
 import { MainPaneBinding, PaneReader, snapPaneLook, type PaneLook } from './pane-look.ts'   // WO-168 stage two: the one capture of the own pane
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
+import { MemberControls, SELF_CONTROL_TOOL } from './onsen-member-control.ts'
 import { ItemPeek, itemRef, personMessage, type ItemRef, type InboxItem } from './onsen-items.ts'
 import { machineName, takeRefusal, TakeMode } from './onsen-take.ts'
 import { ObservationPut } from './onsen-observation.ts'
@@ -388,6 +389,7 @@ let takeMode: TakeMode | undefined
 let itemPeek: ItemPeek | undefined
 let itemReceiver: ItemReceiver | undefined
 let itemClaims: Claims | undefined
+let memberControls: MemberControls | undefined
 let registryStatusChanged: (() => void) | undefined
 if (ONSEN_TAKE_ON) {
   const reason = takeRefusal({ inbox: INBOX_ONLY, roamer: ROAMER, lanes: Lanes.LANES_ON, record: !!onsen?.cfg.record,
@@ -2859,6 +2861,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => {
     ...(Lanes.LANES_ON ? [...Lanes.mainToolDefs(), noteDecideListed(serverSessionId.get(mcp))] : []),
     WATCH_TOOL,
     MESSAGE_TOOL,
+    ...(memberControls && (!Lanes.LANES_ON || Lanes.isMainMcpSession(serverSessionId.get(mcp))) ? [SELF_CONTROL_TOOL] : []),
     ...(onsen ? [Onsen.CHAT_HISTORY_TOOL] : []),   // Onsen (WO-139): not main-only; every lane has it too (lanes.ts LANE_TOOLS)
     ...(onsen?.cfg.record ? [Onsen.FORM_CLOSE_TOOL] : []),   // WO-153: close a page form it sent (recording on only); every lane has it too (LanesDeps.formClose)
   ],
@@ -2888,6 +2891,10 @@ mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.a
     } catch (e) {
       return { content: [{ type: 'text', text: `tool error: ${String(e).slice(0, 200)}` }], isError: true }
     }
+  }
+  if (req.params.name === SELF_CONTROL_TOOL.name) {
+    const r = await memberControls?.call(serverSessionId.get(mcp), args)
+    return { content: [{ type: 'text', text: r?.text ?? '此處無法要求主線清對話或重啟。' }], ...(!r || r.isError ? { isError: true } : {}) }
   }
   // WO-126 (1.38.1): the main's mailbox_decide, on this (the Telegram) server; the agent-inbox daemon holds the agent's credential and the event queue
   if (Lanes.LANES_ON && !INBOX_ONLY && req.params.name === DECIDE_TOOL.name) {
@@ -4810,6 +4817,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     const edge = `${member}|${pub.state}|${pub.detail?.interrupted === true}`
     // WO-172 (Chiron 02:43Z) / WO-177: a normal turn's turn_end goes when this record shows the turn over (not busy, stuck or compacting), not 60 s later
     try { facts.statusRecord(member) } catch {}
+    memberControls?.statusRecord()
     itemClaims?.statusRecord(member, sid => registry.backgroundAgents(sid), OnsenStatus.REGISTRY_SETTLE_MS)
     try { calls?.statusRecord(member) } catch {}                          // WO-175: a main turn's Calls end with it, the same way
     if (edge !== lastEdge) { lastEdge = edge; if (Lanes.LANES_ON) { try { Lanes.mainStatusChanged() } catch {} } }
@@ -4885,6 +4893,27 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
       dutyWatches: !!ownTmux && !!dutyOfficer?.handles(ownTmux), person: mainPerson(),
       asked: m => ownTmux && dutyOfficer ? dutyOfficer.openAskFor(ownTmux, m) : null, actionFor: m => openActionFor(m) }   // WO-176: actionFor
   }
+  if (CONNECTOR && isControlEnabled()) memberControls = new MemberControls({
+    agent: ONSEN_AGENT, req: (m, p, b) => onsen.request(m, p, b),
+    owns: (sid, pid) => !!sid && streamLive(sid) && (Lanes.LANES_ON ? Lanes.isMainMcpSession(sid) : streams.owns(sid, pid)),
+    main: () => {
+      const main = registeredModelMain()
+      if (!main || main === 'unidentified') return null
+      const last = (tap ?? watch)?.lastTurn()
+      return { pid: main.pid, sessionId: main.sessionId, turn: mainTurnNow(), last: last?.id ?? null,
+        ready: !!last && Date.now() >= Date.parse(last.ended_at) + OnsenStatus.REGISTRY_SETTLE_MS
+          && OnsenWake.memberStateOf(lastView, null) === 'idle' }
+    },
+    execute: async (command, by, current) => {
+      let applied = false
+      await handleControlSlash(command, String(HTTP_PORT), async text => { log('info', 'onsen: ' + command + ' by ' + by + ' ' + text) }, {
+        beforeClear: (pid, sid) => watchStarts.request(pid, sid, by),
+        member: { current, applied: () => { applied = true } },
+      })
+      return applied
+    },
+    warn: msg => log('warn', 'onsen: ' + msg),
+  })
   onsenStatusCompute = currentStatus                                    // WO-157 / WO-169: the lanes' one state source (decideWake, 此刻, the same-matter gate, the Esc wrap-up)
   // WO-165 A (Joey TG chiron:2485; Chiron's WO-165 comment 18:26Z): JEV_SCREEN on for this agent (a comma list of names or `*`, as ONSEN_PULL; the plist's
   // value, else the machine config's, re-read every 30 s), its TypeSafe key and Chiron's questions file (JCS screen-status/questions.json): Jev reads the
@@ -5401,6 +5430,12 @@ async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
   if (row.kind === 'control') {
     const receiver = itemReceiver
     if (!receiver || !(await receiver.receive([item])).given.has(row.id)) return
+    if (!row.action_id && row.payload.command) {
+      const result = memberControls?.accept(row) ?? Promise.resolve(false)
+      void result.then(ok => receiver.report([item], ok ? 'completed' : 'not_applied'))
+        .catch(e => log('warn', 'onsen: control report #' + row.id + ' failed: ' + String(e)))
+      return
+    }
     let applied = false
     try {
       const c = Onsen.actionControlOf(payload)
@@ -5420,7 +5455,7 @@ async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promi
   // WO-176: Onsen's control item (a press in Onsen, no text) is for this agent's Telegram daemon, never for a session: no comms row, no router, no wake row
   if (it.kind === Onsen.ACTION_CONTROL_KIND) return controlPulled(it)
   // WO-194: a person's message Onsen gives this agent to deliver (person_message / person_edit) is its Telegram daemon's to deliver, never a peer message
-  if (it.kind === 'person_message' || it.kind === 'person_edit') return personPulled(it, again)
+  if (it.kind === 'person_message' || it.kind === 'person_edit' || it.kind === 'member_control') return personPulled(it, again)
   // the sender's facts in Onsen's own fields (0.9.3) count as much as the payload's: an item whose no_reply is only a top-level fact is still a
   // no-reply answer to the router (Chiron WO-158 11:56Z: a no_reply peer_call sent that way opened a lane)
   const p = { ...((it.payload ?? {}) as InboundBody), ...((it as { no_reply?: unknown }).no_reply === true ? { no_reply: true } : {}),
@@ -5694,6 +5729,11 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         return
       }
       const b = await readJsonBody(req).catch(() => null) as any
+      if (b?.kind === 'member_control') {
+        const accepted = await memberControls?.pull(b.payload?.item_id)
+        res.writeHead(accepted ? 200 : 503, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: !!accepted }))
+        return
+      }
       if (!b || !OnsenInbound.ITEM_KINDS.includes(String(b.kind))) {
         res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'body is an inbox item of kind person_message or person_edit' }))
         return
