@@ -73,14 +73,21 @@ export function peerPreview(text: string, max: number, id: unknown, line: string
   const ref = /^[1-9]\d{0,17}$/.test(n) && (line === 'call' || line === 'mail') ? (line === 'mail' ? 'mail-' + n : n) : null
   return text.slice(0, max) + (text.length > max && ref ? fullMarker(ref) : '')
 }
-/** At most `max` characters, ending on a sentence or a line when one ends in the last third of them: a handover cut at exactly `max` stopped
- *  inside a number or a sentence (a desk supervisor's four real-money deliveries on 12-10, twelve on 12-11), and the half sentence was read
- *  as the whole. No such end nearby (one long line, a table row): the cut at `max`, as before. */
+/** Prefer a sentence or line end in the last fifth. In a long line, leave a whole word or number for the next read.
+ *  Scan the original across the cut so a thousands separator, decimal point or exponent can't become a break. */
 function sentenceCut(text: string, max: number): string {
   const head = text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '')
   let end = -1
-  for (const m of head.matchAll(/[。！？；]|[.!?;](?=\s)|\n/g)) end = m.index! + m[0].length
-  return end >= Math.floor(max * 2 / 3) ? head.slice(0, end) : head
+  for (const m of text.slice(0, max + 1).matchAll(/[。！？；]|[.!?;](?=\s)|\n/g)) {
+    if (m.index! < max) end = m.index! + 1
+  }
+  if (end >= Math.ceil(max * 0.8)) return head.slice(0, end)
+  const token = /[+\-−]?\p{Sc}?[.．]?\p{N}+(?:[.,，．:/_]\p{N}+)*(?:[eE][+\-]?\p{N}+)?[%％]?|[\p{Script=Latin}\p{M}_]+/gu
+  for (const m of text.matchAll(token)) {
+    if (m.index! >= head.length) break
+    if (m.index! + m[0].length > head.length) return head.slice(0, m.index)
+  }
+  return head
 }
 export function handoffPreview(text: string, max: number, id: string, omitted = 0): string {
   if (text.length <= max && !omitted) return text

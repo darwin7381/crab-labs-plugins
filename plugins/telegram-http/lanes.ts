@@ -2607,7 +2607,7 @@ function dueWake(m: number): string | null {
   const carry = { content: `${dueWakeText(hid, w, joeyWords(e))}${e.blocked && blockFactsOn() ? `\n${String(e.blocked)}` : ''}`, meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: hid, mail_id: String(m) } }
   const what = `信箱 #${m}${w.title ? `「${w.title}」` : ''}快到期（期限 ${w.deadline ? stamp(w.deadline) : '—'}）：要你決定：${w.decide}`
   return asWake({ kind: 'card', rule: 'card-due', urgency: 'ordered', lane: w.lane ?? null, mail_id: m },          // WO-147
-    () => parked ? wakeDeferred(e.id, 'due', lane, what, carry) : handToMain(e.id, lane, what, hid, w.cls, 1000, true, carry, false, { card: true, woke: 'due' }))
+    () => parked ? wakeDeferred(e.id, 'due', lane, what, carry) : handToMain(e.id, lane, what, hid, w.cls, true, carry, false, { card: true, woke: 'due' }))
 }
 /** WO-128: the item of a due wake: the card, the deadline, and how to answer it */
 function dueWakeText(hid: string, w: Wait, said: string): string {
@@ -2909,7 +2909,7 @@ function cardWake(tok: RunTok, lane: Lane, w: Wait, bl: Blocked | null): string 
     meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: hid, mail_id: String(w.mail_id) } }
   if (parked) return wakeDeferred(tok.evId, 'urgent', lane, what, carry) ?? hid
   if (open) return addToMain(tok.evId, open, lane, what, carry)
-  return handToMain(tok.evId, lane, what, hid, tok.cls, 1000, true, carry, false, { card: true, woke: 'urgent' })
+  return handToMain(tok.evId, lane, what, hid, tok.cls, true, carry, false, { card: true, woke: 'urgent' })
 }
 /** item 5: a decision's run hands the matter back: the card, and what this run did (its ledger rows, then the tools it used) */
 function handBackBlock(tok: RunTok, lane: Lane): string {
@@ -3123,7 +3123,7 @@ function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'
       if (r?.delivered === true) events.add(ev.id, { kind: 'peer', level: 'stop-notice', to: ev.from.toLowerCase(), owner: 'router', state: 'met', by: 'router', ref: String(r.msgId ?? '') }, { tool: 'router' })
     }).catch(() => {})
   // M3: the peer's message is owed an answer nobody else can give now: the main gets it, once (M4 wakes it through M1)
-  if (D.role === 'tg' && events) asWake({ kind: 'other', rule: 'handoff-thread-stop', urgency: 'ordered', lane: laneId ?? null }, () => handToMain(ev.id, laneId ? laneById(laneId) : undefined, text, undefined, undefined, 1000, false))   // WO-147
+  if (D.role === 'tg' && events) asWake({ kind: 'other', rule: 'handoff-thread-stop', urgency: 'ordered', lane: laneId ?? null }, () => handToMain(ev.id, laneId ? laneById(laneId) : undefined, text, undefined, undefined, false))   // WO-147
   return { ...route, handoff: true }
 }
 /** 002w (C, gaps 1, 15): THE outbound gate of a conversation, for a lane's reply_agent, the router's interim and the main's send_to_agent alike: may a send
@@ -4257,7 +4257,7 @@ function endTask(it: QItem, lane: Lane | undefined, why: string, reached: string
       return
     case 'synthesis':                                                    // the main asked for one conclusion: it gets what the synthesis reached
       fo!.done = nowIso(); saveState()
-      asWake({ kind: 'lane_exit', rule: 'exit-synthesis', urgency: 'ordered', lane: lane?.id ?? it.lane }, () => handToMain(it.ev.id, lane, `扇出 ${fo!.id} 的綜合線沒有交回結論就結束了（${why}）`, `syn-${shortId()}`, undefined, 1000, false, {
+      asWake({ kind: 'lane_exit', rule: 'exit-synthesis', urgency: 'ordered', lane: lane?.id ?? it.lane }, () => handToMain(it.ev.id, lane, `扇出 ${fo!.id} 的綜合線沒有交回結論就結束了（${why}）`, `syn-${shortId()}`, undefined, false, {
         content: `〔扇出結果｜${fo!.id}〕主線交辦的「${(fo!.brief ?? '').slice(0, 80)}」，綜合線沒有用 deliver_synthesis 交回結論就結束了（${why}）。它做到的：${r ? r.slice(0, 1500) : '（沒有文字結果）'}\n\n`
           + `各塊交回的結果在帳本（ledger_query(text="扇出 ${fo!.id}")）。請你收尾，把結論回給要的人（通常是 Joey）。`,
         meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'synthesis' } }))
@@ -4296,7 +4296,7 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
   const gaveUp = retryable && it.attempts >= MAX_ATTEMPTS
   asWake({ kind: 'lane_exit', rule: gaveUp ? 'exit-failed' : 'exit-owes', urgency: 'ordered', lane: lane?.id ?? it.lane }, () => {   // WO-147
     endTask(it, lane, endWords(e.reason, it), e.reached ?? '')
-    exitRule(lane, it, gaveUp ? failedHandoffText(it) : e.said ?? '', gaveUp ? HANDOVER_RECORD_MAX : 1000)
+    exitRule(lane, it, gaveUp ? failedHandoffText(it) : e.said ?? '')
   })
   // A bound row follows its run's actual exit unless exitRule handed it to main.
   if (refs.length && (e.reason === 'normal' || e.reason === 'closed')) itemReceiver?.report(refs, outcome)
@@ -6214,7 +6214,7 @@ const proposalWords = (e: Row, p: Proposal, oneLine = false): string => joeyWord
  *  adds the main obligation (due HANDOFF_DUE_MS, set now and never rewritten) and moves what the lane still owed to `handed`; then one M1 item carries
  *  it. M1 offers it when the main is idle (the wake), or the main's hook pulls it at its next boundary. Done when that item's turn ends with Stop.
  *  An event already handed (an open main obligation) keeps that hand-over: no second item. */
-function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `ho-${shortId()}`, cls?: string, max = 1000, row = true, carry?: { content: string; meta: Record<string, string> },
+function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `ho-${shortId()}`, cls?: string, row = true, carry?: { content: string; meta: Record<string, string> },
   request = false, w: HandWake = {}): string {
   const refs: ItemRef[] | undefined = events?.get(evId)?.onsen_items
   if (refs?.length && !refs.some(r => itemReceiver?.claims.owns(r.onsen_item_id))) return hid
@@ -6224,8 +6224,8 @@ function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `h
   const said = joeyWords(events?.get(evId), false, Infinity)
   const appendix = [w.appendix, said].filter(Boolean).join('\n')
   const full = [text, appendix].filter(Boolean).join('\n')
-  const body = appendix.length < HANDOVER_RECORD_MAX - 200
-    ? [handoffPreview(text, Math.min(max, HANDOVER_RECORD_MAX - appendix.length - 100), hid), appendix].filter(Boolean).join('\n')
+  const body = appendix && appendix.length < HANDOVER_RECORD_MAX - 200
+    ? [handoffPreview(text, HANDOVER_RECORD_MAX - appendix.length - 1, hid), appendix].filter(Boolean).join('\n')
     : handoffPreview(full, HANDOVER_RECORD_MAX, hid)
   const stored = carry ? full + '\n' + carry.content : full
   // WO-128: a card that can wait (w.defer) is the main's with no item and no due time: it waits in the main's mailbox until a wake (wakeDeferred)
@@ -7345,7 +7345,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
           // decision run's). A later handoff_main of this run wakes the main (wakeDeferred).
           if (!((events.get(tok.evId)?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && (o.state === 'open' || o.state === 'requested')))
             asWake({ kind: 'card', rule: 'card-deferred', urgency: 'silent', lane: lane.id, mail_id: m },                      // WO-147
-              () => handToMain(tok.evId, lane, `${laneLabel(lane)} 在信 #${m} 附了決定卡（等得起）：要你決定：${w.decide}`, `ho-${shortId()}`, tok.cls, 1000, true, undefined, false,
+              () => handToMain(tok.evId, lane, `${laneLabel(lane)} 在信 #${m} 附了決定卡（等得起）：要你決定：${w.decide}`, `ho-${shortId()}`, tok.cls, true, undefined, false,
                 { defer: true, card: true, answerDue: deadlineMs(w.deadline) }))
           tok.parked = true
           return `${String(r.text ?? '')} It can wait: the main is not woken for it. It sees the card the next time it is woken (its digest lists what waits on its decision) and is woken `
@@ -7365,7 +7365,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         // WO-128 (item 1): it can wait: handed to the main (its Joey line, a peer's answer, a receipt are the main's until the decision comes back), not woken
         const dueMs = deadlineMs(w.deadline)
         const hid = asWake({ kind: 'card', rule: 'card-deferred', urgency: 'silent', lane: lane.id, mail_id: m },              // WO-147
-          () => handToMain(tok.evId, lane, `${laneLabel(lane)} 把要主線決定的事放進信箱 #${m}「${w.title}」（等得起）：要你決定：${w.decide}`, hid0, tok.cls, 1000, true, undefined, true,
+          () => handToMain(tok.evId, lane, `${laneLabel(lane)} 把要主線決定的事放進信箱 #${m}「${w.title}」（等得起）：要你決定：${w.decide}`, hid0, tok.cls, true, undefined, true,
             { defer: true, card: true, answerDue: dueMs }))
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, mail_id: m, main_phase: main?.mainPhase() ?? null, defer: true })
@@ -7376,7 +7376,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
           + `Do not tell Joey about it now; close this run with receipt.${told}`
       }
       const hid = asWake({ kind: 'card', rule: 'card-now', urgency: 'interrupt', lane: lane.id, mail_id: m },                    // WO-147
-        () => handToMain(tok.evId, lane, `${laneLabel(lane)} 把要主線決定的事放進信箱 #${m}「${w.title}」：要你決定：${w.decide}`, hid0, tok.cls, 1000, true,
+        () => handToMain(tok.evId, lane, `${laneLabel(lane)} 把要主線決定的事放進信箱 #${m}「${w.title}」：要你決定：${w.decide}`, hid0, tok.cls, true,
           { content: `${decisionHandoverText(hid0, lane, w, joeyWords(events.get(tok.evId)))}${bl ? `\n${blockedLine(bl)}` : ''}`, meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: hid0, mail_id: String(m) } }, true,
           urgency ? { card: true, woke: 'urgent' } : {}))
       tok.handedOver = true
@@ -7517,7 +7517,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const appendix = [cardText, bl && blockedLine(bl)].filter(Boolean).join('\n')
       if (bl) noteBlocked(tok)
       // 002y (X-3): the request itself is the main's from here, whether the lane replied to the peer before this call or replies after it
-      const hid = asWake({ kind: 'handoff', rule: 'handoff_main', urgency: 'ordered', lane: lane.id }, () => handToMain(tok.evId, lane, text, `ho-${shortId()}`, tok.cls, 1000, true, undefined, true, { appendix }))   // WO-147
+      const hid = asWake({ kind: 'handoff', rule: 'handoff_main', urgency: 'ordered', lane: lane.id }, () => handToMain(tok.evId, lane, text, `ho-${shortId()}`, tok.cls, true, undefined, true, { appendix }))   // WO-147
       tok.handedOver = true                                               // WO-125 (C): its steps not done are the main's now (stepsRefusal)
       logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null })
       // 002j: when another agent is waiting for this, the router tells it who decides and by when (fixed words, the router's own line); the answer is
@@ -7626,7 +7626,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       if (fo) { fo.done = nowIso(); saveState() }
       ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `綜合結論交給主線：${text.slice(0, 300)}`, refs: { fanout: tok.synthesis } })
       // PL7: the conclusion is owed to the main: the one hand-over of the synthesis event, carried by a carry item
-      asWake({ kind: 'handoff', rule: 'handoff-synthesis', urgency: 'ordered', lane: lane.id }, () => handToMain(tok.evId, lane, `扇出 ${tok.synthesis} 的綜合結論`, `syn-${shortId()}`, undefined, 1000, false, { content: `〔扇出結果｜${tok.synthesis}〕主線交辦的「${(fo?.brief ?? '').slice(0, 80)}」，${fo?.members.length ?? '?'} 條查詢線的結果已由綜合線整理成一份：\n\n${text}\n\n請你把結論回給要的人（通常是 Joey）。`,
+      asWake({ kind: 'handoff', rule: 'handoff-synthesis', urgency: 'ordered', lane: lane.id }, () => handToMain(tok.evId, lane, `扇出 ${tok.synthesis} 的綜合結論`, `syn-${shortId()}`, undefined, false, { content: `〔扇出結果｜${tok.synthesis}〕主線交辦的「${(fo?.brief ?? '').slice(0, 80)}」，${fo?.members.length ?? '?'} 條查詢線的結果已由綜合線整理成一份：\n\n${text}\n\n請你把結論回給要的人（通常是 Joey）。`,
         meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'synthesis' } }))
       logos('lane.synthesis', { fanout: tok.synthesis, lane: lane.id, queued: true, chars: text.length })
       return 'queued for the main: it gets your conclusion when it is free (at once if it is idle).'
@@ -8026,7 +8026,7 @@ function declineAid(tok: RunTok): string | null {
 // the run (a worker's topic) that the run ended without answering was listed in the run's hand-over but filed on the run's own event, with that
 // event's text; the main's report met the hand-over there, and the steered message stayed owed for ever (its route never settled).
 // 002w (A): over the run's event set (runEvents): Joey's messages steered into an earlier attempt and those riding in it (`extra`) as well.
-function exitRule(lane: Lane | undefined, it: QItem, said: string, max = 1000): void {
+function exitRule(lane: Lane | undefined, it: QItem, said: string): void {
   const owing = runEvents(it).map(ev => ({ ev, open: events.openObs(ev.id) })).filter(x => x.open.length)
   if (!owing.length) {
     asWake({ kind: 'lane_exit', rule: 'exit-none', urgency: 'silent', lane: lane?.id ?? it.lane },          // WO-147
@@ -8036,7 +8036,7 @@ function exitRule(lane: Lane | undefined, it: QItem, said: string, max = 1000): 
   for (const { ev, open } of owing) {
     const what = open.map(o => o.kind === 'joey' ? 'Joey 還沒收到這件事的回報' : o.kind === 'peer' ? `${o.to} 還在等回答` : `排程 run ${o.run_id} 還沒有回執`).join('；')
     handToMain(ev.id, lane, `${lane?.id ?? it.lane} 處理 ${ev.from} 的事，結束時還欠：${what}。請主線接手並回報（由你回報 Joey 一次）。${said}\n原文：${ev.text}`, undefined,
-      ev.cls ?? ev.trigger ?? it.ev.cls ?? it.ev.trigger, max)
+      ev.cls ?? ev.trigger ?? it.ev.cls ?? it.ev.trigger)
   }
 }
 
@@ -8085,7 +8085,7 @@ function curatorEnd(laneId: string, how: 'done' | 'revoked' | 'ended', summary: 
       : `整理線 ${laneId} 沒有交回記憶寫入權就結束了（${summary.slice(0, 300)}）；寫入權回到主線，還沒處理的記憶提案留在帳本，沒有丟。`, refs: { write_right: 'main', from: laneId, how } })
   if (how === 'ended' && c.event) asWake({ kind: 'lane_exit', rule: 'exit-curator', urgency: 'ordered', lane: laneId },             // WO-147
     () => handToMain(c.event!, laneById(laneId), `整理線 ${laneId} 沒有用 curator_done 交回記憶寫入權就結束了（${summary.slice(0, 300)}）。`
-      + '寫入權已經回到你手上，記憶目錄又只有你寫；它沒處理的記憶提案還開著（memory_decide 決定，或之後再 curate_memory）。', undefined, undefined, 1000))
+      + '寫入權已經回到你手上，記憶目錄又只有你寫；它沒處理的記憶提案還開著（memory_decide 決定，或之後再 curate_memory）。'))
   if (how === 'done') {          // 002k (D1): the curator went through the proposals it was given: none is left open for ever (M3 holds their state)
     const given = new Set(c.given ?? [])
     for (const { e, p } of proposalsOf(p => given.has(p.id) && !p.decision)) {

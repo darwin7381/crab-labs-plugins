@@ -95,14 +95,25 @@ test('60,000 Unicode characters per part with exact remainder, and markers for n
   expect(peerPreview('abcdef', 3, 'mail-8', 'mail')).toBe('abc…（全文：message("mail-8")）')
   const old = '12345〔後面還有 4 字，全文見 ledger_query(handoff="ho-abcd")〕'
   expect(savedHandoffPreview(old, 3, 'ho-abcd')).toBe(handoffPreview('123456789', 3, 'ho-abcd'))
-  // a cut ends on a sentence when one ends in the last third of the budget, and the count of what is left starts there
+  // a cut ends on a sentence when one ends in the last fifth of the budget, and the count of what is left starts there
   const delivery = '第一筆差額 1,204.55 USDT 已對上。' + '第二筆差額 88.10 USDT 還在查，原因是費率表版本。' + '後面是明細'.repeat(20)
   const cut = handoffPreview(delivery, 60, 'ho-abcd')            // 24 + 30 characters of sentences, then the cut would fall inside 「後面是明細」
   expect(cut.startsWith('第一筆差額 1,204.55 USDT 已對上。第二筆差額 88.10 USDT 還在查，原因是費率表版本。〔後面還有 ')).toBe(true)
   expect(cut).toContain('〔後面還有 ' + ('後面是明細'.repeat(20)).length + ' 字〕')
   expect(savedHandoffPreview(cut, 60, 'ho-abcd')).toBe(cut)                       // clipping a saved one again changes nothing
-  expect(handoffPreview('1,204.55 USDT' + 'x'.repeat(100), 10, 'ho-abcd').startsWith('1,204.55 U〔')).toBe(true)   // no sentence end nearby: the cut at max
+  expect(handoffPreview('1,204.55 USDT' + 'x'.repeat(100), 10, 'ho-abcd')).toStartWith('1,204.55 〔')
   for (const kind of ['worker', 'fork', 'reflex', 'curator', 'synthesis', 'mail'] as const) expect(laneToolsFor(kind).some(t => t.name === 'message')).toBe(true)
+})
+
+test('long handoff lines end at a word or CJK boundary without splitting a number', () => {
+  const prefix = '表'.repeat(2800) + '。' + '均價'.repeat(496)
+  for (const token of ['1,204.55', '-0.3804', '３９００.０２', '1.1e-09', 'wave_max_on']) {
+    for (let i = 1; i < token.length; i++) {
+      expect(handoffPreview(prefix + token + ' 元', prefix.length + i, 'ho-test')).toStartWith(`${prefix}〔後面還有 ${token.length + 2} 字〕`)
+    }
+  }
+  expect(handoffPreview('明'.repeat(3799) + '🟢尾', 3800, 'ho-test')).toStartWith('明'.repeat(3799) + '〔後面還有 2 字〕')
+  expect(handoffPreview('1'.repeat(4000), 3800, 'ho-test')).toStartWith('〔後面還有 4000 字〕')
 })
 
 test('the main MCP tool reads a local inbox original with Onsen recording off', async () => {
