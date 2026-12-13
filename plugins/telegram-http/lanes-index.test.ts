@@ -109,3 +109,62 @@ test('lanesInit survives unusable index paths and a successful append only repor
   expect(log).not.toContain('append lanes.jsonl failed')
   expect(readFileSync(join(dir, 'lanes.jsonl'), 'utf8')).toContain('thread_handshake')
 })
+
+test('stale offsets miss once and repair both tables, including the read-only children view', () => {
+  const { rows, threads, archive, index, dir } = fixture()
+  try {
+    const db = new Database(index)
+    db.exec("UPDATE lane SET start=0 WHERE id='w1'")
+    expect(archive.read('w1')).toBeUndefined()
+    expect(archive.read('w1')).toEqual(rows[1])
+    db.exec("UPDATE thread SET start=0 WHERE id='t1'")
+    expect(archive.readThread('t1')).toBeUndefined()
+    expect(archive.readThread('t1')).toEqual(threads.get('w1'))
+    db.close()
+    const text = readFileSync(archive.path, 'utf8')
+    writeFileSync(archive.path, '!' + text.slice(1))
+    expect(archive.read('w0')).toBeUndefined()
+    expect(archive.summary('w0')).toBeFalsy()
+    expect(archive.read('w1')).toEqual(rows[1])
+    rmSync(archive.path)
+    expect(archive.readThread('t1')).toBeUndefined()
+    expect([...recentArchivedLanes(dir, '')]).toEqual([])
+  } finally { archive.close() }
+})
+
+test('non-scalar projections do not abort archive rebuild or hide subsequent records', () => {
+  const { archive, rows, threads, dir } = fixture()
+  archive.close()
+  for (const row of [{ ...rows[0], id: 'bad', topic: {} }, { ...rows[0], id: 'bad2', archived_thread: {
+    value: { ...threads.get('w0')!.value, id: 'bad-thread', peer: [] } } }, { ...rows[2], runs: 9 }])
+    appendFileSync(archive.path, JSON.stringify(row) + '\n')
+  const rebuilt = new LaneArchive(dir)
+  try {
+    expect(rebuilt.read('bad')).toBeUndefined()
+    expect(rebuilt.readThread('bad-thread')).toBeUndefined()
+    expect(rebuilt.read('w2')?.runs).toBe(9)
+  } finally { rebuilt.close() }
+})
+
+test('compaction backs up the source and retains the newest lane and thread independently', () => {
+  const { archive, rows, threads, dir, index } = fixture()
+  try {
+    archive.append([{ ...rows[0]!, runs: 2 }], new Map([['w0', { ...threads.get('w0')!, sent: { n: 5, owner: 'w0', state: 'open', item: null } }]]))
+    archive.append([{ ...rows[0]!, runs: 3 }])
+    const before = readFileSync(archive.path, 'utf8')
+    expect(archive.compact()).toBe(true)
+    expect(readFileSync(archive.path + '.bak', 'utf8')).toBe(before)
+    expect(readFileSync(archive.path, 'utf8').trim().split('\n')).toHaveLength(rows.length)
+    expect(archive.compact()).toBe(false)
+    expect(archive.read('w0')?.runs).toBe(3)
+    expect(archive.readThread('t0')?.sent?.n).toBe(5)
+    expect([...recentArchivedLanes(dir, '')]).toHaveLength(rows.length)
+  } finally { archive.close() }
+  rmSync(index)
+  const rebuilt = new LaneArchive(dir)
+  try {
+    expect(rebuilt.threadKey('item/t0')).toBe('t0')
+    expect(rebuilt.readThread('t0')?.sent?.n).toBe(5)
+    expect(rebuilt.read('w0')?.runs).toBe(3)
+  } finally { rebuilt.close() }
+})

@@ -963,9 +963,9 @@ function archiveOldLanes(): void {
       && !S.steering?.[lane.id]?.length && S.curator?.lane !== lane.id && !(lane.topic_close === 'pending' && !lane.topic_done)) cold.push(peekStateRow(S.lanes, lane.id)!)
     else shared.add(lane.thread)
   }
-  if (!cold.length) return
   try {
-    archive ??= new LaneArchive(LANES_DIR)
+    if (!cold.length) { archive?.compact(); return }
+    archive ??= new LaneArchive(LANES_DIR, message => D.log('warn', message))
     // Archive a thread only with its current owner and after its last activity.
     const threads = new Map<string, SavedThread>()
     for (const l of cold) {
@@ -990,6 +990,7 @@ function archiveOldLanes(): void {
       if (indexedKey) delete S.thread_keys![indexedKey]
     }
     saveState()
+    archive.compact()
     // After a bulk migration the old state and temporary batches can be reclaimed
     // as soon as this stack unwinds. Ordinary sweeps and traffic never request GC.
     if (cold.length >= 512) setImmediate(() => Bun.gc(true))
@@ -1003,7 +1004,7 @@ function loadState(): void {
   rowFile = undefined
   archive?.close()
   archive = undefined
-  try { if (existsSync(join(LANES_DIR, 'lanes-archive.jsonl'))) archive = new LaneArchive(LANES_DIR) }
+  try { if (existsSync(join(LANES_DIR, 'lanes-archive.jsonl'))) archive = new LaneArchive(LANES_DIR, message => D.log('warn', message)) }
   catch (e) { D.log('warn', `lanes: archive index unavailable: ${e}`) }
   S = readJson<State>(statePath(), null as unknown as State) ?? ({} as State)
   S.counters ??= {}; S.lanes ??= {}; S.threads ??= {}; S.outbound ??= {}; S.botmsgs ??= {}; S.topics ??= {}; S.tickets ??= {}; S.pushes ??= {}; S.followups ??= {}
