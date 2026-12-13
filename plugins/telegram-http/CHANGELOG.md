@@ -1,3 +1,13 @@
+## 1.59.52 — 2026-12-13
+
+Nestor 的需求頁第 56 條（Joey nestor:11614）：主管看得到下屬每段對話的 context、壓縮和被模型擋下。
+
+- 每個 session 的 `work` 多五欄：`context_limit`、`context_pct`（Claude Code 狀態列自己算的百分比，從狀態列程式寫的 `~/.claude/quota-live/<session>.json` 只讀這三欄，帳號用量一律不讀）、`context_at`、`compactions`（次數、最近一次的時間、auto／manual、壓縮前後 token 數，逐段讀新增的部分）、`session_start_by`（經 Onsen 送 `/clear` 的人，重開常駐程式也記得）。分身的 session 也有。
+- 回應被模型安全檢查擋下（session 檔的 `model_refusal_no_fallback`）在最近一筆真正回覆之後出現，就在那條 session 記一個 `model_refused` blocker（次數、最近時間、類別），activity 是 `stuck`；下一筆真正回覆解除。不送擋下的說明文字、request id、被擋的訊息；不觸發主線停滯警報，也不通知任何人。
+- `agent-watch`：成員那一行在被擋下時最前面是 `⛔ 被模型擋下 N 次 HH:MM`，另有 `ctx 82%`；`--detail` 列出 context、壓縮和對話起點。
+- `agent-watch wait` 新等待條件 `context[:PCT]`（預設 80）、`compacted`、`refused`；`stuck` 遇到被擋下也會結束，回 `refused`。伺服器回 400 時常駐程式用快照自己判。
+- 伺服器在 `accepts` 沒有列出 `work.context`、`blockers.model_refused` 時，送出的觀測和 1.59.51 一樣。
+
 ## 1.59.51 — 2026-12-12
 
 - 主線用 `--continue` 重開後，會在啟動後 15 分鐘內收到一次提示，列出隨上一個行程結束的背景指令。提示最多列八個標題和其餘數量。逐字稿還在掃描，或恢復對話時啟動事件無法帶入內容，就等下一次工具呼叫結束或使用者輸入時交付。
