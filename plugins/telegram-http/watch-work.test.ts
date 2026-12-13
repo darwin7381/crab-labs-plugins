@@ -6,6 +6,7 @@ import { ObservationAccepts } from './onsen-accepts.ts'
 import { programRecord } from './screen-status.ts'
 import { Journal } from './lanes-state.ts'
 import { WatchWork } from './watch-work.ts'
+import { WatchTranscript } from './watch-transcript.ts'
 
 const dir = () => mkdtempSync(join(tmpdir(), 'watch-work-'))
 const noContext = { context_limit: null, context_pct: null, context_at: null, session_start_by: null }
@@ -180,4 +181,18 @@ test('two transcript refusals stick to their session, survive synthetic replies,
   work.sessions(updated, () => file(lane), 'desk')
   expect(updated.sessions[0]).toMatchObject({ activity: 'idle', blockers: [] })
   expect(updated.sessions[1]?.blockers[0]?.reason).toBe('model_refused')
+})
+
+test('an assistant record larger than the legacy work window clears a refusal; a final JSON object without newline still provides the legacy model', () => {
+  const root = dir(), sid = 'main-large', path = join(root, sid + '.jsonl')
+  const r = new WatchTranscript()
+  writeFileSync(path, jsonl([{ type: 'system', subtype: 'model_refusal_no_fallback', timestamp: start }]))
+  expect(r.read(path, sid, true).refusal?.count).toBe(1)
+  appendFileSync(path, '{"message":{"content":"')
+  const chunk = Buffer.alloc(64 * 1024, 120)
+  for (let i = 0; i < 129; i++) appendFileSync(path, chunk)
+  appendFileSync(path, '","model":"large"},"type":"assistant","timestamp":"' + new Date(now + 1).toISOString() + '"}\n')
+  expect(r.read(path, sid, true)).toMatchObject({ refusal: null, model: null })
+  appendFileSync(path, JSON.stringify({ type: 'assistant', message: { model: 'tail', usage: { input_tokens: 987 } } }))
+  expect(r.read(path, sid, true)).toMatchObject({ model: 'tail', context_tokens: 987 })
 })
