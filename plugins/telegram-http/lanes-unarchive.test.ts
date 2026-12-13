@@ -58,6 +58,8 @@ test('archive and rotate, roll back twice and read the complete history with leg
   const original = { lanes: { [live.id]: live }, threads: {}, tickets: { 'WO-42': lane.id } }
   const state = join(dir, 'state.json')
   writeFileSync(state, JSON.stringify(original))
+  const indexes = ['journal-index.sqlite', 'journal-index.v2.sqlite', 'journal-index.v2.sqlite-wal']
+  for (const name of indexes) writeFileSync(join(dir, name), name)
   const history = new Map<string, string>()
   for (const name of journalNames) {
     const path = join(dir, name + '.jsonl')
@@ -75,6 +77,10 @@ test('archive and rotate, roll back twice and read the complete history with leg
   expect(first.stderr.toString()).toBe('')
   expect(first.success).toBe(true)
   const backup = first.stdout.toString().trim().split('Backup in ')[1]!
+  for (const name of indexes) {
+    expect(existsSync(join(dir, name))).toBe(false)
+    expect(readFileSync(join(backup, name), 'utf8')).toBe(name)
+  }
   expect(JSON.parse(readFileSync(join(backup, 'state.json'), 'utf8'))).toEqual(original)
   expect(existsSync(join(backup, 'lanes-archive.jsonl'))).toBe(true)
   expect(journalFiles(join(backup, 'ledger.jsonl'))).toHaveLength(4)

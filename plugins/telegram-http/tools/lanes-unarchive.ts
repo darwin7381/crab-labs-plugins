@@ -3,6 +3,7 @@
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileLines, journalFiles, journalNames } from '../journal-files.ts'
+import { journalIndexName } from '../lanes-index.ts'
 import type { SavedThread } from '../lanes-archive.ts'
 import type { Lane } from '../lanes.ts'
 
@@ -112,7 +113,7 @@ export function unarchive(dir: string, pidFile = join(process.env.TELEGRAM_STATE
   // Only a fully staged operation is visible here. On retry finish the moves
   // before considering a new merge, so no segment can be concatenated twice.
   const retire = (path: string) => { if (existsSync(path)) renameSync(path, join(pending, basename(path))) }
-  for (const stem of ['lanes-archive-index.sqlite', 'journal-index.sqlite'])
+  for (const stem of ['lanes-archive-index.sqlite', 'journal-index.sqlite', journalIndexName])
     for (const suffix of ['', '-wal', '-shm', '-journal']) retire(join(dir, stem + suffix))
   retire(archive)
   for (const { older } of rolls) for (const path of older) retire(path)

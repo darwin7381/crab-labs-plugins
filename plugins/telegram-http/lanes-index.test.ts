@@ -78,7 +78,7 @@ test('damaged indexes are kept for inspection and rebuilt from JSONL on open', (
   const { archive, dir, index } = fixture()
   archive.close()
   writeFileSync(index, 'broken archive index')
-  writeFileSync(join(dir, 'journal-index.sqlite'), 'broken journal index')
+  writeFileSync(join(dir, 'journal-index.v2.sqlite'), 'broken journal index')
   writeFileSync(join(dir, 'lanes.jsonl'), '{"kind":"exit","tokens_fresh":123,"lane":"w0"}\n')
   const rebuilt = new LaneArchive(dir)
   const history = new LaneHistory(dir)
@@ -96,7 +96,7 @@ test('lanesInit survives unusable index paths and a successful append only repor
   archive.close()
   rmSync(index)
   mkdirSync(index)
-  mkdirSync(join(dir, 'journal-index.sqlite'))
+  mkdirSync(join(dir, 'journal-index.v2.sqlite'))
   writeFileSync(join(dir, 'state.json'), JSON.stringify({ lanes: { w0: { ...rows[0], kind: 'mail', last: new Date().toISOString() } } }))
   const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
     import { lanesInit, setThreadSink } from './lanes.ts'

@@ -6,7 +6,7 @@ import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from '
 import { basename, join } from 'node:path'
 import { parseLedgerLine, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
 import { journalFiles, journalLines, journalNames, type JournalName } from './journal-files.ts'
-import { openLaneIndex, setAsideIndex } from './lanes-index.ts'
+import { journalIndexName, openLaneIndex, setAsideIndex } from './lanes-index.ts'
 
 type Source = { id: number; bytes: number; size: number; mtime: number; tail: string; name: string }
 type FileMark = { key: string; version: string }
@@ -26,17 +26,10 @@ export class LaneHistory {
   private db: Database
   private live = new Map<JournalName, FileMark>()
   constructor(readonly dir: string) {
-    const path = join(dir, 'journal-index.sqlite')
-    this.db = openLaneIndex(path, db => {
-      // 1.59.53 stored an extra copy of the text and refs. Discard only that
-      // projection and its cursors, and return the freed pages to the OS.
-      if (db.query("SELECT 1 FROM pragma_table_info('ledger') WHERE name='text'").get()) {
-        db.transaction(() => {
-          db.exec("DROP VIEW IF EXISTS folded; DROP TABLE ledger; DELETE FROM src WHERE journal='ledger'")
-        }).immediate()
-        db.exec('VACUUM')
-      }
-      db.exec(`
+    // Both daemons can be first. Create the entire schema under one writer
+    // lock and let sync() populate it from JSONL, without touching v1.
+    this.db = openLaneIndex(join(dir, journalIndexName), db => {
+      db.transaction(() => db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
       CREATE TABLE IF NOT EXISTS life(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, kind TEXT, ts TEXT, fresh INTEGER);
@@ -59,7 +52,7 @@ export class LaneHistory {
           (SELECT MAX(x.id) FROM ledger x WHERE x.settles=l.record AND x.id>l.id AND x.id <
             COALESCE((SELECT MIN(y.id) FROM ledger y WHERE y.record=l.record AND y.id>l.id),9223372036854775807))
         WHERE l.settles IS NULL OR NOT EXISTS(SELECT 1 FROM ledger p WHERE p.record=l.settles AND p.id<l.id);
-      `)
+      `)).immediate()
     })
   }
   hasLedger() { return !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
@@ -232,7 +225,7 @@ export function prepareLaneHistory(dir: string): void {
   } catch (e) {
     history.close()
     current = undefined
-    setAsideIndex(join(dir, 'journal-index.sqlite'), e)
+    setAsideIndex(join(dir, journalIndexName), e)
     for (const name of journalNames) laneHistory(dir).sync(name)
   }
 }

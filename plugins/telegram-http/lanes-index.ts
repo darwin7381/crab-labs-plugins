@@ -2,6 +2,9 @@ import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
 import { closeSync, existsSync, openSync, renameSync } from 'node:fs'
 
+// 1.59.53 needs its own full-text ledger and cursors on a plain downgrade.
+export const journalIndexName = 'journal-index.v2.sqlite'
+
 // Only a damaged or incompatible disposable index should be moved. In
 // particular a long-lived writer can outlast busy_timeout and still own it.
 export function setAsideIndex(path: string, error: unknown) {
