@@ -37,11 +37,12 @@ export class LaneHistory {
       // projection and its cursors, and return the freed pages to the OS.
       const legacy = () => db.query("SELECT 1 FROM pragma_table_info('ledger') WHERE name='text'").get()
       if (legacy()) {
-        const migrated = db.transaction(() => {
+        let migrated = false
+        db.transaction(() => {
           // Another daemon may have upgraded the ledger while we waited.
-          if (!legacy()) return false
+          if (!legacy()) return
           db.exec("DROP VIEW IF EXISTS folded; DROP TABLE ledger; DELETE FROM src WHERE journal='ledger'")
-          return true
+          migrated = true
         }).immediate()
         if (migrated) db.exec('VACUUM')
       }
