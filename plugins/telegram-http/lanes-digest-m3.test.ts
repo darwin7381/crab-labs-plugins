@@ -146,3 +146,12 @@ test('002q T1-R: ledger_query() shows an event\'s record whole; the digest line 
   const shown = dg.split('｜').find(x => x.includes('mock-api health'))!
   expect(shown.replace('…（其餘見 ledger_query()）', '').replace(/（[^（]*）$/, '')).toMatch(/[。；]$/)    // it ends at a clause boundary
 })
+
+test('a flood of stopped deliveries respects the digest limit and remains in the full activity list', () => {
+  const rows = Array.from({ length: 24 }, (_, i) => ({ id: String(i), group: 2 as const, keep: true, label: 'eve', line: '• message(' + i + ')' }))
+  const body = content(renderEvents(rows, ['standing'], 'digest')!.text)
+  expect(body.length).toBe(DIGEST_MAX_LINES)
+  expect(body).toContain('standing')
+  expect(body).toContain(`還有 ${rows.length - (DIGEST_MAX_LINES - 2)} 則，見 ledger_query()`)
+  expect(content(renderEvents(rows, [], 'day')!.text)).toEqual(rows.map(r => r.line))
+})
