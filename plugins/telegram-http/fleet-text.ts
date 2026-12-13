@@ -5,7 +5,7 @@ export const FLEET_TEXT = "艦隊通訊：一個工具，三級\n\n你要讓另�
 // The one source: the description of the field the words are written in (text; body for mailbox_reply) of every tool that writes words to Onsen
 // (telegram-http reply / edit_message, the lanes' notify_joey / ask_joey / reply_agent, agent-inbox send_to_agent / mailbox_reply), after what that
 // description already says. The tools' own descriptions are unchanged. ONSEN_TEXT_DEFAULT: the one sentence in both servers' instructions.
-export const ONSEN_TEXT_FORMAT = 'Onsen 的文字預設是 markdown rich（GFM）：這裡寫的字存成 markdown，各個客戶端（Telegram、Onsen 的畫面）照樣畫出來，不用跳脫。內容需要什麼就用什麼：`##`／`###` 標題分區塊；`-` 清單和編號清單；段落、區塊之間留空行；表格（| a | b |）放要對照的資料；**粗體** 標重點；`code` 和 ```程式區塊``` 放路徑、指令、名稱；> 引言。連結獨立一行、裸網址、前後不黏字或符號（不用 [文字](網址)）。'
+export const ONSEN_TEXT_FORMAT = 'Onsen 的文字預設是 markdown rich（GFM）：這裡寫的字存成 markdown，各個客戶端（Telegram、Onsen 的畫面）照樣畫出來，不用跳脫。常用的格式：`##`／`###` 標題分區塊；`-` 清單、`1.` 編號清單；**粗體** 標重點；`code` 放路徑、指令、名稱，```程式區塊``` 放多行的；> 引言；表格放要對照的資料（第一列 | a | b |、第二列 |---|---|、之後一列一筆）。段落、清單、表格、程式區塊之間都留空行，表格前後一定要各空一行。連結獨立一行、裸網址、前後不黏字或符號（不用 [文字](網址)）。'
 export const ONSEN_TEXT_DEFAULT = 'Onsen 的文字預設是 markdown rich。'
 /** a text field's description with Onsen's text format after what it already says */
 export const withOnsenFormat = (said = ''): string => !said ? ONSEN_TEXT_FORMAT : /[。．.！？!?）)]$/.test(said) ? `${said}${ONSEN_TEXT_FORMAT}` : `${said}。${ONSEN_TEXT_FORMAT}`

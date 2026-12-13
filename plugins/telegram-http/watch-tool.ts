@@ -16,6 +16,8 @@ import { isObservationTime } from './onsen-agent-rows.ts'
 import { MAX_MINUTES, recentSteps, type Step, type Steps } from './watch-steps.ts'
 import { clean, compareMembers, idOK, memberId, memberView, problem, renderWatch, watchRow, type Snapshot, type UnknownName, type WatchMember, type WatchRow } from './watch-view.ts'
 import { orgNames } from './watch-names.ts'
+// Chiron #208625 (Joey TG chiron:3562): both are deferred tools; a session that does not see them fetches them first
+const DEFERRED = '（watch、chat_history 是延遲載入的工具：看不到就先用 ToolSearch 取它的名字。）'
 export { stepsText } from './watch-view.ts'
 
 export type WatchRequest = { who?: string | string[]; member?: string; mine?: boolean; detail?: boolean; target?: string; minutes?: number;
@@ -197,8 +199,8 @@ export class Watch {
       try { await this.snapshot({}) } catch { this.desk = { names: [], at: this.now() } }
     }
     const names = this.desk?.names ?? []
-    return names.length ? '你有 ' + names.length + ' 位下屬（' + names.join('、') + '）。看他們的現況用 watch()，看某一位最近幾分鐘用 watch(member, minutes)。不用翻他們的紀錄檔或進度檔。'
-      : '你派出去的子 agent 和分身在做什麼：watch()。'
+    return names.length ? '你有 ' + names.length + ' 位下屬（' + names.join('、') + '）。看他們的現況用 watch()，看某一位最近幾分鐘用 watch(member, minutes)，回看跟 Joey 講過的話用 chat_history。不用翻他們的紀錄檔或進度檔。' + DEFERRED
+      : '你派出去的子 agent 和分身在做什麼：watch()；回看跟 Joey 講過的話：chat_history。' + DEFERRED
   }
   ownSteps(target: string, minutes: number): Steps | null {
     if (!idOK(target)) return null

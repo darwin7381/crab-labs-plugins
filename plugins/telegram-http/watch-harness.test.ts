@@ -45,10 +45,10 @@ test('the SessionStart line uses the same desk and caches its names, including e
   const watch = new Watch({ agent: 'self', children: () => null, transcript: () => null, localStatus: () => null, now: () => now,
     request: async () => { reads++; return { status: 200, json: { members: agents.map(agent => ({ agent })) } } } })
   await watch.call({})
-  expect(await watch.sessionLine()).toBe('你有 2 位下屬（iris、atlas）。看他們的現況用 watch()，看某一位最近幾分鐘用 watch(member, minutes)。不用翻他們的紀錄檔或進度檔。')
+  expect(await watch.sessionLine()).toBe('你有 2 位下屬（iris、atlas）。看他們的現況用 watch()，看某一位最近幾分鐘用 watch(member, minutes)，回看跟 Joey 講過的話用 chat_history。不用翻他們的紀錄檔或進度檔。（watch、chat_history 是延遲載入的工具：看不到就先用 ToolSearch 取它的名字。）')
   expect(reads).toBe(1)
   agents = ['self']; now += 60_000
-  const fallback = '你派出去的子 agent 和分身在做什麼：watch()。'
+  const fallback = '你派出去的子 agent 和分身在做什麼：watch()；回看跟 Joey 講過的話：chat_history。（watch、chat_history 是延遲載入的工具：看不到就先用 ToolSearch 取它的名字。）'
   expect(await watch.sessionLine()).toBe(fallback); expect(reads).toBe(2)
   const offline = new Watch({ ...watch.d, request: async () => { throw Error('offline') } })
   expect(await offline.sessionLine()).toBe(fallback)
@@ -69,7 +69,7 @@ test('registered main receives the SessionStart line and the Bash PostToolUse hi
       expect(await proc.exited).toBe(0)
       return reply ? JSON.parse(reply).hookSpecificOutput?.additionalContext : undefined
     }
-    expect(await hook('SessionStart', { source: 'startup' })).toContain('你派出去的子 agent 和分身在做什麼：watch()。')
+    expect(await hook('SessionStart', { source: 'startup' })).toContain('你派出去的子 agent 和分身在做什麼：watch()；回看跟 Joey 講過的話：chat_history。')
     const bash = { tool_name: 'Bash', tool_input: { command: 'tail ' + sessionPath } }
     await hook('PreToolUse', bash)
     expect(await hook('PostToolUse', bash)).toContain('watch(member="iris", minutes=3)')
