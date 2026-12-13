@@ -4,7 +4,7 @@ import { test, expect, describe } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, switchOn, BASELINE_AFTER, type PullItem, type Req, type HandResult } from './onsen-inbox.ts'
+import { inFlightNote, OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, switchOn, BASELINE_AFTER, type PullItem, type Req, type HandResult } from './onsen-inbox.ts'
 
 const dir = () => mkdtempSync(join(tmpdir(), 'onsen-inbox-'))
 const quiet = () => {}
@@ -330,4 +330,18 @@ describe('the roster url of a mailbox-type identity (WO-158)', () => {
     expect(isMailboxInject('not a url')).toBe(false)
     expect(isMailboxInject(undefined)).toBe(false)
   })
+})
+
+test('preview lines are bounded for conflicts, successes and older servers', () => {
+  const rows = Array.from({ length: 300 }, (_, i) => ({ id: String(i + 1), at: 'now', preview: '先停' }))
+  for (const detail of [
+    { in_flight: rows },
+    { in_flight: rows.slice(-10), in_flight_total: 300 },
+    { newer_from: rows.slice(-10), newer_from_total: 300, in_flight: rows.slice(0, 10) },
+  ]) {
+    const text = inFlightNote(detail)
+    expect(text.match(/^#/gm)).toHaveLength(10)
+    expect(text).toContain('#300｜')
+    expect(text).toContain('還有 290 則')
+  }
 })

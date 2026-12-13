@@ -356,14 +356,24 @@ export const BASELINE_AFTER = Number.MAX_SAFE_INTEGER
 export type SendKind = 'peer_call' | 'peer_mail'
 export type PeerGuard = string | number
 
-/** Only Onsen knows what has entered this session. A conflict can also include older or already seen messages. */
+/** Prioritize conflicts. A recent message can appear in both lists, and an older server may return all rows. */
 export function inFlightNote(result: any): string {
-  const rows = (list: any) => Array.isArray(list) ? list : []
-  const newer = rows(result?.newer_from)
-  const recent = rows(result?.in_flight).filter(m => !newer.some(n => n.id === m.id))
-  const lines = (list: any[]) => list.map(m => `#${m.id}｜${m.at}｜${JSON.stringify(m.preview)}`).join('\n')
-  return (newer.length ? '\n對方有更新的訊息，請先確認：\n' + lines(newer) : '')
-    + (recent.length ? '\n對方近 120 秒寄來、這條對話還沒看到的訊息：\n' + lines(recent) : '')
+  const shown = new Set<string>()
+  const section = (field: 'newer_from' | 'in_flight', title: string): string => {
+    const rows: any[] = Array.isArray(result?.[field]) ? result[field] : []
+    const fresh = rows.filter(m => !shown.has(m.id))
+    const page = shown.size >= 10 ? [] : fresh.slice(shown.size - 10)
+    const more = (result?.[field + '_total'] ?? rows.length) - rows.length + fresh.length - page.length
+    if (!page.length && !more) return ''
+    const lines = page.map(m => {
+      shown.add(m.id)
+      return `#${m.id}｜${m.at}｜${JSON.stringify(m.preview)}`
+    })
+    if (more > 0) lines.push(`還有 ${more} 則未列出。`)
+    return '\n' + title + '\n' + lines.join('\n')
+  }
+  return section('newer_from', '對方有更新的訊息，請先確認：')
+    + section('in_flight', '對方近 120 秒寄來、這條對話還沒看到的訊息：')
 }
 /** the sender's facts in their own fields (Onsen 0.9.3, Chiron WO-151 11:15Z); the text stays as the agent reads it */
 export type SendFacts = { refs?: { btcc_msg_id?: number; thread?: string; op?: string
