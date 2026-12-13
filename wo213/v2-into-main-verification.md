@@ -2,6 +2,64 @@
 
 基準為 telegram-http 1.59.52（`657b03b`），take 母版為 `7905b66`。分支起點 `0cfd75d` 包含任務 brief。合併提交 `b32b3f5` 的第二個 parent 就是指定的 take 母版。版本維持 1.59.52。runner 負責推送這個分支，Sonn 後續整合 1.59.53。
 
+## 跑過的測試
+
+| 程式與驗收來源 | 檔案 | Bun 收集 | 通過 | 失敗 | 略過 | 另報非同步錯誤 | 斷言 | 耗時 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 合併版全庫，Telegram 與 Discord 同次執行 | 305 | 3,089 | 3,075 | 1 | 13 | 0 | 25,990 | 1924.98s |
+| 合併版 Discord 目錄全套 | 5 | 37 | 37 | 0 | 0 | 0 | 99 | 1389.00ms |
+| 合併程式＋1.59.52 原始 Telegram 驗收 | 291 | 2,665 | 2,569 | 83 | 13 | 34 | 21,663 | 1338.41s |
+| 合併程式＋v2 原始 Telegram 驗收 | 279 | 2,817 | 2,690 | 116 | 11 | 2 | 23,140 | 1854.10s |
+| 合併程式＋1.59.52 原始 Discord 驗收 | 5 | 37 | 37 | 0 | 0 | 0 | 99 | 1.60s |
+| 合併程式＋v2 原始 Discord 驗收 | 5 | 37 | 37 | 0 | 0 | 0 | 99 | 1413.00ms |
+
+各列是獨立執行。Bun 收集數包含略過的案例，非同步錯誤另計。根目錄那一輪的 `other PID` 案例在 5 秒內觀察不到 `main_stream`，單跑合併版連續 8 次都通過，`7905b66` 單跑也通過。`657b03b` 缺少該測項，移入 v2 的原檔會缺 `connectorId` 而無法載入。三版的 Discord 目錄 git tree 相同。以兩個 parent 原封不動的驗收全綠作為發版條件，這個分支仍有未通過的項目。
+
+## 怎麼驗證
+
+Bun 1.4.2，`TMPDIR=/tmp`，`CRAB_LABS_PLUGINS_ENV` 指向空檔。測試使用隔離的 HOME、測試自己的 tmux socket 及本機 HTTP 替身。執行器限制測試對外連線，憑證測項只使用測試自己產生的資料。整個 repo 的單次執行使用 `bun test --no-env-file --preload ./plugins/telegram-http/test-preload.ts`，讓從根目錄啟動時也載入 Telegram 的既有測試設定。個別 plugin 目錄執行 `bun test --no-env-file`。
+
+另用 `git archive` 保留兩個 parent 的原始測試、`test-fixtures` 和 preload，以合併分支的程式分別跑完。每個失敗都用 Bun 的 `-t` 從該檔單獨選出，在合併與兩個 parent 重跑。兩個 parent 的同名測試有時內容不同，故另外把同一份舊驗收放在對側程式重跑。表中的「無同名」指該 parent 的原檔沒有收集到同名測項。「起跑錯誤」指 fixture 所需的模組或 export 在該程式版本不存在。單跑通過的項目仍計入當次全套的失敗數。
+
+### 五種 pull 輸入
+
+從 `plugins/telegram-http` 執行 `bun test --no-env-file ./onsen-pull-comparison.test.ts`。測試依次啟動 `657b03b` 與合併版的真實 Telegram、agent-inbox daemon。`adam` 使用 pull，同份設定另選 `lab-relay` 使用 take。輸入信件、Call、Joey 訊息、`/clear`、`/model sonnet`。兩邊相同的結果包含 3 則實際交到 main 的 MCP 通知與 metadata、2 個送入 pane 的命令、5 個依序返回的 ACK、8 筆交付狀態及兩則控制回覆。檢查保留每筆訊息的順序、送件內容、次數和去重關係。比較排除獨立心跳、輪詢時點及自動產生的時戳和 ID，終端輸入由測試 pane 記錄。每次 61 個斷言，連跑三次均通過，修正持久化交接後也再度通過。
+
+### 領件、B2 與守門檢查
+
+- `onsen-take*.test.ts` 三檔共 393 通過、0 失敗、3,463 個斷言。包含主件先領、搭載件隨後、主件被拒時搭載件保留在原佇列、session 歸屬、重啟及用量牆探測。
+- B2 選取 `lanes-open-work-stop.test.ts` 的 `idle ticks deliver each due`，十次各開新 Bun 程序。每次 1 通過、0 失敗、22 個斷言。十次共 220 個斷言，每次耗時 111.21 至 111.33 秒，包含 daemon 崩潰後的去重與重新排程。
+- 持久化的 take 回覆即使在暫停時重送也保留事件引文，永久拒絕會歸檔。修正前 `peer-results.test.ts` 在合併版 6 通過、2 失敗，在 `7905b66` 8 通過，`657b03b` 沒有這個檔案。修正後跟 pull 信箱及跨版本對照合跑 32 通過、0 失敗、218 個斷言。
+- 用實際 `tools/pre-push` 比對本機提交，408 個標記、0 缺漏。Bun bundle 成功，105 個模組。
+
+## 舊驗收的差異與發版決定
+
+1.59.52 原始 Telegram 驗收的 83 個失敗，在 `657b03b` 原版逐項單跑皆通過。同樣的測試與 fixture 放到 `7905b66` 程式，81 個失敗，另 2 個載入時缺少 `peekOwnMail`。以 v2 自帶的測試單跑，同檔同名的 68 個通過，15 個找不到同名測項。
+
+- 78 個失敗落在舊 `onsen-take*.test.ts`。舊測試供應只有 `items` 與 `as_of` 的列表，並要求外部 connector 引發 409 後 `active === false`。v2 要求可驗證的 `changed_after`，且 409 暫停時 `active === true`、`canReceive === false`。全套記錄的 34 個額外非同步錯誤都來自已逾時的舊 `onsen-take-daemon.test.ts` 等待斷言。
+- 其餘 5 個為舊 Esc fixture 缺少 claim 查詢、網路恢復 fixture 使用舊探測回傳、兩個 Call 引用 fixture 用 `{}` 回應 `/healthz`、一個 roamer 測試查找舊版的原始碼字串。真實 1.59.52 daemon 提供身分欄位。合併版以這些欄位判定舊 pull 對端。
+- v2 原版 `onsen-take-daemon.test.ts` 172/172 通過，原版 `onsen-take.test.ts` 207/209 通過。兩個單元測試的差異涉及成員模式。原測試建立 `Registry` 時未指定 take，因而拿到 pull 的未知背景數。正式 take daemon 傳入其模式，已停止的 session 可以結案。另一個測項要求人的訊息也等到牆解除，1.59.52 已要求人的訊息即達。合併後程式項目仍依節奏探測，保留 `usage_limit_probe`、重啟及回條期限。
+- 編輯訊息時，pull 只在相同 Telegram 訊息與 Onsen 原件 ID 上補回原文時間。無從核對時使用 `??:??Z`。take 保有原來的歷史回查。兩版原始測試對舊 fixture 的缺值有不同期望。
+
+v2 原始 Telegram 驗收的 116 個失敗分布於 42 個檔案，涉及後來的啟動設定、用量、交接、收據、佇列顯示及已更新的 fixture。另報的 2 個非同步斷言在 `lanes-m3-obligations.test.ts` 和 `lanes-y-x3.test.ts`。
+
+### v2 原始失敗的單跑統計
+
+| 單跑組合 | 通過 | 失敗 | 無同名 | 起跑錯誤 | 逾時 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 合併程式＋v2 原始驗收 | 14 | 102 | 0 | 0 | 0 |
+| 1.59.52 自帶驗收 | 94 | 5 | 17 | 0 | 0 |
+| v2 自帶驗收 | 108 | 8 | 0 | 0 | 0 |
+| 1.59.52 程式＋v2 原始驗收 | 15 | 98 | 0 | 3 | 0 |
+
+Sonn 與 Chiron 需決定 1.59.53 是否以按成員分開的 pull、take 契約作為發版標準。若兩個 parent 的歷史斷言都要逐字通過，需先決定舊 take connector 的辨識方式與 409、游標的版本契約。Sonn 整合 Call 17781 時也需納入`restoreLines` 與 `savedMainCall` 兩處 `lanes/state.jsonl` 整檔讀取。
+
+## 跑不了的與原因
+
+合併版有 13 個環境條件略過。2 個需要真實 Claude CLI，1 個需要 macOS 的 launchd 與 lsof，2 個需要 Genesis 時鐘 shim，8 個需要 Chiron 外部的螢幕標註、JCS、紀錄樣本或驗證器。這次使用 Linux 與本機替身。Mac mini 的記憶體修正與實機量測屬 Call 17781 的後續整合。
+
+另行嘗試獨立 TypeScript 檢查時，缺少 Bun、Node 型別宣告，兩個 parent 在相同條件下也有編譯診斷。上表採計實際 Bun 測試與另列的 bundle 結果。
+
 ## 15 個衝突檔的取捨
 
 | 檔案 | 合併後行為 |
@@ -44,6 +102,11 @@
 | `server.ts` 16–19 | main 接收一般 page 訊息，roamer 的持有項目回到其目的地。每筆更新傳給 `message`。health 一併呈現 children、獨立模式狀態與 take 的串流計數。 |
 | `onsen-client.ts` 1–5 | spool 型別、辨別清單、寫入及重播都保留 `mail_read`、`item`、舊 `self` 和 take 收據。項目交給 session 時寫已讀，排程完成仍處理缺少收據的狀態。 |
 | `onsen-reply-ref-daemon.test.ts` 1–6 | 兩套測試各自保留 stub、去重、RPC 與斷言。pull 使用有身分的健康回應，take 原檔逐位元保存於 `onsen-take-reply-ref-daemon.test.ts`。 |
+| `channel-bot-control.ts` 1–2、`model-control.ts` 1–2 | 清除前先取得原 PID 與 session，保留可取消的清除回呼。切換與重試把 pane 綁定通知給該命令。失敗時同時解除清除並回報切換結果。 |
+| `fleet-mail.ts` 1–2、`lanes-digest.ts` 1 | 保留 main 自寄信預覽、未處理卡片與舊收據格式。擴充 Call 傳送欄位並保留 v2 的 `sendCall`。帳本列仍顯示承諾編號，精確查詢時可傳入未裁切的顯示文字。 |
+| `onsen-claims.ts` 1–3、`onsen-items.ts` 1、`onsen-receive.ts` 1 | claim 保留 session、turn 與 context。若 item 是以信回 Call，領取時保存 mail ID，在 `in_session` 回報帶回 `read_mail`。item 型別同時接受 v2 的 target、waiter、搭載件及 main 的 `mail_call_reply`。 |
+| `onsen-inbox.ts` 1–2 | 送件結果可攜 main 的 `callId` 與 take 的拒絕資料。只從回應中屬於該收件者且具有有效序號的列擷取欄位。已儲存、已送達、重複各自記錄。 |
+| `onsen-take.test.ts` 1–2、`tools/canaries.txt` 1 | 用人的訊息驗證立即送達，用程式項目驗證牆清除後的探測、重啟、再次拒絕與新到件。canary 保留 `own` 和 `resume-ready` 這兩個喚醒來源。 |
 
 ## Call 17781 的交接範圍
 
@@ -55,3 +118,462 @@
 | `routing.jsonl` | 新增的直接讀取在 `onsen-take.test.ts`，驗證分流列。 |
 | `lanes.jsonl` | 差異中新增整檔讀取為零。以上三個檔案在正式程式新增的直接整讀與 `readJsonl` 呼叫均為零。 |
 | `lanes/state.jsonl` | `onsen-resume.ts` 的 `restoreLines` 只在既有收據不足以補回舊續接文字時掃描。另一路在 `lanes.ts` 的 `savedMainCall`，重試時用 `Journal.load(at)` 整讀日誌，按時間重建提交當時的 claim。`Journal.load(through)` 仍需讀整檔才按時間篩選。這兩條路徑交給 Sonn 與記憶體分支一起檢視。 |
+
+## 全套失敗測項的逐案重跑
+
+### 合併版根目錄測試
+
+同名測項依檔案分組。表中的兩個原版欄使用該 parent 自帶的程式、測試與 fixture。合併單跑欄使用這一節所指的原始驗收。對側欄另把同一份原始驗收放到另一個 parent 上執行。
+
+#### `onsen-take-daemon.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` a busy main survives a late first notification GET (peer: other PID) ` | 通過 | 無同名 | 通過 | 起跑錯誤 |
+
+### 1.59.52 原始驗收
+
+同名測項依檔案分組。表中的兩個原版欄使用該 parent 自帶的程式、測試與 fixture。合併單跑欄使用這一節所指的原始驗收。對側欄另把同一份原始驗收放到另一個 parent 上執行。
+
+#### `lanes-esc-hold.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `7905b66`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` a reversible Esc retains its Onsen claim until a distinct prompt commits the cut ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `net-recover-onsen.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `7905b66`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` after a DHCP handoff, mention cards, take and the status spool recover on the same Onsen client ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-reply-ref-daemon.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `7905b66`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` a lane's reply naming its Call: /send carries refs.call; reply_to an event id gives no reply_to_id, a BTCC number gives both; none named, no refs.call ` | 失敗 | 通過 | 通過 | 起跑錯誤 |
+| ` the main's send_to_agent with reply_to: the daemon asks the router which Call that names, as the main gave it; refs.call when one, none otherwise ` | 失敗 | 通過 | 通過 | 起跑錯誤 |
+
+#### `onsen-take-daemon.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `7905b66`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` daemon probes only once on an old server and keeps observation on the legacy shape ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` real daemon routes one unclaimed notification per album at count or 1.5 s and replaces a newer waiting edit ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a missing sender is logged once and the following Joey DM reaches the journal in order ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Items without from_kind resolve once per sender and an unknown sender cannot block Joey ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Joey's DM /stop without from_kind interrupts the session once ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` daemon handles a control at dispatch and immediately completes a re-served done id ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` only the owner’s addressed group /clear reaches the handler, which requires a registered main ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` an Onsen group requires the owner and its bot name, while a direct chat keeps its command handler ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` web command lookup failures log once and the next command runs after recovery ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` an addressed stale /model is refused once without a resend request and only the intended bot handles it ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` an agent in a numeric Onsen chat keeps its member identity and replies to the conversation named by the Item ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a refused Haiku notice closes its Item on the first claim, before the newer Opus command ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a model Item finishes once when both replies encounter 403 at /v1/messages ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a model Item finishes once when both replies encounter 503 at /v1/conversations/by-chat/1 ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` take uses the existing 30 s menu-owner heartbeat and removes only its own file on exit ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` the running worker takes a person at its PostToolUse steer hook ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` the running worker takes a person at its Stop steer hook ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a worker attributes the Joey wording to his message alone when a guest writes at the same boundary ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` in a group the running worker receives human context at its hook and the other agent on its next run ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a late lane hook take renders nothing, retries the same key and returns the claim ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` one hook takes the available messages together, uses the pending edit and drops a cancelled row ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` closing a worker before its hook releases the pending person to M1 without a report ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` a worker closing while its hook take is in flight reassigns only the granted row ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` a running worker receives all the waiting album IDs in one hook take ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` two peek pages of steering reach one boundary in takes of at most 100 IDs ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a worker that ends before a boundary takes its pending message once at the next run start ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a daemon restart folds the steer receipt into the interrupted run and reports its cut once ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a second alert of the running incident is taken and merged at its steer hook ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a busy lane slot leaves the next alert waiting; its run receives the claim and hands back the note to M1 ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` roamer stays on its local mock bot and never probes items ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` closing a queued mail lane releases the same waiting version to the next peek without a claim or handoff ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` closing between take and lane start reports one reassignment with no in_session ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` closing after in_session lets a lane that finishes its work report completed ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` SIGKILL and restart restores the held id on the first observation and drains the terminal report before peeking ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` a real peer hold leaves no M1 or lane reference; release starts a full peek ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` lane exit cap_turns spools cut ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` lane exit cap_usd spools cut ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` lane exit died spools cut ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` lane exit timeout spools cut ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` lane exit budget spools cut ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` lane exit wall:rate_limit spools usage_limit ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` lane exit wall:authentication_failed spools usage_limit ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` lane exit wall:server_error spools error ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` lane exit wall:api_error spools error ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` daemon stays on pull after probe 404 ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` daemon stays on pull after probe 409 ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` daemon stays on pull after probe network error ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` WO-227: a take-mode mail carrying the Onsen call reference is read in the asking worker session ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` the mail lane takes its two coalesced events together and completes both ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` take routes a group mention by an agent as a peer and keeps the member on the channel tag ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` take keeps Joey’s DM on the person route when Onsen cannot identify its sender kind ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-take.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `7905b66`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` switch, prerequisites, stable machine/member and all probe refusals ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` peek uses server time, waits without claiming and reads a gated row again on release ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` idle main takes before offer, binds, completes only after final Stop and idle with the conversation reply ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` while busy mail waits, a person binds inside PostToolUse, pre-switch work finishes without an item report ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` an idle mention delivers the three earlier messages and the current one in one notification from one claim ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` during a turn a guest reaches the hook while an agent mention waits for the next idle offer ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` the main attaches the Joey DM wording only to his message in a mixed pull ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` after the wall’s 60 seconds only a person probes, and an interrupted agent message reports cut ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` 20 s without a bind returns the offer, the same did can bind once on a new claim ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a later hook reopens a final Stop; owed and background remain claimed through the next session Stop ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` message ends with UserPromptSubmit  -> cut_person ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` call ends with UserPromptSubmit  -> cut ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` message ends with SessionEnd  -> cut ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` call ends with StopFailure server_error -> error ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` message ends with StopFailure rate_limit -> usage_limit ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` asked restart closes the commander’s work and cuts the peer on the same turn ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` restart renews the same connector, terminal report survives outage and blocks peek/take until ack ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` not_before, rides_next and parked refusals are checked by id; a vanished row leaves the local queue ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` hook timeout gets nothing; the exact take is replayed and its claim returned through ir ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` late conflicting report is logged, a permanent 4xx is rejected and the spool advances ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` a foreign connector pauses all receives for 45 s and keeps the observation latched ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` M2 stuck is intermediate, the lease remains open and the final Stop completes it ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` walled main takes a person's message at once and leaves mail waiting; a refusal reports the reset time; the mail is the keeper-clear probe ` | 失敗 | 通過 | 無同名 | 失敗 |
+| ` one album offer acquires its three rows in one request and sends one notification ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` both closed-work notices on inherited rows, take=false ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` an inclusive timestamp shared by two pages does not route unchanged gated rows twice ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` 1.59.40 (Epeius #203032; contract §4): a row handed back (not_taken) is not claimed again until the conversation changes ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `wo197-final.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `7905b66`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` (b) server.ts loads roamer-telegram.ts once, by a dynamic import behind ROAMER (ROAMER_MODE=1, not the agent-inbox daemon); nothing else names it ` | 失敗 | 通過 | 通過 | 失敗 |
+
+### v2 原始驗收
+
+同名測項依檔案分組。表中的兩個原版欄使用該 parent 自帶的程式、測試與 fixture。合併單跑欄使用這一節所指的原始驗收。對側欄另把同一份原始驗收放到另一個 parent 上執行。
+
+#### `bench-cred.daemon.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` named, Onsen mail and feed ` | 失敗 | 無同名 | 通過 | 失敗 |
+| ` named, BTCC mail and legacy Fleet Core feed ` | 失敗 | 無同名 | 通過 | 失敗 |
+| ` unset, Onsen mail and feed ` | 失敗 | 無同名 | 通過 | 失敗 |
+| ` unset, BTCC mail and legacy Fleet Core feed ` | 失敗 | 無同名 | 通過 | 失敗 |
+| ` named, Onsen mail and legacy feed without a BTCC base ` | 失敗 | 無同名 | 通過 | 失敗 |
+
+#### `fleet-launch.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` command: the launch built from today's manifests > Mac mini supervisor agent: same flags as the live TUI, one --model, lanes args, env from the manifest; AGENT_INBOX_HTTP_PORT is not exported ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` command: the launch built from today's manifests > supervisor manifest without .lanes/enabled: lanes-launch still runs (it is in claude_command; the supervisor never gated it) ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` command: the launch built from today's manifests > Sonn's channel bot: claude_command's own --model is replaced (one --model), three channels and ports, lanes agent from the last main-settings.json ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` command: the launch built from today's manifests > txmonster agent with its copied manifest (/Users/btai paths, enabled:false): workspace and lanes-launch from this machine; the argv is the wrapper's token for token ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` command: the launch built from today's manifests > a manifest with structured fields only (the corrected txmonster shape, no claude_command): channels from .channels, the defaults for the rest ` | 失敗 | 通過 | 通過 | 失敗 |
+| `` command: the launch built from today's manifests > chiron on a plugin copy: lanes-launch is the copy's (through its `current` symlink, as `bun <path>` resolves it); launch.plugin_dir wins over claude_command `` | 失敗 | 通過 | 通過 | 失敗 |
+| ` command: the launch built from today's manifests > --dry writes nothing: no main-settings.json, main-expected untouched, the lanes fresh marker stays; command without --dry writes only the two lanes files ` | 失敗 | 無同名 | 通過 | 失敗 |
+| `` session choice > next-args `--resume <id>` → lanes --session <id>; the rest of the file stays; consumed (renamed .used.<ts>) only when start takes it `` | 失敗 | 通過 | 通過 | 失敗 |
+| ` session choice > the fresh marker → lanes --fresh (a new id), consumed; the marker is ignored when a next-args file is there ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` session choice > an empty next-args file is ignored (taken away, with a warning), not a fresh start; session flags in it are dropped when lanes choose ` | 失敗 | 通過 | 通過 | 失敗 |
+| `` start > Linux: waits for /healthz, then a command session given as argv (`bash -lc <line>`); next-args taken; state file written; a quote in next-args cannot break it `` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-b20.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` B20: ledger_query is a lane tool with the same filters as the main's ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-digest.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` ledger_query tool reads the LIVE ledger at call time (a missing file = empty ledger) and is main-only ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-golive-a6.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` A5: the stop mark per line: a mail gets no_reply, a call gets reply_to (the stopped call it answers), a feed post nothing ` | 失敗 | 無同名 | 通過 | 失敗 |
+
+#### `lanes-golive-c3.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` C3 server.ts: the lanes /inject branch goes to the router (no hub doorbell since 1.52.0), parked deliveries go back through the router ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-golive-peer-scope.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` (a) a main's self-initiated mail naming a key file's path and a port is asked the two questions and goes out; its self-initiated call and feed post too ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` (b) WO-140: a main's send_to_agent with reply_to that gives a hostname and port goes out as written (asked the two questions; answers_request still sent); its mailbox_reply too ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` (c) WO-140: a lane's reply_agent naming a host and a port goes out on every line (asked the two questions); the mail lane's mailbox_reply too ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` (c2) WO-140: a refusal names the rule and says to send again on the same line; the main's call with reply_to that gives a credential is refused, then goes out once ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` (d) a credential value is refused on every path, self-initiated included ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` (f) WO-140 (1): the router's interim reaches the peer through the agent-inbox daemon (/lanes/send → its /inject) marked no_reply, as a reply to the request ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-handoff.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` 002f: a stopped thread stays stopped: the stop wakes the main once, later messages on it are recorded and wake nobody ` | 失敗 | 無同名 | 通過 | 失敗 |
+
+#### `lanes-m3-obligations.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` 002j P24 / 002k C4, 002q B09: a peer's request handed to the main: the router tells the peer (its OWN line, its own obligation), the answer becomes the main's with a due time; the lane's own reply still goes out (one); a send on that thread meets the answer, another topic does not ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` the due sweep: a promised answer past its due time tells Joey once; a hand-over the main has not finished is not pushed while no main is up (WO-201); a main away makes nothing due early ` | 通過 | 通過 | 通過 | 通過 |
+| ` 002f / 002m G06: a lane that dies three times: its event goes to the main with where each run died (the exit rule) ` | 通過 | 通過 | 通過 | 通過 |
+| ` 002q G06: a give-up hand-over carries each attempt's record: every call it made with its result, so the main does not query again what an attempt found ` | 通過 | 通過 | 通過 | 通過 |
+| ` 002k E3 / H4 (model aid kept): a Joey or peer run that declines without looking at the service catalog is held once, with what ./bin/svc prints ` | 通過 | 通過 | 通過 | 通過 |
+| ` B3: the lane calls nothing and ends before due: the exit rule hands it to the main, the ring stays the router's: one ring at due; the main's report on that hand-over is then silent ` | 通過 | 通過 | 通過 | 通過 |
+| ` B3: a lane line before due meets the ring obligation: that line rings, the router does not ring at due ` | 通過 | 通過 | 通過 | 通過 |
+| ` B3: the lane hands the critical alert to the main before due: a ringing report of the main meets the ring (no router ring); with no report by due, the router rings once ` | 通過 | 通過 | 通過 | 通過 |
+
+#### `lanes-m4-wake.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` 002m aid (c) 1fb35ef, 002b, A06/C03: lane events that end with their obligations met never wake an idle main; the next Joey message carries them ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` 002d: a line that rings Joey (a critical alert the lane reported) is information for the main: it does not wake it ` | 通過 | 通過 | 通過 | 通過 |
+| ` C2: handoff_main while the main is idle is offered at once (one wake); while it is busy it is pulled at the next tool boundary, never pushed; one wake each, never two ` | 通過 | 通過 | 通過 | 通過 |
+
+#### `lanes-mail11023.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` #11023-1, replay of run 6916: handoff_main, then the lane's receipt(run_id, failed, 2 steps not done) records the lane's part and does NOT complete the run; the main's item and Stop check say it owes btcc-receipt complete 6916; its own completion goes through and meets it ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-router.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` PL6 P18 (C04, H04): the thread-gate row carries the stopped (owner's) thread, and the peer's own thread separately; P19: the stopped event keeps its real class and owner ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` PL6: every route row is written by one function: routing.jsonl and lane.route carry the same rows, the follow-up, coalesced, drain, fan-out and digest rows included ` | 失敗 | 失敗 | 失敗 | 失敗 |
+
+#### `lanes-w-d.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` 002w D, gap 17, path the main's ./bin/btcc-receipt complete N (PostToolUse): the receipt handed to the main is met and the event closes; until then the turn is asked about it and the event stays open (2a936a7: never met) ` | 失敗 | 失敗 | 失敗 | 失敗 |
+
+#### `lanes-wo128.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` WO-128 #1, #8, #9: a can-wait card does not wake the main (no item, no push, no main_wake); the next wake for another reason (Joey) carries 「信箱有 1 件等你決定」 and its line; the decision comes back as in WO-127, Joey gets one line ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-128 #3, #9: a card with urgent_because wakes the main now (its reason in the item; main_wake urgent_handoff; card_urgency urgent); a blank reason is no reason: it can wait ` | 通過 | 通過 | 通過 | 通過 |
+| ` WO-128 #4: three can-wait cards within an hour: the main is woken once (the earliest card's due wake), all three are listed in what it gets; it decides all three ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-128 #5: after a /clear, a compaction and a restart (and on a resumed main's first prompt) the context the main gets back has the mailbox's count and titles; unreadable: one line that says so ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-128: the mail lane's card that can wait needs no hand-over (the lane stop does not ask; its line to Joey is the decision run's); one with urgent_because wakes the main by itself (no handoff_main asked; urgent_handoff); handoff_main after either still reaches the main; the 300 s count starts at the wake ` | 通過 | 通過 | 通過 | 通過 |
+| ` WO-128 #10: LANES_DEFER_DECISIONS=0 = 1.38: no urgent_because, the old card line, no main rule; every card wakes the main; no mailbox block in the digest or the context; open-handoffs lists the card; mail_due is information; no main_wake row, no card_urgency ` | 通過 | 通過 | 通過 | 通過 |
+| ` WO-128 #7: every card decided in these tests was decided before its deadline (0 handled late) ` | 失敗 | 失敗 | 失敗 | 失敗 |
+
+#### `lanes-wo129.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` WO-129 #3: a lane's btcc-receipt complete is refused by the guard with the pointer to the receipt tool (nothing reaches the scheduler); btcc-receipt ack is unaffected; a direct completion call too; the main's own complete is unaffected ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-wo137.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` WO-137 甲 #1: an idle main, one card that can wait whose deadline is the next day: no wake at 44:59; one batch wake at 45:00 (the digest lists it, cause batch, told_s 2700); the main takes it, no push after 300 s; no second batch; then the due wake ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-137 甲 #2: three cards placed within 30 minutes, the main idle: one batch wake 45 minutes after the first, carrying all three; each told by it; no second batch ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-137 甲 #3: the main woke for something else (Joey) within 45 minutes; the digest riding that wake listed the card: told (via other); 46 minutes after it was placed, no batch wake ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-137 甲 #4: a batch wake the main does not take (offered and left; or no main at all): nothing is pushed to Joey after 300 s or an hour; one batch, not a second ` | 通過 | 通過 | 通過 | 通過 |
+| ` WO-137 甲 #5: a card with urgent_because wakes the main at once (urgent_handoff) and does not start a batch clock; a batch wake still queued whose cards were told meanwhile is not offered ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-137 甲 #6, replay of atlas 11-24: two board cards placed 14:49:28.584Z and 14:49:30.876Z (deadline 11-25 12:00Z, can wait), the main idle: not at 15:34:28.583Z; one batch wake at 15:34:28.584Z carrying both (1.41.0: none before 11:45Z) ` | 失敗 | 通過 | 通過 | 失敗 |
+| `` WO-137 甲 #8: LANES_DEFER_MAX_WAIT_S=0 = 1.41.0: no batch wake however long a card waits; the digest has no `cards`; no card_told row; the main's rule is 1.41.0's `` | 失敗 | 通過 | 通過 | 失敗 |
+| ` 1.59.37 #9: the batch wake is bound and the turn ends at the account wall (StopFailure rate_limit): its card is not told (card_untold), the batch wake stays owed though the sweep runs, and the next main (after the wall) is offered it again ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-wo140.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` WO-140 (3c): an explicit line=mail on a call event is honoured (a mail); a reply to another agent than the caller, or a call without a btcc id, stays a mail ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-140 (3d): a credential value is still refused (gives_credential >= 0.8) with the new rule text; the corrected resend is checked again and goes out, back on the call line (WO-148: no free pass) ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-140 (1): the router's interim to the peer (handoff_main on a peer's request) carries no_reply: true ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-wo164.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` Chiron 16:50Z (9): a mail's key is refs.conversation, always: a lane's new mail opens its conversation (the lane owns it); answers carrying it go to that lane ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-wo177.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` 六 a lane run's open tool reaches runningLanes() and the observation: doing {kind: tool, tool: Bash} while the call is open, thinking after its result ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-wo200.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` WO-200 (b) human probes once at the 60-second boundary ` | 失敗 | 無同名 | 通過 | 失敗 |
+| ` WO-200 (e) the keeper clear immediately offers an account cut with the interrupted line ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-204 (a,d) the menu precedes a bare resume, once across repeated refusals and daemon restart ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-204 (c) both orders of refusal and account cut reach the same clear offer ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-204 (e,g) a waiting Call takes the clear, a cancelled Call without a local thread closes once and leaves a bare resume ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-204 a failed stream write leaves the bare resume available on the same clear ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-204 a person can finish during the wall while an older account cut still waits for the clear ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-209 (3) plutus: a bare account refusal survives death, a keeper clear while gone, and a journal reload ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-209 counts a successful stream write even if a refusal and a gen end arrive before it returns ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` WO-209 counts a successful stream write even if a final Stop and a gen end arrive before it returns ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-wo218.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` a peer answer to a closed lane’s call goes to the main ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` an answer on a stopped thread gets the same quiet decision as thread_owner ` | 失敗 | 無同名 | 通過 | 失敗 |
+
+#### `lanes-wo220-batch.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` an idle main gets one main_now hand-over for a due batch, including the card in its turn ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `lanes-y-x3.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` 002y X-3, reply first (B09 r1; LANES_REFUSAL_HOLD=0): the lane answered Eve (「重啟由主線處理」) and then handed the request over: Eve is told once when the main answers, the main owes her the answer, the lane's reply stays its own line ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` 002y X-3 + WO-148: with the hold, the reply that says it was handed over is refused until the hand-over, then goes out (the hand-over-first end state) ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` 002y X-3, hand-over first (B09 r2, it worked): the same end state as the other order ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` 002y X-3, the two calls at once: the reply still in flight when the request is handed over: Eve is told once, the main owes the answer ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-actions.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` status blockers name their Action (screen-status.ts RecordFacts.actionFor / asked) > a permission prompt: its own Action (actionFor); another menu: the duty officer's question about it (asked); none known, none given, or throwing: null ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-connector.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` say: conversation_id from the chat (asked once, cached), reply_to as Onsen's id, no client / chat / delivery; the bridge's numbers back, in order ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-idle-agents.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` idle with a quiet screen, a stale positive screen, an unreadable transcript, or no screen reader ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` the foreground text stays after the keycap in every online state, including a wall over an idle main ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-inbox.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` the sender > stored / duplicate / pulling from Onsen's answer; a failure never throws and says why ` | 失敗 | 通過 | 通過 | 起跑錯誤 |
+
+#### `onsen-observation.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` WO-180 the observation sender > a beat with no fresh record (the compute loop stopped, no refresh) sends nothing: the next update sends at once ` | 失敗 | 通過 | 失敗 | 通過 |
+
+#### `onsen-pull-daemon.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` (e) the sender (WO-158): Onsen only; delivered / queued / failed; a mailbox-type recipient keeps its BTCC url; no copy of a pushed mail; no hub polling; ONSEN_SEND off pushes ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` (g) WO-164 point 7 (Chiron 15:56Z, his words): the recipient's state Onsen answers with follows the original sentence of send_to_agent (call; mail when its answer carries it); idle adds nothing ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-status-wo157.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` Registry.backgroundAgents: background sub-agent transcripts written in the last 10 min (a foreground one by its meta, an old one: not counted) ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-step2-daemon.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` an edit of a message the session already has: a new inbound under one line naming the original time; edit_delivered (not replaced) ` | 失敗 | 失敗 | 失敗 | 失敗 |
+
+#### `onsen-step2.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` an edited message reaches the agent > the line in front: the person (Joey for 1828173984), the ORIGINAL time in UTC (date on an earlier day), the Telegram id ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-step3-daemon.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` lanes off: delivered (after the message), in_session when written into the stream, seen and turn_end from the transcript; the status from the registry; /healthz ` | 失敗 | 通過 | 失敗 | 失敗 |
+
+#### `onsen-take.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` a main session with no subagents directory completes at its settled Stop ` | 失敗 | 無同名 | 通過 | 起跑錯誤 |
+| ` walled main leaves mail and person waiting, keeper-clear probe reports the reset time when refused ` | 失敗 | 無同名 | 通過 | 起跑錯誤 |
+
+#### `onsen-visible.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` the pinned status message > deleted: the edit is refused "not found" → off for that chat (a marker file), nothing more; the marker deleted: a new message ` | 失敗 | 無同名 | 通過 | 失敗 |
+| ` the pinned status message > unpinned: checked before an edit at most every 60 s (getChat pinned_message not ours) → off ` | 失敗 | 無同名 | 通過 | 失敗 |
+| ` the pinned status message > a restart keeps the message (edits it, checks the pin first); "not modified" is no failure; a failed pin is tried again ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `onsen-wake.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` part 2: the router (lanes.ts, role tg) with the tap > the target from a stand-in main's hook events: main_now, main_after_step (offered, in a turn), held:wall; a throwing tap changes nothing ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `recipient-note.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` point 7: a wall — with the time it ends (HH:MM in the lanes' zone), and without one ` | 失敗 | 無同名 | 通過 | 失敗 |
+| ` point 8 (WO-177): the lane card's reply_agent line opens with 「先判要不要送」 (Chiron 02:22Z, verbatim); reply attribution belongs to the connector ` | 失敗 | 無同名 | 通過 | 失敗 |
+
+#### `roamer-sessions.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` the roamer's /roam list (WO-183 pin: the same before and after the move) > listRoamableSessions returns exactly this ` | 通過 | 通過 | 通過 | 通過 |
+| ` the roamer's /roam list (WO-183 pin: the same before and after the move) > it only listed: claude agents, tmux list-panes and has-session, ps; the dead roamer dropped from the registry ` | 失敗 | 失敗 | 失敗 | 失敗 |
+
+#### `screen-status-observation.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` Chiron's table, field by field > presence / presence_reason / lifecycle ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Chiron's table, field by field > activity: running (busy, compacting), paused (a menu or the wall in a turn), stuck, idle (else); busy or stuck with no turn open: the record's own turn (WO-177: online is never unknown) ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Chiron's table, field by field > blockers (criterion 10): a permission prompt in a turn: paused, permission, the person it went to on Telegram; /model opened while idle: idle, input_required, model_picker, the duty officer while it watches the pane ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Chiron's table, field by field > WO-180 (Chiron 04:42Z, 1, 2): every menu is the duty officer's first while it watches the pane; once it asked, the person asked with that Action; not watched: the person (access.json's, never a fixed name); a permission prompt: the person it went to on Telegram, with its Action ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Chiron's table, field by field > WO-180 (Chiron 04:42Z, 3; acceptance 10): /theme then /status: two blockers, a new id and since for each, a record with none between them; one menu across records keeps its id and since ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Chiron's table, field by field > turn and trigger (criterion 9) come from the program: Joey's message, a thread, a schedule; last_turn as it ended; the screen's Interrupted marks it interrupted (criterion 12) ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Chiron's table, field by field > lanes (criterion 11): one running session per lane run, its trigger its thread (a schedule's: schedule), beside a main waiting on a menu ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Chiron's table, field by field > background: the screen's four counts, also with no verdict; nothing read: null (never 0); queue and evidence; no percentage anywhere ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` Chiron's table, field by field > since: an activity and a blocker keep the moment they began across calls; a change starts again ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` the program facts behind turn, trigger and last_turn > a turn that goes on after its Stop (another Stop hook held it; chiron 01:23–01:42Z, Chiron WO-169 01:47Z B): never its own last_turn ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `usage-wall.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` lanes enter note (Sonn #10731) and keeper liveness > lanesEnterNote: what makes the main move again, first; N held → the kept-messages sentence; 0 → without it ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `wake-decide-router.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` decision 1: the daemon's own notice — the router's interim — leaves with urgency silent; a silent item is recorded only, owner or not ` | 失敗 | 通過 | 通過 | 失敗 |
+| ` decision 2 (13:46Z): the 此刻 line and the same-matter gate read statusOf; the line in Chiron's words for each state (mesh-12112) ` | 失敗 | 通過 | 通過 | 失敗 |
+
+#### `telegram-bridge/telegram-bridge-stage2.test.ts`
+
+| 原始測項 | 合併單跑 | `657b03b` 原版 | `7905b66` 原版 | `657b03b`＋同一份驗收 |
+| --- | --- | --- | --- | --- |
+| ` stage two > the person unpins the status message: the next redraw after the pin check stops editing it, writes the off file, logs it ` | 失敗 | 無同名 | 失敗 | 失敗 |
