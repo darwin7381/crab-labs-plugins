@@ -355,7 +355,7 @@ export function lanesInit(deps: LanesDeps): void {
     loadState()
     if (retitleThreads('start')) saveState()        // WO-164 titles: the open threads get their titles from the key (Onsen: at the handshake's sync)
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.jsonl'))
-    journal.load()
+    journal.load(!!itemReceiver)
     itemReceiver?.claims.restoreMessageIds(journal)
     if (onsenTap?.journal) journal.observe(onsenTap.journal)          // Onsen step 3 (WO-143): read-only
     journal.observeLines(l => { if (wakeTap && l.rec === 'wake') tapWake(l) })   // WO-147: the hand-over decisions' wake lines (read only; nothing without a tap)
@@ -6522,12 +6522,8 @@ export function journalMainPeerClaims(): void {
 }
 export function savedMainCall(to: string, ref: string, at: string, stateDir: string): CallReply | null {
   if (LANES_ON && (!journal || !main || !events)) throw new Error('main router is starting')
-  const past = new Journal(journal?.path ?? join(stateDir, 'lanes', 'state.jsonl'))
-  past.load(at)
+  const past = Journal.peerTurn(journal?.path ?? join(stateDir, 'lanes', 'state.jsonl'), at, ref)
   const g = past.lastMain
-  if (g?.state === 'in_turn' && !g.peer_claims && past.rows('msg', m => m.gen === g.id && m.prompt_id === g.prompt_id &&
-    m.onsen_items?.some((r: ItemRef) => r.kind === 'call')).length)
-    throw new Error('missing peer claim evidence for the submitting turn ' + g.prompt_id)
   const held: (HeldCall & { claim?: string; event: string })[] = g?.state === 'in_turn' ? g.peer_claims ?? [] : []
   const bound = held.map(c => past.get('event', c.event)).filter((e): e is Row => !!e)
   const reply = heldPeerReply(to, ref, held, bound, past)

@@ -11,6 +11,7 @@
  */
 import { appendFileSync, existsSync, mkdirSync } from 'fs'
 import { fileLines } from './journal-files.ts'
+import { peerHistory } from './peer-history.ts'
 import { dirname } from 'path'
 
 export type RecKind = 'msg' | 'main' | 'event' | 'run' | 'wake'
@@ -44,17 +45,27 @@ export class Journal {
   observeLines(fn: (line: Record<string, unknown>) => void): void { this.lineObservers.push(fn) }
 
   /** fold the file (boot); returns how many lines were read */
-  load(through?: string): number {
+  load(indexPeers = false): number {
     if (!existsSync(this.path)) return 0
     let k = 0
+    if (indexPeers) {
+      peerHistory(this.path, { fold: line => { this.apply(line); k++ } })
+      return k
+    }
     for (const { text: l } of fileLines(this.path, true)) {
       if (!l) continue
       let j: any
-      try { j = JSON.parse(l) } catch (error) { if (through) throw error; continue }
-      if (through && j?.ts > through) continue
+      try { j = JSON.parse(l) } catch { continue }
       if (j && typeof j.rec === 'string' && typeof j.id === 'string') { this.apply(j); k++ }
     }
     return k
+  }
+
+  /** Only the submitting turn and the quoted message are needed for a peer retry. */
+  static peerTurn(path: string, at: string, ref: string): Journal {
+    const past = new Journal(path)
+    if (existsSync(path)) peerHistory(path, { at, ref: String(ref ?? '').trim(), apply: line => past.apply(line) })
+    return past
   }
 
   /** append one transition and apply it */
