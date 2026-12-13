@@ -5,6 +5,7 @@ const sent = Date.parse('2026-12-09T03:00:00Z') // 11:00 in Taipei
 const at = (text: string, zone?: string) => parseMailDeadline(text, sent, zone)?.at
 for (const [phrase, minutes] of [
   ['20 分鐘內', 20], ['15 分钟后', 15], ['開錄後 15 分鐘交第一版', 15], ['一小時內', 60], ['兩小時後', 120], ['半小時內', 30],
+  ['二十分鐘內', 20], ['一個小時內', 60], ['半個小時後', 30], ['一個半小時內', 90], ['1 hour from now', 60],
   ['within 1h', 60], ['within 45 minutes', 45], ['in 2 hrs', 120], ['WITHIN 1.5 hours', 90], ['within an hour', 60],
 ] as const) test('relative mail deadline ' + phrase, () => {
   expect(at(phrase)).toBe(new Date(sent + minutes * 60_000).toISOString())
@@ -19,6 +20,8 @@ for (const [phrase, zone, expected] of [
   ['台北時間 18:00 前', 'America/New_York', '09T10:00'], ['by 14:30 Asia/Kolkata', undefined, '09T09:00'],
   ['by 14:30 America/New_York', undefined, '09T19:30'], ['by 02:00 UTC', undefined, '10T02:00'],
   ['今天 09:00 前', undefined, '09T01:00'], ['明天 09:00 前', undefined, '10T01:00'],
+  ['by 14:30 tomorrow', 'Asia/Tokyo', '10T05:30'], ['by 14:30 Taipei time', 'Asia/Tokyo', '09T06:30'],
+  ['今天下午 6:00 前', undefined, '09T10:00'], ['by 2:30 pm UTC', 'Asia/Tokyo', '09T14:30'],
 ] as const) test('mail clock ' + phrase + ' / ' + zone, () => {
   expect(at(phrase, zone)).toBe('2026-12-' + expected + ':00.000Z')
 })
@@ -45,11 +48,13 @@ test('quoted text, code and examples never supply a deadline or join adjacent fr
   for (const example of [
     '> by 14:30\n >> 20 分鐘內', '「20 分鐘內」', '『今天 18:00 前』', '“within 1h”', '‘by 14:30’',
     '"within 1h"', "'within 1h'", '「前文\n20 分鐘內」', '`within 1h`', '```md\n20 分鐘內\n```',
+    '轉述「他說「收到」20 分鐘內會回」', "Iris said 'it\u0027s due by 14:30'", '‘it’s due within 20 minutes’',
     '~~~txt\nby 14:30\n~~~', '```\nwithin 1h', '    by 14:30', '<blockquote>within 1h</blockquote>', 'by "then" 14:30',
     'On Tue, Iris wrote:\nwithin 1h', '-----Original Message-----\n20 分鐘內',
   ]) expect(parseMailDeadline(example, sent)).toBeUndefined()
   expect(at('> within 1m\n要在「10 分鐘內」結案？\n```\nby 11:01\n```\n20 分鐘內')).toBe('2026-12-09T03:20:00.000Z')
   expect(at('```within 1h```\nwithin the next 5 minutes')).toBe('2026-12-09T03:05:00.000Z')
+  expect(at("It's due within 5 minutes")).toBe('2026-12-09T03:05:00.000Z')
 })
 
 test('ordinary durations, non-deadline times, invalid clocks or zones do not wake a reader', () => {
