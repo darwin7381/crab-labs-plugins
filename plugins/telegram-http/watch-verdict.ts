@@ -141,6 +141,7 @@ export class WatchHistory {
 export type VerdictFacts = {
   view: StatusView; observation: Observation; children: ChildrenView | null; history: History
   menuSince: number; wallSince: number; noRunningSince: number; openTasks: number; clearedWallMs?: number | null
+  commitmentDues?: readonly number[]
 }
 const minutes = (ms: number) => Math.max(0, Math.floor(ms / 60_000))
 export function watchVerdict(f: VerdictFacts, now: number, settings = watchSettings({})): Verdict | null {
@@ -194,9 +195,11 @@ export function watchVerdict(f: VerdictFacts, now: number, settings = watchSetti
     return result('children_quiet', Math.max(...times), `${times.length} 支，最久安靜 ${minutes(now - Math.min(...times))} 分`)
   const shells = Number(bg?.shells) || Number(!!d.background_shell), monitors = Number(bg?.monitors) || 0
   const pending = o.queue.pending ?? 0
+  const dues = f.commitmentDues ?? o.work?.commitments.map(c => atMs(c.due)) ?? []
+  const commitments = dues.filter(due => due <= now + 30 * 60_000).length
   if (idle && now - since > settings.idle * 1000 && !running.length && !Number(bg?.agents) && !shells && !monitors
-    && (f.openTasks > 0 || pending > 0) && (!f.children || complete))
-    return result('idle_with_work', since, `閒 ${minutes(now - since)} 分；Task ${f.openTasks} 件；佇列 ${pending}`)
+    && (f.openTasks > 0 || pending > 0 || commitments > 0) && (!f.children || complete))
+    return result('idle_with_work', since, `閒 ${minutes(now - since)} 分；Task ${f.openTasks} 件；佇列 ${pending}` + (commitments ? `；承諾 ${commitments} 件` : ''))
   if (!idle && (main?.turn || view.state === 'busy' || view.state === 'stuck')) return result('working', since, tool?.name ? toolName(tool.name) : '')
   return result('idle', since, [shells ? `背景 shell ${shells}` : '', monitors ? `監看 ${monitors}` : ''].filter(Boolean).join('、'))
 }

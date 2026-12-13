@@ -230,7 +230,11 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
           w.tasks ? '待辦 ' + (w.tasks.open ?? '—') + ' 件' + (w.tasks.in_progress.length ? '，進行中：' + w.tasks.in_progress.join('、') : '') : null].filter(Boolean)
         if (parts.length) add('  工作　' + parts.join('　'), () => { out.work = { ...w, commitments: [] } })
         else out.work = { ...w, commitments: [] }
-        for (const c of w.commitments) add('  承諾　' + [c.id,'對 ' + (c.who ?? '—'),c.what,c.due ? '期限 ' + dayTime(c.due,opts.now) : null].filter(Boolean).join('　'), () => out.work?.commitments.push(c))
+        for (const c of w.commitments) {
+          const late = c.due ? opts.now - Date.parse(c.due) : 0
+          add('  承諾　' + [c.id,'對 ' + (c.who ?? '—'),c.what,c.due ? '期限 ' + dayTime(c.due,opts.now) : null,
+            late > 0 ? '逾時 ' + Math.floor(late / 60_000) + ' 分' : null].filter(Boolean).join('　'), () => out.work?.commitments.push(c))
+        }
       }
       for (const session of m.sessions) if (session.id !== 'main') {
         const details = [contextDetail(session.work), session.blockers[0]?.summary].filter(Boolean).join('　')

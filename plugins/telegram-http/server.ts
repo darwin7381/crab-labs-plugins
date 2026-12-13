@@ -4372,6 +4372,7 @@ function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
     try { openTasks = readOpenTasks(taskListId(sid, watchHistory.taskListFor(sid) ?? (gen?.session_id === sid ? gen.task_list_id : undefined)), now).length } catch {}
   }
   localVerdict = watchVerdict({ view: r.view, observation: r.observation, children, history: watchHistory.read(path, sid), openTasks,
+    commitmentDues: r.view.state === 'idle' ? watchWork.commitmentDues(now) : undefined,
     menuSince: watchSince.at('watch.menu', JSON.stringify([sid, menuOf(r.view, r.observation)]), now),
     wallSince: watchSince.at('watch.wall', JSON.stringify([sid, !!r.view.detail?.walled || r.view.state === 'walled']), now),
     noRunningSince: watchSince.at('watch.children', JSON.stringify([sid, waitsForChildren(r.view, r.observation) && !!children && !children.children.some(c => c.kind === 'subagent' && c.state === 'running')]), now),

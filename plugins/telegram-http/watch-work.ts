@@ -42,21 +42,22 @@ function tasks(sid: string | null, list: string | undefined, now: number): Work[
   } catch { return null }
 }
 
-function commitments(dir: string): Commitment[] {
+function commitments(dir: string): { visible: Commitment[]; dues: number[] } {
   try {
     const rows = laneHistory(dir).sync('ledger').promises().filter(r => r.refs?.id && typeof r.refs.who === 'string' && typeof r.refs.what === 'string')
     const due = (r: typeof rows[number]) => typeof r.refs.due === 'string' && Number.isFinite(Date.parse(r.refs.due)) ? Date.parse(r.refs.due) : Infinity
-    return rows.sort((a,b) => due(a) - due(b) || (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0,5).map(r => ({
+    const visible = rows.sort((a,b) => due(a) - due(b) || (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0,5).map(r => ({
       id: redact(String(r.refs.id)), who: redact(String(r.refs.who)), what: masked(r.refs.what,160),
       due: Number.isFinite(due(r)) ? new Date(due(r)).toISOString() : null,
     }))
-  } catch { return [] }
+    return { visible, dues: rows.map(due).filter(Number.isFinite) }
+  } catch { return { visible: [], dues: [] } }
 }
 
 export class WatchWork {
   private main = new WatchTranscript()
   private lanes = new Map<string, WatchTranscript>()
-  private cached?: { at: number; sid: string | null; registration: string; work: Work }
+  private cached?: { at: number; sid: string | null; registration: string; work: Work; dues: number[] }
 
   constructor(private lanesDir: string, private transcripts: string, private registration: () => Registration | null,
     private session: () => string | null, private hookTaskList: (sid: string) => string | undefined,
@@ -70,12 +71,19 @@ export class WatchWork {
 
   mainRefusal(sid: string) { return this.transcript(sid, this.registration()).refusal }
 
+  /** The local verdict can count all deadlines even if work is not on the wire. */
+  commitmentDues(now: number): readonly number[] {
+    this.read(now)
+    return this.cached!.dues
+  }
+
   read(now = Date.now()): Work {
     const reg = this.registration()
     const sid = reg?.session_id || this.session()
     const registration = JSON.stringify([sid, reg?.transcript_path, reg?.source, reg?.session_started_at, reg?.session_start_by])
     if (this.cached?.registration === registration && now - this.cached.at < HEARTBEAT_MS) return this.cached.work
     const { refusal, ...stats } = this.transcript(sid, reg)
+    const { visible, dues } = commitments(this.lanesDir)
     const work: Work = {
       ...stats, ...readContext(this.contextDir, sid),
       session_start_by: reg?.source === 'clear' ? reg.session_start_by ?? null : null,
@@ -83,9 +91,9 @@ export class WatchWork {
       session_start: isStart(reg?.source) ? reg.source : null,
       focus: focus(this.lanesDir),
       tasks: tasks(sid, (sid && this.hookTaskList(sid)) || reg?.task_list_id, now),
-      commitments: commitments(this.lanesDir),
+      commitments: visible,
     }
-    this.cached = { at: now, sid, registration, work }
+    this.cached = { at: now, sid, registration, work, dues }
     return work
   }
 

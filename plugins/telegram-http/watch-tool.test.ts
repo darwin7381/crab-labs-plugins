@@ -140,6 +140,13 @@ test('the work line labels its parts, is absent when the block is empty, and lon
   expect(empty).not.toContain('工作　')
   expect(empty.split('\n').some(l => l.trim() === '工作')).toBe(false)
 })
+test('watch marks overdue commitments in whole minutes, leaving current and missing deadlines alone', async () => {
+  const commitments = [at(465), at(0), at(-60), null, 'invalid'].map((due, i) => ({ id: 'cm-' + i, who: 'Joey', what: '週報', due }))
+  const watch = new Watch({ ...options, localStatus: () => ({ work: { commitments } }) })
+  const out = await watch.call({ who: 'nestor', detail: true })
+  expect(out).toContain('期限 15:52　逾時 7 分')
+  expect(out.match(/逾時/g)).toHaveLength(1)
+})
 test('mine: the workspace\'s own Codex jobs and background commands are listed with its sub-agents; a runner\'s job for someone else is not', async () => {
   const job = { id: 'task-1', kind: 'job', title: 'Codex rescue：寫分析工具', parent: 'main', state: 'running', started_at: at(60), last_activity_at: at(3),
     doing: { kind: 'tool', tool: 'codex', what: 'verifying' } }

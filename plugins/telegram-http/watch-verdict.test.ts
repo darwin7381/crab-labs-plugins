@@ -13,6 +13,18 @@ function facts(state: 'busy' | 'idle' | 'waiting' = 'busy', detail = {}): Verdic
     history: { assistants: [], results: [], calls: [], bash: null }, menuSince: past, wallSince: past, noRunningSince: past, openTasks: 0 }
 }
 
+test('idle work includes open commitments through the next 30 minutes without publishing the promise', () => {
+  const f = facts('idle')
+  const due = (ms: number) => ({ id: 'cm-x', who: 'peer', what: 'private', due: iso(now + ms) })
+  const commitments = [due(1_800_001), { ...due(0), due: null }, { ...due(0), due: 'invalid' }]
+  f.observation.work = { commitments } as any
+  expect(watchVerdict(f, now)?.kind).toBe('idle')
+  commitments.push(due(1_800_000), due(-1), due(0))
+  expect(watchVerdict(f, now)).toMatchObject({ kind: 'idle_with_work', evidence: '閒 6 分；Task 0 件；佇列 0；承諾 3 件' })
+  f.observation.background = { agents: 0, shells: 1, monitors: 0, tasks: 0 }
+  expect(watchVerdict(f, now)?.kind).toBe('idle')
+})
+
 test('menu precedes the wall, which precedes repeated API errors; thresholds apply on their boundary', () => {
   const f = facts('waiting', { waitingFor: 'permission', walled: { until: iso(now) } })
   f.history.assistants = [1,2,3].map(i => ({ at: past + i, error: true, status: 'HTTP 429', wall: true }))
