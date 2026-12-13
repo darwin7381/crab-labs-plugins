@@ -8,7 +8,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
 import { startOnsenStandin } from './test-fixtures/onsen-standin.ts'
 
-const release = 'bbd42f12c492ac03d8991b3007e202932a807897'
+const release = 'b92b4b4d7d06ef87b88ea60c0d44c711da967500'
 const member = 'adam', chat = '1828', sid = 'a8524a98-c186-401d-8e4d-0a1000000001'
 const headers = { authorization: 'Bearer test-loopback', 'content-type': 'application/json' }
 
