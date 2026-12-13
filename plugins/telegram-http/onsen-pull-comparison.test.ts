@@ -8,7 +8,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { freePort, until } from './test-fixtures/tg-daemon.ts'
 import { startOnsenStandin } from './test-fixtures/onsen-standin.ts'
 
-const release = '657b03b66213acc939d031dfafe356a393c38c60'
+const release = 'a8875aaa2fb058a4af17748876793210255ec06b'
 const member = 'adam', chat = '1828', sid = 'a8524a98-c186-401d-8e4d-0a1000000001'
 const headers = { authorization: 'Bearer test-loopback', 'content-type': 'application/json' }
 
@@ -135,7 +135,7 @@ async function replay(plugin: string, root: string, sentAt: string) {
   }
 }
 
-test('a pull member delivers mail, a Call, Joey, /clear and /model as in 1.59.52', async () => {
+test('a pull member delivers mail, a Call, Joey, /clear and /model as in 1.59.53', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pull-comparison-'))
   const sentAt = new Date().toISOString()
   try {
