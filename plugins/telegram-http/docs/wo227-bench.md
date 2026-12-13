@@ -369,3 +369,53 @@ mesh 227008 → pheme｜分流：已交車道（車道處理這次呼叫）
 mesh 227007 → pheme｜分流：只記帳（對話線已停止，不用回覆）
 mesh 227006 → pheme｜分流：已交主線，併批（對話線已停止）
 ```
+
+## Two independent checks
+
+Each check used fresh databases, so numbers in these runs are local to each fixture.
+
+### Stop on the merged baseline
+
+With both connectors at `eaf624f` and Onsen on 55113, B's lane answered 228001 with 228002. Two seconds after the gate on 228003, B's main was idle with zero queued or offered items and zero channel notifications. Compare section 1, where the handoff carrying the waiting item reached B's main.
+
+B · `.lanes/routing.jsonl`
+
+```jsonl
+{"ts":"2026-12-13T23:51:24.317Z","event":"item-3-v1","source":"mesh","from":"atlas","text":"因為：本地驗收\n請確認甲表還有幾筆？","rule":"thread-gate","target":"ledger","lane":"pheme.reflex.1","thread":"atlas#t-ace1","peer_thread":"atlas#t-ace1","hop":3,"note":"hop 3 > limit 1","class":"thread","base_tier":"push","btcc_msg_id":"228003","tg_message_id":null,"decided_by":"old"}
+```
+
+A · `message(228003)`
+
+```text
+atlas → pheme｜call｜2026-12-13T23:51:24.311Z｜mesh 228003
+因為：本地驗收
+請確認甲表還有幾筆？
+```
+
+### Decision sent as a call
+
+With both connectors at `dd99f2c` and Onsen on 55114, this run enabled `LANES_WAKE_DECIDE=*`, `LANES_DECISIONS=1` and `LANES_DEFER_DECISIONS=0`. B opened mail 200000, made a card and called `mailbox_decide` with `line="call"`. The resumed lane used `mailbox_reply` and `mailbox_check`.
+
+The reply endpoint delivers the letter as it records the reply. The original recipient receipt in `GET /v1/mail/200000` listed `response_mail_ids=["200001"]`. The connector's `GET /mail/200001` returned `reply_to_id=200000` and `conversation_id="200000"`. The priority call carried `reply_to_id="mail-200000"` on Onsen. B's original peer obligation was met by `mailbox_reply`, and B recorded `awaiting=false` for 230002.
+
+A received one channel notification and bound both items in one turn. The reply rode the priority call's wake. Both rows have `peer_reply="none"` on the original mail thread.
+
+B · BTCC Comms stub
+
+```jsonl
+{"id":230002,"from_agent":"pheme","to_agent":"atlas","kind":"message","body":"因為：Atlas 正在等排程\n週四可以。","delivery":"sending","reply_to_id":200000,"tier":"call","lane":"pheme.mail.1","owner":"讀信線#1"}
+```
+
+A · `.lanes/routing.jsonl`
+
+```jsonl
+{"ts":"2026-12-13T23:55:36.178Z","event":"item-3-v1","source":"mesh","from":"pheme","text":"【回信】回覆：排程\n週四可以。\n（pheme 回你寄的信 #200000；不用回）","rule":"wake:owner-mail-main","target":"main","lane":null,"thread":"atlas#t-67e42e","peer_thread":null,"hop":null,"note":null,"batch":true,"class":null,"base_tier":null,"btcc_msg_id":"200001","tg_message_id":null,"decided_by":"new","wake_target":"main_after_step:batch","wake_urgency":"ordered"}
+{"ts":"2026-12-13T23:56:01.297Z","event":"item-4-v1","source":"mesh","from":"pheme","text":"因為：Atlas 正在等排程\n週四可以。","rule":"wake:owner","target":"main","lane":null,"thread":"atlas#t-67e42e","peer_thread":"atlas#t-67e42e","hop":null,"note":"thread atlas#t-67e42e belongs to main","class":null,"base_tier":null,"btcc_msg_id":"230002","tg_message_id":null,"decided_by":"new","wake_target":"main_now","wake_urgency":"interrupt"}
+```
+
+A · `tg/lanes/state.jsonl`
+
+```jsonl
+{"ts":"2026-12-13T23:55:36.179Z","rec":"event","id":"item-3-v1","state":"open","obligations":[{"state":"open","kind":"main","level":"handed","owner":"main","id":"main-mxmi4prn-1"},{"state":"waived","kind":"joey","level":"line","by":"peer notice","id":"joey-mxmi4prn-2"}],"peer_reply":"none","peer_message_id":"200001","onsen_items":[{"onsen_item_id":"3","onsen_version":1,"kind":"mail","from":"pheme","mail_id":"200001","deadline":"2026-12-14T23:55:36.158596Z","route_note":"分流：已交主線，併批（隨下一批處理）"}],"class":"peer","owner":"main","outcome":"normal","thread":"atlas#t-67e42e","lane":null,"from":"pheme","text":"【回信】回覆：排程\n週四可以。\n（pheme 回你寄的信 #200000；不用回）"}
+{"ts":"2026-12-13T23:56:01.298Z","rec":"event","id":"item-4-v1","state":"open","obligations":[{"state":"open","kind":"main","level":"handed","owner":"main","id":"main-mxmi595e-3"},{"state":"waived","kind":"joey","level":"line","by":"peer notice","id":"joey-mxmi595e-4"}],"peer_reply":"none","peer_message_id":"230002","onsen_items":[{"onsen_item_id":"4","onsen_version":1,"kind":"call","from":"pheme","route_note":"分流：已交主線（由主線處理這段對話）"}],"call_id":"1","class":"peer","owner":"main","outcome":"normal","thread":"atlas#t-67e42e","lane":null,"from":"pheme","text":"因為：Atlas 正在等排程\n週四可以。"}
+```
