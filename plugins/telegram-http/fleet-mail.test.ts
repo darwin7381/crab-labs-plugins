@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { FLEET_INSTRUCTIONS, FLEET_TOOLS, feedPath, handleFleetRpc, takeAfterSend, type FleetDeps } from './fleet-mail.ts'
+import { FLEET_INSTRUCTIONS, FLEET_TOOLS, feedPath, callInboxTool, handleFleetRpc, takeAfterSend, type FleetDeps } from './fleet-mail.ts'
 import { FLEET_TEXT } from './fleet-text.ts'
 
 function deps(over: Partial<FleetDeps> = {}) {
@@ -18,22 +18,25 @@ const tool = (name: string, args: any = {}) => rpc('tools/call', { name, argumen
 const out = (r: any) => r.result.content[0].text as string
 
 describe('fleet MCP server', () => {
-  test('mail body deadline reaches the mailbox when earlier or missing, preserving an earlier field and quoted examples', async () => {
-    const { d, btccCalls } = deps()
-    const start = Date.now()
-    const send = (body: string, deadline?: string) => handleFleetRpc(tool('send_mail', { to: 'eve', title: 'by 00:00', body, deadline }), d)
-    await send('20 分鐘內交稿', '6')
-    await send('within 1h')
-    await send('within 1h', '0.25')
-    await send('> within 1h\n「20 分鐘內」')
-    const end = Date.now()
-    for (const [index, minutes] of [[0, 20], [1, 60]] as const) {
-      const due = Date.parse(btccCalls[index].body.deadline)
-      expect(due).toBeGreaterThanOrEqual(start + minutes * 60_000)
-      expect(due).toBeLessThanOrEqual(end + minutes * 60_000)
-    }
-    expect(btccCalls[2].body.deadline).toBe(0.25)
-    expect(btccCalls[3].body.deadline).toBeUndefined()
+  test('the sender sees what was parsed and the wire deadline stays as requested', async () => {
+    const posted: any[] = []
+    const { d } = deps({ btcc: async (_m, _p, body) => {
+      posted.push(body)
+      return { status: 200, json: { stored: true, id: 7001, created_at: '2026-12-09T02:00:00Z' } }
+    } })
+    const send = async (body: string, deadline?: string) => (await callInboxTool('send_to_agent', {
+      line: 'mail', to: 'eve', title: 'by 00:00', ask: '確認', text: body, deadline,
+    }, d, false)).content[0].text
+    const old = process.env.LANES_TZ
+    try {
+      process.env.LANES_TZ = 'Asia/Taipei'
+      expect(await send('請 20 分鐘內交稿', '6')).toContain('讀到期限 10:20（來自「20 分鐘內」）')
+      expect(await send('within 1h')).toContain('讀到期限 11:00（來自「within 1h」）')
+      expect(await send('within 1h', '0.25')).toContain('讀到期限 11:00')
+      expect(await send('> within 1h\n「20 分鐘內」')).not.toContain('讀到期限')
+      expect(await send('過去 5 分鐘內 BTC 跌了 3%')).not.toContain('讀到期限')
+      expect(posted.map(x => x.deadline)).toEqual([6, undefined, 0.25, undefined, undefined])
+    } finally { if (old === undefined) delete process.env.LANES_TZ; else process.env.LANES_TZ = old }
   })
   test('instructions are the main text, verbatim, and fit the 2048-char budget', async () => {
     const r = await handleFleetRpc(rpc('initialize', { protocolVersion: '2025-06-18' }), deps().d)

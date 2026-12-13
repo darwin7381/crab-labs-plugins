@@ -2134,7 +2134,8 @@ function wakeItemOf(ev: InEvent, cfg: RouterCfg): WakeItem {
   const kind = sent ?? sourceKindOf({ source: ev.source, from: ev.from }, ev, { alertSenders: cfg.alert_senders ?? [], roster: kindRoster })
   const sub = ev.mail_call ? 'call_reply' : ev.source === 'mail' ? (ev.kind === 'mail_decision' ? 'decision' : ev.kind === 'mail_due' ? 'due' : String(ev.kind ?? '')) : undefined
   return { kind, ...(ev.urgency ? { urgency: ev.urgency } : {}), ...(ev.no_reply ? { no_reply: true } : {}), sender: ev.from, ...(sub ? { sub } : {}),
-    ...(ev.mail_timing?.read_by ? { deadline: ev.mail_timing.read_by } : {}),
+    // Only an explicit field can lead a main batch. Body timing governs the reader and decision cards.
+    ...(ev.deadline ? { deadline: ev.deadline } : {}),
     ...(ev.source === 'mesh' && ev.verified !== true ? { unverified: true } : {}),
     refs: { event_id: ev.id, ...(ev.thread ? { thread: ev.thread } : {}), ...(ev.reply_to_id ? { reply_to: ev.reply_to_id } : {}),
       ...(ev.btcc_msg_id ? { btcc_msg_id: ev.btcc_msg_id } : {}), ...(ev.meta?.run_id ? { run_id: String(ev.meta.run_id) } : {}) } }

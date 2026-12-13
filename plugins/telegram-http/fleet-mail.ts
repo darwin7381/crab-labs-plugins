@@ -403,9 +403,8 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const title = String(args.title ?? '').trim()
       const body = String(args.body ?? '').trim()
       if (!to || !title || !body) return text('send_mail: to、title、body 都要填', true)
-      const { deadline } = mailTiming({ body, deadline: hoursOrIso(args.deadline), sender_tz: process.env.LANES_TZ || 'Asia/Taipei' }, Date.now())
       const r = await deps.btcc('POST', '/api/mesh/mail/send', {
-        to, title, body, deadline, no_reply: args.no_reply === true,
+        to, title, body, deadline: hoursOrIso(args.deadline), no_reply: args.no_reply === true,
         ...(deps.mailCallReply ? { reply_to_id: deps.mailCallReply.reply_to_id, refs: { conversation: deps.mailCallReply.conversation } } : {}),
         ...(args.ask ? { ask: String(args.ask).trim() } : {}),
         ...(args.op ? { op: String(args.op) } : {}),
@@ -413,7 +412,10 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       if (r.status !== 200) return text(`沒有寄出：${errText(r)}`, true)
       const j = r.json
       // WO-164 point 7 (Chiron 15:56Z): the recipient's state when the mail's answer carries it (onsen-inbox.ts recipientNote; nothing for other states)
-      const opNote = (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender)
+      const zone = process.env.LANES_TZ || 'Asia/Taipei'
+      const parsed = mailTiming({ body, sent_at: j.sent_at ?? j.created_at, sender_tz: zone }, Date.now()).body_deadline
+      const read = parsed ? `讀到期限 ${new Date(parsed.at).toLocaleTimeString('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' })}（來自「${parsed.phrase}」）。` : ''
+      const opNote = read + (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender)
       if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。它一小時內會知道有信；讀了沒用 mail_sent 查。${opNote}`)
       if (j.delivered) return text(`${to} 的信箱還沒開，這封照舊直接送進它的 session（#${j.id}）。${opNote}`)
       return text(`#${j.id} 記下了，但送不到 ${to}：${j.detail ?? '?'}`, true)

@@ -294,6 +294,10 @@ test('mail body deadline on an opened letter caps a later card and wakes the mai
   await call(w, 'mailbox_open', { id: id + 2 })
   await call(w, 'mailbox_card', { id: id + 2, card: { ...card, deadline: '0.1' } })
   expect(mailCalls.at(-1).args.card.deadline).toBe('0.1')
+  mails.set(id + 3, { ...letter, id: id + 3, body: '我 5 分鐘後回報' })
+  await call(w, 'mailbox_open', { id: id + 3 })
+  await call(w, 'mailbox_card', { id: id + 3, card: { ...card, deadline: later } })
+  expect(mailCalls.at(-1).args.card.deadline).toBe(later)
   await call(w, 'mailbox_card', { id, card: { ...card, deadline: later } })
   await call(w, 'receipt', { outcome: 'done', happened: '讀信', did: '附卡', promised: '無', needs_main: '#206210' })
   await end(w)
@@ -309,6 +313,9 @@ test('mail body deadline on an opened letter caps a later card and wakes the mai
   mails.set(id + 1, { ...letter, id: id + 1, card: undefined, deadline: null })
   await callInboxTool('mailbox_card', { id: id + 1, card, default_deadline_h: 1 }, deps, false)
   expect(mails.get(id + 1)!.card.deadline).toBe(iso(sent + 15 * 60_000))
+  mails.set(id + 4, { ...letter, id: id + 4, body: '過去 5 分鐘內 BTC 跌了 3%', card: undefined })
+  await callInboxTool('mailbox_card', { id: id + 4, card, default_deadline_h: 1 }, deps, false)
+  expect(mails.get(id + 4)!.card.deadline).toBe(later)
 }, 40000)
 
 // ------------------------------------------------------------------ 四: a critical alert's run
