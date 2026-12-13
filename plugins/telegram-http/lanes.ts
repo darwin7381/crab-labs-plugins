@@ -920,7 +920,8 @@ function threadById(id: string): Thread | undefined {
   // owner with it lets the next sweep persist both new bodies together.
   if (saved.value.lane && saved.value.lane !== 'main') laneById(saved.value.lane)
   if (saved.sent) (S.thread_sent ??= {})[id] ??= saved.sent
-  if (saved.indexedKey) (S.thread_keys ??= {})[saved.indexedKey] ??= id
+  if (saved.indexedKey && saved.value.state !== 'closed' && !saved.value.alias_of && archive.threadKey(saved.indexedKey) === id)
+    (S.thread_keys ??= {})[saved.indexedKey] ??= id
   return saved.value
 }
 function threadMetadata(id: string) { return (S?.threads && stateView(S.threads, id, threadViewFields)) ?? archive?.thread(id) }

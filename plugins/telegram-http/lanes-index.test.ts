@@ -190,3 +190,58 @@ test('compaction backs up the source and retains the newest lane and thread inde
     expect(rebuilt.read('w0')?.runs).toBe(3)
   } finally { rebuilt.close() }
 })
+
+function sharedKey() {
+  const dir = mkdtempSync(join(tmpdir(), 'archived-key-'))
+  dirs.push(dir)
+  const archive = new LaneArchive(dir), key = 'ticket\u0001K'
+  function save(id: string, thread: string, state: 'open' | 'closed') {
+    const lane: Lane = { id, thread, kind: 'worker', n: 1, status: 'idle', created: '2026-12-01', last: '2026-12-02',
+      runs: 1, tokens_in: 0, tokens_out: 0, session_id: id, transcript: '' }
+    const saved: SavedThread = { indexedKey: key, value: { id: thread, lane: id, key_kind: 'ticket', key: 'K',
+      state, peer: null, created: lane.created, last: lane.last, tokens: 0, hops: 0 } }
+    archive.append([lane], new Map([[id, saved]]))
+    return lane
+  }
+  return { archive, dir, key, save }
+}
+
+test('re-archiving A without T1 keeps T1 before T2 through compaction and index rebuild', () => {
+  const { archive, dir, key, save } = sharedKey()
+  try {
+    const a = save('A', 'T1', 'closed')
+    save('B', 'T2', 'open')
+    archive.append([{ ...a, runs: 2 }])
+    expect(archive.threadKey(key)).toBe('T2')
+    expect(archive.compact()).toBe(true)
+    expect(archive.threadKey(key)).toBe('T2')
+    expect(readFileSync(archive.path, 'utf8').trim().split('\n').map(line => JSON.parse(line).archived_thread.value.id))
+      .toEqual(['T1', 'T2'])
+    expect(archive.read('A')?.runs).toBe(2)
+  } finally { archive.close() }
+  rmSync(join(dir, 'lanes-archive-index.sqlite'))
+  const boot = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
+    import { lanesInit, threadKeyKind, __threadByKey } from './lanes.ts'
+    const dir = process.env.LANES_DIR
+    lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log() {} })
+    // A direct read of a closed thread must not claim the key in live state.
+    console.log(threadKeyKind('T1'), __threadByKey('ticket', 'K')?.id)
+    process.exit(0)
+  `], { cwd: import.meta.dir, env: { ...process.env, LANES_DIR: dir, HOME: dir, LANES_WAKE_DECIDE: '*', GENESIS_LOGOS_URL: '' } })
+  expect(boot.stderr.toString()).toBe('')
+  expect(boot.stdout.toString().trim()).toBe('ticket T2')
+})
+
+test('key lookup prefers the newest non-closed thread even in an already reordered archive', () => {
+  const { archive, key, save } = sharedKey()
+  try {
+    save('B', 'T2', 'open')
+    save('C', 'T3', 'open')
+    save('A', 'T1', 'closed')
+    expect(archive.threadKey(key)).toBe('T3')
+    save('C', 'T3', 'closed')
+    expect(archive.threadKey(key)).toBe('T2')
+    save('B', 'T2', 'closed')
+    expect(archive.threadKey(key)).toBe('T2')
+  } finally { archive.close() }
+})
