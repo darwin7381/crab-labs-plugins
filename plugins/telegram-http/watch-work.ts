@@ -1,19 +1,26 @@
 import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, extname, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { redact } from './duty-officer.ts'
 import { featureOn } from './onsen-accepts.ts'
 import { parseLedgerLine } from './lanes-digest.ts'
 import { readOpenTasks, taskListId } from './lanes-open-work.ts'
-import { lastGenuineAssistantFile } from './liveness.ts'
+import { readContext, type ContextSample } from './watch-context.ts'
+import { WatchTranscript, type Compactions } from './watch-transcript.ts'
+import type { Observation } from './screen-status.ts'
 import { HEARTBEAT_MS } from './onsen-observation.ts'
 import { linesBack } from './transcript-lines.ts'
-import { callUsage } from './transcript-usage.ts'
 
 type Start = 'startup' | 'resume' | 'clear' | 'compact'
 type Commitment = { id: string; who: string; what: string; due: string | null }
-export type Work = {
+export type ContextWork = ContextSample & {
+  compactions: Compactions | null; session_start_by: string | null
+}
+export type SessionWork = ContextWork & {
   model: string | null; context_tokens: number | null; session_started_at: string | null; session_start: Start | null
+}
+export type Work = SessionWork & {
   focus: string | null; tasks: { in_progress: string[]; open: number } | null; commitments: Commitment[]
 }
 
@@ -81,35 +88,51 @@ class Commitments {
 
 export class WatchWork {
   private commitments = new Commitments()
-  private cached?: { at: number; work: Work }
+  private main = new WatchTranscript()
+  private lanes = new Map<string, WatchTranscript>()
+  private cached?: { at: number; sid: string | null; work: Work }
 
   constructor(private lanesDir: string, private transcripts: string, private registration: () => Registration | null,
-    private session: () => string | null, private hookTaskList: (sid: string) => string | undefined) {}
+    private session: () => string | null, private hookTaskList: (sid: string) => string | undefined,
+    private contextDir = join(homedir(), '.claude', 'quota-live')) {}
 
   read(now = Date.now()): Work {
-    if (this.cached && now - this.cached.at < HEARTBEAT_MS) return this.cached.work
     const reg = this.registration()
     const sid = reg?.session_id || this.session()
+    if (this.cached && this.cached.sid === sid && now - this.cached.at < HEARTBEAT_MS) return this.cached.work
     const hookPath = reg?.transcript_path
     const path = sid && fileId(sid) ? (hookPath && basename(hookPath) === sid + '.jsonl' ? hookPath : join(this.transcripts, sid + '.jsonl')) : null
-    const msg = path ? lastGenuineAssistantFile(path, r => !r.isSidechain && !r.agentId && (!r.sessionId || r.sessionId === sid) &&
-      (!r.querySource || r.querySource === 'repl_main_thread'))?.message : null
-    const u = msg?.usage
-    const inputs = [u?.input_tokens, u?.cache_read_input_tokens, u?.cache_creation_input_tokens].filter(v => v !== undefined)
     const work: Work = {
-      model: typeof msg?.model === 'string' ? redact(msg.model.trim()) || null : null,
-      context_tokens: inputs.length && inputs.every(v => Number.isSafeInteger(v) && v! >= 0) ? callUsage(u).in : null,
+      ...this.main.read(path, sid, true), ...readContext(this.contextDir, sid), session_start_by: null,
       session_started_at: reg?.source === 'adopt' ? null : reg?.session_started_at ?? null,
       session_start: isStart(reg?.source) ? reg.source : null,
       focus: focus(this.lanesDir),
       tasks: tasks(sid, (sid && this.hookTaskList(sid)) || reg?.task_list_id, now),
       commitments: this.commitments.read(join(this.lanesDir, 'ledger.jsonl')),
     }
-    this.cached = { at: now, work }
+    this.cached = { at: now, sid, work }
     return work
   }
 
-  publish(observation: { work?: Work }, setting: string | undefined, agent: string, accepted = false): void {
+  sessions(observation: Observation, lanePath: (id: string) => string | null): void {
+    const active = new Set<string>()
+    for (const session of observation.sessions) {
+      if (session.kind === 'main') {
+        const { focus, tasks, commitments, ...work } = this.read()
+        session.work = work
+      } else {
+        active.add(session.id)
+        let reader = this.lanes.get(session.id)
+        if (!reader) this.lanes.set(session.id, reader = new WatchTranscript())
+        const path = lanePath(session.id), sid = path && basename(path, extname(path))
+        session.work = { ...reader.read(path, sid, false), ...readContext(this.contextDir, sid),
+          session_start: null, session_started_at: null, session_start_by: null }
+      }
+    }
+    for (const id of this.lanes.keys()) if (!active.has(id)) this.lanes.delete(id)
+  }
+
+  publish(observation: Pick<Observation, 'work'>, setting: string | undefined, agent: string, accepted = false): void {
     if (featureOn(accepted, setting, agent)) observation.work = this.read()
     else delete observation.work
   }

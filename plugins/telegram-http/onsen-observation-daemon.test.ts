@@ -77,7 +77,10 @@ test('ONSEN_OBSERVATION: the observation /healthz shows goes to Onsen at start, 
   for (const daemon of [adam, bea]) {
     const h: any = await fetch(`http://127.0.0.1:${daemon.port}/healthz`).then(r => r.json())
     expect(h.work).toMatchObject({ model: null, focus: null, tasks: null, commitments: [] })
-    if (daemon === bea) expect(of('bea')[0]!.body.work).toEqual(h.work)
+    if (daemon === bea) {
+      const { context_limit, context_pct, context_at, compactions, session_start_by, ...beforeContext } = h.work
+      expect(of('bea')[0]!.body.work).toEqual(beforeContext)
+    }
     else expect(first.body).not.toHaveProperty('work')
   }
   const exc = join(bea.ws, '.lanes', 'run', 'screen-exceptions.jsonl')

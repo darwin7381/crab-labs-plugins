@@ -1,11 +1,15 @@
 import { expect, test } from 'bun:test'
-import { appendFileSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, openSync, writeSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { ObservationAccepts } from './onsen-accepts.ts'
+import { programRecord } from './screen-status.ts'
 import { Journal } from './lanes-state.ts'
 import { WatchWork } from './watch-work.ts'
 
 const dir = () => mkdtempSync(join(tmpdir(), 'watch-work-'))
+const noContext = { context_limit: null, context_pct: null, context_at: null, session_start_by: null }
+const noCompactions = { count: 0, last_at: null, last_trigger: null, last_pre_tokens: null, last_post_tokens: null }
 const start = '2026-12-11T15:00:00.000Z'
 const now = Date.parse(start)
 const jsonl = (rows: object[]) => rows.map(row => JSON.stringify(row)).join('\n') + '\n'
@@ -35,7 +39,7 @@ test('work uses the registered transcript and the Stop task list, including the 
     console.log(JSON.stringify(w.read(${now})))
   `], { cwd: import.meta.dir, env: { ...process.env, HOME: root, REG: JSON.stringify(reg) } })
   expect(result.exitCode).toBe(0)
-  expect(JSON.parse(result.stdout.toString())).toEqual({ model: 'claude-sonnet-4-5', context_tokens: 8931, session_started_at: start, session_start: 'clear',
+  expect(JSON.parse(result.stdout.toString())).toEqual({ ...noContext, compactions: noCompactions, model: 'claude-sonnet-4-5', context_tokens: 8931, session_started_at: start, session_start: 'clear',
     focus: '盤後對帳\n通知 de***@example.com', tasks: { in_progress: ['核對報表', '通知 de***@example.com', '字'.repeat(120)], open: 5 },
     commitments: [{ id: 'cm-desk', who: 'nestor', what: '交付盤後摘要', due: '2026-12-11T16:00:00.000Z' }] })
   const work = new WatchWork(root, root, () => null, () => 'main-one', () => undefined)
@@ -88,7 +92,57 @@ test('unreadable sources are explicit and observation bytes are identical whenev
     expect(JSON.stringify(obs)).toBe(before)
   }
   work.publish(obs, 'nestor', 'nestor')
-  expect(obs.work).toEqual({ model: null, context_tokens: null, session_started_at: null, session_start: null, focus: null, tasks: null, commitments: [] })
+  expect(obs.work).toEqual({ ...noContext, compactions: null, model: null, context_tokens: null, session_started_at: null, session_start: null, focus: null, tasks: null, commitments: [] })
   work.publish(obs, '0', 'nestor')
   expect(JSON.stringify(obs)).toBe(before)
+})
+
+test('context reads only this session’s top-level sample, carries decimals, and keeps a legacy wire byte-for-byte', () => {
+  const root = dir(), sid = 'desk', path = join(root, sid + '.json')
+  const work = new WatchWork(root, root, () => ({ session_id: sid }), () => null, () => undefined, root)
+  const sample = { session_id: 'other', context_used_pct: 82.5, context_at: start, context_window_size: 1_000_000 }
+  writeFileSync(path, JSON.stringify(sample))
+  expect(work.read(now)).toMatchObject(noContext)
+  writeFileSync(path, JSON.stringify({ session_id: sid, nested: sample, comment: '", "context_used_pct": 72' }))
+  expect(work.read(now + 15_000)).toMatchObject(noContext)
+  // This unrelated key is a sentinel only, never an account-usage value.
+  writeFileSync(path, JSON.stringify({ ...sample, session_id: sid, seven_day_pct: null }))
+  const full = work.read(now + 30_000)
+  expect(full).toMatchObject({ context_limit: 1_000_000, context_pct: 82.5, context_at: start, compactions: null })
+  const obs = programRecord({ state: 'idle', detail: {} }, { now }).observation
+  const legacy = { model: null, context_tokens: null, session_started_at: null, session_start: null, focus: null, tasks: null, commitments: [] }
+  const accepts = new ObservationAccepts()
+  accepts.replace(['work'])
+  const before = JSON.stringify({ ...obs, work: legacy })
+  obs.work = full
+  work.sessions(obs, () => null)
+  expect(JSON.stringify(accepts.forWire(obs))).toBe(before)
+  accepts.replace(['work', 'work.context'])
+  expect(accepts.forWire(obs).sessions[0]?.work?.context_pct).toBe(82.5)
+  for (const bytes of [JSON.stringify(obs), JSON.stringify(accepts.forWire(obs))]) expect(bytes).not.toContain('seven_day_pct')
+})
+
+test('compact boundaries fold only complete appended bytes and are scoped to each transcript and inode', () => {
+  const root = dir(), sid = 'desk', path = join(root, sid + '.jsonl'), lane = join(root, 'lane-sid.jsonl')
+  const b = (n: number, trigger: string, sessionId = sid) => ({ type: 'system', subtype: 'compact_boundary', sessionId,
+    timestamp: new Date(now + n).toISOString(), compactMetadata: { trigger, preTokens: 968224 + n, postTokens: 19401 + n } })
+  const first = jsonl([b(1, 'auto'), b(2, 'manual')])
+  writeFileSync(path, first)
+  writeFileSync(lane, jsonl([b(9, 'manual', 'lane-sid')]))
+  const work = new WatchWork(root, root, () => ({ session_id: sid }), () => null, () => undefined, root)
+  expect(work.read(now).compactions).toMatchObject({ count: 2, last_trigger: 'manual' })
+  // In-place replacement of a consumed row stands in for a read counter: rescanning it would lose one boundary.
+  const fd = openSync(path, 'r+')
+  try { writeSync(fd, first.replace('compact_boundary', 'ignored_boundary'), 0, 'utf8') } finally { closeSync(fd) }
+  appendFileSync(path, JSON.stringify(b(3, 'auto')))
+  expect(work.read(now + 15_000).compactions?.count).toBe(2)
+  appendFileSync(path, '\n' + jsonl([b(4, 'manual', 'other'), { ...b(5, 'auto'), isSidechain: true }]))
+  expect(work.read(now + 30_000).compactions).toEqual({ count: 3, last_at: new Date(now + 3).toISOString(),
+    last_trigger: 'auto', last_pre_tokens: 968227, last_post_tokens: 19404 })
+  const obs = programRecord({ state: 'busy', detail: { lanes: [{ id: 'desk.fork.1' }] } }, { now }).observation
+  work.sessions(obs, () => lane)
+  expect(obs.sessions.map(s => s.work?.compactions?.count)).toEqual([3, 1])
+  renameSync(path, path + '.previous')
+  writeFileSync(path, '')
+  expect(work.read(Date.now() + 30_000).compactions).toEqual(noCompactions)
 })

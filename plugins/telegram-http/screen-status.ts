@@ -16,7 +16,7 @@
 //
 // statusOf (onsen-status.ts) stays exactly as it is: it is still computed, it is the trigger (its change makes the screen be looked at at once), the
 // fallback (no verdict) and the side every verdict is compared with (JevJudge's exception log).
-import type { Work } from './watch-work.ts'
+import type { ContextWork, SessionWork, Work } from './watch-work.ts'
 import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -455,12 +455,12 @@ export type BlockerReason = 'permission' | 'input_required' | 'usage_limit' | 'd
 export type Blocker = { id: string; reason: BlockerReason; since: string; until: string | null; menu_kind: Exclude<VerdictMenu, 'none'> | null; assignee: string | null
   /** WO-176: the open Action for this menu when the daemon knows it (RecordFacts.actionFor), else null (Onsen matches it itself) */
   action_id: string | null; summary: string }
-export type ObsSession = { id: string; kind: 'main' | 'lane'; thread_id: string | null; activity: 'idle' | 'running' | 'paused' | 'stuck' | 'unknown'
+export type ObsSession = { work?: SessionWork; id: string; kind: 'main' | 'lane'; thread_id: string | null; activity: 'idle' | 'running' | 'paused' | 'stuck' | 'unknown'
   activity_since: string | null; turn: TurnFact | null; doing: { kind: 'thinking' | 'tool' | 'compacting' | 'waiting_subagents'; tool: string | null; since: string } | null
   blockers: Blocker[]; last_turn: LastTurn | null }
 export type JobActivity = { id: string; kind: 'job'; for?: string; description: string; started_at: string; last_activity_at: string
   state: 'running' | 'stopped' | 'finished'; result?: string | null; parent?: string; depth?: number }
-export type Observation = { capabilities?: string[]; work?: Work; verdict?: Verdict | null; connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
+export type Observation = { capabilities?: string[]; work?: Omit<Work, keyof ContextWork> & Partial<ContextWork>; verdict?: Verdict | null; connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
   main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null; agent_details?: (AgentActivity | JobActivity)[] } | null
   queue: ObservationQueue; last_activity_at: string | null; reported_at: string
   evidence: { source: 'classifier' | 'runtime'; confidence: number | null } }

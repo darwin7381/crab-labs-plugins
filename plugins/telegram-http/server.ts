@@ -4345,6 +4345,7 @@ function watchHook(b: any): void {
   if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
 }
 function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
+  watchWork.sessions(r.observation, id => childrenView.transcriptFor(id))
   watchWork.publish(r.observation, liveSetting('ONSEN_WORK'), ONSEN_AGENT, watchAccepts.has('work'))
   if (watchAccepts.has('capabilities')) r.observation.capabilities = ['peek']
   const now = f.now ?? Date.now(), sid = f.session_id ?? ''
