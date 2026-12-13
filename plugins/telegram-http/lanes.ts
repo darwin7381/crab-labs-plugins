@@ -3292,14 +3292,16 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
   const base = { rule: r.id }
   const batch = r.batch ? { batch: true } : {}                          // WO-164: a mail on the main's thread rides the next delivery
   let closed: Decision | undefined
+  let gated = false
   if (meshCall(ev)) {
     const id = ev.tkey?.thread ?? threadOwnerFor(ev)?.thread ?? ev.thread
     const t = id ? threadById(id) : undefined
     const laneClosed = t?.state === 'closed' || (t?.lane && laneSummary(t.lane)?.status === 'closed')
     if (t && (!t.peer || t.peer === ev.from) && (t.stopped || laneClosed)) {
-      const gated = t.stopped && !laneClosed
-      const target = ev.urgency === 'silent' || ev.no_reply ? 'ledger' : 'main'
-      closed = { rule: 'closed-thread', target, thread: t.id, note: `already stopped: routed to ${target}` }
+      // A retired lane still forwards its non-silent results, including no_reply.
+      gated = !!t.stopped && !laneClosed
+      const target = ev.urgency === 'silent' || (gated && ev.no_reply) ? 'ledger' : 'main'
+      closed = { rule: 'closed-thread', target, thread: t.id, note: `${gated ? 'already stopped' : 'lane closed'}: routed to ${target}` }
       if (gated && target === 'main') {
         // Older state has no flag. Its event journal records the stop and any call already handed to the main.
         const handed = t.stop_call_handed ?? events.rows(e => e.thread === t.id && (e.stop || (t.stopped_at && e.created >= t.stopped_at))
@@ -3307,7 +3309,7 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
         if (!t.stop_call_handed) { t.stop_call_handed = true; saveState() }
         return handed ? { ...closed, batch: true, note: '已交主線，併批' } : closed
       }
-      if (target === 'main' && r.to !== 'ledger') return closed
+      if (target === 'main' && !ev.no_reply && r.to !== 'ledger') return closed
     }
   }
   switch (closed ? 'ledger' : r.to) {
@@ -3339,7 +3341,7 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
       const thread = closed?.thread ?? o?.thread ?? ev.thread ?? null
       // Record the FYI before delivery so it stays in the activity list and the recipient owes no reply.
       const record = recordInbound(ev, { owner: closed?.target === 'main' ? 'main' : 'router', lane: o && o.owner !== 'main' ? o.owner : null, thread,
-        fields: closed?.target === 'ledger' ? { stopped_delivery: stoppedDelivery(ev) } : o ? { answers: o.owner } : {} })
+        fields: gated && closed?.target === 'ledger' ? { stopped_delivery: stoppedDelivery(ev) } : o ? { answers: o.owner } : {} })
       ledger({ lane: 'router', thread, event: ev.id, kind: 'fyi',
         text: `${ev.from}${o ? `（回覆 ${o.owner} 的提問）` : ''}：${ev.text.slice(0, 300)}`,
         refs: { btcc_msg_id: ev.btcc_msg_id ?? null, ...(o ? { answers: o.owner } : {}) } })

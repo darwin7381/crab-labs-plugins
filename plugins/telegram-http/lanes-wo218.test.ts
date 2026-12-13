@@ -150,13 +150,13 @@ test('WO-227: after the first wake, later calls on the stopped thread share one 
   } finally { delete process.env.LANES_WAKE_DECIDE }
 })
 
-test('a quiet answer to a closed lane waits for the digest, assignments still go to the main', async () => {
+test('a peer answer to a closed lane’s call goes to the main', async () => {
   const { reply_to_id, thread } = laneCall(2, 'closed')
   const ev = answer('closed', { reply_to_id })
   const route = await L.routeEvent(ev)
-  expect(route).toMatchObject({ target: 'ledger', rule: 'closed-thread', thread })
+  expect(route).toMatchObject({ target: 'main', rule: 'closed-thread', thread })
   expect(route.batch).toBeUndefined()
-  expect(items(ev.id)).toHaveLength(0)
+  expect(items(ev.id)).toHaveLength(1)
   expect(L.__events().mainObs(ev.id)).toEqual([])
   state.threads[thread].stopped = 'hop limit'   // a lane explicitly closed after a previous stop
   for (const id of ['closed assignment', 'closed follow-up']) {
@@ -164,7 +164,7 @@ test('a quiet answer to a closed lane waits for the digest, assignments still go
     expect(next).toMatchObject({ target: 'main', thread })
     expect(next.batch).toBeUndefined()
   }
-  expect(await L.routeEvent(answer('closed result', { reply_to_id }))).toMatchObject({ target: 'ledger', thread })
+  expect(await L.routeEvent(answer('closed result', { reply_to_id }))).toMatchObject({ target: 'main', thread })
   state.outbound[reply_to_id].thread = null
   const later = answer('closed-fresh-thread', { reply_to_id, thread: 'eve#t-de03' })
   expect(await L.routeEvent(later)).toMatchObject({ target: 'main', thread: later.thread })
@@ -172,18 +172,19 @@ test('a quiet answer to a closed lane waits for the digest, assignments still go
   expect(state.outbound[reply_to_id].thread).toBeNull()
 })
 
-test('quiet deliveries on stopped or closed threads ride the next wake once, even with a full digest', async () => {
+test('quiet deliveries on stopped threads ride the next wake once, even with a full digest', async () => {
   const pid = process.pid
   await L.__mainEvent({ event: 'Stop', pid })
   const start = offers.length
   for (let i = 0; i < 10; i++) L.__events().open('busy-' + i, { owner: 'router', class: 'peer', text: '其他消息', obligations: [] })
   const { thread } = laneCall(5, 'idle')
   state.threads[thread].stopped = 'hop 7 > limit 6'
-  const closed = laneCall(6, 'closed')
+  const stopped = laneCall(6, 'idle')
+  state.threads[stopped.thread].stopped = 'budget'
   const quiet = [
     answer('mesh-34511', { thread, btcc_msg_id: '34511', text: '交件\n核對完成' }),
     answer('quiet-result', { thread, btcc_msg_id: '34512', no_reply: false, urgency: 'silent', text: '報告'.repeat(500) }),
-    answer('closed-reply', { reply_to_id: closed.reply_to_id, btcc_msg_id: '34513' }),
+    answer('budget-reply', { reply_to_id: stopped.reply_to_id, btcc_msg_id: '34513' }),
   ]
   process.env.LANES_WAKE_DECIDE = 'adam'
   try {
@@ -235,4 +236,24 @@ test('a silent notice quoting the main’s call stays in the ledger and gives th
   expect(await L.routeEvent(ev)).toMatchObject({ rule: 'mesh-no-reply', target: 'ledger' })
   expect(L.__events().get(ev.id)).toMatchObject({ owner: 'router', answers: 'main', obligations: [] })
   expect(items(ev.id)).toHaveLength(0)
+})
+
+for (const close of ['mail rotation', 'lane_close']) test(close + ' forwards the full no_reply answer without a peer obligation', async () => {
+  const { lane, thread, reply_to_id } = laneCall(close === 'mail rotation' ? 7 : 8, 'idle')
+  if (close === 'mail rotation') {
+    state.mail_lane = lane
+    Object.assign(state.lanes[lane], { kind: 'mail', last_fresh: 1_000_000 })
+    await L.routeEvent(answer('rotate', { from: 'fleet-watchdog', line: 'mail', wake: 'mail' }))
+    expect(state.lanes[lane].rotated?.where).toBe('event')
+  } else await L.callMainTool('lane_close', { lane_id: lane }, 'mcp-main')
+  expect(state.lanes[lane].status).toBe('closed')
+  expect(state.threads[thread].stopped).toBeUndefined()
+  const ev = answer('complete result ' + close + '詳細內容'.repeat(60), { reply_to_id })
+  expect(await L.routeEvent(ev)).toMatchObject({ rule: 'closed-thread', target: 'main', thread })
+  expect(items(ev.id)[0].notif.params.content).toContain(ev.text)
+  expect(L.__events().mainObs(ev.id)).toEqual([])
+  expect(L.__events().get(ev.id)?.stopped_delivery).toBeUndefined()
+  const silent = answer('silent ' + close, { reply_to_id, urgency: 'silent' })
+  expect((await L.routeEvent(silent)).target).toBe('ledger')
+  expect(L.__events().get(silent.id)?.stopped_delivery).toBeUndefined()
 })
