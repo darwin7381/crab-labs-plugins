@@ -48,14 +48,14 @@ export function* journalLines(fd: number, from = 0, end = fstatSync(fd).size, in
       const tail = buf.subarray(lo, nl)
       const text = parts.length ? Buffer.concat([...parts, tail]).toString() : tail.toString()
       const next = pos + nl + 1
-      yield { start, next, text }
+      yield { start, next, text, terminated: true }
       start = next; parts = []; lo = nl + 1
       nl = buf.indexOf(10, lo)
     }
     if (lo < n) parts.push(Buffer.from(buf.subarray(lo, n)))
     pos += n
   }
-  if (includeFinal && parts.length) yield { start, next: end, text: Buffer.concat(parts).toString() }
+  if (includeFinal && parts.length) yield { start, next: end, text: Buffer.concat(parts).toString(), terminated: false }
 }
 
 export function* fileLines(path: string, includeFinal = false) {
