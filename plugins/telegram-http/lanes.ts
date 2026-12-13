@@ -37,7 +37,7 @@ import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } f
 import { LaneArchive, type LaneSummary, type SavedThread } from './lanes-archive.ts'
 import { laneHistory, prepareLaneHistory } from './lanes-history.ts'
 import { journalLimit, journalNames, rotateJournal, fileLines } from './journal-files.ts'
-import { laneViewFields, packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
+import { StateRowFile, laneViewFields, packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
 import {
   BOUNDARY_WARN_LINES, blockFactsOn, blockedFacts, blockedLine, blockedReceiptRefusal, bashWritesPath, boundaryCard, boundaryCardOn, boundaryReminder, isSuccess,
@@ -887,6 +887,7 @@ type PeerFlood = { bucket: number; bucket_at: number; usage: Array<[number, numb
 type PeerHold = { peer: string; since: string; until: number | null; reason: string; by: string; count: number; first?: string; last?: string; samples: string[] }
 const threadViewFields = ['id', 'lane', 'peer', 'state', 'stopped', 'stopped_at', 'key_kind', 'key', 'alias_of', 'title_v'] as const
 let S: State
+let rowFile: StateRowFile | undefined
 let archive: LaneArchive | undefined
 let archiveTimer: ReturnType<typeof setInterval> | undefined
 // An addressed lane or thread becomes mutable again. Lists and passive views use
@@ -990,6 +991,8 @@ function archiveOldLanes(): void {
 }
 const statePath = () => join(LANES_DIR, 'state.json')
 function loadState(): void {
+  rowFile?.close()
+  rowFile = undefined
   archive?.close()
   archive = existsSync(join(LANES_DIR,'lanes-archive.jsonl')) ? new LaneArchive(LANES_DIR) : undefined
   S = readJson<State>(statePath(), null as unknown as State) ?? ({} as State)
@@ -998,11 +1001,17 @@ function loadState(): void {
   rebuildKeyIndex()
   // Restored JSON has no external references yet. Newly created and addressed
   // rows retain their normal object identity for the lifetime of the daemon.
-  S.lanes = packStateRows(S.lanes, laneViewFields)
-  S.threads = packStateRows(S.threads, threadViewFields)
-  S.outbound = packStateRows(S.outbound)
-  if (S.inbound) S.inbound = packStateRows(S.inbound)
-  if (S.thread_sent) S.thread_sent = packStateRows(S.thread_sent)
+  if (Object.keys(S.lanes).length >= 256 || Object.keys(S.threads).length >= 256) {
+    let file: StateRowFile | undefined
+    try {
+      file = new StateRowFile(join(LANES_DIR, 'run'))
+      const lanes = packStateRows(S.lanes, file, laneViewFields), threads = packStateRows(S.threads, file, threadViewFields)
+      const outbound = packStateRows(S.outbound, file), inbound = S.inbound && packStateRows(S.inbound, file)
+      const sent = S.thread_sent && packStateRows(S.thread_sent, file)
+      Object.assign(S, { lanes, threads, outbound, inbound, thread_sent: sent })
+      rowFile = file
+    } catch (e) { file?.close(); D.log('warn', `lanes: keeping decoded state after cache initialization failed: ${e}`) }
+  }
 }
 function saveState(): void {
   if (threadSink) { try { syncThreads() } catch (e) { D.log('warn', `lanes: thread sync: ${e}`) } }     // WO-164: what changed goes to Onsen (the spool)

@@ -2,12 +2,14 @@ import { expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
+import { StateRowFile, packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
 
 test('inactive state copies to the next snapshot, while nested edits and replacements keep their identity', () => {
   const source = Object.fromEntries(Array.from({ length: 300 }, (_, n) => ['key-' + n, { n, memory: { text: '記錄🙂' } }]))
   const fields = ['n'] as const
-  const rows = packStateRows(source, fields)
+  const dir = mkdtempSync(join(tmpdir(), 'state-row-snapshot-'))
+  const backing = new StateRowFile(dir)
+  const rows = packStateRows(source, backing, fields)
   expect(stateView(rows, 'key-0', fields)).toEqual({ n: 0 })
   expect(peekStateRow(rows, 'key-0')).toEqual(source['key-0'])
   expect([...viewStateRows(rows, fields)]).toHaveLength(300)
@@ -22,7 +24,6 @@ test('inactive state copies to the next snapshot, while nested edits and replace
   expect(rows['key-2']).toBe(replacement)
   expect(Object.keys(rows)).toHaveLength(299)
   expect('key-1' in rows).toBe(false)
-  const dir = mkdtempSync(join(tmpdir(), 'state-row-snapshot-'))
   try {
     const file = join(dir, 'state.json')
     writeLaneState(file, { rows, flag: 1 })
@@ -31,5 +32,5 @@ test('inactive state copies to the next snapshot, while nested edits and replace
     expect(saved.rows['key-0'].memory.text).toBe('記錄🙂改動')
     expect(saved.rows['key-2']).toEqual(replacement)
     expect(saved.rows['key-299']).toEqual(source['key-299'])
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { backing.close(); rmSync(dir, { recursive: true, force: true }) }
 })
