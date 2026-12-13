@@ -46,11 +46,14 @@ const resultText = (result: Awaited<ReturnType<MainModelControl['command']>>) =>
 const kept = (value: string) => expect.stringMatching(new RegExp('^已記下：' + esc(value) + '（開起來就用）。直接換沒成功（.+），沒替它重開。$'))
 const restarted = (value: string) => expect.stringMatching(new RegExp('^直接換沒成功（.+），已強制重開：開起來就用 ' + esc(value) + '$'))
 
+// Exercise the waiting notice even when the first pane capture takes more
+// than one 10 ms polling interval under load.
+const offlineWaitMs = 100
 for (const state of ['unregistered', 'dead registration', 'shell'] as const) {
   test(`an offline model selection sets or clears the override with one receipt (${state})`, async () => {
     const registry = new Registry({ dir: '', workspace: '/workspace', transcripts: () => null, connected: () => false, alive: () => false })
     registry.files = () => ({ entries: [{ sessionId: 'main', pid: 101, kind: 'interactive', cwd: '/workspace', status: 'idle' }], bad: [], unsettled: new Set() })
-    const f = setup(undefined, undefined, 5)
+    const f = setup(undefined, undefined, offlineWaitMs)
     if (state === 'shell') f.ctx.pane = { ...idle, cmd: 'zsh' }
     else if (state === 'dead registration') {
       const main = registry.lookupModelMain('main', new Set([101]))
@@ -79,7 +82,7 @@ test('disconnection or a new PID during the first capture can still save the sel
         return idle
       }
       return { ...idle, cmd: 'zsh' }
-    }, undefined, 5)
+    }, undefined, offlineWaitMs)
     f.messages.push(resultText(await f.ctl.command('/model haiku', async text => { f.messages.push(text) })))
     expect(f.messages).toEqual([away('haiku'), remembered('haiku')])
     expect(f.keys).toEqual([])
