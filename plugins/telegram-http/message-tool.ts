@@ -2,6 +2,7 @@ import { closeSync, fstatSync, mkdirSync, openSync, readFileSync } from 'node:fs
 import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import type { InboxItem } from './onsen-items.ts'
+import { laneHistory } from './lanes-history.ts'
 import { linesBack } from './transcript-lines.ts'
 
 export const MESSAGE_TOOL = {
@@ -114,10 +115,14 @@ export class MessageTool {
     }
   }
 
+  private *ledgerRows(id: string, handoff = false) {
+    try { yield* laneHistory(this.lanesDir).sync('ledger').messages(id, handoff) } catch {}
+  }
+
   private handoff(id: string): Message | null {
     const bodies: string[] = []
     let first: any
-    for (const row of matchingRows(join(this.lanesDir, 'ledger.jsonl'), id)) {
+    for (const row of this.ledgerRows(id, true)) {
       if (row.kind !== 'escalation' || row.refs?.handoff !== id || typeof row.text !== 'string') continue
       const prefix = '〔' + id + '〕'
       bodies.push(row.text.startsWith(prefix) ? row.text.slice(prefix.length) : row.text)
@@ -157,7 +162,7 @@ export class MessageTool {
       }
     }
     // The exact id of a send lives in refs. An old preview at the writer's cap is never passed off as a complete message.
-    for (const r of matchingRows(join(this.lanesDir, 'ledger.jsonl'), ref.number)) {
+    for (const r of this.ledgerRows(ref.number)) {
       if (ref.line && hits.has(ref.line)) break
       if (r.kind !== 'action' || r.refs?.delivered === false || reference(r.refs?.btcc_msg_id)?.number !== ref.number) continue
       const m = /^(send_to_agent\((?:mail|call)\)|mailbox_reply|reply_agent\((?:mail|call)\)) → ([^：（\s]+)(?:（hop \d+）)?：([\s\S]*)$/.exec(r.text)

@@ -12,6 +12,7 @@
 // Each row then becomes a phase-2 item (the fields a sender writes: kind, urgency as the sender would fill it, no_reply, sender, refs) and a state (member,
 // main_offered, owner, gate, worker_topics), and decideWake answers. Usage:
 //   bun tools/wake-replay.ts --since 2026-11-24T00:00:00Z --out <dir>
+import { fileLines, journalFiles } from '../journal-files.ts'
 import { readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync, statSync } from 'fs'
 import { homedir } from 'os'
 import { join, basename } from 'path'
@@ -55,12 +56,12 @@ function agents(): Agent[] {
   const root = join(HOME, 'cc-workspaces')
   for (const d of readdirSync(root)) {
     const ws = join(root, d)
-    if (!existsSync(join(ws, '.lanes', 'routing.jsonl'))) continue
+    if (!journalFiles(join(ws, '.lanes', 'routing.jsonl')).length) continue
     if (d.startsWith('claude-lab-')) continue                                   // the test benches (their records are reset by the tests)
     out.push({ name: d.replace(/^claude-/, ''), ws, stateDir: join(ws, '.telegram-state') })
   }
   const sonn = join(HOME, '.claude', 'workspace-telegram')
-  if (existsSync(join(sonn, '.lanes', 'routing.jsonl'))) out.push({ name: 'sonn', ws: sonn, stateDir: join(HOME, '.claude', 'channels', 'telegram') })
+  if (journalFiles(join(sonn, '.lanes', 'routing.jsonl')).length) out.push({ name: 'sonn', ws: sonn, stateDir: join(HOME, '.claude', 'channels', 'telegram') })
   return out
 }
 
@@ -100,7 +101,12 @@ const perAgent: Record<string, { route: number; hand: number; onsen: number }> =
 
 for (const a of agents()) {
   if (ONLY.length && !ONLY.includes(a.name)) continue
-  const route = jsonl(join(a.ws, '.lanes', 'routing.jsonl')).filter(r => ms(r.ts) >= ms(SINCE))
+  const route: J[] = []
+  for (const file of journalFiles(join(a.ws, '.lanes', 'routing.jsonl'))) {
+    for (const { text } of fileLines(file, true)) {
+      try { const r = JSON.parse(text); if (ms(r.ts) >= ms(SINCE)) route.push(r) } catch {}
+    }
+  }
   const journal = jsonl(join(a.stateDir, 'lanes', 'state.jsonl'))
   const spool = [...jsonl(join(a.stateDir, 'onsen', 'spool.1.jsonl')), ...jsonl(join(a.stateDir, 'onsen', 'spool.jsonl'))]
   const lanes = (() => { try { return JSON.parse(readFileSync(join(a.ws, '.lanes', 'state.json'), 'utf8')).lanes ?? {} } catch { return {} } })()
