@@ -50,3 +50,22 @@ test('an unfinished append waits for its newline and a replacement retracts obso
     expect(h.sync('lanes').lastFresh('old')).toBe(777)
   } finally { h.close() }
 })
+
+test('an edited batch item in a rotated segment wins over more than a page of newer mentions', () => {
+  const root = dir(), path = join(root, 'ledger.jsonl'), h = new LaneHistory(root)
+  const id = 'item-82-v1', text = '完整內容'.repeat(400) + '末尾'
+  const row = (text: string, refs = {}) => JSON.stringify({ ts: '2026-12-10T00:00:00Z', kind: 'fyi', lane: 'router', text, refs }) + '\n'
+  try {
+    const original = row('old', { record: id, summary_item: id })
+    writeFileSync(path, original)
+    rotateJournal(path, 0, 1)
+    const newer = row(text, { settles: id, summary_item: id }) + row('mention ' + id).repeat(41)
+    writeFileSync(path, newer)
+    const q = { text: id }
+    const answer = queryLedger(h.sync('ledger').lookup(), q, Date.now())
+    expect(answer).toBe(queryLedger(original + newer, q, Date.now()))
+    expect(answer).toContain('符合 1 筆')
+    expect(answer).toContain(text)
+    expect(answer).not.toContain('mention')
+  } finally { h.close() }
+})
