@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { KeptWatches, type WatchNotice } from './watch-keep.ts'
@@ -38,7 +38,7 @@ test('exit reports the last twelve lines, both streams and the exit code, withou
   expect(JSON.stringify(kept.list())).not.toContain('location')
   expect(statSync(file).mode & 0o777).toBe(0o600)
   expect(await until(() => notices.length === 1, 3_000)).toBe(true)
-  expect(readFileSync(join(dir, 'location'), 'utf8').trim()).toBe(dir)
+  expect(realpathSync(readFileSync(join(dir, 'location'), 'utf8').trim())).toBe(realpathSync(dir))
   expect(notices[0].id).toBe(job.id)
   expect(notices[0].text).toContain('exit code 7')
   expect(notices[0].text.split('\n').slice(-12)).toEqual([...Array.from({ length: 11 }, (_, i) => String(i + 15)), 'unset'])
