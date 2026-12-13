@@ -84,12 +84,14 @@ test('lanes off: delivered (after the message), in_session when written into the
   expect(await until(() => statuses('adam').length > 0, 10000)).toBe(true)
   expect(statuses('adam')[0]).toMatchObject({ state: 'offline', detail: { reason: 'no_registration' }, idem_key: expect.stringMatching(/^tg:adam:st:\d+:offline$/) })
   expect('last_activity_at' in statuses('adam')[0]).toBe(true)
+  expect(statuses('adam')[0].detail.counts).toMatchObject({ agents: null, shells: null, pending: 0 })
   // no session: the message is parked (delivered, not seen)
   api.push(dm(JOEY, 5001, '還沒有人在'))
   expect(await until(() => states(5001).includes('delivered'), 10000)).toBe(true)
   // 1.59.0: the message's own record is the bridge's (a connector records no Telegram message of its own): no order to check here
   await Bun.sleep(300)
   expect(states(5001)).toEqual(['delivered'])
+  expect(await until(() => statuses('adam').some(s => s.detail?.counts?.pending === 1))).toBe(true)
   // the main registers (Claude Code's registry file): it holds no stream here yet: offline not_connected
   const main = Bun.spawn(['sleep', '600']); procs.push(main)
   const mainStart = osProcStart(main.pid)

@@ -79,7 +79,7 @@ import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
 import { MESSAGE_TOOL, MessageTool } from './message-tool.ts'
 import { WatchStarts } from './watch-starts.ts'
 import { WatchWork } from './watch-work.ts'
-import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
+import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, withWatchCounts, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
 import { queueOrigin, type QueueSender } from './onsen-queue.ts'
 import { SESSION_START_WITH_CONTEXT, type MainEvent } from './lanes-main.ts'
@@ -4791,7 +4791,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     updateWatchVerdict(r, f)
     const setting = liveSetting('ONSEN_VERDICT')
     publishVerdict(r, localVerdict, watchAccepts.allows('verdict', setting, ONSEN_AGENT))   // unset: sent when the server lists it; 1 / a list: sent; 0: never
-    const pub = r.view
+    const pub = withWatchCounts(r.view, r.observation, childrenView.read())
     if (takeMode?.active) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.held() })
     localWatchRecord = r
     lastView = pub; lastObservation = watchAccepts.forWire(r.observation, Lanes.mainGenRow() !== null)

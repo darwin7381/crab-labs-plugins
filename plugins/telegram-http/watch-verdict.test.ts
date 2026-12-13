@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { programRecord } from './screen-status.ts'
 import { StatusFacts } from './onsen-status.ts'
-import { bashWait, menuOf, publishVerdict, WatchHistory, watchSettings, watchVerdict, type VerdictFacts } from './watch-verdict.ts'
+import { bashWait, menuOf, publishVerdict, WatchHistory, watchSettings, watchVerdict, withWatchCounts, type VerdictFacts } from './watch-verdict.ts'
 
 const now = Date.parse('2026-12-11T16:00:00Z'), past = now - 360_000, iso = (t: number) => new Date(t).toISOString()
 function facts(state: 'busy' | 'idle' | 'waiting' = 'busy', detail = {}): VerdictFacts {
@@ -106,6 +106,23 @@ test('read the main transcript tail, including matching failed tool results whil
   const f = facts(); f.history = new WatchHistory().read(path, 'sid')
   expect(watchVerdict(f, now)?.evidence).toBe('Read ×3')
   expect(JSON.stringify(f.history)).not.toContain('private')
+})
+
+test('status counts change independently of the state, without copying row descriptions or queue previews', () => {
+  const f = facts('idle'), writes: any[] = []
+  const status = new StatusFacts({ agent: 'me', sink: r => writes.push(r), now: () => now, heartbeatMs: 0 })
+  const send = () => status.update(withWatchCounts(f.view, f.observation, f.children))
+  f.observation.background = { agents: 23, shells: 4, monitors: 2, tasks: 6, agent_details: [{ description: 'private', last_activity_at: null }] }
+  f.observation.queue = { pending: 8, unread_by_member: 1, items: [{ at: iso(now), kind: 'peer', from: 'eve', preview: 'private' }] }
+  f.children!.running_jobs = 2
+  send(); send()
+  expect(writes).toHaveLength(1)
+  expect(writes[0].detail.counts).toEqual({ agents: 23, shells: 4, monitors: 2, tasks: 6, jobs: 2, pending: 8, unread_by_member: 1 })
+  f.observation.queue.pending = 0
+  send()
+  expect(writes[1].detail.counts.pending).toBe(0)
+  expect(JSON.stringify(writes)).not.toContain('private')
+  status.stop()
 })
 
 test('wire switch off preserves both legacy payloads byte for byte; switching on alone sends a changed status', () => {

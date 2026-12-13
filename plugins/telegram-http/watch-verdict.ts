@@ -218,6 +218,18 @@ export function menuOf(v: StatusView, o: Observation): string | null {
   return blocker?.menu_kind ?? null
 }
 
+/** /status/batch stores detail with each sample. Keep counts independent of
+ * capped agent rows, queue previews and negotiated observation extensions. */
+export function withWatchCounts(view: StatusView, o: Observation, children: ChildrenView | null): StatusView {
+  const bg = o.background
+  const agents = bg?.agents ?? (children && !children.truncated
+    ? children.children.filter(c => c.kind === 'subagent' && c.state === 'running').length : null)
+  const shells = bg?.shells ?? (children?.shells_scanning || children?.shells_history_limited ? null : children?.running_shells ?? null)
+  const counts = { agents, shells, monitors: bg?.monitors ?? null, tasks: bg?.tasks ?? null, jobs: children?.running_jobs ?? null,
+    pending: o.queue.pending, unread_by_member: o.queue.unread_by_member }
+  return { ...view, detail: { ...view.detail, counts } }
+}
+
 export function publishVerdict(record: { view: StatusView; observation: Observation }, verdict: Verdict | null, enabled: boolean) {
   if (enabled) {
     record.view = { ...record.view, verdict }
