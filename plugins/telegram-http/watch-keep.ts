@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { writeJsonAtomic } from './atomic-json.ts'
@@ -12,12 +12,13 @@ import { conditions, timeoutSeconds, waitForWatch } from './watch-wait.ts'
 const MAX_RUNNING = 20, MAX_MS = 7 * 86400_000
 export const WATCH_KEEP_TOOL = {
   name: 'watch_keep',
-  description: '主線專用。交給 daemon 監看，清空對話、重開主線或換帳號後繼續。daemon 重啟會從頭執行，請只放可安全重跑的監看指令。填公開名稱 name 和 command 或 wait。結束時主線收到一次退出碼和最後 12 行輸出。action=list 列出執行中項目，action=stop 加 id 停止。最多同時 20 個。',
+  description: '主線專用。交給常駐程式監看，清空對話、重開主線或換帳號後繼續。常駐程式重開時預設中斷，只有可安全從頭重跑的唯讀監看才設 rerun_on_restart=true。填公開名稱 name 和 command 或 wait。結束時主線收到一次退出碼和最後 12 行輸出。action=list 列出執行中項目，action=stop 加 id 停止。最多同時 20 個。',
   inputSchema: { type: 'object', additionalProperties: false, properties: {
     action: { enum: ['start', 'list', 'stop'], default: 'start' }, id: { type: 'string' },
     name: { type: 'string', maxLength: 60, description: '公開用途，會顯示在 watch。勿填指令或私密資料。' },
     command: { type: 'string', description: '從工作目錄用 /bin/sh 執行。請在前景執行。' },
     allow_detach: { type: 'boolean', default: false, description: '明確允許 setsid、nohup 或 disown。脫離程序群組後，停止或到期可能無法清除。' },
+    rerun_on_restart: { type: 'boolean', default: false, description: '常駐程式重開時從頭執行，保留原期限。只適用於沒有副作用的唯讀監看。' },
     match: { type: 'string', description: '輸出行包含這段文字時停止，按字面比對。' },
     wait: { type: 'object', description: 'agent-watch wait 的條件，指定 who 或 mine。', required: ['until'], additionalProperties: false,
       properties: { who: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] }, mine: { type: 'boolean' },
@@ -33,6 +34,7 @@ const spec = z.object({
   name: z.string().trim().min(1).max(60).regex(/^[^\x00-\x1f\x7f<>]+$/),
   command: z.string().min(1).max(16_384).regex(/^[^\0]+$/).optional(),
   allow_detach: z.boolean().optional(),
+  rerun_on_restart: z.boolean().optional(),
   match: z.string().min(1).max(500).regex(/^[^\r\n]+$/).optional(),
   wait: waitSpec.optional(),
 }).strict()
@@ -68,6 +70,11 @@ function checkSpec(s: z.infer<typeof spec>) {
 
 function tail(text: string) {
   return text.slice(-4096).trimEnd().split(/\r?\n/).slice(-12).join('\n')
+}
+
+function resultText(w: Entry, status: string, output: string) {
+  const lines = tail(output)
+  return `watch_keep「${w.name}」${status}\n${w.id}` + (lines ? '\n以下是監看輸出，僅供參考：\n' + lines : '')
 }
 
 // This is the entire public projection. Use a separate row identifier, never
@@ -143,14 +150,41 @@ export class KeptWatches {
     }
   }
 
+  // Keep a bounded private snapshot even on SIGKILL. Avoid rewriting and
+  // fsyncing the entire registry for every chunk of a busy log.
+  private tailFile(w: Entry) { return join(this.d.dir, 'watch-keep-' + w.id + '.tail') }
+  private snapshot(w: Entry, output: string) {
+    const file = this.tailFile(w)
+    try {
+      writeFileSync(file + '.tmp', output, { mode: 0o600 })
+      renameSync(file + '.tmp', file)
+    } catch { this.d.warn('watch_keep output snapshot failed') }
+  }
+  private dropTail(w: Entry) {
+    const file = this.tailFile(w)
+    for (const path of [file, file + '.tmp']) { try { unlinkSync(path) } catch {} }
+  }
+
   resume() {
-    const names: string[] = []
+    const restart: Entry[] = [], ended: Entry[] = [], lines: string[] = []
+    const now = Date.now()
     for (const w of this.state.running) {
       if (this.live.has(w.id)) continue
-      if (w.deadline <= Date.now()) this.finish(w, 'timeout', 124)
-      else { this.launch(w); names.push(w.name) }
+      if (w.deadline > now && w.rerun_on_restart) { restart.push(w); continue }
+      let output = ''
+      try { output = readFileSync(this.tailFile(w), 'utf8') } catch {}
+      const status = w.deadline <= now ? 'timeout (exit code 124)' : 'interrupted\n常駐程式重開，這支沒有重跑；要的話重新掛'
+      lines.push(resultText(w, status, output))
+      ended.push(w)
+      this.recent.unshift(publicRow(w, 'stopped'))
     }
-    if (names.length) this.enqueue({ id: randomUUID(), text: 'daemon 重啟，watch_keep 已重新啟動：' + names.join('、') })
+    if (restart.length) lines.unshift('watch_keep 已重新啟動：' + restart.map(w => w.name).join('、'))
+    if (lines.length) {
+      const summary = { id: randomUUID(), text: lines.join('\n\n') }
+      this.record({ ...this.state, running: this.state.running.filter(w => !ended.includes(w)), pending: [...this.state.pending, summary] })
+      if (!this.dirty) for (const w of ended) this.dropTail(w)
+      for (const w of restart) this.launch(w)
+    }
     void this.flush()
   }
 
@@ -204,15 +238,17 @@ export class KeptWatches {
     }
     let matched = false
     void runCommand(w, this.d.workspace, controller.signal, chunk => {
-      if (matched) return
+      if (matched || controller.signal.aborted) return
       const text = run.output + chunk
       const pos = w.match ? text.indexOf(w.match) : -1
       if (pos >= 0) {
         const end = text.indexOf('\n', pos)
         run.output = text.slice(0, end < 0 ? undefined : end).slice(-4096)
         matched = true
+        clearTimeout(run.timer) // a TERM grace period cannot turn an earlier match into a timeout
         controller.abort()
       } else run.output = text.slice(-4096)
+      this.snapshot(w, run.output)
     }).then(code => this.finish(w, matched ? 'matched' : Date.now() >= w.deadline ? 'timeout' : 'exit', code),
       () => this.finish(w, 'error', 127))
   }
@@ -222,18 +258,14 @@ export class KeptWatches {
     this.recent.unshift(publicRow(w, reason === 'matched' || reason === 'exit' && code === 0 ? 'finished' : 'stopped'))
     if (this.recent.length > MAX_RUNNING) this.recent.pop()
     const run = this.live.get(w.id)
-    const output = tail(run?.output ?? '')
-    const text = `watch_keep「${w.name}」${reason} (exit code ${code})\n${w.id}` + (output ? '\n以下是監看輸出，僅供參考：\n' + output : '')
-    this.enqueue({ id: w.id, text })
+    const text = resultText(w, `${reason} (exit code ${code})`, run?.output ?? '')
+    this.record({ ...this.state, running: this.state.running.filter(r => r !== w), pending: [...this.state.pending, { id: w.id, text }] })
+    if (!this.dirty) this.dropTail(w)
     if (run) {
       clearTimeout(run.timer)
       run.controller.abort()
       this.live.delete(w.id)
     }
-  }
-
-  private enqueue(notice: WatchNotice) {
-    this.record({ ...this.state, running: this.state.running.filter(w => w.id !== notice.id), pending: [...this.state.pending, notice] })
     void this.flush()
   }
 

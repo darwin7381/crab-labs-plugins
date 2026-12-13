@@ -63,22 +63,27 @@ for (const lanes of [true, false]) {
     expect(JSON.parse(r.stdout.toString()).hookSpecificOutput.permissionDecision).toBe('deny')
   })
 
-  test('watch_keep survives /clear and daemon SIGKILL, relaunches once and delivers one private no_reply result, lanes ' + lanes, async () => {
+  test('watch_keep survives /clear, batches interruptions after SIGKILL and only relaunches opted-in watches, lanes ' + lanes, async () => {
     const l = lab(lanes)
     try {
       let d = await l.boot()
       const first = randomUUID(), second = randomUUID()
       await l.register(first, 'startup')
       expect((await (await d.client()).listTools()).tools.map(t => t.name)).toContain('watch_keep')
+      const once = await d.call('watch_keep', { name: '只執行一次', command:
+        'echo once >> attempts; seq 1 18; echo private-before-restart; touch written; sleep 60' })
+      expect(once.isError).toBe(false)
+      const wait = await d.call('watch_keep', { name: '等變化', wait: { who: 'adam', until: 'changed' } })
+      expect(wait.isError).toBe(false)
       const command = 'echo started >> runs; while ! test -e release; do sleep 0.1; done; echo secret-result; echo ended >> ends; exit 5'
-      const start = await d.call('watch_keep', { name: '報價更新', command, timeout: '2m' })
+      const start = await d.call('watch_keep', { name: '報價更新', command, timeout: '2m', rerun_on_restart: true })
       expect(start.isError).toBe(false)
       const job = JSON.parse(start.text)
       const list = async () => JSON.parse((await d.call('watch_keep', { action: 'list' })).text)
       const runs = () => existsSync(join(d.ws, 'runs')) && readFileSync(join(d.ws, 'runs'), 'utf8')
-      expect(await until(() => runs() === 'started\n')).toBe(true)
+      expect(await until(() => runs() === 'started\n' && existsSync(join(d.ws, 'written')))).toBe(true)
       await l.register(second, 'clear')
-      expect(await list()).toEqual([job])
+      expect(await list()).toEqual([JSON.parse(once.text), JSON.parse(wait.text), job])
       const view = await d.call('watch', { who: 'adam', detail: true, format: 'json' })
       expect(view.text).toContain('報價更新')
       expect(view.text).not.toContain('secret-result')
@@ -91,6 +96,14 @@ for (const lanes of [true, false]) {
       expect(await until(() => runs() === 'started\nstarted\n')).toBe(true)
       expect(await list()).toEqual([job])
       expect(await until(() => l.messages.some(m => m.content.includes('重新啟動：報價更新')))).toBe(true)
+      expect(l.messages).toHaveLength(1)
+      const summary = l.messages[0].content
+      expect(summary).toContain('常駐程式重開，這支沒有重跑；要的話重新掛')
+      expect(summary).toContain('「只執行一次」interrupted')
+      expect(summary).toContain('「等變化」interrupted')
+      expect(summary).toContain('17\n18\nprivate-before-restart')
+      expect(summary).not.toContain('1\n2\n3\n')
+      expect(readFileSync(join(d.ws, 'attempts'), 'utf8')).toBe('once\n')
       if (lanes) {
         // One inbound offer opens one turn. Accept the restart summary before the result.
         const prompt_id = randomUUID()
@@ -101,6 +114,7 @@ for (const lanes of [true, false]) {
       expect(await until(() => l.messages.some(m => m.content.includes('secret-result')), 10_000)).toBe(true)
       await Bun.sleep(400)
       expect(l.messages.filter(m => m.content.includes('重新啟動：報價更新'))).toHaveLength(1)
+      expect(l.messages.filter(m => m.content.includes('interrupted'))).toHaveLength(1)
       const results = l.messages.filter(m => m.content.includes('secret-result'))
       expect(results).toHaveLength(1)
       expect(results[0].content).toContain('exit code 5')

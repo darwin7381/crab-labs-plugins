@@ -164,7 +164,7 @@ Use `{"action":"list"}` for running watches and `{"action":"stop","id":"<returne
 
 Stopping a command sends SIGTERM to its process group, then SIGKILL to any survivors after five seconds. Keep commands in the foreground. Commands or scripts that detach themselves can escape cleanup on stop, timeout or restart. Command text containing `setsid`, `nohup` or `disown` requires explicit `"allow_detach":true`. The check cannot see inside scripts.
 
-`/clear`, TUI restarts and account switches leave these watches running. After a daemon restart the connector starts each unexpired watch again from the beginning, keeps the original deadline and tells the main which watches restarted. Choose commands that are safe to rerun. The private registry lives in `watch-keep.json` in the daemon state directory.
+`/clear`, TUI restarts and account switches leave these watches running. After a daemon restart, the main gets one summary including the last output of interrupted watches. By default commands and waits end as `interrupted`. Use `"rerun_on_restart":true` only for read-only watches that can safely start over. Those watches keep their original deadlines and are listed in the same summary. The daemon stores the private registry in `watch-keep.json` and the latest command output in a bounded `watch-keep-<id>.tail` file in its state directory.
 
 ## Observability
 
