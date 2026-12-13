@@ -22,10 +22,11 @@ export type WatchRequest = { who?: string | string[]; member?: string; mine?: bo
   since?: string; only?: 'problems'; changed?: boolean; limit?: number; format?: 'text' | 'json' }
 export const WATCH_TOOL = {
   name: 'watch',
-  description: '點名一位或多位成員看現況，沒填名字就看自己這一區。mine 看自己交辦的工作。detail 列出分身、佇列和工作，minutes 看指定成員或短代號最近的步驟。交辦之後可在背景跑 `agent-watch wait <名字> --until done,stuck`，完成、卡住或離線時會叫醒你。只等離線用 offline[:秒]（預設 90 秒沒回報）。shell 指令 agent-watch 用法同這個工具，加 --json 給程式讀。',
+  description: '點名一位或多位成員看現況，沒填名字就看自己這一區。mine 看自己交辦的工作。detail 列出分身、佇列和工作，minutes 看指定成員或短代號最近的步驟。指定 who 或 mine 後可用 until 等候，也可在背景跑 `agent-watch wait <名字> --until done,stuck`，完成、卡住或離線時會叫醒你。context[:PCT] 等脈絡用量達門檻（預設 80%），compacted 等下一次壓縮，refused 等模型拒絕回覆。stuck 也包含模型拒絕。只等離線用 offline[:秒]（預設 90 秒沒回報）。shell 指令 agent-watch 用法同這個工具，加 --json 給程式讀。',
   inputSchema: { type: 'object', additionalProperties: false, properties: {
     who: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1 }], description: '成員代號、顯示名稱或暱稱，可一次指定多位' },
     member: { type: 'string', description: 'who 的單一名稱別名' }, mine: { type: 'boolean' }, detail: { type: 'boolean' },
+    until: { type: 'string', description: '等候條件，可用逗號並列' }, timeout: { type: 'string', description: '等候長度，例如 20m' },
     target: { type: 'string', description: '搭配 minutes，填 main、原始 ID、大師#2 或 #2' }, minutes: { type: 'integer', minimum: 1, maximum: MAX_MINUTES },
     since: { type: 'string', description: '一位成員的狀態變化，填 ISO 時間或 2h' }, only: { enum: ['problems'] },
     changed: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, default: 40 }, format: { enum: ['text','json'] },
@@ -52,6 +53,7 @@ function sinceTime(s: unknown, now: number): string {
   throw new WatchError('since 請填含時區的 ISO 時間或 2h。')
 }
 export function parseWatch(args: Record<string, unknown>, now: number): WatchRequest {
+  if ('until' in args || 'timeout' in args) throw new WatchError('等候條件請用 watch wait。')
   for (const key of Object.keys(args)) if (!Object.hasOwn(WATCH_TOOL.inputSchema.properties,key)) throw new WatchError(JSON.stringify(key) + ' 不是參數。')
   const r = { ...args } as WatchRequest
   if (r.member !== undefined && (!validName(r.member) || r.who !== undefined)) throw new WatchError('member 請填一個名字，與 who 擇一使用。')
@@ -377,7 +379,17 @@ export class Watch {
     return { ...out, code: s.unknown.length ? 3 : 0 }
   }
   async call(args: Record<string,unknown>, caller = 'cli'): Promise<string> {
-    try { const out = await this.reply(args,caller); return args.format === 'json' ? JSON.stringify(out.json) : out.text }
+    try {
+      if ('until' in args || 'timeout' in args) {
+        const { until, timeout, ...scope } = args
+        if (typeof until !== 'string' || timeout !== undefined && typeof timeout !== 'string') throw new WatchError('等候請填 until 和選用的 timeout。')
+        if (Object.keys(scope).some(k => !['who','member','mine'].includes(k))) throw new WatchError('等候請指定成員或 mine。')
+        const { waitForWatch, timeoutSeconds } = await import('./watch-wait.ts')
+        return (await waitForWatch(this, scope, until, timeoutSeconds(timeout ?? null))).text
+      }
+      const out = await this.reply(args,caller)
+      return args.format === 'json' ? JSON.stringify(out.json) : out.text
+    }
     catch (err) { return err instanceof WatchError ? err.message : '暫時讀不到這次 watch 的紀錄。' }
   }
   private async peek(who: string, target: string, minutes: number): Promise<Steps | string> {

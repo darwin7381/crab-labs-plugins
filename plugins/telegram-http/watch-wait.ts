@@ -1,19 +1,27 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { hhmmTaipei } from './usage-wall.ts'
 import { Watch, WatchError, parseWatch, type WatchRequest } from './watch-tool.ts'
-import { age, clean, memberLine, rowLine, shellCoverage, unknownLine, type WatchMember, type WatchRow } from './watch-view.ts'
+import { activeRefusal, age, clean, compactChange, contextUsage, memberLine, memberView, watchTime, rowLine, shellCoverage, unknownLine, type WatchMember, type WatchRow } from './watch-view.ts'
 
 const OFFLINE_SECONDS = 90
-export type WaitCondition = { kind: 'done' | 'idle' | 'stuck' | 'offline' | 'changed' | 'quiet'; seconds: number }
+export type WaitCondition = { kind: 'context'; pct: number; seconds?: never }
+  | { kind: 'done' | 'idle' | 'stuck' | 'offline' | 'changed' | 'quiet' | 'refused' | 'compacted'; seconds: number }
+const untilHelp = 'until 請填 done、idle[:秒]、stuck[:秒]、offline[:秒]、changed、quiet:秒、context[:PCT]、compacted 或 refused，可以逗號並列。'
 export function conditions(value: string | null): WaitCondition[] {
   return (value ?? '').split(',').map(word => {
-    const match = /^(done|idle|stuck|offline|changed|quiet)(?::(\d+))?$/.exec(word.trim())
-    if (!match || match[2] && ['done','changed'].includes(match[1]!) || match[1] === 'quiet' && !match[2]) {
-      throw new WatchError('until 請填 done、idle[:秒]、stuck[:秒]、offline[:秒]、changed 或 quiet:秒，可以逗號並列。')
+    const context = /^context(?::(\d+(?:\.\d+)?))?$/.exec(word.trim())
+    if (context) {
+      const pct = Number(context[1] ?? 80)
+      if (pct > 100) throw new WatchError('context 門檻請填 0 到 100 的百分比。')
+      return { kind: 'context', pct }
+    }
+    const match = /^(done|idle|stuck|offline|changed|quiet|compacted|refused)(?::(\d+))?$/.exec(word.trim())
+    if (!match || match[2] && ['done','changed','compacted','refused'].includes(match[1]!) || match[1] === 'quiet' && !match[2]) {
+      throw new WatchError(untilHelp)
     }
     const seconds = Number(match[2] ?? (match[1] === 'stuck' ? 120 : match[1] === 'offline' ? OFFLINE_SECONDS : 0))
     if (!Number.isSafeInteger(seconds)) throw new WatchError('等待秒數超出範圍。')
-    return { kind: match[1] as WaitCondition['kind'], seconds }
+    return { kind: match[1] as Exclude<WaitCondition['kind'], 'context'>, seconds }
   })
 }
 export function timeoutSeconds(value: string | null) {
@@ -32,7 +40,7 @@ function offlineHit(member: string, reported: unknown, now: number): Hit {
     ? `最後回報 ${hhmmTaipei(at)}（${Math.max(0, Math.floor((now - at) / 60_000))} 分前）` : '從未回報' }
 }
 const terminal = (state: string) => ['finished','ended','stopped','done','completed','succeeded','failed','cancelled'].includes(state)
-const idle = (m: WatchMember) => m.state === 'idle' && !m.running && !m.shells && !m.monitors && !m.tasks && !m.shells_scanning
+const idle = (m: WatchMember) => !activeRefusal(m) && m.state === 'idle' && !m.running && !m.shells && !m.monitors && !m.tasks && !m.shells_scanning
   && !m.rows.some(r => ['unknown','running','busy','paused','stuck','walled'].includes(r.state))
 const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.filter(r => r.for ? r.for === self : m.id === self) : m.rows
 
@@ -43,8 +51,17 @@ function mineLines(m: WatchMember, self: string, now: number): string[] {
   return lines
 }
 
+type Session = WatchMember['sessions'][number]
+const contextText = (w: Session['work']) => w.context_pct + '%（' + contextUsage(w) + '，' + watchTime(w.context_at) + '）'
+function compactedText(w: Session['work']) {
+  const c = w.compactions, change = c && compactChange(c)
+  return [c && '第 ' + c.count + ' 次', watchTime(c?.last_at ?? w.session_started_at)].filter(Boolean).join(' ') + (change ? '（' + change + '）' : '')
+}
+const refusedText = (b: Session['blockers'][number]) => '被模型擋下 ' + b.count + ' 次，最近 ' + watchTime(b.last_at)
+
 /** done and changed need an edge since this wait began. A previously finished row cannot wake a new wait. */
-export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, conds: WaitCondition[], now: number, self: string, mine: boolean): Hit | null {
+export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, conds: WaitCondition[], now: number, self: string, mine: boolean,
+  baseline = previous, started = -Infinity): Hit | null {
   const rows = liveRows(m,self,mine)
   const watchingMember = !mine || rows.length > 0
   const reportAge = age(m.reported_at, now)
@@ -54,7 +71,27 @@ export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, 
         (m.state === 'offline' || reportAge === null || reportAge >= silenceSeconds(condition))) return offlineHit(m.id, m.reported_at, now)
     if (m.id !== self && (reportAge === null || reportAge > 60)) continue
     const hit = (row?: WatchRow): Hit => ({ member: m.id, cond: kind, row: row?.id, text: kind === 'done' ? row?.last_text : null })
+    if (watchingMember && (kind === 'refused' || kind === 'stuck')) {
+      const b = activeRefusal(m)
+      if (b) return { member: m.id, cond: 'refused', text: refusedText(b) }
+    }
     switch (kind) {
+      case 'context': {
+        const session = watchingMember && m.sessions.find(s => s.work.context_pct !== null && s.work.context_pct >= condition.pct)
+        if (session) return { member: m.id, cond: kind, text: contextText(session.work) }
+        break
+      }
+      case 'compacted': {
+        if (!watchingMember || !baseline) break
+        for (const session of m.sessions) {
+          const w = session.work, old = baseline.sessions.find(s => s.id === session.id)?.work
+          const grew = w.compactions && old?.compactions && w.compactions.count > old.compactions.count
+          const compactStart = w.session_start === 'compact' && (old?.session_start !== 'compact' || old.session_started_at !== w.session_started_at)
+            && (w.session_started_at ? Date.parse(w.session_started_at) >= started : !!old)
+          if (grew || compactStart) return { member: m.id, cond: kind, text: compactedText(w) }
+        }
+        break
+      }
       case 'done': {
         if (!previous) break
         const row = rows.find(r => r.id && terminal(r.state) && !previous.rows.some(p => p.id === r.id && terminal(p.state)))
@@ -84,7 +121,7 @@ export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, 
 const hitLine = (hit: Hit) => [hit.cond,hit.member + (hit.row ? '／' + hit.row : ''), hit.text].filter(Boolean).join('　')
 type Pause = (ms: number, signal: AbortSignal) => Promise<void>
 const pause: Pause = (ms,signal) => delay(ms,undefined,{signal})
-type Poll = { type: 'poll'; hit?: Hit; fallback?: 'offline' | 'all' } | { type: 'snapshot' | 'final'; members: WatchMember[] }
+type Poll = { type: 'poll'; hit?: Hit; fallback?: 'extensions' | 'offline' | 'all' } | { type: 'snapshot' | 'final'; members: WatchMember[] }
 
 /** Keep the upstream long poll alive across local ticks. Bound the final state read by the same deadline. */
 export async function waitForWatch(watch: Watch, args: Record<string,unknown>, until: string | null, timeout: number,
@@ -98,9 +135,10 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
   signal.throwIfAborted()
   signal.addEventListener('abort',stop,{ once: true })
   try {
-    const latest = new Map<string,WatchMember>()
+    const latest = new Map<string,WatchMember>(), baseline = new Map<string,WatchMember>()
     const check = (m: WatchMember, rules = conds) => {
-      const found = evaluateWait(m,latest.get(m.id),rules,watch.now(),self,mine)
+      const found = evaluateWait(m,latest.get(m.id),rules,watch.now(),self,mine,baseline.get(m.id),started)
+      if (!baseline.has(m.id)) baseline.set(m.id, m)
       latest.set(m.id,m)
       return found && { code: 0, text: hitLine(found) }
     }
@@ -132,7 +170,7 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
     const local = mine || first.members.some(m => m.id === self)
     if (local) { const hit = check(watch.localMember()); if (hit) return hit }
     // Only the upstream wait may decide a remote hit until it reports the endpoint is unavailable.
-    for (const m of first.members) if (m.id !== self) latest.set(m.id,m)
+    for (const m of first.members) if (m.id !== self) { latest.set(m.id,m); baseline.set(m.id,m) }
     let nextLocal = local ? watch.now() + 2000 : Infinity
     const upstream = first.upstream && (remote.length > 0 || mine)
     let nextRemote = upstream ? watch.now() : Infinity
@@ -167,7 +205,10 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       if (mine) q.set('mine','1')
       const response = await watch.d.request!('GET','/v1/watch/wait?' + q,undefined,(seconds+1)*1000,controller.signal)
       if (response?.status === 404) return { type: 'poll', fallback: 'all' }
-      if (response?.status === 400) return { type: 'poll', fallback: wireUntil.includes('offline') ? 'offline' : 'all' }
+      if (response?.status === 400) {
+        const extensions = wireUntil.split(',').some(word => ['context','compacted','refused'].includes(word.trim().split(':')[0]!))
+        return { type: 'poll', fallback: extensions ? 'extensions' : wireUntil.includes('offline') ? 'offline' : 'all' }
+      }
       if (response?.status !== 200) throw new WatchError('無法向 Onsen 等候成員回報。',503)
       const data = response.json?.data ?? response.json, h = data?.hit
       if (!h) return { type: 'poll' }
@@ -182,6 +223,32 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
         const silent = offlineHit(member, h.last_reported_at === undefined ? watched?.reported_at ?? null : h.last_reported_at,
           Number.isFinite(when) ? when : watch.now())
         return { type: 'poll', hit: kind === 'stuck' ? { ...silent, cond: 'stuck', text: '不再回報，' + silent.text } : silent }
+      }
+      const refused = kind === 'refused' || kind === 'stuck' && ['refused', 'model_refused'].includes(h.reason)
+      if (refused || kind === 'context' || kind === 'compacted') {
+        const word = refused ? 'refused' : kind!
+        if (!conds.some(c => c.kind === word || refused && c.kind === 'stuck')) return { type: 'poll' }
+        // An upstream edge can happen entirely between reads. Prefer the safe fields on the hit itself.
+        const hitView = memberView({ id: member, work: h.work ?? h, blockers: h.blockers ?? [h.blocker ?? { ...h, reason: 'model_refused' }] }, watch.now(), false, !!watched?.reduced)
+        const details = (m?: WatchMember) => {
+          const s = m?.sessions.find(s => (!row || s.id === row) && (word === 'refused' ? s.blockers.length
+            : word === 'context' ? s.work.context_pct !== null : !!s.work.compactions || s.work.session_start === 'compact'))
+          if (!s) return null
+          return word === 'refused' ? refusedText(s.blockers[0]!) : word === 'context' ? contextText(s.work) : compactedText(s.work)
+        }
+        let text = details(hitView)
+        if (!text && typeof h.text === 'string') {
+          // Some servers render the hit. Accept only its contract line, never arbitrary transcript text.
+          const clock = '(?:[0-2]\\d:[0-5]\\d|—)', tokens = '(?:\\d+(?:\\.\\d+)?[kM]?|—)'
+          const form = word === 'context' ? '\\d+(?:\\.\\d+)?%（' + tokens + '／' + tokens + '，' + clock + '）'
+            : word === 'compacted' ? '(?:第 \\d+ 次 )?' + clock + '(?:（' + tokens + '→' + tokens + '）)?' : '被模型擋下 \\d+ 次，最近 ' + clock
+          if (new RegExp('^' + form + '$').test(h.text)) text = h.text
+        }
+        if (!text) {
+          const current = await watch.snapshot({ ...query, who: member }, controller.signal).catch(() => null)
+          text = details(current?.members.find(m => m.id === member)) ?? details(watched)
+        }
+        return { type: 'poll', hit: { member, cond: word, text } }
       }
       if (!conds.some(c => c.kind === cond.split(':')[0])) return { type: 'poll' }
       // The server scopes mine to the caller, including a job that began and ended
@@ -222,7 +289,7 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
         }
         // Older rosters may omit a silent member. Its last known report still
         // dates the silence. A disappearing --mine job alone cannot speak for its host.
-        if (localRules.length && offline.length && !mine) {
+        if (localRules.some(c => Number.isFinite(silenceSeconds(c))) && offline.length && !mine) {
           const present = new Set(event.members.map(m => m.id))
           for (const m of latest.values()) if (m.id !== self && !present.has(m.id)) {
             const hit = check(m, offline); if (hit) return hit
@@ -234,9 +301,13 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
       pending = undefined
       if (event.hit) return { code: 0, text: hitLine(event.hit) }
       if (event.fallback) {
-        localRules = event.fallback === 'all' ? conds : offline
-        // Keep the server's done/changed edges when only offline was refused.
-        wireUntil = event.fallback === 'all' ? '' : until!.split(',').filter(c => !c.trim().startsWith('offline')).join(',')
+        if (event.fallback === 'all') { localRules = conds; wireUntil = '' }
+        else {
+          const declined = event.fallback === 'extensions' ? ['context', 'compacted', 'refused'] : ['offline']
+          localRules.push(...(event.fallback === 'offline' ? offline : conds.filter(c => declined.includes(c.kind))))
+          if (conds.some(c => c.kind === 'stuck') && !localRules.some(c => c.kind === 'refused')) localRules.push({ kind: 'refused', seconds: 0 })
+          wireUntil = wireUntil.split(',').filter(word => !declined.includes(word.trim().split(':')[0]!)).join(',')
+        }
         nextRemote = wireUntil ? watch.now() : Infinity
         for (const m of latest.values()) if (m.id !== self) { const hit = check(m, localRules); if (hit) return hit }
         nextSnapshot = nextSnapshotAt()
@@ -244,7 +315,7 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
     }
     // Read at the deadline as well: a completion between polls wins over timeout.
     if (local) { const hit = check(watch.localMember()); if (hit) return hit }
-    if (localRules.length && offline.length) for (const m of latest.values()) if (m.id !== self) {
+    if (localRules.some(c => Number.isFinite(silenceSeconds(c))) && offline.length) for (const m of latest.values()) if (m.id !== self) {
       const hit = check(m, offline); if (hit) return hit
     }
     const lines = [...latest.values()].flatMap(m => {

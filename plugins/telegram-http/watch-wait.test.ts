@@ -350,3 +350,63 @@ test('a scoped mine hit can name work that started and finished between two list
   expect(await waitForWatch(watch,{ mine: true },'done',3)).toEqual({ code: 0, text: 'done　late-runner／j　核對完畢' })
   expect(reads).toBe(1)
 })
+
+const sample = (count: number) => ({ context_pct: 82.5, context_limit: 1_000_000, context_tokens: 820000, context_at: iso(epoch),
+  compactions: { count, last_at: iso(epoch), last_trigger: 'auto', last_pre_tokens: 968224, last_post_tokens: 19401 } })
+const refusal = { reason: 'model_refused', count: 2, since: iso(epoch - 1000), last_at: iso(epoch), category: 'reasoning_extraction' }
+const newHit = {
+  context: 'context　peer　82.5%（820k／1M，16:00）', compacted: 'compacted　peer　第 6 次 16:00（968k→19k）',
+  refused: 'refused　peer　被模型擋下 2 次，最近 16:00',
+}
+
+test('context is the reported percentage; compaction compares against the initial session and a refusal wakes stuck immediately', () => {
+  const view = (work: any, blockers: any[] = [], id = 'main') => memberView({ id: 'peer', reported_at: iso(epoch),
+    sessions: [{ id, kind: id === 'main' ? 'main' : 'lane', work, blockers }] }, epoch, false)
+  const old = view(sample(5)), fresh = view(sample(6))
+  const hit = (m: typeof old, rule: string, previous = old) => evaluateWait(m, previous, conditions(rule), epoch, 'self', false, old, epoch)
+  expect(hit(old, 'context:60')?.text).toBe('82.5%（820k／1M，16:00）')
+  expect(hit(old, 'context:82.5')?.cond).toBe('context')
+  expect(hit(old, 'context:83')).toBeNull()
+  expect(hit(view({ ...sample(5), context_pct: null }), 'context:0')).toBeNull()
+  expect(hit(old, 'compacted')).toBeNull()
+  expect(hit(fresh, 'compacted', fresh)?.text).toBe('第 6 次 16:00（968k→19k）')
+  expect(hit(view({ ...sample(5), session_start: 'compact', session_started_at: iso(epoch - 60_000) }), 'compacted')).toBeNull()
+  expect(hit(view({ ...sample(5), session_start: 'compact', session_started_at: iso(epoch + 1) }), 'compacted')?.cond).toBe('compacted')
+  for (const rule of ['stuck', 'refused', 'done,stuck:600']) expect(hit(view(sample(5), [refusal], 'worker'), rule)?.cond).toBe('refused')
+  for (const bad of ['context:101', 'context:-1', 'context:', 'refused:0', 'compacted:2']) expect(() => conditions(bad)).toThrow()
+})
+
+test('a 400 selects snapshot checks for each new word and keeps the remaining upstream wait', async () => {
+  for (const word of ['context:60', 'compacted', 'refused']) {
+    let now = epoch, reads = 0
+    const polls: string[] = []
+    const watch = new Watch({ ...base, now: () => now, request: async (_, path) => {
+      if (path.startsWith('/v1/watch/wait')) {
+        const q = new URL(path, 'http://127.0.0.1').searchParams.get('until')!
+        polls.push(q)
+        return q.includes(word) ? { status: 400, json: {} } : ok({ hit: null })
+      }
+      const first = ++reads === 1
+      return ok({ members: [{ id: 'peer', reported_at: iso(now), sessions: [{ kind: 'main', id: 'main',
+        work: { ...sample(first ? 5 : 6), context_pct: first ? 20 : 82.5 }, blockers: first ? [] : [refusal] }] }] })
+    } })
+    const out = await waitForWatch(watch, { who: 'peer' }, word + ',done', 35, undefined, ticking(ms => { now += ms }))
+    expect(out).toEqual({ code: 0, text: newHit[word.split(':')[0] as keyof typeof newHit] })
+    expect(polls).toEqual([word + ',done', 'done'])
+  }
+})
+
+test('native waits format allowed structured hit data and a stuck alias; the MCP wait shares the local reader', async () => {
+  for (const [from, cond, reason, data, want] of [
+    ['context:60', 'context:60', null, sample(5), newHit.context],
+    ['compacted', 'compacted', null, { compactions: sample(6).compactions }, newHit.compacted],
+    ['stuck', 'stuck', 'model_refused', { blocker: refusal }, newHit.refused],
+    ['stuck:200', 'refused', null, refusal, newHit.refused],
+  ] as const) {
+    const watch = new Watch({ ...base, now: () => epoch, request: async (_, path) => path.startsWith('/v1/watch/wait')
+      ? ok({ hit: { ...data, member: 'peer', cond, reason, text: 'fixture-private-explanation' } }) : ok({ members: [{ id: 'peer', reported_at: iso(epoch) }] }) })
+    expect(await waitForWatch(watch, { who: 'peer' }, from, 5)).toEqual({ code: 0, text: want })
+  }
+  const watch = new Watch({ ...base, now: () => epoch, localStatus: () => ({ work: sample(1), blockers: [refusal] }) })
+  expect(await watch.call({ who: 'self', until: 'refused', timeout: '0' })).toBe(newHit.refused.replace('peer', 'self'))
+})
