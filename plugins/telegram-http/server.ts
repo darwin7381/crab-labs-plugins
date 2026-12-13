@@ -4787,7 +4787,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     const pub = r.view
     if (takeMode?.active) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.held() })
     localWatchRecord = r
-    lastView = pub; lastObservation = watchAccepts.forWire(r.observation, Lanes.LANES_ON)
+    lastView = pub; lastObservation = watchAccepts.forWire(r.observation, Lanes.mainGenRow() !== null)
     status.update(pub)
     if (!takeMode?.checking) obsPut.update(lastObservation)                                          // WO-180: the same point, the same object (sent only if it changed or the beat is due)
     screenStatus?.programChanged(v)

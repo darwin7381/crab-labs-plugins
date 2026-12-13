@@ -60,11 +60,13 @@ function compactedText(w: Session['work']) {
 const refusedText = (b: Session['blockers'][number]) => '被模型擋下 ' + b.count + ' 次，最近 ' + watchTime(b.last_at)
 
 function grewSince(w: Session['work'], old: Session['work'] | undefined, recent: Session['work'] | undefined, started: number) {
-  const counts = [old?.compactions?.count, recent?.compactions?.count].filter((n): n is number => n !== undefined)
+  // The id "main" follows the registration. A resumed transcript can have any historical count.
+  const counts = [old, recent].flatMap(prior => prior?.compactions && prior.session_started_at === w.session_started_at
+    ? [prior.compactions.count] : [])
   const c = w.compactions
   if (c && (counts.length ? c.count > Math.min(...counts) : c.count > 0 && c.last_at && Date.parse(c.last_at) > started)) return true
   return w.session_start === 'compact' && (old?.session_start !== 'compact' || old.session_started_at !== w.session_started_at)
-    && (w.session_started_at ? Date.parse(w.session_started_at) >= started : !!old)
+    && (w.session_started_at ? Date.parse(w.session_started_at) > started : !!old)
 }
 
 // A native hit may carry the contract's already-rendered detail. Accept only these formats.

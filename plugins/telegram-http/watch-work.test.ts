@@ -118,6 +118,10 @@ test('context reads only this session’s top-level sample, carries decimals, an
   obs.work = full
   work.sessions(obs, () => null, 'desk')
   expect(JSON.stringify(accepts.forWire(obs))).toBe(before)
+  // A daemon can have a surviving clear registration before lanes attaches to its main.
+  obs.work = { ...full, session_start: 'clear', session_started_at: start, session_start_by: 'nestor' }
+  expect(JSON.stringify(accepts.forWire(obs, false))).toBe(before)
+  expect(accepts.forWire(obs, true).work?.session_start).toBe('clear')
   accepts.replace(['work', 'work.context'])
   expect(accepts.forWire(obs).sessions[0]?.work?.context_pct).toBe(82.5)
   for (const bytes of [JSON.stringify(obs), JSON.stringify(accepts.forWire(obs))]) expect(bytes).not.toContain('seven_day_pct')

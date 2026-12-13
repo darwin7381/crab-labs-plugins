@@ -374,7 +374,15 @@ test('context is the reported percentage; compaction compares against the initia
   expect(hit(old, 'compacted')).toBeNull()
   expect(hit(fresh, 'compacted', fresh)?.text).toBe('第 6 次 16:00（968k→19k）')
   expect(hit(view({ ...sample(5), session_start: 'compact', session_started_at: iso(epoch - 60_000) }), 'compacted')).toBeNull()
+  expect(hit(view({ ...sample(5), session_start: 'compact', session_started_at: iso(epoch) }), 'compacted')).toBeNull()
   expect(hit(view({ ...sample(5), session_start: 'compact', session_started_at: iso(epoch + 1) }), 'compacted')?.cond).toBe('compacted')
+  const registration = (count: number, since: number, last: number) => view({ ...sample(count), session_start: 'resume',
+    session_started_at: iso(since), compactions: { ...sample(count).compactions, last_at: iso(last) } })
+  const first = registration(5, epoch - 2000, epoch - 1000)
+  const resumed = (count: number, last: number) => evaluateWait(registration(count, epoch + 1, last), first,
+    conditions('compacted'), epoch + 3, 'self', false, first, epoch)
+  expect(resumed(9, epoch - 1000)).toBeNull()
+  expect(resumed(2, epoch + 2)?.cond).toBe('compacted')
   for (const rule of ['stuck', 'refused', 'done,stuck:600']) expect(hit(view(sample(5), [refusal], 'worker'), rule)?.cond).toBe('refused')
   for (const bad of ['context:101', 'context:-1', 'context:', 'refused:0', 'compacted:2']) expect(() => conditions(bad)).toThrow()
 })
