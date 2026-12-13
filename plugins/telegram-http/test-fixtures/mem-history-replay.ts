@@ -82,8 +82,10 @@ try {
     await hook('PreToolUse', { prompt_id, tool_name: 'Read', tool_input: { file_path: 'README.md' } })
     // The local acknowledgement writes an action through the normal ledger
     // producer. The fixture has no transport to the recipient.
+    // One new mail exercises the keyed-thread sink. Replies alone don't open a thread.
+    const mail = wake && i === 0 ? { msgId: 'mail-9000000001' } : { reply_to: 1, msgId: 'probe-' + i }
     const ack = await post('outbound', { owner: 'main', thread: 'mem-history-traffic', to: 'fixture-peer',
-      line: 'mail', reply_to: 1, msgId: 'probe-' + i, text: 'probe ledger row ' + i, delivered: false, no_reply: true })
+      line: 'mail', ...mail, text: 'probe ledger row ' + i, delivered: false, no_reply: true })
     if (!ack.ok) throw Error('ledger writer did not acknowledge the row')
     counts.ledger++
     if (i % 12 === 0) {
