@@ -190,6 +190,20 @@ export function statusView(st: any, now: number, itemAt: number | null = null): 
  *  since when; a usage limit's phrase carries its own time (撞上限（重置 …）；…), so no since there. No phrase from Onsen: statusLine as before */
 export function pinLine(st: any, since: SinceTracker, now: number, itemAt: number | null = null): string {
   const v = statusView(st, now, itemAt)
+  if (st?.presence === 'online' && Array.isArray(st.sessions)) {
+    let blocked = ''
+    for (const session of st.sessions) {
+      if (!Array.isArray(session?.blockers)) continue
+      const refusal = session.blockers.find((b: any) => b?.reason === 'model_refused')
+      if (!refusal?.summary) continue
+      if (session.kind === 'main') { blocked = refusal.summary; break }
+      blocked ||= `分身 ${session.id} ${refusal.summary}`
+    }
+    if (blocked) {
+      since.track('stuck')
+      return formatStatusLine('⛔', blocked, st.background)
+    }
+  }
   const phrase = typeof st?.phrase === 'string' ? st.phrase.replace(/\s+/g, ' ').trim().slice(0, 120) : ''
   if (!v) {
     const at = since.track('unknown')
