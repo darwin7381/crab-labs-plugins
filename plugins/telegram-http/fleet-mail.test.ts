@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { FLEET_INSTRUCTIONS, FLEET_TOOLS, feedPath, callInboxTool, handleFleetRpc, takeAfterSend, type FleetDeps } from './fleet-mail.ts'
+import { FLEET_INSTRUCTIONS, FLEET_TOOLS, feedPath, handleFleetRpc, takeAfterSend, type FleetDeps } from './fleet-mail.ts'
 import { FLEET_TEXT } from './fleet-text.ts'
 
 function deps(over: Partial<FleetDeps> = {}) {
