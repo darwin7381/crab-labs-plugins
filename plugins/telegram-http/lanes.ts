@@ -34,6 +34,7 @@ import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { isNonPersonKind, whoOf, type CallCheck, type CallRef, type CallWait } from './onsen-client.ts'
 import { createEvents, matterKey, owing, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
 import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } from './lanes-topics.ts'
+import { LaneArchive, type LaneSummary, type SavedThread } from './lanes-archive.ts'
 import { laneHistory, prepareLaneHistory } from './lanes-history.ts'
 import { journalLimit, journalNames, rotateJournal, fileLines } from './journal-files.ts'
 import { writeLaneState } from './lanes-state-file.ts'
@@ -72,6 +73,8 @@ import { homedir } from 'os'
 import { basename, dirname, join, resolve as resolvePath } from 'path'
 import { fileURLToPath } from 'url'
 import type { IncomingMessage, ServerResponse } from 'http'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
@@ -342,11 +345,15 @@ export function lanesInit(deps: LanesDeps): void {
     const steeringAtBoot = Object.keys(S.steering ?? {})
     restoreRuns()
     for (const id of steeringAtBoot) {                 // restoreRuns folds any Item receipts before the remaining messages become the lane's next run
-      const lane = S.lanes[id]
+      const lane = laneById(id)
       if (lane) queueSteering(lane, S.steering?.[id] ?? [], 'was cut off when the daemon restarted')
       for (const k of ['in', 'out'] as const) { try { rmSync(steerFile(id, k)) } catch {} }
     }
     if (S.steering) { S.steering = {}; saveState() }
+    archiveOldLanes()
+    if (archiveTimer) clearInterval(archiveTimer)
+    archiveTimer = setInterval(archiveOldLanes, 3600_000)
+    archiveTimer.unref()
     setTimeout(sweepQueue, 2_000).unref()          // 002f: what the previous daemon left running is dispatched again now
     setInterval(sweepQueue, 10_000).unref()
     setInterval(followupTick, 1_000).unref()
@@ -733,7 +740,7 @@ export function handoverBrief(gen: number): string {
   const pend = mainObs.filter(x => x.o.kind === 'main').slice(-8).map(x => `- ${x.o.told ? '（已直接告訴 Joey）' : ''}〔${x.o.handoff ?? x.o.id}〕${handoffWhat(x.o, x.e.text, 240)}`)
   const replies = mainObs.filter(x => x.o.kind === 'peer' || x.o.level === 'commitment').map(({ o }) =>
     `- ${o.level === 'commitment' ? '答應' : '待回覆'} ${o.to}：「${String(o.what ?? '').slice(0, 120)}」${o.due_at ? `（${o.level === 'commitment' ? '期限' : '提醒時間'} ${simTime(o.due_at)}）` : ''}`)
-  const lanes = Object.values(S.lanes).filter(l => l.status !== 'closed').map(l => `- ${laneLabel(l)}（${l.id}）${l.title ? `「${l.title}」` : ''} ${running.has(l.id) ? '執行中' : '閒置'}`)
+  const lanes = [...laneSummaries()].filter(l => l.status !== 'closed').map(l => `- ${laneLabel(l)}（${l.id}）${l.title ? `「${l.title}」` : ''} ${running.has(l.id) ? '執行中' : '閒置'}`)
   return [
     `〔系統通知｜主線交接〕你是 ${D.agent} 的主線（第 ${gen} 代）。Joey 要求把主線換成新的 session，你就是新的主線；上一代 session 已經結束，它的對話不在你的 context 裡。`,
     '下面是交接內容，全部來自磁碟上的焦點卡與帳本。要細節用 ledger_query。先把焦點卡讀過，接著做手上的事；不用回覆這則通知。',
@@ -773,7 +780,7 @@ type LaneKind = 'reflex' | 'worker' | 'fork' | 'curator' | 'synthesis' | 'mail'
 const KIND_NAME: Record<LaneKind, string> = { reflex: '反射線', worker: '工作線', fork: '分身線', curator: '整理線', synthesis: '綜合線', mail: '讀信線' }
 /** a lane kind's name as its label shows it (〔agent·工作線#n〕) */
 export const kindName = (k: string): string => (KIND_NAME as Record<string, string>)[k] ?? k
-type Lane = {
+export type Lane = {
   id: string; kind: LaneKind; n: number; session_id: string; thread: string
   closed_at?: string
   status: 'new' | 'running' | 'idle' | 'closed'
@@ -795,7 +802,7 @@ type Lane = {
   /** WO-148: the opening block lines this lane's session was given (its session id, the message keys and restart lines; chatForRun) */
   chat_seen?: { sid: string; keys: string[]; heads: string[] }
 }
-type Thread = { id: string; lane: string | null; peer: string | null; hops: number; tokens: number; created: string; last: string; stopped?: string; stopped_at?: string
+export type Thread = { id: string; lane: string | null; peer: string | null; hops: number; tokens: number; created: string; last: string; stopped?: string; stopped_at?: string
   /** Whether a reply-required call at or after this hop/budget stop has already been handed to the main. */
   stop_call_handed?: boolean
   /** 002l (D1, D7): fresh tokens (freshTokens) the thread's runs spent: what the thread budget counts. `tokens` stays the input-side total, for the record. */
@@ -879,8 +886,111 @@ type PeerFlood = { bucket: number; bucket_at: number; usage: Array<[number, numb
   episode?: { start: string; last_at: number; count: number; first: string; last: string; samples: string[]; answered: number; reasons: Record<string, number>; replied_at: number } }
 type PeerHold = { peer: string; since: string; until: number | null; reason: string; by: string; count: number; first?: string; last?: string; samples: string[] }
 let S: State
+let archive: LaneArchive | undefined
+let archiveTimer: ReturnType<typeof setInterval> | undefined
+// An addressed lane or thread becomes mutable again. Lists and passive views use
+// the index projections, so observing yesterday’s work never makes it resident.
+function laneById(id: string): Lane | undefined {
+  const live = S?.lanes?.[id]
+  if (live || !archive || !id) return live
+  const saved = archive.read(id)
+  if (saved) { S.lanes[id] = saved; threadById(saved.thread) }
+  return saved
+}
+function laneSummary(id: string): LaneSummary | undefined {
+  return S?.lanes?.[id] ?? archive?.summary(id) ?? undefined
+}
+function* laneSummaries(): Generator<LaneSummary> {
+  yield* Object.values(S.lanes)
+  if (archive) for (const row of archive.summaries()) if (!Object.hasOwn(S.lanes,row.id)) yield row
+}
+function threadById(id: string): Thread | undefined {
+  const live = S?.threads?.[id]
+  if (live || !archive || !id) return live
+  const saved = archive.readThread(id)
+  if (!saved) return
+  S.threads[id] = saved.value
+  // A thread addressed directly can change even before its next run. Keeping its
+  // owner with it lets the next sweep persist both new bodies together.
+  if (saved.value.lane && saved.value.lane !== 'main') laneById(saved.value.lane)
+  if (saved.sent) (S.thread_sent ??= {})[id] ??= saved.sent
+  if (saved.indexedKey) (S.thread_keys ??= {})[saved.indexedKey] ??= id
+  return saved.value
+}
+function threadMetadata(id: string) { return S?.threads?.[id] ?? archive?.thread(id) }
+function* threadSummaries(peer?: string) {
+  for (const t of Object.values(S.threads)) if (peer === undefined || t.peer === peer) yield t
+  if (archive) for (const t of archive.threads(peer)) if (!Object.hasOwn(S.threads, t.id)) yield t
+}
+// /lanes/status is an explicit full export. Stream one current body at a time
+// and let the response backpressure the disk iterator. Reading it stays passive.
+function* statusJson(): Generator<string> {
+  const header = { main: main.currentGen() ?? null, running: [...running.keys()],
+    queued: [...queue.values()].map(i => ({ ev: i.ev.id, lane: i.lane, state: i.state, attempts: i.attempts })) }
+  yield JSON.stringify(header).slice(0, -1) + ',"lanes":{'
+  let separator = ''
+  for (const { id } of laneSummaries()) {
+    const lane = S.lanes[id] ?? archive?.read(id)
+    if (!lane) continue
+    yield separator + JSON.stringify(id) + ':' + JSON.stringify(lane)
+    separator = ','
+  }
+  yield '},"threads":{'
+  separator = ''
+  for (const { id } of threadSummaries()) {
+    const thread = S.threads[id] ?? archive?.readThread(id)?.value
+    if (!thread) continue
+    yield separator + JSON.stringify(id) + ':' + JSON.stringify(thread)
+    separator = ','
+  }
+  yield '}}'
+}
+
+function archiveOldLanes(): void {
+  const setting = Number(process.env.LANES_ARCHIVE_DAYS ?? 7)
+  const cutoff = Date.now() - (Number.isFinite(setting) && setting >= 0 ? setting : 7) * 86400_000
+  const busy = new Set([...queue.values()].filter(it => it.state !== 'done').map(it => it.lane))
+  const cold = Object.values(S.lanes).filter(l => (l.status === 'closed' || l.status === 'idle')
+    && Date.parse(l.last) < cutoff && (l.runs > 0 || !!l.closed_at)
+    && !running.has(l.id) && !busy.has(l.id) && !S.steering?.[l.id]?.length && S.curator?.lane !== l.id
+    && !(l.topic_close === 'pending' && !l.topic_done))
+  if (!cold.length) return
+  try {
+    archive ??= new LaneArchive(LANES_DIR)
+    // A thread can be shared by several generations of a lane or owned by
+    // main. Package it only with its current owner, after its last activity.
+    const coldIds = new Set(cold.map(l => l.id))
+    const shared = new Set(Object.values(S.lanes).filter(l => !coldIds.has(l.id)).map(l => l.thread))
+    const threads = new Map<string, SavedThread>()
+    for (const l of cold) {
+      const t = S.threads[l.thread]
+      if (!t || t.lane !== l.id || shared.has(t.id) || !(Date.parse(t.last) < cutoff)) continue
+      const sent = S.thread_sent?.[t.id]
+      // A DM can be retitled later by the person lookup. Keep pending title
+      // migrations and changes still owed to the thread spool in the live table.
+      if (t.key_kind && (!sent || dmKey(t) || t.title_v !== TITLE_V || sent.owner !== threadOwner(t)
+        || sent.state !== (t.state ?? 'open') || (t.last_item && t.last_item.id !== sent.item)
+        || (sent.title !== undefined && t.title && t.state !== 'closed' && sent.title !== t.title))) continue
+      const key = t.key_kind && t.key && keyId(t.key_kind, t.key)
+      threads.set(l.id, { value: t, sent, indexedKey: key && S.thread_keys?.[key] === t.id ? key : undefined })
+    }
+    archive.append(cold, threads)
+    for (const lane of cold) delete S.lanes[lane.id]
+    for (const { value, indexedKey } of threads.values()) {
+      delete S.threads[value.id]
+      if (S.thread_sent) delete S.thread_sent[value.id]
+      if (indexedKey) delete S.thread_keys![indexedKey]
+    }
+    saveState()
+    // After a bulk migration the old state and temporary batches can be reclaimed
+    // as soon as this stack unwinds. Ordinary sweeps and traffic never request GC.
+    if (cold.length >= 512) setImmediate(() => Bun.gc(true))
+  } catch (e) { D.log('error', `lanes: archive failed: ${e}`) }
+}
 const statePath = () => join(LANES_DIR, 'state.json')
 function loadState(): void {
+  archive?.close()
+  archive = existsSync(join(LANES_DIR,'lanes-archive.jsonl')) ? new LaneArchive(LANES_DIR) : undefined
   S = readJson<State>(statePath(), null as unknown as State) ?? ({} as State)
   S.counters ??= {}; S.lanes ??= {}; S.threads ??= {}; S.outbound ??= {}; S.botmsgs ??= {}; S.topics ??= {}; S.tickets ??= {}; S.pushes ??= {}; S.followups ??= {}
   for (const l of Object.values(S.lanes)) if (l.status === 'running') l.status = 'idle'   // processes died with the old daemon
@@ -892,6 +1002,8 @@ function saveState(): void {
 }
 /** tests only: the live state object */
 export const __lanesState = (): State => S
+/** Direct entry points for the fs-level history read regression. */
+export const __historyReaders = { lastRunFresh, handBackBlock }
 /** tests only: an MCP session owned by claude pid `pid` opened its stream (what noteMcpSocket learns from the socket) */
 export const __noteMcpPid = (sid: string, pid: number): void => { mcpSessionPid.set(sid, pid); main?.streamOpened(pid); if (sessionNotMain(sid)) { try { D.toolsChanged?.(sid) } catch {} } }
 /** tests only: one event of the main's hook, as /lanes/main-event receives it */
@@ -947,7 +1059,7 @@ function tapRoute(row: Record<string, unknown>, ev?: InEvent): void {
     const wall = g ? main.wallDelivery(g) : null
     const offered = !!g && main.items(r => r.state === 'offered' && r.gen === g.id).length > 0
     const before = row.target === 'main' ? lastMainItem(evId) : null
-    const lane = typeof row.lane === 'string' && S?.lanes ? S.lanes[row.lane] : undefined
+    const lane = typeof row.lane === 'string' && S?.lanes ? laneSummary(row.lane) : undefined
     routeTap!(row, {
       ev: ev ?? null,
       main: g ? { state: wall?.active ? 'walled' : String(g.state), offered,
@@ -1067,7 +1179,7 @@ export const __setMainConnected = (sid: string | null): void => {
 
 function newThreadId(): string { return `${D.agent}#t-${shortId()}` }
 function ensureThread(id: string, lane: string | null, peer: string | null, hops: number): Thread {
-  let t = S.threads[id]
+  let t = threadById(id)
   if (!t) { t = { id, lane, peer, hops, tokens: 0, created: nowIso(), last: nowIso() }; S.threads[id] = t }
   return t
 }
@@ -1114,9 +1226,9 @@ function rebuildKeyIndex(): void {
 }
 /** the thread not closed on this key, or null */
 function threadByKey(kk: KeyKind, key: string): Thread | null {
-  const id = S.thread_keys?.[keyId(kk, key)]
-  let t = id ? S.threads[id] : undefined
-  if (t?.alias_of) t = S.threads[t.alias_of]
+  const id = S.thread_keys?.[keyId(kk, key)] ?? archive?.threadKey(keyId(kk, key))
+  let t = id ? threadById(id) : undefined
+  if (t?.alias_of) t = threadById(t.alias_of)
   return t && t.state !== 'closed' && t.key_kind === kk && t.key === key ? t : null
 }
 /** give a thread its key (once; a key another open thread holds stays with that one: false) */
@@ -1137,7 +1249,7 @@ function keyOfThread(t: Thread, peerish = false): { key_kind: KeyKind; key: stri
 /** the owner Onsen is told: 'main', a lane that is not closed, or null */
 function threadOwner(t: Thread): string | null {
   if (t.lane === 'main') return 'main'
-  const l = t.lane ? S.lanes[t.lane] : undefined
+  const l = t.lane ? laneSummary(t.lane) : undefined
   return l && l.status !== 'closed' ? l.id : null
 }
 /** the item a thread was resolved to (routeEvent, before decideWake): an existing thread, or the key a thread will be opened on */
@@ -1156,7 +1268,7 @@ function resolveThread(ev: InEvent, kind: string): ThreadKeyRes {
   const r = threadKeyOf({ id: ev.id, source: ev.meta?.from_kind ? 'telegram' : ev.source, kind, refs: ev.refs, thread: ev.thread, reply_to_id: ev.reply_to_id, btcc_msg_id: ev.btcc_msg_id,
     chat: ev.meta?.chat_id, topic: ev.message_thread_id, reply_to_message_id: ev.reply_to_message_id }, {
     callThread: th => {
-      const t = S.threads[th]
+      const t = threadById(th)
       if (!t) return undefined
       return t.peer && t.peer !== ev.from ? null : (t.alias_of ?? t.id)             // only the thread's peer may speak in it (ID1/MR3)
     },
@@ -1170,13 +1282,13 @@ function resolveThread(ev: InEvent, kind: string): ThreadKeyRes {
       const mc = threadByKey('mail', id)                                     // the mail it quotes started a conversation (keyed by that mail's id)
       if (mc) return mc.id
       const inb = S.inbound?.[id]
-      return inb?.thread && inb.peer === from && S.threads[inb.thread] ? inb.thread : null    // the peer's own earlier message (002p A05)
+      return inb?.thread && inb.peer === from && threadById(inb.thread) ? inb.thread : null    // the peer's own earlier message (002p A05)
     },
-    quotedThread: m => { const l = S.lanes[S.botmsgs[m] ?? '']; return l ? l.thread : null },
-    topicThread: tp => { const l = S.lanes[S.topics[tp] ?? '']; return l ? l.thread : null },
+    quotedThread: m => { const l = laneSummary(S.botmsgs[m] ?? ''); return l ? l.thread : null },
+    topicThread: tp => { const l = laneSummary(S.topics[tp] ?? ''); return l ? l.thread : null },
   })
   if (r.thread) {
-    const t = S.threads[r.thread]
+    const t = threadById(r.thread)
     if (!t) return { thread: null, key_kind: 'peer_call', key: r.thread, via: r.via }
     const k = keyOfThread(t, r.via === 'thread' || r.via === 'reply_to')
     return { thread: t.alias_of ?? t.id, ...k, via: r.via }
@@ -1190,7 +1302,7 @@ function laneOfRun(run: string | null): string | null {
   if (!run) return null
   for (const it of queue.values()) {
     if (it.state === 'done' || String(it.ev.meta?.run_id ?? '') !== run) continue
-    const l = S.lanes[it.lane]
+    const l = laneById(it.lane)
     if (l && l.status !== 'closed') return l.id
   }
   return null
@@ -1198,13 +1310,14 @@ function laneOfRun(run: string | null): string | null {
 /** the line the item's thread belongs to, for decideWake: 'main', a lane kind, or null (no thread yet, nobody owns it, or a schedule: every run of a schedule
  *  opens a reflex lane of its own on the schedule's thread, point 4) */
 function tkeyOwner(k: ThreadKeyRes): string | null {
-  if (k.lane && S.lanes[k.lane]) return LANE_KIND_SET.has(S.lanes[k.lane].kind) ? S.lanes[k.lane].kind : 'reflex'   // the lane of the same run (7)
+  const runKind = k.lane && laneSummary(k.lane)?.kind
+  if (runKind) return LANE_KIND_SET.has(runKind) ? runKind : 'reflex'   // the lane of the same run (7)
   if (k.key_kind === 'schedule' || !k.thread) return null
-  const t = S.threads[k.thread]
+  const t = threadById(k.thread)
   const o = t ? threadOwner(t) : null
   if (!o) return null
   if (o === 'main') return 'main'
-  const kind = S.lanes[o]?.kind
+  const kind = laneById(o)?.kind
   return kind && LANE_KIND_SET.has(kind) ? kind : 'reflex'
 }
 /** WO-164 (Sonn's transition): where the old text reading would have put the item and the fields do not: one lanes.jsonl row, thread_key_missing (who sent
@@ -1214,7 +1327,7 @@ function noteKeyMissing(ev: InEvent, kind: string, k: ThreadKeyRes): void {
   let field = '', old = ''
   if (kind === 'board' && !ticketOf(refs.ticket)) {
     const wo = (String(ev.text ?? '').match(/\[WO-(\d+)\]/) ?? [])[1]
-    if (wo) { field = 'ticket'; old = `ticket WO-${wo}: ${S.tickets[`WO-${wo}`] && S.lanes[S.tickets[`WO-${wo}`]]?.status !== 'closed' ? `its worker ${S.tickets[`WO-${wo}`]}` : 'a worker opened for it'}` }
+    if (wo) { field = 'ticket'; old = `ticket WO-${wo}: ${S.tickets[`WO-${wo}`] && laneById(S.tickets[`WO-${wo}`])?.status !== 'closed' ? `its worker ${S.tickets[`WO-${wo}`]}` : 'a worker opened for it'}` }
   } else if (kind === 'scheduled' && !ev.meta?.run_id) {
     const run = String(ev.text ?? '').match(/^\[scheduled\]\[[^\]]*\]\[run:(\d+)\]/)?.[1]
     if (run) { field = 'run'; old = `run ${run}: the receipt owed to the scheduler` }
@@ -1225,7 +1338,7 @@ function noteKeyMissing(ev: InEvent, kind: string, k: ThreadKeyRes): void {
     field = 'conversation'; old = `the mail lane's one thread${wo ? ` (the text names WO-${wo})` : ''}`
   } else if (kind === 'alert' && !refs.incident) {
     const ik = incidentKey(D.agent, ev), rec = ik ? S.incidents?.[ik] : undefined
-    const lane = rec ? S.lanes[S.threads[rec.thread]?.lane ?? ''] ?? S.lanes[rec.lane] : undefined
+    const lane = rec ? laneById(threadById(rec.thread)?.lane ?? '') ?? laneById(rec.lane) : undefined
     if (rec && lane && lane.status !== 'closed' && lane.kind === 'reflex' && (laneBusy(lane.id) || (lane.runs > 0 && Date.now() - Date.parse(lane.last) <= incidentWindowMs()))) {
       field = 'incident'; old = `incident ${ik}: merged into ${lane.id} (thread ${lane.thread})`
     }
@@ -1240,16 +1353,19 @@ function bindThread(ev: InEvent, d: Decision, kind: string): void {
   const k = ev.tkey
   if (!k || !S) return
   const owner = d.target === 'lane' && d.lane ? d.lane : d.target === 'main' ? 'main' : null
-  let t: Thread | undefined = k.thread ? S.threads[k.thread] : undefined
-  if (!t && k.key_kind === 'peer_call') t = S.threads[k.key]                  // the peer's thread the reflex case opened under its own id
-  if (!t && owner && owner !== 'main' && newLanes.includes(owner)) { const lt = S.threads[S.lanes[owner]?.thread ?? '']; if (lt && !lt.key_kind) t = lt }   // the lane opened for it
-  if (!t && d.thread && S.threads[d.thread] && !S.threads[d.thread].key_kind) t = S.threads[d.thread]
+  let t: Thread | undefined = k.thread ? threadById(k.thread) : undefined
+  if (!t && k.key_kind === 'peer_call') t = threadById(k.key)                  // the peer's thread the reflex case opened under its own id
+  if (!t && owner && owner !== 'main' && newLanes.includes(owner)) { const lt = threadById(laneById(owner)?.thread ?? ''); if (lt && !lt.key_kind) t = lt }   // the lane opened for it
+  if (!t && d.thread) {
+    const found = threadById(d.thread)
+    if (found && !found.key_kind) t = found
+  }
   if (!t) {
     // A ledger answer can carry the peer's own thread ID even when we have no local record for it.
     if (!owner || (ev.trigger === 'no_reply' && d.thread)) return
     t = ensureThread(newThreadId(), owner, null, 0)
   }
-  if (t.alias_of && S.threads[t.alias_of]) t = S.threads[t.alias_of]
+  if (t.alias_of) t = threadById(t.alias_of) ?? t
   if (!t.key_kind && !stampKey(t, k.key_kind, k.key)) keyOfThread(t)       // a key another open thread holds (should not happen: it was looked up)
   if (owner && t.lane !== owner) t.lane = owner
   if (t.state === 'closed') S.thread_keys![keyId(t.key_kind!, t.key!)] = t.id
@@ -1274,8 +1390,8 @@ function noteEventThread(ev: string, thread: string): void {
 }
 /** WO-169: a thread's key kind (schedule, ticket, mail, …); null: not a keyed thread here */
 export function threadKeyKind(id: string): string | null {
-  const t = S?.threads?.[id]
-  const r = t?.alias_of ? S.threads[t.alias_of] : t
+  const t = threadById(id)
+  const r = t?.alias_of ? threadById(t.alias_of) : t
   return r?.key_kind ?? null
 }
 /** WO-169 (Chiron 00:29Z, the observation's turn.trigger): an M1 item as the trigger of the main's turn it opened. Joey's message: message (his chat,
@@ -1316,7 +1432,7 @@ export function mainQueueCounts(withItems = false, priority?: QueuePriority): Ob
 }
 /** WO-164 point 4: a schedule's run ended: the thread lets its lane go (the next run opens a reflex lane of its own on it; no session is resumed for a schedule) */
 function releaseScheduleThread(lane: Lane | undefined, it: QItem): void {
-  const t = S.threads[it.ev.tkey?.thread ?? lane?.thread ?? '']
+  const t = threadById(it.ev.tkey?.thread ?? lane?.thread ?? '')
   const id = lane?.id ?? it.lane
   if (t?.key_kind !== 'schedule' || t.lane !== id) return
   t.lane = null
@@ -1473,9 +1589,10 @@ async function threadHandshake(): Promise<void> {
   for (const row of rows) {
     const id = String(row.thread ?? '')
     if (!id || !row.key_kind || row.key == null) continue
-    let t = S.threads[id]
+    let t = threadById(id)
     if (!t) {
-      const lane = row.owner === 'main' ? 'main' : row.owner && S.lanes[row.owner] && S.lanes[row.owner].status !== 'closed' ? String(row.owner) : null
+      const owner = row.owner && laneSummary(row.owner)
+      const lane = row.owner === 'main' ? 'main' : owner && owner.status !== 'closed' ? String(row.owner) : null
       t = S.threads[id] = { id, lane, peer: null, hops: 0, tokens: 0, created: String(row.created_at ?? nowIso()), last: String(row.updated_at ?? nowIso()),
         key_kind: row.key_kind, key: String(row.key), ...(row.title ? { title: String(row.title) } : {}), state: row.state ?? 'open',
         ...(row.last_item?.id != null ? { last_item: { id: String(row.last_item.id), kind: String(row.last_item.kind ?? ''), at: String(row.last_item.at ?? ''), preview: String(row.last_item.preview ?? '') } } : {}) }
@@ -1497,9 +1614,9 @@ async function threadHandshake(): Promise<void> {
  *  primary: this daemon's thread joins that one (its owner and newest item go there; the key points at it), and the events of that thread follow. */
 export function threadConflict(ev: OnsenThreadEvent, res: { thread?: string; owner?: string | null; state?: string; last_item?: unknown }): void {
   if (!S || !res.thread || res.thread === ev.thread) return
-  const local = S.threads[ev.thread]
+  const local = threadById(ev.thread)
   if (!local || local.alias_of) return
-  let t = S.threads[res.thread]
+  let t = threadById(res.thread)
   if (!t) t = S.threads[res.thread] = { id: res.thread, lane: local.lane, peer: local.peer, hops: 0, tokens: 0, created: local.created, last: local.last,
     key_kind: local.key_kind, key: local.key, title: local.title, ...(local.title_v ? { title_v: local.title_v } : {}), state: 'open', ...(local.last_item ? { last_item: local.last_item } : {}) }
   else { if (local.lane) t.lane = local.lane; t.state = 'open'; if (local.last_item) t.last_item = local.last_item }
@@ -1718,10 +1835,11 @@ function mailReplyKey(ev: InEvent): string | undefined {
   const key = outboundKey(tagged ? conversation : ev.reply_to_id)
   const o = key ? S.outbound[key] : null
   if (!o || o.awaiting === false || (o.answer && o.answer !== mailReceiptId(ev))) return
-  const t = o.thread ? S.threads[o.thread] : undefined
+  const t = o.thread ? threadById(o.thread) : undefined
   const peer = o.peer ?? t?.peer
   if (peer && peer.toLowerCase() !== ev.from.toLowerCase()) return
-  if (t?.state === 'closed' || t?.stopped || (o.owner !== 'main' && (!S.lanes[o.owner] || S.lanes[o.owner].status === 'closed'))) return
+  const owner = o.owner !== 'main' ? laneSummary(o.owner) : null
+  if (t?.state === 'closed' || t?.stopped || (o.owner !== 'main' && (!owner || owner.status === 'closed'))) return
   return key
 }
 
@@ -1758,11 +1876,11 @@ function threadOwnerFor(ev: InEvent): ThreadOwner | null {
   }
   if (ev.meta?.from_kind === 'agent') {
     const owner = (ev.reply_to_message_id && S.botmsgs[ev.reply_to_message_id]) || (ev.message_thread_id && S.topics[ev.message_thread_id])
-    const lane = owner && S.lanes[owner]
+    const lane = owner && laneById(owner)
     if (lane && lane.status !== 'closed') return { owner: lane.id, thread: lane.thread, via: 'telegram' }
   }
-  if (ev.thread && S.threads[ev.thread]?.lane) {
-    const t = S.threads[ev.thread]
+  const t = ev.thread ? threadById(ev.thread) : undefined
+  if (t?.lane) {
     if (t.peer && t.peer !== ev.from) return null      // only the thread's peer may speak in it (ID1/MR3)
     const o = ev.reply_to_id ? S.outbound[ev.reply_to_id] : undefined
     return { owner: t.lane!, thread: t.id, via: 'thread', cls: o?.cls ?? t.ask_cls }
@@ -1776,7 +1894,7 @@ function threadOwnerFor(ev: InEvent): ThreadOwner | null {
   // the main's quoting sends (peerThread). 002o read only our outbound ids, so each follow-up opened a new reflex lane (three lanes, three answers).
   const inb = ev.reply_to_id ? S.inbound?.[ev.reply_to_id] : undefined
   if (inb?.thread && inb.peer === String(ev.from ?? '').toLowerCase()) {
-    const t = S.threads[inb.thread]
+    const t = threadById(inb.thread)
     if (t?.lane && (!t.peer || t.peer === inb.peer)) return { owner: t.lane, thread: t.id, via: 'reply_to-own', cls: t.ask_cls }
   }
   return null
@@ -1786,7 +1904,7 @@ function threadOwnerFor(ev: InEvent): ThreadOwner | null {
  *  the thread table says it. */
 function threadNotYours(ev: InEvent): Thread | null {
   if (ev.source !== 'mesh' || !ev.thread) return null
-  const t = S.threads[ev.thread]
+  const t = threadById(ev.thread)
   return t?.lane && t.peer && t.peer !== ev.from ? t : null
 }
 function matches(r: Rule, ev: InEvent, cfg: RouterCfg): boolean {
@@ -1809,8 +1927,8 @@ function matches(r: Rule, ev: InEvent, cfg: RouterCfg): boolean {
 /** 002l (D4): which conversation a peer's message went into (by its btcc id), so that a later main send that quotes it is filed there */
 function noteInbound(ev: InEvent, d: Decision): void {
   if (D.role !== 'tg' || !S || ev.source !== 'mesh' || !ev.btcc_msg_id || ev.synthetic) return
-  const thread = ev.tkey?.thread && S.threads[ev.tkey.thread] ? ev.tkey.thread                       // WO-164: the thread the item was bound to
-    : d.thread && S.threads[d.thread] ? d.thread : d.lane ? S.lanes[d.lane]?.thread ?? null : ev.thread && S.threads[ev.thread] ? ev.thread
+  const thread = ev.tkey?.thread && threadById(ev.tkey.thread) ? ev.tkey.thread                       // WO-164: the thread the item was bound to
+    : d.thread && threadById(d.thread) ? d.thread : d.lane ? laneById(d.lane)?.thread ?? null : ev.thread && threadById(ev.thread) ? ev.thread
     : ev.reply_to_id && S.outbound[ev.reply_to_id] ? S.outbound[ev.reply_to_id].thread : null
   S.inbound ??= {}
   S.inbound[String(ev.btcc_msg_id)] = { peer: String(ev.from ?? '').toLowerCase(), thread, at: nowIso() }
@@ -1894,10 +2012,11 @@ export function runningLanes(): Array<{ id: string; run: string; kind?: string; 
   // WO-164 point 6: each carries the thread its run is on (the run's item's thread, else the lane's own), so Onsen's /status sessions show it
   const keyed = threadKeysOn()
   return [...running.entries()].map(([id, r]) => {
-    const th = keyed ? queue.get(r.evId)?.ev.tkey?.thread ?? S?.lanes?.[id]?.thread : undefined
-    const t = th ? S?.threads?.[th] : undefined
+    const lane = S.lanes[id]
+    const th = keyed ? queue.get(r.evId)?.ev.tkey?.thread ?? lane?.thread : undefined
+    const t = th ? threadById(th) : undefined
     const open = r.tools?.size ? [...r.tools.values()].at(-1) : undefined
-    return { id, run: r.runId, ...(S?.lanes?.[id]?.kind ? { kind: S.lanes[id].kind } : {}), since: r.at, ...(th ? { thread: t?.alias_of ?? th } : {}),
+    return { id, run: r.runId, ...(lane?.kind ? { kind: lane.kind } : {}), since: r.at, ...(th ? { thread: t?.alias_of ?? th } : {}),
       ...(open ? { tool: { name: open.name, since: open.since } } : r.back ? { thinking_since: r.back } : {}) }
   })
 }
@@ -1921,7 +2040,7 @@ function wakeStateOf(ev: InEvent | null, extra: Partial<WakeState> = {}): WakeSt
 }
 /** the line a conversation belongs to, from the router's tables (a quoted lane message, a worker topic, the thread / reply_to): 'main', a lane kind, null */
 function convOwnerOf(ev: InEvent): string | null {
-  const kindOf = (id: string | undefined | null): string | null => { const l = id ? S.lanes[id] : undefined; return l && l.status !== 'closed' ? (LANE_KIND_SET.has(l.kind) ? l.kind : 'reflex') : null }
+  const kindOf = (id: string | undefined | null): string | null => { const l = id ? laneById(id) : undefined; return l && l.status !== 'closed' ? (LANE_KIND_SET.has(l.kind) ? l.kind : 'reflex') : null }
   if (ev.source === 'telegram') {
     if (ev.reply_to_message_id && S.botmsgs[ev.reply_to_message_id]) return kindOf(S.botmsgs[ev.reply_to_message_id])
     if (ev.message_thread_id && S.topics[ev.message_thread_id]) return kindOf(S.topics[ev.message_thread_id])
@@ -2003,7 +2122,7 @@ function decideFor(ev: InEvent, cfg: RouterCfg, extra: Partial<WakeState> = {}):
 function ownTag(rule: string, laneId: string): { rule: string; decided_by: 'new' | 'old'; wake_target?: string; wake_urgency?: string } {
   if (!wakeDecideOn() || !mainStatusNow()) return { rule, decided_by: 'old' }
   try {
-    const kind = S.lanes[laneId]?.kind ?? 'reflex'
+    const kind = laneById(laneId)?.kind ?? 'reflex'
     const v = decideWake({ kind: 'own', sender: 'main' }, wakeStateOf(null, { owner: LANE_KIND_SET.has(kind) ? kind : 'reflex' }), wakeTable(), [])
     return { rule: wakeRuleTag(v, rule), decided_by: 'new', ...verdictRow(v) }
   } catch { return { rule, decided_by: 'old' } }
@@ -2165,7 +2284,7 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
     }
   }
   if (claim) {
-    ledger({ lane: 'router', thread: d.lane ? S.lanes[d.lane]?.thread ?? null : ev.thread ?? null, event: ev.id, kind: 'action',
+    ledger({ lane: 'router', thread: d.lane ? laneById(d.lane)?.thread ?? null : ev.thread ?? null, event: ev.id, kind: 'action',
       text: `可疑：${ev.from} 聲稱有 Joey 的長期授權、要 ${D.agent} 照它的話做（「${claim}」）。別的 agent 不能指揮車道；授權只看 Joey 本人。原文：${ev.text.slice(0, 200)}`,
       refs: { flag: 'authority-claim', from: ev.from, event: ev.id, match: claim, verified: ev.verified === true, btcc_msg_id: ev.btcc_msg_id ?? null } })
   }
@@ -2180,7 +2299,7 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
   const cls = d.target === 'main' ? null : (ev.cls ?? ev.trigger ?? null)
   const base_tier = d.target === 'ledger' ? (cls ? tierFor(cls, false).tier : 'ledger') : cls ? tierFor(cls, false).tier : null
   routeRow({ event: ev.id, source: ev.source, from: ev.from, text: ev.text, rule: d.rule, target: d.target, lane: d.lane ?? null,
-    thread: d.thread ?? (d.lane ? S.lanes[d.lane]?.thread : null) ?? null, peer_thread: ev.thread ?? null, hop: ev.hop ?? null, note: d.note ?? null, ...(d.batch ? { batch: true } : {}),
+    thread: d.thread ?? (d.lane ? laneById(d.lane)?.thread : null) ?? null, peer_thread: ev.thread ?? null, hop: ev.hop ?? null, note: d.note ?? null, ...(d.batch ? { batch: true } : {}),
     class: cls, base_tier, btcc_msg_id: ev.btcc_msg_id ?? null, tg_message_id: ev.meta?.message_id ?? null,
     decided_by: decided ? 'new' : 'old', ...(decided ? verdictRow(decided.v) : {}) }, ev)
   D.log('info', `lanes: route ${ev.id} (${ev.source} from ${ev.from}) rule=${d.rule} → ${d.target}${d.lane ? ' ' + d.lane : ''}${d.note ? ' — ' + d.note : ''}`)
@@ -2234,7 +2353,7 @@ function lastRunFresh(l: Lane): number {
 /** why this mail lane is due for renewal, or null: its thread's fresh tokens, its last run's, or its thread over the budget itself */
 function mailRotateWhy(l: Lane): string | null {
   if (l.kind !== 'mail' || l.status === 'closed') return null
-  const used = S.threads[l.thread]?.fresh ?? 0, last = l.runs > 0 ? lastRunFresh(l) : 0
+  const used = threadById(l.thread)?.fresh ?? 0, last = l.runs > 0 ? lastRunFresh(l) : 0
   if (MAIL_ROTATE_TOKENS() > 0 && used >= MAIL_ROTATE_TOKENS()) return `thread ${l.thread} used ${used} fresh tokens (≥ LANES_MAIL_ROTATE_TOKENS ${MAIL_ROTATE_TOKENS()})`
   if (MAIL_ROTATE_FRESH() > 0 && last >= MAIL_ROTATE_FRESH()) return `its last run used ${last} fresh tokens (≥ LANES_MAIL_ROTATE_FRESH ${MAIL_ROTATE_FRESH()})`
   if (THREAD_BUDGET > 0 && used >= THREAD_BUDGET) return `thread ${l.thread} used ${used} fresh tokens (≥ the thread budget ${THREAD_BUDGET})`
@@ -2246,14 +2365,14 @@ function retireMailLane(l: Lane, why: string, where: 'event' | 'start' | 'cut' |
   l.closed_at ??= nowIso()
   l.rotated = { why, at: l.closed_at, where }
   saveState()
-  appendJsonl('lanes.jsonl', { lane: l.id, kind: 'mail_lane_rotated', why, where, thread: l.thread, thread_fresh: S.threads[l.thread]?.fresh ?? 0,
+  appendJsonl('lanes.jsonl', { lane: l.id, kind: 'mail_lane_rotated', why, where, thread: l.thread, thread_fresh: threadById(l.thread)?.fresh ?? 0,
     last_fresh: l.runs > 0 ? lastRunFresh(l) : null, runs: l.runs, to: to ?? null })
   ledger({ lane: 'router', thread: l.thread, kind: 'lane_lifecycle', text: `讀信線 ${l.id} 換新（${why}）：下一則信箱事件開新的讀信線，帶這條線的帳本摘要；決定卡和交給主線的事都還在。`,
-    refs: { mail_lane_rotated: l.id, why, where, thread_fresh: S.threads[l.thread]?.fresh ?? 0 } })
+    refs: { mail_lane_rotated: l.id, why, where, thread_fresh: threadById(l.thread)?.fresh ?? 0 } })
   logos('lane.mail_rotated', { lane: l.id, why, where, thread: l.thread })
 }
 function mailLane(): Lane {
-  let l = S.mail_lane ? S.lanes[S.mail_lane] : undefined
+  let l = S.mail_lane ? laneById(S.mail_lane) : undefined
   const stale = !!l && l.runs > 0 && Date.now() - Date.parse(l.last) > RESUME_MAX_AGE_MS && !laneBusy(l.id)
   const rotate = !!l && !stale && l.status !== 'closed' && !laneBusy(l.id) ? mailRotateWhy(l) : null   // WO-131: a busy lane's next event is moved at its start
   if (!l || l.status === 'closed' || stale || rotate) {
@@ -2407,7 +2526,7 @@ function dueWake(m: number): string | null {
   const w = waitsOf(e).find(x => x.mail_id === m && pendingWait(x))
   if (!e || !w || w.urgency !== 'defer' || w.due_woke) return null
   events.note(e.id, { waits: waitsOf(e).map(x => x.mail_id === m && pendingWait(x) ? { ...x, due_woke: nowIso() } : x) })
-  const lane = S.lanes[w.lane]
+  const lane = laneById(w.lane)
   const parked = deferredMain(e.id)
   const has = ((e.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && !parked)
   if (has) { ledger({ lane: 'router', thread: w.thread, event: e.id, kind: 'fyi', text: `信箱 #${m} 快到期；這件事主線手上已經有了，不再叫醒。`, refs: { mail_due: m } }); return null }
@@ -2419,7 +2538,7 @@ function dueWake(m: number): string | null {
 }
 /** WO-128: the item of a due wake: the card, the deadline, and how to answer it */
 function dueWakeText(hid: string, w: Wait, said: string): string {
-  const lane = S.lanes[w.lane]
+  const lane = laneById(w.lane)
   return [`〔要你決定｜快到期｜${hid}｜信箱 #${w.mail_id}〕${lane ? `${laneLabel(lane)}（${w.lane}）` : w.lane}${w.item === 'card' ? '附了決定卡的信' : '放進你信箱的事'}快到期了`
       + `${w.deadline ? `（期限 ${whenOf(w.deadline)}）` : ''}：「${w.title || w.decide}」。它等得起，所以先前沒有單獨叫醒你；現在只為這一件叫你。`,
     ...cardLines({ ...w.card, ...(w.deadline ? { deadline: w.deadline } : {}) }, whenOf),
@@ -2589,8 +2708,9 @@ function mailDecision(ev: InEvent): Decision {
   const noReply = cardNeedsNoReply(card, wait?.item !== 'lane_item' && (ev.mail_no_reply === true || wait?.no_reply === true), ev.decision, ev.note)
   if (noReply) meetCardAnswer(m, peer, origin, wait)
   const thread = ev.thread ?? wait?.thread ?? (origin?.thread as string | undefined) ?? null
-  let lane = thread && S.threads[thread]?.lane ? S.lanes[S.threads[thread].lane!] : undefined
-  lane ??= (ev.lane ? S.lanes[String(ev.lane)] : undefined) ?? (origin?.lane ? S.lanes[String(origin.lane)] : undefined)
+  const owner = thread && threadById(thread)?.lane
+  let lane = owner ? laneById(owner) : undefined
+  lane ??= (ev.lane ? laneById(String(ev.lane)) : undefined) ?? (origin?.lane ? laneById(String(origin.lane)) : undefined)
   if (!lane) return { rule: 'mail-decision', target: 'main', note: `no lane for thread ${thread ?? '-'} (mail #${m}): the main does it` }
   // the lane that resumes it; closed or too old (the existing rules): a fresh lane on the same thread with the ledger summary. The mail lane is one per agent
   let target = lane, summary: string | undefined, how = lane.runs > 0 ? `resume ${lane.session_id}` : `new session ${lane.session_id}`
@@ -2810,7 +2930,7 @@ function itemEventId(ref: ItemRef): string {
   const id = 'item-' + ref.onsen_item_id + '-v' + ref.onsen_version
   // A full peek can route this same version again. Its former lane's obligations are closed.
   const previous = events?.get(id)?.lane
-  return S.lanes[previous]?.status === 'closed' ? id + '-' + shortId() : id
+  return laneById(previous)?.status === 'closed' ? id + '-' + shortId() : id
 }
 function routeMainItem(ev: InEvent): Decision {
   const ref = ev.onsen_items![0]!
@@ -2880,7 +3000,7 @@ function dropQueued(it: QItem, thread: string, why: string): void {
   endRun(it, 'dropped', { why: `thread stopped (${why})` })
   events?.settleUnrun(it.ev.id, 'dropped', `router: thread stopped (${why})`)      // PL2: dropped, not met: nobody answered
   const more = it.extra?.length ? `（連同同時排進來的另外 ${it.extra.length} 則）` : ''
-  ledger({ lane: S.lanes[it.lane]?.id ?? 'router', thread, event: it.ev.id, kind: 'fyi',
+  ledger({ lane: laneById(it.lane)?.id ?? 'router', thread, event: it.ev.id, kind: 'fyi',
     text: `對話線 ${thread} 已經關閉（${why}），排隊中的 ${it.ev.from} 的訊息沒有處理，也沒有開車道${more}。內容：${it.ev.text.slice(0, 160)}`,
     refs: { drained: true, stopped: why, btcc_msg_id: it.ev.btcc_msg_id ?? null } })
   routeRow({ event: it.ev.id, source: it.ev.source, from: it.ev.from, rule: 'thread-stopped-drain', target: 'ledger', lane: it.lane, thread, note: `thread stopped (${why}): queued event not run` }, it.ev)
@@ -2889,7 +3009,7 @@ const peerEventOf = (it: QItem): boolean => it.ev.source === 'mesh' && !it.ev.sy
 export function drainStoppedThread(thread: string, why: string): number {
   let n = 0
   for (const it of [...queue.values()]) {
-    if (it.state !== 'queued' || !peerEventOf(it) || S.lanes[it.lane]?.thread !== thread) continue
+    if (it.state !== 'queued' || !peerEventOf(it) || laneById(it.lane)?.thread !== thread) continue
     dropQueued(it, thread, why); n++
   }
   if (n) saveState()
@@ -2905,7 +3025,7 @@ function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'
   const call = meshCall(ev)
   const quiet = call && (ev.no_reply || ev.urgency === 'silent')
   // The peer can supply a thread already over the limit on its very first call.
-  if (!t && call && ev.thread && !S.threads[ev.thread]) t = ensureThread(ev.thread, laneId ?? 'main', ev.from, ev.hop ?? 0)
+  if (!t && call && ev.thread && !threadById(ev.thread)) t = ensureThread(ev.thread, laneId ?? 'main', ev.from, ev.hop ?? 0)
   // M3 (PL1): the stopped event's record says why and where (the router opens it here, with what it owes; the hand-over below moves it to the main)
   const peer = ev.source === 'mesh' && !ev.no_reply && !quiet && !ev.synthetic && !!ev.from && ev.from !== 'main'
   const record = recordInbound(ev, { owner: quiet ? 'router' : laneId ?? 'main', lane: laneId && laneId !== 'main' ? laneId : null, thread: t?.id ?? ev.thread ?? null,
@@ -2930,7 +3050,7 @@ function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'
       if (r?.delivered === true) events.add(ev.id, { kind: 'peer', level: 'stop-notice', to: ev.from.toLowerCase(), owner: 'router', state: 'met', by: 'router', ref: String(r.msgId ?? '') }, { tool: 'router' })
     }).catch(() => {})
   // M3: the peer's message is owed an answer nobody else can give now: the main gets it, once (M4 wakes it through M1)
-  if (D.role === 'tg' && events) asWake({ kind: 'other', rule: 'handoff-thread-stop', urgency: 'ordered', lane: laneId ?? null }, () => handToMain(ev.id, laneId ? S.lanes[laneId] : undefined, text, undefined, undefined, 1000, false))   // WO-147
+  if (D.role === 'tg' && events) asWake({ kind: 'other', rule: 'handoff-thread-stop', urgency: 'ordered', lane: laneId ?? null }, () => handToMain(ev.id, laneId ? laneById(laneId) : undefined, text, undefined, undefined, 1000, false))   // WO-147
   return { ...route, handoff: true }
 }
 /** 002w (C, gaps 1, 15): THE outbound gate of a conversation, for a lane's reply_agent, the router's interim and the main's send_to_agent alike: may a send
@@ -3019,7 +3139,7 @@ export function effectiveClass(trigger: string, askedCls: string | undefined | n
 }
 
 function toThreadOwner(ev: InEvent, o: ThreadOwner, base: Pick<Decision, 'rule' | 'thread'>): Decision {
-  const t = o.thread ? S.threads[o.thread] ?? null : null
+  const t = o.thread ? threadById(o.thread) ?? null : null
   const gate = ev.mail_call ? null : threadGate(t, ev)
   if (gate) return stopThread(ev, t, gate, o.owner)
   if (o.owner === 'main') {
@@ -3028,7 +3148,7 @@ function toThreadOwner(ev: InEvent, o: ThreadOwner, base: Pick<Decision, 'rule' 
     return { ...base, target: 'main', note: `thread ${thread ?? '-'} belongs to main`, thread }
   }
   ev.cls = effectiveClass(ev.trigger!, o.cls)
-  return dispatch(ev, S.lanes[o.owner], base)
+  return dispatch(ev, laneById(o.owner), base)
 }
 
 async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
@@ -3039,8 +3159,8 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
   let closed: Decision | undefined
   if (meshCall(ev)) {
     const id = ev.tkey?.thread ?? threadOwnerFor(ev)?.thread ?? ev.thread
-    const t = id ? S.threads[id] : undefined
-    const laneClosed = t?.state === 'closed' || (t?.lane && S.lanes[t.lane]?.status === 'closed')
+    const t = id ? threadById(id) : undefined
+    const laneClosed = t?.state === 'closed' || (t?.lane && laneSummary(t.lane)?.status === 'closed')
     if (t && (!t.peer || t.peer === ev.from) && (t.stopped || laneClosed)) {
       const gated = t.stopped && !laneClosed
       const target = ev.urgency === 'silent' || (gated && ev.no_reply) ? 'ledger' : 'main'
@@ -3061,21 +3181,21 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
       if (ev.thread || ev.reply_to_id) {
         const o = threadOwnerFor(ev)
         if (o?.owner === 'main' && o.thread) {
-          const gate = threadGate(S.threads[o.thread] ?? null, ev); saveState()
-          if (gate) return stopThread(ev, S.threads[o.thread] ?? null, gate, 'main')
+          const gate = threadGate(threadById(o.thread) ?? null, ev); saveState()
+          if (gate) return stopThread(ev, threadById(o.thread) ?? null, gate, 'main')
           return { ...base, target: 'main', thread: o.thread, ...batch }
         }
       }
       return { ...base, target: 'main', ...(r.batch && ev.tkey?.thread ? { thread: ev.tkey.thread } : {}), ...batch }
     }
     case 'key_owner': {                                           // WO-164: the owner of the item's keyed thread (a ticket, a mail conversation, an incident …)
-      const t = ev.tkey?.thread ? S.threads[ev.tkey.thread] : undefined
-      const runLane = ev.tkey?.lane && S.lanes[ev.tkey.lane]?.status !== 'closed' ? ev.tkey.lane : null      // Chiron 16:50Z (7): the lane of the same run
+      const t = ev.tkey?.thread ? threadById(ev.tkey.thread) : undefined
+      const runLane = ev.tkey?.lane && laneById(ev.tkey.lane)?.status !== 'closed' ? ev.tkey.lane : null      // Chiron 16:50Z (7): the lane of the same run
       const owner = runLane ?? (t ? threadOwner(t) : null)
       if (!owner || (!t && !runLane)) return { ...base, target: 'main', note: `thread ${ev.tkey?.thread ?? '-'} has no owner now: the main` }
       const what = runLane ? `run ${runOf(ev.refs, ev.meta?.run_id)} is still ${runLane}'s` : `thread ${t!.id} (${t!.key_kind}:${t!.key}) belongs to ${owner}`
       if (owner === 'main') return { ...base, target: 'main', ...(t ? { thread: t.id } : {}), note: what }
-      const lane = S.lanes[owner]
+      const lane = laneById(owner)
       if (lane?.kind === 'mail') { ev.trigger = 'mail'; ev.cls = 'mail' }
       const d = dispatch(ev, lane?.kind === 'mail' ? mailLane() : lane, base)
       return { ...d, ...(t ? { thread: t.id } : {}), note: `${what}${d.note ? `: ${d.note}` : ''}` }
@@ -3099,11 +3219,11 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
       return closed ?? { ...base, target: 'ledger', note: o ? `no session opened; answer to ${o.owner} → digest` : 'no session opened', thread: o?.thread ?? undefined }
     }
     case 'quoted_lane': {
-      const lane = S.lanes[S.botmsgs[ev.reply_to_message_id!]]
+      const lane = laneById(S.botmsgs[ev.reply_to_message_id!])
       return dispatch(ev, lane, base)
     }
     case 'topic_worker': {
-      const lane = S.lanes[S.topics[ev.message_thread_id!]]
+      const lane = laneById(S.topics[ev.message_thread_id!])
       return dispatch(ev, lane, base)
     }
     case 'thread_owner':
@@ -3122,9 +3242,9 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
       if (!wo) return { ...base, target: 'main', note: ev.tkey ? 'a work order with no ticket field (refs.ticket): no worker to open for it; the main does the work'
         : 'a work order with no [WO-n] in its text: no worker to open for it; the main does the work' }
       const key = `WO-${wo}`
-      let lane = S.tickets[key] ? S.lanes[S.tickets[key]] : undefined
+      let lane = S.tickets[key] ? laneById(S.tickets[key]) : undefined
       if (!lane || lane.status === 'closed') {
-        const onThread = ev.tkey?.thread && S.threads[ev.tkey.thread] ? ev.tkey.thread : undefined     // WO-164: the ticket's thread already exists: the worker goes on it
+        const onThread = ev.tkey?.thread && threadById(ev.tkey.thread) ? ev.tkey.thread : undefined     // WO-164: the ticket's thread already exists: the worker goes on it
         const opened = await openWorkerLane(`工單 ${key}`, `工單 ${key} 由分流器開線`, onThread ? { thread: onThread } : {})
         if (!opened) return { ...base, target: 'main', note: `no worker topic for ${key} (${lastTopicRefusal ? 'topic mode not usable' : 'topic mode off or refused'}): the main does the work` }
         lane = opened
@@ -3140,14 +3260,14 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
       if (inc) return inc
       // a peer opening a conversation that already carries ITS thread id: bind our lane to it
       let t: Thread | null = null
-      if (ev.thread && !S.threads[ev.thread]) {
+      if (ev.thread && !threadById(ev.thread)) {
         const hopIn = Math.max(ev.hop ?? 1, 1)
         if (hopIn > HOP_LIMIT) return stopThread(ev, null, { why: 'hop', note: `hop ${hopIn} > limit ${HOP_LIMIT}` }, null)
         t = ensureThread(ev.thread, null, ev.from, hopIn)
       }
       // WO-164: the item's keyed thread already exists (a schedule's earlier run, a ticket, an incident, a mail conversation nobody owns now): the new reflex
       // lane goes on it, a lane and a session of its own (point 4: no session is resumed for a schedule), its budget and hops counted from here
-      const keyed = !t && ev.tkey?.thread && ev.tkey.key_kind !== 'peer_call' ? S.threads[ev.tkey.thread] : undefined
+      const keyed = !t && ev.tkey?.thread && ev.tkey.key_kind !== 'peer_call' ? threadById(ev.tkey.thread) : undefined
       if (keyed) freshRunOnThread(keyed)
       const lane = newLane('reflex', { thread: t?.id ?? keyed?.id, critical })
       noteAlert(ev, lane.thread)
@@ -3197,7 +3317,10 @@ function isPeerEvent(ev: InEvent): boolean {
 }
 const tokensPerEvent = (peer: string): number => {
   let tok = 0, runs = 0
-  for (const t of Object.values(S.threads)) if (t.peer === peer && t.lane && S.lanes[t.lane]) { tok += S.lanes[t.lane].tokens_in; runs += S.lanes[t.lane].runs }
+  for (const t of threadSummaries(peer)) if (t.lane) {
+    const l = laneSummary(t.lane)
+    if (l) { tok += l.tokens_in; runs += l.runs }
+  }
   return runs && tok ? Math.round(tok / runs) : num('LANES_FLOOD_TOKENS_PER_EVENT', 300_000)
 }
 const sampleOf = (arr: string[], ev: InEvent): void => { if (arr.length < 3) arr.push(ev.text.replace(/\s+/g, ' ').trim().slice(0, 160)) }
@@ -3378,8 +3501,8 @@ function alertRepeat(ev: InEvent, critical: boolean): Decision | null {
   const fp = alertFingerprint(ev.from, ev.text)
   const rec = S.alert_fp?.[fp]
   if (!rec || rec.sev !== alertSeverity(ev)) return null
-  const th = S.threads[rec.thread]
-  const owner = th?.lane ? S.lanes[th.lane] : undefined
+  const th = threadById(rec.thread)
+  const owner = th?.lane ? laneById(th.lane) : undefined
   if (!th || !owner || owner.status === 'closed') return null
   const open = [...queue.values()].filter(i => i.lane === owner.id && i.state !== 'done')
   const busy = laneBusy(owner.id)                                    // M5: one definition of busy
@@ -3517,7 +3640,7 @@ function incidentMerge(ev: InEvent, critical: boolean): Decision | null {
   const key = incidentKeyOf(ev)
   const rec = key ? S.incidents?.[key] : undefined
   if (!key || !rec) return null
-  const lane = S.lanes[S.threads[rec.thread]?.lane ?? ''] ?? S.lanes[rec.lane]
+  const lane = laneById(threadById(rec.thread)?.lane ?? '') ?? laneById(rec.lane)
   if (!lane || lane.status === 'closed' || lane.kind !== 'reflex') return null
   const run = running.get(lane.id)
   const waiting = [...queue.values()].find(i => i.lane === lane.id && i.state === 'queued')
@@ -3683,14 +3806,14 @@ function syncSteer(laneId: string, restored?: QItem): void {
     if (!delivered) { left.push(s); continue }
     const waitMs = Date.now() - s.sent
     if (s.merged) {                                                  // WO-132 (item 2): an alert of the run's incident: it rides in the run's event set (extra)
-      ledger({ lane: laneId, thread: S.lanes[laneId]?.thread ?? null, event: s.ev.id, kind: 'action',
+      ledger({ lane: laneId, thread: laneById(laneId)?.thread ?? null, event: s.ev.id, kind: 'action',
         text: `incident merge delivered：${s.ev.from} 的警報在 ${Math.round(waitMs / 100) / 10} 秒後交給 ${s.run} 正在跑的那一趟（${m.event === 'Stop' ? '它要結束時攔下來' : `工具 ${m.tool || '-'} 之後`}）：${clip(s.ev.text, 160)}`,
         refs: { incident: 'delivered', id: s.ev.id, run: s.run, wait_ms: waitMs, via: m.event ?? null, tool: m.tool || null } })
     } else {
-      ledger({ lane: laneId, thread: S.lanes[laneId]?.thread ?? null, event: s.ev.id, kind: 'action',
+      ledger({ lane: laneId, thread: laneById(laneId)?.thread ?? null, event: s.ev.id, kind: 'action',
         text: `steering delivered：${s.ev.from} 的訊息在 ${Math.round(waitMs / 100) / 10} 秒後交給 ${s.run} 正在跑的那一趟（${m.event === 'Stop' ? '它要結束時攔下來' : `工具 ${m.tool || '-'} 之後`}）：${clip(s.ev.text, 160)}`,
         refs: { steer: 'delivered', id: s.ev.id, run: s.run, wait_ms: waitMs, via: m.event ?? null, tool: m.tool || null, message_id: s.ev.meta?.message_id ?? null } })
-      logos('lane.steer', { lane: laneId, thread: S.lanes[laneId]?.thread ?? null, event: s.ev.id, run: s.run, phase: 'delivered', wait_ms: waitMs, via: m.event ?? null })
+      logos('lane.steer', { lane: laneId, thread: laneById(laneId)?.thread ?? null, event: s.ev.id, run: s.run, phase: 'delivered', wait_ms: waitMs, via: m.event ?? null })
     }
     const field = s.merged ? 'extra' : 'steered'
     if (q && !q[field]?.some(e => e.id === s.ev.id)) {
@@ -3751,7 +3874,7 @@ function armSteerTimer(): void {
   if (steerTimer) return
   steerTimer = setInterval(() => {
     for (const id of Object.keys(S?.steering ?? {})) {
-      const lane = S.lanes[id]
+      const lane = laneById(id)
       if (lane && running.has(id)) syncSteer(id)
       else if (lane) { queueSteering(lane, settleSteering(lane), 'ended'); pump() }      // nothing runs that could take it (should not happen: the exit handler settles it)
       else delete S.steering![id]
@@ -3961,7 +4084,7 @@ function runEvents(it: QItem | undefined): InEvent[] {
 const runEventIds = (tok: RunTok): string[] => { const ids = runEvents(queue.get(tok.evId)).map(e => e.id); return ids.length ? ids : [tok.evId] }
 /** H05: the thread's budget state as the budget accounting holds it: the fresh tokens its runs spent (freshTokens) and the limit (THREAD_BUDGET) */
 const budgetOf = (thread: string | undefined): { thread: string | null; used: number; limit: number } =>
-  ({ thread: thread ?? null, used: (thread && threadFresh(S.threads[thread])) || 0, limit: THREAD_BUDGET })
+  ({ thread: thread ?? null, used: (thread && threadFresh(threadById(thread))) || 0, limit: THREAD_BUDGET })
 /** the run is over (or a queued one will never start) */
 function endRun(it: QItem, reason: string, f: Record<string, unknown> = {}): void {
   if (it.rid) runRec(it, 'exited', { reason, ...f })
@@ -4008,7 +4131,7 @@ function restoreRuns(): void {
       summary: r.summary ?? undefined, enqueued: String(r.enqueued ?? r.created), rid: r.id, ...(r.extra ? { extra: r.extra } : {}), ...(r.deaths ? { deaths: r.deaths } : {}),
       ...(r.steered ? { steered: r.steered } : {}) }
     if (r.state === 'queued') {
-      if (S.lanes[it.lane]?.status === 'closed' && releaseClosedQueue(it)) continue
+      if (laneById(it.lane)?.status === 'closed' && releaseClosedQueue(it)) continue
       queue.set(it.ev.id, it); continue
     }
     // 002f, 002k G11: it was running under the previous daemon: that run cannot report any more. Its process is stopped, it gets the exit
@@ -4018,7 +4141,7 @@ function restoreRuns(): void {
       it.run = r.run
       syncSteer(it.lane, it)
     }
-    const lane = S.lanes[it.lane]
+    const lane = laneById(it.lane)
     // 002y (X-2): a restart that run had sent with no result yet: its record is settled, 結果不明 (the daemon stopped with the run)
     for (const p of (Array.isArray(r.restarts) ? r.restarts : []) as PendingRestart[])
       restartLedger({ id: it.lane, thread: lane?.thread ?? null }, it.ev.id, String(r.run ?? '?'), p, 'unknown', 'daemon 重啟時這一趟還在跑，被切斷')
@@ -4139,15 +4262,15 @@ function reapOrphan(pid: number, run: string): void {
 export function laneBusy(laneId: string): boolean { return running.has(laneId) || [...queue.values()].some(i => i.lane === laneId && i.state !== 'done') }
 function enqueue(ev: InEvent, laneId: string, priority: number, summary?: string): void {
   // WO-131: the first event of a mail lane that replaced a renewed one carries the old thread's ledger summary (once)
-  const ml = S.lanes[laneId]
+  const ml = laneById(laneId)
   if (summary === undefined && ml?.kind === 'mail' && ml.prev_thread && ml.runs === 0 && !ml.summary_given) {
     summary = threadSummary(ml.prev_thread) || undefined; ml.summary_given = true; saveState()
   }
   const it: QItem = { ev, lane: laneId, state: 'queued', attempts: 0, priority, summary, enqueued: nowIso() }
   // 002k (B12): alert repeats that came while this thread had no run to take them start its next run
-  const th = S.threads[S.lanes[laneId]?.thread ?? '']
+  const th = threadById(ml?.thread ?? '')
   if (th?.repeats?.length) { it.extra = [...th.repeats]; th.repeats = []; saveState() }
-  if (S.lanes[laneId]) openLaneEvent(ev, S.lanes[laneId])          // M3: the event's record and what it owes
+  if (ml) openLaneEvent(ev, ml)          // M3: the event's record and what it owes
   queueRun(it)
   pump()
 }
@@ -4482,7 +4605,7 @@ function coalescible(e: InEvent): boolean {
 }
 function coalesce(it: QItem, waiting: QItem[]): void {
   if (!coalescible(it.ev) || it.attempts > 0) return
-  const lane = S.lanes[it.lane]
+  const lane = laneById(it.lane)
   if (!lane || lane.critical) return
   const more = waiting.filter(o => o !== it && o.lane === it.lane && o.state === 'queued' && o.attempts === 0 && o.ev.from === it.ev.from && coalescible(o.ev))
   if (!more.length) return
@@ -4491,7 +4614,7 @@ function coalesce(it: QItem, waiting: QItem[]): void {
   for (const o of more) {
     endRun(o, 'merged', { into: it.ev.id })
     events?.settleUnrun(o.ev.id, 'merged', `coalesced into ${it.ev.id}`, it.ev.id)       // PL2: merged into the run that answers it, not met
-    routeRow({ event: o.ev.id, source: o.ev.source, from: o.ev.from, rule: 'coalesced', target: 'lane', lane: it.lane, thread: S.lanes[it.lane]?.thread ?? null, into: it.ev.id, note: `handled in the same run as ${it.ev.id}` }, o.ev)
+    routeRow({ event: o.ev.id, source: o.ev.source, from: o.ev.from, rule: 'coalesced', target: 'lane', lane: it.lane, thread: laneById(it.lane)?.thread ?? null, into: it.ev.id, note: `handled in the same run as ${it.ev.id}` }, o.ev)
   }
   logos('lane.coalesced', { lane: it.lane, event: it.ev.id, with: more.map(o => o.ev.id) })
 }
@@ -4517,8 +4640,8 @@ export function followupTick(): void {
     // PL3: a follow-up is another run on its ORIGIN event's record (its line is a raise or it is refused, M3), not a new matter
     if (queue.has(f.event)) continue                                         // that event has a run queued or running: the follow-up waits for it
     f.state = 'fired'; f.fired = nowIso(); f.fired_event = f.event; changed = true
-    const th = S.threads[f.thread]
-    let lane = th?.lane ? S.lanes[th.lane] : undefined
+    const th = threadById(f.thread)
+    let lane = th?.lane ? laneById(th.lane) : undefined
     if (!lane || lane.status === 'closed') lane = newLane('reflex', { thread: f.thread })
     const rec = events?.get(f.event)
     const ev: InEvent = { id: f.event, source: 'mesh', from: f.from, text: String(rec?.text ?? f.note), meta: {}, notif: { method: '', params: {} },
@@ -5312,7 +5435,7 @@ let busyRetry: ReturnType<typeof setTimeout> | null = null
 const busyNoted = new Map<string, number>()
 /** true = the run must not start now (its session id is live in another process); the event stays queued */
 function sessionBusy(it: QItem): boolean {
-  const lane = S.lanes[it.lane]
+  const lane = laneById(it.lane)
   if (!lane) return false
   const { sid, fork } = runSession(lane)
   if (fork) return false
@@ -5359,13 +5482,13 @@ function receivedRun(it: QItem, given: Set<string>, gone: Set<string>, receiver:
   return readyRun
 }
 function startRun(it: QItem, acquired = false): void {
-  const lane = S.lanes[it.lane]
+  const lane = laneById(it.lane)
   if (!lane) {                                                             // 002w (A, gap 22): what its event set owes goes to the main
     endRun(it, 'died', { why: 'lane gone' })
     runEnded(undefined, it, { reason: 'gone', said: `車道 ${it.lane} 已經不在，事件 ${it.ev.id} 沒有車道處理。` })
     saveState(); return
   }
-  const th = S.threads[lane.thread]
+  const th = threadById(lane.thread)
   // WO-131: a mail lane's event is never refused for the budget (that refusal escalated nothing and the reminders after it vanished): a mail lane renewed by
   // its rule, or due for it now (its thread or its last run over a threshold, or the thread over the budget), hands the event to the current mail lane
   if (lane.kind === 'mail' && (lane.rotated || (lane.status !== 'closed' && mailRotateWhy(lane)))) {
@@ -5528,7 +5651,7 @@ function startRun(it: QItem, acquired = false): void {
         if (!budgetStop && THREAD_BUDGET > 0) {                          // 002k (H11): the budget is checked after every assistant turn, not only before the run
           let sofar = 0
           for (const u2 of usage.values()) sofar += u2.fresh              // 002l (D7): fresh tokens only; the cache reads of a fork's context are not spent again
-          const total = threadFresh(S.threads[lane.thread]) + sofar
+          const total = threadFresh(threadById(lane.thread)) + sofar
           if (total >= THREAD_BUDGET) { budgetStop = { total, at: Date.now() }; try { child.kill('SIGTERM') } catch {} }
           else if (!warnedBudget && total >= THREAD_BUDGET * BUDGET_WARN_FRAC()) {
             warnedBudget = true
@@ -5603,7 +5726,8 @@ function startRun(it: QItem, acquired = false): void {
     queueSteering(lane, steerLeft, signal ? `was stopped (${signal})` : `ended (exit ${code})`)
     const lastResults = tools.filter(t => t.result).slice(-2).map(t => t.result!)   // 002l (D8): the last tool results, for a cut run's partial
     closeRecord(lane, { runId, evId: it.ev.id, tools, lastText, lastResults, signal: signal ?? null })      // 002l (D3): a lane closed while this run ran: what it reached
-    if (S.threads[lane.thread]) { S.threads[lane.thread].tokens += tin; S.threads[lane.thread].fresh = (S.threads[lane.thread].fresh ?? 0) + tfresh }   // 002l (D1, D7): the budget counts tfresh
+    const totals = threadById(lane.thread)
+    if (totals) { totals.tokens += tin; totals.fresh = (totals.fresh ?? 0) + tfresh }   // 002l (D1, D7): the budget counts tfresh
     releaseClaims(lane.id, 'run ended')
     const names = tools.map(t => t.name.replace(/^mcp__lane__/, 'lane:'))
     const closers = tools.filter(t => ['mcp__lane__reply_agent', 'mcp__lane__receipt', 'mcp__lane__notify_joey', 'mcp__lane__ask_joey', 'mcp__lane__handoff_main',
@@ -5660,7 +5784,7 @@ function startRun(it: QItem, acquired = false): void {
       // 002k (H11): a cap or the thread budget is a stop, not a failure to retry. 002l (D8): the partial keeps the last tool results too
       const partial = [last || `（還沒有文字結果；用過 ${[...new Set(names)].join('、') || '沒有工具'}）`,
         ...(lastResults.length ? [`最後的工具結果：${lastResults.join(' ｜ ')}`] : [])].join(' ').slice(0, 900)
-      const th2 = S.threads[lane.thread]
+      const th2 = threadById(lane.thread)
       const capped = reason === 'budget' ? 'budget' : reason === 'cap_usd' ? 'usd' : 'turns'
       const why = capped === 'budget'
         ? `預算：thread ${lane.thread} 在這一趟的途中用到 ${budgetStop!.total} token（新的輸入、快取寫入與輸出；快取重讀不算），達到預算 ${THREAD_BUDGET}，這一趟已經中止（${usage.size} 次呼叫之後）。`
@@ -5677,7 +5801,7 @@ function startRun(it: QItem, acquired = false): void {
     if (bf) said = `${said}\n${blockedLine(bf)}`                        // WO-132 (item 4): what still counts rides the exit rule's hand-over to the main, if any
     if (requeue) {                                                      // WO-131: once, on a fresh mail lane, with what this run did; never escalated for the budget
       it.ev.budget_requeued = true
-      moveToMailLane(it, lane, `the budget cut run ${runId} (thread ${lane.thread} at ${budgetStop?.total ?? S.threads[lane.thread]?.fresh ?? 0})`, tools.map(stepLine))
+      moveToMailLane(it, lane, `the budget cut run ${runId} (thread ${lane.thread} at ${budgetStop?.total ?? threadById(lane.thread)?.fresh ?? 0})`, tools.map(stepLine))
       if (S.wall) void wallDown(runId)                                  // as runEnded does: a run that reached the model takes the lanes' wall down
       saveState()
       pump()
@@ -5728,7 +5852,7 @@ async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, r
     warnSend(D.log, 'push', D.joeyChatId(), e); return null
   }
 }
-function laneLabel(l: Lane): string { return `${KIND_NAME[l.kind]}#${l.n}` }
+function laneLabel(l: Pick<Lane,'kind'|'n'>): string { return `${KIND_NAME[l.kind]}#${l.n}` }
 
 // ================================================================== lanes-topics (item 2): which topic an outgoing Telegram message goes into
 // Measured 11-23 (lanes-topics.ts): a bot message is inside a topic only when it carries message_thread_id; reply_parameters alone puts it outside, though
@@ -5808,7 +5932,9 @@ export function topicName(thread: unknown): string | undefined {
 export function topicLine(thread: unknown): { anchor?: string; state: 'open' | 'closed' } | undefined {
   const k = topicId(thread)
   if (k == null || !S) return undefined
-  const lanes = Object.values(S.lanes).filter(l => l.kind === 'worker' && l.topic != null && String(l.topic) === String(k))
+  const lanes: LaneSummary[] = Object.values(S.lanes).filter(l => l.kind === 'worker' && l.topic === k)
+  if (archive) lanes.push(...archive.topic(k).filter(l => !Object.hasOwn(S.lanes, l.id)))
+  lanes.sort((a,b) => a.n - b.n)
   const lane = lanes.find(l => l.status !== 'closed') ?? lanes[lanes.length - 1]
   return lane ? { ...(lane.anchor ? { anchor: lane.anchor } : {}), state: lane.status === 'closed' ? 'closed' : 'open' } : undefined
 }
@@ -5886,7 +6012,7 @@ function recordInbound(ev: InEvent, o: { owner: string; lane?: string | null; th
   const was = events.get(ev.id)
   const f = { ...evFields(ev), ...(o.fields ?? {}) }
   if (was) { if (Object.keys(f).some(k => JSON.stringify(was[k]) !== JSON.stringify(f[k]))) events.note(ev.id, f); return events.get(ev.id) }
-  const lane = o.lane ? S.lanes[o.lane] : undefined
+  const lane = o.lane ? laneById(o.lane) : undefined
   const cls = o.class ?? evClassOf(ev, lane)
   const reply = cls === 'peer' && !ev.wake && isPeerEvent(ev) ? inboundPeerReply(ev) : undefined
   const obs = o.obligations ?? []
@@ -5944,8 +6070,9 @@ function restorePeerReplies(): void {
 /** after routing: the event has its record (the route opened it, or this does, as information), with the router's marks on it */
 function recordRoute(ev: InEvent, d: Decision): void {
   if (!events || D.role !== 'tg') return
-  const lane = d.lane && S.lanes[d.lane] ? d.lane : null
-  recordInbound(ev, { owner: d.target === 'main' ? 'main' : d.target === 'lane' && lane ? lane : 'router', lane, thread: d.thread ?? (lane ? S.lanes[lane].thread : ev.thread ?? null) })
+  const routed = d.lane ? laneSummary(d.lane) : undefined
+  const lane = routed?.id ?? null
+  recordInbound(ev, { owner: d.target === 'main' ? 'main' : d.target === 'lane' && lane ? lane : 'router', lane, thread: d.thread ?? routed?.thread ?? ev.thread ?? null })
   // WO-175: the Call is handed to a session (main, or the lane's full id), or recorded only (no session: accepted and completed at once)
   const call = callOfEvent(ev.id)
   if (call) { try { onsenTap?.calls?.routed(ev.id, call, d.target === 'main' || d.handoff ? 'main' : d.target === 'lane' && lane ? lane : null) } catch {} }
@@ -5989,7 +6116,7 @@ function ownerOf(evId: string): string | undefined {
   const obs: Ob[] = e.obligations ?? []
   if (obs.some(o => o.kind === 'main')) return '主線'
   if (obs.some(o => o.kind === 'joey' && o.level === 'decision' && (o.state === 'met' || o.state === 'requested'))) return 'Joey 決定'
-  const lane = S?.lanes?.[String(e.owner ?? '')]
+  const lane = laneById(String(e.owner ?? ''))
   return lane ? laneLabel(lane) : undefined
 }
 // the due times of the obligations the router acts on (M3's one sweep), each set when the obligation is created: a hand-over the main has not finished
@@ -6287,7 +6414,7 @@ export const __setMeshSend = (f: ((b: any) => Promise<any>) | null): void => { m
 let mailToolHook: ((b: any) => Promise<any>) | null = null
 export const __setMailTool = (f: ((b: any) => Promise<any>) | null): void => { mailToolHook = f }      // tests only
 /** tests only: a run of an event, as the router's enqueue would leave it (the event's M3 record is opened as openLaneEvent does: every run's event has one) */
-export const __putQueue = (it: any): void => { if (S.lanes[it.lane]) openLaneEvent(it.ev, S.lanes[it.lane]); if (!it.rid && it.state === 'queued') { it.attempts ??= 0; queueRun(it) } else queue.set(it.ev.id, it) }
+export const __putQueue = (it: any): void => { const lane = laneById(it.lane); if (lane) openLaneEvent(it.ev, lane); if (!it.rid && it.state === 'queued') { it.attempts ??= 0; queueRun(it) } else queue.set(it.ev.id, it) }
 export const __runTok = (laneId: string): RunTok | undefined => running.get(laneId)?.tok     // tests only (E18)
 export const __runToken = (tok: RunTok): string | undefined => [...runTokens].find(([, t]) => t === tok)?.[0]   // tests only (the lane's LANE_RUN_TOKEN)
 /** tests only (002w): a Joey message handed to the run going on in this lane, as the steer hook's delivery records it (syncSteer) */
@@ -6313,7 +6440,7 @@ async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: numbe
   const answer = (events.get(tok.evId)?.obligations ?? []).find((o: Ob) => o.kind === 'peer' && o.level === 'answer' && o.state === 'handed' && (o.owner ?? 'lane') === 'lane') as Ob | undefined
   if (!ev || !answer) return null                                       // only an event that owes a peer an answer
   const from = answer.to!
-  const th = S.threads[lane.thread]
+  const th = threadById(lane.thread)
   const hop = (th?.hops ?? 0) + 1
   if (!outboundGate(th, hop, false, ev, lane.id).ok) return null           // 002w (C): past the limit the conversation is stopped (stopThread), not skipped silently
   const due = dueAt ?? Date.now() + PROMISE_MIN * 60_000                  // WO-128: a card that can wait: the main answers by the card's deadline
@@ -6460,7 +6587,7 @@ export function dueTick(now = Date.now()): void {
         continue
       }
     }
-    const lane = S.lanes[String(e.lane ?? '')]
+    const lane = laneById(String(e.lane ?? ''))
     if (o.kind === 'joey' && o.ring) {
       events.set(e.id, o.id, { rang: true }, { tool: 'router' })
       const text = S.wall ? `嚴重警報已收到，但${WALL_WORD[S.wall.kind] ?? '模型無法使用'}，現在沒有車道能查證。恢復後會補上查證結果（不再響鈴）。\n原文：${String(e.text ?? '').slice(0, 400)}`
@@ -6626,7 +6753,7 @@ export async function promiseCheck(o: { who: string; to: string; text: string; e
   // the event of the conversation the promise was made in: the peer's newest message on the send's thread; else the event the send is about
   // (a thread the send named, quoted, or kept a promise on; the peer's newest live thread is a guess, peerThread's `peer-thread`, and is not used: 002l D4)
   const conv = o.thread && o.thread_from !== 'peer-thread' && o.thread_from !== 'none' ? o.thread : null
-  const pev = (byMain && conv ? threadEvent(S.threads[conv])?.id : undefined) ?? o.ev
+  const pev = (byMain && conv ? threadEvent(threadById(conv))?.id : undefined) ?? o.ev
   const id = byMain && !pev ? `cm-${shortId()}` : undefined
   if (pev) recordPromise(pev, { by: o.who, to, text: commitmentText(cm), thread: byMain ? conv : o.thread, ref: o.ref })
   else if (id) events.open(id, { class: to === 'joey' ? 'joey' : 'peer', owner: 'main', thread: o.thread, text: cm.what,
@@ -6975,7 +7102,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
   const lane = S.lanes[tok.lane]
   if (!lane) throw new Error('lane gone')
   ;(tok.calls ??= []).push({ name: `mcp__lane__${name}`, input: a })
-  const th = S.threads[lane.thread]
+  const th = threadById(lane.thread)
   switch (name) {
     case 'notify_joey': return joeyLine(tok, lane, 'notify_joey', a)
     case 'watch': return D.watch ? D.watch(a ?? {}, lane.session_id) : '常駐程式暫時無法讀取現況。'
@@ -7402,7 +7529,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const key = resolvePath(D.workspaceDir, path)
       S.claims ??= {}
       const held = S.claims[key]
-      if (held && held.lane !== lane.id && (running.has(held.lane) || S.lanes[held.lane]?.status === 'running')) {   // a claim lives while its holder runs
+      if (held && held.lane !== lane.id && (running.has(held.lane) || laneById(held.lane)?.status === 'running')) {   // a claim lives while its holder runs
         ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'intent', text: `想改 ${path}，但 ${held.lane} 自 ${stamp(held.since)} 起佔用（${held.why}）：等它`, refs: { path: key, waiting_for: held.lane } })
         return `held: ${held.lane} claimed ${path} at ${stamp(held.since)} for "${held.why}". Do not edit it now: wait until that lane's run ends and claim again, or hand the change to the main with handoff_main.`
       }
@@ -7883,7 +8010,7 @@ function curatorEnd(laneId: string, how: 'done' | 'revoked' | 'ended', summary: 
     text: how === 'done' ? `整理線交回記憶寫入權：${summary.slice(0, 400)}` : how === 'revoked' ? `主線收回記憶寫入權（${laneId}）；還沒處理的記憶提案留在帳本，沒有丟。`
       : `整理線 ${laneId} 沒有交回記憶寫入權就結束了（${summary.slice(0, 300)}）；寫入權回到主線，還沒處理的記憶提案留在帳本，沒有丟。`, refs: { write_right: 'main', from: laneId, how } })
   if (how === 'ended' && c.event) asWake({ kind: 'lane_exit', rule: 'exit-curator', urgency: 'ordered', lane: laneId },             // WO-147
-    () => handToMain(c.event!, S.lanes[laneId], `整理線 ${laneId} 沒有用 curator_done 交回記憶寫入權就結束了（${summary.slice(0, 300)}）。`
+    () => handToMain(c.event!, laneById(laneId), `整理線 ${laneId} 沒有用 curator_done 交回記憶寫入權就結束了（${summary.slice(0, 300)}）。`
       + '寫入權已經回到你手上，記憶目錄又只有你寫；它沒處理的記憶提案還開著（memory_decide 決定，或之後再 curate_memory）。', undefined, undefined, 1000))
   if (how === 'done') {          // 002k (D1): the curator went through the proposals it was given: none is left open for ever (M3 holds their state)
     const given = new Set(c.given ?? [])
@@ -7928,7 +8055,7 @@ function kindLines(kind: LaneKind): string[] {
 const BUDGET_WARN_FRAC = (): number => { const n = Number(process.env.LANES_BUDGET_WARN_FRAC ?? 0.8); return Number.isFinite(n) && n > 0 && n < 1 ? n : 0.8 }
 function limitLines(lane: Lane): string[] {
   const turns = laneMaxTurns(lane.kind), usd = laneMaxUsd(lane.kind)
-  const th = S?.threads?.[lane.thread], used = threadFresh(th)
+  const th = threadById(lane.thread), used = threadFresh(th)
   const parts: string[] = []
   if (turns) parts.push(`這一趟最多 ${turns} 次模型呼叫（回合上限）`)
   if (usd) parts.push(`單趟花費上限 ${usd} 美元`)
@@ -8356,7 +8483,7 @@ async function openWorkerLane(title: string, brief: string, o: { joeyWords?: str
   }
   if (topic == null) return null
   const lane = newLane('worker', { title, topic, topic_name: name, ...(o.thread ? { thread: o.thread } : {}) })
-  if (o.thread && S.threads[o.thread]) freshRunOnThread(S.threads[o.thread])        // WO-164: a new worker on the ticket's thread counts its own budget
+  if (o.thread) freshRunOnThread(S.threads[o.thread])        // WO-164: a new worker on the ticket's thread counts its own budget
   if (topic != null) { S.topics[String(topic)] = lane.id; noteTopicName(topic, name) }
   S.threads[lane.thread].peer = null
   lane.anchor = writeAnchor(lane, brief, o.joeyWords ?? [])                   // lanes-topics (item 5)
@@ -8373,7 +8500,7 @@ async function openWorkerLane(title: string, brief: string, o: { joeyWords?: str
 // and nothing else under knowledge/; open_worker's result gives the main the path for REANCHOR.md.
 export const ANCHOR_DIR = join('knowledge', 'lines')
 function writeAnchor(lane: Lane, brief: string, words: string[]): string | undefined {
-  const taken = new Set(Object.values(S.lanes).filter(l => l.id !== lane.id && l.kind === 'worker' && l.status !== 'closed' && l.anchor).map(l => l.anchor!))
+  const taken = new Set([...laneSummaries()].filter(l => l.id !== lane.id && l.kind === 'worker' && l.status !== 'closed' && l.anchor).map(l => l.anchor!))
   const base = anchorSlug(lane.title, `worker-${lane.n}`)
   let rel = join(ANCHOR_DIR, `${base}.md`)
   for (let i = 2; taken.has(rel); i++) rel = join(ANCHOR_DIR, `${base}-${i}.md`)          // another open worker owns that one
@@ -8539,10 +8666,10 @@ function listLanes(filter: string): string {
   const rows: string[] = []
   const listed = new Set<string>()
   const life = history().sync('lanes')
-  const closedAt = (l: Lane) => l.closed_at ?? l.rotated?.at ?? life.closedAt(l.id)
-  for (const l of Object.values(S.lanes)) {
+  const closedAt = (l: LaneSummary) => l.closed_at ?? (l as Lane).rotated?.at ?? life.closedAt(l.id)
+  for (const l of laneSummaries()) {
     listed.add(l.thread)
-    const t = S.threads[l.thread]
+    const t = threadMetadata(l.thread)
     const closed = l.status === 'closed' || !!l.topic_done || !!t?.stopped || t?.state === 'closed'
     if (filter !== 'all' && closed !== (filter === 'closed')) continue
     const status = closed ? 'closed' : l.status
@@ -8550,7 +8677,7 @@ function listLanes(filter: string): string {
     rows.push(`${l.id} ${l.kind} ${status} thread=${l.thread} runs=${l.runs} in=${l.tokens_in}${l.topic ? ' topic=' + l.topic : ''}`
       + (closed ? ` closed_at=${at ?? 'unknown'}` : '') + ` anchor=${l.anchor ?? '-'}`)
   }
-  if (filter !== 'live') for (const t of Object.values(S.threads)) {
+  if (filter !== 'live') for (const t of threadSummaries()) {
     if (!listed.has(t.id) && (t.stopped || t.state === 'closed')) {
       rows.push(`${t.lane ?? '-'} closed thread=${t.id} closed_at=${t.stopped_at ?? 'unknown'} anchor=-`)
     }
@@ -8674,7 +8801,7 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
       return `write right taken back from ${id}; its unprocessed proposals stay open for the next curation.`
     }
     case 'lane_close': {
-      const l = S.lanes[String(a.lane_id ?? '')]
+      const l = laneById(String(a.lane_id ?? ''))
       if (!l) return 'no such lane'
       if (l.status === 'closed') return `${l.id} is already closed`
       const r = closeLane(l, 'main', 'main')                    // 002l (D3): the same close as Joey's: a running run gets its grace to report
@@ -8763,17 +8890,21 @@ function openedBy(l: Pick<Lane,'id'>): string {
 }
 function findLane(arg: string): Lane | null {
   const a = arg.trim().toLowerCase()
-  const all = Object.values(S.lanes)
+  const all = laneSummaries()
   const m = a.match(/^(reflex|worker|fork|反射線|工作線|分身線)\s*#?\s*(\d+)$/)
   if (m) {
     const kind = ({ 反射線: 'reflex', 工作線: 'worker', 分身線: 'fork' } as Record<string, string>)[m[1]] ?? m[1]
-    return all.find(l => l.kind === kind && l.n === Number(m[2])) ?? null
+    for (const l of all) if (l.kind === kind && l.n === Number(m[2])) return laneById(l.id) ?? null
+    return null
   }
   const wo = a.match(/^wo-?(\d+)$/)
-  if (wo) return all.filter(l => S.tickets[`WO-${wo[1]}`] === l.id || (l.title ?? '').toLowerCase().includes(`wo-${wo[1]}`)).pop() ?? null
-  return all.find(l => l.id.toLowerCase() === a) ?? null
+  if (wo) {
+    const found = [...all].filter(l => S.tickets[`WO-${wo[1]}`] === l.id || (l.title ?? '').toLowerCase().includes(`wo-${wo[1]}`)).pop()
+    return found ? laneById(found.id) ?? null : null
+  }
+  return laneById(a) ?? null
 }
-function laneRow(l: Lane): string {
+function laneRow(l: LaneSummary): string {
   const kind = KIND_EN[l.kind] ?? l.kind
   const what = l.title ? `「${l.title.slice(0, 40)}」` : `thread ${l.thread}`
   const busy = running.has(l.id) ? '執行中' : l.status === 'idle' ? '閒置' : l.status
@@ -8784,7 +8915,7 @@ export async function lanesCommand(text: string, who: string): Promise<string> {
   const args = text.trim().split(/\s+/).slice(1)
   const sub = (args[0] ?? '').toLowerCase()
   if (!sub || sub === 'list') {
-    const open = Object.values(S.lanes).filter(l => l.status !== 'closed')
+    const open = [...laneSummaries()].filter(l => l.status !== 'closed')
     const head = (S.master_off ? `總開關：關（${stamp(S.master_off.since)} 起，所有訊息進主線）` : '總開關：開')
       + `｜名額 ${laneSlots()}/${MAX_RUNNING}${quotaUsed() != null ? `（額度已用 ${Math.round(quotaUsed()! * 100)}%）` : ''}`
     const prof = `通知：${notifyProfile() === 'default' ? '全部照常推播' : '分級（依事件類別）'}`
@@ -8892,7 +9023,10 @@ export function activityList(sinceArg: unknown, now = Date.now()): string {
   const standing = standingLines()
   return renderEvents(evs.map(e => digestLine(e, true)), [...standing.proposals, ...standing.holds], 'day', `${since == null ? '最近 24 小時' : `${stamp(new Date(from).toISOString())} 起`}`)!.text
 }
-const laneLabelOf = (id: string): string => S.lanes[id] ? laneLabel(S.lanes[id]) : id === 'router' ? '分流器' : id
+const laneLabelOf = (id: string): string => {
+  const lane = laneSummary(id)
+  return lane ? laneLabel(lane) : id === 'router' ? '分流器' : id
+}
 /** M3 (PL1): the views (digest, activity list, a thread's summary) show every event record the main did not handle itself. A record that rides on
  *  another is shown by its host: a gated message of a flood or hold episode (its head), an alert repeat that got no run of its own (its origin). */
 function inViews(e: Row): boolean {
@@ -9065,7 +9199,7 @@ export function peerThread(peer: string, sendThread?: string | null, replyTo?: s
   }
   const promise = peerObs(p).filter(x => x.o.state === 'open' && x.e.thread).pop()
   if (promise) return { thread: promise.e.thread, from: 'promise' }
-  const handoff = (events?.rows(e => !!e.thread && S.threads[e.thread]?.peer === p && (e.obligations ?? []).some((o: Ob) => o.kind === 'main')) ?? []).pop()
+  const handoff = (events?.rows(e => !!e.thread && threadMetadata(e.thread)?.peer === p && (e.obligations ?? []).some((o: Ob) => o.kind === 'main')) ?? []).pop()
   if (handoff) return { thread: handoff.thread, from: 'handoff' }
   const th = Object.values(S?.threads ?? {}).filter(t => t.peer === p && !t.stopped).sort((a, b) => b.last.localeCompare(a.last))[0]
   return th ? { thread: th.id, from: 'peer-thread' } : { thread: null, from: 'none' }
@@ -9199,7 +9333,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     if (p === '/lanes/peer-check' && req.method === 'POST') {            // 002k (K2): the main's sends and both mailbox_replies, asked by the inbox daemon before it sends
       const b = await readBody(req)
       const r = await peerDisclosureCheck(String(b.from ?? 'main'), String(b.to ?? ''), String(b.text ?? ''), 'send_to_agent', { answersRequest: b.answers_request === true,
-        lane: !!S?.lanes?.[String(b.from ?? '')] })                       // WO-148: a lane's mailbox_reply (from = the lane id) has no free second pass
+        lane: !!laneById(String(b.from ?? '')) })                       // WO-148: a lane's mailbox_reply (from = the lane id) has no free second pass
       sendJson(res, 200, { refuse: r.refuse ?? null, which: r.which ?? null }); return true
     }
     if (p === '/lanes/call-answered' && req.method === 'POST') {          // WO-175 item 2: the Call the main's send_to_agent answers (callForReply, inbox role)
@@ -9208,7 +9342,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
     }
     if (p === '/lanes/outbound-check' && req.method === 'POST') {        // the main's send_to_agent on a thread, asked by the inbox daemon (002w C: the one gate)
       const b = await readBody(req)
-      const t = S.threads[String(b.thread)]
+      const t = threadById(String(b.thread))
       const hop = Math.max(Number(b.hop ?? 0), (t?.hops ?? 0) + 1)
       const g = outboundGate(t, hop, b.no_reply === true, threadEvent(t), 'main')
       if (!g.ok) { sendJson(res, 200, { ok: false, hop, why: g.why }); return true }
@@ -9216,8 +9350,9 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       sendJson(res, 200, { ok: true, hop: g.count ? hop : t?.hops ?? hop }); return true
     }
     if (p === '/lanes/status') {
-      sendJson(res, 200, { main: main.currentGen() ?? null, running: [...running.keys()], queued: [...queue.values()].map(i => ({ ev: i.ev.id, lane: i.lane, state: i.state, attempts: i.attempts })),
-        lanes: S.lanes, threads: S.threads }); return true
+      res.writeHead(200, { 'content-type': 'application/json' })
+      await pipeline(Readable.from(statusJson()), res)
+      return true
     }
   }
   if (D.role === 'inbox') {

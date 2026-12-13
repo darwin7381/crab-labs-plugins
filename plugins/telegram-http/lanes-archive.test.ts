@@ -1,0 +1,44 @@
+import { expect, test } from 'bun:test'
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { LaneArchive, recentArchivedLanes } from './lanes-archive.ts'
+import type { Lane } from './lanes.ts'
+
+test('archive offsets survive a torn tail, a second archival and deletion of the disposable index', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lane-archive-'))
+  let archive = new LaneArchive(dir)
+  const row: Lane = {
+    id: 'agent.worker.1', kind: 'worker', n: 1, session_id: 's', thread: 't', status: 'idle', created: 'old', last: 'old',
+    transcript: 'old.jsonl', runs: 2, tokens_in: 0, tokens_out: 0, title: '跨行\n文字🙂', anchor: 'knowledge/lines/a.md'
+  }
+  try {
+    archive.append([row])
+    expect(archive.read(row.id)).toEqual(row)
+    expect([...recentArchivedLanes(dir, 'n')]).toEqual([row])
+    expect([...recentArchivedLanes(dir, 'z')]).toEqual([])
+    appendFileSync(archive.path, '{"id":')
+    archive.close()
+    archive = new LaneArchive(dir)
+    archive.append([{ ...row, runs: 3 }])
+    archive.close()
+    rmSync(join(dir, 'lanes-archive-index.sqlite'))
+    archive = new LaneArchive(dir)
+    expect(archive.read(row.id)).toEqual({ ...row, runs: 3 })
+    expect([...archive.summaries()]).toHaveLength(1)
+  } finally { archive.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a returning thread restores its archived worker; listing and recurring history lookups have bounded fs reads', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lane-archive-route-'))
+  try {
+    const p = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/history-reads.ts'), dir],
+      { env: { ...process.env, HOME: dir }, stdout: 'pipe', stderr: 'pipe' })
+    const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
+    expect(stderr).toBe('')
+    expect(code).toBe(0)
+    const reads = JSON.parse(stdout)
+    expect(Object.keys(reads)).toEqual(['lastRunFresh', 'handBackBlock', 'openedBy', 'listLanes', 'ledgerQueryTool'])
+    for (const n of Object.values(reads)) expect(n).toBeLessThanOrEqual(64 * 1024)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+}, 20000)

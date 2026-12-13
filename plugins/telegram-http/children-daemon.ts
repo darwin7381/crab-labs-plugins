@@ -2,7 +2,8 @@ import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
-import { ChildrenReader, type ChildLane } from './children-view.ts'
+import { recentArchivedLanes } from './lanes-archive.ts'
+import { CHILDREN_RECENT_MS, ChildrenReader, type ChildLane } from './children-view.ts'
 import type { MainShellNotice } from './main-shell-notice.ts'
 import type * as Lanes from './lanes.ts'
 import { osProcStart, pickMain, pidAlive, sameStart, type RegEntry, type Registry } from './onsen-status.ts'
@@ -106,14 +107,16 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
     },
     lanes: () => {
       const table = lanes.LANES_ON && lanes.__lanesState()?.lanes
+      const cold = recentArchivedLanes(lanesDir, new Date(Date.now() - CHILDREN_RECENT_MS).toISOString())
       if (!table) {
         const state = stored.read(join(lanesDir, 'state.json'))
         const live = state.filter(l => l.status === 'running' && sessions.some(s => s.sessionId === l.session_id && isAlive(s.pid)))
-        return childLaneOwners(state, live.map(l => ({ id: l.id, since: l.last })), [], sessions)
+        const ids = new Set(state.map(l => l.id))
+        return childLaneOwners([...state, ...Array.from(cold).filter(l => !ids.has(l.id))], live.map(l => ({ id: l.id, since: l.last })), [], sessions)
       }
       // These accessors expose the existing in-memory tables. Read them only
       // during composition so this view needs no extra observer or journal replay.
-      return childLaneOwners(Object.values(table), lanes.runningLanes(),
+      return childLaneOwners([...Object.values(table), ...Array.from(cold).filter(l => !Object.hasOwn(table, l.id))], lanes.runningLanes(),
         lanes.__journal()?.t.run.values() ?? [], sessions)
     },
     routingFile: join(lanesDir, 'routing.jsonl'),
