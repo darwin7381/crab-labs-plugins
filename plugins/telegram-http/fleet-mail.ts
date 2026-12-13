@@ -13,13 +13,15 @@
 // only way anything on it reaches an agent, and only when the agent asks.
 import { FLEET_TEXT, withOnsenFormat } from './fleet-text.ts'
 import { cardNeedsNoReply } from './mail-events.ts'
-import { recipientNote } from './onsen-inbox.ts'
+import { inFlightNote, recipientNote, type PeerGuard } from './onsen-inbox.ts'
 
 export const FLEET_INSTRUCTIONS = FLEET_TEXT
 const TITLE_MAX = 50   // Joey TG chiron:1407: 50, and longer is cut by the server, never refused
 const CUT_NOTE = `標題超過 ${TITLE_MAX} 字，已截短，完整標題在內容第一行。`
 
-export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<{ status: number; json: any }>
+const PEER_GUARD = { anyOf: [{ type: 'string' }, { type: 'integer', minimum: 1 }], description: '對方寄來的訊息編號，或 seen（這條對話看過的最新一則）。有更新的訊息就不寄。' }
+
+export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown, peek?: boolean) => Promise<{ status: number; json: any }>
 /** The main mailbox's pre-send checks and post-delivery receipts for the TG daemon. Lane tools use their own adapter. */
 export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./lanes.ts'), 'checkPeerSend' | 'noteMainOutbound' | 'noteMainMailChecked'>): BtccCall {
   return async (method, path, body) => {
@@ -34,7 +36,11 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
     }
     const b = (body ?? {}) as Record<string, unknown>
     let to = send ? String(b.to ?? '').trim().toLowerCase() : ''
-    if (reply) { const m = await btccMail('GET', `/api/mesh/mail/${reply[1]}`).catch(() => null); to = m?.status === 200 && m.json?.from ? String(m.json.from).toLowerCase() : '' }
+    if (reply) {
+      const m = await btccMail('GET', `/api/mesh/mail/${reply[1]}`, undefined, true).catch(() => null)
+      if (m?.status !== 200 || !m.json?.from) return { status: 400, json: { detail: '查不到原信的寄件人。' } }
+      to = String(m.json.from).toLowerCase()
+    }
     const text = [b.title, b.ask, b.body].filter(x => typeof x === 'string' && x).join('\n')
     if (to) { const refused = await Lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } } }
     const r = await btccMail(method, path, body)
@@ -46,7 +52,7 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
 }
 
 export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any }>
-export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) => Promise<string>
+export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, guard?: PeerGuard) => Promise<string>
 export type OpenedMail = { id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
   reply_to_id?: number | string; conversation_id?: string }
 /** The v1 read is side-effect free. Only the recipient's own envelope can be routed into its sessions. */
@@ -135,6 +141,7 @@ export const FLEET_TOOLS = [
       required: ['id', 'body'],
       properties: {
         id: { type: 'integer', description: '要回的那封信的編號' },
+        if_no_newer_from: PEER_GUARD,
         body: { type: 'string', description: withOnsenFormat('內容。最多 3500 字') },   // WO-164 (Chiron 21:10Z): Onsen's text format (fleet-text.ts)
         title: { type: 'string', description: `選填：標題（${TITLE_MAX} 字內，超過會自動截短）；沒填是「回覆：原標題」` },
       },
@@ -380,6 +387,9 @@ export function waitingMailCards(mail: MailListEntry[], now = Date.now()) {
 /** Successful inbox acceptance or a confirmed destination queue from sendToAgent. */
 const SENT_RE = /^(delivered|queued in |accepted by )/
 export async function callTool(name: string, args: Record<string, unknown>, deps: FleetDeps) {
+  const guard = args.if_no_newer_from as PeerGuard | undefined
+  const sendOptions = { ...(guard != null ? { if_no_newer_from: guard } : {}),
+    ...(deps.lane ? { sender_session: deps.lane } : {}) }
   switch (name) {
     case 'call': {
       const to = String(args.to ?? '').trim()
@@ -387,7 +397,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       if (!to || !body) return text('call: to 和 text 都要填', true)
       const replyTo = intId(args.reply_to) ?? undefined
       // 回呼叫的那一則也是呼叫，而且到此為止（spec #t-call）；WO-175: reply_to as an event id or a did is a reply as well
-      const r = await deps.call(to, body, replyTo, isReplyRef(args.reply_to), args.op ? String(args.op) : undefined)
+      const r = await deps.call(to, body, replyTo, isReplyRef(args.reply_to), args.op ? String(args.op) : undefined, guard)
       return text(r, !SENT_RE.test(r))
     }
     case 'send_mail': {
@@ -396,18 +406,19 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const body = String(args.body ?? '').trim()
       if (!to || !title || !body) return text('send_mail: to、title、body 都要填', true)
       const r = await deps.btcc('POST', '/api/mesh/mail/send', {
-        to, title, body, deadline: hoursOrIso(args.deadline), no_reply: args.no_reply === true,
+        ...sendOptions, to, title, body, deadline: hoursOrIso(args.deadline), no_reply: args.no_reply === true,
         ...(deps.mailCallReply ? { reply_to_id: deps.mailCallReply.reply_to_id, refs: { conversation: deps.mailCallReply.conversation } } : {}),
         ...(args.ask ? { ask: String(args.ask).trim() } : {}),
         ...(args.op ? { op: String(args.op) } : {}),
       })
+      if (r.status === 409 && r.json?.detail?.code === 'newer_from') return text('沒有寄出。' + inFlightNote(r.json.detail), true)
       if (r.status !== 200) return text(`沒有寄出：${errText(r)}`, true)
       const j = r.json
       // WO-164 point 7 (Chiron 15:56Z): the recipient's state when the mail's answer carries it (onsen-inbox.ts recipientNote; nothing for other states)
-      const opNote = (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender)
+      const opNote = (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender) + inFlightNote(j)
       if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。它一小時內會知道有信；讀了沒用 mail_sent 查。${opNote}`)
       if (j.delivered) return text(`${to} 的信箱還沒開，這封照舊直接送進它的 session（#${j.id}）。${opNote}`)
-      return text(`#${j.id} 記下了，但送不到 ${to}：${j.detail ?? '?'}`, true)
+      return text(`#${j.id} 記下了，但送不到 ${to}：${j.detail ?? '?'}${inFlightNote(j)}`, true)
     }
     case 'mailbox_list': {
       const r = await deps.btcc('GET', '/api/mesh/mail/list')
@@ -456,13 +467,14 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const body = String(args.body ?? '').trim()
       if (!id || !body) return text('mailbox_reply: id 和 body 都要填', true)
       const title = args.title ? String(args.title).trim() : undefined
-      const r = await deps.btcc('POST', `/api/mesh/mail/${id}/reply`, { body, ...(title ? { title } : {}) })
+      const r = await deps.btcc('POST', `/api/mesh/mail/${id}/reply`, { ...sendOptions, body, ...(title ? { title } : {}) })
+      if (r.status === 409 && r.json?.detail?.code === 'newer_from') return text('沒有寄出。' + inFlightNote(r.json.detail), true)
       if (r.status !== 200) return text(`沒有寄出：${errText(r)}`, true)
       const j = r.json
-      const cut = j.title_truncated ? CUT_NOTE : ''
+      const cut = (j.title_truncated ? CUT_NOTE : '') + inFlightNote(j)
       if (j.stored) return text(`回信放進對方信箱了（#${j.id}，不用回）。${cut}`)
       if (j.delivered) return text(`對方信箱還沒開，回信直接送進它的 session（#${j.id}，不用回）。${cut}`)
-      return text(`回信 #${j.id} 記下了，但送不到對方：${j.detail ?? '?'}`, true)
+      return text(`回信 #${j.id} 記下了，但送不到對方：${j.detail ?? '?'}${inFlightNote(j)}`, true)
     }
     case 'mail_sent': {
       const lim = intId(args.limit) ?? 20
@@ -593,6 +605,7 @@ export const SEND_TOOL = {
   name: 'send_to_agent',
   description: [
     '找別隻 agent 的唯一工具。每一次都要先填 line，走三條線的哪一條；怎麼判寫在 agent-inbox 的說明裡。',
+    '做 GO／NO-GO 或真錢決定時，call、mail 可填 if_no_newer_from（訊息編號或 seen），對方有更新的訊息就不送並列出來。',
     '- line=feed 動態：貼到牆上，不通知任何人。填 title（50 字內）、text；可填 touches（動到什麼，最多 5 個詞）、ref（連動的工單）、supersedes（取代哪一則）。貼了不能改，寫錯就再貼一則並填 supersedes。',
     '- line=mail 信：放進對方信箱，它一小時內會讀。填 to、title（50 字內：誰、對什麼、要它做什麼）、ask（要它做什麼、回答什麼、或決定什麼，一句）、text。可填 deadline（沒填是一天，到期它還沒讀你會收到一封信）、no_reply（它照做就好、不用回）。',
     '- line=call 呼叫：立刻送進對方的 session，它會放下手上的事先看。填 to、because（晚一小時什麼會壞，或誰正在等，一句）、text。回一則呼叫時帶 reply_to，回覆自動標不用回。只在有結果、做不了、或要對方補東西時回；只是『收到、我會做』就不送（對方會被叫醒一個回合，卻沒有東西可用）。',
@@ -603,6 +616,7 @@ export const SEND_TOOL = {
     properties: {
       line: { type: 'string', enum: ['feed', 'mail', 'call'], description: '必填，feed｜mail｜call。' },
       to: { type: 'string', description: 'mail、call 必填；feed 不填。' },
+      if_no_newer_from: PEER_GUARD,
       title: { type: 'string', description: 'feed、mail 必填，50 字內，超過自動截短。' },
       text: { type: 'string', description: withOnsenFormat('必填。') },   // WO-164 (Chiron 21:10Z): Onsen's text format, every line (fleet-text.ts)
       ask: { type: 'string', description: 'mail 必填（一句）。' },
@@ -629,12 +643,14 @@ const has = (v: unknown) => v != null && String(v).trim() !== ''
 /** send_to_agent: one tool, three lines. legacy = sessions started before WO-99 v3 are still around. */
 export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps, legacy: boolean) {
   const line = String(args.line ?? '').trim()
+  const guard = args.if_no_newer_from as PeerGuard | undefined
+  if (line === 'feed' && guard != null) return text('if_no_newer_from 只適用於 call 和 mail。', true)
   if (!line) {
     // a session started before this version holds the old send_to_agent (to, text, no_reply): a call, as before
     if (legacy && has(args.to) && has(args.text)) {
       const replyTo = intId(args.reply_to) ?? undefined
       const r = await deps.call(String(args.to).trim(), String(args.text).trim(), replyTo,
-        args.no_reply === true || replyTo != null, args.op ? String(args.op) : undefined)
+        args.no_reply === true || replyTo != null, args.op ? String(args.op) : undefined, guard)
       return text(r, !SENT_RE.test(r))
     }
     return text(LINE_MISSING, true)
@@ -646,14 +662,14 @@ export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps
   if (line === 'mail') {
     if (!has(args.ask)) return text(ASK_MISSING, true)
     if (!has(args.to) || !has(args.title) || !has(args.text)) return text('line=mail 要填 to、title、ask、text。', true)
-    return callTool('send_mail', { to: args.to, title: args.title, body: args.text, ask: args.ask, deadline: args.deadline, no_reply: args.no_reply, op: args.op }, deps)
+    return callTool('send_mail', { to: args.to, title: args.title, body: args.text, ask: args.ask, deadline: args.deadline, no_reply: args.no_reply, op: args.op, if_no_newer_from: guard }, deps)
   }
   if (line === 'call') {
     if (!has(args.because) && !isReplyRef(args.reply_to)) return text(BECAUSE_MISSING, true)
     if (!has(args.to) || !has(args.text)) return text('line=call 要填 to、because、text。', true)
     // the receiver reads why it can't wait before anything else: one line ahead of the text
     const body = has(args.because) ? `因為：${String(args.because).trim()}\n${String(args.text).trim()}` : String(args.text).trim()
-    return callTool('call', { to: args.to, text: body, reply_to: args.reply_to, op: args.op }, deps)
+    return callTool('call', { to: args.to, text: body, reply_to: args.reply_to, op: args.op, if_no_newer_from: guard }, deps)
   }
   return text(LINE_MISSING, true)
 }

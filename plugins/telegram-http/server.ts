@@ -108,7 +108,7 @@ import { serviceFetch } from './service-http.ts'
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities, telegramCommand } from './entities.ts'
 import { FORWARDERS, bearerIdentity, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
-import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
+import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, recipientNote, switchOn, type PeerGuard, type HandResult, type PullItem } from './onsen-inbox.ts'
 import * as Onsen from './onsen-client.ts'
 import * as OnsenEdit from './onsen-edit.ts'
 import * as OnsenStatus from './onsen-status.ts'
@@ -2285,8 +2285,13 @@ function mailUrl(path: string): string | null {
   return BTCC_API_BASE ? `${BTCC_API_BASE}${path}` : null
 }
 log('info', `mail: ${MAIL_ONSEN ? 'Onsen (/api/onsen/mail, MAIL_ONSEN=1)' : 'BTCC (/api/mesh/mail)'}`)
-async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; json: any }> {
-  const url = mailUrl(path)
+async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, peek = false): Promise<{ status: number; json: any }> {
+  const guarded = (body as any)?.if_no_newer_from != null
+  if (guarded && !MAIL_ONSEN) return { status: 400, json: { detail: 'if_no_newer_from 需要 Onsen 信箱。' } }
+  // A disclosure check must not open the original on the sender's behalf. Older mail servers ignore unknown fields,
+  // so require the guarded route when a condition was supplied.
+  const url = peek && MAIL_ONSEN ? FLEET_CORE_BASE + '/api/onsen/v1/mail/' + path.split('/').pop()!.split('?')[0]
+    : mailUrl(path + (guarded ? '/guarded' : ''))
   if (!url) return { status: 503, json: { detail: 'BTCC_API_BASE is not configured on this machine' } }
   const r = await serviceJson(fleetFetch, log, url, {
     method,
@@ -2294,6 +2299,7 @@ async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown): P
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(10000),
   }, body, MAIL_ONSEN ? 'onsen' : 'btcc')
+  if (peek && MAIL_ONSEN) return { status: r.status, json: r.json?.data ?? {} }
   messageTool.mail(method, path, body, r)
   // a mail BTCC pushes because the recipient's mailbox is off: BTCC writes its Onsen copy itself (mesh.push, WO-156); the daemon's copy
   // (mirrorPushedMail, 1.51.0) was removed in 1.52.0 (WO-158)
@@ -2325,8 +2331,8 @@ async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, ti
 const A2A_LEGACY = (process.env.A2A_LEGACY ?? '1').trim() !== '0'
 const fleetDeps: FleetDeps = {
   sender: INBOX_SELF,
-  call: (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) =>
-    sendToAgent(to, text, replyTo, noReply, op, 'call'),
+  call: (to, text, replyTo, noReply, op, guard) =>
+    sendToAgent(to, text, replyTo, noReply, op, 'call', { if_no_newer_from: guard }),
   btcc: btccMail,
   core: coreFeed,
 }
@@ -2374,7 +2380,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
     btcc: laneMailBtcc,
     core: laneMainCore,
     ...(mailEvents ? { mailEvent: (decided: any) => mailEvents.emit(decisionEvent(decided)) } : {}),
-    call: async (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) => {
+    call: async (to, text, replyTo, noReply, op, guard) => {
       // 002: the main's sends carry thread/hop; a quote-reply continues the thread it answers
       let thread = typeof args.thread === 'string' && args.thread.trim() ? args.thread.trim() : undefined
       let hop = args.hop != null && Number(args.hop) > 0 ? Number(args.hop) : undefined
@@ -2392,7 +2398,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
       // WO-175 item 2: the Call it answers, from the reply_to the main gave as it gave it (a BTCC number, an event id, its delivery's did), asked of the router
       const call = await Lanes.callForReply(to, args.reply_to ?? replyTo)
       const result = await sendToAgent(to, text, replyTo, noReply, op, 'call',
-        { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, ...(call ? { call } : {}), minted: (id, ok, cid) => { minted = id; delivered = ok; callId = cid } })
+        { thread, hop, if_no_newer_from: guard, lane: `${INBOX_SELF}.main`, turn_id: turnId, ...(call ? { call } : {}), minted: (id, ok, cid) => { minted = id; delivered = ok; callId = cid } })
       const quoted = isReplyRef(args.reply_to) ? String(args.reply_to) : replyTo
       await Lanes.noteMainOutbound(minted, thread, hop, to, text, quoted, delivered, { callId, noReply })   // PL2: met on the delivery
       return result + (thread ? ` [thread ${thread} hop ${hop}]` : '')
@@ -2494,7 +2500,7 @@ const OP_REF_RE = /^[A-Za-z0-9#-]{1,48}$/
 
 // `extra` is only ever passed with lanes on (002): thread / hop / sending-lane marker ride along
 // in the comms log and the /inject body, and `minted` reports the BTCC id + delivery outcome.
-type LaneSendExtra = { thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean, callId?: string) => void
+type LaneSendExtra = { if_no_newer_from?: PeerGuard; thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean, callId?: string) => void
   /** WO-157 (decision 1): a notice of the daemon's own (the router's interim, a thread-stop notice, the flood reply): the receiver records it only */
   urgency?: 'silent'
   /** WO-172: the turn the call is sent in (the main's prompt id, a lane's run id); Onsen keeps it in the call's payload. A notice of the daemon's own: none */
@@ -2517,6 +2523,8 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   if (body.length > SEND_MAX_CHARS) {
     return `send failed: text is ${body.length} characters; the limit is ${SEND_MAX_CHARS}. Nothing was sent — split it into numbered parts and send each part.`
   }
+  if (extra?.if_no_newer_from != null && (!onsenSender || target === 'joey' || target === 'joey (btcc)'))
+    return 'send failed: if_no_newer_from 需要 Onsen 呼叫，沒有送出。'
   // 'joey' is a log-only target: the boss has no inbox daemon — he reads the BTCC
   // Messenger thread, so logging the message IS the delivery (fills his dm thread).
   if (target === 'joey' || target === 'joey (btcc)') {
@@ -2545,6 +2553,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // roster url is not used, except for a mailbox-type identity (its url is BTCC's own mailbox inject: no daemon takes from Onsen for it), which keeps
   // the push to that url. ONSEN_SEND off (the stop switch): the push to the roster url for everyone, as before Onsen.
   const pushUrl = entry?.url && (!onsenSender || isMailboxInject(entry.url)) ? entry.url : null
+  if (pushUrl && extra?.if_no_newer_from != null) return 'send failed: if_no_newer_from 需要 Onsen 呼叫，沒有送出。'
   if (!entry || (!onsenSender && !pushUrl)) return `send failed: unknown agent "${target}" — registry has: ${Object.keys(reg).join(', ') || '(empty)'}`
   // log FIRST to mint the message id — it travels with the delivery so the
   // receiver can quote-reply to this message (Telegram reply_to semantics)
@@ -2581,6 +2590,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   let detail = ''
   let receipt = ''
   let callId: string | undefined
+  let inFlight = ''
   let recipient: Record<string, unknown> | null = null                    // WO-163 point 7: the recipient's state Onsen answered with (when it does)
   const payload: Record<string, unknown> = { text: body, logged: msgId != null,
     ...(msgId != null ? { msg_id: msgId } : {}),
@@ -2622,11 +2632,12 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     // WO-158: the recipient's Onsen inbox, the only write (awaited). The key is msg:<BTCC id>, else a fresh call:<uuid>; a message that still reaches
     // the recipient another way with the same key is delivered once (onsen-inbox.ts dedupe). A recent poll is not an acknowledgement of this message.
     const onsenKey = msgId != null ? `msg:${msgId}` : `call:${randomUUID()}`
-    const facts = { refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
+    const facts = { if_no_newer_from: extra?.if_no_newer_from, refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
       ...(extra?.call ? { call: extra.call } : {}) },                    // WO-175 item 2 (CONTRACT §4): a reply names the Call it answers; Onsen takes it before the BTCC number
       no_reply: !!noReply }
     const o = await onsenSender!.send(target, 'peer_call', payload, onsenKey, facts)
     callId = o.callId
+    inFlight = o.inFlight ?? ''
     recipient = o.recipient ?? null
     if (o.stored) {
       delivery = 'queued'
@@ -2658,8 +2669,8 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // WO-164 point 7 (Chiron 15:56Z, his words): after the original sentence, the recipient's state as Onsen answered it (walled, offline, on a menu,
   // not reporting); nothing for any other state (onsen-inbox.ts recipientNote)
   const rNote = ((n: string) => n ? ` ${n}` : '')(recipientNote(target, recipient, INBOX_SELF))
-  if (receipt) return receipt + opNote + rNote
-  return `send to ${target} FAILED${detail} — message NOT delivered`
+  if (receipt) return receipt + opNote + rNote + inFlight
+  return `send to ${target} FAILED${detail} — message NOT delivered${inFlight}`
 }
 
 function buildServer(): Server {
@@ -4483,7 +4494,7 @@ if (Lanes.LANES_ON) {
         let got: { status: number; json: any } | null = null
         const mailCallReply = replyTo != null ? { conversation: `mesh-${replyTo}`, reply_to_id: replyTo }
           : extra.call ? { conversation: `call:${extra.call}` } : undefined
-        const deps: FleetDeps = { ...fleetDeps, mailCallReply,
+        const deps: FleetDeps = { ...fleetDeps, mailCallReply, lane: extra.lane,
           btcc: async (m, path, b) => { const r = await btccMail(m, path, b); if (m === 'POST' && path === '/api/mesh/mail/send') got = r; return r },
           core: async (m, path, b, t) => { const r = await coreFeed(m, path, b, t); if (m === 'POST' && path === '/api/feed/posts') got = r; return r } }
         const res: any = await callInboxTool('send_to_agent', { line: send.line, to, text, title: send.title, ask: send.ask, deadline: send.deadline,
@@ -4516,9 +4527,10 @@ if (Lanes.LANES_ON) {
         let to: string | undefined
         if (name === 'mailbox_reply' && Number(args.id) > 0) {
           // Sonn #11115: the lane reads the original only to know whom the reply goes to; by=lane, so the main's 「主線已讀」 stays the main's (WO-124)
-          const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`).catch(() => null)
+          const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`, undefined, true).catch(() => null)
           to = m?.status === 200 && m.json?.from ? String(m.json.from) : undefined
-          if (to) { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
+          if (!to) return { text: '查不到原信的寄件人，沒有寄出。', isError: true }
+          { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
         }
         // WO-124: the mail lane's opens are 車道讀過 (BTCC by=lane), not the main's read
         const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)

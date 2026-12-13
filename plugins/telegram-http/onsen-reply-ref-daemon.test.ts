@@ -19,6 +19,8 @@ import { peekOwnMail } from './fleet-mail.ts'
 const CRED = 'mesh_REPLYREFsecretSECRETsecretSECRET012345'
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
 let oldOnsen = false
+const retraction = { id: '34412', at: '2026-12-10T02:07:11Z', preview: '撤回，先停' }
+const guarded: any[] = []
 const sends: any[] = [], asked: any[] = [], mails: any[] = [], checked: number[] = [], opened: number[] = [], outbound: any[] = []
 let seq = 0
 const callOf: Record<string, string> = { '12601': '424', 'm-mwxajn16-1': '431' }      // what the router answers for a reply_to (as the main gave it)
@@ -32,9 +34,16 @@ beforeAll(async () => {
   onsen = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname.replace(/^\/api\/onsen/, '')
     if (req.headers.get('authorization') !== `Bearer ${CRED}`) return Response.json({ detail: 'auth' }, { status: 401 })
+    if (path === '/v1/mail/81') return Response.json({ data: { id: '81', from: 'eve', to: ['kot'] } })
+    if (path === '/mail/81') opened.push(81)
+    if (path === '/mail/81/reply') return Response.json({ id: 82, stored: true, in_flight: [retraction] })
+    if (path.endsWith('/guarded')) {
+      guarded.push({ path, ...await req.json() as any })
+      return Response.json({ detail: { code: 'newer_from', in_flight: [], newer_from: [retraction] } }, { status: 409 })
+    }
     if (path === '/mail/send' && req.method === 'POST') {
       mails.push(await req.json())
-      return Response.json({ id: 206587 + mails.length, stored: true })
+      return Response.json({ id: 206587 + mails.length, stored: true, in_flight: [retraction] })
     }
     const mailId = /^\/mail\/(\d+)(\/check)?$/.exec(path)
     const lookup = /^\/v1\/mail\/(\d+)$/.exec(path)
@@ -57,6 +66,8 @@ beforeAll(async () => {
     if (path === '/send' && req.method === 'POST') {
       const b: any = await req.json()
       sends.push(b)
+      if (b.if_no_newer_from) return Response.json({ detail: { code: 'newer_from', in_flight: [retraction], newer_from: [retraction] } }, { status: 409 })
+      if (b.payload.text.includes('等你確認')) return Response.json({ results: [{ to: b.to, seq: ++seq, in_flight: [retraction] }] })
       const bad = Object.keys(b.refs ?? {}).filter(k => !(oldOnsen ? REF_KEYS : [...REF_KEYS, 'call']).includes(k)).sort()
       if (bad.length) return Response.json({ detail: `unknown ${bad.length === 1 ? 'field' : 'fields'} ${bad.join(', ')} in refs; allowed: ${REF_KEYS.join(', ')}` }, { status: 400 })
       return Response.json({ results: [{ to: b.to, seq: ++seq, duplicate: false, pulling: true, ...(!b.no_reply ? { call_id: '422' } : {}) }] })
@@ -236,3 +247,34 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
   expect(await send({ line: 'call', to: 'eve', reply_to: '12601', text: '回 eve' })).toMatch(/^queued in /)
   expect(lastSend().refs?.call).toBeUndefined()                                             // the router names no Call of eve's
 }, 30000)
+
+test('show in-flight traffic on success and refusal, without reading the parent mail to check a reply', async () => {
+  const invoke = async (args: any) => {
+    const r: any = await client!.callTool({ name: args.id ? 'mailbox_reply' : 'send_to_agent', arguments: args })
+    const text = r.content[0].text
+    expect(text).toContain(retraction.at)
+    expect(text).toContain(retraction.id)
+    expect(text.split(retraction.preview)).toHaveLength(2)
+    expect(!!r.isError).toBe(!!args.if_no_newer_from)
+  }
+  const call = { line: 'call', to: 'eve', because: '在等', text: '等你確認' }
+  const mail = { line: 'mail', to: 'eve', ask: '請確認', title: '確認', text: '等你確認' }
+  await invoke(call)
+  await invoke(mail)
+  await invoke({ id: 81, body: '等你確認' })
+  const before = outbound.length
+  await invoke({ ...call, text: 'GO', if_no_newer_from: 'seen' })
+  expect(lastSend().if_no_newer_from).toBe('seen')
+  expect(outbound).toHaveLength(before)
+  await invoke({ ...mail, if_no_newer_from: 34411 })
+  await invoke({ id: 81, body: 'GO', if_no_newer_from: 'seen' })
+  const lane = await inboxRpc('mail-tool', { name: 'mailbox_reply', args: { id: 81, body: 'GO', if_no_newer_from: 'seen' }, lane: 'kot.mail.4' })
+  expect(lane.isError).toBe(true)
+  expect(lane.text).toContain(retraction.preview)
+  expect(guarded).toMatchObject([{ path: '/mail/send/guarded', if_no_newer_from: 34411 },
+    { path: '/mail/81/reply/guarded', if_no_newer_from: 'seen' },
+    { path: '/mail/81/reply/guarded', if_no_newer_from: 'seen', sender_session: 'kot.mail.4' }])
+  expect(opened).not.toContain(81)
+  const tools = (await client!.listTools()).tools
+  for (const name of ['send_to_agent', 'mailbox_reply']) expect(tools.find(t => t.name === name)?.inputSchema.properties).toHaveProperty('if_no_newer_from')
+}, 30_000)

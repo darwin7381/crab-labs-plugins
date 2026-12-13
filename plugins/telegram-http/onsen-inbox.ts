@@ -354,13 +354,24 @@ export const BASELINE_AFTER = Number.MAX_SAFE_INTEGER
 // ------------------------------------------------------------------ send (3b)
 // Onsen 0.9.3: WO-147's source kinds (/send refuses any other name with 400)
 export type SendKind = 'peer_call' | 'peer_mail'
+export type PeerGuard = string | number
+
+/** Only Onsen knows what has entered this session. A conflict can also include older or already seen messages. */
+export function inFlightNote(result: any): string {
+  const rows = (list: any) => Array.isArray(list) ? list : []
+  const newer = rows(result?.newer_from)
+  const recent = rows(result?.in_flight).filter(m => !newer.some(n => n.id === m.id))
+  const lines = (list: any[]) => list.map(m => `#${m.id}｜${m.at}｜${JSON.stringify(m.preview)}`).join('\n')
+  return (newer.length ? '\n對方有更新的訊息，請先確認：\n' + lines(newer) : '')
+    + (recent.length ? '\n對方近 120 秒寄來、這條對話還沒看到的訊息：\n' + lines(recent) : '')
+}
 /** the sender's facts in their own fields (Onsen 0.9.3, Chiron WO-151 11:15Z); the text stays as the agent reads it */
 export type SendFacts = { refs?: { btcc_msg_id?: number; thread?: string; op?: string
     /** WO-175 item 2 (CONTRACT §4): the Call a reply answers (its call id) */
-    call?: string }; no_reply?: boolean }
+    call?: string }; no_reply?: boolean; if_no_newer_from?: PeerGuard }
 
 /** error: why it was not stored (only when stored is false) */
-export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; callId?: string; error?: string
+export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; callId?: string; error?: string; inFlight?: string
   /** WO-163 point 7 (Epeius; Chiron WO-164 point 7): the recipient's state as Onsen holds it, when /send answers it ({state, reporting, reported_s_ago,
    *  walled_until?, waiting_for?}); absent from an Onsen that does not send it */
   recipient?: Record<string, unknown> }
@@ -400,8 +411,12 @@ export class OnsenSender {
     try {
       const refs = facts.refs && Object.keys(facts.refs).length ? facts.refs : undefined
       const post = () => this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
+        ...(facts.if_no_newer_from != null ? { if_no_newer_from: facts.if_no_newer_from } : {}),
         ...(facts.no_reply ? { no_reply: true } : {}) }, 10_000)
       const r = await post()
+      if (r?.status === 409 && r.json?.detail?.code === 'newer_from') {
+        return { stored: false, duplicate: false, pulling: false, error: 'if_no_newer_from', inFlight: inFlightNote(r.json.detail) }
+      }
       const res = r?.status === 200 && Array.isArray(r.json?.results) ? r.json.results : null
       if (res) {
         this.stats.sent++
@@ -410,7 +425,9 @@ export class OnsenSender {
         if (!pulling) this.stats.not_pulling++
         const rec = res[0]?.recipient ?? r?.json?.recipient
         const callId = String(res[0]?.call_id ?? '')
-        return { stored: true, duplicate, pulling, ...(/^[1-9]\d{0,17}$/.test(callId) ? { callId } : {}), ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
+        const inFlight = inFlightNote(res[0])
+        return { stored: true, duplicate, pulling, ...(inFlight ? { inFlight } : {}),
+          ...(/^[1-9]\d{0,17}$/.test(callId) ? { callId } : {}), ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
       }
       throw new Error(r ? `HTTP ${r.status}${r.json?.detail ? ` ${String(r.json.detail).slice(0, 120)}` : ''}` : 'no mesh credential')
     } catch (e) {
