@@ -67,6 +67,35 @@ test('match across chunks, timeout and explicit stop each close a process group 
   expect(notices).toHaveLength(3)
 })
 
+test('commands that can detach require an explicit opt-in', () => {
+  const { kept } = setup()
+  for (const command of ['true; setsid true', '/usr/bin/nohup true', 'true & disown'])
+    expect(() => kept.call({ name: '脫離', command })).toThrow(/allow_detach/)
+  expect(kept.list()).toHaveLength(0)
+  expect(() => kept.call({ name: '允許', command: 'echo nohup', allow_detach: true })).not.toThrow()
+})
+
+test('stop gives a pipeline time to handle TERM before killing the group', async () => {
+  const { kept, dir } = setup()
+  const command = `(trap 'sleep 0.2; touch cleaned; exit 0' TERM; touch ready; while :; do sleep 1; done) | cat`
+  kept.call({ name: '善後', command })
+  expect(await until(() => existsSync(join(dir, 'ready')), 2000)).toBe(true)
+  kept.call({ action: 'stop', id: kept.list()[0]!.id })
+  expect(await until(() => existsSync(join(dir, 'cleaned')), 2000)).toBe(true)
+})
+
+test('stop force-kills a command that ignores TERM after the grace period', async () => {
+  const { kept, dir } = setup()
+  kept.call({ name: '不回應', command: `trap '' TERM; echo $$ > pid; exec sleep 15` })
+  expect(await until(() => existsSync(join(dir, 'pid')), 2000)).toBe(true)
+  const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'))
+  const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+  kept.call({ action: 'stop', id: kept.list()[0]!.id })
+  await Bun.sleep(400)
+  expect(alive()).toBe(true)
+  expect(await until(() => !alive(), 6500)).toBe(true)
+}, 10_000)
+
 test('watch_keep public shell rows share only a label, age and state, including after a match', async () => {
   const { kept, notices, dir } = setup()
   kept.call({ name: '到站', command: 'while ! test -e go; do sleep 0.1; done; echo private; sleep 2', match: 'private' })

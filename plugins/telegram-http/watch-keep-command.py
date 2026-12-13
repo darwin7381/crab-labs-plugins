@@ -8,6 +8,21 @@ import sys
 import time
 
 
+def stop_group(child):
+    # A pipeline can outlive the shell. Check the group even after reaping
+    # the leader so every stage gets the same chance to clean up.
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            child.poll()
+            os.killpg(child.pid, 0)
+            time.sleep(0.05)
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def run():
     # Only the daemon holds the write end. EOF also covers SIGKILL of the
     # daemon, before its replacement can read the registry and relaunch.
@@ -22,11 +37,7 @@ def run():
             if left <= 0 or select.select([sys.stdin], [], [], min(left, 0.25))[0]:
                 break
     finally:
-        # Also close any pipeline stages left behind by a shell that exited.
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        stop_group(child)
     code = child.wait()
     return code if code >= 0 else 128 - code
 

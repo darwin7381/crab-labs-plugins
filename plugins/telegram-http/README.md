@@ -162,6 +162,8 @@ Start a foreground command in the agent workspace or use the same conditions as 
 
 Use `{"action":"list"}` for running watches and `{"action":"stop","id":"<returned id>"}` to stop one. The limit is 20 running watches per agent. The default timeout is 24 hours and the maximum is 7 days. The command runs under `/bin/sh` with a minimal environment. A literal match in stdout or stderr stops the command. The main receives a `no_reply` message with the exit code and up to the last 12 lines (4,096 characters).
 
+Stopping a command sends SIGTERM to its process group, then SIGKILL to any survivors after five seconds. Keep commands in the foreground. Commands or scripts that detach themselves can escape cleanup on stop, timeout or restart. Command text containing `setsid`, `nohup` or `disown` requires explicit `"allow_detach":true`. The check cannot see inside scripts.
+
 `/clear`, TUI restarts and account switches leave these watches running. After a daemon restart the connector starts each unexpired watch again from the beginning, keeps the original deadline and tells the main which watches restarted. Choose commands that are safe to rerun. The private registry lives in `watch-keep.json` in the daemon state directory.
 
 ## Observability

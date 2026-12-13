@@ -17,6 +17,7 @@ export const WATCH_KEEP_TOOL = {
     action: { enum: ['start', 'list', 'stop'], default: 'start' }, id: { type: 'string' },
     name: { type: 'string', maxLength: 60, description: '公開用途，會顯示在 watch。勿填指令或私密資料。' },
     command: { type: 'string', description: '從工作目錄用 /bin/sh 執行。請在前景執行。' },
+    allow_detach: { type: 'boolean', default: false, description: '明確允許 setsid、nohup 或 disown。脫離程序群組後，停止或到期可能無法清除。' },
     match: { type: 'string', description: '輸出行包含這段文字時停止，按字面比對。' },
     wait: { type: 'object', description: 'agent-watch wait 的條件，指定 who 或 mine。', required: ['until'], additionalProperties: false,
       properties: { who: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] }, mine: { type: 'boolean' },
@@ -31,6 +32,7 @@ const waitSpec = z.object({
 const spec = z.object({
   name: z.string().trim().min(1).max(60).regex(/^[^\x00-\x1f\x7f<>]+$/),
   command: z.string().min(1).max(16_384).regex(/^[^\0]+$/).optional(),
+  allow_detach: z.boolean().optional(),
   match: z.string().min(1).max(500).regex(/^[^\r\n]+$/).optional(),
   wait: waitSpec.optional(),
 }).strict()
@@ -54,6 +56,8 @@ function checkSpec(s: z.infer<typeof spec>) {
     throw new WatchError('請填 command 或 wait 其中一項。match 只適用於 command。')
   if (redact(s.name) !== s.name || s.command && s.name.includes(s.command.trim()))
     throw new WatchError('name 會出現在 watch，請只填用途。')
+  if (s.command && !s.allow_detach && /\b(?:setsid|nohup|disown)\b/.test(s.command))
+    throw new WatchError('setsid、nohup、disown 可能讓指令脫離監管。請改在前景執行，或明確設定 allow_detach: true。')
   if (s.wait) {
     const { until, ...scope } = s.wait
     conditions(until)
@@ -156,7 +160,7 @@ export class KeptWatches {
     if (args.action === 'stop') {
       const w = this.state.running.find(w => w.id === args.id)
       if (!w) throw new WatchError('找不到這個執行中的 watch_keep id。')
-      this.finish(w, 'stopped', 137)
+      this.finish(w, 'stopped', 143)
       return { id: w.id, name: w.name, state: 'stopped' }
     }
     const parsed = start.safeParse(args)
