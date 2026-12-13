@@ -533,6 +533,18 @@ test('the inbox daemon follows take_member and serves the take relays with its l
   expect(health.onsen_pull).toMatchObject({ on: true, errors: 0, backoff_s: 0, last_error: null })
 })
 
+test('a fresh inbox with an unreachable Telegram daemon never fetches or ACKs work for a take member', async () => {
+  const port = await freePort()
+  const d = await daemon({ CHANNEL_INBOX_ONLY: '1', AGENT_INBOX_SELF: 'adam', ONSEN_PULL: 'adam', ONSEN_TAKE: '',
+    LANES_TG_PORT: String(port), ONSEN_PULL_BACKOFF_MS: '100' })
+  const row = d.f.add('still-waiting', 'message', { from: 'joey' })
+  const probes = () => d.f.calls.filter(c => c.path === '/inbox')
+  await waitFor(() => probes().length >= 2)
+  expect(probes().every(c => c.method === 'GET' && c.query.get('after') === String(Number.MAX_SAFE_INTEGER))).toBe(true)
+  expect(d.f.calls.some(c => c.path === '/inbox/ack' || c.path.endsWith('/take'))).toBe(false)
+  expect(row.state).toBe('waiting')
+})
+
 for (const [status, code] of [[400, 'invalid_request'], [404, 'not_found'], [409, 'version_conflict']] as const)
   test('cold start preserves the old schedule receipt on ' + status + ' ' + code, async () => {
     let receipt = ''
