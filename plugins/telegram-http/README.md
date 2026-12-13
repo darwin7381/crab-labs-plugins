@@ -146,6 +146,24 @@ Running multiple bots = multiple daemons + multiple plists + multiple ports. cla
 | `TELEGRAM_HTTP_HOST` | no | Bind host. Default: `127.0.0.1`. |
 | `TELEGRAM_ACCESS_MODE` | no | Set to `static` to snapshot access.json at boot and never reload (useful for CI / locked-down deployments). |
 
+## Daemon watches
+
+The registered main can call `watch_keep` on its Telegram connector. Give each watch a short public name. A supervisor pulling detailed rows can see the name, age and state. The command, wait conditions and output stay with the owner.
+
+Start a foreground command in the agent workspace or use the same conditions as `agent-watch wait`. Each example is one MCP call.
+
+```json
+{"name":"Build completion","command":"tail -n 20 -F logs/build.log","match":"build finished","timeout":"2h"}
+```
+
+```json
+{"name":"Review","wait":{"who":"eve","until":"done,stuck"}}
+```
+
+Use `{"action":"list"}` for running watches and `{"action":"stop","id":"<returned id>"}` to stop one. The limit is 20 running watches per agent. The default timeout is 24 hours and the maximum is 7 days. The command runs under `/bin/sh` with a minimal environment. A literal match in stdout or stderr stops the command. The main receives a `no_reply` message with the exit code and up to the last 12 lines (4,096 characters).
+
+`/clear`, TUI restarts and account switches leave these watches running. After a daemon restart the connector starts each unexpired watch again from the beginning, keeps the original deadline and tells the main which watches restarted. Choose commands that are safe to rerun. The private registry lives in `watch-keep.json` in the daemon state directory.
+
 ## Observability
 
 `agent-watch wait <member> --until offline` ends when the member reports going offline or goes 90 seconds without a report. Use `offline:N` to change the threshold. A member that has never reported matches immediately. `stuck:N` also matches silence after the longer of N and 90 seconds. The output names the condition that woke the wait and exits with code 0.
