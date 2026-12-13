@@ -2416,7 +2416,7 @@ async function inboxDecide(args: Record<string, unknown>): Promise<{ text: strin
   try { tok = readFileSync(join(process.env.MCP_TOKEN_DIR ?? join(homedir(), '.claude', 'agent-inbox', 'mcp-tokens'), String(port)), 'utf8').trim() } catch {}
   try {
     const r = await fetch(`http://127.0.0.1:${port}/mail/decide`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-      body: JSON.stringify({ id: args.id, decision: args.decision, ...(args.note != null ? { note: args.note } : {}) }), signal: AbortSignal.timeout(20_000) })
+      body: JSON.stringify({ id: args.id, decision: args.decision, note: args.note, line: args.line, because: args.because }), signal: AbortSignal.timeout(20_000) })
     const j: any = await r.json().catch(() => null)
     if (j && typeof j.text === 'string') return { text: j.text, isError: !!j.isError }
     return { text: `沒有記下：agent-inbox daemon 回 ${r.status}。決定沒有送出，稍後再回一次。`, isError: true }

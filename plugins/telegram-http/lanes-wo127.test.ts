@@ -269,6 +269,28 @@ test('WO-127 #4 (mail lane): a decision\'s run on the mail lane cannot card agai
   settle(w.id, dr.id)
 }, 30000)
 
+test('a call decision changes only the selected mail reply and never publishes the private card', async () => {
+  const w = await start(reminder())
+  const id = 8802
+  await call(w, 'mailbox_open', { id })
+  await call(w, 'mailbox_card', { id, card: { decide: '週五交規格', recommend: '答應', facts: '內部資訊' } })
+  await call(w, 'handoff_main', { text: '#8802 Eve 要週五交規格' })
+  await end(w)
+  const runs = runsOf().length, k = meshOut.length
+  const event = decisionEvent({ ...box.get(id)!, decision: 'changed', note: '週四', delivery: { line: 'call', because: 'Eve 等著排程' } })
+  const d = await L.routeEvent(event as any)
+  const dr = await runOf(d.lane!, runs, 'mail-decision-8802')
+  expect(dr.prompt).toContain('呼叫')
+  expect(await call(dr, 'mailbox_reply', { id, body: '週四可以' })).toContain('sent to eve')
+  expect(meshOut.slice(k)).toMatchObject([{ to: 'eve', line: 'call', text: '週四可以', because: 'Eve 等著排程', no_reply: false }])
+  expect(meshOut[k].reply_to).toBeUndefined()
+  expect(mailCalls.some(c => c.name === 'mailbox_reply' && c.args.id === id)).toBe(false)
+  await call(dr, 'mailbox_check', { id })
+  await call(dr, 'notify_joey', { outcome: 'changed', text: '已回 Eve：週四可以' })
+  await end(dr)
+  settle(w.id, dr.id)
+}, 30000)
+
 test('WO-127 #5: a decision\'s run that cannot finish hands the whole matter back: the main is woken and sees the card and what the run did', async () => {
   const { r, m } = await asked('重啟 api-gw？')
   const runs = runsOf().length

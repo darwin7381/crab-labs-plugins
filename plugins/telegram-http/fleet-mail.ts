@@ -215,6 +215,8 @@ export const DECIDE_TOOL = {
       id: { type: 'integer', description: '那一件的編號' },
       decision: { type: 'string', enum: ['as_recommended', 'changed', 'declined'], description: 'as_recommended 照建議｜changed 改成（note 寫改成什麼）｜declined 不做' },
       note: { type: 'string', description: 'changed 必填：改成什麼；另外兩種可以補一句' },
+      line: { type: 'string', enum: ['mail', 'call'], description: '回覆原寄件人的方式，預設 mail。要立即送達選 call，必填 because。' },
+      because: { type: 'string', description: 'call 必填，晚一小時什麼會壞，或誰正在等。' },
     },
   },
 }
@@ -485,16 +487,21 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const id = intId(args.id)
       const decision = String(args.decision ?? '').trim()
       if (!id || !decision) return text('mailbox_decide: id 和 decision 都要填（as_recommended｜changed｜declined）', true)
+      const line = String(args.line ?? 'mail').trim()
+      if (line !== 'mail' && line !== 'call') return text('mailbox_decide: line 要填 mail 或 call。', true)
+      if (line === 'call' && !has(args.because)) return text(BECAUSE_MISSING, true)
       const note = args.note != null && String(args.note).trim() ? String(args.note).trim() : undefined
       const r = await deps.btcc('POST', `/api/mesh/mail/${id}/decide`, { decision, ...(note ? { note } : {}) })
       if (r.status !== 200) return text(`沒有記下：${errText(r)}`, true)
       const j = r.json
-      const said = `#${id} 記下決定：${decisionText(j.decision, j.note)}。`
+      // The mail lane writes the reply. Its retryable event carries the delivery choice.
+      const waived = cardNeedsNoReply(j.card, !j.from_lane && j.no_reply === true, j.decision, j.note)
+      const delivery = line === 'call' && !j.from_lane && !waived ? { line, because: String(args.because).trim() } : undefined
+      const said = `#${id} 記下決定：${decisionText(j.decision, j.note)}。` + (delivery ? '回覆原寄件人時走呼叫。' : '')
       if (!deps.mailEvent) {
-        const waived = cardNeedsNoReply(j.card, !j.from_lane && j.no_reply === true, j.decision, j.note)
-        return text(`${said}車道沒開：照這個決定自己做完（${waived ? '不用回信，' : '回信、'}勾掉）。`)
+        return text(`${said}車道沒開：照這個決定自己做完（${waived ? '不用回信，' : delivery ? '用 send_to_agent 呼叫、' : '回信、'}勾掉）。`)
       }
-      const how = await deps.mailEvent(j).catch(() => 'queued' as const)
+      const how = await deps.mailEvent(delivery ? { ...j, delivery } : j).catch(() => 'queued' as const)
       const who = j.lane ? `${j.lane}${j.thread ? `（${j.thread}）` : ''}` : '分身'
       return text(how === 'handed' ? `${said}已交給 ${who} 接著做完，它會向 Joey 回報。`
         : `${said}分流器現在連不上，決定排著，連上就交給 ${who}；不用再回一次。`)

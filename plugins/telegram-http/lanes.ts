@@ -59,7 +59,7 @@ import { sourceKindOf, memberStateOf } from './onsen-wake.ts'   // Onsen (WO-139
 import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previewOf, ticketOf, runOf, type KeyKind, type LastItem, type OnsenThreadEvent, type Sent, type ThreadRefs,
   type ThreadState, type ThreadView } from './lanes-threads.ts'
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
-import { cardNeedsNoReply } from './mail-events.ts'
+import { cardNeedsNoReply, type DecisionDelivery } from './mail-events.ts'
 import { asksForNoReply, peerReply, replyReason, type PeerReply } from './peer-reply.ts'
 import { FLEET_TOOLS, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
@@ -1777,6 +1777,7 @@ export type InEvent = {
   /** WO-126 (mail-events.ts MailEvent): the mailbox's events carry their own fields (source 'mail'): the kind, the mail, the lane and thread that asked,
    *  the main's decision, the card, the deadline */
   kind?: string; mail_id?: number; mail_from?: string; mail_no_reply?: boolean; lane?: string | null; title?: string; ref?: string | null; decision?: string; note?: string | null
+  delivery?: DecisionDelivery
   card?: Record<string, unknown>; deadline?: string; decide?: string; overdue?: boolean
   /** WO-127: the router made this event a run of the lane that asked: the main's decision it carries (the run's token reads it) */
   decided?: Decided
@@ -1795,7 +1796,7 @@ export type InEvent = {
 /** WO-127: a decision the router hands a lane run: the mail, the main's decision, where it came from (the event of the run that asked, and how: a lane item
  *  opened by decide_later or a card on a colleague's mail) */
 export type Decided = { mail_id: number; decision: string; note: string | null; origin: string | null; item: 'lane_item' | 'card' | null; title: string
-  card: Record<string, unknown>; from?: string | null
+  card: Record<string, unknown>; from?: string | null; delivery?: DecisionDelivery
   /** WO-131 (1.38.3): a card's mail was sent no_reply (from BTCC's mail record, read by the agent-inbox daemon when the card was put on it) */
   no_reply?: boolean }
 export type WakeKind = 'keepwarm' | 'mail' | 'stall' | 'restart' | 'resume'
@@ -2798,6 +2799,7 @@ function mailDecision(ev: InEvent): Decision {
   }
   const decided: Decided = { mail_id: m, decision: String(ev.decision ?? ''), note: ev.note ?? null, origin: origin?.id ?? null, item: wait?.item ?? (ev.mail_from ? 'card' : null),
     title: String(ev.title || wait?.title || ''), card: clipCard(card), from: peer ?? null,
+    ...(!noReply && wait?.item !== 'lane_item' && ev.delivery ? { delivery: ev.delivery } : {}),
     ...(noReply ? { no_reply: true } : {}) }
   ev.decided = decided
   ev.klass = (origin?.class as EvClass | undefined) ?? 'peer'
@@ -2857,7 +2859,9 @@ function decisionRunText(ev: InEvent, d: Decided, lane: Lane): string {
     '── 照決定做完 ──',
     `- ${todo}`,
     // WO-131 (1.38.3, Chiron mail #11059 item 1): a mail sent no_reply is not answered
-    ...(d.item === 'card' ? [d.no_reply ? '- 這封信標了不用回：不回信，勾掉（mailbox_check）。' : '- 這封信照決定回信（mailbox_reply）、勾掉（mailbox_check）。'] : []),
+    ...(d.item === 'card' ? [d.no_reply ? '- 這封信標了不用回：不回信，勾掉（mailbox_check）。'
+      : d.delivery ? `- 用 mailbox_reply 回覆 #${d.mail_id}，系統會改用呼叫送達（因為：${d.delivery.because}），送達後勾掉（mailbox_check）。不用再寄信。`
+      : '- 這封信照決定回信（mailbox_reply）、勾掉（mailbox_check）。'] : []),
     decisionReporter() === 'lane' ? '- 做完向 Joey 回報一次（notify_joey）。開頭的「照主線的決定（…）：」系統會加，不用自己寫。'
       : '- 這件事由主線向 Joey 回報：你不用通知 Joey，做了什麼寫進 receipt。',
     '- 只准一來一回：不能為這件事再放第二張卡（decide_later、mailbox_card 會被擋）。做不下去就用 handoff_main 整件交回主線，系統會附上這張卡和你做到哪。',
@@ -7238,24 +7242,27 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         return r?.text ?? 'feed post failed: the agent-inbox daemon did not answer'
       }
       const call = f.line === 'call'
+      // A mail lane serves many peers. A decision call starts its own conversation, never quoting a mail number as a call.
+      const decisionCall = call && tok.decision?.delivery && tok.decision.from?.toLowerCase() === to
+      const callThread = decisionCall ? ensureThread(newThreadId(), lane.id, to, 0) : th
       const noReply = call ? a.reply_to != null && String(a.reply_to) !== '' : a.no_reply === true      // fleet: a call is no_reply only as the answer to a call
-      const gate = call ? outboundGate(th, (th?.hops ?? 0) + 1, noReply, queue.get(tok.evId)?.ev, lane.id) : { ok: true, count: false }    // 002w (C): the one gate (a call's thread)
+      const gate = call ? outboundGate(callThread, (callThread?.hops ?? 0) + 1, noReply, queue.get(tok.evId)?.ev, lane.id) : { ok: true, count: false }    // 002w (C): the one gate (a call's thread)
       if (!gate.ok) return blocked(th?.stopped && !gate.why?.startsWith('hop') ? `blocked: thread ${lane.thread} was stopped (${th.stopped}). Escalate instead.`
         : `blocked: hop limit ${HOP_LIMIT} reached in thread ${lane.thread}: the router stopped the conversation (it told ${to} so, no_reply) and handed this event to the main. Do not retry.`)
-      const hop = gate.count ? (th?.hops ?? 0) + 1 : th?.hops ?? 0
+      const hop = gate.count ? (callThread?.hops ?? 0) + 1 : callThread?.hops ?? 0
       // M3 (PL2): the request is journaled first (requested, or a refusal line: M3's refusal costs no Jev call); an agent the event did not owe gets its own obligation
       const v = events.request(tok.evId, 'reply_agent', { kind: 'peer', level: 'answer', to }, undefined, { answered: text.slice(0, 200) })
       if (!v.ok) return blocked(v.why!)
       // 002k (K2): after the program's own refusals (they cost no call and must not use up the once), before anything is counted or sent
       { const pd = await peerDisclosureCheck(lane.id, to, text, 'reply_agent', { thread: lane.thread, event: tok.evId, once: `${tok.runId}:reply_agent:${to}`, answersRequest: true, lane: true }); if (pd.refuse) { events.result(tok.evId, v.ob?.id, false, { why: 'refused by the disclosure check' }); blocked(pd.refuse); throw new Error(pd.refuse) } }
-      if (th && call) { th.last = nowIso(); if (gate.count) th.ask_cls = tok.cls; if (!th.peer) th.peer = to }
+      if (callThread && call) { callThread.last = nowIso(); if (gate.count) callThread.ask_cls = tok.cls; if (!callThread.peer) callThread.peer = to }
       saveState()
       const answered = call ? callAnswered(to, a.reply_to) : a.reply_to ? callOfEvent(tok.evId) : null           // WO-175 item 2: the Call this answers, named in the send's refs
-      const r = await laneMeshSend({ to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread: lane.thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
+      const r = await laneMeshSend({ to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread: callThread?.id ?? lane.thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
         ...(answered ? { call: answered.id } : {}), ...f })   // WO-172: the run is its turn
-      if (call) hopDelivered(th, hop, r)
+      if (call) hopDelivered(callThread, hop, r)
       if (call && (r?.msgId != null || r?.callId && !noReply)) {
-        rememberOutbound(r.msgId, noReply ? undefined : r.callId, { owner: lane.id, thread: lane.thread, cls: tok.cls, peer: to, awaiting: r.delivered === true && !noReply })
+        rememberOutbound(r.msgId, noReply ? undefined : r.callId, { owner: lane.id, thread: callThread?.id ?? lane.thread, cls: tok.cls, peer: to, awaiting: r.delivered === true && !noReply })
         saveState()
       }
       else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, a.reply_to != null, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
@@ -7276,6 +7283,10 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       { const g = await mainSameMatterGate(tok, lane, name, a); if (g) return g }       // WO-144 point 8: check / reply on the mail the main is handling now
       if (name === 'mailbox_reply') { const w = ownerClaimWarning(tok, events.get(tok.evId), String(a.body ?? ''), 'mailbox_reply', `mail:${Number(a?.id)}`); if (w) return w }
       const mailId = Number(a?.id)
+      if (name === 'mailbox_reply' && tok.decision?.mail_id === mailId && tok.decision.delivery) {
+        if (!tok.decision.from) return 'refused: the original sender is unknown. Nothing sent. Hand this decision back with handoff_main.'
+        return callLaneTool(tok, 'reply_agent', { ...tok.decision.delivery, to: tok.decision.from, text: a.body })
+      }
       const callMailbox = (tool: string) => mailToolHook ? mailToolHook({ name: tool, args: a, lane: lane.id })
         : inboxPost('/lanes/mail-tool', { name: tool, args: a, lane: lane.id })
       const handed = (owner: string) => `信 #${mailId} 是呼叫的答案，交由${owner === 'main' ? '主線' : owner}處理。保留在信箱，跳過這封。`
