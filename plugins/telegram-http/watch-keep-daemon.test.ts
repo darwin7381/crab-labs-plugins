@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { LANE_TOOLS } from './lanes.ts'
 import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
@@ -12,20 +14,27 @@ function lab(lanes: boolean) {
   const root = mkdtempSync(join(tmpdir(), 'watch-keep-')), api = startBotApiMock()
   const messages: any[] = [], pid = process.pid
   let d: TgDaemon
+  function listen(client: Client) {
+    client.fallbackNotificationHandler = async n => {
+      if (n.method === 'notifications/claude/channel') messages.push(n.params)
+    }
+  }
   async function boot(peer = pid) {
     d = await startTgDaemon(api, root, 111, { GENESIS_LANES: lanes ? '1' : '0', TEST_MAIN_PID: String(peer),
       MCP_READY_DELAY_MS: '900', ONSEN_RECORD: '0', ONSEN_BASE: 'http://127.0.0.1:1', ONSEN_CREDENTIAL_FILE: join(root, 'unused') },
       undefined, join(import.meta.dir, 'test-fixtures', 'main-peer.ts'))
-    const client = await d.client()
-    client.fallbackNotificationHandler = async n => {
-      if (n.method === 'notifications/claude/channel') messages.push(n.params)
-    }
+    listen(await d.client())
     return d
   }
+  const headers = () => ({ authorization: 'Bearer ' + readFileSync(join(root, 'tok', String(d.port)), 'utf8').trim(), 'content-type': 'application/json' })
+  async function state() {
+    const res = await fetch('http://127.0.0.1:' + d.port + '/lanes/state', { headers: headers() })
+    expect(res.status).toBe(200)
+    return await res.text()
+  }
   async function hook(session_id: string, body: object) {
-    const res = await fetch('http://127.0.0.1:' + d.port + '/lanes/main-event', { method: 'POST', headers: {
-      authorization: 'Bearer ' + readFileSync(join(root, 'tok', String(d.port)), 'utf8').trim(), 'content-type': 'application/json',
-    }, body: JSON.stringify({ ...body, pid, session_id }) })
+    const res = await fetch('http://127.0.0.1:' + d.port + '/lanes/main-event', {
+      method: 'POST', headers: headers(), body: JSON.stringify({ ...body, pid, session_id }) })
     expect(res.status).toBe(200)
     return await res.json() as any
   }
@@ -39,7 +48,7 @@ function lab(lanes: boolean) {
     if (lanes) expect(res.accepted).toBe(true)
     if (source !== 'clear') await Bun.sleep(650) // client receiver attached before the stream is ready
   }
-  return { boot, messages, register, hook, async close() { await d?.stop(); api.stop(); rmSync(root, { recursive: true, force: true }) } }
+  return { boot, messages, register, hook, listen, state, async close() { await d?.stop(); api.stop(); rmSync(root, { recursive: true, force: true }) } }
 }
 
 for (const lanes of [true, false]) {
@@ -99,9 +108,36 @@ for (const lanes of [true, false]) {
       expect(readFileSync(join(d.ws, 'ends'), 'utf8')).toBe('ended\n')
       expect(await list()).toEqual([])
       expect(d.log()).not.toContain('secret-result')
+      if (lanes) expect(await l.state()).not.toContain('secret-result')
       expect(await (await fetch('http://127.0.0.1:' + d.port + '/healthz')).text()).not.toContain('secret-result')
     } finally { await l.close() }
   }, 30_000)
+
+  test('watch_keep holds a completion while the main is disconnected and offers it once on the new stream, lanes ' + lanes, async () => {
+    const l = lab(lanes), next = new Client({ name: 'new-main', version: '0' })
+    try {
+      const d = await l.boot(), sid = randomUUID()
+      await l.register(sid, 'startup')
+      const command = 'while ! test -e release; do sleep 0.1; done; echo private-tail; touch finished'
+      expect((await d.call('watch_keep', { name: '等回來', command })).isError).toBe(false)
+      await (await d.client()).close()
+      await Bun.sleep(150)
+      writeFileSync(join(d.ws, 'release'), '')
+      expect(await until(() => existsSync(join(d.ws, 'finished')))).toBe(true)
+      await Bun.sleep(500)
+      expect(l.messages).toHaveLength(0)
+      if (lanes) {
+        const state = await l.state()
+        expect(state).toContain('watch_keep')
+        expect(state).not.toContain('private-tail')
+      }
+      l.listen(next)
+      await next.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + d.port + '/mcp')))
+      await l.register(sid, 'resume')
+      expect(await until(() => l.messages.some(m => m.content.includes('private-tail')))).toBe(true)
+      expect(l.messages.filter(m => m.content.includes('private-tail'))).toHaveLength(1)
+    } finally { await next.close(); await l.close() }
+  }, 20_000)
 
   test('watch_keep rejects an MCP peer other than the registered main, lanes ' + lanes, async () => {
     expect(LANE_TOOLS.some(t => t.name === 'watch_keep')).toBe(false)

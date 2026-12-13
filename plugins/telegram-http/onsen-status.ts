@@ -1166,7 +1166,6 @@ export class Streams {
     if (pid || holder) this.peer.set(sid, {claude: pid, model: pid ?? holder})
     else this.peer.delete(sid)
   }
-  owner(sid: string): number | null { return this.peer.get(sid)?.model ?? null }
   /** Only live notification streams with a known Claude peer authorize model controls. */
   modelPeers(live: (sid: string) => boolean): Set<number> {
     const peers = new Set<number>()

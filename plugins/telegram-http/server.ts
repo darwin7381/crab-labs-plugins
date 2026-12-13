@@ -4409,8 +4409,8 @@ const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR,
 function watchMainPid(sid?: string): number | null {
   if (!sid || !CONNECTOR || !streamLive(sid)) return null
   if (Lanes.LANES_ON) return Lanes.isMainMcpSession(sid) ? Lanes.mainGenRow()?.pid ?? null : null
-  const entry = registry.main()
-  return entry && streams.owner(sid) === entry.pid && OnsenStatus.pidAlive(entry.pid) ? entry.pid : null
+  // Lanes off, use the same unambiguous interactive peer as model controls.
+  return registry.modelMain(null, streams.modelPeers(streamLive))?.pid ?? null
 }
 async function deliverWatchNotice({ id, text }: WatchNotice): Promise<boolean> {
   if (Lanes.LANES_ON) return Lanes.deliverWatchNotice(id, text)
