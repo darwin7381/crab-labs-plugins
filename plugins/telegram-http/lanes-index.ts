@@ -1,21 +1,40 @@
 import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
-import { closeSync, existsSync, openSync, renameSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, renameSync, statSync, type Stats } from 'node:fs'
+import { dirname, join } from 'node:path'
 
-// Only a damaged or incompatible disposable index should be moved. In
-// particular a long-lived writer can outlast busy_timeout and still own it.
-export function setAsideIndex(path: string, error: unknown) {
+// 1.59.53 needs its own full-text ledger and cursors on a plain downgrade.
+export const journalIndexName = 'journal-index.v2.sqlite'
+
+// A statement/schema error (including a racing initializer) says nothing
+// about file integrity. After closing our handle, remaining SQLite sidecars
+// can belong to another daemon. Leave that whole database in place.
+export function setAsideIndex(path: string, error: unknown, original: Stats | null) {
   const code = (error as { code?: string })?.code ?? ''
-  if (!/^SQLITE_(CORRUPT|NOTADB|SCHEMA|ERROR)/.test(code) || !existsSync(path)) throw error
-  const backup = path + '.bad-' + randomUUID()
-  console.warn('lanes: rebuilding index, saved %s (%s)', backup, code)
-  for (const suffix of ['', '-wal', '-shm', '-journal'])
-    if (existsSync(path + suffix)) renameSync(path + suffix, backup + suffix)
+  if (!/^SQLITE_(CORRUPT|NOTADB)(_|$)/.test(code)) throw error
+  if (!original) return
+  // The damaged DB cannot arbitrate its own recovery. Only on corruption,
+  // use a separate SQLite writer lock (automatically released on exit) so
+  // two daemons cannot both check and move the same pathname.
+  const lock = new Database(join(dirname(path), '.lanes-index-recovery.sqlite'))
+  try {
+    lock.exec('PRAGMA busy_timeout=5000')
+    lock.transaction(() => {
+      const current = statSync(path, { throwIfNoEntry: false })
+      if (!current || current.dev !== original.dev || current.ino !== original.ino) return
+      if (['-wal', '-shm', '-journal'].some(suffix => existsSync(path + suffix))) throw error
+      const backup = path + '.bad-' + randomUUID()
+      renameSync(path, backup)
+      console.warn('lanes: rebuilding index, saved %s (%s)', backup, code)
+    }).immediate()
+  } finally { lock.close() }
 }
 
 export function openLaneIndex(path: string, initialize: (db: Database) => void): Database {
   for (let attempt = 0; ; attempt++) {
-    closeSync(openSync(path, 'a', 0o600))
+    const fd = openSync(path, 'a', 0o600)
+    let original: Stats
+    try { original = fstatSync(fd) } finally { closeSync(fd) }
     let db: Database | undefined
     try {
       db = new Database(path)
@@ -25,7 +44,7 @@ export function openLaneIndex(path: string, initialize: (db: Database) => void):
     } catch (e) {
       db?.close()
       if (attempt) throw e
-      setAsideIndex(path, e)
+      setAsideIndex(path, e, original)
     }
   }
 }
