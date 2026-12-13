@@ -21,8 +21,8 @@ function setup() {
   const notices: WatchNotice[] = []
   let ready = true
   const make = (agent = 'self') => {
-    const watch = new Watch({ agent, localStatus: () => ({ state: 'idle' }), children: () => null, transcript: () => null })
-    const kept = new KeptWatches({ dir, workspace: dir, watch, warn: () => {},
+    const watch = new Watch({ agent, localStatus: () => ({ state: 'idle' }), kept: () => kept.rows(), children: () => null, transcript: () => null })
+    const kept: KeptWatches = new KeptWatches({ dir, workspace: dir, watch, warn: () => {},
       async deliver(n) { if (!ready) return false; notices.push(n); return true } })
     running.push(kept)
     return kept
@@ -109,6 +109,14 @@ test('native waits use the watch evaluator, validate scope and honor the per-age
   kept.call({ action: 'stop', id: list[0].id })
   kept.call(slow)
   expect(kept.list()).toHaveLength(20)
+})
+
+test('watch_keep wait preserves the agent-watch timeout snapshot and exit code', async () => {
+  const { kept, notices } = setup()
+  kept.call({ name: '等變化', wait: { who: 'self', until: 'changed' }, timeout: '1s' })
+  expect(await until(() => notices.length === 1, 2000)).toBe(true)
+  expect(notices[0].text).toContain('timeout (exit code 2)')
+  expect(notices[0].text).toContain('self')
 })
 
 test('a pending notice survives downtime, expired entries never launch, and another agent cannot adopt the file', async () => {

@@ -190,7 +190,9 @@ export class KeptWatches {
     this.live.set(w.id, run)
     if (w.wait) {
       const { until, ...scope } = w.wait
-      void waitForWatch(this.d.watch, scope, until, remaining / 1000, controller.signal).then(r => {
+      // Leave one scheduling turn for the wait's final snapshot and code 2.
+      // The hard deadline above also stops a hung initial roster request.
+      void waitForWatch(this.d.watch, scope, until, Math.max(0, remaining - 50) / 1000, controller.signal).then(r => {
         run.output = r.text
         this.finish(w, r.code === 0 ? 'matched' : r.code === 2 ? 'timeout' : 'error', r.code)
       }, () => this.finish(w, 'error', 4))

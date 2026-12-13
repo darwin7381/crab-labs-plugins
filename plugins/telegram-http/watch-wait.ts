@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { hhmmTaipei } from './usage-wall.ts'
 import { Watch, WatchError, parseWatch, type WatchRequest } from './watch-tool.ts'
-import { activeRefusal, age, clean, compactChange, contextUsage, memberLine, memberView, watchTime, rowLine, shellCoverage, unknownLine, type WatchMember, type WatchRow } from './watch-view.ts'
+import { activeRefusal, age, clean, compactChange, contextUsage, isKeptRow, memberLine, memberView, watchTime, rowLine, shellCoverage, unknownLine, type WatchMember, type WatchRow } from './watch-view.ts'
 
 const OFFLINE_SECONDS = 90
 export type WaitCondition = { kind: 'context'; pct: number; seconds?: never }
@@ -41,7 +41,8 @@ function offlineHit(member: string, reported: unknown, now: number): Hit {
 }
 const terminal = (state: string) => ['finished','ended','stopped','done','completed','succeeded','failed','cancelled'].includes(state)
 const idle = (m: WatchMember) => !activeRefusal(m) && m.state === 'idle' && !m.running && !m.shells && !m.monitors && !m.tasks && !m.shells_scanning
-  && !m.rows.some(r => ['unknown','running','busy','paused','stuck','walled'].includes(r.state))
+  // Passive daemon watches cannot keep a member busy, especially one waiting on itself.
+  && !m.rows.some(r => !isKeptRow(r) && ['unknown','running','busy','paused','stuck','walled'].includes(r.state))
 const liveRows = (m: WatchMember, self: string, mine: boolean) => mine ? m.rows.filter(r => r.for ? r.for === self : m.id === self) : m.rows
 
 function mineLines(m: WatchMember, self: string, now: number): string[] {
