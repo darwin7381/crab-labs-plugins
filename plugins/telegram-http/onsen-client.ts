@@ -664,7 +664,8 @@ export class OnsenClient {
     }
     const { call, reply_to, idem } = peer.decision
     if (call && this.cfg.canSync?.() === false) return
-    const sender = this.peerSender ??= new OnsenSender({ log: this.cfg.log, req: async (_method, path, body, timeout, headers) => {
+    // A saved take handoff keeps its quote and refusal semantics while the connector is paused.
+    const sender = this.peerSender ??= new OnsenSender({ log: this.cfg.log, takingItems: () => true, req: async (_method, path, body, timeout, headers) => {
       const cred = this.cfg.credential()
       const named = (body as { refs?: { call?: string } }).refs?.call
       return cred ? this.post(path, body, cred, timeout, headers, { livePeerQuote: !named }) : null
