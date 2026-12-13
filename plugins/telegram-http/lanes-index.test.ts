@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LaneArchive, recentArchivedLanes, type SavedThread } from './lanes-archive.ts'
 import { LaneHistory } from './lanes-history.ts'
+import { openLaneIndex } from './lanes-index.ts'
 import type { Lane } from './lanes.ts'
 
 const dirs: string[] = []
@@ -72,6 +73,22 @@ test('overlapping archive lists each see all lanes and threads once, including p
     check(() => archive.threads(), rows.map(r => r.thread))
     check(() => archive.threads('desk'), rows.map(r => r.thread))
   } finally { archive.close() }
+})
+
+test('a failed initializer never moves the index out from under a second daemon', () => {
+  const { dir, archive } = fixture()
+  archive.close()
+  const history = new LaneHistory(dir), path = join(dir, 'journal-index.v2.sqlite')
+  try {
+    expect(() => openLaneIndex(path, db => db.exec('SELECT missing_column FROM ledger'))).toThrow('missing_column')
+    const corruption = Object.assign(Error('damaged page'), { code: 'SQLITE_CORRUPT' })
+    expect(() => openLaneIndex(path, () => { throw corruption })).toThrow('damaged page')
+    expect(readdirSync(dir).filter(f => f.includes('.bad-'))).toEqual([])
+    writeFileSync(join(dir, 'ledger.jsonl'), '{"kind":"action","text":"new"}\n')
+    history.sync('ledger')
+    const reader = new LaneHistory(dir)
+    try { expect(reader.lookup().counts()).toEqual({ action: 1 }) } finally { reader.close() }
+  } finally { history.close() }
 })
 
 test('damaged indexes are kept for inspection and rebuilt from JSONL on open', () => {
