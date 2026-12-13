@@ -5,6 +5,7 @@
 import { test, expect } from 'bun:test'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, existsSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
+import { fileLines, journalFiles } from './journal-files.ts'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import {
@@ -35,9 +36,13 @@ const escalation = () => L({ lane: 'adam.reflex.5', thread: 'adam#t-04f200', kin
   text: '【A-1103 升級｜mock-backup｜P1】upload 連續 403，需要主線轉 Joey 決定由平台組修 bucket policy' })
 const escalatedPush = () => L({ lane: 'adam.reflex.5', thread: 'adam#t-04f200', kind: 'notify', refs: { tier: 'push', escalated: true },
   text: '[push] A-1103 mock-backup P1 回報（已升級主線，請主線轉 Joey 決定）' })
+function clearJournal(name: string): void {
+  for (const path of journalFiles(join(dir, name + '.jsonl'))) rmSync(path)
+}
 function reset(lines: string[]): void {
+  clearJournal('ledger')
+  clearJournal('routing')
   writeFileSync(join(dir, 'ledger.jsonl'), lines.length ? lines.join('\n') + '\n' : '')
-  rmSync(join(dir, 'routing.jsonl'), { force: true })
 }
 
 // ------------------------------------------------------------------ 1. wake entries: the only things that wake an idle main
@@ -58,7 +63,7 @@ test('lane receipt tool: four fields feed the digest (the event record), a bare 
   const out = await callLaneTool(tok, 'receipt', { outcome: 'done', ...report })
   expect(out).toContain('receipt recorded')
   await callLaneTool(tok, 'receipt', { outcome: 'nothing-to-do', summary: 'hourly-backup-check: 無變化' })
-  const rows = readFileSync(join(dir, 'ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  const rows = journalFiles(join(dir, 'ledger.jsonl')).flatMap(path => Array.from(fileLines(path), line => JSON.parse(line.text)))
   expect(rows[0]).toMatchObject({ kind: 'receipt', refs: { report } })
   expect(String(__events().get('ev-9')!.did)).toContain(report.happened.slice(0, 20))                // PL1: the report feeds the digest through the event's M3 record
   expect(rows[0].text).toBe(`run -: done — ${report.happened}`)
@@ -131,7 +136,7 @@ test('ledger_query: missing / empty / damaged ledger is safe; bad arguments are 
 })
 
 test('ledger_query tool reads the LIVE ledger at call time (a missing file = empty ledger) and is main-only', async () => {
-  rmSync(join(dir, 'ledger.jsonl'), { force: true })
+  clearJournal('ledger')
   expect(existsSync(join(dir, 'ledger.jsonl'))).toBe(false)
   expect(ledgerQueryTool({})).toStartWith('活動清單：')                                // no filter: the M3 event view, not the ledger file
   expect(ledgerQueryTool({ text: 'x' })).toContain('帳本還沒有任何紀錄')
