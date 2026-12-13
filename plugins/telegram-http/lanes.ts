@@ -6401,9 +6401,12 @@ export async function resolveMainCall(to: string, replyTo: unknown, explicitWork
   if (!explicitWork) throw new Error('暫時查不到主對話持有的 Call，請重試。')
   return null
 }
-/** The canonical Call for an explicitly quoted delivery. */
+/** Pull uses the explicit quote if the router recognizes it. An unavailable router leaves the original send unbound. */
 export async function callForReply(to: string, replyTo: unknown): Promise<string | null> {
-  return String(replyTo ?? '').trim() ? (await resolveMainCall(to, replyTo))?.call ?? null : null
+  if (replyTo == null || String(replyTo).trim() === '' || !String(to ?? '').trim()) return null
+  if (D?.role === 'tg') return callAnswered(to, replyTo)?.id ?? null
+  const r = await peerCall(TG_PORT, '/lanes/call-answered', 'POST', { to, reply_to: String(replyTo) })
+  return r && typeof r.call === 'string' && /^\d{1,18}$/.test(r.call) ? r.call : null
 }
 /** what the router marked on an event, as fields of its record (PL1) */
 const evFields = (ev: InEvent): Record<string, unknown> => ({ ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}), ...(ev.flags?.length ? { flags: [...new Set(ev.flags)] } : {}), ...(ev.claim ? { claim: ev.claim } : {}),

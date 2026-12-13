@@ -2336,7 +2336,9 @@ let inboxUsesTake = inboxTakeSelected ? true : inboxPaired ? undefined : false
 async function inboxDeliveryMode() {
   if (!inboxPaired || inboxUsesTake === false) return { selected: inboxUsesTake === true, ready: false }
   const peer = await Lanes.telegramHealth()
-  if (peer && !peer.agent && !peer.connector && inboxUsesTake !== true) {
+  const legacyPeer = peer?.ok === true && peer.plugin === 'telegram-http' && peer.agent === INBOX_SELF &&
+    peer.connector && !('take_selected' in peer.connector)
+  if (inboxUsesTake !== true && (legacyPeer || (peer && !peer.agent && !peer.connector))) {
     inboxUsesTake = false
     return { selected: false, ready: false }
   }
