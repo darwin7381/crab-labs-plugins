@@ -42,7 +42,7 @@ const post = async (path: string, b: any) => {
   return await r.json() as any
 }
 const hook = (event: string, b: any = {}) => post('main-event', { pid: process.pid, session_id: sid, event, ...b })
-const counts = { mesh: 0, hooks: 0, queries: 0, closed: 0, lane: 0 }
+const counts = { mesh: 0, hooks: 0, queries: 0, closed: 0, lane: 0, ledger: 0 }
 try {
   if (!(await hook('SessionStart', { source: 'startup' })).accepted) throw Error('registration refused')
   counts.hooks++
@@ -73,9 +73,15 @@ try {
     if (result.target === 'lane') counts.lane++
     await hook('UserPromptSubmit', { prompt_id })
     await hook('PreToolUse', { prompt_id, tool_name: 'Read', tool_input: { file_path: 'README.md' } })
+    // The local acknowledgement writes an action through the normal ledger
+    // producer. The fixture has no transport to the recipient.
+    const ack = await post('outbound', { owner: 'main', thread: 'mem-history-traffic', to: 'fixture-peer',
+      line: 'mail', reply_to: 1, msgId: 'probe-' + i, text: 'probe ledger row ' + i, delivered: false, no_reply: true })
+    if (!ack.ok) throw Error('ledger writer did not acknowledge the row')
+    counts.ledger++
     if (i % 12 === 0) {
-      const r = await d.call('ledger_query', { since: '-1d', kind: 'receipt' })
-      if (r.isError || !r.text.includes('帳本')) throw Error('ledger query did not execute')
+      const r = await d.call('ledger_query', { since: '-1d', kind: 'action' })
+      if (r.isError || !r.text.includes('probe ledger row')) throw Error('ledger query did not execute')
       counts.queries++
     }
     if (i % 30 === 0) {
@@ -90,6 +96,6 @@ try {
   }
   await sampling
   await sleep(500)
-  if (counts.mesh !== 45 || counts.lane !== 45 || counts.hooks !== 181 || counts.queries !== 8 || counts.closed !== 3) throw Error('traffic mismatch: ' + JSON.stringify(counts))
+  if (counts.mesh !== 45 || counts.lane !== 45 || counts.ledger !== 45 || counts.hooks !== 181 || counts.queries !== 8 || counts.closed !== 3) throw Error('traffic mismatch: ' + JSON.stringify(counts))
   console.log(JSON.stringify(counts))
 } finally { await d.stop(); api.stop() }
