@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LaneArchive, recentArchivedLanes, type SavedThread } from './lanes-archive.ts'
 import { LaneHistory } from './lanes-history.ts'
+import { openLaneIndex, setAsideIndex } from './lanes-index.ts'
 import type { Lane } from './lanes.ts'
 
 const dirs: string[] = []
@@ -74,11 +75,41 @@ test('overlapping archive lists each see all lanes and threads once, including p
   } finally { archive.close() }
 })
 
+test('a failed initializer never moves the index out from under a second daemon', () => {
+  const { dir, archive } = fixture()
+  archive.close()
+  const history = new LaneHistory(dir), path = join(dir, 'journal-index.v2.sqlite')
+  try {
+    expect(() => openLaneIndex(path, db => db.exec('SELECT missing_column FROM ledger'))).toThrow('missing_column')
+    const corruption = Object.assign(Error('damaged page'), { code: 'SQLITE_CORRUPT' })
+    expect(() => openLaneIndex(path, () => { throw corruption })).toThrow('damaged page')
+    expect(readdirSync(dir).filter(f => f.includes('.bad-'))).toEqual([])
+    writeFileSync(join(dir, 'ledger.jsonl'), '{"kind":"action","text":"new"}\n')
+    history.sync('ledger')
+    const reader = new LaneHistory(dir)
+    try { expect(reader.lookup().counts()).toEqual({ action: 1 }) } finally { reader.close() }
+  } finally { history.close() }
+})
+
+test('a late corruption report cannot move a journal index another daemon has just repaired', () => {
+  const { dir, archive } = fixture()
+  archive.close()
+  const path = join(dir, 'journal-index.v2.sqlite')
+  writeFileSync(path, 'damaged')
+  const original = statSync(path)
+  // Both processes saw the same damaged inode. The first already recovered.
+  new LaneHistory(dir).close()
+  const repaired = statSync(path)
+  setAsideIndex(path, { code: 'SQLITE_NOTADB' }, original)
+  expect(statSync(path).ino).toBe(repaired.ino)
+  expect(readdirSync(dir).filter(f => f.includes('.bad-'))).toHaveLength(1)
+})
+
 test('damaged indexes are kept for inspection and rebuilt from JSONL on open', () => {
   const { archive, dir, index } = fixture()
   archive.close()
   writeFileSync(index, 'broken archive index')
-  writeFileSync(join(dir, 'journal-index.sqlite'), 'broken journal index')
+  writeFileSync(join(dir, 'journal-index.v2.sqlite'), 'broken journal index')
   writeFileSync(join(dir, 'lanes.jsonl'), '{"kind":"exit","tokens_fresh":123,"lane":"w0"}\n')
   const rebuilt = new LaneArchive(dir)
   const history = new LaneHistory(dir)
@@ -96,7 +127,7 @@ test('lanesInit survives unusable index paths and a successful append only repor
   archive.close()
   rmSync(index)
   mkdirSync(index)
-  mkdirSync(join(dir, 'journal-index.sqlite'))
+  mkdirSync(join(dir, 'journal-index.v2.sqlite'))
   writeFileSync(join(dir, 'state.json'), JSON.stringify({ lanes: { w0: { ...rows[0], kind: 'mail', last: new Date().toISOString() } } }))
   const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
     import { lanesInit, setThreadSink } from './lanes.ts'
@@ -172,4 +203,59 @@ test('compaction backs up the source and retains the newest lane and thread inde
     expect(rebuilt.readThread('t0')?.sent?.n).toBe(5)
     expect(rebuilt.read('w0')?.runs).toBe(3)
   } finally { rebuilt.close() }
+})
+
+function sharedKey() {
+  const dir = mkdtempSync(join(tmpdir(), 'archived-key-'))
+  dirs.push(dir)
+  const archive = new LaneArchive(dir), key = 'ticket\u0001K'
+  function save(id: string, thread: string, state: 'open' | 'closed') {
+    const lane: Lane = { id, thread, kind: 'worker', n: 1, status: 'idle', created: '2026-12-01', last: '2026-12-02',
+      runs: 1, tokens_in: 0, tokens_out: 0, session_id: id, transcript: '' }
+    const saved: SavedThread = { indexedKey: key, value: { id: thread, lane: id, key_kind: 'ticket', key: 'K',
+      state, peer: null, created: lane.created, last: lane.last, tokens: 0, hops: 0 } }
+    archive.append([lane], new Map([[id, saved]]))
+    return lane
+  }
+  return { archive, dir, key, save }
+}
+
+test('re-archiving A without T1 keeps T1 before T2 through compaction and index rebuild', () => {
+  const { archive, dir, key, save } = sharedKey()
+  try {
+    const a = save('A', 'T1', 'closed')
+    save('B', 'T2', 'open')
+    archive.append([{ ...a, runs: 2 }])
+    expect(archive.threadKey(key)).toBe('T2')
+    expect(archive.compact()).toBe(true)
+    expect(archive.threadKey(key)).toBe('T2')
+    expect(readFileSync(archive.path, 'utf8').trim().split('\n').map(line => JSON.parse(line).archived_thread.value.id))
+      .toEqual(['T1', 'T2'])
+    expect(archive.read('A')?.runs).toBe(2)
+  } finally { archive.close() }
+  rmSync(join(dir, 'lanes-archive-index.sqlite'))
+  const boot = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
+    import { lanesInit, threadKeyKind, __threadByKey } from './lanes.ts'
+    const dir = process.env.LANES_DIR
+    lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log() {} })
+    // A direct read of a closed thread must not claim the key in live state.
+    console.log(threadKeyKind('T1'), __threadByKey('ticket', 'K')?.id)
+    process.exit(0)
+  `], { cwd: import.meta.dir, env: { ...process.env, LANES_DIR: dir, HOME: dir, LANES_WAKE_DECIDE: '*', GENESIS_LOGOS_URL: '' } })
+  expect(boot.stderr.toString()).toBe('')
+  expect(boot.stdout.toString().trim()).toBe('ticket T2')
+})
+
+test('key lookup prefers the newest non-closed thread even in an already reordered archive', () => {
+  const { archive, key, save } = sharedKey()
+  try {
+    save('B', 'T2', 'open')
+    save('C', 'T3', 'open')
+    save('A', 'T1', 'closed')
+    expect(archive.threadKey(key)).toBe('T3')
+    save('C', 'T3', 'closed')
+    expect(archive.threadKey(key)).toBe('T2')
+    save('B', 'T2', 'closed')
+    expect(archive.threadKey(key)).toBe('T2')
+  } finally { archive.close() }
 })

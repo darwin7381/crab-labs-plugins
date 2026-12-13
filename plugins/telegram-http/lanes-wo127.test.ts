@@ -7,11 +7,12 @@
 // (an id per lane item, the card's deadline, the decision's lane / thread / ref); mail-events.ts builds the events the agent-inbox daemon hands the router.
 // The main is a stand-in process whose turns the test drives through the main's hook events (M1 / M2), as lanes-m3-obligations does.
 import { test, expect, afterAll } from 'bun:test'
-import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, existsSync, rmSync } from 'fs'
+import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync, existsSync, renameSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createServer } from 'http'
 import { decisionEvent, dueEvent } from './mail-events.ts'
+import { rotateJournal } from './journal-files.ts'
 process.env.LANES_FLOOD_CONTROL = '0'
 process.env.LANES_DEFER_DECISIONS = '0'                                     // WO-128 (1.39.0): these tests pin 1.38's behaviour (every card wakes the main); lanes-wo128 tests the switch on
 // the tg daemon's own HTTP routes, for the agent-inbox side's calls into it (/lanes/mail-checked)
@@ -75,7 +76,9 @@ L.__setMailTool(async b => {
 const meshOut: any[] = []
 L.__setMeshSend(async b => { meshOut.push(b); return { text: `sent to ${b.to}`, msgId: 71000 + meshOut.length, delivered: true } })
 const sent: Array<{ text: string; silent: boolean }> = []
-L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: () => {}, authOk: () => true, registryNames: () => ['eve'],
+const warnings: string[] = []
+L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0,
+  log: (level: string, message: string) => { if (level === 'warn') warnings.push(message) }, authOk: () => true, registryNames: () => ['eve'],
   sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent }); return 9500 + sent.length }, joeyChatId: () => '1' } as any)
 const procs: any[] = []
 afterAll(() => { for (const f of [...Object.keys(L.__lanesState().lanes)]) try { writeFileSync(join(tmp, `go-${f}`), 'ok') } catch {}
@@ -312,6 +315,35 @@ test('WO-127 #5: a decision\'s run that cannot finish hands the whole matter bac
   expect(obs(dr.id).map(o => `${o.kind}:${o.state}`)).toEqual(expect.arrayContaining(['joey:handed', 'main:open']))
   expect(await end(dr)).toMatchObject({ decision: 'as_recommended', decision_outcome: 'handed_back' })
   settle(r.id, dr.id)
+}, 30000)
+
+test('an accepted decision handoff keeps the card and tools when an indexed ledger segment disappears', async () => {
+  const { r, m } = await asked()
+  const runs = runsOf().length
+  const d = await L.routeEvent(decided(m, 'as_recommended'))
+  const dr = await runOf(d.lane!, runs, `mail-decision-${m}`)
+  await call(dr, 'reply_agent', { to: 'eve', title: '進度', ask: '收下就好', text: '核對中', no_reply: true })
+  dr.tok.calls.push({ name: 'Bash', input: { command: 'check-status' } })
+  const segment = join(dir, 'ledger.20261201.jsonl')
+  rotateJournal(join(dir, 'ledger.jsonl'), 1, 1, new Date('2026-12-01'))
+  const lane = L.__lanesState().lanes[dr.lane]!
+  expect(L.__historyReaders.handBackBlock(dr.tok, lane)).toContain('核對中')
+  renameSync(segment, segment + '.away')
+  try {
+    expect(await call(dr, 'handoff_main', { text: '交回主線' })).toContain('handed to the main')
+    const content = contentOf(itemOf(dr.id))
+    expect(content).toContain(CARD.decide)
+    expect(content).toContain('Bash `check-status`')
+    expect(content).toContain('帳本暫時無法讀取')
+    expect(warnings.some(s => s.includes(dr.id) && s.includes('ENOENT'))).toBe(true)
+    writeFileSync(segment, '{}\n')
+    expect(L.__historyReaders.handBackBlock(dr.tok, lane)).toContain('帳本暫時無法讀取')
+    expect(warnings.some(s => s.includes(dr.id) && s.includes('ledger segment changed'))).toBe(true)
+  } finally {
+    renameSync(segment + '.away', segment)
+    await end(dr)
+    settle(r.id, dr.id)
+  }
 }, 30000)
 
 // ------------------------------------------------------------------ 6: the main does it itself
