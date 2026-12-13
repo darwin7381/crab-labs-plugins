@@ -24,7 +24,7 @@ export type Work = SessionWork & {
   focus: string | null; tasks: { in_progress: string[]; open: number } | null; commitments: Commitment[]
 }
 
-type Registration = { session_id?: string; source?: string; session_started_at?: string; transcript_path?: string; task_list_id?: string }
+type Registration = { session_id?: string; source?: string | null; session_started_at?: string; session_start_by?: string | null; transcript_path?: string; task_list_id?: string }
 const isStart = (s: unknown): s is Start => s === 'startup' || s === 'resume' || s === 'clear' || s === 'compact'
 const masked = (s: string, max: number): string => Array.from(redact(s)).slice(0, max).join('')
 
@@ -103,7 +103,8 @@ export class WatchWork {
     const hookPath = reg?.transcript_path
     const path = sid && fileId(sid) ? (hookPath && basename(hookPath) === sid + '.jsonl' ? hookPath : join(this.transcripts, sid + '.jsonl')) : null
     const work: Work = {
-      ...this.main.read(path, sid, true), ...readContext(this.contextDir, sid), session_start_by: null,
+      ...this.main.read(path, sid, true), ...readContext(this.contextDir, sid),
+      session_start_by: reg?.source === 'clear' ? reg.session_start_by ?? null : null,
       session_started_at: reg?.source === 'adopt' ? null : reg?.session_started_at ?? null,
       session_start: isStart(reg?.source) ? reg.source : null,
       focus: focus(this.lanesDir),

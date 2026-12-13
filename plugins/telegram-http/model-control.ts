@@ -155,6 +155,7 @@ function sameTarget(expected: ModelMain, { main, pane }: BoundPane): boolean {
     (!expected.paneId || pane.id === expected.paneId)
 }
 
+type BeforeType = (main: ModelMain, willType: boolean) => void
 export type ControlNotice = (text: string, wait?: ControlWait) => Promise<void>
 
 // Only an identified registration can receive keys. null means the main is absent.
@@ -393,7 +394,7 @@ export class MainModelControl {
     return 'reason' in first ? first : { ...first, capture }
   }
 
-  private async execute(command: string, notice: ControlNotice, beforeType: () => void, attempt?: ModelAttempt): Promise<string | null> {
+  private async execute(command: string, notice: ControlNotice, beforeType: BeforeType, attempt?: ModelAttempt): Promise<string | null> {
     const model = command.startsWith('/model ') ? command.slice(7) : null
     const timeout = Date.now() + this.io.idleMs
     const immediate = attempt?.immediate
@@ -518,8 +519,8 @@ export class MainModelControl {
       if (this.submitted) return '沒送：主對話正在處理 ' + this.submitted
       this.submitted = command
       ownsInput = true
-      beforeType()
       const submittedMain = bound.main
+      beforeType(submittedMain, !queued)
       const direct = bound.pane.kind === 'busy' && press.main?.sessionId === submittedMain.sessionId &&
         press.main.transcript === submittedMain.transcript && (!press.main.paneId || press.main.paneId === bound.pane.id)
         ? press.read : undefined
@@ -650,14 +651,14 @@ export class MainModelControl {
     return typeof result === 'string' ? result : result.text
   }
 
-  async command(command: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand): Promise<ControlResult> {
+  async command(command: string, notice: ControlNotice, beforeType?: BeforeType, source?: StopCommand): Promise<ControlResult> {
     if (!command.startsWith('/model ')) {
       // Joey TG 8725: a failed attempt is reported and tried again here, never handed back to him.
       const tries = Math.max(1, this.io.tries ?? 3)
       for (let n = 1; ; n++) {
         let result: string | null
         const current: ModelAttempt = { receipted: n > 1 }
-        try { result = await this.execute(command, notice, () => beforeType?.(), current) }
+        try { result = await this.execute(command, notice, beforeType ?? (() => {}), current) }
         catch (e) {
           if (n === 1) throw e // a refused first notice is redelivered with the whole command
           result = command + ' 沒執行：' + (e instanceof Error ? e.message : String(e))
@@ -683,7 +684,7 @@ export class MainModelControl {
     await Bun.sleep(this.io.retryDelayMs ?? 2000)
   }
 
-  private async switchModel(model: string, notice: ControlNotice, beforeType?: () => void, source?: StopCommand,
+  private async switchModel(model: string, notice: ControlNotice, beforeType?: BeforeType, source?: StopCommand,
     attempt: ModelAttempt = {}): Promise<ControlResult> {
     return this.transcript.withSelection(model, async writeError => {
       const tries = attempt.immediate ? 1 : Math.max(1, this.io.tries ?? 3)
@@ -697,8 +698,8 @@ export class MainModelControl {
           result = await this.execute('/model ' + model, async (text, wait) => {
             try { await notice(text, wait) }
             catch (e) { deliveryError = e; throw e }
-          }, () => {
-            beforeType?.()
+          }, (main, willType) => {
+            beforeType?.(main, willType)
             restore = this.io.scope?.(model)
           }, current)
         } catch (e) {

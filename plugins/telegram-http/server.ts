@@ -77,6 +77,7 @@ import { CrawlHints } from './watch-harness.ts'
 import { watchAuthorized, watchHttp } from './watch-http.ts'
 import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
 import { MESSAGE_TOOL, MessageTool } from './message-tool.ts'
+import { WatchStarts } from './watch-starts.ts'
 import { WatchWork } from './watch-work.ts'
 import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
@@ -699,7 +700,12 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
         return true
       }
       if (Lanes.LANES_ON && cmd === '/lanes') { await reply(await Lanes.lanesCommand(t, name)); return true }
-      if ((isControlEnabled() || (CONNECTOR && cmd === '/model')) && await handleControlSlash(t, String(HTTP_PORT), reply, { ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso), ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}) })) return true
+      const by = sender || (userId ? 'tg:' + userId : null)
+      if ((isControlEnabled() || (CONNECTOR && cmd === '/model')) && await handleControlSlash(t, String(HTTP_PORT), reply, {
+        ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso),
+        ...(cmd === '/clear' && by ? { beforeClear: (pid: number, sid: string) => watchStarts.request(pid, sid, by) } : {}),
+        ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}),
+      })) return true
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply) !== false) return true
       return false
     }), h => h !== false)
@@ -4335,8 +4341,12 @@ function restartNote(pid: number, sid: string): string {
 }
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
+const watchStarts = new WatchStarts(STATE_DIR)
 const watchWork = new WatchWork(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), TRANSCRIPT_DIR,
-  Lanes.mainGenRow, () => registry.mainSessionId() ?? (Lanes.LANES_ON ? Lanes.mainSessionId() : null), sid => watchHistory.taskListFor(sid))
+  () => {
+    const gen = Lanes.mainGenRow(), start = watchStarts.registration(gen?.session_id ?? registry.mainSessionId())
+    return gen ? { ...gen, session_start_by: start && start.session_started_at === gen.session_started_at ? start.session_start_by : null } : start
+  }, () => registry.mainSessionId() ?? (Lanes.LANES_ON ? Lanes.mainSessionId() : null), sid => watchHistory.taskListFor(sid))
 type WatchRecord = { view: OnsenStatus.StatusView; observation: Observation }
 let localWatchRecord: WatchRecord | null = null
 let refreshStandalone: (() => void) | undefined
@@ -4391,7 +4401,7 @@ if (Lanes.LANES_ON) {
     agent,
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
-    restartNote,
+    restartNote, sessionRegistered: (...args) => watchStarts.register(...args),
     crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
@@ -5506,6 +5516,12 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
     if (!INBOX_ONLY && req.method === 'POST' && (u.pathname === '/watch/main-restart' || !Lanes.LANES_ON && u.pathname === '/lanes/main-event')) {
       if (!watchAuthorized(req.socket.remoteAddress, req.headers.authorization, mcpToken)) { res.writeHead(403).end(); return }
       const b = await readJsonBody(req) as MainEvent | undefined
+      if (!Lanes.LANES_ON && !b?.sub && b?.event === 'SessionStart') {
+        const main = registeredModelMain()
+        if (main && main !== 'unidentified' && main.pid === b.pid && main.sessionId === b.session_id) {
+          watchStarts.register(main.pid, main.sessionId, b.source ?? null, new Date().toISOString())
+        }
+      }
       const carriesContext = b?.event === 'SessionStart' ? SESSION_START_WITH_CONTEXT.has(b.source ?? '')
         : b?.event === 'UserPromptSubmit' || b?.event === 'PostToolUse'
       const note = !Lanes.LANES_ON && b && !b.sub && carriesContext

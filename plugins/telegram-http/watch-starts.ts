@@ -1,0 +1,44 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { writeJsonAtomic } from './atomic-json.ts'
+import { fileId } from './background-agent-history.ts'
+
+type Pending = { session_id_before: string; by: string; at: string }
+type Registration = { session_id: string; source: string | null; session_started_at: string; session_start_by: string | null }
+type State = { pid: number; pending: Pending | null; registration: Registration | null }
+
+/** Both halves of a clear live in the daemon state dir. Only the next registration of the bound main can claim it. */
+export class WatchStarts {
+  private file: string
+  private state: State | null = null
+  constructor(dir: string) {
+    this.file = join(dir, 'watch-session-start.json')
+    try { this.state = JSON.parse(readFileSync(this.file, 'utf8')) } catch { /* first registration */ }
+  }
+
+  private save(state: State) {
+    this.state = state
+    try { writeJsonAtomic(this.file, state) } catch { /* reporting must not hold a control command */ }
+  }
+
+  request(pid: number, before: string, by: string, now = Date.now()) {
+    if (!fileId(before) || !by || !(pid > 0)) return
+    const pending = { session_id_before: before, by, at: new Date(now).toISOString() }
+    this.save({ pid, pending, registration: this.state?.registration ?? null })
+    return () => { if (this.state?.pending === pending) this.save({ ...this.state, pending: null }) }
+  }
+
+  register(pid: number, sid: string, source: string | null, at: string, before?: string) {
+    if (!fileId(sid) || !(pid > 0)) return
+    const pending = this.state?.pid === pid ? this.state.pending : null
+    const elapsed = Date.parse(at) - Date.parse(pending?.at ?? '')
+    const by = source === 'clear' && pending && pending.session_id_before !== sid && (!before || before === pending.session_id_before)
+      && elapsed >= 0 && elapsed <= 120_000 ? pending.by : null
+    this.save({ pid, pending: null, registration: { session_id: sid, source, session_started_at: at, session_start_by: by } })
+  }
+
+  registration(sid: string | null) {
+    const reg = this.state?.registration
+    return reg && reg.session_id === sid ? reg : null
+  }
+}

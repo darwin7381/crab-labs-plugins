@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { tmpdir } from 'node:os'
 import { MainModelControl, modelScreen } from './model-control.ts'
+import { WatchStarts } from './watch-starts.ts'
+import { WatchWork } from './watch-work.ts'
 import { Registry } from './onsen-status.ts'
 import { MainModelTranscript } from './model-transcript.ts'
 import { MainPaneBinding, stripAnsi, type Snap } from './pane-look.ts'
@@ -929,4 +931,39 @@ test('ps is asked once per main process, and the answer is read again only when 
   f.ctx.pid = 202
   expect(f.ctl.observed()).toMatchObject({ id: 'claude-fable-5-2' })
   expect(ps).toBe(2)
+})
+
+test('a clear binds the Onsen sender at typing time and the next registration claims it across daemon restarts', async () => {
+  const f = setup(), dir = join(f.path, '..'), before = new WatchStarts(dir)
+  f.ctx.send = () => {
+    clearInto(f)
+    new WatchStarts(dir).register(f.ctx.pid, f.ctx.sessionId, 'clear', new Date().toISOString(), 'main')
+  }
+  const result = await f.ctl.command('/clear', async () => {}, (main, willType) => {
+    if (willType) before.request(main.pid, main.sessionId, 'nestor')
+  })
+  expect(result).toBe('✅ 主對話已清除')
+  const after = new WatchStarts(dir)
+  const read = () => new WatchWork(dir, dir, () => after.registration(f.ctx.sessionId), () => f.ctx.sessionId, () => undefined, dir).read()
+  expect(read()).toMatchObject({ session_start: 'clear', session_start_by: 'nestor' })
+  f.ctx.sessionId = 'local'
+  after.register(f.ctx.pid, 'local', 'clear', new Date().toISOString(), 'cleared')
+  expect(read().session_start_by).toBeNull()
+})
+
+test('only the next clear of the bound main within two minutes takes the pending sender', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'watch-clear-')), starts = new WatchStarts(dir), now = Date.now()
+  for (const [pid, sid, source, delta, previous] of [
+    [12, 'new', 'clear', 120_000, 'old'], [12, 'new', 'clear', 120_001, 'old'], [12, 'old', 'clear', 50, 'old'],
+    [12, 'new', 'resume', 10, 'old'], [13, 'new', 'clear', 10, 'old'], [12, 'new', 'clear', 10, 'elsewhere'],
+  ] as const) {
+    starts.request(12, 'old', 'nestor', now)
+    starts.register(pid, sid, source, new Date(now + delta).toISOString(), previous)
+    expect(starts.registration(sid)?.session_start_by).toBe(delta === 120_000 ? 'nestor' : null)
+    starts.register(pid, 'local', 'clear', new Date(now + 20).toISOString(), sid)
+    expect(starts.registration('local')?.session_start_by).toBeNull()
+  }
+  starts.request(12, 'old', 'nestor', now)?.()
+  starts.register(12, 'new', 'clear', new Date(now + 1000).toISOString())
+  expect(starts.registration('new')?.session_start_by).toBeNull()
 })

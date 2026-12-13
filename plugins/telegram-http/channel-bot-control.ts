@@ -1320,6 +1320,7 @@ async function forwardInputPassthrough(
  * absent: roamer, Onsen off): the plain reply. A failed /clear gets the failure line only. (WO-142's beforeClear, which drew the line first, is gone.)
  */
 export type ClearHooks = {
+  beforeClear?: (pid: number, sessionId: string) => (() => void) | undefined
   command?: { from: string; message_id: string }
   afterClear?: (okText: string) => Promise<boolean>
 }
@@ -1355,11 +1356,14 @@ async function runMainControlNow(control: MainModelControl, command: string, tmu
       await reply(notice, wait ? { keyboard: [[{ text: SEND_NOW_LABEL, callback_data: SEND_NOW }]], wait } : undefined)
       delivered.resolve()
     }
-    const result = await control.command(command, sendNotice, () => {
+    let cancelClear: (() => void) | undefined
+    const result = await control.command(command, sendNotice, (main, willType) => {
+      if (command === '/clear' && willType) cancelClear = hooks?.beforeClear?.(main.pid, main.sessionId)
       if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
       // A retried /effort types again: keep the snapshot from before the first attempt.
       if (command.startsWith('/effort ') && isModelScopeSession() && !effort) effort = readGlobalEffortSnapshot()
-    }, hooks?.command)
+    }, hooks?.command).catch(error => { cancelClear?.(); throw error })
+    if (!result.startsWith('✅')) cancelClear?.()
     let text = result
     if (effort) {
       const restored = restoreGlobalEffort(effort)
