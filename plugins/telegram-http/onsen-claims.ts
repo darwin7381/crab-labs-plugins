@@ -75,11 +75,11 @@ export class Claims implements ClaimStore {
     const context = refs?.map(r => this.rows[r.onsen_item_id]?.context).filter(Boolean).join('\n')
     return context ? context + '\n' : ''
   }
-  bind(id: string, session: string, turn: string, registrySession?: string): void {
+  bind(id: string, session: string, turn: string, registrySession?: string, routeNote?: string): void {
     if (!this.owns(id)) return
     const row = this.rows[id]!
     Object.assign(row, { session_id: session, turn, registry_session: registrySession })
-    if (!row.in_session_at) this.report(id, 'in_session', { session_id: session })
+    if (!row.in_session_at) this.report(id, 'in_session', { session_id: session, ...(routeNote ? { note: routeNote } : {}) })
   }
   report(id: string, outcome: Outcome, fields: ReportFields = {}): void {
     const row = this.rows[id]

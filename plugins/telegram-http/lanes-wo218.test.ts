@@ -257,3 +257,31 @@ for (const close of ['mail rotation', 'lane_close']) test(close + ' forwards the
   expect((await L.routeEvent(silent)).target).toBe('ledger')
   expect(L.__events().get(silent.id)?.stopped_delivery).toBeUndefined()
 })
+
+test('WO-227: a peeked call stops once, carries the original item to M1 and reports only quiet work as ledger-only', async () => {
+  const { thread } = laneCall(71, 'idle')
+  const reports: any[] = []
+  L.holdMainOffers(60_000)
+  L.useItemReceiver({
+    claims: { owns: () => false }, mode: { active: true },
+    receive: async () => ({ given: new Set(['703']), gone: new Set() }),
+    report: (refs: unknown, outcome: string, fields: unknown) => reports.push({ refs, outcome, fields }),
+  } as any)
+  const call = (id: string, quiet = false) => answer(id, { text: '請回報進度', thread, hop: 7, no_reply: quiet, btcc_msg_id: id,
+    onsen_items: [{ onsen_item_id: id, onsen_version: 1, kind: 'call', from: 'eve' }] })
+  try {
+    const stop = call('701'), next = call('702'), quiet = call('703', true)
+    expect(await L.routeEvent(stop)).toMatchObject({ rule: 'thread-gate', handoff: true })
+    expect(items(stop.id)).toMatchObject([{ state: 'queued', onsen_items: [{ onsen_item_id: '701' }] }])
+    expect(L.__events().mainObs(stop.id)).toContainEqual(expect.objectContaining({ kind: 'peer', req: '701' }))
+    expect(await L.routeEvent(next)).toMatchObject({ rule: 'closed-thread', target: 'main', batch: true })
+    expect(items(next.id)).toMatchObject([{ reason: 'batched', onsen_items: [{ onsen_item_id: '702', route_note: expect.stringContaining('已交主線，併批') }] }])
+    expect(reports).toEqual([])
+    expect(await L.routeEvent(quiet)).toMatchObject({ target: 'ledger' })
+    expect(items(quiet.id)).toHaveLength(0)
+    expect(reports).toMatchObject([{ refs: [{ onsen_item_id: '703' }], outcome: 'completed', fields: { note: expect.stringContaining('只記帳') } }])
+  } finally {
+    L.useItemReceiver(undefined)
+    L.holdMainOffers(0)
+  }
+})

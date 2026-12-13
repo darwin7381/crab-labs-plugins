@@ -16,7 +16,7 @@ export type ClaimStore = {
   owns(id: string): boolean
   taken(row: InboxItem, ref: ItemRef): void
   contextPrefix(refs?: ItemRef[]): string
-  bind(id: string, session: string, turn: string, registrySession?: string): void
+  bind(id: string, session: string, turn: string, registrySession?: string, routeNote?: string): void
   report(id: string, outcome: Outcome, fields?: ReportFields): void
   finalStop(session: string, turn: string): void
   continued(turn: string): void
@@ -31,7 +31,13 @@ export class ItemReceiver {
   }
 
   bind(refs: ItemRef[] | undefined, session: string, turn: string, registrySession?: string): void {
-    for (const ref of refs ?? []) this.claims.bind(ref.onsen_item_id, session, turn, registrySession)
+    for (const ref of refs ?? []) {
+      // A peek owns no claim. Publish the decision with the first real session report (§4b).
+      const note = ref.kind !== 'call' && ref.kind !== 'mail' ? undefined
+        : session === 'main' ? ref.route_note ?? '分流：已交主線（主線接手）'
+        : ref.kind === 'mail' ? '分流：已交車道（車道處理來信）' : '分流：已交車道（車道處理這次呼叫）'
+      this.claims.bind(ref.onsen_item_id, session, turn, registrySession, note)
+    }
   }
 
   async receive(refs: ItemRef[], hook = false, binding = false): Promise<ReceiveResult> {
