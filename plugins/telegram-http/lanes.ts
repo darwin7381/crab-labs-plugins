@@ -2914,9 +2914,27 @@ function cardWake(tok: RunTok, lane: Lane, w: Wait, bl: Blocked | null): string 
 }
 /** item 5: a decision's run hands the matter back: the card, and what this run did (its ledger rows, then the tools it used) */
 function handBackBlock(tok: RunTok, lane: Lane): string {
+  // events.request has already accepted the handoff. Neither optional history
+  // nor a malformed tool/card field may interrupt delivery to the main.
+  const warn = (what: string, e: unknown) => {
+    try { D?.log('warn', `lanes: handBackBlock ${what} for ${tok.evId} (${lane.id}): ${e}`) } catch {}
+  }
+  let done: string[]
+  try {
+    done = history().sync('ledger').actions(tok.evId, lane.id)
+      .map(r => `- ${clip(String(r.text ?? ''), 200)}`)
+  } catch (e) {
+    warn('ledger unavailable', e)
+    done = ['- （帳本暫時無法讀取）']
+  }
+  try { return formatHandBack(tok, done) }
+  catch (e) {
+    warn('formatting failed', e)
+    return ''
+  }
+}
+function formatHandBack(tok: RunTok, done: string[]): string {
   const d = tok.decision!
-  const done = history().sync('ledger').actions(tok.evId, lane.id)
-    .map(r => `- ${clip(String(r.text ?? ''), 200)}`)
   const used = (tok.calls ?? []).filter(c => c.name !== 'mcp__lane__handoff_main').map(c => toolBrief(c)).slice(-10)
   return ['', `〔系統附上｜一來一回〕主線先前回的決定：${decisionWords(d.decision, d.note)}（信箱 #${d.mail_id}${d.title ? `「${d.title}」` : ''}）。分身照決定做不下去，整件交回你；這件事不會再問第二次。`,
     '── 決定卡 ──', ...cardLines(d.card, whenOf),
