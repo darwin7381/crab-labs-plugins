@@ -8,7 +8,8 @@ for (const [phrase, minutes] of [
   ['二十分鐘內', 20], ['一個小時內', 60], ['半個小時後', 30], ['一個半小時內', 90], ['1 hour from now', 60],
   ['within 1h', 60], ['within 45 minutes', 45], ['in 2 hrs', 120], ['WITHIN 1.5 hours', 90], ['within an hour', 60],
 ] as const) test('relative mail deadline ' + phrase, () => {
-  expect(at(phrase)).toBe(new Date(sent + minutes * 60_000).toISOString())
+  const request = /[a-z]/i.test(phrase) ? 'please reply ' : '請 '
+  expect(at(request + phrase)).toBe(new Date(sent + minutes * 60_000).toISOString())
 })
 
 for (const [phrase, zone, expected] of [
@@ -18,8 +19,8 @@ for (const [phrase, zone, expected] of [
   ['今天 18:00（台北時間）前', 'Asia/Tokyo', '09T10:00'], ['by 14:30 (UTC)', 'Asia/Tokyo', '09T14:30'],
   ['by 14:30 -05:00', 'Asia/Taipei', '09T19:30'], ['今天 18:00 +0800 前', undefined, '09T10:00'],
   ['台北時間 18:00 前', 'America/New_York', '09T10:00'], ['by 14:30 Asia/Kolkata', undefined, '09T09:00'],
-  ['by 14:30 America/New_York', undefined, '09T19:30'], ['by 02:00 UTC', undefined, '10T02:00'],
-  ['今天 09:00 前', undefined, '09T01:00'], ['明天 09:00 前', undefined, '10T01:00'],
+  ['by 14:30 America/New_York', undefined, '09T19:30'], ['by 14:30 PST', 'Asia/Taipei', '09T22:30'],
+  ['明天 09:00 前', undefined, '10T01:00'],
   ['by 14:30 tomorrow', 'Asia/Tokyo', '10T05:30'], ['by 14:30 Taipei time', 'Asia/Tokyo', '09T06:30'],
   ['今天下午 6:00 前', undefined, '09T10:00'], ['by 2:30 pm UTC', 'Asia/Tokyo', '09T14:30'],
 ] as const) test('mail clock ' + phrase + ' / ' + zone, () => {
@@ -52,7 +53,7 @@ test('quoted text, code and examples never supply a deadline or join adjacent fr
     '~~~txt\nby 14:30\n~~~', '```\nwithin 1h', '    by 14:30', '<blockquote>within 1h</blockquote>', 'by "then" 14:30',
     'On Tue, Iris wrote:\nwithin 1h', '-----Original Message-----\n20 分鐘內',
   ]) expect(parseMailDeadline(example, sent)).toBeUndefined()
-  expect(at('> within 1m\n要在「10 分鐘內」結案？\n```\nby 11:01\n```\n20 分鐘內')).toBe('2026-12-09T03:20:00.000Z')
+  expect(at('> within 1m\n要在「10 分鐘內」結案？\n```\nby 11:01\n```\n麻煩 20 分鐘內回覆')).toBe('2026-12-09T03:20:00.000Z')
   expect(at('```within 1h```\nwithin the next 5 minutes')).toBe('2026-12-09T03:05:00.000Z')
   expect(at("It's due within 5 minutes")).toBe('2026-12-09T03:05:00.000Z')
 })
@@ -79,4 +80,31 @@ test('the parser bounds the body and shares one parse across copies of the same 
   const first = mailTiming(m, sent)
   expect(mailTiming({ ...m }, sent + 1000).body_deadline).toBe(first.body_deadline)
   expect(mailTiming({ ...m, body: 'please reply within 2h' }, sent).body_deadline).not.toEqual(first.body_deadline)
+})
+
+const ten = Date.parse('2026-12-09T10:00:00+08:00')
+for (const body of [
+  '過去 5 分鐘內 BTC 跌了 3%', '每 5 分鐘回報一次', '我 30 分鐘後回報', 'BTC moved 2% in 15m',
+  'The job finished in 3 minutes', 'backtest ran in 2h', '今天 09:00 前的成交都已入帳',
+  '今天 09:00 前', 'by 09:00', 'by 02:00 UTC', '請看最近 10 分鐘內的成交', '每 5 分鐘內請回報',
+  '請查過去 10 分鐘內的錯誤', '已在 5 分鐘內完成', '請看完成後 5 分鐘內的紀錄',
+  'In the last 30 minutes', 'it took within 3 minutes', 'I will reply within 30m', 'BTC fell within 15m',
+  'Forwarded message\nplease reply within 1h', '---------- Forwarded message ---------\nby 14:30',
+  '轉寄：上週的信\n請在 20 分鐘內回覆', '---- 轉寄的郵件 ----\nby 14:30', '> please reply within 5m',
+  '<blockquote>please reply within 10m</blockquote>', '20 分鐘內', 'in 2h', '10 minutes from now',
+]) test('no read deadline for ' + body, () => expect(parseMailDeadline(body, ten, 'Asia/Taipei')).toBeUndefined())
+
+test('nearby requests, explicit PST, and sender and reader clock defaults', () => {
+  for (const body of ['麻煩 20 分鐘內', '需要在 20 分鐘內', '要在 20 分鐘內', '20 分鐘之前回覆', '請 20 分鐘後回報',
+    'please reply in 20m', 'within 20 minutes', 'respond in 20m ASAP', 'by 20 minutes from now', 'before 20 minutes from now']) {
+    expect(parseMailDeadline(body, ten)?.at).toBe('2026-12-09T02:20:00.000Z')
+  }
+  expect(parseMailDeadline('by 14:30 PST', ten, 'Asia/Taipei')).toMatchObject({ at: '2026-12-09T22:30:00.000Z', zone: 'PST' })
+  const old = process.env.LANES_TZ
+  try {
+    process.env.LANES_TZ = 'Asia/Tokyo'
+    expect(mailTiming({ body: 'by 14:30' }, ten).deadline).toBe('2026-12-09T05:30:00.000Z')
+    expect(mailTiming({ body: 'by 14:30', sender_tz: 'Europe/London' }, ten).deadline).toBe('2026-12-09T14:30:00.000Z')
+    expect(mailTiming({ body: '今天 14:30 前' }, ten).deadline).toBe('2026-12-09T06:30:00.000Z')
+  } finally { if (old === undefined) delete process.env.LANES_TZ; else process.env.LANES_TZ = old }
 })
