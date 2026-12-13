@@ -6,6 +6,7 @@ import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
+import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 import { mayTakeItem } from './onsen-items.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { modelCommandEnv } from './test-fixtures/model-command-env.ts'
@@ -818,11 +819,14 @@ test('WO-227: a take-mode mail carrying the Onsen call reference is read in the 
     headers: { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' },
     body: JSON.stringify({ owner: worker, thread, to: 'kot', line: 'call', callId: '422', delivered: true }) })
   expect(sent.status).toBe(200)
-  const row = d.f.add('native-call-answer', 'mail', { from: 'kot', mail_id: '206588', refs: [{ kind: 'mail', value: 'call:422' }],
+  const row = d.f.add('801', 'mail', { from: 'kot', mail_id: '206588', refs: [{ kind: 'mail', value: 'call:422' }],
     payload: { text: '無需動作，供公爵與馬保國算淨額用。淨額為 25。', line: 'mail', no_reply: true, logged: true, msg_id: 206588 } })
   const receipt = () => d.f.calls.filter(c => c.path === '/v1/mail/206588/receipt')
   await waitFor(() => receipt().length > 0)
   expect(receipt().map(c => c.body)).toEqual([{ read: true, session_id: worker }])
+  const delivered = new PeerDeliveries('adam', d.lanes, console.warn)
+  expect(delivered.options(worker, 'kot', 'seen')).toEqual({ if_no_newer_from: 'cm801', seen_ids: ['cm801'] })
+  expect(delivered.options('main', 'kot', 'seen')).toEqual({ if_no_newer_from: 'seen' })
   expect(row.claim?.session_id).toBe(worker)
   writeFileSync(join(d.root, 'release-lane'), '')
   await waitFor(() => row.state === 'completed')
@@ -856,14 +860,18 @@ for (const mode of ['pull', 'take']) test(mode + ' routes a group mention by an 
     ...(mode === 'pull' ? [{ client: 'telegram', scope: 'adam', client_ref: chat + ':2' }] : [])])
   const payload = { conversation_id: '20', message_id: '313', from: 'lab-b', text: '@adam 回一句', kind: 'text',
     client: { name: 'telegram', chat, msg_id: '7', user: '0', user_id: '0', meta: { user: 'joey', user_id: '1', from_kind: 'human', via: 'local-inject' } } }
-  if (mode === 'take') d.f.add('mention', 'message', { from: 'lab-b', from_kind: undefined, payload: { ...payload, from_kind: 'agent' } })
+  if (mode === 'take') d.f.add('802', 'message', { from: 'lab-b', from_kind: undefined, payload: { ...payload, from_kind: 'agent' } })
   else {
     const r = await fetch(d.base + '/onsen/person', { method: 'POST', headers: { Authorization: 'Bearer test-loopback', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'person_message', payload }) })
+      body: JSON.stringify({ kind: 'person_message', peer_message_id: 'cm802', payload }) })
     expect(r.status).toBe(200)
   }
   const row = () => d.journal().find(r => r.notif?.params?.content === payload.text)
   await waitFor(() => !!row())
+  if (mode === 'pull') expect(row().notif.params.meta.onsen_peer_id).toBe('cm802')
+  else expect(row().onsen_items[0].onsen_item_id).toBe('802')
+  // A queued message has not reached the main's stream.
+  expect(new PeerDeliveries('adam', d.lanes, console.warn).options('main', 'lab-b', 'seen')).toEqual({ if_no_newer_from: 'seen' })
   expect(row()).toMatchObject({ kind: 'peer', via: 'tg', notif: { params: { meta: { user: 'lab-b', user_id: 'lab-b', from_kind: 'agent', message_id: mode === 'pull' ? '2' : 'onsen:313' } } } })
   const routes = readFileSync(join(d.lanes, 'routing.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(routes.find(r => r.text === payload.text)).toMatchObject({ from: 'lab-b', source: 'mesh', rule: 'wake:group-peer' })

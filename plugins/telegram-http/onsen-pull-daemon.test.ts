@@ -73,7 +73,7 @@ function startOnsen(): void {
       }
       // the item carries its dedupe key (the server change this daemon reads: onsen5.py _item + "dedupe")
       return Response.json({ agent: caller, last_seq: store.last.get(caller) ?? 0, acked_seq: store.acked.get(caller) ?? 0,
-        items: rows.map(i => ({ seq: i.seq, peer_message_id: 'cm' + (10000 + i.seq), sender: i.sender, relay: i.relay, kind: i.kind, payload: i.payload, dedupe: i.dedupe, unverified: i.unverified, no_reply: i.no_reply ?? null, at: new Date().toISOString(), given: 1 })) })
+        items: rows.map(i => ({ seq: i.seq, ...(u.searchParams.get('peer_ids') === '1' ? { peer_message_id: 'cm' + (10000 + i.seq) } : {}), sender: i.sender, relay: i.relay, kind: i.kind, payload: i.payload, dedupe: i.dedupe, unverified: i.unverified, no_reply: i.no_reply ?? null, at: new Date().toISOString(), given: 1 })) })
     }
     if (path === '/inbox/ack' && req.method === 'POST') {
       let n = 0

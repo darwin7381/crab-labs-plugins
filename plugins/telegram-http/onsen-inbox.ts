@@ -268,7 +268,7 @@ export class OnsenPuller {
     await this.ack()
     const due = this.heldDueS()
     const inbox = this.o.inbox, waitS = due == null ? this.o.waitS ?? 25 : Math.min(this.o.waitS ?? 25, due)
-    const path = `/inbox?after=${inbox.lastSeq}&wait=${waitS}&limit=${this.o.limit ?? 100}&host=${encodeURIComponent(this.o.host)}`
+    const path = `/inbox?after=${inbox.lastSeq}&wait=${waitS}&limit=${this.o.limit ?? 100}&host=${encodeURIComponent(this.o.host)}&peer_ids=1`
     const r = await this.o.req('GET', path, undefined, (waitS + 15) * 1000)
     if (!r) throw new NoCredential()
     if (this.pullPaused(r.status)) return
