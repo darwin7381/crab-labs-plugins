@@ -163,10 +163,10 @@ test('WO-227 #1: Nestor mesh 34483 (01:57Z) joins the main batch after the hop s
   expect(handed()).toHaveLength(1)
 })
 
-test('a closed thread with no comms number still has a readable original and no handoff item', async () => {
+test('a stopped thread with no comms number still has a readable original and no handoff item', async () => {
   reset()
   const thread = 'eve#t-ff01'
-  __lanesState().threads[thread] = { id: thread, lane: 'main', peer: 'eve', hops: 2, tokens: 0, state: 'closed', created: '', last: '' }
+  __lanesState().threads[thread] = { id: thread, lane: 'main', peer: 'eve', hops: 2, tokens: 0, stopped: 'budget', created: '', last: '' }
   const text = '交件明細'.repeat(500) + '合計 1,204.55'
   const ev = { id: 'mesh-local-result', source: 'mesh', from: 'eve', thread, text, verified: true, no_reply: true, meta: {},
     notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } } as const
