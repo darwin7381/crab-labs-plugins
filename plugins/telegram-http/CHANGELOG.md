@@ -1,3 +1,8 @@
+## 1.59.53 — 2026-12-14
+
+- 舊車道在啟動及每小時歸檔。預設保留最近 7 天（`LANES_ARCHIVE_DAYS`），回到舊 thread 或 topic 時會接回原車道、session 與定錨檔。
+- `lanes.jsonl`、`ledger.jsonl`、`routing.jsonl` 預設到 8 MiB 輪替（`LANES_JOURNAL_MAX_BYTES`）。舊段永久保留，帳本查詢、交接、承諾和車道清單從磁碟索引讀取。state 改為分批原子寫入，流量檢查在沒有變更時跳過存檔。
+
 ## 1.59.52 — 2026-12-13
 
 Nestor 的需求頁第 56 條（Joey nestor:11614）：主管看得到下屬每段對話的 context、壓縮和被模型擋下。
