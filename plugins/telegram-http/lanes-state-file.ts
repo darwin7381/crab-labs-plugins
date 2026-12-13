@@ -1,5 +1,5 @@
 // One writer, many readers (including the lane guard in a different process).
-import { closeSync, openSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 
@@ -20,7 +20,10 @@ export class StateRowFile {
     this.fd = openSync(path, 'wx+', 0o600)
     try { unlinkSync(path) } catch (e) { closeSync(this.fd); throw e }
   }
-  close() { closeSync(this.fd) }
+  close() {
+    if (this.fd >= 0) closeSync(this.fd)
+    this.fd = -1
+  }
 
   encode<T extends object>(rows: Record<string, T>, ids: string[]): Float64Array {
     const offsets = new Float64Array(2 * ids.length + 1)
@@ -62,9 +65,54 @@ export class StateRowFile {
   }
 }
 
-type Packed = { data: Record<string, object | number>; file: StateRowFile; offsets: Float64Array;
+type Snapshot = { path: string; state: Record<string, unknown>; warn: (message: string) => void }
+type Packed = { data: Record<string, object | number>; file: StateRowFile; offsets: Float64Array; snapshot?: Snapshot
   views?: Record<string, object>; fields?: readonly string[] }
 const packed = new WeakMap<object, Packed>()
+
+// Only rows still represented by offsets are unchanged since the last durable
+// snapshot. Never overwrite a mutable reference or resurrect a deleted key.
+export function bindStateSnapshot(path: string, state: Record<string, unknown>, warn: Snapshot['warn'] = console.warn) {
+  const snapshot = { path, state, warn }
+  for (const table of Object.values(state)) {
+    if (!table || typeof table !== 'object') continue
+    const saved = packed.get(table)
+    if (saved) saved.snapshot = snapshot
+  }
+}
+
+function readPacked(saved: Packed, id: string, index: number): object {
+  try { return saved.file.row(saved.offsets, index) }
+  catch (e) {
+    if (!saved.snapshot) throw e
+    const { path, state, warn } = saved.snapshot
+    warn(`lanes: state cache read failed, restoring unchanged rows from state.json: ${e}`)
+    const disk = JSON.parse(readFileSync(path, 'utf8'))
+    for (const [key, table] of Object.entries(state)) {
+      if (!table || typeof table !== 'object') continue
+      const p = packed.get(table)
+      if (!p || p.file !== saved.file) continue
+      p.views = undefined
+      for (const k in p.data) {
+        if (typeof p.data[k] !== 'number') continue
+        if (!disk[key] || !Object.hasOwn(disk[key], k) || !disk[key][k] || typeof disk[key][k] !== 'object')
+          throw Error('missing cached row in ' + key + ' snapshot')
+        p.data[k] = disk[key][k]
+      }
+    }
+    return saved.data[id] as object
+  }
+}
+
+export function isPackedRow(table: object, id: string) {
+  return typeof packed.get(table)?.data[id] === 'number'
+}
+
+function projection<T extends object, K extends keyof T>(row: T, fields: readonly K[]): Pick<T, K> {
+  const view = {} as Pick<T, K>
+  for (const key of fields) if (row[key] !== undefined) view[key] = row[key]
+  return Object.freeze(view)
+}
 
 // Ordinary property access materializes a mutable row exactly once. A passive
 // list uses its small projection. set/delete invalidate that projection.
@@ -76,19 +124,16 @@ export function packStateRows<T extends object, K extends Extract<keyof T, strin
   const offsets = file.encode(rows, ids)
   for (const [i, id] of ids.entries()) {
     data[id] = i
-    if (views && fields) {
-      const view = {} as Pick<T, K>, row = rows[id]!
-      for (const key of fields) if (row[key] !== undefined) view[key] = row[key]
-      views[id] = view
-    }
+    if (views && fields) views[id] = projection(rows[id]!, fields)
   }
-  const invalidate = (key: PropertyKey) => { if (views && typeof key === 'string') delete views[key] }
+  const saved: Packed = { data, file, offsets, views, fields }
+  const invalidate = (key: PropertyKey) => { if (saved.views && typeof key === 'string') delete saved.views[key] }
   const table = new Proxy(data, {
     get(target, key, receiver) {
       const item = Reflect.get(target, key, receiver)
       if (typeof item !== 'number') return item
       invalidate(key)
-      return target[key as string] = file.row(offsets, item) as T
+      return target[key as string] = readPacked(saved, key as string, item) as T
     },
     getOwnPropertyDescriptor(target, key) {
       const d = Reflect.getOwnPropertyDescriptor(target, key)
@@ -100,7 +145,7 @@ export function packStateRows<T extends object, K extends Extract<keyof T, strin
     defineProperty(target, key, descriptor) { invalidate(key); return Reflect.defineProperty(target, key, descriptor) },
     deleteProperty(target, key) { invalidate(key); return Reflect.deleteProperty(target, key) },
   }) as Record<string, T>
-  packed.set(table, { data, file, offsets, views, fields })
+  packed.set(table, saved)
   return table
 }
 
@@ -108,13 +153,14 @@ export function peekStateRow<T extends object>(rows: Record<string, T>, id: stri
   const saved = packed.get(rows)
   if (!saved) return rows[id]
   const value = saved.data[id]
-  return (typeof value === 'number' ? saved.file.row(saved.offsets, value) : value) as T | undefined
+  return (typeof value === 'number' ? readPacked(saved, id, value) : value) as T | undefined
 }
 
 export function stateView<T extends object, K extends Extract<keyof T, string>>(rows: Record<string, T>, id: string, fields: readonly K[]): Pick<T, K> | undefined {
   const stored = packed.get(rows)
   if (stored?.fields === fields && stored.views?.[id]) return stored.views[id] as Pick<T, K>
-  return peekStateRow(rows, id)
+  const row = peekStateRow(rows, id)
+  if (row) return projection(row, fields)
 }
 
 export function* viewStateRows<T extends object, K extends Extract<keyof T, string>>(rows: Record<string, T>, fields: readonly K[]): Generator<Pick<T, K>> {
@@ -122,9 +168,10 @@ export function* viewStateRows<T extends object, K extends Extract<keyof T, stri
   for (const id in saved?.data ?? rows) yield stateView(rows, id, fields)!
 }
 
-export function writeLaneState(path: string, state: Record<string, unknown>): void {
+export function writeLaneState(path: string, state: Record<string, unknown>, warn: Snapshot['warn'] = console.warn): void {
   const tmp = path + '.' + process.pid + '.tmp'
   const fd = openSync(tmp, 'w', 0o600)
+  let copyFailed = false
   let batch = ''
   function flush() { if (batch) writeFileSync(fd, batch); batch = '' }
   function add(text: string) { batch += text; if (batch.length >= 32 * 1024) flush() }
@@ -134,7 +181,8 @@ export function writeLaneState(path: string, state: Record<string, unknown>): vo
     function copyRange() {
       if (from < 0) return
       flush()
-      saved!.file.copy(fd, from, to)
+      try { saved!.file.copy(fd, from, to) }
+      catch (e) { copyFailed = true; throw e }
       from = -1
     }
     add('{')
@@ -172,9 +220,16 @@ export function writeLaneState(path: string, state: Record<string, unknown>): vo
       add('}\n')
       flush()
     } finally { closeSync(fd) }
-    renameSync(tmp, path)
   } catch (error) {
     rmSync(tmp, { force: true })
-    throw error
+    if (!copyFailed) throw error
+    warn(`lanes: state cache copy failed, writing full state: ${error}`)
+    // JSON serialization visits the proxies, recovering from the last good
+    // snapshot if individual rows cannot be read either.
+    try { writeFileSync(tmp, JSON.stringify(state) + '\n', { mode: 0o600 }) }
+    catch (e) { rmSync(tmp, { force: true }); throw e }
   }
+  try { renameSync(tmp, path) }
+  catch (e) { rmSync(tmp, { force: true }); throw e }
+  bindStateSnapshot(path, state, warn)
 }
