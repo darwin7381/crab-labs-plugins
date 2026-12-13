@@ -37,7 +37,7 @@ import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } f
 import { LaneArchive, type LaneSummary, type SavedThread } from './lanes-archive.ts'
 import { laneHistory, prepareLaneHistory } from './lanes-history.ts'
 import { journalLimit, journalNames, rotateJournal, fileLines } from './journal-files.ts'
-import { writeLaneState } from './lanes-state-file.ts'
+import { laneViewFields, packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
 import {
   BOUNDARY_WARN_LINES, blockFactsOn, blockedFacts, blockedLine, blockedReceiptRefusal, bashWritesPath, boundaryCard, boundaryCardOn, boundaryReminder, isSuccess,
@@ -363,7 +363,7 @@ export function lanesInit(deps: LanesDeps): void {
     setInterval(() => floodTick(), 10_000).unref()      // 002k (H14): a flood episode that went quiet, a hold that ran out
     if (S.wall) armProbe(Math.max(1_000, S.wall.probe_at - Date.now()))
     // lanes-topics (item 4): a worker closed before the previous daemon stopped, its topic not finished yet (only `pending` ones: older closed lanes untouched)
-    setTimeout(() => { for (const l of Object.values(S.lanes)) if (l.status === 'closed' && l.topic_close === 'pending' && !l.topic_done && !running.has(l.id)) void finishTopic(l, '關閉時 daemon 重啟，開機後補上') },
+    setTimeout(() => { for (const l of viewStateRows(S.lanes, laneViewFields)) if (l.status === 'closed' && l.topic_close === 'pending' && !l.topic_done && !running.has(l.id)) void finishTopic(S.lanes[l.id], '關閉時 daemon 重啟，開機後補上') },
       num('LANES_TOPIC_SWEEP_MS', 3_000)).unref()
     if (deps.mainPicker && process.env.CHANNEL_BOT_TMUX_SESSION) publishMenuOwner(process.env.CHANNEL_BOT_TMUX_SESSION)   // lanes-golive (C8)
   }
@@ -885,6 +885,7 @@ type SteerRec = { ev: InEvent; sent: number; run: string; merged?: boolean }
 type PeerFlood = { bucket: number; bucket_at: number; usage: Array<[number, number]>; admits?: number[]
   episode?: { start: string; last_at: number; count: number; first: string; last: string; samples: string[]; answered: number; reasons: Record<string, number>; replied_at: number } }
 type PeerHold = { peer: string; since: string; until: number | null; reason: string; by: string; count: number; first?: string; last?: string; samples: string[] }
+const threadViewFields = ['id', 'lane', 'peer', 'state', 'stopped', 'stopped_at', 'key_kind', 'key', 'alias_of', 'title_v'] as const
 let S: State
 let archive: LaneArchive | undefined
 let archiveTimer: ReturnType<typeof setInterval> | undefined
@@ -898,10 +899,10 @@ function laneById(id: string): Lane | undefined {
   return saved
 }
 function laneSummary(id: string): LaneSummary | undefined {
-  return S?.lanes?.[id] ?? archive?.summary(id) ?? undefined
+  return (S?.lanes && stateView(S.lanes, id, laneViewFields)) ?? archive?.summary(id) ?? undefined
 }
 function* laneSummaries(): Generator<LaneSummary> {
-  yield* Object.values(S.lanes)
+  yield* viewStateRows(S.lanes, laneViewFields)
   if (archive) for (const row of archive.summaries()) if (!Object.hasOwn(S.lanes,row.id)) yield row
 }
 function threadById(id: string): Thread | undefined {
@@ -917,9 +918,9 @@ function threadById(id: string): Thread | undefined {
   if (saved.indexedKey) (S.thread_keys ??= {})[saved.indexedKey] ??= id
   return saved.value
 }
-function threadMetadata(id: string) { return S?.threads?.[id] ?? archive?.thread(id) }
+function threadMetadata(id: string) { return (S?.threads && stateView(S.threads, id, threadViewFields)) ?? archive?.thread(id) }
 function* threadSummaries(peer?: string) {
-  for (const t of Object.values(S.threads)) if (peer === undefined || t.peer === peer) yield t
+  for (const t of viewStateRows(S.threads, threadViewFields)) if (peer === undefined || t.peer === peer) yield t
   if (archive) for (const t of archive.threads(peer)) if (!Object.hasOwn(S.threads, t.id)) yield t
 }
 // /lanes/status is an explicit full export. Stream one current body at a time
@@ -930,7 +931,7 @@ function* statusJson(): Generator<string> {
   yield JSON.stringify(header).slice(0, -1) + ',"lanes":{'
   let separator = ''
   for (const { id } of laneSummaries()) {
-    const lane = S.lanes[id] ?? archive?.read(id)
+    const lane = peekStateRow(S.lanes, id) ?? archive?.read(id)
     if (!lane) continue
     yield separator + JSON.stringify(id) + ':' + JSON.stringify(lane)
     separator = ','
@@ -938,7 +939,7 @@ function* statusJson(): Generator<string> {
   yield '},"threads":{'
   separator = ''
   for (const { id } of threadSummaries()) {
-    const thread = S.threads[id] ?? archive?.readThread(id)?.value
+    const thread = peekStateRow(S.threads, id) ?? archive?.readThread(id)?.value
     if (!thread) continue
     yield separator + JSON.stringify(id) + ':' + JSON.stringify(thread)
     separator = ','
@@ -950,17 +951,17 @@ function archiveOldLanes(): void {
   const setting = Number(process.env.LANES_ARCHIVE_DAYS ?? 7)
   const cutoff = Date.now() - (Number.isFinite(setting) && setting >= 0 ? setting : 7) * 86400_000
   const busy = new Set([...queue.values()].filter(it => it.state !== 'done').map(it => it.lane))
-  const cold = Object.values(S.lanes).filter(l => (l.status === 'closed' || l.status === 'idle')
-    && Date.parse(l.last) < cutoff && (l.runs > 0 || !!l.closed_at)
-    && !running.has(l.id) && !busy.has(l.id) && !S.steering?.[l.id]?.length && S.curator?.lane !== l.id
-    && !(l.topic_close === 'pending' && !l.topic_done))
+  const cold: Lane[] = [], shared = new Set<string>()
+  for (const lane of viewStateRows(S.lanes, laneViewFields)) {
+    if ((lane.status === 'closed' || lane.status === 'idle') && Date.parse(lane.last) < cutoff
+      && (lane.runs > 0 || !!lane.closed_at) && !running.has(lane.id) && !busy.has(lane.id)
+      && !S.steering?.[lane.id]?.length && S.curator?.lane !== lane.id && !(lane.topic_close === 'pending' && !lane.topic_done)) cold.push(peekStateRow(S.lanes, lane.id)!)
+    else shared.add(lane.thread)
+  }
   if (!cold.length) return
   try {
     archive ??= new LaneArchive(LANES_DIR)
-    // A thread can be shared by several generations of a lane or owned by
-    // main. Package it only with its current owner, after its last activity.
-    const coldIds = new Set(cold.map(l => l.id))
-    const shared = new Set(Object.values(S.lanes).filter(l => !coldIds.has(l.id)).map(l => l.thread))
+    // Archive a thread only with its current owner and after its last activity.
     const threads = new Map<string, SavedThread>()
     for (const l of cold) {
       const t = S.threads[l.thread]
@@ -995,6 +996,13 @@ function loadState(): void {
   S.counters ??= {}; S.lanes ??= {}; S.threads ??= {}; S.outbound ??= {}; S.botmsgs ??= {}; S.topics ??= {}; S.tickets ??= {}; S.pushes ??= {}; S.followups ??= {}
   for (const l of Object.values(S.lanes)) if (l.status === 'running') l.status = 'idle'   // processes died with the old daemon
   rebuildKeyIndex()
+  // Restored JSON has no external references yet. Newly created and addressed
+  // rows retain their normal object identity for the lifetime of the daemon.
+  S.lanes = packStateRows(S.lanes, laneViewFields)
+  S.threads = packStateRows(S.threads, threadViewFields)
+  S.outbound = packStateRows(S.outbound)
+  if (S.inbound) S.inbound = packStateRows(S.inbound)
+  if (S.thread_sent) S.thread_sent = packStateRows(S.thread_sent)
 }
 function saveState(): void {
   if (threadSink) { try { syncThreads() } catch (e) { D.log('warn', `lanes: thread sync: ${e}`) } }     // WO-164: what changed goes to Onsen (the spool)
@@ -1467,8 +1475,10 @@ function retitleThreads(why: 'start' | 'handshake' | 'person'): number {
   if (!threadKeysOn() || !S?.threads) return 0
   const changed: Array<{ thread: string; key: string; was: string | null; title: string }> = []
   const self = String(D.agent ?? '').toLowerCase()
-  for (const t of Object.values(S.threads)) {
-    if (!t.key_kind || !t.key || t.alias_of || t.state === 'closed' || t.title_v === TITLE_V) continue
+  for (const view of viewStateRows(S.threads, threadViewFields)) {
+    if (!view.key_kind || !view.key || view.alias_of || view.state === 'closed' || view.title_v === TITLE_V) continue
+    const t = S.threads[view.id]
+    if (!t.key_kind || !t.key) continue
     if (dmKey(t)) {
       // 1.58.13 (title_v 4): a DM is named after the person on that account; not known yet (server.ts asks Onsen): refreshDmTitles retitles it then
       const person = dmPersonOf(t.key)
@@ -1517,7 +1527,7 @@ function retitleThreads(why: 'start' | 'handshake' | 'person'): number {
   return changed.length
 }
 /** a thread of a Telegram DM (key tg:<chat>[:topic], not a group's negative id) */
-const dmKey = (t: Thread): boolean => t.key_kind === 'tg' && !!t.key && !String(t.key).startsWith('tg:-')
+const dmKey = (t: Pick<Thread, 'key_kind' | 'key'>): boolean => t.key_kind === 'tg' && !!t.key && !String(t.key).startsWith('tg:-')
 /** the person on a DM's Telegram account (LanesDeps.dmPerson); null: not known yet, or no such dep (then 「Joey」, as before) */
 function dmPersonOf(key: string): string | null {
   const chat = String(key).split(':')[1] ?? ''
@@ -1527,7 +1537,7 @@ function dmPersonOf(key: string): string | null {
 /** 1.58.13: the open DM threads are titled again with their person (server.ts, once Onsen answered who the account is); the number retitled */
 export function refreshDmTitles(): number {
   if (!threadKeysOn() || !S?.threads) return 0
-  for (const t of Object.values(S.threads)) if (dmKey(t) && !t.alias_of && t.state !== 'closed') delete t.title_v
+  for (const t of viewStateRows(S.threads, threadViewFields)) if (dmKey(t) && !t.alias_of && t.state !== 'closed') delete S.threads[t.id].title_v
   const n = retitleThreads('person')
   saveState()
   return n
@@ -2408,8 +2418,9 @@ function moveToMailLane(it: QItem, from: Lane, why: string, steps?: string[]): L
 }
 /** WO-131: at boot every open mail lane whose thread or last run is at or over a renewal threshold is closed: the next reminder opens a fresh one */
 function rotateMailLanesAtBoot(): void {
-  for (const l of Object.values(S.lanes)) {
-    if (l.kind !== 'mail' || l.status === 'closed') continue
+  for (const view of viewStateRows(S.lanes, laneViewFields)) {
+    if (view.kind !== 'mail' || view.status === 'closed') continue
+    const l = S.lanes[view.id]
     const why = mailRotateWhy(l)
     if (why) retireMailLane(l, why, 'boot')
   }
@@ -5932,7 +5943,8 @@ export function topicName(thread: unknown): string | undefined {
 export function topicLine(thread: unknown): { anchor?: string; state: 'open' | 'closed' } | undefined {
   const k = topicId(thread)
   if (k == null || !S) return undefined
-  const lanes: LaneSummary[] = Object.values(S.lanes).filter(l => l.kind === 'worker' && l.topic === k)
+  const lanes: LaneSummary[] = []
+  for (const l of viewStateRows(S.lanes, laneViewFields)) if (l.kind === 'worker' && l.topic === k) lanes.push(l)
   if (archive) lanes.push(...archive.topic(k).filter(l => !Object.hasOwn(S.lanes, l.id)))
   lanes.sort((a,b) => a.n - b.n)
   const lane = lanes.find(l => l.status !== 'closed') ?? lanes[lanes.length - 1]
