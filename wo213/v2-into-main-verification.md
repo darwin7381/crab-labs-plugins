@@ -4,6 +4,59 @@
 
 Sonn 已決定以合併分支隨附的全庫測試、1.59.53 五輸入對照、take 專套、B2 十次與 canary 為準。本輪在 `1fe76e4` 合併 `origin/main` 的 `a8875aa`。版本 1.59.54 由 Sonn 另行整合。沒有部署，分支交由 runner 推送。
 
+### 合併與讀取範圍
+
+`cdc7545` 合入 1.59.53。兩個文字衝突檔為 `lanes.ts` 與 `lanes-digest.ts`。保留主件先領、交付歸屬、回覆及關閉時的持久化順序。模式切換重排定時器，繼續檢查卡住的工作。開機與每小時歸檔照跑。flood 僅在有異動時存檔，take 沿用自己的節奏。若原車道缺失，先確認領件再交回，避免替別人的件寫結果。
+
+| 路徑 | 本輪處理與限制 |
+| --- | --- |
+| `restoreLines` | 一般開機折疊與每次更新只替 main 尚在等待的 resume key 留下文字。舊 ACK 缺原句時先查已折疊的收據，再查當初 POST 的文字。移除、撤回或取代就釋放，無第二次開檔。 |
+| `savedMainCall` | take 開機沿用同一次 `lanes/state.jsonl` 的 64 KiB 分塊讀取。`state.jsonl.peer.sqlite` 是權限 0600 的衍生索引，用於查 main 註冊、回合、持有憑據、訊息與事件引用。先過濾 `ts <= 提交時間`，各欄再按檔案位移取最後值，保留同毫秒、時鐘回撥與 null 清欄。重送只查當時回合及被引用的訊息，避免把後來的持有人當成原持有人。 |
+| 索引恢復 | 重用前核對檔案身分、長度、時間與游標前最多 96 bytes。按完整換行提交游標，再讀追加內容。未完列等補齊，缺憑據或壞列不猜持有人。無開機索引時首查、刪除索引或來源替換時需分塊重建一次。開機仍需讀過日誌，暫存量也受最大單列與在用狀態影響。 |
+| `ledger.jsonl`、`lanes.jsonl`、`routing.jsonl` | 沿用 1.59.53 輪替、增量索引與查詢。摘要引用精確符合 `refs.summary_item` 時，優先於一般提及且可取回更正後全文。先比對才取最新 30 筆，避免舊原件被擠掉。全文搜尋仍會逐筆走訪符合範圍的索引列。 |
+| `state.json`、歸檔 | 保留分列存檔。核對 `git diff -U0 a8875aa`，v2 的路由、關閉、承諾、self、工具與回條按 ID 取 lane/thread 均用 `laneById`、`threadById`、`laneSummary`、`threadMetadata`，新增直接 `S.lanes` 或 `S.threads` 存取為 0。驗證舊 thread 與僅帶 lane ID 的 self Item 均回到原 session。1.59.53 原有 `children-daemon` 在沒有記憶體表時，仍會按檔案版本變化重讀 state。 |
+| Transcript | `keepwarm-local` 取尾端最多 4,000,000 bytes。roamer 的 `TurnWatch` 從記錄位移前最多 1 MiB 開始，每次最多取 4 MiB。模型辨識最遠 8 MiB，判別 claim 後是否真正輸出最遠 64 MiB。另核對新增的檔案讀取是本機設定、游標、收據與拒絕或排程記錄，沒有新增週期性整讀上述歷史檔的路徑。 |
+
+合成大檔測試把原件放在 2 MiB 以上歷史的前端，暖機後每項上限 65,536 bytes。直接跑 `test-fixtures/history-reads.ts` 所量的 `lastRunFresh`、`handBackBlock`、`openedBy`、`listLanes`、`ledgerQueryTool`、`restoreLines` 各讀 0 bytes，`savedMainCall` 讀 96 bytes，追加後再查讀 391 bytes。這是來源日誌讀取量，不含 SQLite 內部 I/O。
+
+另以臨時腳本產生 12,200 列、9,764,655 bytes 的日誌，包含 600 回合、重用代號、同毫秒、回撥、清欄及 8,000 列額外 wake。在 1,000 個時間點逐一比對索引與按原順序的欄位合併，main、msg 和 event 全部相符。SQLite 完整性檢查通過，測試索引 946,176 bytes，沒有收錄 wake 列。
+
+### 記憶體重播
+
+每組讓 `a8875aa` 與合併版分別從同一份唯讀輸入複製到新目錄，並行跑 15 分鐘。正式程式在 `716e698` 定版，之後都是測試和文件。兩版使用相同的本輪 driver 及 `mem-history-profile.ts`。舊 driver 寫死空字串，這次讓 `LANES_WAKE_DECIDE=*` 傳入 daemon，並將服務位址固定到 127.0.0.1。使用真實 `server.ts`、本機 Bot API 替身、模擬工作程序。輸入、追蹤檔和工作副本均未提交。
+
+在 repo 根目錄，用 `git archive a8875aa plugins/telegram-http` 建立對照程式並提供相同依賴。下式的 PLUGIN 依次指向 1.59.53 與工作樹的 plugin 目錄。AGENT 分別為 `sandwich-master`、`nestor`，每輪使用全新 OUT。純 OS 輪加 `--os-only`，第二次對調啟動次序。
+
+```sh
+LANES_WAKE_DECIDE='*' bun --no-env-file plugins/telegram-http/test-fixtures/mem-history-replay.ts "$PLUGIN" "$HOME/memprobe/$AGENT-lanes" "$OUT" "$AGENT"
+```
+
+兩份資料 × 兩版 × 三輪，共 12 個程序各記 91 點（0 到 900 秒、間隔 10 秒），1,092 點 swap 全為 0。逐輪核對 45 次 mesh、45 次 lane、45 筆 ledger、181 次 hook、8 次帳本查詢、3 次 closed 清單。另從日誌確認 45 筆 `decided_by=new` 且 `rule=wake:mail`、45 次 spawn 與 45 次 exit。每組兩版的歸檔 SHA-256 相同。sandwich-master 前兩輪各 2,476 列，純 OS 第二輪另有 13 列的 last 跨過七天門檻，兩版同為 2,489 列。nestor 三輪各 1,131 列。兩版的 life、ledger、route 索引筆數各為 13,204／59,006／14,366 與 6,045／36,886／6,121。共 24 個 SQLite 索引通過 `quick_check`。
+
+依 [1.59.53 的方法](../plugins/telegram-http/docs/mem-history.md)，末五分鐘取第 610 至 900 秒的 30 點。容量均為 MiB，RSS 斜率用實測時間做最小平方法擬合，單位 MiB/min。高峰僅涵蓋取樣時刻。純 OS 輪停用配置計數與 heap snapshot。
+
+| 資料 | 量測 | 版本 | RSS 首→末 | 最高 RSS | 末 5 分 RSS 中位 | PSS 中位 | private 中位 | heap 中位 | RSS 斜率 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| sandwich-master | 含快照 | 1.59.53 | 129.16→161.71 | 164.13 | 161.44 | 114.64 | 113.60 | 32.42 | +1.03 |
+| sandwich-master | 含快照 | 1.59.55 | 130.23→164.40 | 169.09 | 164.44 | 117.81 | 116.76 | 32.89 | +1.60 |
+| sandwich-master | 純 OS ① | 1.59.53 | 126.24→149.40 | 151.32 | 148.36 | 101.69 | 100.65 | — | +0.49 |
+| sandwich-master | 純 OS ① | 1.59.55 | 129.40→150.05 | 152.25 | 150.00 | 103.45 | 102.41 | — | +0.21 |
+| sandwich-master | 純 OS ② | 1.59.53 | 129.23→149.47 | 151.46 | 147.92 | 101.45 | 100.12 | — | +0.64 |
+| sandwich-master | 純 OS ② | 1.59.55 | 126.63→149.91 | 151.66 | 149.79 | 103.44 | 102.09 | — | -0.01 |
+| nestor | 含快照 | 1.59.53 | 118.98→152.95 | 156.05 | 152.61 | 105.94 | 104.88 | 27.95 | +2.04 |
+| nestor | 含快照 | 1.59.55 | 117.09→149.63 | 154.00 | 149.71 | 103.10 | 101.96 | 28.50 | +0.78 |
+| nestor | 純 OS ① | 1.59.53 | 115.52→137.29 | 141.89 | 137.13 | 90.49 | 89.34 | — | +0.19 |
+| nestor | 純 OS ① | 1.59.55 | 117.53→136.71 | 140.46 | 136.84 | 90.31 | 89.16 | — | -0.29 |
+| nestor | 純 OS ② | 1.59.53 | 114.71→136.68 | 142.51 | 136.27 | 89.91 | 88.56 | — | +0.25 |
+| nestor | 純 OS ② | 1.59.55 | 116.61→138.43 | 141.23 | 138.02 | 91.60 | 90.25 | — | +0.44 |
+
+**沒有觀察到舊的反覆整檔讀取和持續成長模式。** 四組純 OS 的合併版末五分鐘 RSS 中位數相較各自對照依序相差 +1.64、+1.87、−0.29、+1.75 MiB。最大差距約 1.3%。四組斜率中三組較低，nestor 第二組高 0.19 MiB/min。合併版純 OS 的最高取樣 RSS 為 152.25 MiB。樣本有小幅常駐差異與波動，仍有正斜率的輪次，不足以推論長期零成長。
+
+含快照輪在第 2 與第 12 分鐘擷取 JSC heap，第二次快照落在末五分鐘內。sandwich-master 的末五分鐘 RSS 中位差 +3.00 MiB，nestor −2.89 MiB。單看快照後 730–900 秒，合併版 RSS 斜率分別 −0.46、−0.12 MiB/min，對照版 +0.46、+0.34。兩張快照之間的存活物件數增幅，sandwich-master 從 1,454 變為 1,413，nestor 從 5,353 變為 4,840。
+
+- profiler 的 `readFileSync` 計數顯示，兩版對每份 `state.json` 都只在啟動時讀 1 次，分別為 15,252,586 與 8,955,623 bytes。`ledger.jsonl`、`routing.jsonl`、`lanes.jsonl`、`state.jsonl` 和 UUID transcript 的整讀計數都為 0。分塊、索引與子程序 I/O 另計。
+- 兩版 `JSON.stringify` 結果達 16,384 字元的 state 寫入均為 0。sandwich-master 唯一達門檻的是 3 次 SSE 輸出，共 64,737 bytes。nestor 無大型序列化。兩版 `JSON.parse` 輸入在 sandwich-master 均為 24,056,482 bytes，nestor 為 15,234,390 與 15,234,617 bytes。
+
 ### 舊斷言逐項取捨
 
 本輪以 `a8875aa`、`1fe76e4` 的測試差異複查第一輪選擇，另與 `7905b66` 對照。下列「舊」均指各自母版的期望。附錄保留第一輪原始測項名稱與單跑結果，最後一欄指向下面的理由。相同的 fixture 影響多項時共用一條理由。表中的「保留」表示沿用該行為，有些測試另補了前置條件、等待時機或更嚴格的斷言。第一輪失敗數不能當成刪掉的斷言數。
