@@ -34,6 +34,7 @@ import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { isNonPersonKind, whoOf, type CallCheck, type CallRef, type CallWait } from './onsen-client.ts'
 import { createEvents, matterKey, owing, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
 import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } from './lanes-topics.ts'
+import { writeLaneState } from './lanes-state-file.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
 import {
   BOUNDARY_WARN_LINES, blockFactsOn, blockedFacts, blockedLine, blockedReceiptRefusal, bashWritesPath, boundaryCard, boundaryCardOn, boundaryReminder, isSuccess,
@@ -876,7 +877,7 @@ function loadState(): void {
 }
 function saveState(): void {
   if (threadSink) { try { syncThreads() } catch (e) { D.log('warn', `lanes: thread sync: ${e}`) } }     // WO-164: what changed goes to Onsen (the spool)
-  try { writeJsonAtomic(statePath(), S) } catch (e) { D.log('error', `lanes: state save failed: ${e}`) }
+  try { writeLaneState(statePath(), S) } catch (e) { D.log('error', `lanes: state save failed: ${e}`) }
 }
 /** tests only: the live state object */
 export const __lanesState = (): State => S
@@ -3277,10 +3278,12 @@ function peerGate(ev: InEvent): { rule: string; note: string; episode: string; h
 /** a flood episode whose peer has been quiet is closed (one ledger row, one silent summary); a hold whose time is up ends */
 export function floodTick(now = Date.now()): void {
   if (!S) return
+  let ended = false
   for (const [peer, f] of Object.entries(S.flood ?? {})) {
     const e = f.episode
     if (!e || now - e.last_at < num('LANES_FLOOD_QUIET_S', 120) * 1000) continue
     delete f.episode
+    ended = true
     const avoided = e.count * tokensPerEvent(peer), windowS = Math.max(1, Math.round((e.last_at - Date.parse(e.start)) / 1000))
     events?.note(e.first, { flood: { peer, count: e.count, answered: e.answered, reasons: e.reasons, window_s: windowS, last: e.last, tokens_avoided: avoided, ended: nowIso() } })   // M3 (PL1)
     ledger({ lane: 'router', kind: 'fyi',
@@ -3291,7 +3294,7 @@ export function floodTick(now = Date.now()): void {
     void pushJoey(undefined, `〔流量管制結束〕${peer} 安靜下來了：${windowS} 秒內共 ${e.count + e.answered} 則，${e.answered} 則開了車道回覆，${e.count} 則只進帳本，估計省下約 ${avoided} token。細節在帳本 peer_flood ${peer}。`, notifyProfile() === 'tiered')
   }
   for (const h of Object.values(S.holds ?? {})) if (h.until != null && h.until <= now) endHold(h.peer, '時間到')
-  saveState()
+  if (ended) saveState()
 }
 /** main tool peer_hold */
 function peerHoldTool(a: any): string {
