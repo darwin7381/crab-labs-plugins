@@ -9,6 +9,20 @@ import { parseWatch, Watch, WatchError } from './watch-tool.ts'
 import { conditions, timeoutSeconds, waitForWatch } from './watch-wait.ts'
 
 const MAX_RUNNING = 20, MAX_MS = 7 * 86400_000
+export const WATCH_KEEP_TOOL = {
+  name: 'watch_keep',
+  description: '主線專用。交給 daemon 監看，清空對話、重開主線或換帳號後繼續。daemon 重啟會從頭執行，請只放可安全重跑的監看指令。填公開名稱 name 和 command 或 wait。結束時主線收到一次退出碼和最後 12 行輸出。action=list 列出執行中項目，action=stop 加 id 停止。最多同時 20 個。',
+  inputSchema: { type: 'object', additionalProperties: false, properties: {
+    action: { enum: ['start', 'list', 'stop'], default: 'start' }, id: { type: 'string' },
+    name: { type: 'string', maxLength: 60, description: '公開用途，會顯示在 watch。勿填指令或私密資料。' },
+    command: { type: 'string', description: '從工作目錄用 /bin/sh 執行。請在前景執行。' },
+    match: { type: 'string', description: '輸出行包含這段文字時停止，按字面比對。' },
+    wait: { type: 'object', description: 'agent-watch wait 的條件，指定 who 或 mine。', required: ['until'], additionalProperties: false,
+      properties: { who: { anyOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] }, mine: { type: 'boolean' },
+        until: { type: 'string', description: '與 watch 相同，例如 done,stuck' } } },
+    timeout: { type: 'string', description: '秒數或 20m、24h、7d。預設 24h，最長 7d，重啟不展延。' },
+  } },
+}
 const waitSpec = z.object({
   who: z.union([z.string(), z.array(z.string()).min(1).max(100)]).optional(),
   mine: z.boolean().optional(), until: z.string().min(1).max(500),

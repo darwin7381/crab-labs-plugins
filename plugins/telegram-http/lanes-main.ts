@@ -759,6 +759,7 @@ export function createMain(E: MainEnv) {
   }
   const SRC: Record<string, string> = { tg: 'telegram', inbox: 'agent-inbox' }
   function deliveryText(r: Row, text: string): string {
+    if (typeof r.watch_result === 'string') return r.watch_result
     return (E.itemReceiver?.()?.claims.contextPrefix(r.onsen_items) ?? '') + text
   }
   function renderItem(r: Row): string {

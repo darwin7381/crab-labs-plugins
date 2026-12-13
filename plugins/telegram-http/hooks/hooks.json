@@ -2,6 +2,7 @@
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/lanes-hooks/main-hook.py\" --watch-restart", "timeout": 5 }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/lanes-hooks/main-hook.py\" --watch-restart", "timeout": 5 }] }],
+    "PreToolUse": [{ "matcher": "^(mcp__.*__)?watch_keep$", "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/lanes-hooks/main-hook.py\" --watch-restart", "timeout": 5 }] }],
     "PostToolUse": [{ "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/lanes-hooks/main-hook.py\" --watch-restart", "timeout": 5 }] }]
   }
 }
