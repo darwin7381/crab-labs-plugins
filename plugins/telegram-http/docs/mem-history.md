@@ -152,22 +152,35 @@ bun --no-env-file plugins/telegram-http/test-fixtures/mem-history-replay.ts \
 
 ## Rollback
 
-回到 1.59.52 前，先停止這個工作區的 Telegram daemon 和會寫索引的程序，在 1.59.54 的 `plugins/telegram-http` 目錄執行下列指令。第一個參數是車道資料夾，第二個參數是這個實例的 `bot.pid` 路徑。請預留可容納完整 state、合併後日誌及原檔備份的空間。
+換版前，先停止這個工作區的 Telegram daemon、收件匣 daemon 和其他會寫索引的程序，確認服務管理器不會自動把它們拉起來。
+
+### 回到 1.59.53
+
+**直接換回 1.59.53 並重啟。** 保留歸檔、日誌分段和兩版索引，無需執行還原工具或刪除檔案。1.59.54 從 JSONL 建立自己的 `journal-index.v2.sqlite`，保留 1.59.53 的 `journal-index.sqlite`。1.59.53 會從上次的游標讀取新增的紀錄，缺少舊索引時會從日誌重建。再次升級時，1.59.54 也會補讀期間新增的紀錄。
+
+### 回到 1.59.52
+
+這一版只讀取 `state.json` 和現用的日誌。停機後，在 **1.59.54** 的 `plugins/telegram-http` 目錄執行下列指令。請把 `LANES_DIR` 設為車道資料夾，`TELEGRAM_STATE_DIR` 設為該機器人實際使用、存放 `bot.pid` 和 `bot.lock` 的目錄。兩個目錄都必須明確指定。請預留可容納完整 state、合併後日誌及原檔備份的空間。
 
 ```sh
-bun --no-env-file tools/lanes-unarchive.ts "$LANES_DIR" "$TELEGRAM_STATE_DIR/bot.pid"
+bun --no-env-file tools/lanes-unarchive.ts "$LANES_DIR" "$TELEGRAM_STATE_DIR"
 ```
 
-- 工具會檢查 PID 及同目錄的 `bot.lock`。持有者還活著或無法確認時就停止。省略第二個參數時，優先採用 `TELEGRAM_STATE_DIR`，否則找車道資料夾旁的 `.telegram-state/bot.pid`。
+- 工具會在開始及換檔前檢查 PID、`bot.lock` 及狀態目錄內記錄的連接埠（`port`、`bot.port`、`http.port`、`http-port`）。若程序仍在執行、本機連接埠仍在監聽或檢查發生錯誤，工具會停止。
+- 正常關機可能會移除 `bot.pid`。找不到它時工具預設拒絕還原。請先確認目錄無誤、所有相關程序都已停止，再於指令末尾加上 `--no-daemon-check`。這個選項只允許缺少 PID 檔，仍會拒絕已知的活程序或監聽中的連接埠。
 - 目前 state 裡的資料優先。工具按 ID 分別取最後一次歸檔的車道和 thread，補回 sent 及 key，按 UTC 日期、同日段號、現用檔的順序合併三份日誌。舊的 state、歸檔、日誌分段、被取代的現用檔及索引都留在車道目錄下的 `lanes-unarchive-backup-*`。
+- `lanes-archive.jsonl` 最後一列若缺換行且 JSON 不完整，工具會警告並略過該列，備份仍含原始位元組。已換行的列若無法解析，工具會報錯並保留現況。
 - 合併完成後才啟動舊版。若中途停止，維持停機，再執行同一條指令。工具會接續 `.lanes-unarchive.pending` 裡已準備好的檔案。已完成的工作區再跑一次不會加倍寫入日誌。若工具回報原始資料損壞，先保留原檔並檢查錯誤所指的位置。
-- 可將 `LANES_15953_DIR` 與 `LANES_15952_DIR` 分別指向 `a8875aa` 和 `657b03b` 的 telegram-http 目錄（含相依套件），執行 `bun test --no-env-file lanes-unarchive.test.ts`。這會用前者歸檔和輪替、用後者啟動讀取測試，在隔離目錄核對 topic、開線來源、thread、帳本及 watch 承諾。
+
+### 跨版本驗證
+
+將 `LANES_15953_DIR` 與 `LANES_15952_DIR` 分別指向 `a8875aa` 和 `657b03b` 的 telegram-http 目錄（含相依套件），執行 `bun test --no-env-file lanes-history.test.ts lanes-unarchive.test.ts`。第一組從 1.59.53 升級後追加一筆帳本，直接回到 1.59.53 啟動並查詢，再次升級比對結果。第二組用 1.59.53 歸檔和輪替、連跑兩次還原工具，再用 1.59.52 啟動，核對 topic、開線來源、thread、帳本及 watch 承諾。
 
 ## Onsen replay
 
 1.59.54 每次儲存會讀取 thread 摘要，對照已同步的 owner。只要 thread 或 sent 被修改、刪除或已取出供修改，下一次儲存就會重新比對。檢查 owner 時先看活躍車道，歸檔車道的狀態只查一次，重新歸檔時清空快取。暫存檔讀取失敗時，從上次成功的 `state.json` 取回仍由位移表示的列，保留本次變更，再完整寫檔。
 
-兩個可重建索引都採用 WAL、5 秒 busy timeout 和 `synchronous=NORMAL`。遇到損壞或不相容的索引，保留 `.bad-*` 原檔再重建。歷史帳本按索引位置從日誌讀回選中的列，全文或正規表示式搜尋仍可能讀取所有候選列。合成大檔測試中，`handBackBlock` 和 `ledgerQueryTool` 各讀了 127 bytes，其餘三個查詢為 0。每次上限仍為 65,536 bytes。
+兩個可重建索引都採用 WAL、5 秒 busy timeout 和 `synchronous=NORMAL`。SQLite 回報檔案損壞且沒有 WAL、SHM 或回滾日誌時，保留 `.bad-*` 原檔再重建。一般 SQL 錯誤或鎖定衝突會保留索引原位。歷史帳本按索引位置從日誌讀回選中的列，全文或正規表示式搜尋仍可能讀取所有候選列。合成大檔測試中，`handBackBlock` 和 `ledgerQueryTool` 各讀了 127 bytes，其餘三個查詢為 0。每次上限仍為 65,536 bytes。
 
 1.59.53 與 1.59.54 用相同的 sandwich-master 原始副本、Bun 1.4.2 及同版測試工具。重跑時在前面的回放指令加上 `LANES_WAKE_DECIDE='*'`，並讓兩個 checkout 都使用 1.59.54 的 `mem-history-replay.ts`、`mem-history-profile.ts` 和 `tg-daemon.ts`。第一筆本機回報模擬新信，確認真的寫入一個 thread 事件。沒有連線到正式 Onsen、Telegram 或模型。
 
@@ -185,7 +198,7 @@ bun --no-env-file tools/lanes-unarchive.ts "$LANES_DIR" "$TELEGRAM_STATE_DIR/bot
 ### 寫入與磁碟
 
 - 三組獨立的啟動及存檔測試使用空的遠端 thread 清單。第一次同步讀取的暫存列從 9,772 降至 1。隨後 30 次變更 topic 名稱，11 條已歸檔 owner 的查詢合計從 330 降至 0。三次的存檔中位數各為 37.1 / 36.3 / 36.1 ms 與 29.5 / 26.1 / 30.1 ms。
-- 原始三份日誌共 79,046,987 bytes。直接升級 1.59.53 的 journal index 並在關檔後量測，從 57,745,408 降至 12,455,936 bytes。兩邊均為 58,961 列帳本和 31 個未完成承諾，SQLite 完整性檢查通過，12 組查詢與 1.59.52 全檔讀取結果逐位元組相同。輪替日誌照常永久保存。
+- 原始三份日誌共 79,046,987 bytes。先前測試原地轉換 journal index，關檔後量測從 57,745,408 降至 12,455,936 bytes。兩邊均為 58,961 列帳本和 31 個未完成承諾，SQLite 完整性檢查通過，12 組查詢與 1.59.52 全檔讀取結果逐位元組相同。為了支援直接回退，1.59.54 現在分檔建立索引，升級時須為新舊兩份索引預留空間。輪替日誌照常永久保存。
 - 純 OS 兩次回放結束後，journal index 分別為 57,765,888 和 12,574,720 bytes，archive index 都是 1,032,192 bytes。四個索引完整性檢查都通過。數字不含執行中的 WAL 暫存空間。
 - 啟動與每小時檢查到重複歸檔時，原子換入各 ID 的最新記錄，保留一份 `lanes-archive.jsonl.bak`。在純 OS 的額外副本刻意重複寫入完整一代，從 6,544,726 回到 3,272,363 bytes，備份 6,544,726 bytes。回退後逐筆比對 2,472 條車道、1,939 條 thread、1,911 組 key 和 sent，三份日誌位元組一致。這是重複寫入測試，正常回放沒有這個額外步驟。
 
