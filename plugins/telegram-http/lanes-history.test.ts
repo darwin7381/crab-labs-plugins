@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite'
 import { afterEach, expect, test } from 'bun:test'
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -67,5 +68,37 @@ test('an edited batch item in a rotated segment wins over more than a page of ne
     expect(answer).toContain('符合 1 筆')
     expect(answer).toContain(text)
     expect(answer).not.toContain('mention')
+  } finally { h.close() }
+})
+
+test('offset index migrates stored text and resolves settlements, promises and messages across segments', () => {
+  const root = dir(), path = join(root, 'ledger.jsonl'), index = join(root, 'journal-index.sqlite')
+  const row = (text: string, refs: object, kind = 'action') => JSON.stringify({ kind, refs, lane: 'main', text, ts: '2026-12-01' }) + '\n'
+  const old = row('start', { record: 'r' }) + row('promise', { from: 'main-tool', id: 'p' }, 'commitment')
+    + row('handoff', { handoff: 'h' }, 'escalation') + row('sent', { btcc_msg_id: 'mesh-77' })
+  const fresh = row('done', { settles: 'r', result: '找到了' }) + row('close', { commitment_done: 'p' })
+    + row('next', { from: 'main-tool', id: 'q' }, 'commitment')
+  writeFileSync(path, old)
+  const legacy = new Database(index)
+  legacy.exec(`CREATE TABLE src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT, bytes INTEGER DEFAULT 0,
+    size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
+    CREATE TABLE ledger(id INTEGER PRIMARY KEY, src INTEGER REFERENCES src ON DELETE CASCADE, ts TEXT, ms INTEGER,
+      lane TEXT, thread TEXT, event TEXT, kind TEXT, text TEXT, refs TEXT, record TEXT, settles TEXT, handoff TEXT, msg TEXT)`)
+  legacy.close()
+  const h = new LaneHistory(root)
+  try {
+    h.sync('ledger')
+    rotateJournal(path, 1, 1)
+    writeFileSync(path, fresh)
+    const lookup = h.sync('ledger').lookup()
+    expect(h.promises().map(r => r.refs.id)).toEqual(['q'])
+    expect([...h.messages('77')].map(r => r.text)).toEqual(['sent'])
+    expect(lookup.handoff('h')).toEqual(['handoff'])
+    for (const q of [{ kind: 'action' }, { text: '找到了' }, { kind: 'commitment' }])
+      expect(queryLedger(lookup, q, 0)).toEqual(queryLedger(old + fresh, q, 0))
+    const check = new Database(index, { readonly: true })
+    try {
+      expect(check.query("SELECT name FROM pragma_table_info('ledger') WHERE name IN ('text','refs')").all()).toEqual([])
+    } finally { check.close() }
   } finally { h.close() }
 })

@@ -10,7 +10,7 @@ import { INBOX_TOOLS, FLEET_TOOLS } from './fleet-mail.ts'
 import { INBOX_TEXT } from './inbox-text.ts'
 const L = await import('./lanes.ts?wo164-onsen-format') as typeof import('./lanes.ts')
 
-const CHIRON = 'Onsen 的文字預設是 markdown rich（GFM）：這裡寫的字存成 markdown，各個客戶端（Telegram、Onsen 的畫面）照樣畫出來，不用跳脫。內容需要什麼就用什麼：`##`／`###` 標題分區塊；`-` 清單和編號清單；段落、區塊之間留空行；表格（| a | b |）放要對照的資料；**粗體** 標重點；`code` 和 ```程式區塊``` 放路徑、指令、名稱；> 引言。連結獨立一行、裸網址、前後不黏字或符號（不用 [文字](網址)）。'
+const CHIRON = 'Onsen 的文字預設是 markdown rich（GFM）：這裡寫的字存成 markdown，各個客戶端（Telegram、Onsen 的畫面）照樣畫出來，不用跳脫。常用的格式：`##`／`###` 標題分區塊；`-` 清單、`1.` 編號清單；**粗體** 標重點；`code` 放路徑、指令、名稱，```程式區塊``` 放多行的；> 引言；表格放要對照的資料（第一列 | a | b |、第二列 |---|---|、之後一列一筆）。段落、清單、表格、程式區塊之間都留空行，表格前後一定要各空一行。連結獨立一行、裸網址、前後不黏字或符號（不用 [文字](網址)）。'
 const SRC = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
 /** a Telegram tool in server.ts as the tools list builds it: its description and its text field's description */
 function tgTool(name: string): { description: string; text: string } {

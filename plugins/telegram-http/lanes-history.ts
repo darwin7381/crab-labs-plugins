@@ -2,16 +2,17 @@
 // advances its byte cursor with its rows, including across an interrupted roll.
 // Only the tg daemon writes journals. Inbox and watch readers can catch up too.
 import { Database } from 'bun:sqlite'
-import { closeSync, existsSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
+import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
 import { basename, join } from 'node:path'
 import { parseLedgerLine, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
 import { journalFiles, journalLines, journalNames, type JournalName } from './journal-files.ts'
+import { openLaneIndex, setAsideIndex } from './lanes-index.ts'
 
 type Source = { id: number; bytes: number; size: number; mtime: number; tail: string; name: string }
 type FileMark = { key: string; version: string }
-const fields = 'ts,lane,thread,event,kind,text,refs'
-type StoredRow = Omit<LedgerRec, 'refs'> & { refs: string | null }
-function unpack(r: StoredRow): LedgerRec { return { ...r, refs: r.refs ? JSON.parse(r.refs) : null } }
+type Location = { src: number; start: number; bytes: number }
+type Hit = Location & { settledSrc?: number; settledStart: number; settledBytes: number }
+const location = 'src,start,bytes'
 function marker(fd: number, end: number): string {
   const buf = Buffer.allocUnsafe(Math.min(end, 96))
   const n = readSync(fd, buf, 0, buf.length, end - buf.length)
@@ -26,48 +27,55 @@ export class LaneHistory {
   private live = new Map<JournalName, FileMark>()
   constructor(readonly dir: string) {
     const path = join(dir, 'journal-index.sqlite')
-    closeSync(openSync(path, 'a', 0o600))
-    this.db = new Database(path)
-    this.db.exec(`
-      PRAGMA busy_timeout=5000;
-      PRAGMA journal_mode=WAL;
-      PRAGMA foreign_keys=ON;
+    this.db = openLaneIndex(path, db => {
+      // 1.59.53 stored an extra copy of the text and refs. Discard only that
+      // projection and its cursors, and return the freed pages to the OS.
+      if (db.query("SELECT 1 FROM pragma_table_info('ledger') WHERE name='text'").get()) {
+        db.transaction(() => {
+          db.exec("DROP VIEW IF EXISTS folded; DROP TABLE ledger; DELETE FROM src WHERE journal='ledger'")
+        }).immediate()
+        db.exec('VACUUM')
+      }
+      db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
       CREATE TABLE IF NOT EXISTS life(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, kind TEXT, ts TEXT, fresh INTEGER);
       CREATE INDEX IF NOT EXISTS life_lane ON life(lane,kind);
       CREATE TABLE IF NOT EXISTS route(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, rule TEXT, sender TEXT);
       CREATE INDEX IF NOT EXISTS route_lane ON route(lane);
-      CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, src INTEGER REFERENCES src ON DELETE CASCADE, ts TEXT, ms INTEGER,
-        lane TEXT, thread TEXT, event TEXT, kind TEXT, text TEXT, refs TEXT, record TEXT, settles TEXT, handoff TEXT, msg TEXT);
+      CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, src INTEGER REFERENCES src ON DELETE CASCADE,
+        start INTEGER, bytes INTEGER, ms INTEGER, lane TEXT, event TEXT, kind TEXT, record TEXT, settles TEXT, handoff TEXT, msg TEXT, promise TEXT);
       CREATE INDEX IF NOT EXISTS ledger_kind_ms ON ledger(kind,ms);
       CREATE INDEX IF NOT EXISTS ledger_ms ON ledger(ms);
       CREATE INDEX IF NOT EXISTS ledger_event ON ledger(event,lane);
       CREATE INDEX IF NOT EXISTS ledger_record ON ledger(record) WHERE record IS NOT NULL;
       CREATE INDEX IF NOT EXISTS ledger_settles ON ledger(settles) WHERE settles IS NOT NULL;
       CREATE INDEX IF NOT EXISTS ledger_handoff ON ledger(handoff) WHERE handoff IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS ledger_promises ON ledger(lane,kind) WHERE lane='main' AND (kind='commitment' OR kind='action');
+      CREATE INDEX IF NOT EXISTS ledger_promises ON ledger(promise,id DESC) WHERE promise IS NOT NULL;
       CREATE INDEX IF NOT EXISTS ledger_msg ON ledger(msg) WHERE msg IS NOT NULL;
-      CREATE VIEW IF NOT EXISTS folded AS SELECT l.id,l.ts,l.ms,l.lane,l.thread,l.event,l.kind,
-        COALESCE(s.text,l.text) AS text,
-        CASE WHEN s.id IS NULL THEN l.refs ELSE json_set(COALESCE(s.refs,'{}'),'$.record',l.record,'$.settled_at',s.ts) END AS refs
+      CREATE VIEW IF NOT EXISTS folded AS SELECT l.id,l.ms,l.kind,l.src,l.start,l.bytes,
+        s.src AS settledSrc,s.start AS settledStart,s.bytes AS settledBytes
         FROM ledger l LEFT JOIN ledger s ON l.record IS NOT NULL AND s.id =
           (SELECT MAX(x.id) FROM ledger x WHERE x.settles=l.record AND x.id>l.id AND x.id <
             COALESCE((SELECT MIN(y.id) FROM ledger y WHERE y.record=l.record AND y.id>l.id),9223372036854775807))
         WHERE l.settles IS NULL OR NOT EXISTS(SELECT 1 FROM ledger p WHERE p.record=l.settles AND p.id<l.id);
-    `)
+      `)
+    })
   }
+  hasLedger() { return !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
   close() { this.db.close() }
 
-  private record(name: JournalName, src: number, text: string) {
+  private record(name: JournalName, src: number, text: string, start: number, bytes: number) {
     if (name === 'ledger') {
       const r = parseLedgerLine(text)
       if (!r) return
       const key = (v: unknown) => v == null ? null : String(v)
       const ms = Date.parse(r.ts)
-      this.db.query('INSERT INTO ledger(src,ts,ms,lane,thread,event,kind,text,refs,record,settles,handoff,msg) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
-        .run(src, r.ts, Number.isFinite(ms) ? ms : null, r.lane, key(r.thread), key(r.event), r.kind, r.text,
-          r.refs ? JSON.stringify(r.refs) : null, key(r.refs?.record), key(r.refs?.settles), key(r.refs?.handoff), key(r.refs?.btcc_msg_id)?.replace(/^mesh-/, '') ?? null)
+      const promise = r.lane !== 'main' ? null : r.kind === 'action' ? r.refs?.commitment_done
+        : r.kind === 'commitment' && r.refs?.from === 'main-tool' ? r.refs.id : null
+      this.db.query('INSERT INTO ledger(src,start,bytes,ms,lane,event,kind,record,settles,handoff,msg,promise) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(src, start, bytes, Number.isFinite(ms) ? ms : null, r.lane, key(r.event), r.kind, key(r.refs?.record),
+          key(r.refs?.settles), key(r.refs?.handoff), key(r.refs?.btcc_msg_id)?.replace(/^mesh-/, '') ?? null, typeof promise === 'string' ? promise : null)
       return
     }
     let r
@@ -93,7 +101,7 @@ export class LaneHistory {
       const id = src?.id ?? Number(this.db.query('INSERT INTO src(journal,ident,name) VALUES(?,?,?)').run(journal, key, name).lastInsertRowid)
       let end = src?.bytes ?? 0
       for (const line of journalLines(fd, end, st.size)) {
-        if (line.text) this.record(journal, id, line.text)
+        if (line.text) this.record(journal, id, line.text, line.start, line.next - line.start)
         end = line.next
       }
       this.db.query('UPDATE src SET bytes=?,size=?,mtime=?,tail=? WHERE id=?').run(end, st.size, st.mtimeMs, marker(fd, end), id)
@@ -119,25 +127,64 @@ export class LaneHistory {
   lastFresh(id: string) { return this.db.query<{ fresh: number }, [string]>("SELECT fresh FROM life WHERE lane=? AND kind='exit' ORDER BY rowid DESC LIMIT 1").get(id)?.fresh ?? 0 }
   closedAt(id: string) { return this.db.query<{ ts: string }, [string]>("SELECT ts FROM life WHERE lane=? AND kind!='exit' ORDER BY rowid DESC LIMIT 1").get(id)?.ts }
   opener(id: string) { return this.db.query<{ rule: string; sender: string }, [string]>('SELECT rule,sender FROM route WHERE lane=? ORDER BY rowid LIMIT 1').get(id) }
-  actions(event: string, lane: string) { return this.db.query<{ text: string }, [string, string]>(`SELECT text FROM ledger WHERE event=? AND lane=? AND kind IN ('action','commitment','notify','receipt','fyi') ORDER BY id`).all(event, lane) }
-  *messages(id: string, handoff = false) {
-    const where = handoff ? "handoff=? AND kind='escalation'" : "msg=? AND kind='action'"
-    for (const row of this.db.query<StoredRow, [string]>(`SELECT ${fields} FROM ledger WHERE ${where} ORDER BY id DESC`).iterate(id)) yield unpack(row)
+  // Hold at most one source descriptor per iterator. A roll updates src.name
+  // without rewriting the ledger offsets. Read only rows selected by SQLite.
+  private *rows(sql: string, args: (string | number)[]): Generator<LedgerRec> {
+    const stmt = this.db.prepare<Hit, (string | number)[]>(sql)
+    let fd: number | undefined, source: number | undefined
+    const read = (src: number, start: number, bytes: number) => {
+      if (source !== src) {
+        if (fd !== undefined) { closeSync(fd); fd = undefined }
+        const file = this.db.query<{ name: string; ident: string }, [number]>('SELECT name,ident FROM src WHERE id=?').get(src)
+        if (!file || basename(file.name) !== file.name) throw Error('unknown ledger segment')
+        fd = openSync(join(this.dir, file.name), 'r')
+        const st = fstatSync(fd)
+        if (file.ident !== st.dev + ':' + st.ino) throw Error('ledger segment changed during lookup')
+        source = src
+      }
+      const data = Buffer.allocUnsafe(bytes)
+      for (let pos = 0; pos < bytes;) {
+        const n = readSync(fd!, data, pos, bytes - pos, start + pos)
+        if (!n) throw Error('short ledger record')
+        pos += n
+      }
+      const row = parseLedgerLine(data.toString())
+      if (!row) throw Error('invalid ledger record')
+      return row
+    }
+    try {
+      for (const hit of stmt.iterate(...args)) {
+        const row = read(hit.src, hit.start, hit.bytes)
+        if (hit.settledSrc != null) {
+          const settlement = read(hit.settledSrc, hit.settledStart, hit.settledBytes)
+          row.text = settlement.text
+          row.refs = { ...settlement.refs, record: String(row.refs.record), settled_at: settlement.ts }
+        }
+        yield row
+      }
+    } finally {
+      stmt.finalize()
+      if (fd !== undefined) closeSync(fd)
+    }
   }
-  // Watch needs only main-tool creations and completions. Filter in SQLite and
-  // keep the newest transition for each id, even across a rotation or restart.
+  actions(event: string, lane: string) {
+    return Array.from(this.rows(`SELECT ${location} FROM ledger WHERE event=? AND lane=? AND kind IN ('action','commitment','notify','receipt','fyi') ORDER BY id`,
+      [event, lane]), r => ({ text: r.text }))
+  }
+  messages(id: string, handoff = false) {
+    const where = handoff ? "handoff=? AND kind='escalation'" : "msg=? AND kind='action'"
+    return this.rows(`SELECT ${location} FROM ledger WHERE ${where} ORDER BY id DESC`, [id])
+  }
   promises() {
-    return this.db.query<StoredRow, []>(`SELECT ${fields} FROM (
-      SELECT *, row_number() OVER (PARTITION BY CASE kind WHEN 'action' THEN json_extract(refs,'$.commitment_done') ELSE json_extract(refs,'$.id') END ORDER BY id DESC) AS n
-      FROM ledger WHERE lane='main' AND ((kind='commitment' AND json_extract(refs,'$.from')='main-tool' AND json_type(refs,'$.id')='text')
-        OR (kind='action' AND json_type(refs,'$.commitment_done')='text')))
-      WHERE n=1 AND kind='commitment' ORDER BY id DESC`).all().map(unpack)
+    return [...this.rows(`SELECT ${location} FROM ledger WHERE id IN
+      (SELECT MAX(id) FROM ledger WHERE promise IS NOT NULL GROUP BY promise)
+      AND kind='commitment' ORDER BY id DESC`, [])]
   }
   lookup(): LedgerLookup {
-    const db = this.db
+    const db = this.db, read = this.rows.bind(this)
     return {
       counts() { return Object.fromEntries(db.query<{ kind: string; n: number }, []>('SELECT kind,count(*) AS n FROM folded GROUP BY kind').all().map(r => [r.kind, r.n])) },
-      handoff: id => db.query<{ text: string }, [string]>("SELECT text FROM ledger WHERE handoff=? AND kind='escalation' ORDER BY id").all(id).map(r => r.text),
+      handoff: id => Array.from(read(`SELECT ${location} FROM ledger WHERE handoff=? AND kind='escalation' ORDER BY id`, [id]), r => r.text),
       search(kind, since, limit, { match, told, summary } = {}) {
         const conditions: string[] = [], args: (string | number)[] = []
         if (kind) { conditions.push('kind=?'); args.push(kind) }
@@ -145,23 +192,22 @@ export class LaneHistory {
         const where = conditions.length ? ' WHERE ' + conditions.join(' AND ') : ''
         const rows: LedgerRec[] = []
         let total = 0
-        const extra = summary ? ", json_extract(refs,'$.summary_item') AS summary_item" : ''
-        const select = `SELECT ${fields}${extra} FROM folded${where} ORDER BY id DESC`
+        const select = `SELECT ${location},settledSrc,settledStart,settledBytes FROM folded${where} ORDER BY id DESC`
         if (match || told || summary) {
           // Prefer the actual batch item over mentions, even when it predates the newest page.
           let exact = false
-          for (const raw of db.query<StoredRow & { summary_item?: string }, (string | number)[]>(select).iterate(...args)) {
+          for (const raw of read(select, args)) {
             if (told && !/^(reply_agent|send_to_agent)\s*→/.test(raw.text)) continue
-            if (match && !match(`${raw.text} ${raw.lane} ${raw.thread ?? ''} ${raw.refs ?? ''}`)) continue
-            if (summary && raw.summary_item === summary) {
+            if (match && !match(`${raw.text} ${raw.lane} ${raw.thread ?? ''} ${raw.refs ? JSON.stringify(raw.refs) : ''}`)) continue
+            if (summary && raw.refs?.summary_item === summary) {
               if (!exact) { rows.length = total = 0; exact = true }
             } else if (exact) continue
             total++
-            if (rows.length < limit) rows.push(unpack(raw))
+            if (rows.length < limit) rows.push(raw)
           }
         } else {
           total = db.query<{ n: number }, (string | number)[]>('SELECT count(*) AS n FROM folded' + where).get(...args)!.n
-          rows.push(...db.query<StoredRow, (string | number)[]>(select + ' LIMIT ?').all(...args, limit).map(unpack))
+          rows.push(...read(select + ' LIMIT ?', [...args, limit]))
         }
         return { total, rows: rows.reverse() }
       },
@@ -171,7 +217,7 @@ export class LaneHistory {
 
 let current: LaneHistory | undefined
 export function laneHistory(dir: string): LaneHistory {
-  if (current?.dir !== dir) { current?.close(); current = new LaneHistory(dir) }
+  if (current?.dir !== dir) { current?.close(); current = undefined; current = new LaneHistory(dir) }
   return current
 }
 
@@ -179,14 +225,21 @@ export function laneHistory(dir: string): LaneHistory {
  * the initial parser/JIT/allocator high-water, then reuse its durable cursors.
  * Steady-state writes and all reads stay in the daemon. */
 export function prepareLaneHistory(dir: string): void {
-  const cold = !existsSync(join(dir, 'journal-index.sqlite'))
-  const large = cold && journalNames.some(name =>
-    journalFiles(join(dir, name + '.jsonl')).some(path => (stat(path)?.size ?? 0) >= 8 * 1024 * 1024))
-  if (large) {
-    const result = Bun.spawnSync([process.execPath, '--no-env-file', import.meta.path, dir], { stdout: 'ignore', stderr: 'pipe' })
-    if (!result.success) console.warn('lane journal bootstrap exited %s, resuming from its committed index cursor', result.exitCode)
+  const history = laneHistory(dir)
+  try {
+    const large = !history.hasLedger() && journalNames.some(name =>
+      journalFiles(join(dir, name + '.jsonl')).some(path => (stat(path)?.size ?? 0) >= 8 * 1024 * 1024))
+    if (large) {
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', import.meta.path, dir], { stdout: 'ignore', stderr: 'pipe' })
+      if (!result.success) console.warn('lane journal bootstrap exited %s, resuming from its committed index cursor', result.exitCode)
+    }
+    for (const name of journalNames) history.sync(name)
+  } catch (e) {
+    history.close()
+    current = undefined
+    setAsideIndex(join(dir, 'journal-index.sqlite'), e)
+    for (const name of journalNames) laneHistory(dir).sync(name)
   }
-  for (const name of journalNames) laneHistory(dir).sync(name)
 }
 
 if (import.meta.main) {

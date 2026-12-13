@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path'
 
 const [checkout, input, destination, agent, ...options] = process.argv.slice(2)
 const osOnly = options.includes('--os-only')
+const wake = process.env.LANES_WAKE_DECIDE === '*'
 const minutes = Number(options.find(o => o.startsWith('--minutes='))?.slice('--minutes='.length) ?? 15)
 const knownOptions = options.every(o => o === '--os-only' || /^--minutes=\d+$/.test(o))
 if (!checkout || !input || !destination || !agent || !knownOptions || !Number.isSafeInteger(minutes * 6) || minutes < 1)
@@ -12,7 +13,7 @@ const root = join(realpathSync(dirname(resolve(destination))), basename(destinat
 const source = realpathSync(input), plugin = realpathSync(checkout), steps = minutes * 6
 if (root === source || root.startsWith(source + sep)) throw Error('choose an output directory outside the input')
 mkdirSync(root, { mode: 0o700 })
-const forbidden = (name: string) => ['.env', '.secrets', 'auth.json', 'mesh-credential'].includes(name) || name.endsWith('.credential')
+const forbidden = (name: string) => ['.env', '.secrets', 'auth.json', 'mesh-credential', '.telegram-state'].includes(name) || name.endsWith('.credential')
 const fakeLane = join(root, 'fake-lane.sh')
 writeFileSync(fakeLane, `#!/bin/sh
 echo '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10,"output_tokens":2},"content":[{"type":"text","text":"ok"}]}}'
@@ -36,6 +37,7 @@ const api = startBotApiMock()
 const d = await startTgDaemon(api, root, 1828, {
   TEST_MAIN_PID: String(process.pid), LANES_CLAUDE_BIN: fakeLane, PROBE_DIR: root, MEM_HISTORY_OS_ONLY: osOnly ? '1' : '0',
   LANES_AGENT: agent, AGENT_INBOX_SELF: agent, ONSEN_BASE: 'http://127.0.0.1:1/api/onsen', FLEET_CORE_BASE: 'http://127.0.0.1:1', GENESIS_LOGOS_URL: '',
+  TELEGRAM_STATE_DIR: join(root, 'test-state'), ONSEN_CREDENTIAL_FILE: join(root, 'absent'), ONSEN_RECORD: '1',
   HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1', LANES_WAKE_DECIDE: process.env.LANES_WAKE_DECIDE ?? '', TYPESAFE_KEY_FILE: join(root, 'unused'),
 }, undefined, join(import.meta.dir, 'mem-history-profile.ts'))
 const id = Number(readFileSync(join(root, 'pid'), 'utf8')), token = readFileSync(join(root, 'tok', String(d.port)), 'utf8').trim()
@@ -80,8 +82,10 @@ try {
     await hook('PreToolUse', { prompt_id, tool_name: 'Read', tool_input: { file_path: 'README.md' } })
     // The local acknowledgement writes an action through the normal ledger
     // producer. The fixture has no transport to the recipient.
+    // One new mail exercises the keyed-thread sink. Replies alone don't open a thread.
+    const mail = wake && i === 0 ? { msgId: 'mail-9000000001' } : { reply_to: 1, msgId: 'probe-' + i }
     const ack = await post('outbound', { owner: 'main', thread: 'mem-history-traffic', to: 'fixture-peer',
-      line: 'mail', reply_to: 1, msgId: 'probe-' + i, text: 'probe ledger row ' + i, delivered: false, no_reply: true })
+      line: 'mail', ...mail, text: 'probe ledger row ' + i, delivered: false, no_reply: true })
     if (!ack.ok) throw Error('ledger writer did not acknowledge the row')
     counts.ledger++
     if (i % 12 === 0) {
@@ -106,5 +110,10 @@ try {
       counts.queries !== Math.ceil(steps / 12) || counts.closed !== Math.ceil(steps / 30)) {
     throw Error('traffic mismatch: ' + JSON.stringify(counts))
   }
-  console.log(JSON.stringify(counts))
+  if (wake) {
+    const spool = readFileSync(join(d.stateDir, 'onsen', 'spool.jsonl'), 'utf8')
+    const threadEvents = spool.split('\n').filter(s => s && JSON.parse(s).k === 't').length
+    if (!threadEvents) throw Error('no local Onsen thread events recorded')
+    console.log(JSON.stringify({ ...counts, threadEvents }))
+  } else console.log(JSON.stringify(counts))
 } finally { await d.stop(); api.stop() }
