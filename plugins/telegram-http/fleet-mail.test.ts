@@ -18,6 +18,23 @@ const tool = (name: string, args: any = {}) => rpc('tools/call', { name, argumen
 const out = (r: any) => r.result.content[0].text as string
 
 describe('fleet MCP server', () => {
+  test('mail body deadline reaches the mailbox when earlier or missing, preserving an earlier field and quoted examples', async () => {
+    const { d, btccCalls } = deps()
+    const start = Date.now()
+    const send = (body: string, deadline?: string) => handleFleetRpc(tool('send_mail', { to: 'eve', title: 'by 00:00', body, deadline }), d)
+    await send('20 分鐘內交稿', '6')
+    await send('within 1h')
+    await send('within 1h', '0.25')
+    await send('> within 1h\n「20 分鐘內」')
+    const end = Date.now()
+    for (const [index, minutes] of [[0, 20], [1, 60]] as const) {
+      const due = Date.parse(btccCalls[index].body.deadline)
+      expect(due).toBeGreaterThanOrEqual(start + minutes * 60_000)
+      expect(due).toBeLessThanOrEqual(end + minutes * 60_000)
+    }
+    expect(btccCalls[2].body.deadline).toBe(0.25)
+    expect(btccCalls[3].body.deadline).toBeUndefined()
+  })
   test('instructions are the main text, verbatim, and fit the 2048-char budget', async () => {
     const r = await handleFleetRpc(rpc('initialize', { protocolVersion: '2025-06-18' }), deps().d)
     expect(r.result.instructions).toBe(FLEET_TEXT)

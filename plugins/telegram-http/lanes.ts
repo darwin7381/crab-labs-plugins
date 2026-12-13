@@ -60,7 +60,7 @@ import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previ
   type ThreadState, type ThreadView } from './lanes-threads.ts'
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import { cardNeedsNoReply, type DecisionDelivery } from './mail-events.ts'
-import { mailReadTime } from './mail-deadline.ts'
+import { deadlineMs, mailReadTime } from './mail-deadline.ts'
 import { asksForNoReply, peerReply, replyReason, type PeerReply } from './peer-reply.ts'
 import { FLEET_TOOLS, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
@@ -4150,7 +4150,7 @@ type RunTok = { runId: string; lane: string; evId: string; closers: string[]; cr
   /** WO-144 point 8: the mails this mail-lane run listed or opened (id → what it saw); the gate's Jev verdict per subject (`mail:<id>` or `event`; one call
    *  each, failures included) */
   mailRouted?: Record<number, string>
-  mailSeen?: Record<number, { text: string; from: string; opened: boolean; n: number }>; sameMatter?: Record<string, Promise<SameMatterVerdict>>
+  mailSeen?: Record<number, { text: string; from: string; opened: boolean; n: number; read_by?: string }>; sameMatter?: Record<string, Promise<SameMatterVerdict>>
   /** WO-144 point 8 (retest t2): the subjects the gate refused in this run (`mail:<id>` / `event`); a mail-lane run with one hands over without opening a mail */
   sameRefused?: string[]
   /** WO-148 (item 2): the refusals of this run that hold until their condition is met; this run asked Joey to decide (ask_joey / needs_you, accepted) / its
@@ -7331,6 +7331,11 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const owner = name === 'mailbox_open' && r.mail ? await routeOpenedMail(r.mail) : null
       if (name === 'mailbox_list' || name === 'mailbox_open') noteMailSeen(tok, name, a, String(r.text ?? ''))   // WO-144 point 8: the gate's subject
       if (name === 'mailbox_open') {
+        const seen = tok.mailSeen?.[mailId]
+        if (seen && r.mail) {
+          const timing = mailReadTime(r.mail, Date.now())
+          if (timing.body_deadline) seen.read_by = timing.read_by
+        }
         tok.mailOpened = (tok.mailOpened ?? 0) + 1
         const e = events.get(tok.evId)             // an opened mail: the run owes Joey its one line (inbox text 「打開過信的回合…跟 Joey 說你讀了幾封、各怎麼處理」)
         if (e && !((e.obligations ?? []) as Ob[]).some(o => o.kind === 'joey')) events.add(tok.evId, { kind: 'joey', level: 'line' })
@@ -7356,13 +7361,16 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       // the lane wrote: the default 「沒把握：當它等得起」 must not leave a critical alert's matter in the mailbox for an hour
       const crit = deferDecisionsOn() && criticalRun(tok)
       const urgency: 'defer' | 'urgent' | undefined = deferDecisionsOn() ? (because || crit ? 'urgent' : 'defer') : undefined
-      const card = a.card && typeof a.card === 'object' ? a.card as Record<string, unknown> : null
+      let card = a.card && typeof a.card === 'object' ? a.card as Record<string, unknown> : null
+      const readBy = name === 'mailbox_card' && tok.mailSeen?.[Number(a.id)]?.read_by
+      if (card && readBy && !(deadlineMs(String(card.deadline ?? ''), Date.now()) <= Date.parse(readBy)))
+        card = { ...card, deadline: readBy }
       // WO-128 (Chiron 13:00Z, 三): the card always carries a deadline (its due wake is 15 minutes before it): the card's own; else the mail's; a mail without
       // one (a board notice: 「期限 —」): an hour from now, as a lane's own item. The agent-inbox daemon reads the mail (by=lane) and fills it (fleet-mail.ts).
       const noDeadline = card?.deadline == null || String(card.deadline).trim() === ''
       const args = name === 'decide_later'
         ? { title: a.title, card: a.card, ...(a.deadline != null && a.deadline !== '' ? { deadline: a.deadline } : {}), thread: lane.thread, ref: tok.evId }
-        : { id: a.id, card: a.card, thread: lane.thread, ...(deferDecisionsOn() && noDeadline ? { default_deadline_h: CARD_DEFAULT_DEADLINE_H } : {}) }
+        : { id: a.id, card: card ?? a.card, thread: lane.thread, ...(deferDecisionsOn() && noDeadline ? { default_deadline_h: CARD_DEFAULT_DEADLINE_H } : {}) }
       const r = mailToolHook ? await mailToolHook({ name, args, lane: lane.id }) : await inboxPost('/lanes/mail-tool', { name, args, lane: lane.id })
       if (!r) throw new Error('the agent-inbox daemon did not answer: nothing was put in the mailbox. Try again, or hand the step to the main with handoff_main.')
       if (r.isError) throw new Error(String(r.text ?? `${name}: the mailbox refused it`))
