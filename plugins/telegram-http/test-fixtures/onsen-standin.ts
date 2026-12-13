@@ -5,12 +5,15 @@
 // WO-193 (Onsen 0.33.0, for WO-194): a message written `deliver: true` (direction in) puts one person_message item (dedupe pm:<id>) in the writer's
 // inbox (GET /inbox long poll, POST /inbox/ack, as onsen5); a person's edit event (POST /events kind edit) of such a message puts a person_edit
 // (pe:<event id>); say() puts a page message (via web). The payload is onsen_person.py's.
+import type { WakeItem } from '../onsen-wake.ts'
+
 export type Who = string
 export type Msg = { id: number; who: Who; item: any; at: number; path: '/messages' | '/messages/batch'; aliases: string[]; files: string[]
   delivery: null | { state: 'pending' | 'sent' | 'failed'; delivered_at?: string; failed_at?: string; error?: string } }
 export type Seen = { who: Who; method: string; path: string; body: any; headers: Record<string, string>; at: number }
 export type OnsenStandin = {
   port: number; msgs: Msg[]; seen: Seen[]; files: Map<string, { id: string; bytes: Uint8Array; at: number }>
+  wakes: Array<{ who: Who; id: number; item: WakeItem }>
   /** WO-193: each credential's inbox (the agent-inbox daemon of the same credential pulls it) */
   inbox: Array<{ who: Who; seq: number; kind: string; sender: string; payload: any; dedupe: string; acked: boolean; at: number }>
   /** WO-193: a page message (via web) for the agent of `who` */
@@ -23,6 +26,7 @@ export type OnsenStandin = {
   st: { version: Record<Who, string>; a500: Record<Who, boolean>; aDelayMs: number; bridge: Record<Who, { on: boolean; delayMs: number; next: number }>
     /** WO-197 (defect 3): a delay before a stored file is served (GET /v1/files/<id>: a large photo) */
     fileDelayMs?: number
+    afterWake?: (items: WakeItem[]) => Promise<void>
     afterEdit?: () => Promise<void>
     duringInboxPoll?: () => Promise<void>
     /** a status POST /v1/actions (a create) answers with for that credential (Onsen refuses to make the Action) */
@@ -56,6 +60,7 @@ export type OnsenStandin = {
 
 export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenStandin {
   const msgs: Msg[] = [], seen: Seen[] = []
+  const wakes: OnsenStandin['wakes'] = []
   const files = new Map<string, { id: string; bytes: Uint8Array; at: number }>()
   const inbox: OnsenStandin['inbox'] = []
   const put = (who: Who, kind: string, payload: any, dedupe: string): number => {
@@ -302,7 +307,19 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
     }
     const gm = path.match(/^\/messages\/(\d+)$/)
     if (gm) { const m = msgs.find(x => x.id === Number(gm[1])); return m ? Response.json(full(m)) : Response.json({ detail: 'no message' }, { status: 404 }) }
-    if (path === '/deliveries/batch' || path === '/status/batch' || path === '/wake/batch' || path === '/threads/events') return Response.json({ results: (body?.items ?? body?.events ?? []).map(() => ({ id: next++, duplicate: false })) })
+    if (path === '/wake/batch') {
+      const items: WakeItem[] = body.items
+      const results = items.map(item => {
+        const stored = wakes.find(w => w.who === who && w.item.idem_key === item.idem_key)
+        if (stored) return { id: stored.id, duplicate: true }
+        const id = next++
+        wakes.push({ who, id, item })
+        return { id, duplicate: false }
+      })
+      await st.afterWake?.(items)
+      return Response.json({ results })
+    }
+    if (path === '/deliveries/batch' || path === '/status/batch' || path === '/threads/events') return Response.json({ results: (body?.items ?? body?.events ?? []).map(() => ({ id: next++, duplicate: false })) })
     if (path === '/events') {
       const eid = next++
       const t = body?.kind === 'edit' ? msgs.find(x => x.who === who && String(x.item.chat) === String(body.chat) && x.aliases.includes(String(body.target_client_msg_id))) : undefined
@@ -330,7 +347,7 @@ export function startOnsenStandin(creds: Record<string, Who>, port = 0): OnsenSt
     return Response.json({ error: 'no route' }, { status: 404 })
   } })
   return {
-    port: server.port!, msgs, seen, files, st, inbox, put, connector, actions, acalls, commands, threads, lines, calls,
+    port: server.port!, msgs, seen, wakes, files, st, inbox, put, connector, actions, acalls, commands, threads, lines, calls,
     mapThread: (thread, client_thread) => { const t = threads.find(x => x.thread === thread); if (t) t.client_thread = client_thread },
     press: (id, option, by = 'joey') => {
       const a = actions.get(id)!

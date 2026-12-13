@@ -11,7 +11,13 @@ import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdi
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createServer } from 'http'
-import { decisionEvent, dueEvent } from './mail-events.ts'
+import { MailEvents, decisionEvent, dueEvent } from './mail-events.ts'
+import { OnsenClient } from './onsen-client.ts'
+import { OnsenInbox, OnsenPuller } from './onsen-inbox.ts'
+import { TakeMode } from './onsen-take.ts'
+import { Claims } from './onsen-claims.ts'
+import { ItemReceiver } from './onsen-receive.ts'
+import { fakeItems } from './test-fixtures/onsen-items.ts'
 process.env.LANES_FLOOD_CONTROL = '0'
 process.env.LANES_DEFER_DECISIONS = '0'                                     // WO-128 (1.39.0): these tests pin 1.38's behaviour (every card wakes the main); lanes-wo128 tests the switch on
 // the tg daemon's own HTTP routes, for the agent-inbox side's calls into it (/lanes/mail-checked)
@@ -24,7 +30,7 @@ delete process.env.LANES_TG_PORT
 Lref = L
 const B = await import('./lanes-boundary.ts')
 const { mainContext } = await import('./lanes-main.ts')
-const { LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL } = await import('./fleet-mail.ts')
+const { LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, callTool } = await import('./fleet-mail.ts')
 
 const ws = mkdtempSync(join(tmpdir(), 'lanes-wo127-ws-'))
 const dir = join(ws, '.lanes'); mkdirSync(dir)
@@ -149,19 +155,50 @@ function settle(...ids: string[]): void {
   for (const id of ids) { if (!E().get(id)) continue; E().set(id, o => o.kind === 'main' && o.state === 'open', { state: 'met', by: 'test' }); E().set(id, o => ['joey', 'peer', 'receipt'].includes(o.kind) && (o.state === 'handed' || o.state === 'open'), { state: 'met', by: 'test' }) }
 }
 /** a reflex lane that asks the main to decide (decide_later), and its run ended; returns the run and the mail id */
-async function asked(text = 'api-gw 5xx 一直高，可以重啟嗎？'): Promise<{ r: Run; m: number; out: string }> {
+async function asked(text = 'api-gw 5xx 一直高，可以重啟嗎？', bind?: (r: Run) => Promise<object>): Promise<{ r: Run; m: number; out: string }> {
   const r = await start(peer(text))
   const out = await call(r, 'decide_later', { title: 'api-gw 要不要重啟', card: CARD })
   const m = Number(out.match(/#(\d+)/)![1])
-  await call(r, 'receipt', { outcome: 'done', happened: 'Eve 問能不能重啟', did: '查了 5xx，放進主線信箱等決定', promised: '無', needs_main: `#${m} 要不要重啟` })
+  await call(r, 'receipt', { ...await bind?.(r), outcome: 'done', happened: 'Eve 問能不能重啟', did: '查了 5xx，放進主線信箱等決定', promised: '無', needs_main: `#${m} 要不要重啟` })
   await end(r)
   return { r, m, out }
 }
 
+// Both daemons learn the mode from the same member through their normal HTTP probes.
+async function withMemberMode(take: boolean, run: (puller: OnsenPuller, itemCreates: () => Promise<number>, boundCall: (r: Run) => Promise<object>) => Promise<void>) {
+  const f = fakeItems(), state = mkdtempSync(join(tmp, 'member-'))
+  const client = new OnsenClient({ dir: state, agent: 'adam', base: f.base, record: true, credential: () => 'test-member', log: () => {} })
+  const req = client.request.bind(client)
+  const mode = new TakeMode('adam', req, () => {}, () => {})
+  const claims = new Claims(join(state, 'claims.json'), client, () => {}, () => {})
+  const puller = new OnsenPuller({ req, base: f.base, inbox: new OnsenInbox({ file: join(state, 'inbox.json') }),
+    host: 'fixture', waitS: 0, log: () => {}, deliver: async () => 'delivered' })
+  try {
+    f.mode(take ? 200 : 409)
+    const receiver = new ItemReceiver(mode, claims, () => {})
+    L.useItemReceiver(take ? receiver : undefined, client)
+    if (take) await mode.probe()
+    await puller.once()
+    expect([mode.canReceive, puller.pausedForTake]).toEqual([take, take])
+    await run(puller, async () => {
+      await client.syncNow(true)
+      return f.calls.filter(c => c.path === mode.path && c.key !== null).length
+    }, async r => {
+      if (!take) return {}
+      const call = String(500 + f.rows.size)
+      const item = f.add('peer-' + call, 'call', { call_id: call })
+      f.scheduleCalls.set(call, { id: call, run: '', result: null })
+      await receiver.receive([{ onsen_item_id: item.id, onsen_version: item.version, kind: 'call', from: 'eve' }])
+      claims.bind(item.id, r.lane, r.tok.runId)
+      return { call_id: call }
+    })
+  } finally { L.useItemReceiver(undefined); mode.stop(); claims.stop(); client.stop(); f.stop() }
+}
+
 // ------------------------------------------------------------------ 1-3: the decision comes back, the lane finishes, Joey gets one line
-test('WO-127 #1 照建議: decide_later wakes the main with the card; mailbox_decide → the same thread\'s lane resumes and finishes; one line to Joey, the system\'s words in front; the main owes nothing and its Stop check is not held', async () => {
+test.each([false, true])('WO-127 #1 照建議 (take=%s): decide_later wakes the main with the card; mailbox_decide → the same thread\'s lane resumes and finishes; one line to Joey, the system\'s words in front; the main owes nothing and its Stop check is not held', take => withMemberMode(take, async (puller, itemCreates, boundCall) => {
   const before = sent.length
-  const { r, m, out } = await asked()
+  const { r, m, out } = await asked(undefined, boundCall)
   expect(out).toContain(`放進主線的信箱了（#${m}`); expect(out).toContain('The main was woken with your card')
   expect(mailCalls.find(c => c.name === 'decide_later' && c.args.ref === r.id)).toMatchObject({ lane: r.lane, args: { thread: L.__lanesState().lanes[r.lane].thread, ref: r.id, card: CARD } })
   // item 1: handed to the main as handoff_main hands it (the main is woken now: an owed M1 item), the card in it
@@ -174,19 +211,31 @@ test('WO-127 #1 照建議: decide_later wakes the main with the card; mailbox_de
   // the main's turn takes it and decides
   const mt = await mainTurnWith([r.id])
   try {
-    const runs = runsOf().length
-    const d = await L.routeEvent(decided(m, 'as_recommended'))
-    expect(d).toMatchObject({ rule: 'mail-decision', target: 'lane', lane: r.lane })                   // the same lane, resumed
+    const runs = runsOf().length, beforeDecision = await itemCreates()
+    const mail = new MailEvents({ file: join(tmp, 'mail-decisions'), pausedForTake: () => puller.pausedForTake, log: () => {},
+      send: async ev => {
+        const d = await L.routeEvent(ev as any)
+        expect(d).toMatchObject({ rule: 'mail-decision', target: 'lane', lane: r.lane })
+        return d.target === 'lane'
+      } })
+    const answer = await callTool('mailbox_decide', { id: m, decision: 'as_recommended' }, {
+      btcc: async (method, path, body) => {
+        expect([method, path]).toEqual(['POST', '/api/mesh/mail/' + m + '/decide'])
+        return { status: 200, json: { ...box.get(m), ...body as object } }
+      }, mailEvent: d => mail.emit(decisionEvent(d)), call: async () => '', core: async () => { throw Error('unexpected call') }
+    })
+    expect(answer!.content[0]!.text).toContain('已交給 ' + r.lane)                   // the same lane, resumed
     expect(L.__events().mainObs(r.id)).toEqual([])                                                  // the main owes nothing for it any more
     expect((await stopCheck(mt)).block).toBeUndefined()                                             // and its Stop check holds nothing
-    const dr = await runOf(r.lane, runs, d.lane ? `mail-decision-${m}` : '')
+    const dr = await runOf(r.lane, runs, `mail-decision-${m}`)
     expect(dr.argv).toContain('--resume')
+    expect(await itemCreates()).toBe(beforeDecision)
     expect(dr.prompt).toContain('主線回了決定：照建議。'); expect(dr.prompt).toContain(`信 #${m}`); expect(dr.prompt).toContain('要你決定：要不要現在重啟 api-gw')
     expect(dr.prompt).toContain('說好之後：重啟 api-gw、看 5 分鐘、回 Eve')
     expect(dr.prompt).toContain(B.BOUNDARY_DECISION_SENTENCE)                                         // item 8: the card's sentence rides every run
     expect(await call(dr, 'reply_agent', { to: 'eve', title: 'api-gw 重啟了', ask: '收下就好', text: 'api-gw 已重啟，5xx 回到 0.1%', no_reply: true })).toContain('sent to eve')
     expect(await call(dr, 'notify_joey', { outcome: 'changed', text: 'api-gw 已重啟，5xx 回到 0.1%，Eve 已回覆' })).toContain('sent to Joey')
-    await call(dr, 'receipt', { outcome: 'done', happened: '主線照建議', did: '重啟 api-gw', promised: '無', needs_main: '無' })
+    await call(dr, 'receipt', { ...await boundCall(dr), outcome: 'done', happened: '主線照建議', did: '重啟 api-gw', promised: '無', needs_main: '無' })
     expect(await end(dr)).toMatchObject({ decision: 'as_recommended', decision_mail_id: m, decision_outcome: 'done' })
     const lines = sent.slice(before).map(s => s.text)
     expect(lines.length).toBe(1)                                                                    // #10: Joey, one message for the matter
@@ -197,7 +246,7 @@ test('WO-127 #1 照建議: decide_later wakes the main with the card; mailbox_de
     expect(await until(() => mailCalls.some(c => c.name === 'mailbox_check' && c.args.id === m))).toBe(true)   // the decided lane item is checked off for the lane
     expect(handoffs()).not.toContain(`信箱 #${m}`)
   } finally { await mt.stop() }
-}, 40000)
+}), 40000)
 
 test('WO-127 #2 改成… (and #7 of the ticket\'s items): the note reaches the lane; its line says what the main changed it to; WO-125\'s 〔系統〕 line still rides it', async () => {
   const before = sent.length

@@ -163,7 +163,7 @@ export class OnsenIds {
   get size(): { conversations: number; messages: number } { return { conversations: this.conv.size, messages: this.msg.size } }
 }
 
-export type Said = { onsenId: string | null; conversationId: string; ids: string[]; held: boolean; why?: string }
+export type Said = { onsenId: string | null; conversationId: string; replyToMessageId?: string; ids: string[]; held: boolean; why?: string }
 
 export function receiptText(r: Said): string {
   if (r.onsenId == null) return 'Onsen 已接受這則訊息，未回傳訊息編號；請勿重送。'
@@ -221,11 +221,14 @@ export class ConnectorSay {
     if (d.duplicate) this.stats.duplicates++; else this.stats.written++
     if (d.message_id == null && d.id == null) {
       warnWrite(this.o.log, 'POST', '/v1/messages', { chat: a.chat }, `HTTP ${r!.status} accepted without a message id`)
-      return { onsenId: null, conversationId: conv, ids: [], held: false }
+      return { onsenId: null, conversationId: conv, ...(reply != null ? { replyToMessageId: reply } : {}), ids: [], held: false }
     }
     const id = String(d.message_id ?? d.id)
-    if (d.delivery === 'sent') { this.stats.direct++; return { onsenId: id, conversationId: conv, ids: [], held: false } }   // nothing draws it
-    return this.waitReport(id, conv, a.chat)
+    let said: Said
+    if (d.delivery === 'sent') { this.stats.direct++; said = { onsenId: id, conversationId: conv, ids: [], held: false } }   // nothing draws it
+    else said = await this.waitReport(id, conv, a.chat)
+    if (reply != null) said.replyToMessageId = reply
+    return said
   }
 
   /** the bridge's report: GET /messages/<id> until delivery leaves pending (WAIT_MS at most) */

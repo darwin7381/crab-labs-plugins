@@ -2,7 +2,7 @@
 // PUT /v1/calls/<id>/state through the spool. Here: the rules (CallFacts), which items are Calls (lanes.ts callRefOf: the call id the pulled item
 // carries, Onsen 0.24.1), and the spool (onsen-client.ts: in order, a refused step not retried, Onsen down retried).
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CALL_LEDGER_RESULT, CallFacts } from './onsen-status.ts'
@@ -19,6 +19,33 @@ function facts(t = { ms: Date.parse('2026-11-26T04:00:00.000Z') }) {
 }
 
 describe('CallFacts: the moments, only forward', () => {
+  test('C2 checks the current mode even for a scheduled end queued before activation', async () => {
+    const lines: CallStateLine[] = [], takeMode = { active: false }
+    const waits: string[] = []
+    const f = new CallFacts({ takeMode, sink: line => lines.push(line), client: {
+      callFate: async idem => { waits.push(idem); return { fate: 'took', state: 'completed' } },
+      findRunCall: async () => ({ none: true }), getCall: async () => null,
+    } })
+    f.ended('prior-receipt', SCHED, 'main', 'completed', undefined, { outcome: 'ok' })
+    f.running('old', SCHED, 'main')
+    f.completeLater('old', SCHED, 'main', new Date().toISOString())
+    takeMode.active = true
+    expect(await f.receipt('prior-receipt', SCHED, 'main', 'completed', { outcome: 'ok' })).toMatchObject({ ok: false, fate: 'over' })
+    expect(waits).toEqual([])
+    f.flushLater()
+    f.routed('new', PEER, 'lane')
+    f.running('new', PEER, 'lane')
+    f.handedOver('new', PEER)
+    f.putBack('new', PEER, 'main')
+    f.ended('new', PEER, 'main', 'completed')
+    f.completeLater('take-late', SCHED, 'main', new Date().toISOString())
+    takeMode.active = false
+    f.flushLater()
+    expect(lines.map(l => [l.event, l.body.state])).toEqual([['prior-receipt', 'completed'], ['old', 'accepted'], ['old', 'running']])
+    f.routed('pull-again', PEER, 'main')
+    expect(lines.at(-1)).toMatchObject({ event: 'pull-again', body: { state: 'accepted' } })
+  })
+
   test('a lane: routed → accepted (its full id), its run → running, its end → completed with its summary; nothing twice', () => {
     const { f, states } = facts()
     f.routed('mesh-9001', PEER, 'lab-relay.reflex.25')
@@ -143,6 +170,63 @@ describe('the spool: PUT /v1/calls/<id>/state', () => {
     record: true, credential: () => CRED, log: (l, m) => logs.push(`${l} ${m}`), fetch: f, intervalMs: 3_600_000 })
   const line = (o: Partial<CallStateLine> & { state: CallStateLine['body']['state']; at?: string }): CallStateLine => ({ call_id: o.call_id ?? '1', kind: o.kind ?? 'peer_call',
     event: o.event ?? 'mesh-9001', idem: 'i', body: { state: o.state, session_id: o.body?.session_id ?? 'main', at: o.at ?? new Date().toISOString() } })
+  test.each([200, 202, 403, 404])('a pull result retains its original PUT semantics in pull mode (HTTP %i)', async status => {
+    const keys: (string | null)[] = []
+    const c = client((async (_url, init) => {
+      keys.push(new Headers(init?.headers).get('Idempotency-Key'))
+      return Response.json({}, { status })
+    }) as typeof fetch)
+    const end = line({ state: 'completed' })
+    end.body.result = { outcome: 'ok' }
+    c.recordCall(end)
+    await c.syncNow(true)
+    await new OnsenClient(c.cfg).syncNow(true)
+    expect(keys).toEqual([null])
+    expect(c.pendingBytes()).toBe(0)
+    expect(c.stats.rejected).toBe(Number(status >= 400))
+  })
+  test('first take lists every unread old FIFO row except status snapshots', () => {
+    const old = client(onsen().f)
+    const consumed = JSON.stringify({ k: 'e', r: { idem_key: 'already delivered' } }) + '\n'
+    const kinds = ['s', 'd', 'w', 'r', 't', 'blocked', 'e', 'm', 'l', 'u', 'a', 'ir', 'item', 'self', 'c']
+    const rows = kinds.map(k => JSON.stringify({ k, r: { idem_key: k, state: 'idle', body: {}, call_id: '42' } }))
+    rows.push(JSON.stringify({ k: 'c', takeResult: true, r: { call_id: '43', claim: {}, body: {} } }),
+      '{"k":"future","r":{}}', 'bad JSON', '{"k":"c","r":true}', '{"k":"e"')
+    const bytes = consumed + rows.join('\n')
+    writeFileSync(old.spool, bytes)
+    const cursor = JSON.stringify({ offset: Buffer.byteLength(consumed) })
+    writeFileSync(old.cursorFile, cursor)
+    const boot = new OnsenClient({ ...old.cfg, canSync: () => false })
+    const expected = [...kinds.slice(1), 'c', '未能辨識', '未能辨識', '未能辨識', '未能辨識']
+    expect(boot.legacyPending().map(row => row.split(' ')[2])).toEqual(expected)
+    expect(boot.legacyPending()).toContainEqual(expect.stringContaining('Call 43'))
+    expect(readFileSync(old.spool, 'utf8')).toBe(bytes)
+    expect(readFileSync(boot.cursorFile, 'utf8')).toBe(cursor)
+  })
+  test('first take inspects the FIFO and unbound schedule results without consuming either', async () => {
+    const o = onsen(), old = client(o.f)
+    old.recordCall(line({ state: 'failed', call_id: '417' }))
+    const receipt = { event: 'schedule', idem: 'legacy-804', call_id: null, run_id: '804',
+      body: { result: { outcome: 'ok', body: { format: 'markdown', text: 'old text' } } } }
+    const file = join(old.cfg.dir, 'scheduled-results.json')
+    // Older ledgers could mark a receipt archived without a confirmed direct PUT.
+    writeFileSync(file, JSON.stringify({ legacy: { receipt, archived: true } }))
+    let ready = false
+    const boot = new OnsenClient({ ...old.cfg, canSync: () => ready })
+    const before = [old.spool, file].map(f => readFileSync(f, 'utf8'))
+    expect(boot.legacyPending()).toEqual([expect.stringContaining('Call 417'), expect.stringContaining('run 804')])
+    await boot.syncNow(true)
+    expect(o.log).toEqual([])
+    expect([old.spool, file].map(f => readFileSync(f, 'utf8'))).toEqual(before)
+    writeFileSync(boot.cursorFile, JSON.stringify({ offset: Buffer.byteLength(before[0]!) }))
+    expect(boot.pendingBytes()).toBeGreaterThan(0)
+    writeFileSync(file, '{}')
+    expect(boot.pendingBytes()).toBe(0)
+    expect(boot.legacyPending()).toEqual([])
+    ready = true
+    await boot.syncNow(true)
+    expect(o.log).toEqual([])
+  })
   test('by its id: PUT with the body Onsen takes (state, session_id, result, at), in order', async () => {
     const o = onsen(), c = client(o.f)
     c.recordCall(line({ call_id: '344', state: 'accepted' })); c.recordCall(line({ call_id: '344', state: 'running' }))
@@ -198,6 +282,26 @@ describe('a receipt goes to Onsen only (Chiron 05:55Z): what Onsen said to the l
   const client = (f: typeof fetch, cred: string | null = CRED) => new OnsenClient({ dir: mkdtempSync(join(tmpdir(), 'onsen-calls-r-')), base: 'https://onsen.test/api/onsen',
     agent: 'lab-relay', record: true, credential: () => cred, log: () => {}, fetch: f, intervalMs: 3_600_000 })
   const said = { error: { code: 'invalid_transition', message: '呼叫已經是 failed，不能改成 completed' } }
+  test('a take result with no bound Item or Call remains pending across restart even when another Call references its run', async () => {
+    let available = false
+    const o = onsen({ list: () => available ? { status: 200, json: { items: [{ id: '350' }] } } : { status: 503 } })
+    const c = client(o.f)
+    const body = { result: { outcome: 'failed', steps: [{ step: 'Verify snapshot', done: false }],
+      body: { format: 'markdown' as const, text: 'No checksum.' } } }
+    // An older daemon left this on disk before it could look up the scheduler's Call.
+    writeFileSync(c.spool, JSON.stringify({ k: 'c', r: { run_id: '762', call_id: null, event: 'schedule', idem: 'call:run:762:result', body } }) + '\n')
+    await c.syncNow(true)
+    expect(c.pendingBytes()).toBeGreaterThan(0)
+    expect(o.log.filter(r => r.m === 'PUT')).toHaveLength(0)
+
+    available = true
+    const restarted = new OnsenClient(c.cfg)
+    await restarted.syncNow(true)
+    await restarted.syncNow(true)
+    expect(o.log.filter(r => r.m === 'PUT' || r.path.startsWith('/v1/calls'))).toEqual([])
+    expect(restarted.pendingBytes()).toBeGreaterThan(0)
+  })
+
   test('took: the PUT answered 2xx (Onsen\'s state); refused: a 4xx with Onsen\'s sentence; a fate is kept for a line asked about again', async () => {
     let put = (id: string, b: any) => ({ status: 200, json: { data: { id, state: b.state } } }) as { status: number; json: any }
     const o = onsen({ put: (id, b) => put(id, b) }), c = client(o.f)

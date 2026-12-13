@@ -37,6 +37,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DID = re.compile(r'\bdid="([^"]+)"')
+TASK_NOTICE = re.compile(r'<task-notification\b[^>]*>.*?</task-notification>', re.DOTALL)
 
 
 def token(port):
@@ -148,7 +149,13 @@ def main():
         body['diag'] = {'keys': sorted(p.keys()), 'claude_pid': pid, 'hook_parent': parent, 'entrypoint': os.environ.get('CLAUDE_CODE_ENTRYPOINT', ''),
                         'lane_id': os.environ.get('LANE_ID', ''), 'other': {k: str(v)[:120] for k, v in p.items() if k not in ('session_id', 'hook_event_name', 'cwd')}}
     if ev == 'UserPromptSubmit':
-        body['dids'] = DID.findall(str(p.get('prompt') or ''))
+        prompt = str(p.get('prompt') or '').lstrip()
+        body['dids'] = DID.findall(prompt)
+        notice = TASK_NOTICE.search(prompt)
+        if notice:
+            if notice.start() == 0:
+                body['source'] = 'task-notification'
+            body['channel_dids'] = DID.findall(TASK_NOTICE.sub('', prompt))
     if ev == 'PreToolUse' and p.get('tool_name') == 'Bash':   # the tool's own bound (M2's stuck rule): a Bash runs at most its timeout
         ti = p.get('tool_input') if isinstance(p.get('tool_input'), dict) else {}
         if not ti.get('run_in_background'):
@@ -224,8 +231,16 @@ def main():
         if deny:
             out({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': deny}})
     elif ev == 'Stop':
-        held = r.get('block') or aid('main-memory-gate.py', 'reason', p, r.get('turn') or {}, r.get('proposals') or [], bool(r.get('curator'))) \
-            or aid('main-answered-gate.py', 'reason', p, r.get('items') or [], r.get('outputs') or [], r.get('turn') or {}, r.get('context'))
+        held = r.get('block') or aid('main-memory-gate.py', 'reason', p, r.get('turn') or {}, r.get('proposals') or [], bool(r.get('curator')))
+        args = (p, r.get('items') or [], r.get('outputs') or [], r.get('turn') or {})
+        if r.get('item_stop') == 'check' and (not held or r.get('block')):
+            owed = aid('main-answered-gate.py', 'take_owed', *args)
+            if owed:
+                accepted = post({**body, 'phase': 'owed', 'owed_mids': owed['mids']}, 10).get('accepted')
+                if accepted or r.get('block'):
+                    held = '\n'.join(filter(None, [held, owed['reason']]))
+        elif not held and not r.get('item_stop'):
+            held = aid('main-answered-gate.py', 'reason', *args, r.get('context'))
         if held:
             # Older daemons run the Stop check again for every phase except final.
             post({'event': 'StopHeld', 'prompt_id': body['prompt_id'], 'session_id': body['session_id'], 'pid': body['pid']}, 1.2)

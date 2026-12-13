@@ -14,12 +14,22 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { programView } from './screen-status.ts'
 import { Journal } from './lanes-state.ts'
+import { sendToAgent, type FleetDeps } from './fleet-mail.ts'
+import { fakeItems } from './test-fixtures/onsen-items.ts'
+import { itemRef } from './onsen-items.ts'
+import { TakeMode } from './onsen-take.ts'
+import { ItemReceiver } from './onsen-receive.ts'
+import { Claims } from './onsen-claims.ts'
+import { OnsenClient } from './onsen-client.ts'
 import type { StatusView } from './onsen-status.ts'
 
 const AGENT = 'wo175reply'
 process.env.LANES_WAKE_DECIDE = AGENT
 process.env.LANES_FLOOD_CONTROL = '0'
 process.env.LANES_RECEIPT_STEPS = '0'
+const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req =>
+  new URL(req.url).pathname === '/lanes/offer' ? Response.json({ offered: true }) : new Response(null, { status: 404 }) })
+process.env.LANES_INBOX_PORT = String(inbox.port)
 const L = await import('./lanes.ts?wo175reply') as typeof import('./lanes.ts')
 const dir = mkdtempSync(join(tmpdir(), 'lanes-wo175reply-'))
 process.env.LANES_DIR = dir
@@ -49,7 +59,7 @@ L.lanesInit({ role: 'tg', agent: AGENT, workspaceDir: dir, transcriptDir: dir, h
   registryNames: () => ['chiron', 'eve'], sendBot: async () => 700, joeyChatId: () => '1',
   mainStatus: () => programView(program), notifySession: async () => true, streamOpen: () => true } as any)
 L.__setMainConnected('mcp-main')
-afterAll(() => { L.__setClaudeBin(restoreBin); L.__setMeshSend(null)
+afterAll(() => { inbox.stop(true); delete process.env.LANES_INBOX_PORT; L.__setClaudeBin(restoreBin); L.__setMeshSend(null)
   for (const k of ['LANES_WAKE_DECIDE', 'LANES_FLOOD_CONTROL', 'LANES_RECEIPT_STEPS']) delete process.env[k] })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
@@ -72,6 +82,42 @@ async function start(ev: any): Promise<{ lane: string; tok: any }> {
 async function end(lane: string) { writeFileSync(`${GO}-${lane}`, 'ok'); expect(await until(() => !L.__runTok(lane))).toBe(true); await sleep(40) }
 const sentFor = (to: string) => mesh.filter(b => b.to === to).at(-1)
 
+test('the main\'s send: the Call from its delivery\'s did (m-…) or the BTCC number it quotes; the fact is the event\'s record, kept in the journal across a restart', async () => {
+  const a = item({ call_id: '427', verified: false })                                       // an unverified caller goes to the main
+  const b = item({ btcc: '12604', call_id: '428', verified: false })
+  expect((await L.routeEvent(a)).target).toBe('main')
+  const did = (ev: any) => L.__main().items((r: any) => r.event === ev.id).at(-1)!.id as string
+  expect(did(a)).toMatch(/^m-/)
+  expect(await until(() => L.__main().items(r => r.event === a.id)[0]?.state === 'offered', 2000)).toBe(true)
+  const prompt = { pid: process.pid, prompt_id: 'bound-main-call' }
+  await L.__mainEvent({ event: 'UserPromptSubmit', ...prompt, dids: [did(a)] })
+  expect((await L.routeEvent(b)).target).toBe('main')
+  expect(L.callAnswered('chiron', did(a))).toEqual({ kind: 'peer_call', id: '427' })
+  expect(L.callAnswered('Chiron', `${did(b)},${did(a)}`)?.id).toBe('428')                  // a did list (the item and what rode with it): the first that is that agent's Call
+  expect(L.callAnswered('chiron', '12604')).toEqual({ kind: 'peer_call', id: '428' })
+  expect(await L.callForReply('chiron', 12604)).toBe('428')
+  expect(await L.callForReply('chiron', '')).toBeNull()
+  expect(await L.resolveMainCall('chiron', '')).toBeNull() // pull requires an explicit reference
+  expect(L.callAnswered('chiron', '99999')).toBeNull()                                     // no such event
+  expect(L.callAnswered('eve', did(a))).toBeNull()
+  // a restart folds the same file: the record still names the Call (the lookup reads nothing else)
+  const j = new Journal(join(dir, 'lanes', 'state.jsonl'))
+  expect(j.load()).toBeGreaterThan(0)
+  expect(j.get('event', a.id)?.call).toEqual({ kind: 'peer_call', id: '427' })
+  expect(j.get('event', 'mesh-12604')?.call).toEqual({ kind: 'peer_call', id: '428' })
+  expect(j.get('msg', did(a))?.event).toBe(a.id)
+  const outbound: any[] = []
+  const deps = { callReply: L.resolveMainCall, call: async (...args: any[]) => { outbound.push(args); return 'delivered' } } as FleetDeps
+  await sendToAgent({ line: 'call', to: 'chiron', because: '另一件事', text: '請做 B' }, deps, false)
+  expect(outbound.at(-1)).toEqual(['chiron', '因為：另一件事\n請做 B', undefined, false, undefined, undefined])
+  expect((await sendToAgent({ line: 'call', to: 'chiron', text: 'answer from main' }, deps, false)).isError).toBe(true)
+  expect(outbound).toHaveLength(1)
+  await sendToAgent({ line: 'call', to: 'chiron', reply_to: '12604', text: 'earlier call' }, deps, false)
+  expect(outbound.at(-1)).toEqual(['chiron', 'earlier call', 12604, true, undefined, '428'])
+  expect(await L.resolveMainCall('eve', undefined)).toBeNull()
+  await L.__mainEvent({ event: 'Stop', ...prompt, phase: 'final' })
+})
+
 test('Chiron\'s lab: an item with a call id and no BTCC number, answered by reply_agent with no line: a call back, reply_to = its event id, naming its Call', async () => {
   const ev = item({ call_id: '422' })
   expect(ev.btcc_msg_id).toBeUndefined()
@@ -83,6 +129,47 @@ test('Chiron\'s lab: an item with a call id and no BTCC number, answered by repl
   expect(mesh.length).toBe(k + 1)
   expect(sentFor('chiron')).toMatchObject({ to: 'chiron', line: 'call', reply_to: ev.id, no_reply: true, call: '422' })
   await end(lane)
+})
+
+for (const [mode, id] of [['pull', '123'], ['take', '122'], ['take with BTCC id', '124'], ['take by Call id', '125']]) test(mode + ' routes explicit work to the caller according to its delivery mode', async () => {
+  const ev = item({ call_id: '9', btcc: mode === 'take with BTCC id' ? '12608' : undefined })
+  const f = fakeItems()
+  const client = new OnsenClient({ dir, agent: 'adam', record: true, base: f.base, credential: () => 'test-member', log: () => {} })
+  const take = new TakeMode('adam', client.request.bind(client), () => {}, () => {}, 'mac-mini')
+  const claims = new Claims(join(dir, 'claims.json'), client, () => {}, () => {})
+  try {
+    if (mode !== 'pull') {
+      const row = f.add(id!, 'call', { from: 'chiron', call_id: '9' })
+      ev.onsen_items = [itemRef(row)]
+      await take.probe()
+      L.useItemReceiver(new ItemReceiver(take, claims, () => {}))
+    }
+    const { lane, tok } = await start(ev)
+    try {
+      if (mode === 'take') expect(ev.id).toBe('item-122-v1')
+      if (mode !== 'pull') {
+        // A qualified mesh quote still identifies BTCC message 9 when the lane holds Call 9.
+        const reply = await L.callLaneTool(tok, 'reply_agent', { to: 'chiron', reply_to: 'mesh-9', text: 'reply to message nine' })
+        expect(reply).toContain('delivered')
+        expect(sentFor('chiron')).toMatchObject({ quote: 'mesh-9', no_reply: true })
+        expect(sentFor('chiron').call).toBeUndefined()
+      }
+      const ref = mode === 'take by Call id' ? { reply_to: '9' } : { because: ev.id }
+      const sent = await L.callLaneTool(tok, 'reply_agent', { line: 'call', to: 'chiron', ...ref, text: '23 × 7 = 161' })
+      expect(sent).toContain('delivered')
+      if (mode === 'pull') {
+        expect(sentFor('chiron').reply_to).toBeUndefined()
+        expect(sentFor('chiron').call).toBeUndefined()
+        expect(sentFor('chiron').no_reply).toBe(false)
+      } else expect(sentFor('chiron')).toMatchObject({ reply_to: ev.btcc_msg_id ?? ev.id, call: '9', no_reply: true })
+      if (mode !== 'pull') {
+        const reply = await L.callLaneTool(tok, 'reply_agent', { to: 'chiron', reply_to: '981', text: 'an unrelated message' })
+        expect(reply).toContain('delivered')
+        expect(sentFor('chiron')).toMatchObject({ line: 'call', reply_to: '981', quote: '981', no_reply: true })
+        expect(sentFor('chiron').call).toBeUndefined()
+      }
+    } finally { await end(lane) }
+  } finally { L.useItemReceiver(undefined); claims.stop(); take.stop(); client.stop(); await f.stop() }
 })
 
 test('the same answered with line=call and reply_to = the event id (what the lane wrote on the lab): the Call is named', async () => {
@@ -127,25 +214,4 @@ test('a send to another agent that names the event: no Call (an answer goes back
   expect(L.callAnswered('eve', ev.id)).toBeNull()
   expect(L.callAnswered('chiron', ev.id)).toEqual({ kind: 'peer_call', id: '426' })
   await end(lane)
-})
-
-test('the main\'s send: the Call from its delivery\'s did (m-…) or the BTCC number it quotes; the fact is the event\'s record, kept in the journal across a restart', async () => {
-  const a = item({ call_id: '427', verified: false })                                       // an unverified caller goes to the main
-  const b = item({ btcc: '12604', call_id: '428', verified: false })
-  for (const ev of [a, b]) expect((await L.routeEvent(ev)).target).toBe('main')
-  const did = (ev: any) => L.__main().items((r: any) => r.event === ev.id).at(-1)!.id as string
-  expect(did(a)).toMatch(/^m-/)
-  expect(L.callAnswered('chiron', did(a))).toEqual({ kind: 'peer_call', id: '427' })
-  expect(L.callAnswered('Chiron', `${did(b)},${did(a)}`)?.id).toBe('428')                  // a did list (the item and what rode with it): the first that is that agent's Call
-  expect(L.callAnswered('chiron', '12604')).toEqual({ kind: 'peer_call', id: '428' })
-  expect(await L.callForReply('chiron', 12604)).toBe('428')
-  expect(await L.callForReply('chiron', '')).toBeNull()
-  expect(L.callAnswered('chiron', '99999')).toBeNull()                                     // no such event
-  expect(L.callAnswered('eve', did(a))).toBeNull()
-  // a restart folds the same file: the record still names the Call (the lookup reads nothing else)
-  const j = new Journal(join(dir, 'lanes', 'state.jsonl'))
-  expect(j.load()).toBeGreaterThan(0)
-  expect(j.get('event', a.id)?.call).toEqual({ kind: 'peer_call', id: '427' })
-  expect(j.get('event', 'mesh-12604')?.call).toEqual({ kind: 'peer_call', id: '428' })
-  expect(j.get('msg', did(a))?.event).toBe(a.id)
 })

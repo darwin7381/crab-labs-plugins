@@ -26,6 +26,7 @@
 // The credential is the daemon's mesh credential (the request functions come from onsen-client.ts); it is never logged here.
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { randomUUID } from 'node:crypto'
 import { dirname } from 'path'
 import { stamp } from './lanes-digest.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
@@ -34,13 +35,13 @@ export { switchOn } from './fleet-config.ts'
 type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
 export type Answer = { status: number; json: any } | null
 /** one call to one Onsen base with the daemon's credential (onsen-client.ts OnsenClient.request); null = no credential; throws on a network error */
-export type Req = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<Answer>
+export type Req = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number, headers?: Record<string, string>) => Promise<Answer>
 
 /** one item of the caller's inbox, as GET /inbox gives it (onsen5.py _item). `dedupe`: the sender's key, when Onsen returns it */
 /** `kind` (WO-176): `action_control` (sender onsen, payload {action_id, option_id, version}, no text) is a press in Onsen for this agent's Telegram daemon,
  *  never handed to a session (server.ts controlPulled) */
 export type PullItem = { seq: number; sender: string; relay?: string | null; kind?: string; payload: Record<string, unknown>; at?: string; given?: number
-  dedupe?: string | null; dedupe_key?: string | null
+  call_id?: string | null; dedupe?: string | null; dedupe_key?: string | null
   /** Onsen 0.9.4: a relay passed on a name it could not verify (a BTCC console release); the daemon delivers it as verified=false */
   unverified?: boolean
   /** Onsen 0.9.3 / 0.12.0: the sender's facts (btcc_msg_id, run_id, ticket, alert, thread, op, form; WO-163: schedule, run, incident, conversation) */
@@ -74,6 +75,8 @@ export class OnsenInbox {
   pending: PullItem[] = []
   /** the pull has a starting point (its baseline or a local copy of its own); false at the pull's first start: it asks Onsen (OnsenPuller.baseline) */
   based = false
+  dirty = false
+  readError = false
   private keys = new Map<string, number>()       // delivered key → ms; insertion order = age (a re-record moves it to the end)
   private claimed = new Set<string>()            // a delivery of this key is in progress (either path)
   readonly stats = { delivered_keys: 0, inject_dup_dropped: 0, save_errors: 0 }
@@ -83,8 +86,10 @@ export class OnsenInbox {
 
   load(): void {
     let j: Partial<InboxFile> | null = null
-    try { j = JSON.parse(readFileSync(this.o.file, 'utf8')) } catch { return }
-    if (!j || typeof j !== 'object') return
+    try { j = JSON.parse(readFileSync(this.o.file, 'utf8')) }
+    catch (e) { this.readError = (e as NodeJS.ErrnoException).code !== 'ENOENT'; return }
+    this.readError = !j || typeof j !== 'object' || Array.isArray(j)
+    if (!j || this.readError) return
     this.based = j.based !== false
     this.lastSeq = Number.isInteger(j.last_seq) && j.last_seq! >= 0 ? j.last_seq! : 0
     this.ackedSeq = Number.isInteger(j.acked_seq) && j.acked_seq! >= 0 ? Math.min(j.acked_seq!, this.lastSeq) : 0
@@ -92,6 +97,14 @@ export class OnsenInbox {
     this.keys.clear()
     if (Array.isArray(j.keys)) for (const e of j.keys) if (Array.isArray(e) && typeof e[0] === 'string') this.keys.set(e[0], Number(e[1]) || 0)
     this.trim()
+  }
+  /** Inspect the current disk snapshot on every preflight; a different copy can finish it between checks. */
+  legacyPending(): string[] {
+    const disk = new OnsenInbox({ file: this.o.file })
+    const pending = disk.pending.map(it => `inbox seq ${it.seq} (${it.kind ?? 'item'}${it.call_id ? ', Call ' + it.call_id : ''})`)
+    if (disk.ackedSeq < disk.lastSeq) pending.push(`inbox ACK seq ${disk.ackedSeq + 1}–${disk.lastSeq}`)
+    if (disk.readError || this.dirty) pending.push('onsen-inbox.json 未能確認')
+    return pending
   }
   /** atomic (tmp + rename), 0600; a failure is logged once an hour and the state stays in memory */
   save(): void {
@@ -101,7 +114,9 @@ export class OnsenInbox {
       const tmp = `${this.o.file}.tmp`
       writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 })
       renameSync(tmp, this.o.file)
+      this.dirty = false
     } catch (e) {
+      this.dirty = true
       this.stats.save_errors++
       if (this.now() - this.saveWarnAt > 3600_000) { this.saveWarnAt = this.now(); this.o.log?.('warn', `onsen inbox: could not write ${this.o.file} (${e}); kept in memory`) }
     }
@@ -185,6 +200,8 @@ export class OnsenPuller {
   private backoffMs = 0
   private warnAt = 0
   private takeMember = false
+  private selectedTake?: boolean
+  get pausedForTake(): boolean { return this.takeMember || (!!this.o.takeSelected && this.selectedTake !== false) }
   private credWarnAt = 0
   private wake: (() => void) | null = null
   /** WO-194 A.2: the pending items answered `later` (seq → when they are tried again); in memory: a restart tries every pending item at once */
@@ -193,14 +210,14 @@ export class OnsenPuller {
     resets: 0, errors: 0, last_error: null as string | null, baseline: null as number | null, held: 0, held_then_delivered: 0 }
   /** deliver's `again`: the item was answered `later` before (a retry: its delivery may try once instead of its own retry series) */
   constructor(readonly o: { req: Req; base: string; inbox: OnsenInbox; deliver: (it: PullItem, again?: boolean) => Promise<HandResult>; log: Log; host: string
-    waitS?: number; limit?: number; minBackoffMs?: number; maxBackoffMs?: number; now?: () => number; noCredentialRetryMs?: number; laterMs?: number; takeEnabled?: boolean }) {}
+    takeSelected?: () => Promise<boolean>; waitS?: number; limit?: number; minBackoffMs?: number; maxBackoffMs?: number; now?: () => number; noCredentialRetryMs?: number; laterMs?: number }) {}
   private now(): number { return this.o.now ? this.o.now() : Date.now() }
 
   start(): void {
     if (this.running) return
     this.running = true
     const n = this.o.inbox.pending.length
-    if (n) this.o.log('info', `onsen inbox: ${n} item(s) taken before the last stop and not yet handed on: handing them on first`)
+    if (n) this.o.log('info', `onsen inbox: ${n} item(s) taken before the last stop and not yet handed on: checking the member mode`)
     this.stopped = this.loop()
   }
   async stop(): Promise<void> { this.running = false; this.wake?.(); await this.stopped?.catch(() => {}) }
@@ -253,8 +270,10 @@ export class OnsenPuller {
     else throw new Error(`ack ${upto}: ${r ? `HTTP ${r.status}` : 'no credential'}`)
   }
 
-  private pullPaused(status: number): boolean {
-    if (!this.o.takeEnabled) return false
+  private pullConfirmed = false
+  private pullPaused({ status, json }: NonNullable<Answer>): boolean {
+    this.pullConfirmed = status === 200
+    if (status === 409 && json?.detail?.code !== 'take_member' && json?.error?.code !== 'take_member') return false
     if (status === 409 && !this.takeMember) this.o.log('info', 'onsen inbox: member is on take; checking again in 60 s')
     if (status === 200 && this.takeMember) this.o.log('info', 'onsen inbox: member is on pull again')
     if (status === 200 || status === 409) this.takeMember = status === 409
@@ -263,6 +282,20 @@ export class OnsenPuller {
 
   /** one round: hand on what is pending, ack, one long poll, take and hand on what it gave, ack. Throws on any failure (the loop backs off). */
   async once(): Promise<void> {
+    // Both daemons are restarted together at cutover. Resolve the copy's configuration
+    // before even the first legacy GET or ACK, including when this process starts first.
+    if (this.o.takeSelected) {
+      this.selectedTake ??= await this.o.takeSelected()
+      if (this.selectedTake) return
+    }
+    // A saved GET or unconfirmed ACK belongs to the pull connector. Probe without
+    // fetching work before replaying it, even when the inbox starts ahead of telegram-http.
+    if (!this.pullConfirmed && (this.o.inbox.pending.length || this.o.inbox.lastSeq > this.o.inbox.ackedSeq)) {
+      const r = await this.o.req('GET', `/inbox?after=${BASELINE_AFTER}&wait=0&limit=1&host=${encodeURIComponent(this.o.host)}`, undefined, 15_000)
+      if (!r) throw new NoCredential()
+      if (this.pullPaused(r)) return
+      if (r.status !== 200) throw new Error('could not confirm pull mode: HTTP ' + r.status)
+    }
     if (!this.o.inbox.based) { await this.baseline(); return }
     await this.drain()
     await this.ack()
@@ -271,7 +304,7 @@ export class OnsenPuller {
     const path = `/inbox?after=${inbox.lastSeq}&wait=${waitS}&limit=${this.o.limit ?? 100}&host=${encodeURIComponent(this.o.host)}`
     const r = await this.o.req('GET', path, undefined, (waitS + 15) * 1000)
     if (!r) throw new NoCredential()
-    if (this.pullPaused(r.status)) return
+    if (this.pullPaused(r)) return
     if (r.status !== 200) throw new Error(`GET /inbox: HTTP ${r.status}${r.json?.detail ? ` ${String(r.json.detail).slice(0, 120)}` : ''}`)
     this.stats.polls++
     this.stats.last_poll_at = new Date(this.now()).toISOString()
@@ -297,14 +330,14 @@ export class OnsenPuller {
     const host = encodeURIComponent(this.o.host)
     const r = await this.o.req('GET', `/inbox?after=0&wait=0&limit=1&host=${host}`, undefined, 15_000)
     if (!r) throw new NoCredential()
-    if (this.pullPaused(r.status)) return
+    if (this.pullPaused(r)) return
     if (r.status !== 200) throw new Error(`GET /inbox (first start): HTTP ${r.status}`)
     const last = Number.isInteger(r.json?.last_seq) ? r.json.last_seq as number : null
     let n: number | null = Number.isInteger(r.json?.acked_seq) ? Math.min(r.json.acked_seq, last ?? r.json.acked_seq) : null
     if (n == null) {
       const c = await this.o.req('GET', `/inbox?after=${BASELINE_AFTER}&wait=0&limit=1&host=${host}`, undefined, 15_000)
       if (!c) throw new NoCredential()
-      if (this.pullPaused(c.status)) return
+      if (this.pullPaused(c)) return
       if (c.status !== 200) throw new Error(`GET /inbox (first start): HTTP ${c.status}`)
       n = c.json?.reset === true && Number.isInteger(c.json?.continue_after) ? c.json.continue_after : Number.isInteger(c.json?.last_seq) ? c.json.last_seq : null
       if (n == null) throw new Error('GET /inbox (first start): no count in the answer')
@@ -320,7 +353,7 @@ export class OnsenPuller {
     while (this.running) {
       try {
         await this.once()
-        if (this.takeMember && this.running) await this.sleep(60_000)
+        if (this.pausedForTake && this.running) await this.sleep(60_000)
         if (this.backoffMs) this.o.log('info', `onsen inbox: ${this.o.base} answers again`)
         this.backoffMs = 0
       } catch (e) {
@@ -360,7 +393,7 @@ export type SendFacts = { refs?: { btcc_msg_id?: number; thread?: string; op?: s
     call?: string }; no_reply?: boolean }
 
 /** error: why it was not stored (only when stored is false) */
-export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; callId?: string; error?: string
+export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; callId?: string; error?: string; refusal?: NonNullable<Answer>
   /** WO-163 point 7 (Epeius; Chiron WO-164 point 7): the recipient's state as Onsen holds it, when /send answers it ({state, reporting, reported_s_ago,
    *  walled_until?, waiting_for?}); absent from an Onsen that does not send it */
   recipient?: Record<string, unknown> }
@@ -389,36 +422,64 @@ export function recipientNote(to: string, rec: unknown, sender?: string): string
   if (r.state === 'waiting') return `${x} 的主線停在一個選單上等 Joey 按，按完之前看不到你的訊息；例行的事它的分身照常處理。`
   return ''
 }
+/** BTCC reuses the first Comms row and parses reply_to_id with int(). Keep event-only quotes visible in its text. */
+export function mailboxQuote(ref?: string | number): { id?: number | string; event?: string } | undefined {
+  if (ref == null) return
+  const value = String(ref).trim()
+  const digits = /^(?:mesh-)?([1-9]\d{0,17})$/.exec(value)?.[1]
+  if (!digits) return { event: value }
+  return { id: Number.isSafeInteger(Number(digits)) ? Number(digits) : digits }
+}
+/** A peer's event ID is safe as an ordinary quote, including when Core knows the BTCC number. */
+export function peerEventRef(ref: string | number): string {
+  const id = String(ref).trim()
+  return /^\d+$/.test(id) ? 'mesh-' + id : id
+}
 export class OnsenSender {
   /** sent: stored (new or already there); not_pulling: stored while the recipient's daemon was not polling (queued); failed: not stored */
   readonly stats = { sent: 0, duplicate: 0, not_pulling: 0, failed: 0, last_error: null as string | null }
   private warnAt = 0
-  constructor(readonly o: { req: Req; log: Log; now?: () => number }) {}
+  constructor(readonly o: { req: Req; log: Log; now?: () => number; eventQuotes?: () => boolean }) {}
+  /** Allocate the inbox row identity once, including when TG must resolve the Call after a restart. */
+  async submitPeerCall(to: string, payload: Record<string, unknown>, facts: SendFacts, waitForOwnership: boolean, reservedKey?: string) {
+    const number = facts.refs?.btcc_msg_id
+    const dedupe = reservedKey ?? (number != null ? `msg:${number}` : `call:${randomUUID()}`)
+    const outcome = waitForOwnership ? null : await this.send(to, 'peer_call', payload, dedupe, facts)
+    return { dedupe, outcome }
+  }
   /** POST /send; never throws. stored: Onsen has it (new or already had it); pulling (Onsen 0.9.1): the recipient's daemon asked for its inbox in the
    *  last 90 s, so it will take it; not pulling: it takes it when it polls again */
   async send(to: string, kind: SendKind, payload: Record<string, unknown>, dedupe: string | null, facts: SendFacts = {}): Promise<SendOutcome> {
+    let refusal: Answer = null
     try {
       const refs = facts.refs && Object.keys(facts.refs).length ? facts.refs : undefined
-      const post = () => this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
-        ...(facts.no_reply ? { no_reply: true } : {}) }, 10_000)
-      const r = await post()
+      // A bare reply_to_id can fill a Call even if Core builds its index after this send.
+      // For an ordinary peer quote, store the recipient's event ID in that same write.
+      const quote = this.o.eventQuotes?.() !== false && kind === 'peer_call' && !refs?.call && payload.reply_to_id != null
+        ? String(payload.reply_to_id).trim() : ''
+      if (quote) payload = { ...payload, reply_to_id: peerEventRef(quote), no_reply: true }
+      const r = await this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
+        ...(quote || facts.no_reply ? { no_reply: true } : {}) }, 10_000,
+        refs?.call && dedupe ? { 'Idempotency-Key': dedupe } : undefined)
       const res = r?.status === 200 && Array.isArray(r.json?.results) ? r.json.results : null
-      if (res) {
+      const stored = res?.find((row: { to?: string; seq?: number }) => row?.to === to && Number.isSafeInteger(row.seq) && row.seq! > 0)
+      if (stored) {
         this.stats.sent++
-        const duplicate = res[0]?.duplicate === true, pulling = res[0]?.pulling === true
+        const duplicate = stored.duplicate === true, pulling = stored.pulling === true
         if (duplicate) this.stats.duplicate++
         if (!pulling) this.stats.not_pulling++
-        const rec = res[0]?.recipient ?? r?.json?.recipient
-        const callId = String(res[0]?.call_id ?? '')
+        const rec = stored.recipient ?? r?.json?.recipient
+        const callId = String(stored.call_id ?? '')
         return { stored: true, duplicate, pulling, ...(/^[1-9]\d{0,17}$/.test(callId) ? { callId } : {}), ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
       }
+      if (r && r.status >= 400 && r.status < 500) refusal = r
       throw new Error(r ? `HTTP ${r.status}${r.json?.detail ? ` ${String(r.json.detail).slice(0, 120)}` : ''}` : 'no mesh credential')
     } catch (e) {
       this.stats.failed++
       this.stats.last_error = `${e instanceof Error ? e.message : e}`.slice(0, 200)
       const now = this.o.now ? this.o.now() : Date.now()
       if (now - this.warnAt > 300_000) { this.warnAt = now; this.o.log('warn', `onsen send: ${kind} to ${to} not written to Onsen (${this.stats.last_error})`) }
-      return { stored: false, duplicate: false, pulling: false, error: this.stats.last_error ?? 'not stored' }
+      return { stored: false, duplicate: false, pulling: false, error: this.stats.last_error ?? 'not stored', ...(refusal && { refusal }) }
     }
   }
 }

@@ -34,6 +34,7 @@ import {
 } from 'node:fs'
 import { basename, join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
+import { osProcStart, pidAlive } from './onsen-status.ts'
 import { homedir } from 'node:os'
 import { spawn, spawnSync } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
@@ -738,7 +739,7 @@ async function runTuiSwitchCommand(opts: {
   tmuxName: string
   notify: (msg: string) => Promise<void>
   projectsDir?: string
-}): Promise<void> {
+}): Promise<boolean> {
   const { cmd, value, tmuxName, notify, projectsDir } = opts
   const t0 = Date.now()
   const full = `${cmd} ${value}`
@@ -748,6 +749,7 @@ async function runTuiSwitchCommand(opts: {
   // 1.27.8: effort fields of the global settings.json as they were before we
   // typed /effort (session scope). Set in phase 2; every exit path after that
   // puts them back if the TUI changed them.
+  let applied = false
   let effortSnap: EffortSnapshot | null = null
   try {
     // Phase 1 — wait for idle. Typing mid-turn queues the command as a chat
@@ -771,7 +773,7 @@ async function runTuiSwitchCommand(opts: {
         `❌ \`${full}\` 未執行 — claude 忙碌超過 ${Math.round(SWITCH_IDLE_WAIT_MS / 60000)} 分鐘，` +
         `為避免指令被排進訊息佇列造成卡死，已放棄。等 turn 結束後再試一次。`,
       )
-      return
+      return false
     }
 
     // Phase 2 — snapshot + type (Ctrl-U clears any draft first).
@@ -876,6 +878,7 @@ async function runTuiSwitchCommand(opts: {
     }
 
     if (confirmed) {
+      applied = true
       // #10 — session scope: undo the global-default side effect BEFORE
       // recording the confirmed switch, so detectCurrentModel's newest-
       // timestamp-wins logic prefers the confirmed switch over the (older,
@@ -928,6 +931,7 @@ async function runTuiSwitchCommand(opts: {
     // #7: release the per-tmux in-flight lock no matter how we exited.
     switchInFlight.delete(tmuxName)
   }
+  return applied
 }
 
 /**
@@ -1321,6 +1325,7 @@ async function forwardInputPassthrough(
  */
 export type ClearHooks = {
   beforeClear?: (pid: number, sessionId: string) => (() => void) | undefined
+  switchResult?: (verified: Promise<boolean>) => void
   command?: { from: string; message_id: string }
   afterClear?: (okText: string) => Promise<boolean>
 }
@@ -1351,6 +1356,9 @@ async function runMainControlNow(control: MainModelControl, command: string, tmu
   reply: (text: string, options?: ReplyOptions) => Promise<void>, hooks: ClearHooks | undefined, settled: () => void): Promise<void> {
   const delivered = Promise.withResolvers<void>()
   let effort: EffortSnapshot | null = null
+  const switching = /^\/(model|effort) /.test(command)
+  const switched = Promise.withResolvers<boolean>()
+  let switchTold = false
   const finish = async () => {
     const sendNotice = async (notice: string, wait?: ControlWait) => {
       await reply(notice, wait ? { keyboard: [[{ text: SEND_NOW_LABEL, callback_data: SEND_NOW }]], wait } : undefined)
@@ -1362,7 +1370,13 @@ async function runMainControlNow(control: MainModelControl, command: string, tmu
       if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
       // A retried /effort types again: keep the snapshot from before the first attempt.
       if (command.startsWith('/effort ') && isModelScopeSession() && !effort) effort = readGlobalEffortSnapshot()
-    }, hooks?.command).catch(error => { cancelClear?.(); throw error })
+    }, hooks?.command, () => {
+      // v2 take: a taken control Item waits for the switch's own result once the main's pane is bound (retries bind again: told once)
+      if (!switching || switchTold) return
+      switchTold = true
+      hooks?.switchResult?.(switched.promise)
+    }).catch(e => { cancelClear?.(); switched.resolve(false); throw e })
+    switched.resolve(result.startsWith('✅'))
     if (!result.startsWith('✅')) cancelClear?.()
     let text = result
     if (effort) {
@@ -1545,6 +1559,7 @@ export async function forwardSharedTuiSlash(
       // two orchestrators race the same pane (double type, double Enter).
       const inFlight = switchInFlight.get(tmuxName)
       if (inFlight) {
+        hooks?.switchResult?.(Promise.resolve(false))
         await replyToTg(
           `⏳ 已有切換進行中（目標 \`${inFlight}\`）— 等它完成（成功/失敗都會通知）後再下 \`${cmd} ${args}\`。`,
         )
@@ -1565,8 +1580,10 @@ export async function forwardSharedTuiSlash(
           ? `🕐 claude 正在跑 turn — \`${cmd} ${args}\` 已排程，等 turn 結束後執行（最多等 ${Math.round(SWITCH_IDLE_WAIT_MS / 60000)} 分鐘），結果會再通知`
           : `📤 已送 \`${cmd} ${args}\` 到 ${tmuxName} — 生效與否稍後通知`,
       )
-      void runTuiSwitchCommand({ cmd, value: args, tmuxName, notify: msg => replyToTg(msg), projectsDir: projectsDirOverride })
+      const verified = runTuiSwitchCommand({ cmd, value: args, tmuxName, notify: msg => replyToTg(msg), projectsDir: projectsDirOverride })
+      hooks?.switchResult?.(verified)
     } catch (err) {
+      hooks?.switchResult?.(Promise.resolve(false))
       switchInFlight.delete(tmuxName)  // don't leave a stale lock if the pre-flight reply threw
       await replyToTg(`❌ ${cmd} 失敗: ${err instanceof Error ? err.message : err}`)
     }
@@ -1574,6 +1591,31 @@ export async function forwardSharedTuiSlash(
   }
 
   return false
+}
+
+/** The name may already belong to the wrapper's replacement when a take restart retries. */
+async function stopTuiForRestart(retryPid?: number): Promise<string> {
+  if (retryPid === undefined) {
+    // Step 1: kill tmux session — this triggers wrapper's "session does
+    // not exist" branch and forces start_claude on next monitor tick. The exact target (=name) never matches a sibling.
+    const target = '=' + TMUX_SESSION
+    const kill = await runCommand(['tmux', 'kill-session', '-t', target])
+    // A missing session already needs a respawn. Other errors mean the live TUI may still be running.
+    if (kill.exitCode !== 0 && !/can't find session|no server running|error connecting to .*No such file or directory/i.test(kill.stderr)) {
+      throw new Error(`tmux kill-session ${target} failed (${kill.exitCode}): ${kill.stderr.trim()}`)
+    }
+    return `tmux kill: ${kill.exitCode}`
+  }
+  if (!Number.isSafeInteger(retryPid) || retryPid <= 1 || retryPid === process.pid) throw new Error(`invalid main PID: ${retryPid}`)
+  const started = osProcStart(retryPid)
+  try {
+    process.kill(retryPid, 'SIGTERM')
+    await new Promise(resolve => setTimeout(resolve, 3_000))
+    if (pidAlive(retryPid) && (started === null || osProcStart(retryPid) === started)) process.kill(retryPid, 'SIGKILL')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err
+  }
+  return `old TUI pid: ${retryPid}`
 }
 
 /**
@@ -1605,21 +1647,18 @@ export async function forwardSharedTuiSlash(
  * window. Net: -k was strictly worse than letting the running wrapper's
  * own tick pick up the dead session.
  */
-async function restartClaudeTUI(source?: ClearHooks['command']): Promise<string> {
+// deliberate=false (v2 take: lanes-main's own stuck / usage-limit recovery, retried against the lingering PID): no person asked, the end is not marked asked
+export async function restartClaudeTUI(source?: ClearHooks['command'], retryPid?: number, deliberate = true): Promise<string> {
   if (!TMUX_SESSION.trim()) throw Error('未設定主對話 tmux session')
-  markDeliberateRestart(source)
-  // Step 1: kill tmux session — this triggers wrapper's "session does
-  // not exist" branch and forces start_claude on next monitor tick.
-  const killResult = await runCommand(['tmux', 'kill-session', '-t', '=' + TMUX_SESSION])
-  // A missing session already needs a respawn. Other errors mean the live TUI may still be running.
-  if (killResult.exitCode !== 0 && !/can't find session|no server running|error connecting to .*No such file or directory/i.test(killResult.stderr)) {
-    throw new Error(`tmux kill-session failed (${killResult.exitCode}): ${killResult.stderr.trim()}`)
-  }
+  if (deliberate) markDeliberateRestart(source)
+  const stopped = await stopTuiForRestart(retryPid)
+  const action = retryPid === undefined ? 'TUI tmux session closed' : 'TUI restart'
+  // A manual /restart also checks the wrapper when its old session was already gone.
 
-  if (SERVICE_MANAGER === 'systemd-user') return ensureWrapperSystemd(killResult.exitCode)
+  if (SERVICE_MANAGER === 'systemd-user') return ensureWrapperSystemd(stopped, action)
 
   if (!WRAPPER_LABEL) {
-    throw new Error(`TUI tmux session closed (tmux kill: ${killResult.exitCode}), but CHANNEL_BOT_WRAPPER_LABEL is not set, so there is no wrapper service to confirm a respawn`)
+    throw new Error(`${action} (${stopped}), but CHANNEL_BOT_WRAPPER_LABEL is not set, so there is no wrapper service to confirm a respawn`)
   }
   // Step 2: health backstop — never `kickstart -k` a healthy wrapper.
   const target = `gui/${process.getuid?.() ?? 501}/${WRAPPER_LABEL}`
@@ -1633,7 +1672,7 @@ async function restartClaudeTUI(source?: ClearHooks['command']): Promise<string>
   const kick = await runCommand(['launchctl', 'kickstart', target], 25000)
   if (kick.exitCode !== 0) {
     throw new Error(
-      `wrapper ${WRAPPER_LABEL} not running AND kickstart failed (${kick.exitCode}): ${kick.stderr.trim().slice(0, 200)} (tmux kill: ${killResult.exitCode})`,
+      `wrapper ${WRAPPER_LABEL} not running AND kickstart failed (${kick.exitCode}): ${kick.stderr.trim().slice(0, 200)} (${stopped})`,
     )
   }
   return `wrapper (${WRAPPER_LABEL}) 剛才沒在跑，已重新拉起`
@@ -1644,11 +1683,12 @@ async function restartClaudeTUI(source?: ClearHooks['command']): Promise<string>
  * the tmux kill above IS the restart; only start the wrapper unit if it is not
  * active, never restart a healthy one.
  */
-export async function ensureWrapperSystemd(killExit: number): Promise<string> {
+export async function ensureWrapperSystemd(stop: number | string, action = 'TUI tmux session closed'): Promise<string> {
+  const stopped = typeof stop === 'number' ? `tmux kill: ${stop}` : stop
   if (!process.env.CHANNEL_BOT_WRAPPER_LABEL) {
     // No unit configured → we cannot verify anything will respawn the TUI. Say so
     // instead of reporting a restart that may not happen.
-    throw new Error(`TUI tmux session closed (tmux kill: ${killExit}), but CHANNEL_BOT_WRAPPER_LABEL is not set, so there is no wrapper unit to confirm a respawn`)
+    throw new Error(`${action} (${stopped}), but CHANNEL_BOT_WRAPPER_LABEL is not set, so there is no wrapper unit to confirm a respawn`)
   }
   const unit = WRAPPER_LABEL
   const probe = await runCommand(['systemctl', '--user', 'is-active', unit], 5000)
@@ -1658,7 +1698,7 @@ export async function ensureWrapperSystemd(killExit: number): Promise<string> {
   const start = await runCommand(['systemctl', '--user', 'start', unit], 25000)
   if (start.exitCode !== 0) {
     throw new Error(
-      `wrapper ${unit} not active (${probe.stdout.trim() || probe.exitCode}) AND systemctl --user start failed (${start.exitCode}): ${start.stderr.trim().slice(0, 200)} (tmux kill: ${killExit})`,
+      `wrapper ${unit} not active (${probe.stdout.trim() || probe.exitCode}) AND systemctl --user start failed (${start.exitCode}): ${start.stderr.trim().slice(0, 200)} (${stopped})`,
     )
   }
   return `wrapper (${unit}) 剛才沒在跑，已重新拉起`
@@ -2459,32 +2499,36 @@ export async function handleCallbackData(
   data: string,
   httpPort: string,
   replyToTg: (msg: string, opts?: ReplyOptions) => Promise<void>,
+  hooks?: ClearHooks,
 ): Promise<boolean> {
   // `model:<value>` — emitted by the bare-`/model` inline keyboard. Reuse the
   // `/model <value>` slash path (send-keys + auto-confirm) so logic isn't forked.
   if (data.startsWith('model:')) {
     const value = data.slice('model:'.length).trim()
     if (!value) {
+      hooks?.switchResult?.(Promise.resolve(false))
       await replyToTg('❌ empty model value in callback data')
       return true
     }
     // Model ids/aliases only — defense against forged callback payloads
     // (send-keys with shell-ish chars must never reach tmux).
     if (!/^[A-Za-z0-9._\[\]-]{1,48}$/.test(value)) {
+      hooks?.switchResult?.(Promise.resolve(false))
       await replyToTg(`❌ invalid model value in callback: \`${value.slice(0, 60)}\``)
       return true
     }
-    return handleControlSlash(`/model ${value}`, httpPort, replyToTg)
+    return handleControlSlash(`/model ${value}`, httpPort, replyToTg, hooks)
   }
   // `effort:<value>` — emitted by the bare-`/effort` inline keyboard. Strict
   // whitelist (5 known levels) — forged callback payloads never reach tmux.
   if (data.startsWith('effort:')) {
     const value = data.slice('effort:'.length).trim()
     if (!EFFORT_VALUE_RE.test(value)) {
+      hooks?.switchResult?.(Promise.resolve(false))
       await replyToTg(`❌ invalid effort value in callback: \`${value.slice(0, 30)}\``)
       return true
     }
-    return handleControlSlash(`/effort ${value}`, httpPort, replyToTg)
+    return handleControlSlash(`/effort ${value}`, httpPort, replyToTg, hooks)
   }
   if (!data.startsWith('resume:')) return false
   const uuidPrefix = data.slice('resume:'.length).trim()
