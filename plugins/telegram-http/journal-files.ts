@@ -38,7 +38,7 @@ export function rotateJournal(path: string, incoming: number, limit: number, now
 // Decode only after finding LF, including when a UTF-8 codepoint spans chunks.
 // An append-only reader commits its cursor only through the last complete record.
 export function* journalLines(fd: number, from = 0, end = fstatSync(fd).size, includeFinal = false) {
-  const buf = Buffer.allocUnsafe(64 * 1024)
+  const buf = Buffer.allocUnsafe(Math.min(64 * 1024, end - from))
   let start = from, parts: Buffer[] = []
   for (let pos = from; pos < end;) {
     const n = readSync(fd, buf, 0, Math.min(buf.length, end - pos), pos)

@@ -47,7 +47,7 @@ function commitments(dir: string): Commitment[] {
     const rows = laneHistory(dir).sync('ledger').promises().filter(r => r.refs?.id && typeof r.refs.who === 'string' && typeof r.refs.what === 'string')
     const due = (r: typeof rows[number]) => typeof r.refs.due === 'string' && Number.isFinite(Date.parse(r.refs.due)) ? Date.parse(r.refs.due) : Infinity
     return rows.sort((a,b) => due(a) - due(b) || (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0,5).map(r => ({
-      id: redact(r.refs.id), who: redact(r.refs.who), what: masked(r.refs.what,160),
+      id: redact(String(r.refs.id)), who: redact(String(r.refs.who)), what: masked(r.refs.what,160),
       due: Number.isFinite(due(r)) ? new Date(due(r)).toISOString() : null,
     }))
   } catch { return [] }

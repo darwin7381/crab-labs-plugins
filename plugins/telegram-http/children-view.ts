@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, realpathSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs'
+import { realpathSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { readCodexJobs } from './children-jobs.ts'

@@ -239,7 +239,7 @@ export function foldSettled(rows: LedgerRec[]): LedgerRec[] {
 type SearchResult = { total: number; rows: LedgerRec[] }
 export interface LedgerLookup {
   counts(): Record<string, number>
-  search(kind: string, since: number | null, limit: number, match?: (r: LedgerRec) => boolean, told?: boolean): SearchResult
+  search(kind: string, since: number | null, limit: number, match?: (searchable: string) => boolean, told?: boolean): SearchResult
   handoff(id: string): string[]
 }
 function memoryLedger(raw: string | null): LedgerLookup {
@@ -253,16 +253,11 @@ function memoryLedger(raw: string | null): LedgerLookup {
     },
     search(kind, since, limit, match, told) {
       const hits = all.filter(r => (!kind || r.kind === kind) && (since === null || Date.parse(r.ts) >= since)
-        && (!match || match(r)) && (!told || isTold(r)))
+        && (!match || match(`${r.text} ${r.lane} ${r.thread ?? ''} ${r.refs ? JSON.stringify(r.refs) : ''}`)) && (!told || isTold(r)))
       return { total: hits.length, rows: hits.slice(-limit) }
     },
     handoff: id => original.filter(r => r.kind === 'escalation' && r.refs?.handoff === id).map(r => r.text),
   }
-}
-function matching(needle: string): ((row: LedgerRec) => boolean) | undefined {
-  if (!needle) return
-  const match = textMatcher(needle)
-  return r => match(`${r.text} ${r.lane} ${r.thread ?? ''} ${r.refs ? JSON.stringify(r.refs) : ''}`)
 }
 function queryLedgerBase(source: LedgerLookup, q: { since?: unknown; kind?: unknown; text?: unknown }, now: number): string {
   const kindIn = typeof q.kind === 'string' ? q.kind.trim().toLowerCase() : ''
@@ -274,7 +269,7 @@ function queryLedgerBase(source: LedgerLookup, q: { since?: unknown; kind?: unkn
   const byKind = source.counts(), total = Object.values(byKind).reduce((sum, n) => sum + n, 0)
   if (!total) return `帳本還沒有任何紀錄（ledger.jsonl 不存在或是空的）。${echo}`
   const counts = LEDGER_KINDS.map(k => `${k} ${byKind[k] ?? 0}`).join('、')
-  const find = (kind: string, needle: string) => source.search(kind, since, LEDGER_QUERY_MAX, matching(needle))
+  const find = (kind: string, needle: string) => source.search(kind, since, LEDGER_QUERY_MAX, needle ? textMatcher(needle) : undefined)
   const notes: string[] = []
   let hit: SearchResult
   if (!kindKnown) {
@@ -311,7 +306,7 @@ export function queryLedger(raw: string | null | LedgerLookup, q: { since?: unkn
   const since = parseSince(q.since, now)
   if (kindIn !== 'commitment' || since === 'bad') return base
   const text = typeof q.text === 'string' ? q.text.trim() : ''
-  const told = source.search('action', since, LEDGER_QUERY_MAX, matching(text), true)
+  const told = source.search('action', since, LEDGER_QUERY_MAX, text ? textMatcher(text) : undefined, true)
   const shown = told.rows
   const rows = shown.map(ledgerRow)
   const fresh = rows.filter(r => !base.includes(r))                  // the widened answer above may already list some of them

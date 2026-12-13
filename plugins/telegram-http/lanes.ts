@@ -34,7 +34,7 @@ import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { isNonPersonKind, whoOf, type CallCheck, type CallRef, type CallWait } from './onsen-client.ts'
 import { createEvents, matterKey, owing, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
 import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } from './lanes-topics.ts'
-import { laneHistory } from './lanes-history.ts'
+import { laneHistory, prepareLaneHistory } from './lanes-history.ts'
 import { journalLimit, journalNames, rotateJournal, fileLines } from './journal-files.ts'
 import { writeLaneState } from './lanes-state-file.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
@@ -323,8 +323,8 @@ export function lanesInit(deps: LanesDeps): void {
   if (deps.role === 'tg') {
     for (const name of journalNames) {
       rotateJournal(join(LANES_DIR, name + '.jsonl'), 0, journalLimit())
-      history().sync(name)
     }
+    prepareLaneHistory(LANES_DIR)
     loadState()
     if (retitleThreads('start')) saveState()        // WO-164 titles: the open threads get their titles from the key (Onsen: at the handshake's sync)
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.jsonl'))
