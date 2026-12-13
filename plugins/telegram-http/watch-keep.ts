@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { writeJsonAtomic } from './atomic-json.ts'
@@ -39,14 +39,13 @@ const spec = z.object({
   wait: waitSpec.optional(),
 }).strict()
 const start = spec.extend({ action: z.literal('start').optional(), timeout: z.string().optional() })
-const entry = spec.extend({ id: z.string().uuid(), started: z.number().int(), deadline: z.number().int() })
+const timestamp = z.number().int().nonnegative().max(8.64e15)
+const entry = spec.extend({ id: z.string().uuid(), started: timestamp, deadline: timestamp })
 type Entry = z.infer<typeof entry>
-export type WatchNotice = { id: string; text: string }
-const registry = z.object({
-  agent: z.string(), running: z.array(entry).max(MAX_RUNNING),
-  pending: z.array(z.object({ id: z.string().uuid(), text: z.string() })),
-})
-type State = z.infer<typeof registry>
+const notice = z.object({ id: z.string().uuid(), text: z.string().min(1) })
+export type WatchNotice = z.infer<typeof notice>
+type State = { agent: string; running: Entry[]; pending: WatchNotice[] }
+type Rejected = { location: string; reason: string; value: unknown }
 type Deps = {
   dir: string; workspace: string; watch: Watch
   deliver(notice: WatchNotice): Promise<boolean>
@@ -66,6 +65,62 @@ function checkSpec(s: z.infer<typeof spec>) {
     const r = parseWatch(scope, Date.now())
     if (!r.who && !r.mine) throw new WatchError('wait 請指定 who 或 mine。')
   }
+}
+
+// Never execute or report another owner's records. Within the right registry,
+// a broken row cannot invalidate a sibling or an already completed result.
+function recover(raw: string, state: State, now: number): Rejected[] {
+  let decoded: unknown
+  try { decoded = JSON.parse(raw) } catch {
+    return [{ location: 'watch-keep.json', reason: 'JSON 格式錯誤', value: raw }]
+  }
+  const root = z.object({ agent: z.string(), running: z.unknown(), pending: z.unknown() }).safeParse(decoded)
+  if (!root.success) return [{ location: 'watch-keep.json', reason: '缺少有效的 agent', value: decoded }]
+  if (root.data.agent !== state.agent) throw Error('wrong watch owner')
+  const rejected: Rejected[] = [], ids = new Set<string>()
+  // A completed result takes precedence over a duplicate running id.
+  for (const key of ['pending', 'running'] as const) {
+    const rows = root.data[key]
+    if (!Array.isArray(rows)) { rejected.push({ location: key, reason: '應為陣列', value: rows }); continue }
+    rows.forEach((value, i) => {
+      const location = `${key}[${i}]`
+      const reject = (reason: string) => { rejected.push({ location, reason, value }) }
+      const parsed = (key === 'running' ? entry : notice).safeParse(value)
+      if (!parsed.success) return reject(`${parsed.error.issues[0]?.path.join('.') || '項目'} 格式錯誤`)
+      const row = parsed.data
+      if (ids.has(row.id)) return reject('id 重複')
+      if ('started' in row) {
+        if (state.running.length >= MAX_RUNNING) return reject('超過 20 個監看上限')
+        try { checkSpec(row) } catch (e) { return reject(e instanceof WatchError ? e.message : '監看條件錯誤') }
+        if (row.deadline - row.started > MAX_MS) return reject('期限超過 7 天')
+        row.started = Math.min(row.started, now)
+        row.deadline = Math.min(row.deadline, now + MAX_MS)
+        if (row.deadline <= row.started) return reject('期限必須晚於開始時間')
+        state.running.push(row)
+      } else state.pending.push(row)
+      ids.add(row.id)
+    })
+  }
+  return rejected
+}
+
+function quarantine(dir: string, rejected: Rejected[]): string {
+  const path = join(dir, 'watch-keep.rejected.json')
+  let prior: unknown[] = []
+  try {
+    chmodSync(path, 0o600) // writeJsonAtomic preserves the mode of an existing file
+    const raw = readFileSync(path, 'utf8')
+    let parsed: unknown
+    try { parsed = JSON.parse(raw) } catch { parsed = raw }
+    prior = Array.isArray(parsed) ? parsed : [parsed]
+  } catch (err: any) { if (err?.code !== 'ENOENT') throw err }
+  writeJsonAtomic(path, [...prior, ...rejected])
+  const lines = rejected.map(({ location, value, reason }) => {
+    const row = z.object({ name: spec.shape.name.catch(''), id: z.string().uuid().catch('') }).safeParse(value)
+    const label = row.success ? [location, row.data.name, row.data.id].filter(Boolean).join(' ') : location
+    return `${label}：${reason}`
+  })
+  return 'watch_keep 已略過以下項目，原始資料移至 watch-keep.rejected.json\n' + lines.join('\n')
 }
 
 function tail(text: string) {
@@ -111,6 +166,7 @@ function runCommand(w: Entry, cwd: string, signal: AbortSignal, output: (s: stri
 export class KeptWatches {
   private file: string
   private state: State
+  private recovery: string[] = []
   private recent: AgentActivity[] = []
   private live = new Map<string, { controller: AbortController; timer: ReturnType<typeof setTimeout>; output: string }>()
   private flushing = false
@@ -121,17 +177,13 @@ export class KeptWatches {
   constructor(private d: Deps) {
     this.file = join(d.dir, 'watch-keep.json')
     const agent = d.watch.d.agent
-    try {
-      this.state = registry.parse(JSON.parse(readFileSync(this.file, 'utf8')))
-      if (this.state.agent !== agent) throw Error('wrong watch owner')
-      for (const w of this.state.running) {
-        checkSpec(w)
-        if (w.deadline <= w.started || w.deadline - w.started > MAX_MS || w.started > Date.now()) throw Error('bad watch lifetime')
-      }
-    } catch (err: any) {
-      if (err?.code !== 'ENOENT') throw Error('cannot load watch-keep.json')
-      this.state = { agent, running: [], pending: [] }
-    }
+    this.state = { agent, running: [], pending: [] }
+    let raw: string
+    try { raw = readFileSync(this.file, 'utf8') }
+    catch (err: any) { if (err?.code === 'ENOENT') return; throw err }
+    const rejected = recover(raw, this.state, Date.now())
+    chmodSync(this.file, 0o600)
+    if (rejected.length) this.recovery.push(quarantine(d.dir, rejected))
   }
 
   private save(next: State) {
@@ -166,7 +218,7 @@ export class KeptWatches {
   }
 
   resume() {
-    const restart: Entry[] = [], ended: Entry[] = [], lines: string[] = []
+    const restart: Entry[] = [], ended: Entry[] = [], lines = this.recovery.splice(0)
     const now = Date.now()
     for (const w of this.state.running) {
       if (this.live.has(w.id)) continue

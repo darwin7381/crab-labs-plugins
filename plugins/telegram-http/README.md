@@ -166,6 +166,8 @@ Stopping a command sends SIGTERM to its process group, then SIGKILL to any survi
 
 `/clear`, TUI restarts and account switches leave these watches running. After a daemon restart, the main gets one summary including the last output of interrupted watches. By default commands and waits end as `interrupted`. Use `"rerun_on_restart":true` only for read-only watches that can safely start over. Those watches keep their original deadlines and are listed in the same summary. The daemon stores the private registry in `watch-keep.json` and the latest command output in a bounded `watch-keep-<id>.tail` file in its state directory.
 
+If a registry entry is invalid, the daemon moves it to `watch-keep.rejected.json` (mode `0600`) and tells the main which entry it skipped and why. Valid watches and pending results are recovered independently.
+
 ## Observability
 
 `agent-watch wait <member> --until offline` ends when the member reports going offline or goes 90 seconds without a report. Use `offline:N` to change the threshold. A member that has never reported matches immediately. `stuck:N` also matches silence after the longer of N and 90 seconds. The output names the condition that woke the wait and exits with code 0.
