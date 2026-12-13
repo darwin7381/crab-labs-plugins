@@ -304,3 +304,11 @@ test('unguarded main and lane replies survive an unavailable lookup, guarded one
   expect(!!lane.isError).toBe(false)
   expect(laneOpens).toEqual(['?by=lane&lane=kot.mail.4'])
 }, 30000)
+
+test('the lane inbox adapter preserves guards on both rails', async () => {
+  const guard = { if_no_newer_from: 'cm71', to: 'eve', text: 'GO' }
+  expect((await laneSend({ ...guard, because: '正在等' })).text).toContain(retraction.preview)
+  expect(lastSend()).toMatchObject({ if_no_newer_from: 'cm71', payload: { lane: 'kot.reflex.38' } })
+  expect((await laneSend({ ...guard, line: 'mail', title: '確認', ask: '執行' })).text).toContain(retraction.preview)
+  expect(guarded.at(-1)).toMatchObject({ if_no_newer_from: 'cm71', sender_session: 'kot.reflex.38' })
+})

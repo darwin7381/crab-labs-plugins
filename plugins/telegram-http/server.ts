@@ -4500,7 +4500,7 @@ if (Lanes.LANES_ON) {
         if (!send || send.line === 'call') {
           // a call: the WO-99 call rail (tier 'call') with the lanes thread / hop / sending-lane marker; the receiver reads why it can't wait first (fleet-mail.ts)
           const body = send?.because ? `因為：${send.because}\n${text}` : text
-          const out = await sendToAgent(to, body, replyTo, noReply, undefined, 'call', { ...extra, minted: (id, ok, cid) => { msgId = id; delivered = ok; callId = cid } })
+          const out = await sendToAgent(to, body, replyTo, noReply, undefined, 'call', { ...extra, if_no_newer_from: send?.if_no_newer_from, minted: (id, ok, cid) => { msgId = id; delivered = ok; callId = cid } })
           return { text: out, msgId, callId, delivered }
         }
         // lanes-golive (C2): mail and feed go through the agent-inbox tool's own rules (fleet-mail.ts), with this agent's credential; the tg daemon has
@@ -4512,7 +4512,7 @@ if (Lanes.LANES_ON) {
           btcc: async (m, path, b) => { const r = await btccMail(m, path, b); if (m === 'POST' && path === '/api/mesh/mail/send') got = r; return r },
           core: async (m, path, b, t) => { const r = await coreFeed(m, path, b, t); if (m === 'POST' && path === '/api/feed/posts') got = r; return r } }
         const res: any = await callInboxTool('send_to_agent', { line: send.line, to, text, title: send.title, ask: send.ask, deadline: send.deadline,
-          no_reply: send.line === 'mail' ? noReply : undefined, touches: send.touches, ref: send.ref }, deps, false)
+          if_no_newer_from: send.if_no_newer_from, no_reply: send.line === 'mail' ? noReply : undefined, touches: send.touches, ref: send.ref }, deps, false)
         const j = (got as { status: number; json: any } | null)
         if (j?.status === 200 && typeof j.json?.id === 'number') msgId = j.json.id
         delivered = j?.status === 200 && (send.line === 'feed' ? typeof j.json?.id === 'number' : !!(j.json?.stored || j.json?.delivered))

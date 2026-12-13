@@ -107,3 +107,22 @@ test('C2 server.ts: the agent-inbox not-main guard covers every inbox tool; the 
   expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)")   // WO-124: the lane's open is 車道讀過; WO-126: the lane id
   expect(src).toContain("await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true)")
 })
+
+test('both lane send tools keep the guard on mail and calls and refuse a guarded feed', async () => {
+  for (const name of ['reply_agent', 'send_to_agent']) {
+    expect(L.laneToolsFor('reflex').find(t => t.name === name)?.inputSchema.properties).toHaveProperty('if_no_newer_from')
+    for (const line of ['mail', 'call']) {
+      const d = await L.routeEvent(peer(`確認是否執行 ${name} ${line}`))
+      expect(await until(() => !!L.__runTok(d.lane!))).toBe(true)
+      const tok = L.__runTok(d.lane!)!
+      try {
+        const guard = line === 'mail' ? 'seen' : 'cm36'
+        await L.callLaneTool(tok, name, { line, to: 'eve', text: 'GO', ask: '確認', title: '確認', because: '正在等', if_no_newer_from: guard })
+        expect(meshOut.at(-1)).toMatchObject({ line, lane: d.lane, if_no_newer_from: guard })
+        const n = meshOut.length
+        expect(await L.callLaneTool(tok, name, { line: 'feed', title: '確認', text: 'GO', if_no_newer_from: 'seen' })).toContain('if_no_newer_from')
+        expect(meshOut.length).toBe(n)
+      } finally { await done(d.lane!) }
+    }
+  }
+}, 30000)

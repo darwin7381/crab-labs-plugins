@@ -19,7 +19,7 @@ export const FLEET_INSTRUCTIONS = FLEET_TEXT
 const TITLE_MAX = 50   // Joey TG chiron:1407: 50, and longer is cut by the server, never refused
 const CUT_NOTE = `標題超過 ${TITLE_MAX} 字，已截短，完整標題在內容第一行。`
 
-const PEER_GUARD = { anyOf: [{ type: 'string' }, { type: 'integer', minimum: 1 }], description: '對方寄來的訊息編號，或 seen（這條對話看過的最新一則）。有更新的訊息就不寄。' }
+export const PEER_GUARD = { anyOf: [{ type: 'string' }, { type: 'integer', minimum: 1 }], description: '對方寄來的訊息編號，或 seen（這條對話看過的最新一則）。有更新的訊息就不寄。' }
 
 export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown, peek?: boolean) => Promise<{ status: number; json: any }>
 /** The main mailbox's pre-send checks and post-delivery receipts for the TG daemon. Lane tools use their own adapter. */
