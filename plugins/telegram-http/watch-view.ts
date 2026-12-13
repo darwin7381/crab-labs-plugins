@@ -29,9 +29,11 @@ const label = (s: string) => states[s] ?? clean(s) ?? '狀態未明'
 
 export function watchRow(raw: any, member: string, now: number) {
   const step = raw.doing ?? raw.last_tool
+  const input = count(raw.tokens?.in), output = count(raw.tokens?.out)
   const last = stamp(raw.last_activity_at ?? step?.since ?? raw.activity_since ?? raw.started_at)
   return { member, id: clean(raw.id, 128), handle: null as string | null, kind: clean(raw.kind) ?? 'subagent', for: clean(raw.for, 120),
     title: clean(raw.title || raw.description), state: clean(raw.state ?? raw.activity) ?? 'unknown', parent: clean(raw.parent, 128), model: clean(raw.model, 120),
+    ...(input !== null && output !== null ? { tokens: { in: input, out: output } } : {}),
     started_at: stamp(raw.started_at ?? raw.turn?.started_at ?? raw.activity_since), last_activity_at: last, ended_at: stamp(raw.ended_at),
     quiet_s: count(raw.quiet_s) ?? age(last, now), doing: clean(step?.tool ?? step?.name ?? (step?.kind === 'thinking' ? '思考中' : step?.kind === 'writing' ? '撰寫中' : null)),
     what: clean(step?.what ?? raw.what, 120), last_text: clean(raw.result ?? raw.last_text, 300), steps: null as Steps | null, note: null as string | null }
@@ -183,6 +185,7 @@ export function rowLine(r: WatchRow, now = Date.now()) {
     r.parent ? '上層 ' + r.parent : null, r.model, r.started_at ? dayTime(r.started_at, now) + ' 開始' : null,
     // a running row: how long it has been silent; one that is over: how long ago it stopped moving (「靜默 1,781 秒」 on a finished job read as a stall)
     [r.doing,r.what].filter(Boolean).join(' '), r.quiet_s === null ? null : r.state === 'running' ? quietMark(r) + '靜默 ' + duration(r.quiet_s) : duration(r.quiet_s) + '前停',
+    r.tokens ? '用量 入 ' + r.tokens.in.toLocaleString('en-US') + '／出 ' + r.tokens.out.toLocaleString('en-US') : null,
     r.last_text ? '結果 ' + r.last_text : null].filter(Boolean).join('　')
 }
 export function stepsText(member: string, value: Steps): string {
