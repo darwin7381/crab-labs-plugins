@@ -134,7 +134,7 @@ test('002f: every time the main is shown is local (UTC+8) and the list says so; 
   expect(parseSince('昨天', 0)).toBe('bad')
 })
 
-test('WO-227 #1: Nestor mesh 34483 (01:57Z) joins the main batch after the hop stop; a no_reply result stays on the ledger', async () => {
+test('WO-227 #1: Nestor mesh 34483 (01:57Z) joins the main batch after the hop stop; a no_reply result rides the digest', async () => {
   reset()
   const st = __lanesState()
   st.lanes['adam.reflex.90'] = { id: 'adam.reflex.90', kind: 'reflex', n: 90, session_id: 's', thread: 'nestor#t-cc8967', status: 'idle', created: '', last: '', transcript: '/x', runs: 1, tokens_in: 0, tokens_out: 0 } as any
@@ -157,9 +157,25 @@ test('WO-227 #1: Nestor mesh 34483 (01:57Z) joins the main batch after the hop s
   expect(await routeEvent(msg(9, '已完成核對，附交件。'))).toMatchObject({ target: 'ledger', thread: 'nestor#t-cc8967' })
   expect(__main().items(r => r.event === 'mesh-loop-9')).toHaveLength(0)
   expect(__events().get('mesh-loop-9')).toMatchObject({ owner: 'router', obligations: [] })
+  expect(__digest()!.text).toMatch(/已完成核對，附交件。.*已停止.*message\(34484\)/)
   expect(ledgerRows().filter(r => r.kind === 'stop')).toHaveLength(1)
   expect(st.threads['nestor#t-cc8967'].stopped).toBeTruthy()
   expect(handed()).toHaveLength(1)
+})
+
+test('a closed thread with no comms number still has a readable original and no handoff item', async () => {
+  reset()
+  const thread = 'eve#t-ff01'
+  __lanesState().threads[thread] = { id: thread, lane: 'main', peer: 'eve', hops: 2, tokens: 0, state: 'closed', created: '', last: '' }
+  const text = '交件明細'.repeat(500) + '合計 1,204.55'
+  const ev = { id: 'mesh-local-result', source: 'mesh', from: 'eve', thread, text, verified: true, no_reply: true, meta: {},
+    notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } } as const
+  expect((await routeEvent(ev)).target).toBe('ledger')
+  const id = __digest()!.text.match(/交件明細.*message\("(ho-[\w-]+)"\)/)?.[1]
+  expect(id).toBeTruthy()
+  expect(await messages.call({ id })).toEndWith(text)
+  expect(__main().items(r => r.event === ev.id)).toHaveLength(0)
+  expect(__events().get(ev.id)?.obligations).toEqual([])
 })
 
 test('WO-227 #2: Kairos 34628 table fits the handoff and survives the 600-character ledger view', async () => {

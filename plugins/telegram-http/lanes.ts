@@ -86,7 +86,7 @@ export const LANES_ON = process.env.GENESIS_LANES === '1'
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const HOP_LIMIT = Number(process.env.LANES_HOP_LIMIT ?? 6)
-import { handoffPreview, peerPreview, savedHandoffPreview, LEDGER_QUERY_DESCRIPTION, TZ_LABEL, stamp } from './lanes-digest.ts'
+import { handoffPreview, messageArg, peerPreview, savedHandoffPreview, LEDGER_QUERY_DESCRIPTION, TZ_LABEL, stamp } from './lanes-digest.ts'
 import { type Followup, FOLLOWUP_CHAIN_MAX, checkCommitmentArgs, checkFollowupArgs, commitmentFromReport, commitmentText, duePending, followupEventText, outcomeFingerprint, promiseFormOn, promiseSentences, sameOutcome, simTime } from './lanes-followup.ts'
 
 const MAX_RUNNING = Number(process.env.LANES_MAX ?? 4)
@@ -3093,6 +3093,17 @@ export function stopNoticeText(why: 'hop' | 'budget'): string {
     + `你最後這一則已經交給 ${D.agent} 的主線，由主線決定怎麼回你。這是系統自動通知，不用回。`
 }
 const meshCall = (ev: InEvent): boolean => ev.source === 'mesh' && (ev.line ?? 'call') === 'call'
+/** The inbox keeps the original by comms id. If logging gave it no number, keep a readable local copy
+ *  under a handoff id without opening an obligation or enqueuing a main item. */
+function stoppedDelivery(ev: InEvent): string {
+  const ref = ev.btcc_msg_id ?? ev.id
+  if (/^(?:mesh-)?[1-9]\d{0,17}$/.test(ref)) return ref
+  const saved = events.get(ev.id)?.stopped_delivery
+  if (saved) return saved
+  const hid = `ho-${shortId()}`
+  ledger({ lane: 'router', thread: ev.thread, event: ev.id, kind: 'escalation', text: `〔${hid}〕${ev.text}`, refs: { handoff: hid } })
+  return hid
+}
 function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'; note: string }, laneId: string | null): Decision {
   const why = gate.note
   const call = meshCall(ev)
@@ -3102,7 +3113,8 @@ function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'
   // M3 (PL1): the stopped event's record says why and where (the router opens it here, with what it owes; the hand-over below moves it to the main)
   const peer = ev.source === 'mesh' && !ev.no_reply && !quiet && !ev.synthetic && !!ev.from && ev.from !== 'main'
   const record = recordInbound(ev, { owner: quiet ? 'router' : laneId ?? 'main', lane: laneId && laneId !== 'main' ? laneId : null, thread: t?.id ?? ev.thread ?? null,
-    obligations: peer ? [{ kind: 'peer', level: 'answer', to: ev.from.toLowerCase(), req: ev.btcc_msg_id }] : [], fields: { stop: { why: gate.why, thread: t?.id ?? ev.thread ?? null, note: why } } })
+    obligations: peer ? [{ kind: 'peer', level: 'answer', to: ev.from.toLowerCase(), req: ev.btcc_msg_id }] : [],
+    fields: { stop: { why: gate.why, thread: t?.id ?? ev.thread ?? null, note: why }, ...(quiet ? { stopped_delivery: stoppedDelivery(ev) } : {}) } })
   const owesPeer = peer && record?.peer_reply !== 'none'
   if (t) {
     t.stopped = why
@@ -3236,7 +3248,7 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
     const laneClosed = t?.state === 'closed' || (t?.lane && laneSummary(t.lane)?.status === 'closed')
     if (t && (!t.peer || t.peer === ev.from) && (t.stopped || laneClosed)) {
       const gated = t.stopped && !laneClosed
-      const target = ev.urgency === 'silent' || (gated && ev.no_reply) ? 'ledger' : 'main'
+      const target = ev.urgency === 'silent' || ev.no_reply ? 'ledger' : 'main'
       closed = { rule: 'closed-thread', target, thread: t.id, note: `already stopped: routed to ${target}` }
       if (gated && target === 'main') {
         // Older state has no flag. Its event journal records the stop and any call already handed to the main.
@@ -3245,8 +3257,7 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
         if (!t.stop_call_handed) { t.stop_call_handed = true; saveState() }
         return handed ? { ...closed, batch: true, note: '已交主線，併批' } : closed
       }
-      // A lane that simply closed still forwards its non-silent results, including no_reply.
-      if (target === 'main' && !ev.no_reply && r.to !== 'ledger') return closed
+      if (target === 'main' && r.to !== 'ledger') return closed
     }
   }
   switch (closed ? 'ledger' : r.to) {
@@ -3277,7 +3288,8 @@ async function applyRule(r: Rule, ev: InEvent): Promise<Decision> {
       const o = threadOwnerFor(ev)
       const thread = closed?.thread ?? o?.thread ?? ev.thread ?? null
       // Record the FYI before delivery so it stays in the activity list and the recipient owes no reply.
-      const record = recordInbound(ev, { owner: closed?.target === 'main' ? 'main' : 'router', lane: o && o.owner !== 'main' ? o.owner : null, thread, fields: o ? { answers: o.owner } : {} })
+      const record = recordInbound(ev, { owner: closed?.target === 'main' ? 'main' : 'router', lane: o && o.owner !== 'main' ? o.owner : null, thread,
+        fields: closed?.target === 'ledger' ? { stopped_delivery: stoppedDelivery(ev) } : o ? { answers: o.owner } : {} })
       ledger({ lane: 'router', thread, event: ev.id, kind: 'fyi',
         text: `${ev.from}${o ? `（回覆 ${o.owner} 的提問）` : ''}：${ev.text.slice(0, 300)}`,
         refs: { btcc_msg_id: ev.btcc_msg_id ?? null, ...(o ? { answers: o.owner } : {}) } })
@@ -9060,7 +9072,8 @@ function digestInfo(mailbox?: MailboxView): { text: string; fields: Record<strin
   const shown: Record<string, number> = {}
   for (const r of main.items(r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound')))
     for (const [id, v] of Object.entries((r.events ?? {}) as Record<string, number>)) shown[id] = Math.max(Number(shown[id]) || 0, Number(v) || 0)
-  const changed = events.rows(e => inViews(e) && e.version > Math.max(Number(shown[e.id]) || 0, Number(e.main_seen) || 0))   // main_seen: what the main changed itself
+  const changed = events.rows(e => inViews(e) && !(e.stopped_delivery && shown[e.id]) &&
+    e.version > Math.max(Number(shown[e.id]) || 0, Number(e.main_seen) || 0))   // main_seen: what the main changed itself
   const standing = standingLines()
   const box = mailbox?.lines ?? []
   if (!changed.length && !standing.proposals.length && !mailbox?.cards.length) return null    // a hold or mailbox read error rides only with actual news
@@ -9116,6 +9129,8 @@ function digestLine(e: Row, whole = false): DigestLine {
   const fit = (t: string, n: number, event?: string): string => whole ? String(t).replace(/\s+/g, ' ').trim() : clipClause(t, n, event)
   const obs: Ob[] = e.obligations ?? []
   const who = laneLabelOf(String(e.lane ?? e.owner ?? ''))
+  if (e.stopped_delivery && !whole) return { id: e.id, group: 2, keep: true, label: who,
+    line: `• ${stamp(e.created)}｜${who}｜${clip(e.text, 120)}｜來自 ${e.from}｜對話線已停止，不用回。全文：message(${messageArg(e.stopped_delivery)})` }
   const handed = obs.find(o => o.kind === 'main' && o.state === 'open'), joey = obs.find(o => o.kind === 'joey')
   const st: string[] = []
   const unrun = (o: Ob): string | null => o.state === 'dropped' ? '沒有處理（對話線已關閉）' : o.state === 'merged' ? `併入 ${o.into ?? '另一件'} 一起處理` : null
