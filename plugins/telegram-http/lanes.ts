@@ -1008,7 +1008,9 @@ function loadState(): void {
   catch (e) { D.log('warn', `lanes: archive index unavailable: ${e}`) }
   S = readJson<State>(statePath(), null as unknown as State) ?? ({} as State)
   S.counters ??= {}; S.lanes ??= {}; S.threads ??= {}; S.outbound ??= {}; S.botmsgs ??= {}; S.topics ??= {}; S.tickets ??= {}; S.pushes ??= {}; S.followups ??= {}
-  for (const l of Object.values(S.lanes)) if (l.status === 'running') l.status = 'idle'   // processes died with the old daemon
+  // The previous processes died. Keep these startup edits mutable so cache
+  // recovery before the first save cannot restore the old 'running' status.
+  const interrupted = Object.values(S.lanes).filter(l => l.status === 'running')
   rebuildKeyIndex()
   // Restored JSON has no external references yet. Newly created and addressed
   // rows retain their normal object identity for the lifetime of the daemon.
@@ -1032,6 +1034,7 @@ function loadState(): void {
       rowFile = file
     } catch (e) { file?.close(); D.log('warn', `lanes: keeping decoded state after cache initialization failed: ${e}`) }
   }
+  for (const lane of interrupted) { lane.status = 'idle'; S.lanes[lane.id] = lane }
 }
 const stateWarning = (message: string) => D.log('warn', message)
 function saveState(): void {

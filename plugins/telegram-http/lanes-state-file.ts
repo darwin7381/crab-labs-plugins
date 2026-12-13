@@ -72,7 +72,7 @@ const packed = new WeakMap<object, Packed>()
 
 // Only rows still represented by offsets are unchanged since the last durable
 // snapshot. Never overwrite a mutable reference or resurrect a deleted key.
-export function bindStateSnapshot(path: string, state: Record<string, unknown>, warn = console.warn) {
+export function bindStateSnapshot(path: string, state: Record<string, unknown>, warn: Snapshot['warn'] = console.warn) {
   const snapshot = { path, state, warn }
   for (const table of Object.values(state)) {
     if (!table || typeof table !== 'object') continue
@@ -92,13 +92,13 @@ function readPacked(saved: Packed, id: string, index: number): object {
       if (!table || typeof table !== 'object') continue
       const p = packed.get(table)
       if (!p || p.file !== saved.file) continue
+      p.views = undefined
       for (const k in p.data) {
         if (typeof p.data[k] !== 'number') continue
         if (!disk[key] || !Object.hasOwn(disk[key], k) || !disk[key][k] || typeof disk[key][k] !== 'object')
           throw Error('missing cached row in ' + key + ' snapshot')
         p.data[k] = disk[key][k]
       }
-      p.views = undefined
     }
     return saved.data[id] as object
   }
@@ -168,7 +168,7 @@ export function* viewStateRows<T extends object, K extends Extract<keyof T, stri
   for (const id in saved?.data ?? rows) yield stateView(rows, id, fields)!
 }
 
-export function writeLaneState(path: string, state: Record<string, unknown>, warn = console.warn): void {
+export function writeLaneState(path: string, state: Record<string, unknown>, warn: Snapshot['warn'] = console.warn): void {
   const tmp = path + '.' + process.pid + '.tmp'
   const fd = openSync(tmp, 'w', 0o600)
   let copyFailed = false

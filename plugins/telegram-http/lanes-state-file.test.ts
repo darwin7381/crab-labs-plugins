@@ -102,3 +102,27 @@ test('a failed range copy retries a full atomic write even on the first save', (
     expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ rows: source })
   } finally { file.close(); rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('a cache failure on the first save preserves startup changes to formerly running lanes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'row-boot-'))
+  try {
+    const run = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
+      import { writeFileSync } from 'node:fs'
+      import { StateRowFile } from './lanes-state-file.ts'
+      import { lanesInit, noteTopicName } from './lanes.ts'
+      const dir = process.env.LANES_DIR
+      const lanes = Object.fromEntries(Array.from({ length: 300 }, (_, n) =>
+        ['w' + n, { id: 'w' + n, kind: 'worker', status: n ? 'new' : 'running', thread: 't' + n, last: new Date().toISOString() }]))
+      writeFileSync(dir + '/state.json', JSON.stringify({ lanes }))
+      lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, transcriptDir: dir, log() {} })
+      StateRowFile.prototype.copy = StateRowFile.prototype.row = () => { throw Error('cache unavailable') }
+      noteTopicName(123, 'first change')
+      process.exit(0)
+    `], { cwd: import.meta.dir, env: { ...process.env, HOME: dir, LANES_DIR: dir, GENESIS_LOGOS_URL: '' } })
+    expect(run.success).toBe(true)
+    const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
+    expect(saved.lanes.w0.status).toBe('idle')
+    expect(saved.lanes.w299.status).toBe('new')
+    expect(saved.topic_names['123']).toBe('first change')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
