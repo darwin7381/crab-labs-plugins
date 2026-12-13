@@ -110,7 +110,7 @@ import { serviceFetch } from './service-http.ts'
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities, telegramCommand } from './entities.ts'
 import { FORWARDERS, bearerIdentity, cachedCredentialFile, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
-import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
+import { BASELINE_AFTER, OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
 import * as Onsen from './onsen-client.ts'
 import * as OnsenEdit from './onsen-edit.ts'
 import * as OnsenStatus from './onsen-status.ts'
@@ -2333,12 +2333,23 @@ function maybeAutoAckScheduled(runId: string | undefined): void {
 const inboxTakeSelected = INBOX_ONLY && switchOn(process.env.ONSEN_TAKE, INBOX_SELF)
 const inboxPaired = INBOX_ONLY && Number(process.env.LANES_TG_PORT) > 0
 let inboxUsesTake = inboxTakeSelected ? true : inboxPaired ? undefined : false
-async function inboxDeliveryMode() {
+async function inboxDeliveryMode(probeEmptyPull = false): Promise<{ selected: boolean; ready: boolean }> {
   if (!inboxPaired || inboxUsesTake === false) return { selected: inboxUsesTake === true, ready: false }
   const peer = await Lanes.telegramHealth()
+  if (probeEmptyPull && !peer && !inboxTakeSelected && onsenInbox && !onsenInbox.readError && !onsenInbox.based &&
+      !onsenInbox.pending.length && onsenInbox.lastSeq === onsenInbox.ackedSeq) {
+    // A fresh pull inbox can start while its Telegram daemon is down. Ask for the reset
+    // cursor, beyond any real sequence, so a mode check never fetches or acknowledges work.
+    const check = await onsenReq?.('GET', `/inbox?after=${BASELINE_AFTER}&wait=0&limit=1&host=${encodeURIComponent(inboxHost)}`, undefined, 5000)
+    if (check?.status === 200 && check.json?.reset === true && Number.isSafeInteger(check.json.continue_after) &&
+        Array.isArray(check.json.items) && !check.json.items.length) {
+      inboxUsesTake = false
+      return { selected: false, ready: false }
+    }
+  }
   const legacyPeer = peer?.ok === true && peer.plugin === 'telegram-http' && peer.agent === INBOX_SELF &&
     peer.connector && !('take_selected' in peer.connector)
-  if (inboxUsesTake !== true && (legacyPeer || (peer && !peer.agent && !peer.connector))) {
+  if (inboxUsesTake !== true && (legacyPeer || (peer && typeof peer === 'object' && Object.keys(peer).length === 0))) {
     inboxUsesTake = false
     return { selected: false, ready: false }
   }
@@ -2356,6 +2367,7 @@ async function inboxCallReply(to: string, ref: unknown, explicitWork = false) {
 }
 const ONSEN_PULL_ON = INBOX_ONLY && switchOn(process.env.ONSEN_PULL, INBOX_SELF)
 const ONSEN_SEND_ON = INBOX_ONLY && switchOn(process.env.ONSEN_SEND, INBOX_SELF)
+const inboxHost = (process.env.ONSEN_HOST ?? '').trim() || hostname().replace(/\.local$/, '')
 const onsenInbox: OnsenInbox | null = INBOX_ONLY ? new OnsenInbox({ file: join(STATE_DIR, 'onsen-inbox.json'), log }) : null
 const onsenReq = ONSEN_PULL_ON || ONSEN_SEND_ON ? (() => {
   const c = new Onsen.OnsenClient({ fetch: fleetFetch, dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: INBOX_SELF, record: false,
@@ -2371,8 +2383,8 @@ const onsenReq = ONSEN_PULL_ON || ONSEN_SEND_ON ? (() => {
   }
 })() : null
 const onsenPuller: OnsenPuller | null = ONSEN_PULL_ON && onsenReq && onsenInbox ? new OnsenPuller({ req: onsenReq, base: ONSEN_BASE, inbox: onsenInbox,
-  takeSelected: inboxUsesTake === false ? undefined : async () => inboxUsesTake ?? (await inboxDeliveryMode()).selected,
-  deliver: (it, again) => deliverPulled(it, again), log, host: (process.env.ONSEN_HOST ?? '').trim() || hostname().replace(/\.local$/, ''),
+  takeSelected: inboxUsesTake === false ? undefined : async () => inboxUsesTake ?? (await inboxDeliveryMode(true)).selected,
+  deliver: (it, again) => deliverPulled(it, again), log, host: inboxHost,
   ...(Number(process.env.ONSEN_PERSON_RETRY_MS) > 0 ? { laterMs: Number(process.env.ONSEN_PERSON_RETRY_MS) } : {}),   // WO-194 A.2: tests only
   ...(process.env.ONSEN_PULL_WAIT_S ? { waitS: Number(process.env.ONSEN_PULL_WAIT_S) } : {}),
   ...(process.env.ONSEN_PULL_BACKOFF_MS ? { minBackoffMs: Number(process.env.ONSEN_PULL_BACKOFF_MS), maxBackoffMs: Number(process.env.ONSEN_PULL_BACKOFF_MS) * 4 } : {}) }) : null
@@ -2575,6 +2587,7 @@ async function inboxDecide(args: Record<string, unknown>): Promise<{ text: strin
 /** WO-157: what the sender wrote as fields for the receiver's decideWake (an Onsen item's kind, the urgency of a daemon's own notice). Never put in the
  *  meta: the session reads the meta as the channel tag's attributes, and nothing an agent reads changes */
 type WakeFacts = { ledger_text?: string; local_msg_id?: boolean; onsen_items?: ItemRef[]; item_kind?: string; urgency?: 'interrupt' | 'ordered' | 'silent'; refs?: ThreadRefs; call_id?: string; answers_call?: string; ask?: string; deadline?: string }
+const MESH_TEXT_LIMIT = 4000
 const URGENCY_FIELDS = new Set(['interrupt', 'ordered', 'silent'])
 function wakeFactsOf(body: Record<string, unknown> | null | undefined): WakeFacts {
   const k = typeof body?.item_kind === 'string' && /^[a-z_]{1,24}$/.test(body.item_kind) ? body.item_kind : undefined
@@ -2586,7 +2599,8 @@ function wakeFactsOf(body: Record<string, unknown> | null | undefined): WakeFact
   // but it is no Call of this agent's: its state is the recipient's (a caller's PUT …/state is 403); the event keeps answers_call, not call_id
   const answers = Onsen.answeredCall(body?.refs) ?? undefined
   const call = !answers && body?.call_id != null && /^\d{1,18}$/.test(String(body.call_id)) ? String(body.call_id) : undefined
-  return { ...(k ? { item_kind: k } : {}), ...(u ? { urgency: u } : {}), ...(refs ? { refs } : {}), ...(call ? { call_id: call } : {}),
+  return { ...(typeof body?.text === 'string' && body.text.length > MESH_TEXT_LIMIT ? { ledger_text: body.text } : {}),
+    ...(k ? { item_kind: k } : {}), ...(u ? { urgency: u } : {}), ...(refs ? { refs } : {}), ...(call ? { call_id: call } : {}),
     ...(typeof body?.ask === 'string' ? { ask: body.ask } : {}), ...(typeof body?.deadline === 'string' ? { deadline: body.deadline } : {}),
     ...(answers ? { answers_call: answers } : {}), ...(call && body?.msg_id == null ? { local_msg_id: true } : {}) }
 }
@@ -2603,6 +2617,7 @@ function laneEventOf(n: { method: string; params: unknown }, verified?: boolean,
   const btcc = meta.btcc_msg_id ?? meta.msg_id
   const hop = Number(meta.hop)
   const wake = Lanes.wakeKind(from, text, meta.wake)
+  const { ledger_text, ...routing } = facts
   return {
     id: `mesh-${btcc ?? `${Date.now()}-${randomBytes(2).toString('hex')}`}`, source: 'mesh', from, text, meta, notif: n,
     verified: verified ?? meta.verified === 'true',
@@ -2613,7 +2628,7 @@ function laneEventOf(n: { method: string; params: unknown }, verified?: boolean,
     ...(btcc ? { btcc_msg_id: String(btcc) } : {}),
     ...(wake ? { wake } : {}),
     line: Lanes.lineOf(meta.line) ?? (wake === 'mail' ? 'mail' : 'call'),
-    ...facts,
+    ...routing, ...(routing.onsen_items?.length && ledger_text ? { ledger_text } : {}),
   }
 }
 // lanes-golive (C1, C3): THE entrance of a mesh notification with lanes on, from either daemon: the router decides (the agent-inbox daemon asks the tg
@@ -5417,7 +5432,7 @@ type InboundBody = { text?: string; from?: string; verified_from?: string; chat_
   no_reply?: boolean; op?: string | number; wake?: unknown; ring?: unknown; dedupe?: unknown; refs?: unknown; call_id?: string }
 type InboundAnswer = { code: number; json: Record<string, unknown> }
 async function deliverInbound(body: InboundBody | null, verdict: Verdict, o: { holdUnsigned: boolean; trusted: boolean; src: 'inject' | 'onsen'; item?: ItemRef }): Promise<InboundAnswer> {
-  const text = typeof body?.text === 'string' ? body.text.slice(0, 4000) : ''
+  const text = typeof body?.text === 'string' ? body.text.slice(0, MESH_TEXT_LIMIT) : ''
   const opRef = body?.op != null && OP_REF_RE.test(String(body.op).trim()) ? String(body.op).trim() : ''
   if (!text) return { code: 400, json: { error: 'text required' } }
   // Forged = unsigned, but the claimed name is an identity that DOES sign. That can only
@@ -5536,7 +5551,7 @@ async function deliverInboundTaken(body: InboundBody, text: string, opRef: strin
       },
     }
     // lanes-golive (C3): one entrance into the main: the router (1.52.0, WO-158: no hub doorbell any more)
-    const d = await laneDeliverMesh(notification, verdict.verified, !ring, { ...wakeFactsOf(body as unknown as Record<string, unknown>), ...(item ? { onsen_items: [item], ...(body.text !== text ? { ledger_text: body.text } : {}) } : {}) })
+    const d = await laneDeliverMesh(notification, verdict.verified, !ring, { ...wakeFactsOf(body as unknown as Record<string, unknown>), ...(item ? { onsen_items: [item] } : {}) })
     if (ring && !d) {
       log('warn', `ring from ${from} NOT delivered: no lanes router to ask (the mailbox tries again later)`)
       return { code: 200, json: { injected: false, error: 'lanes router unreachable: ring not delivered' } }
