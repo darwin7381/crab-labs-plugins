@@ -720,8 +720,12 @@ function observe(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, 
       const startMs = typeof vd.turn_started_at === 'string' && !Number.isNaN(Date.parse(vd.turn_started_at)) ? Date.parse(vd.turn_started_at) : Date.parse(workAt)
       const t = f.turn ?? (works ? { id: `turn-${startMs}`, started_at: isoMs(startMs), trigger: { kind: 'other' as const } } : null)
       // WO-168: a waiting record without a judge's verdict names its menu in waitingFor (the program's kind, or the registry's words)
-      const menu: Exclude<VerdictMenu, 'none'> | null = obsMenu(view.state === 'waiting' ? (v?.state === 'waiting_for_human' ? (v.menu === 'none' ? null : v.menu)
-        : isVerdictMenu(vd.waitingFor) && vd.waitingFor !== 'none' ? vd.waitingFor : registryMenu(vd.waitingFor))
+      // WO-168 stage 3 (Chiron 11-28 01:16Z): one source for the menu's kind. The record's waitingFor (menuKindOf: the judge's kind, or the
+      // program's when the judge could only say `other`) names the blocker too; the judge's raw menu only when the record has no kind of its own.
+      // Before: waitingFor resume_picker and the blocker's menu_kind other in the same record
+      const own = isVerdictMenu(vd.waitingFor) && vd.waitingFor !== 'none' ? vd.waitingFor : null
+      const menu: Exclude<VerdictMenu, 'none'> | null = obsMenu(view.state === 'waiting' ? (own ?? (v?.state === 'waiting_for_human' ? (v.menu === 'none' ? null : v.menu)
+        : registryMenu(vd.waitingFor)))
         : view.state === 'idle' && vd.dialog_open === true ? 'other' : null)                 // statusOf: a dialog open outside a turn
       // WO-180 (Chiron 04:42Z, 3): a blocker lasts while each record in a row shows it (the same reason and menu kind); a record with none ends it, so
       // the next menu is a new blocker (a new id, since = when it appeared), not the one before it (/status took /theme's id and since across a
