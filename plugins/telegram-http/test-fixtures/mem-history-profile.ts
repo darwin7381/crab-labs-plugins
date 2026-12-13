@@ -13,7 +13,7 @@ function count(op: string, n: number) {
   const v = calls[key] ??= [0, 0]
   v[0]++; v[1] += n
 }
-const denied = (path: unknown) => String(path).split('/').some(p => p === '.env' || p === '.secrets' || p === 'auth.json' || p.endsWith('.credential') || p === 'mesh-credential')
+const denied = (path: unknown) => String(path).split('/').some(p => p === '.env' || p === '.secrets' || p === '.telegram-state' || p === 'auth.json' || p.endsWith('.credential') || p === 'mesh-credential')
 const loadFile = (...args: Parameters<typeof read>) => {
   if (denied(args[0])) throw Object.assign(new Error('private path unavailable'), { code: 'ENOENT' })
   const v = read(...args)

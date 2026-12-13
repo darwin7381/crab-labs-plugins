@@ -87,7 +87,7 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
   ready?: (h: any) => boolean, preload?: string): Promise<TgDaemon> {
   const roamer = env.ROAMER_MODE === '1'
   ready ??= roamer ? (h => h?.polling === true) : (h => h?.ok === true)
-  const home = join(root, 'home'), ws = join(root, 'ws'), stateDir = join(ws, '.telegram-state')
+  const home = join(root, 'home'), ws = join(root, 'ws'), stateDir = env.TELEGRAM_STATE_DIR ?? join(ws, '.telegram-state')
   for (const d of [home, ws, stateDir, join(ws, '.lanes')]) mkdirSync(d, { recursive: true })
   writeFileSync(join(stateDir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: [String(joey)], groups: {}, pending: {}, ackReaction: '' }))
   try { copyFileSync(join(PLUGIN, 'lanes-router.fleet.json'), join(ws, '.lanes', 'router.json')) } catch {}
