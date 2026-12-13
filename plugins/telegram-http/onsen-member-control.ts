@@ -32,7 +32,7 @@ const error = (text: string) => ({ text, isError: true })
 /** Onsen authorizes the requester. Only the target connector runs the delivered control Item.
  * Keep the claim while waiting for the matching final Stop, without blocking the rest of the inbox. */
 export class MemberControls {
-  private requester?: Main
+  private requester?: Main & { command: Command; id?: string; confirmed: Promise<boolean> }
   private pending?: { item: Control; main: Main; finish: (ok: boolean) => void }
   private latest?: { id: string; result: Promise<boolean> }
 
@@ -49,16 +49,25 @@ export class MemberControls {
     const path = '/v1/members/' + encodeURIComponent(this.d.agent) + '/controls'
     const body = { command, reason: reason.trim(), session_id: 'main', turn_id: main.turn }
     // Delivery can beat the POST response. Bind the authenticated main before the request leaves.
-    this.requester = { ...main }
+    const { promise, resolve } = Promise.withResolvers<boolean>()
+    const binding: NonNullable<typeof this.requester> = { ...main, command, confirmed: promise }
+    this.requester = binding
     const r = await this.d.req('POST', path, body).catch(() => null)
     const item = r?.json?.data
-    if (r?.status !== 201 || !item?.id) return error(r?.json?.error?.message ?? '未收到 Onsen 的確認，請查收件。')
+    if (r?.status !== 201 || !item?.id) {
+      if (this.requester === binding) this.requester = undefined
+      resolve(false)
+      return error(r?.json?.error?.message ?? '未收到 Onsen 的確認，請查收件。')
+    }
+    binding.id = item.id
+    resolve(true)
     return { text: 'Onsen 已記錄 #' + item.id + '，本回合結束、主線空閒後執行 ' + command + '。' }
   }
 
   private authorized(item: Control, target: Main): boolean {
     const by = this.requester
     return item.from === this.d.agent && !!by && by.turn === item.payload.turn_id
+      && by.id === item.id && by.command === item.payload.command
       && by.pid === target.pid && by.sessionId === target.sessionId
   }
 
@@ -68,8 +77,21 @@ export class MemberControls {
     const r = await this.d.req('GET', '/v1/items/' + id).catch(() => null)
     if (r?.status === 404) return true
     if (r?.status !== 200 || r.json?.data?.id !== id) return false
-    void this.accept(r.json.data).then(ok => { if (!ok) this.d.warn('control #' + id + ' not applied') })
+    if (r.json.data.state !== 'waiting') return true
+    void this.accept(r.json.data).then(ok => this.reportPull(id, ok))
     return true
+  }
+
+  private async reportPull(id: string, applied: boolean): Promise<void> {
+    const path = '/v1/members/' + encodeURIComponent(this.d.agent) + '/controls/' + id + '/outcome'
+    const outcome = applied ? 'applied' : 'not_applied'
+    for (const delay of [0, 1000, 5000]) {
+      if (delay) await Bun.sleep(delay)
+      const r = await this.d.req('POST', path, { outcome }).catch(() => null)
+      if (r && r.status >= 200 && r.status < 300) return
+      if (r && r.status < 500 && r.status !== 429) break
+    }
+    this.d.warn('control #' + id + ' could not report ' + outcome)
   }
 
   accept(item: Control): Promise<boolean> {
@@ -77,6 +99,9 @@ export class MemberControls {
       || item.message_id || item.action_id || item.relay || !item.from || !commandOf(item.payload?.command)
       || !item.payload.turn_id || !item.payload.reason) return Promise.resolve(false)
     if (this.latest?.id === item.id) return this.latest.result
+    const by = this.requester
+    if (by && !by.id && by.turn === item.payload.turn_id)
+      return by.confirmed.then(ok => ok && this.requester === by && this.accept(item))
     this.statusRecord()
     const main = this.d.main()
     if (!main || this.pending || !this.authorized(item, main) || (main.turn ?? main.last) !== item.payload.turn_id) return Promise.resolve(false)

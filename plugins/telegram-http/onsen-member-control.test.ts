@@ -177,3 +177,40 @@ test('the registered MCP main requests its own restart and the daemon runs the n
     api.stop()
   }
 }, 25_000)
+
+test('a failed POST revokes even a delivery that raced the response', async () => {
+  for (const status of [0, 429]) {
+    const { main, item, args } = fixture()
+    const executed: string[] = []
+    const response = Promise.withResolvers<any>()
+    const controls = new MemberControls({
+      agent: 'pheme', main: () => main, owns: () => true, warn: () => {},
+      req: () => response.promise, execute: async command => { executed.push(command); return true },
+    })
+    const call = controls.call('verified', args)
+    const early = controls.accept(item)
+    Object.assign(main, { turn: null, last: 't1', ready: true })
+    controls.statusRecord()
+    if (status) response.resolve({ status, json: { error: { message: '下次 12:00' } } })
+    else response.reject(new Error('network'))
+    const result = await call
+    expect(result.isError).toBe(true)
+    if (status) expect(result.text).toContain('12:00')
+    expect(await early).toBe(false)
+    expect(await controls.accept({ ...item, id: '33' })).toBe(false)
+    expect(executed).toEqual([])
+  }
+})
+
+test('pull reports the outcome after Stop or rejection, independently of the inbox ACK', async () => {
+  for (const applied of [true, false]) {
+    const { controls, main, requests, args } = fixture()
+    if (applied) await controls.call('verified', args)
+    expect(await controls.pull('27')).toBe(true)
+    if (applied) expect(requests.at(-1)?.[0]).toBe('GET')
+    Object.assign(main, { turn: null, last: 't1', ready: true })
+    controls.statusRecord()
+    await Bun.sleep(0)
+    expect(requests.at(-1)).toEqual(['POST', '/v1/members/pheme/controls/27/outcome', { outcome: applied ? 'applied' : 'not_applied' }])
+  }
+})
