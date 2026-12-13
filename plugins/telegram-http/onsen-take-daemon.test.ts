@@ -257,11 +257,17 @@ test.each(['none', 'other PID', 'unknown PID'])('a busy main survives a late fir
   expect((await health()).main_stream).toBe(false)
   const abort = new AbortController()
   const get = await fetch(d.base + '/mcp', { headers: { Authorization: 'Bearer test-loopback', Accept: 'text/event-stream', 'mcp-session-id': sid }, signal: abort.signal })
-  clean.push(() => abort.abort())
+  // Keep the response alive until teardown. Bun can collect an unread
+  // response and close its SSE connection while the health checks run.
+  clean.push(async () => {
+    abort.abort()
+    await get.body?.cancel().catch(() => {})
+  })
   expect(get.status).toBe(200)
   await waitFor(async () => await active() === Number(other) + 1)
   await waitFor(async () => (await health()).main_stream === true)
   await Bun.sleep(1400)
+  expect((await health()).main_stream).toBe(true)
   expect(warnings()).toHaveLength(1)
   expect(existsSync(capture)).toBe(false)
 }, 12000)
