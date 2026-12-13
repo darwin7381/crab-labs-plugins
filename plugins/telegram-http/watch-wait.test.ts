@@ -1,7 +1,10 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { WatchStarts } from './watch-starts.ts'
+import { osProcStart } from './onsen-status.ts'
 import { Watch } from './watch-tool.ts'
 import { memberView } from './watch-view.ts'
 import { conditions, evaluateWait, timeoutSeconds, waitForWatch } from './watch-wait.ts'
@@ -410,3 +413,45 @@ test('native waits format allowed structured hit data and a stuck alias; the MCP
   const watch = new Watch({ ...base, now: () => epoch, localStatus: () => ({ work: sample(1), blockers: [refusal] }) })
   expect(await watch.call({ who: 'self', until: 'refused', timeout: '0' })).toBe(newHit.refused.replace('peer', 'self'))
 })
+
+test.each(['0', '1'])('the installed watch CLI reads all context and refusal fields from a registered main (lanes=%s)', async lanes => {
+  const root = mkdtempSync(join(tmpdir(), 'watch-local-ctx-')), ws = join(root, 'ws'), claude = join(root, 'home', '.claude')
+  const project = join(claude, 'projects', ws.replace(/[^a-zA-Z0-9]/g, '-')), state = join(ws, '.telegram-state')
+  const sid = randomUUID(), transcript = join(project, sid + '.jsonl'), pid = process.pid
+  for (const path of [project, state, join(ws, '.lanes'), join(claude, 'sessions'), join(claude, 'quota-live')]) mkdirSync(path, { recursive: true })
+  writeFileSync(join(claude, 'sessions', pid + '.json'), JSON.stringify({ pid, sessionId: sid, cwd: ws, kind: 'interactive',
+    status: 'idle', startedAt: Date.now() - 1000, procStart: osProcStart(pid) }))
+  writeFileSync(join(ws, '.lanes', 'main-expected'), sid)
+  new WatchStarts(state).request(pid, 'previous-main', 'nestor')
+  const at = '2026-12-13T08:13:00.000Z'
+  writeFileSync(join(claude, 'quota-live', sid + '.json'), JSON.stringify({ session_id: sid, context_window_size: 1000000,
+    context_used_pct: 82, context_at: at, seven_day_pct: null }))
+  const rows = [{ type: 'assistant', message: { model: 'claude-fixture', usage: { input_tokens: 820000 } }, timestamp: iso(epoch) },
+    ...Array.from({ length: 6 }, () => ({ type: 'system', subtype: 'compact_boundary', timestamp: at, compactMetadata: { trigger: 'auto', preTokens: 968224, postTokens: 19401 } })),
+    ...[1, 2].map(n => ({ type: 'system', subtype: 'model_refusal_no_fallback', timestamp: n === 2 ? at : '2026-12-13T08:12:00Z', apiRefusalCategory: 'reasoning_extraction' }))]
+  writeFileSync(transcript, rows.map(r => JSON.stringify({ ...r, sessionId: sid })).join('\n') + '\n')
+  const api = startBotApiMock()
+  let d
+  try {
+    d = await startTgDaemon(api, root, 111, { GENESIS_LANES: lanes, ONSEN_BASE: 'http://127.0.0.1:1', ONSEN_RECORD: '0',
+      ONSEN_PEER_LOOKUP: '0', ONSEN_REGISTRY_CLI: '0', ONSEN_CREDENTIAL_FILE: join(root, 'unused') })
+    await d.client()
+    const tokenDir = join(root, 'tok'), hook = lanes === '0' ? '/watch/main-restart' : '/lanes/main-event'
+    const registered = await fetch('http://127.0.0.1:' + d.port + hook, { method: 'POST', headers: {
+      Authorization: 'Bearer ' + readFileSync(join(tokenDir, String(d.port)), 'utf8').trim(), 'content-type': 'application/json',
+    }, body: JSON.stringify({ event: 'SessionStart', pid, session_id: sid, source: 'clear', transcript_path: transcript }) })
+    expect(registered.status).toBe(200)
+    const detail = await cli(d.port, tokenDir, ['adam', '--detail'])
+    expect(detail.code).toBe(0)
+    expect(detail.stdout).toContain('⛔ 被模型擋下 2 次 16:13')
+    expect(detail.stdout).toContain('ctx 82%')
+    expect(detail.stdout).toMatch(/context 820k／1M（82%，16:13）　壓縮 6 次（最近 12-13 16:13，auto 968k→19k）　開始：clear（nestor \d\d:\d\d）/)
+    if (lanes === '1') console.log(detail.stdout.split('\n').filter(line => line.startsWith('⛔') || line.includes('context 820k')).join('\n'))
+    const json = await cli(d.port, tokenDir, ['adam', '--detail', '--json'])
+    expect(json.stdout).not.toContain('seven_day_pct')
+    expect(JSON.parse(json.stdout).members[0].sessions[0]).toMatchObject({ activity: 'stuck', blockers: [{ count: 2 }], work: { session_start_by: 'nestor' } })
+    expect((await cli(d.port, tokenDir, ['wait', 'adam', '--until', 'stuck', '--timeout', '0'])).stdout).toBe('refused　adam　被模型擋下 2 次，最近 16:13')
+    appendFileSync(transcript, JSON.stringify({ type: 'assistant', timestamp: '2026-12-13T08:14:00Z', sessionId: sid, message: { model: 'claude-fixture' } }) + '\n')
+    expect((await cli(d.port, tokenDir, ['adam'])).stdout).not.toContain('被模型擋下')
+  } finally { await d?.stop(); api.stop() }
+}, 20_000)

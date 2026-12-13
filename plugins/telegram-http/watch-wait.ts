@@ -8,7 +8,7 @@ export type WaitCondition = { kind: 'context'; pct: number; seconds?: never }
   | { kind: 'done' | 'idle' | 'stuck' | 'offline' | 'changed' | 'quiet' | 'refused' | 'compacted'; seconds: number }
 const untilHelp = 'until 請填 done、idle[:秒]、stuck[:秒]、offline[:秒]、changed、quiet:秒、context[:PCT]、compacted 或 refused，可以逗號並列。'
 export function conditions(value: string | null): WaitCondition[] {
-  return (value ?? '').split(',').map(word => {
+  return (value ?? '').split(',').map((word): WaitCondition => {
     const context = /^context(?::(\d+(?:\.\d+)?))?$/.exec(word.trim())
     if (context) {
       const pct = Number(context[1] ?? 80)
@@ -59,11 +59,26 @@ function compactedText(w: Session['work']) {
 }
 const refusedText = (b: Session['blockers'][number]) => '被模型擋下 ' + b.count + ' 次，最近 ' + watchTime(b.last_at)
 
+function grewSince(w: Session['work'], old: Session['work'] | undefined, recent: Session['work'] | undefined, started: number) {
+  const counts = [old?.compactions?.count, recent?.compactions?.count].filter((n): n is number => n !== undefined)
+  const c = w.compactions
+  if (c && (counts.length ? c.count > Math.min(...counts) : c.count > 0 && c.last_at && Date.parse(c.last_at) > started)) return true
+  return w.session_start === 'compact' && (old?.session_start !== 'compact' || old.session_started_at !== w.session_started_at)
+    && (w.session_started_at ? Date.parse(w.session_started_at) >= started : !!old)
+}
+
+// A native hit may carry the contract's already-rendered detail. Accept only these formats.
+const hitFormat = {
+  context: /^\d+(?:\.\d+)?%（(?:\d+(?:\.\d+)?[kM]?|—)／(?:\d+(?:\.\d+)?[kM]?|—)，(?:\d\d:\d\d|—)）$/,
+  compacted: /^(?:第 \d+ 次 )?(?:\d\d:\d\d|—)(?:（(?:\d+(?:\.\d+)?[kM]?|—)→(?:\d+(?:\.\d+)?[kM]?|—)）)?$/,
+  refused: /^被模型擋下 \d+ 次，最近 \d\d:\d\d$/,
+}
 /** done and changed need an edge since this wait began. A previously finished row cannot wake a new wait. */
 export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, conds: WaitCondition[], now: number, self: string, mine: boolean,
   baseline = previous, started = -Infinity): Hit | null {
   const rows = liveRows(m,self,mine)
   const watchingMember = !mine || rows.length > 0
+  const sessions = mine ? m.sessions.filter(s => s.kind === 'main' || rows.some(r => r.id === s.id)) : m.sessions
   const reportAge = age(m.reported_at, now)
   for (const condition of conds) {
     const { kind, seconds } = condition
@@ -72,23 +87,21 @@ export function evaluateWait(m: WatchMember, previous: WatchMember | undefined, 
     if (m.id !== self && (reportAge === null || reportAge > 60)) continue
     const hit = (row?: WatchRow): Hit => ({ member: m.id, cond: kind, row: row?.id, text: kind === 'done' ? row?.last_text : null })
     if (watchingMember && (kind === 'refused' || kind === 'stuck')) {
-      const b = activeRefusal(m)
+      const b = activeRefusal({ ...m, sessions })
       if (b) return { member: m.id, cond: 'refused', text: refusedText(b) }
     }
     switch (kind) {
       case 'context': {
-        const session = watchingMember && m.sessions.find(s => s.work.context_pct !== null && s.work.context_pct >= condition.pct)
+        const session = watchingMember && sessions.find(s => s.work.context_pct !== null && s.work.context_pct >= condition.pct)
         if (session) return { member: m.id, cond: kind, text: contextText(session.work) }
         break
       }
       case 'compacted': {
         if (!watchingMember || !baseline) break
-        for (const session of m.sessions) {
+        for (const session of sessions) {
           const w = session.work, old = baseline.sessions.find(s => s.id === session.id)?.work
-          const grew = w.compactions && old?.compactions && w.compactions.count > old.compactions.count
-          const compactStart = w.session_start === 'compact' && (old?.session_start !== 'compact' || old.session_started_at !== w.session_started_at)
-            && (w.session_started_at ? Date.parse(w.session_started_at) >= started : !!old)
-          if (grew || compactStart) return { member: m.id, cond: kind, text: compactedText(w) }
+          const recent = previous?.sessions.find(s => s.id === session.id)?.work
+          if (grewSince(w, old, recent, started)) return { member: m.id, cond: kind, text: compactedText(w) }
         }
         break
       }
@@ -229,21 +242,22 @@ export async function waitForWatch(watch: Watch, args: Record<string,unknown>, u
         const word = refused ? 'refused' : kind!
         if (!conds.some(c => c.kind === word || refused && c.kind === 'stuck')) return { type: 'poll' }
         // An upstream edge can happen entirely between reads. Prefer the safe fields on the hit itself.
-        const hitView = memberView({ id: member, work: h.work ?? h, blockers: h.blockers ?? [h.blocker ?? { ...h, reason: 'model_refused' }] }, watch.now(), false, !!watched?.reduced)
-        const details = (m?: WatchMember) => {
-          const s = m?.sessions.find(s => (!row || s.id === row) && (word === 'refused' ? s.blockers.length
-            : word === 'context' ? s.work.context_pct !== null : !!s.work.compactions || s.work.session_start === 'compact'))
-          if (!s) return null
-          return word === 'refused' ? refusedText(s.blockers[0]!) : word === 'context' ? contextText(s.work) : compactedText(s.work)
+        const blockers = h.blockers ?? [h.blocker ?? { ...h, reason: 'model_refused' }]
+        const hitView = memberView({ id: member, sessions: [{ id: row ?? 'main', kind: row && row !== 'main' ? 'lane' : 'main',
+          work: h.work ?? h, blockers }] }, watch.now(), false, !!watched?.reduced)
+        const threshold = Math.min(...conds.flatMap(c => c.kind === 'context' ? [c.pct] : []))
+        const details = (m?: WatchMember, native = false) => {
+          for (const s of m?.sessions ?? []) {
+            if (row && s.id !== row) continue
+            if (word === 'refused' && s.blockers.length) return refusedText(s.blockers[0]!)
+            if (word === 'context' && s.work.context_pct !== null && s.work.context_pct >= threshold) return contextText(s.work)
+            const old = baseline.get(member)?.sessions.find(b => b.id === s.id)?.work
+            if (word === 'compacted' && (native ? s.work.compactions || s.work.session_start === 'compact' : grewSince(s.work, old, undefined, started))) return compactedText(s.work)
+          }
+          return null
         }
-        let text = details(hitView)
-        if (!text && typeof h.text === 'string') {
-          // Some servers render the hit. Accept only its contract line, never arbitrary transcript text.
-          const clock = '(?:[0-2]\\d:[0-5]\\d|—)', tokens = '(?:\\d+(?:\\.\\d+)?[kM]?|—)'
-          const form = word === 'context' ? '\\d+(?:\\.\\d+)?%（' + tokens + '／' + tokens + '，' + clock + '）'
-            : word === 'compacted' ? '(?:第 \\d+ 次 )?' + clock + '(?:（' + tokens + '→' + tokens + '）)?' : '被模型擋下 \\d+ 次，最近 ' + clock
-          if (new RegExp('^' + form + '$').test(h.text)) text = h.text
-        }
+        let text = details(hitView, true)
+        if (!text && typeof h.text === 'string' && hitFormat[word].test(h.text)) text = h.text
         if (!text) {
           const current = await watch.snapshot({ ...query, who: member }, controller.signal).catch(() => null)
           text = details(current?.members.find(m => m.id === member)) ?? details(watched)

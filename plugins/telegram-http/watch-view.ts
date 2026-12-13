@@ -67,7 +67,7 @@ function refusals(raw: unknown) {
       summary: `被模型安全檢查擋下 ${n} 次（最近 ${clock}Z${category ? '，' + category : ''}）` }]
   })
 }
-type WatchSession = { id: string; work: SessionWorkView; blockers: ReturnType<typeof refusals> }
+type WatchSession = { id: string; kind: 'main' | 'lane'; activity: string | null; work: SessionWorkView; blockers: ReturnType<typeof refusals> }
 
 const kindOf = (v: any): VerdictKind | null => typeof v === 'string' && Object.hasOwn(verdicts, v) ? v as VerdictKind : null
 export function memberId(row: any): string { return row?.agent ?? row?.id ?? row?.member ?? row?.name ?? '' }
@@ -77,18 +77,20 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
   const id = memberId(raw), status = raw.status ?? raw, detail = status.detail ?? {}
   const obs = raw.observation ?? status.observation ?? status
   reduced ||= raw.reduced === true || [raw.access,raw.scope,raw.visibility,raw.view].some(v => v === 'reduced' || v === 'peer') || raw.full === false
-  const sessions = list(obs.sessions), main = sessions.find(s => s.kind === 'main')
+  const sessions = list(obs.sessions ?? raw.sessions), main = sessions.find(s => s.kind === 'main')
   const legacyWork = obs.work ?? raw.work
   const flat = hasContext(obs) ? obs : hasContext(raw) ? raw : null
-  const mainWork = main?.work ? { ...legacyWork, ...main.work } : legacyWork ?? (flat && sessionWork(flat, reduced))
+  const mainWork = flat || main?.work ? { ...(flat && sessionWork(flat, reduced)), ...legacyWork, ...main?.work } : legacyWork
   const watchedSessions: WatchSession[] = []
   for (const session of [main ?? { id: 'main', kind: 'main' }, ...sessions.filter(s => s.kind === 'lane')]) {
     if (!idOK(session.id)) continue
     const w = session.kind === 'main' ? mainWork : session.work
     const blockers = refusals(session.blockers ?? (session.kind === 'main' ? obs.blockers ?? raw.blockers : null))
-    if (hasContext(w) || !reduced && w?.session_start || blockers.length) watchedSessions.push({ id: session.id, work: sessionWork(w, reduced), blockers })
+    if (hasContext(w) || !reduced && w?.session_start || blockers.length) watchedSessions.push({ id: session.id, kind: session.kind,
+      activity: blockers.length ? 'stuck' : clean(session.activity), work: sessionWork(w, reduced), blockers })
   }
-  const state = clean(obs.presence === 'offline' ? 'offline' : status.state ?? raw.state ?? obs.rollup?.activity ?? main?.activity) ?? 'unknown'
+  const mainRefused = watchedSessions.some(s => s.kind === 'main' && s.blockers.length)
+  const state = clean(obs.presence === 'offline' ? 'offline' : mainRefused ? 'stuck' : status.state ?? raw.state ?? obs.rollup?.activity ?? main?.activity) ?? 'unknown'
   const v = raw.verdict ?? status.verdict ?? obs.verdict ?? detail.verdict
   const kind = kindOf(v?.kind ?? v), since = stamp(v?.since ?? raw.verdict_since ?? status.since ?? main?.activity_since)
   const verdict = kind ? { kind, since, level: kind === 'walled' ? 1 : ['idle','working'].includes(kind) ? 0 : 2,
@@ -156,20 +158,20 @@ const priority = (m: WatchMember) => walled(m) ? 2 : problem(m) ? 0 : 1
 export const compareMembers = (a: WatchMember, b: WatchMember) => priority(a) - priority(b) || oldestFirst(a.since,b.since) || a.id.localeCompare(b.id)
 const quietMark = (r: WatchRow) => r.state !== 'running' || r.quiet_s === null ? '' : r.quiet_s > watchSettings().quietRed ? '🔴' : r.quiet_s > watchSettings().quietWarn ? '🟡' : ''
 export function memberLine(m: WatchMember, now: number, detail = false) {
-  const elapsed = age(m.since,now), oldest = age(m.queue.oldest_at,now)
+  const mainRefusal = m.sessions.find(s => s.kind === 'main')?.blockers[0]
+  const since = mainRefusal?.since ?? m.since, elapsed = age(since,now), oldest = age(m.queue.oldest_at,now)
   const owner = m.queue.from_owner ?? m.queue.items.filter(i => i.priority === 'owner').length
   const supervisor = m.queue.from_supervisor ?? m.queue.items.filter(i => i.priority === 'supervisor').length
   const from = owner || supervisor ? '　其中 Joey ' + owner + '／主管 ' + supervisor
     + (m.queue.from_owner === undefined ? '（列出的 ' + m.queue.items.length + ' 筆）' : '') : ''
   const shellDetails = m.rows.filter(r => r.kind === 'shell' && r.state === 'running').length
   const name = m.name === m.id ? m.id : m.name + '（' + m.id + '）'
-  const verdict = m.verdict ? verdicts[m.verdict.kind] : label(m.state) + '（沒有判定）'
+  const verdict = mainRefusal ? '停滯' : m.verdict ? verdicts[m.verdict.kind] : label(m.state) + '（沒有判定）'
   const issues = m.rows.filter(r => quietMark(r) === '🔴' || r.state === 'stuck' || r.state === 'stopped').length
   const refused = activeRefusal(m)
-  const mainRefused = m.sessions.some(s => s.id === 'main' && s.blockers.length)
-  return [refused ? `⛔ 被模型擋下 ${refused.count} 次 ${time(refused.last_at)}` : null, [walled(m) ? '' : problem(m) ? '🔴 ' : '· ', name].join('') + '　' + (detail && m.verdict && !walled(m) && label(m.state) !== verdict ? label(m.state) + '／' : '') + (mainRefused ? '停滯' : verdict),
+  return [refused ? `⛔ 被模型擋下 ${refused.count} 次 ${time(refused.last_at)}` : null, [walled(m) ? '' : problem(m) ? '🔴 ' : '· ', name].join('') + '　' + (detail && m.verdict && !walled(m) && label(m.state) !== verdict ? label(m.state) + '／' : '') + verdict,
     m.work?.context_pct != null ? 'ctx ' + m.work.context_pct + '%' : null,
-    elapsed === null ? null : time(m.since) + ' 起（' + duration(elapsed) + '）', m.verdict?.evidence,
+    elapsed === null ? null : time(since) + ' 起（' + duration(elapsed) + '）', mainRefusal ? null : m.verdict?.evidence,
     m.reduced ? null : '子 agent ' + (m.running ?? '—') + ' 執行／' + (m.running === null && !m.rows.length ? '—' : issues) + ' 異常',
     m.shells ? '背景指令 ' + m.shells + (shellDetails < m.shells ? '（' + shellDetails + ' 個有明細）' : '') : null,
     m.monitors ? '監看 ' + m.monitors : null, shellCoverage(m),

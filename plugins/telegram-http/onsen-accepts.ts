@@ -21,15 +21,17 @@ export class ObservationAccepts {
   allows(feature: Feature, setting: string | undefined, agent: string): boolean {
     return featureOn(this.has(feature), setting, agent)
   }
-  forWire(o: Observation): Observation {
+  forWire(o: Observation, hadMainRegistration = true): Observation {
     // 1.59.46 sent exactly these two queue fields. Keep richer queue data in the
     // local watch record; a server advertising watch extensions understands it.
     if (!this.has('blockers.model_refused') && o.sessions?.some(s => s.blockers.some(b => b.reason === 'model_refused'))) {
-      o = { ...o, sessions: o.sessions.map(s => s.blockers.some(b => b.reason === 'model_refused') ? withoutModelRefusal(s) : s) }
+      o = { ...o, sessions: o.sessions.map(withoutModelRefusal) }
     }
     if (!this.has('work.context')) {
       if (o.work) {
         const { context_limit, context_pct, context_at, compactions, session_start_by, ...work } = o.work
+        // Before work.context only the lanes journal supplied a SessionStart.
+        if (!hadMainRegistration) { work.session_start = null; work.session_started_at = null }
         o = { ...o, work }
       }
       if (o.sessions?.some(s => s.work)) o = { ...o, sessions: o.sessions.map(({ work, ...s }) => s) }

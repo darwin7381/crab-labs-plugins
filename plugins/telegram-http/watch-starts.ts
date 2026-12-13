@@ -28,12 +28,18 @@ export class WatchStarts {
     return () => { if (this.state?.pending === pending) this.save({ ...this.state, pending: null }) }
   }
 
+  leaving(pid: number, sid: string) {
+    return this.state?.pid === pid && this.state.pending?.session_id_before === sid
+  }
+
   register(pid: number, sid: string, source: string | null, at: string, before?: string) {
     if (!fileId(sid) || !(pid > 0)) return
     const pending = this.state?.pid === pid ? this.state.pending : null
     const elapsed = Date.parse(at) - Date.parse(pending?.at ?? '')
+    const previous = this.state?.pid === pid ? this.state.registration : null
+    const duplicate = !pending && source === 'clear' && previous?.session_id === sid && previous.source === 'clear'
     const by = source === 'clear' && pending && pending.session_id_before !== sid && (!before || before === pending.session_id_before)
-      && elapsed >= 0 && elapsed <= 120_000 ? pending.by : null
+      && elapsed >= 0 && elapsed <= 120_000 ? pending.by : duplicate ? previous.session_start_by : null
     this.save({ pid, pending: null, registration: { session_id: sid, source, session_started_at: at, session_start_by: by } })
   }
 

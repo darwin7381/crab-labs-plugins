@@ -378,14 +378,14 @@ export class Watch {
     cursor.save(new Set(r.mine ? out.json.mine.map(row => 'mine/' + row.member) : out.json.members.map(m => m.id)))
     return { ...out, code: s.unknown.length ? 3 : 0 }
   }
-  async call(args: Record<string,unknown>, caller = 'cli'): Promise<string> {
+  async call(args: Record<string,unknown>, caller = 'cli', signal?: AbortSignal): Promise<string> {
     try {
       if ('until' in args || 'timeout' in args) {
         const { until, timeout, ...scope } = args
         if (typeof until !== 'string' || timeout !== undefined && typeof timeout !== 'string') throw new WatchError('等候請填 until 和選用的 timeout。')
         if (Object.keys(scope).some(k => !['who','member','mine'].includes(k))) throw new WatchError('等候請指定成員或 mine。')
         const { waitForWatch, timeoutSeconds } = await import('./watch-wait.ts')
-        return (await waitForWatch(this, scope, until, timeoutSeconds(timeout ?? null))).text
+        return (await waitForWatch(this, scope, until, timeoutSeconds(typeof timeout === 'string' ? timeout : null), signal)).text
       }
       const out = await this.reply(args,caller)
       return args.format === 'json' ? JSON.stringify(out.json) : out.text

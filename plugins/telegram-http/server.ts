@@ -2854,7 +2854,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => {
  })
 })
 
-mcp.setRequestHandler(CallToolRequestSchema, req => inChat(req.params.arguments?.chat_id, async () => {
+mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.arguments?.chat_id, async () => {
   const args = (req.params.arguments ?? {}) as Record<string, unknown>
   // 002w (G, gap 19): only the main sends as the main: a session that is not it gets no Telegram tool and no send_to_agent (the one check, both daemons)
   // lanes-golive (C2): in the agent-inbox daemon every tool is the main's: send_to_agent, the mailbox (an open marks mail read for good) and the wall
@@ -2892,7 +2892,7 @@ mcp.setRequestHandler(CallToolRequestSchema, req => inChat(req.params.arguments?
   }
   try {
     if (req.params.name === WATCH_TOOL.name) {
-      return { content: [{ type: 'text', text: await watchTool.call(args, serverSessionId.get(mcp)) }] }
+      return { content: [{ type: 'text', text: await watchTool.call(args, serverSessionId.get(mcp), extra.signal) }] }
     }
     if (req.params.name === MESSAGE_TOOL.name) return { content: [{ type: 'text', text: await messageTool.call(args) }] }
     if (onsen && req.params.name === Onsen.CHAT_HISTORY_TOOL.name) {
@@ -4712,7 +4712,7 @@ if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
   if (Lanes.LANES_ON) Lanes.observeLanes({ mainEvent: watchHook })
   refreshStandalone = () => {
     const now = Date.now(), w = wallReader.state(), gen = Lanes.mainGenRow()
-    const inputs = registry.inputs({ queuedJoey: Lanes.LANES_ON ? Lanes.mainQueuedJoey() : 0,
+    const inputs = registry.inputs({ queuedJoey: Lanes.LANES_ON ? Lanes.mainQueuedJoey() : 0, lanes: Lanes.LANES_ON ? Lanes.runningLanes() : [],
       wall: w?.walled ? { walled: true, until: w.resets_at, kind: w.kind } : null })
     const sid = registry.mainSessionId() ?? gen?.session_id ?? null
     if (gen?.session_id === sid && gen?.state === 'in_turn') {
@@ -4787,7 +4787,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
     const pub = r.view
     if (takeMode?.active) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.held() })
     localWatchRecord = r
-    lastView = pub; lastObservation = watchAccepts.forWire(r.observation)
+    lastView = pub; lastObservation = watchAccepts.forWire(r.observation, Lanes.LANES_ON)
     status.update(pub)
     if (!takeMode?.checking) obsPut.update(lastObservation)                                          // WO-180: the same point, the same object (sent only if it changed or the beat is due)
     screenStatus?.programChanged(v)
@@ -5518,9 +5518,9 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       if (!watchAuthorized(req.socket.remoteAddress, req.headers.authorization, mcpToken)) { res.writeHead(403).end(); return }
       const b = await readJsonBody(req) as MainEvent | undefined
       if (!Lanes.LANES_ON && !b?.sub && b?.event === 'SessionStart') {
-        const main = registeredModelMain()
-        if (main && main !== 'unidentified' && main.pid === b.pid && main.sessionId === b.session_id) {
-          watchStarts.register(main.pid, main.sessionId, b.source ?? null, new Date().toISOString())
+        const main = registry.main(), sid = b.session_id
+        if (main && main.pid === b.pid && validFileId(sid) && (main.sessionId === sid || b.source === 'clear' && watchStarts.leaving(main.pid, main.sessionId))) {
+          watchStarts.register(main.pid, sid, b.source ?? null, new Date().toISOString())
         }
       }
       const carriesContext = b?.event === 'SessionStart' ? SESSION_START_WITH_CONTEXT.has(b.source ?? '')

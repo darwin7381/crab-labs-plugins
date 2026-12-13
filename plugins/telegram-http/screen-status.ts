@@ -16,6 +16,7 @@
 //
 // statusOf (onsen-status.ts) stays exactly as it is: it is still computed, it is the trigger (its change makes the screen be looked at at once), the
 // fallback (no verdict) and the side every verdict is compared with (JevJudge's exception log).
+import type { ModelRefusal } from './watch-transcript.ts'
 import type { ContextWork, SessionWork, Work } from './watch-work.ts'
 import { createHash } from 'node:crypto'
 import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync } from 'node:fs'
@@ -474,7 +475,8 @@ export function withModelRefusal(session: ObsSession, r: ModelRefusal, member: s
 }
 
 export function withoutModelRefusal(session: ObsSession): ObsSession {
-  return beforeRefusal.get(session) ?? { ...session, blockers: session.blockers.filter(b => b.reason !== 'model_refused') }
+  return beforeRefusal.get(session) ?? (session.blockers.some(b => b.reason === 'model_refused')
+    ? { ...session, blockers: session.blockers.filter(b => b.reason !== 'model_refused') } : session)
 }
 export type JobActivity = { id: string; kind: 'job'; for?: string; description: string; started_at: string; last_activity_at: string
   state: 'running' | 'stopped' | 'finished'; result?: string | null; parent?: string; depth?: number }

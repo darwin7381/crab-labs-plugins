@@ -8,7 +8,7 @@ import { parseLedgerLine } from './lanes-digest.ts'
 import { readOpenTasks, taskListId } from './lanes-open-work.ts'
 import { readContext, type ContextSample } from './watch-context.ts'
 import { WatchTranscript, type Compactions } from './watch-transcript.ts'
-import { withModelRefusal, type Observation } from './screen-status.ts'
+import { withModelRefusal, withoutModelRefusal, type Observation } from './screen-status.ts'
 import { HEARTBEAT_MS } from './onsen-observation.ts'
 import { linesBack } from './transcript-lines.ts'
 
@@ -90,14 +90,14 @@ export class WatchWork {
   private commitments = new Commitments()
   private main = new WatchTranscript()
   private lanes = new Map<string, WatchTranscript>()
-  private cached?: { at: number; sid: string | null; work: Work }
+  private cached?: { at: number; sid: string | null; registration: string; work: Work }
 
   constructor(private lanesDir: string, private transcripts: string, private registration: () => Registration | null,
     private session: () => string | null, private hookTaskList: (sid: string) => string | undefined,
     private contextDir = join(homedir(), '.claude', 'quota-live')) {}
 
   private transcript(sid: string | null, reg: Registration | null) {
-    const hookPath = reg?.session_id === sid ? reg.transcript_path : null
+    const hookPath = reg && reg.session_id === sid ? reg.transcript_path : null
     const path = fileId(sid) ? (hookPath && basename(hookPath) === sid + '.jsonl' ? hookPath : join(this.transcripts, sid + '.jsonl')) : null
     return this.main.read(path, sid, true)
   }
@@ -107,7 +107,8 @@ export class WatchWork {
   read(now = Date.now()): Work {
     const reg = this.registration()
     const sid = reg?.session_id || this.session()
-    if (this.cached && this.cached.sid === sid && now - this.cached.at < HEARTBEAT_MS) return this.cached.work
+    const registration = JSON.stringify([sid, reg?.transcript_path, reg?.source, reg?.session_started_at, reg?.session_start_by])
+    if (this.cached?.registration === registration && now - this.cached.at < HEARTBEAT_MS) return this.cached.work
     const { refusal, ...stats } = this.transcript(sid, reg)
     const work: Work = {
       ...stats, ...readContext(this.contextDir, sid),
@@ -118,13 +119,14 @@ export class WatchWork {
       tasks: tasks(sid, (sid && this.hookTaskList(sid)) || reg?.task_list_id, now),
       commitments: this.commitments.read(join(this.lanesDir, 'ledger.jsonl')),
     }
-    this.cached = { at: now, sid, work }
+    this.cached = { at: now, sid, registration, work }
     return work
   }
 
   sessions(observation: Observation, lanePath: (id: string) => string | null, member: string): void {
     const active = new Set<string>()
-    observation.sessions = observation.sessions.map(session => {
+    observation.sessions = observation.sessions.map(previous => {
+      const session = withoutModelRefusal(previous)
       let refused
       if (session.kind === 'main') {
         const { focus, tasks, commitments, ...work } = this.read()
