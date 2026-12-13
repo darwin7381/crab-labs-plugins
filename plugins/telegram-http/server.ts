@@ -2719,7 +2719,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // BTCC unreachable is not a hold — delivery goes on as before.
   if (held) return `send held — nothing was sent to ${target}. ${held}`
   // The push route can name a destination. Onsen confirms only that it queued the call.
-  let delivery: 'queued' | 'failed' = 'failed'
+  let delivery: 'delivered' | 'queued' | 'failed' = 'failed'
   let detail = ''
   let receipt = ''
   let callId: string | undefined

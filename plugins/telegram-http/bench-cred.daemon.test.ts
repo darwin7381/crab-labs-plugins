@@ -18,6 +18,7 @@ function standIn() {
       await Bun.sleep(50)
       return Response.json({ last_seq: 0, acked_seq: 0, items: [] })
     }
+    if (path.endsWith('/list')) return Response.json({ mail: [] })
     if (path.endsWith('/due')) return Response.json({ due: [] })
     if (path.endsWith('/posts')) return Response.json({ id: 1 })
     if (path.endsWith('/inject')) return Response.json({ injected: true })
@@ -81,6 +82,8 @@ test.each([
     expect(await post('mail-waiting')).toEqual({ ok: true, items: [] })
     expect(await post('send', { line: 'feed', title: 'Fixture', text: 'Local post', touches: ['fixture'] })).toMatchObject({ delivered: true })
     expect(await post('scheduler', { action: 'ack', run_id: 7 })).toMatchObject({ ok: btccConfigured })
+    // Waiting cards now come from /list. The independent due sweep still signs /due.
+    expect(await until(() => gateway.headers.has(mailPath + '/due'), 20_000)).toBe(true)
     for (const [path, auth] of [[mailPath + '/list', mailAuth], [mailPath + '/due', mailAuth], [feedPath, fileAuth]]) {
       const headers = gateway.headers.get(path)
       expect(headers?.get('authorization')).toBe(auth)
@@ -100,13 +103,13 @@ test.each([
       const later = new Date(Date.now() + 2000)
       utimesSync(file, later, later)
       expect(await post('mail-waiting')).toMatchObject({ ok: true })
-      expect(gateway.headers.get(mailPath + '/due')?.get('authorization')).toBe(`Bearer ${rotated}`)
+      expect(gateway.headers.get(mailPath + '/list')?.get('authorization')).toBe(`Bearer ${rotated}`)
       rmSync(file)
       expect(await post('mail-waiting')).toMatchObject({ ok: true })
-      expect(gateway.headers.get(mailPath + '/due')?.get('authorization')).toBeNull()
+      expect(gateway.headers.get(mailPath + '/list')?.get('authorization')).toBeNull()
       writeFileSync(file, 'malformed')
       expect(await post('mail-waiting')).toMatchObject({ ok: true })
-      expect(gateway.headers.get(mailPath + '/due')?.get('authorization')).toBeNull()
+      expect(gateway.headers.get(mailPath + '/list')?.get('authorization')).toBeNull()
     }
   } finally {
     proc.kill()
@@ -115,4 +118,4 @@ test.each([
     gateway.server.stop(true)
     rmSync(root, { recursive: true, force: true })
   }
-}, 20000)
+}, 30000)
