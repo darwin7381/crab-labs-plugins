@@ -85,7 +85,7 @@ test('stop gives a pipeline time to handle TERM before killing the group', async
 })
 
 test('stop force-kills a command that ignores TERM after the grace period', async () => {
-  const { kept, dir } = setup()
+  const { kept, dir, notices } = setup()
   kept.call({ name: '不回應', command: `trap '' TERM; echo $$ > pid; exec sleep 15` })
   expect(await until(() => existsSync(join(dir, 'pid')), 2000)).toBe(true)
   const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'))
@@ -93,8 +93,34 @@ test('stop force-kills a command that ignores TERM after the grace period', asyn
   kept.call({ action: 'stop', id: kept.list()[0]!.id })
   await Bun.sleep(400)
   expect(alive()).toBe(true)
+  expect(notices).toHaveLength(0)
   expect(await until(() => !alive(), 6500)).toBe(true)
+  expect(await until(() => notices.length === 1, 1000)).toBe(true)
+  expect(notices[0].text).toContain('stopped (exit code 137)')
 }, 10_000)
+
+test('stop reports a TERM handler exit and revokes restart before signaling an opted-in command', async () => {
+  const { kept, dir, notices, make, file } = setup()
+  const command = `trap 'echo cleanup; sleep 0.2; exit 7' TERM; echo start >> runs; while :; do sleep 0.1; done`
+  const start = () => kept.call({ name: '取消重跑', command, rerun_on_restart: true })
+  start()
+  expect(await until(() => existsSync(join(dir, 'runs')))).toBe(true)
+  kept.call({ action: 'stop', id: kept.list()[0]!.id })
+  expect(await until(() => notices.length === 1)).toBe(true)
+  expect(notices[0].text).toContain('stopped (exit code 7)')
+  expect(notices[0].text).toContain('cleanup')
+  start()
+  expect(await until(() => readFileSync(join(dir, 'runs'), 'utf8') === 'start\nstart\n')).toBe(true)
+  kept.call({ action: 'stop', id: kept.list()[0]!.id })
+  kept.shutdown()
+  const next = make()
+  next.resume()
+  expect(next.list()).toHaveLength(0)
+  expect(JSON.parse(readFileSync(file, 'utf8')).running).toHaveLength(0)
+  expect(await until(() => notices.length === 2)).toBe(true)
+  expect(notices[1].text).toContain('interrupted')
+  expect(readFileSync(join(dir, 'runs'), 'utf8')).toBe('start\nstart\n')
+})
 
 test('watch_keep public shell rows share only a label, age and state, including after a match', async () => {
   const { kept, notices, dir } = setup()
@@ -205,6 +231,7 @@ test('recovery isolates broken rows, clamps clock steps and reports the rejected
   expect(readFileSync(file, 'utf8')).not.toContain('forbidden')
   expect(readFileSync(file, 'utf8')).not.toContain('bad-pending')
   next.call({ action: 'stop', id: good.id })
+  expect(await until(() => JSON.parse(readFileSync(file, 'utf8')).running.length === 0)).toBe(true)
   next.shutdown()
   ready(true)
   const again = make()

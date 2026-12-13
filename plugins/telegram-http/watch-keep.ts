@@ -248,8 +248,16 @@ export class KeptWatches {
     if (args.action === 'list') return this.list()
     if (args.action === 'stop') {
       const w = this.state.running.find(w => w.id === args.id)
-      if (!w) throw new WatchError('找不到這個執行中的 watch_keep id。')
-      this.finish(w, 'stopped', 143)
+      const run = w && this.live.get(w.id)
+      if (!w || !run || run.controller.signal.aborted) throw new WatchError('找不到這個執行中的 watch_keep id。')
+      if (w.command) {
+        // A crash during TERM grace must not relaunch a cancelled command.
+        // Wait for the wrapper to report the actual exit code and final output.
+        if (w.rerun_on_restart) this.save({ ...this.state, running: this.state.running.map(row =>
+          row === w ? { ...row, rerun_on_restart: false } : row) })
+        clearTimeout(run.timer)
+        run.controller.abort()
+      } else this.finish(w, 'stopped', 143)
       return { id: w.id, name: w.name, state: 'stopped' }
     }
     const parsed = start.safeParse(args)
@@ -267,7 +275,7 @@ export class KeptWatches {
   }
 
   list() {
-    return this.state.running.map(w => ({ id: w.id, name: w.name, state: 'running',
+    return this.state.running.filter(w => !this.live.get(w.id)?.controller.signal.aborted).map(w => ({ id: w.id, name: w.name, state: 'running',
       started_at: new Date(w.started).toISOString(), expires_at: new Date(w.deadline).toISOString() }))
   }
 
@@ -293,9 +301,9 @@ export class KeptWatches {
     }
     let matched = false
     void runCommand(w, this.d.workspace, controller.signal, chunk => {
-      if (matched || controller.signal.aborted) return
+      if (matched || !this.live.has(w.id)) return
       const text = run.output + chunk
-      const pos = w.match ? text.indexOf(w.match) : -1
+      const pos = w.match && !controller.signal.aborted ? text.indexOf(w.match) : -1
       if (pos >= 0) {
         const end = text.indexOf('\n', pos)
         run.output = text.slice(0, end < 0 ? undefined : end).slice(-4096)
@@ -304,23 +312,23 @@ export class KeptWatches {
         controller.abort()
       } else run.output = text.slice(-4096)
       this.snapshot(w, run.output)
-    }).then(code => this.finish(w, matched ? 'matched' : Date.now() >= w.deadline ? 'timeout' : 'exit', code),
-      () => this.finish(w, 'error', 127))
+    }).then(code => {
+      const reason = matched ? 'matched' : controller.signal.aborted ? 'stopped' : Date.now() >= w.deadline ? 'timeout' : 'exit'
+      this.finish(w, reason, code)
+    }, () => this.finish(w, 'error', 127))
   }
 
   private finish(w: Entry, reason: string, code: number) {
-    if (this.closed || !this.state.running.includes(w)) return
+    const run = this.live.get(w.id)
+    if (this.closed || !run) return
     this.recent.unshift(publicRow(w, reason === 'matched' || reason === 'exit' && code === 0 ? 'finished' : 'stopped'))
     if (this.recent.length > MAX_RUNNING) this.recent.pop()
-    const run = this.live.get(w.id)
-    const text = resultText(w, `${reason} (exit code ${code})`, run?.output ?? '')
-    this.record({ ...this.state, running: this.state.running.filter(r => r !== w), pending: [...this.state.pending, { id: w.id, text }] })
+    const text = resultText(w, `${reason} (exit code ${code})`, run.output)
+    this.record({ ...this.state, running: this.state.running.filter(r => r.id !== w.id), pending: [...this.state.pending, { id: w.id, text }] })
     if (!this.dirty) this.dropTail(w)
-    if (run) {
-      clearTimeout(run.timer)
-      run.controller.abort()
-      this.live.delete(w.id)
-    }
+    clearTimeout(run.timer)
+    run.controller.abort()
+    this.live.delete(w.id)
     void this.flush()
   }
 
