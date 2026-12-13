@@ -19,6 +19,13 @@ export const FLEET_INSTRUCTIONS = FLEET_TEXT
 const TITLE_MAX = 50   // Joey TG chiron:1407: 50, and longer is cut by the server, never refused
 const CUT_NOTE = `標題超過 ${TITLE_MAX} 字，已截短，完整標題在內容第一行。`
 
+export const MAIL_KEY = { type: 'string', minLength: 1, maxLength: 200, description: '限有 if_no_newer_from 的信。回應遺失時用同一個鍵重試同一封信，取得第一次的結果。' }
+export function mailKeyError(args: Record<string, unknown>, mail: boolean): string | undefined {
+  const key = args.idempotency_key
+  if (key === undefined) return
+  if (!mail || args.if_no_newer_from == null || typeof key !== 'string' || !key.trim() || key.length > 200)
+    return 'idempotency_key 限有 if_no_newer_from 的信，請填 1 到 200 字。'
+}
 export const PEER_GUARD = { anyOf: [{ type: 'string' }, { type: 'integer', minimum: 1 }], description: '對方寄來的訊息編號，或 seen（這條對話看過的最新一則）。有更新的訊息就不寄。' }
 
 export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown, peek?: boolean, replyPeer?: string) => Promise<{ status: number; json: any }>
@@ -143,7 +150,7 @@ export const FLEET_TOOLS = [
       required: ['id', 'body'],
       properties: {
         id: { type: 'integer', description: '要回的那封信的編號' },
-        if_no_newer_from: PEER_GUARD,
+        if_no_newer_from: PEER_GUARD, idempotency_key: MAIL_KEY,
         body: { type: 'string', description: withOnsenFormat('內容。最多 3500 字') },   // WO-164 (Chiron 21:10Z): Onsen's text format (fleet-text.ts)
         title: { type: 'string', description: `選填：標題（${TITLE_MAX} 字內，超過會自動截短）；沒填是「回覆：原標題」` },
       },
@@ -390,7 +397,9 @@ export function waitingMailCards(mail: MailListEntry[], now = Date.now()) {
 const SENT_RE = /^(delivered|queued in |accepted by )/
 export async function callTool(name: string, args: Record<string, unknown>, deps: FleetDeps) {
   const guard = args.if_no_newer_from as PeerGuard | undefined
-  const sendOptions = { ...(guard != null ? { if_no_newer_from: guard } : {}),
+  const keyError = mailKeyError(args, name === 'send_mail' || name === 'mailbox_reply')
+  if (keyError) return text(keyError, true)
+  const sendOptions = { ...(args.idempotency_key ? { idempotency_key: args.idempotency_key } : {}), ...(guard != null ? { if_no_newer_from: guard } : {}),
     ...(deps.lane ? { sender_session: deps.lane } : {}) }
   switch (name) {
     case 'call': {
@@ -619,7 +628,7 @@ export const SEND_TOOL = {
     properties: {
       line: { type: 'string', enum: ['feed', 'mail', 'call'], description: '必填，feed｜mail｜call。' },
       to: { type: 'string', description: 'mail、call 必填；feed 不填。' },
-      if_no_newer_from: PEER_GUARD,
+      if_no_newer_from: PEER_GUARD, idempotency_key: MAIL_KEY,
       title: { type: 'string', description: 'feed、mail 必填，50 字內，超過自動截短。' },
       text: { type: 'string', description: withOnsenFormat('必填。') },   // WO-164 (Chiron 21:10Z): Onsen's text format, every line (fleet-text.ts)
       ask: { type: 'string', description: 'mail 必填（一句）。' },
@@ -647,6 +656,8 @@ const has = (v: unknown) => v != null && String(v).trim() !== ''
 export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps, legacy: boolean) {
   const line = String(args.line ?? '').trim()
   const guard = args.if_no_newer_from as PeerGuard | undefined
+  const keyError = mailKeyError(args, line === 'mail')
+  if (keyError) return text(keyError, true)
   if (line === 'feed' && guard != null) return text('if_no_newer_from 只適用於 call 和 mail。', true)
   if (!line) {
     // a session started before this version holds the old send_to_agent (to, text, no_reply): a call, as before
@@ -665,7 +676,7 @@ export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps
   if (line === 'mail') {
     if (!has(args.ask)) return text(ASK_MISSING, true)
     if (!has(args.to) || !has(args.title) || !has(args.text)) return text('line=mail 要填 to、title、ask、text。', true)
-    return callTool('send_mail', { to: args.to, title: args.title, body: args.text, ask: args.ask, deadline: args.deadline, no_reply: args.no_reply, op: args.op, if_no_newer_from: guard }, deps)
+    return callTool('send_mail', { to: args.to, title: args.title, body: args.text, ask: args.ask, deadline: args.deadline, no_reply: args.no_reply, op: args.op, if_no_newer_from: guard, idempotency_key: args.idempotency_key }, deps)
   }
   if (line === 'call') {
     if (!has(args.because) && !isReplyRef(args.reply_to)) return text(BECAUSE_MISSING, true)

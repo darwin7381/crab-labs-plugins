@@ -4528,7 +4528,7 @@ if (Lanes.LANES_ON) {
           btcc: async (m, path, b) => { const r = await btccMail(m, path, b); if (m === 'POST' && path === '/api/mesh/mail/send') got = r; return r },
           core: async (m, path, b, t) => { const r = await coreFeed(m, path, b, t); if (m === 'POST' && path === '/api/feed/posts') got = r; return r } }
         const res: any = await callInboxTool('send_to_agent', { line: send.line, to, text, title: send.title, ask: send.ask, deadline: send.deadline,
-          if_no_newer_from: send.if_no_newer_from, no_reply: send.line === 'mail' ? noReply : undefined, touches: send.touches, ref: send.ref }, deps, false)
+          if_no_newer_from: send.if_no_newer_from, idempotency_key: send.idempotency_key, no_reply: send.line === 'mail' ? noReply : undefined, touches: send.touches, ref: send.ref }, deps, false)
         const j = (got as { status: number; json: any } | null)
         if (j?.status === 200 && typeof j.json?.id === 'number') msgId = j.json.id
         delivered = j?.status === 200 && (send.line === 'feed' ? typeof j.json?.id === 'number' : !!(j.json?.stored || j.json?.delivered))

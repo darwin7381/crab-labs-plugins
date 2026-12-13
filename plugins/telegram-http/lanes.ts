@@ -61,7 +61,7 @@ import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previ
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import { cardNeedsNoReply } from './mail-events.ts'
 import { asksForNoReply, peerReply, replyReason, type PeerReply } from './peer-reply.ts'
-import { FLEET_TOOLS, PEER_GUARD, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, type OpenedMail } from './fleet-mail.ts'
+import { FLEET_TOOLS, PEER_GUARD, MAIL_KEY, mailKeyError, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
 import { createHash, randomBytes, randomUUID } from 'crypto'
@@ -276,7 +276,7 @@ let D: LanesDeps
 /** lanes-golive (C2): what a lane's send carries besides to / text (the three lines of send_to_agent) */
 import { mayTakeItem, personMember, type ItemRef } from './onsen-items.ts'
 
-export type LaneSendFields = { line: Line; if_no_newer_from?: string | number; title?: string; ask?: string; because?: string; deadline?: string; touches?: string[]; ref?: string }
+export type LaneSendFields = { line: Line; if_no_newer_from?: string | number; idempotency_key?: string; title?: string; ask?: string; because?: string; deadline?: string; touches?: string[]; ref?: string }
 let LANES_DIR = ''
 const nowIso = () => new Date().toISOString()
 
@@ -6730,7 +6730,7 @@ export const LANE_TOOLS = [
   ...['reply_agent', 'send_to_agent'].map(name => ({ name, description: 'For go/no-go or real-money decisions, use if_no_newer_from on calls and mail. Send to another agent as this agent, on one of the three lines (the agent-inbox rules). No line: the answer to the call that started this run goes back as a call (reply_to filled in); otherwise mail. line=mail: a letter in its mailbox, linked to the triggering call when addressed to its caller; fill to, title (50 chars: who, about what, what you want), ask (what it must do, answer or decide: one line), text; optional deadline, no_reply (it only needs to know). line=call: pushed into its session now, only when something breaks within the hour or someone is waiting for the result; fill to, because (what breaks or who waits: one line), text; answering a call: reply_to = its btcc_msg_id (no because needed; the answer is no_reply). line=feed: a post on the wall that notifies nobody; fill title and text. thread and hop are attached to a call automatically.',
     inputSchema: { type: 'object', properties: { line: { type: 'string', enum: ['mail', 'call', 'feed'], description: 'mail | call | feed. None: a call back when answering the call that started this run, else mail' }, to: { type: 'string', description: 'mail and call' }, title: { type: 'string', description: 'mail and feed, 50 chars' },
       ask: { type: 'string', description: 'mail: required, one line' }, because: { type: 'string', description: 'call: required unless reply_to' }, text: { type: 'string', description: withOnsenFormat() }, reply_to: { type: 'string', description: 'call: the btcc_msg_id of the call you answer' },
-      if_no_newer_from: PEER_GUARD, no_reply: { type: 'boolean', description: 'mail only' }, deadline: { type: 'string', description: 'mail only: ISO time or hours' }, touches: { type: 'array', items: { type: 'string' }, description: 'feed only' }, ref: { type: 'string', description: 'feed only' } }, required: ['text'] } })),
+      if_no_newer_from: PEER_GUARD, idempotency_key: MAIL_KEY, no_reply: { type: 'boolean', description: 'mail only' }, deadline: { type: 'string', description: 'mail only: ISO time or hours' }, touches: { type: 'array', items: { type: 'string' }, description: 'feed only' }, ref: { type: 'string', description: 'feed only' } }, required: ['text'] } })),
   { name: 'ledger_write', description: 'Append to the agent ledger. kind: action | commitment | memory_proposal | receipt.',
     inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: ['action', 'commitment', 'memory_proposal', 'receipt'] }, text: { type: 'string' }, refs: { type: 'object' } }, required: ['kind', 'text'] } },
   { name: 'commitment', description: 'Record a promise: when you tell someone you will do or deliver something (or they ask for something by a time and you answer), record it as its own ledger kind `commitment` (who, what, by when). This is bookkeeping only; it does not give you the right to promise for the agent.',
@@ -7115,6 +7115,8 @@ export function laneSendArgs(a: any): { ok: true; f: LaneSendFields; to: string;
   const has = (v: unknown) => v != null && String(v).trim() !== ''
   const line = !has(a?.line) ? 'mail' : lineOf(a.line)
   if (!line) return { ok: false, why: LINE_MISSING }
+  const keyError = mailKeyError(a ?? {}, line === 'mail')
+  if (keyError) return { ok: false, why: keyError }
   const guard = a?.if_no_newer_from != null ? { if_no_newer_from: a.if_no_newer_from } : {}
   if (line === 'feed' && a?.if_no_newer_from != null) return { ok: false, why: 'if_no_newer_from 只適用於 call 和 mail。' }
   const to = String(a?.to ?? '').trim().toLowerCase(), text = String(a?.text ?? '').trim()
@@ -7126,7 +7128,7 @@ export function laneSendArgs(a: any): { ok: true; f: LaneSendFields; to: string;
   if (line === 'mail') {
     if (!has(a.ask)) return { ok: false, why: ASK_MISSING }
     if (!to || !has(a.title) || !text) return { ok: false, why: 'line=mail 要填 to、title、ask、text。' }
-    return { ok: true, to, text, f: { line, ...guard, ...str('title'), ...str('ask'), ...str('deadline') } }
+    return { ok: true, to, text, f: { line, ...guard, ...str('idempotency_key'), ...str('title'), ...str('ask'), ...str('deadline') } }
   }
   if (!has(a.because) && !has(a.reply_to)) return { ok: false, why: BECAUSE_MISSING }
   if (!to || !text) return { ok: false, why: 'line=call 要填 to、because、text。' }
@@ -9455,7 +9457,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
           ...(typeof b.turn_id === 'string' && b.turn_id ? { turn_id: b.turn_id.slice(0, 120) } : {}),          // WO-172: the turn the lane sends it in
           ...(b.call != null && /^\d{1,18}$/.test(String(b.call)) ? { call: String(b.call) } : {}) },      // WO-175 item 2: the Call it answers (the router's callAnswered)
         line ? { line, ...(b.if_no_newer_from != null ? { if_no_newer_from: b.if_no_newer_from } : {}),
-          ...Object.fromEntries(['title', 'ask', 'because', 'deadline', 'ref'].filter(k => typeof b[k] === 'string' && b[k]).map(k => [k, String(b[k])])),
+          ...Object.fromEntries(['title', 'ask', 'because', 'deadline', 'ref', 'idempotency_key'].filter(k => typeof b[k] === 'string' && b[k]).map(k => [k, String(b[k])])),
           ...(Array.isArray(b.touches) ? { touches: b.touches.map(String).slice(0, 5) } : {}) } : undefined)
       sendJson(res, 200, r); return true
     }

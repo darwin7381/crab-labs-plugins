@@ -345,3 +345,11 @@ test('out-of-order or duplicate deliveries preserve the latest 100 exact ids and
     if_no_newer_from: 'cm120', seen_ids: Array.from({ length: 100 }, (_, i) => 'cm' + (120 - i)) })
   expect(new PeerDeliveries('adam', dir, console.warn).options('main', 'eve', 'seen')).toEqual({ if_no_newer_from: 'seen' })
 })
+
+test('lane mail and reply carry a retry key to guarded routes', async () => {
+  const guard = { if_no_newer_from: 'cm51', idempotency_key: 'decision-1' }
+  await laneSend({ ...guard, line: 'mail', to: 'eve', title: '確認', ask: '執行', text: 'GO' })
+  expect(guarded.at(-1)).toMatchObject({ ...guard, path: '/mail/send/guarded' })
+  await inboxRpc('mail-tool', { name: 'mailbox_reply', args: { ...guard, id: 81, body: 'GO' }, lane: 'kot.mail.4' })
+  expect(guarded.at(-1)).toMatchObject({ ...guard, path: '/mail/81/reply/guarded' })
+})
