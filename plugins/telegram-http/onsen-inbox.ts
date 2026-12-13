@@ -439,7 +439,7 @@ export class OnsenSender {
   /** sent: stored (new or already there); not_pulling: stored while the recipient's daemon was not polling (queued); failed: not stored */
   readonly stats = { sent: 0, duplicate: 0, not_pulling: 0, failed: 0, last_error: null as string | null }
   private warnAt = 0
-  constructor(readonly o: { req: Req; log: Log; now?: () => number; eventQuotes?: () => boolean }) {}
+  constructor(readonly o: { req: Req; log: Log; now?: () => number; takingItems?: () => boolean }) {}
   /** Allocate the inbox row identity once, including when TG must resolve the Call after a restart. */
   async submitPeerCall(to: string, payload: Record<string, unknown>, facts: SendFacts, waitForOwnership: boolean, reservedKey?: string) {
     const number = facts.refs?.btcc_msg_id
@@ -455,7 +455,7 @@ export class OnsenSender {
       const refs = facts.refs && Object.keys(facts.refs).length ? facts.refs : undefined
       // A bare reply_to_id can fill a Call even if Core builds its index after this send.
       // For an ordinary peer quote, store the recipient's event ID in that same write.
-      const quote = this.o.eventQuotes?.() !== false && kind === 'peer_call' && !refs?.call && payload.reply_to_id != null
+      const quote = this.o.takingItems?.() && kind === 'peer_call' && !refs?.call && payload.reply_to_id != null
         ? String(payload.reply_to_id).trim() : ''
       if (quote) payload = { ...payload, reply_to_id: peerEventRef(quote), no_reply: true }
       const r = await this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
@@ -472,7 +472,7 @@ export class OnsenSender {
         const callId = String(stored.call_id ?? '')
         return { stored: true, duplicate, pulling, ...(/^[1-9]\d{0,17}$/.test(callId) ? { callId } : {}), ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
       }
-      if (r && r.status >= 400 && r.status < 500) refusal = r
+      if (this.o.takingItems?.() && r && r.status >= 400 && r.status < 500) refusal = r
       throw new Error(r ? `HTTP ${r.status}${r.json?.detail ? ` ${String(r.json.detail).slice(0, 120)}` : ''}` : 'no mesh credential')
     } catch (e) {
       this.stats.failed++

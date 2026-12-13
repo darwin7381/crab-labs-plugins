@@ -329,7 +329,10 @@ describe('the sender', () => {
     answer = new Error('down')
     expect(await s.send('eve', 'peer_call', { text: 'hi' }, null)).toEqual({ stored: false, duplicate: false, pulling: false, error: 'down' })
     answer = { status: 400, json: { detail: 'payload.text is required' } }
-    expect(await s.send('eve', 'peer_call', {}, null)).toEqual({ stored: false, duplicate: false, pulling: false, error: 'HTTP 400 payload.text is required', refusal: answer })
+    const failed = { stored: false, duplicate: false, pulling: false, error: 'HTTP 400 payload.text is required' }
+    expect(await s.send('eve', 'peer_call', {}, null)).toEqual(failed)
+    const take = new OnsenSender({ ...s.o, takingItems: () => true })
+    expect(await take.send('eve', 'peer_call', {}, null)).toEqual({ ...failed, refusal: answer })
     for (const results of [[], [{}], [{ to: 'someone-else', seq: 4 }]]) {
       answer = { status: 200, json: { results } }
       expect((await s.send('eve', 'peer_call', { text: 'answer' }, 'msg:9')).stored).toBe(false)

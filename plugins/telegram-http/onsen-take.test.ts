@@ -1376,7 +1376,7 @@ test('cutting an unfinished target reports half_done for genuine output or a rep
 
 test('a main session with no subagents directory completes at its settled Stop', async () => {
   const r = await mainRig()
-  const registry = new Registry({ dir: r.dir, workspace: r.dir, transcripts: () => r.dir, connected: () => true, log: () => {} })
+  const registry = new Registry({ dir: r.dir, workspace: r.dir, transcripts: () => r.dir, connected: () => true, log: () => {}, takeMode: r.mode })
   const row = r.f.add('without-subagents')
   await r.bind(row)
   await r.hook('Stop', { phase: 'final' })

@@ -171,7 +171,7 @@ export function receiptText(r: Said): string {
 }
 
 export type SayAsk = { idemKey?: string; chat: string; sender: string; text: string; kind?: string; turn_id?: string | null; replyTo?: string | null; thread?: string | null
-  silent?: boolean; fileIds?: string[]; attachments?: Array<{ name: string; mime?: string; size?: number }> }
+  trackClaim?: boolean; silent?: boolean; fileIds?: string[]; attachments?: Array<{ name: string; mime?: string; size?: number }> }
 /** The owner's direct conversation for system warnings and ops notices. */
 export const MEMBER_CHAT = /^member:([a-z0-9][a-z0-9_.-]{0,63})$/
 export const memberChat = (name: string): string => `member:${name}`
@@ -221,13 +221,13 @@ export class ConnectorSay {
     if (d.duplicate) this.stats.duplicates++; else this.stats.written++
     if (d.message_id == null && d.id == null) {
       warnWrite(this.o.log, 'POST', '/v1/messages', { chat: a.chat }, `HTTP ${r!.status} accepted without a message id`)
-      return { onsenId: null, conversationId: conv, ...(reply != null ? { replyToMessageId: reply } : {}), ids: [], held: false }
+      return { onsenId: null, conversationId: conv, ...(a.trackClaim && reply != null ? { replyToMessageId: reply } : {}), ids: [], held: false }
     }
     const id = String(d.message_id ?? d.id)
     let said: Said
     if (d.delivery === 'sent') { this.stats.direct++; said = { onsenId: id, conversationId: conv, ids: [], held: false } }   // nothing draws it
     else said = await this.waitReport(id, conv, a.chat)
-    if (reply != null) said.replyToMessageId = reply
+    if (a.trackClaim && reply != null) said.replyToMessageId = reply
     return said
   }
 

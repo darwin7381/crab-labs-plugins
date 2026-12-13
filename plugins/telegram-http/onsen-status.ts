@@ -1220,7 +1220,7 @@ export class Registry implements StatusSource {
    *  changed: a registry file changed (the watch); firstCheckMs: the first comparison after start (default 10–70 s at random, so a fleet that starts
    *  at once does not compare at once); checkMs: then every checkMs ± 20 %; cliPollMs: the CLI's reading read again while it is in force */
   constructor(readonly o: { dir: string; workspace: string; transcripts: () => string | null; tmux?: string | null; sessionId?: () => string | null
-    target?: () => { session_id: string; claude_pid: number } | null
+    target?: () => { session_id: string; claude_pid: number } | null; takeMode?: Pick<TakeMode, 'active'>
     connected: (pid: number) => boolean; cli?: (notBefore: number) => Promise<string | null>; changed?: () => void; log?: (m: string) => void
     alive?: (pid: number) => boolean; procStart?: (pid: number) => string | null; now?: Now; firstCheckMs?: number; checkMs?: number; cliPollMs?: number
     retryMs?: number }) {}
@@ -1442,7 +1442,7 @@ export class Registry implements StatusSource {
         n++
       }
     } catch (error) {
-      return (error as NodeJS.ErrnoException).code === 'ENOENT' && existsSync(dir) ? 0 : null
+      return this.o.takeMode?.active === true && (error as NodeJS.ErrnoException).code === 'ENOENT' && existsSync(dir) ? 0 : null
     }
     return n
   }

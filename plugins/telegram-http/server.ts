@@ -576,7 +576,7 @@ async function connectorReply(o: { chat: string; sender: string; text: string; r
   // Onsen does not have in this conversation is dropped by ConnectorSay (a Telegram topic kept from before the switch)
   const kind = body.trim() || !o.files.length ? (o.rich ? 'rich' : 'text') : PHOTO_EXTS.has(extname(o.files[0]!).toLowerCase()) ? 'photo' : 'document'
   const said = await inChat(o.chat, () => connectorSay.say({ idemKey: Onsen.sendCtx()?.idemKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
-    silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) }))
+    trackClaim: !!itemClaims, silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) }))
   if (said.onsenId && (o.turn_id || said.replyToMessageId)) itemClaims?.reply(o.turn_id, said.conversationId, said.onsenId,
     o.session ?? (o.turn_id && mainTurnNow?.() === o.turn_id ? Lanes.mainSessionId() : undefined), said.replyToMessageId)
   return said
@@ -2376,7 +2376,7 @@ const onsenPuller: OnsenPuller | null = ONSEN_PULL_ON && onsenReq && onsenInbox 
   ...(Number(process.env.ONSEN_PERSON_RETRY_MS) > 0 ? { laterMs: Number(process.env.ONSEN_PERSON_RETRY_MS) } : {}),   // WO-194 A.2: tests only
   ...(process.env.ONSEN_PULL_WAIT_S ? { waitS: Number(process.env.ONSEN_PULL_WAIT_S) } : {}),
   ...(process.env.ONSEN_PULL_BACKOFF_MS ? { minBackoffMs: Number(process.env.ONSEN_PULL_BACKOFF_MS), maxBackoffMs: Number(process.env.ONSEN_PULL_BACKOFF_MS) * 4 } : {}) }) : null
-const onsenSender: OnsenSender | null = ONSEN_SEND_ON && onsenReq ? new OnsenSender({ req: onsenReq, log, eventQuotes: () => inboxUsesTake === true }) : null
+const onsenSender: OnsenSender | null = ONSEN_SEND_ON && onsenReq ? new OnsenSender({ req: onsenReq, log, takingItems: () => inboxUsesTake === true }) : null
 if (INBOX_ONLY) log('info', `onsen inbox: pull ${onsenPuller ? 'on' : 'off'}, send ${onsenSender ? 'on' : 'off'}${onsenReq ? ` (${ONSEN_BASE})` : ''}; ${onsenInbox?.keyCount ?? 0} delivered key(s), last_seq ${onsenInbox?.lastSeq ?? 0}, ${onsenInbox?.pending.length ?? 0} pending`)
 
 /** The roster (agent-registry-sync's copy of agent-registry.json). WO-158: with ONSEN_SEND on only the names are needed (send_to_agent's name check,
@@ -4500,6 +4500,7 @@ function targetStream(t: ReceivingTarget): string | undefined {
   for (const sid of sseOpen.keys()) if (streamLive(sid) && streams.peerPid(sid) === t.claude_pid) return sid
 }
 const registry = new OnsenStatus.Registry({
+  takeMode,
   dir: process.env.ONSEN_SESSIONS_DIR || join(homedir(), '.claude', 'sessions'), workspace: AGENT_WORKSPACE_DIR,
   transcripts: () => { if (!ROAMER) return TRANSCRIPT_DIR; const t = receivingTarget(); return t ? dirname(t.transcript) : null },
   ...(ROAMER ? { target: receivingTarget } : {}),

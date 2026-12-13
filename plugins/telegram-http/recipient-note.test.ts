@@ -52,7 +52,11 @@ test('point 7: every other state adds nothing (idle, busy, stuck, reporting unkn
 // WO-177 (六, last point; Chiron 02:22Z): 「要不要送」 moved to the head of the reply_agent line, for all three lines; the call parenthesis lost its half-sentence
 test('point 8 (WO-177): the lane card\'s reply_agent line opens with 「先判要不要送」 (Chiron 02:22Z, verbatim); reply attribution belongs to the connector', () => {
   for (const kind of ['reflex', 'mail', 'worker', 'fork'] as const) {
-    const card = L.identityCard({ kind })
+    const pull = L.identityCard({ kind })
+    expect(pull).toContain('回一則呼叫時帶 reply_to＝它的 btcc_msg_id，不用 because，自動不用回。）。呼叫會自動帶 thread 與 hop。')
+    L.useItemReceiver({ mode: { active: true } } as any)
+    let card: string
+    try { card = L.identityCard({ kind }) } finally { L.useItemReceiver(undefined) }
     expect(card).toContain('  - reply_agent(line, to, text, …)：找別的 agent。**先判要不要送**。只有三種情況才送：有結果要交給它、你做不了、要它補東西。對方標了不用回（no_reply），或來件只是知會、測試，而你沒有要交給它的東西，就不送：「收到」「已讀」「依指示未處理」都不是一則要送的內容，它會被叫醒一個回合卻沒有東西可用。這一趟做了什麼，寫在 receipt 和給 Joey 的那一句裡。要送的時候，再判走哪一條線：三條線的規則跟艦隊的 send_to_agent 一樣，先判「要不要它動手、回答或決定？等一小時會不會壞？」。不需要誰動＝line=feed')
     expect(card).toContain('line=call（填 to、because、text）。呼叫會自動帶 thread 與 hop。')
     expect(card).not.toContain('回一則呼叫時帶 reply_to')
