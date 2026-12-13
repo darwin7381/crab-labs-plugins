@@ -106,24 +106,30 @@ export class MessageTool {
   }
 
   item(row: InboxItem, kind: unknown): void {
-    if (row.kind === 'mail') this.remember('mail', row.mail_id, row.from, row.member, row.payload.body ?? row.payload.text, row.payload.sent_at ?? row.payload.created_at ?? row.updated_at, row.payload)
+    if (row.kind === 'mail') this.remember('mail', row.mail_id, row.from, row.member, row.payload.body ?? row.payload.text, row.payload.sent_at ?? row.payload.created_at ?? row.created_at ?? row.updated_at, row.payload)
     else if (row.kind === 'call' || row.kind === 'message' && kind === 'agent') {
       const id = row.refs.find(r => r.kind === 'btcc_msg_id')?.value ?? row.payload.msg_id
       this.remember('call', id, row.from, row.member, row.payload.text, row.payload.sent_at)
     }
   }
 
-  mail(method: string, path: string, body: any, result: Answer): void {
+  mail(method: string, path: string, body: any, result: Answer): string | undefined {
     if (result?.status !== 200) return
     const r = result.json
     const mail = /^\/api\/mesh\/mail\/([1-9]\d*)(?:\?.*)?$/.exec(path)
     if (method === 'GET' && mail && digits(r?.id) === mail[1]) {
-      this.remember('mail', mail[1], r.from, r.to ?? this.agent, r.body, r.sent_at ?? r.created_at, r)
+      // Legacy GET /mail/:id has only "waited". A later open must not restart a relative deadline.
+      const copy = readJson(this.file('mail', mail[1]!))
+      const at = r.sent_at ?? r.created_at ?? (copy?.from === r.from && copy?.to === (r.to ?? this.agent) ? copy?.at : null) ?? new Date().toISOString()
+      this.remember('mail', mail[1], r.from, r.to ?? this.agent, r.body, at, r)
+      return at
     } else if (method === 'POST' && (r?.stored || r?.delivered)) {
       const reply = /^\/api\/mesh\/mail\/([1-9]\d*)\/reply$/.exec(path)
       if (path !== '/api/mesh/mail/send' && !reply) return
       const to = body?.to ?? r.to ?? (reply ? readJson(this.file('mail', reply[1]!))?.from : null)
-      this.remember('mail', r.id, this.agent, to, body?.body, r.sent_at ?? r.created_at, { sender_tz: process.env.LANES_TZ || 'Asia/Taipei' })
+      const at = r.sent_at ?? r.created_at ?? new Date().toISOString()
+      this.remember('mail', r.id, this.agent, to, body?.body, at, { sender_tz: process.env.LANES_TZ || 'Asia/Taipei' })
+      return at
     }
   }
 

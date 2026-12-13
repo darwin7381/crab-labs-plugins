@@ -63,7 +63,7 @@ export async function peekOwnMail(id: number, member: string, get: (path: string
 }
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall
-  sentRoutes?: (limit: number) => Promise<string[]>
+  sentRoutes?: (limit: number, mail: Array<{ id: number; to: string }>) => Promise<string[]>
   sender?: string
   /** The lane router identified the call this mail answers. Mail chain ids and call ids have separate namespaces. */
   mailCallReply?: { conversation: string; reply_to_id?: number }
@@ -485,7 +485,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const r = await deps.btcc('GET', `/api/mesh/mail/sent?limit=${Math.min(lim, 50)}`)
       if (r.status !== 200) return text(errText(r), true)
       const rows = (r.json.sent ?? []) as any[]
-      const routes = await deps.sentRoutes?.(lim) ?? []
+      const routes = await deps.sentRoutes?.(lim, rows) ?? []
       if (!rows.length && !routes.length) return text('你還沒有寄出過信。')
       const lines = rows.map(m => {
         // WO-124: say who read it. A recipient without lanes never has lane_read_at: its lines are as before.
@@ -493,7 +493,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
           : m.status === 'lane_read' ? `車道讀過 ${hm(m.lane_read_at)}，主線還沒看`
           : m.status === 'read' ? (m.lane_read_at ? `主線已讀 ${hm(m.read_at)}（車道 ${hm(m.lane_read_at)} 先讀）` : `已讀 ${hm(m.read_at)}`)
           : m.status === 'checked' ? `勾掉了${m.read_at ? `（${m.lane_read_at ? '主線' : ''}已讀 ${hm(m.read_at)}）` : m.lane_read_at ? `（車道讀過 ${hm(m.lane_read_at)}，主線沒打開）` : '（沒打開過）'}`
-          : m.status === 'pushed' ? '已直接送進 session（對方信箱沒開）' : String(m.status)
+          : m.status === 'pushed' ? (deps.sentRoutes ? '已送到收件匣' : '已直接送進 session（對方信箱沒開）') : String(m.status)
         return `#${m.id}｜給 ${m.to}｜${m.title}｜期限 ${hm(m.deadline)}｜${st}`
       })
       return text([...lines, ...routes].join('\n'))

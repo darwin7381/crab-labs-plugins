@@ -2297,7 +2297,8 @@ async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown): P
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(10000),
   }, body, MAIL_ONSEN ? 'onsen' : 'btcc')
-  messageTool.mail(method, path, body, r)
+  const sent = messageTool.mail(method, path, body, r)
+  if (sent && !r.json.sent_at && !r.json.created_at) r.json.sent_at = sent
   // a mail BTCC pushes because the recipient's mailbox is off: BTCC writes its Onsen copy itself (mesh.push, WO-156); the daemon's copy
   // (mirrorPushedMail, 1.51.0) was removed in 1.52.0 (WO-158)
   return { status: r.status, json: r.json ?? {} }
@@ -2328,7 +2329,7 @@ async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, ti
 const A2A_LEGACY = (process.env.A2A_LEGACY ?? '1').trim() !== '0'
 const fleetDeps: FleetDeps = {
   sender: INBOX_SELF,
-  ...(onsenReq ? { sentRoutes: (limit: number) => messageTool.routes!.recent(undefined, limit) } : {}),
+  ...(onsenReq ? { sentRoutes: (limit, mail) => messageTool.routes!.recent(undefined, limit, mail) } : {}),
   call: (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) =>
     sendToAgent(to, text, replyTo, noReply, op, 'call'),
   btcc: btccMail,
@@ -5398,7 +5399,7 @@ async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
   const payload = { ...row.payload }
   if (row.kind === 'mail') {
     payload.body ??= payload.text
-    payload.sent_at ??= payload.created_at ?? row.updated_at
+    payload.sent_at ??= payload.created_at ?? row.created_at ?? row.updated_at
   }
   const prefix = [item.note, item.half_done ? '上一回合被打斷，接著做。' : ''].filter(Boolean).join('\n')
   if (prefix) payload.text = prefix + '\n' + (payload.text ?? '')

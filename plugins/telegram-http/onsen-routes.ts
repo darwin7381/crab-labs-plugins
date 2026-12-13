@@ -10,8 +10,9 @@ const digits = (n: unknown) => /^[1-9]\d{0,18}$/.test(String(n))
 // Only the connector's fixed vocabulary. Never surface arbitrary notes (including a lane's private handover).
 const route = /^分流：(已交主線(?:，併批)?|已交車道|只記帳)（[\p{Script=Han}，]{2,30}）$/u
 function decision(row: InboxItem): string | undefined {
-  if (!Array.isArray(row.events)) return
-  return row.events.findLast(e => (e.kind === 'in_session' || e.kind === 'completed') && route.test(e.note))?.note
+  const events = Array.isArray(row.events) ? row.events : []
+  return events.findLast(e => (e.kind === 'in_session' || e.kind === 'completed') && route.test(e.note))?.note
+    ?? (row.state === 'waiting' ? '等候收件端回報分流' : undefined)
 }
 
 /** WO-227. /send's seq is not an Item id. Resolve the sender's own numbered rows on demand
@@ -39,7 +40,7 @@ export class SentRoutes {
   private async page(path: string): Promise<void> {
     const cursor = this.cursors.get(path)
     const r = await this.get(path + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''))
-    if (!cursor || r?.status === 400) this.cursors.delete(path)
+    if (r?.status === 400) this.cursors.delete(path)
     if (r?.status !== 200 || !Array.isArray(r.json?.items)) return
     for (const row of r.json.items) {
       const address = this.address(row)
@@ -68,8 +69,12 @@ export class SentRoutes {
       if (r?.status === 404) this.ids.delete(address)
     } catch { /* a missed status read must never hide the original */ }
   }
-  async recent(names?: string[], limit = 5): Promise<string[]> {
-    const sent = this.sent().filter(s => !names || names.includes(s.to)).slice(0, Math.min(5, limit))
+  async recent(names?: string[], limit = 5, mail: Array<{ id: number; to: string }> = []): Promise<string[]> {
+    // The server's sent list also covers mail sent before this connector first saw the mailbox.
+    const rows = this.sent()
+    for (const m of mail) if (digits(m.id) && m.to && !rows.some(s => s.line === 'mail' && s.number === String(m.id)))
+      rows.push({ line: 'mail', number: String(m.id), to: m.to })
+    const sent = rows.filter(s => !names || names.includes(s.to)).slice(0, Math.min(5, limit))
     const lines = await Promise.all(sent.map(async s => {
       const note = await this.lookup(s)
       return note ? (s.line === 'call' ? 'mesh ' : '#') + s.number + ' → ' + s.to + '｜' + note : ''

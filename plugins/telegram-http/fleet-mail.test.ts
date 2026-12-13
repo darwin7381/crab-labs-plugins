@@ -25,6 +25,8 @@ describe('fleet MCP server', () => {
     expect(send.content[0].text).toContain('收件端決定分流')
     expect(send.content[0].text).toContain('message("mail-73")')
     expect((await callInboxTool('mail_sent', {}, d, false)).content[0].text).toContain('mesh 17 → iris｜分流：已交主線，併批')
+    d.btcc = async () => ({ status: 200, json: { sent: [{ id: 73, to: 'iris', status: 'pushed' }] } })
+    expect((await callInboxTool('mail_sent', {}, d, false)).content[0].text).not.toContain('已直接送進 session')
   })
   test('the sender sees what was parsed and the wire deadline stays as requested', async () => {
     const posted: any[] = []

@@ -61,6 +61,21 @@ test('WO-227: mail sent and a call of the same number keep distinct delivery out
   tool.remember('call', 42, 'nestor', 'iris', body)
   expect(await tool.call({ id: 'mail-42' })).toContain('已交車道')
   expect(await tool.call({ id: 'mesh 42' })).toContain('只記帳')
+  expect(await fixture(async p => p.includes('/items?') ? { status: 200, json: { items: [rows[0]] } }
+    : { status: 200, json: { data: { ...rows[0], state: 'waiting', events: [] } } }).tool.routes?.recent(undefined, 1, [{ id: 42, to: 'iris' }]))
+    .toEqual(['#42 → iris｜等候收件端回報分流'])
+})
+
+test('opening a legacy envelope without a timestamp keeps the original relative read time', async () => {
+  const { tool } = fixture()
+  const body = '請 20 分鐘內回覆'
+  tool.item({ id: '1', kind: 'mail', from: 'iris', member: 'nestor', mail_id: '55', created_at: at,
+    updated_at: '2026-12-11T15:52:00.000Z', payload: { body } } as any, 'agent')
+  expect(await tool.call({ id: 'mail-55' })).toContain('2026-12-11T15:32:00.000Z')
+  const json = { id: 55, from: 'iris', to: 'nestor', body }
+  const sent = tool.mail('GET', '/api/mesh/mail/55', undefined, { status: 200, json })
+  expect(sent).toBe(at)
+  expect(await tool.call({ id: 'mail-55' })).toContain('2026-12-11T15:32:00.000Z')
 })
 
 test('visible numbers address exactly the stored inbound call or mail, even while the old inbox item is still pending', async () => {
