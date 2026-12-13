@@ -2348,8 +2348,8 @@ async function inboxDeliveryMode(probeEmptyPull = false): Promise<{ selected: bo
     }
   }
   const legacyPeer = peer?.ok === true && peer.plugin === 'telegram-http' && peer.agent === INBOX_SELF &&
-    peer.connector && !('take_selected' in peer.connector)
-  if (inboxUsesTake !== true && (legacyPeer || (peer && typeof peer === 'object' && Object.keys(peer).length === 0))) {
+    peer.connector && typeof peer.connector === 'object' && !('take_selected' in peer.connector)
+  if (inboxUsesTake !== true && legacyPeer) {
     inboxUsesTake = false
     return { selected: false, ready: false }
   }
