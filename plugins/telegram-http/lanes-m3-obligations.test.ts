@@ -462,7 +462,7 @@ test('commitment_reschedule changes one deadline in the journal and watch, and o
     const id = out.match(/id (cm-[0-9a-f]+)/)![1]!
     const args = { commitment_id: id, due: due(25), reason: '等最後一筆資料' }
     expect(await L.callMainTool(tool, args, 'other')).toContain('refused')
-    for (const bad of [{ reason: '  ' }, { due: 'never' }, { commitment_id: 'missing' }])
+    for (const bad of [{ reason: '  ' }, { due: 'never' }, { due: '1' }, { due: '2026-02-31T12:00:00+08:00' }, { commitment_id: 'missing' }])
       expect(await L.callMainTool(tool, { ...args, ...bad }, sid)).toContain('refused')
     expect(ob(id, 'joey').due_at).toBe(Date.parse(due(5)))
     expect(await L.callMainTool(tool, args, sid)).toContain(id)
@@ -479,6 +479,8 @@ test('commitment_reschedule changes one deadline in the journal and watch, and o
     expect(rings()).toBe(1)
     await L.callMainTool(tool, { ...args, due: due(40) }, sid)
     expect(ob(id, 'joey')).toMatchObject({ due_at: Date.parse(due(40)), told: false })
+    await L.callMainTool(tool, { ...args, due: '2099-05-13T13:45+0800' }, sid)
+    expect(ob(id, 'joey').due_at).toBe(Date.parse('2099-05-13T05:45:00Z'))
     await L.callMainTool('commitment_done', { commitment_id: id }, sid)
     expect(await L.callMainTool(tool, args, sid)).toContain('refused')
     L.dueTick(Date.parse(due(41))); await sleep(10)

@@ -22,6 +22,7 @@
  * (main writes), run/ (per-run MCP configs, stderr).
  */
 import { warnSend } from './outbound-log.ts'
+import { isObservationTime } from './onsen-agent-rows.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
 import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
@@ -8843,7 +8844,13 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
       if (c.state !== 'open') return `${name} refused: ${id} was already marked done (${String(c.by ?? '')}).`
       if (name === 'commitment_reschedule') {
         const reason = typeof a.reason === 'string' ? a.reason.replace(/\s+/g, ' ').trim().slice(0, 300) : ''
-        const dueMs = typeof a.due === 'string' ? parseLocal(a.due) : NaN
+        // Date.parse accepts bare numbers and rolls an impossible date into
+        // the next month. Validate the calendar before replacing a live alarm.
+        const raw = typeof a.due === 'string' ? a.due.trim().replace(' ', 'T') : ''
+        const iso = raw.replace(/^(\d{4}-\d\d-\d\d)$/, '$1T00:00:00')
+          .replace(/(T\d\d:\d\d)(?=$|Z|[+-])/i, '$1:00').replace(/([+-]\d\d)(\d\d)$/, '$1:$2')
+        const zoned = /(?:Z|[+-]\d\d:\d\d)$/i.test(iso)
+        const dueMs = isObservationTime(zoned ? iso : iso + 'Z') ? parseLocal(iso) : NaN
         if (!reason || !Number.isFinite(dueMs)) return 'commitment_reschedule refused: supply a new ISO due time and a reason.'
         if (!id.startsWith('cm-') || c.owner !== 'main' || !c.to || !c.what) return 'commitment_reschedule refused: use the id returned by commitment.'
         const due = new Date(dueMs).toISOString()
