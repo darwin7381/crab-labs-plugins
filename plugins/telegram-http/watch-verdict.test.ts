@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { programRecord } from './screen-status.ts'
 import { StatusFacts } from './onsen-status.ts'
-import { bashWait, menuOf, publishVerdict, WatchHistory, watchSettings, watchVerdict, withWatchCounts, type VerdictFacts } from './watch-verdict.ts'
+import { bashWait, menuOf, publishVerdict, WatchHistory, watchSettings, watchVerdict, type VerdictFacts } from './watch-verdict.ts'
 
 const now = Date.parse('2026-12-11T16:00:00Z'), past = now - 360_000, iso = (t: number) => new Date(t).toISOString()
 function facts(state: 'busy' | 'idle' | 'waiting' = 'busy', detail = {}): VerdictFacts {
@@ -108,7 +108,8 @@ test('read the main transcript tail, including matching failed tool results whil
   expect(JSON.stringify(f.history)).not.toContain('private')
 })
 
-test('status counts change independently of the state, without copying row descriptions or queue previews', () => {
+test('status counts change independently of the state, without copying row descriptions or queue previews', async () => {
+  const { withWatchCounts } = await import('./watch-verdict.ts')
   const f = facts('idle'), writes: any[] = []
   const status = new StatusFacts({ agent: 'me', sink: r => writes.push(r), now: () => now, heartbeatMs: 0 })
   const send = () => status.update(withWatchCounts(f.view, f.observation, f.children))
