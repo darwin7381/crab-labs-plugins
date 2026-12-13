@@ -358,15 +358,20 @@ export type PeerGuard = string | number
 
 /** Prioritize conflicts. A recent message can appear in both lists, and an older server may return all rows. */
 export function inFlightNote(result: any): string {
+  // The same row can appear in both lists. A mail number alone can also
+  // name a different call, so keep the display budget separate from deduping.
   const shown = new Set<string>()
+  const key = (m: any) => JSON.stringify([m.id, m.at, m.preview])
+  let remaining = 10
   const section = (field: 'newer_from' | 'in_flight', title: string): string => {
     const rows: any[] = Array.isArray(result?.[field]) ? result[field] : []
-    const fresh = rows.filter(m => !shown.has(m.id))
-    const page = shown.size >= 10 ? [] : fresh.slice(shown.size - 10)
+    const fresh = rows.filter(m => !shown.has(key(m)))
+    const page = remaining ? fresh.slice(-remaining) : []
+    remaining -= page.length
     const more = (result?.[field + '_total'] ?? rows.length) - rows.length + fresh.length - page.length
     if (!page.length && !more) return ''
     const lines = page.map(m => {
-      shown.add(m.id)
+      shown.add(key(m))
       return `#${m.id}｜${m.at}｜${JSON.stringify(m.preview)}`
     })
     if (more > 0) lines.push(`還有 ${more} 則未列出。`)

@@ -345,3 +345,14 @@ test('preview lines are bounded for conflicts, successes and older servers', () 
     expect(text).toContain('還有 290 則')
   }
 })
+
+test('an external call and mail number can coincide without losing a message or exceeding ten rows', () => {
+  const updates = Array.from({ length: 10 }, (_, n) => ({ id: String(n + 1), at: 'now', preview: 'earlier' }))
+  const mail = { id: '10', at: 'later', preview: '撤回' }
+  const mixed = inFlightNote({ newer_from: [mail], in_flight: [...updates, mail] })
+  expect(mixed.match(/^#/gm)).toHaveLength(10)
+  expect(mixed.match(/^#10｜/gm)).toHaveLength(2)
+  const capped = inFlightNote({ newer_from: [...updates.slice(1), mail], in_flight: updates })
+  expect(capped.match(/^#/gm)).toHaveLength(10)
+  expect(capped).toContain('還有 1 則')
+})

@@ -24,7 +24,8 @@ print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 're
 chmodSync(bin, 0o755)
 const restore = L.__setClaudeBin(bin)
 const meshOut: any[] = [], mailCalls: any[] = []
-L.__setMeshSend(async b => { meshOut.push(b); return { text: `sent to ${b.to}`, msgId: 61000 + meshOut.length, delivered: true } })
+const meshSend = async (b: any) => { meshOut.push(b); return { text: `sent to ${b.to}`, msgId: 61000 + meshOut.length, delivered: true } }
+L.__setMeshSend(meshSend)
 L.__setMailTool(async b => { mailCalls.push(b); return b.name === 'mailbox_reply' ? { text: '回信放進對方信箱了（#9001，不用回）。', isError: false, to: 'eve' }
   : b.name === 'mailbox_open' ? { mail: { id: 77, from: 'eve', peer_message_id: 'cm91' }, text: '#77 來自 eve｜維護時段\n要你：回時段\n\n下週幾？', isError: false } : { text: '1 封未讀、0 封已讀還沒勾掉：\n#77｜eve｜維護時段', isError: false } })
 const deliveries = new PeerDeliveries('adam', dir, console.warn)
@@ -139,4 +140,17 @@ test('lane injection advances only the receiving lane', async () => {
     expect(deliveries.options(d.lane!, 'eve', 'seen').if_no_newer_from).toBe('cm80')
     expect(deliveries.options('main', 'eve', 'seen').if_no_newer_from).toBe('seen')
   } finally { await done(d.lane!) }
+})
+
+test('a guarded refusal does not instruct the lane to send the same decision again', async () => {
+  const d = await L.routeEvent(peer('確認這一筆'))
+  expect(await until(() => !!L.__runTok(d.lane!))).toBe(true)
+  L.__setMeshSend(async () => ({ delivered: false, text: '沒有寄出。對方有更新的訊息，請先確認：撤回。' }))
+  try {
+    const r = await L.callLaneTool(L.__runTok(d.lane!)!, 'send_to_agent', {
+      line: 'call', to: 'eve', because: '正在等', text: 'GO', if_no_newer_from: 'seen',
+    })
+    expect(r).toContain('撤回')
+    expect(r).not.toContain('send it again')
+  } finally { L.__setMeshSend(meshSend); await done(d.lane!) }
 })

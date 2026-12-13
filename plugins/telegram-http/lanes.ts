@@ -7249,7 +7249,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       if (ok && tok.decision?.item === 'card' && tok.decision.from?.toLowerCase() === to && (!cardReply || String(cardReply) === String(tok.decision.mail_id)))
         meetMailAnswer(tok.decision.mail_id, to, 'reply_agent', String(r?.msgId ?? tok.decision.mail_id), false)
       if (ok) void promiseCheck({ who: lane.id, to, text, ev: tok.evId, thread: lane.thread, ref: r.msgId ?? null, tok, relay: byJoeyRun(tok), detail: lane.transcript })   // 002w (F)
-      return (r?.text ?? 'send failed: inbox daemon unreachable') + (ok ? '' : `. The answer to ${to} is still owed: send it again when it can go through.`)
+      return (r?.text ?? 'send failed: inbox daemon unreachable') + (ok || f.if_no_newer_from != null ? '' : `. The answer to ${to} is still owed: send it again when it can go through.`)
     }
     case 'mailbox_list': case 'mailbox_open': case 'mailbox_check': case 'mailbox_reply': {
       // lanes-golive (C2): the agent's own mailbox, through the agent-inbox daemon (one owner of mailbox access: fleet-mail.ts); the mail lane's only
