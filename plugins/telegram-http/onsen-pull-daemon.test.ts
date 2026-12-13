@@ -309,7 +309,8 @@ test('(e) the sender (WO-158): Onsen only; delivered / queued / failed; a mailbo
   // eve is not pulling (nobody polls as eve): queued, in eve's Onsen inbox; the roster url gets nothing; the row settles queued; not an error
   const q = await call(sndClient, { line: 'call', to: 'eve', because: '測試', text: 'WO158 e1' })
   const id1 = commsId
-  expect(q).toEqual({ text: "queued in eve's Onsen inbox (logged to BTCC Comms): eve's daemon is not taking messages right now; it gets this when it comes back. Do not send it again.", isError: false })
+  const where = (id: number) => ` 由收件端決定分流，回報後可用 message(${id})、mail_sent 或 watch 查。`
+  expect(q).toEqual({ text: "queued in eve's Onsen inbox (logged to BTCC Comms): eve's daemon is not taking messages right now; it gets this when it comes back. Do not send it again." + where(id1), isError: false })
   expect(sendOf('因為：測試\nWO158 e1')).toEqual({ caller: 'zed', to: 'eve', kind: 'peer_call', dedupe: `msg:${id1}`,
     payload: { text: '因為：測試\nWO158 e1', logged: true, msg_id: id1 }, refs: { btcc_msg_id: id1 } })
   expect(await until(() => statusOf(id1).length > 0, 5000)).toBe(true)
@@ -318,12 +319,12 @@ test('(e) the sender (WO-158): Onsen only; delivered / queued / failed; a mailbo
   store.polledAt.set('eve', Date.now())
   const d = await call(sndClient, { line: 'call', to: 'eve', because: '測試', text: 'WO158 e2' })
   const id2 = commsId
-  expect(d).toEqual({ text: "queued in eve's Onsen inbox (logged to BTCC Comms): recipient daemon is polling; session delivery unconfirmed.", isError: false })
+  expect(d).toEqual({ text: "queued in eve's Onsen inbox (logged to BTCC Comms): recipient daemon is polling; session delivery unconfirmed." + where(id2), isError: false })
   expect(await until(() => statusOf(id2).length > 0, 5000)).toBe(true)
   expect(statusOf(id2)).toEqual(['queued'])
   // BTCC unreachable: a fresh call:<uuid>, no 「logged」 part
   commsMode = 'down'
-  expect((await call(sndClient, { line: 'call', to: 'eve', because: '測試', text: 'WO158 e3' })).text).toBe("queued in eve's Onsen inbox: recipient daemon is polling; session delivery unconfirmed.")
+  expect((await call(sndClient, { line: 'call', to: 'eve', because: '測試', text: 'WO158 e3' })).text).toBe("queued in eve's Onsen inbox: recipient daemon is polling; session delivery unconfirmed. 由收件端決定分流。這次沒有訊息編號，無法按編號查詢。")
   expect(sendOf('因為：測試\nWO158 e3').dedupe).toMatch(/^call:[0-9a-f-]{36}$/)
   expect(sendOf('因為：測試\nWO158 e3').payload).toEqual({ text: '因為：測試\nWO158 e3', logged: false })
   commsMode = 'ok'
@@ -351,7 +352,7 @@ test('(e) the sender (WO-158): Onsen only; delivered / queued / failed; a mailbo
   // a mail BTCC pushed because eve's mailbox is off: BTCC writes its Onsen copy; the daemon writes none (mirrorPushedMail is gone)
   mailAnswer = { id: 7001, stored: false, delivered: true }
   mailRecord['7001'] = { id: 7001, from: 'zed', to: 'eve', title: '備份', ask: '今天內確認', body: 'WO158 e7 內文', deadline: null, no_reply: false, reply_to_id: null }
-  expect((await call(sndClient, { line: 'mail', to: 'eve', title: '備份', ask: '今天內確認', text: 'WO158 e7 內文' })).text).toBe('eve 的信箱還沒開，這封照舊直接送進它的 session（#7001）。')
+  expect((await call(sndClient, { line: 'mail', to: 'eve', title: '備份', ask: '今天內確認', text: 'WO158 e7 內文' })).text).toBe('已送到 eve 的收件匣（#7001）。由收件端決定分流，回報後可用 message("mail-7001")、mail_sent 或 watch 查。')
   await sleep(500)
   expect(store.sends.some(s => s.kind === 'peer_mail')).toBe(false)
   expect(btccPaths.some(p => p === '/api/mesh/mail/7001')).toBe(false)
@@ -412,19 +413,19 @@ test('(g) WO-164 point 7 (Chiron 15:56Z, his words): the recipient\'s state Onse
   for (const [rec, tail] of want) {
     recipientOf.set('eve', rec)
     const r = await call({ line: 'call', to: 'eve', because: '測試', text: `WO164 g${++k}` })
-    expect(r).toEqual({ text: ORIG + tail, isError: false })
+    expect(r).toEqual({ text: ORIG + ` 由收件端決定分流，回報後可用 message(${commsId})、mail_sent 或 watch 查。` + tail, isError: false })
   }
   // not pulling and offline: the 1.52.0 sentence for its own case, then the state's
   store.polledAt.set('eve', 0)
   recipientOf.set('eve', { state: 'offline', reporting: 'live', reported_s_ago: 3 })
-  expect((await call({ line: 'call', to: 'eve', because: '測試', text: 'WO164 g9' })).text).toBe("queued in eve's Onsen inbox (logged to BTCC Comms): eve's daemon is not taking messages right now; it gets this when it comes back. Do not send it again. eve 的主線現在不在線上。例行的事它的分身照常處理；要主線決定的，等它回來才會看到。")
+  expect((await call({ line: 'call', to: 'eve', because: '測試', text: 'WO164 g9' })).text).toBe("queued in eve's Onsen inbox (logged to BTCC Comms): eve's daemon is not taking messages right now; it gets this when it comes back. Do not send it again." + ` 由收件端決定分流，回報後可用 message(${commsId})、mail_sent 或 watch 查。` + " eve 的主線現在不在線上。例行的事它的分身照常處理；要主線決定的，等它回來才會看到。")
   recipientOf.delete('eve')
   // a mail whose answer carries the recipient's state (Onsen's mailbox send does not yet: then nothing is added)
   mailAnswer = { id: 7002, stored: true, recipient: { state: 'offline', reporting: 'live', reported_s_ago: 5 } }
   expect((await call({ line: 'mail', to: 'eve', title: '備份', ask: '今天內確認', text: 'WO164 g10' })).text)
-    .toBe('已放進 eve 的信箱（#7002）。它一小時內會知道有信；讀了沒用 mail_sent 查。eve 的主線現在不在線上。例行的事它的分身照常處理；要主線決定的，等它回來才會看到。')
+    .toBe('已放進 eve 的信箱（#7002）。由收件端決定分流，回報後可用 message("mail-7002")、mail_sent 或 watch 查。eve 的主線現在不在線上。例行的事它的分身照常處理；要主線決定的，等它回來才會看到。')
   mailAnswer = { id: 7003, stored: true }
-  expect((await call({ line: 'mail', to: 'eve', title: '備份', ask: '今天內確認', text: 'WO164 g11' })).text).toBe('已放進 eve 的信箱（#7003）。它一小時內會知道有信；讀了沒用 mail_sent 查。')
+  expect((await call({ line: 'mail', to: 'eve', title: '備份', ask: '今天內確認', text: 'WO164 g11' })).text).toBe('已放進 eve 的信箱（#7003）。由收件端決定分流，回報後可用 message("mail-7003")、mail_sent 或 watch 查。')
   // Re-read the sender's grant in both delivery rails, including revocation while this daemon is running.
   const wall = { state: 'busy', walled_until: '2026-11-25T07:30:00Z' }
   recipientOf.set('eve', wall)

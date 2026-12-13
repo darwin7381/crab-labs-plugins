@@ -17,6 +17,52 @@ function fixture(req?: (path: string) => Promise<{ status: number; json: any } |
   return { root, tool: new MessageTool('nestor', root, root, root, req) }
 }
 
+test('WO-227: sender reads the exact item event, scoped by participants and rail, after a restart', async () => {
+  const note = '分流：已交主線，併批（對話線已停止）'
+  const row = { id: '99', from: 'nestor', member: 'iris', kind: 'call', payload: { msg_id: 42 } }
+  const paths: string[] = []
+  let ready = false
+  const get = async (p: string) => {
+    paths.push(p)
+    if (p.startsWith('/v1/members/iris/items?')) return { status: 200, json: p.includes('cursor=')
+      ? { items: [row] }
+      : { items: [{ ...row, id: '91', from: 'other' }, { ...row, id: '92', kind: 'mail' }], next_cursor: 'next' } }
+    if (p !== '/v1/items/99') return null
+    return { status: 200, json: { data: { ...row, events: [
+      { kind: 'reassigned', note: 'private handover' }, { kind: 'claimed', note },
+      ...(ready ? [{ kind: 'in_session', note }, { kind: 'completed', note: '分流：已交主線\nother' }] : [])] } } }
+  }
+  const { tool, root } = fixture(get)
+  tool.remember('call', 42, 'nestor', 'iris', body, at)
+  const again = new MessageTool('nestor', root, root, root, get)
+  expect(await again.call({ id: 42 })).not.toContain(note)
+  ready = true
+  const text = await again.call({ id: 42 })
+  expect(text).toContain(note)
+  expect(text).toContain(body)
+  expect(text).not.toMatch(/other|private/)
+  expect(paths.filter(p => p.startsWith('/v1/items/'))).toEqual(['/v1/items/99', '/v1/items/99'])
+  expect(await again.routes?.recent(['iris'])).toEqual(['mesh 42 → iris｜' + note])
+  expect(await again.routes?.recent(['atlas'])).toEqual([])
+})
+
+test('WO-227: mail sent and a call of the same number keep distinct delivery outcomes', async () => {
+  const rows = [
+    { id: '1', from: 'nestor', member: 'iris', kind: 'mail', mail_id: '42' },
+    { id: '2', from: 'nestor', member: 'iris', kind: 'call', payload: { msg_id: 42 } },
+  ]
+  const { tool } = fixture(async p => {
+    if (p.startsWith('/v1/members/iris/items?')) return { status: 200, json: { items: rows } }
+    const i = Number(p.split('/').pop()) - 1
+    const note = i === 0 ? '分流：已交車道（車道處理來信）' : '分流：只記帳（對話線已停止，不用回覆）'
+    return { status: 200, json: { data: { ...rows[i], events: [{ kind: i === 0 ? 'in_session' : 'completed', note }] } } }
+  })
+  tool.mail('POST','/api/mesh/mail/send',{ to: 'iris', body },{ status: 200, json: { id: 42, stored: true } })
+  tool.remember('call', 42, 'nestor', 'iris', body)
+  expect(await tool.call({ id: 'mail-42' })).toContain('已交車道')
+  expect(await tool.call({ id: 'mesh 42' })).toContain('只記帳')
+})
+
 test('visible numbers address exactly the stored inbound call or mail, even while the old inbox item is still pending', async () => {
   const paths: string[] = []
   const { root, tool } = fixture(async p => { paths.push(p); return null })

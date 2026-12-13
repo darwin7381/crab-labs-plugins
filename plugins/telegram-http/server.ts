@@ -2158,8 +2158,6 @@ function permOffScreen(p: PermPrompt, reason: string): void {
 const INBOX_REGISTRY_PATH = process.env.AGENT_INBOX_REGISTRY
   ?? join(process.env.HOME ?? '', '.claude', 'agent-inbox', 'registry.json')
 const INBOX_SELF = process.env.AGENT_INBOX_SELF ?? 'unknown-agent'
-const messageTool = new MessageTool(ONSEN_AGENT, process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'),
-  join(AGENT_WORKSPACE_DIR, '.agent-inbox-state'), STATE_DIR, onsen ? path => onsen.request('GET', path) : undefined)
 // BTCC control plane (Comms log, Scheduler run acks). Deliberately no built-in default:
 // the deployment sets BTCC_API_BASE (machine config, see fleet-config.ts). Unset = these
 // features are off; mesh delivery itself still works.
@@ -2220,13 +2218,17 @@ const ONSEN_PULL_ON = INBOX_ONLY && switchOn(process.env.ONSEN_PULL, INBOX_SELF)
 const ONSEN_SEND_ON = INBOX_ONLY && switchOn(process.env.ONSEN_SEND, INBOX_SELF)
 const onsenInbox: OnsenInbox | null = INBOX_ONLY ? new OnsenInbox({ file: join(STATE_DIR, 'onsen-inbox.json'), log }) : null
 const ONSEN_INBOX_BASE = Onsen.onsenBase(process.env)
-const onsenReq = ONSEN_PULL_ON || ONSEN_SEND_ON ? (() => {
+const onsenReq = ONSEN_PULL_ON || ONSEN_SEND_ON || (INBOX_ONLY && process.env.MAIL_ONSEN === '1') ? (() => {
   // WO-212 bench V0 (Chiron's sub-agent 02:43Z): with ONSEN_CREDENTIAL_FILE named (the lab's LAB_ONSEN=bench), the inbox's own pull/send signs with that
   // file too, as the Telegram daemon's client does (:353); before, it sent the production mesh credential to the bench (401). Unset: as before
   const inboxCred = (process.env.ONSEN_CREDENTIAL_FILE ?? '').trim() ? () => readCredentialFile(ONSEN_CRED_FILE) : () => readOwnCredential(STATE_DIR)
   const c = new Onsen.OnsenClient({ fetch: fleetFetch, dir: join(STATE_DIR, 'onsen'), base: ONSEN_INBOX_BASE, agent: INBOX_SELF, record: false, credential: inboxCred, log })
   return (m: 'GET' | 'POST', path: string, b?: unknown, t?: number) => c.request(m, path, b, t)
 })() : null
+const messageTool = new MessageTool(ONSEN_AGENT, process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'),
+  join(AGENT_WORKSPACE_DIR, '.agent-inbox-state'), STATE_DIR,
+  onsen ? path => onsen.request('GET', path, undefined, path.startsWith('/v1/messages/') ? 5000 : 1200)
+    : onsenReq ? path => onsenReq('GET', path, undefined, 1200) : undefined)
 const onsenPuller: OnsenPuller | null = ONSEN_PULL_ON && onsenReq && onsenInbox ? new OnsenPuller({ takeEnabled: ONSEN_TAKE_ON, req: onsenReq, base: ONSEN_INBOX_BASE, inbox: onsenInbox,
   deliver: (it, again) => deliverPulled(it, again), log, host: (process.env.ONSEN_HOST ?? '').trim() || hostname().replace(/\.local$/, ''),
   ...(Number(process.env.ONSEN_PERSON_RETRY_MS) > 0 ? { laterMs: Number(process.env.ONSEN_PERSON_RETRY_MS) } : {}),   // WO-194 A.2: tests only
@@ -2326,6 +2328,7 @@ async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, ti
 const A2A_LEGACY = (process.env.A2A_LEGACY ?? '1').trim() !== '0'
 const fleetDeps: FleetDeps = {
   sender: INBOX_SELF,
+  ...(onsenReq ? { sentRoutes: (limit: number) => messageTool.routes!.recent(undefined, limit) } : {}),
   call: (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) =>
     sendToAgent(to, text, replyTo, noReply, op, 'call'),
   btcc: btccMail,
@@ -2643,6 +2646,8 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
       delivery = 'queued'
       receipt = `queued in ${target}'s Onsen inbox${msgId != null ? ' (logged to BTCC Comms)' : ''}: `
         + (o.pulling ? 'recipient daemon is polling; session delivery unconfirmed.' : `${target}'s daemon is not taking messages right now; it gets this when it comes back. Do not send it again.`)
+        + (msgId != null ? ` 由收件端決定分流，回報後可用 message(${msgId})、mail_sent 或 watch 查。`
+          : ' 由收件端決定分流。這次沒有訊息編號，無法按編號查詢。')
     }
     else detail = ` (Onsen: ${o.error ?? 'not stored'})`
     log('info', `send to ${target}: ${o.stored ? `in Onsen (${onsenKey}${o.duplicate ? ', already there' : ''}); the recipient's daemon ${o.pulling ? 'is pulling: queued' : 'is not pulling: queued'}` : `not written to Onsen${detail}: failed`}`)
@@ -4385,6 +4390,7 @@ function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
 }
 const watchTool = new Watch({ stateDir: STATE_DIR, agent: ONSEN_AGENT || lanesAgent, children: () => childrenView.read(), transcript: target => childrenView.transcriptFor(target),
   registry: loadInboxRegistry,
+  sentRoutes: names => messageTool.routes?.recent(names) ?? Promise.resolve([]),
   request: onsen ? (method, path, body, timeout, signal) => onsen.request(method, path, body, timeout, undefined, signal) : undefined,
   localStatus: () => {
     refreshStandalone?.()

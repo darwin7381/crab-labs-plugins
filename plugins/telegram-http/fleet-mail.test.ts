@@ -18,6 +18,14 @@ const tool = (name: string, args: any = {}) => rpc('tools/call', { name, argumen
 const out = (r: any) => r.result.content[0].text as string
 
 describe('fleet MCP server', () => {
+  test('WO-227: queued mail points to the routing result and mail_sent includes calls even with an empty mailbox', async () => {
+    const { d } = deps({ sentRoutes: async () => ['mesh 17 → iris｜分流：已交主線，併批（對話線已停止）'],
+      btcc: async () => ({ status: 200, json: { id: 73, stored: true, sent: [] } }) })
+    const send = await callInboxTool('send_to_agent', { line: 'mail', to: 'iris', title: '核對', ask: '確認', text: '請核對' }, d, false)
+    expect(send.content[0].text).toContain('收件端決定分流')
+    expect(send.content[0].text).toContain('message("mail-73")')
+    expect((await callInboxTool('mail_sent', {}, d, false)).content[0].text).toContain('mesh 17 → iris｜分流：已交主線，併批')
+  })
   test('the sender sees what was parsed and the wire deadline stays as requested', async () => {
     const posted: any[] = []
     const { d } = deps({ btcc: async (_m, _p, body) => {

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import type { InboxItem } from './onsen-items.ts'
 import { laneHistory } from './lanes-history.ts'
+import { SentRoutes } from './onsen-routes.ts'
 import { linesBack } from './transcript-lines.ts'
 import { mailTiming, type BodyDeadline, type MailClock } from './mail-deadline.ts'
 
@@ -73,8 +74,11 @@ function fullResponse(row: any, ref: Ref): Message | null {
 }
 
 export class MessageTool {
+  readonly routes?: SentRoutes
   constructor(private agent: string, private lanesDir: string, private inboxDir: string, private stateDir: string,
-    private request?: (path: string) => Promise<Answer>) {}
+    private request?: (path: string) => Promise<Answer>) {
+    if (request) this.routes = new SentRoutes(agent, join(inboxDir, 'full-messages', 'sent.json'), request)
+  }
 
   private file(line: Line, number: string): string { return join(this.inboxDir, 'full-messages', line + '-' + number + '.json') }
 
@@ -89,6 +93,7 @@ export class MessageTool {
       at ??= new Date().toISOString()
       const body_deadline = line === 'mail' ? mailTiming({ ...clock, body: text, sent_at: at }, Date.now()).body_deadline : undefined
       writeJsonAtomic(this.file(line, number), { number, line, from, to, at, text, ...(line === 'mail' ? { body_deadline: body_deadline ?? null } : {}) })
+      if (from === this.agent) this.routes?.remember({ line, number, to })
     } catch { /* delivery can proceed on a read-only or full disk */ }
   }
 
@@ -180,12 +185,18 @@ export class MessageTool {
     return [...hits.values()]
   }
 
+  private async display(m: Message, part: number, id: unknown): Promise<string> {
+    const note = m.from === this.agent && m.line !== 'handoff' && part === 1
+      ? await this.routes?.lookup({ line: m.line, number: m.number, to: m.to }) : undefined
+    return (note ? note + '\n' : '') + show(m, part, id)
+  }
+
   async call(args: Record<string, unknown>): Promise<string> {
     const ref = reference(args.id), part = args.part === undefined ? 1 : args.part
     if (!ref) return '請提供完整的訊息編號，例如 mesh 37042、#206874 或交接編號。'
     if (typeof part !== 'number' || !Number.isSafeInteger(part) || part < 1) return 'part 要填從 1 開始的整數。'
     const hits = this.local(ref)
-    if (hits.length === 1) return show(hits[0]!, part, args.id)
+    if (hits.length === 1) return this.display(hits[0]!, part, args.id)
     if (hits.length > 1) return `通話和信件都有編號 ${ref.number}，請指定 mesh ${ref.number} 或 mail-${ref.number}。`
     const missing = `查無訊息 ${String(args.id)}。`
     if (ref.line === 'handoff') return missing
@@ -201,6 +212,6 @@ export class MessageTool {
     if (r.status !== 200) return `Onsen 暫時無法提供訊息全文（HTTP ${r.status}）。`
     const data = r.json?.data ?? r.json
     const m = fullResponse(data?.message ?? data, ref)
-    return m ? show(m, part, args.id) : missing
+    return m ? this.display(m, part, args.id) : missing
   }
 }

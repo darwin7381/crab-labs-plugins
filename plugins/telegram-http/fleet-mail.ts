@@ -63,6 +63,7 @@ export async function peekOwnMail(id: number, member: string, get: (path: string
 }
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall
+  sentRoutes?: (limit: number) => Promise<string[]>
   sender?: string
   /** The lane router identified the call this mail answers. Mail chain ids and call ids have separate namespaces. */
   mailCallReply?: { conversation: string; reply_to_id?: number }
@@ -144,7 +145,7 @@ export const FLEET_TOOLS = [
   },
   {
     name: 'mail_sent',
-    description: '查自己寄出的信對方讀了沒。',
+    description: '查自己寄出的信對方讀了沒，以及最近寄出的信和呼叫在收件端的分流結果。',
     inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 50 } } },
   },
   {
@@ -416,7 +417,9 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const parsed = mailTiming({ body, sent_at: j.sent_at ?? j.created_at, sender_tz: zone }, Date.now()).body_deadline
       const read = parsed ? `讀到期限 ${new Date(parsed.at).toLocaleTimeString('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' })}（來自「${parsed.phrase}」）。` : ''
       const opNote = read + (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender)
-      if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。它一小時內會知道有信；讀了沒用 mail_sent 查。${opNote}`)
+      const routing = deps.sentRoutes ? `由收件端決定分流，回報後可用 message("mail-${j.id}")、mail_sent 或 watch 查。` : ''
+      if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。${routing || '它一小時內會知道有信；讀了沒用 mail_sent 查。'}${opNote}`)
+      if (j.delivered && routing) return text(`已送到 ${to} 的收件匣（#${j.id}）。${routing}${opNote}`)
       if (j.delivered) return text(`${to} 的信箱還沒開，這封照舊直接送進它的 session（#${j.id}）。${opNote}`)
       return text(`#${j.id} 記下了，但送不到 ${to}：${j.detail ?? '?'}`, true)
     }
@@ -472,6 +475,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       if (r.status !== 200) return text(`沒有寄出：${errText(r)}`, true)
       const j = r.json
       const cut = j.title_truncated ? CUT_NOTE : ''
+      if (deps.sentRoutes && (j.stored || j.delivered)) return text(`回信已寄出（#${j.id}，不用回）。由收件端決定分流，回報後可用 message("mail-${j.id}")、mail_sent 或 watch 查。${cut}`)
       if (j.stored) return text(`回信放進對方信箱了（#${j.id}，不用回）。${cut}`)
       if (j.delivered) return text(`對方信箱還沒開，回信直接送進它的 session（#${j.id}，不用回）。${cut}`)
       return text(`回信 #${j.id} 記下了，但送不到對方：${j.detail ?? '?'}`, true)
@@ -481,8 +485,9 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const r = await deps.btcc('GET', `/api/mesh/mail/sent?limit=${Math.min(lim, 50)}`)
       if (r.status !== 200) return text(errText(r), true)
       const rows = (r.json.sent ?? []) as any[]
-      if (!rows.length) return text('你還沒有寄出過信。')
-      return text(rows.map(m => {
+      const routes = await deps.sentRoutes?.(lim) ?? []
+      if (!rows.length && !routes.length) return text('你還沒有寄出過信。')
+      const lines = rows.map(m => {
         // WO-124: say who read it. A recipient without lanes never has lane_read_at: its lines are as before.
         const st = m.status === 'unread' ? '未讀'
           : m.status === 'lane_read' ? `車道讀過 ${hm(m.lane_read_at)}，主線還沒看`
@@ -490,7 +495,8 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
           : m.status === 'checked' ? `勾掉了${m.read_at ? `（${m.lane_read_at ? '主線' : ''}已讀 ${hm(m.read_at)}）` : m.lane_read_at ? `（車道讀過 ${hm(m.lane_read_at)}，主線沒打開）` : '（沒打開過）'}`
           : m.status === 'pushed' ? '已直接送進 session（對方信箱沒開）' : String(m.status)
         return `#${m.id}｜給 ${m.to}｜${m.title}｜期限 ${hm(m.deadline)}｜${st}`
-      }).join('\n'))
+      })
+      return text([...lines, ...routes].join('\n'))
     }
     case 'mailbox_decide': {
       if (deps.openBy === 'lane') return text('只有主線回決定。這件做不下去，整件交給主線（handoff_main）；不能再開第二張卡。', true)
