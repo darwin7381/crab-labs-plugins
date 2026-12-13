@@ -200,3 +200,16 @@ test('an assistant record larger than the legacy work window clears a refusal; a
   appendFileSync(path, JSON.stringify({ type: 'assistant', message: { model: 'tail', usage: { input_tokens: 987 } } }))
   expect(r.read(path, sid, true)).toMatchObject({ model: 'tail', context_tokens: 987 })
 })
+
+test('large cold transcripts catch up in bounded polls and count split records once', () => {
+  const root = dir(), sid = 'long-history', path = join(root, sid + '.jsonl')
+  const boundary = JSON.stringify({ type: 'system', subtype: 'compact_boundary', sessionId: sid }) + '\n'
+  writeFileSync(path, boundary)
+  const chunk = Buffer.from(JSON.stringify({ type: 'user', content: 'x'.repeat(32000) }) + '\n')
+  for (let i = 0; i < 550; i++) appendFileSync(path, chunk)
+  appendFileSync(path, boundary)
+  const reader = new WatchTranscript()
+  expect(reader.read(path, sid, true).compactions).toBeNull()
+  expect(reader.read(path, sid, true).compactions?.count).toBe(2)
+  expect(reader.read(path, sid, true).compactions?.count).toBe(2)
+})

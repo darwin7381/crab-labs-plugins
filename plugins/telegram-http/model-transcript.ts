@@ -1,6 +1,7 @@
+import { selectRecord } from './watch-json.ts'
 // Model selection evidence from the registered main JSONL.
 import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
-import { linesBack, transcriptMark, type Mark } from './transcript-lines.ts'
+import { appendedLines, linesBack, transcriptMark, type Mark } from './transcript-lines.ts'
 import { basename } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 
@@ -75,22 +76,23 @@ export function lastAnswerModel(path: string, main = true, maxBytes = 64 * 1024 
  * dequeue, an edit, or another enqueue invalidates this particular button. */
 export function submittedQueue(path: string, sid: string, command: string): () => 'pending' | 'ours' | 'changed' {
   const before = transcriptMark(path)
+  const cursor = { start: before.size, scanned: before.size }
+  let state: 'pending' | 'ours' | 'changed' = 'pending'
   return () => {
     const end = transcriptMark(path)
-    if (before.ino !== null && before.ino !== end.ino || end.size < before.size) return 'changed'
+    if (before.ino !== null && before.ino !== end.ino || end.size < cursor.scanned || state === 'changed') return 'changed'
     if (end.ino === null) return 'pending'
     const fd = openSync(path, 'r')
     try {
       if (fstatSync(fd).ino !== end.ino) return 'changed'
-      let found = false
-      for (const { text } of linesBack(fd, end.size, before.size)) {
+      for (const { text } of appendedLines(fd, end.size, cursor)) {
         let r
         try { r = JSON.parse(text) } catch { continue }
         if (r?.type !== 'queue-operation' || r.sessionId !== sid || r.isSidechain) continue
-        if (found || r.operation !== 'enqueue' || r.content !== command) return 'changed'
-        found = true
+        if (state === 'ours' || r.operation !== 'enqueue' || r.content !== command) { state = 'changed'; return state }
+        state = 'ours'
       }
-      return found ? 'ours' : 'pending'
+      return cursor.scanned === end.size ? state : 'pending'
     } finally { closeSync(fd) }
   }
 }
@@ -124,7 +126,8 @@ export function requestSince(path: string, sid: string, since: number): boolean 
 export function nextMainRequest(path: string, sid: string, pressedAt: number) {
   let before: Mark
   try { before = transcriptMark(path) } catch { return () => null }
-  let scanned = before.size, inode = before.ino
+  const cursor = { start: before.size, scanned: before.size }
+  let inode = before.ino
   let request: { ref: string; model: string; at: number; start: number } | undefined
   const assistants = new Map<string, ModelChange>()
   let reply: ModelChange | null = null
@@ -132,8 +135,8 @@ export function nextMainRequest(path: string, sid: string, pressedAt: number) {
   return (until: number): ModelChange | null => {
     if (invalid) return null
     const end = transcriptMark(path)
-    if (inode !== null && inode !== end.ino || end.size < scanned) { invalid = true; return null }
-    if (end.size === scanned || end.ino === null) return reply
+    if (inode !== null && inode !== end.ino || end.size < cursor.scanned) { invalid = true; return null }
+    if (end.size === cursor.scanned || end.ino === null) return reply
     inode = end.ino
     const fd = openSync(path, 'r')
     try {
@@ -142,10 +145,12 @@ export function nextMainRequest(path: string, sid: string, pressedAt: number) {
       // both across polls and join by ID, ordering requests by their start.
       // Read complete appended rows even when a large replay tail or tool
       // argument would exceed the history scanner's row limit.
-      for (const { start, next, text } of linesBack(fd, end.size, scanned, Infinity)) {
-        scanned = Math.max(scanned, next)
+      for (const { start, next, text } of appendedLines(fd, end.size, cursor)) {
         let r
-        try { r = JSON.parse(text) } catch { continue }
+        if (text) { try { r = JSON.parse(text) } catch { continue } }
+        else r = selectRecord(fd, start, next - start - 1, { type: true, timestamp: true, sessionId: true,
+          isSidechain: true, agentId: true, isApiErrorMessage: true, querySource: true, id: true, requestRef: true,
+          params: { model: true }, message: { model: true } })
         if (!r || r.sessionId !== sid || r.isSidechain || r.agentId || r.isApiErrorMessage) continue
         const at = Date.parse(r.timestamp)
         if (!(at >= pressedAt && at <= until)) continue
@@ -155,9 +160,12 @@ export function nextMainRequest(path: string, sid: string, pressedAt: number) {
           }
         } else if (r.type === 'assistant' && (!r.querySource || r.querySource === 'repl_main_thread') &&
             typeof r.requestRef === 'string' && r.requestRef && validModel(r.message?.model)) {
-          assistants.set(r.requestRef, { id: r.message.model, default: false, at, start, requestRef: r.requestRef })
+          const earlier = assistants.get(r.requestRef)
+          if (!earlier || start < earlier.start)
+            assistants.set(r.requestRef, { id: r.message.model, default: false, at, start, requestRef: r.requestRef })
         }
       }
+      if (cursor.scanned < end.size) return null
       const linked = request && assistants.get(request.ref)
       reply = request && request.at > pressedAt && linked && linked.at >= request.at && linked.id === request.model ? linked : null
       return reply

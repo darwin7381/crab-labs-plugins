@@ -29,3 +29,29 @@ export function* linesBack(fd: number, size: number, from = 0, maxBytes = 256 * 
     }
   }
 }
+
+// Keep the seek position separately from the beginning of an unfinished row.
+// A growing multi-MiB tool payload is scanned for its newline only once.
+export type ForwardCursor = { scanned: number; start: number }
+export function* appendedLines(fd: number, size: number, cursor: ForwardCursor, budget = 16 * 1024 * 1024) {
+  const end = Math.min(size, cursor.scanned + budget)
+  const buf = Buffer.allocUnsafe(Math.min(64 * 1024, end - cursor.scanned))
+  while (cursor.scanned < end) {
+    const pos = cursor.scanned
+    const n = readSync(fd, buf, 0, Math.min(buf.length, end - pos), pos)
+    if (!n) throw Error('transcript changed during read')
+    for (let i = buf.indexOf(10); i >= 0 && i < n; i = buf.indexOf(10, i + 1)) {
+      const start = cursor.start, length = pos + i - start
+      let text = ''
+      if (start >= pos) text = buf.toString('utf8', start - pos, i)
+      else if (length <= 256 * 1024) {
+        const row = Buffer.allocUnsafe(length)
+        if (readSync(fd, row, 0, length, start) !== length) throw Error('transcript changed during read')
+        text = row.toString()
+      }
+      cursor.start = pos + i + 1
+      yield { start, next: cursor.start, text }
+    }
+    cursor.scanned += n
+  }
+}

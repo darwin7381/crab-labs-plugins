@@ -1,8 +1,8 @@
-import { closeSync, fstatSync, openSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { redact } from './duty-officer.ts'
 import { isGenuineAssistant } from './liveness.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
-import { linesBack } from './transcript-lines.ts'
+import { appendedLines } from './transcript-lines.ts'
 import { callUsage } from './transcript-usage.ts'
 import { selectRecord } from './watch-json.ts'
 
@@ -35,7 +35,7 @@ function transcriptRow(fd: number, line: { start: number; next: number; text: st
 // One cursor per observed session. A partial last line waits for its newline, a replaced file starts from zero.
 export class WatchTranscript {
   private file = ''
-  private offset = 0
+  private cursor = { scanned: 0, start: 0 }
   private size = 0
   private mtime = 0
   private compactions = emptyCompactions()
@@ -61,26 +61,23 @@ export class WatchTranscript {
       if (!stat.isFile()) return unavailable
       if (file !== this.file || stat.size < this.size || stat.size === this.size && stat.mtimeMs !== this.mtime) {
         this.file = file
-        this.offset = this.size = 0
+        this.cursor = { scanned: 0, start: 0 }
+        this.size = 0
         this.genuine = -Infinity
         this.refusals = []
         this.refusal = null
         this.compactions = emptyCompactions()
         this.lastReply = this.partialReply = undefined
       }
-      if (stat.size === this.size) return this.result()
-      let next = this.offset, added = 0
-      for (const line of linesBack(fd, stat.size, this.offset)) {
-        next = Math.max(next, line.next)
+      if (stat.size === this.size && this.cursor.scanned === stat.size) return this.result()
+      for (const line of appendedLines(fd, stat.size, this.cursor)) {
         const row = transcriptRow(fd, line)
         if (!belongs(row, sid)) continue
         if (row.type === 'system' && row.subtype === 'compact_boundary') {
-          if (added++ === 0) {
-            const meta = row.compactMetadata
-            this.compactions = { ...this.compactions, last_at: isObservationTime(row.timestamp) ? row.timestamp : null,
-              last_trigger: meta?.trigger === 'auto' || meta?.trigger === 'manual' ? meta.trigger : null,
-              last_pre_tokens: tokens(meta?.preTokens), last_post_tokens: tokens(meta?.postTokens) }
-          }
+          const meta = row.compactMetadata
+          this.compactions = { count: this.compactions.count + 1, last_at: isObservationTime(row.timestamp) ? row.timestamp : null,
+            last_trigger: meta?.trigger === 'auto' || meta?.trigger === 'manual' ? meta.trigger : null,
+            last_pre_tokens: tokens(meta?.preTokens), last_post_tokens: tokens(meta?.postTokens) }
         } else if (row.type === 'system' && row.subtype === 'model_refusal_no_fallback') {
           if (isObservationTime(row.timestamp) && Date.parse(row.timestamp) > this.genuine) {
             const category = typeof row.apiRefusalCategory === 'string' ? redact(row.apiRefusalCategory.trim()) || null : null
@@ -91,19 +88,21 @@ export class WatchTranscript {
           if (forWork(row, main) && (!this.lastReply || line.start > this.lastReply.offset)) this.lastReply = reply(row, line.start)
         }
       }
-      if (added) this.compactions = { ...this.compactions, count: this.compactions.count + added }
+      this.size = stat.size
+      this.mtime = stat.mtimeMs
+      if (this.cursor.scanned < stat.size) return unavailable // still reconstructing this inode's totals
       this.refusals = this.refusals.filter(r => r.ms > this.genuine).sort((a, b) => a.ms - b.ms || a.offset - b.offset)
       const last = this.refusals.at(-1)
       this.refusal = last ? { since: this.refusals[0]!.at, count: this.refusals.length, last_at: last.at, category: last.category } : null
       // The legacy work tail also accepts a complete assistant JSON object that has no final newline.
       this.partialReply = undefined
-      if (next < stat.size && stat.size - next <= workWindow) {
+      const next = this.cursor.start
+      const lastByte = Buffer.allocUnsafe(1)
+      if (next < stat.size && stat.size - next <= workWindow && readSync(fd, lastByte, 0, 1, stat.size - 1) === 1
+        && (lastByte[0] === 125 || lastByte[0]! <= 32)) {
         const partial = selectRecord(fd, next, stat.size - next, fields)
         if (belongs(partial, sid) && isGenuineAssistant(partial) && forWork(partial, main)) this.partialReply = reply(partial, next)
       }
-      this.offset = next
-      this.size = stat.size
-      this.mtime = stat.mtimeMs
       return this.result()
     } catch {
       this.file = '' // a concurrent truncation may have interrupted a fold
