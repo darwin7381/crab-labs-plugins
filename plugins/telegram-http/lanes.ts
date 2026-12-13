@@ -7220,11 +7220,12 @@ async function laneFormClose(tok: RunTok, lane: Lane, a: Record<string, unknown>
   D.log('info', `lanes: ${lane.id} form_close ${closed ? `closed form ${closedId ?? asked}` : `refused for ${asked}`}${a.id == null && a.url ? ` (url ${String(a.url).trim()})` : ''}${reason ? `: ${reason.slice(0, 120)}` : ''}`)
   return text
 }
-export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<string> {
+export async function callLaneTool(tok: RunTok, name: string, a: any, decisionReply = false): Promise<string> {
   const lane = S.lanes[tok.lane]
   if (!lane) throw new Error('lane gone')
-  ;(tok.calls ??= []).push({ name: `mcp__lane__${name}`, input: a })
-  const th = threadById(lane.thread)
+  if (!decisionReply) (tok.calls ??= []).push({ name: `mcp__lane__${name}`, input: a })
+  // Only a redirected mailbox_reply starts a new call. The mail lane's own thread may serve other peers.
+  const th = decisionReply ? undefined : threadById(lane.thread)
   switch (name) {
     case 'notify_joey': return joeyLine(tok, lane, 'notify_joey', a)
     case 'watch': return D.watch ? D.watch(a ?? {}, lane.session_id) : '常駐程式暫時無法讀取現況。'
@@ -7257,37 +7258,37 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         return r?.text ?? 'feed post failed: the agent-inbox daemon did not answer'
       }
       const call = f.line === 'call'
-      // A mail lane serves many peers. A decision call starts its own conversation, never quoting a mail number as a call.
-      const decisionCall = call && tok.decision?.delivery && tok.decision.from?.toLowerCase() === to
-      const callThread = decisionCall ? ensureThread(newThreadId(), lane.id, to, 0) : th
       const noReply = call ? a.reply_to != null && String(a.reply_to) !== '' : a.no_reply === true      // fleet: a call is no_reply only as the answer to a call
-      const gate = call ? outboundGate(callThread, (callThread?.hops ?? 0) + 1, noReply, queue.get(tok.evId)?.ev, lane.id) : { ok: true, count: false }    // 002w (C): the one gate (a call's thread)
+      const gate = call ? outboundGate(th, (th?.hops ?? 0) + 1, noReply, queue.get(tok.evId)?.ev, lane.id) : { ok: true, count: false }    // 002w (C): the one gate (a call's thread)
       if (!gate.ok) return blocked(th?.stopped && !gate.why?.startsWith('hop') ? `blocked: thread ${lane.thread} was stopped (${th.stopped}). Escalate instead.`
         : `blocked: hop limit ${HOP_LIMIT} reached in thread ${lane.thread}: the router stopped the conversation (it told ${to} so, no_reply) and handed this event to the main. Do not retry.`)
-      const hop = gate.count ? (callThread?.hops ?? 0) + 1 : callThread?.hops ?? 0
+      const hop = gate.count ? (th?.hops ?? 0) + 1 : th?.hops ?? 0
       // M3 (PL2): the request is journaled first (requested, or a refusal line: M3's refusal costs no Jev call); an agent the event did not owe gets its own obligation
       const v = events.request(tok.evId, 'reply_agent', { kind: 'peer', level: 'answer', to }, undefined, { answered: text.slice(0, 200) })
       if (!v.ok) return blocked(v.why!)
       // 002k (K2): after the program's own refusals (they cost no call and must not use up the once), before anything is counted or sent
-      { const pd = await peerDisclosureCheck(lane.id, to, text, 'reply_agent', { thread: lane.thread, event: tok.evId, once: `${tok.runId}:reply_agent:${to}`, answersRequest: true, lane: true }); if (pd.refuse) { events.result(tok.evId, v.ob?.id, false, { why: 'refused by the disclosure check' }); blocked(pd.refuse); throw new Error(pd.refuse) } }
+      const thread = decisionReply ? newThreadId() : lane.thread
+      const disclosed = decisionReply ? `因為：${f.because}\n${text}` : text
+      { const pd = await peerDisclosureCheck(lane.id, to, disclosed, 'reply_agent', { thread, event: tok.evId, once: `${tok.runId}:reply_agent:${to}`, answersRequest: true, lane: true }); if (pd.refuse) { events.result(tok.evId, v.ob?.id, false, { why: 'refused by the disclosure check' }); blocked(pd.refuse); throw new Error(pd.refuse) } }
+      const callThread = decisionReply ? ensureThread(thread, lane.id, to, 0) : th
       if (callThread && call) { callThread.last = nowIso(); if (gate.count) callThread.ask_cls = tok.cls; if (!callThread.peer) callThread.peer = to }
       saveState()
       const answered = call ? callAnswered(to, a.reply_to) : a.reply_to ? callOfEvent(tok.evId) : null           // WO-175 item 2: the Call this answers, named in the send's refs
-      const r = await laneMeshSend({ to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread: callThread?.id ?? lane.thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
+      const r = await laneMeshSend({ to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
         ...(answered ? { call: answered.id } : {}), ...f })   // WO-172: the run is its turn
       if (call) hopDelivered(callThread, hop, r)
       if (call && (r?.msgId != null || r?.callId && !noReply)) {
-        rememberOutbound(r.msgId, noReply ? undefined : r.callId, { owner: lane.id, thread: callThread?.id ?? lane.thread, cls: tok.cls, peer: to, awaiting: r.delivered === true && !noReply })
+        rememberOutbound(r.msgId, noReply ? undefined : r.callId, { owner: lane.id, thread, cls: tok.cls, peer: to, awaiting: r.delivered === true && !noReply })
         saveState()
       }
       else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, a.reply_to != null, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
       const ok = r?.delivered === true
       events.result(tok.evId, v.ob?.id, ok, { ref: r?.msgId ?? null, why: r ? 'not delivered to the peer\'s inbox' : 'the inbox daemon did not answer' })   // PL2: met on the delivery result
-      ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${peerPreview(text, 200, r?.msgId, f.line)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
+      ledger({ lane: lane.id, thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${peerPreview(text, 200, r?.msgId, f.line)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line, ...(decisionReply ? { mail: tok.decision?.mail_id } : {}) } })   // WO-177: an attempt that did not go through says so
       const cardReply = a.reply_to ?? suppliedReply
       if (ok && tok.decision?.item === 'card' && tok.decision.from?.toLowerCase() === to && (!cardReply || String(cardReply) === String(tok.decision.mail_id)))
         meetMailAnswer(tok.decision.mail_id, to, 'reply_agent', String(r?.msgId ?? tok.decision.mail_id), false)
-      if (ok) void promiseCheck({ who: lane.id, to, text, ev: tok.evId, thread: lane.thread, ref: r.msgId ?? null, tok, relay: byJoeyRun(tok), detail: lane.transcript })   // 002w (F)
+      if (ok) void promiseCheck({ who: lane.id, to, text, ev: tok.evId, thread, ref: r.msgId ?? null, tok, relay: byJoeyRun(tok), detail: lane.transcript })   // 002w (F)
       const warning = ok && gate.count ? hopWarning(hop, r.msgId) : ''
       return (r?.text ?? 'send failed: inbox daemon unreachable') + (ok ? (warning ? '\n' + warning : '') : `. The answer to ${to} is still owed: send it again when it can go through.`)
     }
@@ -7300,7 +7301,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const mailId = Number(a?.id)
       if (name === 'mailbox_reply' && tok.decision?.mail_id === mailId && tok.decision.delivery) {
         if (!tok.decision.from) return 'refused: the original sender is unknown. Nothing sent. Hand this decision back with handoff_main.'
-        return callLaneTool(tok, 'reply_agent', { ...tok.decision.delivery, to: tok.decision.from, text: a.body })
+        return callLaneTool(tok, 'reply_agent', { ...tok.decision.delivery, to: tok.decision.from, text: a.body }, true)
       }
       const callMailbox = (tool: string) => mailToolHook ? mailToolHook({ name: tool, args: a, lane: lane.id })
         : inboxPost('/lanes/mail-tool', { name: tool, args: a, lane: lane.id })
