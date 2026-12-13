@@ -9283,7 +9283,7 @@ export function runOfLane(id: string): string | null {
   try { return running.get(id)?.runId ?? null } catch { return null }
 }
 /** inbox role: hop gate for a main send in a thread (002w C: a no_reply send passes a stopped or over-limit thread) */
-export async function checkMainSend(thread: string, hop: number, noReply = false): Promise<{ ok: boolean; hop: number; why?: string }> {
+export async function checkMainSend(thread: string, hop: number, noReply = false): Promise<{ ok: boolean; hop: number; counted?: boolean; why?: string }> {
   const r = await peerCall(TG_PORT, '/lanes/outbound-check', 'POST', { thread, hop, no_reply: noReply })
   return r ?? { ok: true, hop }
 }
@@ -9494,7 +9494,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       const g = outboundGate(t, hop, b.no_reply === true, threadEvent(t), 'main')
       if (!g.ok) { sendJson(res, 200, { ok: false, hop, why: g.why }); return true }
       if (t && g.count) { t.hops = hop; t.last = nowIso(); saveState() }
-      sendJson(res, 200, { ok: true, hop: g.count ? hop : t?.hops ?? hop }); return true
+      sendJson(res, 200, { ok: true, hop: g.count ? hop : t?.hops ?? hop, counted: g.count }); return true
     }
     if (p === '/lanes/status') {
       res.writeHead(200, { 'content-type': 'application/json' })

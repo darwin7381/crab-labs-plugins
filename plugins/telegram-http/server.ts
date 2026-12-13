@@ -2379,11 +2379,13 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
       // 002: the main's sends carry thread/hop; a quote-reply continues the thread it answers
       let thread = typeof args.thread === 'string' && args.thread.trim() ? args.thread.trim() : undefined
       let hop = args.hop != null && Number(args.hop) > 0 ? Number(args.hop) : undefined
+      let counted = true
       if (!thread) { const t = Lanes.threadForReply(replyTo); if (t) { thread = t.thread; hop = hop ?? t.hop + 1 } }
       if (thread) {
         const c = await Lanes.checkMainSend(thread, hop ?? 1, noReply === true)       // 002w (C): a no_reply answer passes a stopped conversation
         if (!c.ok) return `send blocked — nothing was sent: ${c.why}. The conversation is stopped (the router told the peer): your last answer on it goes out only as a reply (reply_to) or with no_reply: true; anything else, tell Joey.`
         hop = c.hop
+        counted = c.counted !== false
       }
       // 002k (K2): disclosure check before anything is sent, as for a lane's reply_agent; a refusal is an isError result (callInboxTool: not "delivered").
       // 1.34.2: a call that carries reply_to answers that call
@@ -2396,7 +2398,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
         { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, ...(call ? { call } : {}), minted: (id, ok, cid) => { minted = id; delivered = ok; callId = cid } })
       const quoted = isReplyRef(args.reply_to) ? String(args.reply_to) : replyTo
       await Lanes.noteMainOutbound(minted, thread, hop, to, text, quoted, delivered, { callId, noReply })   // PL2: met on the delivery
-      const warning = delivered ? Lanes.hopWarning(hop, minted) : ''
+      const warning = delivered && counted ? Lanes.hopWarning(hop, minted) : ''
       return result + (thread ? ` [thread ${thread} hop ${hop}]` : '') + (warning ? '\n' + warning : '')
     },
   }
