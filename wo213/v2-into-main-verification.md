@@ -4,6 +4,31 @@
 
 Sonn 已決定以合併分支隨附的全庫測試、1.59.53 五輸入對照、take 專套、B2 十次與 canary 為準。本輪在 `1fe76e4` 合併 `origin/main` 的 `a8875aa`。版本 1.59.54 由 Sonn 另行整合。沒有部署，分支交由 runner 推送。
 
+### 本輪跑過的測試
+
+使用 Linux、Bun 1.4.2 與本機快取依賴。每次收集 3,097 項，略過數已計入。相較 Call 17820，本機可執行 Claude CLI，兩個只用測試資料及 loopback 的 SessionStart 案例均通過。兩次全庫都在 repo 根目錄開單一 Bun 程序，同時收集 Telegram 與 Discord，指令為 `bun test --no-env-file --preload ./plugins/telegram-http/test-preload.ts`。各專項從 `plugins/telegram-http` 跑，彼此有重疊，表中各列不相加。
+
+| 範圍 | 檔案 | 通過 | 失敗 | 略過 | 斷言 | 耗時 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 全庫，WO-165 fixture 修正前 | 308 | 3,085 | 1 | 11 | 26,064 | 1,905.83 s |
+| 全庫，修正後 | 308 | 3,086 | 0 | 11 | 26,064 | 1,908.79 s |
+| `onsen-take*.test.ts` | 3 | 393 | 0 | 0 | 3,463 | 693.97 s |
+| `onsen-pull-comparison.test.ts`，三次 | 1 | 3 | 0 | 0 | 3 × 61 | 11.38–11.44 s／次 |
+| B2，十次 | 1 | 10 | 0 | 0 | 10 × 22 | 111.14–111.27 s／次 |
+| `lanes-history`、`lanes-archive`、`peer-results` | 3 | 14 | 0 | 0 | 81 | 0.949 s |
+| `onsen-status-wo165` 修正後 | 1 | 6 | 0 | 0 | 89 | 4.88 s |
+
+- 每次五輸入對照都用 `git archive a8875aa` 啟動 1.59.53 與工作樹各自的 Telegram 及 inbox daemon。adam 保持 pull，另設 lab-relay 為 take。mail、Call、Joey 訊息、`/clear`、`/model sonnet` 的 3 則 MCP 通知與 metadata、2 個 pane 指令、5 個順序 ACK、8 筆交付事實及控制回覆一致。沒有讀取 Items。排除獨立心跳、輪詢時點、時戳與自動產生的 ID，保留去重關係。
+- B2 每次另起程序，執行 `bun test --no-env-file -t "idle ticks deliver each due" ./lanes-open-work-stop.test.ts`。每次選中 1 項、過濾 19 項，包含 daemon 崩潰後去重與改期。十次共 1,111.98 秒。另有一次起跑確認，未計入十次。
+- 本機以本分支兩個 SHA 餵給 `tools/pre-push`，408 項 canary，缺少 0。`bun build --no-env-file --target=bun server.ts` 搭配暫存輸出目錄成功，449 個模組，3.71 MB。兩個版本欄均為 1.59.55。
+- 第一輪 Call 17820 偶發的 `other PID` 此次在 take 專套通過，獨立開程序 8/8 通過，160 個斷言。`settled 59` 續接專測 20/20，120 個斷言。
+
+#### 全庫與個別重試的差別
+
+本輪第一次全庫的 WO-165 在取消 session 綁定後選到 `new-session.jsonl`。測試把兩個 transcript 的內容時間分開，卻沒有控制 `newestJsonl` 所比較的檔案 mtime。同一批連續寫入可能同時落在相同的檔案系統時刻。分開啟動 12 次，`1fe76e4`、`a8875aa`、合併版分別重現 3、4、2 次。`95c9242` 讓測試中的 `other.jsonl` 明確晚一秒，原來的 7 個斷言與正式選檔邏輯全數保留。修後獨立程序 20/20，140 個斷言。另嘗試過 `--rerun-each 20`，preload 首次結束即清除暫存目錄，三版都在後 19 次起跑遇到 ENOENT，因此上列比較全用新程序。
+
+測試用獨立 HOME、短路徑 tmux socket、本機替身及空白環境設定。限制子程序只連 127.0.0.1，禁止開啟指定憑證路徑。測試自己產生的模擬憑證透過隔離的記憶體檔處理。初次試跑遇過 tmux 路徑過長、子程序回收時序，調整本機測試執行環境後四檔合跑 68 通過、0 失敗、451 個斷言。大檔探針開發時曾因合成回合的時間順序失敗，明確控制其時間後結果見上表。
+
 ### 合併與讀取範圍
 
 `cdc7545` 合入 1.59.53。兩個文字衝突檔為 `lanes.ts` 與 `lanes-digest.ts`。保留主件先領、交付歸屬、回覆及關閉時的持久化順序。模式切換重排定時器，繼續檢查卡住的工作。開機與每小時歸檔照跑。flood 僅在有異動時存檔，take 沿用自己的節奏。若原車道缺失，先確認領件再交回，避免替別人的件寫結果。
@@ -20,6 +45,8 @@ Sonn 已決定以合併分支隨附的全庫測試、1.59.53 五輸入對照、t
 合成大檔測試把原件放在 2 MiB 以上歷史的前端，暖機後每項上限 65,536 bytes。直接跑 `test-fixtures/history-reads.ts` 所量的 `lastRunFresh`、`handBackBlock`、`openedBy`、`listLanes`、`ledgerQueryTool`、`restoreLines` 各讀 0 bytes，`savedMainCall` 讀 96 bytes，追加後再查讀 391 bytes。這是來源日誌讀取量，不含 SQLite 內部 I/O。
 
 另以臨時腳本產生 12,200 列、9,764,655 bytes 的日誌，包含 600 回合、重用代號、同毫秒、回撥、清欄及 8,000 列額外 wake。在 1,000 個時間點逐一比對索引與按原順序的欄位合併，main、msg 和 event 全部相符。SQLite 完整性檢查通過，測試索引 946,176 bytes，沒有收錄 wake 列。
+
+再用這份合成歷史獨立跑 15 分鐘，先用 `Journal.load(true)` 建索引，再每秒用 `savedMainCall` 查一個舊投遞 ID，每 10 秒附加一筆當前 main 和一筆 wake。900 次都取得原持有人當時的 Call ID 與 BTCC 引文，90 批追加後索引游標等於檔長，SQLite 完整性檢查通過。每 10 秒取樣，以三段各 30 點比較（排除第 0 秒），RSS 中位 76.69／76.79／76.92 MiB，private 中位 36.24／36.31／36.44 MiB，swap 為 0。來源從 9,764,655 增至 9,874,626 bytes，衍生索引從 946,176 增至 970,752 bytes。這是重送函式的獨立量測，未加進下方的 daemon 數字。
 
 ### 記憶體重播
 
@@ -56,6 +83,16 @@ LANES_WAKE_DECIDE='*' bun --no-env-file plugins/telegram-http/test-fixtures/mem-
 
 - profiler 的 `readFileSync` 計數顯示，兩版對每份 `state.json` 都只在啟動時讀 1 次，分別為 15,252,586 與 8,955,623 bytes。`ledger.jsonl`、`routing.jsonl`、`lanes.jsonl`、`state.jsonl` 和 UUID transcript 的整讀計數都為 0。分塊、索引與子程序 I/O 另計。
 - 兩版 `JSON.stringify` 結果達 16,384 字元的 state 寫入均為 0。sandwich-master 唯一達門檻的是 3 次 SSE 輸出，共 64,737 bytes。nestor 無大型序列化。兩版 `JSON.parse` 輸入在 sandwich-master 均為 24,056,482 bytes，nestor 為 15,234,390 與 15,234,617 bytes。
+
+### 本輪跑不了的與限制
+
+- 全庫略過 11 項。8 項需要 Chiron 的螢幕標註、歷史記錄、JCS 或 Python 驗證器，2 項需要 Genesis 時鐘 shim，1 項需要 macOS 的 launchd 與 lsof。
+- 額外的 `tsc --noEmit --strict` 未全綠。用快取 TypeScript 5.6.3、`@types/bun` 1.1.13、`bun-types` 1.1.34、`@types/node` 25.3.5 檢查 `lanes.ts`、`children-daemon.ts`、`watch-work.ts`、`model-transcript.ts`、`tools/wake-replay.ts` 及依賴，起點／1.59.53／本版各有 30／29／29 個診斷。按檔名、代碼與訊息排除行號後，本版各項都可在至少一個母版找到。單查 `peer-history.ts` 與重播 driver 通過。另試舊版 Node 宣告 20.12.14，各有 67／79／80 個診斷，新增一處與既有分塊讀取同類的 `Buffer` 與 `ArrayBufferView` 型別衝突。
+- 未接外部服務、測試台或正式機，沒有部署。記憶體對照是 Linux 單一 daemon 的 15 分鐘樣本。重播涵蓋喚醒、日誌及查詢，take 的領件與回覆另用 daemon 測試及合成歷史驗證。這些樣本無法預測 Mac 長時間運作的總記憶體、swap 或磁碟上限。
+
+### 負責人待定
+
+按成員區分 pull 與 take 的驗收標準已定。本輪沒有待決的合併衝突。由 Sonn 安排另支 1.59.54 的後續整合及 Chiron、lab-relay 的上線與實機觀察時程。
 
 ### 舊斷言逐項取捨
 
