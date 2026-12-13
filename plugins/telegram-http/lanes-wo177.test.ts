@@ -34,7 +34,7 @@ let program: StatusView = { state: 'idle', detail: { queued_joey: 0 }, last_acti
 const record = (): StatusView | null => noRecord ? null : verdict ? publishView(verdict, regions(shown), program) : programView(program)
 const V = (state: ScreenVerdict['state'], menu: ScreenVerdict['menu'] = 'none'): ScreenVerdict => ({ state, menu, p: 0.9, by: 'jev' })
 const sent: string[] = []
-let streamOpen = true
+let streamOpen = true, modelRefused = false
 const SCRIPT = join(dir, 'lane-tool.sh')
 // a lane run (stands in for `claude -p … --output-format stream-json`): one Bash call open for 0.8 s, its result, then the run's result
 writeFileSync(SCRIPT, `#!/bin/sh
@@ -50,7 +50,7 @@ chmodSync(SCRIPT, 0o755)
 const restoreBin = L.__setClaudeBin(SCRIPT)
 L.lanesInit({ role: 'tg', agent: AGENT, workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, deliverToMain: () => {}, authOk: () => false,
   registryNames: () => ['chiron', 'eve'], sendBot: async (_c: string, text: string) => { sent.push(text); return 900 + sent.length }, joeyChatId: () => '1',
-  mainStatus: record, notifySession: async () => streamOpen, streamOpen: () => streamOpen } as any)
+  modelRefused: () => modelRefused, mainStatus: record, notifySession: async () => streamOpen, streamOpen: () => streamOpen } as any)
 L.__setMainConnected('mcp-main')
 afterAll(() => { delete process.env.LANES_WAKE_DECIDE; delete process.env.LANES_FLOOD_CONTROL; L.__setClaudeBin(restoreBin); M.__setOfferLeaseMs(20_000); M.__setMainStuckMs(600_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -209,6 +209,26 @@ test('一 no stuck alarm while the record names its own blocker: items held past
   expect(['bound', 'done']).toContain(itemOf(b.id).state)
   expect(offeredLines(itemOf(b.id).id)).toHaveLength(0)
   await stop()
+})
+
+test('一 an offered item on a model-refused main creates no stuck episode or notification', async () => {
+  idleNow()
+  const item = joey('等待模型回覆')
+  await L.routeEvent(item)
+  expect(await until(() => itemOf(item.id).state === 'offered', 500)).toBe(true)
+  const before = sent.length
+  try {
+    M.__setMainStuckMs(100)
+    modelRefused = true
+    await L.__main().tick(Date.now() + 2000)
+    expect(sent.slice(before)).toEqual([])
+    expect(offeredLines(itemOf(item.id).id)).toHaveLength(1)
+  } finally {
+    modelRefused = false
+    M.__setMainStuckMs(600_000)
+    await take(item.id)
+    await stop()
+  }
 })
 
 test('一 a compaction while the main is idle (no hook for it beyond PreCompact): the item waits for the compaction to end, then goes once', async () => {

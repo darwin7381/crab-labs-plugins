@@ -8,7 +8,7 @@ import { parseLedgerLine } from './lanes-digest.ts'
 import { readOpenTasks, taskListId } from './lanes-open-work.ts'
 import { readContext, type ContextSample } from './watch-context.ts'
 import { WatchTranscript, type Compactions } from './watch-transcript.ts'
-import type { Observation } from './screen-status.ts'
+import { withModelRefusal, type Observation } from './screen-status.ts'
 import { HEARTBEAT_MS } from './onsen-observation.ts'
 import { linesBack } from './transcript-lines.ts'
 
@@ -96,14 +96,21 @@ export class WatchWork {
     private session: () => string | null, private hookTaskList: (sid: string) => string | undefined,
     private contextDir = join(homedir(), '.claude', 'quota-live')) {}
 
+  private transcript(sid: string | null, reg: Registration | null) {
+    const hookPath = reg?.session_id === sid ? reg.transcript_path : null
+    const path = fileId(sid) ? (hookPath && basename(hookPath) === sid + '.jsonl' ? hookPath : join(this.transcripts, sid + '.jsonl')) : null
+    return this.main.read(path, sid, true)
+  }
+
+  mainRefusal(sid: string) { return this.transcript(sid, this.registration()).refusal }
+
   read(now = Date.now()): Work {
     const reg = this.registration()
     const sid = reg?.session_id || this.session()
     if (this.cached && this.cached.sid === sid && now - this.cached.at < HEARTBEAT_MS) return this.cached.work
-    const hookPath = reg?.transcript_path
-    const path = sid && fileId(sid) ? (hookPath && basename(hookPath) === sid + '.jsonl' ? hookPath : join(this.transcripts, sid + '.jsonl')) : null
+    const { refusal, ...stats } = this.transcript(sid, reg)
     const work: Work = {
-      ...this.main.read(path, sid, true), ...readContext(this.contextDir, sid),
+      ...stats, ...readContext(this.contextDir, sid),
       session_start_by: reg?.source === 'clear' ? reg.session_start_by ?? null : null,
       session_started_at: reg?.source === 'adopt' ? null : reg?.session_started_at ?? null,
       session_start: isStart(reg?.source) ? reg.source : null,
@@ -115,21 +122,26 @@ export class WatchWork {
     return work
   }
 
-  sessions(observation: Observation, lanePath: (id: string) => string | null): void {
+  sessions(observation: Observation, lanePath: (id: string) => string | null, member: string): void {
     const active = new Set<string>()
-    for (const session of observation.sessions) {
+    observation.sessions = observation.sessions.map(session => {
+      let refused
       if (session.kind === 'main') {
         const { focus, tasks, commitments, ...work } = this.read()
         session.work = work
+        if (this.cached?.sid) refused = this.mainRefusal(this.cached.sid)
       } else {
         active.add(session.id)
         let reader = this.lanes.get(session.id)
         if (!reader) this.lanes.set(session.id, reader = new WatchTranscript())
         const path = lanePath(session.id), sid = path && basename(path, extname(path))
-        session.work = { ...reader.read(path, sid, false), ...readContext(this.contextDir, sid),
+        const { refusal, ...stats } = reader.read(path, sid, false)
+        refused = refusal
+        session.work = { ...stats, ...readContext(this.contextDir, sid),
           session_start: null, session_started_at: null, session_start_by: null }
       }
-    }
+      return refused && observation.presence === 'online' ? withModelRefusal(session, refused, member) : session
+    })
     for (const id of this.lanes.keys()) if (!active.has(id)) this.lanes.delete(id)
   }
 

@@ -89,6 +89,7 @@ export type MainEnv = {
   expectedSession: () => string[]
   registry?: Pick<Registry, 'mainForAdoption' | 'backgroundAgents'>
   watchLine?: () => Promise<string>
+  modelRefused?: (sessionId: string) => boolean
   sessionRegistered?: (pid: number, sid: string, source: string | null, at: string, before?: string) => void
   restartNote?: (pid: number, sid: string) => string
   crawlHint?: (command: unknown) => string
@@ -1469,7 +1470,7 @@ export function createMain(E: MainEnv) {
     // blocker is the record's own (the observation names who takes it, and the wall its until): no stuck alarm is sent for it
     const m = member()
     const wall = wallDelivery(g)
-    const held = m === 'waiting' || wall.active
+    const held = m === 'waiting' || wall.active || !!(g && E.modelRefused?.(g.session_id))
     if (E.taskChecks && g?.state === 'idle' && !held && now >= nextTaskScan && E.taskChecks.idle(g.session_id)) {
       nextTaskScan = now + 30_000
       try { E.taskChecks.scan(g.session_id, taskListId(g.session_id, g.task_list_id)) }
@@ -1504,7 +1505,7 @@ export function createMain(E: MainEnv) {
       const owes = g.state === 'in_turn' || ((g.state === 'idle' || g.state === 'walled') && offered.length > 0)
       // WO-177 一: an idle gen's silence counts only while the status record says it can take an item (from when it last turned so): the time it could not
       // (a menu, a compaction, the wall) is not silence. `take`: it can now
-      const take = !wall.active && g.state === 'idle' && canTake(g, now)
+      const take = !held && g.state === 'idle' && canTake(g, now)
       const from = take && takeSince?.gen === g.id ? takeSince.at : 0
       const since = Math.max(lastEventAt.get(g.id) ?? now, offeredAt, from)
       const limit = g.state === 'in_turn' && g.tool_open ? Math.max(MAIN_STUCK_MS, toolBound.get(g.id) ?? 0) : MAIN_STUCK_MS

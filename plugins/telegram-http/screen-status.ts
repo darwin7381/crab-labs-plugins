@@ -451,13 +451,31 @@ const noPct = (s: string): string => s.replace(/\d+(?:[.,]\d+)?\s*%/g, '#%')
 export type Trigger = { kind: 'message'; conversation_id: string; message_id: string } | { kind: 'thread'; thread_id: string } | { kind: 'schedule' } | { kind: 'other' }
 export type TurnFact = { id: string; started_at: string; trigger: Trigger }
 export type LastTurn = { id: string; outcome: 'done' | 'interrupted' | 'failed'; ended_at: string }
-export type BlockerReason = 'permission' | 'input_required' | 'usage_limit' | 'dependency' | 'stalled'
+export type BlockerReason = 'permission' | 'input_required' | 'usage_limit' | 'dependency' | 'stalled' | 'model_refused'
 export type Blocker = { id: string; reason: BlockerReason; since: string; until: string | null; menu_kind: Exclude<VerdictMenu, 'none'> | null; assignee: string | null
   /** WO-176: the open Action for this menu when the daemon knows it (RecordFacts.actionFor), else null (Onsen matches it itself) */
-  action_id: string | null; summary: string }
+  action_id: string | null; summary: string; count?: number; last_at?: string; category?: string | null }
 export type ObsSession = { work?: SessionWork; id: string; kind: 'main' | 'lane'; thread_id: string | null; activity: 'idle' | 'running' | 'paused' | 'stuck' | 'unknown'
   activity_since: string | null; turn: TurnFact | null; doing: { kind: 'thinking' | 'tool' | 'compacting' | 'waiting_subagents'; tool: string | null; since: string } | null
   blockers: Blocker[]; last_turn: LastTurn | null }
+// A refusal is an observation only. Retain the session from the ordinary status composition
+// so negotiation can restore its exact activity, turn, doing and other blockers.
+const beforeRefusal = new WeakMap<ObsSession, ObsSession>()
+export function withModelRefusal(session: ObsSession, r: ModelRefusal, member: string): ObsSession {
+  const clock = new Date(r.last_at).toISOString().slice(11, 16) + 'Z'
+  const blocker: Blocker = { id: session.id + ':model_refused:' + Date.parse(r.since).toString(36),
+    reason: 'model_refused', ...r, until: null, menu_kind: null, assignee: member, action_id: null,
+    summary: `被模型安全檢查擋下 ${r.count} 次（最近 ${clock}${r.category ? '，' + r.category : ''}）` }
+  const observed: ObsSession = { ...session, activity: 'stuck', activity_since: r.since, doing: null,
+    turn: session.turn ?? { id: 'turn-' + Date.parse(r.since), started_at: r.since, trigger: { kind: 'other' } },
+    blockers: [blocker, ...session.blockers] }
+  beforeRefusal.set(observed, session)
+  return observed
+}
+
+export function withoutModelRefusal(session: ObsSession): ObsSession {
+  return beforeRefusal.get(session) ?? { ...session, blockers: session.blockers.filter(b => b.reason !== 'model_refused') }
+}
 export type JobActivity = { id: string; kind: 'job'; for?: string; description: string; started_at: string; last_activity_at: string
   state: 'running' | 'stopped' | 'finished'; result?: string | null; parent?: string; depth?: number }
 export type Observation = { capabilities?: string[]; work?: Omit<Work, keyof ContextWork> & Partial<ContextWork>; verdict?: Verdict | null; connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
@@ -502,9 +520,9 @@ export type RecordFacts = {
   /** WO-176: the open Action of the main's permission prompt (the channel's; the duty officer's question about it uses the same one); null: none */
   actionFor?: (menu: Exclude<VerdictMenu, 'none'>) => string | null
 }
-const BLOCKER_SUMMARY: Record<BlockerReason, string> = { permission: '等待權限核准', input_required: '選單等待選擇', usage_limit: '用量受限，等待恢復',
+const BLOCKER_SUMMARY: Record<Exclude<BlockerReason, 'model_refused'>, string> = { permission: '等待權限核准', input_required: '選單等待選擇', usage_limit: '用量受限，等待恢復',
   dependency: '等待外部作業', stalled: '回合停滯，沒有動靜' }
-const menuReason = (m: string | null): BlockerReason => m === 'permission' ? 'permission' : m === 'usage_limit_options' ? 'usage_limit' : 'input_required'
+const menuReason = (m: string | null): Exclude<BlockerReason, 'model_refused'> => m === 'permission' ? 'permission' : m === 'usage_limit_options' ? 'usage_limit' : 'input_required'
 /** statusOf's waitingFor (Claude Code's registry: "permission prompt", "dialog open") as a menu kind, when no verdict names it */
 const registryMenu = (w: unknown): Exclude<VerdictMenu, 'none'> => /permission/i.test(String(w ?? '')) ? 'permission' : 'other'
 /** WO-168: the menu kinds Onsen's observation takes (fleet-core app/v1_status.py MENUS; it answers 400 to the whole observation for any other, CONTRACT v1).
@@ -706,7 +724,7 @@ function observe(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, 
       // WO-180 (Chiron 04:42Z, 3): a blocker lasts while each record in a row shows it (the same reason and menu kind); a record with none ends it, so
       // the next menu is a new blocker (a new id, since = when it appeared), not the one before it (/status took /theme's id and since across a
       // `blockers: []` record). Its assignee and Action may change while it lasts (the duty officer asks a person): the same blocker
-      const block = (reason: BlockerReason, menu_kind: Exclude<VerdictMenu, 'none'> | null, until: string | null = null): Blocker => {
+      const block = (reason: Exclude<BlockerReason, 'model_refused'>, menu_kind: Exclude<VerdictMenu, 'none'> | null, until: string | null = null): Blocker => {
         const at = since(`main.blocker`, `${reason}|${menu_kind ?? ''}`)
         return { id: `${mainId}:${reason}:${menu_kind ?? '-'}:${Date.parse(at).toString(36)}`, reason, since: at, until, menu_kind,
           ...assigned(f, menu_kind), summary: BLOCKER_SUMMARY[reason] }

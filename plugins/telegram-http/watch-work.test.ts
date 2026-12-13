@@ -115,7 +115,7 @@ test('context reads only this session’s top-level sample, carries decimals, an
   accepts.replace(['work'])
   const before = JSON.stringify({ ...obs, work: legacy })
   obs.work = full
-  work.sessions(obs, () => null)
+  work.sessions(obs, () => null, 'desk')
   expect(JSON.stringify(accepts.forWire(obs))).toBe(before)
   accepts.replace(['work', 'work.context'])
   expect(accepts.forWire(obs).sessions[0]?.work?.context_pct).toBe(82.5)
@@ -140,9 +140,44 @@ test('compact boundaries fold only complete appended bytes and are scoped to eac
   expect(work.read(now + 30_000).compactions).toEqual({ count: 3, last_at: new Date(now + 3).toISOString(),
     last_trigger: 'auto', last_pre_tokens: 968227, last_post_tokens: 19404 })
   const obs = programRecord({ state: 'busy', detail: { lanes: [{ id: 'desk.fork.1' }] } }, { now }).observation
-  work.sessions(obs, () => lane)
+  work.sessions(obs, () => lane, 'desk')
   expect(obs.sessions.map(s => s.work?.compactions?.count)).toEqual([3, 1])
   renameSync(path, path + '.previous')
   writeFileSync(path, '')
   expect(work.read(Date.now() + 30_000).compactions).toEqual(noCompactions)
+})
+
+test('two transcript refusals stick to their session, survive synthetic replies, and clear on the next genuine reply', () => {
+  const root = dir(), sid = 'desk', lane = 'worker', file = (id: string) => join(root, id + '.jsonl')
+  const at = (n: number) => new Date(now + n * 60_000).toISOString()
+  const refused = (sessionId: string, n: number) => ({ type: 'system', subtype: 'model_refusal_no_fallback', isSidechain: false,
+    level: 'warning', sessionId, timestamp: at(n), apiRefusalCategory: n === 2 ? 'reasoning_extraction' : null,
+    apiRefusalExplanation: 'fixture-private-explanation', requestId: 'fixture-private-request', refusedUserMessageUuid: 'fixture-private-uuid' })
+  const reply = (n: number) => ({ type: 'assistant', timestamp: at(n), message: { model: 'claude-test' } })
+  writeFileSync(file(sid), jsonl([reply(0), refused(sid, 1), refused(sid, 2), { ...reply(3), isApiErrorMessage: true },
+    { ...reply(4), message: { model: '<synthetic>' } }, { ...reply(5), isSidechain: true }, refused('other', 5)]))
+  writeFileSync(file(lane), jsonl([refused(lane, 1)]))
+  const work = new WatchWork(root, root, () => null, () => sid, () => undefined, root)
+  const record = (lanes: boolean) => programRecord({ state: 'idle', detail: lanes ? { lanes: [{ id: 'desk.fork.1' }] } : {} }, { now }).observation
+  const accepts = new ObservationAccepts()
+  for (const lanes of [true, false]) {
+    const obs = record(lanes), before = JSON.stringify(accepts.forWire(obs))
+    work.sessions(obs, () => file(lane), 'desk')
+    expect(obs.sessions[0]).toMatchObject({ activity: 'stuck', doing: null, activity_since: at(1), blockers: [{
+      reason: 'model_refused', count: 2, since: at(1), last_at: at(2), until: null, action_id: null, menu_kind: null, assignee: 'desk',
+      category: 'reasoning_extraction', summary: '被模型安全檢查擋下 2 次（最近 15:02Z，reasoning_extraction）' }] })
+    if (lanes) expect(obs.sessions[1]).toMatchObject({ activity: 'stuck', blockers: [{ reason: 'model_refused', count: 1, category: null }] })
+    expect(JSON.stringify(accepts.forWire(obs))).toBe(before)
+    accepts.replace(['blockers.model_refused'])
+    expect(accepts.forWire(obs).sessions[0]?.blockers[0]?.count).toBe(2)
+    expect(JSON.stringify(obs)).not.toMatch(/fixture-private|apiRefusalExplanation|requestId|refusedUserMessageUuid/)
+    accepts.replace(['work.context'])
+    expect(accepts.forWire(obs).sessions[0]).toMatchObject({ activity: 'idle', blockers: [], work: { compactions: noCompactions } })
+    accepts.replace([])
+  }
+  appendFileSync(file(sid), jsonl([reply(6)]))
+  const updated = record(true)
+  work.sessions(updated, () => file(lane), 'desk')
+  expect(updated.sessions[0]).toMatchObject({ activity: 'idle', blockers: [] })
+  expect(updated.sessions[1]?.blockers[0]?.reason).toBe('model_refused')
 })

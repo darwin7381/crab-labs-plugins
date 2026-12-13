@@ -4355,7 +4355,6 @@ function watchHook(b: any): void {
   if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
 }
 function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
-  watchWork.sessions(r.observation, id => childrenView.transcriptFor(id))
   watchWork.publish(r.observation, liveSetting('ONSEN_WORK'), ONSEN_AGENT, watchAccepts.has('work'))
   if (watchAccepts.has('capabilities')) r.observation.capabilities = ['peek']
   const now = f.now ?? Date.now(), sid = f.session_id ?? ''
@@ -4371,6 +4370,7 @@ function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
     wallSince: watchSince.at('watch.wall', JSON.stringify([sid, !!r.view.detail?.walled || r.view.state === 'walled']), now),
     noRunningSince: watchSince.at('watch.children', JSON.stringify([sid, waitsForChildren(r.view, r.observation) && !!children && !children.children.some(c => c.kind === 'subagent' && c.state === 'running')]), now),
     clearedWallMs: wallReader.state()?.clearedMs }, now, watchSettings())
+  watchWork.sessions(r.observation, id => childrenView.transcriptFor(id), ONSEN_AGENT || lanesAgent)
 }
 const watchTool = new Watch({ stateDir: STATE_DIR, agent: ONSEN_AGENT || lanesAgent, children: () => childrenView.read(), transcript: target => childrenView.transcriptFor(target),
   registry: loadInboxRegistry,
@@ -4401,6 +4401,7 @@ if (Lanes.LANES_ON) {
     agent,
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
+    modelRefused: sid => !!watchWork.mainRefusal(sid),
     restartNote, sessionRegistered: (...args) => watchStarts.register(...args),
     crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {

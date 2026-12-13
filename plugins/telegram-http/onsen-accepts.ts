@@ -1,9 +1,9 @@
-import type { Observation } from './screen-status.ts'
+import { withoutModelRefusal, type Observation } from './screen-status.ts'
 import { switchOn } from './fleet-config.ts'
 
 // verdict: accepted since Onsen 0.44.1, listed from 0.44.5; its own switch (ONSEN_VERDICT) had been default off like the others
 const previousFeatures = ['verdict', 'work', 'rows.detail', 'rows.job', 'rows.shell', 'capabilities', 'queue.priority'] as const
-const names = [...previousFeatures, 'work.context'] as const
+const names = [...previousFeatures, 'work.context', 'blockers.model_refused'] as const
 type Feature = typeof names[number]
 
 /** A blank machine setting follows the server. Keep the existing member lists as explicit overrides. */
@@ -24,6 +24,9 @@ export class ObservationAccepts {
   forWire(o: Observation): Observation {
     // 1.59.46 sent exactly these two queue fields. Keep richer queue data in the
     // local watch record; a server advertising watch extensions understands it.
+    if (!this.has('blockers.model_refused') && o.sessions?.some(s => s.blockers.some(b => b.reason === 'model_refused'))) {
+      o = { ...o, sessions: o.sessions.map(s => s.blockers.some(b => b.reason === 'model_refused') ? withoutModelRefusal(s) : s) }
+    }
     if (!this.has('work.context')) {
       if (o.work) {
         const { context_limit, context_pct, context_at, compactions, session_start_by, ...work } = o.work
