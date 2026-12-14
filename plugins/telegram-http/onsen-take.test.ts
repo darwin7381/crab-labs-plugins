@@ -3345,6 +3345,84 @@ test('a call without a BTCC id persists its hop while the owning lane waits out 
   }
 })
 
+for (const closed of [false, true]) test('WO-227 take: three questions on a stopped thread wake main once, lane closed=' + closed, async () => {
+  const r = rig()
+  await r.mode.probe()
+  const offers: string[] = []
+  const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    if (new URL(req.url).pathname === '/lanes/offer') offers.push((await req.json()).notif.params.content)
+    return Response.json({ offered: true })
+  } })
+  const saved = { LANES_DIR: process.env.LANES_DIR, LANES_INBOX_PORT: process.env.LANES_INBOX_PORT, LANES_WAKE_DECIDE: process.env.LANES_WAKE_DECIDE }
+  Object.assign(process.env, { LANES_DIR: r.dir, LANES_INBOX_PORT: String(inbox.port), LANES_WAKE_DECIDE: closed ? 'adam' : '' })
+  const L = (closed ? await import('./lanes.ts?take-stopped-closed') : await import('./lanes.ts?take-stopped-open')) as typeof import('./lanes.ts')
+  const sid = crypto.randomUUID(), lane = 'adam.reflex.1', thread = 'eve#t-227', at = new Date().toISOString()
+  const hook = (event: string, fields: object = {}) => L.__mainEvent({ event, pid: process.pid, session_id: sid, prompt_id: 'questions', ...fields })
+  try {
+    writeFileSync(join(r.dir, 'router.json'), readFileSync(join(import.meta.dir, 'lanes-router.fleet.json')))
+    writeFileSync(join(r.dir, 'main-expected'), sid)
+    L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: r.dir, transcriptDir: r.dir, httpPort: 0, log: () => {},
+      authOk: () => false, registryNames: () => ['eve'], mainStatus: () => ({ state: 'idle' }), streamOpen: () => true,
+      notifySession: async (_sid, n) => { offers.push(n.params.content); return true } })
+    L.useItemReceiver(r.receiver)
+    L.__noteMcpPid('mcp-main', process.pid)
+    await hook('SessionStart', { source: 'startup' })
+    const state = L.__lanesState()
+    state.lanes[lane] = { id: lane, n: 1, kind: 'reflex', thread, status: closed ? 'closed' : 'idle', created: at, last: at,
+      session_id: 's1', transcript: join(r.dir, 'lane.jsonl'), runs: 1, tokens_in: 0, tokens_out: 0 }
+    state.threads[thread] = { id: thread, lane, peer: 'eve', hops: 7, tokens: 0, created: at, last: at,
+      stopped: 'hop limit', stopped_at: at, state: closed ? 'closed' : 'open' }
+    const route = async (id: string, quiet?: 'silent' | 'no_reply') => {
+      const text = '請核對第 ' + id + ' 筆？'
+      const row = r.f.add(id, 'call', { from: 'eve', call_id: id, payload: { text } })
+      return L.routeEvent({ id, source: 'mesh', from: row.from, verified: true, thread, btcc_msg_id: id, text,
+        item_kind: 'peer_call', line: 'call', no_reply: quiet === 'no_reply', urgency: quiet === 'silent' ? 'silent' : undefined,
+        onsen_items: [itemRef(row)], meta: {}, notif: { method: 'notifications/claude/channel', params: { content: text } } })
+    }
+    for (const [id, kind] of [['227001', 'no_reply'], ['227002', 'silent']] as const) {
+      expect(await route(id, kind)).toMatchObject({ target: 'ledger', thread })
+      await r.sync()
+      expect(r.outcomes(id)).toEqual(['completed'])
+      expect(r.f.history.at(-1)!.body.note).toContain('只記帳')
+    }
+    expect(offers).toHaveLength(0)
+    const ids = ['227003', '227004', '227005']
+    L.holdMainOffers(60_000) // All three arrive before the next offer.
+    for (const [i, id] of ids.entries()) {
+      const d = await route(id)
+      expect(d).toMatchObject({ target: 'main', thread })
+      expect(d.batch).toBe(i ? true : undefined)
+    }
+    L.holdMainOffers(0)
+    const queued = () => L.__main().items(row => !!row.onsen_items)
+    await until(() => queued().filter(r => r.state === 'offered').length === 3)
+    expect(offers).toHaveLength(1)
+    expect(offers[0]).toContain('請核對第 227003 筆？')
+    for (const id of ids.slice(1)) {
+      expect(offers[0]).toContain('reply_to="' + id + '"')
+      expect(L.ledgerQueryTool({ text: 'item-' + id + '-v1' })).toContain('請核對第 ' + id + ' 筆？')
+    }
+    await hook('UserPromptSubmit', { dids: queued().map(r => r.id) })
+    await r.sync()
+    expect(queued().map(r => r.state)).toEqual(['bound', 'bound', 'bound'])
+    for (const [i, id] of ids.entries()) {
+      expect(r.outcomes(id)).toEqual(['in_session'])
+      expect(r.f.history.find(h => h.item_id === id)!.body.note).toBe('分流：已交主線' + (i ? '，併批' : '') + '（對話線已停止）')
+    }
+    await hook('Stop', { phase: 'final' })
+    await L.__main().pump()
+    expect(offers).toHaveLength(1)
+    expect(state.threads[thread].state).toBe(closed ? 'closed' : 'open')
+  } finally {
+    L.useItemReceiver(undefined)
+    inbox.stop(true)
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+})
+
 test('a thread stop hands the triggering Item to main once and the next main delivery carries a later call as one searchable line', async () => {
   const r = rig()
   r.f.advance(-120_000) // peer holds use the daemon's own clock

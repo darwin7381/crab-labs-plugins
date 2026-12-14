@@ -3303,18 +3303,32 @@ function stoppedDelivery(ev: InEvent): string {
   return hid
 }
 
+// Quiet stops leave the first question free to wake the main. On older state, recover the handoff from the journal.
+function firstStoppedCall(t: Thread): boolean {
+  if (t.stop_call_handed) return false
+  const handed = t.stop_call_handed ?? events.rows(e => e.thread === t.id && (e.stop || (t.stopped_at && e.created >= t.stopped_at))
+    && e.obligations?.some((o: Ob) => o.kind === 'main') && e.obligations?.some((o: Ob) => o.kind === 'peer' && o.level === 'answer')).length > 0
+  t.stop_call_handed = true
+  saveState()
+  return !handed
+}
+
 function stoppedItem(ev: InEvent, t: Thread, laneId: string | null): Decision {
   recordIncomingHop(t, ev); saveState()
   const call = meshCall(ev)
   const quiet = call && (ev.no_reply || ev.urgency === 'silent')
   const followup = call && !quiet
+  if (followup && inboundPeerReply(ev) !== 'none' && firstStoppedCall(t))
+    return { rule: 'closed-thread', target: 'main', thread: t.id, note: 'already stopped: routed to main' }
   const text = `已關閉的對話線又收到 ${ev.from} 的訊息：${followup ? '併批交給主線' : '沒有投遞，沒有回覆'}（當初關閉的原因：${t.stopped}）。內容：${ev.text.slice(0, 160)}`
   ledger({ lane: laneId ?? 'router', thread: t.id, event: ev.id, kind: 'fyi', text })
   // The take summary delivers the lookup link. Completing that delivery still leaves the peer's question owed.
   recordInbound(ev, { owner: 'router', lane: laneId && laneId !== 'main' ? laneId : null, thread: t.id,
     obligations: followup ? handedObligations(ev, evClassOf(ev)).filter(o => o.kind === 'peer') : [],
     fields: { stop: { why: 'already-stopped', thread: t.id, note: t.stopped }, did: text, ...(quiet ? { stopped_delivery: stoppedDelivery(ev) } : {}) } })
-  return { rule: 'thread-gate', target: 'ledger', lane: laneId ?? undefined, note: `already stopped (${t.stopped}): recorded, nobody woken`, thread: t.id }
+  // A closed thread must stay closed when the keyed router handles this delivery.
+  return { rule: t.state === 'closed' ? 'closed-thread' : 'thread-gate', target: 'ledger', lane: laneId ?? undefined,
+    note: `already stopped (${t.stopped}): recorded, nobody woken`, thread: t.id }
 }
 
 async function stopIncomingThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'; note: string }, laneId: string | null): Promise<InboundDecision> {
@@ -3487,7 +3501,8 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
     const owner = threadOwnerFor(ev)
     const thread = ev.tkey?.thread ?? owner?.thread ?? ev.thread
     const t = thread && threadById(thread)
-    if (ev.source === 'mesh' && t && t.stopped && (!t.peer || t.peer === ev.from) && t.state !== 'closed' && laneSummary(t.lane)?.status !== 'closed') {
+    if (ev.source === 'mesh' && t && t.stopped && (!t.peer || t.peer === ev.from)
+        && (meshCall(ev) || (t.state !== 'closed' && laneSummary(t.lane)?.status !== 'closed'))) {
       if (meshCall(ev) && (ev.no_reply || ev.urgency === 'silent')) {
         const refs = await takeRouterItems(itemReceiver!, ev.onsen_items)
         if (!refs.length) return { rule: 'thread-gate', target: 'ledger', itemTake: 'unavailable', note: 'quiet Item not granted' }
@@ -3508,11 +3523,7 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
       const target = ev.urgency === 'silent' || (gated && ev.no_reply) ? 'ledger' : 'main'
       closed = { rule: 'closed-thread', target, thread: t.id, note: `${gated ? 'already stopped' : 'lane closed'}: routed to ${target}` }
       if (gated && target === 'main') {
-        // Older state has no flag. Its event journal records the stop and any call already handed to the main.
-        const handed = t.stop_call_handed ?? events.rows(e => e.thread === t.id && (e.stop || (t.stopped_at && e.created >= t.stopped_at))
-          && e.obligations?.some((o: Ob) => o.kind === 'main') && e.obligations?.some((o: Ob) => o.kind === 'peer' && o.level === 'answer')).length > 0
-        if (!t.stop_call_handed) { t.stop_call_handed = true; saveState() }
-        return handed ? { ...closed, batch: true, note: '已交主線，併批' } : closed
+        return firstStoppedCall(t) ? closed : { ...closed, batch: true, note: '已交主線，併批' }
       }
       if (target === 'main' && !ev.no_reply && r.to !== 'ledger') return closed
     }
