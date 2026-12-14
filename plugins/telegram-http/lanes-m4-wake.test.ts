@@ -147,7 +147,7 @@ test('PL7 P20: the fan-out synthesis is owed to the main through its M3 hand-ove
   st.fanouts = { 'fo-m4': { id: 'fo-m4', brief: '三塊', tasks: ['a', 'b', 'c'], members: [], results: {}, created: '' } } as any
   L.__events().open('ev-syn-m4', { class: 'joey', owner: syn, lane: syn, from: 'main', text: '三塊', obligations: [] })   // the router recorded the synthesis event
   expect(await L.callLaneTool({ runId: `${syn}.r1`, lane: syn, evId: 'ev-syn-m4', closers: [], critical: false, trigger: 'synthesis', cls: 'synthesis', synthesis: 'fo-m4' } as any, 'deliver_synthesis', { text: '三塊都好' })).toContain('queued for the main')
-  await sleep(10)
+  expect(await until(() => offers.length > k, 500)).toBe(true)
   expect(offers.length).toBe(k + 1); expect(offers.at(-1).params.content).toContain('三塊都好')
   await mainTurn()
   const m = offers.length
@@ -160,7 +160,7 @@ test('PL7 P20, 002w D: the router\'s fallback (the router threw) gives the main 
   const k = offers.length
   const meta = { user: 'joey_lab', message_id: '4040', chat_id: '1' }
   L.toMainDirect({ id: 'tg-1-4040', source: 'telegram', from: 'joey', text: '路由器壞掉時的訊息', meta, verified: true, notif: { method: 'notifications/claude/channel', params: { content: '路由器壞掉時的訊息', meta } } } as any)
-  await sleep(10)
+  expect(await until(() => offers.length > k && M().items(r => r.state === 'offered' && r.event === 'tg-1-4040').length === 1, 500)).toBe(true)
   expect(offers.length).toBe(k + 1)
   const item = M().items(r => r.state === 'offered').at(-1)!
   const ev = L.__events().get(String(item.event))!

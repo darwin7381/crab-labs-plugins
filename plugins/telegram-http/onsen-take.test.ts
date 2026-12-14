@@ -3363,7 +3363,7 @@ for (const closed of [false, true]) test('WO-227 take: three questions on a stop
     writeFileSync(join(r.dir, 'main-expected'), sid)
     L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: r.dir, transcriptDir: r.dir, httpPort: 0, log: () => {},
       authOk: () => false, registryNames: () => ['eve'], mainStatus: () => ({ state: 'idle' }), streamOpen: () => true,
-      notifySession: async (_sid, n) => { offers.push(n.params.content); return true } })
+      notifySession: async (_sid, n) => { offers.push((n.params as { content: string }).content); return true } })
     L.useItemReceiver(r.receiver)
     L.__noteMcpPid('mcp-main', process.pid)
     await hook('SessionStart', { source: 'startup' })
