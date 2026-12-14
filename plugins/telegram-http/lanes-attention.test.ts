@@ -1,0 +1,47 @@
+import { expect, test } from 'bun:test'
+import { join } from 'node:path'
+import { handoffPlan, sameMatter, wakeCounts, canWait, idleDelay } from './lanes-attention.ts'
+import { memberView, memberLine } from './watch-view.ts'
+import { ObservationAccepts } from './onsen-accepts.ts'
+
+test('main offers, tool boundaries and actual Stop report checks for routine, multi-source and urgent handoffs', () => {
+  const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/handoff-bench.ts')])
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  expect(JSON.parse(result.stdout.toString())).toEqual([
+    { name: 'routine', wakes: 1, midturn: 0, checked: 10, reports: 1 },
+    { name: 'same-key', wakes: 1, midturn: 0, checked: 3, reports: 1 },
+    { name: 'stop', wakes: 0, midturn: 1, checked: 1, reports: 1 },
+  ])
+})
+
+test('same peer, case-sensitive object, five minutes from first source and earliest deadline', () => {
+  const origin = { source: 'call', key: 'ticket:ABC', peer: 'Trader', deadline: '2026-12-14T14:00:00Z' }
+  const at = Date.parse('2026-12-14T12:00:00Z')
+  const plan = (args: object = {}, later = 0) => handoffPlan({ urgency: 'can_wait', ...args }, origin, at + later)
+  expect(sameMatter(plan(), plan({ peer: ' trader ', source: 'own watch' }, 300_000))).toBe(true)
+  expect(sameMatter(plan(), plan({}, 300_001))).toBe(false)
+  expect(sameMatter(plan(), plan({ peer: 'other' }))).toBe(false)
+  expect(sameMatter(plan(), plan({ key: 'ticket:abc' }))).toBe(false)
+  expect(canWait(plan({ deadline: '2026-12-14T15:00:00Z' }), at + 3600_000)).toBe(false)
+  expect(canWait(plan(), at)).toBe(true)
+  expect(canWait(plan({ urgency: 'now' }), at)).toBe(false)
+  expect(() => plan({ urgency: 'normal' })).toThrow('urgency')
+  expect(() => plan({ deadline: 'soon' })).toThrow('deadline')
+})
+
+test('clock and rolling windows cross an hour, survive wire negotiation and render in detailed watch', () => {
+  const now = Date.parse('2026-12-14T10:01:00Z')
+  const counts = wakeCounts([now - 600_000, now - 200_000, now - 90_000, now], now)
+  expect(counts).toEqual({ hour: 1, last_10m: 3 })
+  expect(idleDelay(counts)).toBe(900_000)
+  expect(idleDelay({ hour: 12, last_10m: 0 })).toBe(900_000)
+  expect(idleDelay({ hour: 11, last_10m: 2 })).toBe(300_000)
+  const data = { sessions: [{ kind: 'main', id: 'main', handoff_wakes: counts, blockers: [] }], queue: {} } as any
+  const accepts = new ObservationAccepts()
+  expect(accepts.forWire(data).sessions[0]!.handoff_wakes).toBeUndefined()
+  accepts.replace(['handoff_wakes'])
+  expect(accepts.forWire(data).sessions[0]!.handoff_wakes).toEqual(counts)
+  const raw = { agent: 'adam', observation: data }
+  expect(memberLine(memberView(raw, now, false), now)).toContain('交接喚醒主線 本小時 1 次，近 10 分鐘 3 次')
+  expect(memberView(raw, now, false, true).handoff_wakes).toBeUndefined()
+})

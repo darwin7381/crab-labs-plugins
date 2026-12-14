@@ -3,6 +3,7 @@ import { redact } from './duty-officer.ts'
 import { hhmmTaipei } from './usage-wall.ts'
 import { watchSettings, type VerdictKind } from './watch-verdict.ts'
 import type { Steps } from './watch-steps.ts'
+import { wakeLine } from './lanes-attention.ts'
 import { queueRank } from './onsen-queue.ts'
 
 export const clean = (v: unknown, max = 200) => typeof v === 'string' ? clipped(redact(v), max) : null
@@ -84,6 +85,7 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
   const obs = raw.observation ?? status.observation ?? status
   reduced ||= raw.reduced === true || [raw.access,raw.scope,raw.visibility,raw.view].some(v => v === 'reduced' || v === 'peer') || raw.full === false
   const sessions = list(obs.sessions ?? raw.sessions), main = sessions.find(s => s.kind === 'main')
+  const hour = count(main?.handoff_wakes?.hour), last_10m = count(main?.handoff_wakes?.last_10m)
   const legacyWork = obs.work ?? raw.work
   const flat = hasContext(obs) ? obs : hasContext(raw) ? raw : null
   const mainWork = flat || main?.work ? { ...(flat && sessionWork(flat, reduced)), ...legacyWork, ...main?.work } : legacyWork
@@ -122,6 +124,7 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
     shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors), tasks: reduced ? null : count(bg.tasks),
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
       ...(!reduced && owner !== null && boss !== null ? { from_owner: owner, from_supervisor: boss } : {}), items },
+    ...(!reduced && hour != null && last_10m != null && { handoff_wakes: { hour, last_10m } }),
     sessions: watchedSessions, work: workView(mainWork, reduced), history: (reduced ? [] : list(raw.history ?? status.history)).map(h => ({
       at: stamp(h.at ?? h.since), state: clean(h.state), verdict: kindOf(h.verdict?.kind ?? h.detail?.verdict?.kind ?? h.verdict_kind ?? h.verdict) })),
     steps: null as Steps | null, note: null as string | null }
@@ -176,6 +179,7 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
   const issues = m.rows.filter(r => quietMark(r) === '🔴' || r.state === 'stuck' || r.state === 'stopped').length
   const refused = activeRefusal(m)
   return [refused ? `⛔ 被模型擋下 ${refused.count} 次 ${time(refused.last_at)}` : null, [walled(m) ? '' : problem(m) ? '🔴 ' : '· ', name].join('') + '　' + (detail && m.verdict && !walled(m) && label(m.state) !== verdict ? label(m.state) + '／' : '') + verdict,
+    m.handoff_wakes ? wakeLine(m.handoff_wakes) : null,
     m.work?.context_pct != null ? 'ctx ' + m.work.context_pct + '%' : null,
     elapsed === null ? null : time(since) + ' 起（' + duration(elapsed) + '）', mainRefusal ? null : m.verdict?.evidence,
     m.reduced ? null : '子 agent ' + (m.running ?? '—') + ' 執行／' + (m.running === null && !m.rows.length ? '—' : issues) + ' 異常',

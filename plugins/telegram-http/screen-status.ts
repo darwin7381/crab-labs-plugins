@@ -456,7 +456,7 @@ export type BlockerReason = 'permission' | 'input_required' | 'usage_limit' | 'd
 export type Blocker = { id: string; reason: BlockerReason; since: string; until: string | null; menu_kind: Exclude<VerdictMenu, 'none'> | null; assignee: string | null
   /** WO-176: the open Action for this menu when the daemon knows it (RecordFacts.actionFor), else null (Onsen matches it itself) */
   action_id: string | null; summary: string; count?: number; last_at?: string; category?: string | null }
-export type ObsSession = { work?: SessionWork; id: string; kind: 'main' | 'lane'; thread_id: string | null; activity: 'idle' | 'running' | 'paused' | 'stuck' | 'unknown'
+export type ObsSession = { handoff_wakes?: import('./lanes-attention.ts').WakeCounts; work?: SessionWork; id: string; kind: 'main' | 'lane'; thread_id: string | null; activity: 'idle' | 'running' | 'paused' | 'stuck' | 'unknown'
   activity_since: string | null; turn: TurnFact | null; doing: { kind: 'thinking' | 'tool' | 'compacting' | 'waiting_subagents'; tool: string | null; since: string } | null
   blockers: Blocker[]; last_turn: LastTurn | null }
 // A refusal is an observation only. Retain the session from the ordinary status composition

@@ -4701,6 +4701,9 @@ function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
   watchWork.publish(r.observation, liveSetting('ONSEN_WORK'), ONSEN_AGENT, watchAccepts.has('work'))
   if (watchAccepts.has('capabilities')) r.observation.capabilities = ['peek']
   const now = f.now ?? Date.now(), sid = f.session_id ?? ''
+  const session = r.observation.sessions.find(s => s.kind === 'main')
+  const wakes = Lanes.mainHandoffWakes(now)
+  if (session && wakes) session.handoff_wakes = wakes
   const children = childrenView.read(), gen = Lanes.mainGenRow()
   const hookPath = gen?.session_id === sid ? gen.transcript_path : null
   const path = validFileId(sid) ? (typeof hookPath === 'string' && basename(hookPath) === sid + '.jsonl' ? hookPath : join(TRANSCRIPT_DIR, sid + '.jsonl')) : null
