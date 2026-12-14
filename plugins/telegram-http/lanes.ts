@@ -10062,7 +10062,7 @@ export async function lanesCommand(text: string, who: string): Promise<string> {
 // The digest is information: it is never offered alone; M1 attaches it to whatever it offers or the main's hook pulls (lanes-main.ts). It shows each event
 // record whose version is past what any digest item that reached the main shows: done, offered or bound (its `events`). The journal is the one record of
 // that; a digest item that goes back to queued (its turn failed) shows nothing yet.
-function digestInfo(mailbox?: MailboxView): { text: string; fields: Record<string, unknown> } | null {
+function digestInfo(mailbox?: MailboxView, wakes = main.handoffWakes()): { text: string; fields: Record<string, unknown> } | null {
   const shown: Record<string, number> = {}
   const g = main.currentGen()
   const proposals = new Set<string>()
@@ -10088,7 +10088,7 @@ function digestInfo(mailbox?: MailboxView): { text: string; fields: Record<strin
   if (!d) return null
   routeRow({ event: `digest-${Date.now()}`, source: 'ledger', rule: 'digest', target: 'main', note: `${changed.length} event(s)` })
   logos('lane.digest', { items: d.items, events: changed.length, text: d.text })
-  return { text: d.text.replace('〔車道摘要｜', `〔車道摘要｜${wakeLine(main.handoffWakes())}｜`), fields: { events: Object.fromEntries(changed.map(e => [e.id, e.version])), items: d.items,
+  return { text: d.text.replace('〔車道摘要｜', `〔車道摘要｜${wakeLine(wakes)}｜`), fields: { events: Object.fromEntries(changed.map(e => [e.id, e.version])), items: d.items,
     ...(mailbox && batch ? { mailbox_batch: batch } : {}),
     proposals: proposalsOf(p => p.joey && !p.decision && !proposals.has(p.id)).map(({ p }) => p.id),   // 002v: the standing Joey proposals it carried (the memory gate's `shown`)
     ...(long ? { boundary_card: long.hash } : {}),                              // WO-125 (A.4): this boundary.md's reminder (told once a digest carrying it reached the main)

@@ -20,7 +20,7 @@
  *     pull into a turn) and keeps the turn's edges. Held items stay queued and are offered the moment the record turns idle.
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
-import { canWait, idleDelay, renderGroups, sameMatter, wakeCounts, type Handoff } from './lanes-attention.ts'
+import { canWait, idleDelay, renderGroups, sameMatter, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Journal, Row } from './lanes-state.ts'
@@ -76,7 +76,7 @@ export type MainEnv = {
   streamOpen: (pid: number) => boolean
   /** the information that rides a delivery (the digest): its text and its item fields (`events`: event id → the record version shown; `items`); null = nothing new */
   mailboxForDigest?: () => Promise<MailboxView> | null
-  info: (mailbox?: MailboxView) => { text: string; fields: Record<string, unknown> } | null
+  info: (mailbox?: MailboxView, wakes?: WakeCounts) => { text: string; fields: Record<string, unknown> } | null
   /** 1.59.37 (Epeius #202460): these items of a main turn an account wall cut were handed back (queued again): what their offer told the main is not
    *  told (lanes.ts cardsUntold: a digest's cards) */
   wallCut?: (items: Row[]) => void
@@ -543,9 +543,10 @@ export function createMain(E: MainEnv) {
   /** the digest that rides this delivery: the one queued digest item, refreshed, or a new one; null = nothing to tell. WO-181: `mb`, the unread mentions
    *  fetched for this delivery, ride in it as one block after the digest's own text (alone when the digest has nothing); the item keeps their posts
    *  (`mentions`), marked read once it reached the main */
-  function attachInfo(extra: DeliveryInfo | null): Row | null {
+  function attachInfo(extra: DeliveryInfo | null, wake?: number | null): Row | null {
     const mb = extra?.mentions
-    const inf = E.info(extra?.mailbox)
+    // Include the wake carrying this digest. Persist it only if the stream write succeeds.
+    const inf = E.info(extra?.mailbox, wake == null ? handoffWakes() : wakeCounts([...wakeTimes, wake], wake))
     if (!inf && !mb) return null
     const text = [inf?.text, mb?.text].filter(Boolean).join('\n')
     const fields = { ...(inf?.fields ?? {}), mentions: mb ? mb.posts : null }
@@ -841,7 +842,8 @@ export function createMain(E: MainEnv) {
         continue
       }
       riders = group.filter(r => r !== it)
-      const dg = wall.active && !probe ? null : attachInfo(mb)
+      const wake = it.attention || it.kind === 'handoff' ? Date.now() : null
+      const dg = wall.active && !probe ? null : attachInfo(mb, wake)
       const ids = [it.id, ...riders.map(r => r.id), ...(dg ? [dg.id] : [])]
       const p = (it.notif?.params ?? {}) as Record<string, any>
       const line = carryResume(g, [it, ...riders])
@@ -881,7 +883,6 @@ export function createMain(E: MainEnv) {
       }
       // 002w: the offer is awaited, and the main can take it in meanwhile: its UserPromptSubmit names the item (did) and binds it. Only an item still
       // queued becomes `offered`; writing `offered` over `bound` sent a taken item back to be offered again (stuck_unbound), a second delivery.
-      const wake = it.attention || it.kind === 'handoff' ? Date.now() : null
       if (wake != null) wakeTimes = [...wakeTimes.filter(t => t > wake - 3600_000), wake]
       for (const id of ids) {
         const r = J().get('msg', id)!

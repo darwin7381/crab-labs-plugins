@@ -62,6 +62,10 @@ try {
     if (offers.length === used) return
     const offer = offers[used++]
     assert.match(offer.content, /處理完由你回報 Joey 一次/)
+    if (M.handoffWakes && offer.meta.lane_digest) {
+      const { hour, last_10m } = M.handoffWakes()
+      assert(offer.content.includes(`交接喚醒主線 本小時 ${hour} 次，近 10 分鐘 ${last_10m} 次`))
+    }
     turn++
     await hook('UserPromptSubmit', { dids: offer.meta.did.split(',') })
     await report()
