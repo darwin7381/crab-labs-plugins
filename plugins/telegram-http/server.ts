@@ -108,6 +108,7 @@ import { parseFleetConfig } from './fleet-config.ts'
 // (GENESIS_LANES=1); with it unset the daemon runs the fleet code paths unchanged. In lanes mode nothing here delivers to
 // the main: the tg daemon's delivery ledger (lanes-main.ts) does, through notifySession below.
 import * as Lanes from './lanes.ts'
+import { MAX_AGENT_ROWS } from './onsen-agent-rows.ts'
 import { topicLink } from './lanes-topics.ts'
 import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
 import { inChat, serviceJson, warnSend } from './outbound-log.ts'
@@ -5270,7 +5271,11 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
       job: watchAccepts.allows('rows.job', jobs, ONSEN_AGENT), shell: watchAccepts.allows('rows.shell', jobs, ONSEN_AGENT) }
     return { session_id: sid, backgroundAgents: () => backgroundAgents(sid), backgroundReason: () => background.unavailable,
       agentRows: features.detail || features.job || features.shell
-        ? (agents, hasTranscript, pinned) => childrenView.agentRows(agents, hasTranscript ? background.pinOrder() : [], pinned, features, m => log('warn', m)) : undefined,
+        ? (agents, hasTranscript, pinned) => {
+          const rows = childrenView.agentRows(agents, hasTranscript ? background.pinOrder() : [], pinned, features, m => log('warn', m))
+          const job = features.job && Lanes.mainCountdownJob()
+          return job ? [job, ...rows].slice(0, MAX_AGENT_ROWS) : rows
+        } : undefined,
       cleared_limit_text: clearedLimitText() }
   }
   const recordFacts = (): RecordFacts => {

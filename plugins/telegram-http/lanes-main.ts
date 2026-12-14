@@ -20,7 +20,8 @@
  *     pull into a turn) and keeps the turn's edges. Held items stay queued and are offered the moment the record turns idle.
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
-import { canWait, idleDelay, renderGroups, sameMatter, waitForStop, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
+import { countdownEnabled, type Countdown } from './lanes-countdown.ts'
+import { canWait, countdownInterrupts, idleDelay, renderGroups, sameMatter, waitForStop, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Journal, Row } from './lanes-state.ts'
@@ -346,6 +347,7 @@ export function createMain(E: MainEnv) {
     const at = latestMain()?.undelivered_since
     if (at != null) stuck = { gen: cur, prompt: null, at, undelivered: true }
     const restored = J().rows('msg')
+    armCountdown(restored.findLast(r => r.countdown && r.state === 'queued'))
     resumes.restoreLines(J(), restored)
     restoredThrough = restored.at(-1)?.n ?? 0
     seq = restored.length
@@ -470,6 +472,46 @@ export function createMain(E: MainEnv) {
   const itemCount = (rs: Row[]): number => rs.filter(r => r.kind !== 'digest').length
   const unsettled = (g: Row, p?: string): Row[] => items(r => (r.state === 'offered' || r.state === 'bound') && r.gen === g.id && (!p || r.prompt_id === p))
   const metaOf = (n: Notif): Record<string, string> => (((n?.params ?? {}) as any).meta ?? {}) as Record<string, string>
+  // WO-S10: the wake itself is an ordinary owed carry. Its folded row is the clock,
+  // including after a session switch. The timeout only nudges the usual delivery pump.
+  let alarm: Row | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  function armCountdown(row?: Row): void {
+    if (timer) clearTimeout(timer)
+    alarm = row
+    if (!row) return
+    const delay = row.countdown.until - Date.now()
+    if (delay > 0) {
+      timer = setTimeout(() => void pump('own'), delay)
+      timer.unref()
+    }
+  }
+  function countdown(now = Date.now()): Countdown | undefined {
+    return alarm?.state === 'queued' && alarm.countdown.until > now ? alarm.countdown : undefined
+  }
+  function endCountdown(): boolean {
+    const c = countdown()
+    if (!c || !alarm) return false
+    if (timer) clearTimeout(timer)
+    const { notif } = alarm
+    J().write('msg', alarm.id, 'queued', { countdown: { ...c, until: Date.now() },
+      notif: { ...notif, params: { ...notif.params, content: `倒數提前結束：在等 ${c.waiting_for}` } } })
+    void pump('own')
+    return true
+  }
+  function interruptsCountdown(r: Row): boolean {
+    const meta = metaOf(r.notif)
+    const event = r.event && J().get('event', r.event)
+    const person = (kind: unknown) => kind === 'guest' || kind === 'human'
+    const refs: ItemRef[] = r.onsen_items ?? []
+    const program = isNonPersonKind(meta.from_kind) || refs.some(ref => ref.kind === 'message' && isNonPersonKind(ref.from_kind))
+    return r.interruptCountdown || r.attention?.interruptCountdown || r.kind === 'alert' || r.kind === 'joey' && !program
+      || person(meta.from_kind) || person(r.queue_sender?.from_kind)
+      || [r.source_kind, meta.kind, event?.class, event?.call?.kind].some(k => countdownInterrupts.has(k) && !(program && k.startsWith('joey')))
+      || refs.some(ref => personMessage(ref) || person(ref.from_kind) || countdownInterrupts.has(ref.kind))
+      || contentOf(r).includes('【特急】') || event?.text?.includes('【特急】')
+  }
+  const heldForCountdown = (r: Row, now = Date.now()) => !!countdown(now) && (r === alarm || !interruptsCountdown(r))
   /** queue an item for the main. `target` = only the gen with this session id may take it (a renew brief is for the new main). */
   function enqueue(kind: ItemKind, notif: Notif, o: { via?: Via; event?: string | null; target?: string; fields?: Record<string, unknown>; batched?: boolean } = {}): string {
     const id = newId()
@@ -489,14 +531,18 @@ export function createMain(E: MainEnv) {
     J().write('msg', id, 'queued', { kind, ...(attention && { attention, idle_delay: idleDelay(handoffWakes()) }), ...(callId ? { call_id: callId, queued_gen: g?.id, waited } : {}), via: o.via ?? 'tg', event: o.event ?? null, ...(o.target ? { target: o.target } : {}), notif: { method: notif.method, params }, ...(o.fields ?? {}),
       ...(o.batched ? { reason: 'batched', batched_at: new Date().toISOString() } : {}) })
     seq++
-    if (kind === 'digest') J().write('wake', id, 'no_wake', { reason: 'information: rides the next delivery' })
+    const row = J().get('msg', id)!
+    if (row.countdown) armCountdown(row)
+    const held = heldForCountdown(row)
+    if (held) J().write('wake', id, 'no_wake', { reason: 'countdown: rides the timed wake' })
+    else if (kind === 'digest') J().write('wake', id, 'no_wake', { reason: 'information: rides the next delivery' })
     else if (waitForStop(attention)) J().write('wake', id, 'no_wake', { reason: 'handoff waits for Stop, the busy limit or an idle batch' })
     else if (o.batched) J().write('wake', id, 'no_wake', { reason: typeof o.fields?.wake_at === 'number'
       ? `batched: rides the next delivery until the batch limit or the mail due window at ${new Date(o.fields.wake_at).toISOString()}`
       : `batched: rides the next delivery to the main and never wakes it alone${batchWaitMs() ? ` (it leads one after ${Math.round(batchWaitMs() / 60_000)} min)` : ''}` })
     else if (!g || g.state !== 'idle') J().write('wake', id, 'no_wake', { reason: !g ? 'main gone: offered to the next gen' : g.state === 'in_turn' ? 'main in a turn: pulled at its next tool boundary or Stop' : `main ${g.state}` })
     else if (!canTake(g)) J().write('wake', id, 'no_wake', { reason: `main ${member()} (the status record): offered when the record says it can take it` })   // WO-177 一
-    if (kind !== 'digest') void pump(kind === 'joey' ? 'own' : 'person')   // Joey TG 9090: every new item may probe a wall; TG 9392: his own goes in at once, unpaced
+    if (kind !== 'digest' && !held) void pump(kind === 'joey' || countdown() ? 'own' : 'person')   // Joey TG 9090: every new item may probe a wall; TG 9392: his own goes in at once, unpaced
     return id
   }
   function resumeDelivered(id: string): boolean {
@@ -547,7 +593,9 @@ export function createMain(E: MainEnv) {
   const handback = (r: Row): boolean => r.onsen_items?.some((ref: ItemRef) => ref.main) === true
   const waitingForBatch = (r: Row, now = Date.now()) => waitForStop(r.attention, now) &&
     now - r.attention.at < Math.max(r.idle_delay ?? 0, idleDelay(handoffWakes(now)))
-  const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' && !waitingForBatch(r) && !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !batchedRider(r) && !waitsRetry(r)
+  const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' &&
+    (countdown() ? r !== alarm && interruptsCountdown(r) : !waitingForBatch(r) && !batchedRider(r)) &&
+    !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !waitsRetry(r)
   /** the reason an offered item goes back with when nobody took the offer: a held item keeps its hold (it rides the next offer again) */
   const backReason = (r: Row, why: string): string => r.reason === 'interrupted' ? 'interrupted' : r.reason === 'batched' ? 'batched' : why
   const accountCutLabel = (): string => quotaTextAllowed(E.agent) ? '（用量上限）' : ''
@@ -562,6 +610,7 @@ export function createMain(E: MainEnv) {
    *  fetched for this delivery, ride in it as one block after the digest's own text (alone when the digest has nothing); the item keeps their posts
    *  (`mentions`), marked read once it reached the main */
   function attachInfo(extra: DeliveryInfo | null, wake?: number | null): Row | null {
+    if (countdown()) return null // held events and mentions must not leak into a person's delivery
     const mb = extra?.mentions
     // Include the wake carrying this digest. Persist it only if the stream write succeeds.
     const inf = E.info(extra?.mailbox, wake == null ? handoffWakes() : wakeCounts([...wakeTimes, wake], wake))
@@ -585,6 +634,7 @@ export function createMain(E: MainEnv) {
     return p ? p.catch(e => { E.log('warn', `lanes: mention cards: ${e}`); return null }) : null
   }
   function deliveryInfo(): Promise<DeliveryInfo> | null {
+    if (countdown()) return null
     const mentions = mentionsNow()
     const mailbox = E.mailboxForDigest?.()
     return mentions || mailbox ? Promise.all([mentions, mailbox]).then(([m, box]) => ({ mentions: m, mailbox: box ?? undefined })) : null
@@ -678,7 +728,7 @@ export function createMain(E: MainEnv) {
   }
   function readyInTurn(r: Row): boolean {
     const refs: ItemRef[] | undefined = r.onsen_items
-    if (r.attention) return true // queuedForPull already checked the deadline and busy limit
+    if (alarm?.state === 'queued' || r.attention) return true // queuedForPull already checked the deadline and busy limit
     if (!refs && isNonPersonKind(metaOf(r.notif).from_kind)) return false
     return !refs || refs.every(ref => mayTakeItem(ref, 'in_turn'))
   }
@@ -794,7 +844,7 @@ export function createMain(E: MainEnv) {
       // Keep the existing leads first. A process-cut item rides one, or leads if none can be written.
       return ready.filter(r => (!heldCut(r) || releasedCut(r)) && !r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person'))
         .concat(ready.filter(r => heldCut(r) && r.cut_by === 'gen_end'))
-        .sort((a, b) => Number(isResume(a)) - Number(isResume(b))) // a waiting resume rides a deliverable row before it leads
+        .sort((a, b) => Number(b === alarm) - Number(a === alarm) || Number(isResume(a)) - Number(isResume(b))) // a waiting resume rides a deliverable row before it leads
     }
     const cands = candidates()
     if (!cands.length && !resume) return
@@ -818,7 +868,8 @@ export function createMain(E: MainEnv) {
       // Interrupted and batched items ride the lead, along with every refusal released by this clear.
       const peers = callSenders(it.onsen_items ?? [])
       let riders = items(r => {
-        if (r.id === it.id || r.state !== 'queued' || r.task_checks) return false
+        if (r.id === it.id || r.state !== 'queued' || r.task_checks || heldForCountdown(r)) return false
+        if (it === alarm) return !waitsRetry(r) && owed(r) && forGen(r, g) && eligible(r)
         if (r.attention && (!heldCut(r) || canWait(r.attention))) {
           // An urgent lead must never pull a routine rider into its offer.
           if (!it.attention || waitsRetry(r) || canWait(it.attention) !== canWait(r.attention)) return false
@@ -830,7 +881,7 @@ export function createMain(E: MainEnv) {
         return owed(r) && forGen(r, g) && eligible(r)
       })
       const batchedHandback = riders.find(r => !r.attention && handback(r))
-      riders = riders.filter(r => r.attention || !handback(r) || r === batchedHandback)
+      if (it !== alarm) riders = riders.filter(r => r.attention || !handback(r) || r === batchedHandback)
       let group = [it, ...riders]
       const checkedGroup = checked(group, g, wall.clear)
       if (checkedGroup instanceof Promise) {
@@ -869,7 +920,8 @@ export function createMain(E: MainEnv) {
         ? merged ?? cutText(it, deliveryText(it, String(p.content ?? '')))
         : cutText(r, renderItem(r, merged)), groupBody)
       const own = [...(line ? [line.text] : []), ...parts].join('\n')
-      const content = dg ? `${contentOf(dg)}\n〔以上是系統附上的車道摘要，只附這一次；以下才是這則訊息本身〕\n${own}` : own
+      const content = !dg ? own : it === alarm ? `${own}\n〔車道摘要（只讓你知道，不是新的指示）〕\n${contentOf(dg)}`
+        : `${contentOf(dg)}\n〔以上是系統附上的車道摘要，只附這一次；以下才是這則訊息本身〕\n${own}`
       const notif = { method: it.notif.method, params: { ...p, content, meta: { ...(p.meta ?? {}), did: ids.join(','), ...(dg ? { lane_digest: 'rides' } : {}) } } }
       let ok = false
       // Sonn #11516 (1): while this offer is on its way the item is still `queued`; an edit must not rewrite it then (the main would get the old text
@@ -964,7 +1016,9 @@ export function createMain(E: MainEnv) {
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
    *  fetched for it (pullable() first said there is something to pull) */
-  const queuedForPull = (r: Row, g: Row, closing = false): boolean => r.state === 'queued' && (closing || !waitForStop(r.attention)) && !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
+  const queuedForPull = (r: Row, g: Row, closing = false): boolean => r.state === 'queued' &&
+    (alarm?.state === 'queued' ? !heldForCountdown(r) : closing || !waitForStop(r.attention)) &&
+    !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
   const pullable = (g: Row, closing = false): boolean => items(r => queuedForPull(r, g, closing)).length > 0
   /** Pin the exact sentence to the delivery receipt before the stream or hook can reach Claude. */
   function carryResume(g: Row, rows: Row[], prompt?: string): ResumeLine | undefined {
@@ -991,7 +1045,7 @@ export function createMain(E: MainEnv) {
       const bound = items(r => r.state === 'bound' && r.gen === g.id && r.prompt_id === prompt)
       const peers = callSenders(bound.flatMap(r => r.onsen_items ?? []))
       const nextHandback = !bound.some(handback) && !E.itemReceiver?.()?.claims.handbackInTurn(g.session_id) && got.find(handback)
-      got = got.filter(r => r.attention || !handback(r) || r === nextHandback)
+      if (!alarm || !got.includes(alarm)) got = got.filter(r => r.attention || !handback(r) || r === nextHandback)
       got = got.filter(r => !hasCallFrom(r.onsen_items, peers) && readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
       if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
     }
@@ -1540,7 +1594,7 @@ export function createMain(E: MainEnv) {
               return { block: '這一輪先不要結束。' + renderPulled(got) }
             }
           }
-          const openWork = E.openWorkStop?.check(session, taskListId(session, b.task_list_id), p, b.stop_hook_active === true)
+          const openWork = !countdown() && E.openWorkStop?.check(session, taskListId(session, b.task_list_id), p, b.stop_hook_active === true)
           // A hook without a prompt ID still identifies the main's Tasks. Only a named turn can bind or finish deliveries.
           if (!p) return openWork ? { block: openWork } : {}
           const t = turnWork(g, p)
@@ -1827,7 +1881,10 @@ export function createMain(E: MainEnv) {
   /** the untaken notice (an idle gen that does not take what it is given): one sentence, the stuck rule's and WO-157c's */
   const untakenText = (mins: number, menu: string | null, queued: number, again: boolean): string =>
     `主線疑似卡死：交給它的訊息 ${mins} 分鐘沒有被接手（行程還活著，但沒有開始新的回合）。${menu ?? ''}有 ${queued} 則訊息等它，${again ? '我再交給它一次' : '已經再交給它一次，還是沒有被接手'}。`
-  const queuedForNotice = (r: Row, now: number) => r.state === 'queued' && !waitingForBatch(r, now) && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
+  // A deliberate wait is not a failed delivery. Start the silence interval at release.
+  const queuedForNotice = (r: Row, now: number) => r.state === 'queued' &&
+    !(alarm?.state === 'queued' && now < alarm.countdown.until + MAIN_STUCK_MS && (r === alarm || !interruptsCountdown(r))) &&
+    !waitingForBatch(r, now) && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
   /** The first tick of the following minute sends the combined notice. A delivery within the minute belongs in that notice too. */
   function flushUndelivered(now: number, g: Row | null, m: string | null, canReport: boolean): void {
     const pending = pendingUndelivered()
@@ -1964,7 +2021,7 @@ export function createMain(E: MainEnv) {
         // items never go this way: they wait for the next delivery. WO-177 一: only while the record says the main can take one, counted from then.
         // Session changes and StopFailure cuts still use the quiet timeout. Process cuts can already lead an offer.
         const quietFrom = Math.max(from, wall.clear ?? 0)
-        const cutOld = items(r => !wall.active && heldCut(r) && r.cut_by !== 'gen_end' && owed(r) && (r.kind !== 'joey' || !!r.cut_by) && forGen(r, g) && now - Math.max(Date.parse(String(r.cut_at ?? r.ts)), quietFrom) > MAIN_STUCK_MS)
+        const cutOld = items(r => !wall.active && heldCut(r) && !heldForCountdown(r, now) && r.cut_by !== 'gen_end' && owed(r) && (r.kind !== 'joey' || !!r.cut_by) && forGen(r, g) && now - Math.max(Date.parse(String(r.cut_at ?? r.ts)), quietFrom) > MAIN_STUCK_MS)
         // WO-201 (Chiron mesh-13191): when every such item is one a dead process, another session or a StopFailure cut (`cut_by`), it is not stuck: an
         // interrupted turn waited MAIN_STUCK_MS with nothing coming in to ride. It is offered alone once and nobody is told: no main-stuck push, no stuck
         // episode (so no main-unstuck either); before 1.59.1 such an item was offered again at once and Joey heard nothing. Any item without `cut_by`
@@ -2045,7 +2102,7 @@ export function createMain(E: MainEnv) {
       J().write('msg', r.id, 'queued', { reason: 'offer_untaken', gen: null, prompt_id: null, resume_input_gen: null, missed_state: handback(r) ? null : deliveryNow(), missed_gen: g?.id })
     }
   }
-  return { handoffWakes, waitingForBatch, offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, supplyPrivateNotice, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, checkTranscript, turnWork, turnStart, openTool,
+  return { countdown, endCountdown, handoffWakes, waitingForBatch, offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, supplyPrivateNotice, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, checkTranscript, turnWork, turnStart, openTool,
     replaceQueued, mainCanTake, deliveryNow, statusChanged, items: (pred: (r: Row) => boolean = () => true) => items(pred) }
 }
 
@@ -2056,6 +2113,7 @@ export function notMainContext(agent: string, reasons: string): string {
 export function mainContext(agent: string, sid: string): string {
   return [
     `[lanes] 你是 ${agent} 的主線（session ${sid} 已登記）。以下是主線專用規則，車道不適用：`,
+    ...(countdownEnabled(agent) ? ['- 要等里程碑時用 countdown(minutes=8, waiting_for="公開的原因") 或 until="HH:MM"（台北，最長 120 分鐘）後結束回合，不要在前景 sleep。人的訊息、【特急】、警報和停機照常進來，其他訊息到時一起交給你。countdown(minutes=0) 提前結束。'] : []),
     '- Joey 的訊息與分流到主線的 mesh 訊息只會送到你這裡。排程、警報、別的 agent 的呼叫由反射線（headless 車道）處理；你的信箱由讀信線讀：「讀信箱」提醒不會再送到你這裡。'
       // the mailbox sentences: Chiron's wording (mail #10869, after WO-124: a lane's read shows as 車道讀過, the deadline watches the main)
       + '要你決定或動手的信，讀信線會整理好交給你（對方要什麼、期限、關鍵事實、它的建議）；信還在你的信箱，清單上標「車道讀過」。照交接就能決定的，做完用 mailbox_check 勾掉，不必為了已讀再打開；要看原文才用 mailbox_open。你沒接手也沒勾的信，到期會通知寄件人。'

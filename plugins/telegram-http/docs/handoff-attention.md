@@ -26,6 +26,17 @@ Use `deadline` with an ISO timestamp and time zone. The earliest applicable dead
 
 The oldest eligible routine handoff opens the idle batch. Later arrivals do not reset its clock. An urgent offer leaves routine deliveries queued, including ones with the same object key.
 
+## Waiting for a milestone
+
+The registered main can call `countdown(minutes=8, waiting_for="KOT milestone")` and **end its turn**. Use a short public label (1–80 characters). The pin and detailed `watch` show 「倒數中・到 00:04・在等：KOT milestone」 through the existing Onsen job rows (`rows.job`).
+
+- Choose **1–120 whole minutes** or `until="HH:MM"` for the next occurrence in Taipei within 120 minutes. Only one countdown can run at a time.
+- People including Joey and guests, 【特急】, alerts and halts still come through immediately. Respond normally and end the turn again. The deadline stays fixed across turns and daemon restarts.
+- The daemon delivers 「倒數到了：在等 KOT milestone」 even if nothing arrived. Other messages queued for the main ride that wake, including routine handoffs and ordinary agent calls. If a turn is running they reach it at the next delivery boundary. Each item keeps its own receipt and report duty. Existing notices to Joey still apply.
+- Call `countdown(minutes=0)` to end early and receive the queued work now.
+
+`LANES_COUNTDOWN` is a comma-separated member list. The initial list is `nestor` alone. Set it to an empty string to disable new countdowns.
+
 ## What counts as an acknowledgement
 
 A verified answer can settle the need to reply to a colleague. The Joey report remains due. A short acknowledgement leaves the original request open for its actual answer. Once a request has an answer, the thread alone cannot make a later message an answer. A new question, including a choice ending in `?` or `？`, needs a response.

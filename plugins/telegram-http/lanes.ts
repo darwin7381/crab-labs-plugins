@@ -23,6 +23,7 @@
  */
 import { warnSend } from './outbound-log.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
+import { COUNTDOWN_TOOL, countdownEnabled, countdownJob, countdownLine, parseCountdown } from './lanes-countdown.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
 import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
@@ -69,7 +70,7 @@ import { asksForNoReply, asksForResponse, peerReply, replyReason, shortAcknowled
 import { FLEET_TOOLS, PEER_GUARD, MAIL_KEY, mailKeyError, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, isReplyRef, type CallReply, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
-import { canWait, handoffPlan, idleDelay, waitForStop, waitLimit, wakeLine, type Handoff } from './lanes-attention.ts'
+import { canWait, countdownInterrupts, handoffPlan, idleDelay, waitForStop, waitLimit, wakeLine, type Handoff } from './lanes-attention.ts'
 import { createHash, randomBytes, randomUUID } from 'crypto'
 import {
   appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync,
@@ -1277,8 +1278,12 @@ function mainEventIn(b: any) {
   try { onsenTap?.mainEvent?.(b) } catch {}
   return main.mainEvent(b)
 }
-/** Onsen step 3: the main's current gen (M2 row: state, pid, prompt_id, tool_open, kind), read only; null = none */
+export function mainCountdownJob(now = Date.now()) {
+  const c = main?.countdown(now)
+  return c ? countdownJob(c, D.agent) : undefined
+}
 export const mainHandoffWakes = (now = Date.now()) => main?.handoffWakes(now)
+/** Onsen step 3: the main's current gen (M2 row: state, pid, prompt_id, tool_open, kind), read only; null = none */
 export function mainGenRow(): Row | null { try { return D?.role === 'tg' && main ? main.currentGen() : null } catch { return null } }
 /** Onsen step 3: Joey's Telegram messages M1 holds for the main and it has not taken in (queued or offered), read only */
 export function mainQueuedJoey(o: { offered?: boolean } = {}): number {
@@ -1553,7 +1558,7 @@ function itemOwed(r: Row): boolean {
 export function mainQueueCounts(withItems = false, priority?: QueuePriority): ObservationQueue | null {
   try {
     if (D?.role !== 'tg' || !main) return null
-    const rows = main.items(r => (r.state === 'queued' || r.state === 'offered') && itemOwed(r))
+    const rows = main.items(r => (r.state === 'queued' || r.state === 'offered') && !r.countdown && itemOwed(r))
     const pending = rows.filter(r => r.state === 'queued').length
     const counts = { pending, unread_by_member: rows.length - pending }
     if (!withItems) return counts
@@ -3279,6 +3284,7 @@ function toMain(ev: InEvent, d: InboundDecision, opt: { owesOnlyMain?: boolean }
     obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : handedObligations(ev, cls))] })
   return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice || ev.item_kind === 'peer_cancel' ? 'tg' : 'inbox', event: ev.id,
     fields: { source_kind: wakeItemOf(ev, routerCfg()).kind, from: ev.from,
+      ...((ev.from_kind || countdownInterrupts.has(ev.item_kind ?? '') && !isNonPersonKind(ev.meta?.from_kind)) && { interruptCountdown: true }),
       ...(d.wake_at != null ? { wake_at: d.wake_at } : {}),
       ...(ev.queue_sender && !ev.onsen_items?.length ? { queue_sender: ev.queue_sender } : {}),
       ...(ev.person_message_ids?.length ? { person_message_ids: ev.person_message_ids } : {}), ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}) }, ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
@@ -7115,7 +7121,8 @@ function laneHandoffPlan(tok: RunTok, lane: Lane, args: Record<string, unknown>)
     incoming?.item_kind === 'scheduled' || ref?.kind === 'schedule'
   const call = event?.call?.kind === 'peer_call' || refs.some(r => r.kind === 'call') ||
     bound.some(ev => ev.item_kind === 'peer_call' || ev !== incoming && ev.line === 'call' && ev.item_kind !== 'scheduled')
-  const kind = byPerson ? 'human' : alert ? 'alert' : call ? 'call' : scheduled ? 'scheduled'
+  const safety = bound.find(ev => countdownInterrupts.has(ev.item_kind ?? ''))?.item_kind
+  const kind = byPerson ? 'human' : alert ? 'alert' : safety ? safety : call ? 'call' : scheduled ? 'scheduled'
     : incoming?.wake === 'mail' ? 'mail_ring' : incoming?.item_kind ?? ref?.kind ?? tok.trigger
   const deadlines = [event?.body_deadline?.at, ...opened.map(m => m.deadline), ...refs.map(r => r.deadline)]
   for (const ev of bound) {
@@ -9735,6 +9742,7 @@ function appendTool(a: any, who: { lane: string; thread?: string; event?: string
 export function mainToolDefs(): any[] {
   const commitmentWaiter = takingItems() ? 'the member named in who' : 'Joey'
   return [
+    ...(countdownEnabled(D?.agent) ? [COUNTDOWN_TOOL] : []),
     { name: 'handoff_done', description: '[lanes · main only] Check off a held message batch from open-handoffs.md after reading message(id) and handling it.',
       inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
     { name: 'open_worker', description: '[lanes · main only] Open a worker lane: a parallel headless session bound to a new thread of your conversation with Joey (he sees it as a topic). Joey talks to it in that thread; it reports there. Use for long tasks.',
@@ -9767,7 +9775,7 @@ export function mainToolDefs(): any[] {
       inputSchema: { type: 'object', properties: LEDGER_QUERY_PROPS } },
   ]
 }
-export function isMainTool(name: string): boolean { return (name === 'receipt' && takingItems()) || ['handoff_done', 'open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'commitment_reschedule', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
+export function isMainTool(name: string): boolean { return (name === 'countdown' && countdownEnabled(D?.agent)) || (name === 'receipt' && takingItems()) || ['handoff_done', 'open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'commitment_reschedule', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
 
 /** lanes-golive: a worker lane bound to a new topic in Joey's private chat (createForumTopic with his user id; Bot API 10.5 private-chat topics), or null when
  *  the bot cannot open one (LANES_WORKER_TOPICS=off, no Telegram in this daemon, the bot's topic mode is off or lets the user open topics, or the API
@@ -10000,6 +10008,18 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
   if (name === 'receipt' && !isMainMcpSession(mcpSid)) throw new Error('這段對話沒有主線的 Call。')
   if (!isMainMcpSession(mcpSid)) return `refused: ${name} is only available to ${D.agent}'s registered main session (you are not it).`
   switch (name) {
+    case 'countdown': {
+      if (!countdownEnabled(D.agent)) return 'countdown refused: disabled for this member'
+      const c = parseCountdown(a ?? {})
+      if (!c) return 'countdown refused: use minutes=1..120 or until=HH:MM (Taipei, within 120 minutes), and a public waiting_for (1..80 characters). Use minutes=0 to end early.'
+      if (c === 'end') return main.endCountdown() ? '倒數提前結束，等候中的訊息一起交給你。' : '目前沒有倒數。'
+      if (main.countdown()) return 'countdown refused: already waiting. Use minutes=0 to end early.'
+      const content = `倒數到了：在等 ${c.waiting_for}`
+      const meta = { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'countdown', no_reply: 'true' }
+      oweMain('countdown-' + shortId(), 'carry', { method: 'notifications/claude/channel', params: { content, meta } },
+        { cls: 'followup', from: 'lanes', text: countdownLine(c), fields: { countdown: c } })
+      return countdownLine(c) + '。現在結束這一輪，不要在前景等待。到時會叫醒你，期間收到人的訊息或警報請照常處理，倒數會繼續。'
+    }
     case 'receipt': return mainReceipt(a)
     case 'handoff_done': {
       const id = String(a.id ?? '')
