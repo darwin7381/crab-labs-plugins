@@ -1,25 +1,36 @@
 # How a lane hands work to the main
 
-A lane calls `handoff_main` with the facts, the outstanding action and an optional urgency. The lane leaves the report to the main. Every delivery still says **處理完由你回報 Joey 一次**. Stop keeps asking until the main sends Joey a reply after delivery. One reply can cover all the handoffs in that turn. Sending an earlier reply or receiving a peer's informational answer does not pay for a later handoff.
+Call `handoff_main` with the facts, the action the main needs to take, and **`urgency`**. Each handoff tells the main **處理完由你回報 Joey 一次**. The lane leaves the report to the main. A reply sent after intake can cover several deliveries in that turn. It cannot cover later arrivals.
+
+A verified answer to an outstanding request can settle the need to reply to the colleague. The Joey report remains due. Once a request has an answer, its thread alone cannot make a later message an answer. A new question, even a choice ending in `?` or `？`, needs a response.
 
 ## When the main receives it
 
 | Lane choice | Use it for | Busy main | Idle main |
 | --- | --- | --- | --- |
-| `now` | A decision due within an hour, a failure, a stop, real money or a person waiting | Next available tool or Stop boundary | Offer immediately |
-| `can_wait` | A delivery, a confirmed time or a routine result | Stop, even if the idle timer has expired | Offer the waiting batch after 5 minutes, or 15 when wakes are frequent |
+| `now` | Calls, alerts, a person waiting, a failure, a stop, real money, time pressure or any uncertainty | Next available tool or Stop boundary | Offer immediately |
+| `can_wait` | Routine delivery, time confirmation, acknowledgement, progress note or successful scheduled result | Stop, even after the idle timer expires | Offer the waiting batch after 5 minutes, or 15 when wakes are frequent |
 
-Set `deadline` to an ISO timestamp with its time zone when the lane knows a due time. The earlier of the lane's deadline and the underlying work's deadline wins. With 60 minutes or less remaining, the next delivery check treats the handoff as `now`. A letter's automatically computed read time has served its purpose once the lane has read it. When a lane omits `urgency`, the connector checks the event kind and failed outcome, human waiter, deadline and the lane's text for a failure, stop, real money or somebody waiting. It also reads decision deadlines in the text. Routine results, deliveries and time confirmations default to `can_wait`. State unusual urgency explicitly. Legacy hooks without handoff facts still deliver immediately.
+Older callers can omit `urgency`. Every part of the handoff must be recognizable as routine for it to wait. An empty message, a question, a new instruction, an unknown clause or a report of loss gets `now`. Calls, alerts, critical events, recorded failures, human waiters and deadlines within an hour override even an explicit `can_wait`.
 
-The oldest eligible routine handoff opens the idle batch. Its clock starts at handoff, so later arrivals do not reset it. A new unrelated message cannot pull a routine result into a tool response. An urgent delivery can include the waiting evidence for the same matter in its idle offer.
+Supply `deadline` as an ISO timestamp with its time zone. The earliest applicable deadline wins. The connector also checks decision deadlines in the text when urgency is omitted. A letter's automatic read time stops applying once the lane has read it. At 60 minutes remaining, the next delivery check treats the work as urgent.
+
+The oldest eligible routine handoff opens the idle batch. Later arrivals do not reset its clock. An urgent offer leaves routine deliveries queued, including ones with the same object key.
 
 ## Which reports belong together
 
-Use the same `peer` and `key` for every source describing one object. Give each a short `source` label. For example, an alert, a trader's call and a local watch can all use `peer="trader"` and `key="change-12183"`. Use distinct labels such as `alert`, `trader call` and `own watch`.
+Use the same `peer` and `key` for sources describing one object. For example, an alert, a trader's Call and a watch can all use `peer="trader"` and `key="change-12183"`. Supply a short `source` for each. An urgent delivery never waits for possible matches.
 
-The peer defaults to the sender, then the local member. Peer names are case insensitive. Keys are case sensitive. The key defaults to the ticket (`ticket:<id>`), mail (`mail:<id>`), incident, thread, Item ID or event ID in that order. A missing source defaults to the arrival kind and the lane. Supply the shared pair explicitly when the sources have different senders or threads.
+The sender can supply the peer identity. Without an explicit key the connector uses a ticket, mail, incident or Onsen Item identifier when present. A lane thread alone never identifies an object. Missing peer or object information keeps the sources separate. Peer names are case insensitive and keys are case sensitive.
 
-Sources waiting together within **5 minutes of the first source** appear as one item with every source and its text. The journal keeps the individual event IDs, receipts, take claims and Joey checks. A source arriving after delivery is a new update. An urgent delivery never waits for a possible match.
+Sources waiting together within **5 minutes of the first source** appear as one item only when their peer, object, selected urgency and current urgency agree. The journal keeps each event ID, receipt, claim and Joey check. A correction keeps the handoff label and gets its own delivery and report duty. In take mode the delivery waits for the self Item receipt and uses its own claim. A downgrade to 1.59.56 can deliver the queued correction immediately with its duty while that receipt is outstanding.
+
+## When a report is late
+
+- **Busy main in pull mode.** A queued routine handoff waits for Stop for the duration of a healthy turn. The idle timer cannot trigger a late-work push during that wait. An offered or bound handoff also stays protected.
+- **Idle main in pull mode.** The ordinary fallback starts at the initial batch delay plus 300 seconds, normally 10 or 20 minutes from handoff. A longer active batch delay still prevents a push. Offline or walled time pauses the fallback during the daemon's lifetime. For an eligible undelivered handoff the one-time notice gives the full minutes since it entered the queue.
+- **Take mode.** Onsen checks the source Item's deadlines. A 45-minute busy turn with a reassigned scheduled result and no deadline produced zero S4 notices. Setting a real deadline produced one notice for the original waiter. The connector's idle batching timer creates no server deadline.
+- **After delivery.** Stop can hold a turn once for outstanding reports and skips the hold when `stop_hook_active` is set. Delivering newly arrived work at Stop is a separate step. If the final Stop leaves a handoff report unpaid, the connector checks again in 300 seconds in either mode. It retries a failed fallback at that interval until delivery or acceptance by Onsen. `LANES_HANDOFF_FALLBACK_MS` sets the interval.
 
 ## Reading the count
 
@@ -36,13 +47,46 @@ bun --no-env-file test-fixtures/handoff-bench.ts /path/to/7cb836c/plugins/telegr
 bun --no-env-file test-fixtures/handoff-bench.ts
 ```
 
-The fixture advances a test clock and drives the lane tool, session offers, tool hooks, Stop and the reply receipt. For each batch it verifies the individual obligations before replying, then checks that the reply clears them. All 24 source events reached the report check in both runs.
+The fixture advances a test clock and drives the lane tool, session offers, tool hooks, Stop and the reply receipt. With Bun 1.4.2 and 1.3.11, **all 48 source events** reached the report check in each release. Both runs verified the obligations before and after the reply. A mid-turn count is a tool result containing new deliveries.
 
-| Input | Idle wakes, 1.59.56 → 1.59.57 | Mid-turn deliveries | Source events checked | Report replies, before → after |
+| Input | Idle wakes, 1.59.56 → 1.59.57 | Mid-turn deliveries | Source events checked | Report replies |
 | --- | ---: | ---: | ---: | ---: |
-| Ten different deliveries, 30 seconds apart | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
-| Ten more deliveries, omitting `urgency` | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
-| One key change via alert, trader call and own watch, one minute apart | 3 → 1 | 0 → 0 | 3 → 3 | 3 → 1 |
+| Ten routine deliveries, 30 seconds apart | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
+| Ten routine deliveries, omitting `urgency` | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
+| Report, summary and ETA for one object, one minute apart | 3 → 1 | 0 → 0 | 3 → 3 | 3 → 1 |
+| Alert, trader Call and watch waiting together at one boundary | 0 → 0 | 1 → 1 | 3 → 3 | 1 → 1 |
 | Urgent stop during a tool call | 0 → 0 | 1 → 1 | 1 → 1 | 1 → 1 |
+| Twenty omitted-urgency cases below | 0 → 0 | 20 → 20 | 20 → 20 | 20 → 20 |
+| Routine result during a 45-minute turn | 0 → 0 | 1 → 0 | 1 → 1 | 1 → 1 |
+| **Total** | **23 → 3** | **23 → 22** | **48 → 48** | **46 → 26** |
 
-The urgent stop reached the running main on its next tool result. The fixture also checks promotion at the one-hour boundary, repeated Stop holds, corrections, the extended idle delay and restored counts. The [WO-227 replay](wo227-bench.md) exercises delivery across two local members.
+The reviewed build `e61c9ae` pushed a late-work notice at the 11-minute check and reported 6 minutes. The fixed build sent none at minutes 11, 20 and 45, delivered at Stop, and still owed exactly one report. In a separate idle test the notice at minute 11 correctly reported 11 minutes.
+
+### Omitted urgency during a turn
+
+Each row from `test-fixtures/handoff-cases.ts` runs through `handoff_main`, the next tool hook and Stop. The review column is the plan measured on `e61c9ae`. Every fixed row reached the next tool result, then asked for and cleared one Joey report.
+
+| Arrival | Text | Review | Fixed |
+| --- | --- | --- | --- |
+| `peer` | 部署重試 10 次失敗 | `can_wait` | `now` |
+| `peer` | 重試 30 次失敗 | `can_wait` | `now` |
+| `peer` | BTCC API is down | `can_wait` | `now` |
+| `peer` | production site down | `can_wait` | `now` |
+| `peer` | API 回 500 錯誤 | `can_wait` | `now` |
+| `peer` | 伺服器當機 | `can_wait` | `now` |
+| `peer` | 連線逾時 | `can_wait` | `now` |
+| `peer` | 緊急…立刻處理 | `can_wait` | `now` |
+| `peer` | URGENT … ASAP | `can_wait` | `now` |
+| `peer` | error rate 40% | `can_wait` | `now` |
+| `peer` | health check failing | `can_wait` | `now` |
+| `peer` | 爆倉／保證金 | `can_wait` | `now` |
+| `peer` | margin call | `can_wait` | `now` |
+| `peer` | 金鑰外洩 | `can_wait` | `now` |
+| `peer` | 對方等你回覆 | `can_wait` | `now` |
+| `peer` | Joey 剛在群組問進度 | `can_wait` | `now` |
+| `peer` | #200000 Atlas 要排程 | `can_wait` | `now` |
+| `peer_call` | 報表已交件 | `can_wait` | `now` |
+| `call` | 時間確認 16:30 | `can_wait` | `now` |
+| `alert` | routine result | `can_wait` | `now` |
+
+The fixture also checks deadline promotion, separation across urgency, corrections, longer idle delays and counts after restart. The [WO-227 replay](wo227-bench.md) exercises delivery across two local members.
