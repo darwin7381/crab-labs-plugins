@@ -452,11 +452,11 @@ test('take resolves seen for delivered reply and pushed mail Items only, even wi
     r.offerOk(false)
     r.enqueue(row)
     await until(() => r.offers.length === 1); await r.sync()
-    expect(guard()).toBe('seen')
+    expect(guard()).toBeUndefined()
     r.offerOk(true)
     r.m.statusChanged()
     await until(() => r.offers.length === 2)
     expect(guard()).toBe('cm210')
-    expect(r.deliveries.options('adam.mail.1', 'eve', 'seen').if_no_newer_from).toBe('seen')
+    expect(r.deliveries.options('adam.mail.1', 'eve', 'seen')).toHaveProperty('error')
   }
 })

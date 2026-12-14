@@ -2300,9 +2300,11 @@ async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, pe
     if (!peer && !Lanes.LANES_ON && path.endsWith('/reply')) {
       const m = await btccMail('GET', path.slice(0, -6), undefined, true)
       if (m.status === 200) peer = m.json.from
-      if (!peer && guarded) return { status: 400, json: { detail: '查不到原信的寄件人。' } }
     }
-    if (peer) body = { ...b, ...peerDeliveries.options(b.sender_session ?? 'main', peer, b.if_no_newer_from) }
+    if (!peer) return { status: 400, json: { detail: '查不到原信的寄件人。' } }
+    const options = peerDeliveries.options(b.sender_session ?? 'main', peer, b.if_no_newer_from)
+    if (options.error) return { status: 400, json: { detail: options.error } }
+    body = { ...b, ...options }
   }
   // A disclosure check must not open the original on the sender's behalf. Older mail servers ignore unknown fields,
   // so require the guarded route when a condition was supplied.
@@ -2356,6 +2358,7 @@ async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, ti
 const A2A_LEGACY = (process.env.A2A_LEGACY ?? '1').trim() !== '0'
 const fleetDeps: FleetDeps = {
   sender: INBOX_SELF,
+  deliveryWarning: peerDeliveries.warning,
   opened: m => peerDeliveries.record('main', m.from, m.peer_message_id),
   call: (to, text, replyTo, noReply, op, guard) =>
     sendToAgent(to, text, replyTo, noReply, op, 'call', { if_no_newer_from: guard }),
@@ -2539,7 +2542,6 @@ function laneFields(extra?: LaneSendExtra): Record<string, unknown> {
 }
 async function sendToAgent(to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, tier?: 'call', extra?: LaneSendExtra): Promise<string> {
   const target = to.trim().toLowerCase()
-  const sendOptions = peerDeliveries.options(extra?.lane ?? 'main', target, extra?.if_no_newer_from)
   const body = text.trim()
   if (!body) return 'send failed: empty text'
   const opRef = op?.trim() || undefined
@@ -2582,6 +2584,8 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   const pushUrl = entry?.url && (!onsenSender || isMailboxInject(entry.url)) ? entry.url : null
   if (pushUrl && extra?.if_no_newer_from != null) return 'send failed: if_no_newer_from 需要 Onsen 呼叫，沒有送出。'
   if (!entry || (!onsenSender && !pushUrl)) return `send failed: unknown agent "${target}" — registry has: ${Object.keys(reg).join(', ') || '(empty)'}`
+  const sendOptions = peerDeliveries.options(extra?.lane ?? 'main', target, extra?.if_no_newer_from)
+  if (sendOptions.error) return 'send failed: ' + sendOptions.error
   // log FIRST to mint the message id — it travels with the delivery so the
   // receiver can quote-reply to this message (Telegram reply_to semantics)
   let msgId: number | undefined
@@ -4451,7 +4455,7 @@ if (Lanes.LANES_ON) {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
       readMail: (id: string, session: string) => { void onsen.recordMailRead(id, session).catch(e => log('warn', `onsen: mail #${id} read receipt: ${e}`)) },
     } : {}),
-    workspaceDir: AGENT_WORKSPACE_DIR, peerDelivery: peerDeliveries.delivered,
+    workspaceDir: AGENT_WORKSPACE_DIR, peerDelivery: peerDeliveries.delivered, deliveryWarning: peerDeliveries.warning,
     transcriptDir: TRANSCRIPT_DIR,
     httpPort: HTTP_PORT as number,
     log,
@@ -4519,7 +4523,7 @@ if (Lanes.LANES_ON) {
           // a call: the WO-99 call rail (tier 'call') with the lanes thread / hop / sending-lane marker; the receiver reads why it can't wait first (fleet-mail.ts)
           const body = send?.because ? `因為：${send.because}\n${text}` : text
           const out = await sendToAgent(to, body, replyTo, noReply, undefined, 'call', { ...extra, if_no_newer_from: send?.if_no_newer_from, minted: (id, ok, cid) => { msgId = id; delivered = ok; callId = cid } })
-          return { text: out, msgId, callId, delivered }
+          return { text: out + peerDeliveries.warning(), msgId, callId, delivered }
         }
         // lanes-golive (C2): mail and feed go through the agent-inbox tool's own rules (fleet-mail.ts), with this agent's credential; the tg daemon has
         // already run the lane checks. The hub's answer gives the id and whether it was stored or delivered.

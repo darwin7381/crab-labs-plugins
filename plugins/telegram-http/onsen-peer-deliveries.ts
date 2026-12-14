@@ -1,7 +1,7 @@
 // The Telegram and agent-inbox daemons share the agent's lanes directory. Keep
 // only Onsen inbox ids here. Mail and call numbers come from different sequences.
 import { Database } from 'bun:sqlite'
-import { existsSync, mkdirSync } from 'fs'
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import type { ItemRef } from './onsen-items.ts'
 import type { PeerGuard } from './onsen-inbox.ts'
@@ -9,6 +9,11 @@ import type { PeerGuard } from './onsen-inbox.ts'
 export class PeerDeliveries {
   private db?: Database
   private file: string
+  private failed = false
+  // Delivery and tool execution can live in different daemons. Leave a signal
+  // beside the database when possible, even if SQLite itself cannot be opened.
+  warning = () => this.failed || existsSync(this.file + '.warning')
+    ? '\n⚠ Onsen could not save peer deliveries. The seen history may be incomplete. Use an explicit message id.' : ''
   constructor(private agent: string, dir: string, private warn: (message: string) => void) {
     this.file = join(dir, 'peer-deliveries.sqlite')
   }
@@ -41,7 +46,13 @@ export class PeerDeliveries {
         db.query(`DELETE FROM delivered WHERE agent=? AND session=? AND peer=? AND id <
           (SELECT id FROM delivered WHERE agent=? AND session=? AND peer=? ORDER BY id DESC LIMIT 1 OFFSET 99)`).run(...key, ...key)
       })()
-    } catch (e) { this.warn('onsen: recording peer delivery failed: ' + e) }
+      this.failed = false
+      if (existsSync(this.file + '.warning')) try { unlinkSync(this.file + '.warning') } catch {}
+    } catch (e) {
+      this.failed = true
+      try { writeFileSync(this.file + '.warning', '') } catch {}
+      this.warn('onsen: recording peer delivery failed: ' + e)
+    }
   }
 
   options(session: string, peer: string, guard?: PeerGuard) {
@@ -55,8 +66,9 @@ export class PeerDeliveries {
         ).all(this.agent, lane, peer.trim().toLowerCase()).map(r => r.id)
       }
     } catch (e) { this.warn('onsen: reading peer deliveries failed: ' + e) }
-    // Keep 'seen' for server-side receipt fallback if this connector has no id.
-    return { if_no_newer_from: guard === 'seen' ? ids[0] ?? guard : guard,
+    if (guard === 'seen' && !ids.length)
+      return { error: `I cannot tell what you have seen from ${peer}. Pass the message id you are answering (e.g. cm<id>).` }
+    return { if_no_newer_from: guard === 'seen' ? ids[0]! : guard,
       ...(ids.length ? { seen_ids: ids } : {}) }
   }
 }

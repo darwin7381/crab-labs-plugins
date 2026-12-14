@@ -138,7 +138,7 @@ test('lane injection advances only the receiving lane', async () => {
   expect(await until(() => !!L.__runTok(d.lane!))).toBe(true)
   try {
     expect(deliveries.options(d.lane!, 'eve', 'seen').if_no_newer_from).toBe('cm80')
-    expect(deliveries.options('main', 'eve', 'seen').if_no_newer_from).toBe('seen')
+    expect(deliveries.options('main', 'eve', 'seen')).toHaveProperty('error')
   } finally { await done(d.lane!) }
 })
 

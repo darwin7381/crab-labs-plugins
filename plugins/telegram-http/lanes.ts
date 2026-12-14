@@ -177,6 +177,7 @@ export interface LanesDeps {
    *  old path decides */
   mainStatus?: () => { state: string; detail?: Record<string, unknown> } | null
   peerDelivery?: MainEnv['peerDelivery']
+  deliveryWarning?: () => string
   registry?: MainEnv['registry']
   watchLine?: MainEnv['watchLine']
   modelRefused?: MainEnv['modelRefused']
@@ -8448,7 +8449,11 @@ async function openLaneSession(token: string): Promise<StreamableHTTPServerTrans
     if (!tok) return { content: [{ type: 'text', text: 'lane run is over' }], isError: true }
     const name = req.params.name
     try {
-      const out = await callLaneTool(tok, name, req.params.arguments ?? {})
+      let out = await callLaneTool(tok, name, req.params.arguments ?? {})
+      if (['reply_agent', 'send_to_agent', 'mailbox_reply', 'mailbox_open'].includes(name)) {
+        const warning = D.deliveryWarning?.()
+        if (warning && !out.includes(warning)) out += warning
+      }
       tok.closers.push(name)
       return { content: [{ type: 'text', text: out }] }
     } catch (e) {

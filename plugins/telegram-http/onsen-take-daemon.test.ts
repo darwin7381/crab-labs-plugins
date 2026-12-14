@@ -826,7 +826,7 @@ test('WO-227: a take-mode mail carrying the Onsen call reference is read in the 
   expect(receipt().map(c => c.body)).toEqual([{ read: true, session_id: worker }])
   const delivered = new PeerDeliveries('adam', d.lanes, console.warn)
   expect(delivered.options(worker, 'kot', 'seen')).toEqual({ if_no_newer_from: 'cm801', seen_ids: ['cm801'] })
-  expect(delivered.options('main', 'kot', 'seen')).toEqual({ if_no_newer_from: 'seen' })
+  expect(delivered.options('main', 'kot', 'seen')).toHaveProperty('error')
   expect(row.claim?.session_id).toBe(worker)
   writeFileSync(join(d.root, 'release-lane'), '')
   await waitFor(() => row.state === 'completed')
@@ -871,7 +871,7 @@ for (const mode of ['pull', 'take']) test(mode + ' routes a group mention by an 
   if (mode === 'pull') expect(row().notif.params.meta.onsen_peer_id).toBe('cm802')
   else expect(row().onsen_items[0].onsen_item_id).toBe('802')
   // A queued message has not reached the main's stream.
-  expect(new PeerDeliveries('adam', d.lanes, console.warn).options('main', 'lab-b', 'seen')).toEqual({ if_no_newer_from: 'seen' })
+  expect(new PeerDeliveries('adam', d.lanes, console.warn).options('main', 'lab-b', 'seen')).toHaveProperty('error')
   expect(row()).toMatchObject({ kind: 'peer', via: 'tg', notif: { params: { meta: { user: 'lab-b', user_id: 'lab-b', from_kind: 'agent', message_id: mode === 'pull' ? '2' : 'onsen:313' } } } })
   const routes = readFileSync(join(d.lanes, 'routing.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(routes.find(r => r.text === payload.text)).toMatchObject({ from: 'lab-b', source: 'mesh', rule: 'wake:group-peer' })

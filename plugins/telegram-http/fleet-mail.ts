@@ -75,6 +75,7 @@ export async function peekOwnMail(id: number, member: string, get: (path: string
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall
   sender?: string
+  deliveryWarning?: () => string
   opened?: (mail: OpenedMail) => void
   replyPeer?: string
   /** The lane router identified the call this mail answers. Mail chain ids and call ids have separate namespaces. */
@@ -396,6 +397,13 @@ export function waitingMailCards(mail: MailListEntry[], now = Date.now()) {
 /** Successful inbox acceptance or a confirmed destination queue from sendToAgent. */
 const SENT_RE = /^(delivered|queued in |accepted by )/
 export async function callTool(name: string, args: Record<string, unknown>, deps: FleetDeps) {
+  const result = await runTool(name, args, deps)
+  if (['call', 'send_mail', 'mailbox_reply', 'mailbox_open'].includes(name) && result.content[0])
+    result.content[0].text += deps.deliveryWarning?.() ?? ''
+  return result
+}
+
+async function runTool(name: string, args: Record<string, unknown>, deps: FleetDeps) {
   const guard = args.if_no_newer_from as PeerGuard | undefined
   const keyError = mailKeyError(args, name === 'send_mail' || name === 'mailbox_reply')
   if (keyError) return text(keyError, true)

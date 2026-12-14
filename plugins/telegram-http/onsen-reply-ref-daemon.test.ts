@@ -15,7 +15,7 @@ import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { until, freePort } from './test-fixtures/tg-daemon.ts'
-import { peekOwnMail } from './fleet-mail.ts'
+import { callTool, peekOwnMail } from './fleet-mail.ts'
 
 const CRED = 'mesh_REPLYREFsecretSECRETsecretSECRET012345'
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
@@ -269,6 +269,40 @@ test('the main\'s send_to_agent with reply_to: the daemon asks the router which 
   expect(lastSend().refs?.call).toBeUndefined()                                             // the router names no Call of eve's
 }, 30000)
 
+test('no local peer id refuses seen before any call, mail, reply or retry can go out', async () => {
+  const count = sends.length + guarded.length
+  const a = { to: 'eve', title: '確認', ask: '確認', text: 'GO', because: '確認', if_no_newer_from: 'seen' }
+  const reply = { id: 81, body: 'GO', if_no_newer_from: 'seen' }
+  for (const args of [{ ...a, line: 'mail' }, { ...a, line: 'call' }, reply]) {
+    const r: any = await client!.callTool({ name: 'id' in args ? 'mailbox_reply' : 'send_to_agent', arguments: args })
+    expect(r.isError).toBe(true)
+    expect(r.content[0].text).toContain('I cannot tell what you have seen from eve')
+    expect(r.content[0].text).toContain('cm<id>')
+  }
+  const lane = await inboxRpc('mail-tool', { name: 'mailbox_reply', lane: 'kot.mail.9', args: reply })
+  expect(lane.text).toContain('cm<id>')
+  expect((await laneSend(a)).text).toContain('cm<id>')
+  expect(sends.length + guarded.length).toBe(count)
+})
+
+test('a delivery write failure warns in the tool result, including across daemons', async () => {
+  const dir = join(root, 'broken')
+  mkdirSync(join(dir, 'peer-deliveries.sqlite'), { recursive: true })
+  const a = new PeerDeliveries('kot', dir, () => {})
+  const b = new PeerDeliveries('kot', dir, () => {})
+  const deps = {
+    btcc: async () => ({ status: 200, json: { id: 1, from: 'eve', peer_message_id: 'cm1', body: 'GO' } }),
+    call: async () => 'queued in test', core: async () => ({ status: 404, json: {} }),
+    opened: () => a.record('main', 'eve', 'cm1'), deliveryWarning: () => a.warning(),
+  }
+  const opened = await callTool('mailbox_open', { id: 1 }, deps)
+  expect(opened.content[0].text).toContain('⚠')
+  const sent = await callTool('call', { to: 'eve', text: 'ok' }, { ...deps, deliveryWarning: () => b.warning() })
+  expect(sent.content[0].text).toContain('⚠')
+  expect(b.options('main', 'eve', 'seen').error).toContain('cm<id>')
+  expect(b.options('main', 'eve', 'cm1').if_no_newer_from).toBe('cm1')
+})
+
 test('show in-flight traffic on success and refusal, without reading the parent mail to check a reply', async () => {
   const invoke = async (args: any) => {
     const r: any = await client!.callTool({ name: args.id ? 'mailbox_reply' : 'send_to_agent', arguments: args })
@@ -284,17 +318,17 @@ test('show in-flight traffic on success and refusal, without reading the parent 
   await invoke(mail)
   await invoke({ id: 81, body: '等你確認' })
   const before = outbound.length
-  await invoke({ ...call, text: 'GO', if_no_newer_from: 'seen' })
-  expect(lastSend().if_no_newer_from).toBe('seen')
+  await invoke({ ...call, text: 'GO', if_no_newer_from: 'cm51' })
+  expect(lastSend().if_no_newer_from).toBe('cm51')
   expect(outbound).toHaveLength(before)
   await invoke({ ...mail, if_no_newer_from: 34411 })
-  await invoke({ id: 81, body: 'GO', if_no_newer_from: 'seen' })
-  const lane = await inboxRpc('mail-tool', { name: 'mailbox_reply', args: { id: 81, body: 'GO', if_no_newer_from: 'seen' }, lane: 'kot.mail.4' })
+  await invoke({ id: 81, body: 'GO', if_no_newer_from: 'cm51' })
+  const lane = await inboxRpc('mail-tool', { name: 'mailbox_reply', args: { id: 81, body: 'GO', if_no_newer_from: 'cm51' }, lane: 'kot.mail.4' })
   expect(lane.isError).toBe(true)
   expect(lane.text).toContain(retraction.preview)
   expect(guarded).toMatchObject([{ path: '/mail/send/guarded', if_no_newer_from: 34411 },
-    { path: '/mail/81/reply/guarded', if_no_newer_from: 'seen' },
-    { path: '/mail/81/reply/guarded', if_no_newer_from: 'seen', sender_session: 'kot.mail.4' }])
+    { path: '/mail/81/reply/guarded', if_no_newer_from: 'cm51' },
+    { path: '/mail/81/reply/guarded', if_no_newer_from: 'cm51', sender_session: 'kot.mail.4' }])
   expect(opened).not.toContain(81)
   const tools = (await client!.listTools()).tools
   for (const name of ['send_to_agent', 'mailbox_reply']) expect(tools.find(t => t.name === name)?.inputSchema.properties).toHaveProperty('if_no_newer_from')
@@ -353,7 +387,7 @@ test('out-of-order or duplicate deliveries preserve the latest 100 exact ids and
   a.record('main', 'eve', '501')
   expect(new PeerDeliveries('kot', dir, console.warn).options('kot.main', 'eve', 'seen')).toEqual({
     if_no_newer_from: 'cm120', seen_ids: Array.from({ length: 100 }, (_, i) => 'cm' + (120 - i)) })
-  expect(new PeerDeliveries('adam', dir, console.warn).options('main', 'eve', 'seen')).toEqual({ if_no_newer_from: 'seen' })
+  expect(new PeerDeliveries('adam', dir, console.warn).options('main', 'eve', 'seen')).toHaveProperty('error')
 })
 
 test('lane mail and reply carry a retry key to guarded routes', async () => {
