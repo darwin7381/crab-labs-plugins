@@ -1261,7 +1261,12 @@ export class Registry implements StatusSource {
   private watchDir(): void {
     if (this.watcher) return
     try {
-      this.watcher = watch(this.o.dir, (_ev, name) => { if (String(name ?? '').endsWith('.json')) { try { this.o.changed?.() } catch {} } })
+      this.watcher = watch(this.o.dir, (event, name) => {
+        // Bun 1.3.11 on Linux can report only the temporary source of an atomic
+        // rename. Recheck the directory on any rename. files() filters PID JSON.
+        if (event !== 'rename' && name != null && !String(name).endsWith('.json')) return
+        try { this.o.changed?.() } catch {}
+      })
       this.watcher.on('error', () => { try { this.watcher?.close() } catch {}; this.watcher = null })
     } catch { this.watcher = null }                                     // no dir yet: the 2 s read still runs and watches again (files)
   }
