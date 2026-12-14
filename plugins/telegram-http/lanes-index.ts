@@ -13,21 +13,35 @@ export function setAsideIndex(path: string, error: unknown, original: Stats | nu
   const code = (error as { code?: string })?.code ?? ''
   if (!/^SQLITE_(CORRUPT|NOTADB)(_|$)/.test(code)) throw error
   if (!original) return
-  // The damaged DB cannot arbitrate its own recovery. Only on corruption,
-  // use a separate SQLite writer lock (automatically released on exit) so
-  // two daemons cannot both check and move the same pathname.
-  const lock = new Database(join(dirname(path), '.lanes-index-recovery.sqlite'))
+  // The lock must work even if every SQLite file in this directory is
+  // unreadable. Keep one stable lock inode. Closing the fd (also on a crash)
+  // releases flock, and a waiter rechecks the index identity under the lock.
+  const fd = openSync(join(dirname(path), '.lanes-index-recovery.lock'), 'a', 0o600)
   try {
-    lock.exec('PRAGMA busy_timeout=5000')
-    lock.transaction(() => {
-      const current = statSync(path, { throwIfNoEntry: false })
-      if (!current || current.dev !== original.dev || current.ino !== original.ino) return
-      if (['-wal', '-shm', '-journal'].some(suffix => existsSync(path + suffix))) throw error
-      const backup = path + '.bad-' + randomUUID()
-      renameSync(path, backup)
-      console.warn('lanes: rebuilding index, saved %s (%s)', backup, code)
-    }).immediate()
-  } finally { lock.close() }
+    lockRecovery(fd)
+    const current = statSync(path, { throwIfNoEntry: false })
+    if (!current || current.dev !== original.dev || current.ino !== original.ino) return
+    if (['-wal', '-shm', '-journal'].some(suffix => existsSync(path + suffix))) throw error
+    const backup = path + '.bad-' + randomUUID()
+    renameSync(path, backup)
+    console.warn('lanes: rebuilding index, saved %s (%s)', backup, code)
+  } finally { closeSync(fd) }
+}
+
+// Darwin and Linux both use LOCK_EX=2 and LOCK_NB=4. Load libc only on
+// this cold path, and bound the wait as for the normal SQLite busy timeout.
+function lockRecovery(fd: number) {
+  const { dlopen } = require('bun:ffi') as typeof import('bun:ffi')
+  const lib = dlopen(process.platform === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
+    flock: { args: ['i32', 'i32'], returns: 'i32' },
+  })
+  try {
+    const deadline = performance.now() + 5000
+    while (lib.symbols.flock(fd, 2 | 4) !== 0) {
+      if (performance.now() >= deadline) throw Error('lanes: could not lock index recovery')
+      Bun.sleepSync(20)
+    }
+  } finally { lib.close() }
 }
 
 export function openLaneIndex(path: string, initialize: (db: Database) => void): Database {

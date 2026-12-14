@@ -122,6 +122,35 @@ test('damaged indexes are kept for inspection and rebuilt from JSONL on open', (
   } finally { rebuilt.close(); history.close() }
 })
 
+test('two processes recovering the same broken inode do not depend on a readable SQLite lock', async () => {
+  const { archive, dir, index } = fixture()
+  archive.close()
+  writeFileSync(index, 'damaged')
+  writeFileSync(join(dir, '.lanes-index-recovery.sqlite'), 'also damaged')
+  // Both processes have already observed the bad inode. Only one may move it.
+  const workers = [1, 2].map(() => Bun.spawn([process.execPath, '--no-env-file', '-e', `
+    import { setAsideIndex } from './lanes-index.ts'
+    import { statSync } from 'node:fs'
+    const path = process.argv[1], original = statSync(path)
+    console.log('ready')
+    await Bun.stdin.text()
+    setAsideIndex(path, { code: 'SQLITE_NOTADB' }, original)
+  `, index], { cwd: import.meta.dir, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }))
+  try {
+    for (const worker of workers)
+      expect(new TextDecoder().decode((await worker.stdout.getReader().read()).value)).toContain('ready')
+  } finally {
+    for (const worker of workers) worker.stdin.end()
+    await Promise.all(workers.map(w => w.exited))
+  }
+  for (const worker of workers) expect(worker.exitCode, await new Response(worker.stderr).text()).toBe(0)
+  const backups = readdirSync(dir).filter(f => f.includes('.bad-'))
+  expect(backups).toHaveLength(1)
+  expect(readFileSync(join(dir, backups[0]!), 'utf8')).toBe('damaged')
+  const rebuilt = new LaneArchive(dir)
+  try { expect(rebuilt.read('w0')?.runs).toBe(1) } finally { rebuilt.close() }
+})
+
 test('lanesInit survives unusable index paths and a successful append only reports a sync error', () => {
   const { dir, archive, index, rows } = fixture()
   archive.close()
