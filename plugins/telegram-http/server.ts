@@ -5836,9 +5836,8 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
     const receiver = itemReceiver
     if (!receiver || !(await receiver.receive([item])).given.has(row.id)) return
     if (!row.action_id && row.payload.command) {
-      const result = memberControls?.accept(row) ?? Promise.resolve(false)
-      void result.then(ok => receiver.report([item], ok ? 'completed' : 'not_applied'))
-        .catch(e => log('warn', 'onsen: control report #' + row.id + ' failed: ' + String(e)))
+      // A self-control waits for the final Stop. Keep renewing its claim without a session offer.
+      watchItemSwitch(item).switchResult(memberControls?.accept(row) ?? Promise.resolve(false))
       return
     }
     let applied = false

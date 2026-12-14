@@ -735,6 +735,39 @@ test("Joey's DM /stop without from_kind interrupts the session once", async () =
   expect(d.journal().filter(r => r.notif?.params?.content === '/stop')).toHaveLength(0)
 })
 
+test('self_control holds one take claim for a turn over 60s and reports only the actual outcome', async () => {
+  const { d, client, hook, turn, registryFile, entry } = await connectedMain(root => modelCommandEnv(root, root))
+  await waitFor(async () => (await client.listTools()).tools.some(t => t.name === 'self_control'))
+  await hook('UserPromptSubmit')
+  const result = await client.callTool({ name: 'self_control', arguments: { command: '/restart', reason: '已寫完交接' } })
+  expect(result.isError, JSON.stringify(result.content)).not.toBe(true)
+  const row = [...d.f.rows.values()].find(r => r.kind === 'control')!
+  expect(row.payload.turn_id).toBe(turn)
+  const reports = () => d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.claim_id, h.body.outcome])
+  await waitFor(() => reports().length > 0)
+  const claim = row.claim!.id
+  const restarts = join(d.root, 'restarts')
+  // Cross three 20s offer timeouts and a 45s lease, advancing the fixture clock with the real turn.
+  for (let i = 0; i < 2; i++) {
+    await Bun.sleep(31_000)
+    d.f.advance(31_000)
+    expect(row.claim?.id).toBe(claim)
+    expect(reports()).toEqual([[claim, 'deferred']])
+    expect(existsSync(restarts)).toBe(false)
+  }
+  await hook('Stop', { phase: 'final' })
+  await Bun.sleep(3100)
+  writeFileSync(registryFile, JSON.stringify({ ...entry, statusUpdatedAt: Date.now() }))
+  await waitFor(() => row.state === 'completed', 10_000)
+  expect(reports()).toEqual([[claim, 'deferred'], [claim, 'completed']])
+  expect(row.failures).toBe(0)
+  expect(readFileSync(restarts, 'utf8').match(/model-main/g)).toHaveLength(1)
+  const stale = d.f.add('stale', 'control', { from: 'adam', session_id: 'main', payload: row.payload })
+  await waitFor(() => stale.reason === 'not_applied')
+  expect(d.f.history.filter(h => h.item_id === stale.id).map(h => h.body.outcome)).toEqual(['deferred', 'not_applied'])
+  expect(readFileSync(restarts, 'utf8').match(/model-main/g)).toHaveLength(1)
+}, 90_000)
+
 test('daemon handles a control at dispatch and immediately completes a re-served done id', async () => {
   const d = await daemon({ C1_COMMAND_FAILURE: '1' })
   const cmd = d.f.add('help', 'control', { message_id: 'm-help', payload: { message_id: 'm-help', conversation_id: 'conv', from: 'joey',

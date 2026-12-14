@@ -221,6 +221,10 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
       pullAcked = Math.max(pullAcked, b.upto)
       return Response.json({ acked: 1 })
     }
+    if (path === `/v1/members/${member}/controls` && req.method === 'POST') {
+      const row = add(String(seq + 1), 'control', { from: member, session_id: 'main', payload: b })
+      return detail(view(row), 201)
+    }
     const base = `/v1/members/${member}/items`
     if (req.method === 'POST' && /^\/v1\/members\/[^/]+\/items$/.test(path)) {
       if (path !== base) return error(403, 'not_authorized')
