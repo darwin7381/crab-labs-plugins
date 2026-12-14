@@ -96,6 +96,23 @@ test('routine deliveries, progress and confirmations accept references but never
     expect(handoffPlan({ text }, origin).urgency, text).toBe('now')
 })
 
+test('delivery headings and run IDs preserve the result and never hide outages or a waiting customer', () => {
+  const origin = { source: 'lane', kind: 'peer', peer: 'eve', key: '' }
+  const routine = [
+    '交件：PR #123 已開，commit abc1234。', '交件：你要的報表已上傳，連結在 https://example.org/files/42',
+    '交件：週報已經上傳到 /tmp/weekly.pdf，請查收。', '本輪交件：報告已放在 /tmp/report.md。',
+    '交件 #402，詳情見 https://example.org/r/402', '例行報表已上傳至 /tmp/out.xlsx', '排程 9900 已完成，無異常',
+    'PR #198 已建立，commit 0123456，測試通過。', '確認時間：週五 16:30Z，照原定時間。', 'ETA confirmed: 14:00 UTC.',
+    'Scheduled run #9900 succeeded, 0 errors.', 'Scheduled run #9876 completed, 0 failures.',
+  ]
+  for (const text of routine) expect(handoffPlan({ text }, origin).urgency, text).toBe('can_wait')
+  for (const text of ['網站無法連線', '不能登入', '有風險要回覆', '帳號被盜', 'API unreachable',
+    'customer awaits a reply', 'P0 incident', '15 minutes left until the deadline']) {
+    for (const urgency of [undefined, 'can_wait'])
+      expect(handoffPlan({ text: '排程 #9900 完成，' + text, urgency }, origin).urgency, text).toBe('now')
+  }
+})
+
 test('urgent signals override can_wait anywhere in a handoff, including zero-count lookalikes', () => {
   const at = Date.parse('2026-12-15T03:00:00Z')
   const origin = { source: 'lane', peer: 'trader', key: 'ticket:123' }
