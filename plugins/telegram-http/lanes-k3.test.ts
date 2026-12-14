@@ -18,7 +18,12 @@ const bin = join(dir, 'lane.py')
 writeFileSync(bin, `#!/usr/bin/env python3\nimport sys, json\na = sys.argv[1:]\nopen('${dir}/argv.jsonl', 'a').write(json.dumps({'argv': a, 'mcp': sorted(json.load(open(a[a.index('--mcp-config') + 1]))['mcpServers'].keys())}) + '\\n')\nprint('{"type":"result","subtype":"success","is_error":false,"result":"ok"}')\n`)
 chmodSync(bin, 0o755)
 const restore = L.__setClaudeBin(bin)
-afterAll(() => { L.__setClaudeBin(restore); delete process.env.LANES_WORKER_AGENT_TOOL })
+const originalAgentTool = process.env.LANES_WORKER_AGENT_TOOL
+afterAll(() => {
+  L.__setClaudeBin(restore)
+  if (originalAgentTool === undefined) delete process.env.LANES_WORKER_AGENT_TOOL
+  else process.env.LANES_WORKER_AGENT_TOOL = originalAgentTool
+})
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, deliverToMain: () => {}, authOk: () => false, registryNames: () => ['eve'], sendBot: async () => 1, joeyChatId: () => '1' } as any)
 L.__setMainConnected('mcp-main')
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
