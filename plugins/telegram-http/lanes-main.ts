@@ -1138,10 +1138,10 @@ export function createMain(E: MainEnv) {
     if (prompt) for (const r of unfinished(g, unsettled(g, prompt))) endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')
     return prompt ? requeue(r => r.gen === g.id && r.prompt_id === prompt, 'interrupted', { cut_at: new Date().toISOString(), cut_by: null }) : []
   }
-  // WO-S1: close only items with a successful outbound action before applying
-  // the normal retry rules. The restart notice stores at most ten delivery IDs.
+  // WO-S1: an older daemon could persist a reaction as a receipt. Leave it
+  // eligible for retry even when the cut happens after a daemon reload.
   function unfinished(g: Row, rs: Row[]): Row[] {
-    const answered = rs.filter(r => r.state === 'bound' && r.handled_by)
+    const answered = rs.filter(r => r.state === 'bound' && r.handled_by && r.handled_by !== 'react')
     if (!answered.length) return rs
     const prior = g.answered_cut
     setMain(g, g.state as MainPhase, { answered_cut: {

@@ -26,10 +26,10 @@ L.__noteMcpPid('main', process.pid)
 const hook = (event: string, prompt_id = '', fields = {}) =>
   L.__mainEvent({ event, pid: process.pid, session_id: sid, prompt_id, ...fields })
 let seq = 0
-function add(meta: Record<string, string>) {
+function add(meta: Record<string, string>, body?: string) {
   const id = 'm-' + ++seq, event = 'event-' + seq
   const kind = meta.message_id ? 'joey' : 'peer'
-  const content = 'body-' + id + '!\nsecond line'
+  const content = body ?? 'body-' + id + '!\nsecond line'
   L.__events().open(event, { owner: 'main', class: kind, text: content, from: kind === 'joey' ? 'joey' : 'eve',
     obligations: [{ kind: 'main', level: 'handed', owner: 'main' }] })
   J.write('msg', id, 'queued', { event, kind, via: 'tg', notif: { method: 'notifications/claude/channel', params: { content, meta: { ...meta, did: id } } } })
@@ -46,7 +46,9 @@ test.each([55, 59])('WO-S1 process exit with %i handled items and three unfinish
   const todo = [add({ chat_id: '1', line: 'mail', btcc_msg_id: '800' }), add({ chat_id: '2', message_id: '100' })]
   const answered = [...joey, ...letters]
   await hook('UserPromptSubmit', 'work', { dids: [...answered, ...todo] })
-  L.mainReplied(null, 900, undefined, undefined, '1')
+  L.mainReplied(null, 899, undefined, '一般公告', '1')
+  expect(joey.some(id => J.get('msg', id)?.handled_by)).toBe(false)
+  joey.forEach((_, i) => L.mainReplied(null, 900 + i, 100 + i, '部署完成', '1'))
   letters.forEach((_, i) => L.mailChecked(500 + i, 'main'))
   await hook('PreToolUse', 'work', { tool_name: 'Read' })
   const late = add({ chat_id: '1', message_id: '999' })
@@ -79,26 +81,32 @@ test.each([55, 59])('WO-S1 process exit with %i handled items and three unfinish
   offers.length = 0
 })
 
-test('WO-S1 only successful actions on the matching message, topic or letter survive a session switch', async () => {
+test('WO-S1 only targeted answers and completed mail actions survive a session switch', async () => {
   await hook('SessionStart', '', { source: 'startup' })
-  const answered = [add({ chat_id: '1', message_id: '10' }), add({ chat_id: '1', message_id: '11' }),
-    add({ chat_id: '1', message_id: '12', topic: '17' }), add({ mail_id: '18' }), add({ line: 'mail', btcc_msg_id: '19' })]
-  const pending = [add({ chat_id: '1', message_id: '13' }), add({ chat_id: '2', message_id: '11' }),
+  const answered = [add({ chat_id: '1', message_id: '10' }), add({ chat_id: '1', message_id: '12', topic: '17' }),
+    add({ mail_id: '18' }), add({ line: 'mail', btcc_msg_id: '19' })]
+  const pending = [add({ chat_id: '1', message_id: '11' }), add({ chat_id: '1', message_id: '13' }),
+    add({ chat_id: '1', message_id: '15', topic: '17' }), add({ chat_id: '1', message_id: '16' }), add({ chat_id: '2', message_id: '10' }),
     add({ chat_id: '1', message_id: '14', topic: '20' }), add({ mail_id: '21' }), add({ line: 'call', btcc_msg_id: '19' })]
   await hook('UserPromptSubmit', 'mixed', { dids: [...answered, ...pending] })
-  L.mainReplied(null, 101, '10', undefined, '1')
+  L.mainReplied(null, 101, '10', '價格 1200', '1')
   L.mainChatHandled('1', 'react', 11)
-  L.mainReplied(null, 102, undefined, undefined, '1', 17)
+  L.mainReplied(null, 102, '12', '已上傳', '1', 17)
+  L.mainReplied(null, 103, undefined, '一般公告', '1', 17)
+  L.mainReplied(null, 104, undefined, '一般公告', '1')
+  L.mainReplied(null, 105, '16', undefined, '1')
+  L.mainReplied(null, 106, '16', '稍後回覆', '1')
   L.mainMailHandled(18, 'mailbox_decide')
-  L.mainMailHandled(19, 'mailbox_reply')
-  L.mainReplied(null, null, '13', undefined, '1')
+  L.mainMailHandled(19, 'mailbox_reply', '已完成驗收')
+  L.mainReplied(null, null, '13', '已完成', '1')
+  L.mainMailHandled(21, 'mailbox_reply', '收到，稍後回覆')
   L.mailChecked(21, 'nestor.mail.1')
   await hook('PostToolUse', 'mixed', { tool_name: 'mcp__telegram__react', tool_input: { chat_id: '1', message_id: '13' }, tool_error: true })
   await hook('SessionEnd', '', { reason: 'clear' })
   for (const id of pending) expect(J.get('msg', id)?.state).toBe('queued')
   for (const id of answered) expect(J.get('msg', id)?.reason).toBe('answered_before_cut')
   const clear = await hook('SessionStart', '', { source: 'clear' })
-  expect(clear.additionalContext).toContain('略過 5 則')
+  expect(clear.additionalContext).toContain('略過 4 則')
   expect(clear.additionalContext).toContain('message("mail-18")')
   expect(clear.additionalContext).toContain('message("mail-19")')
   const next = await hook('UserPromptSubmit', 'continue', { dids: pending })
@@ -125,6 +133,55 @@ test('WO-S1 a successful peer answer finishes the only item without waking the n
   await hook('SessionEnd')
 })
 
+test('WO-S1 rate_limit after 🫡 and 收到，開工 re-delivers Joey’s instruction with the interrupted-work notice', async () => {
+  await hook('SessionStart', '', { source: 'startup' })
+  const id = add({ chat_id: '1', message_id: '401' }, '把 X 部署完回報')
+  await hook('UserPromptSubmit', 'deploy', { dids: [id] })
+  await hook('PreToolUse', 'deploy', { tool_name: 'mcp__telegram__react' })
+  L.mainChatHandled('1', 'react', 401)
+  L.mainReplied(null, 402, 401, '收到，開工', '1')
+  await hook('StopFailure', 'deploy', { error: 'rate_limit' })
+  expect(J.get('msg', id)).toMatchObject({ state: 'queued', reason: 'interrupted', cut_by: 'stop_failure:rate_limit' })
+  M.statusChanged(Date.now())
+  await Bun.sleep(0)
+  await M.pump()
+  expect(offers.map(n => n.meta.did)).toEqual([id])
+  expect(offers[0].content).toContain('做到一半被打斷了')
+  expect(offers[0].content).toContain('把 X 部署完回報')
+  await hook('UserPromptSubmit', 'resume', { dids: [id] })
+  await hook('Stop', 'resume', { phase: 'final' })
+  await hook('SessionEnd')
+  offers.length = 0
+})
+
+test('WO-S1 peer receipts leave the quoted request open for its answer, and a thread answer matches only its thread', async () => {
+  await hook('SessionStart', '', { source: 'startup' })
+  function request(req: string, thread: string) {
+    const id = add({ line: 'call', btcc_msg_id: req }), event = J.get('msg', id)!.event
+    L.__events().note(event, { thread })
+    L.__events().add(event, { kind: 'peer', level: 'answer', state: 'handed', owner: 'main', to: 'eve', req })
+    return id
+  }
+  const one = request('501', 'a'), two = request('502', 'a'), other = request('503', 'b')
+  await hook('UserPromptSubmit', 'calls', { dids: [one, two, other] })
+  await L.mainSentTo('eve', null, null, '另外一件事')
+  await L.mainSentTo('eve', 'a', 501, '收到，稍後回覆')
+  await L.mainSentTo('eve', 'b', null, 'on it')
+  for (const id of [one, two, other]) expect(J.get('msg', id)?.handled_by).toBeUndefined()
+  await L.mainSentTo('eve', 'a', 501, '收到，價格 1200')
+  expect(J.get('msg', one)?.handled_by).toBe('send_to_agent')
+  expect(J.get('msg', two)?.handled_by).toBeUndefined()
+  await L.mainSentTo('eve', 'a', null, '第二件已上傳')
+  await hook('SessionEnd')
+  for (const id of [one, two]) expect(J.get('msg', id)?.reason).toBe('answered_before_cut')
+  expect(J.get('msg', other)?.state).toBe('queued')
+  await hook('SessionStart', '', { source: 'resume' })
+  await hook('UserPromptSubmit', 'retry', { dids: [other] })
+  await hook('Stop', 'retry', { phase: 'final' })
+  await hook('SessionEnd')
+  offers.length = 0
+})
+
 test('WO-S2 a failed private file write keeps the handoff open without exposing the body or aborting SessionEnd', async () => {
   await hook('SessionStart', '', { source: 'startup' })
   const id = add({ chat_id: '1', message_id: '601' }), event = J.get('msg', id)!.event
@@ -148,7 +205,7 @@ test('WO-S1 a daemon reload preserves both the one-time notice and the retry for
   await hook('SessionStart', '', { source: 'startup' })
   const handled = add({ chat_id: '1', message_id: '301' }), unfinished = add({ chat_id: '1', message_id: '302' })
   await hook('UserPromptSubmit', 'before', { dids: [handled, unfinished] })
-  L.mainReplied(null, 303, 301, undefined, '1')
+  L.mainReplied(null, 303, 301, '已處理', '1')
   await hook('PreToolUse', 'before', { tool_name: 'Bash' })
   await hook('SessionEnd')
   function reload() {
@@ -173,7 +230,7 @@ test('WO-S1 a daemon reload preserves both the one-time notice and the retry for
   expect((await reload().mainEvent(prompt)).additionalContext ?? '').not.toContain('切斷前已回過')
 })
 
-test('WO-S1 take mode completes the answered claim and cuts only the remaining claim', async () => {
+test('WO-S1 take mode cuts even a legacy reaction receipt and completes only the answer', async () => {
   const journal = new Journal(join(dir, 'take.jsonl')), results: string[] = []
   const receiver = new ItemReceiver({} as TakeMode, {
     blocked: () => false, owns: () => true,
@@ -186,8 +243,8 @@ test('WO-S1 take mode completes the answered claim and cuts only the remaining c
   main.initMain()
   await main.mainEvent({ event: 'SessionStart', pid: 123, session_id: sid, source: 'startup' })
   await main.mainEvent({ event: 'UserPromptSubmit', pid: 123, session_id: sid, prompt_id: 'work' })
-  for (const id of ['answered', 'pending']) journal.write('msg', id, 'bound', { gen: '123', prompt_id: 'work',
-    kind: 'joey', handled_by: id === 'answered' ? 'react' : undefined, onsen_items: [{ onsen_item_id: id, kind: 'message' }] })
+  for (const id of ['answered', 'reacted', 'pending']) journal.write('msg', id, 'bound', { gen: '123', prompt_id: 'work',
+    kind: 'joey', handled_by: id === 'answered' ? 'reply' : id === 'reacted' ? 'react' : undefined, onsen_items: [{ onsen_item_id: id, kind: 'message' }] })
   await main.mainEvent({ event: 'SessionEnd', pid: 123, session_id: sid })
-  expect(results).toEqual(['answered/completed', 'pending/cut'])
+  expect(results).toEqual(['answered/completed', 'reacted/cut', 'pending/cut'])
 })

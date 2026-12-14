@@ -59,7 +59,7 @@ function letter(card?: Record<string, unknown>, from = 'chiron', item = false, t
   const row = { id: String(id), kind: 'mail', mail_id: String(id), from, version: 1, session_id: 'main', payload: {} } as InboxItem
   const ref = itemRef(row)
   L.toMainDirect({ id: event, source: 'mesh', from, thread, text: '請決定 ' + id, meta: {}, ...(item ? { onsen_items: [ref] } : {}), btcc_msg_id: item ? 'log-' + id : String(id),
-    notif: { method: 'notifications/claude/channel', params: { content: '請決定 ' + id, meta: {} } } })
+    notif: { method: 'notifications/claude/channel', params: { content: '請決定 ' + id, meta: { line: 'mail', btcc_msg_id: String(id) } } } })
   const record = () => E.get(event)!.obligations.find((o: any) => o.kind === 'peer')
   return { id, event, record, card, from }
 }
@@ -309,7 +309,14 @@ test('mailbox_reply settles only the original letter on delivery, even when two 
   const one = letter(), two = letter(), t = await turn(one, two)
   expect((await mailbox(one, false)('mailbox_reply', { body: '尚未送達' })).isError).toBe(true)
   expect(one.record().state).toBe('handed')
+  const bound = () => L.__main().items(r => r.event === one.event && r.state === 'bound')[0]
+  await mailbox(one)('mailbox_reply', { body: '收到，稍後回覆' })
+  expect(bound().handled_by).toBeUndefined()
+  expect(one.record().state).toBe('handed')
+  await mailbox(one)('mailbox_reply', { title: '驗收', body: '收到，稍後回覆' })
+  expect(bound().handled_by).toBeUndefined()
   await mailbox(one)('mailbox_reply', { body: '驗收完成' })
+  expect(bound().handled_by).toBe('mailbox_reply')
   expect(one.record()).toMatchObject({ state: 'met', by: 'mailbox_reply', ref: 'mail-' + (one.id + 10000) })
   expect(two.record().state).toBe('handed')
   // Replaying the receipt cannot close the second letter, or record a second delivery.
@@ -318,7 +325,7 @@ test('mailbox_reply settles only the original letter on delivery, even when two 
   expect((await t.stop()).block).toContain('回 chiron')
   await t.end()
   const nextTurn = await turn(two)
-  await L.noteMainOutbound(undefined, undefined, undefined, 'chiron', '好', two.id, true)
+  await L.noteMainOutbound(undefined, undefined, undefined, 'chiron', '第二件也驗收完成', two.id, true)
   expect(two.record().by).toContain('send_to_agent')
   expect((await nextTurn.stop()).block).toBeUndefined()
   await nextTurn.end()

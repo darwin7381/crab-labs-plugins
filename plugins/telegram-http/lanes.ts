@@ -3182,28 +3182,33 @@ function formatHandBack(tok: RunTok, done: string[]): string {
     '── 這一趟做到哪（帳本）──', ...(done.length ? done : ['- （這一趟在帳本裡還沒有紀錄）']),
     ...(used.length ? ['── 這一趟用過的工具 ──', ...used.map(u => `- ${u}`)] : [])].join('\n')
 }
-// WO-S1: record the receipt against the deliveries already bound at this instant.
+function hasAnswerText(text?: string): boolean {
+  return typeof text === 'string' && !!text.trim() && !shortAcknowledgement(text)
+}
+
+// WO-S1: record the answer against the deliveries already bound at this instant.
 // A later pull in the same turn cannot inherit it, even within the same millisecond.
 function markHandled(by: string, matches: (r: Row, meta: Record<string, string>, event?: Row) => boolean): void {
   const g = main?.currentGen()
   const prompt = g?.prompt_id ?? g?.interrupted_prompt
   if (!g || !prompt) return
-  for (const r of journal.pending('msg', r => r.gen === g.id && r.prompt_id === prompt && r.state === 'bound' && !r.handled_by && r.kind !== 'digest')) {
+  for (const r of journal.pending('msg', r => r.gen === g.id && r.prompt_id === prompt && r.state === 'bound' && (!r.handled_by || r.handled_by === 'react') && r.kind !== 'digest')) {
     if (matches(r, r.notif?.params?.meta ?? {}, events.get(r.event)))
       journal.write('msg', r.id, 'bound', { handled_by: by })
   }
 }
 
-export function mainMailHandled(id: number, by: 'mailbox_reply' | 'mailbox_check' | 'mailbox_decide'): void {
-  if (!Number.isSafeInteger(id) || id <= 0) return
+export function mainMailHandled(id: number, by: 'mailbox_reply' | 'mailbox_check' | 'mailbox_decide', text?: string): boolean {
+  if (!Number.isSafeInteger(id) || id <= 0 || (by === 'mailbox_reply' && !hasAnswerText(text))) return false
   markHandled(by, (r, _m, e) => deliveryMailId(r, e) === String(id))
+  return true
 }
 
 /** A mailbox receipt identifies one incoming letter. A lane thread or the current turn can carry several letters from one peer. */
 function meetMailAnswer(mailId: number, peer: string | null | undefined, tool: 'mailbox_reply' | 'mailbox_decide' | 'mailbox_check' | 'reply_agent',
-  ref = String(mailId), fromMain = true): string[] {
+  ref = String(mailId), fromMain = true, text?: string): string[] {
   if (!Number.isSafeInteger(mailId) || mailId <= 0) return []
-  if (fromMain && tool === 'mailbox_reply') mainMailHandled(mailId, tool)
+  if (fromMain && tool === 'mailbox_reply' && !mainMailHandled(mailId, tool, text)) return []
   const by = tool === 'mailbox_check' ? `main (mailbox_check #${mailId})` : tool === 'mailbox_decide' ? 'decision card no_reply' : tool
   const met: string[] = []
   for (const e of journal.pending('event', r => r.state === 'open')) {
@@ -7482,21 +7487,20 @@ export function mainReplyTier(a: { reply_to?: unknown; chat_id?: unknown }): Mai
 }
 // The chat on a mesh notification is the report destination. Only a person's
 // own message (including a handoff of it) belongs to this Telegram conversation.
-export function mainChatHandled(chat: unknown, by: 'reply' | 'react', message?: unknown, topic?: number): void {
+export function mainChatHandled(chat: unknown, by: 'reply' | 'react', message?: unknown, text?: string): void {
+  if (by === 'react' || message == null || message === '' || !hasAnswerText(text)) return
   const target = String(chat ?? D.joeyChatId?.() ?? '')
   if (!target) return
   markHandled(by, (r, m, e) => {
     const tg = e?.tg ?? (r.kind === 'joey' ? m : undefined)
-    if (!tg || String(tg.chat_id) !== target) return false
-    if (message != null && message !== '') return String(tg.message_id) === String(message)
-    return by === 'reply' && topicId(tg.topic) === topic
+    return tg?.message_id != null && String(tg.chat_id) === target && String(tg.message_id) === String(message)
   })
 }
 /** server.ts: the main's Telegram reply went out (messageId; null = it did not): a request against its target events (replyTargets) */
 /** messageId: the Telegram id of its first message; WO-192: `onsen:<id>` for a reply written into Onsen whose Telegram send is still to come (said) */
-export function mainReplied(t: MainTier | null, messageId: number | string | null, replyTo?: unknown, text?: string, chat?: unknown, topic?: number): void {
+export function mainReplied(t: MainTier | null, messageId: number | string | null, replyTo?: unknown, text?: string, chat?: unknown, _topic?: number): void {
   if (D?.role !== 'tg' || !S || !events) return
-  if (messageId != null) mainChatHandled(chat, 'reply', replyTo, topic)
+  if (messageId != null) mainChatHandled(chat, 'reply', replyTo, text)
   // WO-148: mainNewest needs the latest DM even if the daemon restarts before the next lane change.
   if (messageId != null && text?.trim() && (chat == null || !D.joeyChatId || String(chat) === String(D.joeyChatId()))) {
     S.main_reply = { text: clip(text.trim(), 300), at: nowIso() }
@@ -7618,10 +7622,10 @@ function keepPromise(p: { ev: Row; o: Ob }, how: 'thread' | 'reply_to', ref: str
 /** WO-227: a quote identifies a specific request even when the inbox also filled in its thread.
  *  Only a thread reply without a quote answers the peer's batch on that thread. A fresh call
  *  has neither reference. Turn membership controls the journal entry, never the match. */
-export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, _text?: string, ref = '', delivered = true,
+export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true,
   options: { quoteOnly?: boolean } = {}): Promise<string[]> {
   const rt = String(replyTo ?? '').trim()
-  if (!events || options.quoteOnly || (!rt && !thread)) return []
+  if (!events || options.quoteOnly || (!rt && !thread) || !hasAnswerText(text)) return []
   const peer = to.toLowerCase()
   const eventId = rt.startsWith('m-') ? journal.get('msg', rt)?.event : rt
   const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
@@ -10526,10 +10530,10 @@ export async function routeRemote(ev: InEvent): Promise<Decision | null> {
 }
 /** inbox role: tell the tg daemon about a mesh send made by the main (send_to_agent). */
 export async function noteMainOutbound(msgId: number | undefined, thread: string | undefined, hop: number | undefined,
-  to?: string, text?: string, replyTo?: number | string, delivered = true, o: { line?: Line; ref?: string; quoteOnly?: boolean; noReply?: boolean; callId?: string } = {}): Promise<void> {
+  to?: string, text?: string, replyTo?: number | string, delivered = true, o: { line?: Line; ref?: string; replyBody?: string; quoteOnly?: boolean; noReply?: boolean; callId?: string } = {}): Promise<void> {
   if (msgId == null && !o.ref && !delivered) return
   await peerCall(TG_PORT, '/lanes/outbound', 'POST', { msgId: msgId ?? o.ref ?? null, owner: 'main', thread: thread ?? null, hop: hop ?? null, to: to ?? null, text: (text ?? '').slice(0, 400),
-    reply_to: replyTo ?? null, delivered, line: o.line ?? 'call', ...(o.quoteOnly ? { quote_only: true } : {}), ...(o.noReply ? { no_reply: true } : {}),
+    reply_body: o.replyBody?.slice(0, 400), reply_to: replyTo ?? null, delivered, line: o.line ?? 'call', ...(o.quoteOnly ? { quote_only: true } : {}), ...(o.noReply ? { no_reply: true } : {}),
     ...(text && asksForNoReply(text) ? { asked_no_reply: true } : {}), ...(o.callId ? { callId: o.callId } : {}) })
 }
 /** inbox role, WO-127 (item 6): the main checked mail #id off itself (its mailbox_check went through): a card it did not answer is closed */
@@ -10788,7 +10792,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
         // File a new commitment on the request this send answered, falling back to the turn's first event.
         const turnEv = b.quote_only ? undefined : mainTurn()?.events[0]?.id
         const answered = mailReply
-          ? Promise.resolve(b.delivered === true ? meetMailAnswer(Number(b.reply_to), String(b.to), 'mailbox_reply', ref) : [])
+          ? Promise.resolve(b.delivered === true ? meetMailAnswer(Number(b.reply_to), String(b.to), 'mailbox_reply', ref, true, b.reply_body ?? b.text) : [])
           : mainSentTo(String(b.to), b.thread ?? null, b.reply_to ?? null, String(b.text), ref, b.delivered !== false, { quoteOnly: b.quote_only === true })
         void answered.then(met => mainCommitmentCheck({ msgId: b.msgId, to: String(b.to), text: String(b.text), thread: where, ev: met[0] ?? turnEv }))
       }

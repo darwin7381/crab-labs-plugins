@@ -11,8 +11,8 @@ export function shortAcknowledgement(text: string): boolean {
   // NFKC folds ～ to ~, a symbol outside the punctuation category.
   const words = text.normalize('NFKC').replace(/[\s~\p{P}\uFE0F\p{Emoji_Modifier}]/gu, '')
   if (!words || [...words].length > 12) return false
-  const receipt = words.replace(/我?(?:(?:晚點|稍後)(?:再?(?:給你|回你|回覆你?))?|稍等|處理中|看一下)$/u, '')
-  return /^(?:已?收到了?|收訖|好[的喔哦啊呀]?|了解了?|瞭解了?|知道了|明白了?|謝謝你?|多謝|感謝你?|ok(?:ay)?|ack(?:nowledged)?|gotit|noted|onit|willdo|roger|thanks|thankyou|thx|[👍👌🙏🫡✅])+$/iu.test(receipt)
+  const receipt = words.replace(/我?(?:(?:晚點|稍後)(?:再?(?:給你|回你|回覆你?))?|稍等|開工|處理中|看一下)$/u, '')
+  return !receipt || /^(?:已?收到了?|收訖|好[的喔哦啊呀]?|了解了?|瞭解了?|知道了|明白了?|謝謝你?|多謝|感謝你?|ok(?:ay)?|ack(?:nowledged)?|gotit|noted|onit|willdo|roger|thanks|thankyou|thx|[👍👌🙏🫡✅])+$/iu.test(receipt)
 }
 
 /** Look for an instruction about this message, outside quoted material. */

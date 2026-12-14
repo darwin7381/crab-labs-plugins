@@ -54,7 +54,9 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
     const r = await btccMail(method, path, body, false, to)
     if (r.status === 200 && to && typeof r.json?.id === 'number')
       await Lanes.noteMainOutbound(undefined, undefined, undefined, to, text, reply ? reply[1] : undefined, r.json.stored === true || r.json.delivered === true,
-        { line: 'mail', ref: `mail-${r.json.id}`, noReply: b.no_reply === true || !!reply })
+        // Keep the title in the ledger, but classify an acknowledgement by its body alone.
+        { line: 'mail', ref: `mail-${r.json.id}`, noReply: b.no_reply === true || !!reply,
+          ...(reply && b.title ? { replyBody: String(b.body ?? '') } : {}) })
     return r
   }
 }
