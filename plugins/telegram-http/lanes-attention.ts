@@ -5,7 +5,7 @@ import type { Row } from './lanes-state.ts'
 
 export type Handoff = {
   urgency: 'now' | 'can_wait'
-  interruptCountdown?: true
+  interruptCountdown?: boolean
   at: number
   deadline?: number
   peer: string
@@ -35,17 +35,19 @@ export function wakeCounts(times: number[], now: number): WakeCounts {
 const label = (s: unknown) => typeof s === 'string' ? s.trim().replace(/\s+/g, ' ') : ''
 type Origin = {
   peer: string; source: string; key: string
-  kind?: string; line?: string; status?: string; failed?: boolean; waiting?: boolean
+  kind?: string; line?: string; noReply?: boolean; status?: string; failed?: boolean; waiting?: boolean
   deadline?: string; deadlines?: (string | undefined)[]; express?: boolean
 }
 
 // Only the router supplies these facts. The lane's source label is for display.
-export const countdownInterrupts = new Set([
+export const personOrHalt = new Set([
   'human', 'guest', 'person_message', 'person_edit', 'joey', 'joey_tg', 'joey_edit', 'joey_form', 'telegram',
-  'alert', 'critical', 'alert-critical', 'alert-info', 'mesh-alert', 'mesh-alert-critical', 'mesh-alert-info',
-  'halt', 'halted', 'stop', 'stopped', 'wd_stall', 'wd_down', 'failure', 'failed', 'stuck', 'timeout',
+  'halt', 'halted', 'stop', 'stopped', 'wd_stall', 'wd_down',
 ])
-const immediateKinds = new Set([...countdownInterrupts, 'peer_call', 'mesh-peer-call', 'call'])
+export const alertKinds = new Set(['alert', 'critical', 'alert-critical', 'alert-info', 'mesh-alert', 'mesh-alert-critical', 'mesh-alert-info'])
+export const callKinds = new Set(['peer_call', 'mesh-peer-call', 'call'])
+export const handoffSignals = new Set([...personOrHalt, ...alertKinds, 'failure', 'failed', 'stuck', 'timeout'])
+const immediateKinds = new Set([...handoffSignals, ...callKinds])
 const scheduled = new Set(['scheduled', 'schedule', 'mesh-scheduled'])
 const mail = new Set(['mail', 'peer_mail', 'mesh-peer-mail'])
 const failed = new Set(['failed', 'stuck', 'timeout'])
@@ -72,9 +74,12 @@ export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = 
   const deadline = Math.min(...[due, ...dates].filter(Number.isFinite))
   const express = origin.express || text.includes('【特急】')
   const urgency = express || deadline <= at + HOUR ? 'now' : priority(choice, origin)
-  // Preserve the original signal across a lane summary, reassignment and journal replay.
-  const interrupt = express || countdownInterrupts.has(origin.kind ?? '') || origin.failed || failed.has(origin.status ?? '')
-  return { at, urgency, ...(interrupt && { interruptCountdown: true as const }),
+  // Keep normal handoff priority outside a countdown. A routine alert or notice
+  // can be promoted by that policy even when its original line must wait here.
+  const kind = origin.kind ?? ''
+  const routine = alertKinds.has(kind) ? origin.line === 'mail' || origin.line === 'feed' : origin.noReply
+  const hold = choice === 'can_wait' && routine && !express && !personOrHalt.has(kind)
+  return { at, urgency, interruptCountdown: urgency === 'now' && !hold,
     ...(Number.isFinite(deadline) ? { deadline } : {}),
     peer: (label(args.peer) || origin.peer).toLowerCase(), key: label(args.key) || origin.key,
     source: label(args.source) || origin.source }

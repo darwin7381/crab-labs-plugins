@@ -23,7 +23,7 @@
  */
 import { warnSend } from './outbound-log.ts'
 import { isObservationTime } from './onsen-agent-rows.ts'
-import { COUNTDOWN_TOOL, countdownEnabled, countdownJob, countdownLine, parseCountdown } from './lanes-countdown.ts'
+import { COUNTDOWN_MAX_MINUTES, COUNTDOWN_TOOL, countdownEnabled, countdownJob, countdownLine, parseCountdown } from './lanes-countdown.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
 import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
@@ -70,7 +70,7 @@ import { asksForNoReply, asksForResponse, peerReply, replyReason, shortAcknowled
 import { FLEET_TOOLS, PEER_GUARD, MAIL_KEY, mailKeyError, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, isReplyRef, type CallReply, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
-import { canWait, countdownInterrupts, handoffPlan, idleDelay, waitForStop, waitLimit, wakeLine, type Handoff } from './lanes-attention.ts'
+import { canWait, handoffPlan, handoffSignals, idleDelay, waitForStop, waitLimit, wakeLine, type Handoff } from './lanes-attention.ts'
 import { createHash, randomBytes, randomUUID } from 'crypto'
 import {
   appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync,
@@ -3284,7 +3284,6 @@ function toMain(ev: InEvent, d: InboundDecision, opt: { owesOnlyMain?: boolean }
     obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : handedObligations(ev, cls))] })
   return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice || ev.item_kind === 'peer_cancel' ? 'tg' : 'inbox', event: ev.id,
     fields: { source_kind: wakeItemOf(ev, routerCfg()).kind, from: ev.from,
-      ...((ev.from_kind || countdownInterrupts.has(ev.item_kind ?? '') && !isNonPersonKind(ev.meta?.from_kind)) && { interruptCountdown: true }),
       ...(d.wake_at != null ? { wake_at: d.wake_at } : {}),
       ...(ev.queue_sender && !ev.onsen_items?.length ? { queue_sender: ev.queue_sender } : {}),
       ...(ev.person_message_ids?.length ? { person_message_ids: ev.person_message_ids } : {}), ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}) }, ...(d.batch ? { batched: true } : {}) })   // WO-164: batched
@@ -6956,6 +6955,9 @@ export async function callForReply(to: string, replyTo: unknown): Promise<string
 }
 /** what the router marked on an event, as fields of its record (PL1) */
 const evFields = (ev: InEvent): Record<string, unknown> => ({ ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}), ...(ev.flags?.length ? { flags: [...new Set(ev.flags)] } : {}), ...(ev.claim ? { claim: ev.claim } : {}),
+  // Preserve the original tier and sender even when a summary replaces the channel text.
+  ...(ev.line && { line: ev.line }), ...(ev.item_kind && { item_kind: ev.item_kind }), ...(ev.from_kind && { from_kind: ev.from_kind }),
+  ...((ev.ledger_text ?? ev.text)?.includes('【特急】') && { express: true }),
   ...(peerMail(ev) && !ev.wake && ev.btcc_msg_id ? { mail_id: ev.onsen_items?.[0]?.mail_id ?? ev.btcc_msg_id } : {}),
   ...(ev.mail_timing?.body_deadline ? { body_deadline: ev.mail_timing.body_deadline } : {}),
   ...(ev.call_id && !ev.answers_call ? { call_id: ev.call_id } : {}),
@@ -7121,7 +7123,7 @@ function laneHandoffPlan(tok: RunTok, lane: Lane, args: Record<string, unknown>)
     incoming?.item_kind === 'scheduled' || ref?.kind === 'schedule'
   const call = event?.call?.kind === 'peer_call' || refs.some(r => r.kind === 'call') ||
     bound.some(ev => ev.item_kind === 'peer_call' || ev !== incoming && ev.line === 'call' && ev.item_kind !== 'scheduled')
-  const safety = bound.find(ev => countdownInterrupts.has(ev.item_kind ?? ''))?.item_kind
+  const safety = bound.find(ev => handoffSignals.has(ev.item_kind ?? ''))?.item_kind
   const kind = byPerson ? 'human' : alert ? 'alert' : safety ? safety : call ? 'call' : scheduled ? 'scheduled'
     : incoming?.wake === 'mail' ? 'mail_ring' : incoming?.item_kind ?? ref?.kind ?? tok.trigger
   const deadlines = [event?.body_deadline?.at, ...opened.map(m => m.deadline), ...refs.map(r => r.deadline)]
@@ -7136,6 +7138,7 @@ function laneHandoffPlan(tok: RunTok, lane: Lane, args: Record<string, unknown>)
   }
   return handoffPlan(args, {
     kind, line: incoming?.wake ? undefined : incoming?.line,
+    noReply: incoming?.no_reply || incoming?.meta?.no_reply === 'true',
     // The lane's receipt describes its own work. Only the scheduler can supply run_status.
     status: incoming?.run_status ?? event?.run_status,
     failed: event?.outcome === 'failed' || work?.stuckRestart,
@@ -10011,14 +10014,14 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
     case 'countdown': {
       if (!countdownEnabled(D.agent)) return 'countdown refused: disabled for this member'
       const c = parseCountdown(a ?? {})
-      if (!c) return 'countdown refused: use minutes=1..120 or until=HH:MM (Taipei, within 120 minutes), and a public waiting_for (1..80 characters). Use minutes=0 to end early.'
+      if (!c) return `countdown refused: use positive whole minutes or until=HH:MM (Taipei), capped at ${COUNTDOWN_MAX_MINUTES} minutes, and a public waiting_for (1..80 characters). Use minutes=0 to end early.`
       if (c === 'end') return main.endCountdown() ? '倒數提前結束，等候中的訊息一起交給你。' : '目前沒有倒數。'
       if (main.countdown()) return 'countdown refused: already waiting. Use minutes=0 to end early.'
       const content = `倒數到了：在等 ${c.waiting_for}`
       const meta = { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'countdown', no_reply: 'true' }
       oweMain('countdown-' + shortId(), 'carry', { method: 'notifications/claude/channel', params: { content, meta } },
         { cls: 'followup', from: 'lanes', text: countdownLine(c), fields: { countdown: c } })
-      return countdownLine(c) + '。現在結束這一輪，不要在前景等待。到時會叫醒你，期間收到人的訊息或警報請照常處理，倒數會繼續。'
+      return countdownLine(c) + '。現在結束這一輪，不要在前景等待。到時會叫醒你，期間請照常處理人的訊息、【特急】、所有 Call、call/page 級警報、停機與 now 交接，倒數會繼續。'
     }
     case 'receipt': return mainReceipt(a)
     case 'handoff_done': {

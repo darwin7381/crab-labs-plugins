@@ -20,8 +20,8 @@
  *     pull into a turn) and keeps the turn's edges. Held items stay queued and are offered the moment the record turns idle.
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
-import { countdownEnabled, type Countdown } from './lanes-countdown.ts'
-import { canWait, countdownInterrupts, idleDelay, renderGroups, sameMatter, waitForStop, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
+import { COUNTDOWN_MAX_MINUTES, countdownEnabled, type Countdown } from './lanes-countdown.ts'
+import { alertKinds, callKinds, canWait, idleDelay, personOrHalt, renderGroups, sameMatter, waitForStop, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Journal, Row } from './lanes-state.ts'
@@ -480,6 +480,9 @@ export function createMain(E: MainEnv) {
     if (timer) clearTimeout(timer)
     alarm = row
     if (!row) return
+    // A journal written before the cap changed can still have a longer wait.
+    const limit = row.countdown.start + COUNTDOWN_MAX_MINUTES * 60_000
+    if (row.countdown.until > limit) J().write('msg', row.id, 'queued', { countdown: { ...row.countdown, until: limit } })
     const delay = row.countdown.until - Date.now()
     if (delay > 0) {
       timer = setTimeout(() => void pump('own'), delay)
@@ -505,11 +508,22 @@ export function createMain(E: MainEnv) {
     const person = (kind: unknown) => kind === 'guest' || kind === 'human'
     const refs: ItemRef[] = r.onsen_items ?? []
     const program = isNonPersonKind(meta.from_kind) || refs.some(ref => ref.kind === 'message' && isNonPersonKind(ref.from_kind))
-    return r.interruptCountdown || r.attention?.interruptCountdown || r.kind === 'alert' || r.kind === 'joey' && !program
-      || person(meta.from_kind) || person(r.queue_sender?.from_kind)
-      || [r.source_kind, meta.kind, event?.class, event?.call?.kind].some(k => countdownInterrupts.has(k) && !(program && k.startsWith('joey')))
-      || refs.some(ref => personMessage(ref) || person(ref.from_kind) || countdownInterrupts.has(ref.kind))
-      || contentOf(r).includes('【特急】') || event?.text?.includes('【特急】')
+    const kinds = [r.kind, event?.item_kind, meta.kind, event?.class, event?.call?.kind, ...refs.map(ref => ref.kind)]
+    if (person(event?.from_kind) || person(meta.from_kind) || person(r.queue_sender?.from_kind)
+        || refs.some(ref => personMessage(ref) || person(ref.from_kind))
+        || [...kinds, r.source_kind].some(k => personOrHalt.has(k) && !(program && k.startsWith('joey')))) return true
+    if (event?.express || contentOf(r).includes('【特急】') || event?.text?.includes('【特急】')
+        || privateNotices.get(r.event)?.includes('【特急】')) return true
+    if (r.attention) return r.attention.interruptCountdown ?? (r.attention.urgency === 'now')
+
+    // The router normalizes page to call. Prefer the actual line and Item over
+    // the inferred peer_call used for legacy pushes and program messages.
+    const line = event?.line ?? meta.line ?? meta.tier
+    if (line === 'mail' || line === 'feed' || kinds.includes('mail') || kinds.includes('peer_mail') || kinds.includes('feed')) return false
+    if (r.interruptCountdown || kinds.some(k => alertKinds.has(k)) || r.source_kind === 'alert') return true
+    if (event?.no_reply || meta.no_reply === 'true' || kinds.includes('board') || r.source_kind === 'board') return false
+    return line === 'call' || line === 'page' || kinds.some(k => callKinds.has(k))
+      || (!event?.item_kind && !refs.length && !program && callKinds.has(r.source_kind))
   }
   const heldForCountdown = (r: Row, now = Date.now()) => !!countdown(now) && (r === alarm || !interruptsCountdown(r))
   /** queue an item for the main. `target` = only the gen with this session id may take it (a renew brief is for the new main). */
@@ -2113,7 +2127,7 @@ export function notMainContext(agent: string, reasons: string): string {
 export function mainContext(agent: string, sid: string): string {
   return [
     `[lanes] 你是 ${agent} 的主線（session ${sid} 已登記）。以下是主線專用規則，車道不適用：`,
-    ...(countdownEnabled(agent) ? ['- 要等里程碑時用 countdown(minutes=8, waiting_for="公開的原因") 或 until="HH:MM"（台北，最長 120 分鐘）後結束回合，不要在前景 sleep。人的訊息、【特急】、警報和停機照常進來，其他訊息到時一起交給你。countdown(minutes=0) 提前結束。'] : []),
+    ...(countdownEnabled(agent) ? [`- 要等里程碑時用 countdown(minutes=8, waiting_for="公開的原因") 或 until="HH:MM"（台北，最長 ${COUNTDOWN_MAX_MINUTES} 分鐘，超過自動縮短）後結束回合，不要在前景 sleep。人的訊息、【特急】、所有 Call、call/page 級警報、停機與 now 交接照常進來，其他訊息到時一起交給你。countdown(minutes=0) 提前結束。`] : []),
     '- Joey 的訊息與分流到主線的 mesh 訊息只會送到你這裡。排程、警報、別的 agent 的呼叫由反射線（headless 車道）處理；你的信箱由讀信線讀：「讀信箱」提醒不會再送到你這裡。'
       // the mailbox sentences: Chiron's wording (mail #10869, after WO-124: a lane's read shows as 車道讀過, the deadline watches the main)
       + '要你決定或動手的信，讀信線會整理好交給你（對方要什麼、期限、關鍵事實、它的建議）；信還在你的信箱，清單上標「車道讀過」。照交接就能決定的，做完用 mailbox_check 勾掉，不必為了已讀再打開；要看原文才用 mailbox_open。你沒接手也沒勾的信，到期會通知寄件人。'

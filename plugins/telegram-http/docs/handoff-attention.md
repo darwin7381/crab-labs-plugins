@@ -28,12 +28,13 @@ The oldest eligible routine handoff opens the idle batch. Later arrivals do not 
 
 ## Waiting for a milestone
 
-The registered main can call `countdown(minutes=8, waiting_for="KOT milestone")` and **end its turn**. Use a short public label (1–80 characters). The pin and detailed `watch` show 「倒數中・到 00:04・在等：KOT milestone」 through the existing Onsen job rows (`rows.job`).
+The registered main can call `countdown(minutes=8, waiting_for="KOT milestone")` and **end its turn**. Use a short public label (1–80 characters). The pin and detailed `watch` show 「倒數中・到 00:04・在等：KOT milestone（最長 15 分鐘）」 through the existing Onsen job rows (`rows.job`).
 
-- Choose **1–120 whole minutes** or `until="HH:MM"` for the next occurrence in Taipei within 120 minutes. Only one countdown can run at a time.
-- People including Joey and guests, 【特急】, alerts and halts still come through immediately. Respond normally and end the turn again. The deadline stays fixed across turns and daemon restarts.
-- The daemon delivers 「倒數到了：在等 KOT milestone」 even if nothing arrived. Other messages queued for the main ride that wake, including routine handoffs and ordinary agent calls. If a turn is running they reach it at the next delivery boundary. Each item keeps its own receipt and report duty. Existing notices to Joey still apply.
-- Call `countdown(minutes=0)` to end early and receive the queued work now.
+- Give a positive whole number of minutes or `until="HH:MM"` for the next occurrence in Taipei. **Both forms cap the wait at 15 minutes.** For example, starting at 23:56, a request for 30 minutes or for 00:26 wakes the main at 00:11.
+- Messages from any person, including Joey and guests, anything marked 【特急】, every Call (`line=call`), call/page alerts, halts and `now` handoffs reach the main immediately. Respond normally and end the turn again. The deadline stays fixed across turns and daemon restarts.
+- Mail, feed, mail/feed alerts, `no_reply` notices, `can_wait` handoffs, watch results and board notices arrive together with 「倒數到了：在等 KOT milestone」. A busy main receives the batch at its next delivery boundary. An empty countdown still wakes the main.
+- Only delivery to the main waits. Joey sees the same chat messages at the same times. Every held item keeps its own receipt and Joey-report duties.
+- Only one countdown can run at a time. Call `countdown(minutes=0)` to end early and receive the queued work now.
 
 `LANES_COUNTDOWN` is a comma-separated member list. The initial list is `nestor` alone. Set it to an empty string to disable new countdowns.
 
