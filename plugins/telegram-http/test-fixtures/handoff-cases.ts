@@ -40,6 +40,7 @@ export const urgentHandoffs = [
     '對方等你回覆', 'Joey 剛在群組問進度', '#200000 Atlas 要排程',
   ].map(text => ['peer', text] as const),
   ['peer_call', '報表已交件'], ['call', '時間確認 16:30'], ['alert', 'routine result'],
+  ['joey', '好'], ['telegram', '收到'],
 ] as const
 
 // The clock is 03:00 UTC for the decision. Each lane explicitly asks to wait.

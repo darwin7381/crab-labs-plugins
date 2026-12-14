@@ -566,6 +566,38 @@ test('a pull lane hands Joey’s Telegram acknowledgement to the next tool bound
   await hook('Stop', { prompt_id, phase: 'final' })
 })
 
+test('an explicit wait expires at the next tool boundary without pulling younger work or sending a false notice', async () => {
+  const prompt_id = randomUUID()
+  await hook('UserPromptSubmit', { prompt_id, dids: [] })
+  const clock = Date.now
+  let now = clock()
+  const before = pushes.length
+  const hand = async (text: string) => {
+    const tok = laneDelivery(peerMessage(String(++next), '收到', { line: 'mail' }))
+    await L.callLaneTool(tok, 'handoff_main', { text, urgency: 'can_wait' })
+  }
+  const tool = async () => (await hook('PostToolUse', { prompt_id, tool_name: 'Read' })).additionalContext ?? ''
+  try {
+    Date.now = () => now
+    await hand('報表已交付：/tmp/first.csv')
+    now += 15 * 60_000 - 1
+    expect(await tool()).not.toContain('first.csv')
+    await hand('報表已交付：/tmp/second.csv')
+    now += 30_000
+    L.dueTick(now)
+    const mid = await tool()
+    expect(mid).toContain('first.csv')
+    expect(mid).not.toContain('second.csv')
+    expect(pushes.length).toBe(before)
+    expect((await hook('Stop', { prompt_id })).block).toContain('second.csv')
+    expect((await hook('Stop', { prompt_id, stop_hook_active: true })).block).toContain('回 Joey 一句')
+    L.mainReplied(null, ++next)
+  } finally {
+    Date.now = clock
+    await hook('Stop', { prompt_id, phase: 'final' })
+  }
+})
+
 test('unrelated handoffs from the same lane thread remain separate at Stop', async () => {
   const prompt_id = randomUUID()
   await hook('UserPromptSubmit', { prompt_id, dids: [] })

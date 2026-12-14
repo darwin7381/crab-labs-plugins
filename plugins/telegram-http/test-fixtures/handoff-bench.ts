@@ -1,12 +1,13 @@
 // Run from a connector checkout with Bun. Optionally pass another telegram-http
 // directory to drive exactly the same hooks against the pre-release implementation.
-import { urgentHandoffs } from './handoff-cases.ts'
+import { deliveries, sameKey, updates, urgentDespiteWait, urgentHandoffs } from './handoff-cases.ts'
 import assert from 'node:assert/strict'
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
+const comparing = !!process.argv[2]
 const plugin = resolve(process.argv[2] || join(import.meta.dir, '..'))
 const root = mkdtempSync(join(tmpdir(), 'handoffs-'))
 const sid = randomUUID()
@@ -38,25 +39,29 @@ try {
   const pending: string[] = []
   const hand = async (key: string, source: string, urgency?: string, deadline?: string, trigger = 'peer', text = key + ' ' + source) => {
     const id = 'ev-' + ++number
-    E.open(id, { class: 'peer', owner: lane, lane, from: 'trader', text, obligations: [] })
-    const result = await L.callLaneTool({ lane, runId: 'run-' + number, evId: id, cls: 'peer', trigger, closers: [] } as any,
+    const cls = trigger === 'joey' || trigger === 'telegram' ? 'joey' : trigger === 'scheduled' ? 'scheduled' : 'peer'
+    E.open(id, { class: cls, owner: lane, lane, from: cls === 'joey' ? 'Joey' : 'trader', text, obligations: [] })
+    const result = await L.callLaneTool({ lane, runId: 'run-' + number, evId: id, cls, trigger, closers: [] } as any,
       'handoff_main', { text, peer: 'trader', source, key, ...(urgency && { urgency }), deadline })
     assert.match(result, /handed to the main/)
     pending.push(id)
     await M.pump()
   }
   let checked = 0, reports = 0, used = 0
-  const report = async () => {
-    const check = await hook('Stop')
-    assert.match(check.block ?? '', /回 Joey 一句/)
-    for (const id of pending) {
-      assert(check.block?.includes('#' + id + ' '), 'Stop missing ' + id)
-      assert(E.mainObs(id).some(o => o.kind === 'joey'))
+  const report = async (deliveredAtStop = false) => {
+    const check = await hook('Stop', { stop_hook_active: deliveredAtStop })
+    for (const id of pending) assert(E.mainObs(id).some(o => o.kind === 'joey'))
+    if (!comparing || check.block) {
+      assert.match(check.block ?? '', /回 Joey 一句/)
+      for (const id of pending) assert(check.block?.includes('#' + id + ' '), 'Stop missing ' + id)
+      checked += pending.length
+      reports++
     }
-    checked += pending.length
-    L.mainReplied(null, ++reports)
+    // Clear the turn even on a comparison build that missed the reminder.
+    // Count only replies prompted by a real Stop check.
+    L.mainReplied(null, 1000 + turn)
     for (const id of pending.splice(0)) assert.equal(E.mainObs(id).length, 0)
-    assert.equal((await hook('Stop')).block, undefined)
+    assert.equal((await hook('Stop', { stop_hook_active: true })).block, undefined)
     await hook('Stop', { phase: 'final' })
   }
   const drain = async () => {
@@ -79,33 +84,27 @@ try {
     assert.equal(pending.length, 0)
     rows.push({ name, wakes: offers.length - before[0]!, midturn, checked: checked - before[1]!, reports: reports - before[2]! })
   }
-  await scenario('routine', async () => {
-    for (let i = 0; i < 10; i++) {
-      await hand('delivery-' + i, '例行交件', 'can_wait')
+  for (const [name, texts] of [['deliveries', deliveries], ['updates', updates]] as const) {
+    await scenario(name, async () => {
+      for (const [i, text] of texts.entries()) {
+        const kind = /^(排程|例行檢查|Scheduled)/.test(text) ? 'scheduled' : 'peer'
+        await hand(name + '-' + i, kind, undefined, undefined, kind, text)
+        await drain()
+        now += minute / 2
+      }
       await drain()
-      now += minute / 2
-    }
-    await drain()
-    return 0
-  })
-  await scenario('routine-omitted', async () => {
-    for (let i = 0; i < 10; i++) {
-      await hand('delivery-' + i, '例行交件', undefined, undefined, 'peer', '例行交件')
-      await drain()
-      now += minute / 2
-    }
-    await drain()
-    return 0
-  })
+      return 0
+    })
+  }
   await scenario('same-key', async () => {
-    for (const source of ['report', 'summary', 'ETA']) {
-      await hand('change-12183', source, 'can_wait')
+    for (const [source, text] of sameKey) {
+      await hand('change-12183', source, undefined, undefined, 'peer', text)
       await drain()
       now += minute
     }
     now += 2 * minute
     await drain()
-    if (M.handoffWakes) assert.match(offers.at(-1).content, /來源：report、summary、ETA/)
+    if (!comparing) assert.match(offers.at(-1).content, /來源：report、summary、ETA/)
     return 0
   })
   await scenario('same-key-now', async () => {
@@ -130,40 +129,47 @@ try {
     await report()
     return 1
   })
-  for (const [kind, text] of urgentHandoffs) await scenario(kind + ' ' + text, async () => {
-    turn++
-    await hook('UserPromptSubmit', { dids: [] })
-    await hand('urgent-' + turn, 'lane', undefined, undefined, kind, text)
-    const mid = await hook('PostToolUse', { tool_name: 'Read' })
-    assert(mid.additionalContext?.includes(text), kind + ' waited: ' + text)
-    await report()
-    return 1
-  })
+  for (const [urgency, cases] of [[undefined, urgentHandoffs], ['can_wait', urgentDespiteWait]] as const) {
+    for (const [kind, text] of cases) await scenario((urgency ? urgency + ' ' : '') + kind + ' ' + text, async () => {
+      if (text.includes('03:30Z')) {
+        const tomorrow = new Date(now + 24 * 60 * minute)
+        now = tomorrow.setUTCHours(3, 0, 0, 0)
+      }
+      turn++
+      await hook('UserPromptSubmit', { dids: [] })
+      await hand('urgent-' + turn, 'lane', urgency, undefined, kind, text)
+      const mid = await hook('PostToolUse', { tool_name: 'Read' })
+      const arrived = !!mid.additionalContext?.includes(text)
+      if (!arrived) assert((await hook('Stop')).block?.includes(text), kind + ' lost: ' + text)
+      await report(!arrived)
+      return Number(arrived)
+    })
+  }
   await scenario('busy-45m', async () => {
     turn++
     await hook('UserPromptSubmit', { dids: [] })
-    await hand('busy-45m', '例行交件', 'can_wait')
-    if (!M.handoffWakes) {
-      assert((await hook('PostToolUse', { tool_name: 'Read' })).additionalContext?.includes('busy-45m'))
-      await report()
-      return 1
-    }
+    // Both versions recognize this result, isolating the busy limit.
+    const text = '排程作業已完成，0 次失敗，沒有異常。'
+    await hand('busy-45m', 'scheduler', undefined, undefined, 'scheduled', text)
     const start = now
-    for (const elapsed of [11 * minute, 15 * minute - 1, 15 * minute, 45 * minute]) {
+    let midturn = 0
+    for (const elapsed of [0, 11 * minute, 15 * minute - 1, 15 * minute, 45 * minute]) {
       now = start + elapsed
       L.dueTick(now)
       assert.equal(pushes.length, 0, pushes.join('\n'))
       const mid = await hook('PostToolUse', { tool_name: 'Read' })
-      assert.equal(!!mid.additionalContext?.includes('busy-45m'), elapsed === 15 * minute, 'delivery at ' + elapsed)
+      const arrived = !!mid.additionalContext?.includes(text)
+      if (!comparing) assert.equal(arrived, elapsed === 15 * minute, 'delivery at ' + elapsed)
+      if (arrived) midturn++
     }
-    await report()
+    if (!midturn) assert((await hook('Stop')).block?.includes(text))
+    await report(!midturn)
     L.dueTick(now + 10 * minute)
     assert.equal(pushes.length, 0, pushes.join('\n'))
-    return 1
+    return midturn
   })
   if (M.handoffWakes) {
-    // One prior reply cannot pay for a later handoff. Even an expired idle timer
-    // does not expose a routine result in the middle of the turn.
+    // The deadline can promote a handoff before the busy limit. A prior reply cannot pay for it.
     turn++
     await hook('UserPromptSubmit', { dids: [] })
     L.mainReplied(null, 900)
@@ -174,7 +180,7 @@ try {
     assert.match(mid, /near 快到期/)
     assert(!mid.includes('routine-hidden'))
     assert.match((await hook('Stop')).block ?? '', /routine-hidden/)
-    await report()
+    await report(true)
     // Three real wakes switch on the longer delay. A new stop is still immediate.
     for (let i = 0; i < 3; i++) { await hand('bad-' + i, 'failure', 'now'); await drain() }
     assert.equal(M.handoffWakes().last_10m, 3)
@@ -188,7 +194,7 @@ try {
     turn++
     await hook('UserPromptSubmit', { dids: [offers[used++].meta.did] })
     assert.match((await hook('Stop')).block ?? '', /later routine/)
-    await report()
+    await report(true)
     assert.equal(M.handoffWakes().last_10m, 4)
     await hand('budget', 'delivery', 'can_wait')
     now += 15 * minute - 1
@@ -225,7 +231,7 @@ try {
     await correct('final reading')
     assert(!(await hook('PostToolUse', { tool_name: 'Read' })).additionalContext?.includes('final reading'))
     assert.match((await hook('Stop')).block ?? '', /final reading/)
-    await report()
+    await report(true)
   }
   console.log(JSON.stringify(rows))
 } finally {

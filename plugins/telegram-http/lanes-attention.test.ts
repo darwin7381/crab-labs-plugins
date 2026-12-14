@@ -9,12 +9,13 @@ test('main offers, tool boundaries and actual Stop report checks for routine, mu
   const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/handoff-bench.ts')])
   expect(result.exitCode, result.stderr.toString()).toBe(0)
   expect(JSON.parse(result.stdout.toString())).toEqual([
-    { name: 'routine', wakes: 1, midturn: 0, checked: 10, reports: 1 },
-    { name: 'routine-omitted', wakes: 1, midturn: 0, checked: 10, reports: 1 },
+    { name: 'deliveries', wakes: 1, midturn: 0, checked: 10, reports: 1 },
+    { name: 'updates', wakes: 1, midturn: 0, checked: 10, reports: 1 },
     { name: 'same-key', wakes: 1, midturn: 0, checked: 3, reports: 1 },
     { name: 'same-key-now', wakes: 0, midturn: 1, checked: 3, reports: 1 },
     { name: 'stop', wakes: 0, midturn: 1, checked: 1, reports: 1 },
     ...urgentHandoffs.map(([kind, text]) => ({ name: kind + ' ' + text, wakes: 0, midturn: 1, checked: 1, reports: 1 })),
+    ...urgentDespiteWait.map(([kind, text]) => ({ name: 'can_wait ' + kind + ' ' + text, wakes: 0, midturn: 1, checked: 1, reports: 1 })),
     { name: 'busy-45m', wakes: 0, midturn: 1, checked: 1, reports: 1 },
   ])
 })
