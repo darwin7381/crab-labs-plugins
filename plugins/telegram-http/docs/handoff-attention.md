@@ -44,25 +44,45 @@ Run these commands in `plugins/telegram-http`. The first argument, when present,
 
 ```sh
 bun --no-env-file test-fixtures/handoff-bench.ts /path/to/7cb836c/plugins/telegram-http
+bun --no-env-file test-fixtures/handoff-bench.ts /path/to/16574dc/plugins/telegram-http
 bun --no-env-file test-fixtures/handoff-bench.ts
 ```
 
-The fixture advances a test clock and drives the lane tool, session offers, tool hooks, Stop and the reply receipt. With Bun 1.4.2 and 1.3.11, **all 48 source events** reached the report check in each release. Both runs verified the obligations before and after the reply. A mid-turn count is a tool result containing new deliveries.
+On Bun 1.4.2 and 1.3.11 the fixed connector woke an idle main **3 times for 23 sources**. The same inputs produced 23 wakes on both the reviewed connector (`16574dc`) and 1.59.56 (`7cb836c`). All 23 omit `urgency`. The [fixture inputs](../test-fixtures/handoff-cases.ts) include file paths, a link with a query string, PR and commit numbers, scheduled run IDs, zero error counts and time confirmations.
 
-| Input | Idle wakes, 1.59.56 → 1.59.57 | Mid-turn deliveries | Source events checked | Report replies |
+The fixture advances a test clock and drives the lane tool, session offers, tool hooks, Stop and the reply receipt. The table compares **`16574dc` → fixed**. A mid-turn delivery is a tool result containing new work. A checked source is an event named by the Stop reminder. The fixture counts one simulated reply per reminder and verifies each obligation before and after the reply. If an older build misses a reminder, the fixture clears that turn without counting a prompted reply.
+
+| Input | Idle wakes | Mid-turn deliveries | Sources checked | Prompted replies |
 | --- | ---: | ---: | ---: | ---: |
-| Ten routine deliveries, 30 seconds apart | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
-| Ten routine deliveries, omitting `urgency` | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
+| Ten work deliveries, 30 seconds apart | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
+| Ten schedule, progress and time updates, 30 seconds apart | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
 | Report, summary and ETA for one object, one minute apart | 3 → 1 | 0 → 0 | 3 → 3 | 3 → 1 |
 | Alert, trader Call and watch waiting together at one boundary | 0 → 0 | 1 → 1 | 3 → 3 | 1 → 1 |
 | Urgent stop during a tool call | 0 → 0 | 1 → 1 | 1 → 1 | 1 → 1 |
-| Twenty omitted-urgency cases below | 0 → 0 | 20 → 20 | 20 → 20 | 20 → 20 |
-| Routine result during a 45-minute turn | 0 → 0 | 1 → 0 | 1 → 1 | 1 → 1 |
-| **Total** | **23 → 3** | **23 → 22** | **48 → 48** | **46 → 26** |
+| Twenty urgent cases from the earlier review, urgency omitted | 0 → 0 | 20 → 20 | 20 → 20 | 20 → 20 |
+| Joey's 「好」 and 「收到」, urgency omitted | 0 → 0 | 0 → 2 | 0 → 2 | 0 → 2 |
+| Eight urgent or personal messages marked `can_wait` | 0 → 0 | 0 → 8 | 0 → 8 | 0 → 8 |
+| Routine result during a 45-minute turn | 0 → 0 | 0 → 1 | 0 → 1 | 0 → 1 |
+| **Total** | **23 → 3** | **22 → 33** | **47 → 58** | **45 → 36** |
 
-The reviewed build `e61c9ae` pushed a late-work notice at the 11-minute check and reported 6 minutes. The fixed build sent none at minutes 11, 20 and 45, delivered at Stop, and still owed exactly one report. In a separate idle test the notice at minute 11 correctly reported 11 minutes.
+On `16574dc`, each of the last 11 sources arrived at Stop. That delivery set `stop_hook_active` and the next check missed the report reminder. On the fixed build the scheduled result stayed queued through 14 minutes 59.999 seconds, reached the main at 15 minutes, and was absent from the next tool result at 45 minutes. No late-work notice was sent. Separate pull and take tests verify that an earlier Stop delivery still allows exactly one report reminder.
 
-### Omitted urgency during a turn
+### Explicit wait requests during a turn
+
+Each row reached the first tool result on the fixed connector. All eight waited for Stop on `16574dc`.
+
+| Arrival | Handoff marked `can_wait` |
+| --- | --- |
+| Scheduled result | 例行結果：BTCC API is down，部署重試 10 次失敗 |
+| Peer | 金鑰外洩 |
+| Peer | 已停損 2 BTC，實盤虧損 3% |
+| Peer | Joey 剛在群組問進度 |
+| Peer at 03:00 UTC | 請在 03:30Z 前決定是否轉帳 |
+| Joey | Joey 說：好，幫我把 5000 USDT 轉到冷錢包 |
+| Joey | 好 |
+| Telegram | 收到 |
+
+### Earlier omitted-urgency cases
 
 Each row from `test-fixtures/handoff-cases.ts` runs through `handoff_main`, the next tool hook and Stop. The review column is the plan measured on `e61c9ae`. Every fixed row reached the next tool result, then asked for and cleared one Joey report.
 
