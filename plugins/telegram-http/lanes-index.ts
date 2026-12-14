@@ -81,6 +81,8 @@ export function openLaneIndex(path: string, initialize: (db: Database) => void):
     try {
       db = new Database(path)
       db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON')
+      // Per connection, in KiB. Keep native caches independent of history size.
+      db.exec('PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE')
       initialize(db)
       return db
     } catch (e) {

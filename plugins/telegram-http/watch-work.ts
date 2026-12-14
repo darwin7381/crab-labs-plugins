@@ -4,6 +4,7 @@ import { basename, extname, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { redact } from './duty-officer.ts'
 import { featureOn } from './onsen-accepts.ts'
+import type { LedgerRec } from './lanes-digest.ts'
 import { laneHistory } from './lanes-history.ts'
 import { readOpenTasks, taskListId } from './lanes-open-work.ts'
 import { readContext, type ContextSample } from './watch-context.ts'
@@ -44,13 +45,23 @@ function tasks(sid: string | null, list: string | undefined, now: number): Work[
 
 function commitments(dir: string): { visible: Commitment[]; dues: number[] } {
   try {
-    const rows = laneHistory(dir).sync('ledger').promises().filter(r => r.refs?.id && typeof r.refs.who === 'string' && typeof r.refs.what === 'string')
-    const due = (r: typeof rows[number]) => typeof r.refs.due === 'string' && Number.isFinite(Date.parse(r.refs.due)) ? Date.parse(r.refs.due) : Infinity
-    const visible = rows.sort((a,b) => due(a) - due(b) || (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0)).slice(0,5).map(r => ({
+    // The verdict needs all deadlines. The observation needs only five
+    // bodies, even when many outstanding promises have no due date.
+    const rows: LedgerRec[] = [], dues: number[] = []
+    const due = (r: LedgerRec) => typeof r.refs.due === 'string' && Number.isFinite(Date.parse(r.refs.due)) ? Date.parse(r.refs.due) : Infinity
+    for (const r of laneHistory(dir).sync('ledger').openPromises()) {
+      if (!r.refs?.id || typeof r.refs.who !== 'string' || typeof r.refs.what !== 'string') continue
+      const at = due(r)
+      if (Number.isFinite(at)) dues.push(at)
+      rows.push(r)
+      rows.sort((a,b) => due(a) - due(b) || (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0))
+      if (rows.length > 5) rows.pop()
+    }
+    const visible = rows.map(r => ({
       id: redact(String(r.refs.id)), who: redact(String(r.refs.who)), what: masked(r.refs.what,160),
       due: Number.isFinite(due(r)) ? new Date(due(r)).toISOString() : null,
     }))
-    return { visible, dues: rows.map(due).filter(Number.isFinite) }
+    return { visible, dues: dues.sort((a, b) => a - b) }
   } catch { return { visible: [], dues: [] } }
 }
 

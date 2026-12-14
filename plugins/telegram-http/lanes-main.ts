@@ -313,8 +313,11 @@ export function createMain(E: MainEnv) {
   function initMain(): void {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
     lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear(); seenPrompts.clear()
-    wakeTimes = items(r => !!r.handoff_wakes).flatMap(r => r.handoff_wakes).filter(t => t > Date.now() - 3600_000)
-    const live = J().rows('main', r => r.state !== 'gone')
+    // Completed handoffs also count. Keep only recent timestamps across restart.
+    wakeTimes = []
+    const since = Date.now() - 3600_000
+    for (const r of J().scan('msg', 'wakes')) for (const t of r.handoff_wakes) if (t > since) wakeTimes.push(t)
+    const live = J().pending('main')
     // A pre-p1 wall requeued even answered riders, overwriting 'interrupted' with stop_failure.
     // Retire those and any remaining process/session holds before the first pump.
     for (const r of items(r => r.state === 'queued' && r.handled_by !== false && answeredBeforeCut(r)
@@ -346,11 +349,10 @@ export function createMain(E: MainEnv) {
     }
     const at = latestMain()?.undelivered_since
     if (at != null) stuck = { gen: cur, prompt: null, at, undelivered: true }
-    const restored = J().rows('msg')
-    armCountdown(restored.findLast(r => r.countdown && r.state === 'queued'))
-    resumes.restoreLines(J(), restored)
-    restoredThrough = restored.at(-1)?.n ?? 0
-    seq = restored.length
+    armCountdown(items(r => r.countdown && r.state === 'queued').at(-1))
+    resumes.restoreLines(J(), J().scan('msg', 'items'))
+    restoredThrough = J().lastMessage
+    seq = J().messageCount
   }
 
   // ------------------------------------------------------------------ M2 queries (everything else asks these)
@@ -468,7 +470,10 @@ export function createMain(E: MainEnv) {
   // ------------------------------------------------------------------ M1
   let didSeq = 0
   const newId = (): string => `m-${Date.now().toString(36)}-${(++didSeq).toString(36)}`
-  const items = (pred: (r: Row) => boolean): Row[] => J().rows('msg', pred)
+  // Queue operations never need completed deliveries. A continuing turn,
+  // resume or history lookup selects its own completed rows explicitly.
+  const items = (pred: (r: Row) => boolean): Row[] => J().pending('msg', pred)
+  const forPrompt = (p: string, pred: (r: Row) => boolean) => J().rows('msg', pred, { prompt: p })
   const itemCount = (rs: Row[]): number => rs.filter(r => r.kind !== 'digest').length
   const unsettled = (g: Row, p?: string): Row[] => items(r => (r.state === 'offered' || r.state === 'bound') && r.gen === g.id && (!p || r.prompt_id === p))
   const metaOf = (n: Notif): Record<string, string> => (((n?.params ?? {}) as any).meta ?? {}) as Record<string, string>
@@ -560,15 +565,16 @@ export function createMain(E: MainEnv) {
     return id
   }
   function resumeDelivered(id: string): boolean {
-    return !!E.itemReceiver?.()?.claims.inSession(id) || items(r => (r.state === 'bound' || r.state === 'done')
-      && r.onsen_items?.some((ref: ItemRef) => ref.onsen_item_id === id)).length > 0
+    if (E.itemReceiver?.()?.claims.inSession(id)) return true
+    for (const r of J().deliveries(id)) if (r.state === 'bound' || r.state === 'done') return true
+    return false
   }
   const isResume = (r: Row): boolean => r.onsen_items?.[0]?.kind === 'resume' && r.onsen_items[0].from === E.agent
   const owed = (r: Row): boolean => isResume(r) ? resumes.canOffer(r.onsen_items[0].onsen_item_id, contentOf(r)) : (E.owed ? E.owed(r) : r.kind !== 'digest')
   function routeResume(ref: ItemRef, text: string): void {
     resumes.remember(ref.onsen_item_id, text)
     if (resumes.cancelling(ref.onsen_item_id)) return
-    const receipt = items(r => r.resume_claim && r.onsen_items[0].onsen_item_id === ref.onsen_item_id)[0]
+    const receipt = J().rows('msg', r => r.resume_claim && r.onsen_items[0].onsen_item_id === ref.onsen_item_id, 'resume')[0]
     if (receipt) {
       if (receipt.resume_claim.waiting) J().write('msg', receipt.id, receipt.state, { resume_claim: { ...receipt.resume_claim, waiting: false } })
       void pump('resume-ready')
@@ -663,7 +669,7 @@ export function createMain(E: MainEnv) {
   function turnOf(g: Row, p: string): Turn {
     const st = starts.get(g.id)
     return { prompt_id: p, started_at: st?.prompt === p ? st.at : null, prev_started_at: st?.prompt === p ? st.prev : null,
-      items: items(r => (r.state === 'bound' || r.state === 'done') && r.gen === g.id && r.prompt_id === p).map(r => ({ id: r.id, kind: String(r.kind), content: contentOf(r), user: String(metaOf(r.notif).user ?? '') })),
+      items: forPrompt(p, r => (r.state === 'bound' || r.state === 'done') && r.gen === g.id).map(r => ({ id: r.id, kind: String(r.kind), content: contentOf(r), user: String(metaOf(r.notif).user ?? '') })),
       calls: calls.get(p) ?? [] }
   }
 
@@ -671,9 +677,9 @@ export function createMain(E: MainEnv) {
    *  carries on the gen's work (the last turn that took items in: `carried`). Every per-turn duty reads this one set: the Stop check's hold, the last-words
    *  check's context, mark_no_reply, and (lanes.ts mainTurn) what the main's Telegram reply meets. */
   function turnWork(g: Row, p: string): { items: Row[]; events: string[]; carried: boolean } {
-    const its = items(r => (r.state === 'bound' || r.state === 'done') && r.gen === g.id && r.prompt_id === p && r.kind !== 'digest')
+    const its = forPrompt(p, r => (r.state === 'bound' || r.state === 'done') && r.gen === g.id && r.kind !== 'digest')
     const w = its.length ? undefined : work.get(g.id)
-    const rows = w ? items(r => w.ids.includes(r.id)) : its
+    const rows = w ? w.ids.map(id => J().get('msg', id)).filter((r): r is Row => !!r).sort((a, b) => a.n - b.n) : its
     return { items: rows, events: w ? w.events : [...new Set(its.map(r => String(r.event ?? '')).filter(Boolean))], carried: !!w }
   }
   /** Returns synchronously for ordinary deliveries. A Call lookup can overlap another hook; only the same queued version can be used. */
@@ -716,7 +722,7 @@ export function createMain(E: MainEnv) {
         pumpPending = false
         const receiver = E.itemReceiver?.()
         if (receiver && takingItems() && !receiver.claims.blocked()) {
-          for (const r of items(r => r.resume_claim && !r.resume_claim.waiting)) await restoreResumeClaim(receiver, r)
+          for (const r of J().rows('msg', r => r.resume_claim && !r.resume_claim.waiting, 'resume')) await restoreResumeClaim(receiver, r)
         }
         await offerNext()
       } while (pumpPending)
@@ -728,6 +734,9 @@ export function createMain(E: MainEnv) {
     if (!receipt) return
     if (!receiver.claims.completed(ref.onsen_item_id)) {
       const { given, gone, claimed } = await receiver.receive([ref], true, true, undefined, undefined, true)
+      // A Stop can settle this delivery while re-taking the claim. A row
+      // read from disk is a snapshot, so consult the latest transition.
+      r = J().get('msg', r.id)!
       if (!given.has(ref.onsen_item_id)) {
         if (gone.has(ref.onsen_item_id)) J().write('msg', r.id, r.state, {
           resume_claim: claimed.has(ref.onsen_item_id) ? { ...r.resume_claim, waiting: true } : null })
@@ -1307,7 +1316,7 @@ export function createMain(E: MainEnv) {
   function bareCut(g: Row, rs: Row[], why: string, at = Date.now()): CutTurn | undefined {
     if (g.resume_sent != null || itemCount(rs)) return
     // A replayed StopFailure can arrive after endClaim closed the prompt's M1 rows.
-    if (g.prompt_id && takingItems() && items(r => r.prompt_id === g.prompt_id && r.onsen_items).length) return
+    if (g.prompt_id && takingItems() && forPrompt(g.prompt_id, r => r.onsen_items).length) return
     if (why === 'gen_end') {
       let n: number | null | undefined
       try { if (g.session_id) n = E.registry?.backgroundAgents(g.session_id) } catch {}
@@ -1368,13 +1377,21 @@ export function createMain(E: MainEnv) {
   }
   function promptRefs(dids: string[]): Set<string> {
     const ids = new Set(dids.flatMap(d => String(d).split(',')).map(s => s.trim()).filter(Boolean))
-    if (ids.size) for (const r of items(r => ids.has(r.id))) {
-      for (const ref of r.onsen_items ?? []) ids.add(ref.onsen_item_id)
+    for (const id of [...ids]) {
+      for (const ref of J().get('msg', id)?.onsen_items ?? []) ids.add(ref.onsen_item_id)
     }
     return ids
   }
   function identifies(ids: Set<string>, r: Row): boolean {
     return ids.has(r.id) || !!r.onsen_items?.some((ref: ItemRef) => ids.has(ref.onsen_item_id))
+  }
+  function namedDelivery(ids: Set<string>): boolean {
+    for (const id of ids) {
+      const r = J().get('msg', id)
+      if (r && r.kind !== 'digest') return true
+      for (const delivery of J().deliveries(id)) if (delivery.kind !== 'digest') return true
+    }
+    return false
   }
   function beginTurn(g: Row, prompt: string, ids?: Set<string>, source?: string): void {
     if (g.stopped_prompt === prompt && g.prompt_id !== prompt) continueTurn(g, prompt)
@@ -1401,8 +1418,10 @@ export function createMain(E: MainEnv) {
       syncResumes()
       // A named delivery identifies this turn even when re-taking it failed. Without a prompt hook,
       // an offered Item with its current claim identifies the delivery that reached this generation.
-      if (g.resume_items && !items(r => r.kind !== 'digest' && (ids ? identifies(ids, r) : canBind(r))).length)
-        resumes.supersede(g.session_id, ids ? undefined : prompt)
+      if (g.resume_items) {
+        const delivered = ids ? namedDelivery(ids) : items(r => r.kind !== 'digest' && canBind(r)).length > 0
+        if (!delivered) resumes.supersede(g.session_id, ids ? undefined : prompt)
+      }
     }
     if (!open) {
       // a turn that never got Stop or StopFailure, or (1.59.31) one its transcript showed interrupted: its items ride this turn
@@ -1433,7 +1452,7 @@ export function createMain(E: MainEnv) {
     startCursor(g)
     setTurn(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null, interrupt_wake: null,
       ended_by: null })
-    const back = items(r => r.state === 'done' && r.gen === g.id && r.prompt_id === prompt)
+    const back = forPrompt(prompt, r => r.state === 'done' && r.gen === g.id)
     for (const r of back) { J().write('msg', r.id, 'bound', { reason: 'turn_continued' }); try { E.undone(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: undone hook ${r.id}: ${e}`) } }
     E.log('info', `lanes: main gen ${g.id}: turn ${prompt} went on after its Stop (another Stop hook held it); ${back.length} item(s) bound again`)
   }
@@ -1642,7 +1661,7 @@ export function createMain(E: MainEnv) {
         E.openWorkStop?.stopped(session, p)
         if (!p) return {}
         { // 002v: the work this turn leaves for the next (the turn's items, or the outputs it adds to the work it carried on)
-          const mine = items(r => r.gen === g.id && r.prompt_id === p && (r.state === 'bound' || r.state === 'done') && r.kind !== 'digest')
+          const mine = forPrompt(p, r => r.gen === g.id && (r.state === 'bound' || r.state === 'done') && r.kind !== 'digest')
           for (const r of mine) if (r.carried_resume?.session === g.session_id && r.resume_told === p && r.state === 'bound') resumes.withdraw(r.carried_resume)
           const outs = outputs.get(p) ?? [], w = work.get(g.id)
           if (mine.length) work.set(g.id, { items: mine.map(aidItem).slice(-6), outputs: outs.slice(-12), ids: mine.map(r => r.id),
@@ -2117,7 +2136,7 @@ export function createMain(E: MainEnv) {
     }
   }
   return { countdown, endCountdown, handoffWakes, waitingForBatch, offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, supplyPrivateNotice, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, checkTranscript, turnWork, turnStart, openTool,
-    replaceQueued, mainCanTake, deliveryNow, statusChanged, items: (pred: (r: Row) => boolean = () => true) => items(pred) }
+    replaceQueued, mainCanTake, deliveryNow, statusChanged, items: (pred?: (r: Row) => boolean) => J().rows('msg', pred) }
 }
 
 // ------------------------------------------------------------------ registration text (the main-only rules travel with the architecture)

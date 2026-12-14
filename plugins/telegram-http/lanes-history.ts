@@ -67,6 +67,22 @@ export class LaneHistory {
   hasLedger() { return !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
   close() { this.db.close() }
 
+  // A restored workspace may come with a populated index for entirely
+  // different inodes. Count missing bytes across segments, even on upgrade.
+  needsBootstrap() {
+    let bytes = 0
+    for (const name of journalNames) for (const path of journalFiles(join(this.dir, name + '.jsonl'))) {
+      const st = stat(path)
+      if (!st) continue
+      const saved = this.db.query<Source, [string, string]>('SELECT * FROM src WHERE journal=? AND ident=?')
+        .get(name, st.dev + ':' + st.ino)
+      if (saved && st.size === saved.size && st.mtimeMs === saved.mtime) continue
+      bytes += saved && st.size > saved.size ? st.size - saved.bytes : st.size
+      if (bytes >= 8 * 1024 * 1024) return true
+    }
+    return false
+  }
+
   private record(name: JournalName, src: number, text: string, start: number, bytes: number) {
     if (name === 'ledger') {
       const r = parseLedgerLine(text)
@@ -134,6 +150,7 @@ export class LaneHistory {
   private *rows(sql: string, args: (string | number)[]): Generator<LedgerRec> {
     const stmt = this.db.prepare<Hit, (string | number)[]>(sql)
     let fd: number | undefined, source: number | undefined
+    const buffer = Buffer.allocUnsafe(16 * 1024)
     const read = (src: number, start: number, bytes: number) => {
       if (source !== src) {
         if (fd !== undefined) { closeSync(fd); fd = undefined }
@@ -144,13 +161,13 @@ export class LaneHistory {
         if (file.ident !== st.dev + ':' + st.ino) throw Error('ledger segment changed during lookup')
         source = src
       }
-      const data = Buffer.allocUnsafe(bytes)
+      const data = bytes <= buffer.length ? buffer : Buffer.allocUnsafe(bytes)
       for (let pos = 0; pos < bytes;) {
         const n = readSync(fd!, data, pos, bytes - pos, start + pos)
         if (!n) throw Error('short ledger record')
         pos += n
       }
-      const row = parseLedgerLine(data.toString())
+      const row = parseLedgerLine(data.toString('utf8', 0, bytes))
       if (!row) throw Error('invalid ledger record')
       return row
     }
@@ -177,10 +194,11 @@ export class LaneHistory {
     const where = handoff ? "handoff=? AND kind='escalation'" : "msg=? AND kind='action'"
     return this.rows(`SELECT ${location} FROM ledger WHERE ${where} ORDER BY id DESC`, [id])
   }
-  promises() {
-    return [...this.rows(`SELECT ${location} FROM ledger WHERE id IN
+  promises() { return [...this.openPromises()] }
+  openPromises() {
+    return this.rows(`SELECT ${location} FROM ledger WHERE id IN
       (SELECT MAX(id) FROM ledger WHERE promise IS NOT NULL GROUP BY promise)
-      AND kind='commitment' ORDER BY id DESC`, [])]
+      AND kind='commitment' ORDER BY id DESC`, [])
   }
   lookup(): LedgerLookup {
     const db = this.db, read = this.rows.bind(this)
@@ -232,10 +250,8 @@ export function prepareLaneHistory(dir: string): void {
   let original: Stats | null = null
   try {
     original = stat(path)
-    const large = !history.hasLedger() && journalNames.some(name =>
-      journalFiles(join(dir, name + '.jsonl')).some(path => (stat(path)?.size ?? 0) >= 8 * 1024 * 1024))
-    if (large) {
-      const result = Bun.spawnSync([process.execPath, '--no-env-file', import.meta.path, dir], { stdout: 'ignore', stderr: 'pipe' })
+    if (history.needsBootstrap()) {
+      const result = Bun.spawnSync([process.execPath, '--smol', '--no-env-file', import.meta.path, dir], { stdout: 'ignore', stderr: 'pipe' })
       if (!result.success) console.warn('lane journal bootstrap exited %s, resuming from its committed index cursor', result.exitCode)
     }
     for (const name of journalNames) history.sync(name)
