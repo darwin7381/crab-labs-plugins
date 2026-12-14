@@ -52,11 +52,12 @@ if (phase === 'seed') {
 } else {
   // A peek on the older release sees the completed self create unless a journal
   // delivery already covers it. In the pending case there is no receipt yet.
-  if (mode === 'take-ack' && !L.itemIndex().has('42')) {
+  const peek = () => {
     const { item } = JSON.parse(readFileSync(file, 'utf8'))
     L.routeOwnItem({ ...item, id: '42', from: 'adam', version: 1, state: 'waiting' },
       { kind: 'self', onsen_item_id: '42', onsen_version: 1, from: 'adam' }, item.body.text)
   }
+  if (mode === 'take-ack' && !L.itemIndex().has('42')) peek()
   assert.equal(L.mainQueueCounts()?.pending, take ? 1 : 2)
   const rows = M.items(r => r.state === 'queued' && r.kind !== 'digest')
   for (const row of rows) assert(E.mainObs(row.event).some(o => o.kind === 'joey'), 'missing Joey report on ' + row.event)
@@ -72,5 +73,13 @@ if (phase === 'seed') {
   assert.match((await hook('Stop')).block ?? '', /回 Joey 一句/)
   L.mainReplied(null, 900)
   for (const row of rows) assert.equal(E.mainObs(row.event).length, 0)
+  if (mode === 'take-pending') {
+    // 1.59.56 can replay the POST after it has already delivered the journal
+    // correction. The late self Item must not give the main a second assignment.
+    peek()
+    const copy = M.items(r => r.onsen_items?.[0]?.onsen_item_id === '42')[0]!
+    assert.equal(E.mainObs(copy.event).length, 0)
+    assert.match(copy.notif.params.content, /已回報.*勿重複/)
+  }
 }
 process.exit(0)

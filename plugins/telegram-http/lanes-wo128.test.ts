@@ -396,6 +396,9 @@ test('WO-128: the mail lane\'s card that can wait needs no hand-over (the lane s
   expect(await call(w2, 'handoff_main', { text: '#8824 打不開（mailbox_open 回 500），請主線看' })).toContain('your text goes to it with the hand-over its card already woke it for')
   expect(itemsOf(w2.id).length).toBe(2); expect(ob(w2.id, 'main').item).toBe(itemsOf(w2.id).at(-1)!.id)
   expect(contentOf(itemsOf(w2.id).at(-1)!.notif)).toContain('#8824 打不開')
+  // 1.59.56 follows only an open main obligation's item pointer.
+  for (const item of itemsOf(w2.id)) expect(E().obsOf(E().get(w2.id)).some(x =>
+    x.kind === 'main' && x.state === 'open' && x.item === item.id)).toBe(true)
   await call(w2, 'receipt', { outcome: 'done', happened: '3 封', did: '附卡', promised: '無', needs_main: '#8823、#8824' })
   expect(await end(w2)).toMatchObject({ card_urgency: ['defer', 'urgent'] })
   // a third run: a card that can wait, then handoff_main (it cannot wait after all): the matter is woken

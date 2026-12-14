@@ -7079,11 +7079,13 @@ function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `h
  *  for it (woke: the main_wake row's cause), the due time a peer's answer handed with it gets (answerDue) */
 type HandWake = { attention?: Handoff; appendix?: string; defer?: boolean; card?: boolean; woke?: 'urgent' | 'due'; answerDue?: number }
 /** the item a hand-over gives the main (not a card's carry) */
-function handoffContent(evId: string, hid: string, body: string): string {
+function handoffContent(evId: string, hid: string, body: string, copy = false): string {
   // 1.38.2 (Chiron mail #11023, item 1): a scheduler run's receipt handed over with the matter is the main's to file; the lane does not complete it
   const runs = ((events.get(evId)?.obligations ?? []) as Ob[]).filter(o => o.kind === 'receipt' && o.state === 'handed' && o.run_id).map(o => String(o.run_id))
   const owesRun = runs.length ? `\n（排程 run ${runs.join('、')} 的回執也交給你了：做完用 ~/.claude/tools/btcc-receipt complete ${runs.length === 1 ? runs[0] : '<run>'} 回執；車道不會替這一輪回執。）` : ''
-  return `〔交給主線｜${hid}〕${body}\n（這件事交給你了：處理完由你回報 Joey 一次。）${owesRun}`
+  const duty = copy ? '這是本機更正的同步副本。若已回報這則更正，請勿重複回報。否則處理完由你回報 Joey 一次。'
+    : '這件事交給你了：處理完由你回報 Joey 一次。'
+  return `〔交給主線｜${hid}〕${body}\n（${duty}）${owesRun}`
 }
 /** WO-128: the event's hand-over that waits in the main's mailbox (can wait, not woken yet) */
 const deferredMain = (evId: string): Ob | undefined => ((events?.get(evId)?.obligations ?? []) as Ob[]).find(o => o.kind === 'main' && o.state === 'open' && o.defer && !o.woke)
@@ -7139,7 +7141,9 @@ function addToMain(evId: string, o: Ob, lane: Lane, text: string, options: { car
     events.set(key, x => x.kind === 'main', { item: id })
     if (refs?.length) {
       events.push(evId, 'handoff_updates', { key, attention, hid })
-      const item = ownItem('self', 'main', content, null, undefined, null,
+      // A downgraded daemon may replay the POST after delivering the local
+      // correction. Its generic self Item must identify itself as a copy.
+      const item = ownItem('self', 'main', handoffContent(evId, hid, body, true), null, undefined, null,
         refs.map(ref => ({ kind: 'item', value: ref.onsen_item_id })))
       itemWriter!({ key, item })
     }
@@ -7148,8 +7152,11 @@ function addToMain(evId: string, o: Ob, lane: Lane, text: string, options: { car
     const item = carry ? main.enqueue('carry', { method: 'notifications/claude/channel', params: { ...carry, content: handoffPreview(carry.content, HANDOVER_RECORD_MAX, hid) } }, { event: evId, fields: { handoff: hid } })
       : main.enqueue('handoff', { method: 'notifications/claude/channel', params: { content: handoffContent(evId, hid, body),
         meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: hid } } }, { event: evId, fields: { handoff: hid } })
-    const earlier = o.item && journal.get('msg', o.item)?.state === 'queued' ? [...(o.earlier ?? []), o.item] : o.earlier
-    events.set(evId, o.id, { item, ...(earlier?.length && { earlier }) })
+    // Extra mail cards stay on the same event. Give each queued card a
+    // pointer the previous release understands, keeping the first deadline.
+    if (o.item && journal.get('msg', o.item)?.state === 'queued')
+      events.add(evId, { kind: 'main', level: 'handed', owner: 'main', handoff: hid, item: o.item, card: o.card })
+    events.set(evId, o.id, { item })
   }
   ledger({ lane: lane.id, thread: lane.thread, event: evId, kind: 'escalation', text: `〔${hid}〕${full}${carry ? '\n' + carry.content : ''}`, refs: { handoff: hid, woke: 'urgent', added: true }, detail: lane.transcript })
   { const hw = handWake(); journal.write('wake', evId, hw.state, { reason: `more for ${hid} (${lane.id}): ${hw.tail}` }) }
