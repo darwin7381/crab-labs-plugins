@@ -1,22 +1,22 @@
 import { expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { handoffPlan, sameMatter, wakeCounts, canWait, idleDelay } from './lanes-attention.ts'
-import { urgentDespiteWait, urgentHandoffs } from './test-fixtures/handoff-cases.ts'
 import { memberView, memberLine } from './watch-view.ts'
 import { ObservationAccepts } from './onsen-accepts.ts'
 
-test('main offers, tool boundaries and actual Stop report checks for routine, multi-source and urgent handoffs', () => {
+test('origin determines main offers and tool delivery while Stop checks every Joey report', () => {
   const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/handoff-bench.ts')])
   expect(result.exitCode, result.stderr.toString()).toBe(0)
   expect(JSON.parse(result.stdout.toString())).toEqual([
-    { name: 'deliveries', wakes: 1, midturn: 0, checked: 10, reports: 1 },
-    { name: 'updates', wakes: 1, midturn: 0, checked: 10, reports: 1 },
+    { name: 'call', wakes: 10, midturn: 0, checked: 10, reports: 10 },
+    ...['mail', 'feed', 'scheduled', 'watch'].map(name => ({ name, wakes: 1, midturn: 0, checked: 10, reports: 1 })),
+    ...['schedule-problems', 'lane-now'].map(name => ({ name, wakes: 3, midturn: 0, checked: 3, reports: 3 })),
     { name: 'same-key', wakes: 1, midturn: 0, checked: 3, reports: 1 },
     { name: 'same-key-now', wakes: 0, midturn: 1, checked: 3, reports: 1 },
-    { name: 'stop', wakes: 0, midturn: 1, checked: 1, reports: 1 },
-    ...urgentHandoffs.map(([kind, text]) => ({ name: kind + ' ' + text, wakes: 0, midturn: 1, checked: 1, reports: 1 })),
-    ...urgentDespiteWait.map(([kind, text]) => ({ name: 'can_wait ' + kind + ' ' + text, wakes: 0, midturn: 1, checked: 1, reports: 1 })),
-    { name: 'busy-45m', wakes: 0, midturn: 1, checked: 1, reports: 1 },
+    ...['halt', 'Joey', 'guest', 'express', 'mail-field', 'mail-body'].map(name => (
+      { name, wakes: 0, midturn: 1, checked: 1, reports: 1 }
+    )),
+    { name: 'one-tool-40m', wakes: 0, midturn: 1, checked: 1, reports: 1, notices: [15] },
   ])
 })
 

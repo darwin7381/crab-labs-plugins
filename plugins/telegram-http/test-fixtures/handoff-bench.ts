@@ -1,6 +1,6 @@
 // Run from a connector checkout with Bun. Optionally pass another telegram-http
 // directory to drive exactly the same hooks against the pre-release implementation.
-import { deliveries, sameKey, updates, urgentDespiteWait, urgentHandoffs } from './handoff-cases.ts'
+import { sameKey, scheduledProblems, summaries } from './handoff-cases.ts'
 import assert from 'node:assert/strict'
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,7 +15,7 @@ const realNow = Date.now
 let now = realNow()
 const minute = 60_000
 const offers: any[] = []
-const pushes: string[] = []
+const pushes: { at: number; text: string }[] = []
 const rows: object[] = []
 const lane = 'adam.reflex.1'
 let number = 0, turn = 0
@@ -29,7 +29,7 @@ try {
   L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: 0, log: () => {},
     notifySession: async (_sid: string, n: any) => { offers.push(n.params); return true },
     streamOpen: () => true, toolsChanged: () => {}, authOk: () => false, registryNames: () => ['trader'],
-    joeyChatId: () => '1', sendBot: async (_chat: string, text: string) => pushes.push(text) } as any)
+    joeyChatId: () => '1', sendBot: async (_chat: string, text: string) => pushes.push({ at: now, text }) } as any)
   L.__lanesState().lanes[lane] = { id: lane, kind: 'reflex', n: 1, session_id: 's', thread: 'adam#bench',
     status: 'running', transcript: join(root, 'lane.jsonl'), runs: 1 } as any
   const M = L.__main(), E = L.__events()
@@ -37,28 +37,46 @@ try {
   const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn, ...args })
   assert((await hook('SessionStart', { source: 'startup' })).accepted)
   const pending: string[] = []
-  const hand = async (key: string, source: string, urgency?: string, deadline?: string, trigger = 'peer', text = key + ' ' + source) => {
+  type Route = 'mail' | 'call' | 'feed' | 'scheduled' | 'watch' | 'alert' | 'halt' | 'human' | 'joey'
+  type Options = { via?: Route; status?: string; text?: string; original?: string; deadline?: string }
+  const hand = async (key: string, source: string, urgency?: 'now' | 'can_wait', opts: Options = {}) => {
     const id = 'ev-' + ++number
-    const cls = trigger === 'joey' || trigger === 'telegram' ? 'joey' : trigger === 'scheduled' ? 'scheduled' : 'peer'
-    E.open(id, { class: cls, owner: lane, lane, from: cls === 'joey' ? 'Joey' : 'trader', text, obligations: [] })
+    const { via = 'watch', status, text = key + ' ' + source, original = text, deadline } = opts
+    const cls = via === 'joey' || via === 'scheduled' || via === 'alert' ? via : 'peer'
+    const line = via === 'scheduled' ? 'call' : via === 'human' ? 'mail'
+      : via === 'call' || via === 'mail' || via === 'feed' ? via : undefined
+    const from = via === 'scheduled' ? 'scheduler' : via === 'joey' ? 'Joey' : via === 'human' ? 'guest' : 'trader'
+    const trigger = via === 'watch' || via === 'halt' ? via : cls
+    // Only the lane's transfer and Joey's report are under test. Do not
+    // create outbound peer promises or scheduler receipts in the fixture.
+    E.open(id, { class: cls, owner: lane, lane, from, text: original, obligations: [] })
+    L.__putQueue({ lane, state: 'leased', attempts: 1, ev: {
+      id, from, source: via === 'joey' ? 'telegram' : 'mesh', text: original, meta: {}, line, trigger,
+      item_kind: via === 'mail' ? 'peer_mail' : via === 'call' ? 'peer_call' : via,
+      ...(via === 'human' && { from_kind: 'guest' }), run_status: status, deadline,
+      notif: { method: 'notifications/claude/channel', params: { content: original, meta: {} } },
+    } })
     const result = await L.callLaneTool({ lane, runId: 'run-' + number, evId: id, cls, trigger, closers: [] } as any,
-      'handoff_main', { text, peer: 'trader', source, key, ...(urgency && { urgency }), deadline })
+      'handoff_main', { text, peer: 'trader', source, key, ...(urgency && { urgency }) })
     assert.match(result, /handed to the main/)
     pending.push(id)
     await M.pump()
   }
   let checked = 0, reports = 0, used = 0
   const report = async (deliveredAtStop = false) => {
-    const check = await hook('Stop', { stop_hook_active: deliveredAtStop })
-    for (const id of pending) assert(E.mainObs(id).some(o => o.kind === 'joey'))
-    if (!comparing || check.block) {
-      assert.match(check.block ?? '', /回 Joey 一句/)
-      for (const id of pending) assert(check.block?.includes('#' + id + ' '), 'Stop missing ' + id)
-      checked += pending.length
-      reports++
+    let check = await hook('Stop', { stop_hook_active: deliveredAtStop })
+    // An urgent offer may leave routine work for the Stop in that turn.
+    if (check.block?.startsWith('這一輪先不要結束。')) {
+      assert.match(check.block, /處理完由你回報 Joey 一次/)
+      check = await hook('Stop', { stop_hook_active: true })
     }
-    // Clear the turn even on a comparison build that missed the reminder.
-    // Count only replies prompted by a real Stop check.
+    assert.match(check.block ?? '', /回 Joey 一句/)
+    for (const id of pending) {
+      assert(E.mainObs(id).some(o => o.kind === 'joey'), 'no duty for ' + id)
+      assert(check.block?.includes('#' + id + ' '), 'Stop missing ' + id)
+    }
+    checked += pending.length
+    reports++
     L.mainReplied(null, 1000 + turn)
     for (const id of pending.splice(0)) assert.equal(E.mainObs(id).length, 0)
     assert.equal((await hook('Stop', { stop_hook_active: true })).block, undefined)
@@ -79,94 +97,95 @@ try {
   }
   const scenario = async (name: string, work: () => Promise<number>) => {
     now += 65 * minute
-    const before = [offers.length, checked, reports]
+    const start = now
+    const before = { offers: offers.length, checked, reports, pushes: pushes.length, sources: number }
     const midturn = await work()
-    assert.equal(pending.length, 0)
-    rows.push({ name, wakes: offers.length - before[0]!, midturn, checked: checked - before[1]!, reports: reports - before[2]! })
+    assert.equal(pending.length, 0, name)
+    assert.equal(checked - before.checked, number - before.sources, name + ' lost a report duty')
+    const notices = pushes.slice(before.pushes)
+    if (notices.length) assert.equal(name, 'one-tool-40m')
+    rows.push({ name, wakes: offers.length - before.offers, midturn, checked: checked - before.checked, reports: reports - before.reports,
+      ...(name === 'one-tool-40m' && { notices: notices.map(push => (push.at - start) / minute) }) })
   }
-  for (const [name, texts] of [['deliveries', deliveries], ['updates', updates]] as const) {
+  const batch = async (name: string, count: number, send: (i: number) => Promise<void>) => {
     await scenario(name, async () => {
-      for (const [i, text] of texts.entries()) {
-        const kind = /^(排程|例行檢查|Scheduled)/.test(text) ? 'scheduled' : 'peer'
-        await hand(name + '-' + i, kind, undefined, undefined, kind, text)
+      for (let i = 0; i < count; i++) {
+        await send(i)
         await drain()
         now += minute / 2
       }
+      now += (5 - count / 2) * minute
       await drain()
+      if (pending.length) {
+        assert(comparing, name + ' still queued at minute five')
+        now += 15 * minute
+        await drain()
+      }
       return 0
     })
   }
-  await scenario('same-key', async () => {
-    for (const [source, text] of sameKey) {
-      await hand('change-12183', source, undefined, undefined, 'peer', text)
-      await drain()
-      now += minute
-    }
-    now += 2 * minute
-    await drain()
-    if (!comparing) assert.match(offers.at(-1).content, /來源：report、summary、ETA/)
-    return 0
+  for (const via of ['call', 'mail', 'feed', 'scheduled', 'watch'] as const) {
+    await batch(via, summaries.length, i => hand(via + '-' + i, via, 'can_wait', {
+      via, text: summaries[i], status: via === 'scheduled' ? 'ok' : undefined,
+    }))
+  }
+  await batch('schedule-problems', scheduledProblems.length, i => {
+    const [status, text] = scheduledProblems[i]!
+    return hand('run-' + i, 'scheduler', 'can_wait', { via: 'scheduled', status, text })
   })
+  await batch('lane-now', 3, i => hand('urgent-' + i, 'watch', 'now', { text: summaries[i] }))
+  await batch('same-key', sameKey.length, i => {
+    const [source, text] = sameKey[i]!
+    return hand('change-12183', source, 'can_wait', { via: 'mail', text })
+  })
+  if (!comparing) assert.match(offers.at(-1).content, /來源：report、summary、ETA/)
+  const begin = async () => { turn++; await hook('UserPromptSubmit', { dids: [] }) }
+  const tool = async () => (await hook('PostToolUse', { tool_name: 'Agent' })).additionalContext ?? ''
   await scenario('same-key-now', async () => {
-    turn++
-    await hook('UserPromptSubmit', { dids: [] })
-    // All three are waiting at the same boundary. No waiting for more sources.
-    for (const [kind, source] of [['alert', 'alert'], ['peer_call', 'trader call'], ['watch', 'own watch']] as const) {
-      await hand('change-12183', source, undefined, undefined, kind)
-    }
-    const mid = (await hook('PostToolUse', { tool_name: 'Read' })).additionalContext ?? ''
+    await begin()
+    await hand('change-12183', 'alert', 'can_wait', { via: 'alert' })
+    await hand('change-12183', 'trader call', 'can_wait', { via: 'call' })
+    await hand('change-12183', 'own watch', 'now')
+    const mid = await tool()
     for (const source of ['alert', 'trader call', 'own watch']) assert(mid.includes('change-12183 ' + source))
     if (M.handoffWakes) assert.match(mid, /來源：alert、trader call、own watch/)
     await report()
     return 1
   })
-  await scenario('stop', async () => {
-    turn++
-    await hook('UserPromptSubmit', { dids: [] })
-    await hand('STOP', 'urgent stop')
-    const mid = await hook('PostToolUse', { tool_name: 'Read' })
-    assert.match(mid.additionalContext ?? '', /STOP urgent stop/)
-    await report()
-    return 1
+  const urgent: [string, Options][] = [
+    ['halt', { via: 'halt', text: '停止執行' }],
+    ['Joey', { via: 'joey', text: '好' }],
+    ['guest', { via: 'human', text: '收到' }],
+    ['express', { via: 'mail', original: '【特急】對帳', text: '對帳摘要' }],
+    ['mail-field', { via: 'mail', text: '定稿時間確認' }],
+    ['mail-body', { via: 'mail', original: '截止 03:30Z', text: '定稿時間確認' }],
+  ]
+  for (const [name, opts] of urgent) await scenario(name, async () => {
+    if (name === 'mail-body') now = new Date(now + 24 * 60 * minute).setUTCHours(3, 0, 0, 0)
+    if (name === 'mail-field') opts.deadline = new Date(now + 60 * minute).toISOString()
+    await begin()
+    await hand(name, name, 'can_wait', opts)
+    const arrived = (await tool()).includes(opts.text!)
+    if (!arrived) assert(comparing && (await hook('Stop')).block?.includes(opts.text!), name + ' lost')
+    await report(!arrived)
+    return Number(arrived)
   })
-  for (const [urgency, cases] of [[undefined, urgentHandoffs], ['can_wait', urgentDespiteWait]] as const) {
-    for (const [kind, text] of cases) await scenario((urgency ? urgency + ' ' : '') + kind + ' ' + text, async () => {
-      if (text.includes('03:30Z')) {
-        const tomorrow = new Date(now + 24 * 60 * minute)
-        now = tomorrow.setUTCHours(3, 0, 0, 0)
-      }
-      turn++
-      await hook('UserPromptSubmit', { dids: [] })
-      await hand('urgent-' + turn, 'lane', urgency, undefined, kind, text)
-      const mid = await hook('PostToolUse', { tool_name: 'Read' })
-      const arrived = !!mid.additionalContext?.includes(text)
-      if (!arrived) assert((await hook('Stop')).block?.includes(text), kind + ' lost: ' + text)
-      await report(!arrived)
-      return Number(arrived)
-    })
-  }
-  await scenario('busy-45m', async () => {
-    turn++
-    await hook('UserPromptSubmit', { dids: [] })
-    // Both versions recognize this result, isolating the busy limit.
-    const text = '排程作業已完成，0 次失敗，沒有異常。'
-    await hand('busy-45m', 'scheduler', undefined, undefined, 'scheduled', text)
+  await scenario('one-tool-40m', async () => {
+    await begin()
     const start = now
-    let midturn = 0
-    for (const elapsed of [0, 11 * minute, 15 * minute - 1, 15 * minute, 45 * minute]) {
+    const text = '例行結果：API 回 500'
+    await hand('long', 'watch', 'can_wait', { text })
+    // One tool call. No PostToolUse, Stop or synthetic offers before it ends.
+    for (const elapsed of [5 * minute, 10 * minute, 15 * minute - 1, 15 * minute, 16 * minute, 40 * minute]) {
       now = start + elapsed
       L.dueTick(now)
-      assert.equal(pushes.length, 0, pushes.join('\n'))
-      const mid = await hook('PostToolUse', { tool_name: 'Read' })
-      const arrived = !!mid.additionalContext?.includes(text)
-      if (!comparing) assert.equal(arrived, elapsed === 15 * minute, 'delivery at ' + elapsed)
-      if (arrived) midturn++
+      if (!comparing) assert.equal(pushes.length, Number(elapsed >= 15 * minute))
     }
-    if (!midturn) assert((await hook('Stop')).block?.includes(text))
-    await report(!midturn)
-    L.dueTick(now + 10 * minute)
-    assert.equal(pushes.length, 0, pushes.join('\n'))
-    return midturn
+    if (!comparing) assert(pushes[0]!.text.includes(text) && pushes[0]!.text.includes('排隊已過 15 分鐘'))
+    assert((await tool()).includes(text))
+    assert(!(await tool()).includes(text))
+    await report()
+    return 1
   })
   if (M.handoffWakes) {
     // The deadline can promote a handoff before the busy limit. A prior reply cannot pay for it.
@@ -174,7 +193,7 @@ try {
     await hook('UserPromptSubmit', { dids: [] })
     L.mainReplied(null, 900)
     await hand('routine-hidden', '例行交件', 'can_wait')
-    await hand('near', '快到期', 'can_wait', new Date(now + 70 * minute).toISOString())
+    await hand('near', '快到期', 'can_wait', { via: 'mail', deadline: new Date(now + 70 * minute).toISOString() })
     now += 11 * minute
     const mid = (await hook('PostToolUse', { tool_name: 'Read' })).additionalContext ?? ''
     assert.match(mid, /near 快到期/)
