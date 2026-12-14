@@ -1532,7 +1532,13 @@ test('a routine lane handoff through take waits for Stop, then holds the main fo
     const check = await hook('Stop', { phase: 'check', stop_hook_active: true })
     expect(check.block).toContain('回 Joey 一句')
   }
-}, 22000)
+  await d.restart()
+  const returned = () => d.journal().find(r => r.rec === 'msg' && r.state === 'queued' &&
+    r.onsen_items?.some((ref: any) => ref.onsen_item_id === row.id && ref.reason === 'cut'))
+  await waitFor(() => !!returned(), 8000)
+  expect(returned()?.attention?.urgency).toBe('can_wait')
+  expect(returned()?.notif.params.content).toContain('處理完由你回報 Joey 一次')
+}, 30000)
 
 test('C3: while the lane is still exiting, the idle main takes its hand-back with the note', async () => {
   const { d, offers, hook } = await connectedMain(root => {

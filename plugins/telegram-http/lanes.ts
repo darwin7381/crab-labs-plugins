@@ -3215,10 +3215,26 @@ function routeMainItem(ev: InEvent): Decision {
   const ref = ev.onsen_items![0]!
   // Reattach the original lane's open obligations to the notification Onsen hands back.
   const waiting = (o: Ob) => o.kind === 'main' && o.state === 'open' && !!o.handoff && !o.item
-  const prior = ref.main && events.rows(e => e.onsen_items?.some((r: ItemRef) => r.onsen_item_id === ref.onsen_item_id) && e.obligations?.some(waiting)).at(-1)
+  // A daemon restart or interrupted turn retires the local delivery before Onsen
+  // returns the same Item. Reopen only that delivery's handoff, with its original clock.
+  const retry = (o: Ob) => o.kind === 'main' && o.attention && o.state === 'met' && o.item &&
+    (ref.reason === 'cut' || ref.reason === 'not_taken') && ['cut', 'daemon-restart'].includes(journal.get('msg', o.item)?.reason)
+  const prior = ref.main ? events.rows(e => e.onsen_items?.some((r: ItemRef) => r.onsen_item_id === ref.onsen_item_id) &&
+    e.obligations?.some((o: Ob) => waiting(o) || retry(o))).at(-1) : undefined
+  const retired = prior?.obligations?.find(retry)
+  if (retired) {
+    events.set(prior!.id, retired.id, { state: 'open', item: undefined })
+    const note = prior!.onsen_items.find((r: ItemRef) => r.onsen_item_id === ref.onsen_item_id)?.note
+    if (!ref.note && note) {
+      ref.note = note
+      ev.text = note + '\n' + ev.text
+      const params = ev.notif?.params as { content?: string } | undefined
+      if (params?.content) params.content = note + '\n' + params.content
+    }
+  }
   ev.id = prior ? prior.id : itemEventId(ref)
   const verdict = ref.kind === 'mail' ? decideFor(ev, routerCfg()) : null
-  const batch = ref.kind === 'mail' && !prior?.obligations?.some((o: Ob) => waiting(o) && o.attention) && (!!(prior && deferredMain(prior.id)) || !!(verdict && batchRule(verdict.v.rule, routerCfg())))
+  const batch = ref.kind === 'mail' && !retired && !prior?.obligations?.some((o: Ob) => waiting(o) && o.attention) && (!!(prior && deferredMain(prior.id)) || !!(verdict && batchRule(verdict.v.rule, routerCfg())))
   const d: Decision = { target: 'main', rule: 'onsen-main', batch }
   const item = toMain(ev, d)
   if (prior && item) events.set(ev.id, waiting, { item })
