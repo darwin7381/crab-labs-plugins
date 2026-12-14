@@ -264,3 +264,15 @@ test('two daemons bootstrap one offset index while a legacy reader holds its dat
     } finally { check.close() }
   } finally { legacy.close() }
 })
+
+for (const mode of ['pull', 'take-pending', 'take-ack']) {
+  test.skipIf(!process.env.LANES_15956_DIR)(`1.59.56 receives the correction and owes Joey after downgrade (${mode})`, () => {
+    const root = dir()
+    for (const phase of ['seed', 'old']) {
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/handoff-downgrade.ts'), phase, mode],
+        { cwd: phase === 'old' ? process.env.LANES_15956_DIR! : import.meta.dir, env: { ...process.env, HOME: root, LANES_DIR: root,
+          GENESIS_LANES: '1', LANES_INBOX_PORT: '0', LANES_TG_PORT: '0', LANES_WAKE_DECIDE: '', GENESIS_LOGOS_URL: '' } })
+      expect(result.success, phase + ' ' + result.stderr.toString()).toBe(true)
+    }
+  })
+}

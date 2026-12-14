@@ -1505,7 +1505,7 @@ export function triggerOfItem(row: Record<string, any>): { trigger: TurnTrigger;
 }
 /** PL7 (M4): an item is owed to the main (offered, pulled, wakes) only while its event carries an open main obligation */
 function itemOwed(r: Row): boolean {
-  return r.kind !== 'digest' && !!r.event && ((events?.get(String(r.event))?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === r.id || o.earlier?.includes(r.id)))
+  return !r.pending_correction && r.kind !== 'digest' && !!r.event && ((events?.get(String(r.event))?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === r.id || o.earlier?.includes(r.id)))
 }
 /** WO-169 (the observation's queue): the main's items not yet handed into its conversation (queued) / handed in, not yet in a turn (offered).
  *  Only what is still owed to it: a row whose obligation was met or dropped another way stays `queued` in M1 and is never offered. Counting those,
@@ -4362,9 +4362,12 @@ function settleReminderWrite(key: string, id?: string): void {
     if (waitingForFollowupId) { waitingForFollowupId = false; onGateOpen?.() }
     return
   }
-  if (key.startsWith('handoff-correction:') && waitingForFollowupId) {
-    waitingForFollowupId = false
-    onGateOpen?.()
+  if (key.startsWith('handoff-correction:')) {
+    // A newly created self Item starts at v1. A permanent rejection leaves
+    // the journal delivery local, with its report still owed.
+    settleCorrection(key, id ? { kind: 'self', from: D.agent, onsen_item_id: id, onsen_version: 1 } : undefined)
+    if (waitingForFollowupId) { waitingForFollowupId = false; onGateOpen?.() }
+    return
   }
   if (!events || !key.startsWith('promise:')) return
   const event = key.slice('promise:'.length, key.lastIndexOf(':'))
@@ -4374,8 +4377,26 @@ function settleReminderWrite(key: string, id?: string): void {
   else events.set(event, ob.id, { self: undefined, local_reminder: true })
 }
 
+function settleCorrection(key: string, ref?: ItemRef): boolean {
+  const ob = events?.get(key)?.obligations?.find((o: Ob) => o.kind === 'main' && o.state === 'open')
+  const row = ob?.item && journal.get('msg', ob.item)
+  if (!row || row.state === 'done') return false
+  if (row.pending_correction || ref && ref.onsen_version > (row.onsen_items?.[0]?.onsen_version ?? 0)) {
+    const fields = ref ? { onsen_items: [ref] } : {}
+    if (ref) events.note(key, fields)
+    journal.write('msg', row.id, row.state, { ...fields, pending_correction: false })
+    void main.pump()
+  }
+  return true
+}
+
 function restoreRejectedReminders(): void {
   if (!S || !events || !itemClient) return
+  // Recover either side of a crash between the journal, spool and receipt.
+  for (const row of main.items(r => r.state === 'queued' && r.pending_correction)) {
+    const id = itemClient.writtenItemId(row.event)
+    if (id || !itemClient.hasPendingItemCreate(new Set([row.event]))) settleReminderWrite(row.event, id)
+  }
   for (const key of itemClient.rejectedSelfCreates()) if (!itemClient.writtenItemId(key)) settleReminderWrite(key)
 }
 /** C1 journaled receipt obligations alongside taken Items. S3 now supplies those receipts. */
@@ -5351,6 +5372,8 @@ export function routeOwnItem(row: InboxItem, item: ItemRef, text: string): void 
       e.onsen_items?.some((ref: ItemRef) => originals.has(ref.onsen_item_id))).flatMap(e => e.handoff_updates)
     const update = updates.find(u => itemClient!.writtenItemId(u.key) === row.id)
     if (update) {
+      if (settleCorrection(update.key, item)) return
+      // Older journals only have handoff_updates. Also allow a new delivery after a cut.
       recordInbound(ev, { owner: 'main', obligations: [
         { kind: 'main', level: 'handed', owner: 'main', handoff: update.hid, attention: update.attention },
         { kind: 'joey', level: 'line', state: 'handed', owner: 'main' },
@@ -7090,16 +7113,31 @@ function addToMain(evId: string, o: Ob, lane: Lane, text: string, options: { car
   const full = text
   const body = handoffPreview(full, HANDOVER_RECORD_MAX, hid)
   const refs: ItemRef[] | undefined = events.get(evId)?.onsen_items
-  if (refs?.length) {
-    if (!attention) return hid
-    // The original claim was reassigned to the main. Its note is already on the wire.
-    // Give the correction its own claim, with the same handoff id and references to the original Items.
-    if (!itemWriter) throw new Error('handoff_main: no Onsen Item writer is available for the correction')
-    const item = ownItem('self', 'main', handoffContent(evId, hid, body), null, undefined, null,
-      refs.map(ref => ({ kind: 'item', value: ref.onsen_item_id })))
+  if (refs?.length && !attention) return hid
+  if (attention && (refs?.length || !o.card)) {
+    // Every correction has its own delivery and report. 1.59.56 only knows
+    // one item per main obligation and treats an unlinked self Item as FYI.
+    if (refs?.length && !itemWriter) throw new Error('handoff_main: no Onsen Item writer is available for the correction')
     const key = `handoff-correction:${hid}:${randomUUID()}`
-    events.push(evId, 'handoff_updates', { key, attention, hid })
-    itemWriter({ key, item })
+    const content = handoffContent(evId, hid, body)
+    const due = Date.now() + (canWait(attention) ? idleDelay(main.handoffWakes()) : 0) + HANDOFF_DUE_MS()
+    events.open(key, { class: 'followup', owner: 'main', from: lane.id, text, fields: { correction_of: evId },
+      obligations: [
+        { kind: 'main', level: 'handed', owner: 'main', handoff: hid, attention, what: handoffPreview(full, 600, hid), due_at: due },
+        { kind: 'joey', level: 'line', state: 'handed', owner: 'main' },
+      ] })
+    // Current daemons wait for the claim. An older daemon ignores the flag
+    // and can deliver immediately, even before the POST returns.
+    const id = main.enqueue('handoff', { method: 'notifications/claude/channel', params: { content,
+      meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: hid } } },
+      { event: key, fields: { handoff: hid, ...(refs?.length && { pending_correction: true }) } })
+    events.set(key, x => x.kind === 'main', { item: id })
+    if (refs?.length) {
+      events.push(evId, 'handoff_updates', { key, attention, hid })
+      const item = ownItem('self', 'main', content, null, undefined, null,
+        refs.map(ref => ({ kind: 'item', value: ref.onsen_item_id })))
+      itemWriter!({ key, item })
+    }
   } else {
     if (attention) events.set(evId, o.id, { attention })
     const item = carry ? main.enqueue('carry', { method: 'notifications/claude/channel', params: { ...carry, content: handoffPreview(carry.content, HANDOVER_RECORD_MAX, hid) } }, { event: evId, fields: { handoff: hid } })

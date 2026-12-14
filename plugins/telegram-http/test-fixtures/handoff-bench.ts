@@ -199,6 +199,9 @@ try {
         cls: 'peer', trigger: 'peer', closers: [] } as any, 'handoff_main',
       { text, peer: 'trader', key: 'repair', source: 'watch', urgency: 'can_wait' })
       assert.match(result, /correction/)
+      const row = M.items(r => r.kind === 'handoff' && r.notif.params.content.includes(text)).at(-1)!
+      assert(!pending.includes(row.event))
+      pending.push(row.event)
     }
     await hand('repair', 'alert', 'can_wait')
     await correct('second reading')
@@ -206,6 +209,7 @@ try {
     assert.match(both, /repair alert/)
     assert.match(both, /second reading/)
     L.mainReplied(null, 901)
+    for (const id of pending.splice(0)) assert.equal(E.mainObs(id).length, 0)
     await correct('final reading')
     assert(!(await hook('PostToolUse', { tool_name: 'Read' })).additionalContext?.includes('final reading'))
     assert.match((await hook('Stop')).block ?? '', /final reading/)
