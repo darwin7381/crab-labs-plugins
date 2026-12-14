@@ -146,7 +146,7 @@ try {
     now += 5 * minute
     await M.pump()
     assert.equal(offers.length, used)
-    await hand('immediate', 'stop', 'now')
+    await hand('later', 'stop', 'now')
     assert.equal(offers.length, used + 1)
     assert(!offers.at(-1).content.includes('later routine'))
     turn++

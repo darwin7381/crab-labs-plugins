@@ -81,7 +81,8 @@ export function canWait(h?: Handoff, now = Date.now()): boolean {
 }
 
 export function sameMatter(a?: Handoff, b?: Handoff): boolean {
-  return !!a?.key && !!a.peer && a.peer === b?.peer && a.key === b.key && Math.abs(a.at - b.at) <= MERGE_MS
+  return !!a?.key && !!a.peer && a.peer === b?.peer && a.key === b.key && a.urgency === b.urgency &&
+    canWait(a) === canWait(b) && Math.abs(a.at - b.at) <= MERGE_MS
 }
 
 /** Only the first source opens a channel item. Keep each source's content, including its ledger link and Joey's original words. */
@@ -90,7 +91,7 @@ export function renderGroups(rows: Row[], render: (row: Row, body?: string) => s
   const latest = new Map<string, Row[]>()
   for (const r of rows) {
     const h: Handoff | undefined = r.attention
-    const key = h && JSON.stringify([h.peer, h.key])
+    const key = h && JSON.stringify([h.peer, h.key, h.urgency, canWait(h)])
     const group = key && latest.get(key)
     if (group && sameMatter(group[0]!.attention, h)) group.push(r)
     else {

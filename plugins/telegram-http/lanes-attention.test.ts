@@ -24,6 +24,7 @@ test('same peer, case-sensitive object, five minutes from first source and earli
   expect(sameMatter(plan(), plan({ peer: ' trader ', source: 'own watch' }, 300_000))).toBe(true)
   expect(sameMatter(plan(), plan({}, 300_001))).toBe(false)
   expect(sameMatter(plan(), plan({ peer: 'other' }))).toBe(false)
+  expect(sameMatter(plan(), plan({ urgency: 'now' }))).toBe(false)
   expect(sameMatter(plan(), plan({ key: 'ticket:abc' }))).toBe(false)
   expect(canWait(plan({ deadline: '2026-12-14T15:00:00Z' }), at + 3600_000)).toBe(false)
   expect(canWait(plan(), at)).toBe(true)

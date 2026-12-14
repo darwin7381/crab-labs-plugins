@@ -801,10 +801,10 @@ export function createMain(E: MainEnv) {
       const peers = callSenders(it.onsen_items ?? [])
       let riders = items(r => {
         if (r.id === it.id || r.state !== 'queued' || r.task_checks) return false
-        if (r.attention && !heldCut(r)) {
-          // The oldest routine handoff opens the idle batch. No unrelated offer can drag one in early.
-          if (!it.attention || waitsRetry(r) || !(canWait(it.attention) && canWait(r.attention) ||
-            sameMatter(it.attention, r.attention) || hasCallFrom(r.onsen_items, peers) && !canWait(r.attention))) return false
+        if (r.attention && (!heldCut(r) || canWait(r.attention))) {
+          // An urgent lead must never pull a routine rider into its offer.
+          if (!it.attention || waitsRetry(r) || canWait(it.attention) !== canWait(r.attention)) return false
+          if (!canWait(r.attention) && !sameMatter(it.attention, r.attention) && !hasCallFrom(r.onsen_items, peers)) return false
         } else if (handback(it) || (handback(r) && !batchedRider(r)) ||
           !(hasCallFrom(r.onsen_items, peers) || heldCut(r) || r.reason === 'batched' ||
             r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) ||

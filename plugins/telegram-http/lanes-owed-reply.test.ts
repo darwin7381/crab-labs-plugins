@@ -484,11 +484,32 @@ test('an answered thread cannot waive a later loss or a fresh question', async (
     await L.noteMainOutbound(req, thread, 1, 'chiron', '請查價')
     const answer = peerMessage(String(++next), '價格 1200', { thread, ...(quoted && { reply_to_id: String(req) }) })
     L.toMainDirect(answer)
+    const ids = [answer.id]
     for (const text of ['已停損 2 BTC，實盤虧損 3%', '報價 1200 還是 1500？', 'Tuesday or Wednesday?', '你那邊是 1,200？']) {
       const followup = peerMessage(String(++next), text, { thread })
       L.toMainDirect(followup)
+      ids.push(followup.id)
       expect(E.mainObs(followup.id).map(o => o.kind), text).toEqual(['joey', 'peer'])
     }
     expect(L.__lanesState().outbound[req]?.answer).toBe(answer.id)
+    await (await bindTurn(ids, true)).end()
   }
+})
+
+test('unrelated handoffs from the same lane thread remain separate at Stop', async () => {
+  const prompt_id = randomUUID()
+  await hook('UserPromptSubmit', { prompt_id, dids: [] })
+  const handed: string[] = []
+  for (const text of ['甲案的報表', '乙案的行程']) {
+    const tok = laneDelivery(peerMessage(String(++next), '收到', { line: 'mail', thread: 'adam#t-900a' }))
+    handed.push(tok.evId)
+    expect(await L.callLaneTool(tok, 'handoff_main', { text, urgency: 'can_wait' })).toContain('handed to the main')
+  }
+  const delivery = (await hook('Stop', { prompt_id })).block
+  expect(delivery).toContain('甲案的報表')
+  expect(delivery).toContain('乙案的行程')
+  expect(delivery).not.toContain('同一件事')
+  for (const id of handed) expect(E.mainObs(id).some(o => o.kind === 'joey')).toBe(true)
+  L.mainReplied(null, ++next)
+  await hook('Stop', { prompt_id, phase: 'final' })
 })
