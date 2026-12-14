@@ -568,6 +568,7 @@ export class LanesTap {
   journal(row: Row, line: Record<string, unknown>): void {
     const F = this.o.facts
     if (row.rec === 'msg') {
+      if (line.handled_by) return  // an answer recorded on a bound item is not another intake
       if (line.reason === 'call_already_final') return  // closed before delivery; the remote Call already has its outcome
       // WO-175: a Call's turn moments on the main: bound into a turn → running; the turn ended (its Stop, final once the record shows it over) →
       // completed; bound again after that Stop (the turn went on) → not yet; back in the queue after it was in a turn (cut, failed, its gen gone) → accepted
@@ -580,6 +581,9 @@ export class LanesTap {
         else if (line.state === 'queued' && this.callBound.delete(rid)) C.putBack(ev, call, 'main', row.ts)
         if (this.callBound.size > 2_000) this.callBound.delete(this.callBound.values().next().value!)
       }
+      // Retiring a previously answered rider is neither a new delivery fact nor
+      // a successful Stop of the failed turn that carried it.
+      if (line.reason === 'answered_before_cut') return
       const meta = (row.notif?.params as any)?.meta
       const j = row.person_message_ids?.length && meta?.chat_id && meta?.message_id ? { chat: meta.chat_id, id: meta.message_id } : this.o.joey(meta)
       if (j && line.state === 'offered') F.inSession(j.chat, j.id, 'main', row.ts, row.wall_blocked)   // WO-165: written into the idle main's stream

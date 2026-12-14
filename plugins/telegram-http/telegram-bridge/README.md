@@ -80,6 +80,7 @@ One long poll of `GET /v1/bridge/feed?after=<cursor>&wait=50&limit=100`. The cur
 - **receipt.**
   - `delivered` shows typing.
   - `in_session` sets ✍ (`onsen-visible.ts SeenReactor`) and shows typing.
+  - A `blocked` receipt can draw one silent warning under an unanswered message sent in the last 15 minutes. The bridge uses the original Telegram or Onsen message time and checks history once if the time is missing. An unverified message gets no warning. The next `in_session` or `turn_end` removes the warning. Startup also removes outdated warnings once the bot owns its endpoint.
   - Older than 15 min: dropped. Typing shows only within 10 s.
 - **action** (one per assignee, in their DM). The summary and body (a `source: "menu"` Action is its body alone), with a button per option (or a link button for a form), as one message. An open Action whose `expires_at` is under 60 s away shows the seconds left on each button 「…（5）」, edited once a second; the buttons go at 0. A cancelled or expired Action with a `note` shows 「→ <note>」. Then `POST /v1/bridge/actions/<id>/delivery` reports the messages it became.
 - **action_resolved** (`outcome` is the Action's state). The buttons give way to `→ <option_label>（<who>）`, or `→ 已取消` / `→ 已過期`. The messages come from `client_msg_ids`, else from `state.json`.
@@ -116,6 +117,7 @@ One long poll of `GET /v1/bridge/feed?after=<cursor>&wait=50&limit=100`. The cur
 | `POST /api/onsen/v1/bridge/reactions` | `{member, chat, client_msg_id, client_user_id, emojis, at}` |
 | `POST /api/onsen/v1/bridge/actions/<id>/resolve` | `{client_user_id, option, at}` |
 | `GET /api/onsen/v1/bridge/feed?after=&wait=50&limit=100` | answer `{items, next}` (no envelope; `next` kept as an opaque string) |
+| `GET /api/onsen/messages/<id>?agent=<member>&chat=<chat>` | Original message for a blocked receipt. Older warnings use `tg:<Telegram id>`. |
 | `POST /api/onsen/v1/messages/<id>/delivery` | `{client:"telegram", state:"sent"/"failed", client_msg_ids, at, error}` (`error` null when sent; `timeout…` when Telegram didn't answer) |
 | `POST /api/onsen/v1/bridge/actions/<id>/delivery` | `{client_user_id, client_msg_ids}` (after an Action's buttons are drawn; Onsen 0.35.1) |
 | `PUT /api/onsen/v1/bridge/threads` | `{member, chat, thread, client_thread}`. In groups, `(chat, client_thread)` identifies the topic across bots. |

@@ -433,7 +433,7 @@ describe('the bridge, end to end against the fakes', () => {
     const t = TOK.alpha, chat = String(JOEY)
     const lines = () => tg.callsOf(t, 'sendMessage').filter(p => String(p.chat_id) === chat && String(p.text ?? '').startsWith('⚠️'))
     const r0 = tg.callsOf(t, 'setMessageReaction').length
-    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', state: 'blocked',
+    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', sent_at: new Date().toISOString(), state: 'blocked',
       blocked_by: 'usage_limit', retry_after: '2026-12-03T15:00:00Z' })
     await until(() => lines().length === 1, 3000, 'the ⚠️ line')
     const l = lines()[0]
@@ -441,14 +441,14 @@ describe('the bridge, end to end against the fakes', () => {
     expect(l.disable_notification).toBe(true)
     expect(l.reply_parameters?.message_id).toBe(7001)
     expect(tg.callsOf(t, 'setMessageReaction').length).toBe(r0)
-    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', state: 'blocked',
+    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', sent_at: new Date().toISOString(), state: 'blocked',
       blocked_by: 'usage_limit', retry_after: null })
     await Bun.sleep(400)
     expect(lines().length).toBe(1)                    // one line per message
     const sent = tg.sentTo(t, chat).find(x => String(x.text ?? '').startsWith('⚠️'))!
     onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', state: 'in_session' })
     await until(() => tg.callsOf(t, 'deleteMessage').some(p => Number(p.message_id) === sent.message_id), 3000, 'the line deleted')
-    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b2', client_msg_id: '7002', state: 'blocked', blocked_by: 'usage_limit' })
+    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b2', client_msg_id: '7002', sent_at: new Date().toISOString(), state: 'blocked', blocked_by: 'usage_limit' })
     await until(() => lines().length === 2, 3000, 'a second message: its own line')
     expect(lines()[1].text).toBe('⚠️ 送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送')
     const second = tg.sentTo(t, chat).filter(x => String(x.text ?? '').startsWith('⚠️'))[1]!
