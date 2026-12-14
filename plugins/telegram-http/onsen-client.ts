@@ -2257,12 +2257,14 @@ function tgIdOf(m: any): string | undefined {
   return a ? String(a.client_ref).split(':').pop() : undefined
 }
 const ref = (m: any): string => { const tg = tgIdOf(m); return [m.id != null ? `#${m.id}` : '', tg ? `tg:${tg}` : ''].filter(Boolean).join(' ') || '#?' }
-const oneLine = (s: string): string => s.replace(/\s*\n\s*/g, ' ⏎ ').trim()
+const breaks = /\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/g
+const oneLine = (s: string): string => s.replace(breaks, ' ⏎ ').trim()
+const continued = (s: unknown) => String(s ?? '').replace(breaks, '\n│ ')
 function conversationOf(m: any): string {
   return m.agent ? `${m.agent}${m.chat ? ' / ' + m.chat : ''}｜` : ''
 }
 function lineOf(m: any, joey: string, cutAt = CUT, complete = false): string {
-  const full = complete ? String(m.body ?? '') : oneLine(String(m.body ?? ''))
+  const full = complete ? continued(m.body) : oneLine(String(m.body ?? ''))
   // a body already cut at CUT (Onsen's list, the spool) is not cut again at CUT; a shorter cut (WO-144: the lane opening's block) cuts it again
   const over = !complete && [...full].length > cutAt && (!m.truncated || cutAt < CUT)
   const body = over ? [...full].slice(0, cutAt).join('') : full
@@ -2327,13 +2329,13 @@ export function formatFull(m: any, joey = ''): string {
   const evs = Array.isArray(m.events) ? m.events : []
   const evLines = evs.map((e: any) => {
     const who = whoOf({ sender: e.actor, sender_part: e.actor_part }, joey)
-    if (e.kind === 'edit') return `- ${whenUtc(e.at)} ${who} 改成：${e.body ?? ''}`
-    if (e.kind === 'reaction') return `- ${whenUtc(e.at)} ${who} 按了 ${e.data?.emoji ?? '（收回表情）'}`
+    if (e.kind === 'edit') return `- ${whenUtc(e.at)} ${who} 改成：${continued(e.body)}`
+    if (e.kind === 'reaction') return `- ${whenUtc(e.at)} ${who} 按了 ${oneLine(String(e.data?.emoji ?? '（收回表情）'))}`
     if (e.kind === 'retract') return `- ${whenUtc(e.at)} ${who} 收回了這則`
     if (e.kind === 'edit_delivered') return `- ${whenUtc(e.at)} 改過的內容交給了 agent${e.data?.replaced_in_queue ? '（原訊息還在佇列裡，直接換掉）' : ''}`
     return `- ${whenUtc(e.at)} ${who} ${e.kind}`
   })
-  return `${conversationOf(m)}${whenUtc(m.at)}｜${whoOf(m, joey)}｜${ref(m)}${extra ? `｜${extra}` : ''}\n${String(m.body ?? '')}${att}${evLines.length ? `\n事件：\n${evLines.join('\n')}` : ''}`
+  return `${conversationOf(m)}${whenUtc(m.at)}｜${whoOf(m, joey)}｜${ref(m)}${extra ? `｜${oneLine(extra)}` : ''}\n│ ${continued(m.body)}${att}${evLines.length ? `\n事件：\n${evLines.join('\n')}` : ''}`
 }
 
 export { CHAT_HISTORY_TOOL, FORM_CLOSE_TOOL, formClose } from './onsen-tool.ts'

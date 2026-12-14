@@ -407,15 +407,15 @@ describe('chat_history', () => {
     await c.syncNow(true)
 
     const start = on.calls.length
-    expect(await c.queryHistory({ id: '1' })).toContain('#3 tg:1\nJoey DM')
-    expect(await c.queryHistory({ id: '1', chat: String(group.id) })).toContain('#2 tg:1\ngroup')
+    expect(await c.queryHistory({ id: '1' })).toContain('#3 tg:1\n│ Joey DM')
+    expect(await c.queryHistory({ id: '1', chat: String(group.id) })).toContain('#2 tg:1\n│ group')
     expect(await c.queryHistory({ id: '2' })).toContain('找不到')
     expect(on.calls.slice(start).map(x => x.path)).toEqual([
       `/alias/telegram/${AGENT}/${JOEY}/1`, '/messages/3',
       `/alias/telegram/${AGENT}/${group.id}/1`, '/messages/2',
       `/alias/telegram/${AGENT}/${JOEY}/2`,
     ])
-    expect(await c.queryHistory({ id: '#1' })).toContain('#1 tg:182\nother conversation')
+    expect(await c.queryHistory({ id: '#1' })).toContain('#1 tg:182\n│ other conversation')
   })
 
   test('full text and events by list id, Telegram alias, or the Onsen ids used in reply and page tags', async () => {
@@ -473,7 +473,7 @@ describe('chat_history', () => {
     on.st.hang = true
     const answer = await c.queryHistory({ id: '3114' })
     expect(answer.split('\n')[0]).toMatch(/Onsen 連不上.*秒內沒回應.*本機暫存/)
-    expect(answer).toEndWith('tg:3114\nDM')
+    expect(answer).toEndWith('tg:3114\n│ DM')
     const search = await c.queryHistory({ q: 'missing|DM|edit' })
     expect(search).toContain('tg:3114｜DM')
     expect(search).not.toMatch(/another|group/)
@@ -484,7 +484,7 @@ describe('chat_history', () => {
     c.recordMessage(inboundItem(AGENT, tgMsg(3114, 'cached copy'), 'cached copy'))
     await c.syncNow(true)
     on.readErrors.set('/messages/1', 503)
-    expect(await c.queryHistory({ id: '3114' })).toMatch(/Onsen 連不上（HTTP 503）.*本機暫存[\s\S]*tg:3114\ncached copy$/)
+    expect(await c.queryHistory({ id: '3114' })).toMatch(/Onsen 連不上（HTTP 503）.*本機暫存[\s\S]*tg:3114\n│ cached copy$/)
     on.st.status5xx = true
     expect(await c.queryHistory({ id: '#3114' })).toMatch(/Onsen 連不上（HTTP 503）.*本機暫存[\s\S]*找不到 #3114。$/)
   })
@@ -517,21 +517,21 @@ describe('chat_history', () => {
     expect(parseWhen('', now)).toBeUndefined()
     expect(() => parseWhen('昨天', now)).toThrow('看不懂時間')
     expect(formatList([], 0)).toContain('共 0 則，顯示 0 則')
-    expect(formatFull({ id: 7, at: '2026-11-24T21:45:00Z', direction: 'in', sender: 'joey', body: 'b', client_msg_id: '9', events: [] })).toBe('11-24 21:45Z｜Joey｜#7 tg:9\nb')
-    expect(formatFull({ id: 8, agent: 'kot', chat: '-10042', direction: 'in', sender: 'agent:eve', from: 'eve', body: 'hi' })).toContain('｜eve｜#8\nhi')
+    expect(formatFull({ id: 7, at: '2026-11-24T21:45:00Z', direction: 'in', sender: 'joey', body: 'b', client_msg_id: '9', events: [] })).toBe('11-24 21:45Z｜Joey｜#7 tg:9\n│ b')
+    expect(formatFull({ id: 8, agent: 'kot', chat: '-10042', direction: 'in', sender: 'agent:eve', from: 'eve', body: 'hi' })).toContain('｜eve｜#8\n│ hi')
     // the full row as the live API gives it (fleet-core b82ab67, read 11-25): sender agent:<name> + sender_part, the Telegram id in meta / aliases
     expect(formatFull({ id: 15200, agent: 'epeius', chat: '1828173984', at: '2026-11-24T21:54:34+00:00', direction: 'out', sender: 'agent:epeius', sender_part: 'main', kind: 'text',
       body: 'b', status: 'ok', meta: { source: 'session-jsonl:reply', client_msg_id: '538' }, aliases: [{ client: 'telegram', scope: 'epeius', client_ref: '1828173984:538' }], attachments: [], events: [] }))
-      .toBe('epeius / 1828173984｜11-24 21:54Z｜main｜#15200 tg:538\nb')
+      .toBe('epeius / 1828173984｜11-24 21:54Z｜main｜#15200 tg:538\n│ b')
     expect(formatFull({ id: 1, at: '2026-11-24T21:54:34Z', direction: 'out', sender: 'agent:epeius', sender_part: 'epeius.reflex.1', body: 'x', aliases: [{ client: 'telegram', client_ref: '1:77' }] }))
-      .toBe('11-24 21:54Z｜epeius.reflex.1｜#1 tg:77\nx')
+      .toBe('11-24 21:54Z｜epeius.reflex.1｜#1 tg:77\n│ x')
   })
 
   test('WO-197 (Chiron 18:46Z, 「轉傳自 [object Object]」): a forwarded message names who it came from as the tag does, whatever shape Onsen keeps it in', () => {
     // GET /api/onsen/messages/<id>: forward_from is JSONB (fleet-core onsen._forward): {origin: <the daemon's one-line form>} (switch off, tg:1159),
     // {origin: <the bridge's display name>} (connector, tg:1139)
     const row = (forward_from: unknown) => ({ id: 43683, at: '2026-11-26T17:49:57Z', direction: 'in', sender: 'joey-test', body: 'R4：只回一個字：好', client_msg_id: '1159', forward_from, events: [] })
-    expect(formatFull(row({ origin: 'tg:6736970916 @awesometon5 awesometon5' }))).toBe('11-26 17:49Z｜joey-test｜#43683 tg:1159｜轉傳自 awesometon5\nR4：只回一個字：好')
+    expect(formatFull(row({ origin: 'tg:6736970916 @awesometon5 awesometon5' }))).toBe('11-26 17:49Z｜joey-test｜#43683 tg:1159｜轉傳自 awesometon5\n│ R4：只回一個字：好')
     expect(formatFull(row({ origin: 'awesometon5' }))).toContain('｜轉傳自 awesometon5\n')
     expect(formatFull(row({ origin: 'tg:42 Mary Ann' }))).toContain('｜轉傳自 Mary Ann\n')
     expect(formatFull(row({ origin: 'hidden:Old Friend' }))).toContain('｜轉傳自 Old Friend\n')
