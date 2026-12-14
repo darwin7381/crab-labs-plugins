@@ -7592,7 +7592,8 @@ export function dueTick(now = Date.now()): void {
       const why = mainOnIt(e, o, now)
       if (why) { if (!heldDue.has(o.id)) { heldDue.add(o.id); if (heldDue.size > 1000) heldDue.clear(); logos('lane.handoff_due_held', { event: e.id, handoff: o.handoff ?? o.id, why }) } continue }
       // WO-201 (point 5): the main cannot act (walled, offline): no handoff-due / card-due push now; after it can, the clock goes on without that time
-      const from = Date.parse(String(o.woke === 'due' ? o.woke_at ?? '' : (o as Ob & { at?: string }).at ?? '')) || (o.due_at! - HANDOFF_DUE_MS())
+      const from = Date.parse(String(o.woke === 'due' ? o.woke_at ?? '' : (o as Ob & { at?: string }).at ?? '')) ||
+        o.attention?.at || (o.due_at! - HANDOFF_DUE_MS())
       const paused = down ? 0 : mainDownMs(from, now)
       if (down || (!expired(o) && now < o.due_at! + paused)) {
         const k = `${o.id}:${down ? 'down' : 'paused'}`

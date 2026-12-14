@@ -300,8 +300,9 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
   function due(now: number, dueEarly?: (o: Ob) => boolean): Array<{ e: Row; o: Ob }> {
     const out: Array<{ e: Row; o: Ob }> = []
     for (const e of J.rows('event', r => r.state === 'open')) for (const o of (e.obligations ?? []) as Ob[]) {
-      if (!(o.state === 'open' || (o.state === 'handed' && (o.ring || o.kind === 'peer' || o.local_reminder))) || o.due_at == null) continue   // 002w (B): a handed answer
-      if (now < o.due_at && !dueEarly?.(o)) continue
+      if (!(o.state === 'open' || (o.state === 'handed' && (o.ring || o.kind === 'peer' || o.local_reminder)))) continue   // 002w (B): a handed answer
+      // A restored correction can retain its original handoff time without a fallback due_at.
+      if ((o.due_at == null || now < o.due_at) && !dueEarly?.(o)) continue
       if (o.ring ? o.rang : o.told) continue
       out.push({ e, o })
     }

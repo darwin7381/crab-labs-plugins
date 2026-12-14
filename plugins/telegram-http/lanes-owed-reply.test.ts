@@ -586,7 +586,7 @@ test('mail keeps sender-relative hours, the earlier body deadline and human auth
   }
 })
 
-for (const mode of ['pull', 'take']) test(`one 40-minute tool call gives Joey one notice at minute 15 and still owes the report (${mode})`, async () => {
+for (const mode of ['pull', 'take', 'take-restored']) test(`one 40-minute tool call gives Joey one notice at minute 15 and still owes the report (${mode})`, async () => {
   const prompt_id = randomUUID()
   const clock = Date.now
   const start = clock()
@@ -595,11 +595,11 @@ for (const mode of ['pull', 'take']) test(`one 40-minute tool call gives Joey on
   const notices = () => pushes.filter(s => s.includes(text))
   const ref = { kind: 'schedule', from: 'scheduler', onsen_item_id: String(++next), onsen_version: 1 }
   const ev = peerMessage(String(++next), 'scheduled', { from: ref.from, trigger: 'scheduled', item_kind: 'scheduled',
-    ...(mode === 'take' && { onsen_items: [ref] }) })
+    ...(mode !== 'pull' && { onsen_items: [ref] }) })
   await hook('UserPromptSubmit', { prompt_id, dids: [] })
   try {
     Date.now = () => now
-    if (mode === 'take') {
+    if (mode !== 'pull') {
       mainState = 'busy'
       L.useItemReceiver({ mode: { active: true, canReceive: true }, bind() {}, report() {},
         claims: { owns: () => true, callsInTurn: () => [], handbackInTurn: () => false, checkMainCall: () => 'open',
@@ -609,11 +609,12 @@ for (const mode of ['pull', 'take']) test(`one 40-minute tool call gives Joey on
     }
     const tok = laneDelivery(ev)
     await L.callLaneTool(tok, 'handoff_main', { text, urgency: 'can_wait' })
-    if (mode === 'take') {
+    if (mode !== 'pull') {
       L.toMainForm({ ...ev, text, notif: { ...ev.notif, params: { content: text, meta: ev.meta } },
         onsen_items: [{ ...ref, main: true, onsen_version: 2, reason: 'reassigned' }] })
       // The persisted fallback can include a 15-minute idle batch plus 5 minutes.
-      E.set(tok.evId, o => o.kind === 'main', { due_at: start + 20 * 60_000 })
+      // A correction restored from handoff_updates after a cut has no due_at.
+      E.set(tok.evId, o => o.kind === 'main', { due_at: mode === 'take-restored' ? undefined : start + 20 * 60_000 })
     }
     const queued = () => L.__main().items(r => r.event === tok.evId && r.state === 'queued')
     expect(queued()[0]?.attention.urgency).toBe('can_wait')
