@@ -31,6 +31,12 @@ When a turn ends without a normal Stop, M1 also checks for genuine output after 
     "Changed since" compares versions, never timestamps (two lines can share a millisecond).
   - Folding never offers anything. Items left `queued` are offered when M1 next finds an idle gen. Items left `offered` or `bound` stay with the gen they
     belonged to; if that process is gone, `kill -0` ends the gen and puts them back to `queued`. So a daemon restart re-offers each queued item exactly once.
+- **Completed records.** The daemon keeps active work in memory. The boot fold and live writes put
+  `done` messages, `closed` events, `exited` runs and `gone` generations in private SQLite temporary
+  tables. A small cache holds up to 128 recently completed rows or 512 KiB of encoded data, whichever
+  comes first. A later transition can reopen any record with its original creation order and version.
+  SQLite releases the temporary tables on close. Restart and downgrade use the same JSONL files and
+  the existing ledger index.
 - **`GET /lanes/state`** on the tg daemon's HTTP port (loopback token, like every `/lanes/` route) serves the folded state:
   `{current_gen, wall, msg: [...], main: [...], event: [...], run: [...]}`. Each record has its fields plus `created` (the ts of its first line) and `version`.
 

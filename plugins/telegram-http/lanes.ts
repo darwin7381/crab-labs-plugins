@@ -362,6 +362,7 @@ export function lanesInit(deps: LanesDeps): void {
     catch (e) { D.log('warn', `lanes: journal index unavailable: ${e}`) }
     loadState()
     if (retitleThreads('start')) saveState()        // WO-164 titles: the open threads get their titles from the key (Onsen: at the handshake's sync)
+    journal?.close()
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.jsonl'))
     journal.load(!!itemReceiver, LANES_DIR, stateWarning)
     itemReceiver?.claims.restoreMessageIds(journal)
@@ -586,7 +587,7 @@ function handoffWhat(o: Ob, fallback: unknown, max: number): string {
 }
 export function openHandoffsLines(): string[] {
   const out: string[] = []
-  for (const e of events?.rows(r => r.state === 'open') ?? []) for (const o of (e.obligations ?? []) as Ob[]) {
+  for (const e of journal?.pending('event', r => r.state === 'open') ?? []) for (const o of (e.obligations ?? []) as Ob[]) {
     if (o.kind !== 'main' || o.state !== 'open') continue
     if (o.card && deferDecisionsOn()) continue                                     // WO-128 (item 4): a decision card is listed in the mailbox, not here
     const what = handoffWhat(o, e.text, 160).replace(/\s+/g, ' ').trim()
@@ -594,7 +595,7 @@ export function openHandoffsLines(): string[] {
     out.push(`- ${e.id}｜來自 ${String(e.from ?? '?')}｜${o.handoff ?? '交給主線'}｜${what || '-'}｜自 ${since ? stamp(since) : '—'}｜期限 ${o.due_at ? stamp(new Date(Number(o.due_at)).toISOString()) : '—'}`)
   }
   // WO-127: a card still waiting on the main's decision stays listed (after a /clear or a compaction too) until it is decided or checked off; same line format
-  if (decisionsOn() && !deferDecisionsOn()) for (const e of events?.rows(r => waitsOf(r).some(pendingWait)) ?? []) for (const w of waitsOf(e).filter(pendingWait)) {   // WO-128: not with it on
+  if (decisionsOn() && !deferDecisionsOn()) for (const e of journal?.rows('event', r => waitsOf(r).some(pendingWait), 'waits') ?? []) for (const w of waitsOf(e).filter(pendingWait)) {   // WO-128: not with it on
     out.push(`- ${e.id}｜來自 ${w.lane}｜信箱 #${w.mail_id} 等你決定（mailbox_decide）｜${(w.decide || w.title || '-').replace(/\s+/g, ' ').trim().slice(0, 160)}｜自 ${stamp(w.at)}｜期限 ${w.deadline ? stamp(w.deadline) : '—'}`)
   }
   return out
@@ -771,7 +772,7 @@ function sendJson(res: ServerResponse, code: number, obj: unknown): void {
 const renewFile = (): string => join(LANES_DIR, 'run', 'renew')
 export function handoverBrief(gen: number): string {
   const commitments = (events?.rows(e => Array.isArray(e.promised)) ?? []).flatMap(e => (e.promised as unknown[]).map(t => `- ${promiseOf(t, e).text.slice(0, 240)}`)).slice(-12)   // M3 (PL1)
-  const mainObs = events.rows(e => e.state === 'open').flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.owner === 'main' && o.state === 'open').map(o => ({ e, o })))
+  const mainObs = journal.pending('event', e => e.state === 'open').flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.owner === 'main' && o.state === 'open').map(o => ({ e, o })))
   const pend = mainObs.filter(x => x.o.kind === 'main').slice(-8).map(x => `- ${x.o.told ? '（已直接告訴 Joey）' : ''}〔${x.o.handoff ?? x.o.id}〕${handoffWhat(x.o, x.e.text, 240)}`)
   const replies = mainObs.filter(x => x.o.kind === 'peer' || x.o.level === 'commitment').map(({ o }) =>
     `- ${o.level === 'commitment' ? '答應' : '待回覆'} ${o.to}：「${String(o.what ?? '').slice(0, 120)}」${o.due_at ? `（${o.level === 'commitment' ? '期限' : '提醒時間'} ${simTime(o.due_at)}）` : ''}`)
@@ -1050,7 +1051,7 @@ function loadState(): void {
   rebuildKeyIndex()
   // Restored JSON has no external references yet. Newly created and addressed
   // rows retain their normal object identity for the lifetime of the daemon.
-  if (Object.keys(S.lanes).length >= 256 || Object.keys(S.threads).length >= 256) {
+  if ([S.lanes, S.threads, S.outbound, S.inbound].some(table => table && Object.keys(table).length >= 256)) {
     let file: StateRowFile | undefined
     try {
       file = new StateRowFile(join(LANES_DIR, 'run'))
@@ -1123,7 +1124,7 @@ export function observeRoutes(fn: ((row: Record<string, unknown>, ctx: RouteTapC
 function lastMainItem(id: string): { id: string; n: number } | null {
   if (!id || D?.role !== 'tg' || !main) return null
   let best: Row | null = null
-  for (const r of main.items(x => x.event === id)) if (!best || r.n > best.n) best = r
+  for (const r of journal.scan('msg', { event: id })) if (!best || r.n > best.n) best = r
   return best ? { id: best.id, n: best.n } : null
 }
 function personTarget(ev: InEvent | null | undefined, state: string, ready: boolean, offered: boolean): WakeState['personTarget'] {
@@ -1137,7 +1138,7 @@ function tapRoute(row: Record<string, unknown>, ev?: InEvent): void {
     const g = D?.role === 'tg' && main ? main.currentGen() : null
     const evId = String(row.event ?? '')
     const wall = g ? main.wallDelivery(g) : null
-    const offered = !!g && main.items(r => r.state === 'offered' && r.gen === g.id).length > 0
+    const offered = !!g && journal.pending('msg', r => r.state === 'offered' && r.gen === g.id).length > 0
     const before = row.target === 'main' ? lastMainItem(evId) : null
     const lane = typeof row.lane === 'string' && S?.lanes ? laneSummary(row.lane) : undefined
     routeTap!(row, {
@@ -1176,7 +1177,7 @@ let handMismatchWarnAt = 0
 let asWakeSeq = 0                                                       // counts asWake entries: an outer hand-over whose decision an inner one made is not checked
 export function observeWakes(fn: ((line: Record<string, unknown>, ctx: WakeTapCtx) => void) | null): void { wakeTap = fn }
 /** the newest M1 item's creation number (0: none) */
-function itemSeq(): number { let n = 0; for (const r of journal?.t.msg.values() ?? []) if (r.n > n) n = r.n; return n }
+function itemSeq(): number { return journal?.lastMessage ?? 0 }
 function decideHand(c: HandDecision): WakeVerdict {
   return decideWake({ kind: c.kind, urgency: c.urgency, sender: c.lane ?? 'router' },
     wakeStateOf(null, { owner: null }), wakeTable(), agentWakeRules(routerCfg()))
@@ -1207,14 +1208,14 @@ function tapWake(line: Record<string, unknown>): void {
     const c = handCtx
     const g = D?.role === 'tg' && main ? main.currentGen() : null
     let did: string | null = null
-    if (c) { let best: Row | null = null; for (const r of journal.t.msg.values()) if (r.event === id && r.n > c.n0 && (!best || r.n > best.n)) best = r; did = best?.id ?? null }
+    if (c) { let best: Row | null = null; for (const r of journal.scan('msg', { event: id })) if (r.event === id && r.n > c.n0 && (!best || r.n > best.n)) best = r; did = best?.id ?? null }
     const e = events?.get(id)
     const tg = e?.tg as { chat_id?: unknown; message_id?: unknown } | undefined
     const run = ((e?.obligations ?? []) as Ob[]).find(o => o.kind === 'receipt' && o.run_id)?.run_id
     wakeTap!(line, {
       kind: c?.kind ?? 'other', rule: c?.rule ?? 'wake-row', ...(c?.urgency ? { urgency: c.urgency } : {}), lane: c?.lane ?? null, mail_id: c?.mail_id ?? null,
       decided_by: c?.verdict ? 'new' : 'old', ...(c?.verdict ? { wake_rule: c.verdict.rule, wake_target: c.verdict.target } : {}),
-      main: g ? { state: String(g.state), offered: main.items(r => r.state === 'offered' && r.gen === g.id).length > 0 } : null,
+      main: g ? { state: String(g.state), offered: journal.pending('msg', r => r.state === 'offered' && r.gen === g.id).length > 0 } : null,
       did,
       rec: e ? { from: e.from != null ? String(e.from) : null, text: e.text != null ? String(e.text) : null, thread: e.thread != null ? String(e.thread) : null,
         tg: tg?.chat_id != null && tg?.message_id != null ? `${tg.chat_id}:${tg.message_id}` : null, run_id: run != null ? String(run) : null,
@@ -1236,7 +1237,7 @@ export function mainQueuedJoey(o: { offered?: boolean } = {}): number {
   // WO-157b (status-latency-lab 「會判錯的」 8): `offered: false` leaves out the item already offered to the main (server.ts asks so once the status says the
   // turn has begun: that item is the one the turn is taking in; counting it made the first row of every turn say queued_joey: 1, 28 of 28)
   const off = o.offered !== false
-  try { return D?.role === 'tg' && main ? main.items(r => r.kind === 'joey' && (r.state === 'queued' || (off && r.state === 'offered'))).length : 0 } catch { return 0 }
+  try { return D?.role === 'tg' && main ? journal.pending('msg', r => r.kind === 'joey' && (r.state === 'queued' || (off && r.state === 'offered'))).length : 0 } catch { return 0 }
 }
 /** tests only: this lanes instance's M1 + M2 and journal */
 export const __main = (): MainApi => main
@@ -1336,6 +1337,7 @@ function threadOwner(t: Pick<Thread, 'lane'>): string | null {
   if (!archive) return null
   if (!archivedOwners.has(t.lane)) {
     const l = archive.summary(t.lane)
+    if (archivedOwners.size >= 512) archivedOwners.delete(archivedOwners.keys().next().value!)
     archivedOwners.set(t.lane, l && l.status !== 'closed' ? l.id : null)
   }
   return archivedOwners.get(t.lane)!
@@ -1504,7 +1506,7 @@ function itemOwed(r: Row): boolean {
 export function mainQueueCounts(withItems = false, priority?: QueuePriority): ObservationQueue | null {
   try {
     if (D?.role !== 'tg' || !main) return null
-    const rows = main.items(r => (r.state === 'queued' || r.state === 'offered') && itemOwed(r))
+    const rows = journal.pending('msg', r => (r.state === 'queued' || r.state === 'offered') && itemOwed(r))
     const pending = rows.filter(r => r.state === 'queued').length
     const counts = { pending, unread_by_member: rows.length - pending }
     if (!withItems) return counts
@@ -1921,11 +1923,22 @@ function rememberOutbound(msgId: string | number | undefined, callId: string | u
 const peerMail = (ev: InEvent): boolean => ev.source === 'mesh' && (ev.line === 'mail' || ev.item_kind === 'peer_mail')
 const mailReceiptId = (ev: InEvent): string => `mail-${ev.onsen_items?.[0]?.mail_id ?? ev.btcc_msg_id ?? ev.id}`
 
+function awaitingMail(mailId: number, from?: string): boolean {
+  for (const k in S.outbound) {
+    const o = peekStateRow(S.outbound, k)
+    if (o && o.awaiting !== false && (!o.answer || o.answer === `mail-${mailId}`) && (!from || !o.peer || o.peer === from.toLowerCase())) return true
+  }
+  return false
+}
+
 function outboundKey(ref: string | undefined): string | undefined {
   const key = ref?.replace(/^mesh-/, '')
   if (!key || !/^(call:)?[1-9]\d{0,17}$/.test(key)) return
   if (S.outbound[key]) return key
-  if (key.startsWith('call:')) return Object.keys(S.outbound).find(k => S.outbound[k].callId === key.slice(5))
+  if (key.startsWith('call:')) {
+    const id = key.slice(5)
+    for (const k in S.outbound) if (peekStateRow(S.outbound, k)?.callId === id) return k
+  }
 }
 
 /** Mail ids and comms ids are separate. A thread or another reader's quote cannot waive this peer's answer. */
@@ -2160,7 +2173,7 @@ function wakeStateOf(ev: InEvent | null, extra: Partial<WakeState> = {}): WakeSt
     if (wall.active) {
       st.member = 'walled'
       if (ev.source === 'telegram' && !ev.synthetic) {
-        st.personTarget = personTarget(ev, g.state, true, main.items(r => r.state === 'offered' && r.gen === g.id).length > 0)   // Joey TG 9392
+        st.personTarget = personTarget(ev, g.state, true, journal.pending('msg', r => r.state === 'offered' && r.gen === g.id).length > 0)   // Joey TG 9392
       }
     }
   }
@@ -2725,7 +2738,7 @@ function mailDue(ev: InEvent): Decision {
  *  (an open item): nothing more. Returns the hand-over the main is woken for, or null. */
 function dueWake(m: number): string | null {
   if (takingItems()) return null
-  const e = events.rows(r => waitsOf(r).some(w => w.mail_id === m && pendingWait(w))).pop()
+  const e = journal.rows('event', r => waitsOf(r).some(w => w.mail_id === m && pendingWait(w)), 'waits').pop()
   const w = waitsOf(e).find(x => x.mail_id === m && pendingWait(x))
   if (!e || !w || w.urgency !== 'defer' || w.due_woke) return null
   events.note(e.id, { waits: waitsOf(e).map(x => x.mail_id === m && pendingWait(x) ? { ...x, due_woke: nowIso() } : x) })
@@ -2764,7 +2777,7 @@ const toldDigests = new Set<string>()
  *  told_s, told_via) and one lanes.jsonl row `card_told` per card. Then a batch wake still queued whose cards are all told or decided is not needed: met. */
 function cardsTold(withItems: Row[]): void {
   if (!batchWakeOn() || !events || !main || !journal) return
-  const ds = main.items(r => r.kind === 'digest' && Array.isArray(r.cards) && (r.state === 'offered' || r.state === 'bound' || r.state === 'done') && !toldDigests.has(r.id))
+  const ds = journal.rows('msg', r => r.kind === 'digest' && Array.isArray(r.cards) && (r.state === 'offered' || r.state === 'bound' || r.state === 'done') && !toldDigests.has(r.id), 'cards')
   if (!ds.length) return
   const causes = withItems.map(wakeCause)
   const via = (['batch', 'due', 'urgent_handoff', 'other'] as const).find(c => causes.includes(c)) ?? 'other'
@@ -2776,14 +2789,12 @@ function cardsTold(withItems: Row[]): void {
     for (const m of d.cards as unknown[]) { const k = Number(m); if (Number.isFinite(k) && (!at.has(k) || t < at.get(k)!)) { at.set(k, t); by.set(k, String(d.id)) } }
   }
   if (toldDigests.size > 5000) toldDigests.clear()
-  const evs = events.rows(r => waitsOf(r).some(w => pendingWait(w) && !w.told_at && at.has(w.mail_id)))
+  const evs = journal.rows('event', r => waitsOf(r).some(w => pendingWait(w) && !w.told_at && at.has(w.mail_id)), 'waits')
   if (evs.length) {
     // the main has seen an event's record up to what a digest that reached it showed (or what it changed itself): this write does not make it news
-    const shown: Record<string, number> = {}
-    for (const r of main.items(r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound')))
-      for (const [id, v] of Object.entries((r.events ?? {}) as Record<string, number>)) shown[id] = Math.max(Number(shown[id]) || 0, Number(v) || 0)
+    const shown = journal.shownVersion()
     for (const e of evs) {
-      const seen = Math.max(Number(shown[e.id]) || 0, Number(e.main_seen) || 0) >= e.version
+      const seen = Math.max(shown(e.id), Number(e.main_seen) || 0) >= e.version
       const told: Wait[] = []
       const waits = waitsOf(e).map(w => {
         if (!pendingWait(w) || w.told_at || !at.has(w.mail_id)) return w
@@ -2811,7 +2822,7 @@ function cardsUntold(items: Row[]): void {
   const ds = new Set(items.filter(r => r.kind === 'digest' && Array.isArray(r.cards)).map(r => String(r.id)))
   if (!ds.size) return
   for (const id of ds) toldDigests.delete(id)
-  for (const e of events.rows(r => waitsOf(r).some(w => !!w.told_at && !!w.told_by && ds.has(w.told_by)))) {
+  for (const e of journal.rows('event', r => waitsOf(r).some(w => !!w.told_at && !!w.told_by && ds.has(w.told_by)), 'waits')) {
     const back: number[] = []
     const waits = waitsOf(e).map(w => {
       if (!w.told_at || !w.told_by || !ds.has(w.told_by)) return w
@@ -2831,11 +2842,11 @@ const BATCH_KIND = 'mailbox'
 /** a batch wake still queued (it reached nobody yet) whose cards are all told or decided meanwhile (the main woke for something else and its digest listed
  *  them): it is not needed any more: met, so M1 never offers it (an item is owed only while its main obligation is open) */
 function settleBatch(): void {
-  for (const e of events.rows(r => !!r.batch && r.state === 'open')) {
+  for (const e of journal.pending('event', r => !!r.batch && r.state === 'open')) {
     const ob = ((e.obligations ?? []) as Ob[]).find(o => o.kind === 'main' && o.state === 'open')
     if (!ob?.item || journal.get('msg', String(ob.item))?.state !== 'queued') continue
     const cards = new Set(((e.batch?.cards ?? []) as unknown[]).map(Number))
-    const still = events.rows(r => waitsOf(r).some(w => cards.has(w.mail_id) && pendingWait(w) && !w.told_at)).length
+    const still = journal.rows('event', r => waitsOf(r).some(w => cards.has(w.mail_id) && pendingWait(w) && !w.told_at), 'waits').length
     if (still) continue
     events.set(e.id, ob.id, { state: 'met', by: 'router (its cards were told or decided before the batch wake reached the main)' })
     ledger({ lane: 'router', event: e.id, kind: 'fyi', text: `信箱的一批（${[...cards].map(m => `#${m}`).join('、')}）在叫醒主線之前就讓主線看到了（或已決定）：這一次不再叫醒。`, refs: { batch: e.id, settled: true } })
@@ -2850,7 +2861,7 @@ export function batchTick(now = Date.now()): void {
   if (!batchWakeOn() || !events || !main || !S || !journal) return
   let open = false
   const batched = new Set<number>(), untold: Array<{ e: Row; w: Wait }> = []
-  for (const e of events.rows(r => !!r.batch || waitsOf(r).some(pendingWait))) {
+  for (const e of journal.rows('event', r => !!r.batch || waitsOf(r).some(pendingWait), 'waits')) {
     if (e.batch) {
       for (const m of (e.batch.cards ?? []) as unknown[]) batched.add(Number(m))
       if (e.state === 'open' && ((e.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open')) open = true
@@ -2904,7 +2915,7 @@ function mailDecision(ev: InEvent): Decision {
     if (!events.get(ev.id)) recordInbound(ev, { owner: 'router', thread: (first.thread as string) ?? null, fields: { mail_id: m, dropped: 'second decision', repeat_of: first.id } })
     return { rule: 'mail-decision-repeat', target: 'ledger', note: `mail #${m} already has its decision (${first.id}): recorded, dropped` }
   }
-  const origin = events.rows(e => waitsOf(e).some(w => w.mail_id === m)).pop() ?? (ev.ref ? events.get(String(ev.ref)) : undefined)
+  const origin = journal.rows('event', e => waitsOf(e).some(w => w.mail_id === m), 'waits').pop() ?? (ev.ref ? events.get(String(ev.ref)) : undefined)
   const wait = waitsOf(origin).find(w => w.mail_id === m)
   const card = ev.card && Object.keys(ev.card).length ? ev.card : wait?.card
   const peer = ev.mail_from ?? wait?.from
@@ -3079,7 +3090,7 @@ function meetMailAnswer(mailId: number, peer: string | null | undefined, tool: '
   if (!Number.isSafeInteger(mailId) || mailId <= 0) return []
   const by = tool === 'mailbox_check' ? `main (mailbox_check #${mailId})` : tool === 'mailbox_decide' ? 'decision card no_reply' : tool
   const met: string[] = []
-  for (const e of events.rows(r => r.state === 'open')) {
+  for (const e of journal.pending('event', r => r.state === 'open')) {
     for (const o of events.mainObs(e.id)) {
       if (o.kind !== 'peer' || (peer && o.to !== peer.toLowerCase())) continue
       // Older journals kept the original mailbox/BTCC message number as req. Never use the interim send's number.
@@ -3107,7 +3118,7 @@ export function mailChecked(m: number, by: string): number {
   if (D?.role !== 'tg' || !events || !decisionsOn() || !(m > 0)) return 0
   if (by === 'main') meetMailAnswer(m, null, 'mailbox_check')
   let n = 0
-  for (const e of events.rows(r => waitsOf(r).some(w => w.mail_id === m && pendingWait(w)))) {
+  for (const e of journal.rows('event', r => waitsOf(r).some(w => w.mail_id === m && pendingWait(w)), 'waits')) {
     const waits = waitsOf(e).map(w => w.mail_id === m && pendingWait(w) ? { ...w, checked: { by, at: nowIso() } } : w)
     const main_ = by === 'main', still = waits.some(pendingWait)
     if (main_ && !still) {
@@ -3138,7 +3149,7 @@ function toMain(ev: InEvent, d: InboundDecision, opt: { owesOnlyMain?: boolean }
     ref.route_note = `分流：已交主線${d.batch ? '，併批' : ''}（${reason}）`
   }
   if (d.ledgerSummary) {
-    const existing = main.items(r => r.event === ev.id && r.kind === 'ledger_summary' && ['queued', 'offered', 'bound'].includes(r.state))[0]
+    const existing = journal.pending('msg', r => r.event === ev.id && r.kind === 'ledger_summary' && ['queued', 'offered', 'bound'].includes(r.state))[0]
     if (existing) return existing.id
     const thread = d.thread ?? ev.thread
     const row = recordInbound(ev, { owner: 'main', thread, fields: { owner: 'main' } })!
@@ -3404,7 +3415,7 @@ function outboundGate(t: Thread | null | undefined, hop: number, noReply: boolea
 }
 /** the message the main's send on thread `t` answers: the newest event a peer sent on it (its record; the request id from its answer obligation) */
 function threadEvent(t: Thread | undefined): InEvent | undefined {
-  const e = t ? (events?.rows(r => r.thread === t.id && !!r.from && !['main', 'router', 'joey'].includes(String(r.from))) ?? []).pop() : undefined
+  const e = t ? (journal?.rows('event', r => !!r.from && !['main', 'router', 'joey'].includes(String(r.from)), { thread: t.id }) ?? []).pop() : undefined
   if (!e) return undefined
   const req = ((e.obligations ?? []) as Ob[]).find(o => o.kind === 'peer' && o.req)?.req
   return { id: e.id, source: 'mesh', from: String(e.from), text: String(e.text ?? ''), meta: {}, notif: { method: '', params: {} }, thread: t!.id, ...(req ? { btcc_msg_id: req } : {}) } as InEvent
@@ -4283,7 +4294,7 @@ function dispatch(ev: InEvent, lane: Lane | undefined, base: { rule: string; cri
 
 /** what a fresh lane on an old thread is told: the thread's events, one line each (M3: the same lines as the digest) */
 function threadSummary(thread: string): string {
-  return (events?.rows(e => e.thread === thread && inViews(e)) ?? []).slice(-12).map(e => digestLine(e).line.replace(/^• /, '- ')).join('\n')
+  return (journal?.rows('event', inViews, { thread }) ?? []).slice(-12).map(e => digestLine(e).line.replace(/^• /, '- ')).join('\n')
 }
 
 // ================================================================== lane queue + runner
@@ -4328,7 +4339,7 @@ function restoreRejectedReminders(): void {
 /** C1 journaled receipt obligations alongside taken Items. S3 now supplies those receipts. */
 export function retireItemReceipts(): void {
   const pending = (o: Ob) => o.kind === 'receipt' && owed(o)
-  for (const e of events.rows(e => e.onsen_items?.length)) {
+  for (const e of journal.rows('event', e => e.obligations?.some(pending), 'items')) {
     events.set(e.id, pending, { state: 'waived', by: 'Onsen Item' })
   }
 }
@@ -4365,7 +4376,7 @@ export function updateWaitingItem(item: ItemRef, edit?: { content: string; at: s
 export function itemIndex(): Map<string, number> {
   const known = new Map<string, number>(Object.entries(S.pending_lane_returns ?? {}))
   const add = (refs?: ItemRef[]) => { for (const ref of refs ?? []) known.set(ref.onsen_item_id, Math.max(known.get(ref.onsen_item_id) ?? 0, ref.onsen_version)) }
-  for (const row of main.items(r => ['queued', 'offered', 'bound'].includes(r.state))) add(row.onsen_items)
+  for (const row of journal.pending('msg', r => ['queued', 'offered', 'bound'].includes(r.state))) add(row.onsen_items)
   for (const run of queue.values()) for (const ev of runEvents(run)) add(ev.onsen_items)
   for (const list of Object.values(S.steering ?? {})) for (const record of list) add(record.ev.onsen_items)
   return known
@@ -4617,10 +4628,13 @@ export function exitReason(r: { result: any; code: number | null; signal: string
 /** boot: the journal's run records are the queue */
 function restoreRuns(): void {
   const latest = new Map<string, Row>()
-  for (const r of journal.rows('run')) latest.set(String(r.event), r)
+  for (const r of journal.pending('run')) {
+    const event = String(r.event)
+    if (r.n > journal.lastExit(event)) latest.set(event, r)
+  }
   let cut = 0
   for (const r of latest.values()) {
-    if (r.state === 'exited' || !r.ev) continue
+    if (!r.ev) continue
     const it: QItem = { ev: r.ev, lane: String(r.lane), state: 'queued', attempts: r.state === 'queued' ? Number(r.attempt) - 1 : Number(r.attempt), priority: Number(r.priority ?? 5),
       summary: r.summary ?? undefined, enqueued: String(r.enqueued ?? r.created), rid: r.id, ...(r.extra ? { extra: r.extra } : {}), ...(r.deaths ? { deaths: r.deaths } : {}),
       ...(r.steered ? { steered: r.steered } : {}), stuckRestart: r.stuck_restart === true }
@@ -4799,7 +4813,7 @@ function enqueue(ev: InEvent, laneId: string, priority: number, summary?: string
 export function wallActive(): boolean { return !!S?.wall }
 /** Items M1 currently holds for the main, for the usage-wall enter notice. */
 export function mainHeldCount(): number {
-  try { return D?.role === 'tg' && main ? main.items(r => r.kind !== 'digest' && (r.state === 'queued' || r.state === 'offered')).length : 0 } catch { return 0 }
+  try { return D?.role === 'tg' && main ? journal.pending('msg', r => r.kind !== 'digest' && (r.state === 'queued' || r.state === 'offered')).length : 0 } catch { return 0 }
 }
 // SPECIAL CASE (kept, see RBP report): the TUI relay (system-alert.ts, fleet code that stays) relays the CLI's own error line from the main's pane or
 // transcript; to defer it to the one wall notice (002l D12) the line itself has to be recognised, and no signal carries it. This is its only use:
@@ -5256,7 +5270,7 @@ export function resumeSelfItems(): void {
   }
   saveState()
   const now = Date.now()
-  for (const e of events.rows(e => e.obligations?.some((o: Ob) => resumablePromise(o, now)))) {
+  for (const e of journal.rows('event', e => e.obligations?.some((o: Ob) => resumablePromise(o, now)), 'promises')) {
     events.note(e.id, {})
   }
 }
@@ -6803,7 +6817,7 @@ function recordInbound(ev: InEvent, o: { owner: string; lane?: string | null; th
 
 /** The hook checks the work bound to this turn and explicit peer promises made in this turn. */
 function mainOwed(ids: string[], prompt?: string) {
-  const promises = prompt ? events.rows(e => e.state === 'open' && e.commitment_prompt === prompt) : []
+  const promises = prompt ? journal.pending('event', e => e.state === 'open' && e.commitment_prompt === prompt) : []
   return [...ids, ...promises.map(e => e.id)].flatMap(id => {
     const e = events.get(id)
     if (!e) return []
@@ -6825,14 +6839,15 @@ function mainOwed(ids: string[], prompt?: string) {
 /** Upgrade outstanding peer answers, including deadlines added by the old router. Use the original delivery if the event only kept a preview. */
 function restorePeerReplies(): void {
   const peers = new Set((D.registryNames?.() ?? []).map(n => n.toLowerCase()))
-  const old = events.rows(e => e.state === 'open' && e.class === 'peer' && !e.peer_reply && typeof e.from === 'string' &&
+  const old = journal.pending('event', e => e.state === 'open' && e.class === 'peer' && !e.peer_reply && typeof e.from === 'string' &&
     events.obsOf(e).some(o => (o.state === 'open' || o.state === 'handed') && !o.failed &&
       ((o.kind === 'peer' && o.level === 'answer' && o.to === e.from.toLowerCase()) ||
        (o.kind === 'joey' && o.level === 'line' && peers.has(e.from.toLowerCase())))))
   if (!old.length) return
+  const wanted = new Set(old.map(e => e.id))
   const runs = new Map<string, InEvent>()
-  for (const r of journal.rows('run')) for (const ev of [r.ev, ...(r.extra ?? [])]) if (ev?.id) runs.set(ev.id, ev)
-  const direct = new Map(main.items(r => r.kind === 'peer').map(r => [r.event, r.notif?.params]))
+  for (const r of journal.scan('run')) for (const ev of [r.ev, ...(r.extra ?? [])]) if (wanted.has(ev?.id)) runs.set(ev.id, ev)
+  const direct = new Map(journal.rows('msg', r => r.kind === 'peer' && wanted.has(r.event)).map(r => [r.event, r.notif?.params]))
   for (const e of old) {
     const p = direct.get(e.id)
     const ev = runs.get(e.id)
@@ -7036,7 +7051,7 @@ function oweMain(id: string, kind: ItemKind, notif: Notif, o: { cls: EvClass; fr
 function deliverPrivateNotice(event: string, label: string, text: string): boolean {
   if (D?.role !== 'tg' || !main || !events) return false
   const item = events.get(event)?.obligations?.find((o: Ob) => o.kind === 'main')?.item
-  const queued = item ? journal.get('msg', item) : main.items(r => r.event === event)[0]
+  const queued = item ? journal.get('msg', item) : journal.rows('msg', undefined, { event })[0]
   if (queued?.state === 'done') return true
   const supplied = main.supplyPrivateNotice(event, text)
   if (queued) {
@@ -7059,12 +7074,7 @@ export function deliverPeerFailure(id: string, text: string): boolean {
 
 /** The queued M1 message owns the deduplication keys. Its single journal write also survives a restart before the stream opens. */
 function mainTaskChecks(work: OpenWorkStop) {
-  const given = new Set<string>()
-  const remember = (row: Record<string, unknown>) => {
-    if (Array.isArray(row.task_checks)) for (const check of row.task_checks) given.add(JSON.stringify(check))
-  }
-  for (const row of journal.t.msg.values()) remember(row)
-  journal.observe((_row, line) => { if (line.rec === 'msg') remember(line) })
+  const given = { has: (key: string) => journal.hasTaskCheck(key) }
   return {
     idle(session: string): boolean {
       const view = mainStatusNow()
@@ -7302,7 +7312,7 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
   const turn = mainTurn()
   const inTurn = new Set(turn?.events.map(e => e.id))
   const met: string[] = []
-  for (const ev of events.rows(r => r.state === 'open')) {
+  for (const ev of journal.pending('event', r => r.state === 'open')) {
     if (!rt && ev.thread !== thread) continue
     for (const o of events.mainObs(ev.id)) {
       if (o.kind !== 'peer' || o.to !== peer) continue
@@ -7672,7 +7682,7 @@ const handedOff = (tok: RunTok): boolean => !!tok.handedOver || !!tok.parked || 
  *  opened, the same way; none opened: an owing hand-over of an earlier event of this lane's thread. Returns what it found (for the record), or null */
 function matterWithMain(tok: RunTok, lane: Lane, sentence: string): string | null {
   if (!events) return null
-  const isMail = (id: number): boolean => !!tok.mailSeen?.[id] || events.rows(r => waitsOf(r).some(w => w.mail_id === id)).length > 0
+  const isMail = (id: number): boolean => !!tok.mailSeen?.[id] || journal.rows('event', r => waitsOf(r).some(w => w.mail_id === id), 'waits').length > 0
   const named = [...new Set([...String(sentence).matchAll(/#(\d{3,})(?!\d)/g)].map(m => Number(m[1])))].filter(isMail)
   const mails = named.length ? named : Object.entries(tok.mailSeen ?? {}).filter(([, m]) => m.opened).map(([id]) => Number(id))
   if (mails.length) {
@@ -7684,7 +7694,7 @@ function matterWithMain(tok: RunTok, lane: Lane, sentence: string): string | nul
 }
 /** mail #id waits on the main: a card not decided or checked off (on any event's record), or an owing hand-over whose text names it */
 function mailWithMain(id: number): string | null {
-  const c = events.rows(r => waitsOf(r).some(w => w.mail_id === id && pendingWait(w))).pop()
+  const c = journal.rows('event', r => waitsOf(r).some(w => w.mail_id === id && pendingWait(w)), 'waits').pop()
   if (c) return `card on #${id} (${c.id})`
   const re = new RegExp(`#${id}(?!\\d)`)
   const h = events.rows(r => ((r.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && (o.state === 'open' || o.state === 'requested') && re.test(String(o.what ?? '')))).pop()
@@ -8036,8 +8046,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         if (routed) return handed(routed)
         // A reader can check a title directly. Inspect the envelope first when this peer could be answering a call.
         const seen = tok.mailSeen?.[mailId]
-        if (Number.isSafeInteger(mailId) && mailId > 0 && !seen?.opened && Object.values(S.outbound).some(o => o.awaiting !== false
-          && (!o.answer || o.answer === `mail-${mailId}`) && (!seen?.from || !o.peer || o.peer === seen.from.toLowerCase()))) {
+        if (Number.isSafeInteger(mailId) && mailId > 0 && !seen?.opened && awaitingMail(mailId, seen?.from)) {
           let mail = await D.peekMail?.(mailId)
           const peeked = !!mail
           if (!mail && name === 'mailbox_check') {
@@ -9042,7 +9051,11 @@ const MAIN_CLI_RECEIPT = 'main (btcc-receipt)'
 type RunReceipt = { e: Row; o: Ob }
 
 function runReceipts(run: string): RunReceipt[] {
-  return events.rows().flatMap(e => events.obsOf(e).filter(o => o.kind === 'receipt' && String(o.run_id) === run).map(o => ({ e, o })))
+  const held: RunReceipt[] = []
+  for (const e of journal.scan('event', 'receipts')) for (const o of events.obsOf(e)) {
+    if (o.kind === 'receipt' && String(o.run_id) === run) held.push({ e, o })
+  }
+  return held
 }
 
 function refusedLaneReceipt(o: Ob): boolean {
@@ -9078,7 +9091,10 @@ function restoreReceipt(run: string, held: RunReceipt[], unconfirmed: (o: Ob) =>
 /** Boot repair for lane receipts recorded on a scheduler refusal (Metis #11280). */
 function restoreReceipts(): void {
   if (process.env.LANES_RECEIPT_RESTORE === '0' || !events) return
-  const runs = new Set(events.rows().flatMap(e => events.obsOf(e).filter(o => o.kind === 'receipt' && o.state === 'met' && refusedLaneReceipt(o)).map(o => String(o.run_id))))
+  const runs = new Set<string>()
+  for (const e of journal.scan('event', 'receipts')) for (const o of events.obsOf(e)) {
+    if (o.kind === 'receipt' && o.state === 'met' && refusedLaneReceipt(o)) runs.add(String(o.run_id))
+  }
   for (const run of runs) restoreReceipt(run, runReceipts(run), refusedLaneReceipt)
 }
 
@@ -9110,7 +9126,7 @@ async function meetReceipt(evId: string, runId: string, outcome: string, via: st
 /** 1.41.1: a scheduler run is completed once, whichever event carries it: the run's receipt still owed on another event (open, or handed to the main) is met
  *  with it (a run and its stall-nudge, a receipt restored at boot) */
 function settleRunReceipts(runId: string, by: string): void {
-  for (const e of events.rows(r => r.id !== by && ((r.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === runId && (o.state === 'open' || o.state === 'handed'))))
+  for (const e of journal.rows('event', r => r.id !== by && ((r.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === runId && (o.state === 'open' || o.state === 'handed')), 'receipts'))
     events.set(e.id, o => o.kind === 'receipt' && String(o.run_id) === runId && (o.state === 'open' || o.state === 'handed'), { state: 'met', by: `completed by ${by}`, met_at: nowIso() })
 }
 /** 1.38.2 (Chiron mail #11023, item 1; run 6916, 11-24 01:01Z): the matter was handed to the main (handoff_main, decide_later, the exit rule): the run's
@@ -9237,7 +9253,7 @@ function noteBlocked(tok: RunTok): void {
 }
 /** scheduler run `run` has its receipt met or being sent (on any event): a receipt filed again is refused as a repeat, not for what was refused */
 function receiptFiled(run: string): boolean {
-  return !!events?.rows(e => ((e.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === run && (o.state === 'met' || o.state === 'requested'))).length
+  return !!journal?.rows('event', e => ((e.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === run && (o.state === 'met' || o.state === 'requested')), 'receipts').length
 }
 /** 002w (D, gap 17): a tool call of the main went through (PostToolUse): a ./bin/btcc-receipt complete N in it completed scheduler run N, so the receipt the
  *  main owes for N (handed to it) is met, through the same transition as a lane's (meetReceipt).
@@ -9525,12 +9541,12 @@ type Proposal = { id: string; text: string; joey: boolean; at: string; lane: str
  *  and whether the curator holds the write right */
 export function memoryFacts(): { proposals: Array<{ id: string; ts: string; lane: string; text: string; shown: boolean; joey_words: string }>; curator: boolean } {
   const seen = new Set<string>()
-  for (const r of main?.items(x => x.kind === 'digest' && (x.state === 'bound' || x.state === 'done')) ?? []) for (const id of (Array.isArray(r.proposals) ? r.proposals : []) as string[]) seen.add(id)
+  for (const r of journal?.scan('msg', 'proposals') ?? []) if (r.kind === 'digest' && (r.state === 'bound' || r.state === 'done')) for (const id of (Array.isArray(r.proposals) ? r.proposals : []) as string[]) seen.add(id)
   return { proposals: proposalsOf(p => p.joey && !p.decision).map(({ e, p }) => ({ id: p.id, ts: p.at, lane: p.lane, text: p.text, shown: seen.has(p.id), joey_words: proposalWords(e, p) })), curator: !!S?.curator }
 }
 function proposalsOf(pred: (p: Proposal) => boolean = () => true): Array<{ e: Row; p: Proposal }> {
   const out: Array<{ e: Row; p: Proposal }> = []
-  for (const e of events?.rows(r => Array.isArray(r.proposals)) ?? []) for (const p of e.proposals as Proposal[]) if (pred(p)) out.push({ e, p })
+  for (const e of journal?.scan('event', 'proposals') ?? []) for (const p of e.proposals as Proposal[]) if (pred(p)) out.push({ e, p })
   return out
 }
 function decideProposal(e: Row, id: string, patch: Partial<Proposal>, byMain = false): void {
@@ -9803,7 +9819,7 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
 const CLOSE_GRACE_MS = (): number => num('LANES_CLOSE_GRACE_MS', 30_000)
 const closing = new Map<string, { by: string; via: 'joey' | 'main'; at: number; last: string[]; timer: ReturnType<typeof setTimeout> }>()
 function closeLane(l: Lane, who: string, via: 'joey' | 'main'): { running: boolean } {
-  const last = (events?.rows(e => e.lane === l.id) ?? []).slice(-3).map(e => digestLine(e).line.replace(/^• /, ''))   // M3 (PL1): its events' lines
+  const last = (journal?.rows('event', undefined, { lane: l.id }) ?? []).slice(-3).map(e => digestLine(e).line.replace(/^• /, ''))   // M3 (PL1): its events' lines
   const run = running.get(l.id)
   l.status = 'closed'
   l.closed_at ??= nowIso()
@@ -9961,20 +9977,31 @@ export async function lanesCommand(text: string, who: string): Promise<string> {
 // record whose version is past what any digest item that reached the main shows: done, offered or bound (its `events`). The journal is the one record of
 // that; a digest item that goes back to queued (its turn failed) shows nothing yet.
 function digestInfo(mailbox?: MailboxView): { text: string; fields: Record<string, unknown> } | null {
-  const shown: Record<string, number> = {}
-  for (const r of main.items(r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound')))
-    for (const [id, v] of Object.entries((r.events ?? {}) as Record<string, number>)) shown[id] = Math.max(Number(shown[id]) || 0, Number(v) || 0)
-  const changed = events.rows(e => inViews(e) && !(e.stopped_delivery && shown[e.id]) &&
-    e.version > Math.max(Number(shown[e.id]) || 0, Number(e.main_seen) || 0))   // main_seen: what the main changed itself
+  const versions: Record<string, number> = Object.create(null)
+  let count = 0
+  function* changed() {
+    for (const e of journal.unseenEvents()) if (inViews(e)) {
+      count++
+      versions[e.id] = e.version
+      yield digestLine(e)
+    }
+  }
   const standing = standingLines()
+  // A hold or mailbox error rides only with news. Don't mark the boundary
+  // reminder as seen on an empty poll.
+  const news = changed(), first = news.next()
+  if (first.done && !standing.proposals.length && !mailbox?.cards.length) return null
+  function* lines() {
+    if (!first.done) yield first.value
+    yield* news
+  }
   const box = mailbox?.lines ?? []
-  if (!changed.length && !standing.proposals.length && !mailbox?.cards.length) return null    // a hold or mailbox read error rides only with actual news
   const long = boundaryLong()                                                     // WO-125 (A.4): rides like a hold, never news alone
-  const d = renderEvents(changed.map(e => digestLine(e)), [...standing.proposals, ...standing.holds, ...box, ...(long ? [boundaryReminder(long.lines)] : [])], 'digest')
+  const d = renderEvents(lines(), [...standing.proposals, ...standing.holds, ...box, ...(long ? [boundaryReminder(long.lines)] : [])], 'digest')
   if (!d) return null
-  routeRow({ event: `digest-${Date.now()}`, source: 'ledger', rule: 'digest', target: 'main', note: `${changed.length} event(s)` })
-  logos('lane.digest', { items: d.items, events: changed.length, text: d.text })
-  return { text: d.text, fields: { events: Object.fromEntries(changed.map(e => [e.id, e.version])), items: d.items,
+  routeRow({ event: `digest-${Date.now()}`, source: 'ledger', rule: 'digest', target: 'main', note: `${count} event(s)` })
+  logos('lane.digest', { items: d.items, events: count, text: d.text })
+  return { text: d.text, fields: { events: versions, items: d.items,
     proposals: proposalsOf(p => p.joey && !p.decision).map(({ p }) => p.id),   // 002v: the standing Joey proposals it carried (the memory gate's `shown`)
     ...(long ? { boundary_card: long.hash } : {}),                              // WO-125 (A.4): this boundary.md's reminder (told once a digest carrying it reached the main)
     ...(batchWakeOn() ? { cards: mailbox?.cards ?? [] } : {}) } }          // WO-137 甲 (item 2): the cards it lists (told once it reached the main: cardsTold)
@@ -9984,7 +10011,7 @@ function digestInfo(mailbox?: MailboxView): { text: string; fields: Record<strin
 function boundaryLong(): { hash: string; lines: number } | null {
   const b = S.boundary
   if (!boundaryCardOn() || !b?.hash || b.lines <= BOUNDARY_WARN_LINES || (S.boundary_told ?? []).includes(b.hash)) return null
-  if (main.items(r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound') && r.boundary_card === b.hash).length) {
+  if (journal.rows('msg', r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound') && r.boundary_card === b.hash, 'boundary').length) {
     S.boundary_told = [...(S.boundary_told ?? []), b.hash].slice(-50); saveState(); return null
   }
   return { hash: b.hash, lines: b.lines }
@@ -10002,9 +10029,11 @@ export function activityList(sinceArg: unknown, now = Date.now()): string {
   const since = parseSince(sinceArg, now)
   if (since === 'bad') return `since 格式不對：${String(sinceArg)}。用時間（2026-11-13 12:00；不寫時區就當成 ${TZ_LABEL}）或相對時間（-4h、-30m、-2d）。`
   const from = since ?? now - DAY_MS
-  const evs = events ? events.rows(e => inViews(e) && Date.parse(String(e.ts)) >= from) : []
+  function* lines() {
+    if (events) for (const e of journal.scan('event', { since: from })) if (inViews(e)) yield digestLine(e, true)
+  }
   const standing = standingLines()
-  return renderEvents(evs.map(e => digestLine(e, true)), [...standing.proposals, ...standing.holds], 'day', `${since == null ? '最近 24 小時' : `${stamp(new Date(from).toISOString())} 起`}`)!.text
+  return renderEvents(lines(), [...standing.proposals, ...standing.holds], 'day', `${since == null ? '最近 24 小時' : `${stamp(new Date(from).toISOString())} 起`}`)!.text
 }
 const laneLabelOf = (id: string): string => {
   const lane = laneSummary(id)
@@ -10199,7 +10228,7 @@ export function peerThread(peer: string, sendThread?: string | null, replyTo?: s
 /** the answers the main owes peer `p` (M3), oldest first */
 function peerObs(p: string): Array<{ e: Row; o: Ob }> {
   const out: Array<{ e: Row; o: Ob }> = []
-  for (const e of events?.rows() ?? []) for (const o of (e.obligations ?? []) as Ob[]) if (o.kind === 'peer' && o.owner === 'main' && o.to === p) out.push({ e, o })
+  for (const e of journal?.scan('event') ?? []) for (const o of (e.obligations ?? []) as Ob[]) if (o.kind === 'peer' && o.owner === 'main' && o.to === p) out.push({ e, o })
   return out
 }
 function logMainCommitment(rec: Record<string, unknown>): void {
@@ -10440,7 +10469,7 @@ export function lanesHealth(): Record<string, unknown> {
     main_session: D?.role === 'tg' ? main?.mainSession()?.session_id ?? null : undefined,
     lanes_running: D?.role === 'tg' ? running.size : undefined, lane_slots: D?.role === 'tg' && LANES_DIR ? laneSlots() : undefined, lanes_queued: D?.role === 'tg' ? [...queue.values()].filter(i => i.state === 'queued').length : undefined,
     followups_pending: D?.role === 'tg' ? Object.values(S?.followups ?? {}).filter(f => f.state === 'pending').length : undefined,
-    handoffs_pending: D?.role === 'tg' && events ? events.rows(e => e.state === 'open').filter(e => (e.obligations ?? []).some((o: Ob) => o.kind === 'main' && o.state === 'open')).length : undefined,
+    handoffs_pending: D?.role === 'tg' && events ? journal.pending('event', e => e.state === 'open').filter(e => (e.obligations ?? []).some((o: Ob) => o.kind === 'main' && o.state === 'open')).length : undefined,
     steering_pending: D?.role === 'tg' ? Object.values(S?.steering ?? {}).reduce((n, l) => n + l.length, 0) : undefined,
     wall: S?.wall ? { since: S.wall.since, kind: S.wall.kind, probes: S.wall.probes } : null }
 }

@@ -170,27 +170,41 @@ test('a peer index failure midway through boot folds each line once and leaves r
 function checkDowngrade(legacy: string) {
   const root = dir()
   writeFileSync(join(root, 'ledger.jsonl'), '{"ts":"2026-12-01","kind":"action","lane":"main","text":"before upgrade"}\n')
-  function boot(plugin: string, append = false) {
+  function boot(plugin: string, phase = 'restore') {
     const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
       import { appendFileSync } from 'node:fs'
       import { join } from 'node:path'
-      import { lanesInit, ledgerQueryTool } from './lanes.ts'
+      import assert from 'node:assert/strict'
+      import { lanesInit, ledgerQueryTool, __journal } from './lanes.ts'
       const dir = process.env.LANES_DIR
       lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, stateDir: join(dir, 'bot'), transcriptDir: dir, httpPort: 0, log() {} })
       console.log(ledgerQueryTool({ kind: 'action' }))
+      if (process.argv[1] === 'append') {
+        const j = __journal()
+        j.write('event', 'work', 'open', { text: 'original', owner: 'router', obligations: [] })
+        j.write('event', 'work', 'closed')
+        j.write('run', 'attempt', 'exited', { event: 'work', ev: { text: 'completed' } })
+        j.write('msg', 'summary', 'done', { kind: 'digest', events: { work: 2 } })
+      } else if (process.argv[1] === 'restore') {
+        const j = __journal()
+        assert.equal(j.get('event', 'work').text, 'original')
+        assert.equal(j.get('event', 'work').version, 2)
+        assert.equal(j.get('run', 'attempt').ev.text, 'completed')
+        assert.deepEqual(j.get('msg', 'summary').events, { work: 2 })
+      }
       // Leave the new line for the downgraded daemon to index at startup.
       if (process.argv[1] === 'append') appendFileSync(join(dir, 'ledger.jsonl'),
         JSON.stringify({ ts: '2026-12-02', kind: 'action', lane: 'main', text: 'after upgrade' }) + '\\n')
       process.exit(0)
-    `, append ? 'append' : 'read'], { cwd: plugin, env: { ...process.env, HOME: root, LANES_DIR: root,
+    `, phase], { cwd: plugin, env: { ...process.env, HOME: root, LANES_DIR: root,
       LANES_WAKE_DECIDE: '', LANES_JOURNAL_MAX_BYTES: '1048576', GENESIS_LOGOS_URL: '' } })
     expect(result.stderr.toString()).toBe('')
     expect(result.success).toBe(true)
     return result.stdout.toString()
   }
-  const original = boot(legacy)
+  const original = boot(legacy, 'read')
   expect(original).toContain('before upgrade')
-  expect(boot(import.meta.dir, true)).toBe(original)
+  expect(boot(import.meta.dir, 'append')).toBe(original)
   // Populate the shared index before the old daemon opens it. A later
   // release of the claim must not change ownership at submission time.
   const state = join(root, 'bot', 'lanes', 'state.jsonl')
@@ -214,16 +228,23 @@ function checkDowngrade(legacy: string) {
   expect(readdirSync(root).filter(name => name.includes('.bad-'))).toEqual([])
 }
 
-for (const [version, checkout] of [['1.59.53', process.env.LANES_15953_DIR], ['1.59.54', process.env.LANES_15954_DIR], ['1.59.55', process.env.LANES_15955_DIR]] as const) {
-  test.skipIf(!checkout)(`${version} starts and reads both sides of a 1.59.56 append without rollback prep`, () => {
+for (const [version, checkout, watch] of [
+  ['1.59.53', process.env.LANES_15953_DIR, false],
+  ['1.59.54', process.env.LANES_15954_DIR, false],
+  ['1.59.55', process.env.LANES_15955_DIR, false],
+  ['1.59.56', process.env.LANES_15956_DIR, false],
+  ['1.59.57', process.env.LANES_15957_DIR, true],
+] as const) {
+  test.skipIf(!checkout)(`${version} reads completed work and both sides of a ledger append on downgrade`, () => {
     expect(JSON.parse(readFileSync(join(checkout!, 'package.json'), 'utf8')).version).toBe(version)
     checkDowngrade(checkout!)
   })
   test.skipIf(!checkout)(`${version} preserves private watches, reminder revisions, bound peer ids and claim notes`, () => {
     const root = dir()
-    for (const phase of ['seed', 'old', 'upgrade']) {
+    // 1.59.57+ can deliver the saved watch directly. Earlier builds must leave it for the upgrade.
+    for (const phase of watch ? ['seed', 'upgrade'] : ['seed', 'old', 'upgrade']) {
       const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/lanes-downgrade.ts'), phase],
-        { cwd: phase === 'old' ? checkout! : import.meta.dir, env: { ...process.env, HOME: root, LANES_DIR: root,
+        { cwd: phase === 'old' || (watch && phase === 'upgrade') ? checkout! : import.meta.dir, env: { ...process.env, HOME: root, LANES_DIR: root,
           GENESIS_LANES: '1', LANES_INBOX_PORT: '', LANES_WAKE_DECIDE: '', GENESIS_LOGOS_URL: '' } })
       expect(result.success, phase + ' ' + result.stderr.toString()).toBe(true)
     }

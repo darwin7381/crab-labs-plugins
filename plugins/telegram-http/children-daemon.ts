@@ -115,10 +115,8 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
         const ids = new Set(state.map(l => l.id))
         return childLaneOwners([...state, ...Array.from(cold).filter(l => !ids.has(l.id))], live.map(l => ({ id: l.id, since: l.last })), [], sessions)
       }
-      // These accessors expose the existing in-memory tables. Read them only
-      // during composition so this view needs no extra observer or journal replay.
-      return childLaneOwners([...viewStateRows(table, laneViewFields), ...Array.from(cold).filter(l => !Object.hasOwn(table, l.id))], lanes.runningLanes(),
-        lanes.__journal()?.t.run.values() ?? [], sessions)
+      const visible = [...viewStateRows(table, laneViewFields), ...Array.from(cold).filter(l => !Object.hasOwn(table, l.id))]
+      return childLaneOwners(visible, lanes.runningLanes(), lanes.__journal()?.childRuns(visible) ?? [], sessions)
     },
     routingFile: join(lanesDir, 'routing.jsonl'),
   }, notice)
