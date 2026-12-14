@@ -607,6 +607,9 @@ test('mail keeps sender-relative hours, the earlier body deadline and human auth
   for (const [original, from_kind, minutes, urgency] of [
     ['例行交件', undefined, 120, 'can_wait'],
     ['請在半小時內回覆', undefined, 30, 'now'],
+    ['半小時後要用', undefined, 30, 'now'],
+    ['need it in 30 minutes', undefined, 30, 'now'],
+    ['10 分鐘內處理', undefined, 10, 'now'],
     ['例行交件', 'human', 120, 'now'],
   ] as const) {
     const tok = laneDelivery(peerMessage(String(++next), original, {

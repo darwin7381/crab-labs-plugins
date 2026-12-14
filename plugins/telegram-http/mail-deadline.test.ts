@@ -3,6 +3,29 @@ import { parseMailDeadline, mailTiming } from './mail-deadline.ts'
 
 const sent = Date.parse('2026-12-09T03:00:00Z') // 11:00 in Taipei
 const at = (text: string, zone?: string) => parseMailDeadline(text, sent, zone)?.at
+for (const [body, minutes] of [
+  ['半小時後要用', 30], ['中午 12 點前', 60], ['12 點前給我', 60], ['下午 1 點前回我', 120],
+  ['20 分鐘內要', 20], ['一小時內要', 60], ['10 分鐘內處理', 10], ['need it in 30 minutes', 30],
+  ['我半小時後要用', 30], ['二十五分鐘後給我', 25], ['十分鐘內回我', 10],
+  ['I need it in half an hour', 30], ['we need this within one hour', 60], ['by noon', 60],
+  ['need it by 12 pm', 60], ['before 1pm', 120], ['by 8 pm', 540], ['下午一點', 120],
+  ['晚上 8 點前', 540], ['晚上八點半前', 570], ['下午 1 點 15 分前', 135], ['下午一點。', 120],
+  ['昨天沒收到，今天中午 12 點前給我', 60], ['一小時後給我', 60], ['I need it by noon', 60],
+  ['請幫我 10 分鐘內處理', 10], ['Can I get it by noon?', 60], ['晚上十二點前', 780],
+] as const) test('mail request or short clock ' + body, () => {
+  expect(at(body, 'Asia/Taipei')).toBe(new Date(sent + minutes * 60_000).toISOString())
+})
+
+test('short clocks respect the sender day, ignore quotes and keep the earlier deadline', () => {
+  expect(at('明天中午 12 點前', 'Asia/Tokyo')).toBe('2026-12-10T03:00:00.000Z')
+  expect(at('by 1 pm tomorrow', 'Asia/Tokyo')).toBe('2026-12-10T04:00:00.000Z')
+  expect(at('「半小時後要用」\n> 中午 12 點前\n`by noon`')).toBeUndefined()
+  expect(at('20 分鐘內要，10 分鐘內處理')).toBe('2026-12-09T03:10:00.000Z')
+  for (const body of ['過去 10 分鐘內處理了三封信', '我半小時後回覆', '昨天中午 12 點前的成交', '會議下午 1 點開始', 'by 25 pm',
+    '我下午 1 點前回覆', 'I will reply by 1 pm', 'I needed it in 30 minutes', 'I need to reply in 30 minutes'])
+    expect(at(body), body).toBeUndefined()
+})
+
 for (const [phrase, minutes] of [
   ['20 分鐘內', 20], ['15 分钟后', 15], ['開錄後 15 分鐘交第一版', 15], ['一小時內', 60], ['兩小時後', 120], ['半小時內', 30],
   ['二十分鐘內', 20], ['一個小時內', 60], ['半個小時後', 30], ['一個半小時內', 90], ['1 hour from now', 60],

@@ -48,36 +48,44 @@ function prose(body: string): string {
 
 const chineseDigits = '零一二三四五六七八九'
 function quantity(s: string): number {
-  if (/^an?$/i.test(s)) return 1
-  if (s === '半') return 0.5
+  if (/^(?:an?|one)$/i.test(s)) return 1
+  if (s === '半' || /^half\b/i.test(s)) return 0.5
   if (Number.isFinite(Number(s))) return Number(s)
   const [tens, ones] = s.replace('兩', '二').replace('两', '二').split('十')
   return ones === undefined ? chineseDigits.indexOf(tens!) : (tens ? chineseDigits.indexOf(tens) : 1) * 10 + chineseDigits.indexOf(ones)
 }
 
 const zhRelative = /(?<![\d.\-])([0-9]+(?:\.[0-9]+)?|半|[一二兩两三四五六七八九]?十[一二三四五六七八九]?|[一二兩两三四五六七八九])[ \t]*(分[鐘钟]?|(?:[個个]半?)?小[時时]半?)[ \t]*(?:之?[內内後后]|之前(?=回)|(?=交(?:付|件|第|稿)|回報|回覆))/g
-const enRelative = /\b(?:within|in)[ \t]+(?:the next[ \t]+)?(\d+(?:\.\d+)?|an?)[ \t]*(minutes?|mins?|m|hours?|hrs?|h)\b/gi
-const fromNow = /\b(\d+(?:\.\d+)?|an?)[ \t]*(minutes?|mins?|m|hours?|hrs?|h)[ \t]+from now\b/gi
-// Limit a cue to the same clause as the duration. The next clause may be about a different task.
-function requested(text: string, m: RegExpMatchArray): boolean {
+const duration = /(\d+(?:\.\d+)?|an?|one|half(?:[ \t]+an?)?)[ \t]*(minutes?|mins?|m|hours?|hrs?|h)\b/
+const enRelative = new RegExp(/\b(?:within|in)[ \t]+(?:the next[ \t]+)?/.source + duration.source, 'gi')
+const fromNow = new RegExp(/\b/.source + duration.source + /[ \t]+from now\b/.source, 'gi')
+// Limit a cue to the same clause as the time. The next clause may be about a different task.
+function requested(text: string, m: RegExpMatchArray, kind: 'duration' | 'clock' | 'cutoff' = 'duration'): boolean {
   const i = m.index!, end = i + m[0].length
-  const boundary = /[\0\n。！？!?；;，,]|\.\s/
+  const boundary = /[\0\n。！？!?；;，,]|\.(?:\s|$)/
   const left = text.slice(Math.max(0, i - 48), i).split(boundary).at(-1)!.trim()
   const right = text.slice(end, end + 32).split(boundary)[0]!.trim()
-  if (/過去|过去|最近|每|已|完成|我(?:們|们|方|這邊)?\s*(?:會|会|將|将|在|會在|可以|預計)?$|\b(?:I|we|my|our|in the last|finished|ran|took|completed|moved)\b/i.test(left)
+  if (/昨天|昨日|過去|过去|最近|每|已|完成|\b(?:yesterday|in the last|finished|ran|took|completed|moved)\b/i.test(left)
       || /^(?:已|都已|完成了|的|我|每)/.test(right)) return false
+  // "I need it in ..." asks the reader for something. "I'll reply in ..." is the sender's ETA.
+  if (/幫我|帮我|給我|给我|\b(?:needs?\b(?!\s+to\b)|(?:can|could) (?:I|we) (?:get|have)\b)/i.test(left) || /^(?:要用|需要)/.test(right)) return true
+  if (/我(?:們|们|方|這邊)?\s*(?:會|会|將|将|在|會在|可以|預計)?$|\b(?:I|we|my|our)\b/i.test(left)) return false
+  if (kind === 'cutoff' || (kind === 'clock' && !left && !right)) return true
   return /請|请|麻煩|麻烦|需要|要在|務必|期限|截止|盡快|儘快|\b(?:please|by|before|due|deadline|asap|you must|can you|could you|reply|respond|submit|send|deliver|report)\b/i.test(left)
-    || /^(?:請|请|麻煩|麻烦|先?交(?:付|件|第|稿)|回[覆复報报答]|答覆|盡快|儘快|asap\b|please\b)/i.test(right)
+    || /^(?:要|處理|处理|給我|给我|請|请|麻煩|麻烦|先?交(?:付|件|第|稿)|回[我覆复報报答]|答覆|盡快|儘快|asap\b|please\b)/i.test(right)
     || (!left && /^within\b/i.test(m[0]))
 }
 // A bounded token, even for a long path or a word with no slash. Intl validates the name.
 const zonePattern = /(?:UTC|GMT)?[+\-]\d{1,2}(?::?\d{2})?|UTC|GMT|PST\b|Z\b|[A-Za-z_]{1,32}(?:\/[A-Za-z0-9_+\-]{1,32}){1,3}(?![\w/])|[台臺]北時間|Taipei time/
 const clockPattern = new RegExp(
-  /(?<![\w:])(?:(by\b|before\b|due\b|deadline\b|期限|截止)[ \t]*[：:]?[ \t]*)?(?:(today\b|tomorrow\b|今天|今日|明天)[ \t]*)?/.source
-  + '(?:(' + zonePattern.source + ')[ \\t]*)?'
-  + /(?:(上午|早上|下午|晚上)[ \t]*)?([01]?\d|2[0-3])[:：]([0-5]\d)(?![\d:])(?:[ \t]*(am|pm)\b)?/.source
-  + '(?:[ \\t]*[(（]?(' + zonePattern.source + ')[)）]?)?'
-  + /(?:[ \t]*(之?前|以前))?(?:[ \t]+(today|tomorrow)\b)?/.source, 'gi')
+  /(?<![\w:])(?:(?<cue>by\b|before\b|due\b|deadline\b|期限|截止)[ \t]*[：:]?[ \t]*)?(?:(?<day>today\b|tomorrow\b|今天|今日|明天)[ \t]*)?/.source
+  + '(?:(?<before>' + zonePattern.source + ')[ \\t]*)?'
+  + /(?:(?<period>上午|早上|中午|下午|晚上)[ \t]*)?/.source
+  + '(?:' + /(?<noon>noon)\b|(?<hour>[01]?\d|2[0-3]|十[一二]?|[一二兩两三四五六七八九])/.source
+  + /(?:[:：](?<minute>[0-5]\d)(?![\d:])|[ \t]*[點点](?:[ \t]*(?<half>半)|[ \t]*(?<mins>[0-5]?\d)[ \t]*分)?|(?=[ \t]*(?:am|pm)\b))/.source
+  + /(?:[ \t]*(?<ampm>am|pm)\b)?/.source + ')'
+  + '(?:[ \\t]*[(（]?(?<after>' + zonePattern.source + ')[)）]?)?'
+  + /(?:[ \t]*(?<suffix>之?前|以前))?(?:[ \t]+(?<dayAfter>today|tomorrow)\b)?/.source, 'gi')
 
 // Work in the sender's calendar day even across midnight. Convert wall time back to UTC using the offset
 // at the requested time (which can differ from the offset at sending across a daylight-saving transition).
@@ -127,8 +135,8 @@ export function parseMailDeadline(body: string, sent: number, senderZone?: strin
   const sender = senderZone || (/\p{Script=Han}/u.test(text) ? 'Asia/Taipei' : process.env.LANES_TZ || 'Asia/Taipei')
   const clocks = new Set<string>()
   let first = Infinity, parsed: BodyDeadline | undefined
-  function consider(phrase: string, ms: number, zone?: string) {
-    if (!(ms > sent && ms < first && Math.abs(ms) <= 8.64e15)) return
+  function consider(phrase: string, ms: number, zone?: string, allowElapsed = false) {
+    if (!((allowElapsed || ms > sent) && ms < first && Math.abs(ms) <= 8.64e15)) return
     first = ms
     parsed = { phrase: phrase.trim(), at: new Date(ms).toISOString(), ...(zone ? { zone } : {}) }
   }
@@ -138,20 +146,29 @@ export function parseMailDeadline(body: string, sent: number, senderZone?: strin
     if (n > 0) consider(m[0], sent + n * (/^h|小/i.test(m[2]!) ? 60 : 1) * MINUTE)
   }
   for (const m of text.matchAll(clockPattern)) {
-    const [, cue, day, before, period, hour, minute, ampm, after, suffix, dayAfter] = m
-    if ((!cue && !suffix) || (before && after)) continue
+    const { cue, day, before, period, hour, minute, half, mins, noon, ampm, after, suffix, dayAfter } = m.groups!
+    const short = minute == null
+    if (before && after) continue
+    if (cue || suffix) {
+      if (short && !requested(text, m, 'cutoff')) continue
+    } else if (!short || !(period || ampm || noon) || !requested(text, m, 'clock')) continue
     const explicit = before ?? after
     const zone = explicit && /^(?:[台臺]北|Taipei time)/i.test(explicit) ? 'Asia/Taipei' : explicit || sender
-    let h = Number(hour)
+    let h = noon ? 12 : quantity(hour!)
     if (period || ampm) {
       if (h < 1 || h > 12) continue
-      h = h % 12 + (/^(?:下午|晚上|pm)$/i.test(period ?? ampm!) ? 12 : 0)
+      const pm = period === '中午' ? h === 12 || h < 6 : /^(?:下午|晚上|pm)$/i.test(period ?? ampm!)
+      h = period === '晚上' && h === 12 ? 24 : h % 12 + (pm ? 12 : 0)
     }
     // Bound expensive time-zone conversions even for a list of distinct invalid zones.
     if (clocks.has(m[0])) continue
     if (clocks.size >= 32) break
     clocks.add(m[0])
-    consider(m[0], clockTime(sent, zone, day ?? dayAfter ?? '', h, Number(minute), sender), zone)
+    // A short clock like "今天 1 點前" can mean an imminent afternoon
+    // cutoff or an overdue one. Keep the earlier reading rather than roll it forward.
+    const date = day ?? dayAfter ?? ''
+    const minutes = half ? 30 : Number(minute ?? mins ?? 0)
+    consider(m[0], clockTime(sent, zone, date, h, minutes, sender), zone, short)
   }
   return parsed
 }

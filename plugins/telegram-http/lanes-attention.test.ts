@@ -118,6 +118,19 @@ test('only the exact express marker interrupts independent of wording', () => {
   }
 })
 
+test('a near or ambiguous mail clock raises can_wait and a later clock cannot demote now', () => {
+  const plan = (text: string, when = at, urgency = 'can_wait') =>
+    handoffPlan({ text, urgency }, { ...source, line: 'mail' }, when)
+  for (const text of ['中午 12 點前', '12 點前給我', '半小時後要用', '一小時內要', 'need it in 30 minutes'])
+    expect(plan(text).urgency, text).toBe('now')
+  expect(plan('下午 1 點前回我', at + 90 * 60_000).urgency).toBe('now')
+  expect(plan('1 點前回我', at + 90 * 60_000).urgency).toBe('now')
+  expect(plan('今天 1 點前回我', at + 90 * 60_000).urgency).toBe('now')
+  expect(plan('中午 12 點前', at + 60 * 60_000).urgency).toBe('now')
+  expect(plan('晚上 8 點前').urgency).toBe('can_wait')
+  expect(plan('晚上 8 點前', at, 'now').urgency).toBe('now')
+})
+
 test('mail uses the earliest absolute deadline and promotes at exactly one hour remaining', () => {
   const origin = { ...source, line: 'mail', deadline: '2026-12-15T07:00:00Z' }
   for (const urgency of [undefined, 'can_wait', 'now']) {
