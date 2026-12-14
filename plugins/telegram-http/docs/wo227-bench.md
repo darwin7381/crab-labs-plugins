@@ -1,19 +1,27 @@
 # WO-227 delivery bench for Chiron
 
-## 1.59.57 review replay on 2026-12-14 UTC
+## 1.59.57 pre-release replay on 2026-12-14 UTC
 
-The two-member replay used the updated urgency defaults, Bun 1.4.2 and fleet-core 0.45.0 on local PostgreSQL 17.6. Pheme's journal recorded one main wake in each case.
+All nine sequences passed with Bun 1.4.2, the connector at `9de84f9`, fleet-core 0.45.0 at `edecbbf` and local PostgreSQL 17.6. The three decision scripts sent exactly `handoff_main({text: '#200000 Atlas 要排程'})`. On `e61c9ae` this work stayed queued past the 20-second wait. With the new default it arrived during the wait, without a deadline, an urgency field or any extra wording.
 
-| Sequence | Main wake (UTC) |
+| Decision script | Pheme offers | Atlas offers | Response mail, Call and thread |
+| --- | ---: | ---: | --- |
+| `decision_e2e` | 1 | 1 | Passed |
+| `decision_ask` | 1 | 1 | Passed |
+| `decision_mixed` | 1 | 1 | Passed |
+
+The table above counts notifications captured by the two main clients. The other six sequences each recorded one Pheme `main_wake` journal row.
+
+| Sequence | Pheme wake (UTC) |
 | --- | --- |
-| Closed lane, three queued questions | 16:20:38.028 |
-| Open lane, three queued questions | 16:21:00.881 |
-| Closed lane, staggered questions | 16:21:28.455 |
-| Original take sequence | 16:21:58.607 |
-| Pull | 16:22:36.480 |
-| Explicitly urgent handoff | 16:24:47.017 |
+| Closed lane, three queued questions | 17:32:22.304 |
+| Open lane, three queued questions | 17:32:45.174 |
+| Closed lane, staggered questions | 17:33:13.024 |
+| Original take sequence | 17:33:43.694 |
+| Pull | 17:34:21.742 |
+| Explicitly urgent handoff | 17:34:38.732 |
 
-The three decision scripts initially handed off only “#200000 Atlas 要排程” with no urgency or deadline. The handoff stayed queued through the scripts' 20-second wait for an immediate notification. Replaying with “#200000 Atlas 要排程，客戶在等主線決定” and still omitting `urgency` delivered immediately. All three variants checked the response mail, call and thread and recorded one Atlas offer each. The urgent handoff also reached the Joey report check and showed one wake in both watch windows. Every run left the listener list empty.
+The urgent handoff reached the Joey report check and showed one wake in both watch windows. Each run left the listener list empty. See the [handoff bench](handoff-attention.md#replay) for the individual urgency cases and the 45-minute turn.
 
 ## 1.59.57 replay on 2026-12-14
 
