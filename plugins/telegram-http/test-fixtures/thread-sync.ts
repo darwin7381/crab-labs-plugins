@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { LaneArchive } from '../lanes-archive.ts'
 import { StateRowFile } from '../lanes-state-file.ts'
@@ -44,6 +44,18 @@ assert.equal(out[2].owner, owner.id)
 L.noteTopicName(123, 'save again')
 assert.equal(out.length, 3)
 assert.equal(queries, 0)
+// A refusal batch invalidates the checkpoint even if the daemon stops
+// before the next local change. Only the next sync should send the opens.
+L.threadRefused(out[1])
+L.threadRefused(out[2])
+await Promise.resolve()
+assert.equal(out.length, 3)
+const disk = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
+assert.equal(disk.thread_sent.t1, undefined)
+assert.equal(disk.thread_sent.t2, undefined)
+assert.equal(disk.thread_sent.t3.item, 'a')
+L.noteTopicName(123, 'next sync')
+assert.deepEqual(out.slice(3).map(e => [e.thread, e.event]), [['t1', 'open'], ['t2', 'open']])
 assert.deepEqual(L.topicLine(123), { state: 'closed' })
 assert.ok((await L.lanesCommand('/lanes close DESK.WORKER.2', 'test')).includes(owner.id))
 process.exit(0)

@@ -1069,9 +1069,12 @@ function loadState(): void {
   for (const lane of interrupted) { lane.status = 'idle'; S.lanes[lane.id] = lane }
 }
 const stateWarning = (message: string) => D.log('warn', message)
+function writeStateSnapshot(): void {
+  try { writeLaneState(statePath(), S, stateWarning) } catch (e) { D.log('error', `lanes: state save failed: ${e}`) }
+}
 function saveState(): void {
   if (threadSink) { try { syncThreads() } catch (e) { D.log('warn', `lanes: thread sync: ${e}`) } }     // WO-164: what changed goes to Onsen (the spool)
-  try { writeLaneState(statePath(), S, stateWarning) } catch (e) { D.log('error', `lanes: state save failed: ${e}`) }
+  writeStateSnapshot()
 }
 /** tests only: the live state object */
 export const __lanesState = (): State => S
@@ -1730,12 +1733,23 @@ export function threadConflict(ev: OnsenThreadEvent, res: { thread?: string; own
 }
 /** server.ts: Onsen refused a /threads/events item (a 4xx for that item): the thread is told from its start once more on its next change (at most twice) */
 const refusedThreads = new Map<string, number>()
+let refusalSavePending = false
 export function threadRefused(ev: OnsenThreadEvent): void {
   const n = (refusedThreads.get(ev.thread) ?? 0) + 1
   refusedThreads.set(ev.thread, n)
   if (n <= 2 && S?.thread_sent) {
     threadById(ev.thread)
+    if (!Object.hasOwn(S.thread_sent, ev.thread)) return
     delete S.thread_sent[ev.thread]
+    // Persist all refusals in this response together. Calling saveState()
+    // here would immediately spool the same threads back to Onsen.
+    if (refusalSavePending) return
+    refusalSavePending = true
+    const state = S
+    queueMicrotask(() => {
+      refusalSavePending = false
+      if (state === S) writeStateSnapshot()
+    })
   }
 }
 /** tests only */
