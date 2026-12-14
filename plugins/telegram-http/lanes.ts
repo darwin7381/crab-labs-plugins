@@ -612,24 +612,44 @@ function handoffWhat(o: Ob, fallback: unknown, max: number): string {
   const id = String(o.handoff ?? o.id), what = String(o.what ?? fallback ?? '')
   return savedHandoffPreview(what, max, id)
 }
-export function openHandoffsLines(): string[] {
-  const out: string[] = []
+// WO-S7: the private outbox restores these on boot. Only the first line (watch
+// name, outcome and optional card) is shown here. Output stays in watch_keep.
+const watchViews = new Map<string, { what: string; deadline?: number }>()
+let nextHandoffRefresh = Infinity
+function renderOpenHandoffs(now: number) {
+  let next = Infinity
+  const out: string[] = [], expired: { due: number; line: string }[] = []
+  function add(line: string, due?: number) {
+    if (!due || now < due) {
+      if (due) next = Math.min(next, due)
+      out.push(line)
+      return
+    }
+    const minutes = Math.floor((now - due) / 60_000)
+    next = Math.min(next, due + (minutes + 1) * 60_000)
+    expired.push({ due, line: `${line}（過期 ${minutes} 分）` })
+  }
   for (const e of events?.rows(r => r.state === 'open') ?? []) for (const o of (e.obligations ?? []) as Ob[]) {
     if (o.kind !== 'main' || o.state !== 'open') continue
     if (o.card && deferDecisionsOn()) continue                                     // WO-128 (item 4): a decision card is listed in the mailbox, not here
-    const what = handoffWhat(o, e.text, 160).replace(/\s+/g, ' ').trim()
+    const watch = watchViews.get(e.id)
+    const what = (watch?.what ?? handoffWhat(o, e.text, 160)).replace(/\s+/g, ' ').trim()
     const since = String(o.at ?? e.created ?? '')
-    out.push(`- ${e.id}｜來自 ${String(e.from ?? '?')}｜${o.handoff ?? '交給主線'}｜${what || '-'}｜自 ${since ? stamp(since) : '—'}｜期限 ${o.due_at ? stamp(new Date(Number(o.due_at)).toISOString()) : '—'}`)
+    const due = Number(o.due_at ?? watch?.deadline)
+    const line = `- ${e.id}｜來自 ${String(e.from ?? '?')}｜${o.handoff ?? '交給主線'}｜${what || '-'}｜自 ${since ? stamp(since) : '—'}｜期限 ${due ? stamp(new Date(due).toISOString()) : '—'}`
+    add(line, due)
   }
   // WO-127: a card still waiting on the main's decision stays listed (after a /clear or a compaction too) until it is decided or checked off; same line format
   if (decisionsOn() && !deferDecisionsOn()) for (const e of events?.rows(r => waitsOf(r).some(pendingWait)) ?? []) for (const w of waitsOf(e).filter(pendingWait)) {   // WO-128: not with it on
-    out.push(`- ${e.id}｜來自 ${w.lane}｜信箱 #${w.mail_id} 等你決定（mailbox_decide）｜${(w.decide || w.title || '-').replace(/\s+/g, ' ').trim().slice(0, 160)}｜自 ${stamp(w.at)}｜期限 ${w.deadline ? stamp(w.deadline) : '—'}`)
+    add(`- ${e.id}｜來自 ${w.lane}｜信箱 #${w.mail_id} 等你決定（mailbox_decide）｜${(w.decide || w.title || '-').replace(/\s+/g, ' ').trim().slice(0, 160)}｜自 ${stamp(w.at)}｜期限 ${w.deadline ? stamp(w.deadline) : '—'}`, w.deadline ? Date.parse(w.deadline) : undefined)
   }
-  return out
+  return { lines: [...expired.sort((a, b) => a.due - b.due).map(r => r.line), ...out], next }
 }
-function writeOpenHandoffs(): void {
+export function openHandoffsLines(): string[] { return renderOpenHandoffs(Date.now()).lines }
+function writeOpenHandoffs(now = Date.now()): void {
   if (D?.role !== 'tg' || !LANES_DIR) return
-  const lines = openHandoffsLines()
+  const { lines, next } = renderOpenHandoffs(now)
+  nextHandoffRefresh = next
   const text = [`# ${D.agent}：交給主線、還沒處理完的事（${TZ_LABEL}）`,
     '# 分流器寫的唯讀檔（.lanes/open-handoffs.md）；每次這些義務有變動就重寫。每行：事件｜來自｜交接編號｜要做什麼｜從何時起｜期限',
     ...(lines.length ? lines : ['（沒有）']), ''].join('\n')
@@ -7273,8 +7293,17 @@ function deliverPrivateNotice(event: string, label: string, text: string): boole
   return false
 }
 
-export function deliverWatchNotice(id: string, text: string): boolean {
-  return deliverPrivateNotice('watch-keep-' + id, 'watch_keep', text)
+export function deliverWatchNotice(id: string, text: string, deadline?: number): boolean {
+  const event = 'watch-keep-' + id
+  const done = deliverPrivateNotice(event, 'watch_keep', text)
+  if (!done && events?.get(event) && !watchViews.has(event)) {
+    const title = /^watch_keep(?:「| 已)/.test(text)
+      ? text.split('\n', 1)[0]!.slice(0, 180).replaceAll('｜', '│') : 'watch_keep 已結束'
+    const what = `${title}，請查看觸發結果並跟進：watch_keep(action="result", id=${JSON.stringify(id)})`
+    watchViews.set(event, { what, deadline })
+    writeOpenHandoffs()
+  }
+  return done
 }
 
 export function deliverPeerFailure(id: string, text: string): boolean {
@@ -7316,6 +7345,7 @@ function mainTaskChecks(work: OpenWorkStop) {
 const metBy = (it: Row): string => `main (item ${it.id} done)`
 /** M1: an item reached done. What a digest showed needs nothing here: digestInfo reads it from the digest items themselves. */
 function itemDone(it: Row): void {
+  watchViews.delete(it.event)
   if (it.call_state && it.event) {
     events.set(String(it.event), o => ['open', 'handed', 'requested'].includes(o.state), { state: 'dropped', by: `Call ${it.call_state}` })
     return
@@ -7607,6 +7637,7 @@ function mainDownMs(from: number, now: number): number {
 }
 export const __mainDown = (): { since: number | null; spans: Array<[number, number]> } => mainDown          // tests only
 export function dueTick(now = Date.now()): void {
+  if (now >= nextHandoffRefresh) writeOpenHandoffs(now)
   if (!events || !S || itemReceiver?.mode.checking) return
   // Onsen owns Item deadlines. In take mode the connector only covers the
   // can_wait limit and unpaid local reminders, never a second timer for now.
