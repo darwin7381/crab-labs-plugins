@@ -12,6 +12,8 @@ export type ItemReport = { item_id: string; read_mail?: string; mail?: { id: str
   body: { claim_id: string; at: string; outcome: Outcome; session_id?: string } & ReportFields }
 export type ReceiveResult = { given: Set<string>; gone: Set<string>; claimed: Set<string> }
 const empty = (): ReceiveResult => ({ given: new Set(), gone: new Set(), claimed: new Set() })
+// The lane hook closes its HTTP connection after 3 s. Leave time to return the response.
+const HOOK_TAKE_MS = 2800
 export const itemIds = (refs: ItemRef[]) => refs.map(r => r.onsen_item_id)
 
 export type RetryDelivery = (id: string) => void | Promise<void>
@@ -104,10 +106,11 @@ export class ItemReceiver {
     lateOutcome?: (id: string) => { outcome: 'superseded' | 'reassigned'; note?: string } | undefined, forMain = false): Promise<ReceiveResult> {
     const result = empty()
     if (!this.mode.canReceive || this.claims.blocked()) return result
+    const deadline = hook ? performance.now() + HOOK_TAKE_MS : Infinity
     const byId = new Map(refs.map(r => [r.onsen_item_id, r]))
     const ids = [...byId.keys()]
     for (const id of ids) if (this.claims.needsConfirmation(id) && !await this.claims.confirmLease(id)) byId.delete(id)
-    if (ids.some(id => this.requesting.has(id))) return result
+    if ((hook && performance.now() >= deadline) || ids.some(id => this.requesting.has(id))) return result
     if (binding) for (const [id, ref] of byId) {
       if (this.claims.owns(id, ref.onsen_version) && (binding === true || this.claims.waitingForMainCall(id))) result.given.add(id)
     }
@@ -131,12 +134,14 @@ export class ItemReceiver {
       connector: this.mode.connector, item_ids: need, wait: 0, limit: need.length,
     }, hook ? 3000 : 15_000, { 'Idempotency-Key': key })
     let expired = false
+    // A transport timeout and its fast idempotent replay can both beat the JS timer.
+    const tooLate = () => expired || (hook && performance.now() >= deadline)
     let timer: ReturnType<typeof setTimeout> | undefined
     const run = async (): Promise<ReceiveResult> => {
       let r = await take().catch(() => null)
       // The first write may have committed before the response was lost. Recover its exact result.
       let retry = 0
-      while ((!r || r.status >= 500 || expired && retry === 0) && this.mode.canReceive) {
+      while ((!r || r.status >= 500 || tooLate() && retry === 0) && this.mode.canReceive) {
         if (retry) await new Promise(resolve => setTimeout(resolve, Math.min(30_000, 1000 * retry)).unref())
         if (!this.mode.canReceive) return empty()
         retry++
@@ -170,7 +175,7 @@ export class ItemReceiver {
         }))
         if (result.gone.size) onGone?.(result.gone)
       }
-      if (expired || !this.mode.canReceive) {
+      if (tooLate() || !this.mode.canReceive) {
         for (const id of need) if (result.given.has(id)) {
           const late = lateOutcome?.(id)
           this.claims.report(id, late?.outcome ?? 'not_taken', late?.note ? { note: late.note } : {})
@@ -187,7 +192,7 @@ export class ItemReceiver {
     const work = run().finally(() => { clearTimeout(timer); for (const id of need) this.requesting.delete(id) })
     if (!hook) return work
     return Promise.race([work, new Promise<ReceiveResult>(resolve => {
-      timer = setTimeout(() => { expired = true; resolve(empty()) }, 3000)
+      timer = setTimeout(() => { expired = true; resolve(empty()) }, Math.max(0, deadline - performance.now()))
     })])
   }
 }

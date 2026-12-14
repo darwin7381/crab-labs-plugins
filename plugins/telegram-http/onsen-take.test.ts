@@ -1977,6 +1977,30 @@ test('a hook returns its take before inspecting refusals; a lost non-hook respon
   expect(keys).toHaveLength(2); expect(keys[0]).toBe(keys[1])
 })
 
+test('a take replay after the hook deadline returns the claim even before the timer callback runs', async () => {
+  const r = rig(), row = r.f.add('late-replay')
+  await r.mode.probe()
+  const request = r.mode.req, now = performance.now.bind(performance)
+  let elapsed = 0
+  const clock = spyOn(performance, 'now').mockImplementation(() => now() + elapsed)
+  try {
+    spyOn(r.mode, 'req').mockImplementation(async (...args) => {
+      const reply = await request(...args)
+      if (!elapsed && args[1].endsWith('/take')) {
+        elapsed = 3005 // The request timed out before the JS timer could run.
+        return null
+      }
+      return reply
+    })
+    expect((await r.receiver.receive([itemRef(row)], true)).given.size).toBe(0)
+  } finally { clock.mockRestore() }
+  const takes = r.f.calls.filter(c => c.path.endsWith('/take'))
+  expect(takes).toHaveLength(2)
+  expect(takes[0]!.key).toEqual(takes[1]!.key)
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['not_taken'])
+})
+
 test('hook timeout gets nothing; the exact take is replayed and its claim returned through ir', async () => {
   const r = rig(), row = r.f.add('slow')
   await r.mode.probe(); r.f.delayTake(3300)
