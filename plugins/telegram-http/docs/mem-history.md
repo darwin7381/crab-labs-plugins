@@ -164,7 +164,7 @@ bun --no-env-file plugins/telegram-http/test-fixtures/mem-history-replay.ts \
 
 ### 回到 1.59.53
 
-**從 1.59.55 直接換回 1.59.54 或 1.59.53 並重啟。** 1.59.54 繼續使用 v2 帳本位置並略過 take 增加的表。 保留歸檔、日誌分段和兩版索引，無需執行還原工具或刪除檔案。1.59.54 從 JSONL 建立自己的 `journal-index.v2.sqlite`，保留 1.59.53 的 `journal-index.sqlite`。1.59.53 會從上次的游標讀取新增的紀錄，缺少舊索引時會從日誌重建。再次升級時，1.59.54 也會補讀期間新增的紀錄。
+**從 1.59.56 直接換回 1.59.55、1.59.54 或 1.59.53 並重啟。** 1.59.55 沿用同一份帳本與 Call 索引。 1.59.54 繼續使用 v2 帳本位置並略過 take 增加的表。 保留歸檔、日誌分段和兩版索引，無需執行還原工具或刪除檔案。1.59.54 從 JSONL 建立自己的 `journal-index.v2.sqlite`，保留 1.59.53 的 `journal-index.sqlite`。1.59.53 會從上次的游標讀取新增的紀錄，缺少舊索引時會從日誌重建。再次升級時，1.59.54 也會補讀期間新增的紀錄。
 
 ### 回到 1.59.52
 
@@ -182,7 +182,7 @@ bun --no-env-file tools/lanes-unarchive.ts "$LANES_DIR" "$TELEGRAM_STATE_DIR"
 
 ### 跨版本驗證
 
-將 `LANES_15954_DIR`、`LANES_15953_DIR` 與 `LANES_15952_DIR` 分別指向 `b92b4b4`、`a8875aa` 和 `657b03b` 的 telegram-http 目錄（含相依套件），執行 `bun test --no-env-file lanes-history.test.ts lanes-unarchive.test.ts`。第一組分別從 1.59.54 與 1.59.53 升級到 1.59.55，追加一筆帳本並建好 Call 索引，直接換回各自舊版查詢兩筆帳本，再次升級後比對結果和原持有人。第二組用 1.59.53 歸檔和輪替、連跑兩次還原工具，再用 1.59.52 啟動，核對 topic、開線來源、thread、帳本及 watch 承諾。
+將 `LANES_15955_DIR`、`LANES_15954_DIR`、`LANES_15953_DIR` 與 `LANES_15952_DIR` 分別指向 `2ab1b70`、`f74fc85`、`a8875aa` 和 `657b03b` 的 telegram-http 目錄（含相依套件），執行 `bun test --no-env-file lanes-history.test.ts lanes-unarchive.test.ts`。第一組分別從 1.59.55、1.59.54 與 1.59.53 升級到 1.59.56，追加一筆帳本並建好 Call 索引，直接換回各自舊版查詢兩筆帳本，再次升級後比對結果和原持有人。第二組用 1.59.53 歸檔和輪替、連跑兩次還原工具，再用 1.59.52 啟動，核對 topic、開線來源、thread、帳本及 watch 承諾。
 
 ## Onsen replay
 
