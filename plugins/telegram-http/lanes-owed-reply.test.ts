@@ -569,6 +569,23 @@ test('a pull lane hands Joey’s Telegram acknowledgement to the next tool bound
   await hook('Stop', { prompt_id, phase: 'final' })
 })
 
+test('mail keeps sender-relative hours, the earlier body deadline and human authors through handoff', async () => {
+  const sent = Math.floor(Date.now() / 60_000) * 60_000
+  for (const [original, from_kind, minutes, urgency] of [
+    ['例行交件', undefined, 120, 'can_wait'],
+    ['請在半小時內回覆', undefined, 30, 'now'],
+    ['例行交件', 'human', 120, 'now'],
+  ] as const) {
+    const tok = laneDelivery(peerMessage(String(++next), original, {
+      line: 'mail', item_kind: 'peer_mail', from_kind, sent_at: new Date(sent).toISOString(), deadline: '2',
+    }))
+    await L.callLaneTool(tok, 'handoff_main', { text: '摘要', urgency: 'can_wait' })
+    const main = E.obsOf(E.get(tok.evId)).find(o => o.kind === 'main')
+    expect(main?.attention).toMatchObject({ urgency, deadline: sent + minutes * 60_000 })
+    await (await bindTurn([tok.evId], true)).end()
+  }
+})
+
 for (const mode of ['pull', 'take']) test(`one 40-minute tool call gives Joey one notice at minute 15 and still owes the report (${mode})`, async () => {
   const prompt_id = randomUUID()
   const clock = Date.now

@@ -99,6 +99,10 @@ test('scheduled results use the recorded status even when transported on a call'
     }
   }
   const args = { text: '報表已交件', urgency: 'can_wait' }
+  for (const line of ['mail', 'feed'])
+    expect(handoffPlan(args, { ...source, line, status: 'failed' }, at).urgency).toBe('can_wait')
+  for (const urgency of ['now', 'can_wait'])
+    expect(handoffPlan({ urgency }, { ...source, kind: 'scheduled', line: 'call', status: 'normal' }, at).urgency).toBe(urgency)
   expect(handoffPlan(args, { ...source, failed: true }, at).urgency).toBe('now')
   expect(handoffPlan(args, { ...source, waiting: true }, at).urgency).toBe('now')
 })

@@ -52,10 +52,13 @@ const succeeded = new Set(['ok', 'done', 'nothing-to-do', 'nothing_to_do'])
 
 function priority(choice: Handoff['urgency'] | undefined, origin: Origin): Handoff['urgency'] {
   const { kind = '', status = '', line } = origin
-  if (!choice || immediateKinds.has(kind) || origin.waiting || origin.failed || failed.has(status)) return 'now'
+  if (!choice || immediateKinds.has(kind) || origin.waiting || origin.failed) return 'now'
   // A schedule can ride the call transport. An unfinished run has no
   // recorded result yet, so its lane still has to make the judgement.
-  if (scheduled.has(kind)) return succeeded.has(status) ? 'can_wait' : choice
+  if (scheduled.has(kind)) {
+    if (failed.has(status)) return 'now'
+    return succeeded.has(status) ? 'can_wait' : choice
+  }
   if (mail.has(kind) || kind === 'feed') return 'can_wait'
   if (line === 'call') return 'now'
   if (line === 'mail' || line === 'feed') return 'can_wait'
@@ -63,14 +66,14 @@ function priority(choice: Handoff['urgency'] | undefined, origin: Origin): Hando
 }
 
 export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = Date.now()): Handoff {
-  const choice = args.urgency
-  if (choice != null && choice !== 'now' && choice !== 'can_wait')
+  const choice = args.urgency ?? undefined
+  if (choice !== undefined && choice !== 'now' && choice !== 'can_wait')
     throw new Error('handoff_main: urgency must be now or can_wait')
   const due = Date.parse(label(args.deadline))
   if (args.deadline != null && !Number.isFinite(due)) throw new Error('handoff_main: deadline must be a timestamp')
   const text = typeof args.text === 'string' ? args.text : ''
   const by = origin.line === 'mail' || mail.has(origin.kind ?? '') ? parseMailDeadline(text, at)?.at : undefined
-  const dates = [origin.deadline, by, ...origin.deadlines ?? []].map(value => Date.parse(value ?? ''))
+  const dates = [origin.deadline, by, ...(origin.deadlines ?? [])].map(value => Date.parse(value ?? ''))
   const deadline = Math.min(...[due, ...dates].filter(Number.isFinite))
   const urgency = origin.express || text.includes('【特急】') || deadline <= at + HOUR ? 'now' : priority(choice, origin)
   return { at, urgency,

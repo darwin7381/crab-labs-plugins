@@ -7047,12 +7047,13 @@ function laneHandoffPlan(tok: RunTok, lane: Lane, args: Record<string, unknown>)
     : incoming?.wake === 'mail' ? 'mail_ring' : incoming?.item_kind ?? ref?.kind ?? tok.trigger
   const deadlines = [event?.body_deadline?.at, ...opened.map(m => m.deadline), ...refs.map(r => r.deadline)]
   for (const ev of bound) {
-    deadlines.push(ev.deadline)
     if (!ev.wake && peerMail(ev)) {
+      // The wire field can be hours from sent_at. Only the mail clock can
+      // turn it into a timestamp and compare it with the body deadline.
       const timing = ev.mail_timing ?? mailReadTime({ body: ev.text, sent_at: ev.sent_at ?? ev.meta?.ts,
         sender_tz: ev.sender_tz, deadline: ev.deadline }, Date.now())
-      deadlines.push(timing.read_by, timing.body_deadline?.at)
-    }
+      deadlines.push(timing.read_by)
+    } else deadlines.push(ev.deadline)
   }
   return handoffPlan(args, {
     kind, line: incoming?.wake ? undefined : incoming?.line,
