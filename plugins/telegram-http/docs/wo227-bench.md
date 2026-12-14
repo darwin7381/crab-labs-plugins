@@ -1,5 +1,20 @@
 # WO-227 delivery bench for Chiron
 
+## 1.59.57 replay on 2026-12-14
+
+**One wake for all three questions** in each stopped-thread case. The replay used Bun 1.4.2, connector `a0dd9a6` and fleet-core 0.45.0 at `4dd7a4b`. Atlas and Pheme each ran local Telegram and inbox daemons with scripted MCP clients, the real Onsen app, and PostgreSQL. Times below are UTC from the main wake journal and delivery receipts.
+
+| Lane and arrival order | Pheme main wakes | First offer | Main intake |
+| --- | ---: | --- | --- |
+| Closed, three queued | 1 | 15:25:24.628 | Items 4–6 together at 15:25:24.785 |
+| Open, three queued | 1 | 15:25:47.477 | Items 4–6 together at 15:25:47.639 |
+| Closed, staggered | 1 | 15:26:15.294 | Item 4 at 15:26:15.466, Items 5 and 6 together at 15:26:25.373 |
+| Original take sequence | 1 | 15:26:45.894 | Item 3 at 15:26:46.079, Items 5 and 6 together at 15:26:57.414, Item 10 at 15:27:07.264 |
+
+The take sequence checked each ledger link, the quiet result, the reply after ordinary closure, and the send guard before and after intake. Atlas's three questions stayed open when Pheme sent an unrelated new call. The pull replay also passed. Each of the three mail decision runs produced one response mail and a call on the same thread with one Atlas wake, including the run with lanes off on Pheme's inbox.
+
+A separate lane call invoked `handoff_main` with `urgency="now"`. The offer at 15:28:38.046 included the Joey instruction and counted its own wake in the digest. Stop requested the reply. Fleet status and both `watch` formats reported one wake in each window. All nine runs finished with empty listener checks and stopped PostgreSQL. See the [handoff replay](handoff-attention.md#replay) for the comparison with 1.59.56.
+
 ## Merge review rerun on 2026-12-14
 
 **Three questions, one wake.** With the original lane open or closed, Pheme received the first question in full and both follow-ups as individual ledger links. Atlas saw one routing note per question. A third run let the main take the first question before Atlas sent the next two. Both follow-ups then arrived together at the main's next prompt, with no second wake.
