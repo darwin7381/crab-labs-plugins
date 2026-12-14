@@ -16,6 +16,9 @@ export type WakeCounts = { hour: number; last_10m: number }
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 export const MERGE_MS = 5 * MINUTE
+// Match the longest idle batch, measured from the original handoff even if
+// the take claim is reassigned or the main is restarted.
+const BUSY_LIMIT = 15 * MINUTE
 export const idleDelay = (w: WakeCounts): number => (w.last_10m >= 3 || w.hour >= 12 ? 15 : 5) * MINUTE
 export const wakeLine = (w: WakeCounts): string => `交接喚醒主線 本小時 ${w.hour} 次，近 10 分鐘 ${w.last_10m} 次`
 
@@ -88,9 +91,14 @@ export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = 
     source: label(args.source) || origin.source }
 }
 
-// The idle timer can open an offer. It can never authorize a mid-turn injection.
 export function canWait(h?: Handoff, now = Date.now()): boolean {
   return h?.urgency === 'can_wait' && (h.deadline == null || h.deadline - now > HOUR)
+}
+
+// Keep the busy limit independent of idle eligibility so an expired idle
+// batch can still deliver all its younger routine riders together.
+export function waitForStop(h?: Handoff, now = Date.now()): boolean {
+  return !!h && canWait(h, now) && now - h.at < BUSY_LIMIT
 }
 
 export function sameMatter(a?: Handoff, b?: Handoff): boolean {

@@ -20,7 +20,7 @@
  *     pull into a turn) and keeps the turn's edges. Held items stay queued and are offered the moment the record turns idle.
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
-import { canWait, idleDelay, renderGroups, sameMatter, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
+import { canWait, idleDelay, renderGroups, sameMatter, waitForStop, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Journal, Row } from './lanes-state.ts'
@@ -472,7 +472,7 @@ export function createMain(E: MainEnv) {
       ...(o.batched ? { reason: 'batched', batched_at: new Date().toISOString() } : {}) })
     seq++
     if (kind === 'digest') J().write('wake', id, 'no_wake', { reason: 'information: rides the next delivery' })
-    else if (canWait(attention)) J().write('wake', id, 'no_wake', { reason: 'handoff waits for Stop or an idle batch' })
+    else if (waitForStop(attention)) J().write('wake', id, 'no_wake', { reason: 'handoff waits for Stop, the busy limit or an idle batch' })
     else if (o.batched) J().write('wake', id, 'no_wake', { reason: typeof o.fields?.wake_at === 'number'
       ? `batched: rides the next delivery until the batch limit or the mail due window at ${new Date(o.fields.wake_at).toISOString()}`
       : `batched: rides the next delivery to the main and never wakes it alone${batchWaitMs() ? ` (it leads one after ${Math.round(batchWaitMs() / 60_000)} min)` : ''}` })
@@ -660,7 +660,7 @@ export function createMain(E: MainEnv) {
   }
   function readyInTurn(r: Row): boolean {
     const refs: ItemRef[] | undefined = r.onsen_items
-    if (r.attention) return true // explicit handoffs use the lane's deadline and the Stop boundary
+    if (r.attention) return true // queuedForPull already checked the deadline and busy limit
     if (!refs && isNonPersonKind(metaOf(r.notif).from_kind)) return false
     return !refs || refs.every(ref => mayTakeItem(ref, 'in_turn'))
   }
@@ -946,7 +946,7 @@ export function createMain(E: MainEnv) {
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
    *  fetched for it (pullable() first said there is something to pull) */
-  const queuedForPull = (r: Row, g: Row, closing = false): boolean => r.state === 'queued' && (closing || !canWait(r.attention)) && !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
+  const queuedForPull = (r: Row, g: Row, closing = false): boolean => r.state === 'queued' && (closing || !waitForStop(r.attention)) && !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
   const pullable = (g: Row, closing = false): boolean => items(r => queuedForPull(r, g, closing)).length > 0
   /** Pin the exact sentence to the delivery receipt before the stream or hook can reach Claude. */
   function carryResume(g: Row, rows: Row[], prompt?: string): ResumeLine | undefined {

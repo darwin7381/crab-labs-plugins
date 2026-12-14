@@ -7485,7 +7485,8 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
 function mainOnIt(e: Row, o: Ob, now: number): 'turn' | 'stop' | 'replied' | null {
   const g = main?.currentGen(), it = o.item ? journal?.get('msg', String(o.item)) : undefined
   if (g && it && it.gen === g.id && (it.state === 'offered' || it.state === 'bound')) return 'turn'
-  // The idle batch timer never makes a routine delivery eligible mid-turn.
+  // The busy limit opens the next tool boundary. The sweep can run before
+  // that boundary and must not race delivery with a late-work push.
   if (g && it?.state === 'queued' && canWait(it.attention, now) &&
       (g.state === 'in_turn' || main.waitingForBatch(it, now))) return 'stop'
   const since = String(o.at ?? '')
@@ -8516,7 +8517,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         const hid = asWake({ kind: 'handoff', rule: 'handoff-woke-deferred', urgency: 'interrupt', lane: lane.id }, () => wakeDeferred(tok.evId, 'urgent', lane, full, undefined, attention))   // WO-147
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null, woke: 'urgent' })
-        return `handed to the main: ${canWait(attention) ? 'it gets your text at turn end or in an idle batch' : 'it is woken now with your text'} (this matter was waiting in its mailbox). It takes over and reports to Joey. Do not notify Joey about this yourself` + close
+        return `handed to the main: ${canWait(attention) ? 'it gets your text at turn end, the next tool boundary after 15 minutes, or in an idle batch' : 'it is woken now with your text'} (this matter was waiting in its mailbox). It takes over and reports to Joey. Do not notify Joey about this yourself` + close
       }
       // WO-128 (Chiron 13:00Z, 二): a card of this mail run that cannot wait woke the main already; handoff_main stays for 「這一趟自己出了狀況、要整件交回」: the
       // text is one more item of that hand-over (not refused as handed already)

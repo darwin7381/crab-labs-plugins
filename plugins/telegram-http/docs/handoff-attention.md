@@ -9,11 +9,11 @@ A verified answer to an outstanding request can settle the need to reply to the 
 | Lane choice | Use it for | Busy main | Idle main |
 | --- | --- | --- | --- |
 | `now` | Calls, alerts, a person waiting, a failure, a stop, real money, time pressure or any uncertainty | Next available tool or Stop boundary | Offer immediately |
-| `can_wait` | Routine delivery, time confirmation, acknowledgement, progress note or successful scheduled result | Stop, even after the idle timer expires | Offer the waiting batch after 5 minutes, or 15 when wakes are frequent |
+| `can_wait` | Routine delivery, time confirmation, acknowledgement, progress note or successful scheduled result | Stop or the first tool boundary at least 15 minutes after handoff, whichever comes first | Offer the waiting batch after 5 minutes, or 15 when wakes are frequent |
 
-Older callers can omit `urgency`. Every part of the handoff must be recognizable as routine for it to wait. An empty message, a question, a new instruction, an unknown clause or a report of loss gets `now`. Calls, alerts, critical events, recorded failures, human waiters and deadlines within an hour override even an explicit `can_wait`.
+Older callers can omit `urgency`. Every part of the handoff must be recognizable as routine for it to wait. An empty message, a question, a new instruction, an unknown clause or a report of loss gets `now`. A person's own message, including a one-word Telegram acknowledgement, always gets `now`. Calls, alerts, critical events, failures, people waiting, real money, requests for action and deadlines within an hour override even an explicit `can_wait`.
 
-Supply `deadline` as an ISO timestamp with its time zone. The earliest applicable deadline wins. The connector also checks decision deadlines in the text when urgency is omitted. A letter's automatic read time stops applying once the lane has read it. At 60 minutes remaining, the next delivery check treats the work as urgent.
+Supply `deadline` as an ISO timestamp with its time zone. The earliest applicable deadline wins. The connector checks the text on every handoff, including those marked `now` or `can_wait`. A letter's automatic read time stops applying once the lane has read it. At 60 minutes remaining, the next delivery check treats the work as urgent.
 
 The oldest eligible routine handoff opens the idle batch. Later arrivals do not reset its clock. An urgent offer leaves routine deliveries queued, including ones with the same object key.
 
@@ -27,7 +27,7 @@ Sources waiting together within **5 minutes of the first source** appear as one 
 
 ## When a report is late
 
-- **Busy main in pull mode.** A queued routine handoff waits for Stop for the duration of a healthy turn. The idle timer cannot trigger a late-work push during that wait. An offered or bound handoff also stays protected.
+- **Busy main in either mode.** The 15-minute limit matches the longest idle batch. Short turns can finish without interruption, and long turns check work as soon as that same maximum wait expires. Time starts at the original handoff, including across restarts or reassignment. Delivery still needs a tool boundary or Stop. In pull mode the due sweep cannot race that boundary with a late-work push. An offered or bound handoff also stays protected.
 - **Idle main in pull mode.** The ordinary fallback starts at the initial batch delay plus 300 seconds, normally 10 or 20 minutes from handoff. A longer active batch delay still prevents a push. Offline or walled time pauses the fallback during the daemon's lifetime. For an eligible undelivered handoff the one-time notice gives the full minutes since it entered the queue.
 - **Take mode.** Onsen checks the source Item's deadlines. A 45-minute busy turn with a reassigned scheduled result and no deadline produced zero S4 notices. Setting a real deadline produced one notice for the original waiter. The connector's idle batching timer creates no server deadline.
 - **After delivery.** Stop can hold a turn once for outstanding reports, even when an earlier delivery or another gate has already set `stop_hook_active`. The prompt's own `owed_hold` prevents a second reminder. If the final Stop leaves a handoff report unpaid, the connector checks again in 300 seconds in either mode. It retries a failed fallback at that interval until delivery or acceptance by Onsen. `LANES_HANDOFF_FALLBACK_MS` sets the interval.

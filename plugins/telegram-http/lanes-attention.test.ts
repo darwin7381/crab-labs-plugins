@@ -15,7 +15,7 @@ test('main offers, tool boundaries and actual Stop report checks for routine, mu
     { name: 'same-key-now', wakes: 0, midturn: 1, checked: 3, reports: 1 },
     { name: 'stop', wakes: 0, midturn: 1, checked: 1, reports: 1 },
     ...urgentHandoffs.map(([kind, text]) => ({ name: kind + ' ' + text, wakes: 0, midturn: 1, checked: 1, reports: 1 })),
-    { name: 'busy-45m', wakes: 0, midturn: 0, checked: 1, reports: 1 },
+    { name: 'busy-45m', wakes: 0, midturn: 1, checked: 1, reports: 1 },
   ])
 })
 

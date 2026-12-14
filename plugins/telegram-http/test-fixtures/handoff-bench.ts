@@ -149,18 +149,17 @@ try {
       return 1
     }
     const start = now
-    for (const elapsed of [11, 20, 45]) {
-      now = start + elapsed * minute
+    for (const elapsed of [11 * minute, 15 * minute - 1, 15 * minute, 45 * minute]) {
+      now = start + elapsed
       L.dueTick(now)
       assert.equal(pushes.length, 0, pushes.join('\n'))
       const mid = await hook('PostToolUse', { tool_name: 'Read' })
-      assert(!mid.additionalContext?.includes('busy-45m'))
+      assert.equal(!!mid.additionalContext?.includes('busy-45m'), elapsed === 15 * minute, 'delivery at ' + elapsed)
     }
-    assert.match((await hook('Stop')).block ?? '', /busy-45m/)
     await report()
     L.dueTick(now + 10 * minute)
     assert.equal(pushes.length, 0, pushes.join('\n'))
-    return 0
+    return 1
   })
   if (M.handoffWakes) {
     // One prior reply cannot pay for a later handoff. Even an expired idle timer
