@@ -47,6 +47,7 @@ test('lane tools: ask_joey and handoff_main replace escalate; a lane cannot writ
   const names = LANE_TOOLS.map(t => t.name)
   expect(names).toContain('ask_joey')
   expect(names).toContain('handoff_main')
+  expect(LANE_TOOLS.find(t => t.name === 'handoff_main')!.description).toContain('Set urgency explicitly')
   expect(names).not.toContain('escalate')
   const lw = LANE_TOOLS.find(t => t.name === 'ledger_write')!
   expect((lw.inputSchema as any).properties.kind.enum).toEqual(['action', 'commitment', 'memory_proposal', 'receipt'])
@@ -55,7 +56,7 @@ test('lane tools: ask_joey and handoff_main replace escalate; a lane cannot writ
 test('identity card: three ways out, one per event; a critical alert must reach Joey and is not a reason to hand off', () => {
   const lane = { id: 'adam.reflex.5', kind: 'reflex', n: 5, session_id: 's', thread: 'adam#t-04f200', status: 'new', created: '', last: '', transcript: '', runs: 0, tokens_in: 0, tokens_out: 0 } as any
   const card = identityCard(lane, { summary: undefined } as any)
-  for (const w of ['notify_joey(text, outcome)', 'ask_joey(text)', 'handoff_main(text)', '同一件事只選一個']) expect(card).toContain(w)
+  for (const w of ['notify_joey(text, outcome)', 'ask_joey(text)', 'handoff_main(text, urgency)', '同一件事只選一個']) expect(card).toContain(w)
   expect(card).not.toContain('escalate')
   // 002k (B19): the card is the same for every lane of a kind; the critical flag is in the lane context at the head of the event prompt
   // WO-132 (1.40.0, Chiron's words): severity is no reason to hand off, nor a reason not to; the old sentence with LANES_BOUNDARY_CARD=0 (lanes-wo132)

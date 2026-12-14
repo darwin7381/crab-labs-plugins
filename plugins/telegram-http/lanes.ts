@@ -8438,8 +8438,8 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const ticket = incoming?.refs?.ticket
       const attention = handoffPlan(a, {
         kind: tok.critical || event?.class === 'critical' ? 'critical'
-          : event?.class === 'alert' || ref?.kind === 'alert' ? 'alert'
-          : ref?.kind === 'call' || incoming?.item_kind === 'peer_call' || event?.class === 'peer' && incoming?.line === 'call' ? 'call'
+          : event?.class === 'alert' || event?.call?.kind === 'alert' || ref?.kind === 'alert' ? 'alert'
+          : event?.call?.kind === 'peer_call' || ref?.kind === 'call' || incoming?.item_kind === 'peer_call' || event?.class === 'peer' && incoming?.line === 'call' ? 'call'
           : incoming?.item_kind || ref?.kind || tok.trigger,
         failed: event?.outcome === 'failed',
         waiting: ref?.waiter === 'joey' || (ref?.from_kind === 'human' && ref?.waiter === ref.from),
