@@ -216,3 +216,18 @@ test('handoff_main clips near the record limit, keeps the exact remainder and a 
   expect(item.notif.params.content).toContain(`${prefix}〔後面還有 ${Array.from(tail).length} 字〕…（全文：message("${hid}")）`)
   expect(await callLaneTool(tok, 'message', { id: hid })).toEndWith(prefix + tail)
 })
+
+test('handoff_main explains who completes a Call and keeps the original closing line without one', async () => {
+  for (const kind of ['scheduled', 'peer_call', undefined]) {
+    reset()
+    const tok = run(kind === 'scheduled' ? 'scheduled' : 'peer')
+    __events().open(tok.evId, { owner: tok.lane, class: tok.cls, from: 'eve', obligations: [],
+      fields: kind ? { call: { kind, id: '9468' } } : {} })
+    for (const text of ['請主線接手', '更正']) {
+      const result = await callLaneTool(tok, 'handoff_main', { text })
+      expect(result).toEndWith(kind
+        ? '這一趟的 Call 已經交給主線，由主線交 complete；你用 `receipt` 收尾時不要帶 run_id，steps 照列。'
+        : '; close with receipt.')
+    }
+  }
+})

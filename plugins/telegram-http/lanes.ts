@@ -8290,6 +8290,10 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
             : 'one line in the receipt. If a mail cannot be opened (the mailbox tool failed), call handoff_main again and say so.')
       }
       if (lane.kind === 'fork' && !tok.decision) return 'refused: a fork does not hand its work back to the main (it does not merge back). Tell Joey the result yourself with notify_joey (ask_joey if he must decide); the main reads it in its digest. Nothing was handed over.'
+      // Reassignment releases the claim. Check the run before handing it over, including a retried correction.
+      const hasCall = runEventIds(tok).some(id => callOfEvent(id) || events.get(id)?.call_id)
+        || (takingItems() && !!itemReceiver?.claims.callsInTurn(tok.lane, tok.runId).length)
+      const close = hasCall ? '. 這一趟的 Call 已經交給主線，由主線交 complete；你用 `receipt` 收尾時不要帶 run_id，steps 照列。' : '; close with receipt.'
       // WO-128: the matter waits in the main's mailbox (a card that can wait): handoff_main says it cannot wait after all: the main is woken now with this text
       if (deferDecisionsOn() && deferredMain(tok.evId)) {
         const cards = tok.cards?.length ? cardsWaiting(tok) : []
@@ -8301,7 +8305,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         const hid = asWake({ kind: 'handoff', rule: 'handoff-woke-deferred', urgency: 'interrupt', lane: lane.id }, () => wakeDeferred(tok.evId, 'urgent', lane, full))   // WO-147
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null, woke: 'urgent' })
-        return 'handed to the main: it is woken now with your text (this matter was waiting in its mailbox). It takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.'
+        return 'handed to the main: it is woken now with your text (this matter was waiting in its mailbox). It takes over and reports to Joey. Do not notify Joey about this yourself' + close
       }
       // WO-128 (Chiron 13:00Z, 二): a card of this mail run that cannot wait woke the main already; handoff_main stays for 「這一趟自己出了狀況、要整件交回」: the
       // text is one more item of that hand-over (not refused as handed already)
@@ -8313,7 +8317,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
           () => addToMain(tok.evId, wm, lane, bl ? `${text}\n${blockedLine(bl)}` : text))
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null, woke: 'urgent', added: true })
-        return `handed to the main: your text goes to it with the hand-over its card already woke it for (${hid}). It takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.`
+        return `handed to the main: your text goes to it with the hand-over its card already woke it for (${hid}). It takes over and reports to Joey. Do not notify Joey about this yourself${close}`
       }
       // Chiron #204724 (sandwich-duke 12-05 17:24Z): the lane handed a matter over saying 「已寄」, its reply_agent had been stopped, and its corrected
       // handoff_main was refused as already handed: the main acted on the first, wrong text. A second handoff_main of an event the main already owns is
@@ -8324,7 +8328,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         const hid = asWake({ kind: 'handoff', rule: 'handoff-addToMain', urgency: 'ordered', lane: lane.id }, () => addToMain(tok.evId, handed, lane, `〔更正｜同一件事先前交給你的那則〕${text}`, { correction: true }))
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null, added: true, correction: true })
-        return `handed to the main as a correction of ${hid}: it gets this text marked 更正 with the earlier hand-over. It takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.`
+        return `handed to the main as a correction of ${hid}: it gets this text marked 更正 with the earlier hand-over. It takes over and reports to Joey. Do not notify Joey about this yourself${close}`
       }
       const v = events.request(tok.evId, 'handoff_main', { kind: 'main', level: 'handed' })        // accepted or refused (journaled); the hand-over is ONE transition
       if (!v.ok) return v.why!
@@ -8345,7 +8349,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       // the main's, with a due time (002q: the lane's own reply to the peer stays its own)
       let told = ''
       try { const t = await interimToPeer(lane, tok, hid); if (t) told = ` ${t.receipt} The answer is the main's now. You may still tell ${t.to} your own part (what you are doing, by when) with reply_agent, once; do not answer for the main.` } catch (e) { D.log('warn', `lanes: interim reply failed: ${e}`) }
-      return 'handed to the main: it gets your text, takes over and reports to Joey. Do not notify Joey about this yourself; close with receipt.' + told
+      return 'handed to the main: it gets your text, takes over and reports to Joey. Do not notify Joey about this yourself' + close + told
     }
     case 'receipt': {
       const target = takingItems() ? await laneReceiptCall(tok, a) : null
