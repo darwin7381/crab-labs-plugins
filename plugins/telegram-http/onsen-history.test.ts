@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CHAT_HISTORY_TOOL, OnsenClient } from './onsen-client.ts'
+import { credentialPath } from './onsen-history.ts'
+import { ensureCommandLink } from './watch-install.ts'
 
 const fixture = 'mesh_history_fixture_0123456789'
 const body = '一行\n' + '全文'.repeat(250)
@@ -72,5 +74,72 @@ test('chat_history rejects conflicting selectors and never substitutes local row
       expect(result).toContain('503')
       expect(result).not.toContain('本機暫存')
     }
+  } finally { s.stop() }
+})
+
+function command(base: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'history-cli-'))
+  const file = join(dir, 'test-input')
+  writeFileSync(file, fixture + '\n')
+  const link = join(dir, '.local', 'bin', 'onsen-history')
+  expect(ensureCommandLink(join(import.meta.dir, 'bin', 'onsen-history'), link)).toBe('linked')
+  return async (args: string[], env = {}) => {
+    const proc = Bun.spawn([link, ...args], { cwd: dir, stdout: 'pipe', stderr: 'pipe',
+      env: { PATH: process.env.PATH, HOME: dir, ONSEN_BASE: base + '/', ONSEN_CREDENTIAL_FILE: file, ...env } })
+    const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()])
+    expect(stdout + stderr).not.toContain(fixture)
+    return { code, stdout, stderr }
+  }
+}
+
+test('onsen-history uses the calling workspace or the explicit override, independently of --agent', () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'history-workspace-'))
+  const expected = join(workspace, '.agent-inbox-state', 'mesh-credential')
+  mkdirSync(join(workspace, '.agent-inbox-state'))
+  expect(credentialPath({}, join(workspace, 'src', 'repo'))).toBe(expected)
+  expect(credentialPath({ AGENT_WORKSPACE_DIR: workspace }, '/other')).toBe(expected)
+  expect(credentialPath({ TELEGRAM_STATE_DIR: join(workspace, 'state') }, '/other')).toBe(expected)
+  expect(credentialPath({ AGENT_WORKSPACE_DIR: workspace, ONSEN_CREDENTIAL_FILE: 'override' }, '/other')).toBe('override')
+})
+
+test('installed onsen-history prints JSON, complete human text, scoped details and one Markdown document', async () => {
+  const s = stub(), cli = command(s.base)
+  try {
+    const result = await cli(['--agent', 'kot,sandwich-duke', '--q', '平均價|區間', '--ids', '6402,tg:6420,#32',
+      '--from', 'joey', '--direction=in', '--full', '--limit', '4', '--before', '50', '--json'])
+    expect(result.code).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(JSON.parse(result.stdout)).toEqual(page)
+    expect(Object.fromEntries(s.seen[0]!.searchParams)).toEqual({ agent: 'kot,sandwich-duke', q: '平均價|區間',
+      ids: '6402,tg:6420,#32', from: 'joey', direction: 'in', full: 'true', limit: '4', before: '50', chat: 'joey' })
+    const text = await cli(['--scope', 'subordinates', '--full=true', '--chat', '-10042', '--id_range', '6398-6476'])
+    expect(text.stdout).toContain(body)
+    expect(text.stdout).toContain('因大小限制省略 2 則')
+    expect(Object.fromEntries(s.seen[1]!.searchParams)).toEqual({ scope: 'subordinates', full: 'true', chat: '-10042', id_range: '6398-6476', limit: '200' })
+    const md = await cli(['--since', '2026-12-14T00:00Z', '--until', '30m', '--export', 'md'])
+    expect(md).toEqual({ code: 0, stdout: document, stderr: '' })
+    expect(s.seen[2]!.searchParams.get('since')).toBe('2026-12-14T00:00:00.000Z')
+    expect(s.seen[2]!.searchParams.get('until')).toEndWith('Z')
+    expect(JSON.parse((await cli(['--export=md', '--json'])).stdout)).toEqual({ markdown: document })
+    expect(JSON.parse((await cli(['--agent', 'kot', '--id', '#32', '--json'])).stdout)).toEqual(page.messages[0])
+    expect(s.seen[4]!.pathname + s.seen[4]!.search).toBe('/api/onsen/messages/32?agent=kot')
+    expect((await cli(['--id', '6420'])).stdout).toContain(body)
+    expect(s.seen[5]!.pathname + s.seen[5]!.search).toBe('/api/onsen/messages/tg:6420?chat=joey')
+  } finally { s.stop() }
+})
+
+test('CLI usage errors never query, refusals exit nonzero and leave stdout empty', async () => {
+  const s = stub(), cli = command(s.base)
+  try {
+    expect((await cli(['--help'])).stdout).toContain('--id_range')
+    for (const args of [['--direction', 'both'], ['--query', 'typo'], ['--ids'], ['--full=no'], ['--agent', 'kot', '--scope', 'subordinates']]) {
+      expect((await cli(args)).code).toBe(2)
+    }
+    expect((await cli([], { ONSEN_CREDENTIAL_FILE: '/nonexistent/test-input' })).code).toBe(1)
+    expect(s.seen).toHaveLength(0)
+    const refused = await cli(['--agent', 'kot,denied', '--json'])
+    expect(refused.code).toBe(1)
+    expect(refused.stdout).toBe('')
+    expect(refused.stderr).toContain('403')
   } finally { s.stop() }
 })
