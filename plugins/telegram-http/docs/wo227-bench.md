@@ -2,7 +2,7 @@
 
 ## 1.59.57 pre-release replay on 2026-12-14 UTC
 
-All nine sequences passed with Bun 1.4.2, the connector at `9de84f9`, fleet-core 0.45.0 at `edecbbf` and local PostgreSQL 17.6. The three decision scripts sent exactly `handoff_main({text: '#200000 Atlas 要排程'})`. On `e61c9ae` this work stayed queued past the 20-second wait. With the new default it arrived during the wait, without a deadline, an urgency field or any extra wording.
+All nine sequences passed with Bun 1.4.2, the connector at `e012a52`, fleet-core 0.45.0 at `edecbbf` and local PostgreSQL 17.6. The three decision scripts sent exactly `handoff_main({text: '#200000 Atlas 要排程'})`. On `e61c9ae` this work stayed queued past the 20-second wait. With the new default it arrived during the wait, without a deadline, an urgency field or any extra wording.
 
 | Decision script | Pheme offers | Atlas offers | Response mail, Call and thread |
 | --- | ---: | ---: | --- |
@@ -14,12 +14,12 @@ The table above counts notifications captured by the two main clients. The other
 
 | Sequence | Pheme wake (UTC) |
 | --- | --- |
-| Closed lane, three queued questions | 17:32:22.304 |
-| Open lane, three queued questions | 17:32:45.174 |
-| Closed lane, staggered questions | 17:33:13.024 |
-| Original take sequence | 17:33:43.694 |
-| Pull | 17:34:21.742 |
-| Explicitly urgent handoff | 17:34:38.732 |
+| Closed lane, three queued questions | 17:40:57.071 |
+| Open lane, three queued questions | 17:41:20.659 |
+| Closed lane, staggered questions | 17:41:48.674 |
+| Original take sequence | 17:42:19.645 |
+| Pull | 17:42:58.922 |
+| Explicitly urgent handoff | 17:43:16.361 |
 
 The urgent handoff reached the Joey report check and showed one wake in both watch windows. Each run left the listener list empty. See the [handoff bench](handoff-attention.md#replay) for the individual urgency cases and the 45-minute turn.
 
