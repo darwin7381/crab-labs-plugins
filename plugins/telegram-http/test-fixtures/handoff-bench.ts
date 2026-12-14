@@ -14,6 +14,7 @@ const realNow = Date.now
 let now = realNow()
 const minute = 60_000
 const offers: any[] = []
+const pushes: string[] = []
 const rows: object[] = []
 const lane = 'adam.reflex.1'
 let number = 0, turn = 0
@@ -27,7 +28,7 @@ try {
   L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: 0, log: () => {},
     notifySession: async (_sid: string, n: any) => { offers.push(n.params); return true },
     streamOpen: () => true, toolsChanged: () => {}, authOk: () => false, registryNames: () => ['trader'],
-    joeyChatId: () => '1', sendBot: async () => 1 } as any)
+    joeyChatId: () => '1', sendBot: async (_chat: string, text: string) => pushes.push(text) } as any)
   L.__lanesState().lanes[lane] = { id: lane, kind: 'reflex', n: 1, session_id: 's', thread: 'adam#bench',
     status: 'running', transcript: join(root, 'lane.jsonl'), runs: 1 } as any
   const M = L.__main(), E = L.__events()
@@ -124,6 +125,29 @@ try {
     assert(mid.additionalContext?.includes(text), kind + ' waited: ' + text)
     await report()
     return 1
+  })
+  await scenario('busy-45m', async () => {
+    turn++
+    await hook('UserPromptSubmit', { dids: [] })
+    await hand('busy-45m', '例行交件', 'can_wait')
+    if (!M.handoffWakes) {
+      assert((await hook('PostToolUse', { tool_name: 'Read' })).additionalContext?.includes('busy-45m'))
+      await report()
+      return 1
+    }
+    const start = now
+    for (const elapsed of [11, 20, 45]) {
+      now = start + elapsed * minute
+      L.dueTick(now)
+      assert.equal(pushes.length, 0, pushes.join('\n'))
+      const mid = await hook('PostToolUse', { tool_name: 'Read' })
+      assert(!mid.additionalContext?.includes('busy-45m'))
+    }
+    assert.match((await hook('Stop')).block ?? '', /busy-45m/)
+    await report()
+    L.dueTick(now + 10 * minute)
+    assert.equal(pushes.length, 0, pushes.join('\n'))
+    return 0
   })
   if (M.handoffWakes) {
     // One prior reply cannot pay for a later handoff. Even an expired idle timer

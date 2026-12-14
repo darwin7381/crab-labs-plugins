@@ -7423,9 +7423,12 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
  *  ho-1d6dd1 (handed 00:48:28Z, replied TG 2103 at 00:52:45Z, pushed TG 2104 at 00:53:29Z). The push waits, and is never made once the main replied.
  *  When the item leaves the main's hands with the hand-over still open (StopFailure, the main went away: M1 queues it again) and no reply was sent, the
  *  hand-over's own due time stands: past it, the next sweep tells Joey, once, as before. Returns why it waits, or null. */
-function mainOnIt(e: Row, o: Ob): 'turn' | 'replied' | null {
+function mainOnIt(e: Row, o: Ob, now: number): 'turn' | 'stop' | 'replied' | null {
   const g = main?.currentGen(), it = o.item ? journal?.get('msg', String(o.item)) : undefined
   if (g && it && it.gen === g.id && (it.state === 'offered' || it.state === 'bound')) return 'turn'
+  // The idle batch timer never makes a routine delivery eligible mid-turn.
+  if (g && it?.state === 'queued' && canWait(it.attention, now) &&
+      (g.state === 'in_turn' || main.waitingForBatch(it, now))) return 'stop'
   const since = String(o.at ?? '')
   return ((e.main_sends ?? []) as Array<{ to?: string; at?: string }>).some(s => s?.to === 'joey' && (!since || String(s.at ?? '') >= since)) ? 'replied' : null
 }
@@ -7469,7 +7472,7 @@ export function dueTick(now = Date.now()): void {
   for (const { e, o } of events.due(now)) {
     if (o.self || take && !o.local_reminder) continue
     if (o.kind === 'main') {                                             // 1.38.2: the main is on it (mainOnIt): no push now
-      const why = mainOnIt(e, o)
+      const why = mainOnIt(e, o, now)
       if (why) { if (!heldDue.has(o.id)) { heldDue.add(o.id); if (heldDue.size > 1000) heldDue.clear(); logos('lane.handoff_due_held', { event: e.id, handoff: o.handoff ?? o.id, why }) } continue }
       // WO-201 (point 5): the main cannot act (walled, offline): no handoff-due / card-due push now; after it can, the clock goes on without that time
       const from = Date.parse(String(o.woke === 'due' ? o.woke_at ?? '' : (o as Ob & { at?: string }).at ?? '')) || (o.due_at! - HANDOFF_DUE_MS())
@@ -7500,6 +7503,8 @@ export function dueTick(now = Date.now()): void {
     const pend = o.kind === 'main' && o.woke === 'due' ? waitsOf(e).filter(pendingWait) : []
     const text = o.kind === 'main' && o.woke === 'due'                   // WO-128 (item 3): a card that could wait, pushed 300 s after its due wake
       ? `這件事放在主線的信箱等決定（${o.handoff ?? o.id}${pend.length ? `；信箱 ${pend.map(w => `#${w.mail_id}${w.deadline ? `，期限 ${stamp(w.deadline)}` : ''}`).join('；')}` : ''}），快到期叫醒主線 ${Math.max(1, Math.round((now - (o.due_at! - HANDOFF_DUE_MS())) / 60_000))} 分鐘了還沒處理${main.mainPhase() === 'walled' ? '（主線現在不能用模型）' : main.mainPhase() === 'gone' ? '（主線現在不在線）' : ''}，先直接讓你知道：\n${handoffWhat(o, e.text, 600)}`
+      : o.kind === 'main' && o.attention?.urgency === 'can_wait'
+      ? `這件事交給主線排隊已過 ${Math.floor((now - o.attention.at) / 60_000)} 分鐘（${o.handoff ?? o.id}），還沒收到回報，先讓你知道：\n${handoffWhat(o, e.text, 600)}`
       : o.kind === 'main'
       ? `這件事原本交給主線處理（${o.handoff ?? o.id}），${Math.max(1, Math.round((now - (o.due_at! - HANDOFF_DUE_MS())) / 60_000))} 分鐘了主線還沒處理完${main.mainPhase() === 'walled' ? '（主線現在不能用模型）' : main.mainPhase() === 'gone' ? '（主線現在不在線）' : ''}，先直接讓你知道：\n${handoffWhat(o, e.text, 600)}`
       : o.level === 'commitment' ? `主線答應的事過了時限，還沒有標完成：答應 ${o.to}：${o.what}（時限 ${simTime(o.due_at!)}；${e.id}）。做完了主線會用 commitment_done 標掉。`
