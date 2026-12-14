@@ -511,6 +511,27 @@ test('an answer to our call or mail keeps the Joey report through Stop', async (
   }
 })
 
+test('bare acknowledgements leave a thread request open for its actual answer and preserve Joey reports', async () => {
+  for (const text of ['收到', '好。', ' OK! ', '了解']) {
+    const req = ++next, thread = 'adam#t-req' + req
+    await L.noteMainOutbound(req, thread, 1, 'chiron', '請查價')
+    const ack = peerMessage(String(++next), text, { thread })
+    const answer = peerMessage(String(++next), '價格 1200', { thread })
+    L.toMainDirect(ack)
+    expect(E.mainObs(ack.id).map(o => o.kind), text).toEqual(['joey'])
+    expect(L.__lanesState().outbound[req]?.answer, text).toBeUndefined()
+    L.toMainDirect(answer)
+    expect(E.mainObs(answer.id).map(o => o.kind)).toEqual(['joey'])
+    expect(L.__lanesState().outbound[req]?.answer).toBe(answer.id)
+    const t = await bindTurn([ack.id, answer.id])
+    const block = (await t.stop()).block
+    expect(block).toContain('回 Joey 一句')
+    expect(block).not.toContain('回 chiron')
+    L.mainReplied(null, ++next)
+    await t.end()
+  }
+})
+
 test('an answered thread cannot waive a later loss or a fresh question', async () => {
   for (const quoted of [true, false]) {
     const req = ++next, thread = 'adam#t-req' + req

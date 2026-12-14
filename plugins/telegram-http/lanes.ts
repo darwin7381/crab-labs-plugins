@@ -1979,6 +1979,9 @@ function answeredRequest(ev: InEvent): OutboundCall | undefined {
 
 function consumeRequest(request: OutboundCall | undefined, ev: InEvent): void {
   if (!request || request.answer) return
+  // Keep the match (and its Joey report), but leave the request open for
+  // the result that can follow a receipt on the same thread.
+  if (/^(?:已?收到|收訖|好的?|了解|ok(?:ay)?|ack(?:nowledged)?|got it)[。.!！\s]*$/i.test(ev.text.trim())) return
   request.answer = peerMail(ev) ? mailReceiptId(ev) : ev.id
   saveState()
 }
@@ -2362,10 +2365,7 @@ async function routeInbound(ev: InEvent): Promise<InboundDecision> {
     if (D.role === 'tg' && S && ev.source === 'mesh' && ev.verified && ev.urgency !== 'silent' && d.target !== 'ledger') {
       const reply = peerMail(ev) ? ev.mail_call : outboundKey(ev.reply_to_id) ?? (ev.answers_call ? outboundKey('call:' + ev.answers_call) : undefined)
       const sent = reply ? S.outbound[reply] : undefined
-      if (sent && !sent.answer && (!sent.peer || sent.peer === ev.from.toLowerCase())) {
-        sent.answer = peerMail(ev) ? mailReceiptId(ev) : ev.id
-        saveState()
-      }
+      if (sent && (!sent.peer || sent.peer === ev.from.toLowerCase())) consumeRequest(sent, ev)
     }
     return d
   } finally { if (key) routingMailCalls.delete(key) }

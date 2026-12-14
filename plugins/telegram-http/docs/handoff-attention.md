@@ -2,7 +2,7 @@
 
 Call `handoff_main` with the facts, the action the main needs to take, and **`urgency`**. Each handoff tells the main **處理完由你回報 Joey 一次**. The lane leaves the report to the main. A reply sent after intake can cover several deliveries in that turn. It cannot cover later arrivals.
 
-A verified answer to an outstanding request can settle the need to reply to the colleague. The Joey report remains due. Once a request has an answer, its thread alone cannot make a later message an answer. A new question, even a choice ending in `?` or `？`, needs a response.
+A verified answer to an outstanding request can settle the need to reply to the colleague. The Joey report remains due. A bare acknowledgement such as 「收到」 or “OK” leaves the request open for the actual result. Once a request has an answer, its thread alone cannot make a later message an answer. A new question, even a choice ending in `?` or `？`, needs a response.
 
 ## When the main receives it
 
