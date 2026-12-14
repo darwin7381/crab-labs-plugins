@@ -69,9 +69,14 @@ function timeInPhrase(words: string, at: number): number | null {
   return clock[1] ? null : due + 86400_000
 }
 
+function needsReplacement(o: Ob): boolean {
+  return o.state === 'open' && o.level === 'commitment' && !!o.reminder_revision && !!o.self
+    && o.due_at !== Date.parse(o.self.item.not_before ?? '')
+}
+
 export function resumablePromise(o: Ob, now: number): boolean {
   if (o.local_reminder) return false
-  if (o.self) return o.state === 'met' && !o.self.complete
+  if (o.self) return (o.state === 'met' && !o.self.complete) || needsReplacement(o)
   return o.level === 'commitment' && o.state === 'open' && !!memberWaiter(o.to)
     && !o.told && !o.rang && o.due_at != null && o.due_at >= now
 }
@@ -80,6 +85,12 @@ export function resumablePromise(o: Ob, now: number): boolean {
 export function projectPromises(eventId: string, obs: Ob[], writer: ItemWriter, refs: ItemRef[] = [], previous: Ob[] = []): void {
   for (const o of obs) {
     if (o.local_reminder) continue
+    // Self Items have immutable creation keys. Withdraw the old one through the same
+    // durable writer, even when its POST has not yet returned an Item id.
+    if (o.self && needsReplacement(o)) {
+      writer({ ...o.self, outcome: 'withdrawn' })
+      delete o.self
+    }
     if (o.self) {
       if (o.state === 'met' && !o.self.complete) {
         o.self = { ...o.self, complete: true }
@@ -101,7 +112,8 @@ export function projectPromises(eventId: string, obs: Ob[], writer: ItemWriter, 
     const session = commitment ? o.owner ?? 'main' : 'main'
     const due = o.due_at
     const hasClosePath = !commitment || o.by === 'commitment' || (session === 'main' && o.by !== 'promise-check')
-    o.self = { key: 'promise:' + eventId + ':' + o.id, item: ownItem('self', session,
+    const revision = o.reminder_revision ? '-' + o.reminder_revision : ''
+    o.self = { key: 'promise:' + eventId + ':' + o.id + revision, item: ownItem('self', session,
       `請向 ${waiter} 回報：${o.what ?? ''}（${eventId}）`, due, waiter, hasClosePath ? due : null,
       refs.map(r => ({ kind: 'item', value: r.onsen_item_id }))) }
     writer(o.self)

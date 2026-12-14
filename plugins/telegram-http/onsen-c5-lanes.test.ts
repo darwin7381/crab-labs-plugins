@@ -464,3 +464,23 @@ test.each([false, true])('a refused followup and promise each use their local ti
     expect(attempts).toBe(3)
   } finally { client.cfg.fetch = original; L.useItemReceiver(receiver, client) }
 })
+
+test.each([true, false])('rescheduling replaces the take reminder once, original POST acknowledged=%s', async acknowledged => {
+  const due = new Date(f.now() + 600_000).toISOString(), later = new Date(f.now() + 1_200_000).toISOString()
+  const tool = (name: string, args: object) => L.callMainTool(name, args, 'test-main')
+  const result = await tool('commitment', { who: 'eve', what: '更新報表', due })
+  const id = /\(id (cm-[^;]+)/.exec(result)![1]!
+  if (acknowledged) await client.syncNow(true)
+  const move = () => tool('commitment_reschedule', { commitment_id: id, due: later, reason: '資料延遲' })
+  expect(await move()).toContain('eve is rung')
+  expect(await move()).toContain('already due')
+  L.resumeSelfItems()
+  await client.syncNow(true)
+  const rows = selfRows().filter(r => r.payload.text.includes(id))
+  expect(rows).toMatchObject([{ deadline: due, state: 'cancelled' }, { deadline: later, state: 'waiting', waiter: 'eve' }])
+  f.advance(670_000)
+  expect(notices(rows[0]!.id)).toHaveLength(0)
+  await tool('commitment_done', { commitment_id: id })
+  await client.syncNow(true)
+  expect(rows[1]!.state).toBe('completed')
+})

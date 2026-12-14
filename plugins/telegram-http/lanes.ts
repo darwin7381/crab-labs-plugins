@@ -9700,7 +9700,7 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
       if (dueMs === c.due_at) return `commitment ${id} is already due ${due}.`
       const previous_due = c.due_at == null ? null : new Date(c.due_at).toISOString()
       // The sweep reads this one obligation. The ledger folds main-tool revisions by the same id.
-      events.set(id, c.id, { due_at: dueMs, told: false }, { tool: name, reason, previous_due })
+      events.set(id, c.id, { due_at: dueMs, told: false, reminder_revision: (c.reminder_revision ?? 0) + 1 }, { tool: name, reason, previous_due })
       const cm = { who: c.to, what: c.what, by: `${simTime(dueMs)} 前` }
       ledger({ lane: 'main', thread: e.thread ?? null, kind: 'commitment', text: `承諾改期 ${id}：${commitmentText(cm)}。原因：${reason}`,
         refs: { ...cm, id, from: 'main-tool', due, previous_due, reason } })
