@@ -188,6 +188,10 @@ Lists default to the member's DM with Joey. Use `--chat` for a specific chat. `-
 
 Use `--json` for the server's JSON, with lists newest first. `total` counts matches, and `size_cut` counts only rows omitted from this page by the byte limit. Text and Markdown show the selected messages oldest first. Combining `--json` and `--export md` returns an object with a `markdown` field. Errors go to stderr with a nonzero exit code. See `onsen-history --help` for all flags.
 
+## Lane handoffs
+
+Use `handoff_main(urgency="now")` for urgent work and `urgency="can_wait"` for routine results. The main receives routine work at Stop or in an idle batch. Use the same `peer` and `key` across sources so the main can handle one matter together. The main still reports every handoff to Joey. See [delivery timing, wake counts and the replay](docs/handoff-attention.md).
+
 ## Observability
 
 `agent-watch wait <member> --until offline` ends when the member reports going offline or goes 90 seconds without a report. Use `offline:N` to change the threshold. A member that has never reported matches immediately. `stuck:N` also matches silence after the longer of N and 90 seconds. The output names the condition that woke the wait and exits with code 0.
