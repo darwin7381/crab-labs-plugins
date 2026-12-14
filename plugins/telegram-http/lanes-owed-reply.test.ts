@@ -577,13 +577,15 @@ test('a failed Joey report holds once in six Stops and remains due until deliver
   expect(E.mainObs(tok.evId)).toHaveLength(0)
 })
 
-test('an already active Stop hook cannot start a Joey report hold', async () => {
+test('an earlier Stop block leaves one Joey report hold available', async () => {
   const tok = laneDelivery(peerMessage(String(++next), '收到'))
   await L.callLaneTool(tok, 'handoff_main', { text: '主線待回報', urgency: 'now' })
   const prompt_id = randomUUID()
   const dids = L.__main().items(r => r.event === tok.evId).map(r => r.id)
   await hook('UserPromptSubmit', { prompt_id, dids })
+  expect((await hook('Stop', { prompt_id, stop_hook_active: true })).block).toContain('回 Joey 一句')
   expect((await hook('Stop', { prompt_id, stop_hook_active: true })).block).toBeUndefined()
+  expect((await hook('Stop', { prompt_id })).block).toBeUndefined()
   expect(E.mainObs(tok.evId).some(o => o.kind === 'joey')).toBe(true)
   L.mainReplied(null, ++next)
   await hook('Stop', { prompt_id, phase: 'final' })

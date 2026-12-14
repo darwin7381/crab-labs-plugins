@@ -1529,7 +1529,7 @@ test('a routine lane handoff through take waits for Stop, then holds the main fo
   expect(delivery.block).toContain('處理完由你回報 Joey 一次')
   expect(delivery.block).toContain(text)
   await waitFor(() => row.claim?.session_id === 'main')
-  expect((await hook('Stop', { phase: 'check' })).block).toContain('回 Joey 一句')
+  expect((await hook('Stop', { phase: 'check', stop_hook_active: true })).block).toContain('回 Joey 一句')
   const retry = await hook('Stop', { phase: 'check', stop_hook_active: true })
   expect(retry.block).toBeUndefined()
   expect(retry.item_stop).toBe('done')

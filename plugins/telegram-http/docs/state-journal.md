@@ -187,7 +187,8 @@ that took in nothing the owed hold asked nothing, mark_no_reply marked nothing, 
    including the give-up hand-over's 「由你回報 Joey 一次」, a peer's message the router gave the main), or `open` where the main owns the obligation or the
    event (an answer the router promised in its name). Not `met`, `requested`, `dropped` or `merged`; a `commitment` (the main's own promise for later) is
    no turn's. When work is still owed, the daemon may hold the prompt once and list the open reports, answers and scheduler receipts.
-   The gen records `owed_hold` and `owed_events`. If this prompt already had that hold or `stop_hook_active` is set, the daemon skips the hold.
+   The gen records `owed_hold` and `owed_events`. Only a prior obligation hold for this prompt skips this check.
+   Delivery or another gate can set `stop_hook_active` before the first report check.
    Unpaid obligations stay open. Step 1 can still deliver new work.
 3. The aids' facts: `items` (the turn's bound items but the digest), `outputs` (its reply / send_to_agent calls), `turn`, `proposals`, `curator`.
    main-hook.py then runs the memory gate and the answered gate, which keeps its own narrow question (a turn of two or more messages).

@@ -1504,7 +1504,9 @@ export function createMain(E: MainEnv) {
           const gen = J().get('main', g.id)!
           const take = takingItems()
           let block: string | undefined
-          const alreadyHeld = gen.owed_hold === p || b.stop_hook_active === true
+          // A delivery above or another gate can set stop_hook_active before
+          // the first report check. Only our own hold spends this turn's chance.
+          const alreadyHeld = gen.owed_hold === p
           if (!alreadyHeld && E.mainOwed && !(take && t.carried)) {
             const owed = E.mainOwed(t.events, p)
             if (owed.length) {
