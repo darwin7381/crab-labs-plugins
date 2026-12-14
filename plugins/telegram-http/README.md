@@ -196,6 +196,17 @@ Use `handoff_main(urgency="now")` for urgent work and `urgency="can_wait"` for r
 
 ## Observability
 
+### Missing background counts
+
+Check `onsen.status.detail.background` on the daemon's `/healthz`. A zero means the source reported zero. A null means the count is unknown. Detailed `watch` results explain a missing source. Onsen accepts these optional fields when it advertises `background.reasons`.
+
+- The daemon reads the main session ID from the registry or the lanes journal. It looks under `~/.claude/projects/<encoded workspace>/<session>.jsonl`, replacing non-alphanumeric characters in `AGENT_WORKSPACE_DIR` with hyphens. The `agents_reason` field distinguishes an unknown session, a missing transcript and an unreadable transcript. When the screen supplies a fallback count, `watch` identifies it.
+- Shells, monitors and tasks come from the screen. Check the launcher’s `CHANNEL_BOT_TMUX_SESSION`, control setting and `JEV_SCREEN` selection. The `screen_reason` field distinguishes an unconfigured screen, disabled reading and a temporarily unavailable screen.
+
+In 1.59.56 a readable transcript with no pending agents produced `{"agents":0,"agent_details":[]}` on ordinary idle and working verdicts. Only `idle_background_running` copied the other three counters into the heartbeat. A partial observation could also hide the heartbeat's zero in `watch`. In 1.59.57 the heartbeat includes available counters on every online verdict and a partial card preserves the measured zero.
+
+### Waiting for a member
+
 `agent-watch wait <member> --until offline` ends when the member reports going offline or goes 90 seconds without a report. Use `offline:N` to change the threshold. A member that has never reported matches immediately. `stuck:N` also matches silence after the longer of N and 90 seconds. The output names the condition that woke the wait and exits with code 0.
 
 The connector forwards `GET /v1/watch/wait?who=<member>&until=offline[:N]`. An offline hit carries `{hit: {member, cond: "offline", at, last_reported_at}}` and is available to peers. The connector checks snapshots for silence when the server returns 400 for this condition. A missing wait endpoint (404) uses snapshots for all conditions.
