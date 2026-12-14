@@ -1946,11 +1946,31 @@ function quotesMainWaiver(ev: InEvent): boolean {
     && asksForNoReply(ev.meta?.reply_to_text ?? ev.reply_to_text ?? '')
 }
 
+// Only a delivered request to this sender counts. A failed or foreign quote cannot fall through to a thread match.
+function answersOurRequest(ev: InEvent): boolean {
+  if (!ev.verified || ev.flags?.includes('thread-not-yours')) return false
+  const peer = ev.from.toLowerCase()
+  const ours = (o?: OutboundCall) => o?.peer === peer && o.awaiting === true && !o.no_reply
+  const ref = ev.reply_to_id ?? ev.meta?.reply_to_id
+  const conversation = ev.refs?.conversation ?? ev.onsen_items?.[0]?.conversation
+  if (ev.answers_call || ev.mail_call || ref) {
+    const key = ev.answers_call ? outboundKey('call:' + ev.answers_call) : ev.mail_call ??
+      (peerMail(ev) && !/^(mesh-|call:)/.test(ref ?? '') ? 'mail-' + ref?.replace(/^mail-/, '') : outboundKey(ref))
+    return !!key && ours(S.outbound[key])
+  }
+  if (conversation) {
+    const key = /^(mesh-|call:)/.test(conversation) ? outboundKey(conversation) : 'mail-' + conversation.replace(/^mail-/, '')
+    if (key && ours(S.outbound[key])) return true
+  }
+  const thread = ev.thread ?? ev.tkey?.thread
+  return !!thread && Object.values(S.outbound).some(o => o.thread === thread && ours(o))
+}
+
 function inboundPeerReply(ev: InEvent): PeerReply {
   const text = ev.text ?? String((ev.notif?.params as { content?: unknown })?.content ?? '')
   // A mail Item's automatic read-by time also exists on a hand-in. Only the sender can assign an answer deadline.
   const item = ev.onsen_items?.[0]
-  return peerReply(text, { noReply: ev.no_reply || ev.meta?.no_reply === 'true' || quotesMainWaiver(ev),
+  return peerReply(text, { answer: answersOurRequest(ev), noReply: ev.no_reply || ev.meta?.no_reply === 'true' || quotesMainWaiver(ev),
     ask: ev.ask, deadline: ev.deadline ?? (item?.kind === 'mail' ? undefined : item?.deadline) })
 }
 
@@ -7999,7 +8019,13 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         rememberOutbound(r.msgId, noReply ? undefined : r.callId, { owner: lane.id, thread: lane.thread, cls: tok.cls, peer: to, awaiting: r.delivered === true && !noReply })
         saveState()
       }
-      else if (f.line === 'mail' && r?.msgId != null) sentMailThread(String(r.msgId), lane.id, a.reply_to != null, f.title ?? null)   // WO-164 (9): the lane's new mail opens its conversation
+      else if (f.line === 'mail' && r?.msgId != null) {
+        const id = String(r.msgId).replace(/^mail-/, '')
+        sentMailThread(id, lane.id, a.reply_to != null, f.title ?? null)
+        rememberOutbound('mail-' + id, undefined, { owner: lane.id, thread: threadByKey('mail', id)?.id ?? null,
+          peer: to, awaiting: r.delivered === true && !noReply && a.reply_to == null })
+        saveState()
+      }
       const ok = r?.delivered === true
       if (v) events.result(tok.evId, v.ob?.id, ok, { ref: r?.msgId ?? null, why: r ? 'not delivered to the peer\'s inbox' : 'the inbox daemon did not answer' })   // PL2: met on the delivery result
       ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${peerPreview(text, 200, r?.msgId, f.line)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
@@ -10345,7 +10371,8 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       else if (b.line === 'mail' && String(b.owner ?? 'main') === 'main') {
         const id = String(b.msgId).replace(/^mail-/, '')
         sentMailThread(id, 'main', b.reply_to != null, typeof b.title === 'string' ? b.title : typeof b.text === 'string' ? b.text.split('\n')[0] : null)
-        if (noReply && b.msgId != null) rememberOutbound(`mail-${id}`, undefined, { owner: 'main', peer: b.to?.toLowerCase(), thread: null, no_reply: true })
+        if (b.msgId != null) rememberOutbound(`mail-${id}`, undefined, { owner: 'main', peer: b.to?.toLowerCase(),
+          thread: b.thread ?? threadByKey('mail', id)?.id ?? null, awaiting: b.delivered !== false && !noReply, no_reply: noReply })
       }
       if (b.thread) { const t = ensureThread(String(b.thread), 'main', null, 0); if (b.hop) t.hops = Math.max(t.hops, Number(b.hop)) }
       // 002e: what the main itself tells another agent is part of the day's activity (002d: only the lanes' sends were)

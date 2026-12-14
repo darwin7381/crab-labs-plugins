@@ -173,6 +173,35 @@ test('a reply inherits only the named main send to that peer, with distinct mail
   }
 })
 
+test('a verified answer to our request creates no peer debt, a new request or a different sender still does', async () => {
+  const thread = 'adam#t-req123'
+  await L.noteMainOutbound(9870, thread, 1, 'chiron', '請查價', undefined, true, { callId: '551' })
+  await L.noteMainOutbound(undefined, undefined, undefined, 'chiron', '請回覆價格', undefined, true, { line: 'mail', ref: 'mail-9871' })
+  await L.noteMainOutbound(9872, undefined, undefined, 'chiron', '請查價', undefined, false)
+  for (const [text, fields, owes] of [
+    ['價格 43.2，來源 https://example.org/p?x=1', { reply_to_id: '9870' }, false],
+    ['價格 43.2。「能否降價？」是原問題。', { answers_call: '551' }, false],
+    ['43.2。備註欄是 ?。', { thread }, false],
+    ['價格 43.2。', { line: 'mail', reply_to_id: '9871' }, false],
+    ['43.2', { line: 'mail', refs: { conversation: '9871' } }, false],
+    ['43.2。可以下單嗎？', { thread }, true],
+    ['43.2。請你批准。', { reply_to_id: '9870' }, true],
+    ['43.2。Who signs off?', { answers_call: '551' }, true],
+    ['43.2。', { reply_to_id: '9871' }, true],
+    ['43.2。', { reply_to_id: '9872' }, true],
+    ['43.2。', { reply_to_id: '9870', from: 'sonn', thread }, true],
+    ['43.2。', { reply_to_id: '9870', verified: false }, true],
+  ] as const) {
+    const ev = peerMessage(String(++next), text, fields)
+    L.toMainDirect(ev)
+    const t = await bindTurn([ev.id], owes)
+    const s = await t.stop()
+    expect(!!s.block, JSON.stringify(fields) + text).toBe(owes)
+    if (!owes) expect(s.items?.[0]?.no_reply).toBe(true)
+    await t.end()
+  }
+})
+
 test('a hand-in handed to the main creates no router promise, while the main’s explicit commitment holds its turn', async () => {
   const ev = peerMessage('9301', '報告已交付。')
   const tok = laneDelivery(ev)

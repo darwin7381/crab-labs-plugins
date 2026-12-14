@@ -20,3 +20,15 @@ test('read the actual mail ask alongside the delivered result', () => {
   expect(peerReply('已提交。', { ask: '請你定' })).toBe('decision')
   expect(peerReply('已提交。', { ask: '誰負責？', noReply: true })).toBe('none')
 })
+
+test('punctuation is not a question and an answer may still ask us to act', () => {
+  for (const text of ['成本為 36 (?)', '原文「有貨嗎？」價格 36', 'URL https://example.org?a=1', '欄位 `x ?? y`', '原欄位為？']) {
+    expect(peerReply(text, { answer: true }), text).toBe('none')
+  }
+  for (const text of ['價格多少？', '你同意嗎', 'Can you confirm?', 'Which one?', '是否可下單']) {
+    expect(peerReply(text, { answer: true }), text).toBe('question')
+  }
+  for (const text of ['請主線核准', '需要你批准', 'Please approve', 'Your decision is needed']) {
+    expect(peerReply(text, { answer: true }), text).toBe('decision')
+  }
+})
