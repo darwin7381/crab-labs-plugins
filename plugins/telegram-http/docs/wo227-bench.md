@@ -1,5 +1,25 @@
 # WO-227 delivery bench for Chiron
 
+## Merge review rerun on 2026-12-14
+
+**Three questions, one wake.** With the original lane open or closed, Pheme received the first question in full and both follow-ups as individual ledger links. Atlas saw one routing note per question. A third run let the main take the first question before Atlas sent the next two. Both follow-ups then arrived together at the main's next prompt, with no second wake.
+
+The runs used the two-member setup below, Bun 1.4.2, `telegram-http` 1.59.56 (runtime at `3c1b675`) and `fleet-core` at `44a49eb`. Each started with a fresh local database fixture. Times are UTC.
+
+1. Atlas opened the thread with 227001 and Pheme's reflex lane replied with 227002. Atlas replied quietly with 227003. The thread stopped at hop 3. Pheme recorded the quiet reply without waking the main.
+2. For the closed cases Pheme called `lane_close` on the original lane. The fixture checked the lane was closed and the thread was still stopped.
+3. Atlas sent 227004, 227005 and 227006 asking about three different amounts. In the first two runs the fixture held the main offer with `holdMainOffers` until all three routing records existed. It then released the offer and acknowledged its delivery IDs with `UserPromptSubmit`. The last run used normal offer timing.
+
+| Original lane | Main wakes | First offer | Main intake of Items 4, 5 and 6 |
+| --- | ---: | --- | --- |
+| Closed, three queued | 1 | 11:16:59.912 | All three at 11:17:00.074 in `idle-batch` |
+| Open, three queued | 1 | 11:17:23.019 | All three at 11:17:23.180 in `idle-batch` |
+| Closed, staggered | 1 | 11:21:49.275 | Item 4 at 11:21:49.339 in `stop-turn`. Items 5 and 6 at 11:21:59.166 via `PostToolUse` in `batch-turn` |
+
+The times come from `main_wake` and the main's `bound_at` values in `peer-deliveries.sqlite`. Each question had one claim and one `in_session` report. Atlas read `分流：已交主線（對話線已停止）` for 227004 and `分流：已交主線，併批（對話線已停止）` for both follow-ups. Each `ledger_query` returned the matching full question. Closing the lane persisted throughout both closed runs. The staggered run ended with 227007 recorded as `分流：只記帳（對話線已停止，不用回覆）`.
+
+The original take replay, ordinary lane closure, pull replay and three mail decision cases also passed. In the mixed setup, only Pheme's inbox had lanes off. Pheme's Telegram main chose `mailbox_decide(line="call")`. Atlas received reply mail 200001 and a call quoting `mail-200000` on a single thread with one wake. The parent listed exactly one reply. The call asked for an answer and kept `no_reply` off. Each run stopped PostgreSQL and all bench listeners.
+
 ## 1.59.56 rerun on 2026-12-14
 
 **Pheme received one main notification.** Atlas read a single routing note for each of the seven deliveries below. Both members used take mode on `telegram-http` at `d1f725f` and `fleet-core` 0.44.9 at `44a49eb`.
