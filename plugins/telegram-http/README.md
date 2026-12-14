@@ -192,7 +192,7 @@ Use `--json` for the server's JSON, with lists newest first. The first page coun
 
 ## Lane handoffs
 
-Use `handoff_main(urgency="now")` for urgent work and `urgency="can_wait"` for routine results. If a lane omits urgency, the connector checks for a deadline, failure, stop, real money or someone waiting. Routine deliveries and time confirmations default to `can_wait`. The main receives routine work at Stop or in an idle batch. Use the same `peer` and `key` across sources so the main can handle one matter together. The main still reports every handoff to Joey. See [delivery timing, wake counts and the replay](docs/handoff-attention.md).
+Every `handoff_main` call requires `urgency`. Omission defaults to `now` for older callers. Human messages, Calls, alerts, halts, 【特急】, deadlines within an hour and failed, stuck or timed-out runs go first. Ordinary mail, feed and successful runs can wait. Choose `now` or `can_wait` for the lane's own findings. The main gets waiting work at Stop or in an idle batch. If a single tool call blocks delivery for 15 minutes, Joey gets a notice and the main gets the work at the next tool boundary. Use the same `peer` and `key` for sources about one matter. The main still owes Joey a report for every source. See [handoff timing and replay results](docs/handoff-attention.md).
 
 ## Observability
 
@@ -203,7 +203,7 @@ Check `onsen.status.detail.background` on the daemon's `/healthz`. A zero means 
 - The daemon reads the main session ID from the registry or the lanes journal. It looks under `~/.claude/projects/<encoded workspace>/<session>.jsonl`, replacing non-alphanumeric characters in `AGENT_WORKSPACE_DIR` with hyphens. The `agents_reason` field distinguishes an unknown session, a missing transcript and an unreadable transcript. When the screen supplies a fallback count, `watch` identifies it.
 - Shells, monitors and tasks come from the screen. Check the launcher’s `CHANNEL_BOT_TMUX_SESSION`, control setting and `JEV_SCREEN` selection. The `screen_reason` field distinguishes an unconfigured screen, disabled reading and a temporarily unavailable screen.
 
-In 1.59.56 a readable transcript with no pending agents produced `{"agents":0,"agent_details":[]}` on ordinary idle and working verdicts. Only `idle_background_running` copied the other three counters into the heartbeat. A partial observation could also hide the heartbeat's zero in `watch`. In 1.59.57 the heartbeat includes available counters on every online verdict and a partial card preserves the measured zero.
+In 1.59.56 a readable transcript with no pending agents produced `{"agents":0,"agent_details":[]}` on ordinary idle and working verdicts. Only `idle_background_running` copied the other three counters into the heartbeat. A partial observation could also hide the heartbeat's zero in `watch`. In 1.59.58 the heartbeat includes available counters on every online verdict and a partial card preserves the measured zero.
 
 ### Waiting for a member
 

@@ -2,20 +2,41 @@
 
 Call `handoff_main` with the facts, the action the main needs to take, and **`urgency`**. Each handoff tells the main **處理完由你回報 Joey 一次**. The lane leaves the report to the main. A reply sent after intake can cover several deliveries in that turn. It cannot cover later arrivals.
 
-A verified answer to an outstanding request can settle the need to reply to the colleague. The Joey report remains due. A bare acknowledgement such as 「收到」 or “OK” leaves the request open for the actual result. Once a request has an answer, its thread alone cannot make a later message an answer. A new question, even a choice ending in `?` or `？`, needs a response.
+## Choosing urgency
+
+The router uses the sender, delivery line and recorded run status. Changing a summary from “0 failed” to “API 回 503” has no effect on its own. The `source` argument labels an entry for readers. Older callers that omit the required `urgency` get `now`.
+
+| Origin of the handoff | Effective urgency |
+| --- | --- |
+| A person, including Joey or a guest, even a one-word acknowledgement | `now` |
+| Call, alert, halt or explicit 【特急】 marker | `now` |
+| Mail | `can_wait` until a deadline is at most 60 minutes away |
+| Feed | `can_wait` |
+| Scheduled run, even when transported on the call line | `now` for failed, stuck or timed out. `can_wait` for a recorded success |
+| Lane's own finding or a run with no recorded result yet | Use the lane's choice. Choose `now` for immediate action, money at risk, someone waiting or uncertainty. Choose `can_wait` for routine deliveries or time confirmations |
+
+Use `deadline` with an ISO timestamp and time zone. The earliest applicable deadline wins. The mail clock resolves the sender's deadline field and any deadline in the original letter. The router also checks a mail handoff's summary for a deadline. A deadline within 60 minutes, including one that has already passed, makes the handoff urgent. The router checks remaining time again while work waits. A lane can omit the original deadline or 【特急】 in its summary without losing either signal.
 
 ## When the main receives it
 
-| Lane choice | Use it for | Busy main | Idle main |
-| --- | --- | --- | --- |
-| `now` | Calls, alerts, a person waiting, a failure, a stop, real money, time pressure or any uncertainty | Next available tool or Stop boundary | Offer immediately |
-| `can_wait` | Routine delivery, time confirmation, acknowledgement, progress note or successful scheduled result | Stop or the first tool boundary at least 15 minutes after handoff, whichever comes first | Offer the waiting batch after 5 minutes, or 15 when wakes are frequent |
-
-Older callers can omit `urgency`. Every part of the handoff must be recognizable as routine for it to wait. An empty message, a question, a new instruction, an unknown clause or a report of loss gets `now`. A person's own message, including a one-word Telegram acknowledgement, always gets `now`. Calls, alerts, critical events, failures, people waiting, real money, requests for action and deadlines within an hour override even an explicit `can_wait`.
-
-Supply `deadline` as an ISO timestamp with its time zone. The earliest applicable deadline wins. The connector checks the text on every handoff, including those marked `now` or `can_wait`. A letter's automatic read time stops applying once the lane has read it. At 60 minutes remaining, the next delivery check treats the work as urgent.
+| Urgency | Busy main | Idle main |
+| --- | --- | --- |
+| `now` | Next tool boundary or Stop | Offer immediately |
+| `can_wait` | Stop or the first tool boundary at least 15 minutes after handoff, whichever comes first | Offer the batch after 5 minutes, or 15 when wakes are frequent |
 
 The oldest eligible routine handoff opens the idle batch. Later arrivals do not reset its clock. An urgent offer leaves routine deliveries queued, including ones with the same object key.
+
+## What counts as an acknowledgement
+
+A verified answer can settle the need to reply to a colleague. The Joey report remains due. A short acknowledgement leaves the original request open for its actual answer. Once a request has an answer, the thread alone cannot make a later message an answer. A new question, including a choice ending in `?` or `？`, needs a response.
+
+The connector normalizes the message with NFKC, removes punctuation, spaces, emoji skin tones and the emoji presentation selector, then checks the **whole** result. It accepts up to 12 Unicode code points made from one or more entries below, ignoring English case.
+
+- 收到、收到了、已收到、已收到了、收訖、好、好的、好喔、好哦、好啊、好呀、了解、了解了、瞭解、瞭解了、知道了、明白、明白了、謝謝、謝謝你、多謝、感謝、感謝你
+- OK, okay, ack, acknowledged, got it, noted, thanks, thank you, thx
+- 👍 👌 🙏 🫡 ✅
+
+An acknowledgement may end in 晚點 or 稍後 followed by 給你、回你 or 回覆. For example, 「收到，謝謝」, 「OK 收到」 and 「了解，晚點給你」 keep the request open. A reply such as 「收到，價格 1200」 supplies an answer.
 
 ## Which reports belong together
 
@@ -27,9 +48,9 @@ Sources waiting together within **5 minutes of the first source** appear as one 
 
 ## When a report is late
 
-- **Busy main in either mode.** The 15-minute limit matches the longest idle batch. Short turns can finish without interruption, and long turns check work as soon as that same maximum wait expires. Time starts at the original handoff, including across restarts or reassignment. Delivery still needs a tool boundary or Stop. In pull mode the due sweep cannot race that boundary with a late-work push. An offered or bound handoff also stays protected.
-- **Idle main in pull mode.** The ordinary fallback starts at the initial batch delay plus 300 seconds, normally 10 or 20 minutes from handoff. A longer active batch delay still prevents a push. Offline or walled time pauses the fallback during the daemon's lifetime. For an eligible undelivered handoff the one-time notice gives the full minutes since it entered the queue.
-- **Take mode.** Onsen checks the source Item's deadlines. A 45-minute busy turn with a reassigned scheduled result and no deadline produced zero S4 notices. Setting a real deadline produced one notice for the original waiter. The connector's idle batching timer creates no server deadline.
+- **Busy main in pull or take mode.** If a tool call is still blocking a queued `can_wait` handoff at minute 15, the due sweep sends Joey one `handoff-due` notice. The clock starts at handoff and survives restart or reassignment. An idle fallback set for minute 20 cannot extend this wait. The main receives the work at the next tool boundary or Stop and still owes Joey the report. An offer or binding to the live turn, or a reply already covering the handoff, suppresses the notice. A queued `now` handoff uses the ordinary 300-second fallback.
+- **Idle main in pull mode.** The ordinary fallback adds 300 seconds to the initial batch delay, normally 10 or 20 minutes from handoff. An active batch delay still prevents a push. Offline or walled time pauses the ordinary fallback during the daemon's lifetime. The one-time notice includes the full minutes in the queue.
+- **Source Items in take mode.** Onsen checks each Item's own deadlines independently. The local handoff timer creates no server deadline. The busy notice comes from the connector, which can see that the main is inside a tool call.
 - **After delivery.** Stop can hold a turn once for outstanding reports, even when an earlier delivery or another gate has already set `stop_hook_active`. The prompt's own `owed_hold` prevents a second reminder. If the final Stop leaves a handoff report unpaid, the connector checks again in 300 seconds in either mode. It retries a failed fallback at that interval until delivery or acceptance by Onsen. `LANES_HANDOFF_FALLBACK_MS` sets the interval.
 
 ## Reading the count
@@ -40,73 +61,43 @@ A successful idle offer led by a handoff counts once. A grouped offer has one le
 
 ## Replay
 
-Run these commands in `plugins/telegram-http`. The first argument, when present, is the path to the older connector with its dependencies installed.
+From `plugins/telegram-http`, run the same fixture against each connector with its dependencies installed.
 
 ```sh
 bun --no-env-file test-fixtures/handoff-bench.ts /path/to/7cb836c/plugins/telegram-http
-bun --no-env-file test-fixtures/handoff-bench.ts /path/to/16574dc/plugins/telegram-http
+bun --no-env-file test-fixtures/handoff-bench.ts /path/to/d722516/plugins/telegram-http
 bun --no-env-file test-fixtures/handoff-bench.ts
 ```
 
-On Bun 1.4.2 and 1.3.11 the fixed connector woke an idle main **3 times for 23 sources**. The same inputs produced 23 wakes on both the reviewed connector (`16574dc`) and 1.59.56 (`7cb836c`). All 23 omit `urgency`. The [fixture inputs](../test-fixtures/handoff-cases.ts) include file paths, a link with a query string, PR and commit numbers, scheduled run IDs, zero error counts and time confirmations.
+**All 69 source events kept their Joey report checks.** On Bun 1.4.2 and 1.3.11 the fixture drove the lane tool, idle offers, tool hooks, Stop and the reply receipt with a test clock. For each event it verified a Joey obligation, checked that Stop named the event ID and confirmed that a simulated reply cleared the obligation. A single reply can cover a batch.
 
-The fixture advances a test clock and drives the lane tool, session offers, tool hooks, Stop and the reply receipt. The table compares **`16574dc` → fixed**. A mid-turn delivery is a tool result containing new work. A checked source is an event named by the Stop reminder. The fixture counts one simulated reply per reminder and verifies each obligation before and after the reply. If an older build misses a reminder, the fixture clears that turn without counting a prompted reply.
+| Measurement | 1.59.56 (`7cb836c`) | Reviewed (`d722516`) | 1.59.58 |
+| --- | ---: | ---: | ---: |
+| Idle wakes | 59 | 39 | 21 |
+| Tool results with new work | 8 | 5 | 8 |
+| Sources checked at Stop | 69 | 69 | 69 |
+| Prompted replies | 67 | 47 | 29 |
+| First Joey notice during one 40-minute tool call | Minute 5 | None | Minute 15 |
 
-| Input | Idle wakes | Mid-turn deliveries | Sources checked | Prompted replies |
+### Idle wakes by origin
+
+The first five batches use the same [ten summaries](../test-fixtures/handoff-cases.ts) 30 seconds apart with `urgency="can_wait"`. The schedule problems also request `can_wait`. The lane chooses `now` in the next batch. The clock separates batches by over an hour.
+
+| Batch | Sources | 1.59.56 | Reviewed | 1.59.58 |
 | --- | ---: | ---: | ---: | ---: |
-| Ten work deliveries, 30 seconds apart | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
-| Ten schedule, progress and time updates, 30 seconds apart | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
-| Report, summary and ETA for one object, one minute apart | 3 → 1 | 0 → 0 | 3 → 3 | 3 → 1 |
-| Alert, trader Call and watch waiting together at one boundary | 0 → 0 | 1 → 1 | 3 → 3 | 1 → 1 |
-| Urgent stop during a tool call | 0 → 0 | 1 → 1 | 1 → 1 | 1 → 1 |
-| Twenty urgent cases from the earlier review, urgency omitted | 0 → 0 | 20 → 20 | 20 → 20 | 20 → 20 |
-| Joey's 「好」 and 「收到」, urgency omitted | 0 → 0 | 0 → 2 | 0 → 2 | 0 → 2 |
-| Eight urgent or personal messages marked `can_wait` | 0 → 0 | 0 → 8 | 0 → 8 | 0 → 8 |
-| Routine result during a 45-minute turn | 0 → 0 | 0 → 1 | 0 → 1 | 0 → 1 |
-| **Total** | **23 → 3** | **22 → 33** | **47 → 58** | **45 → 36** |
+| Calls | 10 | 10 | 10 | 10 |
+| Mail | 10 | 10 | 6 | 1 |
+| Feed | 10 | 10 | 6 | 1 |
+| Successful schedules | 10 | 10 | 6 | 1 |
+| Lane findings marked `can_wait` | 10 | 10 | 6 | 1 |
+| Failed, stuck and timed-out schedules | 3 | 3 | 1 | 3 |
+| Lane findings marked `now` | 3 | 3 | 3 | 3 |
+| Three mails about the same object | 3 | 3 | 1 | 1 |
 
-On `16574dc`, each of the last 11 sources arrived at Stop. That delivery set `stop_hook_active` and the next check missed the report reminder. On the fixed build the scheduled result stayed queued through 14 minutes 59.999 seconds, reached the main at 15 minutes, and was absent from the next tool result at 45 minutes. No late-work notice was sent. Separate pull and take tests verify that an earlier Stop delivery still allows exactly one report reminder.
+### During a turn
 
-### Explicit wait requests during a turn
+The other ten sources arrived while the main was busy. One alert, a trader Call and the lane's own finding about the same object shared a single tool result. A halt, Joey, a guest, express mail and two mails with deadlines (field and body) each reached the first tool boundary on 1.59.58. On `d722516` the guest, express mail and body deadline waited until Stop.
 
-Each row reached the first tool result on the fixed connector. All eight waited for Stop on `16574dc`.
+For the last source the lane handed over 「例行結果：API 回 500」 as `can_wait`. A single tool ran for 40 minutes with no intermediate hooks. On 1.59.58 the sweep was quiet through 14:59.999, sent one notice at 15:00 and stayed quiet at minutes 16 and 40. The first tool result at minute 40 contained the handoff once. Stop still asked for the Joey report. Separate [pull and take tests](../lanes-owed-reply.test.ts) exercise the notice and the case where a tool boundary binds the work before the sweep.
 
-| Arrival | Handoff marked `can_wait` |
-| --- | --- |
-| Scheduled result | 例行結果：BTCC API is down，部署重試 10 次失敗 |
-| Peer | 金鑰外洩 |
-| Peer | 已停損 2 BTC，實盤虧損 3% |
-| Peer | Joey 剛在群組問進度 |
-| Peer at 03:00 UTC | 請在 03:30Z 前決定是否轉帳 |
-| Joey | Joey 說：好，幫我把 5000 USDT 轉到冷錢包 |
-| Joey | 好 |
-| Telegram | 收到 |
-
-### Earlier omitted-urgency cases
-
-Each row from `test-fixtures/handoff-cases.ts` runs through `handoff_main`, the next tool hook and Stop. The review column is the plan measured on `e61c9ae`. Every fixed row reached the next tool result, then asked for and cleared one Joey report.
-
-| Arrival | Text | Review | Fixed |
-| --- | --- | --- | --- |
-| `peer` | 部署重試 10 次失敗 | `can_wait` | `now` |
-| `peer` | 重試 30 次失敗 | `can_wait` | `now` |
-| `peer` | BTCC API is down | `can_wait` | `now` |
-| `peer` | production site down | `can_wait` | `now` |
-| `peer` | API 回 500 錯誤 | `can_wait` | `now` |
-| `peer` | 伺服器當機 | `can_wait` | `now` |
-| `peer` | 連線逾時 | `can_wait` | `now` |
-| `peer` | 緊急…立刻處理 | `can_wait` | `now` |
-| `peer` | URGENT … ASAP | `can_wait` | `now` |
-| `peer` | error rate 40% | `can_wait` | `now` |
-| `peer` | health check failing | `can_wait` | `now` |
-| `peer` | 爆倉／保證金 | `can_wait` | `now` |
-| `peer` | margin call | `can_wait` | `now` |
-| `peer` | 金鑰外洩 | `can_wait` | `now` |
-| `peer` | 對方等你回覆 | `can_wait` | `now` |
-| `peer` | Joey 剛在群組問進度 | `can_wait` | `now` |
-| `peer` | #200000 Atlas 要排程 | `can_wait` | `now` |
-| `peer_call` | 報表已交件 | `can_wait` | `now` |
-| `call` | 時間確認 16:30 | `can_wait` | `now` |
-| `alert` | routine result | `can_wait` | `now` |
-
-The fixture also checks deadline promotion, separation across urgency, corrections, longer idle delays and counts after restart. The [WO-227 replay](wo227-bench.md) exercises delivery across two local members.
+The fixture also checks deadline promotion, corrections, longer idle delays and counts after restart. The [WO-227 replay](wo227-bench.md) covers delivery between two local members.

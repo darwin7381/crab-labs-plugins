@@ -415,9 +415,14 @@ about the event goes out silent: a lane line (tier rule `+rang-at-due`) and the 
 **The due sweep** checks outstanding obligations every second. Critical lines ring once (`rang`). A due handoff, promised answer,
 answer handed to the main or commitment has a one-time notice (`told`).
 
-In pull mode, urgent handoffs have a 300-second fallback interval (`LANES_HANDOFF_FALLBACK_MS`). A routine handoff adds the initial idle
-batch delay. The sweep waits while the routine delivery is queued for Stop or its batch, and while the main has the offer or is working on it.
-In take mode, Onsen manages the Item deadline. Joey's own messages to the main have no `due_at`.
+A lane handoff records its original time and urgency in `attention`. In pull mode the ordinary fallback is 300 seconds
+(`LANES_HANDOFF_FALLBACK_MS`) plus the initial idle batch delay for routine work. Take mode keeps the source Item deadline on Onsen.
+Joey's own messages to the main have no `due_at`.
+
+During a live main turn the connector checks queued handoffs locally in **both** modes. An urgent handoff uses the ordinary fallback.
+A `can_wait` handoff waits for Stop for up to 15 minutes from its original timestamp. If a tool is still running then, the sweep sends
+one `handoff-due` notice, even if the original idle fallback would be later. The queued handoff remains eligible for the next tool
+boundary. An offer, binding to a live turn or a reply covering that handoff prevents the notice. The notice leaves the Joey report due.
 
 In either mode, if final Stop completes a handoff delivery with an unpaid Joey line, the connector can mark the line `local_reminder` and set
 `due_at` one fallback interval ahead. It checks that the delivery is still done before sending. Failed sends keep the line owed for the next
@@ -425,7 +430,7 @@ interval. See [handoff timing and report retries](handoff-attention.md#when-a-re
 
 WO-201 (point 5; inventory L18): while the main cannot act (its M2 record `walled` or no live gen, or the status record's member `walled` or `offline`),
 a `main` obligation's push (`handoff-due`, and a card's `card-due`) is not made: the wall's entry notice already told Joey that the main's items are kept
-(1.59.0 pushed them with 「（主線現在不能用模型）」 / 「（主線現在不在線）」). Its clock pauses rather than restarts: back, and still not handled, it is pushed at
+(1.59.0 pushed them with 「（主線現在不能用模型）」 / 「（主線現在不在線）」). The ordinary fallback clock pauses during this interval. At recovery the sweep checks the age limit for an active turn and otherwise uses
 `due_at` + the time the sweep saw the main unable to act since the obligation began (kept in memory: a span before a daemon restart is not known, so the
 push can come earlier, never while the main cannot act). `critical-due`, `answer-due`, `promise-due` and `commitment-due` are unchanged.
 
