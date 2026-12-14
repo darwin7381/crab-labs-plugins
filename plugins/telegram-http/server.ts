@@ -4663,10 +4663,11 @@ const watchAccepts = new ObservationAccepts()
 function queuePriority() {
   return { supervisor: loadInboxRegistry()?.[ONSEN_AGENT]?.reports_to, withPriorityCounts: watchAccepts.has('queue.priority') }
 }
-// `agent-watch` where an agent's Bash finds it (watch-install.ts): the watch tool's description tells agents to run it. Only the fleet's own
-// checkout (the marketplace clone every machine pulls) takes over an existing link.
-{ const linked = ensureCommandLink(join(import.meta.dir, 'bin', 'agent-watch'), join(homedir(), '.local', 'bin', 'agent-watch'), import.meta.dir.includes('/.claude/plugins/marketplaces/'))
-  if (linked !== 'ok') log(linked === 'failed' ? 'warn' : 'info', `agent-watch command link: ${linked}`) }
+// Only the fleet's marketplace checkout takes over an existing link.
+for (const command of ['agent-watch', 'onsen-history']) {
+  const linked = ensureCommandLink(join(import.meta.dir, 'bin', command), join(homedir(), '.local', 'bin', command), import.meta.dir.includes('/.claude/plugins/marketplaces/'))
+  if (linked !== 'ok') log(linked === 'failed' ? 'warn' : 'info', `${command} command link: ${linked}`)
+}
 const childrenView = daemonChildren(TRANSCRIPT_DIR, registry, Lanes, launchedAt,
   INBOX_ONLY ? undefined : new MainShellNotice(join(STATE_DIR, 'main-shell-restart.json')))
 function restartNote(pid: number, sid: string): string {

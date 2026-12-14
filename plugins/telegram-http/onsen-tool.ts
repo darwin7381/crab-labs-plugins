@@ -5,22 +5,32 @@ export const HISTORY_ID_HINT = '標籤上的 message_id 用純數字或 tg:N，�
 
 export const CHAT_HISTORY_TOOL = {
   name: 'chat_history',
-  description: `查之前講過什麼：你和 Joey 在這裡的每一則問答（他說的、你回的、分身推的）都在 Onsen。不帶參數是最新 20 則；limit 指定幾則；since／until 看一段時間；q 搜內容；id 取某一則全文（${HISTORY_ID_HINT}）。這裡只有講過的話；你做了什麼（工具呼叫、改了哪些檔、指令的輸出）不在這裡，在 session 紀錄（~/.claude/projects/<工作區>/<session 編號>.jsonl）。先查這裡，查不到才去翻 session 紀錄。不用請 Joey 再貼一次。主管或稽核可用 agent 指定成員，查它和 Joey 的對話。`,
+  description: `查之前講過什麼：你和 Joey 在這裡的每一則問答（他說的、你回的、分身推的）都在 Onsen。不帶參數是最新 20 則。用 since／until 選時間，from 或 direction 選誰說的，q 搜內容，id 取某一則全文（${HISTORY_ID_HINT}）。用 ids 或 id_range 選多則，full=true 看全文，export=md 匯出 Markdown。主管或稽核可用 agent 指定多位成員或用 scope=subordinates 查下屬。Codex 或腳本用 \`onsen-history\`，參數同名加 --，加 --json 給程式讀。這裡只有講過的話；你做了什麼（工具呼叫、改了哪些檔、指令的輸出）不在這裡，在 session 紀錄（~/.claude/projects/<工作區>/<session 編號>.jsonl）。先查這裡，查不到才去翻 session 紀錄。不用請 Joey 再貼一次。`,
   inputSchema: {
     type: 'object',
     properties: {
-      limit: { type: 'number', description: '幾則（預設 20，最多 200）' },
+      limit: { type: 'integer', minimum: 1, maximum: 200, description: '幾則（預設 20，指定 ids 或 id_range 時預設 200，最多 200）' },
       since: { type: 'string', description: '從什麼時候起：ISO 時間，或往回算的相對時間（30m、2h、3d）' },
       until: { type: 'string', description: '到什麼時候：ISO 時間或相對時間' },
-      q: { type: 'string', description: '搜內容（文字）' },
+      q: { type: 'string', description: '搜內容，用 | 分隔多個詞，符合任一詞即可，例如 平均價|區間' },
       id: { type: 'string', description: '3114 或 tg:3114 查指定聊天的 message_id，#47192 查 Onsen 編號（也接受 onsen:N、form-N）' },
       chat: { type: 'string', description: '哪個聊天（標籤上的 chat_id）；不填 = 你和 Joey 的私訊' },
-      agent: { type: 'string', description: '要查詢的成員名稱' },
+      agent: { type: 'string', description: '要查詢的成員代號，可用逗號分隔，例如 kot,sandwich-duke。每一位都要有權限' },
+      scope: { type: 'string', enum: ['subordinates'], description: '主管查直屬成員，稽核查其他成員。與 agent 擇一' },
+      from: { type: 'string', description: '誰說的，例如 joey 或 kot（含分身）' },
+      direction: { type: 'string', enum: ['in', 'out'], description: '相對於各段對話的成員，in 收到、out 送出' },
+      ids: { type: 'string', description: '多則編號以逗號分隔，例如 6402,tg:6420,#209031。id、ids、id_range 擇一' },
+      id_range: { type: 'string', description: '同一種編號，含兩端。例如 6398-6476、tg:6398-tg:6476 或 #100-#120' },
+      full: { type: 'boolean', description: '清單顯示全文。超過 2 MiB 時會列出省略的則數' },
+      export: { type: 'string', enum: ['md'], description: '一份 Markdown，含對話、編號、台北時間、回覆對象首行與全文' },
+      before: { type: 'integer', minimum: 1, description: '往前翻，填上一頁最舊一則的 Onsen 數字編號' },
     },
   },
 }
 
-const historyParams = Object.keys(CHAT_HISTORY_TOOL.inputSchema.properties)
+const properties = CHAT_HISTORY_TOOL.inputSchema.properties
+const historyParams = Object.keys(properties)
+export type HistoryArgs = Partial<Record<keyof typeof properties, unknown>>
 
 // Allow a single missing, extra, substituted or transposed letter in a suggestion.
 function closeSpelling(name: string, param: string): boolean {
@@ -42,11 +52,25 @@ function historyParamHint(supplied: string): string {
   return close.length === 1 ? `你可能要用 ${close[0]}` : '沒有明確相近的參數'
 }
 
-export function historyParamError(args: object): string | undefined {
+export function historyParamError(args: HistoryArgs): string | undefined {
   const unknown = Object.keys(args).filter(name => !historyParams.includes(name))
-  if (!unknown.length) return
-  const issues = unknown.map(name => `${JSON.stringify(name)} 不是參數，${historyParamHint(name)}`)
-  return `${issues.join('，')}（本次未查詢，chat_history 可用參數為 ${historyParams.join('、')}）。`
+  if (unknown.length) {
+    const issues = unknown.map(name => `${JSON.stringify(name)} 不是參數，${historyParamHint(name)}`)
+    return `${issues.join('，')}（本次未查詢，chat_history 可用參數為 ${historyParams.join('、')}）。`
+  }
+  if (args.scope != null && args.agent != null) return 'scope 和 agent 請擇一。'
+  if ([args.id, args.ids, args.id_range].filter(v => v != null).length > 1) return 'id、ids、id_range 請擇一。'
+  for (const k of ['direction', 'scope', 'export'] as const) {
+    if (args[k] != null && !properties[k].enum.includes(String(args[k]))) return `${k} 只接受 ${properties[k].enum.join(' 或 ')}。`
+  }
+  if (args.full != null && typeof args.full !== 'boolean') return 'full 請填 true 或 false。'
+  for (const k of ['id', 'ids', 'id_range', 'from', 'agent'] as const) {
+    if (args[k] != null && !String(args[k]).trim()) return `${k} 不能留空。`
+  }
+  for (const k of ['limit', 'before'] as const) {
+    const n = Number(args[k])
+    if (args[k] != null && (!Number.isSafeInteger(n) || n < 1 || k === 'limit' && n > 200)) return `${k} ${properties[k].description}。`
+  }
 }
 
 // WO-153 (Chiron): close a page form the agent sent (Onsen POST /forms/close, the daemon's own mesh credential). The main's server (server.ts) and every lane

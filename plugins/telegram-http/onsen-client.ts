@@ -37,7 +37,7 @@ import { basename, join } from 'path'
 import { OnsenIds } from './onsen-connector.ts'
 import type { Step } from './lanes-boundary.ts'
 import { runOf } from './lanes-threads.ts'
-import { HISTORY_ID_HINT, historyParamError } from './onsen-tool.ts'
+import { HISTORY_ID_HINT, historyParamError, type HistoryArgs } from './onsen-tool.ts'
 import type { WakeItem } from './onsen-wake.ts'
 import type { TakeMode } from './onsen-take.ts'
 
@@ -466,7 +466,42 @@ export type OnsenConfig = {
   /** WO-190: how long the sync waits for a message's files to be stored before it sends the message without them (default FILES_WAIT_MS) */
   filesWaitMs?: number
 }
-export type HistoryArgs = { limit?: unknown; since?: unknown; until?: unknown; q?: unknown; id?: unknown; chat?: unknown; agent?: unknown }
+export type { HistoryArgs } from './onsen-tool.ts'
+
+/** One wire format for chat_history and onsen-history. The CLI leaves the default member to Onsen's
+ *  authenticated identity. The connector also knows the numeric DM chat and can use the legacy alias route. */
+export function historyRequest(a: HistoryArgs, own?: string, joey = 'joey') {
+  const limit = Number(a.limit ?? (a.ids != null || a.id_range != null ? 200 : 20))
+  const since = parseWhen(a.since), until = parseWhen(a.until), q = str(a.q)
+  const requested = str(a.agent)?.trim().toLowerCase()
+  const agent = a.scope ? undefined : requested || own
+  const chat = str(a.chat) || joey
+  const id = str(a.id)?.trim()
+  const telegramId = id?.match(/^(?:tg:)?(\d+)$/i)?.[1]
+  const multiple = !!a.scope || !!agent?.includes(',')
+  const detail = !!id && !multiple && !since && !until && !q && !a.from && !a.direction && !a.before
+  const p = new URLSearchParams()
+  if (agent && (!detail || requested)) p.set('agent', agent)
+  let path = '/messages'
+  if (detail) {
+    const number = telegramId ? 'tg:' + telegramId : id.replace(/^(?:#|onsen:|form-)(\d+)$/i, '$1')
+    if (!/^(?:tg:)?\d+$/.test(number)) throw new Error(HISTORY_ID_HINT)
+    path += '/' + number
+    if (chat && (telegramId || a.chat)) p.set('chat', chat)
+  } else {
+    p.set('limit', String(limit))
+    if (chat) p.set('chat', chat)
+    if (since) p.set('since', since)
+    if (until) p.set('until', until)
+    if (q) p.set('q', q)
+    if (id) p.set('id', id)
+    for (const key of ['scope', 'from', 'direction', 'ids', 'id_range', 'before', 'full'] as const) {
+      if (a[key] != null) p.set(key, String(a[key]))
+    }
+  }
+  if (a.export) p.set('export', String(a.export))
+  return { path: p.size ? path + '?' + p : path, detail, multiple, requested, agent, chat, id, telegramId, limit, since, until, q }
+}
 /** WO-144: a caller's own bounds on one query (the lane opening's block): how long Onsen gets before the spool answers, and where a body is cut */
 /** `inbound` (WO-148 lab): a caller's set; queryHistory adds the key (`tg:<id>`, else `#<Onsen id>`) of every listed message that came in from a person
  *  (direction in, not a system:* sender), Onsen's answer and the spool's alike, so the caller can tell the DM human's lines by direction whatever name
@@ -2042,47 +2077,37 @@ export class OnsenClient {
   }
 
   private async readHistory(a: HistoryArgs, via: 'tool' | 'hook', o: HistoryOpts): Promise<string> {
-    const tmo = o.timeoutMs ?? this.cfg.queryTimeoutMs ?? 4000, cut = o.cut ?? CUT
-    const limit = Math.max(1, Math.min(200, Math.floor(Number(a.limit ?? 20)) || 20))
-    let since: string | undefined, until: string | undefined
-    try { since = parseWhen(a.since); until = parseWhen(a.until) } catch (e) { return errText(e) }
-    const q = str(a.q)
-    const requested = str(a.agent)?.trim()
-    const agent = requested || this.cfg.agent
-    const foreign = agent !== this.cfg.agent
-    const denied = `你不是 ${agent} 的主管或稽核，讀不到它的對話。`
+    const tmo = o.timeoutMs ?? this.cfg.queryTimeoutMs ?? 4000
     const joey = this.cfg.joeyChat?.() ?? ''
-    const chat = str(a.chat) ?? (joey || undefined)
-    const id = str(a.id)?.trim()
-    const telegramId = id?.match(/^(?:tg:)?(\d+)$/i)?.[1]
-    if (telegramId && !chat) return '查這一則需要聊天編號，請把標籤上的 chat_id 填入 chat。'
+    let request: ReturnType<typeof historyRequest>
+    try { request = historyRequest(a, this.cfg.agent, joey || 'joey') } catch (e) { return errText(e) }
+    const { id, telegramId, chat, requested, agent, detail, multiple, limit, since, until, q } = request
+    if (telegramId && !joey && !a.chat) return '查這一則需要聊天編號，請把標籤上的 chat_id 填入 chat。'
+    const foreign = multiple || agent !== this.cfg.agent
     const cred = this.cfg.credential()
     let why = ''
     if (!cred) why = '這個 agent 沒有 mesh credential'
     else {
       try {
-        if (id) {
-          // #N is the list's Onsen id; reply and page tags also use onsen:N and form-N.
-          const onsenId = id.replace(/^(?:#|onsen:|form-)(\d+)$/, '$1')
-          let r
-          if (telegramId && chat) {
-            r = await this.getTelegramMessage(telegramId, chat, cred, via, tmo, agent)
-          } else if (foreign) {
-            // A global id has no member parameter. Check the member's list first, including when
-            // an auditor can read both conversations and the full message redacts its owner.
-            if (!/^\d+$/.test(onsenId)) return `找不到這一則（${id}）。`
-            const p = new URLSearchParams({ agent, before: String(BigInt(onsenId) + 1n), limit: '1' })
-            r = await this.get(`/messages?${p}`, cred, via, tmo)
-            if (r.status === 200) {
-              r = String(r.json?.messages?.[0]?.id) === onsenId ? await this.get(`/messages/${onsenId}`, cred, via, tmo) : null
-            }
-          } else {
-            r = await this.get(`/messages/${encodeURIComponent(onsenId)}`, cred, via, tmo)
+        const r = detail && telegramId && agent && chat !== 'joey' && !a.export
+          ? await this.getTelegramMessage(telegramId, chat, cred, via, tmo, agent)
+          : await this.get(request.path, cred, via, tmo, 'manual')
+        if (r?.status === 403 && multiple) return '沒有權限讀取所選的全部對話。'
+        if (r?.status === 403 && requested) return `你不是 ${agent} 的主管或稽核，讀不到它的對話。`
+        if (r?.status === 200) {
+          if (a.export) return r.markdown ?? 'Onsen 沒有回傳 Markdown 文件。'
+          if (detail && r.json && typeof r.json === 'object') {
+            const row = r.json.message ?? r.json
+            if (requested && row.agent && row.agent !== agent) return `找不到這一則（${id}）。`
+            return formatFull(row, joey)
           }
-          if (r?.status === 403 && requested) return denied
-          if (r?.status === 200 && r.json && typeof r.json === 'object') return formatFull(r.json.message ?? r.json, joey)
+          if (Array.isArray(r.json?.messages)) {
+            noteInbound(r.json.messages, o.inbound)
+            return historyListText(r.json, a, joey, o.cut, via === 'tool')
+          }
+        }
+        if (detail) {
           if (r && (r.status === 408 || r.status >= 500)) throw new Error(`HTTP ${r.status}`)
-
           const ref = telegramId ? `${id}，chat ${chat}` : id
           let reason: string
           if (!r || r.status === 404) {
@@ -2095,21 +2120,10 @@ export class OnsenClient {
           }
           return `${reason}\n${HISTORY_ID_HINT}。`
         }
-        const p = new URLSearchParams({ agent, limit: String(limit) })
-        if (chat) p.set('chat', chat)
-        if (since) p.set('since', since)
-        if (until) p.set('until', until)
-        if (q) p.set('q', q)
-        const r = await this.get(`/messages?${p}`, cred, via, tmo)
-        if (r.status === 403 && requested) return denied
-        if (r.status === 200 && Array.isArray(r.json?.messages)) {
-          const rows = r.json.messages as any[]
-          noteInbound(rows, o.inbound)                                           // WO-148 lab: the DM human's lines, by direction
-          // step 2 (WO-142): the agent's own read stops at Joey's restart line; one line at the top says so
-          const rl = r.json.restart_line_applied && r.json.restart_line?.at ? `${restartHead(r.json.restart_line.at)}\n` : ''
-          return rl + formatList(rows, typeof r.json.total === 'number' ? r.json.total : rows.length, joey, cut)
+        why = `Onsen 回 HTTP ${r?.status}`
+        if (r && r.status < 500 && r.status !== 408) {
+          return typeof r.json?.detail === 'string' ? `${why}（${r.json.detail}）` : why
         }
-        why = `Onsen 回 HTTP ${r.status}`
       } catch (e) {
         if (e instanceof Error && /timeout|abort/i.test(`${e.name} ${e.message}`)) {
           why = id ? `Onsen 連不上（${tmo / 1000} 秒內沒回應）` : `Onsen ${Math.round(tmo / 1000)} 秒內沒回應`
@@ -2118,12 +2132,18 @@ export class OnsenClient {
         }
       }
     }
-    if (foreign) return `讀不到 ${agent} 的對話（${why}）。`
-    return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound, via }, why, joey)
+    // The spool knows only this member and its own Telegram numbers. Never silently drop filters.
+    if (foreign || a.export || a.from || a.direction || a.ids || a.id_range || a.before || a.full || (id && !detail)) {
+      return `讀不到${multiple ? '所選' : agent} 的對話（${why}）。`
+    }
+    return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut: o.cut, inbound: o.inbound, via }, why, joey)
   }
-  private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
+  private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any; markdown?: string }> {
     const began = performance.now(), signal = AbortSignal.timeout(timeoutMs)
     const r = await this.fetchCore(`${this.cfg.base}${path}`, { redirect, headers: this.headers(cred, { 'X-Onsen-Via': via }), signal })
+    if (r.ok && r.headers.get('content-type')?.startsWith('text/markdown')) {
+      return { status: r.status, json: null, markdown: await this.withConnectionRecovery(() => r.text(), signal, began) }
+    }
     return this.jsonReply(r, signal, began)
   }
   /** The scoped alias returns either the full message or its Onsen id. */
@@ -2144,9 +2164,9 @@ export class OnsenClient {
       if (!existsSync(p)) continue
       try { for (const raw of readFileSync(p, 'utf8').split('\n')) { if (!raw) continue; try { lines.push(JSON.parse(raw)) } catch {} } } catch {}
     }
-    const records = o.id
-      ? lines.filter(l => (l.k === 'm' || l.k === 'e') && l.r.agent === this.cfg.agent && l.r.chat === o.chat)
-      : lines
+    // A reused directory can contain another member's rows with identical Telegram numbers.
+    // Scope both the messages and the edits before joining them.
+    const records = lines.filter(l => (l.k === 'm' || l.k === 'e') && l.r.agent === this.cfg.agent && (!o.chat || l.r.chat === o.chat))
     const msgs = new Map<string, any>()
     for (const l of records) {
       if (l.k === 'm') {
@@ -2183,9 +2203,9 @@ export class OnsenClient {
       return m ? `${head}\n${formatFull(m, joey)}` : `${head}\n本機暫存裡找不到 ${o.id}。`
     }
     const sinceMs = o.since ? Date.parse(o.since) : -Infinity, untilMs = o.until ? Date.parse(o.until) : Infinity
-    const ql = o.q?.toLowerCase()
-    const inScope = [...msgs.values()].filter(m => (!o.chat || m.chat === o.chat))
-    const all = inScope.filter(m => after(m) && Date.parse(m.at) >= sinceMs && Date.parse(m.at) <= untilMs && (!ql || String(m.body).toLowerCase().includes(ql)))
+    const terms = o.q?.toLowerCase().split('|').map(term => term.trim()).filter(Boolean)
+    const inScope = [...msgs.values()]
+    const all = inScope.filter(m => after(m) && Date.parse(m.at) >= sinceMs && Date.parse(m.at) <= untilMs && (!terms || terms.some(term => String(m.body).toLowerCase().includes(term))))
       .sort((x, y) => Date.parse(y.at) - Date.parse(x.at))
     const cutAt = o.cut ?? CUT
     const rows = all.slice(0, o.limit).map(m => {
@@ -2220,7 +2240,8 @@ export function whenUtc(at: unknown): string {
   const d = new Date(t), p = (n: number) => String(n).padStart(2, '0')
   return `${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}Z`
 }
-export function whoOf(m: { direction?: string; sender?: string; sender_part?: string }, joeyChat = ''): string {
+export function whoOf(m: { direction?: string; sender?: string; sender_part?: string; from?: string }, joeyChat = ''): string {
+  if (m.direction === 'in' && m.from) return m.from === 'joey' ? 'Joey' : m.from
   let s = String(m.sender ?? '')
   // the full row (GET /messages/{id}) names the member (agent:<name>) and the part of it that spoke (sender_part: main / a lane id / router)
   if (/^agent:/.test(s)) s = String(m.sender_part ?? '') || 'main'
@@ -2237,10 +2258,13 @@ function tgIdOf(m: any): string | undefined {
 }
 const ref = (m: any): string => { const tg = tgIdOf(m); return [m.id != null ? `#${m.id}` : '', tg ? `tg:${tg}` : ''].filter(Boolean).join(' ') || '#?' }
 const oneLine = (s: string): string => s.replace(/\s*\n\s*/g, ' ⏎ ').trim()
-function lineOf(m: any, joey: string, cutAt = CUT): string {
-  const full = oneLine(String(m.body ?? ''))
+function conversationOf(m: any): string {
+  return m.agent ? `${m.agent}${m.chat ? ' / ' + m.chat : ''}｜` : ''
+}
+function lineOf(m: any, joey: string, cutAt = CUT, complete = false): string {
+  const full = complete ? String(m.body ?? '') : oneLine(String(m.body ?? ''))
   // a body already cut at CUT (Onsen's list, the spool) is not cut again at CUT; a shorter cut (WO-144: the lane opening's block) cuts it again
-  const over = [...full].length > cutAt && (!m.truncated || cutAt < CUT)
+  const over = !complete && [...full].length > cutAt && (!m.truncated || cutAt < CUT)
   const body = over ? [...full].slice(0, cutAt).join('') : full
   const flags = `${m.status === 'failed' ? '（沒送出）' : ''}${m.edited ? '（改過）' : ''}`
   return `${whenUtc(m.at)}｜${whoOf(m, joey)}｜${ref(m)}｜${flags}${body}${m.truncated || over ? '…（全文用 id 取）' : ''}`
@@ -2261,10 +2285,17 @@ export function restartHead(at: unknown): string { return `Joey 在 ${whenUtc(at
 /** step 2: an id lookup of a message before the line */
 export function behindLine(at: unknown): string { return `這一則在 Joey 叫你重新開始（${whenUtc(at)}）之前，看不到` }
 /** the list: rows newest first as the API gives them, shown oldest first */
-export function formatList(rows: any[], total: number, joey = '', cutAt = CUT): string {
+export function formatList(rows: any[], total: number, joey = '', cutAt = CUT, labels = false, complete = false): string {
   if (!rows.length) return `沒有符合的訊息。\n共 ${total} 則，顯示 0 則`
-  const shown = [...rows].reverse().map(m => lineOf(m, joey, cutAt))
+  const shown = [...rows].reverse().map(m => (labels ? conversationOf(m) : '') + lineOf(m, joey, cutAt, complete))
   return `${shown.join('\n')}\n共 ${total} 則，顯示 ${rows.length} 則`
+}
+/** Preserve the hook's compact lines and the original line breaks in explicit full-text requests. */
+export function historyListText(page: any, args: HistoryArgs, joey = '', cut = CUT, labels = true): string {
+  const head = page.restart_line_applied && page.restart_line?.at ? restartHead(page.restart_line.at) + '\n' : ''
+  const omitted = page.size_cut > 0 ? `，因大小限制省略 ${page.size_cut} 則` : ''
+  const text = formatList(page.messages, page.total ?? page.messages.length, joey, cut, labels, !!args.full || !!args.id)
+  return head + text + omitted
 }
 /** WO-197 (Chiron 18:46Z: chat_history printed 「轉傳自 [object Object]」 for tg:1159 and tg:1139): who a forwarded message came from, as the tag's
  *  forward_from names them. Onsen keeps forward_from as an object (fleet-core onsen._forward): {origin: <one line>} from the daemon's record
@@ -2302,7 +2333,7 @@ export function formatFull(m: any, joey = ''): string {
     if (e.kind === 'edit_delivered') return `- ${whenUtc(e.at)} 改過的內容交給了 agent${e.data?.replaced_in_queue ? '（原訊息還在佇列裡，直接換掉）' : ''}`
     return `- ${whenUtc(e.at)} ${who} ${e.kind}`
   })
-  return `${whenUtc(m.at)}｜${whoOf(m, joey)}｜${ref(m)}${extra ? `｜${extra}` : ''}\n${String(m.body ?? '')}${att}${evLines.length ? `\n事件：\n${evLines.join('\n')}` : ''}`
+  return `${conversationOf(m)}${whenUtc(m.at)}｜${whoOf(m, joey)}｜${ref(m)}${extra ? `｜${extra}` : ''}\n${String(m.body ?? '')}${att}${evLines.length ? `\n事件：\n${evLines.join('\n')}` : ''}`
 }
 
 export { CHAT_HISTORY_TOOL, FORM_CLOSE_TOOL, formClose } from './onsen-tool.ts'

@@ -62,9 +62,10 @@ function fakeOnsen() {
         kind: r.kind, body: r.body.length > 300 ? r.body.slice(0, 300) : r.body, truncated: r.body.length > 300, edited: false, client_msg_id: r.client_msg_id ?? null,
         reply_to_client_msg_id: r.reply_to_client_msg_id ?? null, status: r.status, backfilled: false, chat: r.chat })), total: rows.length })
     }
-    const one = /^\/messages\/(\d+)$/.exec(path)
+    const one = /^\/api\/onsen\/messages\/(\d+)$/.exec(url.pathname)
     if (one) {
-      const r = [...store.values()].find(x => x.id === Number(one[1]))
+      const member = url.searchParams.get('agent')
+      const r = [...store.values()].find(x => x.id === Number(one[1]) && (!member || member === x.agent))
       return r ? json(200, { ...r, at: r.sent_at, events: [...events.values()].filter(e => e.target_client_msg_id === r.client_msg_id && e.chat === r.chat) }) : json(404, { error: 'not found' })
     }
     const alias = /^\/alias\/telegram\/([^/]+)\/([^/]+)\/(\d+)$/.exec(path)
@@ -345,7 +346,7 @@ describe('chat_history', () => {
     for (const id of ['tg:123', '#2', 'onsen:2', 'form-2']) expect(await c.callChatHistoryTool({ agent: member, id })).toEndWith(member)
     expect(on.calls.some(r => r.path === `/alias/telegram/${member}/${JOEY}/123`)).toBe(true)
     expect(await c.callChatHistoryTool({ agent: member, id: '#1' })).toContain('找不到')
-    expect(on.calls.at(-1)?.path).toBe('/messages?agent=worker&before=2&limit=1')
+    expect(on.calls.at(-1)?.path).toBe('/messages/1?agent=worker')
     expect(on.calls.at(-1)?.headers.authorization).toBe(`Bearer ${CRED}`)
   })
 
@@ -353,7 +354,7 @@ describe('chat_history', () => {
     const on = fakeOnsen(), c = client(tmp(), on.f), agent = 'worker'
     c.recordMessage(inboundItem(AGENT, tgMsg(123, 'local only'), 'local only'))
     const deny = '你不是 worker 的主管或稽核，讀不到它的對話。'
-    const paths = [`/messages?agent=worker&limit=20&chat=${JOEY}`, `/alias/telegram/worker/${JOEY}/123`, '/messages?agent=worker&before=2&limit=1']
+    const paths = [`/messages?agent=worker&limit=20&chat=${JOEY}`, `/alias/telegram/worker/${JOEY}/123`, '/messages/1?agent=worker']
     for (const path of paths) on.readErrors.set(path, 403)
     for (const id of [undefined, 'tg:123', '#1']) expect(await c.callChatHistoryTool({ agent, id })).toBe(deny)
     on.st.down = true
@@ -473,6 +474,9 @@ describe('chat_history', () => {
     const answer = await c.queryHistory({ id: '3114' })
     expect(answer.split('\n')[0]).toMatch(/Onsen 連不上.*秒內沒回應.*本機暫存/)
     expect(answer).toEndWith('tg:3114\nDM')
+    const search = await c.queryHistory({ q: 'missing|DM|edit' })
+    expect(search).toContain('tg:3114｜DM')
+    expect(search).not.toMatch(/another|group/)
   })
 
   test('HTTP 503 fetching a resolved id uses the spool, where only Telegram ids are known', async () => {
@@ -514,10 +518,11 @@ describe('chat_history', () => {
     expect(() => parseWhen('昨天', now)).toThrow('看不懂時間')
     expect(formatList([], 0)).toContain('共 0 則，顯示 0 則')
     expect(formatFull({ id: 7, at: '2026-11-24T21:45:00Z', direction: 'in', sender: 'joey', body: 'b', client_msg_id: '9', events: [] })).toBe('11-24 21:45Z｜Joey｜#7 tg:9\nb')
+    expect(formatFull({ id: 8, agent: 'kot', chat: '-10042', direction: 'in', sender: 'agent:eve', from: 'eve', body: 'hi' })).toContain('｜eve｜#8\nhi')
     // the full row as the live API gives it (fleet-core b82ab67, read 11-25): sender agent:<name> + sender_part, the Telegram id in meta / aliases
     expect(formatFull({ id: 15200, agent: 'epeius', chat: '1828173984', at: '2026-11-24T21:54:34+00:00', direction: 'out', sender: 'agent:epeius', sender_part: 'main', kind: 'text',
       body: 'b', status: 'ok', meta: { source: 'session-jsonl:reply', client_msg_id: '538' }, aliases: [{ client: 'telegram', scope: 'epeius', client_ref: '1828173984:538' }], attachments: [], events: [] }))
-      .toBe('11-24 21:54Z｜main｜#15200 tg:538\nb')
+      .toBe('epeius / 1828173984｜11-24 21:54Z｜main｜#15200 tg:538\nb')
     expect(formatFull({ id: 1, at: '2026-11-24T21:54:34Z', direction: 'out', sender: 'agent:epeius', sender_part: 'epeius.reflex.1', body: 'x', aliases: [{ client: 'telegram', client_ref: '1:77' }] }))
       .toBe('11-24 21:54Z｜epeius.reflex.1｜#1 tg:77\nx')
   })
