@@ -214,3 +214,36 @@ test('pull reports the outcome after Stop or rejection, independently of the inb
     expect(requests.at(-1)).toEqual(['POST', '/v1/members/pheme/controls/27/outcome', { outcome: applied ? 'applied' : 'not_applied' }])
   }
 })
+
+test('a failed Item lookup reports not_applied and releases the pull', async () => {
+  const outcomes: any[] = []
+  const controls = new MemberControls({
+    agent: 'pheme', owns: () => false, main: () => null, execute: async () => { throw Error('unexpected') },
+    req: async (m, path, body) => {
+      if (m === 'GET') throw Error('lookup failed')
+      outcomes.push([path, body])
+      return { status: 200, json: {} }
+    }, warn: () => {},
+  })
+  expect(await controls.pull('33')).toBe(true)
+  expect(outcomes).toEqual([['/v1/members/pheme/controls/33/outcome', { outcome: 'not_applied' }]])
+})
+
+test('a pending control expires even if the main is still busy and never executes on a later Stop', async () => {
+  const { controls, item, args, main, executed } = fixture()
+  await controls.call('verified', args)
+  const accepted = controls.accept({ ...item, expires_at: new Date(Date.now() + 40).toISOString() })
+  await Bun.sleep(80)
+  Object.assign(main, { turn: null, last: 't1', ready: true })
+  controls.statusRecord()
+  expect(await accepted).toBe(false)
+  expect(executed).toEqual([])
+})
+
+test('a control already expired when handed over cannot execute', async () => {
+  const { controls, item, args, main, executed } = fixture()
+  await controls.call('verified', args)
+  Object.assign(main, { turn: null, last: 't1', ready: true })
+  expect(await controls.accept({ ...item, expires_at: new Date(Date.now() - 1).toISOString() })).toBe(false)
+  expect(executed).toEqual([])
+})

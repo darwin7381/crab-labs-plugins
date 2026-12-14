@@ -16,7 +16,7 @@ export const SELF_CONTROL_TOOL = {
 
 type Main = { pid: number; sessionId: string; turn: string | null; last: string | null; ready: boolean }
 type Command = '/clear' | '/restart'
-type Control = Pick<InboxItem, 'id' | 'member' | 'from' | 'session_id' | 'kind' | 'payload' | 'state' | 'message_id' | 'action_id' | 'relay'>
+type Control = Pick<InboxItem, 'id' | 'member' | 'from' | 'session_id' | 'kind' | 'payload' | 'state' | 'message_id' | 'action_id' | 'relay' | 'created_at' | 'expires_at'>
 type Deps = {
   agent: string
   req: Req
@@ -33,7 +33,7 @@ const error = (text: string) => ({ text, isError: true })
  * Keep the claim while waiting for the matching final Stop, without blocking the rest of the inbox. */
 export class MemberControls {
   private requester?: Main & { command: Command; id?: string; confirmed: Promise<boolean> }
-  private pending?: { item: Control; main: Main; finish: (ok: boolean) => void }
+  private pending?: { item: Control; main: Main; expires: number; finish: (ok: boolean) => void }
   private latest?: { id: string; result: Promise<boolean> }
 
   constructor(private d: Deps) {}
@@ -74,9 +74,13 @@ export class MemberControls {
   // Legacy pull hands across only the id. Never accept a command from the loopback body.
   async pull(id: unknown): Promise<boolean> {
     if (typeof id !== 'string' || !/^[1-9]\d*$/.test(id)) return false
-    const r = await this.d.req('GET', '/v1/items/' + id).catch(() => null)
-    if (r?.status === 404) return true
-    if (r?.status !== 200 || r.json?.data?.id !== id) return false
+    if (this.latest?.id === id) return true
+    const r = await this.d.req('GET', '/v1/items/' + id, undefined, 3000).catch(() => null)
+    if (r?.status !== 200 || r.json?.data?.id !== id) {
+      this.d.warn('control #' + id + ' lookup failed, dropping it')
+      void this.reportPull(id, false)
+      return true
+    }
     if (r.json.data.state !== 'waiting') return true
     void this.accept(r.json.data).then(ok => this.reportPull(id, ok))
     return true
@@ -102,12 +106,21 @@ export class MemberControls {
     const by = this.requester
     if (by && !by.id && by.turn === item.payload.turn_id)
       return by.confirmed.then(ok => ok && this.requester === by && this.accept(item))
+    // Older Items can lack an explicit expiry. Never let a delayed Stop run an old command.
+    const expires = item.expires_at != null ? Date.parse(item.expires_at)
+      : (item.created_at ? Date.parse(item.created_at) : Date.now()) + 15 * 60_000
+    if (!(expires > Date.now())) return Promise.resolve(false)
     this.statusRecord()
     const main = this.d.main()
     if (!main || this.pending || !this.authorized(item, main) || (main.turn ?? main.last) !== item.payload.turn_id) return Promise.resolve(false)
     const { promise, resolve } = Promise.withResolvers<boolean>()
     this.latest = { id: item.id, result: promise }
-    this.pending = { item, main: { ...main }, finish: resolve }
+    const timer = setTimeout(() => {
+      if (this.pending?.item === item) this.pending = undefined
+      resolve(false)
+    }, expires - Date.now())
+    timer.unref()
+    this.pending = { item, main: { ...main }, expires, finish: ok => { clearTimeout(timer); resolve(ok) } }
     this.statusRecord()
     return promise
   }
@@ -115,10 +128,10 @@ export class MemberControls {
   statusRecord(): void {
     const waiting = this.pending
     if (!waiting) return
-    const { item, main, finish } = waiting
+    const { item, main, expires, finish } = waiting
     const turn = item.payload.turn_id
     const now = this.d.main()
-    if (!now || now.pid !== main.pid || now.sessionId !== main.sessionId || (now.turn ?? now.last) !== turn) {
+    if (Date.now() >= expires || !now || now.pid !== main.pid || now.sessionId !== main.sessionId || (now.turn ?? now.last) !== turn) {
       this.pending = undefined
       finish(false)
       return
@@ -128,7 +141,7 @@ export class MemberControls {
     // /clear can wait behind a person's command. Check the binding again immediately before typing.
     const current = (pid = main.pid, sessionId = main.sessionId) => {
       const live = this.d.main()
-      return !!live && live.ready && !live.turn && live.last === turn && pid === main.pid && sessionId === main.sessionId
+      return Date.now() < expires && !!live && live.ready && !live.turn && live.last === turn && pid === main.pid && sessionId === main.sessionId
         && live.pid === pid && live.sessionId === sessionId
     }
     void this.d.execute(item.payload.command, item.from, current).then(finish, e => {

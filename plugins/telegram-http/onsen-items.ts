@@ -3,7 +3,7 @@ import { contextMessageLine, isNonPersonKind, memberOfTg, type MemberKind } from
 
 export type InboxItem = {
   id: string; number: number; member: string; session_id: string | null; kind: string; from: string; from_kind?: MemberKind | null
-  state: string; reason: string | null; version: number; updated_at: string; not_before?: string | null
+  state: string; reason: string | null; version: number; updated_at: string; created_at?: string; expires_at?: string | null; not_before?: string | null
   deadline?: string | null; half_done?: boolean; relay?: string | null; refs: Array<{ kind: string; value: string }>
   message_id?: string | null; action_id?: string | null; call_id?: string | null; mail_id?: string | null
   events?: Array<{ kind: string; note: string }>; payload: Record<string, any>

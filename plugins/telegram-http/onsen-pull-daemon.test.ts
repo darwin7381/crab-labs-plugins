@@ -44,6 +44,7 @@ function put(recipient: string, sender: string, relay: string | null, kind: stri
   store.items.push({ recipient, seq, sender, relay, kind, payload, dedupe: key, acked: false, unverified, no_reply: topNoReply })
   return { to: recipient, seq, duplicate: false }
 }
+const controlOutcomes: any[] = []
 let onsenPort = 0, onsenSrv: ReturnType<typeof Bun.serve> | null = null
 function startOnsen(): void {
   onsenSrv = Bun.serve({ port: onsenPort, hostname: '127.0.0.1', idleTimeout: 30, async fetch(req) {
@@ -51,6 +52,10 @@ function startOnsen(): void {
     const caller = CALLER[String(req.headers.get('authorization') ?? '').replace(/^Bearer /, '')]
     if (!caller) return Response.json({ detail: 'auth' }, { status: 401 })
     const body: any = req.method === 'POST' ? await req.json() : undefined
+    if (path.endsWith('/outcome')) {
+      controlOutcomes.push({ path, body })
+      return Response.json({})
+    }
     if (path === '/send' && req.method === 'POST') {
       store.sends.push({ caller, ...body })
       if (typeof body?.payload?.text !== 'string' || !body.payload.text) return Response.json({ detail: 'payload.text is required' }, { status: 400 })
@@ -502,4 +507,15 @@ test('pull routes a cancellation into the main even though it owes no reply', as
   }
   expect(await until(() => !!row(), 5000)).toBe(true)
   expect(row().notif.params.meta).toMatchObject({ user: 'eve', no_reply: 'true', onsen_peer_id: 'cm' + (10000 + seq) })
+}, 10000)
+
+test('a missing item_id after rollback and an unavailable control daemon never strand the ACK', async () => {
+  // zed has no Telegram daemon to receive the control.
+  put('zed', 'zed', null, 'member_control', { command: '/restart', turn_id: 'old' })
+  put('zed', 'zed', null, 'member_control', { item_id: '39' })
+  const { seq } = put('zed', 'eve', null, 'peer_call', { text: 'after control', logged: true })
+  expect(await until(() => sndSeen.some(n => n.content === 'after control'), 4000)).toBe(true)
+  expect(await until(() => store.acked.get('zed') === seq, 2000)).toBe(true)
+  expect(snd.log()).toContain('member_control without item_id')
+  expect(controlOutcomes).toEqual([{ path: '/v1/members/zed/controls/39/outcome', body: { outcome: 'not_applied' } }])
 }, 10000)

@@ -4950,7 +4950,7 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
       asked: m => ownTmux && dutyOfficer ? dutyOfficer.openAskFor(ownTmux, m) : null, actionFor: m => openActionFor(m) }   // WO-176: actionFor
   }
   if (CONNECTOR && isControlEnabled()) memberControls = new MemberControls({
-    agent: ONSEN_AGENT, req: (m, p, b) => onsen.request(m, p, b),
+    agent: ONSEN_AGENT, req: (m, p, b, t) => onsen.request(m, p, b, t),
     owns: (sid, pid) => !!sid && streamLive(sid) && (Lanes.LANES_ON ? Lanes.isMainMcpSession(sid) : streams.owns(sid, pid)),
     main: () => {
       const main = registeredModelMain()
@@ -5458,7 +5458,7 @@ async function deliverInboundTaken(body: InboundBody, text: string, opRef: strin
  *  verified=false, and forged when the name is an identity that signs (dropped and filed, as on /inject). */
 async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
   // A page may omit the event history. Resolve the hand-over note before putting the row into M1.
-  if (row.session_id === 'main' && !row.events) {
+  if (row.session_id === 'main' && !row.events && row.kind !== 'control') {
     const r = await onsen!.request('GET', '/v1/items/' + encodeURIComponent(row.id))
     if (r?.status === 404) return
     if (r?.status !== 200) throw new Error('could not read item history for ' + row.id)
@@ -5544,25 +5544,44 @@ async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promi
  *  (A.2, Chiron 11:35Z): it stays pending in its place (never acked undelivered) and is tried again (once) every 30 s, while the items behind it go on */
 const PERSON_FORWARD_GAPS_MS = (process.env.ONSEN_PERSON_FORWARD_GAPS_MS ?? '1000,3000').split(',').map(x => Number(x.trim())).filter(n => Number.isFinite(n) && n >= 0)
 async function personPulled(it: PullItem, again = false): Promise<HandResult> {
+  const control = it.kind === 'member_control'
+  const id = it.payload?.item_id
+  if (control && (typeof id !== 'string' || !/^[1-9]\d*$/.test(id))) {
+    log('warn', `onsen inbox: dropping member_control without item_id (seq ${it.seq})`)
+    return 'undelivered'
+  }
   const key = itemKey(it)
   if (key && onsenInbox?.seen(key)) return 'duplicate'
   const port = Number(process.env.LANES_TG_PORT ?? 0)
   let why = port ? '' : 'LANES_TG_PORT is not set (no Telegram daemon to hand it to)'
-  for (let i = 0; port && i <= (again ? 0 : PERSON_FORWARD_GAPS_MS.length); i++) {
+  // A control gets one bounded handoff. A lost reply is ambiguous, so leave its outcome to the daemon or Onsen's expiry.
+  let rejected = !port
+  for (let i = 0; port && i <= (control || again ? 0 : PERSON_FORWARD_GAPS_MS.length); i++) {
     if (i) await new Promise(r => setTimeout(r, PERSON_FORWARD_GAPS_MS[i - 1]))
     let tok = ''
     try { tok = readFileSync(join(process.env.MCP_TOKEN_DIR ?? join(homedir(), '.claude', 'agent-inbox', 'mcp-tokens'), String(port)), 'utf8').trim() } catch {}
     try {
       const r = await fetch(`http://127.0.0.1:${port}/onsen/person`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-        body: JSON.stringify(it), signal: AbortSignal.timeout(60_000) })
+        body: JSON.stringify(it), signal: AbortSignal.timeout(control ? 5000 : 60_000) })
       const j = await r.json().catch(() => ({})) as Record<string, unknown>
       if (r.status === 200) {
         if (key) onsenInbox?.record(key)
         log('info', `onsen inbox: item ${it.seq} (${it.kind}) ${key ?? ''}: handed to the Telegram daemon (:${port}): ${j.duplicate ? 'already delivered' : j.dropped ? `not delivered there (${j.dropped})` : 'delivered'}`)
         return j.duplicate ? 'duplicate' : 'delivered'
       }
+      rejected = true
       why = `HTTP ${r.status}${j.error ? ` ${String(j.error).slice(0, 120)}` : ''}`
     } catch (e) { why = String(e instanceof Error ? e.message : e).slice(0, 120) }
+  }
+  if (control) {
+    log('warn', `onsen inbox: member_control #${id} not accepted (${why})`)
+    if (rejected && onsenReq) {
+      const path = '/v1/members/' + encodeURIComponent(INBOX_SELF) + '/controls/' + id + '/outcome'
+      void onsenReq('POST', path, { outcome: 'not_applied' }).catch(() => null).then(r => {
+        if (r?.status !== 200) log('warn', `onsen inbox: control #${id} could not report not_applied`)
+      })
+    }
+    return 'undelivered'
   }
   log('warn', `onsen inbox: item ${it.seq} (${it.kind}) not taken by the Telegram daemon (${why}): kept, handed on again`)
   return 'later'
