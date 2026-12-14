@@ -134,6 +134,7 @@ type ResultLine = ItemResultLine | CallStateLine
 type UnreceiptedSchedule = Pick<ItemReport, 'item_id' | 'resultFor'> & { mainSession?: string }
 type PendingResult = {
   peer?: PeerResult
+  peerNotice?: string
   receipt?: ResultLine; completion?: ItemReport; putStatus?: 200 | 404; released?: true
   noReceipt?: UnreceiptedSchedule
   refused?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
@@ -436,7 +437,11 @@ export type OnsenConfig = {
   roamer?: boolean
   mailbox?: BtccCall
   canSync?: () => boolean
-  peerResults?: { handoff: PeerResultHandoff; resolve: (to: string, ref: string, at: string) => CallReply | null }
+  peerResults?: {
+    handoff: PeerResultHandoff
+    resolve: (to: string, ref: string, at: string) => CallReply | null
+    notify: (id: string, text: string) => boolean
+  }
   takingItems?: () => boolean
   /** false (ONSEN_RECORD=0): nothing is recorded or synced; chat_history still asks Onsen */
   record: boolean
@@ -683,7 +688,18 @@ export class OnsenClient {
       const path = join(dir, encodeURIComponent(key) + '.json')
       writeResultFile(path, { peer, error: outcome.error, status: outcome.refusal.status })
       this.cfg.log('error', `onsen: peer result for ${peer.to} refused (${outcome.error}), saved to ${path}`)
+      if (facts.if_no_newer_from != null) {
+        // Once refused, only the notice may be retried. Keep its stable handoff key across a restart.
+        const ref = reply_to ? `（回覆 ${reply_to}）` : ''
+        this.scheduled[key] = { peerNotice: `本機待送佇列給 ${peer.to} 的回覆${ref}未送出，已停止重送（${outcome.error}）。${outcome.inFlight ?? ''}` }
+        this.saveScheduled()
+      }
     }
+    this.finishPeerResult(key)
+  }
+  private finishPeerResult(key: string): void {
+    const notice = this.scheduled[key]?.peerNotice
+    if (notice && !this.cfg.peerResults?.notify(key, notice)) return
     delete this.scheduled[key]
     this.scheduledRetry.delete(key)
     this.saveScheduled()
@@ -691,6 +707,7 @@ export class OnsenClient {
   private async syncScheduled(claim: string, force: boolean): Promise<void> {
     const entry = this.scheduled[claim]
     if (!entry) return
+    if (entry.peerNotice) return this.finishPeerResult(claim)
     if (entry.peer) {
       if (force || Date.now() >= (this.scheduledRetry.get(claim) ?? 0)) await this.syncPeerResult(claim, entry.peer)
       return
@@ -1323,7 +1340,7 @@ export class OnsenClient {
     const jobs = new Map<string, Promise<void>>()
     const startPending = () => {
       for (const [key, entry] of Object.entries(this.scheduled)) {
-        if (!(entry.peer || enabled && (entry.receipt || entry.completion)) || jobs.has(key)) continue
+        if (!(entry.peer || entry.peerNotice || enabled && (entry.receipt || entry.completion)) || jobs.has(key)) continue
         if (entry.archived && !entry.completion) {
           this.closeMissingClaim(entry)
           if (!entry.completion) continue
@@ -1356,7 +1373,7 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.peer || entry.completion || (entry.receipt && !entry.archived))
+    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.peer || entry.peerNotice || entry.completion || (entry.receipt && !entry.archived))
     active.push(...Object.entries(this.deferredResults()).filter(([, entry]) => pendingLegacyResult(entry)))
     const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
     try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }

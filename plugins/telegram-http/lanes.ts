@@ -7031,18 +7031,23 @@ function oweMain(id: string, kind: ItemKind, notif: Notif, o: { cls: EvClass; fr
   return item
 }
 
-/** Main-only, with no peer thread or reply obligation. A crash after enqueue
- * but before the watch outbox write must not create a second item. Keep the
- * private payload separate from queue previews, summaries and status facts. */
-export function deliverWatchNotice(id: string, text: string): boolean {
+/** Main-only, with no peer thread or reply obligation. Deduplicate by the
+ * outbox key and keep private text out of previews, summaries and status. */
+function deliverPrivateNotice(event: string, label: string, text: string): boolean {
   if (D?.role !== 'tg' || !main || !events) return false
-  const event = 'watch-keep-' + id
   if (events.get(event) && main.items(r => r.event === event).length) return true
-  const label = 'watch_keep'
   const meta = { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: label, no_reply: 'true' }
   oweMain(event, 'carry', { method: 'notifications/claude/channel', params: { content: label, meta } },
-    { cls: 'followup', from: 'lanes', text: label, fields: { watch_result: text } })
+    { cls: 'followup', from: 'lanes', text: label, fields: { private_text: text } })
   return true
+}
+
+export function deliverWatchNotice(id: string, text: string): boolean {
+  return deliverPrivateNotice('watch-keep-' + id, 'watch_keep', text)
+}
+
+export function deliverPeerFailure(id: string, text: string): boolean {
+  return deliverPrivateNotice('peer-failed-' + id, 'peer_delivery_failed', text)
 }
 
 /** The queued M1 message owns the deduplication keys. Its single journal write also survives a restart before the stream opens. */

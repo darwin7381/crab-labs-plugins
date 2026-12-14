@@ -17,22 +17,30 @@ function fixture(permanent = false, reserved = false) {
     payload: { text: 'answer', no_reply: true }, facts: { no_reply: true } }
   const key = peerResultKey('24', 'cl-one')
   let lookups = 0, ready = false, available = false
-  const writes: any[] = []
+  const writes: any[] = [], notices: string[] = []
+  let connected = false
   const start = () => new OnsenClient({ dir, base: 'http://127.0.0.1/api/onsen', agent: 'adam', log: () => {}, record: false,
-    credential: () => 'test-member', canSync: () => ready, peerResults: { handoff, resolve(to, ref, at) {
+    credential: () => 'test-member', canSync: () => ready, peerResults: { handoff, notify(_key, text) {
+      if (connected) notices.push(text)
+      return connected
+    }, resolve(to, ref, at) {
       lookups++
       expect([to, ref, at]).toEqual([receipt.to, receipt.ref, receipt.at])
       if (!available) throw new Error('history temporarily unavailable')
       return ref === '712' ? { call: '37', reply_to: ref, result: { at, idem: key, ...(reserved && { reserved: true as const }) } } : { reply_to: ref }
     } }, fetch: (async (_url, init) => {
       writes.push(JSON.parse(String(init?.body)))
+      if (writes.at(-1).if_no_newer_from) {
+        const newer = { id: 'cm52', at: receipt.at, preview: 'hold the release' }
+        return Response.json({ detail: { code: 'newer_from', newer_from: [newer], in_flight: [newer] } }, { status: 409 })
+      }
       if (permanent) return Response.json({ detail: 'unknown ref' }, { status: 400 })
       // Core committed the write but the daemon did not receive its acknowledgement.
       if (writes.length === 1) return Response.json({ detail: 'connection lost' }, { status: 503 })
       return Response.json({ results: [{ to: receipt.to, seq: 3, duplicate: true }] })
     }) as typeof fetch })
   const read = () => JSON.parse(readFileSync(join(dir, 'scheduled-results.json'), 'utf8'))
-  return { dir, handoff, receipt, key, start, writes, read, lookups: () => lookups,
+  return { dir, handoff, receipt, key, start, writes, read, notices, connect: () => { connected = true }, lookups: () => lookups,
     recover: () => { available = true }, confirm: () => { ready = true } }
 }
 
@@ -88,6 +96,27 @@ test('a permanently refused handoff is archived and a restart does not resend it
   expect(JSON.parse(readFileSync(join(rejected, readdirSync(rejected)[0]!), 'utf8'))).toMatchObject({
     peer: { dedupe: f.receipt.dedupe }, status: 400, error: 'HTTP 400 unknown ref',
   })
+})
+
+test('a guarded refusal retries only the private notice until main accepts it, even after a restart', async () => {
+  const f = fixture()
+  f.receipt.facts = { if_no_newer_from: 'cm51', seen_ids: ['cm51'] }
+  f.handoff.put(f.receipt)
+  f.recover()
+  f.confirm()
+  await f.start().syncNow(true)
+  expect(f.writes[0]).toMatchObject({ if_no_newer_from: 'cm51', seen_ids: ['cm51'], refs: { call: '37' } })
+  expect(f.notices).toEqual([])
+  expect(Object.values(f.read())[0]).toHaveProperty('peerNotice')
+  f.connect()
+  const client = f.start()
+  await Promise.all([client.syncNow(true), client.syncNow(true)])
+  await f.start().syncNow(true)
+  expect(f.writes).toHaveLength(1)
+  expect(f.notices).toHaveLength(1)
+  expect(f.notices[0]).toMatch(/atlas.*712.*未送出.*if_no_newer_from/)
+  expect(f.notices[0].match(/#cm52.*hold the release/g)).toHaveLength(1)
+  expect(f.read()).toEqual({})
 })
 
 test('two handoffs for one held Call keep independent submission keys through retry', async () => {

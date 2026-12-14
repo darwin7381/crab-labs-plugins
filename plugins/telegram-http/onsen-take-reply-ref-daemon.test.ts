@@ -255,6 +255,16 @@ test('the paired main consults TG with inbox lanes off; an unavailable lookup su
     const pending = readdirSync(dir).map(f => JSON.parse(readFileSync(join(dir, f), 'utf8')))
     expect(pending).toHaveLength(3)
     for (const record of pending) expect(record).toMatchObject({ ref: '12601', to: 'chiron', payload: { text: 'main result' } })
+    const guarded = await sdk.callTool({ name: 'send_to_agent', arguments: {
+      line: 'call', to: 'chiron', reply_to: '12601', text: 'guarded result', if_no_newer_from: 'cm51',
+    } })
+    expect(guarded.isError).not.toBe(true)
+    const note = (guarded.content as any[])[0].text
+    expect(note).toContain('已落盤')
+    expect(note).toContain('if_no_newer_from')
+    expect(note).not.toContain('自動重送')
+    const saved = readdirSync(dir).map(f => JSON.parse(readFileSync(join(dir, f), 'utf8')))
+    expect(saved.find(r => r.payload.text === 'guarded result').facts.if_no_newer_from).toBe('cm51')
     renameSync(dir, dir + '-saved')
     writeFileSync(dir, 'unwritable queue directory')
     const r = await send()

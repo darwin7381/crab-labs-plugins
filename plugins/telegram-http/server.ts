@@ -432,7 +432,8 @@ let takeMode: TakeMode | undefined
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fetch: fleetFetch, fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
   dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER,
   ...(!ROAMER && Number(process.env.LANES_INBOX_PORT) > 0 && {
-    peerResults: { handoff: peerHandoff(ONSEN_AGENT), resolve: (to, ref, at) => Lanes.savedMainCall(to, ref, at, STATE_DIR) },
+    peerResults: { handoff: peerHandoff(ONSEN_AGENT), resolve: (to, ref, at) => Lanes.savedMainCall(to, ref, at, STATE_DIR),
+      notify: Lanes.deliverPeerFailure },
   }),
   mailbox: (method, path) => btccMail(method, path, undefined, false, undefined, undefined, () => readCredentialFile(telegramMeshFile)),
   canSync: ONSEN_TAKE_ON ? () => takeMode?.canReceive === true : undefined, takingItems: () => ONSEN_TAKE_ON, record: Onsen.recordFor(process.env, ONSEN_AGENT),
@@ -2875,7 +2876,10 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
       try {
         peerHandoff(INBOX_SELF).put({ to: target, ref, at: extra.result.at, dedupe: onsenKey, payload, facts,
           ...(extra.call && { decision: { call: extra.call, reply_to: ref, idem: onsenKey } }) })
-        return `queued in the local result outbox for ${target}. 已落盤，會自動重送。`
+        const note = facts.if_no_newer_from != null
+          ? '已落盤，尚未確認送達。送出前會檢查 if_no_newer_from，若對方有新訊息會停止送出並通知主線。'
+          : '已落盤，會自動重送。'
+        return `queued in the local result outbox for ${target}. ${note}`
       } catch (e) {
         log('error', `could not persist peer reply for ${target}: ${e}`)
         return `send to ${target} FAILED — 待送佇列寫入失敗，請重送。`
