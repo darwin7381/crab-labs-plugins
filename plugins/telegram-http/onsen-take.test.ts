@@ -730,10 +730,15 @@ test.each(['PostToolUse', 'Stop'])('settled 59: a row pulled at %s carries the l
   const got = await r.hook(boundary, { ...turn, phase: 'check' })
   expect((got.additionalContext ?? got.block)!.split(r.line)).toHaveLength(2)
   r.enqueue(r.f.add('also-during-task')); await r.sync()
+  // If the resume lookup is still running, syncNow only requests another pass.
+  // The next pull needs the first row's in_session report to clear.
+  await until(() => !r.claims.blocked())
+  expect(r.outcomes('during-task')).toEqual(['in_session'])
   const more = await r.hook('PostToolUse', turn)
   expect(more.additionalContext).toContain('also-during-task')
   expect(more.additionalContext).not.toContain(r.line)
   await r.hook('Stop', { ...turn, phase: 'final' }); await r.sync()
+  await until(() => r.resume.state === 'cancelled')
   expect(r.resume.reason).toBe('withdrawn')
 })
 
