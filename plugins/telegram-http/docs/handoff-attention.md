@@ -23,7 +23,7 @@ Use the same `peer` and `key` for sources describing one object. For example, an
 
 The sender can supply the peer identity. Without an explicit key the connector uses a ticket, mail, incident or Onsen Item identifier when present. A lane thread alone never identifies an object. Missing peer or object information keeps the sources separate. Peer names are case insensitive and keys are case sensitive.
 
-Sources waiting together within **5 minutes of the first source** appear as one item only when their peer, object, selected urgency and current urgency agree. The journal keeps each event ID, receipt, claim and Joey check. A correction keeps the handoff label and gets its own delivery and report duty. In take mode the delivery waits for the self Item receipt and uses its own claim. A downgrade to 1.59.56 can deliver the queued correction immediately with its duty while that receipt is outstanding.
+Sources waiting together within **5 minutes of the first source** appear as one item only when their peer, object, selected urgency and current urgency agree. The journal keeps each event ID, receipt, claim and Joey check. A correction keeps the handoff label and gets its own delivery and report duty. In take mode the delivery waits for the self Item receipt and uses its own claim. A downgrade to 1.59.56 can deliver the queued correction immediately with its duty while that receipt is outstanding. If the old daemon later receives the server copy, the copy asks the main to skip a report it already sent and opens no additional Joey duty.
 
 ## When a report is late
 

@@ -186,10 +186,9 @@ that took in nothing the owed hold asked nothing, mark_no_reply marked nothing, 
    question `openObs` asks of a lane): a `joey` line, a peer's `answer` or a `receipt`, `handed` to it (Joey's own message to the main, a hand-over,
    including the give-up hand-over's 「由你回報 Joey 一次」, a peer's message the router gave the main), or `open` where the main owns the obligation or the
    event (an answer the router promised in its name). Not `met`, `requested`, `dropped` or `merged`; a `commitment` (the main's own promise for later) is
-   no turn's. If any, and this prompt is not already the gen's `owed_hold`: `block` 「這一輪還欠事沒交代，先不要結束：<who>「<first words>」：回 Joey 一句、回
-   eve、排程 run N 的回執；…」, and the gen records `owed_hold` and `owed_events`. One hold per turn: the next Stop of the same turn goes on to step 3, and
-   what is still owed stays open on its event. Code, no model call; it is the rule the lane stop applies to a lane. 2a936a7 asked Joey lines only: a peer
-   handed to the main was never asked about (gap 9).
+   no turn's. When work is still owed, the daemon may hold the prompt once and list the open reports, answers and scheduler receipts.
+   The gen records `owed_hold` and `owed_events`. If this prompt already had that hold or `stop_hook_active` is set, the daemon skips the hold.
+   Unpaid obligations stay open. Step 1 can still deliver new work.
 3. The aids' facts: `items` (the turn's bound items but the digest), `outputs` (its reply / send_to_agent calls), `turn`, `proposals`, `curator`.
    main-hook.py then runs the memory gate and the answered gate, which keeps its own narrow question (a turn of two or more messages).
    002w (G, gap 19): the Telegram reply tool is the main's: main-hook.py denies a subagent's PreToolUse of `…__reply` (the subagent returns its result
@@ -350,11 +349,17 @@ The one rule: a lane's outbound call asks to meet an obligation of its event.
 - Meeting an open one is accepted (`requested`), and it is `met` on the delivery result. Raising one (line → decision, or a line with another outcome) is accepted.
 - Repeating a met or requested one is refused, and the refusal names what is still open.
 - **One hand-over transition** (`events.handOver`, used by handoff_main, the exit rule and the thread stop alike): one `main` obligation opens and
-  every lane obligation still owed (`joey`, `peer`, `receipt`) moves to `handed`. An event already handed keeps its hand-over (no second item).
+  every lane obligation still owed (`joey`, `peer`, `receipt`) moves to `handed`. An event already handed keeps its hand-over.
   handoff_main hands the request itself (`request`, 002y X-3): a peer answer the lane's own reply_agent already met becomes that reply's `message` and
   a new answer to that peer is handed.
   Every hand-over tells the main 「處理完由你回報 Joey 一次」, so an event with no Joey obligation at all (a high-frequency routine, a task) gets one
   here: a `joey` line, `handed` (002q, T6-R: the main's report after a give-up hand-over met nothing and was on no event).
+- **Corrections** retain the handoff label. Each has a separate `handoff-correction:` event linked by `correction_of`, a delivery, a `main` obligation
+  and a handed Joey line. Extra mail cards on the same event also have individual `item` pointers. The reader still accepts the earlier preview
+  format's `earlier` array. In take mode the queued correction has `pending_correction` until the durable receipt identifies its self Item or
+  a permanent rejection releases it for local delivery. A 1.59.56 reader can deliver before that receipt and still ask for the report.
+- **Incoming answers** consume a verified outbound request once. Replaying the same receipt is safe. The next message in the same thread
+  must qualify independently. A plain answer can remove the need to answer the peer while keeping the Joey line handed.
 - **The main's Telegram replies** are requests against the events whose items are bound to its running turn (M1: prompt → items → events). A
   reply's events are the quoted message's event when it quotes an item of the turn (`reply_to` = its message id), else **every** event of the turn
   whose Joey line is still owed (handed or open, or a ring nobody rang), hand-overs and Joey's own messages alike (002q, T7-R: one line answered
@@ -406,13 +411,16 @@ it, Joey's messages steered into it) go to the main by the one hand-over transit
 rings (`rang`). Handing the event to the main, by `handoff_main` or by the exit rule, does not take the ring away from the router. Every later line
 about the event goes out silent: a lane line (tier rule `+rang-at-due`) and the main's report in a turn bound to it (`+rang`).
 
-**The due sweep** runs every second. It acts on open obligations past `due_at`:
-- a critical line: the router rings once (`rang`), unless a line that rang reached Joey first;
-- a hand-over, a promised answer, an answer handed to the main (002w), a commitment: Joey is told once (`told`).
+**The due sweep** checks outstanding obligations every second. Critical lines ring once (`rang`). A due handoff, promised answer,
+answer handed to the main or commitment has a one-time notice (`told`).
 
-A `main` obligation is due 300 s after the hand-over (`LANES_HANDOFF_FALLBACK_MS`). The sweep acts only on the `due_at` an obligation got when it was
-created: nothing rewrites it, so a main that is away makes nothing due early (what was given to it waits; the wall or stuck notice told Joey once),
-and Joey's own messages to the main have no `due_at` at all.
+In pull mode, urgent handoffs have a 300-second fallback interval (`LANES_HANDOFF_FALLBACK_MS`). A routine handoff adds the initial idle
+batch delay. The sweep waits while the routine delivery is queued for Stop or its batch, and while the main has the offer or is working on it.
+In take mode, Onsen manages the Item deadline. Joey's own messages to the main have no `due_at`.
+
+In either mode, if final Stop completes a handoff delivery with an unpaid Joey line, the connector can mark the line `local_reminder` and set
+`due_at` one fallback interval ahead. It checks that the delivery is still done before sending. Failed sends keep the line owed for the next
+interval. See [handoff timing and report retries](handoff-attention.md#when-a-report-is-late).
 
 WO-201 (point 5; inventory L18): while the main cannot act (its M2 record `walled` or no live gen, or the status record's member `walled` or `offline`),
 a `main` obligation's push (`handoff-due`, and a card's `card-due`) is not made: the wall's entry notice already told Joey that the main's items are kept
