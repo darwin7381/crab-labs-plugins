@@ -9992,11 +9992,21 @@ export async function lanesCommand(text: string, who: string): Promise<string> {
 // that; a digest item that goes back to queued (its turn failed) shows nothing yet.
 function digestInfo(mailbox?: MailboxView): { text: string; fields: Record<string, unknown> } | null {
   const shown: Record<string, number> = {}
-  for (const r of main.items(r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound')))
+  const g = main.currentGen()
+  const proposals = new Set<string>()
+  const batch = mailbox?.cards.length ? textKey('mailbox', JSON.stringify(mailbox.lines)) : undefined
+  for (const r of main.items(r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound'))) {
     for (const [id, v] of Object.entries((r.events ?? {}) as Record<string, number>)) shown[id] = Math.max(Number(shown[id]) || 0, Number(v) || 0)
+    // Standing reminders can repeat on the next prompt. Use the receipt for the actual delivery
+    // (including a channel offer), never a speculative rendering or a failed offer.
+    if (g?.state === 'in_turn' && g.prompt_id && r.gen === g.id && r.prompt_id === g.prompt_id) {
+      for (const id of r.proposals ?? []) proposals.add(id)
+      if (batch && r.mailbox_batch === batch) mailbox = undefined
+    }
+  }
   const changed = events.rows(e => inViews(e) && !(e.stopped_delivery && shown[e.id]) &&
     e.version > Math.max(Number(shown[e.id]) || 0, Number(e.main_seen) || 0))   // main_seen: what the main changed itself
-  const standing = standingLines()
+  const standing = standingLines(proposals)
   const box = mailbox?.lines ?? []
   if (!changed.length && !standing.proposals.length && !mailbox?.cards.length) return null    // a hold or mailbox read error rides only with actual news
   const long = boundaryLong()                                                     // WO-125 (A.4): rides like a hold, never news alone
@@ -10005,7 +10015,8 @@ function digestInfo(mailbox?: MailboxView): { text: string; fields: Record<strin
   routeRow({ event: `digest-${Date.now()}`, source: 'ledger', rule: 'digest', target: 'main', note: `${changed.length} event(s)` })
   logos('lane.digest', { items: d.items, events: changed.length, text: d.text })
   return { text: d.text, fields: { events: Object.fromEntries(changed.map(e => [e.id, e.version])), items: d.items,
-    proposals: proposalsOf(p => p.joey && !p.decision).map(({ p }) => p.id),   // 002v: the standing Joey proposals it carried (the memory gate's `shown`)
+    ...(mailbox && batch ? { mailbox_batch: batch } : {}),
+    proposals: proposalsOf(p => p.joey && !p.decision && !proposals.has(p.id)).map(({ p }) => p.id),   // 002v: the standing Joey proposals it carried (the memory gate's `shown`)
     ...(long ? { boundary_card: long.hash } : {}),                              // WO-125 (A.4): this boundary.md's reminder (told once a digest carrying it reached the main)
     ...(batchWakeOn() ? { cards: mailbox?.cards ?? [] } : {}) } }          // WO-137 甲 (item 2): the cards it lists (told once it reached the main: cardsTold)
 }
@@ -10020,8 +10031,8 @@ function boundaryLong(): { hash: string; lines: number } | null {
   return { hash: b.hash, lines: b.lines }
 }
 /** the lines every view carries while they last: open Joey memory proposals (002k D1) and active peer holds */
-function standingLines(): { proposals: string[]; holds: string[] } {
-  return { proposals: proposalsOf(p => p.joey && !p.decision).map(({ e, p }) => { const w = proposalWords(e, p, true)
+function standingLines(shown?: Set<string>): { proposals: string[]; holds: string[] } {
+  return { proposals: proposalsOf(p => p.joey && !p.decision && !shown?.has(p.id)).map(({ e, p }) => { const w = proposalWords(e, p, true)
     return `• ${stamp(p.at)}｜${laneLabelOf(p.lane)}｜記憶提案 ${p.id}｜還沒決定（Joey 說的話）；需主線：用 memory_decide 決定：${clip(stripReview(p.text), 200)}${w ? `｜${w}` : ''}` }),
     holds: holdLines() }
 }

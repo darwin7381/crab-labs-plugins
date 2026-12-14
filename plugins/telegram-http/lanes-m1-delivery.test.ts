@@ -343,6 +343,45 @@ test('another Stop hook blocks the turn: the continued turn ends done exactly on
   await kill(g)
 })
 
+test('a standing digest rides once per turn, including the initial offer, without swallowing new batches', async () => {
+  const g = await startMain()
+  const p = P()
+  let title = '第一批'
+  L.__setMailWaiting(async () => ({ ok: true, items: [{ id: 773, title }] }))
+  const E = L.__events()
+  E.open('digest-once', { class: 'joey', owner: 'adam.worker.1', text: '記住', obligations: [] })
+  E.push('digest-once', 'proposals', { id: 'mp-once', text: '週二', joey: true, at: new Date().toISOString(), lane: 'adam.worker.1' })
+  try {
+    const offer = async (text: string) => {
+      const id = await joey(text)
+      for (let i = 0; i < 100 && state(id) !== 'offered'; i++) await sleep(10)
+      expect(state(id)).toBe('offered')
+    }
+    await offer('第一則')
+    const o = offers.at(-1)!.notif.params
+    expect(o.content).toContain('第一批')
+    expect(o.content).toContain('mp-once')
+    await hook(g, 'UserPromptSubmit', { prompt_id: p, dids: [o.meta.did] })
+    const more = async () => {
+      await joey('追加')
+      return (await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Read' })).additionalContext!
+    }
+    expect(await more()).not.toContain('〔車道摘要｜')
+    title = '更新的決定卡'
+    const fresh = await more()
+    expect(fresh).toContain(title)
+    expect(fresh).not.toContain('mp-once')
+    expect(await more()).not.toContain('〔車道摘要｜')
+    await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
+    await offer('下一輪')
+    expect(offers.at(-1)!.notif.params.content).toContain('mp-once')
+    expect(offers.at(-1)!.notif.params.content).toContain(title)
+    const n = P()
+    await hook(g, 'UserPromptSubmit', { prompt_id: n, dids: [offers.at(-1)!.notif.params.meta.did] })
+    await hook(g, 'Stop', { prompt_id: n, phase: 'final' })
+  } finally { L.__setMailWaiting(null); await kill(g) }
+})
+
 test('a daemon restart folds the journal: a queued item is offered once, an item already offered is not offered again', async () => {
   const g = await startMain()
   const a = await joey('重啟前的第一則'), b = await joey('重啟前的第二則')
