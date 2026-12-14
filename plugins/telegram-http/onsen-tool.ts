@@ -5,14 +5,14 @@ export const HISTORY_ID_HINT = '標籤上的 message_id 用純數字或 tg:N，�
 
 export const CHAT_HISTORY_TOOL = {
   name: 'chat_history',
-  description: `查之前講過什麼：你和 Joey 在這裡的每一則問答（他說的、你回的、分身推的）都在 Onsen。不帶參數是最新 20 則。用 since／until 選時間，from 或 direction 選誰說的，q 搜內容，id 取某一則全文（${HISTORY_ID_HINT}）。用 ids 或 id_range 選多則，full=true 看全文，export=md 匯出 Markdown。主管或稽核可用 agent 指定多位成員或用 scope=subordinates 查下屬。Codex 或腳本用 \`onsen-history\`，參數同名加 --，加 --json 給程式讀。這裡只有講過的話；你做了什麼（工具呼叫、改了哪些檔、指令的輸出）不在這裡，在 session 紀錄（~/.claude/projects/<工作區>/<session 編號>.jsonl）。先查這裡，查不到才去翻 session 紀錄。不用請 Joey 再貼一次。`,
+  description: `查之前講過什麼：你和 Joey 在這裡的每一則問答（他說的、你回的、分身推的）都在 Onsen。不帶參數是最新 20 則。用 since／until 選時間，from 或 direction 選誰說的，q 搜內容（| 表示任一詞，% 和 _ 按字面比對，空白回 400），id 取某一則全文（${HISTORY_ID_HINT}）。用 ids 或 id_range 選多則，full=true 看全文，export=md 匯出 Markdown。主管或稽核可用 agent 指定多位成員或用 scope=subordinates 查下屬。Codex 或腳本用 \`onsen-history\`，參數同名加 --，加 --json 給程式讀。這裡只有講過的話；你做了什麼（工具呼叫、改了哪些檔、指令的輸出）不在這裡，在 session 紀錄（~/.claude/projects/<工作區>/<session 編號>.jsonl）。先查這裡，查不到才去翻 session 紀錄。不用請 Joey 再貼一次。`,
   inputSchema: {
     type: 'object',
     properties: {
       limit: { type: 'integer', minimum: 1, maximum: 200, description: '幾則（預設 20，指定 ids 或 id_range 時預設 200，最多 200）' },
       since: { type: 'string', description: '從什麼時候起：ISO 時間，或往回算的相對時間（30m、2h、3d）' },
       until: { type: 'string', description: '到什麼時候：ISO 時間或相對時間' },
-      q: { type: 'string', description: '搜內容，用 | 分隔多個詞，符合任一詞即可，例如 平均價|區間' },
+      q: { type: 'string', description: '用 | 分隔多個詞，符合任一詞即可，例如 平均價|區間。% 和 _ 按字面比對，空白回 400' },
       id: { type: 'string', description: '3114 或 tg:3114 查指定聊天的 message_id，#47192 查 Onsen 編號（也接受 onsen:N、form-N）' },
       chat: { type: 'string', description: '哪個聊天（標籤上的 chat_id）；不填 = 你和 Joey 的私訊' },
       agent: { type: 'string', description: '要查詢的成員代號，可用逗號分隔，例如 kot,sandwich-duke。每一位都要有權限' },
@@ -58,6 +58,7 @@ export function historyParamError(args: HistoryArgs): string | undefined {
     const issues = unknown.map(name => `${JSON.stringify(name)} 不是參數，${historyParamHint(name)}`)
     return `${issues.join('，')}（本次未查詢，chat_history 可用參數為 ${historyParams.join('、')}）。`
   }
+  if (args.q != null && !String(args.q).split('|').some(term => term.trim())) return 'q 請提供搜尋文字，不能留空。'
   if (args.scope != null && args.agent != null) return 'scope 和 agent 請擇一。'
   if ([args.id, args.ids, args.id_range].filter(v => v != null).length > 1) return 'id、ids、id_range 請擇一。'
   for (const k of ['direction', 'scope', 'export'] as const) {

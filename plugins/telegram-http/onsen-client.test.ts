@@ -51,14 +51,16 @@ function fakeOnsen() {
     }
     const readError = readErrors.get(path)
     if (readError != null) return json(readError, {})
+    if (path === '/me') return json(200, { name: AGENT, history_search: true })
     if (path.startsWith('/messages?')) {
       const rows = [...store.values()].filter(r => r.agent === url.searchParams.get('agent'))
+        .filter(r => !url.searchParams.get('id') || '#' + r.id === url.searchParams.get('id'))
         .filter(r => !url.searchParams.get('before') || r.id < Number(url.searchParams.get('before')))
         .filter(r => !url.searchParams.get('chat') || r.chat === url.searchParams.get('chat'))
         .filter(r => !url.searchParams.get('q') || r.body.includes(url.searchParams.get('q')!))
         .sort((a, b) => b.id - a.id)
       const lim = Number(url.searchParams.get('limit') ?? 20)
-      return json(200, { messages: rows.slice(0, lim).map(r => ({ id: r.id, at: r.sent_at, direction: r.direction, sender: r.direction === 'in' && r.sender === `tg:${JOEY}` ? 'joey' : r.sender,
+      return json(200, { size_cut: 0, messages: rows.slice(0, lim).map(r => ({ agent: r.agent, id: r.id, at: r.sent_at, direction: r.direction, sender: r.direction === 'in' && r.sender === `tg:${JOEY}` ? 'joey' : r.sender,
         kind: r.kind, body: r.body.length > 300 ? r.body.slice(0, 300) : r.body, truncated: r.body.length > 300, edited: false, client_msg_id: r.client_msg_id ?? null,
         reply_to_client_msg_id: r.reply_to_client_msg_id ?? null, status: r.status, backfilled: false, chat: r.chat })), total: rows.length })
     }
@@ -66,7 +68,7 @@ function fakeOnsen() {
     if (one) {
       const member = url.searchParams.get('agent')
       const r = [...store.values()].find(x => x.id === Number(one[1]) && (!member || member === x.agent))
-      return r ? json(200, { ...r, at: r.sent_at, events: [...events.values()].filter(e => e.target_client_msg_id === r.client_msg_id && e.chat === r.chat) }) : json(404, { error: 'not found' })
+      return r ? json(200, { ...r, deleted: false, at: r.sent_at, events: [...events.values()].filter(e => e.target_client_msg_id === r.client_msg_id && e.chat === r.chat) }) : json(404, { error: 'not found' })
     }
     const alias = /^\/alias\/telegram\/([^/]+)\/([^/]+)\/(\d+)$/.exec(path)
     if (alias) {
@@ -346,7 +348,8 @@ describe('chat_history', () => {
     for (const id of ['tg:123', '#2', 'onsen:2', 'form-2']) expect(await c.callChatHistoryTool({ agent: member, id })).toEndWith(member)
     expect(on.calls.some(r => r.path === `/alias/telegram/${member}/${JOEY}/123`)).toBe(true)
     expect(await c.callChatHistoryTool({ agent: member, id: '#1' })).toContain('找不到')
-    expect(on.calls.at(-1)?.path).toBe('/messages/1?agent=worker')
+    expect(on.calls.at(-1)?.path).toBe('/messages?agent=worker&limit=1&id=%231')
+    expect(on.calls.some(r => r.path === '/messages/1?agent=worker')).toBe(false)
     expect(on.calls.at(-1)?.headers.authorization).toBe(`Bearer ${CRED}`)
   })
 
@@ -354,7 +357,7 @@ describe('chat_history', () => {
     const on = fakeOnsen(), c = client(tmp(), on.f), agent = 'worker'
     c.recordMessage(inboundItem(AGENT, tgMsg(123, 'local only'), 'local only'))
     const deny = '你不是 worker 的主管或稽核，讀不到它的對話。'
-    const paths = [`/messages?agent=worker&limit=20&chat=${JOEY}`, `/alias/telegram/worker/${JOEY}/123`, '/messages/1?agent=worker']
+    const paths = [`/messages?agent=worker&limit=20&chat=${JOEY}`, `/alias/telegram/worker/${JOEY}/123`, '/messages?agent=worker&limit=1&id=%231']
     for (const path of paths) on.readErrors.set(path, 403)
     for (const id of [undefined, 'tg:123', '#1']) expect(await c.callChatHistoryTool({ agent, id })).toBe(deny)
     on.st.down = true
@@ -377,7 +380,7 @@ describe('chat_history', () => {
     expect(new URLSearchParams(q.path.split('?')[1]).get('agent')).toBe(AGENT)
     expect(new URLSearchParams(q.path.split('?')[1]).get('chat')).toBe(JOEY)       // Joey's DM chat by default
     const lines = out.split('\n')
-    expect(lines[0]).toMatch(/^\d\d-\d\d \d\d:\d\dZ｜Joey｜#1 tg:2166｜第一則 ⏎ 第二行$/)
+    expect(lines[0]).toMatch(/^adam \/ 1828｜\d\d-\d\d \d\d:\d\dZ｜Joey｜#1 tg:2166｜第一則 ⏎ 第二行$/)
     expect(lines[1]).toMatch(/｜main｜#2 tg:2168｜收到$/)
     expect(lines[2]).toMatch(/｜chiron\.reflex\.2｜#3 tg:2170｜x{300}…（全文用 id 取）$/)
     expect(lines[3]).toMatch(/｜系統｜#4 tg:2171｜值班$/)

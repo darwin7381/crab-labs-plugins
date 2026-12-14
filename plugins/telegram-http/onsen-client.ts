@@ -483,9 +483,11 @@ export function historyRequest(a: HistoryArgs, own?: string, joey = 'joey') {
   const p = new URLSearchParams()
   if (agent && (!detail || requested)) p.set('agent', agent)
   let path = '/messages'
+  let detailNumber: string | undefined
   if (detail) {
     const number = telegramId ? 'tg:' + telegramId : id.replace(/^(?:#|onsen:|form-)(\d+)$/i, '$1')
     if (!/^(?:tg:)?\d+$/.test(number)) throw new Error(HISTORY_ID_HINT)
+    detailNumber = number
     path += '/' + number
     if (chat && (telegramId || a.chat)) p.set('chat', chat)
   } else {
@@ -500,7 +502,44 @@ export function historyRequest(a: HistoryArgs, own?: string, joey = 'joey') {
     }
   }
   if (a.export) p.set('export', String(a.export))
-  return { path: p.size ? path + '?' + p : path, detail, multiple, requested, agent, chat, id, telegramId, limit, since, until, q }
+  const needsSearch = !!(multiple || a.from || a.direction || a.ids || a.id_range || a.export || (!detail && id)
+    || p.get('chat') === 'joey' || detail && (requested || a.chat || telegramId) || q && /[|%_\\]/.test(q))
+  // A global ID has no owner embedded in it. Verify the requested member's list,
+  // using an exact ID (id+1 is not a reliable time cursor for backfilled rows).
+  const proof = detail && requested && !telegramId
+    ? '/messages?' + new URLSearchParams({ agent: requested, limit: '1', id: '#' + detailNumber, ...(a.chat ? { chat } : {}) })
+    : undefined
+  return { path: p.size ? path + '?' + p : path, detail, multiple, requested, agent, chat, id, telegramId, limit, since, until, q,
+    needsSearch, proof, detailNumber, markdown: !!a.export }
+}
+
+export type HistoryReply = { status: number; json: any; markdown?: string }
+const upgradeHistory = 'Onsen 尚未支援這些查詢條件，請升級伺服器至 0.45.0 後再試。'
+
+/** Recheck on every search. A rollback can occur even between the capability check and the response. */
+export async function fetchHistory(request: ReturnType<typeof historyRequest>, get: (path: string) => Promise<HistoryReply>,
+  identity?: HistoryReply): Promise<HistoryReply | string> {
+  const { needsSearch, proof, requested, detail, path } = request
+  if (needsSearch) {
+    const me = identity ?? await get('/me')
+    if (me.status !== 200) return me
+    if (me.json?.history_search !== true) return upgradeHistory
+  }
+  if (proof) {
+    const list = await get(proof)
+    if (list.status !== 200) return list
+    if (!Number.isSafeInteger(list.json?.size_cut)) return upgradeHistory
+    const member = list.json?.messages?.[0]
+    if (member?.agent !== requested || String(member?.id) !== request.detailNumber) return { status: 404, json: null }
+  }
+  const response = await get(path)
+  if (response.status !== 200 || !needsSearch) return response
+  if (request.markdown) return response.markdown == null ? upgradeHistory : response
+  if (!detail) return Number.isSafeInteger(response.json?.size_cut) ? response : upgradeHistory
+  const row = response.json?.message ?? response.json
+  if (typeof row?.deleted !== 'boolean') return upgradeHistory
+  if (requested && row.agent !== requested) return { status: 404, json: null }
+  return response
 }
 /** WO-144: a caller's own bounds on one query (the lane opening's block): how long Onsen gets before the spool answers, and where a body is cut */
 /** `inbound` (WO-148 lab): a caller's set; queryHistory adds the key (`tg:<id>`, else `#<Onsen id>`) of every listed message that came in from a person
@@ -2091,14 +2130,16 @@ export class OnsenClient {
       try {
         const r = detail && telegramId && agent && chat !== 'joey' && !a.export
           ? await this.getTelegramMessage(telegramId, chat, cred, via, tmo, agent)
-          : await this.get(request.path, cred, via, tmo, 'manual')
+          : await fetchHistory(request, path => this.get(path, cred, via, tmo, 'manual'))
+        if (typeof r === 'string') return r
+        if (r?.status === 409 && typeof r.json?.detail === 'string') return r.json.detail
         if (r?.status === 403 && multiple) return '沒有權限讀取所選的全部對話。'
         if (r?.status === 403 && requested) return `你不是 ${agent} 的主管或稽核，讀不到它的對話。`
         if (r?.status === 200) {
           if (a.export) return r.markdown ?? 'Onsen 沒有回傳 Markdown 文件。'
           if (detail && r.json && typeof r.json === 'object') {
             const row = r.json.message ?? r.json
-            if (requested && row.agent && row.agent !== agent) return `找不到這一則（${id}）。`
+            if (requested && row.agent !== agent) return `找不到這一則（${id}）。`
             return formatFull(row, joey)
           }
           if (Array.isArray(r.json?.messages)) {
@@ -2292,7 +2333,7 @@ export function restartHead(at: unknown): string { return `Joey 在 ${whenUtc(at
 /** step 2: an id lookup of a message before the line */
 export function behindLine(at: unknown): string { return `這一則在 Joey 叫你重新開始（${whenUtc(at)}）之前，看不到` }
 /** the list: rows newest first as the API gives them, shown oldest first */
-export function formatList(rows: any[], total: number, joey = '', cutAt = CUT, labels = false, complete = false): string {
+export function formatList(rows: any[], total: number | string, joey = '', cutAt = CUT, labels = false, complete = false): string {
   if (!rows.length) return `沒有符合的訊息。\n共 ${total} 則，顯示 0 則`
   const shown = [...rows].reverse().map(m => (labels ? conversationOf(m) : '') + lineOf(m, joey, cutAt, complete))
   return `${shown.join('\n')}\n共 ${total} 則，顯示 ${rows.length} 則`
@@ -2301,7 +2342,8 @@ export function formatList(rows: any[], total: number, joey = '', cutAt = CUT, l
 export function historyListText(page: any, args: HistoryArgs, joey = '', cut = CUT, labels = true): string {
   const head = page.restart_line_applied && page.restart_line?.at ? restartHead(page.restart_line.at) + '\n' : ''
   const omitted = page.size_cut > 0 ? `，因大小限制省略 ${page.size_cut} 則` : ''
-  const text = formatList(page.messages, page.total ?? page.messages.length, joey, cut, labels, !!args.full || !!args.id)
+  const total = String(page.total ?? page.messages.length) + (page.total_capped ? '+' : '')
+  const text = formatList(page.messages, total, joey, cut, labels, !!args.full || !!args.id)
   return head + text + omitted
 }
 /** WO-197 (Chiron 18:46Z: chat_history printed 「轉傳自 [object Object]」 for tg:1159 and tg:1139): who a forwarded message came from, as the tag's
