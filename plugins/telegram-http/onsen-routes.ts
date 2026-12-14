@@ -72,7 +72,20 @@ export class SentRoutes {
       if (!id) return
       const r = await this.get('/v1/items/' + id)
       const row = r?.json?.data
-      if (r?.status === 200 && row?.id === id && this.address(row) === address) return decision(row)
+      if (r?.status === 200 && row?.id === id && this.address(row) === address) {
+        const note = decision(row)
+        if (note || s.line !== 'mail' || !row.events?.some((e: { kind: string }) => e.kind === 'legacy_done')) return note
+        // Stored pull mail never passes through the inbox router. Only its first read
+        // identifies the receiving session. The v1 detail GET does not mark it read.
+        const detail = await this.get('/v1/mail/' + s.number)
+        const mail = detail?.json?.data
+        if (detail?.status !== 200 || mail?.id !== s.number || mail.from !== this.agent) return
+        const receipt = mail.recipients?.find((rec: { member: string }) => rec.member === s.to)
+        const by = receipt?.read_by_session
+        if (!receipt?.read_at) return
+        if (by === 'main') return '分流：已交主線（主線已讀來信）'
+        if (typeof by === 'string' && by.startsWith(s.to + '.')) return '分流：已交車道（車道已讀來信）'
+      }
       if (r?.status === 404) this.ids.delete(address)
     } catch { /* a missed status read must never hide the original */ }
   }

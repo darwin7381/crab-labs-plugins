@@ -59,6 +59,25 @@ test('WO-227: pull routing uses only fixed targets and never exposes a private n
   }
 })
 
+test('WO-227: a stored pull letter uses its first read receipt, never a checkmark or a different recipient', async () => {
+  const row = { id: '11', from: 'nestor', member: 'iris', kind: 'mail', mail_id: '42', state: 'completed', events: [{ kind: 'legacy_done' }] }
+  const receipt = { member: 'iris', read_by_session: 'iris.mail.7', read_at: '' }
+  const { tool } = fixture(async path => {
+    if (path.includes('/items?')) return { status: 200, json: { items: [row] } }
+    if (path === '/v1/items/11') return { status: 200, json: { data: row } }
+    if (path === '/v1/mail/42') return { status: 200, json: { data: { id: '42', from: 'nestor', recipients: [receipt] } } }
+    return null
+  })
+  const read = () => tool.routes!.lookup({ line: 'mail', number: '42', to: 'iris' })
+  expect(await read()).toBeUndefined()
+  receipt.read_at = at
+  expect(await read()).toBe('分流：已交車道（車道已讀來信）')
+  receipt.read_by_session = 'main'
+  expect(await read()).toBe('分流：已交主線（主線已讀來信）')
+  receipt.member = 'other'
+  expect(await read()).toBeUndefined()
+})
+
 test('WO-227: mail sent and a call of the same number keep distinct delivery outcomes', async () => {
   const rows = [
     { id: '1', from: 'nestor', member: 'iris', kind: 'mail', mail_id: '42' },
