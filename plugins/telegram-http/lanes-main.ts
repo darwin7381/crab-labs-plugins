@@ -1259,13 +1259,24 @@ export function createMain(E: MainEnv) {
     return { back, held, capped }
   }
   // WO-S2: close automatic delivery, but retain the whole batch as one manual task.
-  function tellClosed(rs: Row[]): void {
+  function tellClosed(rs: Row[], error?: string): void {
     const told = rs.filter(r => r.kind !== 'digest')
     if (!told.length) return
     const id = `ho-cut-${told[0]!.id}`
     E.holdClosed?.(id, told.map(row => ({ row, text: deliveryText(row, contentOf(row)) })))
     for (const r of told) if (r.target === PRIVATE_MAIN_TARGET) privateNotices.delete(r.event)
-    tellJoey(`${told.length} 則訊息不會再自動交給主線，已列入待辦。全文：message("${id}")`,
+    // Onsen owns the notice in take mode. Keep the manual task even for a pre-take batch.
+    if (takingItems()) return
+    const cause = (r: Row) => {
+      if (error) return `主線回合又以錯誤結束（${error}），這些訊息已經交給它 ${r.fails} 次都沒成功。`
+      const end = r.cut_by === 'gen_end' ? '結束了（行程不在了）' : '換了一個 session'
+      return `主線兩次在讀進下面的訊息之後、${r.output_by ? '處理到一半' : '還沒有任何輸出'}就${end}。`
+    }
+    // Preview the public notification only. Private delivery text stays in the handoff.
+    const preview = (r: Row) => `「${Array.from(contentOf(r).replace(/\s+/g, ' ')).slice(0, 80).join('')}」`
+    const lines = Array.from(Map.groupBy(told, cause), ([sentence, group]) =>
+      `${sentence}為了不一直重來，這 ${group.length} 則不會再自動交給主線：${group.map(preview).join('；')}。`)
+    tellJoey(`${lines.join('\n')}已列入待辦。全文：message("${id}")`,
       'main-cut', [...new Set(told.map(r => String(r.event ?? '')).filter(Boolean))])
   }
   /** WO-201 (point 4, inventory L5): turn `p` of gen `g` ended in a StopFailure that is not an account kind (server_error, an overload, unknown). An item
@@ -1301,7 +1312,7 @@ export function createMain(E: MainEnv) {
       if (!stuck) { stuck = { gen: g.id, prompt: null, at: now }; tellJoey(text, 'main-stuck') }
       else E.log('info', `lanes: ${parked.length} item(s) parked at the StopFailure cap during an open stuck episode (Joey was told once): ${parked.map(r => r.id).join(', ')}`)
     }
-    tellClosed(closed)
+    tellClosed(closed, err)
   }
   /** WO-201 (point 4): the gen ended a turn with a final Stop: the model answers again. The items a failed turn left waiting go now; the parked ones go once
    *  (fail_released: parked again they are closed) */

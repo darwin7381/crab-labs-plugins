@@ -177,7 +177,8 @@ test(`WO-201 (c): an item bound and the process dies with no genuine output afte
   await sleep(20)
   expect(sent.slice(k)).toHaveLength(1)
   expect(sent[k]).toMatch(/^〔adam·分流器〕.*1 則.*message\("ho-[\w-]+"\)$/)
-  expect(sent[k]).not.toContain('mock-api')
+  expect(sent[k]).toContain('還沒有任何輸出就結束了（行程不在了）')
+  expect(sent[k]).toContain('「c: 查 mock-api 的錯誤率」')
   const g3 = await startMain()
   await M().tick()
   expect(offeredTimes(id)).toBe(2)
@@ -265,6 +266,8 @@ test(`WO-201 (e): a StopFailure that is not an account kind: the item waits its 
   await sleep(20)
   const gave = sent.slice(j).filter(s => s.includes('不會再自動交給主線') && s.includes('message("ho-'))
   expect(gave.length).toBe(1)
+  expect(gave[0]).toContain(`錯誤結束（unknown），這些訊息已經交給它 ${MAIN_FAIL_MAX + 1} 次都沒成功`)
+  expect(gave[0]).toContain('「e: 重算十一月的月報」')
   await M().pump(); await M().tick()
   expect(offeredTimes(id)).toBe(MAIN_FAIL_MAX + 1)
   // the account wall itself is unchanged: a rate_limit StopFailure walls the gen and its item waits for the wall's probe, no fails counted
@@ -648,7 +651,9 @@ test('WO-S2: two mid-turn deaths leave one full 22-message handoff until the reg
   expect(sent.slice(before)).toHaveLength(1)
   expect(sent[before]).toMatch(/^〔adam·分流器〕.*22 則.*message\("ho-[\w-]+"\)$/)
   expect(sent[before]).toContain(id!)
-  expect(sent[before]).not.toContain('細節')
+  expect(sent[before]).toContain('處理到一半就結束了（行程不在了）')
+  for (const text of texts) expect(sent[before]).toContain(`「${text.slice(0, 80)}」`)
+  expect(sent[before]).not.toContain('結尾')
   const body = withoutOnsenLabel(sent[before]!, 'router', 'adam', L.kindName)
   expect(labelParts('〔adam·分流器〕', body, 4096, true)).toEqual({ plain: [sent[before]], rich: [sent[before]] })
   const full = await new MessageTool('adam', dir, dir, dir).call({ id })
@@ -663,3 +668,37 @@ test('WO-S2: two mid-turn deaths leave one full 22-message handoff until the reg
   expect(lines()).toBeEmpty()
   await kill(fresh)
 }, 15000)
+
+test('WO-S2: one session switch notice groups the previews by output and keeps one task', async () => {
+  settleAll()
+  const g = await startMain(), prompt_id = P()
+  const first = await joey('開始了'), before = sent.length
+  await hook(g, 'UserPromptSubmit', { prompt_id, dids: [first] })
+  const pulled = await joey('還沒開始')
+  await hook(g, 'PostToolUse', { prompt_id, tool_name: 'Read' })
+  for (const id of [first, pulled]) L.__journal().write('msg', id, 'bound', { cuts: 1 })
+  await hook(g, 'SessionEnd', { reason: 'clear' })
+  expect(sent.slice(before)).toHaveLength(1)
+  expect(sent[before]!.split('\n')).toEqual([
+    expect.stringMatching(/處理到一半就換了一個 session.*「開始了」/),
+    expect.stringMatching(/還沒有任何輸出就換了一個 session.*「還沒開始」/),
+  ])
+  expect(readFileSync(L.openHandoffsFile(), 'utf8').match(/handoff_done/g)).toHaveLength(1)
+  await kill(g)
+})
+
+test('WO-S2: in take mode Onsen gets a single cut report and the router sends no second notice', async () => {
+  settleAll()
+  const g = await startMain(), prompt_id = P()
+  const id = await joey('待處理')
+  await hook(g, 'UserPromptSubmit', { prompt_id, dids: [id] })
+  L.__journal().write('msg', id, 'bound', { cuts: 1 })
+  L.__journal().write('msg', 'taken', 'bound', { gen: String(g.pid), prompt_id, kind: 'joey', onsen_items: [{ onsen_item_id: 'taken', kind: 'message' }] })
+  const before = sent.length, reports: string[] = []
+  L.useItemReceiver({ mode: { active: true }, claims: { contextPrefix: () => '', blocked: () => false },
+    report: (_refs: unknown, outcome: string) => reports.push(outcome) } as any)
+  try { await kill(g) } finally { L.useItemReceiver(undefined) }
+  expect(reports).toEqual(['cut'])
+  expect(sent.slice(before)).toBeEmpty()
+  expect(readFileSync(L.openHandoffsFile(), 'utf8')).toContain(`ho-cut-${id}`)
+})
