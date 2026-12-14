@@ -57,6 +57,14 @@ async function atLimit(text: string): Promise<{ ev: any; lane: string; th: strin
 }
 async function done(lane: string) { writeFileSync(GO, 'ok'); await until(() => !L.__runTok(lane)); await sleep(50) }
 
+test('a closing main answer on a stopped thread does not reissue the hop five warning', async () => {
+  const thread = 'adam#t-dd00'
+  st.threads[thread] = { id: thread, lane: 'main', peer: 'eve', hops: 4, tokens: 0, created: '', last: '' }
+  expect(await I.checkMainSend(thread, 1)).toMatchObject({ ok: true, hop: 5, counted: true })
+  st.threads[thread].stopped = 'budget'
+  expect(await I.checkMainSend(thread, 6, true)).toMatchObject({ ok: true, hop: 5, counted: false })
+})
+
 test('002w C, gap 1, path the main\'s closing answer on a stopped conversation (inbox daemon → /lanes/outbound-check): a no_reply send passes without counting a hop; without no_reply it is refused', async () => {
   const a = await atLimit('週三 14:00 維護，確定嗎？')
   const stopped = await L.routeEvent(mk('再確認一次', { thread: a.th, hop: 7, reply_to_id: 'x' }))       // the router's thread gate stops it

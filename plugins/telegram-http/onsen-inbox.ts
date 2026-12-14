@@ -388,7 +388,7 @@ export const BASELINE_AFTER = Number.MAX_SAFE_INTEGER
 // Onsen 0.9.3: WO-147's source kinds (/send refuses any other name with 400)
 export type SendKind = 'peer_call' | 'peer_mail'
 /** the sender's facts in their own fields (Onsen 0.9.3, Chiron WO-151 11:15Z); the text stays as the agent reads it */
-export type SendFacts = { refs?: { btcc_msg_id?: number; thread?: string; op?: string
+export type SendFacts = { refs?: { btcc_msg_id?: number; thread?: string; op?: string; conversation?: string
     /** WO-175 item 2 (CONTRACT §4): the Call a reply answers (its call id) */
     call?: string }; no_reply?: boolean }
 

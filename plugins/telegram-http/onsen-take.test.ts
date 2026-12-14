@@ -1476,6 +1476,22 @@ test('a peer’s waiting calls ride one offer; its later call waits for the next
   await until(() => r.f.calls.some(c => c.body.item_ids?.includes('later')))
 })
 
+test('WO-227: the real session report carries the route, with no early report or replacement of handover notes', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const call = itemRef(r.f.add('call', 'call')), mail = itemRef(r.f.add('mail', 'mail'))
+  const refs = [{ ...call, route_note: '分流：已交主線，併批（對話線已停止）' }, mail]
+  await r.receiver.receive(refs)
+  expect(r.f.history).toEqual([])
+  r.receiver.bind([refs[0]!], 'main', 'turn')
+  r.receiver.bind([mail], 'adam.mail.1', 'read')
+  await r.sync()
+  expect(r.f.history.map(h => h.body.note)).toEqual([refs[0]!.route_note, expect.stringContaining('已交車道')])
+  r.receiver.report([mail], 'reassigned', { note: '原交接' })
+  await r.sync()
+  expect(r.f.history.at(-1)?.body.note).toBe('原交接')
+})
+
 test('while busy mail waits, a person binds inside PostToolUse, pre-switch work finishes without an item report', async () => {
   const r = await mainRig(), old = r.f.add('legacy'), mail = r.f.add('mail', 'mail'), message = r.f.add('person')
   old.state = 'completed'

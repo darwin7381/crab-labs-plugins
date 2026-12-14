@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MessageTool } from './message-tool.ts'
@@ -17,6 +17,67 @@ function fixture(req?: (path: string) => Promise<{ status: number; json: any } |
   return { root, tool: new MessageTool('nestor', root, root, root, req) }
 }
 
+test('WO-227: sender reads the exact item event, scoped by participants and rail, after a restart', async () => {
+  const note = '分流：已交主線，併批（對話線已停止）'
+  const row = { id: '99', from: 'nestor', member: 'iris', kind: 'call', payload: { msg_id: 42 } }
+  const paths: string[] = []
+  let ready = false
+  const get = async (p: string) => {
+    paths.push(p)
+    if (p.startsWith('/v1/members/iris/items?')) return { status: 200, json: p.includes('cursor=')
+      ? { items: [row] }
+      : { items: [{ ...row, id: '91', from: 'other' }, { ...row, id: '92', kind: 'mail' }], next_cursor: 'next' } }
+    if (p !== '/v1/items/99') return null
+    return { status: 200, json: { data: { ...row, events: [
+      { kind: 'reassigned', note: 'private handover' }, { kind: 'claimed', note },
+      ...(ready ? [{ kind: 'in_session', note }, { kind: 'completed', note: '分流：已交主線\nother' }] : [])] } } }
+  }
+  const { tool, root } = fixture(get)
+  tool.remember('call', 42, 'nestor', 'iris', body, at)
+  const again = new MessageTool('nestor', root, root, root, get)
+  expect(await again.call({ id: 42 })).not.toContain(note)
+  ready = true
+  const text = await again.call({ id: 42 })
+  expect(text).toContain(note)
+  expect(text).toContain(body)
+  expect(text).not.toMatch(/other|private/)
+  expect(paths.filter(p => p.startsWith('/v1/items/'))).toEqual(['/v1/items/99', '/v1/items/99'])
+  expect(await again.routes?.recent(['iris'])).toEqual(['mesh 42 → iris｜' + note])
+  expect(await again.routes?.recent(['atlas'])).toEqual([])
+})
+
+test('WO-227: mail sent and a call of the same number keep distinct delivery outcomes', async () => {
+  const rows = [
+    { id: '1', from: 'nestor', member: 'iris', kind: 'mail', mail_id: '42' },
+    { id: '2', from: 'nestor', member: 'iris', kind: 'call', payload: { msg_id: 42 } },
+  ]
+  const { tool } = fixture(async p => {
+    if (p.startsWith('/v1/members/iris/items?')) return { status: 200, json: { items: rows } }
+    const i = Number(p.split('/').pop()) - 1
+    const note = i === 0 ? '分流：已交車道（車道處理來信）' : '分流：只記帳（對話線已停止，不用回覆）'
+    return { status: 200, json: { data: { ...rows[i], events: [{ kind: i === 0 ? 'in_session' : 'completed', note }] } } }
+  })
+  tool.mail('POST','/api/mesh/mail/send',{ to: 'iris', body },{ status: 200, json: { id: 42, stored: true } })
+  tool.remember('call', 42, 'nestor', 'iris', body)
+  expect(await tool.call({ id: 'mail-42' })).toContain('已交車道')
+  expect(await tool.call({ id: 'mesh 42' })).toContain('只記帳')
+  expect(await fixture(async p => p.includes('/items?') ? { status: 200, json: { items: [rows[0]] } }
+    : { status: 200, json: { data: { ...rows[0], state: 'waiting', events: [] } } }).tool.routes?.recent(undefined, 1, [{ id: 42, to: 'iris' }]))
+    .toEqual(['#42 → iris｜等候收件端回報分流'])
+})
+
+test('opening a legacy envelope without a timestamp keeps the original relative read time', async () => {
+  const { tool } = fixture()
+  const body = '請 20 分鐘內回覆'
+  tool.item({ id: '1', kind: 'mail', from: 'iris', member: 'nestor', mail_id: '55', created_at: at,
+    updated_at: '2026-12-11T15:52:00.000Z', payload: { body } } as any, 'agent')
+  expect(await tool.call({ id: 'mail-55' })).toContain('2026-12-11T15:32:00.000Z')
+  const json = { id: 55, from: 'iris', to: 'nestor', body }
+  const sent = tool.mail('GET', '/api/mesh/mail/55', undefined, { status: 200, json })
+  expect(sent).toBe(at)
+  expect(await tool.call({ id: 'mail-55' })).toContain('2026-12-11T15:32:00.000Z')
+})
+
 test('visible numbers address exactly the stored inbound call or mail, even while the old inbox item is still pending', async () => {
   const paths: string[] = []
   const { root, tool } = fixture(async p => { paths.push(p); return null })
@@ -30,6 +91,29 @@ test('visible numbers address exactly the stored inbound call or mail, even whil
   expect(paths).toEqual([])
   expect(await tool.call({ id: 15 })).not.toContain('人員對話')
   expect(paths).toEqual(['/v1/messages/15/full'])
+})
+
+test('mail body deadline is recorded with the full letter and visible after restart without editing the body', async () => {
+  const { root, tool } = fixture()
+  const body = '> within 1m\n開錄後 15 分鐘交第一版'
+  const sent_at = '2026-12-09T11:06:00Z'
+  tool.mail('GET', '/api/mesh/mail/206210?by=lane', {}, { status: 200, json: {
+    id: 206210, from: 'iris', sent_at, deadline: '2026-12-09T12:30:00Z', body,
+  } })
+  const expected = { phrase: '15 分鐘', at: '2026-12-09T11:21:00.000Z' }
+  expect(JSON.parse(readFileSync(join(root, 'full-messages', 'mail-206210.json'), 'utf8'))).toMatchObject({ body_deadline: expected, text: body })
+  tool.received({ line: 'mail', mail_id: '206211', text: '通知', body: 'by 14:30', sent_at, sender_tz: 'Europe/London' }, 'iris', undefined)
+  tool.item({ id: 'item-12', number: 17, member: 'nestor', from: 'iris', kind: 'mail', mail_id: '12', session_id: null,
+    state: 'waiting', reason: null, version: 1, updated_at: at, refs: [], payload: { body, text: '新信通知', sent_at } }, 'agent')
+  tool.remember('call', 13, 'iris', 'nestor', body, sent_at)
+  const restarted = new MessageTool('nestor', root, root, root)
+  for (const id of ['#206210', '#12']) {
+    const result = await restarted.call({ id })
+    expect(result.split('\n')[0]).toContain('內文期限「15 分鐘」→ 2026-12-09T11:21:00.000Z')
+    expect(result.split('\n').slice(1).join('\n')).toBe(body)
+  }
+  expect(await restarted.call({ id: '#206211' })).toContain('內文期限「by 14:30」→ 2026-12-09T14:30:00.000Z')
+  expect(await restarted.call({ id: 'mesh 13' })).not.toContain('內文期限')
 })
 
 test('a successful send and an opened letter retain their bodies for later reads, and colliding numbers require a line', async () => {
@@ -95,14 +179,25 @@ test('60,000 Unicode characters per part with exact remainder, and markers for n
   expect(peerPreview('abcdef', 3, 'mail-8', 'mail')).toBe('abc…（全文：message("mail-8")）')
   const old = '12345〔後面還有 4 字，全文見 ledger_query(handoff="ho-abcd")〕'
   expect(savedHandoffPreview(old, 3, 'ho-abcd')).toBe(handoffPreview('123456789', 3, 'ho-abcd'))
-  // a cut ends on a sentence when one ends in the last third of the budget, and the count of what is left starts there
+  // a cut ends on a sentence when one ends in the last fifth of the budget, and the count of what is left starts there
   const delivery = '第一筆差額 1,204.55 USDT 已對上。' + '第二筆差額 88.10 USDT 還在查，原因是費率表版本。' + '後面是明細'.repeat(20)
   const cut = handoffPreview(delivery, 60, 'ho-abcd')            // 24 + 30 characters of sentences, then the cut would fall inside 「後面是明細」
   expect(cut.startsWith('第一筆差額 1,204.55 USDT 已對上。第二筆差額 88.10 USDT 還在查，原因是費率表版本。〔後面還有 ')).toBe(true)
   expect(cut).toContain('〔後面還有 ' + ('後面是明細'.repeat(20)).length + ' 字〕')
   expect(savedHandoffPreview(cut, 60, 'ho-abcd')).toBe(cut)                       // clipping a saved one again changes nothing
-  expect(handoffPreview('1,204.55 USDT' + 'x'.repeat(100), 10, 'ho-abcd').startsWith('1,204.55 U〔')).toBe(true)   // no sentence end nearby: the cut at max
+  expect(handoffPreview('1,204.55 USDT' + 'x'.repeat(100), 10, 'ho-abcd')).toStartWith('1,204.55 〔')
   for (const kind of ['worker', 'fork', 'reflex', 'curator', 'synthesis', 'mail'] as const) expect(laneToolsFor(kind).some(t => t.name === 'message')).toBe(true)
+})
+
+test('long handoff lines end at a word or CJK boundary without splitting a number', () => {
+  const prefix = '表'.repeat(2800) + '。' + '均價'.repeat(496)
+  for (const token of ['1,204.55', '-0.3804', '３９００.０２', '1.1e-09', 'wave_max_on']) {
+    for (let i = 1; i < token.length; i++) {
+      expect(handoffPreview(prefix + token + ' 元', prefix.length + i, 'ho-test')).toStartWith(`${prefix}〔後面還有 ${token.length + 2} 字〕`)
+    }
+  }
+  expect(handoffPreview('明'.repeat(3799) + '🟢尾', 3800, 'ho-test')).toStartWith('明'.repeat(3799) + '〔後面還有 2 字〕')
+  expect(handoffPreview('1'.repeat(4000), 3800, 'ho-test')).toStartWith('〔後面還有 4000 字〕')
 })
 
 test('the main MCP tool reads a local inbox original with Onsen recording off', async () => {

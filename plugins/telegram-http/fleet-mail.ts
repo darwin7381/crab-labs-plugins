@@ -13,6 +13,7 @@
 // only way anything on it reaches an agent, and only when the agent asks.
 import { FLEET_TEXT, withOnsenFormat } from './fleet-text.ts'
 import { cardNeedsNoReply } from './mail-events.ts'
+import { mailReadTime, mailTiming, type MailClock } from './mail-deadline.ts'
 import { recipientNote } from './onsen-inbox.ts'
 
 export const FLEET_INSTRUCTIONS = FLEET_TEXT
@@ -49,7 +50,7 @@ export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, ti
 export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string, result?: MainPeerResult) => Promise<string>
 export type MainPeerResult = { at: string; idem?: string; reserved?: true }
 export type CallReply = { reply_to: string; call?: string; result?: MainPeerResult }
-export type OpenedMail = { id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
+export type OpenedMail = MailClock & { id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
   reply_to_id?: number | string; conversation_id?: string }
 /** The v1 read is side-effect free. Only the recipient's own envelope can be routed into its sessions. */
 export async function peekOwnMail(id: number, member: string, get: (path: string) => Promise<{ status: number; json: any } | null>): Promise<OpenedMail | null> {
@@ -59,10 +60,12 @@ export async function peekOwnMail(id: number, member: string, get: (path: string
   if (r?.status !== 200 || String(m?.id) !== String(id) || !m.to?.includes(member))
     throw new Error(`讀取信 #${id} 的關聯失敗，保留在信箱。`)
   return { id, from: m.from, title: m.title, ask: m.ask, body: m.body.text, no_reply: m.reply_policy !== 'required',
+    sent_at: m.sent_at ?? m.created_at, sender_tz: m.sender_tz ?? m.sender_timezone ?? m.timezone ?? m.tz, deadline: m.deadline,
     conversation_id: m.refs?.find((ref: { kind: string }) => ref.kind === 'mail')?.value }
 }
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall
+  sentRoutes?: (limit: number, mail: Array<{ id: number; to: string }>) => Promise<string[]>
   sender?: string
   /** The lane router identified the call this mail answers. Mail chain ids and call ids have separate namespaces. */
   mailCallReply?: { conversation: string; reply_to_id?: number }
@@ -145,7 +148,7 @@ export const FLEET_TOOLS = [
   },
   {
     name: 'mail_sent',
-    description: '查自己寄出的信對方讀了沒。',
+    description: '查自己寄出的信對方讀了沒，以及最近寄出的信和呼叫在收件端的分流結果。',
     inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 50 } } },
   },
   {
@@ -218,6 +221,8 @@ export const DECIDE_TOOL = {
       id: { type: 'integer', description: '那一件的編號' },
       decision: { type: 'string', enum: ['as_recommended', 'changed', 'declined'], description: 'as_recommended 照建議｜changed 改成（note 寫改成什麼）｜declined 不做' },
       note: { type: 'string', description: 'changed 必填：改成什麼；另外兩種可以補一句' },
+      line: { type: 'string', enum: ['mail', 'call'], description: '回覆原寄件人的方式，預設 mail。要立即送達選 call，必填 because。' },
+      because: { type: 'string', description: 'call 必填，晚一小時什麼會壞，或誰正在等。' },
     },
   },
 }
@@ -292,7 +297,11 @@ async function cardDeadline(id: number, card: any, hours: unknown, deps: FleetDe
   const h = Number(hours)
   if (!(h > 0) || (card.deadline != null && String(card.deadline).trim() !== '')) return card
   const m = await deps.btcc('GET', `/api/mesh/mail/${id}${laneOpenQuery(deps.lane)}`).catch(() => null)
-  if (m?.status === 200 && m.json?.deadline) return card
+  if (m?.status === 200 && m.json) {
+    const timing = mailTiming(m.json, Date.now())
+    if (timing.deadline !== m.json.deadline) return { ...card, deadline: timing.deadline }
+    if (m.json.deadline) return card
+  }
   return { ...card, deadline: new Date(Date.now() + h * 3600_000).toISOString() }
 }
 
@@ -416,8 +425,13 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       if (r.status !== 200) return text(`沒有寄出：${errText(r)}`, true)
       const j = r.json
       // WO-164 point 7 (Chiron 15:56Z): the recipient's state when the mail's answer carries it (onsen-inbox.ts recipientNote; nothing for other states)
-      const opNote = (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender)
-      if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。它一小時內會知道有信；讀了沒用 mail_sent 查。${opNote}`)
+      const zone = process.env.LANES_TZ || 'Asia/Taipei'
+      const parsed = mailTiming({ body, sent_at: j.sent_at ?? j.created_at, sender_tz: zone }, Date.now()).body_deadline
+      const read = parsed ? `讀到期限 ${new Date(parsed.at).toLocaleTimeString('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' })}（來自「${parsed.phrase}」）。` : ''
+      const opNote = read + (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender)
+      const routing = deps.sentRoutes ? `由收件端決定分流，回報後可用 message("mail-${j.id}")、mail_sent 或 watch 查。` : ''
+      if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。${routing || '它一小時內會知道有信；讀了沒用 mail_sent 查。'}${opNote}`)
+      if (j.delivered && routing) return text(`已送到 ${to} 的收件匣（#${j.id}）。${routing}${opNote}`)
       if (j.delivered) return text(`${to} 的信箱還沒開，這封照舊直接送進它的 session（#${j.id}）。${opNote}`)
       return text(`#${j.id} 記下了，但送不到 ${to}：${j.detail ?? '?'}`, true)
     }
@@ -448,10 +462,11 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const r = await deps.btcc('GET', mailOpenPath(id, deps.openBy === 'lane', deps.lane))
       if (r.status !== 200) return text(errText(r), true)
       const m = r.json
+      const timing = mailReadTime(m, Date.now())
       const who = deps.openBy === 'lane' ? '｜車道讀過（寄件人看到的是車道讀過，不是主線已讀）'
         : m.lane_read_at ? `｜車道 ${hm(m.lane_read_at)} 先讀過` : ''
       // a lane item's ask is its card's decide: shown once, on the card
-      const head = `#${m.id} 來自 ${m.from}｜${m.title}\n${m.ask && !m.from_lane ? `要你：${m.ask}\n` : ''}期限 ${hm(m.deadline)}｜等了 ${m.waited}${m.no_reply ? '｜不用回' : ''}${m.reply_to_id ? `｜回覆 #${m.reply_to_id}` : ''}${who}`
+      const head = `#${m.id} 來自 ${m.from}｜${m.title}\n${m.ask && !m.from_lane ? `要你：${m.ask}\n` : ''}期限 ${hm(timing.read_by ?? m.deadline)}｜等了 ${m.waited}${m.no_reply ? '｜不用回' : ''}${m.reply_to_id ? `｜回覆 #${m.reply_to_id}` : ''}${who}`
       // WO-126: the card and the original; a lane item's body is its card, shown once
       const body = m.card ? cardBlock(m) + (m.from_lane ? '' : `\n\n── 原信 ──\n${m.body}`) : m.body
       return { ...text(`${head}\n\n${body}`), ...(deps.openBy === 'lane' ? { mail: m as OpenedMail } : {}) }
@@ -472,6 +487,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       if (r.status !== 200) return text(`沒有寄出：${errText(r)}`, true)
       const j = r.json
       const cut = j.title_truncated ? CUT_NOTE : ''
+      if (deps.sentRoutes && (j.stored || j.delivered)) return text(`回信已寄出（#${j.id}，不用回）。由收件端決定分流，回報後可用 message("mail-${j.id}")、mail_sent 或 watch 查。${cut}`)
       if (j.stored) return text(`回信放進對方信箱了（#${j.id}，不用回）。${cut}`)
       if (j.delivered) return text(`對方信箱還沒開，回信直接送進它的 session（#${j.id}，不用回）。${cut}`)
       return text(`回信 #${j.id} 記下了，但送不到對方：${j.detail ?? '?'}`, true)
@@ -481,32 +497,39 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const r = await deps.btcc('GET', `/api/mesh/mail/sent?limit=${Math.min(lim, 50)}`)
       if (r.status !== 200) return text(errText(r), true)
       const rows = (r.json.sent ?? []) as any[]
-      if (!rows.length) return text('你還沒有寄出過信。')
-      return text(rows.map(m => {
+      const routes = await deps.sentRoutes?.(lim, rows) ?? []
+      if (!rows.length && !routes.length) return text('你還沒有寄出過信。')
+      const lines = rows.map(m => {
         // WO-124: say who read it. A recipient without lanes never has lane_read_at: its lines are as before.
         const st = m.status === 'unread' ? '未讀'
           : m.status === 'lane_read' ? `車道讀過 ${hm(m.lane_read_at)}，主線還沒看`
           : m.status === 'read' ? (m.lane_read_at ? `主線已讀 ${hm(m.read_at)}（車道 ${hm(m.lane_read_at)} 先讀）` : `已讀 ${hm(m.read_at)}`)
           : m.status === 'checked' ? `勾掉了${m.read_at ? `（${m.lane_read_at ? '主線' : ''}已讀 ${hm(m.read_at)}）` : m.lane_read_at ? `（車道讀過 ${hm(m.lane_read_at)}，主線沒打開）` : '（沒打開過）'}`
-          : m.status === 'pushed' ? '已直接送進 session（對方信箱沒開）' : String(m.status)
+          : m.status === 'pushed' ? (deps.sentRoutes ? '已送到收件匣' : '已直接送進 session（對方信箱沒開）') : String(m.status)
         return `#${m.id}｜給 ${m.to}｜${m.title}｜期限 ${hm(m.deadline)}｜${st}`
-      }).join('\n'))
+      })
+      return text([...lines, ...routes].join('\n'))
     }
     case 'mailbox_decide': {
       if (deps.openBy === 'lane') return text('只有主線回決定。這件做不下去，整件交給主線（handoff_main）；不能再開第二張卡。', true)
       const id = intId(args.id)
       const decision = String(args.decision ?? '').trim()
       if (!id || !decision) return text('mailbox_decide: id 和 decision 都要填（as_recommended｜changed｜declined）', true)
+      const line = String(args.line ?? 'mail').trim()
+      if (line !== 'mail' && line !== 'call') return text('mailbox_decide: line 要填 mail 或 call。', true)
+      if (line === 'call' && !has(args.because)) return text(BECAUSE_MISSING, true)
       const note = args.note != null && String(args.note).trim() ? String(args.note).trim() : undefined
       const r = await deps.btcc('POST', `/api/mesh/mail/${id}/decide`, { decision, ...(note ? { note } : {}) })
       if (r.status !== 200) return text(`沒有記下：${errText(r)}`, true)
       const j = r.json
-      const said = `#${id} 記下決定：${decisionText(j.decision, j.note)}。`
+      // The mail lane writes the reply. Its retryable event carries the delivery choice.
+      const waived = cardNeedsNoReply(j.card, !j.from_lane && j.no_reply === true, j.decision, j.note)
+      const delivery = line === 'call' && !j.from_lane && !waived ? { line, because: String(args.because).trim() } : undefined
+      const said = `#${id} 記下決定：${decisionText(j.decision, j.note)}。` + (delivery ? '回覆原寄件人時走呼叫。' : '')
       if (!deps.mailEvent) {
-        const waived = cardNeedsNoReply(j.card, !j.from_lane && j.no_reply === true, j.decision, j.note)
-        return text(`${said}車道沒開：照這個決定自己做完（${waived ? '不用回信，' : '回信、'}勾掉）。`)
+        return text(`${said}車道沒開：照這個決定自己做完（${waived ? '不用回信，' : delivery ? '用 send_to_agent 呼叫、' : '回信、'}勾掉）。`)
       }
-      const how = await deps.mailEvent(j).catch(() => 'queued' as const)
+      const how = await deps.mailEvent(delivery ? { ...j, delivery } : j).catch(() => 'queued' as const)
       const who = j.lane ? `${j.lane}${j.thread ? `（${j.thread}）` : ''}` : '分身'
       return text(how === 'handed' ? `${said}已交給 ${who} 接著做完，它會向 Joey 回報。`
         : `${said}分流器現在連不上，決定排著，連上就交給 ${who}；不用再回一次。`)

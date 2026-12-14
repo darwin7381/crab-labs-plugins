@@ -38,6 +38,7 @@ export const WATCH_TOOL = {
 type Answer = { status: number; json: any } | null
 export type WatchTransport = (method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, timeoutMs?: number, cancel?: AbortSignal) => Promise<Answer>
 type Deps = { agent: string; request?: WatchTransport; children: () => ChildrenView | null; transcript: (target: string) => string | null;
+  sentRoutes?: (names?: string[]) => Promise<string[]>
   localStatus: () => unknown; registry?: () => Record<string, { reports_to?: string }>; stateDir?: string; now?: () => number }
 const payload = (r: Answer) => r?.json?.data ?? r?.json
 export class WatchError extends Error { constructor(message: string, readonly status = 400) { super(message) } }
@@ -378,6 +379,12 @@ export class Watch {
     }
     const out = renderWatch(s,{ now, detail: !!r.detail, mine: !!r.mine, unchanged, since: r.since, limit: r.limit ?? 40 })
     cursor.save(new Set(r.mine ? out.json.mine.map(row => 'mine/' + row.member) : out.json.members.map(m => m.id)))
+    if (this.d.sentRoutes && !r.minutes && !r.changed && !r.only && !r.since) {
+      const names = namesOf(r).length ? namesOf(r).map(n => resolve(n, s.roster).id ?? n) : undefined
+      const deliveries = await this.d.sentRoutes(names)
+      if (deliveries.length) return { code: s.unknown.length ? 3 : 0, json: { ...out.json, deliveries },
+        text: [out.text, '最近寄出的訊息', ...deliveries].join('\n') }
+    }
     return { ...out, code: s.unknown.length ? 3 : 0 }
   }
   async call(args: Record<string,unknown>, caller = 'cli', signal?: AbortSignal): Promise<string> {

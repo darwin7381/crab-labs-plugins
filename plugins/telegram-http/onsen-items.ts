@@ -27,7 +27,7 @@ export type ItemRef = {
   destination?: string | null
   target?: ReceivingTarget
   onsen_item_id: string; onsen_version: number; kind: string; from: string; deadline?: string; main?: boolean; refused_lane?: string
-  note?: string; reason?: string; half_done?: true; conversation?: string; from_kind?: MemberKind | null; mail_id?: string; mail_call_reply?: true; waiter?: string; not_before?: string
+  note?: string; route_note?: string; reason?: string; half_done?: true; conversation?: string; from_kind?: MemberKind | null; mail_id?: string; mail_call_reply?: true; waiter?: string; not_before?: string
 }
 export function callSenders(refs: ItemRef[]): Set<string> {
   return new Set(refs.filter(r => r.kind === 'call').map(r => r.from))

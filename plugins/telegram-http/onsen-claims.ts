@@ -333,12 +333,12 @@ export class Claims implements ClaimStore {
     const row = this.rows[id]
     if (row?.mail_id && this.owns(id)) { row.mailText = text; this.save() }
   }
-  bind(id: string, session: string, turn: string, registrySession?: string, text?: string): void {
+  bind(id: string, session: string, turn: string, registrySession?: string, text?: string, routeNote?: string): void {
     if (!this.owns(id)) return
     const row = this.rows[id]!
     if (row.mail_id && text !== undefined) row.mailText = text
     Object.assign(row, { session_id: session, registry_session: registrySession, turn })
-    if (!row.in_session_at) this.report(id, 'in_session')
+    if (!row.in_session_at) this.report(id, 'in_session', routeNote ? { note: routeNote } : undefined)
     else if (session === 'main' && row.call_id) { this.rememberMainCall(id, row); this.save() }
   }
   private resultLine(id: string, row: Partial<Pick<Claim, 'claim_id' | 'call_id' | 'run_id'>>, result: ItemResultLine['body']['result']): ItemResultLine | undefined {

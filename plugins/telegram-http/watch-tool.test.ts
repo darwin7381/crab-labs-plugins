@@ -24,6 +24,17 @@ const options = { agent: 'nestor', now: () => now, children: () => ({ children: 
 const ok = (json: unknown) => ({ status: 200, json })
 const missing = { status: 404, json: {} }
 const area = () => members.map(m => ({ ...m, reported_at: at(12) }))
+test('WO-227: watch includes my sent routes only on request and respects the selected recipient', async () => {
+  const note = 'mesh 17 → iris｜分流：已交主線，併批（對話線已停止）'
+  const seen: unknown[] = []
+  const watch = new Watch({ ...options, request: async () => ok({ members: area() }),
+    sentRoutes: async names => { seen.push(names); return [note] } })
+  await watch.snapshot({})
+  expect(seen).toEqual([])
+  expect(await watch.call({ who: 'iris' })).toContain(note)
+  expect(JSON.parse(await watch.call({ who: 'iris', format: 'json' })).deliveries).toEqual([note])
+  expect(seen).toEqual([['iris'], ['iris']])
+})
 test('batch resolves one or three names by id, nickname, case and unique prefix, keeping close candidates beside valid answers', async () => {
   const seen: string[] = []
   const watch = new Watch({ ...options, request: async (_,p) => {

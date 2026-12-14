@@ -81,7 +81,7 @@ test('a peer answer to an open lane’s call is queued for that lane with nothin
   expect(items(ev.id)).toHaveLength(0)
 })
 
-test('WO-227: three calls on a budget-stopped thread reach one main turn, no_reply and silent only reach the ledger', async () => {
+test('WO-227: three calls on a budget-stopped thread reach one main turn, no_reply and silent ride its digest', async () => {
   const { thread, reply_to_id } = laneCall(3, 'idle')
   state.threads[thread].fresh = 1_000_000_000
   const pid = process.pid
@@ -172,6 +172,58 @@ test('a peer answer to a closed lane’s call goes to the main', async () => {
   expect(state.outbound[reply_to_id].thread).toBeNull()
 })
 
+test('quiet deliveries on stopped threads ride the next wake once, even with a full digest', async () => {
+  const pid = process.pid
+  await L.__mainEvent({ event: 'Stop', pid })
+  const start = offers.length
+  for (let i = 0; i < 10; i++) L.__events().open('busy-' + i, { owner: 'router', class: 'peer', text: '其他消息', obligations: [] })
+  const { thread } = laneCall(5, 'idle')
+  state.threads[thread].stopped = 'hop 7 > limit 6'
+  const stopped = laneCall(6, 'idle')
+  state.threads[stopped.thread].stopped = 'budget'
+  const quiet = [
+    answer('mesh-34511', { thread, btcc_msg_id: '34511', text: '交件\n核對完成' }),
+    answer('quiet-result', { thread, btcc_msg_id: '34512', no_reply: false, urgency: 'silent', text: '報告'.repeat(500) }),
+    answer('budget-reply', { reply_to_id: stopped.reply_to_id, btcc_msg_id: '34513' }),
+  ]
+  process.env.LANES_WAKE_DECIDE = 'adam'
+  try {
+    for (const ev of quiet) {
+      expect((await L.routeEvent(ev)).target).toBe('ledger')
+      expect(items(ev.id)).toHaveLength(0)
+      expect(L.__events().get(ev.id)).toMatchObject({ owner: 'router', obligations: [] })
+    }
+    await L.__main().pump()
+    expect(offers.length).toBe(start)
+    const wake = answer('wake-with-digest', { thread, no_reply: false })
+    expect((await L.routeEvent(wake)).target).toBe('main')
+    for (let i = 0; i < 100 && !offers[start]; i++) await Bun.sleep(10)
+    for (const ev of quiet) {
+      const lines = offers[start].split('\n').filter(l => l.includes(`message(${ev.btcc_msg_id})`))
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toContain('已停止')
+      expect(lines[0]).toContain('不用回')
+      expect(lines[0]).toContain(ev.text.trim().slice(0, 2))
+    }
+    const dids = L.__main().items(r => r.state === 'offered').map(r => r.id)
+    await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: 'quiet', dids })
+    await L.__mainEvent({ event: 'Stop', pid, prompt_id: 'quiet', phase: 'final' })
+    for (const ev of quiet) expect(L.__digest()?.text ?? '').not.toContain(`message(${ev.btcc_msg_id})`)
+  } finally { delete process.env.LANES_WAKE_DECIDE }
+})
+
+test('the main sees the warning on the effective fifth hop, even without a wire hop', async () => {
+  const thread = 'adam#t-abca'
+  state.threads[thread] = { id: thread, lane: 'main', peer: 'eve', hops: 4, tokens: 0, created: '', last: '' }
+  const ev = answer('fifth', { thread, btcc_msg_id: '34514', no_reply: false })
+  expect((await L.routeEvent(ev)).target).toBe('main')
+  expect(items(ev.id)[0].notif.params.content).toMatch(/下一則.*最後一則.*新線.*message\(34514\)/)
+  const last = answer('sixth', { thread, btcc_msg_id: '34515', no_reply: false })
+  expect((await L.routeEvent(last)).target).toBe('main')
+  expect(items(last.id)[0].notif.params.content).toBe(last.text)
+  expect(state.threads[thread].hops).toBe(6)
+})
+
 test('a no_reply notice with no thread or reply_to_id stays in the ledger', async () => {
   const ev = answer('announcement')
   expect(await L.routeEvent(ev)).toMatchObject({ rule: 'mesh-no-reply', target: 'ledger' })
@@ -184,4 +236,57 @@ test('a silent notice quoting the main’s call stays in the ledger and gives th
   expect(await L.routeEvent(ev)).toMatchObject({ rule: 'mesh-no-reply', target: 'ledger' })
   expect(L.__events().get(ev.id)).toMatchObject({ owner: 'router', answers: 'main', obligations: [] })
   expect(items(ev.id)).toHaveLength(0)
+})
+
+for (const close of ['mail rotation', 'lane_close']) test(close + ' forwards the full no_reply answer without a peer obligation', async () => {
+  const { lane, thread, reply_to_id } = laneCall(close === 'mail rotation' ? 7 : 8, 'idle')
+  if (close === 'mail rotation') {
+    state.mail_lane = lane
+    Object.assign(state.lanes[lane], { kind: 'mail', last_fresh: 1_000_000 })
+    await L.routeEvent(answer('rotate', { from: 'fleet-watchdog', line: 'mail', wake: 'mail' }))
+    expect(state.lanes[lane].rotated?.where).toBe('event')
+  } else await L.callMainTool('lane_close', { lane_id: lane }, 'mcp-main')
+  expect(state.lanes[lane].status).toBe('closed')
+  expect(state.threads[thread].stopped).toBeUndefined()
+  const ev = answer('complete result ' + close + '詳細內容'.repeat(60), { reply_to_id })
+  expect(await L.routeEvent(ev)).toMatchObject({ rule: 'closed-thread', target: 'main', thread })
+  expect(items(ev.id)[0].notif.params.content).toContain(ev.text)
+  expect(L.__events().mainObs(ev.id)).toEqual([])
+  expect(L.__events().get(ev.id)?.stopped_delivery).toBeUndefined()
+  const silent = answer('silent ' + close, { reply_to_id, urgency: 'silent' })
+  expect((await L.routeEvent(silent)).target).toBe('ledger')
+  expect(L.__events().get(silent.id)?.stopped_delivery).toBeUndefined()
+})
+
+test('WO-227: a stopped call reaches M1 only on reassignment, later calls batch and only quiet work completes at the router', async () => {
+  const { thread } = laneCall(71, 'idle')
+  const reports: any[] = []
+  L.holdMainOffers(60_000)
+  L.useItemReceiver({
+    claims: { owns: (id: string) => id === '701' || id === '703', inSession: () => false }, mode: { active: true },
+    receive: async (refs: any[]) => ({ given: new Set(refs.map(r => r.onsen_item_id)), gone: new Set() }),
+    report: (refs: unknown, outcome: string, fields: unknown) => reports.push({ refs, outcome, fields }),
+  } as any)
+  const call = (id: string, quiet = false) => answer(id, { text: '請回報進度', thread, hop: 7, no_reply: quiet, btcc_msg_id: id,
+    onsen_items: [{ onsen_item_id: id, onsen_version: 1, kind: 'call', from: 'eve' }] })
+  try {
+    const stop = call('701'), next = call('702'), quiet = call('703', true)
+    expect(await L.routeEvent(stop)).toMatchObject({ rule: 'thread-gate', handoff: true })
+    expect(items(stop.id)).toHaveLength(0)
+    expect(reports).toMatchObject([{ refs: [{ onsen_item_id: '701' }], outcome: 'reassigned' }])
+    const handed = call('701')
+    Object.assign(handed.onsen_items![0]!, { main: true, onsen_version: 2, reason: 'reassigned', note: reports[0].fields.note })
+    expect(await L.routeEvent(handed)).toMatchObject({ rule: 'onsen-main', target: 'main' })
+    expect(items(stop.id)).toMatchObject([{ state: 'queued', onsen_items: [{ onsen_item_id: '701', route_note: expect.stringContaining('已達轉手上限') }] }])
+    expect(L.__events().mainObs(stop.id)).toContainEqual(expect.objectContaining({ kind: 'peer', req: '701' }))
+    expect(await L.routeEvent(next)).toMatchObject({ rule: 'thread-gate', target: 'main', batch: true })
+    expect(items(next.id)).toMatchObject([{ reason: 'batched', onsen_items: [{ onsen_item_id: '702', route_note: expect.stringContaining('已交主線，併批') }] }])
+    expect(reports).toHaveLength(1)
+    expect(await L.routeEvent(quiet)).toMatchObject({ target: 'ledger' })
+    expect(items(quiet.id)).toHaveLength(0)
+    expect(reports.slice(1)).toMatchObject([{ refs: [{ onsen_item_id: '703' }], outcome: 'completed', fields: { note: expect.stringContaining('只記帳') } }])
+  } finally {
+    L.useItemReceiver(undefined)
+    L.holdMainOffers(0)
+  }
 })

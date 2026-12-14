@@ -20,6 +20,31 @@ function deps(routes: Record<string, (body: any) => { status: number; json: any 
 }
 const msg = (r: any) => String(r.content[0].text)
 
+test('mailbox_decide validates the delivery before recording and passes the call choice to the decision run', async () => {
+  expect(DECIDE_TOOL.inputSchema.properties.line.enum).toEqual(['mail', 'call'])
+  const events: any[] = []
+  const decision = { id: 8, decision: 'changed', note: '改到週四' }
+  const { d, seen } = deps({ 'POST /api/mesh/mail/8/decide': () => ({ status: 200, json: { ...decision, from: 'lynx', lane: 'kot.mail.1', card: CARD } }) },
+    { mailEvent: async j => { events.push(j); return 'queued' } })
+  for (const bad of [{ line: 'call' }, { line: 'call', because: '   ', reply_to: 8 }, { line: 'feed' }]) {
+    expect((await callInboxTool('mailbox_decide', { ...decision, ...bad }, d, false)).isError).toBe(true)
+  }
+  expect(seen).toHaveLength(0)
+  const r = await callInboxTool('mailbox_decide', { ...decision, line: 'call', because: '  有人在等  ' }, d, false)
+  expect(msg(r)).toContain('呼叫')
+  expect(msg(r)).toContain('排著')
+  expect(seen).toMatchObject([{ path: '/api/mesh/mail/8/decide', body: { decision: 'changed', note: decision.note } }])
+  expect(events).toMatchObject([{ id: 8, delivery: { line: 'call', because: '有人在等' } }])
+  await callInboxTool('mailbox_decide', { ...decision, line: 'mail' }, d, false)
+  expect(events[1]).not.toHaveProperty('delivery')
+  for (const fields of [{ no_reply: true }, { from_lane: 'kot.reflex.2' }]) {
+    const { d: quiet } = deps({ 'POST /api/mesh/mail/8/decide': () => ({ status: 200, json: { ...decision, card: CARD, ...fields } }) },
+      { mailEvent: async j => { events.push(j); return 'handed' } })
+    await callInboxTool('mailbox_decide', { ...decision, line: 'call', because: '有人在等' }, quiet, false)
+    expect(events.at(-1)).not.toHaveProperty('delivery')
+  }
+})
+
 test('list: a card line says what to decide, the decision deadline and the recommendation; a lane item names its lane; plain mail unchanged', async () => {
   const mail = [
     { id: 1, from: 'lynx', title: 'Lynx：維護時段', ask: '回可不可以', deadline: '2026-11-25T00:00:00+00:00', waited: '5 分鐘', status: 'lane_read', lane_read_at: '2026-11-24T06:00:00+00:00',

@@ -90,3 +90,39 @@ test('acceptance 2: batched items lead one delivery once they have waited LANES_
     expect(rowOf(r.id).thread).toBe(t0.id)
   } finally { delete process.env.LANES_DEFER_MAX_WAIT_S; await takeTurn() }
 })
+
+test('a body deadline alone cannot lead a main batch, an earlier explicit field still applies', async () => {
+  await L.__mainEvent({ event: 'Stop', pid })
+  L.__mainMailThread('206209')
+  const sent = Date.now() - 6 * 60_000
+  const facts = { item_kind: 'peer_mail', line: 'mail', refs: { conversation: '206209' }, sent_at: new Date(sent).toISOString() }
+
+  const quoted = mesh('eve', '> within 1m\n```\nby 00:00\n```', facts)
+  await L.routeEvent(quoted)
+  await L.__main().pump()
+  expect(items(quoted.id)[0]).toMatchObject({ state: 'queued', reason: 'batched' })
+  expect(items(quoted.id)[0].wake_at).toBeUndefined()
+  const mail = mesh('eve', '請 20 分鐘內交稿', facts)
+  expect(await L.routeEvent(mail)).toMatchObject({ target: 'main', batch: true })
+  expect(items(mail.id)[0].wake_at).toBeUndefined()
+  expect(L.__events().get(mail.id)?.body_deadline).toMatchObject({ phrase: '20 分鐘內', at: new Date(sent + 20 * 60_000).toISOString() })
+  await L.__main().pump()
+  expect(items(mail.id)[0].state).toBe('queued')
+  expect(items(quoted.id)[0].state).toBe('queued')
+  L.__mainMailThread('206211')
+  const earlier = mesh('chiron', 'within 1h', { ...facts, refs: { conversation: '206211' }, deadline: new Date(sent + 10 * 60_000).toISOString() })
+  expect(await L.routeEvent(earlier)).toMatchObject({ target: 'main', batch: true })
+  expect(items(earlier.id)[0].wake_at).toBe(sent - 5 * 60_000)
+  expect(await until(() => items(earlier.id)[0].state === 'offered')).toBe(true)
+  await takeTurn()
+})
+
+test('a decision call returns to the original mail conversation even with a colliding call number', async () => {
+  L.__mainMailThread('8799')
+  const thread = L.__threadByKey('mail', '8799')!.id
+  L.__lanesState().outbound['8802'] = { owner: 'main', thread: null, peer: 'eve', awaiting: true }
+  const r = mesh('eve', '週四可以', { reply_to_id: 'mail-8802', refs: { conversation: '8799' }, no_reply: true })
+  expect(await L.routeEvent(r)).toMatchObject({ target: 'main', thread })
+  expect(L.__events().mainObs(r.id)).toEqual([])
+  expect(L.__lanesState().outbound['8802'].answer).toBeUndefined()
+})

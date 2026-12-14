@@ -50,7 +50,7 @@ export type ClaimStore = {
   missingReceipt(id: string): boolean
   taken(row: InboxItem, ref: ItemRef, forMain?: boolean): void
   contextPrefix(refs?: ItemRef[]): string
-  bind(id: string, session: string, turn: string, registrySession?: string, text?: string): void
+  bind(id: string, session: string, turn: string, registrySession?: string, text?: string, routeNote?: string): void
   report(id: string, outcome: Outcome, fields?: ReportFields): boolean
   finalStop(session: string, turn: string): void
   continueBackground(refs: ItemRef[], session: string, turn: string): void
@@ -77,7 +77,14 @@ export class ItemReceiver {
   }
 
   bind(refs: ItemRef[] | undefined, session: string, turn: string, registrySession?: string, text?: string): void {
-    for (const ref of refs ?? []) if (this.claims.owns(ref.onsen_item_id, ref.onsen_version)) this.claims.bind(ref.onsen_item_id, session, turn, registrySession, text)
+    for (const ref of refs ?? []) {
+      if (!this.claims.owns(ref.onsen_item_id, ref.onsen_version)) continue
+      // A peek has no claim. Attach the public routing decision to the first genuine session report.
+      const note = ref.kind !== 'call' && ref.kind !== 'mail' ? undefined
+        : session === 'main' ? ref.route_note ?? '分流：已交主線（主線接手）'
+        : ref.kind === 'mail' ? '分流：已交車道（車道處理來信）' : '分流：已交車道（車道處理這次呼叫）'
+      this.claims.bind(ref.onsen_item_id, session, turn, registrySession, text, note)
+    }
   }
 
   async receiveForSession(refs: ItemRef[], options: { hook?: boolean; binding?: boolean; onGone?: (ids: Set<string>) => void;
