@@ -51,21 +51,24 @@ function fakeOnsen() {
     }
     const readError = readErrors.get(path)
     if (readError != null) return json(readError, {})
+    if (path === '/me') return json(200, { name: AGENT, history_search: true })
     if (path.startsWith('/messages?')) {
       const rows = [...store.values()].filter(r => r.agent === url.searchParams.get('agent'))
+        .filter(r => !url.searchParams.get('id') || '#' + r.id === url.searchParams.get('id'))
         .filter(r => !url.searchParams.get('before') || r.id < Number(url.searchParams.get('before')))
         .filter(r => !url.searchParams.get('chat') || r.chat === url.searchParams.get('chat'))
         .filter(r => !url.searchParams.get('q') || r.body.includes(url.searchParams.get('q')!))
         .sort((a, b) => b.id - a.id)
       const lim = Number(url.searchParams.get('limit') ?? 20)
-      return json(200, { messages: rows.slice(0, lim).map(r => ({ id: r.id, at: r.sent_at, direction: r.direction, sender: r.direction === 'in' && r.sender === `tg:${JOEY}` ? 'joey' : r.sender,
+      return json(200, { size_cut: 0, messages: rows.slice(0, lim).map(r => ({ agent: r.agent, id: r.id, at: r.sent_at, direction: r.direction, sender: r.direction === 'in' && r.sender === `tg:${JOEY}` ? 'joey' : r.sender,
         kind: r.kind, body: r.body.length > 300 ? r.body.slice(0, 300) : r.body, truncated: r.body.length > 300, edited: false, client_msg_id: r.client_msg_id ?? null,
         reply_to_client_msg_id: r.reply_to_client_msg_id ?? null, status: r.status, backfilled: false, chat: r.chat })), total: rows.length })
     }
-    const one = /^\/messages\/(\d+)$/.exec(path)
+    const one = /^\/api\/onsen\/messages\/(\d+)$/.exec(url.pathname)
     if (one) {
-      const r = [...store.values()].find(x => x.id === Number(one[1]))
-      return r ? json(200, { ...r, at: r.sent_at, events: [...events.values()].filter(e => e.target_client_msg_id === r.client_msg_id && e.chat === r.chat) }) : json(404, { error: 'not found' })
+      const member = url.searchParams.get('agent')
+      const r = [...store.values()].find(x => x.id === Number(one[1]) && (!member || member === x.agent))
+      return r ? json(200, { ...r, deleted: false, at: r.sent_at, events: [...events.values()].filter(e => e.target_client_msg_id === r.client_msg_id && e.chat === r.chat) }) : json(404, { error: 'not found' })
     }
     const alias = /^\/alias\/telegram\/([^/]+)\/([^/]+)\/(\d+)$/.exec(path)
     if (alias) {
@@ -345,7 +348,8 @@ describe('chat_history', () => {
     for (const id of ['tg:123', '#2', 'onsen:2', 'form-2']) expect(await c.callChatHistoryTool({ agent: member, id })).toEndWith(member)
     expect(on.calls.some(r => r.path === `/alias/telegram/${member}/${JOEY}/123`)).toBe(true)
     expect(await c.callChatHistoryTool({ agent: member, id: '#1' })).toContain('找不到')
-    expect(on.calls.at(-1)?.path).toBe('/messages?agent=worker&before=2&limit=1')
+    expect(on.calls.at(-1)?.path).toBe('/messages?agent=worker&limit=1&id=%231')
+    expect(on.calls.some(r => r.path === '/messages/1?agent=worker')).toBe(false)
     expect(on.calls.at(-1)?.headers.authorization).toBe(`Bearer ${CRED}`)
   })
 
@@ -353,7 +357,7 @@ describe('chat_history', () => {
     const on = fakeOnsen(), c = client(tmp(), on.f), agent = 'worker'
     c.recordMessage(inboundItem(AGENT, tgMsg(123, 'local only'), 'local only'))
     const deny = '你不是 worker 的主管或稽核，讀不到它的對話。'
-    const paths = [`/messages?agent=worker&limit=20&chat=${JOEY}`, `/alias/telegram/worker/${JOEY}/123`, '/messages?agent=worker&before=2&limit=1']
+    const paths = [`/messages?agent=worker&limit=20&chat=${JOEY}`, `/alias/telegram/worker/${JOEY}/123`, '/messages?agent=worker&limit=1&id=%231']
     for (const path of paths) on.readErrors.set(path, 403)
     for (const id of [undefined, 'tg:123', '#1']) expect(await c.callChatHistoryTool({ agent, id })).toBe(deny)
     on.st.down = true
@@ -376,7 +380,7 @@ describe('chat_history', () => {
     expect(new URLSearchParams(q.path.split('?')[1]).get('agent')).toBe(AGENT)
     expect(new URLSearchParams(q.path.split('?')[1]).get('chat')).toBe(JOEY)       // Joey's DM chat by default
     const lines = out.split('\n')
-    expect(lines[0]).toMatch(/^\d\d-\d\d \d\d:\d\dZ｜Joey｜#1 tg:2166｜第一則 ⏎ 第二行$/)
+    expect(lines[0]).toMatch(/^adam \/ 1828｜\d\d-\d\d \d\d:\d\dZ｜Joey｜#1 tg:2166｜第一則 ⏎ 第二行$/)
     expect(lines[1]).toMatch(/｜main｜#2 tg:2168｜收到$/)
     expect(lines[2]).toMatch(/｜chiron\.reflex\.2｜#3 tg:2170｜x{300}…（全文用 id 取）$/)
     expect(lines[3]).toMatch(/｜系統｜#4 tg:2171｜值班$/)
@@ -406,15 +410,15 @@ describe('chat_history', () => {
     await c.syncNow(true)
 
     const start = on.calls.length
-    expect(await c.queryHistory({ id: '1' })).toContain('#3 tg:1\nJoey DM')
-    expect(await c.queryHistory({ id: '1', chat: String(group.id) })).toContain('#2 tg:1\ngroup')
+    expect(await c.queryHistory({ id: '1' })).toContain('#3 tg:1\n│ Joey DM')
+    expect(await c.queryHistory({ id: '1', chat: String(group.id) })).toContain('#2 tg:1\n│ group')
     expect(await c.queryHistory({ id: '2' })).toContain('找不到')
     expect(on.calls.slice(start).map(x => x.path)).toEqual([
       `/alias/telegram/${AGENT}/${JOEY}/1`, '/messages/3',
       `/alias/telegram/${AGENT}/${group.id}/1`, '/messages/2',
       `/alias/telegram/${AGENT}/${JOEY}/2`,
     ])
-    expect(await c.queryHistory({ id: '#1' })).toContain('#1 tg:182\nother conversation')
+    expect(await c.queryHistory({ id: '#1' })).toContain('#1 tg:182\n│ other conversation')
   })
 
   test('full text and events by list id, Telegram alias, or the Onsen ids used in reply and page tags', async () => {
@@ -472,7 +476,10 @@ describe('chat_history', () => {
     on.st.hang = true
     const answer = await c.queryHistory({ id: '3114' })
     expect(answer.split('\n')[0]).toMatch(/Onsen 連不上.*秒內沒回應.*本機暫存/)
-    expect(answer).toEndWith('tg:3114\nDM')
+    expect(answer).toEndWith('tg:3114\n│ DM')
+    const search = await c.queryHistory({ q: 'missing|DM|edit' })
+    expect(search).toContain('tg:3114｜DM')
+    expect(search).not.toMatch(/another|group/)
   })
 
   test('HTTP 503 fetching a resolved id uses the spool, where only Telegram ids are known', async () => {
@@ -480,7 +487,7 @@ describe('chat_history', () => {
     c.recordMessage(inboundItem(AGENT, tgMsg(3114, 'cached copy'), 'cached copy'))
     await c.syncNow(true)
     on.readErrors.set('/messages/1', 503)
-    expect(await c.queryHistory({ id: '3114' })).toMatch(/Onsen 連不上（HTTP 503）.*本機暫存[\s\S]*tg:3114\ncached copy$/)
+    expect(await c.queryHistory({ id: '3114' })).toMatch(/Onsen 連不上（HTTP 503）.*本機暫存[\s\S]*tg:3114\n│ cached copy$/)
     on.st.status5xx = true
     expect(await c.queryHistory({ id: '#3114' })).toMatch(/Onsen 連不上（HTTP 503）.*本機暫存[\s\S]*找不到 #3114。$/)
   })
@@ -513,20 +520,21 @@ describe('chat_history', () => {
     expect(parseWhen('', now)).toBeUndefined()
     expect(() => parseWhen('昨天', now)).toThrow('看不懂時間')
     expect(formatList([], 0)).toContain('共 0 則，顯示 0 則')
-    expect(formatFull({ id: 7, at: '2026-11-24T21:45:00Z', direction: 'in', sender: 'joey', body: 'b', client_msg_id: '9', events: [] })).toBe('11-24 21:45Z｜Joey｜#7 tg:9\nb')
+    expect(formatFull({ id: 7, at: '2026-11-24T21:45:00Z', direction: 'in', sender: 'joey', body: 'b', client_msg_id: '9', events: [] })).toBe('11-24 21:45Z｜Joey｜#7 tg:9\n│ b')
+    expect(formatFull({ id: 8, agent: 'kot', chat: '-10042', direction: 'in', sender: 'agent:eve', from: 'eve', body: 'hi' })).toContain('｜eve｜#8\n│ hi')
     // the full row as the live API gives it (fleet-core b82ab67, read 11-25): sender agent:<name> + sender_part, the Telegram id in meta / aliases
     expect(formatFull({ id: 15200, agent: 'epeius', chat: '1828173984', at: '2026-11-24T21:54:34+00:00', direction: 'out', sender: 'agent:epeius', sender_part: 'main', kind: 'text',
       body: 'b', status: 'ok', meta: { source: 'session-jsonl:reply', client_msg_id: '538' }, aliases: [{ client: 'telegram', scope: 'epeius', client_ref: '1828173984:538' }], attachments: [], events: [] }))
-      .toBe('11-24 21:54Z｜main｜#15200 tg:538\nb')
+      .toBe('epeius / 1828173984｜11-24 21:54Z｜main｜#15200 tg:538\n│ b')
     expect(formatFull({ id: 1, at: '2026-11-24T21:54:34Z', direction: 'out', sender: 'agent:epeius', sender_part: 'epeius.reflex.1', body: 'x', aliases: [{ client: 'telegram', client_ref: '1:77' }] }))
-      .toBe('11-24 21:54Z｜epeius.reflex.1｜#1 tg:77\nx')
+      .toBe('11-24 21:54Z｜epeius.reflex.1｜#1 tg:77\n│ x')
   })
 
   test('WO-197 (Chiron 18:46Z, 「轉傳自 [object Object]」): a forwarded message names who it came from as the tag does, whatever shape Onsen keeps it in', () => {
     // GET /api/onsen/messages/<id>: forward_from is JSONB (fleet-core onsen._forward): {origin: <the daemon's one-line form>} (switch off, tg:1159),
     // {origin: <the bridge's display name>} (connector, tg:1139)
     const row = (forward_from: unknown) => ({ id: 43683, at: '2026-11-26T17:49:57Z', direction: 'in', sender: 'joey-test', body: 'R4：只回一個字：好', client_msg_id: '1159', forward_from, events: [] })
-    expect(formatFull(row({ origin: 'tg:6736970916 @awesometon5 awesometon5' }))).toBe('11-26 17:49Z｜joey-test｜#43683 tg:1159｜轉傳自 awesometon5\nR4：只回一個字：好')
+    expect(formatFull(row({ origin: 'tg:6736970916 @awesometon5 awesometon5' }))).toBe('11-26 17:49Z｜joey-test｜#43683 tg:1159｜轉傳自 awesometon5\n│ R4：只回一個字：好')
     expect(formatFull(row({ origin: 'awesometon5' }))).toContain('｜轉傳自 awesometon5\n')
     expect(formatFull(row({ origin: 'tg:42 Mary Ann' }))).toContain('｜轉傳自 Mary Ann\n')
     expect(formatFull(row({ origin: 'hidden:Old Friend' }))).toContain('｜轉傳自 Old Friend\n')
@@ -602,4 +610,19 @@ describe('WO-162: the newest status does not wait behind a pass', () => {
     expect(c.fastStats.sent).toBe(0)
     c.stop()
   })
+})
+
+test('local history hides withdrawn originals and edits, including in searches', async () => {
+  const on = fakeOnsen(), c = client(tmp(), on.f, { cred: null })
+  c.recordMessage(inboundItem(AGENT, tgMsg(3114, 'private-msg'), 'private-msg'))
+  for (const kind of ['edit', 'retract'] as const) c.recordEvent({
+    agent: AGENT, kind, actor: 'main', chat: JOEY, client: 'telegram', target_client_msg_id: '3114',
+    idem_key: 'local-' + kind, at: '2026-12-14T08:12:00Z', body: 'private-edit',
+  })
+  for (const args of [{}, { id: '3114' }]) {
+    const answer = await c.queryHistory(args)
+    expect(answer).toContain('訊息已刪除')
+    expect(answer).not.toContain('private')
+  }
+  expect(await c.queryHistory({ q: 'private' })).toContain('共 0 則')
 })

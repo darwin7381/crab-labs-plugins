@@ -170,6 +170,26 @@ If a registry entry is invalid, the daemon moves it to `watch-keep.rejected.json
 
 With lanes off, a result stays in the private outbox until the main's transcript shows its channel receipt. The connector waits for the client to be ready and retries missing receipts after the usual grace period. After the retry limit, delivery waits for a new stream.
 
+## Onsen conversation history
+
+Use `chat_history` from a main session or lane. Codex jobs and scripts can use `onsen-history` with the same parameter names prefixed by `--`. On startup the connector links both `onsen-history` and `agent-watch` into `~/.local/bin`. The command needs Bun on PATH and makes read-only requests to `ONSEN_BASE` (default `https://core.kbro.ai/api/onsen`).
+
+```sh
+onsen-history --from joey --since 2h --q '平均價|區間'
+onsen-history --agent kot,sandwich-duke --direction out --full --json
+onsen-history --scope subordinates --since 3d --until 1h --limit 50
+onsen-history --ids '6402,tg:6420,#209031' --full
+onsen-history --id_range 6398-6476 --export md > conversation.md
+```
+
+The command uses `ONSEN_CREDENTIAL_FILE` when set. Otherwise it reads the calling member's mesh credential under `.agent-inbox-state` in `AGENT_WORKSPACE_DIR`, the parent of `TELEGRAM_STATE_DIR`, or the nearest enclosing workspace. When both `ONSEN_CREDENTIAL_FILE` and `AGENT_WORKSPACE_DIR` are set, they must point to the same credential. The CLI prints the authenticated member from `/me` to stderr before showing results. It stops on a mismatch with `LANES_AGENT`, `AGENT_INBOX_SELF` or the member named by a configured `claude-<member>` workspace. Selecting `--agent` only changes which conversations to request. Supervisors can query their direct reports and auditors can query other members. One unauthorized member fails the whole request.
+
+Search the original and edited text with `--q`. A vertical bar separates alternatives, so `'10%|file_name'` finds either literal string. The server returns HTTP 400 for a blank query. Withdrawn messages show a deletion marker and never match a text search. Full text marks continuation lines with `│`. Markdown indents every body line and adds a visible bar.
+
+New selectors require Onsen 0.45.0. Both clients check for `history_search` before using them and reject incompatible responses after a rollback. A global ID requested for a member must first appear in that member's history. A multi-member query requires a chat or a start time. Lists default to the member's DM with Joey. Use `--chat` for a specific chat. `--id 6402` and `--id tg:6402` look up the chat's number. Quote Onsen IDs like `--id '#209031'`. Choose one of `--id`, `--ids`, and `--id_range`. Ranges include both endpoints. The default page has 20 messages, or 200 for IDs and ranges. Full lists and Markdown keep whole messages up to 2 MiB. To continue, pass the oldest returned Onsen number to `--before`.
+
+Use `--json` for the server's JSON, with lists newest first. The first page counts up to 1,000 matches. With `--before` the server counts only the next page and checks for another result. When `total_capped` is true, `total` is a lower bound, displayed with `+`. The `size_cut` field counts rows omitted from this page by the byte limit. Text and Markdown show the selected messages oldest first. Combining `--json` and `--export md` returns an object with a `markdown` field. Errors go to stderr with a nonzero exit code. See `onsen-history --help` for all flags.
+
 ## Observability
 
 `agent-watch wait <member> --until offline` ends when the member reports going offline or goes 90 seconds without a report. Use `offline:N` to change the threshold. A member that has never reported matches immediately. `stuck:N` also matches silence after the longer of N and 90 seconds. The output names the condition that woke the wait and exits with code 0.
