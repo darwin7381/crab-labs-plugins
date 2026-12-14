@@ -27,11 +27,17 @@ const states: Record<string, string> = { busy: '工作中', running: '執行中'
   idle: '閒置', waiting: '等待中', paused: '暫停', stuck: '停滯', walled: '額度受限', offline: '離線', online: '在線', starting: '啟動中', unknown: '狀態未明' }
 const label = (s: string) => states[s] ?? clean(s) ?? '狀態未明'
 
+export const isKeptRow = (r: { kind?: string; id?: string | null }) => r.kind === 'shell' && typeof r.id === 'string' && r.id.startsWith('keep-')
+
 export function watchRow(raw: any, member: string, now: number) {
+  const kept = isKeptRow(raw)
+  if (kept) raw = { kind: 'shell', id: raw.id, description: raw.description, state: raw.state, started_at: raw.started_at, last_activity_at: raw.last_activity_at }
   const step = raw.doing ?? raw.last_tool
-  const last = stamp(raw.last_activity_at ?? step?.since ?? raw.activity_since ?? raw.started_at)
+  const input = count(raw.tokens?.in), output = count(raw.tokens?.out)
+  const last = stamp(raw.last_activity_at ?? step?.since ?? raw.activity_since ?? (kept ? null : raw.started_at))
   return { member, id: clean(raw.id, 128), handle: null as string | null, kind: clean(raw.kind) ?? 'subagent', for: clean(raw.for, 120),
     title: clean(raw.title || raw.description), state: clean(raw.state ?? raw.activity) ?? 'unknown', parent: clean(raw.parent, 128), model: clean(raw.model, 120),
+    ...(input !== null && output !== null ? { tokens: { in: input, out: output } } : {}),
     started_at: stamp(raw.started_at ?? raw.turn?.started_at ?? raw.activity_since), last_activity_at: last, ended_at: stamp(raw.ended_at),
     quiet_s: count(raw.quiet_s) ?? age(last, now), doing: clean(step?.tool ?? step?.name ?? (step?.kind === 'thinking' ? '思考中' : step?.kind === 'writing' ? '撰寫中' : null)),
     what: clean(step?.what ?? raw.what, 120), last_text: clean(raw.result ?? raw.last_text, 300), steps: null as Steps | null, note: null as string | null }
@@ -179,10 +185,15 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
     m.age_s === null ? '（沒有回報時間）' : m.stale ? '（' + Math.floor(m.age_s / 60) + ' 分鐘沒回報）' : duration(m.age_s) + '前回報'].filter(Boolean).join('　')
 }
 export function rowLine(r: WatchRow, now = Date.now()) {
+  if (isKeptRow(r)) {
+    const elapsed = age(r.started_at, now)
+    return [r.title, label(r.state), elapsed === null ? null : duration(elapsed) + '前開始'].filter(Boolean).join('　')
+  }
   return [r.handle, r.title || r.id || '子 agent', r.title && r.id ? '[' + r.id + ']' : null, label(r.state), r.kind,
     r.parent ? '上層 ' + r.parent : null, r.model, r.started_at ? dayTime(r.started_at, now) + ' 開始' : null,
     // a running row: how long it has been silent; one that is over: how long ago it stopped moving (「靜默 1,781 秒」 on a finished job read as a stall)
     [r.doing,r.what].filter(Boolean).join(' '), r.quiet_s === null ? null : r.state === 'running' ? quietMark(r) + '靜默 ' + duration(r.quiet_s) : duration(r.quiet_s) + '前停',
+    r.tokens ? '用量 入 ' + r.tokens.in.toLocaleString('en-US') + '／出 ' + r.tokens.out.toLocaleString('en-US') : null,
     r.last_text ? '結果 ' + r.last_text : null].filter(Boolean).join('　')
 }
 export function stepsText(member: string, value: Steps): string {
@@ -230,7 +241,11 @@ export function renderWatch(s: Snapshot, opts: { now: number; detail: boolean; m
           w.tasks ? '待辦 ' + (w.tasks.open ?? '—') + ' 件' + (w.tasks.in_progress.length ? '，進行中：' + w.tasks.in_progress.join('、') : '') : null].filter(Boolean)
         if (parts.length) add('  工作　' + parts.join('　'), () => { out.work = { ...w, commitments: [] } })
         else out.work = { ...w, commitments: [] }
-        for (const c of w.commitments) add('  承諾　' + [c.id,'對 ' + (c.who ?? '—'),c.what,c.due ? '期限 ' + dayTime(c.due,opts.now) : null].filter(Boolean).join('　'), () => out.work?.commitments.push(c))
+        for (const c of w.commitments) {
+          const late = c.due ? opts.now - Date.parse(c.due) : 0
+          add('  承諾　' + [c.id,'對 ' + (c.who ?? '—'),c.what,c.due ? '期限 ' + dayTime(c.due,opts.now) : null,
+            late > 0 ? '逾時 ' + Math.floor(late / 60_000) + ' 分' : null].filter(Boolean).join('　'), () => out.work?.commitments.push(c))
+        }
       }
       for (const session of m.sessions) if (session.id !== 'main') {
         const details = [contextDetail(session.work), session.blockers[0]?.summary].filter(Boolean).join('　')

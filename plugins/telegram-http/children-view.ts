@@ -176,6 +176,11 @@ export class ChildrenReader {
 
   constructor(private readonly sources: Sources, private readonly notice?: MainShellNotice) {}
 
+  clear(pid: number, started: number, from: string, to: string, at: number): void {
+    this.notice?.clear(pid + '/' + started, started, from, to, at)
+    this.composed = -Infinity
+  }
+
   /** A hook can arrive before the next status tick. Check its registered process and
    * session, and never consume a cached result that was composed for another main. */
   restartNote(pid: number, sid: string): string {
@@ -183,6 +188,8 @@ export class ChildrenReader {
     const main = this.sources.main(), now = (this.sources.now ?? Date.now)()
     if (!main?.alive || main.pid !== pid || main.session_id !== sid || !main.processKey || main.processSince == null) return ''
     this.notice.observe(main.processKey, main.processSince)
+    const clear = this.notice.cleared(main.processKey)
+    if (clear && clear.to !== sid) return ''
     if (this.notice.scanSince(main.processKey, now) === undefined) return ''
     if (this.composedMain?.processKey !== main.processKey || this.composedMain.session_id !== sid) this.composed = -Infinity
     const view = this.read()
@@ -233,8 +240,8 @@ export class ChildrenReader {
   }
 
   agentRows(agents: number | null, pinOrder: readonly string[], pinned: AgentActivity[], features: RowFeatures, warn: (message: string) => void): AgentActivity[] {
-    if (!this.read()) return features.detail ? [] : pinned
-    return watchAgentRows(this.reports, features, agents, pinOrder, pinned, (this.sources.now ?? Date.now)(), warn)
+    const reports = this.read() ? this.reports : []
+    return watchAgentRows(reports, features, agents, pinOrder, pinned, (this.sources.now ?? Date.now)(), warn)
   }
 
   private compose(now: number): Required<ChildrenView> | null {
@@ -324,10 +331,15 @@ export class ChildrenReader {
           this.notice.observe(main.processKey, main.processSince)
           restartSince = this.notice.scanSince(main.processKey, now)
         }
-        const owner = { ...main, since: main.processSince ?? main.since, restartSince, parent: 'main' }
+        const clear = main.processKey && this.notice?.cleared(main.processKey)
+        const owner = { ...main, since: clear ? clear.at : main.processSince ?? main.since, restartSince: clear ? undefined : restartSince, parent: 'main' }
         for (const old of main.previous ?? []) {
-          if (old.session_id !== main.session_id && dirname(old.transcript) === main.dir) owners.push({ ...owner, ...old })
+          if (old.session_id !== main.session_id && (!clear || old.session_id !== clear.from) && dirname(old.transcript) === main.dir) owners.push({ ...owner, ...old })
         }
+        // The lanes-off daemon has no journal. Rebuild only the registered old
+        // session's filename in the same project, including after a cold start.
+        if (clear && clear.from !== main.session_id && fileId(clear.from))
+          owners.push({ ...owner, session_id: clear.from, transcript: join(main.dir, clear.from + '.jsonl'), restartSince })
         owners.push({ ...owner, transcript: join(main.dir, main.session_id + '.jsonl') })
       }
       // One malformed lane row is left out; it does not empty the view (the main's own sub-agents are above).

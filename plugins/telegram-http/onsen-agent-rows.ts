@@ -52,7 +52,7 @@ export function validAgentRow(a: any): a is AgentActivity {
 
 export const MAX_AGENT_ROWS = 20
 
-export type RowFeatures = { detail: boolean; job: boolean; shell: boolean; member: string }
+export type RowFeatures = { detail: boolean; job: boolean; shell: boolean; member: string; kept?: AgentActivity[] }
 export type ReportChild = { child: Child; id: string; lastTool: AgentActivity['last_tool']; walled?: boolean }
 
 /** Build from all local children before the health view's display cap. The two rows from
@@ -62,6 +62,11 @@ export function watchAgentRows(children: ReportChild[], features: RowFeatures, a
   const active: AgentActivity[] = [], jobs: AgentActivity[] = [], ended: { row: AgentActivity; at: number }[] = []
   const ids = new Map(children.map(({ child, id }) => [child.id, id]))
   const cutoff = now - 10 * 60_000
+  if (features.shell) for (const row of features.kept ?? []) {
+    if (!validAgentRow(row)) continue
+    if (row.state === 'running') jobs.push(row)
+    else ended.push({ row, at: Date.parse(row.last_activity_at!) })
+  }
   for (const { child: c, id, lastTool, walled } of children) {
     const work = c.kind === 'job' || c.kind === 'shell'
     if (!(c.kind === 'job' ? features.job : c.kind === 'shell' ? features.shell : features.detail)) continue
@@ -85,7 +90,7 @@ export function watchAgentRows(children: ReportChild[], features: RowFeatures, a
     if (!live) ended.push({ row, at })
     else (work ? jobs : active).push(row)
   }
-  const activityAt = (r: AgentActivity) => r.last_activity_at ? Date.parse(r.last_activity_at) : -Infinity
+  const activityAt = (r: AgentActivity) => r.last_activity_at || r.started_at ? Date.parse((r.last_activity_at ?? r.started_at)!) : -Infinity
   const newest = (a: AgentActivity, b: AgentActivity) => activityAt(b) - activityAt(a) || a.id!.localeCompare(b.id!)
   const rank = (r: AgentActivity) => { const i = pinOrder.indexOf(r.id!); return i < 0 ? pinOrder.length : i }
   active.sort((a, b) => Number(a.state === 'walled') - Number(b.state === 'walled') || newest(a, b))

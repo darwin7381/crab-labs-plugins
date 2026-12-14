@@ -27,6 +27,7 @@ import {
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes, randomUUID, timingSafeEqual } from 'crypto'
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, statSync, renameSync, realpathSync, chmodSync, appendFileSync, openSync, closeSync, readSync, existsSync } from 'fs'
 import { homedir, hostname } from 'os'
@@ -77,11 +78,12 @@ import { ensureCommandLink } from './watch-install.ts'
 import { fileId as validFileId } from './background-agent-history.ts'
 import { CrawlHints } from './watch-harness.ts'
 import { watchAuthorized, watchHttp } from './watch-http.ts'
-import { WATCH_TOOL, Watch, PeekResponder } from './watch-tool.ts'
+import { WATCH_TOOL, Watch, WatchError, PeekResponder } from './watch-tool.ts'
+import { KeptWatches, WATCH_KEEP_TOOL, type RecordOffer, type WatchNotice } from './watch-keep.ts'
 import { MESSAGE_TOOL, MessageTool } from './message-tool.ts'
 import { WatchStarts } from './watch-starts.ts'
 import { WatchWork } from './watch-work.ts'
-import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, type Verdict as WatchVerdict } from './watch-verdict.ts'
+import { WatchHistory, watchVerdict, watchSettings, menuOf, waitsForChildren, publishVerdict, withWatchCounts, type Verdict as WatchVerdict } from './watch-verdict.ts'
 import { daemonChildren } from './children-daemon.ts'
 import { queueOrigin, type QueueSender } from './onsen-queue.ts'
 import { SESSION_START_WITH_CONTEXT, type MainEvent } from './lanes-main.ts'
@@ -1340,6 +1342,8 @@ const PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp'])
 // originating server so the right claude session resumes.
 const activeServers = new Set<Server>()
 const serverSessionId = new WeakMap<Server, string>()  // server → its session id
+const watchCallerPid = new AsyncLocalStorage<number | null>()
+let keptWatches: KeptWatches | undefined
 const sseOpen = new Map<string, boolean>()             // session id → SSE GET stream open?
 const memQueue = new Map<string, Array<{ method: string; params: unknown }>>()  // session id → pending notifs while SSE not open
 // SSE open ≠ ready (2026-11-17, Atlas btcc 9738): Claude Code registers its channel-notification handler
@@ -1670,6 +1674,14 @@ async function replayPendingFromDisk(server: Server): Promise<number> {
   replayRunning = true
   try { return await replayPendingFromDiskLocked(server) } finally { replayRunning = false }
 }
+async function pushReady(server: Server, notif: { method: string; params: unknown }, beforeWrite?: () => void): Promise<boolean> {
+  const sid = serverSessionId.get(server)
+  if (!sid || !sseReady(sid)) return false
+  beforeWrite?.()
+  await server.notification(notif as Parameters<Server['notification']>[0])
+  return true
+}
+
 async function replayPendingFromDiskLocked(server: Server): Promise<number> {
   // 🔴 SSE-open gate. `server.notification()` RESOLVES even when the SSE stream
   // is not yet open — the write lands in a stream nobody is reading — and this
@@ -1703,7 +1715,7 @@ async function replayPendingFromDiskLocked(server: Server): Promise<number> {
         // lanes-golive (C3): a parked delivery goes back through the one entrance (the router), never straight into whichever session is open
         if (!(await laneRedeliver(notif))) break
       } else {
-        await server.notification(notif as Parameters<Server['notification']>[0])
+        if (!await pushReady(server, notif)) break
         recordDelivery(notif)
       }
       try { rmSync(fullPath) } catch {}
@@ -2869,7 +2881,7 @@ function buildServer(): Server {
       instructions: INBOX_TEXT,
     } : {
       capabilities: {
-        tools: Lanes.LANES_ON ? { listChanged: true } : {},     // 002m (LG1): a session found not to be the main is told to list its tools again (lanes only)
+        tools: Lanes.LANES_ON || CONNECTOR ? { listChanged: true } : {},     // main-only tools depend on stream ownership
         experimental: {
           'claude/channel': {},
           // Permission-relay opt-in (anthropics/claude-cli-internal#23061).
@@ -3042,6 +3054,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => {
     },
     ...(Lanes.LANES_ON ? [...Lanes.mainToolDefs(), noteDecideListed(serverSessionId.get(mcp))] : []),
     WATCH_TOOL,
+    ...(keptWatches && watchMainPid(serverSessionId.get(mcp)) ? [WATCH_KEEP_TOOL] : []),
     MESSAGE_TOOL,
     ...(onsen ? [Onsen.CHAT_HISTORY_TOOL] : []),   // Onsen (WO-139): not main-only; every lane has it too (lanes.ts LANE_TOOLS)
     ...(onsen?.cfg.record ? [Onsen.FORM_CLOSE_TOOL] : []),   // WO-153: close a page form it sent (recording on only); every lane has it too (LanesDeps.formClose)
@@ -3086,6 +3099,15 @@ mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.a
     return { content: [{ type: 'text', text: r.text }], ...(r.isError ? { isError: true } : {}) }
   }
   try {
+    if (req.params.name === WATCH_KEEP_TOOL.name) {
+      // Check the POST as well as the session's stream. Unknown ownership
+      // cannot authorize a command, even during reconnect or before registration.
+      const pid = watchMainPid(serverSessionId.get(mcp))
+      if (!keptWatches || !pid || watchCallerPid.getStore() !== pid)
+        return { content: [{ type: 'text', text: Lanes.notMainRefusal(req.params.name) }], isError: true }
+      try { return { content: [{ type: 'text', text: JSON.stringify(keptWatches.call(args)) }] } }
+      catch (err) { return { content: [{ type: 'text', text: err instanceof WatchError ? err.message : 'watch_keep 無法寫入狀態。' }], isError: true } }
+    }
     if (req.params.name === WATCH_TOOL.name) {
       return { content: [{ type: 'text', text: await watchTool.call(args, serverSessionId.get(mcp), extra.signal) }] }
     }
@@ -3242,6 +3264,7 @@ let shuttingDown = false
 function shutdown(reason: string): void {
   if (shuttingDown) return
   shuttingDown = true
+  keptWatches?.shutdown()
   takeMode?.stop()
   itemClaims?.stop()
   log('warn', `shutting down (reason: ${reason}) uptime=${process.uptime().toFixed(1)}s`)
@@ -4587,6 +4610,15 @@ function restartNote(pid: number, sid: string): string {
 const lanesAgent = process.env.LANES_AGENT ?? INBOX_SELF
 const watchHistory = new WatchHistory(), watchSince = new Since()
 const watchStarts = new WatchStarts(STATE_DIR)
+function sessionRegistered(pid: number, sid: string, source: string | null, at: string, before?: string) {
+  const previous = watchStarts.register(pid, sid, source, at, before)
+  if (!Lanes.LANES_ON && keptWatches && !previous) {
+    for (const s of activeServers) if (watchMainPid(serverSessionId.get(s)) === pid) void s.sendToolListChanged().catch(() => {})
+  }
+  if (source !== 'clear' || !previous || previous === sid) return
+  const started = launchedAt(pid)
+  if (started != null) childrenView.clear(pid, started, previous, sid, Date.parse(at))
+}
 const watchWork = new WatchWork(process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), TRANSCRIPT_DIR,
   () => {
     const gen = Lanes.mainGenRow(), start = watchStarts.registration(gen?.session_id ?? registry.mainSessionId())
@@ -4611,6 +4643,7 @@ function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
     try { openTasks = readOpenTasks(taskListId(sid, watchHistory.taskListFor(sid) ?? (gen?.session_id === sid ? gen.task_list_id : undefined)), now).length } catch {}
   }
   localVerdict = watchVerdict({ view: r.view, observation: r.observation, children, history: watchHistory.read(path, sid), openTasks,
+    commitmentDues: r.view.state === 'idle' ? watchWork.commitmentDues(now) : undefined,
     menuSince: watchSince.at('watch.menu', JSON.stringify([sid, menuOf(r.view, r.observation)]), now),
     wallSince: watchSince.at('watch.wall', JSON.stringify([sid, !!r.view.detail?.walled || r.view.state === 'walled']), now),
     noRunningSince: watchSince.at('watch.children', JSON.stringify([sid, waitsForChildren(r.view, r.observation) && !!children && !children.children.some(c => c.kind === 'subagent' && c.state === 'running')]), now),
@@ -4618,6 +4651,7 @@ function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
   watchWork.sessions(r.observation, id => childrenView.transcriptFor(id), ONSEN_AGENT || lanesAgent)
 }
 const watchTool = new Watch({ stateDir: STATE_DIR, agent: ONSEN_AGENT || lanesAgent, children: () => childrenView.read(), transcript: target => childrenView.transcriptFor(target),
+  kept: () => keptWatches?.rows() ?? [],
   registry: loadInboxRegistry,
   sentRoutes: names => messageTool.routes?.recent(names) ?? Promise.resolve([]),
   request: onsen ? (method, path, body, timeout, signal) => onsen.request(method, path, body, timeout, undefined, signal) : undefined,
@@ -4626,6 +4660,49 @@ const watchTool = new Watch({ stateDir: STATE_DIR, agent: ONSEN_AGENT || lanesAg
     return { ...(localWatchRecord?.view ?? {}), ...(onsenStatusNow?.() as object ?? {}), observation: localWatchRecord?.observation, verdict: localVerdict }
   } })
 const backgroundAgents = (sid: string | null) => background.read(TRANSCRIPT_DIR, sid)
+function watchMainPid(sid?: string): number | null {
+  if (!sid || !CONNECTOR || !streamLive(sid)) return null
+  if (Lanes.LANES_ON) return Lanes.isMainMcpSession(sid) ? Lanes.mainGenRow()?.pid ?? null : null
+  // Lanes off, use the same unambiguous interactive peer as model controls.
+  return registry.modelMain(null, streams.modelPeers(streamLive))?.pid ?? null
+}
+function watchNotification({ id, text }: WatchNotice, first: number) {
+  return { method: 'notifications/claude/channel', params: { content: text,
+    meta: { chat_id: 'watch_keep', user: 'watch_keep', user_id: 'watch_keep', kind: 'watch_keep', no_reply: 'true',
+      message_id: id, ts: new Date(first).toISOString() } } }
+}
+
+// Use the same transcript evidence as sweepDeliveries, once per batch. The
+// ordinary recordDelivery fallback can broadcast a retry or ack on write,
+// neither of which is safe for a private result.
+function receivedWatchNotices(pending: WatchNotice[]): Set<string> {
+  const confirmed = new Set<string>()
+  const offered = pending.filter(n => n.offer)
+  if (!offered.length) return confirmed
+  const lines = receiptLines(Math.min(...offered.map(n => n.offer!.first)))
+  for (const n of offered) {
+    const keys = receiptKeys(watchNotification(n, n.offer!.first))
+    if (keys && receivedIn(lines, keys)) confirmed.add(n.id)
+  }
+  return confirmed
+}
+
+async function deliverWatchNotice({ id, text, offer }: WatchNotice, recordOffer: RecordOffer): Promise<boolean> {
+  if (Lanes.LANES_ON) return Lanes.deliverWatchNotice(id, text)
+  const at = Date.now()
+  if (offer && at - offer.at < RECEIPT_GRACE_MS) return false
+  for (const s of activeServers) {
+    const sid = serverSessionId.get(s)
+    if (!sid || !watchMainPid(sid)) continue
+    // Keep capped results private until a new stream. A retry retains the
+    // original receipt keys even across a daemon restart.
+    const attempts = offer && offer.at >= (sseReadyAt.get(sid) ?? Infinity) ? offer.attempts : 0
+    if (attempts && attempts >= MAX_REDELIVERIES) return false
+    const first = offer?.first ?? at
+    if (await pushReady(s, watchNotification({ id, text }, first), () => recordOffer({ first, at, attempts: attempts + 1 }))) break
+  }
+  return false
+}
 const openWorkStop = Lanes.LANES_ON && !INBOX_ONLY && switchOn(process.env.LANES_OPEN_WORK_STOP, lanesAgent)
   ? new OpenWorkStop(lanesAgent, STATE_DIR, sid => (backgroundAgents(sid)?.agents ?? 0) > 0, m => log('warn', m)) : undefined
 
@@ -4643,7 +4720,7 @@ if (Lanes.LANES_ON) {
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
     modelRefused: sid => !!watchWork.mainRefusal(sid),
-    restartNote, sessionRegistered: (...args) => watchStarts.register(...args),
+    restartNote, sessionRegistered,
     crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
@@ -5023,7 +5100,7 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
     updateWatchVerdict(r, f)
     const setting = liveSetting('ONSEN_VERDICT')
     publishVerdict(r, localVerdict, watchAccepts.allows('verdict', setting, ONSEN_AGENT))   // unset: sent when the server lists it; 1 / a list: sent; 0: never
-    const pub = r.view
+    const pub = withWatchCounts(r.view, r.observation, childrenView.read())
     if (takeMode?.canReceive) Object.assign(r.observation, { connector: takeMode.connector, held_item_ids: itemClaims!.renewable(ROAMER || notificationHealth().main_stream) })
     localWatchRecord = r
     lastView = pub; lastObservation = watchAccepts.forWire(r.observation, Lanes.mainGenRow() !== null)
@@ -5098,7 +5175,7 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
     try { sid = registry.mainSessionId() } catch {}
     if (!sid && Lanes.LANES_ON) { try { sid = Lanes.mainSessionId() } catch {} }
     const jobs = liveSetting('ONSEN_JOB_ROWS')
-    const features = { member: ONSEN_AGENT, detail: watchAccepts.allows('rows.detail', liveSetting('ONSEN_AGENT_ROWS'), ONSEN_AGENT),
+    const features = { member: ONSEN_AGENT, kept: keptWatches?.rows(), detail: watchAccepts.allows('rows.detail', liveSetting('ONSEN_AGENT_ROWS'), ONSEN_AGENT),
       job: watchAccepts.allows('rows.job', jobs, ONSEN_AGENT), shell: watchAccepts.allows('rows.shell', jobs, ONSEN_AGENT) }
     return { session_id: sid, backgroundAgents: () => backgroundAgents(sid),
       agentRows: features.detail || features.job || features.shell
@@ -5794,7 +5871,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       if (!Lanes.LANES_ON && !b?.sub && b?.event === 'SessionStart') {
         const main = registry.main(), sid = b.session_id
         if (main && main.pid === b.pid && validFileId(sid) && (main.sessionId === sid || b.source === 'clear' && watchStarts.leaving(main.pid, main.sessionId))) {
-          watchStarts.register(main.pid, sid, b.source ?? null, new Date().toISOString())
+          sessionRegistered(main.pid, sid, b.source ?? null, new Date().toISOString())
         }
       }
       const carriesContext = b?.event === 'SessionStart' ? SESSION_START_WITH_CONTEXT.has(b.source ?? '')
@@ -6054,7 +6131,11 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       const body = await readJsonBody(req)
 
       if (sessionId && transports.has(sessionId)) {
-        await transports.get(sessionId)!.handleRequest(req, res, body)
+        const handle = () => transports.get(sessionId)!.handleRequest(req, res, body)
+        const rpc = body as { method?: string; params?: { name?: string } } | undefined
+        if (rpc?.method === 'tools/call' && rpc.params?.name === WATCH_KEEP_TOOL.name)
+          await watchCallerPid.run(Lanes.socketPeerPid(req, HTTP_PORT!), handle)
+        else await handle()
         return
       }
 
@@ -6114,7 +6195,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         sseReadyAt.set(sessionId, Date.now() + READY_DELAY_MS)   // pushes wait for the client handler
         // WO-126: a session that reconnects after this daemon restarted keeps the tool list it fetched before (claude-code lists again on
         // tools/list_changed, not on a reconnect): tell each session once, when its stream is ready, so a tool an upgrade added (mailbox_decide)
-        // reaches a running main without a TUI restart. Lanes only: the server declares listChanged only then (002m LG1).
+        // reaches a running main without a TUI restart. Lanes-off watch_keep is announced after peer identification below.
         if (Lanes.LANES_ON && !toldToolList.has(sessionId)) {
           toldToolList.add(sessionId)
           if (toldToolList.size > 5000) toldToolList.delete(toldToolList.values().next().value!)
@@ -6239,6 +6320,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
           if (serverSessionId.get(s) === sessionId) { boundServer = s; break }
         }
         if (boundServer && sseOpen.get(sessionId)) {    // closed during the wait → leave it all parked
+          if (!Lanes.LANES_ON && keptWatches && watchMainPid(sessionId)) void boundServer.sendToolListChanged().catch(() => {})
           const queued = memQueue.get(sessionId) ?? []
           memQueue.delete(sessionId)                    // take ownership before the first await
           if (queued.length > 0) {
@@ -6340,6 +6422,13 @@ function startListen(): void {
     }
     warnIfMainDisconnected()
     log('info', `MCP HTTP daemon listening on http://${HTTP_HOST}:${HTTP_PORT}/mcp`)
+    if (CONNECTOR) {
+      try {
+        keptWatches = new KeptWatches({ dir: STATE_DIR, workspace: AGENT_WORKSPACE_DIR, watch: watchTool,
+          deliver: deliverWatchNotice, received: receivedWatchNotices, warn: message => log('warn', message) })
+        keptWatches.resume()
+      } catch { log('warn', 'watch_keep could not recover the local registry') }
+    }
     log('info', `machine config ${FLEET_CONFIG_PATH}: ${fleetConfigApplied.length ? 'applied ' + fleetConfigApplied.join(', ') : 'nothing applied (missing, or every key already set)'}`)
     // Joey rule 2026-07-12: never silently run stale code — self-report version
     // + freshness vs origin/main at every boot (fail-open, see version-check.ts).

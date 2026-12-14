@@ -29,7 +29,8 @@ export class WatchStarts {
   }
 
   leaving(pid: number, sid: string) {
-    return this.state?.pid === pid && this.state.pending?.session_id_before === sid
+    // A typed /clear can reach the hook before Claude updates its session file.
+    return this.state?.pid === pid && (this.state.pending?.session_id_before === sid || this.state.registration?.session_id === sid)
   }
 
   register(pid: number, sid: string, source: string | null, at: string, before?: string) {
@@ -41,6 +42,7 @@ export class WatchStarts {
     const by = source === 'clear' && pending && pending.session_id_before !== sid && (!before || before === pending.session_id_before)
       && elapsed >= 0 && elapsed <= 120_000 ? pending.by : duplicate ? previous.session_start_by : null
     this.save({ pid, pending: null, registration: { session_id: sid, source, session_started_at: at, session_start_by: by } })
+    return before ?? (by ? pending?.session_id_before : undefined) ?? previous?.session_id
   }
 
   registration(sid: string | null) {

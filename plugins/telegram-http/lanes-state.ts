@@ -118,7 +118,7 @@ export class Journal {
   }
   /** what GET /lanes/state serves: every folded record of each mechanism */
   snapshot(extra: Record<string, unknown> = {}): Record<string, unknown> {
-    const strip = (r: Row) => { const { n, ...rest } = r; return rest }
+    const strip = (r: Row) => { const { n, watch_result, ...rest } = r; return rest }
     return { ...extra, msg: this.rows('msg').map(strip), main: this.rows('main').map(strip), event: this.rows('event').map(strip), run: this.rows('run').map(strip) }
   }
 }

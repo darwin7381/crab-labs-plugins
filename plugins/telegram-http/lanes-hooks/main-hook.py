@@ -121,6 +121,16 @@ def main():
     except Exception:
         return
     ev = p.get('hook_event_name') or ''
+    # The daemon already has the watch spec. Never use the command as a
+    # description of the main's work in another lane's context.
+    if str(p.get('tool_name') or '').split('__')[-1] == 'watch_keep':
+        # Claude's own subagents can share the main's MCP connection.
+        if ev == 'PreToolUse' and p.get('agent_id'):
+            out({'hookSpecificOutput': {'hookEventName': ev, 'permissionDecision': 'deny',
+                 'permissionDecisionReason': 'watch_keep 只限主線使用。'}})
+            return
+        p['tool_input'] = {}
+        p['tool_response'] = None
     pid = os.environ.get('CLAUDE_PID') or ''
     if standalone:
         if ev in ('SessionStart', 'UserPromptSubmit', 'PostToolUse') and pid.isdigit() and not p.get('agent_id'):

@@ -67,6 +67,14 @@ test('open tool promises survive appends and rotation, sorted by due then newest
   expect(work.read(now + 45_000).commitments.map(c => c.id)).toEqual(['rotated'])
 })
 
+test('verdict deadlines include every open dated promise even when watch only shows five rows', () => {
+  const root = dir(), work = new WatchWork(root, root, () => null, () => null, () => undefined)
+  writeFileSync(join(root, 'ledger.jsonl'), jsonl([...Array.from({ length: 9 }, (_, i) => promise('cm-' + i, i, start)),
+    promise('undated', 9), { lane: 'main', kind: 'action', refs: { commitment_done: 'cm-1' } }]))
+  expect(work.commitmentDues(now)).toEqual(Array(8).fill(now))
+  expect(work.read(now).commitments).toHaveLength(5)
+})
+
 test('SessionStart time survives later turns and journal replay, including a clear in the same pid', () => {
   const file = join(dir(), 'state.jsonl')
   let clock = now

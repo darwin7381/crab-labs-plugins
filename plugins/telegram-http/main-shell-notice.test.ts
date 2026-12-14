@@ -22,8 +22,8 @@ function launch(id: string, title: string, at: string, turnBound = false) {
     id: 'tool-' + id, input: { description: title, command, run_in_background: true } }] } },
   { type: 'user', timestamp: at, message: { content: [{ type: 'tool_result', tool_use_id: 'tool-' + id, content: receipt }] } })
 }
-function transcript(start: number, padding: boolean) {
-  const at = new Date(start - 10_000).toISOString()
+function transcript(start: number, padding: boolean, offset = -10_000) {
+  const at = new Date(start + offset).toISOString()
   const pad = padding ? jsonl({ type: 'progress', timestamp: at, data: 'x'.repeat(4000) }).repeat(650) : ''
   return launch('done', '已自行完成', at) + jsonl({ type: 'user', timestamp: at, origin: { kind: 'task-notification' }, message: {
     content: '<task-notification><task-id>done</task-id><status>completed</status><summary>Background command completed (exit code 0)</summary></task-notification>' } })
@@ -135,3 +135,41 @@ test('the notice uses all shell rows, at most eight titles, only from the immedi
   now++ // exactly 15 minutes after process 3 started
   expect(reader().restartNote(3, 's')).toBe('')
 })
+
+for (const lanes of ['1', '0']) test('same-pid clear reports only that session’s unfinished commands once, lanes ' + lanes, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'clear-note-')), api = startBotApiMock(), pid = process.pid
+  const env = { GENESIS_LANES: lanes, ONSEN_RECORD: '0', ONSEN_BASE: 'http://127.0.0.1:1', ONSEN_CREDENTIAL_FILE: join(root, 'unused') }
+  let d = await startTgDaemon(api, root, 111, env)
+  try {
+    const project = join(d.home, '.claude', 'projects', d.ws.replace(/[^a-zA-Z0-9]/g, '-'))
+    const reg = join(d.home, '.claude', 'sessions')
+    mkdirSync(project, { recursive: true }); mkdirSync(reg, { recursive: true })
+    const first = randomUUID(), next = randomUUID(), last = randomUUID()
+    const path = (sid: string) => join(project, sid + '.jsonl')
+    writeFileSync(join(d.ws, '.lanes', 'main-expected'), first)
+    async function register(sid: string, source: string) {
+      writeFileSync(join(reg, pid + '.json'), JSON.stringify({ pid, sessionId: sid, cwd: d.ws,
+        kind: 'interactive', entrypoint: 'cli', status: 'idle', startedAt: launchedAt(pid), procStart: osProcStart(pid) }))
+      const res = await fetch('http://127.0.0.1:' + d.port + '/lanes/main-event', { method: 'POST', headers: {
+        authorization: 'Bearer ' + readFileSync(join(root, 'tok', String(d.port)), 'utf8').trim(), 'content-type': 'application/json',
+      }, body: JSON.stringify({ event: 'SessionStart', pid, session_id: sid, source, transcript_path: path(sid) }) })
+      expect(res.status).toBe(200)
+      return String((await res.json() as any).additionalContext ?? '')
+    }
+    await register(first, 'startup')
+    writeFileSync(path(first), transcript(Date.now(), false, 0) + launch('wait', '等候核對', new Date().toISOString()).replace(command, 'agent-watch wait adam --until done'))
+    expect(await register(first, 'clear')).not.toContain('跟著結束了')
+    const note = await register(next, 'clear')
+    expect(note).toContain('上一個對話開的背景指令有 4 個跟著結束了：「監看報價更新」「核對成交回報」「追蹤部位變動」「等候核對」')
+    expect(note).not.toMatch(/已自行完成|只跑這一輪|private-runner/)
+    expect(await register(next, 'clear')).not.toContain('跟著結束了')
+    await d.kill()
+    d = await startTgDaemon(api, root, 111, env)
+    expect(await register(next, 'clear')).not.toContain('跟著結束了')
+    writeFileSync(path(next), Array.from({ length: 10 }, (_, i) => launch('new' + i, '第二批' + i, new Date().toISOString())).join(''))
+    const again = await register(last, 'clear')
+    expect(again).toContain('有 10 個跟著結束了')
+    expect(again).toContain('「第二批7」（另有 2 個）')
+    expect(again).not.toMatch(/等候核對|第二批8/)
+  } finally { await d.stop(); api.stop(); rmSync(root, { recursive: true, force: true }) }
+}, 20_000)

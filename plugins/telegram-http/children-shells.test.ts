@@ -136,7 +136,7 @@ test('unknown process start reports its 64 MiB coverage; a Monitor receipt canno
   expect(reader.historyLimited).toBe(true); expect(reader.scanning).toBe(true)
 })
 
-test('a /clear keeps live commands with the same process and a notice in its new transcript closes the old launch', () => {
+test('without an explicit clear boundary a session switch keeps live commands and a notice in the new transcript closes the old launch', () => {
   const before = { ...owner, processKey: '12/start' }
   add(use('a','old shell'), receipt('a','sa'))
   expect(read([before])[0]?.state).toBe('running')

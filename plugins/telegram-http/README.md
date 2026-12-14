@@ -146,6 +146,30 @@ Running multiple bots = multiple daemons + multiple plists + multiple ports. cla
 | `TELEGRAM_HTTP_HOST` | no | Bind host. Default: `127.0.0.1`. |
 | `TELEGRAM_ACCESS_MODE` | no | Set to `static` to snapshot access.json at boot and never reload (useful for CI / locked-down deployments). |
 
+## Daemon watches
+
+The registered main can call `watch_keep` on its Telegram connector. Give each watch a short public name. A supervisor pulling detailed rows can see the name, age and state. The command, wait conditions and output stay with the owner.
+
+Start a foreground command in the agent workspace or use the same conditions as `agent-watch wait`. Each example is one MCP call.
+
+```json
+{"name":"Build completion","command":"tail -n 20 -F logs/build.log","match":"build finished","timeout":"2h"}
+```
+
+```json
+{"name":"Review","wait":{"who":"eve","until":"done,stuck"}}
+```
+
+Use `{"action":"list"}` for running watches and `{"action":"stop","id":"<returned id>"}` to stop one. The limit is 20 running watches per agent. The default timeout is 24 hours and the maximum is 7 days. The command runs under `/bin/sh` with a minimal environment. A literal match in stdout or stderr stops the command. The main receives a `no_reply` message with the exit code and up to the last 12 lines (4,096 characters).
+
+Stopping a command sends SIGTERM to its process group, then SIGKILL to any survivors after five seconds. Keep commands in the foreground. Commands or scripts that detach themselves can escape cleanup on stop, timeout or restart. Command text containing `setsid`, `nohup` or `disown` requires explicit `"allow_detach":true`. The check cannot see inside scripts.
+
+`/clear`, TUI restarts and account switches leave these watches running. After a daemon restart, the main gets one summary including the last output of interrupted watches. By default commands and waits end as `interrupted`. Use `"rerun_on_restart":true` only for read-only watches that can safely start over. Those watches keep their original deadlines and are listed in the same summary. The daemon stores the private registry in `watch-keep.json` and the latest command output in a bounded `watch-keep-<id>.tail` file in its state directory.
+
+If a registry entry is invalid, the daemon moves it to `watch-keep.rejected.json` (mode `0600`) and tells the main which entry it skipped and why. Valid watches and pending results are recovered independently.
+
+With lanes off, a result stays in the private outbox until the main's transcript shows its channel receipt. The connector waits for the client to be ready and retries missing receipts after the usual grace period. After the retry limit, delivery waits for a new stream.
+
 ## Observability
 
 `agent-watch wait <member> --until offline` ends when the member reports going offline or goes 90 seconds without a report. Use `offline:N` to change the threshold. A member that has never reported matches immediately. `stuck:N` also matches silence after the longer of N and 90 seconds. The output names the condition that woke the wait and exits with code 0.

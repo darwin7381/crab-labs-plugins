@@ -8,6 +8,7 @@ import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdi
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createServer } from 'http'
+import { WatchWork } from './watch-work.ts'
 process.env.LANES_FLOOD_CONTROL = '0'
 process.env.LANES_RECEIPT_STEPS = '0'                                       // 1.39.0 (WO-129) changes the scheduled receipt; this file's subject runs as 1.38.3 (lanes-wo129 tests it)
 // the scheduler, as the inbox daemon reaches it (POST /lanes/scheduler): every completion is counted here
@@ -447,6 +448,50 @@ test('002k G10: the main\'s commitment with a due time is an obligation of the m
   L.dueTick(Date.now() + 61_000); await sleep(20)
   expect(sent.length).toBe(m)
   L.__setMainConnected(null)
+})
+
+test('commitment_reschedule changes one deadline in the journal and watch, and only the new deadline rings', async () => {
+  const sid = 'mcp-reschedule', tool = 'commitment_reschedule', now = Date.now()
+  const due = (minutes: number) => new Date(now + minutes * 60_000).toISOString()
+  L.__setMainConnected(sid)
+  try {
+    expect(L.mainToolDefs().map(t => t.name)).toContain(tool)
+    expect(L.isMainTool(tool)).toBe(true)
+    expect(L.LANE_TOOLS.map(t => t.name)).not.toContain(tool)
+    const out = await L.callMainTool('commitment', { who: 'Joey', what: '晚報', due: due(5) }, sid)
+    const id = out.match(/id (cm-[0-9a-f]+)/)![1]!
+    const args = { commitment_id: id, due: due(25), reason: '等最後一筆資料' }
+    expect(await L.callMainTool(tool, args, 'other')).toContain('refused')
+    for (const bad of [{ reason: '  ' }, { due: 'never' }, { due: '1' }, { due: '2026-02-31T12:00:00+08:00' }, { commitment_id: 'missing' }])
+      expect(await L.callMainTool(tool, { ...args, ...bad }, sid)).toContain('refused')
+    for (const minutes of [-1, 0, 0.5])
+      expect(await L.callMainTool(tool, { ...args, due: due(minutes) }, sid)).toMatch(/refused.*at least 1 minute/)
+    L.dueTick(now + 59_000); await sleep(10)
+    expect(sent.some(s => s.text.includes(id))).toBe(false)
+    expect(rows().filter(r => r.refs?.id === id)).toHaveLength(1)
+    expect(ob(id, 'joey').due_at).toBe(Date.parse(due(5)))
+    expect(await L.callMainTool(tool, args, sid)).toContain(id)
+    expect(rows().findLast(r => r.refs?.id === id).refs).toMatchObject({ reason: args.reason, due: due(25), previous_due: due(5) })
+    const work = new WatchWork(dir, dir, () => null, () => null, () => undefined)
+    expect(work.read().commitments.filter(c => c.id === id)).toEqual([{ id, who: 'Joey', what: '晚報', due: due(25) }])
+    const rings = () => sent.filter(s => s.text.includes(id)).length
+    L.dueTick(Date.parse(due(6))); await sleep(10)
+    expect(rings()).toBe(0)
+    L.dueTick(Date.parse(due(25))); L.dueTick(Date.parse(due(26))); await sleep(10)
+    expect(rings()).toBe(1)
+    await L.callMainTool(tool, args, sid) // retry of the same request cannot re-arm a sent reminder
+    L.dueTick(Date.parse(due(27))); await sleep(10)
+    expect(rings()).toBe(1)
+    await L.callMainTool(tool, { ...args, due: due(40) }, sid)
+    expect(ob(id, 'joey')).toMatchObject({ due_at: Date.parse(due(40)), told: false })
+    await L.callMainTool(tool, { ...args, due: '2099-05-13T13:45+0800' }, sid)
+    expect(ob(id, 'joey').due_at).toBe(Date.parse('2099-05-13T05:45:00Z'))
+    await L.callMainTool('commitment_done', { commitment_id: id }, sid)
+    expect(await L.callMainTool(tool, args, sid)).toContain('refused')
+    L.dueTick(Date.parse(due(41))); await sleep(10)
+    expect(rings()).toBe(1)
+    expect(work.read(Date.now() + 16_000).commitments.some(c => c.id === id)).toBe(false)
+  } finally { L.__setMainConnected(null) }
 })
 
 test('002s C07: a message keeps an answer the main owes, never a commitment: the message that tells the peer of it does not close it, commitment_done does', async () => {
