@@ -8089,7 +8089,9 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         const ok = sent?.delivered === true
         const thread = threadByKey('mail', conversation)?.id ?? lane.thread
         if (ok) {
-          rememberOutbound(sent.msgId, sent.callId, { owner: lane.id, thread, peer: to, awaiting: !no_reply, no_reply })
+          // The mail owns this conversation. Even an explicit request for a response
+          // on the priority call must not create a second pending mail match.
+          rememberOutbound(sent.msgId, sent.callId, { owner: lane.id, thread, peer: to, awaiting: false, no_reply })
           saveState()
         }
         ledger({ lane: lane.id, thread, event: tok.evId, kind: 'action', text: `mailbox_reply → ${to}：${peerPreview(text, 200, sent?.msgId, 'call')}`,
