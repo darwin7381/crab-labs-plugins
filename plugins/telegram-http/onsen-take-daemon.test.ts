@@ -159,6 +159,24 @@ async function activePerson(id: string, bind = true) {
   return { ...connected, row, stop }
 }
 
+test('watch_keep on a take member binds one local result to the main without sending the output to Onsen', async () => {
+  const { d, client, offers, hook } = await connectedMain()
+  await waitFor(async () => (await client.listTools()).tools.some(t => t.name === 'watch_keep'))
+  const result = await client.callTool({ name: 'watch_keep', arguments: { name: 'private check', command: 'printf private-watch-tail' } })
+  expect(result.isError, JSON.stringify(result.content)).not.toBe(true)
+  const notices = () => offers.filter(n => n.content.includes('private-watch-tail'))
+  await waitFor(() => notices().length > 0, 12000)
+  const dids = notices()[0].meta.did.split(',')
+  await hook('UserPromptSubmit', { dids })
+  const records = () => d.journal().filter(r => r.rec === 'msg' && dids.includes(r.id))
+  await waitFor(() => records().some(r => r.state === 'bound'))
+  expect(new Set(records().map(r => r.id)).size).toBe(1)
+  expect(records().some(r => r.onsen_items?.length)).toBe(false)
+  expect(d.f.calls.some(c => c.path.endsWith('/take'))).toBe(false)
+  expect(JSON.stringify(d.f.calls)).not.toContain('private-watch-tail')
+  expect(notices()).toHaveLength(1)
+}, 25000)
+
 test('open-work Stop keeps the take Item owed in the same check', async () => {
   const { d, sid, hook, offers } = await connectedMain(() => ({ LANES_OPEN_WORK_STOP: 'adam' }))
   const list = join(d.root, 'home/.claude/tasks', sid)
