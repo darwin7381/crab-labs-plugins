@@ -32,6 +32,9 @@ import { isNonPersonKind, type CallCheck, type CallWait } from './onsen-client.t
 import { REG_SETTLE_MS, type Registry } from './onsen-status.ts'
 import { hhmmTaipei, personCanProbe } from './usage-wall.ts'
 
+// Older readers only deliver a targeted row to that exact session UUID. They
+// must leave private notices queued until a reader can render their payload.
+export const PRIVATE_MAIN_TARGET = 'main:private'
 export type MailboxView = { lines: string[]; cards: number[] }
 type DeliveryInfo = { mailbox?: MailboxView; mentions: { text: string; posts: string[] } | null }
 
@@ -489,7 +492,16 @@ export function createMain(E: MainEnv) {
     }
     enqueue('carry', resumeNotification(text), { fields: { onsen_items: [ref] } })
   }
+  // Only the outbox persists the text. After a restart its replay must reach us
+  // before an offer or a hook pull can take the corresponding journal row.
+  const privateNotices = new Map<string, string>()
+  function supplyPrivateNotice(event: string, text: string): boolean {
+    if (privateNotices.has(event)) return false
+    privateNotices.set(event, text)
+    return true
+  }
   const forGen = (r: Row, g: Row): boolean => !r.target || r.target === g.session_id
+    || (r.target === PRIVATE_MAIN_TARGET && privateNotices.has(r.event))
   /** WO-157c (Chiron 15:25Z, 1): an item of a turn that was interrupted (Esc: checkTranscript; a turn that never got Stop: beginTurn), queued again and waiting
    *  to ride the next thing the main is given (an offer, or a pull into a turn). It never opens a turn on its own: the main would start again what Joey
    *  just stopped. A colleague's, a scheduler's, an alert's item that no new turn took within MAIN_STUCK_MS is let go (tick: 'interrupted_untaken'). */
@@ -945,7 +957,7 @@ export function createMain(E: MainEnv) {
   }
   const SRC: Record<string, string> = { tg: 'telegram', inbox: 'agent-inbox' }
   function deliveryText(r: Row, text: string): string {
-    if (typeof r.private_text === 'string') return r.private_text
+    if (r.target === PRIVATE_MAIN_TARGET) return privateNotices.get(r.event) ?? text
     if (typeof r.watch_result === 'string') return r.watch_result
     return (E.itemReceiver?.()?.claims.contextPrefix(r.onsen_items) ?? '') + text
   }
@@ -1003,7 +1015,9 @@ export function createMain(E: MainEnv) {
     return rs
   }
   function closeItem(r: Row, how: Record<string, unknown>): void {
-    J().write('msg', r.id, 'done', { reason: null, ...how }); try { E.done(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: done hook ${r.id}: ${e}`) }
+    J().write('msg', r.id, 'done', { reason: null, ...how })
+    if (r.target === PRIVATE_MAIN_TARGET) privateNotices.delete(r.event)
+    try { E.done(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: done hook ${r.id}: ${e}`) }
   }
 
   // ------------------------------------------------------------------ WO-201: how a turn ended (Chiron resend audit 2026-11-27, mesh-13184; Joey TG chiron:2864)
@@ -1930,7 +1944,7 @@ export function createMain(E: MainEnv) {
       J().write('msg', r.id, 'queued', { reason: 'offer_untaken', gen: null, prompt_id: null, resume_input_gen: null, missed_state: handback(r) ? null : deliveryNow(), missed_gen: g?.id })
     }
   }
-  return { offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, checkTranscript, turnWork, turnStart, openTool,
+  return { offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, supplyPrivateNotice, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, checkTranscript, turnWork, turnStart, openTool,
     replaceQueued, mainCanTake, deliveryNow, statusChanged, items: (pred: (r: Row) => boolean = () => true) => items(pred) }
 }
 

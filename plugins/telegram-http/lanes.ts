@@ -30,7 +30,7 @@ import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
 import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
-import { createMain, itemCanProbeWall, mainContext, MAIN_STUCK_MS, toolSilenceMs, type MainApi, type MainEnv, type MailboxView, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
+import { createMain, itemCanProbeWall, mainContext, MAIN_STUCK_MS, PRIVATE_MAIN_TARGET, toolSilenceMs, type MainApi, type MainEnv, type MailboxView, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { isNonPersonKind, scheduledResult, whoOf } from './onsen-client.ts'
 import { heldDescription, ImmutableReceiptError, type HeldCall } from './onsen-receive.ts'
@@ -7035,11 +7035,18 @@ function oweMain(id: string, kind: ItemKind, notif: Notif, o: { cls: EvClass; fr
  * outbox key and keep private text out of previews, summaries and status. */
 function deliverPrivateNotice(event: string, label: string, text: string): boolean {
   if (D?.role !== 'tg' || !main || !events) return false
-  if (events.get(event) && main.items(r => r.event === event).length) return true
+  const item = events.get(event)?.obligations?.find((o: Ob) => o.kind === 'main')?.item
+  const queued = item ? journal.get('msg', item) : main.items(r => r.event === event)[0]
+  if (queued?.state === 'done') return true
+  const supplied = main.supplyPrivateNotice(event, text)
+  if (queued) {
+    if (supplied) void main.pump()
+    return false
+  }
   const meta = { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: label, no_reply: 'true' }
   oweMain(event, 'carry', { method: 'notifications/claude/channel', params: { content: label, meta } },
-    { cls: 'followup', from: 'lanes', text: label, fields: { private_text: text } })
-  return true
+    { cls: 'followup', from: 'lanes', text: label, target: PRIVATE_MAIN_TARGET })
+  return false
 }
 
 export function deliverWatchNotice(id: string, text: string): boolean {

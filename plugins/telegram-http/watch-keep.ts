@@ -339,8 +339,8 @@ export class KeptWatches {
       if (this.dirty) this.save(this.state)
       const confirmed = this.d.received?.(this.state.pending)
       if (confirmed?.size) this.save({ ...this.state, pending: this.state.pending.filter(n => !confirmed.has(n.id)) })
-      // A slow receipt must not hold back other results. The lanes journal
-      // takes durable ownership immediately. A direct push stays here.
+      // Keep each result until its main finishes the turn or confirms a direct push.
+      // A slow receipt must not hold back other results.
       for (const n of this.state.pending) {
         if (this.closed || this.dirty) break
         const accepted = await this.d.deliver(n, offer => {

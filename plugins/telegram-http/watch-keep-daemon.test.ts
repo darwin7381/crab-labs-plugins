@@ -252,6 +252,7 @@ for (const lanes of [true, false]) {
         const state = await l.state()
         expect(state).toContain('watch_keep')
         expect(state).not.toContain('private-tail')
+        expect(pending(d)).toEqual([expect.objectContaining({ text: expect.stringContaining('private-tail') })])
       }
       l.listen(next)
       await next.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + d.port + '/mcp')))

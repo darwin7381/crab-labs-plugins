@@ -219,6 +219,15 @@ for (const [version, checkout] of [['1.59.53', process.env.LANES_15953_DIR], ['1
     expect(JSON.parse(readFileSync(join(checkout!, 'package.json'), 'utf8')).version).toBe(version)
     checkDowngrade(checkout!)
   })
+  test.skipIf(!checkout)(`${version} preserves private watches, reminder revisions, bound peer ids and claim notes`, () => {
+    const root = dir()
+    for (const phase of ['seed', 'old', 'upgrade']) {
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/lanes-downgrade.ts'), phase],
+        { cwd: phase === 'old' ? checkout! : import.meta.dir, env: { ...process.env, HOME: root, LANES_DIR: root,
+          GENESIS_LANES: '1', LANES_INBOX_PORT: '', LANES_WAKE_DECIDE: '', GENESIS_LOGOS_URL: '' } })
+      expect(result.success, phase + ' ' + result.stderr.toString()).toBe(true)
+    }
+  })
 }
 
 test('two daemons bootstrap one offset index while a legacy reader holds its database', async () => {
