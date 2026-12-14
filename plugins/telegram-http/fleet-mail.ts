@@ -46,7 +46,9 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
 }
 
 export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any }>
-export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) => Promise<string>
+export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string, result?: MainPeerResult) => Promise<string>
+export type MainPeerResult = { at: string; idem?: string; reserved?: true }
+export type CallReply = { reply_to: string; call?: string; result?: MainPeerResult }
 export type OpenedMail = { id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
   reply_to_id?: number | string; conversation_id?: string }
 /** The v1 read is side-effect free. Only the recipient's own envelope can be routed into its sessions. */
@@ -64,6 +66,7 @@ export interface FleetDeps {
   sender?: string
   /** The lane router identified the call this mail answers. Mail chain ids and call ids have separate namespaces. */
   mailCallReply?: { conversation: string; reply_to_id?: number }
+  callReply?: (to: string, replyTo: unknown, explicitWork?: boolean) => Promise<CallReply | null>
   /** WO-124: who opens mail through these tools. 'lane' = the agent's mail lane (lanes mode): its open is 車道讀過, not 主線已讀 */
   openBy?: 'lane'
   /** WO-126: the lane (lane.id) calling, when openBy is 'lane': a lane item or a card names it */
@@ -278,6 +281,8 @@ function hoursOrIso(v: unknown): string | number | undefined {
 /** WO-173: a lane's read of a mail names the lane, so Onsen records which session read it first (v1 read_by_session). Onsen 0.17.1+ reads `lane`;
  *  an older Onsen or BTCC ignores it, and the read itself never depends on it. */
 export const laneOpenQuery = (lane?: string): string => lane ? `?by=lane&lane=${encodeURIComponent(lane)}` : '?by=lane'
+export const mailOpenPath = (id: string | number, byLane: boolean, lane?: string): string =>
+  `/api/mesh/mail/${id}${byLane ? laneOpenQuery(lane) : ''}`
 
 /** WO-128 (telegram-http 1.41.0, Chiron on the ticket 2026-11-24 13:00Z): the card always carries a deadline, since the due wake is 15 minutes before it:
  *  the card's own; else the mail's (BTCC falls back to it); a mail without one (a program's mail, e.g. a board notice: 「期限 —」): `hours` from now. BTCC
@@ -298,7 +303,7 @@ function intId(v: unknown): number | null {
 /** WO-175 item 2 (Chiron 10:27Z): a call's reply_to names what it answers in any of the three forms an agent sees: a BTCC number, an event id (mesh-…),
  *  a delivery's did (m-…). Each is a reply alike: no `because`, marked no_reply; the router finds the Call from it (lanes.ts callAnswered) */
 export function isReplyRef(v: unknown): boolean {
-  return intId(v) != null || /^(mesh|m)-[A-Za-z0-9_-]{1,80}$/.test(String(v ?? '').trim())
+  return /^(?:[1-9]\d{0,17}|(?:mesh|m)-[\w-]{1,80}|item-[\w-]+-v\d+(?:-\w+)?)$/.test(String(v ?? '').trim())
 }
 
 function errText(r: { status: number; json: any }): string {
@@ -379,17 +384,24 @@ export function waitingMailCards(mail: MailListEntry[], now = Date.now()) {
 }
 /** Successful inbox acceptance or a confirmed destination queue from sendToAgent. */
 const SENT_RE = /^(delivered|queued in |accepted by )/
+async function sendCall(args: Record<string, unknown>, deps: FleetDeps, legacySend = false) {
+  const to = String(args.to ?? '').trim(), message = String(args.text ?? '').trim()
+  const match = to ? await deps.callReply?.(to, args.reply_to, args.line === 'call' && has(args.because) && !has(args.reply_to)) : null
+  const ref = match?.reply_to ?? args.reply_to
+  const answers = !!match || (legacySend ? intId(ref) != null : isReplyRef(ref))
+  if (args.line === 'call' && !has(args.because) && !answers) return text(BECAUSE_MISSING, true)
+  if (!to || !message) return text(args.line === 'call' ? 'line=call 要填 to、because、text。' : 'call: to 和 text 都要填', true)
+  const body = args.line === 'call' && has(args.because) ? `因為：${String(args.because).trim()}\n${message}` : message
+  const quote = (!match?.call || match.result) && isReplyRef(ref) ? String(ref).trim() : undefined
+  const reference: [string?, MainPeerResult?] = match?.result ? [quote, match.result] : quote ? [quote] : []
+  const r = await deps.call(to, body, intId(ref) ?? undefined, answers || (args.line !== 'call' && args.no_reply === true), args.op ? String(args.op) : undefined, match?.call,
+    ...reference)
+  return text(r, !SENT_RE.test(r))
+}
+
 export async function callTool(name: string, args: Record<string, unknown>, deps: FleetDeps) {
   switch (name) {
-    case 'call': {
-      const to = String(args.to ?? '').trim()
-      const body = String(args.text ?? '').trim()
-      if (!to || !body) return text('call: to 和 text 都要填', true)
-      const replyTo = intId(args.reply_to) ?? undefined
-      // 回呼叫的那一則也是呼叫，而且到此為止（spec #t-call）；WO-175: reply_to as an event id or a did is a reply as well
-      const r = await deps.call(to, body, replyTo, isReplyRef(args.reply_to), args.op ? String(args.op) : undefined)
-      return text(r, !SENT_RE.test(r))
-    }
+    case 'call': return sendCall({ to: args.to, text: args.text, reply_to: args.reply_to, op: args.op }, deps)
     case 'send_mail': {
       const to = String(args.to ?? '').trim()
       const title = String(args.title ?? '').trim()
@@ -433,7 +445,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const id = intId(args.id)
       if (!id) return text('mailbox_open: id 要填信的編號', true)
       // WO-124: the mail lane's open is 車道讀過 (by=lane); the main's own open makes it read, even after the lane read it
-      const r = await deps.btcc('GET', `/api/mesh/mail/${id}${deps.openBy === 'lane' ? laneOpenQuery(deps.lane) : ''}`)
+      const r = await deps.btcc('GET', mailOpenPath(id, deps.openBy === 'lane', deps.lane))
       if (r.status !== 200) return text(errText(r), true)
       const m = r.json
       const who = deps.openBy === 'lane' ? '｜車道讀過（寄件人看到的是車道讀過，不是主線已讀）'
@@ -631,12 +643,7 @@ export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps
   const line = String(args.line ?? '').trim()
   if (!line) {
     // a session started before this version holds the old send_to_agent (to, text, no_reply): a call, as before
-    if (legacy && has(args.to) && has(args.text)) {
-      const replyTo = intId(args.reply_to) ?? undefined
-      const r = await deps.call(String(args.to).trim(), String(args.text).trim(), replyTo,
-        args.no_reply === true || replyTo != null, args.op ? String(args.op) : undefined)
-      return text(r, !SENT_RE.test(r))
-    }
+    if (legacy && has(args.to) && has(args.text)) return sendCall(args, deps, true)
     return text(LINE_MISSING, true)
   }
   if (line === 'feed') {
@@ -648,13 +655,7 @@ export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps
     if (!has(args.to) || !has(args.title) || !has(args.text)) return text('line=mail 要填 to、title、ask、text。', true)
     return callTool('send_mail', { to: args.to, title: args.title, body: args.text, ask: args.ask, deadline: args.deadline, no_reply: args.no_reply, op: args.op }, deps)
   }
-  if (line === 'call') {
-    if (!has(args.because) && !isReplyRef(args.reply_to)) return text(BECAUSE_MISSING, true)
-    if (!has(args.to) || !has(args.text)) return text('line=call 要填 to、because、text。', true)
-    // the receiver reads why it can't wait before anything else: one line ahead of the text
-    const body = has(args.because) ? `因為：${String(args.because).trim()}\n${String(args.text).trim()}` : String(args.text).trim()
-    return callTool('call', { to: args.to, text: body, reply_to: args.reply_to, op: args.op }, deps)
-  }
+  if (line === 'call') return sendCall({ ...args, line }, deps)
   return text(LINE_MISSING, true)
 }
 

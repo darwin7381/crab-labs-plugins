@@ -62,10 +62,14 @@ function handOver(api: BotApiMock, port: number): () => void {
     list = []
     handedTo.set(api, list)
     const targets = list
+    const originals = new Map<string, string>()
     api.push = (u: Record<string, any>) => {
+      const it = personItem(u, ++personSeq)
+      if (!it) return
+      const key = it.payload.client.chat + ':' + it.payload.client.msg_id
+      if (it.kind === 'person_message') originals.set(key, it.payload.message_id)
+      else it.payload.message_id = originals.get(key) ?? it.payload.message_id
       for (const t of targets) {
-        const it = personItem(u, ++personSeq)
-        if (!it) continue
         t.chain = t.chain.then(async () => {
           for (let i = 0; i < 20; i++) {
             const r = await fetch(`http://127.0.0.1:${t.port}/onsen/person`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(it) }).catch(() => null)

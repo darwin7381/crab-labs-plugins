@@ -4,7 +4,7 @@ import { test, expect, describe } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, switchOn, BASELINE_AFTER, type PullItem, type Req, type HandResult } from './onsen-inbox.ts'
+import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, switchOn, BASELINE_AFTER, type PullItem, type Req, type HandResult } from './onsen-inbox.ts'
 
 const dir = () => mkdtempSync(join(tmpdir(), 'onsen-inbox-'))
 const quiet = () => {}
@@ -34,6 +34,13 @@ describe('the key', () => {
     expect(switchOn(undefined, 'adam')).toBe(false)
     expect(switchOn('', 'adam')).toBe(false)
   })
+})
+
+test('mailbox quotes preserve integer precision and keep event references out of the BTCC foreign key', () => {
+  expect(mailboxQuote('mesh-713')).toEqual({ id: 713 })
+  expect(mailboxQuote('713')).toEqual({ id: 713 })
+  expect(mailboxQuote('999999999999999999')).toEqual({ id: '999999999999999999' })
+  expect(mailboxQuote('item-243-v2')).toEqual({ event: 'item-243-v2' })
 })
 
 describe('the local copy', () => {
@@ -122,6 +129,16 @@ function puller(on: ReturnType<typeof standIn>, b: OnsenInbox, got: string[], de
 }
 
 describe('the pull', () => {
+  test('the legacy inbox exposes the member mode to reminders, including when only the tg daemon opted in', async () => {
+    let status = 409
+    const p = new OnsenPuller({ inbox: new OnsenInbox({ file: join(dir(), 'i.json') }), base: 'test', host: 'h', log: quiet,
+      req: async () => ({ status, json: status === 409 ? { detail: { code: 'take_member' } } : { acked_seq: 0 } }), deliver: async () => 'delivered' })
+    await p.once().catch(() => {})
+    expect(p.pausedForTake).toBe(true)
+    status = 200
+    await p.once()
+    expect(p.pausedForTake).toBe(false)
+  })
   test('first start (no local copy, WO-158): starts after Onsen\'s acked_seq; a new agent (nothing acked) gets the 3 items sent before its first poll, then a 4th once', async () => {
     const on = standIn(), got: string[] = [], logs: string[] = []
     for (const t of ['old-1', 'old-2', 'old-3']) on.put(t)
@@ -312,11 +329,37 @@ describe('the sender', () => {
     answer = new Error('down')
     expect(await s.send('eve', 'peer_call', { text: 'hi' }, null)).toEqual({ stored: false, duplicate: false, pulling: false, error: 'down' })
     answer = { status: 400, json: { detail: 'payload.text is required' } }
-    expect(await s.send('eve', 'peer_call', {}, null)).toEqual({ stored: false, duplicate: false, pulling: false, error: 'HTTP 400 payload.text is required' })
+    const failed = { stored: false, duplicate: false, pulling: false, error: 'HTTP 400 payload.text is required' }
+    expect(await s.send('eve', 'peer_call', {}, null)).toEqual(failed)
+    const take = new OnsenSender({ ...s.o, takingItems: () => true })
+    expect(await take.send('eve', 'peer_call', {}, null)).toEqual({ ...failed, refusal: answer })
+    for (const results of [[], [{}], [{ to: 'someone-else', seq: 4 }]]) {
+      answer = { status: 200, json: { results } }
+      expect((await s.send('eve', 'peer_call', { text: 'answer' }, 'msg:9')).stored).toBe(false)
+    }
     const none = new OnsenSender({ req: async () => null, log: quiet })
     expect((await none.send('eve', 'peer_call', { text: 'x' }, null)).error).toBe('no mesh credential')
-    expect(s.stats).toMatchObject({ sent: 3, duplicate: 1, not_pulling: 2, failed: 2 })
+    expect(s.stats).toMatchObject({ sent: 3, duplicate: 1, not_pulling: 2, failed: 5 })
   })
+})
+
+test('three sends while Call 424 is held create three recipient rows and retrying the first creates none', async () => {
+  const rows = new Map<string, string>()
+  const sender = new OnsenSender({ log: quiet, req: async (_method, _path, body: any, _timeout, headers) => {
+    if (body.refs?.call) expect(headers?.['Idempotency-Key']).toBe(body.dedupe)
+    const key = body.to + '/' + body.dedupe, duplicate = rows.has(key)
+    if (!duplicate) rows.set(key, body.payload.text)
+    return { status: 200, json: { results: [{ to: body.to, seq: 1, duplicate, pulling: true }] } }
+  } })
+  const facts = { refs: { call: '424' }, no_reply: true }
+  const first = await sender.submitPeerCall('chiron', { text: 'part 1' }, facts, false, 'call:item:122:c1:result')
+  expect(first.dedupe).toBe('call:item:122:c1:result')
+  const second = await sender.submitPeerCall('chiron', { text: 'part 2' }, facts, false)
+  const third = await sender.submitPeerCall('chiron', { text: 'correction' }, { ...facts, refs: { ...facts.refs, btcc_msg_id: 12602 } }, false)
+  expect([first, second, third].every(r => r.outcome?.stored)).toBe(true)
+  expect(third.dedupe).toBe('msg:12602')
+  expect((await sender.send('chiron', 'peer_call', { text: 'part 1' }, first.dedupe, facts)).duplicate).toBe(true)
+  expect([...rows.values()]).toEqual(['part 1', 'part 2', 'correction'])
 })
 
 describe('the roster url of a mailbox-type identity (WO-158)', () => {

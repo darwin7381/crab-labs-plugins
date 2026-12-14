@@ -216,11 +216,11 @@ const isTold = (r: LedgerRec): boolean => r.kind === 'action' && /^(reply_agent|
  *  falls back the same way; as a last resort the newest entries are shown. */
 /** one ledger row as the query shows it. 002u (station 5, zero-token D01 probe): a memory proposal or decision row names its proposal id (refs.proposal_id),
  *  the id memory_decide takes; the row showed the lane's text only, and the main could not decide a proposal that was not Joey's. */
-function ledgerRow(r: LedgerRec): string {
+function ledgerRow(r: LedgerRec, text?: string): string {
   const id = r.kind === 'commitment' ? r.refs?.id : r.refs?.proposal_id
   const preview = r.refs?.handoff && r.kind === 'escalation'
     ? handoffPreview(r.text, LEDGER_QUERY_TEXT_MAX, r.refs.handoff) : clip(r.text, LEDGER_QUERY_TEXT_MAX)
-  return `${stamp(r.ts)}｜${r.kind}｜${laneName(r.lane)}${r.thread ? `｜${r.thread}` : ''}｜${id ? `${id}｜` : ''}${preview}`
+  return `${stamp(r.ts)}｜${r.kind}｜${laneName(r.lane)}${r.thread ? `｜${r.thread}` : ''}｜${id ? `${id}｜` : ''}${text ?? preview}`
 }
 /** 002y (X-2): a record the ledger writes as two lines (a lane's restart: `refs.record` when it is sent, then a line with `refs.settles` naming it when its
  *  result comes back or its run ends without it) is ONE entry: the latest settling line's text and refs replace the record's, which keeps its time (when
@@ -239,7 +239,7 @@ export function foldSettled(rows: LedgerRec[]): LedgerRec[] {
 type SearchResult = { total: number; rows: LedgerRec[] }
 export interface LedgerLookup {
   counts(): Record<string, number>
-  search(kind: string, since: number | null, limit: number, match?: (searchable: string) => boolean, told?: boolean): SearchResult
+  search(kind: string, since: number | null, limit: number, options?: { match?: (searchable: string) => boolean; told?: boolean; summary?: string }): SearchResult
   handoff(id: string): string[]
 }
 function memoryLedger(raw: string | null): LedgerLookup {
@@ -251,10 +251,12 @@ function memoryLedger(raw: string | null): LedgerLookup {
       for (const row of all) out[row.kind] = (out[row.kind] ?? 0) + 1
       return out
     },
-    search(kind, since, limit, match, told) {
+    search(kind, since, limit, { match, told, summary } = {}) {
       const hits = all.filter(r => (!kind || r.kind === kind) && (since === null || Date.parse(r.ts) >= since)
         && (!match || match(`${r.text} ${r.lane} ${r.thread ?? ''} ${r.refs ? JSON.stringify(r.refs) : ''}`)) && (!told || isTold(r)))
-      return { total: hits.length, rows: hits.slice(-limit) }
+      const exact = summary && hits.filter(r => r.refs?.summary_item === summary)
+      const selected = exact && exact.length ? exact : hits
+      return { total: selected.length, rows: selected.slice(-limit) }
     },
     handoff: id => original.filter(r => r.kind === 'escalation' && r.refs?.handoff === id).map(r => r.text),
   }
@@ -269,7 +271,7 @@ function queryLedgerBase(source: LedgerLookup, q: { since?: unknown; kind?: unkn
   const byKind = source.counts(), total = Object.values(byKind).reduce((sum, n) => sum + n, 0)
   if (!total) return `帳本還沒有任何紀錄（ledger.jsonl 不存在或是空的）。${echo}`
   const counts = LEDGER_KINDS.map(k => `${k} ${byKind[k] ?? 0}`).join('、')
-  const find = (kind: string, needle: string) => source.search(kind, since, LEDGER_QUERY_MAX, needle ? textMatcher(needle) : undefined)
+  const find = (kind: string, needle: string) => source.search(kind, since, LEDGER_QUERY_MAX, { match: needle ? textMatcher(needle) : undefined, summary: text })
   const notes: string[] = []
   let hit: SearchResult
   if (!kindKnown) {
@@ -287,7 +289,7 @@ function queryLedgerBase(source: LedgerLookup, q: { since?: unknown; kind?: unkn
   }
   if (!hit.total) return `帳本查詢：沒有符合的紀錄（帳本共 ${total} 筆；各種類現有筆數：${counts}）。${echo}`
   const shown = hit.rows
-  const rows = shown.map(ledgerRow)
+  const rows = shown.map(r => ledgerRow(r, text && r.refs?.summary_item === text ? r.text : undefined))
   return [...notes, `帳本查詢：符合 ${hit.total} 筆${hit.total > shown.length ? `，只顯示最新 ${shown.length} 筆` : ''}（舊→新，時間為 ${TZ_LABEL}）。${echo}`, ...rows,
     `（以上只是符合條件的紀錄。帳本各種類現有筆數：${counts}。整天每件事一行的完整清單：ledger_query() 不帶參數。）`].join('\n')
 }
@@ -306,9 +308,9 @@ export function queryLedger(raw: string | null | LedgerLookup, q: { since?: unkn
   const since = parseSince(q.since, now)
   if (kindIn !== 'commitment' || since === 'bad') return base
   const text = typeof q.text === 'string' ? q.text.trim() : ''
-  const told = source.search('action', since, LEDGER_QUERY_MAX, text ? textMatcher(text) : undefined, true)
+  const told = source.search('action', since, LEDGER_QUERY_MAX, { match: text ? textMatcher(text) : undefined, told: true })
   const shown = told.rows
-  const rows = shown.map(ledgerRow)
+  const rows = shown.map(r => ledgerRow(r))
   const fresh = rows.filter(r => !base.includes(r))                  // the widened answer above may already list some of them
   return [base,
     `〔窗口內對 peer 說過的話：${told.total} 筆${told.total > shown.length ? `，只顯示最新 ${shown.length} 筆` : ''}（reply_agent / send_to_agent 的 action 紀錄；沒有記成承諾的轉述或答應也在這裡，要自己看一眼；舊→新，時間為 ${TZ_LABEL}）〕`,

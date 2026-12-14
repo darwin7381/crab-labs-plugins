@@ -316,6 +316,8 @@ test('one delivered send_to_agent meets both answers to its peer in this turn', 
 test('send_to_agent meets current answers and those named by its quote and thread', async () => {
   const quoted = letter(), threaded = letter(undefined, 'chiron', false, 'adam#t-aaaa'), current = letter()
   const t = await turn(current)
+  await L.noteMainOutbound(90, 'adam#t-aaaa', undefined, 'chiron', '引用來信', 'mesh-' + quoted.id, true, { quoteOnly: true })
+  for (const m of [current, quoted, threaded]) expect(m.record().state).toBe('handed')
   await L.noteMainOutbound(92, 'adam#t-aaaa', undefined, 'chiron', '完成', 'mesh-' + quoted.id, true)
   expect(current.record().by).toBe('send_to_agent')
   expect(quoted.record().by).toBe('send_to_agent (reply_to)')

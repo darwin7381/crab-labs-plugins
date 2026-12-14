@@ -24,9 +24,9 @@ export function editorName(from: any): string {
 
 const p2 = (n: number): string => String(n).padStart(2, '0')
 /** the original's time, UTC: HH:MMZ; MM-DD HH:MMZ when it is from an earlier UTC day than the edit */
-export function originalTime(dateS: unknown, editS?: unknown): string {
+export function originalTime(dateS: unknown, editS?: unknown, missing = '??:??Z'): string {
   const d = new Date(Number(dateS) * 1000)
-  if (!Number.isFinite(d.getTime()) || !Number(dateS)) return '??:??Z'
+  if (!Number.isFinite(d.getTime()) || !Number(dateS)) return missing
   const hm = `${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}Z`
   const e = new Date(Number(editS ?? dateS) * 1000)
   const sameDay = Number.isFinite(e.getTime()) && e.toISOString().slice(0, 10) === d.toISOString().slice(0, 10)
@@ -34,16 +34,17 @@ export function originalTime(dateS: unknown, editS?: unknown): string {
 }
 
 /** the one line in front of the new text. Telegram's edited_message keeps the original send time in `date`; `edit_date` is the edit's */
-export function editHeader(m: any): string {
-  return `〔${editorName(m?.from)} 改了他 ${originalTime(m?.date, m?.edit_date)} 那一則（tg:${m?.message_id ?? '?'}）〕`
+export function editHeader(m: any, missing?: string): string {
+  const time = originalTime(m?.date, m?.edit_date, missing)
+  return `〔${editorName(m?.from)} 改了${time ? '他 ' + time + ' ' : ''}那一則（tg:${m?.message_id ?? '?'}）〕`
 }
 export const editedAt = (m: any): string => new Date((Number(m?.edit_date) || Math.floor(Date.now() / 1000)) * 1000).toISOString()
 
 /** what an unseen queued copy becomes: the original's copy takes the new text as it is (the main never saw the old one); an earlier edit still waiting
  *  (same message_id, meta edited_at) keeps its header form with the newest text */
-export function rewriteQueued(p: Params, m: any, text: string): Params {
+export function rewriteQueued(p: Params, m: any, text: string, missing?: string): Params {
   const wasEdit = !!p.meta?.edited_at
-  return { content: wasEdit ? `${editHeader(m)}\n${text}` : text, meta: { ...(p.meta ?? {}), edited: 'true', edited_at: editedAt(m) } }
+  return { content: wasEdit ? `${editHeader(m, missing)}\n${text}` : text, meta: { ...(p.meta ?? {}), edited: 'true', edited_at: editedAt(m) } }
 }
 
 const metaOf = (n: Notif): Record<string, unknown> => ((n?.params as any)?.meta ?? {}) as Record<string, unknown>
@@ -61,19 +62,24 @@ export function rewritten(n: Notif, m: any, text: string): Notif {
 
 /** the Telegram messages this daemon delivered into the conversation (routed, or buffered as an album): chat:id → its send time (s). Bounded. */
 export class DeliveredIndex {
-  private m = new Map<string, number>()
+  private m = new Map<string, { date: number; onsenId?: string }>()
   constructor(private max = 5000) {}
-  note(chat: string, id: unknown, dateS?: unknown): void {
+  note(chat: string, id: unknown, dateS?: unknown, onsenId?: string): void {
     if (id == null || id === '') return
     const k = `${chat}:${id}`
     this.m.delete(k)
-    this.m.set(k, Number(dateS) || 0)
+    this.m.set(k, { date: Number(dateS) || 0, onsenId })
     if (this.m.size > this.max) this.m.delete(this.m.keys().next().value!)
+  }
+  sentAt(chat: string, id: unknown, onsenId: string): number | undefined {
+    const original = this.m.get(`${chat}:${id}`)
+    return original?.onsenId === onsenId ? original.date : undefined
   }
   has(chat: string, id: unknown): boolean { return this.m.has(`${chat}:${id}`) }
 }
 
 export type EditDeps = {
+  missingTime?: string
   /** this daemon delivered Telegram message `id` of `chat` into the conversation (not a command it answered itself, not a permission reply) */
   delivered: (chat: string, id: string) => boolean
   /** every unseen queued copy of the message rewritten; true = at least one (the edit is then not sent again) */
@@ -94,14 +100,14 @@ export async function deliverEdit(m: any, text: string, d: EditDeps): Promise<'r
   if (!chat || !id) return 'not-delivered'
   if (!d.delivered(chat, id)) { d.log('info', `edit of tg:${id} in chat ${chat}: the original never reached the conversation (a command the daemon answered, or before this daemon's records) — recorded only`); return 'not-delivered' }
   const editDate = m?.edit_date ?? Math.floor(Date.now() / 1000)
-  if (d.replaceQueued(chat, id, p => rewriteQueued(p, m, text))) {
+  if (d.replaceQueued(chat, id, p => rewriteQueued(p, m, text, d.missingTime))) {
     d.record(chat, id, editDate, true)
     d.log('info', `edit of tg:${id} in chat ${chat}: the original was still queued, unseen — its text replaced, not sent twice`)
     return 'replaced'
   }
   const at = editedAt(m)
   await d.dispatch(chat, { method: 'notifications/claude/channel', params: {
-    content: `${editHeader(m)}\n${text}`,
+    content: `${editHeader(m, d.missingTime)}\n${text}`,
     meta: { ...d.meta(m), chat_id: chat, message_id: id, ts: at, edited: 'true', edited_at: at },
   } })
   d.record(chat, id, editDate, false)

@@ -54,7 +54,7 @@ plugins/telegram-http/startup-picker.ts::opts.skip?.(t.tmux)
 plugins/telegram-http/inbox-text.ts::send_to_agent：找別隻 agent 只有這一個工具，底下三條線
 plugins/telegram-http/fleet-mail.ts::export async function sendToAgent
 plugins/telegram-http/channel-bot-control.ts::hooks.afterClear(ok)
-plugins/telegram-http/server.ts::reply, { ...connectorClearHooks(chat, ref,
+plugins/telegram-http/server.ts::...hooks, ...connectorClearHooks(chat, ref,
 plugins/telegram-http/server.ts::await deliverEditedMessage(m, [String(p.message_id)], author)
 plugins/telegram-http/onsen-client.ts::async drawLine(
 plugins/telegram-http/server.ts::onsenFacts.delivered(chat_id, msgId, undefined,
@@ -114,8 +114,9 @@ plugins/telegram-http/lanes-wake-rules.json::"id": "unverified"
 plugins/telegram-http/onsen-wake.ts::decided_by: row.decided_by === 'new'
 plugins/telegram-http/server.ts::wakeFactsOf(body as unknown as Record<string, unknown>)
 plugins/telegram-http/lanes.ts::export function mainNowWords
-plugins/telegram-http/onsen-status.ts::backgroundAgents(sid: string | null)
+plugins/telegram-http/onsen-status.ts::backgroundAgents(sid: string | null, dir = this.o.transcripts())
 plugins/telegram-http/lanes-main.ts::function checkTranscript(): boolean {
+plugins/telegram-http/lanes-main.ts::function statusIdle(isIdle: boolean
 plugins/telegram-http/lanes-wake-rules.json::"id": "peer-no-reply"
 plugins/telegram-http/lanes-main.ts::export const INTERRUPTED_LINE = '〔這一則你做到一半被中斷了
 plugins/telegram-http/lanes-main.ts::const heldCut = (r: Row): boolean
@@ -171,7 +172,7 @@ plugins/telegram-http/lanes-events.ts::else if (ob.state === 'handed' || (main &
 plugins/telegram-http/screen-status.ts::const workAt = since('main.work'
 plugins/telegram-http/lanes.ts::r.back ? { thinking_since: r.back }
 plugins/telegram-http/onsen-status.ts::export class CallFacts
-plugins/telegram-http/onsen-client.ts::recordCall(c: CallStateLine): boolean
+plugins/telegram-http/onsen-client.ts::recordCall(c: ResultLine): boolean
 plugins/telegram-http/onsen-client.ts::if (t.line.k === 'c') {
 plugins/telegram-http/lanes.ts::export function callRefOf(ev: InEvent): CallRef | null
 plugins/telegram-http/lanes.ts::function callsEnded(laneId: string
@@ -230,8 +231,8 @@ plugins/telegram-http/server.ts::return OnsenInbound.inboundEffective(v, ONSEN_A
 plugins/telegram-http/onsen-connector.ts::export class BridgeSwitch {
 plugins/telegram-http/onsen-connector.ts::async waitReport(id: string, conv: string, chat: string): Promise<Said> {
 plugins/telegram-http/onsen-connector.ts::`/v1/conversations/${encodeURIComponent(cid)}/messages/by-client-id/${encodeURIComponent(s)}`
-plugins/telegram-http/server.ts::const CONNECTOR = !INBOX_ONLY && !ROAMER
-plugins/telegram-http/server.ts::if (!TOKEN && ROAMER) {
+plugins/telegram-http/server.ts::let CONNECTOR = !INBOX_ONLY && !ROAMER
+plugins/telegram-http/server.ts::if (!TOKEN && ROAMER && !CONNECTOR) {
 plugins/telegram-http/server.ts::new (await import('./roamer-telegram.ts')).RoamerTelegram(
 plugins/telegram-http/server.ts::void reportCommands().catch(() => {})
 plugins/telegram-http/server.ts::async function connectorReply(o: { chat: string; sender: string; text: string; redact: Array<[string, string]>; rich: boolean; files: string[]
@@ -298,10 +299,10 @@ plugins/telegram-http/onsen-client.ts::m.forward_from ? `轉傳自 ${forwardName
 plugins/telegram-http/onsen-client.ts::let r = await this.call('POST', `/v1/actions/${h.id}/cancel`, { expected_version: h.version, reason: why, note: why })
 plugins/telegram-http/onsen-client.ts::if (a.expires_at) body.expires_at = a.expires_at
 plugins/telegram-http/server.ts::if (!tg) { await connectorAnswer(chatId, text, keyboardSpec, where, recipient); return }
-plugins/telegram-http/server.ts::async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: Lanes.TopicAsk, recipient?: CommandRecipient): Promise<void> {
+plugins/telegram-http/server.ts::async function connectorAnswer(chat: string, text: string, keyboard?: InlineButton[][], where?: CommandWhere, recipient?: CommandRecipient): Promise<void> {
 plugins/telegram-http/server.ts::function commandMenuKind(datas: string[]): string {
 plugins/telegram-http/server.ts::async function connectorCommand(text: string, chat: string, ref: string, userId: string, user: string, topic: number | undefined, atIso?: string,
-plugins/telegram-http/server.ts::async function runControlCallback(data: string, httpPort: string, reply: (msg: string, opts?: ReplyOptions) => Promise<void>): Promise<void> {
+plugins/telegram-http/server.ts::async function runControlCallback(data: string, httpPort: string, reply: (msg: string, opts?: ReplyOptions) => Promise<void>, notApplied?: () => void, hooks?: ClearHooks): Promise<void> {
 plugins/telegram-http/server.ts::async function reportCommands(): Promise<void> {
 plugins/telegram-http/server.ts::function connectorOwner(): string | null {
 plugins/telegram-http/server.ts::if (CONNECTOR) { void ownerSay('system:alert', text); return }
@@ -355,7 +356,7 @@ plugins/telegram-http/server.ts::const call = !answers && body?.call_id != null
 plugins/telegram-http/onsen-client.ts::export function answeredCall(refs: unknown): string | null {
 plugins/telegram-http/lanes-wo175.test.ts::1.58.32: the answer to a Call this agent made (refs.call → answers_call
 plugins/telegram-http/onsen-client.ts::export const isRoamerEnv = (env: NodeJS.ProcessEnv): boolean => (env.ROAMER_MODE ?? '').trim() === '1'
-plugins/telegram-http/onsen-client.ts::if (!recordOn(env) || isRoamerEnv(env)) return false
+plugins/telegram-http/onsen-client.ts::if (!recordOn(env) || (isRoamerEnv(env) && !roamerConnector)) return false
 plugins/telegram-http/server.ts::onsen: a roamer (ROAMER_MODE=1) records nothing into the Onsen spool
 plugins/telegram-http/onsen-spool-skip.test.ts::1.58.32: a roamer records nothing into the spool
 plugins/telegram-http/onsen-visible.ts::if (this.o.paused?.()) { if (s.timer) { clearTimeout(s.timer); s.timer = null } s.want = null; return }
@@ -391,7 +392,7 @@ plugins/telegram-http/lanes.ts::function mainCannotAct(): boolean
 plugins/telegram-http/lanes-main.ts::function wallDelivery(
 # 1.59.45 (Joey TG 9090): any item not yet refused by the wall probes it, not only a person's
 plugins/telegram-http/lanes-main.ts::return wall.person && !refused && (!r.onsen_items
-plugins/telegram-http/lanes-main.ts::if (wake === 'interruption' || wake === 'wall-clear' || wake === 'own' || (wake === 'person' && wallDelivery().person)) pumpPending = true
+plugins/telegram-http/lanes-main.ts::if (wake === 'interruption' || wake === 'resume-ready' || wake === 'wall-clear' || wake === 'own' || (wake === 'person' && wallDelivery().person)) pumpPending = true
 # WO-204 part 2 (1.59.4)
 plugins/telegram-http/lanes-main.ts::ready.filter(r => (!heldCut(r) || releasedCut(r))
 # WO-205 (1.59.5)
@@ -402,6 +403,9 @@ plugins/telegram-http/lanes.ts::p === '/lanes/registry-alert'
 plugins/telegram-http/server.ts::/api/fleet/main-registry
 # WO-209 (1.59.5): the receipt belongs to the interrupted turn across gens
 plugins/telegram-http/lanes-main.ts::resume_sent: cut.at
+# WO-213 C4: take members write the WO-209 sentence into their own resume Item
+plugins/telegram-http/onsen-resume.ts::body: { format: 'markdown', text: resumeText(cut, reader) }
+plugins/telegram-http/onsen-resume.ts::id: e.id, outcome: e.withdrawn ? 'withdrawn' : 'superseded'
 plugins/telegram-http/lanes-main.ts::const probe = g?.state === 'walled' && (clear ?? 0) > Number(g.uw_clear_used ?? 0)
 plugins/telegram-http/lanes-main.ts::undelivered_since: previous?.undelivered_since ?? null
 # WO-215: SessionEnd reasons clear/resume keep the gen (the process goes on); /resume switches by session id

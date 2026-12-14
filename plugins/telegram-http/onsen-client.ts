@@ -25,15 +25,21 @@
 //     /messages/<id>/delivery) go through the same spool, in order; 409 (already delivered) is settled, not rejected.
 // The credential (the agent's mesh credential, read from the agent-inbox daemon's state dir) is never logged, printed or written anywhere.
 
+import { OnsenSender } from './onsen-inbox.ts'
+import { mailOpenPath, type BtccCall, type CallReply } from './fleet-mail.ts'
+import { writeResultFile, type PeerResult, type PeerResultHandoff } from './peer-results.ts'
 import { serviceJson, responseJson, sendError, warnWrite } from './outbound-log.ts'
-import { serviceFetch, type HttpFetch } from './service-http.ts'
+import { serviceFetch, type HttpFetch, type ServiceFetch } from './service-http.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { basename, join } from 'path'
 import { OnsenIds } from './onsen-connector.ts'
+import type { Step } from './lanes-boundary.ts'
+import { runOf } from './lanes-threads.ts'
 import { HISTORY_ID_HINT, historyParamError } from './onsen-tool.ts'
 import type { WakeItem } from './onsen-wake.ts'
+import type { TakeMode } from './onsen-take.ts'
 
 // ------------------------------------------------------------------ records (the contract posted on WO-139)
 export type OnsenAttachment = { name?: string; mime?: string; size?: number; file_id?: string }
@@ -85,20 +91,24 @@ export type StatusFact = { verdict?: import('./watch-verdict.ts').Verdict | null
 /** WO-145: the form answers this daemon queued for the main (POST /forms/ack), when Onsen did not take the ack directly */
 export type FormAck = { ids: number[]; at: string }
 /** fw (WO-190, local only, never posted): this message's files are being stored in Onsen; the sync joins their ids when it sends the line */
-import type { ItemReport } from './onsen-receive.ts'
+import type { HeldCall, ItemReport } from './onsen-receive.ts'
+import { claudeSessionId, roamerSessionId, type InboxItem } from './onsen-items.ts'
+import { isDeepStrictEqual } from 'node:util'
+import { ItemWrites, type ItemWrite } from './onsen-item-writes.ts'
 export type SpoolLine = { k: 'm'; r: OnsenItem; fw?: 1 } | { k: 'e'; r: OnsenEvent } | { k: 'l'; r: RestartLineDraw } | { k: 'u'; r: RestartLineLift }
   | { k: 'd'; r: DeliveryFact } | { k: 's'; r: StatusFact } | { k: 'a'; r: FormAck } | { k: 'w'; r: WakeItem }
   /** WO-164: one thread event (lanes-threads.ts OnsenThreadEvent), POST /threads/events */
   | { k: 't'; r: Record<string, unknown> & { thread: string; dedupe: string } }
   /** WO-175: one moment of a Call this agent received (onsen-status.ts CallFacts), PUT /v1/calls/<id>/state */
-  | { k: 'c'; r: CallStateLine }
+  | { k: 'c'; r: ResultLine; takeResult?: true }
   | { k: 'ir'; r: ItemReport }
   | { k: 'mail_read'; r: { id: string; session: string } }
+  | { k: 'item' | 'self'; r: ItemWrite } // self = spool entries written before the shared Item writer
   | { k: 'blocked'; r: BlockedReceipt }
   /** WO-192: what Telegram did with a reply written into Onsen first (onsen-first.ts), POST /messages/<message_id>/delivery */
   | { k: 'r'; r: DeliveryReportLine }
 type BlockedReceipt = ({ message_id: string } | { chat: string; client_msg_id: string }) & { retry_after: string | null }
-const SPOOL_KINDS = new Set(['ir', 'mail_read', 'blocked', 'm', 'e', 'l', 'u', 'd', 's', 'a', 'w', 't', 'c', 'r'])
+const SPOOL_KINDS = new Set(['item', 'self', 'ir', 'mail_read', 'blocked', 'm', 'e', 'l', 'u', 'd', 's', 'a', 'w', 't', 'c', 'r'])
 /** WO-192 (Onsen 0.31.0, WO-191 B): one delivery report: the Onsen message A wrote, and the body Onsen takes */
 export type DeliveryReportLine = { message_id: number
   body: { client: 'telegram'; state: 'sent' | 'failed'; client_msg_ids: string[]; at: string; error?: string } }
@@ -106,12 +116,87 @@ export type DeliveryReportLine = { message_id: number
 export type CallRef = { kind: 'peer_call' | 'scheduled' | 'alert' | 'board'; id: string }
 export type CallWait = 'wall' | 'offline' | 'restart'
 export type CallCheck = { final: string } | 'open' | 'wait'
+const terminalCall = (state: string) => ['failed', 'cancelled', 'completed', 'expired'].includes(state)
+type ReceiptCallState = { state: string; final: boolean; hasResult: boolean }
 type CallDetails = { state: string | null; result: unknown; thread_id?: string; conversation_id?: string; caller?: string }
 export type CallStateName = 'accepted' | 'running' | 'completed' | 'failed'
 /** one PUT /v1/calls/<id>/state, as spooled: the Call, the body Onsen takes (state, session_id, result, at), the event and an idem key (local only:
  *  what moment of which item this is) */
 export type CallStateLine = { call_id: string; kind: CallRef['kind']; event: string; idem: string
   body: { state: CallStateName; session_id: string | null; result?: { outcome?: string; body?: { format: 'markdown'; text: string } }; at: string } }
+/** A take receipt supplements the Call. Only the Item reports the turn's progress. */
+const scheduleKey = (id: string, claim: string) => JSON.stringify([id, claim])
+export type ScheduledResultLine = { claim?: { item_id: string; claim_id: string }; event: string; idem: string; call_id: string | null; run_id: string
+  body: { state?: never; result: { outcome?: string; body?: { format: 'markdown'; text: string } } } }
+type ResultRejection = { putId: string; said: string; code: string }
+export type ItemResultLine = ScheduledResultLine | (Omit<ScheduledResultLine, 'run_id' | 'claim' | 'call_id'> & { call_id: string; claim: { item_id: string; claim_id: string } })
+type ResultLine = ItemResultLine | CallStateLine
+type UnreceiptedSchedule = Pick<ItemReport, 'item_id' | 'resultFor'> & { mainSession?: string }
+type PendingResult = {
+  peer?: PeerResult
+  receipt?: ResultLine; completion?: ItemReport; putStatus?: 200 | 404; released?: true
+  noReceipt?: UnreceiptedSchedule
+  refused?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
+  // Previous ledgers recorded these flags without the status of the direct PUT.
+  accepted?: boolean; abandoned?: true
+}
+// Only the old result ledger can contain a generated receipt. Live receipts are never classified by their text.
+type StoredReceipt = ItemResultLine & { missingReceipt?: boolean; missingForMain?: string }
+function legacyPlaceholder(receipt: StoredReceipt, completion?: ItemReport): boolean {
+  if (receipt.missingReceipt !== undefined) return receipt.missingReceipt
+  const claim = receipt.claim
+  if (!claim || receipt.event !== claim.item_id || (!completion?.waitForResult && !receipt.missingForMain)) return false
+  const run = 'run_id' in receipt ? receipt.run_id : undefined
+  const key = run ? `call:run:${run}:result` : `call:item:${claim.item_id}:${claim.claim_id}:result`
+  if (receipt.idem !== key && receipt.idem !== key + ':missing') return false
+  const text = run ? `排程 run ${run} 正常結束，沒有回執。` : '排程正常結束，沒有回執；來件未提供 run 編號。'
+  return isDeepStrictEqual(receipt.body.result, { body: { format: 'markdown', text } })
+}
+function restoreResult(key: string, entry: PendingResult & { correctionRefused?: true }): PendingResult | undefined {
+  const { receipt, completion } = entry
+  if (receipt && 'claim' in receipt && receipt.claim && legacyPlaceholder(receipt, completion)) {
+    const mainSession = 'run_id' in receipt ? (receipt as StoredReceipt).missingForMain : undefined
+    if (!completion && !mainSession) return
+    const noReceipt = { item_id: receipt.claim.item_id, resultFor: resultIds(receipt), mainSession }
+    return { noReceipt, ...(completion && { completion: withResultIds(completion, receipt) }) }
+  }
+  // This old flag was written only after a direct result PUT returned 200 with Core's first result.
+  if (entry.correctionRefused && !entry.putStatus && !entry.rejection) {
+    if (!completion && (entry.released || key.startsWith('fifo:'))) return
+    const { correctionRefused, ...pending } = entry
+    return { ...pending, putStatus: 200 }
+  }
+  return entry
+}
+// Current take results name their claim. A late main receipt has a per-Call key.
+function legacyReceipt(r: ResultLine): boolean {
+  return !('claim' in r && r.claim) && !(r.call_id && r.idem === 'call:' + r.call_id + ':result' && !r.body.state)
+}
+function pendingLegacyResult(entry: PendingResult): boolean {
+  return !!entry.receipt && legacyReceipt(entry.receipt) && entry.putStatus !== 200 && !(entry.putStatus === 404 && entry.archived)
+}
+function resultLabel(r: ResultLine): string {
+  return [r.call_id && 'Call ' + r.call_id, 'run_id' in r && 'run ' + r.run_id, r.body?.state, r.idem].filter(Boolean).join(' ')
+}
+function resultIds(receipt: ResultLine): NonNullable<ItemReport['resultFor']> {
+  return { call_id: receipt.call_id ?? undefined, run_id: 'run_id' in receipt ? receipt.run_id : undefined }
+}
+function resultForReport(receipt: ResultLine, line: { item_id?: string; resultFor?: { call_id?: string | null; run_id?: string } }): boolean {
+  if (line.resultFor?.call_id && receipt.call_id) return line.resultFor.call_id === receipt.call_id
+  return !!line.item_id && 'claim' in receipt && receipt.claim?.item_id === line.item_id
+}
+function withResultIds(line: ItemReport, receipt: ResultLine): ItemReport {
+  return line.resultFor ? line : { ...line, resultFor: resultIds(receipt) }
+}
+const resultTarget = (c: ResultLine) => 'run_id' in c ? 'scheduler run ' + c.run_id : 'Call ' + c.call_id
+
+export function scheduledResult(outcome: string | undefined, summary: string, steps?: Step[] | null): ScheduledResultLine['body']['result'] {
+  const checklist = steps?.map(s => `- [${s.done ? 'x' : ' '}] ${s.step}${s.note ? ' — ' + s.note : ''}`).join('\n')
+  const stepText = [...(checklist ?? '')].slice(0, 4000)
+  const summaryLimit = Math.max(0, 4000 - stepText.length - (stepText.length ? 2 : 0))
+  const text = [[...summary].slice(0, summaryLimit).join(''), stepText.join('')].filter(Boolean).join('\n\n')
+  return { ...(outcome !== undefined ? { outcome } : {}), ...(text ? { body: { format: 'markdown', text } } : {}) }
+}
 /** WO-175 (Chiron 05:55Z: a receipt goes to Onsen only): what became of one spooled Call line. took: Onsen answered 2xx (its state then);
  *  refused: a 4xx (Onsen's sentence; the line is in rejected.jsonl); pending: no answer, or 5xx, within the wait (the line stays in the spool and
  *  goes when Onsen answers); nocred: this daemon has no mesh credential (a broken setup) */
@@ -130,6 +215,8 @@ export type RunCallLookup = { found: { id: string; state: string | null; result:
 /** btcc-receipt's budget (Chiron 05:55Z): the first try and three more, all within 10 s */
 export const CALL_RECEIPT_WAIT_MS = 10_000
 const CALL_RETRY_AT = [0, 1_000, 3_000, 7_000]
+const callsForRun = (run: string) => `/v1/calls?ref_kind=run&ref_value=${encodeURIComponent(run)}&limit=5`
+const firstRunCall = (json: any) => Array.isArray(json?.items) ? json.items.find((c: any) => c?.id != null) : undefined
 /** the batch route of each kind that is posted in runs (≤500 a batch) */
 const BATCH_PATH: Record<string, string> = { d: '/deliveries/batch', s: '/status/batch', w: '/wake/batch', t: '/threads/events' }
 
@@ -346,6 +433,11 @@ export type OnsenConfig = {
   dir: string
   base: string
   agent: string
+  roamer?: boolean
+  mailbox?: BtccCall
+  canSync?: () => boolean
+  peerResults?: { handoff: PeerResultHandoff; resolve: (to: string, ref: string, at: string) => CallReply | null }
+  takingItems?: () => boolean
   /** false (ONSEN_RECORD=0): nothing is recorded or synced; chat_history still asks Onsen */
   record: boolean
   /** the agent's mesh credential, read fresh each time (null: none) */
@@ -414,18 +506,20 @@ const headerName = (name: string): string => encodeURIComponent(name.replace(/[\
 /** a spool line's key for a log line: its record's idem_key (a Call state's `idem`; a delivery report's Onsen message), never its content */
 function lineKey(line: unknown): string {
   const l = line as any
-  return String(l?.r?.idem_key ?? l?.r?.idem ?? (l?.r?.message_id != null ? `delivery:${l.r.message_id}` : '?')).slice(0, 200)
+  if (l?.k === 'ir') return `Item ${l.r?.item_id ?? '?'} ${l.r?.body?.outcome ?? '?'}`
+  return String(l?.r?.idem_key ?? l?.r?.idem ?? l?.r?.key ?? (l?.r?.message_id != null ? `delivery:${l.r.message_id}` : '?')).slice(0, 200)
 }
 /** what Onsen said in an error answer ({error: {code, message}}, or older shapes) */
 function callSaid(j: any): string {
-  const e = j?.error
-  return String((e && typeof e === 'object' ? e.message ?? e.code : e) ?? j?.detail ?? '').slice(0, 300) || 'no reason given'
+  const e = j?.error ?? j?.detail
+  return String((e && typeof e === 'object' ? e.message ?? e.code ?? JSON.stringify(e) : e) ?? '').replace(/\s+/g, ' ').slice(0, 300) || 'no reason given'
 }
 export class OnsenClient {
   readonly spool: string
   readonly spoolOld: string
   readonly cursorFile: string
   readonly rejected: string
+  private readonly itemWrites: ItemWrites
   readonly linesFile: string
   private running = false
   private again = false
@@ -439,29 +533,353 @@ export class OnsenClient {
   readonly fastStats = { sent: 0, failed: 0 }
   private interval: ReturnType<typeof setInterval> | null = null
   private backoffMs = 0
+  /** performance.now() of the last pool retirement this client asked for (withConnectionRecovery) */
+  private retiredAt = -Infinity
   private nextTryAt = 0
   private credWarnAt = 0
   private appendWarnAt = 0
   private authWarnAt = 0
   private observers: Array<(line: SpoolLine) => void> = []
   /** WO-175: what became of the Call lines sent lately (idem → fate), and who waits for one not sent yet */
-  private itemReports = 0
-  private itemAck?: (line: ItemReport, ok: boolean) => void
+  // Completions retain their claim identity. All receipts for the same Call gate their reports.
+  // Shared FIFO formats (status, delivery, etc.) written by this boot are current work.
+  private priorSpoolEnd = 0
+  private scheduled: Record<string, PendingResult> = Object.create(null)
+  private deferredLegacy = new Set<string>()
+  private legacyResults = new Set<string>()
+  private scheduledFlights = new Map<string, Promise<void>>()
+  private resultPuts = new Map<string, Promise<unknown>>()
+  private scheduledRetry = new Map<string, number>()
+  private deferredResults(): Record<string, PendingResult> {
+    if (!this.deferredLegacy.size) return {}
+    const disk = this.readResults()
+    return Object.fromEntries([...this.deferredLegacy].filter(key => disk[key]).map(key => [key, disk[key]]))
+  }
+  private saveScheduled(): void {
+    mkdirSync(this.cfg.dir, { recursive: true, mode: 0o700 })
+    writeResultFile(join(this.cfg.dir, 'scheduled-results.json'), { ...this.scheduled, ...this.deferredResults() })
+  }
+  private holdScheduled(claim: string, patch: { receipt?: ResultLine; completion?: ItemReport }): boolean {
+    if (!this.cfg.record) return false
+    const entry = this.scheduled[claim] ??= {}
+    if (patch.receipt && !entry.receipt) entry.receipt = patch.receipt
+    if (patch.completion) entry.completion = patch.completion
+    if (entry.receipt && entry.completion?.waitForResult) delete entry.completion.waitForResult
+    this.saveScheduled()
+    this.kick()
+    return true
+  }
+  private *receiptsFor(line: Pick<ItemReport, 'item_id' | 'resultFor'>, pendingOnly: boolean): Generator<ResultLine> {
+    for (const entry of Object.values(this.scheduled)) {
+      if (entry.receipt && (!pendingOnly || entry.putStatus !== 200 && !entry.archived) && resultForReport(entry.receipt, line)) yield entry.receipt
+    }
+    // Older daemons queued standalone take receipts on the FIFO before transferring them to the result ledger.
+    for (const pending of this.pendingLines()) {
+      if (pending.k === 'c' && (pending.takeResult || 'run_id' in pending.r) && resultForReport(pending.r, line)) yield pending.r
+    }
+  }
+  private pendingResultFor(line: ItemReport): boolean { return !this.receiptsFor(line, true).next().done }
 
-  watchItemReports(replay: (line: ItemReport) => void, ack: (line: ItemReport, ok: boolean) => void): void {
+  hasCallResult(item: string, call?: string): boolean {
+    for (const line of this.receiptsFor({ item_id: item, resultFor: { call_id: call } }, false)) if (line.body.result) return true
+    return false
+  }
+
+  /** Pre-upgrade daemons kept the main's schedule binding here after the Item completed. */
+  unreceiptedMainCalls(): (HeldCall & { call: string })[] {
+    return Object.values(this.scheduled).flatMap(({ noReceipt }) => {
+      const ids = noReceipt?.resultFor
+      return noReceipt?.mainSession && ids?.call_id && ids.run_id
+        ? [{ item: noReceipt.item_id, call: ids.call_id, run: ids.run_id, scheduled: true }] : []
+    })
+  }
+
+  private matchReceipt(receipt: ResultLine): void {
+    for (const [key, entry] of Object.entries(this.scheduled)) {
+      if (!entry.noReceipt || !resultForReport(receipt, entry.noReceipt)) continue
+      if (entry.completion) entry.completion = withResultIds(entry.completion, receipt)
+      delete entry.noReceipt
+      if (!entry.receipt && !entry.completion) delete this.scheduled[key]
+    }
+  }
+  private recordTakeReceipt(key: string, receipt: ResultLine): boolean {
+    if (!this.cfg.record) return false
+    this.matchReceipt(receipt)
+    const recorded = this.holdScheduled(key, { receipt })
+    if (recorded) this.stats.calls_spooled++
+    return recorded
+  }
+  /** The Item claim has already been returned or completed. Drain the result on its own. */
+  recordDetachedResult(line: ItemResultLine): boolean {
+    return this.recordTakeReceipt('fifo:' + line.idem, line)
+  }
+  recordLateMainResult(run: string, session: string, result: ItemResultLine['body']['result']): boolean {
+    const matches = Object.values(this.scheduled).map(e => e.noReceipt)
+      .filter(e => e?.mainSession === session && e.resultFor?.run_id === run)
+    const binding = matches[0], call = binding?.resultFor?.call_id
+    if (!binding || !call || matches.some(e => e?.resultFor?.call_id !== call)) return false
+    const idem = 'call:' + call + ':result'
+    return this.recordDetachedResult({ event: binding.item_id, run_id: run, call_id: call, idem, body: { result } })
+  }
+  private releaseCompletions(): boolean {
+    let released = false
+    for (const [key, entry] of Object.entries(this.scheduled)) {
+      const line = entry.completion
+      if (!line || (!entry.receipt && !line.resultFor && !entry.noReceipt && !line.waitForResult)) continue
+      if ((entry.receipt && entry.putStatus !== 200 && !entry.archived) || this.pendingResultFor(line)) continue
+      const { waitForResult, ...report } = this.restoreItemReport(line)
+      if (!this.appendItemReport(report)) continue
+      if (entry.noReceipt) delete entry.completion
+      else delete this.scheduled[key]
+      this.scheduledRetry.delete(key)
+      released = true
+    }
+    if (released) this.saveScheduled()
+    return released
+  }
+  /** Older spools may still hold an unsent empty completion, in the result ledger or the FIFO. */
+  private restoreItemReport(line: ItemReport): ItemReport {
+    const { claim_id, session_id, at, outcome } = line.body
+    if (outcome !== 'completed') return line
+    const entry = this.scheduled[scheduleKey(line.item_id, claim_id)]
+    if (entry?.receipt?.body.result) return line
+    const missing = entry?.noReceipt
+    const ids = missing?.resultFor ?? line.resultFor
+    if ((!missing && !line.waitForResult) || this.hasCallResult(line.item_id, ids?.call_id)) return line
+    return { item_id: line.item_id, resultFor: ids ?? {}, body: { claim_id, session_id, at, outcome: 'owed' } }
+  }
+  private closeMissingClaim(entry: PendingResult): void {
+    const receipt = entry.receipt
+    if (!entry.released && !entry.completion && this.cfg.record && receipt && 'claim' in receipt && receipt.claim)
+      this.missingResult?.(receipt.claim.item_id, receipt.claim.claim_id)
+  }
+  private peerSender?: OnsenSender
+  private async syncPeerResult(key: string, peer: PeerResult): Promise<void> {
+    if (!this.cfg.peerResults) return
+    if (!peer.decision) {
+      const reply = this.cfg.peerResults.resolve(peer.to, peer.ref, peer.at)
+      peer.decision = { call: reply?.call, reply_to: reply?.reply_to ?? peer.ref, idem: (reply?.result?.reserved && reply.result.idem) || peer.dedupe }
+      try { this.saveScheduled() }
+      catch (e) { delete peer.decision; throw e }
+    }
+    const { call, reply_to, idem } = peer.decision
+    if (call && this.cfg.canSync?.() === false) return
+    // A saved take handoff keeps its quote and refusal semantics while the connector is paused.
+    const sender = this.peerSender ??= new OnsenSender({ log: this.cfg.log, takingItems: () => true, req: async (_method, path, body, timeout, headers) => {
+      const cred = this.cfg.credential()
+      const named = (body as { refs?: { call?: string } }).refs?.call
+      return cred ? this.post(path, body, cred, timeout, headers, { livePeerQuote: !named }) : null
+    } })
+    const facts = { ...peer.facts, refs: { ...peer.facts.refs, ...(call && { call }) }, no_reply: true }
+    const payload = { ...peer.payload, no_reply: true, reply_to_id: reply_to }
+    const outcome = await sender.send(peer.to, 'peer_call', payload, idem, facts)
+    if (!outcome.stored) {
+      if (!outcome.refusal || !refusedForGood(outcome.refusal)) {
+        this.scheduledRetry.set(key, Date.now() + 5000)
+        return
+      }
+      const dir = join(this.cfg.dir, 'rejected-peer-results')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const path = join(dir, encodeURIComponent(key) + '.json')
+      writeResultFile(path, { peer, error: outcome.error, status: outcome.refusal.status })
+      this.cfg.log('error', `onsen: peer result for ${peer.to} refused (${outcome.error}), saved to ${path}`)
+    }
+    delete this.scheduled[key]
+    this.scheduledRetry.delete(key)
+    this.saveScheduled()
+  }
+  private async syncScheduled(claim: string, force: boolean): Promise<void> {
+    const entry = this.scheduled[claim]
+    if (!entry) return
+    if (entry.peer) {
+      if (force || Date.now() >= (this.scheduledRetry.get(claim) ?? 0)) await this.syncPeerResult(claim, entry.peer)
+      return
+    }
+    if (entry.receipt && entry.putStatus !== 200 && !entry.archived) {
+      if (!force && Date.now() < (this.scheduledRetry.get(claim) ?? 0)) return
+      const receipt = entry.receipt
+      const recoveringRejection = !!entry.rejection || !!entry.abandoned
+      if (!entry.rejection) {
+        const cred = this.cfg.credential()
+        if (!cred) return
+        const r = await this.putResult(receipt, cred, () => this.scheduled[claim] === entry).catch(e => ({ status: 0, json: { error: errText(e) }, putId: null }))
+        if (this.scheduled[claim] !== entry) return
+        if (r.status === 404 && r.putId) {
+          entry.putStatus = 404
+          entry.rejection = { putId: r.putId, said: callSaid(r.json), code: errCode(r.json) }
+          this.saveScheduled()
+        } else if (!r.putId || r.status !== 200) {
+          this.scheduledRetry.set(claim, Date.now() + 5000)
+          if (r.status >= 400 && r.status < 500 && entry.refused === undefined) {
+            entry.refused = r.status
+            this.cfg.log('error', `onsen: ${resultTarget(receipt)} ${r.putId ? 'result' : 'lookup'} HTTP ${r.status}: ${callSaid(r.json)}; kept for retry`)
+            this.saveScheduled()
+          }
+          return
+        } else {
+          entry.putStatus = 200
+          const state = r.json?.data?.state
+          if (receipt.body.state && state && state !== receipt.body.state) this.stats.calls_unchanged++
+          else this.stats.calls_put++
+          this.settleCall(receipt.idem, { fate: 'took', state: state ?? null })
+        }
+      }
+      if (entry.rejection) {
+        if (!entry.rejectionLogged) {
+          this.cfg.log('error', `onsen: rejected ${receipt.idem} (abandoned ${resultTarget(receipt)} result HTTP 404: ${entry.rejection.said})`)
+          entry.rejectionLogged = true
+          this.saveScheduled()
+        }
+        this.closeMissingClaim(entry)
+        try { this.archiveResult(claim, receipt, entry.rejection, recoveringRejection) }
+        catch (e) {
+          if (!this.scheduledRetry.has(claim)) this.cfg.log('warn', 'onsen: could not archive result ' + receipt.idem + ': ' + errText(e))
+          this.scheduledRetry.set(claim, Date.now() + 5000)
+          return
+        }
+        entry.archived = true
+        this.settleCall(receipt.idem, { fate: 'refused', status: 404, said: entry.rejection.said })
+        delete entry.rejection
+      }
+      this.scheduledRetry.delete(claim)
+      delete entry.abandoned
+      if (claim.startsWith('fifo:') || entry.released) delete this.scheduled[claim]
+      this.saveScheduled()
+    }
+    if (this.releaseCompletions()) await this.syncFifo(force)
+  }
+  private itemReports = 0
+  private reportedThrough: number
+  private refusedCallEnd: number
+  private refusedReportEnd: number
+  private itemAck?: (line: ItemReport, ok: boolean, row?: InboxItem) => void
+
+  private missingResult?: (id: string, claim: string) => void
+  watchItemReports(replay: (line: ItemReport) => void, ack: (line: ItemReport, ok: boolean, row?: InboxItem) => void,
+    missingResult?: (id: string, claim: string) => void): void {
     this.itemAck = ack
+    this.missingResult = missingResult
     this.itemReports = 0
+    const pending = [...this.pendingReports()]
+    // Upgrade a C2 FIFO which already contains both halves of a receipt.
+    const old = new Map(pending.filter(({ line }) => line.r.body.outcome === 'completed').map(({ line }) => [line.r.item_id, line.r]))
+    if (old.size) for (const line of this.pendingLines()) {
+      if (line.k !== 'c' || !('run_id' in line.r)) continue
+      if (!line.takeResult && !line.r.claim && this.cfg.canSync?.() === false) continue
+      const id = /^item-(.+)-v\d+(?:-\w+)?$/.exec(line.r.event)?.[1]
+      const completion = id && old.get(id)
+      if (completion) {
+        this.legacyResults.add(line.r.idem)
+        this.holdScheduled(scheduleKey(completion.item_id, completion.body.claim_id), { receipt: line.r, completion })
+      }
+    }
+    for (const { line } of pending) { this.itemReports++; replay(this.restoreItemReport(line.r)) }
+    for (const entry of Object.values(this.scheduled)) {
+      if (entry.completion) replay(this.restoreItemReport(entry.completion))
+      else if (entry.archived || entry.rejection) this.closeMissingClaim(entry)
+    }
+  }
+
+  private *pendingReports() {
+    let offset = Math.max(this.readCursor(), this.reportedThrough)
+    for (;;) {
+      const lines = this.unsent(offset)
+      if (!lines.length) return
+      for (const entry of lines) if (entry.line?.k === 'ir') yield { ...entry, line: entry.line }
+      offset = lines[lines.length - 1]!.end
+    }
+  }
+
+  private *pendingLines(): Generator<SpoolLine> {
     let offset = this.readCursor()
     for (;;) {
       const lines = this.unsent(offset)
       if (!lines.length) break
-      for (const { line } of lines) if (line?.k === 'ir') { this.itemReports++; replay(line.r) }
+      for (const { line } of lines) if (line) yield line
       offset = lines[lines.length - 1]!.end
     }
   }
+  private markPullSpool(): void {
+    try { this.priorSpoolEnd = statSync(this.spool).size }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
+  }
+  legacyPending(): string[] {
+    const pending: string[] = []
+    let offset = this.readCursor()
+    for (;;) {
+      const batch = this.unsent(offset, true)
+      if (!batch.length) break
+      for (const { line, end } of batch) {
+        const fromOldSpool = offset < this.priorSpoolEnd
+        offset = end
+        if (!line || typeof line.r !== 'object') {
+          pending.push('FIFO ' + end + ' 未能辨識')
+        } else if (line.k !== 's' && (fromOldSpool || (line.k === 'c' && !line.takeResult && !('claim' in line.r && line.r.claim)))) {
+          // Only the status snapshot is superseded on startup. Every other old write needs a decision.
+          const key = line.k === 'c' ? resultLabel(line.r) || '?' : lineKey(line)
+          pending.push('FIFO ' + end + ' ' + line.k + ' ' + key)
+        }
+      }
+    }
+    const disk = this.readResults()
+    for (const [key, entry] of Object.entries(disk)) {
+      if (entry.receipt && pendingLegacyResult(entry)) pending.push('scheduled-results ' + key + ' ' + resultLabel(entry.receipt))
+    }
+    return pending
+  }
   hasItemReports(): boolean { return this.itemReports > 0 }
+  private itemWriteAck?: (write: ItemWrite, row?: import('./onsen-items.ts').InboxItem) => void
+  watchItemWrites(ack: NonNullable<typeof this.itemWriteAck>): void { this.itemWriteAck = ack }
+  mayWithdrawKeepwarm?: (row: import('./onsen-items.ts').InboxItem) => boolean
+  onItemCreateSettled?: (key: string, id?: string) => void
+  hasPendingItemCreate(keys: Set<string>): boolean {
+    for (const line of this.pendingLines()) {
+      if ((line.k === 'item' || line.k === 'self') && keys.has(line.r.key) && !line.r.outcome && !line.r.complete) return true
+    }
+    return false
+  }
+  *rejectedSelfCreates(): Generator<string> {
+    let lines: string
+    try { lines = readFileSync(this.rejected, 'utf8') }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e }
+    for (const raw of lines.split('\n')) {
+      if (!raw) continue
+      let line: SpoolLine | undefined
+      try { line = JSON.parse(raw).line } catch { continue }
+      if ((line?.k === 'item' || line?.k === 'self') && line.r.item.kind === 'self' && !line.r.outcome && !line.r.complete) yield line.r.key
+    }
+  }
+  writtenItemId(key: string): string | undefined { return this.itemWrites.id(key) }
+  recordItemWrite(write: ItemWrite): void {
+    if ((write.outcome || write.complete) && !write.id) {
+      const id = this.writtenItemId(write.key)
+      if (id) write = { ...write, id }
+      else if (this.hasPendingItemCreate(new Set([write.key]))) write = { ...write, pending_create: true }
+    }
+    const resume = write.item.kind === 'resume'
+    if (resume || (write.id && write.outcome === 'withdrawn' && write.item.kind === 'keepwarm')) {
+      for (const line of this.pendingLines()) {
+        if (line.k !== 'item' && line.k !== 'self') continue
+        const pending = line.r
+        if (write.id && pending.id === write.id && pending.outcome === write.outcome && pending.expected_version === write.expected_version) return
+        if (resume && !write.outcome && !write.complete && !pending.outcome && !pending.complete
+          && pending.key === write.key && isDeepStrictEqual(pending.item, write.item)) return
+      }
+    }
+    if (!this.append({ k: 'item', r: write })) throw new Error('could not record the Onsen Item')
+  }
   recordItemReport(line: ItemReport): boolean {
+    if (line.body.outcome === 'completed') {
+      const key = scheduleKey(line.item_id, line.body.claim_id)
+      const receipt = this.receiptsFor(line, true).next().value
+      if (receipt) return this.holdScheduled(key, { completion: withResultIds(line, receipt) })
+      if (line.waitForResult || this.scheduled[key]) return this.holdScheduled(key, { completion: line })
+    }
+    return this.appendItemReport(line)
+  }
+  private appendItemReport(line: ItemReport): boolean {
     if (!this.append({ k: 'ir', r: line })) return false
+    if (!this.itemReports) this.nextTryAt = 0 // let the first report past a non-report's backoff
     this.itemReports++
     return true
   }
@@ -480,14 +898,102 @@ export class OnsenClient {
   /** 1.58.32: the records Onsen refused for good (a 4xx; also counted in `rejected`) and the last of them; /healthz onsen.skipped */
   readonly skipped = { count: 0, last: null as (SkippedInfo & { at: string; key: string }) | null }
 
-  private readonly f: HttpFetch
+  private readonly pooled: HttpFetch
+  /** read at each request: a test may set cfg.fetch after construction */
+  private get f(): HttpFetch { return this.cfg.fetch ?? this.pooled }
+  private readResults(): Record<string, PendingResult> {
+    try { return JSON.parse(readFileSync(join(this.cfg.dir, 'scheduled-results.json'), 'utf8')) }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw e }
+  }
   constructor(readonly cfg: OnsenConfig) {
-    this.f = cfg.fetch ?? serviceFetch(cfg.log)
+    this.pooled = serviceFetch(cfg.log)
     this.spool = join(cfg.dir, 'spool.jsonl')
     this.spoolOld = join(cfg.dir, 'spool.1.jsonl')
     this.cursorFile = join(cfg.dir, 'cursor.json')
+    this.reportedThrough = this.readCursor('reportedThrough')
+    this.refusedReportEnd = this.readCursor('refusedReportEnd')
+    this.refusedCallEnd = this.readCursor('refusedCallEnd')
     this.rejected = join(cfg.dir, 'rejected.jsonl')
+    if (cfg.canSync) this.markPullSpool()
+    Object.assign(this.scheduled, this.readResults())
+    let upgraded = false
+    for (const [key, entry] of Object.entries(this.scheduled)) {
+      if (cfg.canSync && pendingLegacyResult(entry)) {
+        this.deferredLegacy.add(key)
+        delete this.scheduled[key]
+        continue
+      }
+      const restored = restoreResult(key, entry)
+      if (restored === entry) continue
+      if (restored) this.scheduled[key] = restored
+      else delete this.scheduled[key]
+      upgraded = true
+    }
+    if (upgraded) {
+      for (const { receipt } of Object.values(this.scheduled)) if (receipt) this.matchReceipt(receipt)
+      for (const pending of this.pendingLines()) {
+        if (pending.k === 'c' && (pending.takeResult || 'run_id' in pending.r)) this.matchReceipt(pending.r)
+      }
+      if (cfg.record) this.saveScheduled()
+    }
+    // Older pending receipts could treat a lookup as success or a redirect as a refusal.
+    // Retry with their saved idempotency key. A prior archive append may already exist.
+    for (const entry of Object.values(this.scheduled)) if (entry.receipt && !entry.putStatus) {
+      if (entry.archived || entry.rejection) entry.abandoned = true
+      delete entry.accepted
+      delete entry.archived
+      delete entry.rejection
+    }
     this.linesFile = join(cfg.dir, 'lines.json')
+    this.itemWrites = new ItemWrites(join(cfg.dir, 'item-ids'), cfg.agent, (...args) => this.request(...args))
+  }
+  /** A fresh connector message and its uploads/form links are independent of inbox ownership.
+   *  Recheck every other write at dispatch: a pause can arrive during a FIFO or claim operation. */
+  private gated(url: string, method: string | undefined, livePeerQuote = false): Error | undefined {
+    if (!method || method === 'GET' || this.cfg.canSync?.() !== false) return
+    const path = url.slice(this.cfg.base.length)
+    if (method !== 'POST' || !(livePeerQuote && path === '/send' || ['/v1/messages', '/v1/files', '/forms'].includes(path)))
+      return new Error('waiting for take confirmation')
+  }
+  private fetchCore(url: string, init: RequestInit, livePeerQuote = false): Promise<Response> {
+    const blocked = this.gated(url, init.method, livePeerQuote)
+    if (blocked) return Promise.reject(blocked)
+    return this.withConnectionRecovery(() => this.f(url, init), init.signal)
+  }
+  /** 1.59.32: every failed write leaves a [warn] with its destination (serviceJson). Through fetchCore: the take gate, and a transport failure in the
+   *  request or its body moves this client to fresh connections. A write the gate holds throws before anything is sent or logged. */
+  private async jsonCall(url: string, init: RequestInit, fields?: unknown, livePeerQuote = false): Promise<{ status: number; json: any }> {
+    const blocked = this.gated(url, init.method, livePeerQuote)
+    if (blocked) throw blocked
+    const began = performance.now()
+    return this.withConnectionRecovery(() => serviceJson((u, i) => this.fetchCore(String(u), i ?? {}, livePeerQuote), this.cfg.log, url, init, fields), init.signal, began)
+  }
+
+  /** Call 2507 on main's pools (1.59.32): a transport failure (not a deliberate cancel, not an HTTP answer) retires Onsen's pool at once.
+   *  The next request opens a fresh connection and, once it answers, that connection is the pool again: the stale sockets an old pool
+   *  kept after a network change are never chosen again, and an idle client keeps one connection, not a new one per request. A request
+   *  that began before the last retirement ran on the old pool and retires nothing. `began`: when the request (not its body read) began. */
+  private async withConnectionRecovery<T>(operation: () => Promise<T>, signal?: AbortSignal | null, began = performance.now()): Promise<T> {
+    try { return await operation() }
+    catch (err) {
+      const cancelled = signal?.aborted ? signal.reason?.name !== 'TimeoutError' : err instanceof Error && err.name === 'AbortError'
+      if (!cancelled && began >= this.retiredAt) {
+        this.retiredAt = performance.now()
+        ;(this.f as Partial<ServiceFetch>).retire?.(this.cfg.base, err instanceof Error ? err.name : 'error')
+      }
+      throw err
+    }
+  }
+
+  private async jsonReply(r: Response, signal?: AbortSignal, began?: number): Promise<{ status: number; json: any }> {
+    const json = await this.withConnectionRecovery(async () => {
+      try { return await r.json() }
+      catch (err) {
+        if (r.ok && !(err instanceof SyntaxError)) throw err  // headers alone cannot confirm a write or a listing
+        return null
+      }
+    }, signal, began)
+    return { status: r.status, json }
   }
 
   // ---------------------------------------------------------------- recording (the send path: never throws, never waits)
@@ -533,8 +1039,9 @@ export class OnsenClient {
     const headers: Record<string, string> = { Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}`, 'Content-Type': type,
       'Idempotency-Key': o.key.slice(0, 200), ...(o.name && headerName(o.name) ? { 'X-File-Name': headerName(o.name) } : {}) }
     try {
-      const r = await this.f(`${this.cfg.base}/v1/files`, { method: 'POST', headers, body: bytes, signal: AbortSignal.timeout(timeoutMs) })
-      const json = await responseJson(r)
+      const began = performance.now(), signal = AbortSignal.timeout(timeoutMs)
+      const r = await this.fetchCore(`${this.cfg.base}/v1/files`, { method: 'POST', headers, body: bytes, signal })
+      const json = await this.withConnectionRecovery(() => responseJson(r), signal, began)
       const d = json?.data ?? json
       if (r.status >= 200 && r.status < 300 && d?.id != null && /^\d{1,18}$/.test(String(d.id))) {
         this.stats.files_uploaded++
@@ -616,7 +1123,14 @@ export class OnsenClient {
     if (cred) await this.mailRead(id, session, line, cred)
     else this.cfg.log('warn', `onsen: no credential for mail #${id} read receipt`)
   }
-  recordCall(c: CallStateLine): boolean { const ok = this.append({ k: 'c', r: c }); if (ok) this.stats.calls_spooled++; return ok }
+  recordCall(c: ResultLine): boolean {
+    if ('claim' in c && c.claim) return this.recordTakeReceipt(scheduleKey(c.claim.item_id, c.claim.claim_id), c)
+    // A pull receipt stays on the original FIFO even if delivery mode changes before sync.
+    if (c.body.result && this.cfg.takingItems?.()) return this.recordTakeReceipt('fifo:' + c.idem, c)
+    const ok = this.append({ k: 'c', r: c })
+    if (ok) this.stats.calls_spooled++
+    return ok
+  }
   /** WO-175 (Chiron 05:55Z): wait for what Onsen says to Call line `idem` (spooled already): the spool is tried at once and three more times within
    *  `ms`, whatever its backoff, as btcc-receipt does. A line sent before keeps its fate; one still unsent after `ms` stays in the spool (pending) */
   callFate(idem: string, ms = CALL_RECEIPT_WAIT_MS): Promise<CallLineFate> {
@@ -650,10 +1164,10 @@ export class OnsenClient {
   /** WO-175 (Chiron 05:55Z): run `run`'s Call in Onsen (this agent's own Calls), tried again while Onsen does not answer or answers 5xx, within `ms` */
   async findRunCall(run: string, ms = CALL_RECEIPT_WAIT_MS): Promise<RunCallLookup> {
     if (!this.cfg.credential()) return { fate: 'nocred', why: this.noCredText() }
-    const r = await this.retried(`/v1/calls?ref_kind=run&ref_value=${encodeURIComponent(run)}&limit=5`, ms)
+    const r = await this.retried(callsForRun(run), ms)
     if ('fate' in r) return r
-    const items = Array.isArray(r.json?.items) ? r.json.items.filter((c: any) => c && c.id != null) : []
-    return items.length ? { found: { id: String(items[0].id), state: items[0].state ?? null, result: items[0].result ?? null } } : { none: true }
+    const call = firstRunCall(r.json)
+    return call ? { found: { id: String(call.id), state: call.state ?? null, result: call.result ?? null } } : { none: true }
   }
   private async lookupCall(id: string, ms = 3_000): Promise<CallDetails | Extract<CallLineFate, { fate: 'refused' }> | null> {
     const r = await this.retried(`/v1/calls/${encodeURIComponent(id)}`, ms).catch(() => null)
@@ -668,6 +1182,30 @@ export class OnsenClient {
     const call = await this.lookupCall(id, ms)
     return call && 'state' in call ? call : null
   }
+  /** A direct 404 is final. An unavailable or malformed Item response cannot settle a claim. */
+  async lookupItem(id: string): Promise<import('./onsen-items.ts').InboxItem | null | undefined> {
+    const cred = this.cfg.credential()
+    if (!cred) return
+    const r = await this.get('/v1/items/' + encodeURIComponent(id), cred, 'hook', 2000, 'manual').catch(() => null)
+    if (r?.status === 404) return null
+    if (r?.status === 200 && r.json?.data?.id === id && typeof r.json.data.state === 'string') return r.json.data
+  }
+  async receiptCallState(id: string): Promise<ReceiptCallState | undefined> {
+    const cred = this.cfg.credential()
+    if (!cred) return
+    const r = await this.get('/v1/calls/' + encodeURIComponent(id), cred, 'hook', 2000, 'manual').catch(() => null)
+    if (r?.status === 404) return { state: 'http_404', final: true, hasResult: false }
+    const data = r?.status === 200 ? r.json?.data : null
+    if (!data) return
+    const final = terminalCall(data.state)
+    if (final || ['queued', 'accepted', 'running'].includes(data.state)) return { state: data.state, final, hasResult: data.result != null }
+  }
+  /** A claimed Item can close on a direct 404 or an explicitly terminal Call. */
+  async checkClaimedCall(id: string): Promise<CallCheck> {
+    const call = await this.receiptCallState(id)
+    if (!call) return 'wait'
+    return call.final ? { final: call.state } : 'open'
+  }
   /** Validate a delayed delivery. The stable key also covers a restart between recording the line and closing M1's item. */
   async checkWaitingCall(id: string, why: CallWait, thread?: string): Promise<CallCheck> {
     const call = await this.lookupCall(id)
@@ -677,7 +1215,7 @@ export class OnsenClient {
       return { final: `http_${call.status}` }
     }
     if (!call.state) return 'wait'
-    if (!['failed', 'cancelled', 'completed', 'expired'].includes(call.state)) return 'open'
+    if (!terminalCall(call.state)) return 'open'
     if (!thread) {
       this.cfg.log('info', `onsen: waited Call ${id} is ${call.state}. No notice written because no local thread holds the asker.`)
       return { final: call.state }
@@ -731,7 +1269,7 @@ export class OnsenClient {
 
   // ---------------------------------------------------------------- sync loop
   start(): void {
-    if (!this.cfg.record || this.interval) return
+    if ((!this.cfg.record && !this.cfg.peerResults) || this.interval) return
     this.interval = setInterval(() => { void this.syncNow() }, this.cfg.intervalMs ?? 5000)
     ;(this.interval as any).unref?.()
     this.kick()
@@ -742,7 +1280,7 @@ export class OnsenClient {
     this.interval = null; this.kickTimer = null
   }
   private fastStatus(f: StatusFact): void {
-    if (!this.interval || this.cfg.fastStatus === false) return
+    if (!this.interval || this.cfg.fastStatus === false || this.cfg.canSync?.() === false) return
     this.fastPending = f
     if (!this.fastRunning) void this.fastFlush()
   }
@@ -769,6 +1307,44 @@ export class OnsenClient {
   }
   /** one sync pass now unless one is running (then another follows it) or a backoff is pending; `force` ignores the backoff (tests) */
   async syncNow(force = false): Promise<void> {
+    const enabled = this.cfg.canSync?.() !== false && (this.cfg.record || !this.cfg.peerResults)
+    const admissionFailed = (e: unknown) => this.cfg.log('error', 'onsen: could not admit peer result: ' + errText(e))
+    try {
+      this.cfg.peerResults?.handoff.import((key, peer) => {
+        this.scheduled[key] ??= { peer }
+        this.saveScheduled()
+      }, admissionFailed)
+    } catch (e) { admissionFailed(e) }
+    if (!enabled && !this.cfg.peerResults) return
+    if (enabled && this.deferredLegacy.size) {
+      Object.assign(this.scheduled, this.deferredResults())
+      this.deferredLegacy.clear()
+    }
+    const jobs = new Map<string, Promise<void>>()
+    const startPending = () => {
+      for (const [key, entry] of Object.entries(this.scheduled)) {
+        if (!(entry.peer || enabled && (entry.receipt || entry.completion)) || jobs.has(key)) continue
+        if (entry.archived && !entry.completion) {
+          this.closeMissingClaim(entry)
+          if (!entry.completion) continue
+        }
+        let flight = this.scheduledFlights.get(key)
+        if (!flight) {
+          flight = this.syncScheduled(key, force)
+            .catch(e => this.cfg.log('error', 'onsen: could not sync result: ' + errText(e)))
+            .finally(() => this.scheduledFlights.delete(key))
+          this.scheduledFlights.set(key, flight)
+        }
+        jobs.set(key, flight)
+      }
+    }
+    const fifo = enabled ? this.syncFifo(force) : Promise.resolve()
+    startPending()
+    await fifo
+    startPending() // The FIFO may have transferred another result while advancing past it.
+    await Promise.all(jobs.values())
+  }
+  private async syncFifo(force: boolean): Promise<void> {
     if (this.running) { this.again = true; return }
     if (!force && Date.now() < this.nextTryAt) return
     this.running = true
@@ -780,15 +1356,23 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    try { return Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return 0 }
+    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.peer || entry.completion || (entry.receipt && !entry.archived))
+    active.push(...Object.entries(this.deferredResults()).filter(([, entry]) => pendingLegacyResult(entry)))
+    const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
+    try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }
   }
-  private readCursor(): number {
-    try { const n = Number(JSON.parse(readFileSync(this.cursorFile, 'utf8')).offset); return Number.isFinite(n) && n >= 0 ? n : 0 } catch { return 0 }
+  private readCursor(key = 'offset'): number {
+    try { const n = Number(JSON.parse(readFileSync(this.cursorFile, 'utf8'))[key]); return Number.isFinite(n) && n >= 0 ? n : 0 } catch { return 0 }
   }
-  private writeCursor(offset: number): void {
+  private writeCursor(offset: number, reportEnd = this.reportedThrough): void {
     const tmp = `${this.cursorFile}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify({ offset, at: new Date().toISOString() }), { mode: 0o600 })
+    if (this.refusedCallEnd <= offset) this.refusedCallEnd = 0
+    if (this.refusedReportEnd <= Math.max(offset, reportEnd)) this.refusedReportEnd = 0
+    writeFileSync(tmp, JSON.stringify({ offset, ...(reportEnd > offset ? { reportedThrough: reportEnd } : {}),
+      ...(this.refusedCallEnd ? { refusedCallEnd: this.refusedCallEnd } : {}),
+      ...(this.refusedReportEnd ? { refusedReportEnd: this.refusedReportEnd } : {}), at: new Date().toISOString() }), { mode: 0o600 })
     renameSync(tmp, this.cursorFile)
+    this.reportedThrough = reportEnd > offset ? reportEnd : 0
   }
   private fail(why: string): void {
     this.backoffMs = Math.min(Math.max(1000, this.backoffMs * 2), this.cfg.maxBackoffMs ?? 60_000)
@@ -798,12 +1382,12 @@ export class OnsenClient {
   }
   private ok(): void { this.backoffMs = 0; this.nextTryAt = 0; this.stats.last_ok_at = new Date().toISOString(); this.stats.last_error = null }
   /** `skip` (1.58.32): Onsen refused it (a 4xx, an item's own refusal in a batch): counted in `skipped`, the last one kept for /healthz */
-  private reject(line: unknown, why: string, skip?: SkippedInfo): void {
+  private reject(line: unknown, why: string, skip?: SkippedInfo, level: 'warn' | 'error' = 'warn'): void {
     this.stats.rejected++
     try { appendFileSync(this.rejected, JSON.stringify({ at: new Date().toISOString(), why, line }) + '\n', { mode: 0o600 }) } catch {}
     const key = lineKey(line)
     if (skip) this.noteSkipped(1, skip, key)
-    this.cfg.log('warn', `onsen: rejected ${key} (${why}); moved to rejected.jsonl, not retried`)
+    this.cfg.log(level, `onsen: rejected ${key} (${why}); moved to rejected.jsonl, not retried`)
   }
   /** step 3: a whole batch refused: each line to rejected.jsonl, one log line for the lot */
   private rejectRun(lines: unknown[], why: string, skip?: SkippedInfo): void {
@@ -821,7 +1405,7 @@ export class OnsenClient {
   }
   /** WO-145: one call to Onsen with this agent's credential (null: no credential); throws on a network error or the timeout. `headers` (WO-176): extra
    *  request headers (an Idempotency-Key) */
-  async request(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, timeoutMs = 15_000, headers?: Record<string, string>, cancel?: AbortSignal): Promise<{ status: number; json: any } | null> {
+  async request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, timeoutMs = 15_000, headers?: Record<string, string>, cancel?: AbortSignal): Promise<{ status: number; json: any } | null> {
     const cred = this.cfg.credential()
     if (!cred) {
       if (method !== 'GET') warnWrite(this.cfg.log, method, path, body, 'no mesh credential')
@@ -830,13 +1414,14 @@ export class OnsenClient {
     if (method === 'POST') return this.post(path, body ?? {}, cred, timeoutMs, headers)
     if (method === 'PUT') return this.put(path, body ?? {}, cred, timeoutMs, headers)      // WO-197: the connector's edit (PUT /v1/messages/<id>)
     const timeout = AbortSignal.timeout(timeoutMs)
-    return serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { headers: this.headers(cred, headers), signal: cancel ? AbortSignal.any([cancel, timeout]) : timeout })
+    const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout
+    return this.jsonCall(`${this.cfg.base}${path}`, { method, headers: this.headers(cred, headers), body: method === 'DELETE' ? JSON.stringify(body) : undefined, signal }, body)
   }
   /** WO-172: a PUT whose body is bytes (an avatar), with this agent's credential; null: no credential; throws on a network error or the timeout */
   async putBytes(path: string, bytes: Uint8Array, contentType: string, timeoutMs = 20_000, headers?: Record<string, string>): Promise<{ status: number; json: any } | null> {
     const cred = this.cfg.credential()
     if (!cred) { warnWrite(this.cfg.log, 'PUT', path, undefined, 'no mesh credential'); return null }
-    return serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, { 'Content-Type': contentType, ...headers }), body: bytes, signal: AbortSignal.timeout(timeoutMs) })
+    return this.jsonCall(`${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, { 'Content-Type': contentType, ...headers }), body: bytes, signal: AbortSignal.timeout(timeoutMs) })
   }
   /** WO-189: a file Onsen keeps (an attachment's `url`, Onsen's File.url) with this agent's credential. Only Onsen's own address (the origin and path of
    *  this client's base): the credential never goes anywhere else, another address throws. null: no credential. Throws on a network error, the
@@ -847,28 +1432,44 @@ export class OnsenClient {
     if (u.origin !== b.origin || !u.pathname.startsWith(`${b.pathname.replace(/\/+$/, '')}/`)) throw new Error("not Onsen's own address")
     const cred = this.cfg.credential()
     if (!cred) return null
-    const r = await this.f(u.toString(), { headers: { Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}` }, signal: AbortSignal.timeout(timeoutMs) })
+    const began = performance.now(), signal = AbortSignal.timeout(timeoutMs)
+    const r = await this.fetchCore(u.toString(), { headers: { Authorization: `Bearer ${cred}`, 'User-Agent': `onsen-telegram/${this.cfg.agent}` }, signal })
     const mime = r.headers.get('content-type')
     if (!r.ok) { try { await r.body?.cancel() } catch {} return { status: r.status, bytes: null, mime } }
     const len = Number(r.headers.get('content-length') ?? NaN)
     if (Number.isFinite(len) && len > maxBytes) { try { await r.body?.cancel() } catch {} throw new Error(`too large (${len} bytes)`) }
-    const bytes = new Uint8Array(await r.arrayBuffer())
+    const bytes = new Uint8Array(await this.withConnectionRecovery(() => r.arrayBuffer(), signal, began))
     if (bytes.byteLength > maxBytes) throw new Error(`too large (${bytes.byteLength} bytes)`)
     return { status: r.status, bytes, mime }
   }
   /** WO-175: a JSON PUT with this agent's credential (a Call's state) */
-  private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>): Promise<{ status: number; json: any }> {
-    return serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { method: 'PUT', headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, body)
+  private async put(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
+    // A plain-text refusal stays on one connector error line ({ error: <text> }); a manual redirect is the caller's answer, not a failed write.
+    let raw = ''
+    const began = performance.now()
+    const send: HttpFetch = async (url, init) => {
+      const r = await this.fetchCore(String(url), init ?? {})
+      raw = await this.withConnectionRecovery(() => r.text(), init?.signal, began)
+      return new Response([101, 204, 205, 304].includes(r.status) ? null : raw, { status: r.status, headers: r.headers })
+    }
+    const url = `${this.cfg.base}${path}`
+    const init: RequestInit = { method: 'PUT', redirect, headers: this.headers(cred, headers), body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }
+    const blocked = this.gated(url, init.method)
+    if (blocked) throw blocked
+    const answer = await serviceJson(send, this.cfg.log, url, init, body, 'onsen', a => redirect === 'manual' && a.status >= 300 && a.status < 400)
+    if (answer.json == null && !(answer.status >= 200 && answer.status < 300) && raw) answer.json = { error: raw }
+    return answer
   }
-  private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>, retryWithoutFiles = false): Promise<{ status: number; json: any }> {
-    const r = await serviceJson(this.f, this.cfg.log, `${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers),
-      body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, body)
+  private async post(path: string, body: unknown, cred: string, timeoutMs?: number, headers?: Record<string, string>,
+    o: { livePeerQuote?: boolean; retryWithoutFiles?: boolean } = {}): Promise<{ status: number; json: any }> {
+    const r = await this.jsonCall(`${this.cfg.base}${path}`, { method: 'POST', headers: this.headers(cred, headers),
+      body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs ?? this.cfg.postTimeoutMs ?? 15_000) }, body, o.livePeerQuote)
     // Batch writes can refuse individual records inside HTTP 200, including on the fast status path.
     if (r.status >= 200 && r.status < 300 && (path === '/messages/batch' || Object.values(BATCH_PATH).includes(path))) {
       const items = (body as { items: OnsenItem[] }).items, results = r.json?.results
       if (!Array.isArray(items) || !Array.isArray(results) || results.length !== items.length) warnWrite(this.cfg.log, 'POST', path, body, 'missing batch results')
       else results.forEach((result, i) => {
-        if (retryWithoutFiles && items[i]?.attachment_file_ids) return // withoutFiles logs this refusal and its recovery
+        if (o.retryWithoutFiles && items[i]?.attachment_file_ids) return // withoutFiles logs this refusal and its recovery
         if (result?.error != null || result?.id == null) warnWrite(this.cfg.log, 'POST', path, items[i], `item ${i + 1} refused: ${result?.error ?? 'missing id'}`)
       })
     }
@@ -876,7 +1477,7 @@ export class OnsenClient {
   }
 
   /** the lines after the cursor (complete lines only), each with the offset just past it */
-  private unsent(start = this.readCursor()): Array<{ line: SpoolLine | null; raw: string; end: number }> {
+  private unsent(start = this.readCursor(), inspect = false): Array<{ line: SpoolLine | null; raw: string; end: number }> {
     let fd: number | null = null
     try {
       const size = statSync(this.spool).size
@@ -899,14 +1500,92 @@ export class OnsenClient {
         // one line longer than the window: unreadable as a record; skip it so the queue moves
         out.push({ line: null, raw: '(a line over 1 MB)', end: start + len })
       }
+      if (inspect && !out.length && n) out.push({ line: null, raw: '', end: start + n })
       return out
-    } catch { return [] }
-    finally { if (fd != null) try { closeSync(fd) } catch {} }
+    } catch (e) {
+      if (inspect && (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+      return []
+    } finally { if (fd != null) try { closeSync(fd) } catch {} }
   }
 
+  private archiveResult(key: string, receipt: ResultLine, refusal: ResultRejection, recovering: boolean): void {
+    // A crash after append but before saving the result state must not duplicate the archive.
+    let separator = ''
+    if (recovering) {
+      let archived = ''
+      try { archived = readFileSync(this.rejected, 'utf8') }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }
+      for (const line of archived.split('\n')) {
+        let record
+        try { record = JSON.parse(line) } catch { continue }
+        if (record?.line?.r?.idem !== receipt.idem) continue
+        if (record.result_key === key || (!record.result_key && record.line.r.call_id === refusal.putId
+          && record.why?.startsWith('abandoned ' + resultTarget(receipt) + ' result HTTP 404:'))) return
+      }
+      if (archived && !archived.endsWith('\n')) separator = '\n'
+    }
+    const why = `abandoned ${resultTarget(receipt)} result HTTP 404: ${refusal.said}`
+    const line = { k: 'c', r: receipt }
+    appendFileSync(this.rejected, separator + JSON.stringify({ at: new Date().toISOString(), why, line, result_key: key }) + '\n', { mode: 0o600, flush: true })
+    this.stats.rejected++
+    this.noteSkipped(1, { kind: 'c', path: '/v1/calls/' + encodeURIComponent(refusal.putId) + '/state', status: 404, code: refusal.code }, receipt.idem)
+  }
+  private async putResult(c: ResultLine, cred: string, current: () => boolean) {
+    let id = c.call_id
+    if (!id && 'claim' in c && c.claim && 'run_id' in c) {
+      // A pre-upgrade receipt can recover its Call only from the exact Item it was taken from.
+      const r = await this.get('/v1/items/' + encodeURIComponent(c.claim.item_id), cred, 'hook', undefined, 'manual')
+      const item = r.json?.data
+      const claim = c.claim.claim_id
+      if (r.status !== 200 || item?.id !== c.claim.item_id || item.kind !== 'schedule' ||
+          !(item.claim?.id === claim || item.events?.some((e: { kind: string; claim_id?: string }) => e.kind === 'claimed' && e.claim_id === claim)) ||
+          runOf(Object.fromEntries((item.refs ?? []).map((ref: { kind: string; value: string }) => [ref.kind, ref.value])), item.payload?.run_id) !== c.run_id ||
+          !item.call_id || !current()) return { status: 0, json: { error: 'cannot establish the receipt’s Call from its Item' }, putId: null }
+      id = c.call_id = String(item.call_id)
+      this.saveScheduled()
+    }
+    if (!id) return { status: 0, json: { error: 'receipt has no bound Call ID' }, putId: null }
+    // Older scheduler receipts carried a structured steps array.
+    const result = c.body.result as (ScheduledResultLine['body']['result'] & { steps?: Step[] }) | undefined
+    const body = 'run_id' in c && result?.steps ? { result: scheduledResult(result.outcome, result.body?.text ?? '', result.steps) } : c.body
+    // Different claims can target the same Call. Keep their writes in order.
+    const write = () => current() ? this.put('/v1/calls/' + encodeURIComponent(id!) + '/state', body, cred, undefined, { 'Idempotency-Key': c.idem }, 'manual')
+      : Promise.resolve({ status: 0, json: null })
+    const prior = this.resultPuts.get(id)
+    const put = prior ? prior.then(write, write) : write()
+    this.resultPuts.set(id, put)
+    try { return { ...await put, putId: id } }
+    finally { if (this.resultPuts.get(id) === put) this.resultPuts.delete(id) }
+  }
+  /** Core's Item carries the same push payload for stored and directly delivered mail.
+   *  The v1 detail lookup leaves receipts untouched. Compare the body with the text
+   *  bound to this session: a bell, a handoff summary or a clipped body is insufficient. */
+  private async openDeliveredMail(mail: NonNullable<ItemReport['mail']>): Promise<void> {
+    try {
+      const detail = await this.request('GET', '/v1/mail/' + encodeURIComponent(mail.id))
+      if (detail?.status !== 200) throw new Error('mail lookup HTTP ' + (detail?.status ?? 0))
+      const data = detail.json.data
+      const recipient = data.recipients.find((r: { member: string }) => r.member === this.cfg.agent)
+      if (recipient?.delivery !== 'stored') return
+      // Core's as_pushed keeps printable characters and newlines. Only match a
+      // complete body (possibly wrapped by the mail's title and reply footer).
+      const body = data.body?.text?.replace(/(?![ \n])[\p{C}\p{Z}]/gu, '')
+      if (!body || !('\n' + mail.text + '\n').includes('\n' + body + '\n')) return
+      const open = await this.cfg.mailbox?.('GET', mailOpenPath(mail.id, !!mail.lane, mail.lane))
+      if (open?.status !== 200) throw new Error('mailbox_open HTTP ' + (open?.status ?? 0))
+    } catch (e) {
+      this.cfg.log('warn', `onsen: could not mark mail ${mail.id} read by ${mail.lane ?? 'main'}: ${errText(e)}`)
+    }
+  }
   private async pass(): Promise<void> {
-    const todo = this.unsent()
-    if (!todo.length) { this.rotateIfDrained(); return }
+    if (this.cfg.canSync?.() === false) return
+    const fifo = this.unsent()
+    const todo = this.itemReports ? [...this.pendingReports(), ...fifo] : fifo
+    if (!todo.length) {
+      this.rotateIfDrained()
+      if (this.interval) await this.itemWrites.reconcile()
+      return
+    }
     const cred = this.cfg.credential()
     if (!cred) {
       if (Date.now() - this.credWarnAt > HOUR) {
@@ -918,6 +1597,7 @@ export class OnsenClient {
     }
     let i = 0
     while (i < todo.length) {
+      if (this.cfg.canSync?.() === false) return
       const t = todo[i]!
       if (!t.line) { this.reject(t.raw.slice(0, 2000), 'unreadable spool line'); this.writeCursor(t.end); i++; continue }
       if (t.line.k === 'l' || t.line.k === 'u') {
@@ -981,38 +1661,109 @@ export class OnsenClient {
         if (!await this.mailRead(t.line.r.id, t.line.r.session, t.line, cred)) return
         this.writeCursor(t.end); this.ok(); i++; continue
       }
+      if (t.line.k === 'item' || t.line.k === 'self') {
+        const path = '/v1/members/' + encodeURIComponent(this.cfg.agent) + '/items'
+        const r = await this.itemWrites.sync(path, t.line.r, this.mayWithdrawKeepwarm).catch(e => ({ status: 0, json: { error: errText(e) } }))
+        if (!r) return
+        if (r.status >= 200 && r.status < 300) this.stats.posted++
+        else if (refusedForGood(r)) this.reject(t.line, `${t.line.r.item.kind} Item: HTTP ${r.status} ${callSaid(r.json)}`, { kind: 'item', path, status: r.status, code: errCode(r.json) })
+        else return this.failStatus(r, path)
+        this.itemWriteAck?.(t.line.r, r.status >= 200 && r.status < 300 ? r.json?.data : undefined)
+        if (!t.line.r.outcome && !t.line.r.complete) this.onItemCreateSettled?.(t.line.r.key, r.status < 300 ? r.json?.data?.id : this.itemWrites.id(t.line.r.key))
+        this.writeCursor(t.end)
+        this.ok(); i++; continue
+      }
       if (t.line.k === 'ir') {
-        const line = t.line.r, body = line.body
+        // The FIFO cursor can now pass a report acknowledged ahead of a stuck record.
+        if (t.end <= this.reportedThrough) { this.writeCursor(t.end); i++; continue }
+        const original = t.line.r
+        if (original.body.outcome === 'completed' && this.scheduled[scheduleKey(original.item_id, original.body.claim_id)]?.completion) {
+          this.writeCursor(this.readCursor(), t.end)
+          this.itemReports = Math.max(0, this.itemReports - 1)
+          i++; continue
+        }
+        // A late receipt can arrive after a completion was queued, including during an earlier FIFO pass.
+        const line = this.restoreItemReport(original)
+        const pending = line.body.outcome === 'completed' && this.receiptsFor(line, true).next().value
+        if (pending) {
+          this.holdScheduled(scheduleKey(line.item_id, line.body.claim_id), { completion: withResultIds(line, pending) })
+          this.writeCursor(this.readCursor(), t.end)
+          this.itemReports = Math.max(0, this.itemReports - 1)
+          i++; continue
+        }
+        // A C6 spool may outlive both its local claim and take mode. Migrate its wire body even without a watcher.
+        const body = { ...line.body }
+        if (body.session_id && claudeSessionId(body.session_id))
+          body.session_id = this.cfg.roamer ? roamerSessionId(this.cfg.agent, body.session_id) : 'main'
+        const key = scheduleKey(line.item_id, body.claim_id)
         const path = '/v1/items/' + encodeURIComponent(line.item_id) + '/report'
-        const key = ['ir', line.item_id, body.claim_id, body.outcome].map(encodeURIComponent).join(':')
-        const r = await this.put(path, body, cred, undefined, { 'Idempotency-Key': key }).catch(e => ({ status: 0, json: { error: errText(e) } }))
+        const idem = ['ir', line.item_id, body.claim_id, body.outcome].map(encodeURIComponent).join(':')
+        if (body.outcome === 'completed' && line.mail) await this.openDeliveredMail(line.mail)
+        const r = await this.put(path, body, cred, undefined, { 'Idempotency-Key': idem }).catch(e => ({ status: 0, json: { error: errText(e) } }))
         const ok = r.status === 200
         if (!ok) {
-          const code = errCode(r.json)
-          if (r.status === 409 && code === 'version_conflict') this.cfg.log('info', `onsen: late item report ${key}: version_conflict`)
-          else if (refusedForGood(r)) this.reject(t.line, `PUT ${path}: HTTP ${r.status} ${callSaid(r.json)}`, { kind: 'ir', path, status: r.status, code })
-          else return this.failStatus(r, path)
+          const why = `PUT ${path}: HTTP ${r.status} ${callSaid(r.json)}`
+          const logged = this.refusedReportEnd === t.end
+          if (refusedForGood(r)) {
+            this.reject(t.line, why, { kind: 'ir', path, status: r.status, code: errCode(r.json) }, logged ? 'warn' : 'error')
+          } else {
+            if (!logged && r.status >= 400 && r.status < 500) {
+              this.cfg.log('error', `onsen: ${lineKey(t.line)} (${why}); kept for retry`)
+              this.refusedReportEnd = t.end
+              this.writeCursor(this.readCursor())
+            }
+            return this.failStatus(r, path)
+          }
         }
         // A call answer carried as mail was read by the session that took the Item. A queued offer has no read receipt.
         if (ok && line.read_mail && body.outcome === 'in_session' && body.session_id && !await this.mailRead(line.read_mail, body.session_id, t.line, cred)) return
-        this.itemAck?.(line, ok)
-        this.writeCursor(t.end)
+        const missing = this.scheduled[key]?.noReceipt
+        if (body.outcome === 'completed' && missing && (!missing.mainSession || !ok || r.json?.data?.state !== 'completed')) {
+          delete this.scheduled[key]
+          this.saveScheduled()
+        }
+        if (ok && r.json?.data?.state !== 'claimed' && body.outcome !== 'completed') {
+          const entry = this.scheduled[key]
+          if (entry) {
+            // A released claim has no completion to send. Its pending result still belongs to the Call.
+            if (entry.receipt && entry.putStatus !== 200 && !entry.archived) {
+              entry.released = true
+              delete entry.completion
+            } else {
+              delete this.scheduled[key]
+              this.scheduledRetry.delete(key)
+            }
+            this.saveScheduled()
+          }
+        }
+        if (ok) this.itemWrites.observe(r.json?.data)
+        this.itemAck?.(line, ok, ok ? r.json?.data : undefined)
+        this.writeCursor(this.readCursor(), t.end)
         this.itemReports = Math.max(0, this.itemReports - 1)
         this.ok(); i++; continue
       }
       if (t.line.k === 'c') {
-        // WO-175: one moment of a received Call (the id its pulled item carried)
-        const c = t.line.r, id = c.call_id
+        const c = t.line.r
+        if ('run_id' in c || t.line.takeResult) {
+          if (!this.legacyResults.delete(c.idem)) {
+            const key = 'fifo:' + c.idem
+            this.matchReceipt(c)
+            this.scheduled[key] ??= { receipt: c, ...(this.refusedCallEnd === t.end ? { refused: 0 } : {}) }
+            this.saveScheduled() // persist before the FIFO cursor passes its only other copy
+          }
+          this.writeCursor(t.end); i++; continue
+        }
+        const id = c.call_id
         const r = await this.put(`/v1/calls/${encodeURIComponent(id)}/state`, c.body, cred).catch(e => ({ status: 0, json: { error: errText(e) } }))
         if (r.status >= 200 && r.status < 300) {
           const st = r.json?.data?.state
-          if (st && st !== c.body.state) this.stats.calls_unchanged++; else this.stats.calls_put++
+          if (c.body.state && st && st !== c.body.state) this.stats.calls_unchanged++; else this.stats.calls_put++
           this.settleCall(c.idem, { fate: 'took', state: st ?? null })
         }
         // a step Onsen already has past (it took a reply, or a lane's exit row, first), a Call that is over, or (1.58.32) one this agent is not the
         // recipient of (403 not_authorized), a Call Onsen does not have (404): refused for good, not retried, nothing behind it held
         else if (refusedForGood(r)) {
-          this.reject(t.line, `PUT /v1/calls/${id}/state ${c.body.state}: HTTP ${r.status} ${callSaid(r.json)}`,
+          this.reject(t.line, `PUT /v1/calls/${id}/state ${c.body.state ?? 'result'}: HTTP ${r.status} ${callSaid(r.json)}`,
             { kind: 'c', path: `/v1/calls/${id}/state`, status: r.status, code: errCode(r.json) })
           this.settleCall(c.idem, { fate: 'refused', status: r.status, said: callSaid(r.json) })
         }
@@ -1045,7 +1796,7 @@ export class OnsenClient {
       const run: Array<{ line: SpoolLine; end: number }> = []
       while (i < todo.length && run.length < 500 && todo[i]!.line?.k === 'm') { run.push({ line: todo[i]!.line!, end: todo[i]!.end }); i++ }
       const items = await this.withFiles(run.map(x => x.line))         // WO-190: a message's files (attachment_file_ids), once stored
-      const r = await this.post('/messages/batch', { items }, cred, undefined, undefined, true).catch(e => ({ status: 0, json: { error: errText(e) } }))
+      const r = await this.post('/messages/batch', { items }, cred, undefined, undefined, { retryWithoutFiles: true }).catch(e => ({ status: 0, json: { error: errText(e) } }))
       if (r.status >= 200 && r.status < 300 && Array.isArray(r.json?.results) && r.json.results.length === run.length) {
         for (let k = 0; k < run.length; k++) {
           const res = r.json.results[k]
@@ -1353,13 +2104,10 @@ export class OnsenClient {
     if (foreign) return `讀不到 ${agent} 的對話（${why}）。`
     return this.localHistory({ limit, since, until, q, id, telegramId, chat, cut, inbound: o.inbound, via }, why, joey)
   }
-  private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000): Promise<{ status: number; json: any }> {
-    const r = await this.f(`${this.cfg.base}${path}`, { headers: this.headers(cred, { 'X-Onsen-Via': via }), signal: AbortSignal.timeout(timeoutMs) })
-    let json: any = null
-    try { json = await r.json() } catch (e) {
-      if (r.ok && !(e instanceof SyntaxError)) throw e   // a successful lookup can still time out reading the body
-    }
-    return { status: r.status, json }
+  private async get(path: string, cred: string, via: 'tool' | 'hook' = 'tool', timeoutMs = this.cfg.queryTimeoutMs ?? 4000, redirect: RequestRedirect = 'follow'): Promise<{ status: number; json: any }> {
+    const began = performance.now(), signal = AbortSignal.timeout(timeoutMs)
+    const r = await this.fetchCore(`${this.cfg.base}${path}`, { redirect, headers: this.headers(cred, { 'X-Onsen-Via': via }), signal })
+    return this.jsonReply(r, signal, began)
   }
   /** The scoped alias returns either the full message or its Onsen id. */
   private async getTelegramMessage(id: string, chat: string, cred: string, via: 'tool' | 'hook', tmo: number, agent: string) {
@@ -1550,18 +2298,23 @@ export function agentName(env: NodeJS.ProcessEnv, workspaceDir: string): string 
   const b = basename(workspaceDir)
   return b.startsWith('claude-') ? b.slice(7) : b || 'unknown-agent'
 }
+/** The member registered for this roamer. Existing installations name their bot with underscores. */
+export function roamerMember(env: NodeJS.ProcessEnv): string | undefined {
+  if (!isRoamerEnv(env)) return
+  const name = env.LANES_AGENT?.trim() || env.ROAMER_BOT_NAME?.trim().toLowerCase().replace(/^@|_?bot$/g, '').replace(/_/g, '-')
+  if (name && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) return name
+}
 /** ONSEN_RECORD: on unless 0 / off / false / no */
 export function recordOn(env: NodeJS.ProcessEnv): boolean {
   const v = (env.ONSEN_RECORD ?? '').trim().toLowerCase()
   return !(v === '0' || v === 'off' || v === 'false' || v === 'no')
 }
-/** 1.58.32 (Chiron: roamers do not write the spool): a roamer's daemon (ROAMER_MODE=1, ROAMER.md) speaks for no Onsen member: no agent name, no mesh
- *  credential of its own, so nothing it spooled was ever posted (the four roamers held ~1.6 MB each, posted 0). It records nothing */
+/** A local-polling roamer starts with recording off. Its own member may record after the take handover. */
 export const isRoamerEnv = (env: NodeJS.ProcessEnv): boolean => (env.ROAMER_MODE ?? '').trim() === '1'
 /** ONSEN_AGENTS (the canary switch): a comma list of agent names, or `*` (unset = `*`). Recording runs only for an agent in it, and only with ONSEN_RECORD on;
- *  never for a roamer (1.58.32) */
-export function recordFor(env: NodeJS.ProcessEnv, agent: string): boolean {
-  if (!recordOn(env) || isRoamerEnv(env)) return false
+ *  a roamer also needs a confirmed connector handover. */
+export function recordFor(env: NodeJS.ProcessEnv, agent: string, roamerConnector = false): boolean {
+  if (!recordOn(env) || (isRoamerEnv(env) && !roamerConnector)) return false
   const list = (env.ONSEN_AGENTS ?? '*').split(',').map(x => x.trim()).filter(Boolean)
   return list.includes('*') || list.includes(agent)
 }
@@ -1710,7 +2463,7 @@ export class OnsenActions {
   private byId = new Map<string, ActionHandle>()
   private credWarnAt = 0
   private callErr = ''
-  constructor(readonly o: { req: ActionReq; log: Log; on?: boolean | (() => boolean); timeoutMs?: number; retryMs?: number[]; keep?: number }) {}
+  constructor(readonly o: { req: ActionReq; log: Log; on?: boolean | (() => boolean); takeMode?: Pick<TakeMode, 'active'>; timeoutMs?: number; retryMs?: number[]; keep?: number }) {}
   /** making new Actions (ONSEN_ACTIONS); the calls about one that exists go on either way. WO-197 (Chiron mesh 12852): a function is asked each time
    *  (server.ts: a connector's Actions are on whatever ONSEN_ACTIONS says, from the moment it is named) */
   get on(): boolean { const v = this.o.on; return typeof v === 'function' ? v() !== false : v !== false }
@@ -1854,7 +2607,7 @@ export class OnsenActions {
   health(): Record<string, unknown> { return { on: this.on, ...this.stats, followed: this.byKey.size } }
 
   private async appliedNow(h: ActionHandle, o: { at?: string; option_id?: string; resolved_by?: string }): Promise<void> {
-    if (!h.id) return
+    if (!h.id || this.o.takeMode?.active) return
     if (h.appliedAt && (!o.option_id || o.option_id === h.selected)) return   // WO-176 r2: applied is reported once
     const r = await this.call('POST', `/v1/actions/${h.id}/applied`, o)
     if (r?.status === 200) { this.take(h, r.json?.data); this.stats.applied++; this.o.log('info', `onsen action ${h.id}: applied${o.option_id ? ` ${o.option_id}` : ''}`) }

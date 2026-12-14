@@ -26,12 +26,21 @@ export class LaneHistory {
   private db: Database
   private live = new Map<JournalName, FileMark>()
   constructor(readonly dir: string) {
-    // Both daemons can be first. Create the entire schema under one writer
-    // lock and let sync() populate it from JSONL, without touching v1.
-    this.db = openLaneIndex(join(dir, journalIndexName), db => {
+    this.db = LaneHistory.openIndex(dir)
+  }
+  // The Telegram and inbox daemons can each reach the index first. Add
+  // take's tables atomically alongside the 1.59.54 offsets, leaving both
+  // 1.59.53's full-text database and any legacy peer index untouched.
+  static openIndex(dir: string): Database {
+    return openLaneIndex(join(dir, journalIndexName), db => {
       db.transaction(() => db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
+      CREATE TABLE IF NOT EXISTS peer_cursor(file TEXT, bytes INTEGER, mtime REAL, tail TEXT, invalid INTEGER);
+      CREATE TABLE IF NOT EXISTS peer_change(rec TEXT, id TEXT, field TEXT, pos INTEGER, ts TEXT, value TEXT,
+        PRIMARY KEY(rec,id,field,pos)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS peer_registration ON peer_change(pos) WHERE field='pid';
+      CREATE INDEX IF NOT EXISTS peer_binding ON peer_change(value,id) WHERE rec='msg' AND field='gen';
       CREATE TABLE IF NOT EXISTS life(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, kind TEXT, ts TEXT, fresh INTEGER);
       CREATE INDEX IF NOT EXISTS life_lane ON life(lane,kind);
       CREATE TABLE IF NOT EXISTS route(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, rule TEXT, sender TEXT);
@@ -178,7 +187,7 @@ export class LaneHistory {
     return {
       counts() { return Object.fromEntries(db.query<{ kind: string; n: number }, []>('SELECT kind,count(*) AS n FROM folded GROUP BY kind').all().map(r => [r.kind, r.n])) },
       handoff: id => Array.from(read(`SELECT ${location} FROM ledger WHERE handoff=? AND kind='escalation' ORDER BY id`, [id]), r => r.text),
-      search(kind, since, limit, match, told) {
+      search(kind, since, limit, { match, told, summary } = {}) {
         const conditions: string[] = [], args: (string | number)[] = []
         if (kind) { conditions.push('kind=?'); args.push(kind) }
         if (since !== null) { conditions.push('ms>=?'); args.push(since) }
@@ -186,10 +195,15 @@ export class LaneHistory {
         const rows: LedgerRec[] = []
         let total = 0
         const select = `SELECT ${location},settledSrc,settledStart,settledBytes FROM folded${where} ORDER BY id DESC`
-        if (match || told) {
+        if (match || told || summary) {
+          // Prefer the actual batch item over mentions, even when it predates the newest page.
+          let exact = false
           for (const raw of read(select, args)) {
             if (told && !/^(reply_agent|send_to_agent)\s*→/.test(raw.text)) continue
             if (match && !match(`${raw.text} ${raw.lane} ${raw.thread ?? ''} ${raw.refs ? JSON.stringify(raw.refs) : ''}`)) continue
+            if (summary && raw.refs?.summary_item === summary) {
+              if (!exact) { rows.length = total = 0; exact = true }
+            } else if (exact) continue
             total++
             if (rows.length < limit) rows.push(raw)
           }

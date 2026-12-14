@@ -59,8 +59,14 @@ test('with a main: worker and fork lanes run the main\'s model (its last genuine
 test('a worker lane\'s run is started with --model <the main\'s model>, and its spawn record says where the model came from', async () => {
   const r = await L.callMainTool('open_worker', { title: '查報表', brief: '查完回報' }, 'mcp-main')
   expect(r).toContain('opened in topic #7301')
-  expect(await until(() => existsSync(argvFile))).toBe(true)
-  const argv: string[] = JSON.parse(readFileSync(argvFile, 'utf8').trim().split('\n')[0])
+  // Python creates the file before it flushes the first argv record.
+  let record = ''
+  expect(await until(() => {
+    if (!existsSync(argvFile)) return false
+    record = readFileSync(argvFile, 'utf8')
+    return record.includes('\n')
+  })).toBe(true)
+  const argv: string[] = JSON.parse(record.split('\n')[0])
   expect(argv[argv.indexOf('--model') + 1]).toBe('claude-fable-5-2')
   const spawn = readFileSync(join(dir, 'lanes.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).find(x => x.kind === 'spawn')
   expect(spawn).toMatchObject({ model: 'claude-fable-5-2', model_from: 'main' })

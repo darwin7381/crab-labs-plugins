@@ -19,6 +19,7 @@ import { basename, join } from 'path'
 import { idemDelivery, idemStatus, type CallLineFate, type CallRef, type CallStateLine, type CallStateName, type DeliveryFact, type DeliveryState, type RunCallLookup, type StatusFact, type StatusState } from './onsen-client.ts'
 import { queueDetails, queueItem, type ObservationQueue, type QueueItem, type QueuePriority } from './onsen-queue.ts'
 import type { Row } from './lanes-state.ts'
+import type { TakeMode } from './onsen-take.ts'
 
 type Now = () => number
 const iso = (ms: number): string => new Date(ms).toISOString()
@@ -199,11 +200,12 @@ export class CallFacts {
   private sent = new Map<string, { state: CallStateName; result: boolean; session: string | null; idem?: string }>()
   private later = new Map<string, { call: CallRef; session: string; at: string; stopMs: number; result?: CallResult }>()
   readonly stats = { moments: 0, skipped: 0, ledger: 0 }
-  constructor(readonly o: { sink: (line: CallStateLine) => void; now?: Now; max?: number; client?: CallClient | null }) {}
+  constructor(readonly o: { sink: (line: CallStateLine) => void; now?: Now; max?: number; client?: CallClient | null; takeMode?: Pick<TakeMode, 'active'> }) {}
   private now(): number { return (this.o.now ?? Date.now)() }
   /** putBack: the one step back (running → accepted); any other moment at or behind the last one is not sent */
   /** the line's idem key, or null: not sent (at or behind the last moment) */
   private emit(event: string, call: CallRef, state: CallStateName, session: string | null, at: string, result?: CallResult, putBack = false, hand = false): string | null {
+    if (this.o.takeMode?.active) return null
     const was = this.sent.get(event)
     // a hand-over (handedOver): accepted with the new session, from running or from an accepted of another session
     const handed = hand && !!was && was.session !== session && (was.state === 'running' || was.state === 'accepted') && state === 'accepted'
@@ -252,6 +254,7 @@ export class CallFacts {
    *  then what Onsen said (the client waits ≤10 s: the first try and three more). A refused step is recorded when the Call is already where the
    *  receipt puts it (a resend); so is a receipt this daemon sent before, once Onsen took that line */
   async receipt(event: string, call: CallRef, session: string, how: 'completed' | 'failed', result?: CallResult, at = iso(this.now())): Promise<CallReceipt> {
+    if (this.o.takeMode?.active) return { ok: false, fate: 'over', why: 'Onsen projects this Call from its Item.' }
     const was = this.sent.get(event)
     const wanted = (state: string | null | undefined, res: unknown): boolean => how === 'failed' ? state === 'failed' : state === 'completed' && res != null
     let idem = this.ended(event, call, session, how, at, result), resend = false
@@ -276,6 +279,7 @@ export class CallFacts {
   findRun(run: string): Promise<RunCallLookup> { return this.o.client ? this.o.client.findRunCall(run) : Promise.resolve({ none: true }) }
   /** the main's turn that took it ended at its Stop: final once the status record shows no turn running (statusRecord), or when a new turn begins */
   completeLater(event: string, call: CallRef, session: string, at: string): void {
+    if (this.o.takeMode?.active) return
     this.later.set(event, { call, session, at, stopMs: this.now() })
     if (this.later.size > 2_000) this.later.delete(this.later.keys().next().value!)
   }
@@ -774,19 +778,20 @@ export class TurnWatch {
   /** WO-172: a colleague's items the open turn took in (their msg ids), for its bound */
   private peerIds: string[] = []
   constructor(readonly o: { dir: () => string | null; facts: DeliveryFacts; joey: JoeyOf; changed: () => void; tailBytes?: number; rescanMs?: number; now?: Now
-    session?: () => string | null; turnEnded?: (t: TurnEnded) => void }) {
+    session?: () => string | null; exact?: boolean; resumeOffset?: number; channel?: (attrs: Record<string, string>, turn: string, at: string) => void; turnEnded?: (t: TurnEnded) => void }) {
     this.bornMs = this.now()
   }
   private now(): number { return (this.o.now ?? Date.now)() }
 
-  /** read what the main's transcript gained since the last tick */
-  tick(): void {
+  /** Read one chunk. True means more transcript bytes were present at this tick. */
+  tick(): boolean | void {
     const dir = this.o.dir()
     if (!dir) return
     // WO-165: the main's own transcript (<its session id>.jsonl, the registry's main) the moment it exists, so a new session's first message is seen at
     // once, not at the next rescan (up to rescanMs after it; the bench, 11-25 18:45Z: 4.1 s); while it is read, no rescan takes another file
     const sid = this.o.session?.() ?? null, own = sid ? join(dir, `${sid}.jsonl`) : null
     if (own && own !== this.file && existsSync(own)) { this.scannedAt = this.now(); this.switchTo(own) }
+    else if (this.o.exact && own !== this.file) return
     else if (!this.file || (own !== this.file && this.now() - this.scannedAt >= (this.o.rescanMs ?? 10_000))) {
       this.scannedAt = this.now()
       const f = newestJsonl(dir)
@@ -798,13 +803,14 @@ export class TurnWatch {
     if (size < this.offset) { this.switchTo(this.file); size = statSync(this.file).size }   // rewritten: read it again from its tail
     if (size <= this.offset) return
     let fd: number | null = null
-    let changed = false
+    let changed = false, more = false
     try {
       fd = openSync(this.file, 'r')
       const len = Math.min(size - this.offset, 4 << 20)
       const buf = Buffer.alloc(len)
       const n = readSync(fd, buf, 0, len, this.offset)
       this.offset += n
+      more = n > 0 && this.offset < size
       const text = this.rest + buf.subarray(0, n).toString('utf8')
       const lines = text.split('\n')
       this.rest = lines.pop() ?? ''
@@ -813,6 +819,7 @@ export class TurnWatch {
       for (const l of lines) { if (!l) continue; let j: any; try { j = JSON.parse(l) } catch { continue } if (this.handle(j)) changed = true }
     } catch {} finally { if (fd != null) try { closeSync(fd) } catch {} }
     if (changed) this.o.changed()
+    return more
   }
   /** a new transcript (a new session, a /clear): its tail is read for the current turn; a seen or turn_end older than 10 min before now is not written
    *  again */
@@ -822,7 +829,7 @@ export class TurnWatch {
     this.emitFloor = this.now() - 10 * 60_000
     let size = 0
     try { size = statSync(f).size } catch {}
-    this.offset = Math.max(0, size - (this.o.tailBytes ?? 1 << 20))
+    this.offset = Math.max(0, Math.min(size, this.o.resumeOffset ?? size) - (this.o.tailBytes ?? 1 << 20))
     this.dropFirst = this.offset > 0
   }
   /** one transcript record; true = the turn state changed */
@@ -834,7 +841,7 @@ export class TurnWatch {
     // timestamp read before it
     const before = this.latestMs, own = typeof j.timestamp === 'string' ? Date.parse(j.timestamp) : NaN
     if (own > this.latestMs) this.latestMs = own
-    if (j.type === 'system' && j.subtype === 'turn_duration') return this.end(ts)
+    if (j.type === 'system' && j.subtype === 'turn_duration') return this.endTurn(ts)
     if (j.type === 'attachment' && j.attachment?.type === 'queued_command') {
       const at = before > (Number.isFinite(own) ? own : 0) ? iso(before) : ts
       const b = this.begin(at); this.takeIn(String(j.attachment.prompt ?? ''), at); return b
@@ -872,6 +879,7 @@ export class TurnWatch {
   private takeIn(text: string, at: string): void {
     const t = Date.parse(at)
     for (const a of channelTags(text)) {
+      if (this.turnAt) this.o.channel?.(a, turnIdOf(this.turnAt), at)
       if (!/telegram/.test(a.source ?? '')) { if (a.btcc_msg_id && this.inTurn && !this.peerIds.includes(a.btcc_msg_id)) this.peerIds.push(a.btcc_msg_id); continue }   // WO-172
       const j = this.o.joey(a)
       if (!j) continue
@@ -880,7 +888,7 @@ export class TurnWatch {
       if (!(t < this.emitFloor)) this.o.facts.seen(j.chat, j.id, 'main', at, t < this.bornMs, this.inTurn && this.turnAt ? turnIdOf(this.turnAt) : null)
     }
   }
-  private end(ts: string): boolean {
+  endTurn(ts: string): boolean {
     if (!this.inTurn) return false
     const t = Date.parse(ts)
     // WO-172: a turn the transcript shows ending (turn_duration) ended done; bound = the Joey messages and the colleagues' items it took in
@@ -1002,6 +1010,11 @@ export function osProcStart(pid: number): string | null {
       return /^\d+$/.test(v) ? v : null
     } catch { return null }
   }
+  return psProcStartUTC(pid)
+}
+
+/** C-locale lstart in UTC, independent of both the machine and JS time zones. */
+export function psProcStartUTC(pid: number): string | null {
   try {
     const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 3_000, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' }, stdio: ['ignore', 'pipe', 'ignore'] })
     const out = String(r.stdout ?? '').trim()
@@ -1177,6 +1190,7 @@ export class Streams {
     }
     return peers
   }
+  peerPid(sid: string): number | null { return this.peer.get(sid)?.claude ?? null }
   connected(pid: number): boolean {
     const now = (this.o.now ?? Date.now)(), open = new Set<string>()
     for (const [sid, up] of this.o.open()) {
@@ -1211,6 +1225,7 @@ export class Registry implements StatusSource {
    *  changed: a registry file changed (the watch); firstCheckMs: the first comparison after start (default 10–70 s at random, so a fleet that starts
    *  at once does not compare at once); checkMs: then every checkMs ± 20 %; cliPollMs: the CLI's reading read again while it is in force */
   constructor(readonly o: { dir: string; workspace: string; transcripts: () => string | null; tmux?: string | null; sessionId?: () => string | null
+    target?: () => { session_id: string; claude_pid: number } | null; takeMode?: Pick<TakeMode, 'active'>
     connected: (pid: number) => boolean; cli?: (notBefore: number) => Promise<string | null>; changed?: () => void; log?: (m: string) => void
     alive?: (pid: number) => boolean; procStart?: (pid: number) => string | null; now?: Now; firstCheckMs?: number; checkMs?: number; cliPollMs?: number
     retryMs?: number }) {}
@@ -1347,6 +1362,10 @@ export class Registry implements StatusSource {
   mode(): Via { return this.v }
 
   private pick(entries: RegEntry[]): RegEntry | null {
+    if (this.o.target) {
+      const t = this.o.target()
+      return t ? entries.find(e => e.pid === t.claude_pid && e.sessionId === t.session_id) ?? null : null
+    }
     return pickMain(entries, { workspace: this.o.workspace, tmux: this.o.tmux, sessionId: this.o.sessionId?.(), alive: p => this.alive(p) })
   }
   main(): RegEntry | null { return (this.lastMain = this.pick(this.entries())) }
@@ -1413,8 +1432,7 @@ export class Registry implements StatusSource {
    *  (<sessionId>/subagents/*.jsonl, where 2.1.322 writes them; an older Claude Code wrote sidechains into the main file), ISO; null = none found */
   /** WO-157 (Chiron 12112, A): the main's background sub-agents still working: their transcripts (<session>/subagents/agent-*.jsonl, launched in the
    *  background per the .meta.json, or with no meta) written in the last BG_AGENT_ACTIVE_MS; null when the folder cannot be read */
-  backgroundAgents(sid: string | null): number | null {
-    const dir = this.o.transcripts()
+  backgroundAgents(sid: string | null, dir = this.o.transcripts()): number | null {
     const f = dir ? (sid ? join(dir, `${sid}.jsonl`) : newestJsonl(dir)) : null
     if (!dir || !f) return null
     const sub = join(dir, basename(f, '.jsonl'), 'subagents'), since = this.now() - BG_AGENT_ACTIVE_MS
@@ -1428,7 +1446,9 @@ export class Registry implements StatusSource {
         try { const meta = JSON.parse(readFileSync(join(sub, name.replace(/\.jsonl$/, '.meta.json')), 'utf8')); if (meta?.requestShape && meta.requestShape !== 'background') continue } catch {}
         n++
       }
-    } catch { return null }
+    } catch (error) {
+      return this.o.takeMode?.active === true && (error as NodeJS.ErrnoException).code === 'ENOENT' && existsSync(dir) ? 0 : null
+    }
     return n
   }
   lastActivity(sid: string | null): string | null {

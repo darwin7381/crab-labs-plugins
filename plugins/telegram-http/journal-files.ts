@@ -58,9 +58,9 @@ export function* journalLines(fd: number, from = 0, end = fstatSync(fd).size, in
   if (includeFinal && parts.length) yield { start, next: end, text: Buffer.concat(parts).toString(), terminated: false }
 }
 
-export function* fileLines(path: string, includeFinal = false) {
+export function* fileLines(path: string, includeFinal = false, from = 0) {
   const fd = openSync(path, 'r')
-  try { yield* journalLines(fd, 0, fstatSync(fd).size, includeFinal) } finally { closeSync(fd) }
+  try { yield* journalLines(fd, from, fstatSync(fd).size, includeFinal) } finally { closeSync(fd) }
 }
 
 // One total byte budget across the live file and the latest rolled segments.

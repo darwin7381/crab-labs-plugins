@@ -44,7 +44,7 @@ test('a returning thread restores its archived worker; listing and recurring his
     expect(stderr).toBe('')
     expect(code).toBe(0)
     const reads = JSON.parse(stdout)
-    expect(Object.keys(reads)).toEqual(['lastRunFresh', 'handBackBlock', 'openedBy', 'listLanes', 'ledgerQueryTool'])
+    expect(Object.keys(reads)).toEqual(['lastRunFresh', 'handBackBlock', 'openedBy', 'listLanes', 'ledgerQueryTool', 'restoreLines', 'savedMainCall', 'savedMainCallAppend'])
     for (const n of Object.values(reads)) expect(n).toBeLessThanOrEqual(64 * 1024)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }, 20000)

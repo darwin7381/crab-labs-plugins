@@ -16,7 +16,8 @@ type QueuedModel = { main: ModelMain; check: ReturnType<typeof submittedQueue>; 
 // receipted: the request already has its receipt (an earlier attempt sent it), so this attempt sends none.
 // typed: this attempt typed the command into an identified pane. waited: it waited for a main that was not there.
 // typedMain: the main the command was typed into.
-type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean; typed?: boolean; typedMain?: ModelMain; waited?: boolean }
+// onBound (v2 take): called once the main's pane is bound, so a taken control Item waits for the switch's own result
+type ModelAttempt = { busyTarget?: ModelMain; immediate?: ModelMain; queue?: QueuedModel; receipted?: boolean; typed?: boolean; typedMain?: ModelMain; waited?: boolean; onBound?: () => void }
 export type ControlResult = string
 
 type Capture = (until: number, followSession: boolean) => Promise<BoundPane | PaneFailure>
@@ -439,6 +440,7 @@ export class MainModelControl {
     }
     observe(first)
     const initial = first.pane
+    attempt?.onBound?.()
     if (initial.kind === 'synchronized') return SYNC_INPUT
     const main = first.main
     const wait = new ControlWait(() => {
@@ -651,13 +653,13 @@ export class MainModelControl {
     return typeof result === 'string' ? result : result.text
   }
 
-  async command(command: string, notice: ControlNotice, beforeType?: BeforeType, source?: StopCommand): Promise<ControlResult> {
+  async command(command: string, notice: ControlNotice, beforeType?: BeforeType, source?: StopCommand, onBound?: () => void): Promise<ControlResult> {
     if (!command.startsWith('/model ')) {
       // Joey TG 8725: a failed attempt is reported and tried again here, never handed back to him.
       const tries = Math.max(1, this.io.tries ?? 3)
       for (let n = 1; ; n++) {
         let result: string | null
-        const current: ModelAttempt = { receipted: n > 1 }
+        const current: ModelAttempt = { receipted: n > 1, onBound }
         try { result = await this.execute(command, notice, beforeType ?? (() => {}), current) }
         catch (e) {
           if (n === 1) throw e // a refused first notice is redelivered with the whole command
@@ -671,7 +673,7 @@ export class MainModelControl {
     }
     const model = command.slice(7)
     if (!validModel(model)) return '沒送：模型代號無效（' + model + '）'
-    return this.switchModel(model, notice, beforeType, source)
+    return this.switchModel(model, notice, beforeType, source, { onBound })
   }
 
   private retry(result: string): boolean {
@@ -693,7 +695,7 @@ export class MainModelControl {
         made = n
         let restore: (() => string) | undefined
         let deliveryError: unknown
-        const current: ModelAttempt = n === 1 ? attempt : { receipted: true }
+        const current: ModelAttempt = n === 1 ? attempt : { receipted: true, onBound: attempt.onBound }
         try {
           result = await this.execute('/model ' + model, async (text, wait) => {
             try { await notice(text, wait) }

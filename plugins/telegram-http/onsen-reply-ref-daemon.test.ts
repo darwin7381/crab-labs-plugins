@@ -65,6 +65,7 @@ beforeAll(async () => {
   } })
   tg = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname
+    if (path === '/healthz') return Response.json({ ok: true, plugin: 'telegram-http', agent: 'kot', connector: { on: true } })
     const b: any = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
     if (path === '/lanes/call-answered') { asked.push(b); return Response.json({ call: b.to === 'chiron' ? callOf[String(b.reply_to)] ?? null : null }) }
     if (path === '/lanes/outbound') outbound.push(b)

@@ -31,6 +31,31 @@ function transcript(start: number, padding: boolean) {
     + launch('one', titles[0]!, at) + pad + launch('two', titles[1]!, at) + launch('three', titles[2]!, at)
 }
 
+test('ps gives the same restart boundary to bun test and a daemon in another time zone', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'restart-ps-')), state = join(root, 'state.json')
+  const before = Date.now()
+  const main = Bun.spawn(['sleep', '60'])
+  try {
+    // Exercise the Mac path even on Linux. bun test defaults to UTC, but
+    // without TZ the system ps can still print the machine's local time.
+    const since = launchedAt(main.pid, 'darwin')!
+    const daemon = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
+      import { launchedAt } from './channel-bot-control.ts'
+      console.log(launchedAt(Number(process.argv[1]), 'darwin'))
+    `, String(main.pid)], { cwd: import.meta.dir, env: { ...process.env, TZ: 'America/New_York' } })
+    expect(daemon.success).toBe(true)
+    const at = Number(daemon.stdout.toString())
+    expect(since).toBe(at)
+    expect(at).toBeGreaterThanOrEqual(before - 2000)
+    expect(at).toBeLessThanOrEqual(Date.now())
+    const owner = { pid: main.pid, dir: root, session_id: 's', alive: true, processKey: main.pid + '/' + at, processSince: at }
+    writeFileSync(join(root, 's.jsonl'), transcript(since, false))
+    const reader = () => new ChildrenReader({ main: () => owner, lanes: () => [], routingFile: '' }, new MainShellNotice(state))
+    expect(reader().restartNote(main.pid, 's')).toContain('「' + titles.join('」「') + '」')
+    expect(reader().restartNote(main.pid, 's')).toBe('')
+  } finally { main.kill(); await main.exited; rmSync(root, { recursive: true, force: true }) }
+})
+
 const deliveries = [[true, 'startup', 'PostToolUse'], [false, 'startup', 'SessionStart'], [false, 'startup', 'UserPromptSubmit'],
   [true, 'resume', 'UserPromptSubmit'], [false, 'resume', 'PostToolUse']] as const
 for (const [lanes, source, delivery] of deliveries) {
