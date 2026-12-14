@@ -78,12 +78,12 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
   const get = (id: string): Row | undefined => J.get('event', id)
   const obsOf = (e: Row | undefined): Ob[] => (e?.obligations ?? []).map((o: Ob) => ({ ...o }))
   /** a receipt obligation is one per scheduler run, whichever event carries it (met, or being delivered) */
-  const receiptMet = (run: string): Row | undefined => J.rows('event', e => (e.obligations ?? []).some((o: Ob) => o.kind === 'receipt' && o.run_id === run && (o.state === 'met' || o.state === 'requested')))[0]
+  const receiptMet = (run: string): Row | undefined => J.rows('event', e => (e.obligations ?? []).some((o: Ob) => o.kind === 'receipt' && o.run_id === run && (o.state === 'met' || o.state === 'requested')), 'receipts')[0]
 
   /** 002q (B08): the last Joey line met about a matter, in any event (a fold over the event records: no table of its own) */
   function lastOnMatter(subject: string): { e: Row; o: Ob } | undefined {
     let best: { e: Row; o: Ob } | undefined
-    for (const e of J.rows('event')) if (e.class !== 'joey') for (const o of (e.obligations ?? []) as Ob[])
+    for (const e of J.scan('event')) if (e.class !== 'joey') for (const o of (e.obligations ?? []) as Ob[])
       if (o.kind === 'joey' && o.state === 'met' && o.subject === subject && (!best || String(o.met_at ?? '') >= String(best.o.met_at ?? ''))) best = { e, o }
     return best
   }
@@ -299,7 +299,7 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
   /** obligations past their due time, not met, not acted on yet. A ring is Joey's, not the lane's: handing the event to the main does not take it away. */
   function due(now: number, dueEarly?: (o: Ob) => boolean): Array<{ e: Row; o: Ob }> {
     const out: Array<{ e: Row; o: Ob }> = []
-    for (const e of J.rows('event', r => r.state === 'open')) for (const o of (e.obligations ?? []) as Ob[]) {
+    for (const e of J.pending('event', r => r.state === 'open')) for (const o of (e.obligations ?? []) as Ob[]) {
       if (!(o.state === 'open' || (o.state === 'handed' && (o.ring || o.kind === 'peer' || o.local_reminder)))) continue   // 002w (B): a handed answer
       // A restored correction can retain its original handoff time without a fallback due_at.
       if ((o.due_at == null || now < o.due_at) && !dueEarly?.(o)) continue

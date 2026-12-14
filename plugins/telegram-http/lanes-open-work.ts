@@ -58,7 +58,7 @@ export class OpenWorkStop {
     }
   }
 
-  dueChecks(list: string, given: ReadonlySet<string>): { checks: TaskCheck[]; text: string } | undefined {
+  dueChecks(list: string, given: Pick<ReadonlySet<string>, 'has'>): { checks: TaskCheck[]; text: string } | undefined {
     const batch = new Map<string, { check: TaskCheck; name: string; time: string }>()
     for (const { state, subject } of this.read(list)) {
       // readOpenTasks only returns a blocked Task if its ISO next_check is past.
