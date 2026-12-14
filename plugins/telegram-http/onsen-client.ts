@@ -2182,6 +2182,10 @@ export class OnsenClient {
       const m = byTg.get(`${l.r.chat}:${l.r.target_client_msg_id}`)
       if (!m) continue
       m.events.push({ kind: l.r.kind, actor: l.r.actor, body: l.r.body, data: l.r.data, at: l.r.at })
+      if (l.r.kind === 'retract') {
+        if (l.r.data?.reason === 'misattributed') m.hidden = true
+        else m.deleted = true
+      }
       if (l.r.kind === 'edit' && l.r.body != null) { m.body = l.r.body; m.edited = true }
     }
     const head = `（${why || 'Onsen 沒回應'}：以下是這個常駐程式本機暫存的紀錄，只有它自己記下的，可能不完整）`
@@ -2198,18 +2202,19 @@ export class OnsenClient {
     const after = (m: any): boolean => { if (o.via !== 'hook') return true; const l = lineAt(m.chat); return l == null || Date.parse(m.at) > l }
     if (o.id) {
       const m = o.telegramId && o.chat ? byTg.get(`${o.chat}:${o.telegramId}`) : undefined
+      if (m?.hidden) return `${head}\n本機暫存裡找不到 ${o.id}。`
       if (m && !after(m) && ![...msgs.values()].some(x => x.chat === m.chat && after(x) && x.reply_to_client_msg_id != null && x.reply_to_client_msg_id === m.client_msg_id))
         return `${head}\n${behindLine(new Date(lineAt(m.chat)!).toISOString())}`
       return m ? `${head}\n${formatFull(m, joey)}` : `${head}\n本機暫存裡找不到 ${o.id}。`
     }
     const sinceMs = o.since ? Date.parse(o.since) : -Infinity, untilMs = o.until ? Date.parse(o.until) : Infinity
     const terms = o.q?.toLowerCase().split('|').map(term => term.trim()).filter(Boolean)
-    const inScope = [...msgs.values()]
+    const inScope = [...msgs.values()].filter(m => !m.hidden && (!terms || !m.deleted))
     const all = inScope.filter(m => after(m) && Date.parse(m.at) >= sinceMs && Date.parse(m.at) <= untilMs && (!terms || terms.some(term => String(m.body).toLowerCase().includes(term))))
       .sort((x, y) => Date.parse(y.at) - Date.parse(x.at))
     const cutAt = o.cut ?? CUT
     const rows = all.slice(0, o.limit).map(m => {
-      const b = String(m.body ?? '')
+      const b = m.deleted ? '訊息已刪除' : String(m.body ?? '')
       return [...b].length > cutAt ? { ...m, body: [...b].slice(0, cutAt).join(''), truncated: true } : m
     })
     noteInbound(rows, o.inbound)                                                 // WO-148 lab: as Onsen's answer
@@ -2264,7 +2269,7 @@ function conversationOf(m: any): string {
   return m.agent ? `${m.agent}${m.chat ? ' / ' + m.chat : ''}｜` : ''
 }
 function lineOf(m: any, joey: string, cutAt = CUT, complete = false): string {
-  const full = complete ? continued(m.body) : oneLine(String(m.body ?? ''))
+  const full = m.deleted ? '訊息已刪除' : complete ? continued(m.body) : oneLine(String(m.body ?? ''))
   // a body already cut at CUT (Onsen's list, the spool) is not cut again at CUT; a shorter cut (WO-144: the lane opening's block) cuts it again
   const over = !complete && [...full].length > cutAt && (!m.truncated || cutAt < CUT)
   const body = over ? [...full].slice(0, cutAt).join('') : full
@@ -2322,6 +2327,8 @@ export function forwardName(v: unknown): string {
 }
 /** one message in full: a header line, the whole body, then its events */
 export function formatFull(m: any, joey = ''): string {
+  if (m.deleted || (Array.isArray(m.events) && m.events.some((e: any) => e.kind === 'retract' && e.data?.reason !== 'misattributed')))
+    return `${conversationOf(m)}${whenUtc(m.at)}｜${whoOf(m, joey)}｜${ref(m)}\n│ 訊息已刪除`
   const extra = [m.kind && m.kind !== 'text' ? m.kind : '', m.status === 'failed' ? `沒送出${m.error ? `：${m.error}` : ''}` : '', m.edited ? '改過' : '',
     m.reply_to_client_msg_id != null ? `回覆 tg:${m.reply_to_client_msg_id}` : '', m.forward_from ? `轉傳自 ${forwardName(m.forward_from)}` : '', m.thread ? `話題 ${m.thread}` : '']
     .filter(Boolean).join('，')

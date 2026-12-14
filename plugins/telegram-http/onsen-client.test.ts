@@ -608,3 +608,18 @@ describe('WO-162: the newest status does not wait behind a pass', () => {
     c.stop()
   })
 })
+
+test('local history hides withdrawn originals and edits, including in searches', async () => {
+  const on = fakeOnsen(), c = client(tmp(), on.f, { cred: null })
+  c.recordMessage(inboundItem(AGENT, tgMsg(3114, 'private-msg'), 'private-msg'))
+  for (const kind of ['edit', 'retract'] as const) c.recordEvent({
+    agent: AGENT, kind, actor: 'main', chat: JOEY, client: 'telegram', target_client_msg_id: '3114',
+    idem_key: 'local-' + kind, at: '2026-12-14T08:12:00Z', body: 'private-edit',
+  })
+  for (const args of [{}, { id: '3114' }]) {
+    const answer = await c.queryHistory(args)
+    expect(answer).toContain('訊息已刪除')
+    expect(answer).not.toContain('private')
+  }
+  expect(await c.queryHistory({ q: 'private' })).toContain('共 0 則')
+})
