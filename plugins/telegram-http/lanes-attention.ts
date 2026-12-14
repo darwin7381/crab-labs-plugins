@@ -17,7 +17,7 @@ const HOUR = 60 * MINUTE
 export const MERGE_MS = 5 * MINUTE
 // Match the longest idle batch, measured from the original handoff even if
 // the take claim is reassigned or the main is restarted.
-const BUSY_LIMIT = 15 * MINUTE
+const WAIT_LIMIT = 15 * MINUTE
 export const idleDelay = (w: WakeCounts): number => (w.last_10m >= 3 || w.hour >= 12 ? 15 : 5) * MINUTE
 export const wakeLine = (w: WakeCounts): string => `交接喚醒主線 本小時 ${w.hour} 次，近 10 分鐘 ${w.last_10m} 次`
 
@@ -86,14 +86,13 @@ export function canWait(h?: Handoff, now = Date.now()): boolean {
   return h?.urgency === 'can_wait' && (h.deadline == null || h.deadline - now > HOUR)
 }
 
-// Keep the busy limit independent of idle eligibility so an expired idle
-// batch can still deliver all its younger routine riders together.
-export function busyLimitReached(h: Handoff | undefined, now: number): boolean {
-  return h?.urgency === 'can_wait' && now - h.at >= BUSY_LIMIT
+// Keep the original limit even when a deadline promotes queued work.
+export function waitLimit(h?: Handoff): number {
+  return h?.urgency === 'can_wait' ? h.at + WAIT_LIMIT : Infinity
 }
 
 export function waitForStop(h?: Handoff, now = Date.now()): boolean {
-  return canWait(h, now) && !busyLimitReached(h, now)
+  return canWait(h, now) && now < waitLimit(h)
 }
 
 export function sameMatter(a?: Handoff, b?: Handoff): boolean {

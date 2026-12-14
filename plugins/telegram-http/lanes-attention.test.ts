@@ -17,6 +17,7 @@ test('origin determines main offers and tool delivery while Stop checks every Jo
       { name, wakes: 0, midturn: 1, checked: 1, reports: 1 }
     )),
     { name: 'one-tool-40m', wakes: 0, midturn: 1, checked: 1, reports: 1, notices: [15] },
+    { name: 'idle-menu', wakes: 4, midturn: 0, checked: 4, reports: 4, notices: [15] },
   ])
 })
 

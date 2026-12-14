@@ -19,6 +19,7 @@ const pushes: { at: number; text: string }[] = []
 const rows: object[] = []
 const lane = 'adam.reflex.1'
 let number = 0, turn = 0
+let menuOpen = false
 try {
   Object.assign(process.env, { HOME: root, LANES_DIR: root, LANES_MAIN_COMMITMENTS: '0',
     LANES_TG_PORT: '0', LANES_INBOX_PORT: '0', GENESIS_LANES: '1' })
@@ -27,6 +28,7 @@ try {
   const L = await import(join(plugin, 'lanes.ts')) as typeof import('../lanes.ts')
   Date.now = () => now
   L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: 0, log: () => {},
+    mainStatus: () => menuOpen ? { state: 'waiting' } : null,
     notifySession: async (_sid: string, n: any) => { offers.push(n.params); return true },
     streamOpen: () => true, toolsChanged: () => {}, authOk: () => false, registryNames: () => ['trader'],
     joeyChatId: () => '1', sendBot: async (_chat: string, text: string) => pushes.push({ at: now, text }) } as any)
@@ -103,9 +105,10 @@ try {
     assert.equal(pending.length, 0, name)
     assert.equal(checked - before.checked, number - before.sources, name + ' lost a report duty')
     const notices = pushes.slice(before.pushes)
-    if (notices.length) assert.equal(name, 'one-tool-40m')
+    const timed = name === 'one-tool-40m' || name === 'idle-menu'
+    if (notices.length) assert(timed, name)
     rows.push({ name, wakes: offers.length - before.offers, midturn, checked: checked - before.checked, reports: reports - before.reports,
-      ...(name === 'one-tool-40m' && { notices: notices.map(push => (push.at - start) / minute) }) })
+      ...(timed && { notices: notices.map(push => (push.at - start) / minute) }) })
   }
   const batch = async (name: string, count: number, send: (i: number) => Promise<void>) => {
     await scenario(name, async () => {
@@ -186,6 +189,29 @@ try {
     assert(!(await tool()).includes(text))
     await report()
     return 1
+  })
+  await scenario('idle-menu', async () => {
+    // Three actual offers use the longer batch delay. No tool hook or Stop
+    // runs while the idle main waits for someone to dismiss the menu.
+    for (let i = 0; i < 3; i++) { await hand('primer-' + i, 'watch', 'now'); await drain() }
+    if (M.handoffWakes) assert.equal(M.handoffWakes().last_10m, 3)
+    const start = now, before = pushes.length
+    const text = '選單開啟時的例行結果'
+    menuOpen = true
+    await hand('blocked', 'watch', 'can_wait', { text })
+    const ob = E.obsOf(E.get(pending[0]!)).find(o => o.kind === 'main')!
+    if (!comparing) assert.equal(ob.due_at, start + 15 * minute)
+    for (const elapsed of [5 * minute, 10 * minute, 15 * minute - 1, 15 * minute, 16 * minute, 20 * minute]) {
+      now = start + elapsed
+      await M.pump()
+      assert.equal(offers.length, used)
+      L.dueTick(now)
+      if (!comparing) assert.equal(pushes.length - before, Number(elapsed >= 15 * minute))
+    }
+    assert(pushes[before]?.text.includes(text))
+    menuOpen = false
+    await drain()
+    return 0
   })
   if (M.handoffWakes) {
     // The deadline can promote a handoff before the busy limit. A prior reply cannot pay for it.

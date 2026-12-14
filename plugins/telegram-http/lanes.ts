@@ -69,7 +69,7 @@ import { asksForNoReply, asksForResponse, peerReply, replyReason, shortAcknowled
 import { FLEET_TOOLS, PEER_GUARD, MAIL_KEY, mailKeyError, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, isReplyRef, type CallReply, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
-import { busyLimitReached, canWait, handoffPlan, idleDelay, waitForStop, wakeLine, type Handoff } from './lanes-attention.ts'
+import { canWait, handoffPlan, idleDelay, waitForStop, waitLimit, wakeLine, type Handoff } from './lanes-attention.ts'
 import { createHash, randomBytes, randomUUID } from 'crypto'
 import {
   appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync,
@@ -7020,6 +7020,10 @@ function ownerOf(evId: string): string | undefined {
 // (002d: 300 s); a critical alert's line (CRITICAL_DEADLINE_MS, 002k E1: 45 s); the main's promised answer to a peer
 // (PROMISE_MIN, 002j: 30 min). They are due times on explicit state, not windows over a transcript.
 const HANDOFF_DUE_MS = (): number => num('LANES_HANDOFF_FALLBACK_MS', 300_000)
+function handoffDue(attention?: Handoff): number {
+  const delay = canWait(attention) ? idleDelay(main.handoffWakes()) : 0
+  return Math.min(Date.now() + delay + HANDOFF_DUE_MS(), waitLimit(attention))
+}
 /** Resolve the sender's line before reassignment can replace it with a main Item.
  * A watchdog reminder to inspect the mailbox is a lane task, not a peer letter.
  * Opened letters still contribute their own deadlines and express flags. */
@@ -7102,9 +7106,8 @@ function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `h
     : handoffPreview(full, HANDOVER_RECORD_MAX, hid)
   const stored = carry ? full + '\n' + carry.content : full
   // WO-128: a card that can wait (w.defer) is the main's with no item and no due time: it waits in the main's mailbox until a wake (wakeDeferred)
-  const delay = canWait(w.attention) ? idleDelay(main.handoffWakes()) : 0
   const ob = events.handOver(evId, { handoff: hid, by: lane?.id ?? 'router', what: handoffPreview(full, 600, hid),
-    attention: w.attention, ...(w.defer ? {} : { due_at: Date.now() + delay + HANDOFF_DUE_MS() }), ...(cls ? { cls } : {}),
+    attention: w.attention, ...(w.defer ? {} : { due_at: handoffDue(w.attention) }), ...(cls ? { cls } : {}),
     answer_due: w.answerDue ?? Date.now() + PROMISE_MIN * 60_000,               // 002w (B, gap 9): a peer's answer handed to the main is due like a promised one
     ...(request ? { request: true } : {}),                                       // 002y (X-3): handoff_main hands the peer's request itself (handOver)
     ...(w.defer ? { defer: true } : {}), ...(w.card ? { card: true } : {}) })
@@ -7121,7 +7124,7 @@ function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `h
     : main.enqueue('handoff', { method: 'notifications/claude/channel', params: { content: handoffContent(evId, hid, body),
       meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: hid } } }, { event: evId, fields: { handoff: hid } })
   events.set(evId, o => o.id === hid, { item, ...(w.woke ? { woke: w.woke, woke_at: nowIso() } : {}) })
-  if (delay) journal.write('wake', evId, 'no_wake', { reason: `handoff ${hid} can wait for Stop or an idle batch` })
+  if (canWait(w.attention)) journal.write('wake', evId, 'no_wake', { reason: `handoff ${hid} can wait for Stop or an idle batch` })
   else { const hw = handWake(); journal.write('wake', evId, hw.state, { reason: `owed to the main (${hid}): ${hw.tail}` }) }
   logos('lane.handoff', { lane: lane?.id ?? 'router', thread: lane?.thread ?? null, event: evId, handoff: hid, main_phase: main.mainPhase() })
   return hid
@@ -7155,7 +7158,7 @@ function wakeDeferred(evId: string, cause: 'urgent' | 'due', lane: Lane | undefi
   const item = carry ? main.enqueue('carry', { method: 'notifications/claude/channel', params: { ...carry, content: handoffPreview(carry.content, HANDOVER_RECORD_MAX, hid) } }, { event: evId, fields: { handoff: hid } })
     : main.enqueue('handoff', { method: 'notifications/claude/channel', params: { content: handoffContent(evId, hid, body),
       meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: hid } } }, { event: evId, fields: { handoff: hid } })
-  events.set(evId, x => x.id === o.id, { item, woke: cause, woke_at: nowIso(), due_at: Date.now() + (canWait(attention) ? idleDelay(main.handoffWakes()) : 0) + HANDOFF_DUE_MS(), ...(cause === 'urgent' ? { what: handoffPreview(full, 600, hid) } : {}) })
+  events.set(evId, x => x.id === o.id, { item, woke: cause, woke_at: nowIso(), due_at: handoffDue(attention), ...(cause === 'urgent' ? { what: handoffPreview(full, 600, hid) } : {}) })
   { const hw = handWake(); journal.write('wake', evId, hw.state, { reason: `${cause === 'due' ? 'due soon' : 'cannot wait after all'}: the main is woken for ${hid}: ${hw.tail}` }) }
   logos('lane.handoff', { lane: lane?.id ?? 'router', thread: lane?.thread ?? null, event: evId, handoff: hid, main_phase: main.mainPhase(), woke: cause })
   return hid
@@ -7178,7 +7181,7 @@ function addToMain(evId: string, o: Ob, lane: Lane, text: string, options: { car
     if (refs?.length && !itemWriter) throw new Error('handoff_main: no Onsen Item writer is available for the correction')
     const key = `handoff-correction:${hid}:${randomUUID()}`
     const content = handoffContent(evId, hid, body)
-    const due = Date.now() + (canWait(attention) ? idleDelay(main.handoffWakes()) : 0) + HANDOFF_DUE_MS()
+    const due = handoffDue(attention)
     events.open(key, { class: 'followup', owner: 'main', from: lane.id, text, fields: { correction_of: evId },
       obligations: [
         { kind: 'main', level: 'handed', owner: 'main', handoff: hid, attention, what: handoffPreview(full, 600, hid), due_at: due },
@@ -7547,8 +7550,7 @@ function mainOnIt(e: Row, o: Ob, now: number): 'turn' | 'stop' | 'replied' | nul
 const heldDue = new Set<string>()                                        // the hand-overs whose push waited (logged once each)
 /** WO-201 (point 5; inventory L18; Chiron resend audit 2026-11-27): the main cannot act now: its own record (M2) is walled or there is no live main, or the
  *  status record's member state is walled or offline. While so, a hand-over's handoff-due and a card's card-due are not pushed to Joey: the wall's entry
- *  notice already told him the main's items are kept (1.59.0 pushed them anyway with 「（主線現在不能用模型）」: three in Chiron's six walled hours, TG 2834,
- *  2835, 2838). critical-due is not affected. */
+ *  notice already told him the main's items are kept. Critical alerts and the absolute can_wait limit still apply. */
 function mainCannotAct(): boolean {
   const ph = main?.mainPhase() ?? 'gone', m = memberNow()
   return ph === 'walled' || ph === 'gone' || m === 'walled' || m === 'offline'
@@ -7583,19 +7585,19 @@ export function dueTick(now = Date.now()): void {
   if (!take) try { batchTick(now) } catch (e) { D.log('warn', `lanes: batch wake sweep: ${e}`) }   // WO-137 甲: the batch wake of cards that can wait
   const down = noteMainDown(now)                                         // WO-201 (point 5)
   const busy = main?.currentGen()?.state === 'in_turn'
-  // An idle batch plus fallback can be 20 minutes. Keep that clock intact
-  // for idle mains, including when reading a journal from an earlier build.
-  const expired = (o: Ob) => busy && o.kind === 'main' && busyLimitReached(o.attention, now)
+  // Recheck the absolute limit for older journals with a 20-minute due_at
+  // or a restored correction with no due_at. It applies in every main state.
+  const expired = (o: Ob) => o.kind === 'main' && now >= waitLimit(o.attention)
   for (const { e, o } of events.due(now, expired)) {
-    if (o.self || take && !o.local_reminder && !(busy && o.kind === 'main' && o.attention)) continue
+    if (o.self || take && !o.local_reminder && !expired(o) && !(busy && o.kind === 'main' && o.attention)) continue
     if (o.kind === 'main') {                                             // 1.38.2: the main is on it (mainOnIt): no push now
       const why = mainOnIt(e, o, now)
       if (why) { if (!heldDue.has(o.id)) { heldDue.add(o.id); if (heldDue.size > 1000) heldDue.clear(); logos('lane.handoff_due_held', { event: e.id, handoff: o.handoff ?? o.id, why }) } continue }
-      // WO-201 (point 5): the main cannot act (walled, offline): no handoff-due / card-due push now; after it can, the clock goes on without that time
+      // WO-201 pauses ordinary fallbacks. The hard can_wait limit still runs.
       const from = Date.parse(String(o.woke === 'due' ? o.woke_at ?? '' : (o as Ob & { at?: string }).at ?? '')) ||
         o.attention?.at || (o.due_at! - HANDOFF_DUE_MS())
       const paused = down ? 0 : mainDownMs(from, now)
-      if (down || (!expired(o) && now < o.due_at! + paused)) {
+      if (!expired(o) && (down || now < o.due_at! + paused)) {
         const k = `${o.id}:${down ? 'down' : 'paused'}`
         if (!heldDue.has(k)) { heldDue.add(k); if (heldDue.size > 1000) heldDue.clear(); logos('lane.handoff_due_held', { event: e.id, handoff: o.handoff ?? o.id, why: down ? 'main_cannot_act' : 'paused', ...(down ? {} : { due_at: o.due_at! + paused }) }) }
         continue

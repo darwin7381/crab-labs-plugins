@@ -734,6 +734,36 @@ test('an earlier Stop block leaves one Joey report hold available', async () => 
   await hook('Stop', { prompt_id, phase: 'final' })
 })
 
+for (const [state, take] of [['waiting', false], ['waiting', true], ['compacting', false], ['starting', false], ['walled', false], ['offline', false]] as const) {
+  test(`a restored handoff still not offered at minute 15 sends its content once (${state}, ${take ? 'take' : 'pull'})`, async () => {
+    const text = '仍在排隊 ' + state + (take ? ' take' : ' pull')
+    const tok = laneDelivery(peerMessage(String(++next), text, { line: 'mail' }))
+    await L.callLaneTool(tok, 'handoff_main', { text, urgency: 'can_wait' })
+    const ob = E.obsOf(E.get(tok.evId)).find(o => o.kind === 'main')!
+    const start = ob.attention!.at
+    // Old journals have the uncapped fallback, or no due time after a cut.
+    E.set(tok.evId, ob.id, { due_at: state === 'compacting' ? undefined : start + 20 * 60_000 })
+    const notices = () => pushes.filter(s => s.includes(text))
+    try {
+      mainState = state
+      if (take) L.useItemReceiver({ mode: { active: true, canReceive: true } } as any)
+      L.dueTick(start + 15 * 60_000 - 1)
+      expect(notices()).toHaveLength(0)
+      L.dueTick(start + 15 * 60_000)
+      expect(notices()).toHaveLength(1)
+      expect(notices()[0]).toContain('排隊已過 15 分鐘')
+      L.dueTick(start + 20 * 60_000)
+      expect(notices()).toHaveLength(1)
+      expect(E.mainObs(tok.evId).some(o => o.kind === 'joey')).toBe(true)
+    } finally {
+      mainState = undefined
+      L.useItemReceiver(undefined)
+      L.dueTick(start + 20 * 60_000)
+      await (await bindTurn([tok.evId], true)).end()
+    }
+  })
+}
+
 test('an idle, undelivered routine handoff reports its full queue age only after the fallback bound', async () => {
   const tok = laneDelivery(peerMessage(String(++next), '收到', { line: 'mail' }))
   await L.callLaneTool(tok, 'handoff_main', { text: '例行交件 840', urgency: 'can_wait' })

@@ -527,7 +527,7 @@ export function createMain(E: MainEnv) {
    *  neither offered nor pulled nor riding until then (the gen's next final Stop lets them go at once: releaseFailed) */
   const waitsRetry = (r: Row, now = Date.now()): boolean => r.state === 'queued' && (r.reason === 'stop_failure_cap' || Number(r.fail_retry_at ?? 0) > now)
   const handback = (r: Row): boolean => r.onsen_items?.some((ref: ItemRef) => ref.main) === true
-  const waitingForBatch = (r: Row, now = Date.now()) => canWait(r.attention, now) &&
+  const waitingForBatch = (r: Row, now = Date.now()) => waitForStop(r.attention, now) &&
     now - r.attention.at < Math.max(r.idle_delay ?? 0, idleDelay(handoffWakes(now)))
   const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' && !waitingForBatch(r) && !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !batchedRider(r) && !waitsRetry(r)
   /** the reason an offered item goes back with when nobody took the offer: a held item keeps its hold (it rides the next offer again) */
