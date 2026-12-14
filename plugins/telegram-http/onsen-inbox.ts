@@ -487,7 +487,10 @@ export class OnsenSender {
       const refs = facts.refs && Object.keys(facts.refs).length ? facts.refs : undefined
       // A bare reply_to_id can fill a Call even if Core builds its index after this send.
       // For an ordinary peer quote, store the recipient's event ID in that same write.
-      const quote = this.o.takingItems?.() && kind === 'peer_call' && !refs?.call && payload.reply_to_id != null
+      // mailbox_decide calls name a mail conversation. The mail key is never a bare
+      // Call number and the decision may explicitly ask the recipient to answer.
+      const mailReply = refs?.conversation && /^mail-[1-9]\d*$/.test(String(payload.reply_to_id))
+      const quote = this.o.takingItems?.() && kind === 'peer_call' && !refs?.call && !mailReply && payload.reply_to_id != null
         ? String(payload.reply_to_id).trim() : ''
       if (quote) payload = { ...payload, reply_to_id: peerEventRef(quote), no_reply: true }
       const r = await this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),

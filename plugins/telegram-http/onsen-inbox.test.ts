@@ -343,6 +343,19 @@ describe('the sender', () => {
   })
 })
 
+test('take keeps a decision call asking for a response distinct from an ordinary quote', async () => {
+  const sent: any[] = []
+  const sender = new OnsenSender({ log: quiet, takingItems: () => true, req: async (_m, _p, body) => {
+    sent.push(body)
+    return { status: 200, json: { results: [{ to: 'eve', seq: sent.length }] } }
+  } })
+  const payload = { text: '請回覆', reply_to_id: 'mail-10' }
+  await sender.send('eve', 'peer_call', payload, 'msg:51', { refs: { conversation: '4' } })
+  expect(sent[0]).toEqual({ to: 'eve', kind: 'peer_call', payload, dedupe: 'msg:51', refs: { conversation: '4' } })
+  await sender.send('eve', 'peer_call', { ...payload, reply_to_id: 10 }, 'msg:52', { refs: { conversation: '4' } })
+  expect(sent[1]).toMatchObject({ no_reply: true, payload: { no_reply: true, reply_to_id: 'mesh-10' } })
+})
+
 test('three sends while Call 424 is held create three recipient rows and retrying the first creates none', async () => {
   const rows = new Map<string, string>()
   const sender = new OnsenSender({ log: quiet, req: async (_method, _path, body: any, _timeout, headers) => {

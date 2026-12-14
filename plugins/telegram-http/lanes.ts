@@ -8089,7 +8089,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         const ok = sent?.delivered === true
         const thread = threadByKey('mail', conversation)?.id ?? lane.thread
         if (ok) {
-          rememberOutbound(sent.msgId, sent.callId, { owner: lane.id, thread, peer: to, awaiting: false, no_reply })
+          rememberOutbound(sent.msgId, sent.callId, { owner: lane.id, thread, peer: to, awaiting: !no_reply, no_reply })
           saveState()
         }
         ledger({ lane: lane.id, thread, event: tok.evId, kind: 'action', text: `mailbox_reply → ${to}：${peerPreview(text, 200, sent?.msgId, 'call')}`,
