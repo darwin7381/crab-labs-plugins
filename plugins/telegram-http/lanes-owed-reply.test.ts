@@ -586,12 +586,15 @@ test('mail keeps sender-relative hours, the earlier body deadline and human auth
   }
 })
 
-for (const mode of ['pull', 'take', 'take-restored']) test(`one 40-minute tool call gives Joey one notice at minute 15 and still owes the report (${mode})`, async () => {
+for (const [mode, urgency, noticeAt] of [
+  ['pull', 'can_wait', 15], ['take', 'can_wait', 15], ['take-restored', 'can_wait', 15],
+  ['pull', 'now', 5], ['take', 'now', null],
+] as const) test(`one 40-minute tool call preserves the report and local notice timing (${mode}, ${urgency})`, async () => {
   const prompt_id = randomUUID()
   const clock = Date.now
   const start = clock()
   let now = start
-  const text = '例行結果：API 回 500 ' + mode
+  const text = `例行結果：API 回 500 ${mode} ${urgency}`
   const notices = () => pushes.filter(s => s.includes(text))
   const ref = { kind: 'schedule', from: 'scheduler', onsen_item_id: String(++next), onsen_version: 1 }
   const ev = peerMessage(String(++next), 'scheduled', { from: ref.from, trigger: 'scheduled', item_kind: 'scheduled',
@@ -608,25 +611,23 @@ for (const mode of ['pull', 'take', 'take-restored']) test(`one 40-minute tool c
       } as any)
     }
     const tok = laneDelivery(ev)
-    await L.callLaneTool(tok, 'handoff_main', { text, urgency: 'can_wait' })
+    await L.callLaneTool(tok, 'handoff_main', { text, urgency })
     if (mode !== 'pull') {
       L.toMainForm({ ...ev, text, notif: { ...ev.notif, params: { content: text, meta: ev.meta } },
         onsen_items: [{ ...ref, main: true, onsen_version: 2, reason: 'reassigned' }] })
       // The persisted fallback can include a 15-minute idle batch plus 5 minutes.
       // A correction restored from handoff_updates after a cut has no due_at.
-      E.set(tok.evId, o => o.kind === 'main', { due_at: mode === 'take-restored' ? undefined : start + 20 * 60_000 })
+      if (urgency === 'can_wait')
+        E.set(tok.evId, o => o.kind === 'main', { due_at: mode === 'take-restored' ? undefined : start + 20 * 60_000 })
     }
     const queued = () => L.__main().items(r => r.event === tok.evId && r.state === 'queued')
-    expect(queued()[0]?.attention.urgency).toBe('can_wait')
-    const tick = (ms: number) => { now = start + ms; L.dueTick(now) }
-    tick(10 * 60_000)
-    tick(15 * 60_000 - 1)
-    expect(notices()).toHaveLength(0)
-    tick(15 * 60_000)
-    expect(notices()).toHaveLength(1)
-    expect(notices()[0]).toContain('排隊已過 15 分鐘')
-    tick(40 * 60_000)
-    expect(notices()).toHaveLength(1)
+    expect(queued()[0]?.attention.urgency).toBe(urgency)
+    for (const ms of [300_000 - 1, 300_000, 600_000, 900_000 - 1, 900_000, 40 * 60_000]) {
+      now = start + ms
+      L.dueTick(now)
+      expect(notices(), `at ${ms} ms`).toHaveLength(Number(noticeAt !== null && ms >= noticeAt * 60_000))
+    }
+    if (noticeAt === 15) expect(notices()[0]).toContain('排隊已過 15 分鐘')
     expect(queued()).toHaveLength(1)
     expect((await hook('PostToolUse', { prompt_id, tool_name: 'Agent' })).additionalContext).toContain(text)
     expect((await hook('Stop', { prompt_id })).block).toContain('回 Joey 一句')

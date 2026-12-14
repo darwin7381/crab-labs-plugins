@@ -7579,17 +7579,16 @@ function mainDownMs(from: number, now: number): number {
 export const __mainDown = (): { since: number | null; spans: Array<[number, number]> } => mainDown          // tests only
 export function dueTick(now = Date.now()): void {
   if (!events || !S || itemReceiver?.mode.checking) return
-  // Onsen owns Item deadlines. Only this daemon knows how long a handoff
-  // has been waiting inside a tool call, or that a Stop left a report unpaid.
+  // Onsen owns Item deadlines. In take mode the connector only covers the
+  // can_wait limit and unpaid local reminders, never a second timer for now.
   const take = takingItems()
   if (!take) try { batchTick(now) } catch (e) { D.log('warn', `lanes: batch wake sweep: ${e}`) }   // WO-137 甲: the batch wake of cards that can wait
   const down = noteMainDown(now)                                         // WO-201 (point 5)
-  const busy = main?.currentGen()?.state === 'in_turn'
   // Recheck the absolute limit for older journals with a 20-minute due_at
   // or a restored correction with no due_at. It applies in every main state.
   const expired = (o: Ob) => o.kind === 'main' && now >= waitLimit(o.attention)
   for (const { e, o } of events.due(now, expired)) {
-    if (o.self || take && !o.local_reminder && !expired(o) && !(busy && o.kind === 'main' && o.attention)) continue
+    if (o.self || take && !o.local_reminder && !expired(o)) continue
     if (o.kind === 'main') {                                             // 1.38.2: the main is on it (mainOnIt): no push now
       const why = mainOnIt(e, o, now)
       if (why) { if (!heldDue.has(o.id)) { heldDue.add(o.id); if (heldDue.size > 1000) heldDue.clear(); logos('lane.handoff_due_held', { event: e.id, handoff: o.handoff ?? o.id, why }) } continue }
