@@ -1,5 +1,20 @@
 # WO-227 delivery bench for Chiron
 
+## 1.59.57 review replay on 2026-12-14 UTC
+
+The two-member replay used the updated urgency defaults, Bun 1.4.2 and fleet-core 0.45.0 on local PostgreSQL 17.6. Pheme's journal recorded one main wake in each case.
+
+| Sequence | Main wake (UTC) |
+| --- | --- |
+| Closed lane, three queued questions | 16:20:38.028 |
+| Open lane, three queued questions | 16:21:00.881 |
+| Closed lane, staggered questions | 16:21:28.455 |
+| Original take sequence | 16:21:58.607 |
+| Pull | 16:22:36.480 |
+| Explicitly urgent handoff | 16:24:47.017 |
+
+The three decision scripts initially handed off only “#200000 Atlas 要排程” with no urgency or deadline. The handoff stayed queued through the scripts' 20-second wait for an immediate notification. Replaying with “#200000 Atlas 要排程，客戶在等主線決定” and still omitting `urgency` delivered immediately. All three variants checked the response mail, call and thread and recorded one Atlas offer each. The urgent handoff also reached the Joey report check and showed one wake in both watch windows. Every run left the listener list empty.
+
 ## 1.59.57 replay on 2026-12-14
 
 **One wake for all three questions** in each stopped-thread case. The replay used Bun 1.4.2, connector `a0dd9a6` and fleet-core 0.45.0 at `4dd7a4b`. Atlas and Pheme each ran local Telegram and inbox daemons with scripted MCP clients, the real Onsen app, and PostgreSQL. Times below are UTC from the main wake journal and delivery receipts.
