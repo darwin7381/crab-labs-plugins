@@ -33,7 +33,7 @@ export const KEEP_ALIVE = { keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_00
 // Dual-stack racing (autoSelectFamily) under Bun 1.3's node:tls can hand undici a
 // socket whose certificate is checked against the IP instead of the host name:
 // ERR_TLS_CERT_ALTNAME_INVALID "Cert does not contain a DNS name". On the Mac mini
-// (bun 1.3.11, undici 6.21.3) 5–10 of 320 requests to api.telegram.org and
+// (bun 1.3.11, undici 6.21.3) 5–10 of 320 requests to the Telegram API and
 // core.kbro.ai failed that way; with racing off and the host as servername, 0 of 640
 // (2026-12-14, Epeius #209020: the bridge on 744c5e8 had 118 such errors in 80 s).
 export function agentOptions(origin: string) {
