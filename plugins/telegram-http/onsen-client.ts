@@ -2147,9 +2147,9 @@ export class OnsenClient {
       if (!existsSync(p)) continue
       try { for (const raw of readFileSync(p, 'utf8').split('\n')) { if (!raw) continue; try { lines.push(JSON.parse(raw)) } catch {} } } catch {}
     }
-    const records = o.id
-      ? lines.filter(l => (l.k === 'm' || l.k === 'e') && l.r.agent === this.cfg.agent && l.r.chat === o.chat)
-      : lines
+    // A reused directory can contain another member's rows with identical Telegram numbers.
+    // Scope both the messages and the edits before joining them.
+    const records = lines.filter(l => (l.k === 'm' || l.k === 'e') && l.r.agent === this.cfg.agent && (!o.chat || l.r.chat === o.chat))
     const msgs = new Map<string, any>()
     for (const l of records) {
       if (l.k === 'm') {
@@ -2187,7 +2187,7 @@ export class OnsenClient {
     }
     const sinceMs = o.since ? Date.parse(o.since) : -Infinity, untilMs = o.until ? Date.parse(o.until) : Infinity
     const terms = o.q?.toLowerCase().split('|').map(term => term.trim()).filter(Boolean)
-    const inScope = [...msgs.values()].filter(m => (!o.chat || m.chat === o.chat))
+    const inScope = [...msgs.values()]
     const all = inScope.filter(m => after(m) && Date.parse(m.at) >= sinceMs && Date.parse(m.at) <= untilMs && (!terms || terms.some(term => String(m.body).toLowerCase().includes(term))))
       .sort((x, y) => Date.parse(y.at) - Date.parse(x.at))
     const cutAt = o.cut ?? CUT
@@ -2223,7 +2223,8 @@ export function whenUtc(at: unknown): string {
   const d = new Date(t), p = (n: number) => String(n).padStart(2, '0')
   return `${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}Z`
 }
-export function whoOf(m: { direction?: string; sender?: string; sender_part?: string }, joeyChat = ''): string {
+export function whoOf(m: { direction?: string; sender?: string; sender_part?: string; from?: string }, joeyChat = ''): string {
+  if (m.direction === 'in' && m.from) return m.from === 'joey' ? 'Joey' : m.from
   let s = String(m.sender ?? '')
   // the full row (GET /messages/{id}) names the member (agent:<name>) and the part of it that spoke (sender_part: main / a lane id / router)
   if (/^agent:/.test(s)) s = String(m.sender_part ?? '') || 'main'
@@ -2249,8 +2250,7 @@ function lineOf(m: any, joey: string, cutAt = CUT, complete = false): string {
   const over = !complete && [...full].length > cutAt && (!m.truncated || cutAt < CUT)
   const body = over ? [...full].slice(0, cutAt).join('') : full
   const flags = `${m.status === 'failed' ? '（沒送出）' : ''}${m.edited ? '（改過）' : ''}`
-  const who = m.direction === 'in' && m.from && m.from !== 'joey' ? m.from : whoOf(m, joey)
-  return `${whenUtc(m.at)}｜${who}｜${ref(m)}｜${flags}${body}${m.truncated || over ? '…（全文用 id 取）' : ''}`
+  return `${whenUtc(m.at)}｜${whoOf(m, joey)}｜${ref(m)}｜${flags}${body}${m.truncated || over ? '…（全文用 id 取）' : ''}`
 }
 type AttachmentLabel = { name?: string | null; mime?: string | null; file_id?: string | null; kind?: string; id?: string }
 export type ContextMessage = { message_id: string; from: string; created_at: string; preview: string; attachments?: AttachmentLabel[] }

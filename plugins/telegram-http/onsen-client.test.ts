@@ -474,6 +474,9 @@ describe('chat_history', () => {
     const answer = await c.queryHistory({ id: '3114' })
     expect(answer.split('\n')[0]).toMatch(/Onsen 連不上.*秒內沒回應.*本機暫存/)
     expect(answer).toEndWith('tg:3114\nDM')
+    const search = await c.queryHistory({ q: 'missing|DM|edit' })
+    expect(search).toContain('tg:3114｜DM')
+    expect(search).not.toMatch(/another|group/)
   })
 
   test('HTTP 503 fetching a resolved id uses the spool, where only Telegram ids are known', async () => {
@@ -515,6 +518,7 @@ describe('chat_history', () => {
     expect(() => parseWhen('昨天', now)).toThrow('看不懂時間')
     expect(formatList([], 0)).toContain('共 0 則，顯示 0 則')
     expect(formatFull({ id: 7, at: '2026-11-24T21:45:00Z', direction: 'in', sender: 'joey', body: 'b', client_msg_id: '9', events: [] })).toBe('11-24 21:45Z｜Joey｜#7 tg:9\nb')
+    expect(formatFull({ id: 8, agent: 'kot', chat: '-10042', direction: 'in', sender: 'agent:eve', from: 'eve', body: 'hi' })).toContain('｜eve｜#8\nhi')
     // the full row as the live API gives it (fleet-core b82ab67, read 11-25): sender agent:<name> + sender_part, the Telegram id in meta / aliases
     expect(formatFull({ id: 15200, agent: 'epeius', chat: '1828173984', at: '2026-11-24T21:54:34+00:00', direction: 'out', sender: 'agent:epeius', sender_part: 'main', kind: 'text',
       body: 'b', status: 'ok', meta: { source: 'session-jsonl:reply', client_msg_id: '538' }, aliases: [{ client: 'telegram', scope: 'epeius', client_ref: '1828173984:538' }], attachments: [], events: [] }))
