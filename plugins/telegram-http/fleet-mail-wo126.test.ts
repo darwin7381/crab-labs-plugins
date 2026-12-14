@@ -137,7 +137,9 @@ test('tool shapes: the main\'s list is unchanged (mailbox_decide is added by ser
   expect(src).toContain("const tools = INBOX_TOOLS.filter(t => t.name !== 'feed_ask' || ask)")
   expect(src).toContain("if (Lanes.LANES_ON && !INBOX_ONLY && req.params.name === DECIDE_TOOL.name) {")
   expect(src).toContain("const r = await fetch(`http://127.0.0.1:${port}/mail/decide`")
-  expect(src).toContain("if (INBOX_ONLY && Lanes.LANES_ON && u.pathname === '/mail/decide' && req.method === 'POST') {")
+  // A TG router can relay a decision through a paired inbox with its own lanes off.
+  expect(src).toContain('const mailEvents = INBOX_ONLY && (Lanes.LANES_ON || pairedMail)')
+  expect(src).toContain("if (mailEvents && u.pathname === '/mail/decide' && req.method === 'POST') {")
   expect(src).toContain("const out: any = await callInboxTool('mailbox_decide', b, laneMainDeps(b), false)")
   expect(src).toContain("mailbox_decide_listed: decideListed")
   // Look up the sender without advancing Onsen's read receipt. Legacy BTCC still needs by=lane.
