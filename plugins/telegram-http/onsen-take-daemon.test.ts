@@ -1516,8 +1516,9 @@ test('a routine lane handoff through take waits for Stop, then holds the main fo
   const { d, offers, hook } = await connectedMain(root => ({ ...scriptedLane(root), LANES_WAKE_DECIDE: 'adam' }))
   await hook('UserPromptSubmit', { dids: [] })
   writeFileSync(join(d.root, 'release-lane'), '')
-  const text = 'routine explicit handover of a delivery'
-  const row = d.f.add('routine-handoff', 'call', { from: 'eve', payload: { text, line: 'call' } })
+  const text = '[scheduled][check][run:8811] routine explicit handover of a delivery'
+  const row = d.f.add('routine-handoff', 'schedule', { from: 'scheduler', refs: [{ kind: 'run', value: '8811' }],
+    payload: { text, line: 'call', run_id: '8811', frequency: 'high' } })
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.attention?.urgency === 'can_wait'), 10000)
   expect(offers).toHaveLength(0)
   expect((await hook('PostToolUse', { tool_name: 'Read' })).additionalContext ?? '').not.toContain(text)

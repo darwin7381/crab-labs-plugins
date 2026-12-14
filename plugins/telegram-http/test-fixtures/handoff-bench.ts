@@ -1,5 +1,6 @@
 // Run from a connector checkout with Bun. Optionally pass another telegram-http
 // directory to drive exactly the same hooks against the pre-release implementation.
+import { urgentHandoffs } from './handoff-cases.ts'
 import assert from 'node:assert/strict'
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -34,11 +35,11 @@ try {
   const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn, ...args })
   assert((await hook('SessionStart', { source: 'startup' })).accepted)
   const pending: string[] = []
-  const hand = async (key: string, source: string, urgency?: string, deadline?: string) => {
+  const hand = async (key: string, source: string, urgency?: string, deadline?: string, trigger = 'peer', text = key + ' ' + source) => {
     const id = 'ev-' + ++number
-    E.open(id, { class: 'peer', owner: lane, lane, from: 'trader', text: key + ' ' + source, obligations: [] })
-    const result = await L.callLaneTool({ lane, runId: 'run-' + number, evId: id, cls: 'peer', trigger: 'peer', closers: [] } as any,
-      'handoff_main', { text: key + ' ' + source, peer: 'trader', source, key, ...(urgency && { urgency }), deadline })
+    E.open(id, { class: 'peer', owner: lane, lane, from: 'trader', text, obligations: [] })
+    const result = await L.callLaneTool({ lane, runId: 'run-' + number, evId: id, cls: 'peer', trigger, closers: [] } as any,
+      'handoff_main', { text, peer: 'trader', source, key, ...(urgency && { urgency }), deadline })
     assert.match(result, /handed to the main/)
     pending.push(id)
     await M.pump()
@@ -88,7 +89,7 @@ try {
   })
   await scenario('routine-omitted', async () => {
     for (let i = 0; i < 10; i++) {
-      await hand('delivery-' + i, '例行交件')
+      await hand('delivery-' + i, '例行交件', undefined, undefined, 'peer', '例行交件')
       await drain()
       now += minute / 2
     }
@@ -112,6 +113,15 @@ try {
     await hand('STOP', 'urgent stop')
     const mid = await hook('PostToolUse', { tool_name: 'Read' })
     assert.match(mid.additionalContext ?? '', /STOP urgent stop/)
+    await report()
+    return 1
+  })
+  for (const [kind, text] of urgentHandoffs) await scenario(kind + ' ' + text, async () => {
+    turn++
+    await hook('UserPromptSubmit', { dids: [] })
+    await hand('urgent-' + turn, 'lane', undefined, undefined, kind, text)
+    const mid = await hook('PostToolUse', { tool_name: 'Read' })
+    assert(mid.additionalContext?.includes(text), kind + ' waited: ' + text)
     await report()
     return 1
   })

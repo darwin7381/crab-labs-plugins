@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { handoffPlan, sameMatter, wakeCounts, canWait, idleDelay } from './lanes-attention.ts'
+import { urgentHandoffs } from './test-fixtures/handoff-cases.ts'
 import { memberView, memberLine } from './watch-view.ts'
 import { ObservationAccepts } from './onsen-accepts.ts'
 
@@ -12,6 +13,7 @@ test('main offers, tool boundaries and actual Stop report checks for routine, mu
     { name: 'routine-omitted', wakes: 1, midturn: 0, checked: 10, reports: 1 },
     { name: 'same-key', wakes: 1, midturn: 0, checked: 3, reports: 1 },
     { name: 'stop', wakes: 0, midturn: 1, checked: 1, reports: 1 },
+    ...urgentHandoffs.map(([kind, text]) => ({ name: kind + ' ' + text, wakes: 0, midturn: 1, checked: 1, reports: 1 })),
   ])
 })
 
@@ -50,18 +52,29 @@ test('clock and rolling windows cross an hour, survive wire negotiation and rend
 test('lanes classify omitted urgency, preserving explicit choices and older clients', () => {
   const at = Date.parse('2026-12-14T08:00:00Z')
   const source = { source: 'call', peer: 'trader', key: 'a' }
-  const infer = (text: string, kind = 'peer_call') => handoffPlan({ text }, { ...source, kind }, at)
-  for (const text of ['報表已交件', '時間確認 16:30', 'routine result', 'The job is waiting for a timer', 'no failures, 0 errors', '沒人在等，沒有失敗', '週報請主線決定']) {
-    expect(infer(text).urgency).toBe('can_wait')
+  const infer = (text: string, kind = 'peer') => handoffPlan({ text }, { ...source, kind }, at)
+  for (const text of ['報表已交件', '時間確認 16:30', 'routine result', '收到', '進度更新：完成 60%', 'ETA 14:00', 'The delivery is complete.', '報表已交件，沒人在等，沒有失敗']) {
+    expect(infer(text).urgency, text).toBe('can_wait')
   }
-  for (const text of ['備份失敗', 'Reply blocked', 'Alice is waiting for a decision', '緊急停止', '實盤下單', 'Joey 在等', 'A customer is waiting', 'real money', '主線請在 30 分鐘內決定']) {
-    expect(infer(text).urgency).toBe('now')
+  for (const text of ['The job is waiting for a timer', '例行結果，0 次失敗', 'scheduled job completed, no failures, 0 errors'])
+    expect(infer(text, 'scheduled').urgency, text).toBe('can_wait')
+  for (const text of ['週報請主線決定', 'unclear', 'ETA', '40%', '收到，改天要排程', '收到，可以嗎？', '交件。Tuesday or Wednesday?', '備份失敗', 'Reply blocked', 'Alice is waiting for a decision', '緊急停止', '實盤下單', 'Joey 在等', 'A customer is waiting', 'real money', '主線請在 30 分鐘內決定']) {
+    expect(infer(text).urgency, text).toBe('now')
   }
   expect(infer('請接手', 'stop').urgency).toBe('now')
   expect(handoffPlan({ text: '結果' }, { ...source, failed: true }, at).urgency).toBe('now')
   expect(handoffPlan({ text: '決定', deadline: '2026-12-14T09:00Z' }, source, at).urgency).toBe('now')
-  expect(handoffPlan({ text: '決定', deadline: '2026-12-14T09:01Z' }, source, at).urgency).toBe('can_wait')
+  expect(handoffPlan({ text: '決定', deadline: '2026-12-14T09:01Z' }, source, at).urgency).toBe('now')
   expect(handoffPlan({ text: '交件', urgency: 'now' }, source, at).urgency).toBe('now')
   expect(handoffPlan({}, source, at).urgency).toBe('now')
   expect(canWait(undefined, at)).toBe(false)
+})
+
+test('omitted urgency only defers recognized routine work, calls and alerts always interrupt', () => {
+  const origin = { source: 'lane', peer: 'trader', key: 'ticket:123' }
+  for (const [kind, text] of urgentHandoffs) {
+    expect(handoffPlan({ text }, { ...origin, kind }).urgency, text).toBe('now')
+    if (kind !== 'peer') expect(handoffPlan({ text, urgency: 'can_wait' }, { ...origin, kind }).urgency, kind).toBe('now')
+    else expect(handoffPlan({ text: '例行交件，' + text }, { ...origin, kind }).urgency, text).toBe('now')
+  }
 })
