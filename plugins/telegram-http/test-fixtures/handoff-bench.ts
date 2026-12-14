@@ -98,15 +98,28 @@ try {
     return 0
   })
   await scenario('same-key', async () => {
-    for (const source of ['alert', 'trader call', 'own watch']) {
+    for (const source of ['report', 'summary', 'ETA']) {
       await hand('change-12183', source, 'can_wait')
       await drain()
       now += minute
     }
     now += 2 * minute
     await drain()
-    if (M.handoffWakes) assert.match(offers.at(-1).content, /來源：alert、trader call、own watch/)
+    if (M.handoffWakes) assert.match(offers.at(-1).content, /來源：report、summary、ETA/)
     return 0
+  })
+  await scenario('same-key-now', async () => {
+    turn++
+    await hook('UserPromptSubmit', { dids: [] })
+    // All three are waiting at the same boundary. No waiting for more sources.
+    for (const [kind, source] of [['alert', 'alert'], ['peer_call', 'trader call'], ['watch', 'own watch']] as const) {
+      await hand('change-12183', source, undefined, undefined, kind)
+    }
+    const mid = (await hook('PostToolUse', { tool_name: 'Read' })).additionalContext ?? ''
+    for (const source of ['alert', 'trader call', 'own watch']) assert(mid.includes('change-12183 ' + source))
+    if (M.handoffWakes) assert.match(mid, /來源：alert、trader call、own watch/)
+    await report()
+    return 1
   })
   await scenario('stop', async () => {
     turn++

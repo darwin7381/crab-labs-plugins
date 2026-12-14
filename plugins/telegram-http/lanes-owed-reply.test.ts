@@ -560,3 +560,21 @@ test('an already active Stop hook cannot start a Joey report hold', async () => 
   L.mainReplied(null, ++next)
   await hook('Stop', { prompt_id, phase: 'final' })
 })
+
+test('an idle, undelivered routine handoff reports its full queue age only after the fallback bound', async () => {
+  const tok = laneDelivery(peerMessage(String(++next), '收到', { line: 'mail' }))
+  await L.callLaneTool(tok, 'handoff_main', { text: '例行交件 840', urgency: 'can_wait' })
+  const main = E.obsOf(E.get(tok.evId)).find(o => o.kind === 'main')!
+  const first = main.attention!.at
+  expect(main.due_at! - first).toBeGreaterThanOrEqual(600_000)
+  const notices = () => pushes.filter(text => text.includes('例行交件 840'))
+  L.dueTick(main.due_at! - 1)
+  expect(notices()).toHaveLength(0)
+  const now = main.due_at! + 60_000
+  L.dueTick(now)
+  L.dueTick(now + 1)
+  await Bun.sleep(10)
+  expect(notices()).toHaveLength(1)
+  expect(notices()[0]).toContain(`排隊已過 ${Math.floor((now - first) / 60_000)} 分鐘`)
+  await (await bindTurn([tok.evId], true)).end()
+})
