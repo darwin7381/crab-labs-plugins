@@ -2908,6 +2908,52 @@ test('a lane-only 429 lets a real alert probe after 60 s and clears only that la
   expect(d.f.calls.filter(c => c.path === '/v1/messages')).toHaveLength(0)
 }, 20_000)
 
+for (const skew of [-120_000, 120_000]) test('a packed lane retries on its local clock and stays clear after restart, Onsen skew ' + skew, async () => {
+  const d = await daemon({}, 200, (root, f) => {
+    f.advance(skew)
+    return wallFixture(root, 'other-model')
+  })
+  const first = incident(d, '301')
+  await waitFor(() => first.reason === 'usage_limit')
+  const target = first.session_id!
+  const path = join(d.lanes, 'state.json')
+  const state = () => JSON.parse(readFileSync(path, 'utf8'))
+  const refusal = state().lanes[target].last_limit_refusal
+  expect(refusal).toBeGreaterThan(0)
+  first.state = 'cancelled'; d.f.change(first, 'withdrawn')
+  rmSync(join(d.root, 'refuse'))
+  let due = 0
+  await d.restart(() => {
+    const saved = state()
+    // Force the same row cache used on large workspaces. Leave the other refusals intact.
+    for (let n = 1; n <= 255; n++) {
+      const id = 'adam.worker.' + n
+      saved.lanes[id] = { ...saved.lanes[target], kind: 'worker', id, n, thread: id, session_id: randomUUID() }
+    }
+    saved.counters.worker = 255
+    due = Date.now() + 1500
+    saved.lanes[target].last_limit_refusal = due - 60_000
+    writeFileSync(path, JSON.stringify(saved))
+    incident(d, '302')
+  })
+  await waitFor(() => d.f.history.some(h => h.item_id === '302' && h.body.outcome === 'in_session' && h.body.session_id === target))
+  await waitFor(() => d.journal().some(r => r.rec === 'run' && r.lane === target && r.state === 'exited' && r.reason === 'normal'))
+  const leases = d.journal().filter(r => r.rec === 'run' && r.lane === target && r.state === 'leased')
+  expect(leases).toHaveLength(2)
+  expect(Date.parse(leases[1].ts)).toBeGreaterThanOrEqual(due)
+  const check = ({ lanes }: { lanes: Record<string, { last_limit_refusal?: number }> }) => {
+    expect(lanes[target]).not.toHaveProperty('last_limit_refusal')
+    expect(Object.values(lanes).filter(l => l.last_limit_refusal === refusal)).toHaveLength(255)
+  }
+  await waitFor(() => !state().lanes[target].last_limit_refusal)
+  check(state())
+  await d.restart()
+  check(state())
+  const status = await fetch(d.base + '/lanes/status', { headers: { Authorization: 'Bearer test-loopback' } })
+  expect(status.status).toBe(200)
+  check(await status.json())
+}, 15_000)
+
 for (const [reason, outcome, code] of [
   ['cap_turns', 'cut', 0], ['cap_usd', 'cut', 0], ['died', 'cut', 1], ['timeout', 'cut', 0], ['budget', 'cut', 0],
   ['wall:rate_limit', 'usage_limit', 429], ['wall:authentication_failed', 'usage_limit', 401],
