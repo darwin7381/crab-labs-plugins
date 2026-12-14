@@ -258,8 +258,9 @@ test('another Stop hook blocks the turn: a final Stop, then PreToolUse of the sa
   expect(state(id)).toBe('offered')
   const p = P()
   await hook(g, 'UserPromptSubmit', { prompt_id: p, dids: [id] })
-  expect((await hook(g, 'Stop', { prompt_id: p })).block).toContain('eve「Eve 要主線確認週五的報告」')   // 002q: the hand-over's Joey line is owed: held once
-  expect((await hook(g, 'Stop', { prompt_id: p })).block).toBeUndefined()                   // ours holds nothing more
+  expect((await hook(g, 'Stop', { prompt_id: p })).block).toContain('eve「Eve 要主線確認週五的報告」')
+  L.mainReplied(null, 811)
+  expect((await hook(g, 'Stop', { prompt_id: p })).block).toBeUndefined()
   await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
   expect(state(id)).toBe('done'); expect(ob().state).toBe('met'); expect(M().mainPhase()).toBe('idle')
   await hook(g, 'PreToolUse', { prompt_id: p, tool_name: 'mcp__plugin_telegram-http_telegram-http__reply' })   // the other hook blocked: the turn goes on

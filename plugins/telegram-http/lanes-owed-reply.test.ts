@@ -211,17 +211,22 @@ test('a hand-in handed to the main creates no router promise, while the main’s
     expect(await L.callLaneTool(tok, 'handoff_main', { text: '本輪交件備查。' })).toContain('handed to the main')
     const t = await bindTurn([tok.evId])
     expect(sends).toHaveLength(0)
-    expect(E.mainObs(tok.evId)).toEqual([])
+    expect(E.mainObs(tok.evId).map(o => o.kind)).toEqual(['joey'])
+    expect((await t.stop()).block).toContain('回 Joey 一句')
+    expect((await t.stop()).block).toContain('回 Joey 一句')
+    L.mainReplied(null, 22)
     expect((await t.stop()).block).toBeUndefined()
+    await t.end()
+    const nextTurn = await bindTurn([])
     const saved = await L.callMainTool('commitment', { who: 'chiron', what: '交給你覆核結果', by: '16:00Z' }, 'mcp-main')
     const id = saved.match(/id (cm-[\w-]+)/)?.[1]
     expect(id).toBeTruthy()
-    const reason = (await t.stop()).block
+    const reason = (await nextTurn.stop()).block
     expect(reason).toContain('#9301')
     expect(reason).toContain(id!)
     expect(reason).toContain('主線已用 commitment 承諾')
     expect(await L.callMainTool('commitment_done', { commitment_id: id }, 'mcp-main')).toContain('marked done')
-    await t.end()
+    await nextTurn.end()
   } finally { L.__setMeshSend(null) }
 })
 

@@ -1,0 +1,139 @@
+// Run from a connector checkout with Bun. Optionally pass another telegram-http
+// directory to drive exactly the same hooks against the pre-release implementation.
+import assert from 'node:assert/strict'
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
+
+const plugin = resolve(process.argv[2] || join(import.meta.dir, '..'))
+const root = mkdtempSync(join(tmpdir(), 'handoffs-'))
+const sid = randomUUID()
+const realNow = Date.now
+let now = realNow()
+const minute = 60_000
+const offers: any[] = []
+const rows: object[] = []
+const lane = 'adam.reflex.1'
+let number = 0, turn = 0
+try {
+  Object.assign(process.env, { HOME: root, LANES_DIR: root, LANES_MAIN_COMMITMENTS: '0',
+    LANES_TG_PORT: '0', LANES_INBOX_PORT: '0', GENESIS_LANES: '1' })
+  copyFileSync(join(plugin, 'test-fixtures/lab-router.json'), join(root, 'router.json'))
+  writeFileSync(join(root, 'main-expected'), sid)
+  const L = await import(join(plugin, 'lanes.ts')) as typeof import('../lanes.ts')
+  Date.now = () => now
+  L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: 0, log: () => {},
+    notifySession: async (_sid: string, n: any) => { offers.push(n.params); return true },
+    streamOpen: () => true, toolsChanged: () => {}, authOk: () => false, registryNames: () => ['trader'],
+    joeyChatId: () => '1', sendBot: async () => 1 } as any)
+  L.__lanesState().lanes[lane] = { id: lane, kind: 'reflex', n: 1, session_id: 's', thread: 'adam#bench',
+    status: 'running', transcript: join(root, 'lane.jsonl'), runs: 1 } as any
+  const M = L.__main(), E = L.__events()
+  L.__noteMcpPid('fixture', process.pid)
+  const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn, ...args })
+  assert((await hook('SessionStart', { source: 'startup' })).accepted)
+  const pending: string[] = []
+  const hand = async (key: string, source: string, urgency: string, deadline?: string) => {
+    const id = 'ev-' + ++number
+    E.open(id, { class: 'peer', owner: lane, lane, from: 'trader', text: key + ' ' + source, obligations: [] })
+    const result = await L.callLaneTool({ lane, runId: 'run-' + number, evId: id, cls: 'peer', trigger: 'peer', closers: [] } as any,
+      'handoff_main', { text: key + ' ' + source, peer: 'trader', source, key, urgency, deadline })
+    assert.match(result, /handed to the main/)
+    pending.push(id)
+    await M.pump()
+  }
+  let checked = 0, reports = 0, used = 0
+  const report = async () => {
+    const check = await hook('Stop')
+    assert.match(check.block ?? '', /回 Joey 一句/)
+    for (const id of pending) {
+      assert(check.block?.includes('#' + id + ' '), 'Stop missing ' + id)
+      assert(E.mainObs(id).some(o => o.kind === 'joey'))
+    }
+    checked += pending.length
+    L.mainReplied(null, ++reports)
+    for (const id of pending.splice(0)) assert.equal(E.mainObs(id).length, 0)
+    assert.equal((await hook('Stop')).block, undefined)
+    await hook('Stop', { phase: 'final' })
+  }
+  const drain = async () => {
+    await M.pump()
+    if (offers.length === used) return
+    const offer = offers[used++]
+    assert.match(offer.content, /處理完由你回報 Joey 一次/)
+    turn++
+    await hook('UserPromptSubmit', { dids: offer.meta.did.split(',') })
+    await report()
+  }
+  const scenario = async (name: string, work: () => Promise<number>) => {
+    now += 65 * minute
+    const before = [offers.length, checked, reports]
+    const midturn = await work()
+    assert.equal(pending.length, 0)
+    rows.push({ name, wakes: offers.length - before[0]!, midturn, checked: checked - before[1]!, reports: reports - before[2]! })
+  }
+  await scenario('routine', async () => {
+    for (let i = 0; i < 10; i++) {
+      await hand('delivery-' + i, '例行交件', 'can_wait')
+      await drain()
+      now += minute / 2
+    }
+    await drain()
+    return 0
+  })
+  await scenario('same-key', async () => {
+    for (const source of ['alert', 'trader call', 'own watch']) {
+      await hand('change-12183', source, 'can_wait')
+      await drain()
+      now += minute
+    }
+    now += 2 * minute
+    await drain()
+    if (M.handoffWakes) assert.match(offers.at(-1).content, /來源：alert、trader call、own watch/)
+    return 0
+  })
+  await scenario('stop', async () => {
+    turn++
+    await hook('UserPromptSubmit', { dids: [] })
+    await hand('STOP', 'urgent stop', 'now')
+    const mid = await hook('PostToolUse', { tool_name: 'Read' })
+    assert.match(mid.additionalContext ?? '', /STOP urgent stop/)
+    await report()
+    return 1
+  })
+  if (M.handoffWakes) {
+    // One prior reply cannot pay for a later handoff. Even an expired idle timer
+    // does not expose a routine result in the middle of the turn.
+    turn++
+    await hook('UserPromptSubmit', { dids: [] })
+    L.mainReplied(null, 900)
+    await hand('routine-hidden', '例行交件', 'can_wait')
+    await hand('near', '快到期', 'can_wait', new Date(now + 70 * minute).toISOString())
+    now += 11 * minute
+    const mid = (await hook('PostToolUse', { tool_name: 'Read' })).additionalContext ?? ''
+    assert.match(mid, /near 快到期/)
+    assert(!mid.includes('routine-hidden'))
+    assert.match((await hook('Stop')).block ?? '', /routine-hidden/)
+    await report()
+    // Three real wakes switch on the longer delay. A new stop is still immediate.
+    for (let i = 0; i < 3; i++) { await hand('bad-' + i, 'failure', 'now'); await drain() }
+    assert.equal(M.handoffWakes().last_10m, 3)
+    await hand('later', 'routine', 'can_wait')
+    now += 5 * minute
+    await M.pump()
+    assert.equal(offers.length, used)
+    await hand('immediate', 'stop', 'now')
+    assert.equal(offers.length, used + 1)
+    assert(!offers.at(-1).content.includes('later routine'))
+    turn++
+    await hook('UserPromptSubmit', { dids: [offers[used++].meta.did] })
+    assert.match((await hook('Stop')).block ?? '', /later routine/)
+    await report()
+    assert.equal(M.handoffWakes().last_10m, 4)
+  }
+  console.log(JSON.stringify(rows))
+} finally {
+  Date.now = realNow
+  rmSync(root, { recursive: true, force: true })
+}

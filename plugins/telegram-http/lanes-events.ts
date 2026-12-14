@@ -16,13 +16,14 @@
  * still open. The router (lanes.ts) picks the tier and format from class × obligation × outcome. One sweep acts on obligations past their due time.
  * closed = nothing is owed (open, requested, or a Joey line / peer answer handed to the main). One writer: the tg daemon. Every transition is a journal line (rec event).
  */
+import type { Handoff } from './lanes-attention.ts'
 import type { Journal, Row } from './lanes-state.ts'
 
 export type EvClass = 'scheduled' | 'followup' | 'peer' | 'joey' | 'alert' | 'critical'
 export type ObKind = 'joey' | 'main' | 'peer' | 'receipt'
 export type Outcome = 'normal' | 'changed' | 'failed'
 export type ObState = 'open' | 'requested' | 'met' | 'handed' | 'dropped' | 'merged' | 'waived'
-export type Ob = { id: string; kind: ObKind; level: string; state: ObState; by?: string; owner?: string
+export type Ob = { attention?: Handoff; id: string; kind: ObKind; level: string; state: ObState; by?: string; owner?: string
   self?: import('./onsen-item-writes.ts').ItemWrite
   local_reminder?: true
   reminder_revision?: number
@@ -49,7 +50,7 @@ export function matterKey(service: unknown, check: unknown): string | undefined 
   return n(service) ? `${n(service)}/${n(check)}` : undefined
 }
 export type Verdict = { ok: boolean; why?: string; ob?: Ob; raised?: boolean; event?: Row }
-export type HandOver = { handoff: string; by: string; what?: string; due_at?: number; cls?: string
+export type HandOver = { attention?: Handoff; handoff: string; by: string; what?: string; due_at?: number; cls?: string
   /** 002w (B, gap 9): the due time a peer's answer handed to the main gets (like an answer the router promised: the due sweep tells Joey once) */
   answer_due?: number
   /** 002y (X-3): the lane hands the peer's REQUEST itself to the main (handoff_main): the answer is the main's whatever the lane already sent. A reply of
@@ -228,6 +229,7 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
     if (open) return open
     const ob: Ob = { id: h.handoff, kind: 'main', level: 'handed', state: 'open', by: h.by, owner: 'main', handoff: h.handoff, at: new Date().toISOString(),
       ...(h.what != null ? { what: h.what } : {}), ...(h.due_at != null ? { due_at: h.due_at } : {}), ...(h.cls ? { cls: h.cls } : {}),
+      ...(h.attention && { attention: h.attention }),
       ...(h.defer ? { defer: true } : {}), ...(h.card ? { card: true } : {}) }
     // 002y (X-3, 002w r1 B09): the peer's request handed over AFTER the lane's own reply met its answer left the main owing nothing and the peer never told
     // when the main would answer (the order of the two calls decided it). Handing the request over makes the answer owed again, as the main's: the
@@ -240,7 +242,10 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
       o.state = 'handed'; delete o.prev
       if (o.kind === 'peer' && o.level === 'answer' && h.answer_due != null && o.due_at == null) { o.due_at = h.answer_due; o.what ??= String(e.text ?? '').slice(0, 160) }   // 002w (B)
     }
-    if (e.peer_reply !== 'none' && !obs.some(o => o.kind === 'joey')) obs.push({ id: obId('joey'), kind: 'joey', level: 'line', state: 'handed', by: h.by })
+    // A peer waiver or the lane's own earlier line cannot satisfy the main's report after handoff_main.
+    if (h.request ? !obs.some(o => o.kind === 'joey' && o.state === 'handed')
+      : e.peer_reply !== 'none' && !obs.some(o => o.kind === 'joey'))
+      obs.push({ id: obId('joey'), kind: 'joey', level: 'line', state: 'handed', by: h.by })
     obs.push(ob)
     write(e, obs, { tool: h.by, refused: null })
     return ob
