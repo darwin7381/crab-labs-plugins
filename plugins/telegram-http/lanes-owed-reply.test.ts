@@ -275,6 +275,34 @@ test('restart waives a previously promised hand-in and preserves a question beyo
   } finally { process.env.LANES_DIR = dir }
 })
 
+test('a verified thread answer restored at startup consumes the request and retains the Joey report', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'owed-thread-'))
+  const thread = 'adam#t-a113'
+  writeFileSync(join(root, 'state.json'), JSON.stringify({
+    outbound: { '9503': { owner: 'main', peer: 'chiron', thread, awaiting: true } },
+  }))
+  const j = new Journal(join(root, 'lanes', 'state.jsonl'))
+  const old = createEvents(j)
+  for (const [id, text] of [['9504', '價格 1200。'], ['9505', '已停損 2 BTC，實盤虧損 3%']] as const) {
+    const ev = peerMessage(id, text, { thread })
+    j.write('run', 'run-' + id, 'exited', { event: ev.id, ev })
+    old.open(ev.id, { class: 'peer', from: ev.from, owner: 'main', thread, text, obligations: [
+      { kind: 'peer', level: 'answer', owner: 'main', to: ev.from, req: id },
+      { kind: 'joey', level: 'line', state: 'handed' },
+    ] })
+  }
+  const restarted = await import('./lanes.ts?owed-thread') as typeof L
+  process.env.LANES_DIR = root
+  try {
+    restarted.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: 0,
+      registryNames: () => ['chiron'], log: () => {} } as any)
+    const records = restarted.__events()
+    expect(records.mainObs('mesh-9504').map(o => o.kind)).toEqual(['joey'])
+    expect(records.mainObs('mesh-9505').map(o => o.kind)).toEqual(['peer', 'joey'])
+    expect(restarted.__lanesState().outbound['9503']?.answer).toBe('mesh-9504')
+  } finally { process.env.LANES_DIR = dir }
+})
+
 test('mailbox_reply settles only the original letter on delivery, even when two from Chiron share the turn', async () => {
   const one = letter(), two = letter(), t = await turn(one, two)
   expect((await mailbox(one, false)('mailbox_reply', { body: '尚未送達' })).isError).toBe(true)

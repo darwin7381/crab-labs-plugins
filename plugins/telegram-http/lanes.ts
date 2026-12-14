@@ -1977,6 +1977,12 @@ function answeredRequest(ev: InEvent): OutboundCall | undefined {
   return thread ? Object.values(S.outbound).find(o => o.thread === thread && ours(o)) : undefined
 }
 
+function consumeRequest(request: OutboundCall | undefined, ev: InEvent): void {
+  if (!request || request.answer) return
+  request.answer = peerMail(ev) ? mailReceiptId(ev) : ev.id
+  saveState()
+}
+
 function inboundPeerReply(ev: InEvent) {
   const request = answeredRequest(ev)
   const text = ev.text ?? String((ev.notif?.params as { content?: unknown })?.content ?? '')
@@ -6895,10 +6901,7 @@ function recordInbound(ev: InEvent, o: { owner: string; lane?: string | null; th
   const { reply, request } = cls === 'peer' && !ev.wake && isPeerEvent(ev) ? inboundPeerReply(ev) : {}
   // Consume even a thread-only match when we accept the event. Later traffic on
   // the thread is independent. Retries of this same receipt are still answers.
-  if (request && !request.answer && o.owner !== 'router') {
-    request.answer = peerMail(ev) ? mailReceiptId(ev) : ev.id
-    saveState()
-  }
+  if (o.owner !== 'router') consumeRequest(request, ev)
   const obs = o.obligations ?? []
   return events.open(ev.id, { class: cls, owner: o.owner, lane: o.lane ?? null, thread: o.thread ?? null, from: ev.from, text: ev.text,
     obligations: reply === 'none' ? obs.filter(x => x.kind !== 'peer' || x.level !== 'answer')
@@ -6944,8 +6947,10 @@ function restorePeerReplies(): void {
     const ev = runs.get(e.id)
     // The 300-character preview can cut off a question. Missing evidence preserves the open answer.
     if (!ev && !p?.content && String(e.text ?? '').length >= 300) continue
-    const { reply, request } = inboundPeerReply(ev ?? { id: e.id, source: 'mesh', from: e.from, text: p?.content ?? e.text ?? '',
-      meta: p?.meta ?? {}, verified: p?.meta?.verified === 'true', line: p?.meta?.line, onsen_items: e.onsen_items, notif: { method: '', params: {} } })
+    const source: InEvent = ev ?? { id: e.id, source: 'mesh', from: e.from, text: p?.content ?? e.text ?? '',
+      meta: p?.meta ?? {}, verified: p?.meta?.verified === 'true', line: p?.meta?.line, thread: e.thread, onsen_items: e.onsen_items, notif: { method: '', params: {} } }
+    const { reply, request } = inboundPeerReply(source)
+    consumeRequest(request, source)
     if (reply === 'none') events.set(e.id, o => (o.state === 'open' || o.state === 'handed') && !o.failed &&
       ((o.kind === 'peer' && o.level === 'answer') || (!request && o.kind === 'joey' && o.level === 'line')), { state: 'waived', by: 'peer notice' }, { peer_reply: reply })
     else events.note(e.id, { peer_reply: reply })
