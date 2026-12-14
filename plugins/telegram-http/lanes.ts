@@ -69,7 +69,7 @@ import { asksForNoReply, asksForResponse, peerReply, replyReason, shortAcknowled
 import { FLEET_TOOLS, PEER_GUARD, MAIL_KEY, mailKeyError, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, isReplyRef, type CallReply, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
-import { canWait, handoffPlan, idleDelay, wakeLine, type Handoff } from './lanes-attention.ts'
+import { busyLimitReached, canWait, handoffPlan, idleDelay, waitForStop, wakeLine, type Handoff } from './lanes-attention.ts'
 import { createHash, randomBytes, randomUUID } from 'crypto'
 import {
   appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync,
@@ -333,7 +333,7 @@ const shortId = () => randomBytes(3).toString('hex')
 
 const takingItems = () => takeModeActive(itemReceiver?.mode)
 // Only pull delivery uses periodic redispatch, deadline nudges and flood summaries. A take member's followup and due ticks
-// handle local reminders only (rejected writes and unsent Joey reports after Stop).
+// handle local reminders only (rejected writes, queued handoffs and unsent Joey reports after Stop).
 const modeTimers: Array<ReturnType<typeof setTimeout>> = []
 export function deliveryModeChanged(): void {
   if (D?.role !== 'tg' || !S) return
@@ -7485,10 +7485,11 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
 function mainOnIt(e: Row, o: Ob, now: number): 'turn' | 'stop' | 'replied' | null {
   const g = main?.currentGen(), it = o.item ? journal?.get('msg', String(o.item)) : undefined
   if (g && it && it.gen === g.id && (it.state === 'offered' || it.state === 'bound')) return 'turn'
-  // The busy limit opens the next tool boundary. The sweep can run before
-  // that boundary and must not race delivery with a late-work push.
-  if (g && it?.state === 'queued' && canWait(it.attention, now) &&
-      (g.state === 'in_turn' || main.waitingForBatch(it, now))) return 'stop'
+  // A single tool can span the whole wait. Stop suppresses the notice only
+  // while the next tool boundary would also leave this work queued.
+  if (g && it?.state === 'queued' &&
+      (g.state === 'in_turn' ? waitForStop(it.attention, now) : main.waitingForBatch(it, now))) return 'stop'
+  if (g?.state === 'in_turn' && !it && waitForStop(o.attention, now)) return 'stop' // awaiting reassignment
   const since = String(o.at ?? '')
   return ((e.main_sends ?? []) as Array<{ to?: string; at?: string }>).some(s => s?.to === 'joey' && (!since || String(s.at ?? '') >= since)) ? 'replied' : null
 }
@@ -7525,19 +7526,24 @@ function mainDownMs(from: number, now: number): number {
 export const __mainDown = (): { since: number | null; spans: Array<[number, number]> } => mainDown          // tests only
 export function dueTick(now = Date.now()): void {
   if (!events || !S || itemReceiver?.mode.checking) return
-  // Onsen owns Item deadlines. A missing report after a completed turn is local.
+  // Onsen owns Item deadlines. Only this daemon knows how long a handoff
+  // has been waiting inside a tool call, or that a Stop left a report unpaid.
   const take = takingItems()
   if (!take) try { batchTick(now) } catch (e) { D.log('warn', `lanes: batch wake sweep: ${e}`) }   // WO-137 甲: the batch wake of cards that can wait
   const down = noteMainDown(now)                                         // WO-201 (point 5)
-  for (const { e, o } of events.due(now)) {
-    if (o.self || take && !o.local_reminder) continue
+  const busy = main?.currentGen()?.state === 'in_turn'
+  // An idle batch plus fallback can be 20 minutes. Keep that clock intact
+  // for idle mains, including when reading a journal from an earlier build.
+  const expired = (o: Ob) => busy && o.kind === 'main' && busyLimitReached(o.attention, now)
+  for (const { e, o } of events.due(now, expired)) {
+    if (o.self || take && !o.local_reminder && !(busy && o.kind === 'main' && o.attention)) continue
     if (o.kind === 'main') {                                             // 1.38.2: the main is on it (mainOnIt): no push now
       const why = mainOnIt(e, o, now)
       if (why) { if (!heldDue.has(o.id)) { heldDue.add(o.id); if (heldDue.size > 1000) heldDue.clear(); logos('lane.handoff_due_held', { event: e.id, handoff: o.handoff ?? o.id, why }) } continue }
       // WO-201 (point 5): the main cannot act (walled, offline): no handoff-due / card-due push now; after it can, the clock goes on without that time
       const from = Date.parse(String(o.woke === 'due' ? o.woke_at ?? '' : (o as Ob & { at?: string }).at ?? '')) || (o.due_at! - HANDOFF_DUE_MS())
       const paused = down ? 0 : mainDownMs(from, now)
-      if (down || now < o.due_at! + paused) {
+      if (down || (!expired(o) && now < o.due_at! + paused)) {
         const k = `${o.id}:${down ? 'down' : 'paused'}`
         if (!heldDue.has(k)) { heldDue.add(k); if (heldDue.size > 1000) heldDue.clear(); logos('lane.handoff_due_held', { event: e.id, handoff: o.handoff ?? o.id, why: down ? 'main_cannot_act' : 'paused', ...(down ? {} : { due_at: o.due_at! + paused }) }) }
         continue

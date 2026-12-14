@@ -297,10 +297,11 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
   /** one more entry of a list field of the record (proposals, promised, main_sends) */
   function push(id: string, key: string, item: unknown, byMain = false): void { const e = get(id); if (e) write(e, obsOf(e), { [key]: [...((e[key] as unknown[]) ?? []), item], ...(byMain ? { main_seen: e.version + 1 } : {}) }) }
   /** obligations past their due time, not met, not acted on yet. A ring is Joey's, not the lane's: handing the event to the main does not take it away. */
-  function due(now: number): Array<{ e: Row; o: Ob }> {
+  function due(now: number, dueEarly?: (o: Ob) => boolean): Array<{ e: Row; o: Ob }> {
     const out: Array<{ e: Row; o: Ob }> = []
     for (const e of J.rows('event', r => r.state === 'open')) for (const o of (e.obligations ?? []) as Ob[]) {
-      if (!(o.state === 'open' || (o.state === 'handed' && (o.ring || o.kind === 'peer' || o.local_reminder))) || o.due_at == null || now < o.due_at) continue   // 002w (B): a handed answer
+      if (!(o.state === 'open' || (o.state === 'handed' && (o.ring || o.kind === 'peer' || o.local_reminder))) || o.due_at == null) continue   // 002w (B): a handed answer
+      if (now < o.due_at && !dueEarly?.(o)) continue
       if (o.ring ? o.rang : o.told) continue
       out.push({ e, o })
     }

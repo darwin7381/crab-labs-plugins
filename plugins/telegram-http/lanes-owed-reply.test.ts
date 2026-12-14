@@ -22,7 +22,9 @@ const L = await import('./lanes.ts?owed-reply') as typeof import('./lanes.ts')
 const sid = randomUUID(), pid = process.pid
 const pushes: string[] = []
 let deliveryFails = false
+let mainState: string | undefined
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
+  mainStatus: () => mainState ? { state: mainState } : null,
   authOk: (v: string) => v === 'Bearer test', registryNames: () => ['chiron', 'sonn', 'sandwich-master', 'sandwich-duke', 'atlas'],
   notifySession: async () => true, streamOpen: () => true, toolsChanged: () => {}, sendBot: async (_chat: string, text: string) => {
     if (deliveryFails) throw Error('Telegram unavailable')
@@ -567,7 +569,60 @@ test('a pull lane hands Joey’s Telegram acknowledgement to the next tool bound
   await hook('Stop', { prompt_id, phase: 'final' })
 })
 
-test('an explicit wait expires at the next tool boundary without pulling younger work or sending a false notice', async () => {
+for (const mode of ['pull', 'take']) test(`one 40-minute tool call gives Joey one notice at minute 15 and still owes the report (${mode})`, async () => {
+  const prompt_id = randomUUID()
+  const clock = Date.now
+  const start = clock()
+  let now = start
+  const text = '例行結果：API 回 500 ' + mode
+  const notices = () => pushes.filter(s => s.includes(text))
+  const ref = { kind: 'schedule', from: 'scheduler', onsen_item_id: String(++next), onsen_version: 1 }
+  const ev = peerMessage(String(++next), 'scheduled', { from: ref.from, trigger: 'scheduled', item_kind: 'scheduled',
+    ...(mode === 'take' && { onsen_items: [ref] }) })
+  await hook('UserPromptSubmit', { prompt_id, dids: [] })
+  try {
+    Date.now = () => now
+    if (mode === 'take') {
+      mainState = 'busy'
+      L.useItemReceiver({ mode: { active: true, canReceive: true }, bind() {}, report() {},
+        claims: { owns: () => true, callsInTurn: () => [], handbackInTurn: () => false, checkMainCall: () => 'open',
+          inSession: () => false, contextPrefix: () => '', blocked: () => false, continued() {}, finalStop() {} },
+        receive: async () => ({ given: new Set([ref.onsen_item_id]) }),
+      } as any)
+    }
+    const tok = laneDelivery(ev)
+    await L.callLaneTool(tok, 'handoff_main', { text, urgency: 'can_wait' })
+    if (mode === 'take') {
+      L.toMainForm({ ...ev, text, notif: { ...ev.notif, params: { content: text, meta: ev.meta } },
+        onsen_items: [{ ...ref, main: true, onsen_version: 2, reason: 'reassigned' }] })
+      // The persisted fallback can include a 15-minute idle batch plus 5 minutes.
+      E.set(tok.evId, o => o.kind === 'main', { due_at: start + 20 * 60_000 })
+    }
+    const queued = () => L.__main().items(r => r.event === tok.evId && r.state === 'queued')
+    expect(queued()[0]?.attention.urgency).toBe('can_wait')
+    const tick = (ms: number) => { now = start + ms; L.dueTick(now) }
+    tick(10 * 60_000)
+    tick(15 * 60_000 - 1)
+    expect(notices()).toHaveLength(0)
+    tick(15 * 60_000)
+    expect(notices()).toHaveLength(1)
+    expect(notices()[0]).toContain('排隊已過 15 分鐘')
+    tick(40 * 60_000)
+    expect(notices()).toHaveLength(1)
+    expect(queued()).toHaveLength(1)
+    expect((await hook('PostToolUse', { prompt_id, tool_name: 'Agent' })).additionalContext).toContain(text)
+    expect((await hook('Stop', { prompt_id })).block).toContain('回 Joey 一句')
+    L.mainReplied(null, ++next)
+    expect(E.mainObs(tok.evId)).toHaveLength(0)
+  } finally {
+    Date.now = clock
+    mainState = undefined
+    L.useItemReceiver(undefined)
+    await hook('Stop', { prompt_id, phase: 'final' })
+  }
+})
+
+test('an expired wait bound before the sweep avoids a notice and leaves younger work for Stop', async () => {
   const prompt_id = randomUUID()
   await hook('UserPromptSubmit', { prompt_id, dids: [] })
   const clock = Date.now
@@ -585,8 +640,8 @@ test('an explicit wait expires at the next tool boundary without pulling younger
     expect(await tool()).not.toContain('first.csv')
     await hand('報表已交付：/tmp/second.csv')
     now += 30_000
-    L.dueTick(now)
     const mid = await tool()
+    L.dueTick(now)
     expect(mid).toContain('first.csv')
     expect(mid).not.toContain('second.csv')
     expect(pushes.length).toBe(before)

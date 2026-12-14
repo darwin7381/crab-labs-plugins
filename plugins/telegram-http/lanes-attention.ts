@@ -132,8 +132,12 @@ export function canWait(h?: Handoff, now = Date.now()): boolean {
 
 // Keep the busy limit independent of idle eligibility so an expired idle
 // batch can still deliver all its younger routine riders together.
+export function busyLimitReached(h: Handoff | undefined, now: number): boolean {
+  return h?.urgency === 'can_wait' && now - h.at >= BUSY_LIMIT
+}
+
 export function waitForStop(h?: Handoff, now = Date.now()): boolean {
-  return !!h && canWait(h, now) && now - h.at < BUSY_LIMIT
+  return canWait(h, now) && !busyLimitReached(h, now)
 }
 
 export function sameMatter(a?: Handoff, b?: Handoff): boolean {
