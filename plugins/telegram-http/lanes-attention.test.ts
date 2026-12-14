@@ -9,6 +9,7 @@ test('main offers, tool boundaries and actual Stop report checks for routine, mu
   expect(result.exitCode, result.stderr.toString()).toBe(0)
   expect(JSON.parse(result.stdout.toString())).toEqual([
     { name: 'routine', wakes: 1, midturn: 0, checked: 10, reports: 1 },
+    { name: 'routine-omitted', wakes: 1, midturn: 0, checked: 10, reports: 1 },
     { name: 'same-key', wakes: 1, midturn: 0, checked: 3, reports: 1 },
     { name: 'stop', wakes: 0, midturn: 1, checked: 1, reports: 1 },
   ])
@@ -44,4 +45,23 @@ test('clock and rolling windows cross an hour, survive wire negotiation and rend
   const raw = { agent: 'adam', observation: data }
   expect(memberLine(memberView(raw, now, false), now)).toContain('交接喚醒主線 本小時 1 次，近 10 分鐘 3 次')
   expect(memberView(raw, now, false, true).handoff_wakes).toBeUndefined()
+})
+
+test('lanes classify omitted urgency, preserving explicit choices and older clients', () => {
+  const at = Date.parse('2026-12-14T08:00:00Z')
+  const source = { source: 'call', peer: 'trader', key: 'a' }
+  const infer = (text: string, kind = 'peer_call') => handoffPlan({ text }, { ...source, kind }, at)
+  for (const text of ['報表已交件', '時間確認 16:30', 'routine result', 'no failures, 0 errors', '沒人在等，沒有失敗', '週報請主線決定']) {
+    expect(infer(text).urgency).toBe('can_wait')
+  }
+  for (const text of ['備份失敗', '緊急停止', '實盤下單', 'Joey 在等', 'A customer is waiting', 'real money', '主線請在 30 分鐘內決定']) {
+    expect(infer(text).urgency).toBe('now')
+  }
+  expect(infer('請接手', 'stop').urgency).toBe('now')
+  expect(handoffPlan({ text: '結果' }, { ...source, failed: true }, at).urgency).toBe('now')
+  expect(handoffPlan({ text: '決定', deadline: '2026-12-14T09:00Z' }, source, at).urgency).toBe('now')
+  expect(handoffPlan({ text: '決定', deadline: '2026-12-14T09:01Z' }, source, at).urgency).toBe('can_wait')
+  expect(handoffPlan({ text: '交件', urgency: 'now' }, source, at).urgency).toBe('now')
+  expect(handoffPlan({}, source, at).urgency).toBe('now')
+  expect(canWait(undefined, at)).toBe(false)
 })

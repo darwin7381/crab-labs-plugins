@@ -1,6 +1,6 @@
 # How a lane hands work to the main
 
-A lane calls `handoff_main` with the facts, the outstanding action and the urgency it chose. The lane leaves the report to the main. Every delivery still says **處理完由你回報 Joey 一次**. Stop keeps asking until the main sends Joey a reply after delivery. One reply can cover all the handoffs in that turn. Sending an earlier reply or receiving a peer's informational answer does not pay for a later handoff.
+A lane calls `handoff_main` with the facts, the outstanding action and an optional urgency. The lane leaves the report to the main. Every delivery still says **處理完由你回報 Joey 一次**. Stop keeps asking until the main sends Joey a reply after delivery. One reply can cover all the handoffs in that turn. Sending an earlier reply or receiving a peer's informational answer does not pay for a later handoff.
 
 ## When the main receives it
 
@@ -9,7 +9,7 @@ A lane calls `handoff_main` with the facts, the outstanding action and the urgen
 | `now` | A decision due within an hour, a failure, a stop, real money or a person waiting | Next available tool or Stop boundary | Offer immediately |
 | `can_wait` | A delivery, a confirmed time or a routine result | Stop, even if the idle timer has expired | Offer the waiting batch after 5 minutes, or 15 when wakes are frequent |
 
-Set `deadline` to an ISO timestamp with its time zone when the lane knows a due time. The earlier of the lane's deadline and the underlying work's deadline wins. With 60 minutes or less remaining, the next delivery check treats the handoff as `now`. A letter's automatically computed read time has served its purpose once the lane has read it. Older callers that omit `urgency` retain immediate delivery.
+Set `deadline` to an ISO timestamp with its time zone when the lane knows a due time. The earlier of the lane's deadline and the underlying work's deadline wins. With 60 minutes or less remaining, the next delivery check treats the handoff as `now`. A letter's automatically computed read time has served its purpose once the lane has read it. When a lane omits `urgency`, the connector checks the event kind and failed outcome, human waiter, deadline and the lane's text for a failure, stop, real money or somebody waiting. It also reads decision deadlines in the text. Routine results, deliveries and time confirmations default to `can_wait`. State unusual urgency explicitly. Legacy hooks without handoff facts still deliver immediately.
 
 The oldest eligible routine handoff opens the idle batch. Its clock starts at handoff, so later arrivals do not reset it. A new unrelated message cannot pull a routine result into a tool response. An urgent delivery can include the waiting evidence for the same matter in its idle offer.
 
@@ -36,11 +36,12 @@ bun --no-env-file test-fixtures/handoff-bench.ts /path/to/7cb836c/plugins/telegr
 bun --no-env-file test-fixtures/handoff-bench.ts
 ```
 
-The fixture advances a test clock and drives the lane tool, session offers, tool hooks, Stop and the reply receipt. For each batch it verifies the individual obligations before replying, then checks that the reply clears them. All 14 source events reached the report check in both runs.
+The fixture advances a test clock and drives the lane tool, session offers, tool hooks, Stop and the reply receipt. For each batch it verifies the individual obligations before replying, then checks that the reply clears them. All 24 source events reached the report check in both runs.
 
 | Input | Idle wakes, 1.59.56 → 1.59.57 | Mid-turn deliveries | Source events checked | Report replies, before → after |
 | --- | ---: | ---: | ---: | ---: |
 | Ten different deliveries, 30 seconds apart | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
+| Ten more deliveries, omitting `urgency` | 10 → 1 | 0 → 0 | 10 → 10 | 10 → 1 |
 | One key change via alert, trader call and own watch, one minute apart | 3 → 1 | 0 → 0 | 3 → 3 | 3 → 1 |
 | Urgent stop during a tool call | 0 → 0 | 1 → 1 | 1 → 1 | 1 → 1 |
 

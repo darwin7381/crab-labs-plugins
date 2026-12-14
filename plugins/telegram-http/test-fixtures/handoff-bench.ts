@@ -34,11 +34,11 @@ try {
   const hook = (event: string, args: object = {}) => L.__mainEvent({ event, session_id: sid, pid: process.pid, prompt_id: 'p' + turn, ...args })
   assert((await hook('SessionStart', { source: 'startup' })).accepted)
   const pending: string[] = []
-  const hand = async (key: string, source: string, urgency: string, deadline?: string) => {
+  const hand = async (key: string, source: string, urgency?: string, deadline?: string) => {
     const id = 'ev-' + ++number
     E.open(id, { class: 'peer', owner: lane, lane, from: 'trader', text: key + ' ' + source, obligations: [] })
     const result = await L.callLaneTool({ lane, runId: 'run-' + number, evId: id, cls: 'peer', trigger: 'peer', closers: [] } as any,
-      'handoff_main', { text: key + ' ' + source, peer: 'trader', source, key, urgency, deadline })
+      'handoff_main', { text: key + ' ' + source, peer: 'trader', source, key, ...(urgency && { urgency }), deadline })
     assert.match(result, /handed to the main/)
     pending.push(id)
     await M.pump()
@@ -86,6 +86,15 @@ try {
     await drain()
     return 0
   })
+  await scenario('routine-omitted', async () => {
+    for (let i = 0; i < 10; i++) {
+      await hand('delivery-' + i, '例行交件')
+      await drain()
+      now += minute / 2
+    }
+    await drain()
+    return 0
+  })
   await scenario('same-key', async () => {
     for (const source of ['alert', 'trader call', 'own watch']) {
       await hand('change-12183', source, 'can_wait')
@@ -100,7 +109,7 @@ try {
   await scenario('stop', async () => {
     turn++
     await hook('UserPromptSubmit', { dids: [] })
-    await hand('STOP', 'urgent stop', 'now')
+    await hand('STOP', 'urgent stop')
     const mid = await hook('PostToolUse', { tool_name: 'Read' })
     assert.match(mid.additionalContext ?? '', /STOP urgent stop/)
     await report()

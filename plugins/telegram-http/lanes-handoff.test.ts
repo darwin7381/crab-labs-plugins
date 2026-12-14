@@ -183,7 +183,7 @@ test('WO-227 #2: Kairos 34628 table fits the handoff and survives the 600-charac
   const tok = { ...run('peer'), evId: 'mesh-34628' }
   __events().open(tok.evId, { owner: tok.lane, lane: tok.lane, class: 'peer', from: 'kairos', text: '交件', obligations: [{ kind: 'joey', level: 'line' }] })
   const table = ('欄'.repeat(999) + '🟢\n| 最後一列 | 34437 |').padEnd(3800, '完')
-  await callLaneTool(tok, 'handoff_main', { text: table })
+  await callLaneTool(tok, 'handoff_main', { urgency: 'now', text: table })
   const row = ledgerRows().find(r => r.kind === 'escalation' && r.event === tok.evId)
   const hid = row.refs.handoff
   const item = __main().items(r => r.event === tok.evId && r.kind === 'handoff')[0]

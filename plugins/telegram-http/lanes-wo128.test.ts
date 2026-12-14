@@ -402,7 +402,7 @@ test('WO-128: the mail lane\'s card that can wait needs no hand-over (the lane s
   const w3 = await start(reminder())
   await call(w3, 'mailbox_open', { id: 8825 })
   await call(w3, 'mailbox_card', { id: 8825, card: { decide: '8825 要不要答應', recommend: '答應' } })
-  expect(await call(w3, 'handoff_main', { text: '#8825 寄件人說今天中午前要答覆' })).toContain('it is woken now')
+  expect(await call(w3, 'handoff_main', { urgency: 'now', text: '#8825 寄件人說今天中午前要答覆' })).toContain('it is woken now')
   expect(ob(w3.id, 'main')).toMatchObject({ state: 'open', defer: true, woke: 'urgent' })
   await call(w3, 'receipt', { outcome: 'done', happened: '1 封', did: '附卡、交主線', promised: '無', needs_main: '#8825' })
   await end(w3)

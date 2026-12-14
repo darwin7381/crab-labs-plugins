@@ -7547,7 +7547,7 @@ export const LANE_TOOLS = [
   WATCH_TOOL,
   MESSAGE_TOOL,
   CHAT_HISTORY_TOOL,   // Onsen (WO-139): the conversation's history, read only (D.chatHistory)
-  { name: 'handoff_main', description: 'Hand this work to the main session (a promise on behalf of the agent, an irreversible action, something that needs the main\'s context or tools). Choose urgency for this handoff. The main takes over and reports to Joey. Do NOT notify Joey about it yourself.',
+  { name: 'handoff_main', description: 'Hand this work to the main session (a promise on behalf of the agent, an irreversible action, something that needs the main\'s context or tools). You may override the urgency inferred from the handoff and its deadline. The main takes over and reports to Joey. Do NOT notify Joey about it yourself.',
     inputSchema: { type: 'object', properties: {
       text: { type: 'string', description: 'everything the main needs: who asked what (ids, exact text), what you found, what is left to do' },
       urgency: { type: 'string', enum: ['now', 'can_wait'], description: 'now for a decision by Joey or main due within an hour, a failure, stop, real money or someone waiting. can_wait for deliveries, time confirmations and routine results.' },
@@ -8397,6 +8397,9 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const mail = incoming?.mail_id ?? ref?.mail_id ?? tok.decision?.mail_id
       const ticket = incoming?.refs?.ticket
       const attention = handoffPlan(a, {
+        kind: tok.critical || event?.class === 'critical' ? 'critical' : incoming?.item_kind || ref?.kind || tok.trigger,
+        failed: event?.outcome === 'failed',
+        waiting: ref?.waiter === 'joey' || (ref?.from_kind === 'human' && ref?.waiter === ref.from),
         peer: incoming?.mail_from || event?.from || D.agent,
         key: ticket ? 'ticket:' + ticket : mail ? 'mail:' + mail : incoming?.refs?.incident ||
           incoming?.incident_key || event?.thread || incoming?.refs?.thread || lane.thread || ref?.onsen_item_id || tok.evId,
