@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { handoffPlan, sameMatter, wakeCounts, canWait, idleDelay } from './lanes-attention.ts'
-import { urgentHandoffs } from './test-fixtures/handoff-cases.ts'
+import { urgentDespiteWait, urgentHandoffs } from './test-fixtures/handoff-cases.ts'
 import { memberView, memberLine } from './watch-view.ts'
 import { ObservationAccepts } from './onsen-accepts.ts'
 
@@ -79,5 +79,45 @@ test('omitted urgency only defers recognized routine work, calls and alerts alwa
     expect(handoffPlan({ text }, { ...origin, kind }).urgency, text).toBe('now')
     if (kind !== 'peer') expect(handoffPlan({ text, urgency: 'can_wait' }, { ...origin, kind }).urgency, kind).toBe('now')
     else expect(handoffPlan({ text: '例行交件，' + text }, { ...origin, kind }).urgency, text).toBe('now')
+  }
+})
+
+test('urgent signals override can_wait anywhere in a handoff, including zero-count lookalikes', () => {
+  const at = Date.parse('2026-12-15T03:00:00Z')
+  const origin = { source: 'lane', peer: 'trader', key: 'ticket:123' }
+  const urgent = [...urgentHandoffs, ...urgentDespiteWait]
+  for (const [kind, text] of urgent) {
+    expect(handoffPlan({ text, urgency: 'can_wait' }, { ...origin, kind }, at).urgency, text).toBe('now')
+  }
+  for (const signal of [...urgent.filter(([kind]) => kind === 'peer').map(([, text]) => text),
+    '有人在等', 'Joey 在等', 'Alice is waiting for a decision', 'a customer is waiting', 'Reply blocked',
+    '緊急停止', '停損', '實盤下單', '轉帳', '5000 USDT', 'real money', 'server crashed', 'key leaked',
+    'backup timeout', '30 failures', '需要主線拍板', '可以嗎？', 'Tuesday or Wednesday?', 'STOP']) {
+    for (const kind of ['scheduled', 'peer', 'mail', 'watch', 'followup', 'message']) {
+      const text = '報表已交付：/tmp/ok.csv，0 錯誤。' + signal
+      for (const urgency of [undefined, 'can_wait']) {
+        expect(handoffPlan({ text, urgency }, { ...origin, kind }, at).urgency, kind + ' ' + signal).toBe('now')
+      }
+    }
+  }
+})
+
+test('every urgency keeps the earliest text deadline, even without a decision keyword', () => {
+  const at = Date.parse('2026-12-15T03:00:00Z')
+  const origin = { source: 'lane', peer: 'eva', key: '', deadline: '2026-12-15T07:00:00Z' }
+  for (const urgency of [undefined, 'can_wait', 'now']) {
+    for (const text of ['請在 03:30Z 前決定是否轉帳', '報表已交付，截止 03:30Z', 'Due in 30 minutes']) {
+      expect(handoffPlan({ urgency, text, deadline: '2026-12-15T05:30:00Z' }, origin, at), text)
+        .toMatchObject({ urgency: 'now', deadline: at + 30 * 60_000 })
+    }
+  }
+  const later = handoffPlan({ urgency: 'can_wait', text: '報表已交付，截止 04:10Z' }, origin, at)
+  expect(canWait(later, at)).toBe(true)
+  expect(canWait(later, at + 10 * 60_000)).toBe(false)
+})
+
+test('a person’s own message never waits, even a bare acknowledgement', () => {
+  for (const kind of ['joey', 'telegram']) for (const text of ['好', '收到']) for (const urgency of [undefined, 'can_wait']) {
+    expect(handoffPlan({ text, urgency }, { source: 'lane', peer: 'Joey', key: '', kind }).urgency, kind + text).toBe('now')
   }
 })

@@ -550,6 +550,22 @@ test('an answered thread cannot waive a later loss or a fresh question', async (
   }
 })
 
+test('a pull lane hands Joey’s Telegram acknowledgement to the next tool boundary regardless of trigger', async () => {
+  const prompt_id = randomUUID()
+  await hook('UserPromptSubmit', { prompt_id, dids: [] })
+  for (const [text, urgency] of [['好', undefined], ['收到', 'can_wait']] as const) {
+    const tok = laneDelivery(peerMessage(String(++next), text, {
+      source: 'telegram', from: 'Joey', line: undefined, item_kind: 'message', meta: { chat_id: '1', message_id: String(next) },
+    }))
+    expect(E.get(tok.evId)?.class).toBe('joey')
+    await L.callLaneTool(tok, 'handoff_main', { text, urgency })
+    expect((await hook('PostToolUse', { prompt_id, tool_name: 'Read' })).additionalContext).toContain('處理完由你回報 Joey 一次')
+  }
+  expect((await hook('Stop', { prompt_id })).block).toContain('回 Joey 一句')
+  L.mainReplied(null, ++next)
+  await hook('Stop', { prompt_id, phase: 'final' })
+})
+
 test('unrelated handoffs from the same lane thread remain separate at Stop', async () => {
   const prompt_id = randomUUID()
   await hook('UserPromptSubmit', { prompt_id, dids: [] })

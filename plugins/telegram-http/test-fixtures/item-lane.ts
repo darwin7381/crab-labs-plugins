@@ -29,7 +29,9 @@ await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1
 const call = (prompt.includes('C2 scheduled receipt') || prompt.includes('peer receipt'))
   ? { name: 'receipt', arguments: JSON.parse(readFileSync('receipt-input.json', 'utf8')) }
   : prompt.includes('explicit handover')
-  ? { name: 'handoff_main', arguments: { text: prompt.includes('routine explicit handover')
+  ? { name: 'handoff_main', arguments: prompt.includes('outage explicit handover')
+    ? { text: '例行結果：BTCC API is down，部署重試 10 次失敗', urgency: 'can_wait' }
+    : { text: prompt.includes('routine explicit handover')
     ? 'The delivery is complete.' : 'The owner is waiting for a decision on the original alert.' } }
   : { name: 'notify_joey', arguments: { text: 'The fixture alert was handled.', outcome: 'normal' } }
 const result = await client.callTool(call)
