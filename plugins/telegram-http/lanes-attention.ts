@@ -5,6 +5,7 @@ import type { Row } from './lanes-state.ts'
 
 export type Handoff = {
   urgency: 'now' | 'can_wait'
+  interruptCountdown?: true
   at: number
   deadline?: number
   peer: string
@@ -39,12 +40,12 @@ type Origin = {
 }
 
 // Only the router supplies these facts. The lane's source label is for display.
-const immediateKinds = new Set([
+export const countdownInterrupts = new Set([
   'human', 'guest', 'person_message', 'person_edit', 'joey', 'joey_tg', 'joey_edit', 'joey_form', 'telegram',
   'alert', 'critical', 'alert-critical', 'alert-info', 'mesh-alert', 'mesh-alert-critical', 'mesh-alert-info',
   'halt', 'halted', 'stop', 'stopped', 'wd_stall', 'wd_down', 'failure', 'failed', 'stuck', 'timeout',
-  'peer_call', 'mesh-peer-call', 'call',
 ])
+const immediateKinds = new Set([...countdownInterrupts, 'peer_call', 'mesh-peer-call', 'call'])
 const scheduled = new Set(['scheduled', 'schedule', 'mesh-scheduled'])
 const mail = new Set(['mail', 'peer_mail', 'mesh-peer-mail'])
 const failed = new Set(['failed', 'stuck', 'timeout'])
@@ -69,8 +70,11 @@ export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = 
   const by = origin.line === 'mail' || mail.has(origin.kind ?? '') ? parseMailDeadline(text, at)?.at : undefined
   const dates = [origin.deadline, by, ...(origin.deadlines ?? [])].map(value => Date.parse(value ?? ''))
   const deadline = Math.min(...[due, ...dates].filter(Number.isFinite))
-  const urgency = origin.express || text.includes('【特急】') || deadline <= at + HOUR ? 'now' : priority(choice, origin)
-  return { at, urgency,
+  const express = origin.express || text.includes('【特急】')
+  const urgency = express || deadline <= at + HOUR ? 'now' : priority(choice, origin)
+  // Preserve the original signal across a lane summary, reassignment and journal replay.
+  const interrupt = express || countdownInterrupts.has(origin.kind ?? '') || origin.failed || failed.has(origin.status ?? '')
+  return { at, urgency, ...(interrupt && { interruptCountdown: true as const }),
     ...(Number.isFinite(deadline) ? { deadline } : {}),
     peer: (label(args.peer) || origin.peer).toLowerCase(), key: label(args.key) || origin.key,
     source: label(args.source) || origin.source }

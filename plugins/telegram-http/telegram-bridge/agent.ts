@@ -7,6 +7,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PendingTracker, SEEN_EMOJI, SeenReactor, SinceTracker, StatusPin, formatStatusLine, pendingLine, statusLine, tpe } from '../onsen-visible.ts'
+import { countdownStatus, isCountdownJob } from '../lanes-countdown.ts'
 import { readAccess, type Access } from './tg-access.ts'
 import { Tg, type TgOptions } from './tg.ts'
 
@@ -208,7 +209,11 @@ export function childrenWorking(st: any, state: string, d: Record<string, any>):
 }
 
 export function pinLine(st: any, since: SinceTracker, now: number, itemAt: number | null = null): string {
-  const primary = mainPinLine(st, since, now, itemAt)
+  const rows = st?.background?.agent_details
+  const countdown = countdownStatus(rows, now)
+  if (Array.isArray(rows) && rows.some(isCountdownJob))
+    st = { ...st, background: { ...st.background, agent_details: rows.filter(r => !isCountdownJob(r)) } }
+  const primary = [mainPinLine(st, since, now, itemAt), countdown].filter(Boolean).join('\n')
   if (st?.presence === 'online' && Array.isArray(st.sessions)) {
     for (const session of st.sessions) {
       if (session?.kind !== 'lane') continue

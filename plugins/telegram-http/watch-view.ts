@@ -3,6 +3,7 @@ import { redact } from './duty-officer.ts'
 import { hhmmTaipei } from './usage-wall.ts'
 import { watchSettings, type VerdictKind } from './watch-verdict.ts'
 import type { Steps } from './watch-steps.ts'
+import { countdownStatus, isCountdownJob } from './lanes-countdown.ts'
 import { wakeLine } from './lanes-attention.ts'
 import { queueRank } from './onsen-queue.ts'
 
@@ -113,7 +114,9 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
   // A partial status card can accompany a measured legacy heartbeat. Keep its zero,
   // but never bring back a count after expiry or override an explicit read failure.
   const agents = count(bg.agents) ?? (!bg.agents_reason ? count(legacy?.agents) : null)
-  const details = list(bg.agent_details ?? raw.rows)
+  const jobs = list(bg.agent_details ?? raw.rows)
+  const countdown = !reduced && countdownStatus(jobs, now)
+  const details = jobs.filter(r => !isCountdownJob(r))
   const children = reduced ? details.filter(r => jobOwner && r.for === jobOwner) : details
   const rows = [...children, ...sessions.filter(s => !reduced && s.kind === 'lane' && !children.some(c => c.id === s.id))].map(r => watchRow(reduced ? {
     id: r.id, kind: r.kind, for: r.for, state: r.state, description: r.description, started_at: r.started_at,
@@ -135,6 +138,7 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
     shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors), tasks: reduced ? null : count(bg.tasks),
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
       ...(!reduced && owner !== null && boss !== null ? { from_owner: owner, from_supervisor: boss } : {}), items },
+    ...(countdown && { countdown }),
     ...(!reduced && hour != null && last_10m != null && { handoff_wakes: { hour, last_10m } }),
     sessions: watchedSessions, work: workView(mainWork, reduced), history: (reduced ? [] : list(raw.history ?? status.history)).map(h => ({
       at: stamp(h.at ?? h.since), state: clean(h.state), verdict: kindOf(h.verdict?.kind ?? h.detail?.verdict?.kind ?? h.verdict_kind ?? h.verdict) })),
@@ -190,6 +194,7 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
   const issues = m.rows.filter(r => quietMark(r) === '🔴' || r.state === 'stuck' || r.state === 'stopped').length
   const refused = activeRefusal(m)
   return [refused ? `⛔ 被模型擋下 ${refused.count} 次 ${time(refused.last_at)}` : null, [walled(m) ? '' : problem(m) ? '🔴 ' : '· ', name].join('') + '　' + (detail && m.verdict && !walled(m) && label(m.state) !== verdict ? label(m.state) + '／' : '') + verdict,
+    m.countdown,
     m.handoff_wakes ? wakeLine(m.handoff_wakes) : null,
     m.work?.context_pct != null ? 'ctx ' + m.work.context_pct + '%' : null,
     elapsed === null ? null : time(since) + ' 起（' + duration(elapsed) + '）', mainRefusal ? null : m.verdict?.evidence,
