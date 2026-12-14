@@ -580,6 +580,9 @@ export class LanesTap {
         else if (line.state === 'queued' && this.callBound.delete(rid)) C.putBack(ev, call, 'main', row.ts)
         if (this.callBound.size > 2_000) this.callBound.delete(this.callBound.values().next().value!)
       }
+      // Retiring a previously answered rider is neither a new delivery fact nor
+      // a successful Stop of the failed turn that carried it.
+      if (line.reason === 'answered_before_cut') return
       const meta = (row.notif?.params as any)?.meta
       const j = row.person_message_ids?.length && meta?.chat_id && meta?.message_id ? { chat: meta.chat_id, id: meta.message_id } : this.o.joey(meta)
       if (j && line.state === 'offered') F.inSession(j.chat, j.id, 'main', row.ts, row.wall_blocked)   // WO-165: written into the idle main's stream

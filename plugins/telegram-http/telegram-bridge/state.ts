@@ -5,6 +5,7 @@
 //             batch draws the rest, not the done ones again)
 //   accepted  the members Onsen's endpoint list last took from this bridge (at start, with Onsen not answering, these bots are polled again:
 //             the Onsen-down sentence still reaches the person)
+//   inbound   original message time, intake and answer evidence per bot/chat/Telegram id for blocked receipts
 //   sent      Onsen message id → the Telegram messages it became (text parts, files, the label): an edit finds its parts, a resend skips them
 //   actions   Action id → its Telegram messages and text (action_resolved swaps the buttons for the outcome); keys: a button's short key → the
 //             Action and option it answers (Telegram allows 64 bytes of callback data)
@@ -16,7 +17,9 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-export type SentRec = { member: string; chat: string; text: number[]; files: number[]; label: string | null; at: number }
+// Scoped like blocked (member:chat:Telegram id). Only timing and delivery evidence, never message bodies.
+export type InboundRec = { at: number; sentAt?: number; messageId?: string; takenAt?: number; answered?: boolean; checked?: boolean }
+export type SentRec = { answerAt?: number; replyTo?: string; member: string; chat: string; text: number[]; files: number[]; label: string | null; at: number }
 export type ActionRec = { member: string; chat: string; msgs: number[]; text: string; at: number; done?: boolean }
 export type KeyRec = { member: string; action: string; option: string; label: string; at: number; recipient?: string; used?: boolean }
 export type Progress = { text: number[]; files: number[] }
@@ -51,8 +54,9 @@ export type StateData = {
   topics: Record<string, TopicRec>
   lines: Record<string, LineRec>
   blocked: Record<string, BlockedRec>
+  inbound: Record<string, InboundRec>
 }
-const empty = (): StateData => ({ inboundGroups: {}, intakeUntil: {}, feed: { after: null, drawn: [] }, accepted: [], sent: {}, actions: {}, keys: {}, keySeq: 0, retries: [], reports: [], sorry: {}, topics: {}, lines: {}, blocked: {} })
+const empty = (): StateData => ({ inboundGroups: {}, intakeUntil: {}, feed: { after: null, drawn: [] }, accepted: [], sent: {}, actions: {}, keys: {}, keySeq: 0, retries: [], reports: [], sorry: {}, topics: {}, lines: {}, blocked: {}, inbound: {} })
 
 /** keep the newest `max` of a record keyed map (by .at) */
 function trim<T extends { at: number }>(m: Record<string, T>, max: number): void {
@@ -95,6 +99,12 @@ export class StateStore {
       }
     } catch {}
   }
+  rememberInbound(key: string, now: number): InboundRec {
+    const rec = this.data.inbound[key] ??= { at: now }
+    rec.at = now
+    this.dirty()
+    return rec
+  }
   rememberGroup(member: string, chat: string): void {
     const groups = this.data.inboundGroups[member] ??= []
     if (!groups.includes(chat)) { groups.push(chat); this.dirty() }
@@ -124,6 +134,7 @@ export class StateStore {
   flush(): boolean {
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
     const d = this.data
+    trim(d.inbound, 5000)
     trim(d.sent, 3000); trim(d.actions, 1000); trim(d.keys, 3000); trim(d.topics, 2000); trim(d.lines, 500); trim(d.blocked ?? {}, 500)
     const sk = Object.keys(d.sorry)
     if (sk.length > 2000) { sk.sort((a, b) => d.sorry[a]! - d.sorry[b]!); for (const k of sk.slice(0, sk.length - 2000)) delete d.sorry[k] }
