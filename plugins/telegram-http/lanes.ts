@@ -333,7 +333,7 @@ const shortId = () => randomBytes(3).toString('hex')
 
 const takingItems = () => takeModeActive(itemReceiver?.mode)
 // Only pull delivery uses periodic redispatch, deadline nudges and flood summaries. A take member's followup and due ticks
-// ring only the reminders Onsen refused for good (C5 L1: local_reminder); Onsen owns the rest.
+// handle local reminders only (rejected writes and unsent Joey reports after Stop).
 const modeTimers: Array<ReturnType<typeof setTimeout>> = []
 export function deliveryModeChanged(): void {
   if (D?.role !== 'tg' || !S) return
@@ -7188,6 +7188,15 @@ function itemDone(it: Row): void {
     return
   }
   if (!it.event) return
+  // Finishing the delivery does not prove the reply landed. Onsen sees the
+  // completed Item, so the connector owns this report timer in both modes.
+  if (it.received === 'stop' && it.attention) {
+    const handoff = events.obsOf(events.get(it.event)).find(o => o.kind === 'main' && o.item === it.id)
+    if (!handoff?.told) events.set(it.event,
+      o => o.kind === 'joey' && o.state === 'handed' && !o.ring,
+      { local_reminder: true, item: it.id, handoff: handoff?.handoff ?? it.handoff, due_at: Date.now() + HANDOFF_DUE_MS(),
+        what: handoff?.what ?? it.notif?.params?.content?.slice(0, 600) })
+  }
   for (const o of events.obsOf(events.get(it.event))) {
     if (o.kind !== 'main' || o.state !== 'open' || o.item && o.item !== it.id) continue
     // A correction may have overtaken a routine original. Keep the original deliverable.
@@ -7465,7 +7474,7 @@ function mainDownMs(from: number, now: number): number {
 export const __mainDown = (): { since: number | null; spans: Array<[number, number]> } => mainDown          // tests only
 export function dueTick(now = Date.now()): void {
   if (!events || !S || itemReceiver?.mode.checking) return
-  // A take member's due notices are Onsen's (S4); only a reminder Onsen refused for good (C5 L1) still rings here.
+  // Onsen owns Item deadlines. A missing report after a completed turn is local.
   const take = takingItems()
   if (!take) try { batchTick(now) } catch (e) { D.log('warn', `lanes: batch wake sweep: ${e}`) }   // WO-137 甲: the batch wake of cards that can wait
   const down = noteMainDown(now)                                         // WO-201 (point 5)
@@ -7484,6 +7493,23 @@ export function dueTick(now = Date.now()): void {
       }
     }
     const lane = laneById(String(e.lane ?? ''))
+    if (o.kind === 'joey' && o.local_reminder && o.item) {
+      if (journal.get('msg', o.item)?.state !== 'done') continue // another hook continued this turn
+      // Reserve the next retry before sending. Only a delivered line (including
+      // a durable Onsen write awaiting Telegram) can pay this particular duty.
+      events.set(e.id, o.id, { due_at: now + HANDOFF_DUE_MS() })
+      const text = `主線這一輪已結束，交接（${o.handoff ?? e.id}）的回報還沒送達。交接內容：\n${handoffWhat(o, e.text, 600)}`
+      const held: { said?: string } = {}
+      void pushJoey(lane, text, false, undefined, undefined, held).then(id => {
+        const ref = id ?? (held.said ? 'onsen' : null)
+        if (ref == null) return
+        events.set(e.id, x => x.id === o.id && x.state === 'handed' && x.item === o.item,
+          { state: 'met', by: 'router (report-due)', ref: String(ref) }, { tool: 'report-due' })
+        events.push(e.id, 'router_sends', { to: 'joey', ref: String(ref), at: nowIso(), rule: 'report-due' })
+        logos('lane.notify', { escalated: true, tier: 'push', tier_rule: 'report-due', message_id: ref, obligation: o.id })
+      })
+      continue
+    }
     if (o.kind === 'joey' && o.ring) {
       events.set(e.id, o.id, { rang: true }, { tool: 'router' })
       const text = S.wall ? `嚴重警報已收到，但${WALL_WORD[S.wall.kind] ?? '模型無法使用'}，現在沒有車道能查證。恢復後會補上查證結果（不再響鈴）。\n原文：${String(e.text ?? '').slice(0, 400)}`

@@ -1473,7 +1473,7 @@ export function createMain(E: MainEnv) {
       }
       case 'Stop': {
         if (b.phase === 'owed') {
-          if (!p || !takingItems() || g.state !== 'in_turn' || g.prompt_id !== p) return {}
+          if (!p || b.stop_hook_active || !takingItems() || g.state !== 'in_turn' || g.prompt_id !== p) return {}
           const holding = g.owed_hold === p
           const prior: string[] = holding ? g.owed_events ?? [] : []
           const rows = unsettled(g, p).filter(r => r.state === 'bound' && !prior.includes(r.event) && b.owed_mids?.includes(aidItem(r).mid))
@@ -1504,18 +1504,15 @@ export function createMain(E: MainEnv) {
           const gen = J().get('main', g.id)!
           const take = takingItems()
           let block: string | undefined
-          if (E.mainOwed && !(take && t.carried)) {
-            const held = gen.owed_hold === p
-            // The general reminder is once per turn. A handoff's Joey report stays due
-            // until the main actually sends it, including handoffs pulled after an earlier hold.
-            const owed = E.mainOwed(t.events, p).filter(o => !held ||
-              o.kinds?.includes('joey') && t.items.some(r => r.attention && r.event === o.id))
+          const alreadyHeld = gen.owed_hold === p || b.stop_hook_active === true
+          if (!alreadyHeld && E.mainOwed && !(take && t.carried)) {
+            const owed = E.mainOwed(t.events, p)
             if (owed.length) {
-              if (!held) markOwed(gen, p, t.items, owed.map(o => o.id))
+              markOwed(gen, p, t.items, owed.map(o => o.id))
               block = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `#${o.messageId ?? o.id} ${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
             }
           }
-          const itemStop: MainReply = take ? { item_stop: !block && (gen.owed_hold === p || t.carried) ? 'done' : 'check' } : {}
+          const itemStop: MainReply = take ? { item_stop: !block && (alreadyHeld || t.carried) ? 'done' : 'check' } : {}
           if (openWork) {
             setTurn(gen, 'in_turn', { stop_held: true })
             block = block ? `${block}\n${openWork}` : openWork

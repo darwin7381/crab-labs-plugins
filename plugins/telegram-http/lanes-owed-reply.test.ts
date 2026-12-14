@@ -20,9 +20,14 @@ Object.assign(process.env, env)
 writeFileSync(join(dir, env.LANES_TG_PORT), 'test')
 const L = await import('./lanes.ts?owed-reply') as typeof import('./lanes.ts')
 const sid = randomUUID(), pid = process.pid
+const pushes: string[] = []
+let deliveryFails = false
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
   authOk: (v: string) => v === 'Bearer test', registryNames: () => ['chiron', 'sonn', 'sandwich-master', 'sandwich-duke', 'atlas'],
-  notifySession: async () => true, streamOpen: () => true, toolsChanged: () => {}, sendBot: async () => 1, joeyChatId: () => '1' } as any)
+  notifySession: async () => true, streamOpen: () => true, toolsChanged: () => {}, sendBot: async (_chat: string, text: string) => {
+    if (deliveryFails) throw Error('Telegram unavailable')
+    return pushes.push(text)
+  }, joeyChatId: () => '1' } as any)
 writeFileSync(join(dir, 'main-expected'), sid)
 L.__noteMcpPid('mcp-main', pid)
 const hook = (event: string, args: object = {}) => L.__mainEvent({ event, pid, session_id: sid, ...args } as any)
@@ -218,7 +223,7 @@ test('a hand-in handed to the main creates no router promise, while the main’s
     expect(sends).toHaveLength(0)
     expect(E.mainObs(tok.evId).map(o => o.kind)).toEqual(['joey'])
     expect((await t.stop()).block).toContain('回 Joey 一句')
-    expect((await t.stop()).block).toContain('回 Joey 一句')
+    expect((await t.stop()).block).toBeUndefined()
     L.mainReplied(null, 22)
     expect((await t.stop()).block).toBeUndefined()
     await t.end()
@@ -510,6 +515,48 @@ test('unrelated handoffs from the same lane thread remain separate at Stop', asy
   expect(delivery).toContain('乙案的行程')
   expect(delivery).not.toContain('同一件事')
   for (const id of handed) expect(E.mainObs(id).some(o => o.kind === 'joey')).toBe(true)
+  L.mainReplied(null, ++next)
+  await hook('Stop', { prompt_id, phase: 'final' })
+})
+
+test('a failed Joey report holds once in six Stops and remains due until delivery', async () => {
+  const tok = laneDelivery(peerMessage(String(++next), '收到'))
+  await L.callLaneTool(tok, 'handoff_main', { text: '未送達的交件 420', urgency: 'now' })
+  const t = await bindTurn([tok.evId])
+  const blocks = []
+  for (let i = 0; i < 6; i++) {
+    L.mainReplied(null, null)
+    blocks.push((await t.stop()).block)
+  }
+  expect(blocks.filter(Boolean)).toHaveLength(1)
+  expect(blocks[0]).toContain('回 Joey 一句')
+  await t.end()
+  const due = E.mainObs(tok.evId).find(o => o.kind === 'joey')!.due_at!
+  expect(due).toBeGreaterThan(Date.now())
+  const notices = () => pushes.filter(text => text.includes('未送達的交件 420'))
+  L.dueTick(due - 1)
+  expect(notices()).toHaveLength(0)
+  deliveryFails = true
+  try {
+    L.dueTick(due)
+    await Bun.sleep(10)
+    expect(E.mainObs(tok.evId).some(o => o.kind === 'joey')).toBe(true)
+  } finally { deliveryFails = false }
+  L.dueTick(due + 300_000)
+  L.dueTick(due + 300_001)
+  await Bun.sleep(10)
+  expect(notices()).toHaveLength(1)
+  expect(E.mainObs(tok.evId)).toHaveLength(0)
+})
+
+test('an already active Stop hook cannot start a Joey report hold', async () => {
+  const tok = laneDelivery(peerMessage(String(++next), '收到'))
+  await L.callLaneTool(tok, 'handoff_main', { text: '主線待回報', urgency: 'now' })
+  const prompt_id = randomUUID()
+  const dids = L.__main().items(r => r.event === tok.evId).map(r => r.id)
+  await hook('UserPromptSubmit', { prompt_id, dids })
+  expect((await hook('Stop', { prompt_id, stop_hook_active: true })).block).toBeUndefined()
+  expect(E.mainObs(tok.evId).some(o => o.kind === 'joey')).toBe(true)
   L.mainReplied(null, ++next)
   await hook('Stop', { prompt_id, phase: 'final' })
 })

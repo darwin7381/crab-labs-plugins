@@ -1529,10 +1529,10 @@ test('a routine lane handoff through take waits for Stop, then holds the main fo
   expect(delivery.block).toContain('處理完由你回報 Joey 一次')
   expect(delivery.block).toContain(text)
   await waitFor(() => row.claim?.session_id === 'main')
-  for (let i = 0; i < 2; i++) {
-    const check = await hook('Stop', { phase: 'check', stop_hook_active: true })
-    expect(check.block).toContain('回 Joey 一句')
-  }
+  expect((await hook('Stop', { phase: 'check' })).block).toContain('回 Joey 一句')
+  const retry = await hook('Stop', { phase: 'check', stop_hook_active: true })
+  expect(retry.block).toBeUndefined()
+  expect(retry.item_stop).toBe('done')
   await d.restart()
   const returned = () => d.journal().find(r => r.rec === 'msg' && r.state === 'queued' &&
     r.onsen_items?.some((ref: any) => ref.onsen_item_id === row.id && ref.reason === 'cut'))
