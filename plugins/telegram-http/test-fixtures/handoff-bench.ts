@@ -40,7 +40,7 @@ try {
   assert((await hook('SessionStart', { source: 'startup' })).accepted)
   const pending: string[] = []
   type Route = 'mail' | 'call' | 'feed' | 'scheduled' | 'watch' | 'alert' | 'halt' | 'human' | 'joey'
-  type Options = { via?: Route; status?: string; text?: string; original?: string; deadline?: string }
+  type Options = { via?: Route; status?: string; text?: string; original?: string; deadline?: string; receipt?: 'done' }
   const hand = async (key: string, source: string, urgency?: 'now' | 'can_wait', opts: Options = {}) => {
     const id = 'ev-' + ++number
     const { via = 'watch', status, text = key + ' ' + source, original = text, deadline } = opts
@@ -49,8 +49,7 @@ try {
       : via === 'call' || via === 'mail' || via === 'feed' ? via : undefined
     const from = via === 'scheduled' ? 'scheduler' : via === 'joey' ? 'Joey' : via === 'human' ? 'guest' : 'trader'
     const trigger = via === 'watch' || via === 'halt' ? via : cls
-    // Only the lane's transfer and Joey's report are under test. Do not
-    // create outbound peer promises or scheduler receipts in the fixture.
+    // Exercise local receipts without creating outbound scheduler or peer duties.
     E.open(id, { class: cls, owner: lane, lane, from, text: original, obligations: [] })
     L.__putQueue({ lane, state: 'leased', attempts: 1, ev: {
       id, from, source: via === 'joey' ? 'telegram' : 'mesh', text: original, meta: {}, line, trigger,
@@ -58,8 +57,12 @@ try {
       ...(via === 'human' && { from_kind: 'guest' }), run_status: status, deadline,
       notif: { method: 'notifications/claude/channel', params: { content: original, meta: {} } },
     } })
-    const result = await L.callLaneTool({ lane, runId: 'run-' + number, evId: id, cls, trigger, closers: [] } as any,
-      'handoff_main', { text, peer: 'trader', source, key, ...(urgency && { urgency }) })
+    const tok = { lane, runId: 'run-' + number, evId: id, cls, trigger, closers: [] } as any
+    if (opts.receipt) {
+      const receipt = await L.callLaneTool(tok, 'receipt', { outcome: opts.receipt, steps: [{ step: '查部位', done: true }] })
+      assert.match(receipt, /receipt recorded/)
+    }
+    const result = await L.callLaneTool(tok, 'handoff_main', { text, peer: 'trader', source, key, ...(urgency && { urgency }) })
     assert.match(result, /handed to the main/)
     pending.push(id)
     await M.pump()
@@ -155,19 +158,23 @@ try {
     await report()
     return 1
   })
-  const urgent: [string, Options][] = [
+  const urgent: [string, Options, ('now' | 'can_wait')?][] = [
     ['halt', { via: 'halt', text: '停止執行' }],
     ['Joey', { via: 'joey', text: '好' }],
     ['guest', { via: 'human', text: '收到' }],
     ['express', { via: 'mail', original: '【特急】對帳', text: '對帳摘要' }],
     ['mail-field', { via: 'mail', text: '定稿時間確認' }],
     ['mail-body', { via: 'mail', original: '截止 03:30Z', text: '定稿時間確認' }],
+    ['mail-now', { via: 'mail', text: 'BTC position liquidated' }, 'now'],
+    ['feed-now', { via: 'feed', text: 'BTC position liquidated' }, 'now'],
+    ['receipt-now', { via: 'scheduled', receipt: 'done', text: 'BTC position liquidated' }, 'now'],
+    ['receipt-failed-run', { via: 'scheduled', receipt: 'done', status: 'failed', text: '例行交件' }],
   ]
-  for (const [name, opts] of urgent) await scenario(name, async () => {
+  for (const [name, opts, urgency = 'can_wait'] of urgent) await scenario(name, async () => {
     if (name === 'mail-body') now = new Date(now + 24 * 60 * minute).setUTCHours(3, 0, 0, 0)
     if (name === 'mail-field') opts.deadline = new Date(now + 60 * minute).toISOString()
     await begin()
-    await hand(name, name, 'can_wait', opts)
+    await hand(name, name, urgency, opts)
     const arrived = (await tool()).includes(opts.text!)
     if (!arrived) assert(comparing && (await hook('Stop')).block?.includes(opts.text!), name + ' lost')
     await report(!arrived)

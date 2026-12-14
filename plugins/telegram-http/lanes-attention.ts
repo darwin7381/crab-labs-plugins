@@ -48,21 +48,15 @@ const immediateKinds = new Set([
 const scheduled = new Set(['scheduled', 'schedule', 'mesh-scheduled'])
 const mail = new Set(['mail', 'peer_mail', 'mesh-peer-mail'])
 const failed = new Set(['failed', 'stuck', 'timeout'])
-const succeeded = new Set(['ok', 'done', 'nothing-to-do', 'nothing_to_do'])
 
 function priority(choice: Handoff['urgency'] | undefined, origin: Origin): Handoff['urgency'] {
   const { kind = '', status = '', line } = origin
-  if (!choice || immediateKinds.has(kind) || origin.waiting || origin.failed) return 'now'
-  // A schedule can ride the call transport. An unfinished run has no
-  // recorded result yet, so its lane still has to make the judgement.
-  if (scheduled.has(kind)) {
-    if (failed.has(status)) return 'now'
-    return succeeded.has(status) ? 'can_wait' : choice
-  }
-  if (mail.has(kind) || kind === 'feed') return 'can_wait'
-  if (line === 'call') return 'now'
-  if (line === 'mail' || line === 'feed') return 'can_wait'
-  return choice
+  // Origin can only promote a lane's can_wait. Older callers omit the
+  // required choice and keep immediate delivery.
+  if (choice !== 'can_wait' || immediateKinds.has(kind) || origin.waiting || origin.failed) return 'now'
+  // Schedules can ride the call transport without being a peer Call.
+  if (scheduled.has(kind)) return failed.has(status) ? 'now' : choice
+  return line === 'call' ? 'now' : choice
 }
 
 export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = Date.now()): Handoff {

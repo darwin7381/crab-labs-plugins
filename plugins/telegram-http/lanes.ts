@@ -5586,7 +5586,7 @@ export function identityCard(lane: Pick<Lane, 'kind'>, _it?: unknown): string {
     `- 你沒有主線的 reply、react、edit_message 這些工具。你的對外工具是車道工具（mcp__lane__*）：`,
     `  - notify_joey(text, outcome)：把處理結果回報 Joey。outcome 一定要填：normal（沒有變化）、changed（有變化）、failed（失敗）、needs_you（要 Joey 決定或做什麼，這件事才能往下走：會響鈴，跟 ask_joey 一樣）。照艦隊現行規則推播（做了什麼就報什麼，全進 Joey 手機；例行無變化一句話）。訊息開頭會自動標上你的車道。關於某個服務的事，填 service（例如 btcc-api）和 check（例如 health）：同一件事、同一個結果，Joey 只收一則（別的車道已經講過，會被擋下並告訴你它講了什麼）。`,
     `  - ask_joey(text)：這件事要 Joey 決定，或他必須馬上知道（嚴重、可疑、你處理不了而且等不得）。一定會響鈴，所以一件事只用一次，一則講完：發生什麼、你查到什麼、你做了什麼、要他決定什麼。`,
-    `  - handoff_main(text, urgency)：這件事要主線來做（要代表 ${D.agent} 答應別人、要做不可逆的事、需要主線手上的脈絡或工具）。由主線接手並回報 Joey，你不要再另外通知 Joey。urgency 必填。真人訊息、Call、警報、停機、【特急】、一小時內到期或排程失敗、卡住、逾時用 now。一般信件、動態和成功的排程用 can_wait。自己發現的事，涉及真錢、有人在等、需要立即處理或不確定時用 now，例行交件、時間確認用 can_wait。有期限帶 deadline（含時區），同一件事帶相同 peer 和 key（工單、信件編號、事故或項目鍵），source 寫來源。`,
+    `  - handoff_main(text, urgency)：這件事要主線來做（要代表 ${D.agent} 答應別人、要做不可逆的事、需要主線手上的脈絡或工具）。由主線接手並回報 Joey，你不要再另外通知 Joey。urgency 必填。真人訊息、Call、警報、停機、【特急】、一小時內到期或排程失敗、卡住、逾時用 now。涉及真錢、有人在等、需要立即處理或不確定時，即使是信件或動態也用 now。一般信件、動態、成功的排程、例行交件和時間確認用 can_wait。有期限帶 deadline（含時區），同一件事帶相同 peer 和 key（工單、信件編號、事故或項目鍵），source 寫來源。`,
     // lanes-topics (rich lane lines): a lane's line to Joey is sent like the main's reply (sendRichMessage): the same guidance as the main's reply tool
     `  - 給 Joey 的字（notify_joey、ask_joey）照 Onsen 的 markdown 顯示，跟主線的回覆一樣：用一般的 markdown，標題、清單、表格（| a | b |）、**粗體**、\`code\`、程式碼區塊都會顯示成格式，不用跳脫。開頭的車道標籤是系統加的，不用自己寫。`,
     // WO-177 (六, last point; Chiron 02:22Z on the ticket, verbatim): 「先判要不要送」 first, for all three lines; the half-sentence of the call parenthesis
@@ -7061,7 +7061,8 @@ function laneHandoffPlan(tok: RunTok, lane: Lane, args: Record<string, unknown>)
   }
   return handoffPlan(args, {
     kind, line: incoming?.wake ? undefined : incoming?.line,
-    status: tok.receipt?.outcome ?? incoming?.run_status ?? event?.run_status ?? event?.status ?? ref?.reason ?? event?.outcome,
+    // The lane's receipt describes its own work. Only the scheduler can supply run_status.
+    status: incoming?.run_status ?? event?.run_status,
     failed: event?.outcome === 'failed' || work?.stuckRestart,
     waiting: refs.some(r => r.waiter === 'joey'),
     express: opened.some(m => m.express) || bound.some(ev => (ev.ledger_text ?? ev.text).includes('【特急】')) ||
@@ -7700,7 +7701,7 @@ export const LANE_TOOLS = [
   { name: 'handoff_main', description: 'Hand this work to the main session (a promise on behalf of the agent, an irreversible action, something that needs the main\'s context or tools). Set urgency explicitly. The main takes over and reports to Joey. Do NOT notify Joey about it yourself.',
     inputSchema: { type: 'object', properties: {
       text: { type: 'string', description: 'everything the main needs: who asked what (ids, exact text), what you found, what is left to do' },
-      urgency: { type: 'string', enum: ['now', 'can_wait'], description: 'Required. Use now for human messages, Calls, alerts, halts, 【特急】, deadlines within an hour and failed, stuck or timed-out runs. Use can_wait for ordinary mail, feed and successful runs. For your own findings choose now for failures, real money, someone waiting or uncertainty, can_wait for routine deliveries and time confirmations.' },
+      urgency: { type: 'string', enum: ['now', 'can_wait'], description: 'Required. Use now for human messages, Calls, alerts, halts, 【特急】, deadlines within an hour, failures, stuck or timed-out runs, real money, someone waiting or uncertainty, even for mail or feed. Use can_wait for routine deliveries, time confirmations, ordinary mail, feed and successful runs. The router always honors now.' },
       deadline: { type: 'string', description: 'The actual deadline, as ISO 8601 with time zone, if known.' },
       peer: { type: 'string', description: 'Peer responsible for the object, same across an alert, call and watch.' },
       key: { type: 'string', description: 'Stable object key shared by those sources, e.g. ticket, mail id, incident or Item id. Do not use the lane thread.' },

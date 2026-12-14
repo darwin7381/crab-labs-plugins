@@ -13,7 +13,8 @@ test('origin determines main offers and tool delivery while Stop checks every Jo
     ...['schedule-problems', 'lane-now'].map(name => ({ name, wakes: 3, midturn: 0, checked: 3, reports: 3 })),
     { name: 'same-key', wakes: 1, midturn: 0, checked: 3, reports: 1 },
     { name: 'same-key-now', wakes: 0, midturn: 1, checked: 3, reports: 1 },
-    ...['halt', 'Joey', 'guest', 'express', 'mail-field', 'mail-body'].map(name => (
+    ...['halt', 'Joey', 'guest', 'express', 'mail-field', 'mail-body',
+      'mail-now', 'feed-now', 'receipt-now', 'receipt-failed-run'].map(name => (
       { name, wakes: 0, midturn: 1, checked: 1, reports: 1 }
     )),
     { name: 'one-tool-40m', wakes: 0, midturn: 1, checked: 1, reports: 1, notices: [15] },
@@ -82,9 +83,10 @@ test('the same words follow the human, alert, halt, call, mail or feed that brou
     }
     for (const line of ['call', 'mail', 'feed']) for (const urgency of ['now', 'can_wait']) {
       expect(handoffPlan({ text, urgency }, { ...source, line }, at).urgency, line + text)
-        .toBe(line === 'call' ? 'now' : 'can_wait')
+        .toBe(line === 'call' ? 'now' : urgency)
     }
     for (const kind of ['peer_mail', 'mail', 'feed']) {
+      expect(handoffPlan({ text, urgency: 'now' }, { ...source, kind }, at).urgency, kind + text).toBe('now')
       expect(handoffPlan({ text, urgency: 'can_wait' }, { ...source, kind }, at).urgency, kind + text).toBe('can_wait')
       expect(handoffPlan({ text }, { ...source, kind }, at).urgency, kind + text).toBe('now')
     }
@@ -96,7 +98,7 @@ test('scheduled results use the recorded status even when transported on a call'
     for (const status of ['ok', 'failed', 'timeout', 'stuck']) {
       const origin = { ...source, kind, status, line: 'call' }
       for (const urgency of ['now', 'can_wait'])
-        expect(handoffPlan({ text, urgency }, origin, at).urgency, status + text).toBe(status === 'ok' ? 'can_wait' : 'now')
+        expect(handoffPlan({ text, urgency }, origin, at).urgency, status + text).toBe(status === 'ok' ? urgency : 'now')
     }
   }
   const args = { text: '報表已交件', urgency: 'can_wait' }

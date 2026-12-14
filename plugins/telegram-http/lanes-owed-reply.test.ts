@@ -569,6 +569,39 @@ test('a pull lane hands Joey’s Telegram acknowledgement to the next tool bound
   await hook('Stop', { prompt_id, phase: 'final' })
 })
 
+test('WO-128 an explicit now wakes a deferred peer mail card at the next tool boundary', async () => {
+  const tok = laneDelivery(peerMessage(String(++next), '來信', { line: 'mail', item_kind: 'peer_mail' }))
+  E.handOver(tok.evId, { handoff: 'ho-card', by: lane, defer: true, card: true })
+  const prompt_id = randomUUID()
+  await hook('UserPromptSubmit', { prompt_id, dids: [] })
+  try {
+    const text = 'BTC position liquidated'
+    expect(await L.callLaneTool(tok, 'handoff_main', { text, urgency: 'now' })).toContain('it is woken now')
+    expect((await hook('PostToolUse', { prompt_id, tool_name: 'Read' })).additionalContext).toContain(text)
+    expect((await hook('Stop', { prompt_id })).block).toContain('回 Joey 一句')
+    L.mainReplied(null, ++next)
+  } finally {
+    await hook('Stop', { prompt_id, phase: 'final' })
+  }
+})
+
+test('a lane receipt never substitutes for scheduler status', async () => {
+  for (const [run_status, outcome, urgency, expected] of [
+    [undefined, 'done', 'now', 'now'], ['ok', 'done', 'now', 'now'],
+    ['failed', 'done', 'can_wait', 'now'], ['timeout', 'done', 'can_wait', 'now'],
+    [undefined, 'failed', 'can_wait', 'can_wait'], ['ok', 'failed', 'can_wait', 'can_wait'],
+  ] as const) {
+    const tok = laneDelivery(peerMessage(String(++next), '排程', { item_kind: 'scheduled', run_status, from: 'scheduler' }))
+    tok.cls = 'scheduled'
+    const steps = [{ step: '查部位', done: true }]
+    expect(await L.callLaneTool(tok, 'receipt', { outcome, steps })).toContain('receipt recorded')
+    await L.callLaneTool(tok, 'handoff_main', { text: 'BTC position liquidated', urgency })
+    const main = E.obsOf(E.get(tok.evId)).find(o => o.kind === 'main')!
+    expect(main.attention?.urgency, JSON.stringify({ run_status, outcome, urgency })).toBe(expected)
+    await (await bindTurn([tok.evId], true)).end()
+  }
+})
+
 test('mail keeps sender-relative hours, the earlier body deadline and human authors through handoff', async () => {
   const sent = Math.floor(Date.now() / 60_000) * 60_000
   for (const [original, from_kind, minutes, urgency] of [
