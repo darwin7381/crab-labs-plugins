@@ -3186,13 +3186,18 @@ export function toMainForm(ev: InEvent): Decision | null {
   return d
 }
 
-/** Hop / budget gate for a mesh event entering a thread. Returns a stop note or null. */
+const incomingHop = (t: Thread | null, ev: InEvent) => Math.max(ev.hop ?? 0, (t?.hops ?? 0) + 1)
+function recordIncomingHop(t: Thread, ev: InEvent): void {
+  t.hops = incomingHop(t, ev)
+  t.last = nowIso()
+}
+/** A gated Item counts only when stopIncomingThread can actually handle it. */
 function threadGate(t: Thread | null, ev: InEvent): { why: 'hop' | 'budget'; note: string } | null {
   if (ev.source !== 'mesh') return null
-  const hopIn = Math.max(ev.hop ?? 0, (t?.hops ?? 0) + 1)
-  if (t) { t.hops = hopIn; t.last = nowIso() }
+  const hopIn = incomingHop(t, ev)
   if (hopIn > HOP_LIMIT) return { why: 'hop', note: `hop ${hopIn} > limit ${HOP_LIMIT}` }
   if (t && threadFresh(t) >= THREAD_BUDGET) return { why: 'budget', note: `thread token budget ${threadFresh(t)} ≥ ${THREAD_BUDGET} (fresh tokens, cache reads not counted)` }
+  if (t) recordIncomingHop(t, ev)
   return null
 }
 // 002k (C5, 002j group C04): a thread stop used to leave the events already queued for that thread's lane: one of them still got a run
@@ -3227,7 +3232,7 @@ export function stopNoticeText(why: 'hop' | 'budget'): string {
 const meshCall = (ev: InEvent): boolean => ev.source === 'mesh' && (ev.line ?? 'call') === 'call'
 function stoppedItem(ev: InEvent, t: Thread | null, laneId: string | null): Decision | null {
   if (!t?.stopped || !ev.onsen_items?.length || !takingItems() || ev.source !== 'mesh') return null
-  t.hops = Math.max(ev.hop ?? 0, (t.hops ?? 0) + 1); t.last = nowIso(); saveState()
+  recordIncomingHop(t, ev); saveState()
   const text = `已關閉的對話線又收到 ${ev.from} 的訊息：沒有投遞，沒有回覆（當初關閉的原因：${t.stopped}）。內容：${ev.text.slice(0, 160)}`
   ledger({ lane: laneId ?? 'router', thread: t.id, event: ev.id, kind: 'fyi', text })
   // M3: a record that owes nothing (information: it rides the main's next digest, it wakes nobody)
@@ -3237,7 +3242,11 @@ function stoppedItem(ev: InEvent, t: Thread | null, laneId: string | null): Deci
 
 async function stopIncomingThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'; note: string }, laneId: string | null): Promise<InboundDecision> {
   const receiver = itemReceiver
-  if (!ev.onsen_items?.length || !receiver || !takingItems()) return stopThread(ev, t, gate, laneId)
+  const stop = () => {
+    if (t) recordIncomingHop(t, ev)
+    return stopThread(ev, t, gate, laneId)
+  }
+  if (!ev.onsen_items?.length || !receiver || !takingItems()) return stop()
   const refs = await takeRouterItems(receiver, ev.onsen_items)
   if (!refs.length) return { rule: 'thread-gate', target: 'ledger', itemTake: 'unavailable', note: 'thread-stop Item not granted' }
   // A different arrival can close the thread while the take is in flight.
@@ -3247,7 +3256,7 @@ async function stopIncomingThread(ev: InEvent, t: Thread | null, gate: { why: 'h
     receiver.report(refs, 'not_taken')
     return { rule: 'thread-gate', target: 'ledger', itemTake: 'unavailable', note: 'thread closed during take' }
   }
-  return { ...stopThread(ev, t, gate, laneId), itemTake: 'handled' }
+  return { ...stop(), itemTake: 'handled' }
 }
 function stopThread(ev: InEvent, t: Thread | null, gate: { why: 'hop' | 'budget'; note: string }, laneId: string | null): Decision {
   const why = gate.note
@@ -3383,7 +3392,11 @@ async function toThreadOwner(ev: InEvent, o: ThreadOwner, base: Pick<Decision, '
     return { ...base, target: 'main', note: `thread ${thread ?? '-'} belongs to main`, thread }
   }
   ev.cls = effectiveClass(ev.trigger!, o.cls)
-  return dispatch(ev, laneById(o.owner), base)
+  const decision = dispatch(ev, laneById(o.owner), base)
+  // A queued call can wait through a restart. Without a BTCC id, noteInbound
+  // won't save the hop alongside the inbound message map.
+  if (t && ev.source === 'mesh' && !ev.mail_call && !ev.btcc_msg_id) saveState()
+  return decision
 }
 
 async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
@@ -3423,8 +3436,9 @@ async function applyRule(r: Rule, ev: InEvent): Promise<InboundDecision> {
         const o = threadOwnerFor(ev)
         if (o?.owner === 'main' && o.thread) {
           const thread = threadById(o.thread) ?? null
-          const gate = threadGate(thread, ev); saveState()
+          const gate = threadGate(thread, ev)
           if (gate) return stopIncomingThread(ev, thread, gate, 'main')
+          saveState()
           return { ...base, target: 'main', thread: o.thread, ...batch }
         }
       }

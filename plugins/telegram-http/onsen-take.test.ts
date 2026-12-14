@@ -3266,6 +3266,43 @@ test('one receiver keeps its process UUID private for main, lane and roamer thro
   }
 })
 
+test('a call without a BTCC id persists its hop while the owning lane waits out a 429', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const originalDir = process.env.LANES_DIR, originalWakeDecide = process.env.LANES_WAKE_DECIDE
+  process.env.LANES_DIR = r.dir
+  process.env.LANES_WAKE_DECIDE = ''
+  const L: typeof import('./lanes.ts') = await import(new URL('./lanes.ts?take-queued-hop', import.meta.url).href)
+  try {
+    const thread = 'eve#queued', lane = 'adam.worker.1', last = new Date(Date.now() - 10_000).toISOString()
+    const path = join(r.dir, 'state.json')
+    writeFileSync(path, JSON.stringify({
+      lanes: { [lane]: { id: lane, kind: 'worker', status: 'idle', thread, runs: 0, last, last_limit_refusal: Date.now() } },
+      threads: { [thread]: { id: thread, lane, peer: 'eve', hops: 1, tokens: 0, last, created: last } },
+    }))
+    writeFileSync(join(r.dir, 'router.json'), readFileSync(join(import.meta.dir, 'lanes-router.fleet.json')))
+    L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: r.dir, transcriptDir: r.dir, httpPort: 0, log: () => {},
+      authOk: () => false, registryNames: () => ['eve'], mainStatus: () => ({ state: 'idle' }),
+      notifySession: async () => false, streamOpen: () => false })
+    L.useItemReceiver(r.receiver)
+    const row = r.f.add('lane-queued', 'call', { from: 'eve', call_id: '501', payload: { text: 'waiting' } })
+    const decision = await L.routeEvent({ id: row.id, source: 'mesh', from: row.from, verified: true, thread, hop: 2,
+      item_kind: 'peer_call', line: 'call', text: row.payload.text, onsen_items: [itemRef(row)], meta: {},
+      notif: { method: 'notifications/claude/channel', params: { content: row.payload.text } } })
+    expect(decision).toMatchObject({ target: 'lane', lane })
+    expect(row.state).toBe('waiting')
+    const saved = JSON.parse(readFileSync(path, 'utf8')).threads[thread]
+    expect(saved).toMatchObject({ hops: 2, last: L.__lanesState().threads[thread]!.last })
+    expect(saved.last).not.toBe(last)
+  } finally {
+    L.useItemReceiver(undefined)
+    if (originalWakeDecide == null) delete process.env.LANES_WAKE_DECIDE
+    else process.env.LANES_WAKE_DECIDE = originalWakeDecide
+    if (originalDir == null) delete process.env.LANES_DIR
+    else process.env.LANES_DIR = originalDir
+  }
+})
+
 test('a thread stop hands the triggering Item to main once and the next main delivery carries a later call as one searchable line', async () => {
   const r = rig()
   r.f.advance(-120_000) // peer holds use the daemon's own clock
@@ -3294,7 +3331,16 @@ test('a thread stop hands the triggering Item to main once and the next main del
       text: row.payload.text.slice(0, 4000), ledger_text: row.payload.text, onsen_items: [itemRef(row)], meta: {}, notif: { method: 'notifications/claude/channel', params: { content: row.payload.text.slice(0, 4000) } } })
 
     const first = r.f.add('at-limit', 'call', { from: 'eve', call_id: '401', payload: { text: 'one last question' } })
+    // The Item can become ineligible between peek and take. Two refusals must not
+    // consume hops or leak a speculative last activity time into the next save.
+    first.not_before = new Date(r.f.now() + 120_000).toISOString()
+    for (let i = 0; i < 2; i++) expect(await route(first)).toMatchObject({ note: 'thread-stop Item not granted' })
+    expect(L.__lanesState().threads[thread]).toMatchObject({ hops: 6, last: stamp })
+    delete first.not_before
+    const beforeHold = r.f.calls.length
     await L.lanesCommand('/lanes hold eve 15', 'joey')
+    const savedThread = () => JSON.parse(readFileSync(join(r.dir, 'state.json'), 'utf8')).threads[thread]
+    expect(savedThread()).toMatchObject({ hops: 6, last: stamp })
     const routes: string[] = []
     const heldPeek = new ItemPeek(r.mode, L.itemIndex, async row => { routes.push((await route(row)).rule) }, () => true)
     L.observeItemGates(() => heldPeek.reset())
@@ -3302,7 +3348,7 @@ test('a thread stop hands the triggering Item to main once and the next main del
       await heldPeek.poll()
       expect(routes).toEqual(['peer-hold'])
       expect(first.state).toBe('waiting')
-      expect(r.f.calls.some(c => c.path.endsWith('/take'))).toBe(false)
+      expect(r.f.calls.slice(beforeHold).some(c => c.path.endsWith('/take'))).toBe(false)
       expect(L.itemIndex().has(first.id)).toBe(false)
       expect(r.deadlines).toContain(L.__lanesState().holds!.eve!.until!)
       const before = r.f.calls.length
@@ -3314,6 +3360,7 @@ test('a thread stop hands the triggering Item to main once and the next main del
     await r.sync()
     expect(r.outcomes(first.id)).toEqual(['reassigned'])
     expect(itemRef(first)).toMatchObject({ main: true, note: expect.stringContaining('hop 7') })
+    expect(savedThread()).toMatchObject({ hops: 7, stopped: expect.stringContaining('hop 7') })
     expect((await route(first)).target).toBe('main')
     const delivery = () => L.__main().items(row => row.onsen_items?.[0].onsen_item_id === first.id)[0]
     await until(() => delivery()?.state === 'offered')
