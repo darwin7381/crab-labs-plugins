@@ -3144,9 +3144,11 @@ function toMain(ev: InEvent, d: InboundDecision, opt: { owesOnlyMain?: boolean }
     const row = recordInbound(ev, { owner: 'main', thread, fields: { owner: 'main' } })!
     if (!row.obligations?.some((o: Ob) => o.kind === 'main')) events.add(ev.id, { kind: 'main', level: 'handed', owner: 'main' })
     ledger({ lane: 'router', thread, event: ev.id, kind: 'fyi', text: ev.ledger_text ?? ev.text, refs: { record: ev.id, summary_item: ev.id } })
+    const answer = events.mainObs(ev.id).find(o => o.kind === 'peer')
     const line = `• ${stamp(row.created)}｜分流器｜${d.rule.replace(/\s+/g, ' ')}｜來自 ${ev.from.replace(/\s+/g, ' ')}｜全文：ledger_query(text=${JSON.stringify(ev.id)})`
+      + (answer ? `｜需回覆 ${answer.to}，reply_to=${JSON.stringify(answer.req ?? ev.id)}` : '')
     return main.enqueue('ledger_summary', { method: 'notifications/claude/channel', params: { content: line,
-      meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', no_reply: 'true', kind: 'ledger_summary' } } },
+      meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', ...(!answer ? { no_reply: 'true' } : {}), kind: 'ledger_summary' } } },
       { via: 'tg', event: ev.id, fields: { onsen_items: ev.onsen_items }, batched: true })
   }
   // Onsen's mention item (WO-181) is a notice, as the lanes digest is: it owes nobody anything (no Joey line, no answer) and is not a call. It reaches the
@@ -3165,8 +3167,8 @@ function toMain(ev: InEvent, d: InboundDecision, opt: { owesOnlyMain?: boolean }
   // main, those are `handed` (the main meets them: its reply meets the Joey line and rings a critical one's ring, the due sweep rings it if nobody did)
   ev.trigger ??= triggerClass(undefined, ev) || undefined
   const cls = evClassOf(ev)
-  recordInbound(ev, { owner: 'main', class: cls, thread: d.thread ?? ev.tkey?.thread ?? (ev.flags?.includes('thread-not-yours') ? null : ev.thread), obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : eventObligations(ev, cls)).map(o => ({ ...o, state: 'handed',
-    ...(o.kind === 'peer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))] })   // 002w (B, gap 9): the answer is due
+  recordInbound(ev, { owner: 'main', class: cls, thread: d.thread ?? ev.tkey?.thread ?? (ev.flags?.includes('thread-not-yours') ? null : ev.thread),
+    obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : handedObligations(ev, cls))] })
   return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice || ev.item_kind === 'peer_cancel' ? 'tg' : 'inbox', event: ev.id,
     fields: { source_kind: wakeItemOf(ev, routerCfg()).kind, from: ev.from,
       ...(d.wake_at != null ? { wake_at: d.wake_at } : {}),
@@ -3303,11 +3305,15 @@ function stoppedDelivery(ev: InEvent): string {
 
 function stoppedItem(ev: InEvent, t: Thread, laneId: string | null): Decision {
   recordIncomingHop(t, ev); saveState()
-  const text = `已關閉的對話線又收到 ${ev.from} 的訊息：沒有投遞，沒有回覆（當初關閉的原因：${t.stopped}）。內容：${ev.text.slice(0, 160)}`
+  const call = meshCall(ev)
+  const quiet = call && (ev.no_reply || ev.urgency === 'silent')
+  const followup = call && !quiet
+  const text = `已關閉的對話線又收到 ${ev.from} 的訊息：${followup ? '併批交給主線' : '沒有投遞，沒有回覆'}（當初關閉的原因：${t.stopped}）。內容：${ev.text.slice(0, 160)}`
   ledger({ lane: laneId ?? 'router', thread: t.id, event: ev.id, kind: 'fyi', text })
-  // M3: a record that owes nothing (information: it rides the main's next digest, it wakes nobody)
-  recordInbound(ev, { owner: 'router', lane: laneId && laneId !== 'main' ? laneId : null, thread: t.id, fields: { stop: { why: 'already-stopped', thread: t.id, note: t.stopped }, did: text,
-    ...(meshCall(ev) && (ev.no_reply || ev.urgency === 'silent') ? { stopped_delivery: stoppedDelivery(ev) } : {}) } })
+  // The take summary delivers the lookup link. Completing that delivery still leaves the peer's question owed.
+  recordInbound(ev, { owner: 'router', lane: laneId && laneId !== 'main' ? laneId : null, thread: t.id,
+    obligations: followup ? handedObligations(ev, evClassOf(ev)).filter(o => o.kind === 'peer') : [],
+    fields: { stop: { why: 'already-stopped', thread: t.id, note: t.stopped }, did: text, ...(quiet ? { stopped_delivery: stoppedDelivery(ev) } : {}) } })
   return { rule: 'thread-gate', target: 'ledger', lane: laneId ?? undefined, note: `already stopped (${t.stopped}): recorded, nobody woken`, thread: t.id }
 }
 
@@ -6858,6 +6864,10 @@ function eventObligations(ev: InEvent, cls: EvClass, task = false): any[] {
   const run = cls === 'scheduled' && ev.meta?.run_id ? String(ev.meta.run_id) : null
   if (run && !takingItems()) obs.push({ kind: 'receipt', level: 'run', run_id: run })
   return obs
+}
+function handedObligations(ev: InEvent, cls: EvClass) {
+  return eventObligations(ev, cls).map(o => ({ ...o, state: 'handed',
+    ...(o.kind === 'peer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))
 }
 function openLaneEvent(ev: InEvent, lane: Lane): void {
   if (!events || events.get(ev.id)) return

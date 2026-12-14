@@ -561,7 +561,7 @@ export function createMain(E: MainEnv) {
 
   /** 002w (B, gaps 8, 9): what a turn of the main works on: the items bound to prompt `p` (not the digest) and their events; a turn that took in nothing
    *  carries on the gen's work (the last turn that took items in: `carried`). Every per-turn duty reads this one set: the Stop check's hold, the last-words
-   *  check's context, mark_no_reply, and (lanes.ts mainTurn) what the main's reply and send_to_agent meet. */
+   *  check's context, mark_no_reply, and (lanes.ts mainTurn) what the main's Telegram reply meets. */
   function turnWork(g: Row, p: string): { items: Row[]; events: string[]; carried: boolean } {
     const its = items(r => (r.state === 'bound' || r.state === 'done') && r.gen === g.id && r.prompt_id === p && r.kind !== 'digest')
     const w = its.length ? undefined : work.get(g.id)

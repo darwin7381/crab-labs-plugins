@@ -3459,6 +3459,14 @@ test('a thread stop hands the triggering Item to main once and the next main del
     expect(r.outcomes(first.id)).toEqual(['reassigned', 'in_session', 'completed'])
     expect(r.outcomes(later.id)).toEqual(['in_session', 'completed'])
     expect(later.state).toBe('completed')
+    // Completing a batched delivery does not answer the question in it.
+    const answers = () => L.__events().mainObs(key).filter(o => o.kind === 'peer')
+    expect(answers()).toMatchObject([{ to: 'eve', level: 'answer', state: 'handed' }])
+    await L.mainSentTo('eve', null, null, 'another question', '900')
+    expect(answers()).toHaveLength(1)
+    await L.mainSentTo('eve', thread, key, 'the answer', '901')
+    expect(answers()).toEqual([])
+    expect(L.__events().mainObs('item-' + first.id + '-v1')).toContainEqual(expect.objectContaining({ kind: 'peer', to: 'eve' }))
     // Ruling 53: seeing the lookup line did not open or check the stored letter.
     expect(r.outcomes(mail.id)).toEqual(['in_session', 'completed'])
     expect(mail.events!.at(-1)?.kind).toBe('mail_unread')

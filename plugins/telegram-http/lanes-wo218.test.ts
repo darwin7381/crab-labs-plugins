@@ -263,7 +263,7 @@ test('WO-227: a stopped call reaches M1 only on reassignment, later calls batch 
   const reports: any[] = []
   L.holdMainOffers(60_000)
   L.useItemReceiver({
-    claims: { owns: (id: string) => id === '701' || id === '703', inSession: () => false }, mode: { active: true },
+    claims: { owns: (id: string) => id === '701' || id === '703', inSession: () => false, blocked: () => false }, mode: { active: true },
     receive: async (refs: any[]) => ({ given: new Set(refs.map(r => r.onsen_item_id)), gone: new Set() }),
     report: (refs: unknown, outcome: string, fields: unknown) => reports.push({ refs, outcome, fields }),
   } as any)
@@ -281,9 +281,12 @@ test('WO-227: a stopped call reaches M1 only on reassignment, later calls batch 
     expect(L.__events().mainObs(stop.id)).toContainEqual(expect.objectContaining({ kind: 'peer', req: '701' }))
     expect(await L.routeEvent(next)).toMatchObject({ rule: 'thread-gate', target: 'main', batch: true })
     expect(items(next.id)).toMatchObject([{ reason: 'batched', onsen_items: [{ onsen_item_id: '702', route_note: expect.stringContaining('已交主線，併批') }] }])
+    expect(L.__events().mainObs(next.id)).toMatchObject([{ kind: 'peer', level: 'answer', to: 'eve', req: '702' }])
+    expect(items(next.id)[0].notif.params.content).toContain('reply_to="702"')
     expect(reports).toHaveLength(1)
     expect(await L.routeEvent(quiet)).toMatchObject({ target: 'ledger' })
     expect(items(quiet.id)).toHaveLength(0)
+    expect(L.__events().mainObs(quiet.id)).toEqual([])
     expect(reports.slice(1)).toMatchObject([{ refs: [{ onsen_item_id: '703' }], outcome: 'completed', fields: { note: expect.stringContaining('只記帳') } }])
   } finally {
     L.useItemReceiver(undefined)
