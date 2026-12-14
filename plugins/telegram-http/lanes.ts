@@ -2252,6 +2252,14 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
       ev.notif = { ...ev.notif, params: { ...p, meta: { ...p?.meta, reply_to_id: ev.mail_call } } }
     }
   }
+  // A withdrawal must reach the session even when no_reply traffic normally
+  // goes only to the ledger. The notice itself creates no reply obligation.
+  if (ev.item_kind === 'peer_cancel' && ev.verified && ev.meta?.onsen_peer_id) {
+    if (ev.onsen_items?.length) ev.id = itemEventId(ev.onsen_items[0]!)
+    const d: Decision = { target: 'main', rule: 'peer-cancel' }
+    toMain(ev, d, { owesOnlyMain: true })
+    return d
+  }
   if (ev.onsen_items?.some(r => r.main)) return routeMainItem(ev)
   if (ev.onsen_items?.length) ev.id = itemEventId(ev.onsen_items[0]!)
   const cfg = routerCfg()
@@ -2996,7 +3004,7 @@ function toMain(ev: InEvent, d: Decision, opt: { owesOnlyMain?: boolean } = {}):
   const cls = evClassOf(ev)
   recordInbound(ev, { owner: 'main', class: cls, thread: d.thread ?? ev.tkey?.thread ?? (ev.flags?.includes('thread-not-yours') ? null : ev.thread), obligations: [{ kind: 'main', level: 'handed', owner: 'main' }, ...(opt.owesOnlyMain || notice ? [] : eventObligations(ev, cls)).map(o => ({ ...o, state: 'handed',
     ...(o.kind === 'peer' ? { due_at: Date.now() + PROMISE_MIN * 60_000, what: String(ev.text ?? '').slice(0, 160) } : {}) }))] })   // 002w (B, gap 9): the answer is due
-  return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice ? 'tg' : 'inbox', event: ev.id,
+  return main.enqueue(kind, notif, { via: ev.source === 'telegram' || ev.meta?.from_kind || notice || ev.item_kind === 'peer_cancel' ? 'tg' : 'inbox', event: ev.id,
     fields: { source_kind: wakeItemOf(ev, routerCfg()).kind, from: ev.from,
       ...(ev.queue_sender && !ev.onsen_items?.length ? { queue_sender: ev.queue_sender } : {}),
       ...(ev.person_message_ids?.length ? { person_message_ids: ev.person_message_ids } : {}), ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}) }, ...(d.batch ? { batched: true } : {}) })   // WO-164: batched

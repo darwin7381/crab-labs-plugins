@@ -449,11 +449,13 @@ test('pull with recording off waits for transcript intake, including replies and
     ['peer_call', { text: '可以，做', msg_id: 8912, reply_to_id: 8101, no_reply: true }],
     ['peer_mail', { text: '補充細節', msg_id: 321, line: 'mail' }],
     ['peer_call', { text: '無外部編號' }],
+    ['peer_cancel', { text: 'eve 撤回了呼叫 #8912', withdrawn_call_id: '55', no_reply: true }],
   ] as const) {
     const { seq } = put('zed', 'eve', null, kind, { ...payload, logged: true })
     expect(await until(() => sndSeen.some(n => n.content === payload.text), 8000)).toBe(true)
     const command = { line: 'call', to: 'eve', because: '等確認', text: 'GO', if_no_newer_from: 'seen' }
     const meta = sndSeen.find(n => n.content === payload.text)!.meta
+    expect(meta.onsen_peer_id).toBe('cm' + (10000 + seq))
     const prompt = `<channel source="plugin:agent-inbox:agent-inbox" user="eve" ts="${meta.ts}" onsen_peer_id="${meta.onsen_peer_id}">${payload.text}</channel>`
     const id = 'cm' + (10000 + seq)
     const timestamp = new Date().toISOString()
@@ -488,3 +490,16 @@ test('pull with recording off waits for transcript intake, including replies and
     expect(store.sends.at(-1).if_no_newer_from).toBe(77)
   }
 }, 30000)
+
+test('pull routes a cancellation into the main even though it owes no reply', async () => {
+  const text = 'eve 撤回了呼叫 #8991'
+  const { seq } = enqueue('eve', null, 'peer_cancel', { text, withdrawn_call_id: '71', no_reply: true, logged: true })
+  const row = () => {
+    try {
+      return readFileSync(join(on.stateDir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n')
+        .map(l => JSON.parse(l)).find(r => r.notif?.params?.content === text)
+    } catch { return null }
+  }
+  expect(await until(() => !!row(), 5000)).toBe(true)
+  expect(row().notif.params.meta).toMatchObject({ user: 'eve', no_reply: 'true', onsen_peer_id: 'cm' + (10000 + seq) })
+}, 10000)

@@ -898,3 +898,13 @@ for (const mode of ['pull', 'take']) test(mode + ' keeps Joey’s DM on the pers
   expect(routes.find(r => r.text === payload.text)).toMatchObject({ source: 'telegram', rule: 'wake:joey' })
   expect(d.log().split('\n').filter(line => line.includes('unknown member kind for joey'))).toHaveLength(1)
 })
+
+test('a take cancellation notice reaches the main with its own peer id', async () => {
+  const d = await daemon()
+  const text = 'eve 撤回了呼叫 #8912'
+  d.f.add('812', 'notice', { from: 'eve', session_id: 'main', payload: { text, no_reply: true, logged: true, withdrawn_call_id: '55' } })
+  const row = () => d.journal().find(l => l.notif?.params?.content === text)
+  await waitFor(() => !!row())
+  expect(row().notif.params.meta).toMatchObject({ user: 'eve', no_reply: 'true', onsen_peer_id: 'cm812' })
+  expect(row().onsen_items[0].onsen_item_id).toBe('812')
+})

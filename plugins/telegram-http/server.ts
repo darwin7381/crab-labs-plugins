@@ -5503,7 +5503,9 @@ async function routeInboxItem(row: InboxItem, edit: boolean): Promise<void> {
   if (row.call_id != null) payload.call_id = row.call_id
   const refs = Object.fromEntries(row.refs.map(r => [r.kind, r.value]))
   if (row.kind === 'mail' && refs.mail) refs.conversation ??= refs.mail
-  const result = await deliverPulled({ seq: row.number, kind: kinds[row.kind] ?? row.kind, sender: row.from, relay: row.relay,
+  const cancellation = row.kind === 'notice' && payload.withdrawn_call_id
+  const result = await deliverPulled({ seq: row.number, kind: cancellation ? 'peer_cancel' : kinds[row.kind] ?? row.kind,
+    ...(cancellation ? { peer_message_id: 'cm' + row.id } : {}), sender: row.from, relay: row.relay,
     dedupe: 'item:' + row.id, refs, payload }, false, item)
   if (result === 'later') throw new Error('peer delivery did not reach the router for ' + row.id)
 }
@@ -5529,7 +5531,7 @@ async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promi
   const unverified = it.unverified === true
   const verdict: Verdict = { sender, verified: !unverified, relay, forged: unverified && resolveInbound(undefined, sender, undefined, loadTable()).forged }
   const key = itemKey(it)
-  const peerId = verdict.verified && (it.kind === 'peer_call' || it.kind === 'peer_mail') ? it.peer_message_id ?? undefined : undefined
+  const peerId = verdict.verified && (it.kind === 'peer_call' || it.kind === 'peer_mail' || it.kind === 'peer_cancel') ? it.peer_message_id ?? undefined : undefined
   const out = await deliverInbound({ ...p, dedupe: key ?? undefined }, verdict, { holdUnsigned: false, trusted: true, src: 'onsen', item, peerId })
   if (out.json.duplicate === true) return 'duplicate'
   const ok = out.json.injected === true || out.json.ignored != null
