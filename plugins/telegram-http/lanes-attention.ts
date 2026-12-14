@@ -38,7 +38,7 @@ type Origin = { peer: string; source: string; key: string; deadline?: string; ki
 // Ignore only a whole zero-count clause. Removing "0 次失敗" from inside
 // "重試 10 次失敗" would hide a failure from both paths.
 function facts(text: string): string[] {
-  const clear = /^(?:(?:沒有|未發生|無|零|0\s*次?)\s*(?:失敗|故障|異常|錯誤)|(?:沒有人|無人|沒人)在等(?:待)?|(?:no|zero|0) (?:failures?|errors?))$/i
+  const clear = /^(?:(?:沒有|未發生|無|零|0\s*[次筆]?)\s*(?:失敗|故障|異常|錯誤)|(?:沒有人|無人|沒人)在等(?:待)?|(?:no|zero|0) (?:failures?|errors?))$/i
   return text.split(/[。；;，,！!\n]|\.(?:\s+|$)/).map(s => s.trim()).filter(s => s && !clear.test(s))
 }
 
@@ -48,7 +48,7 @@ function urgentSignal(text: string): boolean {
   const incident = /失敗|故障|異常|錯誤|掛了|當機|逾時|超時|中斷|停機|已停|停止|停掉|停用|壞了|打不開|做不了|被擋|外洩|洩漏|洩露|泄露|緊急|立刻|立即|急件|\b(?:fail(?:s|ed|ing|ures?)?|errors?|down|offline|blocked|outage|crash(?:ed)?|stop(?:ped)?|halt(?:ed)?|time(?:d? out|outs?)|leak(?:ed)?|breach|urgent|asap|critical)\b/i
   const money = /真金白銀|動錢|真錢|真單|實盤|實單|下單|停單|停損|虧損|爆倉|保證金|付款|轉[帳賬]|匯款|出金|扣款|錢包|\b(?:money|live (?:order|trade|funds)|transfer|payment|withdrawal|margin|liquidat(?:ed|ion)|loss(?:es)?)\b|(?<![a-z])(?:BTC|ETH|USD[CT]?|TWD)(?![a-z])/i
   const action = /有人等|在等|等你|等主線|等不起|問進度|要排程|決定|決策|拍板|核准|簽核|\b(?:decide|approval|approve|awaiting|waiting(?! for a timer\b)|Joey (?:just )?asked)\b/i
-  return incident.test(text) || money.test(text) || action.test(text) || asksForResponse(text)
+  return incident.test(text) || money.test(text) || action.test(text) || asksForResponse(text.replace(/^你要的/, ''))
 }
 
 function immediate(origin: Origin, deadline: number, at: number, clauses: string[]): boolean {
@@ -57,18 +57,46 @@ function immediate(origin: Origin, deadline: number, at: number, clauses: string
     clauses.some(urgentSignal)
 }
 
-// With no explicit choice, require positive evidence in every part of the
-// handoff. A successful delivery followed by an unfamiliar request is urgent.
+// Recognize references as supporting detail only. Bound paths and links to
+// their tokens so an unfamiliar suffix still needs to be classified.
+const artifact = /https?:\/\/[a-z0-9_./?=+&#%~:@-]+|(?:^|(?<=[\s:：在見(（]))(?:[.~]?\/|\.\.\/|[\w.-]+\/)[\w./~@%+-]+…?/gi
+const workId = /(?:#|\b(?:WO|run|ticket|issue|item|mail|id)[-:# ]+)\d+\b|\bcommit[:：\s]+[a-f0-9]{6,40}\b/gi
+const clock = /(?:今天|明天|今日|明日|週[一二三四五六日]|tomorrow|today)?\s*(?:上午|下午|早上|晚上)?\s*(?:[01]?\d|2[0-3])[:：][0-5]\d(?!\d)(?:\s*[（(]?(?:[台臺]北(?:時間)?|(?:UTC|GMT)(?:[+-]\d{1,2})?|Z|am|pm)[)）]?)?/i
+function confirmation(s: string): boolean {
+  if (/^(?:(?:時間|時段)已?確認|已確認|confirmed|time confirmed|照原定時間|沒問題)$/i.test(s)) return true
+  const time = clock.exec(s)
+  if (!time) return false
+  const before = s.slice(0, time.index).trim()
+  const after = s.slice(time.index + time[0].length).trim()
+  const cue = /^(?:(?:時間|時段)?已?確認|預計|照你(?:定|說|排)的|ETA|(?:time )?confirmed(?: for)?)\s*[:：]?$/i
+  if (cue.test(before)) return /^(?:交付|交件|完成|可以|沒問題)?$/.test(after)
+  return !before && /^(?:確認|可以|沒問題|前我交給你|confirmed|works for me)$/i.test(after)
+}
+
+const delivery = /^(?:例行|你要的|你請我做的|本輪)?(?:對帳表|測試報告|報表|報告|週報|日報|結果|摘要|清單|附件|檔案|資料|工作|工單|PR)?(?:已經?|完成)?(?:交件|交付|提交|上傳|附上|送達|合併|送出|放在|開立)$|^附上(?:報表|報告|清單|附件)$|^結果在附件$/i
+const progress = /^(?:已?收到|收訖|好的?|了解|進行中|處理中|(?:進度(?:更新)?[：:]?(?:工單)?(?:已?完成)?|已?完成)\d{1,3}%)$/
+const result = /^(?:例行結果|(?:例行|排程)(?:任務|作業|檢查|結果)?[：:]?已?(?:成功|完成|正常|正常完成)|(?:本輪)?(?:工單|淨額核對|核對|檢查|測試|報表|報告)已?完成|(?:檢查|測試)通過)$/
+const englishDelivery = /^(?:the )?(?:(?:requested|weekly|daily) )?(?:report|delivery|work|PR) (?:attached|submitted|(?:is )?completed?|delivered|merged|ready)$/i
+const englishUpdate = /^(?:ack(?:nowledged)?|got it|ok(?:ay)?|in progress|progress(?: update)?[：:]?\s*\d{1,3}%|routine result|scheduled (?:job|run) (?:completed|succeeded)|tests passed)$/i
+const detail = /^(?:(?:連結|檔案|路徑|結果|附件|報表|報告)(?:見|在|放在)?|見|PR|file|link|see)?$/i
+
+// Every substantive clause needs positive evidence. A path, an ID, or a
+// zero-count clause can accompany the delivery but cannot establish it.
 function routineHandoff(clauses: string[], kind?: string): boolean {
   const scheduled = /^(?:schedule|scheduled|mesh-scheduled)$/.test(kind ?? '')
   let routine = false
   for (const clause of clauses) {
-    const delivery = /^(?:【交件】|(?:例行|你要的|你請我做的)?(?:報表|報告|週報|結果|清單|附件|檔案|資料|工作)?(?:已經?|完成)?(?:交件|交付|提交|上傳|附上|送達)|(?:the )?(?:requested )?(?:report|delivery|work) (?:attached|submitted|(?:is )?completed?|delivered))$/i
-    const confirmation = /^(?:時間確認|時段確認|已確認|confirmed|time confirmed)$|^(?:(?:時間|時段)?已?確認|預計|ETA|time confirmed|confirmed)\s*[:：]?\s*[0-2]?\d:[0-5]\dZ?\s*(?:交件|完成)?$|^[0-2]?\d:[0-5]\dZ?\s*(?:確認|可以|沒問題|confirmed)$/i
-    const progress = /^(?:已?收到|收訖|好的?|了解|進行中|處理中|(?:進度(?:更新)?[：:]?\s*(?:已?完成)?|已?完成)\s*\d{1,3}%|ack(?:nowledged)?|got it|ok(?:ay)?|in progress|progress(?: update)?[：:]?\s*\d{1,3}%)$/i
-    const result = /^(?:例行結果|routine result|(?:例行|排程)(?:任務|作業|檢查)?已?(?:成功|完成|正常)|scheduled (?:job|run) (?:completed|succeeded))$/i
-    if (!(delivery.test(clause) || confirmation.test(clause) || progress.test(clause) || result.test(clause) ||
-      scheduled && /^(?:正常|成功|已完成|(?:the )?job is waiting for a timer|completed|success)$/i.test(clause))) return false
+    const words = clause.replace(artifact, '').replace(workId, '')
+    const headed = /^(?:【交件】|交件\s*[:：])/.exec(words)
+    if (headed) routine = true
+    const body = words.slice(headed?.[0].length ?? 0).replace(/[（(]\s*[）)]/g, '')
+      .trim().replace(/[:：]$/, '').trim().replace(/\s+/g, ' ')
+    if (headed && !body) continue
+    if (words !== clause && detail.test(body)) continue
+    const compact = body.replace(/ /g, '')
+    if (!(delivery.test(compact) || progress.test(compact) || result.test(compact) ||
+      englishDelivery.test(body) || englishUpdate.test(body) || confirmation(body) ||
+      scheduled && /^(?:正常|成功|已完成|(?:the )?job is waiting for a timer|completed|success)$/i.test(body))) return false
     routine = true
   }
   return routine

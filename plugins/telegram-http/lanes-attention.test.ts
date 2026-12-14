@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { handoffPlan, sameMatter, wakeCounts, canWait, idleDelay } from './lanes-attention.ts'
-import { urgentDespiteWait, urgentHandoffs } from './test-fixtures/handoff-cases.ts'
+import { deliveries, sameKey, updates, urgentDespiteWait, urgentHandoffs } from './test-fixtures/handoff-cases.ts'
 import { memberView, memberLine } from './watch-view.ts'
 import { ObservationAccepts } from './onsen-accepts.ts'
 
@@ -80,6 +80,19 @@ test('omitted urgency only defers recognized routine work, calls and alerts alwa
     if (kind !== 'peer') expect(handoffPlan({ text, urgency: 'can_wait' }, { ...origin, kind }).urgency, kind).toBe('now')
     else expect(handoffPlan({ text: '例行交件，' + text }, { ...origin, kind }).urgency, text).toBe('now')
   }
+})
+
+test('routine deliveries, progress and confirmations accept references but never hide another clause', () => {
+  const origin = { source: 'lane', peer: 'trader', key: 'ticket:123', kind: 'peer' }
+  const inputs = [...deliveries, ...updates, ...sameKey.map(([, text]) => text)]
+  expect(inputs.filter(text => handoffPlan({ text }, origin).urgency !== 'can_wait')).toEqual([])
+  for (const text of inputs) {
+    expect(handoffPlan({ text: text + '\n另有一件事' }, origin).urgency, text).toBe('now')
+    expect(handoffPlan({ text: text + '\n金鑰外洩', urgency: 'can_wait' }, origin).urgency, text).toBe('now')
+    expect(handoffPlan({ text, urgency: 'now' }, origin).urgency, text).toBe('now')
+  }
+  for (const text of ['#9900', '/var/tmp/results.csv', 'commit 21c1abc', 'PR #318', '09:30 UTC', '0 錯誤', '報表已交付：/tmp/x.csv 請簽核', '報表已交付：/tmp/x.csv 另有安排'])
+    expect(handoffPlan({ text }, origin).urgency, text).toBe('now')
 })
 
 test('urgent signals override can_wait anywhere in a handoff, including zero-count lookalikes', () => {
