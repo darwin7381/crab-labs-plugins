@@ -432,6 +432,7 @@ function mainEnv() {
     callId: (event: string) => callOfEvent(event)?.id ?? events?.get(event)?.call_id,
     checkCall: D.checkWaitingCall && ((id: string, why: CallWait, r: Row) => D.checkWaitingCall!(id, why, eventThreads.get(String(r.event)) ?? events?.get(String(r.event))?.thread ?? undefined)),
     done: itemDone,
+    holdClosed,
     undone: itemUndone,
     tellJoey: (text: string, rule: string, evs: string[] = []) => {
       if (rule === 'main-wall-up' || rule === 'main-wall-down') {                   // PL4: the main's own wall
@@ -447,7 +448,7 @@ function mainEnv() {
       ledger({ lane: 'router', kind: 'notify', text: `[push] ${text}`, refs: { tier: 'push', tier_rule: rule, escalated: true, ...(evs.length ? { events: evs } : {}) } })
       // WO-192 point 5 (Chiron 11:10Z): a notice written into Onsen whose Telegram send is still to come is said, as a lane's line (sendLine): it answers
       const held: { said?: string } = {}
-      void pushJoey(undefined, text, false, undefined, undefined, held).then(id => {
+      void pushJoey(undefined, text, false, undefined, undefined, held, rule === 'main-cut').then(id => {
         const said = id == null && !!held.said
         routerToldJoey(evs, said ? 'onsen' : id, rule)
         logos('lane.notify', { escalated: true, tier: 'push', tier_rule: rule, message_id: id, events: evs, ...(said ? { onsen_first: 'telegram-pending' } : {}) })
@@ -579,6 +580,25 @@ function mainTookItems(items: Row[]): void {
       void inboxPost('/lanes/scheduler', { run_id: run, action: 'ack' }).then(r => D.log('info', `lanes: scheduler run ${run} taken by the main: ${r?.text ?? 'the agent-inbox daemon did not answer'}`))
     }
   }
+}
+
+// WO-S2: an independent obligation with no delivery item. Only handoff_done
+// closes it. The usual message(ho-...) lookup pages through the full ledger entry.
+function holdClosed(id: string, items: { row: Row; text: string }[]): void {
+  const body = items.map(({ row, text }, i) => {
+    const heading = `${i + 1}. ${row.from ?? row.kind} · ${row.event ?? row.id}`
+    // Private notices never go to the ledger, its mirror, or another session's message tool.
+    if (row.target === PRIVATE_MAIN_TARGET || row.watch_result) {
+      const file = `${id}-${i}.txt`
+      writeFileSync(join(LANES_DIR, file), text, { mode: 0o600, flag: 'wx' })
+      return `${heading}（主線專用，全文見 .lanes/${file}）`
+    }
+    return `${heading}\n${text}`
+  }).join('\n\n')
+  ledger({ lane: 'router', event: id, kind: 'escalation', text: `〔${id}〕${body}`, refs: { handoff: id } })
+  const what = `請接手 ${items.length} 則未完成訊息，全文：message("${id}")，處理完用 handoff_done(id="${id}") 勾掉`
+  events.open(id, { class: 'followup', owner: 'main', from: 'router', text: what,
+    obligations: [{ kind: 'main', level: 'held', owner: 'main', handoff: id, what }] })
 }
 
 // lanes-golive: what the main still owes survives its compaction. The daemon (the one writer) keeps .lanes/open-handoffs.md, read-only, one line per open
@@ -6621,14 +6641,14 @@ function joeyReplyTo(ev: InEvent | undefined): number | undefined {
 }
 /** `held` (WO-192, ONSEN_FIRST): set when the line is written into Onsen and Telegram has not taken it yet (null is returned: no Telegram id): its
  *  sentence, for a caller that tells the lane (sendLine); the line is said, never to be sent again */
-async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, replyTo?: number, owner?: string, held?: { said?: string }): Promise<number | null> {
+async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, replyTo?: number, owner?: string, held?: { said?: string }, inline = false): Promise<number | null> {
   if (!D.sendBot || !D.joeyChatId) return null
   // the true owner of the event is stamped on the message whenever it is not the lane that writes (M3; a wrong claim in the text is corrected here)
   const head = lane ? `〔${D.agent}·${laneLabel(lane)}${owner && owner !== laneLabel(lane) ? `｜負責：${owner}` : ''}〕` : `〔${D.agent}·分流器〕`
   // WO-192: a line sent later (Telegram failed first) is the lane's too, for Joey's replies to it
   const late = (ids: number[]): void => { if (lane && ids.length) { for (const x of ids) S.botmsgs[String(x)] = lane.id; saveState() } }
   try {
-    const id = await D.sendBot(D.joeyChatId(), `${head}\n${text}`, { late, silent, topic: lane?.topic, label: head, ...(replyTo ? { replyTo } : {}), ...(lane ? { laneId: lane.id } : {}) })   // Onsen (WO-139): laneId; WO-192: late
+    const id = await D.sendBot(D.joeyChatId(), `${head}${inline ? ' ' : '\n'}${text}`, { late, silent, topic: lane?.topic, label: head, ...(replyTo ? { replyTo } : {}), ...(lane ? { laneId: lane.id } : {}) })   // Onsen (WO-139): laneId; WO-192: late
     if (lane) { S.botmsgs[String(id)] = lane.id; saveState() }
     return id
   } catch (e) {
@@ -9650,6 +9670,8 @@ function appendTool(a: any, who: { lane: string; thread?: string; event?: string
 export function mainToolDefs(): any[] {
   const commitmentWaiter = takingItems() ? 'the member named in who' : 'Joey'
   return [
+    { name: 'handoff_done', description: '[lanes · main only] Check off a held message batch from open-handoffs.md after reading message(id) and handling it.',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
     { name: 'open_worker', description: '[lanes · main only] Open a worker lane: a parallel headless session bound to a new thread of your conversation with Joey (he sees it as a topic). Joey talks to it in that thread; it reports there. Use for long tasks.',
       inputSchema: { type: 'object', properties: { title: { type: 'string' }, brief: { type: 'string', description: 'Everything the worker needs: goal, constraints, what done looks like.' } }, required: ['title', 'brief'] } },
     { name: 'fork', description: '[lanes · main only] Fork this session (full context so far) into a fork lane to work on a side task. Its result lands in the ledger and your next digest; it never merges back silently.',
@@ -9680,7 +9702,7 @@ export function mainToolDefs(): any[] {
       inputSchema: { type: 'object', properties: LEDGER_QUERY_PROPS } },
   ]
 }
-export function isMainTool(name: string): boolean { return (name === 'receipt' && takingItems()) || ['open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'commitment_reschedule', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
+export function isMainTool(name: string): boolean { return (name === 'receipt' && takingItems()) || ['handoff_done', 'open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'commitment_reschedule', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
 
 /** lanes-golive: a worker lane bound to a new topic in Joey's private chat (createForumTopic with his user id; Bot API 10.5 private-chat topics), or null when
  *  the bot cannot open one (LANES_WORKER_TOPICS=off, no Telegram in this daemon, the bot's topic mode is off or lets the user open topics, or the API
@@ -9914,6 +9936,13 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
   if (!isMainMcpSession(mcpSid)) return `refused: ${name} is only available to ${D.agent}'s registered main session (you are not it).`
   switch (name) {
     case 'receipt': return mainReceipt(a)
+    case 'handoff_done': {
+      const id = String(a.id ?? '')
+      const held = events.obsOf(events.get(id)).find(o => o.kind === 'main' && o.level === 'held' && o.state === 'open')
+      if (!held) return 'refused: unknown or already completed batch'
+      events.set(id, held.id, { state: 'met', by: 'handoff_done' })
+      return `已勾掉 ${id}`
+    }
     case 'open_worker': {
       const title = String(a.title ?? '').trim(), brief = String(a.brief ?? '').trim()
       if (!title || !brief) return 'open_worker needs title and brief'

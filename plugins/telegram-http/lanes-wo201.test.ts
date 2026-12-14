@@ -13,6 +13,9 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { randomUUID } from 'crypto'
 import { CUT_REOFFERS, MAIN_FAIL_MAX, MAIN_STUCK_MS, INTERRUPTED_LINE } from './lanes-main.ts'
+import { labelParts } from './telegram-bridge/tg-format.ts'
+import { withoutOnsenLabel } from './onsen-connector.ts'
+import { MessageTool } from './message-tool.ts'
 import { genuineAssistantAfterFile, GENUINE_AFTER_MARGIN_MS } from './liveness.ts'
 const L = await import('./lanes.ts?wo201-test') as typeof import('./lanes.ts')
 const dir = mkdtempSync(join(tmpdir(), 'lanes-wo201-'))
@@ -172,8 +175,9 @@ test(`WO-201 (c): an item bound and the process dies with no genuine output afte
   await kill(g2)                                                                           // dies again before the model said anything
   expect(row(id)).toMatchObject({ state: 'done', reason: 'cut_twice', cuts: 2, cut_by: 'gen_end' })
   await sleep(20)
-  const told = sent.slice(k).filter(s => s.includes('主線兩次在讀進下面的訊息之後') && s.includes('c: 查 mock-api 的錯誤率'))
-  expect(told.length).toBe(1); expect(told[0]).toContain('還沒有任何輸出就結束了（行程不在了）'); expect(told[0]).toContain('還要處理的話請再說一次')
+  expect(sent.slice(k)).toHaveLength(1)
+  expect(sent[k]).toMatch(/^〔adam·分流器〕.*1 則.*message\("ho-[\w-]+"\)$/)
+  expect(sent[k]).not.toContain('mock-api')
   const g3 = await startMain()
   await M().tick()
   expect(offeredTimes(id)).toBe(2)
@@ -259,7 +263,7 @@ test(`WO-201 (e): a StopFailure that is not an account kind: the item waits its 
   await hook(g, 'StopFailure', { prompt_id: p5, error: 'unknown', reason: 'API Error' })
   expect(row(id)).toMatchObject({ state: 'done', reason: 'stop_failure_gave_up', fails: MAIN_FAIL_MAX + 1 })
   await sleep(20)
-  const gave = sent.slice(j).filter(s => s.includes('不會再自動交給主線') && s.includes('e: 重算十一月的月報'))
+  const gave = sent.slice(j).filter(s => s.includes('不會再自動交給主線') && s.includes('message("ho-'))
   expect(gave.length).toBe(1)
   await M().pump(); await M().tick()
   expect(offeredTimes(id)).toBe(MAIN_FAIL_MAX + 1)
@@ -617,3 +621,45 @@ test('1.59.41 (Chiron #203365): a subagent\'s SessionStart (sub:true, no source:
   await kill(g)
   settleAll()
 })
+
+test('WO-S2: two mid-turn deaths leave one full 22-message handoff until the registered main checks it off', async () => {
+  settleAll()
+  const g = await startMain(), prompt_id = P()
+  const texts = Array.from({ length: 22 }, (_, i) => `第${i + 1}則 ${'細節'.repeat(50)}\n結尾${i + 1}。`)
+  const first = await joey(texts[0]!)
+  await hook(g, 'UserPromptSubmit', { prompt_id, dids: [first] })
+  const ids = [first]
+  for (const text of texts.slice(1)) ids.push(await joey(text))
+  await hook(g, 'PostToolUse', { prompt_id, tool_name: 'Read' })
+  await hook(g, 'PreToolUse', { prompt_id, tool_name: 'Read' })
+  answers(g)
+  await kill(g)
+  const second = await startMain(), retry = P()
+  await hook(second, 'UserPromptSubmit', { prompt_id: retry, dids: ids })
+  await hook(second, 'PreToolUse', { prompt_id: retry, tool_name: 'Read' })
+  const before = sent.length
+  await kill(second)
+  expect(ids.every(id => row(id).reason === 'cut_twice')).toBe(true)
+  const lines = () => readFileSync(L.openHandoffsFile(), 'utf8').split('\n').filter(l => l.startsWith('- '))
+  expect(lines()).toHaveLength(1)
+  const id = lines()[0]!.match(/message\("(ho-[\w-]+)"\)/)?.[1]
+  expect(id).toBeTruthy()
+  expect(lines()[0]).toContain('handoff_done')
+  expect(sent.slice(before)).toHaveLength(1)
+  expect(sent[before]).toMatch(/^〔adam·分流器〕.*22 則.*message\("ho-[\w-]+"\)$/)
+  expect(sent[before]).toContain(id!)
+  expect(sent[before]).not.toContain('細節')
+  const body = withoutOnsenLabel(sent[before]!, 'router', 'adam', L.kindName)
+  expect(labelParts('〔adam·分流器〕', body, 4096, true)).toEqual({ plain: [sent[before]], rich: [sent[before]] })
+  const full = await new MessageTool('adam', dir, dir, dir).call({ id })
+  for (const text of texts) expect(full).toContain(text)
+  const fresh = await startMain(), p = P()
+  await hook(fresh, 'UserPromptSubmit', { prompt_id: p })
+  await hook(fresh, 'Stop', { prompt_id: p, phase: 'final' })
+  expect(L.isMainTool('handoff_done')).toBe(true)
+  expect(await L.callMainTool('handoff_done', { id }, 'other')).toContain('refused')
+  expect(lines()).toHaveLength(1)
+  await L.callMainTool('handoff_done', { id }, fresh.mcp)
+  expect(lines()).toBeEmpty()
+  await kill(fresh)
+}, 15000)

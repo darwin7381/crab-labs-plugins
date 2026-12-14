@@ -539,8 +539,8 @@ test('WO-209 an answered process cut waits through a human wall probe, then goes
   await d.hook('SessionEnd', '', { pid: 124 })
   expect(d.journal.get('msg', item)).toMatchObject({ state: 'done', reason: 'cut_twice', cuts: 2 })
   expect(told).toHaveLength(1)
-  expect(told[0]).toContain('處理到一半就結束了')
-  expect(told[0]).toContain('「半途的工作」')
+  expect(told[0]).toMatch(/^1 則.*message\("ho-[\w-]+"\)$/)
+  expect(told[0]).not.toContain('半途的工作')
   await d.hook('SessionStart', '', { pid: 125 })
   await d.main.tick()
   expect(d.offers).toHaveLength(3)
@@ -575,8 +575,8 @@ test('WO-209 one close notice describes the answered and unanswered items of the
   await d.hook('SessionEnd', '')
   for (const id of [first, late]) expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'cut_twice', cuts: 2 })
   expect(told).toHaveLength(1)
-  expect(told[0]).toMatch(/處理到一半就[^\n]*「先到」/)
-  expect(told[0]).toMatch(/還沒有任何輸出就[^\n]*「後到」/)
+  expect(told[0]).toMatch(/^2 則.*message\("ho-[\w-]+"\)$/)
+  expect(told[0]).not.toMatch(/先到|後到/)
 })
 
 test('WO-209 (1,4) a bare turn killed before final Stop gets exactly one line on the next idle stream', async () => {

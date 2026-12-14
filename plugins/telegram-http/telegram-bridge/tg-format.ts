@@ -32,10 +32,12 @@ export const labelMd = (label: string): string => label.replace(/[\\`*_~[\]<>|]/
 export function labelParts(label: string | null, body: string, limit: number, useRich: boolean, mode: 'length' | 'newline' = useRich ? 'newline' : 'length'): { rich: string[]; plain: string[] } {
   const room = Math.max(1, limit - (label ? [...label].length + 2 : 0))
   const chunks = chunk(body, room, mode)
+  // WO-S2: Onsen stripped the inline router label. Restore it on the count line.
+  const inline = label?.endsWith('·分流器〕') && /message\("ho-cut-[\w-]+"\)$/.test(body)
   if (!chunks.length) chunks.push('')
   return {
-    rich: chunks.map((c, i) => i === 0 && label ? `${labelMd(label)}\n\n${c}` : c),
-    plain: chunks.map((c, i) => i === 0 && label ? `${label}\n${c}` : c),
+    rich: chunks.map((c, i) => i === 0 && label ? `${labelMd(label)}${inline ? ' ' : '\n\n'}${c}` : c),
+    plain: chunks.map((c, i) => i === 0 && label ? `${label}${inline ? ' ' : '\n'}${c}` : c),
   }
 }
 
