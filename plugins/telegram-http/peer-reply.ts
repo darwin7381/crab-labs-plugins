@@ -17,8 +17,12 @@ export function asksForNoReply(text: string): boolean {
 
 // An answer can contain a time or a result and still ask for action in its last sentence.
 // Only a positive confirmation or delivery can waive the default. Missing punctuation alone cannot.
-// A URL, quoted question, placeholder or isolated question mark says nothing about the recipient.
-const QUESTION = /(?:嗎|呢)(?:[。？！?!\s]|$)|是否|能否|可否|能不能|可不可以|要不要|需不需要|行不行|你怎麼看|哪一個|何時能|(?:何時|誰|哪[裡個天]|幾[點時]|多少|怎麼|為什麼|什麼|如何|可以|好不好|同意|核准|批准|OK)[^。！？!?;\n]{0,50}[?？]|(?:^|[。！？!?,，.\n])\s*(?:(?:can|could|would|will|should|do|did|have|are) (?:i|we|you|they)|(?:what|which|when|where|how|why|who|is|are|has|does|any|ok|ready|thoughts|proceed|approved|approve|agreed)\b[^.\n!?？]*[?？])/i
+// Strip explicit placeholders, quoted material and URLs. An otherwise bare
+// question mark still asks for a response, including choices without a verb.
+function question(words: string): boolean {
+  const text = words.replace(/[（(]\s*[?？]\s*[)）]|(?:欄位?|\bfield)\s*(?:是|is|=|：|:)\s+[?？](?=[。\s]|$)/g, ' ')
+  return /[?？]|(?:嗎|呢)(?:[。！!\s]|$)|是否|能否|可否|能不能|可不可以|要不要|需不需要|行不行|你怎麼看|哪一個|何時能|(?:^|[。！!,，.\n])\s*(?:can|could|would|will|should|do|did|have|are) (?:i|we|you|they)\b/i.test(text)
+}
 const DECISION = /(?:請|麻煩|等|需要|要|由|交給)(?:你|您|主線)?(?:來|幫忙)?(?:定(?!時)|決定|決策|拍板|裁決|選擇|核准|批准|審批|簽核|同意)|(?:待|等你|請你)(?:核准|批准|審批|簽核|拍板|決定)|(?:你|主線)(?:來定|來決定|拍板)|\b(?:please (?:approve|decide)|your (?:approval|decision)|you (?:to )?(?:approve|decide)|approval (?:needed|required)|decide (?:on|whether))\b/i
 const REQUEST = /(?:(?<!申|你|您)請(?!求)|麻煩|勞煩|拜託|幫我|替我|給我|回我|回覆我|交給我|務必|(?:你|主線)(?:要|得|必須|需要)|需要你|等你|等主線|\b(?:please|you (?:must|need to)|(?:can|could|would) you|let me know|send me)\b)/i
 const DUE = /(?:期限|時限|截止|到期|之前|以前|點前|時前|明早前|明天前|今晚前|[\d:]+\s*[Zz]?\s*前|\b(?:by|before|deadline)\b)/i
@@ -34,7 +38,7 @@ const HAND_IN = /(?:(?:^|[\s，,。；;：:【])(?:交件|交卷|交付)(?=$|[\s
 /** A decision closes its mail unless its author explicitly asks for something else. */
 export function asksForResponse(text: string): boolean {
   const words = ownWords(text).replace(/請查收(?=[。，,！!\s]|$)/g, '')
-  return !asksForNoReply(text) && (QUESTION.test(words) || DECISION.test(words) || REQUEST.test(words) || assignsDeadline(words))
+  return !asksForNoReply(text) && (question(words) || DECISION.test(words) || REQUEST.test(words) || assignsDeadline(words))
 }
 
 export function peerReply(text: string, facts: { answer?: boolean; noReply?: boolean; deadline?: string; ask?: string } = {}): PeerReply {
@@ -44,7 +48,7 @@ export function peerReply(text: string, facts: { answer?: boolean; noReply?: boo
   const words = ownWords([informationalAsk ? undefined : ask, text].filter(Boolean).join('\n'))
     .replace(/請查收(?=[。，,！!\s]|$)/g, '')
   if (DECISION.test(words)) return 'decision'
-  if (QUESTION.test(words)) return 'question'
+  if (question(words)) return 'question'
   if (asksForNoReply(text)) return 'none'
   if (facts.deadline || words.split(/[。；;！!，,\n]/).some(assignsDeadline)) return 'deadline'
   if (REQUEST.test(words) || (ask && !informationalAsk)) return 'request'

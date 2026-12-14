@@ -178,6 +178,7 @@ test('a verified answer to our request creates no peer debt, a new request or a 
   await L.noteMainOutbound(9870, thread, 1, 'chiron', '請查價', undefined, true, { callId: '551' })
   await L.noteMainOutbound(undefined, undefined, undefined, 'chiron', '請回覆價格', undefined, true, { line: 'mail', ref: 'mail-9871' })
   await L.noteMainOutbound(9872, undefined, undefined, 'chiron', '請查價', undefined, false)
+  const requests = structuredClone(L.__lanesState().outbound)
   for (const [text, fields, owes] of [
     ['價格 43.2，來源 https://example.org/p?x=1', { reply_to_id: '9870' }, false],
     ['價格 43.2。「能否降價？」是原問題。', { answers_call: '551' }, false],
@@ -194,9 +195,11 @@ test('a verified answer to our request creates no peer debt, a new request or a 
     ['43.2。', { reply_to_id: '9870', from: 'sonn', thread }, true],
     ['43.2。', { reply_to_id: '9870', verified: false }, true],
   ] as const) {
+    // Each case answers a still outstanding request.
+    Object.assign(L.__lanesState().outbound, structuredClone(requests))
     const ev = peerMessage(String(++next), text, fields)
     L.toMainDirect(ev)
-    const t = await bindTurn([ev.id], owes)
+    const t = await bindTurn([ev.id], true)
     const s = await t.stop()
     expect(!!s.block, JSON.stringify(fields) + text).toBe(owes)
     if (!owes) expect(s.items?.[0]?.no_reply).toBe(true)
@@ -457,4 +460,35 @@ test('a mailbox read-by timestamp on a hand-in creates no lane or main reply obl
   L.toMainDirect(ev)
   expect(E.get(ev.id)?.peer_reply).toBe('none')
   expect(E.mainObs(ev.id)).toEqual([])
+})
+
+test('an answer to our call or mail keeps the Joey report through Stop', async () => {
+  for (const line of ['call', 'mail'] as const) {
+    const req = String(++next)
+    await L.noteMainOutbound(Number(req), undefined, undefined, 'chiron', '請查價', undefined, true,
+      line === 'mail' ? { line, ref: 'mail-' + req } : { line })
+    const ev = peerMessage(String(++next), '價格是 1200。', { reply_to_id: req, line })
+    L.toMainDirect(ev)
+    const turn = await bindTurn([ev.id])
+    expect(E.mainObs(ev.id).map(o => [o.kind, o.state])).toEqual([['joey', 'handed']])
+    expect((await turn.stop()).block).toContain('回 Joey 一句')
+    L.mainReplied(null, ++next)
+    expect(E.mainObs(ev.id)).toHaveLength(0)
+    await turn.end()
+  }
+})
+
+test('an answered thread cannot waive a later loss or a fresh question', async () => {
+  for (const quoted of [true, false]) {
+    const req = ++next, thread = 'adam#t-req' + req
+    await L.noteMainOutbound(req, thread, 1, 'chiron', '請查價')
+    const answer = peerMessage(String(++next), '價格 1200', { thread, ...(quoted && { reply_to_id: String(req) }) })
+    L.toMainDirect(answer)
+    for (const text of ['已停損 2 BTC，實盤虧損 3%', '報價 1200 還是 1500？', 'Tuesday or Wednesday?', '你那邊是 1,200？']) {
+      const followup = peerMessage(String(++next), text, { thread })
+      L.toMainDirect(followup)
+      expect(E.mainObs(followup.id).map(o => o.kind), text).toEqual(['joey', 'peer'])
+    }
+    expect(L.__lanesState().outbound[req]?.answer).toBe(answer.id)
+  }
 })

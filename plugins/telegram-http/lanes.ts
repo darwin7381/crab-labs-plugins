@@ -65,7 +65,7 @@ import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previ
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import { cardNeedsNoReply, type DecisionDelivery } from './mail-events.ts'
 import { deadlineMs, mailReadTime } from './mail-deadline.ts'
-import { asksForNoReply, asksForResponse, peerReply, replyReason, type PeerReply } from './peer-reply.ts'
+import { asksForNoReply, asksForResponse, peerReply, replyReason } from './peer-reply.ts'
 import { FLEET_TOOLS, PEER_GUARD, MAIL_KEY, mailKeyError, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, isReplyRef, type CallReply, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
@@ -1956,32 +1956,35 @@ function quotesMainWaiver(ev: InEvent): boolean {
 }
 
 // Only a delivered request to this sender counts. A failed or foreign quote cannot fall through to a thread match.
-function answersOurRequest(ev: InEvent): boolean {
-  if (!ev.verified || ev.flags?.includes('thread-not-yours')) return false
+function answeredRequest(ev: InEvent): OutboundCall | undefined {
+  if (!ev.verified || ev.flags?.includes('thread-not-yours')) return
   const peer = ev.from.toLowerCase()
-  const ours = (o?: OutboundCall) => o?.peer === peer && o.awaiting === true && !o.no_reply
+  const receipt = peerMail(ev) ? mailReceiptId(ev) : ev.id
+  const ours = (o?: OutboundCall) => o?.peer === peer && o.awaiting === true && !o.no_reply && (!o.answer || o.answer === receipt)
   const ref = ev.reply_to_id ?? ev.meta?.reply_to_id
   const conversation = ev.refs?.conversation ?? ev.onsen_items?.[0]?.conversation
   if (ev.answers_call || ev.mail_call || ref) {
     const mail = ref?.startsWith('mail-') || peerMail(ev) && !/^(mesh-|call:)/.test(ref ?? '')
     const key = ev.answers_call ? outboundKey('call:' + ev.answers_call) : ev.mail_call ??
       (mail ? 'mail-' + ref?.replace(/^mail-/, '') : outboundKey(ref))
-    return !!key && ours(S.outbound[key])
+    return key && ours(S.outbound[key]) ? S.outbound[key] : undefined
   }
   if (conversation) {
     const key = /^(mesh-|call:)/.test(conversation) ? outboundKey(conversation) : 'mail-' + conversation.replace(/^mail-/, '')
-    if (key && ours(S.outbound[key])) return true
+    if (key && ours(S.outbound[key])) return S.outbound[key]
   }
   const thread = ev.thread ?? ev.tkey?.thread ?? ev.refs?.thread
-  return !!thread && Object.values(S.outbound).some(o => o.thread === thread && ours(o))
+  return thread ? Object.values(S.outbound).find(o => o.thread === thread && ours(o)) : undefined
 }
 
-function inboundPeerReply(ev: InEvent): PeerReply {
+function inboundPeerReply(ev: InEvent) {
+  const request = answeredRequest(ev)
   const text = ev.text ?? String((ev.notif?.params as { content?: unknown })?.content ?? '')
   // A mail Item's automatic read-by time also exists on a hand-in. Only the sender can assign an answer deadline.
   const item = ev.onsen_items?.[0]
-  return peerReply(text, { answer: answersOurRequest(ev), noReply: ev.no_reply || ev.meta?.no_reply === 'true' || quotesMainWaiver(ev),
+  const reply = peerReply(text, { answer: !!request, noReply: ev.no_reply || ev.meta?.no_reply === 'true' || quotesMainWaiver(ev),
     ask: ev.ask, deadline: ev.deadline ?? (item?.kind === 'mail' ? undefined : item?.deadline) })
+  return { reply, request }
 }
 
 /** Mail ids and comms ids can have the same digits. Only a call-tagged conversation or an explicit reply is a candidate. */
@@ -3364,7 +3367,7 @@ function stoppedItem(ev: InEvent, t: Thread, laneId: string | null): Decision {
   const call = meshCall(ev)
   const quiet = call && (ev.no_reply || ev.urgency === 'silent')
   const followup = call && !quiet
-  if (followup && inboundPeerReply(ev) !== 'none' && firstStoppedCall(t))
+  if (followup && inboundPeerReply(ev).reply !== 'none' && firstStoppedCall(t))
     return { rule: 'closed-thread', target: 'main', thread: t.id, note: 'already stopped: routed to main' }
   const text = `已關閉的對話線又收到 ${ev.from} 的訊息：${followup ? '併批交給主線' : '沒有投遞，沒有回覆'}（當初關閉的原因：${t.stopped}）。內容：${ev.text.slice(0, 160)}`
   ledger({ lane: laneId ?? 'router', thread: t.id, event: ev.id, kind: 'fyi', text })
@@ -6866,11 +6869,17 @@ function recordInbound(ev: InEvent, o: { owner: string; lane?: string | null; th
   if (was) { if (Object.keys(f).some(k => JSON.stringify(was[k]) !== JSON.stringify(f[k]))) events.note(ev.id, f); return events.get(ev.id) }
   const lane = o.lane ? laneById(o.lane) : undefined
   const cls = o.class ?? evClassOf(ev, lane)
-  const reply = cls === 'peer' && !ev.wake && isPeerEvent(ev) ? inboundPeerReply(ev) : undefined
+  const { reply, request } = cls === 'peer' && !ev.wake && isPeerEvent(ev) ? inboundPeerReply(ev) : {}
+  // Consume even a thread-only match when we accept the event. Later traffic on
+  // the thread is independent. Retries of this same receipt are still answers.
+  if (request && !request.answer && o.owner !== 'router') {
+    request.answer = peerMail(ev) ? mailReceiptId(ev) : ev.id
+    saveState()
+  }
   const obs = o.obligations ?? []
   return events.open(ev.id, { class: cls, owner: o.owner, lane: o.lane ?? null, thread: o.thread ?? null, from: ev.from, text: ev.text,
     obligations: reply === 'none' ? obs.filter(x => x.kind !== 'peer' || x.level !== 'answer')
-      .map(x => x.kind === 'joey' && x.level === 'line' ? { ...x, state: 'waived', by: 'peer notice' } : x) : obs,
+      .map(x => !request && x.kind === 'joey' && x.level === 'line' ? { ...x, state: 'waived', by: 'peer notice' } : x) : obs,
     fields: { ...(cls === 'critical' ? { must_know: true } : {}), ...(reply ? { peer_reply: reply,
       peer_message_id: ev.onsen_items?.[0]?.mail_id ?? (ev.local_msg_id ? ev.call_id : ev.btcc_msg_id) ?? ev.id } : {}), ...f } })
 }
@@ -6912,10 +6921,10 @@ function restorePeerReplies(): void {
     const ev = runs.get(e.id)
     // The 300-character preview can cut off a question. Missing evidence preserves the open answer.
     if (!ev && !p?.content && String(e.text ?? '').length >= 300) continue
-    const reply = inboundPeerReply(ev ?? { id: e.id, source: 'mesh', from: e.from, text: p?.content ?? e.text ?? '',
+    const { reply, request } = inboundPeerReply(ev ?? { id: e.id, source: 'mesh', from: e.from, text: p?.content ?? e.text ?? '',
       meta: p?.meta ?? {}, verified: p?.meta?.verified === 'true', line: p?.meta?.line, onsen_items: e.onsen_items, notif: { method: '', params: {} } })
     if (reply === 'none') events.set(e.id, o => (o.state === 'open' || o.state === 'handed') && !o.failed &&
-      ((o.kind === 'peer' && o.level === 'answer') || (o.kind === 'joey' && o.level === 'line')), { state: 'waived', by: 'peer notice' }, { peer_reply: reply })
+      ((o.kind === 'peer' && o.level === 'answer') || (!request && o.kind === 'joey' && o.level === 'line')), { state: 'waived', by: 'peer notice' }, { peer_reply: reply })
     else events.note(e.id, { peer_reply: reply })
   }
 }
