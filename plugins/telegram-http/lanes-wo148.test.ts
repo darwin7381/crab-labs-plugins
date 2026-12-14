@@ -435,8 +435,9 @@ describe('3. main_doing takes the newest', () => {
       await hook('SessionStart', { source: 'startup' })
       // the turn opens on Joey's 週報 message (01:02Z in sandwich-master's case)
       const item = L.__main().enqueue('joey', { method: 'notifications/claude/channel', params: { content: JOEY_WEEKLY, meta: { chat_id: JOEY, user: 'joey' } } }, { event: null })
-      await hook('UserPromptSubmit', { prompt_id: 'p-long', dids: [item] })
-      expect(L.mainTurnNow()).toMatchObject({ doing: JOEY_WEEKLY, from: 'turn' })                     // a young turn: as before
+      const followup = L.__main().enqueue('joey', { method: 'notifications/claude/channel', params: { content: '請附上圖表', meta: { chat_id: JOEY, user: 'joey' } } }, { event: null })
+      await hook('UserPromptSubmit', { prompt_id: 'p-long', dids: [item, followup] })
+      expect(L.mainTurnNow()).toMatchObject({ doing: JOEY_WEEKLY + '（另有 1 件）', from: 'turn' })                     // a young turn: as before
       // the turn moves on to the mock-api incident: a reply to Joey, the focus card, the tool open now
       L.mainReplied(null, 777, undefined, '先放下另一件：mock-api p95 2600ms，我在修，修好跟你說', JOEY)
       writeFileSync(join(dir, 'focus.md'), '進行中：mock-api 事故（p95 2600ms）\n之後：W48 的數字\n別碰：mock-api 設定\n第四行不讀\n')
@@ -471,7 +472,7 @@ describe('3. main_doing takes the newest', () => {
       // the tool closed: the open tool leaves 「在處理」; the reply and the focus card stay
       await hook('PostToolUse', { prompt_id: 'p-long', tool_name: 'Edit', tool_input: {}, tool_response: 'ok' })
       expect(L.mainTurnNow()!.doing).toStartWith('最近回 Joey（')
-      // LANES_MAIN_DOING_NEWEST=0: the turn's items, as 1.49.0 (by now the tool boundary pulled the hand-overs of part 2 into this turn: 「…（另有 N 件）」)
+      // LANES_MAIN_DOING_NEWEST=0: the turn's items, as 1.49.0 (both original messages)
       process.env.LANES_MAIN_DOING_NEWEST = '0'
       try {
         const old = L.mainTurnNow()!

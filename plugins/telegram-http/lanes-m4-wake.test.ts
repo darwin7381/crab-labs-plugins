@@ -95,9 +95,9 @@ test('002d: a line that rings Joey (a critical alert the lane reported) is infor
   expect(offers.length).toBe(k)
 })
 
-test('C2: handoff_main while the main is idle is offered at once (one wake); while it is busy it is pulled at the next tool boundary, never pushed; one wake each, never two', async () => {
+test('C2: an urgent handoff_main while the main is idle is offered at once (one wake); while it is busy it is pulled at the next tool boundary, never pushed; one wake each, never two', async () => {
   const k = offers.length
-  const a = await laneDoes(mk('eve', '能答應週五給報表嗎？'), async t => { await L.callLaneTool(t, 'handoff_main', { text: 'Eve 要週五報表，要主線決定' }) })
+  const a = await laneDoes(mk('eve', '能答應週五給報表嗎？'), async t => { await L.callLaneTool(t, 'handoff_main', { urgency: 'now', text: 'Eve 要週五報表，要主線決定' }) })
   expect(await until(() => offers.length > k)).toBe(true)
   expect(offers.length).toBe(k + 1); expect(offers.at(-1).params.content).toContain('Eve 要週五報表')
   const item = M().items(r => r.kind === 'handoff' && r.event === a)[0]
@@ -105,7 +105,7 @@ test('C2: handoff_main while the main is idle is offered at once (one wake); whi
   expect(journal().filter(l => l.rec === 'wake' && l.state === 'wake' && (l.id === item.id || l.id === a)).length).toBe(2)   // the M3 decision and the M1 offer
   const p = P()
   await hook('UserPromptSubmit', { prompt_id: p, dids: [item.id] })                          // the main is busy with it now
-  const b = await laneDoes(mk('eve', '另外，能延後部署嗎？'), async t => { await L.callLaneTool(t, 'handoff_main', { text: 'Eve 要延後部署，要主線決定' }) })
+  const b = await laneDoes(mk('eve', '另外，能延後部署嗎？'), async t => { await L.callLaneTool(t, 'handoff_main', { urgency: 'now', text: 'Eve 要延後部署，要主線決定' }) })
   expect(offers.length).toBe(k + 1)                                                          // never pushed into a busy main
   const r = await hook('PostToolUse', { prompt_id: p, tool_name: 'Bash' })
   expect(r.additionalContext).toContain('Eve 要延後部署')
@@ -122,7 +122,7 @@ test('inv C(4), PL4: a walled main (its own wall) gets nothing owed until the ke
   st.lanes['adam.reflex.99'] = { id: 'adam.reflex.99', kind: 'reflex', n: 99, session_id: 's', thread: 'adam#t-99', status: 'running', created: '', last: '', transcript: '/x', runs: 0, tokens_in: 0, tokens_out: 0 } as any
   const a = 'ev-m4-walled'
   L.__events().open(a, { class: 'peer', owner: 'adam.reflex.99', lane: 'adam.reflex.99', from: 'eve', text: 'Eve 要權限', obligations: [{ kind: 'peer', level: 'answer', to: 'eve' }] })   // the router recorded it
-  await L.callLaneTool({ runId: 'adam.reflex.99.r1', lane: 'adam.reflex.99', evId: a, closers: [], critical: false, trigger: 'peer', cls: 'peer' } as any, 'handoff_main', { text: 'Eve 要權限' })
+  await L.callLaneTool({ runId: 'adam.reflex.99.r1', lane: 'adam.reflex.99', evId: a, closers: [], critical: false, trigger: 'peer', cls: 'peer' } as any, 'handoff_main', { urgency: 'now', text: 'Eve 要權限' })
   expect(offers.length).toBe(k)
   expect(journal().some(l => l.rec === 'wake' && l.id === a && l.state === 'no_wake' && /walled/.test(l.reason))).toBe(true)
   L.__wallUp('rate_limit', 'lane 429'); await L.__wallDown(); await sleep(20)                // the lanes' wall up and down: not the main's signal
