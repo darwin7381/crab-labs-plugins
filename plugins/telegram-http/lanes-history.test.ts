@@ -215,7 +215,7 @@ function checkDowngrade(legacy: string) {
 }
 
 for (const [version, checkout] of [['1.59.53', process.env.LANES_15953_DIR], ['1.59.54', process.env.LANES_15954_DIR], ['1.59.55', process.env.LANES_15955_DIR], ['1.59.56', process.env.LANES_15956_DIR]] as const) {
-  test.skipIf(!checkout)(`${version} starts and reads both sides of a 1.59.57 append without rollback prep`, () => {
+  test.skipIf(!checkout)(`${version} starts and reads both sides of a 1.59.58 append without rollback prep`, () => {
     expect(JSON.parse(readFileSync(join(checkout!, 'package.json'), 'utf8')).version).toBe(version)
     checkDowngrade(checkout!)
   })
