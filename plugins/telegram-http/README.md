@@ -146,6 +146,24 @@ Running multiple bots = multiple daemons + multiple plists + multiple ports. cla
 | `TELEGRAM_HTTP_HOST` | no | Bind host. Default: `127.0.0.1`. |
 | `TELEGRAM_ACCESS_MODE` | no | Set to `static` to snapshot access.json at boot and never reload (useful for CI / locked-down deployments). |
 
+## Onsen conversation history
+
+Use `chat_history` from a main session or lane. Codex jobs and scripts can use `onsen-history` with the same parameter names prefixed by `--`. On startup the connector links both `onsen-history` and `agent-watch` into `~/.local/bin`. The command needs Bun on PATH and makes read-only requests to `ONSEN_BASE` (default `https://core.kbro.ai/api/onsen`).
+
+```sh
+onsen-history --from joey --since 2h --q '平均價|區間'
+onsen-history --agent kot,sandwich-duke --direction out --full --json
+onsen-history --scope subordinates --since 3d --until 1h --limit 50
+onsen-history --ids '6402,tg:6420,#209031' --full
+onsen-history --id_range 6398-6476 --export md > conversation.md
+```
+
+The command uses `ONSEN_CREDENTIAL_FILE` when set. Otherwise it reads the calling member's mesh credential under `.agent-inbox-state` in `AGENT_WORKSPACE_DIR`, the parent of `TELEGRAM_STATE_DIR`, or the nearest enclosing workspace. The server identifies the caller. Selecting `--agent` only changes which conversations to request. Supervisors can query their direct reports and auditors can query other members. One unauthorized member fails the whole request.
+
+Lists default to the member's DM with Joey. Use `--chat` for a specific chat. `--id 6402` and `--id tg:6402` look up the chat's number. Quote Onsen IDs like `--id '#209031'`. Choose one of `--id`, `--ids`, and `--id_range`. Ranges include both endpoints. The default page has 20 messages, or 200 for IDs and ranges. Full lists and Markdown keep whole messages up to 2 MiB. To continue, pass the oldest returned Onsen number to `--before`.
+
+Use `--json` for the server's JSON, with lists newest first. `total` counts matches, and `size_cut` counts only rows omitted from this page by the byte limit. Text and Markdown show the selected messages oldest first. Combining `--json` and `--export md` returns an object with a `markdown` field. Errors go to stderr with a nonzero exit code. See `onsen-history --help` for all flags.
+
 ## Observability
 
 `agent-watch wait <member> --until offline` ends when the member reports going offline or goes 90 seconds without a report. Use `offline:N` to change the threshold. A member that has never reported matches immediately. `stuck:N` also matches silence after the longer of N and 90 seconds. The output names the condition that woke the wait and exits with code 0.
