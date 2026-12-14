@@ -2,6 +2,7 @@
 // Ported from server.ts 1.58.21 (not importable; see tg-access.ts): chunk 520-539, the label line of a lane / system message laneLabelMd +
 // laneLineParts 690-699, the text send sendTextParts 641-685 (Rich Message first, plain sendMessage when the rich one fails for any reason but
 // a timeout), safeName / metaExcerpt / mediaKindLabel / displayName 3637-3669.
+import { telegramRichMessage } from '../rich-outbound.ts'
 import { TgError, TgTimeout, type Tg } from './tg.ts'
 
 export const MAX_CHUNK_LIMIT = 4096
@@ -84,7 +85,7 @@ export async function sendTextParts(tg: Tg, chat: string, parts: { rich: string[
     }
     if (o.useRich) {
       try {
-        const r = await tg.call('sendRichMessage', { ...common, rich_message: { markdown: parts.rich[i] } }, { richFallback: true })
+        const r = await tg.call('sendRichMessage', { ...common, rich_message: telegramRichMessage(parts.rich[i]!) }, { richFallback: true })
         ids.push(Number(r.message_id))
         continue
       } catch (e) {
@@ -103,7 +104,7 @@ export async function sendTextParts(tg: Tg, chat: string, parts: { rich: string[
 export async function editText(tg: Tg, chat: string, id: number, text: { rich: string; plain: string }, useRich: boolean, keyboard?: Button[][] | null): Promise<void> {
   const markup = keyboard === undefined ? {} : { reply_markup: { inline_keyboard: keyboard ?? [] } }
   if (useRich) {
-    try { await tg.call('editMessageText', { chat_id: chat, message_id: id, rich_message: { markdown: text.rich }, ...markup }, { richFallback: true }); return } catch (e) {
+    try { await tg.call('editMessageText', { chat_id: chat, message_id: id, rich_message: telegramRichMessage(text.rich), ...markup }, { richFallback: true }); return } catch (e) {
       if (e instanceof TgTimeout) throw e
       if (e instanceof TgError && /message is not modified/i.test(e.description)) return
     }

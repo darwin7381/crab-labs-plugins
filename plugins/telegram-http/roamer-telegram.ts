@@ -24,6 +24,7 @@ import { join, extname, sep } from 'path'
 import { randomBytes } from 'crypto'
 import { expandHiddenEntities } from './entities.ts'
 import { richToMarkdown } from './rich-inbound.ts'
+import { telegramRichMessage } from './rich-outbound.ts'
 import { handleControlSlash, isControlEnabled, controlCommandsForBotApi, type InlineButton, type ReplyOptions } from './channel-bot-control.ts'
 import { isRoamerEnabled, handleRoamerSlash, roamerCommandsForBotApi } from './roamer-control.ts'
 import { isDutyCallback } from './duty-officer.ts'
@@ -306,7 +307,7 @@ export class RoamerTelegram {
           const t0 = Date.now()
           try {
             const r = await this.callBotApi('sendRichMessage', {
-              chat_id, rich_message: { markdown: parts.rich[i] }, ...(shouldReplyTo ? { reply_parameters: o.replyParams } : {}), ...quiet, ...topicF,
+              chat_id, rich_message: telegramRichMessage(parts.rich[i]!), ...(shouldReplyTo ? { reply_parameters: o.replyParams } : {}), ...quiet, ...topicF,
             }, true)
             sentIds.push(r.message_id)
             o.sentLog?.('sendRichMessage', r.message_id, t0)
@@ -364,7 +365,7 @@ export class RoamerTelegram {
   async editMessage(chat: string, msg: number, text: string, o: { rich: boolean; parseMode?: 'MarkdownV2' }): Promise<unknown> {
     if (o.rich) {
       try {
-        const r = await this.callBotApi('editMessageText', { chat_id: chat, message_id: msg, rich_message: { markdown: text } }, true)
+        const r = await this.callBotApi('editMessageText', { chat_id: chat, message_id: msg, rich_message: telegramRichMessage(text) }, true)
         return r && typeof r === 'object' ? r.message_id : msg
       } catch (re) {
         if (re instanceof SendTimeoutError) throw re              // item 7: no answer: not edited again as plain text
