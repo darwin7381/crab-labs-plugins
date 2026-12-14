@@ -128,7 +128,8 @@ test('inv C(4), PL4: a walled main (its own wall) gets nothing owed until the ke
   L.__wallUp('rate_limit', 'lane 429'); await L.__wallDown(); await sleep(20)                // the lanes' wall up and down: not the main's signal
   expect(offers.length).toBe(k); expect(M().mainPhase()).toBe('walled')
   M().statusChanged(Date.now())
-  await sleep(0)
+  // statusChanged starts an asynchronous probe. Observe its offer before any manual tick.
+  expect(await until(() => offers.length > k, 500)).toBe(true)
   expect(offers.length).toBe(k + 1); expect(offers.at(-1).params.content).toContain('Eve 要權限')
   await M().tick(); expect(offers.length).toBe(k + 1)                                         // once
   await mainTurn()
