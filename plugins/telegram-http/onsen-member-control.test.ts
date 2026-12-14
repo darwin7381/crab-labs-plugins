@@ -233,10 +233,9 @@ test('a pending control expires even if the main is still busy and never execute
   const { controls, item, args, main, executed } = fixture()
   await controls.call('verified', args)
   const accepted = controls.accept({ ...item, expires_at: new Date(Date.now() + 40).toISOString() })
-  await Bun.sleep(80)
+  expect(await Promise.race([accepted, Bun.sleep(1000).then(() => 'still waiting')])).toBe(false)
   Object.assign(main, { turn: null, last: 't1', ready: true })
   controls.statusRecord()
-  expect(await accepted).toBe(false)
   expect(executed).toEqual([])
 })
 

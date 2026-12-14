@@ -517,5 +517,18 @@ test('a missing item_id after rollback and an unavailable control daemon never s
   expect(await until(() => sndSeen.some(n => n.content === 'after control'), 4000)).toBe(true)
   expect(await until(() => store.acked.get('zed') === seq, 2000)).toBe(true)
   expect(snd.log()).toContain('member_control without item_id')
-  expect(controlOutcomes).toEqual([{ path: '/v1/members/zed/controls/39/outcome', body: { outcome: 'not_applied' } }])
+  expect(await until(() => controlOutcomes.some(r => r.path.endsWith('/39/outcome')), 2000)).toBe(true)
+  expect(controlOutcomes.filter(r => r.path.includes('/zed/'))).toEqual([
+    { path: '/v1/members/zed/controls/39/outcome', body: { outcome: 'not_applied' } },
+  ])
+}, 10000)
+
+test('a running Telegram daemon with controls disabled rejects once and lets the inbox advance', async () => {
+  const { seq } = enqueue('adam', null, 'member_control', { item_id: '40' })
+  expect(await until(() => store.acked.get('adam') === seq, 3000)).toBe(true)
+  expect(inOn.log()).toContain('member_control #40 not accepted (HTTP 503)')
+  expect(await until(() => controlOutcomes.some(r => r.path.endsWith('/40/outcome')), 2000)).toBe(true)
+  expect(controlOutcomes.filter(r => r.path.includes('/adam/'))).toEqual([
+    { path: '/v1/members/adam/controls/40/outcome', body: { outcome: 'not_applied' } },
+  ])
 }, 10000)
