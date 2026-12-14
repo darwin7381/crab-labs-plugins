@@ -1512,17 +1512,17 @@ test('a busy lane slot leaves the next alert waiting; its run receives the claim
   expect(records().some(r => r.rec === 'msg' && (r.kind === 'handoff' || r.kind === 'carry'))).toBe(false)
 }, 18000)
 
-test('a scheduled outage marked can_wait through take reaches the busy main before Stop', async () => {
+test('a recorded failed schedule marked can_wait through take reaches the busy main before Stop', async () => {
   const { d, offers, hook } = await connectedMain(root => ({ ...scriptedLane(root), LANES_WAKE_DECIDE: 'adam' }))
   await hook('UserPromptSubmit', { dids: [] })
   writeFileSync(join(d.root, 'release-lane'), '')
   const row = d.f.add('outage-handoff', 'schedule', { from: 'scheduler', refs: [{ kind: 'run', value: '8812' }],
-    payload: { text: '[scheduled][check][run:8812] outage explicit handover', line: 'call', run_id: '8812', frequency: 'high' } })
+    payload: { text: '[scheduled][check][run:8812] outage explicit handover', line: 'call', run_id: '8812', frequency: 'high', status: 'failed' } })
   const handoff = () => d.journal().find(r => r.rec === 'msg' && r.attention)
   await waitFor(() => !!handoff(), 10000)
   expect(handoff().attention.urgency).toBe('now')
   expect(offers).toHaveLength(0)
-  expect(await until(async () => !!(await hook('PostToolUse', { tool_name: 'Read' })).additionalContext?.includes('BTCC API is down'), 8000)).toBe(true)
+  expect(await until(async () => !!(await hook('PostToolUse', { tool_name: 'Read' })).additionalContext?.includes('例行結果：API 回 503'), 8000)).toBe(true)
   await waitFor(() => row.claim?.session_id === 'main')
   expect((await hook('Stop', { phase: 'check' })).block).toContain('回 Joey 一句')
 }, 25000)
@@ -1533,7 +1533,7 @@ test('a routine lane handoff through take waits for Stop, then holds the main fo
   writeFileSync(join(d.root, 'release-lane'), '')
   const text = '[scheduled][check][run:8811] routine explicit handover of a delivery'
   const row = d.f.add('routine-handoff', 'schedule', { from: 'scheduler', refs: [{ kind: 'run', value: '8811' }],
-    payload: { text, line: 'call', run_id: '8811', frequency: 'high' } })
+    payload: { text, line: 'call', run_id: '8811', frequency: 'high', status: 'ok' } })
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.attention?.urgency === 'can_wait'), 10000)
   expect(offers).toHaveLength(0)
   expect((await hook('PostToolUse', { tool_name: 'Read' })).additionalContext ?? '').not.toContain(text)

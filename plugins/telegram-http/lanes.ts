@@ -1805,6 +1805,8 @@ export type InEvent = {
   /** WO-157: what the sender wrote as fields (never in the meta the session reads): the item's kind (an Onsen item's `kind`, WO-147 names) and how
    *  urgent it is (interrupt | ordered | silent; the daemons' own automatic notices are silent). decideWake reads them; the old path does not */
   item_kind?: string; urgency?: 'interrupt' | 'ordered' | 'silent'
+  run_status?: string
+  from_kind?: 'human' | 'guest'
   /** M3: the event class the router gives it; when unset it is derived from the routing rule's trigger (evClassOf) */
   klass?: EvClass
   /** PL3: this run of the event is follow-up `fu-…` (a follow-up is another run on its origin event, not a new event) */
@@ -4556,7 +4558,7 @@ type RunTok = { runId: string; lane: string; evId: string; closers: string[]; cr
   /** WO-144 point 8: the mails this mail-lane run listed or opened (id → what it saw); the gate's Jev verdict per subject (`mail:<id>` or `event`; one call
    *  each, failures included) */
   mailRouted?: Record<number, string>
-  mailSeen?: Record<number, { text: string; from: string; opened: boolean; n: number; read_by?: string }>; sameMatter?: Record<string, Promise<SameMatterVerdict>>
+  mailSeen?: Record<number, { text: string; from: string; opened: boolean; n: number; read_by?: string; deadline?: string; express?: boolean }>; sameMatter?: Record<string, Promise<SameMatterVerdict>>
   /** WO-144 point 8 (retest t2): the subjects the gate refused in this run (`mail:<id>` / `event`); a mail-lane run with one hands over without opening a mail */
   sameRefused?: string[]
   /** WO-148 (item 2): the refusals of this run that hold until their condition is met; this run asked Joey to decide (ask_joey / needs_you, accepted) / its
@@ -5584,7 +5586,7 @@ export function identityCard(lane: Pick<Lane, 'kind'>, _it?: unknown): string {
     `- 你沒有主線的 reply、react、edit_message 這些工具。你的對外工具是車道工具（mcp__lane__*）：`,
     `  - notify_joey(text, outcome)：把處理結果回報 Joey。outcome 一定要填：normal（沒有變化）、changed（有變化）、failed（失敗）、needs_you（要 Joey 決定或做什麼，這件事才能往下走：會響鈴，跟 ask_joey 一樣）。照艦隊現行規則推播（做了什麼就報什麼，全進 Joey 手機；例行無變化一句話）。訊息開頭會自動標上你的車道。關於某個服務的事，填 service（例如 btcc-api）和 check（例如 health）：同一件事、同一個結果，Joey 只收一則（別的車道已經講過，會被擋下並告訴你它講了什麼）。`,
     `  - ask_joey(text)：這件事要 Joey 決定，或他必須馬上知道（嚴重、可疑、你處理不了而且等不得）。一定會響鈴，所以一件事只用一次，一則講完：發生什麼、你查到什麼、你做了什麼、要他決定什麼。`,
-    `  - handoff_main(text, urgency)：這件事要主線來做（要代表 ${D.agent} 答應別人、要做不可逆的事、需要主線手上的脈絡或工具）。由主線接手並回報 Joey，你不要再另外通知 Joey。你要明確填 urgency：本人訊息、Call、警報、不確定、一小時內要 Joey 或主線決定、失敗或停機、真金白銀、有人在等，用 now；交件、時間確認、例行結果，用 can_wait。有期限帶 deadline（含時區），同一件事帶相同 peer 和 key（工單、信件編號、事故或項目鍵），source 寫來源。`,
+    `  - handoff_main(text, urgency)：這件事要主線來做（要代表 ${D.agent} 答應別人、要做不可逆的事、需要主線手上的脈絡或工具）。由主線接手並回報 Joey，你不要再另外通知 Joey。urgency 必填。真人訊息、Call、警報、停機、【特急】、一小時內到期或排程失敗、卡住、逾時用 now。一般信件、動態和成功的排程用 can_wait。自己發現的事，涉及真錢、有人在等、需要立即處理或不確定時用 now，例行交件、時間確認用 can_wait。有期限帶 deadline（含時區），同一件事帶相同 peer 和 key（工單、信件編號、事故或項目鍵），source 寫來源。`,
     // lanes-topics (rich lane lines): a lane's line to Joey is sent like the main's reply (sendRichMessage): the same guidance as the main's reply tool
     `  - 給 Joey 的字（notify_joey、ask_joey）照 Onsen 的 markdown 顯示，跟主線的回覆一樣：用一般的 markdown，標題、清單、表格（| a | b |）、**粗體**、\`code\`、程式碼區塊都會顯示成格式，不用跳脫。開頭的車道標籤是系統加的，不用自己寫。`,
     // WO-177 (六, last point; Chiron 02:22Z on the ticket, verbatim): 「先判要不要送」 first, for all three lines; the half-sentence of the call parenthesis
@@ -7018,6 +7020,54 @@ function ownerOf(evId: string): string | undefined {
 // (002d: 300 s); a critical alert's line (CRITICAL_DEADLINE_MS, 002k E1: 45 s); the main's promised answer to a peer
 // (PROMISE_MIN, 002j: 30 min). They are due times on explicit state, not windows over a transcript.
 const HANDOFF_DUE_MS = (): number => num('LANES_HANDOFF_FALLBACK_MS', 300_000)
+/** Resolve the sender's line before reassignment can replace it with a main Item.
+ * A watchdog reminder to inspect the mailbox is a lane task, not a peer letter.
+ * Opened letters still contribute their own deadlines and express flags. */
+function laneHandoffPlan(tok: RunTok, lane: Lane, args: Record<string, unknown>): Handoff {
+  const event = events.get(tok.evId)
+  const work = queue.get(tok.evId)
+  const incoming = work?.ev
+  const ref = event?.onsen_items?.[0] as ItemRef | undefined
+  const mail = incoming?.mail_id ?? ref?.mail_id ?? tok.decision?.mail_id
+  const ticket = incoming?.refs?.ticket
+  const opened = Object.values(tok.mailSeen ?? {}).filter(m => m.opened)
+  const joey = byJoeyRun(tok) // sync messages steered into this run before reading its inputs
+  const bound = runEvents(work)
+  const refs: ItemRef[] = [...(event?.onsen_items ?? incoming?.onsen_items ?? []), ...bound.slice(1).flatMap(ev => ev.onsen_items ?? [])]
+  const person = (kind?: string | null) => kind === 'human' || kind === 'guest'
+  const byPerson = joey || event?.class === 'joey' || refs.some(r => personMessage(r) || person(r.from_kind)) ||
+    bound.some(ev => person(ev.from_kind ?? ev.meta?.from_kind ?? ev.queue_sender?.from_kind))
+  const alert = tok.critical || event?.class === 'critical' || event?.class === 'alert' || event?.call?.kind === 'alert' ||
+    bound.some(ev => ev.item_kind === 'alert' || ev.wake === 'stall') || refs.some(r => r.kind === 'alert')
+  const scheduled = event?.class === 'scheduled' || event?.call?.kind === 'scheduled' || schedRun(tok) ||
+    incoming?.item_kind === 'scheduled' || ref?.kind === 'schedule'
+  const call = event?.call?.kind === 'peer_call' || refs.some(r => r.kind === 'call') ||
+    bound.some(ev => ev.item_kind === 'peer_call' || ev !== incoming && ev.line === 'call' && ev.item_kind !== 'scheduled')
+  const kind = byPerson ? 'human' : alert ? 'alert' : call ? 'call' : scheduled ? 'scheduled'
+    : incoming?.wake === 'mail' ? 'mail_ring' : incoming?.item_kind ?? ref?.kind ?? tok.trigger
+  const deadlines = [event?.body_deadline?.at, ...opened.map(m => m.deadline), ...refs.map(r => r.deadline)]
+  for (const ev of bound) {
+    deadlines.push(ev.deadline)
+    if (!ev.wake && peerMail(ev)) {
+      const timing = ev.mail_timing ?? mailReadTime({ body: ev.text, sent_at: ev.sent_at ?? ev.meta?.ts,
+        sender_tz: ev.sender_tz, deadline: ev.deadline }, Date.now())
+      deadlines.push(timing.read_by, timing.body_deadline?.at)
+    }
+  }
+  return handoffPlan(args, {
+    kind, line: incoming?.wake ? undefined : incoming?.line,
+    status: tok.receipt?.outcome ?? incoming?.run_status ?? event?.run_status ?? event?.status ?? ref?.reason ?? event?.outcome,
+    failed: event?.outcome === 'failed' || work?.stuckRestart,
+    waiting: refs.some(r => r.waiter === 'joey'),
+    express: opened.some(m => m.express) || bound.some(ev => (ev.ledger_text ?? ev.text).includes('【特急】')) ||
+      event?.text?.includes('【特急】'),
+    deadlines,
+    peer: incoming?.mail_from || event?.from || incoming?.from || '',
+    key: ticket ? 'ticket:' + ticket : mail ? 'mail:' + mail : incoming?.refs?.incident || incoming?.incident_key ||
+      (ref?.onsen_item_id ? 'item:' + ref.onsen_item_id : ''),
+    source: [incoming?.item_kind || ref?.kind || tok.trigger, lane.id].filter(Boolean).join(' '),
+  })
+}
 /** 002w (I, 002v round 2 D02): Joey's own words, as the router received them from Telegram (the event record's `tg` and `text`), marked as the router's
  *  transcript, not a lane's retelling; '' for an event that is not his own message. ONE renderer for everything the main gets that came from his message:
  *  the hand-over, the memory proposal (its standing digest line, its ledger row, the memory gate's listing) and the digest line of his event. In D02 the
@@ -7644,15 +7694,15 @@ export const LANE_TOOLS = [
   WATCH_TOOL,
   MESSAGE_TOOL,
   CHAT_HISTORY_TOOL,   // Onsen (WO-139): the conversation's history, read only (D.chatHistory)
-  { name: 'handoff_main', description: 'Hand this work to the main session (a promise on behalf of the agent, an irreversible action, something that needs the main\'s context or tools). Set urgency explicitly. Use now for Calls, alerts and anything uncertain. The main takes over and reports to Joey. Do NOT notify Joey about it yourself.',
+  { name: 'handoff_main', description: 'Hand this work to the main session (a promise on behalf of the agent, an irreversible action, something that needs the main\'s context or tools). Set urgency explicitly. The main takes over and reports to Joey. Do NOT notify Joey about it yourself.',
     inputSchema: { type: 'object', properties: {
       text: { type: 'string', description: 'everything the main needs: who asked what (ids, exact text), what you found, what is left to do' },
-      urgency: { type: 'string', enum: ['now', 'can_wait'], description: 'now for a person’s own message, Calls, alerts, a decision by Joey or main due within an hour, a failure, stop, real money or someone waiting. can_wait for deliveries, time confirmations and routine results.' },
+      urgency: { type: 'string', enum: ['now', 'can_wait'], description: 'Required. Use now for human messages, Calls, alerts, halts, 【特急】, deadlines within an hour and failed, stuck or timed-out runs. Use can_wait for ordinary mail, feed and successful runs. For your own findings choose now for failures, real money, someone waiting or uncertainty, can_wait for routine deliveries and time confirmations.' },
       deadline: { type: 'string', description: 'The actual deadline, as ISO 8601 with time zone, if known.' },
       peer: { type: 'string', description: 'Peer responsible for the object, same across an alert, call and watch.' },
       key: { type: 'string', description: 'Stable object key shared by those sources, e.g. ticket, mail id, incident or Item id. Do not use the lane thread.' },
       source: { type: 'string', description: 'Which source observed this, e.g. alert, trader call, own watch.' },
-    }, required: ['text'] } },
+    }, required: ['text', 'urgency'] } },
   { name: 'receipt', description: 'Closing report of a lane run, and the execution receipt of a scheduled routine ([scheduled][...][run:N]; pass run_id then). outcome: nothing-to-do | done | failed. Fill happened / did / promised / needs_main, each ONE concrete line (ids, numbers, names, times; the exact text sent to a peer; "無" when nothing): they are your part of the main\'s digest. summary (one line) still works as the fallback.',
     inputSchema: { type: 'object', properties: { run_id: { type: 'string' }, outcome: { type: 'string' }, summary: { type: 'string' },
       happened: { type: 'string', description: 'what happened (the event and what you found)' },
@@ -8258,6 +8308,8 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         if (seen && r.mail) {
           const timing = mailReadTime(r.mail, Date.now())
           if (timing.body_deadline) seen.read_by = timing.read_by
+          seen.deadline = timing.read_by
+          seen.express = [r.mail.title, r.mail.ask, r.mail.body].some(s => s?.includes('【特急】'))
         }
         tok.mailOpened = (tok.mailOpened ?? 0) + 1
         const e = events.get(tok.evId)             // an opened mail: the run owes Joey its one line (inbox text 「打開過信的回合…跟 Joey 說你讀了幾封、各怎麼處理」)
@@ -8488,26 +8540,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
             : 'one line in the receipt. If a mail cannot be opened (the mailbox tool failed), call handoff_main again and say so.')
       }
       if (lane.kind === 'fork' && !tok.decision) return 'refused: a fork does not hand its work back to the main (it does not merge back). Tell Joey the result yourself with notify_joey (ask_joey if he must decide); the main reads it in its digest. Nothing was handed over.'
-      const event = events.get(tok.evId)
-      const incoming = queue.get(tok.evId)?.ev
-      const ref = event?.onsen_items?.[0] as ItemRef | undefined
-      const mail = incoming?.mail_id ?? ref?.mail_id ?? tok.decision?.mail_id
-      const ticket = incoming?.refs?.ticket
-      const attention = handoffPlan(a, {
-        kind: event?.class === 'joey' || tok.cls === 'joey' || incoming?.source === 'telegram' || ref && personMessage(ref) ? 'joey'
-          : tok.critical || event?.class === 'critical' ? 'critical'
-          : event?.class === 'alert' || event?.call?.kind === 'alert' || ref?.kind === 'alert' ? 'alert'
-          : event?.call?.kind === 'peer_call' || ref?.kind === 'call' || incoming?.item_kind === 'peer_call' || event?.class === 'peer' && incoming?.line === 'call' ? 'call'
-          : incoming?.item_kind || ref?.kind || tok.trigger,
-        failed: event?.outcome === 'failed',
-        waiting: ref?.waiter === 'joey' || (ref?.from_kind === 'human' && ref?.waiter === ref.from),
-        peer: incoming?.mail_from || event?.from || incoming?.from || '',
-        key: ticket ? 'ticket:' + ticket : mail ? 'mail:' + mail : incoming?.refs?.incident || incoming?.incident_key ||
-          (ref?.onsen_item_id ? 'item:' + ref.onsen_item_id : ''),
-        source: [incoming?.item_kind || ref?.kind || tok.trigger, lane.id].filter(Boolean).join(' '),
-        // A letter's computed read-by time is already satisfied by the lane reading it.
-        deadline: incoming?.deadline ?? event?.body_deadline ?? (ref?.kind === 'mail' ? undefined : ref?.deadline),
-      })
+      const attention = laneHandoffPlan(tok, lane, a)
       // Reassignment releases the claim. Check the run before handing it over, including a retried correction.
       const hasCall = runEventIds(tok).some(id => callOfEvent(id) || events.get(id)?.call_id)
         || (takingItems() && !!itemReceiver?.claims.callsInTurn(tok.lane, tok.runId).length)

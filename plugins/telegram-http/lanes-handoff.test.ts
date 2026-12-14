@@ -48,6 +48,7 @@ test('lane tools: ask_joey and handoff_main replace escalate; a lane cannot writ
   expect(names).toContain('ask_joey')
   expect(names).toContain('handoff_main')
   expect(LANE_TOOLS.find(t => t.name === 'handoff_main')!.description).toContain('Set urgency explicitly')
+  expect(LANE_TOOLS.find(t => t.name === 'handoff_main')!.inputSchema.required).toEqual(['text', 'urgency'])
   expect(names).not.toContain('escalate')
   const lw = LANE_TOOLS.find(t => t.name === 'ledger_write')!
   expect((lw.inputSchema as any).properties.kind.enum).toEqual(['action', 'commitment', 'memory_proposal', 'receipt'])

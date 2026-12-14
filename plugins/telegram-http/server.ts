@@ -2656,7 +2656,7 @@ async function inboxDecide(args: Record<string, unknown>): Promise<{ text: strin
 // field yet (wakeKind: the watchdog's marker).
 /** WO-157: what the sender wrote as fields for the receiver's decideWake (an Onsen item's kind, the urgency of a daemon's own notice). Never put in the
  *  meta: the session reads the meta as the channel tag's attributes, and nothing an agent reads changes */
-type WakeFacts = { ledger_text?: string; local_msg_id?: boolean; onsen_items?: ItemRef[]; item_kind?: string; urgency?: 'interrupt' | 'ordered' | 'silent'; refs?: ThreadRefs; call_id?: string; answers_call?: string; ask?: string; deadline?: string; mail_timing?: Lanes.InEvent['mail_timing'] }
+type WakeFacts = { run_status?: string; from_kind?: Lanes.InEvent['from_kind']; ledger_text?: string; local_msg_id?: boolean; onsen_items?: ItemRef[]; item_kind?: string; urgency?: 'interrupt' | 'ordered' | 'silent'; refs?: ThreadRefs; call_id?: string; answers_call?: string; ask?: string; deadline?: string; mail_timing?: Lanes.InEvent['mail_timing'] }
 const MESH_TEXT_LIMIT = 4000
 const URGENCY_FIELDS = new Set(['interrupt', 'ordered', 'silent'])
 function wakeFactsOf(body: Record<string, unknown> | null | undefined): WakeFacts {
@@ -2672,9 +2672,12 @@ function wakeFactsOf(body: Record<string, unknown> | null | undefined): WakeFact
   const call = !answers && body?.call_id != null && /^\d{1,18}$/.test(String(body.call_id)) ? String(body.call_id) : undefined
   const mail = body && (k === 'peer_mail' || (body.line ?? body.tier) === 'mail') && !body.ring
     ? mailReadTime({ ...body, body: typeof body.body === 'string' ? body.body : String(body.text ?? '') }, Date.now()) : null
+  const status = body?.run_status ?? body?.status ?? body?.outcome
   return { ...(typeof body?.text === 'string' && body.text.length > MESH_TEXT_LIMIT ? { ledger_text: body.text } : {}),
     ...(k ? { item_kind: k } : {}), ...(u ? { urgency: u } : {}), ...(refs ? { refs } : {}), ...(call ? { call_id: call } : {}),
     ...(mail ? { mail_timing: mail } : {}),
+    ...(typeof status === 'string' && ['ok', 'failed', 'stuck', 'timeout'].includes(status) ? { run_status: status } : {}),
+    ...(body?.from_kind === 'human' || body?.from_kind === 'guest' ? { from_kind: body.from_kind } : {}),
     ...(typeof body?.ask === 'string' ? { ask: body.ask } : {}), ...(typeof body?.deadline === 'string' ? { deadline: body.deadline } : {}),
     ...(answers ? { answers_call: answers } : {}), ...(call && body?.msg_id == null ? { local_msg_id: true } : {}) }
 }

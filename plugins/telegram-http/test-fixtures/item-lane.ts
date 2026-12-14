@@ -30,9 +30,10 @@ const call = (prompt.includes('C2 scheduled receipt') || prompt.includes('peer r
   ? { name: 'receipt', arguments: JSON.parse(readFileSync('receipt-input.json', 'utf8')) }
   : prompt.includes('explicit handover')
   ? { name: 'handoff_main', arguments: prompt.includes('outage explicit handover')
-    ? { text: '例行結果：BTCC API is down，部署重試 10 次失敗', urgency: 'can_wait' }
-    : { text: prompt.includes('routine explicit handover')
-    ? 'The delivery is complete.' : 'The owner is waiting for a decision on the original alert.' } }
+    ? { text: '例行結果：API 回 503', urgency: 'can_wait' }
+    : prompt.includes('routine explicit handover')
+    ? { text: 'BTC 日報已上傳，錯誤 0 筆。', urgency: 'can_wait' }
+    : { text: 'The owner is waiting for a decision on the original alert.', urgency: 'now' } }
   : { name: 'notify_joey', arguments: { text: 'The fixture alert was handled.', outcome: 'normal' } }
 const result = await client.callTool(call)
 if (result.isError) throw Error('fixture lane tool failed')
@@ -41,7 +42,7 @@ if (prompt.includes('peer receipt')) await client.callTool({ name: 'notify_joey'
 if (call.name === 'handoff_main') {
   while (existsSync('hold-after-handoff') && Date.now() < end) await Bun.sleep(30)
   if (existsSync('handoff-correction')) {
-    const correction = await client.callTool({ name: 'handoff_main', arguments: { text: readFileSync('handoff-correction', 'utf8') } })
+    const correction = await client.callTool({ name: 'handoff_main', arguments: { text: readFileSync('handoff-correction', 'utf8'), urgency: 'now' } })
     writeFileSync('correction-result', JSON.stringify(correction.content))
   }
 }

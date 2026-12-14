@@ -1,7 +1,6 @@
 // The journal keeps a separate event, delivery and (in take mode) claim for each source.
 // Group only the text the main sees, after verifying which rows it can actually receive.
 import { parseMailDeadline } from './mail-deadline.ts'
-import { asksForResponse } from './peer-reply.ts'
 import type { Row } from './lanes-state.ts'
 
 export type Handoff = {
@@ -33,93 +32,47 @@ export function wakeCounts(times: number[], now: number): WakeCounts {
 }
 
 const label = (s: unknown) => typeof s === 'string' ? s.trim().replace(/\s+/g, ' ') : ''
-type Origin = { peer: string; source: string; key: string; deadline?: string; kind?: string; failed?: boolean; waiting?: boolean }
-
-// Ignore only a whole zero-count clause. Removing "0 次失敗" from inside
-// "重試 10 次失敗" would hide a failure from both paths.
-function facts(text: string): string[] {
-  const clear = /^(?:(?:沒有|未發生|無|零|0\s*[次筆]?)\s*(?:失敗|故障|異常|錯誤)|(?:沒有人|無人|沒人)在等(?:待)?|(?:no|zero|0) (?:failures?|errors?))$/i
-  return text.split(/[。；;，,！!\n]|\.(?:\s+|$)/).map(s => s.trim()).filter(s => s && !clear.test(s))
+type Origin = {
+  peer: string; source: string; key: string
+  kind?: string; line?: string; status?: string; failed?: boolean; waiting?: boolean
+  deadline?: string; deadlines?: (string | undefined)[]; express?: boolean
 }
 
-const heading = /^(?:【交件】|(?:本輪|例行)?交件\s*[:：])\s*/
-// Check the complete clauses before stripping any links or IDs. These
-// signals always win, including when a lane explicitly asks to wait.
-const incident = /失敗|故障|異常|錯誤|掛了|當機|逾時|超時|中斷|停機|已停|停止|停掉|停用|壞了|打不開|做不了|被擋|無法|不能登入|外洩|洩漏|洩露|泄露|外流|被盜|風險/
-const outage = /\b(?:fail(?:s|ed|ing|ures?)?|errors?|down|offline|unreachable|unavailable|blocked|outage|crash(?:ed)?|stop(?:ped)?|halt(?:ed)?|time(?:d? out|outs?)|leak(?:ed)?|breach|compromised)\b/i
-const timePressure = /緊急|立刻|立即|急件|倒數|\b(?:urgent|asap|critical|emergency|p[01]|sev[01]|time[- ]sensitive|(?:minutes?|mins?) (?:left|remaining))\b/i
-const funds = /真金白銀|動錢|真錢|真單|實盤|實單|下單|停單|停損|虧損|爆倉|保證金|付款|轉[帳賬]|匯款|出金|扣款|錢包|\b(?:money|live (?:order|trade|funds)|transfer|payment|withdrawal|margin|liquidat(?:ed|ion)|loss(?:es)?)\b|(?<![a-z])(?:BTC|ETH|USD[CT]?|TWD)(?![a-z])/i
-const action = /有人等|在等|等你|等主線|等不起|問進度|要排程|決定|決策|拍板|核准|簽核|\b(?:decide|approval|approve|await(?:s|ing)?|waiting(?! for a timer\b)|Joey (?:just )?asked)\b/i
+// Only the router supplies these facts. The lane's source label is for display.
+const immediateKinds = new Set([
+  'human', 'guest', 'person_message', 'person_edit', 'joey', 'joey_tg', 'joey_edit', 'joey_form', 'telegram',
+  'alert', 'critical', 'alert-critical', 'alert-info', 'mesh-alert', 'mesh-alert-critical', 'mesh-alert-info',
+  'halt', 'halted', 'stop', 'stopped', 'wd_stall', 'wd_down', 'failure', 'failed', 'stuck', 'timeout',
+  'peer_call', 'mesh-peer-call', 'call',
+])
+const scheduled = new Set(['scheduled', 'schedule', 'mesh-scheduled'])
+const mail = new Set(['mail', 'peer_mail', 'mesh-peer-mail'])
+const failed = new Set(['failed', 'stuck', 'timeout'])
+const succeeded = new Set(['ok', 'done', 'nothing-to-do', 'nothing_to_do'])
 
-function urgentSignal(text: string): boolean {
-  if (incident.test(text) || outage.test(text) || timePressure.test(text) || funds.test(text) || action.test(text)) return true
-  // 「你要的報表」 identifies a delivery. 「你要」 by itself can introduce a request.
-  return asksForResponse(text.replace(heading, '').replace(/^你要的/, ''))
-}
-
-function immediate(origin: Origin, deadline: number, at: number, clauses: string[]): boolean {
-  return deadline <= at + HOUR || !!origin.failed || !!origin.waiting ||
-    /^(?:joey|joey_tg|joey_form|telegram|peer_call|call|critical|failure|failed|stop|stopped|wd_stall|wd_down|mesh-peer-call|(?:mesh-)?alert(?:-(?:critical|info))?)$/.test(origin.kind ?? '') ||
-    clauses.some(urgentSignal)
-}
-
-// Recognize references as supporting detail only. Bound paths and links to
-// their tokens so an unfamiliar suffix still needs to be classified.
-const artifact = /https?:\/\/[a-z0-9_./?=+&#%~:@-]+|(?:^|(?<=[\s:：在見至到(（]))(?:[.~]?\/|\.\.\/|[\w.-]+\/)[\w./~@%+-]+…?/gi
-const workId = /(?:#|\b(?:WO|ticket|issue|item|mail|id)[-:# ]+)\d+\b|\bcommit[:：\s]+[a-f0-9]{6,40}\b/gi
-const runNumber = /^(排程(?:任務|作業)?|scheduled (?:job|run))\s+\d+\b/i
-const clock = /(?:今天|明天|今日|明日|週[一二三四五六日]|tomorrow|today)?\s*(?:上午|下午|早上|晚上)?\s*(?:[01]?\d|2[0-3])[:：][0-5]\d(?!\d)(?:\s*[（(]?(?:[台臺]北(?:時間)?|(?:UTC|GMT)(?:[+-]\d{1,2})?|Z|am|pm)[)）]?)?/i
-function confirmation(s: string): boolean {
-  if (/^(?:(?:時間|時段)已?確認|已確認|confirmed|time confirmed|照原定時間|沒問題)$/i.test(s)) return true
-  const time = clock.exec(s)
-  if (!time) return false
-  const before = s.slice(0, time.index).trim()
-  const after = s.slice(time.index + time[0].length).trim()
-  const cue = /^(?:(?:時間|時段)?已?確認|確認(?:時間|時段)|預計|照你(?:定|說|排)的|ETA(?: confirmed)?|(?:time )?confirmed(?: for)?)\s*[:：]?$/i
-  if (cue.test(before)) return /^(?:交付|交件|完成|可以|沒問題)?$/.test(after)
-  return !before && /^(?:確認|可以|沒問題|前我交給你|confirmed|works for me)$/i.test(after)
-}
-
-const delivery = /^(?:例行|你要的|你請我做的|本輪)?(?:對帳表|測試報告|報表|報告|週報|日報|結果|摘要|清單|附件|檔案|資料|工作|工單|PR)?(?:已經?|完成)?(?:交件|交付|提交|上傳|附上|送達|合併|送出|放在)(?:至|到)?$|^PR已(?:開立?|建立)$|^附上(?:報表|報告|清單|附件)$|^結果在附件$/i
-const progress = /^(?:已?收到|收訖|好的?|了解|進行中|處理中|(?:進度(?:更新)?[：:]?(?:工單)?(?:已?完成)?|已?完成)\d{1,3}%)$/
-const result = /^(?:例行結果|(?:例行|排程)(?:任務|作業|檢查|結果)?[：:]?已?(?:成功|完成|正常|正常完成)|(?:本輪)?(?:工單|淨額核對|核對|檢查|測試|報表|報告)已?完成|(?:檢查|測試)通過)$/
-const englishDelivery = /^(?:the )?(?:(?:requested|weekly|daily) )?(?:report|delivery|work|PR) (?:attached|submitted|(?:is )?completed?|delivered|merged|ready)$/i
-const englishUpdate = /^(?:ack(?:nowledged)?|got it|ok(?:ay)?|in progress|progress(?: update)?[：:]?\s*\d{1,3}%|routine result|scheduled (?:job|run) (?:completed|succeeded)|tests passed)$/i
-const detail = /^(?:(?:連結|檔案|路徑|結果|附件|報表|報告)(?:見|在|放在)?|(?:詳情?)?見|PR|file|link|see)?$/i
-
-// Every substantive clause needs positive evidence. A path, an ID, or a
-// zero-count clause can accompany the delivery but cannot establish it.
-function routineHandoff(clauses: string[], kind?: string): boolean {
-  const scheduled = /^(?:schedule|scheduled|mesh-scheduled)$/.test(kind ?? '')
-  let routine = false
-  for (const clause of clauses) {
-    const words = clause.replace(artifact, '').replace(workId, '').replace(runNumber, '$1')
-    const headed = heading.exec(words)
-    if (headed) routine = true
-    const body = words.slice(headed?.[0].length ?? 0).replace(/[（(]\s*[）)]/g, '')
-      .trim().replace(/[:：]$/, '').trim().replace(/\s+/g, ' ')
-    if (headed && !body) continue
-    if (body === '請查收' || (words !== clause && detail.test(body))) continue
-    const compact = body.replace(/ /g, '')
-    if (!(delivery.test(compact) || progress.test(compact) || result.test(compact) ||
-      englishDelivery.test(body) || englishUpdate.test(body) || confirmation(body) ||
-      scheduled && /^(?:正常|成功|已完成|(?:the )?job is waiting for a timer|completed|success)$/i.test(body))) return false
-    routine = true
-  }
-  return routine
+function priority(choice: Handoff['urgency'] | undefined, origin: Origin): Handoff['urgency'] {
+  const { kind = '', status = '', line } = origin
+  if (!choice || immediateKinds.has(kind) || origin.waiting || origin.failed || failed.has(status)) return 'now'
+  // A schedule can ride the call transport. An unfinished run has no
+  // recorded result yet, so its lane still has to make the judgement.
+  if (scheduled.has(kind)) return succeeded.has(status) ? 'can_wait' : choice
+  if (mail.has(kind) || kind === 'feed') return 'can_wait'
+  if (line === 'call') return 'now'
+  if (line === 'mail' || line === 'feed') return 'can_wait'
+  return choice
 }
 
 export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = Date.now()): Handoff {
-  if (args.urgency != null && args.urgency !== 'now' && args.urgency !== 'can_wait')
+  const choice = args.urgency
+  if (choice != null && choice !== 'now' && choice !== 'can_wait')
     throw new Error('handoff_main: urgency must be now or can_wait')
   const due = Date.parse(label(args.deadline))
   if (args.deadline != null && !Number.isFinite(due)) throw new Error('handoff_main: deadline must be a timestamp')
-  const text = typeof args.text === 'string' ? args.text.trim() : ''
-  const by = parseMailDeadline(text, at)?.at
-  const deadline = Math.min(...[due, Date.parse(origin.deadline ?? ''), Date.parse(by ?? '')].filter(Number.isFinite))
-  const clauses = facts(text)
-  const urgency = immediate(origin, deadline, at, clauses) || args.urgency === 'now' ? 'now'
-    : args.urgency === 'can_wait' || routineHandoff(clauses, origin.kind) ? 'can_wait' : 'now'
+  const text = typeof args.text === 'string' ? args.text : ''
+  const by = origin.line === 'mail' || mail.has(origin.kind ?? '') ? parseMailDeadline(text, at)?.at : undefined
+  const dates = [origin.deadline, by, ...origin.deadlines ?? []].map(value => Date.parse(value ?? ''))
+  const deadline = Math.min(...[due, ...dates].filter(Number.isFinite))
+  const urgency = origin.express || text.includes('【特急】') || deadline <= at + HOUR ? 'now' : priority(choice, origin)
   return { at, urgency,
     ...(Number.isFinite(deadline) ? { deadline } : {}),
     peer: (label(args.peer) || origin.peer).toLowerCase(), key: label(args.key) || origin.key,
