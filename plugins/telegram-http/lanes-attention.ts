@@ -37,10 +37,11 @@ function laneUrgency(text: string, origin: Origin, due: number, at: number): Han
   if (!text) return 'now' // legacy client without a classifiable handover
   if (due <= at + HOUR || origin.failed || origin.waiting || /^(?:critical|failure|failed|stop|stopped|wd_stall|wd_down)$/.test(origin.kind ?? '')) return 'now'
   const facts = text.replace(/(?:沒有|未發生|無|零|0\s*次?)\s*(?:失敗|故障|異常)|(?:沒有人|無人|沒人)在等(?:待)?|(?:沒有|不涉及)\s*(?:實盤|真錢|動錢)|\b(?:no|zero|0)\s+(?:failures?|errors?|real money|one (?:is )?waiting)\b/gi, '')
-  const failure = /失敗|故障|掛了|中斷|已停|停機|停掉|停止|停損|停單|停用|緊急停|壞了|打不開|做不了|被擋|\b(?:failed|failure|outage|crashed|service (?:is )?down|stop|stopped|halt|halted)\b/i
+  const failure = /失敗|故障|掛了|中斷|已停|停機|停掉|停止|停損|停單|停用|緊急停|壞了|打不開|做不了|被擋|\b(?:failed|failures?|blocked|outage|crashed|service (?:is )?down|stop|stopped|halt|halted)\b/i
   const money = /動錢|真錢|真單|實盤|實單|下單|付款|轉帳|匯款|出金|扣款|\b(?:real[- ]money|live (?:order|trade|funds)|transfer funds|payment|withdrawal|wire transfer)\b/i
-  const waiting = /有人等|在等(?:待)?(?:你|我|回|答|決|確認|主線|Joey)|(?:有人|客戶|對方|Joey|人)\s*還?在等|等不起|\b(?:someone|somebody|person|customer|client|user|Joey|[a-z]+ is) (?:is )?(?:still )?waiting\b/i
-  return failure.test(facts) || money.test(facts) || waiting.test(facts) ? 'now' : 'can_wait'
+  const waiting = /有人等|在等(?:待)?(?:你|我|回|答|決|確認|主線|Joey)|(?:有人|客戶|對方|Joey|人)\s*還?在等|等不起|\b(?:someone|somebody|person|customer|client|user|owner|caller|Joey) (?:is )?(?:still )?waiting\b/i
+  const namedWaiter = /\b[A-Z][a-z]+ is (?:still )?waiting (?:on|for) (?:you|me|a reply|a decision)\b/
+  return failure.test(facts) || money.test(facts) || waiting.test(facts) || namedWaiter.test(facts) ? 'now' : 'can_wait'
 }
 
 export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = Date.now()): Handoff {
@@ -50,7 +51,7 @@ export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = 
   if (args.deadline != null && !Number.isFinite(due)) throw new Error('handoff_main: deadline must be a timestamp')
   const text = label(args.text)
   const by = args.urgency == null && /決定|決策|拍板|核准|答覆|回覆|decid|decision|approv|reply/i.test(text)
-    ? parseMailDeadline(text, at)?.at : undefined
+    ? parseMailDeadline(String(args.text), at)?.at : undefined
   const deadline = Math.min(...[due, Date.parse(origin.deadline ?? ''), Date.parse(by ?? '')].filter(Number.isFinite))
   const urgency = args.urgency === 'now' || args.urgency === 'can_wait' ? args.urgency : laneUrgency(text, origin, deadline, at)
   return { at, urgency,

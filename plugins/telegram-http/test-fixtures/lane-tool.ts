@@ -12,7 +12,7 @@ const prompt = at('-p'), cfgPath = at('--mcp-config')
 const CARD = { decide: '要不要把 api-gw 的 timeout 改成 30 秒', recommend: '改（p99 已 24 秒）', basis: 'Grafana p99', then: '改設定、回 Eve' }
 // the run's own event is rendered last in the prompt (runPrompt: the card, then the event); earlier text (the ledger, other events) may carry other markers
 const TOOLS: Record<string, [string, Record<string, unknown>]> = {
-  '[[HANDOFF]]': ['handoff_main', { text: 'Eve 要週五報表，要主線決定' }],
+  '[[HANDOFF]]': ['handoff_main', { text: 'Eve 要週五報表，客戶正在等主線決定' }],
   '[[CARD-NOW]]': ['decide_later', { title: 'timeout', card: CARD, urgent_because: 'Eve 的部署卡在這一步，今天下班前要' }],
   '[[CARD-DEFER]]': ['decide_later', { title: '預算格式', card: CARD }],
 }

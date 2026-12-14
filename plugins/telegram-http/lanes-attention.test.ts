@@ -51,10 +51,10 @@ test('lanes classify omitted urgency, preserving explicit choices and older clie
   const at = Date.parse('2026-12-14T08:00:00Z')
   const source = { source: 'call', peer: 'trader', key: 'a' }
   const infer = (text: string, kind = 'peer_call') => handoffPlan({ text }, { ...source, kind }, at)
-  for (const text of ['報表已交件', '時間確認 16:30', 'routine result', 'no failures, 0 errors', '沒人在等，沒有失敗', '週報請主線決定']) {
+  for (const text of ['報表已交件', '時間確認 16:30', 'routine result', 'The job is waiting for a timer', 'no failures, 0 errors', '沒人在等，沒有失敗', '週報請主線決定']) {
     expect(infer(text).urgency).toBe('can_wait')
   }
-  for (const text of ['備份失敗', '緊急停止', '實盤下單', 'Joey 在等', 'A customer is waiting', 'real money', '主線請在 30 分鐘內決定']) {
+  for (const text of ['備份失敗', 'Reply blocked', 'Alice is waiting for a decision', '緊急停止', '實盤下單', 'Joey 在等', 'A customer is waiting', 'real money', '主線請在 30 分鐘內決定']) {
     expect(infer(text).urgency).toBe('now')
   }
   expect(infer('請接手', 'stop').urgency).toBe('now')
