@@ -6,9 +6,13 @@ import type { InEvent } from './lanes.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'wo218-'))
 copyFileSync(join(import.meta.dir, 'lanes-router.fleet.json'), join(dir, 'router.json'))
-const offers: string[] = []
+const offers: string[] = [], offerIds: string[][] = []
 const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
-  if (new URL(req.url).pathname === '/lanes/offer') offers.push((await req.json()).notif.params.content)
+  if (new URL(req.url).pathname === '/lanes/offer') {
+    const { content, meta } = (await req.json()).notif.params
+    offers.push(content)
+    offerIds.push(meta.did.split(','))
+  }
   return Response.json({ offered: true })
 } })
 const saved = Object.fromEntries(['LANES_DIR', 'LANES_INBOX_PORT', 'LANES_MAX', 'LANES_WAKE_DECIDE'].map(k => [k, process.env[k]]))
@@ -198,6 +202,7 @@ test('quiet deliveries on stopped threads ride the next wake once, even with a f
     const wake = answer('wake-with-digest', { thread, no_reply: false })
     expect((await L.routeEvent(wake)).target).toBe('main')
     for (let i = 0; i < 100 && !offers[start]; i++) await Bun.sleep(10)
+    expect(offers.slice(start)).toHaveLength(1)
     for (const ev of quiet) {
       const lines = offers[start].split('\n').filter(l => l.includes(`message(${ev.btcc_msg_id})`))
       expect(lines).toHaveLength(1)
@@ -205,8 +210,11 @@ test('quiet deliveries on stopped threads ride the next wake once, even with a f
       expect(lines[0]).toContain('不用回')
       expect(lines[0]).toContain(ev.text.trim().slice(0, 2))
     }
-    const dids = L.__main().items(r => r.state === 'offered').map(r => r.id)
+    // Intake can precede the HTTP response. Submit the IDs the main received,
+    // even when the journal has yet to mark the offer acknowledged.
+    const dids = offerIds[start]!
     await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: 'quiet', dids })
+    expect(L.__main().items(r => dids.includes(r.id) && r.state === 'bound')).toHaveLength(dids.length)
     await L.__mainEvent({ event: 'Stop', pid, prompt_id: 'quiet', phase: 'final' })
     for (const ev of quiet) expect(L.__digest()?.text ?? '').not.toContain(`message(${ev.btcc_msg_id})`)
   } finally { delete process.env.LANES_WAKE_DECIDE }
