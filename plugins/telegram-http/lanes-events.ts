@@ -23,7 +23,7 @@ export type EvClass = 'scheduled' | 'followup' | 'peer' | 'joey' | 'alert' | 'cr
 export type ObKind = 'joey' | 'main' | 'peer' | 'receipt'
 export type Outcome = 'normal' | 'changed' | 'failed'
 export type ObState = 'open' | 'requested' | 'met' | 'handed' | 'dropped' | 'merged' | 'waived'
-export type Ob = { attention?: Handoff; id: string; kind: ObKind; level: string; state: ObState; by?: string; owner?: string
+export type Ob = { attention?: Handoff; earlier?: string[]; id: string; kind: ObKind; level: string; state: ObState; by?: string; owner?: string
   self?: import('./onsen-item-writes.ts').ItemWrite
   local_reminder?: true
   reminder_revision?: number

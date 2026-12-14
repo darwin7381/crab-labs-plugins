@@ -560,7 +560,13 @@ const ackedRuns = new Set<string>()
 export let __ackHook: ((runId: string) => void) | null = null
 export const __setAckHook = (f: ((runId: string) => void) | null): void => { __ackHook = f }          // tests only
 function mainTookItems(items: Row[]): void {
-  for (const it of items) confirmMailRead(it.event, it.notif?.params?.meta?.reply_to_id, 'main')
+  for (const it of items) {
+    confirmMailRead(it.event, it.notif?.params?.meta?.reply_to_id, 'main')
+    // The last report may have covered an earlier delivery of this event. It cannot
+    // cover a correction or a handoff still waiting in the mailbox at the time.
+    if (it.attention && !events.mainObs(it.event).some(o => o.kind === 'joey'))
+      events.add(it.event, { kind: 'joey', level: 'line', state: 'handed', owner: 'main' })
+  }
   cardsTold(items.filter(r => r.kind !== 'digest'))                               // WO-137 甲 (item 2): a digest taken in with these items (pulled, or bound to a turn)
   // WO-175: with the Call moments on, a run bound into the main's turn is its Call's `running` (the tap): BTCC reads that as the start receipt
   if (onsenTap?.calls || takingItems()) return
@@ -1499,7 +1505,7 @@ export function triggerOfItem(row: Record<string, any>): { trigger: TurnTrigger;
 }
 /** PL7 (M4): an item is owed to the main (offered, pulled, wakes) only while its event carries an open main obligation */
 function itemOwed(r: Row): boolean {
-  return r.kind !== 'digest' && !!r.event && ((events?.get(String(r.event))?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === r.id))
+  return r.kind !== 'digest' && !!r.event && ((events?.get(String(r.event))?.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === r.id || o.earlier?.includes(r.id)))
 }
 /** WO-169 (the observation's queue): the main's items not yet handed into its conversation (queued) / handed in, not yet in a turn (offered).
  *  Only what is still owed to it: a row whose obligation was met or dropped another way stays `queued` in M1 and is never offered. Counting those,
@@ -4336,6 +4342,10 @@ function settleReminderWrite(key: string, id?: string): void {
     if (waitingForFollowupId) { waitingForFollowupId = false; onGateOpen?.() }
     return
   }
+  if (key.startsWith('handoff-correction:') && waitingForFollowupId) {
+    waitingForFollowupId = false
+    onGateOpen?.()
+  }
   if (!events || !key.startsWith('promise:')) return
   const event = key.slice('promise:'.length, key.lastIndexOf(':'))
   const ob = events.get(event)?.obligations?.find((o: Ob) => o.self?.key === key)
@@ -5313,6 +5323,29 @@ export function routeOwnItem(row: InboxItem, item: ItemRef, text: string): void 
   }
   const ev: InEvent = { id: itemEventId(item), source: 'mesh', from: row.from, text, no_reply: true, item_kind: row.kind,
     meta: {}, notif: { method: 'notifications/claude/channel', params: { content: text } }, onsen_items: [item] }
+  // A correction is a separate self Item, sometimes seen before the create receipt.
+  // Match our durable write ID, never a peer's text or an unverified reference.
+  if (itemClient && row.kind === 'self' && row.session_id === 'main' && row.refs?.some(r => r.kind === 'item')) {
+    const originals = new Set(row.refs.filter(r => r.kind === 'item').map(r => r.value))
+    const updates: { key: string; attention: Handoff; hid: string }[] = events.rows(e => e.handoff_updates &&
+      e.onsen_items?.some((ref: ItemRef) => originals.has(ref.onsen_item_id))).flatMap(e => e.handoff_updates)
+    const update = updates.find(u => itemClient!.writtenItemId(u.key) === row.id)
+    if (update) {
+      recordInbound(ev, { owner: 'main', obligations: [
+        { kind: 'main', level: 'handed', owner: 'main', handoff: update.hid, attention: update.attention },
+        { kind: 'joey', level: 'line', state: 'handed', owner: 'main' },
+      ] })
+      const id = main.enqueue('handoff', { method: 'notifications/claude/channel', params: { content: text,
+        meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: update.hid } } },
+        { event: ev.id, fields: { onsen_items: [item], handoff: update.hid } })
+      events.set(ev.id, o => o.kind === 'main', { item: id })
+      return
+    }
+    if (updates.length && itemClient.hasPendingItemCreate(new Set(updates.map(u => u.key)))) {
+      waitingForFollowupId = true
+      return
+    }
+  }
   const lane = row.session_id && laneById(row.session_id)
   if (item.main) routeMainItem(ev)
   else if (lane && lane.status !== 'closed' && row.reason !== 'reassigned') dispatch(ev, lane, { rule: 'onsen-self' })
@@ -7002,11 +7035,12 @@ function handoffContent(evId: string, hid: string, body: string): string {
 const deferredMain = (evId: string): Ob | undefined => ((events?.get(evId)?.obligations ?? []) as Ob[]).find(o => o.kind === 'main' && o.state === 'open' && o.defer && !o.woke)
 /** WO-128: a hand-over that waited in the main's mailbox wakes the main now: the lane says it cannot wait after all (handoff_main: `urgent`), or its card is
  *  about to be due (mail_due: `due`). Its M1 item now, and its due time counts from now (item 3: 「等得起的，到期前叫醒主線之後才開始算」). */
-function wakeDeferred(evId: string, cause: 'urgent' | 'due', lane: Lane | undefined, text: string, carry?: { content: string; meta: Record<string, string> }): string | null {
+function wakeDeferred(evId: string, cause: 'urgent' | 'due', lane: Lane | undefined, text: string, carry?: { content: string; meta: Record<string, string> }, attention?: Handoff): string | null {
   const o = deferredMain(evId)
   if (!o) return null
   const hid = String(o.handoff ?? o.id)
-  if (events.get(evId)?.onsen_items) return hid
+  if (events.get(evId)?.onsen_items) return attention && lane ? addToMain(evId, o, lane, text, { attention }) : hid
+  if (attention) events.set(evId, o.id, { attention })
   const said = carry ? '' : joeyWords(events.get(evId), false, Infinity)
   const full = text + (said ? `\n${said}` : '')
   const body = handoffPreview(full, HANDOVER_RECORD_MAX, hid)
@@ -7014,7 +7048,7 @@ function wakeDeferred(evId: string, cause: 'urgent' | 'due', lane: Lane | undefi
   const item = carry ? main.enqueue('carry', { method: 'notifications/claude/channel', params: { ...carry, content: handoffPreview(carry.content, HANDOVER_RECORD_MAX, hid) } }, { event: evId, fields: { handoff: hid } })
     : main.enqueue('handoff', { method: 'notifications/claude/channel', params: { content: handoffContent(evId, hid, body),
       meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: hid } } }, { event: evId, fields: { handoff: hid } })
-  events.set(evId, x => x.id === o.id, { item, woke: cause, woke_at: nowIso(), due_at: Date.now() + HANDOFF_DUE_MS(), ...(cause === 'urgent' ? { what: handoffPreview(full, 600, hid) } : {}) })
+  events.set(evId, x => x.id === o.id, { item, woke: cause, woke_at: nowIso(), due_at: Date.now() + (canWait(attention) ? idleDelay(main.handoffWakes()) : 0) + HANDOFF_DUE_MS(), ...(cause === 'urgent' ? { what: handoffPreview(full, 600, hid) } : {}) })
   { const hw = handWake(); journal.write('wake', evId, hw.state, { reason: `${cause === 'due' ? 'due soon' : 'cannot wait after all'}: the main is woken for ${hid}: ${hw.tail}` }) }
   logos('lane.handoff', { lane: lane?.id ?? 'router', thread: lane?.thread ?? null, event: evId, handoff: hid, main_phase: main.mainPhase(), woke: cause })
   return hid
@@ -7024,25 +7058,29 @@ const wokenMain = (evId: string): Ob | undefined => ((events?.get(evId)?.obligat
 /** WO-128 (Chiron 13:00Z, 二): the mail lane adds to a hand-over a card of this run already woke the main for (another card that cannot wait, or handoff_main
  *  when the run itself went wrong): one more item of the same hand-over, offered like the first. The hand-over is met when the main is done with the last item
  *  (itemDone meets the obligation whose `item` it is); its due time stays the first wake's. */
-function addToMain(evId: string, o: Ob, lane: Lane, text: string, options: { carry?: { content: string; meta: Record<string, string> }; correction?: boolean } = {}): string {
+function addToMain(evId: string, o: Ob, lane: Lane, text: string, options: { carry?: { content: string; meta: Record<string, string> }; attention?: Handoff } = {}): string {
   const hid = String(o.handoff ?? o.id)
-  const { carry } = options
+  const { carry, attention } = options
   const full = text
   const body = handoffPreview(full, HANDOVER_RECORD_MAX, hid)
   const refs: ItemRef[] | undefined = events.get(evId)?.onsen_items
   if (refs?.length) {
-    if (!options.correction) return hid
+    if (!attention) return hid
     // The original claim was reassigned to the main. Its note is already on the wire.
     // Give the correction its own claim, with the same handoff id and references to the original Items.
     if (!itemWriter) throw new Error('handoff_main: no Onsen Item writer is available for the correction')
     const item = ownItem('self', 'main', handoffContent(evId, hid, body), null, undefined, null,
       refs.map(ref => ({ kind: 'item', value: ref.onsen_item_id })))
-    itemWriter({ key: `handoff-correction:${hid}:${randomUUID()}`, item })
+    const key = `handoff-correction:${hid}:${randomUUID()}`
+    events.push(evId, 'handoff_updates', { key, attention, hid })
+    itemWriter({ key, item })
   } else {
+    if (attention) events.set(evId, o.id, { attention })
     const item = carry ? main.enqueue('carry', { method: 'notifications/claude/channel', params: { ...carry, content: handoffPreview(carry.content, HANDOVER_RECORD_MAX, hid) } }, { event: evId, fields: { handoff: hid } })
       : main.enqueue('handoff', { method: 'notifications/claude/channel', params: { content: handoffContent(evId, hid, body),
         meta: { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'handoff', handoff: hid } } }, { event: evId, fields: { handoff: hid } })
-    events.set(evId, x => x.id === o.id, { item })
+    const earlier = o.item && journal.get('msg', o.item)?.state === 'queued' ? [...(o.earlier ?? []), o.item] : o.earlier
+    events.set(evId, o.id, { item, ...(earlier?.length && { earlier }) })
   }
   ledger({ lane: lane.id, thread: lane.thread, event: evId, kind: 'escalation', text: `〔${hid}〕${full}${carry ? '\n' + carry.content : ''}`, refs: { handoff: hid, woke: 'urgent', added: true }, detail: lane.transcript })
   { const hw = handWake(); journal.write('wake', evId, hw.state, { reason: `more for ${hid} (${lane.id}): ${hw.tail}` }) }
@@ -7123,7 +7161,13 @@ function itemDone(it: Row): void {
     events.set(String(it.event), o => ['open', 'handed', 'requested'].includes(o.state), { state: 'dropped', by: `Call ${it.call_state}` })
     return
   }
-  if (it.event && events.get(it.event)) events.set(String(it.event), o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === it.id), { state: 'met', by: metBy(it) })
+  if (!it.event) return
+  for (const o of events.obsOf(events.get(it.event))) {
+    if (o.kind !== 'main' || o.state !== 'open' || o.item && o.item !== it.id) continue
+    // A correction may have overtaken a routine original. Keep the original deliverable.
+    const pending = o.earlier?.filter(id => ['queued', 'offered', 'bound'].includes(journal.get('msg', id)?.state ?? ''))
+    events.set(it.event, o.id, pending?.length ? { item: pending.pop(), earlier: pending } : { state: 'met', by: metBy(it) })
+  }
 }
 /** M1: an item left done (its turn went on after the Stop that closed it): the hand-over it met is open again */
 function itemUndone(it: Row): void {
@@ -8353,10 +8397,10 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         const bl = blockFactsOn() ? blockedFacts(tok.blocked) : null            // WO-132 (item 4): what the guard refused rides the item that wakes the main
         if (bl) noteBlocked(tok)
         const full = bl ? `${full0}\n${blockedLine(bl)}` : full0   // wakeDeferred keeps HANDOVER_RECORD_MAX
-        const hid = asWake({ kind: 'handoff', rule: 'handoff-woke-deferred', urgency: 'interrupt', lane: lane.id }, () => wakeDeferred(tok.evId, 'urgent', lane, full))   // WO-147
+        const hid = asWake({ kind: 'handoff', rule: 'handoff-woke-deferred', urgency: 'interrupt', lane: lane.id }, () => wakeDeferred(tok.evId, 'urgent', lane, full, undefined, attention))   // WO-147
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null, woke: 'urgent' })
-        return 'handed to the main: it is woken now with your text (this matter was waiting in its mailbox). It takes over and reports to Joey. Do not notify Joey about this yourself' + close
+        return `handed to the main: ${canWait(attention) ? 'it gets your text at turn end or in an idle batch' : 'it is woken now with your text'} (this matter was waiting in its mailbox). It takes over and reports to Joey. Do not notify Joey about this yourself` + close
       }
       // WO-128 (Chiron 13:00Z, 二): a card of this mail run that cannot wait woke the main already; handoff_main stays for 「這一趟自己出了狀況、要整件交回」: the
       // text is one more item of that hand-over (not refused as handed already)
@@ -8365,7 +8409,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
         const bl = blockFactsOn() ? blockedFacts(tok.blocked) : null
         if (bl) noteBlocked(tok)
         const hid = asWake({ kind: 'handoff', rule: 'handoff-addToMain', urgency: 'interrupt', lane: lane.id },              // WO-147
-          () => addToMain(tok.evId, wm, lane, bl ? `${text}\n${blockedLine(bl)}` : text))
+          () => addToMain(tok.evId, wm, lane, bl ? `${text}\n${blockedLine(bl)}` : text, { attention }))
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null, woke: 'urgent', added: true })
         return `handed to the main: your text goes to it with the hand-over its card already woke it for (${hid}). It takes over and reports to Joey. Do not notify Joey about this yourself${close}`
@@ -8376,7 +8420,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       // A decision run hands the whole matter back its own way (handBackBlock below) and a card that can wait is the main's decision, not a hand-over.
       const handed = tok.decision ? undefined : ((events.get(tok.evId)?.obligations ?? []) as Ob[]).find(o => o.kind === 'main' && owing(o) && !o.defer && !o.card)
       if (handed) {
-        const hid = asWake({ kind: 'handoff', rule: 'handoff-addToMain', urgency: 'ordered', lane: lane.id }, () => addToMain(tok.evId, handed, lane, `〔更正｜同一件事先前交給你的那則〕${text}`, { correction: true }))
+        const hid = asWake({ kind: 'handoff', rule: 'handoff-addToMain', urgency: 'ordered', lane: lane.id }, () => addToMain(tok.evId, handed, lane, `〔更正｜同一件事先前交給你的那則〕${text}`, { attention }))
         tok.handedOver = true
         logos('lane.escalate', { lane: lane.id, thread: lane.thread, event: tok.evId, class: tok.cls, to: 'main', handoff: hid, main_phase: main?.mainPhase() ?? null, added: true, correction: true })
         return `handed to the main as a correction of ${hid}: it gets this text marked 更正 with the earlier hand-over. It takes over and reports to Joey. Do not notify Joey about this yourself${close}`

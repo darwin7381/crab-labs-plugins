@@ -208,7 +208,7 @@ test('information never travels alone: a digest with nothing owed to the main is
   expect(offers.length).toBe(k)                                                         // an idle main is never woken for a digest
   const id = await joey('今天怎樣？')
   const o = offers.at(-1)!.notif
-  expect(o.params.content).toContain('〔車道摘要'); expect(o.params.content).toContain('mock-api p95'); expect(o.params.content).toContain('只附這一次')
+  expect(o.params.content).toMatch(/〔車道摘要｜交接喚醒主線 本小時 \d+ 次，近 10 分鐘 \d+ 次｜/); expect(o.params.content).toContain('mock-api p95'); expect(o.params.content).toContain('只附這一次')
   expect(o.params.content.endsWith('今天怎樣？')).toBe(true)
   const [first, dg] = String(o.params.meta.did).split(',')
   expect(first).toBe(id); expect(M().items(r => r.id === dg)[0].kind).toBe('digest')

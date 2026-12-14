@@ -529,7 +529,7 @@ export function createMain(E: MainEnv) {
   const handback = (r: Row): boolean => r.onsen_items?.some((ref: ItemRef) => ref.main) === true
   const waitingForBatch = (r: Row, now = Date.now()) => canWait(r.attention, now) &&
     now - r.attention.at < Math.max(r.idle_delay ?? 0, idleDelay(handoffWakes(now)))
-  const queuedForOffer = (r: Row, g: Row): boolean => !waitingForBatch(r) && r.state === 'queued' && !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !batchedRider(r) && !waitsRetry(r)
+  const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' && !waitingForBatch(r) && !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !batchedRider(r) && !waitsRetry(r)
   /** the reason an offered item goes back with when nobody took the offer: a held item keeps its hold (it rides the next offer again) */
   const backReason = (r: Row, why: string): string => r.reason === 'interrupted' ? 'interrupted' : r.reason === 'batched' ? 'batched' : why
   const accountCutLabel = (): string => quotaTextAllowed(E.agent) ? '（用量上限）' : ''
@@ -945,7 +945,7 @@ export function createMain(E: MainEnv) {
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
    *  fetched for it (pullable() first said there is something to pull) */
-  const queuedForPull = (r: Row, g: Row, closing = false): boolean => (closing || !canWait(r.attention)) && r.state === 'queued' && !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
+  const queuedForPull = (r: Row, g: Row, closing = false): boolean => r.state === 'queued' && (closing || !canWait(r.attention)) && !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
   const pullable = (g: Row, closing = false): boolean => items(r => queuedForPull(r, g, closing)).length > 0
   /** Pin the exact sentence to the delivery receipt before the stream or hook can reach Claude. */
   function carryResume(g: Row, rows: Row[], prompt?: string): ResumeLine | undefined {
@@ -1768,7 +1768,7 @@ export function createMain(E: MainEnv) {
   /** the untaken notice (an idle gen that does not take what it is given): one sentence, the stuck rule's and WO-157c's */
   const untakenText = (mins: number, menu: string | null, queued: number, again: boolean): string =>
     `主線疑似卡死：交給它的訊息 ${mins} 分鐘沒有被接手（行程還活著，但沒有開始新的回合）。${menu ?? ''}有 ${queued} 則訊息等它，${again ? '我再交給它一次' : '已經再交給它一次，還是沒有被接手'}。`
-  const queuedForNotice = (r: Row, now: number) => r.state === 'queued' && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
+  const queuedForNotice = (r: Row, now: number) => r.state === 'queued' && !waitingForBatch(r, now) && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
   /** The first tick of the following minute sends the combined notice. A delivery within the minute belongs in that notice too. */
   function flushUndelivered(now: number, g: Row | null, m: string | null, canReport: boolean): void {
     const pending = pendingUndelivered()

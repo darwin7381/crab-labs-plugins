@@ -131,6 +131,38 @@ try {
     assert.match((await hook('Stop')).block ?? '', /later routine/)
     await report()
     assert.equal(M.handoffWakes().last_10m, 4)
+    await hand('budget', 'delivery', 'can_wait')
+    now += 15 * minute - 1
+    await drain()
+    assert.equal(pending.length, 1)
+    now++
+    await drain()
+    assert.equal(pending.length, 0)
+    assert.equal(M.handoffWakes().last_10m, 1)
+    const counts = M.handoffWakes()
+    M.initMain()
+    assert.deepEqual(M.handoffWakes(), counts)
+
+    // A correction must not orphan the queued original. A report before the
+    // correction reaches this turn cannot satisfy its own closing check.
+    turn++
+    await hook('UserPromptSubmit', { dids: [] })
+    const correct = async (text: string) => {
+      const result = await L.callLaneTool({ lane, runId: 'run-' + number, evId: 'ev-' + number,
+        cls: 'peer', trigger: 'peer', closers: [] } as any, 'handoff_main',
+      { text, peer: 'trader', key: 'repair', source: 'watch', urgency: 'can_wait' })
+      assert.match(result, /correction/)
+    }
+    await hand('repair', 'alert', 'can_wait')
+    await correct('second reading')
+    const both = (await hook('Stop')).block ?? ''
+    assert.match(both, /repair alert/)
+    assert.match(both, /second reading/)
+    L.mainReplied(null, 901)
+    await correct('final reading')
+    assert(!(await hook('PostToolUse', { tool_name: 'Read' })).additionalContext?.includes('final reading'))
+    assert.match((await hook('Stop')).block ?? '', /final reading/)
+    await report()
   }
   console.log(JSON.stringify(rows))
 } finally {

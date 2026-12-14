@@ -1582,6 +1582,8 @@ test('a second handoff of a taken Item delivers the correction on its own main c
   const [correction] = [...d.f.rows.values()].filter(r => r.kind === 'self')
   await waitFor(() => correction?.claim?.session_id === 'main')
   expect(correction.refs).toEqual([{ kind: 'item', value: original.id }])
+  const check = await hook('Stop', { prompt_id: 'correction', phase: 'check' })
+  expect(check.block).toContain('回 Joey 一句')
   expect(d.f.history.filter(h => h.item_id === original.id && h.body.outcome === 'reassigned')).toHaveLength(1)
 }, 25000)
 
