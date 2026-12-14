@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from 'bun:test'
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { OnsenClient } from './onsen-client.ts'
@@ -251,8 +251,12 @@ test('a lane receipt names only a Call held in this run; implicit receipts requi
   const submit = (ids: object) => L.callLaneTool(tok, 'receipt', { ...ids, outcome: 'done', summary: 'checked 764', steps: [{ step: 'read', done: true }] })
   // db9a39f (Chiron #202284, contract 4b): a run that holds no Call and names none files its receipt in the local ledger.
   const bare = { runId: 'turn-763', lane, evId: event, closers: [] } as any
+  L.noteTopicName(763, 'before receipt')
   expect(await L.callLaneTool(bare, 'receipt', { outcome: 'done', summary: 'checked 763', steps: [{ step: 'read', done: true }] })).not.toContain('請寫明 run')
   expect(bare.receipt).toMatchObject({ outcome: 'done' })
+  // Even with no staged checks, a restart before run exit must keep the comparison for the next follow-up.
+  const saved = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')).threads[thread]
+  expect(saved.fu_fp).toBe(outcomeFingerprint('done', { summary: 'checked 763' }))
   const schedule = async (run: string, turn: string) => {
     const call = '10' + run
     const row = f.add('schedule-' + run, 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })

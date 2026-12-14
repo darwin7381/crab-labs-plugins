@@ -1636,7 +1636,6 @@ let threadSink: ThreadSink | null = null
 export function setThreadSink(sink: ThreadSink | null, o: { waitMs?: number; stepMs?: number } = {}): Promise<void> {
   threadSink = sink && threadKeysOn() && D?.role === 'tg' ? sink : null
   if (!threadSink || !S) return Promise.resolve()
-  S.thread_epoch ??= randomBytes(4).toString('hex')
   return (async () => {
     const until = Date.now() + (o.waitMs ?? 60_000)
     while (threadSink.pending() > 0 && Date.now() < until) await new Promise(r => setTimeout(r, o.stepMs ?? 1_000))
@@ -5134,11 +5133,14 @@ function submitCheck(f: Followup, writer: ItemWriter): void {
   f.onsen = 'submitted'
 }
 
-function submitStagedChecks(run: string): void {
-  if (!takingItems() || !itemWriter) return
+/** Returns true if publishing pending checks already saved the thread state. */
+function submitStagedChecks(run: string): boolean {
+  if (!takingItems() || !itemWriter) return false
   const staged = Object.values(S.followups).filter(f => f.run === run && f.onsen === 'awaiting_receipt' && f.state === 'pending')
+  if (!staged.length) return false
   for (const f of staged) submitCheck(f, itemWriter)
-  if (staged.length) saveState()
+  saveState()
+  return true
 }
 
 /** Publish existing local work exactly once when C1 switches this member, including after a restart. */
@@ -8242,7 +8244,8 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       {
         const fp = outcomeFingerprint(outcome, a), prev = th?.fu_fp
         if (th) th.fu_fp = fp
-        if (tok.followup && prev && sameOutcome(prev, fp)) {
+        const unchanged = tok.followup && prev && sameOutcome(prev, fp)
+        if (unchanged) {
           tok.unchanged = true
           const dropped = Object.values(S.followups).filter(f => f.thread === lane.thread && f.run === tok.runId && (f.state === 'pending' || queuedCheck(f)))
           for (const f of dropped) { f.state = 'ended'; f.ended = 'no-change' }
@@ -8255,7 +8258,9 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
           if (dropped.length) { chainEnded(lane, tok, 'no-change', Math.max(...dropped.map(f => f.chain ?? 1)) - 1); chainNote = `; the follow-up you scheduled in this run was cancelled: your outcome is the same as the previous run's, so this thread now waits for a new event or Joey` }
           saveState()
         }
-        submitStagedChecks(tok.runId)
+        const submitted = submitStagedChecks(tok.runId)
+        // A bare receipt can be the last action before a restart.
+        if (!submitted && !unchanged && th && prev !== fp) writeStateSnapshot()
       }
       const note = a.summary ? stripMarkup(String(a.summary)).slice(0, 200) : rep?.happened.slice(0, 200)
       const undone = notDone ? `沒做：${notDone}` : ''                     // WO-125 (C): the receipt says which steps were not done (and so does the digest)
