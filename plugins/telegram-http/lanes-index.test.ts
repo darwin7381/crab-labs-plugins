@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LaneArchive, recentArchivedLanes, type SavedThread } from './lanes-archive.ts'
@@ -9,9 +9,17 @@ import { openLaneIndex, setAsideIndex } from './lanes-index.ts'
 import type { Lane } from './lanes.ts'
 
 const dirs: string[] = []
-function fixture() {
+// A backup can also have files named <backup>-wal, <backup>-shm and <backup>-journal.
+const savedIndexes = (dir: string) => readdirSync(dir).filter(f => /\.bad-[\da-f-]+$/.test(f))
+
+function indexDir() {
   const dir = mkdtempSync(join(tmpdir(), 'lane-index-'))
   dirs.push(dir)
+  return dir
+}
+
+function fixture() {
+  const dir = indexDir()
   const rows: Lane[] = Array.from({ length: 8 }, (_, n) => ({ id: 'w' + n, kind: 'worker', thread: 't' + n, n,
     status: 'idle', tokens_in: 0, tokens_out: 0, last: '2026-12-12', created: '2026-12-01', runs: 1, session_id: 's', transcript: '' }))
   const threads = new Map<string, SavedThread>(rows.map(l => [l.id, { value: { id: l.thread, lane: l.id, peer: 'desk',
@@ -102,7 +110,7 @@ test('a late corruption report cannot move a journal index another daemon has ju
   const repaired = statSync(path)
   setAsideIndex(path, { code: 'SQLITE_NOTADB' }, original)
   expect(statSync(path).ino).toBe(repaired.ino)
-  expect(readdirSync(dir).filter(f => f.includes('.bad-'))).toHaveLength(1)
+  expect(savedIndexes(dir)).toHaveLength(1)
 })
 
 test('damaged indexes are kept for inspection and rebuilt from JSONL on open', () => {
@@ -116,10 +124,80 @@ test('damaged indexes are kept for inspection and rebuilt from JSONL on open', (
   try {
     expect(rebuilt.read('w0')?.runs).toBe(1)
     expect(history.sync('lanes').lastFresh('w0')).toBe(123)
-    const bad = readdirSync(dir).filter(f => f.includes('.bad-')).map(f => readFileSync(join(dir, f), 'utf8'))
+    const bad = savedIndexes(dir).map(f => readFileSync(join(dir, f), 'utf8'))
     expect(bad).toContain('broken archive index')
     expect(bad).toContain('broken journal index')
   } finally { rebuilt.close(); history.close() }
+})
+
+test('a failed open can leave empty SQLite sidecars behind before reporting NOTADB', () => {
+  const dir = indexDir()
+  const path = join(dir, 'index.sqlite'), suffixes = ['-wal', '-shm', '-journal']
+  let attempts = 0
+  const db = openLaneIndex(path, db => {
+    if (++attempts === 1) {
+      // Leave the simulated sidecars in place when this handle closes.
+      db.exec('PRAGMA journal_mode=DELETE')
+      for (const suffix of suffixes) writeFileSync(path + suffix, '')
+      throw Object.assign(Error('file is not a database'), { code: 'SQLITE_NOTADB' })
+    }
+    db.exec('CREATE TABLE rebuilt (id INTEGER)')
+  })
+  try {
+    expect(attempts).toBe(2)
+    const backups = savedIndexes(dir)
+    expect(backups).toHaveLength(1)
+    for (const suffix of suffixes) expect(statSync(join(dir, backups[0]! + suffix)).size).toBe(0)
+    expect(db.query('PRAGMA integrity_check').get()).toEqual({ integrity_check: 'ok' })
+  } finally { db.close() }
+})
+
+test('a sidecar still held open by another process prevents recovery even when empty', async () => {
+  const dir = indexDir()
+  const path = join(dir, 'index.sqlite')
+  writeFileSync(path, 'damaged')
+  const holder = Bun.spawn([process.execPath, '--no-env-file', '-e', `
+    import { openSync, closeSync } from 'node:fs'
+    const fd = openSync(process.argv[1], 'w')
+    console.log('ready')
+    await Bun.stdin.text()
+    closeSync(fd)
+  `, path + '-wal'], { stdin: 'pipe', stdout: 'pipe' })
+  try {
+    expect(new TextDecoder().decode((await holder.stdout.getReader().read()).value)).toContain('ready')
+    const error = Object.assign(Error('busy index'), { code: 'SQLITE_NOTADB' })
+    expect(() => setAsideIndex(path, error, statSync(path))).toThrow('busy index')
+    expect(readFileSync(path, 'utf8')).toBe('damaged')
+    expect(statSync(path + '-wal').size).toBe(0)
+  } finally { holder.stdin.end(); await holder.exited }
+})
+
+test('a newer nonempty journal prevents moving any part of a damaged index', () => {
+  const dir = indexDir()
+  const path = join(dir, 'index.sqlite')
+  writeFileSync(path, 'damaged')
+  utimesSync(path, 1, 1)
+  writeFileSync(path + '-shm', '')
+  writeFileSync(path + '-journal', 'pending')
+  const error = Object.assign(Error('pending journal'), { code: 'SQLITE_NOTADB' })
+  expect(() => setAsideIndex(path, error, statSync(path))).toThrow('pending journal')
+  expect(readFileSync(path, 'utf8')).toBe('damaged')
+  expect(statSync(path + '-shm').size).toBe(0)
+  expect(readFileSync(path + '-journal', 'utf8')).toBe('pending')
+})
+
+test('sidecars left by a previous close are preserved with the damaged index', () => {
+  const dir = indexDir(), index = join(dir, 'index.sqlite')
+  writeFileSync(index + '-wal', 'old WAL')
+  writeFileSync(index + '-shm', 'old SHM')
+  writeFileSync(index, 'damaged')
+  setAsideIndex(index, { code: 'SQLITE_NOTADB' }, statSync(index))
+  const backups = savedIndexes(dir)
+  expect(backups).toHaveLength(1)
+  const saved = join(dir, backups[0]!)
+  expect(readFileSync(saved, 'utf8')).toBe('damaged')
+  expect(readFileSync(saved + '-wal', 'utf8')).toBe('old WAL')
+  expect(readFileSync(saved + '-shm', 'utf8')).toBe('old SHM')
 })
 
 test('two processes recovering the same broken inode do not depend on a readable SQLite lock', async () => {
@@ -144,7 +222,7 @@ test('two processes recovering the same broken inode do not depend on a readable
     await Promise.all(workers.map(w => w.exited))
   }
   for (const worker of workers) expect(worker.exitCode, await new Response(worker.stderr).text()).toBe(0)
-  const backups = readdirSync(dir).filter(f => f.includes('.bad-'))
+  const backups = savedIndexes(dir)
   expect(backups).toHaveLength(1)
   expect(readFileSync(join(dir, backups[0]!), 'utf8')).toBe('damaged')
   const rebuilt = new LaneArchive(dir)

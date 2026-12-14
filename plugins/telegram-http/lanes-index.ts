@@ -1,14 +1,40 @@
 import { Database } from 'bun:sqlite'
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { closeSync, existsSync, fstatSync, openSync, renameSync, statSync, type Stats } from 'node:fs'
+import { closeSync, fstatSync, lstatSync, openSync, renameSync, statSync, type Stats } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 // 1.59.53 needs its own full-text ledger and cursors on a plain downgrade.
 export const journalIndexName = 'journal-index.v2.sqlite'
 
-// A statement/schema error (including a racing initializer) says nothing
-// about file integrity. After closing our handle, remaining SQLite sidecars
-// can belong to another daemon. Leave that whole database in place.
+// An unsuccessful open can leave zero-byte files, and a previous close on
+// macOS can leave a WAL and its shared-memory index. Even an empty WAL may
+// still be open. Check only on the corruption path, under the recovery lock.
+function idleSidecars(path: string, index: Stats, error: unknown) {
+  const inspect = (suffix: string) => lstatSync(path + suffix, { throwIfNoEntry: false })
+  const files = ['-wal', '-shm', '-journal'].map(suffix => ({ suffix, before: inspect(suffix) }))
+  const present: string[] = []
+  for (const { suffix, before } of files) {
+    if (!before) continue
+    // A newer, populated WAL or rollback journal may contain pending writes.
+    if (!before.isFile() || (suffix !== '-shm' && before.size > 0 && before.mtimeMs > index.mtimeMs)) throw error
+    present.push(suffix)
+  }
+  if (!present.length) return present
+  // lsof can exit 1 with a partial match. Require no holders, no errors
+  // and unchanged files, including any sidecar absent before the check.
+  const check = spawnSync(process.platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof',
+    ['-nP', '-t', '--', path, ...present.map(s => path + s)], { encoding: 'utf8', timeout: 2000 })
+  if (check.error || check.status !== 1 || check.stdout || check.stderr) throw error
+  for (const { suffix, before } of [{ suffix: '', before: index }, ...files]) {
+    const after = inspect(suffix)
+    if (after?.dev !== before?.dev || after?.ino !== before?.ino || after?.size !== before?.size ||
+      after?.mtimeMs !== before?.mtimeMs || after?.ctimeMs !== before?.ctimeMs) throw error
+  }
+  return present
+}
+
+// A statement/schema error (including a racing initializer) says nothing about file integrity.
 export function setAsideIndex(path: string, error: unknown, original: Stats | null) {
   const code = (error as { code?: string })?.code ?? ''
   if (!/^SQLITE_(CORRUPT|NOTADB)(_|$)/.test(code)) throw error
@@ -21,8 +47,10 @@ export function setAsideIndex(path: string, error: unknown, original: Stats | nu
     lockRecovery(fd)
     const current = statSync(path, { throwIfNoEntry: false })
     if (!current || current.dev !== original.dev || current.ino !== original.ino) return
-    if (['-wal', '-shm', '-journal'].some(suffix => existsSync(path + suffix))) throw error
+    const sidecars = idleSidecars(path, current, error)
     const backup = path + '.bad-' + randomUUID()
+    // Move the index last so a replacement cannot inherit the old WAL.
+    for (const suffix of sidecars) renameSync(path + suffix, backup + suffix)
     renameSync(path, backup)
     console.warn('lanes: rebuilding index, saved %s (%s)', backup, code)
   } finally { closeSync(fd) }
