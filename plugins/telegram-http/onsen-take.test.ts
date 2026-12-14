@@ -1,3 +1,4 @@
+import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -112,7 +113,8 @@ async function mainRig(backoff = 300_000, onOffer = async () => true, restart?: 
   const restarts: string[] = []
   const writer = { write: (write: import('./onsen-item-writes.ts').ItemWrite) => { r.client.recordItemWrite(write); r.client.start() } }
   let legacyCopy = false
-  const env: MainEnv = { journal, agent: 'adam', takingItems: () => !legacyCopy && r.mode.active, writeItem: write => writer.write(write), writtenItemId: key => r.client.writtenItemId(key), itemReceiver: () => legacyCopy ? undefined : r.receiver, log: () => {}, offer: async n => { offers.push(n); return onOffer() },
+  const deliveries = new PeerDeliveries('adam', r.dir, console.warn)
+  const env: MainEnv = { journal, peerDelivery: deliveries.delivered, agent: 'adam', takingItems: () => !legacyCopy && r.mode.active, writeItem: write => writer.write(write), writtenItemId: key => r.client.writtenItemId(key), itemReceiver: () => legacyCopy ? undefined : r.receiver, log: () => {}, offer: async n => { offers.push(n); return onOffer() },
     wallBackoff: () => backoff, registry: { mainForAdoption: () => null, backgroundAgents: () => bg },
     streamOpen: () => true, memberState: () => member, expectedSession: () => [sid], pidAlive: n => n !== pid || oldPidAlive, context: () => '', info: () => null,
     genChanged: () => {}, refused: () => {}, done: () => {}, undone: () => {},
@@ -133,7 +135,7 @@ async function mainRig(backoff = 300_000, onOffer = async () => true, restart?: 
     expect(r.outcomes(row.id)).toContain('in_session')
     return did
   }
-  return { useLegacyCopy(value: boolean) { legacyCopy = value }, ...r, writer, m, env, journal, offers, notices, restarts, hook, enqueue, bind, sid, oldPidExited() { oldPidAlive = false }, setWall(value: MainWall | null) { wall = value }, status(s: string, n = 0) { member = s; bg = n; r.claims.statusRecord(sid, s, () => bg, REGISTRY_SETTLE_MS) },
+  return { deliveries, useLegacyCopy(value: boolean) { legacyCopy = value }, ...r, writer, m, env, journal, offers, notices, restarts, hook, enqueue, bind, sid, oldPidExited() { oldPidAlive = false }, setWall(value: MainWall | null) { wall = value }, status(s: string, n = 0) { member = s; bg = n; r.claims.statusRecord(sid, s, () => bg, REGISTRY_SETTLE_MS) },
     owing(value: boolean | string) { owes = value } }
 }
 
@@ -3482,4 +3484,30 @@ test('1.59.40 (Epeius #203032; contract §4): a row handed back (not_taken) is n
   await until(() => r.offers.length === 2)
   await r.hook('UserPromptSubmit', { dids: [did] }); await r.sync()
   expect(r.outcomes(row.id)).toEqual(['not_taken', 'in_session'])
+})
+
+test('take resolves seen for delivered reply and pushed mail Items only, even without Call receipts', async () => {
+  for (const kind of ['call', 'mail']) {
+    let ok = false
+    const r = await mainRig(300_000, async () => ok)
+    const row = r.f.add('210', kind, { from: 'eve', payload: { text: '可以，做', no_reply: true, reply_to_id: 12 } })
+    const guard = () => r.deliveries.options('main', 'eve', 'seen').if_no_newer_from
+    const did = r.enqueue(row)
+    await until(() => r.offers.length === 1); await r.sync()
+    expect(guard()).toBeUndefined()
+    ok = true
+    r.m.statusChanged()
+    await until(() => r.offers.length === 2)
+    expect(guard()).toBeUndefined()  // offered only
+    await r.hook('UserPromptSubmit', { dids: [did] })
+    expect(guard()).toBe('cm210')
+    await Bun.sleep(2)
+    const start = Date.now()
+    // A pull-mode peer message can be bound at a sibling tool boundary.
+    r.m.enqueue('peer', { method: 'notifications/claude/channel', params: { content: 'NO', meta: { user: 'eve', onsen_peer_id: 'cm211' } } })
+    await r.hook('PostToolUse', { tool_name: 'Bash' })
+    expect(guard()).toBe('cm211')
+    expect(r.deliveries.options('main', 'eve', 'seen', start)).toEqual({ if_no_newer_from: 'cm210', seen_ids: ['cm210'] })
+    expect(r.deliveries.options('adam.mail.1', 'eve', 'seen')).toHaveProperty('error')
+  }
 })

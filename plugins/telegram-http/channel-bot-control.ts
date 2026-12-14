@@ -1331,6 +1331,8 @@ export type ClearHooks = {
   switchResult?: (verified: Promise<boolean>) => void
   command?: { from: string; message_id: string }
   afterClear?: (okText: string) => Promise<boolean>
+  // A member control has no chat to acknowledge. Wait for the result before reporting its Item.
+  member?: { current: (pid?: number, sessionId?: string) => boolean; applied: () => void }
 }
 
 // One control command at a time per pane. A command that arrives while another one runs is
@@ -1344,13 +1346,14 @@ async function runMainControl(control: MainModelControl, command: string, tmux: 
   const tail = (ahead ?? Promise.resolve()).then(() => done.promise)
   controlTail.set(tmux, tail)
   void tail.finally(() => { if (controlTail.get(tmux) === tail) controlTail.delete(tmux) })
-  if (ahead) {
+  if (ahead && !hooks?.member) {
     try { await reply('前一個指令還在做，做完接著做 ' + command) }
     catch (e) { done.resolve(); throw e } // a refused acknowledgement is redelivered with the command
     void ahead.then(() => runMainControlNow(control, command, tmux, reply, hooks, done.resolve))
       .catch(err => { done.resolve(); console.error('control result:', err) })
     return
   }
+  if (ahead) await ahead
   try { await runMainControlNow(control, command, tmux, reply, hooks, done.resolve) }
   catch (e) { done.resolve(); throw e }
 }
@@ -1369,6 +1372,7 @@ async function runMainControlNow(control: MainModelControl, command: string, tmu
     }
     let cancelClear: (() => void) | undefined
     const result = await control.command(command, sendNotice, (main, willType) => {
+      if (hooks?.member && !hooks.member.current(main.pid, main.sessionId)) throw new Error('主線或回合已變動')
       if (command === '/clear' && willType) cancelClear = hooks?.beforeClear?.(main.pid, main.sessionId)
       if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
       // A retried /effort types again: keep the snapshot from before the first attempt.
@@ -1381,6 +1385,7 @@ async function runMainControlNow(control: MainModelControl, command: string, tmu
     }).catch(e => { cancelClear?.(); switched.resolve(false); throw e })
     switched.resolve(result.startsWith('✅'))
     if (!result.startsWith('✅')) cancelClear?.()
+    else hooks?.member?.applied()
     let text = result
     if (effort) {
       const restored = restoreGlobalEffort(effort)
@@ -1392,6 +1397,7 @@ async function runMainControlNow(control: MainModelControl, command: string, tmu
     await reply(text)
   }
   const result = finish().finally(settled)
+  if (hooks?.member) return result
   // Pull accepts the delivered receipt. If there was no waiting notice (e.g.
   // an idle /clear), the result itself is the acknowledgement.
   await Promise.race([delivered.promise, result])
@@ -2286,7 +2292,9 @@ export async function handleControlSlash(
   // ---- Phase 2: system-level control ------------------------------------
   if (cmd === '/restart') {
     await tryRun('restart claude TUI', async () => {
+      if (hooks?.member && !hooks.member.current()) throw new Error('主線或回合已變動')
       const how = await restartClaudeTUI(hooks?.command)
+      hooks?.member?.applied()
       await replyToTg(`🔁 restarting — tmux session 已砍，${how}。TUI 回線約 30–60s（監控 tick + 啟動等待）。`)
     })
     return true

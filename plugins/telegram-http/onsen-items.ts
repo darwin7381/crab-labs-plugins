@@ -13,7 +13,7 @@ export function roamerSessionId(member: string, uuid: string): string {
 
 export type InboxItem = {
   id: string; number: number; member: string; session_id: string | null; kind: string; from: string; from_kind?: MemberKind | null; waiter?: string
-  state: string; reason: string | null; note?: string | null; released?: boolean; failures?: number; version: number; created_at?: string; updated_at: string; not_before?: string | null
+  state: string; reason: string | null; note?: string | null; released?: boolean; failures?: number; version: number; created_at?: string; expires_at?: string | null; updated_at: string; not_before?: string | null
   in_session_at?: string | null; deadline?: string | null; half_done?: boolean; relay?: string | null; refs: Array<{ kind: string; value: string }>
   message_id?: string | null; action_id?: string | null; call_id?: string | null; mail_id?: string | null
   events?: Array<{ kind: string; note: string | null; at?: string; claim_id?: string | null; session_id?: string | null; state?: string; reason?: string | null }>; payload: Record<string, any>

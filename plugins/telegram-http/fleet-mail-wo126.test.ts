@@ -140,12 +140,12 @@ test('tool shapes: the main\'s list is unchanged (mailbox_decide is added by ser
   expect(src).toContain("if (INBOX_ONLY && Lanes.LANES_ON && u.pathname === '/mail/decide' && req.method === 'POST') {")
   expect(src).toContain("const out: any = await callInboxTool('mailbox_decide', b, laneMainDeps(b), false)")
   expect(src).toContain("mailbox_decide_listed: decideListed")
-  // Sonn #11115: the mail lane's read before a reply is 車道讀過 (by=lane); the card answer's no_reply (BTCC 6bd7fc2) saves the extra read
-  expect(src).toContain("const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`).catch(() => null)")
+  // Look up the sender without advancing Onsen's read receipt. Legacy BTCC still needs by=lane.
+  expect(src).toContain("const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`, undefined, true).catch(() => null)")
   expect(src).toContain("let noReply: boolean | undefined = typeof j?.no_reply === 'boolean' ? j.no_reply : undefined")
   expect(src).toContain("mailEvent: (decided: any) => mailEvents.emit(decisionEvent(decided))")
   expect(src).toContain("btccMail('GET', `/api/mesh/mail/due?within=${MAIL_DUE_WITHIN_S}`)")
-  expect(src).toContain("{ ...fleetDeps, openBy: 'lane', lane }")
+  expect(src).toContain("{ ...fleetDeps, btcc, openBy: 'lane', lane, replyPeer: to }")
   // a session that reconnects after a daemon restart is told once to list its tools again (live on epeius 11-23 23:2xZ: mailbox_decide appeared 3 s later)
   expect(src).toContain('if (Lanes.LANES_ON && !toldToolList.has(sessionId)) {')
   expect(src).toContain('void s.sendToolListChanged().catch(err => log(\'warn\', `tools/list_changed to ${sessionId} failed: ${err}`))')

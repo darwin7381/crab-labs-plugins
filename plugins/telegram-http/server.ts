@@ -68,7 +68,7 @@ import {
 } from './roamer-control.ts'
 import { isSystemAlertEnabled, startSystemAlertWatcher, handleOtlpLogs, sendOpsAlert} from './system-alert.ts'
 import { opsRecipients } from './ops-recipients.ts'
-import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
+import { assistantStart, newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
 import { agentListArgs } from './session-finder.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
@@ -80,6 +80,7 @@ import { CrawlHints } from './watch-harness.ts'
 import { watchAuthorized, watchHttp } from './watch-http.ts'
 import { WATCH_TOOL, Watch, WatchError, PeekResponder } from './watch-tool.ts'
 import { KeptWatches, WATCH_KEEP_TOOL, type RecordOffer, type WatchNotice } from './watch-keep.ts'
+import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 import { MESSAGE_TOOL, MessageTool } from './message-tool.ts'
 import { WatchStarts } from './watch-starts.ts'
 import { WatchWork } from './watch-work.ts'
@@ -94,6 +95,7 @@ import { MainPaneBinding, PaneReader, snapPaneLook, type PaneLook } from './pane
 import { RoamerItems } from './roamer-items.ts'
 import { Claims } from './onsen-claims.ts'
 import { ItemReceiver } from './onsen-receive.ts'
+import { MemberControls, SELF_CONTROL_TOOL } from './onsen-member-control.ts'
 import { ItemPeek, itemRef, personMessage, type ItemRef, type InboxItem, type ReceivingTarget } from './onsen-items.ts'
 import { machineName, takeRefusal, TakeMode, takeModeActive } from './onsen-take.ts'
 import { ObservationPut } from './onsen-observation.ts'
@@ -113,7 +115,7 @@ import { serviceFetch } from './service-http.ts'
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities, telegramCommand } from './entities.ts'
 import { FORWARDERS, bearerIdentity, cachedCredentialFile, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
-import { BASELINE_AFTER, OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
+import { BASELINE_AFTER, GUARD_UNSUPPORTED, guardRejected, type PeerGuard, OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, recipientNote, switchOn, type HandResult, type PullItem } from './onsen-inbox.ts'
 import * as Onsen from './onsen-client.ts'
 import * as OnsenEdit from './onsen-edit.ts'
 import * as OnsenStatus from './onsen-status.ts'
@@ -432,7 +434,7 @@ const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClien
   ...(!ROAMER && Number(process.env.LANES_INBOX_PORT) > 0 && {
     peerResults: { handoff: peerHandoff(ONSEN_AGENT), resolve: (to, ref, at) => Lanes.savedMainCall(to, ref, at, STATE_DIR) },
   }),
-  mailbox: (method, path) => btccMail(method, path, undefined, () => readCredentialFile(telegramMeshFile)),
+  mailbox: (method, path) => btccMail(method, path, undefined, false, undefined, undefined, () => readCredentialFile(telegramMeshFile)),
   canSync: ONSEN_TAKE_ON ? () => takeMode?.canReceive === true : undefined, takingItems: () => ONSEN_TAKE_ON, record: Onsen.recordFor(process.env, ONSEN_AGENT),
   credential: () => credentialFor(ONSEN_BASE, () => readCredentialFile(telegramMeshFile)), credentialWhere: ONSEN_CRED_FILE || telegramMeshFile, log,
   joeyChat: () => { try { return String(loadAccess().allowFrom[0] ?? '') } catch { return '' } },
@@ -442,6 +444,7 @@ let itemPeek: ItemPeek | undefined
 let itemReceiver: ItemReceiver | undefined
 let roamerItems: RoamerItems | undefined
 let itemClaims: Claims | undefined
+let memberControls: MemberControls | undefined
 let registryStatusChanged: (() => void) | undefined
 let connectorReady = false
 if (ONSEN_TAKE_ON) {
@@ -1532,6 +1535,7 @@ function deliveryKey(notif: { method: string; params: unknown }): string {
 }
 
 function recordDelivery(notif: { method: string; params: unknown }): void {
+  if (!Lanes.LANES_ON) peerDeliveries.streamed((notif.params as any)?.meta)
   // Onsen step 3 (WO-143), lanes off: the channel notification was written into a session's open stream: Joey's message is in the main's session
   // (WO-165: in_session; Claude Code may hold it in its queue, seen waits for the transcript to show it in a turn). Lanes on, M1 says it: the lanes
   // journal tap. Recorded only; a re-delivery is the same fact.
@@ -2299,6 +2303,18 @@ function permOffScreen(p: PermPrompt, reason: string): void {
 const INBOX_REGISTRY_PATH = process.env.AGENT_INBOX_REGISTRY
   ?? join(process.env.HOME ?? '', '.claude', 'agent-inbox', 'registry.json')
 const INBOX_SELF = process.env.AGENT_INBOX_SELF ?? 'unknown-agent'
+const peerDeliveries = new PeerDeliveries(ONSEN_AGENT, process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), msg => log('warn', msg))
+let peerWatch: OnsenStatus.TurnWatch | null = null
+function guardOptions(session: string, peer: string, guard?: PeerGuard, laneBefore?: number) {
+  if (guard == null) return {}
+  if (session !== 'main' && session !== ONSEN_AGENT + '.main')
+    return peerDeliveries.options(session, peer, guard, laneBefore ?? 0)
+  if (peerDeliveries.awaitingIntake()) peerWatch?.tick()
+  const sid = registry.mainSessionId()
+  const path = Lanes.LANES_ON ? Lanes.mainTranscriptFile(TRANSCRIPT_DIR)
+    : sid ? join(TRANSCRIPT_DIR, sid + '.jsonl') : OnsenStatus.newestJsonl(TRANSCRIPT_DIR)
+  return peerDeliveries.options('main', peer, guard, assistantStart(path))
+}
 
 // ---- Scheduler daemon-level auto-ack (SCHEDULER-MODULE backlog #1) ----------
 // When a BTCC Scheduler wake-up ([scheduled][tag][run:N]) is CONFIRMED written
@@ -2457,15 +2473,43 @@ function mailUrl(path: string): string | null {
   return BTCC_API_BASE ? `${BTCC_API_BASE}${path}` : null
 }
 log('info', `mail: ${MAIL_ONSEN ? 'Onsen (/api/onsen/mail, MAIL_ONSEN=1)' : 'BTCC (/api/mesh/mail)'}`)
-async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, fallback = readMeshCredential): Promise<{ status: number; json: any }> {
-  const url = mailUrl(path)
+async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, peek = false, replyPeer?: string, laneBefore?: number, fallback = readMeshCredential): Promise<{ status: number; json: any }> {
+  const guarded = (body as any)?.if_no_newer_from != null
+  if (guarded && !MAIL_ONSEN) return { status: 400, json: { detail: 'if_no_newer_from 需要 Onsen 信箱。' } }
+  if (guarded && MAIL_ONSEN && method === 'POST' && /^\/api\/mesh\/mail\/(send|\d+\/reply)$/.test(path)) {
+    const b = body as { to?: string; sender_session?: string; if_no_newer_from?: PeerGuard }
+    let peer = b.to || replyPeer
+    // With lanes off there is no pre-send disclosure check to supply the peer.
+    if (!peer && !Lanes.LANES_ON && path.endsWith('/reply')) {
+      const m = await btccMail('GET', path.slice(0, -6), undefined, true)
+      if (m.status === 200) peer = m.json.from
+    }
+    if (!peer) return { status: 400, json: { detail: '查不到原信的寄件人。' } }
+    const options = guardOptions(b.sender_session ?? 'main', peer, b.if_no_newer_from, laneBefore)
+    if (options.error) return { status: 400, json: { detail: options.error } }
+    body = { ...b, ...options }
+  }
+  // A disclosure check must not open the original on the sender's behalf. Older mail servers ignore unknown fields,
+  // so require the guarded route when a condition was supplied.
+  const url = peek && MAIL_ONSEN ? FLEET_CORE_BASE + '/api/onsen/v1/mail/' + path.split('/').pop()!.split('?')[0]
+    : mailUrl(path + (guarded ? '/guarded' : ''))
   if (!url) return { status: 503, json: { detail: 'BTCC_API_BASE is not configured on this machine' } }
   const r = await serviceJson(fleetFetch, log, url, {
     method,
     headers: { 'Content-Type': 'application/json', 'User-Agent': `agent-inbox/${INBOX_SELF}`, ...meshAuth(url, fallback) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(10000),
-  }, body, MAIL_ONSEN ? 'onsen' : 'btcc')
+  }, body, MAIL_ONSEN ? 'onsen' : 'btcc').catch(e => {
+    if (!peek) throw e
+    return { status: 599, json: null }
+  })
+  if (peek) {
+    const json = (MAIL_ONSEN ? r.json?.data : r.json) ?? {}
+    if (r.status !== 200 || !json.from) log('warn', `mailbox_reply #${path.split('/').pop()!.split('?')[0]} sender lookup failed (HTTP ${r.status})`)
+    return { status: r.status, json }
+  }
+  if (guarded && (guardRejected(r) || (r.status === 404 && r.json?.detail === 'Not Found') || r.status === 405))
+    return { status: r.status, json: { detail: GUARD_UNSUPPORTED } }
   const sent = messageTool.mail(method, path, body, r)
   if (sent && !r.json.sent_at && !r.json.created_at) r.json.sent_at = sent
   // a mail BTCC pushes because the recipient's mailbox is off: BTCC writes its Onsen copy itself (mesh.push, WO-156); the daemon's copy
@@ -2498,10 +2542,12 @@ async function coreFeed(method: 'GET' | 'POST', path: string, body?: unknown, ti
 const A2A_LEGACY = (process.env.A2A_LEGACY ?? '1').trim() !== '0'
 const fleetDeps: FleetDeps = {
   sender: INBOX_SELF,
+  deliveryWarning: peerDeliveries.warning,
+  opened: m => peerDeliveries.record('main', m.from, m.peer_message_id),
   ...(onsenReq ? { sentRoutes: (limit, mail) => messageTool.routes!.recent(undefined, limit, mail) } : {}),
   ...(inboxPaired && ONSEN_SEND_ON && { callReply: inboxCallReply }),
-  call: (to, text, replyTo, noReply, op, call, quote, result) =>
-    sendToAgent(to, text, replyTo, noReply, op, 'call', { call, quote, result }),
+  call: (to, text, replyTo, noReply, op, call, quote, result, guard) =>
+    sendToAgent(to, text, replyTo, noReply, op, 'call', { call, quote, result, if_no_newer_from: guard }),
   btcc: btccMail,
   core: coreFeed,
 }
@@ -2550,7 +2596,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
     core: laneMainCore,
     callReply: inboxCallReply,
     ...(mailEvents ? { mailEvent: (decided: any) => mailEvents.emit(decisionEvent(decided)) } : {}),
-    call: async (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string, resultInfo?: MainPeerResult) => {
+    call: async (to, text, replyTo, noReply, op, call, quote, resultInfo, guard) => {
       // 002: the main's sends carry thread/hop; a quote-reply continues the thread it answers
       let thread = typeof args.thread === 'string' && args.thread.trim() ? args.thread.trim() : undefined
       let hop = args.hop != null && Number(args.hop) > 0 ? Number(args.hop) : undefined
@@ -2568,7 +2614,7 @@ function laneMainDeps(args: Record<string, unknown>): FleetDeps {
       let minted: number | undefined, callId: string | undefined, delivered = false
       const turnId = await Lanes.mainTurnId()                                // WO-172: the main's turn, as the tg daemon has it
       const result = await sendToAgent(to, text, replyTo, noReply, op, 'call',
-        { thread, hop, lane: `${INBOX_SELF}.main`, turn_id: turnId, call, quote, result: resultInfo, minted: (id, ok, cid) => { minted = id; delivered = ok; callId = cid } })
+        { thread, hop, if_no_newer_from: guard, lane: `${INBOX_SELF}.main`, turn_id: turnId, call, quote, result: resultInfo, minted: (id, ok, cid) => { minted = id; delivered = ok; callId = cid } })
       const quoted = quote ?? (isReplyRef(args.reply_to) ? String(args.reply_to) : replyTo)
       await Lanes.noteMainOutbound(minted, thread, hop, to, text, quoted, delivered, { callId, noReply, quoteOnly: !!quote && !call })
       const warning = delivered && counted ? Lanes.hopWarning(hop, minted) : ''
@@ -2674,7 +2720,7 @@ async function laneDeliverMesh(n: { method: string; params: unknown }, verified?
 const OP_REF_RE = /^[A-Za-z0-9#-]{1,48}$/
 
 // The quote is available with either lanes setting. Routed sends also carry the thread, hop and sending lane.
-type LaneSendExtra = { mail_conversation?: string; thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean, callId?: string) => void
+type LaneSendExtra = { before?: number; if_no_newer_from?: PeerGuard; mail_conversation?: string; thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean, callId?: string) => void
   /** WO-157 (decision 1): a notice of the daemon's own (the router's interim, a thread-stop notice, the flood reply): the receiver records it only */
   urgency?: 'silent'
   /** WO-172: the turn the call is sent in (the main's prompt id, a lane's run id); Onsen keeps it in the call's payload. A notice of the daemon's own: none */
@@ -2697,6 +2743,8 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   if (body.length > SEND_MAX_CHARS) {
     return `send failed: text is ${body.length} characters; the limit is ${SEND_MAX_CHARS}. Nothing was sent — split it into numbered parts and send each part.`
   }
+  if (extra?.if_no_newer_from != null && (!onsenSender || target === 'joey' || target === 'joey (btcc)'))
+    return 'send failed: if_no_newer_from 需要 Onsen 呼叫，沒有送出。'
   // 'joey' is a log-only target: the boss has no inbox daemon — he reads the BTCC
   // Messenger thread, so logging the message IS the delivery (fills his dm thread).
   if (target === 'joey' || target === 'joey (btcc)') {
@@ -2725,10 +2773,13 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // roster url is not used, except for a mailbox-type identity (its url is BTCC's own mailbox inject: no daemon takes from Onsen for it), which keeps
   // the push to that url. ONSEN_SEND off (the stop switch): the push to the roster url for everyone, as before Onsen.
   const pushUrl = entry?.url && (!onsenSender || isMailboxInject(entry.url)) ? entry.url : null
+  if (pushUrl && extra?.if_no_newer_from != null) return 'send failed: if_no_newer_from 需要 Onsen 呼叫，沒有送出。'
   if (!entry || (!onsenSender && !pushUrl)) return `send failed: unknown agent "${target}" — registry has: ${Object.keys(reg).join(', ') || '(empty)'}`
   const mailbox = pushUrl && isMailboxInject(pushUrl) ? mailboxQuote(extra?.quote ?? replyTo) : undefined
   const logReply = mailbox ? mailbox.id : replyTo
   const wireText = mailbox?.event ? `〔回覆 ${mailbox.event}〕\n${body}` : body
+  const sendOptions = guardOptions(extra?.lane ?? 'main', target, extra?.if_no_newer_from, extra?.before)
+  if (sendOptions.error) return 'send failed: ' + sendOptions.error
   // log FIRST to mint the message id — it travels with the delivery so the
   // receiver can quote-reply to this message (Telegram reply_to semantics)
   let msgId: number | undefined
@@ -2764,6 +2815,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   let detail = ''
   let receipt = ''
   let callId: string | undefined
+  let inFlight = ''
   let recipient: Record<string, unknown> | null = null                    // WO-163 point 7: the recipient's state Onsen answered with (when it does)
   const payload: Record<string, unknown> = { text: wireText, logged: msgId != null,
     ...(msgId != null ? { msg_id: msgId } : {}),
@@ -2808,7 +2860,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   } else {
     // WO-158: the recipient's Onsen inbox, the only write (awaited). The key is msg:<BTCC id>, else a fresh call:<uuid>; a message that still reaches
     // the recipient another way with the same key is delivered once (onsen-inbox.ts dedupe). A recent poll is not an acknowledgement of this message.
-    const facts = { refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
+    const facts = { ...sendOptions, refs: { ...(msgId != null ? { btcc_msg_id: msgId } : {}), ...(extra?.thread ? { thread: extra.thread } : {}), ...(opRef ? { op: opRef } : {}),
       ...(extra?.mail_conversation ? { conversation: extra.mail_conversation } : {}),
       ...(extra?.call ? { call: extra.call } : {}) },                    // WO-175 item 2 (CONTRACT §4): a reply names the Call it answers; Onsen takes it before the BTCC number
       no_reply: !!noReply }
@@ -2830,6 +2882,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
     }
     if (!o) return `send to ${target} FAILED — 請重送。`
     callId = o.callId
+    inFlight = o.inFlight ?? ''
     recipient = o.recipient ?? null
     if (o.stored && inboxUsesTake && o.pulling) {
       delivery = 'delivered'
@@ -2865,8 +2918,8 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   // WO-164 point 7 (Chiron 15:56Z, his words): after the original sentence, the recipient's state as Onsen answered it (walled, offline, on a menu,
   // not reporting); nothing for any other state (onsen-inbox.ts recipientNote)
   const rNote = ((n: string) => n ? ` ${n}` : '')(recipientNote(target, recipient, INBOX_SELF))
-  if (receipt) return receipt + opNote + rNote
-  return `send to ${target} FAILED${detail} — message NOT delivered`
+  if (receipt) return receipt + opNote + rNote + inFlight
+  return `send to ${target} FAILED${detail} — message NOT delivered${inFlight}`
 }
 
 function buildServer(): Server {
@@ -3056,6 +3109,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => {
     WATCH_TOOL,
     ...(keptWatches && watchMainPid(serverSessionId.get(mcp)) ? [WATCH_KEEP_TOOL] : []),
     MESSAGE_TOOL,
+    ...(memberControls && (!Lanes.LANES_ON || Lanes.isMainMcpSession(serverSessionId.get(mcp))) ? [SELF_CONTROL_TOOL] : []),
     ...(onsen ? [Onsen.CHAT_HISTORY_TOOL] : []),   // Onsen (WO-139): not main-only; every lane has it too (lanes.ts LANE_TOOLS)
     ...(onsen?.cfg.record ? [Onsen.FORM_CLOSE_TOOL] : []),   // WO-153: close a page form it sent (recording on only); every lane has it too (LanesDeps.formClose)
   ],
@@ -3085,6 +3139,10 @@ mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.a
     } catch (e) {
       return { content: [{ type: 'text', text: `tool error: ${String(e).slice(0, 200)}` }], isError: true }
     }
+  }
+  if (req.params.name === SELF_CONTROL_TOOL.name) {
+    const r = await memberControls?.call(serverSessionId.get(mcp), args)
+    return { content: [{ type: 'text', text: r?.text ?? '此處無法要求主線清對話或重啟。' }], ...(!r || r.isError ? { isError: true } : {}) }
   }
   // WO-126 (1.38.1): the main's mailbox_decide, on this (the Telegram) server; the agent-inbox daemon holds the agent's credential and the event queue
   if (Lanes.LANES_ON && !INBOX_ONLY && req.params.name === DECIDE_TOOL.name) {
@@ -4588,8 +4646,8 @@ function localLanesTokenOk(a: string | undefined): boolean {
 const sendLaneCall: NonNullable<Lanes.LanesDeps['meshSend']> = async (to, text, replyTo, noReply, extra, send) => {
   let msgId: number | undefined, callId: string | undefined, delivered = false
   const body = send?.because ? `因為：${send.because}\n${text}` : text
-  const out = await sendToAgent(to, body, replyTo, noReply, undefined, 'call', { ...extra, minted: (id, ok, cid) => { msgId = id; delivered = ok; callId = cid } })
-  return { text: out, msgId, callId, delivered }
+  const out = await sendToAgent(to, body, replyTo, noReply, undefined, 'call', { ...extra, if_no_newer_from: send?.if_no_newer_from, minted: (id, ok, cid) => { msgId = id; delivered = ok; callId = cid } })
+  return { text: out + peerDeliveries.warning(), msgId, callId, delivered }
 }
 
 // The pin and the Stop gate share the same transcript cursor, including completion notices.
@@ -4726,7 +4784,7 @@ if (Lanes.LANES_ON) {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
       readMail: (id: string, session: string) => { void onsen.recordMailRead(id, session).catch(e => log('warn', `onsen: mail #${id} read receipt: ${e}`)) },
     } : {}),
-    workspaceDir: AGENT_WORKSPACE_DIR,
+    workspaceDir: AGENT_WORKSPACE_DIR, peerDelivery: peerDeliveries.delivered, deliveryWarning: peerDeliveries.warning,
     transcriptDir: TRANSCRIPT_DIR,
     httpPort: HTTP_PORT as number,
     log,
@@ -4792,11 +4850,11 @@ if (Lanes.LANES_ON) {
         let got: { status: number; json: any } | null = null
         const mailCallReply = replyTo != null ? { conversation: `mesh-${replyTo}`, reply_to_id: replyTo }
           : extra.call ? { conversation: `call:${extra.call}` } : undefined
-        const deps: FleetDeps = { ...fleetDeps, mailCallReply,
-          btcc: async (m, path, b) => { const r = await btccMail(m, path, b); if (m === 'POST' && path === '/api/mesh/mail/send') got = r; return r },
+        const deps: FleetDeps = { ...fleetDeps, mailCallReply, lane: extra.lane,
+          btcc: async (m, path, b) => { const r = await btccMail(m, path, b, false, undefined, extra.before); if (m === 'POST' && path === '/api/mesh/mail/send') got = r; return r },
           core: async (m, path, b, t) => { const r = await coreFeed(m, path, b, t); if (m === 'POST' && path === '/api/feed/posts') got = r; return r } }
         const res: any = await callInboxTool('send_to_agent', { line: send.line, to, text, title: send.title, ask: send.ask, deadline: send.deadline,
-          no_reply: send.line === 'mail' ? noReply : undefined, touches: send.touches, ref: send.ref }, deps, false)
+          if_no_newer_from: send.if_no_newer_from, idempotency_key: send.idempotency_key, no_reply: send.line === 'mail' ? noReply : undefined, touches: send.touches, ref: send.ref }, deps, false)
         const j = (got as { status: number; json: any } | null)
         if (j?.status === 200 && typeof j.json?.id === 'number') msgId = j.json.id
         delivered = j?.status === 200 && (send.line === 'feed' ? typeof j.json?.id === 'number' : !!(j.json?.stored || j.json?.delivered))
@@ -4804,7 +4862,7 @@ if (Lanes.LANES_ON) {
       },
       // lanes-golive (C2): the mail lane's mailbox tools, the agent's own (fleet-mail.ts). Before a reply leaves, the disclosure check runs on it
       // against the mail's original sender (the tg daemon's /lanes/peer-check, as for the main's sends).
-      mailTool: async (name, args, lane) => {
+      mailTool: async (name, args, lane, before) => {
         if (name === 'decide_later' || name === 'mailbox_card') {
           // WO-127: a lane's card (fleet-mail.ts, Epeius's calls): the router also needs the mail BTCC opened or carded, and its deadline
           let got: { status: number; json: any } | null = null
@@ -4825,13 +4883,20 @@ if (Lanes.LANES_ON) {
         let to: string | undefined, conversation_id: string | undefined
         if (name === 'mailbox_reply' && Number(args.id) > 0) {
           // Sonn #11115: the lane reads the original only to know whom the reply goes to; by=lane, so the main's 「主線已讀」 stays the main's (WO-124)
-          const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`).catch(() => null)
+          const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`, undefined, true).catch(() => null)
           to = m?.status === 200 && m.json?.from ? String(m.json.from) : undefined
           if (to && m?.json?.conversation_id) conversation_id = String(m.json.conversation_id)
+          if (!to && args.if_no_newer_from != null) return { text: '查不到原信的寄件人，沒有寄出。', isError: true }
           if (to) { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
         }
         // WO-124: the mail lane's opens are 車道讀過 (BTCC by=lane), not the main's read
-        const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane }, false)
+        const btcc: FleetDeps['btcc'] = (m, path, b, peek, peer) => btccMail(m, path, b, peek, peer, before)
+        const res: any = await callInboxTool(name, args, { ...fleetDeps, btcc, openBy: 'lane', lane, replyPeer: to }, false)
+        // Preserve the lane read receipt without advancing it before Onsen checks a guarded reply.
+        if (MAIL_ONSEN && name === 'mailbox_reply' && !res?.isError) {
+          const opened = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`).catch(() => null)
+          if (opened?.status !== 200) log('warn', `mailbox_reply #${args.id} lane read receipt failed`)
+        }
         return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}), ...(conversation_id ? { conversation_id } : {}), ...(res?.mail ? { mail: res.mail } : {}) }
       },
       // Use the same unchecked list as mailbox_list. The due endpoint covers only a deadline window.
@@ -5040,6 +5105,14 @@ if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
   }
   setInterval(refreshStandalone, 15_000).unref()
 }
+// The inbox daemon and a non-reporting Telegram daemon have no status watch.
+// Read only while verified peer notifications await intake, including on send.
+if (!Lanes.LANES_ON && (INBOX_ONLY || !onsen?.cfg.record)) {
+  peerWatch = new OnsenStatus.TurnWatch({ dir: () => TRANSCRIPT_DIR, session: () => registry.mainSessionId(),
+    facts: new OnsenStatus.DeliveryFacts({ agent: ONSEN_AGENT, sink: () => {} }), joey: () => null,
+    changed: () => {}, peerTaken: peerDeliveries.taken })
+  setInterval(() => { if (peerDeliveries.awaitingIntake()) peerWatch?.tick() }, 250).unref()
+}
 if (onsen?.cfg.record) startOnsenStatus(onsen)
 function startOnsenStatus(onsen: Onsen.OnsenClient): void {
   if (ROAMER) registry.start()
@@ -5114,6 +5187,7 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
     const edge = `${member}|${pub.state}|${pub.detail?.interrupted === true}`
     // WO-172 (Chiron 02:43Z) / WO-177: a normal turn's turn_end goes when this record shows the turn over (not busy, stuck or compacting), not 60 s later
     try { facts.statusRecord(member) } catch {}
+    memberControls?.statusRecord()
     itemClaims?.statusRecord(registry.mainSessionId(), member, sid => registry.backgroundAgents(sid), OnsenStatus.REGISTRY_SETTLE_MS, true)
     try { calls?.statusRecord(member) } catch {}                          // WO-175: a main turn's Calls end with it, the same way
     if (edge !== lastEdge) { lastEdge = edge; if (Lanes.LANES_ON) { try { Lanes.mainStatusChanged() } catch {} } }
@@ -5133,7 +5207,8 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
     onRoamerSelection(() => { roamerItems!.recordSelection(); kick() })
   }
   const watch = tap ? null : roamerItems ?? new OnsenStatus.TurnWatch({ dir: () => consumptionCheckAvailable() ? TRANSCRIPT_DIR : null, facts, joey: onsenJoeyOf, changed: kick,
-    session: () => { try { return registry.mainSessionId() } catch { return null } }, turnEnded })
+    peerTaken: peerDeliveries.taken, session: () => { try { return registry.mainSessionId() } catch { return null } }, turnEnded })
+  if (watch instanceof OnsenStatus.TurnWatch) peerWatch = watch
   mainTurnNow = () => { try { return (tap ? tap.turnFacts()?.id : watch?.turnFacts()?.id) ?? null } catch { return null } }   // WO-172
   onsenPeer = process.env.ONSEN_PEER_LOOKUP === '0' ? null : noteStreamPeer
   registryStatusChanged = kick
@@ -5196,6 +5271,27 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
       dutyWatches: !!ownTmux && !!dutyOfficer?.handles(ownTmux), person: mainPerson(),
       asked: m => ownTmux && dutyOfficer ? dutyOfficer.openAskFor(ownTmux, m) : null, actionFor: m => openActionFor(m) }   // WO-176: actionFor
   }
+  if (CONNECTOR && isControlEnabled()) memberControls = new MemberControls({
+    agent: ONSEN_AGENT, req: (m, p, b, t) => onsen.request(m, p, b, t),
+    owns: (sid, pid) => !!sid && streamLive(sid) && (Lanes.LANES_ON ? Lanes.isMainMcpSession(sid) : streams.owns(sid, pid)),
+    main: () => {
+      const main = registeredModelMain()
+      if (!main || main === 'unidentified') return null
+      const last = (tap ?? watch)?.lastTurn()
+      return { pid: main.pid, sessionId: main.sessionId, turn: mainTurnNow(), last: last?.id ?? null,
+        ready: !!last && Date.now() >= Date.parse(last.ended_at) + OnsenStatus.REGISTRY_SETTLE_MS
+          && OnsenWake.memberStateOf(lastView, null) === 'idle' }
+    },
+    execute: async (command, by, current) => {
+      let applied = false
+      await handleControlSlash(command, String(HTTP_PORT), async text => { log('info', 'onsen: ' + command + ' by ' + by + ' ' + text) }, {
+        beforeClear: (pid, sid) => watchStarts.request(pid, sid, by),
+        member: { current, applied: () => { applied = true } },
+      })
+      return applied
+    },
+    warn: msg => log('warn', 'onsen: ' + msg),
+  })
   onsenStatusCompute = currentStatus                                    // WO-157 / WO-169: the lanes' one state source (decideWake, 此刻, the same-matter gate, the Esc wrap-up)
   // WO-165 A (Joey TG chiron:2485; Chiron's WO-165 comment 18:26Z): JEV_SCREEN on for this agent (a comma list of names or `*`, as ONSEN_PULL; the plist's
   // value, else the machine config's, re-read every 30 s), its TypeSafe key and Chiron's questions file (JCS screen-status/questions.json): Jev reads the
@@ -5358,7 +5454,7 @@ function pageReplyMeta(r: NonNullable<OnsenVisible.FormItem['reply_to']>): Recor
  *  inbox's `say` item is delivered (deliverFormAnswer: via="onsen", its files from Onsen), by the router's rules when ONSEN_INBOUND is on here (else
  *  to the main, as before), then echoed 〔你在 Onsen 傳的〕. Delivered whatever the switch: what Onsen gives to deliver is never dropped */
 const personBusy = new Set<string>()
-async function personArrived(it: { sender?: string; item?: ItemRef; kind?: string; seq?: number; dedupe?: string | null; payload?: any }): Promise<{ code: number; json: Record<string, unknown> }> {
+async function personArrived(it: { peer_message_id?: string | null; sender?: string; item?: ItemRef; kind?: string; seq?: number; dedupe?: string | null; payload?: any }): Promise<{ code: number; json: Record<string, unknown> }> {
   let p = it.payload && typeof it.payload === 'object' ? it.payload : {}
   let c = p.client && typeof p.client === 'object' ? p.client : null
   // WO-197: a person with no app account (client null) says it in Onsen only: in connector mode its chat is the Onsen conversation (onsen:<id>), its
@@ -5404,7 +5500,7 @@ async function personArrived(it: { sender?: string; item?: ItemRef; kind?: strin
     const senderKind = it.item?.kind === 'message' ? it.item.from_kind : p.from_kind ?? (sender ? await dmNames.kindOf(sender) : null)
     const queueSender = typeof sender === 'string' && sender ? { from: sender, from_kind: senderKind } : undefined
     const author: OnsenInbound.ConversationAuthor | undefined = sender && Onsen.isNonPersonKind(senderKind)
-      ? { name: sender, kind: senderKind } : undefined
+      ? { name: sender, kind: senderKind, peerId: it.peer_message_id ?? undefined } : undefined
     if (edit) {
       log('info', `onsen inbound: person_edit of ${shown} received from the inbox`)
       const at = Math.floor(Date.parse(String(p.edited_at ?? '')) / 1000)
@@ -5529,7 +5625,7 @@ type InboundBody = { text?: string; from?: string; verified_from?: string; chat_
   msg_id?: number; reply_to_id?: number | string; reply_to_from?: string; reply_to_text?: string;
   no_reply?: boolean; op?: string | number; wake?: unknown; ring?: unknown; dedupe?: unknown; refs?: unknown; call_id?: string }
 type InboundAnswer = { code: number; json: Record<string, unknown> }
-async function deliverInbound(body: InboundBody | null, verdict: Verdict, o: { holdUnsigned: boolean; trusted: boolean; src: 'inject' | 'onsen'; item?: ItemRef }): Promise<InboundAnswer> {
+async function deliverInbound(body: InboundBody | null, verdict: Verdict, o: { holdUnsigned: boolean; trusted: boolean; src: 'inject' | 'onsen'; item?: ItemRef; peerId?: string }): Promise<InboundAnswer> {
   const text = typeof body?.text === 'string' ? body.text.slice(0, MESH_TEXT_LIMIT) : ''
   const opRef = body?.op != null && OP_REF_RE.test(String(body.op).trim()) ? String(body.op).trim() : ''
   if (!text) return { code: 400, json: { error: 'text required' } }
@@ -5559,7 +5655,7 @@ async function deliverInbound(body: InboundBody | null, verdict: Verdict, o: { h
   const claimed = !!key && o.trusted && onsenInbox!.claim(key)
   let taken = false
   try {
-    const out = await deliverInboundTaken(body!, text, opRef, verdict, o.item)
+    const out = await deliverInboundTaken(body!, text, opRef, verdict, o.item, o.peerId)
     taken = out.json.injected === true || out.json.ignored != null
     return out
   } finally {
@@ -5573,7 +5669,7 @@ async function logPeerArrival(row: Record<string, unknown>): Promise<number | un
     body: JSON.stringify({ ...row, to_agent: INBOX_SELF }), signal: AbortSignal.timeout(6000) }).catch(() => null)
   if (r?.ok) { const j = await r.json().catch(() => ({})) as { id?: number }; return j.id }
 }
-async function deliverInboundTaken(body: InboundBody, text: string, opRef: string, verdict: Verdict, item?: ItemRef): Promise<InboundAnswer> {
+async function deliverInboundTaken(body: InboundBody, text: string, opRef: string, verdict: Verdict, item?: ItemRef, peerId?: string): Promise<InboundAnswer> {
   const from = verdict.sender
   // The wire uses mesh-N to quote an unheld Call. The recipient's outbound ledger is keyed by N.
   if (typeof body.reply_to_id === 'string' && /^mesh-[1-9]\d{0,17}$/.test(body.reply_to_id))
@@ -5629,7 +5725,7 @@ async function deliverInboundTaken(body: InboundBody, text: string, opRef: strin
         content: text,
         meta: {
           chat_id: chatId, user: from, user_id: 'local-inject', ts: new Date().toISOString(), via: 'local-inject',
-          ...verdictMeta(verdict),
+          ...verdictMeta(verdict), ...(peerId ? { onsen_peer_id: peerId } : {}),
           ...(btccMsgId != null ? { btcc_msg_id: String(btccMsgId) } : {}),
           ...(body?.no_reply === true ? { no_reply: 'true' } : {}),
           ...(opRef ? { op: opRef } : {}),
@@ -5666,7 +5762,7 @@ async function deliverInboundTaken(body: InboundBody, text: string, opRef: strin
       content: text,
       meta: {
         chat_id: chatId, user: from, user_id: 'local-inject', ts: new Date().toISOString(), via: 'local-inject',
-        ...verdictMeta(verdict),
+        ...verdictMeta(verdict), ...(peerId ? { onsen_peer_id: peerId } : {}),
         ...(btccMsgId != null ? { btcc_msg_id: String(btccMsgId) } : {}),
         // Terminal-ack flag (Athena's a2a ack-loop fix): a no_reply delivery is
         // tagged no_reply="true" so check_tg_reply lets the receiver's turn close
@@ -5738,6 +5834,12 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
   if (row.kind === 'control') {
     const receiver = itemReceiver
     if (!receiver || !(await receiver.receive([item])).given.has(row.id)) return
+    if (!row.action_id && row.payload.command) {
+      const result = memberControls?.accept(row) ?? Promise.resolve(false)
+      void result.then(ok => receiver.report([item], ok ? 'completed' : 'not_applied'))
+        .catch(e => log('warn', 'onsen: control report #' + row.id + ' failed: ' + String(e)))
+      return
+    }
     let applied = false
     const hooks = watchItemSwitch(item)
     try {
@@ -5750,7 +5852,9 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
   if (row.call_id != null) payload.call_id = row.call_id
   const refs = Object.fromEntries(row.refs.map(r => [r.kind, r.value]))
   if (row.kind === 'mail' && refs.mail) refs.conversation ??= refs.mail
-  const result = await deliverPulled({ seq: row.number, kind: kinds[row.kind] ?? row.kind, sender: row.from, relay: row.relay,
+  const cancellation = row.kind === 'notice' && payload.withdrawn_call_id
+  const result = await deliverPulled({ seq: row.number, kind: cancellation ? 'peer_cancel' : kinds[row.kind] ?? row.kind,
+    ...(cancellation ? { peer_message_id: 'cm' + row.id } : {}), sender: row.from, relay: row.relay,
     dedupe: 'item:' + row.id, refs, payload }, false, item)
   if (result === 'later') throw new Error('peer delivery did not reach the router for ' + row.id)
 }
@@ -5758,7 +5862,7 @@ async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promi
   // WO-176: Onsen's control item (a press in Onsen, no text) is for this agent's Telegram daemon, never for a session: no comms row, no router, no wake row
   if (it.kind === Onsen.ACTION_CONTROL_KIND) return controlPulled(it)
   // WO-194: a person's message Onsen gives this agent to deliver (person_message / person_edit) is its Telegram daemon's to deliver, never a peer message
-  if (it.kind === 'person_message' || it.kind === 'person_edit') return personPulled(it, again)
+  if (it.kind === 'person_message' || it.kind === 'person_edit' || it.kind === 'member_control') return personPulled(it, again)
   // the sender's facts in Onsen's own fields (0.9.3) count as much as the payload's: an item whose no_reply is only a top-level fact is still a
   // no-reply answer to the router (Chiron WO-158 11:56Z: a no_reply peer_call sent that way opened a lane)
   const p = { ...((it.payload ?? {}) as InboundBody), ...((it as { no_reply?: unknown }).no_reply === true ? { no_reply: true } : {}),
@@ -5777,7 +5881,8 @@ async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promi
   const unverified = it.unverified === true
   const verdict: Verdict = { sender, verified: !unverified, relay, forged: unverified && resolveInbound(undefined, sender, undefined, loadTable()).forged }
   const key = itemKey(it)
-  const out = await deliverInbound({ ...p, dedupe: key ?? undefined }, verdict, { holdUnsigned: false, trusted: true, src: 'onsen', item })
+  const peerId = verdict.verified && (it.kind === 'peer_call' || it.kind === 'peer_mail' || it.kind === 'peer_cancel') ? it.peer_message_id ?? undefined : undefined
+  const out = await deliverInbound({ ...p, dedupe: key ?? undefined }, verdict, { holdUnsigned: false, trusted: true, src: 'onsen', item, peerId })
   if (out.json.duplicate === true) return 'duplicate'
   const ok = out.json.injected === true || out.json.ignored != null
   log(ok ? 'info' : 'warn', `onsen inbox: item ${it.seq} (${it.kind ?? '?'}) from ${verdict.sender}${it.relay ? ` via ${it.relay}` : ''}${unverified ? ' (unverified)' : ''}${key ? ` ${key}` : ' (no key)'}: ${ok ? 'handed on' : `not delivered ${JSON.stringify(out.json).slice(0, 160)}`}`)
@@ -5789,25 +5894,44 @@ async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promi
  *  (A.2, Chiron 11:35Z): it stays pending in its place (never acked undelivered) and is tried again (once) every 30 s, while the items behind it go on */
 const PERSON_FORWARD_GAPS_MS = (process.env.ONSEN_PERSON_FORWARD_GAPS_MS ?? '1000,3000').split(',').map(x => Number(x.trim())).filter(n => Number.isFinite(n) && n >= 0)
 async function personPulled(it: PullItem, again = false): Promise<HandResult> {
+  const control = it.kind === 'member_control'
+  const id = it.payload?.item_id
+  if (control && (typeof id !== 'string' || !/^[1-9]\d*$/.test(id))) {
+    log('warn', `onsen inbox: dropping member_control without item_id (seq ${it.seq})`)
+    return 'undelivered'
+  }
   const key = itemKey(it)
   if (key && onsenInbox?.seen(key)) return 'duplicate'
   const port = Number(process.env.LANES_TG_PORT ?? 0)
   let why = port ? '' : 'LANES_TG_PORT is not set (no Telegram daemon to hand it to)'
-  for (let i = 0; port && i <= (again ? 0 : PERSON_FORWARD_GAPS_MS.length); i++) {
+  // A control gets one bounded handoff. A lost reply is ambiguous, so leave its outcome to the daemon or Onsen's expiry.
+  let rejected = !port
+  for (let i = 0; port && i <= (control || again ? 0 : PERSON_FORWARD_GAPS_MS.length); i++) {
     if (i) await new Promise(r => setTimeout(r, PERSON_FORWARD_GAPS_MS[i - 1]))
     let tok = ''
     try { tok = readFileSync(join(process.env.MCP_TOKEN_DIR ?? join(homedir(), '.claude', 'agent-inbox', 'mcp-tokens'), String(port)), 'utf8').trim() } catch {}
     try {
       const r = await fetch(`http://127.0.0.1:${port}/onsen/person`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-        body: JSON.stringify(it), signal: AbortSignal.timeout(60_000) })
+        body: JSON.stringify(it), signal: AbortSignal.timeout(control ? 5000 : 60_000) })
       const j = await r.json().catch(() => ({})) as Record<string, unknown>
       if (r.status === 200) {
         if (key) onsenInbox?.record(key)
         log('info', `onsen inbox: item ${it.seq} (${it.kind}) ${key ?? ''}: handed to the Telegram daemon (:${port}): ${j.duplicate ? 'already delivered' : j.dropped ? `not delivered there (${j.dropped})` : 'delivered'}`)
         return j.duplicate ? 'duplicate' : 'delivered'
       }
+      rejected = true
       why = `HTTP ${r.status}${j.error ? ` ${String(j.error).slice(0, 120)}` : ''}`
     } catch (e) { why = String(e instanceof Error ? e.message : e).slice(0, 120) }
+  }
+  if (control) {
+    log('warn', `onsen inbox: member_control #${id} not accepted (${why})`)
+    if (rejected && onsenReq) {
+      const path = '/v1/members/' + encodeURIComponent(INBOX_SELF) + '/controls/' + id + '/outcome'
+      void onsenReq('POST', path, { outcome: 'not_applied' }).catch(() => null).then(r => {
+        if (r?.status !== 200) log('warn', `onsen inbox: control #${id} could not report not_applied`)
+      })
+    }
+    return 'undelivered'
   }
   log('warn', `onsen inbox: item ${it.seq} (${it.kind}) not taken by the Telegram daemon (${why}): kept, handed on again`)
   return 'later'
@@ -6057,6 +6181,11 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         return
       }
       const b = await readJsonBody(req).catch(() => null) as any
+      if (b?.kind === 'member_control') {
+        const accepted = await memberControls?.pull(b.payload?.item_id)
+        res.writeHead(accepted ? 200 : 503, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: !!accepted }))
+        return
+      }
       if (!b || !OnsenInbound.ITEM_KINDS.includes(String(b.kind))) {
         res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'body is an inbox item of kind person_message or person_edit' }))
         return

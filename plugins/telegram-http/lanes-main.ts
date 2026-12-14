@@ -60,6 +60,7 @@ export type MainEnv = {
   takingItems?: () => boolean
   writeItem?: import('./onsen-item-writes.ts').ItemWriter
   writtenItemId?: (key: string) => string | undefined
+  peerDelivery?: (session: string, meta?: Record<string, string>, refs?: ItemRef[], at?: number) => void
   itemReceiver?: () => ItemReceiver | undefined
   restartSession?: (retryPid?: number) => Promise<string>
   journal: Journal
@@ -867,6 +868,10 @@ export function createMain(E: MainEnv) {
   }
   /** 002w (E, gaps 4, 11): an item reached the main (offered, or bound at a boundary): an episode of owed items nobody could take is over */
   function delivered(ids: string[]): void {
+    if (E.peerDelivery) for (const id of ids) {
+      const row = J().get('msg', id)
+      if (row?.state === 'bound') E.peerDelivery('main', row.notif?.params?.meta, row.onsen_items, Date.parse(row.bound_at))
+    }
     const pending = pendingUndelivered()
     if (!pending && !stuck?.undelivered) return
     const arrivals = new Set(ids)

@@ -685,6 +685,36 @@ test('restart preserves a scope warning; an invalid argument is refused without 
   expect(f.messages[3]).toBe('沒送：模型代號無效（bad value）')
 })
 
+test('a member /clear uses the shared slash handler and checks the target again before typing', async () => {
+  const original = process.env.CHANNEL_BOT_TMUX_SESSION
+  process.env.CHANNEL_BOT_TMUX_SESSION = 'member-test'
+  try {
+    const control = await import('./channel-bot-control.ts?member-clear') as typeof import('./channel-bot-control.ts')
+    const f = setup()
+    const binding = new MainPaneBinding('member-test')
+    binding.look = async () => idle
+    const typed: string[] = []
+    binding.sendKeys = async (_pane, cmd) => { typed.push(cmd); clearInto(f) }
+    control.configureMainModel(() => ({ sessionId: f.ctx.sessionId, pid: 101, transcript: join(f.path, '..', f.ctx.sessionId + '.jsonl') }),
+      binding, join(f.path, '..', '.cc-agent.json'), e => { throw e }, undefined, { pollMs: 5, retryDelayMs: 5 })
+    let applied = false
+    const replies: string[] = []
+    const clear = (target: string) => control.handleControlSlash('/clear', '', async text => { replies.push(text) }, {
+      member: { current: (pid, sid) => pid === 101 && sid === target, applied: () => { applied = true } },
+    })
+    await clear('stale')
+    expect(replies.at(-1)).toContain('主線或回合已變動')
+    expect(typed).toEqual([])
+    expect(applied).toBe(false)
+    expect(await clear('main')).toBe(true)
+    expect(typed).toEqual(['/clear'])
+    expect(applied).toBe(true)
+  } finally {
+    if (original === undefined) delete process.env.CHANNEL_BOT_TMUX_SESSION
+    else process.env.CHANNEL_BOT_TMUX_SESSION = original
+  }
+})
+
 test('a second connector request while one runs is acknowledged and runs right after it', async () => {
   const control = await import('./channel-bot-control.ts?model-clear') as typeof import('./channel-bot-control.ts')
   const f = setup()

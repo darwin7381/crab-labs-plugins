@@ -778,6 +778,7 @@ export class TurnWatch {
   /** WO-172: a colleague's items the open turn took in (their msg ids), for its bound */
   private peerIds: string[] = []
   constructor(readonly o: { dir: () => string | null; facts: DeliveryFacts; joey: JoeyOf; changed: () => void; tailBytes?: number; rescanMs?: number; now?: Now
+    peerTaken?: (meta: Record<string, string>, at: number) => void
     session?: () => string | null; exact?: boolean; resumeOffset?: number; channel?: (attrs: Record<string, string>, turn: string, at: string) => void; turnEnded?: (t: TurnEnded) => void }) {
     this.bornMs = this.now()
   }
@@ -880,6 +881,7 @@ export class TurnWatch {
     const t = Date.parse(at)
     for (const a of channelTags(text)) {
       if (this.turnAt) this.o.channel?.(a, turnIdOf(this.turnAt), at)
+      if (a.onsen_peer_id) this.o.peerTaken?.(a, Math.max(t, this.latestMs))
       if (!/telegram/.test(a.source ?? '')) { if (a.btcc_msg_id && this.inTurn && !this.peerIds.includes(a.btcc_msg_id)) this.peerIds.push(a.btcc_msg_id); continue }   // WO-172
       const j = this.o.joey(a)
       if (!j) continue
@@ -1178,6 +1180,9 @@ export class Streams {
   note(sid: string, pid: number | null, holder: number | null = pid): void {
     if (pid || holder) this.peer.set(sid, {claude: pid, model: pid ?? holder})
     else this.peer.delete(sid)
+  }
+  owns(sid: string | undefined, pid: number): boolean {
+    return !!sid && this.peer.get(sid)?.claude === pid
   }
   /** Only live notification streams with a known Claude peer authorize model controls. */
   modelPeers(live: (sid: string) => boolean): Set<number> {

@@ -13,7 +13,7 @@
 //     polling; ONSEN_SEND off = the push
 // (f) an item Onsen marks unverified: verified="false" in the session (a name that signs: forged, dropped); a verified item: verified="true"
 import { test, expect, afterAll, beforeAll } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import { createHash } from 'crypto'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -44,6 +44,7 @@ function put(recipient: string, sender: string, relay: string | null, kind: stri
   store.items.push({ recipient, seq, sender, relay, kind, payload, dedupe: key, acked: false, unverified, no_reply: topNoReply })
   return { to: recipient, seq, duplicate: false }
 }
+const controlOutcomes: any[] = []
 let onsenPort = 0, onsenSrv: ReturnType<typeof Bun.serve> | null = null
 function startOnsen(): void {
   onsenSrv = Bun.serve({ port: onsenPort, hostname: '127.0.0.1', idleTimeout: 30, async fetch(req) {
@@ -51,6 +52,10 @@ function startOnsen(): void {
     const caller = CALLER[String(req.headers.get('authorization') ?? '').replace(/^Bearer /, '')]
     if (!caller) return Response.json({ detail: 'auth' }, { status: 401 })
     const body: any = req.method === 'POST' ? await req.json() : undefined
+    if (path.endsWith('/outcome')) {
+      controlOutcomes.push({ path, body })
+      return Response.json({})
+    }
     if (path === '/send' && req.method === 'POST') {
       store.sends.push({ caller, ...body })
       if (typeof body?.payload?.text !== 'string' || !body.payload.text) return Response.json({ detail: 'payload.text is required' }, { status: 400 })
@@ -73,7 +78,7 @@ function startOnsen(): void {
       }
       // the item carries its dedupe key (the server change this daemon reads: onsen5.py _item + "dedupe")
       return Response.json({ agent: caller, last_seq: store.last.get(caller) ?? 0, acked_seq: store.acked.get(caller) ?? 0,
-        items: rows.map(i => ({ seq: i.seq, sender: i.sender, relay: i.relay, kind: i.kind, payload: i.payload, dedupe: i.dedupe, unverified: i.unverified, no_reply: i.no_reply ?? null, at: new Date().toISOString(), given: 1 })) })
+        items: rows.map(i => ({ seq: i.seq, ...(u.searchParams.get('peer_ids') === '1' ? { peer_message_id: 'cm' + (10000 + i.seq) } : {}), sender: i.sender, relay: i.relay, kind: i.kind, payload: i.payload, dedupe: i.dedupe, unverified: i.unverified, no_reply: i.no_reply ?? null, at: new Date().toISOString(), given: 1 })) })
     }
     if (path === '/inbox/ack' && req.method === 'POST') {
       let n = 0
@@ -167,7 +172,7 @@ beforeAll(async () => {
   inOff = await bootInbox('off', lanes(off, 'off'), CRED_OFF)
   writeFileSync(join(root, 'sender-config'), 'QUOTA_TEXT_AGENTS=eve\n')
   snd = await bootInbox('snd', { AGENT_INBOX_SELF: 'zed', CRAB_LABS_PLUGINS_ENV: join(root, 'sender-config'), MCP_TOKEN_DIR: join(root, 'snd', 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry-snd.json'),
-    BTCC_API_BASE: `http://127.0.0.1:${btccStub.port}`, ONSEN_SEND: 'zed', ONSEN_PULL: 'zed' }, CRED_SND)
+    BTCC_API_BASE: `http://127.0.0.1:${btccStub.port}`, ONSEN_SEND: 'zed', ONSEN_PULL: 'zed', ONSEN_RECORD: '0' }, CRED_SND)
   sndClient = new Client({ name: 'onsen-pull-snd', version: '0' }, { capabilities: {} })
   sndClient.fallbackNotificationHandler = async nn => {
     if (nn.method === 'notifications/claude/channel') { const p = nn.params as any; sndSeen.push({ content: String(p?.content), meta: p?.meta ?? {} }) }
@@ -439,3 +444,92 @@ test('(g) WO-164 point 7 (Chiron 15:56Z, his words): the recipient\'s state Onse
   }
   recipientOf.delete('eve')
 }, 30000)
+
+test('pull with recording off waits for transcript intake, including replies and pushed mail', async () => {
+  const dir = join(root, 'snd', 'ihome', '.claude', 'projects', join(root, 'snd', 'iws').replace(/[^a-zA-Z0-9]/g, '-'))
+  mkdirSync(dir, { recursive: true })
+  const append = (row: any) => appendFileSync(join(dir, 'main.jsonl'), JSON.stringify(row) + '\n')
+  const assistant = (id: string) => append({ type: 'assistant', timestamp: new Date().toISOString(), message: { id } })
+  let previous = ''
+  for (const [kind, payload] of [
+    ['peer_call', { text: '可以，做', msg_id: 8912, reply_to_id: 8101, no_reply: true }],
+    ['peer_mail', { text: '補充細節', msg_id: 321, line: 'mail' }],
+    ['peer_call', { text: '無外部編號' }],
+    ['peer_cancel', { text: 'eve 撤回了呼叫 #8912', withdrawn_call_id: '55', no_reply: true }],
+  ] as const) {
+    const { seq } = put('zed', 'eve', null, kind, { ...payload, logged: true })
+    expect(await until(() => sndSeen.some(n => n.content === payload.text), 8000)).toBe(true)
+    const command = { line: 'call', to: 'eve', because: '等確認', text: 'GO', if_no_newer_from: 'seen' }
+    const meta = sndSeen.find(n => n.content === payload.text)!.meta
+    expect(meta.onsen_peer_id).toBe('cm' + (10000 + seq))
+    const prompt = `<channel source="plugin:agent-inbox:agent-inbox" user="eve" ts="${meta.ts}" onsen_peer_id="${meta.onsen_peer_id}">${payload.text}</channel>`
+    const id = 'cm' + (10000 + seq)
+    const timestamp = new Date().toISOString()
+    append({ type: 'queue-operation', operation: 'enqueue', timestamp, content: prompt })
+    await sleep(5)
+    assistant('crossing-' + id)
+    const count = store.sends.length
+    const crossing = await sndClient.callTool({ name: 'send_to_agent', arguments: command })
+    if (!previous) {
+      expect(crossing.isError).toBe(true)
+      expect(store.sends.length).toBe(count)
+    } else {
+      expect(store.sends.at(-1).if_no_newer_from).toBe(previous)
+      expect(store.sends.at(-1).seen_ids).not.toContain(id)
+    }
+    if (previous) {
+      // An absorbed attachment carries its original enqueue timestamp.
+      append({ type: 'attachment', timestamp, attachment: { type: 'queued_command', prompt } })
+      await sleep(5)
+      assistant('crossing-' + id)
+      await sndClient.callTool({ name: 'send_to_agent', arguments: command })
+      expect(store.sends.at(-1).if_no_newer_from).toBe(previous)
+    } else append({ type: 'user', timestamp: new Date().toISOString(), message: { content: prompt } })
+    await sleep(5)
+    assistant('next-' + id)
+    const result = await sndClient.callTool({ name: 'send_to_agent', arguments: command })
+    expect(result.isError).not.toBe(true)
+    previous = id
+    expect(store.sends.at(-1).if_no_newer_from).toBe(id)
+    expect(store.sends.at(-1).seen_ids).toContain(id)
+    await sndClient.callTool({ name: 'send_to_agent', arguments: { ...command, if_no_newer_from: 77 } })
+    expect(store.sends.at(-1).if_no_newer_from).toBe(77)
+  }
+}, 30000)
+
+test('pull routes a cancellation into the main even though it owes no reply', async () => {
+  const text = 'eve 撤回了呼叫 #8991'
+  const { seq } = enqueue('eve', null, 'peer_cancel', { text, withdrawn_call_id: '71', no_reply: true, logged: true })
+  const row = () => {
+    try {
+      return readFileSync(join(on.stateDir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n')
+        .map(l => JSON.parse(l)).find(r => r.notif?.params?.content === text)
+    } catch { return null }
+  }
+  expect(await until(() => !!row(), 5000)).toBe(true)
+  expect(row().notif.params.meta).toMatchObject({ user: 'eve', no_reply: 'true', onsen_peer_id: 'cm' + (10000 + seq) })
+}, 10000)
+
+test('a missing item_id after rollback and an unavailable control daemon never strand the ACK', async () => {
+  // zed has no Telegram daemon to receive the control.
+  put('zed', 'zed', null, 'member_control', { command: '/restart', turn_id: 'old' })
+  put('zed', 'zed', null, 'member_control', { item_id: '39' })
+  const { seq } = put('zed', 'eve', null, 'peer_call', { text: 'after control', logged: true })
+  expect(await until(() => sndSeen.some(n => n.content === 'after control'), 4000)).toBe(true)
+  expect(await until(() => store.acked.get('zed') === seq, 2000)).toBe(true)
+  expect(snd.log()).toContain('member_control without item_id')
+  expect(await until(() => controlOutcomes.some(r => r.path.endsWith('/39/outcome')), 2000)).toBe(true)
+  expect(controlOutcomes.filter(r => r.path.includes('/zed/'))).toEqual([
+    { path: '/v1/members/zed/controls/39/outcome', body: { outcome: 'not_applied' } },
+  ])
+}, 10000)
+
+test('a running Telegram daemon with controls disabled rejects once and lets the inbox advance', async () => {
+  const { seq } = enqueue('adam', null, 'member_control', { item_id: '40' })
+  expect(await until(() => store.acked.get('adam') === seq, 3000)).toBe(true)
+  expect(inOn.log()).toContain('member_control #40 not accepted (HTTP 503)')
+  expect(await until(() => controlOutcomes.some(r => r.path.endsWith('/40/outcome')), 2000)).toBe(true)
+  expect(controlOutcomes.filter(r => r.path.includes('/adam/'))).toEqual([
+    { path: '/v1/members/adam/controls/40/outcome', body: { outcome: 'not_applied' } },
+  ])
+}, 10000)

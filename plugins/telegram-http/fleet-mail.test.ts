@@ -487,3 +487,19 @@ describe('WO-167 feedPath (FEED_ONSEN)', () => {
     expect(on.texts[3]).toContain('#300645｜')
   })
 })
+
+test('the optional retry key belongs to guarded mail and replies only', async () => {
+  const { d, btccCalls, calls } = deps()
+  const key = { if_no_newer_from: 'seen', idempotency_key: 'decision/9' }
+  const mail = { line: 'mail', to: 'eve', title: '決定', ask: '執行', text: 'GO' }
+  for (const name of ['send_to_agent', 'mailbox_reply'])
+    expect(INBOX_TOOLS.find(t => t.name === name)?.inputSchema.properties).toHaveProperty('idempotency_key')
+  await sendToAgent({ ...mail, ...key }, d, false)
+  await callInboxTool('mailbox_reply', { ...key, id: 88, body: 'GO' }, d, false)
+  expect(btccCalls.map(r => r.body)).toMatchObject([key, key])
+  for (const bad of [{ ...key, line: 'call', because: '等結果' }, { ...key, if_no_newer_from: undefined }, { ...key, idempotency_key: '' }]) {
+    expect((await sendToAgent({ ...mail, ...bad }, d, false)).isError).toBe(true)
+  }
+  expect(btccCalls).toHaveLength(2)
+  expect(calls).toHaveLength(0)
+})

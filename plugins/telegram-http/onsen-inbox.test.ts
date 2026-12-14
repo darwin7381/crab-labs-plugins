@@ -4,7 +4,7 @@ import { test, expect, describe } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, statSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, switchOn, BASELINE_AFTER, type PullItem, type Req, type HandResult } from './onsen-inbox.ts'
+import { inFlightNote, OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, mailboxQuote, switchOn, BASELINE_AFTER, type PullItem, type Req, type HandResult } from './onsen-inbox.ts'
 
 const dir = () => mkdtempSync(join(tmpdir(), 'onsen-inbox-'))
 const quiet = () => {}
@@ -373,4 +373,29 @@ describe('the roster url of a mailbox-type identity (WO-158)', () => {
     expect(isMailboxInject('not a url')).toBe(false)
     expect(isMailboxInject(undefined)).toBe(false)
   })
+})
+
+test('preview lines are bounded for conflicts, successes and older servers', () => {
+  const rows = Array.from({ length: 300 }, (_, i) => ({ id: String(i + 1), at: 'now', preview: '先停' }))
+  for (const detail of [
+    { in_flight: rows },
+    { in_flight: rows.slice(-10), in_flight_total: 300 },
+    { newer_from: rows.slice(-10), newer_from_total: 300, in_flight: rows.slice(0, 10) },
+  ]) {
+    const text = inFlightNote(detail)
+    expect(text.match(/^#/gm)).toHaveLength(10)
+    expect(text).toContain('#300｜')
+    expect(text).toContain('還有 290 則')
+  }
+})
+
+test('an external call and mail number can coincide without losing a message or exceeding ten rows', () => {
+  const updates = Array.from({ length: 10 }, (_, n) => ({ id: String(n + 1), at: 'now', preview: 'earlier' }))
+  const mail = { id: '10', at: 'later', preview: '撤回' }
+  const mixed = inFlightNote({ newer_from: [mail], in_flight: [...updates, mail] })
+  expect(mixed.match(/^#/gm)).toHaveLength(10)
+  expect(mixed.match(/^#10｜/gm)).toHaveLength(2)
+  const capped = inFlightNote({ newer_from: [...updates.slice(1), mail], in_flight: updates })
+  expect(capped.match(/^#/gm)).toHaveLength(10)
+  expect(capped).toContain('還有 1 則')
 })

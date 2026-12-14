@@ -40,7 +40,7 @@ export type Req = (method: 'GET' | 'POST', path: string, body?: unknown, timeout
 /** one item of the caller's inbox, as GET /inbox gives it (onsen5.py _item). `dedupe`: the sender's key, when Onsen returns it */
 /** `kind` (WO-176): `action_control` (sender onsen, payload {action_id, option_id, version}, no text) is a press in Onsen for this agent's Telegram daemon,
  *  never handed to a session (server.ts controlPulled) */
-export type PullItem = { seq: number; sender: string; relay?: string | null; kind?: string; payload: Record<string, unknown>; at?: string; given?: number
+export type PullItem = { peer_message_id?: string | null; seq: number; sender: string; relay?: string | null; kind?: string; payload: Record<string, unknown>; at?: string; given?: number
   call_id?: string | null; dedupe?: string | null; dedupe_key?: string | null
   /** Onsen 0.9.4: a relay passed on a name it could not verify (a BTCC console release); the daemon delivers it as verified=false */
   unverified?: boolean
@@ -301,7 +301,7 @@ export class OnsenPuller {
     await this.ack()
     const due = this.heldDueS()
     const inbox = this.o.inbox, waitS = due == null ? this.o.waitS ?? 25 : Math.min(this.o.waitS ?? 25, due)
-    const path = `/inbox?after=${inbox.lastSeq}&wait=${waitS}&limit=${this.o.limit ?? 100}&host=${encodeURIComponent(this.o.host)}`
+    const path = `/inbox?after=${inbox.lastSeq}&wait=${waitS}&limit=${this.o.limit ?? 100}&host=${encodeURIComponent(this.o.host)}&peer_ids=1`
     const r = await this.o.req('GET', path, undefined, (waitS + 15) * 1000)
     if (!r) throw new NoCredential()
     if (this.pullPaused(r)) return
@@ -387,13 +387,45 @@ export const BASELINE_AFTER = Number.MAX_SAFE_INTEGER
 // ------------------------------------------------------------------ send (3b)
 // Onsen 0.9.3: WO-147's source kinds (/send refuses any other name with 400)
 export type SendKind = 'peer_call' | 'peer_mail'
+export type PeerGuard = string | number
+export const GUARD_UNSUPPORTED = 'The Onsen server does not support guards yet.'
+export function guardRejected(r: { status: number; json: any }): boolean {
+  const detail = r.json?.detail
+  return r.status === 400 && typeof detail === 'string'
+    && /^unknown fields? [^;]*\b(if_no_newer_from|seen_ids|sender_session|idempotency_key)\b/i.test(detail)
+}
+
+/** Prioritize conflicts. A recent message can appear in both lists, and an older server may return all rows. */
+export function inFlightNote(result: any): string {
+  // The same row can appear in both lists. A mail number alone can also
+  // name a different call, so keep the display budget separate from deduping.
+  const shown = new Set<string>()
+  const key = (m: any) => JSON.stringify([m.id, m.at, m.preview])
+  let remaining = 10
+  const section = (field: 'newer_from' | 'in_flight', title: string): string => {
+    const rows: any[] = Array.isArray(result?.[field]) ? result[field] : []
+    const fresh = rows.filter(m => !shown.has(key(m)))
+    const page = remaining ? fresh.slice(-remaining) : []
+    remaining -= page.length
+    const more = (result?.[field + '_total'] ?? rows.length) - rows.length + fresh.length - page.length
+    if (!page.length && !more) return ''
+    const lines = page.map(m => {
+      shown.add(key(m))
+      return `#${m.id}｜${m.at}｜${JSON.stringify(m.preview)}`
+    })
+    if (more > 0) lines.push(`還有 ${more} 則未列出。`)
+    return '\n' + title + '\n' + lines.join('\n')
+  }
+  return section('newer_from', '對方有更新的訊息，請先確認：')
+    + section('in_flight', '對方近 120 秒寄來、這條對話還沒看到的訊息：')
+}
 /** the sender's facts in their own fields (Onsen 0.9.3, Chiron WO-151 11:15Z); the text stays as the agent reads it */
 export type SendFacts = { refs?: { btcc_msg_id?: number; thread?: string; op?: string; conversation?: string
     /** WO-175 item 2 (CONTRACT §4): the Call a reply answers (its call id) */
-    call?: string }; no_reply?: boolean }
+    call?: string }; no_reply?: boolean; seen_ids?: string[]; if_no_newer_from?: PeerGuard }
 
 /** error: why it was not stored (only when stored is false) */
-export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; callId?: string; error?: string; refusal?: NonNullable<Answer>
+export type SendOutcome = { stored: boolean; duplicate: boolean; pulling: boolean; callId?: string; error?: string; inFlight?: string; refusal?: NonNullable<Answer>
   /** WO-163 point 7 (Epeius; Chiron WO-164 point 7): the recipient's state as Onsen holds it, when /send answers it ({state, reporting, reported_s_ago,
    *  walled_until?, waiting_for?}); absent from an Onsen that does not send it */
   recipient?: Record<string, unknown> }
@@ -459,8 +491,14 @@ export class OnsenSender {
         ? String(payload.reply_to_id).trim() : ''
       if (quote) payload = { ...payload, reply_to_id: peerEventRef(quote), no_reply: true }
       const r = await this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
+        ...(facts.if_no_newer_from != null && facts.seen_ids?.length ? { seen_ids: facts.seen_ids } : {}),
+        ...(facts.if_no_newer_from != null ? { if_no_newer_from: facts.if_no_newer_from } : {}),
         ...(quote || facts.no_reply ? { no_reply: true } : {}) }, 10_000,
         refs?.call && dedupe ? { 'Idempotency-Key': dedupe } : undefined)
+      if (facts.if_no_newer_from != null && r && guardRejected(r)) { refusal = r; throw new Error(GUARD_UNSUPPORTED) }
+      if (r?.status === 409 && r.json?.detail?.code === 'newer_from') {
+        return { stored: false, duplicate: false, pulling: false, refusal: r, error: 'if_no_newer_from', inFlight: inFlightNote(r.json.detail) }
+      }
       const res = r?.status === 200 && Array.isArray(r.json?.results) ? r.json.results : null
       const stored = res?.find((row: { to?: string; seq?: number }) => row?.to === to && Number.isSafeInteger(row.seq) && row.seq! > 0)
       if (stored) {
@@ -470,7 +508,9 @@ export class OnsenSender {
         if (!pulling) this.stats.not_pulling++
         const rec = stored.recipient ?? r?.json?.recipient
         const callId = String(stored.call_id ?? '')
-        return { stored: true, duplicate, pulling, ...(/^[1-9]\d{0,17}$/.test(callId) ? { callId } : {}), ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
+        const inFlight = inFlightNote(stored)
+        return { stored: true, duplicate, pulling, ...(inFlight ? { inFlight } : {}),
+          ...(/^[1-9]\d{0,17}$/.test(callId) ? { callId } : {}), ...(rec && typeof rec === 'object' ? { recipient: rec as Record<string, unknown> } : {}) }
       }
       if (this.o.takingItems?.() && r && r.status >= 400 && r.status < 500) refusal = r
       throw new Error(r ? `HTTP ${r.status}${r.json?.detail ? ` ${String(r.json.detail).slice(0, 120)}` : ''}` : 'no mesh credential')
