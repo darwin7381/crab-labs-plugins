@@ -548,7 +548,7 @@ test('WO-127: the fleet router has the mail rule; a router.json that predates it
   expect(src).toContain('const laneMailBtcc = mainMailBtcc(btccMail, Lanes)')
   const adapter = readFileSync(join(import.meta.dir, 'fleet-mail.ts'), 'utf8')
   expect(adapter).toContain("if (checked && r.status === 200) await Lanes.noteMainMailChecked(Number(checked[1]))")                    // the main's check-off
-  expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane, replyPeer: to }, false)")        // the four mailbox tools as before
+  expect(src).toContain("const res: any = await callInboxTool(name, args, { ...fleetDeps, btcc, openBy: 'lane', lane, replyPeer: to }, false)")        // the four mailbox tools as before
 })
 
 // ------------------------------------------------------------------ 12: the switch off
