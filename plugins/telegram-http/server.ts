@@ -3158,6 +3158,7 @@ mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.a
   if (Lanes.LANES_ON && !INBOX_ONLY && req.params.name === DECIDE_TOOL.name) {
     if (await Lanes.notMainSession(serverSessionId.get(mcp))) return { content: [{ type: 'text', text: Lanes.notMainRefusal(req.params.name) }], isError: true }
     const r = await inboxDecide(args)
+    if (!r.isError) Lanes.mainMailHandled(Number(args.id), 'mailbox_decide')
     return { content: [{ type: 'text', text: r.text }], ...(r.isError ? { isError: true } : {}) }
   }
   // WO-153: close a page form this agent sent (Onsen POST /forms/close, this daemon's mesh credential); recording on only
@@ -3244,7 +3245,7 @@ mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.a
             replyTo: formRef ? String(args.reply_to) : args.reply_to != null ? String(args.reply_to) : null, topic: topicF.message_thread_id,
             silent: !!handoffTier?.silent, turn_id: roamerItems ? target?.turn : mainTurnNow(), session: target?.session })
           if (r.held || !r.ids.length) {
-            if (Lanes.LANES_ON && !INBOX_ONLY) Lanes.mainReplied(handoffTier, r.onsenId == null ? null : `onsen:${r.onsenId}`, lanesReplyTo, text, chat_id)
+            if (Lanes.LANES_ON && !INBOX_ONLY) Lanes.mainReplied(handoffTier, r.onsenId == null ? null : `onsen:${r.onsenId}`, lanesReplyTo, text, chat_id, topicF.message_thread_id)
             return { content: [{ type: 'text', text: Connector.receiptText(r) }] }
           }
           sentIds = r.ids.map(Number)
@@ -3254,7 +3255,7 @@ mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.a
             silent: !!handoffTier?.silent, photoExts: PHOTO_EXTS, sentLog })
         }
 
-        if (Lanes.LANES_ON && !INBOX_ONLY) Lanes.mainReplied(handoffTier, sentIds[0] ?? null, lanesReplyTo, text, chat_id)   // PL2: a request against the turn's events (met on the sent id); 002w F: its promise checked
+        if (Lanes.LANES_ON && !INBOX_ONLY) Lanes.mainReplied(handoffTier, sentIds[0] ?? null, lanesReplyTo, text, chat_id, topicF.message_thread_id)   // PL2: a request against the turn's events (met on the sent id); 002w F: its promise checked
         sentIn(chat_id, sentIds, topicF)
         const tname = topicF.message_thread_id != null ? Lanes.topicName(topicF.message_thread_id) : undefined
         const result =
@@ -3271,9 +3272,8 @@ mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.a
           const emoji = String(args.emoji ?? '')
           if (!Connector.reactionOk(emoji)) throw new Error(`setMessageReaction: 400 Bad Request: REACTION_INVALID (${emoji} is not one of Telegram's reactions)`)
           await connectorSay!.react(String(args.chat_id), String(args.message_id ?? ''), emoji.replace(/\uFE0F/g, ''))
-          return { content: [{ type: 'text', text: 'reacted' }] }
-        }
-        await tg.react(args.chat_id as string, Number(args.message_id), String(args.emoji ?? ''))   // a roamer: Telegram
+        } else await tg.react(args.chat_id as string, Number(args.message_id), String(args.emoji ?? ''))   // a roamer: Telegram
+        if (Lanes.LANES_ON && !INBOX_ONLY) Lanes.mainChatHandled(args.chat_id, 'react', args.message_id)
         return { content: [{ type: 'text', text: 'reacted' }] }
       }
       case 'download_attachment': {

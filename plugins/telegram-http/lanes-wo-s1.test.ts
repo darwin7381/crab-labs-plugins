@@ -1,0 +1,174 @@
+import { expect, test } from 'bun:test'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { createMain } from './lanes-main.ts'
+import { Journal } from './lanes-state.ts'
+import { ItemReceiver, type ClaimStore } from './onsen-receive.ts'
+import type { TakeMode } from './onsen-take.ts'
+
+const L = await import('./lanes.ts?wo-s1') as typeof import('./lanes.ts')
+const dir = mkdtempSync(join(tmpdir(), 'wo-s1-'))
+const previousDir = process.env.LANES_DIR
+process.env.LANES_DIR = dir
+const sid = randomUUID()
+writeFileSync(join(dir, 'main-expected'), sid)
+const offers: Array<{ content: string; meta: { did: string } }> = []
+L.lanesInit({ role: 'tg', agent: 'nestor', workspaceDir: dir, transcriptDir: dir, httpPort: 0,
+  log: () => {}, authOk: () => false, registryNames: () => ['eve'], joeyChatId: () => '1',
+  streamOpen: () => true, notifySession: async (_s, n) => { offers.push(n.params as any); return true },
+  restartNote: () => 'shell notice' })
+if (previousDir == null) delete process.env.LANES_DIR
+else process.env.LANES_DIR = previousDir
+const M = L.__main(), J = L.__journal()
+L.__noteMcpPid('main', process.pid)
+const hook = (event: string, prompt_id = '', fields = {}) =>
+  L.__mainEvent({ event, pid: process.pid, session_id: sid, prompt_id, ...fields })
+let seq = 0
+function add(meta: Record<string, string>) {
+  const id = 'm-' + ++seq, event = 'event-' + seq
+  const kind = meta.message_id ? 'joey' : 'peer'
+  const content = 'body-' + id + '!\nsecond line'
+  L.__events().open(event, { owner: 'main', class: kind, text: content, from: kind === 'joey' ? 'joey' : 'eve',
+    obligations: [{ kind: 'main', level: 'handed', owner: 'main' }] })
+  J.write('msg', id, 'queued', { event, kind, via: 'tg', notif: { method: 'notifications/claude/channel', params: { content, meta: { ...meta, did: id } } } })
+  return id
+}
+
+// Reconstruct the counts from Nestor's 20:11:19Z queue-operation and the larger router batch.
+// The last arrival has no output after intake. A generic tool call follows all the others.
+test.each([55, 59])('WO-S1 process exit with %i handled items and three unfinished', async handled => {
+  await hook('SessionStart', '', { source: 'startup' })
+  const joey = Array.from({ length: 29 }, (_, i) => add({ chat_id: '1', message_id: String(100 + i) }))
+  const letters = Array.from({ length: handled - joey.length }, (_, i) =>
+    add({ chat_id: '1', line: 'mail', btcc_msg_id: String(500 + i) }))
+  const todo = [add({ chat_id: '1', line: 'mail', btcc_msg_id: '800' }), add({ chat_id: '2', message_id: '100' })]
+  const answered = [...joey, ...letters]
+  await hook('UserPromptSubmit', 'work', { dids: [...answered, ...todo] })
+  L.mainReplied(null, 900, undefined, undefined, '1')
+  letters.forEach((_, i) => L.mailChecked(500 + i, 'main'))
+  await hook('PreToolUse', 'work', { tool_name: 'Read' })
+  const late = add({ chat_id: '1', message_id: '999' })
+  await hook('UserPromptSubmit', 'work', { dids: [late] })
+  await hook('SessionEnd')
+  const restart = await hook('SessionStart', '', { source: 'resume' })
+  await Bun.sleep(0)
+  await M.pump()
+  const ids = offers.flatMap(n => n.meta.did.split(','))
+  const half = offers.reduce((n, o) => n + (o.content.match(/做到一半/g)?.length ?? 0), 0)
+  expect({ half, joey: joey.filter(id => ids.includes(id)).length, total: ids.length }).toEqual({ half: 2, joey: 0, total: 3 })
+  expect(ids.sort()).toEqual([...todo, late].sort())
+  for (const id of answered) {
+    const row = J.get('msg', id)!
+    expect(row).toMatchObject({ state: 'done', reason: 'answered_before_cut' })
+    expect(L.__events().get(row.event)?.state).toBe('closed')
+    expect(offers.some(o => o.content.includes('body-' + id + '!'))).toBe(false)
+  }
+  expect(restart.additionalContext).toBeUndefined()
+  const first = await hook('UserPromptSubmit', 'next', { dids: ids })
+  const note = first.additionalContext!.split('\n').find(s => s.includes('切斷前已回過'))!
+  expect(first.additionalContext).toContain('shell notice')
+  expect(note).toContain(handled + ' 則')
+  expect(note).toContain('不用再回')
+  expect(note.match(/body-m-\d+!/g)).toEqual(joey.slice(0, 10).map(id => 'body-' + id + '!'))
+  expect(note).not.toContain('second line')
+  expect((await hook('PostToolUse', 'next', { tool_name: 'Read' })).additionalContext ?? '').not.toContain('切斷前已回過')
+  await hook('Stop', 'next', { phase: 'final' })
+  await hook('SessionEnd')
+  offers.length = 0
+})
+
+test('WO-S1 only successful actions on the matching message, topic or letter survive a session switch', async () => {
+  await hook('SessionStart', '', { source: 'startup' })
+  const answered = [add({ chat_id: '1', message_id: '10' }), add({ chat_id: '1', message_id: '11' }),
+    add({ chat_id: '1', message_id: '12', topic: '17' }), add({ mail_id: '18' }), add({ line: 'mail', btcc_msg_id: '19' })]
+  const pending = [add({ chat_id: '1', message_id: '13' }), add({ chat_id: '2', message_id: '11' }),
+    add({ chat_id: '1', message_id: '14', topic: '20' }), add({ mail_id: '21' }), add({ line: 'call', btcc_msg_id: '19' })]
+  await hook('UserPromptSubmit', 'mixed', { dids: [...answered, ...pending] })
+  L.mainReplied(null, 101, '10', undefined, '1')
+  L.mainChatHandled('1', 'react', 11)
+  L.mainReplied(null, 102, undefined, undefined, '1', 17)
+  L.mainMailHandled(18, 'mailbox_decide')
+  L.mainMailHandled(19, 'mailbox_reply')
+  L.mainReplied(null, null, '13', undefined, '1')
+  L.mailChecked(21, 'nestor.mail.1')
+  await hook('PostToolUse', 'mixed', { tool_name: 'mcp__telegram__react', tool_input: { chat_id: '1', message_id: '13' }, tool_error: true })
+  await hook('SessionEnd', '', { reason: 'clear' })
+  for (const id of pending) expect(J.get('msg', id)?.state).toBe('queued')
+  for (const id of answered) expect(J.get('msg', id)?.reason).toBe('answered_before_cut')
+  const clear = await hook('SessionStart', '', { source: 'clear' })
+  expect(clear.additionalContext).toContain('略過 5 則')
+  expect(clear.additionalContext).toContain('message("mail-18")')
+  expect(clear.additionalContext).toContain('message("mail-19")')
+  const next = await hook('UserPromptSubmit', 'continue', { dids: pending })
+  expect(next.additionalContext).not.toContain('切斷前已回過')
+  await hook('Stop', 'continue', { phase: 'final' })
+  await hook('SessionEnd')
+  offers.length = 0
+})
+
+test('WO-S1 a successful peer answer finishes the only item without waking the next process', async () => {
+  await hook('SessionStart', '', { source: 'startup' })
+  const id = add({ line: 'call', btcc_msg_id: '88' }), event = J.get('msg', id)!.event
+  L.__events().add(event, { kind: 'peer', level: 'answer', state: 'handed', owner: 'main', to: 'eve', req: '88' })
+  await hook('UserPromptSubmit', 'peer', { dids: [id] })
+  await L.mainSentTo('eve', null, 88, 'failed', '89', false)
+  expect(J.get('msg', id)?.handled_by).toBeUndefined()
+  await L.mainSentTo('eve', null, 88, 'done', '90')
+  await hook('SessionEnd')
+  const next = await hook('SessionStart', '', { source: 'startup' })
+  await M.pump()
+  expect(offers).toBeEmpty()
+  expect(next.additionalContext).toContain('略過 1 則')
+  expect(next.additionalContext).toContain('message("88")')
+  await hook('SessionEnd')
+})
+
+test('WO-S1 a daemon reload preserves both the one-time notice and the retry for an unrelated tool call', async () => {
+  await hook('SessionStart', '', { source: 'startup' })
+  const handled = add({ chat_id: '1', message_id: '301' }), unfinished = add({ chat_id: '1', message_id: '302' })
+  await hook('UserPromptSubmit', 'before', { dids: [handled, unfinished] })
+  L.mainReplied(null, 303, 301, undefined, '1')
+  await hook('PreToolUse', 'before', { tool_name: 'Bash' })
+  await hook('SessionEnd')
+  function reload() {
+    const journal = new Journal(J.path)
+    journal.load()
+    const main = createMain({ journal, agent: 'nestor', log: () => {}, tellJoey: () => {}, done: () => {}, undone: () => {},
+      expectedSession: () => [sid], genChanged: () => {}, refused: () => {}, context: () => 'rules',
+      streamOpen: () => true, pidAlive: () => true, info: () => null,
+      offer: async n => { offers.push(n.params as any); return true } })
+    main.initMain()
+    return main
+  }
+  const main = reload()
+  const session = { pid: 999, session_id: sid }
+  await main.mainEvent({ event: 'SessionStart', source: 'resume', ...session })
+  await Bun.sleep(0)
+  expect(offers.map(n => n.meta.did)).toEqual([unfinished])
+  const prompt = { event: 'UserPromptSubmit', prompt_id: 'after', ...session, dids: [unfinished] }
+  const first = await main.mainEvent(prompt)
+  expect(first.additionalContext).toContain('略過 1 則')
+  expect(first.additionalContext).toContain('body-' + handled + '!')
+  expect((await reload().mainEvent(prompt)).additionalContext ?? '').not.toContain('切斷前已回過')
+})
+
+test('WO-S1 take mode completes the answered claim and cuts only the remaining claim', async () => {
+  const journal = new Journal(join(dir, 'take.jsonl')), results: string[] = []
+  const receiver = new ItemReceiver({} as TakeMode, {
+    blocked: () => false, owns: () => true,
+    report: (id, outcome) => { results.push(id + '/' + outcome); return true },
+  } as ClaimStore, () => {})
+  const main = createMain({ journal, agent: 'nestor', log: () => {}, tellJoey: () => {}, done: () => {}, undone: () => {},
+    expectedSession: () => [sid], genChanged: () => {}, refused: () => {}, context: () => 'rules',
+    streamOpen: () => true, pidAlive: () => true, info: () => null, offer: async () => true,
+    itemReceiver: () => receiver, takingItems: () => true })
+  main.initMain()
+  await main.mainEvent({ event: 'SessionStart', pid: 123, session_id: sid, source: 'startup' })
+  await main.mainEvent({ event: 'UserPromptSubmit', pid: 123, session_id: sid, prompt_id: 'work' })
+  for (const id of ['answered', 'pending']) journal.write('msg', id, 'bound', { gen: '123', prompt_id: 'work',
+    kind: 'joey', handled_by: id === 'answered' ? 'react' : undefined, onsen_items: [{ onsen_item_id: id, kind: 'message' }] })
+  await main.mainEvent({ event: 'SessionEnd', pid: 123, session_id: sid })
+  expect(results).toEqual(['answered/completed', 'pending/cut'])
+})

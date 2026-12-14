@@ -30,7 +30,7 @@ import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
 import { procFactsFor, type ProcFacts } from './lanes-proc.ts'
-import { createMain, itemCanProbeWall, mainContext, MAIN_STUCK_MS, PRIVATE_MAIN_TARGET, toolSilenceMs, type MainApi, type MainEnv, type MailboxView, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
+import { createMain, deliveryMailId, itemCanProbeWall, mainContext, MAIN_STUCK_MS, PRIVATE_MAIN_TARGET, toolSilenceMs, type MainApi, type MainEnv, type MailboxView, type MainWall, type ItemKind, type Via } from './lanes-main.ts'
 import { pidAlive, type CallFacts, type TurnTrigger } from './onsen-status.ts'
 import { isNonPersonKind, scheduledResult, whoOf } from './onsen-client.ts'
 import { heldDescription, ImmutableReceiptError, type HeldCall } from './onsen-receive.ts'
@@ -373,7 +373,7 @@ export function lanesInit(deps: LanesDeps): void {
       if (takingItems() && itemWriter) projectPromises(id, obs, itemWriter, refs, previous)
     })
     journal.observe((_row, line) => {
-      if ((line.rec === 'main' && !('peer_claims' in line)) || (line.rec === 'msg' && line.state === 'bound')) journalMainPeerClaims()
+      if ((line.rec === 'main' && !('peer_claims' in line)) || (line.rec === 'msg' && line.state === 'bound' && !line.handled_by)) journalMainPeerClaims()
     })
     main.initMain()
     restorePeerReplies()
@@ -3114,10 +3114,28 @@ function formatHandBack(tok: RunTok, done: string[]): string {
     '── 這一趟做到哪（帳本）──', ...(done.length ? done : ['- （這一趟在帳本裡還沒有紀錄）']),
     ...(used.length ? ['── 這一趟用過的工具 ──', ...used.map(u => `- ${u}`)] : [])].join('\n')
 }
+// WO-S1: record the receipt against the deliveries already bound at this instant.
+// A later pull in the same turn cannot inherit it, even within the same millisecond.
+function markHandled(by: string, matches: (r: Row, meta: Record<string, string>, event?: Row) => boolean): void {
+  const g = main?.currentGen()
+  const prompt = g?.prompt_id ?? g?.interrupted_prompt
+  if (!g || !prompt) return
+  for (const r of main.items(r => r.gen === g.id && r.prompt_id === prompt && r.state === 'bound' && !r.handled_by && r.kind !== 'digest')) {
+    if (matches(r, r.notif?.params?.meta ?? {}, events.get(r.event)))
+      journal.write('msg', r.id, 'bound', { handled_by: by })
+  }
+}
+
+export function mainMailHandled(id: number, by: 'mailbox_reply' | 'mailbox_check' | 'mailbox_decide'): void {
+  if (!Number.isSafeInteger(id) || id <= 0) return
+  markHandled(by, (r, _m, e) => deliveryMailId(r, e) === String(id))
+}
+
 /** A mailbox receipt identifies one incoming letter. A lane thread or the current turn can carry several letters from one peer. */
 function meetMailAnswer(mailId: number, peer: string | null | undefined, tool: 'mailbox_reply' | 'mailbox_decide' | 'mailbox_check' | 'reply_agent',
   ref = String(mailId), fromMain = true): string[] {
   if (!Number.isSafeInteger(mailId) || mailId <= 0) return []
+  if (fromMain && tool === 'mailbox_reply') mainMailHandled(mailId, tool)
   const by = tool === 'mailbox_check' ? `main (mailbox_check #${mailId})` : tool === 'mailbox_decide' ? 'decision card no_reply' : tool
   const met: string[] = []
   for (const e of events.rows(r => r.state === 'open')) {
@@ -3145,6 +3163,7 @@ function meetCardAnswer(m: number, peer: string | null | undefined, origin?: Row
  *  a peer's answer the main owed on it are met, it leaves .lanes/open-handoffs.md, the due sweep has nothing left to remind of. By the mail lane: the card
  *  waits no more. Returns how many events had it. */
 export function mailChecked(m: number, by: string): number {
+  if (by === 'main') mainMailHandled(m, 'mailbox_check')
   if (D?.role !== 'tg' || !events || !decisionsOn() || !(m > 0)) return 0
   if (by === 'main') meetMailAnswer(m, null, 'mailbox_check')
   let n = 0
@@ -6883,6 +6902,7 @@ export async function callForReply(to: string, replyTo: unknown): Promise<string
 }
 /** what the router marked on an event, as fields of its record (PL1) */
 const evFields = (ev: InEvent): Record<string, unknown> => ({ ...(ev.onsen_items ? { onsen_items: ev.onsen_items } : {}), ...(ev.flags?.length ? { flags: [...new Set(ev.flags)] } : {}), ...(ev.claim ? { claim: ev.claim } : {}),
+  ...(peerMail(ev) && !ev.wake && ev.btcc_msg_id ? { mail_id: ev.onsen_items?.[0]?.mail_id ?? ev.btcc_msg_id } : {}),
   ...(ev.mail_timing?.body_deadline ? { body_deadline: ev.mail_timing.body_deadline } : {}),
   ...(ev.call_id && !ev.answers_call ? { call_id: ev.call_id } : {}),
   ...(ev.btcc_msg_id ? { btcc_msg_id: ev.btcc_msg_id } : {}), ...(ev.no_reply ? { no_reply: true } : {}),
@@ -7295,7 +7315,7 @@ function itemDone(it: Row): void {
   if (!it.event) return
   // Finishing the delivery does not prove the reply landed. Onsen sees the
   // completed Item, so the connector owns this report timer in both modes.
-  if (it.received === 'stop' && it.attention) {
+  if ((it.received === 'stop' || it.reason === 'answered_before_cut' && it.handled_by) && it.attention) {
     const handoff = events.obsOf(events.get(it.event)).find(o => o.kind === 'main' && o.item === it.id)
     if (!handoff?.told) events.set(it.event,
       o => o.kind === 'joey' && o.state === 'handed' && !o.ring,
@@ -7378,10 +7398,23 @@ export function mainReplyTier(a: { reply_to?: unknown; chat_id?: unknown }): Mai
   if (tiers.some(t => t.tier === 'push')) return null                               // the highest tier any of them requires
   return { silent: true, rule: `turn ${x.turn.prompt}: ${tiers[0].rule}`, events: x.about.map(e => e.id) }
 }
+// The chat on a mesh notification is the report destination. Only a person's
+// own message (including a handoff of it) belongs to this Telegram conversation.
+export function mainChatHandled(chat: unknown, by: 'reply' | 'react', message?: unknown, topic?: number): void {
+  const target = String(chat ?? D.joeyChatId?.() ?? '')
+  if (!target) return
+  markHandled(by, (r, m, e) => {
+    const tg = e?.tg ?? (r.kind === 'joey' ? m : undefined)
+    if (!tg || String(tg.chat_id) !== target) return false
+    if (message != null && message !== '') return String(tg.message_id) === String(message)
+    return by === 'reply' && topicId(tg.topic) === topic
+  })
+}
 /** server.ts: the main's Telegram reply went out (messageId; null = it did not): a request against its target events (replyTargets) */
 /** messageId: the Telegram id of its first message; WO-192: `onsen:<id>` for a reply written into Onsen whose Telegram send is still to come (said) */
-export function mainReplied(t: MainTier | null, messageId: number | string | null, replyTo?: unknown, text?: string, chat?: unknown): void {
+export function mainReplied(t: MainTier | null, messageId: number | string | null, replyTo?: unknown, text?: string, chat?: unknown, topic?: number): void {
   if (D?.role !== 'tg' || !S || !events) return
+  if (messageId != null) mainChatHandled(chat, 'reply', replyTo, topic)
   // WO-148: mainNewest needs the latest DM even if the daemon restarts before the next lane change.
   if (messageId != null && text?.trim() && (chat == null || !D.joeyChatId || String(chat) === String(D.joeyChatId()))) {
     S.main_reply = { text: clip(text.trim(), 300), at: nowIso() }
@@ -7525,6 +7558,7 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
       if (delivered) met.push(ev.id)
     }
   }
+  if (met.length) markHandled('send_to_agent', r => met.includes(r.event))
   return met
 }
 

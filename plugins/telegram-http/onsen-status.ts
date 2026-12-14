@@ -568,6 +568,7 @@ export class LanesTap {
   journal(row: Row, line: Record<string, unknown>): void {
     const F = this.o.facts
     if (row.rec === 'msg') {
+      if (line.handled_by) return  // an answer recorded on a bound item is not another intake
       if (line.reason === 'call_already_final') return  // closed before delivery; the remote Call already has its outcome
       // WO-175: a Call's turn moments on the main: bound into a turn → running; the turn ended (its Stop, final once the record shows it over) →
       // completed; bound again after that Stop (the turn went on) → not yet; back in the queue after it was in a turn (cut, failed, its gen gone) → accepted
