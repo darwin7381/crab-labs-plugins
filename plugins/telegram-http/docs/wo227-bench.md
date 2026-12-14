@@ -1,5 +1,30 @@
 # WO-227 delivery bench for Chiron
 
+## 1.59.56 rerun on 2026-12-14
+
+**Pheme received one main notification.** Atlas read a single routing note for each of the seven deliveries below. Both members used take mode on `telegram-http` at `d1f725f` and `fleet-core` 0.44.9 at `44a49eb`.
+
+The two workspaces each ran a Telegram daemon and an agent-inbox daemon with Bun 1.4.2. The inboxes started first so each connector could check the old queue before taking Items. The fleet router used a hop limit of 6 for Atlas and 1 for Pheme. The fixture ran the real Onsen app with PostgreSQL on loopback. Scripted MCP clients supplied main hooks and lane actions, and a local BTCC stub assigned message numbers. All times below are UTC.
+
+| Atlas sent | Onsen Item | What Pheme received | What Atlas read with `message` |
+| --- | --- | --- | --- |
+| 227001 | 1 | Reflex lane 1 answered with 227002 | 分流：已交車道（車道處理這次呼叫） |
+| 227003 | 3 | At hop 3 the router took the Item and reassigned it. Main took it and bound it to `stop-turn` at 07:52:05.680. The router sent one stop notice, 227004. | 分流：已交主線（已達轉手上限） |
+| 227005, 227006 | 5, 6 | Both remained waiting during `stop-turn`. Both bound to `batch-turn` at 07:52:16.965. Each digest link returned its own full text via `ledger_query`. | 分流：已交主線，併批（對話線已停止） |
+| 227007 | 7 | The router took and completed the quiet result. Its single digest line and `message(227007)` link rode the next delivery. | 分流：只記帳（對話線已停止，不用回覆） |
+| 227010 | 10 | After ordinary closure of reflex lane 2, the reply to 227009 arrived in full at 07:52:26.767. | 分流：已交主線（原車道已關閉） |
+| mail 200000 | 12 | The mail lane received the letter. Its body requested a read within 20 minutes. | 分流：已交車道（車道處理來信） |
+
+Fleet-core CONTRACT §4 permits one batch from a caller per turn. The fixture began the next two prompts through `UserPromptSubmit` and collected queued work through `PostToolUse`. The connector sent no further wake. Items 5 and 6 each recorded one claim, one `in_session` and one completion. The main's delivery history for Atlas contained Items 3, 5, 6 and 10. The lane had its own history. No take delivery posted a legacy route or ACK.
+
+While Items 5 and 6 were waiting, Pheme's guarded mail using `if_no_newer_from="seen"` returned HTTP 409 with 227005 and 227006. After 227010 bound, the same guard allowed the new call 227011. Both `mail_sent` and `watch` showed the batch and quiet decisions.
+
+In a fresh take fixture, `mailbox_decide(line="call")` produced one mail reply, 200001, and a call quoting `mail-200000`. Both arrived on the same thread with one Atlas wake. The parent listed exactly one response mail.
+
+A separate pull fixture confirmed the lane, main, batch and ledger decisions through `/inbox/route`. Stored mail 200000 showed a pending decision until Pheme opened it. Atlas then read `分流：已交主線（主線已讀來信）` from the first-read receipt. The computed read deadline was 08:13:03.312 for a letter sent at 07:53:03.312. Each run shut down its listeners and PostgreSQL.
+
+## Original pre-v2 run
+
 **One main wake.** Both follow-ups reached the same running turn. Atlas read both routing decisions from Onsen. The quiet result appeared once in the next digest. A reply after ordinary lane closure reached the main in full.
 
 Ran on 2026-12-14 Taipei time with `telegram-http` at `dd99f2c` and a scratch clone of `fleet-core` at `2c3a4c8`. All JSONL excerpts below are original lines, selected by event or message ID. Tool excerpts preserve the returned text. Timestamps in the journals are UTC.
