@@ -16,7 +16,7 @@ import { until, freePort } from './test-fixtures/tg-daemon.ts'
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
 let oldOnsen = false, takeReady = true
 let ownershipResponse: (() => Response) | undefined
-const mailbox: any[] = []
+const mailbox: any[] = [], decisions: any[] = [], replies: any[] = []
 const sends: any[] = [], asked: any[] = [], callLookups: string[] = []
 const stored = new Map<string, number>()
 let seq = 0
@@ -31,7 +31,8 @@ function spawnInbox(listenPort: number, lanes: boolean) {
     cwd: import.meta.dir,
     env: { PATH: process.env.PATH ?? '', HOME: home, TMPDIR: root, GIT_ALLOW_PROTOCOL: 'file', CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(listenPort), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: join(root, 'no-key'),
-      ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'adam', AGENT_INBOX_SELF: 'adam', GENESIS_LANES: lanes ? '1' : '0', LANES_AGENT: 'adam',
+      ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_SEND: 'adam',
+      MAIL_ONSEN: '1', FLEET_CORE_BASE: `http://127.0.0.1:${onsen.port}`, AGENT_INBOX_SELF: 'adam', GENESIS_LANES: lanes ? '1' : '0', LANES_AGENT: 'adam',
       LANES_TG_PORT: String(tg.port), LANES_DIR: join(root, 'lanes'), MCP_TOKEN_DIR: join(root, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json') },
     stdout: 'ignore', stderr: 'ignore',
   })
@@ -48,6 +49,13 @@ beforeAll(async () => {
       return Response.json({ injected: true })
     }
     if (req.headers.get('authorization') !== 'Bearer test-member') return Response.json({ detail: 'auth' }, { status: 401 })
+    if (path === '/mail/701/decide') return Response.json({ id: 701, lane: 'adam.mail.1', from: 'eve', decision: 'as_recommended' })
+    if (path === '/v1/mail/701') return Response.json({ data: { id: '701', from: 'eve', to: ['adam'], conversation_id: '607', refs: [{ kind: 'mail', value: '607' }] } })
+    if (path === '/mail/701') return Response.json({ id: 701, from: 'eve', conversation_id: '607' })
+    if (path === '/mail/701/reply') {
+      replies.push(await req.json())
+      return Response.json({ id: 702, stored: true })
+    }
     if (path === '/v1/calls') {
       const query = new URL(req.url).searchParams
       callLookups.push(query.toString())
@@ -71,6 +79,10 @@ beforeAll(async () => {
     const path = new URL(req.url).pathname
     const b: any = req.method === 'POST' ? await req.json().catch(() => ({})) : {}
     if (path === '/healthz') return Response.json({ agent: 'adam', connector: { take_selected: true, take_ready: takeReady } })
+    if (path === '/lanes/route') {
+      decisions.push(b)
+      return Response.json({ target: 'lane', lane: 'adam.mail.1' })
+    }
     if (path === '/lanes/call-answered') {
       asked.push(b)
       if (ownershipResponse) return ownershipResponse()
@@ -216,6 +228,34 @@ test('an inbox with lanes off accepts a quoted TG lane message with its loopback
     expect((await (await send({})).json()).delivered).toBe(true)
     expect(lastSend()).toMatchObject({ payload: { reply_to_id: 'mesh-701', no_reply: true }, no_reply: true })
     expect(lastSend().refs?.call).toBeUndefined()
+  } finally { inbox.kill(); await inbox.exited }
+}, 30000)
+
+test('a paired lanes-off inbox routes a decision, writes its mail and sends the requested call with the same conversation', async () => {
+  const p = await freePort(), inbox = spawnInbox(p, false), base = `http://127.0.0.1:${p}`
+  const post = (path: string, body: object, token = 'test-loopback') => fetch(base + path, {
+    method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  try {
+    expect(await until(() => fetch(base + '/healthz').then(r => r.ok).catch(() => false), 20000)).toBe(true)
+    const decision = { id: 701, decision: 'as_recommended', line: 'call', because: '時限將至' }
+    expect((await post('/lanes/mail-tool', {}, 'wrong')).status).toBe(403)
+    const result = await (await post('/mail/decide', decision)).json()
+    expect(result.isError, result.text).toBe(false)
+    const delivery = decisions.at(-1).delivery
+    expect(delivery).toEqual({ line: 'call', because: decision.because })
+    const args = { id: 701, body: '請回覆時間？' }
+    const saved = await (await post('/lanes/mail-tool', { name: 'mailbox_reply', args, lane: 'adam.mail.1' })).json()
+    expect(saved).toMatchObject({ isError: false, to: 'eve', conversation_id: '607' })
+    expect(replies).toHaveLength(1)
+    const call = { ...delivery, to: saved.to, text: args.body, reply_to: args.id, no_reply: false }
+    expect((await post('/lanes/send', call)).status).toBe(404)
+    const refs = { conversation: saved.conversation_id }
+    expect((await (await post('/lanes/send', { ...call, refs })).json()).delivered).toBe(true)
+    expect(lastSend()).toMatchObject({ to: 'eve', refs, payload: { reply_to_id: 'mail-701', thread: 'mail-607' } })
+    expect(lastSend().no_reply).not.toBe(true)
+    expect(lastSend().payload.no_reply).not.toBe(true)
+    expect(lastSend().payload.text).toContain(decision.because)
   } finally { inbox.kill(); await inbox.exited }
 }, 30000)
 

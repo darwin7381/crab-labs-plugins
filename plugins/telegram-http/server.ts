@@ -2581,9 +2581,11 @@ async function laneMainCore(method: 'GET' | 'POST', path: string, body?: unknown
 }
 // WO-126 (seam claude-epeius/knowledge/lane-mailbox-seam.md v2): the agent-inbox daemon hands the lane router the mailbox's two events: the main's
 // decision (mailbox_decide → mail_decision) and the cards entering the due window (GET /due every minute → mail_due). One the router cannot take
-// now waits in <state>/mail-events.json and goes on the next tick. Lanes off: no events (the main does what it decided itself).
-const mailEvents = INBOX_ONLY && Lanes.LANES_ON
-  ? new MailEvents({ file: join(STATE_DIR, 'mail-events.json'), pausedForTake: () => !!onsenPuller?.pausedForTake, send: async ev => !!(await Lanes.routeRemote(ev as unknown as Lanes.InEvent)), log: (l, m) => log(l as 'info' | 'warn' | 'error', m) })
+// now waits in <state>/mail-events.json and goes on the next tick. A paired sender can relay
+// the TG router's decisions even when this inbox has its own lanes and due polling disabled.
+const pairedMail = inboxPaired && ONSEN_SEND_ON
+const mailEvents = INBOX_ONLY && (Lanes.LANES_ON || pairedMail)
+  ? new MailEvents({ file: join(STATE_DIR, 'mail-events.json'), pausedForTake: () => !Lanes.LANES_ON || !!onsenPuller?.pausedForTake, send: async ev => !!(await Lanes.routeRemote(ev as unknown as Lanes.InEvent)), log: (l, m) => log(l as 'info' | 'warn' | 'error', m) })
   : null
 if (mailEvents) {
   const fetchDue = async () => { const r = await btccMail('GET', `/api/mesh/mail/due?within=${MAIL_DUE_WITHIN_S}`).catch(() => null); return r?.status === 200 && Array.isArray(r.json?.due) ? r.json.due : null }
@@ -4769,6 +4771,46 @@ async function deliverWatchNotice({ id, text, offer }: WatchNotice, recordOffer:
 const openWorkStop = Lanes.LANES_ON && !INBOX_ONLY && switchOn(process.env.LANES_OPEN_WORK_STOP, lanesAgent)
   ? new OpenWorkStop(lanesAgent, STATE_DIR, sid => (backgroundAgents(sid)?.agents ?? 0) > 0, m => log('warn', m)) : undefined
 
+// lanes-golive (C2): the mail lane's mailbox tools, the agent's own (fleet-mail.ts). Before a reply leaves, the disclosure check runs on it
+// against the mail's original sender (the tg daemon's /lanes/peer-check, as for the main's sends).
+const laneMailTool: NonNullable<Lanes.LanesDeps['mailTool']> = async (name, args, lane, before) => {
+  if (name === 'decide_later' || name === 'mailbox_card') {
+    // WO-127: a lane's card (fleet-mail.ts, Epeius's calls): the router also needs the mail BTCC opened or carded, and its deadline
+    let got: { status: number; json: any } | null = null
+    const btcc = async (m: 'GET' | 'POST', path: string, b?: unknown) => { const r = await btccMail(m, path, b); if (m === 'POST' && /^\/api\/mesh\/mail\/(lane-item|\d+\/card)/.test(path)) got = r; return r }
+    const res: any = await callInboxTool(name, args, { ...fleetDeps, btcc, openBy: 'lane', lane }, false)
+    const j = (got as { status: number; json: any } | null)?.status === 200 ? (got as unknown as { json: any }).json : null
+    // WO-131 (1.38.3, Chiron mail #11059 item 1): whether the carded mail was sent no_reply. BTCC 6bd7fc2 (Sonn #11115) says it in the card answer;
+    // an older BTCC does not, and then the mail record does (GET by=lane: the card already made it lane_read, so the read changes nothing).
+    // Unreadable: not said (the decision's run answers it).
+    let noReply: boolean | undefined = typeof j?.no_reply === 'boolean' ? j.no_reply : undefined
+    if (noReply === undefined && name === 'mailbox_card' && j && typeof j.id === 'number') {
+      const m = await btccMail('GET', `/api/mesh/mail/${j.id}${laneOpenQuery(lane)}`).catch(() => null)
+      if (m?.status === 200 && typeof m.json?.no_reply === 'boolean') noReply = m.json.no_reply
+    }
+    return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(j && typeof j.id === 'number' ? { mail_id: j.id, ...(j.deadline ? { deadline: String(j.deadline) } : {}),
+      ...(noReply !== undefined ? { no_reply: noReply } : {}) } : {}) }
+  }
+  let to: string | undefined, conversation_id: string | undefined
+  if (name === 'mailbox_reply' && Number(args.id) > 0) {
+    // Sonn #11115: the lane reads the original only to know whom the reply goes to; by=lane, so the main's 「主線已讀」 stays the main's (WO-124)
+    const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`, undefined, true).catch(() => null)
+    to = m?.status === 200 && m.json?.from ? String(m.json.from) : undefined
+    if (to && m?.json?.conversation_id) conversation_id = String(m.json.conversation_id)
+    if (!to && args.if_no_newer_from != null) return { text: '查不到原信的寄件人，沒有寄出。', isError: true }
+    if (to) { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
+  }
+  // WO-124: the mail lane's opens are 車道讀過 (BTCC by=lane), not the main's read
+  const btcc: FleetDeps['btcc'] = (m, path, b, peek, peer) => btccMail(m, path, b, peek, peer, before)
+  const res: any = await callInboxTool(name, args, { ...fleetDeps, btcc, openBy: 'lane', lane, replyPeer: to }, false)
+  // Preserve the lane read receipt without advancing it before Onsen checks a guarded reply.
+  if (MAIL_ONSEN && name === 'mailbox_reply' && !res?.isError) {
+    const opened = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`).catch(() => null)
+    if (opened?.status !== 200) log('warn', `mailbox_reply #${args.id} lane read receipt failed`)
+  }
+  return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}), ...(conversation_id ? { conversation_id } : {}), ...(res?.mail ? { mail: res.mail } : {}) }
+}
+
 // 002 lanes wiring (inert unless GENESIS_LANES=1)
 if (Lanes.LANES_ON) {
   const agent = lanesAgent
@@ -4865,45 +4907,7 @@ if (Lanes.LANES_ON) {
         delivered = j?.status === 200 && (send.line === 'feed' ? typeof j.json?.id === 'number' : !!(j.json?.stored || j.json?.delivered))
         return { text: String(res?.content?.[0]?.text ?? ''), msgId, delivered, isError: !!res?.isError }
       },
-      // lanes-golive (C2): the mail lane's mailbox tools, the agent's own (fleet-mail.ts). Before a reply leaves, the disclosure check runs on it
-      // against the mail's original sender (the tg daemon's /lanes/peer-check, as for the main's sends).
-      mailTool: async (name, args, lane, before) => {
-        if (name === 'decide_later' || name === 'mailbox_card') {
-          // WO-127: a lane's card (fleet-mail.ts, Epeius's calls): the router also needs the mail BTCC opened or carded, and its deadline
-          let got: { status: number; json: any } | null = null
-          const btcc = async (m: 'GET' | 'POST', path: string, b?: unknown) => { const r = await btccMail(m, path, b); if (m === 'POST' && /^\/api\/mesh\/mail\/(lane-item|\d+\/card)/.test(path)) got = r; return r }
-          const res: any = await callInboxTool(name, args, { ...fleetDeps, btcc, openBy: 'lane', lane }, false)
-          const j = (got as { status: number; json: any } | null)?.status === 200 ? (got as unknown as { json: any }).json : null
-          // WO-131 (1.38.3, Chiron mail #11059 item 1): whether the carded mail was sent no_reply. BTCC 6bd7fc2 (Sonn #11115) says it in the card answer;
-          // an older BTCC does not, and then the mail record does (GET by=lane: the card already made it lane_read, so the read changes nothing).
-          // Unreadable: not said (the decision's run answers it).
-          let noReply: boolean | undefined = typeof j?.no_reply === 'boolean' ? j.no_reply : undefined
-          if (noReply === undefined && name === 'mailbox_card' && j && typeof j.id === 'number') {
-            const m = await btccMail('GET', `/api/mesh/mail/${j.id}${laneOpenQuery(lane)}`).catch(() => null)
-            if (m?.status === 200 && typeof m.json?.no_reply === 'boolean') noReply = m.json.no_reply
-          }
-          return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(j && typeof j.id === 'number' ? { mail_id: j.id, ...(j.deadline ? { deadline: String(j.deadline) } : {}),
-            ...(noReply !== undefined ? { no_reply: noReply } : {}) } : {}) }
-        }
-        let to: string | undefined, conversation_id: string | undefined
-        if (name === 'mailbox_reply' && Number(args.id) > 0) {
-          // Sonn #11115: the lane reads the original only to know whom the reply goes to; by=lane, so the main's 「主線已讀」 stays the main's (WO-124)
-          const m = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`, undefined, true).catch(() => null)
-          to = m?.status === 200 && m.json?.from ? String(m.json.from) : undefined
-          if (to && m?.json?.conversation_id) conversation_id = String(m.json.conversation_id)
-          if (!to && args.if_no_newer_from != null) return { text: '查不到原信的寄件人，沒有寄出。', isError: true }
-          if (to) { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
-        }
-        // WO-124: the mail lane's opens are 車道讀過 (BTCC by=lane), not the main's read
-        const btcc: FleetDeps['btcc'] = (m, path, b, peek, peer) => btccMail(m, path, b, peek, peer, before)
-        const res: any = await callInboxTool(name, args, { ...fleetDeps, btcc, openBy: 'lane', lane, replyPeer: to }, false)
-        // Preserve the lane read receipt without advancing it before Onsen checks a guarded reply.
-        if (MAIL_ONSEN && name === 'mailbox_reply' && !res?.isError) {
-          const opened = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`).catch(() => null)
-          if (opened?.status !== 200) log('warn', `mailbox_reply #${args.id} lane read receipt failed`)
-        }
-        return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}), ...(conversation_id ? { conversation_id } : {}), ...(res?.mail ? { mail: res.mail } : {}) }
-      },
+      mailTool: laneMailTool,
       // Use the same unchecked list as mailbox_list. The due endpoint covers only a deadline window.
       mailWaiting: async () => {
         const r = await btccMail('GET', '/api/mesh/mail/list').catch(() => null)
@@ -6091,12 +6095,14 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ call: null }))
       return
     }
-    if (INBOX_ONLY && !Lanes.LANES_ON && ONSEN_SEND_ON && u.pathname === '/lanes/send' && req.method === 'POST') {
+    if (INBOX_ONLY && !Lanes.LANES_ON && req.method === 'POST' &&
+      ((ONSEN_SEND_ON && u.pathname === '/lanes/send') || (pairedMail && u.pathname === '/lanes/mail-tool'))) {
       if (!localLanesTokenOk(req.headers.authorization)) {
         res.writeHead(403).end()
         return
       }
-      await Lanes.handleLaneSend(req, res, sendLaneCall, true)
+      if (u.pathname === '/lanes/mail-tool') await Lanes.handleLaneMailTool(req, res, laneMailTool)
+      else await Lanes.handleLaneSend(req, res, sendLaneCall, true)
       return
     }
     if (Lanes.LANES_ON && await Lanes.handleLanesHttp(u, req, res)) return
@@ -6209,7 +6215,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       return
     }
     // WO-126 (1.38.1): the main's mailbox_decide, handed over by this agent's Telegram daemon (its tool lives there); same loopback token as /mcp
-    if (INBOX_ONLY && Lanes.LANES_ON && u.pathname === '/mail/decide' && req.method === 'POST') {
+    if (mailEvents && u.pathname === '/mail/decide' && req.method === 'POST') {
       if (!mcpGate.check(req.headers['authorization'] as string | undefined, req.method ?? '?', req.headers['user-agent'] as string | undefined)) {
         const r = refusal(req.headers['authorization'] as string | undefined)
         res.writeHead(r.status, { 'content-type': 'application/json' }).end(r.body)

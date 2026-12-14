@@ -13,7 +13,8 @@ import { __setProcFacts } from '../lanes.ts'
 const proc = procFactsFor()
 __setProcFacts({ ...proc, peerPid: () => process.ppid, argv: pid => pid === process.ppid ? ['claude'] : proc.argv(pid) })
 
-const mesh = { ...identity, readOwnCredential: () => 'test-member', readCredentialFile: () => 'test-member' }
+const mesh = { ...identity, readOwnCredential: () => 'test-member', readCredentialFile: () => 'test-member',
+  ...(process.env.MAIL_ONSEN === '1' && { cachedCredentialFile: () => () => 'test-member' }) }
 const auth = { ...mcpAuth, ensureToken: () => 'test-loopback' }
 mock.module('../mesh-identity.ts', () => mesh)
 mock.module('../mcp-auth.ts', () => auth)

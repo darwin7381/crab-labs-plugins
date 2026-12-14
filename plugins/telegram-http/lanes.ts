@@ -10210,13 +10210,17 @@ export const mainCommitmentCheck = (m: { msgId: unknown; to: string; text: strin
   promiseCheck({ who: 'main', to: m.to, text: m.text, ev: m.ev, thread: m.thread.thread, thread_from: m.thread.from, ref: m.msgId })
 
 // ================================================================== HTTP surface
-export async function handleLaneSend(req: IncomingMessage, res: ServerResponse, send: NonNullable<LanesDeps['meshSend']>, quotesOnly = false): Promise<void> {
+export async function handleLaneSend(req: IncomingMessage, res: ServerResponse, send: NonNullable<LanesDeps['meshSend']>, repliesOnly = false): Promise<void> {
   const b = await readBody(req)
   const replyTo = b.reply_to != null && /^\d+$/.test(String(b.reply_to)) ? Number(b.reply_to) : undefined
   const line = lineOf(b.line)
-  // A TG lane can quote through its paired inbox even when only TG runs the router.
-  if (quotesOnly && (line !== 'call' || b.call != null || b.no_reply !== true || !isReplyRef(b.reply_to))) {
-    sendJson(res, 404, { error: 'only a quoted peer message is available with inbox lanes off' })
+  // A priority reply on a mail decision can ask for a response. Keep its
+  // conversation reference and mail-N quote distinct from an ordinary peer quote.
+  const mailDecision = replyTo != null && Number.isSafeInteger(replyTo) && replyTo > 0 && typeof b.refs?.conversation === 'string'
+    && !!b.refs.conversation.trim() && typeof b.because === 'string' && !!b.because.trim()
+  const quote = b.no_reply === true && isReplyRef(b.reply_to)
+  if (repliesOnly && (line !== 'call' || b.call != null || !(quote || mailDecision))) {
+    sendJson(res, 404, { error: 'only a quoted peer message or mail decision reply is available with inbox lanes off' })
     return
   }
   const r = await send(String(b.to ?? ''), String(b.text ?? ''), replyTo, b.no_reply === true,
@@ -10224,11 +10228,20 @@ export async function handleLaneSend(req: IncomingMessage, res: ServerResponse, 
       ...(replyTo && typeof b.refs?.conversation === 'string' ? { mail_conversation: b.refs.conversation } : {}),
       ...(typeof b.turn_id === 'string' && b.turn_id ? { turn_id: b.turn_id.slice(0, 120) } : {}),          // WO-172: the turn the lane sends it in
       ...(b.call != null && /^\d{1,18}$/.test(String(b.call)) ? { call: String(b.call) } :
-        isReplyRef(b.reply_to) && b.no_reply === true ? { quote: String(b.reply_to).trim() } : {}) },
+        quote && !mailDecision ? { quote: String(b.reply_to).trim() } : {}) },
     line ? { line, ...(b.if_no_newer_from != null ? { if_no_newer_from: b.if_no_newer_from } : {}),
       ...Object.fromEntries(['title', 'ask', 'because', 'deadline', 'ref', 'idempotency_key'].filter(k => typeof b[k] === 'string' && b[k]).map(k => [k, String(b[k])])),
       ...(Array.isArray(b.touches) ? { touches: b.touches.map(String).slice(0, 5) } : {}) } : undefined)
   sendJson(res, 200, r)
+}
+
+export async function handleLaneMailTool(req: IncomingMessage, res: ServerResponse, mailTool: LanesDeps['mailTool']): Promise<void> {
+  const b = await readBody(req)
+  const name = String(b.name ?? '')
+  if (!(MAIL_LANE_TOOL_NAMES.includes(name) || DECISION_LANE_TOOL_NAMES.includes(name)) || !mailTool) { sendJson(res, 200, { text: `no mailbox tool ${name}`, isError: true }); return }
+  // WO-127: decide_later for any lane; mailbox_card is the mail lane's (lane id <agent>.mail.<n>)
+  if (name === 'mailbox_card' && !/\.mail\.\d+$/.test(String(b.lane ?? ''))) { sendJson(res, 200, { text: 'mailbox_card is the mail lane\'s', isError: true }); return }
+  sendJson(res, 200, await mailTool(name, (b.args ?? {}) as Record<string, unknown>, String(b.lane ?? 'lane'), b.before))
 }
 
 /** Returns true when the request was handled. Both roles; each endpoint checks its role. */
@@ -10387,12 +10400,8 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       sendJson(res, 200, await D.mailWaiting().catch(e => ({ ok: false, why: String(e).slice(0, 120) }))); return true
     }
     if (p === '/lanes/mail-tool' && req.method === 'POST') {             // lanes-golive (C2): the mail lane's mailbox tools, with this agent's own credential
-      const b = await readBody(req)
-      const name = String(b.name ?? '')
-      if (!(MAIL_LANE_TOOL_NAMES.includes(name) || DECISION_LANE_TOOL_NAMES.includes(name)) || !D.mailTool) { sendJson(res, 200, { text: `no mailbox tool ${name}`, isError: true }); return true }
-      // WO-127: decide_later for any lane; mailbox_card is the mail lane's (lane id <agent>.mail.<n>)
-      if (name === 'mailbox_card' && !/\.mail\.\d+$/.test(String(b.lane ?? ''))) { sendJson(res, 200, { text: 'mailbox_card is the mail lane\'s', isError: true }); return true }
-      sendJson(res, 200, await D.mailTool(name, (b.args ?? {}) as Record<string, unknown>, String(b.lane ?? 'lane'), b.before)); return true
+      await handleLaneMailTool(req, res, D.mailTool)
+      return true
     }
     // M1 transport: the tg daemon offers an item that came in by mesh; it goes out through this daemon's MCP stream of the main process (pid)
     if (p === '/lanes/offer' && req.method === 'POST') {
