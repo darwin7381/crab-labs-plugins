@@ -2500,6 +2500,21 @@ export class OnsenActions {
     })
     return h
   }
+  /** A press may reach the connector while the create response is still in flight.
+   * Only creations already pending can own that ID. Resume on the exact ID or when
+   * all candidates have settled. Each request has the usual bounded retries. */
+  async waitForCreation(id: string): Promise<void> {
+    if (this.byId.has(id)) return
+    const pending = [...this.byKey.values()].filter(h => h.id == null && h.state === 'pending')
+    if (!pending.length) return
+    await new Promise<void>(resolve => {
+      let left = pending.length
+      for (const h of pending) void h.tail.then(() => {
+        if (h.id === id || --left === 0) resolve()
+      })
+    })
+  }
+
   /** the handle of an Action this process did not make (a control item, an ask kept on disk): the one it has, else a new one at that version */
   adopt(id: string, version: number, key?: string): ActionHandle {
     const had = this.byId.get(id) ?? (key ? this.byKey.get(key) : undefined)

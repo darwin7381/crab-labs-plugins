@@ -32,6 +32,7 @@ const actions = new Map<string, any>()
 const mode = { actions: 'ok' as 'ok' | 'down' | 'slow' }
 type MItem = { recipient: string; seq: number; sender: string; kind: string; payload: any; dedupe: string | null; acked: boolean }
 const inbox = { items: [] as MItem[], last: new Map<string, number>() }
+let holdCreateResponse: Promise<void> | null = null
 let nextAction = 100
 const err = (status: number, code: string, message: string) => Response.json({ error: { code, message, retryable: false } }, { status })
 function put(recipient: string, sender: string, kind: string, payload: any, dedupe: string | null): number {
@@ -60,7 +61,9 @@ function startOnsen(): void {
         const a = { id, version: 1, requested_by: caller, state: body.state ?? 'open', resolved_by: body.resolved_by ?? null, selected_option_id: body.selected_option_id ?? null,
           applied_at: body.state === 'resolved' ? now : null, ...body }
         actions.set(id, a)
-        return Response.json({ data: a }, { status: 201 })
+        const response = Response.json({ data: a }, { status: 201 })
+        if (holdCreateResponse) await holdCreateResponse
+        return response
       }
       const m = /^\/v1\/actions\/(\d+)(?:\/(\w+))?$/.exec(path)
       const a = m ? actions.get(m[1]!) : null
@@ -248,12 +251,22 @@ test('pressed in Telegram: Claude Code is answered; the Action is resolved by th
 
 test('pressed in Onsen: Claude Code is answered, the Action applied, every copy edited ending 「從 Onsen 按的」; the same control again presses nothing', async () => {
   const s = await session(tg.port, tok)
-  await ask(s, 'defgh', 'Bash', 'rm -rf build')
-  expect(await until(() => !!created('Bash：rm -rf build') && permSends('Bash').length === 4)).toBe(true)
-  const id = idOf('Bash：rm -rf build')
-  const e0 = api.of('editMessageText').length
-  const c = pressInOnsen(id, 'deny')
-  expect((await control(c)).status).toBe(202)
+  // Onsen has committed the Action. Deliver its control before the HTTP response
+  // gives this daemon the ID. The control must still match only this prompt.
+  let release!: () => void
+  holdCreateResponse = new Promise<void>(resolve => { release = resolve })
+  let id: string, e0: number, c: ReturnType<typeof pressInOnsen>
+  try {
+    await ask(s, 'defgh', 'Bash', 'rm -rf build')
+    expect(await until(() => !!created('Bash：rm -rf build') && permSends('Bash').length === 4)).toBe(true)
+    id = idOf('Bash：rm -rf build')
+    e0 = api.of('editMessageText').length
+    c = pressInOnsen(id, 'deny')
+    expect((await control(c)).status).toBe(202)
+  } finally {
+    holdCreateResponse = null
+    release()
+  }
   expect(await until(() => s.perms.length === 1)).toBe(true)
   expect(s.perms[0]).toEqual({ request_id: 'defgh', behavior: 'deny' })
   expect(await until(() => of(id, 'applied').length === 1)).toBe(true)

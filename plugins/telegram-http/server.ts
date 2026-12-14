@@ -2102,6 +2102,7 @@ function promptOf(h: Onsen.ActionHandle | null | undefined): PermPrompt | undefi
 async function applyActionControl(c: Onsen.ActionControl, taken = false, destination?: string | null, hooks?: ReturnType<typeof watchItemSwitch>): Promise<boolean> {
   const acts = onsenActions
   if (!acts) return false
+  await acts.waitForCreation(c.action_id)
   const p = [...permPrompts.values()].find(x => x.action?.id === c.action_id)
   const h = acts.adopt(c.action_id, c.version)
   if (p) return applyPermissionControl(p, h, c)
