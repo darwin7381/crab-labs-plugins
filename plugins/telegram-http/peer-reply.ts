@@ -8,9 +8,11 @@ export const replyReason: Record<Exclude<PeerReply, 'none'>, string> = {
 /** A receipt can precede the actual answer. Match the whole message so a price,
  * time or result after the acknowledgement still settles the request. */
 export function shortAcknowledgement(text: string): boolean {
-  const words = text.normalize('NFKC').replace(/[\s\p{P}\uFE0F\p{Emoji_Modifier}]/gu, '')
+  // NFKC folds ～ to ~, a symbol outside the punctuation category.
+  const words = text.normalize('NFKC').replace(/[\s~\p{P}\uFE0F\p{Emoji_Modifier}]/gu, '')
   if (!words || [...words].length > 12) return false
-  return /^(?:已?收到了?|收訖|好[的喔哦啊呀]?|了解了?|瞭解了?|知道了|明白了?|謝謝你?|多謝|感謝你?|ok(?:ay)?|ack(?:nowledged)?|gotit|noted|thanks|thankyou|thx|[👍👌🙏🫡✅])+(?:(?:晚點|稍後)(?:給你|回你|回覆))?$/iu.test(words)
+  const receipt = words.replace(/我?(?:(?:晚點|稍後)(?:再?(?:給你|回你|回覆你?))?|稍等|處理中|看一下)$/u, '')
+  return /^(?:已?收到了?|收訖|好[的喔哦啊呀]?|了解了?|瞭解了?|知道了|明白了?|謝謝你?|多謝|感謝你?|ok(?:ay)?|ack(?:nowledged)?|gotit|noted|onit|willdo|roger|thanks|thankyou|thx|[👍👌🙏🫡✅])+$/iu.test(receipt)
 }
 
 /** Look for an instruction about this message, outside quoted material. */

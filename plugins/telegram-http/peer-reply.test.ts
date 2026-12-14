@@ -8,6 +8,14 @@ test('acknowledgements must fit the whole short message, including after punctua
     expect(shortAcknowledgement(text), text).toBe(false)
 })
 
+test('receipts and promises to answer later leave the request open only when they stand alone', () => {
+  for (const text of ['收到～', '收到！稍後回覆你', '收到，晚點回你', '收到，我晚點回你', '了解，稍等', '收到，處理中',
+    '好，我看一下', 'on it', 'Will do!', 'Roger.', 'OK, on it', 'Got it, will do'])
+    expect(shortAcknowledgement(text), text).toBe(true)
+  for (const text of ['收到～價格 1200', '收到，我晚點回你，已上傳', '好，我看一下，沒問題', 'on it, ETA 5pm', 'will do 1200', 'Roger says yes'])
+    expect(shortAcknowledgement(text), text).toBe(false)
+})
+
 test('only the sender’s own unconditional instruction waives a reply', () => {
   expect(asksForNoReply('補上附件，不用回這一則。')).toBe(true)
   expect(asksForNoReply('如果退件，不用回。')).toBe(false)
