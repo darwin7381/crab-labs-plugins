@@ -592,7 +592,11 @@ function holdClosed(id: string, items: { row: Row; text: string }[]): void {
     // Private notices never go to the ledger, its mirror, or another session's message tool.
     if (row.target === PRIVATE_MAIN_TARGET || row.watch_result) {
       const file = `${id}-${i}.txt`
-      writeFileSync(join(LANES_DIR, file), text, { mode: 0o600, flag: 'wx' })
+      try { writeFileSync(join(LANES_DIR, file), text, { mode: 0o600, flag: 'wx' }) }
+      catch (err) {
+        D.log('warn', `lanes: could not save private handoff ${file}: ${err}`)
+        return `${heading}（主線專用，全文未能儲存）`
+      }
       return `${heading}（主線專用，全文見 .lanes/${file}）`
     }
     return `${heading}\n${text}`

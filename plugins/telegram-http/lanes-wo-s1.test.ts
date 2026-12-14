@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { createMain } from './lanes-main.ts'
+import { createMain, PRIVATE_MAIN_TARGET } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
 import { ItemReceiver, type ClaimStore } from './onsen-receive.ts'
 import type { TakeMode } from './onsen-take.ts'
@@ -123,6 +123,25 @@ test('WO-S1 a successful peer answer finishes the only item without waking the n
   expect(next.additionalContext).toContain('略過 1 則')
   expect(next.additionalContext).toContain('message("88")')
   await hook('SessionEnd')
+})
+
+test('WO-S2 a failed private file write keeps the handoff open without exposing the body or aborting SessionEnd', async () => {
+  await hook('SessionStart', '', { source: 'startup' })
+  const id = add({ chat_id: '1', message_id: '601' }), event = J.get('msg', id)!.event
+  const handoff = 'ho-cut-' + id, file = join(dir, handoff + '-0.txt')
+  M.supplyPrivateNotice(event, 'private notice contents')
+  J.write('msg', id, 'queued', { target: PRIVATE_MAIN_TARGET, cuts: 1 })
+  await hook('UserPromptSubmit', 'private', { dids: [id] })
+  await hook('PreToolUse', 'private', { tool_name: 'Read' })
+  writeFileSync(file, 'existing')
+  await hook('SessionEnd')
+  expect(M.currentGen()).toBeFalsy()
+  expect(L.__events().get(handoff)?.state).toBe('open')
+  expect(readFileSync(file, 'utf8')).toBe('existing')
+  const ledger = readFileSync(join(dir, 'ledger.jsonl'), 'utf8')
+  expect(ledger).toContain(handoff)
+  expect(ledger).not.toContain('private notice contents')
+  expect(ledger).not.toContain(handoff + '-0.txt')
 })
 
 test('WO-S1 a daemon reload preserves both the one-time notice and the retry for an unrelated tool call', async () => {
