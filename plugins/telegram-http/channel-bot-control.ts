@@ -34,7 +34,7 @@ import {
 } from 'node:fs'
 import { basename, join } from 'node:path'
 import { holdMainOffers, mainSessionId, markDeliberateRestart } from './lanes.ts'
-import { osProcStart, pidAlive } from './onsen-status.ts'
+import { osProcStart, pidAlive, psProcStartUTC } from './onsen-status.ts'
 import { homedir } from 'node:os'
 import { spawn, spawnSync } from 'node:child_process'
 import { writeJsonAtomic } from './atomic-json.ts'
@@ -348,9 +348,9 @@ function launchedModel(pid: number): string | null {
   return /\s--model[ =](\S+)/.exec(ps.stdout ?? '')?.[1] ?? null
 }
 
-/** When a main process was started (ms), from ps. LC_ALL=C: lstart is then "Tue Dec  1 21:29:28 2026", local time. */
-export function launchedAt(pid: number): number | null {
-  if (process.platform === 'linux') {
+/** When a main process was started (ms). */
+export function launchedAt(pid: number, platform: string = process.platform): number | null {
+  if (platform === 'linux') {
     // /proc, no process started for it: the children view asks this on the daemon's status tick for each new main, and `ps` took about 100 ms
     // on a loaded box, which showed as one late heartbeat (1,104 ms where the beat is 1,000). Field 22 of stat is the start in clock ticks
     // (100 a second) since boot; btime is the boot second.
@@ -361,8 +361,11 @@ export function launchedAt(pid: number): number | null {
       if (Number.isFinite(ticks) && ticks >= 0 && Number.isFinite(boot) && boot > 0) return Math.round((boot + ticks / 100) * 1000)
     } catch { /* the process is gone, or no /proc: ps answers */ }
   }
-  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C' } })
-  const at = Date.parse((ps.stdout ?? '').trim().replace(/\s+/g, ' '))
+  // ps and the JS runtime can have different local zones (e.g. bun test).
+  // Use the same UTC boundary as the registry's process identity check.
+  const start = psProcStartUTC(pid)
+  if (!start) return null
+  const at = Date.parse(start.replace(/\s+/g, ' ') + ' UTC')
   return Number.isFinite(at) ? at : null
 }
 

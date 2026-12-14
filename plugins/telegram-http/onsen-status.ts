@@ -1010,6 +1010,11 @@ export function osProcStart(pid: number): string | null {
       return /^\d+$/.test(v) ? v : null
     } catch { return null }
   }
+  return psProcStartUTC(pid)
+}
+
+/** C-locale lstart in UTC, independent of both the machine and JS time zones. */
+export function psProcStartUTC(pid: number): string | null {
   try {
     const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 3_000, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' }, stdio: ['ignore', 'pipe', 'ignore'] })
     const out = String(r.stdout ?? '').trim()
