@@ -297,6 +297,12 @@ export function createMain(E: MainEnv) {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
     lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear(); seenPrompts.clear()
     const live = J().rows('main', r => r.state !== 'gone')
+    // A pre-p1 wall requeued even answered riders, overwriting 'interrupted' with stop_failure.
+    // Retire those and any remaining process/session holds before the first pump.
+    for (const r of items(r => r.state === 'queued' && answeredBeforeCut(r)
+      && (r.cut_by === 'gen_end' || r.cut_by === 'session_start' || r.cuts || r.wall_blocked || accountFailure(r.reason)))) {
+      closeAnswered(r)
+    }
     // Retire the old local offer before a fresh Core claim can enter the queue.
     const receiver = E.itemReceiver?.()
     if (receiver) for (const r of items(r => ['queued', 'offered', 'bound'].includes(r.state) && r.onsen_items?.length)) {
@@ -1009,6 +1015,14 @@ export function createMain(E: MainEnv) {
     J().write('msg', r.id, 'queued', { reason: 'interrupted', gen: null, prompt_id: null, via_pull: null,
       cut_at: new Date().toISOString(), cut_by: by, output_by: output, cuts })
   }
+  // Only holdCut writes output_by on a live item. It survives offer/bind and belongs
+  // to an earlier turn, unlike outputOf, which describes the current attempt.
+  function answeredBeforeCut(r: Row): boolean {
+    return !r.onsen_items && !!r.output_by && !!r.cut_at
+  }
+  function closeAnswered(r: Row): void {
+    closeItem(r, { reason: 'answered_before_cut', gen: null })
+  }
   function finish(pred: (r: Row) => boolean, how: Record<string, unknown> = {}): Row[] {
     const rs = items(r => r.state === 'bound' && pred(r))
     for (const r of rs) closeItem(r, how)
@@ -1118,6 +1132,7 @@ export function createMain(E: MainEnv) {
     const parked: Row[] = [], closed: Row[] = [], held: Row[] = []
     for (const r of rs) {
       if (endClaim(r, g, 'error')) continue
+      if (r.state === 'bound' && answeredBeforeCut(r)) { closeAnswered(r); continue }
       const back = { gen: null, prompt_id: null, via_pull: null }
       if (r.state !== 'bound') { J().write('msg', r.id, 'queued', { reason: `stop_failure:${err}`, ...back }); continue }
       const out = outputOf(g, r)
@@ -1523,6 +1538,7 @@ export function createMain(E: MainEnv) {
             endClaim(r, g, r.keeper_probe ? 'usage_limit_probe' : 'usage_limit', { retry_after: wall?.resets_at ?? null })
             continue
           }
+          if (r.state === 'bound' && answeredBeforeCut(r)) { closeAnswered(r); continue }
           const output = r.state === 'bound' && r.kind !== 'digest' ? outputOf(g, r) : null
           if (hasOutput(output)) {
             holdCut(r, reason, outputBy(output))
@@ -1534,7 +1550,7 @@ export function createMain(E: MainEnv) {
           J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, waited: 'wall', wall_gen: g.id,
             ...(refused ? { wall_blocked: p || r.id } : {}) })
         }
-        try { E.wallCut?.(back) } catch (e) { E.log('warn', `lanes-main: wallCut: ${e}`) }   // 1.59.37: before settleBatch can meet the batch these items carried
+        try { E.wallCut?.(back.filter(r => r.reason !== 'answered_before_cut')) } catch (e) { E.log('warn', `lanes-main: wallCut: ${e}`) }   // 1.59.37: before settleBatch can meet the batch these items carried
         if (p) outputs.delete(p)
         const cur = J().get('main', g.id)!
         const first = !cur.wall_since

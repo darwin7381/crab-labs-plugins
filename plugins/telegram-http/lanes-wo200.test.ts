@@ -55,7 +55,7 @@ function daemon(age = 300_000, m2: 'idle' | 'walled' | 'offline' = 'walled', thr
   const flush = async () => { await Bun.sleep(0); await main.pump(); await Bun.sleep(0) }
   const hook = (event: string, prompt_id: string, other: object = {}) => main.mainEvent({ event, prompt_id, session_id: sid, pid: 123, ...other })
   const clear = () => { wall.walled = false; wall.clearedMs = Date.now(); main.statusChanged(wall.clearedMs) }
-  return { env, journal, main, add, wall, offers, texts, notices, requests, logs, threadEvents, calls, client, hook, clear, flush }
+  return { env, journal, main, add, wall, offers, texts, notices, requests, logs, threadEvents, calls, client, tap, hook, clear, flush }
 }
 
 test('WO-200 (a) human probes an old wall immediately', async () => {
@@ -852,4 +852,71 @@ test('WO-209 a silent open turn keeps its in-memory stuck episode', async () => 
   main.initMain()
   await main.mainEvent({ event: 'PreToolUse', pid: 123, session_id: sid, prompt_id: 'silent', tool_name: 'Read' })
   expect(d.notices).toEqual(['main-stuck'])
+})
+
+test('TG 9676: a resumed turn hits a wall with 40 answered riders and a fresh message', async () => {
+  const d = liveMain()
+  d.calls.set('42442', 'accepted')
+  const old = [d.add('peer', '42442', true), ...Array.from({ length: 38 }, (_, i) => d.add('joey', String(12506 + i), true))]
+  old.push(d.add('joey', '12603'))
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'work', { dids: old })
+  await d.hook('PreToolUse', 'work', { tool_name: 'Bash' })
+  setSystemTime(T + 3 * 3600_000)
+  d.env.pidAlive = pid => pid !== 123
+  await d.main.tick()
+  for (const id of old) expect(d.journal.get('msg', id)).toMatchObject({ state: 'queued', cut_by: 'gen_end', output_by: 'hook:PreToolUse' })
+
+  const fresh = d.add('joey', '12604')
+  await d.hook('SessionStart', '', { pid: 124, source: 'resume' })
+  await d.flush()
+  expect(d.offers.at(-1)).toEqual([fresh, ...old])
+  await d.hook('UserPromptSubmit', 'resume', { pid: 124, dids: d.offers.at(-1) })
+  await d.hook('StopFailure', 'resume', { pid: 124, error: 'rate_limit' })
+  await d.client.syncNow(true)
+  expect(d.requests.filter(r => r.method === 'PUT').map(r => r.path)).toEqual(['/v1/messages/12604/receipt'])
+  expect(d.tap.lastTurn()).toMatchObject({ id: 'resume', outcome: 'failed' })
+  for (const id of old) expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'answered_before_cut' })
+  expect(d.journal.get('msg', fresh)).toMatchObject({ state: 'queued', wall_blocked: 'resume' })
+  expect(d.notices).toEqual(['main-wall-up'])
+  setSystemTime(Date.now() + 60_000)
+  d.clear(); await d.flush()
+  expect(d.offers.slice(2)).toEqual([[fresh]])
+})
+
+test('TG 9676: a failed second delivery closes the held item even on a non-account error', async () => {
+  const d = liveMain(), id = d.add('joey', '100')
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'first', { dids: [id] })
+  await d.hook('PreToolUse', 'first', { tool_name: 'Read' })
+  await d.hook('SessionEnd', '')
+  await d.hook('SessionStart', '', { pid: 124 })
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'second', { pid: 124, dids: [id] })
+  await d.hook('StopFailure', 'second', { pid: 124, error: 'server_error' })
+  expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'answered_before_cut' })
+  expect(d.notices).toEqual([])
+})
+
+test('TG 9676: upgrade retires answered cuts waiting in the old wall queue, preserving unread refusals', async () => {
+  const d = daemon()
+  const wall = { reason: 'stop_failure:rate_limit', wall_gen: '123', waited: 'wall' }
+  const cut = { cut_at: new Date(T - 3600_000).toISOString(), cut_by: 'gen_end', output_by: 'transcript', cuts: 1 }
+  const msg = { kind: 'joey', via: 'tg', notif: { params: { content: 'message' } } }
+  d.journal.write('msg', 'old', 'queued', { ...msg, ...cut, reason: 'interrupted' })
+  d.journal.write('msg', 'old', 'bound', { gen: '123', prompt_id: 'resume' })
+  d.journal.write('msg', 'old', 'queued', { ...wall, gen: null, prompt_id: null, wall_blocked: 'resume' })
+  d.journal.write('msg', 'mesh', 'queued', { ...msg, kind: 'peer', ...cut, ...wall })
+  d.journal.write('msg', 'held', 'queued', { ...msg, ...cut, reason: 'interrupted' })
+  d.journal.write('msg', 'fresh', 'queued', { ...msg, ...wall, wall_blocked: 'resume' })
+  const journal = new Journal(d.journal.path, () => Date.now())
+  journal.load()
+  const main = createMain({ ...d.env, journal })
+  main.initMain()
+  for (const id of ['old', 'mesh', 'held']) expect(journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'answered_before_cut' })
+  expect(d.notices).toEqual([])
+  d.wall.walled = false
+  d.wall.clearedMs = Date.now()
+  await main.pump()
+  expect(d.offers).toEqual([['fresh']])
 })

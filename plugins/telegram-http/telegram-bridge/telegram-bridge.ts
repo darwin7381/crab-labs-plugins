@@ -135,6 +135,7 @@ export class Bridge {
   readonly two: StageTwo
   readonly agents = new Map<string, Agent>()
   readonly pollers = new Map<string, Poller>()
+  private readonly cleaned = new WeakSet<Agent>()
   private readonly startupMemberships = new Map<string, Promise<void>>()
   private readonly unknownChatEndpoints = new Set<string>()
   /** client_meta left out until (an Onsen before 0.35.4 refuses it; shared by every poller) */
@@ -364,11 +365,18 @@ export class Bridge {
     } else if (r) {
       this.log('warn', `endpoints: HTTP ${r.status || 'no credential in ' + this.cfg.credentialFile} ${errCode(r)} ${errSaid(r)}; the bots Onsen took before keep going, new ones wait`.trim(), `endpoints ${r.status}`)
     }
+    const cleanup: Promise<void>[] = []
     for (const a of this.agents.values()) {
       const run = a.accepted && a.state === 'ok' && !!a.username
-      if (run) this.ensurePoller(a)
-      else if (this.pollers.has(a.member)) { await this.pollers.get(a.member)!.stop(); this.pollers.delete(a.member); this.log('info', `${a.member}: not polled (${a.state}${a.holder ? `, held by ${a.holder}` : ''})`) }
+      if (run) {
+        this.ensurePoller(a)
+        if (!this.cleaned.has(a)) {
+          this.cleaned.add(a)
+          cleanup.push(this.drawer.cleanupBlocked(a))
+        }
+      } else if (this.pollers.has(a.member)) { await this.pollers.get(a.member)!.stop(); this.pollers.delete(a.member); this.log('info', `${a.member}: not polled (${a.state}${a.holder ? `, held by ${a.holder}` : ''})`) }
     }
+    await Promise.all(cleanup)
   }
   private markConflict(m: string, holder: string | null): void {
     const a = this.agents.get(m)

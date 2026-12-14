@@ -422,6 +422,9 @@ export class Poller {
     const recordedGroup = isGroup(m.chat) && (ans.status < 300 || (duplicate && data.message_id != null))
     if (recordedGroup) this.d.state.rememberGroup(this.a.member, chat)
     if (duplicate) this.a.stats.duplicates++; else this.a.stats.written++
+    const person = this.d.state.rememberInbound(`${this.a.member}:${chat}:${m.message_id}`, this.now())
+    if (m.date > 0) person.sentAt = m.date * 1000
+    if (data?.message_id != null) person.messageId = String(data.message_id)
     this.a.pending.inbound({ chat, client_msg_id: String(m.message_id), sent_at: new Date((m.date ?? 0) * 1000).toISOString(), kind: e.cache.body?.kind ?? 'text' } as any)
     if (e.cache.sorry) this.d.log('info', `${this.a.member}: tg:${m.message_id} in chat ${chat} handed over after the Onsen-down sentence`)
     if (isGroup(m.chat)) {
