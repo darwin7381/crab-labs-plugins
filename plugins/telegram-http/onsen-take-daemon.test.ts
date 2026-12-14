@@ -1,5 +1,6 @@
 import { connectorId } from './onsen-take.ts'
 import { OnsenClient } from './onsen-client.ts'
+import { PeerResultHandoff } from './peer-results.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'crypto'
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs'
@@ -176,6 +177,28 @@ test('watch_keep on a take member binds one local result to the main without sen
   expect(JSON.stringify(d.f.calls)).not.toContain('private-watch-tail')
   expect(notices()).toHaveLength(1)
 }, 25000)
+
+test('a guarded outbox refusal reaches the sending main once with the newer messages', async () => {
+  const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => Response.json({ member: 'adam', pending: [] }) })
+  clean.push(async () => { await inbox.stop(true) })
+  const { d, offers, hook } = await connectedMain(root => ({ LANES_INBOX_PORT: String(inbox.port), MCP_TOKEN_DIR: join(root, 'tok') }))
+  const at = new Date().toISOString()
+  d.f.newerFrom.push({ id: 'cm52', at, preview: 'wait for the reviewer' }, { id: 'cm53', at, preview: 'release cancelled' })
+  new PeerResultHandoff(join(d.root, 'onsen-peer-results', 'adam')).put({ to: 'eve', ref: '712', at,
+    dedupe: 'call:guarded', payload: { text: 'go' }, facts: { if_no_newer_from: 'cm51' } })
+  const notices = () => offers.filter(n => n.meta.kind === 'peer_delivery_failed')
+  await waitFor(() => notices().length > 0, 12000)
+  expect(notices()[0].content).toMatch(/eve.*712.*未送出/)
+  expect(notices()[0].content).toContain('wait for the reviewer')
+  expect(notices()[0].content).toContain('release cancelled')
+  await hook('UserPromptSubmit', { dids: notices()[0].meta.did.split(',') })
+  await hook('Stop', { phase: 'final' })
+  const scheduled = join(d.state, 'onsen', 'scheduled-results.json')
+  await waitFor(() => !readFileSync(scheduled, 'utf8').includes('peerNotice'), 12000)
+  expect(d.f.calls.filter(req => req.path === '/send')).toHaveLength(1)
+  expect(notices()).toHaveLength(1)
+  expect(JSON.stringify(d.journal())).not.toContain('release cancelled')
+}, 30000)
 
 test('open-work Stop keeps the take Item owed in the same check', async () => {
   const { d, sid, hook, offers } = await connectedMain(() => ({ LANES_OPEN_WORK_STOP: 'adam' }))

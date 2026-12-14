@@ -67,6 +67,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
   const calls: Array<{ method: string; path: string; query: URLSearchParams; body: any; key: string | null }> = []
   const issued = new Set<string>(), reports = new Set<string>()
   const refusals = new Map<string, number[]>()
+  const newerFrom: Array<{ id: string; at: string; preview: string }> = []
   const history: ItemReport[] = [], waiters = new Set<() => void>()
   let modeCode: string | undefined
   let mode = 200, unavailable = false, holdReports = false, delayTake = 0, observedAt = 0
@@ -130,6 +131,8 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
     if (actionPort && path.startsWith('/v1/actions')) return fetch(`http://127.0.0.1:${actionPort}${url.pathname}${url.search}`, {
       method: req.method, headers: req.headers, ...(req.method !== 'GET' ? { body: JSON.stringify(b) } : {}) })
     if (unavailable || holdReports && path.endsWith('/report')) return error(503, 'service_unavailable')
+    if (path === '/send' && b.if_no_newer_from && newerFrom.length)
+      return Response.json({ detail: { code: 'newer_from', newer_from: newerFrom } }, { status: 409 })
     const refused = refusals.get(path)?.shift()
     if (refused) return error(refused, 'fixture_refusal')
     expire()
@@ -365,7 +368,7 @@ export function fakeItems(member = 'adam', actionPort?: number, clock?: () => nu
   } })
   let server = listen(0)
   const port = server.port!
-  return { base: 'http://127.0.0.1:' + port, reopen() { server = listen(port) }, mail, refusals, rows, members, conversations, aliases, contextAtTake, calls, scheduleCalls, resultStatuses, callLookups, history, add, change, now: () => now,
+  return { base: 'http://127.0.0.1:' + port, reopen() { server = listen(port) }, mail, refusals, newerFrom, rows, members, conversations, aliases, contextAtTake, calls, scheduleCalls, resultStatuses, callLookups, history, add, change, now: () => now,
     advance(ms: number) {
       now += ms; skew += ms; expire()
       // The S4 promise_due notice to the waiter of a self row whose deadline passed while it was still open.
