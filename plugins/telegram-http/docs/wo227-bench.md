@@ -1,29 +1,29 @@
 # WO-227 delivery bench for Chiron
 
-## 1.59.57 pre-release replay on 2026-12-14 UTC
+## 1.59.58 replay on 2026-12-14 UTC
 
-All nine sequences passed with Bun 1.4.2, the connector code at `399f7f7`, fleet-core 0.45.0 at `d983314` and local PostgreSQL 17.6. The three decision scripts sent exactly `handoff_main({text: '#200000 Atlas 要排程'})`. On `e61c9ae` this work stayed queued past the 20-second wait. With the new default it arrived during the wait, without a deadline, an urgency field or any extra wording.
+All nine sequences passed on Bun 1.4.2 with connector runtime `7b7629e`, fleet-core `a2f90cf` (reports 0.45.0) and local PostgreSQL 17.6. The decision scripts kept the original `handoff_main({text: '#200000 Atlas 要排程'})` input. Omitted urgency selected `now` and the handoff reached the main within the 20-second wait.
 
-| Decision script | Pheme offers | Atlas offers | Response mail, Call and thread |
+| Script | Pheme offers | Atlas offers | Response mail, Call and thread |
 | --- | ---: | ---: | --- |
 | `decision_e2e` | 1 | 1 | Passed |
 | `decision_ask` | 1 | 1 | Passed |
 | `decision_mixed` | 1 | 1 | Passed |
 
-The table above counts notifications captured by the two main clients. The other six sequences each recorded one Pheme `main_wake` journal row.
+The table above counts notifications captured by the two main clients. The other six sequences each recorded **one Pheme `main_wake`** in the journal.
 
-| Sequence | Pheme wake (UTC) |
+| Sequence | Wake time (UTC) |
 | --- | --- |
-| Closed lane, three queued questions | 18:26:33.810 |
-| Open lane, three queued questions | 18:26:58.315 |
-| Closed lane, staggered questions | 18:27:26.750 |
-| Original take sequence | 18:27:57.603 |
-| Pull | 18:28:36.557 |
-| Explicitly urgent handoff | 18:28:54.455 |
+| Closed lane, three queued questions | 19:30:30.024 |
+| Open lane, three queued questions | 19:30:53.152 |
+| Closed lane, staggered questions | 19:31:21.016 |
+| Original take sequence | 19:31:51.644 |
+| Pull | 19:32:30.029 |
+| Explicitly urgent handoff | 19:32:47.192 |
 
-The urgent handoff reached the Joey report check and showed one wake in both watch windows. Each run left the listener list empty. See the [handoff bench](handoff-attention.md#replay) for the individual urgency cases and the 45-minute turn.
+The urgent handoff reached the Joey report check. Fleet status and both `watch` formats showed one wake in each window. Each run stopped PostgreSQL and left the listener list empty. The [handoff replay](handoff-attention.md#replay) compares 69 source events, including a single 40-minute tool call.
 
-## 1.59.57 replay on 2026-12-14
+## Earlier attention replay on 2026-12-14
 
 **One wake for all three questions** in each stopped-thread case. The replay used Bun 1.4.2, connector `a0dd9a6` and fleet-core 0.45.0 at `4dd7a4b`. Atlas and Pheme each ran local Telegram and inbox daemons with scripted MCP clients, the real Onsen app, and PostgreSQL. Times below are UTC from the main wake journal and delivery receipts.
 

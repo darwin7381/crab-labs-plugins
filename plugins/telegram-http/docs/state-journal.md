@@ -421,8 +421,8 @@ Joey's own messages to the main have no `due_at`.
 
 During a live main turn the connector checks queued handoffs locally in **both** modes. An urgent handoff uses the ordinary fallback.
 A `can_wait` handoff waits for Stop for up to 15 minutes from its original timestamp. If a tool is still running then, the sweep sends
-one `handoff-due` notice, even if the original idle fallback would be later. The queued handoff remains eligible for the next tool
-boundary. An offer, binding to a live turn or a reply covering that handoff prevents the notice. The notice leaves the Joey report due.
+one `handoff-due` notice. This applies even if the idle fallback would be later or a restored correction has no `due_at`.
+The queued handoff remains eligible for the next tool boundary. An offer, binding to a live turn or a reply covering that handoff prevents the notice. The notice leaves the Joey report due.
 
 In either mode, if final Stop completes a handoff delivery with an unpaid Joey line, the connector can mark the line `local_reminder` and set
 `due_at` one fallback interval ahead. It checks that the delivery is still done before sending. Failed sends keep the line owed for the next
