@@ -167,6 +167,18 @@ describe('drawing helpers', () => {
     expect(pinLine(main({ activity: 'idle', blockers: [{ reason: 'usage_limit', until: '2026-11-26T13:00:00Z' }] }), since, now)).toBe('🔴 撞上限，21:00 解除；每分鐘探測，通了自動放')
     expect(pinLine({ presence: 'offline', presence_reason: 'process_gone', sessions: [] }, since, now)).toMatch(/^⚫ 失連（\d\d:\d\d 起）：行程不在了$/)
     expect(statusView(main({ activity: 'stuck', turn: { started_at: '2026-11-26T11:40:00Z' } }), now)!.view.state).toBe('stuck')
+    // Joey TG 9386 (12-12): an idle main whose sub-agents or lanes are running is not drawn 閒置
+    const kids = { background: { agents: 2, agent_details: [{ description: '閘門移植', last_activity_at: '2026-11-26T11:59:00Z' }] } }
+    const t2 = new SinceTracker({ now: () => now })
+    expect(pinLine({ ...main({ activity: 'idle', blockers: [] }), ...kids }, t2, now)).toBe('🟡2️⃣ 子 agent 2 支在跑（20:00 起）· 子 agent：閘門移植（最後動作 19:59）')
+    const withLane = main({ activity: 'idle', blockers: [] }); withLane.sessions.push({ id: 'x.mail.1', kind: 'lane', activity: 'running' })
+    expect(pinLine(withLane, new SinceTracker({ now: () => now }), now)).toBe('🟡 分身 1 條在處理（20:00 起）')
+    expect(pinLine({ ...withLane, ...kids }, new SinceTracker({ now: () => now }), now)).toMatch(/^🟡2️⃣ 子 agent 2 支在跑、分身 1 條在處理（20:00 起）/)
+    // a walled main, a menu, a running main keep their own lines whatever runs beside them
+    expect(pinLine({ ...main({ activity: 'idle', blockers: [{ reason: 'usage_limit', until: '2026-11-26T13:00:00Z' }] }), ...kids }, new SinceTracker({ now: () => now }), now)).toMatch(/^🔴2️⃣ 撞上限/)
+    expect(pinLine({ ...main({ activity: 'paused', blockers: [{ reason: 'permission', menu_kind: 'permission' }] }), ...kids }, new SinceTracker({ now: () => now }), now)).toMatch(/^🟠2️⃣ 等你按/)
+    const idleLane = main({ activity: 'idle', blockers: [] }); idleLane.sessions.push({ id: 'x.reflex.1', kind: 'lane', activity: 'idle' })
+    expect(pinLine(idleLane, new SinceTracker({ now: () => now }), now)).toBe('🟢 閒置（19:50 起）')
   })
   test('a 409 names its member in any of its shapes', () => {
     expect(takenOf({ error: { code: 'endpoint_taken', message: '…', taken: [{ member: 'alpha', bridge: 'telegram-bridge-mbp' }] } }, ['alpha', 'beta'])).toEqual({ members: ['alpha'], holder: 'telegram-bridge-mbp' })   // Onsen 0.35.0
@@ -425,7 +437,7 @@ describe('the bridge, end to end against the fakes', () => {
       blocked_by: 'usage_limit', retry_after: '2026-12-03T15:00:00Z' })
     await until(() => lines().length === 1, 3000, 'the ⚠️ line')
     const l = lines()[0]
-    expect(l.text).toBe('⚠️ 被額度上限擋下，通了自動重送（重置 12/3 23:00）')
+    expect(l.text).toBe('⚠️ 送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送（重置 12/3 23:00）')
     expect(l.disable_notification).toBe(true)
     expect(l.reply_parameters?.message_id).toBe(7001)
     expect(tg.callsOf(t, 'setMessageReaction').length).toBe(r0)
@@ -438,7 +450,7 @@ describe('the bridge, end to end against the fakes', () => {
     await until(() => tg.callsOf(t, 'deleteMessage').some(p => Number(p.message_id) === sent.message_id), 3000, 'the line deleted')
     onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b2', client_msg_id: '7002', state: 'blocked', blocked_by: 'usage_limit' })
     await until(() => lines().length === 2, 3000, 'a second message: its own line')
-    expect(lines()[1].text).toBe('⚠️ 被額度上限擋下，通了自動重送')
+    expect(lines()[1].text).toBe('⚠️ 送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送')
     const second = tg.sentTo(t, chat).filter(x => String(x.text ?? '').startsWith('⚠️'))[1]!
     tg.fail.set('deleteMessage', { code: 500, description: 'Internal Server Error', times: 1 })
     onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b2', client_msg_id: '7002', state: 'turn_end' })
