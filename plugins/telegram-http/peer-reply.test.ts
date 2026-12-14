@@ -22,10 +22,10 @@ test('read the actual mail ask alongside the delivered result', () => {
 })
 
 test('punctuation is not a question and an answer may still ask us to act', () => {
-  for (const text of ['成本為 36 (?)', '原文「有貨嗎？」價格 36', 'URL https://example.org?a=1', '欄位 `x ?? y`', '原欄位為？']) {
+  for (const text of ['成本為 36 (?)', '原文「有貨嗎？」價格 36', 'URL https://example.org?a=1', '欄位 `x ?? y`', '原欄位為？', '你請我查的申請編號是 B33。', '請求結果為 200。']) {
     expect(peerReply(text, { answer: true }), text).toBe('none')
   }
-  for (const text of ['價格多少？', '你同意嗎', 'Can you confirm?', 'Which one?', '是否可下單']) {
+  for (const text of ['價格多少？', '你同意嗎', 'Can you confirm?', 'Which one?', 'Price is 42. Proceed?', '是否可下單', '能不能加一份', '交付之後如何處理？']) {
     expect(peerReply(text, { answer: true }), text).toBe('question')
   }
   for (const text of ['請主線核准', '需要你批准', 'Please approve', 'Your decision is needed']) {

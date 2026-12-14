@@ -183,6 +183,8 @@ test('a verified answer to our request creates no peer debt, a new request or a 
     ['價格 43.2。「能否降價？」是原問題。', { answers_call: '551' }, false],
     ['43.2。備註欄是 ?。', { thread }, false],
     ['價格 43.2。', { line: 'mail', reply_to_id: '9871' }, false],
+    ['價格 43.2。', { line: 'call', reply_to_id: 'mail-9871' }, false],
+    ['價格 43.2。核准嗎？', { line: 'call', reply_to_id: 'mail-9871' }, true],
     ['43.2', { line: 'mail', refs: { conversation: '9871' } }, false],
     ['43.2。可以下單嗎？', { thread }, true],
     ['43.2。請你批准。', { reply_to_id: '9870' }, true],

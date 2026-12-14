@@ -1963,15 +1963,16 @@ function answersOurRequest(ev: InEvent): boolean {
   const ref = ev.reply_to_id ?? ev.meta?.reply_to_id
   const conversation = ev.refs?.conversation ?? ev.onsen_items?.[0]?.conversation
   if (ev.answers_call || ev.mail_call || ref) {
+    const mail = ref?.startsWith('mail-') || peerMail(ev) && !/^(mesh-|call:)/.test(ref ?? '')
     const key = ev.answers_call ? outboundKey('call:' + ev.answers_call) : ev.mail_call ??
-      (peerMail(ev) && !/^(mesh-|call:)/.test(ref ?? '') ? 'mail-' + ref?.replace(/^mail-/, '') : outboundKey(ref))
+      (mail ? 'mail-' + ref?.replace(/^mail-/, '') : outboundKey(ref))
     return !!key && ours(S.outbound[key])
   }
   if (conversation) {
     const key = /^(mesh-|call:)/.test(conversation) ? outboundKey(conversation) : 'mail-' + conversation.replace(/^mail-/, '')
     if (key && ours(S.outbound[key])) return true
   }
-  const thread = ev.thread ?? ev.tkey?.thread
+  const thread = ev.thread ?? ev.tkey?.thread ?? ev.refs?.thread
   return !!thread && Object.values(S.outbound).some(o => o.thread === thread && ours(o))
 }
 
@@ -8381,9 +8382,11 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       const ticket = incoming?.refs?.ticket
       const attention = handoffPlan(a, {
         peer: incoming?.mail_from || event?.from || D.agent,
-        key: ticket ? 'ticket:' + ticket : mail ? 'mail:' + mail : incoming?.refs?.incident || event?.thread || lane.thread || tok.evId,
+        key: ticket ? 'ticket:' + ticket : mail ? 'mail:' + mail : incoming?.refs?.incident ||
+          incoming?.incident_key || event?.thread || incoming?.refs?.thread || lane.thread || ref?.onsen_item_id || tok.evId,
         source: [incoming?.item_kind || ref?.kind || tok.trigger, lane.id].filter(Boolean).join(' '),
-        deadline: incoming?.deadline ?? event?.body_deadline ?? ref?.deadline,
+        // A letter's computed read-by time is already satisfied by the lane reading it.
+        deadline: incoming?.deadline ?? event?.body_deadline ?? (ref?.kind === 'mail' ? undefined : ref?.deadline),
       })
       // Reassignment releases the claim. Check the run before handing it over, including a retried correction.
       const hasCall = runEventIds(tok).some(id => callOfEvent(id) || events.get(id)?.call_id)
