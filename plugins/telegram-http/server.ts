@@ -4003,7 +4003,7 @@ async function dispatchInbound(chat_id: string, notification: { method: string; 
     }
     return
   }
-  // 002: the router decides (quoted lane message → that lane; worker topic → that worker;
+  // 002: the router decides (quoted lane message → main; other worker topic messages → that worker;
   // everything else → the registered main only). Never a broadcast.
   if (Lanes.LANES_ON) {
     const p = notification.params as { content?: string; meta?: Record<string, string> }
@@ -4759,8 +4759,8 @@ function receivedWatchNotices(pending: WatchNotice[]): Set<string> {
   return confirmed
 }
 
-async function deliverWatchNotice({ id, text, offer }: WatchNotice, recordOffer: RecordOffer): Promise<boolean> {
-  if (Lanes.LANES_ON) return Lanes.deliverWatchNotice(id, text)
+async function deliverWatchNotice({ id, text, offer, deadline }: WatchNotice, recordOffer: RecordOffer): Promise<boolean> {
+  if (Lanes.LANES_ON) return Lanes.deliverWatchNotice(id, text, deadline)
   const at = Date.now()
   if (offer && at - offer.at < RECEIPT_GRACE_MS) return false
   for (const s of activeServers) {

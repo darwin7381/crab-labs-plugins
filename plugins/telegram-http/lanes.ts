@@ -432,6 +432,7 @@ function mainEnv() {
     callId: (event: string) => callOfEvent(event)?.id ?? events?.get(event)?.call_id,
     checkCall: D.checkWaitingCall && ((id: string, why: CallWait, r: Row) => D.checkWaitingCall!(id, why, eventThreads.get(String(r.event)) ?? events?.get(String(r.event))?.thread ?? undefined)),
     done: itemDone,
+    holdClosed,
     undone: itemUndone,
     tellJoey: (text: string, rule: string, evs: string[] = []) => {
       if (rule === 'main-wall-up' || rule === 'main-wall-down') {                   // PL4: the main's own wall
@@ -447,7 +448,7 @@ function mainEnv() {
       ledger({ lane: 'router', kind: 'notify', text: `[push] ${text}`, refs: { tier: 'push', tier_rule: rule, escalated: true, ...(evs.length ? { events: evs } : {}) } })
       // WO-192 point 5 (Chiron 11:10Z): a notice written into Onsen whose Telegram send is still to come is said, as a lane's line (sendLine): it answers
       const held: { said?: string } = {}
-      void pushJoey(undefined, text, false, undefined, undefined, held).then(id => {
+      void pushJoey(undefined, text, false, undefined, undefined, held, rule === 'main-cut').then(id => {
         const said = id == null && !!held.said
         routerToldJoey(evs, said ? 'onsen' : id, rule)
         logos('lane.notify', { escalated: true, tier: 'push', tier_rule: rule, message_id: id, events: evs, ...(said ? { onsen_first: 'telegram-pending' } : {}) })
@@ -581,6 +582,25 @@ function mainTookItems(items: Row[]): void {
   }
 }
 
+// WO-S2: an independent obligation with no delivery item. Only handoff_done
+// closes it. The usual message(ho-...) lookup pages through the full ledger entry.
+function holdClosed(id: string, items: { row: Row; text: string }[]): void {
+  const body = items.map(({ row, text }, i) => {
+    const heading = `${i + 1}. ${row.from ?? row.kind} · ${row.event ?? row.id}`
+    // Private notices never go to the ledger, its mirror, or another session's message tool.
+    if (row.target === PRIVATE_MAIN_TARGET || row.watch_result) {
+      const file = `${id}-${i}.txt`
+      writeFileSync(join(LANES_DIR, file), text, { mode: 0o600, flag: 'wx' })
+      return `${heading}（主線專用，全文見 .lanes/${file}）`
+    }
+    return `${heading}\n${text}`
+  }).join('\n\n')
+  ledger({ lane: 'router', event: id, kind: 'escalation', text: `〔${id}〕${body}`, refs: { handoff: id } })
+  const what = `請接手 ${items.length} 則未完成訊息，全文：message("${id}")，處理完用 handoff_done(id="${id}") 勾掉`
+  events.open(id, { class: 'followup', owner: 'main', from: 'router', text: what,
+    obligations: [{ kind: 'main', level: 'held', owner: 'main', handoff: id, what }] })
+}
+
 // lanes-golive: what the main still owes survives its compaction. The daemon (the one writer) keeps .lanes/open-handoffs.md, read-only, one line per open
 // main obligation (a lane's hand-over, or an item routed to the main), rewritten whenever an event record changes and the list with it. The fleet's
 // re-anchor hook (WO-119, reanchor_hook.py) reads it after a compaction. Line format (fields separated by 「｜」):
@@ -592,24 +612,44 @@ function handoffWhat(o: Ob, fallback: unknown, max: number): string {
   const id = String(o.handoff ?? o.id), what = String(o.what ?? fallback ?? '')
   return savedHandoffPreview(what, max, id)
 }
-export function openHandoffsLines(): string[] {
-  const out: string[] = []
+// WO-S7: the private outbox restores these on boot. Only the first line (watch
+// name, outcome and optional card) is shown here. Output stays in watch_keep.
+const watchViews = new Map<string, { what: string; deadline?: number }>()
+let nextHandoffRefresh = Infinity
+function renderOpenHandoffs(now: number) {
+  let next = Infinity
+  const out: string[] = [], expired: { due: number; line: string }[] = []
+  function add(line: string, due?: number) {
+    if (!due || now < due) {
+      if (due) next = Math.min(next, due)
+      out.push(line)
+      return
+    }
+    const minutes = Math.floor((now - due) / 60_000)
+    next = Math.min(next, due + (minutes + 1) * 60_000)
+    expired.push({ due, line: `${line}（過期 ${minutes} 分）` })
+  }
   for (const e of events?.rows(r => r.state === 'open') ?? []) for (const o of (e.obligations ?? []) as Ob[]) {
     if (o.kind !== 'main' || o.state !== 'open') continue
     if (o.card && deferDecisionsOn()) continue                                     // WO-128 (item 4): a decision card is listed in the mailbox, not here
-    const what = handoffWhat(o, e.text, 160).replace(/\s+/g, ' ').trim()
+    const watch = watchViews.get(e.id)
+    const what = (watch?.what ?? handoffWhat(o, e.text, 160)).replace(/\s+/g, ' ').trim()
     const since = String(o.at ?? e.created ?? '')
-    out.push(`- ${e.id}｜來自 ${String(e.from ?? '?')}｜${o.handoff ?? '交給主線'}｜${what || '-'}｜自 ${since ? stamp(since) : '—'}｜期限 ${o.due_at ? stamp(new Date(Number(o.due_at)).toISOString()) : '—'}`)
+    const due = Number(o.due_at ?? watch?.deadline)
+    const line = `- ${e.id}｜來自 ${String(e.from ?? '?')}｜${o.handoff ?? '交給主線'}｜${what || '-'}｜自 ${since ? stamp(since) : '—'}｜期限 ${due ? stamp(new Date(due).toISOString()) : '—'}`
+    add(line, due)
   }
   // WO-127: a card still waiting on the main's decision stays listed (after a /clear or a compaction too) until it is decided or checked off; same line format
   if (decisionsOn() && !deferDecisionsOn()) for (const e of events?.rows(r => waitsOf(r).some(pendingWait)) ?? []) for (const w of waitsOf(e).filter(pendingWait)) {   // WO-128: not with it on
-    out.push(`- ${e.id}｜來自 ${w.lane}｜信箱 #${w.mail_id} 等你決定（mailbox_decide）｜${(w.decide || w.title || '-').replace(/\s+/g, ' ').trim().slice(0, 160)}｜自 ${stamp(w.at)}｜期限 ${w.deadline ? stamp(w.deadline) : '—'}`)
+    add(`- ${e.id}｜來自 ${w.lane}｜信箱 #${w.mail_id} 等你決定（mailbox_decide）｜${(w.decide || w.title || '-').replace(/\s+/g, ' ').trim().slice(0, 160)}｜自 ${stamp(w.at)}｜期限 ${w.deadline ? stamp(w.deadline) : '—'}`, w.deadline ? Date.parse(w.deadline) : undefined)
   }
-  return out
+  return { lines: [...expired.sort((a, b) => a.due - b.due).map(r => r.line), ...out], next }
 }
-function writeOpenHandoffs(): void {
+export function openHandoffsLines(): string[] { return renderOpenHandoffs(Date.now()).lines }
+function writeOpenHandoffs(now = Date.now()): void {
   if (D?.role !== 'tg' || !LANES_DIR) return
-  const lines = openHandoffsLines()
+  const { lines, next } = renderOpenHandoffs(now)
+  nextHandoffRefresh = next
   const text = [`# ${D.agent}：交給主線、還沒處理完的事（${TZ_LABEL}）`,
     '# 分流器寫的唯讀檔（.lanes/open-handoffs.md）；每次這些義務有變動就重寫。每行：事件｜來自｜交接編號｜要做什麼｜從何時起｜期限',
     ...(lines.length ? lines : ['（沒有）']), ''].join('\n')
@@ -2475,7 +2515,15 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
   // 002k (C7): a peer that writes into a thread that belongs to another peer (pure: the thread table says it)
   const notYours = D.role === 'tg' ? threadNotYours(ev) : null
   if (notYours) ev.flags = [...(ev.flags ?? []), 'thread-not-yours']
-  if (screened) {
+  // WO-S5: a personal reply to a lane post belongs to the main even in a worker topic.
+  // Keep a passive copy on the lane's ledger. Dispatch would steer a running lane
+  // via PostToolUse and binding the quoted thread would take it away from the lane.
+  const quotedLane = ev.source === 'telegram' && !ev.synthetic && ev.reply_to_message_id && S?.botmsgs[ev.reply_to_message_id]
+  if (quotedLane) {
+    d = { rule: 'tg-quote-main', target: 'main' }
+    ledger({ lane: quotedLane, thread: laneSummary(quotedLane)?.thread, event: ev.id, kind: 'fyi',
+      text: `〔副本，主線處理，不用回覆〕${ev.from}：${ev.text}`, refs: { reply_to: ev.reply_to_message_id, owner: 'main' } })
+  } else if (screened) {
     ev.flags = [...(ev.flags ?? []), 'instructions-to-agent']; ev.screen_p = pInstr
     const would = cfg.rules.find(r => matches(r, ev, cfg))
     const was = would ? `${would.id}→${would.to}` : 'none→main'
@@ -6632,14 +6680,14 @@ function joeyReplyTo(ev: InEvent | undefined): number | undefined {
 }
 /** `held` (WO-192, ONSEN_FIRST): set when the line is written into Onsen and Telegram has not taken it yet (null is returned: no Telegram id): its
  *  sentence, for a caller that tells the lane (sendLine); the line is said, never to be sent again */
-async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, replyTo?: number, owner?: string, held?: { said?: string }): Promise<number | null> {
+async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, replyTo?: number, owner?: string, held?: { said?: string }, inline = false): Promise<number | null> {
   if (!D.sendBot || !D.joeyChatId) return null
   // the true owner of the event is stamped on the message whenever it is not the lane that writes (M3; a wrong claim in the text is corrected here)
   const head = lane ? `〔${D.agent}·${laneLabel(lane)}${owner && owner !== laneLabel(lane) ? `｜負責：${owner}` : ''}〕` : `〔${D.agent}·分流器〕`
   // WO-192: a line sent later (Telegram failed first) is the lane's too, for Joey's replies to it
   const late = (ids: number[]): void => { if (lane && ids.length) { for (const x of ids) S.botmsgs[String(x)] = lane.id; saveState() } }
   try {
-    const id = await D.sendBot(D.joeyChatId(), `${head}\n${text}`, { late, silent, topic: lane?.topic, label: head, ...(replyTo ? { replyTo } : {}), ...(lane ? { laneId: lane.id } : {}) })   // Onsen (WO-139): laneId; WO-192: late
+    const id = await D.sendBot(D.joeyChatId(), `${head}${inline ? ' ' : '\n'}${text}`, { late, silent, topic: lane?.topic, label: head, ...(replyTo ? { replyTo } : {}), ...(lane ? { laneId: lane.id } : {}) })   // Onsen (WO-139): laneId; WO-192: late
     if (lane) { S.botmsgs[String(id)] = lane.id; saveState() }
     return id
   } catch (e) {
@@ -7265,8 +7313,17 @@ function deliverPrivateNotice(event: string, label: string, text: string): boole
   return false
 }
 
-export function deliverWatchNotice(id: string, text: string): boolean {
-  return deliverPrivateNotice('watch-keep-' + id, 'watch_keep', text)
+export function deliverWatchNotice(id: string, text: string, deadline?: number): boolean {
+  const event = 'watch-keep-' + id
+  const done = deliverPrivateNotice(event, 'watch_keep', text)
+  if (!done && events?.get(event) && !watchViews.has(event)) {
+    const title = /^watch_keep(?:「| 已)/.test(text)
+      ? text.split('\n', 1)[0]!.slice(0, 180).replaceAll('｜', '│') : 'watch_keep 已結束'
+    const what = `${title}，請查看觸發結果並跟進：watch_keep(action="result", id=${JSON.stringify(id)})`
+    watchViews.set(event, { what, deadline })
+    writeOpenHandoffs()
+  }
+  return done
 }
 
 export function deliverPeerFailure(id: string, text: string): boolean {
@@ -7308,6 +7365,7 @@ function mainTaskChecks(work: OpenWorkStop) {
 const metBy = (it: Row): string => `main (item ${it.id} done)`
 /** M1: an item reached done. What a digest showed needs nothing here: digestInfo reads it from the digest items themselves. */
 function itemDone(it: Row): void {
+  watchViews.delete(it.event)
   if (it.call_state && it.event) {
     events.set(String(it.event), o => ['open', 'handed', 'requested'].includes(o.state), { state: 'dropped', by: `Call ${it.call_state}` })
     return
@@ -7613,6 +7671,7 @@ function mainDownMs(from: number, now: number): number {
 }
 export const __mainDown = (): { since: number | null; spans: Array<[number, number]> } => mainDown          // tests only
 export function dueTick(now = Date.now()): void {
+  if (now >= nextHandoffRefresh) writeOpenHandoffs(now)
   if (!events || !S || itemReceiver?.mode.checking) return
   // Onsen owns Item deadlines. In take mode the connector only covers the
   // can_wait limit and unpaid local reminders, never a second timer for now.
@@ -9676,6 +9735,8 @@ function appendTool(a: any, who: { lane: string; thread?: string; event?: string
 export function mainToolDefs(): any[] {
   const commitmentWaiter = takingItems() ? 'the member named in who' : 'Joey'
   return [
+    { name: 'handoff_done', description: '[lanes · main only] Check off a held message batch from open-handoffs.md after reading message(id) and handling it.',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
     { name: 'open_worker', description: '[lanes · main only] Open a worker lane: a parallel headless session bound to a new thread of your conversation with Joey (he sees it as a topic). Joey talks to it in that thread; it reports there. Use for long tasks.',
       inputSchema: { type: 'object', properties: { title: { type: 'string' }, brief: { type: 'string', description: 'Everything the worker needs: goal, constraints, what done looks like.' } }, required: ['title', 'brief'] } },
     { name: 'fork', description: '[lanes · main only] Fork this session (full context so far) into a fork lane to work on a side task. Its result lands in the ledger and your next digest; it never merges back silently.',
@@ -9706,7 +9767,7 @@ export function mainToolDefs(): any[] {
       inputSchema: { type: 'object', properties: LEDGER_QUERY_PROPS } },
   ]
 }
-export function isMainTool(name: string): boolean { return (name === 'receipt' && takingItems()) || ['open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'commitment_reschedule', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
+export function isMainTool(name: string): boolean { return (name === 'receipt' && takingItems()) || ['handoff_done', 'open_worker', 'fork', 'lanes_list', 'lane_close', 'ledger_query', 'fan_out', 'curate_memory', 'curate_stop', 'commitment', 'commitment_done', 'commitment_reschedule', 'memory_decide', 'memory_history', 'memory_revert', 'peer_hold', 'append_file'].includes(name) }
 
 /** lanes-golive: a worker lane bound to a new topic in Joey's private chat (createForumTopic with his user id; Bot API 10.5 private-chat topics), or null when
  *  the bot cannot open one (LANES_WORKER_TOPICS=off, no Telegram in this daemon, the bot's topic mode is off or lets the user open topics, or the API
@@ -9940,6 +10001,13 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
   if (!isMainMcpSession(mcpSid)) return `refused: ${name} is only available to ${D.agent}'s registered main session (you are not it).`
   switch (name) {
     case 'receipt': return mainReceipt(a)
+    case 'handoff_done': {
+      const id = String(a.id ?? '')
+      const held = events.obsOf(events.get(id)).find(o => o.kind === 'main' && o.level === 'held' && o.state === 'open')
+      if (!held) return 'refused: unknown or already completed batch'
+      events.set(id, held.id, { state: 'met', by: 'handoff_done' })
+      return `已勾掉 ${id}`
+    }
     case 'open_worker': {
       const title = String(a.title ?? '').trim(), brief = String(a.brief ?? '').trim()
       if (!title || !brief) return 'open_worker needs title and brief'

@@ -12,9 +12,10 @@ import { conditions, timeoutSeconds, waitForWatch } from './watch-wait.ts'
 const MAX_RUNNING = 20, MAX_MS = 7 * 86400_000
 export const WATCH_KEEP_TOOL = {
   name: 'watch_keep',
-  description: '主線專用。交給常駐程式監看，清空對話、重開主線或換帳號後繼續。常駐程式重開時預設中斷，只有可安全從頭重跑的唯讀監看才設 rerun_on_restart=true。填公開名稱 name 和 command 或 wait。結束時主線收到一次退出碼和最後 12 行輸出。action=list 列出執行中項目，action=stop 加 id 停止。最多同時 20 個。',
+  description: '主線專用。交給常駐程式監看，清空對話、重開主線或換帳號後繼續。常駐程式重開時預設中斷，只有可安全從頭重跑的唯讀監看才設 rerun_on_restart=true。填公開名稱 name 和 command 或 wait。結束時主線收到一次退出碼和最後 12 行輸出。action=list 列出執行中項目，action=stop 加 id 停止，action=result 加 id 查看待處理結果。最多同時 20 個。',
   inputSchema: { type: 'object', additionalProperties: false, properties: {
-    action: { enum: ['start', 'list', 'stop'], default: 'start' }, id: { type: 'string' },
+    action: { enum: ['start', 'list', 'stop', 'result'], default: 'start' }, id: { type: 'string' },
+    card: { type: 'string', maxLength: 60, description: '對應的工作卡編號，例如 WO-232，顯示在主線待辦。' },
     name: { type: 'string', maxLength: 60, description: '公開用途，會顯示在 watch。勿填指令或私密資料。' },
     command: { type: 'string', description: '從工作目錄用 /bin/sh 執行。請在前景執行。' },
     allow_detach: { type: 'boolean', default: false, description: '明確允許 setsid、nohup 或 disown。脫離程序群組後，停止或到期可能無法清除。' },
@@ -31,6 +32,7 @@ const waitSpec = z.object({
   mine: z.boolean().optional(), until: z.string().min(1).max(500),
 }).strict()
 const spec = z.object({
+  card: z.string().trim().min(1).max(60).regex(/^[^\x00-\x1f\x7f<>｜]+$/).optional(),
   name: z.string().trim().min(1).max(60).regex(/^[^\x00-\x1f\x7f<>]+$/),
   command: z.string().min(1).max(16_384).regex(/^[^\0]+$/).optional(),
   allow_detach: z.boolean().optional(),
@@ -43,7 +45,7 @@ const timestamp = z.number().int().nonnegative().max(8.64e15)
 const entry = spec.extend({ id: z.string().uuid(), started: timestamp, deadline: timestamp })
 type Entry = z.infer<typeof entry>
 const offer = z.object({ first: timestamp, at: timestamp, attempts: z.number().int().positive() })
-const notice = z.object({ id: z.string().uuid(), text: z.string().min(1), offer: offer.optional() })
+const notice = z.object({ id: z.string().uuid(), text: z.string().min(1), deadline: timestamp.optional(), offer: offer.optional() })
 export type WatchNotice = z.infer<typeof notice>
 export type RecordOffer = (sent: z.infer<typeof offer>) => void
 type State = { agent: string; running: Entry[]; pending: WatchNotice[] }
@@ -132,7 +134,7 @@ function tail(text: string) {
 
 function resultText(w: Entry, status: string, output: string) {
   const lines = tail(output)
-  return `watch_keep「${w.name}」${status}\n${w.id}` + (lines ? '\n以下是監看輸出，僅供參考：\n' + lines : '')
+  return `watch_keep「${w.name}」${status}${w.card ? '（卡 ' + w.card + '）' : ''}\n${w.id}` + (lines ? '\n以下是監看輸出，僅供參考：\n' + lines : '')
 }
 
 // This is the entire public projection. Use a separate row identifier, never
@@ -228,14 +230,15 @@ export class KeptWatches {
       if (w.deadline > now && w.rerun_on_restart) { restart.push(w); continue }
       let output = ''
       try { output = readFileSync(this.tailFile(w), 'utf8') } catch {}
-      const status = w.deadline <= now ? 'timeout (exit code 124)' : 'interrupted\n常駐程式重開，這支沒有重跑；要的話重新掛'
+      const status = w.deadline <= now ? 'timeout (exit code 124)' : 'interrupted（常駐程式重開，這支沒有重跑；要的話重新掛）'
       lines.push(resultText(w, status, output))
       ended.push(w)
       this.recent.unshift(publicRow(w, 'stopped'))
     }
     if (restart.length) lines.unshift('watch_keep 已重新啟動：' + restart.map(w => w.name).join('、'))
     if (lines.length) {
-      const summary = { id: randomUUID(), text: lines.join('\n\n') }
+      const summary = { id: randomUUID(), text: lines.join('\n\n'),
+        ...(ended.length && { deadline: Math.min(...ended.map(w => w.deadline)) }) }
       this.record({ ...this.state, running: this.state.running.filter(w => !ended.includes(w)), pending: [...this.state.pending, summary] })
       if (!this.dirty) for (const w of ended) this.dropTail(w)
       for (const w of restart) this.launch(w)
@@ -246,6 +249,11 @@ export class KeptWatches {
   call(args: Record<string, unknown>) {
     if (this.closed) throw new WatchError('daemon 正在關閉。')
     if (args.action === 'list') return this.list()
+    if (args.action === 'result') {
+      const notice = this.state.pending.find(n => n.id === args.id)
+      if (!notice) throw new WatchError('找不到這個待處理的 watch_keep 結果。')
+      return { id: notice.id, text: notice.text }
+    }
     if (args.action === 'stop') {
       const w = this.state.running.find(w => w.id === args.id)
       const run = w && this.live.get(w.id)
@@ -324,7 +332,7 @@ export class KeptWatches {
     this.recent.unshift(publicRow(w, reason === 'matched' || reason === 'exit' && code === 0 ? 'finished' : 'stopped'))
     if (this.recent.length > MAX_RUNNING) this.recent.pop()
     const text = resultText(w, `${reason} (exit code ${code})`, run.output)
-    this.record({ ...this.state, running: this.state.running.filter(r => r.id !== w.id), pending: [...this.state.pending, { id: w.id, text }] })
+    this.record({ ...this.state, running: this.state.running.filter(r => r.id !== w.id), pending: [...this.state.pending, { id: w.id, text, deadline: w.deadline }] })
     if (!this.dirty) this.dropTail(w)
     clearTimeout(run.timer)
     run.controller.abort()

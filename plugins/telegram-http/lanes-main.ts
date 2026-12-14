@@ -84,6 +84,8 @@ export type MainEnv = {
   done: (item: Row) => void
   /** an item left done: its turn went on after the Stop that closed it (whatever `done` set is undone) */
   undone: (item: Row) => void
+  /** One manual handoff for a batch that exhausted automatic delivery. */
+  holdClosed?: (id: string, items: { row: Row; text: string }[]) => void
   /** a line to Joey from the router (push), with the rule that sent it; `events`: the M3 events the line is about (it meets their Joey line) */
   tellJoey: (text: string, rule: string, events?: string[]) => void
   /** Scheduled probe of the lanes' rate limit, when the router itself is doing the probing. */
@@ -1105,7 +1107,7 @@ export function createMain(E: MainEnv) {
   }
   function closeItem(r: Row, how: Record<string, unknown>): void {
     J().write('msg', r.id, 'done', { reason: null, ...how })
-    if (r.target === PRIVATE_MAIN_TARGET) privateNotices.delete(r.event)
+    if (r.target === PRIVATE_MAIN_TARGET && how.reason !== 'cut_twice' && how.reason !== 'stop_failure_gave_up') privateNotices.delete(r.event)
     try { E.done(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: done hook ${r.id}: ${e}`) }
   }
 
@@ -1179,20 +1181,15 @@ export function createMain(E: MainEnv) {
     if (held.length || capped.length) E.log('info', `lanes: ${why} of gen ${g.id}: ${itemCount(held)} item(s) the model had answered held, ${itemCount(capped)} closed after two cuts, ${itemCount(back)} queued again`)
     return { back, held, capped }
   }
-  /** WO-201: the line Joey gets about items closed after a second cut (or a parked item that failed again): what they were, and that they are not
-   *  given to the main again. It is the line about each (it meets their Joey line, as the asked-restart notice) */
-  function tellClosed(rs: Row[], what: (r: Row) => string): void {
-    if (takingItems()) return
+  // WO-S2: close automatic delivery, but retain the whole batch as one manual task.
+  function tellClosed(rs: Row[]): void {
     const told = rs.filter(r => r.kind !== 'digest')
     if (!told.length) return
-    const lines = Array.from(Map.groupBy(told, what), ([sentence, group]) =>
-      `${sentence}為了不一直重來，這 ${group.length} 則不會再自動交給主線：${group.map(r => `「${contentOf(r).replace(/\s+/g, ' ').slice(0, 80)}」`).join('；')}。`)
-    tellJoey(`${lines.join('\n')}還要處理的話請再說一次（同事的事請對方再送一次）。`,
+    const id = `ho-cut-${told[0]!.id}`
+    E.holdClosed?.(id, told.map(row => ({ row, text: deliveryText(row, contentOf(row)) })))
+    for (const r of told) if (r.target === PRIVATE_MAIN_TARGET) privateNotices.delete(r.event)
+    tellJoey(`${told.length} 則訊息不會再自動交給主線，已列入待辦。全文：message("${id}")`,
       'main-cut', [...new Set(told.map(r => String(r.event ?? '')).filter(Boolean))])
-  }
-  function tellCut(rs: Row[], why: string): void {
-    const end = why === 'gen_end' ? '結束了（行程不在了）' : '換了一個 session'
-    tellClosed(rs, r => `主線兩次在讀進下面的訊息之後、${r.output_by ? '處理到一半' : '還沒有任何輸出'}就${end}。`)
   }
   /** WO-201 (point 4, inventory L5): turn `p` of gen `g` ended in a StopFailure that is not an account kind (server_error, an overload, unknown). An item
    *  the model had already said something about (outputOf) is an interrupted turn's (case 4: holdCut, cut_by stop_failure:<err>). One with nothing after
@@ -1227,7 +1224,7 @@ export function createMain(E: MainEnv) {
       if (!stuck) { stuck = { gen: g.id, prompt: null, at: now }; tellJoey(text, 'main-stuck') }
       else E.log('info', `lanes: ${parked.length} item(s) parked at the StopFailure cap during an open stuck episode (Joey was told once): ${parked.map(r => r.id).join(', ')}`)
     }
-    if (closed.length) tellClosed(closed, () => `主線回合又以錯誤結束（${err}），這些訊息已經交給它 ${MAIN_FAIL_MAX + 1} 次都沒成功。`)
+    tellClosed(closed)
   }
   /** WO-201 (point 4): the gen ended a turn with a final Stop: the model answers again. The items a failed turn left waiting go now; the parked ones go once
    *  (fail_released: parked again they are closed) */
@@ -1298,7 +1295,7 @@ export function createMain(E: MainEnv) {
       [...new Set(still.map(r => String(r.event ?? '')).filter(Boolean))])
     if (still.length < told.length) E.log('info', `lanes: asked restart of gen ${g.id}: ${told.length - still.length} cut message(s) already answered, closed without the notice`)
     E.log('info', `lanes: main gen ${g.id} gone (${why}); ${back.length} item(s) queued again`)
-    tellCut(capped, 'gen_end')
+    tellClosed(capped)
     try { E.genChanged(null) } catch {}
   }
   function promptRefs(dids: string[]): Set<string> {
@@ -1648,7 +1645,7 @@ export function createMain(E: MainEnv) {
         // (logout, prompt_input_exit, other) is the process ending, and the gen ends at once, as before
         if (SESSION_SWITCH.has(String(b.reason ?? ''))) {
           if (g.interrupted_prompt) cutTurn(g, g.interrupted_prompt)
-          if (g.prompt_id) tellCut(settle(g, unsettled(g, g.prompt_id), 'session_start').capped, 'session_start')
+          if (g.prompt_id) tellClosed(settle(g, unsettled(g, g.prompt_id), 'session_start').capped)
           if (g.prompt_id || g.interrupted_prompt) setTurn(g, 'starting', { session_ended: true, prompt_id: null,
             tool_open: null, stopped_prompt: null, interrupted_prompt: null, ended_by: 'interrupted' })
           return {}
@@ -1745,7 +1742,7 @@ export function createMain(E: MainEnv) {
     E.log('info', `lanes: main gen ${id} (session ${sid}, ${b.source ?? '(no source)'}${b.diag ? `; diag ${JSON.stringify(b.diag).slice(0, 600)}` : ''})`)   // 1.59.40: no `?? 'startup'` (Chiron #203028: it hid a source-less SessionStart)
     if (goesOn) E.log('info', b.source === 'compact' ? `lanes: main gen ${id}: compaction inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (WO-201)`
       : `lanes: main gen ${id}: SessionStart ${b.source ?? '(no source)'} of its own session inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (#202633)`)
-    tellCut(capped, 'session_start')
+    tellClosed(capped)
     try { E.genChanged(pid) } catch {}
     void pump()
     return carried ? { accepted: true, additionalContext: E.context(E.agent, sid) } : { accepted: true }

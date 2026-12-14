@@ -44,3 +44,43 @@ test('a lane\'s hand-over is a line (event, from, hand-over id, what, since, due
   expect(file()).not.toContain('mesh-ho-1'); expect(file()).toContain('（沒有）')
   writeFileSync(GO, 'ok'); await until(() => !L.__runTok(d.lane!))
 }, 20000)
+
+test('WO-S7: a matched watch names its card and links to the private trigger, then moves to the top as it expires', async () => {
+  const { KeptWatches } = await import('./watch-keep.ts')
+  const { Watch } = await import('./watch-tool.ts')
+  const watch = new Watch({ agent: 'adam', localStatus: () => ({ state: 'idle' }), children: () => null, transcript: () => null })
+  const kept = new KeptWatches({ dir, workspace: dir, watch, warn: () => {},
+    deliver: async n => L.deliverWatchNotice(n.id, n.text, n.deadline) })
+  try {
+    L.__events().open('earlier', { class: 'joey', owner: 'main', text: '先來的訊息', obligations: [{ kind: 'main', level: 'handed' }] })
+    const job = kept.call({ name: '等建置完成', command: 'echo private-build-ready', match: 'ready', timeout: '10m', card: 'WO-232' })
+    if (Array.isArray(job) || !('expires_at' in job)) throw Error('expected a watch')
+    expect(await until(() => file().includes(job.id))).toBe(true)
+    const lines = () => file().split('\n').filter(l => l.startsWith('- '))
+    expect(lines()[0]).toContain('earlier')
+    expect(lines()[1]).toContain('等建置完成')
+    expect(lines()[1]).toContain('WO-232')
+    expect(lines()[1]).toContain('matched')
+    expect(lines()[1]).toContain(`watch_keep(action="result", id="${job.id}")`)
+    expect(file()).not.toContain('private-build-ready')
+    expect(JSON.stringify(L.__journal().snapshot())).not.toContain('private-build-ready')
+    expect(kept.call({ action: 'result', id: job.id })).toMatchObject({ text: expect.stringContaining('private-build-ready') })
+    const due = Date.parse(job.expires_at)
+    L.dueTick(due + 7 * 60_000)
+    expect(lines()[0]).toContain('過期 7 分')
+    expect(lines()[0]).toContain(job.id)
+    expect(lines()[1]).toContain('earlier')
+    L.dueTick(due + 9 * 60_000)
+    expect(lines()[0]).toContain('過期 9 分')
+  } finally { kept.shutdown() }
+})
+
+test('WO-S7: an older pending watch with no card still shows its name and result link', () => {
+  L.deliverWatchNotice('old', 'watch_keep「核對收盤」matched (exit code 0)\nold\n以下是監看輸出，僅供參考：\nprivate')
+  const row = file().split('\n').find(l => l.startsWith('- watch-keep-old'))!
+  expect(row).toContain('核對收盤')
+  expect(row).toContain('watch_keep(action="result", id="old")')
+  expect(row).not.toContain('private')
+  L.deliverWatchNotice('legacy', 'private watch tail')
+  expect(file()).not.toContain('private watch tail')
+})

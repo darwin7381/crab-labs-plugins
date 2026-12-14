@@ -1034,10 +1034,27 @@ test('002q B08: a line about a matter Joey already has with the same outcome is 
   await end(plain.lane)
 })
 
-// ------------------------------------------------------------------ 002q (E03, live smoke): the matter rule is about a lane's reports, not about answers to Joey
-// Joey quoted the lane's alert line and asked which requests failed. The lane's answer named the same service and check, was refused as a repeat of
-// its own report, and the lane handed Joey's question to the main. An event of class joey owes Joey the answer he asked for.
-test('002q E03: Joey quotes a lane line and asks about the same matter: the lane\'s answer is sent, not merged by matter; a later report still compares with the lane\'s report, not with the answer', async () => {
+test('WO-S5: a reply to the running mail lane belongs to the main, with a read-only copy and no steering or verification handoff', async () => {
+  const mail = await start({ ...mk('fleet-watchdog', '讀信箱'), wake: 'mail', line: 'mail', no_reply: true })
+  const id = 'tg-1-12595', text = '請把下一步說清楚'
+  try {
+    expect(await call(mail.tok, 'notify_joey', { text: '已讀三封信', outcome: 'changed' })).toContain('sent to Joey')
+    const meta = { chat_id: '1', user_id: '1', message_id: '12595', reply_to_message_id: String(9000 + sent.length), reply_to_text: '已讀三封信' }
+    const notif = { method: 'notifications/claude/channel', params: { content: text, meta } }
+    const d = await L.routeEvent({ id, source: 'telegram', from: 'joey', verified: true, text, meta, notif, reply_to_message_id: meta.reply_to_message_id })
+    expect(d.target).toBe('main')
+    expect(L.__main().items(r => r.event === id)).toMatchObject([{ kind: 'joey', notif }])
+    expect(L.__lanesState().steering?.[mail.lane] ?? []).toBeEmpty()
+    expect(L.ledgerQueryTool({ kind: 'fyi', text })).toContain(mail.lane)
+  } finally { await end(mail.lane) }
+  expect(E().get(id)?.owner).toBe('main')
+  expect(handed(id)).toBeEmpty()
+  const t = await mainTurnWith([id])
+  try { L.mainReplied(null, 12596, '12595') } finally { await t.stop() }
+  expect(ob(id, 'joey').state).toBe('met')
+})
+
+test('WO-S5 / 002q E03: the main answers a quote of a completed lane report and later reports still compare with the original', async () => {
   const subj = { service: 'mock-e03q', check: 'error_rate' }
   const a = await start(sched(596, 'svc-check-e03'))
   expect(await call(a.tok, 'notify_joey', { text: 'mock-e03q 錯誤率 3%，未重啟', outcome: 'changed', ...subj })).toContain('sent to Joey')
@@ -1046,15 +1063,11 @@ test('002q E03: Joey quotes a lane line and asks about the same matter: the lane
   await end(a.lane)
   const text = '是哪幾個請求失敗？'
   const q = { id: `tg-e03q-${++n}`, source: 'telegram', from: 'joey', verified: true, text, reply_to_message_id: String(quoted), meta: {}, notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } } as any
-  const b = await start(q)
-  expect(b.lane).toBe(a.lane)
-  expect(E().get(b.id)!.class).toBe('joey')
-  const k = sent.length
-  expect(await call(b.tok, 'notify_joey', { text: '最早三筆 5xx：req=1、2、3', outcome: 'changed', ...subj })).toContain('sent to Joey')
-  expect(ob(b.id, 'joey')).toMatchObject({ state: 'met' })
-  expect(sent.slice(k).length).toBe(1)
-  await end(b.lane)
-  expect(handed(b.id).length).toBe(0)                                                          // answered by the lane: nothing goes to the main
+  expect((await L.routeEvent(q)).target).toBe('main')
+  expect(E().get(q.id)!.class).toBe('joey')
+  const t = await mainTurnWith([q.id])
+  try { L.mainReplied(null, 12597) } finally { await t.stop() }
+  expect(ob(q.id, 'joey').state).toBe('met')
   const c = await start(sched(597, 'svc-check-e03b'))
   expect(await call(c.tok, 'notify_joey', { text: 'mock-e03q 錯誤率 3%', outcome: 'changed', ...subj })).toContain(`event ${a.id}`)   // the lane's report, not the answer
   await call(c.tok, 'receipt', { outcome: 'done', run_id: '597' })

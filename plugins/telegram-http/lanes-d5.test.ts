@@ -27,8 +27,8 @@ test('D5: a run started by a peer gets Joey\'s message by steering; its relay to
   const d = await L.routeEvent({ id: 'mesh-c8', source: 'mesh', from: 'eve', verified: true, btcc_msg_id: '50020', text: 'WO-27 什麼時候能交？', meta: {}, notif: { method: '', params: {} } } as any)
   expect(d.target).toBe('lane')
   expect(await until(() => !!L.__runTok(d.lane!))).toBe(true)
-  st.botmsgs['1030'] = d.lane!
-  const j = await L.routeEvent({ id: 'tg-1033', source: 'telegram', from: 'joey', text: '跟 Eve 說週五交', meta: { message_id: '1033', chat_id: '1' }, notif: { method: '', params: {} }, reply_to_message_id: '1030' } as any)
+  st.topics['1030'] = d.lane!
+  const j = await L.routeEvent({ id: 'tg-1033', source: 'telegram', from: 'joey', text: '跟 Eve 說週五交', meta: { message_id: '1033', chat_id: '1' }, notif: { method: '', params: {} }, message_thread_id: '1030' } as any)
   expect(j.note).toContain('steering')
   const tok = L.__runTok(d.lane!)!
   expect(tok.trigger).not.toBe('joey')                                                  // the run itself was Eve's
