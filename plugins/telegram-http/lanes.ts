@@ -7016,8 +7016,11 @@ export function mainReplyTier(a: { reply_to?: unknown; chat_id?: unknown }): Mai
 /** messageId: the Telegram id of its first message; WO-192: `onsen:<id>` for a reply written into Onsen whose Telegram send is still to come (said) */
 export function mainReplied(t: MainTier | null, messageId: number | string | null, replyTo?: unknown, text?: string, chat?: unknown): void {
   if (D?.role !== 'tg' || !S || !events) return
-  // WO-148 (item 3): the main's latest reply to Joey (his DM), what a long turn's 「在處理」 reads (mainNewest); kept in the state, saved with it
-  if (messageId != null && text?.trim() && (chat == null || !D.joeyChatId || String(chat) === String(D.joeyChatId()))) S.main_reply = { text: clip(text.trim(), 300), at: nowIso() }
+  // WO-148: mainNewest needs the latest DM even if the daemon restarts before the next lane change.
+  if (messageId != null && text?.trim() && (chat == null || !D.joeyChatId || String(chat) === String(D.joeyChatId()))) {
+    S.main_reply = { text: clip(text.trim(), 300), at: nowIso() }
+    writeStateSnapshot()
+  }
   const x = replyTargets(replyTo, chat)
   // 002w (F, gap 16): what the main tells Joey it will do goes through the one promise check, onto the event the line is about
   const take = takingItems()

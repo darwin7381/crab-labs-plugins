@@ -354,6 +354,9 @@ test('real daemon completes an idle main person item with its reply after the fi
   const replyId = /onsen:(\d+)/.exec(JSON.stringify(reply.content))?.[1]
   expect(replyId, JSON.stringify(reply.content)).toBeTruthy()
   expect(row.state).toBe('claimed')
+  // A restart can happen before Stop or any unrelated lane change.
+  const saved = JSON.parse(readFileSync(join(d.lanes, 'state.json'), 'utf8'))
+  expect(saved.main_reply?.text).toBe('received and done')
   await stop()
   expect(await until(() => row.state === 'completed', 8000), d.log().slice(-2500)).toBe(true)
   expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
