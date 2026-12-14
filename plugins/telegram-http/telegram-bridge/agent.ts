@@ -198,6 +198,15 @@ export function statusView(st: any, now: number, itemAt: number | null = null): 
   return null
 }
 
+/** an idle main (not walled, no menu) whose background sub-agents or lanes are running: what to call it, or null */
+export function childrenWorking(st: any, state: string, d: Record<string, any>): string | null {
+  if (state !== 'idle' || d.walled) return null
+  const agents = Number(d.background?.agents)
+  const lanes = (Array.isArray(st?.sessions) ? st.sessions : []).filter((s: any) => s?.kind === 'lane' && s.activity === 'running').length
+  const parts = [Number.isSafeInteger(agents) && agents > 0 ? `子 agent ${agents} 支在跑` : '', lanes > 0 ? `分身 ${lanes} 條在處理` : ''].filter(Boolean)
+  return parts.length ? parts.join('、') : null
+}
+
 export function pinLine(st: any, since: SinceTracker, now: number, itemAt: number | null = null): string {
   const primary = mainPinLine(st, since, now, itemAt)
   if (st?.presence === 'online' && Array.isArray(st.sessions)) {
@@ -218,9 +227,17 @@ function mainPinLine(st: any, since: SinceTracker, now: number, itemAt: number |
     const at = since.track('unknown')
     return formatStatusLine('⚪', `${phrase || '狀態不明'}（${tpe(at)} 起）`, st?.background)
   }
-  const at = since.track(v.view.state)
   const d = (v.view.detail ?? {}) as Record<string, any>
   if (d.refusal && st.presence === 'online') return formatStatusLine('⛔', d.refusal, d.background)
+  // Joey TG 9386 (12-12): 「很多agent又變成在跑顯示閒置了」. Read against the transcripts that minute: every pin that said 閒置 had an idle main,
+  // but sandwich-master's main had ended its turn with 7 sub-agents writing and kot's with 2 (drawn 「🟢6️⃣ 閒置」), and others had a lane handling
+  // mail or a peer's call (drawn 「🟢 閒置」 with no sign of it). An agent whose sub-agents or lanes are working is working: say what is running.
+  const working = childrenWorking(st, v.view.state, d)
+  if (working) {
+    const at = since.track('children')
+    return formatStatusLine('🟡', `${working}（${tpe(at)} 起）`, d.background)
+  }
+  const at = since.track(v.view.state)
   if (!phrase) return statusLine(v.view, v.since ?? at, now)
   const mark = v.view.state === 'offline' ? '⚫' : d.walled ? '🔴' : v.view.state === 'starting' ? '⚪' : v.view.state === 'idle' ? '🟢'
     : v.view.state === 'waiting' ? '🟠' : '🟡'
