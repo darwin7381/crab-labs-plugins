@@ -13,7 +13,7 @@
 //     polling; ONSEN_SEND off = the push
 // (f) an item Onsen marks unverified: verified="false" in the session (a name that signs: forged, dropped); a verified item: verified="true"
 import { test, expect, afterAll, beforeAll } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import { createHash } from 'crypto'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -439,7 +439,12 @@ test('(g) WO-164 point 7 (Chiron 15:56Z, his words): the recipient\'s state Onse
   recipientOf.delete('eve')
 }, 30000)
 
-test('pull with recording off resolves seen from actual stream deliveries, including replies and pushed mail', async () => {
+test('pull with recording off waits for transcript intake, including replies and pushed mail', async () => {
+  const dir = join(root, 'snd', 'ihome', '.claude', 'projects', join(root, 'snd', 'iws').replace(/[^a-zA-Z0-9]/g, '-'))
+  mkdirSync(dir, { recursive: true })
+  const append = (row: any) => appendFileSync(join(dir, 'main.jsonl'), JSON.stringify(row) + '\n')
+  const assistant = (id: string) => append({ type: 'assistant', timestamp: new Date().toISOString(), message: { id } })
+  let previous = ''
   for (const [kind, payload] of [
     ['peer_call', { text: '可以，做', msg_id: 8912, reply_to_id: 8101, no_reply: true }],
     ['peer_mail', { text: '補充細節', msg_id: 321, line: 'mail' }],
@@ -448,9 +453,35 @@ test('pull with recording off resolves seen from actual stream deliveries, inclu
     const { seq } = put('zed', 'eve', null, kind, { ...payload, logged: true })
     expect(await until(() => sndSeen.some(n => n.content === payload.text), 8000)).toBe(true)
     const command = { line: 'call', to: 'eve', because: '等確認', text: 'GO', if_no_newer_from: 'seen' }
+    const meta = sndSeen.find(n => n.content === payload.text)!.meta
+    const prompt = `<channel source="plugin:agent-inbox:agent-inbox" user="eve" ts="${meta.ts}" onsen_peer_id="${meta.onsen_peer_id}">${payload.text}</channel>`
+    const id = 'cm' + (10000 + seq)
+    const timestamp = new Date().toISOString()
+    append({ type: 'queue-operation', operation: 'enqueue', timestamp, content: prompt })
+    await sleep(5)
+    assistant('crossing-' + id)
+    const count = store.sends.length
+    const crossing = await sndClient.callTool({ name: 'send_to_agent', arguments: command })
+    if (!previous) {
+      expect(crossing.isError).toBe(true)
+      expect(store.sends.length).toBe(count)
+    } else {
+      expect(store.sends.at(-1).if_no_newer_from).toBe(previous)
+      expect(store.sends.at(-1).seen_ids).not.toContain(id)
+    }
+    if (previous) {
+      // An absorbed attachment carries its original enqueue timestamp.
+      append({ type: 'attachment', timestamp, attachment: { type: 'queued_command', prompt } })
+      await sleep(5)
+      assistant('crossing-' + id)
+      await sndClient.callTool({ name: 'send_to_agent', arguments: command })
+      expect(store.sends.at(-1).if_no_newer_from).toBe(previous)
+    } else append({ type: 'user', timestamp: new Date().toISOString(), message: { content: prompt } })
+    await sleep(5)
+    assistant('next-' + id)
     const result = await sndClient.callTool({ name: 'send_to_agent', arguments: command })
     expect(result.isError).not.toBe(true)
-    const id = 'cm' + (10000 + seq)
+    previous = id
     expect(store.sends.at(-1).if_no_newer_from).toBe(id)
     expect(store.sends.at(-1).seen_ids).toContain(id)
     await sndClient.callTool({ name: 'send_to_agent', arguments: { ...command, if_no_newer_from: 77 } })

@@ -65,7 +65,7 @@ import {
 } from './roamer-control.ts'
 import { isSystemAlertEnabled, startSystemAlertWatcher, handleOtlpLogs, sendOpsAlert} from './system-alert.ts'
 import { opsRecipients } from './ops-recipients.ts'
-import { newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
+import { assistantStart, newestGenuineAssistantAtIn, genuineAssistantAtFile } from './liveness.ts'
 import { DEFAULT_LIMITS, DutyOfficer, askModelCli, hourlyCapFor, isClaudeCmd, isRateLimitMenu, optionIdOf, realTmux, type ActionRef, type Limits, type MenuActions } from './duty-officer.ts'
 import { agentListArgs } from './session-finder.ts'
 import { ScreenStatus, Since, programRecord, isVerdictMenu, judgeFor, screenJudgeName, type Observation, type RecordFacts } from './screen-status.ts'
@@ -1401,7 +1401,7 @@ function deliveryKey(notif: { method: string; params: unknown }): string {
 }
 
 function recordDelivery(notif: { method: string; params: unknown }): void {
-  peerDeliveries.delivered('main', (notif.params as any)?.meta)
+  if (!Lanes.LANES_ON) peerDeliveries.streamed((notif.params as any)?.meta)
   // Onsen step 3 (WO-143), lanes off: the channel notification was written into a session's open stream: Joey's message is in the main's session
   // (WO-165: in_session; Claude Code may hold it in its queue, seen waits for the transcript to show it in a turn). Lanes on, M1 says it: the lanes
   // journal tap. Recorded only; a re-delivery is the same fact.
@@ -2162,6 +2162,18 @@ const INBOX_REGISTRY_PATH = process.env.AGENT_INBOX_REGISTRY
   ?? join(process.env.HOME ?? '', '.claude', 'agent-inbox', 'registry.json')
 const INBOX_SELF = process.env.AGENT_INBOX_SELF ?? 'unknown-agent'
 const peerDeliveries = new PeerDeliveries(ONSEN_AGENT, process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'), msg => log('warn', msg))
+let peerWatch: OnsenStatus.TurnWatch | null = null
+function guardOptions(session: string, peer: string, guard?: PeerGuard, laneBefore?: number) {
+  if (guard == null) return {}
+  if (session !== 'main' && session !== ONSEN_AGENT + '.main')
+    return peerDeliveries.options(session, peer, guard, laneBefore ?? 0)
+  if (peerDeliveries.awaitingIntake()) peerWatch?.tick()
+  const sid = registry.mainSessionId()
+  const path = Lanes.LANES_ON ? Lanes.mainTranscriptFile(TRANSCRIPT_DIR)
+    : sid ? join(TRANSCRIPT_DIR, sid + '.jsonl') : OnsenStatus.newestJsonl(TRANSCRIPT_DIR)
+  return peerDeliveries.options('main', peer, guard, assistantStart(path))
+}
+
 const messageTool = new MessageTool(ONSEN_AGENT, process.env.LANES_DIR ?? join(AGENT_WORKSPACE_DIR, '.lanes'),
   join(AGENT_WORKSPACE_DIR, '.agent-inbox-state'), STATE_DIR, onsen ? path => onsen.request('GET', path) : undefined)
 // BTCC control plane (Comms log, Scheduler run acks). Deliberately no built-in default:
@@ -2290,7 +2302,7 @@ function mailUrl(path: string): string | null {
   return BTCC_API_BASE ? `${BTCC_API_BASE}${path}` : null
 }
 log('info', `mail: ${MAIL_ONSEN ? 'Onsen (/api/onsen/mail, MAIL_ONSEN=1)' : 'BTCC (/api/mesh/mail)'}`)
-async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, peek = false, replyPeer?: string): Promise<{ status: number; json: any }> {
+async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, peek = false, replyPeer?: string, laneBefore?: number): Promise<{ status: number; json: any }> {
   const guarded = (body as any)?.if_no_newer_from != null
   if (guarded && !MAIL_ONSEN) return { status: 400, json: { detail: 'if_no_newer_from 需要 Onsen 信箱。' } }
   if (guarded && MAIL_ONSEN && method === 'POST' && /^\/api\/mesh\/mail\/(send|\d+\/reply)$/.test(path)) {
@@ -2302,7 +2314,7 @@ async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, pe
       if (m.status === 200) peer = m.json.from
     }
     if (!peer) return { status: 400, json: { detail: '查不到原信的寄件人。' } }
-    const options = peerDeliveries.options(b.sender_session ?? 'main', peer, b.if_no_newer_from)
+    const options = guardOptions(b.sender_session ?? 'main', peer, b.if_no_newer_from, laneBefore)
     if (options.error) return { status: 400, json: { detail: options.error } }
     body = { ...b, ...options }
   }
@@ -2529,7 +2541,7 @@ const OP_REF_RE = /^[A-Za-z0-9#-]{1,48}$/
 
 // `extra` is only ever passed with lanes on (002): thread / hop / sending-lane marker ride along
 // in the comms log and the /inject body, and `minted` reports the BTCC id + delivery outcome.
-type LaneSendExtra = { if_no_newer_from?: PeerGuard; thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean, callId?: string) => void
+type LaneSendExtra = { before?: number; if_no_newer_from?: PeerGuard; thread?: string; hop?: number; lane?: string; owner?: string; minted?: (id: number | undefined, delivered: boolean, callId?: string) => void
   /** WO-157 (decision 1): a notice of the daemon's own (the router's interim, a thread-stop notice, the flood reply): the receiver records it only */
   urgency?: 'silent'
   /** WO-172: the turn the call is sent in (the main's prompt id, a lane's run id); Onsen keeps it in the call's payload. A notice of the daemon's own: none */
@@ -2584,7 +2596,7 @@ async function sendToAgent(to: string, text: string, replyTo?: number, noReply?:
   const pushUrl = entry?.url && (!onsenSender || isMailboxInject(entry.url)) ? entry.url : null
   if (pushUrl && extra?.if_no_newer_from != null) return 'send failed: if_no_newer_from 需要 Onsen 呼叫，沒有送出。'
   if (!entry || (!onsenSender && !pushUrl)) return `send failed: unknown agent "${target}" — registry has: ${Object.keys(reg).join(', ') || '(empty)'}`
-  const sendOptions = peerDeliveries.options(extra?.lane ?? 'main', target, extra?.if_no_newer_from)
+  const sendOptions = guardOptions(extra?.lane ?? 'main', target, extra?.if_no_newer_from, extra?.before)
   if (sendOptions.error) return 'send failed: ' + sendOptions.error
   // log FIRST to mint the message id — it travels with the delivery so the
   // receiver can quote-reply to this message (Telegram reply_to semantics)
@@ -4531,7 +4543,7 @@ if (Lanes.LANES_ON) {
         const mailCallReply = replyTo != null ? { conversation: `mesh-${replyTo}`, reply_to_id: replyTo }
           : extra.call ? { conversation: `call:${extra.call}` } : undefined
         const deps: FleetDeps = { ...fleetDeps, mailCallReply, lane: extra.lane,
-          btcc: async (m, path, b) => { const r = await btccMail(m, path, b); if (m === 'POST' && path === '/api/mesh/mail/send') got = r; return r },
+          btcc: async (m, path, b) => { const r = await btccMail(m, path, b, false, undefined, extra.before); if (m === 'POST' && path === '/api/mesh/mail/send') got = r; return r },
           core: async (m, path, b, t) => { const r = await coreFeed(m, path, b, t); if (m === 'POST' && path === '/api/feed/posts') got = r; return r } }
         const res: any = await callInboxTool('send_to_agent', { line: send.line, to, text, title: send.title, ask: send.ask, deadline: send.deadline,
           if_no_newer_from: send.if_no_newer_from, idempotency_key: send.idempotency_key, no_reply: send.line === 'mail' ? noReply : undefined, touches: send.touches, ref: send.ref }, deps, false)
@@ -4542,7 +4554,7 @@ if (Lanes.LANES_ON) {
       },
       // lanes-golive (C2): the mail lane's mailbox tools, the agent's own (fleet-mail.ts). Before a reply leaves, the disclosure check runs on it
       // against the mail's original sender (the tg daemon's /lanes/peer-check, as for the main's sends).
-      mailTool: async (name, args, lane) => {
+      mailTool: async (name, args, lane, before) => {
         if (name === 'decide_later' || name === 'mailbox_card') {
           // WO-127: a lane's card (fleet-mail.ts, Epeius's calls): the router also needs the mail BTCC opened or carded, and its deadline
           let got: { status: number; json: any } | null = null
@@ -4569,7 +4581,8 @@ if (Lanes.LANES_ON) {
           if (to) { const refused = await Lanes.checkPeerSend(lane, to, String(args.body ?? ''), true); if (refused) return { text: refused, isError: true, to } }   // a reply answers the mail
         }
         // WO-124: the mail lane's opens are 車道讀過 (BTCC by=lane), not the main's read
-        const res: any = await callInboxTool(name, args, { ...fleetDeps, openBy: 'lane', lane, replyPeer: to }, false)
+        const btcc: FleetDeps['btcc'] = (m, path, b, peek, peer) => btccMail(m, path, b, peek, peer, before)
+        const res: any = await callInboxTool(name, args, { ...fleetDeps, btcc, openBy: 'lane', lane, replyPeer: to }, false)
         // Preserve the lane read receipt without advancing it before Onsen checks a guarded reply.
         if (MAIL_ONSEN && name === 'mailbox_reply' && !res?.isError) {
           const opened = await btccMail('GET', `/api/mesh/mail/${Number(args.id)}${laneOpenQuery(lane)}`).catch(() => null)
@@ -4779,6 +4792,14 @@ if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
   }
   setInterval(refreshStandalone, 15_000).unref()
 }
+// The inbox daemon and a non-reporting Telegram daemon have no status watch.
+// Read only while verified peer notifications await intake, including on send.
+if (!Lanes.LANES_ON && (INBOX_ONLY || !onsen?.cfg.record)) {
+  peerWatch = new OnsenStatus.TurnWatch({ dir: () => TRANSCRIPT_DIR, session: () => registry.mainSessionId(),
+    facts: new OnsenStatus.DeliveryFacts({ agent: ONSEN_AGENT, sink: () => {} }), joey: () => null,
+    changed: () => {}, peerTaken: peerDeliveries.taken })
+  setInterval(() => { if (peerDeliveries.awaitingIntake()) peerWatch?.tick() }, 250).unref()
+}
 if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   // WO-175 (ONSEN_CALL_STATE, on unless 0; lanes on): the Calls this agent received (the call id its pulled item carries, Onsen 0.24.1), their moments
   // as PUT /v1/calls/<id>/state through the spool. The router's and a lane run's end come from lanes.ts, the turn moments from the journal tap
@@ -4866,7 +4887,8 @@ if (onsen && onsen.cfg.record && !INBOX_ONLY) {
   // WO-165: seen (lanes off) comes from this read; it follows the registry's main session (its <session id>.jsonl) at once, so a new session's first
   // message is not seen only at the next 10 s rescan (registry is set up below: read only once the block has run)
   const watch = tap ? null : new OnsenStatus.TurnWatch({ dir: () => consumptionCheckAvailable() ? TRANSCRIPT_DIR : null, facts, joey: onsenJoeyOf, changed: kick,
-    session: () => { try { return registry.mainSessionId() } catch { return null } }, turnEnded })
+    peerTaken: peerDeliveries.taken, session: () => { try { return registry.mainSessionId() } catch { return null } }, turnEnded })
+  peerWatch = watch
   mainTurnNow = () => { try { return (tap ? tap.turnFacts()?.id : watch?.turnFacts()?.id) ?? null } catch { return null } }   // WO-172
   onsenPeer = process.env.ONSEN_PEER_LOOKUP === '0' ? null : noteStreamPeer
   registryStatusChanged = kick

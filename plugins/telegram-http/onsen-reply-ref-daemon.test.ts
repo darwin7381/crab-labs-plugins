@@ -365,17 +365,25 @@ test('main and lane sends and mailbox replies use the same per-session deliverie
   tg.record('kot.mail.4', 'eve', 'cm91')
   tg.record('main', 'eve', 'cm99') // delayed delivery, smaller inbox id
   tg.record('main', 'chiron', 'cm115')
+  const sid = crypto.randomUUID()
+  const dir = join(root, 'home', '.claude', 'projects', join(root, 'ws').replace(/[^a-zA-Z0-9]/g, '-'))
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(root, 'lanes', 'main-expected'), sid)
+  const before = Date.now() + 5
+  const assistant = (at: number) => JSON.stringify({ type: 'assistant', message: { id: 'one-response' }, timestamp: new Date(at).toISOString() }) + '\n'
+  writeFileSync(join(dir, sid + '.jsonl'), assistant(before) + assistant(before + 2))
+  for (const session of ['main', 'kot.mail.4', 'kot.reflex.38']) tg.record(session, 'eve', 'cm120', before + 1)
   const args = { to: 'eve', text: 'GO', if_no_newer_from: 'seen', because: '等結果', title: '確認', ask: '確認' }
   const reply = { id: 81, body: 'GO', if_no_newer_from: 'seen' }
   await client!.callTool({ name: 'send_to_agent', arguments: { ...args, line: 'call' } })
   expect(lastSend()).toMatchObject({ if_no_newer_from: 'cm105', seen_ids: ['cm105', 'cm99'] })
   await client!.callTool({ name: 'mailbox_reply', arguments: reply })
   expect(guarded.at(-1)).toMatchObject({ if_no_newer_from: 'cm105' })
-  await inboxRpc('mail-tool', { name: 'mailbox_reply', args: reply, lane: 'kot.mail.4' })
+  await inboxRpc('mail-tool', { name: 'mailbox_reply', args: reply, lane: 'kot.mail.4', before })
   expect(guarded.at(-1)).toMatchObject({ if_no_newer_from: 'cm91' })
-  await laneSend({ ...args, line: 'mail' })
+  await laneSend({ ...args, line: 'mail', before })
   expect(guarded.at(-1)).toMatchObject({ if_no_newer_from: 'cm104' })
-  await laneSend(args)
+  await laneSend({ ...args, before })
   expect(lastSend()).toMatchObject({ if_no_newer_from: 'cm104' })
 }, 30000)
 

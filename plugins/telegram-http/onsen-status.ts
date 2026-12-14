@@ -774,6 +774,7 @@ export class TurnWatch {
   /** WO-172: a colleague's items the open turn took in (their msg ids), for its bound */
   private peerIds: string[] = []
   constructor(readonly o: { dir: () => string | null; facts: DeliveryFacts; joey: JoeyOf; changed: () => void; tailBytes?: number; rescanMs?: number; now?: Now
+    peerTaken?: (meta: Record<string, string>, at: number) => void
     session?: () => string | null; turnEnded?: (t: TurnEnded) => void }) {
     this.bornMs = this.now()
   }
@@ -872,6 +873,7 @@ export class TurnWatch {
   private takeIn(text: string, at: string): void {
     const t = Date.parse(at)
     for (const a of channelTags(text)) {
+      if (a.onsen_peer_id) this.o.peerTaken?.(a, Math.max(t, this.latestMs))
       if (!/telegram/.test(a.source ?? '')) { if (a.btcc_msg_id && this.inTurn && !this.peerIds.includes(a.btcc_msg_id)) this.peerIds.push(a.btcc_msg_id); continue }   // WO-172
       const j = this.o.joey(a)
       if (!j) continue

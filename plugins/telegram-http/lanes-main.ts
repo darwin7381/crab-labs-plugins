@@ -53,7 +53,7 @@ import { mayTakeItem, personMember, personMessage, type ItemRef } from './onsen-
 import type { ItemReceiver, Outcome, ReportFields } from './onsen-receive.ts'
 
 export type MainEnv = {
-  peerDelivery?: (session: string, meta?: Record<string, string>, refs?: ItemRef[]) => void
+  peerDelivery?: (session: string, meta?: Record<string, string>, refs?: ItemRef[], at?: number) => void
   itemReceiver?: () => ItemReceiver | undefined
   journal: Journal
   agent: string
@@ -705,7 +705,7 @@ export function createMain(E: MainEnv) {
   function delivered(ids: string[]): void {
     if (E.peerDelivery) for (const id of ids) {
       const row = J().get('msg', id)
-      if (row) E.peerDelivery('main', row.notif?.params?.meta, row.onsen_items)
+      if (row?.state === 'bound') E.peerDelivery('main', row.notif?.params?.meta, row.onsen_items, Date.parse(row.bound_at))
     }
     const pending = pendingUndelivered()
     if (!pending && !stuck?.undelivered) return

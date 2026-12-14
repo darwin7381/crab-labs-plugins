@@ -450,13 +450,22 @@ test('take resolves seen for delivered reply and pushed mail Items only, even wi
     const row = r.f.add('210', kind, { from: 'eve', payload: { text: '可以，做', no_reply: true, reply_to_id: 12 } })
     const guard = () => r.deliveries.options('main', 'eve', 'seen').if_no_newer_from
     r.offerOk(false)
-    r.enqueue(row)
+    const did = r.enqueue(row)
     await until(() => r.offers.length === 1); await r.sync()
     expect(guard()).toBeUndefined()
     r.offerOk(true)
     r.m.statusChanged()
     await until(() => r.offers.length === 2)
+    expect(guard()).toBeUndefined()  // offered only
+    await r.hook('UserPromptSubmit', { dids: [did] })
     expect(guard()).toBe('cm210')
+    await Bun.sleep(2)
+    const start = Date.now()
+    // A pull-mode peer message can be bound at a sibling tool boundary.
+    r.m.enqueue('peer', { method: 'notifications/claude/channel', params: { content: 'NO', meta: { user: 'eve', onsen_peer_id: 'cm211' } } })
+    await r.hook('PostToolUse', { tool_name: 'Bash' })
+    expect(guard()).toBe('cm211')
+    expect(r.deliveries.options('main', 'eve', 'seen', start)).toEqual({ if_no_newer_from: 'cm210', seen_ids: ['cm210'] })
     expect(r.deliveries.options('adam.mail.1', 'eve', 'seen')).toHaveProperty('error')
   }
 })

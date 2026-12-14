@@ -50,7 +50,7 @@ import {
 } from './lanes-boundary.ts'
 import { callUsage, maxUsage, type CallUsage } from './transcript-usage.ts'
 export { callUsage, freshTokens, maxUsage, type CallUsage } from './transcript-usage.ts'
-import { genuineAssistantModelFile, isGenuineAssistant } from './liveness.ts'
+import { assistantStart, genuineAssistantModelFile, isGenuineAssistant } from './liveness.ts'
 import { MESSAGE_TOOL } from './message-tool.ts'
 import { WATCH_TOOL } from './watch-tool.ts'
 import { CHAT_HISTORY_TOOL, FORM_CLOSE_TOOL } from './onsen-tool.ts'
@@ -217,12 +217,12 @@ export interface LanesDeps {
   readMail?: (id: string, session: string) => void
   /** inbox role: mesh send with lane extras; resolves the minted btcc id */
   meshSend?: (to: string, text: string, replyTo: number | undefined, noReply: boolean,
-              extra: { thread?: string; hop?: number; lane?: string; owner?: string; urgency?: 'silent'; turn_id?: string; call?: string },
+              extra: { before?: number; thread?: string; hop?: number; lane?: string; owner?: string; urgency?: 'silent'; turn_id?: string; call?: string },
               /** lanes-golive (C2): the line and its fields (fleet-mail.ts send_to_agent); absent = a call (the router's own replies) */
               send?: LaneSendFields) => Promise<{ text: string; msgId?: number; callId?: string; delivered: boolean; isError?: boolean }>
   /** inbox role, lanes-golive (C2): one of the agent's mailbox tools for the mail lane `lane` (fleet-mail.ts callInboxTool); `to` = the original sender of a
    *  mail it replies to (the disclosure check ran on it) */
-  mailTool?: (name: string, args: Record<string, unknown>, lane: string) => Promise<{ text: string; isError: boolean; to?: string; mail?: OpenedMail; mail_id?: number; deadline?: string; no_reply?: boolean }>
+  mailTool?: (name: string, args: Record<string, unknown>, lane: string, before?: number) => Promise<{ text: string; isError: boolean; to?: string; mail?: OpenedMail; mail_id?: number; deadline?: string; no_reply?: boolean }>
   /** receipt note (btcc-ack-auth): `note` is the run's one line, BTCC's field (scheduler.py complete_run reads note, stores outcome_note; it never read summary) */
   schedulerCall?: (runId: string, action: 'ack' | 'complete', outcome?: string, note?: string) => Promise<string>
   /** inbox role, WO-205 (Chiron mesh-13475): M2's registry disagreement as a BTCC page alert (POST /api/fleet/main-registry, this daemon's mesh credential) */
@@ -3897,7 +3897,7 @@ function syncSteer(laneId: string, restored?: QItem): void {
       runRec(q, 'running', { [field]: members.map(lightEv) })
     }
     itemReceiver?.bind(refs, laneId, s.run)
-    D.peerDelivery?.(laneId, s.ev.meta, refs)
+    D.peerDelivery?.(laneId, s.ev.meta, refs, m.at)
     confirmMailRead(s.ev.id, s.ev.mail_call, laneId)
   }
   if (left.length !== list.length) { setPendingSteer(laneId, left); saveState() }
@@ -7187,6 +7187,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
   if (!lane) throw new Error('lane gone')
   // The lane alias uses the same disclosure, obligations and delivery path.
   if (name === 'send_to_agent') name = 'reply_agent'
+  const cutoff = a?.if_no_newer_from != null ? { before: assistantStart(lane.transcript) } : {}
   if (name === 'reply_agent' || name === 'mailbox_reply') syncSteer(tok.lane)
   ;(tok.calls ??= []).push({ name: `mcp__lane__${name}`, input: a })
   const th = threadById(lane.thread)
@@ -7235,7 +7236,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       if (th && call) { th.last = nowIso(); if (gate.count) th.ask_cls = tok.cls; if (!th.peer) th.peer = to }
       saveState()
       const answered = call ? callAnswered(to, a.reply_to) : a.reply_to ? callOfEvent(tok.evId) : null           // WO-175 item 2: the Call this answers, named in the send's refs
-      const r = await laneMeshSend({ to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread: lane.thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
+      const r = await laneMeshSend({ ...cutoff, to, text, reply_to: a.reply_to, no_reply: noReply, ...(call ? { thread: lane.thread, hop } : {}), lane: lane.id, owner: ownerOf(tok.evId), turn_id: tok.runId,
         ...(answered ? { call: answered.id } : {}), ...f })   // WO-172: the run is its turn
       if (call) hopDelivered(th, hop, r)
       if (call && (r?.msgId != null || r?.callId && !noReply)) {
@@ -7259,8 +7260,8 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       { const g = await mainSameMatterGate(tok, lane, name, a); if (g) return g }       // WO-144 point 8: check / reply on the mail the main is handling now
       if (name === 'mailbox_reply') { const w = ownerClaimWarning(tok, events.get(tok.evId), String(a.body ?? ''), 'mailbox_reply', `mail:${Number(a?.id)}`); if (w) return w }
       const mailId = Number(a?.id)
-      const callMailbox = (tool: string) => mailToolHook ? mailToolHook({ name: tool, args: a, lane: lane.id })
-        : inboxPost('/lanes/mail-tool', { name: tool, args: a, lane: lane.id })
+      const callMailbox = (tool: string) => mailToolHook ? mailToolHook({ name: tool, args: a, lane: lane.id, ...cutoff })
+        : inboxPost('/lanes/mail-tool', { name: tool, args: a, lane: lane.id, ...cutoff })
       const handed = (owner: string) => `信 #${mailId} 是呼叫的答案，交由${owner === 'main' ? '主線' : owner}處理。保留在信箱，跳過這封。`
       if (name === 'mailbox_open') tok.mailOpenTried = true
       if (name === 'mailbox_open' || name === 'mailbox_check') {
@@ -9458,7 +9459,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       const replyTo = b.reply_to != null && /^\d+$/.test(String(b.reply_to)) ? Number(b.reply_to) : undefined
       const line = lineOf(b.line)
       const r = await D.meshSend!(String(b.to ?? ''), String(b.text ?? ''), replyTo, b.no_reply === true,
-        { thread: b.thread, hop: Number(b.hop) || undefined, lane: b.lane, ...(b.owner ? { owner: String(b.owner).slice(0, 48) } : {}), ...(b.urgency === 'silent' ? { urgency: 'silent' as const } : {}),
+        { before: b.before, thread: b.thread, hop: Number(b.hop) || undefined, lane: b.lane, ...(b.owner ? { owner: String(b.owner).slice(0, 48) } : {}), ...(b.urgency === 'silent' ? { urgency: 'silent' as const } : {}),
           ...(typeof b.turn_id === 'string' && b.turn_id ? { turn_id: b.turn_id.slice(0, 120) } : {}),          // WO-172: the turn the lane sends it in
           ...(b.call != null && /^\d{1,18}$/.test(String(b.call)) ? { call: String(b.call) } : {}) },      // WO-175 item 2: the Call it answers (the router's callAnswered)
         line ? { line, ...(b.if_no_newer_from != null ? { if_no_newer_from: b.if_no_newer_from } : {}),
@@ -9477,7 +9478,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       if (!(MAIL_LANE_TOOL_NAMES.includes(name) || DECISION_LANE_TOOL_NAMES.includes(name)) || !D.mailTool) { sendJson(res, 200, { text: `no mailbox tool ${name}`, isError: true }); return true }
       // WO-127: decide_later for any lane; mailbox_card is the mail lane's (lane id <agent>.mail.<n>)
       if (name === 'mailbox_card' && !/\.mail\.\d+$/.test(String(b.lane ?? ''))) { sendJson(res, 200, { text: 'mailbox_card is the mail lane\'s', isError: true }); return true }
-      sendJson(res, 200, await D.mailTool(name, (b.args ?? {}) as Record<string, unknown>, String(b.lane ?? 'lane'))); return true
+      sendJson(res, 200, await D.mailTool(name, (b.args ?? {}) as Record<string, unknown>, String(b.lane ?? 'lane'), b.before)); return true
     }
     // M1 transport: the tg daemon offers an item that came in by mesh; it goes out through this daemon's MCP stream of the main process (pid)
     if (p === '/lanes/offer' && req.method === 'POST') {
