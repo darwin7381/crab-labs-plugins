@@ -29,7 +29,8 @@ await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1
 const call = (prompt.includes('C2 scheduled receipt') || prompt.includes('peer receipt'))
   ? { name: 'receipt', arguments: JSON.parse(readFileSync('receipt-input.json', 'utf8')) }
   : prompt.includes('explicit handover')
-  ? { name: 'handoff_main', arguments: { text: 'The owner needs the original alert and the pending decision.' } }
+  ? { name: 'handoff_main', arguments: { text: 'The owner needs the original alert and the pending decision.',
+    ...(prompt.includes('routine explicit handover') ? { urgency: 'can_wait' } : {}) } }
   : { name: 'notify_joey', arguments: { text: 'The fixture alert was handled.', outcome: 'normal' } }
 const result = await client.callTool(call)
 if (result.isError) throw Error('fixture lane tool failed')

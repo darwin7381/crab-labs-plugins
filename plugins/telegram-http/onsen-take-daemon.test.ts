@@ -1512,6 +1512,28 @@ test('a busy lane slot leaves the next alert waiting; its run receives the claim
   expect(records().some(r => r.rec === 'msg' && (r.kind === 'handoff' || r.kind === 'carry'))).toBe(false)
 }, 18000)
 
+test('a routine lane handoff through take waits for Stop, then holds the main for a Joey report', async () => {
+  const { d, offers, hook } = await connectedMain(root => ({ ...scriptedLane(root), LANES_WAKE_DECIDE: 'adam' }))
+  await hook('UserPromptSubmit', { dids: [] })
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const text = 'routine explicit handover of a delivery'
+  const row = d.f.add('routine-handoff', 'call', { from: 'eve', payload: { text, line: 'call' } })
+  await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.attention?.urgency === 'can_wait'), 10000)
+  expect(offers).toHaveLength(0)
+  expect((await hook('PostToolUse', { tool_name: 'Read' })).additionalContext ?? '').not.toContain(text)
+  expect(row.state).toBe('waiting')
+  // Wait for the first status observation. An offline main cannot take an Item.
+  let delivery: any
+  expect(await until(async () => !!(delivery = await hook('Stop', { phase: 'check' })).block, 8000)).toBe(true)
+  expect(delivery.block).toContain('處理完由你回報 Joey 一次')
+  expect(delivery.block).toContain(text)
+  await waitFor(() => row.claim?.session_id === 'main')
+  for (let i = 0; i < 2; i++) {
+    const check = await hook('Stop', { phase: 'check', stop_hook_active: true })
+    expect(check.block).toContain('回 Joey 一句')
+  }
+}, 22000)
+
 test('C3: while the lane is still exiting, the idle main takes its hand-back with the note', async () => {
   const { d, offers, hook } = await connectedMain(root => {
     writeFileSync(join(root, 'hold-after-handoff'), '')
