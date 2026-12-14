@@ -30,9 +30,22 @@ function networkCode(error: Error): string | undefined {
 
 export const KEEP_ALIVE = { keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_000 } as const
 
-function newAgent(): Dispatcher {
+// Dual-stack racing (autoSelectFamily) under Bun 1.3's node:tls can hand undici a
+// socket whose certificate is checked against the IP instead of the host name:
+// ERR_TLS_CERT_ALTNAME_INVALID "Cert does not contain a DNS name". On the Mac mini
+// (bun 1.3.11, undici 6.21.3) 5–10 of 320 requests to api.telegram.org and
+// core.kbro.ai failed that way; with racing off and the host as servername, 0 of 640
+// (2026-12-14, Epeius #209020: the bridge on 744c5e8 had 118 such errors in 80 s).
+export function agentOptions(origin: string) {
+  const host = new URL(origin).hostname
+  const connect = isIP(host) ? { autoSelectFamily: false } : { autoSelectFamily: false, servername: host }
+  return { ...KEEP_ALIVE, autoSelectFamily: false, connect }
+}
+
+function newAgent(origin: string): Dispatcher {
+  const opts = agentOptions(origin)
   return process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY
-    ? new EnvHttpProxyAgent(KEEP_ALIVE) : new Agent(KEEP_ALIVE)
+    ? new EnvHttpProxyAgent(opts) : new Agent(opts)
 }
 
 // Count completed exchanges, including a disconnect in the response body. Any HTTP
@@ -43,7 +56,7 @@ class OriginPools extends Dispatcher {
 
   override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandlers): boolean {
     const origin = String(opts.origin)
-    const pool = this.pools.get(origin) ?? { agent: newAgent(), failures: 0 }
+    const pool = this.pools.get(origin) ?? { agent: newAgent(origin), failures: 0 }
     this.pools.set(origin, pool)
     const observed: Dispatcher.DispatchHandlers = new DecoratorHandler(handler)
     observed.onComplete = trailers => {
