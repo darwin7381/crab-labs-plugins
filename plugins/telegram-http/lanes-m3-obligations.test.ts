@@ -363,7 +363,10 @@ test('002j P24 / 002k C4, 002q B09: a peer\'s request handed to the main: the ro
   expect(obs(p.id).find(o => o.id === owed.id).state).toBe('open')
   expect(await call(p.tok, 'reply_agent', { line: 'call', because: 'test (the call line)', to: 'eve', text: '再補一句' })).toContain('eve already got a message about this event')   // one of its own
   await end(p.lane)
-  await L.mainSentTo('eve', 'adam#t-unrelated', null, '')                                    // another thread, no text: nothing closes
+  // A text match cannot substitute for a reference, even outside the handoff turn.
+  const before = jevCalls.length
+  await withJev(() => L.mainSentTo('eve', 'adam#t-unrelated', null, '可以，週五前給你', '70098'))
+  expect(jevCalls.length).toBe(before)
   expect(obs(p.id).find(o => o.id === owed.id).state).toBe('open')
   await L.mainSentTo('eve', E().get(p.id)!.thread, null, '可以，週五前給你', '70099')
   expect(obs(p.id).find(o => o.id === owed.id)).toMatchObject({ state: 'met', by: 'send_to_agent (thread)', ref: '70099' })
@@ -497,7 +500,7 @@ test('commitment_reschedule changes one deadline in the journal and watch, and o
 test('002s C07: a message keeps an answer the main owes, never a commitment: the message that tells the peer of it does not close it, commitment_done does', async () => {
   const mainSid = 'mcp-m3-main'
   L.__setMainConnected(mainSid)
-  // the smoke's case: the commitment is the only open item of that peer; the promise aid would pick it (the stand-in picks the first item, 0.98)
+  // The commitment is the only open item of that peer.
   const out = await L.callMainTool('commitment', { who: 'frank', what: '/v2/orders/bulk 週五前上線（Joey 找人做）', by: '週五前' }, mainSid)
   const id = out.match(/id (cm-[0-9a-f]+)/)![1]
   const c0 = jevCalls.length
@@ -600,9 +603,9 @@ test('002l D16, PL2 G06 / B02 / E01: the main\'s reply is a request against the 
   const owed = () => obs(p.id).find(o => o.kind === 'peer' && o.owner === 'main')!
   await L.mainSentTo('eve', null, '9900', '回覆另一則訊息', '7000', true, { quoteOnly: true })
   expect(owed().state).toBe('open')
-  await L.mainSentTo('eve', null, null, '還在確認', '7001', false)
+  await L.mainSentTo('eve', null, p.id, '還在確認', '7001', false)
   expect(owed().state).toBe('open')                                                           // not delivered: still owed
-  await L.mainSentTo('eve', null, null, '可以，週五前給你', '7002', true)
+  await L.mainSentTo('eve', null, p.id, '可以，週五前給你', '7002', true)
   expect(owed()).toMatchObject({ state: 'met', by: 'send_to_agent', ref: '7002' })
   expect(E().get(p.id)!.main_sends.map((x: any) => x.ref)).toEqual(['1015', '7001', '7002'])
   M1joey: {

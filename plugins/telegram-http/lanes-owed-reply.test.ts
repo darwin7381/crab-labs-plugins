@@ -21,7 +21,7 @@ writeFileSync(join(dir, env.LANES_TG_PORT), 'test')
 const L = await import('./lanes.ts?owed-reply') as typeof import('./lanes.ts')
 const sid = randomUUID(), pid = process.pid
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
-  authOk: (v: string) => v === 'Bearer test', registryNames: () => ['chiron', 'sonn', 'sandwich-master', 'sandwich-duke'],
+  authOk: (v: string) => v === 'Bearer test', registryNames: () => ['chiron', 'sonn', 'sandwich-master', 'sandwich-duke', 'atlas'],
   notifySession: async () => true, streamOpen: () => true, toolsChanged: () => {}, sendBot: async () => 1, joeyChatId: () => '1' } as any)
 writeFileSync(join(dir, 'main-expected'), sid)
 L.__noteMcpPid('mcp-main', pid)
@@ -299,13 +299,52 @@ test('main mailbox_check meets the checked letter with or without a waiver or a 
   await t.end()
 })
 
-test('one delivered send_to_agent meets both answers to its peer in this turn', async () => {
-  const one = letter(), two = letter(), other = letter(undefined, 'sonn')
+test('WO-227 #209039: a fresh call leaves three Atlas answers owed, a quote answers one, a thread reply answers the rest', async () => {
+  const thread = 'atlas#t-ace1'
+  const calls = [
+    peerMessage('227003', '請確認甲表還有幾筆？', { id: 'item-3-v1', from: 'atlas', thread }),
+    peerMessage('227005', '請回報第一筆差額？', { id: 'item-5-v1', from: 'atlas', thread }),
+    peerMessage('227006', '請回報第二筆差額？', { id: 'item-6-v1', from: 'atlas', thread }),
+  ]
+  for (const ev of calls) L.toMainDirect(ev)
+  const t = await bindTurn(calls.map(ev => ev.id), true)
+  const owed = () => calls.flatMap(ev => E.mainObs(ev.id).filter(o => o.kind === 'peer').map(o => o.req))
+  const answers = () => calls.map(ev => E.get(ev.id)!.obligations.find((o: any) => o.kind === 'peer').ref)
+  expect(owed()).toEqual(['227003', '227005', '227006'])
+  await L.noteMainOutbound(227011, undefined, undefined, 'atlas', '請另外確認丙表欄位。')
+  expect(owed()).toEqual(['227003', '227005', '227006'])
+  for (const ev of calls) expect(E.get(ev.id)!.main_sends.some((s: any) => s.to === 'atlas')).toBe(false)
+  // The inbox also fills in the thread when it recognizes reply_to.
+  await L.noteMainOutbound(227012, thread, 4, 'atlas', '第一筆差額是 3。', 227005)
+  expect(owed()).toEqual(['227003', '227006'])
+  expect(answers()).toEqual([undefined, '227012', undefined])
+  await L.noteMainOutbound(227013, thread, 5, 'atlas', '還有兩筆，第二筆差額是 5。')
+  expect(owed()).toEqual([])
+  expect(answers()).toEqual(['227013', '227012', '227013'])
+  expect((await t.stop()).block).toBeUndefined()
+  await t.end()
+})
+
+test('a delivery ID identifies one member of a batch, including on a later turn', async () => {
+  const thread = 'adam#t-feed'
+  const one = letter(undefined, 'chiron', false, thread), two = letter(undefined, 'chiron', false, thread)
+  const t = await turn(one, two)
+  const did = L.__main().items(r => r.event === two.event)[0]!.id
+  await t.end()
+  await L.noteMainOutbound(94, thread, undefined, 'chiron', '回覆第二件', did)
+  expect(one.record().state).toBe('handed')
+  expect(two.record()).toMatchObject({ state: 'met', by: 'send_to_agent (reply_to)', ref: '94' })
+  await mailbox(one)('mailbox_check')
+})
+
+test('one delivered thread reply meets both answers to that peer on that thread', async () => {
+  const thread = 'adam#t-bbbb'
+  const one = letter(undefined, 'chiron', false, thread), two = letter(undefined, 'chiron', false, thread), other = letter(undefined, 'sonn', false, thread)
   const t = await turn(one, two, other)
-  await L.noteMainOutbound(90, undefined, undefined, 'chiron', '完成', undefined, false)
+  await L.noteMainOutbound(90, thread, undefined, 'chiron', '完成', undefined, false)
   expect(one.record().state).toBe('handed')
   expect(two.record().state).toBe('handed')
-  await L.noteMainOutbound(91, undefined, undefined, 'chiron', '完成', undefined, true)
+  await L.noteMainOutbound(91, thread, undefined, 'chiron', '完成', undefined, true)
   for (const m of [one, two]) expect(m.record()).toMatchObject({ state: 'met', by: 'send_to_agent', ref: '91' })
   expect(other.record().state).toBe('handed')
   await mailbox(other)('mailbox_check')
@@ -313,16 +352,19 @@ test('one delivered send_to_agent meets both answers to its peer in this turn', 
   await t.end()
 })
 
-test('send_to_agent meets current answers and those named by its quote and thread', async () => {
+test('a quote targets only its request across turns, even with a thread and another answer in the current turn', async () => {
   const quoted = letter(), threaded = letter(undefined, 'chiron', false, 'adam#t-aaaa'), current = letter()
   const t = await turn(current)
   await L.noteMainOutbound(90, 'adam#t-aaaa', undefined, 'chiron', '引用來信', 'mesh-' + quoted.id, true, { quoteOnly: true })
   for (const m of [current, quoted, threaded]) expect(m.record().state).toBe('handed')
   await L.noteMainOutbound(92, 'adam#t-aaaa', undefined, 'chiron', '完成', 'mesh-' + quoted.id, true)
-  expect(current.record().by).toBe('send_to_agent')
+  expect(current.record().state).toBe('handed')
   expect(quoted.record().by).toBe('send_to_agent (reply_to)')
+  expect(threaded.record().state).toBe('handed')
+  await L.noteMainOutbound(93, 'adam#t-aaaa', undefined, 'chiron', '完成')
   expect(threaded.record().by).toBe('send_to_agent (thread)')
-  expect((await t.stop()).block).toBeUndefined()
+  expect((await t.stop()).block).toContain('回 chiron')
+  await mailbox(current)('mailbox_check')
   await t.end()
 })
 

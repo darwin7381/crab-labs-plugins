@@ -7073,7 +7073,7 @@ function itemUndone(it: Row): void {
 // M1 knows prompt → items → events: the events whose items are bound to the main's running turn are what that turn handles. A Telegram reply of the
 // main is a request against them: it meets their Joey line (handed to the main, or still owed), it rings a critical event's ring that nobody rang
 // yet, and each event records the send (`main_sends`, with main_seen: the digest does not repeat to the main what it did). A delivered send_to_agent meets
-// the answers this turn owes its recipient and any it names by thread or reply_to. An ordinary take quote leaves those obligations open.
+// only the answers it identifies by reply_to or, for a thread reply, by thread. An ordinary take quote leaves those obligations open.
 // The tier (design/notify 「用哪一級通知、什麼格式，由分流器依『類別 × 義務 × 結果』決定」): the highest tier the obligations the line meets require.
 // Joey's own message requires an ordinary (push) answer; a critical event's ring nobody rang requires a push; a lane's event handed to the main
 // requires its class's tier (a push class whose ring already rang is silent). The notify profile still rules (default = everything rings).
@@ -7175,21 +7175,6 @@ function routerToldJoey(ids: string[], messageId: number | 'onsen' | null, rule:
     events.push(id, 'router_sends', { to: 'joey', ref: String(messageId), at: nowIso(), rule })
   }
 }
-/** the main sent `to` a message (send_to_agent), delivered or not: a request against the answers the events of its turn owe that agent. Met only on
- *  delivery. Returns the events it answered (none: the explicit references and the promise aid decide, mainSentTo). */
-function mainSentInTurn(to: string, ref: string, delivered: boolean): string[] {
-  const turn = mainTurn(), hit: string[] = []
-  if (!turn) return hit
-  const peer = to.toLowerCase()
-  for (const e of turn.events) {
-    const owed = events.mainObs(e.id).filter(o => o.kind === 'peer' && o.to === peer)
-    if (!owed.length) continue
-    if (delivered) for (const o of owed) events.set(e.id, o.id, { state: 'met', by: 'send_to_agent', ref }, { tool: 'send_to_agent' })
-    events.push(e.id, 'main_sends', { to: peer, ref, at: nowIso(), delivered, prompt: turn.prompt }, true)
-    hit.push(e.id)
-  }
-  return hit
-}
 
 // ------------------------------------------------------------------ 002j: a request only the main can agree to (problem 24)
 // When a lane hands a peer's request to the main, the router tells the peer in fixed words who decides and by when. 002q (B09, A05 50006): that
@@ -7263,24 +7248,7 @@ async function interimToPeer(lane: Lane, tok: RunTok, hid: string, dueAt?: numbe
   const warning = hopWarning(hop, r.msgId)
   return { to: from, receipt: warning ? receipt + '\n' + warning : receipt }
 }
-// 002k (C4, 002j group C): a main send answers a promise only when it says so: its thread is the promise's thread, or it quotes the peer's request or the
-// router's interim message (reply_to), or, when neither matches, Jev chooses among the OPEN promises of that peer by their texts (model aid; "none" is an
-// allowed answer; confidence >= 0.7). A failed Jev call closes nothing.
-const PROMISE_MATCH_P = (): number => Number(process.env.LANES_PROMISE_MATCH_P ?? 0.7)
-type OpenPromise = { ev: Row; o: Ob }
-async function jevMatchPromise(open: OpenPromise[], peer: string, text: string): Promise<OpenPromise | null> {
-  const r = await jevAsk(
-    { setting: `An AI agent sent \`message\` to the agent ${peer}. \`open_requests\` are requests from ${peer} that were told the agent's main session would answer them.`,
-      message: { recipient: peer, text: text.slice(0, 3000) }, open_requests: open.map(p => ({ id: p.o.id, text: p.o.what ?? '' })) },
-    { which: { type: 'choice', instructions: 'Which item of `open_requests` does `message` answer?', criteria: { ...Object.fromEntries(open.map(p => [p.o.id, null])), none: 'It answers none of them (another topic)' } } },
-    'genesis-promise-match/1', undefined,
-    { dir: LANES_DIR, site: 'promise-match-C4', inputs: { peer, text: text.slice(0, 200), open: open.map(p => ({ id: p.o.id, what: (p.o.what ?? '').slice(0, 80) })) }, p: a => a.which?.confidence })
-  const c = r.answers?.which?.choice, conf = Number(r.answers?.which?.confidence ?? 0)
-  try { appendFileSync(join(LANES_DIR, 'run', 'promise-match.jsonl'), JSON.stringify({ ts: nowIso(), peer, open: open.map(p => p.o.id), choice: c ?? null, confidence: conf, error: r.error ?? null, ms: r.ms }) + '\n') } catch {}
-  if (r.error || !r.answers) { D.log('warn', `lanes: promise match for the send to ${peer} failed (${r.error}); nothing closed`); return null }
-  return c && c !== 'none' && conf >= PROMISE_MATCH_P() ? open.find(p => p.o.id === c) ?? null : null
-}
-function keepPromise(p: OpenPromise, how: string, ref: string): void {
+function keepPromise(p: { ev: Row; o: Ob }, how: 'thread' | 'reply_to', ref: string): void {
   const late = !!p.o.told
   events.set(p.ev.id, p.o.id, { state: 'met', by: `send_to_agent (${how})`, ...(ref ? { ref } : {}) }, { tool: 'send_to_agent' })
   events.push(p.ev.id, 'main_sends', { to: p.o.to, ref, at: nowIso(), delivered: true, matched: how }, true)   // 002r (C07): the event records the send that kept it, as a send in its own turn does
@@ -7288,38 +7256,32 @@ function keepPromise(p: OpenPromise, how: string, ref: string): void {
     text: `主線已回覆 ${p.o.to}（${p.o.sent ? `系統告訴過對方 ${simTime(p.o.due_at!)} 前會回的那件事` : '交給主線、要回對方的那件事'}${late ? '；過了時間才回' : ''}）`, refs: { obligation: p.o.id, matched: how, late } })
   logos('lane.promise.kept', { obligation: p.o.id, peer: p.o.to, late, matched: how })
 }
-/** A delivered send meets the answers owed to this peer in the current turn and any open answers named by its thread or quote.
- *  With no match, use the existing promise aid.
- *  002s: an ANSWER is what a message keeps. A commitment (level `commitment`: something to deliver by a time) is closed by commitment_done only: in
- *  002s's smoke (C07 s3) the main recorded 「/v2/orders/bulk 週五前」 and one second later the message that TOLD Eve so was matched to it (the only open
- *  item of that peer, confidence 0.98) and closed it; a later message on the same thread would have closed it the same way. */
-export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true,
+/** WO-227: a quote identifies a specific request even when the inbox also filled in its thread.
+ *  Only a thread reply without a quote answers the peer's batch on that thread. A fresh call
+ *  has neither reference. Turn membership controls the journal entry, never the match. */
+export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, _text?: string, ref = '', delivered = true,
   options: { quoteOnly?: boolean } = {}): Promise<string[]> {
-  if (!events || options.quoteOnly) return []
-  const inTurn = mainSentInTurn(String(to), ref, delivered)
-  if (!delivered || (inTurn.length && !thread && replyTo == null)) return inTurn
-  const peer = String(to).toLowerCase()
-  const open: OpenPromise[] = []
-  // 002w (B, gap 9): an answer handed to the main (owner lane, `handed`) as well as one the router promised in its name (owner main, `open`)
-  for (const ev of events.rows(r => r.state === 'open')) for (const o of events.mainObs(ev.id))
-    if (o.kind === 'peer' && o.to === peer) open.push({ ev, o })
-  if (!open.length) return inTurn
-  const rt = String(replyTo ?? '')
+  const rt = String(replyTo ?? '').trim()
+  if (!events || options.quoteOnly || (!rt && !thread)) return []
+  const peer = to.toLowerCase()
   const eventId = rt.startsWith('m-') ? journal.get('msg', rt)?.event : rt
   const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
-  const met = [...inTurn]
-  for (const p of open) {
-    const byThread = thread && p.ev.thread === thread
-    const byQuote = rt && (p.o.req === quotedId || p.o.sent === quotedId || p.ev.id === eventId || p.o.mail_id === quotedId)
-    if (!byThread && !byQuote) continue
-    keepPromise(p, byThread ? 'thread' : 'reply_to', ref)
-    met.push(p.ev.id)
+  const turn = mainTurn()
+  const inTurn = new Set(turn?.events.map(e => e.id))
+  const met: string[] = []
+  for (const ev of events.rows(r => r.state === 'open')) {
+    if (!rt && ev.thread !== thread) continue
+    for (const o of events.mainObs(ev.id)) {
+      if (o.kind !== 'peer' || o.to !== peer) continue
+      if (rt && ev.id !== eventId && o.req !== quotedId && o.mail_id !== quotedId) continue
+      if (turn && inTurn.has(ev.id)) {
+        if (delivered) events.set(ev.id, o.id, { state: 'met', by: 'send_to_agent', ref }, { tool: 'send_to_agent' })
+        events.push(ev.id, 'main_sends', { to: peer, ref, at: nowIso(), delivered, prompt: turn.prompt }, true)
+      } else if (delivered) keepPromise({ ev, o }, rt ? 'reply_to' : 'thread', ref)
+      if (delivered) met.push(ev.id)
+    }
   }
-  if (met.length || !text?.trim()) return met
-  const hit = await jevMatchPromise(open, peer, text)
-  if (!hit || !events.mainObs(hit.ev.id).some(o => o.id === hit.o.id)) return []
-  keepPromise(hit, 'jev', ref)
-  return [hit.ev.id]
+  return met
 }
 
 /** the due sweep (every second): what nobody met by its due time, the router does. This one sweep replaces the critical ring (45 s), the hand-over
@@ -10345,8 +10307,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
         if (isCall && b.msgId != null && where.thread && !b.thread && where.from.startsWith('reply_to')) S.outbound[String(b.msgId)].thread = where.thread
         ledger({ lane: 'main', thread: b.thread ?? (where.from.startsWith('reply_to') ? where.thread : null), event: ref ? `main-send-${ref}` : undefined, kind: 'action',
           text: `${tool} → ${String(b.to)}：${peerPreview(String(b.text), 300, b.msgId, b.line ?? 'call')}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
-        // PL2: the turn's events first; 002j/002k C4: a promise it names. 002w (F, gap 16): then the one promise check, onto the event the send is about (the
-        // one it answered, else its turn's first). Not awaited: the send is long done
+        // File a new commitment on the request this send answered, falling back to the turn's first event.
         const turnEv = b.quote_only ? undefined : mainTurn()?.events[0]?.id
         const answered = mailReply
           ? Promise.resolve(b.delivered === true ? meetMailAnswer(Number(b.reply_to), String(b.to), 'mailbox_reply', ref) : [])

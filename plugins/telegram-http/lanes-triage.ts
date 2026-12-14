@@ -19,7 +19,7 @@ export const triageOn = (): boolean => process.env.LANES_TRIAGE_SHADOW === '1'
 
 // ------------------------------------------------------------------ 002k: one log of every Jev call (run/jev-calls.jsonl)
 // Joey wants every Jev call logged with its time. Each call site keeps its own file (triage-shadow.jsonl, report-check.jsonl,
-// proposal-review.jsonl, main-commitment.jsonl, promise-match.jsonl, the hooks' gate files); this is the one file that has them all,
+// proposal-review.jsonl, main-commitment.jsonl, the hooks' gate files); this is the one file that has them all,
 // in the same shape: ts, site, question (the full question set sent), inputs (short excerpts or ids), answer (what Jev returned),
 // p (the number the site's rule thresholds on, null when there is none), ms, err. A failed call is logged too (answer null, err set).
 // The lab's collect_logs.py passes the file through as it is.
