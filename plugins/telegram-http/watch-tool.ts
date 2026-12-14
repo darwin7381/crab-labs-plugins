@@ -187,7 +187,9 @@ export class Watch {
       m.rows = children.children.map(r => watchRow(r,m.id,now))
       m.shells_scanning = !!children.shells_scanning
       m.shells_history_limited = !!children.shells_history_limited
-      m.running = children.running
+      // The child list can contain only jobs or shells even when the transcript
+      // is missing. Keep the screen count (or unknown) in that case.
+      if (!m.agents_reason) m.running = children.running
     }
     if (this.d.kept) m.rows = [...m.rows.filter(r => !isKeptRow(r)), ...this.d.kept().map(r => watchRow(r, self, now))]
     return m

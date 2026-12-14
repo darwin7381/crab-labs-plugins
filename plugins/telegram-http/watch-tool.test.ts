@@ -490,3 +490,15 @@ test('context and refusals are visible in full and reduced watch cards, with onl
     work: { ...work, context_pct: null } }] }), children: () => null, transcript: () => null })
   expect(await watch.call({ who: 'desk', detail: true })).not.toMatch(/\d%/)
 })
+
+test('a partial watch card preserves the heartbeat zero and local child scans respect unavailable sources', async () => {
+  const row = { agent: 'kot', state: 'idle', detail: { background: { agents: 0, agent_details: [] } },
+    observation: { presence: 'online', background: { agents: null, agent_details: [] } } }
+  const watch = new Watch({ ...options, request: async () => ok({ members: [row] }) })
+  expect(await watch.call({ who: 'kot' })).toContain('子 agent 0 執行／0 異常')
+  const local = new Watch({ ...options, children: () => ({ ...options.children(), running: 0, children: [] }),
+    localStatus: () => ({ state: 'idle', background: { agents: null, agents_reason: 'transcript_missing', screen_reason: 'screen_unavailable' } }) })
+  expect(await local.call({ who: 'nestor' })).toContain('子 agent：沒找到主對話紀錄')
+  local.d.localStatus = () => ({ state: 'idle', background: { agents: 2, agents_reason: 'transcript_missing' } })
+  expect(await local.call({ who: 'nestor' })).toContain('子 agent 2 執行／0 異常（沒找到主對話紀錄，依畫面計數）')
+})

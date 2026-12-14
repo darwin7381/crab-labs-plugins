@@ -108,7 +108,11 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
   const kind = kindOf(v?.kind ?? v), since = stamp(v?.since ?? raw.verdict_since ?? status.since ?? main?.activity_since)
   const verdict = kind ? { kind, since, level: kind === 'walled' ? 1 : ['idle','working'].includes(kind) ? 0 : 2,
     evidence: reduced || kind === 'walled' && !quotaText ? null : clean(v.evidence,160) } : null
-  const bg = { ...raw.background, ...detail.background, ...obs.background }, q = obs.queue ?? detail.queue ?? {}
+  const legacy = state === 'offline' || obs.presence === 'unknown' ? undefined : detail.background ?? raw.background
+  const bg = obs.background ?? legacy ?? {}, q = obs.queue ?? detail.queue ?? {}
+  // A partial status card can accompany a measured legacy heartbeat. Keep its zero,
+  // but never bring back a count after expiry or override an explicit read failure.
+  const agents = count(bg.agents) ?? (!bg.agents_reason ? count(legacy?.agents) : null)
   const details = list(bg.agent_details ?? raw.rows)
   const children = reduced ? details.filter(r => jobOwner && r.for === jobOwner) : details
   const rows = [...children, ...sessions.filter(s => !reduced && s.kind === 'lane' && !children.some(c => c.id === s.id))].map(r => watchRow(reduced ? {
@@ -126,7 +130,7 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
     reported_at: reported, age_s, stale: age_s === null || age_s > 60, reduced, rows,
     ...(!reduced && reasonText(bg.agents_reason) && { agents_reason: reasonText(bg.agents_reason) }),
     ...(!reduced && reasonText(bg.screen_reason) && { screen_reason: reasonText(bg.screen_reason) }),
-    running: reduced ? null : count(bg.agents) ?? (rows.length && !bg.agents_reason ? rows.filter(r => r.state === 'running' && (r.kind === 'subagent' || r.kind === 'lane')).length : null),
+    running: reduced ? null : agents ?? (rows.length && !bg.agents_reason ? rows.filter(r => r.state === 'running' && (r.kind === 'subagent' || r.kind === 'lane')).length : null),
     shells_scanning: !reduced && raw.shells_scanning === true, shells_history_limited: !reduced && raw.shells_history_limited === true,
     shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors), tasks: reduced ? null : count(bg.tasks),
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
