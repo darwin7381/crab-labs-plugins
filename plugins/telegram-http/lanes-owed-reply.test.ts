@@ -511,8 +511,9 @@ test('an answer to our call or mail keeps the Joey report through Stop', async (
   }
 })
 
-test('bare acknowledgements leave a thread request open for its actual answer and preserve Joey reports', async () => {
-  for (const text of ['收到', '好。', ' OK! ', '了解']) {
+test('short acknowledgements leave a thread request open for its actual answer and preserve Joey reports', async () => {
+  for (const text of ['收到', '好。', ' OK! ', '了解', '收到，謝謝', '收到了', 'OK 收到', '好喔', '👍', 'noted', '了解，晚點給你',
+    '👍🏼，謝謝！', 'Got it, thanks.', '謝謝 🙏', 'OK，稍後回覆']) {
     const req = ++next, thread = 'adam#t-req' + req
     await L.noteMainOutbound(req, thread, 1, 'chiron', '請查價')
     const ack = peerMessage(String(++next), text, { thread })

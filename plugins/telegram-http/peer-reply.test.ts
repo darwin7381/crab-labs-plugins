@@ -1,5 +1,12 @@
 import { expect, test } from 'bun:test'
-import { asksForNoReply, peerReply } from './peer-reply.ts'
+import { asksForNoReply, peerReply, shortAcknowledgement } from './peer-reply.ts'
+
+test('acknowledgements must fit the whole short message, including after punctuation is stripped', () => {
+  for (const text of ['收到，謝謝！', 'ＯＫ，收到了', 'OK 👍🏽', '了解，晚點給你', 'Noted, thanks!', 'acknowledged'])
+    expect(shortAcknowledgement(text), text).toBe(true)
+  for (const text of ['好，價格 1200', '收到，已上傳', 'OK 16:30', '👍 1200', '了解，晚點給你報價', 'acknowledged 5', '？', '收到'.repeat(7)])
+    expect(shortAcknowledgement(text), text).toBe(false)
+})
 
 test('only the sender’s own unconditional instruction waives a reply', () => {
   expect(asksForNoReply('補上附件，不用回這一則。')).toBe(true)

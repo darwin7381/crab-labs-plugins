@@ -65,7 +65,7 @@ import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previ
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import { cardNeedsNoReply, type DecisionDelivery } from './mail-events.ts'
 import { deadlineMs, mailReadTime } from './mail-deadline.ts'
-import { asksForNoReply, asksForResponse, peerReply, replyReason } from './peer-reply.ts'
+import { asksForNoReply, asksForResponse, peerReply, replyReason, shortAcknowledgement } from './peer-reply.ts'
 import { FLEET_TOOLS, PEER_GUARD, MAIL_KEY, mailKeyError, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, isReplyRef, type CallReply, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
@@ -1981,7 +1981,7 @@ function consumeRequest(request: OutboundCall | undefined, ev: InEvent): void {
   if (!request || request.answer) return
   // Keep the match (and its Joey report), but leave the request open for
   // the result that can follow a receipt on the same thread.
-  if (/^(?:已?收到|收訖|好的?|了解|ok(?:ay)?|ack(?:nowledged)?|got it)[。.!！\s]*$/i.test(ev.text.trim())) return
+  if (shortAcknowledgement(ev.text)) return
   request.answer = peerMail(ev) ? mailReceiptId(ev) : ev.id
   saveState()
 }

@@ -5,6 +5,14 @@ export const replyReason: Record<Exclude<PeerReply, 'none'>, string> = {
   question: '同事提問', decision: '請你做決定', deadline: '同事指定期限', request: '同事交辦待回覆',
 }
 
+/** A receipt can precede the actual answer. Match the whole message so a price,
+ * time or result after the acknowledgement still settles the request. */
+export function shortAcknowledgement(text: string): boolean {
+  const words = text.normalize('NFKC').replace(/[\s\p{P}\uFE0F\p{Emoji_Modifier}]/gu, '')
+  if (!words || [...words].length > 12) return false
+  return /^(?:已?收到了?|收訖|好[的喔哦啊呀]?|了解了?|瞭解了?|知道了|明白了?|謝謝你?|多謝|感謝你?|ok(?:ay)?|ack(?:nowledged)?|gotit|noted|thanks|thankyou|thx|[👍👌🙏🫡✅])+(?:(?:晚點|稍後)(?:給你|回你|回覆))?$/iu.test(words)
+}
+
 /** Look for an instruction about this message, outside quoted material. */
 function ownWords(text: string): string {
   return text.replace(/^[\t ]*>[^\n]*|「[^」]*」|『[^』]*』|“[^”]*”|"[^"\n]*"|```[\s\S]*?```|`[^`\n]*`|https?:\/\/[^\s，。！？]+/gm, ' ')
