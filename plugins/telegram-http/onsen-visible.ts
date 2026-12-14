@@ -604,13 +604,13 @@ export const formEchoText = (it: Pick<FormItem, 'title' | 'body' | 'say'>): stri
 export class FormInbox {
   readonly file: string
   private delivered: number[] = []
-  private running = false
+  private controller?: AbortController
   private warnAt = new Map<string, number>()
   readonly stats = { polls: 0, delivered: 0, dropped: 0, acked: 0, ack_spooled: 0, errors: 0, last_error: null as string | null }
   constructor(readonly o: {
     dir: string
-    /** one call to Onsen with the agent's credential (null: none) */
-    request: (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any } | null>
+    takeSelected?: boolean
+    request: (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal) => Promise<{ status: number; json: any } | null>
     /** queue it for the main; false: not deliverable (acked and dropped; the caller logs why) */
     deliver: (it: FormItem) => Promise<boolean>
     echo: (it: FormItem) => Promise<unknown>
@@ -641,28 +641,42 @@ export class FormInbox {
   }
   private sleep(ms: number): Promise<void> { return this.o.sleep ? this.o.sleep(ms) : new Promise(r => { const t = setTimeout(r, ms); (t as any).unref?.() }) }
   start(): void {
-    if (this.running) return
-    this.running = true
+    if (this.controller) return
+    const { signal } = this.controller = new AbortController()
     void (async () => {
       let backoff = 0
-      while (this.running) {
-        const r = await this.pollOnce().catch(e => ({ ok: false, wait: 0, why: errText(e) }))
-        if (!this.running) break
+      while (!signal.aborted) {
+        const r = await this.pollOnce(signal).catch(e => ({ ok: false, wait: 0, why: errText(e) }))
+        if (signal.aborted) break
+        if (r.why === 'take_member') {
+          if (this.o.takeSelected) { this.stop(); return } // TakeMode will restart on an explicit pull signal.
+          // A legacy connector can outlive cutover. Probe only the empty end of the old queue, never fetch or ACK work.
+          while (!signal.aborted) {
+            await this.sleep(60_000)
+            if (signal.aborted) return
+            const mode = await this.o.request('GET', `/inbox?after=${Number.MAX_SAFE_INTEGER}&wait=0&limit=1`, undefined, 5000, signal).catch(() => null)
+            if (mode?.status === 200) break
+          }
+          continue
+        }
         if (r.ok) { backoff = 0; if (r.wait) await this.sleep(r.wait); continue }
         backoff = r.wait || Math.min(Math.max(this.o.backoffMs ?? 5_000, backoff * 2), this.o.maxBackoffMs ?? 60_000)
         await this.sleep(backoff)
       }
     })()
   }
-  stop(): void { this.running = false }
+  stop(): void { this.controller?.abort(); this.controller = undefined }
   /** one long poll and what it brought; ok false: wait (ms, 0 = the backoff) before the next */
-  async pollOnce(): Promise<{ ok: boolean; wait: number; why?: string }> {
+  async pollOnce(signal?: AbortSignal): Promise<{ ok: boolean; wait: number; why?: string }> {
     const w = this.o.waitS ?? 25
     this.stats.polls++
     const t0 = Date.now()
     let r: { status: number; json: any } | null
-    try { r = await this.o.request('GET', `/forms/inbox?wait=${w}`, undefined, (w + 15) * 1000) }
-    catch (e) { return this.failed(`unreachable (${errText(e).slice(0, 120)})`) }
+    try { r = await this.o.request('GET', `/forms/inbox?wait=${w}`, undefined, (w + 15) * 1000, signal) }
+    catch (e) { return signal?.aborted ? { ok: true, wait: 0 } : this.failed(`unreachable (${errText(e).slice(0, 120)})`) }
+    if (signal?.aborted) return { ok: true, wait: 0 }
+    if (r?.status === 409 && (r.json?.detail?.code ?? r.json?.error?.code) === 'take_member')
+      return { ok: false, wait: 0, why: 'take_member' }
     if (r == null) { this.warn('cred', 'onsen: forms inbox: no mesh credential; page answers wait in Onsen'); return { ok: false, wait: 30_000, why: 'no credential' } }
     if (r.status === 404) { this.warn('404', 'onsen: forms inbox: Onsen answered 404 (no /forms/inbox there yet); asked again every minute'); return { ok: false, wait: 60_000, why: '404' } }
     if (r.status !== 200 || !Array.isArray(r.json?.items)) return this.failed(`HTTP ${r.status}`)
@@ -671,6 +685,7 @@ export class FormInbox {
     const ack: number[] = []
     let broke = false
     for (const it of items) {
+      if (signal?.aborted) break
       if (this.has(it.id)) { ack.push(it.id); continue }                     // delivered before (its ack was lost or is still in the spool)
       let ok: boolean
       try { ok = await this.o.deliver(it) } catch (e) { this.stats.errors++; this.warn(`deliver:${it.id}`, `onsen: page answer ${it.id} could not be queued for the main (${errText(e)}); it comes back on the next poll`); broke = true; break }

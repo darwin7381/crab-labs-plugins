@@ -5402,10 +5402,12 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
   }
   // WO-145 (ONSEN_FORM_LINKS): the answers to the page forms this agent sent come in by a long poll and go to the main as Joey's message would
   if (ONSEN_VISIBLE.forms) {
-    formInbox = new OnsenVisible.FormInbox({ dir: join(STATE_DIR, 'onsen'), log, request: (m, p, b, t) => onsen.request(m, p, b, t),
+    formInbox = new OnsenVisible.FormInbox({ dir: join(STATE_DIR, 'onsen'), log,
+      request: (m, p, b, t, signal) => onsen.request(m, p, b, t, undefined, signal),
+      takeSelected: ONSEN_TAKE_ON,
       deliver: it => deliverFormAnswer(it), echo: async () => {}, spoolAck: ids => onsen.recordFormAck(ids) })   // WO-197: the bridge draws the echo from the feed
-    formInbox.start()
-    log('info', `onsen: forms inbox on (GET ${onsen.cfg.base}/forms/inbox?wait=25; answers go to the main, echoed silently)`)
+    if (ONSEN_TAKE_ON) takeMode?.watchForms(formInbox)
+    else formInbox.start()
   }
 }
 /** WO-145: a page answer to the main, as Joey's Telegram message in that chat would go (lanes on: the one builder, never a lane; lanes off: the same

@@ -67,6 +67,18 @@ export class TakeMode {
   private timer?: ReturnType<typeof setTimeout>
   private reason = ''
   beforeFirstTake?: () => Promise<string[]>
+  // Intake may be paused while still on take. Only the server's explicit rollback permits a legacy form poll.
+  private pull = false
+  private forms?: { start(): void; stop(): void }
+  watchForms(forms: { start(): void; stop(): void }): void {
+    this.forms = forms
+    if (this.pull && !this.stopped) forms.start()
+  }
+  private formsOnPull(pull: boolean): void {
+    this.pull = pull
+    if (pull) this.forms?.start()
+    else this.forms?.stop()
+  }
   private inspected = false
   private readonly inspectionFile?: string
   private modeFile?: string
@@ -100,6 +112,7 @@ export class TakeMode {
       this.unconfirmed(probe.response)
       return
     }
+    this.formsOnPull(false)
     // Keep the marker for rollback to a previous v2 copy. This process always probes for itself.
     if (this.modeFile) {
       const tmp = this.modeFile + '.' + process.pid
@@ -139,6 +152,8 @@ export class TakeMode {
   }
 
   unconfirmed(r: ListingReply): void {
+    if (this.stopped) return
+    if (r?.status === 409) this.formsOnPull(modeError(r) === 'not_take_member')
     if (r === undefined) {
       const reason = 'mode probe: no response, retry in 2s'
       this.pause(reason, 2000, this.reason === reason ? 'info' : 'warn')
@@ -167,6 +182,7 @@ export class TakeMode {
   stop(): void {
     if (this.stopped) return
     this.stopped = this.checking = true
+    this.formsOnPull(false)
     clearTimeout(this.timer)
     this.changed(false)
   }

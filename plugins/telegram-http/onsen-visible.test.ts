@@ -10,6 +10,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { OnsenClient, outboundRecord, redactText, type SendCtx } from './onsen-client.ts'
 import { DeliveryFacts, type StatusView } from './onsen-status.ts'
+import { TakeMode } from './onsen-take.ts'
 import { FormInbox, PendingTracker, SeenReactor, SinceTracker, StatusPin, formBodyText, formEchoText, formHosts, formTitle, pendingLine,
   rewriteFormLinks, statusLine, statusText, switchOn, tpe, withKey, type FormItem, type PinApi } from './onsen-visible.ts'
 
@@ -607,4 +608,50 @@ test('1.48.1: an MCP tool shows its own name', async () => {
 test('WO-159: the echo of a message Joey wrote in Onsen: 〔你在 Onsen 傳的〕 and the text as he typed it', () => {
   expect(formEchoText({ title: '', body: '{"a":1}', say: true })).toBe('〔你在 Onsen 傳的〕\n{"a":1}')
   expect(formEchoText({ title: '選方案', body: '{"a":1}' })).toBe('〔你在頁面送出的｜選方案〕\na: 1')
+})
+
+test('forms follow confirmed pull across take, preflight, pause and rollback, including an outstanding GET', async () => {
+  const requests: AbortSignal[] = []
+  let delivers = 0
+  const inbox = new FormInbox({ dir: tmpdir(), log, takeSelected: true,
+    request: async (_m, _path, _b, _t, signal) => {
+      requests.push(signal!)
+      await new Promise(resolve => signal!.addEventListener('abort', resolve, { once: true }))
+      return { status: 200, json: { items: [{ id: 1 }] } }
+    }, deliver: async () => { delivers++; return true }, echo: async () => {}, spoolAck: () => true })
+  const mode = new TakeMode('adam', async () => ({ status: 200, json: { items: [], changed_after: '1' } }), () => {}, () => {})
+  const rollback = () => mode.unconfirmed({ status: 409, json: { error: { code: 'not_take_member' } } })
+  try {
+    mode.watchForms(inbox)
+    await mode.probe()
+    mode.unconfirmed(undefined)
+    mode.unconfirmed({ status: 409, json: { error: { code: 'not_current_connector' } } })
+    expect(requests).toHaveLength(0)
+    rollback(); rollback()
+    expect(requests).toHaveLength(1)
+    await mode.probe()
+    expect(requests[0]!.aborted).toBe(true)
+    rollback()
+    await sleep(5)
+    expect(requests).toHaveLength(2)
+    expect(delivers).toBe(0)
+    expect(inbox.stats.errors).toBe(0)
+  } finally { mode.stop() }
+  expect(requests[1]!.aborted).toBe(true)
+})
+
+test('a pull connector detecting take stops forms until the old inbox confirms pull', async () => {
+  const paths: string[] = []
+  const inbox = new FormInbox({ dir: tmpdir(), log, sleep: async () => {},
+    request: async (_m, path) => {
+      paths.push(path.split('?')[0]!)
+      if (paths.length === 4) inbox.stop()
+      return paths.length < 3 ? { status: 409, json: { detail: { code: 'take_member' } } } : { status: 200, json: { items: [] } }
+    }, deliver: async () => true, echo: async () => {}, spoolAck: () => true })
+  try {
+    inbox.start()
+    await sleep(5)
+    expect(paths).toEqual(['/forms/inbox', '/inbox', '/inbox', '/forms/inbox'])
+    expect(inbox.stats.errors).toBe(0)
+  } finally { inbox.stop() }
 })
