@@ -400,7 +400,7 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
   const keyError = mailKeyError(args, name === 'send_mail' || name === 'mailbox_reply')
   if (keyError) return text(keyError, true)
   const sendOptions = { ...(args.idempotency_key ? { idempotency_key: args.idempotency_key } : {}), ...(guard != null ? { if_no_newer_from: guard } : {}),
-    ...(deps.lane ? { sender_session: deps.lane } : {}) }
+    ...(guard != null && deps.lane ? { sender_session: deps.lane } : {}) }
   switch (name) {
     case 'call': {
       const to = String(args.to ?? '').trim()

@@ -45,6 +45,7 @@ export class PeerDeliveries {
   }
 
   options(session: string, peer: string, guard?: PeerGuard) {
+    if (guard == null) return {}
     let ids: string[] = []
     try {
       if (this.db || existsSync(this.file)) {
@@ -55,7 +56,7 @@ export class PeerDeliveries {
       }
     } catch (e) { this.warn('onsen: reading peer deliveries failed: ' + e) }
     // Keep 'seen' for server-side receipt fallback if this connector has no id.
-    return { ...(guard != null ? { if_no_newer_from: guard === 'seen' ? ids[0] ?? guard : guard } : {}),
+    return { if_no_newer_from: guard === 'seen' ? ids[0] ?? guard : guard,
       ...(ids.length ? { seen_ids: ids } : {}) }
   }
 }

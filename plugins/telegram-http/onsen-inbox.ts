@@ -355,6 +355,12 @@ export const BASELINE_AFTER = Number.MAX_SAFE_INTEGER
 // Onsen 0.9.3: WO-147's source kinds (/send refuses any other name with 400)
 export type SendKind = 'peer_call' | 'peer_mail'
 export type PeerGuard = string | number
+export const GUARD_UNSUPPORTED = 'The Onsen server does not support guards yet.'
+export function guardRejected(r: { status: number; json: any }): boolean {
+  const detail = r.json?.detail
+  return r.status === 400 && typeof detail === 'string'
+    && /^unknown fields? [^;]*\b(if_no_newer_from|seen_ids|sender_session|idempotency_key)\b/i.test(detail)
+}
 
 /** Prioritize conflicts. A recent message can appear in both lists, and an older server may return all rows. */
 export function inFlightNote(result: any): string {
@@ -426,10 +432,11 @@ export class OnsenSender {
     try {
       const refs = facts.refs && Object.keys(facts.refs).length ? facts.refs : undefined
       const post = () => this.o.req('POST', '/send', { to, kind, payload, ...(dedupe ? { dedupe } : {}), ...(refs ? { refs } : {}),
-        ...(facts.seen_ids?.length ? { seen_ids: facts.seen_ids } : {}),
+        ...(facts.if_no_newer_from != null && facts.seen_ids?.length ? { seen_ids: facts.seen_ids } : {}),
         ...(facts.if_no_newer_from != null ? { if_no_newer_from: facts.if_no_newer_from } : {}),
         ...(facts.no_reply ? { no_reply: true } : {}) }, 10_000)
       const r = await post()
+      if (facts.if_no_newer_from != null && r && guardRejected(r)) throw new Error(GUARD_UNSUPPORTED)
       if (r?.status === 409 && r.json?.detail?.code === 'newer_from') {
         return { stored: false, duplicate: false, pulling: false, error: 'if_no_newer_from', inFlight: inFlightNote(r.json.detail) }
       }

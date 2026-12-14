@@ -20,6 +20,8 @@ import { peekOwnMail } from './fleet-mail.ts'
 const CRED = 'mesh_REPLYREFsecretSECRETsecretSECRET012345'
 const REF_KEYS = ['btcc_msg_id', 'run_id', 'ticket', 'alert', 'thread', 'op', 'form', 'schedule', 'run', 'incident', 'conversation']
 let oldOnsen = false
+let strictServer: number | undefined
+const attempts: { path: string; fields: string[] }[] = []
 const retraction = { id: '34412', at: '2026-12-10T02:07:11Z', preview: '撤回，先停' }
 const guarded: any[] = []
 const replies: string[] = [], laneOpens: string[] = []
@@ -36,6 +38,14 @@ beforeAll(async () => {
   onsen = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const path = new URL(req.url).pathname.replace(/^\/api\/onsen/, '')
     if (req.headers.get('authorization') !== `Bearer ${CRED}`) return Response.json({ detail: 'auth' }, { status: 401 })
+    if (strictServer && req.method === 'POST' && (path === '/send' || path.startsWith('/mail/'))) {
+      const body = await req.json() as any
+      const fields = ['if_no_newer_from', 'seen_ids', 'sender_session', 'idempotency_key'].filter(k => k in body)
+      attempts.push({ path, fields })
+      if (path.endsWith('/guarded') && strictServer === 404) return Response.json({ detail: 'Not Found' }, { status: 404 })
+      if (fields.length) return Response.json({ detail: `unknown field${fields.length > 1 ? 's' : ''} ${fields.join(', ')}; allowed: to, kind, payload` }, { status: 400 })
+      return Response.json(path === '/send' ? { results: [{ pulling: true }] } : { id: 800, stored: true })
+    }
     if (path === '/v1/mail/88') return Response.json({}, { status: 503 })
     if (path === '/mail/88/reply') {
       replies.push(path)
@@ -353,3 +363,32 @@ test('lane mail and reply carry a retry key to guarded routes', async () => {
   await inboxRpc('mail-tool', { name: 'mailbox_reply', args: { ...guard, id: 81, body: 'GO' }, lane: 'kot.mail.4' })
   expect(guarded.at(-1)).toMatchObject({ ...guard, path: '/mail/81/reply/guarded' })
 })
+
+test('8321833 and rollback: no new fields without a guard and never downgrade a guarded request', async () => {
+  const tg = new PeerDeliveries('kot', join(root, 'lanes'), console.warn)
+  for (const session of ['main', 'kot.reflex.38']) tg.record(session, 'eve', 'cm808')
+  const call = { line: 'call', text: 'answer', to: 'eve', because: '等結果' }
+  const mail = { ...call, line: 'mail', title: '確認', ask: '確認' }
+  try {
+    for (const args of [call, mail, { id: 81, body: 'answer' }]) {
+      const reply = 'id' in args
+      for (const lane of [false, true]) for (const status of [200, 400, 404]) {
+        if (status === 404 && args === call) continue
+        strictServer = status
+        attempts.length = 0
+        const a = { ...args, ...(status !== 200 ? { if_no_newer_from: 'cm808' } : {}) }
+        const r: any = !lane ? await client!.callTool({ name: reply ? 'mailbox_reply' : 'send_to_agent', arguments: a })
+          : reply ? await inboxRpc('mail-tool', { name: 'mailbox_reply', args: a, lane: 'kot.reflex.38' }) : await laneSend(a)
+        expect(attempts).toHaveLength(1)
+        if (status === 200) {
+          expect(attempts[0].fields).toEqual([])
+          expect(r.isError || r.delivered === false).toBe(false)
+        } else {
+          expect(attempts[0].fields).toContain('if_no_newer_from')
+          expect(r.isError || r.delivered === false).toBe(true)
+          expect(lane ? r.text : r.content[0].text).toContain('Onsen server does not support guards yet')
+        }
+      }
+    }
+  } finally { strictServer = undefined }
+}, 30000)

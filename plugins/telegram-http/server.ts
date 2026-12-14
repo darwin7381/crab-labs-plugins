@@ -110,7 +110,7 @@ import { serviceFetch } from './service-http.ts'
 import { checkVersion, versionInfo, versionLine } from './version-check.ts'
 import { expandHiddenEntities, telegramCommand } from './entities.ts'
 import { FORWARDERS, bearerIdentity, claimedIdentity, loadTable, readCredentialFile, readOwnCredential, resolveInbound, verdictMeta, type Verdict } from './mesh-identity.ts'
-import { OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, recipientNote, switchOn, type PeerGuard, type HandResult, type PullItem } from './onsen-inbox.ts'
+import { GUARD_UNSUPPORTED, guardRejected, OnsenInbox, OnsenPuller, OnsenSender, dedupeKeyOf, isMailboxInject, itemKey, recipientNote, switchOn, type PeerGuard, type HandResult, type PullItem } from './onsen-inbox.ts'
 import * as Onsen from './onsen-client.ts'
 import * as OnsenEdit from './onsen-edit.ts'
 import * as OnsenStatus from './onsen-status.ts'
@@ -2293,7 +2293,7 @@ log('info', `mail: ${MAIL_ONSEN ? 'Onsen (/api/onsen/mail, MAIL_ONSEN=1)' : 'BTC
 async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, peek = false, replyPeer?: string): Promise<{ status: number; json: any }> {
   const guarded = (body as any)?.if_no_newer_from != null
   if (guarded && !MAIL_ONSEN) return { status: 400, json: { detail: 'if_no_newer_from 需要 Onsen 信箱。' } }
-  if (MAIL_ONSEN && method === 'POST' && /^\/api\/mesh\/mail\/(send|\d+\/reply)$/.test(path)) {
+  if (guarded && MAIL_ONSEN && method === 'POST' && /^\/api\/mesh\/mail\/(send|\d+\/reply)$/.test(path)) {
     const b = body as { to?: string; sender_session?: string; if_no_newer_from?: PeerGuard }
     let peer = b.to || replyPeer
     // With lanes off there is no pre-send disclosure check to supply the peer.
@@ -2323,6 +2323,8 @@ async function btccMail(method: 'GET' | 'POST', path: string, body?: unknown, pe
     if (r.status !== 200 || !json.from) log('warn', `mailbox_reply #${path.split('/').pop()!.split('?')[0]} sender lookup failed (HTTP ${r.status})`)
     return { status: r.status, json }
   }
+  if (guarded && (guardRejected(r) || (r.status === 404 && r.json?.detail === 'Not Found') || r.status === 405))
+    return { status: r.status, json: { detail: GUARD_UNSUPPORTED } }
   messageTool.mail(method, path, body, r)
   // a mail BTCC pushes because the recipient's mailbox is off: BTCC writes its Onsen copy itself (mesh.push, WO-156); the daemon's copy
   // (mirrorPushedMail, 1.51.0) was removed in 1.52.0 (WO-158)
