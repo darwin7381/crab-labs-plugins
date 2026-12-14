@@ -31,12 +31,16 @@ When a turn ends without a normal Stop, M1 also checks for genuine output after 
     "Changed since" compares versions, never timestamps (two lines can share a millisecond).
   - Folding never offers anything. Items left `queued` are offered when M1 next finds an idle gen. Items left `offered` or `bound` stay with the gen they
     belonged to; if that process is gone, `kill -0` ends the gen and puts them back to `queued`. So a daemon restart re-offers each queued item exactly once.
-- **Completed records.** The daemon keeps active work in memory. The boot fold and live writes put
-  `done` messages, `closed` events, `exited` runs and `gone` generations in private SQLite temporary
-  tables. A small cache holds up to 128 recently completed rows or 512 KiB of encoded data, whichever
-  comes first. A later transition can reopen any record with its original creation order and version.
-  SQLite releases the temporary tables on close. Restart and downgrade use the same JSONL files and
-  the existing ledger index.
+- **Completed records.** The daemon keeps active work and the last registered main in memory. It puts
+  `done` messages, `closed` events, `exited` runs and `gone` generations in a private SQLite file with
+  a 1 MiB page cache and memory mapping disabled. The file is unlinked at open and released on exit.
+  The live row cache holds up to 128 records or 512 KiB of encoded data, whichever comes first.
+  A later transition can reopen any record with its original creation order and version.
+- **Large replays.** Every 16 MiB of input, the fold stages unfinished rows in the same file and
+  lets Bun reclaim the decoded batch. This bounds startup memory when many deliveries queue before
+  their completion lines arrive. Only work still pending at EOF returns to the active maps.
+  Scratch space scales with the folded records and indexes. The append-only JSONL still grows and
+  remains readable by 1.59.56 and 1.59.57. The shared ledger index is unchanged.
 - **`GET /lanes/state`** on the tg daemon's HTTP port (loopback token, like every `/lanes/` route) serves the folded state:
   `{current_gen, wall, msg: [...], main: [...], event: [...], run: [...]}`. Each record has its fields plus `created` (the ts of its first line) and `version`.
 

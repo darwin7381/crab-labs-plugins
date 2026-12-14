@@ -145,17 +145,28 @@ test('take adds peer evidence to a warm 1.59.54 index without resetting ledger o
   } finally { h.close() }
 })
 
-test('a peer index failure midway through boot folds each line once and leaves retries pending', () => {
+test('a peer index failure after staging folds each line once and leaves retries pending', () => {
   const root = dir(), path = join(dir(), 'state.jsonl'), j = new Journal(path)
   j.write('main', 'g', 'idle', { pid: 1 })
+  j.write('msg', 'first', 'queued', { notif: { params: { content: '原文' } } })
+  j.write('event', 'first', 'open', { text: 'still open' })
+  j.write('msg', 'digest', 'done', { kind: 'digest', events: { first: 1 } })
+  // Cross a 16 MiB replay boundary before failing the optional peer projection.
+  const wake = JSON.stringify({ rec: 'wake', id: 'first', state: 'no_wake', reason: 'x'.repeat(32768) }) + '\n'
+  for (let i = 0; i < 512; i++) appendFileSync(path, wake)
   const at = j.write('main', 'g', 'in_turn', { prompt_id: 'p', peer_claims: [] })!.ts
+  j.write('msg', 'first', 'done')
+  j.write('msg', 'digest', 'queued')
   j.write('event', 'last', 'open', { from: 'eve' })
   const db = LaneHistory.openIndex(root)
   try {
     db.exec(`CREATE TRIGGER stop_index BEFORE INSERT ON peer_change WHEN new.pos > 0
       BEGIN SELECT RAISE(ABORT,'fixture failure'); END`)
     const boot = new Journal(path), warnings: string[] = []
-    expect(boot.load(true, root, s => warnings.push(s))).toBe(3)
+    expect(boot.load(true, root, s => warnings.push(s))).toBe(512 + 8)
+    expect(boot.get('msg', 'first')?.notif.params.content).toBe('原文')
+    expect(boot.pending('msg').map(r => r.id)).toEqual(['digest'])
+    expect([...boot.unseenEvents()].map(r => r.id)).toEqual(['first', 'last'])
     expect(warnings.join(' ')).toContain('fixture failure')
     expect(boot.snapshot()).toEqual(j.snapshot())
     expect(boot.lastMain?.version).toBe(2)

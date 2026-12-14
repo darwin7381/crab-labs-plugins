@@ -20,6 +20,7 @@ export type Table = Exclude<RecKind, 'wake'>
 /** a folded record: its last state and every field its lines carried (created = the ts of its first line, n = creation order) */
 export type Row = { ts: string; rec: RecKind; id: string; state: string; created: string; n: number; version: number; [k: string]: any }
 
+const replayBytes = 16 * 1024 * 1024
 const terminal = { event: 'closed', run: 'exited', msg: 'done', main: 'gone' }
 
 export class Journal {
@@ -55,27 +56,57 @@ export class Journal {
   /** fold the file (boot); returns how many lines were read */
   load(indexPeers = false, indexDir = dirname(this.path), warn: (message: string) => void = console.warn): number {
     if (!existsSync(this.path)) return 0
-    this.completed ??= new CompletedRows()
-    return this.completed.replay(() => this.fold(indexPeers, indexDir, warn))
+    const index = this.completed ??= new CompletedRows()
+    return index.replay(() => {
+      const count = this.fold(index, indexPeers, indexDir, warn)
+      for (const row of index.remaining()) this.active[row.rec].set(row.id, row)
+      return count
+    })
   }
 
-  private fold(indexPeers: boolean, indexDir: string, warn: (message: string) => void) {
-    let k = 0, from = 0
+  private fold(index: CompletedRows, indexPeers: boolean, indexDir: string, warn: (message: string) => void) {
+    let k = 0, from = 0, boundary = 0
+    const consume = (line: Record<string, any>, next: number) => {
+      this.apply(line, boundary ? index : undefined)
+      k++
+      from = next
+      if (next - boundary < replayBytes) return
+      // Schedule once for the tail, after startup unwinds and drops its cursors.
+      if (!boundary) setImmediate(() => Bun.gc(true))
+      boundary = next
+      for (const table of Object.values(this.active)) {
+        for (const row of table.values()) {
+          if (row === this.lastMain) continue
+          index.stage(row)
+          table.delete(row.id)
+        }
+      }
+      // A long synchronous startup gives JSC no idle time to reclaim decoded
+      // payloads. Collect between large batches, never on the delivery path.
+      Bun.gc(true)
+    }
     if (indexPeers) {
+      let folding = false
       try {
-        peerHistory(indexDir, this.path, { fold: (line, next) => { this.apply(line); k++; from = next } })
+        peerHistory(indexDir, this.path, { fold: (line, next) => {
+          folding = true
+          consume(line, next)
+          folding = false
+        } })
         return k
       } catch (e) {
+        // A failed fold (including scratch I/O) cannot safely be retried.
+        if (folding) throw e
         // Index writes can fail after part of the journal has already been
         // folded. Finish the boot fold exactly once. Retries still need proof.
         warn(`lanes: peer index unavailable: ${e}`)
       }
     }
-    for (const { text: l } of fileLines(this.path, true, from)) {
+    for (const { text: l, next } of fileLines(this.path, true, from)) {
       if (!l) continue
       let j: any
       try { j = JSON.parse(l) } catch { continue }
-      if (j && typeof j.rec === 'string' && typeof j.id === 'string') { this.apply(j); k++ }
+      if (j && typeof j.rec === 'string' && typeof j.id === 'string') consume(j, next)
     }
     return k
   }
@@ -99,11 +130,15 @@ export class Journal {
     return row
   }
 
-  private apply(line: Record<string, any>): Row | null {
+  private apply(line: Record<string, any>, staged?: CompletedRows): Row | null {
     if (!Object.hasOwn(this.active, line.rec)) return null
     const rec = line.rec as Table, tab = this.active[rec]
     let row = this.get(rec, line.id)
     const wasFinished = !!row && !tab.has(line.id)
+    row ??= staged?.take(rec, line.id)
+    // Small updates can touch many large bodies. Keep those on disk until
+    // the final fold, even if this transition leaves them open.
+    const restage = row && !tab.has(line.id) ? staged : undefined
     if (!row) {
       row = { created: line.ts, n: ++this.n, version: 0 } as Row
       if (rec === 'msg') { this.messageCount++; this.lastMessage = row.n }
@@ -132,6 +167,7 @@ export class Journal {
       this.completed.put(row, finished ? JSON.stringify(row) : undefined)
     }
     if (finished) tab.delete(line.id)
+    else if (restage && row !== this.lastMain) restage.stage(row)
     else tab.set(line.id, row)
     return row
   }

@@ -1,21 +1,26 @@
 import { expect, test } from 'bun:test'
 import { join } from 'node:path'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { Journal } from './lanes-state.ts'
 
 const file = () => join(mkdtempSync(join(tmpdir(), 'journal-fold-')), 'state.jsonl')
 
-test('completed work stays off the daemon heap on boot and as new turns finish', () => {
+test('main delivery startup and live completions bound both RSS and the JS heap', () => {
   const root = mkdtempSync(join(tmpdir(), 'journal-heap-'))
-  const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/completed-heap.ts'), root],
-    { env: { ...process.env, HOME: root, GENESIS_LANES: '1', LANES_DIR: root, LANES_WAKE_DECIDE: '', GENESIS_LOGOS_URL: '' } })
-  expect(result.success, result.stderr.toString()).toBe(true)
-  const { boot, loaded } = JSON.parse(result.stdout.toString())
-  // Allow code warmup and GC variance. Either batch alone has >30 MiB of unique strings.
-  expect(boot).toBeLessThan(16 * 1024 * 1024)
-  expect(loaded).toBeLessThan(16 * 1024 * 1024)
-}, 30_000)
+  try {
+    const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/completed-heap.ts'), root],
+      { env: { ...process.env, HOME: root, GENESIS_LANES: '1', LANES_DIR: root, LANES_WAKE_DECIDE: '', GENESIS_LOGOS_URL: '' } })
+    expect(result.success, result.stderr.toString()).toBe(true)
+    const { boot, loaded, bootRSS, loadedRSS } = JSON.parse(result.stdout.toString())
+    // 141 MiB of delayed completions, then another 70 MiB of live writes.
+    // Leave room for JIT, allocator and GC variance across both Bun versions.
+    expect(bootRSS).toBeLessThan(112 * 1024 * 1024)
+    expect(loadedRSS).toBeLessThan(112 * 1024 * 1024)
+    expect(boot).toBeLessThan(16 * 1024 * 1024)
+    expect(loaded).toBeLessThan(16 * 1024 * 1024)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}, 60_000)
 
 test('evicted rows retain fold order, versions, cleared fields and reversible digest evidence', () => {
   const path = file(), j = new Journal(path)

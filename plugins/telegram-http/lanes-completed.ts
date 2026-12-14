@@ -1,6 +1,8 @@
-// Private scratch space for a single Journal. SQLite's FILE temp store uses an
-// anonymous file, with no durable second source of truth or downgrade schema.
-// Only completed rows go here. A later transition can reopen any one of them.
+// Private scratch space for a single Journal. A later transition can reopen
+// any completed row. The append-only JSONL remains the only durable state.
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
 import type { Row, Table } from './lanes-state.ts'
 
@@ -41,29 +43,50 @@ export function matches(r: Row, selection: Selection): boolean {
 
 type Saved = { body: string }
 const keys = Object.keys(tags) as (keyof typeof tags)[]
+
+// SQLite builds can force TEMP tables into memory even with temp_store=FILE.
+// Use a real main database with no mmap or sidecars. On Darwin and Linux the
+// open handle owns the unlinked file. Only the JSONL needs to survive a crash,
+// so keep transaction rollback but avoid a disk sync on every completion.
+function scratchIndex() {
+  const dir = mkdtempSync(join(tmpdir(), 'lanes-'))
+  const path = join(dir, 'completed.sqlite')
+  let db: Database | undefined
+  try {
+    db = new Database(path)
+    db.exec(`
+      PRAGMA locking_mode=EXCLUSIVE;
+      PRAGMA journal_mode=MEMORY;
+      PRAGMA synchronous=OFF;
+      PRAGMA cache_size=-1024;
+      PRAGMA mmap_size=0;
+      PRAGMA temp_store=FILE;
+      CREATE TABLE partial(rec TEXT, id TEXT, body TEXT, PRIMARY KEY(rec,id)) WITHOUT ROWID;
+      CREATE TABLE finished(n INTEGER PRIMARY KEY, rec TEXT, id TEXT, event TEXT, prompt TEXT,
+        thread TEXT, lane TEXT, ms INTEGER, version INTEGER, run_ts TEXT, body TEXT, UNIQUE(rec,id));
+      CREATE INDEX by_rec ON finished(rec,n,ms);
+      CREATE INDEX by_event ON finished(rec,event,n);
+      CREATE INDEX by_prompt ON finished(prompt,n);
+      CREATE INDEX by_thread ON finished(thread,n);
+      CREATE INDEX by_lane ON finished(lane,n);
+      CREATE INDEX last_run ON finished(lane,run_ts DESC,n DESC) WHERE run_ts IS NOT NULL;
+      CREATE TABLE tagged(tag TEXT, n INTEGER, PRIMARY KEY(tag,n)) WITHOUT ROWID;
+      CREATE INDEX by_row ON tagged(n);
+      CREATE TABLE shown(event TEXT, version INTEGER, n INTEGER, PRIMARY KEY(event,version,n)) WITHOUT ROWID;
+      CREATE INDEX by_digest ON shown(n);
+    `)
+    return db
+  } catch (error) {
+    db?.close()
+    throw error
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+}
+
 export class CompletedRows {
-  private db = new Database(':memory:')
+  private db = scratchIndex()
   private recent = new Map<string, { row: Row; bytes: number }>()
   private recentBytes = 0
 
-  constructor() {
-    this.db.exec(`
-      PRAGMA temp_store=FILE;
-      PRAGMA temp.cache_size=-1024;
-      CREATE TEMP TABLE finished(n INTEGER PRIMARY KEY, rec TEXT, id TEXT, event TEXT, prompt TEXT,
-        thread TEXT, lane TEXT, ms INTEGER, version INTEGER, run_ts TEXT, body TEXT, UNIQUE(rec,id));
-      CREATE INDEX temp.by_rec ON finished(rec,n,ms);
-      CREATE INDEX temp.by_event ON finished(rec,event,n);
-      CREATE INDEX temp.by_prompt ON finished(prompt,n);
-      CREATE INDEX temp.by_thread ON finished(thread,n);
-      CREATE INDEX temp.by_lane ON finished(lane,n);
-      CREATE INDEX temp.last_run ON finished(lane,run_ts DESC,n DESC) WHERE run_ts IS NOT NULL;
-      CREATE TEMP TABLE tagged(tag TEXT, n INTEGER, PRIMARY KEY(tag,n)) WITHOUT ROWID;
-      CREATE INDEX temp.by_row ON tagged(n);
-      CREATE TEMP TABLE shown(event TEXT, version INTEGER, n INTEGER, PRIMARY KEY(event,version,n)) WITHOUT ROWID;
-      CREATE INDEX temp.by_digest ON shown(n);
-    `)
-  }
   close() { this.db.close() }
   // Point lookups and writes preserve identity for a turn. Bulk reads can
   // reuse those objects, but must never evict them by walking the history.
@@ -93,7 +116,26 @@ export class CompletedRows {
   }
   // Boot is a single writer with no observers. Batch its inserts so each
   // completed row doesn't need its own file transaction.
-  replay(fold: () => number) { return this.db.transaction(fold)() }
+  replay(fold: () => number) {
+    const count = this.db.transaction(fold)()
+    this.recent.clear()
+    this.recentBytes = 0
+    return count
+  }
+  // Rows still open at a replay boundary may be settled much later in the file.
+  // Keep them separate from finished rows and their derived delivery indexes.
+  stage(row: Row) {
+    this.db.query('INSERT INTO partial VALUES(?,?,?)').run(row.rec, row.id, JSON.stringify(row))
+  }
+  take(rec: Table, id: string): Row | undefined {
+    const hit = this.db.query<Saved, [string, string]>('DELETE FROM partial WHERE rec=? AND id=? RETURNING body').get(rec, id)
+    if (hit) return JSON.parse(hit.body)
+  }
+  *remaining(): Generator<Row & { rec: Table }> {
+    for (const hit of this.db.query<Saved, []>('SELECT body FROM partial').iterate()) yield JSON.parse(hit.body)
+    this.db.exec('DELETE FROM partial')
+  }
+
   private replace(r: Row, body?: string) {
     this.db.query('DELETE FROM tagged WHERE n=?').run(r.n)
     this.db.query('DELETE FROM shown WHERE n=?').run(r.n)
