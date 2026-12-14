@@ -5884,6 +5884,16 @@ async function deliverPulled(it: PullItem, again = false, item?: ItemRef): Promi
   const peerId = verdict.verified && (it.kind === 'peer_call' || it.kind === 'peer_mail' || it.kind === 'peer_cancel') ? it.peer_message_id ?? undefined : undefined
   const out = await deliverInbound({ ...p, dedupe: key ?? undefined }, verdict, { holdUnsigned: false, trusted: true, src: 'onsen', item, peerId })
   if (out.json.duplicate === true) return 'duplicate'
+  // Pull has no claim to report against. A routing note is independent of the ACK and of
+  // which session has actually seen the peer message. Take reports on the claim itself.
+  if (!item && peerId && (it.kind === 'peer_call' || it.kind === 'peer_mail') && out.json.injected === true) {
+    const target = out.json.routed === 'main' && out.json.batched ? 'batch'
+      : out.json.routed ?? ('active_sessions' in out.json ? 'main' : undefined)
+    if (target === 'main' || target === 'batch' || target === 'lane' || target === 'ledger') {
+      void onsenReq?.('POST', '/inbox/route', { peer_message_id: peerId, target }, 3000)
+        .catch(() => log('warn', `onsen inbox: routing note unavailable for item ${it.seq}`))
+    }
+  }
   const ok = out.json.injected === true || out.json.ignored != null
   log(ok ? 'info' : 'warn', `onsen inbox: item ${it.seq} (${it.kind ?? '?'}) from ${verdict.sender}${it.relay ? ` via ${it.relay}` : ''}${unverified ? ' (unverified)' : ''}${key ? ` ${key}` : ' (no key)'}: ${ok ? 'handed on' : `not delivered ${JSON.stringify(out.json).slice(0, 160)}`}`)
   return ok ? 'delivered' : 'undelivered'

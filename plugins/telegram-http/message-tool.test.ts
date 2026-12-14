@@ -46,6 +46,19 @@ test('WO-227: sender reads the exact item event, scoped by participants and rail
   expect(await again.routes?.recent(['atlas'])).toEqual([])
 })
 
+test('WO-227: pull routing uses only fixed targets and never exposes a private note', async () => {
+  const row = { id: '98', from: 'nestor', member: 'iris', kind: 'call', payload: { msg_id: 42 } }
+  let note = 'private note'
+  const { tool } = fixture(async p => p.includes('/items?') ? { status: 200, json: { items: [row] } }
+    : { status: 200, json: { data: { ...row, events: [{ kind: 'legacy_route', note }] } } })
+  tool.remember('call', 42, 'nestor', 'iris', body)
+  expect(await tool.routes?.recent()).toEqual([])
+  for (const [target, text] of [['main', '已交主線'], ['batch', '已交主線，併批'], ['lane', '已交車道'], ['ledger', '只記帳']]) {
+    note = target
+    expect(await tool.call({ id: 42 })).toContain('分流：' + text + '（')
+  }
+})
+
 test('WO-227: mail sent and a call of the same number keep distinct delivery outcomes', async () => {
   const rows = [
     { id: '1', from: 'nestor', member: 'iris', kind: 'mail', mail_id: '42' },

@@ -45,6 +45,7 @@ function put(recipient: string, sender: string, relay: string | null, kind: stri
   return { to: recipient, seq, duplicate: false }
 }
 const controlOutcomes: any[] = []
+const pullRoutes: any[] = []
 let onsenPort = 0, onsenSrv: ReturnType<typeof Bun.serve> | null = null
 function startOnsen(): void {
   onsenSrv = Bun.serve({ port: onsenPort, hostname: '127.0.0.1', idleTimeout: 30, async fetch(req) {
@@ -52,6 +53,10 @@ function startOnsen(): void {
     const caller = CALLER[String(req.headers.get('authorization') ?? '').replace(/^Bearer /, '')]
     if (!caller) return Response.json({ detail: 'auth' }, { status: 401 })
     const body: any = req.method === 'POST' ? await req.json() : undefined
+    if (path === '/inbox/route' && req.method === 'POST') {
+      pullRoutes.push({ caller, ...body })
+      return Response.json({ ok: true })
+    }
     if (path.endsWith('/outcome')) {
       controlOutcomes.push({ path, body })
       return Response.json({})
@@ -238,6 +243,8 @@ test('(a) first start: begins after Onsen\'s acked_seq (the 3 items sent before 
   put('adam', 'eve', null, 'peer_call', { text: 'WO158 top-level no_reply' }, null, false, true)
   expect(await until(() => rowsOf(on, 'WO158 top-level no_reply').length > 0, 15000)).toBe(true)
   expect(key(rowsOf(on, 'WO158 top-level no_reply')[0])).toMatch(/^mesh-no-reply\|ledger\|/)
+  expect(await until(() => pullRoutes.some(r => r.peer_message_id === 'cm10010'), 3000)).toBe(true)
+  expect(pullRoutes.filter(r => r.peer_message_id === 'cm10010')).toEqual([{ caller: 'adam', peer_message_id: 'cm10010', target: 'ledger' }])
 }, 90000)
 
 test('(b) both paths with one key: delivered once, either order; an explicit key and msg:<id>; an unsigned /inject records nothing', async () => {

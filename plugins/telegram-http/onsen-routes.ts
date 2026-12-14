@@ -11,8 +11,15 @@ const digits = (n: unknown) => /^[1-9]\d{0,18}$/.test(String(n))
 const route = /^分流：(已交主線(?:，併批)?|已交車道|只記帳)（[\p{Script=Han}，]{2,30}）$/u
 function decision(row: InboxItem): string | undefined {
   const events = Array.isArray(row.events) ? row.events : []
-  return events.findLast(e => (e.kind === 'in_session' || e.kind === 'completed') && route.test(e.note))?.note
-    ?? (row.state === 'waiting' ? '等候收件端回報分流' : undefined)
+  const reported = events.findLast(e => (e.kind === 'in_session' || e.kind === 'completed') && e.note && route.test(e.note))?.note
+  if (reported) return reported
+  switch (events.findLast(e => e.kind === 'legacy_route')?.note) {
+    case 'main': return '分流：已交主線（由主線處理這段對話）'
+    case 'batch': return '分流：已交主線，併批（隨下一批處理）'
+    case 'lane': return row.kind === 'mail' ? '分流：已交車道（車道處理來信）' : '分流：已交車道（車道處理呼叫）'
+    case 'ledger': return '分流：只記帳（未喚醒對話）'
+  }
+  return row.state === 'waiting' ? '等候收件端回報分流' : undefined
 }
 
 /** WO-227. /send's seq is not an Item id. Resolve the sender's own numbered rows on demand
