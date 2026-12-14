@@ -742,6 +742,30 @@ test.each(['PostToolUse', 'Stop'])('settled 59: a row pulled at %s carries the l
   expect(r.resume.reason).toBe('withdrawn')
 })
 
+test('a background hook leaves the next row queued until the first in_session report clears', async () => {
+  const r = await mainRig()
+  const turn = { prompt_id: 'background', source: 'task-notification' }
+  await r.hook('UserPromptSubmit', turn)
+  r.enqueue(r.f.add('first-row'))
+  expect((await r.hook('PostToolUse', turn)).additionalContext).toContain('first-row')
+  // This rig has no resume writer running, so we control when the report goes out.
+  expect(r.claims.blocked()).toBe(true)
+  const next = r.f.add('next-row'), did = r.enqueue(next)
+  expect((await r.hook('PostToolUse', turn)).additionalContext).toBeUndefined()
+  expect(r.journal.get('msg', did)?.state).toBe('queued')
+  expect(next.state).toBe('waiting')
+  await r.sync()
+  expect((await r.hook('PostToolUse', turn)).additionalContext).toContain(next.id)
+  expect(r.journal.get('msg', did)).toMatchObject({ state: 'bound', prompt_id: turn.prompt_id, via_pull: true })
+  await r.sync()
+  expect((await r.hook('Stop', { ...turn, phase: 'check' })).block).toBeUndefined()
+  await r.hook('Stop', { ...turn, phase: 'final' })
+  r.f.advance(REGISTRY_SETTLE_MS + 1); r.status('idle'); await r.sync()
+  expect(r.offers).toHaveLength(0)
+  expect(r.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(next.id))).toHaveLength(1)
+  expect(r.outcomes(next.id)).toEqual(['in_session', 'completed'])
+})
+
 test('settled 59: a failed carrier and an unrelated normal Stop keep the line for the next delivery', async () => {
   const r = await waitingModelCut()
   await r.bind(r.f.add('first-carrier'))
