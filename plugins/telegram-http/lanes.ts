@@ -2266,7 +2266,7 @@ async function takeRouterItems(receiver: NonNullable<typeof itemReceiver>, refs:
   // A busy receiver or a transient refusal can leave the same version waiting after this peek.
   if (unbound.some(r => r.reason !== 'parked' && r.reason !== 'cut_person' &&
     !given.has(r.onsen_item_id) && !gone.has(r.onsen_item_id) && !receiver.claims.owns(r.onsen_item_id)))
-    receiver.dueAt(new Date(receiver.mode.now() + 2000).toISOString())
+    receiver.dueAt(Date.now() + 2000)
   return refs.filter(r => given.has(r.onsen_item_id))
 }
 
@@ -3597,7 +3597,7 @@ function peerGate(ev: InEvent): { rule: string; note: string; episode: string; h
     if (h.until != null && h.until <= now) endHold(peer, '時間到')
     else {
       if (takingItems()) {
-        if (h.until != null) itemReceiver!.dueAt(new Date(h.until).toISOString())
+        if (h.until != null) itemReceiver!.dueAt(h.until)
         return { rule: 'peer-hold', note: peer + ' is on hold: leaving its Item waiting', episode: h.since }
       }
       h.count++; h.first ??= ev.id; h.last = ev.id; sampleOf(h.samples, ev)
@@ -4984,7 +4984,7 @@ function laneMayTake(it: QItem): boolean {
   if (keeper?.walled && !refs.every(itemCanProbeWall)) return false
   const refused = Math.max(last ?? 0, keeper?.lastWallMs ?? 0)
   if (personCanProbe(refused)) return true
-  itemReceiver!.dueAt(new Date(refused + 60_000).toISOString())
+  itemReceiver!.dueAt(refused + 60_000)
   return false
 }
 

@@ -124,15 +124,12 @@ export class ItemPeek {
     this.timer.unref()
   }
 
-  dueAt(time: string): void {
-    this.wake(Date.now() + (Date.parse(time) - this.mode.now()))
-  }
-
-  private wake(ms: number): void {
-    if (!(ms > Date.now() && ms < this.wakeAt)) return
+  /** Local epoch milliseconds. A deadline can pass between checking the gate and arming the timer. */
+  dueAt(ms: number): void {
+    if (!(ms < this.wakeAt)) return
     clearTimeout(this.due)
     this.wakeAt = ms
-    this.due = setTimeout(() => { this.wakeAt = Infinity; this.reset() }, ms - Date.now())
+    this.due = setTimeout(() => { this.wakeAt = Infinity; this.reset() }, Math.max(0, ms - Date.now()))
     this.due.unref()
   }
 
@@ -171,12 +168,15 @@ export class ItemPeek {
       this.nextChangedAfter ??= r.json.changed_after
       for (const it of r.json.items as InboxItem[]) {
         if (g !== this.generation || !this.canRead()) return
-        if (it.not_before && Date.parse(it.not_before) > this.mode.now()) { this.dueAt(it.not_before); continue }
+        if (it.not_before) {
+          const due = this.mode.localTime(it.not_before)
+          if (due > Date.now()) { this.dueAt(due); continue }
+        }
         const version = known.get(it.id)
         if (version !== undefined && !this.changedAfter) queued = true
         if (version === undefined || it.version > version) {
           const failure = this.failures.get(it.id)
-          if (failure && failure.at > Date.now()) this.wake(failure.at)
+          if (failure && failure.at > Date.now()) this.dueAt(failure.at)
           else if ((failure || this.previous.get(it.id) !== it.version) && this.seen.get(it.id) !== it.version) {
             try {
               await this.routeWaiting(it, version)
@@ -187,7 +187,7 @@ export class ItemPeek {
               const delay = Math.min(30_000, (failure?.delay ?? 500) * 2)
               const at = Date.now() + delay
               this.failures.set(it.id, { at, delay })
-              this.wake(at)
+              this.dueAt(at)
               this.mode.log('onsen take: routing ' + it.id + ' failed: ' + error)
             }
           }

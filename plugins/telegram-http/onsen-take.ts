@@ -73,6 +73,9 @@ export class TakeMode {
   private offset = 0
   readonly now = () => Date.now() + this.offset
 
+  /** Convert an Onsen timestamp to the local clock used by the intake timers. */
+  localTime(timestamp: string): number { return Date.parse(timestamp) - this.offset }
+
   constructor(readonly member: string, readonly req: ItemRequest, readonly changed: (canReceive: boolean) => void | Promise<void>,
     readonly log: (line: string, level?: 'info' | 'warn' | 'error') => void, machine: string | { stateDir: string } = machineName(),
     readonly later = (fn: () => void, ms: number) => setTimeout(fn, ms)) {

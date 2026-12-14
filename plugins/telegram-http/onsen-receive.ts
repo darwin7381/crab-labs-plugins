@@ -60,9 +60,14 @@ export type ClaimStore = {
 export class ItemReceiver {
   private refused = new Map<string, { version: number; rides: boolean }>()
   private requesting = new Set<string>()
-  constructor(readonly mode: TakeMode, readonly claims: ClaimStore, readonly dueAt: (time: string) => void, readonly revisit?: () => void,
+  constructor(readonly mode: TakeMode, readonly claims: ClaimStore, readonly dueAt: (localMs: number) => void, readonly revisit?: () => void,
     readonly currentKeepwarm?: (due?: string) => boolean) {}
   taking(id: string): boolean { return this.requesting.has(id) }
+
+  private wakeForNotBefore(timestamp: string): void {
+    const due = this.mode.localTime(timestamp)
+    if (due > Date.now()) this.dueAt(due)
+  }
 
   /** Number of owned claims with this outcome durably recorded. */
   report(refs: ItemRef[], outcome: Outcome, fields?: ReportFields): number {
@@ -137,7 +142,7 @@ export class ItemReceiver {
       }
       if (r?.status !== 200) return empty()
       const data = r.json.data
-      if (data.next_not_before) this.dueAt(data.next_not_before)
+      if (data.next_not_before) this.wakeForNotBefore(data.next_not_before)
       for (const row of data.items as InboxItem[]) {
         const ref = byId.get(row.id)
         if (!ref || !row.claim) continue
@@ -154,7 +159,7 @@ export class ItemReceiver {
           if (row?.state === 'waiting' && (row.reason === 'parked' && !row.released || row.reason === 'cut_person')) {
             this.refused.set(id, { version: row.version, rides: row.reason === 'cut_person' })
           }
-          if (row?.not_before) this.dueAt(row.not_before)
+          if (row?.not_before) this.wakeForNotBefore(row.not_before)
         }))
         if (result.gone.size) onGone?.(result.gone)
       }

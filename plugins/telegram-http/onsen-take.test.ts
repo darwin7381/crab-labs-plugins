@@ -22,7 +22,7 @@ async function until(ok: () => boolean, ms = 1500) {
 }
 function rig() {
   const f = fakeItems(), dir = mkdtempSync(join(tmpdir(), 'wo213-'))
-  const logs: string[] = [], misses: string[] = [], deadlines: string[] = []
+  const logs: string[] = [], misses: string[] = [], deadlines: number[] = []
   const client = new OnsenClient({ dir, agent: 'adam', record: true, base: f.base, credential: () => 'test-member', log: (level, m) => logs.push(`[${level}] ${m}`) })
   const mode = new TakeMode('adam', client.request.bind(client), () => {}, line => logs.push(line), 'mac-mini')
   client.cfg.takingItems = () => mode.active
@@ -1898,16 +1898,27 @@ test('restart renews the same connector, terminal report survives outage and blo
 })
 
 test('not_before, rides_next and parked refusals are checked by id; a vanished row leaves the local queue', async () => {
-  const r = rig(), later = r.f.add('later', 'mail', { not_before: new Date(r.f.now() + 60000).toISOString() }),
+  const r = rig()
+  r.f.advance(120_000)
+  const later = r.f.add('later', 'mail'),
     ride = r.f.add('ride', 'message', { reason: 'cut_person' }), parked = r.f.add('parked', 'call', { reason: 'parked' }),
     gone = r.f.add('gone', 'mail', { state: 'cancelled' })
   const earlier = itemRef(parked), oldRider = itemRef(ride)
   delete oldRider.reason // the journal still has the message from before it was cut
   r.f.change(ride, 'cut_person')
   r.f.change(parked, 'edited') // the refused detail is newer than the pump's journal snapshot
+  later.not_before = new Date(r.f.now() + 60_000).toISOString()
+  const beforeProbe = Date.now()
   await r.mode.probe()
+  const afterProbe = Date.now()
   const result = await r.receiver.receive([later, ride, parked, gone].map(itemRef))
-  expect(result.given.size).toBe(0); expect([...result.gone]).toEqual(['gone']); expect(r.deadlines).toContain(later.not_before!)
+  expect(result.given.size).toBe(0); expect([...result.gone]).toEqual(['gone'])
+  // Both next_not_before and the refused item's detail use the server clock.
+  expect(r.deadlines).toHaveLength(2)
+  for (const due of r.deadlines) {
+    expect(due).toBeGreaterThanOrEqual(beforeProbe + 60_000)
+    expect(due).toBeLessThanOrEqual(afterProbe + 60_000)
+  }
   expect(r.f.calls.filter(c => /^\/v1\/items\//.test(c.path))).toHaveLength(4)
   const held = r.f.add('already-held')
   await r.receiver.receive([itemRef(held)])
@@ -3257,6 +3268,7 @@ test('one receiver keeps its process UUID private for main, lane and roamer thro
 
 test('a thread stop hands the triggering Item to main once and the next main delivery carries a later call as one searchable line', async () => {
   const r = rig()
+  r.f.advance(-120_000) // peer holds use the daemon's own clock
   await r.mode.probe()
   const originalDir = process.env.LANES_DIR, originalWakeDecide = process.env.LANES_WAKE_DECIDE
   process.env.LANES_WAKE_DECIDE = ''
@@ -3292,7 +3304,7 @@ test('a thread stop hands the triggering Item to main once and the next main del
       expect(first.state).toBe('waiting')
       expect(r.f.calls.some(c => c.path.endsWith('/take'))).toBe(false)
       expect(L.itemIndex().has(first.id)).toBe(false)
-      expect(r.deadlines).toContain(new Date(L.__lanesState().holds!.eve!.until!).toISOString())
+      expect(r.deadlines).toContain(L.__lanesState().holds!.eve!.until!)
       const before = r.f.calls.length
       await L.lanesCommand('/lanes release eve', 'joey')
       await until(() => routes.length > 1)
