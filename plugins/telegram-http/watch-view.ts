@@ -76,6 +76,11 @@ function refusals(raw: unknown) {
 }
 type WatchSession = { id: string; kind: 'main' | 'lane'; activity: string | null; work: SessionWorkView; blockers: ReturnType<typeof refusals> }
 
+const backgroundReasons: Record<string, string> = {
+  session_unknown: '沒找到主對話的 session', transcript_missing: '沒找到主對話紀錄', transcript_unreadable: '無法讀取主對話紀錄',
+  screen_unconfigured: '未設定主對話畫面', screen_disabled: '未啟用畫面讀取', screen_unavailable: '無法讀取主對話畫面',
+}
+const reasonText = (code: unknown) => typeof code === 'string' && Object.hasOwn(backgroundReasons, code) ? backgroundReasons[code] : undefined
 const kindOf = (v: any): VerdictKind | null => typeof v === 'string' && Object.hasOwn(verdicts, v) ? v as VerdictKind : null
 export function memberId(row: any): string { return row?.agent ?? row?.id ?? row?.member ?? row?.name ?? '' }
 
@@ -103,7 +108,7 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
   const kind = kindOf(v?.kind ?? v), since = stamp(v?.since ?? raw.verdict_since ?? status.since ?? main?.activity_since)
   const verdict = kind ? { kind, since, level: kind === 'walled' ? 1 : ['idle','working'].includes(kind) ? 0 : 2,
     evidence: reduced || kind === 'walled' && !quotaText ? null : clean(v.evidence,160) } : null
-  const bg = obs.background ?? detail.background ?? raw.background ?? {}, q = obs.queue ?? detail.queue ?? {}
+  const bg = { ...raw.background, ...detail.background, ...obs.background }, q = obs.queue ?? detail.queue ?? {}
   const details = list(bg.agent_details ?? raw.rows)
   const children = reduced ? details.filter(r => jobOwner && r.for === jobOwner) : details
   const rows = [...children, ...sessions.filter(s => !reduced && s.kind === 'lane' && !children.some(c => c.id === s.id))].map(r => watchRow(reduced ? {
@@ -119,7 +124,9 @@ export function memberView(raw: any, now: number, quotaText: boolean, reduced = 
   const owner = count(q.from_owner), boss = count(q.from_supervisor)
   return { id, name: clean(raw.display_name,120) || id, state, state_since: stamp(status.since ?? main?.activity_since ?? since), verdict, since,
     reported_at: reported, age_s, stale: age_s === null || age_s > 60, reduced, rows,
-    running: reduced ? null : count(bg.agents) ?? (rows.length ? rows.filter(r => r.state === 'running' && (r.kind === 'subagent' || r.kind === 'lane')).length : null),
+    ...(!reduced && reasonText(bg.agents_reason) && { agents_reason: reasonText(bg.agents_reason) }),
+    ...(!reduced && reasonText(bg.screen_reason) && { screen_reason: reasonText(bg.screen_reason) }),
+    running: reduced ? null : count(bg.agents) ?? (rows.length && !bg.agents_reason ? rows.filter(r => r.state === 'running' && (r.kind === 'subagent' || r.kind === 'lane')).length : null),
     shells_scanning: !reduced && raw.shells_scanning === true, shells_history_limited: !reduced && raw.shells_history_limited === true,
     shells: reduced ? null : count(bg.shells), monitors: reduced ? null : count(bg.monitors), tasks: reduced ? null : count(bg.tasks),
     queue: { pending: count(q.pending ?? raw.queue_count ?? (typeof q === 'number' ? q : detail.queued_joey)), oldest_at: reduced ? null : stamp(q.oldest_at),
@@ -182,7 +189,9 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
     m.handoff_wakes ? wakeLine(m.handoff_wakes) : null,
     m.work?.context_pct != null ? 'ctx ' + m.work.context_pct + '%' : null,
     elapsed === null ? null : time(since) + ' 起（' + duration(elapsed) + '）', mainRefusal ? null : m.verdict?.evidence,
-    m.reduced ? null : '子 agent ' + (m.running ?? '—') + ' 執行／' + (m.running === null && !m.rows.length ? '—' : issues) + ' 異常',
+    m.reduced ? null : m.running === null ? '子 agent：' + (m.agents_reason ?? (m.state === 'offline' ? '主線離線' : '尚未回報數量'))
+      : `子 agent ${m.running} 執行／${issues} 異常` + (m.agents_reason ? `（${m.agents_reason}，依畫面計數）` : ''),
+    m.screen_reason ? '背景指令、監看與任務：' + m.screen_reason : null,
     m.shells ? '背景指令 ' + m.shells + (shellDetails < m.shells ? '（' + shellDetails + ' 個有明細）' : '') : null,
     m.monitors ? '監看 ' + m.monitors : null, shellCoverage(m),
     '佇列 ' + (m.queue.pending ?? '—') + from + (oldest === null ? '' : '（最早 ' + duration(oldest) + '前）'),

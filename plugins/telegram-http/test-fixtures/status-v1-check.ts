@@ -30,7 +30,9 @@ export function checkObservation(s: any): string[] {
   check(['runtime', 'supervisor', 'classifier', 'none'].includes(s.evidence?.source), 'evidence source')
   check(s.evidence?.confidence === null || (s.evidence?.confidence >= 0 && s.evidence?.confidence <= 1), 'evidence confidence')
   if (s.background !== null) {
-    const { agent_details, ...counts } = s.background ?? {}
+    const { agent_details, agents_reason, screen_reason, ...counts } = s.background ?? {}
+    if (agents_reason) check(['session_unknown', 'transcript_missing', 'transcript_unreadable'].includes(agents_reason), 'agents reason')
+    if (screen_reason) check(['screen_disabled', 'screen_unconfigured', 'screen_unavailable'].includes(screen_reason), 'screen reason')
     keys(counts, 'agents shells tasks monitors', 'background')
     check(Object.values(counts).every(v => v === null || (Number.isInteger(v) && (v as number) >= 0)), 'background counts')
     if (agent_details !== undefined) {

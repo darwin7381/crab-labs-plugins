@@ -1,3 +1,6 @@
+import { BackgroundAgents } from './background-agents.ts'
+import { ObservationAccepts } from './onsen-accepts.ts'
+import { memberLine, memberView } from './watch-view.ts'
 import { expect, test } from 'bun:test'
 import { composeRecord, programRecord, regions, Since, type ScreenVerdict } from './screen-status.ts'
 import { changeKey } from './onsen-observation.ts'
@@ -37,13 +40,13 @@ test('idle with a quiet screen, a stale positive screen, an unreadable transcrip
   expect(statusLine(fallback.view, since)).toBe('🟢4️⃣ 閒置（07:12 起）')
   const program = programRecord(idle, facts)
   expect(statusLine(program.view, since)).toBe(expected)
-  expect(program.observation.background).toEqual({ ...one, shells: null, tasks: null, monitors: null })
+  expect(program.observation.background).toEqual({ ...one, shells: null, tasks: null, monitors: null, screen_reason: 'screen_unconfigured' })
   expect(checkObservation(program.observation)).toEqual([])
-  expect(programRecord(idle, { backgroundAgents: () => null }).observation.background).toBeNull()
+  expect(programRecord(idle, { backgroundAgents: () => null }).observation.background?.agents_reason).toBe('session_unknown')
   const busy = composeRecord({ ...judge, state: 'working' }, waiting, idle, facts)
   expect(busy.view.state).toBe('busy')
   expect(busy.observation.background?.agents).toBe(1)
-  expect(busy.view.detail?.background).toEqual(one)
+  expect(busy.view.detail?.background).toEqual({ ...one, shells: 0, tasks: 0, monitors: 0 })
   expect(statusLine(busy.view, since)).toContain('等 1 隻子 agent')
   const offline = programRecord({ state: 'offline' }, { backgroundAgents() { throw Error('read for an offline main') } })
   expect(offline.observation.background).toBeNull()
@@ -228,4 +231,33 @@ test('the bridge feed recovers from an HTTP 503 without editing an unchanged pin
     expect(a.pin().view()['1']?.text).toBe(workingPin)
     await bridge.stop()
   } finally { local.stop(true); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('watch explains missing inputs separately and preserves a measured zero on every verdict', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'watch-counts-')), reader = new BackgroundAgents()
+  const facts = { session_id: 'main', backgroundAgents: () => reader.read(dir, 'main'), backgroundReason: () => reader.unavailable }
+  const line = (observation: object) => memberLine(memberView({ id: 'kot', observation }, since, false), since)
+  try {
+    const missing = programRecord(idle, facts)
+    expect(missing.view.detail?.background).toMatchObject({ agents: null, agents_reason: 'transcript_missing', screen_reason: 'screen_unconfigured' })
+    expect(line(missing.observation)).toContain('子 agent：沒找到主對話紀錄')
+    expect(line(missing.observation)).toContain('未設定主對話畫面')
+    const accepts = new ObservationAccepts()
+    expect(accepts.forWire(missing.observation).background).not.toHaveProperty('agents_reason')
+    accepts.replace(['background.reasons'])
+    expect(accepts.forWire(missing.observation).background?.agents_reason).toBe('transcript_missing')
+    writeFileSync(join(dir, 'main.jsonl'), 'bad\n')
+    expect(line(programRecord(idle, facts).observation)).toContain('無法讀取主對話紀錄')
+    writeFileSync(join(dir, 'main.jsonl'), '')
+    const empty = programRecord(idle, facts)
+    expect(line(empty.observation)).toContain('子 agent 0 執行／0 異常')
+    expect(empty.view.detail?.background).toMatchObject({ agents: 0, shells: null, agent_details: [] })
+    const screen = { ...quiet, counted_by_program: { running_agents: 3, shells: 10, monitors: 0, background_tasks: 0 } }
+    for (const state of ['idle','working','idle_background_running'] as const) {
+      const record = composeRecord({ ...judge, state }, screen, idle, facts)
+      expect(record.view.detail?.background).toEqual({ ...none, shells: 10, monitors: 0, tasks: 0 })
+      expect(line(record.observation)).toContain('子 agent 0 執行／0 異常')
+    }
+    expect(line({})).toContain('尚未回報數量')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

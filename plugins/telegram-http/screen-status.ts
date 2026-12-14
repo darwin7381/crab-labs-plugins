@@ -25,7 +25,7 @@ import { hasUsageNotice, redact } from './duty-officer.ts'
 import type { Verdict } from './watch-verdict.ts'
 import type { StatusView } from './onsen-status.ts'
 import type { ObservationQueue } from './onsen-queue.ts'
-import type { AgentActivity, BackgroundAgentSummary } from './background-agents.ts'
+import type { AgentActivity, AgentReadReason, BackgroundAgentSummary } from './background-agents.ts'
 import type { PaneLook } from './pane-look.ts'
 import { runLogDir } from './run-log-dir.ts'
 
@@ -480,14 +480,17 @@ export function withoutModelRefusal(session: ObsSession): ObsSession {
 }
 export type JobActivity = { id: string; kind: 'job'; for?: string; description: string; started_at: string; last_activity_at: string
   state: 'running' | 'stopped' | 'finished'; result?: string | null; parent?: string; depth?: number }
+type ScreenReadReason = 'screen_unconfigured' | 'screen_disabled' | 'screen_unavailable'
 export type Observation = { capabilities?: string[]; work?: Omit<Work, keyof ContextWork> & Partial<ContextWork>; verdict?: Verdict | null; connector?: string; held_item_ids?: string[]; presence: 'online' | 'offline'; presence_reason: null | 'disconnected' | 'process_gone'; lifecycle: 'ready' | 'starting' | 'stopped'
-  main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null; agent_details?: (AgentActivity | JobActivity)[] } | null
+  main_session_id: string | null; sessions: ObsSession[]; background: { agents: number | null; shells: number | null; tasks: number | null; monitors: number | null; agents_reason?: AgentReadReason; screen_reason?: ScreenReadReason; agent_details?: (AgentActivity | JobActivity)[] } | null
   queue: ObservationQueue; last_activity_at: string | null; reported_at: string
   evidence: { source: 'classifier' | 'runtime'; confidence: number | null } }
 /** what the program knows beside statusOf's view and the screen, for the record and its observation */
 export type RecordFacts = {
   /** Outstanding dispatches in this main's transcript. Read for every online main. */
   backgroundAgents?: () => BackgroundAgentSummary | null
+  backgroundReason?: () => AgentReadReason | undefined
+  screenReason?: ScreenReadReason
   agentRows?: (agents: number | null, hasTranscript: boolean, pinned: AgentActivity[]) => AgentActivity[]
   /** the text of a limit the program (usage_wall.py's state) cleared after the newest limit message in the transcript: that same text still on the
    *  screen is the cleared wall's, not a new one (11-26 07:13Z: chiron, eurymedon, angelia held as walled for 20 min after probe_after_switch) */
@@ -578,25 +581,28 @@ export function composeRecord(v: ScreenVerdict | null, st: Regions | null, prog:
 }
 /** No screen reader for this member. Keep the program's state and detail. */
 export function programRecord(prog: StatusView, f: RecordFacts) {
-  return finishRecord(null, null, prog, prog, f)
+  return finishRecord(null, null, prog, prog, { screenReason: 'screen_unconfigured', ...f })
 }
 function finishRecord(v: ScreenVerdict | null, st: Regions | null, prog: StatusView, view: StatusView, f: RecordFacts) {
   const observation = observe(v, st, prog, view, f)
   const recorded = observation.presence === 'online' ? f.backgroundAgents?.() : null
   if (observation.presence === 'online') {
-    const agents = recorded?.agents ?? observation.background?.agents
-    if (recorded || Number(agents) > 0) {
+    // The transcript counts agents. Shells, monitors and tasks come from the screen,
+    // even on a busy or ordinary idle verdict. A missing input must never become zero.
+    const agents = recorded?.agents ?? observation.background?.agents ?? null
+    if (f.backgroundAgents || Number(agents) > 0) {
       const detail = view.detail ?? {}
-      const background = detail.background && typeof detail.background === 'object' ? detail.background : {}
-      // A working verdict's 'waiting for N' also came from the screen. Use the confirmed count there.
+      const background = {
+        shells: null, monitors: null, tasks: null, ...observation.background, agents,
+        ...(!st && { screen_reason: f.screenReason ?? 'screen_unavailable' as const }),
+        ...(!recorded && f.backgroundAgents && { agents_reason: f.backgroundReason?.()
+          ?? (f.session_id ? 'transcript_unreadable' as const : 'session_unknown' as const) }),
+      }
       const waiting = recorded && st && detail.judge_p != null && Number(detail.subagents) > 0 ? { subagents: agents } : {}
-      view = { ...view, detail: { ...detail, ...waiting, background: { ...background, ...(recorded ?? { agents }) },
+      view = { ...view, detail: { ...detail, ...waiting, background: { ...background, ...recorded },
         ...(detail.background_agents !== undefined ? { background_agents: agents } : {}) } }
-    }
-    if (recorded) {
-      // Zero is already a complete snapshot in the original v1 shape.
-      observation.background = { shells: null, monitors: null, tasks: null, ...observation.background, agents: recorded.agents }
-      if (recorded.agents > 0) observation.background.agent_details = recorded.agent_details
+      observation.background = background
+      if (recorded?.agents) observation.background.agent_details = recorded.agent_details
     }
   }
   if (f.agentRows) {
@@ -1029,7 +1035,7 @@ export class ScreenStatus {
   /** the record (as view()) and its observation, from the one composition (composeRecord): the verdict in use, the screen showing now (its counts are
    *  the observation's background even with no verdict), whether the pane runs Claude Code, and the program's facts `f` */
   record(p: StatusView, f: RecordFacts = {}, fed = false): { view: StatusView; observation: Observation } {
-    if (!this.act.listed) return programRecord(p, { self: this.d.agent, ...f, alive: null })
+    if (!this.act.listed) return programRecord(p, { self: this.d.agent, ...f, alive: null, screenReason: 'screen_disabled' })
     const c = this.cur, a = this.answer
     const ok = this.act.on && !!c && c.alive && !gone(p) && !!a?.v && (a.hash === c.hash || !!this.inflight)
     if (fed && this.act.listed) { if (ok && a!.v!.by === 'jev') this.stats.judged_jev++; else this.stats.judged_program++ }

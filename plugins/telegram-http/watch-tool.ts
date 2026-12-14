@@ -318,7 +318,9 @@ export class Watch {
         m.rows = own.rows
         if (own.sessions.length) { m.sessions = own.sessions; m.work = own.work }
         m.shells_scanning = own.shells_scanning; m.shells_history_limited = own.shells_history_limited
-        if (own.running !== null) m.running = own.running
+        if (own.running !== null || own.agents_reason) m.running = own.running
+        m.agents_reason = own.agents_reason
+        m.screen_reason = own.screen_reason
       }
       this.handles.assign(m.id,m.rows,this.now())
     }

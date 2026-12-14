@@ -5111,7 +5111,7 @@ if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
       const tool = gen.tool_open
       inputs.turn = { turn_started_at: gen.ts, subagents: 0, tool: tool ? { name: tool, started_at: gen.ts } : null }
     }
-    const f: RecordFacts = { now, session_id: sid, backgroundAgents: () => backgroundAgents(sid),
+    const f: RecordFacts = { now, session_id: sid, backgroundAgents: () => backgroundAgents(sid), backgroundReason: () => background.unavailable,
       since: (key, value) => watchSince.at(key, value, now), queue: Lanes.LANES_ON ? Lanes.mainQueueCounts(true, queuePriority()) : null }
     localWatchRecord = programRecord(OnsenStatus.statusOf(inputs), f)
     updateWatchVerdict(localWatchRecord, f)
@@ -5265,7 +5265,7 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
     const jobs = liveSetting('ONSEN_JOB_ROWS')
     const features = { member: ONSEN_AGENT, kept: keptWatches?.rows(), detail: watchAccepts.allows('rows.detail', liveSetting('ONSEN_AGENT_ROWS'), ONSEN_AGENT),
       job: watchAccepts.allows('rows.job', jobs, ONSEN_AGENT), shell: watchAccepts.allows('rows.shell', jobs, ONSEN_AGENT) }
-    return { session_id: sid, backgroundAgents: () => backgroundAgents(sid),
+    return { session_id: sid, backgroundAgents: () => backgroundAgents(sid), backgroundReason: () => background.unavailable,
       agentRows: features.detail || features.job || features.shell
         ? (agents, hasTranscript, pinned) => childrenView.agentRows(agents, hasTranscript ? background.pinOrder() : [], pinned, features, m => log('warn', m)) : undefined,
       cleared_limit_text: clearedLimitText() }
