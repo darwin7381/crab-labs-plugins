@@ -109,6 +109,16 @@ test('a page message (via web): the same path; delivered (via="onsen", form-<id>
   expect(line).not.toContain('rule=onsen')
 }, 45000)
 
+test('WO-S5: a web quote carries the Onsen thread to the router even without a Telegram alias', async () => {
+  const seq = onsen.put('lanes', 'person_message', { message_id: '43092', conversation_id: '1', from: 'joey', via: 'web', thread: '555',
+    text: '請補明細', kind: 'text', client: { chat: String(JOEY), msg_id: 'form-43092' },
+    reply_to: { message_id: '43091', client_msg_id: null, from: 'agent:adam', text: '已統計' } }, 'pm:43092')
+  expect(await until(() => onsen.inbox.find(i => i.who === 'lanes' && i.seq === seq)!.acked, 10000)).toBe(true)
+  const rows = readFileSync(join(lanes.stateDir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  expect(rows.find(r => r.tg?.message_id === 'form-43092')?.tg.topic).toBe('555')
+  expect(rows.find(r => r.notif?.params?.meta.message_id === 'form-43092')?.notif.params.meta.reply_to_message_id).toBe('onsen:43091')
+}, 15000)
+
 test('3b a page message replying to a message (Chiron, mesh 12695): reply_to_message_id (its Telegram id, else onsen:<id>), reply_to_user, reply_to_text (≤ 500), last, as a Telegram reply', async () => {
   const meta = async (text: string, reply_to: any) => {
     const seq = onsen.say('on', String(JOEY), text, [], reply_to)

@@ -565,7 +565,7 @@ const connectorSay: Connector.ConnectorSay | null = connectorIds ? new Connector
  *  files stored in Onsen first (always: the bridge takes them from there), then the bridge's report waited for (3 s). Throws 「Onsen 沒收下…」 when Onsen
  *  did not take it (or one of its files). A Telegram topic has no Onsen thread known here yet (segment 2: threads): written without one */
 async function connectorReply(o: { chat: string; sender: string; text: string; redact: Array<[string, string]>; rich: boolean; files: string[]
-  replyTo?: string | number | null; topic?: number; silent?: boolean; turn_id?: string | null; session?: string | null }): Promise<Connector.Said> {
+  replyTo?: string | number | null; topic?: number; silent?: boolean; turn_id?: string | null; session?: string | null; onWritten?: (id: string) => void }): Promise<Connector.Said> {
   if (!connectorSay) throw new Error(`${Connector.NOT_TAKEN}（connector mode: this daemon has no Onsen client）`)
   const body = Onsen.redactText(o.text, o.redact)
   const ids: string[] = [], rows: Array<{ name: string; mime?: string; size?: number }> = []
@@ -584,7 +584,7 @@ async function connectorReply(o: { chat: string; sender: string; text: string; r
   // Onsen does not have in this conversation is dropped by ConnectorSay (a Telegram topic kept from before the switch)
   const kind = body.trim() || !o.files.length ? (o.rich ? 'rich' : 'text') : PHOTO_EXTS.has(extname(o.files[0]!).toLowerCase()) ? 'photo' : 'document'
   const said = await inChat(o.chat, () => connectorSay.say({ idemKey: Onsen.sendCtx()?.idemKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
-    trackClaim: !!itemClaims, silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) }))
+    onWritten: o.onWritten, trackClaim: !!itemClaims, silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) }))
   if (said.onsenId && (o.turn_id || said.replyToMessageId)) itemClaims?.reply(o.turn_id, said.conversationId, said.onsenId,
     o.session ?? (o.turn_id && mainTurnNow?.() === o.turn_id ? Lanes.mainSessionId() : undefined), said.replyToMessageId)
   return said
@@ -4004,8 +4004,7 @@ async function dispatchInbound(chat_id: string, notification: { method: string; 
     }
     return
   }
-  // 002: the router decides (quoted lane message → main; other worker topic messages → that worker;
-  // everything else → the registered main only). Never a broadcast.
+  // 002: the router decides. Quotes of a worker in its own topic stay with it. Never broadcast.
   if (Lanes.LANES_ON) {
     const p = notification.params as { content?: string; meta?: Record<string, string> }
     const meta = p.meta ?? {}
@@ -4969,7 +4968,7 @@ if (Lanes.LANES_ON) {
           // WO-197: the line written into Onsen (its label as its first line, as recorded today); the bridge draws it. Not reported within 3 s: said
           // (OnsenFirst.HeldInOnsen: pushJoey / sendLine count it as told, the lane owes nothing)
           const r = await connectorReply({ chat, sender, session: o.laneId, text: Connector.withoutOnsenLabel(fl.text, sender, ONSEN_AGENT, Lanes.kindName), redact: fl.redact, rich: useRich, files: [], replyTo: o.replyTo ?? null,
-            topic: tf.message_thread_id, silent: !!o.silent, turn_id })
+            topic: tf.message_thread_id, silent: !!o.silent, turn_id, onWritten: o.onWritten })
           if (r.held || !r.ids.length) throw new OnsenFirst.HeldInOnsen(Connector.receiptText(r), r.onsenId == null ? null : Number(r.onsenId), [])
           const ids = r.ids.map(Number)
           sentIn(chat, ids, tf)
@@ -5424,7 +5423,7 @@ function startOnsenStatus(onsen: Onsen.OnsenClient): void {
 /** WO-145: a page answer to the main, as Joey's Telegram message in that chat would go (lanes on: the one builder, never a lane; lanes off: the same
  *  delivery as his message). Its id is form-<Onsen message id> (no Telegram id can collide); meta via=web-form, form_title, form_id. false = its chat is
  *  not allowlisted (acked and dropped, logged). */
-async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: string | number }, route: 'main' | 'rules' = 'main', personIds?: string[], refs?: ItemRef[], author?: OnsenInbound.ConversationAuthor, messageRef?: string, queueSender?: QueueSender): Promise<boolean> {
+async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: string | number; routeTopic?: string }, route: 'main' | 'rules' = 'main', personIds?: string[], refs?: ItemRef[], author?: OnsenInbound.ConversationAuthor, messageRef?: string, queueSender?: QueueSender): Promise<boolean> {
   const access = loadAccess(), chat = String(it.chat)
   if (!(access.allowFrom.map(String).includes(chat) || chat in (access.groups ?? {}) || (Connector.ONSEN_CHAT.test(chat) && CONNECTOR))) {
     log('warn', `onsen: page answer ${it.id} is for chat ${chat}, which is not allowlisted: not delivered (acked)`)
@@ -5454,7 +5453,7 @@ async function deliverFormAnswer(it: Omit<OnsenVisible.FormItem, 'id'> & { id: s
     const ev: Lanes.InEvent = { id: `tg-${chat}-${ref}`, source: 'telegram', from: uid, text: String(notification.params.content), meta, notif: notification, verified: true, ...(queueSender ? { queue_sender: queueSender } : {}), person_message_ids: personIds, ...(refs ? { onsen_items: refs } : {}) }
     if (Lanes.toMainForm(ev)) return true
   }
-  await dispatchInbound(chat, notification, undefined, personIds, refs, queueSender)
+  await dispatchInbound(chat, notification, it.routeTopic, personIds, refs, queueSender)
   return true
 }
 /** WO-194 (Chiron, mesh 12695): the reply attributes of a page message (Onsen's reply_to {message_id, client_msg_id, from, text}), as a Telegram reply
@@ -5556,6 +5555,7 @@ async function personArrived(it: { peer_message_id?: string | null; sender?: str
     }
     if (p.via === 'web' || Connector.ONSEN_CHAT.test(chat)) {
       const fi = { id: ref.replace(/^form-/, ''), form_id: 0, chat, title: '', body: String(p.text ?? ''),
+        ...(thread != null ? { routeTopic: String(thread) } : {}),
         ...(p.sent_at ? { at: String(p.sent_at) } : {}), say: true, ...(Array.isArray(p.attachments) && p.attachments.length ? { attachments: p.attachments } : {}),
         ...(p.reply_to && typeof p.reply_to === 'object' ? { reply_to: p.reply_to } : {}) }
       await deliverFormAnswer(fi, it.item?.main || !await onsenInboundNow() ? 'main' : 'rules', [String(p.message_id)], it.item ? [it.item] : undefined, author, groupIds ? ref : undefined, queueSender)

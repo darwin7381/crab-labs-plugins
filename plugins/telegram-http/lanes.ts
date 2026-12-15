@@ -208,6 +208,8 @@ export interface LanesDeps {
   streamOpen?: (sid: string) => boolean
   /** tg role: bot calls. `label`: the text's first line is this lane label (〔agent·…〕), kept as its own first line when the text is rendered */
   sendBot?: (chat_id: string, text: string, opts: { silent?: boolean; topic?: number; replyTo?: number; label?: string; laneId?: string
+    /** The post can be quoted on the web before Telegram reports its ids. */
+    onWritten?: (id: string) => void
     /** WO-192: the Telegram ids once a background resend ends (a line written into Onsen first whose Telegram send failed) */
     late?: (ids: number[]) => void }) => Promise<number>   // Onsen (WO-139): laneId = who sends (none: the router). WO-192: may throw an error with heldInOnsen (said in Onsen, Telegram later)
   createTopic?: (chat_id: string, name: string) => Promise<number>
@@ -2533,11 +2535,11 @@ async function routeResolvedEvent(ev: InEvent): Promise<Decision> {
   // 002k (C7): a peer that writes into a thread that belongs to another peer (pure: the thread table says it)
   const notYours = D.role === 'tg' ? threadNotYours(ev) : null
   if (notYours) ev.flags = [...(ev.flags ?? []), 'thread-not-yours']
-  // WO-S5: a personal reply to a lane post belongs to the main even in a worker topic.
-  // Keep a passive copy on the lane's ledger. Dispatch would steer a running lane
-  // via PostToolUse and binding the quoted thread would take it away from the lane.
+  // WO-S5: use normal worker routing inside the posting worker's own topic.
+  // Elsewhere the main answers. A ledger copy avoids steering the lane or rebinding its thread.
   const quotedLane = ev.source === 'telegram' && !ev.synthetic && ev.reply_to_message_id && S?.botmsgs[ev.reply_to_message_id]
-  if (quotedLane) {
+  const topicWorker = ev.message_thread_id && S?.topics[ev.message_thread_id]
+  if (quotedLane && quotedLane !== topicWorker) {
     d = { rule: 'tg-quote-main', target: 'main' }
     ledger({ lane: quotedLane, thread: laneSummary(quotedLane)?.thread, event: ev.id, kind: 'fyi',
       text: `〔副本，主線處理，不用回覆〕${ev.from}：${ev.text}`, refs: { reply_to: ev.reply_to_message_id, owner: 'main' } })
@@ -6704,13 +6706,24 @@ async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, r
   // the true owner of the event is stamped on the message whenever it is not the lane that writes (M3; a wrong claim in the text is corrected here)
   const head = lane ? `〔${D.agent}·${laneLabel(lane)}${owner && owner !== laneLabel(lane) ? `｜負責：${owner}` : ''}〕` : `〔${D.agent}·分流器〕`
   // WO-192: a line sent later (Telegram failed first) is the lane's too, for Joey's replies to it
-  const late = (ids: number[]): void => { if (lane && ids.length) { for (const x of ids) S.botmsgs[String(x)] = lane.id; saveState() } }
+  const remember = (ids: (string | number)[]): void => {
+    if (!lane || !ids.length) return
+    for (const id of ids) S.botmsgs[String(id)] = lane.id
+    saveState()
+  }
+  const onWritten = (id: string) => remember([`onsen:${id}`])
   try {
-    const id = await D.sendBot(D.joeyChatId(), `${head}${inline ? ' ' : '\n'}${text}`, { late, silent, topic: lane?.topic, label: head, ...(replyTo ? { replyTo } : {}), ...(lane ? { laneId: lane.id } : {}) })   // Onsen (WO-139): laneId; WO-192: late
-    if (lane) { S.botmsgs[String(id)] = lane.id; saveState() }
+    const id = await D.sendBot(D.joeyChatId(), `${head}${inline ? ' ' : '\n'}${text}`, { late: remember, silent, topic: lane?.topic, label: head, ...(replyTo ? { replyTo } : {}), ...(lane ? { laneId: lane.id, onWritten } : {}) })   // Onsen (WO-139): laneId; WO-192: late
+    remember([id])
     return id
   } catch (e) {
-    if ((e as any)?.heldInOnsen === true) { if (held) held.said = String((e as Error).message); D.log('warn', `lanes: push to Joey: ${(e as Error).message}`); return null }
+    if ((e as any)?.heldInOnsen === true) {
+      const pending = e as Error & { onsenId?: number | null }
+      if (pending.onsenId != null && Number.isSafeInteger(pending.onsenId) && !S.botmsgs[`onsen:${pending.onsenId}`]) onWritten(String(pending.onsenId))
+      if (held) held.said = pending.message
+      D.log('warn', `lanes: push to Joey: ${pending.message}`)
+      return null
+    }
     warnSend(D.log, 'push', D.joeyChatId(), e); return null
   }
 }

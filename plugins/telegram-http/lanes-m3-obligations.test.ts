@@ -60,8 +60,14 @@ L.__setRetryBackoff(20)
 const sent: Array<{ text: string; silent: boolean; replyTo?: number }> = [], mesh: any[] = []
 L.__setMeshSend(async b => { mesh.push(b); return { text: `sent to ${b.to}`, msgId: 70000 + mesh.length, delivered: true } })
 let mainWalled = false
+let webPost: { id: number; held: boolean } | undefined
 L.lanesInit({ role: 'tg', agent: 'adam', usageWall: () => ({ walled: mainWalled }), workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve', 'cain'],
-  sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent, replyTo: o?.replyTo }); return 9000 + sent.length }, joeyChatId: () => '1',
+  sendBot: async (_c: string, text: string, o: any) => {
+    sent.push({ text, silent: !!o?.silent, replyTo: o?.replyTo })
+    if (webPost?.held) throw Object.assign(new Error('已寫進 Onsen'), { heldInOnsen: true, onsenId: webPost.id })
+    if (webPost) o.onWritten?.(String(webPost.id))
+    return 9000 + sent.length
+  }, joeyChatId: () => '1',
   createTopic: async () => 4400 + sent.length } as any)          // lanes-golive: a worker lane needs a real topic (no topic = the main does the work)
 afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; schedSrv.close(); jevSrv.close(); laneSrv.close(); L.__setClaudeBin(restore); L.__setRetryBackoff(5000); delete process.env.LANES_FLOOD_CONTROL; delete process.env.LANES_RECEIPT_STEPS })
 // the daemon's lane routes (/lane-stop, /lane-receipt) on a real port, for the lane hooks run as processes
@@ -1032,6 +1038,36 @@ test('002q B08: a line about a matter Joey already has with the same outcome is 
   expect(await call(plain.tok, 'notify_joey', { text: 'mock-b08q p95 > 2s', outcome: 'changed' })).toContain('sent to Joey')
   await call(plain.tok, 'receipt', { outcome: 'done', run_id: '595' })
   await end(plain.lane)
+})
+
+test.each(['telegram', 'onsen'])('WO-S5: %s quote of a worker post goes to that worker only in its own topic', async via => {
+  const web = via === 'onsen', ticket = web ? 502 : 501
+  const worker = await start(mk('board', `[board][WO-${ticket}] 統計工單`))
+  const topic = String(L.__lanesState().lanes[worker.lane]!.topic)
+  try {
+    webPost = { id: web ? 88002 : 88001, held: web }
+    await call(worker.tok, 'notify_joey', { outcome: 'changed', text: `WO-${ticket} 已統計` })
+  } finally { webPost = undefined; await end(worker.lane) }
+  const quote = web ? 'onsen:88002' : String(9000 + sent.length)
+  const reply = (id: string, message_thread_id?: string) => {
+    const meta = { chat_id: '1', message_id: id, reply_to_message_id: quote, via }
+    const text = `工單明細 ${id}`
+    return L.routeEvent({ id, source: 'telegram', from: 'joey', verified: true, text, meta, reply_to_message_id: quote, message_thread_id,
+      notif: { method: 'notifications/claude/channel', params: { content: text, meta } } })
+  }
+  const outside = `outside-${via}`, inside = `inside-${via}`
+  expect(await reply(outside)).toMatchObject({ target: 'main', rule: 'tg-quote-main' })
+  expect(rows().filter(r => r.event === outside && r.kind === 'fyi')).toMatchObject([{ lane: worker.lane }])
+  const turn = await mainTurnWith([outside])
+  try { L.mainReplied(null, 12598) } finally { await turn.stop() }
+  expect(await reply(inside, topic)).toMatchObject({ target: 'lane', lane: worker.lane })
+  expect(await until(() => !!L.__runTok(worker.lane))).toBe(true)
+  try {
+    if (!web) expect(L.__lanesState().botmsgs['onsen:88001']).toBe(worker.lane)
+    expect(L.__main().items(r => r.event === inside)).toBeEmpty()
+    expect(rows().filter(r => r.event === inside && r.kind === 'fyi')).toBeEmpty()
+    await call(L.__runTok(worker.lane)!, 'notify_joey', { text: '工單明細已附上', outcome: 'changed' })
+  } finally { await end(worker.lane) }
 })
 
 test('WO-S5: a reply to the running mail lane belongs to the main, with a read-only copy and no steering or verification handoff', async () => {
