@@ -1647,6 +1647,7 @@ export class CodexRunner {
           this.armTimeout(j)
           const poll = (): void => { if (j.state !== 'running') return; if (alive(j.pid)) this.later(this.cfg.adoptPollMs, poll); else this.exited(j, null, null) }
           this.later(this.cfg.adoptPollMs, poll)
+          if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)   // WO-235: a restart keeps the notes going
         } else this.exited(j, null, null)
       } else if (j.state === 'finishing') { n++; void this.report(j) }
     }
