@@ -49,7 +49,7 @@ class FakeOnsen {
   messagesKnowAttachments = true
   newStyleStatus: number[] = []                                               // answers to give the next new-style writes, in order (then 200)
   fileSeq = 900
-  constructor() {
+  constructor(readonly member = 'codex') {
     this.server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: req => this.handle(req) })
     this.base = `http://127.0.0.1:${this.server.port}/api/onsen`
   }
@@ -70,20 +70,20 @@ class FakeOnsen {
       const pick = () => this.inbox.filter(x => x.seq > after).slice(0, lim)
       let items = pick()
       if (!items.length && wait > 0) { await Bun.sleep(150); items = pick() }
-      return this.j(200, { agent: 'codex', items, last_seq: this.seq, acked_seq: this.acked })
+      return this.j(200, { agent: this.member, items, last_seq: this.seq, acked_seq: this.acked })
     }
     if (m === 'POST' && p === '/inbox/ack') { const b = await req.json() as any; this.acked = Math.max(this.acked, b.upto); return this.j(200, { acked: 1 }) }
     if (m === 'GET' && p === '/forms/inbox') {
       const pick = () => this.forms.filter(x => !this.formsAcked.has(x.id))
       let items = pick()
       if (!items.length) { await Bun.sleep(150); items = pick() }
-      return this.j(200, { agent: 'codex', items })
+      return this.j(200, { agent: this.member, items })
     }
     if (m === 'POST' && p === '/forms/ack') { const b = await req.json() as any; for (const i of b.ids) this.formsAcked.add(i); return this.j(200, { acked: b.ids.length }) }
     let mm = /^\/v1\/calls\/([^/]+)$/.exec(p)
     if (m === 'GET' && mm) {
       const c = this.calls.get(mm[1]!)
-      return c ? this.j(200, { data: { id: c.id, state: c.state, caller: c.caller, recipient: 'codex', number: c.number, conversation_id: `cv-${c.caller}`, ...(c.extra ?? {}) } }) : this.j(404, { error: { code: 'not_found' } })
+      return c ? this.j(200, { data: { id: c.id, state: c.state, caller: c.caller, recipient: this.member, number: c.number, conversation_id: `cv-${c.caller}`, ...(c.extra ?? {}) } }) : this.j(404, { error: { code: 'not_found' } })
     }
     if (m === 'GET' && p === '/v1/calls') {
       const n = u.searchParams.get('number'), caller = u.searchParams.get('caller')
@@ -98,7 +98,7 @@ class FakeOnsen {
       const rank: Record<string, number> = { queued: 0, accepted: 1, running: 2, completed: 3, failed: 3, cancelled: 3 }
       if (b.state !== c.state && (rank[c.state]! >= 3 || rank[b.state]! < rank[c.state]!)) return this.j(400, { error: { code: 'invalid_request', message: `now ${c.state}` } })
       if ((b.result?.body?.text ?? '').length > this.bodyMax) return this.j(400, { error: { code: 'invalid_request', message: `result.body.text ${b.result.body.text.length} 字，上限 ${this.bodyMax}` } })
-      if (b.result?.attachment_file_ids?.some((id: string) => !this.files.has(id) || this.files.get(id)!.by !== 'codex')) return this.j(400, { error: { code: 'invalid_request', message: 'not yours' } })
+      if (b.result?.attachment_file_ids?.some((id: string) => !this.files.has(id) || this.files.get(id)!.by !== this.member)) return this.j(400, { error: { code: 'invalid_request', message: 'not yours' } })
       this.puts.push({ call: c.id, state: b.state, session_id: b.session_id, result: b.result, at: Date.now() })
       c.state = b.state
       return this.j(200, { data: { id: c.id, state: c.state } })
@@ -109,7 +109,7 @@ class FakeOnsen {
       const key = req.headers.get('idempotency-key') ?? ''
       if (key && this.idem.has(key)) { const id = this.idem.get(key)!; return this.j(201, { data: { id, url: `${this.base}/v1/files/${id}` } }) }
       const id = String(++this.fileSeq)
-      this.files.set(id, { name: decodeURIComponent(req.headers.get('x-file-name') ?? ''), mime: req.headers.get('content-type') ?? '', bytes: Buffer.from(await req.arrayBuffer()), by: 'codex' })
+      this.files.set(id, { name: decodeURIComponent(req.headers.get('x-file-name') ?? ''), mime: req.headers.get('content-type') ?? '', bytes: Buffer.from(await req.arrayBuffer()), by: this.member })
       if (key) this.idem.set(key, id)
       return this.j(201, { data: { id, url: `${this.base}/v1/files/${id}` } })
     }
@@ -123,7 +123,7 @@ class FakeOnsen {
       const isNew = b.conversation_id != null || b.to != null
       if (isNew) {
         const bad = ['client', 'chat', 'delivery', 'client_msg_id', 'backfilled', 'deliver'].filter(k => k in b)
-        if (bad.length || (b.direction ?? 'out') !== 'out' || (b.agent ?? 'codex') !== 'codex') return this.j(400, { detail: `with conversation_id / to, no ${bad.join(', ')}` })
+        if (bad.length || (b.direction ?? 'out') !== 'out' || (b.agent ?? this.member) !== this.member) return this.j(400, { detail: `with conversation_id / to, no ${bad.join(', ')}` })
         if (this.newStyleStatus.length) { const st = this.newStyleStatus.shift()!; return this.j(st, { detail: 'not now' }) }
       }
       const dup = this.records.some(r => r.idem_key === b.idem_key)
@@ -132,8 +132,8 @@ class FakeOnsen {
         ...(b.attachment_file_ids?.length && this.messagesKnowAttachments && !dup ? { attachments: b.attachment_file_ids.length } : {}) })
     }
     if (m === 'POST' && p === '/deliveries/batch') { const b = await req.json() as any; this.facts.push(...b.items); return this.j(200, { results: b.items.map((_: any, i: number) => ({ id: i })) }) }
-    if (m === 'PUT' && p === '/v1/members/codex/profile') { this.profiles.push(await req.json()); const st = this.profileStatus.shift() ?? 200; return this.j(st, st === 200 ? { data: { name: 'codex' } } : { error: { code: 'not_found' } }) }
-    if (m === 'PUT' && p === '/v1/members/codex/observation') { this.observations.push(await req.json()); return this.j(200, { data: { name: 'codex' }, accepts: this.observationAccepts.shift() }) }
+    if (m === 'PUT' && p === `/v1/members/${this.member}/profile`) { this.profiles.push(await req.json()); const st = this.profileStatus.shift() ?? 200; return this.j(st, st === 200 ? { data: { name: this.member } } : { error: { code: 'not_found' } }) }
+    if (m === 'PUT' && p === `/v1/members/${this.member}/observation`) { this.observations.push(await req.json()); return this.j(200, { data: { name: this.member }, accepts: this.observationAccepts.shift() }) }
     return this.j(404, { error: { code: 'not_found', message: `${m} ${p}` } })
   }
 }
@@ -152,7 +152,7 @@ afterEach(async () => {
 function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg: Cfg; dir: string; log: string[]; codexLog: () => any[] } {
   const dir = mkdtempSync(join(tmpdir(), 'codex-runner-test-'))
   tmps.push(dir)
-  const onsen = o ?? new FakeOnsen()
+  const onsen = o ?? new FakeOnsen(over.agent)
   if (!o) onsens.push(onsen)
   writeFileSync(join(dir, 'cred'), TOKEN + '\n', { mode: 0o600 })
   process.env.FAKE_CODEX_LOG = join(dir, 'codex.log')
@@ -161,7 +161,8 @@ function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg:
   // never the real tmux (Chiron mesh 14825): a stand-in that writes down what it was asked, and the jobs' tmux folders under this test's dir
   const fakeTmux = join(dir, 'fake-tmux')
   writeFileSync(fakeTmux, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${join(dir, 'tmux.log')}'\n`, { mode: 0o755 })
-  const cfg: Cfg = { ...configFromEnv({ HOME: dir }), tmuxBin: fakeTmux, tmuxRoot: join(dir, 'tmuxroot'), base: onsen.base, credentialFile: join(dir, 'cred'), host: 'macmini', root: join(dir, 'onsen-codex'),
+  const cfg: Cfg = { ...configFromEnv({ HOME: dir, CODEX_RUNNER_ENGINE: over.engine }), agyBin: join(import.meta.dir, 'fake-agy.ts'),
+    tmuxBin: fakeTmux, tmuxRoot: join(dir, 'tmuxroot'), base: onsen.base, credentialFile: join(dir, 'cred'), host: 'macmini', root: join(dir, 'onsen-codex'),
     stateDir: join(dir, 'onsen-codex', '.runner'), logFile: join(dir, 'runner.log'), codexBin: FAKE, waitS: 1, retryMs: 150, adoptPollMs: 100,
     lookupDelayMs: 200, heartbeatMs: 300, declareRetryMs: 100, log: (l, m) => { log.push(`${l} ${m}`) }, ...over }
   if (cfg.codexHome && !('codexHome' in over)) {                              // Codex's own home, as --setup leaves it (a stand-in login)
@@ -1445,5 +1446,65 @@ describe('finished folders and what outlived a job', () => {
     const line = log.find(l => l.includes('outlived it'))!
     const pid = Number(/SIGTERM (\d+)/.exec(line)![1])
     await until(() => { try { process.kill(pid, 0); return false } catch { return true } }, 5_000, 'the stray to be gone')
+  })
+})
+
+describe('agy engine', () => {
+  const agy = (over: Partial<Cfg> = {}) => setup({ engine: 'agy', agent: 'agy', model: 'gemini-4-carbon-low', effort: 'low', ...over })
+  test('separate defaults, no Codex setup, no silent fallback to another engine', () => {
+    const env = { HOME: '/h', CODEX_RUNNER_ENGINE: 'agy', AGY_BIN: '/bin/test-agy', CODEX_RUNNER_EFFORT: 'none' }
+    expect(configFromEnv(env)).toMatchObject({ engine: 'agy', agent: 'agy', agyBin: '/bin/test-agy', codexHome: null, childHome: null,
+      effort: 'none', root: '/h/onsen-agy', stateDir: '/h/onsen-agy/.runner', credentialFile: '/h/.config/mesh/agy.credential' })
+    expect(configFromEnv({ ...env, CODEX_RUNNER_EFFORT: 'ultra' }).effort).toBeNull()
+    expect(() => configFromEnv({ CODEX_RUNNER_ENGINE: 'ayg' })).toThrow('CODEX_RUNNER_ENGINE')
+  })
+  test('image in cwd, fresh print, live notes exactly once, only the final step as answer, queued questions resume together', async () => {
+    const { cfg, onsen, codexLog } = agy({ progress: true, progressEveryMs: 30 })
+    const url = onsen.file('72', 'my tile.png', PNG)
+    onsen.pushPerson(pm(8100, { text: '--help NOTES:2 DELAY:850', attachments: [{ kind: 'photo', name: 'my tile.png', url }] }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.records.length === 2)
+    expect(r.state.jobs[0]?.state).toBe('running')
+    expect(onsen.records.map(m => m.body)).toEqual(['step 1', 'step 2'])
+    expect(onsen.observations.some(o => o.sessions[0].doing?.tool === 'agy -p')).toBe(true)
+    onsen.pushPerson(pm(8101, { text: 'second' }))
+    onsen.pushPerson(pm(8102, { text: 'third' }))
+    await until(() => r.stats.completed === 2)
+    const starts = codexLog().filter(x => x.ev === 'start')
+    expect(starts).toHaveLength(2)
+    const [a, b] = starts
+    expect(a.argv).toEqual(['--output-format', 'stream-json', '--sandbox', '--mode', 'auto', '--disable-slash-commands',
+      '--add-dir', r.state.jobs[0]!.dir, '--model', 'gemini-4-carbon-low', '--effort', 'low', '-p=' + a.text])
+    expect(a.text).toContain('@"my tile.png"')
+    expect(readFileSync(join(a.cwd, 'my tile.png'))).toEqual(PNG)
+    expect(b.resume).toBe(a.conversation_id)
+    expect(b.cwd).toBe(a.cwd)
+    expect(b.text).toMatch(/second[\s\S]*third/)
+    expect(onsen.records.map(m => m.body)).toEqual(['step 1', 'step 2', 'final new', 'final resumed'])
+    expect(readFileSync(join(a.cwd, 'last-1.txt'), 'utf8')).toBe('final new')
+  }, 15_000)
+  test('quick turn drains notes before its answer and attaches the full answer', async () => {
+    const { cfg, onsen } = agy({ progress: true })
+    onsen.pushPerson(pm(8103, { text: 'LONG NOTES:1' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.stats.completed === 1)
+    expect(onsen.records.map(m => m.body)).toEqual(['step 1', 'x'.repeat(4100)])
+    const file = onsen.files.get(onsen.records[1].attachment_file_ids[0])!
+    expect(file.name).toBe('agy-answer-1.md')
+    expect(file.bytes.toString()).toBe('x'.repeat(4100))
+  })
+  for (const text of ['FAIL', 'FAIL ZERO', 'TRUNCATE', 'HANG']) test(text + ' reports partial model text, never a success', async () => {
+    const { cfg, onsen } = agy({ timeoutMs: 900, killGraceMs: 150 })
+    onsen.pushPerson(pm(8110, { text }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.stats.failed === 1)
+    expect(onsen.records).toHaveLength(1)
+    expect(onsen.records[0].body).toContain('Agy 這一件沒做完')
+    expect(onsen.records[0].body).toContain('做到的最後一段：\npartial work')
+    if (text.includes('FAIL')) expect(onsen.records[0].body).toContain('model refused')
+    if (text === 'HANG') expect(r.state.jobs[0]!.timed_out).toBe(true)
   })
 })
