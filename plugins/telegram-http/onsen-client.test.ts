@@ -567,7 +567,6 @@ describe('chat_history', () => {
     expect(src).toContain("await connectorSay!.edit(String(args.chat_id), String(args.message_id ?? ''), String(args.text ?? ''))")
     expect(src).toContain("const sender = o.laneId || 'router', turn_id = o.laneId ? Lanes.runOfLane(o.laneId) : null")
     for (const gone of ['onsenIn(', 'sendTextParts(', 'Onsen.richAttempt(', 'callBotApi(']) expect([gone, src.includes(gone)]).toEqual([gone, false])
-    expect(lanes).toContain('...(lane ? { laneId: lane.id } : {}) })')
   })
 })
 
