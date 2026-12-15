@@ -7397,6 +7397,7 @@ export function deliverWatchNotice(id: string, text: string, deadline?: number):
 }
 
 export function deliverPeerFailure(id: string, text: string): boolean {
+  if (id.startsWith('result-refused:')) return deliverPrivateNotice(id, 'receipt_upload_failed', text)
   return deliverPrivateNotice('peer-failed-' + id, 'peer_delivery_failed', text)
 }
 

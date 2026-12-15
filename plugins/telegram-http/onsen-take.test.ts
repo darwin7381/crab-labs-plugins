@@ -1,3 +1,4 @@
+import { PeerResultHandoff } from './peer-results.ts'
 import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
@@ -3068,6 +3069,36 @@ async function pendingResult(route: ResultRoute, lookup = false) {
   if (row) r.claims.report(row.id, 'completed')
   return { ...r, id, row, idem }
 }
+
+test.each([403, 409, 422])('five direct HTTP %i refusals archive a filed result, release the lease and notify once', async status => {
+  const r = await pendingResult('claim'), row = r.row!
+  const notices: string[] = []
+  r.client.cfg.peerResults = { handoff: new PeerResultHandoff(join(r.dir, 'handoff')), resolve: () => null,
+    notify(key, text) { notices.push(key + ' ' + text); return true } }
+  r.f.resultStatuses.set(r.id, [401, 408, 425, 429, 503, status, status, status, status, status])
+  for (let i = 0; i < 9; i++) await r.sync()
+  expect(r.claims.renewable(false)).toEqual([row.id])
+  expect(row.state).toBe('claimed')
+  expect(existsSync(r.client.rejected)).toBe(false)
+  const restored = new OnsenClient(r.client.cfg)
+  const claims = new Claims(r.file, restored, () => {}, () => {}, r.f.now)
+  clean.push(() => { claims.stop(); restored.stop() })
+  restored.watchItemReports(l => claims.replay(l), (...args) => claims.acknowledged(...args))
+  claims.cutUnfinished()
+  await restored.syncNow(true)
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(claims.renewable(true)).toBeEmpty()
+  expect(row.state).toBe('completed')
+  expect(restored.skipped.last?.status).toBe(status)
+  const archive = JSON.parse(readFileSync(restored.rejected, 'utf8'))
+  expect(archive.why).toContain('HTTP ' + status)
+  expect(archive.line.r.idem).toBe(r.idem)
+  for (let i = 0; i < 2; i++) await new OnsenClient(r.client.cfg).syncNow(true)
+  expect(notices).toHaveLength(1)
+  expect(notices[0]).toContain('run 882')
+  expect(notices[0]).toContain('HTTP ' + status)
+  expect(r.f.calls.filter(c => c.path.endsWith('/' + r.id + '/state'))).toHaveLength(10)
+})
 
 test.each([202, 204, 206])('a bound receipt survives Item lookup HTTP %i and restart until its own Call is confirmed', async status => {
     const r = await pendingResult('claim', true)

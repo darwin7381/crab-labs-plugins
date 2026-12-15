@@ -128,6 +128,9 @@ export type CallStateLine = { call_id: string; kind: CallRef['kind']; event: str
 const scheduleKey = (id: string, claim: string) => JSON.stringify([id, claim])
 export type ScheduledResultLine = { claim?: { item_id: string; claim_id: string }; event: string; idem: string; call_id: string | null; run_id: string
   body: { state?: never; result: { outcome?: string; body?: { format: 'markdown'; text: string } } } }
+// Direct result PUTs only. Five permanent refusals across restarts release
+// the completion. Lookup, authentication and temporary failures do not count.
+const RESULT_REFUSAL_LIMIT = 5
 type ResultRejection = { putId: string; said: string; code: string }
 export type ItemResultLine = ScheduledResultLine | (Omit<ScheduledResultLine, 'run_id' | 'claim' | 'call_id'> & { call_id: string; claim: { item_id: string; claim_id: string } })
 type ResultLine = ItemResultLine | CallStateLine
@@ -135,9 +138,9 @@ type UnreceiptedSchedule = Pick<ItemReport, 'item_id' | 'resultFor'> & { mainSes
 type PendingResult = {
   peer?: PeerResult
   peerNotice?: string
-  receipt?: ResultLine; completion?: ItemReport; putStatus?: 200 | 404; released?: true
+  receipt?: ResultLine; completion?: ItemReport; putStatus?: number; released?: true
   noReceipt?: UnreceiptedSchedule
-  refused?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
+  refused?: number; refusals?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
   // Previous ledgers recorded these flags without the status of the direct PUT.
   accepted?: boolean; abandoned?: true
 }
@@ -174,7 +177,7 @@ function legacyReceipt(r: ResultLine): boolean {
   return !('claim' in r && r.claim) && !(r.call_id && r.idem === 'call:' + r.call_id + ':result' && !r.body.state)
 }
 function pendingLegacyResult(entry: PendingResult): boolean {
-  return !!entry.receipt && legacyReceipt(entry.receipt) && entry.putStatus !== 200 && !(entry.putStatus === 404 && entry.archived)
+  return !!entry.receipt && legacyReceipt(entry.receipt) && entry.putStatus !== 200 && !(entry.putStatus && entry.archived)
 }
 function resultLabel(r: ResultLine): string {
   return [r.call_id && 'Call ' + r.call_id, 'run_id' in r && 'run ' + r.run_id, r.body?.state, r.idem].filter(Boolean).join(' ')
@@ -795,17 +798,20 @@ export class OnsenClient {
         if (!cred) return
         const r = await this.putResult(receipt, cred, () => this.scheduled[claim] === entry).catch(e => ({ status: 0, json: { error: errText(e) }, putId: null }))
         if (this.scheduled[claim] !== entry) return
-        if (r.status === 404 && r.putId) {
-          entry.putStatus = 404
+        const refused = !!r.putId && refusedForGood(r)
+        if (refused) entry.refusals = (entry.refusals ?? 0) + 1
+        if (r.putId && refused && (r.status === 404 || entry.refusals! >= RESULT_REFUSAL_LIMIT)) {
+          entry.putStatus = r.status
           entry.rejection = { putId: r.putId, said: callSaid(r.json), code: errCode(r.json) }
           this.saveScheduled()
         } else if (!r.putId || r.status !== 200) {
           this.scheduledRetry.set(claim, Date.now() + 5000)
-          if (r.status >= 400 && r.status < 500 && entry.refused === undefined) {
+          const first = r.status >= 400 && r.status < 500 && entry.refused === undefined
+          if (first) {
             entry.refused = r.status
             this.cfg.log('error', `onsen: ${resultTarget(receipt)} ${r.putId ? 'result' : 'lookup'} HTTP ${r.status}: ${callSaid(r.json)}; kept for retry`)
-            this.saveScheduled()
           }
+          if (first || refused) this.saveScheduled()
           return
         } else {
           entry.putStatus = 200
@@ -816,20 +822,30 @@ export class OnsenClient {
         }
       }
       if (entry.rejection) {
+        const status = entry.putStatus ?? 404
         if (!entry.rejectionLogged) {
-          this.cfg.log('error', `onsen: rejected ${receipt.idem} (abandoned ${resultTarget(receipt)} result HTTP 404: ${entry.rejection.said})`)
+          this.cfg.log('error', `onsen: rejected ${receipt.idem} (abandoned ${resultTarget(receipt)} result HTTP ${status}: ${entry.rejection.said})`)
           entry.rejectionLogged = true
           this.saveScheduled()
         }
         this.closeMissingClaim(entry)
-        try { this.archiveResult(claim, receipt, entry.rejection, recoveringRejection) }
+        try { this.archiveResult(claim, receipt, entry.rejection, status, recoveringRejection) }
         catch (e) {
           if (!this.scheduledRetry.has(claim)) this.cfg.log('warn', 'onsen: could not archive result ' + receipt.idem + ': ' + errText(e))
           this.scheduledRetry.set(claim, Date.now() + 5000)
           return
         }
         entry.archived = true
-        this.settleCall(receipt.idem, { fate: 'refused', status: 404, said: entry.rejection.said })
+        // Persist the notice separately so waiting for the main never holds the Item.
+        // The private delivery's stable Call key deduplicates retries across restarts.
+        if (status !== 404 && this.cfg.peerResults) {
+          const id = entry.rejection.putId
+          const run = 'run_id' in receipt ? `（排程 run ${receipt.run_id}）` : ''
+          this.scheduled['result-refused:' + id] = {
+            peerNotice: `Call ${id}${run} 的回執上傳遭拒 ${RESULT_REFUSAL_LIMIT} 次（HTTP ${status}），已存入 rejected.jsonl，停止重送。請勿重跑工作。`,
+          }
+        }
+        this.settleCall(receipt.idem, { fate: 'refused', status, said: entry.rejection.said })
         delete entry.rejection
       }
       this.scheduledRetry.delete(claim)
@@ -1600,7 +1616,7 @@ export class OnsenClient {
     } finally { if (fd != null) try { closeSync(fd) } catch {} }
   }
 
-  private archiveResult(key: string, receipt: ResultLine, refusal: ResultRejection, recovering: boolean): void {
+  private archiveResult(key: string, receipt: ResultLine, refusal: ResultRejection, status: number, recovering: boolean): void {
     // A crash after append but before saving the result state must not duplicate the archive.
     let separator = ''
     if (recovering) {
@@ -1612,15 +1628,15 @@ export class OnsenClient {
         try { record = JSON.parse(line) } catch { continue }
         if (record?.line?.r?.idem !== receipt.idem) continue
         if (record.result_key === key || (!record.result_key && record.line.r.call_id === refusal.putId
-          && record.why?.startsWith('abandoned ' + resultTarget(receipt) + ' result HTTP 404:'))) return
+          && record.why?.startsWith('abandoned ' + resultTarget(receipt) + ' result HTTP ' + status + ':'))) return
       }
       if (archived && !archived.endsWith('\n')) separator = '\n'
     }
-    const why = `abandoned ${resultTarget(receipt)} result HTTP 404: ${refusal.said}`
+    const why = `abandoned ${resultTarget(receipt)} result HTTP ${status}: ${refusal.said}`
     const line = { k: 'c', r: receipt }
     appendFileSync(this.rejected, separator + JSON.stringify({ at: new Date().toISOString(), why, line, result_key: key }) + '\n', { mode: 0o600, flush: true })
     this.stats.rejected++
-    this.noteSkipped(1, { kind: 'c', path: '/v1/calls/' + encodeURIComponent(refusal.putId) + '/state', status: 404, code: refusal.code }, receipt.idem)
+    this.noteSkipped(1, { kind: 'c', path: '/v1/calls/' + encodeURIComponent(refusal.putId) + '/state', status, code: refusal.code }, receipt.idem)
   }
   private async putResult(c: ResultLine, cred: string, current: () => boolean) {
     let id = c.call_id
