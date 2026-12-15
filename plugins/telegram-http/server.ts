@@ -3159,7 +3159,7 @@ mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.a
   if (Lanes.LANES_ON && !INBOX_ONLY && req.params.name === DECIDE_TOOL.name) {
     if (await Lanes.notMainSession(serverSessionId.get(mcp))) return { content: [{ type: 'text', text: Lanes.notMainRefusal(req.params.name) }], isError: true }
     const r = await inboxDecide(args)
-    if (!r.isError) Lanes.mainMailHandled(Number(args.id), 'mailbox_decide')
+    if (!r.isError) Lanes.mainMailHandled(Number(args.id), 'mailbox_decide', [args.decision, args.note].filter(Boolean).join(' '))
     return { content: [{ type: 'text', text: r.text }], ...(r.isError ? { isError: true } : {}) }
   }
   // WO-153: close a page form this agent sent (Onsen POST /forms/close, this daemon's mesh credential); recording on only
@@ -5096,7 +5096,7 @@ function liveSetting(k: LiveKey): string | undefined {
   return liveFile.v[k]
 }
 // Main and lane journals have retired their old offers. Include claims with no journal row.
-if (onsen?.cfg.record) itemClaims?.cutUnfinished()
+if (onsen?.cfg.record) itemClaims?.cutUnfinished(Lanes.reviewClaims())
 connectorReady = true
 if (ROAMER) { if (takeMode?.canReceive) itemPeek!.reset() }
 else void takeMode?.probe()

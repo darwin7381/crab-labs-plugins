@@ -311,10 +311,10 @@ test('mailbox_reply settles only the original letter on delivery, even when two 
   expect(one.record().state).toBe('handed')
   const bound = () => L.__main().items(r => r.event === one.event && r.state === 'bound')[0]
   await mailbox(one)('mailbox_reply', { body: '收到，稍後回覆' })
-  expect(bound().handled_by).toBeUndefined()
+  expect(bound()).toMatchObject({ handled_by: 'mailbox_reply', reply_preview: '收到，稍後回覆' })
   expect(one.record().state).toBe('handed')
   await mailbox(one)('mailbox_reply', { title: '驗收', body: '收到，稍後回覆' })
-  expect(bound().handled_by).toBeUndefined()
+  expect(bound()).toMatchObject({ handled_by: 'mailbox_reply', reply_preview: '收到，稍後回覆' })
   await mailbox(one)('mailbox_reply', { body: '驗收完成' })
   expect(bound().handled_by).toBe('mailbox_reply')
   expect(one.record()).toMatchObject({ state: 'met', by: 'mailbox_reply', ref: 'mail-' + (one.id + 10000) })

@@ -9,6 +9,7 @@ import type { Row, Table } from './lanes-state.ts'
 const tags = {
   waits: (r: Row) => r.waits?.length || r.batch,
   proposals: (r: Row) => r.proposals?.length,
+  cutReplies: (r: Row) => r.reason === 'answered_before_cut' || r.state !== 'done' && r.handled_by,
   wakes: (r: Row) => r.handoff_wakes?.length,
   cards: (r: Row) => r.cards?.length,
   boundary: (r: Row) => r.boundary_card,

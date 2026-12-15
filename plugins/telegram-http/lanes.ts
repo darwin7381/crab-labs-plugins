@@ -66,7 +66,7 @@ import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previ
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import { cardNeedsNoReply, type DecisionDelivery } from './mail-events.ts'
 import { deadlineMs, mailReadTime } from './mail-deadline.ts'
-import { asksForNoReply, asksForResponse, hasSubstantiveAnswer, peerReply, replyReason, shortAcknowledgement } from './peer-reply.ts'
+import { asksForNoReply, asksForResponse, peerReply, replyReason, shortAcknowledgement } from './peer-reply.ts'
 import { FLEET_TOOLS, PEER_GUARD, MAIL_KEY, mailKeyError, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, isReplyRef, type CallReply, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
@@ -586,9 +586,9 @@ function mainTookItems(items: Row[]): void {
   }
 }
 
-// WO-S2: an independent obligation with no delivery item. Only handoff_done
+// WO-S2: an independent obligation that outlives delivery. Only handoff_done
 // closes it. The usual message(ho-...) lookup pages through the full ledger entry.
-function holdClosed(id: string, items: { row: Row; text: string }[]): void {
+function holdClosed(id: string, items: { row: Row; text: string }[], review = false): void {
   const body = items.map(({ row, text }, i) => {
     const heading = `${i + 1}. ${row.from ?? row.kind} · ${row.event ?? row.id}`
     // Private notices never go to the ledger, its mirror, or another session's message tool.
@@ -604,9 +604,14 @@ function holdClosed(id: string, items: { row: Row; text: string }[]): void {
     return `${heading}\n${text}`
   }).join('\n\n')
   ledger({ lane: 'router', event: id, kind: 'escalation', text: `〔${id}〕${body}`, refs: { handoff: id } })
-  const what = `請接手 ${items.length} 則未完成訊息，全文：message("${id}")，處理完用 handoff_done(id="${id}") 勾掉`
+  const task = review ? `切斷前回過 ${items.length} 則，接著做沒做完的並回報 Joey` : `請接手 ${items.length} 則未完成訊息`
+  const what = `${task}，全文：message("${id}")，處理完用 handoff_done(id="${id}") 勾掉`
   events.open(id, { class: 'followup', owner: 'main', from: 'router', text: what,
-    obligations: [{ kind: 'main', level: 'held', owner: 'main', handoff: id, what }] })
+    obligations: [{ kind: 'main', level: 'held', owner: 'main', handoff: id, what },
+      ...(review ? [{ kind: 'joey' as const, level: 'line', owner: 'main', state: 'handed' as const, handoff: id }] : [])] })
+  // Keep the originals open behind one entry in open-handoffs until explicit checkoff.
+  if (review) for (const { row } of items) if (row.event)
+    events.set(row.event, o => o.kind === 'main' && o.state === 'open' && (!o.item || o.item === row.id), { into: id })
 }
 
 // lanes-golive: what the main still owes survives its compaction. The daemon (the one writer) keeps .lanes/open-handoffs.md, read-only, one line per open
@@ -638,7 +643,7 @@ function renderOpenHandoffs(now: number) {
     expired.push({ due, line: `${line}（過期 ${minutes} 分）` })
   }
   for (const e of journal?.pending('event', r => r.state === 'open') ?? []) for (const o of (e.obligations ?? []) as Ob[]) {
-    if (o.kind !== 'main' || o.state !== 'open') continue
+    if (o.kind !== 'main' || o.state !== 'open' || o.into) continue
     if (o.card && deferDecisionsOn()) continue                                     // WO-128 (item 4): a decision card is listed in the mailbox, not here
     const watch = watchViews.get(e.id)
     const what = (watch?.what ?? handoffWhat(o, e.text, 160)).replace(/\s+/g, ' ').trim()
@@ -828,7 +833,7 @@ const renewFile = (): string => join(LANES_DIR, 'run', 'renew')
 export function handoverBrief(gen: number): string {
   const commitments = (events?.rows(e => Array.isArray(e.promised)) ?? []).flatMap(e => (e.promised as unknown[]).map(t => `- ${promiseOf(t, e).text.slice(0, 240)}`)).slice(-12)   // M3 (PL1)
   const mainObs = journal.pending('event', e => e.state === 'open').flatMap(e => ((e.obligations ?? []) as Ob[]).filter(o => o.owner === 'main' && o.state === 'open').map(o => ({ e, o })))
-  const pend = mainObs.filter(x => x.o.kind === 'main').slice(-8).map(x => `- ${x.o.told ? '（已直接告訴 Joey）' : ''}〔${x.o.handoff ?? x.o.id}〕${handoffWhat(x.o, x.e.text, 240)}`)
+  const pend = mainObs.filter(x => x.o.kind === 'main' && !x.o.into).slice(-8).map(x => `- ${x.o.told ? '（已直接告訴 Joey）' : ''}〔${x.o.handoff ?? x.o.id}〕${handoffWhat(x.o, x.e.text, 240)}`)
   const replies = mainObs.filter(x => x.o.kind === 'peer' || x.o.level === 'commitment').map(({ o }) =>
     `- ${o.level === 'commitment' ? '答應' : '待回覆'} ${o.to}：「${String(o.what ?? '').slice(0, 120)}」${o.due_at ? `（${o.level === 'commitment' ? '期限' : '提醒時間'} ${simTime(o.due_at)}）` : ''}`)
   const lanes = [...laneSummaries()].filter(l => l.status !== 'closed').map(l => `- ${laneLabel(l)}（${l.id}）${l.title ? `「${l.title}」` : ''} ${running.has(l.id) ? '執行中' : '閒置'}`)
@@ -3192,21 +3197,22 @@ function hasAnswerText(text?: string): boolean {
   return typeof text === 'string' && !!text.trim() && !shortAcknowledgement(text)
 }
 
-// WO-S1: record the answer against the deliveries already bound at this instant.
+// WO-S1: record the latest targeted send independently of live peer-answer accounting.
 // A later pull in the same turn cannot inherit it, even within the same millisecond.
-function markHandled(by: string, matches: (r: Row, meta: Record<string, string>, event?: Row) => boolean): void {
+function markHandled(by: string, text: string | undefined, matches: (r: Row, meta: Record<string, string>, event?: Row) => boolean): void {
   const g = main?.currentGen()
   const prompt = g?.prompt_id ?? g?.interrupted_prompt
   if (!g || !prompt) return
-  for (const r of journal.pending('msg', r => r.gen === g.id && r.prompt_id === prompt && r.state === 'bound' && (!r.handled_by || r.handled_by === 'react') && r.kind !== 'digest')) {
+  for (const r of journal.pending('msg', r => r.gen === g.id && r.prompt_id === prompt && r.state === 'bound' && r.kind !== 'digest' && !r.review_ids)) {
     if (matches(r, r.notif?.params?.meta ?? {}, events.get(r.event)))
-      journal.write('msg', r.id, 'bound', { handled_by: by })
+      journal.write('msg', r.id, 'bound', { handled_by: by,
+        reply_preview: text && r.target !== PRIVATE_MAIN_TARGET && !r.watch_result ? Array.from(text).slice(0, 80).join('') : null })
   }
 }
 
 export function mainMailHandled(id: number, by: 'mailbox_reply' | 'mailbox_check' | 'mailbox_decide', text?: string): boolean {
-  if (!Number.isSafeInteger(id) || id <= 0 || (by === 'mailbox_reply' && !hasAnswerText(text))) return false
-  markHandled(by, (r, _m, e) => deliveryMailId(r, e) === String(id))
+  if (!Number.isSafeInteger(id) || id <= 0) return false
+  markHandled(by, text, (r, _m, e) => deliveryMailId(r, e) === String(id))
   return true
 }
 
@@ -3214,7 +3220,10 @@ export function mainMailHandled(id: number, by: 'mailbox_reply' | 'mailbox_check
 function meetMailAnswer(mailId: number, peer: string | null | undefined, tool: 'mailbox_reply' | 'mailbox_decide' | 'mailbox_check' | 'reply_agent',
   ref = String(mailId), fromMain = true, text?: string): string[] {
   if (!Number.isSafeInteger(mailId) || mailId <= 0) return []
-  if (fromMain && tool === 'mailbox_reply' && !mainMailHandled(mailId, tool, text)) return []
+  if (fromMain && tool === 'mailbox_reply') {
+    mainMailHandled(mailId, tool, text)
+    if (!hasAnswerText(text)) return []
+  }
   const by = tool === 'mailbox_check' ? `main (mailbox_check #${mailId})` : tool === 'mailbox_decide' ? 'decision card no_reply' : tool
   const met: string[] = []
   for (const e of journal.pending('event', r => r.state === 'open')) {
@@ -4542,11 +4551,17 @@ export function updateWaitingItem(item: ItemRef, edit?: { content: string; at: s
   if (Object.values(S.steering ?? {}).some(list => list.some(s => replace(s.ev)))) saveState()
 }
 
+// The review handoff owns these claims across daemon restarts until handoff_done.
+export function reviewClaims(): Set<string> {
+  const rows = journal?.pending('msg', r => r.state === 'grouped' && r.onsen_items) ?? []
+  return new Set(rows.flatMap(r => (r.onsen_items as ItemRef[]).map(ref => ref.onsen_item_id)))
+}
+
 /** initMain and restoreRuns have folded these two journals before the first peek. */
 export function itemIndex(): Map<string, number> {
   const known = new Map<string, number>(Object.entries(S.pending_lane_returns ?? {}))
   const add = (refs?: ItemRef[]) => { for (const ref of refs ?? []) known.set(ref.onsen_item_id, Math.max(known.get(ref.onsen_item_id) ?? 0, ref.onsen_version)) }
-  for (const row of journal.pending('msg', r => ['queued', 'offered', 'bound'].includes(r.state))) add(row.onsen_items)
+  for (const row of journal.pending('msg', r => ['queued', 'offered', 'bound', 'grouped'].includes(r.state))) add(row.onsen_items)
   for (const run of queue.values()) for (const ev of runEvents(run)) add(ev.onsen_items)
   for (const list of Object.values(S.steering ?? {})) for (const record of list) add(record.ev.onsen_items)
   return known
@@ -7041,6 +7056,7 @@ function mainOwed(ids: string[], prompt?: string) {
     if (!os.length) return []
     const answer = os.find(o => o.kind === 'peer')
     const owes = os.map(o => {
+      if (o.kind === 'joey' && o.handoff === id) return `回 Joey 並用 handoff_done(id="${id}") 勾掉，已經回過的不用再回`
       if (o.level === 'commitment') return `主線已用 commitment 承諾（${id}，完成後用 commitment_done 結清）`
       if (o.kind === 'peer') return `回 ${o.to}（${replyReason[e.peer_reply as keyof typeof replyReason] ?? replyReason.request}）`
       return o.kind === 'joey' ? '回 Joey 一句' : `排程 run ${o.run_id} 的回執（btcc-receipt complete ${o.run_id}）`
@@ -7421,7 +7437,7 @@ function itemDone(it: Row): void {
   if (!it.event) return
   // Finishing the delivery does not prove the reply landed. Onsen sees the
   // completed Item, so the connector owns this report timer in both modes.
-  if ((it.received === 'stop' || it.reason === 'answered_before_cut' && it.handled_by) && it.attention) {
+  if (it.received === 'stop' && it.attention) {
     const handoff = events.obsOf(events.get(it.event)).find(o => o.kind === 'main' && o.item === it.id)
     if (!handoff?.told) events.set(it.event,
       o => o.kind === 'joey' && o.state === 'handed' && !o.ring,
@@ -7429,10 +7445,10 @@ function itemDone(it: Row): void {
         what: handoff?.what ?? it.notif?.params?.content?.slice(0, 600) })
   }
   for (const o of events.obsOf(events.get(it.event))) {
-    if (o.kind !== 'main' || o.state !== 'open' || o.item && o.item !== it.id) continue
+    if (o.kind !== 'main' || o.level === 'held' || o.state !== 'open' || o.item && o.item !== it.id) continue
     // A correction may have overtaken a routine original. Keep the original deliverable.
     const pending = o.earlier?.filter(id => ['queued', 'offered', 'bound'].includes(journal.get('msg', id)?.state ?? ''))
-    events.set(it.event, o.id, pending?.length ? { item: pending.pop(), earlier: pending } : { state: 'met', by: metBy(it) })
+    events.set(it.event, o.id, pending?.length ? { item: pending.pop(), earlier: pending, into: undefined } : { state: 'met', by: metBy(it) })
   }
 }
 /** M1: an item left done (its turn went on after the Stop that closed it): the hand-over it met is open again */
@@ -7507,10 +7523,10 @@ export function mainReplyTier(a: { reply_to?: unknown; chat_id?: unknown }): Mai
 // The chat on a mesh notification is the report destination. Only a person's
 // own message (including a handoff of it) belongs to this Telegram conversation.
 export function mainChatHandled(chat: unknown, by: 'reply' | 'react', message?: unknown, text?: string): void {
-  if (by === 'react' || message == null || message === '' || !hasSubstantiveAnswer(text)) return
+  if (by === 'react' || message == null || message === '') return
   const target = String(chat ?? D.joeyChatId?.() ?? '')
   if (!target) return
-  markHandled(by, (r, m, e) => {
+  markHandled(by, text, (r, m, e) => {
     const tg = e?.tg ?? (r.kind === 'joey' ? m : undefined)
     return tg?.message_id != null && String(tg.chat_id) === target && String(tg.message_id) === String(message)
   })
@@ -7535,6 +7551,8 @@ export function mainReplied(t: MainTier | null, messageId: number | string | nul
   for (const e of x?.events ?? []) {
     if (messageId == null) continue
     for (const o of (e.obligations ?? []) as Ob[]) {
+      // Only handoff_done can attest that the whole review batch has been checked.
+      if (o.kind === 'joey' && o.handoff === e.id) continue
       if (o.kind === 'joey' && (o.state === 'open' || o.state === 'handed')) events.set(e.id, o.id, { state: 'met', by: 'main', ref: String(messageId), ...(o.ring && !o.rang && !t?.silent ? { rang: true } : {}) }, { tool: 'reply' })
       else if (o.kind === 'joey' && o.ring && !o.rang && !t?.silent) events.set(e.id, o.id, { rang: true, by: 'main' }, { tool: 'reply' })
     }
@@ -7644,7 +7662,9 @@ function keepPromise(p: { ev: Row; o: Ob }, how: 'thread' | 'reply_to', ref: str
 export async function mainSentTo(to: string, thread: string | null, replyTo?: string | number | null, text?: string, ref = '', delivered = true,
   options: { quoteOnly?: boolean } = {}): Promise<string[]> {
   const rt = String(replyTo ?? '').trim()
-  if (!events || options.quoteOnly || (!rt && !thread) || !hasAnswerText(text)) return []
+  if (!events || options.quoteOnly || (!rt && !thread)) return []
+  const answer = hasAnswerText(text)
+  const targets = new Set<string>()
   const peer = to.toLowerCase()
   const eventId = rt.startsWith('m-') ? journal.get('msg', rt)?.event : rt
   const quotedId = /^mesh-([1-9]\d*)$/.exec(rt)?.[1] ?? rt
@@ -7656,6 +7676,8 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
     for (const o of events.mainObs(ev.id)) {
       if (o.kind !== 'peer' || o.to !== peer) continue
       if (rt && ev.id !== eventId && o.req !== quotedId && o.mail_id !== quotedId) continue
+      if (delivered) targets.add(ev.id)
+      if (!answer) continue
       if (turn && inTurn.has(ev.id)) {
         if (delivered) events.set(ev.id, o.id, { state: 'met', by: 'send_to_agent', ref }, { tool: 'send_to_agent' })
         events.push(ev.id, 'main_sends', { to: peer, ref, at: nowIso(), delivered, prompt: turn.prompt }, true)
@@ -7663,7 +7685,7 @@ export async function mainSentTo(to: string, thread: string | null, replyTo?: st
       if (delivered) met.push(ev.id)
     }
   }
-  if (met.length) markHandled('send_to_agent', r => met.includes(r.event))
+  if (targets.size) markHandled('send_to_agent', text, r => targets.has(r.event))
   return met
 }
 
@@ -7729,7 +7751,7 @@ export function dueTick(now = Date.now()): void {
   // or a restored correction with no due_at. It applies in every main state.
   const expired = (o: Ob) => o.kind === 'main' && now >= waitLimit(o.attention)
   for (const { e, o } of events.due(now, expired)) {
-    if (o.self || take && !o.local_reminder && !expired(o)) continue
+    if (o.into || o.self || take && !o.local_reminder && !expired(o)) continue
     if (o.kind === 'main') {                                             // 1.38.2: the main is on it (mainOnIt): no push now
       const why = mainOnIt(e, o, now)
       if (why) { if (!heldDue.has(o.id)) { heldDue.add(o.id); if (heldDue.size > 1000) heldDue.clear(); logos('lane.handoff_due_held', { event: e.id, handoff: o.handoff ?? o.id, why }) } continue }
@@ -10071,7 +10093,9 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
       const id = String(a.id ?? '')
       const held = events.obsOf(events.get(id)).find(o => o.kind === 'main' && o.level === 'held' && o.state === 'open')
       if (!held) return 'refused: unknown or already completed batch'
-      events.set(id, held.id, { state: 'met', by: 'handoff_done' })
+      main.finishReview(id)
+      events.set(id, o => o.id === held.id || (o.kind === 'joey' && o.handoff === id && o.state === 'handed'),
+        { state: 'met', by: 'handoff_done' })
       return `已勾掉 ${id}`
     }
     case 'open_worker': {

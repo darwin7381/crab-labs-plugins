@@ -51,18 +51,23 @@ When a turn ends without a normal Stop, M1 also checks for genuine output after 
 | `queued` | waiting for an idle gen, or for the busy gen's next tool boundary or Stop |
 | `offered` | written into the gen's MCP stream; it opens that gen's next turn |
 | `bound` | inside turn `prompt_id` of gen `gen` |
-| `done` | that turn ended with `Stop` |
+| `grouped` | a cut followed a targeted reply. The original waits for `handoff_done` on its `review` handoff |
+| `done` | delivery ended at a final Stop, explicit checkoff or terminal delivery rule |
 
-The one rule: an item is `done` only when its turn ends with `Stop`. An item is offered again only when a fact says the last offer did not reach a turn
-that completed (WO-201: Chiron's resend audit 2026-11-27, design rule 3, and his ruling mesh-13184; Joey TG chiron:2864). How the turn it was bound to
-ended decides, four cases only:
+WO-S1 records the latest successful targeted reply on the bound row in `handled_by` and `reply_preview`. When the turn is cut, one handoff
+delivery lists all such originals and replies, up to 80 characters each. Its `review_ids` persist the full membership before any original
+moves to `grouped`. Startup also groups old interrupted receipts and recovers previous `answered_before_cut` rows. Reactions, untargeted
+sends and failed sends leave items on their usual delivery path. The handoff stays in `open-handoffs.md` with a Joey report due until the
+registered main checks it off. A final Stop can finish delivery of the list while the task remains open.
+
+WO-201 uses the following rules for the other deliveries.
 
 | how the turn ended | its items |
 |---|---|
 | a normal end (its final `Stop`) | `done` (`received: stop`) |
 | a compaction inside it (SessionStart `source: compact` from the gen's own process while `in_turn`) | the turn goes on under the same `prompt_id` (measured 2026-11-27: 82 of 82 on the lanes journals of the Mac mini and txmonster): the gen stays `in_turn` with its prompt, nothing is queued again |
 | no normal end, and **no** genuine output after the item was bound | offered once more (`cuts: 1`); a second such end closes it (`done`, `reason: cut_twice`) with one line to Joey (`main-cut`). For a non-account StopFailure: the backoff and cap below |
-| no normal end, output **already** there | `holdCut` queues it with `reason: interrupted`, `cut_at`, `cut_by` and its output evidence. After process loss (`gen_end`) it rides or leads the next offer the main can take with the wall down. An account cut is released at the keeper's clear. Both carry instructions to finish the work and avoid repeating actions, with the reason 對話結束 or 用量上限. |
+| no normal end, output **already** there | `holdCut` queues it with `reason: interrupted`, `cut_at`, `cut_by` and its output evidence. After process loss (`gen_end`) it rides or leads the next offer the main can take with the wall down. An account cut is released at the keeper's clear. A person's item can also go straight to a new process. Both carry instructions to finish the work and avoid repeating actions, with the reason 對話結束 or 用量上限. |
 
 A session change (`session_start`) or non-account StopFailure keeps `INTERRUPTED_LINE`. These items ride the next delivery or, after 600 s
 of receivable time, lead one quiet offer (`interrupted_untaken`). Esc cuts retain their own rule. Joey's Esc-cut item only rides, while a
@@ -90,7 +95,7 @@ the first cut in `cut_by`.
   `LANES_WALL_PROBE_MS`, 300 s); neither offered nor pulled before it. The `LANES_MAIN_FAIL_MAX`-th (3) failed turn parks the item (`reason:
   stop_failure_cap`, no retry time) and opens the stuck episode: one `main-stuck` line to Joey. The gen's next final `Stop` (the model answers again) clears
   every `fail_retry_at` and lets each parked item go once (`stop_failure_released`, `fail_released`); a released item that fails again is closed (`done`,
-  `stop_failure_gave_up`) and Joey is told which. The account wall (`rate_limit`, …) is unchanged.
+  `stop_failure_gave_up`) and Joey is told which. Account wall refusals, including retries, preserve `fails` and leave the item queued without a stuck alert.
 - A different prompt settles the previous interrupted turn with `cut_by` cleared. During a reversible Esc, the items retain their original bindings and claims.
 
 **A turn ends at its last Stop.** Claude Code runs every Stop hook of the session in parallel, and the turn goes on, under the same `prompt_id`,

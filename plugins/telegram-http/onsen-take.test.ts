@@ -53,6 +53,24 @@ test('boot cuts unbound and in-session claims once and replays a previously reco
   restored.stop()
 })
 
+test('boot preserves the owed claim of a grouped reply until handoff_done', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const row = r.f.add('review')
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'cut-turn')
+  r.claims.report(row.id, 'owed')
+  const restored = new Claims(r.file, r.client, () => {}, () => {}, r.f.now)
+  r.client.watchItemReports(l => restored.replay(l), (...args) => restored.acknowledged(...args))
+  restored.cutUnfinished(new Set([row.id]))
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'owed'])
+  expect(restored.report(row.id, 'completed')).toBe(true)
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'owed', 'completed'])
+  restored.stop()
+})
+
 test('an incoming answer carries the original caller’s Call and remains deliverable after that Call ends', async () => {
   const r = rig()
   await r.mode.probe()

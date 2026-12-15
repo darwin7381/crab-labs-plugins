@@ -881,12 +881,14 @@ test('TG 9676: a resumed turn hits a wall with 40 answered riders and a fresh me
   await d.client.syncNow(true)
   expect(d.requests.filter(r => r.method === 'PUT').map(r => r.path)).toEqual(['/v1/messages/12604/receipt'])
   expect(d.tap.lastTurn()).toMatchObject({ id: 'resume', outcome: 'failed' })
-  for (const id of old) expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'answered_before_cut' })
+  const [batch] = d.main.items(r => r.review_ids)
+  expect(batch!.review_ids).toEqual(old)
+  for (const id of old) expect(d.journal.get('msg', id)).toMatchObject({ state: 'grouped', review: batch!.event })
   expect(d.journal.get('msg', fresh)).toMatchObject({ state: 'queued', wall_blocked: 'resume' })
   expect(d.notices).toEqual(['main-wall-up'])
   setSystemTime(Date.now() + 60_000)
   d.clear(); await d.flush()
-  expect(d.offers.slice(2)).toEqual([[fresh]])
+  expect(d.offers.slice(2)).toEqual([[fresh, batch!.id]])
 })
 
 test('WO-S1: a tool call before a process cut does not settle a failed retry', async () => {
@@ -935,7 +937,7 @@ test('WO-S1: repeated server errors with tool output reach the cap and tell Joey
   expect(notices[0]).toContain('message("ho-cut-' + id + '")')
 })
 
-test('WO-S1: upgrade retires only cuts with an explicit answer, preserving unknowns and reactions', async () => {
+test('WO-S1: upgrade groups only cuts with an explicit target, preserving unknowns and reactions', async () => {
   const d = daemon()
   const wall = { reason: 'stop_failure:rate_limit', wall_gen: '123', waited: 'wall' }
   const cut = { cut_at: new Date(T - 3600_000).toISOString(), cut_by: 'gen_end', output_by: 'transcript', cuts: 1 }
@@ -948,17 +950,23 @@ test('WO-S1: upgrade retires only cuts with an explicit answer, preserving unkno
   d.journal.write('msg', 'react', 'queued', { ...msg, ...cut, ...wall, handled_by: 'react' })
   d.journal.write('msg', 'answered', 'queued', { ...msg, ...cut, ...wall, handled_by: 'reply' })
   d.journal.write('msg', 'fresh', 'queued', { ...msg, ...wall, wall_blocked: 'resume' })
+  d.journal.write('msg', 'retired', 'done', { ...msg, reason: 'answered_before_cut', handled_by: 'reply' })
   const journal = new Journal(d.journal.path, () => Date.now())
   journal.load()
   const main = createMain({ ...d.env, journal })
   main.initMain()
-  expect(journal.get('msg', 'answered')).toMatchObject({ state: 'done', reason: 'answered_before_cut' })
+  const [batch] = main.items(r => r.review_ids)
+  expect(batch!.review_ids).toEqual(['answered', 'retired'])
+  expect(batch!.notif.params.content).toContain('未存回覆文字')
+  main.initMain()
+  expect(main.items(r => r.review_ids)).toHaveLength(1)
+  expect(journal.get('msg', 'answered')).toMatchObject({ state: 'grouped', review: batch!.event })
   for (const id of ['old', 'mesh', 'held', 'react', 'fresh']) expect(journal.get('msg', id)?.state).toBe('queued')
   expect(d.notices).toEqual([])
   d.wall.walled = false
   d.wall.clearedMs = Date.now()
   await main.pump()
-  expect(d.offers.flat().sort()).toEqual(['fresh', 'held', 'mesh', 'old', 'react'])
+  expect(d.offers.flat().sort()).toEqual(['fresh', 'held', 'mesh', 'old', 'react', batch!.id].sort())
 })
 
 test('TG 9392: three walled processes cannot park interrupted work or trigger stuck notices', async () => {
@@ -984,4 +992,30 @@ test('TG 9392: three walled processes cannot park interrupted work or trigger st
   expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', received: 'stop' })
   expect(d.journal.get('msg', id)?.fails ?? 0).toBe(0)
   expect(d.notices).toEqual(['main-wall-up', 'main-wall-down'])
+})
+
+test('TG 9392: interrupted work goes to a new process even before a stale wall clears', async () => {
+  const d = liveMain(), id = d.add('joey', '9393')
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'work', { dids: [id] })
+  await d.hook('PreToolUse', 'work', { tool_name: 'Read' })
+  d.wall.walled = true
+  await d.hook('StopFailure', 'work', { error: 'rate_limit' })
+  await d.flush()
+  expect(d.offers).toHaveLength(1)
+  await d.hook('SessionEnd', '')
+  await d.hook('SessionStart', '', { pid: 124 })
+  await d.flush()
+  expect(d.offers).toEqual([[id], [id]])
+  expect(d.texts[1]).toContain('做到一半')
+})
+
+test('TG 9392: a wall refusal cannot announce recovery from a silent turn', async () => {
+  const d = liveMain()
+  await d.hook('UserPromptSubmit', 'silent')
+  await d.main.tick(T + MAIN_STUCK_MS + 1_000)
+  expect(d.notices).toEqual(['main-stuck'])
+  await d.hook('StopFailure', 'silent', { error: 'billing_error' })
+  await d.hook('SessionEnd', '')
+  expect(d.notices).toEqual(['main-stuck', 'main-wall-up'])
 })

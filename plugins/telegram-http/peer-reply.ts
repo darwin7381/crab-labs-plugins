@@ -27,8 +27,7 @@ export function shortAcknowledgement(text: string): boolean {
 const PROMISE = /^(?:那?我?(?:馬上|這就|立即|稍後|晚點|開始(?!時間)|去(?!年)|開工|處理中|稍等)|我(?:來|會)|我?現在(?:就|去|開始|處理|部署|查|做)|(?:i(?:['’]ll| will)|will|starting)\b)|(?:完成|做完|部署完|成功|失敗)(?:了?再|以?後)/iu
 const RESULT = /已(?:經)?(?:部署|上傳|處理|提交|交付|送出|修復|更新|回覆|解決|完成)|完了|完成|成功|失敗|通過|搞定了?|修好了?|處理好了?|解決了|\b(?:done|completed|deployed|uploaded|fixed|failed|passed)\b/iu
 
-/** Joey's delivery stays open unless there is a concrete result, number,
- * link/path, or enough explanation after removing receipts and promises. */
+/** Legacy text heuristic for display only. A reply's wording cannot establish completion. */
 export function hasSubstantiveAnswer(text?: string): boolean {
   if (typeof text !== 'string' || !text.trim()) return false
   const content = withoutReceipts(text).split(/[,。!?;\n]|\.(?=\s)/)

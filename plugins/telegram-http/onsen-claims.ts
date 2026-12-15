@@ -268,8 +268,9 @@ export class Claims implements ClaimStore {
     }
     void verified.then(finish, () => finish(false))
   }
-  cutUnfinished(): void {
+  cutUnfinished(inReview?: ReadonlySet<string>): void {
     for (const id of this.held()) {
+      if (inReview?.has(id) && this.wasOwed(id)) continue
       const row = this.rows[id]!
       // A finished turn's receipt may already be in the result spool after a crash.
       if (needsReceipt(row) && (row.last_outcome === 'owed' || row.stop)) this.complete(id, row)

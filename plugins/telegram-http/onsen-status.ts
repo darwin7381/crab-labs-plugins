@@ -583,7 +583,7 @@ export class LanesTap {
       }
       // Retiring a previously answered rider is neither a new delivery fact nor
       // a successful Stop of the failed turn that carried it.
-      if (line.reason === 'answered_before_cut') return
+      if (line.state === 'grouped' || line.reason === 'handoff_done') return
       const meta = (row.notif?.params as any)?.meta
       const j = row.person_message_ids?.length && meta?.chat_id && meta?.message_id ? { chat: meta.chat_id, id: meta.message_id } : this.o.joey(meta)
       if (j && line.state === 'offered') F.inSession(j.chat, j.id, 'main', row.ts, row.wall_blocked)   // WO-165: written into the idle main's stream
