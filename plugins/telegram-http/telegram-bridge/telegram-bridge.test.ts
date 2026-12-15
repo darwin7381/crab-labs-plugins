@@ -8,7 +8,7 @@ import { pinLine, statusView } from './agent.ts'
 import { carried, discover, plistEnv, readSettings, readToken, unitEnv } from './agents.ts'
 import { fleetConfigApplied } from '../fleet-config.ts'
 import { FakeOnsen, FakeTelegram, until } from './fakes.ts'
-import { sorryText, START_TEXT } from './inbound.ts'
+import { sorryText } from './inbound.ts'
 import { Drawer } from './outbound.ts'
 import { Bridge, configFromEnv, endpointRecord, takenOf } from './telegram-bridge.ts'
 import { gate, mayAct, readAccess } from './tg-access.ts'
@@ -255,7 +255,7 @@ describe('the bridge, end to end against the fakes', () => {
   test('/start answered here; /status written as a command; a stranger gets a pairing code and nothing is written', async () => {
     const before = onsen.messages.length
     tg.text(TOK.alpha, JOEY, '/start')
-    await until(() => tg.sentTo(TOK.alpha, String(JOEY)).some(s => s.text === START_TEXT), 3000, '/start answer')
+    await until(() => tg.sentTo(TOK.alpha, String(JOEY)).some(s => /^（系統）這個 bot 連到 Onsen 成員 \S+。/.test(s.text) && !/Claude Code/.test(s.text)), 3000, '/start answer')
     const sid = tg.text(TOK.alpha, JOEY, '/status')
     await until(() => onsen.messages.some(m => m.client_msg_id === String(sid)), 3000, '/status written')
     expect(onsen.messages.find(m => m.client_msg_id === String(sid)).kind).toBe('command')

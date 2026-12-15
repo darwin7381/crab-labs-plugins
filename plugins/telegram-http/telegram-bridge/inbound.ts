@@ -33,8 +33,10 @@ type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
 export const ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', 'message_reaction', 'my_chat_member']
 export const SORRY_MS = 15_000
 export const sorryText = (name: string): string => `Onsen 現在連不上，這一則還沒交給 ${name}；連上會自動補交，不用重傳。`
-export const START_TEXT = `This bot bridges Telegram to a Claude Code session.\n\nTo pair:\n1. DM me anything — you'll get a 6-char code\n2. In Claude Code: /telegram:access pair <code>\n\nAfter that, DMs here reach that session.`
-export const HELP_TEXT = `Messages you send here route to a paired Claude Code session. Text and photos are forwarded; replies and reactions come back.\n\n/start — pairing instructions\n/status — check your pairing state`
+// WO-236 (Mnemosyne): the bridge carries Claude and Codex members alike; the Claude Code pairing text was wrong for both and for Joey. A plain
+// line of the system's, about the bot, never in the member's voice (Joey TG mnemosyne:302: no program-written replies as the member)
+export const startText = (name: string): string => `（系統）這個 bot 連到 Onsen 成員 ${name}。直接傳訊息，會送進它在 Onsen 的對話。`
+export const helpText = (name: string): string => `（系統）這裡傳的文字、照片和檔案會送給 Onsen 成員 ${name}，它的回覆從這裡回來。/status 看它現在的狀態。`
 
 type Entry = { u: any; id: number; done: boolean; kind: 'write' | 'local'; arrivedAt: number; cache: Record<string, any>; tries: number; nextAt: number }
 
@@ -320,7 +322,7 @@ export class Poller {
     if (m.chat?.type === 'private') a.chatAlive(String(m.chat.id))
     if (m.chat?.type === 'private' && (cmd === 'start' || cmd === 'help')) {
       // the bridge answers these two itself, in a DM, to whoever the daemon answered (no pairing side effects); never written (as the daemon)
-      if (dmCommandGate(a.stateDir, m)) await this.send(String(m.chat.id), cmd === 'start' ? START_TEXT : HELP_TEXT)
+      if (dmCommandGate(a.stateDir, m)) await this.send(String(m.chat.id), cmd === 'start' ? startText(a.name()) : helpText(a.name()))
       e.done = true; return
     }
     const g = gate(a.stateDir, m)
