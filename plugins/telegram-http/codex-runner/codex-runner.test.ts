@@ -1007,6 +1007,21 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(onsen.records[1].body).toContain('ack me')
   })
 
+  test('WO-235: CODEX_RUNNER_PROGRESS=1 — commentary goes into the conversation while the run goes on, each once, before the answer', async () => {
+    const { onsen, cfg } = setup()
+    cfg.progress = true
+    cfg.progressEveryMs = 150
+    onsen.pushPerson(pm(8701, { text: 'work NOTES:3 SLEEP:1' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done' && onsen.records.some(x => String(x.idem_key).startsWith('codex:out:')), 15_000, 'answered')
+    const prog = onsen.records.filter(x => String(x.idem_key).startsWith('codex:prog:'))
+    expect(prog.map(x => x.body)).toEqual(['step 1 done', 'step 2 done', 'step 3 done'])
+    const iAns = onsen.records.findIndex(x => String(x.idem_key).startsWith('codex:out:'))
+    expect(onsen.records.findIndex(x => String(x.idem_key).startsWith('codex:prog:'))).toBeLessThan(iAns)
+    expect(new Set(prog.map(x => x.idem_key)).size).toBe(3)
+  })
+
   test('WO-235: an answer whose key already names another message (409) is sent once more under a fresh key, not dropped', async () => {
     const { onsen, cfg } = setup()
     onsen.newStyleStatus.push(409)

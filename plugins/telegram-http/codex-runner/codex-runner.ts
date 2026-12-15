@@ -78,6 +78,8 @@ export type Cfg = {
   workRows?: boolean
   rowSetting?: (key: RowSetting) => string | undefined
   codexBin: string; sandbox: string; max: number; timeoutMs: number; killGraceMs: number; waitS: number
+  /** how often a running person's job is checked for new commentary (CODEX_RUNNER_PROGRESS; tests shorten it) */
+  progressEveryMs?: number
   maxFiles: number; maxFileBytes: number; lookupDelayMs: number; retryMs: number; adoptPollMs: number
   /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null: the inherited ones (CODEX_RUNNER_CODEX_HOME=inherit) */
   codexHome: string | null; childHome: string | null
@@ -107,6 +109,10 @@ export type Cfg = {
   /** CODEX_RUNNER_ACK=1 (WO-235, Joey TG mnemosyne:286): a person's message is answered at once with one line that it was taken, the way a
    *  Claude member acks before it works; the real answer follows when the run ends */
   ack?: boolean
+  /** CODEX_RUNNER_PROGRESS=1 (WO-235, Joey TG mnemosyne:286 「每一段都讓 Joey 看得到」): while a person's message runs, each commentary message
+   *  Codex writes (agent_message phase commentary, its running notes between steps) goes into the conversation as it appears; the
+   *  final_answer stays the answer */
+  progress?: boolean
   /** CODEX_RUNNER_HOME_THREAD was set but is no thread (named once at start; ignored) */
   homeThreadBad?: string | null
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
@@ -169,6 +175,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     sweepMs: num(env.CODEX_RUNNER_SWEEP_S, 3600) * 1000,
     homeThread: THREAD_RE.test((env.CODEX_RUNNER_HOME_THREAD ?? '').trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim() : null,
     ack: env.CODEX_RUNNER_ACK === '1',
+    progress: env.CODEX_RUNNER_PROGRESS === '1',
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
@@ -322,6 +329,8 @@ export type Job = {
   conversation_id?: string; via?: string; fact_ref?: FactRef | null; context?: string[]
   dir?: string; n?: number; resumed?: string | null; images?: string[]; notes?: string[]
   started_at?: string; ended_at?: string; pid?: number | null; exit?: number | null; signal?: string | null; timed_out?: boolean
+  /** WO-235: how many of this run's commentary messages went into the conversation as progress (CODEX_RUNNER_PROGRESS=1) */
+  progress_sent?: number
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -1230,6 +1239,36 @@ export class CodexRunner {
     child.on('error', e => { if (j.state === 'running') { j.why = `無法啟動 codex（${e.message}）`; this.exited(j, null, null) } })
     child.on('exit', (code, signal) => this.exited(j, code, signal))
     this.armTimeout(j)
+    if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)
+  }
+  /** WO-235: every few seconds while the run goes on, Codex's new commentary messages go into the person's conversation, one message each,
+   *  idempotent per (job, run, index). Ends with the run (notes not yet sent then are left to the answer, never sent after it) */
+  private watchProgress(j: Job, n: number | undefined, everyMs = this.cfg.progressEveryMs ?? 8_000): void {
+    const pass = async (): Promise<void> => {
+      const file = join(j.dir!, '.codex-runner', `run-${n}.jsonl`)
+      const notes: string[] = []
+      let text = ''
+      try { text = readFileSync(file, 'utf8') } catch {}
+      for (const line of text.split('\n')) {
+        if (!line.trim().startsWith('{')) continue
+        let e: any
+        try { e = JSON.parse(line) } catch { continue }
+        if (e?.type === 'item.completed' && e.item?.type === 'agent_message' && e.item?.phase === 'commentary' && typeof e.item.text === 'string' && e.item.text.trim())
+          notes.push(e.item.text.trim())
+      }
+      for (let k = j.progress_sent ?? 0; k < notes.length; k++) {
+        if (j.state !== 'running' || j.n !== n) return                // ended: the answer says the rest; a note after it would come out of order
+        const r = await this.postOut(j, { conversation_id: j.conversation_id, idem_key: `codex:prog:${this.cfg.agent}:${j.id}:${n}:${k}`, sent_at: this.iso(),
+          body: cut(notes[k]!, SAY_MAX), sender: 'main', turn_id: `codex-${j.id}` })
+        if (r?.status !== 200) { this.log('warn', `${j.id}: progress note ${k} did not go out: ${r ? `HTTP ${r.status}` : 'no answer'}`); break }
+        j.progress_sent = k + 1
+        this.changed(j)
+      }
+    }
+    const tick = (): void => {
+      void pass().then(() => { if (j.state === 'running' && j.n === n) this.later(everyMs, tick) })
+    }
+    this.later(everyMs, tick)
   }
   private limit(j: Job): number { return j.dev ? this.cfg.devTimeoutMs : this.cfg.timeoutMs }
   private armTimeout(j: Job): void {
