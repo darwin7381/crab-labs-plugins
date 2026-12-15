@@ -16,7 +16,7 @@ export function telegramRichMessage(markdown: string): { markdown: string } {
 
   let fence = ''
   for (const line of markdown.split('\n')) {
-    const [, run, info = ''] = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line) ?? []
+    const [, run, info = ''] = /^[ \t]*(`{3,}|~{3,})(.*)/.exec(line) ?? []
     if (fence) {
       if (run?.startsWith(fence) && !info.trim()) fence = ''
     } else {

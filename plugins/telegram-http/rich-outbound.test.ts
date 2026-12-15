@@ -68,3 +68,8 @@ test('Markdown with no dollars is byte-identical', async () => {
   const text = '  〔sonn\\_lab·工作線#1〕\r\n\r\n**完成** → `ok`  \n'
   for (const [, markdown] of await requests(text)) expect(markdown).toBe(text)
 })
+
+test.each(['    ```', '      ~~~~'])('nested list fence %s spans blank lines and stops before prose', async fence => {
+  const block = ['- outer', '  - inner', fence + 'sh', '      echo $HOME', '', '      echo $PATH', fence].join('\n')
+  for (const [, markdown] of await requests(block + '\n$3')) expect(markdown).toBe(block + '\n\\$3')
+})
