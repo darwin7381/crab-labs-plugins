@@ -1231,7 +1231,7 @@ export type WakeTapCtx = HandDecision & {
   rec: { from: string | null; text: string | null; thread: string | null; tg: string | null; run_id: string | null; mail_id: number | null } | null
 }
 let wakeTap: ((line: Record<string, unknown>, ctx: WakeTapCtx) => void) | null = null
-let handCtx: (HandDecision & { n0: number; verdict?: WakeVerdict }) | null = null
+let handCtx: (HandDecision & { n0: number; verdict?: WakeVerdict; reassigned?: boolean }) | null = null
 let handMismatchWarnAt = 0
 let asWakeSeq = 0                                                       // counts asWake entries: an outer hand-over whose decision an inner one made is not checked
 export function observeWakes(fn: ((line: Record<string, unknown>, ctx: WakeTapCtx) => void) | null): void { wakeTap = fn }
@@ -1253,9 +1253,11 @@ function asWake<T>(c: HandDecision, fn: () => T, verdict?: WakeVerdict): T {
   let n0 = 0
   try { n0 = itemSeq(); handCtx = { ...c, n0, ...(verdict ? { verdict } : {}) } } catch { handCtx = null }
   try { return fn() } finally {
+    const reassigned = handCtx?.reassigned
     handCtx = prev
-    if (verdict && asWakeSeq === seq0) {                                  // an inner asWake (exit-owes → exit-none) decided: its own check
-      const gave = (() => { try { return itemSeq() > n0 } catch { return false } })(), wants = verdict.target !== 'ledger'
+    if (verdict && asWakeSeq === seq0) {                                  // an inner asWake makes its own check
+      // Take records the reassignment now. Its M1 item arrives later through Onsen.
+      const gave = reassigned || (() => { try { return itemSeq() > n0 } catch { return false } })(), wants = verdict.target !== 'ledger'
       if (gave !== wants && Date.now() - handMismatchWarnAt > 3600_000) { handMismatchWarnAt = Date.now(); D.log('warn', `lanes: hand-over ${c.rule} ${gave ? 'gave the main an item' : 'gave the main nothing'}; decideWake said ${verdict.target} (${verdict.rule})`) }
     }
   }
@@ -4922,15 +4924,8 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
     }
     const why = e.halfDone ? '車道工具未連線，可能已有操作生效，請先核對再接手' : '續接後車道工具仍未連線，請主線接手'
     releaseScheduleThread(lane, it)
-    asWake({ kind: 'lane_exit', rule: 'exit-failed', urgency: 'ordered', lane: it.lane }, () => {
-      endTask(it, lane, why, e.reached ?? '')
-      for (const ev of runEvents(it)) {
-        // Take tracks required receipts on the claim, even for a routine
-        // schedule with no local obligation to send Joey a line.
-        if (!events.openObs(ev.id).length && !ev.onsen_items?.some(r => itemReceiver?.claims.missingReceipt(r.onsen_item_id))) continue
-        handToMain(ev.id, lane, `${it.lane} ${why}。${e.reached ?? ''}\n原文：${ev.text}`, undefined, ev.cls ?? ev.trigger)
-      }
-    })
+    endTask(it, lane, why, e.reached ?? '')
+    exitRule(lane, it, e.reason, `${it.lane} ${why}。${e.reached ?? ''}`)
     return
   }
   const again = !refs.length && retryable && it.attempts < MAX_ATTEMPTS && runAgain(it)
@@ -4966,10 +4961,8 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
   if (e.reason === 'normal') itemReceiver?.report(laneRefs.filter(r => itemReceiver!.claims.wasOwed(r.onsen_item_id)), 'completed')
   releaseScheduleThread(lane, it)                                           // WO-164 point 4: a schedule's run is over: its thread lets the lane go
   const gaveUp = retryable && it.attempts >= MAX_ATTEMPTS
-  asWake({ kind: 'lane_exit', rule: gaveUp ? 'exit-failed' : 'exit-owes', urgency: 'ordered', lane: lane?.id ?? it.lane }, () => {   // WO-147
-    endTask(it, lane, endWords(e.reason, it), e.reached ?? '')
-    exitRule(lane, it, gaveUp ? failedHandoffText(it) : e.said ?? '', e.reason === 'normal')
-  })
+  endTask(it, lane, endWords(e.reason, it), e.reached ?? '')
+  exitRule(lane, it, e.reason, gaveUp ? failedHandoffText(it) : e.said ?? '', gaveUp)
   // A bound row follows its run's actual exit unless exitRule handed it to main.
   if (!explicitlyClosed && (e.reason === 'normal' || e.reason === 'closed')) itemReceiver?.report(laneRefs, outcome)
   callsEnded(lane?.id ?? it.lane, it, e.receipt)
@@ -7296,6 +7289,10 @@ function joeyWords(e: Row | undefined, oneLine = false, max = 1500): string {
 }
 /** the Joey words a memory proposal came from: his message in the run's event set when it was filed (`joey_event`), else its own event's */
 const proposalWords = (e: Row, p: Proposal, oneLine = false): string => joeyWords(p.joey_event ? events?.get(p.joey_event) : e, oneLine)
+// Take handovers return through Onsen. Only the reassigned Item can enter M1.
+function canHandToMain(refs: ItemRef[] | undefined): boolean {
+  return !refs?.length || refs.some(r => itemReceiver?.claims.owns(r.onsen_item_id) && !receiptedSchedule(r))
+}
 /** M3 → M4 → M1: the event is handed to the main. ONE transition for every hand-over (handoff_main, the exit rule, the thread stop): events.handOver
  *  adds the main obligation (due HANDOFF_DUE_MS, set now and never rewritten) and moves what the lane still owed to `handed`; then one M1 item carries
  *  it. M1 offers it when the main is idle (the wake), or the main's hook pulls it at its next boundary. Done when that item's turn ends with Stop.
@@ -7303,8 +7300,7 @@ const proposalWords = (e: Row, p: Proposal, oneLine = false): string => joeyWord
 function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `ho-${shortId()}`, cls?: string, row = true, carry?: { content: string; meta: Record<string, string> },
   request = false, w: HandWake = {}): string {
   const refs: ItemRef[] | undefined = events?.get(evId)?.onsen_items
-  // Take handovers return through Onsen. Only the reassigned Item can enter M1.
-  if (refs?.length && !refs.some(r => itemReceiver?.claims.owns(r.onsen_item_id) && !receiptedSchedule(r))) return hid
+  if (!canHandToMain(refs)) return hid
   // 002t (station 4, I03 live): Joey ordered an irreversible step inside a worker's topic; the worker handed it to the main in its own words, and the
   // main rightly would not act on a lane's retelling (「我看不到你在話題的原話，帳本只有工作線的轉述」). A hand-over of Joey's own Telegram message
   // carries his words as the router received them, marked as such: the main reads Joey, not the lane.
@@ -7324,7 +7320,10 @@ function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `h
   if (!ob) { D.log('error', `lanes: hand-over of ${evId}: the event has no record (the router records every event); nothing handed`); return hid }
   if (ob.id !== hid) return ob.handoff ?? ob.id                                     // already handed: that hand-over stands
   if (row || stored.length > 600) ledger({ lane: lane?.id ?? 'router', thread: lane?.thread ?? null, event: evId, kind: 'escalation', text: `〔${hid}〕${stored}`, refs: { handoff: hid, ...(cls ? { class: cls } : {}), ...(w.defer ? { defer: true } : {}), ...(w.woke ? { woke: w.woke } : {}) }, detail: lane?.transcript })
-  if (refs?.length) itemReceiver?.report(refs, 'reassigned', { note: request ? handoffContent(evId, hid, body) : lane?.close_requested ? CLOSED_LANE_NOTE : body })
+  if (refs?.length) {
+    const reported = itemReceiver?.report(refs, 'reassigned', { note: request ? handoffContent(evId, hid, body) : lane?.close_requested ? CLOSED_LANE_NOTE : body })
+    if (reported && handCtx && !w.defer) handCtx.reassigned = true
+  }
   if (w.defer) {
     journal.write('wake', evId, 'no_wake', { reason: `owed to the main (${hid}), but it can wait: it waits in the main's mailbox, rides the main's next digest and wakes it alone when it is due` })
     logos('lane.handoff', { lane: lane?.id ?? 'router', thread: lane?.thread ?? null, event: evId, handoff: hid, main_phase: main.mainPhase(), defer: true })
@@ -9390,20 +9389,35 @@ function declineAid(tok: RunTok): string | null {
 // the run (a worker's topic) that the run ended without answering was listed in the run's hand-over but filed on the run's own event, with that
 // event's text; the main's report met the hand-over there, and the steered message stayed owed for ever (its route never settled).
 // 002w (A): over the run's event set (runEvents): Joey's messages steered into an earlier attempt and those riding in it (`extra`) as well.
-function exitRule(lane: Lane | undefined, it: QItem, said: string, normal: boolean): void {
-  const owing = runEvents(it).map(ev => ({ ev, open: events.openObs(ev.id) })).filter(x => x.open.length)
+function exitRule(lane: Lane | undefined, it: QItem, reason: string, said: string, gaveUp = false): void {
+  // Decide the wake from exactly the events we will hand over. A normal exit
+  // leaves a required Take receipt with the lane. A failed reconnect transfers
+  // it even for a routine schedule with no local obligation.
+  const noTools = reason === 'no_lane_tools'
+  const pending = runEvents(it).map(ev => ({ ev, open: events.openObs(ev.id),
+    missing: ev.onsen_items?.some(r => itemReceiver?.claims.missingReceipt(r.onsen_item_id)) }))
+  const owing = pending.filter(({ ev, open, missing }) => {
+    if (missing && reason === 'normal') return false
+    return (open.length > 0 || (noTools && missing)) && canHandToMain(ev.onsen_items)
+  })
   if (!owing.length) {
+    const note = pending.some(x => x.open.length || x.missing) ? 'the run ended; no new hand-over to the main: recorded only'
+      : 'the run ended; the event owes nothing more: recorded only'
     asWake({ kind: 'lane_exit', rule: 'exit-none', urgency: 'silent', lane: lane?.id ?? it.lane },          // WO-147
-      () => journal.write('wake', it.ev.id, 'no_wake', { reason: 'the run ended; the event owes nothing more: recorded only' }))
+      () => journal.write('wake', it.ev.id, 'no_wake', { reason: note }))
     return
   }
-  for (const { ev, open } of owing) {
-    // A normal exit leaves a required receipt with its lane. Only an explicit handoff transfers it.
-    if (normal && ev.onsen_items?.some(ref => itemReceiver?.claims.missingReceipt(ref.onsen_item_id))) continue
-    const what = open.map(o => o.kind === 'joey' ? 'Joey 還沒收到這件事的回報' : o.kind === 'peer' ? `${o.to} 還在等回答` : `排程 run ${o.run_id} 還沒有回執`).join('；')
-    handToMain(ev.id, lane, `${lane?.id ?? it.lane} 處理 ${ev.from} 的事，結束時還欠：${what}。請主線接手並回報（由你回報 Joey 一次）。${said}\n原文：${ev.text}`, undefined,
-      ev.cls ?? ev.trigger ?? it.ev.cls ?? it.ev.trigger)
-  }
+  asWake({ kind: 'lane_exit', rule: noTools || gaveUp ? 'exit-failed' : 'exit-owes', urgency: 'ordered', lane: lane?.id ?? it.lane }, () => {
+    for (const { ev, open } of owing) {
+      if (noTools) {
+        handToMain(ev.id, lane, `${said}\n原文：${ev.text}`, undefined, ev.cls ?? ev.trigger)
+        continue
+      }
+      const what = open.map(o => o.kind === 'joey' ? 'Joey 還沒收到這件事的回報' : o.kind === 'peer' ? `${o.to} 還在等回答` : `排程 run ${o.run_id} 還沒有回執`).join('；')
+      handToMain(ev.id, lane, `${lane?.id ?? it.lane} 處理 ${ev.from} 的事，結束時還欠：${what}。請主線接手並回報（由你回報 Joey 一次）。${said}\n原文：${ev.text}`, undefined,
+        ev.cls ?? ev.trigger ?? it.ev.cls ?? it.ev.trigger)
+    }
+  })
 }
 
 // ------------------------------------------------------------------ 002k: file claims, fan-out, curator

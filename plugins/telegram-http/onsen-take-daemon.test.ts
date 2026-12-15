@@ -2999,7 +2999,7 @@ test('a successful process without lane MCP resumes once, then hands the open It
 }, 15000)
 
 test('a high-frequency schedule still owes its take receipt after two runs without lane MCP', async () => {
-  const d = await daemon({}, 200, scriptedLane)
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam' }, 200, scriptedLane)
   const id = '8612', run = '764'
   d.f.scheduleCalls.set(id, { id, run, result: null })
   const row = d.f.add('no-tools-schedule', 'schedule', { from: 'scheduler', call_id: id, refs: [{ kind: 'run', value: run }],
@@ -3009,6 +3009,7 @@ test('a high-frequency schedule still owes its take receipt after two runs witho
   expect(reports().map(h => h.body.outcome)).toEqual(['in_session', 'reassigned'])
   expect(reports()[1]!.body.note).toContain('續接後車道工具仍未連線')
   expect(d.f.scheduleCalls.get(id)!.result).toBeNull()
+  expect(d.log()).not.toMatch(/hand-over .* decideWake said/)
 }, 15000)
 
 for (const scenario of ['init only', 'recover on resume', 'late list']) test('lane discovery succeeds on resume after ' + scenario, async () => {
