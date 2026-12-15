@@ -1034,6 +1034,15 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(ans.body).toContain('step 2 done')
   }, 20_000)
 
+  test('WO-235: an answer no bridge delivered is an error in the log and the health, not a silence', async () => {
+    const { onsen, cfg, log } = setup({ deliveryCheckMs: 200 })
+    onsen.pushPerson(pm(8901, { text: 'undelivered' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => log.some(l => l.startsWith('error') && l.includes('NOT delivered')), 10_000, 'the error')
+    expect(r.stats.last_error).toContain('not delivered')
+  })
+
   test('WO-235: an answer whose key already names another message (409) is sent once more under a fresh key, not dropped', async () => {
     const { onsen, cfg } = setup()
     onsen.newStyleStatus.push(409)

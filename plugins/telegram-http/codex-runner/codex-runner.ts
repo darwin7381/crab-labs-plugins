@@ -80,6 +80,8 @@ export type Cfg = {
   codexBin: string; sandbox: string; max: number; timeoutMs: number; killGraceMs: number; waitS: number
   /** how often a running person's job is checked for new commentary (CODEX_RUNNER_PROGRESS; tests shorten it) */
   progressEveryMs?: number
+  /** how long after an answer is written its delivery is checked (WO-235; tests shorten it) */
+  deliveryCheckMs?: number
   maxFiles: number; maxFileBytes: number; lookupDelayMs: number; retryMs: number; adoptPollMs: number
   /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null: the inherited ones (CODEX_RUNNER_CODEX_HOME=inherit) */
   codexHome: string | null; childHome: string | null
@@ -1549,6 +1551,8 @@ export class CodexRunner {
       const d = r.json?.data ?? r.json ?? {}                        // /api/onsen/messages answers {id, duplicate, conversation_id, delivery}
       this.log('info', `${j.id}: answer ${d.message_id ?? d.id ?? '?'} written into conversation ${d.conversation_id ?? j.conversation_id}`
         + `${d.duplicate ? ' (already there)' : ''}${d.delivery ? `, delivery ${d.delivery}` : ''}${ids.length ? `, ${ids.length} file(s)` : ''}`)
+      const mid = d.message_id ?? d.id
+      if (mid != null && d.delivery === 'pending') this.later(this.cfg.deliveryCheckMs ?? 120_000, () => void this.checkDelivered(j, String(mid)))
       return 'ok'
     }
     if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {
@@ -1586,6 +1590,18 @@ export class CodexRunner {
       return 'ok'
     }
     return 'retry'
+  }
+  /** WO-235: an answer Onsen took but no bridge reported delivered within the check time is an error the runner's health shows
+   *  (last_error, observed every 15 s) and its log says, instead of a silence */
+  private async checkDelivered(j: Job, mid: string): Promise<void> {
+    let r: Answer = null
+    try { r = await this.onsen.req('GET', `/v1/messages/${encodeURIComponent(mid)}`) } catch {}
+    if (r?.status !== 200) { this.log('warn', `${j.id}: delivery of answer ${mid} not checked: ${r ? `HTTP ${r.status}` : 'no answer'}`); return }
+    const rc: any[] = (r.json?.data ?? r.json ?? {}).receipts ?? []
+    if (rc.some(x => x?.delivered_at)) return
+    const failed = rc.find(x => x?.failed_at)
+    this.stats.last_error = `${j.id}: answer ${mid} not delivered`
+    this.log('error', `${j.id}: answer ${mid} NOT delivered to ${j.caller}${failed ? `: failed (${failed.error_code ?? '?'})` : ` ${Math.round((this.cfg.deliveryCheckMs ?? 120_000) / 1000)} s after it was written`}`)
   }
   /** WO-235 (2026-12-16): the key of a job's answer. Job numbers (j22…) are per runner, and several runners write into Onsen, so the key
    *  carries the member: `codex:out:<j.id>` alone collided with another runner's j22/j23 → 409 → the answer was dropped as "sent" */
