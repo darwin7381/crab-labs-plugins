@@ -48,6 +48,7 @@
 //             symlink (one login, one refresh token; Codex writes through the link and locks auth.lock, linked too). `--setup` makes it.
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
+import { agyArgv, readAgyEvents } from './agy.ts'
 import { serviceJson, warnWrite } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -74,6 +75,7 @@ const SAY_MAX = 100_000               // an answer recorded in Joey's conversati
 
 type RowSetting = 'ONSEN_JOB_ROWS' | 'ONSEN_AGENT_ROWS' | 'ONSEN_WORK'
 export type Cfg = {
+  engine: 'codex' | 'agy'; agyBin: string
   agent: string; base: string; credentialFile: string; host: string; root: string; stateDir: string; logFile: string
   workRows?: boolean
   rowSetting?: (key: RowSetting) => string | undefined
@@ -146,9 +148,13 @@ const num = (v: string | undefined, d: number): number => { const n = Number(v);
 export const effortOf = (v: string | undefined): string | null => /^(minimal|low|medium|high|xhigh|max|ultra)$/.test((v ?? '').trim()) ? v!.trim() : null
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
   const home = env.HOME || homedir()
-  const root = (env.CODEX_RUNNER_ROOT || join(home, 'onsen-codex')).replace(/\/+$/, '')
+  const engine = env.CODEX_RUNNER_ENGINE?.trim() || 'codex'
+  if (engine !== 'codex' && engine !== 'agy') throw new Error('CODEX_RUNNER_ENGINE must be codex or agy')
+  const effort = (v?: string) => engine === 'codex' ? effortOf(v)
+    : /^(none|low|medium|high|xhigh|max)$/.test(v?.trim() ?? '') ? v!.trim() : null
+  const root = (env.CODEX_RUNNER_ROOT || join(home, `onsen-${engine}`)).replace(/\/+$/, '')
   const stateDir = env.CODEX_RUNNER_STATE_DIR || join(root, '.runner')
-  const agent = (env.CODEX_RUNNER_AGENT || 'codex').trim()
+  const agent = (env.CODEX_RUNNER_AGENT || engine).trim()
   const file = env.CRAB_LABS_PLUGINS_ENV ?? join(home, '.config', 'crab-labs-plugins', 'env')
   const fixed = (key: RowSetting) => env === process.env && fleetConfigApplied.includes(key) ? undefined : env[key]
   const switches = new Map<RowSetting, BridgeSwitch>()
@@ -158,16 +164,16 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
   }
   const legacy = fixed('ONSEN_WORK')
   return {
-    agent, rowSetting, workRows: legacy?.trim() ? featureOn(false, legacy, agent) : undefined,
+    engine, agyBin: env.AGY_BIN || 'agy', agent, rowSetting, workRows: legacy?.trim() ? featureOn(false, legacy, agent) : undefined,
     base: ((env.ONSEN_BASE ?? '').trim() || 'https://core.kbro.ai/api/onsen').replace(/\/+$/, ''),
-    credentialFile: env.CODEX_RUNNER_CREDENTIAL_FILE || join(home, '.config/mesh/codex.credential'),
+    credentialFile: env.CODEX_RUNNER_CREDENTIAL_FILE || join(home, `.config/mesh/${engine}.credential`),
     host: (env.ONSEN_HOST || '').trim() || hostname().replace(/\.local$/, ''),
     root, stateDir, logFile: env.CODEX_RUNNER_LOG || join(stateDir, 'runner.log'),
     codexBin: env.CODEX_BIN || 'codex', sandbox: env.CODEX_RUNNER_SANDBOX || 'workspace-write',
     max: Math.floor(num(env.CODEX_RUNNER_MAX, 3)), timeoutMs: num(env.CODEX_RUNNER_TIMEOUT_S, 1800) * 1000,
     killGraceMs: num(env.CODEX_RUNNER_KILL_GRACE_S, 10) * 1000, waitS: num(env.CODEX_RUNNER_WAIT_S, 25),
     maxFiles: 20, maxFileBytes: 25 * 1024 * 1024, lookupDelayMs: 35_000, retryMs: 15_000, adoptPollMs: 2_000,
-    ...codexHomes(env, root), authFrom: env.CODEX_RUNNER_AUTH_FROM || join(home, '.codex'),
+    ...(engine === 'agy' ? { codexHome: null, childHome: null } : codexHomes(env, root)), authFrom: env.CODEX_RUNNER_AUTH_FROM || join(home, '.codex'),
     devTimeoutMs: num(env.CODEX_RUNNER_DEV_TIMEOUT_S, 3600) * 1000,
     devRepos: devRepos(env.CODEX_RUNNER_DEV_REPOS, home),
     devPg: (env.CODEX_RUNNER_DEV_PG || 'postgresql://postgres@127.0.0.1:55432').trim(),
@@ -180,10 +186,10 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
-    effort: effortOf(env.CODEX_RUNNER_EFFORT),
+    effort: effort(env.CODEX_RUNNER_EFFORT),
     // Chiron #200750 (11-27; Joey told, TG chiron:2929 and 2884): a #dev item thinks at max; ultra is accepted but not the default (its sharding
     // with the sandbox and the time limit is not measured)
-    devEffort: effortOf(env.CODEX_RUNNER_DEV_EFFORT) ?? 'max',
+    devEffort: effort(env.CODEX_RUNNER_DEV_EFFORT) ?? (engine === 'agy' ? null : 'max'),
   }
 }
 function codexHomes(env: NodeJS.ProcessEnv, root: string): { codexHome: string | null; childHome: string | null } {
@@ -664,6 +670,7 @@ export class CodexRunner {
   private readonly puller: OnsenPuller
   private readonly accepts = new ObservationAccepts()
   private readonly obs: ObservationPut
+  private get name(): string { return this.cfg.engine === 'agy' ? 'Agy' : DISPLAY_NAME }
   private procs = new Map<string, ChildProcess | null>()
   /** the folder holding the tmux shim (first on every job's PATH); null: no real tmux found, no shim */
   private shimDir: string | null = null
@@ -731,6 +738,7 @@ export class CodexRunner {
     else if (this.cfg.homeThreadBad) this.log('warn', `CODEX_RUNNER_HOME_THREAD=${JSON.stringify(this.cfg.homeThreadBad)} is no thread (<agent>#t-<hex>): ignored, a new session per item`)
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
+    else if (this.cfg.engine === 'agy') this.log('info', 'Agy runs with the inherited home and --sandbox --mode auto')
     else this.log('info', this.cfg.codexHome ? `Codex runs with its own home ${this.cfg.codexHome} (HOME ${this.cfg.childHome})` : 'Codex runs with the inherited home (CODEX_RUNNER_CODEX_HOME=inherit)')
     this.installTmuxShim()
     this.recover()
@@ -800,7 +808,7 @@ export class CodexRunner {
     let r: Answer = null
     try { r = await this.onsen.req('PUT', `/v1/members/${encodeURIComponent(this.cfg.agent)}/profile`, { takes_work: true }) } catch {}
     if (r?.status === 200) { this.log('info', `${this.cfg.agent} takes work in Onsen (a reply to its answer is a Call)`); return }
-    if (r?.status === 400) { this.log('warn', `Onsen does not take takes_work (before 0.29.2): a reply to Codex's answer is a follow-up without a Call`); return }
+    if (r?.status === 400) { this.log('warn', `Onsen does not take takes_work (before 0.29.2): a reply to ${this.name}'s answer is a follow-up without a Call`); return }
     if (tries >= 20) { this.log('warn', `takes_work not declared after ${tries} tries (${r ? `HTTP ${r.status}` : 'no answer'})`); return }
     this.later(this.cfg.declareRetryMs ?? 20_000, () => void this.declareWork(tries + 1))
   }
@@ -860,7 +868,7 @@ export class CodexRunner {
     let why: string | null = null
     if (it.kind === 'action_control') why = 'a press for a Telegram daemon'
     else if (p.urgency === 'silent') why = 'a silent notice'
-    else if (it.kind === 'peer_mail') why = 'a mail bell (codex reads no mailbox)'
+    else if (it.kind === 'peer_mail') why = `a mail bell (${this.cfg.engine} reads no mailbox)`
     else if (!callId && !followUp && !(it.kind === 'peer_call' && n != null)) why = 'not a Call'
     if (why) {
       this.stats.ignored++
@@ -888,7 +896,7 @@ export class CodexRunner {
     this.state.jobs.push(j)
     this.stats.taken++
     this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : home ? ` (the home thread${this.state.sessions[j.key] ? '' : ', a new session'})` : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
-    if (!thread && !home && followUp) this.log('warn', `${j.id}: a reply with no thread: Codex cannot tell which session it continues (the caller's daemon fills the thread in for a reply_to it remembers; thread=<codex#t-…> always works): a new session`)
+    if (!thread && !home && followUp) this.log('warn', `${j.id}: a reply with no thread: ${this.name} cannot tell which session it continues (the caller's daemon fills the thread in for a reply_to it remembers; thread=<${this.cfg.engine}#t-…> always works): a new session`)
     this.changed(j)                                                // the job is on disk before its key is (a crash between: taken again, not lost)
     if (key) this.inbox.record(key)
     if (!callId) this.later(this.cfg.lookupDelayMs, () => void this.lookup(j))
@@ -1120,7 +1128,7 @@ export class CodexRunner {
     } catch (e) {
       this.log('error', `${j.id}: could not start: ${e instanceof Error ? e.message : e}`)
       j.started_at ??= this.iso()
-      j.ended_at = this.iso(); j.outcome = 'failed'; j.result_text = `Codex 這一件沒開始：codex-runner 準備時出錯（${e instanceof Error ? e.message : e}）。`
+      j.ended_at = this.iso(); j.outcome = 'failed'; j.result_text = `${this.name} 這一件沒開始：codex-runner 準備時出錯（${e instanceof Error ? e.message : e}）。`
       j.state = 'finishing'
       this.changed(j)
       void this.report(j)
@@ -1277,6 +1285,7 @@ export class CodexRunner {
       : [head, ...(j.context?.length ? ['', ...j.context] : [])]
     const text = [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
     const effort = j.dev ? this.cfg.devEffort ?? this.cfg.effort : this.cfg.effort     // Chiron #200750: #dev at max, the rest as set
+    if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, this.cfg.model, effort, text, j.images ?? [])
     const model = [...(this.cfg.model ? ['-m', this.cfg.model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       ...(j.dev ? ['-c', 'sandbox_workspace_write.network_access=true'] : [])]   // #dev: 127.0.0.1 and the throwaway PG (it opens the internet too)
     return ['exec', '--skip-git-repo-check', '-s', this.cfg.sandbox, '-C', j.dir!, ...model, ...(j.resumed ? ['resume', j.resumed] : []), ...out, ...imgs, '--', text]
@@ -1299,7 +1308,8 @@ export class CodexRunner {
   childEnv(j?: Job): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {}
     for (const [k, v] of Object.entries(process.env)) if (!/^(CODEX_RUNNER_|ONSEN_)/.test(k)) env[k] = v
-    if (this.cfg.codexHome && this.cfg.childHome) { env.CODEX_HOME = this.cfg.codexHome; env.HOME = this.cfg.childHome }
+    if (this.cfg.engine === 'agy') delete env.CODEX_HOME
+    else if (this.cfg.codexHome && this.cfg.childHome) { env.CODEX_HOME = this.cfg.codexHome; env.HOME = this.cfg.childHome }
     if (j) {                                                     // its own tmux (Chiron mesh 14825): see tmuxShim
       const label = tmuxLabel(this.cfg.agent, j.id), dir = this.tmuxDir(j)
       delete env.TMUX; delete env.TMUX_PANE
@@ -1348,45 +1358,55 @@ export class CodexRunner {
     let child: ChildProcess
     try {
       mkdirSync(join(this.tmuxDir(j), 'tmp'), { recursive: true, mode: 0o700 })
-      child = spawn(this.cfg.codexBin, this.argv(j), { cwd: j.dir!, detached: true, stdio: ['ignore', out, err], env: this.childEnv(j) })
+      child = spawn(this.cfg.engine === 'agy' ? this.cfg.agyBin : this.cfg.codexBin, this.argv(j), { cwd: j.dir!, detached: true, stdio: ['ignore', out, err], env: this.childEnv(j) })
     } finally { closeSync(out); closeSync(err) }
     j.pid = child.pid ?? null
     j.state = 'running'
     this.stats.runs++
     this.procs.set(j.id, child)
-    this.log('info', `${j.id}: codex ${j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
+    this.log('info', `${j.id}: ${this.cfg.engine} ${j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
     this.changed(j)
-    child.on('error', e => { if (j.state === 'running') { j.why = `無法啟動 codex（${e.message}）`; this.exited(j, null, null) } })
+    child.on('error', e => { if (j.state === 'running') { j.why = `無法啟動 ${this.cfg.engine}（${e.message}）`; this.exited(j, null, null) } })
     child.on('exit', (code, signal) => this.exited(j, code, signal))
     this.armTimeout(j)
     if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)
   }
-  /** WO-235: every few seconds while the run goes on, Codex's new commentary messages go into the person's conversation, one message each,
-   *  idempotent per (job, run, index). Ends with the run (notes not yet sent then are left to the answer, never sent after it) */
-  private watchProgress(j: Job, n: number | undefined, everyMs = this.cfg.progressEveryMs ?? 8_000): void {
-    const pass = async (): Promise<void> => {
-      const file = join(j.dir!, '.codex-runner', `run-${n}.jsonl`)
-      const notes: string[] = []
-      let text = ''
-      try { text = readFileSync(file, 'utf8') } catch {}
-      for (const line of text.split('\n')) {
-        if (!line.trim().startsWith('{')) continue
-        let e: any
-        try { e = JSON.parse(line) } catch { continue }
-        if (e?.type === 'item.completed' && e.item?.type === 'agent_message' && e.item?.phase === 'commentary' && typeof e.item.text === 'string' && e.item.text.trim())
-          notes.push(e.item.text.trim())
-      }
-      for (let k = j.progress_sent ?? 0; k < notes.length; k++) {
-        if (j.state !== 'running' || j.n !== n) return                // ended: the answer says the rest; a note after it would come out of order
-        const r = await this.postOut(j, { conversation_id: j.conversation_id, idem_key: `codex:prog:${this.cfg.agent}:${j.id}:${n}:${k}`, sent_at: this.iso(),
-          body: cut(notes[k]!, SAY_MAX), sender: 'main', turn_id: `codex-${j.id}` })
-        if (r?.status !== 200) { this.log('warn', `${j.id}: progress note ${k} did not go out: ${r ? `HTTP ${r.status}` : 'no answer'}`); break }
-        j.progress_sent = k + 1
-        this.changed(j)
-      }
+  private progressInFlight = new Map<string, Promise<void>>()
+  private progressNotes(file: string): string[] {
+    if (this.cfg.engine === 'agy') return readAgyEvents(file).notes
+    const notes: string[] = []
+    let text = ''
+    try { text = readFileSync(file, 'utf8') } catch {}
+    for (const line of text.split('\n')) {
+      if (!line.trim().startsWith('{')) continue
+      let e: any
+      try { e = JSON.parse(line) } catch { continue }
+      if (e?.type === 'item.completed' && e.item?.type === 'agent_message' && e.item?.phase === 'commentary' && typeof e.item.text === 'string' && e.item.text.trim())
+        notes.push(e.item.text.trim())
     }
+    return notes
+  }
+  private async sendProgress(j: Job, n: number | undefined, finishing = false): Promise<void> {
+    const notes = this.progressNotes(join(j.dir!, '.codex-runner', `run-${n}.jsonl`))
+    for (let k = j.progress_sent ?? 0; k < notes.length; k++) {
+      if (this.stopped || j.state !== (finishing ? 'finishing' : 'running') || j.n !== n) return
+      const r = await this.postOut(j, { conversation_id: j.conversation_id, idem_key: `codex:prog:${this.cfg.agent}:${j.id}:${n}:${k}`, sent_at: this.iso(),
+        body: cut(notes[k]!, SAY_MAX), sender: 'main', turn_id: `codex-${j.id}` })
+      if (r?.status !== 200) { this.log('warn', `${j.id}: progress note ${k} did not go out: ${r ? `HTTP ${r.status}` : 'no answer'}`); break }
+      j.progress_sent = k + 1
+      this.changed(j)
+    }
+  }
+  /** WO-235: send each model note once per job, run and index. */
+  private watchProgress(j: Job, n: number | undefined, everyMs = this.cfg.progressEveryMs ?? 8_000): void {
     const tick = (): void => {
-      void pass().then(() => { if (j.state === 'running' && j.n === n) this.later(everyMs, tick) })
+      if (j.state !== 'running' || j.n !== n) return
+      const pass = this.sendProgress(j, n)
+      this.progressInFlight.set(j.id, pass)
+      void pass.then(() => {
+        if (this.progressInFlight.get(j.id) === pass) this.progressInFlight.delete(j.id)
+        if (j.state === 'running' && j.n === n) this.later(everyMs, tick)
+      })
     }
     this.later(everyMs, tick)
   }
@@ -1412,11 +1432,22 @@ export class CodexRunner {
     if (j.pid) { const pid = j.pid; killGroup(pid, 'SIGTERM'); this.later(this.cfg.killGraceMs, () => killGroup(pid, 'SIGKILL')) }
     j.exit = code; j.signal = signal; j.ended_at = this.iso()
     const meta = join(j.dir!, '.codex-runner')
-    const ev = readEvents(join(meta, `run-${j.n}.jsonl`))
+    const file = join(meta, `run-${j.n}.jsonl`)
+    const agy = this.cfg.engine === 'agy' ? readAgyEvents(file) : null
+    const ev = agy ?? readEvents(file)
     const conv = this.state.sessions[j.key]
     if (ev.session && conv && !conv.session_id) conv.session_id = ev.session
-    let last = ''
-    try { last = readFileSync(join(j.dir!, `last-${j.n}.txt`), 'utf8').trim() } catch {}
+    const lastFile = join(j.dir!, `last-${j.n}.txt`)
+    let last = agy?.answer ?? ''
+    if (!agy) { try { last = readFileSync(lastFile, 'utf8').trim() } catch {} }
+    else if (agy.completed && !j.timed_out && (code === 0 || (code === null && !signal))) {
+      // agy has no -o. Recreate it for long answers, delivery alerts and restart.
+      try {
+        const tmp = join(meta, `last-${crypto.randomUUID()}.tmp`)
+        writeFileSync(tmp, last, { mode: 0o600, flag: 'wx' })
+        renameSync(tmp, lastFile)
+      } catch (e) { j.why = `無法儲存 agy 最後答案（${e}）` }
+    }
     // #dev (Chiron mesh 13257): the first time its limit stops it, it goes on once in the same session instead of failing
     if (j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
       j.dev.continued = true
@@ -1435,7 +1466,7 @@ export class CodexRunner {
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
     this.later(this.cfg.killGraceMs + 1_000, () => this.reapStrays(j))   // after the group's SIGKILL: what left the group (Call 1197)
     const adopted = code === null && signal === null && !j.why
-    const ok = !j.timed_out && !j.why && (adopted ? ev.completed && !!last : code === 0)
+    const ok = !j.timed_out && !j.why && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
     if (ok) {
       j.outcome = 'completed'
       j.result_text = last || '（Codex 沒有留下最後一則訊息）'
@@ -1460,17 +1491,17 @@ export class CodexRunner {
       let stderr = ''
       try { stderr = readFileSync(join(meta, `run-${j.n}.stderr`), 'utf8') } catch {}
       const why = j.why ?? (j.timed_out ? `超過 ${dur(this.limit(j))}沒結束，已停止`
-        : adopted ? 'codex-runner 重新啟動時，這一件的 codex 程序已經不在，事件裡也沒有完成的紀錄'
-          : signal ? `codex 被 ${signal} 結束` : `codex 結束碼 ${code}`)
+        : adopted ? `codex-runner 重新啟動時，這一件的 ${this.cfg.engine} 程序已經不在，事件裡也沒有完成的紀錄`
+          : signal ? `${this.cfg.engine} 被 ${signal} 結束` : `${this.cfg.engine} 結束碼 ${code}`)
       const t = tail(stderr.trim(), 30, 3000)
-      const sofar = lastAgentText(join(meta, `run-${j.n}.jsonl`))      // WO-235: what it had said so far goes out with the failure
-      j.result_text = [`Codex 這一件沒做完：${why}。`, sofar ? `\n做到的最後一段：\n${cut(sofar, 4000)}` : '', ev.error ? `\nCodex 回報的錯誤：${cut(ev.error, 500)}` : '',
+      const sofar = agy?.last ?? lastAgentText(file)      // WO-235: what it had said so far goes out with the failure
+      j.result_text = [`${this.name} 這一件沒做完：${why}。`, sofar ? `\n做到的最後一段：\n${cut(sofar, 4000)}` : '', ev.error ? `\n${this.name} 回報的錯誤：${cut(ev.error, 500)}` : '',
         t ? `\n錯誤輸出的最後幾行：\n\`\`\`\n${t}\n\`\`\`` : '\n（沒有錯誤輸出）'].join('\n').trim()
       j.files = []; j.skipped_files = []
     }
     j.state = 'finishing'
     if (j.dev) this.pushDev(j)                                   // whatever it committed goes up, also when the run failed
-    this.log('info', `${j.id}: codex ended (${code !== null ? `exit ${code}` : signal ?? 'gone'}${j.timed_out ? ', timed out' : ''}): ${j.outcome}${j.files?.length ? `, ${j.files.length} file(s)` : ''}`)
+    this.log('info', `${j.id}: ${this.cfg.engine} ended (${code !== null ? `exit ${code}` : signal ?? 'gone'}${j.timed_out ? ', timed out' : ''}): ${j.outcome}${j.files?.length ? `, ${j.files.length} file(s)` : ''}`)
     this.changed(j)
     void this.report(j)
   }
@@ -1482,11 +1513,18 @@ export class CodexRunner {
     j.steps ??= {}; j.uploads ??= {}
     let retry = false
     try {
+      // Agy can disambiguate a note only after the next step. Drain the last
+      // batch before the answer, including on recovery or a sub-poll-length turn.
+      if (this.cfg.engine === 'agy' && this.cfg.progress && j.source === 'person' && j.conversation_id && j.n && !j.steps.progress) {
+        await this.progressInFlight.get(j.id)
+        if (j.outcome === 'completed') await this.sendProgress(j, j.n, true)
+        j.steps.progress = true
+      }
       // the files
       const ids: string[] = []
       for (const rel of j.files ?? []) {
         if (!j.uploads[rel]) {
-          const name = rel === `last-${j.n}.txt` ? `codex-answer-${j.n}.md` : basename(rel)
+          const name = rel === `last-${j.n}.txt` ? `${this.cfg.engine}-answer-${j.n}.md` : basename(rel)
           let r: Answer = null
           try { r = await this.onsen.upload(join(j.dir!, rel), name, rel === `last-${j.n}.txt` ? 'text/markdown' : mimeOf(rel), `codex-runner:${j.id}:${rel}`) } catch (e) { r = null; this.stats.last_error = String(e) }
           if (r && (r.status === 200 || r.status === 201) && r.json?.data?.id) j.uploads[rel] = String(r.json.data.id)
@@ -1567,7 +1605,7 @@ export class CodexRunner {
     const text = j.result_text ?? ''
     const whole = (j.files ?? []).includes(`last-${j.n}.txt`)
     if (text.length + extras.length <= max) return text + extras
-    const note = whole ? `\n\n（全文在附件 codex-answer-${j.n}.md）` : '\n\n（太長，後面截掉了）'
+    const note = whole ? `\n\n（全文在附件 ${this.cfg.engine}-answer-${j.n}.md）` : '\n\n（太長，後面截掉了）'
     return cut(cut(text, Math.max(200, max - extras.length - note.length - 1)) + note + extras, max)
   }
 
@@ -1624,7 +1662,7 @@ export class CodexRunner {
   }
   /** the line that names the session's thread (a Call's result, the reply): how the caller goes on in it */
   private threadLine(j: Job): string {
-    return j.thread ? `\n\n（Codex 對話串 ${j.thread}：要它在同一段接著做，reply_to 這一則，或送的時候帶 thread=${j.thread}；不帶的是新的一段）` : ''
+    return j.thread ? `\n\n（${this.name} 對話串 ${j.thread}：要它在同一段接著做，reply_to 這一則，或送的時候帶 thread=${j.thread}；不帶的是新的一段）` : ''
   }
   /** what the reply answers: the item's own number; a follow-up with none, the number of the Call that started its session (never new: a peer_call
    *  without reply_to_id would be a new Call from Codex) */
@@ -1806,7 +1844,7 @@ export class CodexRunner {
       else if (j.state === 'running') {
         n++
         if (alive(j.pid)) {
-          this.log('info', `${j.id}: its codex (pid ${j.pid}) is still running after the restart: followed to its end`)
+          this.log('info', `${j.id}: its ${this.cfg.engine} (pid ${j.pid}) is still running after the restart: followed to its end`)
           this.procs.set(j.id, null)
           this.armTimeout(j)
           const poll = (): void => { if (j.state !== 'running') return; if (alive(j.pid)) this.later(this.cfg.adoptPollMs, poll); else this.exited(j, null, null) }
@@ -1837,7 +1875,7 @@ export class CodexRunner {
     return { presence: 'online', presence_reason: null, lifecycle: 'ready', main_session_id: 'main',
       sessions: [{ id: 'main', kind: 'main', thread_id: null, activity: run ? 'running' : 'idle', activity_since: run ? s.span!.started_at : (s.idle_since ?? reported),
         turn: run ? { id: s.span!.id, started_at: s.span!.started_at, trigger: s.span!.trigger } : null,
-        doing: run ? { kind: 'tool', tool: TOOL, since: s.span!.started_at } : null, blockers: [], last_turn: s.last_turn }],
+        doing: run ? { kind: 'tool', tool: this.cfg.engine === 'agy' ? 'agy -p' : TOOL, since: s.span!.started_at } : null, blockers: [], last_turn: s.last_turn }],
       background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(sendJobs ? { agent_details: jobRows(s.jobs, this.now(), detail) } : {}) },
       ...(this.accepts.has('capabilities') ? { capabilities: [] } : {}), // this runner has no peek responder
       queue: { pending: queued, unread_by_member: 0 },
@@ -1866,6 +1904,7 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2)
   const onsen = new Onsen(cfg.base, cfg.credentialFile)
   if (args.includes('--setup')) {
+    if (cfg.engine === 'agy') { console.log('Use agy login as the launchd user. No Codex home needed.'); return }
     for (const l of setupCodexHome(cfg, { force: args.includes('--force') })) console.log(l)
     const bad = codexHomeReady(cfg)
     console.log(bad ? `not ready: ${bad}` : `ready: CODEX_HOME=${cfg.codexHome} HOME=${cfg.childHome}`)
@@ -1874,7 +1913,8 @@ async function main(): Promise<void> {
   if (args.includes('--whoami') || args.includes('--profile')) {
     if (!onsen.token()) { console.error(`no mesh credential in ${cfg.credentialFile}`); process.exit(2) }
     if (args.includes('--profile')) {
-      const prof = { display_name: process.env.CODEX_RUNNER_DISPLAY_NAME || DISPLAY_NAME, role: process.env.CODEX_RUNNER_ROLE || ROLE }
+      const prof = { display_name: process.env.CODEX_RUNNER_DISPLAY_NAME || (cfg.engine === 'agy' ? 'Agy' : DISPLAY_NAME),
+        role: process.env.CODEX_RUNNER_ROLE || (cfg.engine === 'agy' ? '外部模型（Antigravity CLI）' : ROLE) }
       let r = await onsen.req('PUT', `/v1/members/${cfg.agent}/profile`, { ...prof, takes_work: true })
       if (r?.status === 400) { console.error('this Onsen does not take takes_work (before 0.29.2): the profile without it'); r = await onsen.req('PUT', `/v1/members/${cfg.agent}/profile`, prof) }
       console.log(`PUT profile: HTTP ${r?.status} ${r?.json?.data?.line ?? JSON.stringify(r?.json?.error ?? '')}`)
