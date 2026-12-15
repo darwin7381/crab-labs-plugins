@@ -19,7 +19,7 @@ afterEach(() => {
   for (const [key, value] of Object.entries(env)) if (value == null) delete process.env[key]; else process.env[key] = value
 })
 
-async function setup(agent = 'nestor') {
+async function setup(agent = 'nestor', openWorkStop?: object) {
   const dir = mkdtempSync(join(tmpdir(), 's10-'))
   process.env.LANES_DIR = dir
   delete process.env.LANES_COUNTDOWN
@@ -29,7 +29,7 @@ async function setup(agent = 'nestor') {
   copyFileSync(process.env.LANES_TEST_ROUTER!, join(dir, 'router.json'))
   writeFileSync(join(dir, 'main-expected'), sid)
   const boot = () => {
-    L.lanesInit({ role: 'tg', agent, workspaceDir: dir, transcriptDir: dir, httpPort: 0,
+    L.lanesInit({ role: 'tg', agent, openWorkStop, workspaceDir: dir, transcriptDir: dir, httpPort: 0,
       log: () => {}, authOk: () => false, registryNames: () => ['trader'], joeyChatId: () => '1',
       sendBot: async (_chat: string, text: string) => notices.push(text),
       streamOpen: () => true, notifySession: async (_sid: string, n: any) => { offers.push(n.params); return true },
@@ -47,13 +47,13 @@ async function setup(agent = 'nestor') {
     expect(L.__main().mainPhase()).toBe('idle')
   }
   const call = (args: object) => L.callMainTool('countdown', args, 'main')
-  const hand = async (id: string, kind = 'feed', original = id, urgency = 'can_wait', line?: 'call' | 'mail' | 'feed') => {
+  const hand = async (id: string, kind = 'feed', original = id, urgency = 'can_wait', line?: 'call' | 'mail' | 'feed', no_reply = false) => {
     const lane = 'nestor.reflex.1'
     L.__lanesState().lanes[lane] = { id: lane, kind: 'reflex', n: 1, session_id: 's', thread: 'nestor#bench',
       status: 'running', transcript: join(dir, 'lane.jsonl'), runs: 1 } as any
     L.__events().open(id, { class: 'peer', owner: lane, lane, from: 'trader', text: original, obligations: [] })
     L.__putQueue({ lane, state: 'leased', attempts: 1, ev: { id, source: 'mesh', from: 'trader', text: original,
-      item_kind: kind, line, ...(kind === 'guest' && { from_kind: 'guest' }), meta: {},
+      item_kind: kind, line, no_reply, ...(kind === 'guest' && { from_kind: 'guest' }), meta: {},
       notif: { method: 'notifications/claude/channel', params: { content: original, meta: {} } } } } as any)
     const tok = { lane, runId: 'run-' + id, evId: id, cls: 'peer', trigger: kind, closers: [] } as any
     expect(await L.callLaneTool(tok, 'handoff_main', { text: id, urgency, key: id })).toContain('handed to the main')
@@ -277,13 +277,96 @@ function direct(id: string, fields: Partial<import('./lanes.ts').InEvent>) {
     notif: { method: 'notifications/claude/channel', params: { content: id, meta } } })
 }
 
+test('WO-S10 a busy main pulls only the handoff whose original 15 minutes have elapsed', async () => {
+  const { call, hand, hook } = await setup()
+  await hand('older')
+  now += 14 * minute
+  await call({ minutes: 15, waiting_for: 'KOT' })
+  await hand('younger')
+  const pull = async () => (await hook('PostToolUse', { tool_name: 'Read' })).additionalContext
+  now += minute - 1
+  expect(await pull()).toBeFalsy()
+  now++
+  const got = await pull()
+  expect(got).toContain('older')
+  expect(got).not.toMatch(/younger|倒數到了/)
+  expect(L.__main().countdown()?.until).toBe(now + 14 * minute)
+})
+
+test('WO-S10 the idle timer wakes at a prior handoff limit and retains the countdown wake', async () => {
+  const { call, hand, stop, start, offers } = await setup()
+  await hand('prior-handoff')
+  now += 15 * minute - 50
+  await call({ minutes: 15, waiting_for: 'KOT' })
+  await stop()
+  expect(offers).toHaveLength(0)
+  now += 50
+  await Bun.sleep(100)
+  expect(offers[0]?.content).toContain('prior-handoff')
+  expect(offers[0].content).not.toContain('倒數到了')
+  await start(offers[0])
+  L.mainReplied(null, 42)
+  await stop()
+  now += 15 * minute - 50
+  await L.__main().tick()
+  expect(offers[1]?.content).toContain('倒數到了')
+})
+
+test('WO-S10 mail interrupts when its body deadline is at most an hour away', async () => {
+  const { call, hook, hand } = await setup()
+  await call({ minutes: 15, waiting_for: 'KOT' })
+  direct('61 分鐘內回覆', { line: 'mail' })
+  direct('10 分鐘內回覆', { line: 'mail' })
+  direct('explicit', { line: 'mail', deadline: new Date(now + 60 * minute).toISOString() })
+  await hand('mail-handoff', 'peer_mail', '61 分鐘內回覆', 'can_wait', 'mail')
+  const pull = async () => (await hook('PostToolUse', { tool_name: 'Read' })).additionalContext
+  const got = await pull()
+  expect(got).toContain('10 分鐘內回覆')
+  expect(got).toContain('explicit')
+  expect(got).not.toMatch(/61 分鐘內回覆|mail-handoff/)
+  now += minute - 1
+  expect(await pull()).toBeFalsy()
+  now++
+  const due = await pull()
+  expect(due).toContain('61 分鐘內回覆')
+  expect(due).toContain('mail-handoff')
+})
+
+test('WO-S10 no_reply does not silence a Call', async () => {
+  const { call, stop, offers, hook, hand } = await setup()
+  await call({ minutes: 15, waiting_for: 'KOT' })
+  await hand('quiet-handoff', 'peer_call', 'FYI', 'can_wait', 'call', true)
+  expect((await hook('PostToolUse', { tool_name: 'Read' })).additionalContext).toContain('quiet-handoff')
+  L.mainReplied(null, 1)
+  await stop()
+  direct('quiet-call', { item_kind: 'peer_call', no_reply: true })
+  await L.__main().pump()
+  expect(offers[0]?.content).toContain('quiet-call')
+})
+
+test('WO-S10 Stop checks open work on Joey’s interrupting turn but lets the countdown setter stop', async () => {
+  const { call, stop, start, hook, offers } = await setup('nestor', {
+    check: () => 'open task', stopped() {}, backgroundRunning: () => false, dueChecks() {},
+  })
+  await call({ minutes: 15, waiting_for: 'KOT' })
+  await stop()
+  direct('進度呢', { source: 'telegram', from: 'joey', meta: { chat_id: '1', message_id: '12580', user: 'joey' } })
+  expect(offers[0]?.content).toContain('進度呢')
+  await start(offers[0])
+  L.mainReplied(null, 12581)
+  expect((await hook('Stop')).block).toContain('open task')
+  await hook('Stop', { phase: 'final' })
+  await start()
+  await stop() // a background turn carrying Joey's prior work did not interrupt
+})
+
 test('WO-S10 an idle main takes each Call, page and now handoff without picking up the held batch', async () => {
   const { call, stop, start, hand, offers, hook } = await setup()
   await call({ until: '01:00', waiting_for: 'KOT' })
   await stop()
   direct('held-letter', { line: 'mail' })
   direct('held-feed', { line: 'feed' })
-  direct('held-notice', { item_kind: 'peer_call', no_reply: true })
+  direct('held-notice', { no_reply: true })
   direct('held-board', { item_kind: 'board', line: 'call' })
   direct('held-alert-mail', { from: 'alert-dispatcher', line: 'mail', item_kind: 'alert' })
   direct('held-alert-feed', { line: 'feed', item_kind: 'alert', klass: 'critical' })

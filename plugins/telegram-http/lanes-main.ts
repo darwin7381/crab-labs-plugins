@@ -21,7 +21,7 @@
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
 import { COUNTDOWN_MAX_MINUTES, countdownEnabled, type Countdown } from './lanes-countdown.ts'
-import { alertKinds, callKinds, canWait, idleDelay, personOrHalt, renderGroups, sameMatter, waitForStop, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
+import { alertKinds, callKinds, canWait, deadlineWindowStart, idleDelay, personOrHalt, renderGroups, sameMatter, waitForStop, waitLimit, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Journal, Row } from './lanes-state.ts'
@@ -481,6 +481,23 @@ export function createMain(E: MainEnv) {
   // including after a session switch. The timeout only nudges the usual delivery pump.
   let alarm: Row | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
+  let timerAt = Infinity
+  // Reuse the handoff's original clock. Mail can enter the one-hour window
+  // after it was queued, including while the main is idle.
+  function countdownLimit(r: Row, event = r.event && J().get('event', r.event)): number {
+    let deadline = r.attention?.deadline ?? Infinity
+    const readBy = event?.mail_read_by ?? event?.body_deadline?.at
+    if (readBy) {
+      const at = Date.parse(readBy)
+      if (at < deadline) deadline = at
+    }
+    for (const ref of r.onsen_items ?? []) {
+      if (ref.kind !== 'mail' || !ref.deadline) continue
+      const at = Date.parse(ref.deadline)
+      if (at < deadline) deadline = at
+    }
+    return Math.min(waitLimit(r.attention), deadlineWindowStart(deadline), r.wake_at ?? Infinity)
+  }
   function armCountdown(row?: Row): void {
     if (timer) clearTimeout(timer)
     alarm = row
@@ -488,11 +505,20 @@ export function createMain(E: MainEnv) {
     // A journal written before the cap changed can still have a longer wait.
     const limit = row.countdown.start + COUNTDOWN_MAX_MINUTES * 60_000
     if (row.countdown.until > limit) J().write('msg', row.id, 'queued', { countdown: { ...row.countdown, until: limit } })
-    const delay = row.countdown.until - Date.now()
-    if (delay > 0) {
-      timer = setTimeout(() => void pump('own'), delay)
-      timer.unref()
+    const now = Date.now()
+    timerAt = row.countdown.until
+    if (timerAt <= now) return
+    for (const r of items(r => r.state === 'queued' && r !== row)) {
+      const at = countdownLimit(r)
+      if (at > now && at < timerAt) timerAt = at
     }
+    // An item's release leaves the alarm queued. Arm the next boundary
+    // before pumping so a busy or unavailable main cannot lose the wake.
+    timer = setTimeout(() => {
+      armCountdown(alarm)
+      void pump('own')
+    }, Math.max(0, timerAt - Date.now()))
+    timer.unref()
   }
   function countdown(now = Date.now()): Countdown | undefined {
     return alarm?.state === 'queued' && alarm.countdown.until > now ? alarm.countdown : undefined
@@ -507,7 +533,7 @@ export function createMain(E: MainEnv) {
     void pump('own')
     return true
   }
-  function interruptsCountdown(r: Row): boolean {
+  function interruptsCountdown(r: Row, now = Date.now()): boolean {
     const meta = metaOf(r.notif)
     const event = r.event && J().get('event', r.event)
     const person = (kind: unknown) => kind === 'guest' || kind === 'human'
@@ -519,6 +545,8 @@ export function createMain(E: MainEnv) {
         || [...kinds, r.source_kind].some(k => personOrHalt.has(k) && !(program && k.startsWith('joey')))) return true
     if (event?.express || contentOf(r).includes('【特急】') || event?.text?.includes('【特急】')
         || privateNotices.get(r.event)?.includes('【特急】')) return true
+    if (now >= countdownLimit(r, event)) return true
+    if (kinds.includes('call') || event?.call?.kind === 'peer_call') return true
     if (r.attention) return r.attention.interruptCountdown ?? (r.attention.urgency === 'now')
 
     // The router normalizes page to call. Prefer the actual line and Item over
@@ -526,11 +554,12 @@ export function createMain(E: MainEnv) {
     const line = event?.line ?? meta.line ?? meta.tier
     if (line === 'mail' || line === 'feed' || kinds.includes('mail') || kinds.includes('peer_mail') || kinds.includes('feed')) return false
     if (r.interruptCountdown || kinds.some(k => alertKinds.has(k)) || r.source_kind === 'alert') return true
-    if (event?.no_reply || meta.no_reply === 'true' || kinds.includes('board') || r.source_kind === 'board') return false
-    return line === 'call' || line === 'page' || kinds.some(k => callKinds.has(k))
-      || (!event?.item_kind && !refs.length && !program && callKinds.has(r.source_kind))
+    if (kinds.includes('board') || r.source_kind === 'board') return false
+    if (line === 'call' || line === 'page' || kinds.some(k => callKinds.has(k))) return true
+    // no_reply suppresses only the inferred Call of a legacy notice.
+    return !event?.no_reply && meta.no_reply !== 'true' && !event?.item_kind && !refs.length && !program && callKinds.has(r.source_kind)
   }
-  const heldForCountdown = (r: Row, now = Date.now()) => !!countdown(now) && (r === alarm || !interruptsCountdown(r))
+  const heldForCountdown = (r: Row, now = Date.now()) => !!countdown(now) && (r === alarm || !interruptsCountdown(r, now))
   /** queue an item for the main. `target` = only the gen with this session id may take it (a renew brief is for the new main). */
   function enqueue(kind: ItemKind, notif: Notif, o: { via?: Via; event?: string | null; target?: string; fields?: Record<string, unknown>; batched?: boolean } = {}): string {
     const id = newId()
@@ -553,6 +582,7 @@ export function createMain(E: MainEnv) {
     const row = J().get('msg', id)!
     if (row.countdown) armCountdown(row)
     const held = heldForCountdown(row)
+    if (held && row !== alarm && countdownLimit(row) < timerAt) armCountdown(alarm)
     if (held) J().write('wake', id, 'no_wake', { reason: 'countdown: rides the timed wake' })
     else if (kind === 'digest') J().write('wake', id, 'no_wake', { reason: 'information: rides the next delivery' })
     else if (waitForStop(attention)) J().write('wake', id, 'no_wake', { reason: 'handoff waits for Stop, the busy limit or an idle batch' })
@@ -1451,6 +1481,7 @@ export function createMain(E: MainEnv) {
     for (const r of accepted) if (r.onsen_items) receiver?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
     const at = new Date().toISOString()
     for (const r of accepted) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: at,
+      ...(countdown() && { interrupted_countdown: alarm!.id }),
       ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
       ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) })
     for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
@@ -1638,10 +1669,13 @@ export function createMain(E: MainEnv) {
               return { block: '這一輪先不要結束。' + renderPulled(got) }
             }
           }
-          const openWork = !countdown() && E.openWorkStop?.check(session, taskListId(session, b.task_list_id), p, b.stop_hook_active === true)
+          // The setter may stop to wait. A new prompt opened by an interrupt
+          // still owes its own Tasks, even if it has already answered Joey.
+          const t = p ? turnWork(g, p) : null
+          const checkWork = !countdown() || (t && !t.carried && t.items.some(r => r.interrupted_countdown === alarm!.id))
+          const openWork = checkWork && E.openWorkStop?.check(session, taskListId(session, b.task_list_id), p, b.stop_hook_active === true)
           // A hook without a prompt ID still identifies the main's Tasks. Only a named turn can bind or finish deliveries.
-          if (!p) return openWork ? { block: openWork } : {}
-          const t = turnWork(g, p)
+          if (!t) return openWork ? { block: openWork } : {}
           // 002q (M3), 002w (B): the main's turn may not end silently while it still owes what the turn works on, the rule the lane stop applies to a
           // lane: a Joey line, a peer's answer, a scheduler receipt, handed to it or open on what it owns. Code, no model, before the aids; over turnWork
           // (a turn that took in nothing is asked about the work it carries on). One hold per turn (owed_hold on the gen), naming each: the next Stop of
@@ -1927,7 +1961,7 @@ export function createMain(E: MainEnv) {
     `主線疑似卡死：交給它的訊息 ${mins} 分鐘沒有被接手（行程還活著，但沒有開始新的回合）。${menu ?? ''}有 ${queued} 則訊息等它，${again ? '我再交給它一次' : '已經再交給它一次，還是沒有被接手'}。`
   // A deliberate wait is not a failed delivery. Start the silence interval at release.
   const queuedForNotice = (r: Row, now: number) => r.state === 'queued' &&
-    !(alarm?.state === 'queued' && now < alarm.countdown.until + MAIN_STUCK_MS && (r === alarm || !interruptsCountdown(r))) &&
+    !(alarm?.state === 'queued' && now < alarm.countdown.until + MAIN_STUCK_MS && (r === alarm || !interruptsCountdown(r, now))) &&
     !waitingForBatch(r, now) && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
   /** The first tick of the following minute sends the combined notice. A delivery within the minute belongs in that notice too. */
   function flushUndelivered(now: number, g: Row | null, m: string | null, canReport: boolean): void {

@@ -15,6 +15,7 @@ export type Handoff = {
 export type WakeCounts = { hour: number; last_10m: number }
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
+export const deadlineWindowStart = (deadline: number) => deadline - HOUR
 export const MERGE_MS = 5 * MINUTE
 // Match the longest idle batch, measured from the original handoff even if
 // the take claim is reassigned or the main is restarted.
@@ -73,11 +74,12 @@ export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = 
   const dates = [origin.deadline, by, ...(origin.deadlines ?? [])].map(value => Date.parse(value ?? ''))
   const deadline = Math.min(...[due, ...dates].filter(Number.isFinite))
   const express = origin.express || text.includes('【特急】')
-  const urgency = express || deadline <= at + HOUR ? 'now' : priority(choice, origin)
+  const urgency = express || deadlineWindowStart(deadline) <= at ? 'now' : priority(choice, origin)
   // Keep normal handoff priority outside a countdown. A routine alert or notice
   // can be promoted by that policy even when its original line must wait here.
   const kind = origin.kind ?? ''
-  const routine = alertKinds.has(kind) ? origin.line === 'mail' || origin.line === 'feed' : origin.noReply
+  const routine = alertKinds.has(kind) ? origin.line === 'mail' || origin.line === 'feed'
+    : origin.noReply && !callKinds.has(kind) && origin.line !== 'call'
   const hold = choice === 'can_wait' && routine && !express && !personOrHalt.has(kind)
   return { at, urgency, interruptCountdown: urgency === 'now' && !hold,
     ...(Number.isFinite(deadline) ? { deadline } : {}),
@@ -86,7 +88,7 @@ export function handoffPlan(args: Record<string, unknown>, origin: Origin, at = 
 }
 
 export function canWait(h?: Handoff, now = Date.now()): boolean {
-  return h?.urgency === 'can_wait' && (h.deadline == null || h.deadline - now > HOUR)
+  return h?.urgency === 'can_wait' && (h.deadline == null || now < deadlineWindowStart(h.deadline))
 }
 
 // Keep the original limit even when a deadline promotes queued work.

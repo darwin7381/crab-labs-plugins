@@ -2400,7 +2400,7 @@ async function takeRouterItems(receiver: NonNullable<typeof itemReceiver>, refs:
   return refs.filter(r => given.has(r.onsen_item_id))
 }
 
-async function routeInbound(ev: InEvent): Promise<InboundDecision> {
+function prepareMailTiming(ev: InEvent): void {
   if (peerMail(ev) && !ev.wake) {
     const timing = ev.mail_timing ??= mailReadTime({ body: ev.text, sent_at: ev.sent_at ?? ev.meta?.ts, sender_tz: ev.sender_tz, deadline: ev.deadline }, Date.now())
     // An Item's own window may already be shorter. A busy main can take it when due.
@@ -2409,6 +2409,10 @@ async function routeInbound(ev: InEvent): Promise<InboundDecision> {
       else if (timing.read_by) ref.deadline = timing.read_by
     }
   }
+}
+
+async function routeInbound(ev: InEvent): Promise<InboundDecision> {
+  prepareMailTiming(ev)
   // A decision call quotes mail, whose numeric id can collide with an unrelated call.
   if (ev.verified && meshCall(ev) && ev.reply_to_id?.startsWith('mail-')) {
     const conversation = ev.refs?.conversation || ev.reply_to_id.slice(5)
@@ -3361,6 +3365,7 @@ export function toMainDirect(ev: InEvent): void {
   if (D?.role !== 'tg' || !main) return
   routeRow({ event: ev.id, source: ev.source, from: ev.from, text: ev.text, rule: 'router-failed', target: 'main', lane: null, thread: null, note: 'the router threw: the event goes to the main' }, ev)
   if (events.get(ev.id)) { asWake({ kind: 'other', rule: 'handoff-router-failed', urgency: 'ordered' }, () => handToMain(ev.id, undefined, `分流器處理這則訊息時出錯，交給主線：${ev.from}：${ev.text}`)); return }   // WO-147
+  prepareMailTiming(ev)
   toMain(ev, { rule: 'router-failed', target: 'main' })
 }
 
@@ -6995,6 +7000,7 @@ const evFields = (ev: InEvent): Record<string, unknown> => ({ ...(ev.onsen_items
   ...(ev.line && { line: ev.line }), ...(ev.item_kind && { item_kind: ev.item_kind }), ...(ev.from_kind && { from_kind: ev.from_kind }),
   ...((ev.ledger_text ?? ev.text)?.includes('【特急】') && { express: true }),
   ...(peerMail(ev) && !ev.wake && ev.btcc_msg_id ? { mail_id: ev.onsen_items?.[0]?.mail_id ?? ev.btcc_msg_id } : {}),
+  ...(ev.mail_timing?.read_by ? { mail_read_by: ev.mail_timing.read_by } : {}),
   ...(ev.mail_timing?.body_deadline ? { body_deadline: ev.mail_timing.body_deadline } : {}),
   ...(ev.call_id && !ev.answers_call ? { call_id: ev.call_id } : {}),
   ...(ev.btcc_msg_id ? { btcc_msg_id: ev.btcc_msg_id } : {}), ...(ev.no_reply ? { no_reply: true } : {}),
