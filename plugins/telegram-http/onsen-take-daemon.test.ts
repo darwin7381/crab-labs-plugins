@@ -2998,6 +2998,25 @@ test('a successful process without lane MCP resumes once, then hands the open It
   expect(readFileSync(join(d.root, 'fixture-prompts.jsonl'), 'utf8').split('\n')[1]).toContain('上一趟車道工具未連線')
 }, 15000)
 
+test('no-reply mail goes to main once after two runs without lane MCP', async () => {
+  const d = await daemon({ LANES_WAKE_DECIDE: 'adam' }, 200, scriptedLane)
+  const row = d.f.add('probe-mail', 'mail', { from: 'eve', payload: { text: 'discovery fixture never connect', line: 'mail', no_reply: true } })
+  const exits = () => d.journal().filter(r => r.rec === 'run' && r.state === 'exited')
+  await waitFor(() => exits().length === 2)
+  expect(exits().map(r => [r.reason, r.exit_code])).toEqual([['no_lane_tools', 0], ['no_lane_tools', 0]])
+  const main = () => d.journal().filter(r => r.rec === 'msg' && r.onsen_items?.some((i: any) => i.onsen_item_id === row.id))
+  await waitFor(() => main().length > 0)
+  expect(main()).toHaveLength(1)
+  expect(main()[0].notif.params.content).toContain('續接後車道工具仍未連線')
+  expect(row.claim).toBeNull()
+  expect(d.log()).not.toMatch(/hand-over .* decideWake said/)
+  const before = d.f.calls.length
+  await d.restart()
+  await waitFor(() => d.f.calls.slice(before).some(c => c.path.endsWith('/observation')))
+  expect(d.f.calls.slice(before).find(c => c.path.endsWith('/observation'))!.body.held_item_ids).toEqual([])
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'reassigned'])
+}, 15000)
+
 test('a high-frequency schedule still owes its take receipt after two runs without lane MCP', async () => {
   const d = await daemon({ LANES_WAKE_DECIDE: 'adam' }, 200, scriptedLane)
   const id = '8612', run = '764'

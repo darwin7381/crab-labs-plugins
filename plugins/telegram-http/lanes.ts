@@ -9391,14 +9391,14 @@ function declineAid(tok: RunTok): string | null {
 // 002w (A): over the run's event set (runEvents): Joey's messages steered into an earlier attempt and those riding in it (`extra`) as well.
 function exitRule(lane: Lane | undefined, it: QItem, reason: string, said: string, gaveUp = false): void {
   // Decide the wake from exactly the events we will hand over. A normal exit
-  // leaves a required Take receipt with the lane. A failed reconnect transfers
-  // it even for a routine schedule with no local obligation.
+  // leaves a required Take receipt with the lane. After tool discovery fails,
+  // even a no-reply mail with no local obligation needs an outcome for its claim.
   const noTools = reason === 'no_lane_tools'
   const pending = runEvents(it).map(ev => ({ ev, open: events.openObs(ev.id),
     missing: ev.onsen_items?.some(r => itemReceiver?.claims.missingReceipt(r.onsen_item_id)) }))
   const owing = pending.filter(({ ev, open, missing }) => {
     if (missing && reason === 'normal') return false
-    return (open.length > 0 || (noTools && missing)) && canHandToMain(ev.onsen_items)
+    return (open.length > 0 || (noTools && ev.onsen_items?.length)) && canHandToMain(ev.onsen_items)
   })
   if (!owing.length) {
     const note = pending.some(x => x.open.length || x.missing) ? 'the run ended; no new hand-over to the main: recorded only'
