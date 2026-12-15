@@ -781,6 +781,18 @@ export class OnsenClient {
     this.cfg.log('warn', `onsen: ${key} ${why}`)
     this.saveScheduled()
   }
+  private async syncChat(messages: [string, Outbound][], force: boolean): Promise<void> {
+    // Lookups can time out in a different order than the sends. Stable ties
+    // retain ledger order, including after a restart.
+    messages.sort(([, a], [, b]) => Date.parse(a.body.sent_at) - Date.parse(b.body.sent_at))
+    let blocked = false
+    for (const [key, m] of messages) {
+      // Backoff holds later sends, but never their five-minute notices.
+      if (blocked && !m.refused) { this.notifyMessage(key, m); continue }
+      await this.syncMessage(key, m, force)
+      if (this.scheduled[key]?.outbound && !m.refused) blocked = true
+    }
+  }
   private async syncMessage(key: string, m: Outbound, force: boolean): Promise<void> {
     const body = m.body
     this.notifyMessage(key, m)
@@ -791,9 +803,8 @@ export class OnsenClient {
     if (!force && Date.now() < m.next) return
     let r: { status: number; json: any } | null = null
     try {
-      if (!body.conversation_id && !body.to) {
-        // The initial timeout preceded the POST. Freeze the destination and
-        // quote on disk before the first potentially ambiguous write.
+      const firstPost = !body.conversation_id && !body.to
+      if (firstPost) {
         const ids = new OnsenIds({ request: this.request.bind(this) })
         const cid = await ids.conversation(m.chat)
         const reply = m.replyTo && await ids.message(m.chat, m.replyTo).catch(() => {
@@ -802,8 +813,17 @@ export class OnsenClient {
         })
         body.conversation_id = cid
         if (reply) body.reply_to_message_id = reply
-        this.saveScheduled()
       }
+      // Only a failed conversation lookup proves there was no POST. After
+      // a possible write, preserve the original text and mark only metadata.
+      const age = Date.now() - Date.parse(body.sent_at)
+      const late = age > 60_000 && body.meta?.delayed_seconds == null
+      if (late) {
+        if (firstPost) body.body = `（延遲送達，原本 ${body.sent_at.slice(11, 16)}Z）${body.body}`
+        body.meta = { ...body.meta, delayed_seconds: Math.floor(age / 1000) }
+      }
+      // Freeze the destination, quote and delay before a response can be lost.
+      if (firstPost || late) this.saveScheduled()
       r = await this.request('POST', '/v1/messages', body, TRY_MS)
     } catch (e) {
       if (e instanceof ConversationError) r = e.response
@@ -879,7 +899,6 @@ export class OnsenClient {
   private async syncScheduled(claim: string, force: boolean): Promise<void> {
     const entry = this.scheduled[claim]
     if (!entry) return
-    if (entry.outbound) return this.syncMessage(claim, entry.outbound, force)
     if (entry.peerNotice || entry.resultNotice) return this.finishResult(claim)
     if (entry.peer) {
       if (force || Date.now() >= (this.scheduledRetry.get(claim) ?? 0)) await this.syncPeerResult(claim, entry.peer)
@@ -1527,22 +1546,34 @@ export class OnsenClient {
       this.deferredLegacy.clear()
     }
     const jobs = new Map<string, Promise<void>>()
+    const start = (key: string, sync: () => Promise<void>) => {
+      if (jobs.has(key)) return
+      let flight = this.scheduledFlights.get(key)
+      if (!flight) {
+        flight = sync()
+          .catch(e => this.cfg.log('error', 'onsen: could not sync result: ' + errText(e)))
+          .finally(() => this.scheduledFlights.delete(key))
+        this.scheduledFlights.set(key, flight)
+      }
+      jobs.set(key, flight)
+    }
     const startPending = () => {
+      const chats = new Map<string, [string, Outbound][]>()
       for (const [key, entry] of Object.entries(this.scheduled)) {
-        if (!(entry.outbound || entry.peer || entry.peerNotice || entry.resultNotice || enabled && (entry.receipt || entry.completion)) || jobs.has(key)) continue
+        if (entry.outbound) {
+          const { chat } = entry.outbound
+          if (!chats.has(chat)) chats.set(chat, [])
+          chats.get(chat)!.push([key, entry.outbound])
+          continue
+        }
+        if (!(entry.peer || entry.peerNotice || entry.resultNotice || enabled && (entry.receipt || entry.completion))) continue
         if (entry.archived && !entry.completion) {
           this.closeMissingClaim(entry)
           if (!entry.completion) continue
         }
-        let flight = this.scheduledFlights.get(key)
-        if (!flight) {
-          flight = this.syncScheduled(key, force)
-            .catch(e => this.cfg.log('error', 'onsen: could not sync result: ' + errText(e)))
-            .finally(() => this.scheduledFlights.delete(key))
-          this.scheduledFlights.set(key, flight)
-        }
-        jobs.set(key, flight)
+        start(key, () => this.syncScheduled(key, force))
       }
+      for (const [chat, messages] of chats) start('chat:' + chat, () => this.syncChat(messages, force))
     }
     const fifo = enabled ? this.syncFifo(force) : Promise.resolve()
     startPending()

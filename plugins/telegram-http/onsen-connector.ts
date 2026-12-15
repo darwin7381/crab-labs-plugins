@@ -170,7 +170,7 @@ export class OnsenIds {
 }
 
 export type MessageBody = { kind: string; idem_key: string; sender: string; sent_at: string; body: string; conversation_id?: string; to?: string
-  reply_to_message_id?: string; thread?: string; turn_id?: string; urgency?: string; meta?: { silent: boolean }
+  reply_to_message_id?: string; thread?: string; turn_id?: string; urgency?: string; meta?: { silent?: boolean; delayed_seconds?: number }
   attachment_file_ids?: string[]; attachments?: SayAsk['attachments'] }
 export type PendingMessage = { body: MessageBody; chat: string; session?: string | null; replyTo?: string | null }
 function timedOut(error: unknown): boolean {
@@ -199,6 +199,7 @@ export class ConnectorSay {
   private sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
   async say(a: SayAsk): Promise<Said> {
+    const sent_at = new Date().toISOString() // original order, before any asynchronous lookup
     const to = MEMBER_CHAT.exec(String(a.chat))?.[1]
     let cid = ''
     try { if (!to) cid = await this.o.ids.conversation(a.chat) }
@@ -210,7 +211,7 @@ export class ConnectorSay {
     }
     const body: MessageBody = { ...(to ? { to } : cid ? { conversation_id: cid } : {}),
       idem_key: a.idemKey ?? `c:${this.o.agent}:${to ? `to-${to}` : cid || a.chat}:out:${randomUUID()}`, sender: a.sender, body: a.text,
-      kind: a.kind ?? 'text', sent_at: new Date().toISOString(), ...(reply != null ? { reply_to_message_id: reply } : {}),
+      kind: a.kind ?? 'text', sent_at, ...(reply != null ? { reply_to_message_id: reply } : {}),
       ...(a.thread ? { thread: String(a.thread) } : {}), ...(a.silent ? { urgency: 'silent', meta: { silent: true } } : {}),
       ...(a.turn_id ? { turn_id: String(a.turn_id).slice(0, 120) } : {}),
       ...(a.fileIds?.length ? { attachment_file_ids: a.fileIds } : {}), ...(a.attachments?.length ? { attachments: a.attachments } : {}) }
