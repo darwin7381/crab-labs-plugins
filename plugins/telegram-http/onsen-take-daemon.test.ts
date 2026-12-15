@@ -2998,6 +2998,19 @@ test('a successful process without lane MCP resumes once, then hands the open It
   expect(readFileSync(join(d.root, 'fixture-prompts.jsonl'), 'utf8').split('\n')[1]).toContain('上一趟車道工具未連線')
 }, 15000)
 
+test('a high-frequency schedule still owes its take receipt after two runs without lane MCP', async () => {
+  const d = await daemon({}, 200, scriptedLane)
+  const id = '8612', run = '764'
+  d.f.scheduleCalls.set(id, { id, run, result: null })
+  const row = d.f.add('no-tools-schedule', 'schedule', { from: 'scheduler', call_id: id, refs: [{ kind: 'run', value: run }],
+    payload: { text: '[scheduled][check][run:764] discovery fixture never connect', line: 'call', run_id: run, frequency: 'high' } })
+  const reports = () => d.f.history.filter(h => h.item_id === row.id)
+  await waitFor(() => reports().some(h => h.body.outcome === 'reassigned'), 10000)
+  expect(reports().map(h => h.body.outcome)).toEqual(['in_session', 'reassigned'])
+  expect(reports()[1]!.body.note).toContain('續接後車道工具仍未連線')
+  expect(d.f.scheduleCalls.get(id)!.result).toBeNull()
+}, 15000)
+
 for (const scenario of ['init only', 'recover on resume', 'late list']) test('lane discovery succeeds on resume after ' + scenario, async () => {
   const d = await daemon({}, 200, scriptedLane)
   writeFileSync(join(d.root, 'release-lane'), '')

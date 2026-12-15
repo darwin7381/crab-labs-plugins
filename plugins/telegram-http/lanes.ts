@@ -4925,7 +4925,9 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
     asWake({ kind: 'lane_exit', rule: 'exit-failed', urgency: 'ordered', lane: it.lane }, () => {
       endTask(it, lane, why, e.reached ?? '')
       for (const ev of runEvents(it)) {
-        if (!events.openObs(ev.id).length) continue
+        // Take tracks required receipts on the claim, even for a routine
+        // schedule with no local obligation to send Joey a line.
+        if (!events.openObs(ev.id).length && !ev.onsen_items?.some(r => itemReceiver?.claims.missingReceipt(r.onsen_item_id))) continue
         handToMain(ev.id, lane, `${it.lane} ${why}。${e.reached ?? ''}\n原文：${ev.text}`, undefined, ev.cls ?? ev.trigger)
       }
     })
