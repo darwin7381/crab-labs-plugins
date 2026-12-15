@@ -427,7 +427,7 @@ export function createMain(E: MainEnv) {
   }
   /** An item already refused or interrupted by this wall waits for the clear. A person's own message never waits (personNow). */
   function wallAllows(r: Row, wall: ReturnType<typeof wallDelivery>, probe = false, g = currentGen()): boolean {
-    if (r.cut_by === 'gen_end') return !wall.active
+    if (r.cut_by === 'gen_end' && !accountFailure(r.reason)) return !wall.active
     if (!wall.active || probe) return true
     if (personNow(r, g)) return true
     // A queued refusal from an older journal only carries its stop_failure reason.
@@ -886,8 +886,8 @@ export function createMain(E: MainEnv) {
     const resume = cut && localResume() && g.resume_sent !== cut.at && (probe || !wall.active) && Date.now() >= (cut.retry_at ?? 0)
     // A person's successful turn can end M2's episode while an earlier cut still waits in M1.
     // The keeper timestamps clears to whole seconds, as in statusChanged.
-    const releasedCut = (r: Row) => wall.clear != null && accountFailure(r.cut_by)
-      && wall.clear >= Math.floor(Date.parse(r.cut_at ?? r.ts) / 1000) * 1000
+    const releasedCut = (r: Row) => accountFailure(r.cut_by) && (personNow(r, g)
+      || wall.clear != null && wall.clear >= Math.floor(Date.parse(r.cut_at ?? r.ts) / 1000) * 1000)
     const candidates = () => {
       const ready = items(r => queuedForOffer(r, g) && eligible(r))
       // Keep the existing leads first. A process-cut item rides one, or leads if none can be written.
@@ -1315,8 +1315,9 @@ export function createMain(E: MainEnv) {
    *  (reason stop_failure_cap: neither offered nor pulled) and takes the stuck path (the episode opens; Joey is told once, main-stuck). The gen's next final
    *  Stop (the model answers again) lets the waiting and the parked items go (releaseFailed), a parked one once: failing again it is closed (done, reason
    *  stop_failure_gave_up) and Joey is told which. An item offered and never bound was not in the turn: queued again as before. The gen is idle, as before */
-  function failTurn(g: Row, p: string, failure: FailedTurn): void {
-    const { err, now, parked, closed } = failure
+  function failTurn(g: Row, p: string, err: string): void {
+    const failure: FailedTurn = { err, now: Date.now(), parked: [], closed: [] }
+    const { now, parked, closed } = failure
     const rs = unsettled(g, p)
     const held: Row[] = []
     for (const r of unfinished(g, rs)) {
@@ -1337,13 +1338,12 @@ export function createMain(E: MainEnv) {
     E.log('info', `lanes: main gen ${g.id}: turn ${p || '(none)'} ended in StopFailure ${err}: ${itemCount(waiting)} item(s) wait ${Math.round(backoff(err, 0) / 1000)} s or the next good turn, ${itemCount(parked)} parked at the cap (${MAIN_FAIL_MAX}), ${itemCount(closed)} closed, ${itemCount(held)} held with interrupted work`)
     reportFailures(g, failure)
   }
-  // A quota refusal waits for the wall to clear instead of a time-based backoff.
-  function retryFailure(r: Row, failure: FailedTurn, wall?: Record<string, unknown>): void {
+  function retryFailure(r: Row, failure: FailedTurn): void {
     const { err, now, parked, closed } = failure
     const fails = Number(r.fails ?? 0) + 1
-    const back = { gen: null, prompt_id: null, via_pull: null, ...wall, fails }
+    const back = { gen: null, prompt_id: null, via_pull: null, fails }
     if (fails < MAIN_FAIL_MAX) {
-      J().write('msg', r.id, 'queued', { ...back, reason: `stop_failure:${err}`, fail_retry_at: wall ? null : now + backoff(err, fails - 1) })
+      J().write('msg', r.id, 'queued', { ...back, reason: `stop_failure:${err}`, fail_retry_at: now + backoff(err, fails - 1) })
     } else if (!r.fail_released) {
       J().write('msg', r.id, 'queued', { ...back, reason: 'stop_failure_cap', fail_retry_at: null })
       parked.push(r)
@@ -1580,7 +1580,10 @@ export function createMain(E: MainEnv) {
     if (b.sub && g.state !== 'in_turn') return {}
     lastEventAt.set(g.id, Date.now())
     idleSince = null
-    if (stuck && !stuck.undelivered && stuck.gen === g.id) { stuck = null; tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck') }
+    if (stuck && !stuck.undelivered && stuck.gen === g.id) {
+      stuck = null
+      if (ev !== 'StopFailure' || !ACCOUNT_WALL.has(String(b.error))) tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck')
+    }
     if (b.sub) return {}                                                    // in an open turn: a sign of life (and the all-clear), nothing else
     if (b.prompt_id) { if (seenPrompts.size > 2000) seenPrompts.clear(); seenPrompts.add(String(b.prompt_id)) }   // 1.59.38: this daemon watched this turn run
     const cursor = cursors.get(g) ?? startCursor(g, g.interrupted_uuid)
@@ -1750,9 +1753,7 @@ export function createMain(E: MainEnv) {
         if (p) beginTurn(g, p, undefined, 'StopFailure')
         openTools.delete(g.id)
         const err = String(b.error ?? 'unknown')
-        // Only retries of interrupted work share the failure cap across both paths.
-        const failure: FailedTurn = { err, now: Date.now(), parked: [], closed: [] }
-        if (!ACCOUNT_WALL.has(err)) { if (p) outputs.delete(p); failTurn(g, p, failure); return {} }
+        if (!ACCOUNT_WALL.has(err)) { if (p) outputs.delete(p); failTurn(g, p, err); return {} }
         const reason = `stop_failure:${err}`
         const back = unsettled(g, p)
         const wall = E.usageWall?.(Date.parse(String(g.wall_since ?? '')) || 0)
@@ -1773,8 +1774,8 @@ export function createMain(E: MainEnv) {
           const refused = r.state === 'bound' && r.kind === 'joey' && !hasOutput(output)
           if (refused) E.blocked?.(r, wall?.resets_at ?? null)
           const fields = { waited: 'wall', wall_gen: g.id, ...(refused ? { wall_blocked: p || r.id } : {}) }
-          if (retry) retryFailure(r, failure, fields)
-          else J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, ...fields })
+          // A wall refused this process, even on a retry. Preserve the non-account failure count.
+          J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, fail_retry_at: null, ...fields })
         }
         try { E.wallCut?.(back.filter(r => r.reason !== 'answered_before_cut')) } catch (e) { E.log('warn', `lanes-main: wallCut: ${e}`) }   // 1.59.37: before settleBatch can meet the batch these items carried
         if (p) outputs.delete(p)
@@ -1783,7 +1784,6 @@ export function createMain(E: MainEnv) {
         setTurn(cur, 'walled', { kind: err, error: err, prompt_id: null, tool_open: null, stopped_prompt: null, wall_since: cur.wall_since ?? new Date().toISOString(), wall_refused_at: Date.now(), wall_clear_at: null,
           ...(refusedProbe ? { uw_clear_used: Math.max(Number(cur.uw_clear_used ?? 0), wall?.clearedMs ?? 0) } : {}),
           cut_turn: bareCut(cur, back, err) })
-        reportFailures(cur, failure)
         if (refusedProbe) await restartForReport(cur, 'usage_limit_probe')
         if (first) tellJoey(`主線${WALL_WORD[err] ?? '模型無法使用'}（原文：${String(b.reason ?? err).slice(0, 200)}）。你打給它的訊息照樣直接送進去，不會被扣；被拒絕的那幾則標成未讀，它一重開或一能用就再送，恢復時我會告訴你。主線要等額度重置、換帳號或換模型才會再動。車道照常處理警報與同事的事。`, 'main-wall-up')
         return {}

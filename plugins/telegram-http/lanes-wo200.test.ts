@@ -904,7 +904,8 @@ test('WO-S1: a tool call before a process cut does not settle a failed retry', a
   expect(d.notices).toEqual([])
 })
 
-test.each(['server_error', 'rate_limit'])('WO-S1: repeated %s with tool output reaches the cap and tells Joey after the final retry', async error => {
+test('WO-S1: repeated server errors with tool output reach the cap and tell Joey after the final retry', async () => {
+  const error = 'server_error'
   const d = liveMain(), id = d.add('joey', '100')
   const notices: string[] = []
   d.env.tellJoey = (text, rule) => { if (rule === 'main-cut') notices.push(text) }
@@ -958,4 +959,29 @@ test('WO-S1: upgrade retires only cuts with an explicit answer, preserving unkno
   d.wall.clearedMs = Date.now()
   await main.pump()
   expect(d.offers.flat().sort()).toEqual(['fresh', 'held', 'mesh', 'old', 'react'])
+})
+
+test('TG 9392: three walled processes cannot park interrupted work or trigger stuck notices', async () => {
+  const d = liveMain(), id = d.add('joey', '9392')
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'work', { dids: [id] })
+  await d.hook('PreToolUse', 'work', { tool_name: 'Read' })
+  await d.hook('SessionEnd', '')
+  for (const pid of [124, 125, 126, 127]) {
+    await d.hook('SessionStart', '', { pid })
+    await d.flush()
+    expect(d.journal.get('msg', id)).toMatchObject({ state: 'offered', gen: String(pid) })
+    const p = 'turn-' + pid
+    await d.hook('UserPromptSubmit', p, { pid, dids: [id] })
+    if (pid === 127) {
+      await d.hook('Stop', p, { pid, phase: 'final' })
+      break
+    }
+    await d.hook('StopFailure', p, { pid, error: 'rate_limit' })
+    expect(d.journal.get('msg', id)?.state).toBe('queued')
+    await d.hook('SessionEnd', '', { pid })
+  }
+  expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', received: 'stop' })
+  expect(d.journal.get('msg', id)?.fails ?? 0).toBe(0)
+  expect(d.notices).toEqual(['main-wall-up', 'main-wall-down'])
 })
