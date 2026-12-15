@@ -4578,6 +4578,8 @@ export function itemIndex(): Map<string, number> {
 type QItem = { ev: InEvent; lane: string; state: 'queued' | 'leased' | 'done'; attempts: number; priority: number; summary?: string; enqueued: string
   /** the M5 record id of this event's current run; the process and lane run of a leased one */
   rid?: string; pid?: number; run?: string; wallProbe?: boolean; keeperProbe?: number; stuckRestart?: boolean
+  /** The same session and its bound Items get one reconnect attempt. */
+  reconnect?: boolean
   /** after a death the next run waits until then (002f backoff) */
   not_before?: number
   /** 002k: later messages of the same peer that queued for this lane while it was busy; handled in the same run */
@@ -4641,6 +4643,9 @@ function checkLaneStalls(now = Date.now()): void {
   }
 }
 type RunTok = { runId: string; lane: string; evId: string; closers: string[]; critical: boolean; trigger: string; cls: string; commitments?: number
+  mcpInitialized?: boolean
+  toolsListed?: boolean
+  toolCalled?: boolean
   /** lanes-golive (C2): how many mails this mail-lane run opened (an opened mail owes Joey the run's one line) */
   mailOpened?: number
   /** 1.36.1: this mail-lane run was told once to open the mail before handing it over */
@@ -4701,7 +4706,7 @@ function receiptRefusedCount(tok: RunTok | undefined, why: 'missing_steps' | 'no
 }
 // ------------------------------------------------------------------ M5: the run record
 // One record per lane run: queued → leased → running(pid) → exited(reason). reason: normal | cap_turns | cap_usd | budget | wall:<kind> | died |
-// timeout (and merged / dropped / closed for a queued run that never started: coalesced into another run, its thread stopped, its lane closed).
+// timeout | no_lane_tools (and merged / dropped / closed for a queued run that never started: coalesced into another run, its thread stopped, its lane closed).
 // The reason comes from the run's result JSON (terminal_reason, subtype, api_error_status) and its exit code (exitReason), never from error text.
 // Busy is "has a queued, leased or running record"; the journal is the queue (no queue files): at boot a run left leased or running has died
 // with the daemon (002k G11: it gets its exit row), and its event is run again.
@@ -4716,7 +4721,7 @@ function queueRun(it: QItem): void {
   it.state = 'queued'; it.pid = undefined
   queue.set(it.ev.id, it)
   runRec(it, 'queued', { ev: lightEv(it.ev), priority: it.priority, summary: it.summary ?? null, enqueued: it.enqueued, extra: it.extra?.map(lightEv) ?? null,
-    deaths: it.deaths ?? null, not_before: it.not_before ?? null, steered: it.steered?.map(lightEv) ?? null })
+    ...(it.reconnect && { reconnect: true }), deaths: it.deaths ?? null, not_before: it.not_before ?? null, steered: it.steered?.map(lightEv) ?? null })
 }
 /** 002w (A): the run's event set: its event, the messages riding in it (`extra`: a peer's coalesced messages, alert repeats, Joey's messages a run never
  *  reached) and every Joey message steered into a run of it (`steered`, kept over re-runs). The lane stop, the exit rule, the re-run decision and the
@@ -4829,7 +4834,7 @@ function restoreRuns(): void {
     if (!r.ev) continue
     const it: QItem = { ev: r.ev, lane: String(r.lane), state: 'queued', attempts: r.state === 'queued' ? Number(r.attempt) - 1 : Number(r.attempt), priority: Number(r.priority ?? 5),
       summary: r.summary ?? undefined, enqueued: String(r.enqueued ?? r.created), rid: r.id, ...(r.extra ? { extra: r.extra } : {}), ...(r.deaths ? { deaths: r.deaths } : {}),
-      ...(r.steered ? { steered: r.steered } : {}), stuckRestart: r.stuck_restart === true }
+      ...(r.steered ? { steered: r.steered } : {}), reconnect: r.reconnect === true, stuckRestart: r.stuck_restart === true }
     if (r.state === 'queued') {
       if (laneById(it.lane)?.status === 'closed' && releaseClosedQueue(it)) continue
       queue.set(it.ev.id, it); continue
@@ -4908,6 +4913,24 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
   const retryable = !!wall || e.reason === 'died' || e.reason === 'timeout' || e.reason === 'restore'
   if (wall) it.attempts = Math.max(0, it.attempts - 1)                      // nothing was tried: not an attempt
   const refs = runEvents(it).flatMap(ev => ev.onsen_items ?? [])
+  if (e.reason === 'no_lane_tools') {
+    // Keep the original claims. Reporting cut/completed here would release them
+    // before the retry or prevent handToMain from reassigning them.
+    if (!it.reconnect && !e.halfDone) {
+      it.reconnect = true
+      queueRun(it)
+      return
+    }
+    const why = e.halfDone ? '車道工具未連線，可能已有操作生效，請先核對再接手' : '續接後車道工具仍未連線，請主線接手'
+    releaseScheduleThread(lane, it)
+    asWake({ kind: 'lane_exit', rule: 'exit-failed', urgency: 'ordered', lane: it.lane }, () => {
+      endTask(it, lane, why, e.reached ?? '')
+      for (const ev of runEvents(it)) {
+        handToMain(ev.id, lane, `${it.lane} ${why}。${e.reached ?? ''}\n原文：${ev.text}`, undefined, ev.cls ?? ev.trigger)
+      }
+    })
+    return
+  }
   const again = !refs.length && retryable && it.attempts < MAX_ATTEMPTS && runAgain(it)
   if (again) {
     if (e.reason === 'died' || e.reason === 'timeout') { it.not_before = Date.now() + RETRY_BACKOFF_MS * it.attempts; setTimeout(pump, RETRY_BACKOFF_MS * it.attempts + 20) }   // 002f backoff
@@ -5606,6 +5629,11 @@ function laneEnv(lane: Lane): Record<string, string> {
   const env: Record<string, string> = { ...userEnv(), HOME: process.env.HOME || homedir() }     // the user's settings env (the login): see writeLaneSettings
   for (const k of keep) if (process.env[k]) env[k] = process.env[k]!
   if (process.env.LANES_TOOL_SEARCH !== '1') env.ENABLE_TOOL_SEARCH = 'false'   // 002k (B1): lane tools are loaded at once (see above)
+  // Each run has a new HTTP server token and may have a different tool set.
+  // Require live discovery even on --resume. Tested with HTTP initialize
+  // delayed 125 s on 2.1.332. https://code.claude.com/docs/en/env-vars
+  env.MCP_DISCOVERY_CACHE = '0'
+  env.MCP_TIMEOUT = '180000'
   env.GENESIS_ACTOR = lane.id
   env.LANES_DIR = LANES_DIR
   env.LANE_ID = lane.id
@@ -6369,7 +6397,7 @@ function startRun(it: QItem, acquired = false): void {
   const th = lane && threadById(lane.thread)
   // WO-131: a mail lane's event is never refused for the budget (that refusal escalated nothing and the reminders after it vanished): a mail lane renewed by
   // its rule, or due for it now (its thread or its last run over a threshold, or the thread over the budget), hands the event to the current mail lane
-  if (lane?.kind === 'mail' && (lane.rotated || (lane.status !== 'closed' && mailRotateWhy(lane)))) {
+  if (!it.reconnect && lane?.kind === 'mail' && (lane.rotated || (lane.status !== 'closed' && mailRotateWhy(lane)))) {
     const why = lane.rotated?.why ?? mailRotateWhy(lane)!
     endRun(it, 'moved', { why: `mail lane renewed: ${why}` })
     moveToMailLane(it, lane, why)
@@ -6384,7 +6412,7 @@ function startRun(it: QItem, acquired = false): void {
     // A waiting incident can already have riders. Keep those waiting while its first real event probes.
     const probeEvent = it.wallProbe && runEvents(it).find(ev => ev.onsen_items?.length)
     const requested = probeEvent ? probeEvent.onsen_items! : refs
-    const binding = !lane || !!th?.stopped || !!th && threadFresh(th) >= THREAD_BUDGET
+    const binding = !!it.reconnect || !lane || !!th?.stopped || !!th && threadFresh(th) >= THREAD_BUDGET
     void receiver.receiveForSession(requested, { binding, lateOutcome: () => closedLaneOutcome(lane), retry: sweepQueue }).then(({ given, gone }) => {
       if (it.state === 'queued' && !sessionBusy(it)) {
         const received = receivedRun(it, given, gone, receiver)
@@ -6448,7 +6476,8 @@ function startRun(it: QItem, acquired = false): void {
   const bc = runBoundary()                                                  // WO-125 (A): this run's boundary card; its length is the digest's reminder (A.4)
   if (bc) S.boundary = { hash: bc.hash, lines: bc.lines, source: bc.source }
   const chat = chatForRun(lane, takeMainChat(it))                           // WO-144: the conversation block fetched for this run (pump); WO-148: a resumed session gets only what is new
-  const prompt = runPrompt(it, lane, cardUpdate, bc, chat)
+  const prompt = (it.reconnect ? '上一趟車道工具未連線。請接續未完成的工作，已做過的操作不要重複。\n' : '')
+    + runPrompt(it, lane, cardUpdate, bc, chat)
   const args = ['-p', prompt, '--model', lm.model, ...sess]
   args.push('--strict-mcp-config', '--mcp-config', mcpCfg,
     '--append-system-prompt-file', laneSystemPromptFile(lane.kind),        // 002l (D15): card + CLAUDE.md context + memory index, one file per kind
@@ -6497,6 +6526,7 @@ function startRun(it: QItem, acquired = false): void {
   const usage = new Map<string, { in: number; out: number; fresh: number }>()
   const tools: RunStep[] = []                                           // 002q (G06): every call of the run with its result (the attempt's record)
   let result = '', sessionSeen = '', buf = ''
+  let discoveryFailed = false
   let resultJson: any = null                                           // M5: the run's own result record; its exit reason is read from it
   let lastText = ''
   let lastModelText = ''
@@ -6522,7 +6552,11 @@ function startRun(it: QItem, acquired = false): void {
       if (!line.trim()) continue
       let j: any; try { j = JSON.parse(line) } catch { continue }
       if (j.type === 'assistant' || j.type === 'user' || j.type === 'tool_progress' || j.type === 'result') liveRun.progressAt = Date.now()
-      if (j.type === 'system' && j.subtype === 'init' && j.session_id) sessionSeen = j.session_id
+      if (j.type === 'system' && j.subtype === 'init') {
+        if (j.session_id) sessionSeen = j.session_id
+        // The daemon can finish a list after the client has already given up.
+        discoveryFailed = Array.isArray(j.mcp_servers) && j.mcp_servers.some((s: any) => s.name === 'lane' && s.status === 'failed')
+      }
       if (j.type === 'assistant' && j.message) {
         const u = j.message.usage ?? {}
         const mid = j.message.id ?? `m${usage.size}`
@@ -6608,6 +6642,10 @@ function startRun(it: QItem, acquired = false): void {
     if (lockSid) { try { if (readFileSync(sidLock(lockSid), 'utf8').trim() === String(child.pid)) rmSync(sidLock(lockSid)) } catch {} }   // 002l (S0 item 2)
     running.delete(lane.id)
     runTokens.delete(token)
+    for (const [sid, session] of laneTransports) if (session.token === token) {
+      laneTransports.delete(sid)
+      void session.transport.close().catch(() => {})
+    }
     try { rmSync(mcpCfg) } catch {}
     const steerLeft = settleSteering(lane)                            // 002k (E18): what it did not hand over is queued below, after the run's own bookkeeping
     settleUsage()                                                     // 002m (L6CEH1): the final numbers of every call of the run
@@ -6638,7 +6676,19 @@ function startRun(it: QItem, acquired = false): void {
       .map(t => t.name.replace('mcp__lane__', ''))
     // PL7 (P21): a run whose lane was closed while it ran ends `closed`, an exit reason like the others: the exit rule below handles it
     const processExit = exitReason({ result: resultJson, code, signal: signal ?? null, timedOut, budget: !!budgetStop })
-    const reason = lane.status === 'closed' ? 'closed' : processExit
+    // The model can finish successfully after every attempted tool returned
+    // "No such tool". Only the daemon's own handler proves a call reached us.
+    // A direct tools/call is also proof for clients that skipped discovery.
+    const mcp = { mcp_initialized: !!tok.mcpInitialized, tools_listed: !!tok.toolsListed }
+    // Port zero is an offline runner with no lane HTTP service. Process
+    // failures before a session starts retain their existing retry policy.
+    const missing = D.httpPort > 0 && (discoveryFailed || !tok.toolsListed) && !tok.toolCalled
+      && !tok.receipt && !tok.handedOver && !it.stuckRestart && !processExit.startsWith('wall:')
+      && (processExit === 'normal' || sessionSeen || it.reconnect)
+      && !runEvents(it).some(ev => ev.onsen_items?.some(receiptedSchedule)
+        || events.obsOf(events.get(ev.id)).some(o => o.kind === 'receipt' && (o.state === 'met' || o.state === 'requested')))
+    const reason = lane.status === 'closed' ? 'closed' : missing ? 'no_lane_tools' : processExit
+    if (reason === 'no_lane_tools') D.log('warn', `lanes: ${runId} ran without its lane tools`)
     // WO-125 (observation points, ticket item 8): per run, what the guard refused (still counting at the end), the steps the receipt marked, the card's length
     const bf = blockFactsOn() ? blockedFacts(tok.blocked) : null
     if (blockFactsOn()) noteBlocked(tok)                                // the run's line in the main's digest carries the final count
@@ -6650,7 +6700,7 @@ function startRun(it: QItem, acquired = false): void {
     const workDone = !!tok.receipt || !!tok.handedOver || closers.some(c => CLOSING.includes(c)) || tok.closers.some(c => CLOSING.includes(c))
     const requeue = reason === 'budget' && lane.kind === 'mail' && !workDone && !it.ev.budget_requeued && !runEvents(it).some(ev => ev.onsen_items?.length)
     appendJsonl('lanes.jsonl', { lane: lane.id, kind: 'exit', run: runId, event: it.ev.id, session_id: lane.session_id,
-      transcript: lane.transcript, exit_code: code, signal, reason, duration_s: Math.round((Date.now() - started) / 100) / 10,
+      transcript: lane.transcript, exit_code: code, signal, reason, ...mcp, duration_s: Math.round((Date.now() - started) / 100) / 10,
       calls: usage.size, tokens_in: tin, tokens_out: tout, tokens_fresh: tfresh, tools: names, closers,
       ...(blockFactsOn() ? { blocked_n: bf?.n ?? 0, blocked_targets: bf?.targets.slice(0, 3) ?? [] } : {}),
       ...(receiptStepsOn() ? { steps_marked: tok.steps?.marked ?? 0, steps_not_done: tok.steps?.notDone ?? 0,
@@ -6673,7 +6723,7 @@ function startRun(it: QItem, acquired = false): void {
     logos('lane.exit', { lane: lane.id, run: runId, event: it.ev.id, session_id: lane.session_id, transcript: lane.transcript,
       exit_code: code, signal, reason, calls: usage.size, tokens_in: tin, tokens_out: tout, closers })
     D.log('info', `lanes: exit ${runId} ${reason} code=${code}${signal ? ' signal=' + signal : ''} calls=${usage.size} in=${tin} out=${tout} closers=${closers.join(',') || '(none)'}`)
-    endRun(it, reason, { exit_code: code, signal: signal ?? null, run: runId, tokens: { in: tin, out: tout, fresh: tfresh, calls: usage.size }, budget: budgetOf(lane.thread) })
+    endRun(it, reason, { ...mcp, exit_code: code, signal: signal ?? null, run: runId, tokens: { in: tin, out: tout, fresh: tfresh, calls: usage.size }, budget: budgetOf(lane.thread) })
     // what the run reached, as each reason records it; what follows is decided in ONE place (runEnded, 002w A)
     // A lane closed during an account refusal can hand its unfinished work straight to the main or synthesis lane.
     // Keep genuine progress in that handoff. The close record and Joey's notice still have the original provider text.
@@ -6723,7 +6773,13 @@ function startRun(it: QItem, acquired = false): void {
       ledger({ lane: lane.id, thread: lane.thread, event: it.ev.id, kind: 'action',
         text: `分身線結果：${result.slice(0, 400) || '(無文字結果)'}`, detail: lane.transcript })
     }
-    runEnded(lane, it, { reason, processExit, said, reached, reachedModel: !!resultJson || usage.size > 0, halfDone: !!lastText || tools.length > 0, wallText: result.slice(0, 200), runId, ...(tok.receipt ? { receipt: { outcome: tok.receipt.outcome } } : {}) })
+    // Failed attempts to call missing tools and a final explanation are safe
+    // to resume. A write or delegated task may already have taken effect.
+    const halfDone = reason === 'no_lane_tools'
+      ? tools.some(t => ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'append_file', 'Agent', 'Task'].includes(t.name) && !t.error) || !!prodChanges.length
+      : !!lastText || tools.length > 0
+    runEnded(lane, it, { reason, processExit, said, reached, reachedModel: !!resultJson || usage.size > 0, halfDone,
+      wallText: result.slice(0, 200), runId, ...(tok.receipt ? { receipt: { outcome: tok.receipt.outcome } } : {}) })
     saveState()
     pump()
   }
@@ -9744,10 +9800,17 @@ function laneBearer(req: IncomingMessage): string | null {
 }
 async function openLaneSession(token: string): Promise<StreamableHTTPServerTransport> {
   const server = new Server({ name: 'lane', version: '1.0.0' }, { capabilities: { tools: {} } })
-  server.setRequestHandler(ListToolsRequestSchema, async () => { const tok = runTokens.get(token); return { tools: laneToolsFor(tok ? laneById(tok.lane)?.kind : undefined, { fanout: !!tok?.fanout }) } })
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const tok = runTokens.get(token)
+    if (!tok) return { tools: [] }
+    const tools = laneToolsFor(laneById(tok.lane)?.kind, { fanout: !!tok.fanout })
+    tok.toolsListed = true
+    return { tools }
+  })
   server.setRequestHandler(CallToolRequestSchema, async req => {
     const tok = runTokens.get(token)
     if (!tok) return { content: [{ type: 'text', text: 'lane run is over' }], isError: true }
+    tok.toolCalled = true
     const name = req.params.name
     try {
       let out = await callLaneTool(tok, name, req.params.arguments ?? {})
@@ -9764,7 +9827,12 @@ async function openLaneSession(token: string): Promise<StreamableHTTPServerTrans
   })
   const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
     sessionIdGenerator: () => randomUUID(),
-    onsessioninitialized: id => { laneTransports.set(id, { transport, token }) },
+    onsessioninitialized: id => {
+      const tok = runTokens.get(token)
+      if (!tok) return
+      tok.mcpInitialized = true
+      laneTransports.set(id, { transport, token })
+    },
   })
   transport.onclose = () => { if (transport.sessionId) laneTransports.delete(transport.sessionId) }
   await server.connect(transport)

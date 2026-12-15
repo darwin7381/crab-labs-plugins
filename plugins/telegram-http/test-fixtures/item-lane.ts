@@ -4,11 +4,21 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 
 const prompt = process.argv[process.argv.indexOf('-p') + 1] ?? ''
-appendFileSync('fixture-prompts.jsonl', JSON.stringify(prompt) + '\n')
+const listOnly = process.argv.includes('--fixture-list-only')
+if (!listOnly) appendFileSync('fixture-prompts.jsonl', JSON.stringify(prompt) + '\n')
+const resumed = process.argv.includes('--resume')
+const session = process.argv[process.argv.indexOf(resumed ? '--resume' : '--session-id') + 1]
+if (prompt.includes('discovery fixture')) {
+  appendFileSync('discovery.jsonl', JSON.stringify({ session, resumed, timeout: process.env.MCP_TIMEOUT, cache: process.env.MCP_DISCOVERY_CACHE }) + '\n')
+  if (prompt.includes('never connect') || !resumed && prompt.includes('recover on resume')) {
+    console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'no tools' }))
+    process.exit(0)
+  }
+}
 const end = Date.now() + 10_000
 let boundary = 1
 if (existsSync('capture-input')) writeFileSync('input', process.argv[process.argv.indexOf('-p') + 1]!)
-while (!existsSync('release-lane') && Date.now() < end) {
+while (!listOnly && !existsSync('release-lane') && Date.now() < end) {
   const file = 'hook-' + boundary
   if (existsSync(file)) {
     const event = readFileSync(file, 'utf8')
@@ -26,6 +36,20 @@ while (!existsSync('release-lane') && Date.now() < end) {
 const client = new Client({ name: 'c1-test-lane', version: '1' }, { capabilities: {} })
 await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + process.env.LANES_HTTP_PORT + '/lane-mcp'),
   { requestInit: { headers: { Authorization: 'Bearer ' + process.env.LANE_RUN_TOKEN } } }))
+if (!resumed && prompt.includes('discovery fixture init only')) {
+  await client.close()
+  process.exit(0)
+}
+await client.listTools()
+if (!resumed && prompt.includes('discovery fixture late list')) {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, mcp_servers: [{ name: 'lane', status: 'failed' }] }))
+  await client.close()
+  process.exit(0)
+}
+if (listOnly) {
+  await client.close()
+  process.exit(0)
+}
 const call = (prompt.includes('C2 scheduled receipt') || prompt.includes('peer receipt'))
   ? { name: 'receipt', arguments: JSON.parse(readFileSync('receipt-input.json', 'utf8')) }
   : prompt.includes('explicit handover')

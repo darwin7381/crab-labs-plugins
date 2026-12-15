@@ -2926,10 +2926,60 @@ test('a real peer hold leaves no M1 or lane reference; release starts a full pee
   expect(d.f.calls.slice(since).some(c => c.query.has('wait') && !c.query.has('changed_after'))).toBe(true)
 }, 12000)
 
+const discoverTools = `"${process.execPath}" --no-env-file --no-install "${join(import.meta.dir, 'test-fixtures', 'item-lane.ts')}" --fixture-list-only || exit 1`
+
+test('an apparent side effect without lane tools goes directly to main for review', async () => {
+  const d = await daemon({}, 200, root => {
+    const bin = join(root, 'side-effect')
+    writeFileSync(bin, `#!/bin/sh
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","id":"edit","input":{}}]}}'
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit","content":"written"}]}}'
+echo '{"type":"result","subtype":"success","is_error":false}'
+`)
+    chmodSync(bin, 0o700)
+    return { LANES_CLAUDE_BIN: bin }
+  })
+  const row = d.f.add('partial', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] verify changes', line: 'call' } })
+  await waitFor(() => d.f.history.some(h => h.item_id === row.id && h.body.outcome === 'reassigned'))
+  expect(d.f.history.find(h => h.item_id === row.id && h.body.outcome === 'reassigned')?.body.note).toContain('可能已有操作生效')
+  expect(d.journal().filter(r => r.rec === 'run' && r.state === 'exited').map(r => r.reason)).toEqual(['no_lane_tools'])
+})
+
+test('a successful process without lane MCP resumes once, then hands the open Item to main', async () => {
+  const d = await daemon({}, 200, scriptedLane)
+  const row = d.f.add('no-tools', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] discovery fixture never connect', line: 'call' } })
+  const reports = () => d.f.history.filter(h => h.item_id === row.id)
+  await waitFor(() => reports().some(h => h.body.outcome === 'reassigned'), 10000)
+  expect(reports().map(h => h.body.outcome)).toEqual(['in_session', 'reassigned'])
+  expect(reports()[1]!.body.note).toContain('續接後車道工具仍未連線')
+  expect(row.state).not.toBe('completed')
+  const exits = d.journal().filter(r => r.rec === 'run' && r.state === 'exited')
+  expect(exits).toHaveLength(2)
+  for (const r of exits) {
+    expect(r).toMatchObject({ reason: 'no_lane_tools', exit_code: 0, mcp_initialized: false, tools_listed: false })
+    expect(d.log()).toContain('lanes: ' + r.run + ' ran without its lane tools')
+  }
+  const runs = readFileSync(join(d.root, 'discovery.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  expect(runs[0].session).toBeTruthy()
+  expect(runs).toEqual([false, true].map(resumed => ({ resumed, session: runs[0].session, timeout: '180000', cache: '0' })))
+  expect(readFileSync(join(d.root, 'fixture-prompts.jsonl'), 'utf8').split('\n')[1]).toContain('上一趟車道工具未連線')
+}, 15000)
+
+for (const scenario of ['init only', 'recover on resume', 'late list']) test('lane discovery succeeds on resume after ' + scenario, async () => {
+  const d = await daemon({}, 200, scriptedLane)
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const row = d.f.add('recovered', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] discovery fixture ' + scenario, line: 'call' } })
+  await waitFor(() => row.state === 'completed', 10000)
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+  expect(d.journal().filter(r => r.rec === 'run' && r.state === 'exited').map(r => [r.reason, r.mcp_initialized, r.tools_listed]))
+    .toEqual([['no_lane_tools', scenario !== 'recover on resume', scenario === 'late list'], ['normal', true, true]])
+}, 15000)
+
 test('a lane lists its open Item once and completes it on a normal exit without an answer', async () => {
   const d = await daemon({}, 200, root => {
     const bin = join(root, 'finish-owing'), hook = join(import.meta.dir, 'lanes-hooks/lane-stop-hook.py')
     writeFileSync(bin, `#!/bin/sh
+${discoverTools}
 echo '{"hook_event_name":"Stop"}' | python3 -B "${hook}" > ./first-stop
 echo '{"hook_event_name":"Stop"}' | python3 -B "${hook}" > ./second-stop
 echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
@@ -3019,6 +3069,7 @@ function wallFixture(root: string, mainModel: string) {
   writeFileSync(join(transcripts, sid + '.jsonl'), JSON.stringify({ type: 'assistant', message: { model: mainModel } }))
   writeFileSync(bin, `#!/bin/sh
 echo run >> ./lane-starts
+${discoverTools}
 if [ -f ./refuse ]; then
   echo '{"type":"result","is_error":true,"terminal_reason":"api_error","api_error_status":429}'
 else

@@ -114,6 +114,7 @@ describe('2 turn_end: outcome and bound, once per turn', () => {
     expect(r.turnEnds().at(-1)).toMatchObject({ client_msg_id: '694', by: 'adam.worker.1', detail: { reason: 'died' }, turn_id: 'adam.worker.1.r3', outcome: 'failed', bound: ['694', '71005'] })
     expect(r.facts0().filter(f => f.state === 'seen').at(-1)).toMatchObject({ client_msg_id: '694', by: 'adam.worker.1', turn_id: 'adam.worker.1.r3' })
     expect(r.ended.at(-1)).toMatchObject({ turn_id: 'adam.worker.1.r3', outcome: 'failed', facts: 1 })
+    expect(runOutcome('no_lane_tools')).toBe('failed')
     expect([runOutcome('normal'), runOutcome('closed'), runOutcome('wall:rate_limit'), runOutcome('timeout'), runOutcome('cap_turns')]).toEqual(['done', 'interrupted', 'failed', 'failed', 'failed'])
   })
   test('lanes off: the transcript\'s turn ends done; bound = the Joey messages and the colleagues\' items it took in', () => {

@@ -197,3 +197,31 @@ test('002n E02: a run cut at --max-turns is classified cap_turns from its result
   expect(L.__main().items(r => r.kind === 'handoff' && r.event === ev.id).length).toBe(1)
   L.__setClaudeBin(OK)
 })
+
+test('pull: code 0 without lane MCP leaves the alert open for main after one resume', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lanes-no-mcp-'))
+  copyFileSync(ROUTER, join(root, 'router.json'))
+  const B = await import('./lanes.ts?m5-no-mcp') as typeof import('./lanes.ts')
+  const before = process.env.LANES_DIR
+  process.env.LANES_DIR = root
+  try {
+    B.__setClaudeBin(OK) // exits 0 with no MCP traffic
+    B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: 17631,
+      log: () => {}, authOk: () => false, registryNames: () => [] } as any)
+    const ev = { id: 'mesh-43013', source: 'mesh', from: 'alert-dispatcher', verified: true, text: '[P2] service delay',
+      meta: {}, notif: { method: '', params: {} } } as const
+    const d = await B.routeEvent(ev)
+    expect(d.target).toBe('lane')
+    expect(await until(() => !B.laneBusy(d.lane!))).toBe(true)
+    const attempts = readFileSync(join(root, 'lanes.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+      .filter(r => r.event === ev.id && r.kind === 'exit')
+    expect(attempts.map(r => [r.exit_code, r.reason, r.closers])).toEqual([[0, 'no_lane_tools', []], [0, 'no_lane_tools', []]])
+    expect(attempts[1].session_id).toBe(attempts[0].session_id)
+    const handed = B.__main().items(r => r.kind === 'handoff' && r.event === ev.id)
+    expect(handed).toHaveLength(1)
+    expect(handed[0].notif.params.content).toContain('續接後車道工具仍未連線')
+  } finally {
+    if (before === undefined) delete process.env.LANES_DIR
+    else process.env.LANES_DIR = before
+  }
+})
