@@ -322,7 +322,7 @@ export class Poller {
     if (m.chat?.type === 'private') a.chatAlive(String(m.chat.id))
     if (m.chat?.type === 'private' && (cmd === 'start' || cmd === 'help')) {
       // the bridge answers these two itself, in a DM, to whoever the daemon answered (no pairing side effects); never written (as the daemon)
-      if (dmCommandGate(a.stateDir, m)) await this.send(String(m.chat.id), cmd === 'start' ? startText(a.name()) : helpText(a.name()))
+      if (dmCommandGate(a.stateDir, m)) await this.send(String(m.chat.id), cmd === 'start' ? startText(a.displayName || a.member) : helpText(a.displayName || a.member))
       e.done = true; return
     }
     const g = gate(a.stateDir, m)
