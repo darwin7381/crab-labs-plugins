@@ -133,7 +133,7 @@ test('WO-S1 a successful peer answer finishes the only item without waking the n
   await hook('SessionEnd')
 })
 
-test('WO-S1 rate_limit after 🫡 and 收到，開工 re-delivers Joey’s instruction with the interrupted-work notice', async () => {
+test.each(['rate_limit', 'server_error'])('WO-S1 after 🫡 and 收到，開工 a retry that hits %s still owes Joey a result', async error => {
   await hook('SessionStart', '', { source: 'startup' })
   const id = add({ chat_id: '1', message_id: '401' }, '把 X 部署完回報')
   await hook('UserPromptSubmit', 'deploy', { dids: [id] })
@@ -149,7 +149,18 @@ test('WO-S1 rate_limit after 🫡 and 收到，開工 re-delivers Joey’s instr
   expect(offers[0].content).toContain('做到一半被打斷了')
   expect(offers[0].content).toContain('把 X 部署完回報')
   await hook('UserPromptSubmit', 'resume', { dids: [id] })
-  await hook('Stop', 'resume', { phase: 'final' })
+  await hook('StopFailure', 'resume', { error })
+  expect(J.get('msg', id)).toMatchObject({ state: 'queued', fails: 1, output_by: 'hook:PreToolUse' })
+  expect(L.__events().get(J.get('msg', id)!.event)?.state).toBe('open')
+  if (error === 'rate_limit') M.statusChanged(Date.now())
+  else J.write('msg', id, 'queued', { fail_retry_at: Date.now() - 1 })
+  await Bun.sleep(0)
+  await M.pump()
+  expect(offers.map(n => n.meta.did)).toEqual([id, id])
+  await hook('UserPromptSubmit', 'finish', { dids: [id] })
+  L.mainReplied(null, 403, 401, '部署完了，版本 1.59.57，健康檢查 200', '1')
+  await hook('StopFailure', 'finish', { error: 'server_error' })
+  expect(J.get('msg', id)).toMatchObject({ state: 'done', reason: 'answered_before_cut', handled_by: 'reply' })
   await hook('SessionEnd')
   offers.length = 0
 })

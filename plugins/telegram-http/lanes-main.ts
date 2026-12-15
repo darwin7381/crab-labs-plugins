@@ -318,12 +318,8 @@ export function createMain(E: MainEnv) {
     const since = Date.now() - 3600_000
     for (const r of J().scan('msg', 'wakes')) for (const t of r.handoff_wakes) if (t > since) wakeTimes.push(t)
     const live = J().pending('main')
-    // A pre-p1 wall requeued even answered riders, overwriting 'interrupted' with stop_failure.
-    // Retire those and any remaining process/session holds before the first pump.
-    for (const r of items(r => r.state === 'queued' && r.handled_by !== false && answeredBeforeCut(r)
-      && (r.cut_by === 'gen_end' || r.cut_by === 'session_start' || r.cuts || r.wall_blocked || accountFailure(r.reason)))) {
-      closeAnswered(r)
-    }
+    // Older journals may have only output_by, or a reaction. Neither proves a reply.
+    for (const r of items(r => r.state === 'queued' && !r.onsen_items && !!r.cut_at && !!answerReceipt(r))) closeAnswered(r)
     // Retire the old local offer before a fresh Core claim can enter the queue.
     const receiver = E.itemReceiver?.()
     if (receiver) for (const g of live) unfinished(g, unsettled(g).filter(r => r.onsen_items))
@@ -1168,10 +1164,12 @@ export function createMain(E: MainEnv) {
     if (prompt) for (const r of unfinished(g, unsettled(g, prompt))) endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')
     return prompt ? requeue(r => r.gen === g.id && r.prompt_id === prompt, 'interrupted', { cut_at: new Date().toISOString(), cut_by: null }) : []
   }
-  // WO-S1: an older daemon could persist a reaction as a receipt. Leave it
-  // eligible for retry even when the cut happens after a daemon reload.
+  // WO-S1: an older daemon could persist a reaction as a receipt.
+  function answerReceipt(r: Row): string | false {
+    return typeof r.handled_by === 'string' && r.handled_by && r.handled_by !== 'react' ? r.handled_by : false
+  }
   function unfinished(g: Row, rs: Row[]): Row[] {
-    const answered = rs.filter(r => r.state === 'bound' && r.handled_by && r.handled_by !== 'react')
+    const answered = rs.filter(r => r.state === 'bound' && answerReceipt(r))
     if (!answered.length) return rs
     const prior = g.answered_cut
     setMain(g, g.state as MainPhase, { answered_cut: {
@@ -1194,14 +1192,14 @@ export function createMain(E: MainEnv) {
     const line = firstWords(contentOf(r).split(/[\r\n]/, 1)[0]).replaceAll('<', '＜').replaceAll('>', '＞')
     return `${label}「${line}」`
   }
-  /** Mark new holds as unfinished so the pre-p1 startup cleanup cannot retire them as answers. */
+  // unfinished closes real answers first. Keep the receipt separate from turn-wide output.
   function holdCut(r: Row, by: string, output: string, cuts?: number): void {
     J().write('msg', r.id, 'queued', { reason: 'interrupted', gen: null, prompt_id: null, via_pull: null,
-      cut_at: new Date().toISOString(), cut_by: by, output_by: output, handled_by: false, cuts })
+      cut_at: new Date().toISOString(), cut_by: by, output_by: output, handled_by: answerReceipt(r), cuts })
   }
-  // Only holdCut writes output_by on a live item. It survives offer/bind and belongs
-  // to an earlier turn, unlike outputOf, which describes the current attempt.
-  function answeredBeforeCut(r: Row): boolean {
+  // The first interruption gets a hold. Further failures count toward the cap
+  // even if each new attempt emits another tool call.
+  function retryingHold(r: Row): boolean {
     return !r.onsen_items && !!r.output_by && !!r.cut_at
   }
   function closeAnswered(r: Row): void {
@@ -1258,7 +1256,7 @@ export function createMain(E: MainEnv) {
   /** gen `g` ends, or its process starts another session that is not a compaction of the running turn, while items `rs` are offered to it or bound to
    *  its turn (no normal end: cases 3 and 4 above):
    *  - offered, never bound: it never reached a turn: queued again (`why`), as before (an item never read cannot be a second copy).
-   *  - bound, known output status: one more delivery (cuts, CUT_REOFFERS), then close with cut_twice. An answered item is held with cut_by;
+   *  - bound, known output status: one more delivery (cuts, CUT_REOFFERS), then close with cut_twice. An item with output is held with cut_by;
    *    one with no output is queued again as before.
    *  - bound and it cannot be told: queued again as before (the failure Chiron prefers: one copy too many, never one lost), and the log says why. */
   function settle(g: Row, rs: Row[], why: string): { back: Row[]; held: Row[]; capped: Row[] } {
@@ -1285,7 +1283,7 @@ export function createMain(E: MainEnv) {
       closeItem(r, { reason: 'cut_twice', cuts, cut_by: why, output_by: output })
       capped.push(r)
     }
-    if (held.length || capped.length) E.log('info', `lanes: ${why} of gen ${g.id}: ${itemCount(held)} item(s) the model had answered held, ${itemCount(capped)} closed after two cuts, ${itemCount(back)} queued again`)
+    if (held.length || capped.length) E.log('info', `lanes: ${why} of gen ${g.id}: ${itemCount(held)} item(s) held with interrupted work, ${itemCount(capped)} closed after two cuts, ${itemCount(back)} queued again`)
     return { back, held, capped }
   }
   // WO-S2: close automatic delivery, but retain the whole batch as one manual task.
@@ -1309,33 +1307,53 @@ export function createMain(E: MainEnv) {
     tellJoey(`${lines.join('\n')}已列入待辦。全文：message("${id}")`,
       'main-cut', [...new Set(told.map(r => String(r.event ?? '')).filter(Boolean))])
   }
+  type FailedTurn = { err: string; now: number; parked: Row[]; closed: Row[] }
   /** WO-201 (point 4, inventory L5): turn `p` of gen `g` ended in a StopFailure that is not an account kind (server_error, an overload, unknown). An item
-   *  the model had already said something about (outputOf) is an interrupted turn's (case 4: holdCut, cut_by stop_failure:<err>). One with nothing after
-   *  it (or it cannot be told): the turn was refused (Chiron's rule 3): offered again, each after a backoff, wallBackoff(err, fails − 1) (for these kinds the main wall's base,
+   *  with output gets one hold (case 4: holdCut, cut_by stop_failure:<err>). A failed retry of that hold, or an item with no known
+   *  output, is offered again after a backoff, wallBackoff(err, fails − 1) (for these kinds the main wall's base,
    *  LANES_WALL_PROBE_MS 300 s; it was the next 5-second pump, no gap and no cap). `fails` counts the failed turns per item; the MAIN_FAIL_MAX-th parks it
    *  (reason stop_failure_cap: neither offered nor pulled) and takes the stuck path (the episode opens; Joey is told once, main-stuck). The gen's next final
    *  Stop (the model answers again) lets the waiting and the parked items go (releaseFailed), a parked one once: failing again it is closed (done, reason
    *  stop_failure_gave_up) and Joey is told which. An item offered and never bound was not in the turn: queued again as before. The gen is idle, as before */
-  function failTurn(g: Row, p: string, err: string): void {
-    const now = Date.now()
+  function failTurn(g: Row, p: string, failure: FailedTurn): void {
+    const { err, now, parked, closed } = failure
     const rs = unsettled(g, p)
-    const parked: Row[] = [], closed: Row[] = [], held: Row[] = []
+    const held: Row[] = []
     for (const r of unfinished(g, rs)) {
       if (endClaim(r, g, 'error')) continue
-      if (r.state === 'bound' && answeredBeforeCut(r)) { closeAnswered(r); continue }
-      const back = { gen: null, prompt_id: null, via_pull: null }
-      if (r.state !== 'bound') { J().write('msg', r.id, 'queued', { reason: `stop_failure:${err}`, ...back }); continue }
-      const out = outputOf(g, r)
-      if (hasOutput(out)) { holdCut(r, `stop_failure:${err}`, outputBy(out)); held.push(r); continue }
-      if (out == null) E.log('info', `lanes: StopFailure ${err} of gen ${g.id}: cannot tell whether the model said anything after item ${r.id}: the refused-turn retry`)
-      const fails = Number(r.fails ?? 0) + 1
-      if (fails < MAIN_FAIL_MAX) J().write('msg', r.id, 'queued', { reason: `stop_failure:${err}`, ...back, fails, fail_retry_at: now + backoff(err, fails - 1) })
-      else if (!r.fail_released) { J().write('msg', r.id, 'queued', { reason: 'stop_failure_cap', ...back, fails, fail_retry_at: null }); parked.push(r) }
-      else { closeItem(r, { reason: 'stop_failure_gave_up', fails, gen: null }); closed.push(r) }
+      if (r.state !== 'bound') {
+        J().write('msg', r.id, 'queued', { reason: `stop_failure:${err}`, gen: null, prompt_id: null, via_pull: null })
+        continue
+      }
+      if (!retryingHold(r)) {
+        const out = outputOf(g, r)
+        if (hasOutput(out)) { holdCut(r, `stop_failure:${err}`, outputBy(out)); held.push(r); continue }
+        if (out == null) E.log('info', `lanes: StopFailure ${err} of gen ${g.id}: cannot tell whether the model said anything after item ${r.id}: the refused-turn retry`)
+      }
+      retryFailure(r, failure)
     }
     setTurn(g, 'idle', { error: err, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: bareCut(g, rs, err, now) })
     const waiting = items(r => r.state === 'queued' && typeof r.reason === 'string' && r.reason === `stop_failure:${err}` && Number(r.fail_retry_at ?? 0) > now)
-    E.log('info', `lanes: main gen ${g.id}: turn ${p || '(none)'} ended in StopFailure ${err}: ${itemCount(waiting)} item(s) wait ${Math.round(backoff(err, 0) / 1000)} s or the next good turn, ${itemCount(parked)} parked at the cap (${MAIN_FAIL_MAX}), ${itemCount(closed)} closed, ${itemCount(held)} the model had answered held as an interrupted turn's`)
+    E.log('info', `lanes: main gen ${g.id}: turn ${p || '(none)'} ended in StopFailure ${err}: ${itemCount(waiting)} item(s) wait ${Math.round(backoff(err, 0) / 1000)} s or the next good turn, ${itemCount(parked)} parked at the cap (${MAIN_FAIL_MAX}), ${itemCount(closed)} closed, ${itemCount(held)} held with interrupted work`)
+    reportFailures(g, failure)
+  }
+  // A quota refusal waits for the wall to clear instead of a time-based backoff.
+  function retryFailure(r: Row, failure: FailedTurn, wall?: Record<string, unknown>): void {
+    const { err, now, parked, closed } = failure
+    const fails = Number(r.fails ?? 0) + 1
+    const back = { gen: null, prompt_id: null, via_pull: null, ...wall, fails }
+    if (fails < MAIN_FAIL_MAX) {
+      J().write('msg', r.id, 'queued', { ...back, reason: `stop_failure:${err}`, fail_retry_at: wall ? null : now + backoff(err, fails - 1) })
+    } else if (!r.fail_released) {
+      J().write('msg', r.id, 'queued', { ...back, reason: 'stop_failure_cap', fail_retry_at: null })
+      parked.push(r)
+    } else {
+      closeItem(r, { reason: 'stop_failure_gave_up', fails, gen: null })
+      closed.push(r)
+    }
+  }
+  function reportFailures(g: Row, failure: FailedTurn): void {
+    const { err, now, parked, closed } = failure
     if (parked.length) {
       const queued = items(r => r.state === 'queued' && owed(r)).length
       const text = `主線疑似卡死：${parked.length} 則訊息交給它 ${MAIN_FAIL_MAX} 次，${MAIN_FAIL_MAX} 次回合都以錯誤結束（${err}），先不再交給它：${parked.filter(r => r.kind !== 'digest').map(r => `「${contentOf(r).replace(/\s+/g, ' ').slice(0, 60)}」`).join('、')}。主線下一次正常結束一個回合，我會再交給它一次。有 ${queued} 則訊息等它。`
@@ -1732,8 +1750,9 @@ export function createMain(E: MainEnv) {
         if (p) beginTurn(g, p, undefined, 'StopFailure')
         openTools.delete(g.id)
         const err = String(b.error ?? 'unknown')
-        // WO-201 (point 4): not a wall: idle; the turn's items are offered again after a backoff, with a cap (failTurn). The account wall below is unchanged
-        if (!ACCOUNT_WALL.has(err)) { if (p) outputs.delete(p); failTurn(g, p, err); return {} }
+        // Only retries of interrupted work share the failure cap across both paths.
+        const failure: FailedTurn = { err, now: Date.now(), parked: [], closed: [] }
+        if (!ACCOUNT_WALL.has(err)) { if (p) outputs.delete(p); failTurn(g, p, failure); return {} }
         const reason = `stop_failure:${err}`
         const back = unsettled(g, p)
         const wall = E.usageWall?.(Date.parse(String(g.wall_since ?? '')) || 0)
@@ -1744,17 +1763,18 @@ export function createMain(E: MainEnv) {
             endClaim(r, g, r.keeper_probe ? 'usage_limit_probe' : 'usage_limit', { retry_after: wall?.resets_at ?? null })
             continue
           }
-          if (r.state === 'bound' && answeredBeforeCut(r)) { closeAnswered(r); continue }
+          const retry = r.state === 'bound' && retryingHold(r)
           const output = r.state === 'bound' && r.kind !== 'digest' ? outputOf(g, r) : null
-          if (hasOutput(output)) {
+          if (!retry && hasOutput(output)) {
             holdCut(r, reason, outputBy(output))
             J().write('msg', r.id, 'queued', { wall_gen: g.id })              // Joey TG 9392: which process refused it (personNow)
             continue
           }
-          const refused = r.state === 'bound' && r.kind === 'joey'
+          const refused = r.state === 'bound' && r.kind === 'joey' && !hasOutput(output)
           if (refused) E.blocked?.(r, wall?.resets_at ?? null)
-          J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, waited: 'wall', wall_gen: g.id,
-            ...(refused ? { wall_blocked: p || r.id } : {}) })
+          const fields = { waited: 'wall', wall_gen: g.id, ...(refused ? { wall_blocked: p || r.id } : {}) }
+          if (retry) retryFailure(r, failure, fields)
+          else J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, ...fields })
         }
         try { E.wallCut?.(back.filter(r => r.reason !== 'answered_before_cut')) } catch (e) { E.log('warn', `lanes-main: wallCut: ${e}`) }   // 1.59.37: before settleBatch can meet the batch these items carried
         if (p) outputs.delete(p)
@@ -1763,6 +1783,7 @@ export function createMain(E: MainEnv) {
         setTurn(cur, 'walled', { kind: err, error: err, prompt_id: null, tool_open: null, stopped_prompt: null, wall_since: cur.wall_since ?? new Date().toISOString(), wall_refused_at: Date.now(), wall_clear_at: null,
           ...(refusedProbe ? { uw_clear_used: Math.max(Number(cur.uw_clear_used ?? 0), wall?.clearedMs ?? 0) } : {}),
           cut_turn: bareCut(cur, back, err) })
+        reportFailures(cur, failure)
         if (refusedProbe) await restartForReport(cur, 'usage_limit_probe')
         if (first) tellJoey(`主線${WALL_WORD[err] ?? '模型無法使用'}（原文：${String(b.reason ?? err).slice(0, 200)}）。你打給它的訊息照樣直接送進去，不會被扣；被拒絕的那幾則標成未讀，它一重開或一能用就再送，恢復時我會告訴你。主線要等額度重置、換帳號或換模型才會再動。車道照常處理警報與同事的事。`, 'main-wall-up')
         return {}

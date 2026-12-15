@@ -3,7 +3,7 @@ import { afterEach, expect, setSystemTime, test } from 'bun:test'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createMain, MAIN_STUCK_MS, type ItemKind, type MainEnv, type MainWall } from './lanes-main.ts'
+import { createMain, MAIN_FAIL_MAX, MAIN_STUCK_MS, type ItemKind, type MainEnv, type MainWall } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
 import { OnsenClient } from './onsen-client.ts'
 import { recipientNote } from './onsen-inbox.ts'
@@ -508,7 +508,7 @@ function liveMain() {
   return d
 }
 
-test('WO-209 an answered process cut waits through a human wall probe, then goes once and closes on a second crash', async () => {
+test('WO-209 a process cut with output waits through a human wall probe, then goes once and closes on a second crash', async () => {
   const d = liveMain()
   const told: string[] = []
   d.env.tellJoey = (text, rule) => { if (rule === 'main-cut') told.push(text) }
@@ -539,14 +539,14 @@ test('WO-209 an answered process cut waits through a human wall probe, then goes
   await d.hook('SessionEnd', '', { pid: 124 })
   expect(d.journal.get('msg', item)).toMatchObject({ state: 'done', reason: 'cut_twice', cuts: 2 })
   expect(told).toHaveLength(1)
-  expect(told[0]).toMatch(/^1 則.*message\("ho-[\w-]+"\)$/)
-  expect(told[0]).not.toContain('半途的工作')
+  expect(told[0]).toMatch(/處理到一半就結束了.*1 則.*「半途的工作」/)
+  expect(told[0]).toEndWith('message("ho-cut-' + item + '")')
   await d.hook('SessionStart', '', { pid: 125 })
   await d.main.tick()
   expect(d.offers).toHaveLength(3)
 })
 
-test('WO-209 an answered item held by 1.59.5 keeps its first cut across upgrade', async () => {
+test('WO-209 an interrupted item held by 1.59.5 keeps its first cut across upgrade', async () => {
   const d = liveMain(), id = 'old-item'
   d.journal.write('msg', id, 'queued', { kind: 'joey', reason: 'interrupted', cut_by: 'gen_end', cut_at: new Date(T - 1).toISOString(),
     output_by: 'transcript', via: 'tg', notif: { method: 'notifications/claude/channel', params: { content: '舊訊息' } } })
@@ -558,7 +558,7 @@ test('WO-209 an answered item held by 1.59.5 keeps its first cut across upgrade'
   expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'cut_twice', cuts: 2 })
 })
 
-test('WO-209 one close notice describes the answered and unanswered items of the same crash', async () => {
+test('WO-209 one close notice groups items from the same crash by whether they had output', async () => {
   const d = liveMain(), told: string[] = []
   d.env.tellJoey = (text, rule) => { if (rule === 'main-cut') told.push(text) }
   d.env.genuineAfter = () => 0
@@ -575,8 +575,11 @@ test('WO-209 one close notice describes the answered and unanswered items of the
   await d.hook('SessionEnd', '')
   for (const id of [first, late]) expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'cut_twice', cuts: 2 })
   expect(told).toHaveLength(1)
-  expect(told[0]).toMatch(/^2 則.*message\("ho-[\w-]+"\)$/)
-  expect(told[0]).not.toMatch(/先到|後到/)
+  expect(told[0]!.split('\n')).toEqual([
+    expect.stringMatching(/處理到一半就結束了.*1 則.*「先到」/),
+    expect.stringMatching(/還沒有任何輸出就結束了.*1 則.*「後到」/),
+  ])
+  expect(told[0]!.match(/message\("ho-[\w-]+"\)/g)).toEqual(['message("ho-cut-' + first + '")'])
 })
 
 test('WO-209 (1,4) a bare turn killed before final Stop gets exactly one line on the next idle stream', async () => {
@@ -776,7 +779,7 @@ test('WO-209 a reused pid and a journal reload inherit the last registration, in
   expect(d.texts).toHaveLength(2)
 })
 
-test.each(['SessionEnd', 'StopFailure'])('WO-209 %s log counts the answered item without its riding digest', async event => {
+test.each(['SessionEnd', 'StopFailure'])('WO-209 %s log counts the interrupted item without its riding digest', async event => {
   const d = liveMain(), logs: string[] = []
   d.env.log = (_level, text) => logs.push(text)
   d.env.info = () => ({ text: 'digest', fields: {} })
@@ -786,7 +789,7 @@ test.each(['SessionEnd', 'StopFailure'])('WO-209 %s log counts the answered item
   expect(d.journal.rows('msg', r => r.state === 'bound')).toHaveLength(2)
   await d.hook('PreToolUse', 'both', { tool_name: 'Read' })
   await d.hook(event, 'both', { error: 'server_error' })
-  expect(logs.find(l => l.includes('the model had answered'))).toMatch(/1 (?:item\(s\) )?the model had answered/)
+  expect(logs.find(l => l.includes('held with interrupted work'))).toMatch(/1 (?:item\(s\) )?held with interrupted work/)
   expect(d.journal.lastMain?.cut_turn).toBeUndefined()
 })
 
@@ -872,6 +875,8 @@ test('TG 9676: a resumed turn hits a wall with 40 answered riders and a fresh me
   await d.flush()
   expect(d.offers.at(-1)).toEqual([fresh, ...old])
   await d.hook('UserPromptSubmit', 'resume', { pid: 124, dids: d.offers.at(-1) })
+  // Only the riders answered during the retry have a delivery receipt.
+  for (const id of old) d.journal.write('msg', id, 'bound', { handled_by: id === old[0] ? 'send_to_agent' : 'reply' })
   await d.hook('StopFailure', 'resume', { pid: 124, error: 'rate_limit' })
   await d.client.syncNow(true)
   expect(d.requests.filter(r => r.method === 'PUT').map(r => r.path)).toEqual(['/v1/messages/12604/receipt'])
@@ -884,7 +889,7 @@ test('TG 9676: a resumed turn hits a wall with 40 answered riders and a fresh me
   expect(d.offers.slice(2)).toEqual([[fresh]])
 })
 
-test('TG 9676: a failed second delivery closes the held item even on a non-account error', async () => {
+test('WO-S1: a tool call before a process cut does not settle a failed retry', async () => {
   const d = liveMain(), id = d.add('joey', '100')
   await d.flush()
   await d.hook('UserPromptSubmit', 'first', { dids: [id] })
@@ -894,11 +899,42 @@ test('TG 9676: a failed second delivery closes the held item even on a non-accou
   await d.flush()
   await d.hook('UserPromptSubmit', 'second', { pid: 124, dids: [id] })
   await d.hook('StopFailure', 'second', { pid: 124, error: 'server_error' })
-  expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'answered_before_cut' })
+  expect(d.journal.get('msg', id)).toMatchObject({ state: 'queued', reason: 'stop_failure:server_error', fails: 1 })
+  expect(d.journal.get('msg', id)?.fail_retry_at).toBeGreaterThan(Date.now())
   expect(d.notices).toEqual([])
 })
 
-test('TG 9676: upgrade retires answered cuts waiting in the old wall queue, preserving unread refusals', async () => {
+test.each(['server_error', 'rate_limit'])('WO-S1: repeated %s with tool output reaches the cap and tells Joey after the final retry', async error => {
+  const d = liveMain(), id = d.add('joey', '100')
+  const notices: string[] = []
+  d.env.tellJoey = (text, rule) => { if (rule === 'main-cut') notices.push(text) }
+  await d.flush()
+  async function attempt(prompt: string, failure: string) {
+    expect(d.journal.get('msg', id)?.state).toBe('offered')
+    await d.hook('UserPromptSubmit', prompt, { dids: [id] })
+    await d.hook('PreToolUse', prompt, { tool_name: 'mcp__telegram__react' })
+    await d.hook('StopFailure', prompt, { error: failure })
+  }
+  await attempt('first', 'rate_limit')
+  for (let i = 1; i <= MAIN_FAIL_MAX; i++) {
+    setSystemTime(Date.now() + 3600_000)
+    d.clear()
+    await d.flush()
+    await attempt('retry-' + i, error)
+    expect(d.journal.get('msg', id)).toMatchObject({ state: 'queued', fails: i })
+  }
+  expect(d.journal.get('msg', id)?.reason).toBe('stop_failure_cap')
+  expect(notices).toBeEmpty()
+  await d.hook('UserPromptSubmit', 'healthy')
+  await d.hook('Stop', 'healthy', { phase: 'final' })
+  await d.flush()
+  await attempt('last', error)
+  expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'stop_failure_gave_up', fails: MAIN_FAIL_MAX + 1 })
+  expect(notices).toHaveLength(1)
+  expect(notices[0]).toContain('message("ho-cut-' + id + '")')
+})
+
+test('WO-S1: upgrade retires only cuts with an explicit answer, preserving unknowns and reactions', async () => {
   const d = daemon()
   const wall = { reason: 'stop_failure:rate_limit', wall_gen: '123', waited: 'wall' }
   const cut = { cut_at: new Date(T - 3600_000).toISOString(), cut_by: 'gen_end', output_by: 'transcript', cuts: 1 }
@@ -908,15 +944,18 @@ test('TG 9676: upgrade retires answered cuts waiting in the old wall queue, pres
   d.journal.write('msg', 'old', 'queued', { ...wall, gen: null, prompt_id: null, wall_blocked: 'resume' })
   d.journal.write('msg', 'mesh', 'queued', { ...msg, kind: 'peer', ...cut, ...wall })
   d.journal.write('msg', 'held', 'queued', { ...msg, ...cut, reason: 'interrupted' })
+  d.journal.write('msg', 'react', 'queued', { ...msg, ...cut, ...wall, handled_by: 'react' })
+  d.journal.write('msg', 'answered', 'queued', { ...msg, ...cut, ...wall, handled_by: 'reply' })
   d.journal.write('msg', 'fresh', 'queued', { ...msg, ...wall, wall_blocked: 'resume' })
   const journal = new Journal(d.journal.path, () => Date.now())
   journal.load()
   const main = createMain({ ...d.env, journal })
   main.initMain()
-  for (const id of ['old', 'mesh', 'held']) expect(journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'answered_before_cut' })
+  expect(journal.get('msg', 'answered')).toMatchObject({ state: 'done', reason: 'answered_before_cut' })
+  for (const id of ['old', 'mesh', 'held', 'react', 'fresh']) expect(journal.get('msg', id)?.state).toBe('queued')
   expect(d.notices).toEqual([])
   d.wall.walled = false
   d.wall.clearedMs = Date.now()
   await main.pump()
-  expect(d.offers).toEqual([['fresh']])
+  expect(d.offers.flat().sort()).toEqual(['fresh', 'held', 'mesh', 'old', 'react'])
 })
