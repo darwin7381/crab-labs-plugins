@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pinLine, statusView } from './agent.ts'
 import { carried, discover, plistEnv, readSettings, readToken, unitEnv } from './agents.ts'
+import { fleetConfigApplied } from '../fleet-config.ts'
 import { FakeOnsen, FakeTelegram, until } from './fakes.ts'
 import { sorryText, START_TEXT } from './inbound.ts'
 import { Drawer } from './outbound.ts'
@@ -87,6 +88,24 @@ describe('which agents', () => {
     settings('ONSEN_BRIDGE=off')
     expect(readSettings({ CRAB_LABS_PLUGINS_ENV: settingsFile }).list).toEqual(new Set())
     expect(readSettings({ CRAB_LABS_PLUGINS_ENV: join(root, 'none') }).list).toEqual(new Set())
+  })
+  test('a key fleet-config copied from the file into process.env at load is the file\'s, not the environment\'s: a later edit of the file counts (Mnemosyne #209950)', () => {
+    const K = 'ONSEN_BRIDGE_STATE_DIRS'
+    const had = process.env[K], hadFile = process.env.CRAB_LABS_PLUGINS_ENV
+    settings('ONSEN_BRIDGE=*\nONSEN_BRIDGE_STATE_DIRS=codex=/lab/state')
+    process.env[K] = 'codex=/lab/state'                 // what fleet-config.ts did when the bridge started
+    fleetConfigApplied.push(K)
+    process.env.CRAB_LABS_PLUGINS_ENV = settingsFile
+    try {
+      settings('ONSEN_BRIDGE=*\nONSEN_BRIDGE_STATE_DIRS=codex=/lab/state,kot-astra=/kot/state')   // the 17:42Z edit
+      expect([...readSettings(process.env, settingsFile).dirs].map(([m]) => m)).toEqual(['codex', 'kot-astra'])
+      // a value the bridge's own environment set still wins
+      expect([...readSettings({ ...process.env, [K]: 'codex=/own/state' }, settingsFile).dirs]).toEqual([['codex', '/own/state']])
+    } finally {
+      fleetConfigApplied.splice(fleetConfigApplied.indexOf(K), 1)
+      if (had === undefined) delete process.env[K]; else process.env[K] = had
+      if (hadFile === undefined) delete process.env.CRAB_LABS_PLUGINS_ENV; else process.env.CRAB_LABS_PLUGINS_ENV = hadFile
+    }
   })
   test('discovery: the installed daemons (not agent-inbox, not a moved manifest); the map first; only the listed', () => {
     const d = discover(home, 'darwin')

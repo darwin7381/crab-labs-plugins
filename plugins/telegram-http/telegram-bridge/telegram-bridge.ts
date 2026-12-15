@@ -244,7 +244,13 @@ export class Bridge {
       this.log('info', `${m}: carried from now on (state dir ${w.stateDir}, found by ${w.source}, bot ${a.botId})`)
       await this.getMe(a)
     }
-    if (JSON.stringify([...this.missing.entries()]) !== before) this.endpointsDirty = true
+    if (JSON.stringify([...this.missing.entries()]) !== before) {
+      this.endpointsDirty = true
+      // a member the settings want and this bridge does not carry was silent here (4 hours on 12-15): each change is one line
+      const was = new Map<string, { why: string }>(JSON.parse(before))
+      for (const [m, x] of this.missing) if (was.get(m)?.why !== x.why) this.log('warn', `${m}: wanted but not carried: ${x.why} (${x.source}, ${x.stateDir})`)
+      for (const m of was.keys()) if (!this.missing.has(m)) this.log('info', `${m}: no longer missing`)
+    }
     // Onsen not answering at start: the members it took from this bridge last time are polled meanwhile
     if (!this.registered) for (const a of this.agents.values()) if (a.accepted && a.username && a.state !== 'conflict') this.ensurePoller(a)
   }

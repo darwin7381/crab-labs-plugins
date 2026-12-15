@@ -1618,8 +1618,9 @@ export class CodexRunner {
     this.changed(j)
     if (!this.cfg.alertTo) return
     try {
-      await this.onsen.req('POST', '/send', { to: this.cfg.alertTo, kind: 'peer_call', dedupe: `codex-undelivered:${this.cfg.agent}:${j.id}`,
+      const sent = await this.onsen.req('POST', '/send', { to: this.cfg.alertTo, kind: 'peer_call', dedupe: `codex-undelivered:${this.cfg.agent}:${j.id}`,
         payload: { text: `${this.cfg.agent} 回給 ${j.caller} 的答案沒有送到（${j.id}，Onsen 訊息 ${dv.mid}，${how}；已經重寫一次）。答案全文在 Mac mini ${join(j.dir ?? '', `last-${j.n}.txt`)}。`, no_reply: true } })
+      if (sent?.status !== 200) this.log('error', `${j.id}: telling ${this.cfg.alertTo} failed: ${sent ? `HTTP ${sent.status}` : 'no credential'}`)
     } catch (e) { this.log('error', `${j.id}: telling ${this.cfg.alertTo} failed: ${e}`) }
   }
   /** WO-235 (2026-12-16): the key of a job's answer. Job numbers (j22…) are per runner, and several runners write into Onsen, so the key

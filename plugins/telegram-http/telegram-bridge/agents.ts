@@ -18,6 +18,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { agentName, isRoamerEnv, roamerMember } from '../onsen-client.ts'
+import { fleetConfigApplied } from '../fleet-config.ts'
 
 export const MEMBER_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 
@@ -49,7 +50,11 @@ export function settingsPath(env: NodeJS.ProcessEnv = process.env): string {
 export function readSettings(env: NodeJS.ProcessEnv = process.env, file = settingsPath(env)): Settings {
   let fileVals: Record<string, string> = {}
   try { fileVals = parseSettings(readFileSync(file, 'utf8')) } catch {}
-  const pick = (k: string): string => (env[k] !== undefined ? env[k]! : fileVals[k] ?? '').trim()
+  // 2026-12-16 (Mnemosyne #209931/#209950): onsen-client.ts pulls in fleet-config.ts, which copies this very file into process.env when it
+  // loads; a key it copied is the file's value at start, not the bridge's own environment, and taking it first hid every later edit of the
+  // file (kot-astra added at 17:42Z was not carried until the 21:57Z restart). Only a key the environment really set wins over the file
+  const ownEnv = (k: string): boolean => env[k] !== undefined && !(env === process.env && fleetConfigApplied.includes(k))
+  const pick = (k: string): string => (ownEnv(k) ? env[k]! : fileVals[k] ?? '').trim()
   const errors: string[] = []
   const raw = pick('ONSEN_BRIDGE')
   let list: Set<string> | '*' = new Set()
