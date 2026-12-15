@@ -115,7 +115,7 @@ async function bootInbox(name: string, env: Record<string, string>, cred: string
   for (const d of [home, ws, stateDir]) mkdirSync(d, { recursive: true })
   if (cred) writeFileSync(join(stateDir, 'mesh-credential'), cred + '\n')
   const port = await freePort()
-  const proc = Bun.spawn(['bun', join(import.meta.dir, 'server.ts')], {
+  const proc = Bun.spawn([process.execPath, '--no-env-file', join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
     env: {
       PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
@@ -204,7 +204,9 @@ test('(a) first start: begins after Onsen\'s acked_seq (the 3 items sent before 
   expect(await until(() => [1, 2, 3].every(i => rowsOf(on, `WO151 old-${i}`).length === 1), 15000)).toBe(true)
   expect(await until(async () => (await pulled())?.acked_seq === 3, 15000)).toBe(true)
   const h = await pulled()
-  expect(h).toMatchObject({ on: true, base: `http://127.0.0.1:${onsenPort}/api/onsen`, last_seq: 3 })
+  expect(h).toMatchObject({ on: true, base: `http://127.0.0.1:${onsenPort}/api/onsen`, last_seq: 3, delivered: 3, pending: 0, backoff_s: 0 })
+  // The lifetime counter includes retries confirming the paired daemon's mode before the first poll.
+  if (h.errors) expect(h.last_error).toBe('cannot confirm the paired telegram-http delivery configuration')
   expect((await inOff.health()).onsen_pull).toMatchObject({ on: false })
   const items = [
     { text: 'WO151 呼叫：維護幾點？', sender: 'eve', relay: null, kind: 'call', p: { msg_id: 501, logged: true, line: 'call' }, cred: CRED_EVE, b: { from: 'eve' } },
@@ -232,10 +234,10 @@ test('(a) first start: begins after Onsen\'s acked_seq (the 3 items sent before 
   // a 4th, sent after the start: delivered once
   enqueue('iris-slack', null, 'other', { text: 'WO151 new-4', no_reply: true })
   expect(await until(() => rowsOf(on, 'WO151 new-4').length > 0, 15000)).toBe(true)
-  await sleep(400)
+  expect(await until(async () => (await pulled())?.acked_seq === 9, 15000)).toBe(true)
   expect(rowsOf(on, 'WO151 new-4').length).toBe(1)
   const h2 = await pulled()
-  expect(h2).toMatchObject({ on: true, last_seq: 9, acked_seq: 9, taken: 9, delivered: 9, dup_dropped: 0, errors: 0 })
+  expect(h2).toMatchObject({ on: true, last_seq: 9, acked_seq: 9, taken: 9, delivered: 9, dup_dropped: 0, pending: 0, errors: h.errors })
   expect(typeof h2.last_poll_at).toBe('string')
   expect(inOn.log()).toMatch(/onsen inbox: item 4 \(call\) from eve msg:501: handed on/)
   expect(inOn.log()).not.toContain(CRED_ON)
