@@ -462,6 +462,16 @@ export function madeBy(dir: string, before: Record<string, string>, skip?: strin
   return changed.sort((a, b) => Number(now[a]!.split(':')[1]) - Number(now[b]!.split(':')[1]) || a.localeCompare(b))
 }
 /** the --json events: the session id (thread.started), whether the turn completed, the last error message */
+/** WO-235: the text of the last agent_message (any phase) in a run's events, '' when none */
+export function lastAgentText(file: string): string {
+  let text = '', last = ''
+  try { text = readFileSync(file, 'utf8') } catch {}
+  for (const line of text.split('\n')) {
+    if (!line.trim().startsWith('{')) continue
+    try { const e = JSON.parse(line); if (e?.type === 'item.completed' && e.item?.type === 'agent_message' && typeof e.item.text === 'string' && e.item.text.trim()) last = e.item.text.trim() } catch {}
+  }
+  return last
+}
 export function readEvents(file: string): { session: string | null; completed: boolean; failed: boolean; error: string | null } {
   let text = ''
   try { text = readFileSync(file, 'utf8') } catch {}
@@ -1343,7 +1353,8 @@ export class CodexRunner {
         : adopted ? 'codex-runner 重新啟動時，這一件的 codex 程序已經不在，事件裡也沒有完成的紀錄'
           : signal ? `codex 被 ${signal} 結束` : `codex 結束碼 ${code}`)
       const t = tail(stderr.trim(), 30, 3000)
-      j.result_text = [`Codex 這一件沒做完：${why}。`, ev.error ? `\nCodex 回報的錯誤：${cut(ev.error, 500)}` : '',
+      const sofar = lastAgentText(join(meta, `run-${j.n}.jsonl`))      // WO-235: what it had said so far goes out with the failure
+      j.result_text = [`Codex 這一件沒做完：${why}。`, sofar ? `\n做到的最後一段：\n${cut(sofar, 4000)}` : '', ev.error ? `\nCodex 回報的錯誤：${cut(ev.error, 500)}` : '',
         t ? `\n錯誤輸出的最後幾行：\n\`\`\`\n${t}\n\`\`\`` : '\n（沒有錯誤輸出）'].join('\n').trim()
       j.files = []; j.skipped_files = []
     }

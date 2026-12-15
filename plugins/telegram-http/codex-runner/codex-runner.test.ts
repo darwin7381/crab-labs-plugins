@@ -1022,6 +1022,18 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(new Set(prog.map(x => x.idem_key)).size).toBe(3)
   })
 
+  test('WO-235: a run stopped by its limit sends what it had said so far with the failure', async () => {
+    const { onsen, cfg } = setup({ timeoutMs: 1_800, killGraceMs: 300 })
+    onsen.pushPerson(pm(8801, { text: 'long NOTES:2 SLEEP:30' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.records.some(x => String(x.idem_key).startsWith('codex:out:')), 15_000, 'stopped and answered')
+    const ans = onsen.records.find(x => String(x.idem_key).startsWith('codex:out:'))
+    expect(ans.body).toContain('沒做完')
+    expect(ans.body).toContain('做到的最後一段')
+    expect(ans.body).toContain('step 2 done')
+  }, 20_000)
+
   test('WO-235: an answer whose key already names another message (409) is sent once more under a fresh key, not dropped', async () => {
     const { onsen, cfg } = setup()
     onsen.newStyleStatus.push(409)
