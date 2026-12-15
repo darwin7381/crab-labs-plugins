@@ -625,6 +625,20 @@ test('1.59.41 (Chiron #203365): a subagent\'s SessionStart (sub:true, no source:
   settleAll()
 })
 
+test('handoff_done explains how to finish a normal handoff without clearing its duties', async () => {
+  settleAll()
+  const g = await startMain(), id = 'ho-35f6fc', event = 'ordinary-handoff'
+  E().open(event, { class: 'peer', owner: 'main', obligations: [
+    { kind: 'main', level: 'handed', handoff: id }, { kind: 'peer', level: 'answer', to: 'eve', owner: 'main' },
+  ] })
+  const answer = await L.callMainTool('handoff_done', { id }, g.mcp)
+  expect(answer).toContain('正常結束回合')
+  expect(answer).toContain('receipt(run_id=')
+  expect(E().obsOf(E().get(event)).map(o => o.state)).toEqual(['open', 'open'])
+  settleAll()
+  await kill(g)
+})
+
 test('WO-S2: two mid-turn deaths leave one full 22-message handoff until the registered main checks it off', async () => {
   settleAll()
   const g = await startMain(), prompt_id = P()

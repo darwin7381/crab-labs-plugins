@@ -4453,6 +4453,7 @@ function threadSummary(thread: string): string {
 
 // ================================================================== lane queue + runner
 let itemReceiver: import('./onsen-receive.ts').ItemReceiver | undefined
+const receiptedSchedule = (ref: ItemRef) => ref.kind === 'schedule' && itemReceiver?.claims.hasScheduleReceipt(ref.onsen_item_id)
 let itemWriter: ItemWriter | undefined
 type ItemClient = Pick<OnsenClient, 'recordItemWrite' | 'writtenItemId' | 'hasPendingItemCreate' | 'onItemCreateSettled' | 'rejectedSelfCreates'>
 let itemClient: ItemClient | undefined
@@ -7232,7 +7233,7 @@ function handToMain(evId: string, lane: Lane | undefined, text: string, hid = `h
   request = false, w: HandWake = {}): string {
   const refs: ItemRef[] | undefined = events?.get(evId)?.onsen_items
   // Take handovers return through Onsen. Only the reassigned Item can enter M1.
-  if (refs?.length && !refs.some(r => itemReceiver?.claims.owns(r.onsen_item_id))) return hid
+  if (refs?.length && !refs.some(r => itemReceiver?.claims.owns(r.onsen_item_id) && !receiptedSchedule(r))) return hid
   // 002t (station 4, I03 live): Joey ordered an irreversible step inside a worker's topic; the worker handed it to the main in its own words, and the
   // main rightly would not act on a lane's retelling (「我看不到你在話題的原話，帳本只有工作線的轉述」). A hand-over of Joey's own Telegram message
   // carries his words as the router received them, marked as such: the main reads Joey, not the lane.
@@ -8705,6 +8706,8 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
             : 'one line in the receipt. If a mail cannot be opened (the mailbox tool failed), call handoff_main again and say so.')
       }
       if (lane.kind === 'fork' && !tok.decision) return 'refused: a fork does not hand its work back to the main (it does not merge back). Tell Joey the result yourself with notify_joey (ask_joey if he must decide); the main reads it in its digest. Nothing was handed over.'
+      if (events.get(tok.evId)?.onsen_items?.some(receiptedSchedule))
+        return '排程回執已記錄，這件工作不會再交給主線。'
       const attention = laneHandoffPlan(tok, lane, a)
       // Reassignment releases the claim. Check the run before handing it over, including a retried correction.
       const hasCall = runEventIds(tok).some(id => callOfEvent(id) || events.get(id)?.call_id)
@@ -8769,6 +8772,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
     }
     case 'receipt': {
       const target = takingItems() ? await laneReceiptCall(tok, a) : null
+      if (target?.existingReceipt) return target.existingReceipt
       const runIdArg = target ? target.run ?? '' : String(a.run_id ?? '').replace(/\D/g, '')
       const outcome = String(a.outcome ?? 'done')
       // WO-125 (C, B): checked before anything is recorded; a refused receipt records nothing. C: a step marked not done and a success outcome, in a
@@ -9700,6 +9704,7 @@ async function mainReceipt(input: { run_id?: unknown; call_id?: unknown; outcome
   const text = [input.summary, input.happened, input.did, input.promised, input.needs_main].filter(v => typeof v === 'string').join(' ')
   const result = scheduledResult(btccOutcome(input.outcome).replaceAll('-', '_'), stripMarkup(text), steps)
   const target = await itemReceiver!.claims.recordMainReceipt(mainTurn()?.prompt, run, call, result)
+  if (target.existingReceipt) return target.existingReceipt
   return target.run ? 'Call result queued for scheduler run ' + target.run + '.' : 'Call result queued for Call ' + target.call + '.'
 }
 
@@ -9811,7 +9816,7 @@ export function mainToolDefs(): any[] {
   const commitmentWaiter = takingItems() ? 'the member named in who' : 'Joey'
   return [
     ...(countdownEnabled(D?.agent) ? [COUNTDOWN_TOOL] : []),
-    { name: 'handoff_done', description: '[lanes · main only] Check off a held message batch from open-handoffs.md after reading message(id) and handling it.',
+    { name: 'handoff_done', description: '[lanes · main only] Check off a held message batch from open-handoffs.md after reading message(id) and handling it. Ordinary handoffs close automatically at the end of the main turn.',
       inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
     { name: 'open_worker', description: '[lanes · main only] Open a worker lane: a parallel headless session bound to a new thread of your conversation with Joey (he sees it as a topic). Joey talks to it in that thread; it reports there. Use for long tasks.',
       inputSchema: { type: 'object', properties: { title: { type: 'string' }, brief: { type: 'string', description: 'Everything the worker needs: goal, constraints, what done looks like.' } }, required: ['title', 'brief'] } },
@@ -10092,7 +10097,7 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
     case 'handoff_done': {
       const id = String(a.id ?? '')
       const held = events.obsOf(events.get(id)).find(o => o.kind === 'main' && o.level === 'held' && o.state === 'open')
-      if (!held) return 'refused: unknown or already completed batch'
+      if (!held) return 'handoff_done 只用於明列要勾掉的訊息批次。一般交接請用 message(id) 查看全文，處理並回報後正常結束回合，系統會自動結案。排程若還欠回執，請用 receipt(run_id=…)。'
       main.finishReview(id)
       events.set(id, o => o.id === held.id || (o.kind === 'joey' && o.handoff === id && o.state === 'handed'),
         { state: 'met', by: 'handoff_done' })
@@ -10760,6 +10765,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
       logos('lane.receipt_cli_refused', { lane: tok.lane, run: tok.runId, run_id: run || null, via: how })
       sendJson(res, 200, { ok: false, cli_blocked: true, text: receiptCliPointer(run || runIdOf(tok), how) }); return true
     }
+    if (target?.existingReceipt) { sendJson(res, 200, { ok: true, text: target.existingReceipt }); return true }
     if (target && (!run || target.previousTurn)) { sendJson(res, 200, queueLaneReceipt(tok, target, outcome, note)); return true }
     if (!run) { sendJson(res, 200, { ok: false, text: 'no run id: btcc-receipt complete <run>' }); return true }
     // WO-125 (B): while a refused write or command of this run counts, the run is not completed as a success; the hook tells the lane to file it again

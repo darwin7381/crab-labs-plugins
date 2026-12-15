@@ -2535,12 +2535,12 @@ test.each(['wrong Call then CLI after restart', 'background Bash', 'live subagen
   expect(d.f.scheduleCalls.get(call)!.result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: summary } })
   if (!restart) await hook('Stop', { prompt_id, phase: 'final' })
   await waitFor(() => row.state === 'completed', 8000)
-  const denied = `這一則回執沒有交出去：Call ${call} 已經是 completed，不能再改。`
-  expect((await cli(restart ? prompt_id : '')).deny).toBe(denied)
+  const done = `Call ${call} 已完成，無須重送。`
+  expect((await cli(restart ? prompt_id : '')).deny).toBe(done)
   if (!restart) {
     const duplicate = await client.callTool({ name: 'receipt', arguments: { call_id: call, outcome: 'done', summary: 'another result' } })
-    expect(duplicate.isError).toBe(true)
-    expect(duplicate.content).toEqual([{ type: 'text', text: denied }])
+    expect(duplicate.isError).not.toBe(true)
+    expect(duplicate.content).toEqual([{ type: 'text', text: done }])
   }
   expect(d.f.calls.filter(c => c.path === `/v1/calls/${call}/state`)).toHaveLength(1)
   expect(d.f.history.filter(h => h.item_id === row.id && h.body.outcome === 'completed').map(h => h.body.claim_id)).toEqual([claim])
@@ -2637,6 +2637,62 @@ test('a lane run that holds no Call files its receipt in the local ledger, as a 
   expect(readFileSync(receipt, 'utf8')).not.toContain('請寫明 run 或 Call 編號')
   expect(d.f.calls.some(c => c.path.startsWith('/v1/calls/'))).toBe(false)
 }, 18000)
+
+test('main receipt(run_id) settles an already receipted running schedule without replacing its result', async () => {
+  const { d, client, hook, offers } = await connectedMain()
+  const run = '10008', call = '19123', text = 'Check the previous backup'
+  d.f.scheduleCalls.set(call, { id: call, run, result: null })
+  const row = d.f.add('54503', 'schedule', { session_id: 'main', reason: 'reassigned', from: 'scheduler',
+    call_id: call, refs: [{ kind: 'run', value: run }], payload: { text, line: 'call', run_id: run } })
+  await waitFor(() => offers.some(n => n.content.includes(text)), 10000)
+  await hook('UserPromptSubmit', { dids: offers.find(n => n.content.includes(text)).meta.did.split(',') })
+  await waitFor(() => row.claim?.session_id === 'main')
+  // The first lane's result arrived after admission, while its Call is still running.
+  d.f.scheduleCalls.get(call)!.result = { outcome: 'ok' }
+  const answer = await client.callTool({ name: 'receipt', arguments: { run_id: run, outcome: 'failed', summary: 'another result' } })
+  expect(answer.isError).not.toBe(true)
+  expect(JSON.stringify(answer.content)).toContain('Call 19123 已有回執')
+  await waitFor(() => row.state === 'completed')
+  expect(d.f.scheduleCalls.get(call)!.result).toEqual({ outcome: 'ok' })
+  expect(d.f.calls.filter(c => c.path === '/v1/calls/19123/state')).toBeEmpty()
+}, 16000)
+
+test('schedule 10008 sends one mail and files its receipt before cap_turns without another dispatch', async () => {
+  const mail: unknown[] = []
+  const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    const path = new URL(req.url).pathname
+    if (path === '/onsen/legacy-pending') return Response.json({ member: 'adam', pending: [] })
+    if (path !== '/lanes/send') return new Response(null, { status: 404 })
+    mail.push(await req.json())
+    return Response.json({ delivered: true, msgId: 209501 + mail.length, text: 'sent' })
+  } })
+  clean.push(() => inbox.stop(true))
+  const run = '10008', call = '19123'
+  const d = await daemon({ LANES_INBOX_PORT: String(inbox.port), LANES_RECEIPT_STEPS: '1' }, 200, root => {
+    writeFileSync(join(root, 'receipt-input.json'), JSON.stringify({ run_id: run, outcome: 'done',
+      steps: [{ step: 'Send backup report', done: true }], summary: 'Backup completed.' }))
+    return scriptedLane(root)
+  })
+  d.f.scheduleCalls.set(call, { id: call, run, result: null })
+  const row = d.f.add('54503', 'schedule', { from: 'scheduler', call_id: call, refs: [{ kind: 'run', value: run }],
+    payload: { text: '[scheduled][desk-wallet-backup-daily][run:10008] C2 scheduled receipt', line: 'call', run_id: run } })
+  await waitFor(() => !!row.claim?.session_id)
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const reports = () => d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)
+  const exits = () => d.journal().filter(r => r.rec === 'run' && r.state === 'exited')
+  await waitFor(() => exits().length > 0 && (row.state === 'completed' || row.reason === 'parked'))
+  expect(readFileSync(join(d.root, 'scheduler-receipt'), 'utf8')).toContain('Call result queued for scheduler run 10008.')
+  expect(exits()).toMatchObject([{ reason: 'cap_turns', exit_code: 1 }])
+  expect(mail).toMatchObject([{ line: 'mail', to: 'nestor' }])
+  expect(reports()).toEqual(['in_session', 'completed'])
+  expect(row.state).toBe('completed')
+  expect(d.f.scheduleCalls.get(call)!.result).toMatchObject({ outcome: 'ok' })
+  const remote = await fetch(d.f.base + '/v1/calls/' + call, { headers: { Authorization: 'Bearer test-member' } })
+  expect((await remote.json()).data.state).toBe('completed')
+  expect(d.f.calls.filter(c => c.path === '/v1/calls/' + call + '/state')).toHaveLength(1)
+  expect(d.f.calls.filter(c => c.path.endsWith('/take') && c.body.item_ids.includes(row.id))).toHaveLength(1)
+  expect(d.journal().filter(r => r.rec === 'run' && r.state === 'running')).toHaveLength(1)
+}, 12000)
 
 for (const [callState, outcome, namedCall] of [
   ['0', 'failed', true], ['1', 'failed', false], ['1', 'nothing-to-do', true],

@@ -100,6 +100,10 @@ export class Claims implements ClaimStore {
   }
 
   wasOwed(id: string): boolean { return this.rows[id]?.last_outcome === 'owed' }
+  hasScheduleReceipt(id: string): boolean {
+    const row = this.rows[id]
+    return !!row?.scheduled && this.spool.hasCallResult(id, row.call_id)
+  }
   missingReceipt(id: string): boolean {
     const row = this.rows[id]
     if (!row?.in_session_at || !this.owns(id) || !needsReceipt(row)) return false
@@ -125,8 +129,10 @@ export class Claims implements ClaimStore {
   }
   held(): string[] { return Object.keys(this.rows).filter(id => this.owns(id)) }
   renewable(mainStream: boolean): string[] {
-    return this.held().filter(id => {
+    return Object.keys(this.rows).filter(id => {
       const row = this.rows[id]!
+      // A completion held behind its result is locally closed, but Core still needs its lease.
+      if (!this.owns(id)) return row.last_outcome === 'completed' && this.hasScheduleReceipt(id)
       if (row.in_session_at || !(row.forMain || row.handback)) return true
       if (!mainStream) { this.unrenewed.add(row); this.clock(id) }
       return !this.unrenewed.has(row)
@@ -188,6 +194,7 @@ export class Claims implements ClaimStore {
   inSession(id: string): boolean { return !!this.rows[id]?.in_session_at }
   blocked(): boolean { return this.spool.hasItemReports() }
   completed(id: string, offered?: InboxItem): boolean {
+    if (offered?.kind === 'schedule' && this.spool.hasCallResult(id, offered.call_id ?? undefined)) return true
     const prior = this.done.find(d => d.item_id === id && d.at > this.now() - week)
     if (!prior) return false
     // Old ledgers cached HTTP success even for unread mail returned to waiting.
@@ -363,6 +370,19 @@ export class Claims implements ClaimStore {
     const line = this.resultLine(id, row, result)
     return !!line && this.recordResult(line, row)
   }
+  // A result-only PUT leaves a Call running until Core receives the Item completion.
+  // Preserve the first result. A duplicate receipt must never replace it or restart the Call.
+  private existingScheduleReceipt(c: HeldCall, final: string | undefined, hasResult: boolean, recorded: boolean): HeldCall | undefined {
+    if (!c.scheduled || !c.call) return
+    if (final && final !== 'completed') throw new ImmutableReceiptError(c.call, final)
+    if (!final && !hasResult && !recorded) return
+    const row = this.rows[c.item]
+    // A local receipt still belongs to this turn. Its exit will settle the claim.
+    if (!recorded && row?.call_id === c.call && row.scheduled && this.owns(c.item))
+      this.report(c.item, 'completed', {}, false)
+    const status = final ? '已完成' : recorded ? '回執已記錄' : '已有回執'
+    return { ...c, existingReceipt: `Call ${c.call} ${status}，無須重送。` }
+  }
   private async mainReceiptState(c: MainCall): Promise<string | undefined> {
     if (c.final) return c.final
     const remote = await this.spool.receiptCallState(c.call)
@@ -388,9 +408,12 @@ export class Claims implements ClaimStore {
       if (!available.length) continue
       if (available.length !== 1) throw receiptMismatch(available.map(({ c }) => c), run, call)
       const { c, state } = available[0]!
-      if (!state) throw new Error(`無法確認 Call ${c.call} 的狀態，請稍後再交回執。`)
       // The status read may overlap another receipt or a re-take. Admission and the spool write are synchronous.
-      if (c.retiredAt !== undefined || this.spool.hasCallResult(c.item, c.call)) throw new ImmutableReceiptError(c.call, c.final ?? state)
+      const recorded = this.spool.hasCallResult(c.item, c.call)
+      const existing = this.existingScheduleReceipt(c, c.final, c.retiredAt !== undefined, recorded)
+      if (existing) return existing
+      if (!state) throw new Error(`無法確認 Call ${c.call} 的狀態，請稍後再交回執。`)
+      if (c.retiredAt !== undefined || recorded) throw new ImmutableReceiptError(c.call, c.final ?? state)
       const row = this.rows[c.item]
       const bound = row?.call_id === c.call && row.session_id === 'main' && this.owns(c.item)
       const line = this.resultLine(c.item, { call_id: c.call, run_id: c.run, claim_id: bound ? row.claim_id : c.claim }, result)
@@ -421,6 +444,8 @@ export class Claims implements ClaimStore {
       if (!needsReceipt(this.rows[target.item]!)) return target
       const remote = await this.spool.receiptCallState(id)
       const recorded = this.spool.hasCallResult(target.item, id)
+      const existing = this.existingScheduleReceipt(target, remote?.final ? remote.state : undefined, !!remote?.hasResult, recorded)
+      if (existing) return existing
       if (!remote) {
         // Intake already checked this turn's Call. Its first receipt can still use the retry spool.
         if (!target.previousTurn && !recorded) return target
@@ -443,7 +468,9 @@ export class Claims implements ClaimStore {
     const delay = Math.min(30_000, (prior?.delay ?? 500) * 2)
     this.mainCallChecks.set(row, { next: Infinity, delay })
     this.clock(id)
-    const check = await this.spool.checkClaimedCall(row.call_id).catch(() => 'wait' as const)
+    const check = this.hasScheduleReceipt(id)
+      ? { final: 'receipted' }
+      : await this.spool.checkClaimedCall(row.call_id, row.scheduled).catch(() => 'wait' as const)
     if (this.rows[id] !== row || !this.owns(id)) return 'wait'
     // Completion is also accepted from an old claim. Check the Item before sending it:
     // a caller may already have withdrawn it after our lease expired.
@@ -464,7 +491,7 @@ export class Claims implements ClaimStore {
       this.clock(id, prior ? this.now() : Date.parse(row.taken_at))
       return check
     }
-    const note = `Call 已不在（${row.call_id}，${check.final}）`
+    const note = check.final === 'receipted' ? `Call ${row.call_id} 已有回執` : `Call 已不在（${row.call_id}，${check.final}）`
     if (item?.state === 'claimed' && item.claim?.id === row.claim_id) this.report(id, 'completed', { note }, false)
     else {
       delete this.rows[id]
@@ -476,6 +503,12 @@ export class Claims implements ClaimStore {
   report(id: string, outcome: Outcome, fields: ReportFields = {}, expectReceipt = true): boolean {
     const row = this.rows[id]
     if (!this.owns(id)) return false
+    // A filed receipt decides this schedule's outcome even on a cap, kill, handback or boot cut.
+    // Only 'completed' waits behind the Call result in the spool. Keep the binding until turn end.
+    if (!intermediate.has(outcome) && outcome !== 'completed' && this.hasScheduleReceipt(id)) {
+      outcome = 'completed'
+      fields = {}
+    }
     if (outcome === 'cut' && row.awaitingReceipt) return false
     const awaitingReceipt = outcome === 'completed' && expectReceipt && this.missingReceipt(id)
     if (awaitingReceipt) outcome = 'owed'

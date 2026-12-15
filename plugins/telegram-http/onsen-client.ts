@@ -1291,10 +1291,11 @@ export class OnsenClient {
     const final = terminalCall(data.state)
     if (final || ['queued', 'accepted', 'running'].includes(data.state)) return { state: data.state, final, hasResult: data.result != null }
   }
-  /** A claimed Item can close on a direct 404 or an explicitly terminal Call. */
-  async checkClaimedCall(id: string): Promise<CallCheck> {
+  /** A schedule's result PUT can precede the Item report that ends its running Call. */
+  async checkClaimedCall(id: string, scheduled = false): Promise<CallCheck> {
     const call = await this.receiptCallState(id)
     if (!call) return 'wait'
+    if (scheduled && !call.final && call.hasResult) return { final: 'receipted' }
     return call.final ? { final: call.state } : 'open'
   }
   /** Validate a delayed delivery. The stable key also covers a restart between recording the line and closing M1's item. */

@@ -17,7 +17,7 @@ const HOOK_TAKE_MS = 2800
 export const itemIds = (refs: ItemRef[]) => refs.map(r => r.onsen_item_id)
 
 export type RetryDelivery = (id: string) => void | Promise<void>
-export type HeldCall = { item: string; call?: string; run?: string; scheduled: boolean; previousTurn?: true }
+export type HeldCall = { item: string; call?: string; run?: string; scheduled: boolean; previousTurn?: true; existingReceipt?: string }
 export class ImmutableReceiptError extends Error {
   constructor(call: string, state: string) {
     super(`這一則回執沒有交出去：Call ${call} 已經是 ${state}，不能再改。`)
@@ -49,6 +49,7 @@ export type ClaimStore = {
   laneReceiptTarget(session: string, turn: string, run: string, call: string): Promise<HeldCall>
   recordTurnResult(id: string, session: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean
+  hasScheduleReceipt(id: string): boolean
   missingReceipt(id: string): boolean
   taken(row: InboxItem, ref: ItemRef, forMain?: boolean): void
   contextPrefix(refs?: ItemRef[]): string

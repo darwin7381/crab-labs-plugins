@@ -35,6 +35,12 @@ const call = (prompt.includes('C2 scheduled receipt') || prompt.includes('peer r
     ? { text: 'BTC 日報已上傳，錯誤 0 筆。', urgency: 'can_wait' }
     : { text: 'The owner is waiting for a decision on the original alert.', urgency: 'now' } }
   : { name: 'notify_joey', arguments: { text: 'The fixture alert was handled.', outcome: 'normal' } }
+const capped = prompt.includes('desk-wallet-backup-daily')
+if (capped) {
+  const mail = await client.callTool({ name: 'reply_agent', arguments: { line: 'mail', to: 'nestor',
+    title: 'Backup report', ask: 'FYI', text: 'Backup completed.', no_reply: true } })
+  if (mail.isError) throw Error('fixture mail failed')
+}
 const result = await client.callTool(call)
 if (result.isError) throw Error('fixture lane tool failed')
 if (call.name === 'receipt') writeFileSync('scheduler-receipt', JSON.stringify(result.content))
@@ -47,4 +53,7 @@ if (call.name === 'handoff_main') {
   }
 }
 await client.close()
-console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'fixture completed' }))
+if (capped) {
+  console.log(JSON.stringify({ type: 'result', is_error: true, terminal_reason: 'max_turns' }))
+  process.exitCode = 1
+} else console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'fixture completed' }))

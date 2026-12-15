@@ -649,7 +649,7 @@ for (const [mode, urgency, noticeAt] of [
     if (mode !== 'pull') {
       mainState = 'busy'
       L.useItemReceiver({ mode: { active: true, canReceive: true }, bind() {}, report() {},
-        claims: { owns: () => true, callsInTurn: () => [], handbackInTurn: () => false, checkMainCall: () => 'open',
+        claims: { owns: () => true, callsInTurn: () => [], hasScheduleReceipt: () => false, handbackInTurn: () => false, checkMainCall: () => 'open',
           inSession: () => false, contextPrefix: () => '', blocked: () => false, continued() {}, finalStop() {} },
         receive: async () => ({ given: new Set([ref.onsen_item_id]) }),
       } as any)

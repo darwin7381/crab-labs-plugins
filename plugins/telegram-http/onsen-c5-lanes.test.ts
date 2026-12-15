@@ -266,6 +266,7 @@ test('a lane receipt names only a Call held in this run; implicit receipts requi
     await client.syncNow(true)
   }
   await schedule('764', tok.runId)
+  L.__events().note(event, { onsen_items: [itemRef(f.rows.get('schedule-764')!)] })
   await schedule('765', 'another-turn')
   await expect(submit({ run_id: '765' })).rejects.toThrow(/765.*764/)
   await expect(submit({ call_id: '10765' })).rejects.toThrow(/10765.*764/)
@@ -275,6 +276,9 @@ test('a lane receipt names only a Call held in this run; implicit receipts requi
   expect(await submit({})).toContain('764')
   await client.syncNow(true)
   expect(f.scheduleCalls.get('10764')!.result).toMatchObject({ outcome: 'ok' })
+  expect(await L.callLaneTool(tok, 'handoff_main', { text: 'Check the backup', urgency: 'now' })).toContain('排程回執已記錄')
+  expect(await submit({ run_id: '764' })).toContain('無須重送')
+  expect(f.calls.filter(c => c.path === '/v1/calls/10764/state')).toHaveLength(1)
   await schedule('766', tok.runId)
   await expect(submit({})).rejects.toThrow(/請寫明 run.*764.*766/)
   expect(f.scheduleCalls.get('10766')!.result).toBeNull()

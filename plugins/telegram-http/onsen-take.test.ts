@@ -2775,10 +2775,10 @@ test('main receipt ownership survives the lane handoff, the claim acknowledgemen
   expect(row.state).toBe('waiting')
   const restored = new Claims(r.file, r.client, () => {}, () => {}, r.f.now)
   expect(restored.held()).toEqual([])
-  const attempts = await Promise.allSettled([
+  const attempts = await Promise.all([
     restored.recordMainReceipt('next', run, '', result), restored.recordMainReceipt('next', '', call, result),
   ])
-  expect(attempts.map(a => a.status).sort()).toEqual(['fulfilled', 'rejected'])
+  expect(attempts.filter(a => a.existingReceipt)).toHaveLength(1)
   await r.sync()
   expect(r.f.calls.filter(c => c.path === '/v1/calls/2308/state').map(c => c.body)).toEqual([{ result }])
   expect(r.outcomes(row.id)).toEqual(['in_session', 'reassigned'])
@@ -3146,12 +3146,62 @@ test.each([202, 204, 206, 307, 403, 429, 503, 0])('a direct result PUT retries H
   expect(r.client.pendingBytes()).toBe(0)
 })
 
-test('cut releases the old claim while its retryable result continues after restart', async () => {
+for (const [outcome, exit] of [
+  ['ok', 'cut'], ['nothing_to_do', 'error'], ['failed', 'cut'], ['ok', 'reassigned'], ['ok', 'usage_limit'],
+] as const) test(`a spooled lane receipt (${outcome}) keeps its lease through ${exit} and restart`, async () => {
+  const r = rig(), call = '19123', run = '10008', lane = 'adam.reflex.31'
+  await r.mode.probe()
+  const row = r.f.add('54503', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, lane, 'first')
+  const other = r.f.add('unrelated', 'schedule', { call_id: '19124', refs: [{ kind: 'run', value: '10009' }] })
+  await r.sync()
+  await r.receiver.receive([itemRef(other)])
+  r.claims.bind(other.id, lane, 'first')
+  const result = scheduledResult(outcome, 'Backup report', [{ step: 'Verify', done: outcome !== 'failed' }])
+  r.f.resultStatuses.set(call, [503])
+  expect(r.claims.recordTurnResult(row.id, lane, 'first', result)).toBe(true)
+  r.receiver.report([itemRef(row), itemRef(other)], exit, { half_done: true })
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['in_session'])
+  expect(r.outcomes(other.id)).toEqual(['in_session', exit])
+  expect(row.state).toBe('claimed')
+  expect(r.claims.renewable(false)).toEqual([row.id])
+  expect(r.claims.completed(row.id, row)).toBe(true)
+  const restored = new OnsenClient(r.client.cfg)
+  const claims = new Claims(r.file, restored, () => {}, () => {}, r.f.now)
+  clean.push(() => { claims.stop(); restored.stop() })
+  restored.watchItemReports(l => claims.replay(l), (...args) => claims.acknowledged(...args))
+  claims.cutUnfinished()
+  expect(claims.renewable(false)).toEqual([row.id])
+  await restored.syncNow(true)
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(r.f.scheduleCalls.get(call)!.result).toEqual(result)
+  expect(claims.renewable(true)).toBeEmpty()
+  expect(restored.pendingBytes()).toBe(0)
+})
+
+test.each(['running', 'completed'])('a redelivered schedule with an existing %s result skips session delivery', async state => {
+  const r = rig(), call = '19123', run = '10008'
+  await r.mode.probe()
+  const row = r.f.add('54503', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }], reason: 'cut' })
+  r.f.scheduleCalls.set(call, { id: call, run, result: { outcome: 'ok' } })
+  r.f.callLookups.set(call, { status: 200, state })
+  const { given, gone } = await r.receiver.receiveForSession([itemRef(row)], {})
+  expect(given.size).toBe(0)
+  expect(gone.has(row.id)).toBe(true)
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['completed'])
+  expect(r.f.calls.filter(c => c.path.endsWith('/state'))).toBeEmpty()
+})
+
+test('a crash after the schedule result append preserves the original claim across restart', async () => {
   const r = rig()
   await r.mode.probe()
   const row = r.f.add('cut-schedule', 'schedule')
   await r.receiver.receive([itemRef(row)])
-  r.claims.bind(row.id, 'main', 'turn')
+  r.claims.bind(row.id, 'adam.reflex.31', 'turn')
   r.f.scheduleCalls.set('32', { id: '32', run: '42', result: null })
   const receipt = { claim: { item_id: row.id, claim_id: row.claim!.id }, call_id: '32', run_id: '42',
     event: 'scheduled', idem: 'keep-after-cut', body: { result: { outcome: 'ok' } } }
@@ -3162,13 +3212,14 @@ test('cut releases the old claim while its retryable result continues after rest
   await r.sync()
   r.claims.cutUnfinished()
   await r.sync()
-  expect(r.outcomes(row.id)).toEqual(['in_session', 'cut'])
+  expect(r.outcomes(row.id)).toEqual(['in_session'])
   expect(r.client.pendingBytes()).toBeGreaterThan(0)
   ready = true
   const restored = new OnsenClient(r.client.cfg)
+  clean.push(() => restored.stop())
   await restored.syncNow(true)
   expect(r.f.calls.filter(c => c.path.endsWith('/32/state')).map(c => c.key)).toEqual([receipt.idem])
-  expect(r.outcomes(row.id)).toEqual(['in_session', 'cut'])
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
   expect(restored.pendingBytes()).toBe(0)
 })
 
