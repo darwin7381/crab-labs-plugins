@@ -17,6 +17,7 @@
  * closed = nothing is owed (open, requested, or a Joey line / peer answer handed to the main). One writer: the tg daemon. Every transition is a journal line (rec event).
  */
 import type { Handoff } from './lanes-attention.ts'
+import type { Selection } from './lanes-completed.ts'
 import type { Journal, Row } from './lanes-state.ts'
 
 export type EvClass = 'scheduled' | 'followup' | 'peer' | 'joey' | 'alert' | 'critical'
@@ -309,5 +310,8 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
     return out
   }
   return { open, get, obsOf, openObs, mainObs, openText, request, result, handOver, closeAccount, settleUnrun, set, add, note, push, due, receiptMet,
-    rows: (pred: (r: Row) => boolean = () => true) => J.rows('event', pred) }
+    // A general inspection includes pending work and a bounded tail. Use a
+    // selection for historical matches, including rows reopened after replay.
+    rows: (pred?: (r: Row) => boolean, selection: Selection | 'pending' = 'recent') =>
+      selection === 'pending' ? J.pending('event', pred) : J.rows('event', pred, selection) }
 }

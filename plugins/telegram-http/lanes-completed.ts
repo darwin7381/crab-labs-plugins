@@ -19,18 +19,24 @@ const tags = {
   items: (r: Row) => r.onsen_items?.length,
 }
 // Multi-valued fields use the same reverse index as the presence tags.
-// Prefixes keep the three domains distinct even for identical IDs.
+// Prefixes distinguish identical IDs across fields and record types.
 function* references(r: Row): Generator<string> {
   if (r.rec === 'msg') {
     if (Array.isArray(r.onsen_items)) for (const ref of r.onsen_items) if (ref?.onsen_item_id) yield 'item:' + ref.onsen_item_id
     if (Array.isArray(r.task_checks)) for (const check of r.task_checks) yield 'check:' + JSON.stringify(check)
+  } else if (r.rec === 'event') {
+    if (r.decision_mail_id != null) yield 'decision:' + r.decision_mail_id
+    if (r.btcc_msg_id != null) yield 'btcc:' + r.btcc_msg_id
+    if (Array.isArray(r.onsen_items)) for (const ref of r.onsen_items) if (ref?.onsen_item_id) yield 'event-item:' + ref.onsen_item_id
+    if (Array.isArray(r.waits)) for (const wait of r.waits) if (wait?.mail_id != null) yield 'wait:' + wait.mail_id
   } else if (r.rec === 'run') {
     if (r.event) yield 'run:' + r.event
     for (const entries of [r.extra, r.steered]) if (Array.isArray(entries)) for (const ev of entries) if (ev?.id) yield 'run:' + ev.id
   }
 }
-export type Selection = keyof typeof tags | { reference: string } | { event: string } | { prompt: string } | { since: number } | { thread: string } | { lane: string }
+export type Selection = 'recent' | keyof typeof tags | { reference: string } | { event: string } | { prompt: string } | { since: number } | { thread: string } | { lane: string }
 export function matches(r: Row, selection: Selection): boolean {
+  if (selection === 'recent') return true // All active rows remain visible.
   if (typeof selection === 'string') return !!tags[selection](r)
   if ('reference' in selection) {
     for (const key of references(r)) if (key === selection.reference) return true
@@ -227,6 +233,11 @@ export class CompletedRows {
     const args: (string | number)[] = [rec]
     if (selection === 'unseen') {
       where += ' AND NOT EXISTS (SELECT 1 FROM shown s WHERE s.event=finished.id AND s.version>=finished.version)'
+    } else if (selection === 'recent') {
+      // Seek the oldest of the last 128 completions using by_rec, then
+      // stream forward in creation order for the merge with pending rows.
+      where += ' AND n>=COALESCE((SELECT n FROM finished WHERE rec=? ORDER BY n DESC LIMIT 1 OFFSET 127),0)'
+      args.push(rec)
     } else if (typeof selection === 'string' || selection && 'reference' in selection) {
       where += ' AND n IN (SELECT n FROM tagged WHERE tag=?)'
       args.push(typeof selection === 'string' ? selection : selection.reference)

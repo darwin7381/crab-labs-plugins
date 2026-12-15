@@ -24,6 +24,7 @@ import { COUNTDOWN_MAX_MINUTES, countdownEnabled, type Countdown } from './lanes
 import { alertKinds, callKinds, canWait, deadlineWindowStart, idleDelay, personOrHalt, renderGroups, sameMatter, waitForStop, waitLimit, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
+import type { Selection } from './lanes-completed.ts'
 import type { Journal, Row } from './lanes-state.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
@@ -2244,7 +2245,10 @@ export function createMain(E: MainEnv) {
     }
   }
   return { countdown, endCountdown, finishReview, handoffWakes, waitingForBatch, offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, supplyPrivateNotice, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, checkTranscript, turnWork, turnStart, openTool,
-    replaceQueued, mainCanTake, deliveryNow, statusChanged, items: (pred?: (r: Row) => boolean) => J().rows('msg', pred) }
+    replaceQueued, mainCanTake, deliveryNow, statusChanged,
+    // Include all pending messages plus the newest 128 completed by creation
+    // order. Supply an indexed selection to inspect older deliveries.
+    items: (pred?: (r: Row) => boolean, selection: Selection = 'recent') => J().rows('msg', pred, selection) }
 }
 
 // ------------------------------------------------------------------ registration text (the main-only rules travel with the architecture)

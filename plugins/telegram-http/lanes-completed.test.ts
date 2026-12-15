@@ -4,6 +4,8 @@ import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { CompletedRows } from './lanes-completed.ts'
 import { Journal } from './lanes-state.ts'
+import { createEvents } from './lanes-events.ts'
+import { createMain, type MainEnv } from './lanes-main.ts'
 
 const file = () => join(mkdtempSync(join(tmpdir(), 'journal-fold-')), 'state.jsonl')
 
@@ -132,4 +134,46 @@ test('item, task and coalesced run lookups track cleared references across a res
   expect([...boot.deliveries('42')]).toEqual([])
   expect([...boot.runsFor('42')].map(r => r.id)).toEqual(['retry'])
   boot.close()
+})
+
+test('event lookups reach old rows after replay while general inspections bound completed history', () => {
+  const path = file(), seed = new Journal(path)
+  const refs = { onsen_items: [{ onsen_item_id: '42' }, { onsen_item_id: '43' }],
+    decision_mail_id: 42, waits: [{ mail_id: 43 }], thread: 't', btcc_msg_id: '42' }
+  seed.write('event', 'first', 'closed', refs)
+  seed.write('msg', 'old', 'done', { event: 'first' })
+  seed.write('msg', 'pending', 'queued')
+  seed.write('event', 'live', 'open', refs)
+  for (let i = 0; i < 300; i++) {
+    seed.write('event', 'e' + i, 'closed')
+    seed.write('msg', 'm' + i, 'done')
+  }
+  seed.close()
+  const journal = new Journal(path)
+  try {
+    journal.load()
+    const events = createEvents(journal), main = createMain({ journal } as MainEnv)
+    const byRef = (reference: string) => events.rows(undefined, { reference }).map(r => r.id)
+    for (const key of ['event-item:42', 'event-item:43', 'decision:42', 'wait:43', 'btcc:42'])
+      expect(byRef(key)).toEqual(['first', 'live'])
+    expect(events.rows(undefined, { thread: 't' }).map(r => r.id)).toEqual(['first', 'live'])
+    expect(events.rows(undefined, 'pending').map(r => r.id)).toEqual(['live'])
+    expect(main.items(undefined, { event: 'first' }).map(r => r.id)).toEqual(['old'])
+    for (const view of [events.rows, main.items]) {
+      let inspected = 0
+      const rows = view(() => { inspected++; return true })
+      expect(inspected).toBe(129)
+      expect(rows[0]!.state).not.toMatch(/^(done|closed)$/)
+      expect(rows[1]!.id).toMatch(/^[em]172$/)
+      expect(rows.at(-1)!.id).toMatch(/^[em]299$/)
+    }
+    journal.write('event', 'first', 'open', { onsen_items: null, decision_mail_id: null })
+    expect(byRef('event-item:42')).toEqual(['live'])
+    expect(byRef('decision:42')).toEqual(['live'])
+    expect(byRef('btcc:42')).toEqual(['first', 'live'])
+    journal.write('event', 'first', 'closed', { btcc_msg_id: '99', waits: null })
+    expect(byRef('btcc:42')).toEqual(['live'])
+    expect(byRef('btcc:99')).toEqual(['first'])
+    expect(byRef('wait:43')).toEqual(['live'])
+  } finally { journal.close() }
 })
