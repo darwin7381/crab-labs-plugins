@@ -104,6 +104,9 @@ export type Cfg = {
    *  thought, each run a new session): a Call or follow-up that carries no thread joins this thread's one session instead of starting a new
    *  one; one that carries a thread keeps its own; a person's conversation (Joey's DM) keeps its own. null: none, a new session per item */
   homeThread?: string | null
+  /** CODEX_RUNNER_ACK=1 (WO-235, Joey TG mnemosyne:286): a person's message is answered at once with one line that it was taken, the way a
+   *  Claude member acks before it works; the real answer follows when the run ends */
+  ack?: boolean
   /** CODEX_RUNNER_HOME_THREAD was set but is no thread (named once at start; ignored) */
   homeThreadBad?: string | null
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
@@ -165,6 +168,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     keepMs: /^(0|off)$/i.test((env.CODEX_RUNNER_KEEP_H ?? '').trim()) ? 0 : num(env.CODEX_RUNNER_KEEP_H, 24) * 3_600_000,
     sweepMs: num(env.CODEX_RUNNER_SWEEP_S, 3600) * 1000,
     homeThread: THREAD_RE.test((env.CODEX_RUNNER_HOME_THREAD ?? '').trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim() : null,
+    ack: env.CODEX_RUNNER_ACK === '1',
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
@@ -891,7 +895,16 @@ export class CodexRunner {
     this.changed(j)                                                // the job is on disk before its key is
     if (key) this.inbox.record(key)
     this.pump()
+    if (this.cfg.ack) void this.ackPerson(j)
     return 'delivered'
+  }
+  /** WO-235: one line into the person's conversation as soon as the message is taken (CODEX_RUNNER_ACK=1); idempotent per job */
+  private async ackPerson(j: Job): Promise<void> {
+    const ahead = this.state.jobs.filter(x => x !== j && ['queued', 'starting', 'running', 'lookup'].includes(x.state)).length
+    const body = ahead ? `收到，排在 ${ahead} 件工作後面，輪到就開始，做完回你。` : '收到，開始處理，做完回你。'
+    const r = await this.postOut(j, { conversation_id: j.conversation_id, idem_key: `codex:ack:${this.cfg.agent}:${j.id}`, sent_at: this.iso(),
+      body, sender: 'main', turn_id: `codex-${j.id}` })
+    if (r?.status !== 200) this.log('warn', `${j.id}: the line that the message was taken did not go out: ${r ? `HTTP ${r.status}` : 'no answer'}`)
   }
 
   // ---------------------------------------------------------------- take: what Joey says on the page

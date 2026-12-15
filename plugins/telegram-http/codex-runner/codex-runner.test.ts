@@ -995,6 +995,18 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(r.stats.reports_retried).toBeGreaterThanOrEqual(1)
   })
 
+  test('WO-235: CODEX_RUNNER_ACK=1 — a person\'s message is acknowledged at once, then answered when the run ends', async () => {
+    const { onsen, cfg } = setup()
+    cfg.ack = true
+    onsen.pushPerson(pm(8601, { text: 'ack me' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.records.length === 2 && r.state.jobs[0]?.state === 'done', 10_000, 'ack and answer')
+    expect(onsen.records[0].idem_key).toMatch(/^codex:ack:codex:j\d+$/)
+    expect(onsen.records[0].body).toContain('收到')
+    expect(onsen.records[1].body).toContain('ack me')
+  })
+
   test('WO-235: an answer whose key already names another message (409) is sent once more under a fresh key, not dropped', async () => {
     const { onsen, cfg } = setup()
     onsen.newStyleStatus.push(409)
