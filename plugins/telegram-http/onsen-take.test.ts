@@ -1,4 +1,3 @@
-import { PeerResultHandoff } from './peer-results.ts'
 import { PeerDeliveries } from './onsen-peer-deliveries.ts'
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
@@ -3105,14 +3104,13 @@ async function pendingResult(route: ResultRoute, lookup = false) {
 test.each([403, 409, 422])('five direct HTTP %i refusals archive a filed result, release the lease and notify once', async status => {
   const r = await pendingResult('claim'), row = r.row!
   const notices: string[] = []
-  r.client.cfg.peerResults = { handoff: new PeerResultHandoff(join(r.dir, 'handoff')), resolve: () => null,
-    notify(key, text) { notices.push(key + ' ' + text); return true } }
   r.f.resultStatuses.set(r.id, [401, 408, 425, 429, 503, status, status, status, status, status])
   for (let i = 0; i < 9; i++) await r.sync()
   expect(r.claims.renewable(false)).toEqual([row.id])
   expect(row.state).toBe('claimed')
   expect(existsSync(r.client.rejected)).toBe(false)
   const restored = new OnsenClient(r.client.cfg)
+  restored.onResultRefused = () => false // main offline
   const claims = new Claims(r.file, restored, () => {}, () => {}, r.f.now)
   clean.push(() => { claims.stop(); restored.stop() })
   restored.watchItemReports(l => claims.replay(l), (...args) => claims.acknowledged(...args))
@@ -3125,7 +3123,12 @@ test.each([403, 409, 422])('five direct HTTP %i refusals archive a filed result,
   const archive = JSON.parse(readFileSync(restored.rejected, 'utf8'))
   expect(archive.why).toContain('HTTP ' + status)
   expect(archive.line.r.idem).toBe(r.idem)
-  for (let i = 0; i < 2; i++) await new OnsenClient(r.client.cfg).syncNow(true)
+  for (let i = 0; i < 2; i++) {
+    const client = new OnsenClient(r.client.cfg)
+    client.onResultRefused = (key, text) => { notices.push(key + ' ' + text); return true }
+    await client.syncNow(true)
+    expect(client.pendingBytes()).toBe(0)
+  }
   expect(notices).toHaveLength(1)
   expect(notices[0]).toContain('run 882')
   expect(notices[0]).toContain('HTTP ' + status)

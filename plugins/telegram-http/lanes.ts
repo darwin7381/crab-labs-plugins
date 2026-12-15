@@ -4455,15 +4455,21 @@ function threadSummary(thread: string): string {
 let itemReceiver: import('./onsen-receive.ts').ItemReceiver | undefined
 const receiptedSchedule = (ref: ItemRef) => ref.kind === 'schedule' && itemReceiver?.claims.hasScheduleReceipt(ref.onsen_item_id)
 let itemWriter: ItemWriter | undefined
-type ItemClient = Pick<OnsenClient, 'recordItemWrite' | 'writtenItemId' | 'hasPendingItemCreate' | 'onItemCreateSettled' | 'rejectedSelfCreates'>
+type ItemClient = Pick<OnsenClient, 'recordItemWrite' | 'writtenItemId' | 'hasPendingItemCreate' | 'onItemCreateSettled' | 'onResultRefused' | 'rejectedSelfCreates'>
 let itemClient: ItemClient | undefined
 let waitingForFollowupId = false
 export function useItemReceiver(receiver: typeof itemReceiver, client?: ItemClient): void {
-  if (itemClient) itemClient.onItemCreateSettled = undefined
+  if (itemClient) {
+    itemClient.onItemCreateSettled = undefined
+    itemClient.onResultRefused = undefined
+  }
   itemReceiver = receiver
   itemClient = client
   itemWriter = client?.recordItemWrite.bind(client)
-  if (client) client.onItemCreateSettled = settleReminderWrite
+  if (client) {
+    client.onItemCreateSettled = settleReminderWrite
+    client.onResultRefused = (key, text) => deliverPrivateNotice(key, 'receipt_upload_failed', text)
+  }
   restoreRejectedReminders()
 }
 
@@ -7400,7 +7406,6 @@ export function deliverWatchNotice(id: string, text: string, deadline?: number):
 }
 
 export function deliverPeerFailure(id: string, text: string): boolean {
-  if (id.startsWith('result-refused:')) return deliverPrivateNotice(id, 'receipt_upload_failed', text)
   return deliverPrivateNotice('peer-failed-' + id, 'peer_delivery_failed', text)
 }
 

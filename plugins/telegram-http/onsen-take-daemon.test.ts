@@ -178,6 +178,29 @@ test('watch_keep on a take member binds one local result to the main without sen
   expect(notices()).toHaveLength(1)
 }, 25000)
 
+test('a refused schedule upload survives restart and notifies the main once without an inbox partner', async () => {
+  const { d, offers, hook } = await connectedMain(root => {
+    const dir = join(root, 'tg', 'onsen')
+    mkdirSync(dir, { recursive: true })
+    // Simulate a crash after the final PUT, before archiving and queuing the notice.
+    const receipt = { event: 'lane', call_id: '91', run_id: '92', idem: 'call:91:result', body: { result: { outcome: 'ok' } } }
+    writeFileSync(join(dir, 'scheduled-results.json'), JSON.stringify({
+      'fifo:call:91:result': { receipt, putStatus: 422, refusals: 5, rejection: { putId: '91', said: 'invalid', code: 'invalid' } },
+    }))
+    return {}
+  })
+  const notices = () => offers.filter(n => n.meta.kind === 'receipt_upload_failed')
+  await waitFor(() => notices().length > 0, 16000)
+  expect(notices()[0].content).toMatch(/Call 91.*run 92.*HTTP 422.*請勿重跑/)
+  await hook('UserPromptSubmit', { dids: notices()[0].meta.did.split(',') })
+  await hook('Stop', { phase: 'final' })
+  const scheduled = join(d.state, 'onsen', 'scheduled-results.json')
+  await waitFor(() => !readFileSync(scheduled, 'utf8').includes('resultNotice'), 12000)
+  expect(notices()).toHaveLength(1)
+  expect(d.f.calls.filter(req => req.path === '/v1/calls/91/state')).toBeEmpty()
+  expect(d.journal().filter(r => r.rec === 'run')).toBeEmpty()
+}, 32000)
+
 test('a guarded outbox refusal reaches the sending main once with the newer messages', async () => {
   const inbox = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => Response.json({ member: 'adam', pending: [] }) })
   clean.push(async () => { await inbox.stop(true) })

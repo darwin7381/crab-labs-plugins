@@ -138,6 +138,7 @@ type UnreceiptedSchedule = Pick<ItemReport, 'item_id' | 'resultFor'> & { mainSes
 type PendingResult = {
   peer?: PeerResult
   peerNotice?: string
+  resultNotice?: string
   receipt?: ResultLine; completion?: ItemReport; putStatus?: number; released?: true
   noReceipt?: UnreceiptedSchedule
   refused?: number; refusals?: number; rejection?: ResultRejection; rejectionLogged?: true; archived?: true
@@ -779,11 +780,12 @@ export class OnsenClient {
         this.saveScheduled()
       }
     }
-    this.finishPeerResult(key)
+    this.finishResult(key)
   }
-  private finishPeerResult(key: string): void {
-    const notice = this.scheduled[key]?.peerNotice
-    if (notice && !this.cfg.peerResults?.notify(key, notice)) return
+  private finishResult(key: string): void {
+    const entry = this.scheduled[key]
+    if (entry?.peerNotice && !this.cfg.peerResults?.notify(key, entry.peerNotice)) return
+    if (entry?.resultNotice && !this.onResultRefused?.(key, entry.resultNotice)) return
     delete this.scheduled[key]
     this.scheduledRetry.delete(key)
     this.saveScheduled()
@@ -791,7 +793,7 @@ export class OnsenClient {
   private async syncScheduled(claim: string, force: boolean): Promise<void> {
     const entry = this.scheduled[claim]
     if (!entry) return
-    if (entry.peerNotice) return this.finishPeerResult(claim)
+    if (entry.peerNotice || entry.resultNotice) return this.finishResult(claim)
     if (entry.peer) {
       if (force || Date.now() >= (this.scheduledRetry.get(claim) ?? 0)) await this.syncPeerResult(claim, entry.peer)
       return
@@ -807,7 +809,7 @@ export class OnsenClient {
         if (this.scheduled[claim] !== entry) return
         const refused = !!r.putId && refusedForGood(r)
         if (refused) entry.refusals = (entry.refusals ?? 0) + 1
-        if (r.putId && refused && (r.status === 404 || entry.refusals! >= RESULT_REFUSAL_LIMIT)) {
+        if (r.putId && (r.status === 404 || refused && (entry.refusals ?? 0) >= RESULT_REFUSAL_LIMIT)) {
           entry.putStatus = r.status
           entry.rejection = { putId: r.putId, said: callSaid(r.json), code: errCode(r.json) }
           this.saveScheduled()
@@ -845,11 +847,11 @@ export class OnsenClient {
         entry.archived = true
         // Persist the notice separately so waiting for the main never holds the Item.
         // The private delivery's stable Call key deduplicates retries across restarts.
-        if (status !== 404 && this.cfg.peerResults) {
+        if (status !== 404 && this.onResultRefused) {
           const id = entry.rejection.putId
           const run = 'run_id' in receipt ? `（排程 run ${receipt.run_id}）` : ''
           this.scheduled['result-refused:' + id] = {
-            peerNotice: `Call ${id}${run} 的回執上傳遭拒 ${RESULT_REFUSAL_LIMIT} 次（HTTP ${status}），已存入 rejected.jsonl，停止重送。請勿重跑工作。`,
+            resultNotice: `Call ${id}${run} 的回執上傳遭拒 ${RESULT_REFUSAL_LIMIT} 次（HTTP ${status}），已存入 rejected.jsonl，停止重送。請勿重跑工作。`,
           }
         }
         this.settleCall(receipt.idem, { fate: 'refused', status, said: entry.rejection.said })
@@ -945,6 +947,7 @@ export class OnsenClient {
   private itemWriteAck?: (write: ItemWrite, row?: import('./onsen-items.ts').InboxItem) => void
   watchItemWrites(ack: NonNullable<typeof this.itemWriteAck>): void { this.itemWriteAck = ack }
   mayWithdrawKeepwarm?: (row: import('./onsen-items.ts').InboxItem) => boolean
+  onResultRefused?: (key: string, message: string) => boolean
   onItemCreateSettled?: (key: string, id?: string) => void
   hasPendingItemCreate(keys: Set<string>): boolean {
     for (const line of this.pendingLines()) {
@@ -1438,7 +1441,7 @@ export class OnsenClient {
     const jobs = new Map<string, Promise<void>>()
     const startPending = () => {
       for (const [key, entry] of Object.entries(this.scheduled)) {
-        if (!(entry.peer || entry.peerNotice || enabled && (entry.receipt || entry.completion)) || jobs.has(key)) continue
+        if (!(entry.peer || entry.peerNotice || entry.resultNotice || enabled && (entry.receipt || entry.completion)) || jobs.has(key)) continue
         if (entry.archived && !entry.completion) {
           this.closeMissingClaim(entry)
           if (!entry.completion) continue
@@ -1471,7 +1474,7 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.peer || entry.peerNotice || entry.completion || (entry.receipt && !entry.archived))
+    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.peer || entry.peerNotice || entry.resultNotice || entry.completion || (entry.receipt && !entry.archived))
     active.push(...Object.entries(this.deferredResults()).filter(([, entry]) => pendingLegacyResult(entry)))
     const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
     try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }
