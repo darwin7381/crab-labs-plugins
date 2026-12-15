@@ -738,7 +738,7 @@ export class CodexRunner {
     else if (this.cfg.homeThreadBad) this.log('warn', `CODEX_RUNNER_HOME_THREAD=${JSON.stringify(this.cfg.homeThreadBad)} is no thread (<agent>#t-<hex>): ignored, a new session per item`)
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
-    else if (this.cfg.engine === 'agy') this.log('info', 'Agy runs with the inherited home and --sandbox --mode auto')
+    else if (this.cfg.engine === 'agy') this.log('info', `Agy runs with the inherited home and ${this.cfg.sandbox === 'danger-full-access' ? '--dangerously-skip-permissions' : '--sandbox --mode auto'}`)
     else this.log('info', this.cfg.codexHome ? `Codex runs with its own home ${this.cfg.codexHome} (HOME ${this.cfg.childHome})` : 'Codex runs with the inherited home (CODEX_RUNNER_CODEX_HOME=inherit)')
     this.installTmuxShim()
     this.recover()
@@ -1285,7 +1285,7 @@ export class CodexRunner {
       : [head, ...(j.context?.length ? ['', ...j.context] : [])]
     const text = [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
     const effort = j.dev ? this.cfg.devEffort ?? this.cfg.effort : this.cfg.effort     // Chiron #200750: #dev at max, the rest as set
-    if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, this.cfg.model, effort, text, j.images ?? [])
+    if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, this.cfg.model, effort, text, j.images ?? [], this.cfg.sandbox === 'danger-full-access')
     const model = [...(this.cfg.model ? ['-m', this.cfg.model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       ...(j.dev ? ['-c', 'sandbox_workspace_write.network_access=true'] : [])]   // #dev: 127.0.0.1 and the throwaway PG (it opens the internet too)
     return ['exec', '--skip-git-repo-check', '-s', this.cfg.sandbox, '-C', j.dir!, ...model, ...(j.resumed ? ['resume', j.resumed] : []), ...out, ...imgs, '--', text]

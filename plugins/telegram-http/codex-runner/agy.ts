@@ -3,9 +3,11 @@
 import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 
-export function agyArgv(dir: string, session: string | null, model: string | null, effort: string | null, text: string, images: string[]): string[] {
+/** full: CODEX_RUNNER_SANDBOX=danger-full-access, the fleet's way (Claude members run with skipped permissions; Joey TG mnemosyne:303 on
+ *  KOT Astra's sandbox): no --sandbox, every tool permission granted. Otherwise --sandbox --mode auto */
+export function agyArgv(dir: string, session: string | null, model: string | null, effort: string | null, text: string, images: string[], full = false): string[] {
   const prompt = [text, ...images.map(p => '圖片附件，請讀取 @' + JSON.stringify(basename(p)))].join('\n')
-  return ['--output-format', 'stream-json', '--sandbox', '--mode', 'auto', '--disable-slash-commands', '--add-dir', dir,
+  return ['--output-format', 'stream-json', ...(full ? ['--dangerously-skip-permissions'] : ['--sandbox', '--mode', 'auto']), '--disable-slash-commands', '--add-dir', dir,
     ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
     ...(session ? ['--conversation', session] : []), '-p=' + prompt]
 }
