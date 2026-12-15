@@ -340,6 +340,8 @@ export type Job = {
   merged?: string[]; merged_into?: string
   /** WO-236: the messages this run answers, in order (this job's own first), for the prompt */
   parts?: Array<{ id: string; mid: string; at: string; text: string; context?: string[] }>
+  /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
+  answer_to?: string
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -844,7 +846,11 @@ export class CodexRunner {
     }
     const p = (it.payload ?? {}) as Record<string, any>
     const callId = (it as any).call_id != null ? String((it as any).call_id) : null
-    if (callId && this.state.jobs.some(j => j.call_id === callId)) { if (key) this.inbox.record(key); return 'duplicate' }
+    if (callId && this.state.jobs.some(j => j.call_id === callId || j.answer_to === callId)) { if (key) this.inbox.record(key); return 'duplicate' }
+    if (callId && it.kind === 'peer_call') {
+      const own = await this.ownCall(callId)
+      if (own) return this.takeAnswer(it, key, callId, own.number)
+    }
     const n = Number.isInteger(p.msg_id) ? p.msg_id : Number.isInteger(it.refs?.btcc_msg_id) ? it.refs!.btcc_msg_id as number : null
     const thread = threadOf(it as any)
     // a reply to Codex's answer (reply_to_id) is no Call in Onsen (it answers no Call Codex made): it is the caller's next item in that thread
@@ -898,6 +904,50 @@ export class CodexRunner {
 
   // ---------------------------------------------------------------- take: a person's message (person_message, WO-193 / WO-196)
   /** a person_message item → a job as a page say is (written before the ack); one without its message or conversation id is acked and left */
+  /** WO-237: a Call this member itself made (Onsen brings its answer in with the same call_id): its number, else null (someone else's Call,
+   *  or Onsen not answering: then it goes on as a Call, as before) */
+  private async ownCall(callId: string): Promise<{ number: number | null } | null> {
+    let r: Answer = null
+    try { r = await this.onsen.req('GET', `/v1/calls/${encodeURIComponent(callId)}`) } catch { return null }
+    const c = r?.status === 200 ? (r.json?.data ?? r.json) : null
+    return c && c.caller === this.cfg.agent ? { number: Number.isInteger(Number(c.number)) ? Number(c.number) : null } : null
+  }
+  /** WO-237: which job made a Call: its run's events carry Onsen's /send answer with that call_id (Codex calls from inside its run) */
+  private originOf(callId: string): Job | null {
+    const needles = [`"call_id":"${callId}"`, `\\"call_id\\":\\"${callId}\\"`]
+    for (const j of this.state.jobs.slice(-60).reverse()) {
+      if (!j.dir || !j.n) continue
+      let text = ''
+      try { text = readFileSync(join(j.dir, '.codex-runner', `run-${j.n}.jsonl`), 'utf8') } catch { continue }
+      if (needles.some(n => text.includes(n))) return j
+    }
+    return null
+  }
+  /** WO-237 (Mnemosyne #209963; j44: Nestor's answer to KOT Astra's Call 19779 was taken for a new Call, refused 403 and dropped): the answer to
+   *  a Call this member made goes back into the session that made it. Made for a person (the person's conversation): read there, the reaction
+   *  answered into that conversation. Made for anything else: read in that session, answered to nobody */
+  private takeAnswer(it: PullItem, key: string | null, callId: string, number: number | null): HandResult {
+    const p = (it.payload ?? {}) as Record<string, any>
+    const origin = this.originOf(callId)
+    const atts: Att[] = Array.isArray((it as any).attachments) ? (it as any).attachments.map((a: any) => ({ name: a?.name ?? null, mime: a?.mime ?? null, kind: a?.kind ?? null, url: a?.url ?? null })) : []
+    const text = `（${it.sender} 回覆了你打給他的呼叫 #${number ?? callId}）\n\n${String(p.text ?? '')}`
+    const base = { id: `j${++this.state.seq}`, text, attachments: atts, state: 'queued' as JobState, received_at: this.iso(), caller: it.sender, kind: 'answer', answer_to: callId }
+    let j: Job
+    if (origin?.source === 'person' && origin.conversation_id) {
+      j = { ...base, source: 'person', key: origin.key, conversation_id: origin.conversation_id, via: 'onsen', ...(origin.chat ? { chat: origin.chat } : {}) }
+    } else {
+      const thread = threadOf(it as any)
+      const t = origin?.thread ?? thread ?? this.cfg.homeThread ?? newThread(this.cfg.agent)
+      j = { ...base, source: 'call', key: origin?.key ?? `t:${t}`, thread: t, thread_given: true, call_id: null, number: null, no_reply: true, hop: 0 }
+    }
+    this.state.jobs.push(j)
+    this.log('info', `${j.id}: ${it.sender} 回覆了 ${this.cfg.agent} 打的呼叫 ${callId}${number != null ? `（#${number}）` : ''}：交回 ${origin ? `${origin.id} 的` : '（找不到是哪一件打的）'} session，`
+      + (j.source === 'person' ? `讀完的反應回對話 ${j.conversation_id}` : '讀完不回給任何人'))
+    this.changed(j)
+    if (key) this.inbox.record(key)
+    this.pump()
+    return 'delivered'
+  }
   private takePerson(it: PullItem, key: string | null): HandResult {
     const p = (it.payload ?? {}) as Record<string, any>
     const mid = p.message_id != null ? String(p.message_id) : ''

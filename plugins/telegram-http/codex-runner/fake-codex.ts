@@ -58,6 +58,10 @@ async function main(): Promise<void> {
   }
   if (/\bKID\b/.test(text)) { const k = spawn('sleep', ['30'], { stdio: 'ignore' }); k.unref(); log({ ev: 'kid', pid: process.pid, kid: k.pid }) }
   if (resume && process.env.FAKE_CODEX_RESUME_SLEEP) await new Promise(r => setTimeout(r, Number(process.env.FAKE_CODEX_RESUME_SLEEP) * 1000))
+  // CALLOUT:<id>:<to>  a command whose output is Onsen's /send answer for a Call <id> to <to> (Codex calling a peer from inside its run)
+  for (const m of text.matchAll(/CALLOUT:(\w+):([\w-]+)/g))
+    console.log(JSON.stringify({ type: 'item.completed', item: { id: `cmd_${m[1]}`, type: 'command_execution', command: 'bun -e send', exit_code: 0,
+      aggregated_output: `200 ${JSON.stringify({ results: [{ to: m[2], seq: 1, duplicate: false, call_id: m[1], pulling: true }] })}` } }))
   // NOTES:<n>  n commentary messages (agent_message phase commentary), 0.4 s apart, before anything else
   const notes = /NOTES:(\d+)/.exec(text)
   if (notes) for (let i = 1; i <= Number(notes[1]); i++) {

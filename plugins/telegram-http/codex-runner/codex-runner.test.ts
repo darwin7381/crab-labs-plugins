@@ -995,6 +995,25 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(r.stats.reports_retried).toBeGreaterThanOrEqual(1)
   })
 
+  test('WO-237: the answer to a Call this member made goes back into the session that made it, and the reaction to the person it was made for', async () => {
+    const { onsen, cfg, log, codexLog } = setup()
+    onsen.pushPerson(pm(9201, { text: 'ask nestor CALLOUT:19779:nestor' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done' && onsen.records.length === 1, 10_000, 'the first run')
+    onsen.call('19779', 'codex', 44126)                                         // codex is the caller: Onsen brings nestor's answer in
+    onsen.push({ sender: 'nestor', call_id: '19779', payload: { text: 'here is the definition', no_reply: true }, dedupe: 'call-result:19779' })
+    await until(() => onsen.records.length === 2, 10_000, 'the reaction')
+    const j = r.state.jobs.find(x => x.answer_to === '19779')!
+    expect(j).toMatchObject({ source: 'person', key: r.state.jobs[0]!.key, conversation_id: '7001' })
+    expect(onsen.statesOf('19779')).toEqual([])                                 // not taken as a Call: no accept, no 403
+    expect(onsen.records[1]).toMatchObject({ conversation_id: '7001' })
+    expect(onsen.records[1].body).toContain('nestor 回覆了你打給他的呼叫 #44126')
+    expect(onsen.records[1].body).toContain('resumed=yes')                     // the session that made the Call
+    expect(codexLog().filter(x => x.ev === 'start').at(-1).text).toContain('here is the definition')
+    expect(log.some(l => l.includes('回覆了 codex 打的呼叫 19779') && l.includes(`交回 ${r.state.jobs[0]!.id} 的 session`))).toBe(true)
+  }, 20_000)
+
   test('WO-236: messages of one session queued behind a run go into the next run together: one Codex run, one answer, each message\'s facts', async () => {
     const { onsen, cfg, log, codexLog } = setup()
     onsen.pushPerson(pm(9101, { text: 'first SLEEP:1.5' }))
