@@ -1,6 +1,6 @@
 // Private scratch space for a single Journal. A later transition can reopen
 // any completed row. The append-only JSONL remains the only durable state.
-import { mkdtempSync, rmSync } from 'node:fs'
+import { lstatSync, mkdtempSync, readdirSync, rmSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
@@ -46,12 +46,51 @@ export function matches(r: Row, selection: Selection): boolean {
 type Saved = { body: string }
 const keys = Object.keys(tags) as (keyof typeof tags)[]
 
+const scratch = new Map<string, WeakRef<Database>>()
+
+function removeScratch(dir: string) {
+  try {
+    rmSync(join(dir, 'completed.sqlite'), { force: true })
+    rmdirSync(dir)
+    scratch.delete(dir)
+  } catch { /* Retry leftover files on a later startup. */ }
+}
+
+let initialized = false
+function initializeScratch(root: string) {
+  if (initialized) return
+  initialized = true
+  process.once('exit', () => {
+    for (const [dir, ref] of scratch) {
+      try { ref.deref()?.close() } catch { continue }
+      removeScratch(dir)
+    }
+  })
+  // A hard kill skips exit handlers. Only reclaim our own dead processes'
+  // directories, leaving live or inaccessible processes alone.
+  try {
+    for (const name of readdirSync(root)) {
+      const match = /^lanes-completed-([1-9]\d*)-[a-zA-Z0-9]{6}$/.exec(name)
+      if (!match) continue
+      try { process.kill(Number(match[1]), 0) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue
+        const dir = join(root, name)
+        try {
+          const stat = lstatSync(dir)
+          if (stat.isDirectory() && stat.uid === process.getuid?.()) removeScratch(dir)
+        } catch { /* Another process may have already cleaned it up. */ }
+      }
+    }
+  } catch { /* A writable temp directory need not be listable. */ }
+}
+
 // SQLite builds can force TEMP tables into memory even with temp_store=FILE.
-// Use a real main database with no mmap or sidecars. On Darwin and Linux the
-// open handle owns the unlinked file. Only the JSONL needs to survive a crash,
-// so keep transaction rollback but avoid a disk sync on every completion.
+// macOS SQLite cannot grow an unlinked file. Keep each Journal's private
+// main database linked until close. Only the JSONL needs to survive a crash.
 function scratchIndex() {
-  const dir = mkdtempSync(join(tmpdir(), 'lanes-'))
+  const root = tmpdir()
+  initializeScratch(root)
+  const dir = mkdtempSync(join(root, `lanes-completed-${process.pid}-`))
   const path = join(dir, 'completed.sqlite')
   let db: Database | undefined
   try {
@@ -77,19 +116,25 @@ function scratchIndex() {
       CREATE TABLE shown(event TEXT, version INTEGER, n INTEGER, PRIMARY KEY(event,version,n)) WITHOUT ROWID;
       CREATE INDEX by_digest ON shown(n);
     `)
-    return db
+    scratch.set(dir, new WeakRef(db))
+    return { db, dir }
   } catch (error) {
     db?.close()
+    removeScratch(dir)
     throw error
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  }
 }
 
 export class CompletedRows {
-  private db = scratchIndex()
+  private index = scratchIndex()
+  private db = this.index.db
   private recent = new Map<string, { row: Row; bytes: number }>()
   private recentBytes = 0
 
-  close() { this.db.close() }
+  close() {
+    this.db.close()
+    removeScratch(this.index.dir)
+  }
   // Point lookups and writes preserve identity for a turn. Bulk reads can
   // reuse those objects, but must never evict them by walking the history.
   private remember(row: Row, body?: string) {

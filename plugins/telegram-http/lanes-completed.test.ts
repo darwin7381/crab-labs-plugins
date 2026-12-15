@@ -1,10 +1,29 @@
 import { expect, test } from 'bun:test'
-import { join } from 'node:path'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { CompletedRows } from './lanes-completed.ts'
 import { Journal } from './lanes-state.ts'
 
 const file = () => join(mkdtempSync(join(tmpdir(), 'journal-fold-')), 'state.jsonl')
+
+test('scratch database stays linked as writes exceed the 1 MiB page cache', () => {
+  const rows = new CompletedRows()
+  const path = rows['db'].filename
+  try {
+    const ts = new Date().toISOString(), text = 'x'.repeat(500)
+    rows.replay(() => {
+      for (let n = 1; n <= 20_000; n++) {
+        rows.stage({ rec: 'event', id: String(n), n, state: 'open', ts, created: ts, version: 1, text })
+      }
+      return 20_000
+    })
+    expect(statSync(dirname(path)).mode & 0o777).toBe(0o700)
+    expect(statSync(path).size).toBeGreaterThan(1024 * 1024)
+    expect(rows.take('event', '1')?.text).toBe(text)
+  } finally { rows.close() }
+  expect(existsSync(dirname(path))).toBe(false)
+})
 
 test('main delivery startup and live completions bound both RSS and the JS heap', () => {
   const root = mkdtempSync(join(tmpdir(), 'journal-heap-'))
