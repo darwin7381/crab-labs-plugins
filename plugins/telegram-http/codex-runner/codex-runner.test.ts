@@ -995,6 +995,28 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(r.stats.reports_retried).toBeGreaterThanOrEqual(1)
   })
 
+  test('WO-236: messages of one session queued behind a run go into the next run together: one Codex run, one answer, each message\'s facts', async () => {
+    const { onsen, cfg, log, codexLog } = setup()
+    onsen.pushPerson(pm(9101, { text: 'first SLEEP:1.5' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'running', 10_000, 'the first runs')
+    onsen.pushPerson(pm(9102, { text: 'second question' }))
+    onsen.pushPerson(pm(9103, { text: 'third: why is it not done?' }))
+    onsen.pushPerson(pm(9104, { text: 'fourth' }))
+    await until(() => r.state.jobs.length === 4 && r.state.jobs.every(j => ['done', 'failed', 'skipped'].includes(j.state)) && onsen.records.length === 2, 15_000, 'all answered')
+    const starts = codexLog().filter(x => x.ev === 'start')
+    expect(starts).toHaveLength(2)                                              // the first, then 9102–9104 together
+    expect(starts[1].text).toContain('這段時間收到 3 則')
+    for (const t of ['second question', 'third: why is it not done?', 'fourth']) expect(starts[1].text).toContain(t)
+    expect(starts[1].text.indexOf('second question')).toBeLessThan(starts[1].text.indexOf('fourth'))
+    expect(starts[1].text).toContain('訊息 9103')
+    expect(log.some(l => l.includes('併入 2 則'))).toBe(true)
+    const merged = r.state.jobs.filter(j => j.merged_into)
+    expect(merged.map(j => j.message_id).sort()).toEqual(['9103', '9104'])
+    for (const mid of ['9102', '9103', '9104']) expect(Object.keys(factsOf(onsen, `codex:pm-${mid}:`)).sort()).toEqual(['delivered', 'in_session', 'seen', 'turn_end'])
+  }, 25_000)
+
   test('WO-235: CODEX_RUNNER_PROGRESS=1 — commentary goes into the conversation while the run goes on, each once, before the answer', async () => {
     const { onsen, cfg } = setup()
     cfg.progress = true

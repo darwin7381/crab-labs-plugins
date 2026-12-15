@@ -335,6 +335,11 @@ export type Job = {
   /** WO-235: the answer's delivery check, kept on disk so a restart does it too: the Onsen message, when it is due, how many times the
    *  answer was written again, and done once it was delivered or reported */
   delivery?: { mid: string; due: string; tries: number; done?: boolean }
+  /** WO-236: the person messages of the same session that were still queued when this one started, run together with it (their job ids;
+   *  each of those is skipped with merged_into = this one) */
+  merged?: string[]; merged_into?: string
+  /** WO-236: the messages this run answers, in order (this job's own first), for the prompt */
+  parts?: Array<{ id: string; mid: string; at: string; text: string; context?: string[] }>
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -433,6 +438,8 @@ export function contextOf(p: Record<string, any>): string[] {
 const folderOf = (s: string): string => s.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'conversation'
 const tail = (s: string, lines: number, chars: number): string => { const t = s.split('\n').slice(-lines).join('\n'); return t.length > chars ? '…' + t.slice(-chars) : t }
 const cut = (s: string, n: number): string => s.length <= n ? s : s.slice(0, n - 1) + '…'
+/** WO-236: an ISO time as 台北 MM-DD HH:MM:SS */
+const taipei = (iso: string): string => { const t = Date.parse(iso); return Number.isNaN(t) ? iso : new Date(t + 8 * 3600_000).toISOString().slice(5, 19).replace('T', ' ') }
 const dur = (ms: number): string => ms >= 60_000 ? `${Math.round(ms / 60_000)} 分鐘` : `${Math.round(ms / 1000)} 秒`
 const size = (n: number): string => n >= 1_048_576 ? `${Math.round(n / 1_048_576)} MB` : `${n} bytes`
 
@@ -999,6 +1006,7 @@ export class CodexRunner {
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
+    if (j.source === 'person') this.mergeQueued(j)
     this.openSpan(j)
     this.state.last_activity_at = this.iso()
     this.changed(j)
@@ -1033,6 +1041,24 @@ export class CodexRunner {
       this.changed(j)
       void this.report(j)
     }
+  }
+  /** WO-236 (Joey TG mnemosyne:288; a Claude member reads everything that came in during its turn at once): the person messages of this
+   *  session still queued go into this run, in the order they came, each with its time and message number. One Codex run, one answer; each
+   *  merged message keeps its own delivery facts (in_session / seen now, turn_end with this run's end) */
+  private mergeQueued(j: Job): void {
+    const more = this.state.jobs.filter(x => x !== j && x.state === 'queued' && x.source === 'person' && x.key === j.key)
+    if (!more.length) return
+    const part = (x: Job) => ({ id: x.id, mid: x.message_id ?? '', at: x.received_at, text: x.text, ...(x.context?.length ? { context: x.context } : {}) })
+    j.parts = [part(j), ...more.map(part)]
+    j.merged = more.map(x => x.id)
+    for (const x of more) {
+      x.state = 'skipped'; x.why = `併入 ${j.id}`; x.merged_into = j.id
+      x.started_at = this.iso()
+      j.attachments = [...j.attachments, ...x.attachments]
+      void this.facts(x, ['in_session', 'seen'])
+      this.changed(x)
+    }
+    this.log('info', `${j.id}: 併入 ${more.length} 則（${more.map(x => `${x.id} 訊息 ${x.message_id}`).join('、')}），一起跑一次`)
   }
   /** a #dev item (Chiron mesh 13257): the runner clones the repo into the item's folder (./repo, `git clone --reference` the local copy, so the
    *  local copy is only read) and checks out its branch (codex/call-<id> unless branch= names one; an existing branch on origin goes on from
@@ -1161,7 +1187,11 @@ export class CodexRunner {
     // a person's message may have no text (a photo with no caption); one with neither text nor attachments says its kind
     const head = j.text.trim() || (j.source === 'person' && !j.attachments.length ? `（一則沒有文字的 ${j.kind ?? 'text'} 訊息）` : '（只有附件）')
     const brief = j.dev ? [this.devBrief(j), ''] : []
-    const text = [...brief, head, ...(j.context?.length ? ['', ...j.context] : []), ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
+    const body = j.parts && j.parts.length > 1
+      ? [`（這段時間收到 ${j.parts.length} 則，照時間排；全部看完，回一則答案，每一則都要回應到）`,
+        ...j.parts.flatMap(p => ['', `[${taipei(p.at)} 訊息 ${p.mid}]`, p.text.trim() || '（只有附件）', ...(p.context ?? [])])]
+      : [head, ...(j.context?.length ? ['', ...j.context] : [])]
+    const text = [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
     const effort = j.dev ? this.cfg.devEffort ?? this.cfg.effort : this.cfg.effort     // Chiron #200750: #dev at max, the rest as set
     const model = [...(this.cfg.model ? ['-m', this.cfg.model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       ...(j.dev ? ['-c', 'sandbox_workspace_write.network_access=true'] : [])]   // #dev: 127.0.0.1 and the throwaway PG (it opens the internet too)
@@ -1416,6 +1446,13 @@ export class CodexRunner {
           j.steps.answer = true; this.save()
         }
         if (!j.steps.facts_end) { if (!(await this.facts(j, ['turn_end']))) return void (retry = true); j.steps.facts_end = true }
+        for (const id of j.merged ?? []) {                          // WO-236: each merged message's turn ends with this run
+          const x = this.state.jobs.find(y => y.id === id)
+          if (!x || x.ended_at) continue
+          x.ended_at = j.ended_at; x.outcome = j.outcome
+          if (!(await this.facts(x, ['turn_end']))) { x.ended_at = undefined; return void (retry = true) }
+          this.changed(x)
+        }
       }
       j.state = j.outcome === 'completed' ? 'done' : 'failed'
       if (j.outcome === 'completed') this.stats.completed++; else this.stats.failed++
