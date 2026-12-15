@@ -4925,6 +4925,7 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
     asWake({ kind: 'lane_exit', rule: 'exit-failed', urgency: 'ordered', lane: it.lane }, () => {
       endTask(it, lane, why, e.reached ?? '')
       for (const ev of runEvents(it)) {
+        if (!events.openObs(ev.id).length) continue
         handToMain(ev.id, lane, `${it.lane} ${why}。${e.reached ?? ''}\n原文：${ev.text}`, undefined, ev.cls ?? ev.trigger)
       }
     })
@@ -6679,11 +6680,10 @@ function startRun(it: QItem, acquired = false): void {
     // "No such tool". Only the daemon's own handler proves a call reached us.
     // A direct tools/call is also proof for clients that skipped discovery.
     const mcp = { mcp_initialized: !!tok.mcpInitialized, tools_listed: !!tok.toolsListed }
-    // Port zero is an offline runner with no lane HTTP service. Process
-    // failures before a session starts retain their existing retry policy.
-    const missing = D.httpPort > 0 && (discoveryFailed || !tok.toolsListed) && !tok.toolCalled
-      && !tok.receipt && !tok.handedOver && !it.stuckRestart && !processExit.startsWith('wall:')
-      && (processExit === 'normal' || sessionSeen || it.reconnect)
+    // An interrupted run may simply have stopped before discovery, even on
+    // resume. Port zero is an offline runner with no lane HTTP service.
+    const missing = processExit === 'normal' && D.httpPort > 0 && (discoveryFailed || !tok.toolsListed) && !tok.toolCalled
+      && !tok.receipt && !tok.handedOver && !it.stuckRestart
       && !runEvents(it).some(ev => ev.onsen_items?.some(receiptedSchedule)
         || events.obsOf(events.get(ev.id)).some(o => o.kind === 'receipt' && (o.state === 'met' || o.state === 'requested')))
     const reason = lane.status === 'closed' ? 'closed' : missing ? 'no_lane_tools' : processExit
@@ -6759,10 +6759,12 @@ function startRun(it: QItem, acquired = false): void {
       pump()
       return
     }
-    if (reason === 'died' || reason === 'timeout') {                  // 002m (G06): where each attempt died is kept for the give-up hand-over
+    // Keep the first discovery failure in the history too. A resumed
+    // process can die or time out, and the final handoff must account for both.
+    if (reason === 'died' || reason === 'timeout' || reason === 'no_lane_tools') {
       const one = (x: string | undefined, n: number) => x ? x.replace(/\s+/g, ' ').trim().slice(0, n) || undefined : undefined
       ;(it.deaths ??= []).push({ run: runId,
-        how: timedOut ? `超過 ${Math.round(LANE_MAX_RUN_MS / 1000)} 秒還沒結束，被 daemon 停下（${signal ?? 'SIGKILL'}）` : signal ? `行程被訊號 ${signal} 結束` : `行程以 exit ${code} 結束${resultJson?.subtype ? `（${resultJson.subtype}）` : ''}`,
+        how: reason === 'no_lane_tools' ? '車道工具未連線，行程以 exit 0 結束' : timedOut ? `超過 ${Math.round(LANE_MAX_RUN_MS / 1000)} 秒還沒結束，被 daemon 停下（${signal ?? 'SIGKILL'}）` : signal ? `行程被訊號 ${signal} 結束` : `行程以 exit ${code} 結束${resultJson?.subtype ? `（${resultJson.subtype}）` : ''}`,
         after_s: Math.round((Date.now() - started) / 100) / 10, calls: usage.size,
         steps: tools.slice(-DEATH_STEPS_MAX).map(stepLine),
         last_text: one(lastText || result, 120), stderr: one(errTail.split('\n').filter(l => l.trim()).slice(-2).join(' '), 160) })

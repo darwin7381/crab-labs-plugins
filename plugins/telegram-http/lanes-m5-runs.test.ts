@@ -6,6 +6,7 @@ import { test, expect, afterAll } from 'bun:test'
 import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { freePort } from './test-fixtures/tg-daemon.ts'
 process.env.LANES_FLOOD_CONTROL = '0'
 const L = await import('./lanes.ts?m5-test') as typeof import('./lanes.ts')
 const ROUTER = process.env.LANES_TEST_ROUTER ?? '/home/god/genesis/universes/002/router.json'
@@ -125,6 +126,7 @@ test('002k G11: at boot a run left running died with the daemon: exited(died, da
   process.env.LANES_DIR = d2
   const B = await import('./lanes.ts?m5-boot') as typeof import('./lanes.ts')
   B.__setClaudeBin(HANG)
+  B.__setLaneMaxRun(3000)
   B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: d2, transcriptDir: d2, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => [] } as any)
   process.env.LANES_DIR = dir
   const j = () => readFileSync(join(d2, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(l => l.rec === 'run' && l.event === 'ev-g11')
@@ -136,15 +138,16 @@ test('002k G11: at boot a run left running died with the daemon: exited(died, da
   expect(await until(() => j().some(l => l.state === 'leased' && l.run === 'adam.worker.1.r2'))).toBe(true)   // the next run is r2, not r1 again
   const before = j().length
   const B2 = await import('./lanes.ts?m5-boot2') as typeof import('./lanes.ts')
+  B.__setRetryBackoff(20)
+  B2.__setClaudeBin(OK)
   B.__setClaudeBin(OK)
   process.env.LANES_DIR = d2
   B2.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: d2, transcriptDir: d2, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => [] } as any)
   process.env.LANES_DIR = dir
   expect(j().filter(l => l.state === 'exited' && l.signal === 'daemon-restart').length).toBe(2)       // the r2 run that B left running, once; r1 not again
   expect(j().length).toBeGreaterThan(before)
-  await sleep(300)
-  Bun.spawnSync(['pkill', '-f', d2])                                                                  // nothing of this test is left running
-})
+  expect(await until(() => !B.laneBusy('adam.worker.1') && !B2.laneBusy('adam.worker.1'), 10000)).toBe(true)
+}, 15000)
 
 test('002q T6-R: at boot a run the daemon restart cut is run again only while its event still owes something (the journal fold): a CLOSED event (line and receipt met) gets no new run', async () => {
   const d2 = mkdtempSync(join(tmpdir(), 'lanes-m5-t6-'))
@@ -180,8 +183,8 @@ test('002q T6-R: at boot a run the daemon restart cut is run again only while it
   expect(j().find(l => l.rec === 'wake' && l.id === 'mesh-t6-closed').reason).toContain('owes nothing more')
   expect(await until(() => runs('mesh-t6-open').some(l => l.state === 'running' && l.attempt === 3))).toBe(true)
   B.__setClaudeBin(OK)
-  for (let i = 0; i < 50 && Bun.spawnSync(['pgrep', '-f', d2]).exitCode === 0; i++) { Bun.spawnSync(['pkill', '-f', d2]); await sleep(100) }   // nothing of this test is left running
-  expect(Bun.spawnSync(['pgrep', '-f', d2]).exitCode).toBe(1)
+  process.kill(runs('mesh-t6-open').find(l => l.state === 'running' && l.attempt === 3).pid, 'SIGTERM')
+  expect(await until(() => !B.laneBusy('adam.reflex.2'))).toBe(true)
 })
 
 test('002n E02: a run cut at --max-turns is classified cap_turns from its result record; a cap is a stop, never a retry; M3 decides what follows (here the receipt it still owes goes to the main)', async () => {
@@ -206,13 +209,18 @@ test('pull: code 0 without lane MCP leaves the alert open for main after one res
   process.env.LANES_DIR = root
   try {
     B.__setClaudeBin(OK) // exits 0 with no MCP traffic
-    B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: 17631,
+    B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: await freePort(),
       log: () => {}, authOk: () => false, registryNames: () => [] } as any)
     const ev = { id: 'mesh-43013', source: 'mesh', from: 'alert-dispatcher', verified: true, text: '[P2] service delay',
       meta: {}, notif: { method: '', params: {} } } as const
     const d = await B.routeEvent(ev)
     expect(d.target).toBe('lane')
+    const rider = { ...ev, id: 'already-settled' }
+    B.__events().open(rider.id, { class: 'alert', owner: d.lane!, obligations: [] })
+    B.__runSteer(d.lane!, rider)
+    expect(B.__runEvents(d.lane!)).toContain(rider.id)
     expect(await until(() => !B.laneBusy(d.lane!))).toBe(true)
+    expect(B.__main().items(r => r.event === rider.id)).toHaveLength(0)
     const attempts = readFileSync(join(root, 'lanes.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
       .filter(r => r.event === ev.id && r.kind === 'exit')
     expect(attempts.map(r => [r.exit_code, r.reason, r.closers])).toEqual([[0, 'no_lane_tools', []], [0, 'no_lane_tools', []]])
@@ -225,3 +233,50 @@ test('pull: code 0 without lane MCP leaves the alert open for main after one res
     else process.env.LANES_DIR = before
   }
 })
+
+test('an interrupted lane before discovery keeps its real exit, backoff and handoff reason', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lanes-interrupted-'))
+  copyFileSync(ROUTER, join(root, 'router.json'))
+  const B = await import('./lanes.ts?m5-interrupted') as typeof import('./lanes.ts')
+  const before = process.env.LANES_DIR
+  process.env.LANES_DIR = root
+  try {
+    B.__setRetryBackoff(50)
+    B.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: root, transcriptDir: root, httpPort: await freePort(),
+      log: () => {}, authOk: () => false, registryNames: () => [] } as any)
+    const init = `echo '{"type":"system","subtype":"init","session_id":"started"}'`
+    const run = async (bin: string) => {
+      B.__setClaudeBin(bin)
+      const ev = sched('interrupt-' + n)
+      const d = await B.routeEvent(ev)
+      expect(await until(() => !B.laneBusy(d.lane!))).toBe(true)
+      const rows = readFileSync(join(root, 'lanes/state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+        .filter(r => r.rec === 'run' && r.event === ev.id)
+      const hand = B.__main().items(r => r.kind === 'handoff' && r.event === ev.id)
+      expect(hand).toHaveLength(1)
+      expect(hand[0].notif.params.content).not.toContain('續接後車道工具仍未連線')
+      return { reasons: rows.filter(r => r.state === 'exited').map(r => r.reason),
+        retries: rows.filter(r => r.state === 'queued' && r.not_before), text: hand[0].notif.params.content }
+    }
+    const died = await run(script('resume-dies.sh', `${init}
+case " $* " in *" --resume "*) exit 3 ;; esac
+exit 0`))
+    expect(died.reasons).toEqual(['no_lane_tools', 'died', 'died'])
+    expect(died.retries).toHaveLength(1)
+    expect(died.text).toContain('行程以 exit 3 結束')
+    const cap = await run(script('init-cap.sh', `${init}
+echo '{"type":"result","subtype":"error_max_turns","is_error":true}'
+exit 1`))
+    expect(cap.reasons).toEqual(['cap_turns'])
+    expect(cap.text).toContain('到了回合上限')
+    B.__setLaneMaxRun(200)
+    const timeout = await run(script('init-timeout.sh', `${init}
+exec sleep 30`))
+    expect(timeout.reasons).toEqual(['timeout', 'timeout', 'timeout'])
+    expect(timeout.retries).toHaveLength(2)
+    expect(timeout.text).toContain('被 daemon 停下')
+  } finally {
+    if (before === undefined) delete process.env.LANES_DIR
+    else process.env.LANES_DIR = before
+  }
+}, 15000)
