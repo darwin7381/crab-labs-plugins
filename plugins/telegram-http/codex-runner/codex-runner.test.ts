@@ -485,6 +485,40 @@ describe('a Call', () => {
     expect(Object.keys(r.state.sessions)).toEqual([`t:${T}`])
   })
 
+  test('the home thread (CODEX_RUNNER_HOME_THREAD; Joey TG nestor:13383): Calls with no thread share its one session, one at a time; a thread of their own keeps its own', async () => {
+    const H = 'codex#t-aaaa1111bbbb'
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_HOME_THREAD: ` ${H} ` }).homeThread).toBe(H)
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_HOME_THREAD: 'not a thread' }).homeThread).toBeNull()
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_HOME_THREAD: 'not a thread' }).homeThreadBad).toBe('not a thread')
+    expect(configFromEnv({ HOME: '/x' }).homeThread).toBeNull()
+    const { onsen, cfg, codexLog, log } = setup({ homeThread: H })
+    onsen.call('201', 'scheduler', 901); onsen.call('202', 'nestor', 902)
+    // the schedule's run and a peer's call, neither with a thread, arriving together: the second waits for the first, then resumes its session
+    onsen.push({ sender: 'scheduler', payload: { text: 'SLEEP:0.4 the 30-minute run', msg_id: 901 }, refs: { schedule: 669, run: 1 }, dedupe: 'msg:901', call_id: '201' })
+    onsen.push({ sender: 'nestor', payload: { text: 'what did you decide in that run?', msg_id: 902 }, dedupe: 'msg:902', call_id: '202' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => done(onsen, '201')() && done(onsen, '202')() && onsen.sends.length === 2, 10_000, 'Calls 201 and 202 and their replies')
+    const folder = join(cfg.root, 'cv-scheduler', 'codex-t-aaaa1111bbbb')
+    const starts = codexLog().filter(x => x.ev === 'start'), ends = codexLog().filter(x => x.ev === 'end')
+    const first = readEvents(join(folder, '.codex-runner', 'run-1.jsonl')).session
+    expect(starts.map(x => x.resume)).toEqual([null, first])
+    expect(starts.every(x => x.dir === folder)).toBe(true)
+    expect(starts[1].at).toBeGreaterThanOrEqual(ends[0].at)                  // one session: never two at once
+    expect(onsen.sends.map(s => s.payload.thread)).toEqual([H, H])         // a reply_to on either answer comes back to the home thread
+    expect(log.some(l => l.includes(`home thread ${H}`))).toBe(true)
+    // a Call that carries its own thread: its own session, not the home one
+    const T = 'chiron#t-cccc2222dddd'
+    onsen.call('203', 'chiron', 903)
+    onsen.push({ sender: 'chiron', payload: { text: 'a separate matter', msg_id: 903, thread: T }, refs: { thread: T }, dedupe: 'msg:903', call_id: '203' })
+    await until(() => done(onsen, '203')() && onsen.sends.length === 3, 10_000, 'Call 203')
+    const s3 = codexLog().filter(x => x.ev === 'start')[2]
+    expect(s3.resume).toBeNull()
+    expect(s3.dir).toBe(join(cfg.root, 'cv-chiron', 'chiron-t-cccc2222dddd'))
+    expect(onsen.sends[2].payload.thread).toBe(T)
+    expect(Object.keys(r.state.sessions).sort()).toEqual([`t:${T}`, `t:${H}`].sort())
+  })
+
   test('a reply with no thread its daemon could fill in: a new session, answered with its own number', async () => {
     const { onsen, cfg, codexLog } = setup()
     onsen.push({ sender: 'athena', payload: { text: 'about your last answer', msg_id: 1501, reply_to_id: 4712 }, dedupe: 'msg:1501' })

@@ -127,6 +127,7 @@ bun codex-runner.ts --profile       # once: display name Codex, role 外部模�
 | `CODEX_RUNNER_TMUX` | the first of `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux`, `/usr/bin/tmux` | the real tmux behind the per-job shim (below); none found: no shim |
 | `CODEX_RUNNER_KEEP_H` | `24` | hours a finished folder stays unused before the sweep removes it (`0`/`off`: never) |
 | `CODEX_RUNNER_SWEEP_S` | `3600` | how often the sweep looks |
+| `CODEX_RUNNER_HOME_THREAD` | unset | `<agent>#t-<hex>`: a Call or follow-up that carries no thread (a schedule's run, a peer's call) joins this thread's one session instead of starting a new one, so a member called every 30 minutes keeps one line of thought (12-16, Joey TG nestor:13383). They run one at a time, in arrival order. Items carrying their own thread, and Joey's DM, keep their own sessions. Not a thread: ignored, named once in the log at start |
 | `CODEX_RUNNER_TMUX_ROOT` | `/tmp` | each job's own `TMUX_TMPDIR` is `<root>/cx-<agent>-<job>` |
 
 ## Every job's own tmux (Chiron mesh 14825)

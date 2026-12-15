@@ -19,6 +19,8 @@
 //             first one starts it, the next ones resume it. One that carries none starts a new session with a new thread `codex#t-<hex>`; its answer
 //             carries that thread (the reply's payload.thread and refs.thread, a line in the Call's result), so the caller's reply_to (its daemon fills
 //             in the thread of the message it answers) or a send with that thread resumes it. Joey on the page: his DM's one session, ongoing.
+//             CODEX_RUNNER_HOME_THREAD=<agent>#t-<hex> (12-16, Joey TG nestor:13383): an item with no thread joins that thread's one session instead
+//             (a schedule's run every 30 minutes, a peer's call): one line of thought; items carrying their own thread, and the DM, keep theirs.
 //   accept    PUT /v1/calls/<id>/state accepted (a follow-up that is a reply has no Call in Onsen: no state); the session's folder
 //             ~/onsen-codex/<Onsen conversation id>/<thread, or call-<id> for a session a Call started>/ (the DM's: <conversation id>/dm/; its
 //             .codex-runner/ holds this program's files); the item's attachments downloaded into it with the credential (only from Onsen's origin).
@@ -98,7 +100,13 @@ export type Cfg = {
   /** finished jobs' folders (Hephaestus #202095): a folder nothing used for keepMs goes, unless it holds work no remote has
    *  (CODEX_RUNNER_KEEP_H, 24; 0 or off: never), looked at every sweepMs (CODEX_RUNNER_SWEEP_S, 3600) */
   keepMs: number; sweepMs: number
-  log?: (level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
+  /** the home thread (CODEX_RUNNER_HOME_THREAD; Joey TG nestor:13383, Mnemosyne mesh 44087: a member called every 30 minutes lost its line of
+   *  thought, each run a new session): a Call or follow-up that carries no thread joins this thread's one session instead of starting a new
+   *  one; one that carries a thread keeps its own; a person's conversation (Joey's DM) keeps its own. null: none, a new session per item */
+  homeThread?: string | null
+  /** CODEX_RUNNER_HOME_THREAD was set but is no thread (named once at start; ignored) */
+  homeThreadBad?: string | null
+  log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
 export function devRepos(v: string | undefined, home: string): Record<string, string> {
@@ -156,6 +164,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     devBench: (env.CODEX_RUNNER_DEV_BENCH || '').trim().replace(/\/+$/, ''), devBenchTokens: (env.CODEX_RUNNER_DEV_BENCH_TOKENS || '').trim().replace(/\/+$/, ''),
     keepMs: /^(0|off)$/i.test((env.CODEX_RUNNER_KEEP_H ?? '').trim()) ? 0 : num(env.CODEX_RUNNER_KEEP_H, 24) * 3_600_000,
     sweepMs: num(env.CODEX_RUNNER_SWEEP_S, 3600) * 1000,
+    homeThread: THREAD_RE.test((env.CODEX_RUNNER_HOME_THREAD ?? '').trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim() : null,
+    homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
     effort: effortOf(env.CODEX_RUNNER_EFFORT),
@@ -680,6 +690,8 @@ export class CodexRunner {
     this.state.idle_since ??= this.iso()
     this.log('info', `codex-runner up: ${this.cfg.agent} on ${this.cfg.host}, Onsen ${this.cfg.base}, at most ${this.cfg.max} at once, timeout ${this.cfg.timeoutMs / 1000} s, folders under ${this.cfg.root}`)
     if (!this.onsen.token()) this.log('warn', `no mesh credential in ${this.cfg.credentialFile}: nothing is taken until it is there (read again on every request)`)
+    if (this.cfg.homeThread) this.log('info', `home thread ${this.cfg.homeThread}: a Call or follow-up with no thread joins its session (CODEX_RUNNER_HOME_THREAD)`)
+    else if (this.cfg.homeThreadBad) this.log('warn', `CODEX_RUNNER_HOME_THREAD=${JSON.stringify(this.cfg.homeThreadBad)} is no thread (<agent>#t-<hex>): ignored, a new session per item`)
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
     else this.log('info', this.cfg.codexHome ? `Codex runs with its own home ${this.cfg.codexHome} (HOME ${this.cfg.childHome})` : 'Codex runs with the inherited home (CODEX_RUNNER_CODEX_HOME=inherit)')
@@ -814,16 +826,18 @@ export class CodexRunner {
       return 'delivered'
     }
     const atts: Att[] = Array.isArray((it as any).attachments) ? (it as any).attachments.map((a: any) => ({ name: a?.name ?? null, mime: a?.mime ?? null, kind: a?.kind ?? null, url: a?.url ?? null })) : []
-    // the session: the item's thread's, else a new one (a new thread). A follow-up with no thread its caller's daemon could fill in: a new session too
-    const t = thread ?? newThread(this.cfg.agent)
+    // the session: the item's thread's, else the home thread's (CODEX_RUNNER_HOME_THREAD), else a new one (a new thread). A follow-up with no
+    // thread its caller's daemon could fill in: the home thread's, or a new session
+    const home = thread ? null : this.cfg.homeThread ?? null
+    const t = thread ?? home ?? newThread(this.cfg.agent)
     const j: Job = { id: `j${++this.state.seq}`, source: 'call', key: `t:${t}`, thread: t, thread_given: !!thread, text: String(p.text ?? ''), attachments: atts,
       state: callId || followUp ? 'queued' : 'lookup', received_at: this.iso(), call_id: callId, number: n, caller: it.sender, kind: it.kind ?? 'peer_call',
       no_reply: (it as any).no_reply === true || p.no_reply === true, hop: Number.isInteger(p.hop) && p.hop > 0 ? p.hop : 0 }
     if (!callId && !followUp) j.lookup_at = this.iso(this.now() + this.cfg.lookupDelayMs)
     this.state.jobs.push(j)
     this.stats.taken++
-    this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
-    if (!thread && followUp) this.log('warn', `${j.id}: a reply with no thread: Codex cannot tell which session it continues (the caller's daemon fills the thread in for a reply_to it remembers; thread=<codex#t-…> always works): a new session`)
+    this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : home ? ` (the home thread${this.state.sessions[j.key] ? '' : ', a new session'})` : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
+    if (!thread && !home && followUp) this.log('warn', `${j.id}: a reply with no thread: Codex cannot tell which session it continues (the caller's daemon fills the thread in for a reply_to it remembers; thread=<codex#t-…> always works): a new session`)
     this.changed(j)                                                // the job is on disk before its key is (a crash between: taken again, not lost)
     if (key) this.inbox.record(key)
     if (!callId) this.later(this.cfg.lookupDelayMs, () => void this.lookup(j))
@@ -1077,7 +1091,7 @@ export class CodexRunner {
     } catch {}
     const dm = j.source !== 'call'
     const top = folderOf(cid ?? (dm ? `dm-${j.chat}` : `call-${j.caller}`))
-    const sub = dm ? 'dm' : j.thread_given ? folderOf(j.thread!) : folderOf(j.call_id ? `call-${j.call_id}` : j.id)
+    const sub = dm ? 'dm' : j.thread_given || (j.thread && j.thread === this.cfg.homeThread) ? folderOf(j.thread!) : folderOf(j.call_id ? `call-${j.call_id}` : j.id)
     const dir = join(this.cfg.root, top, sub)
     c = this.state.sessions[j.key] = { dir, conversation_id: cid, session_id: null, runs: existsSync(dir) ? this.runsIn(dir) : 0,
       thread: j.thread ?? null, first_number: j.number ?? null }
