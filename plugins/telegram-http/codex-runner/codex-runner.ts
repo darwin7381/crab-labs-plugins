@@ -847,9 +847,11 @@ export class CodexRunner {
     const p = (it.payload ?? {}) as Record<string, any>
     const callId = (it as any).call_id != null ? String((it as any).call_id) : null
     if (callId && this.state.jobs.some(j => j.call_id === callId || j.answer_to === callId)) { if (key) this.inbox.record(key); return 'duplicate' }
+    let answering: { job: Job; callId: string } | null = null
     if (callId && it.kind === 'peer_call') {
-      const own = await this.ownCall(callId)
-      if (own) return this.takeAnswer(it, key, callId, own.number)
+      const c = await this.callRecord(callId)
+      if (c && c.caller === this.cfg.agent) return this.takeAnswer(it, key, callId, Number.isInteger(Number(c.number)) ? Number(c.number) : null)
+      if (c) answering = await this.answersOwnCall(c)                // a new Call that answers one this member made: its own Call, run where that one was made
     }
     const n = Number.isInteger(p.msg_id) ? p.msg_id : Number.isInteger(it.refs?.btcc_msg_id) ? it.refs!.btcc_msg_id as number : null
     const thread = threadOf(it as any)
@@ -875,6 +877,14 @@ export class CodexRunner {
       state: callId || followUp ? 'queued' : 'lookup', received_at: this.iso(), call_id: callId, number: n, caller: it.sender, kind: it.kind ?? 'peer_call',
       no_reply: (it as any).no_reply === true || p.no_reply === true, hop: Number.isInteger(p.hop) && p.hop > 0 ? p.hop : 0 }
     if (!callId && !followUp) j.lookup_at = this.iso(this.now() + this.cfg.lookupDelayMs)
+    if (answering) {                                               // WO-237: run in the session that made the Call it answers; for a person: answered there too
+      const o = answering.job
+      j.key = o.key; j.thread = o.thread ?? j.thread; j.answer_to = answering.callId; j.kind = 'answer-call'
+      j.text = `（${it.sender} 用一通新呼叫回覆了你打給他的呼叫 ${answering.callId}）\n\n${j.text}`
+      if (o.source === 'person' && o.conversation_id) j.conversation_id = o.conversation_id
+      this.log('info', `${j.id}: Call ${callId} from ${it.sender} answers ${this.cfg.agent}'s Call ${answering.callId} (made by ${o.id}): run in its session`
+        + (j.conversation_id ? `, the reaction also into conversation ${j.conversation_id}` : ''))
+    }
     this.state.jobs.push(j)
     this.stats.taken++
     this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : home ? ` (the home thread${this.state.sessions[j.key] ? '' : ', a new session'})` : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
@@ -906,11 +916,35 @@ export class CodexRunner {
   /** a person_message item → a job as a page say is (written before the ack); one without its message or conversation id is acked and left */
   /** WO-237: a Call this member itself made (Onsen brings its answer in with the same call_id): its number, else null (someone else's Call,
    *  or Onsen not answering: then it goes on as a Call, as before) */
-  private async ownCall(callId: string): Promise<{ number: number | null } | null> {
+  private async callRecord(callId: string): Promise<Record<string, any> | null> {
     let r: Answer = null
     try { r = await this.onsen.req('GET', `/v1/calls/${encodeURIComponent(callId)}`) } catch { return null }
-    const c = r?.status === 200 ? (r.json?.data ?? r.json) : null
-    return c && c.caller === this.cfg.agent ? { number: Number.isInteger(Number(c.number)) ? Number(c.number) : null } : null
+    return r?.status === 200 ? (r.json?.data ?? r.json) : null
+  }
+  /** WO-237: the Calls this member made to `to`, newest first, as Codex's runs show them (Onsen's /send answer with to and call_id): job, id */
+  private outgoingTo(to: string, max = 5): Array<{ job: Job; callId: string }> {
+    const out: Array<{ job: Job; callId: string }> = []
+    const re = /\\?"to\\?":\\?"([\w-]+)\\?"[^}]{0,300}?\\?"call_id\\?":\\?"(\d+)\\?"/g
+    for (const j of this.state.jobs.slice(-60).reverse()) {
+      if (!j.dir || !j.n) continue
+      let text = ''
+      try { text = readFileSync(join(j.dir, '.codex-runner', `run-${j.n}.jsonl`), 'utf8') } catch { continue }
+      const ids = [...text.matchAll(re)].filter(m => m[1] === to).map(m => m[2]!)
+      for (const id of [...new Set(ids)].reverse()) { out.push({ job: j, callId: id }); if (out.length >= max) return out }
+    }
+    return out
+  }
+  /** WO-237 second form (Mnemosyne 23:37Z: Nestor answered KOT Astra's Call 19801 with a new Call 19802 of his own): a Call to this member
+   *  that answers one it made: same caller as that Call's recipient, and the same thread (or made from the session that Call went to) */
+  private async answersOwnCall(c: Record<string, any>): Promise<{ job: Job; callId: string } | null> {
+    const from = String(c.caller ?? '')
+    if (!from) return null
+    for (const o of this.outgoingTo(from)) {
+      const oc = await this.callRecord(o.callId)
+      if (!oc || oc.caller !== this.cfg.agent) continue
+      if ((oc.thread_id && c.thread_id && String(oc.thread_id) === String(c.thread_id)) || (oc.recipient_session_id && oc.recipient_session_id === c.session_id)) return o
+    }
+    return null
   }
   /** WO-237: which job made a Call: its run's events carry Onsen's /send answer with that call_id (Codex calls from inside its run) */
   private originOf(callId: string): Job | null {
@@ -1098,7 +1132,7 @@ export class CodexRunner {
   private mergeQueued(j: Job): void {
     const more = this.state.jobs.filter(x => x !== j && x.state === 'queued' && x.source === 'person' && x.key === j.key)
     if (!more.length) return
-    const part = (x: Job) => ({ id: x.id, mid: x.message_id ?? '', at: x.received_at, text: x.text, ...(x.context?.length ? { context: x.context } : {}) })
+    const part = (x: Job) => ({ id: x.id, mid: x.message_id ?? (x.answer_to ? `（呼叫 ${x.answer_to} 的回覆）` : ''), at: x.received_at, text: x.text, ...(x.context?.length ? { context: x.context } : {}) })
     j.parts = [part(j), ...more.map(part)]
     j.merged = more.map(x => x.id)
     for (const x of more) {
@@ -1108,7 +1142,7 @@ export class CodexRunner {
       void this.facts(x, ['in_session', 'seen'])
       this.changed(x)
     }
-    this.log('info', `${j.id}: 併入 ${more.length} 則（${more.map(x => `${x.id} 訊息 ${x.message_id}`).join('、')}），一起跑一次`)
+    this.log('info', `${j.id}: 併入 ${more.length} 則（${more.map(x => `${x.id} ${x.message_id ? `訊息 ${x.message_id}` : x.answer_to ? `呼叫 ${x.answer_to} 的回覆` : ''}`).join('、')}），一起跑一次`)
   }
   /** a #dev item (Chiron mesh 13257): the runner clones the repo into the item's folder (./repo, `git clone --reference` the local copy, so the
    *  local copy is only read) and checks out its branch (codex/call-<id> unless branch= names one; an existing branch on origin goes on from
@@ -1487,6 +1521,11 @@ export class CodexRunner {
             if (r === 'retry') return void (retry = true)
           }
           j.steps.reply = true; this.save()
+        }
+        if (j.answer_to && j.conversation_id && !j.steps.answer) {     // WO-237: the Call answered one made for a person: the reaction goes to them too
+          const r = await this.answerNew(j, ids)
+          if (r === 'retry') return void (retry = true)
+          j.steps.answer = true; this.save()
         }
       } else {
         if (!j.steps.facts_before) { if (!(await this.facts(j, ['delivered', 'in_session', 'seen']))) return void (retry = true); j.steps.facts_before = true }

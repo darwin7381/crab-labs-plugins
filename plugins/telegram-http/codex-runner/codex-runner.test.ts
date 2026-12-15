@@ -33,7 +33,7 @@ class FakeOnsen {
   acked = 0
   forms: any[] = []
   formsAcked = new Set<number>()
-  calls = new Map<string, { id: string; caller: string; state: string; number: number | null }>()
+  calls = new Map<string, { id: string; caller: string; state: string; number: number | null; extra?: Record<string, any> }>()
   puts: Put[] = []
   files = new Map<string, { name: string; mime: string; bytes: Buffer; by: string }>()
   idem = new Map<string, string>()
@@ -54,7 +54,7 @@ class FakeOnsen {
     this.base = `http://127.0.0.1:${this.server.port}/api/onsen`
   }
   stop(): void { this.server.stop(true) }
-  call(id: string, caller: string, number: number | null): void { this.calls.set(id, { id, caller, state: 'queued', number }) }
+  call(id: string, caller: string, number: number | null, extra?: Record<string, any>): void { this.calls.set(id, { id, caller, state: 'queued', number, extra }) }
   seq = 0
   push(item: Record<string, any>): void { this.inbox.push({ seq: ++this.seq, relay: null, kind: 'peer_call', refs: null, given: 1, ...item }) }
   /** a person_message item as onsen_person.put_message writes it (sender the person, dedupe pm:<message id>, no call_id) */
@@ -83,7 +83,7 @@ class FakeOnsen {
     let mm = /^\/v1\/calls\/([^/]+)$/.exec(p)
     if (m === 'GET' && mm) {
       const c = this.calls.get(mm[1]!)
-      return c ? this.j(200, { data: { id: c.id, state: c.state, caller: c.caller, recipient: 'codex', number: c.number, conversation_id: `cv-${c.caller}` } }) : this.j(404, { error: { code: 'not_found' } })
+      return c ? this.j(200, { data: { id: c.id, state: c.state, caller: c.caller, recipient: 'codex', number: c.number, conversation_id: `cv-${c.caller}`, ...(c.extra ?? {}) } }) : this.j(404, { error: { code: 'not_found' } })
     }
     if (m === 'GET' && p === '/v1/calls') {
       const n = u.searchParams.get('number'), caller = u.searchParams.get('caller')
@@ -1012,6 +1012,25 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(onsen.records[1].body).toContain('resumed=yes')                     // the session that made the Call
     expect(codexLog().filter(x => x.ev === 'start').at(-1).text).toContain('here is the definition')
     expect(log.some(l => l.includes('回覆了 codex 打的呼叫 19779') && l.includes(`交回 ${r.state.jobs[0]!.id} 的 session`))).toBe(true)
+  }, 20_000)
+
+  test('WO-237: a new Call from the peer in the thread of a Call this member made is run in that Call\'s session and answered to the person too', async () => {
+    const { onsen, cfg, log, codexLog } = setup()
+    onsen.pushPerson(pm(9301, { text: 'ask nestor again CALLOUT:19801:nestor' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done' && onsen.records.length === 1, 10_000, 'the first run')
+    onsen.call('19801', 'codex', 44150, { thread_id: '25652', recipient: 'nestor', recipient_session_id: 'nestor.reflex.3154' })
+    onsen.call('19802', 'nestor', 44155, { thread_id: '25652', session_id: 'nestor.reflex.3154' })
+    onsen.push({ sender: 'nestor', call_id: '19802', payload: { text: 'my answer as a new call', msg_id: 44155 }, dedupe: 'msg:44155' })
+    await until(() => onsen.statesOf('19802').includes('completed') && onsen.records.length === 2, 10_000, 'the Call done and the person answered')
+    const j = r.state.jobs.find(x => x.call_id === '19802')!
+    expect(j).toMatchObject({ key: r.state.jobs[0]!.key, answer_to: '19801', conversation_id: '7001' })
+    expect(onsen.statesOf('19802')).toEqual(['accepted', 'running', 'completed'])   // still a Call to codex: taken and finished as one
+    expect(onsen.records[1]).toMatchObject({ conversation_id: '7001' })
+    expect(onsen.records[1].body).toContain('resumed=yes')
+    expect(codexLog().filter(x => x.ev === 'start').at(-1).text).toContain('nestor 用一通新呼叫回覆了你打給他的呼叫 19801')
+    expect(log.some(l => l.includes("Call 19802 from nestor answers codex's Call 19801"))).toBe(true)
   }, 20_000)
 
   test('WO-236: messages of one session queued behind a run go into the next run together: one Codex run, one answer, each message\'s facts', async () => {
