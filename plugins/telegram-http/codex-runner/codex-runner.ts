@@ -1479,10 +1479,9 @@ export class CodexRunner {
    *  conversation_id, no agent / client / chat / client_msg_id / delivery. Onsen decides which bridge draws it (delivery pending until that
    *  bridge reports; sent at write when none has to) */
   private async answerNew(j: Job, ids: string[]): Promise<'ok' | 'retry'> {
-    const rec = { conversation_id: j.conversation_id, idem_key: `codex:out:${j.id}`, sent_at: j.ended_at ?? this.iso(), body: this.answerBody(j),
+    const rec = { conversation_id: j.conversation_id, idem_key: this.outKey(j), sent_at: j.ended_at ?? this.iso(), body: this.answerBody(j),
       sender: 'main', turn_id: `codex-${j.id}`, ...(ids.length ? { attachment_file_ids: ids } : {}) }
-    let r: Answer = null
-    try { r = await this.onsen.req('POST', '/messages', rec) } catch (e) { this.stats.last_error = String(e) }
+    const r = await this.postOut(j, rec)
     if (r?.status === 200) {
       const d = r.json?.data ?? r.json ?? {}                        // /api/onsen/messages answers {id, duplicate, conversation_id, delivery}
       this.log('info', `${j.id}: answer ${d.message_id ?? d.id ?? '?'} written into conversation ${d.conversation_id ?? j.conversation_id}`
@@ -1490,7 +1489,10 @@ export class CodexRunner {
       return 'ok'
     }
     if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {
-      this.log('warn', `${j.id}: answer not written into conversation ${j.conversation_id}: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? r.json?.error ?? '').slice(0, 200)}; not sent again`)
+      // WO-235: this used to be a warn, and the answer was silently gone. A refusal Onsen will repeat (a malformed record) is not
+      // retried, but it is an error the runner's health and log show
+      this.stats.last_error = `${j.id}: answer refused HTTP ${r.status}`
+      this.log('error', `${j.id}: answer NOT delivered into conversation ${j.conversation_id}: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? r.json?.error ?? '').slice(0, 200)}`)
       return 'ok'
     }
     this.log('warn', `${j.id}: answer into conversation ${j.conversation_id}: ${r ? `HTTP ${r.status}` : 'no answer'}; sent again later`)
@@ -1501,26 +1503,43 @@ export class CodexRunner {
   private async answer(j: Job, ids: string[]): Promise<'ok' | 'retry'> {
     if (j.source === 'person') return this.answerNew(j, ids)
     const body = this.answerBody(j)
-    const rec = { agent: this.cfg.agent, client: 'telegram', chat: j.chat, direction: 'out', idem_key: `codex:out:${j.id}`, sent_at: j.ended_at ?? this.iso(),
+    const rec = { agent: this.cfg.agent, client: 'telegram', chat: j.chat, direction: 'out', idem_key: this.outKey(j), sent_at: j.ended_at ?? this.iso(),
       body, sender: 'main', client_msg_id: `cx-${j.id}`, turn_id: `codex-${j.id}`, ...(ids.length ? { attachment_file_ids: ids } : {}) }
-    let r: Answer = null
-    try { r = await this.onsen.req('POST', '/messages', rec) } catch (e) { this.stats.last_error = String(e) }
+    const r = await this.postOut(j, rec)
     if (r?.status === 200) {
       if (ids.length && r.json?.duplicate !== true && r.json?.attachments == null) {
         // an Onsen without attachment_file_ids on the record (before WO-184 part 2's Onsen change): the files are said, not lost
         this.log('warn', `${j.id}: Onsen took the answer without its ${ids.length} file(s) (attachment_file_ids not known there)`)
         try {
-          await this.onsen.req('POST', '/messages', { ...rec, idem_key: `codex:out:${j.id}:files`, client_msg_id: `cx-${j.id}f`, attachment_file_ids: undefined,
+          await this.onsen.req('POST', '/messages', { ...rec, idem_key: `${this.outKey(j)}:files`, client_msg_id: `cx-${j.id}f`, attachment_file_ids: undefined,
             body: `（這一則的 ${ids.length} 個檔案沒能附上：Onsen 還不收訊息的附件。檔案在 Mac mini 的 ${j.dir}：${(j.files ?? []).join('、')}）` })
         } catch {}
       }
       return 'ok'
     }
     if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {
-      this.log('warn', `${j.id}: answer not recorded: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? '').slice(0, 200)}; not sent again`)
+      this.stats.last_error = `${j.id}: answer refused HTTP ${r.status}`
+      this.log('error', `${j.id}: answer NOT recorded: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? '').slice(0, 200)}`)
       return 'ok'
     }
     return 'retry'
+  }
+  /** WO-235 (2026-12-16): the key of a job's answer. Job numbers (j22…) are per runner, and several runners write into Onsen, so the key
+   *  carries the member: `codex:out:<j.id>` alone collided with another runner's j22/j23 → 409 → the answer was dropped as "sent" */
+  private outKey(j: Job): string {
+    return `codex:out:${this.cfg.agent}:${j.id}`
+  }
+  /** POST /messages for an answer. A 409 (the key already names another message) is sent once more under a fresh key: the answer is new,
+   *  only its key collided. Network failure → null (the caller retries later) */
+  private async postOut(j: Job, rec: Record<string, unknown>): Promise<Answer> {
+    let r: Answer = null
+    try { r = await this.onsen.req('POST', '/messages', rec) } catch (e) { this.stats.last_error = String(e) }
+    if (r?.status === 409) {
+      const idem = `${rec.idem_key}:${Date.now().toString(36)}`
+      this.log('warn', `${j.id}: answer key ${rec.idem_key} already belongs to another message (409); sending under ${idem}`)
+      try { r = await this.onsen.req('POST', '/messages', { ...rec, idem_key: idem }) } catch (e) { this.stats.last_error = String(e); r = null }
+    }
+    return r
   }
   /** the key of a job's delivery facts: a page message's form-<id> in its chat; a person_message's own client numbers (fact_ref), idempotent
    *  under pm-<Onsen message id> (a Telegram number repeats across chats); null: none */

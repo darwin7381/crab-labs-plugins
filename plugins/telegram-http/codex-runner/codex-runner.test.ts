@@ -891,8 +891,8 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     const rec = onsen.records[0]
     expect(Object.keys(rec).sort()).toEqual(NEW_STYLE_KEYS)
     expect(rec).toMatchObject({ conversation_id: '7001', sender: 'main' })
-    expect(rec.idem_key).toMatch(/^codex:out:j\d+$/)
-    expect(rec.turn_id).toBe(`codex-${rec.idem_key.split(':')[2]}`)
+    expect(rec.idem_key).toMatch(/^codex:out:codex:j\d+$/)        // WO-235: the member is in the key (job numbers repeat across runners)
+    expect(rec.turn_id).toBe(`codex-${rec.idem_key.split(':')[3]}`)
     expect(Number.isNaN(Date.parse(rec.sent_at))).toBe(false)
     expect(rec.body).toContain('answer to: 照這張改')
     expect(rec.attachment_file_ids.map((id: string) => onsen.files.get(id)!.name)).toEqual(['out.png'])
@@ -993,6 +993,17 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(r.state.jobs).toHaveLength(1)
     expect(codexLog().filter(x => x.ev === 'start')).toHaveLength(1)
     expect(r.stats.reports_retried).toBeGreaterThanOrEqual(1)
+  })
+
+  test('WO-235: an answer whose key already names another message (409) is sent once more under a fresh key, not dropped', async () => {
+    const { onsen, cfg } = setup()
+    onsen.newStyleStatus.push(409)
+    onsen.pushPerson(pm(8501, { text: 'collide' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.records.length === 1 && r.state.jobs[0]?.state === 'done', 10_000, 'written')
+    expect(onsen.records[0].idem_key).toMatch(/^codex:out:codex:j\d+:[0-9a-z]+$/)
+    expect(onsen.records[0].body).toContain('collide')
   })
 })
 
