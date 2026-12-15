@@ -67,6 +67,7 @@ if (capped) {
 }
 const result = await client.callTool(call)
 if (result.isError) throw Error('fixture lane tool failed')
+if (prompt.includes('queued lane report')) writeFileSync('notify-result', JSON.stringify(result.content))
 if (call.name === 'receipt') writeFileSync('scheduler-receipt', JSON.stringify(result.content))
 if (prompt.includes('peer receipt')) await client.callTool({ name: 'notify_joey', arguments: { text: 'The fixture caller was handled.', outcome: 'normal' } })
 if (call.name === 'handoff_main') {

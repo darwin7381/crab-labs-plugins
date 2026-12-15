@@ -451,11 +451,10 @@ function mainEnv() {
       }
       ledger({ lane: 'router', kind: 'notify', text: `[push] ${text}`, refs: { tier: 'push', tier_rule: rule, escalated: true, ...(evs.length ? { events: evs } : {}) } })
       // WO-192 point 5 (Chiron 11:10Z): a notice written into Onsen whose Telegram send is still to come is said, as a lane's line (sendLine): it answers
-      const held: { said?: string } = {}
+      const held: PendingSend = {}
       void pushJoey(undefined, text, false, undefined, undefined, held, rule === 'main-cut').then(id => {
-        const said = id == null && !!held.said
-        routerToldJoey(evs, said ? 'onsen' : id, rule)
-        logos('lane.notify', { escalated: true, tier: 'push', tier_rule: rule, message_id: id, events: evs, ...(said ? { onsen_first: 'telegram-pending' } : {}) })
+        routerToldJoey(evs, id ?? pendingRef(held), rule)
+        logos('lane.notify', { escalated: true, tier: 'push', tier_rule: rule, message_id: id, events: evs, ...pendingStatus(held) })
       })
     },
     wallBackoff: (kind: string, probes: number) => wallBackoffMs(kind, probes),
@@ -6794,9 +6793,12 @@ function joeyReplyTo(ev: InEvent | undefined): number | undefined {
   if (chat != null && D.joeyChatId && String(chat) !== String(D.joeyChatId())) return undefined
   return Number(ev.meta.message_id)
 }
+type PendingSend = { said?: string; spooled?: string }
+const pendingRef = (held: PendingSend) => held.spooled ? 'spool:' + held.spooled : held.said ? 'onsen' : null
+const pendingStatus = (held: PendingSend) => held.spooled ? { spooled: held.spooled } : held.said ? { onsen_first: 'telegram-pending' } : {}
 /** `held` (WO-192, ONSEN_FIRST): set when the line is written into Onsen and Telegram has not taken it yet (null is returned: no Telegram id): its
  *  sentence, for a caller that tells the lane (sendLine); the line is said, never to be sent again */
-async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, replyTo?: number, owner?: string, held?: { said?: string }, inline = false): Promise<number | null> {
+async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, replyTo?: number, owner?: string, held?: PendingSend, inline = false): Promise<number | null> {
   if (!D.sendBot || !D.joeyChatId) return null
   // the true owner of the event is stamped on the message whenever it is not the lane that writes (M3; a wrong claim in the text is corrected here)
   const head = lane ? `〔${D.agent}·${laneLabel(lane)}${owner && owner !== laneLabel(lane) ? `｜負責：${owner}` : ''}〕` : `〔${D.agent}·分流器〕`
@@ -6813,9 +6815,9 @@ async function pushJoey(lane: Lane | undefined, text: string, silent: boolean, r
     return id
   } catch (e) {
     if ((e as any)?.heldInOnsen === true) {
-      const pending = e as Error & { onsenId?: number | null }
+      const pending = e as Error & { onsenId?: number | null; spooled?: string }
       if (pending.onsenId != null && Number.isSafeInteger(pending.onsenId) && !S.botmsgs[`onsen:${pending.onsenId}`]) onWritten(String(pending.onsenId))
-      if (held) held.said = pending.message
+      if (held) { held.said = pending.message; held.spooled = pending.spooled }
       D.log('warn', `lanes: push to Joey: ${pending.message}`)
       return null
     }
@@ -7461,6 +7463,24 @@ export function deliverWatchNotice(id: string, text: string, deadline?: number):
   return done
 }
 
+/** The spool keeps the text. The journal only needs the key and delivery status.
+ * A crash between enqueue and marking the notice sent cannot wake main twice. */
+export function messageNotice(key: string, text: string): boolean {
+  if (D?.role !== 'tg' || !main || !events) return false
+  const event = 'onsen-delay-' + createHash('sha256').update(key).digest('hex')
+  if (journal.rows('msg', undefined, { event }).length) return true
+  const meta = { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'message_delay', no_reply: 'true' }
+  oweMain(event, 'carry', { method: 'notifications/claude/channel', params: { content: text, meta } },
+    { cls: 'followup', from: 'lanes', text })
+  return true
+}
+
+export function rememberLaneMessage(sender: string, id: string): void {
+  if (!S || !laneById(sender)) return
+  S.botmsgs['onsen:' + id] = sender
+  saveState()
+}
+
 export function deliverPeerFailure(id: string, text: string): boolean {
   return deliverPrivateNotice('peer-failed-' + id, 'peer_delivery_failed', text)
 }
@@ -7631,7 +7651,7 @@ export function mainReplied(t: MainTier | null, messageId: number | string | nul
 }
 /** 002q (T8-R): a router line that is about named events (the asked-restart notice) is their Joey line: delivered, it meets each one's Joey line still owed
  *  (`by: router (<rule>)`) and the event records it (`router_sends`) */
-function routerToldJoey(ids: string[], messageId: number | 'onsen' | null, rule: string): void {   // 'onsen' (WO-192): said in Onsen, Telegram later
+function routerToldJoey(ids: string[], messageId: number | string | null, rule: string): void {   // 'onsen' (WO-192): said in Onsen, Telegram later
   if (!events || messageId == null) return
   for (const id of ids) {
     const e = events.get(id)
@@ -7838,9 +7858,9 @@ export function dueTick(now = Date.now()): void {
       // a durable Onsen write awaiting Telegram) can pay this particular duty.
       events.set(e.id, o.id, { due_at: now + HANDOFF_DUE_MS() })
       const text = `主線這一輪已結束，交接（${o.handoff ?? e.id}）的回報還沒送達。交接內容：\n${handoffWhat(o, e.text, 600)}`
-      const held: { said?: string } = {}
+      const held: PendingSend = {}
       void pushJoey(lane, text, false, undefined, undefined, held).then(id => {
-        const ref = id ?? (held.said ? 'onsen' : null)
+        const ref = id ?? pendingRef(held)
         if (ref == null) return
         events.set(e.id, x => x.id === o.id && x.state === 'handed' && x.item === o.item,
           { state: 'met', by: 'router (report-due)', ref: String(ref) }, { tool: 'report-due' })
@@ -8315,20 +8335,21 @@ async function sendLine(tok: RunTok, lane: Lane, h: HeldLine): Promise<string> {
     events.result(evId, h.obId, true, { ref: 'ledger' }); note(); logos('lane.notify', { ...rec, tier: r.tier, tier_rule: r.rule })
     return decision ? 'recorded in the ledger (this kind of notice never reaches Joey)' : 'recorded in the ledger'
   }
-  const held: { said?: string } = {}
+  const held: PendingSend = {}
   const id = await pushJoey(lane, body, r.tier === 'silent', joeyReplyTo(replyEventFor(tok)), ownerOf(evId), held)
-  // WO-192 (ONSEN_FIRST): no Telegram id but written into Onsen (said: Joey sees it on the page; the daemon sends it to Telegram again): met, not owed
-  const said = id == null && !!held.said
-  events.result(evId, h.obId, id != null || said, { ref: said ? 'onsen' : id, why: 'the Telegram send failed' })        // PL2: met on the delivery, not before it
-  note({ message_id: id, delivered: id != null || said, ...(said ? { onsen_first: 'telegram-pending' } : {}) })
-  if (id == null && !said) throw new Error(`send failed: Joey did not get it; the ${decision ? 'question' : 'line'} is still owed (${decision ? 'ask' : 'send it'} again)`)
+  // The spool owns a queued send. Asking the lane to send again would
+  // generate a new key. Distinguish that handoff from confirmed delivery.
+  const ref = id ?? pendingRef(held)
+  events.result(evId, h.obId, ref != null, { ref, why: 'the Telegram send failed' })
+  note({ message_id: id, delivered: ref != null && !held.spooled, ...pendingStatus(held) })
+  if (ref == null) throw new Error(`send failed: Joey did not get it; the ${decision ? 'question' : 'line'} is still owed (${decision ? 'ask' : 'send it'} again)`)
   tok.reported = true; if (decision) tok.askedJoey = true                   // WO-148 (item 2): what a held refusal waits for (stepsHeld's report step, owner_claim's ask)
   const recipient = takingItems() ? chatWaiter(D.joeyChatId?.(), events.get(evId)?.onsen_items) : 'joey'
-  if (recipient) void promiseCheck({ who: lane.id, to: recipient, text, ev: evId, thread: lane.thread, ref: said ? 'onsen' : id, tok, detail: lane.transcript })
+  if (recipient) void promiseCheck({ who: lane.id, to: recipient, text, ev: evId, thread: lane.thread, ref, tok, detail: lane.transcript })
   if (r.tier === 'push') S.pushes[lane.thread] = [...(S.pushes[lane.thread] ?? []).filter(t => Date.now() - t < 3600_000), Date.now()]
   saveState()
-  logos('lane.notify', { ...rec, tier: r.tier, tier_rule: r.rule, message_id: id, ...(said ? { onsen_first: 'telegram-pending' } : {}) })
-  if (said) return held.said!
+  logos('lane.notify', { ...rec, tier: r.tier, tier_rule: r.rule, message_id: id, ...pendingStatus(held) })
+  if (held.said) return held.said
   return decision ? `sent to Joey (message_id ${id}). The main will read it in its next digest; do not hand it to the main as well.`
     : `sent to Joey (message_id ${id}${lane.topic ? `, topic ${lane.topic}` : ''}${r.body !== toJoey ? '; a routine event with a normal outcome reaches him as its first line, the whole text is in the ledger' : ''})`
 }

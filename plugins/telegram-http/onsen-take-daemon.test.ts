@@ -2928,6 +2928,33 @@ test('a real peer hold leaves no M1 or lane reference; release starts a full pee
 
 const discoverTools = `"${process.execPath}" --no-env-file --no-install "${join(import.meta.dir, 'test-fixtures', 'item-lane.ts')}" --fixture-list-only || exit 1`
 
+test('reply queues a timeout and a daemon restart replays the identical POST', async () => {
+  const { d, client } = await connectedMain()
+  d.f.refusals.set('/v1/messages', [408])
+  const reply = await client.callTool({ name: 'reply', arguments: { chat_id: '1', text: 'queued main report' } })
+  expect(reply.isError).toBeFalsy()
+  expect(reply.content).toEqual([{ type: 'text', text: 'Onsen 暫時沒回應，這一則已排入重送，不會重複' }])
+  const posts = () => d.f.calls.filter(c => c.path === '/v1/messages' && c.body.body === 'queued main report')
+  await client.close()
+  await d.restart()
+  await waitFor(() => posts().length >= 2, 10000)
+  expect(posts().map(c => c.body)).toEqual([posts()[0]!.body, posts()[0]!.body])
+}, 18000)
+
+test('notify_joey queues a timeout without prompting a second send and a refusal wakes main once', async () => {
+  const { d, offers } = await connectedMain(scriptedLane)
+  d.f.refusals.set('/v1/messages', [408, 422])
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const row = d.f.add('notify-timeout', 'alert', { from: 'alert-dispatcher', payload: { text: '[P2] queued lane report', line: 'call' } })
+  await waitFor(() => row.state === 'completed')
+  expect(readFileSync(join(d.root, 'notify-result'), 'utf8')).toContain('Onsen 暫時沒回應，這一則已排入重送，不會重複')
+  await waitFor(() => offers.some(n => n.content.includes('HTTP 422')), 12000)
+  expect(offers.filter(n => n.content.includes('HTTP 422'))).toHaveLength(1)
+  const posts = d.f.calls.filter(c => c.path === '/v1/messages')
+  expect(posts.map(c => c.body)).toEqual([posts[0]!.body, posts[0]!.body])
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => h.body.outcome)).toEqual(['in_session', 'completed'])
+}, 20000)
+
 test('an apparent side effect without lane tools goes directly to main for review', async () => {
   const d = await daemon({}, 200, root => {
     const bin = join(root, 'side-effect')

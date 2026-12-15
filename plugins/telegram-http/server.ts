@@ -432,6 +432,16 @@ function peerHandoff(member: string): PeerResultHandoff {
 let takeMode: TakeMode | undefined
 const onsen: Onsen.OnsenClient | null = INBOX_ONLY ? null : new Onsen.OnsenClient({ fetch: fleetFetch, fastStatus: process.env.ONSEN_STATUS_FAST !== '0',
   dir: join(STATE_DIR, 'onsen'), base: ONSEN_BASE, agent: ONSEN_AGENT, roamer: ROAMER,
+  messageNotice: (key, text) => {
+    if (Lanes.LANES_ON) return Lanes.messageNotice(key, text)
+    broadcastNotification({ method: 'notifications/claude/channel', params: { content: text, meta: { chat_id: 'onsen', user: 'onsen', no_reply: 'true' } } })
+    return true
+  },
+  messageWritten: (body, id, conversation, session) => {
+    if (Lanes.LANES_ON) Lanes.rememberLaneMessage(body.sender, id)
+    if (body.turn_id || body.reply_to_message_id)
+      itemClaims?.reply(body.turn_id, conversation, id, session, body.reply_to_message_id)
+  },
   ...(!ROAMER && Number(process.env.LANES_INBOX_PORT) > 0 && {
     peerResults: { handoff: peerHandoff(ONSEN_AGENT), resolve: (to, ref, at) => Lanes.savedMainCall(to, ref, at, STATE_DIR),
       notify: Lanes.deliverPeerFailure },
@@ -560,7 +570,7 @@ const msList = (v: string | undefined): number[] | undefined => { const l = Stri
  *  written with conversation_id and the bridge's report waited for (ONSEN_BRIDGE_WAIT_MS, 3 s); ONSEN_BRIDGE_RETRY_MS (tests) the write's retries */
 const connectorIds: Connector.OnsenIds | null = onsen ? new Connector.OnsenIds({ request: onsen.request.bind(onsen) }) : null
 const connectorSay: Connector.ConnectorSay | null = connectorIds ? new Connector.ConnectorSay({ request: (m, p, b, t) => onsen!.request(m, p, b, t),
-  ids: connectorIds, agent: ONSEN_AGENT, log, waitMs: Number(process.env.ONSEN_BRIDGE_WAIT_MS ?? Connector.WAIT_MS), retryMs: msList(process.env.ONSEN_BRIDGE_RETRY_MS) }) : null
+  spool: message => onsen!.spoolMessage(message), ids: connectorIds, agent: ONSEN_AGENT, log, waitMs: Number(process.env.ONSEN_BRIDGE_WAIT_MS ?? Connector.WAIT_MS), retryMs: msList(process.env.ONSEN_BRIDGE_RETRY_MS) }) : null
 /** WO-197 (connector mode): one thing the agent says (the main's reply, a lane's line, a router notice), written into Onsen with conversation_id: its
  *  files stored in Onsen first (always: the bridge takes them from there), then the bridge's report waited for (3 s). Throws 「Onsen 沒收下…」 when Onsen
  *  did not take it (or one of its files). A Telegram topic has no Onsen thread known here yet (segment 2: threads): written without one */
@@ -583,10 +593,10 @@ async function connectorReply(o: { chat: string; sender: string; text: string; r
   // WO-197 segment 2: the topic is Onsen's thread (the lanes keep Onsen's ids; the reply tool's topic is turned into it first: connectorTopicArg); one
   // Onsen does not have in this conversation is dropped by ConnectorSay (a Telegram topic kept from before the switch)
   const kind = body.trim() || !o.files.length ? (o.rich ? 'rich' : 'text') : PHOTO_EXTS.has(extname(o.files[0]!).toLowerCase()) ? 'photo' : 'document'
-  const said = await inChat(o.chat, () => connectorSay.say({ idemKey: Onsen.sendCtx()?.idemKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
+  const session = o.session ?? (o.turn_id && mainTurnNow?.() === o.turn_id ? Lanes.mainSessionId() : undefined)
+  const said = await inChat(o.chat, () => connectorSay.say({ session, idemKey: Onsen.sendCtx()?.idemKey, chat: o.chat, sender: o.sender, text: body, kind, turn_id: o.turn_id, replyTo: o.replyTo != null ? String(o.replyTo) : null,
     onWritten: o.onWritten, trackClaim: !!itemClaims, silent: o.silent, ...(o.topic != null ? { thread: String(o.topic) } : {}), ...(ids.length ? { fileIds: ids, attachments: rows } : {}) }))
-  if (said.onsenId && (o.turn_id || said.replyToMessageId)) itemClaims?.reply(o.turn_id, said.conversationId, said.onsenId,
-    o.session ?? (o.turn_id && mainTurnNow?.() === o.turn_id ? Lanes.mainSessionId() : undefined), said.replyToMessageId)
+  if (said.onsenId && (o.turn_id || said.replyToMessageId)) itemClaims?.reply(o.turn_id, said.conversationId, said.onsenId, session, said.replyToMessageId)
   return said
 }
 // ---- WO-197 segment 2 (Chiron; CONTRACT §7d 「連接器這一頭」, the rulings of mesh 12869): what the daemon still said on Telegram goes through Onsen ----
@@ -3246,7 +3256,7 @@ mcp.setRequestHandler(CallToolRequestSchema, (req, extra) => inChat(req.params.a
             replyTo: formRef ? String(args.reply_to) : args.reply_to != null ? String(args.reply_to) : null, topic: topicF.message_thread_id,
             silent: !!handoffTier?.silent, turn_id: roamerItems ? target?.turn : mainTurnNow(), session: target?.session })
           if (r.held || !r.ids.length) {
-            if (Lanes.LANES_ON && !INBOX_ONLY) Lanes.mainReplied(handoffTier, r.onsenId == null ? null : `onsen:${r.onsenId}`, lanesReplyTo, text, chat_id, topicF.message_thread_id)
+            if (Lanes.LANES_ON && !INBOX_ONLY) Lanes.mainReplied(handoffTier, r.spooled ? `spool:${r.spooled}` : r.onsenId == null ? null : `onsen:${r.onsenId}`, lanesReplyTo, text, chat_id, topicF.message_thread_id)
             return { content: [{ type: 'text', text: Connector.receiptText(r) }] }
           }
           sentIds = r.ids.map(Number)
@@ -4969,7 +4979,7 @@ if (Lanes.LANES_ON) {
           // (OnsenFirst.HeldInOnsen: pushJoey / sendLine count it as told, the lane owes nothing)
           const r = await connectorReply({ chat, sender, session: o.laneId, text: Connector.withoutOnsenLabel(fl.text, sender, ONSEN_AGENT, Lanes.kindName), redact: fl.redact, rich: useRich, files: [], replyTo: o.replyTo ?? null,
             topic: tf.message_thread_id, silent: !!o.silent, turn_id, onWritten: o.onWritten })
-          if (r.held || !r.ids.length) throw new OnsenFirst.HeldInOnsen(Connector.receiptText(r), r.onsenId == null ? null : Number(r.onsenId), [])
+          if (r.held || !r.ids.length) throw new OnsenFirst.HeldInOnsen(Connector.receiptText(r), r.onsenId == null ? null : Number(r.onsenId), [], r.spooled)
           const ids = r.ids.map(Number)
           sentIn(chat, ids, tf)
           return ids[0]!

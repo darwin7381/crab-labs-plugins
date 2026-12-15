@@ -25,6 +25,7 @@
 //     /messages/<id>/delivery) go through the same spool, in order; 409 (already delivered) is settled, not rejected.
 // The credential (the agent's mesh credential, read from the agent-inbox daemon's state dir) is never logged, printed or written anywhere.
 
+import { OnsenIds, ConversationError, type PendingMessage, type MessageBody, TRY_MS } from './onsen-connector.ts'
 import { OnsenSender } from './onsen-inbox.ts'
 import { mailOpenPath, type BtccCall, type CallReply } from './fleet-mail.ts'
 import { writeResultFile, type PeerResult, type PeerResultHandoff } from './peer-results.ts'
@@ -34,7 +35,6 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { basename, join } from 'path'
-import { OnsenIds } from './onsen-connector.ts'
 import type { Step } from './lanes-boundary.ts'
 import { runOf } from './lanes-threads.ts'
 import { HISTORY_ID_HINT, historyParamError, type HistoryArgs } from './onsen-tool.ts'
@@ -135,7 +135,12 @@ type ResultRejection = { putId: string; said: string; code: string }
 export type ItemResultLine = ScheduledResultLine | (Omit<ScheduledResultLine, 'run_id' | 'claim' | 'call_id'> & { call_id: string; claim: { item_id: string; claim_id: string } })
 type ResultLine = ItemResultLine | CallStateLine
 type UnreceiptedSchedule = Pick<ItemReport, 'item_id' | 'resultFor'> & { mainSession?: string }
+// Use the spool's independent writes alongside peer replies. A slow message
+// must neither block Item receipts nor wait behind a stalled FIFO cursor.
+const MESSAGE_NOTICE_MS = 5 * 60_000
+type Outbound = PendingMessage & { queued: number; next: number; delay: number; notified?: boolean; refused?: number }
 type PendingResult = {
+  outbound?: Outbound
   peer?: PeerResult
   peerNotice?: string
   resultNotice?: string
@@ -441,13 +446,15 @@ export type OnsenConfig = {
   roamer?: boolean
   mailbox?: BtccCall
   canSync?: () => boolean
+  messageNotice?: (key: string, text: string) => boolean
+  messageWritten?: (body: MessageBody, id: string, conversation: string, session?: string | null) => void
   peerResults?: {
     handoff: PeerResultHandoff
     resolve: (to: string, ref: string, at: string) => CallReply | null
     notify: (id: string, text: string) => boolean
   }
   takingItems?: () => boolean
-  /** false (ONSEN_RECORD=0): nothing is recorded or synced; chat_history still asks Onsen */
+  /** false (ONSEN_RECORD=0): skip the recording FIFO. Explicit sends may still need retry. */
   record: boolean
   /** the agent's mesh credential, read fresh each time (null: none) */
   credential: () => string | null
@@ -743,6 +750,73 @@ export class OnsenClient {
     if (!entry.released && !entry.completion && this.cfg.record && receipt && 'claim' in receipt && receipt.claim)
       this.missingResult?.(receipt.claim.item_id, receipt.claim.claim_id)
   }
+  spoolMessage(message: PendingMessage): void {
+    const key = 'message:' + message.body.idem_key
+    if (this.scheduled[key]?.outbound) return
+    const queued = Date.now()
+    this.scheduled[key] = { outbound: { ...message, queued, next: queued + 1000, delay: 1000 } }
+    try { this.saveScheduled() }
+    catch (e) {
+      delete this.scheduled[key]
+      throw new Error('Onsen 未確認收件，無法寫入重送佇列（' + errText(e) + '）')
+    }
+    this.cfg.log('warn', 'onsen: queued ' + key + ' after timeout')
+    this.kick()
+  }
+  private async syncMessage(key: string, m: Outbound, force: boolean): Promise<void> {
+    const body = m.body
+    // Check the deadline even during backoff or while the credential is unavailable.
+    const notify = () => {
+      if (m.notified || (!m.refused && Date.now() - m.queued < MESSAGE_NOTICE_MS)) return
+      const why = m.refused ? `Onsen 拒絕重送（HTTP ${m.refused}），已停止重送` : 'Onsen 超過 5 分鐘仍未確認收件，會繼續重送，請勿重複傳送'
+      if (this.cfg.messageNotice && !this.cfg.messageNotice(key, `${body.sender} 於 ${body.sent_at} 的訊息（${body.idem_key}）：${why}。`)) return
+      m.notified = true
+      this.cfg.log('warn', `onsen: ${key} ${why}`)
+      this.saveScheduled()
+    }
+    notify()
+    if (m.refused) {
+      if (m.notified) this.finishResult(key)
+      return
+    }
+    if (!force && Date.now() < m.next) return
+    let r: { status: number; json: any } | null = null
+    try {
+      if (!body.conversation_id && !body.to) {
+        // The initial timeout preceded the POST. Freeze the destination and
+        // quote on disk before the first potentially ambiguous write.
+        const ids = new OnsenIds({ request: this.request.bind(this) })
+        const cid = await ids.conversation(m.chat)
+        const reply = m.replyTo && await ids.message(m.chat, m.replyTo)
+        body.conversation_id = cid
+        if (reply) body.reply_to_message_id = reply
+        this.saveScheduled()
+      }
+      r = await this.request('POST', '/v1/messages', body, TRY_MS)
+    } catch (e) {
+      if (e instanceof ConversationError) r = e.response
+    }
+    if (r && r.status >= 200 && r.status < 300) {
+      const data = r.json?.data ?? r.json
+      if (data?.duplicate) this.stats.duplicates++
+      else this.stats.posted++
+      this.finishResult(key)
+      const id = data?.message_id ?? data?.id
+      if (id != null) this.cfg.messageWritten?.(body, String(id), String(data.conversation_id ?? body.conversation_id ?? ''), m.session)
+      return
+    }
+    if (r && r.status >= 400 && r.status < 500 && r.status !== 408) {
+      m.refused = r.status
+      this.reject({ k: 'message', r: body }, 'HTTP ' + r.status)
+      this.saveScheduled()
+      notify()
+      if (m.notified) this.finishResult(key)
+      return
+    }
+    m.delay = Math.min(m.delay * 2, this.cfg.maxBackoffMs ?? 60_000)
+    m.next = Date.now() + m.delay
+    this.saveScheduled()
+  }
   private peerSender?: OnsenSender
   private async syncPeerResult(key: string, peer: PeerResult): Promise<void> {
     if (!this.cfg.peerResults) return
@@ -793,6 +867,7 @@ export class OnsenClient {
   private async syncScheduled(claim: string, force: boolean): Promise<void> {
     const entry = this.scheduled[claim]
     if (!entry) return
+    if (entry.outbound) return this.syncMessage(claim, entry.outbound, force)
     if (entry.peerNotice || entry.resultNotice) return this.finishResult(claim)
     if (entry.peer) {
       if (force || Date.now() >= (this.scheduledRetry.get(claim) ?? 0)) await this.syncPeerResult(claim, entry.peer)
@@ -1387,7 +1462,7 @@ export class OnsenClient {
 
   // ---------------------------------------------------------------- sync loop
   start(): void {
-    if ((!this.cfg.record && !this.cfg.peerResults) || this.interval) return
+    if ((!this.cfg.record && !this.cfg.peerResults && !this.cfg.messageNotice) || this.interval) return
     this.interval = setInterval(() => { void this.syncNow() }, this.cfg.intervalMs ?? 5000)
     ;(this.interval as any).unref?.()
     this.kick()
@@ -1425,7 +1500,8 @@ export class OnsenClient {
   }
   /** one sync pass now unless one is running (then another follows it) or a backoff is pending; `force` ignores the backoff (tests) */
   async syncNow(force = false): Promise<void> {
-    const enabled = this.cfg.canSync?.() !== false && (this.cfg.record || !this.cfg.peerResults)
+    const independent = !!(this.cfg.peerResults || this.cfg.messageNotice)
+    const enabled = this.cfg.canSync?.() !== false && (this.cfg.record || !independent)
     const admissionFailed = (e: unknown) => this.cfg.log('error', 'onsen: could not admit peer result: ' + errText(e))
     try {
       this.cfg.peerResults?.handoff.import((key, peer) => {
@@ -1433,7 +1509,7 @@ export class OnsenClient {
         this.saveScheduled()
       }, admissionFailed)
     } catch (e) { admissionFailed(e) }
-    if (!enabled && !this.cfg.peerResults) return
+    if (!enabled && !independent) return
     if (enabled && this.deferredLegacy.size) {
       Object.assign(this.scheduled, this.deferredResults())
       this.deferredLegacy.clear()
@@ -1441,7 +1517,7 @@ export class OnsenClient {
     const jobs = new Map<string, Promise<void>>()
     const startPending = () => {
       for (const [key, entry] of Object.entries(this.scheduled)) {
-        if (!(entry.peer || entry.peerNotice || entry.resultNotice || enabled && (entry.receipt || entry.completion)) || jobs.has(key)) continue
+        if (!(entry.outbound || entry.peer || entry.peerNotice || entry.resultNotice || enabled && (entry.receipt || entry.completion)) || jobs.has(key)) continue
         if (entry.archived && !entry.completion) {
           this.closeMissingClaim(entry)
           if (!entry.completion) continue
@@ -1474,7 +1550,7 @@ export class OnsenClient {
   }
   /** what is still to be sent (bytes after the cursor) */
   pendingBytes(): number {
-    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.peer || entry.peerNotice || entry.resultNotice || entry.completion || (entry.receipt && !entry.archived))
+    const active = Object.entries(this.scheduled).filter(([, entry]) => entry.outbound || entry.peer || entry.peerNotice || entry.resultNotice || entry.completion || (entry.receipt && !entry.archived))
     active.push(...Object.entries(this.deferredResults()).filter(([, entry]) => pendingLegacyResult(entry)))
     const held = active.length ? Buffer.byteLength(JSON.stringify(active)) : 0
     try { return held + Math.max(0, statSync(this.spool).size - this.readCursor()) } catch { return held }
