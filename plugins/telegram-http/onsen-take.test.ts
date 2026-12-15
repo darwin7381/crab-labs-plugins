@@ -2761,6 +2761,38 @@ test('an owed schedule keeps its claim until its main files the receipt after re
   claims.stop(); restart.stop(); restored.stop()
 })
 
+test('main receipt(run_id) reads a lane-only result before upload, while running and after completion', async () => {
+  const r = rig(), run = '7768', call = '2308', lane = 'adam.reflex.159'
+  await r.mode.probe()
+  const row = r.f.add('lane-only', 'schedule', { call_id: call, refs: [{ kind: 'run', value: run }] })
+  r.f.scheduleCalls.set(call, { id: call, run, result: null })
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, lane, 'first')
+  await r.sync()
+  const result = scheduledResult('ok', 'original report')
+  expect(r.claims.recordTurnResult(row.id, lane, 'first', result)).toBe(true)
+  async function check() {
+    const before = readFileSync(r.file, 'utf8'), requests = r.f.calls.length
+    const answer = await r.claims.recordMainReceipt('other', run, '', { outcome: 'failed' })
+    expect(answer.existingReceipt).toContain(JSON.stringify(result))
+    expect(answer.call).toBe(call)
+    await expect(r.claims.recordMainReceipt('other', run, '999', result)).rejects.toThrow('不能對應')
+    expect(readFileSync(r.file, 'utf8')).toBe(before)
+    expect(r.f.calls.slice(requests).every(c => c.method === 'GET')).toBe(true)
+  }
+  await check()
+  await r.sync()
+  expect(row.state).toBe('claimed')
+  await check()
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  expect(row.state).toBe('completed')
+  await check()
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed'])
+  expect(r.f.calls.filter(c => c.path.endsWith('/' + call + '/state')).map(c => c.body)).toEqual([{ result }])
+})
+
 test('main receipt ownership survives the lane handoff, the claim acknowledgement and a ledger reopen', async () => {
   const r = rig(), run = '7768', call = '2308', lane = 'adam.reflex.159'
   await r.mode.probe()

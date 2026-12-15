@@ -6,7 +6,7 @@ import type { ItemResultLine, OnsenClient } from './onsen-client.ts'
 import type { Journal } from './lanes-state.ts'
 import { genuineAssistantAfterFile } from './liveness.ts'
 import { claudeSessionId, messageContext, roamerSessionId, type InboxItem, type ItemRef, type ReceivingState, type ReceivingTarget } from './onsen-items.ts'
-import { ImmutableReceiptError, receiptMismatch, type ClaimStore, type HeldCall, type ItemReport, type Outcome, type ReportFields, type RetryDelivery } from './onsen-receive.ts'
+import { ImmutableReceiptError, receiptMismatch, type ClaimStore, type HeldCall, type MainReceipt, type ItemReport, type Outcome, type ReportFields, type RetryDelivery } from './onsen-receive.ts'
 
 const intermediate = new Set<Outcome>(['in_session', 'owed', 'background', 'stuck', 'deferred'])
 const week = 7 * 86400_000
@@ -31,7 +31,7 @@ type Done = { item_id: string; claim_id: string; at: number; version?: number }
 type MainCall = HeldCall & { call: string; claim?: string; turn?: string; retiredAt?: number; final?: string }
 const needsReceipt = (row: Claim): boolean => !!(row.scheduled || row.alertCall)
 type Spool = Pick<OnsenClient, 'recordItemReport' | 'recordCall' | 'recordDetachedResult' | 'unreceiptedMainCalls'
-  | 'hasCallResult' | 'findRunCall' | 'receiptCallState' | 'hasItemReports' | 'lookupItem' | 'checkClaimedCall'> & {
+  | 'hasCallResult' | 'filedRunResult' | 'findRunCall' | 'receiptCallState' | 'hasItemReports' | 'lookupItem' | 'checkClaimedCall'> & {
   cfg: { agent: string; log?: (level: 'info', message: string) => void }
 }
 
@@ -393,7 +393,7 @@ export class Claims implements ClaimStore {
     }
     return c.final ?? remote?.state
   }
-  async recordMainReceipt(turn: string | undefined, run: string, call: string, result: ItemResultLine['body']['result']): Promise<HeldCall> {
+  async recordMainReceipt(turn: string | undefined, run: string, call: string, result: ItemResultLine['body']['result']): Promise<MainReceipt> {
     const named = !!(run || call)
     const held = [...this.mainCalls.values()]
     const open = held.filter(c => c.retiredAt === undefined)
@@ -422,18 +422,25 @@ export class Claims implements ClaimStore {
       this.save()
       return c
     }
-    // An old ledger may already have retired a terminal Call. Onsen can explain the refusal;
-    // only a local binding above authorizes a result write.
-    if (named && !matches.length) await this.rejectTerminalReceipt(run, call)
+    // A lane can file without a main binding. Only the owned branch above
+    // may write a receipt or settle an Item, even if Core still says running.
+    if (run && !matches.length) {
+      const local = this.spool.filedRunResult(run, call)
+      const existing = local ?? await this.lookupUnheldReceipt(run, call, true)
+      if (existing) return { run, call: existing.id,
+        existingReceipt: `Call ${existing.id} ${local ? '回執已記錄' : '已有回執'}，無須重送。\n${JSON.stringify(existing.result)}` }
+    } else if (named && !matches.length) await this.lookupUnheldReceipt(run, call)
     throw receiptMismatch(open, run, call)
   }
-  private async rejectTerminalReceipt(run: string, call: string): Promise<void> {
+  private async lookupUnheldReceipt(run: string, call: string, readResult = false) {
     const lookup = run ? await this.spool.findRunCall(run, 2000) : undefined
-    const id = run ? lookup && 'found' in lookup && lookup.found.id : call
-    if (id && (!call || id === call)) {
-      const state = await this.spool.checkClaimedCall(id)
-      if (typeof state === 'object' && state.final !== 'http_404') throw new ImmutableReceiptError(id, state.final)
-    }
+    const found = lookup && 'found' in lookup ? lookup.found : undefined
+    const id = run ? found?.id : call
+    if (!id || (call && id !== call)) return
+    if (readResult && found?.result != null) return found
+    const remote = await this.spool.receiptCallState(id)
+    if (readResult && remote?.result != null) return { id, result: remote.result }
+    if (remote?.final && remote.state !== 'http_404') throw new ImmutableReceiptError(id, remote.state)
   }
   async laneReceiptTarget(session: string, turn: string, run: string, call: string): Promise<HeldCall> {
     const named = !!(run || call)
@@ -454,7 +461,7 @@ export class Claims implements ClaimStore {
       if (remote.final || remote.hasResult || recorded) throw new ImmutableReceiptError(id, remote.state)
       return target
     }
-    if (!matches.length && named) await this.rejectTerminalReceipt(run, call)
+    if (!matches.length && named) await this.lookupUnheldReceipt(run, call)
     throw receiptMismatch(calls, run, call)
   }
   waitingForMainCall(id: string): boolean { return this.mainCallChecks.has(this.rows[id]!) }

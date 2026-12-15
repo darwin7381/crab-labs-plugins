@@ -18,6 +18,8 @@ export const itemIds = (refs: ItemRef[]) => refs.map(r => r.onsen_item_id)
 
 export type RetryDelivery = (id: string) => void | Promise<void>
 export type HeldCall = { item: string; call?: string; run?: string; scheduled: boolean; previousTurn?: true; existingReceipt?: string }
+// A read-only duplicate can name a Call without having held its Item.
+export type MainReceipt = HeldCall | { run: string; call: string; existingReceipt: string }
 export class ImmutableReceiptError extends Error {
   constructor(call: string, state: string) {
     super(`這一則回執沒有交出去：Call ${call} 已經是 ${state}，不能再改。`)
@@ -45,7 +47,7 @@ export type ClaimStore = {
   completed(id: string): boolean
   waitingForMainCall(id: string): boolean
   checkMainCall(id: string, retry?: RetryDelivery): Promise<'open' | 'wait' | { final: string; note: string }>
-  recordMainReceipt(turn: string | undefined, run: string, call: string, result: ItemResultLine['body']['result']): Promise<HeldCall>
+  recordMainReceipt(turn: string | undefined, run: string, call: string, result: ItemResultLine['body']['result']): Promise<MainReceipt>
   laneReceiptTarget(session: string, turn: string, run: string, call: string): Promise<HeldCall>
   recordTurnResult(id: string, session: string, turn: string, result: ItemResultLine['body']['result']): boolean
   wasOwed(id: string): boolean

@@ -117,7 +117,7 @@ export type CallRef = { kind: 'peer_call' | 'scheduled' | 'alert' | 'board'; id:
 export type CallWait = 'wall' | 'offline' | 'restart'
 export type CallCheck = { final: string } | 'open' | 'wait'
 const terminalCall = (state: string) => ['failed', 'cancelled', 'completed', 'expired'].includes(state)
-type ReceiptCallState = { state: string; final: boolean; hasResult: boolean }
+type ReceiptCallState = { state: string; final: boolean; hasResult: boolean; result?: unknown }
 type CallDetails = { state: string | null; result: unknown; thread_id?: string; conversation_id?: string; caller?: string }
 export type CallStateName = 'accepted' | 'running' | 'completed' | 'failed'
 /** one PUT /v1/calls/<id>/state, as spooled: the Call, the body Onsen takes (state, session_id, result, at), the event and an idem key (local only:
@@ -661,6 +661,13 @@ export class OnsenClient {
     }
   }
   private pendingResultFor(line: ItemReport): boolean { return !this.receiptsFor(line, true).next().done }
+
+  filedRunResult(run: string, call: string) {
+    for (const { receipt } of Object.values(this.scheduled)) {
+      if (receipt && 'run_id' in receipt && receipt.run_id === run && receipt.call_id && (!call || receipt.call_id === call))
+        return { id: receipt.call_id, result: receipt.body.result }
+    }
+  }
 
   hasCallResult(item: string, call?: string): boolean {
     for (const line of this.receiptsFor({ item_id: item, resultFor: { call_id: call } }, false)) if (line.body.result) return true
@@ -1305,7 +1312,7 @@ export class OnsenClient {
     const data = r?.status === 200 ? r.json?.data : null
     if (!data) return
     const final = terminalCall(data.state)
-    if (final || ['queued', 'accepted', 'running'].includes(data.state)) return { state: data.state, final, hasResult: data.result != null }
+    if (final || ['queued', 'accepted', 'running'].includes(data.state)) return { state: data.state, final, hasResult: data.result != null, result: data.result }
   }
   /** A schedule's result PUT can precede the Item report that ends its running Call. */
   async checkClaimedCall(id: string, scheduled = false): Promise<CallCheck> {
