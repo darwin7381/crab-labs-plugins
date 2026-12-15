@@ -7465,11 +7465,12 @@ export function deliverWatchNotice(id: string, text: string, deadline?: number):
   return done
 }
 
-/** The spool keeps the text. The journal only needs the key and delivery status.
- * A crash between enqueue and marking the notice sent cannot wake main twice. */
+/** A crash between enqueue and marking the notice sent cannot wake main twice.
+ * Refusals quote the message. Keep the text in the spool until main takes it. */
 export function messageNotice(key: string, text: string): boolean {
   if (D?.role !== 'tg' || !main || !events) return false
   const event = 'onsen-delay-' + createHash('sha256').update(key).digest('hex')
+  if (key.startsWith('refused:')) return deliverPrivateNotice(event, 'message_refused', text)
   if (journal.rows('msg', undefined, { event }).length) return true
   const meta = { chat_id: 'lanes', user: 'lanes', user_id: 'lanes', via: 'lanes', kind: 'message_delay', no_reply: 'true' }
   oweMain(event, 'carry', { method: 'notifications/claude/channel', params: { content: text, meta } },
