@@ -138,7 +138,7 @@ type UnreceiptedSchedule = Pick<ItemReport, 'item_id' | 'resultFor'> & { mainSes
 // Use the spool's independent writes alongside peer replies. A slow message
 // must neither block Item receipts nor wait behind a stalled FIFO cursor.
 const MESSAGE_NOTICE_MS = 5 * 60_000
-type Outbound = PendingMessage & { queued: number; next: number; delay: number; notified?: boolean; refused?: number }
+type Outbound = PendingMessage & { queued: number; next: number; delay: number; notified?: boolean; refused?: number; refusalNotified?: boolean }
 type PendingResult = {
   outbound?: Outbound
   peer?: PeerResult
@@ -763,20 +763,29 @@ export class OnsenClient {
     this.cfg.log('warn', 'onsen: queued ' + key + ' after timeout')
     this.kick()
   }
+  // Delay and refusal are independent. Keep the original delay key for
+  // journals written before the upgrade. Only the private notice quotes text.
+  private notifyMessage(key: string, m: Outbound): void {
+    const { body, refused } = m
+    if (refused ? m.refusalNotified : m.notified || Date.now() - m.queued < MESSAGE_NOTICE_MS) return
+    const why = refused ? `Onsen 拒絕重送（HTTP ${refused}），這則訊息未送達，已停止重送。若仍有需要，請重新傳送`
+      : 'Onsen 超過 5 分鐘仍未確認收件，會繼續重送，請勿重複傳送'
+    let text = `${body.sender} 於 ${body.sent_at} 的訊息（${body.idem_key}）：${why}。`
+    if (refused) {
+      const chars = [...body.body]
+      text += `\n完整紀錄：${this.rejected}\n原文：${chars.slice(0, 500).join('')}${chars.length > 500 ? '…' : ''}`
+    }
+    if (this.cfg.messageNotice && !this.cfg.messageNotice(refused ? 'refused:' + key : key, text)) return
+    if (refused) m.refusalNotified = true
+    else m.notified = true
+    this.cfg.log('warn', `onsen: ${key} ${why}`)
+    this.saveScheduled()
+  }
   private async syncMessage(key: string, m: Outbound, force: boolean): Promise<void> {
     const body = m.body
-    // Check the deadline even during backoff or while the credential is unavailable.
-    const notify = () => {
-      if (m.notified || (!m.refused && Date.now() - m.queued < MESSAGE_NOTICE_MS)) return
-      const why = m.refused ? `Onsen 拒絕重送（HTTP ${m.refused}），已停止重送` : 'Onsen 超過 5 分鐘仍未確認收件，會繼續重送，請勿重複傳送'
-      if (this.cfg.messageNotice && !this.cfg.messageNotice(key, `${body.sender} 於 ${body.sent_at} 的訊息（${body.idem_key}）：${why}。`)) return
-      m.notified = true
-      this.cfg.log('warn', `onsen: ${key} ${why}`)
-      this.saveScheduled()
-    }
-    notify()
+    this.notifyMessage(key, m)
     if (m.refused) {
-      if (m.notified) this.finishResult(key)
+      if (m.refusalNotified) this.finishResult(key)
       return
     }
     if (!force && Date.now() < m.next) return
@@ -787,7 +796,10 @@ export class OnsenClient {
         // quote on disk before the first potentially ambiguous write.
         const ids = new OnsenIds({ request: this.request.bind(this) })
         const cid = await ids.conversation(m.chat)
-        const reply = m.replyTo && await ids.message(m.chat, m.replyTo)
+        const reply = m.replyTo && await ids.message(m.chat, m.replyTo).catch(() => {
+          this.cfg.log('warn', `onsen: ${key} reply_to lookup failed, sending without it`)
+          return null
+        })
         body.conversation_id = cid
         if (reply) body.reply_to_message_id = reply
         this.saveScheduled()
@@ -809,8 +821,8 @@ export class OnsenClient {
       m.refused = r.status
       this.reject({ k: 'message', r: body }, 'HTTP ' + r.status)
       this.saveScheduled()
-      notify()
-      if (m.notified) this.finishResult(key)
+      this.notifyMessage(key, m)
+      if (m.refusalNotified) this.finishResult(key)
       return
     }
     m.delay = Math.min(m.delay * 2, this.cfg.maxBackoffMs ?? 60_000)
