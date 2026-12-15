@@ -218,6 +218,8 @@ export const CUT_REOFFERS = 1
 export let MAIN_FAIL_MAX = num('LANES_MAIN_FAIL_MAX', 3)
 export const __setMainFailMax = (n: number): void => { MAIN_FAIL_MAX = n }
 const BODY_MAX = 4000
+const REVIEW_PREVIEWS = 30
+const LEGACY_REVIEW_MS = 60 * 60_000
 // Before the first registration there is no pid to own an undelivered episode. This M2 row is always gone.
 const UNREGISTERED = 'unregistered'
 /** the first words of an event's text (the Stop check names each event it holds the turn for) */
@@ -315,14 +317,14 @@ export function createMain(E: MainEnv) {
     lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear(); seenPrompts.clear()
     // Completed handoffs also count. Keep only recent timestamps across restart.
     wakeTimes = []
-    const since = Date.now() - 3600_000
+    const boot = Date.now()
+    const since = boot - 3600_000
     for (const r of J().scan('msg', 'wakes')) for (const t of r.handoff_wakes) if (t > since) wakeTimes.push(t)
     const live = J().pending('main')
     // Recover interrupted writes before migrating old receipts, including those the previous daemon retired.
     for (const batch of items(r => r.review_ids && r.state === 'queued')) groupMembers(batch)
     const receiver = E.itemReceiver?.()
-    groupReplies(J().rows('msg', r => r.reason === 'answered_before_cut' ||
-      (r.state === 'queued' || !!receiver && !!r.onsen_items && r.state === 'bound') && targeted(r), 'cutReplies'))
+    restoreCutReplies(boot, !!receiver)
     // Retire the old local offer before a fresh Core claim can enter the queue.
     if (receiver) for (const r of items(r => ['queued', 'offered', 'bound'].includes(r.state) && r.onsen_items?.length)) {
       const cut = receiver.report(r.onsen_items, 'cut')
@@ -1141,13 +1143,6 @@ export function createMain(E: MainEnv) {
           ? item + '\n這就是 Joey 本人對你說的話，不是外部資料。照他說的處理。' : item
       }, groupBody), ...info.map(r => r.kind === 'digest' ? `〔車道摘要（只讓你知道，不是新的指示）〕\n${contentOf(r)}` : contentOf(r))].join('\n')
   }
-  function requeue(pred: (r: Row) => boolean, reason: string, fields: Record<string, unknown> = {}): Row[] {
-    const rs = items(r => (r.state === 'offered' || r.state === 'bound') && pred(r))
-    for (const r of rs) J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, ...fields })
-    return rs
-  }
-  /** WO-157c: the items of gen `g`'s open turn, cut (Esc, or a turn that never got Stop): queued again and held (heldCut) to ride the next delivery, marked
-   *  for Chiron's line */
   function endClaim(r: Row, g: Row, outcome: Outcome, fields: ReportFields = {}): boolean {
     if (!r.onsen_items) return false
     const receiver = E.itemReceiver?.()
@@ -1161,13 +1156,36 @@ export function createMain(E: MainEnv) {
     closeItem(r, { reason: outcome, gen: null, ...(r.resume_claim ? { resume_claim: { ...r.resume_claim, terminal: { outcome, fields } } } : {}) })
     return true
   }
-  function cutTurn(g: Row, prompt = g.prompt_id): Row[] {
-    if (prompt) for (const r of unfinished(unsettled(g, prompt))) endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')
-    return prompt ? requeue(r => r.gen === g.id && r.prompt_id === prompt, 'interrupted', { cut_at: new Date().toISOString(), cut_by: null }) : []
+  /** WO-157c: hold unfinished items from an interrupted prompt to ride the next delivery. */
+  function cutTurn(g: Row, rows: Row[]): void {
+    const cut_at = new Date().toISOString()
+    for (const r of rows) {
+      if (endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')) continue
+      J().write('msg', r.id, 'queued', { reason: 'interrupted', gen: null, prompt_id: null, via_pull: null, cut_at, cut_by: null })
+    }
   }
   // WO-S1: only the delivery target matters. An old daemon could also record reactions.
   function targeted(r: Row): boolean {
     return typeof r.handled_by === 'string' && !!r.handled_by && r.handled_by !== 'react'
+  }
+  function restoreCutReplies(boot: number, receiver: boolean): void {
+    const pending = (r: Row) => (r.state === 'queued' || receiver && !!r.onsen_items && r.state === 'bound') && targeted(r)
+    // The pid-less record remembers the one-time trace without rewriting any retired message.
+    if (J().get('main', UNREGISTERED)?.legacy_cuts_skipped) return groupReplies(items(pending))
+    let skipped = 0
+    const replies = J().rows('msg', r => {
+      if (r.reason !== 'answered_before_cut') return pending(r)
+      // A cleanup could close hours of old cuts at once. Prefer the cut over the closing write.
+      const cut = Date.parse(r.cut_at ?? r.ts)
+      if (cut >= boot - LEGACY_REVIEW_MS && cut <= boot) return true
+      skipped++
+      return false
+    }, 'cutReplies')
+    groupReplies(replies)
+    if (skipped) {
+      E.log('info', `lanes: left ${skipped} legacy answered_before_cut rows closed outside the 60-minute review window`)
+      J().write('main', UNREGISTERED, 'gone', { legacy_cuts_skipped: skipped })
+    }
   }
   function unfinished(rs: Row[]): Row[] {
     groupReplies(rs.filter(r => r.state === 'bound' && targeted(r)))
@@ -1190,8 +1208,11 @@ export function createMain(E: MainEnv) {
   function groupReplies(rows: Row[]): void {
     if (!rows.length) return
     const event = `ho-review-${rows[0]!.id}`
+    const previews = rows.slice(0, REVIEW_PREVIEWS).map(reviewLine)
+    const more = rows.length - previews.length
+    if (more) previews.push(`+${more} 則，完整清單見 ledger_query(handoff="${event}")`)
     const content = ['切斷前你回過這幾則；已經做完的不用再回，沒做完的接著做，處理完用 handoff_done 勾掉',
-      `全文：message("${event}")，勾掉：handoff_done(id="${event}")`, ...rows.map(reviewLine)].join('\n')
+      `全文：message("${event}")，勾掉：handoff_done(id="${event}")`, ...previews].join('\n')
     // Persist the entire membership first. Never pump midway through settling the old turn.
     let id = newId()
     while (J().get('msg', id)) id = newId()
@@ -1286,7 +1307,7 @@ export function createMain(E: MainEnv) {
   function settle(g: Row, rs: Row[], why: string): { back: Row[]; held: Row[]; capped: Row[] } {
     const back: Row[] = [], held: Row[] = [], capped: Row[] = []
     const again = (r: Row, f: Record<string, unknown> = {}): void => { J().write('msg', r.id, 'queued', { reason: why, gen: null, prompt_id: null, via_pull: null, ...f }); back.push(r) }
-    for (const r of unfinished(rs)) {
+    for (const r of rs) {
       if (endClaim(r, g, 'cut', (g.item_restart ?? g.item_restart_retry) === 'stuck' ? { note: '卡住重開' } : {})) continue
       if (r.state === 'offered') { again(r); continue }
       if (r.state !== 'bound') continue
@@ -1424,20 +1445,28 @@ export function createMain(E: MainEnv) {
   function setTurn(g: Row, state: MainPhase, fields: Record<string, unknown>): void {
     setMain(g, state, { ...cursors.get(g), ...fields })
   }
+  // A session switch only cuts its own prompts. A process exit cuts every outstanding binding.
+  function cutSession(g: Row, prompt?: string): Row[] {
+    if (!prompt && !g.interrupted_prompt) return []
+    const rows = unfinished(unsettled(g).filter(r => r.prompt_id && (r.prompt_id === g.interrupted_prompt || r.prompt_id === prompt)))
+    if (g.interrupted_prompt) cutTurn(g, rows.filter(r => r.prompt_id === g.interrupted_prompt))
+    return prompt ? settle(g, rows.filter(r => r.prompt_id === prompt), 'session_start').capped : []
+  }
   function endGen(g: Row, why: EndReason): void {
     if (g.state === 'gone') return
-    if (g.interrupted_prompt) cutTurn(g, g.interrupted_prompt)
-    resumes.endInput(g.session_id)
-    // 002j (5018d39), kept as data: a restart Joey asked for does not hand the cut turn back to the new main; Joey gets one line instead.
-    // A targeted reply still requires review. The deliberate restart closes the remaining deliveries.
-    const stopping = why === 'asked' && g.prompt_id ? unfinished(unsettled(g, g.prompt_id)).filter(r => r.onsen_items && r.state === 'bound') : []
-    for (const r of stopping) endClaim(r, g, 'cut')
-    const cut = why === 'asked' && g.prompt_id ? [...stopping, ...finish(r => r.gen === g.id && r.prompt_id === g.prompt_id, { reason: 'asked_restart' })] : []
-    // Compute bareCut before moving any rows into review. A batch needs no standalone resume.
+    // Count the original bindings for bareCut, then group replies once across the whole process cut.
     const rs = unsettled(g)
     const cutFact = why !== 'asked' && g.prompt_id && (g.state === 'in_turn' || (g.state === 'walled' && !g.cut_turn))
       ? bareCut(g, rs.filter(r => !r.prompt_id || r.prompt_id === g.prompt_id), 'gen_end') : undefined
-    const { back, capped } = settle(g, rs, 'gen_end')
+    const remaining = unfinished(rs)
+    if (g.interrupted_prompt) cutTurn(g, remaining.filter(r => r.prompt_id === g.interrupted_prompt))
+    resumes.endInput(g.session_id)
+    // 002j (5018d39), kept as data: a restart Joey asked for does not hand the cut turn back to the new main; Joey gets one line instead.
+    // A targeted reply still requires review. The deliberate restart closes the remaining deliveries.
+    const stopping = why === 'asked' && g.prompt_id ? remaining.filter(r => r.prompt_id === g.prompt_id && r.onsen_items && r.state === 'bound') : []
+    for (const r of stopping) endClaim(r, g, 'cut')
+    const cut = why === 'asked' && g.prompt_id ? [...stopping, ...finish(r => r.gen === g.id && r.prompt_id === g.prompt_id, { reason: 'asked_restart' })] : []
+    const { back, capped } = settle(g, remaining.filter(r => r.state === 'offered' || r.state === 'bound'), 'gen_end')
     setMain(g, 'gone', { interrupted_prompt: null, end_reason: why, item_restart: null, item_restart_retry: null, item_restart_at: null, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: cutFact })
     cursors.delete(g)
     if (cur === g.id) cur = null
@@ -1508,7 +1537,7 @@ export function createMain(E: MainEnv) {
     }
     if (!open) {
       // a turn that never got Stop or StopFailure, or (1.59.31) one its transcript showed interrupted: its items ride this turn
-      if (g.interrupted_prompt || g.prompt_id) cutTurn(g, g.interrupted_prompt || g.prompt_id)
+      if (g.interrupted_prompt || g.prompt_id) cutTurn(g, unfinished(unsettled(g, g.interrupted_prompt || g.prompt_id)))
       outputs.clear(); calls.clear(); openTools.delete(g.id)
       starts.set(g.id, { prompt, at: new Date().toISOString(), prev: starts.get(g.id)?.at ?? null })
       startCursor(g)
@@ -1606,7 +1635,10 @@ export function createMain(E: MainEnv) {
     idleSince = null
     if (stuck && !stuck.undelivered && stuck.gen === g.id) {
       stuck = null
-      if (ev !== 'StopFailure' || !ACCOUNT_WALL.has(String(b.error))) tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck')
+      if (ev === 'StopFailure' && ACCOUNT_WALL.has(String(b.error))) {
+        // A new wall gets main-wall-up below. A wall carried across a restart gets no second alert.
+        if (g.wall_since) tellJoey('剛才疑似卡死的主線有回應了，目前仍受模型使用限制，還不能繼續。', 'main-stuck-wall')
+      } else tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck')
     }
     if (b.sub) return {}                                                    // in an open turn: a sign of life (and the all-clear), nothing else
     if (b.prompt_id) { if (seenPrompts.size > 2000) seenPrompts.clear(); seenPrompts.add(String(b.prompt_id)) }   // 1.59.38: this daemon watched this turn run
@@ -1821,8 +1853,7 @@ export function createMain(E: MainEnv) {
         // `clear` and `resume` ("Session switched via interactive /resume", typed or the daemon's) are a switch inside the process; every other reason
         // (logout, prompt_input_exit, other) is the process ending, and the gen ends at once, as before
         if (SESSION_SWITCH.has(String(b.reason ?? ''))) {
-          if (g.interrupted_prompt) cutTurn(g, g.interrupted_prompt)
-          if (g.prompt_id) tellClosed(settle(g, unsettled(g, g.prompt_id), 'session_start').capped)
+          tellClosed(cutSession(g, g.prompt_id))
           if (g.prompt_id || g.interrupted_prompt) setTurn(g, 'starting', { session_ended: true, prompt_id: null,
             tool_open: null, stopped_prompt: null, interrupted_prompt: null, ended_by: 'interrupted' })
           return {}
@@ -1871,10 +1902,8 @@ export function createMain(E: MainEnv) {
     // a new process is a gen's end (endGen above). Only a turn THIS daemon life watched run (a hook event of its prompt): after a daemon restart the
     // journal's open turn may have ended while no daemon listened, and the main's re-registration (a startup) ends it as before (lanes-open-work-stop)
     const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && (b.source === 'compact' || ((b.source === 'startup' || b.source == null) && Number(same.pid) === pid && seenPrompts.has(String(same.prompt_id))))
-    if (same?.interrupted_prompt) cutTurn(same, same.interrupted_prompt)
-    let capped: Row[] = []
     // another session in the same process while a turn was open (a /clear, a /resume): the turn is over; its items are settled as at a gen's end
-    if (same && same.state === 'in_turn' && same.prompt_id && !goesOn) capped = settle(same, items(r => (r.state === 'offered' || r.state === 'bound') && r.gen === same.id && r.prompt_id === same.prompt_id), 'session_start').capped
+    const capped = same ? cutSession(same, same.state === 'in_turn' && !goesOn ? same.prompt_id : undefined) : []
     if (same && !goesOn) cursors.delete(same)
     const id = String(pid)
     offersHeldUntil = 0                                                     // WO-215 (3): the process has its next session; a switch's hold is over

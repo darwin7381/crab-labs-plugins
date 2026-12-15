@@ -64,11 +64,14 @@ test.each([55, 59])('WO-S1 process exit with %i handled items and three unfinish
   expect(offers).toHaveLength(1)
   expect({ half, joey: joey.filter(id => ids.includes(id)).length, total: ids.length }).toEqual({ half: 2, joey: 0, total: 4 })
   expect(ids.sort()).toEqual([...todo, late, batch!.id].sort())
-  for (const id of answered) {
+  const full = L.ledgerQueryTool({ handoff: batch!.event })
+  expect(offers[0]!.content).toContain(`+${handled - 30} 則，完整清單見 ledger_query(handoff="${batch!.event}")`)
+  for (const [i, id] of answered.entries()) {
     const row = J.get('msg', id)!
     expect(row).toMatchObject({ state: 'grouped', review: batch!.event })
     expect(L.__events().get(row.event)?.state).toBe('open')
-    expect(offers[0]!.content).toContain('body-' + id + '!')
+    expect(offers[0]!.content.includes('body-' + id + '!')).toBe(i < 30)
+    expect(full).toContain('body-' + id + '!')
   }
   expect(offers[0]!.content).toContain('mailbox_check')
   expect(offers[0]!.content).toContain('部署完成')
@@ -315,12 +318,16 @@ test('WO-S1 targeted promises and results become one owed handoff until explicit
   expect(content).toContain('切斷前你回過這幾則；已經做完的不用再回，沒做完的接著做，處理完用 handoff_done 勾掉')
   const batch = J.get('msg', meta.did)!.event
   const preview = (text: string) => Array.from(text).slice(0, 80).join('')
+  const pulled = M.renderPulled([J.get('msg', meta.did)!])
+  const full = L.ledgerQueryTool({ handoff: batch })
   for (const [i, id] of ids.entries()) {
     expect(J.get('msg', id)?.state).not.toBe('done')
-    expect(content).toContain(preview(originals[i]!))
-    expect(content).toContain(preview(replies[i]!))
+    expect(content.includes(preview(originals[i]!))).toBe(i < 30)
+    expect(pulled.includes(preview(originals[i]!))).toBe(i < 30)
+    if (i < 30) expect(content).toContain(preview(replies[i]!))
+    expect(full).toContain(preview(replies[i]!))
   }
-  expect(M.renderPulled([J.get('msg', meta.did)!])).toContain(preview(originals.at(-1)!))
+  expect(pulled).toContain(`+${ids.length - 30} 則，完整清單見 ledger_query(handoff="${batch}")`)
   expect(content).not.toContain('原文結尾')
   expect(content).not.toContain('稍後告訴你')
   await hook('UserPromptSubmit', 'check', { dids: [meta.did] })

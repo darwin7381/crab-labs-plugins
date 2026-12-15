@@ -55,9 +55,12 @@ When a turn ends without a normal Stop, M1 also checks for genuine output after 
 | `done` | delivery ended at a final Stop, explicit checkoff or terminal delivery rule |
 
 WO-S1 records the latest successful targeted reply on the bound row in `handled_by` and `reply_preview`. When the turn is cut, one handoff
-delivery lists all such originals and replies, up to 80 characters each. Its `review_ids` persist the full membership before any original
-moves to `grouped`. Startup also groups old interrupted receipts and recovers previous `answered_before_cut` rows. Reactions, untargeted
-sends and failed sends leave items on their usual delivery path. The handoff stays in `open-handoffs.md` with a Joey report due until the
+delivery previews up to 30 originals and their replies, up to 80 characters each. For larger batches it gives the remaining count and
+a `ledger_query(handoff=...)` lookup for the full list. Its `review_ids` persist the full membership before any original moves to `grouped`.
+Startup groups outstanding targeted receipts. It also reopens legacy `answered_before_cut` rows cut in the 60 minutes up to upgrade
+boot, using `cut_at` or, when absent, the row's timestamp. Older rows stay closed. The daemon logs their count once and stores
+`legacy_cuts_skipped` on the `unregistered` main record. Reactions, untargeted sends and failed sends leave items on their usual
+delivery path. The handoff stays in `open-handoffs.md` with a Joey report due until the
 registered main checks it off. A final Stop can finish delivery of the list while the task remains open.
 
 WO-201 uses the following rules for the other deliveries.
@@ -702,7 +705,8 @@ from the offer when that came later. The alarm names the open tool.
   (20 s; the 1,304 offers of 002v and 002w were bound within 1.6 s) goes back to `queued` (`reason: offer_untaken`, `reoffered: <gen>`) and M1
   writes it once more, telling nobody. An item the lease has written again is not written a third time at the episode; the alarm then says
   「已經再交給它一次，還是沒有被接手」.
-- The next hook event of the gen clears it, and Joey is told once. A later silence is a new episode.
+- The next hook event of the gen clears it, and Joey is told once. If a usage wall refuses the turn, the wall notice serves as the
+  follow-up. When the wall was already announced, `main-stuck-wall` tells Joey the main is still blocked. A later silence is a new episode.
 - **Owed items nobody can take** (002w E, gaps 4, 11) are an episode of the same rule: owed items queued for longer than `LANES_MAIN_STUCK_MS` while
   there is no live gen (「主線不在」), or while the live gen is `idle` or `starting`, holds no offer and could not be offered them (its stream is down:
   「主線收不到訊息」). One alarm per episode with the queued count (`main-undelivered`); the next delivery (an offer written, or items bound or pulled into

@@ -937,6 +937,56 @@ test('WO-S1: repeated server errors with tool output reach the cap and tell Joey
   expect(notices[0]).toContain('message("ho-cut-' + id + '")')
 })
 
+test.each([0, 2])('WO-S1: only %i recent cuts from a 72-row legacy cleanup need review', async recent => {
+  const d = liveMain(), logs: string[] = []
+  const ids = Array.from({ length: 72 }, (_, i) => 'legacy-' + i)
+  for (const [i, id] of ids.entries()) {
+    // All 72 closing writes are fresh. The cuts straddle the one-hour boundary.
+    const age = i < recent ? [60_000, 3600_000][i]! : 3600_001 + i
+    d.journal.write('msg', id, 'done', { kind: 'joey', via: 'tg', reason: 'answered_before_cut',
+      cut_at: new Date(T - age).toISOString(), notif: { params: { content: id } } })
+  }
+  const boot = () => {
+    const journal = new Journal(d.journal.path, () => Date.now())
+    journal.load()
+    const main = createMain({ ...d.env, journal, log: (_, text) => logs.push(text) })
+    main.initMain()
+    return { journal, main }
+  }
+  const first = boot()
+  const expected = recent ? [ids.slice(0, recent)] : []
+  expect(first.main.items(r => r.review_ids).map(r => r.review_ids)).toEqual(expected)
+  first.journal.close()
+  setSystemTime(T + 2 * 3600_000)
+  const { main, journal } = boot()
+  const batches = main.items(r => r.review_ids)
+  expect(batches.map(r => r.review_ids)).toEqual(expected)
+  for (const id of ids.slice(recent)) {
+    expect(journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'answered_before_cut', version: 1 })
+  }
+  expect(logs.filter(s => s.includes('answered_before_cut'))).toEqual([expect.stringContaining(String(72 - recent))])
+  await main.pump()
+  expect(d.offers.flat()).toEqual(batches.map(r => r.id))
+  expect(d.notices).toEqual([])
+})
+
+test('WO-S1: process exit groups the interrupted prompt and other bound replies in one review', async () => {
+  const d = liveMain()
+  d.journal.write('main', '123', 'idle', { interrupted_prompt: 'paused' })
+  for (const prompt_id of ['paused', 'other']) {
+    const msg = { gen: '123', prompt_id, kind: 'joey', via: 'tg', notif: { params: { content: prompt_id } } }
+    d.journal.write('msg', prompt_id, 'bound', { ...msg, handled_by: 'reply' })
+    d.journal.write('msg', prompt_id + '-todo', 'bound', msg)
+  }
+  await d.hook('SessionEnd', '')
+  const batches = d.main.items(r => r.review_ids)
+  expect(batches.map(r => r.review_ids)).toEqual([['paused', 'other']])
+  expect(d.journal.get('msg', 'paused-todo')).toMatchObject({ state: 'queued', reason: 'interrupted' })
+  expect(d.journal.get('msg', 'other-todo')).toMatchObject({ state: 'queued', reason: 'gen_end' })
+  d.main.finishReview(batches[0]!.event)
+  for (const id of ['paused', 'other']) expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'handoff_done' })
+})
+
 test('WO-S1: upgrade groups only cuts with an explicit target, preserving unknowns and reactions', async () => {
   const d = daemon()
   const wall = { reason: 'stop_failure:rate_limit', wall_gen: '123', waited: 'wall' }
@@ -1018,4 +1068,22 @@ test('TG 9392: a wall refusal cannot announce recovery from a silent turn', asyn
   await d.hook('StopFailure', 'silent', { error: 'billing_error' })
   await d.hook('SessionEnd', '')
   expect(d.notices).toEqual(['main-stuck', 'main-wall-up'])
+})
+
+test('TG 9392: a restarted main still at the wall follows up on its stuck alert once', async () => {
+  const d = liveMain(), lines: string[] = []
+  d.env.tellJoey = (text, rule) => { d.notices.push(rule); lines.push(text) }
+  await d.hook('UserPromptSubmit', 'first')
+  await d.hook('StopFailure', 'first', { error: 'rate_limit' })
+  await d.hook('SessionEnd', '')
+  const pid = 124
+  await d.hook('SessionStart', '', { pid })
+  await d.hook('UserPromptSubmit', 'silent', { pid })
+  await d.main.tick(T + MAIN_STUCK_MS + 1_000)
+  expect(d.notices).toEqual(['main-wall-up', 'main-stuck'])
+  for (let i = 0; i < 2; i++) await d.hook('StopFailure', 'silent', { pid, error: 'rate_limit', reason: 'quota details' })
+  expect(d.notices).toEqual(['main-wall-up', 'main-stuck', 'main-stuck-wall'])
+  expect(lines[2]).toContain('使用限制')
+  expect(lines[2]).not.toMatch(/恢復|解除|quota details|\n/)
+  expect(d.main.currentGen()?.state).toBe('walled')
 })
