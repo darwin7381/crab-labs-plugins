@@ -995,18 +995,6 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(r.stats.reports_retried).toBeGreaterThanOrEqual(1)
   })
 
-  test('WO-235: CODEX_RUNNER_ACK=1 — a person\'s message is acknowledged at once, then answered when the run ends', async () => {
-    const { onsen, cfg } = setup()
-    cfg.ack = true
-    onsen.pushPerson(pm(8601, { text: 'ack me' }))
-    const r = runner(cfg)
-    await r.start()
-    await until(() => onsen.records.length === 2 && r.state.jobs[0]?.state === 'done', 10_000, 'ack and answer')
-    expect(onsen.records[0].idem_key).toMatch(/^codex:ack:codex:j\d+$/)
-    expect(onsen.records[0].body).toContain('收到')
-    expect(onsen.records[1].body).toContain('ack me')
-  })
-
   test('WO-235: CODEX_RUNNER_PROGRESS=1 — commentary goes into the conversation while the run goes on, each once, before the answer', async () => {
     const { onsen, cfg } = setup()
     cfg.progress = true
@@ -1034,14 +1022,35 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(ans.body).toContain('step 2 done')
   }, 20_000)
 
-  test('WO-235: an answer no bridge delivered is an error in the log and the health, not a silence', async () => {
-    const { onsen, cfg, log } = setup({ deliveryCheckMs: 200 })
+  test('WO-235: an answer no bridge delivered is written once more, then the alert member is called; never a silence', async () => {
+    const { onsen, cfg, log } = setup({ deliveryCheckMs: 200, alertTo: 'mnemosyne' })
     onsen.pushPerson(pm(8901, { text: 'undelivered' }))
     const r = runner(cfg)
     await r.start()
-    await until(() => log.some(l => l.startsWith('error') && l.includes('NOT delivered')), 10_000, 'the error')
-    expect(r.stats.last_error).toContain('not delivered')
+    await until(() => onsen.sends.some(s => s.to === 'mnemosyne'), 10_000, 'the alert')
+    const outs = onsen.records.filter(x => String(x.idem_key).startsWith('codex:out:'))
+    expect(outs.map(x => x.idem_key)).toEqual([expect.stringMatching(/^codex:out:codex:j\d+$/), expect.stringMatching(/^codex:out:codex:j\d+:again$/)])
+    expect(log.filter(l => l.startsWith('error')).length).toBeGreaterThanOrEqual(2)
+    expect(onsen.sends.find(s => s.to === 'mnemosyne').payload.text).toContain('沒有送到')
+    expect(r.state.jobs[0]!.delivery!.done).toBe(true)
   })
+
+  test('WO-235: a delivery check a restart cut off is done by the next start', async () => {
+    const { onsen, cfg } = setup({ deliveryCheckMs: 60_000, alertTo: 'mnemosyne' })
+    onsen.pushPerson(pm(8902, { text: 'cut off' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done' && !!r.state.jobs[0]?.delivery, 10_000, 'answered, check armed')
+    await r.stop()
+    const st = JSON.parse(readFileSync(join(cfg.stateDir, 'state.json'), 'utf8'))
+    expect(st.jobs[0].delivery).toMatchObject({ tries: 0 })                 // the check is on disk
+    st.jobs[0].delivery.due = new Date(Date.now() - 1000).toISOString()     // its time came while the runner was down
+    writeFileSync(join(cfg.stateDir, 'state.json'), JSON.stringify(st))
+    const r2 = runner({ ...cfg, deliveryCheckMs: 200 })
+    await r2.start()
+    await until(() => onsen.records.some(x => String(x.idem_key).endsWith(':again')), 10_000, 'written again after the restart')
+    await r2.stop()
+   }, 20_000)
 
   test('WO-235: an answer whose key already names another message (409) is sent once more under a fresh key, not dropped', async () => {
     const { onsen, cfg } = setup()

@@ -82,6 +82,8 @@ export type Cfg = {
   progressEveryMs?: number
   /** how long after an answer is written its delivery is checked (WO-235; tests shorten it) */
   deliveryCheckMs?: number
+  /** CODEX_RUNNER_ALERT_TO: the member told (a peer_call) when an answer still did not reach its person after being written again */
+  alertTo?: string | null
   maxFiles: number; maxFileBytes: number; lookupDelayMs: number; retryMs: number; adoptPollMs: number
   /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null: the inherited ones (CODEX_RUNNER_CODEX_HOME=inherit) */
   codexHome: string | null; childHome: string | null
@@ -108,9 +110,6 @@ export type Cfg = {
    *  thought, each run a new session): a Call or follow-up that carries no thread joins this thread's one session instead of starting a new
    *  one; one that carries a thread keeps its own; a person's conversation (Joey's DM) keeps its own. null: none, a new session per item */
   homeThread?: string | null
-  /** CODEX_RUNNER_ACK=1 (WO-235, Joey TG mnemosyne:286): a person's message is answered at once with one line that it was taken, the way a
-   *  Claude member acks before it works; the real answer follows when the run ends */
-  ack?: boolean
   /** CODEX_RUNNER_PROGRESS=1 (WO-235, Joey TG mnemosyne:286 「每一段都讓 Joey 看得到」): while a person's message runs, each commentary message
    *  Codex writes (agent_message phase commentary, its running notes between steps) goes into the conversation as it appears; the
    *  final_answer stays the answer */
@@ -176,8 +175,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     keepMs: /^(0|off)$/i.test((env.CODEX_RUNNER_KEEP_H ?? '').trim()) ? 0 : num(env.CODEX_RUNNER_KEEP_H, 24) * 3_600_000,
     sweepMs: num(env.CODEX_RUNNER_SWEEP_S, 3600) * 1000,
     homeThread: THREAD_RE.test((env.CODEX_RUNNER_HOME_THREAD ?? '').trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim() : null,
-    ack: env.CODEX_RUNNER_ACK === '1',
     progress: env.CODEX_RUNNER_PROGRESS === '1',
+    alertTo: MEMBER_NAME_RE.test((env.CODEX_RUNNER_ALERT_TO ?? '').trim()) ? env.CODEX_RUNNER_ALERT_TO!.trim() : null,
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
@@ -333,6 +332,9 @@ export type Job = {
   started_at?: string; ended_at?: string; pid?: number | null; exit?: number | null; signal?: string | null; timed_out?: boolean
   /** WO-235: how many of this run's commentary messages went into the conversation as progress (CODEX_RUNNER_PROGRESS=1) */
   progress_sent?: number
+  /** WO-235: the answer's delivery check, kept on disk so a restart does it too: the Onsen message, when it is due, how many times the
+   *  answer was written again, and done once it was delivered or reported */
+  delivery?: { mid: string; due: string; tries: number; done?: boolean }
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -398,6 +400,7 @@ export function safeName(name: string | null, fallback: string): string {
 }
 /** a thread as the lanes write it (telegram-http lanes: <agent>#t-<hex>, what a daemon carries over to a reply); Codex's new ones are codex#t-<12 hex> */
 export const THREAD_RE = /^[a-z0-9_-]{1,32}#t-[0-9a-f]{4,16}$/i
+const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/   // CODEX_RUNNER_ALERT_TO
 export const newThread = (agent: string): string => `${agent}#t-${Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('')}`
 /** an item's thread: payload.thread, else refs.thread (a string the lanes would write); null: none */
 export function threadOf(it: { payload?: Record<string, unknown>; refs?: Record<string, unknown> | null }): string | null {
@@ -916,16 +919,7 @@ export class CodexRunner {
     this.changed(j)                                                // the job is on disk before its key is
     if (key) this.inbox.record(key)
     this.pump()
-    if (this.cfg.ack) void this.ackPerson(j)
     return 'delivered'
-  }
-  /** WO-235: one line into the person's conversation as soon as the message is taken (CODEX_RUNNER_ACK=1); idempotent per job */
-  private async ackPerson(j: Job): Promise<void> {
-    const ahead = this.state.jobs.filter(x => x !== j && ['queued', 'starting', 'running', 'lookup'].includes(x.state)).length
-    const body = ahead ? `收到，排在 ${ahead} 件工作後面，輪到就開始，做完回你。` : '收到，開始處理，做完回你。'
-    const r = await this.postOut(j, { conversation_id: j.conversation_id, idem_key: `codex:ack:${this.cfg.agent}:${j.id}`, sent_at: this.iso(),
-      body, sender: 'main', turn_id: `codex-${j.id}` })
-    if (r?.status !== 200) this.log('warn', `${j.id}: the line that the message was taken did not go out: ${r ? `HTTP ${r.status}` : 'no answer'}`)
   }
 
   // ---------------------------------------------------------------- take: what Joey says on the page
@@ -1552,7 +1546,7 @@ export class CodexRunner {
       this.log('info', `${j.id}: answer ${d.message_id ?? d.id ?? '?'} written into conversation ${d.conversation_id ?? j.conversation_id}`
         + `${d.duplicate ? ' (already there)' : ''}${d.delivery ? `, delivery ${d.delivery}` : ''}${ids.length ? `, ${ids.length} file(s)` : ''}`)
       const mid = d.message_id ?? d.id
-      if (mid != null && d.delivery === 'pending') this.later(this.cfg.deliveryCheckMs ?? 120_000, () => void this.checkDelivered(j, String(mid)))
+      if (mid != null && d.delivery === 'pending') this.armDelivery(j, String(mid), j.delivery?.tries ?? 0)
       return 'ok'
     }
     if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {
@@ -1591,17 +1585,42 @@ export class CodexRunner {
     }
     return 'retry'
   }
-  /** WO-235: an answer Onsen took but no bridge reported delivered within the check time is an error the runner's health shows
-   *  (last_error, observed every 15 s) and its log says, instead of a silence */
-  private async checkDelivered(j: Job, mid: string): Promise<void> {
+  /** WO-235: the delivery check of an answer, on disk (j.delivery) and timed */
+  private armDelivery(j: Job, mid: string, tries: number): void {
+    const ms = this.cfg.deliveryCheckMs ?? 120_000
+    j.delivery = { mid, due: new Date(this.now() + ms).toISOString(), tries }
+    this.changed(j)
+    this.later(ms, () => void this.checkDelivered(j))
+  }
+  /** WO-235: an answer Onsen took but no bridge delivered by the check time is written once more (a new message: the bridge tries it again);
+   *  still not delivered after that: an error in the log and the health, and a peer_call to CODEX_RUNNER_ALERT_TO. Never a silence */
+  private async checkDelivered(j: Job): Promise<void> {
+    const dv = j.delivery
+    if (!dv || dv.done) return
     let r: Answer = null
-    try { r = await this.onsen.req('GET', `/v1/messages/${encodeURIComponent(mid)}`) } catch {}
-    if (r?.status !== 200) { this.log('warn', `${j.id}: delivery of answer ${mid} not checked: ${r ? `HTTP ${r.status}` : 'no answer'}`); return }
+    try { r = await this.onsen.req('GET', `/v1/messages/${encodeURIComponent(dv.mid)}`) } catch {}
+    if (r?.status !== 200) { this.log('warn', `${j.id}: delivery of answer ${dv.mid} not checked: ${r ? `HTTP ${r.status}` : 'no answer'}; checked again later`); this.later(60_000, () => void this.checkDelivered(j)); return }
     const rc: any[] = (r.json?.data ?? r.json ?? {}).receipts ?? []
-    if (rc.some(x => x?.delivered_at)) return
+    if (rc.some(x => x?.delivered_at)) { dv.done = true; this.changed(j); return }
     const failed = rc.find(x => x?.failed_at)
-    this.stats.last_error = `${j.id}: answer ${mid} not delivered`
-    this.log('error', `${j.id}: answer ${mid} NOT delivered to ${j.caller}${failed ? `: failed (${failed.error_code ?? '?'})` : ` ${Math.round((this.cfg.deliveryCheckMs ?? 120_000) / 1000)} s after it was written`}`)
+    const how = failed ? `failed (${failed.error_code ?? '?'})` : `not delivered ${Math.round((this.cfg.deliveryCheckMs ?? 120_000) / 1000)} s after it was written`
+    this.stats.last_error = `${j.id}: answer ${dv.mid} not delivered`
+    if (dv.tries < 1 && j.source === 'person' && j.conversation_id) {
+      this.log('error', `${j.id}: answer ${dv.mid} to ${j.caller} ${how}: written again`)
+      const w = await this.postOut(j, { conversation_id: j.conversation_id, idem_key: `${this.outKey(j)}:again`, sent_at: this.iso(), body: this.answerBody(j),
+        sender: 'main', turn_id: `codex-${j.id}` })
+      const d = w?.status === 200 ? (w.json?.data ?? w.json ?? {}) : null
+      const nid = d?.message_id ?? d?.id
+      if (nid != null) { this.armDelivery(j, String(nid), 1); return }
+      this.log('error', `${j.id}: writing the answer again failed: ${w ? `HTTP ${w.status}` : 'no answer'}`)
+    } else this.log('error', `${j.id}: answer ${dv.mid} to ${j.caller} ${how}, also after it was written again`)
+    dv.done = true
+    this.changed(j)
+    if (!this.cfg.alertTo) return
+    try {
+      await this.onsen.req('POST', '/send', { to: this.cfg.alertTo, kind: 'peer_call', dedupe: `codex-undelivered:${this.cfg.agent}:${j.id}`,
+        payload: { text: `${this.cfg.agent} 回給 ${j.caller} 的答案沒有送到（${j.id}，Onsen 訊息 ${dv.mid}，${how}；已經重寫一次）。答案全文在 Mac mini ${join(j.dir ?? '', `last-${j.n}.txt`)}。`, no_reply: true } })
+    } catch (e) { this.log('error', `${j.id}: telling ${this.cfg.alertTo} failed: ${e}`) }
   }
   /** WO-235 (2026-12-16): the key of a job's answer. Job numbers (j22…) are per runner, and several runners write into Onsen, so the key
    *  carries the member: `codex:out:<j.id>` alone collided with another runner's j22/j23 → 409 → the answer was dropped as "sent" */
@@ -1652,6 +1671,8 @@ export class CodexRunner {
   /** what the last process left: a job half started goes back to the queue; a run still going is followed; one gone is settled; reports go again */
   recover(): void {
     let n = 0
+    for (const j of this.state.jobs) if (j.delivery && !j.delivery.done)      // WO-235: a delivery check a restart cut off is done now / when due
+      this.later(Math.max(0, Date.parse(j.delivery.due) - this.now()), () => void this.checkDelivered(j))
     for (const j of this.state.jobs) {
       if (j.state === 'starting') { j.state = 'queued'; n++ }
       else if (j.state === 'lookup') this.later(Math.max(0, Date.parse(j.lookup_at ?? this.iso()) - this.now()), () => void this.lookup(j))
