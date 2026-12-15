@@ -66,7 +66,7 @@ import { threadKeyOf, threadEvents, sentOf, titleOf, threadTitle, TITLE_V, previ
 import { spawn, spawnSync, type ChildProcess } from 'child_process'
 import { cardNeedsNoReply, type DecisionDelivery } from './mail-events.ts'
 import { deadlineMs, mailReadTime } from './mail-deadline.ts'
-import { asksForNoReply, asksForResponse, peerReply, replyReason, shortAcknowledgement } from './peer-reply.ts'
+import { asksForNoReply, asksForResponse, hasSubstantiveAnswer, peerReply, replyReason, shortAcknowledgement } from './peer-reply.ts'
 import { FLEET_TOOLS, PEER_GUARD, MAIL_KEY, mailKeyError, ASK_MISSING, BECAUSE_MISSING, LINE_MISSING, LANE_DECIDE_LATER_TOOL, MAILBOX_CARD_TOOL, isReplyRef, type CallReply, type OpenedMail } from './fleet-mail.ts'
 import { withOnsenFormat } from './fleet-text.ts'
 import { triageOn, triageShadow, triageAsk, triageRecord, promiseAsk, jevAsk, jevLog, jevKey, setJevKeyDefault, type TriageAsk } from './lanes-triage.ts'
@@ -7507,7 +7507,7 @@ export function mainReplyTier(a: { reply_to?: unknown; chat_id?: unknown }): Mai
 // The chat on a mesh notification is the report destination. Only a person's
 // own message (including a handoff of it) belongs to this Telegram conversation.
 export function mainChatHandled(chat: unknown, by: 'reply' | 'react', message?: unknown, text?: string): void {
-  if (by === 'react' || message == null || message === '' || !hasAnswerText(text)) return
+  if (by === 'react' || message == null || message === '' || !hasSubstantiveAnswer(text)) return
   const target = String(chat ?? D.joeyChatId?.() ?? '')
   if (!target) return
   markHandled(by, (r, m, e) => {

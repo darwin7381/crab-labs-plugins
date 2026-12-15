@@ -259,3 +259,19 @@ test('WO-S1 take mode cuts even a legacy reaction receipt and completes only the
   await main.mainEvent({ event: 'SessionEnd', pid: 123, session_id: sid })
   expect(results).toEqual(['answered/completed', 'reacted/cut', 'pending/cut'])
 })
+
+test('WO-S1 only substantive targeted Telegram replies settle Joey’s instructions', async () => {
+  await hook('SessionStart', '', { source: 'startup' })
+  const receipts = ['收到，開工 🫡', '收到，馬上開工', '收到 開工了', '收到，馬上處理', '收到，我來處理',
+    '收到，開始處理', '了解，馬上去做', '好，我去部署', '我這就去查', '現在開始執行', 'OK, starting now!',
+    '收到'.repeat(10), 'On it, will do, starting now. '.repeat(4), '👍🏽！', '再等一下']
+  const answers = ['部署完了，版本 1.59.57，健康檢查 200', '收到，已上傳', '部署完成', '失敗了', 'OK 16:30',
+    '報告在 /tmp/report.md', 'https://example.org/report', '主因是上游服務沒有把設定同步到所有節點',
+    'The upstream service had a stale copy of the configuration.']
+  const replies = [...receipts, ...answers]
+  const ids = replies.map((_, i) => add({ chat_id: '1', message_id: String(700 + i) }))
+  await hook('UserPromptSubmit', 'targeted', { dids: ids })
+  replies.forEach((text, i) => L.mainReplied(null, 800 + i, 700 + i, text, '1'))
+  await hook('SessionEnd')
+  ids.forEach((id, i) => expect(J.get('msg', id)?.state, replies[i]).toBe(i < receipts.length ? 'queued' : 'done'))
+})

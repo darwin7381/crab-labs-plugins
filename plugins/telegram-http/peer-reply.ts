@@ -5,14 +5,37 @@ export const replyReason: Record<Exclude<PeerReply, 'none'>, string> = {
   question: '同事提問', decision: '請你做決定', deadline: '同事指定期限', request: '同事交辦待回覆',
 }
 
-/** A receipt can precede the actual answer. Match the whole message so a price,
- * time or result after the acknowledgement still settles the request. */
+// Strip receipts without losing evidence such as digits, paths and links.
+// A keycap emoji can itself contain a digit.
+function withoutReceipts(text: string): string {
+  return text.normalize('NFKC')
+    .replace(/[0-9#*]\ufe0f?\u20e3|[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d\ufe0f]/gu, ' ')
+    .replace(/已?收到了?|收訖|(?<!\p{Script=Han})好[的喔哦啊呀]?|了解了?|瞭解了?|知道了|明白了?|謝謝你?|多謝|感謝你?/gu, ' ')
+    .replace(/\b(?:ok(?:ay)?|ack(?:nowledged)?|got\s*it|noted|on\s*it|will\s*do|roger|thanks|thank\s*you|thx)\b/gi, ' ')
+}
+
+/** A short peer reply can be a decision. Only ignore a whole receipt or promise. */
 export function shortAcknowledgement(text: string): boolean {
-  // NFKC folds ～ to ~, a symbol outside the punctuation category.
   const words = text.normalize('NFKC').replace(/[\s~\p{P}\uFE0F\p{Emoji_Modifier}]/gu, '')
   if (!words || [...words].length > 12) return false
-  const receipt = words.replace(/我?(?:(?:晚點|稍後)(?:再?(?:給你|回你|回覆你?))?|稍等|開工|處理中|看一下)$/u, '')
-  return !receipt || /^(?:已?收到了?|收訖|好[的喔哦啊呀]?|了解了?|瞭解了?|知道了|明白了?|謝謝你?|多謝|感謝你?|ok(?:ay)?|ack(?:nowledged)?|gotit|noted|onit|willdo|roger|thanks|thankyou|thx|[👍👌🙏🫡✅])+$/iu.test(receipt)
+  const rest = withoutReceipts(text).replace(/[\s~\p{P}]/gu, '')
+  return !rest || /^(?:starting(?:now)?|我?(?:(?:晚點|稍後)(?:再?(?:給你|回你|回覆你?))?|稍等|開工了?|處理中|看一下|(?:馬上|來|這就|開始|現在|去|立即|會)+(?:開工|做|處理|部署|執行|查|看|確認|回報|回覆|完成)了?))$/iu.test(rest)
+}
+
+// A promise can name the desired result or version. Discard that clause,
+// leaving a separately reported result in the same message intact.
+const PROMISE = /^(?:那?我?(?:馬上|這就|立即|稍後|晚點|開始(?!時間)|去(?!年)|開工|處理中|稍等)|我(?:來|會)|我?現在(?:就|去|開始|處理|部署|查|做)|(?:i(?:['’]ll| will)|will|starting)\b)|(?:完成|做完|部署完|成功|失敗)(?:了?再|以?後)/iu
+const RESULT = /已(?:經)?(?:部署|上傳|處理|提交|交付|送出|修復|更新|回覆|解決|完成)|完了|完成|成功|失敗|通過|搞定了?|修好了?|處理好了?|解決了|\b(?:done|completed|deployed|uploaded|fixed|failed|passed)\b/iu
+
+/** Joey's delivery stays open unless there is a concrete result, number,
+ * link/path, or enough explanation after removing receipts and promises. */
+export function hasSubstantiveAnswer(text?: string): boolean {
+  if (typeof text !== 'string' || !text.trim()) return false
+  const content = withoutReceipts(text).split(/[,。!?;\n]|\.(?=\s)/)
+    .map(part => part.trim()).filter(part => !PROMISE.test(part)).join(' ')
+  if (RESULT.test(content) || /\d|https?:\/\/\S+|\/[\p{L}_.-]+/iu.test(content)) return true
+  return (content.match(/\p{Script=Han}/gu)?.length ?? 0) >= 15 ||
+    (content.match(/\p{Script=Latin}/gu)?.length ?? 0) >= 40
 }
 
 /** Look for an instruction about this message, outside quoted material. */
