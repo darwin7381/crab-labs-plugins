@@ -33,11 +33,13 @@ export const isKeptRow = (r: { kind?: string; id?: string | null }) => r.kind ==
 
 export function watchRow(raw: any, member: string, now: number) {
   const kept = isKeptRow(raw)
+  const restart = kept && typeof raw.rerun_on_restart === 'boolean' ? raw.rerun_on_restart as boolean : undefined
   if (kept) raw = { kind: 'shell', id: raw.id, description: raw.description, state: raw.state, started_at: raw.started_at, last_activity_at: raw.last_activity_at }
   const step = raw.doing ?? raw.last_tool
   const input = count(raw.tokens?.in), output = count(raw.tokens?.out)
   const last = stamp(raw.last_activity_at ?? step?.since ?? raw.activity_since ?? (kept ? null : raw.started_at))
   return { member, id: clean(raw.id, 128), handle: null as string | null, kind: clean(raw.kind) ?? 'subagent', for: clean(raw.for, 120),
+    ...(restart !== undefined && { rerun_on_restart: restart }),
     title: clean(raw.title || raw.description), state: clean(raw.state ?? raw.activity) ?? 'unknown', parent: clean(raw.parent, 128), model: clean(raw.model, 120),
     ...(input !== null && output !== null ? { tokens: { in: input, out: output } } : {}),
     started_at: stamp(raw.started_at ?? raw.turn?.started_at ?? raw.activity_since), last_activity_at: last, ended_at: stamp(raw.ended_at),
@@ -209,7 +211,8 @@ export function memberLine(m: WatchMember, now: number, detail = false) {
 export function rowLine(r: WatchRow, now = Date.now()) {
   if (isKeptRow(r)) {
     const elapsed = age(r.started_at, now)
-    return [r.title, label(r.state), elapsed === null ? null : duration(elapsed) + '前開始'].filter(Boolean).join('　')
+    return [r.title, label(r.state), elapsed === null ? null : duration(elapsed) + '前開始',
+      r.rerun_on_restart === undefined ? null : 'rerun_on_restart=' + r.rerun_on_restart].filter(Boolean).join('　')
   }
   return [r.handle, r.title || r.id || '子 agent', r.title && r.id ? '[' + r.id + ']' : null, label(r.state), r.kind,
     r.parent ? '上層 ' + r.parent : null, r.model, r.started_at ? dayTime(r.started_at, now) + ' 開始' : null,

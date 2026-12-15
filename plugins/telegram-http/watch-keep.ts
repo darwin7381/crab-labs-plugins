@@ -139,8 +139,9 @@ function resultText(w: Entry, status: string, output: string) {
 
 // This is the entire public projection. Use a separate row identifier, never
 // the id for stop, command, wait arguments, output, or the reason for exit.
-function publicRow(w: Entry, state: AgentActivity['state']): AgentActivity {
-  return { id: 'keep-' + w.id.slice(0, 18), kind: 'shell', description: w.name, state,
+type KeptRow = AgentActivity & { rerun_on_restart: boolean }
+function publicRow(w: Entry, state: AgentActivity['state']): KeptRow {
+  return { id: 'keep-' + w.id.slice(0, 18), kind: 'shell', description: w.name, state, rerun_on_restart: w.rerun_on_restart ?? false,
     started_at: new Date(w.started).toISOString(), last_activity_at: state === 'running' ? null : new Date().toISOString() }
 }
 
@@ -172,7 +173,7 @@ export class KeptWatches {
   private file: string
   private state: State
   private recovery: string[] = []
-  private recent: AgentActivity[] = []
+  private recent: KeptRow[] = []
   private live = new Map<string, { controller: AbortController; timer: ReturnType<typeof setTimeout>; output: string }>()
   private flushing = false
   private dirty = false
@@ -283,11 +284,11 @@ export class KeptWatches {
   }
 
   list() {
-    return this.state.running.filter(w => !this.live.get(w.id)?.controller.signal.aborted).map(w => ({ id: w.id, name: w.name, state: 'running',
+    return this.state.running.filter(w => !this.live.get(w.id)?.controller.signal.aborted).map(w => ({ id: w.id, name: w.name, state: 'running', rerun_on_restart: w.rerun_on_restart ?? false,
       started_at: new Date(w.started).toISOString(), expires_at: new Date(w.deadline).toISOString() }))
   }
 
-  rows(): AgentActivity[] {
+  rows(): KeptRow[] {
     const cutoff = Date.now() - 10 * 60_000
     return [...this.state.running.map(w => publicRow(w, 'running')), ...this.recent.filter(r => Date.parse(r.last_activity_at!) >= cutoff)]
   }

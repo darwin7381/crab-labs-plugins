@@ -30,6 +30,22 @@ function setup() {
   return { dir, file, make, kept: make(), notices, ready: (v: boolean) => { ready = v } }
 }
 
+test('list and local mine detail show each restart policy without sharing command or stop id', async () => {
+  const { kept } = setup()
+  const watch = new Watch({ agent: 'self', localStatus: () => ({}), kept: () => kept.rows(), children: () => null, transcript: () => null })
+  kept.call({ name: 'once', command: 'sleep 60' })
+  kept.call({ name: 'again', command: 'sleep 60', rerun_on_restart: true })
+  expect(kept.call({ action: 'list' })).toMatchObject([
+    { name: 'once', rerun_on_restart: false }, { name: 'again', rerun_on_restart: true },
+  ])
+  const { text, json } = await watch.reply({ mine: true, detail: true })
+  expect(json.mine).toMatchObject([{ title: 'once', rerun_on_restart: false }, { title: 'again', rerun_on_restart: true }])
+  expect(text).toMatch(/once.*rerun_on_restart=false/)
+  expect(text).toMatch(/again.*rerun_on_restart=true/)
+  expect(JSON.stringify(json)).not.toContain('sleep 60')
+  expect(JSON.stringify(json)).not.toContain(kept.list()[0]!.id)
+})
+
 test('exit reports the last twelve lines, both streams and the exit code, without handing down service settings', async () => {
   const { kept, dir, notices, file } = setup()
   const command = 'pwd > location; seq 1 25; echo "${CRAB_LABS_PLUGINS_ENV:-unset}" >&2; exit 7'

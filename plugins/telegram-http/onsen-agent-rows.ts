@@ -52,7 +52,7 @@ export function validAgentRow(a: any): a is AgentActivity {
 
 export const MAX_AGENT_ROWS = 20
 
-export type RowFeatures = { detail: boolean; job: boolean; shell: boolean; member: string; kept?: AgentActivity[] }
+export type RowFeatures = { detail: boolean; job: boolean; shell: boolean; member: string; kept?: (AgentActivity & { rerun_on_restart?: boolean })[] }
 export type ReportChild = { child: Child; id: string; lastTool: AgentActivity['last_tool']; walled?: boolean }
 
 /** Build from all local children before the health view's display cap. The two rows from
@@ -62,7 +62,8 @@ export function watchAgentRows(children: ReportChild[], features: RowFeatures, a
   const active: AgentActivity[] = [], jobs: AgentActivity[] = [], ended: { row: AgentActivity; at: number }[] = []
   const ids = new Map(children.map(({ child, id }) => [child.id, id]))
   const cutoff = now - 10 * 60_000
-  if (features.shell) for (const row of features.kept ?? []) {
+  // The restart policy is local watch detail. Keep the strict Onsen wire schema unchanged.
+  if (features.shell) for (const { rerun_on_restart, ...row } of features.kept ?? []) {
     if (!validAgentRow(row)) continue
     if (row.state === 'running') jobs.push(row)
     else ended.push({ row, at: Date.parse(row.last_activity_at!) })
