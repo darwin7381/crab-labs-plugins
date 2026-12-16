@@ -520,6 +520,31 @@ describe('a Call', () => {
     expect(Object.keys(r.state.sessions).sort()).toEqual([`t:${T}`, `t:${H}`].sort())
   })
 
+  test('a schedule\'s run reports into CODEX_RUNNER_REPORT_CONVERSATION (Nestor mesh 44318, Joey TG nestor:13375); a peer\'s Call does not; once, even when Onsen says not now', async () => {
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_REPORT_CONVERSATION: ' 263 ' }).reportConversation).toBe('263')
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_REPORT_CONVERSATION: 'not an id!' }).reportConversation).toBeNull()
+    expect(configFromEnv({ HOME: '/x' }).reportConversation).toBeNull()
+    const { onsen, cfg, log } = setup({ reportConversation: '263' })
+    onsen.newStyleStatus.push(503)                                           // the first write: Onsen not now → written again, once
+    onsen.call('301', 'scheduler', 951); onsen.call('302', 'nestor', 952)
+    onsen.push({ sender: 'scheduler', payload: { text: 'the 30-minute run', msg_id: 951 }, refs: { schedule: 669, run: 7 }, dedupe: 'msg:951', call_id: '301' })
+    onsen.push({ sender: 'nestor', payload: { text: 'a question of mine', msg_id: 952 }, dedupe: 'msg:952', call_id: '302' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => done(onsen, '301')() && done(onsen, '302')() && onsen.sends.length === 2 && onsen.records.length === 1
+      && r.state.jobs.every(j => j.state === 'done'), 10_000, 'both Calls, their replies and the report')
+    const rep = onsen.records[0]
+    expect(rep.conversation_id).toBe('263')
+    expect(rep.body).toContain('answer to: the 30-minute run')
+    expect(rep.idem_key).toMatch(/^codex:out:codex:j\d+:report$/)
+    expect(rep.sender).toBe('main')
+    expect(onsen.records.some(x => String(x.body).includes('a question of mine'))).toBe(false)   // the peer's answer: to the peer only
+    expect(onsen.sends.map(s => s.to).sort()).toEqual(['nestor', 'scheduler'])                 // both still answered to their callers
+    expect(r.state.jobs.find(j => j.caller === 'scheduler')!.steps!.report).toBe(true)
+    expect(r.state.jobs.find(j => j.caller === 'nestor')!.report_to).toBeUndefined()
+    expect(log.some(l => l.includes('reports into conversation 263'))).toBe(true)
+  })
+
   test('a reply with no thread its daemon could fill in: a new session, answered with its own number', async () => {
     const { onsen, cfg, codexLog } = setup()
     onsen.push({ sender: 'athena', payload: { text: 'about your last answer', msg_id: 1501, reply_to_id: 4712 }, dedupe: 'msg:1501' })

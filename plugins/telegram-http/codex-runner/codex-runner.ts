@@ -118,6 +118,10 @@ export type Cfg = {
   progress?: boolean
   /** CODEX_RUNNER_HOME_THREAD was set but is no thread (named once at start; ignored) */
   homeThreadBad?: string | null
+  /** the conversation a schedule's run reports into (CODEX_RUNNER_REPORT_CONVERSATION, an Onsen conversation id; 12-16, Nestor mesh 44318, Joey
+   *  TG nestor:13375 「收他的回報」: Joey saw none of KOT Astra's 30-minute runs and took it for 5 hours idle): the answer of a Call from the
+   *  scheduler is also written into it (his phone rings). A peer's Call is answered to the peer only. null: none */
+  reportConversation?: string | null
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
@@ -184,6 +188,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     progress: env.CODEX_RUNNER_PROGRESS === '1',
     alertTo: MEMBER_NAME_RE.test((env.CODEX_RUNNER_ALERT_TO ?? '').trim()) ? env.CODEX_RUNNER_ALERT_TO!.trim() : null,
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
+    reportConversation: /^[A-Za-z0-9_-]{1,64}$/.test((env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) ? env.CODEX_RUNNER_REPORT_CONVERSATION!.trim() : null,
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
     effort: effort(env.CODEX_RUNNER_EFFORT),
@@ -348,6 +353,8 @@ export type Job = {
   parts?: Array<{ id: string; mid: string; at: string; text: string; context?: string[] }>
   /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
   answer_to?: string
+  /** a schedule's run: the conversation its answer is also written into (CODEX_RUNNER_REPORT_CONVERSATION, set at intake) */
+  report_to?: string
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -736,6 +743,8 @@ export class CodexRunner {
     if (!this.onsen.token()) this.log('warn', `no mesh credential in ${this.cfg.credentialFile}: nothing is taken until it is there (read again on every request)`)
     if (this.cfg.homeThread) this.log('info', `home thread ${this.cfg.homeThread}: a Call or follow-up with no thread joins its session (CODEX_RUNNER_HOME_THREAD)`)
     else if (this.cfg.homeThreadBad) this.log('warn', `CODEX_RUNNER_HOME_THREAD=${JSON.stringify(this.cfg.homeThreadBad)} is no thread (<agent>#t-<hex>): ignored, a new session per item`)
+    if (this.cfg.reportConversation) this.log('info', `a schedule's run also reports into conversation ${this.cfg.reportConversation} (CODEX_RUNNER_REPORT_CONVERSATION)`)
+    else if ((process.env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) this.log('warn', `CODEX_RUNNER_REPORT_CONVERSATION is no conversation id: ignored, a schedule's run reports to nobody`)
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
     else if (this.cfg.engine === 'agy') this.log('info', `Agy runs with the inherited home and ${this.cfg.sandbox === 'danger-full-access' ? '--dangerously-skip-permissions' : '--sandbox --mode auto'}`)
@@ -885,6 +894,7 @@ export class CodexRunner {
       state: callId || followUp ? 'queued' : 'lookup', received_at: this.iso(), call_id: callId, number: n, caller: it.sender, kind: it.kind ?? 'peer_call',
       no_reply: (it as any).no_reply === true || p.no_reply === true, hop: Number.isInteger(p.hop) && p.hop > 0 ? p.hop : 0 }
     if (!callId && !followUp) j.lookup_at = this.iso(this.now() + this.cfg.lookupDelayMs)
+    if (this.cfg.reportConversation && (it.sender === 'scheduler' || it.refs?.schedule != null)) j.report_to = this.cfg.reportConversation
     if (answering) {                                               // WO-237: run in the session that made the Call it answers; for a person: answered there too
       const o = answering.job
       j.key = o.key; j.thread = o.thread ?? j.thread; j.answer_to = answering.callId; j.kind = 'answer-call'
@@ -1565,6 +1575,11 @@ export class CodexRunner {
           if (r === 'retry') return void (retry = true)
           j.steps.answer = true; this.save()
         }
+        if (j.report_to && !j.steps.report) {                        // a schedule's run: its answer also goes to the person it reports to
+          const r = await this.reportInto(j, ids)
+          if (r === 'retry') return void (retry = true)
+          j.steps.report = true; this.save()
+        }
       } else {
         if (!j.steps.facts_before) { if (!(await this.facts(j, ['delivered', 'in_session', 'seen']))) return void (retry = true); j.steps.facts_before = true }
         if (!j.steps.answer) {
@@ -1721,6 +1736,25 @@ export class CodexRunner {
       return 'ok'
     }
     this.log('warn', `${j.id}: answer into conversation ${j.conversation_id}: ${r ? `HTTP ${r.status}` : 'no answer'}; sent again later`)
+    return 'retry'
+  }
+  /** a schedule's run's answer, also written new-style into the conversation it reports to (CODEX_RUNNER_REPORT_CONVERSATION), its files
+   *  attached; its own key, so a retry or a restart writes it once. Onsen's bridge carries it to the person as any answer */
+  private async reportInto(j: Job, ids: string[]): Promise<'ok' | 'retry'> {
+    const conv = j.report_to!
+    const r = await this.postOut(j, { conversation_id: conv, idem_key: `${this.outKey(j)}:report`, sent_at: j.ended_at ?? this.iso(), body: this.answerBody(j),
+      sender: 'main', turn_id: `codex-${j.id}`, ...(ids.length ? { attachment_file_ids: ids } : {}) })
+    if (r?.status === 200) {
+      const d = r.json?.data ?? r.json ?? {}
+      this.log('info', `${j.id}: the schedule's run reported into conversation ${d.conversation_id ?? conv} (message ${d.message_id ?? d.id ?? '?'}${d.duplicate ? ', already there' : ''}${d.delivery ? `, delivery ${d.delivery}` : ''})`)
+      return 'ok'
+    }
+    if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {
+      this.stats.last_error = `${j.id}: report refused HTTP ${r.status}`
+      this.log('error', `${j.id}: the schedule's run NOT reported into conversation ${conv}: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? r.json?.error ?? '').slice(0, 200)}`)
+      return 'ok'
+    }
+    this.log('warn', `${j.id}: report into conversation ${conv}: ${r ? `HTTP ${r.status}` : 'no answer'}; sent again later`)
     return 'retry'
   }
   /** the answer to what Joey said on the page: recorded in his conversation with Codex, its files attached (POST /messages); a person_message's:
