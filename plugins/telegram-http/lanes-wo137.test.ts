@@ -440,3 +440,37 @@ test('1.59.37 #9: the batch wake is bound and the turn ends at the account wall 
   expect(ob()).toMatchObject({ state: 'met' })
   settle(id); await m1.kill()
 }, 40000)
+
+test('a large settled mailbox does not replay its batches and digest bodies on each binding', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'card-history-'))
+  const R = await import('./lanes.ts?card-history') as typeof import('./lanes.ts')
+  const saved = process.env.LANES_DIR
+  process.env.LANES_DIR = root
+  try {
+    mkdirSync(join(root, 'lanes'))
+    const ts = iso(Date.now()), sid = randomUUID()
+    let history = ''
+    for (let i = 0; i < 5100; i++) {
+      history += JSON.stringify({ ts, rec: 'msg', id: 'd' + i, state: 'done', kind: 'digest', cards: [i] }) + '\n'
+      history += JSON.stringify({ ts, rec: 'event', id: 'e' + i, state: 'closed', batch: { cards: [i] } }) + '\n'
+    }
+    writeFileSync(join(root, 'lanes', 'state.jsonl'), history)
+    writeFileSync(join(root, 'main-expected'), sid)
+    R.lanesInit({ role: 'tg', agent: 'test', workspaceDir: root, transcriptDir: root, log() {} } as any)
+    R.__setMailWaiting(async () => ({ ok: true, items: [] }))
+    const hook = (event: string, fields: object) => R.__mainEvent({ event, pid: process.pid, session_id: sid, ...fields })
+    await hook('SessionStart', { source: 'startup' })
+    const j = R.__journal(), c = j['completed']!, scan = c.scan.bind(c)
+    let decoded = 0
+    c.scan = function* (...args) { for (const r of scan(...args)) { decoded++; yield r } }
+    for (const id of ['first', 'second']) {
+      R.batchTick()
+      j.write('msg', id, 'queued', { kind: 'digest', cards: [9999] })
+      await hook('UserPromptSubmit', { prompt_id: 'p', dids: [id] })
+      expect(j.get('msg', id)?.state).toBe('bound')
+    }
+    expect(decoded).toBe(0)
+  } finally {
+    process.env.LANES_DIR = saved
+  }
+}, 15000)

@@ -373,6 +373,12 @@ export function lanesInit(deps: LanesDeps): void {
     itemReceiver?.claims.restoreMessageIds(journal)
     if (onsenTap?.journal) journal.observe(onsenTap.journal)          // Onsen step 3 (WO-143): read-only
     journal.observeLines(l => { if (wakeTap && l.rec === 'wake') tapWake(l) })   // WO-147: the hand-over decisions' wake lines (read only; nothing without a tap)
+    // Replay old card receipts once, then follow only changed digest IDs.
+    // A receipt must still take its cause from the next offer or binding.
+    toldDigests.clear()
+    changedDigests.clear()
+    for (const r of journal.scan('msg', 'cards')) noteCardDigest(r)
+    journal.observe(noteCardDigest)
     main = createMain(mainEnv())
     events = createEvents(journal, writeOpenHandoffs, (id, obs, refs, previous) => {
       if (takingItems() && itemWriter) projectPromises(id, obs, itemWriter, refs, previous)
@@ -653,7 +659,7 @@ function renderOpenHandoffs(now: number) {
     add(line, due)
   }
   // WO-127: a card still waiting on the main's decision stays listed (after a /clear or a compaction too) until it is decided or checked off; same line format
-  if (decisionsOn() && !deferDecisionsOn()) for (const e of journal?.rows('event', r => waitsOf(r).some(pendingWait), 'waits') ?? []) for (const w of waitsOf(e).filter(pendingWait)) {   // WO-128: not with it on
+  if (decisionsOn() && !deferDecisionsOn()) for (const e of journal?.rows('event', r => waitsOf(r).some(pendingWait), 'waiting') ?? []) for (const w of waitsOf(e).filter(pendingWait)) {   // WO-128: not with it on
     add(`- ${e.id}｜來自 ${w.lane}｜信箱 #${w.mail_id} 等你決定（mailbox_decide）｜${(w.decide || w.title || '-').replace(/\s+/g, ' ').trim().slice(0, 160)}｜自 ${stamp(w.at)}｜期限 ${w.deadline ? stamp(w.deadline) : '—'}`, w.deadline ? Date.parse(w.deadline) : undefined)
   }
   return { lines: [...expired.sort((a, b) => a.due - b.due).map(r => r.line), ...out], next }
@@ -2883,24 +2889,33 @@ function dueWakeText(hid: string, w: Wait, said: string): string {
 // wake stay as they were. LANES_DEFER_MAX_WAIT_S=0: none of it (1.41.0).
 /** digests whose cards were already counted (in memory; after a restart the scan counts them again, and a told card is never told twice) */
 const toldDigests = new Set<string>()
+const changedDigests = new Map<string, Pick<Row, 'id' | 'ts' | 'n'> & { cards: number[] }>()
+function noteCardDigest(r: Row): void {
+  if (r.rec !== 'msg') return
+  if (r.kind === 'digest' && Array.isArray(r.cards) && r.cards.length && ['offered', 'bound', 'done'].includes(r.state) && !toldDigests.has(r.id))
+    changedDigests.set(r.id, { id: r.id, ts: r.ts, n: r.n, cards: r.cards })
+  else changedDigests.delete(r.id)
+}
 /** WO-137 甲 (items 2, 6): a digest that lists cards (its `cards`) reached the main (offered, bound or done): each card it lists that still waits and was not
  *  told yet is told now. `with`: the items the digest rode with (what the delivery woke the main for: main_wake's cause). Kept on the card's wait (told_at,
  *  told_s, told_via) and one lanes.jsonl row `card_told` per card. Then a batch wake still queued whose cards are all told or decided is not needed: met. */
 function cardsTold(withItems: Row[]): void {
   if (!batchWakeOn() || !events || !main || !journal) return
-  const ds = journal.rows('msg', r => r.kind === 'digest' && Array.isArray(r.cards) && (r.state === 'offered' || r.state === 'bound' || r.state === 'done') && !toldDigests.has(r.id), 'cards')
+  const ds = [...changedDigests.values()].sort((a, b) => a.n - b.n)
+  changedDigests.clear()
   if (!ds.length) return
   const causes = withItems.map(wakeCause)
   const via = (['batch', 'due', 'urgent_handoff', 'other'] as const).find(c => causes.includes(c)) ?? 'other'
   const at = new Map<number, number>()                                            // mail id → when it was first told (the digest's own transition time)
   const by = new Map<number, string>()                                            // mail id → the digest that told it then (1.59.37: cardsUntold)
   for (const d of ds) {
+    // Evict one old marker, never force a rescan of all prior deliveries.
     toldDigests.add(d.id)
+    if (toldDigests.size > 5000) toldDigests.delete(toldDigests.values().next().value!)
     const t = Date.parse(String(d.ts)) || Date.now()
     for (const m of d.cards as unknown[]) { const k = Number(m); if (Number.isFinite(k) && (!at.has(k) || t < at.get(k)!)) { at.set(k, t); by.set(k, String(d.id)) } }
   }
-  if (toldDigests.size > 5000) toldDigests.clear()
-  const evs = journal.rows('event', r => waitsOf(r).some(w => pendingWait(w) && !w.told_at && at.has(w.mail_id)), 'waits')
+  const evs = journal.rows('event', r => waitsOf(r).some(w => pendingWait(w) && !w.told_at && at.has(w.mail_id)), 'waiting')
   if (evs.length) {
     // the main has seen an event's record up to what a digest that reached it showed (or what it changed itself): this write does not make it news
     const shown = journal.shownVersion()
@@ -2932,8 +2947,14 @@ function cardsUntold(items: Row[]): void {
   if (!events) return
   const ds = new Set(items.filter(r => r.kind === 'digest' && Array.isArray(r.cards)).map(r => String(r.id)))
   if (!ds.size) return
-  for (const id of ds) toldDigests.delete(id)
-  for (const e of journal.rows('event', r => waitsOf(r).some(w => !!w.told_at && !!w.told_by && ds.has(w.told_by)), 'waits')) {
+  for (const id of ds) {
+    toldDigests.delete(id)
+    const r = journal.get('msg', id)
+    if (r) noteCardDigest(r)
+  }
+  const affected = new Map<string, Row>()
+  for (const id of ds) for (const e of journal.scan('event', { reference: 'told-by:' + id })) affected.set(e.id, e)
+  for (const e of [...affected.values()].sort((a, b) => a.n - b.n)) {
     const back: number[] = []
     const waits = waitsOf(e).map(w => {
       if (!w.told_at || !w.told_by || !ds.has(w.told_by)) return w
@@ -2957,7 +2978,7 @@ function settleBatch(): void {
     const ob = ((e.obligations ?? []) as Ob[]).find(o => o.kind === 'main' && o.state === 'open')
     if (!ob?.item || journal.get('msg', String(ob.item))?.state !== 'queued') continue
     const cards = new Set(((e.batch?.cards ?? []) as unknown[]).map(Number))
-    const still = journal.rows('event', r => waitsOf(r).some(w => cards.has(w.mail_id) && pendingWait(w) && !w.told_at), 'waits').length
+    const still = journal.rows('event', r => waitsOf(r).some(w => cards.has(w.mail_id) && pendingWait(w) && !w.told_at), 'waiting').length
     if (still) continue
     events.set(e.id, ob.id, { state: 'met', by: 'router (its cards were told or decided before the batch wake reached the main)' })
     ledger({ lane: 'router', event: e.id, kind: 'fyi', text: `信箱的一批（${[...cards].map(m => `#${m}`).join('、')}）在叫醒主線之前就讓主線看到了（或已決定）：這一次不再叫醒。`, refs: { batch: e.id, settled: true } })
@@ -2971,17 +2992,19 @@ function settleBatch(): void {
 export function batchTick(now = Date.now()): void {
   if (!batchWakeOn() || !events || !main || !S || !journal) return
   let open = false
-  const batched = new Set<number>(), untold: Array<{ e: Row; w: Wait }> = []
-  for (const e of journal.rows('event', r => !!r.batch || waitsOf(r).some(pendingWait), 'waits')) {
+  const untold: Array<{ e: Row; w: Wait }> = []
+  for (const e of journal.rows('event', r => !!r.batch || waitsOf(r).some(pendingWait), 'waiting')) {
     if (e.batch) {
-      for (const m of (e.batch.cards ?? []) as unknown[]) batched.add(Number(m))
       if (e.state === 'open' && ((e.obligations ?? []) as Ob[]).some(o => o.kind === 'main' && o.state === 'open')) open = true
       continue
     }
     for (const w of waitsOf(e)) if (pendingWait(w) && w.urgency === 'defer' && !w.told_at && !w.due_woke) untold.push({ e, w })
   }
   if (open) { settleBatch(); return }
-  const due = untold.filter(x => !batched.has(x.w.mail_id))
+  const due = untold.filter(({ w }) => {
+    for (const _ of journal.scan('event', { reference: 'batched:' + w.mail_id })) return false
+    return true
+  })
   if (!due.length) return
   const first = Math.min(...due.map(x => Date.parse(x.w.at)).filter(Number.isFinite))
   if (!Number.isFinite(first) || now < first + deferMaxWaitS() * 1000) return

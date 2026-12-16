@@ -14,6 +14,7 @@ export function inViews(e: Row): boolean {
 
 const tags = {
   waits: (r: Row) => r.waits?.length || r.batch,
+  waiting: (r: Row) => r.batch && r.state === 'open' || Array.isArray(r.waits) && r.waits.some(w => !w?.decided && !w?.checked),
   proposals: (r: Row) => r.proposals?.length,
   cutReplies: (r: Row) => r.reason === 'answered_before_cut' || r.state !== 'done' && r.handled_by,
   wall: (r: Row) => r.wall_since,
@@ -39,10 +40,14 @@ function* references(r: Row): Generator<string> {
         for (const ref of [o.req, o.sent]) if (ref) yield 'peer-quote:' + JSON.stringify([o.to, ref])
       }
     }
+    if (Array.isArray(r.batch?.cards)) for (const card of r.batch.cards) yield 'batched:' + Number(card)
     if (r.decision_mail_id != null) yield 'decision:' + r.decision_mail_id
     if (r.btcc_msg_id != null) yield 'btcc:' + r.btcc_msg_id
     if (Array.isArray(r.onsen_items)) for (const ref of r.onsen_items) if (ref?.onsen_item_id) yield 'event-item:' + ref.onsen_item_id
-    if (Array.isArray(r.waits)) for (const wait of r.waits) if (wait?.mail_id != null) yield 'wait:' + wait.mail_id
+    if (Array.isArray(r.waits)) for (const wait of r.waits) {
+      if (wait?.mail_id != null) yield 'wait:' + wait.mail_id
+      if (wait?.told_at && wait.told_by) yield 'told-by:' + wait.told_by
+    }
   } else if (r.rec === 'run') {
     if (r.event) yield 'run:' + r.event
     for (const entries of [r.extra, r.steered]) if (Array.isArray(entries)) for (const ev of entries) if (ev?.id) yield 'run:' + ev.id
