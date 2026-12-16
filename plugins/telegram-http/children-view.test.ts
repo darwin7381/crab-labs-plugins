@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { appendFileSync, mkdirSync, mkdtempSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { childLaneOwners } from './children-daemon.ts'
+import { Journal } from './lanes-state.ts'
+import { childLaneOwners, daemonChildren } from './children-daemon.ts'
 import { osProcStart } from './onsen-status.ts'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
 import { startTgDaemon, until } from './test-fixtures/tg-daemon.ts'
@@ -479,4 +480,21 @@ test('a lane that just ended stays on the wire for ten minutes even if its last 
   expect(get()).toMatchObject([{ id: 'recently-finished', kind: 'lane', state: 'finished' }])
   data.clock += 10 * 60_000 + 1
   expect(get()).toEqual([])
+})
+
+test('four live observation transcripts use only their own owners, even with many idle lanes', () => {
+  const j = new Journal(join(root, 'state.jsonl'))
+  const live = Array.from({ length: 4 }, (_, i) => ({ id: 'lane' + i, since: first }))
+  const lanes = Object.fromEntries(Array.from({ length: 2500 }, (_, i) => {
+    const id = 'lane' + i, transcript = join(root, id + '.jsonl')
+    if (i < live.length) writeFileSync(transcript, '')
+    return [id, { id, transcript, session_id: id, kind: 'reflex', runs: 1, status: 'idle', last: first }]
+  }))
+  const source = { LANES_ON: true, __lanesState: () => ({ lanes }), __journal: () => j,
+    runningLanes: () => live, mainGenRow: () => null, mainSessionId: () => 'main' }
+  const reader = daemonChildren(root, { o: { workspace: root }, entries: () => [] } as any, source as any, () => null)
+  let calls = 0
+  j.childRuns = function* () { calls++ }
+  for (const { id } of live) expect(reader.transcriptFor(id)).toBe(join(root, id + '.jsonl'))
+  expect(calls).toBe(0)
 })

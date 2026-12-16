@@ -3594,7 +3594,7 @@ function outboundGate(t: Thread | null | undefined, hop: number, noReply: boolea
 }
 /** the message the main's send on thread `t` answers: the newest event a peer sent on it (its record; the request id from its answer obligation) */
 function threadEvent(t: Thread | undefined): InEvent | undefined {
-  const e = t ? (journal?.rows('event', r => !!r.from && !['main', 'router', 'joey'].includes(String(r.from)), { thread: t.id }) ?? []).pop() : undefined
+  const e = t ? (journal?.rows('event', undefined, { reference: 'sender:' + t.id, tail: 1 }) ?? []).pop() : undefined
   if (!e) return undefined
   const req = ((e.obligations ?? []) as Ob[]).find(o => o.kind === 'peer' && o.req)?.req
   return { id: e.id, source: 'mesh', from: String(e.from), text: String(e.text ?? ''), meta: {}, notif: { method: '', params: {} }, thread: t!.id, ...(req ? { btcc_msg_id: req } : {}) } as InEvent
@@ -4473,7 +4473,7 @@ function dispatch(ev: InEvent, lane: Lane | undefined, base: { rule: string; cri
 
 /** what a fresh lane on an old thread is told: the thread's events, one line each (M3: the same lines as the digest) */
 function threadSummary(thread: string): string {
-  return (journal?.rows('event', inViews, { thread }) ?? []).slice(-12).map(e => digestLine(e).line.replace(/^• /, '- ')).join('\n')
+  return (journal?.rows('event', undefined, { reference: 'summary:' + thread, tail: 12 }) ?? []).slice(-12).map(e => digestLine(e).line.replace(/^• /, '- ')).join('\n')
 }
 
 // ================================================================== lane queue + runner
@@ -9283,7 +9283,7 @@ function runMemoryFacts(lane: Lane, tok: RunTok): { proposals: Array<{ id: strin
   const proposals = tok.proposals ?? []
   if (!proposals.length || lane.kind === 'curator') return null
   const ids = new Set(proposals.map(p => p.id))
-  const written = proposalsOf(p => ids.has(p.id) && ['accept', 'rewrite', 'curated'].includes(String(p.decision))).length > 0
+  const written = [...ids].some(id => proposalsOf(p => p.id === id && ['accept', 'rewrite', 'curated'].includes(String(p.decision)), id).length > 0)
   return { proposals, written, records: (tok.records ?? 0) + (tok.commitments ?? 0) }
 }
 function recordedClaims(text: string): string[] {
@@ -10100,13 +10100,16 @@ type Proposal = { id: string; text: string; joey: boolean; at: string; lane: str
 /** the main's memory gate's facts: the open Joey proposals, each with `shown` = a digest that carried it reached the main (bound or done; 002v),
  *  and whether the curator holds the write right */
 export function memoryFacts(): { proposals: Array<{ id: string; ts: string; lane: string; text: string; shown: boolean; joey_words: string }>; curator: boolean } {
-  const seen = new Set<string>()
-  for (const r of journal?.scan('msg', 'proposals') ?? []) if (r.kind === 'digest' && (r.state === 'bound' || r.state === 'done')) for (const id of (Array.isArray(r.proposals) ? r.proposals : []) as string[]) seen.add(id)
-  return { proposals: proposalsOf(p => p.joey && !p.decision).map(({ e, p }) => ({ id: p.id, ts: p.at, lane: p.lane, text: p.text, shown: seen.has(p.id), joey_words: proposalWords(e, p) })), curator: !!S?.curator }
+  const shown = (id: string) => {
+    for (const r of journal.scan('msg', { reference: 'shown-proposal:' + id, tail: 1 }))
+      if (r.state === 'bound' || r.state === 'done') return true
+    return false
+  }
+  return { proposals: proposalsOf(p => p.joey && !p.decision).map(({ e, p }) => ({ id: p.id, ts: p.at, lane: p.lane, text: p.text, shown: shown(p.id), joey_words: proposalWords(e, p) })), curator: !!S?.curator }
 }
-function proposalsOf(pred: (p: Proposal) => boolean = () => true): Array<{ e: Row; p: Proposal }> {
+function proposalsOf(pred: (p: Proposal) => boolean, id?: string): Array<{ e: Row; p: Proposal }> {
   const out: Array<{ e: Row; p: Proposal }> = []
-  for (const e of journal?.scan('event', 'proposals') ?? []) for (const p of e.proposals as Proposal[]) if (pred(p)) out.push({ e, p })
+  for (const e of journal?.scan('event', id ? { reference: 'proposal:' + id } : 'openProposals') ?? []) for (const p of e.proposals as Proposal[]) if (pred(p)) out.push({ e, p })
   return out
 }
 function decideProposal(e: Row, id: string, patch: Partial<Proposal>, byMain = false): void {
@@ -10135,7 +10138,7 @@ function memoryDecide(a: any): string {
   if (!['accept', 'rewrite', 'veto'].includes(decision)) return 'memory_decide refused: decision must be accept, rewrite or veto.'
   if (!id) return 'memory_decide refused: proposal_id is required (the digest and ledger_query(kind=memory_proposal) show it).'
   if (!reason) return 'memory_decide refused: reason is required (one line: why).'
-  const hit = proposalsOf(p => p.id === id)[0]                                    // M3 (PL1): the proposal is on its event's record
+  const hit = proposalsOf(p => p.id === id, id)[0]                                    // M3 (PL1): the proposal is on its event's record
   if (!hit) return `memory_decide refused: no memory proposal ${id}. The digest and ledger_query(kind=memory_proposal) list them.`
   const prop = { text: hit.p.text, lane: hit.p.lane, thread: hit.e.thread ?? null, event: hit.e.id, joey: hit.p.joey }
   if (hit.p.decision) return `memory_decide refused: ${id} was already decided (${hit.p.decision}) at ${stamp(hit.p.decided_at ?? hit.e.ts)}.`
@@ -10400,7 +10403,7 @@ export async function callMainTool(name: string, a: any, mcpSid: string | undefi
 const CLOSE_GRACE_MS = (): number => num('LANES_CLOSE_GRACE_MS', 30_000)
 const closing = new Map<string, { by: string; via: 'joey' | 'main'; at: number; last: string[]; timer: ReturnType<typeof setTimeout> }>()
 function closeLane(l: Lane, who: string, via: 'joey' | 'main'): { running: boolean } {
-  const last = (journal?.rows('event', undefined, { lane: l.id }) ?? []).slice(-3).map(e => digestLine(e).line.replace(/^• /, ''))   // M3 (PL1): its events' lines
+  const last = (journal?.rows('event', undefined, { lane: l.id, tail: 3 }) ?? []).slice(-3).map(e => digestLine(e).line.replace(/^• /, ''))   // M3 (PL1): its events' lines
   const run = running.get(l.id)
   l.status = 'closed'
   l.closed_at ??= nowIso()
@@ -10606,7 +10609,7 @@ function digestInfo(mailbox?: MailboxView, wakes = main.handoffWakes()): { text:
 function boundaryLong(): { hash: string; lines: number } | null {
   const b = S.boundary
   if (!boundaryCardOn() || !b?.hash || b.lines <= BOUNDARY_WARN_LINES || (S.boundary_told ?? []).includes(b.hash)) return null
-  if (journal.rows('msg', r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound') && r.boundary_card === b.hash, 'boundary').length) {
+  if (journal.rows('msg', r => r.kind === 'digest' && (r.state === 'done' || r.state === 'offered' || r.state === 'bound') && r.boundary_card === b.hash, { reference: 'boundary:' + b.hash, tail: 1 }).length) {
     S.boundary_told = [...(S.boundary_told ?? []), b.hash].slice(-50); saveState(); return null
   }
   return { hash: b.hash, lines: b.lines }

@@ -273,3 +273,21 @@ test('digest and time range skip old, hidden and already delivered events withou
     expect(visible()).toHaveLength(1503)
   } finally { j.close() }
 })
+
+test('long threads, reused lanes and decided proposals only load the tail used in live views', () => {
+  const j = new Journal(file())
+  try {
+    for (let i = 0; i < 1200; i++) {
+      j.write('event', String(i), 'closed', { thread: 't', lane: 'l', from: i > 300 ? 'main' : 'peer',
+        owner: i > 600 ? 'main' : 'lane', proposals: [{ id: 'p' + i, decision: 'accept' }] })
+    }
+    j.write('event', 'old-open', 'open', { thread: 't', from: 'peer', proposals: [{ id: 'open' }] })
+    const summary = j.rows('event', undefined, { reference: 'summary:t', tail: 12 })
+    expect(summary).toHaveLength(13)
+    expect(summary.slice(-12).map(r => r.id)).toEqual([...Array.from({ length: 11 }, (_, i) => String(590 + i)), 'old-open'])
+    expect(j.rows('event', undefined, { lane: 'l', tail: 3 }).map(r => r.id)).toEqual(['1197', '1198', '1199'])
+    expect(j.rows('event', undefined, { reference: 'sender:t', tail: 1 }).map(r => r.id)).toEqual(['300', 'old-open'])
+    expect(j.rows('event', undefined, 'openProposals').map(r => r.id)).toEqual(['old-open'])
+    expect(j.rows('event', undefined, { reference: 'proposal:p14' }).map(r => r.id)).toEqual(['14'])
+  } finally { j.close() }
+})

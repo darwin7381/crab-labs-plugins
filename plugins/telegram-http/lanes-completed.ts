@@ -9,12 +9,13 @@ import type { Row, Table } from './lanes-state.ts'
 /** M3 (PL1): the views (digest, activity list, a thread's summary) show every event record the main did not handle itself. A record that rides on
  *  another is shown by its host: a gated message of a flood or hold episode (its head), an alert repeat that got no run of its own (its origin). */
 export function inViews(e: Row): boolean {
-  return e.owner !== 'main' && !(e.episode && e.episode !== e.id) && !(e.repeat_of && !((e.obligations ?? []) as Ob[]).length)
+  return e.owner !== 'main' && !(e.episode && e.episode !== e.id) && !(e.repeat_of && !e.obligations?.length)
 }
 
 const tags = {
   waits: (r: Row) => r.waits?.length || r.batch,
   waiting: (r: Row) => r.batch && r.state === 'open' || Array.isArray(r.waits) && r.waits.some(w => !w?.decided && !w?.checked),
+  openProposals: (r: Row) => Array.isArray(r.proposals) && r.proposals.some(p => !p?.decision),
   proposals: (r: Row) => r.proposals?.length,
   cutReplies: (r: Row) => r.reason === 'answered_before_cut' || r.state !== 'done' && r.handled_by,
   wall: (r: Row) => r.wall_since,
@@ -30,9 +31,16 @@ const tags = {
 // Prefixes distinguish identical IDs across fields and record types.
 function* references(r: Row): Generator<string> {
   if (r.rec === 'msg') {
+    if (r.kind === 'digest') {
+      if (r.boundary_card) yield 'boundary:' + r.boundary_card
+      if (Array.isArray(r.proposals)) for (const id of r.proposals) yield 'shown-proposal:' + id
+    }
     if (Array.isArray(r.onsen_items)) for (const ref of r.onsen_items) if (ref?.onsen_item_id) yield 'item:' + ref.onsen_item_id
     if (Array.isArray(r.task_checks)) for (const check of r.task_checks) yield 'check:' + JSON.stringify(check)
   } else if (r.rec === 'event') {
+    if (r.thread && inViews(r)) yield 'summary:' + r.thread
+    if (r.thread && r.from && !['main', 'router', 'joey'].includes(String(r.from))) yield 'sender:' + r.thread
+    if (Array.isArray(r.proposals)) for (const p of r.proposals) if (p?.id) yield 'proposal:' + p.id
     if (Array.isArray(r.obligations)) for (const o of r.obligations) {
       if (o?.kind === 'receipt') yield 'receipt:' + o.run_id
       if (o?.kind === 'peer' && o.owner === 'main' && r.thread) {
@@ -53,7 +61,7 @@ function* references(r: Row): Generator<string> {
     for (const entries of [r.extra, r.steered]) if (Array.isArray(entries)) for (const ev of entries) if (ev?.id) yield 'run:' + ev.id
   }
 }
-export type Selection = 'recent' | keyof typeof tags | { matter: string } | { reference: string } | { event: string } | { prompt: string } | { since: number } | { thread: string } | { lane: string }
+export type Selection = 'recent' | keyof typeof tags | { matter: string } | { reference: string; tail?: number } | { event: string } | { prompt: string } | { since: number } | { thread: string } | { lane: string; tail?: number }
 export function matches(r: Row, selection: Selection): boolean {
   if (selection === 'recent') return true // All active rows remain visible.
   if (typeof selection === 'string') return !!tags[selection](r)
@@ -137,7 +145,7 @@ function scratchIndex() {
       CREATE INDEX by_event ON finished(rec,event,n);
       CREATE INDEX by_prompt ON finished(prompt,n);
       CREATE INDEX by_thread ON finished(thread,n);
-      CREATE INDEX by_lane ON finished(lane,n);
+      CREATE INDEX by_lane ON finished(rec,lane,n);
       CREATE INDEX last_run ON finished(lane,run_ts DESC,n DESC,run_id) WHERE run_ts IS NOT NULL;
       CREATE TABLE tagged(tag TEXT, n INTEGER, PRIMARY KEY(tag,n)) WITHOUT ROWID;
       CREATE INDEX by_row ON tagged(n);
@@ -237,7 +245,7 @@ export class CompletedRows {
     const key = (v: unknown) => typeof v === 'string' ? v : null
     this.db.query('INSERT OR REPLACE INTO finished VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(r.n, r.rec, r.id, key(r.event), key(r.prompt_id), key(r.thread), key(r.lane), Date.parse(r.ts), r.version,
-        r.rec === 'run' && r.run ? r.ts : null, key(r.run), body)
+        r.rec === 'run' && r.run ? r.ts : null, r.rec === 'run' && r.run ? String(r.run) : null, body)
     const tagRow = this.db.query('INSERT OR IGNORE INTO tagged VALUES(?,?)')
     for (const tag of keys) if (tags[tag](r)) tagRow.run(tag, r.n)
     for (const key of references(r)) tagRow.run(key, r.n)
@@ -294,8 +302,10 @@ export class CompletedRows {
       where += ' AND n>=COALESCE((SELECT n FROM finished WHERE rec=? ORDER BY n DESC LIMIT 1 OFFSET 127),0)'
       args.push(rec)
     } else if (typeof selection === 'string' || selection && 'reference' in selection) {
-      where += ' AND n IN (SELECT n FROM tagged WHERE tag=?)'
+      const tail = typeof selection === 'string' ? undefined : selection.tail
+      where += ' AND n IN (SELECT n FROM tagged WHERE tag=?' + (tail ? ' ORDER BY n DESC LIMIT ?' : '') + ')'
       args.push(typeof selection === 'string' ? selection : selection.reference)
+      if (tail) args.push(tail)
     } else if (selection) {
       if ('since' in selection) {
         // Sort only matching rowids, not the JSON payloads. A time range
@@ -310,7 +320,10 @@ export class CompletedRows {
       else if ('event' in selection) { where += ' AND event=?'; args.push(selection.event) }
       else if ('prompt' in selection) { where += ' AND prompt=?'; args.push(selection.prompt) }
       else if ('thread' in selection) { where += ' AND thread=?'; args.push(selection.thread) }
-      else { where += ' AND lane=?'; args.push(selection.lane) }
+      else if (selection.tail) {
+        where += ' AND n IN (SELECT n FROM finished WHERE rec=? AND lane=? ORDER BY n DESC LIMIT ?)'
+        args.push(rec, selection.lane, selection.tail)
+      } else { where += ' AND lane=?'; args.push(selection.lane) }
     }
     // A nested read must not reset the caller's cursor. Never sort payloads in JS.
     const stmt = this.db.prepare<Saved & { id: string }, (string | number)[]>('SELECT id,body FROM finished WHERE ' + where + ' ORDER BY n')
