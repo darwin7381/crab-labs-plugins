@@ -1476,6 +1476,18 @@ describe('finished folders and what outlived a job', () => {
 
 describe('agy engine', () => {
   const agy = (over: Partial<Cfg> = {}) => setup({ engine: 'agy', agent: 'agy', model: 'gemini-4-carbon-low', effort: 'low', ...over })
+  test('the member\'s GEMINI.md at the root is linked into each conversation folder (agy reads it only there; Joey TG 9875)', async () => {
+    const { cfg, onsen } = agy()
+    mkdirSync(cfg.root, { recursive: true })
+    writeFileSync(join(cfg.root, 'GEMINI.md'), '## 訊息格式\n')
+    onsen.pushPerson(pm(8150, { text: 'hi' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done', 10_000, 'done')
+    const here = join(r.state.jobs[0]!.dir!, 'GEMINI.md')
+    expect(readlinkSync(here)).toBe('../../GEMINI.md')
+    expect(readFileSync(here, 'utf8')).toContain('訊息格式')
+  })
   test('separate defaults, no Codex setup, no silent fallback to another engine', () => {
     const env = { HOME: '/h', CODEX_RUNNER_ENGINE: 'agy', AGY_BIN: '/bin/test-agy', CODEX_RUNNER_EFFORT: 'none' }
     expect(configFromEnv(env)).toMatchObject({ engine: 'agy', agent: 'agy', agyBin: '/bin/test-agy', codexHome: null, childHome: null,

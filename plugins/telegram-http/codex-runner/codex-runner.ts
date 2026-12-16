@@ -1120,6 +1120,12 @@ export class CodexRunner {
       }
       j.dir = conv.dir
       mkdirSync(join(conv.dir, '.codex-runner'), { recursive: true, mode: 0o700 })
+      // 2026-12-16 (Joey TG 9875): agy reads GEMINI.md in its working folder, not above it: the member's instructions at the root are linked
+      // into every conversation folder (Codex reads AGENTS.md from its own home instead)
+      if (this.cfg.engine === 'agy') {
+        const rules = join(this.cfg.root, 'GEMINI.md'), here = join(conv.dir, 'GEMINI.md')
+        try { if (existsSync(rules) && !existsSync(here)) symlinkSync(relative(conv.dir, rules), here) } catch (e) { this.log('warn', `${j.id}: GEMINI.md not linked into ${conv.dir}: ${e}`) }
+      }
       await this.fetchAttachments(j)
       const ask = devAsk(j.text)
       if (ask) this.prepareDev(j, ask)                              // the clone and its branch, before Codex starts (it never pushes)
