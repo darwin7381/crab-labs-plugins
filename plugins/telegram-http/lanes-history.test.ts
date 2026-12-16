@@ -308,3 +308,28 @@ for (const mode of ['pull', 'take-pending', 'take-ack']) {
     }
   })
 }
+
+test('status reads only open promises across upgrade, settlement and removal of a segment', () => {
+  const root = dir(), path = join(root, 'ledger.jsonl')
+  const row = (id: string, done = false) => JSON.stringify({ kind: done ? 'action' : 'commitment', lane: 'main',
+    refs: done ? { commitment_done: id } : { from: 'main-tool', id } }) + '\n'
+  let rows = ''
+  for (let i = 0; i < 3000; i++) rows += row(String(i)) + row(String(i), true)
+  writeFileSync(path, rows + row('old'))
+  const before = new LaneHistory(root).sync('ledger')
+  before['db'].exec('DROP TRIGGER promise_append; DROP TRIGGER promise_remove; DROP TABLE open_promise')
+  before.close()
+  const h = new LaneHistory(root)
+  try {
+    const open = () => h.sync('ledger').promises().map(r => r.refs.id)
+    expect(open()).toEqual(['old'])
+    expect(h['db'].query('SELECT count(*) AS n FROM open_promise').get()).toEqual({ n: 1 })
+    rotateJournal(path, 1, 1)
+    writeFileSync(path, row('old', true) + row('fresh'))
+    expect(open()).toEqual(['fresh'])
+    writeFileSync(path, row('new'))
+    expect(open()).toEqual(['new', 'old'])
+    appendFileSync(path, row('old', true) + row('old'))
+    expect(open()).toEqual(['old', 'new'])
+  } finally { h.close() }
+})

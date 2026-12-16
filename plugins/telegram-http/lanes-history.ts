@@ -33,7 +33,8 @@ export class LaneHistory {
   // 1.59.53's full-text database and any legacy peer index untouched.
   static openIndex(dir: string): Database {
     return openLaneIndex(join(dir, journalIndexName), db => {
-      db.transaction(() => db.exec(`
+      db.transaction(() => {
+        db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
       CREATE TABLE IF NOT EXISTS peer_cursor(file TEXT, bytes INTEGER, mtime REAL, tail TEXT, invalid INTEGER);
@@ -43,6 +44,7 @@ export class LaneHistory {
       CREATE INDEX IF NOT EXISTS peer_binding ON peer_change(value,id) WHERE rec='msg' AND field='gen';
       CREATE TABLE IF NOT EXISTS life(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, kind TEXT, ts TEXT, fresh INTEGER);
       CREATE INDEX IF NOT EXISTS life_lane ON life(lane,kind);
+      CREATE INDEX IF NOT EXISTS life_closed ON life(lane) WHERE kind!='exit';
       CREATE TABLE IF NOT EXISTS route(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, rule TEXT, sender TEXT);
       CREATE INDEX IF NOT EXISTS route_lane ON route(lane);
       CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, src INTEGER REFERENCES src ON DELETE CASCADE,
@@ -61,7 +63,25 @@ export class LaneHistory {
           (SELECT MAX(x.id) FROM ledger x WHERE x.settles=l.record AND x.id>l.id AND x.id <
             COALESCE((SELECT MIN(y.id) FROM ledger y WHERE y.record=l.record AND y.id>l.id),9223372036854775807))
         WHERE l.settles IS NULL OR NOT EXISTS(SELECT 1 FROM ledger p WHERE p.record=l.settles AND p.id<l.id);
-      `)).immediate()
+      `)
+        // A status refresh needs only outstanding commitments. Keep this
+        // projection in the same transaction as the ledger offsets, including
+        // writes by older readers and cascading deletes on segment replacement.
+        if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='open_promise'").get()) db.exec(`
+          CREATE TABLE open_promise(promise TEXT PRIMARY KEY, id INTEGER UNIQUE) WITHOUT ROWID;
+          INSERT INTO open_promise SELECT promise,id FROM ledger WHERE id IN
+            (SELECT max(id) FROM ledger WHERE promise IS NOT NULL GROUP BY promise) AND kind='commitment';
+          CREATE TRIGGER promise_append AFTER INSERT ON ledger WHEN NEW.promise IS NOT NULL BEGIN
+            DELETE FROM open_promise WHERE promise=NEW.promise;
+            INSERT INTO open_promise SELECT NEW.promise,NEW.id WHERE NEW.kind='commitment';
+          END;
+          CREATE TRIGGER promise_remove AFTER DELETE ON ledger WHEN OLD.promise IS NOT NULL BEGIN
+            DELETE FROM open_promise WHERE promise=OLD.promise;
+            INSERT INTO open_promise SELECT promise,id FROM ledger WHERE kind='commitment' AND
+              id=(SELECT max(id) FROM ledger WHERE promise=OLD.promise);
+          END;
+        `)
+      }).immediate()
     })
   }
   hasLedger() { return !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
@@ -196,9 +216,7 @@ export class LaneHistory {
   }
   promises() { return [...this.openPromises()] }
   openPromises() {
-    return this.rows(`SELECT ${location} FROM ledger WHERE id IN
-      (SELECT MAX(id) FROM ledger WHERE promise IS NOT NULL GROUP BY promise)
-      AND kind='commitment' ORDER BY id DESC`, [])
+    return this.rows(`SELECT ${location} FROM ledger WHERE id IN (SELECT id FROM open_promise) ORDER BY id DESC`, [])
   }
   lookup(): LedgerLookup {
     const db = this.db, read = this.rows.bind(this)
