@@ -20,9 +20,10 @@ let selects = 0, decoded = 0
 async function time<T>(name: string, fn: () => T) {
   phase = name
   selects = decoded = 0
-  const start = performance.now()
+  const cpu = process.cpuUsage(), start = performance.now()
   const result = await fn()
-  console.log(name, (performance.now() - start).toFixed(2), selects, decoded)
+  const elapsed = performance.now() - start, used = process.cpuUsage(cpu)
+  console.log(name, elapsed.toFixed(2), ((used.user + used.system) / 1000).toFixed(2), selects, decoded)
   return result
 }
 try {
@@ -36,14 +37,14 @@ try {
   mkdirSync(join(root, 'lanes'), { recursive: true })
   copyFileSync(process.argv[2]!, j.path)
   chmodSync(j.path, 0o600)
-  console.log('ms / run lookups / completed scan + lastRun bodies')
+  console.log('wall ms / cpu ms / run lookups / completed scan + lastRun bodies')
   console.log('lines', await time('Journal.load', () => j.load(true, dir, () => { throw Error('index') })))
   const c = j['completed']!, db = c['db']
   const now = db.query<{ t: number }, []>('SELECT max(ms) AS t FROM finished').get()!.t
   Date.now = () => now // keep the 30-minute children window reproducible
   // No state.json supplied. Approximate default 7-day archive policy using
   // distinct recently active lanes. All transcript paths are synthetic.
-  const lanes = db.query<{ id: string }, [number]>("SELECT DISTINCT lane AS id FROM finished WHERE rec='run' AND lane IS NOT NULL AND ms>=?").all(now - 7 * 86400000)
+  const lanes = db.query<{ id: string }, [number]>("SELECT DISTINCT lane AS id FROM finished WHERE rec='run' AND lane IS NOT NULL AND ms>=? ORDER BY lane").all(now - 7 * 86400000)
   console.log('visible estimate', lanes.length, 'scratch bytes', statSync(db.filename).size)
   const table = Object.fromEntries(lanes.map(({ id }, i) => [id, { id, status: 'idle', runs: 1, kind: 'reflex',
     last: new Date(now).toISOString(), session_id: 'l' + i, transcript: join(root, 'l' + i + '.jsonl') }]))
@@ -73,29 +74,27 @@ try {
   await time('digestInfo', () => L.__digest())
   await time('activityList(24h)', () => L.activityList(undefined, now))
   await time('activityList(empty)', () => L.activityList(undefined, now + 2 * 86400000))
+  await time('memoryFacts', () => L.memoryFacts())
   await time('peerThread', () => L.peerThread('bench'))
   await time('receiptMet', () => events.receiptMet('bench'))
   await time('peerTurn', () => Journal.peerTurn(j.path, new Date(now).toISOString(), 'bench', dir).close())
-  // Synthetic ledger only. The supplied state journal contains no ledger.
-  const file = join(dir, 'ledger.jsonl')
-  const ledger = (kind: string, refs: object) => JSON.stringify({ lane: 'main', kind, refs }) + '\n'
-  let rows = ''
-  for (let i = 0; i < 10000; i++) {
-    const id = String(i)
-    rows += ledger('commitment', { from: 'main-tool', id }) + ledger('action', { commitment_done: id })
-  }
-  writeFileSync(file, rows)
-  const history = laneHistory(dir).sync('ledger')
-  await time('openPromises(10000 settled)', () => history.promises())
   const tap = new LanesTap({ gen: () => null, facts: new DeliveryFacts({ agent: 'bench', sink() {} }), joey: () => null, changed() {} })
   let ended = 0
   tap.o.turnEnded = () => { ended++ }
   L.observeLanes({ journal: (r, line) => tap.journal(r, line) })
   const ev = { id: 'bench-alert', from: 'alert-dispatcher', source: 'mesh', text: '[P2] bench',
     verified: true, meta: {}, notif: { method: '', params: {} } } as const
+  let syncs = 0, syncMs = 0
+  const index = laneHistory(dir), sync = index.sync.bind(index)
+  index.sync = name => {
+    const start = performance.now()
+    try { return sync(name) } finally { syncs++; syncMs += performance.now() - start }
+  }
   const decision = await time('routeEvent', () => L.routeEvent(ev as any))
+  console.log('route index sync calls / ms', syncs, syncMs.toFixed(2))
+  index.sync = sync
   if (!decision.lane) throw Error('no lane')
-  const run = { lane: 'bench', event: ev.id, ev, run: 'bench' }
+  const run = { lane: decision.lane, event: ev.id, ev, run: 'bench' }
   await time('spawn journal + tap', () => j.write('run', 'bench', 'running', run))
   await time('exit journal + turn_end', () => j.write('run', 'bench', 'exited', { reason: 'normal' }))
   if (ended !== 1) throw Error('tap')
@@ -110,6 +109,17 @@ try {
     await time('bind + cardsTold', () => hook('UserPromptSubmit', { prompt_id: 'bench', dids: [id] }))
     if (j.get('msg', id)?.state !== 'bound') throw Error('bind')
   }
+  // Synthetic ledger only. The supplied state journal contains no ledger.
+  const file = join(dir, 'ledger.jsonl')
+  const ledger = (kind: string, refs: object) => JSON.stringify({ lane: 'main', kind, refs }) + '\n'
+  let rows = ''
+  for (let i = 0; i < 10000; i++) {
+    const id = String(i)
+    rows += ledger('commitment', { from: 'main-tool', id }) + ledger('action', { commitment_done: id })
+  }
+  writeFileSync(file, rows)
+  const history = index.sync('ledger')
+  await time('openPromises(10000 settled)', () => history.promises())
 } catch {
   console.error('failed at', phase)
   process.exitCode = 1

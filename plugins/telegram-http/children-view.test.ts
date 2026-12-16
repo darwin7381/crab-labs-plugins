@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdirSync, mkdtempSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Journal } from './lanes-state.ts'
@@ -495,6 +495,6 @@ test('four live observation transcripts use only their own owners, even with man
   const reader = daemonChildren(root, { o: { workspace: root }, entries: () => [] } as any, source as any, () => null)
   let calls = 0
   j.childRuns = function* () { calls++ }
-  for (const { id } of live) expect(reader.transcriptFor(id)).toBe(join(root, id + '.jsonl'))
+  for (const { id } of live) expect(reader.transcriptFor(id)).toBe(realpathSync(join(root, id + '.jsonl')))
   expect(calls).toBe(0)
 })
