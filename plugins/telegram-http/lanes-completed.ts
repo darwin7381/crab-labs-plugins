@@ -110,13 +110,13 @@ function scratchIndex() {
       PRAGMA temp_store=FILE;
       CREATE TABLE partial(rec TEXT, id TEXT, body TEXT, PRIMARY KEY(rec,id)) WITHOUT ROWID;
       CREATE TABLE finished(n INTEGER PRIMARY KEY, rec TEXT, id TEXT, event TEXT, prompt TEXT,
-        thread TEXT, lane TEXT, ms INTEGER, version INTEGER, run_ts TEXT, body TEXT, UNIQUE(rec,id));
+        thread TEXT, lane TEXT, ms INTEGER, version INTEGER, run_ts TEXT, run_id TEXT, body TEXT, UNIQUE(rec,id));
       CREATE INDEX by_rec ON finished(rec,n,ms);
       CREATE INDEX by_event ON finished(rec,event,n);
       CREATE INDEX by_prompt ON finished(prompt,n);
       CREATE INDEX by_thread ON finished(thread,n);
       CREATE INDEX by_lane ON finished(lane,n);
-      CREATE INDEX last_run ON finished(lane,run_ts DESC,n DESC) WHERE run_ts IS NOT NULL;
+      CREATE INDEX last_run ON finished(lane,run_ts DESC,n DESC,run_id) WHERE run_ts IS NOT NULL;
       CREATE TABLE tagged(tag TEXT, n INTEGER, PRIMARY KEY(tag,n)) WITHOUT ROWID;
       CREATE INDEX by_row ON tagged(n);
       CREATE TABLE shown(event TEXT, version INTEGER, n INTEGER, PRIMARY KEY(event,version,n)) WITHOUT ROWID;
@@ -197,9 +197,9 @@ export class CompletedRows {
       return
     }
     const key = (v: unknown) => typeof v === 'string' ? v : null
-    this.db.query('INSERT OR REPLACE INTO finished VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+    this.db.query('INSERT OR REPLACE INTO finished VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(r.n, r.rec, r.id, key(r.event), key(r.prompt_id), key(r.thread), key(r.lane), Date.parse(r.ts), r.version,
-        r.rec === 'run' && r.run ? r.ts : null, body)
+        r.rec === 'run' && r.run ? r.ts : null, key(r.run), body)
     const tagRow = this.db.query('INSERT OR IGNORE INTO tagged VALUES(?,?)')
     for (const tag of keys) if (tags[tag](r)) tagRow.run(tag, r.n)
     for (const key of references(r)) tagRow.run(key, r.n)
@@ -219,6 +219,13 @@ export class CompletedRows {
   }
   lastExit(event: string) {
     return this.db.query<{ n: number }, [string]>("SELECT max(n) AS n FROM finished WHERE rec='run' AND event=?").get(event)?.n ?? 0
+  }
+
+  // Covered by last_run. Old sessions still own their transcripts and jobs,
+  // but only recent exits need the potentially large triggering message.
+  lastRunHead(lane: string) {
+    return this.db.query<{ ts: string; run: string }, [string]>(`SELECT run_ts AS ts,run_id AS run FROM finished
+      WHERE lane=? AND run_ts IS NOT NULL ORDER BY run_ts DESC, n DESC LIMIT 1`).get(lane)
   }
 
   // Same tie-break as childLaneOwners: the later creation wins at equal times.

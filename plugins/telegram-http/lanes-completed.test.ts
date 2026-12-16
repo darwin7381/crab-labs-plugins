@@ -177,3 +177,32 @@ test('event lookups reach old rows after replay while general inspections bound 
     expect(byRef('wait:43')).toEqual(['live'])
   } finally { journal.close() }
 })
+
+test('child observations read bodies only for recent exits and refresh only changed lane headers', () => {
+  let now = 1000
+  const j = new Journal(file(), () => now)
+  try {
+    const lanes = Array.from({ length: 2000 }, (_, i) => ({ id: String(i) }))
+    for (const { id } of lanes) j.write('run', id, 'exited', { lane: id, run: id, ev: { text: 'old' } })
+    now = 3000
+    j.write('run', 'new', 'exited', { lane: '0', run: 'new', ev: { text: 'fresh' } })
+    const c = j['completed']!, header = c.lastRunHead.bind(c), body = c.lastRun.bind(c)
+    let heads = 0, bodies = 0
+    c.lastRunHead = id => { heads++; return header(id) }
+    c.lastRun = id => { bodies++; return body(id) }
+    const read = () => [...j.childRuns(lanes, 2000)]
+    expect(read()).toHaveLength(2000)
+    expect(bodies).toBe(1)
+    heads = bodies = 0
+    expect(read()[0]).toMatchObject({ run: 'new', ev: { text: 'fresh' } })
+    expect([heads, bodies]).toEqual([0, 1])
+    j.write('run', 'new', 'exited', { lane: '1' })
+    expect(read().slice(0, 2).map(r => r.run)).toEqual(['0', 'new'])
+    expect([heads, bodies]).toEqual([2, 2])
+    j.write('run', 'new', 'queued', { run: null })
+    expect(read()[1]?.run).toBe('1')
+    expect([heads, bodies]).toEqual([3, 2])
+    expect([...j.childRuns(lanes.slice(0, 1), Infinity)]).toHaveLength(1)
+    expect(j['runHeads'].size).toBe(1)
+  } finally { j.close() }
+})

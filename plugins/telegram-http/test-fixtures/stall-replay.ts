@@ -36,10 +36,11 @@ try {
   mkdirSync(join(root, 'lanes'), { recursive: true })
   copyFileSync(process.argv[2]!, j.path)
   chmodSync(j.path, 0o600)
-  console.log('ms / lastRun calls / completed scan + lastRun bodies')
+  console.log('ms / run lookups / completed scan + lastRun bodies')
   console.log('lines', await time('Journal.load', () => j.load(true, dir, () => { throw Error('index') })))
   const c = j['completed']!, db = c['db']
   const now = db.query<{ t: number }, []>('SELECT max(ms) AS t FROM finished').get()!.t
+  Date.now = () => now // keep the 30-minute children window reproducible
   // No state.json supplied. Approximate default 7-day archive policy using
   // distinct recently active lanes. All transcript paths are synthetic.
   const lanes = db.query<{ id: string }, [number]>("SELECT DISTINCT lane AS id FROM finished WHERE rec='run' AND lane IS NOT NULL AND ms>=?").all(now - 7 * 86400000)
@@ -49,6 +50,8 @@ try {
   const scan = c.scan.bind(c), lastRun = c.lastRun.bind(c)
   c.scan = function* (...args) { for (const r of scan(...args)) { decoded++; yield r } }
   c.lastRun = id => { selects++; const r = lastRun(id); if (r) decoded++; return r }
+  const header = c.lastRunHead?.bind(c)
+  if (header) c.lastRunHead = id => { selects++; return header(id) }
   const sid = randomUUID(), live = lanes.slice(0, 4).map(({ id }) => ({ id, since: new Date().toISOString() }))
   const source = { LANES_ON: true, __journal: () => j, __lanesState: () => ({ lanes: table }), mainGenRow: () => null,
     mainSessionId: () => sid, runningLanes: () => live }

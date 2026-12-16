@@ -134,6 +134,7 @@ export class Journal {
     if (!Object.hasOwn(this.active, line.rec)) return null
     const rec = line.rec as Table, tab = this.active[rec]
     let row = this.get(rec, line.id)
+    if (rec === 'run' && row?.lane && 'lane' in line) this.runHeads.delete(row.lane)
     const wasFinished = !!row && !tab.has(line.id)
     row ??= staged?.take(rec, line.id)
     // Small updates can touch many large bodies. Keep those on disk until
@@ -160,6 +161,7 @@ export class Journal {
         this.sessionFiles.set(line.session_id, { session_id: line.session_id, transcript: line.transcript_path, at: Date.parse(line.ts) })
       this.lastMain = row
     }
+    if (rec === 'run' && row.lane) this.runHeads.delete(row.lane)
     row.version++
     const finished = row.state === terminal[rec]
     if (finished || wasFinished) {
@@ -203,13 +205,25 @@ export class Journal {
   deliveries(item: string) { return this.scan('msg', { reference: 'item:' + item }) }
   runsFor(event: string) { return this.scan('run', { reference: 'run:' + event }) }
 
-  /** A health check needs the last actual run of each visible lane only. */
-  *childRuns(lanes: Iterable<{ id: string }>) {
+  // Cache only small headers (including negative lookups) for the current
+  // visible set. A run transition invalidates both its old and new lane.
+  private runHeads = new Map<string, { ts: string; run: string } | null>();
+  *childRuns(lanes: Iterable<{ id: string }>, since = -Infinity) {
     yield* this.pending('run', r => r.state === 'running')
-    if (this.completed) for (const lane of lanes) {
-      const last = this.completed.lastRun(lane.id)
-      if (last) yield last
+    if (!this.completed) return
+    const visible = new Map<string, { ts: string; run: string } | null>()
+    for (const { id } of lanes) {
+      const head = this.runHeads.has(id) ? this.runHeads.get(id)! : this.completed.lastRunHead(id)
+      visible.set(id, head)
+      if (!head) continue
+      if (Date.parse(head.ts) < since) {
+        yield { ...head, lane: id, state: 'exited' }
+      } else {
+        const last = this.completed.lastRun(id)
+        if (last) yield last
+      }
     }
+    this.runHeads = visible
   }
   lastExit(event: string) { return this.completed?.lastExit(event) ?? 0 }
 

@@ -40,7 +40,7 @@ export type ChildLane = {
   id: string; kind: string; session_id: string; transcript: string; title?: string; topic_name?: string
   run: { state: Child['state']; at: string; event?: string; item?: Item }
 }
-type Sources = { main(): MainOwner | null; lanes(): ChildLane[]; routingFile: string; now?: () => number
+type Sources = { main(): MainOwner | null; lanes(since: number): ChildLane[]; liveLane?(id: string): ChildLane | undefined; routingFile: string; now?: () => number
   jobs?: { stateRoot: string; workspace: string } }
 type Title = Pick<Child, 'title' | 'title_source'>
 type Identity = Pick<Child, 'id' | 'kind' | 'parent' | 'depth' | 'agent_type' | 'state'> & Title
@@ -210,7 +210,12 @@ export class ChildrenReader {
       } catch { return null }
     }
     if (target === 'main') return owned(main.dir, main.session_id + '.jsonl')
-    const lanes = this.sources.lanes().filter(l => fileId(l.session_id) && isAbsolute(l.transcript)
+    // Observation asks once per running lane. Resolve those owners directly,
+    // retaining the full search for historical lanes and subagents.
+    const live = this.sources.liveLane?.(target)
+    if (live && fileId(live.session_id) && isAbsolute(live.transcript) && basename(live.transcript) === live.session_id + '.jsonl')
+      return owned(dirname(live.transcript), live.session_id + '.jsonl')
+    const lanes = this.sources.lanes(Infinity).filter(l => fileId(l.session_id) && isAbsolute(l.transcript)
       && basename(l.transcript) === l.session_id + '.jsonl')
     const lane = lanes.find(l => l.id === target)
     if (lane) return owned(dirname(lane.transcript), lane.session_id + '.jsonl')
@@ -343,7 +348,7 @@ export class ChildrenReader {
         owners.push({ ...owner, transcript: join(main.dir, main.session_id + '.jsonl') })
       }
       // One malformed lane row is left out; it does not empty the view (the main's own sub-agents are above).
-      const allLanes = this.sources.lanes().filter(l => l && typeof l.id === 'string' && typeof l.transcript === 'string'
+      const allLanes = this.sources.lanes(cutoff).filter(l => l && typeof l.id === 'string' && typeof l.transcript === 'string'
         && l.run && typeof l.run === 'object' && fileId(l.session_id) && isAbsolute(l.transcript)
         && l.transcript.endsWith('.jsonl'))
       const lanes = allLanes.filter(l => l.run.state === 'running' || Date.parse(l.run.at) >= cutoff)
