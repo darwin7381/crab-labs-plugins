@@ -12,7 +12,7 @@
 import { appendFileSync, existsSync, mkdirSync } from 'fs'
 import { fileLines } from './journal-files.ts'
 import { peerHistory } from './peer-history.ts'
-import { CompletedRows, matches, type Selection } from './lanes-completed.ts'
+import { CompletedRows, inViews, matches, type Selection } from './lanes-completed.ts'
 import { dirname } from 'path'
 
 export type RecKind = 'msg' | 'main' | 'event' | 'run' | 'wake'
@@ -184,8 +184,8 @@ export class Journal {
   pending(rec: Table, pred: (r: Row) => boolean = () => true): Row[] {
     return Array.from(this.active[rec].values()).filter(pred).sort((a, b) => a.n - b.n)
   }
-  *scan(rec: Table, selection?: Selection | 'unseen'): Generator<Row> {
-    const active = this.pending(rec, r => !selection || selection === 'unseen' || matches(r, selection))
+  *scan(rec: Table, selection?: Selection | 'unseen' | 'digest'): Generator<Row> {
+    const active = this.pending(rec, r => selection === 'digest' ? inViews(r) : !selection || selection === 'unseen' || matches(r, selection))
     let i = 0
     if (this.completed) for (const row of this.completed.scan(rec, selection)) {
       while (i < active.length && active[i]!.n < row.n) yield active[i++]!
@@ -237,9 +237,9 @@ export class Journal {
       return v
     }
   }
-  *unseenEvents() {
+  *unseenEvents(selection: 'unseen' | 'digest' = 'unseen') {
     const shown = this.shownVersion()
-    for (const e of this.scan('event', 'unseen')) {
+    for (const e of this.scan('event', selection)) {
       const seen = shown(e.id)
       if (!(e.stopped_delivery && seen) && e.version > Math.max(seen, Number(e.main_seen) || 0)) yield e
     }

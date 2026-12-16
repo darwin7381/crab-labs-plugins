@@ -27,6 +27,7 @@ import { COUNTDOWN_MAX_MINUTES, COUNTDOWN_TOOL, countdownEnabled, countdownJob, 
 import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
 import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
+import { inViews } from './lanes-completed.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -10548,8 +10549,8 @@ function digestInfo(mailbox?: MailboxView, wakes = main.handoffWakes()): { text:
   const versions: Record<string, number> = Object.create(null)
   let count = 0
   function* changed() {
-    for (const e of journal.unseenEvents()) {
-      if (!inViews(e) || events.obsOf(e).some(o => o.kind === 'main' && o.state === 'open' && canWait(o.attention) &&
+    for (const e of journal.unseenEvents('digest')) {
+      if (events.obsOf(e).some(o => o.kind === 'main' && o.state === 'open' && canWait(o.attention) &&
         (!o.item || journal.get('msg', o.item)?.state === 'queued'))) continue
       count++
       versions[e.id] = e.version
@@ -10609,11 +10610,6 @@ export function activityList(sinceArg: unknown, now = Date.now()): string {
 const laneLabelOf = (id: string): string => {
   const lane = laneSummary(id)
   return lane ? laneLabel(lane) : id === 'router' ? '分流器' : id
-}
-/** M3 (PL1): the views (digest, activity list, a thread's summary) show every event record the main did not handle itself. A record that rides on
- *  another is shown by its host: a gated message of a flood or hold episode (its head), an alert repeat that got no run of its own (its origin). */
-function inViews(e: Row): boolean {
-  return e.owner !== 'main' && !(e.episode && e.episode !== e.id) && !(e.repeat_of && !((e.obligations ?? []) as Ob[]).length)
 }
 /** one event, one line: who handled it, what happened, and where each obligation stands (M3). `whole`: the activity list shows the record's own text
  *  whole (002q, T1-R); the digest's line keeps its budget and ends at a clause (clipClause) */

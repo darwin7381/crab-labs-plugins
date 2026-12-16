@@ -6,6 +6,12 @@ import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
 import type { Row, Table } from './lanes-state.ts'
 
+/** M3 (PL1): the views (digest, activity list, a thread's summary) show every event record the main did not handle itself. A record that rides on
+ *  another is shown by its host: a gated message of a flood or hold episode (its head), an alert repeat that got no run of its own (its origin). */
+export function inViews(e: Row): boolean {
+  return e.owner !== 'main' && !(e.episode && e.episode !== e.id) && !(e.repeat_of && !((e.obligations ?? []) as Ob[]).length)
+}
+
 const tags = {
   waits: (r: Row) => r.waits?.length || r.batch,
   proposals: (r: Row) => r.proposals?.length,
@@ -121,7 +127,8 @@ function scratchIndex() {
       CREATE TABLE partial(rec TEXT, id TEXT, body TEXT, PRIMARY KEY(rec,id)) WITHOUT ROWID;
       CREATE TABLE finished(n INTEGER PRIMARY KEY, rec TEXT, id TEXT, event TEXT, prompt TEXT,
         thread TEXT, lane TEXT, ms INTEGER, version INTEGER, run_ts TEXT, run_id TEXT, body TEXT, UNIQUE(rec,id));
-      CREATE INDEX by_rec ON finished(rec,n,ms);
+      CREATE INDEX by_rec ON finished(rec,n);
+      CREATE INDEX by_time ON finished(rec,ms);
       CREATE INDEX by_event ON finished(rec,event,n);
       CREATE INDEX by_prompt ON finished(prompt,n);
       CREATE INDEX by_thread ON finished(thread,n);
@@ -133,6 +140,16 @@ function scratchIndex() {
       CREATE INDEX by_matter_row ON matters(n);
       CREATE TABLE shown(event TEXT, version INTEGER, n INTEGER, PRIMARY KEY(event,version,n)) WITHOUT ROWID;
       CREATE INDEX by_digest ON shown(n);
+      CREATE TABLE news(n INTEGER PRIMARY KEY, event TEXT UNIQUE, threshold INTEGER, visible INTEGER, pending INTEGER);
+      CREATE INDEX unseen ON news(n) WHERE pending=1;
+      CREATE INDEX digest_news ON news(n) WHERE pending=1 AND visible=1;
+      CREATE TRIGGER mark_shown AFTER INSERT ON shown BEGIN
+        UPDATE news SET pending=0 WHERE event=NEW.event AND threshold<=NEW.version;
+      END;
+      CREATE TRIGGER retract_shown AFTER DELETE ON shown BEGIN
+        UPDATE news SET pending=(threshold>COALESCE((SELECT max(version) FROM shown WHERE event=OLD.event),0))
+          WHERE event=OLD.event AND threshold<=OLD.version;
+      END;
     `)
     scratch.set(dir, new WeakRef(db))
     return { db, dir }
@@ -202,7 +219,10 @@ export class CompletedRows {
   }
 
   private replace(r: Row, body?: string) {
-    if (r.rec === 'event') this.db.query('DELETE FROM matters WHERE n=?').run(r.n)
+    if (r.rec === 'event') {
+      this.db.query('DELETE FROM matters WHERE n=?').run(r.n)
+      this.db.query('DELETE FROM news WHERE n=?').run(r.n)
+    }
     this.db.query('DELETE FROM tagged WHERE n=?').run(r.n)
     this.db.query('DELETE FROM shown WHERE n=?').run(r.n)
     if (body === undefined) {
@@ -216,6 +236,12 @@ export class CompletedRows {
     const tagRow = this.db.query('INSERT OR IGNORE INTO tagged VALUES(?,?)')
     for (const tag of keys) if (tags[tag](r)) tagRow.run(tag, r.n)
     for (const key of references(r)) tagRow.run(key, r.n)
+    // Only committed digests affect this projection. A change to either side
+    // (including an overlapping digest going back to queued) updates it.
+    if (r.rec === 'event' && r.version > (Number(r.main_seen) || 0)) {
+      const threshold = r.stopped_delivery ? 1 : r.version
+      this.db.query('INSERT INTO news VALUES(?,?,?,?,?)').run(r.n, r.id, threshold, +inViews(r), +(threshold > this.shown(r.id)))
+    }
     if (r.rec === 'event' && r.class !== 'joey' && Array.isArray(r.obligations)) {
       for (const o of r.obligations) if (o?.kind === 'joey' && o.state === 'met' && o.subject)
         this.db.query('INSERT OR IGNORE INTO matters VALUES(?,?,?)').run(o.subject, String(o.met_at ?? ''), r.n)
@@ -252,11 +278,11 @@ export class CompletedRows {
     if (hit) return JSON.parse(hit.body)
   }
 
-  *scan(rec: Table, selection?: Selection | 'unseen'): Generator<Row> {
+  *scan(rec: Table, selection?: Selection | 'unseen' | 'digest'): Generator<Row> {
     let where = 'rec=?'
     const args: (string | number)[] = [rec]
-    if (selection === 'unseen') {
-      where += ' AND NOT EXISTS (SELECT 1 FROM shown s WHERE s.event=finished.id AND s.version>=finished.version)'
+    if (selection === 'unseen' || selection === 'digest') {
+      where += ' AND n IN (SELECT n FROM news WHERE pending=1' + (selection === 'digest' ? ' AND visible=1' : '') + ')'
     } else if (selection === 'recent') {
       // Seek the oldest of the last 128 completions using by_rec, then
       // stream forward in creation order for the merge with pending rows.
@@ -266,7 +292,12 @@ export class CompletedRows {
       where += ' AND n IN (SELECT n FROM tagged WHERE tag=?)'
       args.push(typeof selection === 'string' ? selection : selection.reference)
     } else if (selection) {
-      if ('since' in selection) { where += ' AND ms>=?'; args.push(selection.since) }
+      if ('since' in selection) {
+        // Sort only matching rowids, not the JSON payloads. A time range
+        // ordered by n alone otherwise walks the entire by_rec index.
+        where += ' AND n IN (SELECT n FROM finished WHERE rec=? AND ms>=?)'
+        args.push(rec, selection.since)
+      }
       else if ('matter' in selection) {
         where += ' AND n=(SELECT n FROM matters WHERE subject=? ORDER BY met DESC,n DESC LIMIT 1)'
         args.push(selection.matter)

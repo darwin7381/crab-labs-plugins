@@ -233,3 +233,43 @@ test('notifications, receipts and peer quotes seek their own evidence, including
     expect(j.rows('event', undefined, { reference: 'peer-quote:["peer","42"]' })).toHaveLength(0)
   } finally { j.close() }
 })
+
+test('digest and time range skip old, hidden and already delivered events without losing creation order', () => {
+  let now = 1000
+  const j = new Journal(file(), () => now)
+  try {
+    const versions: Record<string, number> = {}
+    for (let i = 0; i < 1500; i++) {
+      j.write('event', 'old' + i, 'closed')
+      versions['old' + i] = 1
+      j.write('event', 'hidden' + i, 'closed', { owner: 'main' })
+    }
+    j.write('msg', 'digest', 'done', { kind: 'digest', events: versions })
+    now = 3000
+    j.write('event', 'active', 'open')
+    j.write('event', 'new', 'closed')
+    now = 4000
+    j.write('event', 'old1', 'closed')
+    const c = j['completed']!, db = c['db'], prepare = db.prepare.bind(db)
+    const plans: string[] = []
+    db.prepare = ((sql: string) => {
+      if (sql.startsWith('SELECT id,body')) {
+        const plan = prepare('EXPLAIN QUERY PLAN ' + sql)
+        try { plans.push(...plan.all().map((r: any) => r.detail)) } finally { plan.finalize() }
+      }
+      return prepare(sql)
+    }) as typeof db.prepare
+    const visible = () => [...j.unseenEvents('digest')].map(r => r.id)
+    expect(visible()).toEqual(['old1', 'active', 'new'])
+    expect(j.rows('event', undefined, { since: 3000 }).map(r => r.id)).toEqual(['old1', 'active', 'new'])
+    expect(plans.join(' ')).toContain('digest_news')
+    expect(plans.join(' ')).toContain('by_time')
+    expect(plans.join(' ')).not.toContain('SCAN finished')
+    j.write('msg', 'digest', 'done', { events: { ...versions, old1: 2, new: 1 } })
+    expect(visible()).toEqual(['active'])
+    j.write('event', 'hidden0', 'closed', { owner: 'lane' })
+    expect(visible()).toEqual(['hidden0', 'active'])
+    j.write('msg', 'digest', 'queued')
+    expect(visible()).toHaveLength(1503)
+  } finally { j.close() }
+})

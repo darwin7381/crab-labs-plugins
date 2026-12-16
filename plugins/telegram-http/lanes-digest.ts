@@ -117,10 +117,12 @@ const laneName = (l: string) => (l === 'router' ? '分流器' : l)
  *  (002e run: the 12:50 failure was reported as "04:55"). Zone: LANES_TZ (IANA name), label LANES_TZ_LABEL. */
 const TZ = process.env.LANES_TZ || 'Asia/Taipei'
 export const TZ_LABEL = process.env.LANES_TZ_LABEL || 'UTC+8'
+let localFormat: Intl.DateTimeFormat | undefined
 function localParts(ms: number): Record<string, string> {
   const o: Record<string, string> = {}
-  for (const x of new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(ms))) o[x.type] = x.value
+  localFormat ??= new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  for (const x of localFormat.formatToParts(new Date(ms))) o[x.type] = x.value
   return o
 }
 /** "MM-DD HH:MM" in the local zone. */
