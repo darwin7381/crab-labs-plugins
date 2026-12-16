@@ -336,6 +336,7 @@ export function createMain(E: MainEnv) {
     if (g) {
       cur = g.id
       lastEventAt.set(g.id, Date.now())
+      if (g.session_id) retireStaleTaskChecks(String(g.session_id))
       if (receiver && (g.item_restart || g.item_restart_retry || g.item_restart_at != null))
         setMain(g, g.state as MainPhase, { item_restart: null, item_restart_retry: null, item_restart_at: null })
       // A restart observes only records appended after this daemon started.
@@ -1047,10 +1048,14 @@ export function createMain(E: MainEnv) {
     if (!pending && !stuck?.undelivered) return
     const arrivals = new Set(ids)
     const reached = pending?.items.some(it => !it.delivered && arrivals.has(it.id))
-    const clear = !!stuck?.undelivered && !pending?.items.some(it => {
-      const row = J().get('msg', it.id)
-      return !it.delivered && !arrivals.has(it.id) && row?.state === 'queued' && owed(row)
-    })
+    const now = Date.now()
+    const stillWaiting = pending
+      ? pending.items.some(it => {
+          const row = J().get('msg', it.id)
+          return !it.delivered && !arrivals.has(it.id) && row?.state === 'queued' && owed(row)
+        })
+      : items(r => queuedForNotice(r, now) && !arrivals.has(r.id)).some(r => now - Date.parse(String(r.ts)) > MAIN_STUCK_MS)
+    const clear = !!stuck?.undelivered && !stillWaiting
     if (!clear && !reached) return
     recordUndelivered({
       ...(clear ? { undelivered_since: null } : {}),
@@ -1255,6 +1260,11 @@ export function createMain(E: MainEnv) {
     const rs = items(r => r.state === 'bound' && pred(r))
     for (const r of rs) closeItem(r, how)
     return rs
+  }
+  function retireStaleTaskChecks(activeSid: string): void {
+    for (const r of items(r => r.state === 'queued' && Array.isArray(r.task_checks) && !!r.target && r.target !== activeSid)) {
+      closeItem(r, { reason: 'session_ended', gen: null })
+    }
   }
   function closeItem(r: Row, how: Record<string, unknown>): void {
     J().write('msg', r.id, 'done', { reason: null, ...how })
@@ -1566,6 +1576,11 @@ export function createMain(E: MainEnv) {
     startCursor(g)
     setTurn(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null, interrupt_wake: null,
       ended_by: null })
+    const pending = pendingUndelivered()
+    if (pending && pending.items.every(it => it.reason === 'working' && !it.delivered)) {
+      stuck = null
+      recordUndelivered({ undelivered_notice: null, undelivered_since: null })
+    }
     const back = forPrompt(prompt, r => r.state === 'done' && r.gen === g.id)
     for (const r of back) { J().write('msg', r.id, 'bound', { reason: 'turn_continued' }); try { E.undone(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: undone hook ${r.id}: ${e}`) } }
     E.log('info', `lanes: main gen ${g.id}: turn ${prompt} went on after its Stop (another Stop hook held it); ${back.length} item(s) bound again`)
@@ -1930,6 +1945,7 @@ export function createMain(E: MainEnv) {
       undelivered_since: previous?.undelivered_since ?? null, undelivered_notice: previous?.undelivered_notice ?? null })
     if (registered) E.sessionRegistered?.(pid, sid, b.source ?? null, registered.session_started_at, before)
     cur = id
+    retireStaleTaskChecks(sid)
     registryGap = null
     // the alert's recovery; after a daemon start it is not known whether one is open (BTCC treats a clear with none open as nothing)
     if (registryAlertOpen !== false) { registryAlertOpen = false; try { E.registryAlert?.({ state: 'clear' }) } catch (e) { E.log('warn', `lanes: registry alert: ${e}`) } }
@@ -2094,7 +2110,8 @@ export function createMain(E: MainEnv) {
       await interruptWake(g, now, held)
       return
     }
-    const canReport = !held && (!g || ((g.state === 'idle' || g.state === 'starting') && !items(r => r.state === 'offered' && r.gen === g.id).length))
+    const transientBusy = !!g && g.state === 'idle' && (m === 'busy' || m === 'stuck') && now - (lastEventAt.get(g.id) ?? now) <= MAIN_STUCK_MS
+    const canReport = !held && !transientBusy && (!g || ((g.state === 'idle' || g.state === 'starting') && !items(r => r.state === 'offered' && r.gen === g.id).length))
     flushUndelivered(now, g, m, canReport)
     const pending = pendingUndelivered()
     // 002w (E, gaps 4, 11): owed items queued past MAIN_STUCK_MS that nobody could take: no live gen, or a live gen that is neither in a turn (it would
