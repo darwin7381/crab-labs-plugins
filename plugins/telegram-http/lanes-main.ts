@@ -1048,14 +1048,15 @@ export function createMain(E: MainEnv) {
     if (!pending && !stuck?.undelivered) return
     const arrivals = new Set(ids)
     const reached = pending?.items.some(it => !it.delivered && arrivals.has(it.id))
-    const now = Date.now()
-    const stillWaiting = pending
-      ? pending.items.some(it => {
-          const row = J().get('msg', it.id)
-          return !it.delivered && !arrivals.has(it.id) && row?.state === 'queued' && owed(row)
-        })
-      : items(r => queuedForNotice(r, now) && !arrivals.has(r.id)).some(r => now - Date.parse(String(r.ts)) > MAIN_STUCK_MS)
-    const clear = !!stuck?.undelivered && !stillWaiting
+    // 12-16 (sandwich-master, mesh 44667): with the notice already flushed (pending undefined), an item reserved for another session still
+    // queued would raise the alarm again at the next tick: "主線接到訊息了" ↔ "有 N 件排著" ping-pong. Such an item keeps the alarm; an ordinary
+    // owed item waiting does not (002w E gap 11: the first delivery after nobody was there clears it)
+    const sid = currentGen()?.session_id
+    const reserved = !pending && items(r => queuedForNotice(r, Date.now()) && !!r.target && r.target !== sid && !arrivals.has(r.id)).length > 0
+    const clear = !!stuck?.undelivered && !reserved && !pending?.items.some(it => {
+      const row = J().get('msg', it.id)
+      return !it.delivered && !arrivals.has(it.id) && row?.state === 'queued' && owed(row)
+    })
     if (!clear && !reached) return
     recordUndelivered({
       ...(clear ? { undelivered_since: null } : {}),
