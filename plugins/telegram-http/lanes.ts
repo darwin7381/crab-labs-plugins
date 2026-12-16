@@ -9572,7 +9572,7 @@ type RunReceipt = { e: Row; o: Ob }
 
 function runReceipts(run: string): RunReceipt[] {
   const held: RunReceipt[] = []
-  for (const e of journal.scan('event', 'receipts')) for (const o of events.obsOf(e)) {
+  for (const e of journal.scan('event', { reference: 'receipt:' + run })) for (const o of events.obsOf(e)) {
     if (o.kind === 'receipt' && String(o.run_id) === run) held.push({ e, o })
   }
   return held
@@ -9646,7 +9646,7 @@ async function meetReceipt(evId: string, runId: string, outcome: string, via: st
 /** 1.41.1: a scheduler run is completed once, whichever event carries it: the run's receipt still owed on another event (open, or handed to the main) is met
  *  with it (a run and its stall-nudge, a receipt restored at boot) */
 function settleRunReceipts(runId: string, by: string): void {
-  for (const e of journal.rows('event', r => r.id !== by && ((r.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === runId && (o.state === 'open' || o.state === 'handed')), 'receipts'))
+  for (const e of journal.rows('event', r => r.id !== by && ((r.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === runId && (o.state === 'open' || o.state === 'handed')), { reference: 'receipt:' + runId }))
     events.set(e.id, o => o.kind === 'receipt' && String(o.run_id) === runId && (o.state === 'open' || o.state === 'handed'), { state: 'met', by: `completed by ${by}`, met_at: nowIso() })
 }
 /** 1.38.2 (Chiron mail #11023, item 1; run 6916, 11-24 01:01Z): the matter was handed to the main (handoff_main, decide_later, the exit rule): the run's
@@ -9773,7 +9773,7 @@ function noteBlocked(tok: RunTok): void {
 }
 /** scheduler run `run` has its receipt met or being sent (on any event): a receipt filed again is refused as a repeat, not for what was refused */
 function receiptFiled(run: string): boolean {
-  return !!journal?.rows('event', e => ((e.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === run && (o.state === 'met' || o.state === 'requested')), 'receipts').length
+  return !!journal?.rows('event', e => ((e.obligations ?? []) as Ob[]).some(o => o.kind === 'receipt' && String(o.run_id) === run && (o.state === 'met' || o.state === 'requested')), { reference: 'receipt:' + run }).length
 }
 /** 002w (D, gap 17): a tool call of the main went through (PostToolUse): a ./bin/btcc-receipt complete N in it completed scheduler run N, so the receipt the
  *  main owes for N (handed to it) is met, through the same transition as a lane's (meetReceipt).
@@ -10777,7 +10777,7 @@ export function peerThread(peer: string, sendThread?: string | null, replyTo?: s
   if (rt) {
     const inb = S?.inbound?.[rt]
     if (inb?.thread) return { thread: inb.thread, from: 'reply_to' }
-    const pr = peerObs(p).find(x => (x.o.req === rt || x.o.sent === rt) && x.e.thread)
+    const pr = peerObs(p, rt).find(x => (x.o.req === rt || x.o.sent === rt) && x.e.thread)
     if (pr) return { thread: pr.e.thread, from: 'reply_to-promise' }
     const out = S?.outbound?.[rt]
     if (out?.thread) return { thread: out.thread, from: 'reply_to-outbound' }
@@ -10797,9 +10797,10 @@ export function peerThread(peer: string, sendThread?: string | null, replyTo?: s
   return th ? { thread: th.id, from: 'peer-thread' } : { thread: null, from: 'none' }
 }
 /** the answers the main owes peer `p` (M3), oldest first */
-function peerObs(p: string): Array<{ e: Row; o: Ob }> {
+function peerObs(p: string, quote?: string): Array<{ e: Row; o: Ob }> {
   const out: Array<{ e: Row; o: Ob }> = []
-  for (const e of journal?.scan('event') ?? []) for (const o of (e.obligations ?? []) as Ob[]) if (o.kind === 'peer' && o.owner === 'main' && o.to === p) out.push({ e, o })
+  const reference = quote ? 'peer-quote:' + JSON.stringify([p, quote]) : 'open-peer:' + p
+  for (const e of journal?.scan('event', { reference }) ?? []) for (const o of (e.obligations ?? []) as Ob[]) if (o.kind === 'peer' && o.owner === 'main' && o.to === p) out.push({ e, o })
   return out
 }
 function logMainCommitment(rec: Record<string, unknown>): void {

@@ -10,6 +10,7 @@ const tags = {
   waits: (r: Row) => r.waits?.length || r.batch,
   proposals: (r: Row) => r.proposals?.length,
   cutReplies: (r: Row) => r.reason === 'answered_before_cut' || r.state !== 'done' && r.handled_by,
+  wall: (r: Row) => r.wall_since,
   wakes: (r: Row) => r.handoff_wakes?.length,
   cards: (r: Row) => r.cards?.length,
   boundary: (r: Row) => r.boundary_card,
@@ -25,6 +26,13 @@ function* references(r: Row): Generator<string> {
     if (Array.isArray(r.onsen_items)) for (const ref of r.onsen_items) if (ref?.onsen_item_id) yield 'item:' + ref.onsen_item_id
     if (Array.isArray(r.task_checks)) for (const check of r.task_checks) yield 'check:' + JSON.stringify(check)
   } else if (r.rec === 'event') {
+    if (Array.isArray(r.obligations)) for (const o of r.obligations) {
+      if (o?.kind === 'receipt') yield 'receipt:' + o.run_id
+      if (o?.kind === 'peer' && o.owner === 'main' && r.thread) {
+        if (o.state === 'open') yield 'open-peer:' + o.to
+        for (const ref of [o.req, o.sent]) if (ref) yield 'peer-quote:' + JSON.stringify([o.to, ref])
+      }
+    }
     if (r.decision_mail_id != null) yield 'decision:' + r.decision_mail_id
     if (r.btcc_msg_id != null) yield 'btcc:' + r.btcc_msg_id
     if (Array.isArray(r.onsen_items)) for (const ref of r.onsen_items) if (ref?.onsen_item_id) yield 'event-item:' + ref.onsen_item_id
@@ -34,10 +42,12 @@ function* references(r: Row): Generator<string> {
     for (const entries of [r.extra, r.steered]) if (Array.isArray(entries)) for (const ev of entries) if (ev?.id) yield 'run:' + ev.id
   }
 }
-export type Selection = 'recent' | keyof typeof tags | { reference: string } | { event: string } | { prompt: string } | { since: number } | { thread: string } | { lane: string }
+export type Selection = 'recent' | keyof typeof tags | { matter: string } | { reference: string } | { event: string } | { prompt: string } | { since: number } | { thread: string } | { lane: string }
 export function matches(r: Row, selection: Selection): boolean {
   if (selection === 'recent') return true // All active rows remain visible.
   if (typeof selection === 'string') return !!tags[selection](r)
+  if ('matter' in selection) return r.class !== 'joey' && r.obligations?.some((o: any) =>
+    o.kind === 'joey' && o.state === 'met' && o.subject === selection.matter)
   if ('reference' in selection) {
     for (const key of references(r)) if (key === selection.reference) return true
     return false
@@ -119,6 +129,8 @@ function scratchIndex() {
       CREATE INDEX last_run ON finished(lane,run_ts DESC,n DESC,run_id) WHERE run_ts IS NOT NULL;
       CREATE TABLE tagged(tag TEXT, n INTEGER, PRIMARY KEY(tag,n)) WITHOUT ROWID;
       CREATE INDEX by_row ON tagged(n);
+      CREATE TABLE matters(subject TEXT, met TEXT, n INTEGER, PRIMARY KEY(subject,met,n)) WITHOUT ROWID;
+      CREATE INDEX by_matter_row ON matters(n);
       CREATE TABLE shown(event TEXT, version INTEGER, n INTEGER, PRIMARY KEY(event,version,n)) WITHOUT ROWID;
       CREATE INDEX by_digest ON shown(n);
     `)
@@ -190,6 +202,7 @@ export class CompletedRows {
   }
 
   private replace(r: Row, body?: string) {
+    if (r.rec === 'event') this.db.query('DELETE FROM matters WHERE n=?').run(r.n)
     this.db.query('DELETE FROM tagged WHERE n=?').run(r.n)
     this.db.query('DELETE FROM shown WHERE n=?').run(r.n)
     if (body === undefined) {
@@ -203,6 +216,10 @@ export class CompletedRows {
     const tagRow = this.db.query('INSERT OR IGNORE INTO tagged VALUES(?,?)')
     for (const tag of keys) if (tags[tag](r)) tagRow.run(tag, r.n)
     for (const key of references(r)) tagRow.run(key, r.n)
+    if (r.rec === 'event' && r.class !== 'joey' && Array.isArray(r.obligations)) {
+      for (const o of r.obligations) if (o?.kind === 'joey' && o.state === 'met' && o.subject)
+        this.db.query('INSERT OR IGNORE INTO matters VALUES(?,?,?)').run(o.subject, String(o.met_at ?? ''), r.n)
+    }
     if (r.rec === 'msg' && r.kind === 'digest') {
       for (const [id, v] of Object.entries(r.events ?? {}))
         this.db.query('INSERT INTO shown VALUES(?,?,?)').run(id, Number(v) || 0, r.n)
@@ -250,6 +267,10 @@ export class CompletedRows {
       args.push(typeof selection === 'string' ? selection : selection.reference)
     } else if (selection) {
       if ('since' in selection) { where += ' AND ms>=?'; args.push(selection.since) }
+      else if ('matter' in selection) {
+        where += ' AND n=(SELECT n FROM matters WHERE subject=? ORDER BY met DESC,n DESC LIMIT 1)'
+        args.push(selection.matter)
+      }
       else if ('event' in selection) { where += ' AND event=?'; args.push(selection.event) }
       else if ('prompt' in selection) { where += ' AND prompt=?'; args.push(selection.prompt) }
       else if ('thread' in selection) { where += ' AND thread=?'; args.push(selection.thread) }

@@ -1911,7 +1911,7 @@ export function createMain(E: MainEnv) {
     if (b.source === 'clear') work.delete(id)                               // 002w (B, 24a): the new session never saw that work
     // 002w (E, gap 13): the main's wall is an episode of the AGENT: a gen that ended walled hands its open episode to this one, whose first final Stop
     // ends it with the one wall-down notice (2a936a7: the episode ended with the gen, and Joey heard main-wall-up and never the recovery)
-    const ended = J().rows('main', r => r.state === 'gone' && !!r.wall_since && r.id !== id)
+    const ended = J().rows('main', r => r.state === 'gone' && !!r.wall_since && r.id !== id, 'wall')
     const since = ended.map(r => String(r.wall_since)).sort()[0]
     const refusal = takingItems() && ended.filter(r => r.wall_refused_at).sort((a, b) => b.wall_refused_at - a.wall_refused_at)[0]
     const carry = since ? { wall_since: since, wall_menu: ended.map(r => r.wall_menu).filter(Boolean).pop() ?? null } : {}

@@ -206,3 +206,30 @@ test('child observations read bodies only for recent exits and refresh only chan
     expect(j['runHeads'].size).toBe(1)
   } finally { j.close() }
 })
+
+test('notifications, receipts and peer quotes seek their own evidence, including after reopen', () => {
+  const j = new Journal(file())
+  try {
+    const line = { kind: 'joey', state: 'met', subject: 'key', met_at: '2026-01-01' }
+    for (let i = 0; i < 2000; i++) j.write('event', String(i), 'closed', { thread: 't', obligations: [
+      line, { kind: 'receipt', run_id: String(i), state: 'met' },
+      { kind: 'peer', owner: 'main', state: 'met', to: 'peer', req: String(i) },
+    ] })
+    j.write('event', 'older', 'closed', { obligations: [{ ...line, met_at: '2025-01-01' }] })
+    j.write('event', 'ignored', 'closed', { class: 'joey', obligations: [line] })
+    const latest = () => j.rows('event', undefined, { matter: 'key' }).map(r => r.id)
+    expect(latest()).toEqual(['1999'])
+    const c = j['completed']!, scan = c.scan.bind(c)
+    let decoded = 0
+    c.scan = function* (...args) { for (const r of scan(...args)) { decoded++; yield r } }
+    expect(createEvents(j).receiptMet('42')?.id).toBe('42')
+    expect(j.rows('event', undefined, { reference: 'peer-quote:["peer","42"]' }).map(r => r.id)).toEqual(['42'])
+    expect(j.rows('event', undefined, { reference: 'open-peer:peer' })).toHaveLength(0)
+    expect(decoded).toBe(2)
+    j.write('event', '1999', 'open', { obligations: [] })
+    expect(latest()).toEqual(['1998'])
+    j.write('event', '42', 'closed', { obligations: null })
+    expect(createEvents(j).receiptMet('42')).toBeUndefined()
+    expect(j.rows('event', undefined, { reference: 'peer-quote:["peer","42"]' })).toHaveLength(0)
+  } finally { j.close() }
+})

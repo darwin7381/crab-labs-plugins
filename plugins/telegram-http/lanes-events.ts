@@ -79,12 +79,12 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
   const get = (id: string): Row | undefined => J.get('event', id)
   const obsOf = (e: Row | undefined): Ob[] => (e?.obligations ?? []).map((o: Ob) => ({ ...o }))
   /** a receipt obligation is one per scheduler run, whichever event carries it (met, or being delivered) */
-  const receiptMet = (run: string): Row | undefined => J.rows('event', e => (e.obligations ?? []).some((o: Ob) => o.kind === 'receipt' && o.run_id === run && (o.state === 'met' || o.state === 'requested')), 'receipts')[0]
+  const receiptMet = (run: string): Row | undefined => J.rows('event', e => (e.obligations ?? []).some((o: Ob) => o.kind === 'receipt' && o.run_id === run && (o.state === 'met' || o.state === 'requested')), { reference: 'receipt:' + run })[0]
 
   /** 002q (B08): the last Joey line met about a matter, in any event (a fold over the event records: no table of its own) */
   function lastOnMatter(subject: string): { e: Row; o: Ob } | undefined {
     let best: { e: Row; o: Ob } | undefined
-    for (const e of J.scan('event')) if (e.class !== 'joey') for (const o of (e.obligations ?? []) as Ob[])
+    for (const e of J.scan('event', { matter: subject })) if (e.class !== 'joey') for (const o of (e.obligations ?? []) as Ob[])
       if (o.kind === 'joey' && o.state === 'met' && o.subject === subject && (!best || String(o.met_at ?? '') >= String(best.o.met_at ?? ''))) best = { e, o }
     return best
   }
@@ -104,7 +104,10 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
     const was = get(id)
     if (was) return was
     const obs: Ob[] = f.obligations.map(o => ({ state: 'open', ...o, id: obId(o.kind) }) as Ob)
-    for (const o of obs) if (o.kind === 'receipt' && o.run_id && receiptMet(o.run_id)) { o.state = 'met'; o.by = `already completed by ${receiptMet(o.run_id)!.id}` }
+    for (const o of obs) if (o.kind === 'receipt' && o.run_id) {
+      const prior = receiptMet(o.run_id)
+      if (prior) { o.state = 'met'; o.by = `already completed by ${prior.id}` }
+    }
     return write({ id }, obs, { ...(f.fields ?? {}), class: f.class, owner: f.owner, outcome: 'normal', thread: f.thread ?? null, lane: f.lane ?? null, from: f.from ?? null, text: (f.text ?? '').slice(0, 300) })
   }
   /** what an event still owes from its lane (the stop hook's question, and the exit rule's) */
