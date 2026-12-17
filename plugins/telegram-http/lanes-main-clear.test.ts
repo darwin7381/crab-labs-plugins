@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, setSystemTime, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { createMain, type MainEnv } from './lanes-main.ts'
 import { WatchStarts } from './watch-starts.ts'
 import { Journal } from './lanes-state.ts'
+
+afterEach(() => setSystemTime())
 
 const mailbox = '〔信箱有 6 件等你決定〕'
 function bench() {
@@ -90,10 +92,12 @@ test('person /clear: no channel push for 60 s, then the same person releases the
   const other = add('joey', '另一位使用者')
   const now = Date.now()
   for (let s = 0; s <= 60; s += 5) {
+    setSystemTime(now + s * 1000)
     m.streamOpened(pid)
-    await m.tick(now + s * 1000)
+    await m.tick()
     expect(sent).toHaveLength(0)
   }
+  expect(journal.get('msg', held)?.reason).toBe('interrupted')
   expect(new WatchStarts(dir).quiet).toBe(true)
   expect(starts.personArrived('other', '90049')).toBe(false)
   expect(starts.personArrived('joey', '90048')).toBe(false)
@@ -114,6 +118,22 @@ test('person /clear: no channel push for 60 s, then the same person releases the
   expect(more).toContain('另一位使用者')
   expect(more).toContain('同事轉交')
   expect(more).toContain(mailbox)
+})
+
+test('person /clear: a failed command does not pause delivery and a late registration does not pause it twice', async () => {
+  const { starts, pid, m, clear, add, sent } = bench()
+  const old = m.currentGen()!.session_id
+  starts.request(pid, old, 'joey', Date.now(), '101')?.()
+  expect(starts.quiet).toBe(false)
+  starts.request(pid, old, 'joey', Date.now(), '102')
+  starts.confirmed()
+  expect(starts.quiet).toBe(true)
+  expect(starts.personArrived('joey', '103')).toBe(true)
+  add('joey', '下一則')
+  await Bun.sleep(0)
+  await clear()
+  await Bun.sleep(0)
+  expect(sent[0].content).toBe('下一則')
 })
 
 test('a member control /clear has no person to wait for', async () => {

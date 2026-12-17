@@ -850,7 +850,7 @@ async function connectorCommand(text: string, chat: string, ref: string, userId:
       const by = sender || (userId ? 'tg:' + userId : null)
       if ((isControlEnabled() || mainModelCommand) && await handleControlSlash(t, String(HTTP_PORT), reply, {
         ...hooks, ...connectorClearHooks(chat, ref, userId ? `tg:${userId}` : name, here, atIso),
-        ...(cmd === '/clear' && by ? { beforeClear: (pid: number, sid: string) => watchStarts.request(pid, sid, by) } : {}),
+        ...(cmd === '/clear' && by ? { beforeClear: (pid: number, sid: string) => watchStarts.request(pid, sid, by, Date.now(), commandId) } : {}),
         ...(item && commandId ? { command: { from: item.from, message_id: commandId } } : {}),
       })) return true
       if (isRoamerEnabled() && await handleRoamerSlash(t, reply, hooks) !== false) return true
@@ -1084,6 +1084,7 @@ function connectorClearHooks(chat: string, clearMsgId: string, by: string, here?
   const at = atIso && Number.isFinite(Date.parse(atIso)) ? new Date(atIso).toISOString() : new Date().toISOString()
   return {
     afterClear: async okText => {
+      watchStarts.confirmed()
       registry.confirmedClear(streams.modelPeers(streamLive))
       const said = `${okText}。它還查得到之前的對話。`
       const alone = async (why: string): Promise<true> => {                // no Action: the sentence as its own message (the default stands)
@@ -1693,7 +1694,7 @@ async function replayPendingFromDisk(server: Server): Promise<number> {
 }
 async function pushReady(server: Server, notif: { method: string; params: unknown }, beforeWrite?: () => void): Promise<boolean> {
   const sid = serverSessionId.get(server)
-  if (!sid || !sseReady(sid)) return false
+  if (!sid || !sseReady(sid) || watchStarts.quiet) return false
   beforeWrite?.()
   await server.notification(notif as Parameters<Server['notification']>[0])
   return true
@@ -4272,6 +4273,7 @@ function stampDid(notif: { method: string; params: unknown }): void {
   } catch {}
 }
 function broadcastNotification(notif: { method: string; params: unknown }): void {
+  if (watchStarts.quiet) { persistInbound(notif); return }
   if (Lanes.LANES_ON) stampDid(notif)      // lanes-golive: lanes only; lanes off, the <channel> tag carries exactly the fleet's meta
   if (activeServers.size === 0) {
     log('warn', `no active session — persisting to inbox/pending: ${notif.method}`)
@@ -4709,7 +4711,10 @@ let localWatchRecord: WatchRecord | null = null
 let refreshStandalone: (() => void) | undefined
 function watchHook(b: any): void {
   const g = Lanes.mainGenRow()
-  if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) watchHistory.hook(g.session_id, b, Date.now())
+  if (g && !b.sub && Number(b.pid) === Number(g.pid) && b.session_id === g.session_id) {
+    if (b.event === 'SessionEnd' && b.reason === 'clear') watchStarts.confirmed()
+    watchHistory.hook(g.session_id, b, Date.now())
+  }
 }
 function updateWatchVerdict(r: WatchRecord, f: RecordFacts): void {
   watchWork.publish(r.observation, liveSetting('ONSEN_WORK'), ONSEN_AGENT, watchAccepts.has('work'))
@@ -4843,7 +4848,7 @@ if (Lanes.LANES_ON) {
     openWorkStop,
     watchLine: () => watchTool.sessionLine(),
     modelRefused: sid => !!watchWork.mainRefusal(sid),
-    restartNote, sessionRegistered,
+    restartNote, sessionRegistered, clearQuiet: () => watchStarts.quiet,
     crawlHint: command => crawlHints.afterBash(command, () => Object.keys(loadInboxRegistry())),
     ...(onsen && MAIL_ONSEN ? {
       peekMail: (id: number) => peekOwnMail(id, agent, path => onsen.request('GET', path)),
@@ -5536,6 +5541,7 @@ async function personArrived(it: { peer_message_id?: string | null; sender?: str
   if (personBusy.has(own) || (!edit && personBusy.has(key))) return { code: 409, json: { busy: true } }
   const busy = edit ? [own] : [own, key]
   for (const b of busy) personBusy.add(b)
+  let released = false
   try {
     const sender = it.item?.from ?? it.sender ?? p.from
     const senderKind = it.item?.kind === 'message' ? it.item.from_kind : p.from_kind ?? (sender ? await dmNames.kindOf(sender) : null)
@@ -5558,6 +5564,11 @@ async function personArrived(it: { peer_message_id?: string | null; sender?: str
       return { code: 200, json: { delivered: true } }
     }
     log('info', `onsen inbound: person_message ${p.message_id} (${shown}) received from the inbox`)
+    // A taken message returned after a cut can revisit intake. Only a new message
+    // from the person who cleared can release the queue, never the replay.
+    if (watchStarts.quiet && !author && !inboundStore.isDone(key) && (!it.item || personMessage(it.item)) && telegramCommand(String(p.text ?? ''))?.name !== '/clear') {
+      released = watchStarts.personArrived(sender || (c.user_id ? 'tg:' + c.user_id : ''), String(p.message_id))
+    }
     // WO-197 segment 2 (CONTRACT §7d 「指令」; sonn's ruling 7): a connector runs a person's slash command itself (the bridge's kind command, or a page
     // message whose text is one), with today's handler; one it does not know goes on as a message
     const thread = CONNECTOR ? await connectorThreadOf(p, c, chat) : undefined
@@ -5609,7 +5620,14 @@ async function personArrived(it: { peer_message_id?: string | null; sender?: str
     if (!await finishInbound(f, 'onsen', undefined, [key, own])) inboundStore.finish([key, own])
     log('info', `onsen inbound: ${shown} handed to the ${Lanes.LANES_ON ? 'router' : 'session(s)'}`)
     return { code: 200, json: { delivered: true } }
-  } finally { for (const b of busy) personBusy.delete(b) }
+  } finally {
+    for (const b of busy) personBusy.delete(b)
+    // A command or a message routed to a lane may not itself enqueue a main item.
+    if (released) {
+      if (Lanes.LANES_ON) Lanes.resumeAfterClear()
+      else void drainPendingIfLive()
+    }
+  }
 }
 /** WO-194: a Telegram message's facts from its person_message alone (the arrival's were not kept): the restoration table of the ticket. What Onsen does
  *  not carry is missing (reply_to_user_id, forward_origin and forward_from_id, attachment_origin, a voice note's caption) and the sender's name is
@@ -6509,6 +6527,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
             log('info', `flushing ${queued.length} mem-queued notif(s) for session ${sessionId}`)
             for (const notif of queued) {
               try {
+                if (watchStarts.quiet) { persistInbound(notif); continue }
                 await boundServer.notification(notif as Parameters<Server['notification']>[0])
                 recordDelivery(notif)
               } catch (err) {

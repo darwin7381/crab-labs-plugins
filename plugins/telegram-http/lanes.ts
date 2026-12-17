@@ -190,6 +190,7 @@ export interface LanesDeps {
   watchLine?: MainEnv['watchLine']
   modelRefused?: MainEnv['modelRefused']
   sessionRegistered?: MainEnv['sessionRegistered']
+  clearQuiet?: MainEnv['clearQuiet']
   restartNote?: MainEnv['restartNote']
   crawlHint?: MainEnv['crawlHint']
   openWorkStop?: MainEnv['openWorkStop']
@@ -494,7 +495,7 @@ function mainEnv() {
       if (handled) ledger({ lane: 'router', kind: 'notify', text: `[ledger] ${menuSentence(m)}`, refs: { tier: 'ledger', tier_rule: 'main-menu+handled' } })
       return { text: menuSentence(m), asks: !handled }
     },
-    context: mainContext, modelRefused: D.modelRefused, sessionRegistered: D.sessionRegistered, watchLine: D.watchLine, restartNote: D.restartNote, crawlHint: D.crawlHint,
+    context: mainContext, modelRefused: D.modelRefused, sessionRegistered: D.sessionRegistered, clearQuiet: D.clearQuiet, watchLine: D.watchLine, restartNote: D.restartNote, crawlHint: D.crawlHint,
     // PL7 (M4): an item is owed to the main (offered, pulled, wakes) only while its event carries an open main obligation
     owed: itemOwed,
     // 002q (M3), 002w (B, gap 9): the main's Stop check: of these events, what the main still owes on each (events.mainObs: a Joey line, a peer's answer, a
@@ -764,6 +765,7 @@ export function mainTranscriptFile(dir: string): string | null {
 export function markDeliberateRestart(command?: import('./lanes-main.ts').StopCommand, signalOnly = false): void { main?.markEnd('asked', command, signalOnly) }
 /** WO-215 (3): the daemon is switching the main's session for a person (/resume): hold M1's offers for up to `ms` (0 = release now) */
 export function holdMainOffers(ms: number): void { main?.holdOffers(ms) }
+export function resumeAfterClear(): void { void main?.pump('own') }
 
 // 002y (X-5; the fleet is mostly macOS): every process fact lanes reads comes from ONE platform layer, a function per fact (lanes-proc.ts). Through
 // 002x they were Linux /proc reads here (/proc/net/tcp + /proc/<pid>/fd for a socket's process, stat, cmdline, exe): on a Mac no MCP session was ever

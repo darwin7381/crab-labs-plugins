@@ -107,6 +107,7 @@ export type MainEnv = {
   registry?: Pick<Registry, 'mainForAdoption' | 'backgroundAgents'>
   watchLine?: () => Promise<string>
   modelRefused?: (sessionId: string) => boolean
+  clearQuiet?: () => boolean
   sessionRegistered?: (pid: number, sid: string, source: string | null, at: string, before?: string) => void
   restartNote?: (pid: number, sid: string) => string
   crawlHint?: (command: unknown) => string
@@ -879,7 +880,9 @@ export function createMain(E: MainEnv) {
     if (g.item_restart) return
     // Joey TG 9392: the one-probe-a-minute pace is for programs' items; a person's own message waiting (personNow) opens the offer at once
     const own = () => items(r => r.state === 'queued' && personNow(r, g)).length > 0
-    const mayOffer = () => (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
+    // Keep the queue intact during a person's /clear. Recheck after asynchronous
+    // lookups too, since the session can switch while an offer is being assembled.
+    const mayOffer = () => !E.clearQuiet?.() && (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
     if (!mayOffer()) return
     const session = g.session_id
     const version = deliveryVersion(g)
@@ -929,6 +932,7 @@ export function createMain(E: MainEnv) {
       // A hand-back belongs to the take connector's main stream, including queued rows
       // from an older journal. Keep via as the message source when rendering a hook delivery.
       const via: Via = handback(it) ? 'tg' : it.via
+      if (E.clearQuiet?.()) return
       if (it.state !== 'queued' || down.has(via)) continue
       // Interrupted and batched items ride the lead, along with every refusal released by this clear.
       const peers = callSenders(it.onsen_items ?? [])
@@ -959,7 +963,7 @@ export function createMain(E: MainEnv) {
         if (via === 'tg' && !E.streamOpen(Number(g.pid))) continue
         // An outstanding grant for a fresh person's message is valid on either side of a keeper clear.
         // Returning it here would prevent another take until the next session event.
-        const ready = () => (stillReady() || (wall.active && personNow(it, g) && currentGen() === g
+        const ready = () => (stillReady() || (!E.clearQuiet?.() && wall.active && personNow(it, g) && currentGen() === g
           && deliveryVersion(g) === version && wallDelivery(g).probe)) && (!it.task_checks || eligible(it))
         if (it.onsen_items && group.some(r => r !== it && r.onsen_items)) {
           // Onsen counts an Item handed back untaken (not_taken) as a failure and parks it at three. A rider is taken only once its
@@ -1088,7 +1092,7 @@ export function createMain(E: MainEnv) {
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
    *  fetched for it (pullable() first said there is something to pull) */
-  const queuedForPull = (r: Row, g: Row, closing = false): boolean => r.state === 'queued' &&
+  const queuedForPull = (r: Row, g: Row, closing = false): boolean => !E.clearQuiet?.() && r.state === 'queued' &&
     (alarm?.state === 'queued' ? !heldForCountdown(r) : closing || !waitForStop(r.attention)) &&
     !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
   const pullable = (g: Row, closing = false): boolean => items(r => queuedForPull(r, g, closing)).length > 0
@@ -2221,7 +2225,7 @@ export function createMain(E: MainEnv) {
    *  prompt hook determines whether the turn is new. A take member gets it too (its held Items keep their claims until a distinct prompt);
    *  Onsen tells Joey for a take member (tellJoey). */
   async function interruptWake(g: Row | null, now: number, held: boolean): Promise<void> {
-    if (g?.state === 'idle' && g.interrupted_prompt && !held && canTake(g, now) && !offering && !g.interrupt_wake
+    if (!E.clearQuiet?.() && g?.state === 'idle' && g.interrupted_prompt && !held && canTake(g, now) && !offering && !g.interrupt_wake
         && now - Math.max(g.interrupted_at, takeSince?.at ?? 0) > MAIN_STUCK_MS
         && !items(r => r.gen === g.id && r.state === 'offered').length) {
       checkTranscript()

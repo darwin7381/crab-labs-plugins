@@ -1373,7 +1373,7 @@ async function runMainControlNow(control: MainModelControl, command: string, tmu
     let cancelClear: (() => void) | undefined
     const result = await control.command(command, sendNotice, (main, willType) => {
       if (hooks?.member && !hooks.member.current(main.pid, main.sessionId)) throw new Error('主線或回合已變動')
-      if (command === '/clear' && willType) cancelClear = hooks?.beforeClear?.(main.pid, main.sessionId)
+      if (command === '/clear' && (willType || !hooks?.member)) cancelClear = hooks?.beforeClear?.(main.pid, main.sessionId)
       if (command === '/clear' && hooks?.command) markDeliberateRestart(hooks.command, true)
       // A retried /effort types again: keep the snapshot from before the first attempt.
       if (command.startsWith('/effort ') && isModelScopeSession() && !effort) effort = readGlobalEffortSnapshot()
