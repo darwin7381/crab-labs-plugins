@@ -53,3 +53,31 @@ test('only the sender can use a waiting button, even when both people are paired
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('/clear: the confirmation and the fresh pin reach Telegram inside the normal five-second edit interval', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clear-pin-')), chat = '1828', token = '123:fixture'
+  const tg = new FakeTelegram(), onsen = new FakeOnsen(), state = new StateStore(dir)
+  writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: [chat], groups: {}, pending: {} }))
+  const bot = tg.addBot(token, 'fixture_bot'), log = () => {}
+  const client = new OnsenClient(onsen.base, '')
+  onsen.creds.set('test', 'telegram-bridge-test')
+  client.token = () => 'test'
+  const agent = new Agent('fixture', dir, 'test', { token, mtime: 1 }, { bridgeDir: dir, tgOptions: { apiRoot: tg.root }, log })
+  const drawer = new Drawer({ onsen: client, state, log, agentOf: () => agent, useRich: false })
+  const observe = (activity: string) => agent.observe(chat, { presence: 'online', main_session_id: 'main',
+    sessions: [{ id: 'main', kind: 'main', activity, blockers: [], activity_since: new Date().toISOString() }] })
+  try {
+    observe('running')
+    await until(() => bot.pinned.has(chat), 2000, 'busy pin')
+    const id = bot.pinned.get(chat)
+    observe('idle')
+    const text = '✅ 主對話已清除。它還查得到之前的對話。'
+    await drawer.drawAction(agent, { chat, at: new Date().toISOString(), action: { id: 'a8', source: 'menu',
+      summary: '要不要讓它看到 /clear 之前的對話？', body: { text }, options: [{ id: 'line', label: '開機不再附上之前的對話' }] } })
+    expect(tg.sentTo(token, chat).at(-1)?.text).toBe(text)
+    await until(() => tg.callsOf(token, 'editMessageText').some(p => p.message_id === id && p.text.includes('閒置')), 1000, 'refreshed pin')
+  } finally {
+    agent.stop(); state.flush(); tg.stop(); onsen.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

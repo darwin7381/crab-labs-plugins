@@ -11,7 +11,7 @@
 //   owner      a system warning goes `to` the owner (ONSEN_OWNER); with none set and none mapped: one error, /healthz connector.owner null, no Action
 // In every test the Bot API stand-in sees nothing and bot_api_refused stays {}.
 import { test, expect, beforeAll, afterAll } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { spawnSync } from 'child_process'
@@ -77,7 +77,7 @@ beforeAll(async () => {
   clearPane = pane + '-clear'
   mkdirSync(clearDir)
   clearDaemon = await startTgDaemon(apiK, join(root, 'clear'), JOEY, { ...env, GENESIS_LANES: '0', ONSEN_PEER_LOOKUP: '1',
-    ONSEN_REGISTRY_CLI: '0', ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-k'), ONSEN_SESSIONS_DIR: clearDir,
+    ONSEN_REGISTRY_CLI: '0', ONSEN_OWNER: 'joey', ONSEN_CREDENTIAL_FILE: join(root, 'cred-k'), ONSEN_SESSIONS_DIR: clearDir, ONSEN_OBSERVATION: '*',
     CHANNEL_BOT_PROJECTS_DIR: clearDir, CHANNEL_BOT_TMUX_SESSION: clearPane })
   writeFileSync(join(clearDaemon.ws, '.cc-agent.json'), JSON.stringify({ model: 'sonnet' }))
   const started = tm('new-session', '-d', '-s', clearPane, '-x', '100', '-y', '25', 'node',
@@ -238,7 +238,23 @@ test('a /clear sent into a running turn is released with Esc and clears at once'
   expect(await until(() => tm('capture-pane', '-p', '-t', clearPane).stdout.includes('esc to interrupt'), 3000)).toBe(true)
   const keysFile = join(clearDir, 'keys'), keysBefore = existsSync(keysFile) ? readFileSync(keysFile, 'utf8') : ''
   const old = new Set(onsen.actions.keys()), saidBefore = said().length
-  expect((await hand(clearDaemon, cmd(2093, '/clear'), 93)).json.handled_here).toBe(true)
+  const observations = () => onsen.seen.filter(s => s.path.endsWith('/observation'))
+  expect(await until(() => observations().at(-1)?.body?.sessions?.[0]?.activity === 'running', 10000)).toBe(true)
+  const since = onsen.seen.length
+  const flag = join(clearDir, 'late-output')
+  writeFileSync(flag, '') // session changed; the empty local-command-stdout record has not flushed yet
+  const start = Date.now()
+  try {
+    expect((await hand(clearDaemon, cmd(2093, '/clear'), 93)).json.handled_here).toBe(true)
+  } finally { rmSync(flag, { force: true }) }
+  const typed = statSync(join(clearDir, 'typed')).mtimeMs
+  const applied = Number(readFileSync(join(clearDir, 'applied'), 'utf8'))
+  expect(typed - start).toBeLessThanOrEqual(2066)
+  const action = onsen.seen.slice(since).find(s => s.path === '/v1/actions' && s.body?.body?.text?.includes('主對話已清除'))
+  const idle = () => observations().find(s => s.at >= applied && s.body?.sessions?.[0]?.activity === 'idle')
+  await until(() => !!idle(), 1000)
+  expect(action!.at - applied).toBeLessThan(1000)
+  expect(idle()!.at - applied).toBeLessThan(1000)
   const cleared = () => made('k', a => !old.has(a.id) && String(a.body?.text ?? '').includes('主對話已清除')).length +
     said().slice(saidBefore).filter(b => String(b.body).includes('主對話已清除')).length
   const ok = await until(() => cleared() === 1, 10000)

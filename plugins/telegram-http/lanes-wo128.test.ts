@@ -293,7 +293,7 @@ test('WO-128 #4: three can-wait cards within an hour: the main is woken once (th
 }, 60000)
 
 // ------------------------------------------------------------------ 5: the context the main gets back
-test('WO-128 #5: after a /clear, a compaction and a restart (and on a resumed main\'s first prompt) the context the main gets back has the mailbox\'s count and titles; unreadable: one line that says so', async () => {
+test('WO-128 #5: after a compaction and a restart (and on a resumed main\'s first prompt) the context the main gets back has the mailbox\'s count and titles; unreadable: one line that says so', async () => {
   const items = [{ id: 501, title: '要不要延後部署', decide: '延後到週五嗎', deadline: hourOut(30), overdue: false }, { id: 502, title: 'Eve 的規格', decide: '答應週五交嗎', deadline: hourOut(600), overdue: false }]
   let answer: any = { ok: true, items }
   L.__setMailWaiting(async () => answer)
@@ -302,7 +302,10 @@ test('WO-128 #5: after a /clear, a compaction and a restart (and on a resumed ma
   const r0 = await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: m0.sid, source: 'startup' })
   expect(r0.additionalContext).toContain('你是 adam 的主線'); has(r0.additionalContext)
   const sid2 = randomUUID()                                                                            // /clear: the same process, a new session
-  has((await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext)
+  const cleared = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext
+  expect(cleared).toContain('你是 adam 的主線')
+  expect(cleared).not.toContain('〔信箱有')
+  expect(cleared).not.toContain('• #501')
   await L.__mainEvent({ event: 'PreCompact', pid: m0.pid, session_id: sid2 })                          // a compaction
   has((await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'compact' })).additionalContext)
   expect((await L.__mainEvent({ event: 'UserPromptSubmit', pid: m0.pid, session_id: sid2, prompt_id: 'p-128-5a' })).additionalContext).toBeUndefined()   // shown once
@@ -314,16 +317,16 @@ test('WO-128 #5: after a /clear, a compaction and a restart (and on a resumed ma
   await L.__mainEvent({ event: 'Stop', pid: m0.pid, session_id: sid2, prompt_id: 'p-128-5b', phase: 'final' })
   // the mailbox cannot be read: one line, with what the router knows
   answer = { ok: false, why: 'BTCC 503' }
-  const one = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext.split('\n').filter((l: string) => l.includes('信箱'))
+  const one = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'compact' })).additionalContext.split('\n').filter((l: string) => l.includes('信箱'))
   expect(one.length).toBeGreaterThanOrEqual(1)
   expect(one.at(-1)).toMatch(/^〔信箱〕等你決定的件現在讀不到（BTCC 503）.*；用 mailbox_list 看。$/)
   process.env.LANES_MAILBOX_READ_MS = '300'
   L.__setMailWaiting(() => new Promise(() => {}))                                                     // no answer at all
-  const slow = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext
+  const slow = (await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'compact' })).additionalContext
   expect(slow).toContain('〔信箱〕等你決定的件現在讀不到（0 秒內沒有回應）')
   delete process.env.LANES_MAILBOX_READ_MS
   answer = { ok: true, items: [] }; L.__setMailWaiting(async () => answer)
-  expect((await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'clear' })).additionalContext).toContain('〔信箱〕現在沒有等你決定的件。')
+  expect((await L.__mainEvent({ event: 'SessionStart', pid: m0.pid, session_id: sid2, source: 'compact' })).additionalContext).toContain('〔信箱〕現在沒有等你決定的件。')
   // the agent-inbox daemon's route
   const I = await import('./lanes.ts?wo128-inbox') as typeof import('./lanes.ts')
   I.lanesInit({ role: 'inbox', agent: 'adam', workspaceDir: ws, transcriptDir: join(tmp, 'tr'), httpPort: 0, log: () => {}, authOk: () => true,
