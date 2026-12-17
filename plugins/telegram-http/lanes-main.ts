@@ -657,11 +657,21 @@ export function createMain(E: MainEnv) {
     const line = label !== null ? `〔這一則你做到一半被打斷了${label}：先看已經做了什麼，接著做沒做完的；已經送出去的回覆和已經做完的動作不要重做。〕` : INTERRUPTED_LINE
     return `${line}\n${text}`
   }
+  // A /clear changes the session, not the process. Consume its one omission only on a
+  // successful write or pull, never on an empty pass or a disconnected stream.
+  function firstAfterClear(): boolean {
+    const g = currentGen()
+    return !!g?.clear_first && g.clear_first === g.session_id
+  }
+  function finishFirst(sid: string): void {
+    const g = currentGen()
+    if (g && g.clear_first === sid && g.session_id === sid) J().write('main', g.id, g.state, { clear_first: null })
+  }
   /** the digest that rides this delivery: the one queued digest item, refreshed, or a new one; null = nothing to tell. WO-181: `mb`, the unread mentions
    *  fetched for this delivery, ride in it as one block after the digest's own text (alone when the digest has nothing); the item keeps their posts
    *  (`mentions`), marked read once it reached the main */
   function attachInfo(extra: DeliveryInfo | null, wake?: number | null): Row | null {
-    if (countdown()) return null // held events and mentions must not leak into a person's delivery
+    if (countdown() || firstAfterClear()) return null // held events and mentions must not leak into a person's delivery
     const mb = extra?.mentions
     // Include the wake carrying this digest. Persist it only if the stream write succeeds.
     const inf = E.info(extra?.mailbox, wake == null ? handoffWakes() : wakeCounts([...wakeTimes, wake], wake))
@@ -685,7 +695,7 @@ export function createMain(E: MainEnv) {
     return p ? p.catch(e => { E.log('warn', `lanes: mention cards: ${e}`); return null }) : null
   }
   function deliveryInfo(): Promise<DeliveryInfo> | null {
-    if (countdown()) return null
+    if (countdown() || firstAfterClear()) return null
     const mentions = mentionsNow()
     const mailbox = E.mailboxForDigest?.()
     return mentions || mailbox ? Promise.all([mentions, mailbox]).then(([m, box]) => ({ mentions: m, mailbox: box ?? undefined })) : null
@@ -871,6 +881,7 @@ export function createMain(E: MainEnv) {
     const own = () => items(r => r.state === 'queued' && personNow(r, g)).length > 0
     const mayOffer = () => (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
     if (!mayOffer()) return
+    const session = g.session_id
     const version = deliveryVersion(g)
     const stillReady = () => {
       const fresh = wallDelivery(g)
@@ -1018,6 +1029,7 @@ export function createMain(E: MainEnv) {
       J().write('wake', it.id, 'wake', { reason: `main ${probe ? 'walled: its probe' : 'idle'} (gen ${g.id}); offered ${it.kind}${dg ? ' with the digest' : ''}${riders.length ? `, ${riders.length} item(s) riding` : ''}` })
       for (const r of riders) J().write('wake', r.id, 'wake', { reason: `${r.reason}: rides the offer of ${it.id} (gen ${g.id})` })
       try { E.woke?.(J().get('msg', it.id)!, { gen: g.id, probe }) } catch (e) { E.log('warn', `lanes: woke hook: ${e}`) }
+      finishFirst(session)
       delivered(ids)
       return
     }
@@ -1029,6 +1041,7 @@ export function createMain(E: MainEnv) {
       const sent = await E.offer(notif, 'tg', Number(g.pid)).catch(e => { E.log('warn', `lanes: resume offer failed: ${e}`); return false })
       localResumeInFlight = undefined
       if (sent) {
+        finishFirst(session)
         // Hooks may already have refused this turn, replaced its gen, or finished it. Count every write
         // on the agent's latest gen. Only a still-open interval between final Stops needs the guard.
         const now = J().lastMain ?? g
@@ -1119,6 +1132,7 @@ export function createMain(E: MainEnv) {
     for (const r of got) J().write('wake', r.id, 'wake', { reason: `pulled into the running turn ${prompt}` })
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
+    finishFirst(g.session_id)
     delivered(got.map(r => r.id))
     return all.map(r => J().get('msg', r.id)!)
   }
@@ -1888,7 +1902,7 @@ export function createMain(E: MainEnv) {
    *  decision in the mailbox. Not added to a refusal. */
   async function withMailbox(r: MainReply, b: MainEvent): Promise<MainReply> {
     if (r.accepted === false || r.additionalContext == null) return r
-    const [mail, watch] = await Promise.all([E.mailbox?.().catch(() => ''), E.watchLine?.().catch(() => '')])
+    const [mail, watch] = await Promise.all([b.event === 'SessionStart' && b.source === 'clear' ? '' : E.mailbox?.().catch(() => ''), E.watchLine?.().catch(() => '')])
     return withRestartNote({ ...r, additionalContext: [r.additionalContext, mail, watch].filter(Boolean).join('\n') }, b)
   }
   function sessionStart(b: MainEvent, pid: number): MainReply {
@@ -1939,6 +1953,7 @@ export function createMain(E: MainEnv) {
     const before = same?.session_id
     const registered = J().write('main', id, goesOn ? 'in_turn' : refusal ? 'walled' : E.streamOpen(pid) ? 'idle' : 'starting', { pid, session_id: sid, transcript_path: b.transcript_path ?? (goesOn ? same!.transcript_path ?? null : null),
       ...(E.openWorkStop || b.task_list_id ? { task_list_id: taskListId(sid, b.task_list_id ?? (previous?.session_id === sid ? previous.task_list_id : undefined)) } : {}),
+      ...(b.source === 'clear' && before !== sid ? { clear_first: sid } : {}),
       source: b.source ?? null, session_ended: null, stop_held: null, ...(goesOn ? {} : { prompt_id: null, tool_open: null, stopped_prompt: null, interrupted_prompt: null, turn_mark: null }), end_reason: null, rules_shown: carried ? sid : null, ...carry,
       ...(refusal ? { wall_refused_at: refusal.wall_refused_at, uw_clear_used: refusal.uw_clear_used, kind: refusal.kind } : {}),
       cut_turn: previous?.cut_turn ?? null, resume_sent: previous?.resume_sent ?? null, resumes: previous?.resumes ?? 0,
