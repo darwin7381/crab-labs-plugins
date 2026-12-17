@@ -142,6 +142,7 @@ export class Drawer {
       else if (t.label) label = label ? `${t.label} ${label}` : t.label
     }
     const text = String(msg.body?.text ?? '')
+    if (text.startsWith('✅ 主對話已清除。') && a.pinAllowed(chat)) a.pin().afterClear(chat)
     const files: any[] = Array.isArray(msg.attachments) ? msg.attachments : []
     const parts = text || label || !files.length ? labelParts(label, text, c.limit, this.d.useRich, c.mode) : { rich: [], plain: [] }
     const progress: Progress = rec?.progress ?? { text: [], files: [] }
@@ -461,6 +462,7 @@ export class Drawer {
     const who = String(item.assignee_client_user_id ?? (Array.isArray(item.assignee_client_user_ids) ? item.assignee_client_user_ids[0] : null) ?? chat)
     // a connector's menu (source menu: /model and the like) is the one message: its body and the buttons; anything else: the summary above the body
     const bodyText = String(act.body?.text ?? '').trim()
+    if (act.source === 'menu' && bodyText.startsWith('✅ 主對話已清除。') && a.pinAllowed(chat)) a.pin().afterClear(chat)
     const text = (act.source === 'menu' && bodyText ? bodyText : [String(act.summary ?? '').trim(), bodyText].filter(Boolean).join('\n\n')) || '（要你決定的事）'
     // an open Action that ends in less than 60 s: each button shows the seconds left, counted down once a second (the 1.58.19 /clear countdown)
     const exp = act.expires_at ? Date.parse(String(act.expires_at)) : NaN

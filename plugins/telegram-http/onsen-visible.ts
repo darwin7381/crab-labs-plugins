@@ -397,6 +397,14 @@ export class StatusPin {
   }
   /** the next update in this chat sends at once, not after the wait a failed send set (telegram-bridge: the person wrote to the bot) */
   retryNow(chat: string): void { const s = this.slots.get(chat); if (s) s.retryAt = 0 }
+  /** A /clear confirmation and its observation can arrive in either order. Flush a
+   *  pending edit now, or let the refreshed observation edit immediately. */
+  afterClear(chat: string): void {
+    const s = this.slots.get(chat)
+    if (!s) return
+    s.lastEditAt = -Infinity
+    void this.pump(chat, s)
+  }
   /** the text this chat's status message should show now */
   update(chat: string, text: string): void {
     const marker = this.marker(chat)
