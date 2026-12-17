@@ -1,39 +1,37 @@
-# 任務：Joey 下 /clear 之後，常駐程式不要把積著的交接、摘要立刻推進新對話
+# 任務：Joey 下 /clear 之後，他要馬上看到已清；新對話不帶預設附加的東西
 
-## Joey 原話
-- 12-17 06:53Z（TG 9925，看著三明治大師的畫面）：「這怎麼沒有馬上執行」
+## Joey 原話（照字面做，不要自己加規則）
+- 12-17 06:53Z（TG 9925）：「這怎麼沒有馬上執行」
 - 9927：「/clear是無論任何情況是否任務到一半都絕對立即送進去執行的」
-- 舊規則（12-06，TG 9023/9032）：/clear 只有一個意思，新對話不帶預設附加的東西（定錨、最近問答）；不准擋 agent 查歷史。
+- 9930：「別自作聰明搞壞東西喔我他嗎他需要什麼講的非常清楚了喔」
+- 12-06（TG 9023/9032）：/clear 只有一個意思：新對話不帶預設附加的東西。不准擋 agent 查歷史。
 
 ## 一手經過（sandwich-master，12-17 UTC）
-- 06:52:52.610 telegram-bridge 收到 /clear（update 969032157）。
-- 06:52:53.932 daemon 收到（person_message 90048, tg:18867）。
-- 06:52:55.998 新對話的 transcript 已經有 `<command-name>/clear</command-name>`。06:52:56.195 舊 turn interrupted。**/clear 本身 3 秒內就執行了。**
-- 06:53:09.698 `lanes: main gen 69775 (session 014d15c9…, clear)`。
-- 06:53:19 daemon 把一則 `kind="handoff"` 的 channel 訊息推進新對話：13 個 did、「另有 21 件沒列出」的車道摘要、「信箱有 6 件等你決定」。新對話 06:53:21 開始一輪，react、reply、Bash、chat_history 全動起來。Joey 看到的是它還在跑，以為 /clear 沒生效，06:53:41 又送一次 /clear。
-- 06:53:45 `lanes: session_start of gen 69775: 5 item(s) held with interrupted work, 6 closed after two cuts`（lanes-main.ts:1343 附近）。被中斷那一輪綁著 bound=[18852,18853,18864,18865]，其中 18864、18865 是 Joey 在 /clear 前一分多鐘傳的。
-- 同時，connector 回給 Joey 的「已清」那則，06:53:19 寫進 Onsen，但 bridge 3 秒內沒回報送出（pending），所以 Joey 當下沒看到確認。
+- 06:52:52.610 bridge 收到 /clear。06:52:53.932 daemon 收到（tg:18867）。06:52:55.998 新 transcript 已有 /clear，06:52:56.195 舊 turn interrupted。**/clear 本身 3 秒就執行了，這一段保持不變。**
+- **但 Joey 一直沒看到「已清」**：connector 的回覆和 Onsen Action 2600 要到 06:53:19 才做出來（log：`connector: /clear 18867 in chat …: no restart line …`），比實際清掉晚 23 秒；寫進 Onsen 後 bridge 3 秒內也沒回報送出。釘選的狀態訊息還停在「執行中・思考中（14:4x）」。
+- 06:53:19 daemon 推一則 `kind="handoff"` 進新對話，內容是「車道摘要」（13 件＋另有 21 件）加上「信箱有 6 件等你決定」清單，新對話立刻開始一輪。
 
-## 要做的
-1. **Joey（person）送的 /clear 一執行，新對話就是乾淨的**：
-   - 積著的車道交接、摘要（digest）、信箱決定卡、被中斷那一輪 held 的項目，都不主動推進新對話。
-   - 等 Joey 下一則訊息進來時，照現有規則跟著那一則一起送（rides）。
-   - 東西不能丟。open-handoffs、ledger、mailbox 照舊可查，agent 自己去查一樣查得到。
-2. **/clear 之前 Joey 自己傳的、被那一輪綁著還沒答完的訊息**（例如上面的 18864、18865）：不要在 /clear 後自動重送。在 journal 記成 /clear 結掉（給一個明確的 reason），他之後的訊息照常。
-3. **反射線、讀信線**照常跑，跟 /clear 無關。只是它們 handoff_main 的東西一樣先不推，等 Joey 下一則。
-4. **/clear 本身照舊**：最高優先、不排隊、確認生效、沒生效就再按。不要因為這次修改讓 /clear 變慢。
-5. 看一下 connector 回「已清」那則有沒有因為等 bridge 而晚到。如果有可以直接改善的（例如它晚於推進新對話的東西），一起修；改不了就寫原因。
+## 只做這三件
+1. **/clear 保持立即執行**：不管主線在做什麼，照現在的做法（中斷、送 /clear、確認生效、沒生效就再按）。不能因為這次修改變慢。加一個測試鎖住：從 daemon 收到到 /clear 送進 TUI 不超過現在的時間。
+2. **清掉的那一刻就讓 Joey 看到**：connector 確認 /clear 生效時，馬上送回覆、做 Onsen Action，並更新釘選的狀態訊息，不要再晚 20 多秒。查清楚這次為什麼晚到 06:53:19 才做（等什麼、被什麼擋住），修掉那個等待。
+3. **新對話不帶預設附加的東西**：/clear 後第一次送進新對話的東西，不附「車道摘要」和「信箱有 N 件等你決定」清單（就是平常跟著送的 digest／rides 那一段）。這些照舊留在 ledger、open-handoffs、信箱，之後照現有規則跟著下一次送達出去，agent 自己也查得到。
+
+## 不准做的
+- 不准丟、關閉、延後任何訊息或交接本身。Joey 的訊息（包括 /clear 前那幾則）、車道交接、同事的訊息，送不送、什麼時候送，照現有規則，一行都不要改。
+- 不准擋 agent 查歷史。
+- 不准改 /clear 以外的路徑。
 
 ## 怎麼做
-- 只在 `~/codex-dev/sm-stall` 的分支 `clear-quiet`（從 `rel-1.59.61` 開）裡改，小步 commit，不要 push、不要併 main。
-- 找相關程式：`server.ts:1104` 附近（connector 的 /clear）、`lanes-main.ts` 的 `b.source === 'clear'`、session_start 的 held 處理（1343 附近）、把 handoff／digest 推給主線的地方。
-- 先寫一個重現這次經過的測試（/clear 時有 held 項目、有積著的 handoff 和 digest，/clear 後 30 秒內主線不能收到任何 channel 推送；Joey 下一則來時要跟著送）。修前紅、修後綠。
-- 測試：`cd plugins/telegram-http && TMPDIR=/tmp CRAB_LABS_PLUGINS_ENV=/dev/null ~/.bun/bin/bun test <相關檔>`。跟 /clear、002w、wo200、wo142、lanes-main、connector 有關的檔都要跑。全套最後我跑。
+- 只在 `~/codex-dev/clear-quiet`（分支 `clear-quiet`）裡改，小步 commit，不要 push、不要併 main。
+- 相關程式：`server.ts:1104` 附近（connector 的 /clear 與回覆）、`lanes-main.ts` 的 `b.source === 'clear'`、把 digest／handoff 推給主線的地方。
+- 先寫重現測試（修前紅、修後綠）：(a) /clear 生效後 N 秒內就有回覆和狀態更新；(b) /clear 後第一則送進新對話的內容不含車道摘要和信箱清單，但交接本身照送。
+- 測試：`cd plugins/telegram-http && TMPDIR=/tmp CRAB_LABS_PLUGINS_ENV=/dev/null ~/.bun/bin/bun test <相關檔>`。跟 /clear、002w、wo142、wo200、lanes-main、connector、digest 有關的檔都跑。全套最後我跑。
 - 不要碰任何正在跑的 daemon、agent 資料夾，不要對任何人或 Onsen 送東西，不要讀或印憑證。
 
 ## 回報
 最後一則要有：
-- 改了什麼（檔案／函式）
+- 這次晚 23 秒的原因
+- 改了什麼
 - commit 清單
 - 新測試修前修後
 - 跑過的測試和數字
