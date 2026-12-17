@@ -4,6 +4,8 @@
 - 主線「卡 10 分鐘」不再誤報：保留給別的 session 的待辦不算「正在處理」；結束的 session 留下的工作檢查會收掉；畫面忙碌且 10 分鐘內有 hook 事件時不報；送達後沒有待回報的提醒就清掉警示。
 - telegram-bridge：改設定檔不用重開就生效；想帶但沒帶上的成員會寫進 log。`/start`、`/help` 改成系統說明，寫出這個 bot 連到哪個 Onsen 成員。
 - codex-runner：回覆 key 帶成員名、409 換 key 重送；`CODEX_RUNNER_PROGRESS` 把模型自己的中途說明逐則送出；失敗或逾時送出做到的最後一段；送達檢查存磁碟，沒送到重寫一次再呼叫 `CODEX_RUNNER_ALERT_TO`；同一段排隊的訊息併成一跑；自己打出去的 Call 的回覆交回原 session；`CODEX_RUNNER_HOME_THREAD`；`CODEX_RUNNER_REPORT_CONVERSATION`；新增 `CODEX_RUNNER_ENGINE=agy`。移除程式代寫的「收到」。
+- 畫面狀態：擋住的選單種類和 waitingFor 用同一個來源，不再同一筆紀錄裡一個寫 resume_picker、一個寫 other（WO-168 第 3 段）。
+- agent-inbox：還在用舊格式寄送（send_to_agent 沒填 line、舊的 call／send_mail／feed_post）時，每次在 stderr 記一行 `a2a-legacy`，只記格式和收件人，用來判斷關掉 A2A_LEGACY 會擋到誰（WO-99）。
 
 ## 1.59.60 — 2026-12-15
 
