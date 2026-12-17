@@ -5,6 +5,7 @@
 - telegram-bridge：改設定檔不用重開就生效；想帶但沒帶上的成員會寫進 log。`/start`、`/help` 改成系統說明，寫出這個 bot 連到哪個 Onsen 成員。
 - codex-runner：回覆 key 帶成員名、409 換 key 重送；`CODEX_RUNNER_PROGRESS` 把模型自己的中途說明逐則送出；失敗或逾時送出做到的最後一段；送達檢查存磁碟，沒送到重寫一次再呼叫 `CODEX_RUNNER_ALERT_TO`；同一段排隊的訊息併成一跑；自己打出去的 Call 的回覆交回原 session；`CODEX_RUNNER_HOME_THREAD`；`CODEX_RUNNER_REPORT_CONVERSATION`；新增 `CODEX_RUNNER_ENGINE=agy`。移除程式代寫的「收到」。
 - 畫面狀態：擋住的選單種類和 waitingFor 用同一個來源，不再同一筆紀錄裡一個寫 resume_picker、一個寫 other（WO-168 第 3 段）。
+- 人送的 `/clear`：照舊立刻執行；生效那一刻就回「已清」、建 Onsen Action、更新釘選狀態（不再等主線重新登記，晚 20 多秒）。生效後常駐程式不主動推任何東西給主線（交接、摘要、信箱卡、中斷那一輪的項目），直到同一個人的下一則訊息進來才照原規則送；什麼都不丟，歷史照查得到。新對話第一次送達不附車道摘要和信箱清單。
 - agent-inbox：還在用舊格式寄送（send_to_agent 沒填 line、舊的 call／send_mail／feed_post）時，每次在 stderr 記一行 `a2a-legacy`，只記格式和收件人，用來判斷關掉 A2A_LEGACY 會擋到誰（WO-99）。
 
 ## 1.59.60 — 2026-12-15
