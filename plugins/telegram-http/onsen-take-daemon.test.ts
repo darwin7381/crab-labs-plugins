@@ -1537,6 +1537,31 @@ for (const receipt of [true, false]) test('cut retake: ended alert after main ha
   expect(d.journal().filter(r => r.rec === 'run' && r.state === 'running')).toHaveLength(1)
 }, 30000)
 
+test('cut retake: boot retires an old queued duplicate and uses the exited peer lane’s receipt', async () => {
+  const id = 'cut-peer', call = '7132', lane = 'adam.reflex.42', turn = lane + '.r1'
+  const d = await daemon({}, 200, (root, f) => {
+    f.scheduleCalls.set(call, { id: call, run: '', result: null })
+    const row = f.add(id, 'call', { from: 'eve', call_id: call, session_id: 'main', reason: 'cut', version: 15 })
+    const file = join(root, 'tg', 'onsen')
+    mkdirSync(file, { recursive: true })
+    writeFileSync(join(file, 'claims.json'), JSON.stringify({ claims: { [id]: { claim_id: 'expired', offer_version: 12,
+      call_id: call, session_id: lane, turn, taken_at: row.updated_at, in_session_at: row.updated_at, last_outcome: 'in_session' } } }))
+    const journal = new Journal(join(root, 'tg', 'lanes', 'state.jsonl'))
+    const event = 'item-' + id + '-v11'
+    journal.write('event', event, 'closed', { lane, call_id: call, obligations: [], onsen_items: [{ ...itemRef(row), onsen_version: 11 }] })
+    journal.write('run', event + '#1', 'exited', { event, lane, run: turn, reason: 'cap_turns' })
+    appendFileSync(join(root, '.lanes', 'ledger.jsonl'), JSON.stringify({ ts: row.updated_at, event, lane, kind: 'receipt',
+      text: 'run -: done — answered the caller' }) + '\n')
+    journal.write('msg', 'duplicate', 'queued', { kind: 'peer', onsen_items: [itemRef(row)], notif: { params: {} } })
+    return {}
+  })
+  await waitFor(() => d.f.rows.get(id)?.state === 'completed')
+  expect(d.f.history.map(h => h.body.outcome)).toEqual(['completed'])
+  expect(d.f.scheduleCalls.get(call)?.result).toEqual({ outcome: 'ok', body: { format: 'markdown', text: 'answered the caller' } })
+  expect(d.journal().findLast(r => r.id === 'duplicate')?.state).toBe('done')
+  expect(d.journal().some(r => r.state === 'running')).toBe(false)
+}, 12000)
+
 test('a second alert of the running incident is taken and merged at its steer hook', async () => {
   const d = await daemon({}, 200, scriptedLane)
   const alert = (id: string, check: string) => d.f.add(id, 'alert', { from: 'alert-dispatcher',

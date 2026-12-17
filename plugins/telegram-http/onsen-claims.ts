@@ -17,6 +17,7 @@ type Claim = {
   context?: string; read_mail?: string
   peerResultKeyFree?: true; alertCall?: true
   awaitingReceipt?: true // The turn ended. A later receipt can now complete this same claim.
+  cutPending?: true // An earlier daemon queued the new cut version while still holding this expired binding.
   pendingSwitch?: 'control' | 'command'; scheduled?: boolean; run_id?: string; call_id?: string; handback?: true; forMain?: true; intakeAt?: string; target?: ReceivingTarget
   stop?: { turn: string; at: number }
 }
@@ -185,7 +186,7 @@ export class Claims implements ClaimStore {
   }
   owns(id: string, offerVersion?: number): boolean {
     const row = this.rows[id]
-    return !!row && (offerVersion === undefined || offerVersion >= (row.offer_version ?? 0)) && (!row.last_outcome || intermediate.has(row.last_outcome))
+    return !!row && !row.cutPending && (offerVersion === undefined || offerVersion >= (row.offer_version ?? 0)) && (!row.last_outcome || intermediate.has(row.last_outcome))
   }
   handbackInTurn(session: string): boolean {
     return Object.values(this.rows).some(row => row.handback && !row.awaitingReceipt && localSession(row) === session
@@ -194,9 +195,16 @@ export class Claims implements ClaimStore {
   inSession(id: string): boolean { return !!this.rows[id]?.in_session_at }
   cutBinding(id: string) {
     const row = this.rows[id]
-    if (!row?.in_session_at || !row.session_id || !row.turn || !this.owns(id)) return
+    if (!row?.in_session_at || !row.session_id || !row.turn || !(row.cutPending || this.owns(id))) return
     return { session: row.session_id, turn: row.turn, version: row.taken_version ?? row.offer_version ?? 0,
       ended: !!row.awaitingReceipt, call: row.call_id }
+  }
+  recoverQueuedCut(ref: ItemRef): boolean {
+    const prior = this.cutBinding(ref.onsen_item_id)
+    if (!prior || ref.onsen_version <= prior.version || (prior.session === 'main' && !prior.ended)) return false
+    this.rows[ref.onsen_item_id]!.cutPending = true
+    this.save()
+    return true
   }
   finishRetake(id: string, result?: ItemResultLine['body']['result'], alreadyFiled = false): void {
     const row = this.rows[id]
@@ -311,7 +319,7 @@ export class Claims implements ClaimStore {
     if (retake && prior?.in_session_at) {
       // The original run still reports with its original offer version. Only the lease changed.
       this.rows[row.id] = { ...prior, claim_id: claim.id, taken_at: claim.taken_at, taken_version: row.version,
-        last_outcome: undefined, awaitingReceipt: undefined }
+        last_outcome: undefined, awaitingReceipt: undefined, cutPending: undefined }
       this.rememberMainCall(row.id, this.rows[row.id]!)
       this.save(); this.clock(row.id); this.changed()
       return

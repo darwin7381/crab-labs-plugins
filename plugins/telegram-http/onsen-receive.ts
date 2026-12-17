@@ -34,6 +34,7 @@ export function receiptMismatch(calls: HeldCall[], run: string, call: string): E
 }
 export type ClaimStore = {
   restoreMessageIds(journal: Journal): void
+  recoverQueuedCut(ref: ItemRef): boolean
   blocked(): boolean
   needsConfirmation(id: string): boolean
   confirmLease(id: string): Promise<boolean>

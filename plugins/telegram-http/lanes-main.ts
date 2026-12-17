@@ -329,6 +329,13 @@ export function createMain(E: MainEnv) {
     restoreCutReplies(boot, !!receiver)
     // Retire the old local offer before a fresh Core claim can enter the queue.
     if (receiver) for (const r of items(r => ['queued', 'offered', 'bound'].includes(r.state) && r.onsen_items?.length)) {
+      // Older daemons queued a second delivery for a cut that still has a local binding.
+      // Let the first peek retake it, without reporting a second cut on the expired claim.
+      const ref = r.onsen_items.length === 1 && r.onsen_items[0]
+      if (r.state === 'queued' && ref?.reason === 'cut' && receiver.claims.recoverQueuedCut(ref)) {
+        closeItem(r, { reason: 'cut_retake', gen: null })
+        continue
+      }
       const cut = receiver.report(r.onsen_items, 'cut')
       if (cut || r.state !== 'queued') closeItem(r, { reason: 'daemon-restart', gen: null })
     }
