@@ -164,6 +164,7 @@ export type ModelMainLookup = ModelMain | 'unidentified' | null
 
 type IO = {
   main: () => ModelMainLookup
+  clearApplied?: (typed: ModelMain) => boolean
   look: (main: ModelMain) => Promise<Snap | null>
   type: (pane: string, command: string) => Promise<void>
   key: (pane: string, ...keys: string[]) => Promise<void>
@@ -536,6 +537,9 @@ export class MainModelControl {
       for (;;) {
         const next = await capture(deadline, model !== null || command === '/clear')
         if ('reason' in next) {
+          // The file and SessionStart can arrive in either order. Either can confirm the
+          // switch in the bound TUI while the normal lookup still requires both to agree.
+          if (command === '/clear' && this.io.clearApplied?.(submittedMain)) return '✅ 主對話已清除'
           // 12-01 23:10: a /clear that had worked was reported as failed and typed a second time, because the
           // registration was between the two sessions when this looked. Wait that moment out before judging.
           if (next.state !== 'changed') {
@@ -551,7 +555,8 @@ export class MainModelControl {
         observe(next)
         const { main: now, pane: live } = next
         const same = now.sessionId === submittedMain.sessionId && now.transcript === submittedMain.transcript
-        const followingClear = command === '/clear' && now.sessionId !== submittedMain.sessionId
+        // Same proof as clearedSince, without waiting for the empty local-command-stdout.
+        if (command === '/clear' && now.sessionId !== submittedMain.sessionId) return '✅ 主對話已清除'
         description = live.description
         if (model !== null) {
           if (same && live.modelToast && freshToast(bound.pane.text, live.text, live.modelToast, command)) {
@@ -572,9 +577,9 @@ export class MainModelControl {
         } else if (effort && same && live.effortToast && live.effortToast.toLowerCase().startsWith('set effort level to ' + command.slice(8).toLowerCase()) &&
             freshToast(bound.pane.text, live.text, live.effortToast, command)) {
           return '✅ 已執行 ' + command + '：' + live.effortToast
-        } else if (command !== '/clear' || followingClear) {
+        } else if (command !== '/clear') {
           const output = controlOutput(now.transcript, now.sessionId, command, sentAt, deadline)
-          if (output !== null) return command === '/clear' ? '✅ 主對話已清除' : '✅ 已執行 ' + command + (output ? '：' + output : '')
+          if (output !== null) return '✅ 已執行 ' + command + (output ? '：' + output : '')
         }
         if (live.kind === 'synchronized') return SYNC_INPUT
         // If Esc put our queued command back into the input box instead of running it, submit it.

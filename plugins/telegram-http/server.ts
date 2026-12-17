@@ -1084,6 +1084,7 @@ function connectorClearHooks(chat: string, clearMsgId: string, by: string, here?
   const at = atIso && Number.isFinite(Date.parse(atIso)) ? new Date(atIso).toISOString() : new Date().toISOString()
   return {
     afterClear: async okText => {
+      registry.confirmedClear(streams.modelPeers(streamLive))
       const said = `${okText}。它還查得到之前的對話。`
       const alone = async (why: string): Promise<true> => {                // no Action: the sentence as its own message (the default stands)
         log('warn', `connector: /clear ${clearMsgId} in chat ${chat}: no Action for 「不要讓它看到之前的」 (${why}); the reply sent as a message, the default stands`)
@@ -5054,7 +5055,15 @@ if (CONNECTOR && !ROAMER) {
     return openChildModels(dir === TRANSCRIPT_DIR ? background : otherDirAgents, dir, main.sessionId, launchedAt(main.pid),
       file => lastAnswerModel(file, false, 8 * 1024 * 1024)?.id ?? null)
   }
-  const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report, undefined, { children })
+  // Only verify an already submitted /clear here. The ordinary lookup requires the
+  // lanes hook and the registry file to agree before it will let us send any keys.
+  const clearApplied = (typed: { pid: number; sessionId: string }) => {
+    const gen = Lanes.mainGenRow()
+    if (gen?.pid === typed.pid && gen.source === 'clear' && gen.session_id !== typed.sessionId) return true
+    const entry = registry.modelMain(null, streams.modelPeers(streamLive))
+    return entry?.pid === typed.pid && entry.sessionId !== typed.sessionId
+  }
+  const control = connectorModels = configureMainModel(registeredModelMain, new MainPaneBinding(ownPaneTmux), join(AGENT_WORKSPACE_DIR, '.cc-agent.json'), report, undefined, { children, clearApplied })
   if (ownPaneTmux || existsSync(join(AGENT_WORKSPACE_DIR, '.cc-agent.json'))) {
     let reading = false
     const poll = () => {

@@ -330,7 +330,7 @@ const SWITCH_TOTAL_CAP_MS = 12 * 60_000
 let mainModel: MainModelControl | undefined
 export function configureMainModel(main: () => ModelMainLookup, binding: MainPaneBinding, manifest: string,
   report: (e: unknown) => void, restart = restartClaudeTUI,
-  timing: { idleMs?: number; pollMs?: number; retryDelayMs?: number; children?: (main: ModelMain) => string[] } = {}): MainModelControl {
+  timing: { idleMs?: number; pollMs?: number; retryDelayMs?: number; clearApplied?: (typed: ModelMain) => boolean; children?: (main: ModelMain) => string[] } = {}): MainModelControl {
   // CHANNEL_BOT_CONTROL_WAIT_MS: a shorter bound for one request (daemon tests); production uses SWITCH_IDLE_WAIT_MS.
   const controlWait = Number(process.env.CHANNEL_BOT_CONTROL_WAIT_MS ?? '')
   const initial = main()
