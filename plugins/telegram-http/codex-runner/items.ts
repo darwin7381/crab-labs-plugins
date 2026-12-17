@@ -86,7 +86,8 @@ export class RunnerItems {
   /** a report for the claim this runner holds now; false when it holds none */
   report(id: string, outcome: Outcome, fields?: ReportBody): boolean {
     const r = this.recs[id]
-    if (!r || r.lost || r.end) return false
+    // a lapsed claim takes only a completed (Onsen applies a late completed on its old claim: the row is done, not run again)
+    if (!r || r.end || (r.lost && outcome !== 'completed')) return false
     if (!ONGOING.has(outcome)) r.end = outcome
     r.at = this.iso()
     // ruling 98: the same claim and outcome once (the server answers a repeat 200 and changes nothing; it is never sent twice from here)
@@ -110,8 +111,8 @@ export class RunnerItems {
   /** seen waiting again: the claim is gone (ItemReceiver takes it again; taken() moves this row) */
   lose(id: string): void {
     const r = this.recs[id]
-    if (!r || r.lost) return
-    r.lost = true                                   // `end` stays: what was decided for the old claim (the next take starts the row afresh)
+    if (!r || r.lost || r.end) return               // settled: its report stands (a row Onsen gives again is completed again by the caller)
+    r.lost = true                                   // the next take starts the row afresh
     this.o.save()
   }
   /** held_item_ids: every open claim, and every claim whose terminal report has not landed */

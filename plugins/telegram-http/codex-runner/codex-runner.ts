@@ -746,7 +746,8 @@ export class CodexRunner {
       // ruling 99 (三): what the old pull took and did not ack is Chiron's to decide, one by one; the pull is stopped first (its long poll answered)
       mode.beforeFirstTake = async () => { await this.stopLegacy(); return this.inbox.legacyPending() }
       // the pull and the forms inbox run only while Onsen says pull (409 not_take_member), as the daemons' form poll does
-      mode.watchForms({ start: () => this.startLegacy(), stop: () => void this.stopLegacy() })
+      // stop() from TakeMode means Onsen answered take (a take page, or not_current_connector: both exist only on take), or the runner stops
+      mode.watchForms({ start: () => this.startLegacy(), stop: () => { if (!this.stopped) this.onTake = true; void this.stopLegacy() } })
       this.receiver = new ItemReceiver(mode, this.items as unknown as ClaimStore, at => this.peek!.dueAt(at), () => this.peek!.reset())
       this.peek = new ItemPeek(mode, () => this.items.index(), (row, change) => this.routeItem(row, change), () => !this.stopped && !this.items.blocked())
     }
@@ -1130,6 +1131,8 @@ export class CodexRunner {
     this.changed(j)
     this.pump()
   }
+  /** WO-236 + WO-212: the job a message's work is in (a merged message's is the run it joined) */
+  private carrier(j: Job): Job { return (j.merged_into && this.state.jobs.find(x => x.id === j.merged_into)) || j }
   /** WO-212: the job came from this Item: it holds the Item's claim until it is over */
   private fromItem(j: Job, itemId?: string): void {
     if (!itemId) return
@@ -1139,11 +1142,11 @@ export class CodexRunner {
   /** WO-212: an Item for work a job already has (the pull made it before the switch, or the same message again): an open job without an Item
    *  takes this one (it reports it when it is over); otherwise the Item has no job and is settled by the caller */
   private adoptItem(itemId: string, match: (j: Job) => boolean): void {
-    const j = this.state.jobs.find(x => match(x) && OPEN.has(x.state) && !x.item_id)
+    const j = this.state.jobs.find(x => match(x) && OPEN.has(this.carrier(x).state) && !x.item_id)
     if (!j) { this.log('info', `item ${itemId}: already handled (${this.state.jobs.find(match)?.id ?? 'no job here'}): no second job`); return }
     this.fromItem(j, itemId)
     this.log('info', `item ${itemId}: ${j.id} (${j.state}, from the pull) takes it; reported when it is over`)
-    if (BUSY.has(j.state)) this.items.report(itemId, 'in_session', { session_id: 'main' })
+    if (BUSY.has(this.carrier(j).state)) this.items.report(itemId, 'in_session', { session_id: 'main' })
     this.changed(j)
   }
 
@@ -1263,11 +1266,12 @@ export class CodexRunner {
     if (rec) this.items.lose(row.id)                // held before: that claim is gone (the row is waiting); taken again below
     if (rec && (rec.job || settled)) {
       const job = rec.job ? this.state.jobs.find(j => j.id === rec.job) : undefined
+      const runs = job && this.carrier(job)                     // a merged message: the run it joined reports it
       if (!(await this.takeRows([row])).has(row.id)) return
       this.items.takeGiven(row.id)
-      if (job && OPEN.has(job.state)) {
-        this.log('warn', `item ${row.id} (${job.id}) came back waiting (${row.reason ?? change ?? 'its claim lapsed'}): taken again for the same job, no second one`)
-        if (BUSY.has(job.state)) this.items.report(row.id, 'in_session', { session_id: 'main' })
+      if (job && runs && OPEN.has(runs.state)) {
+        this.log('warn', `item ${row.id} (${job.id}${runs !== job ? ` in ${runs.id}` : ''}) came back waiting (${row.reason ?? change ?? 'its claim lapsed'}): taken again for the same job, no second one`)
+        if (BUSY.has(runs.state)) this.items.report(row.id, 'in_session', { session_id: 'main' })
         return
       }
       // its job is over (or it never had one): Onsen gave back what is done; completed again, never run twice (CONTRACT §4b 舊資料)
@@ -1891,12 +1895,21 @@ export class CodexRunner {
     // result-only (a failed run's carries outcome failed) and must land before the Item is reported completed
     const take = this.takeCall(j)
     if (take && !result) return 'ok'
+    // with ONSEN_TAKE, a pull job's end waits until Onsen has said which path the member is on (the take way keeps no state PUT's result)
+    if (!take && this.take && !this.legacyOn && result) return 'retry'
     let r: Answer = null
     try {
       r = await this.onsen.req('PUT', `/v1/calls/${encodeURIComponent(j.call_id!)}/state`, take
         ? { result: { ...result, ...(state === 'failed' ? { outcome: 'failed' } : {}) } }
         : { state, session_id: 'main', at: this.iso(), ...(result ? { result } : {}) })
     } catch (e) { this.stats.last_error = String(e) }
+    // a state PUT answered 200 whose result Onsen did not keep: the member went on take since (onsen_calls._take_state keeps progress as an
+    // event); the result goes again result-only before the end is taken as landed (ruling 87)
+    if (r?.status === 200 && !take && result && this.take && r.json?.data && 'result' in r.json.data && r.json.data.result === null) {
+      this.log('warn', `${j.id}: Call ${j.call_id}: Onsen kept no result with ${state} (the member is on take): sent again result-only`)
+      this.onTake = true
+      return this.put(j, state, result)
+    }
     if (r?.status === 200) return 'ok'
     if (r && [400, 403, 404].includes(r.status)) {
       this.log('warn', `${j.id}: Call ${j.call_id} ${state}: HTTP ${r.status} ${JSON.stringify(r.json?.error?.message ?? r.json?.detail ?? '').slice(0, 200)}`)
@@ -2141,6 +2154,16 @@ export class CodexRunner {
   /** what the last process left: a job half started goes back to the queue; a run still going is followed; one gone is settled; reports go again */
   recover(): void {
     let n = 0
+    // WO-212: an open claim whose job is not on disk (stopped between the take and the job): handed back (not_taken), taken again as new;
+    // one whose job is over but whose report never went (its claim was lapsed then): completed now
+    for (const [id, r] of Object.entries(this.state.items ?? {})) {
+      if (r.end || r.lost) continue
+      const j = r.job ? this.state.jobs.find(x => x.id === r.job) : undefined
+      if (!j) {
+        this.log('warn', `item ${id}: held with no job (the last process stopped between the take and the job): not_taken, taken again`)
+        this.items.report(id, 'not_taken', { note: 'codex-runner restarted before this item became a job' })
+      } else if (!OPEN.has(this.carrier(j).state)) { j.answer_mid ??= this.carrier(j).answer_mid; this.itemDone(j) }
+    }
     for (const j of this.state.jobs) if (j.delivery && !j.delivery.done)      // WO-235: a delivery check a restart cut off is done now / when due
       this.later(Math.max(0, Date.parse(j.delivery.due) - this.now()), () => void this.checkDelivered(j))
     for (const j of this.state.jobs) {
