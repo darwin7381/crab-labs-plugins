@@ -13,13 +13,23 @@
 // only way anything on it reaches an agent, and only when the agent asks.
 import { FLEET_TEXT, withOnsenFormat } from './fleet-text.ts'
 import { cardNeedsNoReply } from './mail-events.ts'
-import { recipientNote } from './onsen-inbox.ts'
+import { mailReadTime, mailTiming, type MailClock } from './mail-deadline.ts'
+import { inFlightNote, recipientNote, type PeerGuard } from './onsen-inbox.ts'
 
 export const FLEET_INSTRUCTIONS = FLEET_TEXT
 const TITLE_MAX = 50   // Joey TG chiron:1407: 50, and longer is cut by the server, never refused
 const CUT_NOTE = `標題超過 ${TITLE_MAX} 字，已截短，完整標題在內容第一行。`
 
-export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<{ status: number; json: any }>
+export const MAIL_KEY = { type: 'string', minLength: 1, maxLength: 200, description: '限有 if_no_newer_from 的信。回應遺失時用同一個鍵重試同一封信，取得第一次的結果。' }
+export function mailKeyError(args: Record<string, unknown>, mail: boolean): string | undefined {
+  const key = args.idempotency_key
+  if (key === undefined) return
+  if (!mail || args.if_no_newer_from == null || typeof key !== 'string' || !key.trim() || key.length > 200)
+    return 'idempotency_key 限有 if_no_newer_from 的信，請填 1 到 200 字。'
+}
+export const PEER_GUARD = { anyOf: [{ type: 'string' }, { type: 'integer', minimum: 1 }], description: '對方寄來的訊息編號，或 seen（這條對話看過的最新一則）。有更新的訊息就不寄。' }
+
+export type BtccCall = (method: 'GET' | 'POST', path: string, body?: unknown, peek?: boolean, replyPeer?: string) => Promise<{ status: number; json: any }>
 /** The main mailbox's pre-send checks and post-delivery receipts for the TG daemon. Lane tools use their own adapter. */
 export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./lanes.ts'), 'checkPeerSend' | 'noteMainOutbound' | 'noteMainMailChecked'>): BtccCall {
   return async (method, path, body) => {
@@ -34,20 +44,28 @@ export function mainMailBtcc(btccMail: BtccCall, Lanes: Pick<typeof import('./la
     }
     const b = (body ?? {}) as Record<string, unknown>
     let to = send ? String(b.to ?? '').trim().toLowerCase() : ''
-    if (reply) { const m = await btccMail('GET', `/api/mesh/mail/${reply[1]}`).catch(() => null); to = m?.status === 200 && m.json?.from ? String(m.json.from).toLowerCase() : '' }
+    if (reply) {
+      const m = await btccMail('GET', `/api/mesh/mail/${reply[1]}`, undefined, true).catch(() => null)
+      if (m?.status === 200 && m.json?.from) to = String(m.json.from).toLowerCase()
+      else if (b.if_no_newer_from != null) return { status: 400, json: { detail: '查不到原信的寄件人。' } }
+    }
     const text = [b.title, b.ask, b.body].filter(x => typeof x === 'string' && x).join('\n')
     if (to) { const refused = await Lanes.checkPeerSend('main', to, text, !!reply); if (refused) return { status: 403, json: { detail: refused } } }
-    const r = await btccMail(method, path, body)
+    const r = await btccMail(method, path, body, false, to)
     if (r.status === 200 && to && typeof r.json?.id === 'number')
       await Lanes.noteMainOutbound(undefined, undefined, undefined, to, text, reply ? reply[1] : undefined, r.json.stored === true || r.json.delivered === true,
-        { line: 'mail', ref: `mail-${r.json.id}`, noReply: b.no_reply === true || !!reply })
+        // Keep the title in the ledger, but classify an acknowledgement by its body alone.
+        { line: 'mail', ref: `mail-${r.json.id}`, noReply: b.no_reply === true || !!reply,
+          ...(reply && b.title ? { replyBody: String(b.body ?? '') } : {}) })
     return r
   }
 }
 
 export type CoreCall = (method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs?: number) => Promise<{ status: number; json: any }>
-export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string) => Promise<string>
-export type OpenedMail = { id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
+export type CallFn = (to: string, text: string, replyTo?: number, noReply?: boolean, op?: string, call?: string, quote?: string, result?: MainPeerResult, guard?: PeerGuard) => Promise<string>
+export type MainPeerResult = { at: string; idem?: string; reserved?: true }
+export type CallReply = { reply_to: string; call?: string; result?: MainPeerResult }
+export type OpenedMail = MailClock & { peer_message_id?: string; id: number; from: string; title: string; ask?: string; body: string; no_reply?: boolean
   reply_to_id?: number | string; conversation_id?: string }
 /** The v1 read is side-effect free. Only the recipient's own envelope can be routed into its sessions. */
 export async function peekOwnMail(id: number, member: string, get: (path: string) => Promise<{ status: number; json: any } | null>): Promise<OpenedMail | null> {
@@ -56,14 +74,20 @@ export async function peekOwnMail(id: number, member: string, get: (path: string
   const m = r?.json?.data
   if (r?.status !== 200 || String(m?.id) !== String(id) || !m.to?.includes(member))
     throw new Error(`讀取信 #${id} 的關聯失敗，保留在信箱。`)
-  return { id, from: m.from, title: m.title, ask: m.ask, body: m.body.text, no_reply: m.reply_policy !== 'required',
+  return { id, ...(m.peer_message_id ? { peer_message_id: m.peer_message_id } : {}), from: m.from, title: m.title, ask: m.ask, body: m.body.text, no_reply: m.reply_policy !== 'required',
+    sent_at: m.sent_at ?? m.created_at, sender_tz: m.sender_tz ?? m.sender_timezone ?? m.timezone ?? m.tz, deadline: m.deadline,
     conversation_id: m.refs?.find((ref: { kind: string }) => ref.kind === 'mail')?.value }
 }
 export interface FleetDeps {
   call: CallFn; btcc: BtccCall; core: CoreCall
+  sentRoutes?: (limit: number, mail: Array<{ id: number; to: string }>) => Promise<string[]>
   sender?: string
+  deliveryWarning?: () => string
+  opened?: (mail: OpenedMail) => void
+  replyPeer?: string
   /** The lane router identified the call this mail answers. Mail chain ids and call ids have separate namespaces. */
   mailCallReply?: { conversation: string; reply_to_id?: number }
+  callReply?: (to: string, replyTo: unknown, explicitWork?: boolean) => Promise<CallReply | null>
   /** WO-124: who opens mail through these tools. 'lane' = the agent's mail lane (lanes mode): its open is 車道讀過, not 主線已讀 */
   openBy?: 'lane'
   /** WO-126: the lane (lane.id) calling, when openBy is 'lane': a lane item or a card names it */
@@ -135,6 +159,7 @@ export const FLEET_TOOLS = [
       required: ['id', 'body'],
       properties: {
         id: { type: 'integer', description: '要回的那封信的編號' },
+        if_no_newer_from: PEER_GUARD, idempotency_key: MAIL_KEY,
         body: { type: 'string', description: withOnsenFormat('內容。最多 3500 字') },   // WO-164 (Chiron 21:10Z): Onsen's text format (fleet-text.ts)
         title: { type: 'string', description: `選填：標題（${TITLE_MAX} 字內，超過會自動截短）；沒填是「回覆：原標題」` },
       },
@@ -142,7 +167,7 @@ export const FLEET_TOOLS = [
   },
   {
     name: 'mail_sent',
-    description: '查自己寄出的信對方讀了沒。',
+    description: '查自己寄出的信對方讀了沒，以及最近寄出的信和呼叫在收件端的分流結果。',
     inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 50 } } },
   },
   {
@@ -215,6 +240,8 @@ export const DECIDE_TOOL = {
       id: { type: 'integer', description: '那一件的編號' },
       decision: { type: 'string', enum: ['as_recommended', 'changed', 'declined'], description: 'as_recommended 照建議｜changed 改成（note 寫改成什麼）｜declined 不做' },
       note: { type: 'string', description: 'changed 必填：改成什麼；另外兩種可以補一句' },
+      line: { type: 'string', enum: ['mail', 'call'], description: '回覆原寄件人的方式，預設 mail。要立即送達選 call，必填 because。' },
+      because: { type: 'string', description: 'call 必填，晚一小時什麼會壞，或誰正在等。' },
     },
   },
 }
@@ -278,6 +305,8 @@ function hoursOrIso(v: unknown): string | number | undefined {
 /** WO-173: a lane's read of a mail names the lane, so Onsen records which session read it first (v1 read_by_session). Onsen 0.17.1+ reads `lane`;
  *  an older Onsen or BTCC ignores it, and the read itself never depends on it. */
 export const laneOpenQuery = (lane?: string): string => lane ? `?by=lane&lane=${encodeURIComponent(lane)}` : '?by=lane'
+export const mailOpenPath = (id: string | number, byLane: boolean, lane?: string): string =>
+  `/api/mesh/mail/${id}${byLane ? laneOpenQuery(lane) : ''}`
 
 /** WO-128 (telegram-http 1.41.0, Chiron on the ticket 2026-11-24 13:00Z): the card always carries a deadline, since the due wake is 15 minutes before it:
  *  the card's own; else the mail's (BTCC falls back to it); a mail without one (a program's mail, e.g. a board notice: 「期限 —」): `hours` from now. BTCC
@@ -287,7 +316,11 @@ async function cardDeadline(id: number, card: any, hours: unknown, deps: FleetDe
   const h = Number(hours)
   if (!(h > 0) || (card.deadline != null && String(card.deadline).trim() !== '')) return card
   const m = await deps.btcc('GET', `/api/mesh/mail/${id}${laneOpenQuery(deps.lane)}`).catch(() => null)
-  if (m?.status === 200 && m.json?.deadline) return card
+  if (m?.status === 200 && m.json) {
+    const timing = mailTiming(m.json, Date.now())
+    if (timing.deadline !== m.json.deadline) return { ...card, deadline: timing.deadline }
+    if (m.json.deadline) return card
+  }
   return { ...card, deadline: new Date(Date.now() + h * 3600_000).toISOString() }
 }
 
@@ -298,7 +331,7 @@ function intId(v: unknown): number | null {
 /** WO-175 item 2 (Chiron 10:27Z): a call's reply_to names what it answers in any of the three forms an agent sees: a BTCC number, an event id (mesh-…),
  *  a delivery's did (m-…). Each is a reply alike: no `because`, marked no_reply; the router finds the Call from it (lanes.ts callAnswered) */
 export function isReplyRef(v: unknown): boolean {
-  return intId(v) != null || /^(mesh|m)-[A-Za-z0-9_-]{1,80}$/.test(String(v ?? '').trim())
+  return /^(?:[1-9]\d{0,17}|(?:mesh|m)-[\w-]{1,80}|item-[\w-]+-v\d+(?:-\w+)?)$/.test(String(v ?? '').trim())
 }
 
 function errText(r: { status: number; json: any }): string {
@@ -379,35 +412,61 @@ export function waitingMailCards(mail: MailListEntry[], now = Date.now()) {
 }
 /** Successful inbox acceptance or a confirmed destination queue from sendToAgent. */
 const SENT_RE = /^(delivered|queued in |accepted by )/
+async function sendCall(args: Record<string, unknown>, deps: FleetDeps, legacySend = false) {
+  const to = String(args.to ?? '').trim(), message = String(args.text ?? '').trim()
+  const match = to ? await deps.callReply?.(to, args.reply_to, args.line === 'call' && has(args.because) && !has(args.reply_to)) : null
+  const ref = match?.reply_to ?? args.reply_to
+  const answers = !!match || (legacySend ? intId(ref) != null : isReplyRef(ref))
+  if (args.line === 'call' && !has(args.because) && !answers) return text(BECAUSE_MISSING, true)
+  if (!to || !message) return text(args.line === 'call' ? 'line=call 要填 to、because、text。' : 'call: to 和 text 都要填', true)
+  const body = args.line === 'call' && has(args.because) ? `因為：${String(args.because).trim()}\n${message}` : message
+  const quote = (!match?.call || match.result) && isReplyRef(ref) ? String(ref).trim() : undefined
+  const guard = args.if_no_newer_from as PeerGuard | undefined
+  const reference: [string?, MainPeerResult?, PeerGuard?] = guard != null ? [quote, match?.result, guard] : match?.result ? [quote, match.result] : quote ? [quote] : []
+  const r = await deps.call(to, body, intId(ref) ?? undefined, answers || (args.line !== 'call' && args.no_reply === true), args.op ? String(args.op) : undefined, match?.call,
+    ...reference)
+  return text(r + (args.line === 'call' || legacySend ? deps.deliveryWarning?.() ?? '' : ''), !SENT_RE.test(r))
+}
+
 export async function callTool(name: string, args: Record<string, unknown>, deps: FleetDeps) {
+  const result = await runTool(name, args, deps)
+  if (['call', 'send_mail', 'mailbox_reply', 'mailbox_open'].includes(name) && result.content[0])
+    result.content[0].text += deps.deliveryWarning?.() ?? ''
+  return result
+}
+
+async function runTool(name: string, args: Record<string, unknown>, deps: FleetDeps) {
+  const guard = args.if_no_newer_from as PeerGuard | undefined
+  const keyError = mailKeyError(args, name === 'send_mail' || name === 'mailbox_reply')
+  if (keyError) return text(keyError, true)
+  const sendOptions = { ...(args.idempotency_key ? { idempotency_key: args.idempotency_key } : {}), ...(guard != null ? { if_no_newer_from: guard } : {}),
+    ...(guard != null && deps.lane ? { sender_session: deps.lane } : {}) }
   switch (name) {
-    case 'call': {
-      const to = String(args.to ?? '').trim()
-      const body = String(args.text ?? '').trim()
-      if (!to || !body) return text('call: to 和 text 都要填', true)
-      const replyTo = intId(args.reply_to) ?? undefined
-      // 回呼叫的那一則也是呼叫，而且到此為止（spec #t-call）；WO-175: reply_to as an event id or a did is a reply as well
-      const r = await deps.call(to, body, replyTo, isReplyRef(args.reply_to), args.op ? String(args.op) : undefined)
-      return text(r, !SENT_RE.test(r))
-    }
+    case 'call': return sendCall({ to: args.to, text: args.text, reply_to: args.reply_to, op: args.op, if_no_newer_from: guard }, deps)
     case 'send_mail': {
       const to = String(args.to ?? '').trim()
       const title = String(args.title ?? '').trim()
       const body = String(args.body ?? '').trim()
       if (!to || !title || !body) return text('send_mail: to、title、body 都要填', true)
       const r = await deps.btcc('POST', '/api/mesh/mail/send', {
-        to, title, body, deadline: hoursOrIso(args.deadline), no_reply: args.no_reply === true,
+        ...sendOptions, to, title, body, deadline: hoursOrIso(args.deadline), no_reply: args.no_reply === true,
         ...(deps.mailCallReply ? { reply_to_id: deps.mailCallReply.reply_to_id, refs: { conversation: deps.mailCallReply.conversation } } : {}),
         ...(args.ask ? { ask: String(args.ask).trim() } : {}),
         ...(args.op ? { op: String(args.op) } : {}),
       })
+      if (r.status === 409 && r.json?.detail?.code === 'newer_from') return text('沒有寄出。' + inFlightNote(r.json.detail), true)
       if (r.status !== 200) return text(`沒有寄出：${errText(r)}`, true)
       const j = r.json
       // WO-164 point 7 (Chiron 15:56Z): the recipient's state when the mail's answer carries it (onsen-inbox.ts recipientNote; nothing for other states)
-      const opNote = (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender)
-      if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。它一小時內會知道有信；讀了沒用 mail_sent 查。${opNote}`)
+      const zone = process.env.LANES_TZ || 'Asia/Taipei'
+      const parsed = mailTiming({ body, sent_at: j.sent_at ?? j.created_at, sender_tz: zone }, Date.now()).body_deadline
+      const read = parsed ? `讀到期限 ${new Date(parsed.at).toLocaleTimeString('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit' })}（來自「${parsed.phrase}」）。` : ''
+      const opNote = read + (j.warning ? `（${j.warning}）` : '') + (j.title_truncated ? CUT_NOTE : '') + recipientNote(to, j.recipient, deps.sender) + inFlightNote(j)
+      const routing = deps.sentRoutes ? `由收件端決定分流，回報後可用 message("mail-${j.id}")、mail_sent 或 watch 查。` : ''
+      if (j.stored) return text(`已放進 ${to} 的信箱（#${j.id}）。${routing || '它一小時內會知道有信；讀了沒用 mail_sent 查。'}${opNote}`)
+      if (j.delivered && routing) return text(`已送到 ${to} 的收件匣（#${j.id}）。${routing}${opNote}`)
       if (j.delivered) return text(`${to} 的信箱還沒開，這封照舊直接送進它的 session（#${j.id}）。${opNote}`)
-      return text(`#${j.id} 記下了，但送不到 ${to}：${j.detail ?? '?'}`, true)
+      return text(`#${j.id} 記下了，但送不到 ${to}：${j.detail ?? '?'}${inFlightNote(j)}`, true)
     }
     case 'mailbox_list': {
       const r = await deps.btcc('GET', '/api/mesh/mail/list')
@@ -433,13 +492,15 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const id = intId(args.id)
       if (!id) return text('mailbox_open: id 要填信的編號', true)
       // WO-124: the mail lane's open is 車道讀過 (by=lane); the main's own open makes it read, even after the lane read it
-      const r = await deps.btcc('GET', `/api/mesh/mail/${id}${deps.openBy === 'lane' ? laneOpenQuery(deps.lane) : ''}`)
+      const r = await deps.btcc('GET', mailOpenPath(id, deps.openBy === 'lane', deps.lane))
       if (r.status !== 200) return text(errText(r), true)
       const m = r.json
+      const timing = mailReadTime(m, Date.now())
+      if (!deps.lane) deps.opened?.(m)
       const who = deps.openBy === 'lane' ? '｜車道讀過（寄件人看到的是車道讀過，不是主線已讀）'
         : m.lane_read_at ? `｜車道 ${hm(m.lane_read_at)} 先讀過` : ''
       // a lane item's ask is its card's decide: shown once, on the card
-      const head = `#${m.id} 來自 ${m.from}｜${m.title}\n${m.ask && !m.from_lane ? `要你：${m.ask}\n` : ''}期限 ${hm(m.deadline)}｜等了 ${m.waited}${m.no_reply ? '｜不用回' : ''}${m.reply_to_id ? `｜回覆 #${m.reply_to_id}` : ''}${who}`
+      const head = `#${m.id} 來自 ${m.from}｜${m.title}\n${m.ask && !m.from_lane ? `要你：${m.ask}\n` : ''}期限 ${hm(timing.read_by ?? m.deadline)}｜等了 ${m.waited}${m.no_reply ? '｜不用回' : ''}${m.reply_to_id ? `｜回覆 #${m.reply_to_id}` : ''}${who}`
       // WO-126: the card and the original; a lane item's body is its card, shown once
       const body = m.card ? cardBlock(m) + (m.from_lane ? '' : `\n\n── 原信 ──\n${m.body}`) : m.body
       return { ...text(`${head}\n\n${body}`), ...(deps.openBy === 'lane' ? { mail: m as OpenedMail } : {}) }
@@ -456,45 +517,54 @@ export async function callTool(name: string, args: Record<string, unknown>, deps
       const body = String(args.body ?? '').trim()
       if (!id || !body) return text('mailbox_reply: id 和 body 都要填', true)
       const title = args.title ? String(args.title).trim() : undefined
-      const r = await deps.btcc('POST', `/api/mesh/mail/${id}/reply`, { body, ...(title ? { title } : {}) })
+      const r = await deps.btcc('POST', `/api/mesh/mail/${id}/reply`, { ...sendOptions, body, ...(title ? { title } : {}) }, false, deps.replyPeer)
+      if (r.status === 409 && r.json?.detail?.code === 'newer_from') return text('沒有寄出。' + inFlightNote(r.json.detail), true)
       if (r.status !== 200) return text(`沒有寄出：${errText(r)}`, true)
       const j = r.json
-      const cut = j.title_truncated ? CUT_NOTE : ''
+      const cut = (j.title_truncated ? CUT_NOTE : '') + inFlightNote(j)
+      if (deps.sentRoutes && (j.stored || j.delivered)) return text(`回信已寄出（#${j.id}，不用回）。由收件端決定分流，回報後可用 message("mail-${j.id}")、mail_sent 或 watch 查。${cut}`)
       if (j.stored) return text(`回信放進對方信箱了（#${j.id}，不用回）。${cut}`)
       if (j.delivered) return text(`對方信箱還沒開，回信直接送進它的 session（#${j.id}，不用回）。${cut}`)
-      return text(`回信 #${j.id} 記下了，但送不到對方：${j.detail ?? '?'}`, true)
+      return text(`回信 #${j.id} 記下了，但送不到對方：${j.detail ?? '?'}${inFlightNote(j)}`, true)
     }
     case 'mail_sent': {
       const lim = intId(args.limit) ?? 20
       const r = await deps.btcc('GET', `/api/mesh/mail/sent?limit=${Math.min(lim, 50)}`)
       if (r.status !== 200) return text(errText(r), true)
       const rows = (r.json.sent ?? []) as any[]
-      if (!rows.length) return text('你還沒有寄出過信。')
-      return text(rows.map(m => {
+      const routes = await deps.sentRoutes?.(lim, rows) ?? []
+      if (!rows.length && !routes.length) return text('你還沒有寄出過信。')
+      const lines = rows.map(m => {
         // WO-124: say who read it. A recipient without lanes never has lane_read_at: its lines are as before.
         const st = m.status === 'unread' ? '未讀'
           : m.status === 'lane_read' ? `車道讀過 ${hm(m.lane_read_at)}，主線還沒看`
           : m.status === 'read' ? (m.lane_read_at ? `主線已讀 ${hm(m.read_at)}（車道 ${hm(m.lane_read_at)} 先讀）` : `已讀 ${hm(m.read_at)}`)
           : m.status === 'checked' ? `勾掉了${m.read_at ? `（${m.lane_read_at ? '主線' : ''}已讀 ${hm(m.read_at)}）` : m.lane_read_at ? `（車道讀過 ${hm(m.lane_read_at)}，主線沒打開）` : '（沒打開過）'}`
-          : m.status === 'pushed' ? '已直接送進 session（對方信箱沒開）' : String(m.status)
+          : m.status === 'pushed' ? (deps.sentRoutes ? '已送到收件匣' : '已直接送進 session（對方信箱沒開）') : String(m.status)
         return `#${m.id}｜給 ${m.to}｜${m.title}｜期限 ${hm(m.deadline)}｜${st}`
-      }).join('\n'))
+      })
+      return text([...lines, ...routes].join('\n'))
     }
     case 'mailbox_decide': {
       if (deps.openBy === 'lane') return text('只有主線回決定。這件做不下去，整件交給主線（handoff_main）；不能再開第二張卡。', true)
       const id = intId(args.id)
       const decision = String(args.decision ?? '').trim()
       if (!id || !decision) return text('mailbox_decide: id 和 decision 都要填（as_recommended｜changed｜declined）', true)
+      const line = String(args.line ?? 'mail').trim()
+      if (line !== 'mail' && line !== 'call') return text('mailbox_decide: line 要填 mail 或 call。', true)
+      if (line === 'call' && !has(args.because)) return text(BECAUSE_MISSING, true)
       const note = args.note != null && String(args.note).trim() ? String(args.note).trim() : undefined
       const r = await deps.btcc('POST', `/api/mesh/mail/${id}/decide`, { decision, ...(note ? { note } : {}) })
       if (r.status !== 200) return text(`沒有記下：${errText(r)}`, true)
       const j = r.json
-      const said = `#${id} 記下決定：${decisionText(j.decision, j.note)}。`
+      // The mail lane writes the reply. Its retryable event carries the delivery choice.
+      const waived = cardNeedsNoReply(j.card, !j.from_lane && j.no_reply === true, j.decision, j.note)
+      const delivery = line === 'call' && !j.from_lane && !waived ? { line, because: String(args.because).trim() } : undefined
+      const said = `#${id} 記下決定：${decisionText(j.decision, j.note)}。` + (delivery ? '回覆原寄件人時走呼叫。' : '')
       if (!deps.mailEvent) {
-        const waived = cardNeedsNoReply(j.card, !j.from_lane && j.no_reply === true, j.decision, j.note)
-        return text(`${said}車道沒開：照這個決定自己做完（${waived ? '不用回信，' : '回信、'}勾掉）。`)
+        return text(`${said}車道沒開：照這個決定自己做完（${waived ? '不用回信，' : delivery ? '用 send_to_agent 呼叫、' : '回信、'}勾掉）。`)
       }
-      const how = await deps.mailEvent(j).catch(() => 'queued' as const)
+      const how = await deps.mailEvent(delivery ? { ...j, delivery } : j).catch(() => 'queued' as const)
       const who = j.lane ? `${j.lane}${j.thread ? `（${j.thread}）` : ''}` : '分身'
       return text(how === 'handed' ? `${said}已交給 ${who} 接著做完，它會向 Joey 回報。`
         : `${said}分流器現在連不上，決定排著，連上就交給 ${who}；不用再回一次。`)
@@ -593,6 +663,7 @@ export const SEND_TOOL = {
   name: 'send_to_agent',
   description: [
     '找別隻 agent 的唯一工具。每一次都要先填 line，走三條線的哪一條；怎麼判寫在 agent-inbox 的說明裡。',
+    '做 GO／NO-GO 或真錢決定時，call、mail 可填 if_no_newer_from（訊息編號或 seen），對方有更新的訊息就不送並列出來。',
     '- line=feed 動態：貼到牆上，不通知任何人。填 title（50 字內）、text；可填 touches（動到什麼，最多 5 個詞）、ref（連動的工單）、supersedes（取代哪一則）。貼了不能改，寫錯就再貼一則並填 supersedes。',
     '- line=mail 信：放進對方信箱，它一小時內會讀。填 to、title（50 字內：誰、對什麼、要它做什麼）、ask（要它做什麼、回答什麼、或決定什麼，一句）、text。可填 deadline（沒填是一天，到期它還沒讀你會收到一封信）、no_reply（它照做就好、不用回）。',
     '- line=call 呼叫：立刻送進對方的 session，它會放下手上的事先看。填 to、because（晚一小時什麼會壞，或誰正在等，一句）、text。回一則呼叫時帶 reply_to，回覆自動標不用回。只在有結果、做不了、或要對方補東西時回；只是『收到、我會做』就不送（對方會被叫醒一個回合，卻沒有東西可用）。',
@@ -603,6 +674,7 @@ export const SEND_TOOL = {
     properties: {
       line: { type: 'string', enum: ['feed', 'mail', 'call'], description: '必填，feed｜mail｜call。' },
       to: { type: 'string', description: 'mail、call 必填；feed 不填。' },
+      if_no_newer_from: PEER_GUARD, idempotency_key: MAIL_KEY,
       title: { type: 'string', description: 'feed、mail 必填，50 字內，超過自動截短。' },
       text: { type: 'string', description: withOnsenFormat('必填。') },   // WO-164 (Chiron 21:10Z): Onsen's text format, every line (fleet-text.ts)
       ask: { type: 'string', description: 'mail 必填（一句）。' },
@@ -635,15 +707,13 @@ export function legacyUsed(shape: string, to: unknown): void {
 /** send_to_agent: one tool, three lines. legacy = sessions started before WO-99 v3 are still around. */
 export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps, legacy: boolean) {
   const line = String(args.line ?? '').trim()
+  const guard = args.if_no_newer_from as PeerGuard | undefined
+  const keyError = mailKeyError(args, line === 'mail')
+  if (keyError) return text(keyError, true)
+  if (line === 'feed' && guard != null) return text('if_no_newer_from 只適用於 call 和 mail。', true)
   if (!line) {
     // a session started before this version holds the old send_to_agent (to, text, no_reply): a call, as before
-    if (legacy && has(args.to) && has(args.text)) {
-      legacyUsed('send_to_agent without line', args.to)
-      const replyTo = intId(args.reply_to) ?? undefined
-      const r = await deps.call(String(args.to).trim(), String(args.text).trim(), replyTo,
-        args.no_reply === true || replyTo != null, args.op ? String(args.op) : undefined)
-      return text(r, !SENT_RE.test(r))
-    }
+    if (legacy && has(args.to) && has(args.text)) { legacyUsed('send_to_agent without line', args.to); return sendCall(args, deps, true) }
     return text(LINE_MISSING, true)
   }
   if (line === 'feed') {
@@ -653,15 +723,9 @@ export async function sendToAgent(args: Record<string, unknown>, deps: FleetDeps
   if (line === 'mail') {
     if (!has(args.ask)) return text(ASK_MISSING, true)
     if (!has(args.to) || !has(args.title) || !has(args.text)) return text('line=mail 要填 to、title、ask、text。', true)
-    return callTool('send_mail', { to: args.to, title: args.title, body: args.text, ask: args.ask, deadline: args.deadline, no_reply: args.no_reply, op: args.op }, deps)
+    return callTool('send_mail', { to: args.to, title: args.title, body: args.text, ask: args.ask, deadline: args.deadline, no_reply: args.no_reply, op: args.op, if_no_newer_from: guard, idempotency_key: args.idempotency_key }, deps)
   }
-  if (line === 'call') {
-    if (!has(args.because) && !isReplyRef(args.reply_to)) return text(BECAUSE_MISSING, true)
-    if (!has(args.to) || !has(args.text)) return text('line=call 要填 to、because、text。', true)
-    // the receiver reads why it can't wait before anything else: one line ahead of the text
-    const body = has(args.because) ? `因為：${String(args.because).trim()}\n${String(args.text).trim()}` : String(args.text).trim()
-    return callTool('call', { to: args.to, text: body, reply_to: args.reply_to, op: args.op }, deps)
-  }
+  if (line === 'call') return sendCall({ ...args, line }, deps)
   return text(LINE_MISSING, true)
 }
 

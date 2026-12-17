@@ -286,6 +286,13 @@ const taskWakes = () => onsen!.seen.filter(r => r.path === '/wake/batch').flatMa
 const checkedItems = () => journal().filter(r => r.rec === 'msg' && Array.isArray(r.task_checks))
 const tail = '看它在等的那件事好了沒：好了就接著做；還沒好，就把 next_check 改到下一次該看的時間。〕'
 
+async function waitForSpoolAck() {
+  expect(await until(async () => {
+    const health = await (await fetch(`http://127.0.0.1:${daemon.port}/healthz`)).json()
+    return health.onsen.pending_bytes === 0
+  })).toBe(true)
+}
+
 test('idle ticks deliver each due (id, next_check) once, group simultaneous Tasks, and re-arm at the changed time across a daemon crash', async () => {
   const list = 'desk.shared'
   await startWake(agent, list)
@@ -325,6 +332,8 @@ test('idle ticks deliver each due (id, next_check) once, group simultaneous Task
   expect(lag).toBeLessThanOrEqual(60_000)
   expect(taskWakes().map(r => r.refs.did)).toEqual(items.map(r => r.id))
 
+  // The stand-in sees the POST before the daemon has saved its cursor. Crash after that acknowledgement.
+  await waitForSpoolAck()
   // Replay with no new hook. A change back to an earlier value still counts as given.
   await daemon.kill()
   task('1', 'in_progress', blocked, '改回舊時間', list)
@@ -335,6 +344,30 @@ test('idle ticks deliver each due (id, next_check) once, group simultaneous Task
   expect(checkedItems().map(r => r.task_checks)).toEqual([...items.map(r => r.task_checks), [['9', past]]])
   expect(taskWakes().map(r => r.refs.did)).toEqual(checkedItems().map(r => r.id))
 }, 135_000)
+
+test('a crash before the wake acknowledgement retries the same decision and delivers the Task once', async () => {
+  await startWake()
+  const reply = Promise.withResolvers<void>()
+  onsen!.st.afterWake = async items => {
+    if (items.some(item => item.rule === 'wake:hand/task-next-check')) await reply.promise
+  }
+  task('1', 'pending', { blocked_on: wait, next_check: past })
+  try {
+    expect(await until(() => messages.length === 1 && taskWakes().length === 1, 12_000)).toBe(true)
+    await daemon.kill()
+  } finally {
+    delete onsen!.st.afterWake
+    reply.resolve()
+  }
+  const [first] = taskWakes()
+  await startWake(agent, undefined, {}, false)
+  expect(await until(() => taskWakes().length >= 2)).toBe(true)
+  await waitForSpoolAck()
+  expect(taskWakes()).toEqual([first, first])
+  expect(onsen!.wakes.filter(w => w.item.rule === first.rule).map(w => w.item)).toEqual([first])
+  expect(checkedItems().map(r => r.id)).toEqual([first.refs.did])
+  expect(messages).toEqual([`〔你 Task #1「工作1」的 next_check（04:00 UTC）到了。${tail}`])
+}, 30_000)
 
 test('a queued reminder survives a lost stream and restart without being pulled into a busy turn or deciding twice', async () => {
   // statusOf sees a connected MCP client. The tg stream for the main PID cannot accept this write.
@@ -348,6 +381,7 @@ test('a queued reminder survives a lost stream and restart without being pulled 
   prompt = randomUUID()
   await hook('UserPromptSubmit')
   expect((await hook('Stop')).reason).toStartWith('你手上還有 1 件現在就能做')
+  await waitForSpoolAck()
   await daemon.kill()
   await startWake()
   expect(await until(() => messages.length > 0, 12_000)).toBe(true)

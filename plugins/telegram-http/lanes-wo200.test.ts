@@ -3,7 +3,7 @@ import { afterEach, expect, setSystemTime, test } from 'bun:test'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createMain, MAIN_STUCK_MS, type ItemKind, type MainEnv, type MainWall } from './lanes-main.ts'
+import { createMain, MAIN_FAIL_MAX, MAIN_STUCK_MS, type ItemKind, type MainEnv, type MainWall } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
 import { OnsenClient } from './onsen-client.ts'
 import { recipientNote } from './onsen-inbox.ts'
@@ -55,7 +55,7 @@ function daemon(age = 300_000, m2: 'idle' | 'walled' | 'offline' = 'walled', thr
   const flush = async () => { await Bun.sleep(0); await main.pump(); await Bun.sleep(0) }
   const hook = (event: string, prompt_id: string, other: object = {}) => main.mainEvent({ event, prompt_id, session_id: sid, pid: 123, ...other })
   const clear = () => { wall.walled = false; wall.clearedMs = Date.now(); main.statusChanged(wall.clearedMs) }
-  return { env, journal, main, add, wall, offers, texts, notices, requests, logs, threadEvents, calls, client, hook, clear, flush }
+  return { env, journal, main, add, wall, offers, texts, notices, requests, logs, threadEvents, calls, client, tap, hook, clear, flush }
 }
 
 test('WO-200 (a) human probes an old wall immediately', async () => {
@@ -508,7 +508,7 @@ function liveMain() {
   return d
 }
 
-test('WO-209 an answered process cut waits through a human wall probe, then goes once and closes on a second crash', async () => {
+test('WO-209 a process cut with output waits through a human wall probe, then goes once and closes on a second crash', async () => {
   const d = liveMain()
   const told: string[] = []
   d.env.tellJoey = (text, rule) => { if (rule === 'main-cut') told.push(text) }
@@ -539,14 +539,14 @@ test('WO-209 an answered process cut waits through a human wall probe, then goes
   await d.hook('SessionEnd', '', { pid: 124 })
   expect(d.journal.get('msg', item)).toMatchObject({ state: 'done', reason: 'cut_twice', cuts: 2 })
   expect(told).toHaveLength(1)
-  expect(told[0]).toContain('處理到一半就結束了')
-  expect(told[0]).toContain('「半途的工作」')
+  expect(told[0]).toMatch(/處理到一半就結束了.*1 則.*「半途的工作」/)
+  expect(told[0]).toEndWith('message("ho-cut-' + item + '")')
   await d.hook('SessionStart', '', { pid: 125 })
   await d.main.tick()
   expect(d.offers).toHaveLength(3)
 })
 
-test('WO-209 an answered item held by 1.59.5 keeps its first cut across upgrade', async () => {
+test('WO-209 an interrupted item held by 1.59.5 keeps its first cut across upgrade', async () => {
   const d = liveMain(), id = 'old-item'
   d.journal.write('msg', id, 'queued', { kind: 'joey', reason: 'interrupted', cut_by: 'gen_end', cut_at: new Date(T - 1).toISOString(),
     output_by: 'transcript', via: 'tg', notif: { method: 'notifications/claude/channel', params: { content: '舊訊息' } } })
@@ -558,7 +558,7 @@ test('WO-209 an answered item held by 1.59.5 keeps its first cut across upgrade'
   expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'cut_twice', cuts: 2 })
 })
 
-test('WO-209 one close notice describes the answered and unanswered items of the same crash', async () => {
+test('WO-209 one close notice groups items from the same crash by whether they had output', async () => {
   const d = liveMain(), told: string[] = []
   d.env.tellJoey = (text, rule) => { if (rule === 'main-cut') told.push(text) }
   d.env.genuineAfter = () => 0
@@ -575,8 +575,11 @@ test('WO-209 one close notice describes the answered and unanswered items of the
   await d.hook('SessionEnd', '')
   for (const id of [first, late]) expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'cut_twice', cuts: 2 })
   expect(told).toHaveLength(1)
-  expect(told[0]).toMatch(/處理到一半就[^\n]*「先到」/)
-  expect(told[0]).toMatch(/還沒有任何輸出就[^\n]*「後到」/)
+  expect(told[0]!.split('\n')).toEqual([
+    expect.stringMatching(/處理到一半就結束了.*1 則.*「先到」/),
+    expect.stringMatching(/還沒有任何輸出就結束了.*1 則.*「後到」/),
+  ])
+  expect(told[0]!.match(/message\("ho-[\w-]+"\)/g)).toEqual(['message("ho-cut-' + first + '")'])
 })
 
 test('WO-209 (1,4) a bare turn killed before final Stop gets exactly one line on the next idle stream', async () => {
@@ -776,7 +779,7 @@ test('WO-209 a reused pid and a journal reload inherit the last registration, in
   expect(d.texts).toHaveLength(2)
 })
 
-test.each(['SessionEnd', 'StopFailure'])('WO-209 %s log counts the answered item without its riding digest', async event => {
+test.each(['SessionEnd', 'StopFailure'])('WO-209 %s log counts the interrupted item without its riding digest', async event => {
   const d = liveMain(), logs: string[] = []
   d.env.log = (_level, text) => logs.push(text)
   d.env.info = () => ({ text: 'digest', fields: {} })
@@ -786,7 +789,7 @@ test.each(['SessionEnd', 'StopFailure'])('WO-209 %s log counts the answered item
   expect(d.journal.rows('msg', r => r.state === 'bound')).toHaveLength(2)
   await d.hook('PreToolUse', 'both', { tool_name: 'Read' })
   await d.hook(event, 'both', { error: 'server_error' })
-  expect(logs.find(l => l.includes('the model had answered'))).toMatch(/1 (?:item\(s\) )?the model had answered/)
+  expect(logs.find(l => l.includes('held with interrupted work'))).toMatch(/1 (?:item\(s\) )?held with interrupted work/)
   expect(d.journal.lastMain?.cut_turn).toBeUndefined()
 })
 
@@ -852,4 +855,235 @@ test('WO-209 a silent open turn keeps its in-memory stuck episode', async () => 
   main.initMain()
   await main.mainEvent({ event: 'PreToolUse', pid: 123, session_id: sid, prompt_id: 'silent', tool_name: 'Read' })
   expect(d.notices).toEqual(['main-stuck'])
+})
+
+test('TG 9676: a resumed turn hits a wall with 40 answered riders and a fresh message', async () => {
+  const d = liveMain()
+  d.calls.set('42442', 'accepted')
+  const old = [d.add('peer', '42442', true), ...Array.from({ length: 38 }, (_, i) => d.add('joey', String(12506 + i), true))]
+  old.push(d.add('joey', '12603'))
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'work', { dids: old })
+  await d.hook('PreToolUse', 'work', { tool_name: 'Bash' })
+  setSystemTime(T + 3 * 3600_000)
+  d.env.pidAlive = pid => pid !== 123
+  await d.main.tick()
+  for (const id of old) expect(d.journal.get('msg', id)).toMatchObject({ state: 'queued', cut_by: 'gen_end', output_by: 'hook:PreToolUse' })
+
+  const fresh = d.add('joey', '12604')
+  await d.hook('SessionStart', '', { pid: 124, source: 'resume' })
+  await d.flush()
+  expect(d.offers.at(-1)).toEqual([fresh, ...old])
+  await d.hook('UserPromptSubmit', 'resume', { pid: 124, dids: d.offers.at(-1) })
+  // Only the riders answered during the retry have a delivery receipt.
+  for (const id of old) d.journal.write('msg', id, 'bound', { handled_by: id === old[0] ? 'send_to_agent' : 'reply' })
+  await d.hook('StopFailure', 'resume', { pid: 124, error: 'rate_limit' })
+  await d.client.syncNow(true)
+  expect(d.requests.filter(r => r.method === 'PUT').map(r => r.path)).toEqual(['/v1/messages/12604/receipt'])
+  expect(d.tap.lastTurn()).toMatchObject({ id: 'resume', outcome: 'failed' })
+  const [batch] = d.main.items(r => r.review_ids)
+  expect(batch!.review_ids).toEqual(old)
+  for (const id of old) expect(d.journal.get('msg', id)).toMatchObject({ state: 'grouped', review: batch!.event })
+  expect(d.journal.get('msg', fresh)).toMatchObject({ state: 'queued', wall_blocked: 'resume' })
+  expect(d.notices).toEqual(['main-wall-up'])
+  setSystemTime(Date.now() + 60_000)
+  d.clear(); await d.flush()
+  expect(d.offers.slice(2)).toEqual([[fresh, batch!.id]])
+})
+
+test('WO-S1: a tool call before a process cut does not settle a failed retry', async () => {
+  const d = liveMain(), id = d.add('joey', '100')
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'first', { dids: [id] })
+  await d.hook('PreToolUse', 'first', { tool_name: 'Read' })
+  await d.hook('SessionEnd', '')
+  await d.hook('SessionStart', '', { pid: 124 })
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'second', { pid: 124, dids: [id] })
+  await d.hook('StopFailure', 'second', { pid: 124, error: 'server_error' })
+  expect(d.journal.get('msg', id)).toMatchObject({ state: 'queued', reason: 'stop_failure:server_error', fails: 1 })
+  expect(d.journal.get('msg', id)?.fail_retry_at).toBeGreaterThan(Date.now())
+  expect(d.notices).toEqual([])
+})
+
+test('WO-S1: repeated server errors with tool output reach the cap and tell Joey after the final retry', async () => {
+  const error = 'server_error'
+  const d = liveMain(), id = d.add('joey', '100')
+  const notices: string[] = []
+  d.env.tellJoey = (text, rule) => { if (rule === 'main-cut') notices.push(text) }
+  await d.flush()
+  async function attempt(prompt: string, failure: string) {
+    expect(d.journal.get('msg', id)?.state).toBe('offered')
+    await d.hook('UserPromptSubmit', prompt, { dids: [id] })
+    await d.hook('PreToolUse', prompt, { tool_name: 'mcp__telegram__react' })
+    await d.hook('StopFailure', prompt, { error: failure })
+  }
+  await attempt('first', 'rate_limit')
+  for (let i = 1; i <= MAIN_FAIL_MAX; i++) {
+    setSystemTime(Date.now() + 3600_000)
+    d.clear()
+    await d.flush()
+    await attempt('retry-' + i, error)
+    expect(d.journal.get('msg', id)).toMatchObject({ state: 'queued', fails: i })
+  }
+  expect(d.journal.get('msg', id)?.reason).toBe('stop_failure_cap')
+  expect(notices).toBeEmpty()
+  await d.hook('UserPromptSubmit', 'healthy')
+  await d.hook('Stop', 'healthy', { phase: 'final' })
+  await d.flush()
+  await attempt('last', error)
+  expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'stop_failure_gave_up', fails: MAIN_FAIL_MAX + 1 })
+  expect(notices).toHaveLength(1)
+  expect(notices[0]).toContain('message("ho-cut-' + id + '")')
+})
+
+test.each([0, 2])('WO-S1: only %i recent cuts from a 72-row legacy cleanup need review', async recent => {
+  const d = liveMain(), logs: string[] = []
+  const ids = Array.from({ length: 72 }, (_, i) => 'legacy-' + i)
+  for (const [i, id] of ids.entries()) {
+    // All 72 closing writes are fresh. The cuts straddle the one-hour boundary.
+    const age = i < recent ? [60_000, 3600_000][i]! : 3600_001 + i
+    d.journal.write('msg', id, 'done', { kind: 'joey', via: 'tg', reason: 'answered_before_cut',
+      cut_at: new Date(T - age).toISOString(), notif: { params: { content: id } } })
+  }
+  const boot = () => {
+    const journal = new Journal(d.journal.path, () => Date.now())
+    journal.load()
+    const main = createMain({ ...d.env, journal, log: (_, text) => logs.push(text) })
+    main.initMain()
+    return { journal, main }
+  }
+  const first = boot()
+  const expected = recent ? [ids.slice(0, recent)] : []
+  expect(first.main.items(r => r.review_ids).map(r => r.review_ids)).toEqual(expected)
+  first.journal.close()
+  setSystemTime(T + 2 * 3600_000)
+  const { main, journal } = boot()
+  const batches = main.items(r => r.review_ids)
+  expect(batches.map(r => r.review_ids)).toEqual(expected)
+  for (const id of ids.slice(recent)) {
+    expect(journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'answered_before_cut', version: 1 })
+  }
+  expect(logs.filter(s => s.includes('answered_before_cut'))).toEqual([expect.stringContaining(String(72 - recent))])
+  await main.pump()
+  expect(d.offers.flat()).toEqual(batches.map(r => r.id))
+  expect(d.notices).toEqual([])
+})
+
+test('WO-S1: process exit groups the interrupted prompt and other bound replies in one review', async () => {
+  const d = liveMain()
+  d.journal.write('main', '123', 'idle', { interrupted_prompt: 'paused' })
+  for (const prompt_id of ['paused', 'other']) {
+    const msg = { gen: '123', prompt_id, kind: 'joey', via: 'tg', notif: { params: { content: prompt_id } } }
+    d.journal.write('msg', prompt_id, 'bound', { ...msg, handled_by: 'reply' })
+    d.journal.write('msg', prompt_id + '-todo', 'bound', msg)
+  }
+  await d.hook('SessionEnd', '')
+  const batches = d.main.items(r => r.review_ids)
+  expect(batches.map(r => r.review_ids)).toEqual([['paused', 'other']])
+  expect(d.journal.get('msg', 'paused-todo')).toMatchObject({ state: 'queued', reason: 'interrupted' })
+  expect(d.journal.get('msg', 'other-todo')).toMatchObject({ state: 'queued', reason: 'gen_end' })
+  d.main.finishReview(batches[0]!.event)
+  for (const id of ['paused', 'other']) expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', reason: 'handoff_done' })
+})
+
+test('WO-S1: upgrade groups only cuts with an explicit target, preserving unknowns and reactions', async () => {
+  const d = daemon()
+  const wall = { reason: 'stop_failure:rate_limit', wall_gen: '123', waited: 'wall' }
+  const cut = { cut_at: new Date(T - 3600_000).toISOString(), cut_by: 'gen_end', output_by: 'transcript', cuts: 1 }
+  const msg = { kind: 'joey', via: 'tg', notif: { params: { content: 'message' } } }
+  d.journal.write('msg', 'old', 'queued', { ...msg, ...cut, reason: 'interrupted' })
+  d.journal.write('msg', 'old', 'bound', { gen: '123', prompt_id: 'resume' })
+  d.journal.write('msg', 'old', 'queued', { ...wall, gen: null, prompt_id: null, wall_blocked: 'resume' })
+  d.journal.write('msg', 'mesh', 'queued', { ...msg, kind: 'peer', ...cut, ...wall })
+  d.journal.write('msg', 'held', 'queued', { ...msg, ...cut, reason: 'interrupted' })
+  d.journal.write('msg', 'react', 'queued', { ...msg, ...cut, ...wall, handled_by: 'react' })
+  d.journal.write('msg', 'answered', 'queued', { ...msg, ...cut, ...wall, handled_by: 'reply' })
+  d.journal.write('msg', 'fresh', 'queued', { ...msg, ...wall, wall_blocked: 'resume' })
+  d.journal.write('msg', 'retired', 'done', { ...msg, reason: 'answered_before_cut', handled_by: 'reply' })
+  const journal = new Journal(d.journal.path, () => Date.now())
+  journal.load()
+  const main = createMain({ ...d.env, journal })
+  main.initMain()
+  const [batch] = main.items(r => r.review_ids)
+  expect(batch!.review_ids).toEqual(['answered', 'retired'])
+  expect(batch!.notif.params.content).toContain('未存回覆文字')
+  main.initMain()
+  expect(main.items(r => r.review_ids)).toHaveLength(1)
+  expect(journal.get('msg', 'answered')).toMatchObject({ state: 'grouped', review: batch!.event })
+  for (const id of ['old', 'mesh', 'held', 'react', 'fresh']) expect(journal.get('msg', id)?.state).toBe('queued')
+  expect(d.notices).toEqual([])
+  d.wall.walled = false
+  d.wall.clearedMs = Date.now()
+  await main.pump()
+  expect(d.offers.flat().sort()).toEqual(['fresh', 'held', 'mesh', 'old', 'react', batch!.id].sort())
+})
+
+test('TG 9392: three walled processes cannot park interrupted work or trigger stuck notices', async () => {
+  const d = liveMain(), id = d.add('joey', '9392')
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'work', { dids: [id] })
+  await d.hook('PreToolUse', 'work', { tool_name: 'Read' })
+  await d.hook('SessionEnd', '')
+  for (const pid of [124, 125, 126, 127]) {
+    await d.hook('SessionStart', '', { pid })
+    await d.flush()
+    expect(d.journal.get('msg', id)).toMatchObject({ state: 'offered', gen: String(pid) })
+    const p = 'turn-' + pid
+    await d.hook('UserPromptSubmit', p, { pid, dids: [id] })
+    if (pid === 127) {
+      await d.hook('Stop', p, { pid, phase: 'final' })
+      break
+    }
+    await d.hook('StopFailure', p, { pid, error: 'rate_limit' })
+    expect(d.journal.get('msg', id)?.state).toBe('queued')
+    await d.hook('SessionEnd', '', { pid })
+  }
+  expect(d.journal.get('msg', id)).toMatchObject({ state: 'done', received: 'stop' })
+  expect(d.journal.get('msg', id)?.fails ?? 0).toBe(0)
+  expect(d.notices).toEqual(['main-wall-up', 'main-wall-down'])
+})
+
+test('TG 9392: interrupted work goes to a new process even before a stale wall clears', async () => {
+  const d = liveMain(), id = d.add('joey', '9393')
+  await d.flush()
+  await d.hook('UserPromptSubmit', 'work', { dids: [id] })
+  await d.hook('PreToolUse', 'work', { tool_name: 'Read' })
+  d.wall.walled = true
+  await d.hook('StopFailure', 'work', { error: 'rate_limit' })
+  await d.flush()
+  expect(d.offers).toHaveLength(1)
+  await d.hook('SessionEnd', '')
+  await d.hook('SessionStart', '', { pid: 124 })
+  await d.flush()
+  expect(d.offers).toEqual([[id], [id]])
+  expect(d.texts[1]).toContain('做到一半')
+})
+
+test('TG 9392: a wall refusal cannot announce recovery from a silent turn', async () => {
+  const d = liveMain()
+  await d.hook('UserPromptSubmit', 'silent')
+  await d.main.tick(T + MAIN_STUCK_MS + 1_000)
+  expect(d.notices).toEqual(['main-stuck'])
+  await d.hook('StopFailure', 'silent', { error: 'billing_error' })
+  await d.hook('SessionEnd', '')
+  expect(d.notices).toEqual(['main-stuck', 'main-wall-up'])
+})
+
+test('TG 9392: a restarted main still at the wall follows up on its stuck alert once', async () => {
+  const d = liveMain(), lines: string[] = []
+  d.env.tellJoey = (text, rule) => { d.notices.push(rule); lines.push(text) }
+  await d.hook('UserPromptSubmit', 'first')
+  await d.hook('StopFailure', 'first', { error: 'rate_limit' })
+  await d.hook('SessionEnd', '')
+  const pid = 124
+  await d.hook('SessionStart', '', { pid })
+  await d.hook('UserPromptSubmit', 'silent', { pid })
+  await d.main.tick(T + MAIN_STUCK_MS + 1_000)
+  expect(d.notices).toEqual(['main-wall-up', 'main-stuck'])
+  for (let i = 0; i < 2; i++) await d.hook('StopFailure', 'silent', { pid, error: 'rate_limit', reason: 'quota details' })
+  expect(d.notices).toEqual(['main-wall-up', 'main-stuck', 'main-stuck-wall'])
+  expect(lines[2]).toContain('使用限制')
+  expect(lines[2]).not.toMatch(/恢復|解除|quota details|\n/)
+  expect(d.main.currentGen()?.state).toBe('walled')
 })

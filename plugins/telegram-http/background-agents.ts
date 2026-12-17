@@ -173,10 +173,13 @@ class Transcript {
 }
 
 /** Read only this main's transcript. An empty readable file is authoritative after /clear. */
+export type AgentReadReason = 'session_unknown' | 'transcript_missing' | 'transcript_unreadable'
 export class BackgroundAgents {
+  unavailable?: AgentReadReason
   private current: Transcript | null = null
 
   read(dir: string | null, sid: string | null): BackgroundAgentSummary | null {
+    this.unavailable = !fileId(sid) ? 'session_unknown' : !dir ? 'transcript_missing' : 'transcript_unreadable'
     if (!dir || !fileId(sid)) return null
     const file = join(dir, sid + '.jsonl')
     let fd: number | undefined
@@ -187,8 +190,11 @@ export class BackgroundAgents {
       if (!this.current || this.current.file !== file || this.current.ino !== st.ino || this.current.replaced(fd, st.size, st.mtimeMs)) {
         this.current = new Transcript(file, st.ino, sid, new Sidecars(join(dir, sid, 'subagents')))
       }
-      return this.current.read(fd, st.size, st.mtimeMs)
-    } catch {
+      const summary = this.current.read(fd, st.size, st.mtimeMs)
+      if (summary) this.unavailable = undefined
+      return summary
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') this.unavailable = 'transcript_missing'
       this.current = null
       return null
     } finally { if (fd !== undefined) closeSync(fd) }

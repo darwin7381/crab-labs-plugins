@@ -8,7 +8,7 @@
 //             polls Telegram again (it has a token) within 30 s.
 //   say       ConnectorSay: POST /v1/messages with conversation_id (never client / chat / delivery / client_msg_id), the whole text, the files as
 //             attachment_file_ids (stored first with POST /v1/files), reply_to_message_id, urgency silent; tried again 1 s and 3 s later on no answer
-//             or a 5xx; refused (4xx) or still not: the send fails (NOT_TAKEN). Then up to WAIT_MS (3 s) for the bridge's delivery report (GET
+//             or a 5xx. A timeout queues the same write on disk. A refusal fails the send. Wait up to WAIT_MS (3 s) for the bridge's delivery report (GET
 //             /messages/<id>: delivery.state, its numbers as aliases): sent → the Telegram numbers (the tool answers as today); not in 3 s, or failed
 //             → HELD (said: Onsen has it; the bridge sends it again). Nothing to draw it (a person with no app account): sent at write, no numbers.
 //   ids       OnsenIds: the agent hands back the opaque numbers its items carried (client.chat, client.msg_id: Telegram's); they are turned into
@@ -30,6 +30,7 @@ export const RETRY_MS = [1_000, 3_000]
 export const TRY_MS = 5_000
 export const CACHE_MS = 10 * 60_000
 export const HELD = '已寫進 Onsen（網頁看得到）；Telegram 還沒送到，會再送'
+export const QUEUED = 'Onsen 暫時沒回應，這一則已排入重送，不會重複'
 export const NOT_TAKEN = 'Onsen 沒收下，這一則沒有送出'
 export const ONSEN_CHAT = /^onsen:(\d+)$/
 /** Telegram's reaction set (the Bot API's ReactionTypeEmoji): the bridge can draw nothing else */
@@ -95,6 +96,11 @@ export function why(r: { status: number; json: any } | null): string {
   return `HTTP ${r.status}${d ? `: ${typeof d === 'string' ? d : JSON.stringify(d)}` : ''}`.slice(0, 300)
 }
 
+export class ConversationError extends Error {
+  constructor(chat: string, readonly response: { status: number; json: any } | null) {
+    super(`Onsen has no conversation for chat ${chat} (${why(response)})`)
+  }
+}
 /** Telegram numbers → Onsen ids, by asking Onsen (cached) */
 export class OnsenIds {
   private conv = new Map<string, { id: string; at: number }>()
@@ -109,7 +115,7 @@ export class OnsenIds {
     if (had && this.fresh(had)) return had.id
     const r = await this.o.request('GET', `/v1/conversations/by-chat/${encodeURIComponent(chat)}`, undefined, TRY_MS)
     const id = r && r.status === 200 ? r.json?.data?.id : undefined
-    if (id == null) throw new Error(`Onsen has no conversation for chat ${chat} (${why(r)})`)
+    if (id == null) throw new ConversationError(chat, r)
     this.know(chat, String(id))
     return String(id)
   }
@@ -163,15 +169,25 @@ export class OnsenIds {
   get size(): { conversations: number; messages: number } { return { conversations: this.conv.size, messages: this.msg.size } }
 }
 
-export type Said = { onsenId: string | null; conversationId: string; ids: string[]; held: boolean; why?: string }
+export type MessageBody = { kind: string; idem_key: string; sender: string; sent_at: string; body: string; conversation_id?: string; to?: string
+  reply_to_message_id?: string; thread?: string; turn_id?: string; urgency?: string; meta?: { silent?: boolean; delayed_seconds?: number }
+  attachment_file_ids?: string[]; attachments?: SayAsk['attachments'] }
+export type PendingMessage = { body: MessageBody; chat: string; session?: string | null; replyTo?: string | null }
+function timedOut(error: unknown): boolean {
+  if (error instanceof ConversationError) return error.response?.status === 408 || error.response?.status === 504
+  return error instanceof Error && error.name === 'TimeoutError' || /timed? ?out|ETIMEDOUT/i.test(sendError(error))
+}
+
+export type Said = { spooled?: string; onsenId: string | null; conversationId: string; replyToMessageId?: string; ids: string[]; held: boolean; why?: string }
 
 export function receiptText(r: Said): string {
+  if (r.spooled) return QUEUED
   if (r.onsenId == null) return 'Onsen 已接受這則訊息，未回傳訊息編號；請勿重送。'
   return r.held ? HELD : `sent (id: onsen:${r.onsenId})`
 }
 
-export type SayAsk = { idemKey?: string; chat: string; sender: string; text: string; kind?: string; turn_id?: string | null; replyTo?: string | null; thread?: string | null
-  silent?: boolean; fileIds?: string[]; attachments?: Array<{ name: string; mime?: string; size?: number }> }
+export type SayAsk = { idemKey?: string; session?: string | null; chat: string; sender: string; text: string; kind?: string; turn_id?: string | null; replyTo?: string | null; thread?: string | null
+  onWritten?: (id: string) => void; trackClaim?: boolean; silent?: boolean; fileIds?: string[]; attachments?: Array<{ name: string; mime?: string; size?: number }> }
 /** The owner's direct conversation for system warnings and ops notices. */
 export const MEMBER_CHAT = /^member:([a-z0-9][a-z0-9_.-]{0,63})$/
 export const memberChat = (name: string): string => `member:${name}`
@@ -179,26 +195,41 @@ export const memberChat = (name: string): string => `member:${name}`
 /** what the agent says, written into Onsen; then the bridge's report waited for (WAIT_MS) */
 export class ConnectorSay {
   readonly stats = { written: 0, duplicates: 0, retries: 0, refused: 0, delivered: 0, held: 0, direct: 0, reply_unknown: 0, reacted: 0, edited: 0, thread_dropped: 0 }
-  constructor(private o: { request: Request; ids: OnsenIds; agent: string; log: Log; waitMs?: number; pollMs?: number; retryMs?: number[] }) {}
+  constructor(private o: { request: Request; ids: OnsenIds; agent: string; log: Log; spool?: (message: PendingMessage) => void; waitMs?: number; pollMs?: number; retryMs?: number[] }) {}
   private sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
   async say(a: SayAsk): Promise<Said> {
+    const sent_at = new Date().toISOString() // original order, before any asynchronous lookup
     const to = MEMBER_CHAT.exec(String(a.chat))?.[1]
-    const cid = to ? '' : await this.o.ids.conversation(a.chat)
+    let cid = ''
+    try { if (!to) cid = await this.o.ids.conversation(a.chat) }
+    catch (e) { if (!this.o.spool || !timedOut(e)) throw e }
     let reply: string | null = null
-    if (!to && a.replyTo != null && String(a.replyTo) !== '') {
+    if (cid && a.replyTo != null && String(a.replyTo) !== '') {
       reply = await this.o.ids.message(a.chat, String(a.replyTo)).catch(e => { this.o.log('warn', `connector: reply_to ${a.replyTo}: ${e instanceof Error ? e.message : e}`); return null })
       if (reply == null) { this.stats.reply_unknown++; this.o.log('info', `connector: reply_to ${a.replyTo} is not a message Onsen knows in chat ${a.chat}: written without it`) }
     }
-    const body: Record<string, unknown> = { ...(to ? { to } : { conversation_id: cid }), idem_key: a.idemKey ?? `c:${this.o.agent}:${to ? `to-${to}` : cid}:out:${randomUUID()}`, sender: a.sender, body: a.text,
-      kind: a.kind ?? 'text', sent_at: new Date().toISOString(), ...(reply != null ? { reply_to_message_id: reply } : {}),
+    const body: MessageBody = { ...(to ? { to } : cid ? { conversation_id: cid } : {}),
+      idem_key: a.idemKey ?? `c:${this.o.agent}:${to ? `to-${to}` : cid || a.chat}:out:${randomUUID()}`, sender: a.sender, body: a.text,
+      kind: a.kind ?? 'text', sent_at, ...(reply != null ? { reply_to_message_id: reply } : {}),
       ...(a.thread ? { thread: String(a.thread) } : {}), ...(a.silent ? { urgency: 'silent', meta: { silent: true } } : {}),
       ...(a.turn_id ? { turn_id: String(a.turn_id).slice(0, 120) } : {}),
       ...(a.fileIds?.length ? { attachment_file_ids: a.fileIds } : {}), ...(a.attachments?.length ? { attachments: a.attachments } : {}) }
+    const enqueue = (): Said => {
+      // No client_msg_id on this endpoint. Preserve the exact /v1/messages
+      // write, including its idem_key, even if the response alone was lost.
+      this.o.spool!({ body, chat: a.chat, session: a.session, ...(!cid && !to && { replyTo: a.replyTo }) })
+      return { spooled: body.idem_key, onsenId: null, conversationId: cid, ids: [], held: false }
+    }
+    if (!cid && !to) return enqueue()
     const waits = this.o.retryMs ?? RETRY_MS
     let r: { status: number; json: any } | null = null, err = ''
     for (let i = 0; ; i++) {
-      try { r = await this.o.request('POST', '/v1/messages', body, TRY_MS); err = '' } catch (e) { r = null; err = sendError(e) }
+      try { r = await this.o.request('POST', '/v1/messages', body, TRY_MS); err = '' } catch (e) {
+        if (this.o.spool && timedOut(e)) return enqueue()
+        r = null; err = sendError(e)
+      }
+      if (this.o.spool && (r?.status === 408 || r?.status === 504)) return enqueue()
       if (r && r.status >= 200 && r.status < 300) break
       // WO-197 (segment 2, sonn's ruling 9): a thread Onsen does not have in this conversation (a Telegram topic number a lane kept from before the
       // switch): written again without it, once
@@ -221,11 +252,15 @@ export class ConnectorSay {
     if (d.duplicate) this.stats.duplicates++; else this.stats.written++
     if (d.message_id == null && d.id == null) {
       warnWrite(this.o.log, 'POST', '/v1/messages', { chat: a.chat }, `HTTP ${r!.status} accepted without a message id`)
-      return { onsenId: null, conversationId: conv, ids: [], held: false }
+      return { onsenId: null, conversationId: conv, ...(a.trackClaim && reply != null ? { replyToMessageId: reply } : {}), ids: [], held: false }
     }
     const id = String(d.message_id ?? d.id)
-    if (d.delivery === 'sent') { this.stats.direct++; return { onsenId: id, conversationId: conv, ids: [], held: false } }   // nothing draws it
-    return this.waitReport(id, conv, a.chat)
+    a.onWritten?.(id)
+    let said: Said
+    if (d.delivery === 'sent') { this.stats.direct++; said = { onsenId: id, conversationId: conv, ids: [], held: false } }   // nothing draws it
+    else said = await this.waitReport(id, conv, a.chat)
+    if (a.trackClaim && reply != null) said.replyToMessageId = reply
+    return said
   }
 
   /** the bridge's report: GET /messages/<id> until delivery leaves pending (WAIT_MS at most) */

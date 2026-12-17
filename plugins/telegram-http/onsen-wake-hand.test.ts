@@ -108,7 +108,7 @@ test('#28 handoff_main: one row (handoff, ordered, main_now, its M1 item); the r
   expect(M().mainPhase()).toBe('idle')
   const k = rows.length
   const r = await start(peer('能答應週五給報表嗎？'))
-  await call(r, 'handoff_main', { text: 'Eve 要週五報表，要主線決定' })
+  await call(r, 'handoff_main', { urgency: 'now', text: 'Eve 要週五報表，要主線決定' })
   const h = since(k).filter(x => x.rule === 'handoff_main')
   expect(h).toHaveLength(1)
   const item = M().items(x => x.kind === 'handoff' && x.event === r.id)[0]!

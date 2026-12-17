@@ -61,7 +61,8 @@ test('a worker\'s line with a heading, a table and bold goes out as a rich messa
   expect(c.body.disable_notification).toBeUndefined()
   expect(c.body.rich_message.markdown).toBe(`〔sonn\\_lab·工作線#1〕\n\n${BODY('sonn_lab.worker.1')}`)       // the label's _ escaped, a blank line after it; the body as written
   expect(plainFor('sonn_lab.worker.1')).toEqual([])
-  expect(d.log()).toMatch(/lane line sent: method=sendRichMessage chat=1828 message=\d+ topic=7001 ms=\d+/)
+  // The mock sees the request before the daemon receives the reply and logs the message ID.
+  expect(await until(() => /lane line sent: method=sendRichMessage chat=1828 message=\d+ topic=7001 ms=\d+/.test(d.log()), 2000)).toBe(true)
 }, 30000)
 
 test('a rendering error falls back to plain text once (label, line break, body), in the topic', async () => {

@@ -3,7 +3,7 @@ import { switchOn } from './fleet-config.ts'
 
 // verdict: accepted since Onsen 0.44.1, listed from 0.44.5; its own switch (ONSEN_VERDICT) had been default off like the others
 const previousFeatures = ['verdict', 'work', 'rows.detail', 'rows.job', 'rows.shell', 'capabilities', 'queue.priority'] as const
-const names = [...previousFeatures, 'work.context', 'blockers.model_refused'] as const
+const names = [...previousFeatures, 'work.context', 'blockers.model_refused', 'handoff_wakes', 'background.reasons'] as const
 type Feature = typeof names[number]
 
 /** A blank machine setting follows the server. Keep the existing member lists as explicit overrides. */
@@ -27,6 +27,12 @@ export class ObservationAccepts {
     if (!this.has('blockers.model_refused') && o.sessions?.some(s => s.blockers.some(b => b.reason === 'model_refused'))) {
       o = { ...o, sessions: o.sessions.map(withoutModelRefusal) }
     }
+    if (!this.has('background.reasons') && (o.background?.agents_reason || o.background?.screen_reason)) {
+      const { agents_reason, screen_reason, ...counts } = o.background
+      o = { ...o, background: counts }
+    }
+    if (!this.has('handoff_wakes') && o.sessions?.some(s => s.handoff_wakes))
+      o = { ...o, sessions: o.sessions.map(({ handoff_wakes, ...s }) => s) }
     if (!this.has('work.context')) {
       if (o.work) {
         const { context_limit, context_pct, context_at, compactions, session_start_by, ...work } = o.work

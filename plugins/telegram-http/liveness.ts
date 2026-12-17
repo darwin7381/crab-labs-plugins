@@ -17,6 +17,7 @@
  */
 import { readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs'
 import { join } from 'node:path'
+import { linesBack } from './transcript-lines.ts'
 
 export const TRANSCRIPT_TAIL_BYTES = 64 * 1024
 
@@ -158,4 +159,31 @@ export function lastGenuineAssistantFile(path: string, accept: (r: GenuineCandid
     }
     return null
   } catch { return null }
+}
+
+// Blocks of the same response can straddle a sibling's PostToolUse. Its
+// first block is the latest safe cutoff for a tool that response issued.
+// No transcript or an incomplete window gives no usable delivery history.
+export function assistantStart(path: string | null): number {
+  if (!path) return 0
+  try {
+    const size = statSync(path).size
+    const fd = openSync(path, 'r')
+    try {
+      let id: string | undefined, start = 0
+      const floor = Math.max(0, size - 8 * 1024 * 1024)
+      for (const line of linesBack(fd, size, floor, 8 * 1024 * 1024)) {
+        if (!line.text.includes('"assistant"')) continue
+        const row = JSON.parse(line.text)
+        if (row?.isSidechain || !isGenuineAssistant(row)) continue
+        const key = row.message?.id ?? row.requestId
+        if (start && key !== id) return start
+        id = key
+        const at = Date.parse(row.timestamp)
+        if (!Number.isFinite(at)) return 0
+        start = start ? Math.min(start, at) : at
+      }
+      return floor ? 0 : start
+    } finally { closeSync(fd) }
+  } catch { return 0 }
 }

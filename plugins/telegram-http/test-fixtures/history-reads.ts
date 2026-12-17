@@ -9,7 +9,7 @@ import { mock } from 'bun:test'
 
 const dir = process.argv[2]!
 const path = (n: string) => join(dir, n)
-const counted = (p: unknown) => typeof p === 'string' && /\/(lanes|ledger|routing)(?:\.\d+)*\.jsonl$/.test(p)
+const counted = (p: unknown) => typeof p === 'string' && /\/(lanes|ledger|routing|state)(?:\.\d+)*\.jsonl$/.test(p)
 const files = new Set<number>()
 let bytes = 0, hourly: (() => void) | undefined
 const original = { ...fs }
@@ -127,5 +127,36 @@ for (let i = 0; i < 100 && !fs.readFileSync(path('lanes.jsonl'), 'utf8').include
 for (let i = 0; i < 100 && L.runningLanes().length; i++) await Bun.sleep(20)
 assert.ok(fs.readFileSync(path('lanes.jsonl'), 'utf8').includes('"kind":"spawn"'))
 assert.equal(L.runningLanes().length, 0)
+// A self Item names the lane directly, without a preceding thread lookup.
+const self = { id: '17', kind: 'self', version: 1, session_id: recent.id, from: 'desk' }
+L.routeOwnItem(self as any, { kind: 'self', from: 'desk', onsen_item_id: '17', onsen_version: 1 }, 'return to the worker')
+assert.equal(s.lanes[recent.id]?.session_id, recent.session_id)
+assert.equal(L.__journal().rows('run', r => r.event === 'item-17-v1').at(-1)?.lane, recent.id)
+
+// The original POST and Call are older than a bounded tail. Only the normal
+// boot fold visits that prefix, and newer ownership cannot replace the old one.
+const { Journal } = await import('../lanes-state.ts')
+const { ResumeItems } = await import('../onsen-resume.ts')
+const j = new Journal(L.__journal().path, () => Date.parse(now) + 10_000)
+const item = { kind: 'call', onsen_item_id: '23' }
+const claim = { item: '23', call: '46', claim: 'a', event: 'e' }
+j.write('event', 'e', 'open', { from: 'eve', btcc_msg_id: '123', onsen_items: [item] })
+j.write('msg', 'delivery', 'bound', { event: 'e', gen: 'old', prompt_id: 'p', onsen_items: [item] })
+const entry = { key: 'key', session: 'sid' }
+const turn = j.write('main', 'old', 'in_turn', { pid: 11, peer_claims: [claim], prompt_id: 'p',
+  resume_items: [{ ...entry, create: { body: { text: '原本的續接句' } } }] })!
+const at = turn.ts
+fs.appendFileSync(j.path, (JSON.stringify({ ts: at, rec: 'wake', id: 'padding', note: '字'.repeat(400) }) + '\n').repeat(2000))
+new Journal(j.path, () => Date.parse(at) + 1).write('main', 'old', 'gone', { peer_claims: [], resume_items: [{ ...entry, id: 'ack' }] })
+const boot = new Journal(j.path, () => Date.parse(at) + 2)
+boot.load(true, dir)
+const resumes = new ResumeItems(() => boot.lastMain!, entries => { boot.lastMain!.resume_items = entries },
+  () => undefined, () => false, () => false, () => {}, () => {}, () => {}, () => undefined)
+await bounded('restoreLines', () => resumes.restoreLines(boot, boot.rows('msg')))
+assert.equal(boot.lastMain!.resume_items[0].text, '原本的續接句')
+await bounded('savedMainCall', () => assert.deepEqual(L.savedMainCall('eve', 'delivery', at, dir), { call: '46', reply_to: '123' }))
+boot.write('main', 'next', 'idle', { pid: 12, resume_items: null })
+assert.equal(boot.resumeText('key'), undefined)
+await bounded('savedMainCallAppend', () => assert.equal(L.savedMainCall('eve', '46', at, dir)?.call, '46'))
 console.log(JSON.stringify(observed))
 process.exit(0)

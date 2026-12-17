@@ -542,3 +542,79 @@ test('on restart a slow group check holds its first mention while the bot contin
     expect(writes.lastIndexOf('PUT /api/onsen/v1/bridge/chats/-23/members/lab-a')).toBeLessThan(writes.lastIndexOf('POST /api/onsen/v1/bridge/messages'))
   } finally { release(); probe.mockRestore() }
 })
+
+const receipt = (id: number, state = 'blocked', more = {}) => ({
+  type: 'receipt', member: 'lab-a', chat: '42', client_msg_id: String(id), message_id: String(9000 + id),
+  at: new Date().toISOString(), state, blocked_by: 'usage_limit', ...more,
+})
+const warnings = (token = a) => tg.callsOf(token, 'sendMessage').filter(m => m.text.startsWith('⚠️')).map(m => m.reply_parameters.message_id)
+
+test('TG 9676: 40 fresh blocked receipts on old messages draw nothing, a new wall refusal draws once', async () => {
+  const old = new Date(Date.now() - OLD_MS - 1000).toISOString()
+  for (let id = 1; id <= 40; id++) await bridge.drawer.enqueue(receipt(id, 'blocked', { message_sent_at: old }))
+  const fresh = receipt(41, 'blocked', { message: { sent_at: new Date().toISOString() } })
+  // A refused first attempt also has in_session and seen. Neither means there was a reply.
+  for (const state of ['in_session', 'seen', 'blocked', 'blocked']) await bridge.drawer.enqueue({ ...fresh, state })
+  expect(warnings()).toEqual([41])
+})
+
+test('TG 9676: use Telegram send time or one scoped history lookup, never receipt time or a guess', async () => {
+  onsen.identities.set('42', 'person')
+  const id = tg.text(a, 42, 'old', { date: Math.floor((Date.now() - 3 * 3600_000) / 1000) })
+  await confirmed()
+  await bridge.drawer.enqueue(receipt(id, 'blocked', { message_id: onsen.messages[0].id }))
+  const recent = tg.text(a, 42, 'new')
+  await confirmed()
+  await bridge.drawer.enqueue(receipt(recent, 'blocked', { message_id: onsen.messages[1].id }))
+  const at = new Date().toISOString()
+  onsen.answers.push(
+    { path: /GET .*\/messages\/9051$/, status: 200, json: { message: { agent: 'lab-a', id: 9051, chat: '42', client_msg_id: '51', at } } },
+    { path: /GET .*\/messages\/9052$/, status: 503, json: {} },
+    { path: /GET .*\/messages\/9053$/, status: 200, json: { agent: 'lab-b', at } })
+  for (const n of [51, 52, 52, 53]) await bridge.drawer.enqueue(receipt(n))
+  expect(warnings()).toEqual([recent, 51])
+  expect(onsen.requests.filter(r => r.method === 'GET' && r.path.includes('/messages/'))).toHaveLength(3)
+})
+
+test('TG 9676: a later agent reply or completed turn suppresses replays across restart, scoped to that bot', async () => {
+  const sent_at = new Date().toISOString()
+  await bridge.drawer.enqueue(receipt(71, 'in_session'))
+  await bridge.drawer.enqueue(receipt(72, 'seen'))
+  await bridge.drawer.enqueue({ ...feedMessage('lab-a', '9073', 'answered'), chat: '42' })
+  await bridge.drawer.enqueue(receipt(74, 'turn_end', { outcome: 'done' }))
+  await bridge.drawer.enqueue(receipt(75, 'seen'))
+  await bridge.drawer.enqueue(receipt(76, 'seen'))
+  await bridge.drawer.enqueue({ ...feedMessage('lab-a', '9077', 'explicit reply'), chat: '42', reply_to_client_msg_id: '75' })
+  bridge.state.flush()
+  const restarted = restartDrawer()
+  try {
+    for (const n of [71, 72, 74, 75, 76]) await restarted.drawer.enqueue(receipt(n, 'blocked', { sent_at }))
+    await restarted.drawer.enqueue(receipt(71, 'blocked', { member: 'lab-b', sent_at }))
+    expect(warnings()).toEqual([76])
+    expect(warnings(b)).toEqual([71])
+  } finally { await restarted.stop() }
+})
+
+test('TG 9676: startup removes legacy warnings for old and answered originals and keeps a recent refusal', async () => {
+  const now = Date.now()
+  for (const id of [81, 82, 83, 84, 85]) bridge.state.data.blocked['lab-a:42:' + id] = {
+    member: 'lab-a', chat: '42', msg: 100 + id, at: id === 84 ? now - OLD_MS - 1000 : now,
+  }
+  bridge.state.flush()
+  const restarted = restartDrawer()
+  restarted.onsen.token = () => 'test'
+  onsen.answers.push(...[81, 82, 83].map(id => ({
+    path: new RegExp('GET .*/messages/tg:' + id + '$'), status: 200,
+    json: { agent: 'lab-a', chat: '42', client_msg_id: String(id), direction: 'in',
+      at: new Date(now - (id === 81 ? OLD_MS + 1000 : 1000)).toISOString(), response_message_ids: id === 82 ? ['9999'] : [] },
+  })))
+  onsen.answers.push({ path: /GET .*\/messages\/tg:85$/, status: 503, json: {} })
+  try {
+    for (const agent of restarted.agents.values()) agent.username = 'lab_' + agent.member.slice(-1) + '_bot'
+    await bridge.stop()
+    await restarted.register()
+    await restarted.syncEndpoints()
+    expect(tg.callsOf(a, 'deleteMessage').map(m => m.message_id)).toEqual([181, 182, 184])
+    expect(Object.keys(restarted.state.data.blocked)).toEqual(['lab-a:42:83', 'lab-a:42:85'])
+  } finally { await restarted.stop() }
+})

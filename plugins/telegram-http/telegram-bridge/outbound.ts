@@ -25,7 +25,7 @@ import { inChat } from '../outbound-log.ts'
 import { SEND_NOW } from '../control-wait.ts'
 import type { Agent } from './agent.ts'
 import { retryable, errSaid, type OnsenClient } from './onsen.ts'
-import { chatScope, type Progress, type RetryRec, type StateStore } from './state.ts'
+import { chatScope, type InboundRec, type Progress, type RetryRec, type StateStore } from './state.ts'
 import { editText, labelParts, MAX_CHUNK_LIMIT, sendTextParts, type Button } from './tg-format.ts'
 import { errText, TgError, TgTimeout } from './tg.ts'
 
@@ -173,7 +173,10 @@ export class Drawer {
     }
     // done: every part went (a file Onsen could not give us is the one exception: reported failed with the rest)
     const fileIds = progress.files.filter(n => n > 0)
-    this.st.sent[id] = { member: a.member, chat, text: progress.text, files: fileIds, label, at: this.now() }
+    const answer = !echo && msg.type !== 'system' && (msg.from === a.member || msg.from === 'agent:' + a.member)
+    this.st.sent[id] = { member: a.member, chat, text: progress.text, files: fileIds, label, at: this.now(),
+      ...(answer ? { answerAt: Date.parse(msg.sent_at ?? item.at) } : {}),
+      ...(answer && item.reply_to_client_msg_id != null ? { replyTo: String(item.reply_to_client_msg_id) } : {}) }
     if (rec) this.st.retries = this.st.retries.filter(r => r !== rec)
     this.d.state.dirty()
     this.stats.drawn++; a.stats.drawn++
@@ -293,6 +296,12 @@ export class Drawer {
     const chat = String(item.chat), id = String(item.client_msg_id ?? '')
     // Onsen supplies this recipient's Telegram alias only if its bot received the group message.
     if (!(age <= OLD_MS) || !id || (chat.startsWith('-') && !/^[1-9]\d*$/.test(id))) return
+    if (['delivered', 'in_session', 'seen', 'turn_end'].includes(item.state)) {
+      const person = this.d.state.rememberInbound(`${a.member}:${chat}:${id}`, this.now())
+      this.noteMessage(person, item)
+      if (item.state === 'in_session' || item.state === 'seen') person.takenAt ??= Date.parse(item.at)
+      if (item.state === 'turn_end' && (!item.outcome || item.outcome === 'done')) person.answered = true
+    }
     const fresh = age <= 10_000
     const typing = () => a.tg.call('sendChatAction', { chat_id: chat, action: 'typing' }).catch(() => {})
     await this.retryUnblock(a, chat)
@@ -309,22 +318,103 @@ export class Drawer {
       await this.block(a, chat, id, item)
     } else if (item.state === 'turn_end') {
       await this.unblock(a, chat, id)
-    } else if (item.state != null) {
+    } else if (item.state != null && item.state !== 'seen') {
       this.d.log('info', `${a.member}: receipt state ${String(item.state).slice(0, 20)} on tg:${id} in chat ${chat} is not drawn by this version`)
     }
     a.redrawPin(chat)
   }
 
+  // A receipt's at dates the state change. Only the original message (including
+  // the Telegram update saved by the poller) can establish the age of a warning.
+  private noteMessage(person: InboundRec, item: any): void {
+    const msg = item.message
+    const mid = item.message_id ?? msg?.id
+    if (mid != null) person.messageId ??= String(mid)
+    const sent = Date.parse(item.message_sent_at ?? item.message_at ?? item.sent_at ?? msg?.sent_at ?? msg?.at ?? msg?.created_at)
+    if (Number.isFinite(sent)) person.sentAt = Math.min(sent, person.sentAt ?? sent)
+    const handling = item.handling ?? msg?.handling
+    if (handling?.state === 'completed' || handling?.response_message_ids?.length ||
+        item.response_message_ids?.length || msg?.response_message_ids?.length) person.answered = true
+  }
+
+  // Legacy warnings have only the Telegram alias. The history detail route
+  // accepts either that alias or the Onsen message number, scoped to this bot.
+  private async lookupMessage(member: string, chat: string, id: string, person: InboundRec): Promise<void> {
+    person.checked = true
+    const mid = person.messageId
+    const ref = mid && /^\d+$/.test(mid) ? mid : 'tg:' + encodeURIComponent(id)
+    const query = new URLSearchParams({ agent: member, chat })
+    try {
+      const r = await this.d.onsen.req('GET', `/messages/${ref}?${query}`, undefined, { root: true, timeoutMs: 2000 })
+      const data = r.json?.data ?? r.json
+      const msg = data?.message ?? data
+      if (r.status !== 200 || !msg || msg.deleted || (msg.direction && msg.direction !== 'in') ||
+          (msg.agent && msg.agent !== member) || (msg.chat != null && String(msg.chat) !== chat) ||
+          (msg.client_msg_id != null && String(msg.client_msg_id) !== id) || (mid && msg.id != null && String(msg.id) !== mid)) return
+      this.noteMessage(person, { message: msg })
+      this.d.state.dirty()
+    } catch { /* No verified message time, no warning. */ }
+  }
+
+  // Unknown prevents a new warning but cannot prove that an existing, recent one should be deleted.
+  private async needsWarning(a: Agent, chat: string, id: string, item?: any): Promise<boolean | null> {
+    const person = this.d.state.rememberInbound(`${a.member}:${chat}:${id}`, this.now())
+    if (item) this.noteMessage(person, item)
+    if (person.answered) return false
+    if (person.sentAt == null && !person.checked) await this.lookupMessage(a.member, chat, id, person)
+    if (person.answered) return false
+    if (person.sentAt != null && this.now() - person.sentAt > OLD_MS) return false
+
+    // Even a refused first attempt gets in_session/seen. Require a reply too.
+    // An explicit reply belongs only to its target. For unquoted answers use
+    // Onsen order, falling back to message times for non-numeric ids.
+    for (const [mid, sent] of Object.entries(this.st.sent)) {
+      if (sent.answerAt == null || sent.member !== a.member || sent.chat !== chat) continue
+      if (sent.replyTo != null) {
+        if (sent.replyTo !== id) continue
+      } else {
+        if (person.takenAt == null) continue
+        const later = person.messageId && /^\d+$/.test(person.messageId) && /^\d+$/.test(mid)
+          ? BigInt(mid) > BigInt(person.messageId) : sent.answerAt > person.takenAt
+        if (!later) continue
+      }
+      person.answered = true
+      return false
+    }
+    return person.sentAt != null && person.sentAt <= this.now() ? true : null
+  }
+
+  /** Once this bot owns its endpoint, serialize upgrade cleanup with feed draws and deletion retries. */
+  async cleanupBlocked(a: Agent): Promise<void> {
+    for (const [key, rec] of Object.entries(this.st.blocked)) {
+      if (rec.member !== a.member) continue
+      const id = key.slice(`${a.member}:${rec.chat}:`.length)
+      await this.lane(chatScope(a.member, rec.chat), async () => {
+        if (this.st.blocked[key] !== rec) return
+        // A warning older than the window necessarily has an even older original.
+        if (rec.gone || this.now() - rec.at > OLD_MS || await this.needsWarning(a, rec.chat, id) === false)
+          await this.unblock(a, rec.chat, id)
+      })
+    }
+  }
+
   /** WO-199 (Chiron 07:10Z; Joey TG chiron:2865 ⚠️, which Telegram refuses as a reaction): a person's message blocked by a usage limit gets one
-   *  silent line under it, quoting it — 「⚠️ 被額度上限擋下，通了自動重送」 (and the reset, when Onsen knows it); its reaction is not touched. Once
+   *  silent line under it, quoting it — 「⚠️ 送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送」 (and the reset, when Onsen knows it); its reaction is not touched. Once
    *  the message is taken in again (in_session) or its turn ends, that line is deleted. One line per message: a second blocked keeps it. */
   async block(a: Agent, chat: string, id: string, item: any): Promise<void> {
     const key = `${a.member}:${chat}:${id}`
     if (!this.st.blocked) this.st.blocked = {}
     const had = this.st.blocked[key]
+    const needed = await this.needsWarning(a, chat, id, item)
+    if (!needed) {
+      if (had && needed === false) await this.unblock(a, chat, id)
+      return
+    }
     if (had && !had.gone) return
     if (had?.gone) { had.gone = false; this.d.state.dirty(); return }       // blocked again before its old line went: keep that line
-    const why = item.blocked_by === 'usage_limit' ? '被額度上限擋下，通了自動重送' : '被擋下，阻礙解除後自動重送'
+    // Joey TG 9392 (12-12): nothing he types is held for a limit; this line says what happened to the message: it went in, the limit refused it,
+    // it is unread, and it is sent again when the agent restarts or can answer
+    const why = item.blocked_by === 'usage_limit' ? '送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送' : '被擋下，阻礙解除後自動重送'
     const until = item.retry_after ? Date.parse(String(item.retry_after)) : NaN
     const d = new Date(until + 8 * 3_600_000), p2 = (n: number) => String(n).padStart(2, '0')
     const reset = Number.isFinite(until) ? `（重置 ${d.getUTCMonth() + 1}/${d.getUTCDate()} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}）` : ''

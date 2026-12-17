@@ -7,7 +7,7 @@
  *     own next hook event, and the episode ends at its next Stop. The lanes' wall (lanes.ts S.wall) is another record and never moves this one.
  *     The keeper's clear releases one program offer. Any new item (a person's message or a program's) can probe the wall (WO-200; Joey TG 9090).
  * M1. One record per item meant for the main: queued → offered(gen) → bound(gen, prompt_id) → done.
- *     The one rule: an item is done only when the turn it was bound to ends with Stop. How a turn that had no normal end ended decides the rest
+ *     A final Stop finishes the turn. On a cut, targeted replies move to one review handoff until explicit checkoff (WO-S1). For the rest
  *     (WO-201, Chiron mesh-13184): a compaction inside it is no end (the turn goes on); no genuine model output after the item was bound (liveness.ts,
  *     the shared predicate): offered once more (settle; a non-account StopFailure: after a backoff, with a cap: failTurn); output already there (the
  *     process gone, another session, a non-account StopFailure): held with a continuation line. A process loss can lead the next delivery.
@@ -20,8 +20,11 @@
  *     pull into a turn) and keeps the turn's edges. Held items stay queued and are offered the moment the record turns idle.
  * One writer: the tg daemon. Information (the digest) is never offered alone: it rides the next offer or pull.
  */
+import { COUNTDOWN_MAX_MINUTES, countdownEnabled, type Countdown } from './lanes-countdown.ts'
+import { alertKinds, callKinds, canWait, deadlineWindowStart, idleDelay, personOrHalt, renderGroups, sameMatter, waitForStop, waitLimit, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
+import type { Selection } from './lanes-completed.ts'
 import type { Journal, Row } from './lanes-state.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
@@ -32,13 +35,16 @@ import { isNonPersonKind, type CallCheck, type CallWait } from './onsen-client.t
 import { REG_SETTLE_MS, type Registry } from './onsen-status.ts'
 import { hhmmTaipei, personCanProbe } from './usage-wall.ts'
 
+// Older readers only deliver a targeted row to that exact session UUID. They
+// must leave private notices queued until a reader can render their payload.
+export const PRIVATE_MAIN_TARGET = 'main:private'
 export type MailboxView = { lines: string[]; cards: number[] }
 type DeliveryInfo = { mailbox?: MailboxView; mentions: { text: string; posts: string[] } | null }
 
 export type MainWall = { walled: boolean; clearedMs: number | null; lastWallMs?: number | null; resets_at?: string | null }
 
 export type Notif = { method: string; params: unknown }
-export type ItemKind = 'joey' | 'peer' | 'alert' | 'digest' | 'handoff' | 'carry'
+export type ItemKind = 'joey' | 'peer' | 'alert' | 'digest' | 'handoff' | 'carry' | 'ledger_summary'
 export type Via = 'tg' | 'inbox'
 export type MainPhase = 'starting' | 'idle' | 'in_turn' | 'walled' | 'gone'
 export type StopCommand = { from: string; message_id: string }
@@ -46,14 +52,23 @@ export type EndReason = 'asked' | 'killed' | 'exited' | 'replaced'
 /** WO-215: SessionEnd reasons that end a session while its process goes on (Claude Code hooks: /clear, an in-session /resume) */
 const SESSION_SWITCH: ReadonlySet<string> = new Set(['clear', 'resume'])
 export const SESSION_START_WITH_CONTEXT: ReadonlySet<string> = new Set(['startup', 'clear', 'compact'])
-type CutTurn = { at: number; why: string; retry_at?: number; background_agents?: number }
 type UndeliveredNotice = { at: number; items: UndeliveredItem[] }
 
-import { mayTakeItem, personMember, personMessage, type ItemRef } from './onsen-items.ts'
+import { callSenders, hasCallFrom, mayTakeItem, personMember, personMessage, type ItemRef } from './onsen-items.ts'
+import { takeModeActive } from './onsen-take.ts'
 import type { ItemReceiver, Outcome, ReportFields } from './onsen-receive.ts'
+import { ACCOUNT_WALL, ResumeItems, resumeNotification, resumeText, type CutTurn, type ResumeLine } from './onsen-resume.ts'
+
+/** A claimed Item carries its earlier quota refusal across daemon restarts. */
+export function itemCanProbeWall(ref: ItemRef): boolean { return !ref.reason?.startsWith('usage_limit') }
 
 export type MainEnv = {
+  takingItems?: () => boolean
+  writeItem?: import('./onsen-item-writes.ts').ItemWriter
+  writtenItemId?: (key: string) => string | undefined
+  peerDelivery?: (session: string, meta?: Record<string, string>, refs?: ItemRef[], at?: number) => void
   itemReceiver?: () => ItemReceiver | undefined
+  restartSession?: (retryPid?: number) => Promise<string>
   journal: Journal
   agent: string
   log: (level: 'info' | 'warn' | 'error', msg: string) => void
@@ -63,7 +78,7 @@ export type MainEnv = {
   streamOpen: (pid: number) => boolean
   /** the information that rides a delivery (the digest): its text and its item fields (`events`: event id → the record version shown; `items`); null = nothing new */
   mailboxForDigest?: () => Promise<MailboxView> | null
-  info: (mailbox?: MailboxView) => { text: string; fields: Record<string, unknown> } | null
+  info: (mailbox?: MailboxView, wakes?: WakeCounts) => { text: string; fields: Record<string, unknown> } | null
   /** 1.59.37 (Epeius #202460): these items of a main turn an account wall cut were handed back (queued again): what their offer told the main is not
    *  told (lanes.ts cardsUntold: a digest's cards) */
   wallCut?: (items: Row[]) => void
@@ -71,6 +86,8 @@ export type MainEnv = {
   done: (item: Row) => void
   /** an item left done: its turn went on after the Stop that closed it (whatever `done` set is undone) */
   undone: (item: Row) => void
+  /** One manual handoff for a cut batch. A review also has one delivery and a Joey report. */
+  holdClosed?: (id: string, items: { row: Row; text: string }[], review?: boolean) => void
   /** a line to Joey from the router (push), with the rule that sent it; `events`: the M3 events the line is about (it meets their Joey line) */
   tellJoey: (text: string, rule: string, events?: string[]) => void
   /** Scheduled probe of the lanes' rate limit, when the router itself is doing the probing. */
@@ -124,7 +141,7 @@ export type MainEnv = {
   /** 002w (D): a tool call of the main went through (its PostToolUse): the daemon meets what it completed (a scheduler receipt) */
   toolDone?: (name: string, input: any, response: string, error: boolean, exitCode?: number) => void
   /** 002w (D): a tool call of the main the daemon refuses before it runs (a scheduler run completed twice): the hook's deny reason, or null */
-  toolGate?: (name: string, input: any) => string | null
+  toolGate?: (name: string, input: any) => string | null | Promise<string>
   /** lanes-golive (C3): items the main's turn took in (bound: offered and opened a turn, or pulled at a boundary): with lanes on this is the one evidence
    *  that the main has a delivery (the fleet's transcript receipt is not read for it), e.g. a scheduler run's start receipt */
   bound?: (items: Row[]) => void
@@ -150,8 +167,10 @@ export type MainEnv = {
 
 export type MainEvent = {
   event: string; session_id?: string; prompt_id?: string; pid?: number; transcript_path?: string; source?: string
+  /** Delivery ids outside the text of a task notification, when the prompt contains one. */
+  channel_dids?: string[]
   stop_hook_active?: boolean; task_list_id?: string
-  error?: string; tool_name?: string; tool_timeout_ms?: number; tool_input?: any; tool_brief?: Record<string, string>; tool_response?: string; tool_error?: boolean; tool_exit_code?: number; dids?: string[]; phase?: 'check' | 'final'; reason?: string
+  error?: string; tool_name?: string; tool_timeout_ms?: number; tool_input?: any; tool_brief?: Record<string, string>; tool_response?: string; tool_error?: boolean; tool_exit_code?: number; dids?: string[]; phase?: 'check' | 'owed' | 'final'; owed_mids?: string[]; reason?: string
   /** 002r: the event fired inside a subagent of the main (the hook input's agent_id): not the main's turn */
   sub?: boolean
   /** 1.59.40 (Chiron #203028): main-hook.py's description of a SessionStart that came with no source (its input's keys, the process's parent): logged */
@@ -162,14 +181,26 @@ export type MainEvent = {
 export type Turn = { prompt_id: string; started_at: string | null; prev_started_at: string | null
   items: Array<{ id: string; kind: string; content: string; user: string }>; calls: Array<{ name: string; input: any; result: string; error: boolean }> }
 type AidItem = { mid: string; kind: string; user: string; no_reply: boolean; system: boolean; body: string }
-export type MainReply = { accepted?: boolean; additionalContext?: string; block?: string; turn?: Turn; proposals?: unknown[]; curator?: boolean
-  items?: AidItem[]; outputs?: Output[]; context?: { items: AidItem[]; outputs: Output[] }; mark_no_reply?: string; deny?: string }
+export type MainReply = { item_stop?: 'check' | 'done'; accepted?: boolean; additionalContext?: string; block?: string; turn?: Turn; proposals?: unknown[]; curator?: boolean
+  items?: AidItem[]; outputs?: Output[]; context?: { items: AidItem[]; outputs: Output[] }; mark_no_reply?: string; mark_reply_to?: string; deny?: string }
 type Output = { to: string; reply_to: string; text: string }
+
+/** Silence allowed by an open tool's own deadline, including its completion margin. */
+export function toolSilenceMs(declared: unknown, takeTool?: string): number {
+  const mcp = takeTool?.startsWith('mcp__')
+  const timeout = Number(declared ?? (mcp ? process.env.MCP_TOOL_TIMEOUT : undefined))
+  if (Number.isFinite(timeout) && timeout > 0) return Math.round(timeout * 1.25)
+  // These calls can be working off-process without emitting stream output until the result.
+  return mcp || takeTool === 'WebFetch' ? Infinity : 0
+}
 
 const num = (k: string, d: number): number => { const n = Number(process.env[k] ?? d); return Number.isFinite(n) ? n : d }
 /** 疑似卡死: a gen that owes a hook event (a turn open, or an offer unbound) has sent none for this long */
 export let MAIN_STUCK_MS = num('LANES_MAIN_STUCK_MS', 600_000)
 /** WO-164: how long a batched item waits for a delivery before it leads one itself (LANES_DEFER_MAX_WAIT_S, the cards' batch window; 0 = no limit) */
+/** v2 take: how far apart two idle readings of the status record settle a released resume input (statusIdle; never a turn's end since 1.59.31) */
+export let MAIN_IDLE_CONFIRM_MS = num('LANES_MAIN_IDLE_CONFIRM_MS', 4_000)
+export const __setMainIdleConfirmMs = (ms: number): void => { MAIN_IDLE_CONFIRM_MS = ms }
 export const batchWaitMs = (): number => { const n = num('LANES_DEFER_MAX_WAIT_S', 2700); return n > 0 ? n * 1000 : 0 }
 export const __setMainStuckMs = (ms: number): void => { MAIN_STUCK_MS = ms }
 /** 002x: the offer's own bound. An idle gen binds an offer within two seconds (1,304 offers of 002v and 002w: the slowest took 1.6 s); one still
@@ -188,6 +219,8 @@ export const CUT_REOFFERS = 1
 export let MAIN_FAIL_MAX = num('LANES_MAIN_FAIL_MAX', 3)
 export const __setMainFailMax = (n: number): void => { MAIN_FAIL_MAX = n }
 const BODY_MAX = 4000
+const REVIEW_PREVIEWS = 30
+const LEGACY_REVIEW_MS = 60 * 60_000
 // Before the first registration there is no pid to own an undelivered episode. This M2 row is always gone.
 const UNREGISTERED = 'unregistered'
 /** the first words of an event's text (the Stop check names each event it holds the turn for) */
@@ -195,6 +228,15 @@ const firstWords = (t: string): string => { const s = String(t ?? '').replace(/\
 const WALL_WORD: Record<string, string> = { rate_limit: '模型額度用完了', authentication_failed: '模型登入失效', billing_error: '模型帳務出錯', account_on_hold: '模型帳號被暫停',
   oauth_org_not_allowed: '模型帳號不被允許', cloud_credential_error: '模型憑證出錯' }
 
+
+// Mailbox cards name the letter directly. A pushed letter carries its number
+// as btcc_msg_id, except when a take claim provides the original mail_id.
+export function deliveryMailId(r: Row, event?: Row): string | undefined {
+  const m = r.notif?.params?.meta
+  const id = m?.mail_id ?? r.onsen_items?.[0]?.mail_id ?? (m?.line === 'mail' ? m.btcc_msg_id : undefined)
+    ?? event?.mail_id ?? /^mail-(\d+)$/.exec(r.event)?.[1]
+  return id != null ? String(id) : undefined
+}
 
 export type MainApi = ReturnType<typeof createMain>
 /** one M1 + M2 per lanes instance (the tg daemon has one; tests load several) */
@@ -212,7 +254,7 @@ export function createMain(E: MainEnv) {
   const lastEventAt = new Map<string, number>()          // gen → ms of its last hook event (silence = the stuck rule)
   /** 1.59.38: prompt ids this daemon life saw a hook event of (a turn it watched run; a restart starts empty) */
   const seenPrompts = new Set<string>()
-  const toolBound = new Map<string, number>()            // gen → ms the open tool may stay silent: its own declared timeout (0 = it declares none)
+  const toolBound = new Map<string, number>()            // gen → permitted silence while its tool is in flight
   const pendingEnd = new Map<string, EndReason>()        // gen → why it is about to end (asked: /restart; replaced: /main renew)
   const outputs = new Map<string, Output[]>()            // prompt id → the reply / send_to_agent calls of that turn (answered gate)
   const calls = new Map<string, Turn['calls']>()          // prompt id → every tool call of that turn with its result (the summary gate)
@@ -228,25 +270,74 @@ export function createMain(E: MainEnv) {
   let offering = false
   // A final Stop can arrive during an awaited stream write. Its cleared guard must stay cleared.
   let finalStops = 0
+  let localResumeInFlight: CutTurn | undefined
   let pumpPending = false
   let seq = 0
   let restoredThrough = 0
   let nextTaskScan = 0
 
   const J = (): Journal => E.journal
+  // An Item receipt changes the journal version, but does not change the main's ability to accept an offer.
+  const resumeWrites = new WeakMap<Row, number>()
+  const deliveryVersion = (g: Row): number => g.version - (resumeWrites.get(g) ?? 0)
+  const takingItems = E.takingItems ?? (() => takeModeActive(E.itemReceiver?.()?.mode))
+  const resumes = new ResumeItems(latestMain, entries => {
+    const g = latestMain()
+    const row = J().write('main', g?.id ?? UNREGISTERED, g?.state ?? 'gone', { resume_items: entries.length ? entries : null })
+    if (row) resumeWrites.set(row, (resumeWrites.get(row) ?? 0) + 1)
+  }, () => takingItems() ? E.itemReceiver?.() : undefined, resumeDelivered, id => items(r => (r.state === 'offered' || r.state === 'queued' && (r.resume_input_gen || inFlight.has(r.id)))
+    && r.onsen_items?.[0]?.onsen_item_id === id).length > 0, (id, reason) => {
+    for (const r of items(r => r.state !== 'done' && r.onsen_items?.[0]?.onsen_item_id === id)) closeItem(r, { reason })
+  }, () => { void pump('resume-ready') }, write => E.writeItem?.(write), key => E.writtenItemId?.(key))
+  // S4 owns cannot_move/recovered, parked/cancelled and choose for take members.
+  const tellJoey: MainEnv['tellJoey'] = (...args) => { if (!takingItems()) E.tellJoey(...args) }
+  function retryRestart(g: Row, error: unknown): void {
+    E.log('warn', `lanes: main ${g.id} restart after ${g.item_restart}: ${error}; will retry`)
+    setMain(g, g.state as MainPhase, { item_restart_retry: g.item_restart, item_restart: null })
+  }
+  async function restartForReport(g: Row, reason: 'stuck' | 'usage_limit_probe', now = Date.now()): Promise<void> {
+    if (g.item_restart || !E.restartSession) return
+    // The wrapper may already have reused the tmux name. Keep the last attempt time until this PID's generation ends.
+    const retryPid = g.item_restart_at != null || g.item_restart_retry ? Number(g.pid) : undefined
+    setMain(g, g.state as MainPhase, { item_restart: reason, item_restart_at: now, item_restart_retry: null })
+    try { await E.restartSession(retryPid) }
+    catch (err) {
+      if (currentGen() === g && g.item_restart === reason && g.item_restart_at === now && E.pidAlive(Number(g.pid))) retryRestart(g, err)
+    }
+  }
   const aidItem = (r: Row): AidItem => { const m = metaOf(r.notif); return { mid: m.message_id || m.btcc_msg_id || r.id, kind: m.message_id ? 'tg' : m.btcc_msg_id ? 'mesh' : 'sys',
     user: String(m.user ?? ''), no_reply: m.no_reply === 'true' || J().get('event', r.event)?.peer_reply === 'none',
     system: m.user === 'lanes' || r.kind === 'handoff' || r.kind === 'carry', body: contentOf(r).slice(0, BODY_MAX) } }
+  // A wake is a successful stream offer led by a handoff. A retry that actually writes is
+  // another wake. Riders, hook pulls, failed writes and enqueue decisions never increment it.
+  let wakeTimes: number[] = []
+  const handoffWakes = (now = Date.now()) => wakeCounts(wakeTimes, now)
   /** boot: fold done by the caller (journal.load); pick the live gen */
   function initMain(): void {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
     lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear(); seenPrompts.clear()
-    const live = J().rows('main', r => r.state !== 'gone')
+    // Completed handoffs also count. Keep only recent timestamps across restart.
+    wakeTimes = []
+    const boot = Date.now()
+    const since = boot - 3600_000
+    for (const r of J().scan('msg', 'wakes')) for (const t of r.handoff_wakes) if (t > since) wakeTimes.push(t)
+    const live = J().pending('main')
+    // Recover interrupted writes before migrating old receipts, including those the previous daemon retired.
+    for (const batch of items(r => r.review_ids && r.state === 'queued')) groupMembers(batch)
+    const receiver = E.itemReceiver?.()
+    restoreCutReplies(boot, !!receiver)
+    // Retire the old local offer before a fresh Core claim can enter the queue.
+    if (receiver) for (const r of items(r => ['queued', 'offered', 'bound'].includes(r.state) && r.onsen_items?.length)) {
+      const cut = receiver.report(r.onsen_items, 'cut')
+      if (cut || r.state !== 'queued') closeItem(r, { reason: 'daemon-restart', gen: null })
+    }
     for (const g of live.slice(0, -1)) endGen(g, 'replaced')            // only one gen can be live
     const g = live[live.length - 1]
     if (g) {
       cur = g.id
       lastEventAt.set(g.id, Date.now())
+      if (receiver && (g.item_restart || g.item_restart_retry || g.item_restart_at != null))
+        setMain(g, g.state as MainPhase, { item_restart: null, item_restart_retry: null, item_restart_at: null })
       // A restart observes only records appended after this daemon started.
       if (g.state === 'in_turn' || g.interrupted_prompt) startCursor(g, g.interrupted_uuid)
     }
@@ -258,9 +349,10 @@ export function createMain(E: MainEnv) {
     }
     const at = latestMain()?.undelivered_since
     if (at != null) stuck = { gen: cur, prompt: null, at, undelivered: true }
-    const restored = J().rows('msg')
-    restoredThrough = restored.at(-1)?.n ?? 0
-    seq = restored.length
+    armCountdown(items(r => r.countdown && r.state === 'queued').at(-1))
+    resumes.restoreLines(J(), J().scan('msg', 'items'))
+    restoredThrough = J().lastMessage
+    seq = J().messageCount
   }
 
   // ------------------------------------------------------------------ M2 queries (everything else asks these)
@@ -332,22 +424,21 @@ export function createMain(E: MainEnv) {
    *  clear, and he is told it was refused. */
   function personNow(r: Row, g = currentGen()): boolean {
     if (r.kind !== 'joey') return false
-    if (r.onsen_items && !r.onsen_items.every((ref: ItemRef) => mayTakeItem(ref, 'usage_limit'))) return false
+    if (r.onsen_items && !r.onsen_items.every((ref: ItemRef) => mayTakeItem(ref, 'usage_limit') && itemCanProbeWall(ref))) return false
     if (!(accountFailure(r.reason) || accountCut(r))) return true
     const by = refusedBy(r)
     return by != null && !!g && by !== String(g.id)
   }
   /** An item already refused or interrupted by this wall waits for the clear. A person's own message never waits (personNow). */
   function wallAllows(r: Row, wall: ReturnType<typeof wallDelivery>, probe = false, g = currentGen()): boolean {
-    if (r.cut_by === 'gen_end') return !wall.active
+    if (r.cut_by === 'gen_end' && !accountFailure(r.reason)) return !wall.active
     if (!wall.active || probe) return true
     if (personNow(r, g)) return true
     // A queued refusal from an older journal only carries its stop_failure reason.
     const refused = accountFailure(r.reason) || accountCut(r)
-    // Joey TG 9090 (12-07, sandwich-master): holding program items behind a wall deadlocked it. The main switched from Fable to Opus at 13:52Z and
-    // could work, but only a person's message could probe, so handoffs, alerts and mail sat until Joey wrote at 14:49Z. Any item not yet refused by
-    // this wall probes it now (same pace as a person's: personCanProbe); one that the wall already refused waits for the clear its probe brings.
-    return wall.person && !refused && (!r.onsen_items || r.onsen_items.every((ref: ItemRef) => mayTakeItem(ref, 'usage_limit')))
+    // A fresh item can probe at the person's pace. A taken Item that this wall already
+    // refused waits for a clear, including when its refusal was recorded before this boot.
+    return wall.person && !refused && (!r.onsen_items || r.onsen_items.every(itemCanProbeWall))
   }
   /** WO-177 一: mainCanTake() for the live gen (false: no gen) */
   function mainCanTake(): boolean { const g = currentGen(); return !!g && canTake(g) }
@@ -379,34 +470,163 @@ export function createMain(E: MainEnv) {
   // ------------------------------------------------------------------ M1
   let didSeq = 0
   const newId = (): string => `m-${Date.now().toString(36)}-${(++didSeq).toString(36)}`
-  const items = (pred: (r: Row) => boolean): Row[] => J().rows('msg', pred)
+  // Queue operations never need completed deliveries. A continuing turn,
+  // resume or history lookup selects its own completed rows explicitly.
+  const items = (pred: (r: Row) => boolean): Row[] => J().pending('msg', pred)
+  const forPrompt = (p: string, pred: (r: Row) => boolean) => J().rows('msg', pred, { prompt: p })
   const itemCount = (rs: Row[]): number => rs.filter(r => r.kind !== 'digest').length
   const unsettled = (g: Row, p?: string): Row[] => items(r => (r.state === 'offered' || r.state === 'bound') && r.gen === g.id && (!p || r.prompt_id === p))
   const metaOf = (n: Notif): Record<string, string> => (((n?.params ?? {}) as any).meta ?? {}) as Record<string, string>
+  // WO-S10: the wake itself is an ordinary owed carry. Its folded row is the clock,
+  // including after a session switch. The timeout only nudges the usual delivery pump.
+  let alarm: Row | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timerAt = Infinity
+  // Reuse the handoff's original clock. Mail can enter the one-hour window
+  // after it was queued, including while the main is idle.
+  function countdownLimit(r: Row, event = r.event && J().get('event', r.event)): number {
+    let deadline = r.attention?.deadline ?? Infinity
+    const readBy = event?.mail_read_by ?? event?.body_deadline?.at
+    if (readBy) {
+      const at = Date.parse(readBy)
+      if (at < deadline) deadline = at
+    }
+    for (const ref of r.onsen_items ?? []) {
+      if (ref.kind !== 'mail' || !ref.deadline) continue
+      const at = Date.parse(ref.deadline)
+      if (at < deadline) deadline = at
+    }
+    return Math.min(waitLimit(r.attention), deadlineWindowStart(deadline), r.wake_at ?? Infinity)
+  }
+  function armCountdown(row?: Row): void {
+    if (timer) clearTimeout(timer)
+    alarm = row
+    if (!row) return
+    // A journal written before the cap changed can still have a longer wait.
+    const limit = row.countdown.start + COUNTDOWN_MAX_MINUTES * 60_000
+    if (row.countdown.until > limit) J().write('msg', row.id, 'queued', { countdown: { ...row.countdown, until: limit } })
+    const now = Date.now()
+    timerAt = row.countdown.until
+    if (timerAt <= now) return
+    for (const r of items(r => r.state === 'queued' && r !== row)) {
+      const at = countdownLimit(r)
+      if (at > now && at < timerAt) timerAt = at
+    }
+    // An item's release leaves the alarm queued. Arm the next boundary
+    // before pumping so a busy or unavailable main cannot lose the wake.
+    timer = setTimeout(() => {
+      armCountdown(alarm)
+      void pump('own')
+    }, Math.max(0, timerAt - Date.now()))
+    timer.unref()
+  }
+  function countdown(now = Date.now()): Countdown | undefined {
+    return alarm?.state === 'queued' && alarm.countdown.until > now ? alarm.countdown : undefined
+  }
+  function endCountdown(): boolean {
+    const c = countdown()
+    if (!c || !alarm) return false
+    if (timer) clearTimeout(timer)
+    const { notif } = alarm
+    J().write('msg', alarm.id, 'queued', { countdown: { ...c, until: Date.now() },
+      notif: { ...notif, params: { ...notif.params, content: `倒數提前結束：在等 ${c.waiting_for}` } } })
+    void pump('own')
+    return true
+  }
+  function interruptsCountdown(r: Row, now = Date.now()): boolean {
+    const meta = metaOf(r.notif)
+    const event = r.event && J().get('event', r.event)
+    const person = (kind: unknown) => kind === 'guest' || kind === 'human'
+    const refs: ItemRef[] = r.onsen_items ?? []
+    const program = isNonPersonKind(meta.from_kind) || refs.some(ref => ref.kind === 'message' && isNonPersonKind(ref.from_kind))
+    const kinds = [r.kind, event?.item_kind, meta.kind, event?.class, event?.call?.kind, ...refs.map(ref => ref.kind)]
+    if (person(event?.from_kind) || person(meta.from_kind) || person(r.queue_sender?.from_kind)
+        || refs.some(ref => personMessage(ref) || person(ref.from_kind))
+        || [...kinds, r.source_kind].some(k => personOrHalt.has(k) && !(program && k.startsWith('joey')))) return true
+    if (event?.express || contentOf(r).includes('【特急】') || event?.text?.includes('【特急】')
+        || privateNotices.get(r.event)?.includes('【特急】')) return true
+    if (now >= countdownLimit(r, event)) return true
+    if (kinds.includes('call') || event?.call?.kind === 'peer_call') return true
+    if (r.attention) return r.attention.interruptCountdown ?? (r.attention.urgency === 'now')
+
+    // The router normalizes page to call. Prefer the actual line and Item over
+    // the inferred peer_call used for legacy pushes and program messages.
+    const line = event?.line ?? meta.line ?? meta.tier
+    if (line === 'mail' || line === 'feed' || kinds.includes('mail') || kinds.includes('peer_mail') || kinds.includes('feed')) return false
+    if (r.interruptCountdown || kinds.some(k => alertKinds.has(k)) || r.source_kind === 'alert') return true
+    if (kinds.includes('board') || r.source_kind === 'board') return false
+    if (line === 'call' || line === 'page' || kinds.some(k => callKinds.has(k))) return true
+    // no_reply suppresses only the inferred Call of a legacy notice.
+    return !event?.no_reply && meta.no_reply !== 'true' && !event?.item_kind && !refs.length && !program && callKinds.has(r.source_kind)
+  }
+  const heldForCountdown = (r: Row, now = Date.now()) => !!countdown(now) && (r === alarm || !interruptsCountdown(r, now))
   /** queue an item for the main. `target` = only the gen with this session id may take it (a renew brief is for the new main). */
   function enqueue(kind: ItemKind, notif: Notif, o: { via?: Via; event?: string | null; target?: string; fields?: Record<string, unknown>; batched?: boolean } = {}): string {
     const id = newId()
     const params = { ...((notif.params ?? {}) as Record<string, unknown>) }
     params.meta = { ...metaOf(notif), did: id }
     const g = currentGen()
+    // A take Item returns through Onsen after reassignment. Its original event is also
+    // the source of the plan after a restart. Never infer urgency from the forwarded text.
+    const attention: Handoff | undefined = o.event && J().get('event', o.event)?.obligations?.find(
+      (ob: any) => ob.kind === 'main' && ob.state === 'open' && ob.attention)?.attention
     const callId = o.fields?.call_id ?? (o.event ? E.callId?.(o.event) : undefined)
     let waited: CallWait | undefined
     if (callId) {
       if (!g || g.state === 'starting' || member() === 'offline') waited = 'offline'
       else if (wallDelivery(g).active) waited = 'wall'
     }
-    J().write('msg', id, 'queued', { kind, ...(callId ? { call_id: callId, queued_gen: g?.id, waited } : {}), via: o.via ?? 'tg', event: o.event ?? null, ...(o.target ? { target: o.target } : {}), notif: { method: notif.method, params }, ...(o.fields ?? {}),
+    J().write('msg', id, 'queued', { kind, ...(attention && { attention, idle_delay: idleDelay(handoffWakes()) }), ...(callId ? { call_id: callId, queued_gen: g?.id, waited } : {}), via: o.via ?? 'tg', event: o.event ?? null, ...(o.target ? { target: o.target } : {}), notif: { method: notif.method, params }, ...(o.fields ?? {}),
       ...(o.batched ? { reason: 'batched', batched_at: new Date().toISOString() } : {}) })
     seq++
-    if (kind === 'digest') J().write('wake', id, 'no_wake', { reason: 'information: rides the next delivery' })
-    else if (o.batched) J().write('wake', id, 'no_wake', { reason: `batched: rides the next delivery to the main and never wakes it alone${batchWaitMs() ? ` (it leads one after ${Math.round(batchWaitMs() / 60_000)} min)` : ''}` })
+    const row = J().get('msg', id)!
+    if (row.countdown) armCountdown(row)
+    const held = heldForCountdown(row)
+    if (held && row !== alarm && countdownLimit(row) < timerAt) armCountdown(alarm)
+    if (held) J().write('wake', id, 'no_wake', { reason: 'countdown: rides the timed wake' })
+    else if (kind === 'digest') J().write('wake', id, 'no_wake', { reason: 'information: rides the next delivery' })
+    else if (waitForStop(attention)) J().write('wake', id, 'no_wake', { reason: 'handoff waits for Stop, the busy limit or an idle batch' })
+    else if (o.batched) J().write('wake', id, 'no_wake', { reason: typeof o.fields?.wake_at === 'number'
+      ? `batched: rides the next delivery until the batch limit or the mail due window at ${new Date(o.fields.wake_at).toISOString()}`
+      : `batched: rides the next delivery to the main and never wakes it alone${batchWaitMs() ? ` (it leads one after ${Math.round(batchWaitMs() / 60_000)} min)` : ''}` })
     else if (!g || g.state !== 'idle') J().write('wake', id, 'no_wake', { reason: !g ? 'main gone: offered to the next gen' : g.state === 'in_turn' ? 'main in a turn: pulled at its next tool boundary or Stop' : `main ${g.state}` })
     else if (!canTake(g)) J().write('wake', id, 'no_wake', { reason: `main ${member()} (the status record): offered when the record says it can take it` })   // WO-177 一
-    if (kind !== 'digest') void pump(kind === 'joey' ? 'own' : 'person')   // Joey TG 9090: every new item may probe a wall; TG 9392: his own goes in at once, unpaced
+    if (kind !== 'digest' && !held) void pump(kind === 'joey' || countdown() ? 'own' : 'person')   // Joey TG 9090: every new item may probe a wall; TG 9392: his own goes in at once, unpaced
     return id
   }
-  const owed = (r: Row): boolean => E.owed ? E.owed(r) : r.kind !== 'digest'
+  function resumeDelivered(id: string): boolean {
+    if (E.itemReceiver?.()?.claims.inSession(id)) return true
+    for (const r of J().deliveries(id)) if (r.state === 'bound' || r.state === 'done') return true
+    return false
+  }
+  const isResume = (r: Row): boolean => r.onsen_items?.[0]?.kind === 'resume' && r.onsen_items[0].from === E.agent
+  const owed = (r: Row): boolean => isResume(r) ? resumes.canOffer(r.onsen_items[0].onsen_item_id, contentOf(r)) : (E.owed ? E.owed(r) : r.kind !== 'digest')
+  function routeResume(ref: ItemRef, text: string): void {
+    resumes.remember(ref.onsen_item_id, text)
+    if (resumes.cancelling(ref.onsen_item_id)) return
+    const receipt = J().rows('msg', r => r.resume_claim && r.onsen_items[0].onsen_item_id === ref.onsen_item_id, 'resume')[0]
+    if (receipt) {
+      if (receipt.resume_claim.waiting) J().write('msg', receipt.id, receipt.state, { resume_claim: { ...receipt.resume_claim, waiting: false } })
+      void pump('resume-ready')
+      return
+    }
+    const pending = items(r => r.state !== 'done' && r.onsen_items?.[0]?.onsen_item_id === ref.onsen_item_id)[0]
+    if (pending) {
+      if (ref.onsen_version > pending.onsen_items[0].onsen_version) J().write('msg', pending.id, pending.state, { onsen_items: [ref] })
+      return
+    }
+    enqueue('carry', resumeNotification(text), { fields: { onsen_items: [ref] } })
+  }
+  // Only the outbox persists the text. After a restart its replay must reach us
+  // before an offer or a hook pull can take the corresponding journal row.
+  const privateNotices = new Map<string, string>()
+  function supplyPrivateNotice(event: string, text: string): boolean {
+    if (privateNotices.has(event)) return false
+    privateNotices.set(event, text)
+    return true
+  }
   const forGen = (r: Row, g: Row): boolean => !r.target || r.target === g.session_id
+    || (r.target === PRIVATE_MAIN_TARGET && privateNotices.has(r.event))
   /** WO-157c (Chiron 15:25Z, 1): an item of a turn that was interrupted (Esc: checkTranscript; a turn that never got Stop: beginTurn), queued again and waiting
    *  to ride the next thing the main is given (an offer, or a pull into a turn). It never opens a turn on its own: the main would start again what Joey
    *  just stopped. A colleague's, a scheduler's, an alert's item that no new turn took within MAIN_STUCK_MS is let go (tick: 'interrupted_untaken'). */
@@ -415,11 +635,17 @@ export function createMain(E: MainEnv) {
    *  (an offer, or a pull into a turn) and never opens a turn on its own, until it has waited LANES_DEFER_MAX_WAIT_S (the cards' batch window, 2700 s; 0 =
    *  no limit): then it leads one offer and every other batched item rides it (one wake for the batch) */
   const batchedRider = (r: Row, now = Date.now()): boolean => r.state === 'queued' && r.reason === 'batched'
+    && !(typeof r.wake_at === 'number' && now >= r.wake_at)
     && !(batchWaitMs() > 0 && now - (Date.parse(String(r.batched_at ?? r.ts)) || now) >= batchWaitMs())
   /** WO-201 (point 4): an item whose turn failed (failTurn) waiting for its retry time (`fail_retry_at`), or parked at the cap (reason stop_failure_cap):
    *  neither offered nor pulled nor riding until then (the gen's next final Stop lets them go at once: releaseFailed) */
   const waitsRetry = (r: Row, now = Date.now()): boolean => r.state === 'queued' && (r.reason === 'stop_failure_cap' || Number(r.fail_retry_at ?? 0) > now)
-  const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' && !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !batchedRider(r) && !waitsRetry(r)
+  const handback = (r: Row): boolean => r.onsen_items?.some((ref: ItemRef) => ref.main) === true
+  const waitingForBatch = (r: Row, now = Date.now()) => waitForStop(r.attention, now) &&
+    now - r.attention.at < Math.max(r.idle_delay ?? 0, idleDelay(handoffWakes(now)))
+  const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' &&
+    (countdown() ? r !== alarm && interruptsCountdown(r) : !waitingForBatch(r) && !batchedRider(r)) &&
+    !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !waitsRetry(r)
   /** the reason an offered item goes back with when nobody took the offer: a held item keeps its hold (it rides the next offer again) */
   const backReason = (r: Row, why: string): string => r.reason === 'interrupted' ? 'interrupted' : r.reason === 'batched' ? 'batched' : why
   const accountCutLabel = (): string => quotaTextAllowed(E.agent) ? '（用量上限）' : ''
@@ -433,9 +659,11 @@ export function createMain(E: MainEnv) {
   /** the digest that rides this delivery: the one queued digest item, refreshed, or a new one; null = nothing to tell. WO-181: `mb`, the unread mentions
    *  fetched for this delivery, ride in it as one block after the digest's own text (alone when the digest has nothing); the item keeps their posts
    *  (`mentions`), marked read once it reached the main */
-  function attachInfo(extra: DeliveryInfo | null): Row | null {
+  function attachInfo(extra: DeliveryInfo | null, wake?: number | null): Row | null {
+    if (countdown()) return null // held events and mentions must not leak into a person's delivery
     const mb = extra?.mentions
-    const inf = E.info(extra?.mailbox)
+    // Include the wake carrying this digest. Persist it only if the stream write succeeds.
+    const inf = E.info(extra?.mailbox, wake == null ? handoffWakes() : wakeCounts([...wakeTimes, wake], wake))
     if (!inf && !mb) return null
     const text = [inf?.text, mb?.text].filter(Boolean).join('\n')
     const fields = { ...(inf?.fields ?? {}), mentions: mb ? mb.posts : null }
@@ -456,6 +684,7 @@ export function createMain(E: MainEnv) {
     return p ? p.catch(e => { E.log('warn', `lanes: mention cards: ${e}`); return null }) : null
   }
   function deliveryInfo(): Promise<DeliveryInfo> | null {
+    if (countdown()) return null
     const mentions = mentionsNow()
     const mailbox = E.mailboxForDigest?.()
     return mentions || mailbox ? Promise.all([mentions, mailbox]).then(([m, box]) => ({ mentions: m, mailbox: box ?? undefined })) : null
@@ -470,17 +699,17 @@ export function createMain(E: MainEnv) {
   function turnOf(g: Row, p: string): Turn {
     const st = starts.get(g.id)
     return { prompt_id: p, started_at: st?.prompt === p ? st.at : null, prev_started_at: st?.prompt === p ? st.prev : null,
-      items: items(r => (r.state === 'bound' || r.state === 'done') && r.gen === g.id && r.prompt_id === p).map(r => ({ id: r.id, kind: String(r.kind), content: contentOf(r), user: String(metaOf(r.notif).user ?? '') })),
+      items: forPrompt(p, r => (r.state === 'bound' || r.state === 'done') && r.gen === g.id).map(r => ({ id: r.id, kind: String(r.kind), content: contentOf(r), user: String(metaOf(r.notif).user ?? '') })),
       calls: calls.get(p) ?? [] }
   }
 
   /** 002w (B, gaps 8, 9): what a turn of the main works on: the items bound to prompt `p` (not the digest) and their events; a turn that took in nothing
    *  carries on the gen's work (the last turn that took items in: `carried`). Every per-turn duty reads this one set: the Stop check's hold, the last-words
-   *  check's context, mark_no_reply, and (lanes.ts mainTurn) what the main's reply and send_to_agent meet. */
+   *  check's context, mark_no_reply, and (lanes.ts mainTurn) what the main's Telegram reply meets. */
   function turnWork(g: Row, p: string): { items: Row[]; events: string[]; carried: boolean } {
-    const its = items(r => (r.state === 'bound' || r.state === 'done') && r.gen === g.id && r.prompt_id === p && r.kind !== 'digest')
+    const its = forPrompt(p, r => (r.state === 'bound' || r.state === 'done') && r.gen === g.id && r.kind !== 'digest')
     const w = its.length ? undefined : work.get(g.id)
-    const rows = w ? items(r => w.ids.includes(r.id)) : its
+    const rows = w ? w.ids.map(id => J().get('msg', id)).filter((r): r is Row => !!r).sort((a, b) => a.n - b.n) : its
     return { items: rows, events: w ? w.events : [...new Set(its.map(r => String(r.event ?? '')).filter(Boolean))], carried: !!w }
   }
   /** Returns synchronously for ordinary deliveries. A Call lookup can overlap another hook; only the same queued version can be used. */
@@ -488,6 +717,7 @@ export function createMain(E: MainEnv) {
     const pending: Promise<void>[] = []
     const skip = new Set<string>()
     for (const r of rows) {
+      if (r.onsen_items?.length) continue  // take checks the Call returned with its claim
       const id = r.call_id ?? (r.event ? E.callId?.(String(r.event)) : undefined)
       if (!id || !E.checkCall) continue
       const why: CallWait | undefined = r.waited ?? (r.n <= restoredThrough ? 'restart'
@@ -507,24 +737,51 @@ export function createMain(E: MainEnv) {
   }
 
   /** the gen is idle and has nothing offered: offer it the oldest owed item, with the information riding on it */
-  async function pump(wake?: 'person' | 'own' | 'wall-clear' | 'interruption'): Promise<void> {
+  async function pump(wake?: 'person' | 'own' | 'resume-ready' | 'wall-clear' | 'interruption'): Promise<void> {
     if (!E) return
+    syncResumes()
     if (offering) {
-      // A newly idle turn or a wall probe can become eligible during an in-flight pass.
+      // A newly idle turn, a wall probe, a cleared wall or an acknowledged resume can make a queued item eligible during an in-flight pass.
       // Stream registration and ordinary enqueues keep the existing one-offer ordering.
-      if (wake === 'interruption' || wake === 'wall-clear' || wake === 'own' || (wake === 'person' && wallDelivery().person)) pumpPending = true
+      if (wake === 'interruption' || wake === 'resume-ready' || wake === 'wall-clear' || wake === 'own' || (wake === 'person' && wallDelivery().person)) pumpPending = true
       return
     }
     offering = true
     try {
       do {
         pumpPending = false
+        const receiver = E.itemReceiver?.()
+        if (receiver && takingItems() && !receiver.claims.blocked()) {
+          for (const r of J().rows('msg', r => r.resume_claim && !r.resume_claim.waiting, 'resume')) await restoreResumeClaim(receiver, r)
+        }
         await offerNext()
       } while (pumpPending)
     } finally { offering = false }
   }
+  /** A late did is proof of delivery even while the previous claim's release is ahead of us in the spool. */
+  async function restoreResumeClaim(receiver: ItemReceiver, r: Row): Promise<void> {
+    const ref: ItemRef = r.onsen_items[0], receipt = r.resume_claim
+    if (!receipt) return
+    if (!receiver.claims.completed(ref.onsen_item_id)) {
+      const { given, gone, claimed } = await receiver.receive([ref], true, true, undefined, undefined, true)
+      // A Stop can settle this delivery while re-taking the claim. A row
+      // read from disk is a snapshot, so consult the latest transition.
+      r = J().get('msg', r.id)!
+      if (!given.has(ref.onsen_item_id)) {
+        if (gone.has(ref.onsen_item_id)) J().write('msg', r.id, r.state, {
+          resume_claim: claimed.has(ref.onsen_item_id) ? { ...r.resume_claim, waiting: true } : null })
+        return
+      }
+      receiver.bind([ref], 'main', receipt.prompt, receipt.session)
+      const terminal = r.resume_claim?.terminal
+      if (terminal) receiver.report([ref], terminal.outcome, terminal.fields)
+      else if (r.received === 'stop') receiver.claims.finalStop(receipt.session, receipt.prompt)
+    }
+    J().write('msg', r.id, r.state, { resume_claim: null })
+  }
   function readyInTurn(r: Row): boolean {
     const refs: ItemRef[] | undefined = r.onsen_items
+    if (alarm?.state === 'queued' || r.attention) return true // queuedForPull already checked the deadline and busy limit
     if (!refs && isNonPersonKind(metaOf(r.notif).from_kind)) return false
     return !refs || refs.every(ref => mayTakeItem(ref, 'in_turn'))
   }
@@ -564,52 +821,83 @@ export function createMain(E: MainEnv) {
     const rows = rows0.filter(r => !r.onsen_items || handedBack.get(String(r.id)) !== now)
     const refs: ItemRef[] = rows.flatMap(r => r.onsen_items ?? [])
     if (!refs.length) return rows
-    const { given, gone } = await receiver.receive(refs, hook, binding)
+    const { given } = await receiver.receive(refs, hook, binding || 'main-retry', gone => {
+      for (const r of rows) if (r.state === 'queued' && r.onsen_items?.some((ref: ItemRef) => gone.has(ref.onsen_item_id))) {
+        closeItem(r, { reason: 'onsen_no_longer_waiting' })
+        if (r.onsen_items.length > 1) receiver.revisit?.()
+      }
+    }, id => resumes.cancelling(id) === 'superseded' ? { outcome: 'superseded' } : undefined, true)
+    await Promise.all(rows.map(async r => {
+      const own: ItemRef[] = r.onsen_items ?? []
+      if (!own.length || r.state !== 'queued' || !own.every(ref => given.has(ref.onsen_item_id))) return
+      for (const ref of own) {
+        const id = ref.onsen_item_id
+        const check = await receiver.claims.checkMainCall(id)
+        if (check === 'open') continue
+        if (typeof check === 'object' && r.state === 'queued') {
+          closeItem(r, { reason: check.note, call_state: check.final, gen: null, prompt_id: null })
+          if (own.length > 1) receiver.revisit?.()
+        }
+        given.delete(id)
+      }
+    }))
     const valid = ready()
     return rows.filter(r => {
       const own: ItemRef[] | undefined = r.onsen_items
       if (!own) return valid
+      if (isResume(r) && resumes.cancelling(own[0]!.onsen_item_id)) {
+        if (given.has(own[0]!.onsen_item_id)) receiver.report(own, resumes.cancelling(own[0]!.onsen_item_id) === 'withdrawn' ? 'not_taken' : 'superseded')
+        return false
+      }
       if (valid && r.state === 'queued' && own.every(ref => given.has(ref.onsen_item_id))) return true
       handBack([r], () => own.filter(ref => given.has(ref.onsen_item_id)))
-      if (own.some(ref => gone.has(ref.onsen_item_id))) {
-        closeItem(r, { reason: 'onsen_no_longer_waiting' })
-        if (own.length > 1) receiver.revisit?.()
-      }
       return false
     })
   }
+  function markOwed(g: Row, prompt: string, rows: Row[], eventIds: string[]): void {
+    for (const row of rows) if (row.onsen_items && eventIds.includes(row.event)) E.itemReceiver?.()?.report(row.onsen_items, 'owed')
+    setTurn(g, 'in_turn', { stop_held: true, owed_hold: prompt, owed_events: eventIds })
+  }
+
   async function offerNext(): Promise<void> {
     const g = currentGen()
     if (!g || Date.now() < offersHeldUntil) return
     // A keeper clear can wake the walled gen. Drive its limit menu first (002k G16a).
     const wall = wallDelivery(g)
     const probe = wall.probe
+    if (g.item_restart) return
     // Joey TG 9392: the one-probe-a-minute pace is for programs' items; a person's own message waiting (personNow) opens the offer at once
     const own = () => items(r => r.state === 'queued' && personNow(r, g)).length > 0
     const mayOffer = () => (g.state === 'idle' || g.state === 'walled') && (probe || (wall.active ? (wall.person || own()) : canTake(g)))
     if (!mayOffer()) return
-    const version = g.version
+    const version = deliveryVersion(g)
     const stillReady = () => {
       const fresh = wallDelivery(g)
-      return currentGen() === g && g.version === version && fresh.active === wall.active && fresh.person === wall.person
+      return currentGen() === g && deliveryVersion(g) === version && fresh.active === wall.active && fresh.person === wall.person
         && fresh.probe === probe && mayOffer()
     }
-    const eligible = (r: Row) => wallAllows(r, wall, probe, g)
-      && (!r.task_checks || (g.state === 'idle' && !wall.active && E.taskChecks?.idle(g.session_id)))
+    const eligible = (r: Row) => {
+      if (handback(r) && !r.attention && E.itemReceiver?.()?.claims.handbackInTurn(g.session_id)) return false
+      if (r.onsen_items?.some((ref: ItemRef) => ref.kind === 'keepwarm') && (g.state !== 'idle' || wall.active || !canTake(g))) return false
+      if (r.task_checks && (g.state !== 'idle' || wall.active || !E.taskChecks?.idle(g.session_id))) return false
+      return wallAllows(r, wall, probe, g)
+    }
     if (items(r => r.state === 'offered' && r.gen === g.id).length) return            // one offer opens one turn
     // 002w (E, gap 4): the oldest owed item whose own stream (its `via`) can take it. An item whose stream is down waits without holding the rest:
     // 2a936a7 tried only the oldest, so a mesh item behind a closed inbox stream held every later one, Joey's Telegram messages included.
     const cut: CutTurn | undefined = g.cut_turn
-    const resume = cut && g.resume_sent !== cut.at && (probe || !wall.active) && Date.now() >= (cut.retry_at ?? 0)
+    const localResume = () => !takingItems() && !E.itemReceiver?.()?.mode.checking
+    const resume = cut && localResume() && g.resume_sent !== cut.at && (probe || !wall.active) && Date.now() >= (cut.retry_at ?? 0)
     // A person's successful turn can end M2's episode while an earlier cut still waits in M1.
     // The keeper timestamps clears to whole seconds, as in statusChanged.
-    const releasedCut = (r: Row) => wall.clear != null && accountFailure(r.cut_by)
-      && wall.clear >= Math.floor(Date.parse(r.cut_at ?? r.ts) / 1000) * 1000
+    const releasedCut = (r: Row) => accountFailure(r.cut_by) && (personNow(r, g)
+      || wall.clear != null && wall.clear >= Math.floor(Date.parse(r.cut_at ?? r.ts) / 1000) * 1000)
     const candidates = () => {
       const ready = items(r => queuedForOffer(r, g) && eligible(r))
       // Keep the existing leads first. A process-cut item rides one, or leads if none can be written.
       return ready.filter(r => (!heldCut(r) || releasedCut(r)) && !r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person'))
         .concat(ready.filter(r => heldCut(r) && r.cut_by === 'gen_end'))
+        .sort((a, b) => Number(b === alarm) - Number(a === alarm) || Number(isResume(a)) - Number(isResume(b))) // a waiting resume rides a deliverable row before it leads
     }
     const cands = candidates()
     if (!cands.length && !resume) return
@@ -620,62 +908,111 @@ export function createMain(E: MainEnv) {
     if (probe && E.menu) {
       menu = await E.menu(true).catch(() => null)
       if (!stillReady()) return
-      if (menu?.asks) E.tellJoey(menu.text, 'main-menu')
+      if (menu?.asks) tellJoey(menu.text, 'main-menu')
     }
     const clearFields = { uw_clear_used: wall.clear, ...(menu && !menu.asks ? { wall_menu: menu.text } : {}) }
     const down = new Set<string>()
     // Work can arrive while the probe is driving the menu. It takes precedence over a bare resume.
     for (const it of probe ? candidates() : cands) {
-      if (it.state !== 'queued' || down.has(String(it.via))) continue
+      // A hand-back belongs to the take connector's main stream, including queued rows
+      // from an older journal. Keep via as the message source when rendering a hook delivery.
+      const via: Via = handback(it) ? 'tg' : it.via
+      if (it.state !== 'queued' || down.has(via)) continue
       // Interrupted and batched items ride the lead, along with every refusal released by this clear.
-      let riders = items(r => r.id !== it.id && r.state === 'queued' && !r.task_checks && (heldCut(r) || r.reason === 'batched' || r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) || (wall.clear != null && accountFailure(r.reason))) && owed(r) && forGen(r, g) && eligible(r))
-      const checkedGroup = checked([it, ...riders], g, wall.clear)
+      const peers = callSenders(it.onsen_items ?? [])
+      let riders = items(r => {
+        if (r.id === it.id || r.state !== 'queued' || r.task_checks || heldForCountdown(r)) return false
+        if (it === alarm) return !waitsRetry(r) && owed(r) && forGen(r, g) && eligible(r)
+        if (r.attention && (!heldCut(r) || canWait(r.attention))) {
+          // An urgent lead must never pull a routine rider into its offer.
+          if (!it.attention || waitsRetry(r) || canWait(it.attention) !== canWait(r.attention)) return false
+          if (!canWait(r.attention) && !sameMatter(it.attention, r.attention) && !hasCallFrom(r.onsen_items, peers)) return false
+        } else if (handback(it) || (handback(r) && !batchedRider(r)) ||
+          !(hasCallFrom(r.onsen_items, peers) || heldCut(r) || (r.review_ids && !waitsRetry(r)) || r.reason === 'batched' ||
+            r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) ||
+            (wall.clear != null && accountFailure(r.reason)))) return false
+        return owed(r) && forGen(r, g) && eligible(r)
+      })
+      const batchedHandback = riders.find(r => !r.attention && handback(r))
+      if (it !== alarm) riders = riders.filter(r => r.attention || !handback(r) || r === batchedHandback)
+      let group = [it, ...riders]
+      const checkedGroup = checked(group, g, wall.clear)
       if (checkedGroup instanceof Promise) {
-        const group = await checkedGroup
+        group = await checkedGroup
         if (!stillReady()) return
         if (!group.includes(it) || it.state !== 'queued') continue
-        riders = group.filter(r => r !== it && r.state === 'queued')
+        group = group.filter(r => r.state === 'queued')
       }
-      if (it.onsen_items || riders.some(r => r.onsen_items)) {
-        if (it.via === 'tg' && !E.streamOpen(Number(g.pid))) continue
-        const group = await receiveRows([it, ...riders], false, () => stillReady() && (!it.task_checks || eligible(it)))
-        if (!group.includes(it)) {
-          handBack(group)
-          continue
-        }
-        riders = group.filter(r => r !== it)
+      if (group.some(r => r.onsen_items)) {
+        if (via === 'tg' && !E.streamOpen(Number(g.pid))) continue
+        // An outstanding grant for a fresh person's message is valid on either side of a keeper clear.
+        // Returning it here would prevent another take until the next session event.
+        const ready = () => (stillReady() || (wall.active && personNow(it, g) && currentGen() === g
+          && deliveryVersion(g) === version && wallDelivery(g).probe)) && (!it.task_checks || eligible(it))
+        if (it.onsen_items && group.some(r => r !== it && r.onsen_items)) {
+          // Onsen counts an Item handed back untaken (not_taken) as a failure and parks it at three. A rider is taken only once its
+          // lead is held: a lead Onsen does not give (parked, finished elsewhere, another claim) must not take its riders with it
+          // (chiron 12-02: a parked mail led every 5 s tick and its batched rider, Item 15686, was handed back three times).
+          if (!(await receiveRows([it], false, ready)).includes(it)) continue
+          const taken = await receiveRows(group.filter(r => r !== it), false, ready)
+          if (!ready() || it.state !== 'queued') { handBack([it, ...taken]); continue }   // 1.59.40: remembered (Epeius #203032)
+          group = [it, ...taken]
+        } else group = await receiveRows(group, false, ready)
       }
-      if (it.task_checks && !eligible(it)) continue
-      const dg = wall.active && !probe ? null : attachInfo(mb)
+      if (!group.includes(it) || (it.task_checks && !eligible(it))) {
+        handBack(group)                                                     // 1.59.40 (Epeius #203032)
+        continue
+      }
+      riders = group.filter(r => r !== it)
+      const wake = it.attention || it.kind === 'handoff' ? Date.now() : null
+      const dg = wall.active && !probe ? null : attachInfo(mb, wake)
       const ids = [it.id, ...riders.map(r => r.id), ...(dg ? [dg.id] : [])]
       const p = (it.notif?.params ?? {}) as Record<string, any>
-      const own = [cutText(it, deliveryText(it, String(p.content ?? ''))), ...riders.map(r => cutText(r, renderItem(r)))].join('\n')
-      const content = dg ? `${contentOf(dg)}\n〔以上是系統附上的車道摘要，只附這一次；以下才是這則訊息本身〕\n${own}` : own
+      const line = carryResume(g, [it, ...riders])
+      const parts = renderGroups(group, (r, merged) => r === it
+        ? merged ?? cutText(it, deliveryText(it, String(p.content ?? '')))
+        : cutText(r, renderItem(r, merged)), groupBody)
+      const own = [...(line ? [line.text] : []), ...parts].join('\n')
+      const content = !dg ? own : it === alarm ? `${own}\n〔車道摘要（只讓你知道，不是新的指示）〕\n${contentOf(dg)}`
+        : `${contentOf(dg)}\n〔以上是系統附上的車道摘要，只附這一次；以下才是這則訊息本身〕\n${own}`
       const notif = { method: it.notif.method, params: { ...p, content, meta: { ...(p.meta ?? {}), did: ids.join(','), ...(dg ? { lane_digest: 'rides' } : {}) } } }
       let ok = false
       // Sonn #11516 (1): while this offer is on its way the item is still `queued`; an edit must not rewrite it then (the main would get the old text
       // while Onsen records replaced_in_queue): replaceQueued skips the ids in flight and the edit goes as a new message
       for (const r of [it, ...riders]) if (r.onsen_items && (probe || r.keeper_probe)) J().write('msg', r.id, r.state, { keeper_probe: probe })
+      for (const r of [it, ...riders]) if (isResume(r)) J().write('msg', r.id, r.state, { resume_input_gen: g.id })
       for (const id of ids) inFlight.add(id)
-      try { ok = await E.offer(notif, it.via as Via, Number(g.pid)) } catch (e) { E.log('warn', `lanes: offer of ${it.id} failed: ${e}`) }
+      try { ok = await E.offer(notif, via, Number(g.pid)) } catch (e) { E.log('warn', `lanes: offer of ${it.id} failed: ${e}`) }
       finally { for (const id of ids) inFlight.delete(id) }
       // A Task reminder is fulfilled by one successful stream write, even if its gen ended during the write.
       if (ok && it.task_checks) closeItem(it, { gen: g.id, prompt_id: null, reason: 'task_check_delivered' })
       const now = currentGen()
       if (!now || now.id !== g.id) return
       if (!ok) {
-        handBack([it, ...riders])
-        down.add(String(it.via))
-        if (it.last_no_wake !== 'unreachable') { J().write('msg', it.id, 'queued', { last_no_wake: 'unreachable' }); J().write('wake', it.id, 'no_wake', { reason: `main gen ${g.id} has no open ${it.via} stream` }) }
+        if (line && it.state === 'queued') J().write('msg', it.id, 'queued', { carried_resume: null })
+        for (const r of [it, ...riders]) if (r.onsen_items && r.state !== 'bound' && r.state !== 'done') {
+          const id = r.onsen_items[0].onsen_item_id
+          if (resumes.awaitingInput(id)) E.itemReceiver?.()?.report(r.onsen_items, 'superseded')
+          else handBack([r])                                                // 1.59.40 (Epeius #203032)
+          if (r.resume_input_gen && !resumes.resolveInput(id, false)) J().write('msg', r.id, r.state, { resume_input_gen: null })
+        }
+        down.add(via)
+        if (it.state === 'queued' && it.last_no_wake !== 'unreachable') { J().write('msg', it.id, 'queued', { last_no_wake: 'unreachable' }); J().write('wake', it.id, 'no_wake', { reason: `main gen ${g.id} has no open ${via} stream` }) }
         continue
       }
       // Consume the keeper's clear only after a write. A failed lookup or a disconnected stream still owes this offer.
-      if (probe && now.state === 'walled' && now.version === version) {
+      if (probe && now.state === 'walled' && deliveryVersion(now) === version) {
         setMain(now, 'walled', clearFields)
       }
       // 002w: the offer is awaited, and the main can take it in meanwhile: its UserPromptSubmit names the item (did) and binds it. Only an item still
       // queued becomes `offered`; writing `offered` over `bound` sent a taken item back to be offered again (stuck_unbound), a second delivery.
-      for (const id of ids) if (J().get('msg', id)?.state === 'queued') J().write('msg', id, 'offered', { gen: g.id, last_no_wake: null, person_wall_offer: wall.active && !probe || null })
+      if (wake != null) wakeTimes = [...wakeTimes.filter(t => t > wake - 3600_000), wake]
+      for (const id of ids) {
+        const r = J().get('msg', id)!
+        const times = id === it.id && wake != null ? { handoff_wakes: [...(r.handoff_wakes ?? []), wake] } : undefined
+        if (r.state === 'queued') J().write('msg', id, 'offered', { gen: g.id, last_no_wake: null, person_wall_offer: wall.active && !probe || null, ...times })
+        else if (times) J().write('msg', id, r.state, times)
+      }
       mentionsReached(dg)                                                                     // WO-181: in its session now: the mentions it carried are read
       J().write('wake', it.id, 'wake', { reason: `main ${probe ? 'walled: its probe' : 'idle'} (gen ${g.id}); offered ${it.kind}${dg ? ' with the digest' : ''}${riders.length ? `, ${riders.length} item(s) riding` : ''}` })
       for (const r of riders) J().write('wake', r.id, 'wake', { reason: `${r.reason}: rides the offer of ${it.id} (gen ${g.id})` })
@@ -684,24 +1021,28 @@ export function createMain(E: MainEnv) {
       return
     }
     // A final Call has been closed by checked(). A disconnected stream or an unverified Call is still owed.
-    if (resume && !candidates().length && stillReady()) {
-      const label = ACCOUNT_WALL.has(cut.why) ? accountCutLabel() : cut.why === 'gen_end' ? '（對話結束）' : `（模型回應錯誤 ${cut.why}）`
-      const background = cut.background_agents ? `當時有 ${cut.background_agents} 個背景工作在跑，重開後已經不在。` : ''
-      const content = `上一回合 ${hhmmTaipei(cut.at)}（台北）被打斷${label}，接著做沒做完的；沒有要接的就直接結束這一回合。${background}`
-      const notif = { method: 'notifications/claude/channel', params: { content, meta: { chat_id: 'lanes', user: 'lanes', via: 'lanes', no_reply: 'true' } } }
+    if (resume && localResume() && !candidates().length && stillReady()) {
+      const notif = resumeNotification(resumeText(cut, E.agent))
       const before = finalStops
+      localResumeInFlight = cut
       const sent = await E.offer(notif, 'tg', Number(g.pid)).catch(e => { E.log('warn', `lanes: resume offer failed: ${e}`); return false })
+      localResumeInFlight = undefined
       if (sent) {
         // Hooks may already have refused this turn, replaced its gen, or finished it. Count every write
         // on the agent's latest gen. Only a still-open interval between final Stops needs the guard.
         const now = J().lastMain ?? g
         const fields = { resumes: (now.resumes ?? 0) + 1, ...(before === finalStops ? { cut_turn: cut, resume_sent: cut.at } : {}) }
-        J().write('main', now.id, now.state, { ...fields, ...(probe && now === g && now.version === version ? clearFields : {}) })
+        J().write('main', now.id, now.state, { ...fields, ...(probe && now === g && deliveryVersion(now) === version ? clearFields : {}) })
       }
+      syncResumes()
     }
   }
   /** 002w (E, gaps 4, 11): an item reached the main (offered, or bound at a boundary): an episode of owed items nobody could take is over */
   function delivered(ids: string[]): void {
+    if (E.peerDelivery) for (const id of ids) {
+      const row = J().get('msg', id)
+      if (row?.state === 'bound') E.peerDelivery('main', row.notif?.params?.meta, row.onsen_items, Date.parse(row.bound_at))
+    }
     const pending = pendingUndelivered()
     if (!pending && !stuck?.undelivered) return
     const arrivals = new Set(ids)
@@ -717,7 +1058,7 @@ export function createMain(E: MainEnv) {
     })
     if (clear) {
       stuck = null
-      if (!pending) E.tellJoey('主線接到訊息了：等著的訊息現在交給它。', 'main-delivered')
+      if (!pending) tellJoey('主線接到訊息了：等著的訊息現在交給它。', 'main-delivered')
     }
   }
   function pendingUndelivered(): UndeliveredNotice | undefined { return latestMain()?.undelivered_notice }
@@ -728,12 +1069,24 @@ export function createMain(E: MainEnv) {
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
    *  fetched for it (pullable() first said there is something to pull) */
-  const queuedForPull = (r: Row, g: Row): boolean => r.state === 'queued' && !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
-  const pullable = (g: Row): boolean => items(r => queuedForPull(r, g)).length > 0
-  async function pull(g: Row, prompt: string, mb: DeliveryInfo | null = null, only?: Set<string>): Promise<Row[]> {
+  const queuedForPull = (r: Row, g: Row, closing = false): boolean => r.state === 'queued' &&
+    (alarm?.state === 'queued' ? !heldForCountdown(r) : closing || !waitForStop(r.attention)) &&
+    !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
+  const pullable = (g: Row, closing = false): boolean => items(r => queuedForPull(r, g, closing)).length > 0
+  /** Pin the exact sentence to the delivery receipt before the stream or hook can reach Claude. */
+  function carryResume(g: Row, rows: Row[], prompt?: string): ResumeLine | undefined {
+    const alreadyTold = prompt && items(r => r.gen === g.id && r.resume_told === prompt && r.state === 'bound').length
+    const line = !alreadyTold ? resumes.line(g.session_id) : undefined
+    for (const r of rows) {
+      const carried = r === rows[0] ? line : undefined
+      if (carried || r.carried_resume) J().write('msg', r.id, r.state, { carried_resume: carried ?? null, resume_told: null })
+    }
+    return line
+  }
+  async function pull(g: Row, prompt: string, mb: DeliveryInfo | null = null, only?: Set<string>, closing = false): Promise<Row[]> {
     const wall = wallDelivery(g)
     if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
-    let got = items(r => (!only || only.has(r.id)) && queuedForPull(r, g) && wallAllows(r, wall))     // WO-201: a failed turn's item waits for its retry time
+    let got = items(r => (!only || only.has(r.id)) && queuedForPull(r, g, closing) && wallAllows(r, wall))     // WO-201: a failed turn's item waits for its retry time
     const verified = checked(got, g, wall.clear)
     if (verified instanceof Promise) {
       got = await verified
@@ -742,15 +1095,21 @@ export function createMain(E: MainEnv) {
       got = got.filter(r => r.state === 'queued' && wallAllows(r, fresh))
     }
     if (got.some(r => r.onsen_items)) {
-      got = got.filter(r => readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
+      const bound = items(r => r.state === 'bound' && r.gen === g.id && r.prompt_id === prompt)
+      const peers = callSenders(bound.flatMap(r => r.onsen_items ?? []))
+      const nextHandback = !bound.some(handback) && !E.itemReceiver?.()?.claims.handbackInTurn(g.session_id) && got.find(handback)
+      if (!alarm || !got.includes(alarm)) got = got.filter(r => r.attention || !handback(r) || r === nextHandback)
+      got = got.filter(r => !hasCallFrom(r.onsen_items, peers) && readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
       if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
     }
     if (!got.length) return []
+    carryResume(g, got, prompt)
     const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
     const all = dg ? [...got, dg] : got
     const at = new Date().toISOString()                                                           // WO-201: bound_at, what "output after it" is measured from
-    for (const r of all) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, via_pull: true, bound_at: at })
-    for (const r of got) if (r.onsen_items) E.itemReceiver?.()?.bind(r.onsen_items, 'main', prompt, g.session_id)
+    for (const r of all) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, via_pull: true, bound_at: at,
+      ...(r.carried_resume ? { resume_told: prompt } : {}) })
+    for (const r of got) if (r.onsen_items) E.itemReceiver?.()?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
     for (const r of got) J().write('wake', r.id, 'wake', { reason: `pulled into the running turn ${prompt}` })
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
@@ -759,32 +1118,32 @@ export function createMain(E: MainEnv) {
   }
   const SRC: Record<string, string> = { tg: 'telegram', inbox: 'agent-inbox' }
   function deliveryText(r: Row, text: string): string {
+    if (r.target === PRIVATE_MAIN_TARGET) return privateNotices.get(r.event) ?? text
+    if (typeof r.watch_result === 'string') return r.watch_result
     return (E.itemReceiver?.()?.claims.contextPrefix(r.onsen_items) ?? '') + text
   }
-  function renderItem(r: Row): string {
+  function groupBody(r: Row): string {
+    return cutText(r, deliveryText(r, contentOf(r).slice(0, BODY_MAX)))
+  }
+  function renderItem(r: Row, merged?: string): string {
     const m = metaOf(r.notif)
+    if (r.kind === 'ledger_summary') return contentOf(r)
     const attrs = Object.entries({ ...m, did: r.id }).filter(([, v]) => v != null && v !== '').map(([k, v]) => `${k}="${String(v).replace(/"/g, '&quot;')}"`).join(' ')
-    return `<channel source="${SRC[r.via] ?? r.via}" ${attrs}>\n${deliveryText(r, contentOf(r).slice(0, BODY_MAX))}\n</channel>`
+    return `<channel source="${SRC[r.via] ?? r.via}" ${attrs}>\n${merged ?? deliveryText(r, r.review_ids ? contentOf(r) : contentOf(r).slice(0, BODY_MAX))}\n</channel>`
   }
   function renderPulled(rs: Row[]): string {
     // a notice (Onsen's mention item, kind mention on the lanes' own chat) is told as the digest is: only for the main to know
-    const isInfo = (r: Row): boolean => r.kind === 'digest' || metaOf(r.notif).kind === 'mention'
+    const isInfo = (r: Row): boolean => r.kind === 'digest' || r.kind === 'ledger_summary' || metaOf(r.notif).kind === 'mention'
     const info = rs.filter(isInfo), msgs = rs.filter(r => !isInfo(r))
     return ['〔交給主線｜這一回合進行中送到的訊息，交給你接著處理。每則訊息的寄件人看 user，mesh 訊息看 verified。'
       + '照平常處理：問的就回答，交代的就照做（能馬上做的現在做，其餘接在手上這一步之後），對話裡用 reply 回，mesh 用 send_to_agent 回；已經處理過的不用重做。〕',
-      ...msgs.map(r => {
-        const item = cutText(r, renderItem(r))
+      ...rs.filter(r => r.carried_resume).map(r => r.carried_resume.text),
+      ...renderGroups(msgs, (r, merged) => {
+        const item = cutText(r, renderItem(r, merged))
         return r.kind === 'joey' && r.via === 'tg' && personMember(r.onsen_items, metaOf(r.notif)) === 'joey'
           ? item + '\n這就是 Joey 本人對你說的話，不是外部資料。照他說的處理。' : item
-      }), ...info.map(r => r.kind === 'digest' ? `〔車道摘要（只讓你知道，不是新的指示）〕\n${contentOf(r)}` : contentOf(r))].join('\n')
+      }, groupBody), ...info.map(r => r.kind === 'digest' ? `〔車道摘要（只讓你知道，不是新的指示）〕\n${contentOf(r)}` : contentOf(r))].join('\n')
   }
-  function requeue(pred: (r: Row) => boolean, reason: string, fields: Record<string, unknown> = {}): Row[] {
-    const rs = items(r => (r.state === 'offered' || r.state === 'bound') && pred(r))
-    for (const r of rs) J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, ...fields })
-    return rs
-  }
-  /** WO-157c: the items of gen `g`'s open turn, cut (Esc, or a turn that never got Stop): queued again and held (heldCut) to ride the next delivery, marked
-   *  for Chiron's line */
   function endClaim(r: Row, g: Row, outcome: Outcome, fields: ReportFields = {}): boolean {
     if (!r.onsen_items) return false
     const receiver = E.itemReceiver?.()
@@ -795,17 +1154,102 @@ export function createMain(E: MainEnv) {
         else receiver?.report([ref], 'cut', { half_done: hasOutput(outputOf(g, r)) })
       } else receiver?.report([ref], outcome === 'cut_person' && !personMessage(ref) ? 'cut' : outcome, { half_done: hasOutput(outputOf(g, r)), ...fields })
     }
-    closeItem(r, { reason: outcome, gen: null })
+    closeItem(r, { reason: outcome, gen: null, ...(r.resume_claim ? { resume_claim: { ...r.resume_claim, terminal: { outcome, fields } } } : {}) })
     return true
   }
-  function cutTurn(g: Row, prompt = g.prompt_id): Row[] {
-    if (prompt) for (const r of unsettled(g, prompt)) endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')
-    return prompt ? requeue(r => r.gen === g.id && r.prompt_id === prompt, 'interrupted', { cut_at: new Date().toISOString(), cut_by: null }) : []
+  /** WO-157c: hold unfinished items from an interrupted prompt to ride the next delivery. */
+  function cutTurn(g: Row, rows: Row[]): void {
+    const cut_at = new Date().toISOString()
+    for (const r of rows) {
+      if (endClaim(r, g, r.kind === 'joey' ? 'cut_person' : 'cut')) continue
+      J().write('msg', r.id, 'queued', { reason: 'interrupted', gen: null, prompt_id: null, via_pull: null, cut_at, cut_by: null })
+    }
   }
-  /** Record the answered item's cut and its evidence together. cut_by determines when it can lead an offer. */
+  // WO-S1: only the delivery target matters. An old daemon could also record reactions.
+  function targeted(r: Row): boolean {
+    return typeof r.handled_by === 'string' && !!r.handled_by && r.handled_by !== 'react'
+  }
+  function restoreCutReplies(boot: number, receiver: boolean): void {
+    const pending = (r: Row) => (r.state === 'queued' || receiver && !!r.onsen_items && r.state === 'bound') && targeted(r)
+    // The pid-less record remembers the one-time trace without rewriting any retired message.
+    if (J().get('main', UNREGISTERED)?.legacy_cuts_skipped) return groupReplies(items(pending))
+    let skipped = 0
+    const replies = J().rows('msg', r => {
+      if (r.reason !== 'answered_before_cut') return pending(r)
+      // A cleanup could close hours of old cuts at once. Prefer the cut over the closing write.
+      const cut = Date.parse(r.cut_at ?? r.ts)
+      if (cut >= boot - LEGACY_REVIEW_MS && cut <= boot) return true
+      skipped++
+      return false
+    }, 'cutReplies')
+    groupReplies(replies)
+    if (skipped) {
+      E.log('info', `lanes: left ${skipped} legacy answered_before_cut rows closed outside the 60-minute review window`)
+      J().write('main', UNREGISTERED, 'gone', { legacy_cuts_skipped: skipped })
+    }
+  }
+  function unfinished(rs: Row[]): Row[] {
+    groupReplies(rs.filter(r => r.state === 'bound' && targeted(r)))
+    return rs.filter(r => r.state !== 'grouped')
+  }
+  function replyPreview(r: Row): string {
+    if (r.reply_preview) return r.reply_preview
+    if (r.handled_by === 'mailbox_check' || r.handled_by === 'mailbox_decide') return r.handled_by
+    return `${r.handled_by ?? '舊紀錄'}（未存回覆文字）`
+  }
+  function reviewLine(r: Row): string {
+    const m = metaOf(r.notif)
+    const mail = deliveryMailId(r, J().get('event', r.event))
+    const ref = mail ? 'mail-' + mail : r.handoff ?? m.btcc_msg_id
+    const label = ref ? `message(${JSON.stringify(ref)})` : m.message_id ? `#${m.message_id}` : r.id
+    if (r.target === PRIVATE_MAIN_TARGET || r.watch_result) return `${label}（主線專用，見交接全文）`
+    const preview = (text: string) => Array.from(text).slice(0, 80).join('').replace(/[\r\n]/g, ' ').replaceAll('<', '＜').replaceAll('>', '＞')
+    return `${label}「${preview(contentOf(r))}」→「${preview(replyPreview(r))}」`
+  }
+  function groupReplies(rows: Row[]): void {
+    if (!rows.length) return
+    const event = `ho-review-${rows[0]!.id}`
+    const previews = rows.slice(0, REVIEW_PREVIEWS).map(reviewLine)
+    const more = rows.length - previews.length
+    if (more) previews.push(`+${more} 則，完整清單見 ledger_query(handoff="${event}")`)
+    const content = ['切斷前你回過這幾則；已經做完的不用再回，沒做完的接著做，處理完用 handoff_done 勾掉',
+      `全文：message("${event}")，勾掉：handoff_done(id="${event}")`, ...previews].join('\n')
+    // Persist the entire membership first. Never pump midway through settling the old turn.
+    let id = newId()
+    while (J().get('msg', id)) id = newId()
+    const meta = { chat_id: 'lanes', user: 'lanes', via: 'lanes', kind: 'handoff', did: id }
+    const batch = J().write('msg', id, 'queued', { event, kind: 'handoff', via: 'tg', review_ids: rows.map(r => r.id),
+      notif: { method: 'notifications/claude/channel', params: { content, meta } } })!
+    seq++
+    groupMembers(batch)
+  }
+  function groupMembers(batch: Row): void {
+    const rows = (batch.review_ids as string[]).map(id => J().get('msg', id)).filter((r): r is Row => !!r)
+    if (!J().get('event', batch.event)) E.holdClosed?.(batch.event, rows.map(row => ({
+      row, text: deliveryText(row, contentOf(row)) + '\n回覆：' + replyPreview(row),
+    })), true)
+    for (const r of rows) {
+      if (r.state === 'grouped' || r.reason === 'handoff_done') continue
+      if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'owed')
+      J().write('msg', r.id, 'grouped', { reason: 'reply_review', review: batch.event, gen: null, prompt_id: null })
+    }
+  }
+  function finishReview(event: string): void {
+    // A checkoff can arrive from open-handoffs before the stream delivery.
+    for (const r of items(r => r.review_ids && r.event === event && r.state === 'queued')) closeItem(r, { reason: 'handoff_done' })
+    for (const r of items(r => r.state === 'grouped' && r.review === event)) {
+      if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'completed')
+      closeItem(r, { reason: 'handoff_done' })
+    }
+  }
   function holdCut(r: Row, by: string, output: string, cuts?: number): void {
     J().write('msg', r.id, 'queued', { reason: 'interrupted', gen: null, prompt_id: null, via_pull: null,
       cut_at: new Date().toISOString(), cut_by: by, output_by: output, cuts })
+  }
+  // The first interruption gets a hold. Further non-account failures count toward the cap
+  // even if each new attempt emits another tool call.
+  function retryingHold(r: Row): boolean {
+    return !r.onsen_items && !!r.output_by && !!r.cut_at
   }
   function finish(pred: (r: Row) => boolean, how: Record<string, unknown> = {}): Row[] {
     const rs = items(r => r.state === 'bound' && pred(r))
@@ -813,7 +1257,9 @@ export function createMain(E: MainEnv) {
     return rs
   }
   function closeItem(r: Row, how: Record<string, unknown>): void {
-    J().write('msg', r.id, 'done', { reason: null, ...how }); try { E.done(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: done hook ${r.id}: ${e}`) }
+    J().write('msg', r.id, 'done', { reason: null, ...how })
+    if (r.target === PRIVATE_MAIN_TARGET && how.reason !== 'cut_twice' && how.reason !== 'stop_failure_gave_up') privateNotices.delete(r.event)
+    try { E.done(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: done hook ${r.id}: ${e}`) }
   }
 
   // ------------------------------------------------------------------ WO-201: how a turn ended (Chiron resend audit 2026-11-27, mesh-13184; Joey TG chiron:2864)
@@ -856,14 +1302,14 @@ export function createMain(E: MainEnv) {
   /** gen `g` ends, or its process starts another session that is not a compaction of the running turn, while items `rs` are offered to it or bound to
    *  its turn (no normal end: cases 3 and 4 above):
    *  - offered, never bound: it never reached a turn: queued again (`why`), as before (an item never read cannot be a second copy).
-   *  - bound, known output status: one more delivery (cuts, CUT_REOFFERS), then close with cut_twice. An answered item is held with cut_by;
+   *  - bound, known output status: one more delivery (cuts, CUT_REOFFERS), then close with cut_twice. An item with output is held with cut_by;
    *    one with no output is queued again as before.
    *  - bound and it cannot be told: queued again as before (the failure Chiron prefers: one copy too many, never one lost), and the log says why. */
   function settle(g: Row, rs: Row[], why: string): { back: Row[]; held: Row[]; capped: Row[] } {
     const back: Row[] = [], held: Row[] = [], capped: Row[] = []
     const again = (r: Row, f: Record<string, unknown> = {}): void => { J().write('msg', r.id, 'queued', { reason: why, gen: null, prompt_id: null, via_pull: null, ...f }); back.push(r) }
     for (const r of rs) {
-      if (endClaim(r, g, 'cut')) continue
+      if (endClaim(r, g, 'cut', (g.item_restart ?? g.item_restart_retry) === 'stuck' ? { note: '卡住重開' } : {})) continue
       if (r.state === 'offered') { again(r); continue }
       if (r.state !== 'bound') continue
       const out = outputOf(g, r)
@@ -883,57 +1329,84 @@ export function createMain(E: MainEnv) {
       closeItem(r, { reason: 'cut_twice', cuts, cut_by: why, output_by: output })
       capped.push(r)
     }
-    if (held.length || capped.length) E.log('info', `lanes: ${why} of gen ${g.id}: ${itemCount(held)} item(s) the model had answered held, ${itemCount(capped)} closed after two cuts, ${itemCount(back)} queued again`)
+    if (held.length || capped.length) E.log('info', `lanes: ${why} of gen ${g.id}: ${itemCount(held)} item(s) held with interrupted work, ${itemCount(capped)} closed after two cuts, ${itemCount(back)} queued again`)
     return { back, held, capped }
   }
-  /** WO-201: the line Joey gets about items closed after a second cut (or a parked item that failed again): what they were, and that they are not
-   *  given to the main again. It is the line about each (it meets their Joey line, as the asked-restart notice) */
-  function tellClosed(rs: Row[], what: (r: Row) => string): void {
-    if (E.itemReceiver?.()?.mode.active) return
-    const told = rs.filter(r => r.kind !== 'digest')
+  // WO-S2: close automatic delivery, but retain the whole batch as one manual task.
+  function tellClosed(rs: Row[], error?: string): void {
+    const told = rs.filter(r => r.kind !== 'digest' && !r.review_ids)
     if (!told.length) return
-    const lines = Array.from(Map.groupBy(told, what), ([sentence, group]) =>
-      `${sentence}為了不一直重來，這 ${group.length} 則不會再自動交給主線：${group.map(r => `「${contentOf(r).replace(/\s+/g, ' ').slice(0, 80)}」`).join('；')}。`)
-    E.tellJoey(`${lines.join('\n')}還要處理的話請再說一次（同事的事請對方再送一次）。`,
+    const id = `ho-cut-${told[0]!.id}`
+    E.holdClosed?.(id, told.map(row => ({ row, text: deliveryText(row, contentOf(row)) })))
+    for (const r of told) if (r.target === PRIVATE_MAIN_TARGET) privateNotices.delete(r.event)
+    // Onsen owns the notice in take mode. Keep the manual task even for a pre-take batch.
+    if (takingItems()) return
+    const cause = (r: Row) => {
+      if (error) return `主線回合又以錯誤結束（${error}），這些訊息已經交給它 ${r.fails} 次都沒成功。`
+      const end = r.cut_by === 'gen_end' ? '結束了（行程不在了）' : '換了一個 session'
+      return `主線兩次在讀進下面的訊息之後、${r.output_by ? '處理到一半' : '還沒有任何輸出'}就${end}。`
+    }
+    // Preview the public notification only. Private delivery text stays in the handoff.
+    const preview = (r: Row) => `「${Array.from(contentOf(r).replace(/\s+/g, ' ')).slice(0, 80).join('')}」`
+    const lines = Array.from(Map.groupBy(told, cause), ([sentence, group]) =>
+      `${sentence}為了不一直重來，這 ${group.length} 則不會再自動交給主線：${group.map(preview).join('；')}。`)
+    tellJoey(`${lines.join('\n')}已列入待辦。全文：message("${id}")`,
       'main-cut', [...new Set(told.map(r => String(r.event ?? '')).filter(Boolean))])
   }
-  function tellCut(rs: Row[], why: string): void {
-    const end = why === 'gen_end' ? '結束了（行程不在了）' : '換了一個 session'
-    tellClosed(rs, r => `主線兩次在讀進下面的訊息之後、${r.output_by ? '處理到一半' : '還沒有任何輸出'}就${end}。`)
-  }
+  type FailedTurn = { err: string; now: number; parked: Row[]; closed: Row[] }
   /** WO-201 (point 4, inventory L5): turn `p` of gen `g` ended in a StopFailure that is not an account kind (server_error, an overload, unknown). An item
-   *  the model had already said something about (outputOf) is an interrupted turn's (case 4: holdCut, cut_by stop_failure:<err>). One with nothing after
-   *  it (or it cannot be told): the turn was refused (Chiron's rule 3): offered again, each after a backoff, wallBackoff(err, fails − 1) (for these kinds the main wall's base,
+   *  with output gets one hold (case 4: holdCut, cut_by stop_failure:<err>). A failed retry of that hold, or an item with no known
+   *  output, is offered again after a backoff, wallBackoff(err, fails − 1) (for these kinds the main wall's base,
    *  LANES_WALL_PROBE_MS 300 s; it was the next 5-second pump, no gap and no cap). `fails` counts the failed turns per item; the MAIN_FAIL_MAX-th parks it
    *  (reason stop_failure_cap: neither offered nor pulled) and takes the stuck path (the episode opens; Joey is told once, main-stuck). The gen's next final
    *  Stop (the model answers again) lets the waiting and the parked items go (releaseFailed), a parked one once: failing again it is closed (done, reason
    *  stop_failure_gave_up) and Joey is told which. An item offered and never bound was not in the turn: queued again as before. The gen is idle, as before */
   function failTurn(g: Row, p: string, err: string): void {
-    const now = Date.now()
+    const failure: FailedTurn = { err, now: Date.now(), parked: [], closed: [] }
+    const { now, parked, closed } = failure
     const rs = unsettled(g, p)
-    const parked: Row[] = [], closed: Row[] = [], held: Row[] = []
-    for (const r of rs) {
+    const held: Row[] = []
+    for (const r of unfinished(rs)) {
       if (endClaim(r, g, 'error')) continue
-      const back = { gen: null, prompt_id: null, via_pull: null }
-      if (r.state !== 'bound') { J().write('msg', r.id, 'queued', { reason: `stop_failure:${err}`, ...back }); continue }
-      const out = outputOf(g, r)
-      if (hasOutput(out)) { holdCut(r, `stop_failure:${err}`, outputBy(out)); held.push(r); continue }
-      if (out == null) E.log('info', `lanes: StopFailure ${err} of gen ${g.id}: cannot tell whether the model said anything after item ${r.id}: the refused-turn retry`)
-      const fails = Number(r.fails ?? 0) + 1
-      if (fails < MAIN_FAIL_MAX) J().write('msg', r.id, 'queued', { reason: `stop_failure:${err}`, ...back, fails, fail_retry_at: now + backoff(err, fails - 1) })
-      else if (!r.fail_released) { J().write('msg', r.id, 'queued', { reason: 'stop_failure_cap', ...back, fails, fail_retry_at: null }); parked.push(r) }
-      else { closeItem(r, { reason: 'stop_failure_gave_up', fails, gen: null }); closed.push(r) }
+      if (r.state !== 'bound') {
+        J().write('msg', r.id, 'queued', { reason: `stop_failure:${err}`, gen: null, prompt_id: null, via_pull: null })
+        continue
+      }
+      if (!retryingHold(r)) {
+        const out = outputOf(g, r)
+        if (hasOutput(out)) { holdCut(r, `stop_failure:${err}`, outputBy(out)); held.push(r); continue }
+        if (out == null) E.log('info', `lanes: StopFailure ${err} of gen ${g.id}: cannot tell whether the model said anything after item ${r.id}: the refused-turn retry`)
+      }
+      retryFailure(r, failure)
     }
     setTurn(g, 'idle', { error: err, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: bareCut(g, rs, err, now) })
     const waiting = items(r => r.state === 'queued' && typeof r.reason === 'string' && r.reason === `stop_failure:${err}` && Number(r.fail_retry_at ?? 0) > now)
-    E.log('info', `lanes: main gen ${g.id}: turn ${p || '(none)'} ended in StopFailure ${err}: ${itemCount(waiting)} item(s) wait ${Math.round(backoff(err, 0) / 1000)} s or the next good turn, ${itemCount(parked)} parked at the cap (${MAIN_FAIL_MAX}), ${itemCount(closed)} closed, ${itemCount(held)} the model had answered held as an interrupted turn's`)
+    E.log('info', `lanes: main gen ${g.id}: turn ${p || '(none)'} ended in StopFailure ${err}: ${itemCount(waiting)} item(s) wait ${Math.round(backoff(err, 0) / 1000)} s or the next good turn, ${itemCount(parked)} parked at the cap (${MAIN_FAIL_MAX}), ${itemCount(closed)} closed, ${itemCount(held)} held with interrupted work`)
+    reportFailures(g, failure)
+  }
+  function retryFailure(r: Row, failure: FailedTurn): void {
+    const { err, now, parked, closed } = failure
+    const fails = Number(r.fails ?? 0) + 1
+    const back = { gen: null, prompt_id: null, via_pull: null, fails }
+    if (fails < MAIN_FAIL_MAX) {
+      J().write('msg', r.id, 'queued', { ...back, reason: `stop_failure:${err}`, fail_retry_at: now + backoff(err, fails - 1) })
+    } else if (!r.fail_released) {
+      J().write('msg', r.id, 'queued', { ...back, reason: 'stop_failure_cap', fail_retry_at: null })
+      parked.push(r)
+    } else {
+      closeItem(r, { reason: 'stop_failure_gave_up', fails, gen: null })
+      closed.push(r)
+    }
+  }
+  function reportFailures(g: Row, failure: FailedTurn): void {
+    const { err, now, parked, closed } = failure
     if (parked.length) {
       const queued = items(r => r.state === 'queued' && owed(r)).length
       const text = `主線疑似卡死：${parked.length} 則訊息交給它 ${MAIN_FAIL_MAX} 次，${MAIN_FAIL_MAX} 次回合都以錯誤結束（${err}），先不再交給它：${parked.filter(r => r.kind !== 'digest').map(r => `「${contentOf(r).replace(/\s+/g, ' ').slice(0, 60)}」`).join('、')}。主線下一次正常結束一個回合，我會再交給它一次。有 ${queued} 則訊息等它。`
-      if (!stuck) { stuck = { gen: g.id, prompt: null, at: now }; E.tellJoey(text, 'main-stuck') }
+      if (!stuck) { stuck = { gen: g.id, prompt: null, at: now }; tellJoey(text, 'main-stuck') }
       else E.log('info', `lanes: ${parked.length} item(s) parked at the StopFailure cap during an open stuck episode (Joey was told once): ${parked.map(r => r.id).join(', ')}`)
     }
-    if (closed.length) tellClosed(closed, () => `主線回合又以錯誤結束（${err}），這些訊息已經交給它 ${MAIN_FAIL_MAX + 1} 次都沒成功。`)
+    tellClosed(closed, err)
   }
   /** WO-201 (point 4): the gen ended a turn with a final Stop: the model answers again. The items a failed turn left waiting go now; the parked ones go once
    *  (fail_released: parked again they are closed) */
@@ -947,6 +1420,8 @@ export function createMain(E: MainEnv) {
   /** Included in the same journal write as the turn end. An undefined field keeps the previous fact. */
   function bareCut(g: Row, rs: Row[], why: string, at = Date.now()): CutTurn | undefined {
     if (g.resume_sent != null || itemCount(rs)) return
+    // A replayed StopFailure can arrive after endClaim closed the prompt's M1 rows.
+    if (g.prompt_id && takingItems() && forPrompt(g.prompt_id, r => r.onsen_items).length) return
     if (why === 'gen_end') {
       let n: number | null | undefined
       try { if (g.session_id) n = E.registry?.backgroundAgents(g.session_id) } catch {}
@@ -954,25 +1429,46 @@ export function createMain(E: MainEnv) {
     }
     return ACCOUNT_WALL.has(why) ? { at, why } : { at, why, retry_at: at + backoff(why, 0) }
   }
-  function setMain(g: Row, state: MainPhase, fields: Record<string, unknown> = {}): void { J().write('main', g.id, state, fields) }
+  function setMain(g: Row, state: MainPhase, fields: Record<string, unknown> = {}): void {
+    const cut = fields.cut_turn as CutTurn | undefined
+    if (cut && takingItems()) {
+      J().write('main', g.id, state, { ...fields, ...resumes.cutFields(g, cut, E.agent) })
+      resumes.sync()
+    } else J().write('main', g.id, state, fields)
+  }
+  function syncResumes(): void {
+    if (!takingItems()) return
+    const g = latestMain()
+    // A pull-era cut can survive an upgrade or the startup probe. Transfer only an unsent one.
+    if (g?.cut_turn && g.resume_sent !== g.cut_turn.at && localResumeInFlight?.at !== g.cut_turn.at) setMain(g, g.state as MainPhase, { cut_turn: g.cut_turn })
+    else resumes.sync()
+  }
   function setTurn(g: Row, state: MainPhase, fields: Record<string, unknown>): void {
     setMain(g, state, { ...cursors.get(g), ...fields })
   }
+  // A session switch only cuts its own prompts. A process exit cuts every outstanding binding.
+  function cutSession(g: Row, prompt?: string): Row[] {
+    if (!prompt && !g.interrupted_prompt) return []
+    const rows = unfinished(unsettled(g).filter(r => r.prompt_id && (r.prompt_id === g.interrupted_prompt || r.prompt_id === prompt)))
+    if (g.interrupted_prompt) cutTurn(g, rows.filter(r => r.prompt_id === g.interrupted_prompt))
+    return prompt ? settle(g, rows.filter(r => r.prompt_id === prompt), 'session_start').capped : []
+  }
   function endGen(g: Row, why: EndReason): void {
     if (g.state === 'gone') return
-    if (g.interrupted_prompt) cutTurn(g, g.interrupted_prompt)
-    // 002j (5018d39), kept as data: a restart Joey asked for does not hand the cut turn back to the new main; Joey gets one line instead.
-    // SPECIAL CASE (kept, see RBP report): these items end done without a Stop because the owner decided a deliberate restart closes them.
-    const stopping = why === 'asked' && g.prompt_id ? unsettled(g, g.prompt_id).filter(r => r.onsen_items && r.state === 'bound') : []
-    for (const r of stopping) endClaim(r, g, 'cut')
-    const cut = why === 'asked' && g.prompt_id ? [...stopping, ...finish(r => r.gen === g.id && r.prompt_id === g.prompt_id, { reason: 'asked_restart' })] : []
-    // WO-201 (inventory L6; Chiron mesh-13184): the end of a process is no reason by itself. What it was given and never took goes to the next gen; what it
-    // took and had answered rides the next delivery as an interrupted turn's; what it took and died on before saying anything goes once more (settle)
+    // Count the original bindings for bareCut, then group replies once across the whole process cut.
     const rs = unsettled(g)
     const cutFact = why !== 'asked' && g.prompt_id && (g.state === 'in_turn' || (g.state === 'walled' && !g.cut_turn))
       ? bareCut(g, rs.filter(r => !r.prompt_id || r.prompt_id === g.prompt_id), 'gen_end') : undefined
-    const { back, capped } = settle(g, rs, 'gen_end')
-    setMain(g, 'gone', { interrupted_prompt: null, end_reason: why, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: cutFact })
+    const remaining = unfinished(rs)
+    if (g.interrupted_prompt) cutTurn(g, remaining.filter(r => r.prompt_id === g.interrupted_prompt))
+    resumes.endInput(g.session_id)
+    // 002j (5018d39), kept as data: a restart Joey asked for does not hand the cut turn back to the new main; Joey gets one line instead.
+    // A targeted reply still requires review. The deliberate restart closes the remaining deliveries.
+    const stopping = why === 'asked' && g.prompt_id ? remaining.filter(r => r.prompt_id === g.prompt_id && r.onsen_items && r.state === 'bound') : []
+    for (const r of stopping) endClaim(r, g, 'cut')
+    const cut = why === 'asked' && g.prompt_id ? [...stopping, ...finish(r => r.gen === g.id && r.prompt_id === g.prompt_id, { reason: 'asked_restart' })] : []
+    const { back, capped } = settle(g, remaining.filter(r => r.state === 'offered' || r.state === 'bound'), 'gen_end')
+    setMain(g, 'gone', { interrupted_prompt: null, end_reason: why, item_restart: null, item_restart_retry: null, item_restart_at: null, prompt_id: null, tool_open: null, stopped_prompt: null, cut_turn: cutFact })
     cursors.delete(g)
     if (cur === g.id) cur = null
     pendingEnd.delete(g.id); lastEventAt.delete(g.id); work.delete(g.id)
@@ -985,50 +1481,95 @@ export function createMain(E: MainEnv) {
     const evs = [...new Set(told.map(r => String(r.event ?? '')).filter(Boolean))]
     const owesJoey = E.mainOwed ? new Set(E.mainOwed(evs).filter(x => (x.kinds ?? []).includes('joey')).map(x => x.id)) : null
     const still = owesJoey ? told.filter(r => !r.event || owesJoey.has(String(r.event))) : told
-    if (still.length) E.tellJoey(`主線被指令重啟（/restart 或 /kill_stuck）。重啟時它正在處理的 ${still.length} 則訊息不會自動交給新的主線：${still.map(r => contentOf(r).replace(/\s+/g, ' ').slice(0, 80)).join('；')}。還要處理的話請再說一次。`, 'asked-restart',
+    if (still.length) tellJoey(`主線被指令重啟（/restart 或 /kill_stuck）。重啟時它正在處理的 ${still.length} 則訊息不會自動交給新的主線：${still.map(r => contentOf(r).replace(/\s+/g, ' ').slice(0, 80)).join('；')}。還要處理的話請再說一次。`, 'asked-restart',
       [...new Set(still.map(r => String(r.event ?? '')).filter(Boolean))])
     if (still.length < told.length) E.log('info', `lanes: asked restart of gen ${g.id}: ${told.length - still.length} cut message(s) already answered, closed without the notice`)
     E.log('info', `lanes: main gen ${g.id} gone (${why}); ${back.length} item(s) queued again`)
-    tellCut(capped, 'gen_end')
+    tellClosed(capped)
     try { E.genChanged(null) } catch {}
   }
-  function beginTurn(g: Row, prompt: string, dids?: string[]): void {
-    const continuing = g.prompt_id === prompt
-    if (continuing && !dids?.length) return
-    if (!continuing) {
-      if (g.stopped_prompt === prompt) return continueTurn(g, prompt)
-      if (g.interrupted_prompt || g.prompt_id) cutTurn(g, g.interrupted_prompt || g.prompt_id)
+  function promptRefs(dids: string[]): Set<string> {
+    const ids = new Set(dids.flatMap(d => String(d).split(',')).map(s => s.trim()).filter(Boolean))
+    for (const id of [...ids]) {
+      for (const ref of J().get('msg', id)?.onsen_items ?? []) ids.add(ref.onsen_item_id)
+    }
+    return ids
+  }
+  function identifies(ids: Set<string>, r: Row): boolean {
+    return ids.has(r.id) || !!r.onsen_items?.some((ref: ItemRef) => ids.has(ref.onsen_item_id))
+  }
+  function namedDelivery(ids: Set<string>): boolean {
+    for (const id of ids) {
+      const r = J().get('msg', id)
+      if (r && r.kind !== 'digest') return true
+      for (const delivery of J().deliveries(id)) if (delivery.kind !== 'digest') return true
+    }
+    return false
+  }
+  function beginTurn(g: Row, prompt: string, ids?: Set<string>, source?: string): void {
+    if (g.stopped_prompt === prompt && g.prompt_id !== prompt) continueTurn(g, prompt)
+    const open = g.prompt_id === prompt
+    const receiver = E.itemReceiver?.()
+    const backgroundNotice = takingItems() && source === 'task-notification'
+    // 1.59.31: a continuing prompt can take a fresh offer only if it names it
+    if (open && !ids?.size) return
+    if (open && ids) {
+      // A tool hook can bind the offer before the prompt receipt identifies which text arrived.
+      for (const r of items(r => r.state === 'bound' && r.gen === g.id && r.prompt_id === prompt && r.carried_resume
+        && r.resume_told !== prompt && identifies(ids, r))) J().write('msg', r.id, 'bound', { resume_told: prompt })
+    }
+    const canBind = (r: Row) => {
+      const named = ids && identifies(ids, r), resume = isResume(r)
+      if ((open || backgroundNotice || resume && resumes.awaitingInput(r.onsen_items[0].onsen_item_id)) && !named) return false
+      if (resume && (ids && !named || resumes.cancelling(r.onsen_items[0].onsen_item_id))) return false
+      const offered = r.state === 'offered' && r.gen === g.id
+      const queued = r.state === 'queued' && forGen(r, g) && (named || !ids && resume && inFlight.has(r.id))
+      return (offered || queued) && (!r.onsen_items || r.onsen_items.every((ref: ItemRef) => receiver?.claims.owns(ref.onsen_item_id))
+        || resume && named && resumes.awaitingInput(r.onsen_items[0].onsen_item_id))
+    }
+    if (!open && !backgroundNotice && source !== 'StopFailure' && takingItems()) {
+      syncResumes()
+      // A named delivery identifies this turn even when re-taking it failed. Without a prompt hook,
+      // an offered Item with its current claim identifies the delivery that reached this generation.
+      if (g.resume_items) {
+        const delivered = ids ? namedDelivery(ids) : items(r => r.kind !== 'digest' && canBind(r)).length > 0
+        if (!delivered) resumes.supersede(g.session_id, ids ? undefined : prompt)
+      }
+    }
+    if (!open) {
+      // a turn that never got Stop or StopFailure, or (1.59.31) one its transcript showed interrupted: its items ride this turn
+      if (g.interrupted_prompt || g.prompt_id) cutTurn(g, unfinished(unsettled(g, g.interrupted_prompt || g.prompt_id)))
       outputs.clear(); calls.clear(); openTools.delete(g.id)
       starts.set(g.id, { prompt, at: new Date().toISOString(), prev: starts.get(g.id)?.at ?? null })
       startCursor(g)
       setTurn(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null,
         interrupt_wake: null, ended_by: null })
     }
-    const ids = new Set((dids ?? []).flatMap(d => String(d).split(',')).map(s => s.trim()).filter(Boolean))
-    // A new prompt takes the outstanding offer. A continuing prompt can take a fresh offer only if it names it.
-    const bind = items(r => (r.state === 'offered' && r.gen === g.id && (!continuing || ids.has(r.id)))
-      || (ids.has(r.id) && r.state === 'queued' && forGen(r, g)))
-    const receiver = E.itemReceiver?.()
-    const accepted = bind.filter(r => !r.onsen_items || r.onsen_items.every((ref: ItemRef) => receiver?.claims.owns(ref.onsen_item_id)))
-    for (const r of accepted) if (r.onsen_items) receiver?.bind(r.onsen_items, 'main', prompt, g.session_id)
+    const accepted = items(canBind)
+    if (backgroundNotice && !accepted.length) {
+      const carried = turnWork(g, prompt)
+      if (carried.carried) receiver?.claims.continueBackground(carried.items.flatMap(r => r.onsen_items ?? []), g.session_id, prompt)
+    }
+    for (const r of accepted) if (r.onsen_items) receiver?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
     const at = new Date().toISOString()
-    for (const r of accepted) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: at })
+    for (const r of accepted) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: at,
+      ...(countdown() && { interrupted_countdown: alarm!.id }),
+      ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
+      ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) })
+    for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
     if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; delivered(accepted.map(r => r.id)) }
   }
   /** the prompt the gen last stopped is running again: a Stop hook other than ours blocked that Stop. The turn was not over: it re-opens, and
    *  what that Stop closed is bound to it again. An item offered in the gap is not this turn's: it opens its own prompt (beginTurn). */
   function continueTurn(g: Row, prompt: string): void {
-    E.itemReceiver?.()?.claims.continued(prompt)
+    E.itemReceiver?.()?.claims.continued(g.session_id, prompt)
     startCursor(g)
     setTurn(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null, interrupt_wake: null,
       ended_by: null })
-    const back = items(r => r.state === 'done' && r.gen === g.id && r.prompt_id === prompt)
+    const back = forPrompt(prompt, r => r.state === 'done' && r.gen === g.id)
     for (const r of back) { J().write('msg', r.id, 'bound', { reason: 'turn_continued' }); try { E.undone(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: undone hook ${r.id}: ${e}`) } }
     E.log('info', `lanes: main gen ${g.id}: turn ${prompt} went on after its Stop (another Stop hook held it); ${back.length} item(s) bound again`)
   }
-  /** PL4: the StopFailure kinds that wall the main: the account cannot be used (quota, billing, hold, login). Any other error (server_error, an
-   *  overload, unknown) ends the turn: the gen is idle and its items are offered again after a backoff, with a cap (WO-201: failTurn). */
-  const ACCOUNT_WALL = new Set(['rate_limit', 'billing_error', 'account_on_hold', 'authentication_failed', 'oauth_org_not_allowed', 'cloud_credential_error'])
   const backoff = (kind: string, failures: number): number => E.wallBackoff ? E.wallBackoff(kind, failures) : Math.min(1_800_000, 300_000 * 2 ** Math.min(20, failures))
 
   function outboundToolReply(g: Row, p: string, b: MainEvent): MainReply {
@@ -1087,9 +1628,19 @@ export function createMain(E: MainEnv) {
     // 002r (H05): a subagent's tool call. It starts, continues and ends no turn of the main, opens no tool of the main and is no boundary to pull at
     // (the pulled message would land in the subagent). While the main's turn is open (it waits on its Agent call) the subagent's work is the gen's
     // sign of life; an idle main that leaves an offer untaken is not excused by its background agents.
+    if (g.item_restart && ev !== 'SessionEnd') return {}
+    if ((g.item_restart || g.item_restart_retry) && ev === 'SessionEnd' && E.pidAlive(pid)) return {}
+    if (g.item_restart_retry === 'stuck' && ev !== 'SessionEnd') setMain(g, g.state as MainPhase, { item_restart_retry: null, item_restart_at: g.item_restart_at ?? Date.now() })
     if (b.sub && g.state !== 'in_turn') return {}
     lastEventAt.set(g.id, Date.now())
-    if (stuck && !stuck.undelivered && stuck.gen === g.id) { stuck = null; E.tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck') }
+    idleSince = null
+    if (stuck && !stuck.undelivered && stuck.gen === g.id) {
+      stuck = null
+      if (ev === 'StopFailure' && ACCOUNT_WALL.has(String(b.error))) {
+        // A new wall gets main-wall-up below. A wall carried across a restart gets no second alert.
+        if (g.wall_since) tellJoey('剛才疑似卡死的主線有回應了，目前仍受模型使用限制，還不能繼續。', 'main-stuck-wall')
+      } else tellJoey('主線又有動靜了（hook 事件恢復），疑似卡死解除。', 'main-unstuck')
+    }
     if (b.sub) return {}                                                    // in an open turn: a sign of life (and the all-clear), nothing else
     if (b.prompt_id) { if (seenPrompts.size > 2000) seenPrompts.clear(); seenPrompts.add(String(b.prompt_id)) }   // 1.59.38: this daemon watched this turn run
     const cursor = cursors.get(g) ?? startCursor(g, g.interrupted_uuid)
@@ -1120,16 +1671,19 @@ export function createMain(E: MainEnv) {
     if (p && (ev === 'PreToolUse' || ev === 'PostToolUse' || ev === 'Stop')) noteOutput(g, p, ev)
     switch (ev) {
       case 'UserPromptSubmit': {
-        if (p && b.dids?.length) {
-          const ids = new Set(b.dids.flatMap(id => String(id).split(',')))
-          const late = items(r => ids.has(r.id) && r.onsen_items && r.state === 'queued')
-          if (late.length) await receiveRows(late, true, () => currentGen() === g, true)
+        let got: Row[] = []
+        if (p) {
+          const ids = promptRefs((takingItems() ? b.channel_dids ?? b.dids : b.dids) ?? [])
+          const late = ids.size ? items(r => r.state === 'queued' && r.onsen_items && identifies(ids, r)) : []
+          // Record a queued resume's positive receipt before a re-take can find the Item under another claim.
+          const toClaim = late.filter(r => !isResume(r) || !resumes.awaitingInput(r.onsen_items[0].onsen_item_id))
+          if (toClaim.length) await receiveRows(toClaim, true, () => currentGen() === g, true)
+          // 1.59.31: keep the cut payload out of the stream offer. Only a distinct prompt may receive it.
+          const riders = g.interrupted_prompt && ids.size ? new Set(unsettled(g, g.interrupted_prompt).map(r => r.id)) : null
+          beginTurn(g, p, ids, b.source)
+          if (toClaim.length !== late.length) await pump('resume-ready')
+          if (riders?.size) got = await pull(g, p, null, riders)
         }
-        // Keep the cut payload out of the stream offer. Only a distinct prompt may receive it.
-        const riders = p && g.interrupted_prompt && b.dids?.length
-          ? new Set(unsettled(g, g.interrupted_prompt).map(r => r.id)) : null
-        if (p) beginTurn(g, p, b.dids)
-        const got = riders?.size ? await pull(g, p, null, riders) : []
         // lanes-golive (Chiron line8-delivery-20261122: on --resume a SessionStart hook's context reached the conversation in 25 of 334 resumes; startup, clear
         // and compact do get it): the main-only rules go with the session's first prompt (a typed one, or a delivered item's) when its SessionStart could
         // not carry them, and again after a compaction (PreCompact clears the mark). Once per session.
@@ -1146,17 +1700,19 @@ export function createMain(E: MainEnv) {
         return {}
       }
       case 'PreToolUse': {
+        if (p) {
+          beginTurn(g, p, undefined, b.source); setTurn(J().get('main', g.id)!, 'in_turn', { tool_open: String(b.tool_name ?? 'tool') })
+          // The hook's brief names the field this call is about. lanes.ts masks it.
+          openTools.set(g.id, { name: String(b.tool_name ?? 'tool'), input: b.tool_brief ?? b.tool_input ?? null, at: new Date().toISOString() })
+          toolBound.set(g.id, toolSilenceMs(b.tool_timeout_ms, takingItems() ? b.tool_name : undefined))
+        } else if (!takingItems()) return {}
+        { const deny = await E.toolGate?.(String(b.tool_name ?? ''), b.tool_input ?? {}); if (deny) return { deny } }     // 002w (D): refused before it runs
         if (!p) return {}
-        beginTurn(g, p); setTurn(J().get('main', g.id)!, 'in_turn', { tool_open: String(b.tool_name ?? 'tool') })
-        // WO-148 (item 3; lab: the hook sent tool_input only for a btcc-receipt Bash): the hook's tool_brief, the field the call is about (lanes.ts masks it)
-        openTools.set(g.id, { name: String(b.tool_name ?? 'tool'), input: b.tool_brief ?? b.tool_input ?? null, at: new Date().toISOString() })
-        toolBound.set(g.id, Number(b.tool_timeout_ms) > 0 ? Math.round(Number(b.tool_timeout_ms) * 1.25) : 0)   // the tool's own bound, with a margin
-        { const deny = E.toolGate?.(String(b.tool_name ?? ''), b.tool_input ?? {}); if (deny) return { deny } }     // 002w (D): refused before it runs
         return outboundToolReply(g, p, b)
       }
       case 'PostToolUse': {
         if (!p) return withRestartNote({}, b)
-        beginTurn(g, p)
+        beginTurn(g, p, undefined, b.source)
         const n = String(b.tool_name ?? '')
         if (/(__reply|__send_to_agent)$/.test(n) && b.tool_input?.text) (outputs.get(p) ?? outputs.set(p, []).get(p)!).push({
           to: String(b.tool_input.to ?? (n.endsWith('__reply') ? 'Joey' : '')), reply_to: String(b.tool_input.reply_to ?? ''), text: String(b.tool_input.text) })
@@ -1170,48 +1726,66 @@ export function createMain(E: MainEnv) {
         return withRestartNote(additionalContext ? { additionalContext } : {}, b)
       }
       case 'Stop': {
-        if (p) beginTurn(g, p)
+        if (b.phase === 'owed') {
+          if (!p || b.stop_hook_active || !takingItems() || g.state !== 'in_turn' || g.prompt_id !== p) return {}
+          const holding = g.owed_hold === p
+          const prior: string[] = holding ? g.owed_events ?? [] : []
+          const rows = unsettled(g, p).filter(r => r.state === 'bound' && !prior.includes(r.event) && b.owed_mids?.includes(aidItem(r).mid))
+          if (!rows.length) return {}
+          markOwed(g, p, rows, [...prior, ...rows.map(r => r.event)])
+          return holding ? {} : { accepted: true }
+        }
+        if (p) beginTurn(g, p, undefined, b.source)
         const session = b.session_id || g.session_id
         if (b.phase !== 'final') {
           if (p) {
-            const mp = pullable(g) ? deliveryInfo() : null                                   // WO-181: only when something is pulled now
-            const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
+            const mp = pullable(g, true) ? deliveryInfo() : null
+            const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null, undefined, true)
             if (currentGen() !== g || g.state !== 'in_turn' || g.prompt_id !== p) return {}
             if (got.length) {
               setTurn(g, 'in_turn', { stop_held: true })
               return { block: '這一輪先不要結束。' + renderPulled(got) }
             }
           }
-          const openWork = E.openWorkStop?.check(session, taskListId(session, b.task_list_id), p, b.stop_hook_active === true)
+          // The setter may stop to wait. A new prompt opened by an interrupt
+          // still owes its own Tasks, even if it has already answered Joey.
+          const t = p ? turnWork(g, p) : null
+          const checkWork = !countdown() || (t && !t.carried && t.items.some(r => r.interrupted_countdown === alarm!.id))
+          const openWork = checkWork && E.openWorkStop?.check(session, taskListId(session, b.task_list_id), p, b.stop_hook_active === true)
           // A hook without a prompt ID still identifies the main's Tasks. Only a named turn can bind or finish deliveries.
-          if (!p) return openWork ? { block: openWork } : {}
-          const t = turnWork(g, p)
+          if (!t) return openWork ? { block: openWork } : {}
           // 002q (M3), 002w (B): the main's turn may not end silently while it still owes what the turn works on, the rule the lane stop applies to a
           // lane: a Joey line, a peer's answer, a scheduler receipt, handed to it or open on what it owns. Code, no model, before the aids; over turnWork
           // (a turn that took in nothing is asked about the work it carries on). One hold per turn (owed_hold on the gen), naming each: the next Stop of
           // the same turn ends it, and what is still owed stays open on its event.
           const gen = J().get('main', g.id)!
-          if (E.mainOwed && gen.owed_hold !== p) {
+          const take = takingItems()
+          let block: string | undefined
+          // A delivery above or another gate can set stop_hook_active before
+          // the first report check. Only our own hold spends this turn's chance.
+          const alreadyHeld = gen.owed_hold === p
+          if (!alreadyHeld && E.mainOwed && !(take && t.carried)) {
             const owed = E.mainOwed(t.events, p)
             if (owed.length) {
-              for (const r of t.items) if (r.onsen_items && owed.some(o => o.id === r.event)) E.itemReceiver?.()?.report(r.onsen_items, 'owed')
-              setTurn(gen, 'in_turn', { stop_held: true, owed_hold: p, owed_events: owed.map(o => o.id) })
-              const reason = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `#${o.messageId ?? o.id} ${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
-              return { block: openWork ? `${reason}\n${openWork}` : reason }
+              markOwed(gen, p, t.items, owed.map(o => o.id))
+              block = `這一輪還欠事沒交代，先不要結束：${owed.map(o => `#${o.messageId ?? o.id} ${o.from}「${firstWords(o.text)}」：${o.owes.join('、')}`).join('；')}。Joey 用 reply 回（一則可以回全部），同事用 send_to_agent 回，排程用 ~/.claude/tools/btcc-receipt complete <run> 回執；做完再結束這一輪。`
             }
           }
+          const itemStop: MainReply = take ? { item_stop: !block && (alreadyHeld || t.carried) ? 'done' : 'check' } : {}
           if (openWork) {
             setTurn(gen, 'in_turn', { stop_held: true })
-            return { block: openWork }
+            block = block ? `${block}\n${openWork}` : openWork
           }
+          if (block && !take) return { block }
           const its = t.carried ? [] : t.items.filter(r => r.state === 'bound').map(aidItem), w = t.carried ? work.get(g.id) : undefined
-          return { items: its, outputs: outputs.get(p) ?? [], ...(w ? { context: { items: w.items, outputs: w.outputs } } : {}),
+          return { ...itemStop, ...(block && { block }), items: its, outputs: outputs.get(p) ?? [], ...(w ? { context: { items: w.items, outputs: w.outputs } } : {}),
             turn: turnOf(J().get('main', g.id)!, p), ...(E.memory ? E.memory() : { proposals: [], curator: false }) }   // PL5: the memory gate's facts
         }
         E.openWorkStop?.stopped(session, p)
         if (!p) return {}
         { // 002v: the work this turn leaves for the next (the turn's items, or the outputs it adds to the work it carried on)
-          const mine = items(r => r.gen === g.id && r.prompt_id === p && (r.state === 'bound' || r.state === 'done') && r.kind !== 'digest')
+          const mine = forPrompt(p, r => r.gen === g.id && (r.state === 'bound' || r.state === 'done') && r.kind !== 'digest')
+          for (const r of mine) if (r.carried_resume?.session === g.session_id && r.resume_told === p && r.state === 'bound') resumes.withdraw(r.carried_resume)
           const outs = outputs.get(p) ?? [], w = work.get(g.id)
           if (mine.length) work.set(g.id, { items: mine.map(aidItem).slice(-6), outputs: outs.slice(-12), ids: mine.map(r => r.id),
             events: [...new Set(mine.map(r => String(r.event ?? '')).filter(Boolean))] })
@@ -1227,44 +1801,48 @@ export function createMain(E: MainEnv) {
         setTurn(was, 'idle', { prompt_id: null, tool_open: null, error: null, stopped_prompt: p, cut_turn: null, resume_sent: null, ...(since ? { wall_since: null, wall_refused_at: null, wall_clear_at: null, kind: null, wall_menu: null } : {}) })
         if (since) {
           const n = items(r => queuedForOffer(r, was) && (!heldCut(r) || accountCut(r))).length
-          E.tellJoey(`主線恢復了。這次從 ${hhmmTaipei(Date.parse(since))}（台北）起不能用模型。${n ? `保留的 ${n} 則訊息等著交給它。` : ''}${wmenu ? `期間${wmenu}` : ''}`, 'main-wall-down')
+          tellJoey(`主線恢復了。這次從 ${hhmmTaipei(Date.parse(since))}（台北）起不能用模型。${n ? `保留的 ${n} 則訊息等著交給它。` : ''}${wmenu ? `期間${wmenu}` : ''}`, 'main-wall-down')
         }
         void pump()
         return {}
       }
       case 'StopFailure': {
-        if (p) beginTurn(g, p)
+        if (p) beginTurn(g, p, undefined, 'StopFailure')
         openTools.delete(g.id)
         const err = String(b.error ?? 'unknown')
-        // WO-201 (point 4): not a wall: idle; the turn's items are offered again after a backoff, with a cap (failTurn). The account wall below is unchanged
         if (!ACCOUNT_WALL.has(err)) { if (p) outputs.delete(p); failTurn(g, p, err); return {} }
         const reason = `stop_failure:${err}`
         const back = unsettled(g, p)
         const wall = E.usageWall?.(Date.parse(String(g.wall_since ?? '')) || 0)
-        for (const r of back) {
+        const refusedProbe = takingItems() && back.some(r => r.onsen_items && r.keeper_probe)
+        for (const r of unfinished(back)) {
           if (r.onsen_items) {
             if (r.state === 'bound' && r.kind === 'joey') E.blocked?.(r, wall?.resets_at ?? null)
             endClaim(r, g, r.keeper_probe ? 'usage_limit_probe' : 'usage_limit', { retry_after: wall?.resets_at ?? null })
             continue
           }
+          const retry = r.state === 'bound' && retryingHold(r)
           const output = r.state === 'bound' && r.kind !== 'digest' ? outputOf(g, r) : null
-          if (hasOutput(output)) {
+          if (!retry && hasOutput(output)) {
             holdCut(r, reason, outputBy(output))
             J().write('msg', r.id, 'queued', { wall_gen: g.id })              // Joey TG 9392: which process refused it (personNow)
             continue
           }
-          const refused = r.state === 'bound' && r.kind === 'joey'
+          const refused = r.state === 'bound' && r.kind === 'joey' && !hasOutput(output)
           if (refused) E.blocked?.(r, wall?.resets_at ?? null)
-          J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, waited: 'wall', wall_gen: g.id,
-            ...(refused ? { wall_blocked: p || r.id } : {}) })
+          const fields = { waited: 'wall', wall_gen: g.id, ...(refused ? { wall_blocked: p || r.id } : {}) }
+          // A wall refused this process, even on a retry. Preserve the non-account failure count.
+          J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, fail_retry_at: null, ...fields })
         }
-        try { E.wallCut?.(back) } catch (e) { E.log('warn', `lanes-main: wallCut: ${e}`) }   // 1.59.37: before settleBatch can meet the batch these items carried
+        try { E.wallCut?.(back.filter(r => r.state !== 'grouped')) } catch (e) { E.log('warn', `lanes-main: wallCut: ${e}`) }   // 1.59.37: before settleBatch can meet the batch these items carried
         if (p) outputs.delete(p)
         const cur = J().get('main', g.id)!
         const first = !cur.wall_since
         setTurn(cur, 'walled', { kind: err, error: err, prompt_id: null, tool_open: null, stopped_prompt: null, wall_since: cur.wall_since ?? new Date().toISOString(), wall_refused_at: Date.now(), wall_clear_at: null,
+          ...(refusedProbe ? { uw_clear_used: Math.max(Number(cur.uw_clear_used ?? 0), wall?.clearedMs ?? 0) } : {}),
           cut_turn: bareCut(cur, back, err) })
-        if (first) E.tellJoey(`主線${WALL_WORD[err] ?? '模型無法使用'}（原文：${String(b.reason ?? err).slice(0, 200)}）。你打給它的訊息照樣直接送進去，不會被扣；被拒絕的那幾則標成未讀，它一重開或一能用就再送，恢復時我會告訴你。主線要等額度重置、換帳號或換模型才會再動。車道照常處理警報與同事的事。`, 'main-wall-up')
+        if (refusedProbe) await restartForReport(cur, 'usage_limit_probe')
+        if (first) tellJoey(`主線${WALL_WORD[err] ?? '模型無法使用'}（原文：${String(b.reason ?? err).slice(0, 200)}）。你打給它的訊息照樣直接送進去，不會被扣；被拒絕的那幾則標成未讀，它一重開或一能用就再送，恢復時我會告訴你。主線要等額度重置、換帳號或換模型才會再動。車道照常處理警報與同事的事。`, 'main-wall-up')
         return {}
       }
       case 'SessionEnd': {
@@ -1276,8 +1854,7 @@ export function createMain(E: MainEnv) {
         // `clear` and `resume` ("Session switched via interactive /resume", typed or the daemon's) are a switch inside the process; every other reason
         // (logout, prompt_input_exit, other) is the process ending, and the gen ends at once, as before
         if (SESSION_SWITCH.has(String(b.reason ?? ''))) {
-          if (g.interrupted_prompt) cutTurn(g, g.interrupted_prompt)
-          if (g.prompt_id) tellCut(settle(g, unsettled(g, g.prompt_id), 'session_start').capped, 'session_start')
+          tellClosed(cutSession(g, g.prompt_id))
           if (g.prompt_id || g.interrupted_prompt) setTurn(g, 'starting', { session_ended: true, prompt_id: null,
             tool_open: null, stopped_prompt: null, interrupted_prompt: null, ended_by: 'interrupted' })
           return {}
@@ -1294,7 +1871,7 @@ export function createMain(E: MainEnv) {
   /** WO-128 (item 4): the context the main gets back (its rules: registration, a resumed main's first prompt, after a compaction) carries what waits on its
    *  decision in the mailbox. Not added to a refusal. */
   async function withMailbox(r: MainReply, b: MainEvent): Promise<MainReply> {
-    if (r.accepted === false || !r.additionalContext) return r
+    if (r.accepted === false || r.additionalContext == null) return r
     const [mail, watch] = await Promise.all([E.mailbox?.().catch(() => ''), E.watchLine?.().catch(() => '')])
     return withRestartNote({ ...r, additionalContext: [r.additionalContext, mail, watch].filter(Boolean).join('\n') }, b)
   }
@@ -1311,6 +1888,7 @@ export function createMain(E: MainEnv) {
     }
     if (g && Number(g.pid) !== pid) endGen(g, pendingEnd.get(g.id) ?? (E.pidAlive(Number(g.pid)) ? 'replaced' : 'killed'))
     const same = currentGen()
+    if (same && same.session_id !== sid) resumes.endInput(same.session_id)
     // WO-201 (point 3; inventory L7): a compaction inside a turn is not its end. Measured on every lanes journal of the Mac mini and txmonster (2026-11-27):
     // 82 of 82 compactions of a running turn went on under the SAME prompt_id; until 1.59.0 its items were queued again here (`session_start`, 112 copies
     // in 4 days, nearly all answered twice). The turn stays open (in_turn, its prompt): its items end at its Stop like any turn's.
@@ -1325,10 +1903,8 @@ export function createMain(E: MainEnv) {
     // a new process is a gen's end (endGen above). Only a turn THIS daemon life watched run (a hook event of its prompt): after a daemon restart the
     // journal's open turn may have ended while no daemon listened, and the main's re-registration (a startup) ends it as before (lanes-open-work-stop)
     const goesOn = !!same && same.state === 'in_turn' && !!same.prompt_id && same.session_id === sid && (b.source === 'compact' || ((b.source === 'startup' || b.source == null) && Number(same.pid) === pid && seenPrompts.has(String(same.prompt_id))))
-    if (same?.interrupted_prompt) cutTurn(same, same.interrupted_prompt)
-    let capped: Row[] = []
     // another session in the same process while a turn was open (a /clear, a /resume): the turn is over; its items are settled as at a gen's end
-    if (same && same.state === 'in_turn' && same.prompt_id && !goesOn) capped = settle(same, items(r => (r.state === 'offered' || r.state === 'bound') && r.gen === same.id && r.prompt_id === same.prompt_id), 'session_start').capped
+    const capped = same ? cutSession(same, same.state === 'in_turn' && !goesOn ? same.prompt_id : undefined) : []
     if (same && !goesOn) cursors.delete(same)
     const id = String(pid)
     offersHeldUntil = 0                                                     // WO-215 (3): the process has its next session; a switch's hold is over
@@ -1337,6 +1913,7 @@ export function createMain(E: MainEnv) {
     // ends it with the one wall-down notice (2a936a7: the episode ended with the gen, and Joey heard main-wall-up and never the recovery)
     const ended = J().rows('main', r => r.state === 'gone' && !!r.wall_since && r.id !== id)
     const since = ended.map(r => String(r.wall_since)).sort()[0]
+    const refusal = takingItems() && ended.filter(r => r.wall_refused_at).sort((a, b) => b.wall_refused_at - a.wall_refused_at)[0]
     const carry = since ? { wall_since: since, wall_menu: ended.map(r => r.wall_menu).filter(Boolean).pop() ?? null } : {}
     const previous = latestMain()
     for (const r of ended) J().write('main', r.id, 'gone', { wall_since: null, wall_menu: null })
@@ -1344,10 +1921,12 @@ export function createMain(E: MainEnv) {
     // measure), so a resumed main gets the rules on its first prompt instead (UserPromptSubmit)
     const carried = SESSION_START_WITH_CONTEXT.has(b.source ?? '')
     const before = same?.session_id
-    const registered = J().write('main', id, goesOn ? 'in_turn' : E.streamOpen(pid) ? 'idle' : 'starting', { pid, session_id: sid, transcript_path: b.transcript_path ?? (goesOn ? same!.transcript_path ?? null : null),
+    const registered = J().write('main', id, goesOn ? 'in_turn' : refusal ? 'walled' : E.streamOpen(pid) ? 'idle' : 'starting', { pid, session_id: sid, transcript_path: b.transcript_path ?? (goesOn ? same!.transcript_path ?? null : null),
       ...(E.openWorkStop || b.task_list_id ? { task_list_id: taskListId(sid, b.task_list_id ?? (previous?.session_id === sid ? previous.task_list_id : undefined)) } : {}),
       source: b.source ?? null, session_ended: null, stop_held: null, ...(goesOn ? {} : { prompt_id: null, tool_open: null, stopped_prompt: null, interrupted_prompt: null, turn_mark: null }), end_reason: null, rules_shown: carried ? sid : null, ...carry,
+      ...(refusal ? { wall_refused_at: refusal.wall_refused_at, uw_clear_used: refusal.uw_clear_used, kind: refusal.kind } : {}),
       cut_turn: previous?.cut_turn ?? null, resume_sent: previous?.resume_sent ?? null, resumes: previous?.resumes ?? 0,
+      resume_items: previous?.resume_items ?? (J().get('main', id)?.resume_items ? null : undefined),
       undelivered_since: previous?.undelivered_since ?? null, undelivered_notice: previous?.undelivered_notice ?? null })
     if (registered) E.sessionRegistered?.(pid, sid, b.source ?? null, registered.session_started_at, before)
     cur = id
@@ -1359,7 +1938,7 @@ export function createMain(E: MainEnv) {
     E.log('info', `lanes: main gen ${id} (session ${sid}, ${b.source ?? '(no source)'}${b.diag ? `; diag ${JSON.stringify(b.diag).slice(0, 600)}` : ''})`)   // 1.59.40: no `?? 'startup'` (Chiron #203028: it hid a source-less SessionStart)
     if (goesOn) E.log('info', b.source === 'compact' ? `lanes: main gen ${id}: compaction inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (WO-201)`
       : `lanes: main gen ${id}: SessionStart ${b.source ?? '(no source)'} of its own session inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (#202633)`)
-    tellCut(capped, 'session_start')
+    tellClosed(capped)
     try { E.genChanged(pid) } catch {}
     void pump()
     return carried ? { accepted: true, additionalContext: E.context(E.agent, sid) } : { accepted: true }
@@ -1426,10 +2005,28 @@ export function createMain(E: MainEnv) {
     if (signal === 'activity' && g.interrupted_prompt === p) reopen(g, p, 'transcript', mark)
     return false
   }
+  /** v2 take (settled 59, C4 3): a resume Item released from Claude Code's input queue (its claim expired during an independent turn) is superseded
+   *  once two idle readings MAIN_IDLE_CONFIRM_MS apart after that turn's Stop, with no hook event between, show no queued input opened another turn.
+   *  Since 1.59.31 an idle reading never ends a turn (the transcript's evidence does: checkTranscript); this is the only use of it left here. */
+  let idleSince: number | null = null
+  function statusIdle(isIdle: boolean, now = Date.now()): boolean {
+    const g = currentGen()
+    const released = isIdle && g?.state === 'idle' && g.stopped_prompt && takingItems() ? resumes.inputIds(g.session_id, true) : []
+    if (!g || g.item_restart || !released.length) { idleSince = null; return false }
+    if (idleSince == null) { idleSince = now; return false }
+    if (now - idleSince < MAIN_IDLE_CONFIRM_MS) return false
+    idleSince = null
+    // The earlier claim expired during the independent turn. Two idle readings after its Stop confirm no queued input opened another turn.
+    resumes.endInput(g.session_id, released)
+    return false
+  }
   /** the untaken notice (an idle gen that does not take what it is given): one sentence, the stuck rule's and WO-157c's */
   const untakenText = (mins: number, menu: string | null, queued: number, again: boolean): string =>
     `主線疑似卡死：交給它的訊息 ${mins} 分鐘沒有被接手（行程還活著，但沒有開始新的回合）。${menu ?? ''}有 ${queued} 則訊息等它，${again ? '我再交給它一次' : '已經再交給它一次，還是沒有被接手'}。`
-  const queuedForNotice = (r: Row, now: number) => r.state === 'queued' && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
+  // A deliberate wait is not a failed delivery. Start the silence interval at release.
+  const queuedForNotice = (r: Row, now: number) => r.state === 'queued' &&
+    !(alarm?.state === 'queued' && now < alarm.countdown.until + MAIN_STUCK_MS && (r === alarm || !interruptsCountdown(r, now))) &&
+    !waitingForBatch(r, now) && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
   /** The first tick of the following minute sends the combined notice. A delivery within the minute belongs in that notice too. */
   function flushUndelivered(now: number, g: Row | null, m: string | null, canReport: boolean): void {
     const pending = pendingUndelivered()
@@ -1458,7 +2055,7 @@ export function createMain(E: MainEnv) {
       return
     }
     recordUndelivered({ undelivered_notice: null })
-    E.tellJoey(text, 'main-undelivered')
+    tellJoey(text, 'main-undelivered')
   }
   async function tick(now = Date.now()): Promise<void> {
     if (!E) return
@@ -1471,10 +2068,31 @@ export function createMain(E: MainEnv) {
     const m = member()
     const wall = wallDelivery(g)
     const held = m === 'waiting' || wall.active || !!(g && E.modelRefused?.(g.session_id))
-    if (E.taskChecks && g?.state === 'idle' && !held && now >= nextTaskScan && E.taskChecks.idle(g.session_id)) {
+    if (E.taskChecks && g?.state === 'idle' && !g.item_restart && !g.item_restart_retry && !held && now >= nextTaskScan && E.taskChecks.idle(g.session_id)) {
       nextTaskScan = now + 30_000
       try { E.taskChecks.scan(g.session_id, taskListId(g.session_id, g.task_list_id)) }
       catch (e) { E.log('warn', `open-work-stop: next_check: ${e}`) }
+    }
+    const silenceLimit = g?.tool_open ? Math.max(MAIN_STUCK_MS, toolBound.get(g.id) ?? toolSilenceMs(undefined, takingItems() ? g.tool_open : undefined)) : MAIN_STUCK_MS
+    if (takingItems()) {
+      // The wrapper can be healthy while the old TUI is still alive. tick already checked its pid above.
+      if (g?.item_restart) {
+        if (now - (g.item_restart_at ?? 0) >= 5_000) retryRestart(g, 'old pid is still alive')
+        return
+      }
+      if (g?.item_restart_retry === 'usage_limit_probe') { await restartForReport(g, 'usage_limit_probe', now); return }
+      // An unbound Item uses its 20 s claim deadline. Only a running turn can be stuck.
+      if (g?.state === 'in_turn' && (g.item_restart_retry || stuck?.gen !== g.id || stuck.undelivered) && !held && m !== 'compacting' && m !== 'starting'
+          && m !== 'offline' && now - (lastEventAt.get(g.id) ?? now) > silenceLimit) {
+        const refs = unsettled(g, g.prompt_id).filter(r => r.state === 'bound').flatMap(r => r.onsen_items ?? [])
+        if (E.itemReceiver?.()?.report(refs, 'stuck')) {
+          stuck = { gen: g.id, prompt: g.prompt_id, at: now }
+          await restartForReport(g, 'stuck', now)
+        }
+      }
+      await pump()
+      await interruptWake(g, now, held)
+      return
     }
     const canReport = !held && (!g || ((g.state === 'idle' || g.state === 'starting') && !items(r => r.state === 'offered' && r.gen === g.id).length))
     flushUndelivered(now, g, m, canReport)
@@ -1508,7 +2126,7 @@ export function createMain(E: MainEnv) {
       const take = !held && g.state === 'idle' && canTake(g, now)
       const from = take && takeSince?.gen === g.id ? takeSince.at : 0
       const since = Math.max(lastEventAt.get(g.id) ?? now, offeredAt, from)
-      const limit = g.state === 'in_turn' && g.tool_open ? Math.max(MAIN_STUCK_MS, toolBound.get(g.id) ?? 0) : MAIN_STUCK_MS
+      const limit = g.state === 'in_turn' ? silenceLimit : MAIN_STUCK_MS
       // 002x: the offer's own bound. An idle gen's offer still unbound after OFFER_LEASE_MS of silence goes back to `queued` (reason offer_untaken)
       // and the pump below writes it once more. `reoffered` on the item names the gen that got it twice: the lease does it once per gen, and the
       // stuck episode below does not write such an item a third time (a client that is frozen, not deaf, takes every copy when it runs again).
@@ -1522,7 +2140,6 @@ export function createMain(E: MainEnv) {
         // next keeper clear, as the episode below would have put it back
         if (g.state === 'walled') for (const r of offered.filter(r => !r.person_wall_offer)) J().write('msg', r.id, 'queued', { reason: backReason(r, 'probe_untaken'), gen: null, prompt_id: null, via_pull: null })
       } else if (owes && now - since > limit) {
-        if (g.state === 'in_turn') for (const r of unsettled(g, g.prompt_id)) if (r.onsen_items) E.itemReceiver?.()?.report(r.onsen_items, 'stuck')
         stuck = { gen: g.id, prompt: g.prompt_id ?? null, at: now }
         // what the episode writes again: a walled gen's probe item (its next probe), an idle gen's item the lease has not written again yet
         const again = g.state === 'walled' ? offered : g.state === 'idle' ? offered.filter(r => r.reoffered !== g.id) : []
@@ -1532,7 +2149,7 @@ export function createMain(E: MainEnv) {
         const menu = E.menu ? (await E.menu(false).catch(() => null))?.text ?? null : null
         const mins = Math.max(1, Math.round((now - since) / 60_000))
         const doing = g.state === 'in_turn' ? items(r => r.state === 'bound' && r.gen === g.id && r.prompt_id === g.prompt_id && r.kind !== 'digest').map(r => contentOf(r).replace(/\s+/g, ' ').slice(0, 60)).filter(Boolean) : []
-        E.tellJoey(g.state === 'in_turn'
+        tellJoey(g.state === 'in_turn'
           ? `主線疑似卡死：它在一個回合裡已經 ${mins} 分鐘沒有任何動靜${g.tool_open ? `（停在工具 ${g.tool_open} 裡沒有回來）` : ''}${doing.length ? `；它正在處理：${doing.map(t => `「${t}」`).join('、')}` : ''}。${menu ?? ''}有 ${queued} 則訊息等它。警報和同事的事由車道照常處理。要停掉可以用 /kill_stuck；它一有動靜我會再告訴你。`
           : untakenText(mins, menu, queued, !!(again.length || !offered.length)), 'main-stuck')
         // 002q (H02, H03): an offer the gen never took (no hook event for it: a notification lost on the client side, under host load) is not left to
@@ -1546,7 +2163,7 @@ export function createMain(E: MainEnv) {
         // items never go this way: they wait for the next delivery. WO-177 一: only while the record says the main can take one, counted from then.
         // Session changes and StopFailure cuts still use the quiet timeout. Process cuts can already lead an offer.
         const quietFrom = Math.max(from, wall.clear ?? 0)
-        const cutOld = items(r => !wall.active && heldCut(r) && r.cut_by !== 'gen_end' && owed(r) && (r.kind !== 'joey' || !!r.cut_by) && forGen(r, g) && now - Math.max(Date.parse(String(r.cut_at ?? r.ts)), quietFrom) > MAIN_STUCK_MS)
+        const cutOld = items(r => !wall.active && heldCut(r) && !heldForCountdown(r, now) && r.cut_by !== 'gen_end' && owed(r) && (r.kind !== 'joey' || !!r.cut_by) && forGen(r, g) && now - Math.max(Date.parse(String(r.cut_at ?? r.ts)), quietFrom) > MAIN_STUCK_MS)
         // WO-201 (Chiron mesh-13191): when every such item is one a dead process, another session or a StopFailure cut (`cut_by`), it is not stuck: an
         // interrupted turn waited MAIN_STUCK_MS with nothing coming in to ride. It is offered alone once and nobody is told: no main-stuck push, no stuck
         // episode (so no main-unstuck either); before 1.59.1 such an item was offered again at once and Joey heard nothing. Any item without `cut_by`
@@ -1560,13 +2177,17 @@ export function createMain(E: MainEnv) {
           for (const r of cutOld) J().write('msg', r.id, 'queued', { reason: 'interrupted_untaken' })
           const menu = E.menu ? (await E.menu(false).catch(() => null))?.text ?? null : null
           const mins = Math.max(1, Math.round((now - Math.min(...cutOld.map(r => Date.parse(String(r.cut_at ?? r.ts))))) / 60_000))
-          E.tellJoey(untakenText(mins, menu, items(r => r.state === 'queued' && owed(r)).length, true), 'main-stuck')
+          tellJoey(untakenText(mins, menu, items(r => r.state === 'queued' && owed(r)).length, true), 'main-stuck')
         }
       }
     }
     await pump()
-    // WO-157c: only non-person work may wake an interrupted main after the untaken interval.
-    // Send a wake without the held payload. The prompt hook determines whether the turn is new.
+    await interruptWake(g, now, held)
+  }
+  /** 1.59.31 (WO-157c): only non-person work may wake an interrupted main after the untaken interval: a wake without the held payload; the
+   *  prompt hook determines whether the turn is new. A take member gets it too (its held Items keep their claims until a distinct prompt);
+   *  Onsen tells Joey for a take member (tellJoey). */
+  async function interruptWake(g: Row | null, now: number, held: boolean): Promise<void> {
     if (g?.state === 'idle' && g.interrupted_prompt && !held && canTake(g, now) && !offering && !g.interrupt_wake
         && now - Math.max(g.interrupted_at, takeSince?.at ?? 0) > MAIN_STUCK_MS
         && !items(r => r.gen === g.id && r.state === 'offered').length) {
@@ -1582,7 +2203,7 @@ export function createMain(E: MainEnv) {
         if (sent && g.interrupted_prompt === prompt && currentGen() === g) {
           setMain(g, 'idle', { interrupt_wake: true })
           stuck = { gen: g.id, prompt: null, at: now }
-          E.tellJoey(untakenText(Math.round(MAIN_STUCK_MS / 60_000), null, waiting.length, true), 'main-stuck')
+          tellJoey(untakenText(Math.round(MAIN_STUCK_MS / 60_000), null, waiting.length, true), 'main-stuck')
         }
       } catch (e) { E.log('warn', `lanes: interrupted turn wake: ${e}`) } finally { offering = false; if (pumpPending) void pump() }
     }
@@ -1594,27 +2215,40 @@ export function createMain(E: MainEnv) {
    *  the edit as a new message) */
   /** ids of items whose offer is on its way to the main right now (pump): never rewritten by an edit (Sonn #11516 point 1) */
   const inFlight = new Set<string>()
-  function replaceQueued(chat: string, messageId: string, rewrite: (p: { content: string; meta: Record<string, string> }) => { content: string; meta: Record<string, string> }, item?: import('./onsen-items.ts').ItemRef): string[] {
+  function replaceQueued(chat: string, messageId: string, rewrite: ((p: { content: string; meta: Record<string, string> }, ledgerItem?: string) => { content: string; meta: Record<string, string> }) | undefined, item?: import('./onsen-items.ts').ItemRef): string[] {
     const matches = (r: Row) => item ? r.onsen_items?.some((ref: import('./onsen-items.ts').ItemRef) => ref.onsen_item_id === item.onsen_item_id)
       : metaOf(r.notif).chat_id === chat && String(metaOf(r.notif).message_id ?? '') === messageId
-    const rs = items(r => r.state === 'queued' && (item || !r.reason) && !inFlight.has(r.id) && r.kind !== 'digest' && matches(r))
+    const rs = items(r => matches(r) && (item ? ['queued', 'offered', 'bound'].includes(r.state)
+      : r.state === 'queued' && !r.reason && !inFlight.has(r.id) && r.kind !== 'digest'))
     for (const r of rs) {
       const p = { ...((r.notif?.params ?? {}) as Record<string, any>) }
-      const nw = rewrite({ content: String(p.content ?? ''), meta: { ...(p.meta ?? {}) } })
-      J().write('msg', r.id, 'queued', { notif: { method: r.notif.method, params: { ...p, content: nw.content, meta: nw.meta } }, edited_in_queue: true,
-        ...(item ? { onsen_items: r.onsen_items.map((ref: import('./onsen-items.ts').ItemRef) => ref.onsen_item_id === item.onsen_item_id ? item : ref) } : {}) })
+      const previous = item && (r.onsen_items as ItemRef[]).find(ref => ref.onsen_item_id === item.onsen_item_id)
+      const updated = previous?.main && item && item.main === undefined ? { ...item, main: true, note: previous.note } : item
+      const nw = r.state === 'queued' && !inFlight.has(r.id) && rewrite?.({ content: String(p.content ?? ''), meta: { ...(p.meta ?? {}) } }, r.kind === 'ledger_summary' ? r.event : undefined)
+      if (nw && updated?.note && r.kind !== 'ledger_summary') nw.content = updated.note + '\n' + nw.content
+      J().write('msg', r.id, r.state, { ...(nw ? { notif: { ...r.notif, params: { ...p, ...nw } }, edited_in_queue: true } : {}),
+        ...(item ? { onsen_items: r.onsen_items.map((ref: import('./onsen-items.ts').ItemRef) => ref.onsen_item_id === item.onsen_item_id ? updated : ref) } : {}) })
     }
     return rs.map(r => r.id)
   }
 
-  function offerMissed(id: string): void {
+  function unboundOutcome(id: string): 'superseded' | 'not_taken' {
+    // A long turn can hold queued input beyond the C1 claim. A late did can reclaim it without another stream write.
+    return resumes.awaitingInput(id) && currentGen()?.state !== 'in_turn'
+      && !items(r => inFlight.has(r.id) && r.onsen_items?.[0]?.onsen_item_id === id).length ? 'superseded' : 'not_taken'
+  }
+  function offerMissed(id: string, outcome: 'not_taken' | 'superseded' = 'not_taken'): void {
+    if (outcome === 'superseded' && resumes.resolveInput(id, false)) return
     const g = currentGen()
     for (const r of items(r => (r.state === 'offered' || r.state === 'queued') && r.onsen_items?.some((ref: ItemRef) => ref.onsen_item_id === id))) {
-      J().write('msg', r.id, 'queued', { reason: 'offer_untaken', gen: null, prompt_id: null, missed_state: deliveryNow(), missed_gen: g?.id })
+      J().write('msg', r.id, 'queued', { reason: 'offer_untaken', gen: null, prompt_id: null, resume_input_gen: null, missed_state: handback(r) ? null : deliveryNow(), missed_gen: g?.id })
     }
   }
-  return { offerMissed, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, checkTranscript, turnWork, turnStart, openTool,
-    replaceQueued, mainCanTake, deliveryNow, statusChanged, items: (pred: (r: Row) => boolean = () => true) => items(pred) }
+  return { countdown, endCountdown, finishReview, handoffWakes, waitingForBatch, offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, supplyPrivateNotice, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, checkTranscript, turnWork, turnStart, openTool,
+    replaceQueued, mainCanTake, deliveryNow, statusChanged,
+    // Include all pending messages plus the newest 128 completed by creation
+    // order. Supply an indexed selection to inspect older deliveries.
+    items: (pred?: (r: Row) => boolean, selection: Selection = 'recent') => J().rows('msg', pred, selection) }
 }
 
 // ------------------------------------------------------------------ registration text (the main-only rules travel with the architecture)
@@ -1624,6 +2258,7 @@ export function notMainContext(agent: string, reasons: string): string {
 export function mainContext(agent: string, sid: string): string {
   return [
     `[lanes] 你是 ${agent} 的主線（session ${sid} 已登記）。以下是主線專用規則，車道不適用：`,
+    ...(countdownEnabled(agent) ? [`- 要等里程碑時用 countdown(minutes=8, waiting_for="公開的原因") 或 until="HH:MM"（台北，最長 ${COUNTDOWN_MAX_MINUTES} 分鐘，超過自動縮短）後結束回合，不要在前景 sleep。人的訊息、【特急】、所有 Call、call/page 級警報、停機與 now 交接照常進來，其他訊息到時一起交給你。countdown(minutes=0) 提前結束。`] : []),
     '- Joey 的訊息與分流到主線的 mesh 訊息只會送到你這裡。排程、警報、別的 agent 的呼叫由反射線（headless 車道）處理；你的信箱由讀信線讀：「讀信箱」提醒不會再送到你這裡。'
       // the mailbox sentences: Chiron's wording (mail #10869, after WO-124: a lane's read shows as 車道讀過, the deadline watches the main)
       + '要你決定或動手的信，讀信線會整理好交給你（對方要什麼、期限、關鍵事實、它的建議）；信還在你的信箱，清單上標「車道讀過」。照交接就能決定的，做完用 mailbox_check 勾掉，不必為了已讀再打開；要看原文才用 mailbox_open。你沒接手也沒勾的信，到期會通知寄件人。'
@@ -1652,11 +2287,11 @@ export function mainContext(agent: string, sid: string): string {
       + '做完用 lane_close 收掉：話題標上 ✅、留著不刪；Joey 之後在那個話題說的話交給你，你的 reply 會自動回到那個話題（reply_to 他那則，或 topic 指定；topic="0" 是話題外）。'
       + '話題裡來的訊息，標籤帶 topic_state（closed＝那條線已結束）和 topic_anchor（那條線的定錨檔）：回答前先讀那份檔，話題裡講過的用 chat_history 查。',   // WO-146: Onsen records topic messages (thread) in the DM's conversation; chat_history lists them
     '- 一件事可以拆成幾塊各自去查：用 fan_out(tasks, conclusion)，每塊開一條查詢線，最後一條綜合線讀完全部、交回你一份結論；你讀的是一份綜合，不是 N 份全文。不要自己一塊一塊查。',
-    '- 你答應了別人什麼（給 Joey 或別的 agent「我會…」「…前給你」）：用 commitment(who, what, by, due) 記下；有時限就填 due，到時沒標完成會提醒 Joey。做完用 commitment_done。',
+    '- 你答應了別人什麼（給 Joey 或別的 agent「我會…」「…前給你」）：用 commitment(who, what, by, due) 記下；有時限就填 due，到時沒標完成會提醒 Joey。改期用 commitment_reschedule(commitment_id, due, reason)，做完用 commitment_done。',
     '- 帳本裡累積了好幾筆記憶提案、你又閒著：用 curate_memory 把寫入權交給一條整理線去整理，做完它自己交還（curate_stop 隨時收回）；單筆提案用 memory_decide 決定。',
     '- 回報車道交給你的事時照平常用 reply（照現行規則推播：做了什麼就報什麼）。找別隻 agent 照 agent-inbox 的說明用 send_to_agent 的三條線（動態／信／呼叫）。'
       + '排程的回執照人格檔用 ~/.claude/tools/btcc-receipt complete <run>（一個 run 只會完成一次，車道已完成的會被擋下並告訴你）。',
-    '- 上面這些車道工具（fan_out、commitment、commitment_done、curate_memory、curate_stop、memory_decide、memory_history、memory_revert、open_worker、fork、peer_hold、append_file）可能是延遲載入的：看不到就先用 ToolSearch 搜它的名字載入，再呼叫。',
+    '- 上面這些車道工具（fan_out、commitment、commitment_reschedule、commitment_done、curate_memory、curate_stop、memory_decide、memory_history、memory_revert、open_worker、fork、peer_hold、append_file）可能是延遲載入的：看不到就先用 ToolSearch 搜它的名字載入，再呼叫。',
     '- 記憶目錄只有主線寫，每次寫入自動 commit；車道只能在帳本留 memory_proposal，你在摘要裡看到再決定要不要寫。'
       + '記憶目錄是 git：memory_history 看誰在什麼時候改了什麼；要退回某一次改動，用 memory_revert(sha, reason)，不要手動改回去。',
   ].join('\n')

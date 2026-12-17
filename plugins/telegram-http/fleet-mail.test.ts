@@ -18,6 +18,36 @@ const tool = (name: string, args: any = {}) => rpc('tools/call', { name, argumen
 const out = (r: any) => r.result.content[0].text as string
 
 describe('fleet MCP server', () => {
+  test('WO-227: queued mail points to the routing result and mail_sent includes calls even with an empty mailbox', async () => {
+    const { d } = deps({ sentRoutes: async () => ['mesh 17 → iris｜分流：已交主線，併批（對話線已停止）'],
+      btcc: async () => ({ status: 200, json: { id: 73, stored: true, sent: [] } }) })
+    const send = await callInboxTool('send_to_agent', { line: 'mail', to: 'iris', title: '核對', ask: '確認', text: '請核對' }, d, false)
+    expect(send.content[0].text).toContain('收件端決定分流')
+    expect(send.content[0].text).toContain('message("mail-73")')
+    expect((await callInboxTool('mail_sent', {}, d, false)).content[0].text).toContain('mesh 17 → iris｜分流：已交主線，併批')
+    d.btcc = async () => ({ status: 200, json: { sent: [{ id: 73, to: 'iris', status: 'pushed' }] } })
+    expect((await callInboxTool('mail_sent', {}, d, false)).content[0].text).not.toContain('已直接送進 session')
+  })
+  test('the sender sees what was parsed and the wire deadline stays as requested', async () => {
+    const posted: any[] = []
+    const { d } = deps({ btcc: async (_m, _p, body) => {
+      posted.push(body)
+      return { status: 200, json: { stored: true, id: 7001, created_at: '2026-12-09T02:00:00Z' } }
+    } })
+    const send = async (body: string, deadline?: string) => (await callInboxTool('send_to_agent', {
+      line: 'mail', to: 'eve', title: 'by 00:00', ask: '確認', text: body, deadline,
+    }, d, false)).content[0].text
+    const old = process.env.LANES_TZ
+    try {
+      process.env.LANES_TZ = 'Asia/Taipei'
+      expect(await send('請 20 分鐘內交稿', '6')).toContain('讀到期限 10:20（來自「20 分鐘內」）')
+      expect(await send('within 1h')).toContain('讀到期限 11:00（來自「within 1h」）')
+      expect(await send('within 1h', '0.25')).toContain('讀到期限 11:00')
+      expect(await send('> within 1h\n「20 分鐘內」')).not.toContain('讀到期限')
+      expect(await send('過去 5 分鐘內 BTC 跌了 3%')).not.toContain('讀到期限')
+      expect(posted.map(x => x.deadline)).toEqual([6, undefined, 0.25, undefined, undefined])
+    } finally { if (old === undefined) delete process.env.LANES_TZ; else process.env.LANES_TZ = old }
+  })
   test('instructions are the main text, verbatim, and fit the 2048-char budget', async () => {
     const r = await handleFleetRpc(rpc('initialize', { protocolVersion: '2025-06-18' }), deps().d)
     expect(r.result.instructions).toBe(FLEET_TEXT)
@@ -456,4 +486,20 @@ describe('WO-167 feedPath (FEED_ONSEN)', () => {
     expect(on.texts).toEqual(off.texts)
     expect(on.texts[3]).toContain('#300645｜')
   })
+})
+
+test('the optional retry key belongs to guarded mail and replies only', async () => {
+  const { d, btccCalls, calls } = deps()
+  const key = { if_no_newer_from: 'seen', idempotency_key: 'decision/9' }
+  const mail = { line: 'mail', to: 'eve', title: '決定', ask: '執行', text: 'GO' }
+  for (const name of ['send_to_agent', 'mailbox_reply'])
+    expect(INBOX_TOOLS.find(t => t.name === name)?.inputSchema.properties).toHaveProperty('idempotency_key')
+  await sendToAgent({ ...mail, ...key }, d, false)
+  await callInboxTool('mailbox_reply', { ...key, id: 88, body: 'GO' }, d, false)
+  expect(btccCalls.map(r => r.body)).toMatchObject([key, key])
+  for (const bad of [{ ...key, line: 'call', because: '等結果' }, { ...key, if_no_newer_from: undefined }, { ...key, idempotency_key: '' }]) {
+    expect((await sendToAgent({ ...mail, ...bad }, d, false)).isError).toBe(true)
+  }
+  expect(btccCalls).toHaveLength(2)
+  expect(calls).toHaveLength(0)
 })

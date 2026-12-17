@@ -59,9 +59,9 @@ export function inboundEffective(value: string | undefined, agent: string, partn
   return partner && inboundOn(value, agent)
 }
 
-export type ConversationAuthor = { name: string; kind: 'agent' | 'system' }
+export type ConversationAuthor = { peerId?: string; name: string; kind: 'agent' | 'system' }
 export function authorMeta(author?: ConversationAuthor): Record<string, string> {
-  return author && isNonPersonKind(author.kind) ? { user: author.name, user_id: author.name, from_kind: author.kind } : {}
+  return author && isNonPersonKind(author.kind) ? { user: author.name, user_id: author.name, from_kind: author.kind, ...(author.peerId ? { onsen_peer_id: author.peerId } : {}) } : {}
 }
 
 /** what the arrival knew of one Telegram message (all the <channel> tag is built from; plain JSON, kept on disk) */

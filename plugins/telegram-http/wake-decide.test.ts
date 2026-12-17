@@ -13,6 +13,15 @@ const FLEET_ROUTER = JSON.parse(readFileSync(join(import.meta.dir, 'lanes-router
 const idle: WakeState = { member: 'idle' }, busy: WakeState = { member: 'busy' }
 const d = (item: WakeItem, state: WakeState, agent: any[] = []) => decideWake(item, state, T, agent)
 
+test('a batched mail has a wake time in the same 15 minute window as a decision card', () => {
+  const mail = { kind: 'peer_mail', deadline: '2026-12-09T11:21:00Z' }
+  expect(d(mail, { ...idle, owner: 'main' })).toMatchObject({ target: 'main_after_step:batch', wake_at: Date.parse('2026-12-09T11:06:00Z') })
+  expect(d(mail, { ...busy, owner: 'main' }).wake_at).toBe(Date.parse('2026-12-09T11:06:00Z'))
+  expect(d({ ...mail, deadline: 'invalid' }, { ...idle, owner: 'main' }).wake_at).toBeUndefined()
+  expect(d({ ...mail, kind: 'mention' }, idle).wake_at).toBeUndefined()
+  expect(d({ ...mail, urgency: 'silent' }, { ...idle, owner: 'main' }).wake_at).toBeUndefined()
+})
+
 describe('part 1: the table', () => {
   test('every kind has a default urgency', () => {
     for (const k of WAKE_KINDS) expect(['interrupt', 'ordered', 'silent', 'state']).toContain(T.urgency_default[k])

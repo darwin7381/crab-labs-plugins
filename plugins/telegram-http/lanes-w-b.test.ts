@@ -1,7 +1,7 @@
 // 002w (B): what a turn of the main works on is ONE set (lanes-main turnWork): the items bound to the turn and their events, or, for a turn that took in
 // nothing (a background task's notification opened it), the work the gen carries on. The Stop check's hold (now: a Joey line, a peer's answer, a receipt,
 // the rule the lane stop applies), mark_no_reply, and what the main's reply and send_to_agent meet all read it. A handed peer answer is also met by a
-// later send to that peer, and is due like a promised one. Each test names the path and the gap of DUTY-INVENTORY.md. No model, no network.
+// later reply to that request, and is due like a promised one. Each test names the path and the gap of DUTY-INVENTORY.md. No model, no network.
 import { test, expect, afterAll } from 'bun:test'
 import { mkdtempSync, copyFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -83,9 +83,9 @@ test('002w B, gap 9, path Stop hold: an answer to a peer handed to the main hold
   await end(p)
 })
 
-test('002w B, gap 8, path send_to_agent in a turn that took in nothing (mainSentInTurn): a delivered send meets the peer answer of the work it carries on (2a936a7: it answered nothing)', async () => {
+test('002w B, gap 8: a reply in a turn that took in nothing meets the quoted answer of the work it carries on', async () => {
   const p = P(); await hook('UserPromptSubmit', { prompt_id: p })
-  await L.mainSentTo('eve', null, null, '可以，週三 14:00。', '8203', true)
+  await L.mainSentTo('eve', null, '8201', '可以，週三 14:00。', '8203', true)
   expect(ob('mesh-8201', 'peer')).toMatchObject({ state: 'met', by: 'send_to_agent', ref: '8203' })
   await end(p)
 })

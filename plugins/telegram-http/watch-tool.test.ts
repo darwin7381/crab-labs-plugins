@@ -24,6 +24,17 @@ const options = { agent: 'nestor', now: () => now, children: () => ({ children: 
 const ok = (json: unknown) => ({ status: 200, json })
 const missing = { status: 404, json: {} }
 const area = () => members.map(m => ({ ...m, reported_at: at(12) }))
+test('WO-227: watch includes my sent routes only on request and respects the selected recipient', async () => {
+  const note = 'mesh 17 → iris｜分流：已交主線，併批（對話線已停止）'
+  const seen: unknown[] = []
+  const watch = new Watch({ ...options, request: async () => ok({ members: area() }),
+    sentRoutes: async names => { seen.push(names); return [note] } })
+  await watch.snapshot({})
+  expect(seen).toEqual([])
+  expect(await watch.call({ who: 'iris' })).toContain(note)
+  expect(JSON.parse(await watch.call({ who: 'iris', format: 'json' })).deliveries).toEqual([note])
+  expect(seen).toEqual([['iris'], ['iris']])
+})
 test('batch resolves one or three names by id, nickname, case and unique prefix, keeping close candidates beside valid answers', async () => {
   const seen: string[] = []
   const watch = new Watch({ ...options, request: async (_,p) => {
@@ -139,6 +150,29 @@ test('the work line labels its parts, is absent when the block is empty, and lon
   const empty = await serve({ model: null, context_tokens: null, session_started_at: null, session_start: null, focus: null, tasks: null, commitments: [] }).call({ who: 'themis', detail: true })
   expect(empty).not.toContain('工作　')
   expect(empty.split('\n').some(l => l.trim() === '工作')).toBe(false)
+})
+test('watch keeps numeric input and output usage for local and full remote rows only', async () => {
+  const tokens = { in: 12345, out: 0, private: 'not-visible' }
+  const watch = new Watch({ ...options, children: () => ({ ...options.children(), children: [{ ...child, tokens }] }),
+    request: async () => ok({ members: [{ agent: 'iris', rows: [
+      { ...child, tokens }, { ...child, id: 'bad', tokens: { in: -1, out: 12 } }, { ...child, id: 'partial', tokens: { in: 1 } }] },
+      { agent: 'eve', reduced: true, rows: [{ ...child, tokens }] }] }) })
+  for (const who of ['nestor', 'iris']) {
+    const args = { who, detail: true }, text = await watch.call(args)
+    expect(text).toContain('用量 入 12,345／出 0')
+    expect(text.match(/用量/g)).toHaveLength(1)
+    const json = JSON.parse(await watch.call({ ...args, format: 'json' }))
+    expect(json.members[0].rows[0].tokens).toEqual({ in: 12345, out: 0 })
+    expect(JSON.stringify(json)).not.toContain('not-visible')
+  }
+  expect(await watch.call({ who: 'eve', detail: true, format: 'json' })).not.toContain('12345')
+})
+test('watch marks overdue commitments in whole minutes, leaving current and missing deadlines alone', async () => {
+  const commitments = [at(465), at(0), at(-60), null, 'invalid'].map((due, i) => ({ id: 'cm-' + i, who: 'Joey', what: '週報', due }))
+  const watch = new Watch({ ...options, localStatus: () => ({ work: { commitments } }) })
+  const out = await watch.call({ who: 'nestor', detail: true })
+  expect(out).toContain('期限 15:52　逾時 7 分')
+  expect(out.match(/逾時/g)).toHaveLength(1)
 })
 test('mine: the workspace\'s own Codex jobs and background commands are listed with its sub-agents; a runner\'s job for someone else is not', async () => {
   const job = { id: 'task-1', kind: 'job', title: 'Codex rescue：寫分析工具', parent: 'main', state: 'running', started_at: at(60), last_activity_at: at(3),
@@ -455,4 +489,16 @@ test('context and refusals are visible in full and reduced watch cards, with onl
   const watch = new Watch({ agent: 'desk', localStatus: () => ({ ...card, sessions: [{ ...card.sessions[0],
     work: { ...work, context_pct: null } }] }), children: () => null, transcript: () => null })
   expect(await watch.call({ who: 'desk', detail: true })).not.toMatch(/\d%/)
+})
+
+test('a partial watch card preserves the heartbeat zero and local child scans respect unavailable sources', async () => {
+  const row = { agent: 'kot', state: 'idle', detail: { background: { agents: 0, agent_details: [] } },
+    observation: { presence: 'online', background: { agents: null, agent_details: [] } } }
+  const watch = new Watch({ ...options, request: async () => ok({ members: [row] }) })
+  expect(await watch.call({ who: 'kot' })).toContain('子 agent 0 執行／0 異常')
+  const local = new Watch({ ...options, children: () => ({ ...options.children(), running: 0, children: [] }),
+    localStatus: () => ({ state: 'idle', background: { agents: null, agents_reason: 'transcript_missing', screen_reason: 'screen_unavailable' } }) })
+  expect(await local.call({ who: 'nestor' })).toContain('子 agent：沒找到主對話紀錄')
+  local.d.localStatus = () => ({ state: 'idle', background: { agents: 2, agents_reason: 'transcript_missing' } })
+  expect(await local.call({ who: 'nestor' })).toContain('子 agent 2 執行／0 異常（沒找到主對話紀錄，依畫面計數）')
 })

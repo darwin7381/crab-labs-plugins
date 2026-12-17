@@ -333,7 +333,7 @@ for (const count of [0, 1, 2, 5, 25]) {
     const before = observe('0'), after = observe()
     expect(JSON.stringify(observe('off'))).toBe(JSON.stringify(before))
     const oldRows = ids.slice(0, 2).map((id, i) => ({ description: id, last_activity_at: new Date(data.clock - (count - i) * 1000).toISOString() }))
-    expect(before.background).toEqual({ agents: count, shells: null, tasks: null, monitors: null, ...(count ? { agent_details: oldRows } : {}) })
+    expect(before.background).toEqual({ agents: count, screen_reason: 'screen_unconfigured', shells: null, tasks: null, monitors: null, ...(count ? { agent_details: oldRows } : {}) })
     expect(after.background?.agents).toBe(count)
     const rows = after.background?.agent_details ?? []
     const order = count <= 20 ? [...ids.slice(0, 2), ...ids.slice(2).reverse()] : [...ids].reverse().slice(0, 20)

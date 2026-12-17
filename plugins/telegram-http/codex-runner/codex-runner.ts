@@ -19,6 +19,8 @@
 //             first one starts it, the next ones resume it. One that carries none starts a new session with a new thread `codex#t-<hex>`; its answer
 //             carries that thread (the reply's payload.thread and refs.thread, a line in the Call's result), so the caller's reply_to (its daemon fills
 //             in the thread of the message it answers) or a send with that thread resumes it. Joey on the page: his DM's one session, ongoing.
+//             CODEX_RUNNER_HOME_THREAD=<agent>#t-<hex> (12-16, Joey TG nestor:13383): an item with no thread joins that thread's one session instead
+//             (a schedule's run every 30 minutes, a peer's call): one line of thought; items carrying their own thread, and the DM, keep theirs.
 //   accept    PUT /v1/calls/<id>/state accepted (a follow-up that is a reply has no Call in Onsen: no state); the session's folder
 //             ~/onsen-codex/<Onsen conversation id>/<thread, or call-<id> for a session a Call started>/ (the DM's: <conversation id>/dm/; its
 //             .codex-runner/ holds this program's files); the item's attachments downloaded into it with the credential (only from Onsen's origin).
@@ -46,6 +48,7 @@
 //             symlink (one login, one refresh token; Codex writes through the link and locks auth.lock, linked too). `--setup` makes it.
 //
 // Run: bun codex-runner.ts (launchd com.btai.codex-runner, see README.md). One-shot: --whoami, --profile (sets Codex's display name and role in Onsen).
+import { agyArgv, readAgyEvents } from './agy.ts'
 import { serviceJson, warnWrite } from '../outbound-log.ts'
 import { serviceFetch, stderrLog, type HttpLog } from '../service-http.ts'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -72,10 +75,17 @@ const SAY_MAX = 100_000               // an answer recorded in Joey's conversati
 
 type RowSetting = 'ONSEN_JOB_ROWS' | 'ONSEN_AGENT_ROWS' | 'ONSEN_WORK'
 export type Cfg = {
+  engine: 'codex' | 'agy'; agyBin: string
   agent: string; base: string; credentialFile: string; host: string; root: string; stateDir: string; logFile: string
   workRows?: boolean
   rowSetting?: (key: RowSetting) => string | undefined
   codexBin: string; sandbox: string; max: number; timeoutMs: number; killGraceMs: number; waitS: number
+  /** how often a running person's job is checked for new commentary (CODEX_RUNNER_PROGRESS; tests shorten it) */
+  progressEveryMs?: number
+  /** how long after an answer is written its delivery is checked (WO-235; tests shorten it) */
+  deliveryCheckMs?: number
+  /** CODEX_RUNNER_ALERT_TO: the member told (a peer_call) when an answer still did not reach its person after being written again */
+  alertTo?: string | null
   maxFiles: number; maxFileBytes: number; lookupDelayMs: number; retryMs: number; adoptPollMs: number
   /** Codex's own home (CODEX_HOME for the child) and the HOME it runs with; null: the inherited ones (CODEX_RUNNER_CODEX_HOME=inherit) */
   codexHome: string | null; childHome: string | null
@@ -98,7 +108,21 @@ export type Cfg = {
   /** finished jobs' folders (Hephaestus #202095): a folder nothing used for keepMs goes, unless it holds work no remote has
    *  (CODEX_RUNNER_KEEP_H, 24; 0 or off: never), looked at every sweepMs (CODEX_RUNNER_SWEEP_S, 3600) */
   keepMs: number; sweepMs: number
-  log?: (level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
+  /** the home thread (CODEX_RUNNER_HOME_THREAD; Joey TG nestor:13383, Mnemosyne mesh 44087: a member called every 30 minutes lost its line of
+   *  thought, each run a new session): a Call or follow-up that carries no thread joins this thread's one session instead of starting a new
+   *  one; one that carries a thread keeps its own; a person's conversation (Joey's DM) keeps its own. null: none, a new session per item */
+  homeThread?: string | null
+  /** CODEX_RUNNER_PROGRESS=1 (WO-235, Joey TG mnemosyne:286 「每一段都讓 Joey 看得到」): while a person's message runs, each commentary message
+   *  Codex writes (agent_message phase commentary, its running notes between steps) goes into the conversation as it appears; the
+   *  final_answer stays the answer */
+  progress?: boolean
+  /** CODEX_RUNNER_HOME_THREAD was set but is no thread (named once at start; ignored) */
+  homeThreadBad?: string | null
+  /** the conversation a schedule's run reports into (CODEX_RUNNER_REPORT_CONVERSATION, an Onsen conversation id; 12-16, Nestor mesh 44318, Joey
+   *  TG nestor:13375 「收他的回報」: Joey saw none of KOT Astra's 30-minute runs and took it for 5 hours idle): the answer of a Call from the
+   *  scheduler is also written into it (his phone rings). A peer's Call is answered to the peer only. null: none */
+  reportConversation?: string | null
+  log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
 export function devRepos(v: string | undefined, home: string): Record<string, string> {
@@ -128,9 +152,13 @@ const num = (v: string | undefined, d: number): number => { const n = Number(v);
 export const effortOf = (v: string | undefined): string | null => /^(minimal|low|medium|high|xhigh|max|ultra)$/.test((v ?? '').trim()) ? v!.trim() : null
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
   const home = env.HOME || homedir()
-  const root = (env.CODEX_RUNNER_ROOT || join(home, 'onsen-codex')).replace(/\/+$/, '')
+  const engine = env.CODEX_RUNNER_ENGINE?.trim() || 'codex'
+  if (engine !== 'codex' && engine !== 'agy') throw new Error('CODEX_RUNNER_ENGINE must be codex or agy')
+  const effort = (v?: string) => engine === 'codex' ? effortOf(v)
+    : /^(none|low|medium|high|xhigh|max)$/.test(v?.trim() ?? '') ? v!.trim() : null
+  const root = (env.CODEX_RUNNER_ROOT || join(home, `onsen-${engine}`)).replace(/\/+$/, '')
   const stateDir = env.CODEX_RUNNER_STATE_DIR || join(root, '.runner')
-  const agent = (env.CODEX_RUNNER_AGENT || 'codex').trim()
+  const agent = (env.CODEX_RUNNER_AGENT || engine).trim()
   const file = env.CRAB_LABS_PLUGINS_ENV ?? join(home, '.config', 'crab-labs-plugins', 'env')
   const fixed = (key: RowSetting) => env === process.env && fleetConfigApplied.includes(key) ? undefined : env[key]
   const switches = new Map<RowSetting, BridgeSwitch>()
@@ -140,28 +168,33 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
   }
   const legacy = fixed('ONSEN_WORK')
   return {
-    agent, rowSetting, workRows: legacy?.trim() ? featureOn(false, legacy, agent) : undefined,
+    engine, agyBin: env.AGY_BIN || 'agy', agent, rowSetting, workRows: legacy?.trim() ? featureOn(false, legacy, agent) : undefined,
     base: ((env.ONSEN_BASE ?? '').trim() || 'https://core.kbro.ai/api/onsen').replace(/\/+$/, ''),
-    credentialFile: env.CODEX_RUNNER_CREDENTIAL_FILE || join(home, '.config/mesh/codex.credential'),
+    credentialFile: env.CODEX_RUNNER_CREDENTIAL_FILE || join(home, `.config/mesh/${engine}.credential`),
     host: (env.ONSEN_HOST || '').trim() || hostname().replace(/\.local$/, ''),
     root, stateDir, logFile: env.CODEX_RUNNER_LOG || join(stateDir, 'runner.log'),
     codexBin: env.CODEX_BIN || 'codex', sandbox: env.CODEX_RUNNER_SANDBOX || 'workspace-write',
     max: Math.floor(num(env.CODEX_RUNNER_MAX, 3)), timeoutMs: num(env.CODEX_RUNNER_TIMEOUT_S, 1800) * 1000,
     killGraceMs: num(env.CODEX_RUNNER_KILL_GRACE_S, 10) * 1000, waitS: num(env.CODEX_RUNNER_WAIT_S, 25),
     maxFiles: 20, maxFileBytes: 25 * 1024 * 1024, lookupDelayMs: 35_000, retryMs: 15_000, adoptPollMs: 2_000,
-    ...codexHomes(env, root), authFrom: env.CODEX_RUNNER_AUTH_FROM || join(home, '.codex'),
+    ...(engine === 'agy' ? { codexHome: null, childHome: null } : codexHomes(env, root)), authFrom: env.CODEX_RUNNER_AUTH_FROM || join(home, '.codex'),
     devTimeoutMs: num(env.CODEX_RUNNER_DEV_TIMEOUT_S, 3600) * 1000,
     devRepos: devRepos(env.CODEX_RUNNER_DEV_REPOS, home),
     devPg: (env.CODEX_RUNNER_DEV_PG || 'postgresql://postgres@127.0.0.1:55432').trim(),
     devBench: (env.CODEX_RUNNER_DEV_BENCH || '').trim().replace(/\/+$/, ''), devBenchTokens: (env.CODEX_RUNNER_DEV_BENCH_TOKENS || '').trim().replace(/\/+$/, ''),
     keepMs: /^(0|off)$/i.test((env.CODEX_RUNNER_KEEP_H ?? '').trim()) ? 0 : num(env.CODEX_RUNNER_KEEP_H, 24) * 3_600_000,
     sweepMs: num(env.CODEX_RUNNER_SWEEP_S, 3600) * 1000,
+    homeThread: THREAD_RE.test((env.CODEX_RUNNER_HOME_THREAD ?? '').trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim() : null,
+    progress: env.CODEX_RUNNER_PROGRESS === '1',
+    alertTo: MEMBER_NAME_RE.test((env.CODEX_RUNNER_ALERT_TO ?? '').trim()) ? env.CODEX_RUNNER_ALERT_TO!.trim() : null,
+    homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
+    reportConversation: /^[A-Za-z0-9_-]{1,64}$/.test((env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) ? env.CODEX_RUNNER_REPORT_CONVERSATION!.trim() : null,
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
-    effort: effortOf(env.CODEX_RUNNER_EFFORT),
+    effort: effort(env.CODEX_RUNNER_EFFORT),
     // Chiron #200750 (11-27; Joey told, TG chiron:2929 and 2884): a #dev item thinks at max; ultra is accepted but not the default (its sharding
     // with the sandbox and the time limit is not measured)
-    devEffort: effortOf(env.CODEX_RUNNER_DEV_EFFORT) ?? 'max',
+    devEffort: effort(env.CODEX_RUNNER_DEV_EFFORT) ?? (engine === 'agy' ? null : 'max'),
   }
 }
 function codexHomes(env: NodeJS.ProcessEnv, root: string): { codexHome: string | null; childHome: string | null } {
@@ -308,6 +341,20 @@ export type Job = {
   conversation_id?: string; via?: string; fact_ref?: FactRef | null; context?: string[]
   dir?: string; n?: number; resumed?: string | null; images?: string[]; notes?: string[]
   started_at?: string; ended_at?: string; pid?: number | null; exit?: number | null; signal?: string | null; timed_out?: boolean
+  /** WO-235: how many of this run's commentary messages went into the conversation as progress (CODEX_RUNNER_PROGRESS=1) */
+  progress_sent?: number
+  /** WO-235: the answer's delivery check, kept on disk so a restart does it too: the Onsen message, when it is due, how many times the
+   *  answer was written again, and done once it was delivered or reported */
+  delivery?: { mid: string; due: string; tries: number; done?: boolean }
+  /** WO-236: the person messages of the same session that were still queued when this one started, run together with it (their job ids;
+   *  each of those is skipped with merged_into = this one) */
+  merged?: string[]; merged_into?: string
+  /** WO-236: the messages this run answers, in order (this job's own first), for the prompt */
+  parts?: Array<{ id: string; mid: string; at: string; text: string; context?: string[] }>
+  /** WO-237: this job reads the answer to a Call this member made (that Call's id); its reaction goes where that Call was made for */
+  answer_to?: string
+  /** a schedule's run: the conversation its answer is also written into (CODEX_RUNNER_REPORT_CONVERSATION, set at intake) */
+  report_to?: string
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -373,6 +420,7 @@ export function safeName(name: string | null, fallback: string): string {
 }
 /** a thread as the lanes write it (telegram-http lanes: <agent>#t-<hex>, what a daemon carries over to a reply); Codex's new ones are codex#t-<12 hex> */
 export const THREAD_RE = /^[a-z0-9_-]{1,32}#t-[0-9a-f]{4,16}$/i
+const MEMBER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/   // CODEX_RUNNER_ALERT_TO
 export const newThread = (agent: string): string => `${agent}#t-${Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('')}`
 /** an item's thread: payload.thread, else refs.thread (a string the lanes would write); null: none */
 export function threadOf(it: { payload?: Record<string, unknown>; refs?: Record<string, unknown> | null }): string | null {
@@ -405,6 +453,8 @@ export function contextOf(p: Record<string, any>): string[] {
 const folderOf = (s: string): string => s.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'conversation'
 const tail = (s: string, lines: number, chars: number): string => { const t = s.split('\n').slice(-lines).join('\n'); return t.length > chars ? '…' + t.slice(-chars) : t }
 const cut = (s: string, n: number): string => s.length <= n ? s : s.slice(0, n - 1) + '…'
+/** WO-236: an ISO time as 台北 MM-DD HH:MM:SS */
+const taipei = (iso: string): string => { const t = Date.parse(iso); return Number.isNaN(t) ? iso : new Date(t + 8 * 3600_000).toISOString().slice(5, 19).replace('T', ' ') }
 const dur = (ms: number): string => ms >= 60_000 ? `${Math.round(ms / 60_000)} 分鐘` : `${Math.round(ms / 1000)} 秒`
 const size = (n: number): string => n >= 1_048_576 ? `${Math.round(n / 1_048_576)} MB` : `${n} bytes`
 
@@ -439,6 +489,16 @@ export function madeBy(dir: string, before: Record<string, string>, skip?: strin
   return changed.sort((a, b) => Number(now[a]!.split(':')[1]) - Number(now[b]!.split(':')[1]) || a.localeCompare(b))
 }
 /** the --json events: the session id (thread.started), whether the turn completed, the last error message */
+/** WO-235: the text of the last agent_message (any phase) in a run's events, '' when none */
+export function lastAgentText(file: string): string {
+  let text = '', last = ''
+  try { text = readFileSync(file, 'utf8') } catch {}
+  for (const line of text.split('\n')) {
+    if (!line.trim().startsWith('{')) continue
+    try { const e = JSON.parse(line); if (e?.type === 'item.completed' && e.item?.type === 'agent_message' && typeof e.item.text === 'string' && e.item.text.trim()) last = e.item.text.trim() } catch {}
+  }
+  return last
+}
 export function readEvents(file: string): { session: string | null; completed: boolean; failed: boolean; error: string | null } {
   let text = ''
   try { text = readFileSync(file, 'utf8') } catch {}
@@ -617,6 +677,7 @@ export class CodexRunner {
   private readonly puller: OnsenPuller
   private readonly accepts = new ObservationAccepts()
   private readonly obs: ObservationPut
+  private get name(): string { return this.cfg.engine === 'agy' ? 'Agy' : DISPLAY_NAME }
   private procs = new Map<string, ChildProcess | null>()
   /** the folder holding the tmux shim (first on every job's PATH); null: no real tmux found, no shim */
   private shimDir: string | null = null
@@ -680,8 +741,13 @@ export class CodexRunner {
     this.state.idle_since ??= this.iso()
     this.log('info', `codex-runner up: ${this.cfg.agent} on ${this.cfg.host}, Onsen ${this.cfg.base}, at most ${this.cfg.max} at once, timeout ${this.cfg.timeoutMs / 1000} s, folders under ${this.cfg.root}`)
     if (!this.onsen.token()) this.log('warn', `no mesh credential in ${this.cfg.credentialFile}: nothing is taken until it is there (read again on every request)`)
+    if (this.cfg.homeThread) this.log('info', `home thread ${this.cfg.homeThread}: a Call or follow-up with no thread joins its session (CODEX_RUNNER_HOME_THREAD)`)
+    else if (this.cfg.homeThreadBad) this.log('warn', `CODEX_RUNNER_HOME_THREAD=${JSON.stringify(this.cfg.homeThreadBad)} is no thread (<agent>#t-<hex>): ignored, a new session per item`)
+    if (this.cfg.reportConversation) this.log('info', `a schedule's run also reports into conversation ${this.cfg.reportConversation} (CODEX_RUNNER_REPORT_CONVERSATION)`)
+    else if ((process.env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) this.log('warn', `CODEX_RUNNER_REPORT_CONVERSATION is no conversation id: ignored, a schedule's run reports to nobody`)
     const notReady = codexHomeReady(this.cfg)
     if (notReady) this.log('error', `${notReady}: every item fails with this note until it is there`)
+    else if (this.cfg.engine === 'agy') this.log('info', `Agy runs with the inherited home and ${this.cfg.sandbox === 'danger-full-access' ? '--dangerously-skip-permissions' : '--sandbox --mode auto'}`)
     else this.log('info', this.cfg.codexHome ? `Codex runs with its own home ${this.cfg.codexHome} (HOME ${this.cfg.childHome})` : 'Codex runs with the inherited home (CODEX_RUNNER_CODEX_HOME=inherit)')
     this.installTmuxShim()
     this.recover()
@@ -751,7 +817,7 @@ export class CodexRunner {
     let r: Answer = null
     try { r = await this.onsen.req('PUT', `/v1/members/${encodeURIComponent(this.cfg.agent)}/profile`, { takes_work: true }) } catch {}
     if (r?.status === 200) { this.log('info', `${this.cfg.agent} takes work in Onsen (a reply to its answer is a Call)`); return }
-    if (r?.status === 400) { this.log('warn', `Onsen does not take takes_work (before 0.29.2): a reply to Codex's answer is a follow-up without a Call`); return }
+    if (r?.status === 400) { this.log('warn', `Onsen does not take takes_work (before 0.29.2): a reply to ${this.name}'s answer is a follow-up without a Call`); return }
     if (tries >= 20) { this.log('warn', `takes_work not declared after ${tries} tries (${r ? `HTTP ${r.status}` : 'no answer'})`); return }
     this.later(this.cfg.declareRetryMs ?? 20_000, () => void this.declareWork(tries + 1))
   }
@@ -797,7 +863,13 @@ export class CodexRunner {
     }
     const p = (it.payload ?? {}) as Record<string, any>
     const callId = (it as any).call_id != null ? String((it as any).call_id) : null
-    if (callId && this.state.jobs.some(j => j.call_id === callId)) { if (key) this.inbox.record(key); return 'duplicate' }
+    if (callId && this.state.jobs.some(j => j.call_id === callId || j.answer_to === callId)) { if (key) this.inbox.record(key); return 'duplicate' }
+    let answering: { job: Job; callId: string } | null = null
+    if (callId && it.kind === 'peer_call') {
+      const c = await this.callRecord(callId)
+      if (c && c.caller === this.cfg.agent) return this.takeAnswer(it, key, callId, Number.isInteger(Number(c.number)) ? Number(c.number) : null)
+      if (c) answering = await this.answersOwnCall(c)                // a new Call that answers one this member made: its own Call, run where that one was made
+    }
     const n = Number.isInteger(p.msg_id) ? p.msg_id : Number.isInteger(it.refs?.btcc_msg_id) ? it.refs!.btcc_msg_id as number : null
     const thread = threadOf(it as any)
     // a reply to Codex's answer (reply_to_id) is no Call in Onsen (it answers no Call Codex made): it is the caller's next item in that thread
@@ -805,7 +877,7 @@ export class CodexRunner {
     let why: string | null = null
     if (it.kind === 'action_control') why = 'a press for a Telegram daemon'
     else if (p.urgency === 'silent') why = 'a silent notice'
-    else if (it.kind === 'peer_mail') why = 'a mail bell (codex reads no mailbox)'
+    else if (it.kind === 'peer_mail') why = `a mail bell (${this.cfg.engine} reads no mailbox)`
     else if (!callId && !followUp && !(it.kind === 'peer_call' && n != null)) why = 'not a Call'
     if (why) {
       this.stats.ignored++
@@ -814,16 +886,27 @@ export class CodexRunner {
       return 'delivered'
     }
     const atts: Att[] = Array.isArray((it as any).attachments) ? (it as any).attachments.map((a: any) => ({ name: a?.name ?? null, mime: a?.mime ?? null, kind: a?.kind ?? null, url: a?.url ?? null })) : []
-    // the session: the item's thread's, else a new one (a new thread). A follow-up with no thread its caller's daemon could fill in: a new session too
-    const t = thread ?? newThread(this.cfg.agent)
+    // the session: the item's thread's, else the home thread's (CODEX_RUNNER_HOME_THREAD), else a new one (a new thread). A follow-up with no
+    // thread its caller's daemon could fill in: the home thread's, or a new session
+    const home = thread ? null : this.cfg.homeThread ?? null
+    const t = thread ?? home ?? newThread(this.cfg.agent)
     const j: Job = { id: `j${++this.state.seq}`, source: 'call', key: `t:${t}`, thread: t, thread_given: !!thread, text: String(p.text ?? ''), attachments: atts,
       state: callId || followUp ? 'queued' : 'lookup', received_at: this.iso(), call_id: callId, number: n, caller: it.sender, kind: it.kind ?? 'peer_call',
       no_reply: (it as any).no_reply === true || p.no_reply === true, hop: Number.isInteger(p.hop) && p.hop > 0 ? p.hop : 0 }
     if (!callId && !followUp) j.lookup_at = this.iso(this.now() + this.cfg.lookupDelayMs)
+    if (this.cfg.reportConversation && (it.sender === 'scheduler' || it.refs?.schedule != null)) j.report_to = this.cfg.reportConversation
+    if (answering) {                                               // WO-237: run in the session that made the Call it answers; for a person: answered there too
+      const o = answering.job
+      j.key = o.key; j.thread = o.thread ?? j.thread; j.answer_to = answering.callId; j.kind = 'answer-call'
+      j.text = `（${it.sender} 用一通新呼叫回覆了你打給他的呼叫 ${answering.callId}）\n\n${j.text}`
+      if (o.source === 'person' && o.conversation_id) j.conversation_id = o.conversation_id
+      this.log('info', `${j.id}: Call ${callId} from ${it.sender} answers ${this.cfg.agent}'s Call ${answering.callId} (made by ${o.id}): run in its session`
+        + (j.conversation_id ? `, the reaction also into conversation ${j.conversation_id}` : ''))
+    }
     this.state.jobs.push(j)
     this.stats.taken++
-    this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
-    if (!thread && followUp) this.log('warn', `${j.id}: a reply with no thread: Codex cannot tell which session it continues (the caller's daemon fills the thread in for a reply_to it remembers; thread=<codex#t-…> always works): a new session`)
+    this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : home ? ` (the home thread${this.state.sessions[j.key] ? '' : ', a new session'})` : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
+    if (!thread && !home && followUp) this.log('warn', `${j.id}: a reply with no thread: ${this.name} cannot tell which session it continues (the caller's daemon fills the thread in for a reply_to it remembers; thread=<${this.cfg.engine}#t-…> always works): a new session`)
     this.changed(j)                                                // the job is on disk before its key is (a crash between: taken again, not lost)
     if (key) this.inbox.record(key)
     if (!callId) this.later(this.cfg.lookupDelayMs, () => void this.lookup(j))
@@ -849,6 +932,74 @@ export class CodexRunner {
 
   // ---------------------------------------------------------------- take: a person's message (person_message, WO-193 / WO-196)
   /** a person_message item → a job as a page say is (written before the ack); one without its message or conversation id is acked and left */
+  /** WO-237: a Call this member itself made (Onsen brings its answer in with the same call_id): its number, else null (someone else's Call,
+   *  or Onsen not answering: then it goes on as a Call, as before) */
+  private async callRecord(callId: string): Promise<Record<string, any> | null> {
+    let r: Answer = null
+    try { r = await this.onsen.req('GET', `/v1/calls/${encodeURIComponent(callId)}`) } catch { return null }
+    return r?.status === 200 ? (r.json?.data ?? r.json) : null
+  }
+  /** WO-237: the Calls this member made to `to`, newest first, as Codex's runs show them (Onsen's /send answer with to and call_id): job, id */
+  private outgoingTo(to: string, max = 5): Array<{ job: Job; callId: string }> {
+    const out: Array<{ job: Job; callId: string }> = []
+    const re = /\\?"to\\?":\\?"([\w-]+)\\?"[^}]{0,300}?\\?"call_id\\?":\\?"(\d+)\\?"/g
+    for (const j of this.state.jobs.slice(-60).reverse()) {
+      if (!j.dir || !j.n) continue
+      let text = ''
+      try { text = readFileSync(join(j.dir, '.codex-runner', `run-${j.n}.jsonl`), 'utf8') } catch { continue }
+      const ids = [...text.matchAll(re)].filter(m => m[1] === to).map(m => m[2]!)
+      for (const id of [...new Set(ids)].reverse()) { out.push({ job: j, callId: id }); if (out.length >= max) return out }
+    }
+    return out
+  }
+  /** WO-237 second form (Mnemosyne 23:37Z: Nestor answered KOT Astra's Call 19801 with a new Call 19802 of his own): a Call to this member
+   *  that answers one it made: same caller as that Call's recipient, and the same thread (or made from the session that Call went to) */
+  private async answersOwnCall(c: Record<string, any>): Promise<{ job: Job; callId: string } | null> {
+    const from = String(c.caller ?? '')
+    if (!from) return null
+    for (const o of this.outgoingTo(from)) {
+      const oc = await this.callRecord(o.callId)
+      if (!oc || oc.caller !== this.cfg.agent) continue
+      if ((oc.thread_id && c.thread_id && String(oc.thread_id) === String(c.thread_id)) || (oc.recipient_session_id && oc.recipient_session_id === c.session_id)) return o
+    }
+    return null
+  }
+  /** WO-237: which job made a Call: its run's events carry Onsen's /send answer with that call_id (Codex calls from inside its run) */
+  private originOf(callId: string): Job | null {
+    const needles = [`"call_id":"${callId}"`, `\\"call_id\\":\\"${callId}\\"`]
+    for (const j of this.state.jobs.slice(-60).reverse()) {
+      if (!j.dir || !j.n) continue
+      let text = ''
+      try { text = readFileSync(join(j.dir, '.codex-runner', `run-${j.n}.jsonl`), 'utf8') } catch { continue }
+      if (needles.some(n => text.includes(n))) return j
+    }
+    return null
+  }
+  /** WO-237 (Mnemosyne #209963; j44: Nestor's answer to KOT Astra's Call 19779 was taken for a new Call, refused 403 and dropped): the answer to
+   *  a Call this member made goes back into the session that made it. Made for a person (the person's conversation): read there, the reaction
+   *  answered into that conversation. Made for anything else: read in that session, answered to nobody */
+  private takeAnswer(it: PullItem, key: string | null, callId: string, number: number | null): HandResult {
+    const p = (it.payload ?? {}) as Record<string, any>
+    const origin = this.originOf(callId)
+    const atts: Att[] = Array.isArray((it as any).attachments) ? (it as any).attachments.map((a: any) => ({ name: a?.name ?? null, mime: a?.mime ?? null, kind: a?.kind ?? null, url: a?.url ?? null })) : []
+    const text = `（${it.sender} 回覆了你打給他的呼叫 #${number ?? callId}）\n\n${String(p.text ?? '')}`
+    const base = { id: `j${++this.state.seq}`, text, attachments: atts, state: 'queued' as JobState, received_at: this.iso(), caller: it.sender, kind: 'answer', answer_to: callId }
+    let j: Job
+    if (origin?.source === 'person' && origin.conversation_id) {
+      j = { ...base, source: 'person', key: origin.key, conversation_id: origin.conversation_id, via: 'onsen', ...(origin.chat ? { chat: origin.chat } : {}) }
+    } else {
+      const thread = threadOf(it as any)
+      const t = origin?.thread ?? thread ?? this.cfg.homeThread ?? newThread(this.cfg.agent)
+      j = { ...base, source: 'call', key: origin?.key ?? `t:${t}`, thread: t, thread_given: true, call_id: null, number: null, no_reply: true, hop: 0 }
+    }
+    this.state.jobs.push(j)
+    this.log('info', `${j.id}: ${it.sender} 回覆了 ${this.cfg.agent} 打的呼叫 ${callId}${number != null ? `（#${number}）` : ''}：交回 ${origin ? `${origin.id} 的` : '（找不到是哪一件打的）'} session，`
+      + (j.source === 'person' ? `讀完的反應回對話 ${j.conversation_id}` : '讀完不回給任何人'))
+    this.changed(j)
+    if (key) this.inbox.record(key)
+    this.pump()
+    return 'delivered'
+  }
   private takePerson(it: PullItem, key: string | null): HandResult {
     const p = (it.payload ?? {}) as Record<string, any>
     const mid = p.message_id != null ? String(p.message_id) : ''
@@ -957,6 +1108,7 @@ export class CodexRunner {
   /** accept → folder and attachments → running → codex */
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
+    if (j.source === 'person') this.mergeQueued(j)
     this.openSpan(j)
     this.state.last_activity_at = this.iso()
     this.changed(j)
@@ -968,6 +1120,12 @@ export class CodexRunner {
       }
       j.dir = conv.dir
       mkdirSync(join(conv.dir, '.codex-runner'), { recursive: true, mode: 0o700 })
+      // 2026-12-16 (Joey TG 9875): agy reads GEMINI.md in its working folder, not above it: the member's instructions at the root are linked
+      // into every conversation folder (Codex reads AGENTS.md from its own home instead)
+      if (this.cfg.engine === 'agy') {
+        const rules = join(this.cfg.root, 'GEMINI.md'), here = join(conv.dir, 'GEMINI.md')
+        try { if (existsSync(rules) && !existsSync(here)) symlinkSync(relative(conv.dir, rules), here) } catch (e) { this.log('warn', `${j.id}: GEMINI.md not linked into ${conv.dir}: ${e}`) }
+      }
       await this.fetchAttachments(j)
       const ask = devAsk(j.text)
       if (ask) this.prepareDev(j, ask)                              // the clone and its branch, before Codex starts (it never pushes)
@@ -986,11 +1144,29 @@ export class CodexRunner {
     } catch (e) {
       this.log('error', `${j.id}: could not start: ${e instanceof Error ? e.message : e}`)
       j.started_at ??= this.iso()
-      j.ended_at = this.iso(); j.outcome = 'failed'; j.result_text = `Codex 這一件沒開始：codex-runner 準備時出錯（${e instanceof Error ? e.message : e}）。`
+      j.ended_at = this.iso(); j.outcome = 'failed'; j.result_text = `${this.name} 這一件沒開始：codex-runner 準備時出錯（${e instanceof Error ? e.message : e}）。`
       j.state = 'finishing'
       this.changed(j)
       void this.report(j)
     }
+  }
+  /** WO-236 (Joey TG mnemosyne:288; a Claude member reads everything that came in during its turn at once): the person messages of this
+   *  session still queued go into this run, in the order they came, each with its time and message number. One Codex run, one answer; each
+   *  merged message keeps its own delivery facts (in_session / seen now, turn_end with this run's end) */
+  private mergeQueued(j: Job): void {
+    const more = this.state.jobs.filter(x => x !== j && x.state === 'queued' && x.source === 'person' && x.key === j.key)
+    if (!more.length) return
+    const part = (x: Job) => ({ id: x.id, mid: x.message_id ?? (x.answer_to ? `（呼叫 ${x.answer_to} 的回覆）` : ''), at: x.received_at, text: x.text, ...(x.context?.length ? { context: x.context } : {}) })
+    j.parts = [part(j), ...more.map(part)]
+    j.merged = more.map(x => x.id)
+    for (const x of more) {
+      x.state = 'skipped'; x.why = `併入 ${j.id}`; x.merged_into = j.id
+      x.started_at = this.iso()
+      j.attachments = [...j.attachments, ...x.attachments]
+      void this.facts(x, ['in_session', 'seen'])
+      this.changed(x)
+    }
+    this.log('info', `${j.id}: 併入 ${more.length} 則（${more.map(x => `${x.id} ${x.message_id ? `訊息 ${x.message_id}` : x.answer_to ? `呼叫 ${x.answer_to} 的回覆` : ''}`).join('、')}），一起跑一次`)
   }
   /** a #dev item (Chiron mesh 13257): the runner clones the repo into the item's folder (./repo, `git clone --reference` the local copy, so the
    *  local copy is only read) and checks out its branch (codex/call-<id> unless branch= names one; an existing branch on origin goes on from
@@ -1077,7 +1253,7 @@ export class CodexRunner {
     } catch {}
     const dm = j.source !== 'call'
     const top = folderOf(cid ?? (dm ? `dm-${j.chat}` : `call-${j.caller}`))
-    const sub = dm ? 'dm' : j.thread_given ? folderOf(j.thread!) : folderOf(j.call_id ? `call-${j.call_id}` : j.id)
+    const sub = dm ? 'dm' : j.thread_given || (j.thread && j.thread === this.cfg.homeThread) ? folderOf(j.thread!) : folderOf(j.call_id ? `call-${j.call_id}` : j.id)
     const dir = join(this.cfg.root, top, sub)
     c = this.state.sessions[j.key] = { dir, conversation_id: cid, session_id: null, runs: existsSync(dir) ? this.runsIn(dir) : 0,
       thread: j.thread ?? null, first_number: j.number ?? null }
@@ -1119,8 +1295,13 @@ export class CodexRunner {
     // a person's message may have no text (a photo with no caption); one with neither text nor attachments says its kind
     const head = j.text.trim() || (j.source === 'person' && !j.attachments.length ? `（一則沒有文字的 ${j.kind ?? 'text'} 訊息）` : '（只有附件）')
     const brief = j.dev ? [this.devBrief(j), ''] : []
-    const text = [...brief, head, ...(j.context?.length ? ['', ...j.context] : []), ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
+    const body = j.parts && j.parts.length > 1
+      ? [`（這段時間收到 ${j.parts.length} 則，照時間排；全部看完，回一則答案，每一則都要回應到）`,
+        ...j.parts.flatMap(p => ['', `[${taipei(p.at)} 訊息 ${p.mid}]`, p.text.trim() || '（只有附件）', ...(p.context ?? [])])]
+      : [head, ...(j.context?.length ? ['', ...j.context] : [])]
+    const text = [...brief, ...body, ...(j.notes?.length ? ['', ...j.notes.map(n => `（${n}）`)] : [])].join('\n')
     const effort = j.dev ? this.cfg.devEffort ?? this.cfg.effort : this.cfg.effort     // Chiron #200750: #dev at max, the rest as set
+    if (this.cfg.engine === 'agy') return agyArgv(j.dir!, j.resumed ?? null, this.cfg.model, effort, text, j.images ?? [], this.cfg.sandbox === 'danger-full-access')
     const model = [...(this.cfg.model ? ['-m', this.cfg.model] : []), ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       ...(j.dev ? ['-c', 'sandbox_workspace_write.network_access=true'] : [])]   // #dev: 127.0.0.1 and the throwaway PG (it opens the internet too)
     return ['exec', '--skip-git-repo-check', '-s', this.cfg.sandbox, '-C', j.dir!, ...model, ...(j.resumed ? ['resume', j.resumed] : []), ...out, ...imgs, '--', text]
@@ -1143,7 +1324,8 @@ export class CodexRunner {
   childEnv(j?: Job): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {}
     for (const [k, v] of Object.entries(process.env)) if (!/^(CODEX_RUNNER_|ONSEN_)/.test(k)) env[k] = v
-    if (this.cfg.codexHome && this.cfg.childHome) { env.CODEX_HOME = this.cfg.codexHome; env.HOME = this.cfg.childHome }
+    if (this.cfg.engine === 'agy') delete env.CODEX_HOME
+    else if (this.cfg.codexHome && this.cfg.childHome) { env.CODEX_HOME = this.cfg.codexHome; env.HOME = this.cfg.childHome }
     if (j) {                                                     // its own tmux (Chiron mesh 14825): see tmuxShim
       const label = tmuxLabel(this.cfg.agent, j.id), dir = this.tmuxDir(j)
       delete env.TMUX; delete env.TMUX_PANE
@@ -1192,17 +1374,57 @@ export class CodexRunner {
     let child: ChildProcess
     try {
       mkdirSync(join(this.tmuxDir(j), 'tmp'), { recursive: true, mode: 0o700 })
-      child = spawn(this.cfg.codexBin, this.argv(j), { cwd: j.dir!, detached: true, stdio: ['ignore', out, err], env: this.childEnv(j) })
+      child = spawn(this.cfg.engine === 'agy' ? this.cfg.agyBin : this.cfg.codexBin, this.argv(j), { cwd: j.dir!, detached: true, stdio: ['ignore', out, err], env: this.childEnv(j) })
     } finally { closeSync(out); closeSync(err) }
     j.pid = child.pid ?? null
     j.state = 'running'
     this.stats.runs++
     this.procs.set(j.id, child)
-    this.log('info', `${j.id}: codex ${j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
+    this.log('info', `${j.id}: ${this.cfg.engine} ${j.resumed ? `resume ${j.resumed}` : 'new session'} in ${j.dir} (run ${j.n}, pid ${j.pid}, ${j.images?.length ?? 0} image(s))`)
     this.changed(j)
-    child.on('error', e => { if (j.state === 'running') { j.why = `無法啟動 codex（${e.message}）`; this.exited(j, null, null) } })
+    child.on('error', e => { if (j.state === 'running') { j.why = `無法啟動 ${this.cfg.engine}（${e.message}）`; this.exited(j, null, null) } })
     child.on('exit', (code, signal) => this.exited(j, code, signal))
     this.armTimeout(j)
+    if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)
+  }
+  private progressInFlight = new Map<string, Promise<void>>()
+  private progressNotes(file: string): string[] {
+    if (this.cfg.engine === 'agy') return readAgyEvents(file).notes
+    const notes: string[] = []
+    let text = ''
+    try { text = readFileSync(file, 'utf8') } catch {}
+    for (const line of text.split('\n')) {
+      if (!line.trim().startsWith('{')) continue
+      let e: any
+      try { e = JSON.parse(line) } catch { continue }
+      if (e?.type === 'item.completed' && e.item?.type === 'agent_message' && e.item?.phase === 'commentary' && typeof e.item.text === 'string' && e.item.text.trim())
+        notes.push(e.item.text.trim())
+    }
+    return notes
+  }
+  private async sendProgress(j: Job, n: number | undefined, finishing = false): Promise<void> {
+    const notes = this.progressNotes(join(j.dir!, '.codex-runner', `run-${n}.jsonl`))
+    for (let k = j.progress_sent ?? 0; k < notes.length; k++) {
+      if (this.stopped || j.state !== (finishing ? 'finishing' : 'running') || j.n !== n) return
+      const r = await this.postOut(j, { conversation_id: j.conversation_id, idem_key: `codex:prog:${this.cfg.agent}:${j.id}:${n}:${k}`, sent_at: this.iso(),
+        body: cut(notes[k]!, SAY_MAX), sender: 'main', turn_id: `codex-${j.id}` })
+      if (r?.status !== 200) { this.log('warn', `${j.id}: progress note ${k} did not go out: ${r ? `HTTP ${r.status}` : 'no answer'}`); break }
+      j.progress_sent = k + 1
+      this.changed(j)
+    }
+  }
+  /** WO-235: send each model note once per job, run and index. */
+  private watchProgress(j: Job, n: number | undefined, everyMs = this.cfg.progressEveryMs ?? 8_000): void {
+    const tick = (): void => {
+      if (j.state !== 'running' || j.n !== n) return
+      const pass = this.sendProgress(j, n)
+      this.progressInFlight.set(j.id, pass)
+      void pass.then(() => {
+        if (this.progressInFlight.get(j.id) === pass) this.progressInFlight.delete(j.id)
+        if (j.state === 'running' && j.n === n) this.later(everyMs, tick)
+      })
+    }
+    this.later(everyMs, tick)
   }
   private limit(j: Job): number { return j.dev ? this.cfg.devTimeoutMs : this.cfg.timeoutMs }
   private armTimeout(j: Job): void {
@@ -1226,11 +1448,22 @@ export class CodexRunner {
     if (j.pid) { const pid = j.pid; killGroup(pid, 'SIGTERM'); this.later(this.cfg.killGraceMs, () => killGroup(pid, 'SIGKILL')) }
     j.exit = code; j.signal = signal; j.ended_at = this.iso()
     const meta = join(j.dir!, '.codex-runner')
-    const ev = readEvents(join(meta, `run-${j.n}.jsonl`))
+    const file = join(meta, `run-${j.n}.jsonl`)
+    const agy = this.cfg.engine === 'agy' ? readAgyEvents(file) : null
+    const ev = agy ?? readEvents(file)
     const conv = this.state.sessions[j.key]
     if (ev.session && conv && !conv.session_id) conv.session_id = ev.session
-    let last = ''
-    try { last = readFileSync(join(j.dir!, `last-${j.n}.txt`), 'utf8').trim() } catch {}
+    const lastFile = join(j.dir!, `last-${j.n}.txt`)
+    let last = agy?.answer ?? ''
+    if (!agy) { try { last = readFileSync(lastFile, 'utf8').trim() } catch {} }
+    else if (agy.completed && !j.timed_out && (code === 0 || (code === null && !signal))) {
+      // agy has no -o. Recreate it for long answers, delivery alerts and restart.
+      try {
+        const tmp = join(meta, `last-${crypto.randomUUID()}.tmp`)
+        writeFileSync(tmp, last, { mode: 0o600, flag: 'wx' })
+        renameSync(tmp, lastFile)
+      } catch (e) { j.why = `無法儲存 agy 最後答案（${e}）` }
+    }
     // #dev (Chiron mesh 13257): the first time its limit stops it, it goes on once in the same session instead of failing
     if (j.timed_out && j.dev && !j.dev.continued && !j.why && conv) {
       j.dev.continued = true
@@ -1249,7 +1482,7 @@ export class CodexRunner {
     this.tmuxCleanup(j)                                             // after the one #dev continuation above: the job is over now
     this.later(this.cfg.killGraceMs + 1_000, () => this.reapStrays(j))   // after the group's SIGKILL: what left the group (Call 1197)
     const adopted = code === null && signal === null && !j.why
-    const ok = !j.timed_out && !j.why && (adopted ? ev.completed && !!last : code === 0)
+    const ok = !j.timed_out && !j.why && (!agy || agy.completed) && (adopted ? ev.completed && !!last : code === 0)
     if (ok) {
       j.outcome = 'completed'
       j.result_text = last || '（Codex 沒有留下最後一則訊息）'
@@ -1274,16 +1507,17 @@ export class CodexRunner {
       let stderr = ''
       try { stderr = readFileSync(join(meta, `run-${j.n}.stderr`), 'utf8') } catch {}
       const why = j.why ?? (j.timed_out ? `超過 ${dur(this.limit(j))}沒結束，已停止`
-        : adopted ? 'codex-runner 重新啟動時，這一件的 codex 程序已經不在，事件裡也沒有完成的紀錄'
-          : signal ? `codex 被 ${signal} 結束` : `codex 結束碼 ${code}`)
+        : adopted ? `codex-runner 重新啟動時，這一件的 ${this.cfg.engine} 程序已經不在，事件裡也沒有完成的紀錄`
+          : signal ? `${this.cfg.engine} 被 ${signal} 結束` : `${this.cfg.engine} 結束碼 ${code}`)
       const t = tail(stderr.trim(), 30, 3000)
-      j.result_text = [`Codex 這一件沒做完：${why}。`, ev.error ? `\nCodex 回報的錯誤：${cut(ev.error, 500)}` : '',
+      const sofar = agy?.last ?? lastAgentText(file)      // WO-235: what it had said so far goes out with the failure
+      j.result_text = [`${this.name} 這一件沒做完：${why}。`, sofar ? `\n做到的最後一段：\n${cut(sofar, 4000)}` : '', ev.error ? `\n${this.name} 回報的錯誤：${cut(ev.error, 500)}` : '',
         t ? `\n錯誤輸出的最後幾行：\n\`\`\`\n${t}\n\`\`\`` : '\n（沒有錯誤輸出）'].join('\n').trim()
       j.files = []; j.skipped_files = []
     }
     j.state = 'finishing'
     if (j.dev) this.pushDev(j)                                   // whatever it committed goes up, also when the run failed
-    this.log('info', `${j.id}: codex ended (${code !== null ? `exit ${code}` : signal ?? 'gone'}${j.timed_out ? ', timed out' : ''}): ${j.outcome}${j.files?.length ? `, ${j.files.length} file(s)` : ''}`)
+    this.log('info', `${j.id}: ${this.cfg.engine} ended (${code !== null ? `exit ${code}` : signal ?? 'gone'}${j.timed_out ? ', timed out' : ''}): ${j.outcome}${j.files?.length ? `, ${j.files.length} file(s)` : ''}`)
     this.changed(j)
     void this.report(j)
   }
@@ -1295,11 +1529,18 @@ export class CodexRunner {
     j.steps ??= {}; j.uploads ??= {}
     let retry = false
     try {
+      // Agy can disambiguate a note only after the next step. Drain the last
+      // batch before the answer, including on recovery or a sub-poll-length turn.
+      if (this.cfg.engine === 'agy' && this.cfg.progress && j.source === 'person' && j.conversation_id && j.n && !j.steps.progress) {
+        await this.progressInFlight.get(j.id)
+        if (j.outcome === 'completed') await this.sendProgress(j, j.n, true)
+        j.steps.progress = true
+      }
       // the files
       const ids: string[] = []
       for (const rel of j.files ?? []) {
         if (!j.uploads[rel]) {
-          const name = rel === `last-${j.n}.txt` ? `codex-answer-${j.n}.md` : basename(rel)
+          const name = rel === `last-${j.n}.txt` ? `${this.cfg.engine}-answer-${j.n}.md` : basename(rel)
           let r: Answer = null
           try { r = await this.onsen.upload(join(j.dir!, rel), name, rel === `last-${j.n}.txt` ? 'text/markdown' : mimeOf(rel), `codex-runner:${j.id}:${rel}`) } catch (e) { r = null; this.stats.last_error = String(e) }
           if (r && (r.status === 200 || r.status === 201) && r.json?.data?.id) j.uploads[rel] = String(r.json.data.id)
@@ -1335,6 +1576,16 @@ export class CodexRunner {
           }
           j.steps.reply = true; this.save()
         }
+        if (j.answer_to && j.conversation_id && !j.steps.answer) {     // WO-237: the Call answered one made for a person: the reaction goes to them too
+          const r = await this.answerNew(j, ids)
+          if (r === 'retry') return void (retry = true)
+          j.steps.answer = true; this.save()
+        }
+        if (j.report_to && !j.steps.report) {                        // a schedule's run: its answer also goes to the person it reports to
+          const r = await this.reportInto(j, ids)
+          if (r === 'retry') return void (retry = true)
+          j.steps.report = true; this.save()
+        }
       } else {
         if (!j.steps.facts_before) { if (!(await this.facts(j, ['delivered', 'in_session', 'seen']))) return void (retry = true); j.steps.facts_before = true }
         if (!j.steps.answer) {
@@ -1343,6 +1594,13 @@ export class CodexRunner {
           j.steps.answer = true; this.save()
         }
         if (!j.steps.facts_end) { if (!(await this.facts(j, ['turn_end']))) return void (retry = true); j.steps.facts_end = true }
+        for (const id of j.merged ?? []) {                          // WO-236: each merged message's turn ends with this run
+          const x = this.state.jobs.find(y => y.id === id)
+          if (!x || x.ended_at) continue
+          x.ended_at = j.ended_at; x.outcome = j.outcome
+          if (!(await this.facts(x, ['turn_end']))) { x.ended_at = undefined; return void (retry = true) }
+          this.changed(x)
+        }
       }
       j.state = j.outcome === 'completed' ? 'done' : 'failed'
       if (j.outcome === 'completed') this.stats.completed++; else this.stats.failed++
@@ -1368,7 +1626,7 @@ export class CodexRunner {
     const text = j.result_text ?? ''
     const whole = (j.files ?? []).includes(`last-${j.n}.txt`)
     if (text.length + extras.length <= max) return text + extras
-    const note = whole ? `\n\n（全文在附件 codex-answer-${j.n}.md）` : '\n\n（太長，後面截掉了）'
+    const note = whole ? `\n\n（全文在附件 ${this.cfg.engine}-answer-${j.n}.md）` : '\n\n（太長，後面截掉了）'
     return cut(cut(text, Math.max(200, max - extras.length - note.length - 1)) + note + extras, max)
   }
 
@@ -1425,7 +1683,7 @@ export class CodexRunner {
   }
   /** the line that names the session's thread (a Call's result, the reply): how the caller goes on in it */
   private threadLine(j: Job): string {
-    return j.thread ? `\n\n（Codex 對話串 ${j.thread}：要它在同一段接著做，reply_to 這一則，或送的時候帶 thread=${j.thread}；不帶的是新的一段）` : ''
+    return j.thread ? `\n\n（${this.name} 對話串 ${j.thread}：要它在同一段接著做，reply_to 這一則，或送的時候帶 thread=${j.thread}；不帶的是新的一段）` : ''
   }
   /** what the reply answers: the item's own number; a follow-up with none, the number of the Call that started its session (never new: a peer_call
    *  without reply_to_id would be a new Call from Codex) */
@@ -1465,21 +1723,44 @@ export class CodexRunner {
    *  conversation_id, no agent / client / chat / client_msg_id / delivery. Onsen decides which bridge draws it (delivery pending until that
    *  bridge reports; sent at write when none has to) */
   private async answerNew(j: Job, ids: string[]): Promise<'ok' | 'retry'> {
-    const rec = { conversation_id: j.conversation_id, idem_key: `codex:out:${j.id}`, sent_at: j.ended_at ?? this.iso(), body: this.answerBody(j),
+    const rec = { conversation_id: j.conversation_id, idem_key: this.outKey(j), sent_at: j.ended_at ?? this.iso(), body: this.answerBody(j),
       sender: 'main', turn_id: `codex-${j.id}`, ...(ids.length ? { attachment_file_ids: ids } : {}) }
-    let r: Answer = null
-    try { r = await this.onsen.req('POST', '/messages', rec) } catch (e) { this.stats.last_error = String(e) }
+    const r = await this.postOut(j, rec)
     if (r?.status === 200) {
       const d = r.json?.data ?? r.json ?? {}                        // /api/onsen/messages answers {id, duplicate, conversation_id, delivery}
       this.log('info', `${j.id}: answer ${d.message_id ?? d.id ?? '?'} written into conversation ${d.conversation_id ?? j.conversation_id}`
         + `${d.duplicate ? ' (already there)' : ''}${d.delivery ? `, delivery ${d.delivery}` : ''}${ids.length ? `, ${ids.length} file(s)` : ''}`)
+      const mid = d.message_id ?? d.id
+      if (mid != null && d.delivery === 'pending') this.armDelivery(j, String(mid), j.delivery?.tries ?? 0)
       return 'ok'
     }
     if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {
-      this.log('warn', `${j.id}: answer not written into conversation ${j.conversation_id}: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? r.json?.error ?? '').slice(0, 200)}; not sent again`)
+      // WO-235: this used to be a warn, and the answer was silently gone. A refusal Onsen will repeat (a malformed record) is not
+      // retried, but it is an error the runner's health and log show
+      this.stats.last_error = `${j.id}: answer refused HTTP ${r.status}`
+      this.log('error', `${j.id}: answer NOT delivered into conversation ${j.conversation_id}: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? r.json?.error ?? '').slice(0, 200)}`)
       return 'ok'
     }
     this.log('warn', `${j.id}: answer into conversation ${j.conversation_id}: ${r ? `HTTP ${r.status}` : 'no answer'}; sent again later`)
+    return 'retry'
+  }
+  /** a schedule's run's answer, also written new-style into the conversation it reports to (CODEX_RUNNER_REPORT_CONVERSATION), its files
+   *  attached; its own key, so a retry or a restart writes it once. Onsen's bridge carries it to the person as any answer */
+  private async reportInto(j: Job, ids: string[]): Promise<'ok' | 'retry'> {
+    const conv = j.report_to!
+    const r = await this.postOut(j, { conversation_id: conv, idem_key: `${this.outKey(j)}:report`, sent_at: j.ended_at ?? this.iso(), body: this.answerBody(j),
+      sender: 'main', turn_id: `codex-${j.id}`, ...(ids.length ? { attachment_file_ids: ids } : {}) })
+    if (r?.status === 200) {
+      const d = r.json?.data ?? r.json ?? {}
+      this.log('info', `${j.id}: the schedule's run reported into conversation ${d.conversation_id ?? conv} (message ${d.message_id ?? d.id ?? '?'}${d.duplicate ? ', already there' : ''}${d.delivery ? `, delivery ${d.delivery}` : ''})`)
+      return 'ok'
+    }
+    if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {
+      this.stats.last_error = `${j.id}: report refused HTTP ${r.status}`
+      this.log('error', `${j.id}: the schedule's run NOT reported into conversation ${conv}: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? r.json?.error ?? '').slice(0, 200)}`)
+      return 'ok'
+    }
+    this.log('warn', `${j.id}: report into conversation ${conv}: ${r ? `HTTP ${r.status}` : 'no answer'}; sent again later`)
     return 'retry'
   }
   /** the answer to what Joey said on the page: recorded in his conversation with Codex, its files attached (POST /messages); a person_message's:
@@ -1487,26 +1768,81 @@ export class CodexRunner {
   private async answer(j: Job, ids: string[]): Promise<'ok' | 'retry'> {
     if (j.source === 'person') return this.answerNew(j, ids)
     const body = this.answerBody(j)
-    const rec = { agent: this.cfg.agent, client: 'telegram', chat: j.chat, direction: 'out', idem_key: `codex:out:${j.id}`, sent_at: j.ended_at ?? this.iso(),
+    const rec = { agent: this.cfg.agent, client: 'telegram', chat: j.chat, direction: 'out', idem_key: this.outKey(j), sent_at: j.ended_at ?? this.iso(),
       body, sender: 'main', client_msg_id: `cx-${j.id}`, turn_id: `codex-${j.id}`, ...(ids.length ? { attachment_file_ids: ids } : {}) }
-    let r: Answer = null
-    try { r = await this.onsen.req('POST', '/messages', rec) } catch (e) { this.stats.last_error = String(e) }
+    const r = await this.postOut(j, rec)
     if (r?.status === 200) {
       if (ids.length && r.json?.duplicate !== true && r.json?.attachments == null) {
         // an Onsen without attachment_file_ids on the record (before WO-184 part 2's Onsen change): the files are said, not lost
         this.log('warn', `${j.id}: Onsen took the answer without its ${ids.length} file(s) (attachment_file_ids not known there)`)
         try {
-          await this.onsen.req('POST', '/messages', { ...rec, idem_key: `codex:out:${j.id}:files`, client_msg_id: `cx-${j.id}f`, attachment_file_ids: undefined,
+          await this.onsen.req('POST', '/messages', { ...rec, idem_key: `${this.outKey(j)}:files`, client_msg_id: `cx-${j.id}f`, attachment_file_ids: undefined,
             body: `（這一則的 ${ids.length} 個檔案沒能附上：Onsen 還不收訊息的附件。檔案在 Mac mini 的 ${j.dir}：${(j.files ?? []).join('、')}）` })
         } catch {}
       }
       return 'ok'
     }
     if (r && r.status >= 400 && r.status < 500 && ![401, 408, 425, 429].includes(r.status)) {
-      this.log('warn', `${j.id}: answer not recorded: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? '').slice(0, 200)}; not sent again`)
+      this.stats.last_error = `${j.id}: answer refused HTTP ${r.status}`
+      this.log('error', `${j.id}: answer NOT recorded: HTTP ${r.status} ${JSON.stringify(r.json?.detail ?? '').slice(0, 200)}`)
       return 'ok'
     }
     return 'retry'
+  }
+  /** WO-235: the delivery check of an answer, on disk (j.delivery) and timed */
+  private armDelivery(j: Job, mid: string, tries: number): void {
+    const ms = this.cfg.deliveryCheckMs ?? 120_000
+    j.delivery = { mid, due: new Date(this.now() + ms).toISOString(), tries }
+    this.changed(j)
+    this.later(ms, () => void this.checkDelivered(j))
+  }
+  /** WO-235: an answer Onsen took but no bridge delivered by the check time is written once more (a new message: the bridge tries it again);
+   *  still not delivered after that: an error in the log and the health, and a peer_call to CODEX_RUNNER_ALERT_TO. Never a silence */
+  private async checkDelivered(j: Job): Promise<void> {
+    const dv = j.delivery
+    if (!dv || dv.done) return
+    let r: Answer = null
+    try { r = await this.onsen.req('GET', `/v1/messages/${encodeURIComponent(dv.mid)}`) } catch {}
+    if (r?.status !== 200) { this.log('warn', `${j.id}: delivery of answer ${dv.mid} not checked: ${r ? `HTTP ${r.status}` : 'no answer'}; checked again later`); this.later(60_000, () => void this.checkDelivered(j)); return }
+    const rc: any[] = (r.json?.data ?? r.json ?? {}).receipts ?? []
+    if (rc.some(x => x?.delivered_at)) { dv.done = true; this.changed(j); return }
+    const failed = rc.find(x => x?.failed_at)
+    const how = failed ? `failed (${failed.error_code ?? '?'})` : `not delivered ${Math.round((this.cfg.deliveryCheckMs ?? 120_000) / 1000)} s after it was written`
+    this.stats.last_error = `${j.id}: answer ${dv.mid} not delivered`
+    if (dv.tries < 1 && j.source === 'person' && j.conversation_id) {
+      this.log('error', `${j.id}: answer ${dv.mid} to ${j.caller} ${how}: written again`)
+      const w = await this.postOut(j, { conversation_id: j.conversation_id, idem_key: `${this.outKey(j)}:again`, sent_at: this.iso(), body: this.answerBody(j),
+        sender: 'main', turn_id: `codex-${j.id}` })
+      const d = w?.status === 200 ? (w.json?.data ?? w.json ?? {}) : null
+      const nid = d?.message_id ?? d?.id
+      if (nid != null) { this.armDelivery(j, String(nid), 1); return }
+      this.log('error', `${j.id}: writing the answer again failed: ${w ? `HTTP ${w.status}` : 'no answer'}`)
+    } else this.log('error', `${j.id}: answer ${dv.mid} to ${j.caller} ${how}, also after it was written again`)
+    dv.done = true
+    this.changed(j)
+    if (!this.cfg.alertTo) return
+    try {
+      const sent = await this.onsen.req('POST', '/send', { to: this.cfg.alertTo, kind: 'peer_call', dedupe: `codex-undelivered:${this.cfg.agent}:${j.id}`,
+        payload: { text: `${this.cfg.agent} 回給 ${j.caller} 的答案沒有送到（${j.id}，Onsen 訊息 ${dv.mid}，${how}；已經重寫一次）。答案全文在 Mac mini ${join(j.dir ?? '', `last-${j.n}.txt`)}。`, no_reply: true } })
+      if (sent?.status !== 200) this.log('error', `${j.id}: telling ${this.cfg.alertTo} failed: ${sent ? `HTTP ${sent.status}` : 'no credential'}`)
+    } catch (e) { this.log('error', `${j.id}: telling ${this.cfg.alertTo} failed: ${e}`) }
+  }
+  /** WO-235 (2026-12-16): the key of a job's answer. Job numbers (j22…) are per runner, and several runners write into Onsen, so the key
+   *  carries the member: `codex:out:<j.id>` alone collided with another runner's j22/j23 → 409 → the answer was dropped as "sent" */
+  private outKey(j: Job): string {
+    return `codex:out:${this.cfg.agent}:${j.id}`
+  }
+  /** POST /messages for an answer. A 409 (the key already names another message) is sent once more under a fresh key: the answer is new,
+   *  only its key collided. Network failure → null (the caller retries later) */
+  private async postOut(j: Job, rec: Record<string, unknown>): Promise<Answer> {
+    let r: Answer = null
+    try { r = await this.onsen.req('POST', '/messages', rec) } catch (e) { this.stats.last_error = String(e) }
+    if (r?.status === 409) {
+      const idem = `${rec.idem_key}:${Date.now().toString(36)}`
+      this.log('warn', `${j.id}: answer key ${rec.idem_key} already belongs to another message (409); sending under ${idem}`)
+      try { r = await this.onsen.req('POST', '/messages', { ...rec, idem_key: idem }) } catch (e) { this.stats.last_error = String(e); r = null }
+    }
+    return r
   }
   /** the key of a job's delivery facts: a page message's form-<id> in its chat; a person_message's own client numbers (fact_ref), idempotent
    *  under pm-<Onsen message id> (a Telegram number repeats across chats); null: none */
@@ -1540,17 +1876,20 @@ export class CodexRunner {
   /** what the last process left: a job half started goes back to the queue; a run still going is followed; one gone is settled; reports go again */
   recover(): void {
     let n = 0
+    for (const j of this.state.jobs) if (j.delivery && !j.delivery.done)      // WO-235: a delivery check a restart cut off is done now / when due
+      this.later(Math.max(0, Date.parse(j.delivery.due) - this.now()), () => void this.checkDelivered(j))
     for (const j of this.state.jobs) {
       if (j.state === 'starting') { j.state = 'queued'; n++ }
       else if (j.state === 'lookup') this.later(Math.max(0, Date.parse(j.lookup_at ?? this.iso()) - this.now()), () => void this.lookup(j))
       else if (j.state === 'running') {
         n++
         if (alive(j.pid)) {
-          this.log('info', `${j.id}: its codex (pid ${j.pid}) is still running after the restart: followed to its end`)
+          this.log('info', `${j.id}: its ${this.cfg.engine} (pid ${j.pid}) is still running after the restart: followed to its end`)
           this.procs.set(j.id, null)
           this.armTimeout(j)
           const poll = (): void => { if (j.state !== 'running') return; if (alive(j.pid)) this.later(this.cfg.adoptPollMs, poll); else this.exited(j, null, null) }
           this.later(this.cfg.adoptPollMs, poll)
+          if (this.cfg.progress && j.source === 'person' && j.conversation_id) this.watchProgress(j, j.n)   // WO-235: a restart keeps the notes going
         } else this.exited(j, null, null)
       } else if (j.state === 'finishing') { n++; void this.report(j) }
     }
@@ -1576,7 +1915,7 @@ export class CodexRunner {
     return { presence: 'online', presence_reason: null, lifecycle: 'ready', main_session_id: 'main',
       sessions: [{ id: 'main', kind: 'main', thread_id: null, activity: run ? 'running' : 'idle', activity_since: run ? s.span!.started_at : (s.idle_since ?? reported),
         turn: run ? { id: s.span!.id, started_at: s.span!.started_at, trigger: s.span!.trigger } : null,
-        doing: run ? { kind: 'tool', tool: TOOL, since: s.span!.started_at } : null, blockers: [], last_turn: s.last_turn }],
+        doing: run ? { kind: 'tool', tool: this.cfg.engine === 'agy' ? 'agy -p' : TOOL, since: s.span!.started_at } : null, blockers: [], last_turn: s.last_turn }],
       background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(sendJobs ? { agent_details: jobRows(s.jobs, this.now(), detail) } : {}) },
       ...(this.accepts.has('capabilities') ? { capabilities: [] } : {}), // this runner has no peek responder
       queue: { pending: queued, unread_by_member: 0 },
@@ -1605,6 +1944,7 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2)
   const onsen = new Onsen(cfg.base, cfg.credentialFile)
   if (args.includes('--setup')) {
+    if (cfg.engine === 'agy') { console.log('Use agy login as the launchd user. No Codex home needed.'); return }
     for (const l of setupCodexHome(cfg, { force: args.includes('--force') })) console.log(l)
     const bad = codexHomeReady(cfg)
     console.log(bad ? `not ready: ${bad}` : `ready: CODEX_HOME=${cfg.codexHome} HOME=${cfg.childHome}`)
@@ -1613,7 +1953,8 @@ async function main(): Promise<void> {
   if (args.includes('--whoami') || args.includes('--profile')) {
     if (!onsen.token()) { console.error(`no mesh credential in ${cfg.credentialFile}`); process.exit(2) }
     if (args.includes('--profile')) {
-      const prof = { display_name: process.env.CODEX_RUNNER_DISPLAY_NAME || DISPLAY_NAME, role: process.env.CODEX_RUNNER_ROLE || ROLE }
+      const prof = { display_name: process.env.CODEX_RUNNER_DISPLAY_NAME || (cfg.engine === 'agy' ? 'Agy' : DISPLAY_NAME),
+        role: process.env.CODEX_RUNNER_ROLE || (cfg.engine === 'agy' ? '外部模型（Antigravity CLI）' : ROLE) }
       let r = await onsen.req('PUT', `/v1/members/${cfg.agent}/profile`, { ...prof, takes_work: true })
       if (r?.status === 400) { console.error('this Onsen does not take takes_work (before 0.29.2): the profile without it'); r = await onsen.req('PUT', `/v1/members/${cfg.agent}/profile`, prof) }
       console.log(`PUT profile: HTTP ${r?.status} ${r?.json?.data?.line ?? JSON.stringify(r?.json?.error ?? '')}`)

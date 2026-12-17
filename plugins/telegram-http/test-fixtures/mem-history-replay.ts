@@ -36,9 +36,9 @@ writeFileSync(join(work, 'main-expected'), sid)
 const api = startBotApiMock()
 const d = await startTgDaemon(api, root, 1828, {
   TEST_MAIN_PID: String(process.pid), LANES_CLAUDE_BIN: fakeLane, PROBE_DIR: root, MEM_HISTORY_OS_ONLY: osOnly ? '1' : '0',
-  LANES_AGENT: agent, AGENT_INBOX_SELF: agent, ONSEN_BASE: 'http://127.0.0.1:1', GENESIS_LOGOS_URL: '',
+  LANES_AGENT: agent, AGENT_INBOX_SELF: agent, ONSEN_BASE: 'http://127.0.0.1:1/api/onsen', FLEET_CORE_BASE: 'http://127.0.0.1:1', GENESIS_LOGOS_URL: '',
   TELEGRAM_STATE_DIR: join(root, 'test-state'), ONSEN_CREDENTIAL_FILE: join(root, 'absent'), ONSEN_RECORD: '1',
-  HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1', LANES_WAKE_DECIDE: wake ? '*' : '', TYPESAFE_KEY_FILE: join(root, 'unused'),
+  HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1', LANES_WAKE_DECIDE: process.env.LANES_WAKE_DECIDE ?? '', TYPESAFE_KEY_FILE: join(root, 'unused'),
 }, undefined, join(import.meta.dir, 'mem-history-profile.ts'))
 const id = Number(readFileSync(join(root, 'pid'), 'utf8')), token = readFileSync(join(root, 'tok', String(d.port)), 'utf8').trim()
 const post = async (path: string, b: any) => {

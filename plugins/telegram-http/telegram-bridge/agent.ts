@@ -7,6 +7,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PendingTracker, SEEN_EMOJI, SeenReactor, SinceTracker, StatusPin, formatStatusLine, pendingLine, statusLine, tpe } from '../onsen-visible.ts'
+import { countdownStatus, isCountdownJob } from '../lanes-countdown.ts'
 import { readAccess, type Access } from './tg-access.ts'
 import { Tg, type TgOptions } from './tg.ts'
 
@@ -137,6 +138,15 @@ export class Agent {
 // ---- Onsen's MemberStatus (CONTRACT §3) → the daemon's pinned line 1 --------------------------------------------------------------------
 const OFFLINE_OF: Record<string, string> = { process_gone: 'pid_gone', disconnected: 'not_connected', heartbeat_expired: 'not_connected', never_reported: 'no_registration' }
 
+// Same precedence as v1_status.BLOCK_PICK, including mixed blockers on a stuck session.
+function pinBlocker(session: any): any {
+  if (!Array.isArray(session?.blockers)) return
+  for (const reason of ['permission', 'usage_limit', 'model_refused', 'input_required', 'dependency', 'stalled']) {
+    const blocker = session.blockers.find((b: any) => b?.reason === reason)
+    if (blocker) return blocker
+  }
+}
+
 /** the daemon's StatusView (onsen-status.ts) for an Onsen v1 status, so statusLine draws it as today; null when there is nothing to say */
 export function statusView(st: any, now: number, itemAt: number | null = null): { view: { state: any; detail: Record<string, unknown>; last_activity_at: string | null }; since: number | null } | null {
   if (!st || typeof st !== 'object') return null
@@ -157,9 +167,13 @@ export function statusView(st: any, now: number, itemAt: number | null = null): 
   }
   const detail: Record<string, unknown> = {}
   if (st.background && typeof st.background === 'object') detail.background = st.background
-  const blockers: any[] = Array.isArray(main?.blockers) ? main.blockers : []
-  const wall = blockers.find(b => b?.reason === 'usage_limit')
-  if (wall) detail.walled = { until: wall.until ?? null }
+  const blocker = pinBlocker(main)
+  if (blocker?.reason === 'usage_limit') detail.walled = { until: blocker.until ?? null }
+  if (blocker?.reason === 'model_refused') detail.refusal = blocker.summary
+  if (blocker?.reason === 'permission') {
+    detail.waitingFor = 'permission'
+    return { view: { state: 'waiting', detail, last_activity_at: last }, since: sinceMs }
+  }
   if (st.lifecycle === 'starting') return { view: { state: 'starting', detail, last_activity_at: last }, since: sinceMs }
   const act = String(main?.activity ?? 'unknown')
   if (act === 'running') {
@@ -173,9 +187,9 @@ export function statusView(st: any, now: number, itemAt: number | null = null): 
     if (main?.turn?.started_at) detail.turn_started_at = main.turn.started_at
     return { view: { state: 'stuck', detail, last_activity_at: last }, since: sinceMs }
   }
-  const ask = blockers.find(b => b?.reason === 'permission' || b?.reason === 'input_required')
+  const ask = blocker?.reason === 'input_required' ? blocker : null
   if (act === 'paused' || (act === 'idle' && ask)) {
-    if (ask) detail.waitingFor = ask.menu_kind ?? (ask.reason === 'permission' ? 'permission' : 'other')
+    if (ask) detail.waitingFor = ask.menu_kind ?? 'other'
     return { view: { state: 'waiting', detail, last_activity_at: last }, since: sinceMs }
   }
   if (act === 'idle') {
@@ -185,18 +199,50 @@ export function statusView(st: any, now: number, itemAt: number | null = null): 
   return null
 }
 
-/** line 1 of the pinned status: the daemon's statusLine on the mapped view; a state it has no words for: ⚪ and Onsen's own phrase */
-/** the pinned line 1: the state's mark, then Onsen's own status.phrase (the one sentence the page shows too: Chiron mesh 13273 / 13285), then
- *  since when; a usage limit's phrase carries its own time (撞上限（重置 …）；…), so no since there. No phrase from Onsen: statusLine as before */
+/** an idle main (not walled, no menu) whose background sub-agents or lanes are running: what to call it, or null */
+export function childrenWorking(st: any, state: string, d: Record<string, any>): string | null {
+  if (state !== 'idle' || d.walled) return null
+  const agents = Number(d.background?.agents)
+  const lanes = (Array.isArray(st?.sessions) ? st.sessions : []).filter((s: any) => s?.kind === 'lane' && s.activity === 'running').length
+  const parts = [Number.isSafeInteger(agents) && agents > 0 ? `子 agent ${agents} 支在跑` : '', lanes > 0 ? `分身 ${lanes} 條在處理` : ''].filter(Boolean)
+  return parts.length ? parts.join('、') : null
+}
+
 export function pinLine(st: any, since: SinceTracker, now: number, itemAt: number | null = null): string {
+  const rows = st?.background?.agent_details
+  const countdown = countdownStatus(rows, now)
+  if (Array.isArray(rows) && rows.some(isCountdownJob))
+    st = { ...st, background: { ...st.background, agent_details: rows.filter(r => !isCountdownJob(r)) } }
+  const primary = [mainPinLine(st, since, now, itemAt), countdown].filter(Boolean).join('\n')
+  if (st?.presence === 'online' && Array.isArray(st.sessions)) {
+    for (const session of st.sessions) {
+      if (session?.kind !== 'lane') continue
+      const blocker = pinBlocker(session)
+      if (blocker?.reason === 'model_refused' && blocker.summary) return primary + `\n⛔ 分身 ${session.id} ${blocker.summary}`
+    }
+  }
+  return primary
+}
+
+/** Keep Onsen's phrase and the daemon's fallback when no refusal is selected. */
+function mainPinLine(st: any, since: SinceTracker, now: number, itemAt: number | null): string {
   const v = statusView(st, now, itemAt)
   const phrase = typeof st?.phrase === 'string' ? st.phrase.replace(/\s+/g, ' ').trim().slice(0, 120) : ''
   if (!v) {
     const at = since.track('unknown')
     return formatStatusLine('⚪', `${phrase || '狀態不明'}（${tpe(at)} 起）`, st?.background)
   }
-  const at = since.track(v.view.state)
   const d = (v.view.detail ?? {}) as Record<string, any>
+  if (d.refusal && st.presence === 'online') return formatStatusLine('⛔', d.refusal, d.background)
+  // Joey TG 9386 (12-12): 「很多agent又變成在跑顯示閒置了」. Read against the transcripts that minute: every pin that said 閒置 had an idle main,
+  // but sandwich-master's main had ended its turn with 7 sub-agents writing and kot's with 2 (drawn 「🟢6️⃣ 閒置」), and others had a lane handling
+  // mail or a peer's call (drawn 「🟢 閒置」 with no sign of it). An agent whose sub-agents or lanes are working is working: say what is running.
+  const working = childrenWorking(st, v.view.state, d)
+  if (working) {
+    const at = since.track('children')
+    return formatStatusLine('🟡', `${working}（${tpe(at)} 起）`, d.background)
+  }
+  const at = since.track(v.view.state)
   if (!phrase) return statusLine(v.view, v.since ?? at, now)
   const mark = v.view.state === 'offline' ? '⚫' : d.walled ? '🔴' : v.view.state === 'starting' ? '⚪' : v.view.state === 'idle' ? '🟢'
     : v.view.state === 'waiting' ? '🟠' : '🟡'

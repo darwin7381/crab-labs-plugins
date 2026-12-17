@@ -47,6 +47,8 @@ test('lane tools: ask_joey and handoff_main replace escalate; a lane cannot writ
   const names = LANE_TOOLS.map(t => t.name)
   expect(names).toContain('ask_joey')
   expect(names).toContain('handoff_main')
+  expect(LANE_TOOLS.find(t => t.name === 'handoff_main')!.description).toContain('Set urgency explicitly')
+  expect(LANE_TOOLS.find(t => t.name === 'handoff_main')!.inputSchema.required).toEqual(['text', 'urgency'])
   expect(names).not.toContain('escalate')
   const lw = LANE_TOOLS.find(t => t.name === 'ledger_write')!
   expect((lw.inputSchema as any).properties.kind.enum).toEqual(['action', 'commitment', 'memory_proposal', 'receipt'])
@@ -55,7 +57,7 @@ test('lane tools: ask_joey and handoff_main replace escalate; a lane cannot writ
 test('identity card: three ways out, one per event; a critical alert must reach Joey and is not a reason to hand off', () => {
   const lane = { id: 'adam.reflex.5', kind: 'reflex', n: 5, session_id: 's', thread: 'adam#t-04f200', status: 'new', created: '', last: '', transcript: '', runs: 0, tokens_in: 0, tokens_out: 0 } as any
   const card = identityCard(lane, { summary: undefined } as any)
-  for (const w of ['notify_joey(text, outcome)', 'ask_joey(text)', 'handoff_main(text)', '同一件事只選一個']) expect(card).toContain(w)
+  for (const w of ['notify_joey(text, outcome)', 'ask_joey(text)', 'handoff_main(text, urgency)', '同一件事只選一個']) expect(card).toContain(w)
   expect(card).not.toContain('escalate')
   // 002k (B19): the card is the same for every lane of a kind; the critical flag is in the lane context at the head of the event prompt
   // WO-132 (1.40.0, Chiron's words): severity is no reason to hand off, nor a reason not to; the old sentence with LANES_BOUNDARY_CARD=0 (lanes-wo132)
@@ -134,7 +136,7 @@ test('002f: every time the main is shown is local (UTC+8) and the list says so; 
   expect(parseSince('昨天', 0)).toBe('bad')
 })
 
-test('WO-227 #1: Nestor mesh 34483 (01:57Z) joins the main batch after the hop stop; a no_reply result stays on the ledger', async () => {
+test('WO-227 #1: Nestor mesh 34483 (01:57Z) joins the main batch after the hop stop; a no_reply result rides the digest', async () => {
   reset()
   const st = __lanesState()
   st.lanes['adam.reflex.90'] = { id: 'adam.reflex.90', kind: 'reflex', n: 90, session_id: 's', thread: 'nestor#t-cc8967', status: 'idle', created: '', last: '', transcript: '/x', runs: 1, tokens_in: 0, tokens_out: 0 } as any
@@ -157,22 +159,40 @@ test('WO-227 #1: Nestor mesh 34483 (01:57Z) joins the main batch after the hop s
   expect(await routeEvent(msg(9, '已完成核對，附交件。'))).toMatchObject({ target: 'ledger', thread: 'nestor#t-cc8967' })
   expect(__main().items(r => r.event === 'mesh-loop-9')).toHaveLength(0)
   expect(__events().get('mesh-loop-9')).toMatchObject({ owner: 'router', obligations: [] })
+  expect(__digest()!.text).toMatch(/已完成核對，附交件。.*已停止.*message\(34484\)/)
   expect(ledgerRows().filter(r => r.kind === 'stop')).toHaveLength(1)
   expect(st.threads['nestor#t-cc8967'].stopped).toBeTruthy()
   expect(handed()).toHaveLength(1)
 })
 
-test('WO-227 #2: Kairos 34628 table survives the 1000-character handoff and the 600-character ledger view', async () => {
+test('a stopped thread with no comms number still has a readable original and no handoff item', async () => {
+  reset()
+  const thread = 'eve#t-ff01'
+  __lanesState().threads[thread] = { id: thread, lane: 'main', peer: 'eve', hops: 2, tokens: 0, stopped: 'budget', created: '', last: '' }
+  const text = '交件明細'.repeat(500) + '合計 1,204.55'
+  const ev = { id: 'mesh-local-result', source: 'mesh', from: 'eve', thread, text, verified: true, no_reply: true, meta: {},
+    notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } } as const
+  expect((await routeEvent(ev)).target).toBe('ledger')
+  const id = __digest()!.text.match(/交件明細.*message\("(ho-[\w-]+)"\)/)?.[1]
+  expect(id).toBeTruthy()
+  expect(await messages.call({ id })).toEndWith(text)
+  expect(__main().items(r => r.event === ev.id)).toHaveLength(0)
+  expect(__events().get(ev.id)?.obligations).toEqual([])
+})
+
+test('WO-227 #2: Kairos 34628 table fits the handoff and survives the 600-character ledger view', async () => {
   reset()
   const tok = { ...run('peer'), evId: 'mesh-34628' }
   __events().open(tok.evId, { owner: tok.lane, lane: tok.lane, class: 'peer', from: 'kairos', text: '交件', obligations: [{ kind: 'joey', level: 'line' }] })
-  const table = '欄'.repeat(999) + '🟢\n| 最後一列 | 34437 |'
-  await callLaneTool(tok, 'handoff_main', { text: table })
+  const table = ('欄'.repeat(999) + '🟢\n| 最後一列 | 34437 |').padEnd(3800, '完')
+  await callLaneTool(tok, 'handoff_main', { urgency: 'now', text: table })
   const row = ledgerRows().find(r => r.kind === 'escalation' && r.event === tok.evId)
   const hid = row.refs.handoff
   const item = __main().items(r => r.event === tok.evId && r.kind === 'handoff')[0]
   const query = `message("${hid}")`
-  expect(item.notif.params.content).toContain(`後面還有 ${Array.from(table.slice(999)).length} 字〕…（全文：${query}）`)
+  expect(item.notif.params.content).toContain(table)
+  expect(item.notif.params.content).not.toContain('後面還有')
+  expect(item.notif.params.content).not.toContain(query)
   expect(__events().get(tok.evId)!.obligations.find((o: any) => o.handoff === hid).what).toContain(query)
   for (const [preview, len] of [[openHandoffsLines().join('\n'), 160], [handoverBrief(2), 240], [__digest()?.text, 200]] as const) {
     expect(preview).toContain(`後面還有 ${Array.from(table).length - len} 字〕…（全文：${query}）`)
@@ -184,4 +204,32 @@ test('WO-227 #2: Kairos 34628 table survives the 1000-character handoff and the 
   await callLaneTool(tok, 'handoff_main', { text: correction })
   expect(await callLaneTool(tok, 'ledger_query', { handoff: hid })).toContain(correction)
   expect(await callLaneTool(tok, 'message', { id: hid })).toContain(table + '\n\n〔更正｜同一件事先前交給你的那則〕' + correction)
+})
+
+test('handoff_main clips near the record limit, keeps the exact remainder and a working original', async () => {
+  reset()
+  const tok = run('peer')
+  __events().open(tok.evId, { owner: tok.lane, lane: tok.lane, class: 'peer', from: 'kairos', text: '交件', obligations: [{ kind: 'joey', level: 'line' }] })
+  const prefix = '明細'.repeat(1870) + '。'
+  const tail = '平均 1,204.55 🟢'.repeat(10)
+  await callLaneTool(tok, 'handoff_main', { text: prefix + tail })
+  const item = __main().items(r => r.event === tok.evId && r.kind === 'handoff')[0]
+  const hid = item.notif.params.meta.handoff
+  expect(item.notif.params.content).toContain(`${prefix}〔後面還有 ${Array.from(tail).length} 字〕…（全文：message("${hid}")）`)
+  expect(await callLaneTool(tok, 'message', { id: hid })).toEndWith(prefix + tail)
+})
+
+test('handoff_main explains who completes a Call and keeps the original closing line without one', async () => {
+  for (const kind of ['scheduled', 'peer_call', undefined]) {
+    reset()
+    const tok = run(kind === 'scheduled' ? 'scheduled' : 'peer')
+    __events().open(tok.evId, { owner: tok.lane, class: tok.cls, from: 'eve', obligations: [],
+      fields: kind ? { call: { kind, id: '9468' } } : {} })
+    for (const text of ['請主線接手', '更正']) {
+      const result = await callLaneTool(tok, 'handoff_main', { text })
+      expect(result).toEndWith(kind
+        ? '這一趟的 Call 已經交給主線，由主線交 complete；你用 `receipt` 收尾時不要帶 run_id，steps 照列。'
+        : '; close with receipt.')
+    }
+  }
 })

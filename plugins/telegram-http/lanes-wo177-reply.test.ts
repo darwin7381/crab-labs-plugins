@@ -184,6 +184,32 @@ test('the main\'s activity list says what a waived answer is (not 「還沒回�
   expect(d).toContain('沒回 eve（車道結帳時判這件不用回）')
 })
 
+test('hop five warns the sending and receiving lanes without adding a send or changing the peer text', async () => {
+  const k = mesh.length
+  const sender = await start(mk('eve', '請回覆核對結果', { hop: 4 }))
+  const text = '核對結果 17 × 23 = 391'
+  const send = () => call(sender.tok, 'reply_agent', { line: 'call', to: 'eve', reply_to: '177101', text })
+  try {
+    refuse = /^核對結果/
+    expect(await send()).not.toContain('下一則')
+    refuse = null
+    const receipt = await send()
+    expect(receipt).toMatch(/下一則.*最後一則.*新線.*message\(\d+\)/)
+    expect(mesh.at(-1)).toMatchObject({ hop: 5, text })
+    expect(mesh.length).toBe(k + 2)
+  } finally { refuse = null; await end(sender.lane) }
+  const inbound = mk('sonn', '請確認第五步', { hop: 5, thread: 'sonn#t-aabb' })
+  const recipient = await start(inbound)
+  try {
+    const prompt = await promptOf(inbound.id)
+    expect(prompt.split('\n').filter(l => l.includes('下一則') && l.includes('最後一則'))).toHaveLength(1)
+    expect(prompt).toContain(`message(${inbound.btcc_msg_id})`)
+    expect(E().get(inbound.id)?.text).toBe(inbound.text)
+    expect(await call(recipient.tok, 'reply_agent', { line: 'call', to: 'sonn', reply_to: inbound.btcc_msg_id, text })).not.toContain('下一則')
+    expect(mesh.at(-1).hop).toBe(6)
+  } finally { await end(recipient.lane) }
+})
+
 test('lab-relay.reflex.21, 01:29:44Z / 01:29:46Z: a call that is not delivered uses no hop; the retry of the same text goes as the same hop, once delivered the hop counts; the ledger says the first did not go through', async () => {
   const p = await start(mk('sonn', 'WO-172 測試 3：用 notify_joey 告訴 Joey 一句「WO-172 分身收到呼叫」，然後結束。', { line: 'call', hop: 1, thread: undefined }))
   const th = L.__lanesState().threads[L.__lanesState().lanes[p.lane].thread]

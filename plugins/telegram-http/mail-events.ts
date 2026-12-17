@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'path'
 
 export type MailEventKind = 'mail_decision' | 'mail_due'
+export type DecisionDelivery = { line: 'call'; because: string }
 export type MailEvent = {
   id: string; source: 'mail'; kind: MailEventKind; from: string; text: string
   meta: Record<string, string>; notif: { method: string; params: { content: string; meta: Record<string, string> } }
@@ -21,6 +22,7 @@ export type MailEvent = {
   mail_id: number; lane: string | null; thread: string | null; title: string; ref: string | null
   mail_from?: string; mail_no_reply?: boolean
   decision?: string; note?: string | null; card?: Record<string, unknown>
+  delivery?: DecisionDelivery
   deadline?: string; decide?: string; overdue?: boolean
 }
 
@@ -65,9 +67,12 @@ export function cardNeedsNoReply(card: Record<string, unknown> | undefined, mail
 export function decisionEvent(d: any): MailEvent {
   const lane = d.lane ?? null, thread = d.thread ?? null
   const waived = cardNeedsNoReply(d.card, !d.from_lane && d.no_reply === true, d.decision, d.note)
+  const delivery = !waived && !d.from_lane && d.delivery?.line === 'call' ? d.delivery : undefined
+  const reply = waived ? '不用回信，' : delivery ? `用呼叫回覆（因為：${delivery.because}）、` : '回信、'
   const text = `〔信箱｜主線的決定〕#${d.id}「${d.title ?? ''}」：${decisionWords(String(d.decision), d.note)}。`
-    + (lane ? `交給 ${lane}${thread ? `（${thread}）` : ''} 照這個決定做完：${waived ? '不用回信，' : '回信、'}勾掉、補紀錄，向 Joey 回報一次。` : waived ? '照這個決定做完，不用回信。' : '照這個決定做完。')
+    + (lane ? `交給 ${lane}${thread ? `（${thread}）` : ''} 照這個決定做完：${reply}勾掉、補紀錄，向 Joey 回報一次。` : waived ? '照這個決定做完，不用回信。' : delivery ? `${reply}勾掉。` : '照這個決定做完。')
   return build('mail_decision', `mail-decision-${d.id}`, text, { mail_id: Number(d.id), lane, thread, title: String(d.title ?? ''), ref: d.ref ?? null,
+    ...(delivery ? { delivery } : {}),
     ...(d.from && !d.from_lane ? { mail_from: String(d.from), mail_no_reply: d.no_reply === true } : {}),
     decision: String(d.decision), note: d.note ?? null, card: d.card ?? {} })
 }
@@ -86,7 +91,7 @@ export class MailEvents {
   pending: MailEvent[] = []
   dueSent: Record<string, number> = {}
   private flushing: Promise<number> | null = null
-  constructor(private o: { file: string; send: (ev: MailEvent) => Promise<boolean>; log: (level: string, msg: string) => void; now?: () => number }) {
+  constructor(private o: { file: string; send: (ev: MailEvent) => Promise<boolean>; log: (level: string, msg: string) => void; now?: () => number; pausedForTake?: () => boolean }) {
     try {
       const s = JSON.parse(readFileSync(o.file, 'utf8')) as Saved
       this.pending = Array.isArray(s.pending) ? s.pending : []
@@ -134,11 +139,13 @@ export class MailEvents {
   /** one tick: the waiting events, then the items new to the due window. fetchDue null = BTCC did not answer (try next tick). */
   async tick(fetchDue: () => Promise<any[] | null>): Promise<{ flushed: number; due: number }> {
     const flushed = await this.flush()
+    if (this.o.pausedForTake?.()) return { flushed, due: 0 }
     const items = await fetchDue().catch(() => null)
     let due = 0
-    if (items) {
+    if (items && !this.o.pausedForTake?.()) {
       const t = this.now()
       for (const it of items) {
+        if (this.o.pausedForTake?.()) break
         const ev = dueEvent(it)
         if (this.dueSent[ev.id]) continue
         this.dueSent[ev.id] = t

@@ -6,6 +6,8 @@ import { Readable } from 'node:stream'
 import { Agent, DecoratorHandler, Dispatcher, EnvHttpProxyAgent, request } from 'undici/index.js'
 
 export type HttpFetch = (url: string | URL, init?: RequestInit) => Promise<Response>
+/** serviceFetch's fetch: `retire` rotates an origin's pool now, as three consecutive transport failures do */
+export type ServiceFetch = HttpFetch & { retire(url: string | URL, why: string): void }
 export type HttpLog = (level: 'info' | 'warn', line: string) => void
 export const stderrLog: HttpLog = (level, line) => console.error(`[${level}] ${line}`)
 
@@ -28,9 +30,22 @@ function networkCode(error: Error): string | undefined {
 
 export const KEEP_ALIVE = { keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_000 } as const
 
-function newAgent(): Dispatcher {
+// Dual-stack racing (autoSelectFamily) under Bun 1.3's node:tls can hand undici a
+// socket whose certificate is checked against the IP instead of the host name:
+// ERR_TLS_CERT_ALTNAME_INVALID "Cert does not contain a DNS name". On the Mac mini
+// (bun 1.3.11, undici 6.21.3) 5–10 of 320 requests to the Telegram API and
+// core.kbro.ai failed that way; with racing off and the host as servername, 0 of 640
+// (2026-12-14, Epeius #209020: the bridge on 744c5e8 had 118 such errors in 80 s).
+export function agentOptions(origin: string) {
+  const host = new URL(origin).hostname
+  const connect = isIP(host) ? { autoSelectFamily: false } : { autoSelectFamily: false, servername: host }
+  return { ...KEEP_ALIVE, autoSelectFamily: false, connect }
+}
+
+function newAgent(origin: string): Dispatcher {
+  const opts = agentOptions(origin)
   return process.env.https_proxy || process.env.HTTPS_PROXY || process.env.http_proxy || process.env.HTTP_PROXY
-    ? new EnvHttpProxyAgent(KEEP_ALIVE) : new Agent(KEEP_ALIVE)
+    ? new EnvHttpProxyAgent(opts) : new Agent(opts)
 }
 
 // Count completed exchanges, including a disconnect in the response body. Any HTTP
@@ -41,7 +56,7 @@ class OriginPools extends Dispatcher {
 
   override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandlers): boolean {
     const origin = String(opts.origin)
-    const pool = this.pools.get(origin) ?? { agent: newAgent(), failures: 0 }
+    const pool = this.pools.get(origin) ?? { agent: newAgent(origin), failures: 0 }
     this.pools.set(origin, pool)
     const observed: Dispatcher.DispatchHandlers = new DecoratorHandler(handler)
     observed.onComplete = trailers => {
@@ -60,6 +75,16 @@ class OriginPools extends Dispatcher {
       handler.onError?.(error)
     }
     return pool.agent.dispatch(opts, observed)
+  }
+
+  /** A caller that saw a request on this origin fail retires its pool now. New calls get a fresh pool; requests still on the
+   *  old one finish under their own deadlines. */
+  retire(origin: string, why: string): void {
+    const pool = this.pools.get(origin)
+    if (!pool) return
+    this.pools.delete(origin)
+    void pool.agent.close().catch(() => {})
+    this.log('info', `http pool reset origin=${origin} failures=${pool.failures} error=${why}`)
   }
 }
 
@@ -95,9 +120,9 @@ async function exchange(dispatcher: Dispatcher, input: string | URL, init: Reque
 // Undici's fetch body reader stalls on multi-chunk responses in Bun 1.3.11
 // (a 100-item Onsen peek page, for example). Use its socket dispatcher with a
 // Bun Response stream so files retain backpressure and their size checks.
-export function serviceFetch(log: HttpLog = stderrLog): HttpFetch {
+export function serviceFetch(log: HttpLog = stderrLog): ServiceFetch {
   const dispatcher = new OriginPools(log)
-  return async (url, init = {}) => {
+  const send: HttpFetch = async (url, init = {}) => {
     const { statusCode: status, headers: received, body } = await exchange(dispatcher, url, init)
     const result = new Headers()
     for (const [name, value] of Object.entries(received)) {
@@ -115,4 +140,5 @@ export function serviceFetch(log: HttpLog = stderrLog): HttpFetch {
     }
     return new Response(stream, { status, headers: result })
   }
+  return Object.assign(send, { retire: (url: string | URL, why: string) => dispatcher.retire(new URL(url).origin, why) })
 }

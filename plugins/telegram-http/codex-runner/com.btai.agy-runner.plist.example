@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Render __HOME__ and __RUNNER_DIR__ per README.md. The bridge owns the bot. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.btai.agy-runner</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__HOME__/.bun/bin/bun</string>
+		<string>run</string>
+		<string>__RUNNER_DIR__/codex-runner.ts</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>__RUNNER_DIR__</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>__HOME__</string>
+		<key>PATH</key>
+		<string>__HOME__/.local/bin:__HOME__/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+		<key>ONSEN_HOST</key>
+		<string>macmini</string>
+		<key>CODEX_RUNNER_ENGINE</key>
+		<string>agy</string>
+		<key>CODEX_RUNNER_AGENT</key>
+		<string>agy</string>
+		<key>CODEX_RUNNER_CREDENTIAL_FILE</key>
+		<string>__HOME__/.config/mesh/agy.credential</string>
+		<key>CODEX_RUNNER_ROOT</key>
+		<string>__HOME__/onsen-agy</string>
+		<key>AGY_BIN</key>
+		<string>__HOME__/.local/bin/agy</string>
+		<key>CODEX_RUNNER_MODEL</key>
+		<string>gemini-4-carbon-low</string>
+		<key>CODEX_RUNNER_PROGRESS</key>
+		<string>1</string>
+		<!-- Optional: set CODEX_RUNNER_ALERT_TO to the designated Onsen member
+		     and CODEX_RUNNER_HOME_THREAD to a persistent thread such as agy#t-abcd1234. -->
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>__HOME__/onsen-agy/.runner/launchd.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/onsen-agy/.runner/launchd.err.log</string>
+</dict>
+</plist>

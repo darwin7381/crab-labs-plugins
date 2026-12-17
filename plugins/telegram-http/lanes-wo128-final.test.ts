@@ -43,7 +43,7 @@ chmodSync(bin, 0o755)
 const restore = L.__setClaudeBin(bin)
 
 // ------------------------------------------------------------------ the mailbox (BTCC routers/mail.py, as far as these calls go)
-type Mail = { id: number; from: string; title: string; deadline: string | null; no_reply: boolean; card?: any; card_lane?: string; card_thread?: string | null; lane_item?: boolean }
+type Mail = { id: number; from: string; title: string; body?: string; sent_at?: string; deadline: string | null; no_reply: boolean; card?: any; card_lane?: string; card_thread?: string | null; lane_item?: boolean }
 const mails = new Map<number, Mail>()
 const btccSeen: Array<{ method: string; path: string; body?: any }> = []
 let btccGetFails = false, nextLaneItem = 12900
@@ -55,7 +55,7 @@ async function btcc(method: 'GET' | 'POST', path: string, body?: any): Promise<{
   if (method === 'GET' && m) {
     if (btccGetFails) return { status: 503, json: { detail: 'down' } }
     const x = mails.get(Number(m[1]))
-    return x ? { status: 200, json: { id: x.id, from: x.from, title: x.title, deadline: x.deadline, no_reply: x.no_reply, status: 'lane_read' } } : { status: 404, json: { detail: 'no mail' } }
+    return x ? { status: 200, json: { id: x.id, from: x.from, title: x.title, body: x.body, sent_at: x.sent_at, deadline: x.deadline, no_reply: x.no_reply, status: 'lane_read' } } : { status: 404, json: { detail: 'no mail' } }
   }
   m = path.match(/^\/api\/mesh\/mail\/(\d+)\/card\?by=lane$/)
   if (method === 'POST' && m) {
@@ -63,7 +63,7 @@ async function btcc(method: 'GET' | 'POST', path: string, body?: any): Promise<{
     if (!x) return { status: 404, json: { detail: 'no mail' } }
     if (x.card) return { status: 409, json: { detail: 'one card per mail' } }
     // attach_card: fallback = r["deadline"] or now + mail_deadline_h (24 h); the card's own deadline wins
-    const deadline = body.card?.deadline ? iso(Date.parse(body.card.deadline)) : x.deadline ?? iso(Date.now() + 24 * H)
+    const deadline = body.card?.deadline ? iso(Number(body.card.deadline) > 0 ? Date.now() + Number(body.card.deadline) * H : Date.parse(body.card.deadline)) : x.deadline ?? iso(Date.now() + 24 * H)
     x.card = { ...body.card, deadline }; x.card_lane = body.lane; x.card_thread = body.thread ?? null
     return { status: 200, json: { id: x.id, status: 'lane_read', card_at: iso(Date.now()), deadline, no_reply: x.no_reply } }
   }
@@ -92,6 +92,10 @@ L.__setMailTool(async b => {
     return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(j ? { mail_id: j.id, deadline: j.deadline, no_reply: j.no_reply } : {}) }
   }
   if (b.name === 'mailbox_check') return { text: `#${b.args.id} 勾掉了。`, isError: false }
+  if (b.name === 'mailbox_open' && mails.get(Number(b.args.id))?.body) {
+    const r = await callInboxTool(b.name, b.args, { call: async () => '', core: async () => ({ status: 200, json: {} }), openBy: 'lane', lane: b.lane, btcc }, false)
+    return { text: r.content[0].text, mail: r.mail }
+  }
   if (b.name === 'mailbox_open') return { text: `#${b.args.id} 來自 ${mails.get(Number(b.args.id))?.from ?? 'eve'}`, isError: false }
   return { text: '1 封未讀', isError: false }
 })
@@ -275,6 +279,44 @@ test('WO-128 final 三: the card\'s deadline: its own if given (no read); else t
   expect(posted(8925).deadline).toBeUndefined(); expect(gets(8925)).toBe(0)
   expect(Date.parse(mails.get(8925)!.card.deadline) - Date.now()).toBeGreaterThan(23 * H)                // BTCC's own fallback, 24 h (1.40.0)
 })
+
+test('mail body deadline on an opened letter caps a later card and wakes the main on the first due poll', async () => {
+  const main = await mainUp()
+  const sent = Date.now() - 60_000, later = iso(sent + 84 * 60_000)
+  const id = 206210, card = { decide: '交第一版？', recommend: '交稿' }
+  const letter = { id, from: 'eve', title: '第一版', body: '開錄後 15 分鐘交第一版', sent_at: iso(sent), deadline: later, no_reply: false }
+  mails.set(id, letter)
+  const w = await start(reminder())
+  const before = wakes().length
+  await call(w, 'mailbox_open', { id })
+  // Numeric card deadlines are hours from now. Do not replace an earlier six-minute deadline.
+  mails.set(id + 2, { ...letter, id: id + 2 })
+  await call(w, 'mailbox_open', { id: id + 2 })
+  await call(w, 'mailbox_card', { id: id + 2, card: { ...card, deadline: '0.1' } })
+  expect(mailCalls.at(-1).args.card.deadline).toBe('0.1')
+  mails.set(id + 3, { ...letter, id: id + 3, body: '我 5 分鐘後回報' })
+  await call(w, 'mailbox_open', { id: id + 3 })
+  await call(w, 'mailbox_card', { id: id + 3, card: { ...card, deadline: later } })
+  expect(mailCalls.at(-1).args.card.deadline).toBe(later)
+  await call(w, 'mailbox_card', { id, card: { ...card, deadline: later } })
+  await call(w, 'receipt', { outcome: 'done', happened: '讀信', did: '附卡', promised: '無', needs_main: '#206210' })
+  await end(w)
+  expect(mails.get(id)!.card.deadline).toBe(iso(sent + 15 * 60_000))
+  expect(wakes().length).toBe(before)
+  const me = new MailEvents({ file: join(tmp, 'body-due.json'), log: () => {}, send: async ev => !!(await L.routeEvent(ev as any)) })
+  for (let i = 0; i < 2; i++) await me.tick(async () => dueAt(Date.now()).filter(d => d.id === id))
+  expect(await until(() => wakes().length > before)).toBe(true)
+  expect(wakes().slice(before)).toMatchObject([{ cause: 'due', event: w.id }])
+  await finish(main, w.id)
+  // A card without an earlier open also reads the original letter on the fallback path.
+  const deps = { call: async () => '', core: async () => ({ status: 200, json: {} }), openBy: 'lane' as const, lane: w.lane, btcc }
+  mails.set(id + 1, { ...letter, id: id + 1, card: undefined, deadline: null })
+  await callInboxTool('mailbox_card', { id: id + 1, card, default_deadline_h: 1 }, deps, false)
+  expect(mails.get(id + 1)!.card.deadline).toBe(iso(sent + 15 * 60_000))
+  mails.set(id + 4, { ...letter, id: id + 4, body: '過去 5 分鐘內 BTC 跌了 3%', card: undefined })
+  await callInboxTool('mailbox_card', { id: id + 4, card, default_deadline_h: 1 }, deps, false)
+  expect(mails.get(id + 4)!.card.deadline).toBe(later)
+}, 40000)
 
 // ------------------------------------------------------------------ 四: a critical alert's run
 const KOT_1356 = '【警報 critical】alert 1356：kot-bstocks / kot-tokyo-1 / bstocks_live.stopped_FUSE = FUSE\n真單程式自己停了：保險絲（累計虧到觸發線），部位已清（剩的不到最小名目）。已實現 -5.42215、手續費 0.349521、含未平 -5.771671、量 20348.22、部位 空手（狀態檔 2026-11-24 02:30:00.236）。現在要報 Joey；FUSE 之後不刪狀態檔、不重開，等他說。\n接收人：kot（建立者 kot；alert）。\n接手就把這張 ack（by=你）。'

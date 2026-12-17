@@ -33,7 +33,7 @@ class FakeOnsen {
   acked = 0
   forms: any[] = []
   formsAcked = new Set<number>()
-  calls = new Map<string, { id: string; caller: string; state: string; number: number | null }>()
+  calls = new Map<string, { id: string; caller: string; state: string; number: number | null; extra?: Record<string, any> }>()
   puts: Put[] = []
   files = new Map<string, { name: string; mime: string; bytes: Buffer; by: string }>()
   idem = new Map<string, string>()
@@ -49,12 +49,12 @@ class FakeOnsen {
   messagesKnowAttachments = true
   newStyleStatus: number[] = []                                               // answers to give the next new-style writes, in order (then 200)
   fileSeq = 900
-  constructor() {
+  constructor(readonly member = 'codex') {
     this.server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: req => this.handle(req) })
     this.base = `http://127.0.0.1:${this.server.port}/api/onsen`
   }
   stop(): void { this.server.stop(true) }
-  call(id: string, caller: string, number: number | null): void { this.calls.set(id, { id, caller, state: 'queued', number }) }
+  call(id: string, caller: string, number: number | null, extra?: Record<string, any>): void { this.calls.set(id, { id, caller, state: 'queued', number, extra }) }
   seq = 0
   push(item: Record<string, any>): void { this.inbox.push({ seq: ++this.seq, relay: null, kind: 'peer_call', refs: null, given: 1, ...item }) }
   /** a person_message item as onsen_person.put_message writes it (sender the person, dedupe pm:<message id>, no call_id) */
@@ -70,20 +70,20 @@ class FakeOnsen {
       const pick = () => this.inbox.filter(x => x.seq > after).slice(0, lim)
       let items = pick()
       if (!items.length && wait > 0) { await Bun.sleep(150); items = pick() }
-      return this.j(200, { agent: 'codex', items, last_seq: this.seq, acked_seq: this.acked })
+      return this.j(200, { agent: this.member, items, last_seq: this.seq, acked_seq: this.acked })
     }
     if (m === 'POST' && p === '/inbox/ack') { const b = await req.json() as any; this.acked = Math.max(this.acked, b.upto); return this.j(200, { acked: 1 }) }
     if (m === 'GET' && p === '/forms/inbox') {
       const pick = () => this.forms.filter(x => !this.formsAcked.has(x.id))
       let items = pick()
       if (!items.length) { await Bun.sleep(150); items = pick() }
-      return this.j(200, { agent: 'codex', items })
+      return this.j(200, { agent: this.member, items })
     }
     if (m === 'POST' && p === '/forms/ack') { const b = await req.json() as any; for (const i of b.ids) this.formsAcked.add(i); return this.j(200, { acked: b.ids.length }) }
     let mm = /^\/v1\/calls\/([^/]+)$/.exec(p)
     if (m === 'GET' && mm) {
       const c = this.calls.get(mm[1]!)
-      return c ? this.j(200, { data: { id: c.id, state: c.state, caller: c.caller, recipient: 'codex', number: c.number, conversation_id: `cv-${c.caller}` } }) : this.j(404, { error: { code: 'not_found' } })
+      return c ? this.j(200, { data: { id: c.id, state: c.state, caller: c.caller, recipient: this.member, number: c.number, conversation_id: `cv-${c.caller}`, ...(c.extra ?? {}) } }) : this.j(404, { error: { code: 'not_found' } })
     }
     if (m === 'GET' && p === '/v1/calls') {
       const n = u.searchParams.get('number'), caller = u.searchParams.get('caller')
@@ -98,7 +98,7 @@ class FakeOnsen {
       const rank: Record<string, number> = { queued: 0, accepted: 1, running: 2, completed: 3, failed: 3, cancelled: 3 }
       if (b.state !== c.state && (rank[c.state]! >= 3 || rank[b.state]! < rank[c.state]!)) return this.j(400, { error: { code: 'invalid_request', message: `now ${c.state}` } })
       if ((b.result?.body?.text ?? '').length > this.bodyMax) return this.j(400, { error: { code: 'invalid_request', message: `result.body.text ${b.result.body.text.length} 字，上限 ${this.bodyMax}` } })
-      if (b.result?.attachment_file_ids?.some((id: string) => !this.files.has(id) || this.files.get(id)!.by !== 'codex')) return this.j(400, { error: { code: 'invalid_request', message: 'not yours' } })
+      if (b.result?.attachment_file_ids?.some((id: string) => !this.files.has(id) || this.files.get(id)!.by !== this.member)) return this.j(400, { error: { code: 'invalid_request', message: 'not yours' } })
       this.puts.push({ call: c.id, state: b.state, session_id: b.session_id, result: b.result, at: Date.now() })
       c.state = b.state
       return this.j(200, { data: { id: c.id, state: c.state } })
@@ -109,7 +109,7 @@ class FakeOnsen {
       const key = req.headers.get('idempotency-key') ?? ''
       if (key && this.idem.has(key)) { const id = this.idem.get(key)!; return this.j(201, { data: { id, url: `${this.base}/v1/files/${id}` } }) }
       const id = String(++this.fileSeq)
-      this.files.set(id, { name: decodeURIComponent(req.headers.get('x-file-name') ?? ''), mime: req.headers.get('content-type') ?? '', bytes: Buffer.from(await req.arrayBuffer()), by: 'codex' })
+      this.files.set(id, { name: decodeURIComponent(req.headers.get('x-file-name') ?? ''), mime: req.headers.get('content-type') ?? '', bytes: Buffer.from(await req.arrayBuffer()), by: this.member })
       if (key) this.idem.set(key, id)
       return this.j(201, { data: { id, url: `${this.base}/v1/files/${id}` } })
     }
@@ -123,7 +123,7 @@ class FakeOnsen {
       const isNew = b.conversation_id != null || b.to != null
       if (isNew) {
         const bad = ['client', 'chat', 'delivery', 'client_msg_id', 'backfilled', 'deliver'].filter(k => k in b)
-        if (bad.length || (b.direction ?? 'out') !== 'out' || (b.agent ?? 'codex') !== 'codex') return this.j(400, { detail: `with conversation_id / to, no ${bad.join(', ')}` })
+        if (bad.length || (b.direction ?? 'out') !== 'out' || (b.agent ?? this.member) !== this.member) return this.j(400, { detail: `with conversation_id / to, no ${bad.join(', ')}` })
         if (this.newStyleStatus.length) { const st = this.newStyleStatus.shift()!; return this.j(st, { detail: 'not now' }) }
       }
       const dup = this.records.some(r => r.idem_key === b.idem_key)
@@ -132,8 +132,8 @@ class FakeOnsen {
         ...(b.attachment_file_ids?.length && this.messagesKnowAttachments && !dup ? { attachments: b.attachment_file_ids.length } : {}) })
     }
     if (m === 'POST' && p === '/deliveries/batch') { const b = await req.json() as any; this.facts.push(...b.items); return this.j(200, { results: b.items.map((_: any, i: number) => ({ id: i })) }) }
-    if (m === 'PUT' && p === '/v1/members/codex/profile') { this.profiles.push(await req.json()); const st = this.profileStatus.shift() ?? 200; return this.j(st, st === 200 ? { data: { name: 'codex' } } : { error: { code: 'not_found' } }) }
-    if (m === 'PUT' && p === '/v1/members/codex/observation') { this.observations.push(await req.json()); return this.j(200, { data: { name: 'codex' }, accepts: this.observationAccepts.shift() }) }
+    if (m === 'PUT' && p === `/v1/members/${this.member}/profile`) { this.profiles.push(await req.json()); const st = this.profileStatus.shift() ?? 200; return this.j(st, st === 200 ? { data: { name: this.member } } : { error: { code: 'not_found' } }) }
+    if (m === 'PUT' && p === `/v1/members/${this.member}/observation`) { this.observations.push(await req.json()); return this.j(200, { data: { name: this.member }, accepts: this.observationAccepts.shift() }) }
     return this.j(404, { error: { code: 'not_found', message: `${m} ${p}` } })
   }
 }
@@ -152,7 +152,7 @@ afterEach(async () => {
 function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg: Cfg; dir: string; log: string[]; codexLog: () => any[] } {
   const dir = mkdtempSync(join(tmpdir(), 'codex-runner-test-'))
   tmps.push(dir)
-  const onsen = o ?? new FakeOnsen()
+  const onsen = o ?? new FakeOnsen(over.agent)
   if (!o) onsens.push(onsen)
   writeFileSync(join(dir, 'cred'), TOKEN + '\n', { mode: 0o600 })
   process.env.FAKE_CODEX_LOG = join(dir, 'codex.log')
@@ -161,7 +161,8 @@ function setup(over: Partial<Cfg> = {}, o?: FakeOnsen): { onsen: FakeOnsen; cfg:
   // never the real tmux (Chiron mesh 14825): a stand-in that writes down what it was asked, and the jobs' tmux folders under this test's dir
   const fakeTmux = join(dir, 'fake-tmux')
   writeFileSync(fakeTmux, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${join(dir, 'tmux.log')}'\n`, { mode: 0o755 })
-  const cfg: Cfg = { ...configFromEnv({ HOME: dir }), tmuxBin: fakeTmux, tmuxRoot: join(dir, 'tmuxroot'), base: onsen.base, credentialFile: join(dir, 'cred'), host: 'macmini', root: join(dir, 'onsen-codex'),
+  const cfg: Cfg = { ...configFromEnv({ HOME: dir, CODEX_RUNNER_ENGINE: over.engine }), agyBin: join(import.meta.dir, 'fake-agy.ts'),
+    tmuxBin: fakeTmux, tmuxRoot: join(dir, 'tmuxroot'), base: onsen.base, credentialFile: join(dir, 'cred'), host: 'macmini', root: join(dir, 'onsen-codex'),
     stateDir: join(dir, 'onsen-codex', '.runner'), logFile: join(dir, 'runner.log'), codexBin: FAKE, waitS: 1, retryMs: 150, adoptPollMs: 100,
     lookupDelayMs: 200, heartbeatMs: 300, declareRetryMs: 100, log: (l, m) => { log.push(`${l} ${m}`) }, ...over }
   if (cfg.codexHome && !('codexHome' in over)) {                              // Codex's own home, as --setup leaves it (a stand-in login)
@@ -483,6 +484,65 @@ describe('a Call', () => {
     expect(onsen.statesOf('83')).toEqual(['accepted', 'running', 'completed'])
     expect(onsen.statesOf('84')).toEqual(['accepted', 'running', 'completed'])
     expect(Object.keys(r.state.sessions)).toEqual([`t:${T}`])
+  })
+
+  test('the home thread (CODEX_RUNNER_HOME_THREAD; Joey TG nestor:13383): Calls with no thread share its one session, one at a time; a thread of their own keeps its own', async () => {
+    const H = 'codex#t-aaaa1111bbbb'
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_HOME_THREAD: ` ${H} ` }).homeThread).toBe(H)
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_HOME_THREAD: 'not a thread' }).homeThread).toBeNull()
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_HOME_THREAD: 'not a thread' }).homeThreadBad).toBe('not a thread')
+    expect(configFromEnv({ HOME: '/x' }).homeThread).toBeNull()
+    const { onsen, cfg, codexLog, log } = setup({ homeThread: H })
+    onsen.call('201', 'scheduler', 901); onsen.call('202', 'nestor', 902)
+    // the schedule's run and a peer's call, neither with a thread, arriving together: the second waits for the first, then resumes its session
+    onsen.push({ sender: 'scheduler', payload: { text: 'SLEEP:0.4 the 30-minute run', msg_id: 901 }, refs: { schedule: 669, run: 1 }, dedupe: 'msg:901', call_id: '201' })
+    onsen.push({ sender: 'nestor', payload: { text: 'what did you decide in that run?', msg_id: 902 }, dedupe: 'msg:902', call_id: '202' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => done(onsen, '201')() && done(onsen, '202')() && onsen.sends.length === 2, 10_000, 'Calls 201 and 202 and their replies')
+    const folder = join(cfg.root, 'cv-scheduler', 'codex-t-aaaa1111bbbb')
+    const starts = codexLog().filter(x => x.ev === 'start'), ends = codexLog().filter(x => x.ev === 'end')
+    const first = readEvents(join(folder, '.codex-runner', 'run-1.jsonl')).session
+    expect(starts.map(x => x.resume)).toEqual([null, first])
+    expect(starts.every(x => x.dir === folder)).toBe(true)
+    expect(starts[1].at).toBeGreaterThanOrEqual(ends[0].at)                  // one session: never two at once
+    expect(onsen.sends.map(s => s.payload.thread)).toEqual([H, H])         // a reply_to on either answer comes back to the home thread
+    expect(log.some(l => l.includes(`home thread ${H}`))).toBe(true)
+    // a Call that carries its own thread: its own session, not the home one
+    const T = 'chiron#t-cccc2222dddd'
+    onsen.call('203', 'chiron', 903)
+    onsen.push({ sender: 'chiron', payload: { text: 'a separate matter', msg_id: 903, thread: T }, refs: { thread: T }, dedupe: 'msg:903', call_id: '203' })
+    await until(() => done(onsen, '203')() && onsen.sends.length === 3, 10_000, 'Call 203')
+    const s3 = codexLog().filter(x => x.ev === 'start')[2]
+    expect(s3.resume).toBeNull()
+    expect(s3.dir).toBe(join(cfg.root, 'cv-chiron', 'chiron-t-cccc2222dddd'))
+    expect(onsen.sends[2].payload.thread).toBe(T)
+    expect(Object.keys(r.state.sessions).sort()).toEqual([`t:${T}`, `t:${H}`].sort())
+  })
+
+  test('a schedule\'s run reports into CODEX_RUNNER_REPORT_CONVERSATION (Nestor mesh 44318, Joey TG nestor:13375); a peer\'s Call does not; once, even when Onsen says not now', async () => {
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_REPORT_CONVERSATION: ' 263 ' }).reportConversation).toBe('263')
+    expect(configFromEnv({ HOME: '/x', CODEX_RUNNER_REPORT_CONVERSATION: 'not an id!' }).reportConversation).toBeNull()
+    expect(configFromEnv({ HOME: '/x' }).reportConversation).toBeNull()
+    const { onsen, cfg, log } = setup({ reportConversation: '263' })
+    onsen.newStyleStatus.push(503)                                           // the first write: Onsen not now → written again, once
+    onsen.call('301', 'scheduler', 951); onsen.call('302', 'nestor', 952)
+    onsen.push({ sender: 'scheduler', payload: { text: 'the 30-minute run', msg_id: 951 }, refs: { schedule: 669, run: 7 }, dedupe: 'msg:951', call_id: '301' })
+    onsen.push({ sender: 'nestor', payload: { text: 'a question of mine', msg_id: 952 }, dedupe: 'msg:952', call_id: '302' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => done(onsen, '301')() && done(onsen, '302')() && onsen.sends.length === 2 && onsen.records.length === 1
+      && r.state.jobs.every(j => j.state === 'done'), 10_000, 'both Calls, their replies and the report')
+    const rep = onsen.records[0]
+    expect(rep.conversation_id).toBe('263')
+    expect(rep.body).toContain('answer to: the 30-minute run')
+    expect(rep.idem_key).toMatch(/^codex:out:codex:j\d+:report$/)
+    expect(rep.sender).toBe('main')
+    expect(onsen.records.some(x => String(x.body).includes('a question of mine'))).toBe(false)   // the peer's answer: to the peer only
+    expect(onsen.sends.map(s => s.to).sort()).toEqual(['nestor', 'scheduler'])                 // both still answered to their callers
+    expect(r.state.jobs.find(j => j.caller === 'scheduler')!.steps!.report).toBe(true)
+    expect(r.state.jobs.find(j => j.caller === 'nestor')!.report_to).toBeUndefined()
+    expect(log.some(l => l.includes('reports into conversation 263'))).toBe(true)
   })
 
   test('a reply with no thread its daemon could fill in: a new session, answered with its own number', async () => {
@@ -857,8 +917,8 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     const rec = onsen.records[0]
     expect(Object.keys(rec).sort()).toEqual(NEW_STYLE_KEYS)
     expect(rec).toMatchObject({ conversation_id: '7001', sender: 'main' })
-    expect(rec.idem_key).toMatch(/^codex:out:j\d+$/)
-    expect(rec.turn_id).toBe(`codex-${rec.idem_key.split(':')[2]}`)
+    expect(rec.idem_key).toMatch(/^codex:out:codex:j\d+$/)        // WO-235: the member is in the key (job numbers repeat across runners)
+    expect(rec.turn_id).toBe(`codex-${rec.idem_key.split(':')[3]}`)
     expect(Number.isNaN(Date.parse(rec.sent_at))).toBe(false)
     expect(rec.body).toContain('answer to: 照這張改')
     expect(rec.attachment_file_ids.map((id: string) => onsen.files.get(id)!.name)).toEqual(['out.png'])
@@ -959,6 +1019,134 @@ describe('a person\'s message (person_message, WO-196 stage one)', () => {
     expect(r.state.jobs).toHaveLength(1)
     expect(codexLog().filter(x => x.ev === 'start')).toHaveLength(1)
     expect(r.stats.reports_retried).toBeGreaterThanOrEqual(1)
+  })
+
+  test('WO-237: the answer to a Call this member made goes back into the session that made it, and the reaction to the person it was made for', async () => {
+    const { onsen, cfg, log, codexLog } = setup()
+    onsen.pushPerson(pm(9201, { text: 'ask nestor CALLOUT:19779:nestor' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done' && onsen.records.length === 1, 10_000, 'the first run')
+    onsen.call('19779', 'codex', 44126)                                         // codex is the caller: Onsen brings nestor's answer in
+    onsen.push({ sender: 'nestor', call_id: '19779', payload: { text: 'here is the definition', no_reply: true }, dedupe: 'call-result:19779' })
+    await until(() => onsen.records.length === 2, 10_000, 'the reaction')
+    const j = r.state.jobs.find(x => x.answer_to === '19779')!
+    expect(j).toMatchObject({ source: 'person', key: r.state.jobs[0]!.key, conversation_id: '7001' })
+    expect(onsen.statesOf('19779')).toEqual([])                                 // not taken as a Call: no accept, no 403
+    expect(onsen.records[1]).toMatchObject({ conversation_id: '7001' })
+    expect(onsen.records[1].body).toContain('nestor 回覆了你打給他的呼叫 #44126')
+    expect(onsen.records[1].body).toContain('resumed=yes')                     // the session that made the Call
+    expect(codexLog().filter(x => x.ev === 'start').at(-1).text).toContain('here is the definition')
+    expect(log.some(l => l.includes('回覆了 codex 打的呼叫 19779') && l.includes(`交回 ${r.state.jobs[0]!.id} 的 session`))).toBe(true)
+  }, 20_000)
+
+  test('WO-237: a new Call from the peer in the thread of a Call this member made is run in that Call\'s session and answered to the person too', async () => {
+    const { onsen, cfg, log, codexLog } = setup()
+    onsen.pushPerson(pm(9301, { text: 'ask nestor again CALLOUT:19801:nestor' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done' && onsen.records.length === 1, 10_000, 'the first run')
+    onsen.call('19801', 'codex', 44150, { thread_id: '25652', recipient: 'nestor', recipient_session_id: 'nestor.reflex.3154' })
+    onsen.call('19802', 'nestor', 44155, { thread_id: '25652', session_id: 'nestor.reflex.3154' })
+    onsen.push({ sender: 'nestor', call_id: '19802', payload: { text: 'my answer as a new call', msg_id: 44155 }, dedupe: 'msg:44155' })
+    await until(() => onsen.statesOf('19802').includes('completed') && onsen.records.length === 2, 10_000, 'the Call done and the person answered')
+    const j = r.state.jobs.find(x => x.call_id === '19802')!
+    expect(j).toMatchObject({ key: r.state.jobs[0]!.key, answer_to: '19801', conversation_id: '7001' })
+    expect(onsen.statesOf('19802')).toEqual(['accepted', 'running', 'completed'])   // still a Call to codex: taken and finished as one
+    expect(onsen.records[1]).toMatchObject({ conversation_id: '7001' })
+    expect(onsen.records[1].body).toContain('resumed=yes')
+    expect(codexLog().filter(x => x.ev === 'start').at(-1).text).toContain('nestor 用一通新呼叫回覆了你打給他的呼叫 19801')
+    expect(log.some(l => l.includes("Call 19802 from nestor answers codex's Call 19801"))).toBe(true)
+  }, 20_000)
+
+  test('WO-236: messages of one session queued behind a run go into the next run together: one Codex run, one answer, each message\'s facts', async () => {
+    const { onsen, cfg, log, codexLog } = setup()
+    onsen.pushPerson(pm(9101, { text: 'first SLEEP:1.5' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'running', 10_000, 'the first runs')
+    onsen.pushPerson(pm(9102, { text: 'second question' }))
+    onsen.pushPerson(pm(9103, { text: 'third: why is it not done?' }))
+    onsen.pushPerson(pm(9104, { text: 'fourth' }))
+    await until(() => r.state.jobs.length === 4 && r.state.jobs.every(j => ['done', 'failed', 'skipped'].includes(j.state)) && onsen.records.length === 2, 15_000, 'all answered')
+    const starts = codexLog().filter(x => x.ev === 'start')
+    expect(starts).toHaveLength(2)                                              // the first, then 9102–9104 together
+    expect(starts[1].text).toContain('這段時間收到 3 則')
+    for (const t of ['second question', 'third: why is it not done?', 'fourth']) expect(starts[1].text).toContain(t)
+    expect(starts[1].text.indexOf('second question')).toBeLessThan(starts[1].text.indexOf('fourth'))
+    expect(starts[1].text).toContain('訊息 9103')
+    expect(log.some(l => l.includes('併入 2 則'))).toBe(true)
+    const merged = r.state.jobs.filter(j => j.merged_into)
+    expect(merged.map(j => j.message_id).sort()).toEqual(['9103', '9104'])
+    for (const mid of ['9102', '9103', '9104']) expect(Object.keys(factsOf(onsen, `codex:pm-${mid}:`)).sort()).toEqual(['delivered', 'in_session', 'seen', 'turn_end'])
+  }, 25_000)
+
+  test('WO-235: CODEX_RUNNER_PROGRESS=1 — commentary goes into the conversation while the run goes on, each once, before the answer', async () => {
+    const { onsen, cfg } = setup()
+    cfg.progress = true
+    cfg.progressEveryMs = 150
+    onsen.pushPerson(pm(8701, { text: 'work NOTES:3 SLEEP:1' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done' && onsen.records.some(x => String(x.idem_key).startsWith('codex:out:')), 15_000, 'answered')
+    const prog = onsen.records.filter(x => String(x.idem_key).startsWith('codex:prog:'))
+    expect(prog.map(x => x.body)).toEqual(['step 1 done', 'step 2 done', 'step 3 done'])
+    const iAns = onsen.records.findIndex(x => String(x.idem_key).startsWith('codex:out:'))
+    expect(onsen.records.findIndex(x => String(x.idem_key).startsWith('codex:prog:'))).toBeLessThan(iAns)
+    expect(new Set(prog.map(x => x.idem_key)).size).toBe(3)
+  })
+
+  test('WO-235: a run stopped by its limit sends what it had said so far with the failure', async () => {
+    const { onsen, cfg } = setup({ timeoutMs: 1_800, killGraceMs: 300 })
+    onsen.pushPerson(pm(8801, { text: 'long NOTES:2 SLEEP:30' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.records.some(x => String(x.idem_key).startsWith('codex:out:')), 15_000, 'stopped and answered')
+    const ans = onsen.records.find(x => String(x.idem_key).startsWith('codex:out:'))
+    expect(ans.body).toContain('沒做完')
+    expect(ans.body).toContain('做到的最後一段')
+    expect(ans.body).toContain('step 2 done')
+  }, 20_000)
+
+  test('WO-235: an answer no bridge delivered is written once more, then the alert member is called; never a silence', async () => {
+    const { onsen, cfg, log } = setup({ deliveryCheckMs: 200, alertTo: 'mnemosyne' })
+    onsen.pushPerson(pm(8901, { text: 'undelivered' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.sends.some(s => s.to === 'mnemosyne'), 10_000, 'the alert')
+    const outs = onsen.records.filter(x => String(x.idem_key).startsWith('codex:out:'))
+    expect(outs.map(x => x.idem_key)).toEqual([expect.stringMatching(/^codex:out:codex:j\d+$/), expect.stringMatching(/^codex:out:codex:j\d+:again$/)])
+    expect(log.filter(l => l.startsWith('error')).length).toBeGreaterThanOrEqual(2)
+    expect(onsen.sends.find(s => s.to === 'mnemosyne').payload.text).toContain('沒有送到')
+    expect(r.state.jobs[0]!.delivery!.done).toBe(true)
+  })
+
+  test('WO-235: a delivery check a restart cut off is done by the next start', async () => {
+    const { onsen, cfg } = setup({ deliveryCheckMs: 60_000, alertTo: 'mnemosyne' })
+    onsen.pushPerson(pm(8902, { text: 'cut off' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done' && !!r.state.jobs[0]?.delivery, 10_000, 'answered, check armed')
+    await r.stop()
+    const st = JSON.parse(readFileSync(join(cfg.stateDir, 'state.json'), 'utf8'))
+    expect(st.jobs[0].delivery).toMatchObject({ tries: 0 })                 // the check is on disk
+    st.jobs[0].delivery.due = new Date(Date.now() - 1000).toISOString()     // its time came while the runner was down
+    writeFileSync(join(cfg.stateDir, 'state.json'), JSON.stringify(st))
+    const r2 = runner({ ...cfg, deliveryCheckMs: 200 })
+    await r2.start()
+    await until(() => onsen.records.some(x => String(x.idem_key).endsWith(':again')), 10_000, 'written again after the restart')
+    await r2.stop()
+   }, 20_000)
+
+  test('WO-235: an answer whose key already names another message (409) is sent once more under a fresh key, not dropped', async () => {
+    const { onsen, cfg } = setup()
+    onsen.newStyleStatus.push(409)
+    onsen.pushPerson(pm(8501, { text: 'collide' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.records.length === 1 && r.state.jobs[0]?.state === 'done', 10_000, 'written')
+    expect(onsen.records[0].idem_key).toMatch(/^codex:out:codex:j\d+:[0-9a-z]+$/)
+    expect(onsen.records[0].body).toContain('collide')
   })
 })
 
@@ -1283,5 +1471,143 @@ describe('finished folders and what outlived a job', () => {
     const line = log.find(l => l.includes('outlived it'))!
     const pid = Number(/SIGTERM (\d+)/.exec(line)![1])
     await until(() => { try { process.kill(pid, 0); return false } catch { return true } }, 5_000, 'the stray to be gone')
+  })
+})
+
+describe('agy engine', () => {
+  const agy = (over: Partial<Cfg> = {}) => setup({ engine: 'agy', agent: 'agy', model: 'gemini-4-carbon-low', effort: 'low', ...over })
+  test('the member\'s GEMINI.md at the root is linked into each conversation folder (agy reads it only there; Joey TG 9875)', async () => {
+    const { cfg, onsen } = agy()
+    mkdirSync(cfg.root, { recursive: true })
+    writeFileSync(join(cfg.root, 'GEMINI.md'), '## 訊息格式\n')
+    onsen.pushPerson(pm(8150, { text: 'hi' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.state.jobs[0]?.state === 'done', 10_000, 'done')
+    const here = join(r.state.jobs[0]!.dir!, 'GEMINI.md')
+    expect(readlinkSync(here)).toBe('../../GEMINI.md')
+    expect(readFileSync(here, 'utf8')).toContain('訊息格式')
+  })
+  test('separate defaults, no Codex setup, no silent fallback to another engine', () => {
+    const env = { HOME: '/h', CODEX_RUNNER_ENGINE: 'agy', AGY_BIN: '/bin/test-agy', CODEX_RUNNER_EFFORT: 'none' }
+    expect(configFromEnv(env)).toMatchObject({ engine: 'agy', agent: 'agy', agyBin: '/bin/test-agy', codexHome: null, childHome: null,
+      effort: 'none', root: '/h/onsen-agy', stateDir: '/h/onsen-agy/.runner', credentialFile: '/h/.config/mesh/agy.credential' })
+    expect(configFromEnv({ ...env, CODEX_RUNNER_EFFORT: 'ultra' }).effort).toBeNull()
+    expect(() => configFromEnv({ CODEX_RUNNER_ENGINE: 'ayg' })).toThrow('CODEX_RUNNER_ENGINE')
+  })
+  test('image in cwd, fresh print, live notes exactly once, only the final step as answer, queued questions resume together', async () => {
+    const { cfg, onsen, codexLog } = agy({ progress: true, progressEveryMs: 30 })
+    const url = onsen.file('72', 'my tile.png', PNG)
+    onsen.pushPerson(pm(8100, { text: '--help NOTES:2 DELAY:850', attachments: [{ kind: 'photo', name: 'my tile.png', url }] }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.records.length === 2)
+    expect(r.state.jobs[0]?.state).toBe('running')
+    expect(onsen.records.map(m => m.body)).toEqual(['step 1', 'step 2'])
+    expect(onsen.observations.some(o => o.sessions[0].doing?.tool === 'agy -p')).toBe(true)
+    onsen.pushPerson(pm(8101, { text: 'second' }))
+    onsen.pushPerson(pm(8102, { text: 'third' }))
+    await until(() => r.stats.completed === 2)
+    const starts = codexLog().filter(x => x.ev === 'start')
+    expect(starts).toHaveLength(2)
+    const [a, b] = starts
+    expect(a.argv).toEqual(['--output-format', 'stream-json', '--sandbox', '--mode', 'auto', '--disable-slash-commands',
+      '--add-dir', r.state.jobs[0]!.dir, '--model', 'gemini-4-carbon-low', '--effort', 'low', '-p=' + a.text])
+    expect(a.text).toContain('@"my tile.png"')
+    expect(readFileSync(join(a.cwd, 'my tile.png'))).toEqual(PNG)
+    expect(b.resume).toBe(a.conversation_id)
+    expect(b.cwd).toBe(a.cwd)
+    expect(b.text).toMatch(/second[\s\S]*third/)
+    expect(onsen.records.map(m => m.body)).toEqual(['step 1', 'step 2', 'final new', 'final resumed'])
+    expect(readFileSync(join(a.cwd, 'last-1.txt'), 'utf8')).toBe('final new')
+  }, 15_000)
+  test('quick turn drains notes before its answer and attaches the full answer', async () => {
+    const { cfg, onsen } = agy({ progress: true })
+    onsen.pushPerson(pm(8103, { text: 'LONG NOTES:1' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.stats.completed === 1)
+    expect(onsen.records.map(m => m.body)).toEqual(['step 1', 'x'.repeat(4100)])
+    const file = onsen.files.get(onsen.records[1].attachment_file_ids[0])!
+    expect(file.name).toBe('agy-answer-1.md')
+    expect(file.bytes.toString()).toBe('x'.repeat(4100))
+  })
+  for (const text of ['FAIL', 'FAIL ZERO', 'TRUNCATE', 'HANG']) test(text + ' reports partial model text, never a success', async () => {
+    const { cfg, onsen } = agy({ timeoutMs: 900, killGraceMs: 150 })
+    onsen.pushPerson(pm(8110, { text }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.stats.failed === 1)
+    expect(onsen.records).toHaveLength(1)
+    expect(onsen.records[0].body).toContain('Agy 這一件沒做完')
+    expect(onsen.records[0].body).toContain('做到的最後一段：\npartial work')
+    if (text.includes('FAIL')) expect(onsen.records[0].body).toContain('model refused')
+    if (text === 'HANG') expect(r.state.jobs[0]!.timed_out).toBe(true)
+  })
+  test('member-scoped 409 retry, pending delivery survives restart, one rewrite then alert', async () => {
+    const { cfg, onsen } = agy({ deliveryCheckMs: 60_000, alertTo: 'watcher' })
+    onsen.newStyleStatus.push(409)
+    onsen.pushPerson(pm(8120, { text: 'check delivery' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.stats.completed === 1)
+    await r.stop()
+    expect(onsen.records[0].idem_key).toMatch(/^codex:out:agy:j1:[0-9a-z]+$/)
+    const file = join(cfg.stateDir, 'state.json')
+    const state = JSON.parse(readFileSync(file, 'utf8'))
+    expect(state.jobs[0].delivery).toMatchObject({ tries: 0, mid: '5001' })
+    state.jobs[0].delivery.due = new Date(0).toISOString()
+    writeFileSync(file, JSON.stringify(state))
+    const next = runner({ ...cfg, deliveryCheckMs: 100 })
+    await next.start()
+    await until(() => onsen.sends.length > 0)
+    expect(onsen.records.map(m => m.body)).toEqual(['final new', 'final new'])
+    expect(onsen.records[1].idem_key).toBe('codex:out:agy:j1:again')
+    expect(onsen.sends[0]).toMatchObject({ to: 'watcher', kind: 'peer_call' })
+    expect(next.state.jobs[0]?.delivery?.done).toBe(true)
+  })
+  test('adopts an agy run from NDJSON after restart, with no Codex output file', async () => {
+    const { cfg, onsen, codexLog } = agy({ progress: true, progressEveryMs: 30 })
+    onsen.pushPerson(pm(8121, { text: 'NOTES:1 DELAY:800' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.records.length === 1)
+    await r.stop()
+    await until(() => codexLog().some(x => x.ev === 'end'))
+    expect(existsSync(join(r.state.jobs[0]!.dir!, 'last-1.txt'))).toBe(false)
+    const next = runner(cfg)
+    await next.start()
+    await until(() => next.stats.completed === 1)
+    expect(onsen.records.map(m => m.body)).toEqual(['step 1', 'final new'])
+    expect(next.state.sessions[next.state.jobs[0]!.key]?.session_id).toBe(codexLog()[0].conversation_id)
+  })
+  test('unthreaded Calls share the home thread and return model answers to peers', async () => {
+    const { cfg, onsen, codexLog } = agy({ homeThread: 'agy#t-abcd' })
+    for (const n of [301, 302]) {
+      onsen.call(String(n), 'nestor', n)
+      onsen.push({ sender: 'nestor', payload: { text: 'question', msg_id: n }, call_id: String(n), dedupe: 'msg:' + n })
+    }
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.stats.completed === 2)
+    expect(Object.keys(r.state.sessions)).toEqual(['t:agy#t-abcd'])
+    expect(codexLog().filter(x => x.ev === 'start')[1].resume).toBe(codexLog()[0].conversation_id)
+    expect(onsen.sends[1].payload.text).toContain('final resumed')
+    expect(onsen.puts.at(-1)?.result.body.text).toContain('Agy 對話串 agy#t-abcd')
+  })
+  for (const direct of [true, false]) test('Call reply via ' + (direct ? 'same ID' : 'new Call') + ' returns to the originating DM session', async () => {
+    const { cfg, onsen, codexLog } = agy()
+    onsen.pushPerson(pm(8122, { text: 'ask CALLOUT:557:nestor' }))
+    const r = runner(cfg)
+    await r.start()
+    await until(() => r.stats.completed === 1)
+    onsen.call('557', 'agy', 5557, { recipient: 'nestor', thread_id: '123' })
+    if (!direct) onsen.call('558', 'nestor', 5558, { thread_id: '123' })
+    onsen.push({ sender: 'nestor', call_id: direct ? '557' : '558', payload: { text: 'peer response', msg_id: 5558 }, dedupe: 'msg:5558' })
+    await until(() => r.stats.completed === 2)
+    expect(r.state.jobs[1]).toMatchObject({ key: r.state.jobs[0]!.key, answer_to: '557', resumed: codexLog()[0].conversation_id })
+    expect(onsen.statesOf('557')).toEqual([])
+    if (!direct) expect(onsen.statesOf('558')).toEqual(['accepted', 'running', 'completed'])
+    expect(onsen.records[1]).toMatchObject({ conversation_id: '7001', body: 'final resumed' })
   })
 })

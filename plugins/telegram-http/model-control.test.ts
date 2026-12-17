@@ -46,11 +46,14 @@ const resultText = (result: Awaited<ReturnType<MainModelControl['command']>>) =>
 const kept = (value: string) => expect.stringMatching(new RegExp('^已記下：' + esc(value) + '（開起來就用）。直接換沒成功（.+），沒替它重開。$'))
 const restarted = (value: string) => expect.stringMatching(new RegExp('^直接換沒成功（.+），已強制重開：開起來就用 ' + esc(value) + '$'))
 
+// Exercise the waiting notice even when the first pane capture takes more
+// than one 10 ms polling interval under load.
+const offlineWaitMs = 100
 for (const state of ['unregistered', 'dead registration', 'shell'] as const) {
   test(`an offline model selection sets or clears the override with one receipt (${state})`, async () => {
     const registry = new Registry({ dir: '', workspace: '/workspace', transcripts: () => null, connected: () => false, alive: () => false })
     registry.files = () => ({ entries: [{ sessionId: 'main', pid: 101, kind: 'interactive', cwd: '/workspace', status: 'idle' }], bad: [], unsettled: new Set() })
-    const f = setup(undefined, undefined, 5)
+    const f = setup(undefined, undefined, offlineWaitMs)
     if (state === 'shell') f.ctx.pane = { ...idle, cmd: 'zsh' }
     else if (state === 'dead registration') {
       const main = registry.lookupModelMain('main', new Set([101]))
@@ -79,7 +82,7 @@ test('disconnection or a new PID during the first capture can still save the sel
         return idle
       }
       return { ...idle, cmd: 'zsh' }
-    }, undefined, 5)
+    }, undefined, offlineWaitMs)
     f.messages.push(resultText(await f.ctl.command('/model haiku', async text => { f.messages.push(text) })))
     expect(f.messages).toEqual([away('haiku'), remembered('haiku')])
     expect(f.keys).toEqual([])
@@ -680,6 +683,36 @@ test('restart preserves a scope warning; an invalid argument is refused without 
   expect(f.restarts).toEqual([fable])
   expect(f.override()).toBe('opus')
   expect(f.messages[3]).toBe('沒送：模型代號無效（bad value）')
+})
+
+test('a member /clear uses the shared slash handler and checks the target again before typing', async () => {
+  const original = process.env.CHANNEL_BOT_TMUX_SESSION
+  process.env.CHANNEL_BOT_TMUX_SESSION = 'member-test'
+  try {
+    const control = await import('./channel-bot-control.ts?member-clear') as typeof import('./channel-bot-control.ts')
+    const f = setup()
+    const binding = new MainPaneBinding('member-test')
+    binding.look = async () => idle
+    const typed: string[] = []
+    binding.sendKeys = async (_pane, cmd) => { typed.push(cmd); clearInto(f) }
+    control.configureMainModel(() => ({ sessionId: f.ctx.sessionId, pid: 101, transcript: join(f.path, '..', f.ctx.sessionId + '.jsonl') }),
+      binding, join(f.path, '..', '.cc-agent.json'), e => { throw e }, undefined, { pollMs: 5, retryDelayMs: 5 })
+    let applied = false
+    const replies: string[] = []
+    const clear = (target: string) => control.handleControlSlash('/clear', '', async text => { replies.push(text) }, {
+      member: { current: (pid, sid) => pid === 101 && sid === target, applied: () => { applied = true } },
+    })
+    await clear('stale')
+    expect(replies.at(-1)).toContain('主線或回合已變動')
+    expect(typed).toEqual([])
+    expect(applied).toBe(false)
+    expect(await clear('main')).toBe(true)
+    expect(typed).toEqual(['/clear'])
+    expect(applied).toBe(true)
+  } finally {
+    if (original === undefined) delete process.env.CHANNEL_BOT_TMUX_SESSION
+    else process.env.CHANNEL_BOT_TMUX_SESSION = original
+  }
 })
 
 test('a second connector request while one runs is acknowledged and runs right after it', async () => {

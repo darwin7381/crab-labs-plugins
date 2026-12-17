@@ -19,7 +19,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Agent } from './agent.ts'
-import { carried, discover, MEMBER_RE, readSettings, readToken, settingsPath, type Found, type Settings } from './agents.ts'
+import { bridgeOwnsBot, carried, discover, MEMBER_RE, readSettings, readToken, settingsPath, type Found, type Settings } from './agents.ts'
 import { Poller, type PollerDeps } from './inbound.ts'
 import { errCode, errSaid, OnsenClient } from './onsen.ts'
 import { Drawer } from './outbound.ts'
@@ -135,6 +135,7 @@ export class Bridge {
   readonly two: StageTwo
   readonly agents = new Map<string, Agent>()
   readonly pollers = new Map<string, Poller>()
+  private readonly cleaned = new WeakSet<Agent>()
   private readonly startupMemberships = new Map<string, Promise<void>>()
   private readonly unknownChatEndpoints = new Set<string>()
   /** client_meta left out until (an Onsen before 0.35.4 refuses it; shared by every poller) */
@@ -194,6 +195,13 @@ export class Bridge {
   async reconcile(): Promise<void> {
     this.settingsAt = this.now()
     const want = this.wanted()
+    await Promise.all([...want.values()].filter(f => f.roamerPort !== undefined).map(async f => {
+      const accepted = this.state.data.accepted.includes(f.member)
+      if (await bridgeOwnsBot(f, accepted, this.deps.fetch)) return
+      want.delete(f.member)
+      if (this.agents.has(f.member)) await this.drop(f.member, 'its roamer daemon owns the bot')
+      if (accepted) { this.state.data.accepted = this.state.data.accepted.filter(m => m !== f.member); this.state.dirty() }
+    }))
     const before = JSON.stringify([...this.missing.entries()])
     this.missing.clear()
     for (const [m, a] of [...this.agents]) {
@@ -236,7 +244,13 @@ export class Bridge {
       this.log('info', `${m}: carried from now on (state dir ${w.stateDir}, found by ${w.source}, bot ${a.botId})`)
       await this.getMe(a)
     }
-    if (JSON.stringify([...this.missing.entries()]) !== before) this.endpointsDirty = true
+    if (JSON.stringify([...this.missing.entries()]) !== before) {
+      this.endpointsDirty = true
+      // a member the settings want and this bridge does not carry was silent here (4 hours on 12-15): each change is one line
+      const was = new Map<string, { why: string }>(JSON.parse(before))
+      for (const [m, x] of this.missing) if (was.get(m)?.why !== x.why) this.log('warn', `${m}: wanted but not carried: ${x.why} (${x.source}, ${x.stateDir})`)
+      for (const m of was.keys()) if (!this.missing.has(m)) this.log('info', `${m}: no longer missing`)
+    }
     // Onsen not answering at start: the members it took from this bridge last time are polled meanwhile
     if (!this.registered) for (const a of this.agents.values()) if (a.accepted && a.username && a.state !== 'conflict') this.ensurePoller(a)
   }
@@ -357,11 +371,18 @@ export class Bridge {
     } else if (r) {
       this.log('warn', `endpoints: HTTP ${r.status || 'no credential in ' + this.cfg.credentialFile} ${errCode(r)} ${errSaid(r)}; the bots Onsen took before keep going, new ones wait`.trim(), `endpoints ${r.status}`)
     }
+    const cleanup: Promise<void>[] = []
     for (const a of this.agents.values()) {
       const run = a.accepted && a.state === 'ok' && !!a.username
-      if (run) this.ensurePoller(a)
-      else if (this.pollers.has(a.member)) { await this.pollers.get(a.member)!.stop(); this.pollers.delete(a.member); this.log('info', `${a.member}: not polled (${a.state}${a.holder ? `, held by ${a.holder}` : ''})`) }
+      if (run) {
+        this.ensurePoller(a)
+        if (!this.cleaned.has(a)) {
+          this.cleaned.add(a)
+          cleanup.push(this.drawer.cleanupBlocked(a))
+        }
+      } else if (this.pollers.has(a.member)) { await this.pollers.get(a.member)!.stop(); this.pollers.delete(a.member); this.log('info', `${a.member}: not polled (${a.state}${a.holder ? `, held by ${a.holder}` : ''})`) }
     }
+    await Promise.all(cleanup)
   }
   private markConflict(m: string, holder: string | null): void {
     const a = this.agents.get(m)

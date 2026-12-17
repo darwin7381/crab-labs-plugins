@@ -15,9 +15,9 @@ writeFileSync(bin, `#!/bin/sh\necho '{"type":"assistant","message":{"id":"m1","c
 chmodSync(bin, 0o755)
 const restore = L.__setClaudeBin(bin)
 afterAll(() => L.__setClaudeBin(restore))
-const sent: Array<{ text: string; silent: boolean; replyTo?: number; topic?: number }> = []
+const sent: Array<{ text: string; silent?: boolean; replyTo?: number; topic?: number; laneId?: string; label?: string }> = []
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, deliverToMain: () => {}, authOk: () => false, registryNames: () => ['eve'],
-  sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent, replyTo: o?.replyTo, topic: o?.topic }); return 9900 + sent.length }, joeyChatId: () => '1' } as any)
+  sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, ...o }); return 9900 + sent.length }, joeyChatId: () => '1' } as any)
 L.__setMainConnected('mcp-main')
 const st = L.__lanesState()
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -42,10 +42,10 @@ test('E4: notify_joey in a run started by Joey\'s Telegram message is a reply to
   expect(sent.at(-1)).toMatchObject({ replyTo: 1300, silent: false })
 })
 
-test('E4: a worker\'s topic and the reply go together', async () => {
+test('E4: sendBot receives the worker ID, label and topic with the reply to Joey', async () => {
   const tok = run(TG('1400'), 'joey', 555)
   await L.callLaneTool(tok, 'notify_joey', { outcome: 'normal', text: '收到，我來查。' })
-  expect(sent.at(-1)).toMatchObject({ replyTo: 1400, topic: 555 })
+  expect(sent.at(-1)).toMatchObject({ replyTo: 1400, topic: 555, laneId: tok.lane, label: `〔adam·工作線#${st.lanes[tok.lane]!.n}〕` })
 })
 
 test('E4: no reply_to for a run that Joey\'s message did not start: a peer, an alert, a follow-up, a Telegram event without a usable id, another chat', async () => {

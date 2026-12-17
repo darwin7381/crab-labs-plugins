@@ -13,6 +13,18 @@ function facts(state: 'busy' | 'idle' | 'waiting' = 'busy', detail = {}): Verdic
     history: { assistants: [], results: [], calls: [], bash: null }, menuSince: past, wallSince: past, noRunningSince: past, openTasks: 0 }
 }
 
+test('idle work includes open commitments through the next 30 minutes without publishing the promise', () => {
+  const f = facts('idle')
+  const due = (ms: number) => ({ id: 'cm-x', who: 'peer', what: 'private', due: iso(now + ms) })
+  const commitments = [due(1_800_001), { ...due(0), due: null }, { ...due(0), due: 'invalid' }]
+  f.observation.work = { commitments } as any
+  expect(watchVerdict(f, now)?.kind).toBe('idle')
+  commitments.push(due(1_800_000), due(-1), due(0))
+  expect(watchVerdict(f, now)).toMatchObject({ kind: 'idle_with_work', evidence: '閒 6 分；Task 0 件；佇列 0；承諾 3 件' })
+  f.observation.background = { agents: 0, shells: 1, monitors: 0, tasks: 0 }
+  expect(watchVerdict(f, now)?.kind).toBe('idle')
+})
+
 test('menu precedes the wall, which precedes repeated API errors; thresholds apply on their boundary', () => {
   const f = facts('waiting', { waitingFor: 'permission', walled: { until: iso(now) } })
   f.history.assistants = [1,2,3].map(i => ({ at: past + i, error: true, status: 'HTTP 429', wall: true }))
@@ -94,6 +106,24 @@ test('read the main transcript tail, including matching failed tool results whil
   const f = facts(); f.history = new WatchHistory().read(path, 'sid')
   expect(watchVerdict(f, now)?.evidence).toBe('Read ×3')
   expect(JSON.stringify(f.history)).not.toContain('private')
+})
+
+test('status counts change independently of the state, without copying row descriptions or queue previews', async () => {
+  const { withWatchCounts } = await import('./watch-verdict.ts')
+  const f = facts('idle'), writes: any[] = []
+  const status = new StatusFacts({ agent: 'me', sink: r => writes.push(r), now: () => now, heartbeatMs: 0 })
+  const send = () => status.update(withWatchCounts(f.view, f.observation, f.children))
+  f.observation.background = { agents: 23, shells: 4, monitors: 2, tasks: 6, agent_details: [{ description: 'private', last_activity_at: null }] }
+  f.observation.queue = { pending: 8, unread_by_member: 1, items: [{ at: iso(now), kind: 'peer', from: 'eve', preview: 'private' }] }
+  f.children!.running_jobs = 2
+  send(); send()
+  expect(writes).toHaveLength(1)
+  expect(writes[0].detail.counts).toEqual({ agents: 23, shells: 4, monitors: 2, tasks: 6, jobs: 2, pending: 8, unread_by_member: 1 })
+  f.observation.queue.pending = 0
+  send()
+  expect(writes[1].detail.counts.pending).toBe(0)
+  expect(JSON.stringify(writes)).not.toContain('private')
+  status.stop()
 })
 
 test('wire switch off preserves both legacy payloads byte for byte; switching on alone sends a changed status', () => {

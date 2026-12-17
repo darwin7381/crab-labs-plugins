@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { journalFiles, journalTail, rotateJournal } from './journal-files.ts'
 import { LaneHistory } from './lanes-history.ts'
+import { Journal } from './lanes-state.ts'
 import { queryLedger } from './lanes-digest.ts'
 
 const roots: string[] = []
@@ -52,6 +53,25 @@ test('an unfinished append waits for its newline and a replacement retracts obso
   } finally { h.close() }
 })
 
+test('an edited batch item in a rotated segment wins over more than a page of newer mentions', () => {
+  const root = dir(), path = join(root, 'ledger.jsonl'), h = new LaneHistory(root)
+  const id = 'item-82-v1', text = '完整內容'.repeat(400) + '末尾'
+  const row = (text: string, refs = {}) => JSON.stringify({ ts: '2026-12-10T00:00:00Z', kind: 'fyi', lane: 'router', text, refs }) + '\n'
+  try {
+    const original = row('old', { record: id, summary_item: id })
+    writeFileSync(path, original)
+    rotateJournal(path, 0, 1)
+    const newer = row(text, { settles: id, summary_item: id }) + row('mention ' + id).repeat(41)
+    writeFileSync(path, newer)
+    const q = { text: id }
+    const answer = queryLedger(h.sync('ledger').lookup(), q, Date.now())
+    expect(answer).toBe(queryLedger(original + newer, q, Date.now()))
+    expect(answer).toContain('符合 1 筆')
+    expect(answer).toContain(text)
+    expect(answer).not.toContain('mention')
+  } finally { h.close() }
+})
+
 function legacyIndex(path: string) {
   const db = new Database(path)
   db.exec(`CREATE TABLE src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT, bytes INTEGER DEFAULT 0,
@@ -69,10 +89,16 @@ test('the offset index leaves the legacy database intact and resolves settlement
   const fresh = row('done', { settles: 'r', result: '找到了' }) + row('close', { commitment_done: 'p' })
     + row('next', { from: 'main-tool', id: 'q' }, 'commitment')
   writeFileSync(path, old)
-  legacyIndex(legacyPath).close()
+  const legacy = legacyIndex(legacyPath)
+  const st = statSync(path)
+  legacy.query("INSERT INTO src(journal,ident,name,bytes,size,mtime) VALUES('ledger',?,'ledger.jsonl',?,?,?)")
+    .run(st.dev + ':' + st.ino, st.size, st.size, st.mtimeMs)
+  legacy.exec("INSERT INTO ledger(src,kind,text) VALUES(1,'action','obsolete')")
+  legacy.close()
   const before = readFileSync(legacyPath)
   const h = new LaneHistory(root)
   try {
+    expect(h.hasLedger()).toBe(false)
     h.sync('ledger')
     rotateJournal(path, 1, 1)
     writeFileSync(path, fresh)
@@ -90,35 +116,151 @@ test('the offset index leaves the legacy database intact and resolves settlement
   } finally { h.close() }
 })
 
-test.skipIf(!process.env.LANES_15953_DIR)('1.59.53 starts and reads both sides of a 1.59.54 append without rollback prep', () => {
-  const root = dir(), legacy = process.env.LANES_15953_DIR!
+test('take adds peer evidence to a warm 1.59.54 index without resetting ledger offsets', () => {
+  const root = dir(), path = join(dir(), 'state.jsonl'), index = join(root, 'journal-index.v2.sqlite')
+  const at = '2026-12-14T00:00:00.000Z', j = new Journal(path, () => Date.parse(at))
+  const claim = { item: '9', call: '42', claim: 'old', event: 'original' }
+  j.write('event', claim.event, 'open', { from: 'eve', btcc_msg_id: '88' })
+  j.write('main', 'g', 'in_turn', { pid: 12, peer_claims: [claim] })
+  writeFileSync(join(root, 'ledger.jsonl'), JSON.stringify({ ts: at, kind: 'fyi', text: '原件', refs: { summary_item: 'item-9' } }) + '\n')
+  new LaneHistory(root).sync('ledger').close()
+  // Recreate the offset-only schema. An unusual row id distinguishes reuse from a rebuild.
+  const old = new Database(index)
+  old.exec('DROP TABLE peer_change; DROP TABLE peer_cursor; UPDATE ledger SET id=87')
+  old.close()
+  const boot = new Journal(path)
+  expect(boot.load(true, root)).toBe(2)
+  new Journal(path, () => Date.parse(at) + 1).write('main', 'g', 'idle', { peer_claims: null })
+  const h = new LaneHistory(root)
+  try {
+    expect(Journal.peerTurn(path, at, '', root).lastMain?.peer_claims).toEqual([claim])
+    expect(queryLedger(h.sync('ledger').lookup(), { text: 'item-9' }, 0)).toContain('原件')
+    const db = new Database(index, { readonly: true })
+    try {
+      expect(db.query('SELECT id FROM ledger').all()).toEqual([{ id: 87 }])
+      expect(db.query('SELECT bytes FROM peer_cursor').all()).toEqual([{ bytes: statSync(path).size }])
+      expect(db.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' })
+      expect(db.query('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' })
+    } finally { db.close() }
+  } finally { h.close() }
+})
+
+test('a peer index failure after staging folds each line once and leaves retries pending', () => {
+  const root = dir(), path = join(dir(), 'state.jsonl'), j = new Journal(path)
+  j.write('main', 'g', 'idle', { pid: 1 })
+  j.write('msg', 'first', 'queued', { notif: { params: { content: '原文' } } })
+  j.write('event', 'first', 'open', { text: 'still open' })
+  j.write('msg', 'digest', 'done', { kind: 'digest', events: { first: 1 } })
+  // Cross a 16 MiB replay boundary before failing the optional peer projection.
+  const wake = JSON.stringify({ rec: 'wake', id: 'first', state: 'no_wake', reason: 'x'.repeat(32768) }) + '\n'
+  for (let i = 0; i < 512; i++) appendFileSync(path, wake)
+  const at = j.write('main', 'g', 'in_turn', { prompt_id: 'p', peer_claims: [] })!.ts
+  j.write('msg', 'first', 'done')
+  j.write('msg', 'digest', 'queued')
+  j.write('event', 'last', 'open', { from: 'eve' })
+  const db = LaneHistory.openIndex(root)
+  try {
+    db.exec(`CREATE TRIGGER stop_index BEFORE INSERT ON peer_change WHEN new.pos > 0
+      BEGIN SELECT RAISE(ABORT,'fixture failure'); END`)
+    const boot = new Journal(path), warnings: string[] = []
+    expect(boot.load(true, root, s => warnings.push(s))).toBe(512 + 8)
+    expect(boot.get('msg', 'first')?.notif.params.content).toBe('原文')
+    expect(boot.pending('msg').map(r => r.id)).toEqual(['digest'])
+    expect([...boot.unseenEvents()].map(r => r.id)).toEqual(['first', 'last'])
+    expect(warnings.join(' ')).toContain('fixture failure')
+    expect(boot.snapshot()).toEqual(j.snapshot())
+    expect(boot.lastMain?.version).toBe(2)
+    expect(() => Journal.peerTurn(path, at, '', root)).toThrow('fixture failure')
+    expect(db.query('SELECT * FROM peer_cursor').all()).toEqual([])
+    expect(db.query('SELECT * FROM peer_change').all()).toEqual([])
+    db.exec('DROP TRIGGER stop_index')
+    expect(Journal.peerTurn(path, at, '', root).lastMain?.prompt_id).toBe('p')
+  } finally { db.close() }
+})
+
+function checkDowngrade(legacy: string) {
+  const root = dir()
   writeFileSync(join(root, 'ledger.jsonl'), '{"ts":"2026-12-01","kind":"action","lane":"main","text":"before upgrade"}\n')
-  function boot(plugin: string, append = false) {
+  function boot(plugin: string, phase = 'restore') {
     const result = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
       import { appendFileSync } from 'node:fs'
       import { join } from 'node:path'
-      import { lanesInit, ledgerQueryTool } from './lanes.ts'
+      import assert from 'node:assert/strict'
+      import { lanesInit, ledgerQueryTool, __journal } from './lanes.ts'
       const dir = process.env.LANES_DIR
-      lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log() {} })
+      lanesInit({ role: 'tg', agent: 'desk', workspaceDir: dir, stateDir: join(dir, 'bot'), transcriptDir: dir, httpPort: 0, log() {} })
       console.log(ledgerQueryTool({ kind: 'action' }))
+      if (process.argv[1] === 'append') {
+        const j = __journal()
+        j.write('event', 'work', 'open', { text: 'original', owner: 'router', obligations: [] })
+        j.write('event', 'work', 'closed')
+        j.write('run', 'attempt', 'exited', { event: 'work', ev: { text: 'completed' } })
+        j.write('msg', 'summary', 'done', { kind: 'digest', events: { work: 2 } })
+      } else if (process.argv[1] === 'restore') {
+        const j = __journal()
+        assert.equal(j.get('event', 'work').text, 'original')
+        assert.equal(j.get('event', 'work').version, 2)
+        assert.equal(j.get('run', 'attempt').ev.text, 'completed')
+        assert.deepEqual(j.get('msg', 'summary').events, { work: 2 })
+      }
       // Leave the new line for the downgraded daemon to index at startup.
       if (process.argv[1] === 'append') appendFileSync(join(dir, 'ledger.jsonl'),
         JSON.stringify({ ts: '2026-12-02', kind: 'action', lane: 'main', text: 'after upgrade' }) + '\\n')
       process.exit(0)
-    `, append ? 'append' : 'read'], { cwd: plugin, env: { ...process.env, HOME: root, LANES_DIR: root,
+    `, phase], { cwd: plugin, env: { ...process.env, HOME: root, LANES_DIR: root,
       LANES_WAKE_DECIDE: '', LANES_JOURNAL_MAX_BYTES: '1048576', GENESIS_LOGOS_URL: '' } })
     expect(result.stderr.toString()).toBe('')
     expect(result.success).toBe(true)
     return result.stdout.toString()
   }
-  const original = boot(legacy)
+  const original = boot(legacy, 'read')
   expect(original).toContain('before upgrade')
-  expect(boot(import.meta.dir, true)).toBe(original)
+  expect(boot(import.meta.dir, 'append')).toBe(original)
+  // Populate the shared index before the old daemon opens it. A later
+  // release of the claim must not change ownership at submission time.
+  const state = join(root, 'bot', 'lanes', 'state.jsonl')
+  const j = new Journal(state, () => Date.parse('2026-12-01T00:00:00Z'))
+  const claim = { item: '9', call: '42', claim: 'original', event: 'request' }
+  const at = j.write('main', 'g', 'in_turn', { pid: 12, peer_claims: [claim] })!.ts
+  new Journal(state).load(true, root, message => { throw new Error(message) })
+  const index = join(root, 'journal-index.v2.sqlite')
+  const ino = statSync(index).ino
+  const db = new Database(index, { readonly: true })
+  try {
+    expect(db.query('SELECT bytes FROM peer_cursor').get()).toEqual({ bytes: statSync(state).size })
+  } finally { db.close() }
   const restored = boot(legacy)
   expect(restored).toContain('before upgrade')
   expect(restored).toContain('after upgrade')
+  new Journal(state, () => Date.parse(at) + 1).write('main', 'g', 'idle', { peer_claims: null })
   expect(boot(import.meta.dir)).toBe(restored)
-})
+  expect(Journal.peerTurn(state, at, '', root).lastMain?.peer_claims).toEqual([claim])
+  expect(statSync(index).ino).toBe(ino)
+  expect(readdirSync(root).filter(name => name.includes('.bad-'))).toEqual([])
+}
+
+for (const [version, checkout, watch] of [
+  ['1.59.53', process.env.LANES_15953_DIR, false],
+  ['1.59.54', process.env.LANES_15954_DIR, false],
+  ['1.59.55', process.env.LANES_15955_DIR, false],
+  ['1.59.56', process.env.LANES_15956_DIR, false],
+  ['1.59.57', process.env.LANES_15957_DIR, true],
+] as const) {
+  test.skipIf(!checkout)(`${version} reads completed work and both sides of a 1.59.58 ledger append on downgrade without rollback prep`, () => {
+    expect(JSON.parse(readFileSync(join(checkout!, 'package.json'), 'utf8')).version).toBe(version)
+    checkDowngrade(checkout!)
+  })
+  test.skipIf(!checkout)(`${version} preserves private watches, reminder revisions, bound peer ids and claim notes`, () => {
+    const root = dir()
+    // 1.59.57+ can deliver the saved watch directly. Earlier builds must leave it for the upgrade.
+    for (const phase of watch ? ['seed', 'upgrade'] : ['seed', 'old', 'upgrade']) {
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/lanes-downgrade.ts'), phase],
+        { cwd: phase === 'old' || (watch && phase === 'upgrade') ? checkout! : import.meta.dir, env: { ...process.env, HOME: root, LANES_DIR: root,
+          GENESIS_LANES: '1', LANES_INBOX_PORT: '', LANES_WAKE_DECIDE: '', GENESIS_LOGOS_URL: '' } })
+      expect(result.success, phase + ' ' + result.stderr.toString()).toBe(true)
+    }
+  })
+}
 
 test('two daemons bootstrap one offset index while a legacy reader holds its database', async () => {
   const root = dir(), old = join(root, 'journal-index.sqlite')
@@ -154,3 +296,15 @@ test('two daemons bootstrap one offset index while a legacy reader holds its dat
     } finally { check.close() }
   } finally { legacy.close() }
 })
+
+for (const mode of ['pull', 'take-pending', 'take-ack']) {
+  test.skipIf(!process.env.LANES_15956_DIR)(`1.59.56 receives the correction and owes Joey after downgrade (${mode})`, () => {
+    const root = dir()
+    for (const phase of ['seed', 'old']) {
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', join(import.meta.dir, 'test-fixtures/handoff-downgrade.ts'), phase, mode],
+        { cwd: phase === 'old' ? process.env.LANES_15956_DIR! : import.meta.dir, env: { ...process.env, HOME: root, LANES_DIR: root,
+          GENESIS_LANES: '1', LANES_INBOX_PORT: '0', LANES_TG_PORT: '0', LANES_WAKE_DECIDE: '', GENESIS_LOGOS_URL: '' } })
+      expect(result.success, phase + ' ' + result.stderr.toString()).toBe(true)
+    }
+  })
+}

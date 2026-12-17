@@ -12,9 +12,9 @@ import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import type { ChildrenView } from './children-view.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
-import { isObservationTime } from './onsen-agent-rows.ts'
+import { isObservationTime, type AgentActivity } from './onsen-agent-rows.ts'
 import { MAX_MINUTES, recentSteps, type Step, type Steps } from './watch-steps.ts'
-import { clean, compareMembers, idOK, memberId, memberView, problem, renderWatch, watchRow, type Snapshot, type UnknownName, type WatchMember, type WatchRow } from './watch-view.ts'
+import { clean, compareMembers, idOK, isKeptRow, memberId, memberView, problem, renderWatch, watchRow, type Snapshot, type UnknownName, type WatchMember, type WatchRow } from './watch-view.ts'
 import { orgNames } from './watch-names.ts'
 // Chiron #208625 (Joey TG chiron:3562): both are deferred tools; a session that does not see them fetches them first
 const DEFERRED = '（watch、chat_history 是延遲載入的工具：看不到就先用 ToolSearch 取它的名字。）'
@@ -38,6 +38,8 @@ export const WATCH_TOOL = {
 type Answer = { status: number; json: any } | null
 export type WatchTransport = (method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, timeoutMs?: number, cancel?: AbortSignal) => Promise<Answer>
 type Deps = { agent: string; request?: WatchTransport; children: () => ChildrenView | null; transcript: (target: string) => string | null;
+  sentRoutes?: (names?: string[]) => Promise<string[]>
+  kept?: () => AgentActivity[];
   localStatus: () => unknown; registry?: () => Record<string, { reports_to?: string }>; stateDir?: string; now?: () => number }
 const payload = (r: Answer) => r?.json?.data ?? r?.json
 export class WatchError extends Error { constructor(message: string, readonly status = 400) { super(message) } }
@@ -185,8 +187,11 @@ export class Watch {
       m.rows = children.children.map(r => watchRow(r,m.id,now))
       m.shells_scanning = !!children.shells_scanning
       m.shells_history_limited = !!children.shells_history_limited
-      m.running = children.running
+      // The child list can contain only jobs or shells even when the transcript
+      // is missing. Keep the screen count (or unknown) in that case.
+      if (!m.agents_reason) m.running = children.running
     }
+    if (this.d.kept) m.rows = [...m.rows.filter(r => !isKeptRow(r)), ...this.d.kept().map(r => watchRow(r, self, now))]
     return m
   }
   localMember() {
@@ -315,7 +320,9 @@ export class Watch {
         m.rows = own.rows
         if (own.sessions.length) { m.sessions = own.sessions; m.work = own.work }
         m.shells_scanning = own.shells_scanning; m.shells_history_limited = own.shells_history_limited
-        if (own.running !== null) m.running = own.running
+        if (own.running !== null || own.agents_reason) m.running = own.running
+        m.agents_reason = own.agents_reason
+        m.screen_reason = own.screen_reason
       }
       this.handles.assign(m.id,m.rows,this.now())
     }
@@ -378,6 +385,12 @@ export class Watch {
     }
     const out = renderWatch(s,{ now, detail: !!r.detail, mine: !!r.mine, unchanged, since: r.since, limit: r.limit ?? 40 })
     cursor.save(new Set(r.mine ? out.json.mine.map(row => 'mine/' + row.member) : out.json.members.map(m => m.id)))
+    if (this.d.sentRoutes && !r.minutes && !r.changed && !r.only && !r.since) {
+      const names = namesOf(r).length ? namesOf(r).map(n => resolve(n, s.roster).id ?? n) : undefined
+      const deliveries = await this.d.sentRoutes(names)
+      if (deliveries.length) return { code: s.unknown.length ? 3 : 0, json: { ...out.json, deliveries },
+        text: [out.text, '最近寄出的訊息', ...deliveries].join('\n') }
+    }
     return { ...out, code: s.unknown.length ? 3 : 0 }
   }
   async call(args: Record<string,unknown>, caller = 'cli', signal?: AbortSignal): Promise<string> {

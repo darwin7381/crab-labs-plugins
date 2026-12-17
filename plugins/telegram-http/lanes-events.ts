@@ -16,13 +16,18 @@
  * still open. The router (lanes.ts) picks the tier and format from class × obligation × outcome. One sweep acts on obligations past their due time.
  * closed = nothing is owed (open, requested, or a Joey line / peer answer handed to the main). One writer: the tg daemon. Every transition is a journal line (rec event).
  */
+import type { Handoff } from './lanes-attention.ts'
+import type { Selection } from './lanes-completed.ts'
 import type { Journal, Row } from './lanes-state.ts'
 
 export type EvClass = 'scheduled' | 'followup' | 'peer' | 'joey' | 'alert' | 'critical'
 export type ObKind = 'joey' | 'main' | 'peer' | 'receipt'
 export type Outcome = 'normal' | 'changed' | 'failed'
 export type ObState = 'open' | 'requested' | 'met' | 'handed' | 'dropped' | 'merged' | 'waived'
-export type Ob = { id: string; kind: ObKind; level: string; state: ObState; by?: string; owner?: string
+export type Ob = { attention?: Handoff; earlier?: string[]; id: string; kind: ObKind; level: string; state: ObState; by?: string; owner?: string
+  self?: import('./onsen-item-writes.ts').ItemWrite
+  local_reminder?: true
+  reminder_revision?: number
   /** WO-128: a hand-over that can wait (a decision card): the main's, but no M1 item and no due time until it is woken (`woke`: urgent | due); `card`: the
    *  hand-over is a decision card's (not listed in open-handoffs.md: the mailbox is the list) */
   defer?: boolean; woke?: 'urgent' | 'due' | 'batch'; woke_at?: string; card?: boolean      // WO-137 甲: `batch` = the batch wake's own obligation
@@ -46,7 +51,7 @@ export function matterKey(service: unknown, check: unknown): string | undefined 
   return n(service) ? `${n(service)}/${n(check)}` : undefined
 }
 export type Verdict = { ok: boolean; why?: string; ob?: Ob; raised?: boolean; event?: Row }
-export type HandOver = { handoff: string; by: string; what?: string; due_at?: number; cls?: string
+export type HandOver = { attention?: Handoff; handoff: string; by: string; what?: string; due_at?: number; cls?: string
   /** 002w (B, gap 9): the due time a peer's answer handed to the main gets (like an answer the router promised: the due sweep tells Joey once) */
   answer_due?: number
   /** 002y (X-3): the lane hands the peer's REQUEST itself to the main (handoff_main): the answer is the main's whatever the lane already sent. A reply of
@@ -68,18 +73,18 @@ export const owed = (o: Ob): boolean => owing(o) || (o.state === 'handed' && (o.
 
 export type EventsApi = ReturnType<typeof createEvents>
 /** `changed`: called after every write of an event record (lanes-golive: the open-handoffs file follows the main's obligations). Never throws into a write. */
-export function createEvents(J: Journal, changed?: () => void) {
+export function createEvents(J: Journal, changed?: () => void, promises?: (id: string, obs: Ob[], refs: import('./onsen-items.ts').ItemRef[] | undefined, previous?: Ob[]) => void) {
   let k = 0
   const obId = (kind: string): string => `${kind}-${Date.now().toString(36)}-${(++k).toString(36)}`
   const get = (id: string): Row | undefined => J.get('event', id)
   const obsOf = (e: Row | undefined): Ob[] => (e?.obligations ?? []).map((o: Ob) => ({ ...o }))
   /** a receipt obligation is one per scheduler run, whichever event carries it (met, or being delivered) */
-  const receiptMet = (run: string): Row | undefined => J.rows('event', e => (e.obligations ?? []).some((o: Ob) => o.kind === 'receipt' && o.run_id === run && (o.state === 'met' || o.state === 'requested')))[0]
+  const receiptMet = (run: string): Row | undefined => J.rows('event', e => (e.obligations ?? []).some((o: Ob) => o.kind === 'receipt' && o.run_id === run && (o.state === 'met' || o.state === 'requested')), 'receipts')[0]
 
   /** 002q (B08): the last Joey line met about a matter, in any event (a fold over the event records: no table of its own) */
   function lastOnMatter(subject: string): { e: Row; o: Ob } | undefined {
     let best: { e: Row; o: Ob } | undefined
-    for (const e of J.rows('event')) if (e.class !== 'joey') for (const o of (e.obligations ?? []) as Ob[])
+    for (const e of J.scan('event')) if (e.class !== 'joey') for (const o of (e.obligations ?? []) as Ob[])
       if (o.kind === 'joey' && o.state === 'met' && o.subject === subject && (!best || String(o.met_at ?? '') >= String(best.o.met_at ?? ''))) best = { e, o }
     return best
   }
@@ -87,6 +92,7 @@ export function createEvents(J: Journal, changed?: () => void) {
    *  closed at once. 002q: a Joey line handed to the main keeps its event open until the main's line meets it (002p closed it when the hand-over's
    *  M1 item was done, with the line still owed). */
   function write(e: Row | { id: string }, obs: Ob[], f: Record<string, unknown> = {}): Row {
+    promises?.(e.id, obs, (f.onsen_items ?? (e as Row).onsen_items) as import('./onsen-items.ts').ItemRef[] | undefined, (e as Row).obligations)
     const row = J.write('event', e.id, obs.some(owed) ? 'open' : 'closed', { obligations: obs, ...f })!
     try { changed?.() } catch {}
     return row
@@ -224,6 +230,7 @@ export function createEvents(J: Journal, changed?: () => void) {
     if (open) return open
     const ob: Ob = { id: h.handoff, kind: 'main', level: 'handed', state: 'open', by: h.by, owner: 'main', handoff: h.handoff, at: new Date().toISOString(),
       ...(h.what != null ? { what: h.what } : {}), ...(h.due_at != null ? { due_at: h.due_at } : {}), ...(h.cls ? { cls: h.cls } : {}),
+      ...(h.attention && { attention: h.attention }),
       ...(h.defer ? { defer: true } : {}), ...(h.card ? { card: true } : {}) }
     // 002y (X-3, 002w r1 B09): the peer's request handed over AFTER the lane's own reply met its answer left the main owing nothing and the peer never told
     // when the main would answer (the order of the two calls decided it). Handing the request over makes the answer owed again, as the main's: the
@@ -236,7 +243,10 @@ export function createEvents(J: Journal, changed?: () => void) {
       o.state = 'handed'; delete o.prev
       if (o.kind === 'peer' && o.level === 'answer' && h.answer_due != null && o.due_at == null) { o.due_at = h.answer_due; o.what ??= String(e.text ?? '').slice(0, 160) }   // 002w (B)
     }
-    if (e.peer_reply !== 'none' && !obs.some(o => o.kind === 'joey')) obs.push({ id: obId('joey'), kind: 'joey', level: 'line', state: 'handed', by: h.by })
+    // A peer waiver or the lane's own earlier line cannot satisfy the main's report after handoff_main.
+    if (h.request ? !obs.some(o => o.kind === 'joey' && o.state === 'handed')
+      : e.peer_reply !== 'none' && !obs.some(o => o.kind === 'joey'))
+      obs.push({ id: obId('joey'), kind: 'joey', level: 'line', state: 'handed', by: h.by })
     obs.push(ob)
     write(e, obs, { tool: h.by, refused: null })
     return ob
@@ -288,15 +298,20 @@ export function createEvents(J: Journal, changed?: () => void) {
   /** one more entry of a list field of the record (proposals, promised, main_sends) */
   function push(id: string, key: string, item: unknown, byMain = false): void { const e = get(id); if (e) write(e, obsOf(e), { [key]: [...((e[key] as unknown[]) ?? []), item], ...(byMain ? { main_seen: e.version + 1 } : {}) }) }
   /** obligations past their due time, not met, not acted on yet. A ring is Joey's, not the lane's: handing the event to the main does not take it away. */
-  function due(now: number): Array<{ e: Row; o: Ob }> {
+  function due(now: number, dueEarly?: (o: Ob) => boolean): Array<{ e: Row; o: Ob }> {
     const out: Array<{ e: Row; o: Ob }> = []
-    for (const e of J.rows('event', r => r.state === 'open')) for (const o of (e.obligations ?? []) as Ob[]) {
-      if (!(o.state === 'open' || (o.state === 'handed' && (o.ring || o.kind === 'peer'))) || o.due_at == null || now < o.due_at) continue   // 002w (B): a handed answer
+    for (const e of J.pending('event', r => r.state === 'open')) for (const o of (e.obligations ?? []) as Ob[]) {
+      if (!(o.state === 'open' || (o.state === 'handed' && (o.ring || o.kind === 'peer' || o.local_reminder)))) continue   // 002w (B): a handed answer
+      // A restored correction can retain its original handoff time without a fallback due_at.
+      if ((o.due_at == null || now < o.due_at) && !dueEarly?.(o)) continue
       if (o.ring ? o.rang : o.told) continue
       out.push({ e, o })
     }
     return out
   }
   return { open, get, obsOf, openObs, mainObs, openText, request, result, handOver, closeAccount, settleUnrun, set, add, note, push, due, receiptMet,
-    rows: (pred: (r: Row) => boolean = () => true) => J.rows('event', pred) }
+    // A general inspection includes pending work and a bounded tail. Use a
+    // selection for historical matches, including rows reopened after replay.
+    rows: (pred?: (r: Row) => boolean, selection: Selection | 'pending' = 'recent') =>
+      selection === 'pending' ? J.pending('event', pred) : J.rows('event', pred, selection) }
 }

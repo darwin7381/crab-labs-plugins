@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pinLine, statusView } from './agent.ts'
 import { carried, discover, plistEnv, readSettings, readToken, unitEnv } from './agents.ts'
+import { fleetConfigApplied } from '../fleet-config.ts'
 import { FakeOnsen, FakeTelegram, until } from './fakes.ts'
-import { sorryText, START_TEXT } from './inbound.ts'
+import { sorryText } from './inbound.ts'
 import { Drawer } from './outbound.ts'
 import { Bridge, configFromEnv, endpointRecord, takenOf } from './telegram-bridge.ts'
 import { gate, mayAct, readAccess } from './tg-access.ts'
@@ -48,9 +49,9 @@ beforeAll(() => {
   // as the Mac mini's really are (11-26 canary): an agent-inbox plist with TELEGRAM_STATE_DIR and no CHANNEL_INBOX_ONLY; its dir has no bot token
   put(join(home, 'Library', 'LaunchAgents', 'com.btai.agent-inbox.beta.plist'), plist('com.btai.agent-inbox.beta', { TELEGRAM_STATE_DIR: join(ws('beta'), '.agent-inbox-state'), LANES_AGENT: 'beta', AGENT_WORKSPACE_DIR: ws('beta') }))
   put(join(ws('beta'), '.agent-inbox-state', 'access.json'), { dmPolicy: 'allowlist', allowFrom: [], groups: {}, pending: {} })
-  // a roamer's daemon: its own bot, lent to sessions; not a member's
-  put(join(home, '.claude', 'channels', 'roamer-x', '.env'), 'TELEGRAM_BOT_TOKEN=7000000021:RRroamSECRETroamSECRETroam00\n')
-  put(join(home, 'Library', 'LaunchAgents', 'com.btai.telegram-daemon.roamer-x.plist'), plist('com.btai.telegram-daemon.roamer-x', { TELEGRAM_STATE_DIR: join(home, '.claude', 'channels', 'roamer-x') }))
+  // Installed roamer; its local daemon has to confirm it stopped polling before the bridge can carry it.
+  put(join(home, '.claude', 'channels', 'roamer-x', '.env'), 'ROAMER_MODE=1\nROAMER_BOT_NAME=roamer_x\nTELEGRAM_BOT_TOKEN=7000000021:RRroamSECRETroamSECRETroam00\n')
+  put(join(home, 'Library', 'LaunchAgents', 'com.btai.telegram-daemon.lab.plist'), plist('com.btai.telegram-daemon.lab', { TELEGRAM_HTTP_PORT: '19001', TELEGRAM_STATE_DIR: join(home, '.claude', 'channels', 'roamer-x') }))
   put(join(ws('moved'), '.cc-agent.json'), { name: 'claude-moved', enabled: false, channels: { telegram: { state_dir: sd('moved') } } })
   tg.addBot(TOK.alpha, 'alpha_bot'); tg.addBot(TOK.beta, 'beta_bot'); tg.addBot(TOK.codex, 'lab_test_bot')
   put(join(home, '.config', 'mesh', 'telegram-bridge-macmini.credential'), CRED.mac + '\n')
@@ -88,15 +89,34 @@ describe('which agents', () => {
     expect(readSettings({ CRAB_LABS_PLUGINS_ENV: settingsFile }).list).toEqual(new Set())
     expect(readSettings({ CRAB_LABS_PLUGINS_ENV: join(root, 'none') }).list).toEqual(new Set())
   })
+  test('a key fleet-config copied from the file into process.env at load is the file\'s, not the environment\'s: a later edit of the file counts (Mnemosyne #209950)', () => {
+    const K = 'ONSEN_BRIDGE_STATE_DIRS'
+    const had = process.env[K], hadFile = process.env.CRAB_LABS_PLUGINS_ENV
+    settings('ONSEN_BRIDGE=*\nONSEN_BRIDGE_STATE_DIRS=codex=/lab/state')
+    process.env[K] = 'codex=/lab/state'                 // what fleet-config.ts did when the bridge started
+    fleetConfigApplied.push(K)
+    process.env.CRAB_LABS_PLUGINS_ENV = settingsFile
+    try {
+      settings('ONSEN_BRIDGE=*\nONSEN_BRIDGE_STATE_DIRS=codex=/lab/state,kot-astra=/kot/state')   // the 17:42Z edit
+      expect([...readSettings(process.env, settingsFile).dirs].map(([m]) => m)).toEqual(['codex', 'kot-astra'])
+      // a value the bridge's own environment set still wins
+      expect([...readSettings({ ...process.env, [K]: 'codex=/own/state' }, settingsFile).dirs]).toEqual([['codex', '/own/state']])
+    } finally {
+      fleetConfigApplied.splice(fleetConfigApplied.indexOf(K), 1)
+      if (had === undefined) delete process.env[K]; else process.env[K] = had
+      if (hadFile === undefined) delete process.env.CRAB_LABS_PLUGINS_ENV; else process.env.CRAB_LABS_PLUGINS_ENV = hadFile
+    }
+  })
   test('discovery: the installed daemons (not agent-inbox, not a moved manifest); the map first; only the listed', () => {
     const d = discover(home, 'darwin')
-    expect([...d.found.keys()].sort()).toEqual(['alpha', 'beta'])
+    expect([...d.found.keys()].sort()).toEqual(['alpha', 'beta', 'roamer-x'])
+    expect(d.found.get('roamer-x')?.roamerPort).toBe(19001)
     expect(d.found.get('alpha')!.stateDir).toBe(sd('alpha'))
     const s = { list: new Set(['alpha', 'codex']), dirs: new Map([['codex', join(root, 'lab-state')], ['beta', '/elsewhere']]), errors: [] }
     const c = carried(s, d)
     expect([...c.keys()]).toEqual(['alpha', 'codex'])                 // beta mapped but not listed: not carried
     expect(c.get('codex')!.source).toBe('ONSEN_BRIDGE_STATE_DIRS')
-    expect([...carried({ ...s, list: '*' }, d).keys()]).toEqual(['alpha', 'beta', 'codex'])
+    expect([...carried({ ...s, list: '*' }, d).keys()]).toEqual(['alpha', 'beta', 'codex', 'roamer-x'])
     expect(carried({ ...s, list: '*' }, d).get('beta')!.stateDir).toBe('/elsewhere')   // the map wins over discovery
   })
   test('systemd units and drop-ins; two units for one member: neither', () => {
@@ -166,6 +186,18 @@ describe('drawing helpers', () => {
     expect(pinLine(main({ activity: 'idle', blockers: [{ reason: 'usage_limit', until: '2026-11-26T13:00:00Z' }] }), since, now)).toBe('🔴 撞上限，21:00 解除；每分鐘探測，通了自動放')
     expect(pinLine({ presence: 'offline', presence_reason: 'process_gone', sessions: [] }, since, now)).toMatch(/^⚫ 失連（\d\d:\d\d 起）：行程不在了$/)
     expect(statusView(main({ activity: 'stuck', turn: { started_at: '2026-11-26T11:40:00Z' } }), now)!.view.state).toBe('stuck')
+    // Joey TG 9386 (12-12): an idle main whose sub-agents or lanes are running is not drawn 閒置
+    const kids = { background: { agents: 2, agent_details: [{ description: '閘門移植', last_activity_at: '2026-11-26T11:59:00Z' }] } }
+    const t2 = new SinceTracker({ now: () => now })
+    expect(pinLine({ ...main({ activity: 'idle', blockers: [] }), ...kids }, t2, now)).toBe('🟡2️⃣ 子 agent 2 支在跑（20:00 起）· 子 agent：閘門移植（最後動作 19:59）')
+    const withLane = main({ activity: 'idle', blockers: [] }); withLane.sessions.push({ id: 'x.mail.1', kind: 'lane', activity: 'running' })
+    expect(pinLine(withLane, new SinceTracker({ now: () => now }), now)).toBe('🟡 分身 1 條在處理（20:00 起）')
+    expect(pinLine({ ...withLane, ...kids }, new SinceTracker({ now: () => now }), now)).toMatch(/^🟡2️⃣ 子 agent 2 支在跑、分身 1 條在處理（20:00 起）/)
+    // a walled main, a menu, a running main keep their own lines whatever runs beside them
+    expect(pinLine({ ...main({ activity: 'idle', blockers: [{ reason: 'usage_limit', until: '2026-11-26T13:00:00Z' }] }), ...kids }, new SinceTracker({ now: () => now }), now)).toMatch(/^🔴2️⃣ 撞上限/)
+    expect(pinLine({ ...main({ activity: 'paused', blockers: [{ reason: 'permission', menu_kind: 'permission' }] }), ...kids }, new SinceTracker({ now: () => now }), now)).toMatch(/^🟠2️⃣ 等你按/)
+    const idleLane = main({ activity: 'idle', blockers: [] }); idleLane.sessions.push({ id: 'x.reflex.1', kind: 'lane', activity: 'idle' })
+    expect(pinLine(idleLane, new SinceTracker({ now: () => now }), now)).toBe('🟢 閒置（19:50 起）')
   })
   test('a 409 names its member in any of its shapes', () => {
     expect(takenOf({ error: { code: 'endpoint_taken', message: '…', taken: [{ member: 'alpha', bridge: 'telegram-bridge-mbp' }] } }, ['alpha', 'beta'])).toEqual({ members: ['alpha'], holder: 'telegram-bridge-mbp' })   // Onsen 0.35.0
@@ -223,7 +255,7 @@ describe('the bridge, end to end against the fakes', () => {
   test('/start answered here; /status written as a command; a stranger gets a pairing code and nothing is written', async () => {
     const before = onsen.messages.length
     tg.text(TOK.alpha, JOEY, '/start')
-    await until(() => tg.sentTo(TOK.alpha, String(JOEY)).some(s => s.text === START_TEXT), 3000, '/start answer')
+    await until(() => tg.sentTo(TOK.alpha, String(JOEY)).some(s => s.text === '（系統）這個 bot 連到 Onsen 成員 Alpha 號。直接傳訊息，會送進它在 Onsen 的對話。'), 3000, '/start answer')
     const sid = tg.text(TOK.alpha, JOEY, '/status')
     await until(() => onsen.messages.some(m => m.client_msg_id === String(sid)), 3000, '/status written')
     expect(onsen.messages.find(m => m.client_msg_id === String(sid)).kind).toBe('command')
@@ -420,24 +452,24 @@ describe('the bridge, end to end against the fakes', () => {
     const t = TOK.alpha, chat = String(JOEY)
     const lines = () => tg.callsOf(t, 'sendMessage').filter(p => String(p.chat_id) === chat && String(p.text ?? '').startsWith('⚠️'))
     const r0 = tg.callsOf(t, 'setMessageReaction').length
-    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', state: 'blocked',
+    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', sent_at: new Date().toISOString(), state: 'blocked',
       blocked_by: 'usage_limit', retry_after: '2026-12-03T15:00:00Z' })
     await until(() => lines().length === 1, 3000, 'the ⚠️ line')
     const l = lines()[0]
-    expect(l.text).toBe('⚠️ 被額度上限擋下，通了自動重送（重置 12/3 23:00）')
+    expect(l.text).toBe('⚠️ 送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送（重置 12/3 23:00）')
     expect(l.disable_notification).toBe(true)
     expect(l.reply_parameters?.message_id).toBe(7001)
     expect(tg.callsOf(t, 'setMessageReaction').length).toBe(r0)
-    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', state: 'blocked',
+    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', sent_at: new Date().toISOString(), state: 'blocked',
       blocked_by: 'usage_limit', retry_after: null })
     await Bun.sleep(400)
     expect(lines().length).toBe(1)                    // one line per message
     const sent = tg.sentTo(t, chat).find(x => String(x.text ?? '').startsWith('⚠️'))!
     onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b1', client_msg_id: '7001', state: 'in_session' })
     await until(() => tg.callsOf(t, 'deleteMessage').some(p => Number(p.message_id) === sent.message_id), 3000, 'the line deleted')
-    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b2', client_msg_id: '7002', state: 'blocked', blocked_by: 'usage_limit' })
+    onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b2', client_msg_id: '7002', sent_at: new Date().toISOString(), state: 'blocked', blocked_by: 'usage_limit' })
     await until(() => lines().length === 2, 3000, 'a second message: its own line')
-    expect(lines()[1].text).toBe('⚠️ 被額度上限擋下，通了自動重送')
+    expect(lines()[1].text).toBe('⚠️ 送進去了，被額度上限拒絕，還沒被讀；它一重開或一能用就再送')
     const second = tg.sentTo(t, chat).filter(x => String(x.text ?? '').startsWith('⚠️'))[1]!
     tg.fail.set('deleteMessage', { code: 500, description: 'Internal Server Error', times: 1 })
     onsen.push({ type: 'receipt', member: 'alpha', conversation_id: 'cv', chat, message_id: 'b2', client_msg_id: '7002', state: 'turn_end' })

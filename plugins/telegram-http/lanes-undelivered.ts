@@ -14,18 +14,14 @@ export function laneRetryText(n: number, probeAt: number | undefined, now: numbe
 function rateLimitedRuns(journal: Journal, items: Row[]) {
   const wanted = new Set(items.map(item => item.event).filter(Boolean))
   const limited = new Map<string, Row>()
-  for (const run of journal.t.run.values()) {
+  for (const id of wanted) for (const run of journal.runsFor(id)) {
     // A coalesced event's own queue row was retired before the run carrying it reached the model.
     if (run.state === 'exited' && run.reason === 'merged') continue
-    const ids = [run.event, ...(run.extra ?? []).map((e: { id: string }) => e.id), ...(run.steered ?? []).map((e: { id: string }) => e.id)]
-    for (const id of ids) {
-      if (!wanted.has(id)) continue
-      const previous = limited.get(id)
-      const hitLimit = run.state === 'exited' && run.reason === 'wall:rate_limit'
-      const retry = run.state !== 'exited' && previous && previous.lane === run.lane
-      if (hitLimit || retry) limited.set(id, run)
-      else limited.delete(id)
-    }
+    const previous = limited.get(id)
+    const hitLimit = run.state === 'exited' && run.reason === 'wall:rate_limit'
+    const retry = run.state !== 'exited' && previous && previous.lane === run.lane
+    if (hitLimit || retry) limited.set(id, run)
+    else limited.delete(id)
   }
   return limited
 }

@@ -1,8 +1,8 @@
 // Universe 002y (X-4; 002x T8-R a-r3, u002x-T8-a-r3-20261121-064317 events.jsonl 150-163): the asked-restart notice listed every message still `bound` to
 // the cut turn, answered or not. Joey's 2013 was answered at t=1388.88 (msg 2014; its event's Joey line met, ref 2014), the /restart came at 1389.42,
 // and the notice (msg 2017) still told him 「重啟時它正在處理的 1 則訊息不會自動交給新的主線：昨天（2026-11-12）新進了幾張工單？。還要處理的話請再說一次」.
-// The notice lists only the cut messages whose Joey line is still owed; a cut message already answered is closed without that sentence. The rest of
-// the asked-restart design stays: the cut turn's items are done (asked_restart), never handed to the new main. The main is a `sleep` process; no model.
+// The notice lists only messages whose Joey line is still owed. A targeted reply goes to the new main for review,
+// while an unquoted answer needs no handoff. The main is a `sleep` process; no model.
 import { test, expect, afterAll } from 'bun:test'
 import { mkdtempSync, copyFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -64,13 +64,14 @@ test('002y X-4 (T8-R a-r3): the cut turn\'s message was answered just before the
   await restart(g2)
 })
 
-test('002y X-4: two messages cut, one answered: the notice names only the one still owed and meets its Joey line; the answered one is closed without it', async () => {
+test('002y X-4: two messages cut, one answered: the notice names only the one still owed and meets its Joey line; the targeted reply stays in one owed handoff until handoff_done', async () => {
   const g = await startMain()
-  const a = await joey('mock-api 現在 health 怎樣？'), b = await joey('上週的事故報告寄給平台組了嗎？')
+  const original = 'mock-api 現在 health 怎樣？', reply = '健康檢查回傳 200'
+  const a = await joey(original), b = await joey('上週的事故報告寄給平台組了嗎？')
   const p = `p-x4-${nj}`
   await hook(g, 'UserPromptSubmit', { prompt_id: p, dids: [a.item, b.item] })
   expect(M().items(r => r.prompt_id === p).map(r => r.id).sort()).toEqual([a.item, b.item].sort())
-  L.mainReplied(null, 2031, a.mid)                                                             // the main answered a (quoting it); b is still owed
+  L.mainReplied(null, 2031, a.mid, reply, '1')                                                             // the main answered a (quoting it); b is still owed
   expect(joeyLine(a.ev).state).toBe('met'); expect(joeyLine(b.ev).state).toBe('handed')
   const k = sent.length
   await restart(g)
@@ -82,5 +83,19 @@ test('002y X-4: two messages cut, one answered: the notice names only the one st
   expect(L.__events().get(b.ev)!.router_sends).toEqual([expect.objectContaining({ rule: 'asked-restart' })])
   expect(L.__events().get(a.ev)!.router_sends ?? []).toEqual([])
   expect(joeyLine(a.ev)).toMatchObject({ state: 'met', by: 'main', ref: '2031' })
-  for (const x of [a, b]) expect(M().items(r => r.id === x.item)[0]).toMatchObject({ state: 'done', reason: 'asked_restart' })
+  const J = L.__journal()
+  expect(J.get('msg', b.item)).toMatchObject({ state: 'done', reason: 'asked_restart' })
+
+  const g2 = await startMain()
+  const batches = M().items(r => r.kind === 'handoff' && r.state !== 'done')
+  expect(batches).toHaveLength(1)
+  const batch = batches[0]!
+  expect(batch.review_ids).toEqual([a.item])
+  expect(batch.notif.params.content).toContain(original)
+  expect(batch.notif.params.content).toContain(reply)
+  expect(L.__events().get(batch.event)?.state).toBe('open')
+  expect(J.get('msg', a.item)).toMatchObject({ state: 'grouped', reason: 'reply_review', review: batch.event })
+  await L.callMainTool('handoff_done', { id: batch.event }, g2.mcp)
+  expect(J.get('msg', a.item)).toMatchObject({ state: 'done', reason: 'handoff_done' })
+  await restart(g2)
 })

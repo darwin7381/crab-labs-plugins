@@ -3,7 +3,9 @@ import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import type { InboxItem } from './onsen-items.ts'
 import { laneHistory } from './lanes-history.ts'
+import { SentRoutes } from './onsen-routes.ts'
 import { linesBack } from './transcript-lines.ts'
+import { mailTiming, type BodyDeadline, type MailClock } from './mail-deadline.ts'
 
 export const MESSAGE_TOOL = {
   name: 'message', description: '依編號讀一則 agent 通話、信件或交接的全文。可用 mesh 37042、#206874、mail-206874、btcc_msg_id 或交接編號。超過六萬字的下一頁用 part。',
@@ -15,7 +17,7 @@ export const MESSAGE_TOOL = {
 
 type Line = 'call' | 'mail' | 'handoff'
 type Ref = { number: string; line?: Line }
-type Message = { number: string; from: string; to: string; line: Line; at: string; text: string }
+type Message = { number: string; from: string; to: string; line: Line; at: string; text: string; body_deadline?: BodyDeadline }
 type Answer = { status: number; json: any } | null
 const DENIED = '你不是這一則的寄件人、收件人或他們的主管，讀不到全文。'
 const PAGE = 60_000
@@ -36,7 +38,8 @@ function show(m: Message, part: number, arg: unknown): string {
   const end = part * PAGE, rest = chars.length - end
   const label = m.line === 'call' ? 'mesh ' + m.number : m.line === 'mail' ? '#' + m.number : m.number
   const header = [`${m.from} → ${m.to}`, m.line, m.at || '時間不詳', label].map(v => v.replace(/[\r\n]+/g, ' ')).join('｜')
-  return header + '\n' + chars.slice(end - PAGE, end).join('') +
+  const due = m.body_deadline
+  return header + (due ? `｜內文期限「${due.phrase}」→ ${due.at}` : '') + '\n' + chars.slice(end - PAGE, end).join('') +
     (rest > 0 ? `\n…（還有 ${rest} 字，續讀：message(${JSON.stringify(arg)}, part=${part + 1})）` : '')
 }
 
@@ -64,24 +67,33 @@ function fullResponse(row: any, ref: Ref): Message | null {
   const text = row.text ?? row.body?.text ?? row.body
   const from = row.from ?? row.sender ?? row.from_agent, to = row.to ?? row.recipient ?? row.to_agent
   if (id?.number !== ref.number || id.line && id.line !== rail || typeof text !== 'string' || typeof from !== 'string' || typeof to !== 'string') return null
-  return { number: ref.number, line: rail, from, to, at: String(row.at ?? row.sent_at ?? row.created_at ?? row.time ?? row.ts ?? ''), text }
+  const at = String(row.at ?? row.sent_at ?? row.created_at ?? row.time ?? row.ts ?? '')
+  const body_deadline = rail !== 'mail' ? undefined : 'body_deadline' in row ? row.body_deadline
+    : mailTiming({ ...row, body: text, sent_at: at }, Date.parse(at)).body_deadline
+  return { number: ref.number, line: rail, from, to, at, text, body_deadline }
 }
 
 export class MessageTool {
+  readonly routes?: SentRoutes
   constructor(private agent: string, private lanesDir: string, private inboxDir: string, private stateDir: string,
-    private request?: (path: string) => Promise<Answer>) {}
+    private request?: (path: string) => Promise<Answer>) {
+    if (request) this.routes = new SentRoutes(agent, join(inboxDir, 'full-messages', 'sent.json'), request)
+  }
 
   private file(line: Line, number: string): string { return join(this.inboxDir, 'full-messages', line + '-' + number + '.json') }
 
   // The old outbound ledger preserves 200/300 characters and the inbox drops acknowledged items.
   // Keep an addressed copy at the point where the daemon still has the original body.
-  remember(line: 'call' | 'mail', id: unknown, from: unknown, to: unknown, text: unknown, at?: string): void {
+  remember(line: 'call' | 'mail', id: unknown, from: unknown, to: unknown, text: unknown, at?: string, clock?: MailClock): void {
     const number = digits(id)
     if (!number || typeof from !== 'string' || !from || typeof to !== 'string' || !to || typeof text !== 'string' ||
         (from !== this.agent && to !== this.agent)) return
     try {
       mkdirSync(join(this.inboxDir, 'full-messages'), { recursive: true, mode: 0o700 })
-      writeJsonAtomic(this.file(line, number), { number, line, from, to, at: at ?? new Date().toISOString(), text })
+      at ??= new Date().toISOString()
+      const body_deadline = line === 'mail' ? mailTiming({ ...clock, body: text, sent_at: at }, Date.now()).body_deadline : undefined
+      writeJsonAtomic(this.file(line, number), { number, line, from, to, at, text, ...(line === 'mail' ? { body_deadline: body_deadline ?? null } : {}) })
+      if (from === this.agent) this.routes?.remember({ line, number, to })
     } catch { /* delivery can proceed on a read-only or full disk */ }
   }
 
@@ -90,28 +102,34 @@ export class MessageTool {
     if (mailId != null || body.ring || body.item_kind && !['peer_mail', 'peer_call'].includes(body.item_kind)) return
     const mail = body.item_kind === 'peer_mail' || body.line === 'mail'
     const id = (mail ? body.mail_id ?? body.refs?.mail_id : null) ?? minted ?? body.msg_id ?? body.refs?.btcc_msg_id
-    this.remember(mail ? 'mail' : 'call', id, from, this.agent, mail && typeof body.body === 'string' ? body.body : body.text, body.sent_at)
+    this.remember(mail ? 'mail' : 'call', id, from, this.agent, mail && typeof body.body === 'string' ? body.body : body.text, body.sent_at ?? body.created_at, body)
   }
 
   item(row: InboxItem, kind: unknown): void {
-    if (row.kind === 'mail') this.remember('mail', row.mail_id, row.from, row.member, row.payload.body ?? row.payload.text, row.payload.sent_at)
+    if (row.kind === 'mail') this.remember('mail', row.mail_id, row.from, row.member, row.payload.body ?? row.payload.text, row.payload.sent_at ?? row.payload.created_at ?? row.created_at ?? row.updated_at, row.payload)
     else if (row.kind === 'call' || row.kind === 'message' && kind === 'agent') {
       const id = row.refs.find(r => r.kind === 'btcc_msg_id')?.value ?? row.payload.msg_id
       this.remember('call', id, row.from, row.member, row.payload.text, row.payload.sent_at)
     }
   }
 
-  mail(method: string, path: string, body: any, result: Answer): void {
+  mail(method: string, path: string, body: any, result: Answer): string | undefined {
     if (result?.status !== 200) return
     const r = result.json
     const mail = /^\/api\/mesh\/mail\/([1-9]\d*)(?:\?.*)?$/.exec(path)
     if (method === 'GET' && mail && digits(r?.id) === mail[1]) {
-      this.remember('mail', mail[1], r.from, r.to ?? this.agent, r.body, r.sent_at ?? r.created_at)
+      // Legacy GET /mail/:id has only "waited". A later open must not restart a relative deadline.
+      const copy = readJson(this.file('mail', mail[1]!))
+      const at = r.sent_at ?? r.created_at ?? (copy?.from === r.from && copy?.to === (r.to ?? this.agent) ? copy?.at : null) ?? new Date().toISOString()
+      this.remember('mail', mail[1], r.from, r.to ?? this.agent, r.body, at, r)
+      return at
     } else if (method === 'POST' && (r?.stored || r?.delivered)) {
       const reply = /^\/api\/mesh\/mail\/([1-9]\d*)\/reply$/.exec(path)
       if (path !== '/api/mesh/mail/send' && !reply) return
       const to = body?.to ?? r.to ?? (reply ? readJson(this.file('mail', reply[1]!))?.from : null)
-      this.remember('mail', r.id, this.agent, to, body?.body)
+      const at = r.sent_at ?? r.created_at ?? new Date().toISOString()
+      this.remember('mail', r.id, this.agent, to, body?.body, at, { sender_tz: process.env.LANES_TZ || 'Asia/Taipei' })
+      return at
     }
   }
 
@@ -145,7 +163,7 @@ export class MessageTool {
       if (it?.unverified || !['peer_call', 'peer_mail'].includes(it?.kind)) continue
       const p = it.payload
       add({ number: (it.kind === 'peer_mail' ? p?.mail_id ?? it.refs?.mail_id : null) ?? p?.msg_id ?? it.refs?.btcc_msg_id,
-        line: it.kind, from: it.sender, to: this.agent, at: it.at, text: it.kind === 'peer_mail' && typeof p?.body === 'string' ? p.body : p?.text })
+        line: it.kind, from: it.sender, to: this.agent, at: p?.sent_at ?? it.at, sender_tz: p?.sender_tz, text: it.kind === 'peer_mail' && typeof p?.body === 'string' ? p.body : p?.text })
     }
     // Pre-upgrade run records carry the event before display formatting. M1 also keeps the peer notification.
     for (const r of matchingRows(join(this.stateDir, 'lanes', 'state.jsonl'), ref.number)) {
@@ -173,12 +191,18 @@ export class MessageTool {
     return [...hits.values()]
   }
 
+  private async display(m: Message, part: number, id: unknown): Promise<string> {
+    const note = m.from === this.agent && m.line !== 'handoff' && part === 1
+      ? await this.routes?.lookup({ line: m.line, number: m.number, to: m.to }) : undefined
+    return (note ? note + '\n' : '') + show(m, part, id)
+  }
+
   async call(args: Record<string, unknown>): Promise<string> {
     const ref = reference(args.id), part = args.part === undefined ? 1 : args.part
     if (!ref) return '請提供完整的訊息編號，例如 mesh 37042、#206874 或交接編號。'
     if (typeof part !== 'number' || !Number.isSafeInteger(part) || part < 1) return 'part 要填從 1 開始的整數。'
     const hits = this.local(ref)
-    if (hits.length === 1) return show(hits[0]!, part, args.id)
+    if (hits.length === 1) return this.display(hits[0]!, part, args.id)
     if (hits.length > 1) return `通話和信件都有編號 ${ref.number}，請指定 mesh ${ref.number} 或 mail-${ref.number}。`
     const missing = `查無訊息 ${String(args.id)}。`
     if (ref.line === 'handoff') return missing
@@ -194,6 +218,6 @@ export class MessageTool {
     if (r.status !== 200) return `Onsen 暫時無法提供訊息全文（HTTP ${r.status}）。`
     const data = r.json?.data ?? r.json
     const m = fullResponse(data?.message ?? data, ref)
-    return m ? show(m, part, args.id) : missing
+    return m ? this.display(m, part, args.id) : missing
   }
 }

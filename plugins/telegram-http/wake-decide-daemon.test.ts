@@ -132,6 +132,12 @@ test('every source: one wake row each, decided_by new (rule wake:<id>) with the 
   }
   expect(row('on', 'mesh-ring-1')[0].source_kind).toBe('mail_ring')
   expect(row('off', 'mesh-901')[0].rule).toBe('default')
+  // The fixture never connects to lane MCP on these runs. After the retry the
+  // unopened mailbox owes nothing, while the peer still needs an answer.
+  const exits = (id: string) => rows('on').filter(r => r.refs?.event_id === id && r.source_kind === 'lane_exit')
+  expect(await until(() => exits('mesh-ring-1').length > 0 && exits('mesh-501').length > 0, 10000)).toBe(true)
+  expect(exits('mesh-ring-1')).toMatchObject([{ rule: 'wake:hand-silent/exit-none', target: 'none', decided_by: 'new' }])
+  expect(exits('mesh-501')).toMatchObject([{ rule: 'wake:hand/exit-failed', target: 'held:offline', decided_by: 'new' }])
   expect(on.log()).not.toContain(CRED_ON)
 }, 120000)
 

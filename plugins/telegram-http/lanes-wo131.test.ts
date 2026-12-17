@@ -91,8 +91,10 @@ const reminder = () => { const text = '讀信箱（3 封未讀，最舊的等了
     notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } } as any }
 type Run = { id: string; lane: string; tok: any; prompt: string; argv: string[] }
 async function runOf(lane: string, before: number, id: string): Promise<Run> {
-  expect(await until(() => !!L.__runTok(lane) && L.__runTok(lane)!.evId === id && runsOf().length > before)).toBe(true)
-  const r = runsOf().filter(x => x.lane === lane).at(-1)
+  // A rotated lane already has a token while its child is still starting. Older lanes share this file.
+  const run = () => runsOf().slice(before).find(x => x.lane === lane)
+  expect(await until(() => L.__runTok(lane)?.evId === id && !!run())).toBe(true)
+  const r = run()
   return { id, lane, tok: L.__runTok(lane)!, argv: r.argv, prompt: r.argv[r.argv.indexOf('-p') + 1] }
 }
 async function start(ev: any): Promise<Run> {

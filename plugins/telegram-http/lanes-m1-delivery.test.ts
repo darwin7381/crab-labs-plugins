@@ -208,7 +208,7 @@ test('information never travels alone: a digest with nothing owed to the main is
   expect(offers.length).toBe(k)                                                         // an idle main is never woken for a digest
   const id = await joey('今天怎樣？')
   const o = offers.at(-1)!.notif
-  expect(o.params.content).toContain('〔車道摘要'); expect(o.params.content).toContain('mock-api p95'); expect(o.params.content).toContain('只附這一次')
+  expect(o.params.content).toMatch(/〔車道摘要｜交接喚醒主線 本小時 \d+ 次，近 10 分鐘 \d+ 次｜/); expect(o.params.content).toContain('mock-api p95'); expect(o.params.content).toContain('只附這一次')
   expect(o.params.content.endsWith('今天怎樣？')).toBe(true)
   const [first, dg] = String(o.params.meta.did).split(',')
   expect(first).toBe(id); expect(M().items(r => r.id === dg)[0].kind).toBe('digest')
@@ -229,7 +229,7 @@ test('inv A(3): a hand-over is an item: taken in and not finished (gen ended) le
   const tok = { runId: 'adam.reflex.7.r1', lane: 'adam.reflex.7', evId: 'ev-h7', closers: [], critical: false, trigger: 'peer', cls: 'peer' } as any
   L.__events().open('ev-h7', { class: 'peer', owner: 'adam.reflex.7', lane: 'adam.reflex.7', from: 'eve', text: 'Eve 要主線答應週五交報告', obligations: [] })   // the router recorded it (PL1)
   const g = await startMain()
-  await L.callLaneTool(tok, 'handoff_main', { text: 'Eve 要主線答應週五交報告' })
+  await L.callLaneTool(tok, 'handoff_main', { urgency: 'now', text: 'Eve 要主線答應週五交報告' })
   const ob = () => (L.__events().get('ev-h7')!.obligations as any[]).find(o => o.kind === 'main')
   const item = M().items(r => r.kind === 'handoff' && r.handoff === ob().handoff)[0]
   expect(item.state).toBe('offered')
@@ -248,7 +248,7 @@ const handover = (n: number, text: string) => {
   const st = L.__lanesState(), id = `adam.reflex.${n}`
   st.lanes[id] = { id, kind: 'reflex', n, session_id: 's', thread: `adam#t-h${n}`, status: 'running', created: '', last: '', transcript: '/x', runs: 0, tokens_in: 0, tokens_out: 0 } as any
   L.__events().open(`ev-h${n}`, { class: 'peer', owner: id, lane: id, from: 'eve', text, obligations: [] })   // the router recorded it (PL1)
-  return L.callLaneTool({ runId: `${id}.r1`, lane: id, evId: `ev-h${n}`, closers: [], critical: false, trigger: 'peer', cls: 'peer' } as any, 'handoff_main', { text })
+  return L.callLaneTool({ runId: `${id}.r1`, lane: id, evId: `ev-h${n}`, closers: [], critical: false, trigger: 'peer', cls: 'peer' } as any, 'handoff_main', { urgency: 'now', text })
 }
 test('another Stop hook blocks the turn: a final Stop, then PreToolUse of the same prompt binds its item again (turn_continued); a StopFailure then queues it again, never done; the hand-over it met is open again. WO-201: the model had answered it, so it is held as an interrupted turn\'s and rides the next delivery', async () => {
   const g = await startMain()
@@ -258,8 +258,9 @@ test('another Stop hook blocks the turn: a final Stop, then PreToolUse of the sa
   expect(state(id)).toBe('offered')
   const p = P()
   await hook(g, 'UserPromptSubmit', { prompt_id: p, dids: [id] })
-  expect((await hook(g, 'Stop', { prompt_id: p })).block).toContain('eve「Eve 要主線確認週五的報告」')   // 002q: the hand-over's Joey line is owed: held once
-  expect((await hook(g, 'Stop', { prompt_id: p })).block).toBeUndefined()                   // ours holds nothing more
+  expect((await hook(g, 'Stop', { prompt_id: p })).block).toContain('eve「Eve 要主線確認週五的報告」')
+  L.mainReplied(null, 811)
+  expect((await hook(g, 'Stop', { prompt_id: p })).block).toBeUndefined()
   await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
   expect(state(id)).toBe('done'); expect(ob().state).toBe('met'); expect(M().mainPhase()).toBe('idle')
   await hook(g, 'PreToolUse', { prompt_id: p, tool_name: 'mcp__plugin_telegram-http_telegram-http__reply' })   // the other hook blocked: the turn goes on
@@ -341,6 +342,45 @@ test('another Stop hook blocks the turn: the continued turn ends done exactly on
   await hook(g, 'Stop', { prompt_id: p2, phase: 'final' })
   expect(state(b)).toBe('done')
   await kill(g)
+})
+
+test('a standing digest rides once per turn, including the initial offer, without swallowing new batches', async () => {
+  const g = await startMain()
+  const p = P()
+  let title = '第一批'
+  L.__setMailWaiting(async () => ({ ok: true, items: [{ id: 773, title }] }))
+  const E = L.__events()
+  E.open('digest-once', { class: 'joey', owner: 'adam.worker.1', text: '記住', obligations: [] })
+  E.push('digest-once', 'proposals', { id: 'mp-once', text: '週二', joey: true, at: new Date().toISOString(), lane: 'adam.worker.1' })
+  try {
+    const offer = async (text: string) => {
+      const id = await joey(text)
+      for (let i = 0; i < 100 && state(id) !== 'offered'; i++) await sleep(10)
+      expect(state(id)).toBe('offered')
+    }
+    await offer('第一則')
+    const o = offers.at(-1)!.notif.params
+    expect(o.content).toContain('第一批')
+    expect(o.content).toContain('mp-once')
+    await hook(g, 'UserPromptSubmit', { prompt_id: p, dids: [o.meta.did] })
+    const more = async () => {
+      await joey('追加')
+      return (await hook(g, 'PostToolUse', { prompt_id: p, tool_name: 'Read' })).additionalContext!
+    }
+    expect(await more()).not.toContain('〔車道摘要｜')
+    title = '更新的決定卡'
+    const fresh = await more()
+    expect(fresh).toContain(title)
+    expect(fresh).not.toContain('mp-once')
+    expect(await more()).not.toContain('〔車道摘要｜')
+    await hook(g, 'Stop', { prompt_id: p, phase: 'final' })
+    await offer('下一輪')
+    expect(offers.at(-1)!.notif.params.content).toContain('mp-once')
+    expect(offers.at(-1)!.notif.params.content).toContain(title)
+    const n = P()
+    await hook(g, 'UserPromptSubmit', { prompt_id: n, dids: [offers.at(-1)!.notif.params.meta.did] })
+    await hook(g, 'Stop', { prompt_id: n, phase: 'final' })
+  } finally { L.__setMailWaiting(null); await kill(g) }
 })
 
 test('a daemon restart folds the journal: a queued item is offered once, an item already offered is not offered again', async () => {

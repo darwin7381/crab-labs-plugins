@@ -227,7 +227,7 @@ test('#11023-2, replay of ho-f69139 (11-23 15:27:57Z): the main took the item at
   const k = sent.length
   const r = await start(mk('fleet-watchdog', '讀信箱（3 封未讀，最舊的等了 41 分鐘）：先用 mailbox_list', { meta: { no_reply: 'true' }, no_reply: true, wake: 'mail', line: 'mail' }))
   await call(r, 'mailbox_open', { id: 10857 })
-  expect(await call(r, 'handoff_main', { text: '讀信三封，都不用回、都未勾，主線處理完自己勾。#10857 board WO-124（epeius 做完，等驗收）' })).toContain('handed to the main')
+  expect(await call(r, 'handoff_main', { urgency: 'now', text: '讀信三封，都不用回、都未勾，主線處理完自己勾。#10857 board WO-124（epeius 做完，等驗收）' })).toContain('handed to the main')
   const ho = ob(r.id, 'main')
   expect(await until(() => M().items(x => x.event === r.id && x.kind === 'handoff').at(-1)?.state === 'offered')).toBe(true)   // offered to the idle main (15:27:57.191Z)
   L.dueTick(ho.due_at + 1)
@@ -255,7 +255,7 @@ test('#11023-2, replay of ho-1d6dd1 (11-24 00:48:28Z): the main replied at +257 
   const k = sent.length
   const r = await start(mk('fleet-watchdog', '讀信箱（2 封未讀，最舊的等了 48 分鐘）：先用 mailbox_list', { meta: { no_reply: 'true' }, no_reply: true, wake: 'mail', line: 'mail' }))
   await call(r, 'mailbox_open', { id: 11005 })
-  expect(await call(r, 'handoff_main', { text: '讀信兩封，都是 board 工單通知（不用回）。#11005 WO-126（epeius 做完 in_review）' })).toContain('handed to the main')
+  expect(await call(r, 'handoff_main', { urgency: 'now', text: '讀信兩封，都是 board 工單通知（不用回）。#11005 WO-126（epeius 做完 in_review）' })).toContain('handed to the main')
   await end(r)
   const ho = ob(r.id, 'main'), pr = 'p-1df7a994'
   await takes(m, r.id, pr)
@@ -272,7 +272,7 @@ test('#11023-2, WO-201 (point 5): the item leaves the main\'s hands unanswered (
   const m = await mainUp()
   const k = sent.length
   const r = await start(mk('eve', '能不能把 api-gw 的 timeout 改成 30 秒？', { line: 'call' }))
-  expect(await call(r, 'handoff_main', { text: 'Eve 要改 api-gw timeout，要主線決定' })).toContain('handed to the main')
+  expect(await call(r, 'handoff_main', { urgency: 'now', text: 'Eve 要改 api-gw timeout，要主線決定' })).toContain('handed to the main')
   await end(r)
   const ho = ob(r.id, 'main')
   await takes(m, r.id, 'p-gone')

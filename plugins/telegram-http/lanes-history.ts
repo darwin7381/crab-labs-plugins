@@ -26,12 +26,21 @@ export class LaneHistory {
   private db: Database
   private live = new Map<JournalName, FileMark>()
   constructor(readonly dir: string) {
-    // Both daemons can be first. Create the entire schema under one writer
-    // lock and let sync() populate it from JSONL, without touching v1.
-    this.db = openLaneIndex(join(dir, journalIndexName), db => {
+    this.db = LaneHistory.openIndex(dir)
+  }
+  // The Telegram and inbox daemons can each reach the index first. Add
+  // take's tables atomically alongside the 1.59.54 offsets, leaving both
+  // 1.59.53's full-text database and any legacy peer index untouched.
+  static openIndex(dir: string): Database {
+    return openLaneIndex(join(dir, journalIndexName), db => {
       db.transaction(() => db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
+      CREATE TABLE IF NOT EXISTS peer_cursor(file TEXT, bytes INTEGER, mtime REAL, tail TEXT, invalid INTEGER);
+      CREATE TABLE IF NOT EXISTS peer_change(rec TEXT, id TEXT, field TEXT, pos INTEGER, ts TEXT, value TEXT,
+        PRIMARY KEY(rec,id,field,pos)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS peer_registration ON peer_change(pos) WHERE field='pid';
+      CREATE INDEX IF NOT EXISTS peer_binding ON peer_change(value,id) WHERE rec='msg' AND field='gen';
       CREATE TABLE IF NOT EXISTS life(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, kind TEXT, ts TEXT, fresh INTEGER);
       CREATE INDEX IF NOT EXISTS life_lane ON life(lane,kind);
       CREATE TABLE IF NOT EXISTS route(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, rule TEXT, sender TEXT);
@@ -57,6 +66,22 @@ export class LaneHistory {
   }
   hasLedger() { return !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
   close() { this.db.close() }
+
+  // A restored workspace may come with a populated index for entirely
+  // different inodes. Count missing bytes across segments, even on upgrade.
+  needsBootstrap() {
+    let bytes = 0
+    for (const name of journalNames) for (const path of journalFiles(join(this.dir, name + '.jsonl'))) {
+      const st = stat(path)
+      if (!st) continue
+      const saved = this.db.query<Source, [string, string]>('SELECT * FROM src WHERE journal=? AND ident=?')
+        .get(name, st.dev + ':' + st.ino)
+      if (saved && st.size === saved.size && st.mtimeMs === saved.mtime) continue
+      bytes += saved && st.size > saved.size ? st.size - saved.bytes : st.size
+      if (bytes >= 8 * 1024 * 1024) return true
+    }
+    return false
+  }
 
   private record(name: JournalName, src: number, text: string, start: number, bytes: number) {
     if (name === 'ledger') {
@@ -125,6 +150,7 @@ export class LaneHistory {
   private *rows(sql: string, args: (string | number)[]): Generator<LedgerRec> {
     const stmt = this.db.prepare<Hit, (string | number)[]>(sql)
     let fd: number | undefined, source: number | undefined
+    const buffer = Buffer.allocUnsafe(16 * 1024)
     const read = (src: number, start: number, bytes: number) => {
       if (source !== src) {
         if (fd !== undefined) { closeSync(fd); fd = undefined }
@@ -135,13 +161,13 @@ export class LaneHistory {
         if (file.ident !== st.dev + ':' + st.ino) throw Error('ledger segment changed during lookup')
         source = src
       }
-      const data = Buffer.allocUnsafe(bytes)
+      const data = bytes <= buffer.length ? buffer : Buffer.allocUnsafe(bytes)
       for (let pos = 0; pos < bytes;) {
         const n = readSync(fd!, data, pos, bytes - pos, start + pos)
         if (!n) throw Error('short ledger record')
         pos += n
       }
-      const row = parseLedgerLine(data.toString())
+      const row = parseLedgerLine(data.toString('utf8', 0, bytes))
       if (!row) throw Error('invalid ledger record')
       return row
     }
@@ -168,17 +194,18 @@ export class LaneHistory {
     const where = handoff ? "handoff=? AND kind='escalation'" : "msg=? AND kind='action'"
     return this.rows(`SELECT ${location} FROM ledger WHERE ${where} ORDER BY id DESC`, [id])
   }
-  promises() {
-    return [...this.rows(`SELECT ${location} FROM ledger WHERE id IN
+  promises() { return [...this.openPromises()] }
+  openPromises() {
+    return this.rows(`SELECT ${location} FROM ledger WHERE id IN
       (SELECT MAX(id) FROM ledger WHERE promise IS NOT NULL GROUP BY promise)
-      AND kind='commitment' ORDER BY id DESC`, [])]
+      AND kind='commitment' ORDER BY id DESC`, [])
   }
   lookup(): LedgerLookup {
     const db = this.db, read = this.rows.bind(this)
     return {
       counts() { return Object.fromEntries(db.query<{ kind: string; n: number }, []>('SELECT kind,count(*) AS n FROM folded GROUP BY kind').all().map(r => [r.kind, r.n])) },
       handoff: id => Array.from(read(`SELECT ${location} FROM ledger WHERE handoff=? AND kind='escalation' ORDER BY id`, [id]), r => r.text),
-      search(kind, since, limit, match, told) {
+      search(kind, since, limit, { match, told, summary } = {}) {
         const conditions: string[] = [], args: (string | number)[] = []
         if (kind) { conditions.push('kind=?'); args.push(kind) }
         if (since !== null) { conditions.push('ms>=?'); args.push(since) }
@@ -186,10 +213,15 @@ export class LaneHistory {
         const rows: LedgerRec[] = []
         let total = 0
         const select = `SELECT ${location},settledSrc,settledStart,settledBytes FROM folded${where} ORDER BY id DESC`
-        if (match || told) {
+        if (match || told || summary) {
+          // Prefer the actual batch item over mentions, even when it predates the newest page.
+          let exact = false
           for (const raw of read(select, args)) {
             if (told && !/^(reply_agent|send_to_agent)\s*→/.test(raw.text)) continue
             if (match && !match(`${raw.text} ${raw.lane} ${raw.thread ?? ''} ${raw.refs ? JSON.stringify(raw.refs) : ''}`)) continue
+            if (summary && raw.refs?.summary_item === summary) {
+              if (!exact) { rows.length = total = 0; exact = true }
+            } else if (exact) continue
             total++
             if (rows.length < limit) rows.push(raw)
           }
@@ -218,10 +250,8 @@ export function prepareLaneHistory(dir: string): void {
   let original: Stats | null = null
   try {
     original = stat(path)
-    const large = !history.hasLedger() && journalNames.some(name =>
-      journalFiles(join(dir, name + '.jsonl')).some(path => (stat(path)?.size ?? 0) >= 8 * 1024 * 1024))
-    if (large) {
-      const result = Bun.spawnSync([process.execPath, '--no-env-file', import.meta.path, dir], { stdout: 'ignore', stderr: 'pipe' })
+    if (history.needsBootstrap()) {
+      const result = Bun.spawnSync([process.execPath, '--smol', '--no-env-file', import.meta.path, dir], { stdout: 'ignore', stderr: 'pipe' })
       if (!result.success) console.warn('lane journal bootstrap exited %s, resuming from its committed index cursor', result.exitCode)
     }
     for (const name of journalNames) history.sync(name)

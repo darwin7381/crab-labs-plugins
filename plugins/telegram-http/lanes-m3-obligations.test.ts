@@ -8,6 +8,7 @@ import { mkdtempSync, copyFileSync, readFileSync, writeFileSync, chmodSync, mkdi
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createServer } from 'http'
+import { WatchWork } from './watch-work.ts'
 process.env.LANES_FLOOD_CONTROL = '0'
 process.env.LANES_RECEIPT_STEPS = '0'                                       // 1.39.0 (WO-129) changes the scheduled receipt; this file's subject runs as 1.38.3 (lanes-wo129 tests it)
 // the scheduler, as the inbox daemon reaches it (POST /lanes/scheduler): every completion is counted here
@@ -59,8 +60,14 @@ L.__setRetryBackoff(20)
 const sent: Array<{ text: string; silent: boolean; replyTo?: number }> = [], mesh: any[] = []
 L.__setMeshSend(async b => { mesh.push(b); return { text: `sent to ${b.to}`, msgId: 70000 + mesh.length, delivered: true } })
 let mainWalled = false
+let webPost: { id: number; held: boolean } | undefined
 L.lanesInit({ role: 'tg', agent: 'adam', usageWall: () => ({ walled: mainWalled }), workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, registryNames: () => ['eve', 'cain'],
-  sendBot: async (_c: string, text: string, o: any) => { sent.push({ text, silent: !!o?.silent, replyTo: o?.replyTo }); return 9000 + sent.length }, joeyChatId: () => '1',
+  sendBot: async (_c: string, text: string, o: any) => {
+    sent.push({ text, silent: !!o?.silent, replyTo: o?.replyTo })
+    if (webPost?.held) throw Object.assign(new Error('已寫進 Onsen'), { heldInOnsen: true, onsenId: webPost.id })
+    if (webPost) o.onWritten?.(String(webPost.id))
+    return 9000 + sent.length
+  }, joeyChatId: () => '1',
   createTopic: async () => 4400 + sent.length } as any)          // lanes-golive: a worker lane needs a real topic (no topic = the main does the work)
 afterAll(() => { try { writeFileSync(GO, 'ok') } catch {}; schedSrv.close(); jevSrv.close(); laneSrv.close(); L.__setClaudeBin(restore); L.__setRetryBackoff(5000); delete process.env.LANES_FLOOD_CONTROL; delete process.env.LANES_RECEIPT_STEPS })
 // the daemon's lane routes (/lane-stop, /lane-receipt) on a real port, for the lane hooks run as processes
@@ -362,7 +369,10 @@ test('002j P24 / 002k C4, 002q B09: a peer\'s request handed to the main: the ro
   expect(obs(p.id).find(o => o.id === owed.id).state).toBe('open')
   expect(await call(p.tok, 'reply_agent', { line: 'call', because: 'test (the call line)', to: 'eve', text: '再補一句' })).toContain('eve already got a message about this event')   // one of its own
   await end(p.lane)
-  await L.mainSentTo('eve', 'adam#t-unrelated', null, '')                                    // another thread, no text: nothing closes
+  // A text match cannot substitute for a reference, even outside the handoff turn.
+  const before = jevCalls.length
+  await withJev(() => L.mainSentTo('eve', 'adam#t-unrelated', null, '可以，週五前給你', '70098'))
+  expect(jevCalls.length).toBe(before)
   expect(obs(p.id).find(o => o.id === owed.id).state).toBe('open')
   await L.mainSentTo('eve', E().get(p.id)!.thread, null, '可以，週五前給你', '70099')
   expect(obs(p.id).find(o => o.id === owed.id)).toMatchObject({ state: 'met', by: 'send_to_agent (thread)', ref: '70099' })
@@ -449,10 +459,54 @@ test('002k G10: the main\'s commitment with a due time is an obligation of the m
   L.__setMainConnected(null)
 })
 
+test('commitment_reschedule changes one deadline in the journal and watch, and only the new deadline rings', async () => {
+  const sid = 'mcp-reschedule', tool = 'commitment_reschedule', now = Date.now()
+  const due = (minutes: number) => new Date(now + minutes * 60_000).toISOString()
+  L.__setMainConnected(sid)
+  try {
+    expect(L.mainToolDefs().map(t => t.name)).toContain(tool)
+    expect(L.isMainTool(tool)).toBe(true)
+    expect(L.LANE_TOOLS.map(t => t.name)).not.toContain(tool)
+    const out = await L.callMainTool('commitment', { who: 'Joey', what: '晚報', due: due(5) }, sid)
+    const id = out.match(/id (cm-[0-9a-f]+)/)![1]!
+    const args = { commitment_id: id, due: due(25), reason: '等最後一筆資料' }
+    expect(await L.callMainTool(tool, args, 'other')).toContain('refused')
+    for (const bad of [{ reason: '  ' }, { due: 'never' }, { due: '1' }, { due: '2026-02-31T12:00:00+08:00' }, { commitment_id: 'missing' }])
+      expect(await L.callMainTool(tool, { ...args, ...bad }, sid)).toContain('refused')
+    for (const minutes of [-1, 0, 0.5])
+      expect(await L.callMainTool(tool, { ...args, due: due(minutes) }, sid)).toMatch(/refused.*at least 1 minute/)
+    L.dueTick(now + 59_000); await sleep(10)
+    expect(sent.some(s => s.text.includes(id))).toBe(false)
+    expect(rows().filter(r => r.refs?.id === id)).toHaveLength(1)
+    expect(ob(id, 'joey').due_at).toBe(Date.parse(due(5)))
+    expect(await L.callMainTool(tool, args, sid)).toContain(id)
+    expect(rows().findLast(r => r.refs?.id === id).refs).toMatchObject({ reason: args.reason, due: due(25), previous_due: due(5) })
+    const work = new WatchWork(dir, dir, () => null, () => null, () => undefined)
+    expect(work.read().commitments.filter(c => c.id === id)).toEqual([{ id, who: 'Joey', what: '晚報', due: due(25) }])
+    const rings = () => sent.filter(s => s.text.includes(id)).length
+    L.dueTick(Date.parse(due(6))); await sleep(10)
+    expect(rings()).toBe(0)
+    L.dueTick(Date.parse(due(25))); L.dueTick(Date.parse(due(26))); await sleep(10)
+    expect(rings()).toBe(1)
+    await L.callMainTool(tool, args, sid) // retry of the same request cannot re-arm a sent reminder
+    L.dueTick(Date.parse(due(27))); await sleep(10)
+    expect(rings()).toBe(1)
+    await L.callMainTool(tool, { ...args, due: due(40) }, sid)
+    expect(ob(id, 'joey')).toMatchObject({ due_at: Date.parse(due(40)), told: false })
+    await L.callMainTool(tool, { ...args, due: '2099-05-13T13:45+0800' }, sid)
+    expect(ob(id, 'joey').due_at).toBe(Date.parse('2099-05-13T05:45:00Z'))
+    await L.callMainTool('commitment_done', { commitment_id: id }, sid)
+    expect(await L.callMainTool(tool, args, sid)).toContain('refused')
+    L.dueTick(Date.parse(due(41))); await sleep(10)
+    expect(rings()).toBe(1)
+    expect(work.read(Date.now() + 16_000).commitments.some(c => c.id === id)).toBe(false)
+  } finally { L.__setMainConnected(null) }
+})
+
 test('002s C07: a message keeps an answer the main owes, never a commitment: the message that tells the peer of it does not close it, commitment_done does', async () => {
   const mainSid = 'mcp-m3-main'
   L.__setMainConnected(mainSid)
-  // the smoke's case: the commitment is the only open item of that peer; the promise aid would pick it (the stand-in picks the first item, 0.98)
+  // The commitment is the only open item of that peer.
   const out = await L.callMainTool('commitment', { who: 'frank', what: '/v2/orders/bulk 週五前上線（Joey 找人做）', by: '週五前' }, mainSid)
   const id = out.match(/id (cm-[0-9a-f]+)/)![1]
   const c0 = jevCalls.length
@@ -553,9 +607,11 @@ test('002l D16, PL2 G06 / B02 / E01: the main\'s reply is a request against the 
   expect(rows().find(r => r.lane === 'main' && r.refs?.message_id === 1015)!.refs).toMatchObject({ tier: 'silent', events: [p.id] })
   // its send_to_agent in the same turn meets the answer it owes eve, on the delivery result only
   const owed = () => obs(p.id).find(o => o.kind === 'peer' && o.owner === 'main')!
-  await L.mainSentTo('eve', null, null, '還在確認', '7001', false)
+  await L.mainSentTo('eve', null, '9900', '回覆另一則訊息', '7000', true, { quoteOnly: true })
+  expect(owed().state).toBe('open')
+  await L.mainSentTo('eve', null, p.id, '還在確認', '7001', false)
   expect(owed().state).toBe('open')                                                           // not delivered: still owed
-  await L.mainSentTo('eve', null, null, '可以，週五前給你', '7002', true)
+  await L.mainSentTo('eve', null, p.id, '可以，週五前給你', '7002', true)
   expect(owed()).toMatchObject({ state: 'met', by: 'send_to_agent', ref: '7002' })
   expect(E().get(p.id)!.main_sends.map((x: any) => x.ref)).toEqual(['1015', '7001', '7002'])
   M1joey: {
@@ -984,10 +1040,57 @@ test('002q B08: a line about a matter Joey already has with the same outcome is 
   await end(plain.lane)
 })
 
-// ------------------------------------------------------------------ 002q (E03, live smoke): the matter rule is about a lane's reports, not about answers to Joey
-// Joey quoted the lane's alert line and asked which requests failed. The lane's answer named the same service and check, was refused as a repeat of
-// its own report, and the lane handed Joey's question to the main. An event of class joey owes Joey the answer he asked for.
-test('002q E03: Joey quotes a lane line and asks about the same matter: the lane\'s answer is sent, not merged by matter; a later report still compares with the lane\'s report, not with the answer', async () => {
+test.each(['telegram', 'onsen'])('WO-S5: %s quote of a worker post goes to that worker only in its own topic', async via => {
+  const web = via === 'onsen', ticket = web ? 502 : 501
+  const worker = await start(mk('board', `[board][WO-${ticket}] 統計工單`))
+  const topic = String(L.__lanesState().lanes[worker.lane]!.topic)
+  try {
+    webPost = { id: web ? 88002 : 88001, held: web }
+    await call(worker.tok, 'notify_joey', { outcome: 'changed', text: `WO-${ticket} 已統計` })
+  } finally { webPost = undefined; await end(worker.lane) }
+  const quote = web ? 'onsen:88002' : String(9000 + sent.length)
+  const reply = (id: string, message_thread_id?: string) => {
+    const meta = { chat_id: '1', message_id: id, reply_to_message_id: quote, via }
+    const text = `工單明細 ${id}`
+    return L.routeEvent({ id, source: 'telegram', from: 'joey', verified: true, text, meta, reply_to_message_id: quote, message_thread_id,
+      notif: { method: 'notifications/claude/channel', params: { content: text, meta } } })
+  }
+  const outside = `outside-${via}`, inside = `inside-${via}`
+  expect(await reply(outside)).toMatchObject({ target: 'main', rule: 'tg-quote-main' })
+  expect(rows().filter(r => r.event === outside && r.kind === 'fyi')).toMatchObject([{ lane: worker.lane }])
+  const turn = await mainTurnWith([outside])
+  try { L.mainReplied(null, 12598) } finally { await turn.stop() }
+  expect(await reply(inside, topic)).toMatchObject({ target: 'lane', lane: worker.lane })
+  expect(await until(() => !!L.__runTok(worker.lane))).toBe(true)
+  try {
+    if (!web) expect(L.__lanesState().botmsgs['onsen:88001']).toBe(worker.lane)
+    expect(L.__main().items(r => r.event === inside)).toBeEmpty()
+    expect(rows().filter(r => r.event === inside && r.kind === 'fyi')).toBeEmpty()
+    await call(L.__runTok(worker.lane)!, 'notify_joey', { text: '工單明細已附上', outcome: 'changed' })
+  } finally { await end(worker.lane) }
+})
+
+test('WO-S5: a reply to the running mail lane belongs to the main, with a read-only copy and no steering or verification handoff', async () => {
+  const mail = await start({ ...mk('fleet-watchdog', '讀信箱'), wake: 'mail', line: 'mail', no_reply: true })
+  const id = 'tg-1-12595', text = '請把下一步說清楚'
+  try {
+    expect(await call(mail.tok, 'notify_joey', { text: '已讀三封信', outcome: 'changed' })).toContain('sent to Joey')
+    const meta = { chat_id: '1', user_id: '1', message_id: '12595', reply_to_message_id: String(9000 + sent.length), reply_to_text: '已讀三封信' }
+    const notif = { method: 'notifications/claude/channel', params: { content: text, meta } }
+    const d = await L.routeEvent({ id, source: 'telegram', from: 'joey', verified: true, text, meta, notif, reply_to_message_id: meta.reply_to_message_id })
+    expect(d.target).toBe('main')
+    expect(L.__main().items(r => r.event === id)).toMatchObject([{ kind: 'joey', notif }])
+    expect(L.__lanesState().steering?.[mail.lane] ?? []).toBeEmpty()
+    expect(L.ledgerQueryTool({ kind: 'fyi', text })).toContain(mail.lane)
+  } finally { await end(mail.lane) }
+  expect(E().get(id)?.owner).toBe('main')
+  expect(handed(id)).toBeEmpty()
+  const t = await mainTurnWith([id])
+  try { L.mainReplied(null, 12596, '12595') } finally { await t.stop() }
+  expect(ob(id, 'joey').state).toBe('met')
+})
+
+test('WO-S5 / 002q E03: the main answers a quote of a completed lane report and later reports still compare with the original', async () => {
   const subj = { service: 'mock-e03q', check: 'error_rate' }
   const a = await start(sched(596, 'svc-check-e03'))
   expect(await call(a.tok, 'notify_joey', { text: 'mock-e03q 錯誤率 3%，未重啟', outcome: 'changed', ...subj })).toContain('sent to Joey')
@@ -996,15 +1099,11 @@ test('002q E03: Joey quotes a lane line and asks about the same matter: the lane
   await end(a.lane)
   const text = '是哪幾個請求失敗？'
   const q = { id: `tg-e03q-${++n}`, source: 'telegram', from: 'joey', verified: true, text, reply_to_message_id: String(quoted), meta: {}, notif: { method: 'notifications/claude/channel', params: { content: text, meta: {} } } } as any
-  const b = await start(q)
-  expect(b.lane).toBe(a.lane)
-  expect(E().get(b.id)!.class).toBe('joey')
-  const k = sent.length
-  expect(await call(b.tok, 'notify_joey', { text: '最早三筆 5xx：req=1、2、3', outcome: 'changed', ...subj })).toContain('sent to Joey')
-  expect(ob(b.id, 'joey')).toMatchObject({ state: 'met' })
-  expect(sent.slice(k).length).toBe(1)
-  await end(b.lane)
-  expect(handed(b.id).length).toBe(0)                                                          // answered by the lane: nothing goes to the main
+  expect((await L.routeEvent(q)).target).toBe('main')
+  expect(E().get(q.id)!.class).toBe('joey')
+  const t = await mainTurnWith([q.id])
+  try { L.mainReplied(null, 12597) } finally { await t.stop() }
+  expect(ob(q.id, 'joey').state).toBe('met')
   const c = await start(sched(597, 'svc-check-e03b'))
   expect(await call(c.tok, 'notify_joey', { text: 'mock-e03q 錯誤率 3%', outcome: 'changed', ...subj })).toContain(`event ${a.id}`)   // the lane's report, not the answer
   await call(c.tok, 'receipt', { outcome: 'done', run_id: '597' })
@@ -1265,8 +1364,10 @@ test('Chiron #204724 (sandwich-duke 12-05 17:24Z): a second handoff_main of a ha
   expect(hid).toMatch(/^ho-/)
   const out = await call(p.tok, 'handoff_main', { text: '更正：給 eve 的回覆被擋，沒有送出' })
   expect(out).toContain(`as a correction of ${hid}`)
-  const items = handed(p.id)
+  const items = L.__main().items(r => r.kind === 'handoff' && r.handoff === hid)
   expect(items.length).toBe(2)
+  expect(new Set(items.map(r => r.event)).size).toBe(2)
+  for (const r of items) expect(E().mainObs(r.event).some(o => o.kind === 'joey')).toBe(true)
   expect(JSON.stringify(items.at(-1))).toContain('〔更正｜同一件事先前交給你的那則〕更正：給 eve 的回覆被擋，沒有送出')
   expect(items.every(i => JSON.stringify(i).includes(hid))).toBe(true)
   await end(p.lane)

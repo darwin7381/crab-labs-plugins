@@ -21,6 +21,7 @@
 // Phase 2 (1.53.0): lanes.ts calls it for every decision when the agent is in LANES_WAKE_DECIDE (routeDecided, asWake, toMainForm, the main's own tools).
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { WITHIN_S } from './mail-events.ts'
 
 export const WAKE_KINDS = ['joey_tg', 'joey_edit', 'joey_form', 'peer_call', 'peer_mail', 'mail_ring', 'mail_event', 'scheduled', 'alert', 'board',
   'wd_keepwarm', 'wd_mail', 'wd_stall', 'wd_restart', 'wd_resume', 'external', 'handoff', 'card', 'batch', 'lane_exit', 'own', 'mention', 'other'] as const
@@ -90,6 +91,8 @@ export type WakeVerdict = {
   tell?: string
   /** the lane destination has no free slot right now: it waits in that lane's queue (no new queue) */
   wait?: 'lane_slot'
+  /** A batched mail may lead an offer when it reaches the mailbox due window. */
+  wake_at?: number
 }
 
 const lc = (s: unknown): string => String(s ?? '').trim().toLowerCase()
@@ -169,6 +172,10 @@ export function decideWake(item: WakeItem, state: WakeState, table: WakeTable, a
     const res = resolve(dest, mapName, state, table)
     const v: WakeVerdict = { target: res.target, urgency, rule: r.id, origin: r.origin ?? 'fleet', ...(res.then ? { then: res.then } : {}), ...(res.tell ? { tell: res.tell } : {}) }
     if (res.target.startsWith('lane:') && state.lane_free === false) v.wait = 'lane_slot'
+    if (mapName === 'batch' && item.kind === 'peer_mail' && item.deadline) {
+      const due = Date.parse(item.deadline)
+      if (Number.isFinite(due)) v.wake_at = due - WITHIN_S * 1000
+    }
     return v
   }
   return { target: resolve('main', 'main', state, table).target, urgency, rule: 'none', origin: 'fleet' }

@@ -11,7 +11,7 @@
 // Unit tests, the spool against an Onsen that does not list in_session yet, then a real daemon (server.ts, lanes off; a connector: Joey's messages come
 // as the bridge hands them over) against a stand-in Onsen, a registry and a transcript the test writes, and an MCP client standing in for the main session.
 import { test, expect, describe, afterAll, beforeAll } from 'bun:test'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'fs'
 import { spawnSync } from 'child_process'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -137,7 +137,11 @@ describe('lanes off: the transcript read follows the main\'s session (the regist
     expect(W.watching()).toBe(join(dir, 'new-session.jsonl'))
     expect(out.map(x => `${x.client_msg_id}:${x.state}`)).toEqual(['60:seen'])
     // another claude in the same folder (a `claude -p`) writes a newer file: the main's file stays the one read, rescan or not
-    writeFileSync(join(dir, 'other.jsonl'), rec({ type: 'user', message: { content: `${tag(61)}\n不是主線\n</channel>` }, timestamp: at(t, 1) }))
+    const other = join(dir, 'other.jsonl')
+    writeFileSync(other, rec({ type: 'user', message: { content: `${tag(61)}\n不是主線\n</channel>` }, timestamp: at(t, 1) }))
+    // newestJsonl uses the filesystem mtime. Back-to-back writes can share it even as the test clock advances.
+    const newer = new Date(t + 1_000)
+    utimesSync(other, newer, newer)
     t += 20_000
     W.tick()
     expect(W.watching()).toBe(join(dir, 'new-session.jsonl'))

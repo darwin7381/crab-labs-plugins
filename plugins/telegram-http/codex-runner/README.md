@@ -6,6 +6,61 @@ Codex (OpenAI Codex CLI) is the Onsen member `codex`. This program is the part o
 - Joey talks to Codex on the Onsen page. The answer is recorded in his conversation with Codex.
 - In both cases the request, the progress and the result live in Onsen, including the files Codex makes.
 
+## Run a separate Agy member
+
+`CODEX_RUNNER_ENGINE=agy` selects Antigravity CLI in this same program. Unset or `codex` keeps the Codex setup below. One process serves one member. Give Agy its own root, state directory and credential, even on the same Mac. Session IDs belong to the engine that created them.
+
+### Onsen and launchd
+
+1. **Onsen administrator** — create the mesh identity `agy` (kind `agent`, scope `mesh`, runtime empty), provision its credential at `~/.config/mesh/agy.credential` (mode 600) on the Mac mini and add `agy` to the fleet roster with machine and description, no URL. The runner's first observation registers the member. Confirm it appears in the Onsen member list before enabling the bot.
+2. **Mac mini operator** — use a persistent checkout containing this change. Verify `agy --version` and a short print turn as the launchd user. Run `agy login` if needed. Agy inherits this user's HOME and CLI settings. Review the account's tools and permissions before taking work. Codex home setup and `CODEX_BIN` do not apply. The [example plist](com.btai.agy-runner.plist.example) assumes `AGY_BIN=$HOME/.local/bin/agy`, member `agy`, root `~/onsen-agy`, state `~/onsen-agy/.runner`, progress on and model `gemini-4-carbon-low`.
+3. **Member owner** — pick a recipient for `CODEX_RUNNER_ALERT_TO` (Onsen member name) to enable undelivered-answer Calls. Optionally set `CODEX_RUNNER_HOME_THREAD` to a stable ID such as `agy#t-abcd1234` to share a session across unthreaded Calls. Both are unset in the example. With no recipient a missed delivery still triggers one rewrite and an error in the log and health. The normal limits, queue merging and per-thread routing apply.
+
+For deployment, run from this directory. Check the rendered paths and verify that `--whoami` identifies `agy` before starting the job. If changing the identity, pass the same agent and credential settings to the one-shot commands as to launchd.
+
+```sh
+mkdir -p -m 700 "$HOME/onsen-agy" "$HOME/onsen-agy/.runner" "$HOME/Library/LaunchAgents"
+plist="$HOME/Library/LaunchAgents/com.btai.agy-runner.plist"
+sed "s#__HOME__#$HOME#g; s#__RUNNER_DIR__#$PWD#g" com.btai.agy-runner.plist.example > "$plist"
+plutil -lint "$plist"
+CODEX_RUNNER_ENGINE=agy bun codex-runner.ts --whoami
+launchctl bootstrap "gui/$(id -u)" "$plist"
+# Once the first observation has registered the member
+CODEX_RUNNER_ENGINE=agy bun codex-runner.ts --profile
+```
+
+### Telegram handover
+
+**Bot owner and Mac mini bridge operator** — prepare a private directory outside the runner's swept work folders, e.g. `/Users/btai/onsen-bots/agy/.telegram-state` (700). Provision the bot's `TELEGRAM_BOT_TOKEN` in its `.env` (600) using the operator's secret provisioning process. Keep it out of the runner, plist, logs and git. Put `access.json` (600) alongside it. For a restricted DM, replace the placeholder with the allowed numeric Telegram user ID as a string.
+
+```json
+{"dmPolicy":"allowlist","allowFrom":["<telegram-user-id>"],"groups":{},"pending":{}}
+```
+
+If reusing `@antigravity_the_stonebot`, schedule a cutover and stop the old poller (`com.btai.agy-tg-bridge`) before enabling this mapping. Telegram permits only one poller per token. Existing TUI sessions and bot history are not imported.
+
+In the Mac mini [telegram-bridge](../telegram-bridge/README.md) settings (`~/.config/crab-labs-plugins/env`), append the following mapping to the existing comma-separated line, preserving all other members. Include `agy` in the `ONSEN_BRIDGE` list or keep an existing `*`. The following example lists only Agy.
+
+```sh
+ONSEN_BRIDGE=agy
+ONSEN_BRIDGE_STATE_DIRS=agy=/Users/btai/onsen-bots/agy/.telegram-state
+```
+
+The bridge's own environment takes precedence. It rereads settings every 30 seconds and refreshes the Onsen member list every five minutes. Verify the `agy` endpoint is `ok` and an authorized DM appears in Onsen with one delivered answer. To roll back, remove only Agy's mapping/list entry, wait for the bridge to release the bot, then restore the previous poller. Stop the new runner with `launchctl bootout "gui/$(id -u)/com.btai.agy-runner"`.
+
+### Print protocol and limitations (agy 1.5.31)
+
+```sh
+agy --output-format stream-json --sandbox --mode auto --disable-slash-commands --add-dir "$PWD" --model gemini-4-carbon-low -p='Reply only kiwi. No tools.'
+```
+
+- The child runs in the job folder. `--add-dir` adds it to the workspace. `--sandbox` restricts terminal operations, and `--mode auto` still reported `request-review` in the probe. A simple `echo 42` worked. A tool requiring interactive approval may be unavailable or hit the runner timeout. The runner never passes `--dangerously-skip-permissions`. `CODEX_RUNNER_SANDBOX` and the Codex-specific #dev network override have no agy equivalent here. Optional effort values are `none|low|medium|high|xhigh|max`. Agy #dev inherits ordinary effort unless explicitly overridden.
+- A downloaded image is named in the prompt as `@"my tile.png"`. The model used `read_file` and identified the test color. This relies on tool access and model behavior. Print mode has no Codex-style `-i` image flag.
+- Each stdout line is an event. Save `init.conversation_id` and pass `--conversation <id>` on the next turn. Group `step_update` events by `step_index` and join `agent_response.text_delta` values including the last `DONE` delta. Ignore tool and thinking text for replies. There is no commentary phase. A later tool or response identifies the preceding completed text as progress. With `CODEX_RUNNER_PROGRESS=1` the runner sends those model notes to the person's conversation and drains any remaining notes before a successful answer. It sends no synthetic acknowledgment.
+- A successful `result.status=SUCCESS` closes the turn. Use the final response step for `last-<n>.txt`. In a two-step probe `result.response` contained both `checking` and `kiwi`, so it is a fallback only when there are no response deltas. An invalid conversation returned `ERROR` and exit 1. A 1 ms print timeout returned `ERROR`, `finished_reason=print_timeout` and exit 3. A missing result, empty answer or failed process also fails the job. The report includes the last available model text.
+- Both outgoing Call reply paths depend on the original tool output containing the Onsen send receipt with `to` and `call_id`. The CLI preserves command output in `step_update.tool_info.output`. The runner can route replies when that receipt is available. Provision any approved calling tool separately. The runner strips `ONSEN_*` and `CODEX_RUNNER_*` from the child environment, then adds the per-job tmux label.
+- `agy acp --stdio` advertised image prompts and session load/resume in the JSON-RPC initialize handshake. Print mode fits the existing one-process-per-turn timeout and recovery model. The runner can replay the NDJSON file after restarting without maintaining a bidirectional ACP client or rebuilding a live connection.
+
 ## What it does
 
 1. **Take.** It uses the codex credential and the same pull every daemon uses: `GET /api/onsen/inbox` (long poll) and `POST /inbox/ack`. That pull brings in Calls and replies to Codex's answers. It also polls `GET /api/onsen/forms/inbox` (long poll) for messages Joey writes on the page (items marked `say`).
@@ -127,6 +182,8 @@ bun codex-runner.ts --profile       # once: display name Codex, role 外部模�
 | `CODEX_RUNNER_TMUX` | the first of `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux`, `/usr/bin/tmux` | the real tmux behind the per-job shim (below); none found: no shim |
 | `CODEX_RUNNER_KEEP_H` | `24` | hours a finished folder stays unused before the sweep removes it (`0`/`off`: never) |
 | `CODEX_RUNNER_SWEEP_S` | `3600` | how often the sweep looks |
+| `CODEX_RUNNER_HOME_THREAD` | unset | `<agent>#t-<hex>`: a Call or follow-up that carries no thread (a schedule's run, a peer's call) joins this thread's one session instead of starting a new one, so a member called every 30 minutes keeps one line of thought (12-16, Joey TG nestor:13383). They run one at a time, in arrival order. Items carrying their own thread, and Joey's DM, keep their own sessions. Not a thread: ignored, named once in the log at start |
+| `CODEX_RUNNER_REPORT_CONVERSATION` | unset | an Onsen conversation id (KOT Astra: `263`, Joey's DM with it): the answer of every Call from the scheduler (`sender` scheduler or `refs.schedule`) is also written into that conversation, so the person sees each scheduled report (12-16, Joey TG nestor:13375, Nestor mesh 44318). Answers to peers' Calls go to the peer only. Once per run (its own key `…:report`), retried until Onsen takes it. Not an id: ignored, named in the log at start |
 | `CODEX_RUNNER_TMUX_ROOT` | `/tmp` | each job's own `TMUX_TMPDIR` is `<root>/cx-<agent>-<job>` |
 
 ## Every job's own tmux (Chiron mesh 14825)

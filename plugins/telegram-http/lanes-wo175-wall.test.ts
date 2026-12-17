@@ -8,6 +8,7 @@
 //   an item the wall holds is not offered while the state says walled; at the clear (probe_after_switch) it is offered in the same step, with the limit
 //   message still on the screen, and its Call goes on: accepted (main) → running (bound) → completed; a gen the wall walled (StopFailure) the same (WO-120)
 import { test, expect, afterAll } from 'bun:test'
+import { sleep, until } from './test-fixtures/tg-daemon.ts'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -90,7 +91,6 @@ const tap = new LanesTap({ facts: new DeliveryFacts({ agent: AGENT, sink: () => 
 L.observeLanes({ journal: (r, l) => tap.journal(r, l), mainEvent: b => tap.mainEvent(b), calls })
 afterAll(() => { L.__setClaudeBin(restoreBin); L.__setMeshSend(null); inboxSrv.stop(true)
   for (const k of ['LANES_WAKE_DECIDE', 'LANES_FLOOD_CONTROL', 'LANES_RECEIPT_STEPS', 'LANES_INBOX_PORT']) delete process.env[k] })
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 const pid = process.pid
 let p = 0, run = 7231
 const of = (ev: string) => lines.filter(l => l.event === ev).map(l => `${l.body.state}:${l.body.session_id ?? '-'}`)
@@ -125,8 +125,8 @@ test('Call 401\'s path: held while the wall is up; at the clear (probe_after_swi
   writeWall({ in_wall: false, cleared_at: new Date().toISOString(), cleared_by: 'probe_after_switch' })
   reader.state()                                                                            // the daemon's next read of the state (its onWallChange)
   expect(clears.length).toBe(1)
-  await sleep(20)
-  expect(itemOf(ev.id).state).toBe('offered')                                               // in the clear's step: no tick, no publish of the record between
+  // Wait only for the inbox round trip, well before the 2 s publish or 5 s tick.
+  expect(await until(() => itemOf(ev.id).state === 'offered', 500)).toBe(true)
   expect(records).toBeGreaterThan(n0)
   expect(record()).toMatchObject({ state: 'idle', detail: { cleared_limit_on_screen: true } })
   await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: `p175w-${++p}`, dids: [itemOf(ev.id).id] })
@@ -151,8 +151,7 @@ test('a main the wall walled (its StopFailure): held while the state says walled
   writeWall({ in_wall: false, cleared_at: new Date().toISOString(), cleared_by: 'probe_after_switch' })
   reader.state()
   expect(clears.length).toBe(2)
-  await sleep(20)
-  expect(itemOf(ev.id).state).toBe('offered')
+  expect(await until(() => itemOf(ev.id).state === 'offered', 500)).toBe(true)
   await L.__mainEvent({ event: 'UserPromptSubmit', pid, prompt_id: `p175w-${++p}`, dids: [itemOf(ev.id).id] })
   expect(of(ev.id)).toEqual(['accepted:main', 'running:main'])
   expect(L.__main().mainPhase()).toBe('in_turn')

@@ -7,6 +7,7 @@
 //   FAIL         40 lines of stderr, turn.failed, exit 3            HANG         never end (SIGTERM ends it)
 //   HANGHARD     never end, SIGTERM ignored (only SIGKILL ends it)  NOLAST       no -o file
 //   KID          leave a `sleep 30` behind in its process group and end (its pid in the log)
+//   NOTES:<n>    n commentary messages (phase commentary) 0.4 s apart, before the rest
 //   TMUX:<a,b,…> run `tmux a b …` through PATH (the runner's shim; logged)   TMUXSOCK:<name>  leave a unix socket <TMUX_TMPDIR>/tmux-<uid>/<name>
 // FAKE_CODEX_LIVE: a folder holding one file per running fake (the test counts them).
 import { spawn, spawnSync } from 'node:child_process'
@@ -57,6 +58,16 @@ async function main(): Promise<void> {
   }
   if (/\bKID\b/.test(text)) { const k = spawn('sleep', ['30'], { stdio: 'ignore' }); k.unref(); log({ ev: 'kid', pid: process.pid, kid: k.pid }) }
   if (resume && process.env.FAKE_CODEX_RESUME_SLEEP) await new Promise(r => setTimeout(r, Number(process.env.FAKE_CODEX_RESUME_SLEEP) * 1000))
+  // CALLOUT:<id>:<to>  a command whose output is Onsen's /send answer for a Call <id> to <to> (Codex calling a peer from inside its run)
+  for (const m of text.matchAll(/CALLOUT:(\w+):([\w-]+)/g))
+    console.log(JSON.stringify({ type: 'item.completed', item: { id: `cmd_${m[1]}`, type: 'command_execution', command: 'bun -e send', exit_code: 0,
+      aggregated_output: `200 ${JSON.stringify({ results: [{ to: m[2], seq: 1, duplicate: false, call_id: m[1], pulling: true }] })}` } }))
+  // NOTES:<n>  n commentary messages (agent_message phase commentary), 0.4 s apart, before anything else
+  const notes = /NOTES:(\d+)/.exec(text)
+  if (notes) for (let i = 1; i <= Number(notes[1]); i++) {
+    console.log(JSON.stringify({ type: 'item.completed', item: { id: `note_${i}`, type: 'agent_message', phase: 'commentary', text: `step ${i} done` } }))
+    await new Promise(r => setTimeout(r, 400))
+  }
   const sl = /SLEEP:(\d+(?:\.\d+)?)/.exec(text)
   if (sl) await new Promise(r => setTimeout(r, Number(sl[1]) * 1000))
   if (/\bFAIL\b/.test(text)) {
