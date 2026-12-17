@@ -2053,3 +2053,24 @@ describe('WO-212: take (Items)', () => {
     expect(starts(codexLog)).toHaveLength(0)
   }, 20_000)
 })
+
+test('text-only recipient gets no files on a scheduled report, retry or DM, without changing other recipients', async () => {
+  const { onsen, cfg } = setup({ reportConversation: '263' })
+  mkdirSync(cfg.stateDir, { recursive: true })
+  writeFileSync(join(cfg.stateDir, 'text-only.263'), '')
+  onsen.newStyleStatus.push(503)
+  onsen.call('301', 'scheduler', 951)
+  onsen.push({ sender: 'scheduler', payload: { text: 'daily IMG:test.csv', msg_id: 951 }, refs: { schedule: 669, run: 7 }, dedupe: 'msg:951', call_id: '301' })
+  onsen.pushPerson(pm(7201, { conversation_id: '263', text: 'direct IMG:work.py' }))
+  onsen.pushPerson(pm(7202, { conversation_id: '264', text: 'normal IMG:sample.png' }))
+  const r = runner(cfg)
+  await r.start()
+  await until(() => onsen.records.length === 3 && r.state.jobs.every(j => j.state === 'done'), 10000, 'three deliveries')
+  const mine = onsen.records.filter(x => x.conversation_id === '263')
+  expect(mine.length).toBe(2)
+  for (const rec of mine) {
+    expect(rec.attachment_file_ids).toBeUndefined()
+    expect(rec.body).toContain('answer to:')
+  }
+  expect(onsen.records.find(x => x.conversation_id === '264')?.attachment_file_ids?.length).toBe(1)
+})

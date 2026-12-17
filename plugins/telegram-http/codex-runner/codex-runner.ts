@@ -1771,6 +1771,10 @@ export class CodexRunner {
   }
 
   // ---------------------------------------------------------------- finish: the reports (each step once, again until it lands)
+  // The recipient can opt out of automatic attachments, including on retries.
+  private textOnly(conv?: string): boolean {
+    return !!conv && /^[A-Za-z0-9_-]{1,64}$/.test(conv) && existsSync(join(this.cfg.stateDir, 'text-only.' + conv))
+  }
   private async report(j: Job): Promise<void> {
     if (this.reporting.has(j.id) || this.stopped) return
     this.reporting.add(j.id)
@@ -1786,7 +1790,8 @@ export class CodexRunner {
       }
       // the files
       const ids: string[] = []
-      for (const rel of j.files ?? []) {
+      const noUploads = j.source === 'person' && this.textOnly(j.conversation_id)
+      for (const rel of noUploads ? [] : (j.files ?? [])) {
         if (!j.uploads[rel]) {
           const name = rel === `last-${j.n}.txt` ? `${this.cfg.engine}-answer-${j.n}.md` : basename(rel)
           let r: Answer = null
@@ -1999,6 +2004,10 @@ export class CodexRunner {
    *  conversation_id, no agent / client / chat / client_msg_id / delivery. Onsen decides which bridge draws it (delivery pending until that
    *  bridge reports; sent at write when none has to) */
   private async answerNew(j: Job, ids: string[]): Promise<'ok' | 'retry'> {
+    if (this.textOnly(j.conversation_id)) {
+      ids = []
+      j = { ...j, skipped_files: [] }
+    }
     const rec = { conversation_id: j.conversation_id, idem_key: this.outKey(j), sent_at: j.ended_at ?? this.iso(), body: this.answerBody(j),
       sender: 'main', turn_id: `codex-${j.id}`, ...(ids.length ? { attachment_file_ids: ids } : {}) }
     const r = await this.postOut(j, rec)
@@ -2024,6 +2033,10 @@ export class CodexRunner {
   /** a schedule's run's answer, also written new-style into the conversation it reports to (CODEX_RUNNER_REPORT_CONVERSATION), its files
    *  attached; its own key, so a retry or a restart writes it once. Onsen's bridge carries it to the person as any answer */
   private async reportInto(j: Job, ids: string[]): Promise<'ok' | 'retry'> {
+    if (this.textOnly(j.report_to)) {
+      ids = []
+      j = { ...j, skipped_files: [] }
+    }
     const conv = j.report_to!
     const r = await this.postOut(j, { conversation_id: conv, idem_key: `${this.outKey(j)}:report`, sent_at: j.ended_at ?? this.iso(), body: this.answerBody(j),
       sender: 'main', turn_id: `codex-${j.id}`, ...(ids.length ? { attachment_file_ids: ids } : {}) })
