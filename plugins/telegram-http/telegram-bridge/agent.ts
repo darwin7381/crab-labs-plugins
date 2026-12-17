@@ -36,7 +36,7 @@ export class Agent {
   private pinObj: StatusPin | null = null
   private since: SinceTracker | null = null
   /** the newest observation per chat: the pin's line 1 (line 2 is redrawn from it when the counts change) */
-  readonly status = new Map<string, { status: any; at: number; itemAt: number | null }>()
+  readonly status = new Map<string, { status: any; at: number; itemAt: number | null; afterClear?: boolean }>()
   constructor(readonly member: string, readonly stateDir: string, readonly source: string, token: { token: string; mtime: number }, readonly o: {
     bridgeDir: string; tgOptions: TgOptions; log: Log; now?: () => number
     /** StatusPin's pin check and edit spacing (its defaults: 60 s, 5 s); tests shorten them */
@@ -121,7 +121,15 @@ export class Agent {
   observe(chat: string, status: any, itemAt?: string): void {
     if (!/^\d+$/.test(chat)) return
     const t = itemAt ? Date.parse(itemAt) : NaN
-    this.status.set(chat, { status, at: this.now(), itemAt: Number.isFinite(t) ? t : null })
+    this.status.set(chat, { status, at: this.now(), itemAt: Number.isFinite(t) ? t : null, afterClear: this.status.get(chat)?.afterClear })
+    this.redrawPin(chat)
+  }
+  // The Action can precede the new observation. Don't spend the immediate
+  // edit on an old running status that happens to be waiting in the pin queue.
+  afterClear(chat: string): void {
+    const s = this.status.get(chat)
+    if (!s) return
+    s.afterClear = true
     this.redrawPin(chat)
   }
   redrawPin(chat: string): void {
@@ -130,7 +138,9 @@ export class Agent {
     const pin = this.pin()
     const l1 = pinLine(s.status, this.since!, this.now(), s.itemAt)
     const l2 = pendingLine(this.pending.counts(chat))
-    pin.update(chat, l2 ? `${l1}\n${l2}` : l1)
+    const immediate = s.afterClear && statusView(s.status, this.now(), s.itemAt)?.view.state === 'idle'
+    if (immediate) delete s.afterClear
+    pin.update(chat, l2 ? `${l1}\n${l2}` : l1, immediate)
   }
   stop(): void { this.pinObj?.stopTimers() }
 }

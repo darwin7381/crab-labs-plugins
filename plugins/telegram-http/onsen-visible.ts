@@ -284,7 +284,7 @@ export type PinApi = {
   del?: (chat: string, id: number) => Promise<unknown>
 }
 type SavedPin = { message_id: number | null; pinned: boolean; text: string | null; repinned_at?: number; pin_given_up?: boolean }
-type Slot = SavedPin & { want: string | null; lastEditAt: number; lastCheckAt: number; observedPin?: number | null; busy: boolean
+type Slot = SavedPin & { want: string | null; immediate?: string; lastEditAt: number; lastCheckAt: number; observedPin?: number | null; busy: boolean
   timer: ReturnType<typeof setTimeout> | null; retryAt: number }
 const GONE = /message to edit not found|MESSAGE_ID_INVALID|message not found/i
 const SAME = /message is not modified/i
@@ -397,16 +397,8 @@ export class StatusPin {
   }
   /** the next update in this chat sends at once, not after the wait a failed send set (telegram-bridge: the person wrote to the bot) */
   retryNow(chat: string): void { const s = this.slots.get(chat); if (s) s.retryAt = 0 }
-  /** A /clear confirmation and its observation can arrive in either order. Flush a
-   *  pending edit now, or let the refreshed observation edit immediately. */
-  afterClear(chat: string): void {
-    const s = this.slots.get(chat)
-    if (!s) return
-    s.lastEditAt = -Infinity
-    void this.pump(chat, s)
-  }
   /** the text this chat's status message should show now */
-  update(chat: string, text: string): void {
+  update(chat: string, text: string, immediate = false): void {
     const marker = this.marker(chat)
     if (marker?.why === 'dismissed') return this.forget(chat)
     if (marker?.why === 'deleted') {
@@ -417,6 +409,8 @@ export class StatusPin {
     }
     const s = this.slot(chat)
     s.want = text
+    if (immediate && text !== s.text) s.immediate = text
+    else if (text !== s.immediate) delete s.immediate
     void this.pump(chat, s)
   }
   private async checkPin(chat: string, s: Slot, id: number): Promise<void> {
@@ -489,7 +483,7 @@ export class StatusPin {
     }
     if (s.want === s.text) return
     const wait = s.lastEditAt + (this.o.minEditMs ?? 5_000) - now
-    if (wait > 0) {
+    if (wait > 0 && s.immediate !== s.want) {
       if (!s.timer) { s.timer = setTimeout(() => { s.timer = null; void this.pump(chat, s) }, wait); (s.timer as any).unref?.() }
       return
     }
@@ -501,6 +495,7 @@ export class StatusPin {
         if (this.slots.get(chat) !== s) return
       }
       const text = s.want
+      delete s.immediate
       try {
         await this.o.api.edit(chat, s.message_id, text)
         this.stats.edits++

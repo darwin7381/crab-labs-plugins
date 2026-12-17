@@ -54,7 +54,7 @@ test('only the sender can use a waiting button, even when both people are paired
   }
 })
 
-test('/clear: the confirmation and the fresh pin reach Telegram inside the normal five-second edit interval', async () => {
+for (const first of ['confirmation', 'observation']) test(`/clear: the confirmation and the fresh pin reach Telegram inside the normal five-second edit interval (${first} first)`, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'clear-pin-')), chat = '1828', token = '123:fixture'
   const tg = new FakeTelegram(), onsen = new FakeOnsen(), state = new StateStore(dir)
   writeFileSync(join(dir, 'access.json'), JSON.stringify({ dmPolicy: 'allowlist', allowFrom: [chat], groups: {}, pending: {} }))
@@ -70,11 +70,13 @@ test('/clear: the confirmation and the fresh pin reach Telegram inside the norma
     observe('running')
     await until(() => bot.pinned.has(chat), 2000, 'busy pin')
     const id = bot.pinned.get(chat)
-    observe('idle')
+    if (first === 'observation') observe('idle')
+    else agent.pin().update(chat, '執行中・使用工具') // a busy edit is still pending when the confirmation arrives
     const text = '✅ 主對話已清除。它還查得到之前的對話。'
     await drawer.drawAction(agent, { chat, at: new Date().toISOString(), action: { id: 'a8', source: 'menu',
       summary: '要不要讓它看到 /clear 之前的對話？', body: { text }, options: [{ id: 'line', label: '開機不再附上之前的對話' }] } })
     expect(tg.sentTo(token, chat).at(-1)?.text).toBe(text)
+    if (first === 'confirmation') observe('idle')
     await until(() => tg.callsOf(token, 'editMessageText').some(p => p.message_id === id && p.text.includes('閒置')), 1000, 'refreshed pin')
   } finally {
     agent.stop(); state.flush(); tg.stop(); onsen.stop()
