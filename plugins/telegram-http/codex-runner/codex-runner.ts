@@ -715,6 +715,7 @@ export class CodexRunner {
   private formsWake: (() => void) | null = null
   /** the forms inbox is polled (always on pull; with ONSEN_TAKE only while Onsen says the member is on pull) */
   private formsOn = false
+  private formsOnTake = false
   // WO-212 (CONTRACT §4b): the take, the daemons' code (TakeMode, ItemPeek, ItemReceiver); null without ONSEN_TAKE
   readonly take: TakeMode | null = null
   private readonly peek: ItemPeek | null = null
@@ -1159,6 +1160,15 @@ export class CodexRunner {
       try {
         const r = await this.onsen.req('GET', `/forms/inbox?wait=${this.cfg.waitS}`, undefined, (this.cfg.waitS + 15) * 1000)
         if (!r) { await this.pause(60_000); continue }
+        // WO-212: the member is on take (the forms inbox is closed to it): asked again in 60 s, as the inbox pull does; with ONSEN_TAKE the
+        // take probe stops this loop before then
+        if (r.status === 409 && (r.json?.detail?.code ?? r.json?.error?.code) === 'take_member') {
+          if (!this.formsOnTake) this.log('info', 'forms inbox: the member is on take (409 take_member); asked again in 60 s')
+          this.formsOnTake = true
+          await this.pause(60_000)
+          continue
+        }
+        this.formsOnTake = false
         if (r.status !== 200) throw new Error(`GET /forms/inbox: HTTP ${r.status}`)
         const items: any[] = Array.isArray(r.json?.items) ? r.json.items : []
         const ids: number[] = []

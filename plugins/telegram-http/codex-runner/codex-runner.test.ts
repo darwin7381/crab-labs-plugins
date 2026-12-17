@@ -1820,6 +1820,7 @@ describe('WO-212: take (Items)', () => {
     await Bun.sleep(1_200)
     expect([onsen.pulls, onsen.formPolls]).toEqual([pulls, forms])           // both stopped once Onsen said take
     expect(log.some(l => /takes Items/.test(l))).toBe(true)
+    expect(log.filter(l => /^warn forms inbox/.test(l))).toEqual([])          // the forms inbox's 409 take_member is no error
   }, 30_000)
 
   test('restart mid-item: the next runner resumes the claim it holds (renewed); one job, one run, in_session and completed once on that claim', async () => {
