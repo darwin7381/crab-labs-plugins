@@ -5866,7 +5866,7 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
         if (!gone.has(row.id)) throw new Error('could not retake cut Item ' + row.id)
         return
       }
-      if (ended) itemClaims!.finishRetake(row.id, result, remote?.hasResult || remote?.final)
+      if (ended || prior.ended) itemClaims!.finishRetake(row.id, result, remote?.hasResult || remote?.final)
       else itemClaims!.report(row.id, 'in_session')
       return
     }

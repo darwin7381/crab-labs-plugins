@@ -2673,6 +2673,57 @@ test('a schedule waits through 4xx and restart for its own result while another 
   expect(client.pendingBytes()).toBe(0)
 })
 
+test('cut retake: Stop during the take is visible even after the old claim is replaced', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const row = r.f.add('cut-during-stop', 'alert')
+  const original = itemRef(row)
+  await r.receiver.receive([original])
+  r.receiver.bind([original], 'adam.reflex.1', 'adam.reflex.1.r1')
+  await r.sync()
+  r.f.advance(46_000)
+  const prior = r.claims.cutBinding(row.id)!
+  expect(prior.ended).toBe(false)
+  const request = r.mode.req
+  const intercept = spyOn(r.mode, 'req').mockImplementation(async (...args) => {
+    const reply = await request(...args)
+    if (args[1].endsWith('/take')) r.receiver.report([original], 'completed')
+    return reply
+  })
+  try { await r.receiver.receive([itemRef(row)], false, 'retake') }
+  finally { intercept.mockRestore() }
+  expect(prior.ended).toBe(true)
+  const claim = row.claim!.id
+  r.claims.finishRetake(row.id)
+  await r.sync()
+  expect(r.f.history.at(-1)?.body).toMatchObject({ outcome: 'completed', claim_id: claim })
+})
+
+test('cut retake: a settled Item retains its response IDs across a restart', async () => {
+  const r = rig()
+  await r.mode.probe()
+  const row = r.f.add('settled')
+  await r.receiver.receive([itemRef(row)])
+  r.claims.bind(row.id, 'main', 'original')
+  r.claims.reply('original', 'conv', '321', 'main')
+  r.claims.report(row.id, 'completed')
+  await r.sync()
+  expect(row.response_message_ids).toEqual(['321'])
+  Object.assign(row, { state: 'waiting', reason: 'cut', response_message_ids: [] })
+  r.f.change(row, 'lease_expired')
+  const restored = new Claims(r.file, r.client, () => {}, () => {}, r.f.now)
+  r.client.watchItemReports(l => restored.replay(l), (...args) => restored.acknowledged(...args))
+  const receiver = new ItemReceiver(r.mode, restored, () => {})
+  expect(restored.completed(row.id, row)).toBe(true)
+  const ref = itemRef(row)
+  await receiver.receive([ref])
+  receiver.report([ref], 'completed')
+  await r.sync()
+  expect(r.outcomes(row.id)).toEqual(['in_session', 'completed', 'completed'])
+  expect(row.response_message_ids).toEqual(['321'])
+  restored.stop()
+})
+
 test('a second claim waits for the first claim’s peer Call result across a restart', async () => {
   const r = rig(), call = '217', result = { outcome: 'ok', body: { format: 'markdown' as const, text: 'peer receipt from A' } }
   await r.mode.probe()

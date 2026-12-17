@@ -196,8 +196,9 @@ export class Claims implements ClaimStore {
   cutBinding(id: string) {
     const row = this.rows[id]
     if (!row?.in_session_at || !row.session_id || !row.turn || !(row.cutPending || this.owns(id))) return
-    return { session: row.session_id, turn: row.turn, version: row.taken_version ?? row.offer_version ?? 0,
-      ended: !!row.awaitingReceipt, call: row.call_id }
+    return { session: row.session_id, turn: row.turn, version: row.taken_version ?? row.offer_version ?? 0, call: row.call_id,
+      // A Stop can settle this binding while /take is in flight, even before the old report is acknowledged.
+      get ended() { return !!row.awaitingReceipt || row.last_outcome === 'completed' } }
   }
   recoverQueuedCut(ref: ItemRef): boolean {
     const prior = this.cutBinding(ref.onsen_item_id)
