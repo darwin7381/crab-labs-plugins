@@ -43,6 +43,9 @@ function apply(command) {
 writeFileSync(path(), '')
 register()
 const client = new Client({ name: 'control-main', version: '1' }, { capabilities: {} })
+client.fallbackNotificationHandler = n => {
+  if (n.method === 'notifications/claude/channel') appendFileSync(join(dir, 'channel'), n.params.content + '\n')
+}
 await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:' + port + '/mcp')))
 process.stdin.setRawMode(true)
 process.stdin.setEncoding('utf8')

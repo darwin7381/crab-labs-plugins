@@ -4,16 +4,21 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createMain, type MainEnv } from './lanes-main.ts'
+import { WatchStarts } from './watch-starts.ts'
 import { Journal } from './lanes-state.ts'
 
 const mailbox = '〔信箱有 6 件等你決定〕'
 function bench() {
-  const journal = new Journal(join(mkdtempSync(join(tmpdir(), 'main-clear-')), 'state.jsonl'), Date.now)
+  const dir = mkdtempSync(join(tmpdir(), 'main-clear-'))
+  const starts = new WatchStarts(dir)
+  const journal = new Journal(join(dir, 'state.jsonl'), Date.now)
   const pid = 22, sid = randomUUID()
   journal.write('main', String(pid), 'in_turn', { pid, session_id: randomUUID(), prompt_id: 'old' })
   const sent: any[] = []
   const env: MainEnv = {
     agent: 'test', journal, memberState: () => 'idle', pidAlive: () => true, streamOpen: () => true,
+    sessionRegistered: (...args) => { starts.register(...args) },
+    clearQuiet: () => starts.quiet,
     offer: async n => { sent.push(n.params); return true },
     mailboxForDigest: async () => ({ lines: [mailbox], cards: [1] }),
     info: box => ({ text: ['〔車道摘要〕', ...box!.lines].join('\n'), fields: { cards: box!.cards } }),
@@ -26,7 +31,7 @@ function bench() {
   const clear = () => hook('SessionStart', { source: 'clear' })
   const add = (kind: 'handoff' | 'joey' | 'peer', content: string) =>
     m.enqueue(kind, { method: 'notifications/claude/channel', params: { content, meta: { kind } } })
-  return { m, env, sent, clear, hook, add, journal }
+  return { m, env, sent, clear, hook, add, journal, starts, dir, pid }
 }
 
 test('/clear: the queued handoff still goes first, the digest and mailbox ride the next real delivery', async () => {
@@ -70,4 +75,52 @@ test('/clear: an empty pull does not count, the first nonempty pull delivers Joe
   expect(next).toContain('交接')
   expect(next).toContain('車道摘要')
   expect(next).toContain(mailbox)
+})
+
+test('person /clear: no channel push for 60 s, then the same person releases the handoff and interrupted work', async () => {
+  const { add, m, clear, hook, sent, journal, starts, pid, dir } = bench()
+  const held = add('joey', '清除前的原文')
+  const old = m.currentGen()!.session_id
+  journal.write('msg', held, 'bound', { gen: String(pid), prompt_id: 'old', received: 'stop' })
+  const handoff = add('handoff', '積著的交接')
+  await Bun.sleep(0)
+  starts.request(pid, old, 'joey', Date.now(), '90048')
+  await clear()
+  const peer = add('peer', '同事轉交')
+  const other = add('joey', '另一位使用者')
+  const now = Date.now()
+  for (let s = 0; s <= 60; s += 5) {
+    m.streamOpened(pid)
+    await m.tick(now + s * 1000)
+    expect(sent).toHaveLength(0)
+  }
+  expect(new WatchStarts(dir).quiet).toBe(true)
+  expect(starts.personArrived('other', '90049')).toBe(false)
+  expect(starts.personArrived('joey', '90048')).toBe(false)
+  await m.pump()
+  expect(sent).toHaveLength(0)
+  for (const id of [handoff, held, peer, other]) expect(journal.get('msg', id)?.state).toBe('queued')
+  expect(starts.personArrived('joey', '90050')).toBe(true)
+  add('joey', '下一則')
+  await Bun.sleep(0)
+  expect(sent).toHaveLength(1)
+  expect(sent[0].content).toContain('積著的交接')
+  expect(sent[0].content).toContain('清除前的原文')
+  expect(sent[0].content).not.toContain('車道摘要')
+  expect(sent[0].content).not.toContain(mailbox)
+  await hook('UserPromptSubmit', { dids: sent[0].meta.did.split(',') })
+  const more = (await hook('PostToolUse', { tool_name: 'Read' })).additionalContext!
+  expect(more).toContain('下一則')
+  expect(more).toContain('另一位使用者')
+  expect(more).toContain('同事轉交')
+  expect(more).toContain(mailbox)
+})
+
+test('a member control /clear has no person to wait for', async () => {
+  const { starts, pid, m, clear, add, sent } = bench()
+  starts.request(pid, m.currentGen()!.session_id, 'agent')
+  await clear()
+  add('handoff', '交接')
+  await Bun.sleep(0)
+  expect(sent[0].content).toBe('交接')
 })

@@ -9,7 +9,7 @@ import { WatchStarts } from './watch-starts.ts'
 import { WatchWork } from './watch-work.ts'
 import { Registry } from './onsen-status.ts'
 import { MainModelTranscript } from './model-transcript.ts'
-import { MainPaneBinding, stripAnsi, type Snap } from './pane-look.ts'
+import { MainPaneBinding, stripAnsi, type ModelMain, type Snap } from './pane-look.ts'
 
 const fixture = (name: string) => readFileSync(join(import.meta.dir, 'test-fixtures/wo168', name), 'utf8')
 const snap = (ansi: string): Snap => ({ cmd: '2.1.332', path: '.', inMode: false, paneId: '%7', visible: stripAnsi(ansi), visibleAnsi: ansi, text: stripAnsi(ansi) })
@@ -22,12 +22,12 @@ function setup(capture?: (mainSession: string) => Snap | null, scope?: () => () 
   writeFileSync(manifest, JSON.stringify({ model: 'sonnet', model_override: 'previous' }))
   const transcript = new MainModelTranscript(manifest, 'bot', path, e => { throw e })
   const keys: string[] = [], messages: string[] = [], restarts: Array<string | undefined> = []
-  const ctx = { pid: 101, sessionId: 'main', pane: idle, bound: true, unidentified: false, busy: false, send: (_s: string) => {}, press: (_s: string) => {} }
+  const ctx = { pid: 101, sessionId: 'main', pane: idle, bound: true, unidentified: false, busy: false, clearApplied: (_main: ModelMain) => false, send: (_s: string) => {}, press: (_s: string) => {} }
   const record = (label: string, at = new Date(Date.now() + 1)) => {
     const texts = ['<command-name>/model</command-name>', '<local-command-stdout>Set model to `' + label + '`</local-command-stdout>']
     for (const content of texts) appendFileSync(join(dir, ctx.sessionId + '.jsonl'), JSON.stringify({ sessionId: ctx.sessionId, type: 'user', timestamp: at.toISOString(), message: { content } }) + '\n')
   }
-  const ctl = new MainModelControl({ main: () => ctx.unidentified ? 'unidentified' : ctx.bound ? { pid: ctx.pid, sessionId: ctx.sessionId, transcript: join(dir, ctx.sessionId + '.jsonl'), busy: ctx.busy } : null, look: async main => capture ? capture(main.sessionId) : ctx.pane,
+  const ctl = new MainModelControl({ clearApplied: main => ctx.clearApplied(main), main: () => ctx.unidentified ? 'unidentified' : ctx.bound ? { pid: ctx.pid, sessionId: ctx.sessionId, transcript: join(dir, ctx.sessionId + '.jsonl'), busy: ctx.busy } : null, look: async main => capture ? capture(main.sessionId) : ctx.pane,
     type: async (p, s) => { expect(p).toBe('%7'); keys.push(s, 'Enter'); ctx.send(s) },
     restart: async () => { restarts.push(override()) },
     scope, key: async (p, ...k) => { expect(p).toBe('%7'); keys.push(...k); k.forEach(ctx.press) }, idleMs, verifyMs: 600, pollMs: 10, tries, retryDelayMs: 10 }, transcript)
@@ -574,7 +574,7 @@ function clearInto(f: ReturnType<typeof setup>) {
   f.ctx.busy = false
 }
 
-test('a /clear queued behind a running turn is released with Esc at once and needs the new session’s output', async () => {
+test('a /clear queued behind a running turn is released with Esc at once and verified in the new session', async () => {
   const f = setup()
   f.ctx.busy = true
   f.ctx.send = cmd => enqueue(f, cmd)
@@ -999,4 +999,14 @@ test('only the next clear of the bound main within two minutes takes the pending
   starts.request(12, 'old', 'nestor', now)?.()
   starts.register(12, 'new', 'clear', new Date(now + 1000).toISOString())
   expect(starts.registration('new')?.session_start_by).toBeNull()
+})
+
+test('/clear: the bound TUI changed session while the main hook and registry still disagree', async () => {
+  const f = setup()
+  let switched = false
+  f.ctx.send = () => { switched = true; f.ctx.unidentified = true }
+  f.ctx.clearApplied = main => switched && main.pid === f.ctx.pid && main.sessionId === 'main'
+  const result = await f.ctl.command('/clear', async () => {})
+  expect(result).toBe('✅ 主對話已清除')
+  expect(f.keys).toEqual(['/clear', 'Enter'])
 })

@@ -337,3 +337,15 @@ test('the owner’s addressed group /clear reaches the registered main once acro
     { assignees: ['joey'], body: { text: expect.stringContaining('主對話已清除') } },
   ])
 }, 30000)
+
+test('person /clear with lanes off: another sender stays pending until the original sender writes', async () => {
+  const file = join(clearDir, 'channel')
+  const received = () => existsSync(file) ? readFileSync(file, 'utf8') : ''
+  expect((await hand(clearDaemon, cmd(2100, '/clear'), 100)).json.handled_here).toBe(true)
+  const say = (n: number, from: string, text: string) => hand(clearDaemon, cmd(n, text, { kind: 'text', from }), n)
+  expect((await say(2101, 'other', '等下一則')).json.delivered).toBe(true)
+  await sleep(200)
+  expect(received()).not.toContain('等下一則')
+  expect((await say(2102, 'joey', '下一則來了')).json.delivered).toBe(true)
+  expect(await until(() => received().includes('下一則來了') && received().includes('等下一則'), 2000)).toBe(true)
+}, 30000)
