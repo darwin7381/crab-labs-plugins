@@ -1491,6 +1491,52 @@ test('restart cuts both lane claims after Stop merges another alert after the fi
   }
 }, 16000)
 
+test('cut retake: an unknown cut routes once, a second cut rebinds the running lane until exit', async () => {
+  const d = await daemon({}, 200, scriptedLane)
+  const row = d.f.add('cut-running', 'alert', { from: 'alert-dispatcher', reason: 'cut',
+    payload: { text: '[P2] running alert', line: 'call' } })
+  await waitFor(() => !!row.claim?.session_id)
+  const first = row.claim!
+  expect(first.session_id).toMatch(/^adam\.reflex\./)
+  d.f.advance(46_000)
+  expect(row.reason).toBe('cut')
+  await waitFor(() => !!row.claim?.session_id)
+  expect(row.claim!.id).not.toBe(first.id)
+  expect(row.claim!.session_id).toBe(first.session_id)
+  const second = row.claim!.id
+  writeFileSync(join(d.root, 'release-lane'), '')
+  await waitFor(() => row.state === 'completed')
+  expect(d.f.history.filter(h => h.item_id === row.id).map(h => [h.body.claim_id, h.body.outcome]))
+    .toEqual([[first.id, 'in_session'], [second, 'in_session'], [second, 'completed']])
+  expect(d.journal().filter(r => r.rec === 'run' && r.state === 'running')).toHaveLength(1)
+}, 18000)
+
+for (const receipt of [true, false]) test('cut retake: ended alert after main handoff, local receipt=' + receipt, async () => {
+  const { d, offers, hook } = await connectedMain(scriptedLane)
+  const call = '7123', text = '[P2] explicit handover of alert'
+  d.f.scheduleCalls.set(call, { id: call, run: '', result: null })
+  writeFileSync(join(d.root, 'release-lane'), '')
+  const row = d.f.add('cut-ended', 'alert', { from: 'alert-dispatcher', call_id: call, payload: { text, line: 'call' } })
+  await waitFor(() => offers.some(n => n.content.includes(text)), 10000)
+  const offer = offers.find(n => n.content.includes(text))
+  await hook('UserPromptSubmit', { dids: offer.meta.did.split(',') })
+  await waitFor(() => row.claim?.session_id === 'main')
+  const old = row.claim!.id
+  await hook('Stop', { phase: 'final' })
+  await waitFor(() => row.reason === 'owed', 8000)
+  const run = d.journal().find(r => r.rec === 'run' && r.state === 'exited')
+  // A lane can file locally after handing its Call to main. Its receipt is in the audit ledger only.
+  if (receipt) appendFileSync(join(d.lanes, 'ledger.jsonl'), JSON.stringify({ ts: new Date().toISOString(),
+    event: run.event, lane: run.lane, kind: 'receipt', text: 'run -: done — checked the disk' }) + '\n')
+  d.f.advance(46_000)
+  expect(row.reason).toBe('cut')
+  const next = () => d.f.history.filter(h => h.item_id === row.id && h.body.claim_id !== old && h.body.session_id === 'main')
+  await waitFor(() => next().some(h => h.body.outcome === (receipt ? 'completed' : 'owed')))
+  expect(d.f.scheduleCalls.get(call)!.result).toEqual(receipt ? { outcome: 'ok', body: { format: 'markdown', text: 'checked the disk' } } : null)
+  expect(offers.filter(n => n.content.includes(text))).toHaveLength(1)
+  expect(d.journal().filter(r => r.rec === 'run' && r.state === 'running')).toHaveLength(1)
+}, 30000)
+
 test('a second alert of the running incident is taken and merged at its steer hook', async () => {
   const d = await daemon({}, 200, scriptedLane)
   const alert = (id: string, check: string) => d.f.add(id, 'alert', { from: 'alert-dispatcher',
