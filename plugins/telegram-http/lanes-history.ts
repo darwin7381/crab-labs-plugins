@@ -210,6 +210,9 @@ export class LaneHistory {
     return Array.from(this.rows(`SELECT ${location} FROM ledger WHERE event=? AND lane=? AND kind IN ('action','commitment','notify','receipt','fyi') ORDER BY id`,
       [event, lane]), r => ({ text: r.text }))
   }
+  receipt(event: string) {
+    return Array.from(this.rows(`SELECT ${location} FROM ledger WHERE event=? AND kind='receipt' ORDER BY id DESC LIMIT 1`, [event]))[0]
+  }
   messages(id: string, handoff = false) {
     const where = handoff ? "handoff=? AND kind='escalation'" : "msg=? AND kind='action'"
     return this.rows(`SELECT ${location} FROM ledger WHERE ${where} ORDER BY id DESC`, [id])

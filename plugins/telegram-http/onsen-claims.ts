@@ -11,7 +11,7 @@ import { ImmutableReceiptError, receiptMismatch, type ClaimStore, type HeldCall,
 const intermediate = new Set<Outcome>(['in_session', 'owed', 'background', 'stuck', 'deferred'])
 const week = 7 * 86400_000
 type Claim = {
-  claim_id: string; taken_at: string; offer_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
+  claim_id: string; taken_at: string; offer_version?: number; taken_version?: number; session_id?: string; in_session_at?: string; last_outcome?: Outcome
   mail_id?: string; mailText?: string
   turn?: string; registry_session?: string; conversation?: string; message_id?: string; replies?: string[]
   context?: string; read_mail?: string
@@ -26,7 +26,7 @@ function sameState(before: ReceivingState, now: ReceivingState): boolean {
 }
 // Hooks and transcripts identify a Claude process locally. Lane events identify their lane directly.
 const localSession = (row: Claim) => row.registry_session ?? row.session_id
-type Done = { item_id: string; claim_id: string; at: number; version?: number }
+type Done = { item_id: string; claim_id: string; at: number; version?: number; replies?: string[] }
 // The Item lease can end at a handoff or Stop while its Call still belongs to this main.
 type MainCall = HeldCall & { call: string; claim?: string; turn?: string; retiredAt?: number; final?: string }
 const needsReceipt = (row: Claim): boolean => !!(row.scheduled || row.alertCall)
@@ -192,6 +192,21 @@ export class Claims implements ClaimStore {
       && (row.last_outcome === 'in_session' || row.last_outcome === 'owed'))
   }
   inSession(id: string): boolean { return !!this.rows[id]?.in_session_at }
+  cutBinding(id: string) {
+    const row = this.rows[id]
+    if (!row?.in_session_at || !row.session_id || !row.turn || !this.owns(id)) return
+    return { session: row.session_id, turn: row.turn, version: row.taken_version ?? row.offer_version ?? 0,
+      ended: !!row.awaitingReceipt, call: row.call_id }
+  }
+  finishRetake(id: string, result?: ItemResultLine['body']['result'], alreadyFiled = false): void {
+    const row = this.rows[id]
+    if (!row || !this.owns(id)) return
+    if (result && !alreadyFiled && !this.spool.hasCallResult(id, row.call_id)) {
+      const line = this.resultLine(id, row, result)
+      if (!line || !this.recordResult(line, row)) throw new Error('could not restore receipt for ' + id)
+    }
+    this.report(id, 'completed', {}, !alreadyFiled)
+  }
   blocked(): boolean { return this.spool.hasItemReports() }
   completed(id: string, offered?: InboxItem): boolean {
     if (offered?.kind === 'schedule' && this.spool.hasCallResult(id, offered.call_id ?? undefined)) return true
@@ -289,9 +304,18 @@ export class Claims implements ClaimStore {
   }
   stop(): void { for (const timer of this.timers.values()) clearTimeout(timer); this.timers.clear() }
 
-  taken(row: InboxItem, ref: ItemRef, forMain = false): void {
+  taken(row: InboxItem, ref: ItemRef, forMain = false, retake = false): void {
     const claim = row.claim!
-    if (this.rows[row.id]?.claim_id === claim.id) return
+    const prior = this.rows[row.id]
+    if (prior?.claim_id === claim.id) return
+    if (retake && prior?.in_session_at) {
+      // The original run still reports with its original offer version. Only the lease changed.
+      this.rows[row.id] = { ...prior, claim_id: claim.id, taken_at: claim.taken_at, taken_version: row.version,
+        last_outcome: undefined, awaitingReceipt: undefined }
+      this.rememberMainCall(row.id, this.rows[row.id]!)
+      this.save(); this.clock(row.id); this.changed()
+      return
+    }
     const message = row.message_id ?? row.payload?.message_id
     const context = messageContext(row)
     const run = row.kind === 'schedule' || row.kind === 'alert' ? runOf(Object.fromEntries(row.refs.map(r => [r.kind, r.value])), row.payload.run_id) : null
@@ -301,6 +325,7 @@ export class Claims implements ClaimStore {
       ...(row.kind === 'alert' && call && { alertCall: true }),
       ...(row.kind === 'mail' && row.mail_id && row.payload.ring !== true && row.payload.wake !== 'mail' && { mail_id: row.mail_id }),
       ...(message != null ? { message_id: String(message) } : {}), ...(context ? { context } : {}) }
+    if (ref.reason === 'cut') this.rows[row.id]!.replies = this.done.findLast(d => d.item_id === row.id)?.replies
     this.rememberMainCall(row.id, this.rows[row.id]!)
     this.save(); this.clock(row.id); this.changed()
   }
@@ -573,7 +598,7 @@ export class Claims implements ClaimStore {
     if (accepted && ['completed', 'stopped', 'not_applied'].includes(body.outcome)) this.receivers.delete(id)
     if (accepted && body.outcome === 'completed' && item?.state === 'completed') {
       if (!this.done.some(d => d.claim_id === body.claim_id && d.item_id === id))
-        this.done.push({ item_id: id, claim_id: body.claim_id, at: this.now(), version: item.version })
+        this.done.push({ item_id: id, claim_id: body.claim_id, at: this.now(), version: item.version, replies: body.response_message_ids })
       for (const [sid, wait] of this.waits) {
         wait.ids = wait.ids.filter(waiting => waiting !== id)
         if (!wait.ids.length) this.waits.delete(sid)

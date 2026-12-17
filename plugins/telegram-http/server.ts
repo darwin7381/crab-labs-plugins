@@ -5851,6 +5851,26 @@ async function routeInboxItem(row: InboxItem, change?: 'edited' | 'version'): Pr
   const suppliedKind = row.payload.from_kind ?? row.from_kind
   const kind = row.kind === 'message' && suppliedKind == null ? await dmNames.kindOf(row.from) : suppliedKind
   const item = itemRef(row, kind)
+  if (!ROAMER && row.reason === 'cut' && row.state === 'waiting') {
+    const prior = itemClaims!.cutBinding(row.id)
+    // An active main person delivery already settles its original claim at Stop.
+    if (prior && !(prior.session === 'main' && personMessage(item))) {
+      if (row.version <= prior.version) return
+      const ended = prior.ended || (prior.session !== 'main' && Lanes.cutLaneEnded(row.id, prior.turn))
+      const call = ended && prior.call && prior.call === row.call_id ? prior.call : undefined
+      const result = call ? Lanes.cutReceipt(row.id, call) : undefined
+      const remote = call ? await onsen!.receiptCallState(call) : undefined
+      if (call && !remote) throw new Error('could not check cut Call ' + call)
+      const { given, gone } = await itemReceiver!.receive([item], false, 'retake')
+      if (!given.has(row.id)) {
+        if (!gone.has(row.id)) throw new Error('could not retake cut Item ' + row.id)
+        return
+      }
+      if (ended) itemClaims!.finishRetake(row.id, result, remote?.hasResult || remote?.final)
+      else itemClaims!.report(row.id, 'in_session')
+      return
+    }
+  }
   if (change) {
     Lanes.updateWaitingItem(item, change === 'edited' ? { content: String(row.payload.text ?? ''), at: row.updated_at } : undefined)
     return

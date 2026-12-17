@@ -4560,6 +4560,31 @@ export function offerMissed(id: string, outcome: 'not_taken' | 'superseded' = 'n
 export function unboundOutcome(id: string): 'superseded' | 'not_taken' { return main?.unboundOutcome(id) ?? 'not_taken' }
 export function itemWriteSettled(write: ItemWrite, row?: InboxItem): void { main?.itemWriteSettled(write, row) }
 export function routeResume(ref: ItemRef, text: string): void { main.routeResume(ref, text) }
+
+/** A closed event alone isn't a finished run: tools can meet its last obligation before the process exits. */
+export function cutLaneEnded(id: string, turn: string): boolean {
+  for (const run of queue.values()) if (run.run === turn) return false
+  for (const event of journal.scan('event', { reference: 'event-item:' + id })) {
+    for (const run of journal.runsFor(event.id)) if (run.run === turn && run.state === 'exited') return true
+  }
+  return false
+}
+
+/** A lane can file locally after handoff_main. Only a receipt for this very Item and Call is evidence of a result. */
+export function cutReceipt(id: string, call: string) {
+  const records = events.rows(e => e.call_id === call, { reference: 'event-item:' + id })
+  for (const e of records.reverse()) {
+    const receipt = history().sync('ledger').receipt(e.id)
+    if (!receipt) continue
+    const match = /^run -: ([\w-]+)(?: — ([^\n]*))?(?:\n|$)/.exec(receipt.text)
+    if (!match) return
+    const outcome = btccOutcome(match[1]).replaceAll('-', '_')
+    if (!['ok', 'nothing_to_do', 'failed'].includes(outcome)) return
+    const report = cleanReport(receipt.refs?.report)
+    const text = report ? [report.happened, report.did, report.promised, report.needs_main].join(' ') : match[2] ?? ''
+    return scheduledResult(outcome, stripMarkup(text), receipt.refs?.steps)
+  }
+}
 let onGateOpen: (() => void) | undefined
 export function observeItemGates(open?: () => void): void { onGateOpen = open }
 
