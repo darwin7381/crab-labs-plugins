@@ -67,6 +67,16 @@ agy --output-format stream-json --sandbox --mode auto --disable-slash-commands -
    - A person's message comes on the same inbox as an item of kind `person_message` (Onsen 0.33.0, WO-193): a message a bridge carried in from Telegram (`via: telegram`), or one written on the page for an agent Onsen gives page messages this way (`via: web`). It is a job as a page `say` is: the same session (the chat's, or the conversation's when it has no client chat), folder, run and delivery facts. Its text may be empty (a photo with no caption). Attachments with a `url` are downloaded; ones without (a file only Telegram has) are named in the prompt as not available. What it replies to, the quoted passage and where it was forwarded from go into the prompt too. A `person_edit` is logged and acked; it starts nothing.
    - Each item is first written to the state file, then acked.
    - Not work, acked and left alone: silent notices, mail bells, Action presses, and anything that is neither a Call nor a reply. A peer_call that arrives without its Call id is looked up by its number once after 35 s. If it still has none, it is a poke.
+   - **On take (WO-212, `ONSEN_TAKE`).** Onsen switches a member from this pull to Items one member at a time (CONTRACT §4b). With `ONSEN_TAKE=<member>` (or `*`) the runner asks Onsen which path its member is on, with the daemons' own take code (`onsen-take.ts` TakeMode, `onsen-items.ts` ItemPeek, `onsen-receive.ts` ItemReceiver):
+     - Onsen says pull (`409 not_take_member`): the pull and the forms inbox above run exactly as without the switch. Asked again every minute.
+     - Onsen says take: the pull and the forms inbox stop. What the pull took and did not ack blocks the first take until Chiron decides each one (ruling 99, the daemons' rule). Then the runner peeks at its waiting Items (`GET /v1/members/<m>/items?wait=25&connector=…`) and takes them by id (`POST …/items/take`, an Idempotency-Key):
+       - a person's message (`message`; also a typed command, `control` with a message): taken at once, a job as above; messages that come in while its session runs join its next run (WO-236), each reported on its own;
+       - a Call (`call`, `schedule`, `alert`): taken when a slot is free (`CODEX_RUNNER_MAX` counts the jobs not yet started too), else left waiting in Onsen, where its Call stays queued, and taken when a job ends;
+       - not work, taken and settled with no job: `notice`, `keepwarm`, `resume`, `self` and a form answer → `completed`; a press (`control` with no message) → `not_applied`; an edit of a message already taken (`edit_of_item_id`) → `completed`, noted as `person_edit` was;
+       - a `mail` is left waiting: Codex reads no mailbox.
+     - Each Item is reported once per claim, from the state file's outbox (`PUT /v1/items/<id>/report`, retried until Onsen says 200; nothing new is taken while a report waits): `in_session` when its job starts, `completed` when the job is over. A failed run is `completed` too; its Call's result says `failed` (ruling 58). A Call's result goes first, result-only (`PUT /v1/calls/<id>/state {result}`), and the Item is reported only after Onsen took it (ruling 87). No accepted / running PUTs and no delivery facts on take: the Item is the receipt.
+     - The claims are renewed by the status report (`connector`, `held_item_ids`, every 15 s). A restart keeps them: the next process follows the run and reports the same claim. If the runner was away longer than 45 s, the Item comes back `waiting` (cut); it is taken again for the same job, never a second one. A settled Item Onsen gives again is completed at once.
+     - Unset: pull only, as before (no probe).
 2. **Session.** A Codex session belongs to a thread, not to a whole conversation (Chiron's ruling, mesh 12527, 11-26 08:21Z; the same rule as our own agents, where a thread belongs to one session).
    - An agent's item that carries a thread (`payload.thread` or `refs.thread`) belongs to that thread's session. The first item starts it and the next ones resume it.
    - An item that carries no thread starts a new session with a new thread `codex#t-<12 hex>`. The answer carries that thread: the reply's `payload.thread` and `refs.thread`, and a line in the Call's result.
@@ -185,6 +195,7 @@ bun codex-runner.ts --profile       # once: display name Codex, role 外部模�
 | `CODEX_RUNNER_HOME_THREAD` | unset | `<agent>#t-<hex>`: a Call or follow-up that carries no thread (a schedule's run, a peer's call) joins this thread's one session instead of starting a new one, so a member called every 30 minutes keeps one line of thought (12-16, Joey TG nestor:13383). They run one at a time, in arrival order. Items carrying their own thread, and Joey's DM, keep their own sessions. Not a thread: ignored, named once in the log at start |
 | `CODEX_RUNNER_REPORT_CONVERSATION` | unset | an Onsen conversation id (KOT Astra: `263`, Joey's DM with it): the answer of every Call from the scheduler (`sender` scheduler or `refs.schedule`) is also written into that conversation, so the person sees each scheduled report (12-16, Joey TG nestor:13375, Nestor mesh 44318). Answers to peers' Calls go to the peer only. Once per run (its own key `…:report`), retried until Onsen takes it. Not an id: ignored, named in the log at start |
 | `CODEX_RUNNER_TMUX_ROOT` | `/tmp` | each job's own `TMUX_TMPDIR` is `<root>/cx-<agent>-<job>` |
+| `ONSEN_TAKE` | unset | `<member>[,…]` or `*` (the daemons' switch): this member may be on take; Onsen says which (above). The connector id is `<state dir>/onsen/connector-id`; the state file keeps the claims (`items`) and the reports not yet taken (`item_reports`) |
 
 ## Every job's own tmux (Chiron mesh 14825)
 
@@ -204,7 +215,7 @@ Verified 11-29 03:0xZ with real `#dev` items on both machines (j194 Mac mini, j3
 
 ## Tests
 
-`bun test codex-runner/codex-runner.test.ts` from `plugins/telegram-http`. The tests use a fake Onsen (`Bun.serve`) and a fake codex (`fake-codex.ts`), and nothing reaches Onsen or OpenAI. The real tmux is never run: the per-job tmux tests use a stand-in that logs its arguments.
+`bun test codex-runner/codex-runner.test.ts` from `plugins/telegram-http`. The tests use a fake Onsen (`Bun.serve`, with the §4b Item endpoints for `WO-212: take`) and a fake codex (`fake-codex.ts`), and nothing reaches Onsen or OpenAI. The real tmux is never run: the per-job tmux tests use a stand-in that logs its arguments.
 
 ## Development items (`#dev`, Chiron mesh 13257)
 

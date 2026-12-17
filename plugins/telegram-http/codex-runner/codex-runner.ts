@@ -7,6 +7,12 @@
 //             and the follow-ups in a Codex thread, and the forms inbox (GET /forms/inbox?wait=25, POST /forms/ack) for what Joey says on the page
 //             (items marked `say`). Every item is first written to this program's state file, then acked. Not taken as work: a silent notice, a mail
 //             bell, a press, a poke that is no Call.
+//   items     WO-212 (CONTRACT §4b; ONSEN_TAKE=<member>): Onsen switches a member to take. The runner asks which path it is on with the daemons'
+//             take code (TakeMode, ItemPeek, ItemReceiver): on pull the above, unchanged; on take the pull and the forms inbox stop and Items are
+//             taken by id, each reported once from the state file's outbox (items.ts): in_session at the job's start, completed at its end (after
+//             its Call's result landed, result-only). A Call is taken when a slot is free, else it waits in Onsen; a message always; not work is
+//             settled with no job; a mail is left waiting. Claims renewed by the status report (held_item_ids); a restart resumes them, a claim
+//             that lapsed is taken again for the same job.
 //   person    (WO-196 stage one, Onsen 0.33.0 person_message / 0.35.0 new-style writes) a person's message (a bridge carried it in from Telegram,
 //             or the page wrote it) comes on the same inbox as an item of kind `person_message`: a job as a page `say` is (the same session, folder,
 //             run, delivery facts), its text possibly empty (a photo with no caption), its attachments fetched when they have a url and named in the
@@ -59,7 +65,11 @@ import { OnsenInbox, OnsenPuller, itemKey, type HandResult, type PullItem } from
 import { redact } from '../duty-officer.ts'
 import { ObservationAccepts, featureOn } from '../onsen-accepts.ts'
 import { BridgeSwitch } from '../onsen-connector.ts'
-import { fleetConfigApplied } from '../fleet-config.ts'
+import { fleetConfigApplied, switchOn } from '../fleet-config.ts'
+import { TakeMode } from '../onsen-take.ts'
+import { ItemPeek, itemRef, type InboxItem } from '../onsen-items.ts'
+import { ItemReceiver, type ClaimStore } from '../onsen-receive.ts'
+import { RunnerItems, type ItemsState } from './items.ts'
 import { MAX_AGENT_ROWS } from '../onsen-agent-rows.ts'
 import { ObservationPut } from '../onsen-observation.ts'
 import type { JobActivity, Observation } from '../screen-status.ts'
@@ -122,6 +132,12 @@ export type Cfg = {
    *  TG nestor:13375 「收他的回報」: Joey saw none of KOT Astra's 30-minute runs and took it for 5 hours idle): the answer of a Call from the
    *  scheduler is also written into it (his phone rings). A peer's Call is answered to the peer only. null: none */
   reportConversation?: string | null
+  /** ONSEN_TAKE=<member>|* (WO-212, the daemons' switch): this member may be on take. Onsen says which (TakeMode's probe, the daemons'
+   *  code): take → Items taken and reported; pull (409 not_take_member) → the pull and the forms inbox exactly as before. Unset: pull only,
+   *  no probe (as before this switch existed) */
+  take?: boolean
+  /** tests: the take probe's recheck delays capped at this (TakeMode waits 45–60 s between probes) */
+  takeRecheckMs?: number
   log?:(level: 'info' | 'warn' | 'error', msg: string) => void; now?: () => number; heartbeatMs?: number; declareRetryMs?: number
 }
 /** the #dev repo shortcuts: name → local path (Chiron mesh 13257: a shortcut, never a list that refuses the others) */
@@ -189,6 +205,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Cfg {
     alertTo: MEMBER_NAME_RE.test((env.CODEX_RUNNER_ALERT_TO ?? '').trim()) ? env.CODEX_RUNNER_ALERT_TO!.trim() : null,
     homeThreadBad: (env.CODEX_RUNNER_HOME_THREAD ?? '').trim() && !THREAD_RE.test(env.CODEX_RUNNER_HOME_THREAD!.trim()) ? env.CODEX_RUNNER_HOME_THREAD!.trim().slice(0, 60) : null,
     reportConversation: /^[A-Za-z0-9_-]{1,64}$/.test((env.CODEX_RUNNER_REPORT_CONVERSATION ?? '').trim()) ? env.CODEX_RUNNER_REPORT_CONVERSATION!.trim() : null,
+    take: switchOn(env.ONSEN_TAKE, agent),
     tmuxBin: tmuxBinOf(env), tmuxRoot: ((env.CODEX_RUNNER_TMUX_ROOT ?? '').trim() || '/tmp').replace(/\/+$/, '') || '/tmp',
     model: /^[A-Za-z0-9._:-]{1,80}$/.test((env.CODEX_RUNNER_MODEL ?? '').trim()) ? env.CODEX_RUNNER_MODEL!.trim() : null,
     effort: effort(env.CODEX_RUNNER_EFFORT),
@@ -292,15 +309,17 @@ export class Onsen {
     } catch { this.tok = { mtime: -1, value: null } }
     return this.tok.value
   }
-  /** one JSON request to base + path; null = no credential; throws on a network error or the timeout */
-  async req(method: string, path: string, body?: unknown, timeoutMs = 15_000): Promise<Answer> {
+  /** one JSON request to base + path; null = no credential; throws on a network error or the timeout. headers / signal: the take code's
+   *  (an Idempotency-Key on a take; the peek's abort) */
+  async req(method: string, path: string, body?: unknown, timeoutMs = 15_000, headers?: Record<string, string>, signal?: AbortSignal): Promise<Answer> {
     const t = this.token()
     if (!t) {
       if (method !== 'GET') warnWrite(this.writeLog, method, path, body, 'no mesh credential')
       return null
     }
-    return serviceJson(this.fetch, this.writeLog, this.base + path, { method, headers: { Authorization: `Bearer ${t}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(timeoutMs) }, body)
+    const timeout = AbortSignal.timeout(timeoutMs)
+    return serviceJson(this.fetch, this.writeLog, this.base + path, { method, headers: { ...(headers ?? {}), Authorization: `Bearer ${t}`, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: signal ? AbortSignal.any([timeout, signal]) : timeout }, body)
   }
   /** POST /v1/files: the file's bytes, its type, its name (percent-encoded), an Idempotency-Key */
   async upload(file: string, name: string, mime: string, idem: string, timeoutMs = 300_000): Promise<Answer> {
@@ -355,6 +374,11 @@ export type Job = {
   answer_to?: string
   /** a schedule's run: the conversation its answer is also written into (CODEX_RUNNER_REPORT_CONVERSATION, set at intake) */
   report_to?: string
+  /** WO-212: the Onsen Item this job came from (its member on take): in_session when it starts, completed when it is over (after its Call's
+   *  result landed); the claim is in state.items. None: a job from the pull or the forms inbox */
+  item_id?: string
+  /** WO-212: the answer written into a person's conversation (the completed report's response_message_ids) */
+  answer_mid?: string
   updated_at?: string; first_started_at?: string
   before?: Record<string, string>
   outcome?: 'completed' | 'failed'; result_text?: string; files?: string[]; skipped_files?: string[]
@@ -369,7 +393,7 @@ export type Job = {
 export type Sess = { dir: string; conversation_id: string | null; session_id: string | null; runs: number; thread: string | null; first_number: number | null }
 export type State = { v: 1; seq: number; jobs: Job[]; sessions: Record<string, Sess>; says: string[]
   span: { id: string; started_at: string; trigger: any } | null; last_turn: { id: string; outcome: 'done' | 'failed'; ended_at: string } | null
-  idle_since: string | null; last_activity_at: string | null }
+  idle_since: string | null; last_activity_at: string | null } & ItemsState
 const BUSY: ReadonlySet<JobState> = new Set(['starting', 'running', 'finishing'])
 const OPEN: ReadonlySet<JobState> = new Set(['lookup', 'queued', 'starting', 'running', 'finishing'])
 const KEEP_DONE = 200
@@ -689,6 +713,18 @@ export class CodexRunner {
   private stopped = false
   private formsLoop: Promise<void> | null = null
   private formsWake: (() => void) | null = null
+  /** the forms inbox is polled (always on pull; with ONSEN_TAKE only while Onsen says the member is on pull) */
+  private formsOn = false
+  // WO-212 (CONTRACT §4b): the take, the daemons' code (TakeMode, ItemPeek, ItemReceiver); null without ONSEN_TAKE
+  readonly take: TakeMode | null = null
+  private readonly peek: ItemPeek | null = null
+  private readonly receiver: ItemReceiver | null = null
+  readonly items: RunnerItems
+  /** Onsen last said take (the take started) rather than pull (409 not_take_member): a Call's result then goes result-only */
+  private onTake = false
+  private legacyOn = false
+  private pullerStopping: Promise<void> | null = null
+  private mailNamed = new Set<string>()
   readonly stats = { taken: 0, ignored: 0, says: 0, persons: 0, edits: 0, runs: 0, completed: 0, failed: 0, reports_retried: 0, last_error: null as string | null }
 
   constructor(readonly cfg: Cfg) {
@@ -698,7 +734,26 @@ export class CodexRunner {
     this.inbox = new OnsenInbox({ file: join(cfg.stateDir, 'onsen-inbox.json'), log: (l, m) => this.log(l, m) })
     this.puller = new OnsenPuller({ req: (m, p, b, t) => this.onsen.req(m, p, b, t), base: cfg.base, inbox: this.inbox, host: cfg.host,
       deliver: it => this.deliver(it), log: (l, m) => this.log(l, m), waitS: cfg.waitS })
-    this.obs = new ObservationPut({ agent: cfg.agent, on: () => !this.stopped, put: (o, t) => this.onsen.req('PUT', `/v1/members/${cfg.agent}/observation`, o, t),
+    this.items = new RunnerItems({ state: () => this.state, save: () => this.save(), req: (m, p, b, t) => this.onsen.req(m, p, b, t),
+      log: (l, m) => this.log(l, m), now: cfg.now, retryMs: cfg.retryMs, changed: () => { if (!this.stopped) this.obs.update(this.observation()) },
+      drained: () => { if (this.take?.canReceive) this.peek!.reset() } })
+    if (cfg.take) {
+      const cap = cfg.takeRecheckMs
+      const mode = this.take = new TakeMode(cfg.agent, (m, p, b, t, h, s) => this.onsen.req(m, p, b, t, h, s), can => this.takeChanged(can),
+        (line, level = 'info') => this.log(level, line), { stateDir: cfg.stateDir },
+        (fn, ms) => setTimeout(fn, cap ? Math.min(ms, cap) : ms))
+      // ruling 99 (三): what the old pull took and did not ack is Chiron's to decide, one by one; the pull is stopped first (its long poll answered)
+      mode.beforeFirstTake = async () => { await this.stopLegacy(); return this.inbox.legacyPending() }
+      // the pull and the forms inbox run only while Onsen says pull (409 not_take_member), as the daemons' form poll does
+      mode.watchForms({ start: () => this.startLegacy(), stop: () => void this.stopLegacy() })
+      this.receiver = new ItemReceiver(mode, this.items as unknown as ClaimStore, at => this.peek!.dueAt(at), () => this.peek!.reset())
+      this.peek = new ItemPeek(mode, () => this.items.index(), (row, change) => this.routeItem(row, change), () => !this.stopped && !this.items.blocked())
+    }
+    this.obs = new ObservationPut({ agent: cfg.agent, on: () => !this.stopped, put: async (o, t) => {
+        const r = await this.onsen.req('PUT', `/v1/members/${cfg.agent}/observation`, o, t)
+        if (o.connector && r?.status === 409 && r.json?.error?.code === 'not_current_connector') this.take?.unconfirmed(r)
+        return r
+      },
       accepts: list => this.accepts.replace(list), refresh: () => this.obs.update(this.observation()), exception: line => this.log('warn', `observation rejected: ${JSON.stringify(line).slice(0, 500)}`),
       log: (l, m) => this.log(l, m), now: cfg.now }, cfg.heartbeatMs ? { heartbeatMs: cfg.heartbeatMs } : {})
   }
@@ -751,8 +806,15 @@ export class CodexRunner {
     else this.log('info', this.cfg.codexHome ? `Codex runs with its own home ${this.cfg.codexHome} (HOME ${this.cfg.childHome})` : 'Codex runs with the inherited home (CODEX_RUNNER_CODEX_HOME=inherit)')
     this.installTmuxShim()
     this.recover()
-    this.puller.start()
-    this.formsLoop = this.pullForms()
+    if (this.take) {
+      // WO-212: Onsen says which path this member is on (the daemons' probe); the pull starts only on its explicit pull answer
+      this.log('info', `ONSEN_TAKE: ${this.cfg.agent} may be on take (connector ${this.take.connector}); asking Onsen which path it is on`)
+      this.items.start()
+      void this.take.probe()
+    } else {
+      this.puller.start()
+      this.startForms()
+    }
     this.changed()
     this.pump()
     this.later(1_000, () => void this.declareWork(0))
@@ -826,10 +888,14 @@ export class CodexRunner {
     if (this.stopped) return
     this.stopped = true
     this.obs.stop()
+    this.take?.stop()
+    this.peek?.stop()
+    this.items.stop()
     for (const t of this.timers) clearTimeout(t)
     this.timers.clear()
+    this.formsOn = false
     this.formsWake?.()
-    await Promise.allSettled([this.puller.stop(), this.formsLoop])
+    await Promise.allSettled([this.puller.stop(), this.formsLoop, this.pullerStopping])
     this.save(true)
     if (o.offline !== false) {
       try { await this.onsen.req('PUT', `/v1/members/${this.cfg.agent}/observation`, this.observation(true), 5_000) } catch {}
@@ -849,11 +915,17 @@ export class CodexRunner {
 
   // ---------------------------------------------------------------- take: the Calls
   /** a pulled item → a job (written before Onsen hears the ack), or nothing */
-  async deliver(it: PullItem): Promise<HandResult> {
+  async deliver(it: PullItem, itemId?: string): Promise<HandResult> {
     if (this.stopped) throw new Error('stopping: left pending for the next start')   // the puller keeps it, in order
     const key = itemKey(it)
-    if (key && this.inbox.seen(key)) return 'duplicate'
-    if (it.kind === 'person_message') return this.takePerson(it, key)
+    const p = (it.payload ?? {}) as Record<string, any>
+    const callId = (it as any).call_id != null ? String((it as any).call_id) : null
+    // WO-212: an Item for what the pull already made a job of (a switch with that job still open): the job keeps going and reports the Item
+    if (key && this.inbox.seen(key)) {
+      if (itemId) this.adoptItem(itemId, j => callId ? j.call_id === callId : j.number != null && j.number === p.msg_id && j.caller === it.sender)
+      return 'duplicate'
+    }
+    if (it.kind === 'person_message') return this.takePerson(it, key, itemId)
     if (it.kind === 'person_edit') {
       const e = (it.payload ?? {}) as Record<string, any>
       this.stats.edits++
@@ -861,13 +933,15 @@ export class CodexRunner {
       if (key) this.inbox.record(key)
       return 'delivered'
     }
-    const p = (it.payload ?? {}) as Record<string, any>
-    const callId = (it as any).call_id != null ? String((it as any).call_id) : null
-    if (callId && this.state.jobs.some(j => j.call_id === callId || j.answer_to === callId)) { if (key) this.inbox.record(key); return 'duplicate' }
+    if (callId && this.state.jobs.some(j => j.call_id === callId || j.answer_to === callId)) {
+      if (itemId) this.adoptItem(itemId, j => j.call_id === callId || j.answer_to === callId)
+      if (key) this.inbox.record(key)
+      return 'duplicate'
+    }
     let answering: { job: Job; callId: string } | null = null
     if (callId && it.kind === 'peer_call') {
       const c = await this.callRecord(callId)
-      if (c && c.caller === this.cfg.agent) return this.takeAnswer(it, key, callId, Number.isInteger(Number(c.number)) ? Number(c.number) : null)
+      if (c && c.caller === this.cfg.agent) return this.takeAnswer(it, key, callId, Number.isInteger(Number(c.number)) ? Number(c.number) : null, itemId)
       if (c) answering = await this.answersOwnCall(c)                // a new Call that answers one this member made: its own Call, run where that one was made
     }
     const n = Number.isInteger(p.msg_id) ? p.msg_id : Number.isInteger(it.refs?.btcc_msg_id) ? it.refs!.btcc_msg_id as number : null
@@ -903,6 +977,7 @@ export class CodexRunner {
       this.log('info', `${j.id}: Call ${callId} from ${it.sender} answers ${this.cfg.agent}'s Call ${answering.callId} (made by ${o.id}): run in its session`
         + (j.conversation_id ? `, the reaction also into conversation ${j.conversation_id}` : ''))
     }
+    this.fromItem(j, itemId)
     this.state.jobs.push(j)
     this.stats.taken++
     this.log('info', `${j.id}: ${callId ? `Call ${callId}` : followUp ? `a reply to #${p.reply_to_id} (no Call)` : `peer_call #${n} without a Call yet (looked up in ${Math.round(this.cfg.lookupDelayMs / 1000)} s)`} from ${it.sender}, thread ${t}${thread ? (this.state.sessions[j.key] ? ' (its session)' : ' (a new session)') : home ? ` (the home thread${this.state.sessions[j.key] ? '' : ', a new session'})` : ' (new)'}, ${atts.length} attachment(s): ${j.state}`)
@@ -925,6 +1000,7 @@ export class CodexRunner {
     } else {
       j.state = 'skipped'; j.why = r ? 'no Call for it (a poke or a notice): not work' : 'Onsen did not answer the lookup'
       this.log('info', `${j.id}: ${j.why}`)
+      this.itemDone(j)
     }
     this.changed(j)
     this.pump()
@@ -978,7 +1054,7 @@ export class CodexRunner {
   /** WO-237 (Mnemosyne #209963; j44: Nestor's answer to KOT Astra's Call 19779 was taken for a new Call, refused 403 and dropped): the answer to
    *  a Call this member made goes back into the session that made it. Made for a person (the person's conversation): read there, the reaction
    *  answered into that conversation. Made for anything else: read in that session, answered to nobody */
-  private takeAnswer(it: PullItem, key: string | null, callId: string, number: number | null): HandResult {
+  private takeAnswer(it: PullItem, key: string | null, callId: string, number: number | null, itemId?: string): HandResult {
     const p = (it.payload ?? {}) as Record<string, any>
     const origin = this.originOf(callId)
     const atts: Att[] = Array.isArray((it as any).attachments) ? (it as any).attachments.map((a: any) => ({ name: a?.name ?? null, mime: a?.mime ?? null, kind: a?.kind ?? null, url: a?.url ?? null })) : []
@@ -992,6 +1068,7 @@ export class CodexRunner {
       const t = origin?.thread ?? thread ?? this.cfg.homeThread ?? newThread(this.cfg.agent)
       j = { ...base, source: 'call', key: origin?.key ?? `t:${t}`, thread: t, thread_given: true, call_id: null, number: null, no_reply: true, hop: 0 }
     }
+    this.fromItem(j, itemId)
     this.state.jobs.push(j)
     this.log('info', `${j.id}: ${it.sender} 回覆了 ${this.cfg.agent} 打的呼叫 ${callId}${number != null ? `（#${number}）` : ''}：交回 ${origin ? `${origin.id} 的` : '（找不到是哪一件打的）'} session，`
       + (j.source === 'person' ? `讀完的反應回對話 ${j.conversation_id}` : '讀完不回給任何人'))
@@ -1000,7 +1077,7 @@ export class CodexRunner {
     this.pump()
     return 'delivered'
   }
-  private takePerson(it: PullItem, key: string | null): HandResult {
+  private takePerson(it: PullItem, key: string | null, itemId?: string): HandResult {
     const p = (it.payload ?? {}) as Record<string, any>
     const mid = p.message_id != null ? String(p.message_id) : ''
     const conv = p.conversation_id != null ? String(p.conversation_id) : ''
@@ -1010,7 +1087,11 @@ export class CodexRunner {
       if (key) this.inbox.record(key)
       return 'delivered'
     }
-    if (this.state.jobs.some(j => j.message_id === mid) || this.state.says.includes(mid)) { if (key) this.inbox.record(key); return 'duplicate' }
+    if (this.state.jobs.some(j => j.message_id === mid) || this.state.says.includes(mid)) {
+      if (itemId) this.adoptItem(itemId, j => j.message_id === mid)
+      if (key) this.inbox.record(key)
+      return 'duplicate'
+    }
     const cl = p.client && typeof p.client === 'object' ? p.client as Record<string, any> : null
     const chat = cl?.chat != null && String(cl.chat) !== '' ? String(cl.chat) : null
     const raw: any[] = Array.isArray(p.attachments) ? p.attachments : Array.isArray((it as any).attachments) ? (it as any).attachments : []
@@ -1019,22 +1100,62 @@ export class CodexRunner {
     const j: Job = { id: `j${++this.state.seq}`, source: 'person', key: chat ? `say:${chat}` : `conv:${conv}`, text: String(p.text ?? ''), attachments: atts,
       state: 'queued', received_at: this.iso(), message_id: mid, conversation_id: conv, via: String(p.via ?? ''), kind: String(p.kind ?? 'text'),
       caller: String(p.from ?? it.sender ?? ''), fact_ref: factRefOf(p, mid), context: contextOf(p), ...(chat ? { chat } : {}) }
+    this.fromItem(j, itemId)
     this.state.jobs.push(j)
     this.stats.persons++
     this.log('info', `${j.id}: message ${mid} from ${j.caller} via ${j.via || '?'} (conversation ${conv}${chat ? `, chat ${chat}` : ''}), ${atts.length} attachment(s)`
       + `${atts.some(a => !a.url) ? ` (${atts.filter(a => !a.url).length} without a url)` : ''}: queued`)
-    if (!j.fact_ref) this.log('warn', `${j.id}: no client numbers on message ${mid} (client ${JSON.stringify(cl)}): no delivery facts for it`)
+    if (!j.fact_ref && !itemId) this.log('warn', `${j.id}: no client numbers on message ${mid} (client ${JSON.stringify(cl)}): no delivery facts for it`)
     void this.facts(j, ['delivered'])
     this.changed(j)                                                // the job is on disk before its key is
     if (key) this.inbox.record(key)
     this.pump()
     return 'delivered'
   }
+  /** WO-212: a form answer Onsen gave as a `message` Item (joey_form: {id, form_id, chat, title, body, say?}) that is a page say: a say job, as
+   *  the forms inbox made one (Onsen 0.35.5 writes the page's say as person_message; a say row is the old shape, kept for parity) */
+  private takeSay(it: Record<string, any>, itemId: string): void {
+    const mid = String(it.id ?? '')
+    if (!mid) return
+    if (this.state.says.includes(mid) || this.state.jobs.some(j => j.message_id === mid)) { this.adoptItem(itemId, j => j.message_id === mid); return }
+    this.state.says.push(mid)
+    const atts: Att[] = Array.isArray(it.attachments) ? it.attachments.map((a: any) => ({ name: a?.name ?? null, mime: a?.mime ?? null, kind: a?.kind ?? null, url: a?.url ?? null })) : []
+    const j: Job = { id: `j${++this.state.seq}`, source: 'say', key: `say:${it.chat}`, text: String(it.body ?? ''), attachments: atts, state: 'queued',
+      received_at: this.iso(), message_id: mid, chat: String(it.chat ?? ''), caller: 'joey' }
+    this.fromItem(j, itemId)
+    this.state.jobs.push(j)
+    this.stats.says++
+    this.log('info', `${j.id}: message ${mid} from the page (chat ${j.chat}), item ${itemId}: queued`)
+    this.changed(j)
+    this.pump()
+  }
+  /** WO-212: the job came from this Item: it holds the Item's claim until it is over */
+  private fromItem(j: Job, itemId?: string): void {
+    if (!itemId) return
+    j.item_id = itemId
+    this.items.attach(itemId, j.id)
+  }
+  /** WO-212: an Item for work a job already has (the pull made it before the switch, or the same message again): an open job without an Item
+   *  takes this one (it reports it when it is over); otherwise the Item has no job and is settled by the caller */
+  private adoptItem(itemId: string, match: (j: Job) => boolean): void {
+    const j = this.state.jobs.find(x => match(x) && OPEN.has(x.state) && !x.item_id)
+    if (!j) { this.log('info', `item ${itemId}: already handled (${this.state.jobs.find(match)?.id ?? 'no job here'}): no second job`); return }
+    this.fromItem(j, itemId)
+    this.log('info', `item ${itemId}: ${j.id} (${j.state}, from the pull) takes it; reported when it is over`)
+    if (BUSY.has(j.state)) this.items.report(itemId, 'in_session', { session_id: 'main' })
+    this.changed(j)
+  }
 
   // ---------------------------------------------------------------- take: what Joey says on the page
+  private startForms(): void {
+    this.formsOn = true
+    if (this.formsLoop || this.stopped) return
+    this.formsLoop = this.pullForms().finally(() => { this.formsLoop = null; if (this.formsOn && !this.stopped) this.startForms() })
+  }
+  private stopForms(): void { this.formsOn = false; this.formsWake?.() }
   private async pullForms(): Promise<void> {
     let backoff = 0
-    while (!this.stopped) {
+    while (!this.stopped && this.formsOn) {
       try {
         const r = await this.onsen.req('GET', `/forms/inbox?wait=${this.cfg.waitS}`, undefined, (this.cfg.waitS + 15) * 1000)
         if (!r) { await this.pause(60_000); continue }
@@ -1076,6 +1197,117 @@ export class CodexRunner {
     return new Promise(res => { const t = setTimeout(() => { this.formsWake = null; res() }, ms); this.formsWake = () => { clearTimeout(t); this.formsWake = null; res() } })
   }
 
+  // ---------------------------------------------------------------- WO-212: the two paths (ONSEN_TAKE)
+  /** Onsen said pull (409 not_take_member): the pull and the forms inbox, exactly as without ONSEN_TAKE (called again at every recheck) */
+  private startLegacy(): void {
+    if (this.stopped) return
+    this.onTake = false
+    if (!this.legacyOn) this.log('info', `onsen: ${this.cfg.agent} is on pull: the inbox pull and the forms inbox run as before`)
+    this.legacyOn = true
+    this.startForms()
+    if (this.pullerStopping) { void this.pullerStopping.then(() => { if (this.legacyOn && !this.stopped) this.puller.start() }); return }
+    this.puller.start()
+  }
+  /** Onsen said take (or the runner stops): the pull and the forms inbox stop; resolves once the pull's last request is answered */
+  private stopLegacy(): Promise<void> {
+    this.stopForms()
+    if (this.legacyOn) this.log('info', `onsen: the inbox pull and the forms inbox stop`)
+    this.legacyOn = false
+    this.pullerStopping ??= this.puller.stop().finally(() => { this.pullerStopping = null })
+    return this.pullerStopping
+  }
+  /** TakeMode: true when Onsen confirmed take (the reports kept from before go first, then the peek), false while it is paused or stopped */
+  private takeChanged(can: boolean): void {
+    if (can) {
+      this.onTake = true
+      this.log('info', `onsen take: ${this.cfg.agent} takes Items (${this.items.pending() ? 'the reports kept from before go first' : 'nothing kept to report'})`)
+      void this.items.flush()
+      this.peek!.reset()
+    } else this.peek?.stop()
+    if (!this.stopped) this.changed()
+  }
+  /** jobs that hold a slot: the Calls taken but not started count, so a Call is taken only when it can start (queued stays Onsen's waiting) */
+  private openSlots(): number { return this.cfg.max - this.state.jobs.filter(j => OPEN.has(j.state)).length }
+  /** take these rows now (ItemReceiver: POST …/items/take with item_ids, an Idempotency-Key); the ids given */
+  private async takeRows(rows: InboxItem[]): Promise<Set<string>> {
+    if (!this.receiver) return new Set()
+    const res = await this.receiver.receive(rows.map(r => itemRef(r)))
+    return res.given
+  }
+  /** a row the take gave that becomes no job: answered at once (completed, or not_applied for a control it cannot apply) */
+  private async settleRow(row: InboxItem, outcome: 'completed' | 'not_applied', why: string): Promise<void> {
+    if (!(await this.takeRows([row])).has(row.id)) return
+    this.items.takeGiven(row.id)
+    this.stats.ignored++
+    this.log('info', `item ${row.id} #${row.number} (${row.kind}) from ${row.from}: ${why}: ${outcome}, no job`)
+    this.items.report(row.id, outcome, outcome === 'completed' ? {} : { note: why })
+  }
+  /** ItemPeek's route: one waiting row. Not work: taken and settled at once. A message: taken (it may join its session's next run). A Call
+   *  (call / schedule / alert): taken when a slot is free, else left waiting in Onsen (its Call stays queued) until a job ends. A row this
+   *  runner held before (its lease ran out while the runner was away): taken again for the same job, never a second one */
+  private async routeItem(row: InboxItem, change?: 'edited' | 'version'): Promise<void> {
+    if (this.stopped) return
+    const rec = this.items.rec(row.id)
+    if (rec && row.version <= rec.version) return  // a listing older than this runner's own take (every change after it raised the version)
+    const settled = rec?.end === 'completed' || rec?.end === 'not_applied'      // not_taken: handed back on purpose, taken as new below
+    if (rec) this.items.lose(row.id)                // held before: that claim is gone (the row is waiting); taken again below
+    if (rec && (rec.job || settled)) {
+      const job = rec.job ? this.state.jobs.find(j => j.id === rec.job) : undefined
+      if (!(await this.takeRows([row])).has(row.id)) return
+      this.items.takeGiven(row.id)
+      if (job && OPEN.has(job.state)) {
+        this.log('warn', `item ${row.id} (${job.id}) came back waiting (${row.reason ?? change ?? 'its claim lapsed'}): taken again for the same job, no second one`)
+        if (BUSY.has(job.state)) this.items.report(row.id, 'in_session', { session_id: 'main' })
+        return
+      }
+      // its job is over (or it never had one): Onsen gave back what is done; completed again, never run twice (CONTRACT §4b 舊資料)
+      this.log('warn', `item ${row.id} came back waiting after it was settled${job ? ` (${job.id} ${job.state})` : ''}: completed again, no job`)
+      this.items.report(row.id, 'completed', job?.answer_mid ? { response_message_ids: [job.answer_mid] } : {})
+      return
+    }
+    const p = (row.payload ?? {}) as Record<string, any>
+    switch (row.kind) {
+      case 'mail':                    // a mailbox mail: this member reads no mailbox; the row stays waiting in Onsen (its deadline tells the sender)
+        if (!this.mailNamed.has(row.id)) { this.mailNamed.add(row.id); this.log('info', `item ${row.id} #${row.number}: mail from ${row.from}: left waiting (${this.name} reads no mailbox)`) }
+        return
+      case 'notice': case 'keepwarm': case 'resume': case 'self':
+        return this.settleRow(row, 'completed', `a ${row.kind}: noted`)
+      case 'control':
+        if (!(p.message_id != null && p.conversation_id != null)) return this.settleRow(row, 'not_applied', 'a press or command for a Telegram daemon (this member has none)')
+        break                         // a person's typed command: their message, as before (person_message kind command)
+      case 'message': case 'call': case 'schedule': case 'alert':
+        break
+      default:
+        this.log('warn', `item ${row.id} #${row.number}: kind ${row.kind} is not known here: left waiting`)
+        return
+    }
+    if (row.kind === 'message' || row.kind === 'control') {
+      if (row.edit_of_item_id) return this.settleRow(row, 'completed', `person_edit of message ${p.message_id ?? '?'} (item ${row.edit_of_item_id})`)
+      if (p.form_id != null && p.say !== true) return this.settleRow(row, 'completed', `form ${p.form_id}: a form answer, not a message`)
+    } else if (this.openSlots() <= 0) return   // stays waiting (queued in Onsen) until a job ends (after() looks again)
+    if (!(await this.takeRows([row])).has(row.id)) return
+    const given = this.items.takeGiven(row.id) ?? row
+    const kinds: Record<string, string> = { call: 'peer_call', schedule: 'scheduled', alert: 'alert', message: 'person_message', control: 'person_message' }
+    const gp = (given.payload ?? {}) as Record<string, any>
+    const it: PullItem = { seq: given.number, sender: given.from, relay: given.relay ?? null, kind: kinds[given.kind] ?? given.kind, payload: gp,
+      call_id: given.call_id ?? null, refs: Object.fromEntries((given.refs ?? []).map(r => [r.kind, r.value])),
+      ...(Array.isArray(gp.attachments) && given.kind !== 'message' && given.kind !== 'control' ? { attachments: gp.attachments } : {}) } as PullItem
+    try {
+      if (gp.form_id != null) this.takeSay(gp, given.id)
+      else if (it.kind === 'person_message') this.takePerson(it, null, given.id)
+      else await this.deliver(it, given.id)
+    } catch (e) {
+      // not_taken: back to waiting at once (a failure, as the contract counts one), taken again by the next peek or the next start
+      this.log('warn', `item ${given.id}: not made a job (${e instanceof Error ? e.message : e}): not_taken`)
+      this.items.report(given.id, 'not_taken', { note: `codex-runner: ${e instanceof Error ? e.message : e}`.slice(0, 300) })
+      return
+    }
+    const r = this.items.rec(given.id)
+    if (r && !r.job && !r.end) {                    // not work (a duplicate, a notice, a peer_call that is no Call): settled, no job
+      this.items.report(given.id, 'completed')
+    }
+  }
+
   // ---------------------------------------------------------------- at most N at once, one per conversation
   busy(): Job[] { return this.state.jobs.filter(j => BUSY.has(j.state)) }
   pump(): void {
@@ -1109,6 +1341,8 @@ export class CodexRunner {
   private async begin(j: Job): Promise<void> {
     j.state = 'starting'
     if (j.source === 'person') this.mergeQueued(j)
+    // WO-212: the Item is in the session now (its Call reads running); the messages merged into this run with it
+    for (const x of [j, ...(j.merged ?? []).map(id => this.state.jobs.find(y => y.id === id))]) if (x?.item_id) this.items.report(x.item_id, 'in_session', { session_id: 'main' })
     this.openSpan(j)
     this.state.last_activity_at = this.iso()
     this.changed(j)
@@ -1596,10 +1830,13 @@ export class CodexRunner {
         if (!j.steps.facts_end) { if (!(await this.facts(j, ['turn_end']))) return void (retry = true); j.steps.facts_end = true }
         for (const id of j.merged ?? []) {                          // WO-236: each merged message's turn ends with this run
           const x = this.state.jobs.find(y => y.id === id)
-          if (!x || x.ended_at) continue
-          x.ended_at = j.ended_at; x.outcome = j.outcome
-          if (!(await this.facts(x, ['turn_end']))) { x.ended_at = undefined; return void (retry = true) }
-          this.changed(x)
+          if (!x) continue
+          if (!x.ended_at) {
+            x.ended_at = j.ended_at; x.outcome = j.outcome
+            if (!(await this.facts(x, ['turn_end']))) { x.ended_at = undefined; return void (retry = true) }
+            this.changed(x)
+          }
+          if (x.item_id) { x.answer_mid ??= j.answer_mid; this.itemDone(x) }   // WO-212: answered by this run, each its own report
         }
       }
       j.state = j.outcome === 'completed' ? 'done' : 'failed'
@@ -1615,8 +1852,17 @@ export class CodexRunner {
     this.state.last_activity_at = this.iso()
     this.closeSpanIfIdle(j.outcome === 'failed' ? 'failed' : 'done')
     this.log('info', `${j.id}: ${j.state}${j.why && j.state === 'skipped' ? ` (${j.why})` : ''}`)
+    this.itemDone(j)
     this.changed(j)
     this.pump()
+    if (this.take?.canReceive) this.peek!.reset()                 // a slot is free: the Calls left waiting in Onsen are looked at again
+  }
+  /** WO-212: the job is over (its Call's result, its reply, its answer all landed first): its Item completed, once. A failed run is a
+   *  completed Item too (ruling 58: the Call's result says failed) */
+  private itemDone(j: Job): void {
+    if (!j.item_id || this.items.ended(j.item_id)) return
+    if (!this.items.report(j.item_id, 'completed', j.answer_mid ? { response_message_ids: [j.answer_mid] } : {}))
+      this.log('warn', `${j.id}: item ${j.item_id} is not held now (its claim lapsed): completed when it is taken again`)
   }
   /** PUT /v1/calls/<id>/state; 'gone' when Onsen says the Call can no longer take it (over, not ours), 'retry' on no answer */
   /** the result body: the answer cut to fit, a note that the whole answer is attached when it is, then the files left out and the thread line;
@@ -1631,10 +1877,15 @@ export class CodexRunner {
   }
 
   private async put(j: Job, state: string, result?: Record<string, unknown>): Promise<'ok' | 'gone' | 'invalid' | 'retry'> {
+    // WO-212 (rulings 58, 87): a member on take reports no Call progress (the Item's in_session / completed are its state); the result goes
+    // result-only (a failed run's carries outcome failed) and must land before the Item is reported completed
+    const take = this.takeCall(j)
+    if (take && !result) return 'ok'
     let r: Answer = null
     try {
-      r = await this.onsen.req('PUT', `/v1/calls/${encodeURIComponent(j.call_id!)}/state`, { state, session_id: 'main', at: this.iso(),
-        ...(result ? { result } : {}) })
+      r = await this.onsen.req('PUT', `/v1/calls/${encodeURIComponent(j.call_id!)}/state`, take
+        ? { result: { ...result, ...(state === 'failed' ? { outcome: 'failed' } : {}) } }
+        : { state, session_id: 'main', at: this.iso(), ...(result ? { result } : {}) })
     } catch (e) { this.stats.last_error = String(e) }
     if (r?.status === 200) return 'ok'
     if (r && [400, 403, 404].includes(r.status)) {
@@ -1652,9 +1903,11 @@ export class CodexRunner {
     this.log('warn', `${j.id}: Call ${j.call_id} ${state}: ${r ? `HTTP ${r.status}` : 'no answer'}; sent again later`)
     return 'retry'
   }
+  /** WO-212: this job's Call goes the take way: it came from an Item, or Onsen last said take (a pull job finishing after the switch) */
+  private takeCall(j: Job): boolean { return !!j.item_id || this.onTake }
   /** accepted / running: a Call already over is 'gone' (it is not started); no answer: on we go (the end is what must land) */
   private async callState(j: Job, state: 'accepted' | 'running'): Promise<'ok' | 'gone' | 'retry'> {
-    if (!j.call_id) return 'ok'
+    if (!j.call_id || this.takeCall(j)) return 'ok'
     const r = await this.put(j, state)
     if (r === 'invalid') return 'ok'                        // no body here: nothing of ours to shrink (as before, it goes on)
     if (r === 'gone' && state === 'accepted') {
@@ -1731,6 +1984,7 @@ export class CodexRunner {
       this.log('info', `${j.id}: answer ${d.message_id ?? d.id ?? '?'} written into conversation ${d.conversation_id ?? j.conversation_id}`
         + `${d.duplicate ? ' (already there)' : ''}${d.delivery ? `, delivery ${d.delivery}` : ''}${ids.length ? `, ${ids.length} file(s)` : ''}`)
       const mid = d.message_id ?? d.id
+      if (mid != null) j.answer_mid = String(mid)
       if (mid != null && d.delivery === 'pending') this.armDelivery(j, String(mid), j.delivery?.tries ?? 0)
       return 'ok'
     }
@@ -1857,6 +2111,7 @@ export class CodexRunner {
    *  bridge brought in (its alias) into that bridge's receipts (onsen_bridge.on_fact: delivered, seen → in_session, turn_end). True when Onsen
    *  took them */
   async facts(j: Job, states: Array<'delivered' | 'in_session' | 'seen' | 'turn_end'>): Promise<boolean> {
+    if (j.item_id) return true                                     // WO-212: the Item's in_session / completed are its receipt (no /deliveries/batch)
     const k = this.factKey(j)
     if (!k) return true
     const ref = k.ref
@@ -1919,10 +2174,14 @@ export class CodexRunner {
       background: { agents: 0, shells: 0, tasks: busy.length, monitors: 0, ...(sendJobs ? { agent_details: jobRows(s.jobs, this.now(), detail) } : {}) },
       ...(this.accepts.has('capabilities') ? { capabilities: [] } : {}), // this runner has no peek responder
       queue: { pending: queued, unread_by_member: 0 },
+      // WO-212 (rulings 18, 31): while take runs, the connector and the Items it holds: Onsen renews their claims to now + 45 s
+      ...(this.take?.canReceive ? { connector: this.take.connector, held_item_ids: this.items.held() } : {}),
       last_activity_at: s.last_activity_at, reported_at: reported, evidence: { source: 'runtime', confidence: null } } as Observation
   }
   health(): Record<string, unknown> {
-    return { ...this.stats, busy: this.busy().map(j => j.id), queued: this.state.jobs.filter(j => j.state === 'queued').length, inbox: this.puller.health(), observation: this.obs.health() }
+    return { ...this.stats, busy: this.busy().map(j => j.id), queued: this.state.jobs.filter(j => j.state === 'queued').length, inbox: this.puller.health(), observation: this.obs.health(),
+      // WO-212: as the daemons' /healthz connector block (take_selected, take_ready)
+      take_selected: !!this.take, take_ready: this.take?.canReceive === true, ...(this.take ? { connector: this.take.connector, items: this.items.health() } : {}) }
   }
 }
 

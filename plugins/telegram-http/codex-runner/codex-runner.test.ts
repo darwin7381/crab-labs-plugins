@@ -49,6 +49,114 @@ class FakeOnsen {
   messagesKnowAttachments = true
   newStyleStatus: number[] = []                                               // answers to give the next new-style writes, in order (then 200)
   fileSeq = 900
+  // WO-212 (CONTRACT §4b): the member's path and its Items, as fleet-core onsen_items / onsen_v1_items answer them. On take the old pull and
+  // the forms inbox answer 409 take_member; on pull the Item endpoints answer 409 not_take_member
+  mode: 'pull' | 'take' = 'pull'
+  items = new Map<string, any>()
+  itemSeq = 7100
+  claimSeq = 0
+  takeKeys = new Map<string, { body: string; claim: string | null; res: any }>()
+  issued = new Set<string>()                                                  // item/claim pairs a take gave out
+  reports: Array<{ item: string; body: any; status: number; at: number }> = []
+  reportStatus: number[] = []                                                 // answers to give the next reports, in order (then the real one)
+  resultPuts: Array<{ call: string; body: any; at: number }> = []
+  stateFacts: Array<{ call: string; body: any }> = []                         // Call progress a take member sent (the server keeps an event only)
+  owner = ''
+  ownerSeen = 0
+  takes = 0
+  pulls = 0
+  formPolls = 0
+  itemLists = 0
+  /** an Item as onsen5._put writes it for this member; its id */
+  addItem(kind: string, payload: Record<string, any>, extra: Record<string, any> = {}): string {
+    const id = String(++this.itemSeq), now = new Date().toISOString()
+    this.items.set(id, { id, number: this.itemSeq, member: this.member, session_id: null, kind, from: 'chiron', relay: null, waiter: extra.from ?? 'chiron', refs: [],
+      message_id: kind === 'message' ? payload.message_id ?? null : null, call_id: null, mail_id: null, action_id: null, about_item_id: null, edit_of_item_id: null,
+      preview: String(payload.text ?? '').slice(0, 80), not_before: null, deadline: null, expires_at: null, state: 'waiting', reason: null, note: null, failures: 0,
+      released: false, retry_after: null, claim: null, in_session_at: null, completed_at: null, cancelled_at: null, response_message_ids: [], answered: null,
+      half_done: false, created_at: now, updated_at: now, version: 1, line: id, payload, events: [{ at: now, kind: 'created' }], ...extra })
+    return id
+  }
+  /** the claim lapsed (no renewal for 45 s): back to waiting, reason cut */
+  lapse(id: string): void {
+    const it = this.items.get(id)!
+    Object.assign(it, { state: 'waiting', reason: 'cut', claim: null, version: it.version + 1, updated_at: new Date().toISOString() })
+    it.events.push({ at: it.updated_at, kind: 'lease_expired' })
+  }
+  /** Onsen gives a settled row again (old data restored) */
+  reopen(id: string): void {
+    const it = this.items.get(id)!
+    Object.assign(it, { state: 'waiting', reason: null, claim: null, completed_at: null, version: it.version + 1, updated_at: new Date().toISOString() })
+  }
+  reportsOf(id: string, status = 200): string[] { return this.reports.filter(r => r.item === id && r.status === status).map(r => r.body.outcome) }
+  private view(it: any): any { const { events, ...rest } = it; return { ...rest, takeable: { now: it.state === 'waiting', why: null } } }
+  private itemErr(status: number, code: string): Response { return this.j(status, { error: { code, message: code } }) }
+  private async itemRoutes(req: Request, p: string, u: URL, m: string): Promise<Response | null> {
+    const base = `/v1/members/${this.member}/items`
+    if (m === 'GET' && p === base) {
+      this.itemLists++
+      if (this.mode !== 'take') return this.itemErr(409, 'not_take_member')
+      const conn = u.searchParams.get('connector') ?? ''
+      if (this.owner && this.owner !== conn && Date.now() - this.ownerSeen < 45_000) return this.itemErr(409, 'not_current_connector')
+      this.owner = conn; this.ownerSeen = Date.now()
+      const pick = () => [...this.items.values()].filter(x => x.state === 'waiting')
+      let rows = pick()
+      const wait = Number(u.searchParams.get('wait') ?? 0)
+      if (!rows.length && wait > 0) { await Bun.sleep(150); rows = pick() }
+      const lim = Number(u.searchParams.get('limit') ?? 50)
+      return this.j(200, { items: rows.slice(0, lim).map(x => this.view(x)), next_cursor: null, changed_after: new Date(Date.now() - 1000).toISOString(), as_of: new Date().toISOString() })
+    }
+    if (m === 'POST' && p === base + '/take') {
+      this.takes++
+      if (this.mode !== 'take') return this.itemErr(409, 'not_take_member')
+      const b = await req.json() as any, key = req.headers.get('idempotency-key') ?? ''
+      const prior = key ? this.takeKeys.get(key) : undefined
+      if (prior) return prior.body === JSON.stringify(b) ? this.j(200, prior.res) : this.itemErr(409, 'version_conflict')
+      this.owner = b.connector; this.ownerSeen = Date.now()
+      const given = (b.item_ids as string[]).map(id => this.items.get(id)).filter(x => x && x.state === 'waiting')
+      const claim = given.length ? `cl${++this.claimSeq}` : null
+      const now = new Date().toISOString()
+      for (const it of given) {
+        Object.assign(it, { state: 'claimed', reason: null, in_session_at: null, version: it.version + 1, updated_at: now,
+          claim: { id: claim, connector: b.connector, session_id: null, taken_at: now, expires_at: new Date(Date.now() + 45_000).toISOString() } })
+        it.events.push({ at: now, kind: 'claimed', claim_id: claim })
+        this.issued.add(`${it.id}/${claim}`)
+      }
+      const res = { data: { claim_id: claim, items: given.map(x => this.view(x)), waiting: [...this.items.values()].filter(x => x.state === 'waiting').length, next_not_before: null } }
+      if (key && claim) this.takeKeys.set(key, { body: JSON.stringify(b), claim, res })
+      return this.j(200, res)
+    }
+    let mm = /^\/v1\/items\/([^/]+)\/report$/.exec(p)
+    if (m === 'PUT' && mm) {
+      const it = this.items.get(mm[1]!), b = await req.json() as any
+      const forced = this.reportStatus.shift()
+      const answer = (status: number, body: unknown) => { this.reports.push({ item: mm![1]!, body: b, status, at: Date.now() }); return this.j(status, body) }
+      if (forced) return answer(forced, { error: { code: 'service_unavailable' } })
+      if (this.mode !== 'take') return answer(409, { error: { code: 'not_take_member' } })
+      if (!it) return answer(404, { error: { code: 'not_found' } })
+      if (!this.issued.has(`${it.id}/${b.claim_id}`)) return answer(400, { error: { code: 'invalid_request', message: '這一列沒有這一次領走' } })
+      if (b.outcome === 'in_session' && b.session_id !== 'main') return answer(400, { error: { code: 'invalid_request', message: 'session_id' } })
+      const same = this.reports.find(r => r.item === it.id && r.status === 200 && r.body.claim_id === b.claim_id && r.body.outcome === b.outcome)
+      if (same) return answer(200, { data: this.view(it) })
+      const terminal = this.reports.find(r => r.item === it.id && r.status === 200 && r.body.claim_id === b.claim_id && r.body.outcome !== 'in_session')
+      if (terminal && b.outcome !== 'in_session') return answer(409, { error: { code: 'version_conflict' } })
+      const current = it.claim?.id === b.claim_id
+      const now = new Date().toISOString()
+      if (b.outcome === 'in_session') { if (current) Object.assign(it, { in_session_at: b.at, session_id: it.session_id ?? 'main' }) }
+      else if (b.outcome === 'completed') Object.assign(it, { state: 'completed', reason: null, claim: null, completed_at: b.at, response_message_ids: b.response_message_ids ?? [] })
+      else if (b.outcome === 'not_applied') Object.assign(it, { state: 'cancelled', reason: 'not_applied', claim: null, cancelled_at: b.at })
+      else if (current) Object.assign(it, { state: 'waiting', reason: b.outcome, claim: null, failures: it.failures + 1 })
+      it.version++; it.updated_at = now; it.events.push({ at: now, kind: current || b.outcome === 'completed' ? b.outcome : 'late_report', claim_id: b.claim_id })
+      // the Call reads its Item (S3 projection): running while in the session, completed (failed when the result says so) at the end
+      const c = it.call_id ? this.calls.get(it.call_id) : undefined
+      if (c && b.outcome === 'in_session' && current) c.state = 'running'
+      if (c && b.outcome === 'completed') c.state = (c as any).result?.outcome === 'failed' ? 'failed' : 'completed'
+      return answer(200, { data: this.view(it) })
+    }
+    mm = /^\/v1\/items\/([^/]+)$/.exec(p)
+    if (m === 'GET' && mm) { const it = this.items.get(mm[1]!); return it ? this.j(200, { data: it, as_of: new Date().toISOString() }) : this.itemErr(404, 'not_found') }
+    return null
+  }
   constructor(readonly member = 'codex') {
     this.server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: req => this.handle(req) })
     this.base = `http://127.0.0.1:${this.server.port}/api/onsen`
@@ -65,6 +173,13 @@ class FakeOnsen {
   async handle(req: Request): Promise<Response> {
     const u = new URL(req.url), p = u.pathname.replace(/^\/api\/onsen/, ''), m = req.method
     if (req.headers.get('authorization') !== `Bearer ${TOKEN}`) { this.unauthorized++; return this.j(401, { detail: 'a mesh credential is required' }) }
+    if (p === '/inbox' || p === '/inbox/ack' || p === '/forms/inbox' || p === '/forms/ack') {
+      if (p === '/inbox') this.pulls++
+      if (p === '/forms/inbox') this.formPolls++
+      if (this.mode === 'take') return this.j(409, { detail: { code: 'take_member', message: `${this.member} 已經走『領』：舊的拉取關了` } })
+    }
+    const routed = await this.itemRoutes(req, p, u, m)
+    if (routed) return routed
     if (m === 'GET' && p === '/inbox') {
       const after = Number(u.searchParams.get('after') ?? 0), wait = Number(u.searchParams.get('wait') ?? 0), lim = Number(u.searchParams.get('limit') ?? 100)
       const pick = () => this.inbox.filter(x => x.seq > after).slice(0, lim)
@@ -95,6 +210,13 @@ class FakeOnsen {
       const c = this.calls.get(mm[1]!)
       if (!c) return this.j(404, { error: { code: 'not_found', message: 'no such call' } })
       const b = await req.json() as any
+      if (this.mode === 'take') {                                             // onsen_calls._take_state: progress is an event; the result goes in once
+        if (Object.keys(b).join() !== 'result') { this.stateFacts.push({ call: c.id, body: b }); return this.j(200, { data: { id: c.id, state: c.state } }) }
+        if ((b.result?.body?.text ?? '').length > this.bodyMax) return this.j(400, { error: { code: 'invalid_request', message: 'too long' } })
+        this.resultPuts.push({ call: c.id, body: b, at: Date.now() });
+        (c as any).result ??= b.result
+        return this.j(200, { data: { id: c.id, state: c.state } })
+      }
       const rank: Record<string, number> = { queued: 0, accepted: 1, running: 2, completed: 3, failed: 3, cancelled: 3 }
       if (b.state !== c.state && (rank[c.state]! >= 3 || rank[b.state]! < rank[c.state]!)) return this.j(400, { error: { code: 'invalid_request', message: `now ${c.state}` } })
       if ((b.result?.body?.text ?? '').length > this.bodyMax) return this.j(400, { error: { code: 'invalid_request', message: `result.body.text ${b.result.body.text.length} 字，上限 ${this.bodyMax}` } })
@@ -133,7 +255,15 @@ class FakeOnsen {
     }
     if (m === 'POST' && p === '/deliveries/batch') { const b = await req.json() as any; this.facts.push(...b.items); return this.j(200, { results: b.items.map((_: any, i: number) => ({ id: i })) }) }
     if (m === 'PUT' && p === `/v1/members/${this.member}/profile`) { this.profiles.push(await req.json()); const st = this.profileStatus.shift() ?? 200; return this.j(st, st === 200 ? { data: { name: this.member } } : { error: { code: 'not_found' } }) }
-    if (m === 'PUT' && p === `/v1/members/${this.member}/observation`) { this.observations.push(await req.json()); return this.j(200, { data: { name: this.member }, accepts: this.observationAccepts.shift() }) }
+    if (m === 'PUT' && p === `/v1/members/${this.member}/observation`) {
+      const b = await req.json() as any
+      this.observations.push(b)
+      if (b.connector && this.mode === 'take' && b.connector === this.owner) {      // onsen_items.renew: the held claims to now + 45 s
+        this.ownerSeen = Date.now()
+        for (const id of b.held_item_ids ?? []) { const it = this.items.get(id); if (it?.claim?.connector === b.connector) it.claim.expires_at = new Date(Date.now() + 45_000).toISOString() }
+      }
+      return this.j(200, { data: { name: this.member }, accepts: this.observationAccepts.shift() })
+    }
     return this.j(404, { error: { code: 'not_found', message: `${m} ${p}` } })
   }
 }
@@ -1610,4 +1740,256 @@ describe('agy engine', () => {
     if (!direct) expect(onsen.statesOf('558')).toEqual(['accepted', 'running', 'completed'])
     expect(onsen.records[1]).toMatchObject({ conversation_id: '7001', body: 'final resumed' })
   })
+})
+
+// WO-212 (CONTRACT §4b): the member on take. codex-runner takes Items with the daemons' take code (TakeMode, ItemPeek, ItemReceiver) and reports
+// each once; on pull it works as before. Each test checks: one job per Item, reports in order (in_session, then one terminal per claim), the
+// Call's result landed before its Item's completed (rulings 58, 87), nothing pulled while on take.
+describe('WO-212: take (Items)', () => {
+  const take = (over: Partial<Cfg> = {}) => setup({ take: true, takeRecheckMs: 150, ...over })
+  const settled = (o: FakeOnsen, id: string) => () => ['completed', 'cancelled'].includes(o.items.get(id)?.state)
+  const starts = (log: () => any[]) => log().filter(x => x.ev === 'start')
+
+  test('ONSEN_TAKE=<member> or * selects it; unset is pull only (no probe)', () => {
+    expect(configFromEnv({ HOME: '/x', ONSEN_TAKE: 'codex' }).take).toBe(true)
+    expect(configFromEnv({ HOME: '/x', ONSEN_TAKE: '*' }).take).toBe(true)
+    expect(configFromEnv({ HOME: '/x', ONSEN_TAKE: 'chiron,kot-astra', CODEX_RUNNER_AGENT: 'kot-astra' }).take).toBe(true)
+    expect(configFromEnv({ HOME: '/x', ONSEN_TAKE: 'chiron' }).take).toBe(false)
+    expect(configFromEnv({ HOME: '/x' }).take).toBe(false)
+  })
+
+  test('on take: a Call is taken, in_session then completed once; its result lands first (result only, no progress PUT); the reply goes back; nothing is pulled', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    onsen.call('501', 'chiron', 5001)
+    const id = onsen.addItem('call', { text: 'IMG:pic.png 做一張圖', msg_id: 5001 }, { from: 'chiron', call_id: '501' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, id), 10_000, 'the Item completed')
+    await Bun.sleep(300)
+    expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
+    const [ins, fin] = onsen.reports.filter(x => x.item === id && x.status === 200)
+    expect(ins!.body).toMatchObject({ claim_id: 'cl1', session_id: 'main' })
+    expect(fin!.body.claim_id).toBe('cl1')
+    expect(onsen.resultPuts).toHaveLength(1)                                  // ruling 87: the result is taken before the Item completes
+    expect(onsen.resultPuts[0]!.at).toBeLessThanOrEqual(fin!.at)
+    expect(Object.keys(onsen.resultPuts[0]!.body)).toEqual(['result'])
+    expect(onsen.resultPuts[0]!.body.result.attachment_file_ids).toHaveLength(1)
+    expect(onsen.resultPuts[0]!.body.result.outcome).toBeUndefined()
+    expect(onsen.stateFacts).toEqual([])                                     // no accepted / running PUTs on take
+    expect(onsen.calls.get('501')!.state).toBe('completed')
+    expect(onsen.sends).toHaveLength(1)
+    expect(onsen.sends[0]).toMatchObject({ to: 'chiron', payload: { reply_to_id: 5001 } })
+    expect(starts(codexLog)).toHaveLength(1)
+    expect(r.state.jobs).toHaveLength(1)
+    expect(r.state.jobs[0]).toMatchObject({ item_id: id, call_id: '501', state: 'done' })
+    expect(onsen.pulls + onsen.formPolls).toBe(0)                            // the old pull never ran
+    const held = onsen.observations.filter(o => o.connector)
+    expect(held.length).toBeGreaterThan(0)
+    expect(held.every(o => /^[a-z0-9-]+\/codex:[0-9a-f-]{36}$/.test(o.connector))).toBe(true)
+    expect(held.some(o => o.held_item_ids.includes(id))).toBe(true)          // its claim renewed while it ran
+    expect(r.health()).toMatchObject({ take_selected: true, take_ready: true })
+    // §3's shape as before; connector and held_item_ids are §4b's two keys (v1_status OBS_OPTIONAL), on the observations of a take member only
+    for (const { connector, held_item_ids, ...o } of onsen.observations) {
+      expect(checkObservation(o)).toEqual([])
+      if (connector !== undefined) expect(Array.isArray(held_item_ids) && held_item_ids.every((x: unknown) => typeof x === 'string')).toBe(true)
+    }
+  })
+
+  test('both modes: on pull it pulls as before (Call states, ack) and takes nothing; switched to take, the next Call is an Item; the pull and the forms inbox stop', async () => {
+    const { onsen, cfg, log } = take()
+    onsen.call('601', 'chiron', 6001)
+    onsen.push({ sender: 'chiron', payload: { text: '第一件', msg_id: 6001 }, dedupe: 'msg:6001', call_id: '601' })
+    const r = runner(cfg)
+    await r.start()
+    await until(done(onsen, '601'), 10_000, 'Call 601 on pull')
+    await until(() => onsen.acked >= 1, 3_000, 'the ack')
+    expect(onsen.statesOf('601')).toEqual(['accepted', 'running', 'completed'])
+    expect(onsen.takes).toBe(0)
+    expect(onsen.formPolls).toBeGreaterThan(0)
+    expect(log.some(l => /is on pull: the inbox pull and the forms inbox run as before/.test(l))).toBe(true)
+    onsen.mode = 'take'                                                       // the switcher's PUT …/delivery {mode: take}
+    onsen.call('602', 'chiron', 6002)
+    const id = onsen.addItem('call', { text: '第二件', msg_id: 6002 }, { from: 'chiron', call_id: '602' })
+    await until(settled(onsen, id), 15_000, 'Call 602 as an Item')
+    expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
+    expect(onsen.statesOf('602')).toEqual([])
+    expect(onsen.resultPuts.map(x => x.call)).toEqual(['602'])
+    expect(r.state.jobs.map(j => [j.call_id, j.item_id ?? null])).toEqual([['601', null], ['602', id]])
+    const [pulls, forms] = [onsen.pulls, onsen.formPolls]
+    await Bun.sleep(1_200)
+    expect([onsen.pulls, onsen.formPolls]).toEqual([pulls, forms])           // both stopped once Onsen said take
+    expect(log.some(l => /takes Items/.test(l))).toBe(true)
+  }, 30_000)
+
+  test('restart mid-item: the next runner resumes the claim it holds (renewed); one job, one run, in_session and completed once on that claim', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    onsen.call('701', 'chiron', 7001)
+    const id = onsen.addItem('call', { text: 'SLEEP:2 慢慢做', msg_id: 7001 }, { from: 'chiron', call_id: '701' })
+    const a = runner(cfg)
+    await a.start()
+    await until(() => onsen.reportsOf(id).includes('in_session') && a.state.jobs[0]?.state === 'running', 8_000, 'running')
+    runners.splice(runners.indexOf(a), 1)
+    await a.stop()                                                            // codex goes on in its own process group
+    const b = runner(cfg)
+    await b.start()
+    await until(settled(onsen, id), 12_000, 'completed after the restart')
+    await Bun.sleep(300)
+    expect(starts(codexLog)).toHaveLength(1)
+    expect(onsen.reports.filter(x => x.item === id && x.status === 200).map(x => [x.body.outcome, x.body.claim_id])).toEqual([['in_session', 'cl1'], ['completed', 'cl1']])
+    expect(onsen.takes).toBe(1)
+    expect(onsen.sends).toHaveLength(1)
+    expect(b.state.jobs).toHaveLength(1)
+  }, 30_000)
+
+  test('its lease ran out while the runner was down: the Item comes back waiting, is taken again for the same job; completed once on the new claim; no second job', async () => {
+    const { onsen, cfg, codexLog, log } = take()
+    onsen.mode = 'take'
+    onsen.call('702', 'chiron', 7002)
+    const id = onsen.addItem('call', { text: 'SLEEP:2 慢慢做', msg_id: 7002 }, { from: 'chiron', call_id: '702' })
+    const a = runner(cfg)
+    await a.start()
+    await until(() => onsen.reportsOf(id).includes('in_session') && a.state.jobs[0]?.state === 'running', 8_000, 'running')
+    runners.splice(runners.indexOf(a), 1)
+    await a.stop()
+    onsen.lapse(id)                                                           // no renewal for 45 s: waiting, cut
+    const b = runner(cfg)
+    await b.start()
+    await until(settled(onsen, id), 12_000, 'completed')
+    await Bun.sleep(300)
+    expect(starts(codexLog)).toHaveLength(1)
+    expect(onsen.reports.filter(x => x.item === id && x.status === 200).map(x => [x.body.outcome, x.body.claim_id]))
+      .toEqual([['in_session', 'cl1'], ['in_session', 'cl2'], ['completed', 'cl2']])
+    expect(b.state.jobs).toHaveLength(1)
+    expect(log.some(l => /came back waiting .*taken again for the same job/.test(l))).toBe(true)
+    expect(onsen.resultPuts).toHaveLength(1)
+  }, 30_000)
+
+  test('duplicates: a settled Item Onsen gives again is completed at once, no job; an open pull job is given its Item after the switch, one run', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    onsen.call('801', 'chiron', 8001)
+    const id = onsen.addItem('call', { text: '一件', msg_id: 8001 }, { from: 'chiron', call_id: '801' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, id), 10_000, 'first')
+    onsen.reopen(id)                                                          // old data: the same row waiting again
+    await until(() => onsen.reportsOf(id).length === 3, 8_000, 'completed again')
+    expect(onsen.reports.filter(x => x.item === id && x.status === 200).map(x => [x.body.outcome, x.body.claim_id]))
+      .toEqual([['in_session', 'cl1'], ['completed', 'cl1'], ['completed', 'cl2']])
+    expect(starts(codexLog)).toHaveLength(1)
+    expect(r.state.jobs).toHaveLength(1)
+    expect(onsen.sends).toHaveLength(1)
+    // the pull made a job of Call 802; after the switch its row is still waiting: that job takes it (no second run)
+    onsen.mode = 'pull'
+    onsen.call('802', 'chiron', 8002)
+    const before = r.state.jobs.length
+    ;(r as any).deliver({ seq: 90, sender: 'chiron', kind: 'peer_call', payload: { text: 'SLEEP:1.5 二件', msg_id: 8002 }, call_id: '802', dedupe: 'msg:8002' })
+    await until(() => r.state.jobs.length === before + 1 && r.state.jobs.at(-1)!.state === 'running', 5_000, 'the pull job running')
+    onsen.mode = 'take'
+    const id2 = onsen.addItem('call', { text: 'SLEEP:1.5 二件', msg_id: 8002 }, { from: 'chiron', call_id: '802' })
+    await until(settled(onsen, id2), 12_000, 'the Item of the pull job')
+    expect(onsen.reportsOf(id2)).toEqual(['in_session', 'completed'])
+    expect(starts(codexLog)).toHaveLength(2)
+    expect(r.state.jobs.filter(j => j.call_id === '802')).toHaveLength(1)
+    expect(r.state.jobs.find(j => j.call_id === '802')!.item_id).toBe(id2)
+  }, 40_000)
+
+  test('a person\'s message on take: a job, the answer written, in_session and completed with the answer\'s id; an edit is settled without a job; messages that came in meanwhile run together, each reported', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    const m1 = onsen.addItem('message', pm(8301, { text: 'SLEEP:1.5 你好' }), { from: 'joey' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.reportsOf(m1).includes('in_session') && r.state.jobs[0]?.state === 'running', 8_000, 'm1 running')
+    const m2 = onsen.addItem('message', pm(8302, { text: '還有這個' }), { from: 'joey' })
+    const m3 = onsen.addItem('message', pm(8303, { text: '也一起' }), { from: 'joey' })
+    const ed = onsen.addItem('message', pm(8301, { text: '你好（改過）' }), { from: 'joey', edit_of_item_id: m1 })
+    await until(() => [m1, m2, m3, ed].every(id => settled(onsen, id)()), 15_000, 'all four settled')
+    await Bun.sleep(300)
+    expect(starts(codexLog)).toHaveLength(2)                                  // m1; then m2 with m3 merged (WO-236)
+    expect(codexLog().filter(x => x.ev === 'start')[1].text).toContain('也一起')
+    for (const id of [m1, m2, m3]) expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
+    expect(onsen.reportsOf(ed)).toEqual(['completed'])
+    expect(onsen.records).toHaveLength(2)
+    const ids = (id: string) => onsen.reports.find(x => x.item === id && x.body.outcome === 'completed')!.body.response_message_ids
+    expect(ids(m1)).toEqual(['5001'])
+    expect(ids(m2)).toEqual(['5002'])
+    expect(ids(m3)).toEqual(['5002'])
+    expect(onsen.facts).toEqual([])                                           // the Items are the receipts: no /deliveries/batch on take
+    expect(r.state.jobs.filter(j => j.source === 'person').map(j => j.state)).toEqual(['done', 'done', 'skipped'])
+  }, 30_000)
+
+  test('not work on take: a notice and a keepwarm completed, a press not_applied, a form answer completed, none a job; a mail stays waiting', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    const notice = onsen.addItem('notice', { text: '收件 #3｜…' }, { from: 'onsen' })
+    const warm = onsen.addItem('keepwarm', { text: '' }, { from: 'fleet-watchdog' })
+    const press = onsen.addItem('control', { action_id: '9', option_id: 'a', version: 1 }, { from: 'onsen', action_id: '9' })
+    const form = onsen.addItem('message', { id: '777', form_id: 12, chat: '1828173984', title: '表單', body: '{"a":1}' }, { from: 'joey' })
+    const mail = onsen.addItem('mail', { text: '一封信' }, { from: 'athena', mail_id: '55' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => [notice, warm, press, form].every(id => settled(onsen, id)()), 8_000, 'settled')
+    await Bun.sleep(400)
+    expect([notice, warm, form].map(id => onsen.reportsOf(id))).toEqual([['completed'], ['completed'], ['completed']])
+    expect(onsen.reportsOf(press)).toEqual(['not_applied'])
+    expect(onsen.items.get(mail)!.state).toBe('waiting')
+    expect(onsen.reportsOf(mail)).toEqual([])
+    expect(r.state.jobs).toEqual([])
+    expect(starts(codexLog)).toHaveLength(0)
+  }, 20_000)
+
+  test('report once: a report Onsen does not take is sent again until 200, never twice, and nothing new is taken while it waits', async () => {
+    const { onsen, cfg } = take()
+    onsen.mode = 'take'
+    onsen.call('901', 'chiron', 9001)
+    const id = onsen.addItem('call', { text: '一件', msg_id: 9001 }, { from: 'chiron', call_id: '901' })
+    onsen.reportStatus = [503, 503, 503]                                      // the first three reports: no
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.reportsOf(id).includes('in_session'), 8_000, 'in_session after the retries')
+    const takesWhileBlocked = onsen.takes
+    onsen.call('902', 'chiron', 9002)
+    const id2 = onsen.addItem('call', { text: '二件', msg_id: 9002 }, { from: 'chiron', call_id: '902' })
+    await until(settled(onsen, id) , 10_000, 'first completed')
+    await until(settled(onsen, id2), 10_000, 'second completed')
+    expect(onsen.reportsOf(id, 503).length).toBe(3)
+    expect(onsen.reportsOf(id)).toEqual(['in_session', 'completed'])
+    expect(onsen.reportsOf(id2)).toEqual(['in_session', 'completed'])
+    expect(takesWhileBlocked).toBe(1)
+    expect(r.items.health()).toMatchObject({ outbox: 0, report_retries: 3, reported: 4 })
+  }, 30_000)
+
+  test('a Call with no slot stays waiting in Onsen (queued) and is taken when a slot frees; the home thread and the report conversation hold on take', async () => {
+    const H = 'codex#t-0a0b0c0d'
+    const { onsen, cfg, codexLog } = take({ max: 1, homeThread: H, reportConversation: '263' })
+    onsen.mode = 'take'
+    onsen.call('951', 'scheduler', null); onsen.call('952', 'chiron', 9520)
+    const s1 = onsen.addItem('schedule', { text: 'SLEEP:1 例行的一輪', run_id: 'r1' }, { from: 'scheduler', call_id: '951', refs: [{ kind: 'schedule', value: '44' }] })
+    const c2 = onsen.addItem('call', { text: '沒帶串的一件', msg_id: 9520 }, { from: 'chiron', call_id: '952' })
+    const r = runner(cfg)
+    await r.start()
+    await until(() => onsen.items.get(s1)!.state === 'claimed', 5_000, 'the schedule taken')
+    await Bun.sleep(500)
+    expect(onsen.items.get(c2)!.state).toBe('waiting')                       // max 1: the second Call left in Onsen
+    await until(() => settled(onsen, s1)() && settled(onsen, c2)(), 15_000, 'both')
+    expect(r.state.jobs.map(j => [j.item_id, j.key])).toEqual([[s1, `t:${H}`], [c2, `t:${H}`]])
+    expect(starts(codexLog)[1].resume).toBeTruthy()                          // one line of thought
+    expect(onsen.records.filter(x => x.conversation_id === '263')).toHaveLength(1)   // the schedule's run reported to the person
+    expect(onsen.sends.map(x => x.to)).toEqual(['chiron'])
+  }, 30_000)
+
+  test('a call Item that has no Call yet is looked up; none: skipped and completed, nothing run', async () => {
+    const { onsen, cfg, codexLog } = take()
+    onsen.mode = 'take'
+    const id = onsen.addItem('call', { text: '一個戳', msg_id: 9990 }, { from: 'chiron' })
+    const r = runner(cfg)
+    await r.start()
+    await until(settled(onsen, id), 8_000, 'settled')
+    expect(onsen.reportsOf(id)).toEqual(['completed'])
+    expect(r.state.jobs[0]).toMatchObject({ state: 'skipped', item_id: id })
+    expect(starts(codexLog)).toHaveLength(0)
+  }, 20_000)
 })
