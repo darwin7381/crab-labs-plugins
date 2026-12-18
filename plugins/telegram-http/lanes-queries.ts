@@ -30,7 +30,7 @@ const tags = {
   boundary: (r: Row) => r.boundary_card,
   promises: (r: Row) => Array.isArray(r.obligations) && r.obligations.some(o => o?.self || o?.level === 'commitment'),
   receipts: (r: Row) => Array.isArray(r.obligations) && r.obligations.some(o => o?.kind === 'receipt'),
-  resume: (r: Row) => r.resume_claim,
+  resume: (r: Row) => r.resume_claim && !r.resume_claim.waiting,
   items: (r: Row) => r.onsen_items?.length,
 }
 // Multi-valued fields use the same reverse index as the presence tags.

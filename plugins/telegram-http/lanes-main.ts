@@ -635,7 +635,7 @@ export function createMain(E: MainEnv) {
   function routeResume(ref: ItemRef, text: string): void {
     resumes.remember(ref.onsen_item_id, text)
     if (resumes.cancelling(ref.onsen_item_id)) return
-    const receipt = J().rows('msg', r => r.resume_claim && r.onsen_items[0].onsen_item_id === ref.onsen_item_id, 'resume')[0]
+    const receipt = J().rows('msg', r => r.resume_claim && r.onsen_items[0].onsen_item_id === ref.onsen_item_id, {reference: 'item:' + ref.onsen_item_id})[0]
     if (receipt) {
       if (receipt.resume_claim.waiting) J().write('msg', receipt.id, receipt.state, { resume_claim: { ...receipt.resume_claim, waiting: false } })
       void pump('resume-ready')
@@ -796,7 +796,7 @@ export function createMain(E: MainEnv) {
         pumpPending = false
         const receiver = E.itemReceiver?.()
         if (receiver && takingItems() && !receiver.claims.blocked()) {
-          for (const r of J().rows('msg', r => r.resume_claim && !r.resume_claim.waiting, 'resume')) await restoreResumeClaim(receiver, r)
+          for (const r of J().scan('msg', 'resume')) await restoreResumeClaim(receiver, r)
         }
         if (!stopped) await offerNext()
       } while (!stopped && pumpPending)

@@ -16,7 +16,7 @@ import type { Row, Table } from './lanes-state.ts'
 import schema from './lanes-schema.sql' with { type: 'text' }
 
 // Bump together with the seed in lanes-schema.sql whenever projection rules change.
-export const projectionVersion = 1
+export const projectionVersion = 2
 export const terminal = { event: 'closed', run: 'exited', msg: 'done', main: 'gone' }
 export type Change = { ts: string; rec: string; id: string; state: string; [key: string]: any }
 export const statePath = (dir: string) => join(dir, 'lanes', 'state.db')

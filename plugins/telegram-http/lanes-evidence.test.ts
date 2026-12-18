@@ -458,3 +458,22 @@ test('review3 7 a failed observer still signals changes and retries without a ne
     expect(changed).toBe(1)
   } finally { j.close() }
 })
+
+test('review3 11 v1 tags rebuild and a waiting claim remains findable by Item', async () => {
+  const {file} = fixture(), j = new Journal(file,()=>0)
+  for (const id of ['ready','waiting']) j.write('msg',id,'done',{
+    resume_claim:{waiting:id==='waiting'},onsen_items:[{kind:'resume',onsen_item_id:id}]})
+  j.expire()
+  j['store']!.db.exec("INSERT OR IGNORE INTO tagged SELECT 'resume',n FROM archived; UPDATE meta SET projection_version=1")
+  j.close()
+  const boot = new Journal(file)
+  try {
+    boot.load()
+    await boot.projectionsReady
+    expect([...boot.scan('msg','resume')].map(r=>r.id)).toEqual(['ready'])
+    const waiting = [...boot.deliveries('waiting')][0]!
+    expect(waiting.resume_claim.waiting).toBe(true)
+    boot.write('msg',waiting.id,'done',{resume_claim:{waiting:false}})
+    expect([...boot.scan('msg','resume')].map(r=>r.id)).toEqual(['ready','waiting'])
+  } finally { boot.close() }
+})
