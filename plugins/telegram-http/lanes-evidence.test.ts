@@ -311,3 +311,116 @@ for (const retained of [true,false]) test('2 early v1 diagnostics cannot disable
     expect(j['store']!.count()).toBe(6)
   } finally { j.close() }
 })
+
+for (const tail of ['torn','no-lf']) test('review3 2 export keeps '+tail+' evidence through downgrade and reimport', async () => {
+  const {file,src} = fixture(), other = fixture()
+  writeFileSync(src,line(event)+(tail==='torn' ? line(turn)+JSON.stringify(release).slice(0,-1) : JSON.stringify(turn)))
+  importState(src,file,quiet)
+  expect(()=>Journal.peerTurn(file,at(4),'')).toThrow(/incomplete/)
+  expect(exportState(file,other.src)).toBe(2)
+  if (process.env.LANES_15961_DIR) {
+    const {Journal:Legacy} = await import(join(process.env.LANES_15961_DIR,'lanes-state.ts'))
+    expect(()=>Legacy.peerTurn(other.src,at(4),'')).toThrow(/incomplete/)
+  }
+  importState(other.src,other.file,quiet)
+  expect(()=>Journal.peerTurn(other.file,at(4),'')).toThrow(/incomplete/)
+  if (tail==='torn') expect(Journal.peerTurn(other.file,at(2),'').lastMain?.peer_claims).toEqual([claim])
+})
+
+test('review3 4 a clock rollback cannot detach a torn release from an older claim', () => {
+  for (const torn of [false,true]) {
+    const {file,src} = fixture()
+    writeFileSync(src,line(event)+line(turn)+line({...turn,prompt_id:'next',ts:at(5)})+
+      (torn?JSON.stringify(release).slice(0,-1):line(release)))
+    importState(src,file,quiet)
+    expect(Journal.peerTurn(file,at(2),'').lastMain?.peer_claims).toEqual([claim])
+    if (torn) expect(()=>Journal.peerTurn(file,at(4),'')).toThrow(/incomplete/)
+    else expect(Journal.peerTurn(file,at(4),'').lastMain?.peer_claims).toBeUndefined()
+  }
+})
+
+for (const retry of ['open','note','restart']) test('review3 7 retry committed Item projection via '+retry, async () => {
+  const {root} = fixture()
+  process.env.LANES_DIR = root
+  const L = await import('./lanes.ts?retry-item-'+retry)
+  const deps = {role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,log:quiet} as any
+  L.lanesInit(deps)
+  const writes:any[] = []
+  const client = {rejectedSelfCreates:()=>[],recordItemWrite(write:any) {
+    writes.push(write)
+    if (writes.length===1) throw Error('write failed')
+  }}
+  const attach = () => L.useItemReceiver({mode:{active:true}} as any,client as any)
+  attach()
+  const open = () => L.__events().open('c',{class:'peer',owner:'main',obligations:[
+    {kind:'peer',level:'commitment',owner:'main',to:'eve',what:'report',due_at:Date.now()+60000}]})
+  try {
+    expect(open).toThrow('write failed')
+    expect(L.__journal().get('event','c')?.version).toBe(1)
+    if (retry==='restart') {
+      L.useItemReceiver(undefined)
+      await L.stopLanes()
+      L.lanesInit(deps)
+      attach()
+    } else if (retry==='note') L.__events().note('c',{text:'updated'})
+    else open()
+    expect(writes).toEqual([writes[0],writes[0]])
+    expect(open().version).toBe(retry==='note'?2:1)
+    expect(writes).toHaveLength(2)
+  } finally { L.useItemReceiver(undefined); await L.stopLanes() }
+})
+
+for (const broken of ['first probe','corrupt db']) test('review3 9 local ledger survives '+broken, async () => {
+  const {root,file} = fixture()
+  process.env.TELEGRAM_STATE_DIR = root
+  process.env.CHANNEL_INBOX_ONLY = '1'
+  delete process.env.LANES_TG_STATE_DIR
+  if (broken==='first probe') await discoverInboxState(0,'first',quiet)
+  else {
+    process.env.LANES_TG_STATE_DIR = root
+    writeFileSync(file,'bad'.repeat(200))
+  }
+  writeFileSync(join(root,'ledger.jsonl'),line({ts:at(1),lane:'main',kind:'commitment',text:'task',
+    refs:{from:'main-tool',id:'promise',who:'me',what:'task',due:at(2)}})+
+    line({ts:at(1),lane:'test',kind:'escalation',text:'handoff',refs:{handoff:'ho-42'}}))
+  const watch = new WatchWork(root,root,()=>null,()=>null,()=>undefined,root)
+  const tool = new MessageTool('me',root,root,root)
+  expect([watch.read().commitments.map(c=>c.id),watch.commitmentDues(Date.now()),await tool.call({id:'ho-42'})])
+    .toEqual([['promise'],[2000],expect.stringContaining('\nhandoff')])
+})
+
+test('review3 9 failed first pairing keeps local children and transcript access', async () => {
+  const {daemonChildren} = await import('./children-daemon.ts')
+  const {root} = fixture()
+  process.env.LANES_DIR = root
+  process.env.CHANNEL_INBOX_ONLY = '1'
+  delete process.env.LANES_TG_STATE_DIR
+  const transcript = join(root,'abc.jsonl')
+  writeFileSync(transcript,'')
+  writeFileSync(join(root,'state.json'),JSON.stringify({lanes:{abc:{
+    id:'abc',session_id:'abc',transcript,kind:'reflex',runs:1,status:'idle',last:new Date().toISOString()}}}))
+  const registry = {o:{workspace:root,alive:()=>true},entries:()=>[{kind:'interactive',pid:123,cwd:root,sessionId:'main'}]}
+  const reader = () => daemonChildren(root,registry as any,{LANES_ON:false,__journal:()=>undefined} as any,()=>null)
+  await discoverInboxState(0,'unpaired',quiet)
+  writeFileSync(join(root,'main.jsonl'),'')
+  expect(reader().transcriptFor('main')).toBe(join(root,'main.jsonl'))
+  expect(reader().read()?.children.map(c=>c.id)).toEqual(['abc'])
+  expect(reader().transcriptFor('abc')).toBe(transcript)
+})
+
+for (const source of ['cache','pending']) test('review3 10 '+source+' call cannot hide the same number in archived mail', async () => {
+  const {root,file} = fixture()
+  process.env.CHANNEL_INBOX_ONLY = '0'
+  const j = new Journal(file,()=>0)
+  try {
+    j.write('run','r','exited',{ev:{source:'mesh',from:'b',id:'mail-17',line:'mail',text:'mail-body'}})
+    j.expire()
+  } finally { j.close() }
+  const tool = new MessageTool('me',root,root,root)
+  if (source==='cache') tool.remember('call',17,'a','me','call-body')
+  else writeFileSync(join(root,'onsen-inbox.json'),JSON.stringify({pending:[
+    {kind:'peer_call',sender:'a',payload:{msg_id:17,text:'call-body'}}]}))
+  expect(await tool.call({id:'mesh 17'})).toEndWith('call-body')
+  expect(await tool.call({id:'mail-17'})).toEndWith('mail-body')
+  expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
+})

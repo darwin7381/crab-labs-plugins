@@ -20,7 +20,7 @@ function fixture() {
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true}) })
 
 async function disabled(root:string) {
-  const L = await import('./lanes.ts?recovery-'+roots.length)
+  const L = await import('./lanes.ts?recovery-'+root)
   const alerts:string[] = []
   L.lanesInit({role:'tg',agent:'test',stateDir:root,workspaceDir:root,transcriptDir:root,log:quiet,
     stateAlert:(m:string)=>alerts.push(m)} as any)
@@ -338,4 +338,104 @@ test('1+5 the surviving parent preserves the committed cursor of a killed automa
   expect(stageImport(src,file,quiet).count).toBe(1)
   expect(catchUpState(src,file,quiet).count).toBe(1)
   expect([...stateChanges(file)].map(r=>r.id)).toEqual(['first'])
+})
+
+for (const kill of [false,true]) test('review3 1 preserve committed batches before the cursor, kill='+kill, async () => {
+  const {dir,file,src,root} = fixture()
+  writeFileSync(src,Array.from({length:2001},(_,i)=>one.replace('first',String(i))).join(''))
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    const {LaneStore,stageImport} = await import('./lanes-store.ts')
+    const apply = LaneStore.prototype.apply
+    LaneStore.prototype.apply = function(line) {
+      if (line.id==='2000') {
+        if (process.argv[3]==='true') process.kill(process.pid,'SIGKILL')
+        require('fs').truncateSync(process.argv[1],0)
+      }
+      return apply.call(this,line)
+    }
+    stageImport(process.argv[1],process.argv[2])
+  `,src,file,String(kill)],{cwd:import.meta.dir})
+  if (kill) { expect(child.signalCode).toBe('SIGKILL'); truncateSync(src,0) }
+  else expect(child.stderr.toString()).toContain('truncated')
+  const tmp = join(dir,readdirSync(dir).find(n=>/^state.db\.import-[\da-f-]{36}$/.test(n))!)
+  const check = () => {
+    using db = openState(tmp,true)
+    expect(db.query('SELECT count(*) n FROM rows').get()).toEqual({n:kill?2000:2001})
+    expect(db.query('SELECT count(*) n FROM migration').get()).toEqual({n:0})
+  }
+  check()
+  await disabled(root)
+  expect(()=>stageImport(src,file,quiet)).toThrow()
+  expect(existsSync(file)).toBe(false)
+  expect(statSync(src).size).toBe(0)
+  check()
+})
+
+test('review3 8 direct catch-up after SIGKILL at pending link must be bootable or explicitly retryable', () => {
+  const {dir,file,src} = fixture()
+  writeFileSync(src,one)
+  killDuring('stage','database',src,file)
+  expect(existsSync(file+'.pending.publishing')).toBe(true)
+  appendFileSync(src,one.replace('first','second'))
+  try { expect(catchUpState(src,file,quiet).count).toBe(2) }
+  catch (e) {
+    expect(String(e)).toMatch(/rerun import and catch-up/)
+    expect(existsSync(file)).toBe(false)
+    stageImport(src,file,quiet)
+    expect(catchUpState(src,file,quiet).count).toBe(2)
+  }
+  const boot = new Journal(file)
+  try {
+    expect(boot.load()).toBe(2)
+    expect(readdirSync(dir).filter(n=>/pending|publishing|import-/.test(n))).toEqual([])
+  } finally { boot.close() }
+})
+
+test('review3 3 detect a damaged transitions root before enabling the router', async () => {
+  const {root,file} = fixture()
+  const j = new Journal(file)
+  for (let i=0;i<10;i++) j.write('event',String(i),'open')
+  const db = j['store']!.db
+  const {rootpage} = db.query<any,[]>("SELECT rootpage FROM sqlite_master WHERE name='transitions'").get()
+  const {page_size} = db.query<any,[]>('PRAGMA page_size').get()
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  j.close()
+  const data = readFileSync(file)
+  data.fill(0,(rootpage-1)*page_size,rootpage*page_size)
+  writeFileSync(file,data)
+  await disabled(root)
+})
+
+for (const failure of ['full','reader','commit']) test('review3 3 latch SQLite '+failure+' and signal once', async () => {
+  const {root,file} = fixture()
+  const original = process.env.GENESIS_LANES
+  process.env.GENESIS_LANES = '1'
+  const L = await import('./lanes.ts?sql-fault-'+failure)
+  if (original == null) delete process.env.GENESIS_LANES
+  else process.env.GENESIS_LANES = original
+  const alerts:string[] = []
+  L.lanesInit({role:'tg',agent:'test',stateDir:root,workspaceDir:root,transcriptDir:root,log:quiet,
+    stateAlert:(m:string)=>alerts.push(m)} as any)
+  const j = L.__journal(), db = j['store']!.db
+  try {
+    expect(L.LANES_ON).toBe(true)
+    if (failure==='full') {
+      db.exec('PRAGMA max_page_count=1')
+      expect(()=>j.write('event','big','open',{body:'x'.repeat(1024*1024)})).toThrow(/full/)
+    } else if (failure==='commit') {
+      db.exec(`CREATE TABLE fk(n INTEGER REFERENCES rows(n) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER reject AFTER INSERT ON rows BEGIN INSERT INTO fk VALUES(-1); END`)
+      expect(()=>j.write('event','bad','open')).toThrow(/FOREIGN KEY/)
+    } else {
+      using reader = openState(file,true)
+      expect(()=>reader.query("SELECT json('bad')").get()).toThrow(/malformed/)
+    }
+    expect(j.failed).toBe(true)
+    expect(()=>j.write('event','second','open')).toThrow()
+    await Promise.resolve()
+    expect(L.lanesHealth()).toMatchObject({lanes_on:false,lanes_state:'failed'})
+    expect(L.LANES_ON).toBe(false)
+    expect(L.lanesStartup).toBe('failed')
+    expect(alerts).toHaveLength(1)
+  } finally { await L.stopLanes() }
 })
