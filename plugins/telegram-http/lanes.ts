@@ -292,7 +292,7 @@ let D: LanesDeps
 /** lanes-golive (C2): what a lane's send carries besides to / text (the three lines of send_to_agent) */
 import type { InboxItem, ItemRef } from './onsen-items.ts'
 import { callSenders, hasCallFrom, itemRef, mayTakeItem, personMember, personMessage } from './onsen-items.ts'
-import { resumablePromise, chatWaiter, memberWaiter, projectPromises, promiseTime } from './onsen-promises.ts'
+import { resumablePromise, chatWaiter, memberWaiter, planPromises, promiseTime } from './onsen-promises.ts'
 import { ownItem, type ItemWriter, type ItemWrite } from './onsen-item-writes.ts'
 import { takeModeActive } from './onsen-take.ts'
 
@@ -419,8 +419,13 @@ function startLanes(deps: LanesDeps): void | Promise<void> {
     }
     journal.observe(noteCardDigest)
     main = createMain(mainEnv())
-    events = createEvents(journal, writeOpenHandoffs, (id, obs, refs, previous) => {
-      if (takingItems() && itemWriter) projectPromises(id, obs, itemWriter, refs, previous)
+    events = createEvents(journal, writeOpenHandoffs, {
+      prepare(id,obs,refs,previous) {
+        const writer = itemWriter
+        if (!takingItems() || !writer) return
+        const writes = planPromises(id,obs,refs,previous)
+        return () => { for (const write of writes) writer(write) }
+      }
     })
     journal.observe((_row, line) => {
       if ((line.rec === 'main' && !('peer_claims' in line)) || (line.rec === 'msg' && line.state === 'bound' && !line.handled_by)) journalMainPeerClaims()

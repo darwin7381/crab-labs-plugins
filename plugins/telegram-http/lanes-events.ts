@@ -72,8 +72,10 @@ export const owing = (o: Ob): boolean => o.state === 'open' || o.state === 'requ
 export const owed = (o: Ob): boolean => owing(o) || (o.state === 'handed' && (o.kind === 'joey' || o.kind === 'peer' || o.kind === 'receipt'))
 
 export type EventsApi = ReturnType<typeof createEvents>
+type PromiseObserver = (id:string, obs:Ob[], refs:import('./onsen-items.ts').ItemRef[] | undefined, previous?:Ob[])=>void
+type PromisePlan = { prepare:(...args:Parameters<PromiseObserver>)=>(()=>void) | undefined }
 /** `changed`: called after every write of an event record (lanes-golive: the open-handoffs file follows the main's obligations). Never throws into a write. */
-export function createEvents(J: Journal, changed?: () => void, promises?: (id: string, obs: Ob[], refs: import('./onsen-items.ts').ItemRef[] | undefined, previous?: Ob[]) => void) {
+export function createEvents(J: Journal, changed?: () => void, promises?: PromiseObserver | PromisePlan) {
   let k = 0
   const obId = (kind: string): string => `${kind}-${Date.now().toString(36)}-${(++k).toString(36)}`
   const get = (id: string): Row | undefined => J.get('event', id)
@@ -94,8 +96,13 @@ export function createEvents(J: Journal, changed?: () => void, promises?: (id: s
   function write(e: Row | { id: string }, obs: Ob[], f: Record<string, unknown> = {}): Row {
     // J.write updates active rows in place, so retain the old array for the diff.
     const previous = (e as Row).obligations
+    const refs = 'onsen_items' in f ? f.onsen_items : (e as Row).onsen_items
+    // Only compute durable self metadata on the new obligations before COMMIT.
+    const publish = typeof promises === 'function'
+      ? () => promises(e.id,obs,refs,previous)
+      : promises?.prepare(e.id,obs,refs,previous)
     const row = J.write('event', e.id, obs.some(owed) ? 'open' : 'closed', { obligations: obs, ...f })!
-    promises?.(e.id, obs, row.onsen_items, previous)
+    publish?.()
     try { changed?.() } catch {}
     return row
   }

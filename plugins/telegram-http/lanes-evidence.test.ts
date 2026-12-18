@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { openState } from './lanes-store.ts'
 import { Journal } from './lanes-state.ts'
 import { createEvents } from './lanes-events.ts'
 import { LaneHistory, readLedger } from './lanes-history.ts'
@@ -122,6 +123,45 @@ test('6 commitment creation and settlement project only after commit with the pr
     settle()
     expect(writes[1]).toEqual([false,2,'met','open'])
   } finally { j.close() }
+})
+
+test('6 the real projection persists self keys and completion before the Item writer observes either', async () => {
+  const {root,file} = fixture()
+  process.env.LANES_DIR = root
+  const L = await import('./lanes.ts?promise-commit')
+  L.lanesInit({role:'tg',workspaceDir:root,stateDir:root,agent:'test',transcriptDir:root,log:quiet} as any)
+  const j = L.__journal(), db = j['store']!.db, seen:any[] = []
+  const client = {
+    rejectedSelfCreates:()=>[],
+    recordItemWrite(write:any) {
+      using reader = openState(file,true)
+      const persisted = reader.query<{fields:string},[]>("SELECT fields FROM rows WHERE rec='event' AND id='c'").get()
+      seen.push([db.inTransaction,write, persisted && JSON.parse(persisted.fields).obligations[0].self])
+    },
+  }
+  L.useItemReceiver({mode:{active:true}} as any,client as any)
+  const open = () => L.__events().open('c',{class:'peer',owner:'main',obligations:[
+    {kind:'peer',level:'commitment',owner:'main',to:'eve',what:'report',due_at:Date.now()+60000}]})
+  const reject = () => db.exec("CREATE TRIGGER fail BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'reject'); END")
+  try {
+    reject()
+    expect(open).toThrow('reject')
+    expect(seen).toHaveLength(0)
+    db.exec('DROP TRIGGER fail')
+    open()
+    expect(seen).toHaveLength(1)
+    expect(seen[0][0]).toBe(false)
+    expect(seen[0][2]?.key).toBe(seen[0][1].key)
+    const settle = () => L.__events().set('c',()=>true,{state:'met'})
+    reject()
+    expect(settle).toThrow('reject')
+    expect(seen).toHaveLength(1)
+    db.exec('DROP TRIGGER fail')
+    settle()
+    expect(seen).toHaveLength(2)
+    expect(seen[1][0]).toBe(false)
+    expect(seen[1][2]).toMatchObject({key:seen[0][1].key,complete:true})
+  } finally { L.useItemReceiver(undefined); j.close() }
 })
 
 test('6 a rejected run never enters the in-memory queue', async () => {
