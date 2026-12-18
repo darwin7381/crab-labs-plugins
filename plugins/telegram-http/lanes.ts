@@ -2993,7 +2993,7 @@ const BATCH_KIND = 'mailbox'
 function settleBatch(): void {
   for (const e of journal.pending('event', r => !!r.batch && r.state === 'open')) {
     const ob = ((e.obligations ?? []) as Ob[]).find(o => o.kind === 'main' && o.state === 'open')
-    if (!ob?.item || journal.get('msg', String(ob.item))?.state !== 'queued') continue
+    if (!ob?.item || !journal.queued(String(ob.item))) continue
     const cards = new Set(((e.batch?.cards ?? []) as unknown[]).map(Number))
     const still = journal.rows('event', r => waitsOf(r).some(w => cards.has(w.mail_id) && pendingWait(w) && !w.told_at), 'waiting').length
     if (still) continue
@@ -3018,10 +3018,7 @@ export function batchTick(now = Date.now()): void {
     for (const w of waitsOf(e)) if (pendingWait(w) && w.urgency === 'defer' && !w.told_at && !w.due_woke) untold.push({ e, w })
   }
   if (open) { settleBatch(); return }
-  const due = untold.filter(({ w }) => {
-    for (const _ of journal.scan('event', { reference: 'batched:' + w.mail_id })) return false
-    return true
-  })
+  const due = untold.filter(({ w }) => !journal.hasBatch(w.mail_id))
   if (!due.length) return
   const first = Math.min(...due.map(x => Date.parse(x.w.at)).filter(Number.isFinite))
   if (!Number.isFinite(first) || now < first + deferMaxWaitS() * 1000) return

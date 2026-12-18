@@ -482,3 +482,43 @@ test('export merges archived changes, wakes and new writes without replacing an 
   expect(readFileSync(input,'utf8').trim().split('\n').map(l=>JSON.parse(l))).toEqual([...stateChanges(file)])
   expect(()=>new Journal(file).load()).toThrow('state.db and state.jsonl')
 })
+
+test('hot views, batch decisions and child status work with every gzip member offline', async () => {
+  const {dir} = fixture(), previous = process.env.LANES_DIR
+  process.env.LANES_DIR = dir
+  const L = await import('./lanes.ts?offline-hot')
+  try {
+    L.lanesInit({role:'tg',agent:'test',workspaceDir:dir,transcriptDir:dir,log(){}} as any)
+    const j = L.__journal(), now = Date.now()
+    j.write('event','old','closed',{waits:[{mail_id:43,urgency:'defer',at:new Date(now-day).toISOString()}]})
+    j.write('event','batch','closed',{batch:{cards:[43]}})
+    j.write('run','old','exited',{lane:'x',run:'old',ev:{text:'cold'}})
+    j.expire(now+40*day)
+    const archive = join(dir,'lanes/archive')
+    renameSync(archive,archive+'.offline')
+    L.batchTick(now)
+    expect(j.rows('event',undefined,'waiting').map(e=>e.id)).toEqual(['old'])
+    expect(j.rows('event',undefined,'recent')).toHaveLength(0)
+    expect([...j.childRuns([{id:'x'}])]).toMatchObject([{run:'old'}])
+    j.write('event','new','closed')
+    expect(j.rows('event',undefined,'recent').map(e=>e.id)).toEqual(['new'])
+    expect(j.pending('event')).toHaveLength(0)
+    expect(()=>j.get('event','old')).toThrow()
+  } finally {
+    L.__journal()?.close()
+    if (previous == null) delete process.env.LANES_DIR
+    else process.env.LANES_DIR = previous
+  }
+})
+
+test('indexed point, recent, tag, last exit and mailbox lookups need no table scan or sort', async () => {
+  const {lookupSQL,recentSQL,tagSQL,headSQL,waitingSQL} = await import('./lanes-queries.ts')
+  const s = new LaneStore(fixture().file)
+  try {
+    for (const sql of [lookupSQL,recentSQL,tagSQL(),headSQL,waitingSQL]) {
+      const plan = s.db.query<{detail:string},[]>('EXPLAIN QUERY PLAN '+sql).all().map(r=>r.detail).join('\n')
+      expect(plan).toContain('SEARCH')
+      expect(plan).not.toMatch(/SCAN |TEMP B-TREE/)
+    }
+  } finally { s.close() }
+})

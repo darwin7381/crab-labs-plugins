@@ -56,6 +56,7 @@ CREATE VIEW finished AS SELECT * FROM all_rows WHERE terminal=1;
 CREATE TABLE handoff_wakes(n INTEGER, at_ms INTEGER);
 CREATE INDEX wake_time ON handoff_wakes(at_ms);
 CREATE INDEX wake_msg ON handoff_wakes(n);
+CREATE TABLE waiting_events(n INTEGER PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE tagged(tag TEXT, n INTEGER, PRIMARY KEY(tag,n)) WITHOUT ROWID;
 CREATE INDEX by_row ON tagged(n);
 CREATE TABLE matters(subject TEXT, met TEXT, n INTEGER, PRIMARY KEY(subject,met,n)) WITHOUT ROWID;

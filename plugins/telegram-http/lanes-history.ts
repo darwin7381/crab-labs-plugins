@@ -29,6 +29,7 @@ export class LaneHistory {
     this.db = openState(path,reader)
     if (reader) return
     const db = this.db
+    db.exec("PRAGMA synchronous=NORMAL")
     try {
       db.transaction(() => {
         db.exec(`

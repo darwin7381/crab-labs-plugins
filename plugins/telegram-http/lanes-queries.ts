@@ -97,16 +97,34 @@ export function decode(db: Database, hit: Saved): Row {
   return { rec, id, ts, state, created, n, version, ...JSON.parse(hit.fields) }
 }
 const columns = 'id,rec,ts,state,created,n,version,fields,block'
+// Query the two indexes directly. SQLite can materialize a UNION view
+// with mixed NULL / column affinities before sorting or applying LIMIT.
+const keyColumns = 'id,rec,ts,state,created,n,version'
+export const lookupSQL = `SELECT ${keyColumns},fields,NULL AS block FROM rows WHERE rec=?1 AND id=?2
+  UNION ALL SELECT ${keyColumns},NULL,block FROM archived WHERE rec=?1 AND id=?2`
+export const headSQL = `SELECT run_ts AS ts,run_id AS run,n FROM rows WHERE lane=?1 AND run_ts IS NOT NULL
+  UNION ALL SELECT run_ts,run_id,n FROM archived WHERE lane=?1 AND run_ts IS NOT NULL ORDER BY ts DESC,n DESC LIMIT 1`
+export function tagSQL(tail = false) {
+  const where = ' WHERE terminal=1 AND rec=?1 AND n IN (SELECT n FROM tagged WHERE tag=?2' +
+    (tail ? ' ORDER BY n DESC LIMIT ?3' : '') + ')'
+  return `SELECT ${keyColumns},fields,NULL AS block FROM rows${where}
+    UNION ALL SELECT ${keyColumns},NULL,block FROM archived${where} ORDER BY n`
+}
+export const waitingSQL = "SELECT body FROM waiting_events WHERE n IN (SELECT n FROM tagged WHERE tag='waiting') ORDER BY n"
+export const recentSQL = `SELECT ${keyColumns},fields,NULL AS block FROM rows WHERE terminal=1 AND rec=?1
+  AND n>=COALESCE((SELECT n FROM rows WHERE terminal=1 AND rec=?1 ORDER BY n DESC LIMIT 1 OFFSET 127),0) ORDER BY n`
 const keys = Object.keys(tags) as (keyof typeof tags)[]
 export class RowQueries {
   constructor(readonly db: Database) {}
   get(rec: Table, id: string): Row | undefined {
-    const hit = this.db.query<Saved, [string, string]>(`SELECT ${columns} FROM all_rows WHERE rec=? AND id=?`).get(rec, id)
+    const hit = this.db.query<Saved, [string, string]>(lookupSQL).get(rec, id)
     if (hit) return decode(this.db, hit)
   }
 
   project(r: Row, finished: boolean) {
     if (r.rec === 'event') {
+      this.db.query('DELETE FROM waiting_events WHERE n=?').run(r.n)
+      if (finished && tags.waiting(r)) this.db.query('INSERT INTO waiting_events VALUES(?,?)').run(r.n,JSON.stringify(r))
       this.db.query('DELETE FROM matters WHERE n=?').run(r.n)
       this.db.query('DELETE FROM news WHERE n=?').run(r.n)
     }
@@ -147,30 +165,40 @@ export class RowQueries {
   // Covered by last_run. Old sessions still own their transcripts and jobs,
   // but only recent exits need the potentially large triggering message.
   lastRunHead(lane: string) {
-    return this.db.query<{ ts: string; run: string }, [string]>(`SELECT run_ts AS ts,run_id AS run FROM finished
-      WHERE lane=? AND run_ts IS NOT NULL ORDER BY run_ts DESC, n DESC LIMIT 1`).get(lane)
+    return this.db.query<{ ts: string; run: string; n:number }, [string]>(headSQL).get(lane)
   }
 
-  // Same tie-break as childLaneOwners: the later creation wins at equal times.
   lastRun(lane: string): Row | undefined {
-    const hit = this.db.query<Saved, [string]>(`SELECT ${columns} FROM finished WHERE lane=? AND run_ts IS NOT NULL
-      ORDER BY run_ts DESC, n DESC LIMIT 1`).get(lane)
-    if (hit) return decode(this.db, hit)
+    const hit = this.db.query<Saved, [string]>(`SELECT ${keyColumns},fields FROM rows WHERE lane=? AND run_ts IS NOT NULL
+      ORDER BY run_ts DESC,n DESC LIMIT 1`).get(lane)
+    if (hit) return decode(this.db,hit)
+  }
+
+  hasReference(reference: string) {
+    return !!this.db.query('SELECT 1 FROM tagged WHERE tag=? LIMIT 1').get(reference)
   }
 
   *scan(rec: Table, selection?: Selection | 'unseen' | 'digest'): Generator<Row> {
+    if (selection === 'waiting' && rec === 'event') {
+      // A closed event may still carry a live mailbox decision.
+      const stmt = this.db.prepare<{body:string},[]>(waitingSQL)
+      try { for (const hit of stmt.iterate()) yield JSON.parse(hit.body) }
+      finally { stmt.finalize() }
+      return
+    }
+    let sql: string | undefined
     let where = 'rec=?'
     const args: (string | number)[] = [rec]
     if (selection === 'unseen' || selection === 'digest') {
       where += ' AND n IN (SELECT n FROM news WHERE pending=1' + (selection === 'digest' ? ' AND visible=1' : '') + ')'
     } else if (selection === 'recent') {
-      // Seek the oldest of the last 128 completions using by_rec, then
-      // stream forward in creation order for the merge with pending rows.
-      where += ' AND n>=COALESCE((SELECT n FROM finished WHERE rec=? ORDER BY n DESC LIMIT 1 OFFSET 127),0)'
-      args.push(rec)
+      const stmt = this.db.prepare<Saved,[string]>(recentSQL)
+      try { for (const hit of stmt.iterate(rec)) yield decode(this.db,hit) }
+      finally { stmt.finalize() }
+      return
     } else if (typeof selection === 'string' || selection && 'reference' in selection) {
       const tail = typeof selection === 'string' ? undefined : selection.tail
-      where += ' AND n IN (SELECT n FROM tagged WHERE tag=?' + (tail ? ' ORDER BY n DESC LIMIT ?' : '') + ')'
+      sql = tagSQL(!!tail)
       args.push(typeof selection === 'string' ? selection : selection.reference)
       if (tail) args.push(tail)
     } else if (selection) {
@@ -194,7 +222,7 @@ export class RowQueries {
     }
     // A nested read must not reset the caller's cursor. Never sort payloads in JS.
     const previous = { rows:new Map<number,Row>() }
-    const stmt = this.db.prepare<Saved & { id: string }, (string | number)[]>(`SELECT ${columns} FROM finished WHERE ` + where + ' ORDER BY n')
+    const stmt = this.db.prepare<Saved & { id: string }, (string | number)[]>(sql ?? `SELECT ${columns} FROM finished WHERE ` + where + ' ORDER BY n')
     try {
       for (const hit of stmt.iterate(...args)) yield hit.block == null ? decode(this.db, hit) : archivedRow(this.db, hit.block, hit.n, previous)
     } finally { stmt.finalize() }

@@ -207,3 +207,13 @@ test('large first bootstrap runs once in a smol child and leaves only tail work 
     expect(laneHistory(root,path).lastFresh('x')).toBe(44)
   } finally { spy.mockRestore() }
 })
+
+test('rebuildable history uses NORMAL without affecting the FULL state writer', () => {
+  const root = dir(), path = join(root,'state.db'), j = new Journal(path)
+  j.load()
+  const history = new LaneHistory(root,path)
+  try {
+    expect(history['db'].query('PRAGMA synchronous').get()).toEqual({synchronous:1})
+    expect(j['store']!.db.query('PRAGMA synchronous').get()).toEqual({synchronous:2})
+  } finally { history.close(); j.close() }
+})

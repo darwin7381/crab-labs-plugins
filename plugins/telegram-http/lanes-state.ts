@@ -129,6 +129,11 @@ export class Journal {
     for (const r of this.scan(rec, selection)) if (pred(r)) rows.push(r)
     return rows
   }
+  hasBatch(mail: number) {
+    return this.pending('event',r => matches(r,{reference:'batched:'+mail})).length > 0
+      || !!this.store?.hasReference('batched:'+mail)
+  }
+  queued(id: string) { return this.active.msg.get(id)?.state === 'queued' }
   hasTaskCheck(key: string) {
     for (const _ of this.scan('msg', { reference: 'check:' + key })) return true
     return false
@@ -138,11 +143,11 @@ export class Journal {
 
   // Cache only small headers (including negative lookups) for the current
   // visible set. A run transition invalidates both its old and new lane.
-  private runHeads = new Map<string, { ts: string; run: string } | null>();
+  private runHeads = new Map<string, { ts: string; run: string; n:number } | null>();
   *childRuns(lanes: Iterable<{ id: string }>, since = -Infinity) {
     yield* this.pending('run', r => r.state === 'running')
     if (!this.store) return
-    const visible = new Map<string, { ts: string; run: string } | null>()
+    const visible = new Map<string, { ts: string; run: string; n:number } | null>()
     for (const { id } of lanes) {
       const head = this.runHeads.has(id) ? this.runHeads.get(id)! : this.store.lastRunHead(id)
       visible.set(id, head)
@@ -151,7 +156,8 @@ export class Journal {
         yield { ...head, lane: id, state: 'exited' }
       } else {
         const last = this.store.lastRun(id)
-        if (last) yield last
+        if (last?.n === head.n) yield last
+        else yield { ...head, lane:id, state:'exited' }
       }
     }
     this.runHeads = visible
