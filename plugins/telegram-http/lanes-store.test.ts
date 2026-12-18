@@ -568,3 +568,30 @@ test('boot after a killed automatic import clears only abandoned import files, e
   expect(readFileSync(file+'.pending','utf8')).toBe('untouched')
   j.close()
 })
+
+test('sonn inbox resolves the channel bot by loopback health, checks agent and logs a missing database', async () => {
+  const {dir} = fixture(), workspace = join(dir,'.claude/workspace-telegram')
+  const tg = join(dir,'.claude/channels/telegram'), inbox = join(workspace,'.agent-inbox-state')
+  const api = await import('./lanes-store.ts?sonn')
+  let agent = 'sonn'
+  const server = Bun.serve({hostname:'127.0.0.1',port:0, fetch(req) {
+    return new URL(req.url).pathname === '/healthz' ? Response.json({ok:true,plugin:'telegram-http',agent,state_dir:tg}) : new Response('',{status:404})
+  }})
+  const errors:string[] = []
+  const probe = () => api.discoverInboxState(server.port!,'sonn',m=>errors.push(m))
+  try {
+    await probe()
+    expect(errors.join(' ')).toContain('missing')
+    const j = new Journal(api.statePath(tg))
+    j.write('msg','one','queued')
+    j.close()
+    await probe()
+    const path = api.readerStatePath(inbox,workspace,true)
+    expect(path).toBe(api.statePath(tg))
+    expect([...stateChanges(path)].length).toBe(1)
+    expect(existsSync(api.statePath(join(workspace,'.telegram-state')))).toBe(false)
+    agent = 'other'
+    await probe()
+    expect(()=>api.readerStatePath(inbox,workspace,true)).toThrow('unavailable')
+  } finally { server.stop(true) }
+})

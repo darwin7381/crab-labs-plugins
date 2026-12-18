@@ -2,7 +2,7 @@
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { Database } from 'bun:sqlite'
 import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import { archiveDir, archivePath, readBlock, type Block } from './lanes-gzip.ts'
@@ -17,11 +17,36 @@ export const projectionVersion = 1
 export const terminal = { event: 'closed', run: 'exited', msg: 'done', main: 'gone' }
 export type Change = { ts: string; rec: string; id: string; state: string; [key: string]: any }
 export const statePath = (dir: string) => join(dir, 'lanes', 'state.db')
-// The inbox daemon's TELEGRAM_STATE_DIR belongs to the inbox itself. Its
-// paired writer normally runs in the workspace's .telegram-state directory.
+// Inbox readers are synchronous. Resolve the paired writer once at startup,
+// then refresh on loopback so a later tg boot or restart is picked up.
+let paired: { dir?:string; error:(message:string)=>void } | undefined
+export async function discoverInboxState(port:number, agent:string, error:(message:string)=>void) {
+  const explicit = process.env.LANES_TG_STATE_DIR
+  try {
+    let dir = explicit
+    if (!dir) {
+      const response = await fetch('http://127.0.0.1:'+port+'/healthz',{redirect:'error',signal:AbortSignal.timeout(1500)})
+      const health = await response.json() as any
+      if (!response.ok || !health?.ok || health.plugin !== 'telegram-http' || health.agent !== agent ||
+          typeof health.state_dir !== 'string' || !isAbsolute(health.state_dir))
+        throw Error('unexpected tg identity or missing state_dir')
+      dir = health.state_dir as string
+    }
+    paired = {dir,error}
+    if (!existsSync(statePath(dir))) error('lanes: missing paired tg database '+statePath(dir))
+  } catch (e) {
+    paired = {error}
+    error('lanes: paired tg state unavailable on port '+port+': '+String(e))
+  }
+}
 export function readerStatePath(dir = process.env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'telegram'),
     workspace = process.env.AGENT_WORKSPACE_DIR ?? dirname(dir), inbox = process.env.CHANNEL_INBOX_ONLY === '1') {
-  return statePath(inbox ? process.env.LANES_TG_STATE_DIR ?? join(workspace, '.telegram-state') : dir)
+  if (!inbox) return statePath(dir)
+  const tg = process.env.LANES_TG_STATE_DIR ?? (paired ? paired.dir : join(workspace,'.telegram-state'))
+  if (!tg) throw Error('paired tg state unavailable')
+  const path = statePath(tg)
+  if (!existsSync(path)) (paired?.error ?? console.error)('lanes: missing paired tg database '+path)
+  return path
 }
 export const databasePath = (path: string) => path.replace(/\.jsonl$/, '.db')
 export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,session_id,prompt,thread,ms,run_ts,run_id'

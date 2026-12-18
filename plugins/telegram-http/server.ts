@@ -108,6 +108,7 @@ import { parseFleetConfig } from './fleet-config.ts'
 // (GENESIS_LANES=1); with it unset the daemon runs the fleet code paths unchanged. In lanes mode nothing here delivers to
 // the main: the tg daemon's delivery ledger (lanes-main.ts) does, through notifySession below.
 import * as Lanes from './lanes.ts'
+import { discoverInboxState } from './lanes-store.ts'
 import { MAX_AGENT_ROWS } from './onsen-agent-rows.ts'
 import { topicLink } from './lanes-topics.ts'
 import { startStartupPickerWatchdog, handleStartupPickerCallback, capturePane, detectStartupPicker, driveStartupPicker, rearmStartupPicker, useLanesMenuRules, permissionShaped, type DetectedPicker, type PickerTarget } from './startup-picker.ts'   // WO-168: its own-pane looks are pane-look's
@@ -2374,6 +2375,11 @@ function maybeAutoAckScheduled(runId: string | undefined): void {
 // recorded (onsen-inbox.json), so that turning ONSEN_PULL on later never hands on again what /inject already delivered.
 const inboxTakeSelected = INBOX_ONLY && switchOn(process.env.ONSEN_TAKE, INBOX_SELF)
 const inboxPaired = INBOX_ONLY && Number(process.env.LANES_TG_PORT) > 0
+if (inboxPaired || INBOX_ONLY && process.env.LANES_TG_STATE_DIR) {
+  const refresh = () => discoverInboxState(Number(process.env.LANES_TG_PORT),INBOX_SELF,m => log('error',m))
+  await refresh()
+  setInterval(refresh,30_000).unref()
+}
 let inboxUsesTake = inboxTakeSelected ? true : inboxPaired ? undefined : false
 async function inboxDeliveryMode(probeEmptyPull = false): Promise<{ selected: boolean; ready: boolean }> {
   if (!inboxPaired || inboxUsesTake === false) return { selected: inboxUsesTake === true, ready: false }
@@ -6107,6 +6113,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
       const body = {
         ok: true,
         plugin: 'telegram-http',
+        ...(!INBOX_ONLY ? {state_dir:STATE_DIR} : {}),
         version: versionInfo()?.version ?? null,
         commit: versionInfo()?.commit ?? null,
         behind_origin: versionInfo()?.behind ?? null,
