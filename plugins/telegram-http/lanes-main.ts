@@ -1158,6 +1158,22 @@ export function createMain(E: MainEnv) {
     }
     return line
   }
+  function bindClaims(rows:Row[], prompt:string, session:string) {
+    const receiver = E.itemReceiver?.()
+    if (!receiver) return false
+    let received = false
+    for (const r of rows) if (r.onsen_items) {
+      try { receiver.bind(r.onsen_items, 'main', prompt, session, contentOf(r).slice(0, BODY_MAX)) }
+      catch (e) {
+        // An album can fail on the second ref inside a single bind().
+        // The first accepted spool receipt cannot be rolled back by SQLite.
+        if (received || r.onsen_items.some((ref:ItemRef)=>receiver.claims.inSession(ref.onsen_item_id))) J().fail(e)
+        throw e
+      }
+      received = true
+    }
+    return received
+  }
   async function pull(g: Row, prompt: string, mb: DeliveryInfo | null = null, only?: Set<string>, closing = false): Promise<Row[]> {
     const wall = wallDelivery(g)
     if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
@@ -1185,12 +1201,7 @@ export function createMain(E: MainEnv) {
     const bindings = all.map(r => ({ id:r.id, fields:{ gen:g.id, prompt_id:prompt, via_pull:true, bound_at:at,
       ...(r.carried_resume ? { resume_told:prompt } : {}) } }))
     let received = false
-    const bind = () => {
-      for (const r of got) if (r.onsen_items) {
-        E.itemReceiver?.()?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
-        received = true
-      }
-    }
+    const bind = () => { received = bindClaims(got,prompt,g.session_id) }
     recordDelivery(()=>J().writePull(bindings, bind, got.map(r=>r.id), prompt), ()=>received)
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
@@ -1637,7 +1648,7 @@ export function createMain(E: MainEnv) {
       const carried = turnWork(g, prompt)
       if (carried.carried) receiver?.claims.continueBackground(carried.items.flatMap(r => r.onsen_items ?? []), g.session_id, prompt)
     }
-    for (const r of accepted) if (r.onsen_items) receiver?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
+    bindClaims(accepted,prompt,g.session_id)
     const at = new Date().toISOString()
     recordDelivery(() => {
       for (const r of accepted) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: at,

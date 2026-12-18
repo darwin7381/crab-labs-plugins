@@ -382,10 +382,14 @@ export class Claims implements ClaimStore {
   bind(id: string, session: string, turn: string, registrySession?: string, text?: string, routeNote?: string): void {
     if (!this.owns(id)) return
     const row = this.rows[id]!
-    if (row.mail_id && text !== undefined) row.mailText = text
-    Object.assign(row, { session_id: session, registry_session: registrySession, turn })
-    if (!row.in_session_at) this.report(id, 'in_session', routeNote ? { note: routeNote } : undefined)
-    else if (session === 'main' && row.call_id) { this.rememberMainCall(id, row); this.save() }
+    const binding = { session_id: session, registry_session: registrySession, turn,
+      ...(row.mail_id && text !== undefined ? { mailText: text } : {}) }
+    if (!row.in_session_at) {
+      this.report(id, 'in_session', routeNote ? { note: routeNote } : {}, true, binding)
+      return
+    }
+    Object.assign(row, binding)
+    if (session === 'main' && row.call_id) { this.rememberMainCall(id, row); this.save() }
   }
   private resultLine(id: string, row: Partial<Pick<Claim, 'claim_id' | 'call_id' | 'run_id'>>, result: ItemResultLine['body']['result']): ItemResultLine | undefined {
     const claim = row.claim_id ? { item_id: id, claim_id: row.claim_id } : undefined
@@ -541,9 +545,13 @@ export class Claims implements ClaimStore {
     this.spool.cfg.log?.('info', note + '，Item ' + id + ' 未交進對話')
     return { ...check, note }
   }
-  report(id: string, outcome: Outcome, fields: ReportFields = {}, expectReceipt = true): boolean {
-    const row = this.rows[id]
+  report(id: string, outcome: Outcome, fields: ReportFields = {}, expectReceipt = true,
+      binding?: Pick<Claim,'session_id'|'registry_session'|'turn'|'mailText'>): boolean {
     if (!this.owns(id)) return false
+    // Build the report from a candidate. The timer and final Stop must
+    // see the original claim until the spool accepts the receipt.
+    const current = this.rows[id]!
+    const row = binding ? { ...current, ...binding } : current
     // A filed receipt decides this schedule's outcome even on a cap, kill, handback or boot cut.
     // Only 'completed' waits behind the Call result in the spool. Keep the binding until turn end.
     if (!intermediate.has(outcome) && outcome !== 'completed' && this.hasScheduleReceipt(id)) {
@@ -564,6 +572,7 @@ export class Claims implements ClaimStore {
     if (awaitingReceipt || outcome === 'completed' && (row.call_id || row.run_id)) line.resultFor = { call_id: row.call_id, run_id: row.run_id }
     if (outcome === 'in_session' && row.turn) line.binding = { turn: row.turn, registry_session: row.registry_session }
     if (row.last_outcome !== outcome && !this.spool.recordItemReport(line)) throw new Error('could not spool item report for ' + id)
+    if (binding) Object.assign(current,binding)
     this.replay(line)
     this.clock(id)
     return true
@@ -646,7 +655,7 @@ export class Claims implements ClaimStore {
   finalStop(session: string, turn: string): void {
     let updated = false
     for (const row of Object.values(this.rows)) {
-      if (localSession(row) !== session || row.awaitingReceipt) continue
+      if (!row.in_session_at || localSession(row) !== session || row.awaitingReceipt) continue
       if (row.stop?.turn !== turn && (row.turn === turn || row.last_outcome === 'background')) { row.stop = { turn, at: this.now() }; updated = true }
     }
     if (updated) this.save()
@@ -666,7 +675,7 @@ export class Claims implements ClaimStore {
   /** A member-wide record can also establish that a stopped main departed. A transcript watcher speaks only for its own UUID. */
   statusRecord(session: string | null, member: string, background: (session: string) => number | null, settleMs: number, memberRecord = false): void {
     for (const [id, row] of Object.entries(this.rows)) {
-      if (!row.stop || !this.owns(id)) continue
+      if (!row.in_session_at || !row.stop || !this.owns(id)) continue
       if (memberRecord && !row.target && (member === 'offline' || (session && session !== localSession(row)))) {
         this.complete(id, row)
         continue
