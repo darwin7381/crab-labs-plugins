@@ -13,6 +13,8 @@ export type Table = Exclude<RecKind, 'wake'>
 /** a folded record: its last state and every field its lines carried (created = the ts of its first line, n = creation order) */
 export type Row = { ts: string; rec: RecKind; id: string; state: string; created: string; n: number; version: number; [k: string]: any }
 
+type Offer = { ids:string[]; gen:string; wall:boolean; wake:number|null }
+
 export class Journal {
   private store?: LaneStore
   private fault?:Error
@@ -111,6 +113,9 @@ export class Journal {
     for (const row of store.active()) this.active[row.rec as Table].set(row.id,row)
     this.lastMain = null
     if (meta.last_main != null) this.lastMain = this.get('main',meta.last_main) ?? null
+    // A crash after reserving may have followed a successful stream write.
+    // Recover it before the live gen or a pump can select its delivery IDs.
+    if (!this.reader) this.settleOffer(true)
     return store.count()
   }
 
@@ -156,16 +161,40 @@ export class Journal {
 
   // A stream delivery can carry multiple items. No observer may see a
   // partial group, and no active object may change before the outer COMMIT.
-  writeMessages(messages:{id:string;state:string;fields:Record<string,unknown>}[], defer=false) {
+  writeMessages(messages:{id:string;state:string;fields:Record<string,unknown>}[], settleOffer=false) {
     const lines = messages.map(({id,state,fields})=>this.change('msg',id,state,fields))
-    const saved = this.open().writeGroup(lines)
+    const saved = this.open().writeGroup(lines,settleOffer)
     const rows = lines.map((line,i)=>this.fold(line,saved[i]!)!)
-    const publish = () => lines.forEach((line,i)=>{
-      const row = rows[i]!
-      if (!defer || row.state===line.state) this.notify(line,row)
-    })
-    if (!defer) publish()
-    return publish
+    lines.forEach((line,i)=>this.notify(line,rows[i]!))
+  }
+
+  // The single pump has at most one outstanding stream write. Its durable
+  // intent is invisible to consumers of 'offered' until acceptance.
+  reserveOffer(offer:Offer) {
+    if (this.reader) throw Error('read-only journal')
+    this.open().db.query('INSERT INTO pending_offer VALUES(1,?)').run(JSON.stringify(offer))
+  }
+  settleOffer(accepted:boolean) {
+    if (this.reader) throw Error('read-only journal')
+    const db = this.open().db
+    if (!accepted) { db.exec('DELETE FROM pending_offer'); return }
+    const record = db.query<{payload:string},[]>('SELECT payload FROM pending_offer').get()
+    if (!record) return
+    const {ids,gen,wall,wake}:Offer = JSON.parse(record.payload)
+    const live = this.get('main',gen)
+    this.writeMessages(ids.flatMap((id,i)=>{
+      const row = this.get('msg',id)
+      if (!row) throw Error('missing reserved delivery')
+      // An explicit receipt may have bound or even finished this item while
+      // awaiting the stream. In that case only its wake is still owed.
+      const offered = row.state==='queued' && live && live.state!=='gone' && this.lastMain?.id===gen
+      const count = i===0 && wake!=null
+      if (!offered && !count) return []
+      return [{id,state:offered?'offered':row.state,fields:{
+        ...(offered && {gen,last_no_wake:null,person_wall_offer:wall || null}),
+        ...(count && {handoff_wakes:[...(row.handoff_wakes ?? []),wake]}),
+      }}]
+    }),true)
   }
 
   private fold(line:Change, result:ReturnType<LaneStore['write']>) {

@@ -169,7 +169,8 @@ function connectState(path: string, readonly: boolean) {
           db.exec('UPDATE meta SET projection_version=0,projection_cursor=0')
       }).immediate()
     }
-    if (!readonly) db.exec('CREATE TABLE IF NOT EXISTS pending_items(serial INTEGER PRIMARY KEY, event TEXT NOT NULL, payload TEXT NOT NULL)')
+    if (!readonly) db.exec(`CREATE TABLE IF NOT EXISTS pending_items(serial INTEGER PRIMARY KEY, event TEXT NOT NULL, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS pending_offer(singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL)`)
     return db
   } catch (e) { db.close(); throw e }
 }
@@ -299,8 +300,12 @@ export class LaneStore extends RowQueries {
     if (finished || prev?.state === terminal[rec as Table]) this.project(row, finished,n)
     return { row, oldLane: prev?.lane, ordinal:n }
   }
-  writeGroup(lines:Change[]) {
-    return this.db.transaction(() => lines.map(line=>this.apply(line))).immediate()
+  writeGroup(lines:Change[], settleOffer=false) {
+    return this.db.transaction(() => {
+      const rows = lines.map(line=>this.apply(line))
+      if (settleOffer) this.db.exec('DELETE FROM pending_offer')
+      return rows
+    }).immediate()
   }
   write(line: Change, pending?:ItemWrite[]) {
     return this.db.transaction(() => {

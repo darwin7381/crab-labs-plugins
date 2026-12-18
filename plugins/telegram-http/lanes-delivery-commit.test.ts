@@ -62,7 +62,7 @@ for (const failure of ['bound','spool']) test('review3 5 real Claims and turnWor
   expect(reports).toEqual([['i','in_session','p','bound']])
 })
 
-test('review3 6 reject offered before delivery and count exactly one wake on retry', async () => {
+test('review3 6 reject offered after delivery and count exactly one wake on retry', async () => {
   const {main,db,journal,file,offers,notif,reject} = fixture()
   journal.write('msg','one','queued',{kind:'handoff',via:'tg',notif})
   reject('offered')
@@ -72,7 +72,7 @@ test('review3 6 reject offered before delivery and count exactly one wake on ret
   await main.pump()
   await main.pump()
   expect(offers).toEqual(['one'])
-  expect(failed).toEqual([[],0,0,'queued'])
+  expect(failed).toEqual([['one'],0,0,'queued'])
   expect(main.handoffWakes().hour).toBe(1)
   const boot = new Journal(file)
   try {
@@ -156,4 +156,29 @@ test('review3 6 a prompt receipt inside offer cannot be overwritten by its compl
   expect(journal.get('msg','one')).toMatchObject({state:'bound',prompt_id:'p'})
   expect(main.handoffWakes().hour).toBe(1)
   expect(journal.handoffWakes(0)).toHaveLength(1)
+})
+
+test('review3 6 a refused reservation sends nothing, a crash after sending retries only the receipt', async () => {
+  const {main,db,journal,file,notif,offers,reject,env} = fixture()
+  journal.write('msg','one','queued',{kind:'handoff',via:'tg',notif})
+  db.exec("CREATE TRIGGER reserve BEFORE INSERT ON pending_offer BEGIN SELECT RAISE(ABORT,'reserve'); END")
+  await expect(main.pump()).rejects.toThrow('reserve')
+  expect(offers).toEqual([])
+  db.exec('DROP TRIGGER reserve')
+  reject('offered')
+  await expect(main.pump()).rejects.toThrow('reject')
+  db.exec('DROP TRIGGER reject')
+  await main.stop()
+  journal.close()
+  const boot = new Journal(file)
+  const restarted = createMain({...env,journal:boot})
+  try {
+    boot.load()
+    restarted.initMain()
+    await restarted.pump()
+    expect(offers).toEqual(['one'])
+    expect(boot.get('msg','one')?.state).toBe('offered')
+    expect(restarted.handoffWakes().hour).toBe(1)
+    expect(boot.handoffWakes(0)).toHaveLength(1)
+  } finally { await restarted.stop(); boot.close() }
 })

@@ -335,6 +335,14 @@ export function createMain(E: MainEnv) {
   // A wake is a successful stream offer led by a handoff. A retry that actually writes is
   // another wake. Riders, hook pulls, failed writes and enqueue decisions never increment it.
   let wakeTimes: number[] = []
+  let settling: { accepted:boolean; wake:number|null } | undefined
+  function settleStream() {
+    if (!settling) return
+    const {accepted,wake} = settling
+    J().settleOffer(accepted)
+    if (accepted && wake!=null) wakeTimes = [...wakeTimes.filter(t=>t>wake-3600_000),wake]
+    settling = undefined
+  }
   const handoffWakes = (now = Date.now()) => wakeCounts(wakeTimes, now)
   /** boot: pick the live gen after journal.load */
   function initMain(): void {
@@ -803,6 +811,7 @@ export function createMain(E: MainEnv) {
     try {
       do {
         pumpPending = false
+        settleStream()
         const receiver = E.itemReceiver?.()
         if (receiver && pendingBinds.size) {
           try { retryBindings(receiver) }
@@ -1038,45 +1047,23 @@ export function createMain(E: MainEnv) {
       const content = !dg ? own : it === alarm ? `${own}\n〔車道摘要（只讓你知道，不是新的指示）〕\n${contentOf(dg)}`
         : `${contentOf(dg)}\n〔以上是系統附上的車道摘要，只附這一次；以下才是這則訊息本身〕\n${own}`
       const notif = { method: it.notif.method, params: { ...p, content, meta: { ...(p.meta ?? {}), did: ids.join(','), ...(dg ? { lane_digest: 'rides' } : {}) } } }
-      // Reserve the whole delivery before crossing the stream boundary.
-      // No SQLite write after a successful send can put it back in the queue.
-      // Defer delivery observers until we have a positive stream receipt.
-      const batch = dg ? [...group,dg] : group
-      if (batch.some(r=>r.state!=='queued')) continue
-      const previous = batch.map(r=>({r,gen:r.gen,last_no_wake:r.last_no_wake,
-        person_wall_offer:r.person_wall_offer,handoff_wakes:r.handoff_wakes}))
-      const publish = J().writeMessages(batch.map(r=>({id:r.id,state:'offered',fields:{
-        gen:g.id,last_no_wake:null,person_wall_offer:wall.active && !probe || null,
-        ...(r.onsen_items && (probe || r.keeper_probe) && {keeper_probe:probe}),
-        ...(isResume(r) && {resume_input_gen:g.id}),
-        ...(r===it && wake!=null && {handoff_wakes:[...(r.handoff_wakes ?? []),wake]}),
-      }})),true)
-      if (wake!=null) wakeTimes = [...wakeTimes.filter(t=>t>wake-3600_000),wake]
+      // Keep the reservation separate from the public receipt. No stream
+      // (false) creates no offered history, and an uncertain outcome cannot
+      // be selected by another pump. Never hold a SQL transaction over await.
+      for (const r of group) if (r.onsen_items && (probe || r.keeper_probe)) J().write('msg', r.id, r.state, { keeper_probe: probe })
+      for (const r of group) if (isResume(r)) J().write('msg', r.id, r.state, { resume_input_gen: g.id })
+      J().reserveOffer({ids,gen:g.id,wall:wall.active && !probe,wake})
       for (const id of ids) inFlight.add(id)
       let ok:boolean
       try { ok = await E.offer(notif, via, Number(g.pid)) }
       catch (e) {
-        // Unknown outcome. Leave the reservation to the normal receipt /
-        // offer lease rules instead of risking an immediate duplicate.
         E.log('warn', `lanes: uncertain stream offer of ${it.id}: ${e}`)
+        settling = {accepted:true,wake}
+        settleStream()
         return
       } finally { for (const id of ids) inFlight.delete(id) }
-      // An explicit did can already have bound the message while awaiting
-      // the stream. Never undo that receipt or overwrite a later transition.
-      if (ok) publish()
-      else {
-        const undo = previous.flatMap(({r,gen,last_no_wake,person_wall_offer,handoff_wakes})=>{
-          const ours = r.state==='offered' && r.gen===g.id
-          const refund = r===it && wake!=null && r.handoff_wakes?.at(-1)===wake
-          if (!ours && !refund) return []
-          return [{id:r.id,state:ours?'queued':r.state,fields:{
-            ...(ours && {gen:gen ?? null,last_no_wake:last_no_wake ?? null,person_wall_offer:person_wall_offer ?? null}),
-            ...(refund && {handoff_wakes:handoff_wakes ?? null}),
-          }}]
-        })
-        if (undo.length) J().writeMessages(undo)
-        if (wake!=null) wakeTimes = J().handoffWakes(Date.now()-3600_000)
-      }
+      settling = {accepted:ok,wake}
+      settleStream()
       // A Task reminder is fulfilled by one successful stream write, even if its gen ended during the write.
       if (ok && it.task_checks) closeItem(it, { gen: g.id, prompt_id: null, reason: 'task_check_delivered' })
       const now = currentGen()
@@ -1160,7 +1147,7 @@ export function createMain(E: MainEnv) {
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
    *  fetched for it (pullable() first said there is something to pull) */
-  const queuedForPull = (r: Row, g: Row, closing = false): boolean => !E.clearQuiet?.() && r.state === 'queued' && !r.task_checks && owed(r) &&
+  const queuedForPull = (r: Row, g: Row, closing = false): boolean => !E.clearQuiet?.() && r.state === 'queued' && !inFlight.has(r.id) && !r.task_checks && owed(r) &&
     (alarm?.state === 'queued' ? !heldForCountdown(r) : closing || !waitForStop(r.attention)) &&
     forGen(r, g) && !waitsRetry(r)
   const pullable = (g: Row, closing = false): boolean => items(r => queuedForPull(r, g, closing)).length > 0
@@ -1645,8 +1632,7 @@ export function createMain(E: MainEnv) {
       const named = ids && identifies(ids, r), resume = isResume(r)
       if ((open || backgroundNotice || resume && resumes.awaitingInput(r.onsen_items[0].onsen_item_id)) && !named) return false
       if (resume && (ids && !named || resumes.cancelling(r.onsen_items[0].onsen_item_id))) return false
-      const offered = r.state === 'offered' && r.gen === g.id &&
-        (!inFlight.has(r.id) || named || !ids && resume)
+      const offered = r.state === 'offered' && r.gen === g.id
       const queued = r.state === 'queued' && forGen(r, g) && (named || !ids && resume && inFlight.has(r.id))
       return (offered || queued) && (!r.onsen_items || r.onsen_items.every((ref: ItemRef) => receiver?.claims.owns(ref.onsen_item_id))
         || resume && named && resumes.awaitingInput(r.onsen_items[0].onsen_item_id))
@@ -2251,7 +2237,7 @@ export function createMain(E: MainEnv) {
     if (g && !stuck) {
       // 疑似卡死, on M2 alone: the gen owes a hook event (a turn is open, or an offer is unbound) and has sent none for MAIN_STUCK_MS. The silence counts
       // from its last hook event, or from the offer when that came later. One alarm per episode; the next hook event clears it (mainEvent).
-      const offered = items(r => r.state === 'offered' && r.gen === g.id && !inFlight.has(r.id))
+      const offered = items(r => r.state === 'offered' && r.gen === g.id)
       const offeredAt = offered.length ? Math.min(...offered.map(r => Date.parse(r.ts))) : 0
       // P14, refined (002q G03): an open tool call is work for as long as that tool is bounded: a Bash runs at most its declared timeout, so the
       // silence allowed is the larger of MAIN_STUCK_MS and that bound. A tool that declares no bound (an MCP call can hang for ever) is silence
