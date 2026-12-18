@@ -2321,7 +2321,7 @@ export function createMain(E: MainEnv) {
         const sent = await E.offer({ method: 'notifications/claude/channel', params: { content: '車道有先前中斷的待辦，請接收下一回合的交接。',
           meta: { chat_id: 'lanes', user: 'lanes', did: 'interrupt-wake', no_reply: 'true' } } }, waiting[0]!.via as Via, Number(g.pid))
         if (sent && g.interrupted_prompt === prompt && currentGen() === g) {
-          setMain(g, 'idle', { interrupt_wake: true })
+          recordDelivery(()=>setMain(g, 'idle', { interrupt_wake: true }))
           stuck = { gen: g.id, prompt: null, at: now }
           tellJoey(untakenText(Math.round(MAIN_STUCK_MS / 60_000), null, waiting.length, true), 'main-stuck')
         }

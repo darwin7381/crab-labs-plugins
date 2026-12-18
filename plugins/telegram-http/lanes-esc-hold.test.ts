@@ -404,3 +404,20 @@ test('when the marker and its assistant child arrive in one poll the prompt is s
   expect(b.M.checkTranscript()).toBe(false)
   expect(b.M.currentGen()).toMatchObject({ state: 'in_turn', prompt_id: p })
 })
+
+test('review6 7 a rejected interrupt wake receipt stops subsequent ticks', async () => {
+  const b = await bench(), j = b.E.journal, alerts:Error[] = []
+  j.onStateError(e=>alerts.push(e))
+  try {
+    await b.send('peer','question')
+    await b.takeAndEsc()
+    j['store']!.db.exec(`CREATE TRIGGER reject_interrupt BEFORE INSERT ON transitions
+      WHEN json_extract(NEW.fields,'$.interrupt_wake')=1 BEGIN SELECT RAISE(ABORT,'reject interrupt'); END`)
+    const now = Date.now()+MAIN_STUCK_MS+1000
+    for (let i=0;i<3;i++) await b.M.tick(now+i*5000)
+    expect(b.offers.filter(n=>n.params.meta.did==='interrupt-wake')).toHaveLength(1)
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]?.message).toContain('reject interrupt')
+    expect(j.failed).toBe(true)
+  } finally { await b.M.stop(); j.close() }
+})
