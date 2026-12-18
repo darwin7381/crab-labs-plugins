@@ -241,3 +241,41 @@ test('12 explicit n, created:null and version fold identically through import, a
     expect(restored.write('msg','next','queued')?.n).toBe(48)
   } finally { restored.close() }
 })
+
+for (const stage of [true,false]) for (const truncated of [true,false])
+test('1+5 protect a committed migration cursor before the first publication link, staged='+stage+', truncated='+truncated, () => {
+  const {file,src,dir} = fixture()
+  writeFileSync(src,one)
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    const {LaneStore,importState,stageImport} = await import('./lanes-store.ts')
+    const run = LaneStore.prototype.import
+    LaneStore.prototype.import = function(...args) {
+      run.apply(this,args)
+      process.kill(process.pid,'SIGKILL')
+    }
+    const [src,file] = process.argv.slice(1)
+    const start = ${stage} ? stageImport : importState
+    start(src,file)
+  `,src,file],{cwd:import.meta.dir})
+  expect(child.signalCode).toBe('SIGKILL')
+  if (truncated) truncateSync(src,0)
+  expect(()=>new Journal(file).load(false,dir,quiet)).toThrow()
+  expect(existsSync(file)).toBe(false)
+  expect(readdirSync(dir).some(f=>f.startsWith('state.db.import-'))).toBe(true)
+  if (truncated) expect(()=>stageImport(src,file,quiet)).toThrow('truncated')
+  else {
+    expect(stageImport(src,file,quiet).count).toBe(1)
+    if (stage) appendFileSync(src,one)
+    expect(catchUpState(src,file,quiet).count).toBe(stage ? 2 : 1)
+    expect([...stateChanges(file)]).toHaveLength(stage ? 2 : 1)
+  }
+})
+
+test('1 a pending snapshot cannot become authoritative by moving its main file alone', () => {
+  const {file,src} = fixture()
+  writeFileSync(src,one)
+  stageImport(src,file,quiet,0)
+  renameSync(file+'.pending',file)
+  renameSync(src,src+'.backup')
+  expect(()=>new Journal(file).load()).toThrow(/pending/)
+})

@@ -55,6 +55,7 @@ export function readerStatePath(dir = process.env.TELEGRAM_STATE_DIR ?? join(hom
 }
 export const databasePath = (path: string) => path.replace(/\.jsonl$/, '.db')
 export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,session_id,prompt,thread,ms,run_ts,run_id'
+class UninitializedStore extends Error {}
 export function openState(path: string, readonly = false) {
   const official = basename(path) === 'state.db'
   const fresh = !readonly && !existsSync(path)
@@ -80,7 +81,7 @@ export function openState(path: string, readonly = false) {
     db.exec('PRAGMA busy_timeout=5000; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON')
     const version = () => (db.query('PRAGMA user_version').get() as any).user_version
     // Never bootstrap a pre-existing SQLite file, even after VACUUM.
-    if (!fresh && !version()) throw Error('empty or unknown state.db schema')
+    if (!fresh && !version()) throw new UninitializedStore('empty or unknown state.db schema')
     if (!readonly) {
       if ((db.query('PRAGMA journal_mode=WAL').get() as any).journal_mode !== 'wal') throw Error('state requires WAL')
       db.exec('PRAGMA synchronous=FULL')
@@ -107,6 +108,8 @@ export function openState(path: string, readonly = false) {
       }).immediate()
     }
     if (official) {
+      if (db.query("SELECT 1 FROM migration WHERE identity LIKE '%:pending:%' LIMIT 1").get())
+        throw Error('pending migration cannot serve as state.db')
       const marker = path+'.migrated'
       const saved = existsSync(marker) ? readFileSync(marker,'utf8') : undefined
       if (saved && saved !== databaseId(db)) throw Error('state.db does not match its installation marker')
@@ -562,6 +565,8 @@ export function recoverPublication(input:string, output:string) {
   resumePublication(input,output,false)
   // Also cover a kill after removing the intent but before removing pending.
   if (sameFile(output,output+'.pending')) removeSnapshot(output+'.pending')
+  if (existsSync(output) && existsSync(output+'.pending')) throw Error('state.db conflicts with pending migration')
+  if (interruptedSnapshot(output)) throw Error('interrupted state migration, rerun import and catch-up')
 }
 
 // Automatic import keeps the original, stopped one-pass path. The CLI stages
@@ -581,16 +586,57 @@ export function stageImport(input: string, output: string, log = console.warn, n
   }
   const resumed = resumePublication(input,output,true)
   if (resumed) { log('lanes: resumed staged state publication, run catch-up'); return resumed }
-  clearInterruptedImports(output)
+  const snapshot = interruptedSnapshot(output)
+  if (snapshot) {
+    requireAbsent(output)
+    requireAbsent(output+'.pending')
+    requireFresh(output,input)
+    const result = runImport(snapshot,store=>{
+      const mark = migration(store.db,input)
+      if (!mark) throw Error('wrong interrupted state migration source')
+      verify(input,mark)
+      finishRetention(store,now)
+      return {mark,count:store.count(),invalid:store.meta().invalid}
+    })
+    publish(snapshot,output+'.pending',input,result.mark,true,result.uuid)
+    removeSnapshot(snapshot)
+    log('lanes: resumed interrupted import, run catch-up')
+    return {count:result.count,invalid:result.invalid}
+  }
   return build(input,output,true,log,now)
 }
-export function clearInterruptedImports(path: string) {
+
+// A crash can occur between recording the source cursor and checkpointing
+// the first archive. Discard only private builds with no committed cursor
+// or extra names for a publication that already completed.
+function interruptedSnapshot(path:string) {
   const dir = dirname(path), prefix = basename(path)+'.import-'
   if (!existsSync(dir)) return
+  const builds = new Set<string>()
   for (const name of readdirSync(dir)) {
-    if (!name.startsWith(prefix) || !/^[0-9a-f-]{36}(?:-wal|-shm|-journal|\.archive)?$/.test(name.slice(prefix.length))) continue
-    rmSync(join(dir,name),{force:true,recursive:name.endsWith('.archive')})
+    if (!name.startsWith(prefix)) continue
+    const id = /^([0-9a-f-]{36})(?:-wal|-shm|-journal|\.archive)?$/.exec(name.slice(prefix.length))?.[1]
+    if (id) builds.add(path+'.import-'+id)
   }
+  let snapshot:string|undefined
+  for (const tmp of builds) {
+    if (sameFile(path,tmp) || sameFile(path+'.pending',tmp)) { removeSnapshot(tmp); continue }
+    if (statSync(tmp,{throwIfNoEntry:false})?.size) {
+      let db:Database|undefined
+      try {
+        db = openState(tmp,true)
+        if (db.query('SELECT 1 FROM migration LIMIT 1').get()) {
+          if (snapshot) throw Error('multiple interrupted state migrations')
+          snapshot = tmp
+          continue
+        }
+      } catch (e) {
+        if (!(e instanceof UninitializedStore)) throw e
+      } finally { db?.close() }
+    }
+    removeSnapshot(tmp)
+  }
+  return snapshot
 }
 
 export function automaticImport(input: string, output: string, log: (message:string)=>void) {
@@ -609,15 +655,19 @@ function automaticSnapshot(input:string, tmp:string, now:number): ReturnType<typ
 export function buildSnapshot(input:string, tmp:string, live:boolean, now:number) {
   return runImport(tmp,store => {
     const result = store.import(input,live)
-    // Fold first, then pack the final versions. Late updates in catch-up
-    // can reopen a cold row through the pending catalog.
-    while (true) {
-      const batch = expire(store.db,now)
-      if (!batch.rows && !batch.transitions) break
-    }
-    if (existsSync(archiveDir(tmp))) store.db.exec('VACUUM')
+    finishRetention(store,now)
     return result
   })
+}
+
+function finishRetention(store:LaneStore,now:number) {
+  // Fold first, then pack the final versions. Late updates in catch-up
+  // can reopen a cold row through the pending catalog.
+  while (true) {
+    const batch = expire(store.db,now)
+    if (!batch.rows && !batch.transitions) break
+  }
+  if (existsSync(archiveDir(store.db.filename))) store.db.exec('VACUUM')
 }
 
 // Only disposable import names and successfully published pending snapshots.

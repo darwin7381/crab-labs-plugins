@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { onArchiveFailure } from './lanes-gzip.ts'
 import { peerHistory } from './peer-history.ts'
-import { automaticImport, clearInterruptedImports, databasePath, finishImport, LaneStore, projectionVersion, recoverPublication, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
+import { automaticImport, databasePath, finishImport, LaneStore, projectionVersion, recoverPublication, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
 import { inViews, matches, type Selection } from './lanes-queries.ts'
 
@@ -71,10 +71,7 @@ export class Journal {
       // Verification must not run writer recovery, even for a missing file.
       if (this.reader) return this.store = new LaneStore(this.path,true)
       const source = this.path.replace(/\.db$/, '.jsonl')
-      if (source !== this.path) {
-        recoverPublication(source,this.path)
-        clearInterruptedImports(this.path)
-      }
+      if (source !== this.path) recoverPublication(source,this.path)
       if (source !== this.path && !existsSync(this.path)) {
         requireFresh(this.path,source)
         if (existsSync(source)) automaticImport(source,this.path,log)
