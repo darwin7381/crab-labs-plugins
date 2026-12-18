@@ -41,7 +41,12 @@ export class Journal {
   private open(log = console.warn) {
     if (!this.store) {
       const source = this.path.replace(/\.db$/, '.jsonl')
-      if (source !== this.path && !existsSync(this.path) && existsSync(source)) importState(source,this.path,log)
+      if (source !== this.path && !existsSync(this.path)) {
+        const legacy = existsSync(source)
+        if (existsSync(this.path+'.pending'))
+          log('lanes: ignoring unpublished state.db.pending; ' + (legacy ? 'importing full state.jsonl' : 'no state.jsonl, creating empty state.db'))
+        if (legacy) importState(source,this.path,log)
+      }
       this.store = new LaneStore(this.path)
       if (source !== this.path) finishImport(this.store.db, source)
     }

@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { Journal } from './lanes-state.ts'
-import { importState, LaneStore, openState } from './lanes-store.ts'
+import { catchUpState, importState, LaneStore, openState, stageImport } from './lanes-store.ts'
 import { history, stateChanges } from './lanes-retention.ts'
 
 const dirs: string[] = []
@@ -85,8 +85,15 @@ test('offline import and automatic import preserve inputs, indexes, main paths a
     const indexes = ['journal-index.sqlite','journal-index.v2.sqlite','journal-index.v2.sqlite-wal','lanes-archive-index.sqlite']
     for (const name of indexes) writeFileSync(join(dir,name),name)
     if (offline) {
-      const result = Bun.spawnSync([process.execPath,'--no-env-file','lanes-store.ts','import',input,file],{cwd:import.meta.dir})
-      expect(result.success).toBe(true)
+      const cli = (cmd: string) => Bun.spawnSync([process.execPath,'--no-env-file','lanes-store.ts',cmd,input,file],
+        {cwd:import.meta.dir,env:{...process.env,LANES_DIR:dir}})
+      expect(cli('import').success).toBe(true)
+      expect(statSync(file+'.pending').mode & 0o077).toBe(0)
+      expect(existsSync(file)).toBe(false)
+      expect(readFileSync(input,'utf8')).toBe(initial)
+      for (const name of indexes) expect(existsSync(join(dir,name))).toBe(true)
+      expect(cli('catch-up').success).toBe(true)
+      expect(existsSync(file+'.pending')).toBe(false)
     }
     const j = new Journal(file), logs: string[] = []
     expect(j.load(false,dir,m => logs.push(m))).toBe(6)
@@ -263,4 +270,92 @@ test('a missing or unrelated monthly file cannot silently destroy the previous h
   expect(()=>[...stateChanges(file)]).toThrow()
   expect(j.get('msg','b')?.state).toBe('done')
   j.close()
+})
+
+const first = '{"rec":"msg","id":"a","state":"done"}\n'
+const quiet = () => {}
+
+test('a live import stops at the original LF boundary and catch-up joins a split UTF-8 line exactly once', () => {
+  const {file,input} = fixture()
+  const next = Buffer.from(JSON.stringify({rec:'msg',id:'a',state:'queued',text:'字'.repeat(30000)})+'\n')
+  const split = next.lastIndexOf('字')+1
+  writeFileSync(input,'invalid\n'+first)
+  appendFileSync(input,next.subarray(0,split))
+  const store = new LaneStore(file+'.pending')
+  const project = store['project'].bind(store)
+  store['project'] = (row,done) => {
+    appendFileSync(input,next.subarray(split))
+    project(row,done)
+  }
+  try {
+    expect(store.import(input,true)).toMatchObject({count:1,invalid:1})
+  } finally { store.close() }
+  appendFileSync(input,'broken\n'+first.trimEnd())
+  expect(catchUpState(input,file,quiet)).toEqual({added:2,count:3,invalid:3})
+  const j = new Journal(file)
+  expect(j.load()).toBe(3)
+  expect(j.get('msg','a')).toMatchObject({version:3,text:'字'.repeat(30000),state:'done'})
+  j.close()
+})
+
+for (const [reason,change] of [
+  ['dev/ino mismatch', (path: string) => { renameSync(path,path+'.old'); writeFileSync(path,first) }],
+  ['truncated', (path: string) => truncateSync(path,first.length-1)],
+  ['SHA-256 mismatch', (path: string) => writeFileSync(path,first.replace('"a"','"b"'))],
+] as const) {
+  test('live import rejects a change during replay: '+reason, () => {
+    const {file,input} = fixture()
+    writeFileSync(input,first)
+    const store = new LaneStore(file+'.import-test')
+    store['project'] = () => change(input)
+    try { expect(() => store.import(input,true)).toThrow(reason) } finally { store.close() }
+    expect(existsSync(file+'.pending')).toBe(false)
+    expect(existsSync(input+'.imported')).toBe(false)
+  })
+  test('catch-up refuses mismatched sources and keeps pending and source: '+reason, () => {
+    const {file,input} = fixture()
+    writeFileSync(input,first)
+    stageImport(input,file,quiet)
+    change(input)
+    expect(() => catchUpState(input,file,quiet)).toThrow(reason)
+    expect(existsSync(file)).toBe(false)
+    expect(existsSync(file+'.pending')).toBe(true)
+    expect(existsSync(input)).toBe(true)
+    expect(existsSync(input+'.imported')).toBe(false)
+  })
+}
+
+test('a failed tail rolls back earlier batches; a committed tail can retry publication without replay', () => {
+  const {file,input} = fixture()
+  writeFileSync(input,first)
+  expect(() => catchUpState(input,file,quiet)).toThrow('missing pending')
+  stageImport(input,file,quiet)
+  expect(() => stageImport(input,file,quiet)).toThrow('already exists')
+  appendFileSync(input,'{"rec":"wake","id":"a"}\n'.repeat(2000)+first)
+  const store = new LaneStore(file+'.pending')
+  try {
+    store.db.exec("CREATE TRIGGER fail BEFORE INSERT ON transitions WHEN NEW.rec='msg' BEGIN SELECT RAISE(ABORT,'retry'); END")
+    expect(() => store.catchUp(input)).toThrow('retry')
+    expect(store.count()).toBe(1)
+    store.db.exec('DROP TRIGGER fail')
+    expect(store.catchUp(input).added).toBe(2001)
+  } finally { store.close() }
+  expect(catchUpState(input,file,quiet)).toEqual({added:0,count:2002,invalid:0})
+})
+
+test('boot ignores unpublished pending, logs why and imports the entire current journal if present', () => {
+  for (const legacy of [true,false]) {
+    const {file,input,dir} = fixture()
+    writeFileSync(input,first)
+    stageImport(input,file,quiet)
+    if (legacy) appendFileSync(input,first)
+    else rmSync(input)
+    const j = new Journal(file), logs: string[] = []
+    expect(j.load(false,dir,m => logs.push(m))).toBe(legacy ? 2 : 0)
+    expect(logs[0]).toContain('ignoring unpublished state.db.pending')
+    expect(logs[0]).toContain(legacy ? 'importing full state.jsonl' : 'no state.jsonl')
+    expect(existsSync(file+'.pending')).toBe(true)
+    if (legacy) expect(j.get('msg','a')?.version).toBe(2)
+    j.close()
+  }
 })

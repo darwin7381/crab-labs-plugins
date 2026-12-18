@@ -1,10 +1,10 @@
-// The only writer is the tg daemon (or the offline importer with it stopped).
+// The only writer is the tg daemon (or the importer before publication).
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { Database } from 'bun:sqlite'
-import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, renameSync, rmSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
 import type { Row, Table } from './lanes-state.ts'
@@ -133,16 +133,39 @@ export class LaneStore extends RowQueries {
   }
   write(line: Change) { return this.db.transaction(() => this.apply(line)).immediate() }
 
-  import(path: string) {
+  import(path: string, live = false) {
     if (this.count()) throw Error('cannot import into a populated store')
     const fd = openSync(path,'r')
     try {
-      const stat = fstatSync(fd), before = identity(stat)
-      const result = this.replay(fd,0,stat.size)
-      if (before !== identity(statSync(path))) throw Error('changing state journal')
-      this.db.query('INSERT INTO migration VALUES(?,?)').run(resolve(path),before)
-      return result
+      const st = fstatSync(fd,{bigint:true})
+      const end = live ? completeEnd(fd,Number(st.size)) : Number(st.size)
+      const mark = fingerprint(fd,st,end,live ? Number(st.size) : undefined)
+      const result = this.replay(fd,0,end)
+      verify(path,mark)
+      this.db.query('INSERT INTO migration VALUES(?,?)').run(resolve(path),mark)
+      return { ...result, mark }
     } finally { closeSync(fd) }
+  }
+
+  catchUp(path: string) {
+    // One outer transaction includes every batch and the change of marker.
+    // A crash leaves either the original cursor or a fully caught-up database.
+    return this.db.transaction(() => {
+      const mark = migration(this.db,path)
+      if (!mark) throw Error('no pending import for this source path')
+      const fd = openSync(path,'r')
+      try {
+        const { st, offset, live } = check(fd,mark)
+        if (!live) return { count:this.count(), invalid:this.meta().invalid, mark, added:0 }
+        const before = this.count(), end = Number(st.size)
+        const final = fingerprint(fd,st,end)
+        const result = this.replay(fd,offset,end)
+        verify(path,mark)
+        verify(path,final)
+        this.db.query('UPDATE migration SET identity=? WHERE source=?').run(final,resolve(path))
+        return { ...result, mark:final, added:result.count-before }
+      } finally { closeSync(fd) }
+    }).immediate()
   }
 
   private replay(fd: number, from: number, limit: number) {
@@ -168,15 +191,68 @@ export class LaneStore extends RowQueries {
   }
 }
 
-function identity(st: import('node:fs').Stats) {
-  return [st.dev,st.ino,st.size,st.mtimeMs].join(':')
+// Never decode a partial UTF-8 character or apply a line the writer is still
+// constructing. The stopped pass will handle even a missing final newline.
+function windowBefore(fd: number, end: number) {
+  const buf = Buffer.allocUnsafe(Math.min(65536,end))
+  if (buf.length && readSync(fd,buf,0,buf.length,end-buf.length) !== buf.length)
+    throw Error('short read of state journal (truncated?)')
+  return buf
+}
+function completeEnd(fd: number, end: number) {
+  while (end) {
+    const buf = windowBefore(fd,end), lf = buf.lastIndexOf(10)
+    end -= buf.length
+    if (lf >= 0) return end + lf + 1
+  }
+  return 0
+}
+
+type Stat = import('node:fs').BigIntStats
+function fingerprint(fd: number, st: Stat, offset: number, snapshotSize?: number) {
+  const digest = (end: number) => createHash('sha256').update(windowBefore(fd,end)).digest('hex')
+  const mark = [st.dev,st.ino,offset,snapshotSize == null ? st.mtimeNs : 'pending',digest(offset)].join(':')
+  // Protect a partial last line too, including an input with no LF yet.
+  return snapshotSize != null && snapshotSize > offset ? mark+':'+snapshotSize+':'+digest(snapshotSize) : mark
+}
+function check(fd: number, mark: string) {
+  const st = fstatSync(fd,{bigint:true})
+  const [dev,ino,bytes,time,,size] = mark.split(':')
+  const offset = Number(bytes), live = time === 'pending'
+  const end = Number(size ?? bytes)
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(end) || end < offset)
+    throw Error('invalid migration offset')
+  if (dev !== String(st.dev) || ino !== String(st.ino)) throw Error('state journal replaced (dev/ino mismatch)')
+  if (st.size < end) throw Error('state journal truncated below snapshot size')
+  if (!live && (st.size !== BigInt(offset) || time !== String(st.mtimeNs)))
+    throw Error('state journal changed during cutover; stop the daemon before catch-up')
+  if (mark !== fingerprint(fd,st,offset,live ? end : undefined)) throw Error('state journal SHA-256 mismatch at migration boundary')
+  return { st, offset, live }
+}
+function verify(path: string, mark: string) {
+  const fd = openSync(path,'r')
+  try { check(fd,mark) } finally { closeSync(fd) }
+}
+function migration(db: Database, path: string) {
+  return db.query<{identity:string},[string]>('SELECT identity FROM migration WHERE source=?').get(resolve(path))?.identity
 }
 
 // A crash can leave the published database alongside its input. Verify the
 // original file identity before finishing the rename. Never replay either.
 export function finishImport(db: Database, input: string) {
   if (!existsSync(input)) return
-  if (db.query('SELECT 1 FROM migration WHERE source=? AND identity=?').get(resolve(input),identity(statSync(input)))) retire(input)
+  const mark = migration(db,input)
+  if (!mark) return
+  // Also recognize v1 databases published before staged imports.
+  const st = statSync(input)
+  if (mark !== [st.dev,st.ino,st.size,st.mtimeMs].join(':')) {
+    const fd = openSync(input,'r')
+    try {
+      const current = fstatSync(fd,{bigint:true})
+      if (mark !== fingerprint(fd,current,Number(current.size))) return
+    } finally { closeSync(fd) }
+  }
+  retire(input)
 }
 
 function retire(path: string) {
@@ -190,36 +266,87 @@ export function retireIndexes(dir: string) {
     for (const suffix of ['-wal','-shm','-journal','']) retire(join(dir,file+suffix))
 }
 
-// Publish a closed, checkpointed database in one no-clobber operation. A kill
-// before publication leaves the input in place and no partially imported state.db.
+function requireAbsent(path: string) {
+  if (['','-wal','-shm','-journal'].some(s => existsSync(path+s))) throw Error('state database already exists: '+path)
+}
+
+function checkpoint(store: LaneStore) {
+  const status = store.db.query('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy:number }
+  if (status.busy) throw Error('incomplete import checkpoint')
+}
+
+// Publish only a closed, checkpointed database. Hard linking never clobbers
+// another import, and the daemon never opens a partially populated state.db.
+function publish(tmp: string, output: string, input: string, mark: string, live: boolean) {
+  if (existsSync(tmp+'-wal') && statSync(tmp+'-wal').size) throw Error('incomplete import checkpoint')
+  requireAbsent(output)
+  verify(input,mark)
+  linkSync(tmp,output)
+  const fd = openSync(dirname(output),'r')
+  try { fsyncSync(fd) } finally { closeSync(fd) }
+  if (!live) {
+    verify(input,mark)
+    retire(input)
+    retireIndexes(dirname(input))
+  }
+}
+
+// Automatic import keeps the original, stopped one-pass path. The CLI stages
+// the prefix separately so that the old writer can keep appending to JSONL.
 export function importState(input: string, output: string, log = console.warn) {
+  return build(input,output,false,log)
+}
+export function stageImport(input: string, output: string, log = console.warn) {
+  return build(input,output,true,log)
+}
+function build(input: string, output: string, live: boolean, log: (message: string) => void) {
   const start = performance.now()
-  if (['','-wal','-shm','-journal'].some(s => existsSync(output+s))) throw Error('state database already exists')
+  requireAbsent(output)
+  const target = live ? output+'.pending' : output
+  if (live) requireAbsent(target)
   const tmp = output + '.import-' + randomUUID()
   try {
     const store = new LaneStore(tmp)
     let result
     try {
-      result = store.import(input)
-      store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      result = store.import(input,live)
+      checkpoint(store)
     } finally { store.close() }
-    if (existsSync(tmp+'-wal') && statSync(tmp+'-wal').size) throw Error('incomplete import checkpoint')
-    linkSync(tmp, output)
-    const fd = openSync(dirname(output), 'r')
-    try { fsyncSync(fd) } finally { closeSync(fd) }
-    const published = openState(output,true)
-    try { finishImport(published,input) } finally { published.close() }
-    retireIndexes(dirname(input))
-
-    log(`lanes: imported ${result.count} transitions in ${Math.round(performance.now()-start)} ms, ${result.invalid} malformed or unterminated lines (source retained)`)
-    return result
+    if (live) requireAbsent(output)
+    publish(tmp,target,input,result.mark,live)
+    const { count, invalid } = result
+    log(`lanes: ${live ? 'staged' : 'imported'} ${count} transitions in ${Math.round(performance.now()-start)} ms, ${invalid} malformed or unterminated lines` +
+      (live ? ' (pending; stop daemon and run catch-up)' : ' (source retained)'))
+    return { count, invalid }
   } finally {
     for (const suffix of ['','-wal','-shm']) rmSync(tmp+suffix, { force: true })
   }
 }
+
+export function catchUpState(input: string, output: string, log = console.warn) {
+  const start = performance.now(), pending = output+'.pending'
+  requireAbsent(output)
+  if (!existsSync(pending)) throw Error('missing pending state database; run import first')
+  const store = new LaneStore(pending)
+  let result
+  try {
+    result = store.catchUp(input)
+    checkpoint(store)
+  } finally { store.close() }
+  publish(pending,output,input,result.mark,false)
+  rmSync(pending)
+  const { added, count, invalid } = result
+  log(`lanes: caught up ${added} transitions in ${Math.round(performance.now()-start)} ms, ${count} total, ${invalid} malformed or unterminated lines (source retained)`)
+  return { added, count, invalid }
+}
+
 if (import.meta.main) {
   const [cmd, input, output] = process.argv.slice(2)
-  if (cmd !== 'import' || !input || !output) throw Error('usage: bun lanes-store.ts import <state.jsonl> <state.db>')
-  importState(input,output)
-  if (process.env.LANES_DIR) retireIndexes(process.env.LANES_DIR)
+  if (!input || !output || (cmd !== 'import' && cmd !== 'catch-up'))
+    throw Error('usage: bun lanes-store.ts <import|catch-up> <state.jsonl> <state.db>')
+  if (cmd === 'import') stageImport(input,output)
+  else {
+    catchUpState(input,output)
+    if (process.env.LANES_DIR) retireIndexes(process.env.LANES_DIR)
+  }
 }
