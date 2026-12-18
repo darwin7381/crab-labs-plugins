@@ -32,7 +32,8 @@ async function bootInbox(name: string, cred: string, tgPort: number, extra: Reco
   const port = await freePort()
   const proc = Bun.spawn(['bun', join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
-    env: { PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
+    env: { LANES_TEST_PERSIST_WAL: process.env.LANES_TEST_PERSIST_WAL,
+      PATH: process.env.PATH ?? '', HOME: home, CHANNEL_INBOX_ONLY: '1', TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws,
       MCP_READY_DELAY_MS: '200', CRAB_LABS_PLUGINS_ENV: join(root, 'no-machine-config'), HUB_SYNC: '0', USAGE_WALL_READ: '0', TYPESAFE_KEY_FILE: '/nonexistent/typesafe.env',
       MESH_CREDENTIALS_TABLE: join(root, 'mesh-credentials.json'), ONSEN_BASE: `http://127.0.0.1:${onsen.port}/api/onsen`, ONSEN_PULL_WAIT_S: '1', ONSEN_PULL_BACKOFF_MS: '150',
       ONSEN_HOST: 'lab-host', MCP_TOKEN_DIR: join(root, name, 'tok'), AGENT_INBOX_REGISTRY: join(root, 'registry.json'), AGENT_INBOX_SELF: 'adam', ONSEN_PULL: 'adam',

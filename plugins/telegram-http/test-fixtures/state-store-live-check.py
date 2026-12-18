@@ -16,7 +16,7 @@ TAIL = 10_000
 
 
 def bun(*args):
-    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR') if k in os.environ}
+    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR', 'LANES_TEST_PERSIST_WAL') if k in os.environ}
     env['CRAB_LABS_PLUGINS_ENV'] = '/dev/null'
     return subprocess.Popen(['bun', '--no-env-file', '--no-install', *args],
                             cwd=PLUGIN, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -102,6 +102,7 @@ export async function startTgDaemon(api: BotApiMock, root: string, joey: number,
     ...(preload ? ['--preload', preload] : []), join(PLUGIN, env.CHANNEL_INBOX_ONLY === '1' ? '../agent-inbox/server.ts' : 'server.ts')], {
     cwd: PLUGIN,
     env: {
+      LANES_TEST_PERSIST_WAL: process.env.LANES_TEST_PERSIST_WAL,
       PATH: process.env.PATH ?? '', HOME: home, ...(roamer ? { TELEGRAM_BOT_TOKEN: api.token, TELEGRAM_API_ROOT: api.url } : {}), TELEGRAM_HTTP_PORT: String(port),
       TELEGRAM_STATE_DIR: stateDir, AGENT_WORKSPACE_DIR: ws, AGENT_INBOX_SELF: 'adam', GENESIS_LANES: '1', LANES_AGENT: 'adam',
       LANES_INBOX_PORT: String(dead), LANES_CLAUDE_BIN: join(PLUGIN, 'test-fixtures', 'no-claude.sh'), MCP_TOKEN_DIR: join(root, 'tok'),

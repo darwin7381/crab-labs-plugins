@@ -63,6 +63,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   const port = await freePort()
   const settings = await setup?.(root, f)
   const childEnv: Record<string, string | undefined> = {
+    LANES_TEST_PERSIST_WAL: process.env.LANES_TEST_PERSIST_WAL,
     PATH: process.env.PATH, GIT_ALLOW_PROTOCOL: 'file', TMPDIR: root, HOME: join(root, 'home'), TELEGRAM_HTTP_PORT: String(port), TELEGRAM_STATE_DIR: state,
     AGENT_WORKSPACE_DIR: root, GENESIS_LANES: '1', LANES_AGENT: 'adam', ONSEN_HOST: 'Mac-Mini', ONSEN_TAKE: '*',
     ONSEN_OBSERVATION: 'adam', ONSEN_BASE: f.base, ONSEN_REGISTRY_CLI: '0', JEV_SCREEN: '', CRAB_LABS_PLUGINS_ENV: join(root, 'empty-config'),
