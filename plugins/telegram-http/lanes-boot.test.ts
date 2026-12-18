@@ -218,3 +218,31 @@ test('review5 1 a foreign BEGIN IMMEDIATE reaches the live daemon healthz and al
     rmSync(root,{recursive:true,force:true})
   }
 },30000)
+
+test('review5 7 a scheduled main tick rejection is logged and never goes unhandled', () => {
+  const root = mkdtempSync(join(tmpdir(),'tick-rejection-'))
+  try {
+    // Isolate the process rejection handler and timer interception from Bun's test runner.
+    const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+      process.env.GENESIS_LANES='1'
+      const L = await import('./lanes.ts')
+      const root = process.argv[1], every = globalThis.setInterval, callbacks = []
+      let attempted=0, reported=0, unhandled=0
+      process.on('unhandledRejection',()=>unhandled++)
+      globalThis.setInterval=(fn,period,...args)=>{
+        if (period===5000) callbacks.push(fn)
+        return every(fn,period,...args)
+      }
+      L.lanesInit({role:'tg',agent:'test',stateDir:root,workspaceDir:root,transcriptDir:root,
+        log:(_level,msg)=>{ if (msg.includes('synthetic tick rejection')) reported++ }})
+      globalThis.setInterval=every
+      L.__main().tick=async()=>{ attempted++; throw Error('synthetic tick rejection') }
+      for (const fn of callbacks) fn()
+      await Bun.sleep(20)
+      await L.stopLanes()
+      console.log(JSON.stringify({attempted,reported,unhandled}))
+    `,root],{cwd:import.meta.dir})
+    expect(child.exitCode,child.stderr.toString()).toBe(0)
+    expect(JSON.parse(child.stdout.toString())).toEqual({attempted:1,reported:1,unhandled:0})
+  } finally { rmSync(root,{recursive:true,force:true}) }
+})
