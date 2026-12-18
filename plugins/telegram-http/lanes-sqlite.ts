@@ -46,8 +46,11 @@ export function retryBusy<T>(run:()=>T, canRetry?:()=>boolean):T {
 function fatal(error:unknown) {
   const e = error as SQLiteFault
   // Bun may supply the extended number without the symbolic name.
-  return [10,11,13,14,26].includes((e?.errno ?? 0) & 255) || e?.errno === 1032 ||
-    /^SQLITE_(IOERR|CORRUPT|FULL|CANTOPEN|NOTADB|READONLY_DBMOVED)(_|$)/.test(e?.code ?? '') ||
+  if ([10,11,13,14,26].includes((e?.errno ?? 0) & 255) || e?.errno === 1032 ||
+      /^SQLITE_(IOERR|CORRUPT|FULL|CANTOPEN|NOTADB|READONLY_DBMOVED)(_|$)/.test(e?.code ?? '')) return true
+  // Only use the diagnostic when SQLite provided no more specific result.
+  // For example, RAISE(ABORT, ...) has an application-defined message.
+  return (!e?.errno || e.errno === 1) && (!e?.code || e.code === 'SQLITE_ERROR') &&
     /database disk image is malformed|malformed database schema/i.test(e?.message ?? '')
 }
 
