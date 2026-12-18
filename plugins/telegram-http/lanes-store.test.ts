@@ -244,6 +244,25 @@ test('readers request READWRITE without CREATE even where SQLite READONLY would 
   expect(JSON.parse(child.stdout.toString())).toEqual({readwrite:true,create:false})
 })
 
+test('comparison readers never import, repair, retire indexes or modify the folded state', () => {
+  const {file,input,dir} = fixture()
+  const reader = new Journal(file,Date.now,true)
+  writeFileSync(input,first)
+  expect(()=>reader.load()).toThrow()
+  expect(readdirSync(dir)).toEqual(['state.jsonl'])
+  importState(input,file,quiet)
+  const index = join(dir,'journal-index.sqlite')
+  writeFileSync(index,'untouched')
+  try {
+    expect(reader.load()).toBe(1)
+    expect(reader.get('msg','a')?.state).toBe('done')
+    expect(reader['store']!.db.query('PRAGMA query_only').get()).toEqual({query_only:1})
+    expect(()=>reader.write('msg','a','queued')).toThrow('read-only')
+    expect(()=>reader.expire()).toThrow('read-only')
+    expect(readFileSync(index,'utf8')).toBe('untouched')
+  } finally { reader.close() }
+})
+
 test('a non-Bun SQLite writer can initialize v1 and hand over an open item, then read the WAL', () => {
   const { file } = fixture()
   function python(script: string) {

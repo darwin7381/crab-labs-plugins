@@ -114,7 +114,7 @@ const upsert = `INSERT INTO rows(${headers},fields) VALUES(?,?,?,?,?,?,?,?,?,?,?
 const key = (v: unknown) => typeof v === 'string' ? v : null
 
 export class LaneStore extends RowQueries {
-  constructor(path: string) { super(openState(path)) }
+  constructor(path: string, reader = false) { super(openState(path,reader)) }
   close() { this.db.close() }
   meta() { return this.db.query<Meta, []>('SELECT * FROM meta').get()! }
   // Positive cursor advances through the hot rows by rowid. Negative

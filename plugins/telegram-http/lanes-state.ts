@@ -39,10 +39,15 @@ export class Journal {
     return times.sort((a,b) => a-b)
   }
   resumeText(key: string) { return this.store?.resume(key) }
-  expire(now?: number, days?: number, limit?: number) { return expire(this.open().db,now,days,limit) }
+  expire(now?: number, days?: number, limit?: number) {
+    if (this.reader) throw Error('read-only journal')
+    return expire(this.open().db,now,days,limit)
+  }
   /** Onsen step 3 (WO-143): read-only observers of each write (the folded row after it, and the line as written); not called by load(). Never throw into a write. */
   private observers: Array<(row: Row, line: Record<string, unknown>) => void> = []
-  constructor(readonly path: string, private clock: () => number = Date.now) { this.path = databasePath(path) }
+  constructor(readonly path: string, private clock: () => number = Date.now, private readonly reader = false) {
+    this.path = databasePath(path)
+  }
   observe(fn: (row: Row, line: Record<string, unknown>) => void): void { this.observers.push(fn) }
   /** WO-147 (Onsen step 4a): read-only observers of every line as written, `wake` lines included (the observers above see folded records only, and a `wake`
    *  line folds into none); not called by load(). Never throw into a write. */
@@ -52,6 +57,8 @@ export class Journal {
 
   private open(log = console.warn) {
     if (!this.store) {
+      // Verification must not run writer recovery, even for a missing file.
+      if (this.reader) return this.store = new LaneStore(this.path,true)
       const source = this.path.replace(/\.db$/, '.jsonl')
       if (source !== this.path) clearInterruptedImports(this.path)
       if (source !== this.path && !existsSync(this.path)) {
@@ -71,9 +78,10 @@ export class Journal {
   }
   load(_indexPeers = false, indexDir = dirname(this.path), warn: (message: string) => void = console.warn): number {
     const store = this.open(warn)
-    retireIndexes(indexDir)
+    if (!this.reader) retireIndexes(indexDir)
     const meta = store.meta()
-    if (meta.projection_version > projectionVersion) throw Error('unsupported lane projection version')
+    if (meta.projection_version > projectionVersion || (this.reader && meta.projection_version !== projectionVersion))
+      throw Error('unsupported lane projection version')
     if (meta.projection_version < projectionVersion && !this.projectionsReady) {
       this.projectionsReady = this.rebuild(store)
       this.projectionsReady.catch(e => warn('lane projection rebuild failed: '+e))
@@ -98,6 +106,7 @@ export class Journal {
   }
 
   write(rec: RecKind, id: string, state: string, fields: Record<string, unknown> = {}): Row | null {
+    if (this.reader) throw Error('read-only journal')
     const line: Change = { ts: new Date(this.clock()).toISOString(), rec, id, state }
     for (const [k,v] of Object.entries(fields)) if (v !== undefined && !(k in line)) line[k] = v
     const store = this.open()

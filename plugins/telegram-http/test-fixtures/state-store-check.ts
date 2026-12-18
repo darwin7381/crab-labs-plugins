@@ -46,19 +46,30 @@ function compare(a: Journal, b: Journal) {
   console.log({total,wakes,differences})
 }
 
+let phase = 'loading the legacy checkout'
 try {
   const { Journal: Legacy } = await import(resolve(checkout,'lanes-state.ts'))
+  phase = 'copying the journal'
   copyFileSync(source,input)
+  phase = 'import'
   importState(input,db,console.warn,asOf ? Date.parse(asOf) : Date.now())
+  phase = 'export'
   const exported = join(root,'rollback.jsonl')
   console.log('exported',exportState(db,exported))
-  const a: Journal = new Legacy(exported), b = new Journal(db)
+  phase = 'loading the journals'
+  const a: Journal = new Legacy(exported), b = new Journal(db,Date.now,true)
   try {
     console.log('loaded',a.load(),b.load())
+    phase = 'comparing rows and transitions'
     compare(a,b)
   } finally { a.close(); b.close() }
   if (differences) process.exitCode = 1
-} catch {
-  console.error('state comparison failed before completion')
+} catch (error) {
+  // A JSON parser error can quote the input. Keep the stack and SQLite
+  // diagnostics without dumping an error object or private journal text.
+  const detail = error instanceof Error ? error.stack ?? String(error) : String(error)
+  const code = (error as NodeJS.ErrnoException)?.code
+  console.error('state comparison failed during '+phase+(code ? ' ('+code+')' : ''))
+  console.error(error instanceof SyntaxError ? detail.replace(/^[^\n]*/, 'SyntaxError (input omitted)') : detail)
   process.exitCode = 1
 } finally { rmSync(root,{recursive:true,force:true}) }
