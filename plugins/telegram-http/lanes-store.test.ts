@@ -187,7 +187,7 @@ test('archive rollback, torn gzip tail and retry do not duplicate or lose entrie
 })
 
 test('an inbox reader uses the paired tg database and cannot create or mutate its own state', async () => {
-  const {readerStatePath} = await import('./lanes-store.ts')
+  const {readerStatePath} = await import('./lanes-store.ts?before-discovery')
   const {dir} = fixture(), inbox = join(dir,'.agent-inbox-state')
   const tg = join(dir,'.telegram-state/lanes/state.db')
   const path = readerStatePath(inbox,dir,true)

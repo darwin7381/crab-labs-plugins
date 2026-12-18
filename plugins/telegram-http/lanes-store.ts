@@ -5,7 +5,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdir
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
-import { observeState } from './lanes-sqlite.ts'
+import { observeState, openObserved } from './lanes-sqlite.ts'
 import { snapshotLease } from './lanes-snapshot.ts'
 import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, verifyFirstAppend, type Block } from './lanes-gzip.ts'
 import { expire, history } from './lanes-retention.ts'
@@ -100,7 +100,7 @@ function connectState(path: string, readonly: boolean) {
   } else if (!readonly && !statSync(path).size) throw Error('empty state.db replacement')
   // Apple's SQLite needs write access to open a WAL database without its
   // shared memory file. Only the writer above may create the main file.
-  const db = new Database(path, { readwrite: true, create: false })
+  const db = openObserved(path)
   try {
     if (official) observeState(db)
     // Exercise Apple's persistent WAL default on the workstation, including child importers.
@@ -794,7 +794,7 @@ function interruptedSnapshot(path:string) {
         if (!(e instanceof UninitializedStore) || unsafeSidecars(tmp)) throw e
       } finally { db?.close(true) }
     } else if (unsafeSidecars(tmp) || existsSync(archiveDir(tmp))) {
-      throw Error('missing interrupted state snapshot with SQLite or archive data')
+      throw Error('missing interrupted state snapshot with SQLite data or unexpected archive entry')
     }
     removeSnapshot(tmp)
   }

@@ -159,9 +159,11 @@ test('6 commitment creation and settlement project only after commit with the pr
 test('6 the real projection persists self keys and completion before the Item writer observes either', async () => {
   const {root,file} = fixture()
   process.env.LANES_DIR = root
-  const L = await import('./lanes.ts?promise-commit')
-  L.lanesInit({role:'tg',workspaceDir:root,stateDir:root,agent:'test',transcriptDir:root,log:quiet} as any)
-  const j = L.__journal(), db = j['store']!.db, seen:any[] = []
+  const deps = {role:'tg',workspaceDir:root,stateDir:root,agent:'test',transcriptDir:root,log:quiet} as any
+  let L = await import('./lanes.ts?promise-commit')
+  L.lanesInit(deps)
+  let db = L.__journal()['store']!.db
+  const seen:any[] = []
   const client = {
     rejectedSelfCreates:()=>[],
     recordItemWrite(write:any) {
@@ -171,6 +173,18 @@ test('6 the real projection persists self keys and completion before the Item wr
     },
   }
   L.useItemReceiver({mode:{active:true}} as any,client as any)
+  // A managed Journal now latches every SQLite fault. Repair the
+  // test trigger offline, then retry against a fresh router.
+  const restart = async (stage:string) => {
+    expect(L.__journal().failed).toBe(true)
+    L.useItemReceiver(undefined)
+    await L.stopLanes()
+    { using repair = openState(file); repair.exec('DROP TRIGGER fail') }
+    L = await import('./lanes.ts?promise-commit-'+stage)
+    L.lanesInit(deps)
+    db = L.__journal()['store']!.db
+    L.useItemReceiver({mode:{active:true}} as any,client as any)
+  }
   const open = () => L.__events().open('c',{class:'peer',owner:'main',obligations:[
     {kind:'peer',level:'commitment',owner:'main',to:'eve',what:'report',due_at:Date.now()+60000}]})
   const reject = () => db.exec("CREATE TRIGGER fail BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'reject'); END")
@@ -178,7 +192,7 @@ test('6 the real projection persists self keys and completion before the Item wr
     reject()
     expect(open).toThrow('reject')
     expect(seen).toHaveLength(0)
-    db.exec('DROP TRIGGER fail')
+    await restart('open')
     open()
     expect(seen).toHaveLength(1)
     expect(seen[0][0]).toBe(false)
@@ -187,19 +201,20 @@ test('6 the real projection persists self keys and completion before the Item wr
     reject()
     expect(settle).toThrow('reject')
     expect(seen).toHaveLength(1)
-    db.exec('DROP TRIGGER fail')
+    await restart('settle')
     settle()
     expect(seen).toHaveLength(2)
     expect(seen[1][0]).toBe(false)
     expect(seen[1][2]).toMatchObject({key:seen[0][1].key,complete:true})
-  } finally { L.useItemReceiver(undefined); j.close() }
+  } finally { L.useItemReceiver(undefined); await L.stopLanes() }
 })
 
 test('6 a rejected run never enters the in-memory queue', async () => {
-  const {root} = fixture()
+  const {root,file} = fixture()
   process.env.LANES_DIR = root
-  const L = await import('./lanes.ts?reject-run')
-  L.lanesInit({role:'tg',workspaceDir:root,stateDir:root,agent:'test',transcriptDir:root,log:quiet} as any)
+  const deps = {role:'tg',workspaceDir:root,stateDir:root,agent:'test',transcriptDir:root,log:quiet} as any
+  let L = await import('./lanes.ts?reject-run')
+  L.lanesInit(deps)
   const j = L.__journal(), db = j['store']!.db
   try {
     db.exec("CREATE TRIGGER fail BEFORE INSERT ON rows WHEN NEW.rec='run' BEGIN SELECT RAISE(ABORT,'disk full'); END")
@@ -208,11 +223,15 @@ test('6 a rejected run never enters the in-memory queue', async () => {
     expect(j.pending('run')).toHaveLength(0)
     expect(L.laneBusy('lane')).toBe(false)
     expect(item).not.toHaveProperty('rid')
-    db.exec('DROP TRIGGER fail')
+    expect(j.failed).toBe(true)
+    await L.stopLanes()
+    { using repair = openState(file); repair.exec('DROP TRIGGER fail') }
+    L = await import('./lanes.ts?retry-run')
+    L.lanesInit(deps)
     L.__putQueue(item)
-    expect(j.pending('run')).toHaveLength(1)
+    expect(L.__journal().pending('run')).toHaveLength(1)
     expect(L.laneBusy('lane')).toBe(true)
-  } finally { j.close() }
+  } finally { await L.stopLanes() }
 })
 
 test('7 fresh watch and ledger readers see the source after an index rollback', () => {

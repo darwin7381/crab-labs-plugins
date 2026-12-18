@@ -3,32 +3,44 @@ import { resolve } from 'node:path'
 
 // A query-only reader can be the first to detect damage. Fail the owner of
 // this store even if the immediate caller has a fallback for unavailable data.
-const owners = new Map<string, (error: Error) => void>()
+type Owner = { notify:(error:Error)=>void; fault?:Error }
+const owners = new Map<string, Owner>()
 const failed = new WeakSet<Database>()
 
 export function onStateFailure(db: Database, handler: (error: Error) => void) {
   const path = resolve(db.filename)
-  owners.set(path, handler)
-  return () => { if (owners.get(path) === handler) owners.delete(path) }
+  const owner:Owner = {notify:handler}
+  owners.set(path, owner)
+  return () => { if (owners.get(path) === owner) owners.delete(path) }
 }
-export function stateFailure(db: Database, error: Error): never {
-  const owner = owners.get(resolve(db.filename))
-  if (owner) owner(error)
+function notify(path:string, error:Error): never {
+  const owner = owners.get(path)
+  if (owner && !owner.fault) {
+    owner.fault = error
+    owner.notify(error)
+  }
   throw error
 }
-export function vnodeFailed(db: Database) { return failed.has(db) }
+export function stateFailure(db: Database, error: Error): never {
+  notify(resolve(db.filename),error)
+}
+export function connectionFailed(db: Database) { return failed.has(db) }
+
+export function openObserved(path:string) {
+  try { return new Database(path,{readwrite:true,create:false}) }
+  catch (e) { notify(resolve(path),e as Error) }
+}
 
 function sqliteError(db: Database, error: unknown): never {
   const e = error as { code?: string; errno?: number }
-  if (e?.code !== 'SQLITE_IOERR_VNODE' && e?.errno !== 6922) throw error
-  const fault = Object.assign(Error('SQLITE_IOERR_VNODE: state database changed under an open connection', { cause: error }),
-    { code: 'SQLITE_IOERR_VNODE', errno: 6922 })
+  const vnode = e?.code === 'SQLITE_IOERR_VNODE' || e?.errno === 6922
+  const fault = vnode ? Object.assign(Error('SQLITE_IOERR_VNODE: state database changed under an open connection', { cause: error }),
+    { code: 'SQLITE_IOERR_VNODE', errno: 6922 }) : error as Error
   if (!failed.has(db)) {
     failed.add(db)
-    if (!owners.has(resolve(db.filename))) console.error('lanes: ' + fault.message)
-    stateFailure(db, fault)
+    if (vnode && !owners.has(resolve(db.filename))) console.error('lanes: ' + fault.message)
   }
-  throw fault
+  stateFailure(db,fault)
 }
 
 // Bun's query() calls prepare() on cache misses. Observe both preparation
@@ -38,14 +50,22 @@ export function observeState(db: Database) {
   // Bun 1.3.11 only finalizes cached queries at close. Its default 20
   // entries are exhausted during a normal offer. Keep the fixed SQL set
   // cached on this connection only, restoring the global limit synchronously.
+  const path = resolve(db.filename)
+  // COMMIT and BEGIN use prepared run() too. Keep ROLLBACK available
+  // until Bun has unwound the failing transaction and any savepoint.
+  const guard = (sql:string) => {
+    const fault = owners.get(path)?.fault
+    if (fault && !/^\s*(ROLLBACK|RELEASE)\b/i.test(sql)) throw fault
+  }
   const query = db.query.bind(db)
   db.query = ((sql: string) => {
     const limit = Database.MAX_QUERY_CACHE_SIZE
     Database.MAX_QUERY_CACHE_SIZE = Math.max(limit, 128)
-    try { return query(sql) } finally { Database.MAX_QUERY_CACHE_SIZE = limit }
+    try { return query(sql) } catch (e) { sqliteError(db,e) } finally { Database.MAX_QUERY_CACHE_SIZE = limit }
   }) as Database['query']
   const exec = db.exec.bind(db)
   db.exec = db.run = (...args) => {
+    guard(args[0])
     try { return exec(...args) } catch (e) { sqliteError(db, e) }
   }
   db.prepare = ((...args: Parameters<Database['prepare']>) => {
@@ -54,14 +74,33 @@ export function observeState(db: Database) {
       for (const method of ['get', 'all', 'run', 'values', 'raw'] as const) {
         const step = stmt[method].bind(stmt)
         stmt[method] = ((...values: any[]) => {
+          guard(args[0])
           try { return step(...values) } catch (e) { sqliteError(db, e) }
         }) as typeof step
       }
       const iterate = stmt.iterate.bind(stmt)
       stmt.iterate = function* (...values) {
+        guard(args[0])
         try { yield* iterate(...values) } catch (e) { sqliteError(db, e) }
       }
       return stmt
     } catch (e) { sqliteError(db, e) }
   }) as Database['prepare']
+}
+
+// Only once on writer boot. Exercise the root of every table and the
+// append edge of the large catalogs without walking their entire history.
+export function checkState(db: Database) {
+  if (db.query<{quick_check:string},[]>("PRAGMA quick_check('meta')").get()?.quick_check !== 'ok')
+    throw Error('state database failed metadata quick_check')
+  const tables = db.query<{name:string},[]>("SELECT name FROM sqlite_schema WHERE type='table' AND rootpage>0")
+  for (const {name} of tables.all()) {
+    const table = '"'+name.replaceAll('"','""')+'"'
+    using head = db.prepare('SELECT 1 FROM '+table+' NOT INDEXED LIMIT 1')
+    head.get()
+  }
+  for (const table of ['transitions','rows','archived']) {
+    using tail = db.prepare('SELECT rowid FROM '+table+' NOT INDEXED ORDER BY rowid DESC LIMIT 1')
+    tail.get()
+  }
 }

@@ -1,7 +1,7 @@
 // Public lanes API. The store commits before publishing changes to live callers.
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { onStateFailure } from './lanes-sqlite.ts'
+import { checkState, onStateFailure } from './lanes-sqlite.ts'
 import { peerHistory } from './peer-history.ts'
 import { automaticImport, databasePath, finishImport, LaneStore, projectionVersion, recoverPublication, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
@@ -86,6 +86,7 @@ export class Journal {
       }
       const store = new LaneStore(this.path)
       try {
+        checkState(store.db)
         if (source !== this.path) finishImport(store.db,source)
         this.store = store
       } catch (e) { store.close(); throw e }

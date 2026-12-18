@@ -11183,6 +11183,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
 
 /** /healthz extras */
 export function lanesHealth(): Record<string, unknown> {
+  if (journal?.failed || lanesStartup) return {lanes_on:false,lanes_state:journal?.failed ? 'failed' : lanesStartup}
   return { lanes_on: true, main_phase: D?.role === 'tg' ? main?.mainPhase() : undefined, main_delivery: D?.role === 'tg' ? main?.deliveryNow() : undefined,   // WO-177 一
     main_session: D?.role === 'tg' ? main?.mainSession()?.session_id ?? null : undefined,
     lanes_running: D?.role === 'tg' ? running.size : undefined, lane_slots: D?.role === 'tg' && LANES_DIR ? laneSlots() : undefined, lanes_queued: D?.role === 'tg' ? [...queue.values()].filter(i => i.state === 'queued').length : undefined,

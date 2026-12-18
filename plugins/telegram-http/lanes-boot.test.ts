@@ -90,3 +90,37 @@ test('pre-version database boot reports rebuilding and resumes lane-dependent st
     rmSync(root,{recursive:true,force:true})
   }
 })
+
+test('review3 3 a runtime reader failure reaches the real healthz and alerts once', async () => {
+  const root = mkdtempSync(join(tmpdir(),'runtime-fault-')), state = join(root,'tg')
+  const api = startBotApiMock({},{pollHoldMs:300})
+  let d:TgDaemon|undefined
+  try {
+    const preload = join(root,'reader.ts'), signal = join(root,'fault')
+    writeFileSync(preload,`
+      import {existsSync} from 'node:fs'
+      const timer = setInterval(async()=>{
+        if (!existsSync(${JSON.stringify(signal)})) return
+        clearInterval(timer)
+        const {openState} = await import(${JSON.stringify(join(import.meta.dir,'lanes-store.ts'))})
+        using db = openState(${JSON.stringify(join(state,'lanes/state.db'))},true)
+        for (let i=0;i<2;i++) try { db.query("SELECT json('bad')").get() } catch {}
+      },25)
+    `)
+    d = await startTgDaemon(api,root,123456,{TELEGRAM_STATE_DIR:state,ROAMER_MODE:'1',
+      SYSTEM_ALERT_FORWARD:'1',ONSEN_RECORD:'0',ONSEN_BASE:'http://127.0.0.1:1',TMPDIR:root},undefined,preload)
+    const health = async () => await (await fetch('http://127.0.0.1:'+d!.port+'/healthz')).json() as any
+    expect((await health()).lanes_on).toBe(true)
+    writeFileSync(signal,'')
+    expect(await until(async()=>(await health()).lanes_state==='failed')).toBe(true)
+    expect(await health()).toMatchObject({ok:true,lanes_on:false,lanes_state:'failed',polling:true})
+    const alerts = ()=>api.of('sendMessage').filter(c=>String(c.body.text).includes('lanes disabled'))
+    expect(await until(()=>alerts().length>0)).toBe(true)
+    expect(alerts()).toHaveLength(1)
+    expect(d.log().match(/\[error\].*lanes disabled/g)).toHaveLength(1)
+  } finally {
+    await d?.stop()
+    api.stop()
+    rmSync(root,{recursive:true,force:true})
+  }
+},30000)
