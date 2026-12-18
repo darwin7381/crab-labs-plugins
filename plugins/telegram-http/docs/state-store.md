@@ -189,3 +189,14 @@ TMPDIR=/tmp CRAB_LABS_PLUGINS_ENV=/dev/null bun test lanes-store.test.ts
 每個差異輸出類別及從 1 開始的序號，另以 0 表示整體計數或 lastMain。任何差異或執行中斷都以非零結束。
 第二個命令包含四個從舊版啟動再換新版的測試，沒有指定舊版目錄時略過。第三個命令包含交易中 SIGKILL、
 讀取快照和跨語言測試，後者使用 Python 3 標準庫的 SQLite。
+
+要比較兩階段和一次停機全搬，用下列指令。將要測的 Bun 放在 PATH 第一位。需要 Python 3、至少 10,001 行的
+大型來源和可容納一份來源、兩個資料庫與 WAL 的私人暫存空間。
+
+```sh
+python3 test-fixtures/state-store-live-check.py "$SOURCE_COPY" "$SCRATCH" 100
+```
+
+驗證只操作暫存目錄中的複本。先留出最後 10,000 行，等第一批寫入 WAL 後，每隔 100 毫秒追加 50 行。
+若匯入較快，可調低最後一個參數。檢查 pending 位移後，停寫並執行 catch-up，再用相同複本做一次完整離線匯入。
+以主鍵順序逐欄核對全部資料表，無主鍵時按 rowid 排序。輸出時間、筆數和差異數，差異或未完成驗證時以非零結束。
