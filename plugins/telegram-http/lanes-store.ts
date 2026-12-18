@@ -19,23 +19,28 @@ export type Change = { ts: string; rec: string; id: string; state: string; [key:
 export const statePath = (dir: string) => join(dir, 'lanes', 'state.db')
 // Inbox readers are synchronous. Resolve the paired writer once at startup,
 // then refresh on loopback so a later tg boot or restart is picked up.
-let paired: { dir?:string; error:(message:string)=>void } | undefined
+let paired: { agent:string; dir?:string; error:(message:string)=>void } | undefined
 export async function discoverInboxState(port:number, agent:string, error:(message:string)=>void) {
   const explicit = process.env.LANES_TG_STATE_DIR
+  if (paired?.agent !== agent) paired = undefined
   try {
     let dir = explicit
     if (!dir) {
       const response = await fetch('http://127.0.0.1:'+port+'/healthz',{redirect:'error',signal:AbortSignal.timeout(1500)})
       const health = await response.json() as any
+      // A verified different peer invalidates the previous pairing. Timeouts,
+      // non-health responses and a restarting tg do not change its identity.
+      if (response.ok && health?.plugin === 'telegram-http' && typeof health.agent === 'string' && health.agent !== agent)
+        paired = undefined
       if (!response.ok || !health?.ok || health.plugin !== 'telegram-http' || health.agent !== agent ||
           typeof health.state_dir !== 'string' || !isAbsolute(health.state_dir))
         throw Error('unexpected tg identity or missing state_dir')
       dir = health.state_dir as string
     }
-    paired = {dir,error}
+    paired = {agent,dir,error}
     if (!existsSync(statePath(dir))) error('lanes: missing paired tg database '+statePath(dir))
   } catch (e) {
-    paired = {error}
+    paired = {agent,dir:paired?.dir,error}
     error('lanes: paired tg state unavailable on port '+port+': '+String(e))
   }
 }
