@@ -117,3 +117,43 @@ for (const changed of [false,true]) test('review3 5 crash after bound retries on
     expect(calls).toEqual(changed?[]:['a'])
   } finally { await restarted.stop(); boot.close() }
 })
+
+test('review3 6 an unavailable stream refunds its wake, publishes no offer and can retry', async () => {
+  const {main,env,journal,notif} = fixture()
+  const seen:string[] = []
+  journal.observe(r=>{ if (r.state==='offered') seen.push(r.id) })
+  journal.write('msg','one','queued',{kind:'handoff',via:'tg',notif})
+  let available=false
+  env.offer = async()=>available
+  await main.pump()
+  expect(journal.get('msg','one')?.state).toBe('queued')
+  expect(journal.handoffWakes(0)).toEqual([])
+  expect(main.handoffWakes().hour).toBe(0)
+  expect(seen).toEqual([])
+  available=true
+  await main.pump()
+  expect(seen).toEqual(['one'])
+  expect(main.handoffWakes().hour).toBe(1)
+})
+
+test('review3 6 failure logging a wake after success never repeats the stream write', async () => {
+  const {main,db,journal,offers,notif} = fixture()
+  journal.write('msg','one','queued',{kind:'handoff',via:'tg',notif})
+  db.exec("CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN NEW.rec='wake' BEGIN SELECT RAISE(ABORT,'reject'); END")
+  await expect(main.pump()).rejects.toThrow('reject')
+  db.exec('DROP TRIGGER reject')
+  await main.pump()
+  expect(offers).toEqual(['one'])
+  expect(main.handoffWakes().hour).toBe(1)
+  expect(journal.handoffWakes(0)).toHaveLength(1)
+})
+
+test('review3 6 a prompt receipt inside offer cannot be overwritten by its completion', async () => {
+  const {main,env,submit,journal,notif} = fixture()
+  journal.write('msg','one','queued',{kind:'handoff',via:'tg',notif})
+  env.offer = async()=>{ await submit(); return true }
+  await main.pump()
+  expect(journal.get('msg','one')).toMatchObject({state:'bound',prompt_id:'p'})
+  expect(main.handoffWakes().hour).toBe(1)
+  expect(journal.handoffWakes(0)).toHaveLength(1)
+})

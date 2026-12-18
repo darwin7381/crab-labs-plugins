@@ -160,7 +160,10 @@ export class Journal {
     const lines = messages.map(({id,state,fields})=>this.change('msg',id,state,fields))
     const saved = this.open().writeGroup(lines)
     const rows = lines.map((line,i)=>this.fold(line,saved[i]!)!)
-    const publish = () => lines.forEach((line,i)=>this.notify(line,rows[i]!))
+    const publish = () => lines.forEach((line,i)=>{
+      const row = rows[i]!
+      if (!defer || row.state===line.state) this.notify(line,row)
+    })
     if (!defer) publish()
     return publish
   }
