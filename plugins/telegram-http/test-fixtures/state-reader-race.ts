@@ -8,6 +8,7 @@ import { openState } from '../lanes-store.ts'
 const path = process.argv[2]
 if (path) {
   let reads = 0, refused = 0
+  const readerErrors:Record<string,number> = {}
   do {
     try {
       const db = openState(path,true)
@@ -18,10 +19,12 @@ if (path) {
       if (!reads++) writeFileSync(path+'.ready','')
     } catch (e:any) {
       if ((e.errno & 255) !== 5 && !String(e).includes('unsafe state.db file or sidecar')) throw e
+      const key = e.code ?? e.message
+      readerErrors[key] = (readerErrors[key] ?? 0)+1
       refused++
     }
   } while (!existsSync(path+'.stop'))
-  console.log(JSON.stringify({reads,refused}))
+  console.log(JSON.stringify({reads,refused,readerErrors}))
 } else {
   const dir = mkdtempSync(join(tmpdir(),'reader-race-')), file = join(dir,'state.db')
   openState(file).close(true)

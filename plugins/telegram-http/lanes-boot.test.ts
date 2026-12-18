@@ -199,13 +199,13 @@ test('review5 1 a foreign BEGIN IMMEDIATE reaches the live daemon healthz and al
     `)
     d = await startTgDaemon(api,root,123456,{TELEGRAM_STATE_DIR:state,ROAMER_MODE:'1',
       SYSTEM_ALERT_FORWARD:'1',ONSEN_RECORD:'0',ONSEN_BASE:'http://127.0.0.1:1',TMPDIR:root},undefined,preload)
-    const health = async () => await (await fetch('http://127.0.0.1:'+d!.port+'/healthz',{signal:AbortSignal.timeout(3000)})).json() as any
+    const health = async () => await (await fetch('http://127.0.0.1:'+d!.port+'/healthz',{signal:AbortSignal.timeout(7000)})).json() as any
     expect((await health()).lanes_on).toBe(true)
     const {Database} = await import('bun:sqlite')
     using external = new Database(join(state,'lanes/state.db'),{readwrite:true,create:false})
     external.exec('BEGIN IMMEDIATE')
     writeFileSync(signal,'')
-    expect(await until(async()=>(await health()).lanes_state==='failed',4000)).toBe(true)
+    expect(await until(async()=>(await health()).lanes_state==='failed',8000)).toBe(true)
     external.exec('ROLLBACK')
     expect(await health()).toMatchObject({ok:true,lanes_on:false,lanes_state:'failed',polling:true})
     const alerts = ()=>api.of('sendMessage').filter(c=>/lanes disabled.*external writer/i.test(String(c.body.text)))

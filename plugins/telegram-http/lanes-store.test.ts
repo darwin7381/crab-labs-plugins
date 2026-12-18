@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
@@ -725,4 +725,35 @@ test('an empty replacement of a migrated DB or a lost committed member must fail
   truncateSync(file,0)
   expect(()=>new Journal(file).load()).toThrow('state.db')
   expect(statSync(file).size).toBe(0)
+})
+
+test('review6 3 an unlinked WAL inode is harmless, aliases of an existing sidecar still fail', () => {
+  const {dir,file} = fixture()
+  openState(file).close(true)
+  const target = join(dir,'other')
+  writeFileSync(target,'untouched')
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    import fs from 'node:fs'
+    import { mock } from 'bun:test'
+    const file = process.argv.at(-1)
+    const lstat = fs.lstatSync
+    mock.module('node:fs', () => ({...fs, lstatSync:(p,opts) => {
+      if (p===file+'-wal' || p===file+'-shm') return {isFile:()=>true, nlink:0}
+      return lstat(p,opts)
+    }}))
+    const { openState } = await import('./lanes-store.ts')
+    openState(file,true).close(true)
+    openState(file).close(true)
+  `,file],{cwd:import.meta.dir})
+  expect(child.exitCode,child.stderr.toString()).toBe(0)
+  for (const suffix of ['-wal','-shm','-journal']) {
+    const path = file+suffix
+    rmSync(path,{force:true})
+    for (const alias of [linkSync,symlinkSync]) {
+      alias(target,path)
+      for (const reader of [true,false]) expect(()=>openState(file,reader)).toThrow('unsafe state.db')
+      rmSync(path)
+    }
+  }
+  expect(readFileSync(target,'utf8')).toBe('untouched')
 })
