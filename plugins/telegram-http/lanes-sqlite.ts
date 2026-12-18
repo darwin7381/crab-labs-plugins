@@ -35,10 +35,10 @@ export function isBusy(error:unknown) {
 
 // Retry an entire synchronous operation after its statements and transaction
 // have unwound. Never retry a step inside a stale snapshot or replay a callback.
-export function retryBusy<T>(run:()=>T):T {
+export function retryBusy<T>(run:()=>T, canRetry?:()=>boolean):T {
   try { return run() }
   catch (e) {
-    if (!isBusy(e)) throw e
+    if (!isBusy(e) || (canRetry && !canRetry())) throw e
     return run()
   }
 }

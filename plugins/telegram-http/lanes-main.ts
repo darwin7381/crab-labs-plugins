@@ -306,10 +306,12 @@ export function createMain(E: MainEnv) {
   const J = (): Journal => E.journal
   // After an external success, even a non-corrupting SQL rejection needs
   // operator attention. Stop the router without poisoning healthy readers.
-  function recordDelivery(record:()=>void) {
-    try { record() }
+  function recordDelivery(record:()=>void, received = ()=>true) {
+    // A hook can retry its transaction up to the first external receipt.
+    // Stream and prompt deliveries already have one on entry.
+    try { retryBusy(record,()=>!received()) }
     catch (e) {
-      if (!J().failed && !isBusy(e)) E.deliveryFailure?.(e)
+      if (received() && !J().failed && !isBusy(e)) E.deliveryFailure?.(e)
       throw e
     }
   }
@@ -1179,10 +1181,16 @@ export function createMain(E: MainEnv) {
     const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
     const all = dg ? [...got, dg] : got
     const at = new Date().toISOString()                                                           // WO-201: bound_at, what "output after it" is measured from
-    J().writePull(all.map(r => ({ id:r.id, fields:{ gen:g.id, prompt_id:prompt, via_pull:true, bound_at:at,
-      ...(r.carried_resume ? { resume_told:prompt } : {}) } })), () => {
-      for (const r of got) if (r.onsen_items) E.itemReceiver?.()?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
-    }, got.map(r => r.id), prompt)
+    const bindings = all.map(r => ({ id:r.id, fields:{ gen:g.id, prompt_id:prompt, via_pull:true, bound_at:at,
+      ...(r.carried_resume ? { resume_told:prompt } : {}) } }))
+    let received = false
+    const bind = () => {
+      for (const r of got) if (r.onsen_items) {
+        E.itemReceiver?.()?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
+        received = true
+      }
+    }
+    recordDelivery(()=>J().writePull(bindings, bind, got.map(r=>r.id), prompt), ()=>received)
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
     finishFirst(g.session_id)
