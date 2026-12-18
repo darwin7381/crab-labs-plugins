@@ -62,7 +62,7 @@ for (const table of ['lane','thread'] as const) test('review4 2 paused '+table+'
     await Promise.resolve()
     other['db'].exec('UPDATE meta SET invalid=invalid+1')
     db.exec('UPDATE meta SET invalid=invalid+1')
-    expect(Array.from(iterator, row=>row.id)).toEqual(ids.slice(1))
+    expect(Array.from(iterator, row=>row.id)).toEqual(ids.sort().slice(1))
     expect(db.query('SELECT invalid FROM meta').get()).toEqual({invalid:2})
   } finally { other.close(); archive.close(); rmSync(dir,{recursive:true,force:true}) }
 })

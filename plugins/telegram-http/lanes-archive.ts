@@ -232,20 +232,21 @@ export class LaneArchive {
   summaries() { return this.pages<LaneSummary>('lane', columns) }
   // A slow HTTP response may pause at every yield. Finish each read first
   // and bound the walk so newly appended rows cannot prolong the export.
-  private *pages<T>(table: 'lane' | 'thread', fields: string, peer?: string) {
-    const end = this.db.query<{last:number|null},[]>(`SELECT max(rowid) AS last FROM ${table}`).get()?.last
-    if (!end) return
-    const stmt = this.db.query<T & {position:number}, (string|number)[]>(
-      `SELECT rowid AS position,${fields} FROM ${table} WHERE rowid>? AND rowid<=?` +
-      (peer === undefined ? '' : ' AND peer=?') + ' ORDER BY rowid LIMIT 128')
-    let after = 0
-    while (after < end) {
-      const page = peer === undefined ? stmt.all(after,end) : stmt.all(after,end,peer)
-      if (!page.length) return
-      for (const {position,...row} of page) {
-        after = position
-        yield row
-      }
+  private *pages<T extends {id:string}>(table: 'lane' | 'thread', fields: string, peer?: string): Generator<T> {
+    // Compaction can renumber every rowid between two pages. Use the same
+    // PRIMARY KEY order for the upper bound, continuation and page itself.
+    const end = this.db.query<{last:string|null},[]>(`SELECT max(id) AS last FROM ${table}`).get()?.last
+    if (end == null) return
+    const filter = peer === undefined ? '' : ' AND peer=?'
+    let after: string | undefined
+    while (true) {
+      const stmt = this.db.query<T, string[]>(
+        `SELECT ${fields} FROM ${table} WHERE id${after === undefined ? '>=' : '>'}? AND id<=?${filter} ORDER BY id LIMIT 128`)
+      const page = peer === undefined ? stmt.all(after ?? '',end) : stmt.all(after ?? '',end,peer)
+      yield* page
+      if (page.length < 128) return
+      after = page.at(-1)!.id
+      if (after === end) return
     }
   }
   topic(topic: number) { return this.db.query<LaneSummary, [number]>(`SELECT ${columns} FROM lane WHERE topic=? AND kind='worker' ORDER BY n DESC`).all(topic) }
