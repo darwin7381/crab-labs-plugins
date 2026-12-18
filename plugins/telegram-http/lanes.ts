@@ -91,7 +91,8 @@ import {
   clip, clipClause, cleanReport, MUST_KNOW_MARK, parseLocal, parseSince, queryLedger, renderEvents, stripMarkup, type DigestLine,
 } from './lanes-digest.ts'
 
-export const LANES_ON = process.env.GENESIS_LANES === '1'
+export let LANES_ON = process.env.GENESIS_LANES === '1'
+export let lanesStartup: 'rebuilding' | 'failed' | undefined
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
 const HOP_LIMIT = Number(process.env.LANES_HOP_LIMIT ?? 6)
@@ -179,6 +180,7 @@ export type Notif = { method: string; params: unknown }
 type Log = (level: 'info' | 'warn' | 'error', msg: string) => void
 
 export interface LanesDeps {
+  stateAlert?: (message: string) => void
   role: 'tg' | 'inbox'
   /** WO-157 (Chiron 13:46Z): the main's status now, the one value the daemon reports to Onsen, computed locally (no network; WO-169: the status record,
    *  server.ts currentStatus(): the screen judge's verdict composed with statusOf's facts, or statusOf's view). The one state source of decideWake, the
@@ -356,6 +358,34 @@ export function deliveryModeChanged(): void {
 
 // ------------------------------------------------------------------ init
 export function lanesInit(deps: LanesDeps): void {
+  const failed = (e: unknown) => {
+    LANES_ON = false
+    lanesStartup = 'failed'
+    journal?.close()
+    for (const timer of modeTimers.splice(0)) clearTimeout(timer)
+    if (archiveTimer) clearInterval(archiveTimer)
+    const message = 'lanes disabled: state startup failed. ' + String(e)
+    deps.log('error', message)
+    try { deps.stateAlert?.(message) } catch { deps.log('error','lanes: system alert failed') }
+  }
+  try {
+    const ready = startLanes(deps)
+    if (ready) {
+      const owner = journal, enabled = LANES_ON
+      lanesStartup = 'rebuilding'
+      LANES_ON = false
+      deps.log('warn','lanes: rebuilding projections in background')
+      void ready.then(() => {
+        if (owner !== journal) return
+        LANES_ON = enabled
+        lanesStartup = undefined
+        lanesInit(deps)
+      }).catch(failed)
+    }
+  } catch (e) { failed(e) }
+}
+
+function startLanes(deps: LanesDeps): void | Promise<void> {
   D = deps
   LANES_DIR = process.env.LANES_DIR ?? join(deps.workspaceDir, '.lanes')
   setJevKeyDefault(join(deps.workspaceDir, '.secrets', 'typesafe.env'))      // lanes-golive: the fleet's key place (the agent's workspace .secrets)
@@ -368,6 +398,7 @@ export function lanesInit(deps: LanesDeps): void {
     journal?.close()
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.db'))
     journal.load(!!itemReceiver, LANES_DIR, stateWarning)
+    if (journal.projectionsReady) return journal.projectionsReady
     try { prepareLaneHistory(LANES_DIR, journal.path) }
     catch (e) { D.log('warn', `lanes: journal index unavailable: ${e}`) }
     loadState()

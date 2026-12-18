@@ -548,3 +548,23 @@ test('old projection rebuild yields, resumes and repairs both cold and live tags
   expect(j['store']!.meta().projection_version).toBeGreaterThan(0)
   j.close()
 })
+
+test('boot after a killed automatic import clears only abandoned import files, even alongside a published db', () => {
+  const {file,input,dir} = fixture()
+  writeFileSync(input,first)
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    import {LaneStore,importState} from './lanes-store.ts'
+    LaneStore.prototype.project = () => process.kill(process.pid,'SIGKILL')
+    importState(process.argv[1],process.argv[2])
+  `,input,file],{cwd:import.meta.dir,
+  })
+  expect(child.signalCode).toBe('SIGKILL')
+  const names = () => readdirSync(dir).filter(n=>n.startsWith('state.db.import-'))
+  expect(names().length).toBeGreaterThan(0)
+  writeFileSync(file+'.pending','untouched')
+  const j = new Journal(file)
+  expect(j.load(false,dir,quiet)).toBe(1)
+  expect(names()).toEqual([])
+  expect(readFileSync(file+'.pending','utf8')).toBe('untouched')
+  j.close()
+})

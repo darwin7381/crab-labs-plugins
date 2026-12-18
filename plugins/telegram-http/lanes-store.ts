@@ -2,7 +2,7 @@
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { Database } from 'bun:sqlite'
 import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import { archiveDir, archivePath, readBlock, type Block } from './lanes-gzip.ts'
@@ -385,15 +385,30 @@ export function importState(input: string, output: string, log = console.warn, n
 export function stageImport(input: string, output: string, log = console.warn, now = Date.now()) {
   return build(input,output,true,log,now)
 }
-function build(input: string, output: string, live: boolean, log: (message: string) => void, now: number) {
-  const start = performance.now()
-  requireAbsent(output)
-  const target = live ? output+'.pending' : output
-  if (live) requireAbsent(target)
-  if (existsSync(archiveDir(target))) throw Error('archive already exists: '+archiveDir(target))
-  const tmp = output + '.import-' + randomUUID()
-  try {
-    const result = runImport(tmp,store => {
+export function clearInterruptedImports(path: string) {
+  const dir = dirname(path), prefix = basename(path)+'.import-'
+  if (!existsSync(dir)) return
+  for (const name of readdirSync(dir)) {
+    if (!name.startsWith(prefix) || !/^[0-9a-f-]{36}(?:-wal|-shm|-journal|\.archive)?$/.test(name.slice(prefix.length))) continue
+    rmSync(join(dir,name),{force:true,recursive:name.endsWith('.archive')})
+  }
+}
+
+export function automaticImport(input: string, output: string, log: (message:string)=>void) {
+  return build(input,output,false,log,Date.now(),true)
+}
+
+// Only the parent can publish. A timed-out or orphaned child has access
+// to a disposable snapshot and can never retire the original journal.
+function automaticSnapshot(input:string, tmp:string, now:number): ReturnType<typeof buildSnapshot> {
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','--no-install',join(import.meta.dir,'lanes-auto-import.ts'),input,tmp,String(now)],
+    {timeout:120_000,killSignal:'SIGKILL',stdout:'pipe',stderr:'ignore'})
+  if (!child.success) throw Error('automatic state import failed ('+(child.signalCode ?? child.exitCode)+', 120s limit). Run offline import and catch-up.')
+  return JSON.parse(child.stdout.toString())
+}
+
+export function buildSnapshot(input:string, tmp:string, live:boolean, now:number) {
+  return runImport(tmp,store => {
       const result = store.import(input,live)
       // Fold first, then pack the final versions. Late updates in catch-up
       // can reopen a cold row through the pending catalog.
@@ -404,6 +419,17 @@ function build(input: string, output: string, live: boolean, log: (message: stri
       if (existsSync(archiveDir(tmp))) store.db.exec('VACUUM')
       return result
     })
+}
+
+function build(input: string, output: string, live: boolean, log: (message: string) => void, now: number, automatic = false) {
+  const start = performance.now()
+  requireAbsent(output)
+  const target = live ? output+'.pending' : output
+  if (live) requireAbsent(target)
+  if (existsSync(archiveDir(target))) throw Error('archive already exists: '+archiveDir(target))
+  const tmp = output + '.import-' + randomUUID()
+  try {
+    const result = automatic ? automaticSnapshot(input,tmp,now) : buildSnapshot(input,tmp,live,now)
     if (live) requireAbsent(output)
     publish(tmp,target,input,result.mark,live)
     const { count, invalid } = result

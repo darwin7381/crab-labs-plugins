@@ -4839,6 +4839,10 @@ if (Lanes.LANES_ON) {
   const agent = lanesAgent
   const crawlHints = new CrawlHints(STATE_DIR, agent)
   Lanes.lanesInit({
+    stateAlert: message => {
+      useLanesMenuRules(false)
+      sendOpsAlert(message, 'lanes-state')
+    },
     // WO-157 (Chiron 13:46Z): the one state source: the status record computed now (what goes to Onsen; WO-169: currentStatus()); null = no status here
     mainStatus: () => onsenStatusCompute ? onsenStatusCompute() : null,
     registry,
@@ -5019,7 +5023,7 @@ if (Lanes.LANES_ON) {
   })
   // WO-164 (Chiron; Epeius WO-163 15:32Z / 15:50Z): the threads of an agent in LANES_WAKE_DECIDE go to Onsen (POST /threads/events, through the spool), and
   // at start the daemon compares with Onsen's (GET /threads?agent=<self>&state=all&updated_after=<the last handshake>). Recording off: none of it.
-  if (!INBOX_ONLY && onsen?.cfg.record && Lanes.threadKeysOn()) {
+  if (Lanes.LANES_ON && !INBOX_ONLY && onsen?.cfg.record && Lanes.threadKeysOn()) {
     const self = ONSEN_AGENT
     onsen.cfg.onThread = (ev, res) => { if (res?.conflict === true) Lanes.threadConflict(ev, res); else if (res?.error != null) Lanes.threadRefused(ev) }
     void Lanes.setThreadSink({
@@ -6143,7 +6147,7 @@ const httpServer = createHttpServer(async (req: IncomingMessage, res: ServerResp
         usage_wall: (() => { const w = wallReader.state(); return w ? { walled: w.walled, episode: w.episode, key: w.key, cleared_by: w.cleared_by } : null })(),
         pid: process.pid,
         // 002: health = "the registered main is connected", not "≥1 session" (evidence #8)
-        ...(Lanes.LANES_ON ? Lanes.lanesHealth() : {}),
+        ...(Lanes.LANES_ON ? Lanes.lanesHealth() : Lanes.lanesStartup ? { lanes_on:false, lanes_state:Lanes.lanesStartup } : {}),
       }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(body))
