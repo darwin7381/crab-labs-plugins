@@ -220,6 +220,10 @@ test('a reader can open a closed WAL database without sidecars but cannot create
     expect(() => reader.exec('CREATE TABLE unexpected(x)')).toThrow()
   } finally { reader.close(true) }
   expect(readFileSync(pending)).toEqual(before)
+  if (process.env.LANES_TEST_PERSIST_WAL === '1') {
+    expect(statSync(pending+'-wal').size).toBe(0)
+    expect(statSync(pending+'-shm').size).toBeGreaterThan(0)
+  }
 })
 
 test('readers request READWRITE without CREATE even where SQLite READONLY would succeed', () => {
@@ -418,6 +422,57 @@ test('catch-up closes a varied SQL workload before publication and restores the 
   expect(readdirSync(dir).filter(name => name.startsWith('state.db.pending'))).toEqual([])
   expect(Database.MAX_QUERY_CACHE_SIZE).toBe(limit)
 })
+
+test('an empty WAL or shared memory alone does not block boot, automatic import, stage or publication', () => {
+  for (const mode of ['fresh','automatic','staged']) {
+    const {file,input,dir} = fixture()
+    writeFileSync(file+'-shm',Buffer.alloc(32768))
+    if (mode !== 'fresh') {
+      writeFileSync(file+'-wal','')
+      writeFileSync(input,first)
+    }
+    if (mode === 'staged') {
+      writeFileSync(file+'.pending-wal','')
+      writeFileSync(file+'.pending-shm',Buffer.alloc(32768))
+      stageImport(input,file,quiet)
+      expect(catchUpState(input,file,quiet).count).toBe(1)
+      expect(readdirSync(dir).filter(n=>n.startsWith('state.db.pending'))).toEqual([])
+    }
+    const j = new Journal(file)
+    try { expect(j.load(false,dir,quiet)).toBe(mode === 'fresh' ? 0 : 1) }
+    finally { j.close() }
+    expect(readdirSync(dir).filter(n=>n.startsWith('state.db.import-'))).toEqual([])
+  }
+})
+
+test('a nonempty orphan WAL or rollback journal still prevents replacement', () => {
+  for (const suffix of ['-wal','-journal','.pending-wal']) {
+    const {file,input} = fixture()
+    writeFileSync(file+suffix,'unrecovered')
+    expect(()=>new Journal(file).load()).toThrow('missing state.db')
+    writeFileSync(input,first)
+    expect(()=>stageImport(input,file,quiet)).toThrow('already exists')
+    expect(readFileSync(file+suffix,'utf8')).toBe('unrecovered')
+    expect(existsSync(file)).toBe(false)
+  }
+})
+
+test('a busy checkpoint keeps the committed pending tail for a safe retry', () => {
+  const {file,input} = fixture()
+  writeFileSync(input,first)
+  stageImport(input,file,quiet)
+  const reader = openState(file+'.pending',true)
+  try {
+    reader.exec('BEGIN')
+    expect(reader.query('SELECT count(*) n FROM transitions').get()).toEqual({n:1})
+    appendFileSync(input,first)
+    expect(()=>catchUpState(input,file,quiet)).toThrow('incomplete import checkpoint')
+    expect(statSync(file+'.pending-wal').size).toBeGreaterThan(0)
+    expect(existsSync(file)).toBe(false)
+    expect(readFileSync(input,'utf8')).toBe(first+first)
+  } finally { reader.close(true) }
+  expect(catchUpState(input,file,quiet)).toEqual({added:0,count:2,invalid:0})
+},10_000)
 
 test('scan after two expirations reads F in block one then the current E in block two', () => {
   const j = new Journal(fixture().file,()=>jan)

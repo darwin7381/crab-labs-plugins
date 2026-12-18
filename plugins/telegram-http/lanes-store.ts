@@ -1,7 +1,7 @@
 // The only writer is the tg daemon (or the importer before publication).
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { constants, Database } from 'bun:sqlite'
-import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
@@ -317,11 +317,20 @@ function recordMigration(path: string) {
   if (!existsSync(path+'.migrated')) closeSync(openSync(path+'.migrated','wx',0o600))
 }
 
+// A persistent WAL can leave an empty log and a reusable shared-memory
+// index. Only the log can hold committed pages. Never follow foreign links
+// or discard a rollback journal when the main file is missing.
+function unsafeSidecars(path: string) {
+  const wal = lstatSync(path+'-wal',{throwIfNoEntry:false})
+  const shm = lstatSync(path+'-shm',{throwIfNoEntry:false})
+  return (wal && (!wal.isFile() || wal.size !== 0)) || (shm && !shm.isFile()) || existsSync(path+'-journal')
+}
+
 export function requireFresh(path: string, source: string) {
   const dir = dirname(path)
   if (!existsSync(dir)) return
-  if (existsSync(archiveDir(path)) || ['.migrated','-wal','-shm','-journal'].some(s => existsSync(path+s))
-      || !existsSync(source) && (existsSync(path+'.pending') || existsSync(path+'.pending.archive'))
+  if (existsSync(archiveDir(path)) || existsSync(path+'.migrated') || unsafeSidecars(path)
+      || !existsSync(source) && (existsSync(path+'.pending') || existsSync(path+'.pending.archive') || unsafeSidecars(path+'.pending'))
       || readdirSync(dir).some(f => f.startsWith(basename(source)+'.imported')))
     throw Error('missing state.db with migration, archive or SQLite files present. Restore the matching database and archive before restarting lanes.')
 }
@@ -359,7 +368,7 @@ export function retireIndexes(dir: string) {
 }
 
 function requireAbsent(path: string) {
-  if (['','-wal','-shm','-journal'].some(s => existsSync(path+s))) throw Error('state database already exists: '+path)
+  if (existsSync(path) || unsafeSidecars(path)) throw Error('state database already exists: '+path)
 }
 
 function checkArchive(db: Database) {
@@ -381,8 +390,10 @@ function runImport<T>(path: string, run: (store: LaneStore) => T): T {
     try {
       const result = run(store)
       checkArchive(store.db)
-      const status = store.db.query('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy:number }
-      if (status.busy) throw Error('incomplete import checkpoint')
+      const {busy,log,checkpointed} = store.db.query<{busy:number; log:number; checkpointed:number},[]>(
+        'PRAGMA wal_checkpoint(TRUNCATE)').get()!
+      if (busy !== 0 || log !== 0 || checkpointed !== 0)
+        throw Error(`incomplete import checkpoint (busy=${busy}, log=${log}, checkpointed=${checkpointed})`)
       return result
     } finally { store.db.close(true) }
   } finally { Database.MAX_QUERY_CACHE_SIZE = limit }
@@ -391,7 +402,7 @@ function runImport<T>(path: string, run: (store: LaneStore) => T): T {
 // Publish only a closed, checkpointed database. Hard linking never clobbers
 // another import, and the daemon never opens a partially populated state.db.
 function publish(tmp: string, output: string, input: string, mark: string, live: boolean) {
-  if (existsSync(tmp+'-wal') && statSync(tmp+'-wal').size) throw Error('incomplete import checkpoint')
+  if (unsafeSidecars(tmp)) throw Error('incomplete import checkpoint after close')
   requireAbsent(output)
   verify(input,mark)
   // Publish members before the catalog. On retry only accept our own links.
@@ -464,6 +475,13 @@ export function buildSnapshot(input:string, tmp:string, live:boolean, now:number
   })
 }
 
+// Only disposable import names and successfully published pending snapshots.
+// A failed catch-up still needs its WAL to resume from the committed marker.
+function removeSnapshot(path: string) {
+  rmSync(path+'.archive',{recursive:true,force:true})
+  for (const suffix of ['-wal','-shm','-journal','']) rmSync(path+suffix, {force:true})
+}
+
 function build(input: string, output: string, live: boolean, log: (message: string) => void, now: number, automatic = false) {
   const start = performance.now()
   requireAbsent(output)
@@ -479,10 +497,7 @@ function build(input: string, output: string, live: boolean, log: (message: stri
     log(`lanes: ${live ? 'staged' : 'imported'} ${count} transitions in ${Math.round(performance.now()-start)} ms, ${invalid} malformed JSON lines` +
       (live ? ' (pending; stop daemon and run catch-up)' : ' (source retained)'))
     return { count, invalid }
-  } finally {
-    rmSync(archiveDir(tmp),{recursive:true,force:true})
-    for (const suffix of ['','-wal','-shm']) rmSync(tmp+suffix, { force: true })
-  }
+  } finally { removeSnapshot(tmp) }
 }
 
 export function catchUpState(input: string, output: string, log = console.warn) {
@@ -491,8 +506,7 @@ export function catchUpState(input: string, output: string, log = console.warn) 
   if (!existsSync(pending)) throw Error('missing pending state database; run import first')
   const result = runImport(pending,store => store.catchUp(input))
   publish(pending,output,input,result.mark,false)
-  rmSync(pending)
-  rmSync(archiveDir(pending),{recursive:true,force:true})
+  removeSnapshot(pending)
   const { added, count, invalid } = result
   log(`lanes: caught up ${added} transitions in ${Math.round(performance.now()-start)} ms, ${count} total, ${invalid} malformed JSON lines (source retained)`)
   return { added, count, invalid }
