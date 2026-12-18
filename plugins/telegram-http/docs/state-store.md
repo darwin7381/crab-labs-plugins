@@ -10,19 +10,43 @@
 - tg 的 STATE_DIR 來自 `TELEGRAM_STATE_DIR`，預設 `~/.claude/channels/telegram`。嵌入式測試沒有傳 stateDir 時用 LANES_DIR。
 - inbox 的 TELEGRAM_STATE_DIR 屬於 inbox 自己。`LANES_TG_STATE_DIR` 可明訂配對 tg 的目錄。
   有 `LANES_TG_PORT` 時，未明訂目錄的 inbox 在開機及每 30 秒查詢本機 tg 的 `/healthz`，
-  核對 plugin、agent、絕對路徑 state_dir，使用該目錄下的 `lanes/state.db`。查不到時記 error 並重試。
-  兩者都沒設定才沿用 `<workspace>/.telegram-state`。讀者不會建立資料庫。
+  核對 plugin、agent、絕對路徑 state_dir，使用該目錄下的 `lanes/state.db`。查不到時記 error 並重試，同一 agent 沿用上次核對成功的路徑。
+  收到不同 agent 的身分時立即停止使用舊路徑，核對到同一 agent 的新路徑時才替換。
+  message 先讀本機全文快取，裸數字同時命中 call 和 mail 時仍要求指明類型。無快取時再讀待收訊息、
+  狀態與 ledger。探測失敗或資料庫損壞時仍可走原本的遠端全文查詢。
+  未設定配對目錄和連接埠且未啟動探測時才沿用 `<workspace>/.telegram-state`。讀者不會建立資料庫。
 - LANES_DIR 通常是工作區的 `.lanes`，裡面的 `state.json` 仍保存車道設定、工作區與討論串。
   inbox、watch、匯出及驗證程式透過 `openState(path,true)` 開啟既有主檔。連線用 SQLITE_OPEN_READWRITE，
   不帶 CREATE，立即設定 `PRAGMA query_only=ON` 禁止 SQL 寫入。讀者不建庫、不升級、不執行搬家。
   macOS 上寫入者已離線時，SQLite 可能需要在目錄內建立 WAL 和 SHM，請保留這項權限。
   查詢跨數個 SELECT 或讀取歸檔時用一個讀交易固定版本。主檔、WAL 和 SHM 放在同一個本機檔案系統。
 - 私有目錄 0700，檔案 0600。每個連線設 busy_timeout=5000、foreign_keys=ON、cache_size=-2048、mmap_size=0。
-  狀態寫入連線確認 journal_mode=WAL，設定 synchronous=FULL。LaneHistory 的可重建索引連線設 NORMAL。只在空庫用 BEGIN IMMEDIATE 執行 DDL 再 COMMIT。
+  狀態寫入連線確認 journal_mode=WAL，設定 synchronous=FULL。LaneHistory 的可重建索引連線設 NORMAL。只有本次獨占建立的新檔才能用 BEGIN IMMEDIATE 初始化 schema。
   PRAGMA user_version 必須是 1。遇到無法開啟、損毀或未知版本，回報錯誤並停止，禁止移走或清空主檔再建。
   macOS 用 Bun 所連結的系統 SQLite。所有主檔都保持具名，直到連線關閉。
 - 備份時停寫、完成 checkpoint 並關庫後一起備份 state.db、state.db.migrated 和整個 archive 目錄。運行中單獨複製主檔可能遺失 WAL 裡的提交。
   另保存 LANES_DIR 原有的檔案。先還原同一批資料再啟動。
+
+## 全新安裝的判斷
+
+在建立檔案前先檢查整個狀態目錄。只有同時符合下列條件，tg 才能以空庫開始運作。
+
+- 沒有 `state.db`，也沒有 `state.jsonl`。單獨存在合法的舊 JSONL 時只能匯入。
+  既有 DB 即使是 0 bytes、可開啟的空 SQLite 或 `VACUUM` 後的空庫，一律禁止初始化。
+- 沒有 `state.db.pending`、`state.db.pending.archive`、`state.db.migrated`、其暫存記號、
+  `state.jsonl.imported*`、`archive/`、發布硬連結或已提交的搬家紀錄。
+  有這些證據也禁止從頭自動匯入。若證據屬於可驗證的中斷發布，按下節續接。
+- 正式庫和 pending 都沒有非空 WAL、回滾日誌或不安全的附檔。普通檔案形式的空 WAL 和 SHM 可由 SQLite 重用。
+
+`state_identity(singleton,uuid)` 只有一列，singleton=1。uuid 取 16 個隨機 bytes，存為 32 字元小寫十六進位。
+即使從未搬家，首次建立正式庫也會把它同步寫到 `state.db.migrated`，沒有換行。
+往後開啟正式庫須核對此值。不要單獨替換主檔、月檔或記號。若把目錄內所有資料與安裝證據一起移走，
+本機便無從區別該目錄與全新安裝。識別碼本身也不能偵測整套同一安裝的備份回退。
+
+早期 v1 未使用歸檔的資料庫，寫入者在升級時補建識別碼與歷史查詢欄位。舊的空白 `.migrated`
+必須有對應的 migration 紀錄。若已使用不含身分與摘要的舊月檔，新版會停止啟用車道。
+升級這類測試版前，先用原版和確定配套的備份核對、匯出完整歷史，再依下方重新升級步驟預搬。
+不要替來源不明的 gzip 補簽。
 
 ## 搬家
 
@@ -61,24 +85,39 @@ bun lanes-store.ts catch-up "$src" "$db"
    `busy=0, log=0, checkpointed=0`，`close(true)` 成功，關庫後 WAL 不存在或為 0 bytes。
    macOS 可保留空 WAL 與 SHM，SHM 只存可重建的索引。若有讀交易擋住 checkpoint，先關讀者再重試補尾，
    保留 pending 及其 WAL。成功發布後才移除 pending、其 SQLite 附檔與暫存歸檔。
-   發布時先用 hard link 發布每個歸檔月檔（重試只接受同一 inode），
+   發布前將已關閉的主檔用 hard link 固定為 `state.db.pending.publishing`（預搬）或
+   `state.db.publishing`（正式發布），並同步上層目錄。接著建立每個歸檔月檔的 hard link（重試只接受同一 inode），
    同步 archive 目錄。再用不覆寫的 hard link 發布 `state.db`，建立 `state.db.migrated` 記號並同步上層目錄，
    再把來源改名為 `state.jsonl.imported`。若發布後中斷，下次開庫只補相同來源的改名，亦接受舊版
    `dev:ino:size:mtimeMs` 標記。保留同名備份並以 UUID 區分。來源目錄與 LANES_DIR 中的
    `journal-index.sqlite`、`journal-index.v2.sqlite`、`lanes-archive-index.sqlite`、`state.jsonl.peer.sqlite`
    和各自的 -wal、-shm、-journal 改名加 .imported。沒有提供 LANES_DIR 時，daemon 在下一次啟動處理工作區的索引。
-4. **開機**。清除中斷留下的 `state.db.import-<UUID>`、其 SQLite 附檔與私有暫存歸檔。
-   只有 JSONL 或 JSONL 加未發布 pending 時，保留 pending，從原件自動完整匯入。
+4. **開機**時只清除尚未提交來源游標的私有建庫檔，以及已完成發布的同一檔案的多餘名稱。
    自動匯入的同步等待上限為 **120 秒**，逾時強制停止建庫子程序。等待期間 daemon 不能處理 SIGTERM。
    發布、目錄同步及清理時間另計，檔案系統阻塞沒有硬上限。換版應先預搬，避免開機承擔這段等待。
    日誌記錄筆數、毫秒數和解析失敗數。空行、rec 或 id 非字串的行略過，停寫後可解析的無換行尾筆照收。
-   `meta.invalid` 只計 JSON 解析失敗，僅供診斷。peer-retry 另外核對該輪實際證據。
-5. **保護與復原**。沒有正式庫，卻有 `.imported`、`.migrated`、archive、非空 WAL 或回滾日誌，
-   或僅剩 pending 而無來源，禁止空庫啟動。正式庫和新 JSONL 並存時，除完全符合中斷發布標記的原件外也拒絕。
-   讀庫、驗證歸檔長度或搬家失敗，只有車道停用，Telegram、MCP、`/inject` 繼續服務。
+   `meta.invalid` 記 JSON 解析失敗次數。重送另按每輪的證據判定。
+5. **降級**時只有車道停用。Telegram、MCP、`/inject` 繼續服務。
    `/healthz` 顯示 `lanes_on=false`、`lanes_state=failed`，日誌記 error 並呼叫 `sendOpsAlert`。
-   實際轉送依既有 `SYSTEM_ALERT_FORWARD` 設定。停寫並保留現場，先還原完整配套備份或核對兩份歷史，再重啟。
-   沒有來源及任何搬家痕跡的全新安裝才可建立空庫。單獨的 SHM 或空 WAL 可由 SQLite 重用。
+   實際轉送依既有 `SYSTEM_ALERT_FORWARD` 設定。來源遭截斷、指紋不符、DB 和新 JSONL 並存、
+   身分不符或歸檔損毀時，先停寫並保留現場，核對完整的配套備份。不要藉由刪檔解除保護。
+
+### 斷電或 SIGKILL 後如何恢復
+
+保留全部檔案，沿用上面的 `src`、`db` 和同一個來源。下列指令都使用原本的兩個路徑參數。
+
+| 中斷點 | 恢復操作 |
+|---|---|
+| 預搬尚未建好 pending，或還有 `state.db.pending.publishing` | 重跑 `import`，再停寫執行 `catch-up`。已提交來源游標時先驗證原快照，再接續未完成的整理與連結。 |
+| 預搬完成，只有 pending，或補尾交易中斷、checkpoint 遇到 busy | 停寫並關閉讀者，重跑 `catch-up`。開機不會略過 pending。 |
+| 自動建庫在寫入 migration 前中斷 | 沒有其他搬家證據時可重新開機。 |
+| 自動建庫已記錄 migration，還沒建立發布硬連結，包含只有子程序被殺的情況 | 保持來源停寫，依序執行 `import`、`catch-up`。開機會保留快照並提示操作。 |
+| 自動匯入建立 `state.db.publishing` 後中斷 | 重新開機完成同一份快照的發布。主檔還沒連結時，也可保持停寫，依序執行 `import`、`catch-up`。 |
+| 補尾發布月檔、主檔或改名來源時中斷 | 重跑 `catch-up` 或重新開機。已連結主檔時先核對 inode、來源紀錄和月檔，再完成改名和清理。 |
+
+成功後先同步目錄，再移除發布硬連結及同一份快照的暫存名稱。
+若清理中斷且暫存檔仍指向已發布的 inode，重跑該階段命令就會完成清理。復原不會採用其他庫的月檔。
+若來源已變動而無法驗證，保留來源及所有快照，先核對資料。此時重跑不能跳過驗證。
 
 ## 降回 99b11fe 及再次升級
 
@@ -104,7 +143,7 @@ export 用同一個讀交易依 seq 合併熱庫和月檔，逐行寫入所有 c
 | 表 | 欄位與意義 |
 |---|---|
 | transitions | seq 是 AUTOINCREMENT 提交順序。ts、ms 是本次時間。rec、id、state 是種類、識別碼與寫入狀態。fields 是本次其餘欄位的 JSON 物件，包含顯式 null。registration 只在 main 這次帶非 null pid 時為 1。gen 只取 msg 本次帶的字串 gen。 |
-| rows | 唯一鍵 (rec,id)。n 是所有種類共用的首次建立順序，亦為主鍵。created 是首次 ts，允許明示的字串 created 保留來源抵達時間。version 由 1 起每次加一。state、ts、ms 是最近一次值。fields 是合併後的 JSON 物件，排除 rec、id、state、ts、n、version、created。 |
+| rows | 唯一鍵 (rec,id)。n 是所有種類共用的首次建立順序，亦為主鍵。created 是首次 ts，允許明示的字串 created 保留來源抵達時間。version 由 1 起每次加一。state、ts、ms 是最近一次值。fields 是合併後的 JSON 物件，排除 rec、id、state、ts、version。n 與 created 有例外時按下方規則儲存。 |
 | rows 查詢欄 | terminal 對 msg/done、event/closed、run/exited、main/gone 為 1。lane、event、session_id、thread 和 prompt 分別複製 fields 裡同名字串及 prompt_id。run_ts、run_id 只在已退出且有實際 run 的記錄保存 ts 與字串化的 run。 |
 | meta | singleton 固定 1。n 是已發出的最大建立序號，messages 是歷來建立的 msg 數，last_message 是最後一個新 msg 的 n，last_main 是最後註冊的 main id，pid 是該次的數字 PID，invalid 見搬家規則。projection_version、projection_target、projection_cursor 見查詢表重建規則。 |
 | sessions | session_id 是目前註冊 PID 曾用的 session 主鍵，transcript 是對應 transcript_path，at_ms 是最後註冊時間。同 PID 的 clear 保留先前 session。 |
@@ -115,18 +154,22 @@ export 用同一個讀交易依 seq 合併熱庫和月檔，逐行寫入所有 c
 
 1. BEGIN IMMEDIATE。丟棄 undefined 及呼叫者嘗試覆蓋的 ts、rec、id、state。插入 transitions，
    留給 SQLite 分配 seq。寫入 message_refs。`wake` 到此提交，只通知 lineObservers。
-2. 在 all_rows 依 rec、id 找前值。若來自 archived，讀取指定 gzip member 的完整 row，並在交易內移除該 archived 指標。
+2. 在 rows 和 archived 各自依 rec、id 找前值。若來自 archived，讀取指定 gzip member 的完整 row，並在交易內移除該 archived 指標。
    新列才增加 meta.n。若是新 msg，同時遞增 messages 並把 last_message 設成 n。重開沿用 n、created、version。
-3. 淺合併本次欄位，物件或陣列整個替換。頂層 null 刪除該鍵，巢狀 null 原樣保留。呼叫者不能指定 n 或 version。
+3. 淺合併本次欄位，物件或陣列整個替換。頂層 null 刪除該鍵，巢狀 null 原樣保留。忽略外來 version。
+   公開列按舊 fold 套用 n 和 created，含明示 null。資料表的 n 固定為原本分配的序號，用於主鍵、投影和 last_message。
+   公開 n 不同時把它寫在 fields.n，刪除時存 JSON null。created 是字串時放 created 欄，其他值放 fields.created
+   並把欄值設為空字串。解碼先套用 SQL 欄，再套用 fields 的覆寫與刪除，後續更新保留先前的刪除。
    依合併結果計算查詢欄，依 (rec,id) UPSERT rows，版本遞增。相同時間或時鐘倒退仍以版本及 seq 為準。
 4. main 的 pid 只看這次 delta。註冊要覆寫 fields.session_started_at 為本次 ts，更新 meta.last_main 和 pid。
    PID 改變時清空 sessions。有 session_id 和 transcript_path 兩個字串才 UPSERT sessions。
    本次明示 resume_items 才整批更新 resumes。每項取 create.body.text、text、舊 key 原文中第一個非 null 值，
    排除空值、withdrawn、superseded。清單為 null 表示清空。
 5. 同交易維護下節的查詢表。COMMIT 成功才變更記憶體中的 row、active 集合、lastMain，
-   再呼叫 row observers 和 lineObservers。載入與搬家不觸發通知。observer 是唯讀訂閱，異常不撤銷已提交的寫入。
+   再呼叫 row observers 和 lineObservers。承諾的提醒鍵、完成狀態先在新 obligations 上算好，隨 event 提交。
+   外部 Item writer 與 run 的記憶體佇列只在提交成功之後更新。載入與搬家不觸發通知。observer 是唯讀訂閱，異常不撤銷已提交的寫入。
 
-開機只讀 meta、`rows WHERE terminal=0 ORDER BY rec,n`、依 last_main 點查的最後世代，
+開機先核對已提交的壓縮區段，載入工作集合時只讀 meta、`rows WHERE terminal=0 ORDER BY rec,n`、依 last_main 點查的最後世代，
 以及 sqlite_sequence 中 transitions 的累計筆數。不要用 max(seq) 取代累計數，最近的歷史也可能全已搬出。
 main 的恢復規則再按需查近期 wake 時間、尚欠的收據、卡片或特定 Item。一般查詢合併 active 與 finished 時按 n 排序。
 `all_rows` 是 rows 與 archived 的聯集，`finished` 限 terminal=1。只有 fields 非空的熱資料可直接解碼。
@@ -181,20 +224,45 @@ transitions，以及同條件且 terminal=1 的 rows。缺有效時間的列留�
 
 - 依 UTC 月份寫入 `<STATE_DIR>/lanes/archive/transitions-YYYY-MM.jsonl.gz`，每批每月一個獨立 gzip member。
   每行是 `{"seq":整數,"change":{...}}` 或 `{"row":{...}}`。change 展開本次 delta 與 ts、rec、id、state，
-  row 展開完整 Row，包含 n、version、created。保留舊版 row 供稽核，當前指標只指向最後一次搬出的版本。
+  row 展開完整 Row。當公開 n 與 SQL 主鍵不同或已清除時，外層加 ordinal 保存實體主鍵。保留舊版 row 供稽核，當前指標只指向最後一次搬出的版本。
+- gzip 使用 RFC 1952 的 FEXTRA，FLG=4。固定 10 bytes header 後依序是 XLEN=59、子欄位 ID 為 ASCII `LS`、
+  LEN=55、16 bytes 的資料庫識別碼、7 bytes ASCII 月份及 32 bytes SHA-256。兩個長度是 little endian uint16。
+  摘要的輸入依序為設定 FLG 後的固定 10 bytes header，以及完整 DEFLATE 資料和 gzip trailer。
+  略過中間共 61 bytes 的額外欄位。讀者逐 byte 另行比對這段內容與資料庫身分、月份及摘要。
 - `archive_files(month,end)` 記錄已提交的檔尾 byte offset。首次建立月份先確認沒有陌生同名檔，再獨立提交 end=0。
-  `blocks(block,month,start,bytes,first_seq,last_seq)` 記每個 member 的主鍵、月份、起點、壓縮長度與 seq 範圍。
+  `blocks(block,month,start,bytes,first_seq,last_seq,sha256)` 記每個 member 的主鍵、月份、起點、壓縮長度、seq 範圍與小寫十六進位摘要。
   無 transition 時兩個 seq 為 NULL。`archived` 保留查詢欄，以 block 取代 fields，用 n 在解壓後定位 row。
 - `block_keys(kind,key,block)` 逐 member 去重，包含每筆的 (rec,id)，註冊另加 (registration,空字串)，
-  綁定加 (gen,gen 值)，訊息加 (message,ref)。只對符合的 member 解壓，仍須逐筆套用條件。
+  綁定加 (gen,gen 值)，msg 明示字串 prompt_id 時加 (prompt,prompt_id 值)，訊息加 (message,ref)。只對符合的 member 解壓，仍須逐筆套用條件。
 - 寫入者在 BEGIN IMMEDIATE 後檢查檔長。已提交部分短缺或讀取失敗要報錯。檔尾超過 end 是上次未提交的部分，
-  重試先截到 end。寫入並 fsync，首次建立也同步目錄。然後更新 end、blocks、block_keys、archived，
+  首次追加回滾時先比對已寫出的 gzip 標頭和資料庫識別碼、月份前綴，後續追加回滾時先核對最後一個已提交區段。
+  通過才截回 end。寫入並 fsync，首次建立也同步目錄。然後更新 end、blocks、block_keys、archived，
   刪除這批 transitions、message_refs 和已結束 rows，最後 COMMIT。失敗回滾，已提交 member 永不改寫。
   SQLite 刪除後的頁面由後續寫入重用，資料庫檔案不會立即縮小。
+- 發布與開機時依月份核對區段連續性、檔尾、每個 member 的壓縮內容摘要及標頭，不解壓。
+  讀取歷史再逐區段核對才解壓。讀取完整列時另外核對 rec、id 和實體 n，失敗不得寫回。單點查詢每條連線
+  只快取一個 member，檔案的裝置、inode、大小、mtime 或 ctime 變動即失效。掃描和巢狀讀取各自保存游標。
+  同一程序內的查詢連線若先偵測到損毀，也會通知該庫的寫入者停止車道並發出警報。
 - 歷史讀者以同一 SQLite 讀交易取得熱資料及已提交區段。依 seq 合併，可逆序，不能依檔名或時間排序。
   `peerTurn` 先過濾 ts 不晚於提交時間，再依 seq 逆序找最後註冊及個別欄位，顯式 null 阻止沿用更舊值。
   `stateChanges` 是包含歸檔的公開讀取器，message 工具以 ref 逆查，wake-replay 依提交順序重播決策。
   多個 member 的讀者可逐段用普通 gzip decoder，不能只讀檔案第一段。
+
+### 同行 Call 的提交證據
+
+DB 與 JSONL 並存，或路由器尚在重建或已降級，禁止用舊庫重送。搬家遇到壞 JSON 時，在
+`evidence_gaps(after_seq,ts,gen,prompt)` 記下前一筆提交序號、可信的行首 UTC 時間、當時的 main 和 prompt。
+無法判定時間時存 SQL NULL。可解析但缺 LF 的最後一行仍按舊規則 fold，該輪的 peer 證據則視為尚未完整。
+查詢按提交順序核對該輪的缺口。更舊的持有紀錄不能跨越缺口。後續具有完整證據的新回合可正常重送。
+
+早期 v1 搬家只計壞行總數。第一次升級時，若能以 migration 指紋核對原檔，逐筆比對原件與已提交的
+transitions，只補寫缺口位置，不重播資料。比對結果衝突時停止升級。若原檔已移走或指紋不符，
+把升級時的最後一筆 seq 記為證據無法驗證的上界，gen、prompt 和 ts 皆為 NULL。
+依賴該範圍內的持有證據時拒絕重送，升級後取得完整證據的新回合仍可重送。任何版本都不以 `meta.invalid` 阻擋重送。
+
+舊回合沒有 peer_claims 時，從 `change_prompt` 和月檔的 prompt 鍵找出曾綁定該 prompt 的訊息，再以提交當時的
+gen、prompt 和 Item 確認。三者可以分別寫在不同 transition。每次 peerTurn 的所有查詢在同一讀交易中共用
+已解碼區段。倒數檢查先排除不再欠交的訊息，只讀記憶體中的 active event。turnWork 直接查兩個 prompt 索引。
 
 ## 工作區其他歷史
 
@@ -207,6 +275,8 @@ ledger、routing、lanes 待索引量合計達 8 MiB 時，啟動短命的 `bun 
   `life(src,lane,kind,ts,fresh)` 記關閉或新鮮 token 數，`route(src,lane,rule,sender)` 記分流。
 - `ledger` 的 id 是順序，src、start、bytes 是來源位置，ms、lane、event、kind 是選取欄。
   record、settles 是更正關係，handoff、msg、promise 是交接、訊息、承諾識別碼。
+  watch 和 message 使用索引前先比對 ledger 的分段集合、檔名、dev/ino、大小與 mtime。來源超前、
+  被換掉或有分段移除時直接讀來源。唯讀連線不會寫入修補索引。
   `folded` 解析帳本更正，`open_promise(promise,id)` 記未結承諾。這些檔案不包含車道狀態的 transitions。
 - `cursor(ino,bytes)` 只追蹤獨立的 lanes-archive.jsonl 車道與討論串資料。lane、thread 的 start、bytes 指向原文，
   其他欄位是同名摘要，indexed_key 是歸檔討論串的路由鍵，closed_at 可由 rotated.at 補足。
@@ -245,7 +315,8 @@ python3 test-fixtures/state-store-live-check.py "$SOURCE_COPY" "$SCRATCH" --inte
 舊版的第三個位置參數仍可指定毫秒數。匯入提前完成時會按已寫入的比例建議較短的間隔，0 表示連續追加。
 檢查 pending 位移後，停寫並執行 catch-up，再用相同複本做一次完整離線匯入。
 Python 負責追加和計時，`state-store-live-verify.ts` 用 Bun 以主鍵順序逐欄核對全部資料表，無主鍵時按 rowid 排序。
-輸出時間、筆數和差異數，差異或未完成驗證時以非零結束。
+兩次獨立匯入的 UUID 必須相異，先各自核對每個 member 的身分及摘要。比較 state_identity 時只逐列比較 singleton，
+其餘資料表逐欄核對。輸出時間、筆數和差異數，差異或未完成驗證時以非零結束。
 
 ### 比較 macOS 和 Linux 的 WAL 行為
 
@@ -261,12 +332,13 @@ CRAB_LABS_PLUGINS_ENV=/dev/null bun --no-env-file --no-install test-fixtures/mac
 
 在上述兩個比對指令前加 `LANES_TEST_PERSIST_WAL=1` 即可模擬持久 WAL。每個 Bun 狀態庫連線都會呼叫
 `fileControl(SQLITE_FCNTL_PERSIST_WAL, 1)`，包含匯入子程序、待發布庫、讀者及測試 daemon。
-一般模式沿用平台預設。以下在 Bun 1.3.11 逐檔執行本次搬家涉及的 37 個測試檔，包含四個跨版本案例。
+一般模式沿用平台預設。以下在 Bun 1.3.11 逐檔執行 45 個相關測試檔，包含四個跨版本案例。
 
-```sh
+```bash
 for mode in 0 1
 do
-  for file in $(git diff --name-only --relative 99b11fe fa5b0a85 -- '*.test.ts')
+  for file in $(git diff --name-only --relative 99b11fe fa5b0a85 -- '*.test.ts') \
+    lanes-{evidence,recovery,hot,countdown,wo131-promise,wo169}.test.ts watch-work.test.ts onsen-c5-lanes.test.ts
   do
     env -i PATH="$PATH" HOME="$SCRATCH" TMPDIR="$SCRATCH" CRAB_LABS_PLUGINS_ENV=/dev/null \
       GIT_ALLOW_PROTOCOL=file LANES_15961_DIR="$OLD_PLUGIN_DIR" LANES_TEST_PERSIST_WAL="$mode" \
@@ -276,6 +348,9 @@ done
 ```
 
 ### 熱路徑測量
+
+[倒數、單點讀取、turnWork 與 peerTurn 的時間和查詢計畫](state-store-plans.md#第五輪熱路徑驗證)使用合成資料，
+可直接執行 `bun --no-env-file test ./lanes-hot.test.ts` 重現。
 
 要量預搬後大小與熱路徑，使用隔離環境。只在空工作區初始化車道，關閉計時器和網路，再載入工作複本。
 batchTick 傳入 0 以免真的到期觸發喚醒。Journal.write 寫合成事件。各量 101 次，輸出首筆、中位數和 p95（毫秒）。
