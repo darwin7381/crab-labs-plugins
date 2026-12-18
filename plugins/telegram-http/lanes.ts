@@ -41,7 +41,7 @@ import type { CallCheck, CallRef, CallWait, OnsenClient } from './onsen-client.t
 import { createEvents, matterKey, owed, owing, type EventsApi, type EvClass, type Ob, type Outcome } from './lanes-events.ts'
 import { anchorSlug, plainTopicName, topicLink, topicMode, type TopicVerdict } from './lanes-topics.ts'
 import { LaneArchive, type LaneSummary, type SavedThread } from './lanes-archive.ts'
-import { laneHistory, prepareLaneHistory } from './lanes-history.ts'
+import { closeLaneHistory, laneHistory, prepareLaneHistory } from './lanes-history.ts'
 import { journalLimit, journalNames, rotateJournal, fileLines } from './journal-files.ts'
 import { StateRowFile, bindStateSnapshot, isPackedRow, laneViewFields, packStateRows, peekStateRow, stateView, viewStateRows, writeLaneState } from './lanes-state-file.ts'
 import { APPEND_MAX, APPENDABLE_FILE, appendText, declaredFor, readDeclared } from './lanes-append.ts'
@@ -344,8 +344,46 @@ const takingItems = () => takeModeActive(itemReceiver?.mode)
 // Only pull delivery uses periodic redispatch, deadline nudges and flood summaries. A take member's followup and due ticks
 // handle local reminders only (rejected writes, queued handoffs and unsent Joey reports after Stop).
 const modeTimers: Array<ReturnType<typeof setTimeout>> = []
+const timers = new Set<ReturnType<typeof setTimeout>>()
+let stopping: Promise<void> | undefined
+function later(fn: () => void, ms: number) {
+  const timer = setTimeout(() => {
+    timers.delete(timer)
+    if (!stopping) fn()
+  }, ms)
+  timers.add(timer)
+  return timer
+}
+function cancelTimers() {
+  for (const timer of modeTimers.splice(0)) clearTimeout(timer)
+  for (const timer of timers) clearTimeout(timer)
+  timers.clear()
+  if (probeTimer) { clearTimeout(probeTimer); probeTimer = null }
+  if (steerTimer) { clearInterval(steerTimer); steerTimer = null }
+  if (busyRetry) { clearTimeout(busyRetry); busyRetry = null }
+  if (returnRetry) { clearTimeout(returnRetry); returnRetry = undefined }
+}
+function closeStorage() {
+  if (journal) closeLaneHistory(journal.path)
+  archive?.close()
+  archive = undefined
+  rowFile?.close()
+  rowFile = undefined
+  journal?.close()
+}
+// Stop scheduling first, then drain any delivery already inside an await.
+// Leave the local server and storage alive until its continuations unwind.
+export function stopLanes(): Promise<void> {
+  if (stopping) return stopping
+  LANES_ON = false
+  cancelTimers()
+  const owner = journal
+  return stopping = (main?.stop() ?? Promise.resolve()).then(() => {
+    if (owner === journal) closeStorage()
+  })
+}
 export function deliveryModeChanged(): void {
-  if (D?.role !== 'tg' || !S) return
+  if (stopping || D?.role !== 'tg' || !S) return
   for (const timer of modeTimers.splice(0)) clearTimeout(timer)
   if (probeTimer) { clearTimeout(probeTimer); probeTimer = null }
   if (itemReceiver?.mode.checking) return
@@ -362,10 +400,8 @@ export function lanesInit(deps: LanesDeps): void {
   const failed = (e: unknown) => {
     LANES_ON = false
     lanesStartup = 'failed'
-    journal?.close()
-    for (const timer of modeTimers.splice(0)) clearTimeout(timer)
-    if (archiveTimer) clearInterval(archiveTimer)
-    const message = 'lanes disabled: state startup failed. ' + String(e)
+    void stopLanes().catch(err => deps.log('error', 'lanes: state close failed: ' + err))
+    const message = 'lanes disabled: state failure. ' + String(e)
     deps.log('error', message)
     try { deps.stateAlert?.(message) } catch { deps.log('error','lanes: system alert failed') }
   }
@@ -381,7 +417,7 @@ export function lanesInit(deps: LanesDeps): void {
       LANES_ON = false
       deps.log('warn','lanes: rebuilding projections in background')
       lanesReady = ready.then(() => {
-        if (owner !== journal) return
+        if (stopping || owner !== journal) return
         LANES_ON = enabled
         lanesStartup = undefined
         lanesInit(deps)
@@ -400,7 +436,10 @@ function startLanes(deps: LanesDeps): void | Promise<void> {
       try { rotateJournal(join(LANES_DIR, name + '.jsonl'), 0, journalLimit()) }
       catch (e) { D.log('warn', `lanes: rotation of ${name} failed: ${e}`) }
     }
-    journal?.close()
+    cancelTimers()
+    void main?.stop()
+    closeStorage()
+    stopping = undefined
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.db'))
     journal.load(!!itemReceiver, LANES_DIR, stateWarning)
     if (journal.projectionsReady) return journal.projectionsReady
@@ -446,19 +485,17 @@ function startLanes(deps: LanesDeps): void | Promise<void> {
     }
     if (S.steering) { S.steering = {}; saveState() }
     archiveOldLanes()
-    if (archiveTimer) clearInterval(archiveTimer)
     const owner = journal
-    setTimeout(() => expireState(owner), 120_000).unref()
-    archiveTimer = setInterval(() => {
+    later(() => expireState(owner), 120_000).unref()
+    timers.add(setInterval(() => {
       archiveOldLanes()
       expireState(journal)
-    }, 3600_000)
-    archiveTimer.unref()
+    }, 3600_000).unref())
     deliveryModeChanged()
-    setInterval(() => { if (journal===owner && !lanesStartup) { void main.tick(); checkLaneStalls() } }, 5_000).unref()       // M2: kill -0, the stuck rule; M1: the offer
-    setInterval(() => { if (journal===owner && !lanesStartup) checkMainTranscript() }, 2_000).unref()
+    timers.add(setInterval(() => { if (journal===owner && !lanesStartup) { void main.tick(); checkLaneStalls() } }, 5_000).unref())       // M2: kill -0, the stuck rule; M1: the offer
+    timers.add(setInterval(() => { if (journal===owner && !lanesStartup) checkMainTranscript() }, 2_000).unref())
     // lanes-topics (item 4): a worker closed before the previous daemon stopped, its topic not finished yet (only `pending` ones: older closed lanes untouched)
-    setTimeout(() => { for (const l of viewStateRows(S.lanes, laneViewFields)) if (l.status === 'closed' && l.topic_close === 'pending' && !l.topic_done && !running.has(l.id)) void finishTopic(S.lanes[l.id], '關閉時 daemon 重啟，開機後補上') },
+    later(() => { for (const l of viewStateRows(S.lanes, laneViewFields)) if (l.status === 'closed' && l.topic_close === 'pending' && !l.topic_done && !running.has(l.id)) void finishTopic(S.lanes[l.id], '關閉時 daemon 重啟，開機後補上') },
       num('LANES_TOPIC_SWEEP_MS', 3_000)).unref()
     if (deps.mainPicker && process.env.CHANNEL_BOT_TMUX_SESSION) publishMenuOwner(process.env.CHANNEL_BOT_TMUX_SESSION)   // lanes-golive (C8)
   }
@@ -1047,13 +1084,12 @@ let rowFile: StateRowFile | undefined
 let archive: LaneArchive | undefined
 // Yield between bounded commits. A new initialization cancels the old sweep.
 function expireState(owner: Journal) {
-  if (owner !== journal || lanesStartup==='failed') return
+  if (stopping || owner !== journal || lanesStartup==='failed') return
   try {
     const batch = owner.expire()
-    if (batch.rows || batch.transitions) setTimeout(() => expireState(owner), 25).unref()
+    if (batch.rows || batch.transitions) later(() => expireState(owner), 25).unref()
   } catch (e) { D.log('error', `lanes: state archive failed: ${e}`) }
 }
-let archiveTimer: ReturnType<typeof setInterval> | undefined
 // An addressed lane or thread becomes mutable again. Lists and passive views use
 // the index projections, so observing yesterday’s work never makes it resident.
 function laneById(id: string): Lane | undefined {
@@ -2781,7 +2817,7 @@ function moveToMailLane(it: QItem, from: Lane, why: string, steps?: string[]): L
   appendJsonl('lanes.jsonl', { lane: from.id, kind: 'mail_event_moved', event: it.ev.id, to: to.id, why, cut: !!steps })
   routeRow({ event: it.ev.id, source: it.ev.source, from: it.ev.from, rule: 'mail-lane-renewed', target: 'lane', lane: to.id, thread: to.thread, note: `${from.id} renewed (${why}): ${to.id}${steps ? ', the cut run once more' : ''}` }, it.ev)
   saveState()
-  setTimeout(pump, 0)
+  later(pump, 0)
   return to
 }
 /** WO-131: at boot every open mail lane whose thread or last run is at or over a renewal threshold is closed: the next reminder opens a fresh one */
@@ -5034,7 +5070,7 @@ function runEnded(lane: Lane | undefined, it: QItem, e: { reason: string; proces
   }
   const again = !refs.length && retryable && it.attempts < MAX_ATTEMPTS && runAgain(it)
   if (again) {
-    if (e.reason === 'died' || e.reason === 'timeout') { it.not_before = Date.now() + RETRY_BACKOFF_MS * it.attempts; setTimeout(pump, RETRY_BACKOFF_MS * it.attempts + 20) }   // 002f backoff
+    if (e.reason === 'died' || e.reason === 'timeout') { it.not_before = Date.now() + RETRY_BACKOFF_MS * it.attempts; later(pump, RETRY_BACKOFF_MS * it.attempts + 20) }   // 002f backoff
     queueRun(it)
   }
   const itemExit = e.processExit ?? e.reason
@@ -5284,7 +5320,7 @@ function publishMenuOwner(tmux: string): void {
     catch (e) { D.log('warn', `lanes: menu owner file ${p}: ${e}`) }
   }
   write()
-  setInterval(write, 30_000).unref()
+  timers.add(setInterval(write, 30_000).unref())
   const drop = (): void => { try { if (readJson<any>(p, {})?.pid === process.pid) rmSync(p) } catch {} }
   process.once('exit', drop)
 }
@@ -5366,7 +5402,7 @@ async function wallDown(by: string): Promise<void> {
   if (!w) return
   delete S.wall; saveState()
   if (probeTimer) { clearTimeout(probeTimer); probeTimer = null }
-  setTimeout(pump, 20)
+  later(pump, 20)
   const waiting = [...queue.values()].filter(i => i.state === 'queued').length
   const text = `車道的模型恢復了（${stamp(w.since)} 起中斷，${TZ_LABEL}）。排隊的 ${waiting} 件車道事件現在開始處理。`
   logos('lane.wall_down', { since: w.since, probes: w.probes + 1, by, waiting })
@@ -5446,6 +5482,7 @@ function laneMayTake(it: QItem): boolean {
 
 const startingItems = new Set<string>()
 function pump(): void {
+  if (stopping) return
   const take = takingItems()
   if (!take && S.wall && Date.now() < S.wall.probe_at) return      // the wall is up: nothing runs until the next probe
   if (!take && S.wall && daemonWall()?.walled) return              // WO-141 follow-up: the daemon's usage wall is up: its keeper probes, no run is one
@@ -5454,7 +5491,7 @@ function pump(): void {
     .sort((a, b) => a.priority - b.priority || a.enqueued.localeCompare(b.enqueued))
   for (const it of waiting) {
     if (it.state !== 'queued' || startingItems.has(it.lane) || running.has(it.lane) || chatFetching.has(it.lane)) continue    // one process per lane; this event waits for it (WO-144: or for the block of its run)
-    if (it.not_before && Date.now() < it.not_before) { setTimeout(pump, it.not_before - Date.now() + 10); continue }   // 002f: the backoff after a death
+    if (it.not_before && Date.now() < it.not_before) { later(pump, it.not_before - Date.now() + 10); continue }   // 002f: the backoff after a death
     if (running.size + chatFetching.size + startingItems.size >= slots) {                    // WO-144: a run whose block is being fetched holds its slot
       D.log('info', `lanes: ${slots} slot(s) in use (cap ${MAX_RUNNING}${slots < MAX_RUNNING ? `, quota ${Math.round((quotaUsed() ?? 0) * 100)}%` : ''}) — ${it.ev.id} for ${it.lane} waits in queue`)
       break
@@ -6516,7 +6553,7 @@ function startRun(it: QItem, acquired = false): void {
       if (it.state === 'queued' && !sessionBusy(it)) {
         const received = receivedRun(it, given, gone, receiver)
         if (received) startRun(received, true)
-        else if (gone.size) setTimeout(pump, 0).unref()
+        else if (gone.size) later(pump, 0).unref()
       } else {
         const taken = refs.filter(ref => given.has(ref.onsen_item_id))
         if (!lane || lane.status === 'closed' || th?.stopped) receiver.report(taken, 'reassigned', { note: closedBeforeDelivery(it.lane) })
@@ -6553,7 +6590,7 @@ function startRun(it: QItem, acquired = false): void {
     if (acquired) itemReceiver?.report(refs, 'not_taken')
     D.log('error', `lanes: cannot prepare settings for ${lane.id}: ${e}`)
     it.not_before = Date.now() + RETRY_BACKOFF_MS
-    setTimeout(pump, RETRY_BACKOFF_MS + 20).unref()
+    later(pump, RETRY_BACKOFF_MS + 20).unref()
     return
   }
   if (it.keeperProbe) lane.keeper_clear_used = it.keeperProbe

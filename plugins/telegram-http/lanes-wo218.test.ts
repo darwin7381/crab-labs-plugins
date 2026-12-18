@@ -1,3 +1,4 @@
+import { expectNoLaneFiles } from './test-fixtures/lanes-shutdown.ts'
 import { afterAll, expect, test } from 'bun:test'
 import { copyFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -24,12 +25,14 @@ const L = await import('./lanes.ts?wo218') as typeof import('./lanes.ts')
 L.lanesInit({ role: 'tg', agent: 'adam', workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {},
   authOk: () => false, registryNames: () => ['codex', 'eve'], streamOpen: () => true, mainStatus: () => ({ state: 'idle', detail: {} }) })
 L.__setMainConnected('mcp-main')
-afterAll(() => {
-  inbox.stop(true)
+afterAll(async () => {
+  await L.stopLanes()
+  await inbox.stop(true)
   for (const [key, value] of Object.entries(saved)) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
+  expectNoLaneFiles(dir)
 })
 
 const state = L.__lanesState()

@@ -267,6 +267,11 @@ export class LaneHistory {
 }
 
 let current: LaneHistory | undefined
+export function closeLaneHistory(path: string) {
+  if (current?.path !== path) return
+  current.close()
+  current = undefined
+}
 export function laneHistory(dir: string, path = current?.dir === dir ? current.path : statePath(dir), reader = false): LaneHistory {
   if (current?.dir !== dir || current.path !== path || current.reader !== reader || current.invalid) {
     current?.close()

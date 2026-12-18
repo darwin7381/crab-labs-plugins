@@ -1,3 +1,4 @@
+import { expectNoLaneFiles } from './test-fixtures/lanes-shutdown.ts'
 import { stateChanges } from './lanes-retention.ts'
 // WO-164 phase 1, Chiron's acceptance 2: a mail on a thread the main owns. The wake row's target is the main, batched (main_after_step:batch): it is queued for
 // the main, rides the next delivery and never wakes the main alone; after LANES_DEFER_MAX_WAIT_S it leads one delivery itself (one wake for the batch).
@@ -7,6 +8,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
+const saved = Object.fromEntries(['LANES_DIR', 'LANES_INBOX_PORT', 'LANES_WAKE_DECIDE'].map(k => [k, process.env[k]]))
 const AGENT = 'wo164b'
 process.env.LANES_WAKE_DECIDE = `someone-else,${AGENT}`
 const inboxSrv = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
@@ -24,7 +26,15 @@ const member = 'idle'
 L.lanesInit({ role: 'tg', agent: AGENT, workspaceDir: dir, transcriptDir: dir, httpPort: 0, log: () => {}, authOk: () => false, notifySession: async () => true, streamOpen: () => true,
   registryNames: () => ['chiron', 'eve'], sendBot: async () => 1, joeyChatId: () => '1828', mainStatus: () => ({ state: member, detail: {} }) } as any)
 L.__setMainConnected('mcp-main')
-afterAll(() => { inboxSrv.stop(true); delete process.env.LANES_INBOX_PORT; delete process.env.LANES_WAKE_DECIDE })
+afterAll(async () => {
+  await L.stopLanes()
+  await inboxSrv.stop(true)
+  for (const [key, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  expectNoLaneFiles(dir)
+})
 const routing = (): any[] => { try { return readFileSync(join(dir, 'routing.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
 const rowOf = (id: string) => routing().filter(r => r.event === id).at(-1)
 const items = (id: string) => L.__main().items((r: any) => r.event === id)

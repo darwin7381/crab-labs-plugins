@@ -273,6 +273,29 @@ export function createMain(E: MainEnv) {
   let finalStops = 0
   let localResumeInFlight: CutTurn | undefined
   let pumpPending = false
+  let stopped = false
+  let active = 0
+  const drains: (() => void)[] = []
+  // Calling pump while it is offering returns immediately. Shutdown needs
+  // the original pass (including an awaited inbox lookup or offer) to exit.
+  function stop(): Promise<void> {
+    stopped = true
+    pumpPending = false
+    if (timer) clearTimeout(timer)
+    return active ? new Promise(resolve => drains.push(resolve)) : Promise.resolve()
+  }
+  async function track(pass: () => Promise<void>) {
+    if (stopped) return
+    active++
+    try { await pass() }
+    catch (e) {
+      // Fatal storage errors have already disabled this Journal and queued
+      // the router's alert. Don't reject a fire-and-forget pump as well.
+      if (!J().failed) throw e
+    } finally {
+      if (!--active) for (const drained of drains.splice(0)) drained()
+    }
+  }
   let seq = 0
   let restoredThrough = 0
   let nextTaskScan = 0
@@ -506,6 +529,7 @@ export function createMain(E: MainEnv) {
     return Math.min(waitLimit(r.attention), deadlineWindowStart(deadline), r.wake_at ?? Infinity)
   }
   function armCountdown(row?: Row): void {
+    if (stopped) return
     if (timer) clearTimeout(timer)
     alarm = row
     if (!row) return
@@ -754,7 +778,10 @@ export function createMain(E: MainEnv) {
   }
 
   /** the gen is idle and has nothing offered: offer it the oldest owed item, with the information riding on it */
-  async function pump(wake?: 'person' | 'own' | 'resume-ready' | 'wall-clear' | 'interruption'): Promise<void> {
+  function pump(wake?: 'person' | 'own' | 'resume-ready' | 'wall-clear' | 'interruption'): Promise<void> {
+    return track(() => pumpPass(wake))
+  }
+  async function pumpPass(wake: Parameters<typeof pump>[0]) {
     if (!E) return
     syncResumes()
     if (offering) {
@@ -771,8 +798,8 @@ export function createMain(E: MainEnv) {
         if (receiver && takingItems() && !receiver.claims.blocked()) {
           for (const r of J().rows('msg', r => r.resume_claim && !r.resume_claim.waiting, 'resume')) await restoreResumeClaim(receiver, r)
         }
-        await offerNext()
-      } while (pumpPending)
+        if (!stopped) await offerNext()
+      } while (!stopped && pumpPending)
     } finally { offering = false }
   }
   /** A late did is proof of delivery even while the previous claim's release is ahead of us in the spool. */
@@ -892,6 +919,7 @@ export function createMain(E: MainEnv) {
     const session = g.session_id
     const version = deliveryVersion(g)
     const stillReady = () => {
+      if (stopped) return false
       const fresh = wallDelivery(g)
       return currentGen() === g && deliveryVersion(g) === version && fresh.active === wall.active && fresh.person === wall.person
         && fresh.probe === probe && mayOffer()
@@ -937,7 +965,7 @@ export function createMain(E: MainEnv) {
       // A hand-back belongs to the take connector's main stream, including queued rows
       // from an older journal. Keep via as the message source when rendering a hook delivery.
       const via: Via = handback(it) ? 'tg' : it.via
-      if (E.clearQuiet?.()) return
+      if (stopped || E.clearQuiet?.()) return
       if (it.state !== 'queued' || down.has(via)) continue
       // Interrupted and batched items ride the lead, along with every refusal released by this clear.
       const peers = callSenders(it.onsen_items ?? [])
@@ -980,7 +1008,7 @@ export function createMain(E: MainEnv) {
           group = [it, ...taken]
         } else group = await receiveRows(group, false, ready)
       }
-      if (!group.includes(it) || (it.task_checks && !eligible(it))) {
+      if (stopped || !group.includes(it) || (it.task_checks && !eligible(it))) {
         handBack(group)                                                     // 1.59.40 (Epeius #203032)
         continue
       }
@@ -2098,7 +2126,10 @@ export function createMain(E: MainEnv) {
     recordUndelivered({ undelivered_notice: null })
     tellJoey(text, 'main-undelivered')
   }
-  async function tick(now = Date.now()): Promise<void> {
+  function tick(now = Date.now()): Promise<void> {
+    return track(() => tickPass(now))
+  }
+  async function tickPass(now: number) {
     if (!E) return
     const previous = currentGen()
     if (previous && !E.pidAlive(Number(previous.pid))) endGen(previous, pendingEnd.get(previous.id) ?? 'killed')
@@ -2230,7 +2261,7 @@ export function createMain(E: MainEnv) {
    *  prompt hook determines whether the turn is new. A take member gets it too (its held Items keep their claims until a distinct prompt);
    *  Onsen tells Joey for a take member (tellJoey). */
   async function interruptWake(g: Row | null, now: number, held: boolean): Promise<void> {
-    if (!E.clearQuiet?.() && g?.state === 'idle' && g.interrupted_prompt && !held && canTake(g, now) && !offering && !g.interrupt_wake
+    if (!stopped && !E.clearQuiet?.() && g?.state === 'idle' && g.interrupted_prompt && !held && canTake(g, now) && !offering && !g.interrupt_wake
         && now - Math.max(g.interrupted_at, takeSince?.at ?? 0) > MAIN_STUCK_MS
         && !items(r => r.gen === g.id && r.state === 'offered').length) {
       checkTranscript()
@@ -2286,7 +2317,7 @@ export function createMain(E: MainEnv) {
       J().write('msg', r.id, 'queued', { reason: 'offer_untaken', gen: null, prompt_id: null, resume_input_gen: null, missed_state: handback(r) ? null : deliveryNow(), missed_gen: g?.id })
     }
   }
-  return { countdown, endCountdown, finishReview, handoffWakes, waitingForBatch, offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, supplyPrivateNotice, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, checkTranscript, turnWork, turnStart, openTool,
+  return { stop, countdown, endCountdown, finishReview, handoffWakes, waitingForBatch, offerMissed, unboundOutcome, itemWriteSettled: resumes.settled.bind(resumes), routeResume, wallDelivery, initMain, currentGen, mainPid, mainPhase, mainUp, mainSession, markEnd, holdOffers, supplyPrivateNotice, enqueue, pump, renderPulled, mainEvent, streamOpened, tick, registryChanged, statusIdle, checkTranscript, turnWork, turnStart, openTool,
     replaceQueued, mainCanTake, deliveryNow, statusChanged,
     // Include all pending messages plus the newest 128 completed by creation
     // order. Supply an indexed selection to inspect older deliveries.

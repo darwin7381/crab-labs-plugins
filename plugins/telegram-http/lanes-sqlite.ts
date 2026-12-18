@@ -35,6 +35,15 @@ function sqliteError(db: Database, error: unknown): never {
 // and sqlite3_step, including errors raised only after yielding several rows.
 // Keep this local to state.db. Other SQLite databases retain their own policy.
 export function observeState(db: Database) {
+  // Bun 1.3.11 only finalizes cached queries at close. Its default 20
+  // entries are exhausted during a normal offer. Keep the fixed SQL set
+  // cached on this connection only, restoring the global limit synchronously.
+  const query = db.query.bind(db)
+  db.query = ((sql: string) => {
+    const limit = Database.MAX_QUERY_CACHE_SIZE
+    Database.MAX_QUERY_CACHE_SIZE = Math.max(limit, 128)
+    try { return query(sql) } finally { Database.MAX_QUERY_CACHE_SIZE = limit }
+  }) as Database['query']
   const exec = db.exec.bind(db)
   db.exec = db.run = (...args) => {
     try { return exec(...args) } catch (e) { sqliteError(db, e) }

@@ -1,7 +1,8 @@
+import { expectNoLaneFiles } from './test-fixtures/lanes-shutdown.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Journal } from './lanes-state.ts'
@@ -176,8 +177,7 @@ for (const method of ['get', 'iterate'] as const) test('moved inode disables the
   } finally {
     Database.prototype.prepare = original
     reader.close()
-    if (L.stopLanes) await L.stopLanes()
-    else journal.close()
+    await L.stopLanes()
   }
 })
 
@@ -195,7 +195,7 @@ test('shutdown waits for an in-flight digest, cancels queued pumps and closes ev
     expect(reads).toBe(1)
     void L.__main().pump('own')
     let stopped = false
-    const done = (L.stopLanes?.() ?? Promise.resolve(journal.close())).then(() => { stopped = true })
+    const done = L.stopLanes().then(() => { stopped = true })
     await Promise.resolve()
     expect(stopped).toBe(false)
     gate.resolve(null)
@@ -205,16 +205,10 @@ test('shutdown waits for an in-flight digest, cancels queued pumps and closes ev
     await L.__main().tick()
     expect(reads).toBe(1)
     expect(offers).toBeEmpty()
-    if (process.platform === 'linux') {
-      const open = readdirSync('/proc/self/fd').some(n => {
-        try { return readlinkSync('/proc/self/fd/' + n).startsWith(root + '/') } catch { return false }
-      })
-      expect(open).toBe(false)
-    }
+    expectNoLaneFiles(root)
   } finally {
     gate.resolve(null)
-    if (L.stopLanes) await L.stopLanes()
-    else { await Bun.sleep(10); journal.close() }
+    await L.stopLanes()
   }
 })
 
