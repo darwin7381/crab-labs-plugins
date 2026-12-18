@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import type { InboxItem } from './onsen-items.ts'
+import { peerPreviewCaps, peerReference } from './lanes-digest.ts'
 import { readLedger } from './lanes-history.ts'
 import { SentRoutes } from './onsen-routes.ts'
 import { stateChanges } from './lanes-retention.ts'
@@ -25,12 +26,8 @@ const PAGE = 60_000
 const digits = (v: unknown): string | null => (typeof v === 'string' || Number.isSafeInteger(v)) && /^[1-9]\d{0,17}$/.test(String(v)) ? String(v) : null
 
 function reference(id: unknown): Ref | null {
-  if (typeof id !== 'string') { const number = digits(id); return number ? { number } : null }
-  const s = id.trim()
-  if (/^ho-[\w-]{1,100}$/.test(s)) return { number: s, line: 'handoff' }
-  const m = /^(?:(mesh[ -]|mail-|#|btcc_msg_id[\s:=]+))?([1-9]\d{0,17})$/i.exec(s)
-  if (!m) return null
-  return { number: m[2]!, line: !m[1] ? undefined : /^(?:mail-|#)$/i.test(m[1]) ? 'mail' : 'call' }
+  if (typeof id === 'string' && /^ho-[\w-]{1,100}$/.test(id.trim())) return { number:id.trim(), line:'handoff' }
+  return peerReference(id)
 }
 
 function show(m: Message, part: number, arg: unknown): string {
@@ -74,7 +71,9 @@ export class MessageTool {
   // The old outbound ledger preserves 200/300 characters and the inbox drops acknowledged items.
   // Keep an addressed copy at the point where the daemon still has the original body.
   remember(line: 'call' | 'mail', id: unknown, from: unknown, to: unknown, text: unknown, at?: string, clock?: MailClock): void {
-    const number = digits(id)
+    const ref = peerReference(id)
+    if (!ref || ref.line && ref.line !== line) return
+    const number = ref.number
     if (!number || typeof from !== 'string' || !from || typeof to !== 'string' || !to || typeof text !== 'string' ||
         (from !== this.agent && to !== this.agent)) return
     try {
@@ -184,8 +183,11 @@ export class MessageTool {
       if (ref.line && hits.get(ref.line) || hits.size === 2) break
       if (r.kind !== 'action' || r.refs?.delivered === false || reference(r.refs?.btcc_msg_id)?.number !== ref.number) continue
       const m = /^(send_to_agent\((?:mail|call)\)|mailbox_reply|reply_agent\((?:mail|call)\)) → ([^：（\s]+)(?:（hop \d+）)?：([\s\S]*)$/.exec(r.text)
-      if (m) add({ number: r.refs.btcc_msg_id, line: r.refs.line, from: this.agent, to: m[2], at: r.ts, text: m[3] },
-        m[3]!.length >= (m[1]!.startsWith('reply_agent') ? 200 : 300))
+      if (!m) continue
+      // mailbox_reply is written by both main (mail) and workers (priority call).
+      const writer = m[1]!.startsWith('reply_agent') || (m[1] === 'mailbox_reply' && r.lane !== 'main') ? 'lane' : 'main'
+      add({ number: r.refs.btcc_msg_id, line: r.refs.line, from: this.agent, to: m[2], at: r.ts, text: m[3] },
+        m[3]!.length >= peerPreviewCaps[writer])
     }
     return hits
   }

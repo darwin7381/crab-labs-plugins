@@ -68,8 +68,17 @@ export function messageArg(id: string): string {
   return call && Number.isSafeInteger(Number(call[1])) ? call[1]! : JSON.stringify(id)
 }
 const fullMarker = (id: string) => `…（全文：message(${messageArg(id)})）`
-export function peerPreview(text: string, max: number, id: unknown, line: string): string {
-  const n = String(id ?? '').replace(/^mail-/, '')
+// State, the ledger index, raw JSONL and message() use the same numeric key.
+// A prefix also constrains which line may supply the body.
+export function peerReference(id: unknown): {number:string; line?:'call'|'mail'} | null {
+  if (typeof id !== 'string' && !Number.isSafeInteger(id)) return null
+  const m = /^(?:(mesh[ -]|mail-|#|btcc_msg_id[\s:=]+))?([1-9]\d{0,17})$/i.exec(String(id).trim())
+  return m ? { number:m[2]!, line:!m[1] ? undefined : /^(?:mail-|#)$/i.test(m[1]) ? 'mail' : 'call' } : null
+}
+export const peerPreviewCaps = { lane:200, main:300 } as const
+export function peerPreview(text: string, writer: keyof typeof peerPreviewCaps, id: unknown, line: string): string {
+  const max = peerPreviewCaps[writer]
+  const n = peerReference(id)?.number ?? ''
   const ref = /^[1-9]\d{0,17}$/.test(n) && (line === 'call' || line === 'mail') ? (line === 'mail' ? 'mail-' + n : n) : null
   return text.slice(0, max) + (text.length > max && ref ? fullMarker(ref) : '')
 }

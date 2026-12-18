@@ -8702,7 +8702,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
       }
       const ok = r?.delivered === true
       if (v) events.result(tok.evId, v.ob?.id, ok, { ref: r?.msgId ?? null, why: r ? 'not delivered to the peer\'s inbox' : 'the inbox daemon did not answer' })   // PL2: met on the delivery result
-      ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${peerPreview(text, 200, r?.msgId, f.line)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
+      ledger({ lane: lane.id, thread: lane.thread, event: tok.evId, kind: 'action', text: `reply_agent(${f.line}) → ${to}${call ? `（hop ${hop}${ok ? '' : '，沒送出'}）` : ok ? '' : '（沒送出）'}：${peerPreview(text, 'lane', r?.msgId, f.line)}`, refs: { btcc_msg_id: r?.msgId ?? null, delivered: ok, line: f.line } })   // WO-177: an attempt that did not go through says so
       const cardReply = a.reply_to ?? suppliedReply
       if (ok && tok.decision?.item === 'card' && tok.decision.from?.toLowerCase() === to && (!cardReply || String(cardReply) === String(tok.decision.mail_id)))
         meetMailAnswer(tok.decision.mail_id, to, 'reply_agent', String(r?.msgId ?? tok.decision.mail_id), false)
@@ -8790,7 +8790,7 @@ export async function callLaneTool(tok: RunTok, name: string, a: any): Promise<s
           rememberOutbound(sent.msgId, sent.callId, { owner: lane.id, thread, peer: to, awaiting: false, no_reply })
           saveState()
         }
-        ledger({ lane: lane.id, thread, event: tok.evId, kind: 'action', text: `mailbox_reply → ${to}：${peerPreview(text, 200, sent?.msgId, 'call')}`,
+        ledger({ lane: lane.id, thread, event: tok.evId, kind: 'action', text: `mailbox_reply → ${to}：${peerPreview(text, 'lane', sent?.msgId, 'call')}`,
           refs: { mail: mailId, conversation, line: 'call', btcc_msg_id: sent?.msgId ?? null, delivered: ok, no_reply } })
         return r.text + '\n' + (ok ? sent.text : '呼叫未確認送達，回信已寄出，不要重寄。')
       }
@@ -11144,7 +11144,7 @@ export async function handleLanesHttp(u: URL, req: IncomingMessage, res: ServerR
         const where = peerThread(String(b.to), b.thread ?? null, b.reply_to ?? null)   // 002k (C1): before mainSentTo closes the promise this send answers; 002l (D4): the quoted message's conversation
         if (isCall && b.msgId != null && where.thread && !b.thread && where.from.startsWith('reply_to')) S.outbound[String(b.msgId)].thread = where.thread
         ledger({ lane: 'main', thread: b.thread ?? (where.from.startsWith('reply_to') ? where.thread : null), event: ref ? `main-send-${ref}` : undefined, kind: 'action',
-          text: `${tool} → ${String(b.to)}：${peerPreview(String(b.text), 300, b.msgId, b.line ?? 'call')}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
+          text: `${tool} → ${String(b.to)}：${peerPreview(String(b.text), 'main', b.msgId, b.line ?? 'call')}`, refs: { btcc_msg_id: b.msgId, line: isCall ? 'call' : String(b.line), ...(b.reply_to != null ? { reply_to: String(b.reply_to) } : {}) } })
         // File a new commitment on the request this send answered, falling back to the turn's first event.
         const turnEv = b.quote_only ? undefined : mainTurn()?.events[0]?.id
         const answered = mailReply

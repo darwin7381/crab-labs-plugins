@@ -10,6 +10,7 @@ import { snapshotLease, writerLease } from './lanes-snapshot.ts'
 import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, verifyFirstAppend, type Block } from './lanes-gzip.ts'
 import { archiveEvidence, evidenceSchema } from './lanes-call-evidence.ts'
 import { expire, history } from './lanes-retention.ts'
+import { peerReference } from './lanes-digest.ts'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
 import type { ItemWrite } from './onsen-item-writes.ts'
@@ -247,8 +248,8 @@ function connectState(path: string, readonly: boolean) {
 export function messageRefs(fields: Record<string, any>) {
   const refs = new Set<string>()
   const add = (v: unknown) => {
-    const match = /^(?:mesh[ -]|mail-|#|btcc_msg_id[\s:=]+)?([1-9]\d{0,17})$/i.exec(String(v).trim())
-    if (match) refs.add(match[1]!)
+    const ref = peerReference(v)
+    if (ref) refs.add(ref.number)
   }
   add(fields.notif?.params?.meta?.btcc_msg_id)
   if (fields.ev) {

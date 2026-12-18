@@ -5,7 +5,7 @@ import { stateHandle, statePath } from './lanes-store.ts'
 import { Database } from 'bun:sqlite'
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
 import { basename, join } from 'node:path'
-import { parseLedgerLine, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
+import { parseLedgerLine, peerReference, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
 import { journalFiles, journalLines, journalNames, type JournalName } from './journal-files.ts'
 
 
@@ -107,7 +107,7 @@ export class LaneHistory {
         : r.kind === 'commitment' && r.refs?.from === 'main-tool' ? r.refs.id : null
       this.db.query('INSERT INTO ledger(src,start,bytes,ms,lane,event,kind,record,settles,handoff,msg,promise) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(src, start, bytes, Number.isFinite(ms) ? ms : null, r.lane, key(r.event), r.kind, key(r.refs?.record),
-          key(r.refs?.settles), key(r.refs?.handoff), key(r.refs?.btcc_msg_id)?.replace(/^mesh-/, '') ?? null, typeof promise === 'string' ? promise : null)
+          key(r.refs?.settles), key(r.refs?.handoff), peerReference(r.refs?.btcc_msg_id)?.number ?? null, typeof promise === 'string' ? promise : null)
       return
     }
     let r
@@ -213,7 +213,8 @@ export class LaneHistory {
     return Array.from(this.rows(`SELECT ${location} FROM ledger WHERE event=? AND kind='receipt' ORDER BY id DESC LIMIT 1`, [event]))[0]
   }
   messages(id: string, handoff = false) {
-    const where = handoff ? "handoff=? AND kind='escalation'" : "msg=? AND kind='action'"
+    // Older indexes kept mail-N verbatim. Probe both keys without a rebuild.
+    const where = handoff ? "handoff=?1 AND kind='escalation'" : "msg IN (?1,'mail-'||?1) AND kind='action'"
     return this.rows(`SELECT ${location} FROM ledger WHERE ${where} ORDER BY id DESC`, [id])
   }
   promises() { return [...this.openPromises()] }
@@ -312,7 +313,7 @@ export function* readLedger(dir: string, path: string | undefined, id?: string, 
         if (!r) continue
         if (id !== undefined) {
           if (handoff ? r.kind === 'escalation' && r.refs?.handoff === id :
-            r.kind === 'action' && String(r.refs?.btcc_msg_id).replace(/^mesh-/,'') === id) hits.push(r)
+            r.kind === 'action' && peerReference(r.refs?.btcc_msg_id)?.number === id) hits.push(r)
         } else if (r.lane === 'main') {
           if (r.kind === 'commitment' && r.refs?.from === 'main-tool' && !seen.has(r.refs.id)) promises.set(r.refs.id,r)
           if (r.kind === 'action') promises.delete(r.refs?.commitment_done)

@@ -777,3 +777,39 @@ test('review5 8 a failing alert batch cannot starve local recovery of later quar
     expect(db.query('SELECT count(*) n FROM quarantined_items WHERE alerted=0').get()).toEqual({n:0})
   } finally { j.close() }
 })
+
+for (const mode of ['file','index','legacy']) test('review6 8 prefixed outbound mail conflicts with cached call, '+mode, async () => {
+  const {root,file} = fixture()
+  process.env.CHANNEL_INBOX_ONLY='0'
+  writeFileSync(join(root,'ledger.jsonl'),line({ts:at(1),kind:'action',lane:'main',
+    text:'send_to_agent(mail) → b：'+'字'.repeat(300)+'…（全文：message("mail-17")）',refs:{btcc_msg_id:'mail-17',line:'mail'}}))
+  if (mode!=='file') {
+    new LaneHistory(root,file).sync('ledger').close()
+    using db = openState(file)
+    if (mode==='legacy') db.exec("UPDATE ledger SET msg='mail-17'")
+    else expect(db.query('SELECT msg FROM ledger').get()).toEqual({msg:'17'})
+  }
+  const tool = new MessageTool('me',root,root,root)
+  tool.remember('call',17,'a','me','call-body')
+  expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
+  expect(await tool.call({id:'mesh 17'})).toEndWith('call-body')
+})
+
+for (const indexed of [false,true]) test('review6 9 mailbox_reply distinguishes lane and main previews, indexed='+indexed, async () => {
+  const {root,file} = fixture()
+  process.env.CHANNEL_INBOX_ONLY='0'
+  const action = (lane:string,n:number,body:string) => line({ts:at(1),kind:'action',lane,
+    text:'mailbox_reply → b：'+body,refs:{btcc_msg_id:n,line:lane==='main'?'mail':'call'}})
+  const cap = '字'.repeat(200)
+  writeFileSync(join(root,'ledger.jsonl'),action('worker',17,cap+'…（全文：message(17)）')+
+    action('worker',18,cap)+action('main',19,cap+'完整')+action('main',20,'字'.repeat(300)))
+  if (indexed) new LaneHistory(root,file).sync('ledger').close()
+  const tool = new MessageTool('me',root,root,root,async path=>{
+    const n = Number(path.split('/')[3])
+    return {status:200,json:{number:n,from:'me',to:'b',line:n>=19?'mail':'call',text:cap+'請先暫停'}}
+  })
+  expect(await tool.call({id:'mesh 17'})).toEndWith('請先暫停')
+  expect(await tool.call({id:'mesh 18'})).toEndWith('請先暫停')
+  expect(await tool.call({id:'mail-19'})).toEndWith('完整')
+  expect(await tool.call({id:'mail-20'})).toEndWith('請先暫停')
+})
