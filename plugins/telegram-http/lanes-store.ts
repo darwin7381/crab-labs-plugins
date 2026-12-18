@@ -819,7 +819,7 @@ function interruptedSnapshot(path:string) {
             || db.query("SELECT 1 FROM sqlite_sequence WHERE name='transitions' AND seq>0").get()
             || db.query('SELECT 1 FROM evidence_gaps LIMIT 1').get()
             || (db.query("SELECT 1 FROM sqlite_schema WHERE name='import_progress'").get()
-                && db.query('SELECT 1 FROM import_progress WHERE offset>0').get())) {
+                && db.query('SELECT 1 FROM import_progress LIMIT 1').get())) {
           if (snapshot) throw Error('multiple interrupted state migrations')
           snapshot = tmp
           continue
