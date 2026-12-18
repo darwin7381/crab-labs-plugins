@@ -20,7 +20,7 @@ function fixture() {
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true}) })
 
 async function disabled(root:string) {
-  const L = await import('./lanes.ts?recovery-'+root)
+  const L = await import('./lanes.ts?recovery-'+encodeURIComponent(root))
   const alerts:string[] = []
   L.lanesInit({role:'tg',agent:'test',stateDir:root,workspaceDir:root,transcriptDir:root,log:quiet,
     stateAlert:(m:string)=>alerts.push(m)} as any)
@@ -438,4 +438,26 @@ for (const failure of ['full','reader','commit']) test('review3 3 latch SQLite '
     expect(L.lanesStartup).toBe('failed')
     expect(alerts).toHaveLength(1)
   } finally { await L.stopLanes() }
+})
+
+test('review3 1 verified partial replay resumes at a committed byte boundary with no duplicate gap', () => {
+  const {file,src} = fixture()
+  writeFileSync(src,one.repeat(2000)+'bad\n'+one)
+  const p = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    const {LaneStore,stageImport} = await import('./lanes-store.ts')
+    const apply = LaneStore.prototype.apply
+    let n = 0
+    LaneStore.prototype.apply = function(line) {
+      if (++n === 2001) process.kill(process.pid,'SIGKILL')
+      return apply.call(this,line)
+    }
+    stageImport(process.argv[1],process.argv[2])
+  `,src,file],{cwd:import.meta.dir})
+  expect(p.signalCode).toBe('SIGKILL')
+  expect(()=>new Journal(file).load()).toThrow('interrupted')
+  appendFileSync(src,one)
+  expect(stageImport(src,file,quiet)).toEqual({count:2001,invalid:1})
+  expect(catchUpState(src,file,quiet)).toEqual({added:1,count:2002,invalid:1})
+  using db = openState(file,true)
+  expect(db.query('SELECT after_seq FROM evidence_gaps').all()).toEqual([{after_seq:2000}])
 })

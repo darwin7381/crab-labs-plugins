@@ -133,6 +133,8 @@ function connectState(path: string, readonly: boolean) {
       }).immediate()
     }
     if (official) {
+      if (db.query("SELECT 1 FROM sqlite_master WHERE name='import_progress'").get())
+        throw Error('incomplete replay cannot serve as state.db')
       if (db.query("SELECT 1 FROM migration WHERE identity LIKE '%:pending:%' LIMIT 1").get())
         throw Error('pending migration cannot serve as state.db')
       const marker = path+'.migrated'
@@ -291,11 +293,37 @@ export class LaneStore extends RowQueries {
       const st = fstatSync(fd,{bigint:true})
       const end = live ? completeEnd(fd,Number(st.size)) : Number(st.size)
       const mark = fingerprint(fd,st,end,live ? Number(st.size) : undefined)
-      const result = this.replay(fd,0,end)
-      verify(path,mark)
-      this.db.query('INSERT INTO migration VALUES(?,?)').run(resolve(path),mark)
-      return { ...result, mark }
+      this.db.transaction(() => {
+        this.db.exec('CREATE TABLE import_progress(source TEXT PRIMARY KEY, identity TEXT NOT NULL, offset INTEGER NOT NULL)')
+        this.db.query('INSERT INTO import_progress VALUES(?,?,0)').run(resolve(path),mark)
+      }).immediate()
+      return this.finishReplay(fd,path,mark,0,end)
     } finally { closeSync(fd) }
+  }
+
+  resumeReplay(path:string) {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='import_progress'").get())
+      throw Error('interrupted legacy replay has committed data but no source fingerprint. Preserve snapshot and reconcile manually.')
+    const saved = this.db.query<{identity:string;offset:number},[string]>(
+      'SELECT identity,offset FROM import_progress WHERE source=?').get(resolve(path))
+    if (!saved) throw Error('wrong interrupted state migration source')
+    const fd = openSync(path,'r')
+    try {
+      const {offset:end} = check(fd,saved.identity)
+      if (!Number.isSafeInteger(saved.offset) || saved.offset < 0 || saved.offset > end)
+        throw Error('invalid interrupted replay offset')
+      return this.finishReplay(fd,path,saved.identity,saved.offset,end)
+    } finally { closeSync(fd) }
+  }
+
+  private finishReplay(fd:number,path:string,mark:string,from:number,end:number) {
+    const result = this.replay(fd,from,end,true)
+    verify(path,mark)
+    this.db.transaction(() => {
+      this.db.query('INSERT INTO migration VALUES(?,?)').run(resolve(path),mark)
+      this.db.exec('DROP TABLE import_progress')
+    }).immediate()
+    return { ...result, mark }
   }
 
   catchUp(path: string) {
@@ -319,19 +347,22 @@ export class LaneStore extends RowQueries {
     }).immediate()
   }
 
-  private replay(fd: number, from: number, limit: number) {
+  private replay(fd: number, from: number, limit: number, staging = false) {
     const batch: Change[] = []
-    let bytes = from, invalid = 0, end = from
-    const flush = this.db.transaction(() => {
+    let bytes = from, end = from
+    // A gap, its preceding transitions and the byte cursor must commit
+    // together. A retry starts at the next line, including after SIGKILL.
+    const flush = this.db.transaction((gap?:{ts:string|null;invalid:boolean}) => {
       for (const line of batch) this.apply(line)
       batch.length = 0
+      if (gap) {
+        const gen = this.meta().last_main
+        const main = gen === null ? undefined : this.get('main',gen)
+        this.db.query('INSERT INTO evidence_gaps VALUES(?,?,?,?)').run(this.count(),gap.ts,gen,key(main?.prompt_id))
+        if (gap.invalid) this.db.exec('UPDATE meta SET invalid=invalid+1')
+      }
+      if (staging) this.db.query('UPDATE import_progress SET offset=?').run(end)
     })
-    const gap = (ts:string|null) => {
-      flush()
-      const gen = this.meta().last_main
-      const main = gen === null ? undefined : this.get('main',gen)
-      this.db.query('INSERT INTO evidence_gaps VALUES(?,?,?,?)').run(this.count(),ts,gen,key(main?.prompt_id))
-    }
     for (const { text, next, terminated } of journalLines(fd,from,limit,true)) {
       end = next
       if (!text) continue
@@ -339,22 +370,20 @@ export class LaneStore extends RowQueries {
       try { line = JSON.parse(text) } catch {
         // Keep the gap in commit order. Only trust the writer's complete
         // leading ISO timestamp, never fields guessed from a partial object.
-        gap(leadingTime(text))
-        invalid++
+        flush({ts:leadingTime(text),invalid:true})
         continue
       }
       if (typeof line?.rec !== 'string' || typeof line.id !== 'string') continue
       batch.push({ ...line, ts: line.ts ?? '', state: line.state ?? '' })
       // Legacy fold accepts a complete value without LF. Peer retry requires
       // the line boundary as well, just as the previous journal reader did.
-      if (!terminated) gap(key(line.ts))
+      if (!terminated) flush({ts:key(line.ts),invalid:false})
       if (batch.length >= 2000 || next - bytes >= 2 ** 20) {
         flush(); bytes = next
       }
     }
     if (end !== limit) throw Error('short read of state journal')
     flush()
-    this.db.query('UPDATE meta SET invalid=invalid+?').run(invalid)
     return { count: this.count(), invalid: this.meta().invalid }
   }
 }
@@ -703,8 +732,7 @@ export function stageImport(input: string, output: string, log = console.warn, n
     requireAbsent(output+'.pending')
     requireFresh(output,input,snapshot)
     const result = runImport(snapshot,store=>{
-      const mark = migration(store.db,input)
-      if (!mark) throw Error('wrong interrupted state migration source')
+      const mark = migration(store.db,input) ?? store.resumeReplay(input).mark
       verify(input,mark)
       finishRetention(store,now)
       return {mark,count:store.count(),invalid:store.meta().invalid}
@@ -716,9 +744,8 @@ export function stageImport(input: string, output: string, log = console.warn, n
   return build(input,output,true,log,now)
 }
 
-// A crash can occur between recording the source cursor and checkpointing
-// the first archive. Discard only private builds with no committed cursor
-// or extra names for a publication that already completed.
+// Look for committed batches even on older snapshots without a cursor.
+// Only an unused shell or an extra link to a publication is disposable.
 function interruptedSnapshot(path:string) {
   const dir = dirname(path), prefix = basename(path)+'.import-'
   if (!existsSync(dir)) return
@@ -739,14 +766,18 @@ function interruptedSnapshot(path:string) {
       let db:Database|undefined
       try {
         db = connectState(tmp,true)
-        if (db.query('SELECT 1 FROM migration LIMIT 1').get()) {
+        if (db.query('SELECT 1 FROM migration LIMIT 1').get()
+            || db.query("SELECT 1 FROM sqlite_sequence WHERE name='transitions' AND seq>0").get()
+            || db.query('SELECT 1 FROM evidence_gaps LIMIT 1').get()) {
           if (snapshot) throw Error('multiple interrupted state migrations')
           snapshot = tmp
           continue
         }
       } catch (e) {
-        if (!(e instanceof UninitializedStore)) throw e
+        if (!(e instanceof UninitializedStore) || unsafeSidecars(tmp)) throw e
       } finally { db?.close(true) }
+    } else if (unsafeSidecars(tmp) || existsSync(archiveDir(tmp))) {
+      throw Error('missing interrupted state snapshot with SQLite or archive data')
     }
     removeSnapshot(tmp)
   }
