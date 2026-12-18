@@ -299,6 +299,9 @@ export class LaneStore extends RowQueries {
     if (finished || prev?.state === terminal[rec as Table]) this.project(row, finished,n)
     return { row, oldLane: prev?.lane, ordinal:n }
   }
+  writeGroup(lines:Change[]) {
+    return this.db.transaction(() => lines.map(line=>this.apply(line))).immediate()
+  }
   write(line: Change, pending?:ItemWrite[]) {
     return this.db.transaction(() => {
       const result = this.apply(line)

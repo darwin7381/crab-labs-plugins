@@ -140,12 +140,34 @@ export class Journal {
     } finally { this.flushing = false }
   }
 
-  write(rec: RecKind, id: string, state: string, fields: Record<string, unknown> = {}, pending?:ItemWrite[]): Row | null {
+  private change(rec:RecKind,id:string,state:string,fields:Record<string,unknown>):Change {
     if (this.reader) throw Error('read-only journal')
     const line: Change = { ts: new Date(this.clock()).toISOString(), rec, id, state }
     for (const [k,v] of Object.entries(fields)) if (v !== undefined && !(k in line)) line[k] = v
-    const store = this.open()
-    let { row, oldLane, ordinal } = store.write(line,pending)
+    return line
+  }
+
+  write(rec: RecKind, id: string, state: string, fields: Record<string, unknown> = {}, pending?:ItemWrite[]): Row | null {
+    const line = this.change(rec,id,state,fields)
+    const row = this.fold(line,this.open().write(line,pending))
+    this.notify(line,row)
+    return row
+  }
+
+  // A stream delivery can carry multiple items. No observer may see a
+  // partial group, and no active object may change before the outer COMMIT.
+  writeMessages(messages:{id:string;state:string;fields:Record<string,unknown>}[], defer=false) {
+    const lines = messages.map(({id,state,fields})=>this.change('msg',id,state,fields))
+    const saved = this.open().writeGroup(lines)
+    const rows = lines.map((line,i)=>this.fold(line,saved[i]!)!)
+    const publish = () => lines.forEach((line,i)=>this.notify(line,rows[i]!))
+    if (!defer) publish()
+    return publish
+  }
+
+  private fold(line:Change, result:ReturnType<LaneStore['write']>) {
+    const {id} = line, rec = line.rec as RecKind
+    let { row, oldLane, ordinal } = result
     if (row && rec !== 'wake') {
       const tab = this.active[rec]
       const before = tab.get(id) ?? (rec === 'main' && this.lastMain?.id === id ? this.lastMain : undefined)
@@ -161,10 +183,13 @@ export class Journal {
       else tab.set(id,row)
       if (rec === 'msg' && row.version === 1) { this.messageCount++; this.lastMessage = ordinal }
       if (rec === 'main' && line.pid != null) this.lastMain = row
-      for (const o of this.observers) { try { o(row, line) } catch {} }
     }
-    for (const o of this.lineObservers) { try { o(line) } catch {} }
     return row
+  }
+
+  private notify(line:Change,row:Row|null) {
+    if (row) for (const o of this.observers) { try { o(row, line) } catch {} }
+    for (const o of this.lineObservers) { try { o(line) } catch {} }
   }
 
   get(rec: Table, id: string): Row | undefined {

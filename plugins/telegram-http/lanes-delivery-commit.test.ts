@@ -81,3 +81,39 @@ test('review3 6 reject offered before delivery and count exactly one wake on ret
     expect(boot.handoffWakes(0)).toHaveLength(1)
   } finally { boot.close() }
 })
+
+test('review3 5 a refused rider rolls back the entire binding before any receipt', async () => {
+  const {main,env,submit,gen,db,journal,notif} = fixture()
+  const calls:string[] = []
+  env.itemReceiver = ()=>({mode:{active:false},claims:{owns:()=>true},
+    bind:([ref]:any[])=>calls.push(ref.onsen_item_id)} as any)
+  for (const id of ['one','two']) journal.write('msg',id,'offered',{gen:gen.id,notif,kind:'peer',
+    onsen_items:[{kind:'message',onsen_item_id:id}]})
+  db.exec("CREATE TRIGGER reject BEFORE INSERT ON rows WHEN NEW.id='two' AND NEW.state='bound' BEGIN SELECT RAISE(ABORT,'reject'); END")
+  await expect(submit()).rejects.toThrow('reject')
+  expect(calls).toEqual([])
+  expect(main.turnWork(gen,'p').items).toHaveLength(0)
+  expect(journal.pending('msg').map(r=>r.state)).toEqual(['offered','offered'])
+  expect(db.query("SELECT count(*) n FROM rows WHERE state='bound'").get()).toEqual({n:0})
+})
+
+for (const changed of [false,true]) test('review3 5 crash after bound retries only the same claim, changed='+changed, async () => {
+  const {main,env,submit,gen,journal,notif,file} = fixture()
+  const calls:string[] = []
+  let lease='a', crash=true
+  env.itemReceiver = ()=>({mode:{active:false},claims:{owns:()=>true,inSession:()=>false,receipt:()=>lease},
+    bind:()=>{ if (crash) throw Error('crash'); calls.push(lease) }, report:()=>1} as any)
+  journal.write('msg','one','offered',{gen:gen.id,notif,kind:'peer',onsen_items:[{kind:'message',onsen_item_id:'i'}]})
+  await expect(submit()).rejects.toThrow('crash')
+  await main.stop()
+  journal.close()
+  crash=false
+  if (changed) lease='b'
+  const boot = new Journal(file)
+  boot.load()
+  const restarted = createMain({...env,journal:boot})
+  try {
+    restarted.initMain()
+    expect(calls).toEqual(changed?[]:['a'])
+  } finally { await restarted.stop(); boot.close() }
+})

@@ -347,6 +347,15 @@ export function createMain(E: MainEnv) {
     // Recover interrupted writes before migrating old receipts, including those the previous daemon retired.
     for (const batch of items(r => r.review_ids && r.state === 'queued')) groupMembers(batch)
     const receiver = E.itemReceiver?.()
+    // Complete a crash between the journal commit and Claims.bind before
+    // handling the previous daemon's cuts. Never bind a replacement lease.
+    if (receiver) {
+      for (const row of items(r=>r.state==='bound' && r.bound_claims)) {
+        if (row.onsen_items?.some((ref:ItemRef)=>!receiver.claims.inSession(ref.onsen_item_id)))
+          pendingBinds.add(row.id)
+      }
+      retryBindings(receiver)
+    }
     restoreCutReplies(boot, !!receiver)
     // Retire the old local offer before a fresh Core claim can enter the queue.
     if (receiver) for (const r of items(r => ['queued', 'offered', 'bound'].includes(r.state) && r.onsen_items?.length)) {
@@ -795,6 +804,10 @@ export function createMain(E: MainEnv) {
       do {
         pumpPending = false
         const receiver = E.itemReceiver?.()
+        if (receiver && pendingBinds.size) {
+          try { retryBindings(receiver) }
+          catch (e) { E.log('warn','lanes: pending claim binding failed: '+e); return }
+        }
         if (receiver && takingItems() && !receiver.claims.blocked()) {
           for (const r of J().scan('msg', 'resume')) await restoreResumeClaim(receiver, r)
         }
@@ -1139,6 +1152,35 @@ export function createMain(E: MainEnv) {
     }
     return line
   }
+  const pendingBinds = new Set<string>()
+  function retryBindings(receiver:ItemReceiver) {
+    for (const id of pendingBinds) {
+      const r = J().get('msg',id)
+      if (r?.state==='bound' && r.onsen_items) {
+        const refs = r.onsen_items.filter((ref:ItemRef,i:number) => !r.bound_claims ||
+          r.bound_claims[i] && receiver.claims.owns(ref.onsen_item_id,ref.onsen_version)
+          && receiver.claims.receipt?.(ref.onsen_item_id)===r.bound_claims[i])
+        if (refs.length) receiver.bind(refs,'main',r.prompt_id,r.bound_session,contentOf(r).slice(0,BODY_MAX))
+      }
+      pendingBinds.delete(id)
+    }
+  }
+  function bindGroup(rows:Row[],g:Row,prompt:string,extra:(r:Row)=>Record<string,unknown>) {
+    if (!rows.length) return
+    const receiver = E.itemReceiver?.(), at = new Date().toISOString()
+    J().writeMessages(rows.map(r=>{
+      const claims = receiver?.claims
+      const receipts = claims?.receipt && r.onsen_items?.map((ref:ItemRef)=>
+        claims.owns(ref.onsen_item_id,ref.onsen_version) ? claims.receipt!(ref.onsen_item_id) : null)
+      return {id:r.id,state:'bound',fields:{gen:g.id,prompt_id:prompt,bound_at:at,...extra(r),
+        ...(r.onsen_items && {bound_session:g.session_id,bound_claims:receipts ?? null})}}
+    }))
+    if (receiver) {
+      for (const r of rows) if (r.onsen_items) pendingBinds.add(r.id)
+      retryBindings(receiver)
+    }
+  }
+
   async function pull(g: Row, prompt: string, mb: DeliveryInfo | null = null, only?: Set<string>, closing = false): Promise<Row[]> {
     const wall = wallDelivery(g)
     if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
@@ -1162,10 +1204,7 @@ export function createMain(E: MainEnv) {
     carryResume(g, got, prompt)
     const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
     const all = dg ? [...got, dg] : got
-    const at = new Date().toISOString()                                                           // WO-201: bound_at, what "output after it" is measured from
-    for (const r of all) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, via_pull: true, bound_at: at,
-      ...(r.carried_resume ? { resume_told: prompt } : {}) })
-    for (const r of got) if (r.onsen_items) E.itemReceiver?.()?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
+    bindGroup(all,g,prompt,r=>({via_pull:true,...(r.carried_resume ? {resume_told:prompt} : {})}))
     for (const r of got) J().write('wake', r.id, 'wake', { reason: `pulled into the running turn ${prompt}` })
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
@@ -1612,12 +1651,10 @@ export function createMain(E: MainEnv) {
       const carried = turnWork(g, prompt)
       if (carried.carried) receiver?.claims.continueBackground(carried.items.flatMap(r => r.onsen_items ?? []), g.session_id, prompt)
     }
-    for (const r of accepted) if (r.onsen_items) receiver?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
-    const at = new Date().toISOString()
-    for (const r of accepted) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: at,
+    bindGroup(accepted,g,prompt,r=>({
       ...(countdown() && { interrupted_countdown: alarm!.id }),
       ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
-      ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) })
+      ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) }))
     for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
     if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; delivered(accepted.map(r => r.id)) }
   }
@@ -1660,6 +1697,10 @@ export function createMain(E: MainEnv) {
 
   /** /lanes/main-event: every hook event of the main. The reply is what the hook prints. */
   async function mainEvent(b: MainEvent): Promise<MainReply> {
+    if (pendingBinds.size) {
+      const receiver = E.itemReceiver?.()
+      if (receiver) retryBindings(receiver)
+    }
     takeEpoch++                                                             // 1.59.40: a handed-back row may be claimed again
     const pid = Number(b.pid) || 0
     const ev = String(b.event ?? '')
