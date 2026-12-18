@@ -181,3 +181,40 @@ test.skipIf(process.getuid?.()===0)('review5 4 existing 0444 state fails real he
     rmSync(root,{recursive:true,force:true})
   }
 },30000)
+
+test('review5 1 a foreign BEGIN IMMEDIATE reaches the live daemon healthz and alerts exactly once', async () => {
+  const root = mkdtempSync(join(tmpdir(),'foreign-writer-')), state = join(root,'tg')
+  const api = startBotApiMock({},{pollHoldMs:300})
+  let d:TgDaemon|undefined
+  try {
+    const preload = join(root,'attempt.ts'), signal = join(root,'write')
+    writeFileSync(preload,`
+      import {existsSync} from 'node:fs'
+      const timer = setInterval(async()=>{
+        if (!existsSync(${JSON.stringify(signal)})) return
+        clearInterval(timer)
+        const {__journal} = await import(${JSON.stringify(join(import.meta.dir,'lanes.ts'))})
+        for (let i=0;i<2;i++) try { __journal().write('msg','test','queued') } catch {}
+      },25)
+    `)
+    d = await startTgDaemon(api,root,123456,{TELEGRAM_STATE_DIR:state,ROAMER_MODE:'1',
+      SYSTEM_ALERT_FORWARD:'1',ONSEN_RECORD:'0',ONSEN_BASE:'http://127.0.0.1:1',TMPDIR:root},undefined,preload)
+    const health = async () => await (await fetch('http://127.0.0.1:'+d!.port+'/healthz',{signal:AbortSignal.timeout(3000)})).json() as any
+    expect((await health()).lanes_on).toBe(true)
+    const {Database} = await import('bun:sqlite')
+    using external = new Database(join(state,'lanes/state.db'),{readwrite:true,create:false})
+    external.exec('BEGIN IMMEDIATE')
+    writeFileSync(signal,'')
+    expect(await until(async()=>(await health()).lanes_state==='failed',4000)).toBe(true)
+    external.exec('ROLLBACK')
+    expect(await health()).toMatchObject({ok:true,lanes_on:false,lanes_state:'failed',polling:true})
+    const alerts = ()=>api.of('sendMessage').filter(c=>/lanes disabled.*external writer/i.test(String(c.body.text)))
+    expect(await until(()=>alerts().length>0,4000)).toBe(true)
+    expect(alerts()).toHaveLength(1)
+    expect(external.query("SELECT 1 FROM rows WHERE id='test'").get()).toBeNull()
+  } finally {
+    await d?.stop()
+    api.stop()
+    rmSync(root,{recursive:true,force:true})
+  }
+},30000)
