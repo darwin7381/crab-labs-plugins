@@ -1,7 +1,7 @@
 // The only writer is the tg daemon (or the importer before publication).
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { constants, Database } from 'bun:sqlite'
-import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
@@ -56,12 +56,17 @@ export function readerStatePath(dir = process.env.TELEGRAM_STATE_DIR ?? join(hom
 export const databasePath = (path: string) => path.replace(/\.jsonl$/, '.db')
 export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,session_id,prompt,thread,ms,run_ts,run_id'
 export function openState(path: string, readonly = false) {
-  if (!readonly) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    if (basename(path)==='state.db' && (!existsSync(path) || !statSync(path).size))
-      requireFresh(path,join(dirname(path),'state.jsonl'))
-    if (!existsSync(path)) closeSync(openSync(path, 'wx', 0o600))
-  }
+  const official = basename(path) === 'state.db'
+  const fresh = !readonly && !existsSync(path)
+  if (fresh) {
+    mkdirSync(dirname(path), {recursive:true,mode:0o700})
+    if (official) {
+      const input = join(dirname(path),'state.jsonl')
+      requireFresh(path,input)
+      if (existsSync(input)) throw Error('state.jsonl requires import before creating state.db')
+    }
+    closeSync(openSync(path,'wx',0o600))
+  } else if (!readonly && !statSync(path).size) throw Error('empty state.db replacement')
   // Apple's SQLite needs write access to open a WAL database without its
   // shared memory file. Only the writer above may create the main file.
   const db = new Database(path, { readwrite: true, create: false })
@@ -74,6 +79,8 @@ export function openState(path: string, readonly = false) {
     if (readonly) db.exec('PRAGMA query_only=ON')
     db.exec('PRAGMA busy_timeout=5000; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON')
     const version = () => (db.query('PRAGMA user_version').get() as any).user_version
+    // Never bootstrap a pre-existing SQLite file, even after VACUUM.
+    if (!fresh && !version()) throw Error('empty or unknown state.db schema')
     if (!readonly) {
       if ((db.query('PRAGMA journal_mode=WAL').get() as any).journal_mode !== 'wal') throw Error('state requires WAL')
       db.exec('PRAGMA synchronous=FULL')
@@ -85,6 +92,23 @@ export function openState(path: string, readonly = false) {
       }).immediate()
     }
     if (version() !== 1) throw Error('unsupported state schema')
+    if (!readonly && !db.query("SELECT 1 FROM sqlite_master WHERE name='state_identity'").get()) {
+      db.transaction(() => {
+        db.exec(`CREATE TABLE state_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL);
+          INSERT INTO state_identity VALUES(1,lower(hex(randomblob(16))))`)
+      }).immediate()
+    }
+    if (official) {
+      const marker = path+'.migrated'
+      const saved = existsSync(marker) ? readFileSync(marker,'utf8') : undefined
+      if (saved && saved !== databaseId(db)) throw Error('state.db does not match its installation marker')
+      if (!readonly && !saved) {
+        if ((saved === '' || readdirSync(dirname(path)).some(n=>n.startsWith('state.jsonl.imported'))) &&
+            !db.query('SELECT 1 FROM migration LIMIT 1').get())
+          throw Error('state.db missing migration record')
+        recordMigration(path,databaseId(db))
+      }
+    }
     if (!readonly && !db.query("SELECT 1 FROM pragma_table_info('meta') WHERE name='projection_version'").get()) {
       db.transaction(() => {
         db.exec(`ALTER TABLE meta ADD COLUMN projection_version INTEGER NOT NULL DEFAULT 0;
@@ -318,8 +342,26 @@ function migration(db: Database, path: string) {
 
 // The catalog goes away with a deleted database. Keep a separate sentinel
 // even when the operator moves the retained JSONL to backup storage.
-function recordMigration(path: string) {
-  if (!existsSync(path+'.migrated')) closeSync(openSync(path+'.migrated','wx',0o600))
+export function databaseId(db:Database) {
+  const id = db.query<{uuid:string},[]>('SELECT uuid FROM state_identity WHERE singleton=1').get()?.uuid
+  if (!id || !/^[a-f0-9]{32}$/.test(id)) throw Error('invalid state.db identity')
+  return id
+}
+function syncDir(dir:string) {
+  const fd = openSync(dir,'r')
+  try { fsyncSync(fd) } finally { closeSync(fd) }
+}
+function recordMigration(path:string, uuid:string) {
+  const marker = path+'.migrated'
+  if (existsSync(marker) && statSync(marker).size) {
+    if (readFileSync(marker,'utf8') !== uuid) throw Error('conflicting state.db installation marker')
+    return
+  }
+  const tmp = marker+'.tmp'
+  const fd = openSync(tmp,'w',0o600)
+  try { writeFileSync(fd,uuid); fsyncSync(fd) } finally { closeSync(fd) }
+  renameSync(tmp,marker)
+  syncDir(dirname(path))
 }
 
 // A persistent WAL can leave an empty log and a reusable shared-memory
@@ -335,7 +377,8 @@ export function requireFresh(path: string, source: string) {
   const dir = dirname(path)
   if (!existsSync(dir)) return
   if (existsSync(archiveDir(path)) || existsSync(path+'.migrated') || unsafeSidecars(path)
-      || !existsSync(source) && (existsSync(path+'.pending') || existsSync(path+'.pending.archive') || unsafeSidecars(path+'.pending'))
+      || existsSync(path+'.pending') || existsSync(path+'.pending.archive') || unsafeSidecars(path+'.pending')
+      || existsSync(path+'.migrated.tmp') || existsSync(path+'.publishing')
       || readdirSync(dir).some(f => f.startsWith(basename(source)+'.imported')))
     throw Error('missing state.db with migration, archive or SQLite files present. Restore the matching database and archive before restarting lanes.')
 }
@@ -344,7 +387,6 @@ export function requireFresh(path: string, source: string) {
 // original file identity before finishing the rename. Never replay either.
 export function finishImport(db: Database, input: string) {
   checkArchive(db)
-  if (db.query('SELECT 1 FROM migration LIMIT 1').get()) recordMigration(db.filename)
   if (!existsSync(input)) return
   const conflict = 'both state.db and state.jsonl exist. Preserve both, reconcile downgrade writes and re-import before restarting lanes.'
   const mark = migration(db,input)
@@ -393,7 +435,7 @@ function runImport<T>(path: string, run: (store: LaneStore) => T): T {
   try {
     const store = new LaneStore(path)
     try {
-      const result = run(store)
+      const result = { ...run(store), uuid:databaseId(store.db) }
       checkArchive(store.db)
       const {busy,log,checkpointed} = store.db.query<{busy:number; log:number; checkpointed:number},[]>(
         'PRAGMA wal_checkpoint(TRUNCATE)').get()!
@@ -406,7 +448,7 @@ function runImport<T>(path: string, run: (store: LaneStore) => T): T {
 
 // Publish only a closed, checkpointed database. Hard linking never clobbers
 // another import, and the daemon never opens a partially populated state.db.
-function publish(tmp: string, output: string, input: string, mark: string, live: boolean) {
+function publish(tmp: string, output: string, input: string, mark: string, live: boolean, uuid: string) {
   if (unsafeSidecars(tmp)) throw Error('incomplete import checkpoint after close')
   requireAbsent(output)
   verify(input,mark)
@@ -426,7 +468,7 @@ function publish(tmp: string, output: string, input: string, mark: string, live:
     try { fsyncSync(dir) } finally { closeSync(dir) }
   }
   linkSync(tmp,output)
-  if (!live) recordMigration(output)
+  if (!live) recordMigration(output,uuid)
   const fd = openSync(dirname(output),'r')
   try { fsyncSync(fd) } finally { closeSync(fd) }
   if (!live) {
@@ -490,6 +532,7 @@ function removeSnapshot(path: string) {
 function build(input: string, output: string, live: boolean, log: (message: string) => void, now: number, automatic = false) {
   const start = performance.now()
   requireAbsent(output)
+  if (!live) requireFresh(output,input)
   const target = live ? output+'.pending' : output
   if (live) requireAbsent(target)
   if (existsSync(archiveDir(target))) throw Error('archive already exists: '+archiveDir(target))
@@ -497,7 +540,7 @@ function build(input: string, output: string, live: boolean, log: (message: stri
   try {
     const result = automatic ? automaticSnapshot(input,tmp,now) : buildSnapshot(input,tmp,live,now)
     if (live) requireAbsent(output)
-    publish(tmp,target,input,result.mark,live)
+    publish(tmp,target,input,result.mark,live,result.uuid)
     const { count, invalid } = result
     log(`lanes: ${live ? 'staged' : 'imported'} ${count} transitions in ${Math.round(performance.now()-start)} ms, ${invalid} malformed JSON lines` +
       (live ? ' (pending; stop daemon and run catch-up)' : ' (source retained)'))
@@ -510,7 +553,7 @@ export function catchUpState(input: string, output: string, log = console.warn) 
   requireAbsent(output)
   if (!existsSync(pending)) throw Error('missing pending state database; run import first')
   const result = runImport(pending,store => store.catchUp(input))
-  publish(pending,output,input,result.mark,false)
+  publish(pending,output,input,result.mark,false,result.uuid)
   removeSnapshot(pending)
   const { added, count, invalid } = result
   log(`lanes: caught up ${added} transitions in ${Math.round(performance.now()-start)} ms, ${count} total, ${invalid} malformed JSON lines (source retained)`)

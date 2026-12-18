@@ -63,10 +63,7 @@ export class Journal {
       if (source !== this.path) clearInterruptedImports(this.path)
       if (source !== this.path && !existsSync(this.path)) {
         requireFresh(this.path,source)
-        const legacy = existsSync(source)
-        if (existsSync(this.path+'.pending'))
-          log('lanes: ignoring unpublished state.db.pending; importing full state.jsonl')
-        if (legacy) automaticImport(source,this.path,log)
+        if (existsSync(source)) automaticImport(source,this.path,log)
       }
       const store = new LaneStore(this.path)
       try {

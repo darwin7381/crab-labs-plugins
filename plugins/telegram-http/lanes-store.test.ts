@@ -297,8 +297,8 @@ assert json.loads(db.execute("SELECT fields FROM transitions WHERE seq=2").fetch
 
 test('an interrupted cutover finishes the rename only for the identical source', () => {
   const { file, input } = fixture()
-  writeFileSync(input,'{"ts":"2025-01-01","rec":"msg","id":"one","state":"done"}\n')
   const store = new LaneStore(file)
+  writeFileSync(input,'{"ts":"2025-01-01","rec":"msg","id":"one","state":"done"}\n')
   store.import(input)
   store.close()
   const first = new Journal(file)
@@ -402,25 +402,17 @@ test('a failed tail rolls back earlier batches; a committed tail can retry publi
   expect(catchUpState(input,file,quiet)).toEqual({added:0,count:2002,invalid:0})
 })
 
-test('boot ignores unpublished pending, logs why and imports the entire current journal if present', () => {
+test('a staged snapshot requires catch-up even with a valid journal', () => {
   for (const legacy of [true,false]) {
-    const {file,input,dir} = fixture()
+    const {file,input} = fixture()
     writeFileSync(input,first)
     stageImport(input,file,quiet)
     if (legacy) appendFileSync(input,first)
     else rmSync(input)
-    const j = new Journal(file), logs: string[] = []
-    if (!legacy) {
-      expect(()=>j.load()).toThrow('missing state.db')
-      expect(existsSync(file)).toBe(false)
-      continue
-    }
-    expect(j.load(false,dir,m => logs.push(m))).toBe(2)
-    expect(logs[0]).toContain('ignoring unpublished state.db.pending')
-    expect(logs[0]).toContain(legacy ? 'importing full state.jsonl' : 'no state.jsonl')
+    expect(()=>new Journal(file).load()).toThrow('missing state.db')
+    expect(existsSync(file)).toBe(false)
     expect(existsSync(file+'.pending')).toBe(true)
-    if (legacy) expect(j.get('msg','a')?.version).toBe(2)
-    j.close()
+    if (legacy) expect(catchUpState(input,file,quiet).count).toBe(2)
   }
 })
 
@@ -675,11 +667,9 @@ test('boot after a killed automatic import clears only abandoned import files, e
   expect(child.signalCode).toBe('SIGKILL')
   const names = () => readdirSync(dir).filter(n=>n.startsWith('state.db.import-'))
   expect(names().length).toBeGreaterThan(0)
-  writeFileSync(file+'.pending','untouched')
   const j = new Journal(file)
   expect(j.load(false,dir,quiet)).toBe(1)
   expect(names()).toEqual([])
-  expect(readFileSync(file+'.pending','utf8')).toBe('untouched')
   j.close()
 })
 
