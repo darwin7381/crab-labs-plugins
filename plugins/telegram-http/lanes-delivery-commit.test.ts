@@ -7,6 +7,7 @@ import { Journal } from './lanes-state.ts'
 import { openState } from './lanes-store.ts'
 import { Database } from 'bun:sqlite'
 import { Claims } from './onsen-claims.ts'
+import { ItemReceiver } from './onsen-receive.ts'
 
 const quiet = () => {}
 const sid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
@@ -292,4 +293,96 @@ test('review5 6 a rejected prompt receipt freezes even an offer already in fligh
     await L.stopLanes()
     rmSync(root,{recursive:true,force:true})
   }
+})
+
+for (const grouped of [false,true]) test('review5 2 preliminary Stop spool rejection cannot complete undelivered Items, grouped='+grouped, async () => {
+  const {root,main,env,journal:j,notif,submit} = fixture()
+  await submit()
+  const ids = grouped ? ['a','b'] : ['b']
+  const path = join(root,'claims.json'), reports:string[] = [], alerts:string[] = []
+  writeFileSync(path,JSON.stringify({claims:Object.fromEntries(ids.map(id=>[id,{claim_id:id,taken_at:new Date().toISOString()}]))}))
+  const claims = new Claims(path,{cfg:{agent:'me'},unreceiptedMainCalls:()=>[],hasItemReports:()=>false,
+    recordItemReport(line:any) {
+      reports.push(line.item_id+' '+line.body.outcome)
+      return line.item_id!=='b' || line.body.outcome!=='in_session'
+    }} as any,quiet,quiet)
+  const receiver = new ItemReceiver({active:true,canReceive:true} as any,claims,quiet)
+  receiver.receive = async ()=>({given:new Set(ids)} as any)
+  env.itemReceiver = ()=>receiver
+  j.onStateError(e=>alerts.push(String(e)))
+  j.write('msg','one','queued',{kind:'joey',via:'tg',notif,onsen_items:ids.map(id=>({kind:'message',onsen_item_id:id}))})
+  const hook = {event:'Stop',pid:123,prompt_id:'p',session_id:sid}
+  await expect(main.mainEvent(hook)).rejects.toThrow('spool')
+  await main.mainEvent({...hook,phase:'final'})
+  claims.statusRecord(sid,'idle',()=>0,0)
+  expect(reports).toEqual(ids.map(id=>id+' in_session'))
+  expect(claims['rows'].b?.turn).toBeUndefined()
+  expect(claims.inSession('b')).toBe(false)
+  expect(j.get('msg','one')?.state).toBe('queued')
+  expect(j.failed).toBe(grouped)
+  expect(alerts).toHaveLength(grouped?1:0)
+})
+
+for (const stop of [false,true]) test('review5 5 first hook after clear rolls back with '+(stop?'stop_held':'clear_first'), async ()=>{
+  const {main,journal:j,db,notif} = fixture()
+  const base = {pid:123,session_id:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',prompt_id:'p'}
+  await main.mainEvent({...base,event:'SessionStart',source:'clear'})
+  await main.mainEvent({...base,event:'UserPromptSubmit'})
+  expect(main.currentGen()?.clear_first).toBe(base.session_id)
+  j.write('msg','one','queued',{kind:'joey',via:'tg',notif})
+  const condition = stop ? "json_extract(NEW.fields,'$.stop_held')=1" : "json_type(NEW.fields,'$.clear_first')='null'"
+  db.exec(`CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN NEW.rec='main' AND ${condition} BEGIN SELECT RAISE(ABORT,'reject'); END`)
+  const hook = {...base,event:stop?'Stop':'PostToolUse',tool_name:'Read'}
+  await expect(main.mainEvent(hook)).rejects.toThrow('reject')
+  expect(j.get('msg','one')?.state).toBe('queued')
+  expect(main.currentGen()?.clear_first).toBe(base.session_id)
+  expect(db.query("SELECT count(*) n FROM transitions WHERE rec='wake' AND id='one'").get()).toEqual({n:0})
+  db.exec('DROP TRIGGER reject')
+  const key = stop ? 'block' : 'additionalContext'
+  expect((await main.mainEvent(hook))[key]).toContain('one')
+  expect((await main.mainEvent(hook))[key]).toBeUndefined()
+  await main.mainEvent({...base,event:'Stop',phase:'final'})
+  expect(j.get('msg','one')).toMatchObject({state:'done',received:'stop'})
+})
+
+test('review5 11 a Claims callback inside a pull cannot publish a rolled back savepoint', () => {
+  const {root,db,journal:j,gen,file} = fixture()
+  const {claims} = claimFixture(root)
+  j.write('msg','one','queued')
+  const version = gen.version, seen:string[] = []
+  j.observeLines(line=>seen.push(String(line.rec)+' '+db.inTransaction))
+  claims.onPeerClaimsChanged = ()=>{ j.write('main',gen.id,'in_turn',{peer_claims:[]}) }
+  const pull = ()=>j.writePull([{id:'one',fields:{gen:gen.id}}],()=>claims.bind('i','main','p',sid),['one'],'p')
+  db.exec("CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN NEW.rec='wake' BEGIN SELECT RAISE(ABORT,'reject'); END")
+  expect(pull).toThrow('reject')
+  using reader = openState(file,true)
+  expect(reader.query("SELECT version FROM rows WHERE rec='main'").get()).toEqual({version})
+  expect(gen.version).toBe(version)
+  expect(gen.peer_claims).toBeUndefined()
+  expect(seen).toEqual([])
+  db.exec('DROP TRIGGER reject')
+  j.writePull([{id:'one',fields:{gen:gen.id}}],claims.onPeerClaimsChanged,['one'],'p')
+  expect(seen).toEqual(['msg false','main false','wake false'])
+  expect(gen.version).toBe(version+1)
+})
+
+test('review5 11 outer rollback discards nested changes, callbacks and counters, including a caught savepoint', () => {
+  const {db,journal:j,gen} = fixture()
+  const seen:string[] = []
+  j.observeLines(l=>seen.push(l.id+' '+db.inTransaction))
+  const write = db.transaction(()=>{
+    j.write('msg','a','queued')
+    try { db.transaction(()=>{j.write('msg','discard','queued'); throw Error('inner')})() } catch {}
+    j.write('main',gen.id,'in_turn',{prompt_id:'p'})
+    expect(seen).toEqual([])
+    expect(j.messageCount).toBe(0)
+    expect(gen.state).toBe('idle')
+  })
+  expect(()=>db.transaction(()=>{write();throw Error('outer')}).immediate()).toThrow('outer')
+  expect(j.pending('msg')).toEqual([])
+  expect(seen).toEqual([])
+  write()
+  expect(seen).toEqual(['a false','123 false'])
+  expect(j.messageCount).toBe(1)
+  expect(gen.state).toBe('in_turn')
 })
