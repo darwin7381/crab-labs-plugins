@@ -755,3 +755,25 @@ test('review5 8 upgrade and retry a rejected quarantine alert without a pending 
   expect(await Bun.file(src).exists()).toBe(false)
   expect(await Bun.file(src+'.quarantined_items.jsonl').text()).toBe('existing')
 })
+
+test('review5 8 a failing alert batch cannot starve local recovery of later quarantines', async ()=>{
+  const {file} = fixture()
+  const j = new Journal(file)
+  try {
+    j.load()
+    j.write('event','last','open',{obligations:[{state:'open',self:{key:'last'}}]})
+    const db = j['store']!.db
+    const add = db.query("INSERT INTO quarantined_items(serial,event,payload,reason) VALUES(?,?,'X','invalid payload')")
+    for (let i=1;i<=33;i++) add.run(i,i===33?'last':'old')
+    const seen:string[] = []
+    j.onQuarantine = message=>{seen.push(message);throw Error('sink down')}
+    j.flushQuarantine()
+    expect(seen).toHaveLength(32)
+    j.flushQuarantine()
+    expect(j.get('event','last')?.obligations).toEqual([{state:'open',local_reminder:true}])
+    expect(db.query('SELECT count(*) n FROM quarantined_items WHERE alerted=0').get()).toEqual({n:33})
+    j.onQuarantine = quiet
+    for (let i=0;i<3;i++) j.flushQuarantine()
+    expect(db.query('SELECT count(*) n FROM quarantined_items WHERE alerted=0').get()).toEqual({n:0})
+  } finally { j.close() }
+})

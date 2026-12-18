@@ -546,3 +546,22 @@ test('review5 8 failed quarantine acknowledgement latches before any later state
     expect(reader.query('SELECT alerted FROM quarantined_items').get()).toEqual({alerted:0})
   } finally { await L.stopLanes() }
 })
+
+test('review5 1 a rejected ownership snapshot cannot be swallowed by a read-only observer', async ()=>{
+  const {L,journal:j,alerts} = await router()
+  try {
+    L.__setMainConnected('session')
+    const m = L.__main(), pid = process.pid
+    await m.mainEvent({event:'Stop',pid})
+    await m.mainEvent({event:'UserPromptSubmit',pid,prompt_id:'p'})
+    const g = m.currentGen()!
+    j.write('main',g.id,'in_turn',{peer_claims:[{event:'e',item:'i',call:'424',claim:'c'}]})
+    L.useItemReceiver({mode:{active:false},claims:{callsInTurn:()=>[]}} as any)
+    j['store']!.db.exec(`CREATE TRIGGER reject BEFORE INSERT ON transitions
+      WHEN json_extract(NEW.fields,'$.peer_claims')='[]' BEGIN SELECT RAISE(ABORT,'ownership rejected'); END`)
+    j.write('main',g.id,'idle',{prompt_id:null})
+    expect(j.failed).toBe(true)
+    expect(alerts).toHaveLength(1)
+    expect(()=>j.write('main',g.id,'in_turn',{prompt_id:'q'})).toThrow()
+  } finally { L.useItemReceiver(undefined); await L.stopLanes() }
+})
