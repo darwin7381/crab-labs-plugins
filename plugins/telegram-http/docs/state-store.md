@@ -1,6 +1,6 @@
 # 車道狀態資料庫 v1
 
-車道的即時狀態在 `<STATE_DIR>/lanes/state.db`。tg daemon 是唯一的寫入者。離線搬家期間由 importer 接手。
+車道的即時狀態在 `<STATE_DIR>/lanes/state.db`。上線後只有 tg daemon 寫入。切換前由 importer 建庫。
 [lanes-schema.sql](../lanes-schema.sql) 是建庫時直接執行的 SQL。Rust 可以用 `include_str!` 載入同一份 DDL，
 既有檔案直接開啟。欄位只用 SQLite 的 INTEGER、TEXT 和 NULL。任務的業務規則仍可參考
 [舊版 M1–M5 說明](state-journal.md)。
@@ -22,27 +22,45 @@
 
 ## 搬家
 
-先停止 tg 和舊版讀者。舊版會更新自己的索引，必須先讓它們關檔。下列命令在 `plugins/telegram-http` 執行。
-先把環境變數指向目標的兩個目錄，尤其是分開設定 STATE_DIR 與 LANES_DIR 的安裝。
+在 `plugins/telegram-http` 執行。先把 TELEGRAM_STATE_DIR 和 LANES_DIR 指向同一個安裝的狀態目錄和工作區車道目錄。
+預留原件、完整新庫與暫時 WAL 的空間。兩次命令都傳正式庫名。一次只跑一個搬家程序。
 
 ```sh
 export LANES_DIR="$WORKSPACE/.lanes"
-bun lanes-store.ts import "$TELEGRAM_STATE_DIR/lanes/state.jsonl" "$TELEGRAM_STATE_DIR/lanes/state.db"
+src="$TELEGRAM_STATE_DIR/lanes/state.jsonl"
+db="$TELEGRAM_STATE_DIR/lanes/state.db"
+
+# 舊版 tg 繼續寫入。等命令成功才停機。
+bun lanes-store.ts import "$src" "$db"
+
+# 停止舊版 tg 和會更新舊索引的讀者，確認已關檔。
+bun lanes-store.ts catch-up "$src" "$db"
+# 成功後啟動新版 tg。
 ```
 
-1. 已有目標或其 SQLite sidecar 時離線指令拒絕覆寫。預留原件、完整新庫與暫時 WAL 的磁碟空間。導入依原始檔案順序，
-   每 2,000 筆或約 1 MiB 提交一批到同目錄的私有暫存檔。使用相同寫入規則，沒有 observer 或外部動作。
-   來源的裝置、inode、長度、修改時間改變，或讀取不完整時中止。
-2. 匯入資料庫 checkpoint、關閉後，以不覆寫既有目標的 hard link 發布並同步目錄。發布前被殺時原件仍在，
-   未發布的 `state.db.import-*` 不會被當作狀態，重新執行即可。發布後改名為 `state.jsonl.imported`。
-   `migration(source,identity)` 記錄原始絕對路徑與 dev、ino、size、mtimeMs 以冒號相連的字串。
-   若在發布與改名之間中斷，下次開相同位置的庫只補同一來源的改名。保留同名備份並以 UUID 區分。
-3. 在來源目錄與 LANES_DIR 將 `journal-index.sqlite`、`journal-index.v2.sqlite`、`lanes-archive-index.sqlite`、
-   舊 `state.jsonl.peer.sqlite` 和各自的 -wal、-shm、-journal 改名加 .imported。沒有提供 LANES_DIR 時，
-   daemon 會在下一次啟動處理工作區的索引。原件與舊索引均保留。
-4. 開機已有 DB 就讀 DB。只有舊檔時自動做上述匯入，日誌記筆數、毫秒數和異常行數。兩者皆無才建立空庫。
-   空行忽略。不能解析或缺少字串 rec、id 的行保留在原件，計入 meta.invalid。可解析的未換行尾筆仍匯入，
-   同時計入異常。異常大於零時歷史 peer 查詢拒絕猜測所有權，應以原件檢查。完整匯入後不再開啟原件來查詢或啟動。
+1. **線上預搬**。來源必須只追加。`import` 打開來源，固定當時檔尾，只搬到該範圍內最後一個 LF。
+   每 2,000 筆或約 1 MiB 提交一批到同目錄私有暫存檔。checkpoint、關庫後才建立 `state.db.pending`。
+   不發布正式庫、不改名來源或舊索引。已存在正式庫、pending 或相應的 SQLite 附檔就拒絕覆寫。
+   `migration(source,identity)` 的 source 是來源絕對路徑。identity 格式為 `dev:ino:offset:pending:sha256`，
+   offset 是下一筆的 byte offset，摘要是緊鄰它之前最多 65,536 bytes 的 SHA-256 小寫十六進位。
+   起始檔尾有半行時另加 `:size:sha256`，保護當時檔尾的同長度視窗。半行留到補尾再讀。
+   這些檢查無法偵測視窗外的原地改寫。
+2. **停寫補尾**。`catch-up` 要求同一路徑、dev、ino，長度至少達到原始範圍且摘要相同。
+   不符時報錯，保留 pending 和來源，不會自動重搬。先確認哪份來源完整，再決定是否把舊 pending 及其附檔
+   另存後重新預搬。補尾只從 offset 讀到停寫後的檔尾，要求檔案保持不變。所有新增資料及最終標記
+   `dev:ino:size:mtimeNs:sha256` 一起提交。交易中斷可重跑，提交後到發布前中斷可對未變的來源重試發布。
+   使用相同的寫入規則，沒有 observer 或外部動作。Bun 1.3.11 搬家期間暫時提高 SQL 查詢快取上限，
+   讓關庫時能釋放全部語句，離開同步搬家程序時復原。
+3. **發布與留存**。checkpoint 並確認關庫成功後，用不覆寫的 hard link 發布 `state.db`，同步目錄，
+   再把來源改名為 `state.jsonl.imported`。若發布後中斷，下次開庫只補相同來源的改名，亦接受舊版
+   `dev:ino:size:mtimeMs` 標記。保留同名備份並以 UUID 區分。來源目錄與 LANES_DIR 中的
+   `journal-index.sqlite`、`journal-index.v2.sqlite`、`lanes-archive-index.sqlite`、`state.jsonl.peer.sqlite`
+   和各自的 -wal、-shm、-journal 改名加 .imported。沒有提供 LANES_DIR 時，daemon 在下一次啟動處理工作區的索引。
+4. **開機**。已有正式庫就讀正式庫。只有 pending 時會明確記錄忽略它，按原規則對現有 JSONL 做一次完整離線匯入，
+   沒有 JSONL 才建立空庫。不會接手或清除 pending。未發布的 `state.db.import-*` 也不會被使用。
+   自動匯入日誌記筆數、毫秒數和異常行數。空行忽略。不能解析或缺少字串 rec、id 的行保留在原件，
+   計入 meta.invalid。停寫後可解析的未換行尾筆仍匯入，同時計入異常。異常大於零時歷史 peer 查詢拒絕猜測所有權，
+   應以原件檢查。完整匯入後不再開啟原件來查詢或啟動。
 5. 舊版只認 JSONL。上線後直接降版會漏掉後來的寫入。若需降版，先停寫，從一個讀交易依 seq 匯出所有
    `change` 物件，包括歸檔，逐行寫入新 JSONL，核對筆數再切換。舊 .imported 只涵蓋切換前的範圍。
    `tools/lanes-unarchive.ts` 處理獨立的 LANES_DIR 舊格式，不能用來還原此資料庫。
