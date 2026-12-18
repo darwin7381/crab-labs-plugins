@@ -1,10 +1,11 @@
 import { stateChanges } from './lanes-retention.ts'
 import { connectorId } from './onsen-take.ts'
+import { ItemWrites } from './onsen-item-writes.ts'
 import { OnsenClient } from './onsen-client.ts'
 import { PeerResultHandoff } from './peer-results.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'crypto'
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -1205,14 +1206,20 @@ test('C5 active connector schedules its own keepwarm with the legacy local switc
     return { KEEPWARM_PROJECTS_DIR: root }
   })
   await waitFor(() => [...d.f.rows.values()].some(r => r.kind === 'keepwarm'))
-  const [row] = d.f.rows.values()
+  const row = [...d.f.rows.values()].find(r => r.kind === 'keepwarm')!
   expect(row).toMatchObject({ kind: 'keepwarm', from: 'adam', session_id: 'main', not_before: ts(1000 + 50 * 60_000), deadline: null })
-  // The server can expose the row before the connector acknowledges the POST. A crash in that gap legitimately replays the same key.
-  await waitFor(async () => (await (await fetch(d.base + '/healthz')).json()).onsen.pending_bytes === 0)
-  await d.restart()
-  await waitFor(() => d.f.calls.filter(c => c.query.get('kind') === 'keepwarm').length >= 2)
-  expect(d.f.calls.filter(c => c.body.kind === 'keepwarm')).toHaveLength(1)
-  expect(row!.state).toBe('waiting')
+  // Visibility on the server precedes the local receipt. Crash only after this exact POST is acknowledged.
+  const creates = () => d.f.calls.filter(c => c.method === 'POST' && c.body.kind === 'keepwarm')
+  const receipts = new ItemWrites(join(d.state, 'onsen/item-ids'), 'adam', async () => { throw Error('read receipts only') })
+  await waitFor(() => receipts.id(creates()[0]!.key!) === row.id)
+  expect((await (await fetch(d.base + '/healthz')).json()).onsen.pending_bytes).toBeGreaterThan(0)
+  // Capture the boundary with the old process dead. run() atomically replaces the state file in its finally.
+  const state = join(d.state, 'keepwarm-local.json')
+  let before = 0, inode = 0
+  await d.restart(() => { before = d.f.calls.length; inode = statSync(state).ino })
+  await waitFor(() => d.f.calls.slice(before).some(c => c.query.get('kind') === 'keepwarm') && statSync(state).ino !== inode)
+  expect(creates()).toHaveLength(1)
+  expect(row.state).toBe('waiting')
 })
 
 test('C5 converts a saved followup and delivers its self Item once to the original worker', async () => {
