@@ -1,3 +1,4 @@
+import { stateObject } from './lanes-sqlite.ts'
 import { schedulerAnswerOk } from './lanes-boundary.ts'
 import { owed, type Ob } from './lanes-events.ts'
 import type { Database } from 'bun:sqlite'
@@ -94,7 +95,7 @@ export type Saved = Pick<Row, 'rec'|'id'|'ts'|'state'|'created'|'n'|'version'> &
 export function decode(db: Database, hit: Saved): Row {
   if (hit.block != null) return archivedRow(db,hit,hit.block)
   const { rec, id, ts, state, created, n, version } = hit
-  const row = { rec, id, ts, state, created, n, version, ...JSON.parse(hit.fields) }
+  const row = { rec, id, ts, state, created, n, version, ...stateObject(db,hit.fields) }
   // Explicit legacy nulls shadow the physical order and creation columns.
   if (row.n === null) delete row.n
   if (row.created === null) delete row.created
@@ -193,7 +194,7 @@ export class RowQueries {
     if (selection === 'waiting' && rec === 'event') {
       // A closed event may still carry a live mailbox decision.
       const stmt = this.db.prepare<{body:string},[]>(waitingSQL)
-      try { for (const hit of stmt.iterate()) yield JSON.parse(hit.body) }
+      try { for (const hit of stmt.iterate()) yield stateObject(this.db,hit.body) }
       finally { stmt.finalize() }
       return
     }

@@ -1,3 +1,4 @@
+import { stateObject } from './lanes-sqlite.ts'
 // A retry must see ownership at submission, in commit order even after a clock
 // correction. All seeks share a read transaction, including during archival.
 import { existsSync } from 'node:fs'
@@ -36,7 +37,7 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
       const missing = new Set(fields[rec])
       using changes = db.prepare<Hit,[string,string,string]>(recordSQL)
       for (const {seq,state,fields:delta} of changes.iterate(at,rec,id)) {
-        const change = JSON.parse(delta)
+        const change = stateObject(db,delta)
         change.state = state
         for (const k of missing) if (Object.hasOwn(change,k)) {
           missing.delete(k)
@@ -64,7 +65,7 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
           (ts<=? OR (ts IS NULL AND (gen IS NULL OR (gen=? AND prompt IS ?) OR after_seq<?))) LIMIT 1`)
           .get(start,at,gen.id,main.prompt_id ?? null,boundary))
         throw Error('incomplete peer claim evidence for the submitting turn')
-      apply({...main, pid:JSON.parse(gen.fields).pid})
+      apply({...main, pid:stateObject(db,gen.fields).pid})
       if (main.state === 'in_turn') {
         if (!main.peer_claims) {
           // A message may have been rebound since this prompt. Read its

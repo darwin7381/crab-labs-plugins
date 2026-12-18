@@ -22,24 +22,57 @@ function notify(path:string, error:Error): never {
   throw error
 }
 export function stateFailure(db: Database, error: Error): never {
+  failed.add(db)
   notify(resolve(db.filename),error)
 }
 export function connectionFailed(db: Database) { return failed.has(db) }
 
+type SQLiteFault = { code?:string; errno?:number; message?:string }
+export function isBusy(error:unknown) {
+  const e = error as SQLiteFault
+  return ((e?.errno ?? 0) & 255) === 5 || /^SQLITE_BUSY(?:_|$)/.test(e?.code ?? '')
+}
+
+// Retry an entire synchronous operation after its statements and transaction
+// have unwound. Never retry a step inside a stale snapshot or replay a callback.
+export function retryBusy<T>(run:()=>T):T {
+  try { return run() }
+  catch (e) {
+    if (!isBusy(e)) throw e
+    return run()
+  }
+}
+
+function fatal(error:unknown) {
+  const e = error as SQLiteFault
+  // Bun may supply the extended number without the symbolic name.
+  return [10,11,13,14,26].includes((e?.errno ?? 0) & 255) || e?.errno === 1032 ||
+    /^SQLITE_(IOERR|CORRUPT|FULL|CANTOPEN|NOTADB|READONLY_DBMOVED)(_|$)/.test(e?.code ?? '') ||
+    /database disk image is malformed|malformed database schema/i.test(e?.message ?? '')
+}
+
+// Only decoded store columns are evidence of damage. A malformed query
+// argument or a bad payload in the independently recoverable outbox is not.
+export function stateObject(db:Database, data:string) {
+  try {
+    const value = JSON.parse(data)
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value
+  } catch {}
+  stateFailure(db, Error('malformed state JSON object'))
+}
+
 export function openObserved(path:string) {
   try { return new Database(path,{readwrite:true,create:false}) }
-  catch (e) { notify(resolve(path),e as Error) }
+  catch (e) { if (fatal(e)) notify(resolve(path),e as Error); throw e }
 }
 
 function sqliteError(db: Database, error: unknown): never {
-  const e = error as { code?: string; errno?: number }
+  if (!fatal(error)) throw error
+  const e = error as SQLiteFault
   const vnode = e?.code === 'SQLITE_IOERR_VNODE' || e?.errno === 6922
   const fault = vnode ? Object.assign(Error('SQLITE_IOERR_VNODE: state database changed under an open connection', { cause: error }),
     { code: 'SQLITE_IOERR_VNODE', errno: 6922 }) : error as Error
-  if (!failed.has(db)) {
-    failed.add(db)
-    if (vnode && !owners.has(resolve(db.filename))) console.error('lanes: ' + fault.message)
-  }
+  if (vnode && !failed.has(db) && !owners.has(resolve(db.filename))) console.error('lanes: ' + fault.message)
   stateFailure(db,fault)
 }
 

@@ -2,7 +2,7 @@
 import type { ItemWrite, ItemWriter } from './onsen-item-writes.ts'
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { checkState, onStateFailure } from './lanes-sqlite.ts'
+import { checkState, isBusy, onStateFailure, retryBusy } from './lanes-sqlite.ts'
 import { peerHistory } from './peer-history.ts'
 import { automaticImport, databasePath, finishImport, LaneStore, projectionVersion, recoverPublication, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
@@ -45,7 +45,9 @@ export class Journal {
     do {
       await Bun.sleep(5)
       if (this.store !== store) return
-    } while (!store.rebuildBatch())
+      try { if (store.rebuildBatch()) break }
+      catch (e) { if (!isBusy(e)) throw e }
+    } while (true)
     this.projectionsReady = undefined
   }
   mainTranscripts(pid: number, since: number) {
@@ -149,7 +151,8 @@ export class Journal {
 
   write(rec: RecKind, id: string, state: string, fields: Record<string, unknown> = {}, pending?:ItemWrite[]): Row | null {
     const line = this.change(rec,id,state,fields)
-    const row = this.fold(line,this.open().write(line,pending))
+    const store = this.open()
+    const row = this.fold(line,retryBusy(()=>store.write(line,pending)))
     this.notify(line,row)
     return row
   }

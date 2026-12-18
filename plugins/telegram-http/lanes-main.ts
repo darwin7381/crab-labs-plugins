@@ -25,6 +25,7 @@ import { alertKinds, callKinds, canWait, deadlineWindowStart, idleDelay, personO
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
 import type { Selection } from './lanes-queries.ts'
+import { isBusy, retryBusy } from './lanes-sqlite.ts'
 import type { Journal, Row } from './lanes-state.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'
@@ -63,6 +64,7 @@ import { ACCOUNT_WALL, ResumeItems, resumeNotification, resumeText, type CutTurn
 export function itemCanProbeWall(ref: ItemRef): boolean { return !ref.reason?.startsWith('usage_limit') }
 
 export type MainEnv = {
+  deliveryFailure?: (error:unknown)=>void
   takingItems?: () => boolean
   writeItem?: import('./onsen-item-writes.ts').ItemWriter
   writtenItemId?: (key: string) => string | undefined
@@ -291,7 +293,8 @@ export function createMain(E: MainEnv) {
     catch (e) {
       // Fatal storage errors have already disabled this Journal and queued
       // the router's alert. Don't reject a fire-and-forget pump as well.
-      if (!J().failed) throw e
+      if (isBusy(e)) E.log('warn','lanes: SQLite busy, retry on next tick')
+      else if (!stopped && !J().failed) throw e
     } finally {
       if (!--active) for (const drained of drains.splice(0)) drained()
     }
@@ -301,6 +304,15 @@ export function createMain(E: MainEnv) {
   let nextTaskScan = 0
 
   const J = (): Journal => E.journal
+  // After an external success, even a non-corrupting SQL rejection needs
+  // operator attention. Stop the router without poisoning healthy readers.
+  function recordDelivery(record:()=>void) {
+    try { record() }
+    catch (e) {
+      if (!J().failed && !isBusy(e)) E.deliveryFailure?.(e)
+      throw e
+    }
+  }
   // An Item receipt changes the journal version, but does not change the main's ability to accept an offer.
   const resumeWrites = new WeakMap<Row, number>()
   const deliveryVersion = (g: Row): number => g.version - (resumeWrites.get(g) ?? 0)
@@ -796,7 +808,9 @@ export function createMain(E: MainEnv) {
         pumpPending = false
         const receiver = E.itemReceiver?.()
         if (receiver && takingItems() && !receiver.claims.blocked()) {
-          for (const r of J().scan('msg', 'resume')) await restoreResumeClaim(receiver, r)
+          // Finish the indexed read before receive() lets LaneHistory commit.
+          const ready = retryBusy(()=>J().rows('msg', undefined, 'resume'))
+          for (const r of ready) await restoreResumeClaim(receiver, r)
         }
         if (!stopped) await offerNext()
       } while (!stopped && pumpPending)
@@ -1034,7 +1048,7 @@ export function createMain(E: MainEnv) {
       try { ok = await E.offer(notif, via, Number(g.pid)) } catch (e) { E.log('warn', `lanes: offer of ${it.id} failed: ${e}`) }
       finally { for (const id of ids) inFlight.delete(id) }
       // A Task reminder is fulfilled by one successful stream write, even if its gen ended during the write.
-      if (ok && it.task_checks) closeItem(it, { gen: g.id, prompt_id: null, reason: 'task_check_delivered' })
+      if (ok && it.task_checks) recordDelivery(()=>closeItem(it, { gen: g.id, prompt_id: null, reason: 'task_check_delivered' }))
       const now = currentGen()
       if (!now || now.id !== g.id) return
       if (!ok) {
@@ -1049,22 +1063,24 @@ export function createMain(E: MainEnv) {
         if (it.state === 'queued' && it.last_no_wake !== 'unreachable') { J().write('msg', it.id, 'queued', { last_no_wake: 'unreachable' }); J().write('wake', it.id, 'no_wake', { reason: `main gen ${g.id} has no open ${via} stream` }) }
         continue
       }
-      // Consume the keeper's clear only after a write. A failed lookup or a disconnected stream still owes this offer.
-      if (probe && now.state === 'walled' && deliveryVersion(now) === version) {
-        setMain(now, 'walled', clearFields)
-      }
-      // 002w: the offer is awaited, and the main can take it in meanwhile: its UserPromptSubmit names the item (did) and binds it. Only an item still
-      // queued becomes `offered`; writing `offered` over `bound` sent a taken item back to be offered again (stuck_unbound), a second delivery.
-      if (wake != null) wakeTimes = [...wakeTimes.filter(t => t > wake - 3600_000), wake]
-      for (const id of ids) {
-        const r = J().get('msg', id)!
-        const times = id === it.id && wake != null ? { handoff_wakes: [...(r.handoff_wakes ?? []), wake] } : undefined
-        if (r.state === 'queued') J().write('msg', id, 'offered', { gen: g.id, last_no_wake: null, person_wall_offer: wall.active && !probe || null, ...times })
-        else if (times) J().write('msg', id, r.state, times)
-      }
-      mentionsReached(dg)                                                                     // WO-181: in its session now: the mentions it carried are read
-      J().write('wake', it.id, 'wake', { reason: `main ${probe ? 'walled: its probe' : 'idle'} (gen ${g.id}); offered ${it.kind}${dg ? ' with the digest' : ''}${riders.length ? `, ${riders.length} item(s) riding` : ''}` })
-      for (const r of riders) J().write('wake', r.id, 'wake', { reason: `${r.reason}: rides the offer of ${it.id} (gen ${g.id})` })
+      recordDelivery(() => {
+        // Consume the keeper's clear only after a write. A failed lookup or a disconnected stream still owes this offer.
+        if (probe && now.state === 'walled' && deliveryVersion(now) === version) {
+          setMain(now, 'walled', clearFields)
+        }
+        // 002w: the offer is awaited, and the main can take it in meanwhile: its UserPromptSubmit names the item (did) and binds it. Only an item still
+        // queued becomes `offered`; writing `offered` over `bound` sent a taken item back to be offered again (stuck_unbound), a second delivery.
+        if (wake != null) wakeTimes = [...wakeTimes.filter(t => t > wake - 3600_000), wake]
+        for (const id of ids) {
+          const r = J().get('msg', id)!
+          const times = id === it.id && wake != null ? { handoff_wakes: [...(r.handoff_wakes ?? []), wake] } : undefined
+          if (r.state === 'queued') J().write('msg', id, 'offered', { gen: g.id, last_no_wake: null, person_wall_offer: wall.active && !probe || null, ...times })
+          else if (times) J().write('msg', id, r.state, times)
+        }
+        mentionsReached(dg)                                                                     // WO-181: in its session now: the mentions it carried are read
+        J().write('wake', it.id, 'wake', { reason: `main ${probe ? 'walled: its probe' : 'idle'} (gen ${g.id}); offered ${it.kind}${dg ? ' with the digest' : ''}${riders.length ? `, ${riders.length} item(s) riding` : ''}` })
+        for (const r of riders) J().write('wake', r.id, 'wake', { reason: `${r.reason}: rides the offer of ${it.id} (gen ${g.id})` })
+      })
       try { E.woke?.(J().get('msg', it.id)!, { gen: g.id, probe }) } catch (e) { E.log('warn', `lanes: woke hook: ${e}`) }
       finishFirst(session)
       delivered(ids)
@@ -1614,10 +1630,12 @@ export function createMain(E: MainEnv) {
     }
     for (const r of accepted) if (r.onsen_items) receiver?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
     const at = new Date().toISOString()
-    for (const r of accepted) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: at,
-      ...(countdown() && { interrupted_countdown: alarm!.id }),
-      ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
-      ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) })
+    recordDelivery(() => {
+      for (const r of accepted) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: at,
+        ...(countdown() && { interrupted_countdown: alarm!.id }),
+        ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
+        ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) })
+    })
     for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
     if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; delivered(accepted.map(r => r.id)) }
   }

@@ -29,6 +29,7 @@ import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-lau
 import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
 import { inViews, refusedLaneReceipt } from './lanes-queries.ts'
 import { readerStatePath } from './lanes-store.ts'
+import { isBusy } from './lanes-sqlite.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -351,7 +352,10 @@ let stopping: Promise<void> | undefined
 function scheduled(fn: () => void) {
   return () => {
     if (stopping) return
-    try { fn() } catch (e) { if (!journal?.failed) throw e }
+    try { fn() } catch (e) {
+      if (isBusy(e)) D.log('warn','lanes: SQLite busy during scheduled work')
+      else if (!journal?.failed) throw e
+    }
   }
 }
 function later(fn: () => void, ms: number) {
@@ -417,21 +421,29 @@ export function lanesInit(deps: LanesDeps): void {
     deps.log('error', message)
     try { deps.stateAlert?.(message) } catch { deps.log('error','lanes: system alert failed') }
   }
-  try {
-    const ready = startLanes(deps, failed)
-    if (ready) {
-      const owner = journal, enabled = LANES_ON
-      lanesStartup = 'rebuilding'
-      LANES_ON = false
+  const enabled = LANES_ON
+  function start(): void | Promise<void> {
+    let wait:Promise<void> | void
+    try {
+      wait = startLanes(deps, failed)
+      if (!wait) return
       deps.log('warn','lanes: rebuilding projections in background')
-      lanesReady = ready.then(() => {
-        if (stopping || owner !== journal) return
-        LANES_ON = enabled
-        lanesStartup = undefined
-        lanesInit(deps)
-      }).catch(failed)
+    } catch (e) {
+      if (!isBusy(e)) return failed(e)
+      deps.log('warn','lanes: state busy, retrying startup')
+      wait = Bun.sleep(250)
     }
-  } catch (e) { failed(e) }
+    const owner = journal
+    lanesStartup = 'rebuilding'
+    LANES_ON = false
+    return wait.then(() => {
+      if (stopping || owner !== journal) return
+      LANES_ON = enabled
+      lanesStartup = undefined
+      return start()
+    })
+  }
+  lanesReady = start()?.catch(failed)
 }
 
 function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promise<void> {
@@ -467,7 +479,7 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
       if (pendingWait(w) && !w.told_at) for (const r of journal.scan('msg', { reference: 'card:' + w.mail_id })) noteCardDigest(r)
     }
     journal.observe(noteCardDigest)
-    main = createMain(mainEnv())
+    main = createMain({ ...mainEnv(), deliveryFailure:failed })
     events = createEvents(journal, writeOpenHandoffs, {
       prepare: planPromises,
       writer: () => takingItems() ? itemWriter : undefined,

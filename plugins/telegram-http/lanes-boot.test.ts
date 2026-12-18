@@ -102,9 +102,16 @@ test('review3 3 a runtime reader failure reaches the real healthz and alerts onc
       const timer = setInterval(async()=>{
         if (!existsSync(${JSON.stringify(signal)})) return
         clearInterval(timer)
-        const {openState} = await import(${JSON.stringify(join(import.meta.dir,'lanes-store.ts'))})
-        using db = openState(${JSON.stringify(join(state,'lanes/state.db'))},true)
-        for (let i=0;i<2;i++) try { db.query("SELECT json('bad')").get() } catch {}
+        const {LaneStore} = await import(${JSON.stringify(join(import.meta.dir,'lanes-store.ts'))})
+        const file = ${JSON.stringify(join(state,'lanes/state.db'))}
+        const writer = new LaneStore(file)
+        writer.write({rec:'event',id:'bad',state:'closed',ts:new Date().toISOString()})
+        writer.db.exec("UPDATE rows SET fields='X' WHERE id='bad'")
+        writer.close()
+        const reader = new LaneStore(file,true)
+        try {
+          for (let i=0;i<2;i++) try { reader.get('event','bad') } catch {}
+        } finally { reader.close() }
       },25)
     `)
     d = await startTgDaemon(api,root,123456,{TELEGRAM_STATE_DIR:state,ROAMER_MODE:'1',
@@ -124,3 +131,30 @@ test('review3 3 a runtime reader failure reaches the real healthz and alerts onc
     rmSync(root,{recursive:true,force:true})
   }
 },30000)
+
+test('review4 2 boot backs off on SQLITE_BUSY without marking the database failed', async () => {
+  const root = mkdtempSync(join(tmpdir(),'boot-busy-')), alerts:string[] = []
+  const enabled = process.env.GENESIS_LANES
+  process.env.GENESIS_LANES = '1'
+  const L = await import('./lanes.ts?boot-busy') as typeof import('./lanes.ts')
+  const load = Journal.prototype.load
+  let attempts = 0
+  try {
+    Journal.prototype.load = function(...args) {
+      if (++attempts <= 2) throw Object.assign(Error('busy'),{code:'SQLITE_BUSY'})
+      return load.apply(this,args)
+    }
+    L.lanesInit({role:'tg',workspaceDir:root,transcriptDir:root,agent:'test',log(){},
+      stateAlert:(m:string)=>alerts.push(m)} as any)
+    await L.lanesReady
+    expect(alerts).toEqual([])
+    expect(attempts).toBe(3)
+    expect(L.LANES_ON).toBe(true)
+  } finally {
+    Journal.prototype.load = load
+    if (enabled==null) delete process.env.GENESIS_LANES
+    else process.env.GENESIS_LANES = enabled
+    await L.stopLanes()
+    rmSync(root,{recursive:true,force:true})
+  }
+})

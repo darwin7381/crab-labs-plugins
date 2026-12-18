@@ -1,3 +1,4 @@
+import { RowQueries } from './lanes-queries.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
@@ -406,7 +407,7 @@ test('review3 3 detect a damaged transitions root before enabling the router', a
   await disabled(root)
 })
 
-for (const failure of ['full','reader','commit']) test('review3 3 latch SQLite '+failure+' and signal once', async () => {
+for (const failure of ['full','reader','commit']) test('review3 3 SQLite '+failure+' only damage latches and signals once', async () => {
   const {root,file} = fixture()
   const original = process.env.GENESIS_LANES
   process.env.GENESIS_LANES = '1'
@@ -426,9 +427,19 @@ for (const failure of ['full','reader','commit']) test('review3 3 latch SQLite '
       db.exec(`CREATE TABLE fk(n INTEGER REFERENCES rows(n) DEFERRABLE INITIALLY DEFERRED);
         CREATE TRIGGER reject AFTER INSERT ON rows BEGIN INSERT INTO fk VALUES(-1); END`)
       expect(()=>j.write('event','bad','open')).toThrow(/FOREIGN KEY/)
+      expect(j.failed).toBe(false)
+      db.exec('DROP TRIGGER reject')
+      expect(j.write('event','bad','open')?.version).toBe(1)
+      expect(alerts).toHaveLength(0)
+      expect(L.LANES_ON).toBe(true)
+      return
     } else {
       using reader = openState(file,true)
       expect(()=>reader.query("SELECT json('bad')").get()).toThrow(/malformed/)
+      expect(j.failed).toBe(false)
+      j.write('event','bad','closed')
+      db.exec("UPDATE rows SET fields='X' WHERE id='bad'")
+      expect(()=>new RowQueries(reader).get('event','bad')).toThrow(/malformed/)
     }
     expect(j.failed).toBe(true)
     expect(()=>j.write('event','second','open')).toThrow()

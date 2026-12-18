@@ -160,9 +160,9 @@ test('6 the real projection persists self keys and completion before the Item wr
   const {root,file} = fixture()
   process.env.LANES_DIR = root
   const deps = {role:'tg',workspaceDir:root,stateDir:root,agent:'test',transcriptDir:root,log:quiet} as any
-  let L = await import('./lanes.ts?promise-commit')
+  const L = await import('./lanes.ts?promise-commit')
   L.lanesInit(deps)
-  let db = L.__journal()['store']!.db
+  const db = L.__journal()['store']!.db
   const seen:any[] = []
   const client = {
     rejectedSelfCreates:()=>[],
@@ -173,17 +173,9 @@ test('6 the real projection persists self keys and completion before the Item wr
     },
   }
   L.useItemReceiver({mode:{active:true}} as any,client as any)
-  // A managed Journal now latches every SQLite fault. Repair the
-  // test trigger offline, then retry against a fresh router.
-  const restart = async (stage:string) => {
-    expect(L.__journal().failed).toBe(true)
-    L.useItemReceiver(undefined)
-    await L.stopLanes()
-    { using repair = openState(file); repair.exec('DROP TRIGGER fail') }
-    L = await import('./lanes.ts?promise-commit-'+stage)
-    L.lanesInit(deps)
-    db = L.__journal()['store']!.db
-    L.useItemReceiver({mode:{active:true}} as any,client as any)
+  const repair = () => {
+    expect(L.__journal().failed).toBe(false)
+    db.exec('DROP TRIGGER fail')
   }
   const open = () => L.__events().open('c',{class:'peer',owner:'main',obligations:[
     {kind:'peer',level:'commitment',owner:'main',to:'eve',what:'report',due_at:Date.now()+60000}]})
@@ -192,7 +184,7 @@ test('6 the real projection persists self keys and completion before the Item wr
     reject()
     expect(open).toThrow('reject')
     expect(seen).toHaveLength(0)
-    await restart('open')
+    repair()
     open()
     expect(seen).toHaveLength(1)
     expect(seen[0][0]).toBe(false)
@@ -201,7 +193,7 @@ test('6 the real projection persists self keys and completion before the Item wr
     reject()
     expect(settle).toThrow('reject')
     expect(seen).toHaveLength(1)
-    await restart('settle')
+    repair()
     settle()
     expect(seen).toHaveLength(2)
     expect(seen[1][0]).toBe(false)
@@ -210,10 +202,10 @@ test('6 the real projection persists self keys and completion before the Item wr
 })
 
 test('6 a rejected run never enters the in-memory queue', async () => {
-  const {root,file} = fixture()
+  const {root} = fixture()
   process.env.LANES_DIR = root
   const deps = {role:'tg',workspaceDir:root,stateDir:root,agent:'test',transcriptDir:root,log:quiet} as any
-  let L = await import('./lanes.ts?reject-run')
+  const L = await import('./lanes.ts?reject-run')
   L.lanesInit(deps)
   const j = L.__journal(), db = j['store']!.db
   try {
@@ -223,11 +215,9 @@ test('6 a rejected run never enters the in-memory queue', async () => {
     expect(j.pending('run')).toHaveLength(0)
     expect(L.laneBusy('lane')).toBe(false)
     expect(item).not.toHaveProperty('rid')
-    expect(j.failed).toBe(true)
-    await L.stopLanes()
-    { using repair = openState(file); repair.exec('DROP TRIGGER fail') }
-    L = await import('./lanes.ts?retry-run')
-    L.lanesInit(deps)
+    // The trigger's text says disk full, but its result code is CONSTRAINT.
+    expect(j.failed).toBe(false)
+    db.exec('DROP TRIGGER fail')
     L.__putQueue(item)
     expect(L.__journal().pending('run')).toHaveLength(1)
     expect(L.laneBusy('lane')).toBe(true)

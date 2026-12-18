@@ -1,3 +1,4 @@
+import { stateObject } from './lanes-sqlite.ts'
 import type { Database } from 'bun:sqlite'
 import { closeSync, existsSync, fsyncSync, fstatSync, ftruncateSync, mkdirSync, openSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -9,8 +10,8 @@ import { archivePath, corrupt, encodeBlock, readBlock, verifiedBlock, verifyFirs
 type Transition = { seq: number; ts: string; rec: string; id: string; state: string; fields: string }
 type Filter = { record?: [string,string]; registration?: boolean; gen?: string; prompt?: string; message?: string; at?: string; reverse?: boolean }
 
-function change({ts,rec,id,state,fields}: Transition): Change {
-  return { ts,rec,id,state,...JSON.parse(fields) }
+function change(db:Database,{ts,rec,id,state,fields}: Transition): Change {
+  return { ts,rec,id,state,...stateObject(db,fields) }
 }
 function* keys(c: Change): Generator<[string,string]> {
   yield [c.rec,c.id]
@@ -91,7 +92,7 @@ export function expire(db: Database, now = Date.now(), days = Number(process.env
   // must still make progress. Preserve sequence order across clock jumps.
   for (const r of db.query<Transition,[number,number]>(`SELECT * FROM transitions WHERE ms<?
     ORDER BY ms,seq LIMIT ?`).iterate(cutoff,limit)) {
-    add(r.ts,{ seq:r.seq, change:change(r) })
+    add(r.ts,{ seq:r.seq, change:change(db,r) })
     transitions++
     if ((bytes += Buffer.byteLength(r.fields)) >= 1024*1024) break
   }
@@ -156,7 +157,7 @@ export function* history(db: Database, f: Filter = {}): Generator<{seq:number; c
           yield pending.pop()!
         } else if (!next.done) {
           if (compare(next.value.seq,boundary)>=0) break
-          yield { seq:next.value.seq, change:change(next.value) }
+          yield { seq:next.value.seq, change:change(db,next.value) }
           next = live.next()
         }
       }
