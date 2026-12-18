@@ -7204,8 +7204,12 @@ export function journalMainPeerClaims(): void {
     const event = bindings.find(e => e.onsen_items?.some((r: ItemRef) => r.kind === 'call' && r.onsen_item_id === c.item))
     return event ? [{ ...c, claim: itemReceiver!.claims.receipt?.(c.item), event: event.id }] : []
   })
-  if (JSON.stringify(g.peer_claims ?? []) !== JSON.stringify(held) || (g.state === 'in_turn' && g.peer_claims === undefined))
-    journal.write('main', g.id, g.state, { peer_claims: held })
+  if (JSON.stringify(g.peer_claims ?? []) !== JSON.stringify(held) || (g.state === 'in_turn' && g.peer_claims === undefined)) {
+    // Claims and the turn can already have changed. A rejected snapshot
+    // would leave stale authority even if it was only a constraint error.
+    try { journal.write('main', g.id, g.state, { peer_claims: held }) }
+    catch (e) { journal.fail(e); throw e }
+  }
 }
 export function savedMainCall(to: string, ref: string, at: string, stateDir: string): CallReply | null {
   if (lanesStartup) throw new Error('main router state unavailable')

@@ -148,6 +148,7 @@ export class Journal {
   // The spool is outside SQLite. Retain the exact request, including the
   // original idempotency key, until the durable writer accepts it.
   private flushing = false
+  private quarantineAfter = 0
   onQuarantine?: (message:string)=>void
   // Reconcile both new and pre-upgrade quarantine rows, even without an
   // Item client. The key is independent of the possibly broken JSON payload.
@@ -156,8 +157,11 @@ export class Journal {
     const db = this.store.db
     if (db.inTransaction) throw Error('cannot alert inside a state transaction')
     try {
-      const rows = db.query<{id:number;serial:number;event:string;item_key:string|null;payload:string;reason:string},[number]>(
-        'SELECT * FROM quarantined_items WHERE alerted=0 ORDER BY id LIMIT ?').all(itemBatch)
+      const rows = db.query<{id:number;serial:number;event:string;item_key:string|null;payload:string;reason:string},[number,number]>(
+        'SELECT * FROM quarantined_items WHERE alerted=0 AND id>? ORDER BY id LIMIT ?').all(this.quarantineAfter,itemBatch)
+      // A down alert sink must not prevent the next page's local deadlines.
+      // Start over after a sweep. Only the durable flag retires a row.
+      this.quarantineAfter = rows.length === itemBatch ? rows.at(-1)!.id : 0
       for (const row of rows) {
         const event = this.activeRow('event',row.event)
         const key = row.item_key ?? reminder(row.payload)?.key
