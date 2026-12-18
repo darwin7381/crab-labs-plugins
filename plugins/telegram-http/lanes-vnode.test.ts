@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { rotateJournal } from './journal-files.ts'
 import { unarchive } from './tools/lanes-unarchive.ts'
+import { closeLaneHistory, LaneHistory, laneHistory } from './lanes-history.ts'
 import { Journal } from './lanes-state.ts'
 import { catchUpState, exportState, importState, openState, recoverPublication, retireIndexes, stageImport } from './lanes-store.ts'
 
@@ -57,6 +58,19 @@ test('recovery cannot unlink an uncommitted worker database still open in anothe
     expect(recovery.exitCode, recovery.stderr.toString()).toBe(0)
     expect(files(tmp)).toEqual(before)
   } finally { worker.close(true) }
+  recoverPublication(src, file)
+  expect(existsSync(tmp)).toBe(false)
+})
+
+test('a failed strict close keeps an unfinished snapshot protected until the statement is finalized', () => {
+  const { file, src } = fixture(), tmp = file + '.import-' + randomUUID()
+  const db = openState(tmp), statement = db.prepare('SELECT 1')
+  try {
+    const before = files(tmp)
+    expect(() => db.close(true)).toThrow()
+    expect(() => recoverPublication(src, file)).toThrow(/in use/)
+    expect(files(tmp)).toEqual(before)
+  } finally { statement.finalize(); db.close(true) }
   recoverPublication(src, file)
   expect(existsSync(tmp)).toBe(false)
 })
@@ -204,6 +218,46 @@ for (const route of ['get', 'iterate', 'pump'] as const) test('moved inode disab
     Database.prototype.prepare = original
     reader.close()
     await L.stopLanes()
+  }
+})
+
+test('a standalone history reader stops mid-scan and opens a fresh connection on the next lookup', () => {
+  const { file, dir } = fixture()
+  new LaneHistory(dir, file).close()
+  const inode = identity(file), reader = laneHistory(dir, file, true)
+  const prepare = Database.prototype.prepare, log = console.error, alerts: string[] = []
+  try {
+    console.error = message => { alerts.push(String(message)) }
+    Database.prototype.prepare = function (sql: string, ...args: any[]) {
+      const stmt = prepare.call(this, sql, ...args)
+      if (this === reader['db']) {
+        const iterate = stmt.iterate.bind(stmt)
+        stmt.iterate = function* (...values) {
+          for (const row of iterate(...values)) {
+            if (identity(file) !== inode) throw Object.assign(Error('disk I/O error'), { errno: 6922 })
+            yield row
+          }
+        }
+      }
+      return stmt
+    } as typeof prepare
+    const rows = reader['db'].query('SELECT 1 n UNION ALL SELECT 2 n').iterate()
+    expect(rows.next().value).toEqual({ n: 1 })
+    renameSync(dir, dir + '.old')
+    mkdirSync(dir)
+    writeFileSync(file, 'replacement')
+    expect(() => rows.next()).toThrow(/SQLITE_IOERR_VNODE/)
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]).toContain('SQLITE_IOERR_VNODE')
+    renameSync(dir, dir + '.other')
+    renameSync(dir + '.old', dir)
+    const next = laneHistory(dir, file, true)
+    expect(next).not.toBe(reader)
+    expect(next.hasLedger()).toBe(true)
+  } finally {
+    console.error = log
+    Database.prototype.prepare = prepare
+    closeLaneHistory(file)
   }
 })
 
