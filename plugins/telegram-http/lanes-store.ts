@@ -948,6 +948,13 @@ export function exportState(input: string, output: string) {
   const db = openState(input,true), tmp = output+'.export-'+randomUUID()
   try {
     db.exec('BEGIN')
+    // A legacy journal cannot replay outstanding stream receipts or
+    // external Item writes. Do not export a misleadingly idle queue.
+    for (const name of ['pending_offer','pending_items']) {
+      if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name)
+          && db.query('SELECT 1 FROM '+name+' LIMIT 1').get())
+        throw Error('cannot export '+name+'. Restart the current writer to settle pending work, stop it and retry export.')
+    }
     const fd = openSync(tmp,'wx',0o600)
     let count = 0
     try {
