@@ -687,3 +687,69 @@ test('review5 9 capped ledger '+action+' still disambiguates mail, indexed='+ind
   expect(await tool.call({id:'mail-17'})).toEndWith('full mail')
   expect(requests).toEqual(['/v1/messages/17/full','/v1/members/b/items?state=all&kind=mail&limit=100'])
 })
+
+test('review5 8 SIGKILL before quarantine alert replays it and only the affected reminder becomes local', async () => {
+  const {root,file,src} = fixture()
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    import { Journal } from './lanes-state.ts'
+    import { createEvents } from './lanes-events.ts'
+    import { planPromises } from './onsen-promises.ts'
+    const j = new Journal(process.argv[1])
+    j.load()
+    const events = createEvents(j,undefined,{prepare:planPromises,writer:()=>()=>{throw Error('offline')}})
+    try {
+      events.open('c',{class:'peer',owner:'main',obligations:['one','two'].map(what=>({
+        kind:'peer',level:'commitment',owner:'main',to:'eve',what,due_at:Date.now()+60_000}))})
+    } catch(e) { if (!String(e).includes('offline')) throw e }
+    j.store.db.exec("UPDATE pending_items SET payload='X' WHERE serial=1")
+    j.onQuarantine = ()=>process.kill(process.pid,'SIGKILL')
+    j.flushItems(()=>{})
+  `,file],{cwd:import.meta.dir})
+  expect(child.signalCode,child.stderr.toString()).toBe('SIGKILL')
+  const alerts:string[] = [], local:string[] = [], writes:string[] = []
+  process.env.GENESIS_LANES='1'
+  for (let boot=0;boot<2;boot++) {
+    const L = await import('./lanes.ts?review5-quarantine-'+boot) as typeof import('./lanes.ts')
+    L.lanesInit({role:'tg',workspaceDir:root,stateDir:root,transcriptDir:root,agent:'test',log:quiet,
+      stateAlert:(m:string)=>alerts.push(m),joeyChatId:()=>'test',sendBot:async (_:string,m:string)=>{local.push(m);return 1}} as any)
+    try {
+      L.useItemReceiver({mode:{active:true}} as any,{rejectedSelfCreates:()=>[],recordItemWrite:(w:any)=>writes.push(w.key)} as any)
+      for (let tick=0;tick<4;tick++) L.dueTick(Date.now()+120_000)
+      expect(alerts).toHaveLength(1)
+      expect(alerts[0]).toContain('quarantined')
+      expect(local).toHaveLength(1)
+      expect(local[0]).toContain('one')
+      expect(writes).toEqual([])
+      expect(L.__events().get('c')?.obligations).toMatchObject([{local_reminder:true,told:true},{self:expect.anything()}])
+      expect(L.LANES_ON).toBe(true)
+    } finally { L.useItemReceiver(undefined); await L.stopLanes() }
+  }
+  expect(exportState(file,src)).toBeGreaterThan(0)
+  const saved = JSON.parse(await Bun.file(src+'.quarantined_items.jsonl').text())
+  expect(saved).toMatchObject({event:'c',alerted:1,reason:'invalid payload',payload:'X'})
+})
+
+test('review5 8 upgrade and retry a rejected quarantine alert without a pending writer', async () => {
+  const {root,file,src} = fixture()
+  {
+    using db = openState(file)
+    db.exec(`DROP TABLE quarantined_items;
+      CREATE TABLE quarantined_items(id INTEGER PRIMARY KEY,serial INTEGER NOT NULL,event TEXT NOT NULL,payload TEXT NOT NULL,reason TEXT NOT NULL);
+      INSERT INTO quarantined_items VALUES(4,2,'old','X','invalid payload')`)
+  }
+  const L = await import('./lanes.ts?review5-legacy-alert') as typeof import('./lanes.ts')
+  let attempts = 0
+  L.lanesInit({role:'tg',workspaceDir:root,stateDir:root,transcriptDir:root,agent:'test',log:quiet,
+    stateAlert:()=>{ if (++attempts===1) throw Error('unavailable') }} as any)
+  try {
+    expect(attempts).toBe(1)
+    L.dueTick()
+    L.dueTick()
+    expect(attempts).toBe(2)
+    expect(L.__journal()['store']!.db.query('SELECT alerted FROM quarantined_items').get()).toEqual({alerted:1})
+  } finally { await L.stopLanes() }
+  writeFileSync(src+'.quarantined_items.jsonl','existing')
+  expect(()=>exportState(file,src)).toThrow()
+  expect(await Bun.file(src).exists()).toBe(false)
+  expect(await Bun.file(src+'.quarantined_items.jsonl').text()).toBe('existing')
+})
