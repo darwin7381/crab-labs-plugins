@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { Database } from 'bun:sqlite'
+import { openState } from './lanes-store.ts'
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,7 +9,7 @@ import type { Lane } from './lanes.ts'
 
 const dirs: string[] = []
 function invalidateOffsets(path: string) {
-  const db = new Database(path)
+  const db = openState(path)
   try { db.exec('DELETE FROM cursor') } finally { db.close() }
 }
 
@@ -36,15 +36,15 @@ test('startup catches up with an active reader in another process and leaves an 
   archive.close()
   appendFileSync(archive.path, JSON.stringify({ ...rows[0], runs: 3 }) + '\n')
   const reader = Bun.spawn([process.execPath, '--no-env-file', '-e', `
-    import { Database } from 'bun:sqlite'
-    const db = new Database(process.argv[1], {readonly:true})
+    import { openState } from './lanes-store.ts'
+    const db = openState(process.argv[1],true)
     const it = db.query('SELECT id FROM lane WHERE last>=?').iterate('2026-01-01')
     if (!it.next().value) throw Error('missing fixture')
     console.log('holding')
     Bun.sleepSync(600)
     it.return()
     db.close()
-  `, index], { stdout: 'pipe', stderr: 'pipe' })
+  `, index], { cwd: import.meta.dir, stdout: 'pipe', stderr: 'pipe' })
   const ready = await reader.stdout.getReader().read()
   expect(new TextDecoder().decode(ready.value)).toContain('holding')
   try {
@@ -52,7 +52,7 @@ test('startup catches up with an active reader in another process and leaves an 
     expect(writer.read('w0')?.runs).toBe(3)
     writer.close()
   } finally { await reader.exited }
-  const db = new Database(index)
+  const db = openState(index,true)
   try {
     expect(db.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' })
     const version = () => db.query('PRAGMA data_version').get()
@@ -81,6 +81,8 @@ test('overlapping archive lists each see all lanes and threads once, including p
 
 test('a damaged state file is never treated as a disposable index', () => {
   const { archive, dir, index } = fixture()
+  // Otherwise a persistent WAL can legitimately restore the damaged page.
+  expect(archive['db'].query('PRAGMA wal_checkpoint(TRUNCATE)').get()).toMatchObject({busy:0,log:0})
   archive.close()
   writeFileSync(index, 'broken database')
   expect(() => new LaneHistory(dir)).toThrow()
@@ -91,7 +93,7 @@ test('a damaged state file is never treated as a disposable index', () => {
 test('stale offsets miss once and repair both tables, including the read-only children view', () => {
   const { rows, threads, archive, index, dir } = fixture()
   try {
-    const db = new Database(index)
+    const db = openState(index)
     db.exec("UPDATE lane SET start=0 WHERE id='w1'")
     expect(archive.read('w1')).toBeUndefined()
     expect(archive.read('w1')).toEqual(rows[1])

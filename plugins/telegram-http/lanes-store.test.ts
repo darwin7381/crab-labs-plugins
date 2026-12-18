@@ -204,6 +204,42 @@ test('an inbox reader uses the paired tg database and cannot create or mutate it
   expect(existsSync(inbox)).toBe(false)
 })
 
+test('a reader can open a closed WAL database without sidecars but cannot create or change state', () => {
+  const {dir,input,file} = fixture()
+  expect(() => openState(file,true)).toThrow()
+  expect(readdirSync(dir)).toEqual([])
+  writeFileSync(input,first)
+  stageImport(input,file,quiet)
+  const pending = file+'.pending', before = readFileSync(pending)
+  expect(readdirSync(dir).sort()).toEqual(['state.db.pending','state.jsonl'])
+  const reader = openState(pending,true)
+  try {
+    expect(reader.query('PRAGMA query_only').get()).toEqual({query_only:1})
+    expect(reader.query('SELECT count(*) n FROM transitions').get()).toEqual({n:1})
+    expect(() => reader.exec('DELETE FROM transitions')).toThrow()
+    expect(() => reader.exec('CREATE TABLE unexpected(x)')).toThrow()
+  } finally { reader.close(true) }
+  expect(readFileSync(pending)).toEqual(before)
+})
+
+test('readers request READWRITE without CREATE even where SQLite READONLY would succeed', () => {
+  const {file} = fixture()
+  openState(file).close(true)
+  // Keep the constructor spy local to this child, including on Linux.
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    import { mock } from 'bun:test'
+    import { Database, constants } from 'bun:sqlite'
+    const Base = Database
+    mock.module('bun:sqlite', () => ({constants, Database: class extends Base {
+      constructor(path,options) { super(path,options); console.log(JSON.stringify(options)) }
+    }}))
+    const { openState } = await import('./lanes-store.ts')
+    openState(process.argv[1],true).close(true)
+  `,file],{cwd:import.meta.dir})
+  expect(child.success,child.stderr.toString()).toBe(true)
+  expect(JSON.parse(child.stdout.toString())).toEqual({readwrite:true,create:false})
+})
+
 test('a non-Bun SQLite writer can initialize v1 and hand over an open item, then read the WAL', () => {
   const { file } = fixture()
   function python(script: string) {

@@ -6,13 +6,21 @@ import subprocess
 import sys
 import time
 from collections import deque
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import zip_longest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 PLUGIN = Path(__file__).resolve().parents[1]
 TAIL = 10_000
+
+
+@contextmanager
+def reader(path):
+    # A reader may need to initialize WAL shared memory on macOS.
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db:
+        db.execute('PRAGMA query_only=ON')
+        yield db
 
 
 def bun(*args):
@@ -60,7 +68,7 @@ def stage(source, db, delay):
             proc.wait()
     if db.exists():
         raise RuntimeError('premature publication')
-    with closing(sqlite3.connect(db.as_uri()+'.pending?immutable=1', uri=True)) as pending:
+    with reader(db.with_suffix('.db.pending')) as pending:
         mark, = pending.execute('SELECT identity FROM migration').fetchone()
         if int(mark.split(':')[2]) != prefix:
             raise RuntimeError('wrong pending offset')
@@ -103,8 +111,7 @@ def check(original, root, delay):
     start = time.monotonic()
     script = "import {importState} from './lanes-store.ts';importState(process.argv[1],process.argv[2])"
     finish(bun('-e', script, source, ref), 'offline', start)
-    with closing(sqlite3.connect(db.as_uri()+'?mode=ro', uri=True)) as a, \
-            closing(sqlite3.connect(ref.as_uri()+'?mode=ro', uri=True)) as b:
+    with reader(db) as a, reader(ref) as b:
         compare(a, b)
 
 

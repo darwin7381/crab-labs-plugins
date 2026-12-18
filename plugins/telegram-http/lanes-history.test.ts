@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { journalFiles, journalTail, rotateJournal } from './journal-files.ts'
 import { LaneHistory } from './lanes-history.ts'
 import { Journal } from './lanes-state.ts'
+import { openState } from './lanes-store.ts'
 import { queryLedger } from './lanes-digest.ts'
 
 const roots: string[] = []
@@ -109,7 +110,7 @@ test('the offset index leaves the legacy database intact and resolves settlement
     for (const q of [{ kind: 'action' }, { text: '找到了' }, { kind: 'commitment' }])
       expect(queryLedger(lookup, q, 0)).toEqual(queryLedger(old + fresh, q, 0))
     expect(readFileSync(legacyPath)).toEqual(before)
-    const check = new Database(join(root, 'lanes/state.db'), { readonly: true })
+    const check = openState(join(root, 'lanes/state.db'), true)
     try {
       expect(check.query("SELECT name FROM pragma_table_info('ledger') WHERE name IN ('text','refs')").all()).toEqual([])
     } finally { check.close() }
@@ -125,7 +126,7 @@ test('peer history and the independent ledger share one store without a peer cur
   writeFileSync(join(root, 'ledger.jsonl'), JSON.stringify({ ts: at, kind: 'fyi', text: '原件', refs: { summary_item: 'item-9' } }) + '\n')
   new LaneHistory(root).sync('ledger').close()
   // An unusual row id distinguishes reuse from a rebuild.
-  const old = new Database(index)
+  const old = openState(index)
   old.exec('UPDATE ledger SET id=87')
   old.close()
   const boot = new Journal(path)
@@ -139,7 +140,7 @@ test('peer history and the independent ledger share one store without a peer cur
   try {
     expect(Journal.peerTurn(path, at, '', root).lastMain?.peer_claims).toEqual([claim])
     expect(queryLedger(h.sync('ledger').lookup(), { text: 'item-9' }, 0)).toContain('原件')
-    const db = new Database(index, { readonly: true })
+    const db = openState(index, true)
     try {
       expect(db.query('SELECT id FROM ledger').all()).toEqual([{ id: 87 }])
       expect(db.query("SELECT name FROM sqlite_master WHERE name LIKE 'peer_%'").all()).toEqual([])

@@ -57,13 +57,16 @@ export function openState(path: string, readonly = false) {
       requireFresh(path,join(dirname(path),'state.jsonl'))
     if (!existsSync(path)) closeSync(openSync(path, 'wx', 0o600))
   }
-  const db = new Database(path, readonly ? { readonly: true } : { readwrite: true })
+  // Apple's SQLite needs write access to open a WAL database without its
+  // shared memory file. Only the writer above may create the main file.
+  const db = new Database(path, { readwrite: true, create: false })
   try {
     // Exercise Apple's persistent WAL default on the workstation, including child importers.
     if (process.env.LANES_TEST_PERSIST_WAL === '1') {
       const rc = db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 1)
       if (rc !== 0) throw Error('SQLite PERSIST_WAL failed with code '+rc)
     }
+    if (readonly) db.exec('PRAGMA query_only=ON')
     db.exec('PRAGMA busy_timeout=5000; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON')
     const version = () => (db.query('PRAGMA user_version').get() as any).user_version
     if (!readonly) {
