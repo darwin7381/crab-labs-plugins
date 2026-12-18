@@ -17,13 +17,9 @@ try {
   Object.assign(process.env,{ HOME:root,TMPDIR:root,CLAUDE_CONFIG_DIR:root,LANES_DIR:join(root,'.lanes'),
     GENESIS_LANES:'1',GENESIS_LOGOS_URL:'',LANES_CLAUDE_BIN:'/nonexistent', TYPESAFE_KEY_FILE:'/dev/null' })
   globalThis.fetch = (()=>{ throw Error('offline') }) as any
-  phase = 'initialize empty workspace'
-  const L = await import('../lanes.ts')
-  globalThis.setInterval = globalThis.setTimeout = (() => ({unref(){}})) as any
-  L.lanesInit({workspaceDir:root,stateDir:root,role:'tg',transcriptDir:root,agent:'bench',log(){}} as any)
-  if (L.lanesStartup) throw Error('empty workspace failed to start')
-  const j = journal = L.__journal()
-  await L.stopLanes()
+  phase = 'load query'
+  const { batchWakePlan } = await import('../lanes.ts')
+  const { Journal } = await import('../lanes-state.ts')
   phase = 'copy snapshot'
   copyFileSync(source,input)
   phase = 'stage import'
@@ -34,7 +30,7 @@ try {
   catchUpState(input,db,()=>{})
   console.log({stageMs:staged-start,tailMs:performance.now()-staged,bytes:statSync(db).size})
   phase = 'load journal'
-  Object.assign(j,{path:db})
+  const j = journal = new Journal(db)
   const count = j.load()
   const sql = j['store']!.db
   phase = 'count rows'
@@ -56,7 +52,7 @@ try {
     return {firstMs,p50:times[50],p95:times[95]}
   }
   phase = 'batchTick'
-  console.log('batchTick',bench(()=>L.batchTick(0)))
+  console.log('batchTick',bench(()=>batchWakePlan(j,0)))
   phase = 'Journal.write'
   console.log('Journal.write',bench(i=>j.write('event','synthetic-bench-'+i,'closed',{text:'bench'})))
 } catch (error) {

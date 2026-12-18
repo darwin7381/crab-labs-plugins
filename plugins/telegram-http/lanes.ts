@@ -3153,6 +3153,16 @@ function settleBatch(): void {
  *  the state journal: a daemon restart keeps it. Run by the due sweep (dueTick). */
 export function batchTick(now = Date.now()): void {
   if (!batchWakeOn() || !events || !main || !S || !journal) return
+  const plan = batchWakePlan(journal,now)
+  if (plan === 'settle') return settleBatch()
+  if (!plan) return
+  const { cards, first } = plan
+  asWake({ kind: 'batch', rule: 'defer-batch', urgency: 'ordered' }, () => wakeBatch(cards, first, now))
+}
+
+// The offline benchmark can run this query on its own Journal without
+// installing timers, recovering the snapshot or touching delivery state.
+export function batchWakePlan(journal: Journal, now: number) {
   let open = false
   const untold: Array<{ e: Row; w: Wait }> = []
   for (const e of journal.rows('event', r => !!r.batch || waitsOf(r).some(pendingWait), 'waiting')) {
@@ -3162,13 +3172,13 @@ export function batchTick(now = Date.now()): void {
     }
     for (const w of waitsOf(e)) if (pendingWait(w) && w.urgency === 'defer' && !w.told_at && !w.due_woke) untold.push({ e, w })
   }
-  if (open) { settleBatch(); return }
+  if (open) return 'settle' as const
   const due = untold.filter(({ w }) => !journal.hasBatch(w.mail_id))
   if (!due.length) return
   const first = Math.min(...due.map(x => Date.parse(x.w.at)).filter(Number.isFinite))
   if (!Number.isFinite(first) || now < first + deferMaxWaitS() * 1000) return
   const cards = [...new Set(due.map(x => x.w.mail_id))]
-  asWake({ kind: 'batch', rule: 'defer-batch', urgency: 'ordered' }, () => wakeBatch(cards, first, now))
+  return { cards, first }
 }
 
 function wakeBatch(cards: number[], first: number, now: number): void {
