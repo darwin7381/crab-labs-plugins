@@ -500,14 +500,16 @@ test('scan after two expirations reads F in block one then the current E in bloc
   j.close()
 })
 
-test('legacy fold skips non-string keys, accepts a valid last line without LF and keeps peer retries usable', () => {
+test('legacy fold accepts a valid last line without LF, invalid diagnostics cannot disable later peer retries', () => {
   const {file,input} = fixture()
   writeFileSync(input,'{"rec":5,"id":"x"}\n{"rec":"msg","id":6}\n' +
     '{"ts":"2025-01-01","rec":"main","id":"g","pid":1,"state":"in_turn","peer_claims":[]}')
   expect(stageImport(input,file,quiet)).toEqual({count:0,invalid:0})
   expect(catchUpState(input,file,quiet)).toEqual({added:1,count:1,invalid:0})
   const store = new LaneStore(file)
+  expect(store.get('main','g')?.state).toBe('in_turn')
   store.db.exec('UPDATE meta SET invalid=3')
+  store.write({ts:'2025-06-01',rec:'main',id:'g',state:'in_turn',prompt_id:'fresh',peer_claims:[]})
   store.close()
   expect(Journal.peerTurn(file,'2026-01-01','').lastMain?.id).toBe('g')
 })

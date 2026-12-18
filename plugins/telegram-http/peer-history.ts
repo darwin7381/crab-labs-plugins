@@ -43,10 +43,12 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
       const main = row('main',gen.id)
       // A later registration/turn with fresh evidence is independent. A
       // carried claim from before a gap must never escape via a newer prompt.
-      const start = main.state === 'in_turn'
-        ? Math.min(mainSeq.get('prompt_id') ?? seq, main.peer_claims?.length ? mainSeq.get('peer_claims')! : Infinity)
-        : mainSeq.get('state') ?? seq
-      if (db.query('SELECT 1 FROM evidence_gaps WHERE after_seq>=? AND (ts IS NULL OR ts<=?) LIMIT 1').get(start,at))
+      const boundary = main.state === 'in_turn' ? mainSeq.get('prompt_id') ?? seq : mainSeq.get('state') ?? seq
+      const start = main.state === 'in_turn' && main.peer_claims?.length
+        ? Math.min(boundary,mainSeq.get('peer_claims')!) : boundary
+      if (db.query(`SELECT 1 FROM evidence_gaps WHERE after_seq>=? AND (ts IS NULL OR ts<=?)
+          AND ((gen=? AND prompt IS ?) OR after_seq<?) LIMIT 1`)
+          .get(start,at,gen.id,main.prompt_id ?? null,boundary))
         throw Error('incomplete peer claim evidence for the submitting turn')
       apply({...main, pid:gen.pid})
       if (main.state === 'in_turn') {

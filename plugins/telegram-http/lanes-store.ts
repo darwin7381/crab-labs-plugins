@@ -100,7 +100,7 @@ export function openState(path: string, readonly = false) {
           throw Error('unlocated legacy evidence gaps, re-import the complete journal')
         db.exec(`ALTER TABLE blocks ADD COLUMN sha256 TEXT;
           CREATE INDEX change_prompt ON transitions(json_extract(fields,'$.prompt_id'),seq) WHERE rec='msg';
-          CREATE TABLE evidence_gaps(after_seq INTEGER NOT NULL, ts TEXT);
+          CREATE TABLE evidence_gaps(after_seq INTEGER NOT NULL, ts TEXT, gen TEXT, prompt TEXT);
           CREATE INDEX gaps_by_seq ON evidence_gaps(after_seq);
           CREATE TABLE state_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL);
           INSERT INTO state_identity VALUES(1,lower(hex(randomblob(16))))`)
@@ -294,8 +294,17 @@ export class LaneStore extends RowQueries {
   private replay(fd: number, from: number, limit: number) {
     const batch: Change[] = []
     let bytes = from, invalid = 0, end = from
-    const flush = this.db.transaction(() => { for (const line of batch) this.apply(line) })
-    for (const { text, next } of journalLines(fd,from,limit,true)) {
+    const flush = this.db.transaction(() => {
+      for (const line of batch) this.apply(line)
+      batch.length = 0
+    })
+    const gap = (ts:string|null) => {
+      flush()
+      const gen = this.meta().last_main
+      const main = gen === null ? undefined : this.get('main',gen)
+      this.db.query('INSERT INTO evidence_gaps VALUES(?,?,?,?)').run(this.count(),ts,gen,key(main?.prompt_id))
+    }
+    for (const { text, next, terminated } of journalLines(fd,from,limit,true)) {
       end = next
       if (!text) continue
       let line
@@ -304,14 +313,17 @@ export class LaneStore extends RowQueries {
         // leading ISO timestamp, never fields guessed from a partial object.
         const time = /^\s*\{\s*"ts"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)"/.exec(text)?.[1]
         const ts = time && Number.isFinite(Date.parse(time)) ? time : null
-        this.db.query('INSERT INTO evidence_gaps VALUES(?,?)').run(this.count()+batch.length,ts)
+        gap(ts)
         invalid++
         continue
       }
       if (typeof line?.rec !== 'string' || typeof line.id !== 'string') continue
       batch.push({ ...line, ts: line.ts ?? '', state: line.state ?? '' })
+      // Legacy fold accepts a complete value without LF. Peer retry requires
+      // the line boundary as well, just as the previous journal reader did.
+      if (!terminated) gap(key(line.ts))
       if (batch.length >= 2000 || next - bytes >= 2 ** 20) {
-        flush(); batch.length = 0; bytes = next
+        flush(); bytes = next
       }
     }
     if (end !== limit) throw Error('short read of state journal')

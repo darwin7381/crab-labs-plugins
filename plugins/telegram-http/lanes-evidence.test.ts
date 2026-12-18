@@ -2,12 +2,11 @@ import { afterEach, expect, test } from 'bun:test'
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openState } from './lanes-store.ts'
 import { Journal } from './lanes-state.ts'
 import { createEvents } from './lanes-events.ts'
 import { LaneHistory, readLedger } from './lanes-history.ts'
 import { WatchWork } from './watch-work.ts'
-import { discoverInboxState, readerStatePath, statePath, importState, stageImport, catchUpState, exportState } from './lanes-store.ts'
+import { discoverInboxState, openState, statePath, importState, stageImport, catchUpState, exportState } from './lanes-store.ts'
 import { MessageTool } from './message-tool.ts'
 
 const roots:string[] = []
@@ -77,6 +76,29 @@ test('2 unparseable middle lines do not let old claims cross a damaged turn boun
   importState(src,file,quiet)
   expect(()=>Journal.peerTurn(file,at(4),'')).toThrow(/incomplete/)
   expect(Journal.peerTurn(file,at(6),'').lastMain?.peer_claims).toEqual([])
+})
+
+test('2 an undated gap applies to the active prompt only, including retries of an earlier complete turn', () => {
+  const {file,src} = fixture()
+  writeFileSync(src,line(event)+line(turn)+line(release)+line({...turn,ts:at(4),prompt_id:'damaged'})+'{broken\n'+
+    line({...turn,ts:at(6),prompt_id:'fresh'}))
+  stageImport(src,file,quiet)
+  catchUpState(src,file,quiet)
+  expect(Journal.peerTurn(file,at(2),'').lastMain?.peer_claims).toEqual([claim])
+  expect(()=>Journal.peerTurn(file,at(5),'')).toThrow(/incomplete/)
+  expect(Journal.peerTurn(file,at(6),'').lastMain?.peer_claims).toEqual([claim])
+})
+
+test('2 a final JSON value without LF folds but cannot grant Call ownership', () => {
+  const {file,src} = fixture()
+  writeFileSync(src,line(event)+JSON.stringify(turn))
+  expect(importState(src,file,quiet)).toMatchObject({count:2,invalid:0})
+  const j = new Journal(file)
+  try {
+    expect(j.load()).toBe(2)
+    expect(j.lastMain?.peer_claims).toEqual([claim])
+    expect(()=>Journal.peerTurn(file,at(2),'')).toThrow(/incomplete/)
+  } finally { j.close() }
 })
 
 test('10 historical prompt binding can be split, rebound or cleared across gzip members', () => {

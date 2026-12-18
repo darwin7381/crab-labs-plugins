@@ -19,6 +19,18 @@ function* keys(c: Change): Generator<[string,string]> {
   if (c.rec === 'msg' || c.rec === 'run') for (const ref of messageRefs(c)) yield ['message',ref]
 }
 
+// Apply the selected predicate directly. Computing unrelated message refs
+// for every record in a member makes a point lookup depend on body size.
+function matches(c:Change,f:Filter) {
+  if (f.at && c.ts>f.at) return false
+  if (f.record) return c.rec===f.record[0] && c.id===f.record[1]
+  if (f.registration) return c.rec==='main' && c.pid!=null
+  if (f.gen!==undefined) return c.rec==='msg' && c.gen===f.gen
+  if (f.prompt!==undefined) return c.rec==='msg' && c.prompt_id===f.prompt
+  if (f.message!==undefined) return (c.rec==='msg' || c.rec==='run') && messageRefs(c).has(f.message)
+  return true
+}
+
 function append(db: Database, month: string, entries: Entry[]) {
   const file = archivePath(db,month)
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
@@ -146,8 +158,7 @@ export function* history(db: Database, f: Filter = {}, cache?:Map<number,Entry[]
       if (!b) break
       let entries = cache?.get(b.block)
       if (!entries) { entries = readBlock(db,b); cache?.set(b.block,entries) }
-      for (const entry of entries) if ('seq' in entry && (!f.at || entry.change.ts<=f.at)
-        && (!key || Array.from(keys(entry.change)).some(([k,v]) => key![0]===k && key![1]===v))) pending.push(entry)
+      for (const entry of entries) if ('seq' in entry && matches(entry.change,f)) pending.push(entry)
       pending.sort((a,b) => compare(b.seq,a.seq))
     }
   } finally { stmt.finalize() }
