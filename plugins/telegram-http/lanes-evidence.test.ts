@@ -813,3 +813,76 @@ for (const indexed of [false,true]) test('review6 9 mailbox_reply distinguishes 
   expect(await tool.call({id:'mail-19'})).toEndWith('完整')
   expect(await tool.call({id:'mail-20'})).toEndWith('請先暫停')
 })
+
+async function dueRouter(root:string,sendBot:()=>Promise<number>) {
+  process.env.GENESIS_LANES='1'
+  const L = await import('./lanes.ts?due-'+Math.random()) as typeof import('./lanes.ts')
+  const alerts:string[] = [], errors:string[] = []
+  L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,
+    log:(level:string,msg:string)=>{if (level==='error') errors.push(msg)},stateAlert:(m:string)=>alerts.push(m),
+    joeyChatId:()=>'local',sendBot} as any)
+  return {L,j:L.__journal(),alerts,errors}
+}
+const dueReport = {id:'o',kind:'joey',item:'m',local_reminder:true,state:'handed',due_at:1}
+
+test('review6 2 close is terminal, even for a never opened Journal', () => {
+  const {file} = fixture()
+  for (const loaded of [false,true]) {
+    const j = new Journal(file)
+    if (loaded) j.load()
+    j.close()
+    j.close()
+    expect(()=>j.write('event','e','open')).toThrow(/closed/)
+    expect(()=>j.writePull([],quiet,['m'],'p')).toThrow(/closed/)
+    expect(()=>j.expire()).toThrow(/closed/)
+    expect(()=>j.load()).toThrow(/closed/)
+    openState(file).close(true)
+  }
+})
+
+for (const fatal of [false,true]) test('review6 '+(fatal?5:2)+' drain a delayed due receipt on '+(fatal?'failure':'stop'),async()=>{
+  const {root,file} = fixture()
+  const gate = Promise.withResolvers<number>()
+  let calls = 0
+  const {L,j,alerts} = await dueRouter(root,()=>{ calls++; return gate.promise })
+  j.write('msg','m','done')
+  j.write('event','e','open',{obligations:[dueReport]})
+  L.dueTick()
+  expect(calls).toBe(1)
+  if (fatal) j.fail(Error('simulated storage failure'))
+  let stopped = false
+  const drain = L.stopLanes().then(()=>{stopped=true})
+  try {
+    await Bun.sleep(5)
+    const early = stopped
+    gate.resolve(9)
+    await drain
+    await Bun.sleep(0)
+    expect(early).toBe(false)
+    expect(alerts).toHaveLength(fatal?1:0)
+    const next = new Journal(file)
+    try {
+      next.load()
+      expect(next.get('event','e')?.obligations[0].state).toBe('handed')
+      const added = {id:'new',kind:'main',state:'open'}
+      next.write('event','e','open',{obligations:[dueReport,added]})
+      expect(()=>j.write('event','e','closed',{obligations:[]})).toThrow()
+      expect(next.get('event','e')?.obligations).toContainEqual(added)
+    } finally { next.close() }
+    openState(file).close(true)
+  } finally { gate.resolve(9); await drain }
+})
+
+test('review6 5 a rejected due receipt logs an error and has no unhandled rejection', async()=>{
+  const {root} = fixture()
+  const {L,j,errors} = await dueRouter(root,async()=>9)
+  try {
+    j.write('msg','m','done')
+    j.write('event','e','open',{obligations:[dueReport]})
+    j['store']!.db.exec(`CREATE TRIGGER reject_due BEFORE INSERT ON transitions
+      WHEN json_extract(NEW.fields,'$.obligations[0].state')='met' BEGIN SELECT RAISE(ABORT,'reject due'); END`)
+    L.dueTick()
+    await Bun.sleep(10)
+    expect(errors.join(' ')).toContain('reject due')
+  } finally { await L.stopLanes() }
+})

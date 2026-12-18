@@ -287,6 +287,9 @@ export function createMain(E: MainEnv) {
     if (timer) clearTimeout(timer)
     return active ? new Promise(resolve => drains.push(resolve)) : Promise.resolve()
   }
+  function finished() {
+    if (!--active) for (const drained of drains.splice(0)) drained()
+  }
   async function track(pass: () => Promise<void>) {
     if (stopped || J().failed) return
     active++
@@ -295,9 +298,7 @@ export function createMain(E: MainEnv) {
       // Fatal storage errors have already disabled this Journal and queued
       // the router's alert. Don't reject a fire-and-forget pump as well.
       if (!stopped && !J().failed) throw e
-    } finally {
-      if (!--active) for (const drained of drains.splice(0)) drained()
-    }
+    } finally { finished() }
   }
   let seq = 0
   let restoredThrough = 0
@@ -884,6 +885,7 @@ export function createMain(E: MainEnv) {
     const refs: ItemRef[] = rows.flatMap(r => r.onsen_items ?? [])
     if (!refs.length) return rows
     const { given } = await receiver.receive(refs, hook, binding || 'main-retry', gone => {
+      if (stopped || J().failed) return
       for (const r of rows) if (r.state === 'queued' && r.onsen_items?.some((ref: ItemRef) => gone.has(ref.onsen_item_id))) {
         closeItem(r, { reason: 'onsen_no_longer_waiting' })
         if (r.onsen_items.length > 1) receiver.revisit?.()
@@ -1200,7 +1202,7 @@ export function createMain(E: MainEnv) {
       got = got.filter(r => !hasCallFrom(r.onsen_items, peers) && readyInTurn(r) && !(r.onsen_items && inFlight.has(r.id)))
       if (got.some(r => r.onsen_items)) got = await receiveRows(got, true, () => currentGen() === g && g.prompt_id === prompt && g.state === 'in_turn' && ['idle', 'busy'].includes(member() ?? ''))
     }
-    if (!got.length) return []
+    if (stopped || J().failed || !got.length) return []
     carryResume(g, got, prompt)
     const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
     const all = dg ? [...got, dg] : got
@@ -1711,7 +1713,11 @@ export function createMain(E: MainEnv) {
 
   /** /lanes/main-event: every hook event of the main. The reply is what the hook prints. */
   async function mainEvent(b: MainEvent): Promise<MainReply> {
-    if (J().failed) return {}
+    if (stopped || J().failed) return {}
+    active++
+    try { return await handleMainEvent(b) } finally { finished() }
+  }
+  async function handleMainEvent(b: MainEvent): Promise<MainReply> {
     takeEpoch++                                                             // 1.59.40: a handed-back row may be claimed again
     const pid = Number(b.pid) || 0
     const ev = String(b.event ?? '')

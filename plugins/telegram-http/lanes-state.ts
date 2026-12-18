@@ -24,6 +24,7 @@ function reminder(payload:string): ItemWrite | undefined {
 
 export class Journal {
   private store?: LaneStore
+  private closed = false
   private fault?:Error
   private unsubscribe?:()=>void
   get failed() { return !!this.fault }
@@ -53,6 +54,7 @@ export class Journal {
   lastMain: Row | null = null
   projectionsReady?: Promise<void>
   close() {
+    this.closed = true
     this.unsubscribe?.()
     this.unsubscribe = undefined
     this.store?.close()
@@ -102,6 +104,7 @@ export class Journal {
 
   private open(log = console.warn) {
     if (this.fault) throw this.fault
+    if (this.closed) throw Error('lane Journal closed')
     if (!this.store) {
       // Verification must not run writer recovery, even for a missing file.
       if (this.reader) return this.store = new LaneStore(this.path,true)

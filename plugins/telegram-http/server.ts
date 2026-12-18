@@ -3363,7 +3363,9 @@ function shutdown(reason: string): void {
   if (lockFd !== null) { try { closeSync(lockFd) } catch {} }
   // a roamer: its long poll is told to end (the request in flight may take up to its long-poll timeout to return). Force-exit after 2s.
   setTimeout(() => process.exit(0), 2000)
-  void (tg ? tg.stop() : Promise.resolve()).finally(() => process.exit(0))
+  // Drain lane continuations before normal exit. The existing hard exit
+  // above still bounds shutdown if a transport never settles.
+  void Promise.allSettled([Lanes.stopLanes(), tg?.stop()]).then(() => process.exit(0))
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT', () => shutdown('SIGINT'))
