@@ -3,13 +3,10 @@ import argparse
 import math
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import time
 from collections import deque
-from contextlib import closing, contextmanager
-from itertools import zip_longest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,19 +15,17 @@ TAIL = 10_000
 BATCH = 50
 
 
-@contextmanager
-def reader(path):
-    # A reader may need to initialize WAL shared memory on macOS.
-    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db:
-        db.execute('PRAGMA query_only=ON')
-        yield db
-
-
-def bun(*args):
+def bun(*args, report=False):
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR', 'LANES_TEST_PERSIST_WAL') if k in os.environ}
     env['CRAB_LABS_PLUGINS_ENV'] = '/dev/null'
     return subprocess.Popen(['bun', '--no-env-file', '--no-install', *args],
-                            cwd=PLUGIN, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            cwd=PLUGIN, env=env, stdout=None if report else subprocess.DEVNULL,
+                            stderr=None if report else subprocess.DEVNULL)
+
+
+def verify(phase, db, arg):
+    if bun('test-fixtures/state-store-live-verify.ts', phase, db, str(arg), report=True).wait():
+        raise RuntimeError(f'{phase} verification failed')
 
 
 def finish(proc, phase, start):
@@ -91,34 +86,7 @@ def stage(source, db, interval_ms):
             proc.wait()
     if db.exists():
         raise RuntimeError('premature publication')
-    with reader(db.with_name(db.name + '.pending')) as pending:
-        mark, = pending.execute('SELECT identity FROM migration').fetchone()
-        if int(mark.split(':')[2]) != prefix:
-            raise RuntimeError('wrong pending offset')
-        print('staged', pending.execute('SELECT count(*) FROM transitions').fetchone()[0])
-
-
-def compare(a, b):
-    tables = "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-    names = list(a.execute(tables))
-    if names != list(b.execute(tables)):
-        raise RuntimeError('table list mismatch')
-    total = differences = 0
-    for name, in names:
-        info = a.execute(f'PRAGMA table_info("{name}")')
-        keys = [c[1] for c in sorted(info, key=lambda c: c[5]) if c[5]]
-        order = ','.join(keys) or 'rowid'
-        sql = f'SELECT * FROM "{name}" ORDER BY {order}'
-        count = bad = 0
-        for left, right in zip_longest(a.execute(sql), b.execute(sql)):
-            count += 1
-            bad += left != right
-        total += count
-        differences += bad
-        print(name, count, bad)
-    print('total', total, 'differences', differences)
-    if differences:
-        raise RuntimeError('comparison failed')
+    verify('pending', db.with_name(db.name + '.pending'), prefix)
 
 
 def check(original, root, interval_ms):
@@ -134,8 +102,7 @@ def check(original, root, interval_ms):
     start = time.monotonic()
     script = "import {importState} from './lanes-store.ts';importState(process.argv[1],process.argv[2])"
     finish(bun('-e', script, source, ref), 'offline', start)
-    with reader(db) as a, reader(ref) as b:
-        compare(a, b)
+    verify('compare', db, ref)
 
 
 if __name__ == '__main__':
