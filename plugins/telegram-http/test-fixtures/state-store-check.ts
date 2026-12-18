@@ -50,8 +50,9 @@ try {
   const { Journal: Legacy } = await import(resolve(checkout,'lanes-state.ts'))
   copyFileSync(source,input)
   importState(input,db)
-  console.log('exported',exportState(db,input))
-  const a: Journal = new Legacy(input), b = new Journal(db)
+  const exported = join(root,'rollback.jsonl')
+  console.log('exported',exportState(db,exported))
+  const a: Journal = new Legacy(exported), b = new Journal(db)
   try {
     console.log('loaded',a.load(),b.load())
     compare(a,b)
