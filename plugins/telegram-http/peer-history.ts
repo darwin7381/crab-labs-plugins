@@ -58,12 +58,10 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
       const boundary = main.state === 'in_turn' ? mainSeq.get('prompt_id') ?? seq : mainSeq.get('state') ?? seq
       const start = main.state === 'in_turn' && main.peer_claims?.length
         ? Math.min(boundary,mainSeq.get('peer_claims')!) : boundary
-      // A dated gap after the evidence is as significant as a complete
-      // release there. A clock correction may hide the intervening prompt
-      // from this as-of read. Only undated damage needs the recorded turn.
+      // An undated release may follow a clock jump across prompts.
+      // Only evidence committed after the gap can be independent of it.
       if (db.query(`SELECT 1 FROM evidence_gaps WHERE after_seq>=? AND
-          (ts<=? OR (ts IS NULL AND (gen IS NULL OR (gen=? AND prompt IS ?) OR after_seq<?))) LIMIT 1`)
-          .get(start,at,gen.id,main.prompt_id ?? null,boundary))
+          (ts<=? OR julianday(ts) IS NULL) LIMIT 1`).get(start,at))
         throw Error('incomplete peer claim evidence for the submitting turn')
       apply({...main, pid:stateObject(db,gen.fields).pid})
       if (main.state === 'in_turn') {

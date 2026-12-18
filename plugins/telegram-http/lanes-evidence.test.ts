@@ -78,13 +78,13 @@ test('2 unparseable middle lines do not let old claims cross a damaged turn boun
   expect(Journal.peerTurn(file,at(6),'').lastMain?.peer_claims).toEqual([])
 })
 
-test('2 an undated gap applies to the active prompt only, including retries of an earlier complete turn', () => {
+test('2 an undated gap also blocks retries of an earlier complete turn', () => {
   const {file,src} = fixture()
   writeFileSync(src,line(event)+line(turn)+line(release)+line({...turn,ts:at(4),prompt_id:'damaged'})+'{broken\n'+
     line({...turn,ts:at(6),prompt_id:'fresh'}))
   stageImport(src,file,quiet)
   catchUpState(src,file,quiet)
-  expect(Journal.peerTurn(file,at(2),'').lastMain?.peer_claims).toEqual([claim])
+  expect(()=>Journal.peerTurn(file,at(2),'')).toThrow(/incomplete/)
   expect(()=>Journal.peerTurn(file,at(5),'')).toThrow(/incomplete/)
   expect(Journal.peerTurn(file,at(6),'').lastMain?.peer_claims).toEqual([claim])
 })
@@ -309,7 +309,7 @@ for (const retained of [true,false]) test('2 early v1 diagnostics cannot disable
     expect(j.load()).toBe(5)
     expect(()=>Journal.peerTurn(file,at(5),'')).toThrow(/incomplete/)
     if (retained) {
-      expect(Journal.peerTurn(file,at(2),'').lastMain?.peer_claims).toEqual([claim])
+      expect(()=>Journal.peerTurn(file,at(2),'')).toThrow(/incomplete/)
       expect(Journal.peerTurn(file,at(6),'').lastMain?.peer_claims).toEqual([claim])
     } else {
       expect(()=>Journal.peerTurn(file,at(6),'')).toThrow(/incomplete/)
