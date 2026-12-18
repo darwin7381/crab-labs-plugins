@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileId } from './background-agent-history.ts'
 import { laneViewFields, stateView, viewStateRows } from './lanes-state-file.ts'
-import { readerStatePath } from './lanes-store.ts'
+import { optionalReaderStatePath } from './lanes-store.ts'
 import { recentArchivedLanes } from './lanes-archive.ts'
 import { CHILDREN_RECENT_MS, ChildrenReader, type ChildLane } from './children-view.ts'
 import type { MainShellNotice } from './main-shell-notice.ts'
@@ -118,8 +118,8 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
     },
     lanes: since => {
       const table = lanes.LANES_ON && lanes.__lanesState()?.lanes
-      const cold = recentArchivedLanes(lanesDir, new Date(Date.now() - CHILDREN_RECENT_MS).toISOString(),
-        lanes.__journal()?.path ?? readerStatePath(undefined,registry.o.workspace))
+      const index = lanes.__journal()?.path ?? optionalReaderStatePath(undefined,registry.o.workspace)
+      const cold = index ? recentArchivedLanes(lanesDir, new Date(Date.now() - CHILDREN_RECENT_MS).toISOString(),index) : []
       if (!table) {
         const state = stored.read(join(lanesDir, 'state.json'))
         const live = state.filter(l => l.status === 'running' && sessions.some(s => s.sessionId === l.session_id && isAlive(s.pid)))

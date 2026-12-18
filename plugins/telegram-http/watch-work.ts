@@ -5,7 +5,7 @@ import { fileId } from './background-agent-history.ts'
 import { redact } from './duty-officer.ts'
 import { featureOn } from './onsen-accepts.ts'
 import type { LedgerRec } from './lanes-digest.ts'
-import { readerStatePath } from './lanes-store.ts'
+import { optionalReaderStatePath } from './lanes-store.ts'
 import { readLedger } from './lanes-history.ts'
 import { readOpenTasks, taskListId } from './lanes-open-work.ts'
 import { readContext, type ContextSample } from './watch-context.ts'
@@ -50,7 +50,7 @@ function commitments(dir: string): { visible: Commitment[]; dues: number[] } {
     // bodies, even when many outstanding promises have no due date.
     const rows: LedgerRec[] = [], dues: number[] = []
     const due = (r: LedgerRec) => typeof r.refs.due === 'string' && Number.isFinite(Date.parse(r.refs.due)) ? Date.parse(r.refs.due) : Infinity
-    for (const r of readLedger(dir, readerStatePath())) {
+    for (const r of readLedger(dir, optionalReaderStatePath())) {
       if (!r.refs?.id || typeof r.refs.who !== 'string' || typeof r.refs.what !== 'string') continue
       const at = due(r)
       if (Number.isFinite(at)) dues.push(at)

@@ -299,17 +299,20 @@ if (import.meta.main) {
 // Standalone readers may run with lanes disabled, before the first tg boot.
 // In that case only the independent ledger files exist. Never initialize a
 // database here, as that would shadow a pending state migration.
-export function* readLedger(dir: string, path: string, id?: string, handoff = false): Generator<LedgerRec> {
-  if (stat(path)) {
-    const history = new LaneHistory(dir,path,true)
-    try {
-      history.beginRead()
-      if (history.hasLedger()) {
-        yield* id === undefined ? history.openPromises() : history.messages(id,handoff)
-        return
-      }
-    } finally { history.close() }
-  }
+export function* readLedger(dir: string, path: string | undefined, id?: string, handoff = false): Generator<LedgerRec> {
+  // Finish a filtered read before yielding. A late SQLite error must
+  // neither hide the local ledger nor duplicate a partially read handoff.
+  let indexed: LedgerRec[] | undefined
+  if (path) try {
+    if (stat(path)) {
+      const history = new LaneHistory(dir,path,true)
+      try {
+        history.beginRead()
+        if (history.hasLedger()) indexed = Array.from(id === undefined ? history.openPromises() : history.messages(id,handoff))
+      } finally { history.close() }
+    }
+  } catch { /* unavailable index, fold the independent ledger below */ }
+  if (indexed) { yield* indexed; return }
   const hits: LedgerRec[] = [], promises = new Map<string,LedgerRec>()
   for (const file of journalFiles(join(dir,'ledger.jsonl'))) {
     const fd = openSync(file,'r')

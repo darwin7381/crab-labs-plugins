@@ -55,6 +55,11 @@ export function readerStatePath(dir = process.env.TELEGRAM_STATE_DIR ?? join(hom
   if (!existsSync(path)) (paired?.error ?? console.error)('lanes: missing paired tg database '+path)
   return path
 }
+// Only for views with an independent local source. Ownership and other
+// state-only readers must still fail closed on a missing pairing.
+export function optionalReaderStatePath(...args:Parameters<typeof readerStatePath>) {
+  try { return readerStatePath(...args) } catch { return undefined }
+}
 export const databasePath = (path: string) => path.replace(/\.jsonl$/, '.db')
 export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,session_id,prompt,thread,ms,run_ts,run_id'
 class UninitializedStore extends Error {}

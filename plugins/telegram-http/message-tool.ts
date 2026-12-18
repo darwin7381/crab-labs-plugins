@@ -5,7 +5,7 @@ import type { InboxItem } from './onsen-items.ts'
 import { readLedger } from './lanes-history.ts'
 import { SentRoutes } from './onsen-routes.ts'
 import { stateChanges } from './lanes-retention.ts'
-import { readerStatePath } from './lanes-store.ts'
+import { optionalReaderStatePath, readerStatePath } from './lanes-store.ts'
 import { mailTiming, type BodyDeadline, type MailClock } from './mail-deadline.ts'
 
 export const MESSAGE_TOOL = {
@@ -128,7 +128,7 @@ export class MessageTool {
   }
 
   private *ledgerRows(id: string, handoff = false) {
-    try { yield* readLedger(this.lanesDir, readerStatePath(this.stateDir), id, handoff) } catch {}
+    try { yield* readLedger(this.lanesDir, optionalReaderStatePath(this.stateDir), id, handoff) } catch {}
   }
 
   private handoff(id: string): Message | null {
