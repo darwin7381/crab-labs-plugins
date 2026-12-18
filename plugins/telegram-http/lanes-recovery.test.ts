@@ -310,3 +310,32 @@ test('1 a pending snapshot cannot become authoritative by moving its main file a
   renameSync(src,src+'.backup')
   expect(()=>new Journal(file).load()).toThrow(/pending/)
 })
+
+test('1+5 the surviving parent preserves the committed cursor of a killed automatic worker', () => {
+  const {file,src,dir} = fixture()
+  writeFileSync(src,one)
+  const hook = join(dir,'kill-worker.ts')
+  writeFileSync(hook,`
+    import {LaneStore} from ${JSON.stringify(join(import.meta.dir,'lanes-store.ts'))}
+    const run = LaneStore.prototype.import
+    LaneStore.prototype.import = function(...args) {
+      run.apply(this,args)
+      process.kill(process.pid,'SIGKILL')
+    }
+  `)
+  const parent = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    const [file,hook] = process.argv.slice(1)
+    const spawn = Bun.spawnSync
+    Bun.spawnSync = (cmd,opts) => spawn([cmd[0],'--preload',hook,...cmd.slice(1)],opts)
+    const {Journal} = await import('./lanes-state.ts')
+    try { new Journal(file).load() }
+    catch (e) { if (String(e).includes('SIGKILL')) process.exit(0); throw e }
+    process.exit(1)
+  `,file,hook],{cwd:import.meta.dir})
+  expect(parent.exitCode,parent.stderr.toString()).toBe(0)
+  expect(readdirSync(dir).some(f=>f.startsWith('state.db.import-'))).toBe(true)
+  expect(()=>new Journal(file).load()).toThrow(/interrupted/)
+  expect(stageImport(src,file,quiet).count).toBe(1)
+  expect(catchUpState(src,file,quiet).count).toBe(1)
+  expect([...stateChanges(file)].map(r=>r.id)).toEqual(['first'])
+})

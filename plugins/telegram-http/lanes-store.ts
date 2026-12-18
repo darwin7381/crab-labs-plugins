@@ -699,15 +699,16 @@ function build(input: string, output: string, live: boolean, log: (message: stri
   requireFresh(output,input)
   if (existsSync(archiveDir(target))) throw Error('archive already exists: '+archiveDir(target))
   const tmp = output + '.import-' + randomUUID()
-  try {
-    const result = automatic ? automaticSnapshot(input,tmp,now) : buildSnapshot(input,tmp,live,now)
-    if (live) requireAbsent(output)
-    publish(tmp,target,input,result.mark,live,result.uuid)
-    const { count, invalid } = result
-    log(`lanes: ${live ? 'staged' : 'imported'} ${count} transitions in ${Math.round(performance.now()-start)} ms, ${invalid} malformed JSON lines` +
-      (live ? ' (pending; stop daemon and run catch-up)' : ' (source retained)'))
-    return { count, invalid }
-  } finally { if (!sameFile(tmp,target+'.publishing')) removeSnapshot(tmp) }
+  // A failed or killed worker can already have committed a migration
+  // cursor. Let recovery inspect the private build before deleting anything.
+  const result = automatic ? automaticSnapshot(input,tmp,now) : buildSnapshot(input,tmp,live,now)
+  if (live) requireAbsent(output)
+  publish(tmp,target,input,result.mark,live,result.uuid)
+  removeSnapshot(tmp)
+  const { count, invalid } = result
+  log(`lanes: ${live ? 'staged' : 'imported'} ${count} transitions in ${Math.round(performance.now()-start)} ms, ${invalid} malformed JSON lines` +
+    (live ? ' (pending; stop daemon and run catch-up)' : ' (source retained)'))
+  return { count, invalid }
 }
 
 export function catchUpState(input: string, output: string, log = console.warn) {
