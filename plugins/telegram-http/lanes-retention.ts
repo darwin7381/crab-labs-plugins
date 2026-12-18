@@ -6,7 +6,7 @@ import { headers, messageRefs, openState, databasePath, type Change } from './la
 import { decode } from './lanes-queries.ts'
 import { archivePath, encodeBlock, readBlock, verifiedBlock, type Block, type Entry } from './lanes-gzip.ts'
 type Transition = { seq: number; ts: string; rec: string; id: string; state: string; fields: string }
-type Filter = { record?: [string,string]; registration?: boolean; gen?: string; message?: string; at?: string; reverse?: boolean }
+type Filter = { record?: [string,string]; registration?: boolean; gen?: string; prompt?: string; message?: string; at?: string; reverse?: boolean }
 
 function change({ts,rec,id,state,fields}: Transition): Change {
   return { ts,rec,id,state,...JSON.parse(fields) }
@@ -15,6 +15,7 @@ function* keys(c: Change): Generator<[string,string]> {
   yield [c.rec,c.id]
   if (c.rec === 'main' && c.pid != null) yield ['registration','']
   if (c.rec === 'msg' && typeof c.gen === 'string') yield ['gen',c.gen]
+  if (c.rec === 'msg' && typeof c.prompt_id === 'string') yield ['prompt',c.prompt_id]
   if (c.rec === 'msg' || c.rec === 'run') for (const ref of messageRefs(c)) yield ['message',ref]
 }
 
@@ -104,13 +105,18 @@ export function expire(db: Database, now = Date.now(), days = Number(process.env
 
 // Merge gzip members and live changes by commit sequence. A time filter
 // alone cannot determine the order, even within one registration.
-export function* history(db: Database, f: Filter = {}): Generator<{seq:number; change:Change}> {
+export function* history(db: Database, f: Filter = {}, cache?:Map<number,Entry[]>): Generator<{seq:number; change:Change}> {
   const desc = f.reverse ? ' DESC' : '', compare = (a:number,b:number) => f.reverse ? b-a : a-b
   const args: string[] = [], conditions: string[] = []
   let key: [string,string] | undefined
   if (f.record) { key = f.record; conditions.push('rec=? AND id=?'); args.push(...key) }
   else if (f.registration) { key = ['registration','']; conditions.push('registration=1') }
   else if (f.gen !== undefined) { key = ['gen',f.gen]; conditions.push('gen=?'); args.push(f.gen) }
+  else if (f.prompt !== undefined) {
+    key = ['prompt',f.prompt]
+    conditions.push("rec='msg' AND json_extract(fields,'$.prompt_id')=?")
+    args.push(f.prompt)
+  }
   else if (f.message !== undefined) {
     key = ['message',f.message]; conditions.push('seq IN (SELECT seq FROM message_refs WHERE ref=?)'); args.push(f.message)
   }
@@ -138,7 +144,9 @@ export function* history(db: Database, f: Filter = {}): Generator<{seq:number; c
         }
       }
       if (!b) break
-      for (const entry of readBlock(db,b)) if ('seq' in entry && (!f.at || entry.change.ts<=f.at)
+      let entries = cache?.get(b.block)
+      if (!entries) { entries = readBlock(db,b); cache?.set(b.block,entries) }
+      for (const entry of entries) if ('seq' in entry && (!f.at || entry.change.ts<=f.at)
         && (!key || Array.from(keys(entry.change)).some(([k,v]) => key![0]===k && key![1]===v))) pending.push(entry)
       pending.sort((a,b) => compare(b.seq,a.seq))
     }

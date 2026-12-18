@@ -96,7 +96,12 @@ export function openState(path: string, readonly = false) {
       db.transaction(() => {
         if (db.query('SELECT 1 FROM archive_files LIMIT 1').get())
           throw Error('unverified legacy state archive, restore a verified backup or re-import the full history')
+        if (db.query('SELECT 1 FROM meta WHERE invalid>0').get())
+          throw Error('unlocated legacy evidence gaps, re-import the complete journal')
         db.exec(`ALTER TABLE blocks ADD COLUMN sha256 TEXT;
+          CREATE INDEX change_prompt ON transitions(json_extract(fields,'$.prompt_id'),seq) WHERE rec='msg';
+          CREATE TABLE evidence_gaps(after_seq INTEGER NOT NULL, ts TEXT);
+          CREATE INDEX gaps_by_seq ON evidence_gaps(after_seq);
           CREATE TABLE state_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL);
           INSERT INTO state_identity VALUES(1,lower(hex(randomblob(16))))`)
       }).immediate()
@@ -294,7 +299,15 @@ export class LaneStore extends RowQueries {
       end = next
       if (!text) continue
       let line
-      try { line = JSON.parse(text) } catch { invalid++; continue }
+      try { line = JSON.parse(text) } catch {
+        // Keep the gap in commit order. Only trust the writer's complete
+        // leading ISO timestamp, never fields guessed from a partial object.
+        const time = /^\s*\{\s*"ts"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)"/.exec(text)?.[1]
+        const ts = time && Number.isFinite(Date.parse(time)) ? time : null
+        this.db.query('INSERT INTO evidence_gaps VALUES(?,?)').run(this.count()+batch.length,ts)
+        invalid++
+        continue
+      }
       if (typeof line?.rec !== 'string' || typeof line.id !== 'string') continue
       batch.push({ ...line, ts: line.ts ?? '', state: line.state ?? '' })
       if (batch.length >= 2000 || next - bytes >= 2 ** 20) {

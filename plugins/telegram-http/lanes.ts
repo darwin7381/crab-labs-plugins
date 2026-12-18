@@ -7118,6 +7118,7 @@ export function journalMainPeerClaims(): void {
     journal.write('main', g.id, g.state, { peer_claims: held })
 }
 export function savedMainCall(to: string, ref: string, at: string, stateDir: string): CallReply | null {
+  if (lanesStartup) throw new Error('main router state unavailable')
   if (LANES_ON && (!journal || !main || !events)) throw new Error('main router is starting')
   const past = Journal.peerTurn(journal?.path ?? readerStatePath(stateDir), at, ref, LANES_DIR || undefined)
   const g = past.lastMain

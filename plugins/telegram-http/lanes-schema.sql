@@ -14,6 +14,9 @@ CREATE TABLE transitions(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL
 CREATE INDEX change_time ON transitions(ms,seq);
 CREATE INDEX change_record ON transitions(rec,id,seq);
 CREATE INDEX change_gen ON transitions(gen,seq) WHERE gen IS NOT NULL;
+CREATE INDEX change_prompt ON transitions(json_extract(fields,'$.prompt_id'),seq) WHERE rec='msg';
+CREATE TABLE evidence_gaps(after_seq INTEGER NOT NULL, ts TEXT);
+CREATE INDEX gaps_by_seq ON evidence_gaps(after_seq);
 CREATE INDEX registrations ON transitions(seq) WHERE registration=1;
 CREATE TABLE message_refs(ref TEXT, seq INTEGER, PRIMARY KEY(ref,seq)) WITHOUT ROWID;
 CREATE INDEX message_change ON message_refs(seq);

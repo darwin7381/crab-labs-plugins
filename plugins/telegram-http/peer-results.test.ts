@@ -196,9 +196,9 @@ test('a reserved first result keeps its claim key across a lost ACK and restart'
   expect(f.lookups()).toBe(1)
 })
 
-test('historical Call evidence follows commit order at equal timestamps and ignores stray legacy appends', async () => {
+test('historical Call evidence follows commit order at equal timestamps and refuses concurrent legacy appends', async () => {
   const { Journal } = await import('./lanes-state.ts')
-  const { appendFileSync } = await import('node:fs')
+  const { appendFileSync, renameSync } = await import('node:fs')
   const path = join(fixture().dir, 'state.jsonl'), at = '2026-12-01T00:00:00.000Z'
   let time = Date.parse(at)
   const j = new Journal(path, () => time)
@@ -218,7 +218,8 @@ test('historical Call evidence follows commit order at equal timestamps and igno
   expect(past().get('msg', 'm')?.event).toBe('e')
   expect(past().get('event', 'e')).toMatchObject({ from: 'eve', btcc_msg_id: 'after' })
   appendFileSync(path, '{"rec":"event",')
-  expect(past().get('event', 'e')?.btcc_msg_id).toBe('after')
+  expect(past).toThrow(/not been reconciled/)
+  renameSync(path,path+'.conflict')
   time--
   j.write('event','e','open',{ btcc_msg_id:null })
   expect(past().get('event', 'e')?.btcc_msg_id).toBeUndefined()
