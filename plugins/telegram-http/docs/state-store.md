@@ -153,3 +153,21 @@ transitions，以及同條件且 terminal=1 的 rows。缺有效時間的列留�
   其他欄位是同名摘要，indexed_key 是歸檔討論串的路由鍵，closed_at 可由 rotated.at 補足。
 - `peer-deliveries.sqlite` 由 tg 和 inbox 在實際交付時各自記錄每個 agent、session、peer 的 Onsen id 與 bound_at。
   它包含狀態表無法推知的收件證據，兩個程序都需要寫入，故維持獨立。舊的 peer_cursor、peer_change 已移除。
+
+## 離線驗證
+
+用 99b11fe 的 plugins/telegram-http 作為 OLD_PLUGIN_DIR，兩邊都要能載入相依套件。SCRATCH 指向可寫入、
+空間足夠的私人測試目錄。驗證程式只複製來源，在隨機子目錄執行匯入與比對，正常結束時移除該子目錄。
+最後一個參數是模擬歸檔日期，省略時只比對匯入結果。下列命令從新版本的 plugins/telegram-http 執行。
+
+```sh
+TMPDIR="$SCRATCH" CRAB_LABS_PLUGINS_ENV=/dev/null bun --no-env-file test-fixtures/state-store-check.ts \
+  "$OLD_PLUGIN_DIR" "$SOURCE_COPY" "$SCRATCH" 2027-06-01
+LANES_15961_DIR="$OLD_PLUGIN_DIR" TMPDIR=/tmp CRAB_LABS_PLUGINS_ENV=/dev/null bun test lanes-history.test.ts
+TMPDIR=/tmp CRAB_LABS_PLUGINS_ENV=/dev/null bun test lanes-store.test.ts
+```
+
+第一個命令逐列比較原 fold 與新庫的所有欄位、未完集合、lastMain 和訊息計數，再按原始順序核對每筆 change。
+每個差異輸出類別及從 1 開始的序號，另以 0 表示整體計數或 lastMain。任何差異或執行中斷都以非零結束。
+第二個命令包含四個從舊版啟動再換新版的測試，沒有指定舊版目錄時略過。第三個命令包含交易中 SIGKILL、
+讀取快照和跨語言測試，後者使用 Python 3 標準庫的 SQLite。
