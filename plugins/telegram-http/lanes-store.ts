@@ -114,7 +114,14 @@ function connectState(path: string, readonly: boolean) {
     db.exec('PRAGMA busy_timeout=5000; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON')
     const version = () => (db.query('PRAGMA user_version').get() as any).user_version
     // Never bootstrap a pre-existing SQLite file, even after VACUUM.
-    if (!fresh && !version()) throw new UninitializedStore('empty or unknown state.db schema')
+    if (!fresh && !version()) {
+      // A reset header does not prove that an import file is disposable.
+      // Even an unknown schema can be the only surviving committed copy.
+      const reason = 'empty or unknown state.db schema'
+      if (db.query('SELECT 1 FROM sqlite_schema LIMIT 1').get() ||
+          (db.query('PRAGMA page_count').get() as any).page_count > 1) throw Error(reason)
+      throw new UninitializedStore(reason)
+    }
     if (!readonly) {
       if ((db.query('PRAGMA journal_mode=WAL').get() as any).journal_mode !== 'wal') throw Error('state requires WAL')
       db.exec('PRAGMA synchronous=FULL')
@@ -810,13 +817,15 @@ function interruptedSnapshot(path:string) {
         db = connectState(tmp,true)
         if (db.query('SELECT 1 FROM migration LIMIT 1').get()
             || db.query("SELECT 1 FROM sqlite_sequence WHERE name='transitions' AND seq>0").get()
-            || db.query('SELECT 1 FROM evidence_gaps LIMIT 1').get()) {
+            || db.query('SELECT 1 FROM evidence_gaps LIMIT 1').get()
+            || (db.query("SELECT 1 FROM sqlite_schema WHERE name='import_progress'").get()
+                && db.query('SELECT 1 FROM import_progress WHERE offset>0').get())) {
           if (snapshot) throw Error('multiple interrupted state migrations')
           snapshot = tmp
           continue
         }
       } catch (e) {
-        if (!(e instanceof UninitializedStore) || unsafeSidecars(tmp)) throw e
+        if (!(e instanceof UninitializedStore) || unsafeSidecars(tmp) || existsSync(archiveDir(tmp))) throw e
       } finally { db?.close(true) }
     } else if (unsafeSidecars(tmp) || existsSync(archiveDir(tmp))) {
       throw Error('missing interrupted state snapshot with SQLite data or unexpected archive entry')

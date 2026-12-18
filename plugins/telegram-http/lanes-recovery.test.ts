@@ -479,3 +479,21 @@ test('review3 8 repair the previous catch-up leaving its stage intent after sour
     expect(readdirSync(dir).filter(n=>/pending|publishing|import-/.test(n))).toEqual([])
   } finally { boot.close() }
 })
+
+for (const damaged of [false,true]) test('review3 1 never discard an old committed build without a fingerprint, damaged header='+damaged, async () => {
+  const {root,file,src} = fixture()
+  const tmp = file+'.import-'+crypto.randomUUID()
+  const db = openState(tmp)
+  db.exec(`INSERT INTO transitions(ts,rec,id,state,fields) VALUES('','wake','one','wake','{}')`)
+  if (damaged) db.exec('PRAGMA user_version=0')
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  db.close()
+  writeFileSync(src,'')
+  await disabled(root)
+  expect(()=>stageImport(src,file,quiet)).toThrow(/schema|fingerprint/)
+  expect(existsSync(file)).toBe(false)
+  expect(existsSync(src)).toBe(true)
+  expect(existsSync(tmp)).toBe(true)
+  using saved = new Database(tmp,{readonly:true})
+  expect(saved.query('SELECT count(*) n FROM transitions').get()).toEqual({n:1})
+})
