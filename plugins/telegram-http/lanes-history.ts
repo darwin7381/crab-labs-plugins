@@ -1,12 +1,12 @@
-// Rebuildable on-disk indexes. JSONL is authoritative. An index transaction
-// advances its byte cursor with its rows, including across an interrupted roll.
-// Only the tg daemon writes journals. Inbox and watch readers can catch up too.
+// Only tg advances offsets for the separate ledger, lifecycle and routing files.
+// The inbox and watch use read-only connections to the same state database.
+import { openState, statePath } from './lanes-store.ts'
 import { Database } from 'bun:sqlite'
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
 import { basename, join } from 'node:path'
 import { parseLedgerLine, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
 import { journalFiles, journalLines, journalNames, type JournalName } from './journal-files.ts'
-import { journalIndexName, openLaneIndex, setAsideIndex } from './lanes-index.ts'
+
 
 type Source = { id: number; bytes: number; size: number; mtime: number; tail: string; name: string }
 type FileMark = { key: string; version: string }
@@ -25,23 +25,15 @@ function stat(path: string): Stats | null {
 export class LaneHistory {
   private db: Database
   private live = new Map<JournalName, FileMark>()
-  constructor(readonly dir: string) {
-    this.db = LaneHistory.openIndex(dir)
-  }
-  // The Telegram and inbox daemons can each reach the index first. Add
-  // take's tables atomically alongside the 1.59.54 offsets, leaving both
-  // 1.59.53's full-text database and any legacy peer index untouched.
-  static openIndex(dir: string): Database {
-    return openLaneIndex(join(dir, journalIndexName), db => {
+  constructor(readonly dir: string, readonly path = statePath(dir), readonly reader = false) {
+    this.db = openState(path,reader)
+    if (reader) return
+    const db = this.db
+    try {
       db.transaction(() => {
         db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
         bytes INTEGER DEFAULT 0, size INTEGER DEFAULT 0, mtime REAL DEFAULT 0, tail TEXT DEFAULT '', UNIQUE(journal,ident));
-      CREATE TABLE IF NOT EXISTS peer_cursor(file TEXT, bytes INTEGER, mtime REAL, tail TEXT, invalid INTEGER);
-      CREATE TABLE IF NOT EXISTS peer_change(rec TEXT, id TEXT, field TEXT, pos INTEGER, ts TEXT, value TEXT,
-        PRIMARY KEY(rec,id,field,pos)) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS peer_registration ON peer_change(pos) WHERE field='pid';
-      CREATE INDEX IF NOT EXISTS peer_binding ON peer_change(value,id) WHERE rec='msg' AND field='gen';
       CREATE TABLE IF NOT EXISTS life(src INTEGER REFERENCES src ON DELETE CASCADE, lane TEXT, kind TEXT, ts TEXT, fresh INTEGER);
       CREATE INDEX IF NOT EXISTS life_lane ON life(lane,kind);
       CREATE INDEX IF NOT EXISTS life_closed ON life(lane) WHERE kind!='exit';
@@ -82,26 +74,10 @@ export class LaneHistory {
           END;
         `)
       }).immediate()
-    })
+    } catch (e) { db.close(); throw e }
   }
   hasLedger() { return !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
   close() { this.db.close() }
-
-  // A restored workspace may come with a populated index for entirely
-  // different inodes. Count missing bytes across segments, even on upgrade.
-  needsBootstrap() {
-    let bytes = 0
-    for (const name of journalNames) for (const path of journalFiles(join(this.dir, name + '.jsonl'))) {
-      const st = stat(path)
-      if (!st) continue
-      const saved = this.db.query<Source, [string, string]>('SELECT * FROM src WHERE journal=? AND ident=?')
-        .get(name, st.dev + ':' + st.ino)
-      if (saved && st.size === saved.size && st.mtimeMs === saved.mtime) continue
-      bytes += saved && st.size > saved.size ? st.size - saved.bytes : st.size
-      if (bytes >= 8 * 1024 * 1024) return true
-    }
-    return false
-  }
 
   private record(name: JournalName, src: number, text: string, start: number, bytes: number) {
     if (name === 'ledger') {
@@ -148,6 +124,7 @@ export class LaneHistory {
   }
 
   sync(name: JournalName): this {
+    if (this.reader) return this
     const path = join(this.dir, name + '.jsonl'), st = stat(path)
     const key = st ? st.dev + ':' + st.ino : '-', version = st ? st.size + ':' + st.mtimeMs : String(stat(this.dir)?.mtimeMs)
     const before = this.live.get(name)
@@ -257,34 +234,49 @@ export class LaneHistory {
 }
 
 let current: LaneHistory | undefined
-export function laneHistory(dir: string): LaneHistory {
-  if (current?.dir !== dir) { current?.close(); current = undefined; current = new LaneHistory(dir) }
+export function laneHistory(dir: string, path = current?.dir === dir ? current.path : statePath(dir)): LaneHistory {
+  if (current?.dir !== dir || current.path !== path) {
+    current?.close()
+    current = undefined
+    current = new LaneHistory(dir,path)
+  }
   return current
 }
 
-/** A legacy journal can be hundreds of MiB. Let a short-lived process pay
- * the initial parser/JIT/allocator high-water, then reuse its durable cursors.
- * Steady-state writes and all reads stay in the daemon. */
-export function prepareLaneHistory(dir: string): void {
-  const history = laneHistory(dir)
-  const path = join(dir, journalIndexName)
-  let original: Stats | null = null
-  try {
-    original = stat(path)
-    if (history.needsBootstrap()) {
-      const result = Bun.spawnSync([process.execPath, '--smol', '--no-env-file', import.meta.path, dir], { stdout: 'ignore', stderr: 'pipe' })
-      if (!result.success) console.warn('lane journal bootstrap exited %s, resuming from its committed index cursor', result.exitCode)
-    }
-    for (const name of journalNames) history.sync(name)
-  } catch (e) {
-    history.close()
-    current = undefined
-    setAsideIndex(path, e, original)
-    for (const name of journalNames) laneHistory(dir).sync(name)
-  }
+export function prepareLaneHistory(dir: string, path: string): void {
+  const history = laneHistory(dir,path)
+  for (const name of journalNames) history.sync(name)
 }
 
-if (import.meta.main) {
-  const history = new LaneHistory(process.argv[2]!)
-  try { for (const name of journalNames) history.sync(name) } finally { history.close() }
+// Standalone readers may run with lanes disabled, before the first tg boot.
+// In that case only the independent ledger files exist. Never initialize a
+// database here, as that would shadow a pending state migration.
+export function* readLedger(dir: string, path: string, id?: string, handoff = false): Generator<LedgerRec> {
+  if (stat(path)) {
+    const history = new LaneHistory(dir,path,true)
+    try {
+      if (history.hasLedger()) {
+        yield* id === undefined ? history.openPromises() : history.messages(id,handoff)
+        return
+      }
+    } finally { history.close() }
+  }
+  const hits: LedgerRec[] = [], promises = new Map<string,LedgerRec>()
+  for (const file of journalFiles(join(dir,'ledger.jsonl'))) {
+    const fd = openSync(file,'r')
+    try {
+      for (const {text} of journalLines(fd)) {
+        const r = parseLedgerLine(text)
+        if (!r) continue
+        if (id !== undefined) {
+          if (handoff ? r.kind === 'escalation' && r.refs?.handoff === id :
+            r.kind === 'action' && String(r.refs?.btcc_msg_id).replace(/^mesh-/,'') === id) hits.push(r)
+        } else if (r.lane === 'main') {
+          if (r.kind === 'commitment' && r.refs?.from === 'main-tool') promises.set(r.refs.id,r)
+          if (r.kind === 'action') promises.delete(r.refs?.commitment_done)
+        }
+      }
+    } finally { closeSync(fd) }
+  }
+  yield* (id === undefined ? Array.from(promises.values()) : hits).reverse()
 }

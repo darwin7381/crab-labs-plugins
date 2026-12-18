@@ -117,7 +117,8 @@ export function daemonChildren(dir: string, registry: Registry, lanes: LaneSourc
     },
     lanes: since => {
       const table = lanes.LANES_ON && lanes.__lanesState()?.lanes
-      const cold = recentArchivedLanes(lanesDir, new Date(Date.now() - CHILDREN_RECENT_MS).toISOString())
+      const cold = recentArchivedLanes(lanesDir, new Date(Date.now() - CHILDREN_RECENT_MS).toISOString(),
+        lanes.__journal()?.path ?? join(process.env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'telegram'), 'lanes', 'state.db'))
       if (!table) {
         const state = stored.read(join(lanesDir, 'state.json'))
         const live = state.filter(l => l.status === 'running' && sessions.some(s => s.sessionId === l.session_id && isAlive(s.pid)))

@@ -1,11 +1,11 @@
-// Archived bodies remain in JSONL. The disposable offset index also holds the
+// Archived bodies remain in JSONL. The state database also holds the
 // fields used by lists, topic ownership and anchor collision checks.
 import { Database } from 'bun:sqlite'
 import { closeSync, copyFileSync, existsSync, fstatSync, fsyncSync, openSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { journalLines } from './journal-files.ts'
-import { openLaneIndex } from './lanes-index.ts'
+import { openState, statePath } from './lanes-store.ts'
 import type { Sent } from './lanes-threads.ts'
 import type { Lane, Thread } from './lanes.ts'
 
@@ -48,13 +48,12 @@ function readRecord(fd: number, ref: Offset): ArchiveRecord {
 
 // Children can still be visible for 30 minutes when an operator selects a very
 // short retention interval. The inbox daemon only opens the index for reading.
-export function* recentArchivedLanes(dir: string, since: string): Generator<Lane> {
-  const index = join(dir, 'lanes-archive-index.sqlite')
+export function* recentArchivedLanes(dir: string, since: string, index = statePath(dir)): Generator<Lane> {
   if (!existsSync(index)) return
   let db: Database | undefined
   try {
-    db = new Database(index, { readonly: true })
-    db.exec('PRAGMA busy_timeout=5000')
+    db = openState(index,true)
+    if (!existsSync(join(dir,'lanes-archive.jsonl'))) return
     const fd = openSync(join(dir, 'lanes-archive.jsonl'), 'r')
     try {
       const st = fstatSync(fd)
@@ -75,13 +74,10 @@ export function* recentArchivedLanes(dir: string, since: string): Generator<Lane
 export class LaneArchive {
   private db: Database
   readonly path: string
-  constructor(dir: string, private warn: (message: string) => void = console.warn) {
+  constructor(dir: string, private warn: (message: string) => void = console.warn, path = statePath(dir)) {
     this.path = join(dir, 'lanes-archive.jsonl')
-    const index = join(dir, 'lanes-archive-index.sqlite')
-    this.db = openLaneIndex(index, db => {
-      this.db = db
-      this.initialize()
-    })
+    this.db = openState(path)
+    try { this.initialize() } catch (e) { this.db.close(); throw e }
   }
   private initialize() {
     this.db.exec(`
@@ -95,17 +91,6 @@ export class LaneArchive {
       CREATE INDEX IF NOT EXISTS thread_key ON thread(indexed_key);
       CREATE INDEX IF NOT EXISTS thread_peer ON thread(peer);
     `)
-    // Rebuild projections from the append-only source after an index upgrade.
-    const oldThread = !this.db.query("SELECT 1 FROM pragma_table_info('thread') WHERE name='last'").get()
-    const oldLane = !this.db.query("SELECT 1 FROM pragma_table_info('lane') WHERE name='created'").get()
-    if (oldThread || oldLane) this.db.transaction(() => {
-      if (oldThread) {
-        this.db.exec('ALTER TABLE thread ADD COLUMN last TEXT; ALTER TABLE thread ADD COLUMN key_kind TEXT; ALTER TABLE thread ADD COLUMN alias_of TEXT; DELETE FROM cursor')
-      }
-      if (oldLane) {
-        this.db.exec('ALTER TABLE lane ADD COLUMN created TEXT; DELETE FROM cursor')
-      }
-    }).immediate()
     this.sync()
   }
   private sync(rebuild = false) {

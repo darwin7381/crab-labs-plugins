@@ -12,7 +12,7 @@
  *   inbox (agent-inbox daemon): forwards every mesh inbound to the tg router (/lanes/route);
  *         performs mesh sends for lanes (/lanes/send — it holds the agent's mesh credential);
  *         writes into its own MCP stream of the main what the tg daemon offers it (/lanes/offer).
- * The tg daemon is the one writer of the lanes state (lanes-state.ts: the journal <state dir>/lanes/state.jsonl).
+ * The tg daemon is the one writer of the lanes state (lanes-state.ts: the journal <state dir>/lanes/state.db).
  * M1 + M2 (lanes-main.ts): what is delivered to the main and whether it was consumed; the main's own record, moved only by
  * its hook events (lanes-hooks/main-hook.py → /lanes/main-event) and kill -0.
  *
@@ -202,7 +202,7 @@ export interface LanesDeps {
   transcriptDir: string
   httpPort: number
   log: Log
-  /** the daemon's state dir: the journal is <stateDir>/lanes/state.jsonl (default: the lanes dir) */
+  /** the daemon's state dir: the journal is <stateDir>/lanes/state.db (default: the lanes dir) */
   stateDir?: string
   /** write a notification into MCP session `sid` when its stream is open (server.ts); false = not written */
   notifySession?: (sid: string, notif: Notif) => Promise<boolean>
@@ -364,13 +364,13 @@ export function lanesInit(deps: LanesDeps): void {
       try { rotateJournal(join(LANES_DIR, name + '.jsonl'), 0, journalLimit()) }
       catch (e) { D.log('warn', `lanes: rotation of ${name} failed: ${e}`) }
     }
-    try { prepareLaneHistory(LANES_DIR) }
+    journal?.close()
+    journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.db'))
+    journal.load(!!itemReceiver, LANES_DIR, stateWarning)
+    try { prepareLaneHistory(LANES_DIR, journal.path) }
     catch (e) { D.log('warn', `lanes: journal index unavailable: ${e}`) }
     loadState()
     if (retitleThreads('start')) saveState()        // WO-164 titles: the open threads get their titles from the key (Onsen: at the handshake's sync)
-    journal?.close()
-    journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.jsonl'))
-    journal.load(!!itemReceiver, LANES_DIR, stateWarning)
     itemReceiver?.claims.restoreMessageIds(journal)
     if (onsenTap?.journal) journal.observe(onsenTap.journal)          // Onsen step 3 (WO-143): read-only
     journal.observeLines(l => { if (wakeTap && l.rec === 'wake') tapWake(l) })   // WO-147: the hand-over decisions' wake lines (read only; nothing without a tap)
@@ -404,7 +404,10 @@ export function lanesInit(deps: LanesDeps): void {
     if (S.steering) { S.steering = {}; saveState() }
     archiveOldLanes()
     if (archiveTimer) clearInterval(archiveTimer)
-    archiveTimer = setInterval(archiveOldLanes, 3600_000)
+    archiveTimer = setInterval(() => {
+      archiveOldLanes()
+      expireState(journal)
+    }, 3600_000)
     archiveTimer.unref()
     deliveryModeChanged()
     setInterval(() => { void main.tick(); checkLaneStalls() }, 5_000).unref()       // M2: kill -0, the stuck rule; M1: the offer
@@ -997,6 +1000,14 @@ const threadViewFields = ['id', 'lane', 'peer', 'last', 'state', 'stopped', 'sto
 let S: State
 let rowFile: StateRowFile | undefined
 let archive: LaneArchive | undefined
+// Yield between bounded commits. A new initialization cancels the old sweep.
+function expireState(owner: Journal) {
+  if (owner !== journal) return
+  try {
+    const batch = owner.expire()
+    if (batch.rows || batch.transitions) setTimeout(() => expireState(owner), 25).unref()
+  } catch (e) { D.log('error', `lanes: state archive failed: ${e}`) }
+}
 let archiveTimer: ReturnType<typeof setInterval> | undefined
 // An addressed lane or thread becomes mutable again. Lists and passive views use
 // the index projections, so observing yesterday’s work never makes it resident.
@@ -1070,7 +1081,7 @@ function archiveOldLanes(): void {
   }
   try {
     if (!cold.length) { archive?.compact(); return }
-    archive ??= new LaneArchive(LANES_DIR, message => D.log('warn', message))
+    archive ??= new LaneArchive(LANES_DIR, stateWarning, journal.path)
     // Archive a thread only with its current owner and after its last activity.
     const threads = new Map<string, SavedThread>()
     for (const l of cold) {
@@ -1109,7 +1120,7 @@ function loadState(): void {
   rowFile = undefined
   archive?.close()
   archive = undefined
-  try { if (existsSync(join(LANES_DIR, 'lanes-archive.jsonl'))) archive = new LaneArchive(LANES_DIR, message => D.log('warn', message)) }
+  try { if (existsSync(join(LANES_DIR, 'lanes-archive.jsonl'))) archive = new LaneArchive(LANES_DIR, stateWarning, journal.path) }
   catch (e) { D.log('warn', `lanes: archive index unavailable: ${e}`) }
   S = readJson<State>(statePath(), null as unknown as State) ?? ({} as State)
   S.counters ??= {}; S.lanes ??= {}; S.threads ??= {}; S.outbound ??= {}; S.botmsgs ??= {}; S.topics ??= {}; S.tickets ??= {}; S.pushes ??= {}; S.followups ??= {}
@@ -7071,7 +7082,7 @@ export function journalMainPeerClaims(): void {
 }
 export function savedMainCall(to: string, ref: string, at: string, stateDir: string): CallReply | null {
   if (LANES_ON && (!journal || !main || !events)) throw new Error('main router is starting')
-  const past = Journal.peerTurn(journal?.path ?? join(stateDir, 'lanes', 'state.jsonl'), at, ref, LANES_DIR || undefined)
+  const past = Journal.peerTurn(journal?.path ?? join(stateDir, 'lanes', 'state.db'), at, ref, LANES_DIR || undefined)
   const g = past.lastMain
   const held: (HeldCall & { claim?: string; event: string })[] = g?.state === 'in_turn' ? g.peer_claims ?? [] : []
   const bound = held.map(c => past.get('event', c.event)).filter((e): e is Row => !!e)

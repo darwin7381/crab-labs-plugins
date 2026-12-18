@@ -14,7 +14,7 @@ export type Change = { ts: string; rec: string; id: string; state: string; [key:
 export const statePath = (dir: string) => join(dir, 'lanes', 'state.db')
 export const databasePath = (path: string) => path.replace(/\.jsonl$/, '.db')
 export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,session_id,prompt,thread,ms,run_ts,run_id'
-const schema = `
+const schema = () => `
   CREATE TABLE meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), n INTEGER NOT NULL,
     messages INTEGER NOT NULL, last_message INTEGER NOT NULL, last_main TEXT, pid INTEGER, invalid INTEGER NOT NULL);
   INSERT INTO meta VALUES(1,0,0,0,NULL,NULL,0);
@@ -66,7 +66,7 @@ export function openState(path: string, readonly = false) {
       if (!version()) db.transaction(() => {
         if (!version()) {
           if (db.query('SELECT 1 FROM sqlite_master LIMIT 1').get()) throw Error('unknown state schema')
-          db.exec(schema)
+          db.exec(schema())
         }
       }).immediate()
     }

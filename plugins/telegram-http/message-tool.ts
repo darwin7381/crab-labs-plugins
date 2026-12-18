@@ -1,10 +1,11 @@
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomic } from './atomic-json.ts'
 import type { InboxItem } from './onsen-items.ts'
-import { laneHistory } from './lanes-history.ts'
+import { readLedger } from './lanes-history.ts'
 import { SentRoutes } from './onsen-routes.ts'
-import { linesBack } from './transcript-lines.ts'
+import { stateChanges } from './lanes-retention.ts'
+import { statePath } from './lanes-store.ts'
 import { mailTiming, type BodyDeadline, type MailClock } from './mail-deadline.ts'
 
 export const MESSAGE_TOOL = {
@@ -45,18 +46,6 @@ function show(m: Message, part: number, arg: unknown): string {
 
 function readJson(path: string): any {
   try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
-}
-
-// Only called on demand. Read backwards so a recent hit needn't load a member's whole history.
-function* matchingRows(path: string, id: string) {
-  let fd: number
-  try { fd = openSync(path, 'r') } catch { return }
-  try {
-    for (const { text } of linesBack(fd, fstatSync(fd).size, 0, Infinity)) {
-      if (!text.includes(id)) continue
-      try { const row = JSON.parse(text); if (row && typeof row === 'object') yield row } catch {}
-    }
-  } catch {} finally { closeSync(fd) }
 }
 
 function fullResponse(row: any, ref: Ref): Message | null {
@@ -134,7 +123,7 @@ export class MessageTool {
   }
 
   private *ledgerRows(id: string, handoff = false) {
-    try { yield* laneHistory(this.lanesDir).sync('ledger').messages(id, handoff) } catch {}
+    try { yield* readLedger(this.lanesDir, statePath(this.stateDir), id, handoff) } catch {}
   }
 
   private handoff(id: string): Message | null {
@@ -166,7 +155,7 @@ export class MessageTool {
         line: it.kind, from: it.sender, to: this.agent, at: p?.sent_at ?? it.at, sender_tz: p?.sender_tz, text: it.kind === 'peer_mail' && typeof p?.body === 'string' ? p.body : p?.text })
     }
     // Pre-upgrade run records carry the event before display formatting. M1 also keeps the peer notification.
-    for (const r of matchingRows(join(this.stateDir, 'lanes', 'state.jsonl'), ref.number)) {
+    for (const r of stateChanges(statePath(this.stateDir), { message: ref.number, reverse: true })) {
       if (ref.line && hits.has(ref.line)) break
       if (r.rec === 'run' && r.ev) {
         for (const e of [r.ev, ...(Array.isArray(r.extra) ? r.extra : []), ...(Array.isArray(r.steered) ? r.steered : [])]) {
