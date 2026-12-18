@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { journalFiles, journalTail, rotateJournal } from './journal-files.ts'
@@ -355,6 +355,33 @@ test('round14 a lagging index reads only handoff hits and complete rows after th
     } finally { JSON.parse = parse }
     expect(h.hasLedger()).toBe(false) // the reader never advances the writer's cursor
     expect(reads).toBe(5) // two index hits plus three complete tail rows
+  } finally { h.close() }
+})
+
+test('round14 an append can change mtime before the new size is visible',()=>{
+  const root = dir(), file = join(root,'ledger.jsonl'), id = 'ho-17'
+  const row = (text:string,handoff=id)=>JSON.stringify({kind:'escalation',text,refs:{handoff}})+'\n'
+  const prefix = row('other','ho-18').repeat(10)
+  writeFileSync(file,prefix+row('original'))
+  const h = new LaneHistory(root).sync('ledger')
+  const read = ()=>[...readLedger(root,h.path,id,true)].map(r=>r.text)
+  const parse = JSON.parse
+  let reads = 0
+  try {
+    // Pin the intermediate state for the entire lookup, including fstat.
+    utimesSync(file,1,1)
+    expect(h.hasLedger()).toBe(false)
+    JSON.parse = (text,reviver)=>{
+      const r = parse(text,reviver)
+      if (r?.kind==='escalation') reads++
+      return r
+    }
+    try { expect(read()).toEqual(['original']) } finally { JSON.parse = parse }
+    expect(reads).toBe(1)
+    // Same size but a changed cursor marker must invalidate the old hit.
+    writeFileSync(file,prefix+row('original','ho-18'))
+    utimesSync(file,2,2)
+    expect(read()).toEqual([])
   } finally { h.close() }
 })
 

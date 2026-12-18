@@ -89,7 +89,7 @@ export class LaneHistory {
       }).immediate()
     } catch (e) { this.close(); throw e }
   }
-  // Only growth of the same live file can extend the indexed prefix.
+  // Only the append-only live file can extend the indexed prefix.
   // A roll, replacement or changed older segment still needs the file fallback.
   private ledgerIndex(): { tail?: Source } | undefined {
     if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='src'").get()) return
@@ -102,7 +102,8 @@ export class LaneHistory {
       const st = stat(path), row = byName.get(basename(path))
       if (!st || !row || row.ident !== st.dev + ':' + st.ino) return
       if (row.size === st.size && row.mtime === st.mtimeMs) continue
-      if (path !== live || st.size <= row.size) return
+      // stat can see a new mtime before the append changes the size.
+      if (path !== live || st.size < row.size) return
       tail = row
     }
     return { tail }
@@ -255,8 +256,8 @@ export class LaneHistory {
       const fd = openSync(join(this.dir,src.name),'r')
       try {
         const st = fstatSync(fd)
-        if (src.ident !== st.dev + ':' + st.ino || st.size <= src.size || marker(fd,src.bytes) !== src.tail)
-          throw Error('ledger changed during tail lookup')
+        // An intact cursor with no visible growth is a valid empty tail.
+        if (src.ident !== st.dev + ':' + st.ino || st.size < src.size || marker(fd,src.bytes) !== src.tail) return
         // bytes ends at the last LF. size may include part of the next row.
         for (const {text} of linesBack(fd,st.size,src.bytes,Infinity)) {
           const r = parseLedgerLine(text)
@@ -264,7 +265,10 @@ export class LaneHistory {
         }
       } finally { closeSync(fd) }
     }
-    for (const row of this.messages(id,handoff)) hits.push(row)
+    for (const row of this.messages(id,handoff)) {
+      if (src && !matchesMessage(row,id,handoff)) return
+      hits.push(row)
+    }
     return hits
   }
   promises() { return [...this.openPromises()] }
