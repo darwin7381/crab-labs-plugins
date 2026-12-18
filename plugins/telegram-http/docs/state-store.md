@@ -16,7 +16,8 @@
   message 查裸數字時會合併全文快取、待收訊息、狀態與 ledger 的種類。同號 call 和 mail 並存時要求指定
   `mesh N` 或 `mail-N`。本機快取、state、ledger 原檔和索引使用同一個數字鍵，舊索引也查 `mail-N`。
   每次查詢用同一條 query_only 連線讀取 state 和 ledger 索引，以 `ledger_msg` 分別查兩個鍵，依 id 倒序合併。
-  索引收齊指定鍵的命中才交給 message，在查遠端前關庫。尚未配對、索引落後或讀取失敗時，
+  追加 ledger 時若索引落後，只倒讀游標之後的完整新行，和同一讀交易的索引命中合併。
+  收齊指定鍵的命中才交給 message，在查遠端前關庫。尚未配對、無法驗證索引或讀取失敗時，
   從本機最新分段的檔尾倒讀。列出分段前和開檔後核對 `ledger.jsonl` 的 inode，遇到輪替重新列檔一次。
   通話與信件讀到指定種類的全文，或確認同號有兩種訊息時就停。分段讀不到時記 error，跳過該段並保留其他命中。
   交接仍須收齊原文和所有補充，若有分段讀取失敗就不顯示部分交接。
@@ -89,6 +90,7 @@ inbox 僅對明確拒收並標示可重試的 outbound 本機回報依序等候 
 詳見[已知問題](state-store-known-issues.md)。
 `/healthz` 顯示 `lanes_on=false` 和 `lanes_state=failed`。Telegram 的 polling 可繼續。
 保留現場，停止相關讀寫者，查清外來連線或權限問題，核對整套資料和外部收據後再重啟。
+[第十四輪驗證](state-store-round14.md)列出追加 ledger 時完整交接的查詢延遲、解析筆數與重測指令。
 [第十三輪驗證](state-store-review9.md)列出停機拒絕、本機提醒間隔、分段輪替與未配對查詢的實測。
 [第十二輪驗證](state-store-review8.md)列出與舊版的行為對照、逐件測試、移除的程式行數和私人複本比對。
 [第十一輪驗證](state-store-review7.md)列出磁碟錯誤、停機、提醒、Call 釋放和單一訊息查詢的測試。
@@ -441,8 +443,11 @@ transitions，只補寫缺口位置，不重播資料。比對結果衝突時停
   `life(src,lane,kind,ts,fresh)` 記關閉或新鮮 token 數，`route(src,lane,rule,sender)` 記分流。
 - `ledger` 的 id 是順序，src、start、bytes 是來源位置，ms、lane、event、kind 是選取欄。
   record、settles 是更正關係，handoff、msg、promise 是交接、訊息、承諾識別碼。
-  watch 和 message 使用索引前先比對 ledger 的分段集合、檔名、dev/ino、大小與 mtime。來源超前、
-  被換掉或有分段移除時直接讀來源。唯讀連線不會寫入修補索引。
+  watch 和 message 使用索引前先比對 ledger 的分段集合、檔名、dev/ino、大小與 mtime。watch 只用同步完成的索引。
+  message 查編號時，若只有 `ledger.jsonl` 的大小增加或 mtime 改變，開檔後再核對 dev/ino、大小與游標前的標記。
+  在只追加的前提下，mtime 可能先變，這時檔尾可暫時沒有新行。從開檔時的檔尾倒讀到 `src.bytes`，
+  略過最後未換行的記錄。尾端命中在前，索引命中在後，交接顯示時再反轉為原文、補充的順序。
+  輪替、縮檔、標記不符或舊段變動時改讀來源。唯讀連線不會寫入修補索引。
   `folded` 解析帳本更正，`open_promise(promise,id)` 記未結承諾。這些檔案不包含車道狀態的 transitions。
 - `cursor(ino,bytes)` 只追蹤獨立的 lanes-archive.jsonl 車道與討論串資料。lane、thread 的 start、bytes 指向原文，
   其他欄位是同名摘要，indexed_key 是歸檔討論串的路由鍵，closed_at 可由 rotated.at 補足。
