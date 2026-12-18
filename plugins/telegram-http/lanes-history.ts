@@ -7,6 +7,7 @@ import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from '
 import { basename, join } from 'node:path'
 import { parseLedgerLine, peerReference, type LedgerLookup, type LedgerRec } from './lanes-digest.ts'
 import { journalFiles, journalLines, journalNames, type JournalName } from './journal-files.ts'
+import { linesBack } from './transcript-lines.ts'
 
 
 type Source = { id: number; bytes: number; size: number; mtime: number; tail: string; name: string }
@@ -325,22 +326,28 @@ export function* readLedger(dir: string, path: string | Database | undefined, id
     }
   } catch { /* unavailable index, fold the independent ledger below */ }
   if (indexed) { yield* indexed; return }
-  const hits: LedgerRec[] = [], promises = new Map<string,LedgerRec>()
-  for (const file of journalFiles(join(dir,'ledger.jsonl'))) {
+  // MessageTool can stop at a full typed hit or a call/mail collision.
+  // A handoff needs every part before we can expose even the first one.
+  const parts: LedgerRec[] = []
+  for (const file of journalFiles(join(dir,'ledger.jsonl')).reverse()) {
     const fd = openSync(file,'r')
     try {
-      for (const {text} of journalLines(fd)) {
+      for (const {text} of linesBack(fd,fstatSync(fd).size,0,Infinity)) {
         const r = parseLedgerLine(text)
         if (!r) continue
-        if (id !== undefined) {
-          if (handoff ? r.kind === 'escalation' && r.refs?.handoff === id :
-            r.kind === 'action' && peerReference(r.refs?.btcc_msg_id)?.number === id) hits.push(r)
+        if (handoff) {
+          if (r.kind === 'escalation' && r.refs?.handoff === id) parts.push(r)
+        } else if (id !== undefined) {
+          if (r.kind === 'action' && peerReference(r.refs?.btcc_msg_id)?.number === id) yield r
         } else if (r.lane === 'main') {
-          if (r.kind === 'commitment' && r.refs?.from === 'main-tool' && !seen.has(r.refs.id)) promises.set(r.refs.id,r)
-          if (r.kind === 'action') promises.delete(r.refs?.commitment_done)
+          if (r.kind === 'action' && r.refs?.commitment_done) seen.add(r.refs.commitment_done)
+          if (r.kind === 'commitment' && r.refs?.from === 'main-tool' && !seen.has(r.refs.id)) {
+            seen.add(r.refs.id)
+            yield r
+          }
         }
       }
     } finally { closeSync(fd) }
   }
-  yield* (id === undefined ? Array.from(promises.values()) : hits).reverse()
+  yield* parts
 }

@@ -399,6 +399,30 @@ for (const broken of ['first probe','corrupt db']) test('review3 9 local ledger 
     .toEqual([['promise'],[2000],expect.stringContaining('\nhandoff')])
 })
 
+test('review9 5 unpaired message reads backwards only until the requested kinds are known',async()=>{
+  const {root} = fixture()
+  process.env.CHANNEL_INBOX_ONLY = '1'
+  delete process.env.LANES_TG_STATE_DIR
+  await discoverInboxState(0,'unpaired-tail',quiet)
+  const row = (kind:string,text:string)=>line({lane:'main',kind:'action',text:'send_to_agent('+kind+') → peer：'+text,
+    refs:{btcc_msg_id:17,line:kind}})
+  writeFileSync(join(root,'ledger.20261201.jsonl'),row('call','old'))
+  writeFileSync(join(root,'ledger.jsonl'),row('mail','letter')+row('call','latest'))
+  const tool = new MessageTool('me',root,root,root)
+  const parse = JSON.parse, reads:string[] = []
+  JSON.parse = (text,reviver)=>{
+    const r = parse(text,reviver)
+    if (r?.refs?.btcc_msg_id===17) reads.push(r.refs.line)
+    return r
+  }
+  try {
+    expect(await tool.call({id:'mesh 17'})).toEndWith('latest')
+    expect(reads.splice(0)).toEqual(['call'])
+    expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
+    expect(reads).toEqual(['call','mail'])
+  } finally { JSON.parse = parse }
+})
+
 test('review3 9 failed first pairing keeps local children and transcript access', async () => {
   const {daemonChildren} = await import('./children-daemon.ts')
   const {root:parent} = fixture()
