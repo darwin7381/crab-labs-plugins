@@ -77,7 +77,20 @@ export class LaneHistory {
       }).immediate()
     } catch (e) { db.close(); throw e }
   }
-  hasLedger() { return !!this.db.query("SELECT 1 FROM sqlite_master WHERE name='src'").get() && !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
+  // A writer may have appended to the source but rolled back the index. Compare
+  // every segment, including a rotation or removal since the last successful sync.
+  hasLedger() {
+    if (!this.db.query("SELECT 1 FROM sqlite_master WHERE name='src'").get()) return false
+    const saved = this.db.query<Source & {ident:string},[]>("SELECT * FROM src WHERE journal='ledger'").all()
+    const files = journalFiles(join(this.dir,'ledger.jsonl'))
+    if (files.length !== saved.length) return false
+    const byName = new Map(saved.map(row => [row.name,row]))
+    return files.every(path => {
+      const st = stat(path), row = byName.get(basename(path))
+      return st && row && row.ident === st.dev + ':' + st.ino && row.size === st.size && row.mtime === st.mtimeMs
+    })
+  }
+  beginRead() { this.db.exec('BEGIN') }
   close() { this.db.close() }
 
   needsBootstrap() {
@@ -139,7 +152,10 @@ export class LaneHistory {
   }
 
   sync(name: JournalName): this {
-    if (this.reader) return this
+    if (this.reader) {
+      if (name === 'ledger' && !this.hasLedger()) throw Error('ledger index is out of date')
+      return this
+    }
     const path = join(this.dir, name + '.jsonl'), st = stat(path)
     const key = st ? st.dev + ':' + st.ino : '-', version = st ? st.size + ':' + st.mtimeMs : String(stat(this.dir)?.mtimeMs)
     const before = this.live.get(name)
@@ -280,6 +296,7 @@ export function* readLedger(dir: string, path: string, id?: string, handoff = fa
   if (stat(path)) {
     const history = new LaneHistory(dir,path,true)
     try {
+      history.beginRead()
       if (history.hasLedger()) {
         yield* id === undefined ? history.openPromises() : history.messages(id,handoff)
         return
