@@ -684,5 +684,5 @@ test('review5 9 capped ledger '+action+' still disambiguates mail, indexed='+ind
   expect(await tool.call({id:'mesh 17'})).toEndWith('call-body')
   expect(requests).toEqual([])
   expect(await tool.call({id:'mail-17'})).toEndWith('full mail')
-  expect(requests).toEqual(['/v1/messages/17/full'])
+  expect(requests).toEqual(['/v1/messages/17/full','/v1/members/b/items?state=all&kind=mail&limit=100'])
 })
