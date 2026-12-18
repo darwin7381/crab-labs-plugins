@@ -3,6 +3,7 @@
 import { Database } from 'bun:sqlite'
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { fileLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
@@ -12,6 +13,12 @@ import schema from './lanes-schema.sql' with { type: 'text' }
 export const terminal = { event: 'closed', run: 'exited', msg: 'done', main: 'gone' }
 export type Change = { ts: string; rec: string; id: string; state: string; [key: string]: any }
 export const statePath = (dir: string) => join(dir, 'lanes', 'state.db')
+// The inbox daemon's TELEGRAM_STATE_DIR belongs to the inbox itself. Its
+// paired writer normally runs in the workspace's .telegram-state directory.
+export function readerStatePath(dir = process.env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'telegram'),
+    workspace = process.env.AGENT_WORKSPACE_DIR ?? dirname(dir), inbox = process.env.CHANNEL_INBOX_ONLY === '1') {
+  return statePath(inbox ? process.env.LANES_TG_STATE_DIR ?? join(workspace, '.telegram-state') : dir)
+}
 export const databasePath = (path: string) => path.replace(/\.jsonl$/, '.db')
 export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,session_id,prompt,thread,ms,run_ts,run_id'
 export function openState(path: string, readonly = false) {

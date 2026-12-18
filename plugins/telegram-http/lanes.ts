@@ -28,6 +28,7 @@ import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
 import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
 import { inViews, refusedLaneReceipt } from './lanes-queries.ts'
+import { readerStatePath } from './lanes-store.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -317,7 +318,7 @@ function appendJsonl(name: `${typeof journalNames[number]}.jsonl`, rec: Record<s
   try { history().sync(name.slice(0, -'.jsonl'.length) as typeof journalNames[number]) }
   catch (e) { D?.log('warn', `lanes: index sync for ${name} failed: ${e}`) }
 }
-const history = () => laneHistory(LANES_DIR, join(D.stateDir ?? LANES_DIR, 'lanes', 'state.db'), D.role !== 'tg')
+const history = () => laneHistory(LANES_DIR, readerStatePath(D.stateDir ?? LANES_DIR, D.workspaceDir, D.role !== 'tg'), D.role !== 'tg')
 /** PL6: the ONE writer of a route record: routing.jsonl and its Logos mirror (lane.route) get the same row. `thread` is the owner's thread (the
  *  conversation the event belongs to after routing); `peer_thread` is the thread the sender supplied. */
 function routeRow(r: Record<string, unknown> & { event: string; rule: string }, ev?: InEvent, d?: InboundDecision): void {
@@ -7083,7 +7084,7 @@ export function journalMainPeerClaims(): void {
 }
 export function savedMainCall(to: string, ref: string, at: string, stateDir: string): CallReply | null {
   if (LANES_ON && (!journal || !main || !events)) throw new Error('main router is starting')
-  const past = Journal.peerTurn(journal?.path ?? join(stateDir, 'lanes', 'state.db'), at, ref, LANES_DIR || undefined)
+  const past = Journal.peerTurn(journal?.path ?? readerStatePath(stateDir), at, ref, LANES_DIR || undefined)
   const g = past.lastMain
   const held: (HeldCall & { claim?: string; event: string })[] = g?.state === 'in_turn' ? g.peer_claims ?? [] : []
   const bound = held.map(c => past.get('event', c.event)).filter((e): e is Row => !!e)

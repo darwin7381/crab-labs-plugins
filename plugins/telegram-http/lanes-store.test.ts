@@ -177,3 +177,21 @@ test('archive rollback, torn gzip tail and retry do not duplicate or lose entrie
   expect(j.rows('msg').map(r=>r.id)).toEqual(['a','b'])
   j.close()
 })
+
+test('an inbox reader uses the paired tg database and cannot create or mutate its own state', async () => {
+  const {readerStatePath} = await import('./lanes-store.ts')
+  const {dir} = fixture(), inbox = join(dir,'.agent-inbox-state')
+  const tg = join(dir,'.telegram-state/lanes/state.db')
+  const path = readerStatePath(inbox,dir,true)
+  expect(path).toBe(tg)
+  expect([...stateChanges(path)]).toEqual([])
+  expect(existsSync(tg)).toBe(false)
+  const j = new Journal(tg)
+  j.write('run','r','exited',{ev:{id:'mesh-100',text:'body'}})
+  const db = openState(path,true)
+  try {
+    expect(() => db.exec('DELETE FROM rows')).toThrow()
+    expect([...stateChanges(path,{message:'100'})]).toMatchObject([{rec:'run',id:'r'}])
+  } finally { db.close(); j.close() }
+  expect(existsSync(inbox)).toBe(false)
+})
