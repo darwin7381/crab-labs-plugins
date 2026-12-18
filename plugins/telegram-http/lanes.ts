@@ -406,6 +406,8 @@ export function lanesInit(deps: LanesDeps): void {
     if (S.steering) { S.steering = {}; saveState() }
     archiveOldLanes()
     if (archiveTimer) clearInterval(archiveTimer)
+    const owner = journal
+    setTimeout(() => expireState(owner), 120_000).unref()
     archiveTimer = setInterval(() => {
       archiveOldLanes()
       expireState(journal)

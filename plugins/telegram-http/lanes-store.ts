@@ -1,10 +1,12 @@
 // The only writer is the tg daemon (or the importer before publication).
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { Database } from 'bun:sqlite'
-import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
+import { archiveDir, archivePath } from './lanes-gzip.ts'
+import { expire } from './lanes-retention.ts'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
 import type { Row, Table } from './lanes-state.ts'
@@ -279,6 +281,8 @@ function runImport<T>(path: string, run: (store: LaneStore) => T): T {
     const store = new LaneStore(path)
     try {
       const result = run(store)
+      for (const {month,end} of store.db.query<{month:string;end:number},[]>('SELECT * FROM archive_files').all())
+        if (end && statSync(archivePath(store.db,month)).size < end) throw Error('truncated import archive')
       const status = store.db.query('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy:number }
       if (status.busy) throw Error('incomplete import checkpoint')
       return result
@@ -292,6 +296,21 @@ function publish(tmp: string, output: string, input: string, mark: string, live:
   if (existsSync(tmp+'-wal') && statSync(tmp+'-wal').size) throw Error('incomplete import checkpoint')
   requireAbsent(output)
   verify(input,mark)
+  // Publish members before the catalog. On retry only accept our own links.
+  const src = archiveDir(tmp), dest = archiveDir(output)
+  if (existsSync(src)) {
+    mkdirSync(dest,{recursive:true,mode:0o700})
+    for (const name of readdirSync(src)) {
+      const from = join(src,name), to = join(dest,name)
+      if (!existsSync(to)) linkSync(from,to)
+      else {
+        const a = statSync(from), b = statSync(to)
+        if (a.dev !== b.dev || a.ino !== b.ino) throw Error('conflicting archive: '+name)
+      }
+    }
+    const dir = openSync(dest,'r')
+    try { fsyncSync(dir) } finally { closeSync(dir) }
+  }
   linkSync(tmp,output)
   const fd = openSync(dirname(output),'r')
   try { fsyncSync(fd) } finally { closeSync(fd) }
@@ -304,20 +323,31 @@ function publish(tmp: string, output: string, input: string, mark: string, live:
 
 // Automatic import keeps the original, stopped one-pass path. The CLI stages
 // the prefix separately so that the old writer can keep appending to JSONL.
-export function importState(input: string, output: string, log = console.warn) {
-  return build(input,output,false,log)
+export function importState(input: string, output: string, log = console.warn, now = Date.now()) {
+  return build(input,output,false,log,now)
 }
-export function stageImport(input: string, output: string, log = console.warn) {
-  return build(input,output,true,log)
+export function stageImport(input: string, output: string, log = console.warn, now = Date.now()) {
+  return build(input,output,true,log,now)
 }
-function build(input: string, output: string, live: boolean, log: (message: string) => void) {
+function build(input: string, output: string, live: boolean, log: (message: string) => void, now: number) {
   const start = performance.now()
   requireAbsent(output)
   const target = live ? output+'.pending' : output
   if (live) requireAbsent(target)
+  if (existsSync(archiveDir(target))) throw Error('archive already exists: '+archiveDir(target))
   const tmp = output + '.import-' + randomUUID()
   try {
-    const result = runImport(tmp,store => store.import(input,live))
+    const result = runImport(tmp,store => {
+      const result = store.import(input,live)
+      // Fold first, then pack the final versions. Late updates in catch-up
+      // can reopen a cold row through the pending catalog.
+      while (true) {
+        const batch = expire(store.db,now)
+        if (!batch.rows && !batch.transitions) break
+      }
+      if (existsSync(archiveDir(tmp))) store.db.exec('VACUUM')
+      return result
+    })
     if (live) requireAbsent(output)
     publish(tmp,target,input,result.mark,live)
     const { count, invalid } = result
@@ -325,6 +355,7 @@ function build(input: string, output: string, live: boolean, log: (message: stri
       (live ? ' (pending; stop daemon and run catch-up)' : ' (source retained)'))
     return { count, invalid }
   } finally {
+    rmSync(archiveDir(tmp),{recursive:true,force:true})
     for (const suffix of ['','-wal','-shm']) rmSync(tmp+suffix, { force: true })
   }
 }
@@ -336,6 +367,7 @@ export function catchUpState(input: string, output: string, log = console.warn) 
   const result = runImport(pending,store => store.catchUp(input))
   publish(pending,output,input,result.mark,false)
   rmSync(pending)
+  rmSync(archiveDir(pending),{recursive:true,force:true})
   const { added, count, invalid } = result
   log(`lanes: caught up ${added} transitions in ${Math.round(performance.now()-start)} ms, ${count} total, ${invalid} malformed JSON lines (source retained)`)
   return { added, count, invalid }

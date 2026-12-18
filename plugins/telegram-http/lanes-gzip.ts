@@ -7,9 +7,13 @@ import type { Change } from './lanes-store.ts'
 
 export type Block = { block: number; month: string; start: number; bytes: number; first_seq: number; last_seq: number }
 export type Entry = { seq: number; change: Change } | { row: Row }
+// A pending import and the running database must never append to the same files.
+export function archiveDir(path: string) {
+  return /(?:\.pending|\.import-[0-9a-f-]{36})$/.test(path) ? path+'.archive' : join(dirname(path),'archive')
+}
 export function archivePath(db: Database, month: string) {
   if (!/^\d{4}-\d{2}$/.test(month)) throw Error('invalid archive month')
-  return join(dirname(db.filename), 'archive', 'transitions-' + month + '.jsonl.gz')
+  return join(archiveDir(db.filename), 'transitions-' + month + '.jsonl.gz')
 }
 export function readBlock(db: Database, b: Block): Entry[] {
   const fd = openSync(archivePath(db,b.month), 'r')

@@ -405,3 +405,44 @@ test('legacy fold skips non-string keys, accepts a valid last line without LF an
   store.close()
   expect(Journal.peerTurn(file,'2026-01-01','').lastMain?.id).toBe('g')
 })
+
+test('stage archives expired rows before downtime and catch-up can reopen one without losing history', () => {
+  const {dir,input,file} = fixture()
+  writeFileSync(input,'{"ts":"2025-01-01","rec":"event","id":"a","state":"closed","k":1}\n')
+  stageImport(input,file,quiet)
+  const pending = openState(file+'.pending',true)
+  expect(pending.query('SELECT count(*) n FROM transitions').get()).toEqual({n:0})
+  expect(pending.query('SELECT count(*) n FROM archived').get()).toEqual({n:1})
+  expect(pending.query('PRAGMA freelist_count').get()).toEqual({freelist_count:0})
+  pending.close()
+  expect(existsSync(join(dir,'archive'))).toBe(false)
+  appendFileSync(input,JSON.stringify({ts:new Date().toISOString(),rec:'event',id:'a',state:'open'})+'\n')
+  expect(catchUpState(input,file,quiet).added).toBe(1)
+  const j = new Journal(file)
+  expect(j.load()).toBe(2)
+  expect(j.get('event','a')).toMatchObject({k:1,version:2})
+  expect([...stateChanges(file)].map(c=>c.state)).toEqual(['closed','open'])
+  j.close()
+})
+
+test('boot schedules retention within three minutes', async () => {
+  const {dir} = fixture()
+  const L = await import('./lanes.ts?early-retention')
+  const {spyOn} = await import('bun:test')
+  const timer = spyOn(globalThis,'setTimeout')
+  const old = process.env.LANES_DIR
+  process.env.LANES_DIR = dir
+  try {
+    L.lanesInit({role:'tg',agent:'test',workspaceDir:dir,transcriptDir:dir,log(){}} as any)
+    const first = timer.mock.calls.find(([,ms])=>Number(ms)>=60000 && Number(ms)<=180000)
+    expect(first).toBeDefined()
+    const expire = spyOn(L.__journal(),'expire')
+    first![0]()
+    expect(expire).toHaveBeenCalledTimes(1)
+  } finally {
+    timer.mockRestore()
+    if (old == null) delete process.env.LANES_DIR
+    else process.env.LANES_DIR = old
+    L.__journal()?.close()
+  }
+})
