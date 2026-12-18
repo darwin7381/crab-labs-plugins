@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { peerHistory } from './peer-history.ts'
-import { databasePath, finishImport, importState, LaneStore, retireIndexes, terminal, type Change } from './lanes-store.ts'
+import { databasePath, finishImport, importState, LaneStore, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
 import { inViews, matches, type Selection } from './lanes-queries.ts'
 
@@ -42,13 +42,17 @@ export class Journal {
     if (!this.store) {
       const source = this.path.replace(/\.db$/, '.jsonl')
       if (source !== this.path && !existsSync(this.path)) {
+        requireFresh(this.path,source)
         const legacy = existsSync(source)
         if (existsSync(this.path+'.pending'))
-          log('lanes: ignoring unpublished state.db.pending; ' + (legacy ? 'importing full state.jsonl' : 'no state.jsonl, creating empty state.db'))
+          log('lanes: ignoring unpublished state.db.pending; importing full state.jsonl')
         if (legacy) importState(source,this.path,log)
       }
-      this.store = new LaneStore(this.path)
-      if (source !== this.path) finishImport(this.store.db, source)
+      const store = new LaneStore(this.path)
+      try {
+        if (source !== this.path) finishImport(store.db,source)
+        this.store = store
+      } catch (e) { store.close(); throw e }
     }
     return this.store
   }

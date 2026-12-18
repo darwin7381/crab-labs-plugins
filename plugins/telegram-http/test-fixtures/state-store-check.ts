@@ -4,7 +4,7 @@ import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { Journal } from '../lanes-state.ts'
-import { importState } from '../lanes-store.ts'
+import { exportState, importState } from '../lanes-store.ts'
 import { stateChanges } from '../lanes-retention.ts'
 import { fileLines } from '../journal-files.ts'
 
@@ -50,7 +50,8 @@ try {
   const { Journal: Legacy } = await import(resolve(checkout,'lanes-state.ts'))
   copyFileSync(source,input)
   importState(input,db)
-  const a: Journal = new Legacy(input+'.imported'), b = new Journal(db)
+  console.log('exported',exportState(db,input))
+  const a: Journal = new Legacy(input), b = new Journal(db)
   try {
     console.log('loaded',a.load(),b.load())
     compare(a,b)

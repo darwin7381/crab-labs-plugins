@@ -1,12 +1,12 @@
 // The only writer is the tg daemon (or the importer before publication).
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { Database } from 'bun:sqlite'
-import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import { archiveDir, archivePath } from './lanes-gzip.ts'
-import { expire } from './lanes-retention.ts'
+import { expire, history } from './lanes-retention.ts'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
 import type { Row, Table } from './lanes-state.ts'
@@ -238,19 +238,36 @@ function migration(db: Database, path: string) {
   return db.query<{identity:string},[string]>('SELECT identity FROM migration WHERE source=?').get(resolve(path))?.identity
 }
 
+// The catalog goes away with a deleted database. Keep a separate sentinel
+// even when the operator moves the retained JSONL to backup storage.
+function recordMigration(path: string) {
+  if (!existsSync(path+'.migrated')) closeSync(openSync(path+'.migrated','wx',0o600))
+}
+
+export function requireFresh(path: string, source: string) {
+  const dir = dirname(path)
+  if (!existsSync(dir)) return
+  if (existsSync(archiveDir(path)) || ['.migrated','-wal','-shm','-journal'].some(s => existsSync(path+s))
+      || !existsSync(source) && existsSync(path+'.pending')
+      || readdirSync(dir).some(f => join(dir,f).startsWith(source+'.imported')))
+    throw Error('missing state.db with migration, archive or SQLite files present. Restore the matching database and archive before restarting lanes.')
+}
+
 // A crash can leave the published database alongside its input. Verify the
 // original file identity before finishing the rename. Never replay either.
 export function finishImport(db: Database, input: string) {
+  if (db.query('SELECT 1 FROM migration LIMIT 1').get()) recordMigration(db.filename)
   if (!existsSync(input)) return
+  const conflict = 'both state.db and state.jsonl exist. Preserve both, reconcile downgrade writes and re-import before restarting lanes.'
   const mark = migration(db,input)
-  if (!mark) return
+  if (!mark) throw Error(conflict)
   // Also recognize v1 databases published before staged imports.
   const st = statSync(input)
   if (mark !== [st.dev,st.ino,st.size,st.mtimeMs].join(':')) {
     const fd = openSync(input,'r')
     try {
       const current = fstatSync(fd,{bigint:true})
-      if (mark !== fingerprint(fd,current,Number(current.size))) return
+      if (mark !== fingerprint(fd,current,Number(current.size))) throw Error(conflict)
     } finally { closeSync(fd) }
   }
   retire(input)
@@ -312,6 +329,7 @@ function publish(tmp: string, output: string, input: string, mark: string, live:
     try { fsyncSync(dir) } finally { closeSync(dir) }
   }
   linkSync(tmp,output)
+  if (!live) recordMigration(output)
   const fd = openSync(dirname(output),'r')
   try { fsyncSync(fd) } finally { closeSync(fd) }
   if (!live) {
@@ -373,11 +391,35 @@ export function catchUpState(input: string, output: string, log = console.warn) 
   return { added, count, invalid }
 }
 
+export function exportState(input: string, output: string) {
+  if (existsSync(output)) throw Error('export destination already exists')
+  const db = openState(input,true), tmp = output+'.export-'+randomUUID()
+  try {
+    db.exec('BEGIN')
+    const fd = openSync(tmp,'wx',0o600)
+    let count = 0
+    try {
+      for (const {seq,change} of history(db)) {
+        if (seq !== ++count) throw Error('non-contiguous transition sequence')
+        writeFileSync(fd,JSON.stringify(change)+'\n')
+      }
+      const last = db.query<{seq:number},[]>("SELECT seq FROM sqlite_sequence WHERE name='transitions'").get()
+      if (count !== (last?.seq ?? 0)) throw Error('incomplete transition history')
+      fsyncSync(fd)
+    } finally { closeSync(fd) }
+    linkSync(tmp,output)
+    const dir = openSync(dirname(output),'r')
+    try { fsyncSync(dir) } finally { closeSync(dir) }
+    return count
+  } finally { db.close(); rmSync(tmp,{force:true}) }
+}
+
 if (import.meta.main) {
   const [cmd, input, output] = process.argv.slice(2)
-  if (!input || !output || (cmd !== 'import' && cmd !== 'catch-up'))
-    throw Error('usage: bun lanes-store.ts <import|catch-up> <state.jsonl> <state.db>')
-  if (cmd === 'import') stageImport(input,output)
+  if (!input || !output || !['import','catch-up','export'].includes(cmd!))
+    throw Error('usage: bun lanes-store.ts <import|catch-up> <state.jsonl> <state.db> or export <state.db> <state.jsonl>')
+  if (cmd === 'export') console.log('exported transitions',exportState(input,output))
+  else if (cmd === 'import') stageImport(input,output)
   else {
     catchUpState(input,output)
     if (process.env.LANES_DIR) retireIndexes(process.env.LANES_DIR)

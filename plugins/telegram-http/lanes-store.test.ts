@@ -113,7 +113,7 @@ test('offline import and automatic import preserve inputs, indexes, main paths a
     writeFileSync(input,initial)
     expect(() => importState(input,file)).toThrow('already exists')
     const boot = new Journal(input)
-    expect(boot.load()).toBe(6)
+    expect(()=>boot.load()).toThrow('state.db and state.jsonl')
     boot.close()
   }
 })
@@ -248,8 +248,7 @@ test('an interrupted cutover finishes the rename only for the identical source',
   expect(existsSync(input+'.imported')).toBe(true)
   writeFileSync(input,'{"ts":"2025-01-02","rec":"msg","id":"two","state":"queued"}\n')
   const boot = new Journal(file)
-  expect(boot.load()).toBe(1)
-  expect(boot.get('msg','two')).toBeUndefined()
+  expect(()=>boot.load()).toThrow('state.db and state.jsonl')
   expect(existsSync(input)).toBe(true)
   boot.close()
 })
@@ -352,7 +351,12 @@ test('boot ignores unpublished pending, logs why and imports the entire current 
     if (legacy) appendFileSync(input,first)
     else rmSync(input)
     const j = new Journal(file), logs: string[] = []
-    expect(j.load(false,dir,m => logs.push(m))).toBe(legacy ? 2 : 0)
+    if (!legacy) {
+      expect(()=>j.load()).toThrow('missing state.db')
+      expect(existsSync(file)).toBe(false)
+      continue
+    }
+    expect(j.load(false,dir,m => logs.push(m))).toBe(2)
     expect(logs[0]).toContain('ignoring unpublished state.db.pending')
     expect(logs[0]).toContain(legacy ? 'importing full state.jsonl' : 'no state.jsonl')
     expect(existsSync(file+'.pending')).toBe(true)
@@ -445,4 +449,36 @@ test('boot schedules retention within three minutes', async () => {
     else process.env.LANES_DIR = old
     L.__journal()?.close()
   }
+})
+
+test('a missing database with any migration evidence never boots empty', () => {
+  for (const kind of ['imported','archive','migrated','-wal']) {
+    const {file,input,dir} = fixture()
+    if (kind === 'imported') writeFileSync(input+'.imported',first)
+    if (kind === 'archive') mkdirSync(join(dir,'archive'))
+    if (kind === '-wal') writeFileSync(file+'-wal','leftover')
+    if (kind === 'migrated') {
+      writeFileSync(input,first)
+      importState(input,file,quiet)
+      rmSync(input+'.imported')
+      rmSync(file)
+    }
+    expect(()=>new Journal(file).load()).toThrow('missing state.db')
+    expect(existsSync(file)).toBe(false)
+  }
+})
+
+test('export merges archived changes, wakes and new writes without replacing an existing journal', () => {
+  const {file,input} = fixture()
+  const j = new Journal(file,()=>jan)
+  j.write('event','a','closed',{v:1})
+  j.write('wake','b','wake')
+  j.expire(feb+31*day)
+  j.write('event','a','open',{v:null})
+  j.close()
+  const run = () => Bun.spawnSync([process.execPath,'--no-env-file','lanes-store.ts','export',file,input],{cwd:import.meta.dir})
+  expect(run().success).toBe(true)
+  expect(run().success).toBe(false)
+  expect(readFileSync(input,'utf8').trim().split('\n').map(l=>JSON.parse(l))).toEqual([...stateChanges(file)])
+  expect(()=>new Journal(file).load()).toThrow('state.db and state.jsonl')
 })
