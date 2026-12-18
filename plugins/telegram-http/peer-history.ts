@@ -16,7 +16,6 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
   const db = openState(path,true)
   try {
     db.exec('BEGIN')
-    if (db.query('SELECT 1 FROM meta WHERE invalid>0').get()) throw Error('incomplete peer claim evidence in state import')
     let n = 0
     function row(rec: keyof typeof fields, id: string) {
       const result: Row = { rec, id, state: '', ts: at, created: at, n: ++n, version: 1 }

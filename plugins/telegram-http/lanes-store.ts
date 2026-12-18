@@ -172,13 +172,12 @@ export class LaneStore extends RowQueries {
     const batch: Change[] = []
     let bytes = from, invalid = 0, end = from
     const flush = this.db.transaction(() => { for (const line of batch) this.apply(line) })
-    for (const { text, next, terminated } of journalLines(fd,from,limit,true)) {
+    for (const { text, next } of journalLines(fd,from,limit,true)) {
       end = next
       if (!text) continue
       let line
       try { line = JSON.parse(text) } catch { invalid++; continue }
-      if (typeof line?.rec !== 'string' || typeof line.id !== 'string') { invalid++; continue }
-      if (!terminated) invalid++
+      if (typeof line?.rec !== 'string' || typeof line.id !== 'string') continue
       batch.push({ ...line, ts: line.ts ?? '', state: line.state ?? '' })
       if (batch.length >= 2000 || next - bytes >= 2 ** 20) {
         flush(); batch.length = 0; bytes = next
@@ -322,7 +321,7 @@ function build(input: string, output: string, live: boolean, log: (message: stri
     if (live) requireAbsent(output)
     publish(tmp,target,input,result.mark,live)
     const { count, invalid } = result
-    log(`lanes: ${live ? 'staged' : 'imported'} ${count} transitions in ${Math.round(performance.now()-start)} ms, ${invalid} malformed or unterminated lines` +
+    log(`lanes: ${live ? 'staged' : 'imported'} ${count} transitions in ${Math.round(performance.now()-start)} ms, ${invalid} malformed JSON lines` +
       (live ? ' (pending; stop daemon and run catch-up)' : ' (source retained)'))
     return { count, invalid }
   } finally {
@@ -338,7 +337,7 @@ export function catchUpState(input: string, output: string, log = console.warn) 
   publish(pending,output,input,result.mark,false)
   rmSync(pending)
   const { added, count, invalid } = result
-  log(`lanes: caught up ${added} transitions in ${Math.round(performance.now()-start)} ms, ${count} total, ${invalid} malformed or unterminated lines (source retained)`)
+  log(`lanes: caught up ${added} transitions in ${Math.round(performance.now()-start)} ms, ${count} total, ${invalid} malformed JSON lines (source retained)`)
   return { added, count, invalid }
 }
 

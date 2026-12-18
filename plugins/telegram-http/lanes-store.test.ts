@@ -292,7 +292,7 @@ test('a live import stops at the original LF boundary and catch-up joins a split
     expect(store.import(input,true)).toMatchObject({count:1,invalid:1})
   } finally { store.close() }
   appendFileSync(input,'broken\n'+first.trimEnd())
-  expect(catchUpState(input,file,quiet)).toEqual({added:2,count:3,invalid:3})
+  expect(catchUpState(input,file,quiet)).toEqual({added:2,count:3,invalid:2})
   const j = new Journal(file)
   expect(j.load()).toBe(3)
   expect(j.get('msg','a')).toMatchObject({version:3,text:'字'.repeat(30000),state:'done'})
@@ -392,4 +392,16 @@ test('scan after two expirations reads F in block one then the current E in bloc
   j.write('msg','d','done',{kind:'digest',events:Object.fromEntries(events.map(e=>[e.id,e.version]))})
   expect([...j.unseenEvents('digest')]).toEqual([])
   j.close()
+})
+
+test('legacy fold skips non-string keys, accepts a valid last line without LF and keeps peer retries usable', () => {
+  const {file,input} = fixture()
+  writeFileSync(input,'{"rec":5,"id":"x"}\n{"rec":"msg","id":6}\n' +
+    '{"ts":"2025-01-01","rec":"main","id":"g","pid":1,"state":"in_turn","peer_claims":[]}')
+  expect(stageImport(input,file,quiet)).toEqual({count:0,invalid:0})
+  expect(catchUpState(input,file,quiet)).toEqual({added:1,count:1,invalid:0})
+  const store = new LaneStore(file)
+  store.db.exec('UPDATE meta SET invalid=3')
+  store.close()
+  expect(Journal.peerTurn(file,'2026-01-01','').lastMain?.id).toBe('g')
 })
