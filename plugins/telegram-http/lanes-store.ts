@@ -378,7 +378,7 @@ export function requireFresh(path: string, source: string) {
   if (!existsSync(dir)) return
   if (existsSync(archiveDir(path)) || existsSync(path+'.migrated') || unsafeSidecars(path)
       || existsSync(path+'.pending') || existsSync(path+'.pending.archive') || unsafeSidecars(path+'.pending')
-      || existsSync(path+'.migrated.tmp') || existsSync(path+'.publishing')
+      || existsSync(path+'.migrated.tmp') || existsSync(path+'.publishing') || existsSync(path+'.pending.publishing')
       || readdirSync(dir).some(f => f.startsWith(basename(source)+'.imported')))
     throw Error('missing state.db with migration, archive or SQLite files present. Restore the matching database and archive before restarting lanes.')
 }
@@ -429,7 +429,7 @@ function checkArchive(db: Database) {
 // Bun 1.3.11 leaves queries beyond its 20-entry cache to GC. Keep the
 // importer's fixed SQL set cached so close(true) finalizes every statement
 // before linking the database under another name. No await or user callbacks.
-function runImport<T>(path: string, run: (store: LaneStore) => T): T {
+function runImport<T>(path: string, run: (store: LaneStore) => T): T & {uuid:string} {
   const limit = Database.MAX_QUERY_CACHE_SIZE
   Database.MAX_QUERY_CACHE_SIZE = Math.max(limit,128)
   try {
@@ -446,36 +446,81 @@ function runImport<T>(path: string, run: (store: LaneStore) => T): T {
   } finally { Database.MAX_QUERY_CACHE_SIZE = limit }
 }
 
-// Publish only a closed, checkpointed database. Hard linking never clobbers
-// another import, and the daemon never opens a partially populated state.db.
-function publish(tmp: string, output: string, input: string, mark: string, live: boolean, uuid: string) {
+function sameFile(a:string,b:string) {
+  const x = lstatSync(a,{throwIfNoEntry:false}), y = lstatSync(b,{throwIfNoEntry:false})
+  return x?.isFile() && y?.isFile() && x.dev === y.dev && x.ino === y.ino
+}
+
+// The first durable link pins a fully checkpointed catalog before any month
+// becomes visible. Never infer ownership from a filename or compressed size.
+function publish(tmp:string, output:string, input:string, mark:string, live:boolean, uuid:string) {
   if (unsafeSidecars(tmp)) throw Error('incomplete import checkpoint after close')
   requireAbsent(output)
   verify(input,mark)
-  // Publish members before the catalog. On retry only accept our own links.
+  const intent = output+'.publishing'
+  if (!sameFile(tmp,intent)) linkSync(tmp,intent)
+  syncDir(dirname(output))
   const src = archiveDir(tmp), dest = archiveDir(output)
   if (existsSync(src)) {
     mkdirSync(dest,{recursive:true,mode:0o700})
     for (const name of readdirSync(src)) {
       const from = join(src,name), to = join(dest,name)
       if (!existsSync(to)) linkSync(from,to)
-      else {
-        const a = statSync(from), b = statSync(to)
-        if (a.dev !== b.dev || a.ino !== b.ino) throw Error('conflicting archive: '+name)
-      }
+      else if (!sameFile(from,to)) throw Error('conflicting archive: '+name)
     }
-    const dir = openSync(dest,'r')
-    try { fsyncSync(dir) } finally { closeSync(dir) }
+    syncDir(dest)
   }
   linkSync(tmp,output)
   if (!live) recordMigration(output,uuid)
-  const fd = openSync(dirname(output),'r')
-  try { fsyncSync(fd) } finally { closeSync(fd) }
+  syncDir(dirname(output))
   if (!live) {
     verify(input,mark)
     retire(input)
     retireIndexes(dirname(input))
+    syncDir(dirname(input))
   }
+  rmSync(intent)
+  syncDir(dirname(output))
+}
+
+// Before the first link we can discard a private build. After it we must
+// reuse the exact inodes, including on a second interruption during recovery.
+function resumePublication(input:string, output:string, live:boolean) {
+  const target = live ? output+'.pending' : output, intent = target+'.publishing'
+  if (!existsSync(intent)) return
+  const prefix = basename(output)+'.import-'
+  const tmp = [output+'.pending',...readdirSync(dirname(output))
+    .filter(n=>n.startsWith(prefix) && /^[a-f0-9-]{36}$/.test(n.slice(prefix.length)))
+    .map(n=>join(dirname(output),n))].find(p=>p!==target && sameFile(p,intent))
+  if (!tmp) throw Error('missing checkpointed state publication')
+  const linked = existsSync(target)
+  if (linked && !sameFile(target,tmp)) throw Error('conflicting published state database')
+  const result = runImport(linked ? target : tmp, store=>{
+    const mark = migration(store.db,input)
+    if (!mark || (!live && mark.split(':')[3]==='pending')) throw Error('wrong state publication source')
+    if (live || !linked) verify(input,mark)
+    return {mark,count:store.count(),invalid:store.meta().invalid}
+  })
+  if (!linked) publish(tmp,target,input,result.mark,live,result.uuid)
+  else {
+    if (!live) {
+      const db = openState(target,true)
+      try { finishImport(db,input) } finally { db.close() }
+      retireIndexes(dirname(input))
+      syncDir(dirname(input))
+    }
+    rmSync(intent)
+    syncDir(dirname(target))
+  }
+  removeSnapshot(tmp)
+  return {count:result.count,invalid:result.invalid}
+}
+
+export function recoverPublication(input:string, output:string) {
+  if (existsSync(output+'.pending.publishing')) throw Error('interrupted stage, rerun import and catch-up')
+  resumePublication(input,output,false)
+  // Also cover a kill after removing the intent but before removing pending.
+  if (sameFile(output,output+'.pending')) removeSnapshot(output+'.pending')
 }
 
 // Automatic import keeps the original, stopped one-pass path. The CLI stages
@@ -484,6 +529,18 @@ export function importState(input: string, output: string, log = console.warn, n
   return build(input,output,false,log,now)
 }
 export function stageImport(input: string, output: string, log = console.warn, now = Date.now()) {
+  // A stopped automatic snapshot can become the pending catalog, retaining
+  // the original absolute source path, final fingerprint and monthly inodes.
+  if (existsSync(output+'.publishing')) {
+    requireAbsent(output)
+    requireAbsent(output+'.pending')
+    requireAbsent(output+'.pending.publishing')
+    renameSync(output+'.publishing',output+'.pending.publishing')
+    syncDir(dirname(output))
+  }
+  const resumed = resumePublication(input,output,true)
+  if (resumed) { log('lanes: resumed staged state publication, run catch-up'); return resumed }
+  clearInterruptedImports(output)
   return build(input,output,true,log,now)
 }
 export function clearInterruptedImports(path: string) {
@@ -532,9 +589,9 @@ function removeSnapshot(path: string) {
 function build(input: string, output: string, live: boolean, log: (message: string) => void, now: number, automatic = false) {
   const start = performance.now()
   requireAbsent(output)
-  if (!live) requireFresh(output,input)
   const target = live ? output+'.pending' : output
   if (live) requireAbsent(target)
+  requireFresh(output,input)
   if (existsSync(archiveDir(target))) throw Error('archive already exists: '+archiveDir(target))
   const tmp = output + '.import-' + randomUUID()
   try {
@@ -545,11 +602,13 @@ function build(input: string, output: string, live: boolean, log: (message: stri
     log(`lanes: ${live ? 'staged' : 'imported'} ${count} transitions in ${Math.round(performance.now()-start)} ms, ${invalid} malformed JSON lines` +
       (live ? ' (pending; stop daemon and run catch-up)' : ' (source retained)'))
     return { count, invalid }
-  } finally { removeSnapshot(tmp) }
+  } finally { if (!sameFile(tmp,target+'.publishing')) removeSnapshot(tmp) }
 }
 
 export function catchUpState(input: string, output: string, log = console.warn) {
   const start = performance.now(), pending = output+'.pending'
+  const resumed = resumePublication(input,output,false)
+  if (resumed) { log('lanes: resumed final state publication'); return {added:0,...resumed} }
   requireAbsent(output)
   if (!existsSync(pending)) throw Error('missing pending state database; run import first')
   const result = runImport(pending,store => store.catchUp(input))

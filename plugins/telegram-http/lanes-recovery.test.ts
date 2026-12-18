@@ -123,6 +123,7 @@ function killDuring(mode:string, point:string, src:string, file:string) {
     const die = stage => { if (stage === point) process.kill(process.pid,'SIGKILL') }
     fs.linkSync = (a,b) => {
       link(a,b)
+      if (b.endsWith('.publishing')) die('intent')
       if (b.endsWith('.gz')) die('gzip')
       if (b === file || b === file+'.pending') die('database')
     }
@@ -138,7 +139,7 @@ function killDuring(mode:string, point:string, src:string, file:string) {
   expect(child.signalCode,child.stderr.toString()).toBe('SIGKILL')
 }
 
-for (const mode of ['stage','auto','catch-up']) for (const point of ['gzip','database','retired']) {
+for (const mode of ['stage','auto','catch-up']) for (const point of ['intent','gzip','database','retired']) {
   if (mode === 'stage' && point === 'retired') continue
   test('5 retry after SIGKILL at '+mode+' '+point, () => {
     const {dir,file,src} = fixture()
@@ -170,6 +171,21 @@ test('5 an interrupted automatic publication can also complete through the offli
   stageImport(src,file,quiet)
   catchUpState(src,file,quiet)
   expect([...stateChanges(file)]).toHaveLength(1)
+})
+
+test('5 recovery will not claim a foreign archive or a changed source', () => {
+  for (const change of ['source','member']) {
+    const {file,src,dir} = fixture()
+    writeFileSync(src,one)
+    killDuring('stage','gzip',src,file)
+    const member = join(dir,'state.db.pending.archive/transitions-2025-01.jsonl.gz')
+    if (change==='source') truncateSync(src,0)
+    else { rmSync(member); writeFileSync(member,'unrelated') }
+    expect(()=>stageImport(src,file,quiet)).toThrow(change==='member'?'conflicting archive':'truncated')
+    expect(existsSync(file)).toBe(false)
+    expect(existsSync(src)).toBe(true)
+    if (change==='member') expect(readFileSync(member,'utf8')).toBe('unrelated')
+  }
 })
 
 test('12 explicit n, created:null and version fold identically through import, archive, export and legacy replay', async () => {
