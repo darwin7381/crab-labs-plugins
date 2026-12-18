@@ -66,3 +66,18 @@ for (const table of ['lane','thread'] as const) test('review4 2 paused '+table+'
     expect(db.query('SELECT invalid FROM meta').get()).toEqual({invalid:2})
   } finally { other.close(); archive.close(); rmSync(dir,{recursive:true,force:true}) }
 })
+
+for (const table of ['lane','thread'] as const) test('review5 12 compact during '+table+' status pagination preserves all IDs exactly once', () => {
+  const dir = mkdtempSync(join(tmpdir(),'archive-compact-')), archive = new LaneArchive(dir)
+  try {
+    const rows = Array.from({length:257},(_,n)=>({id:'w'+n,thread:'t'+n,n,kind:'worker',last:'now'} as Lane))
+    const threads = new Map(rows.map(l=>[l.id,{value:{id:l.thread,lane:l.id,peer:'desk'}} as SavedThread]))
+    archive.append(rows,threads)
+    const iterator = table==='lane' ? archive.summaries() : archive.threads('desk')
+    const first = iterator.next().value!.id
+    archive.append([rows[0]!],threads)
+    expect(archive.compact()).toBe(true)
+    const ids = [first,...Array.from(iterator as Generator<{id:string}>, r=>r.id)]
+    expect(ids.sort()).toEqual(rows.map(r=>table==='lane'?r.id:r.thread).sort())
+  } finally { archive.close(); rmSync(dir,{recursive:true,force:true}) }
+})

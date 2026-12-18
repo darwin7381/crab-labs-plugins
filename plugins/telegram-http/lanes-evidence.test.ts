@@ -666,3 +666,23 @@ test('review4 10 a timer runs between bounded batches of 5000 reminders', async 
     expect(db.query('SELECT count(*) n FROM pending_items').get()).toEqual({n:0})
   } finally { L.useItemReceiver(undefined); await L.stopLanes() }
 },10000)
+
+for (const indexed of [false,true]) for (const [action,cap] of [['send_to_agent(mail)',300],['reply_agent(mail)',200]] as const)
+test('review5 9 capped ledger '+action+' still disambiguates mail, indexed='+indexed, async () => {
+  const {root,file} = fixture()
+  process.env.CHANNEL_INBOX_ONLY='0'
+  writeFileSync(join(root,'ledger.jsonl'),line({ts:at(1),kind:'action',lane:'main',
+    text:action+' → b：'+'字'.repeat(cap), refs:{btcc_msg_id:'17',line:'mail'}}))
+  if (indexed) new LaneHistory(root,file).sync('ledger').close()
+  const requests:string[] = []
+  const tool = new MessageTool('me',root,root,root,async path=>{
+    requests.push(path)
+    return {status:200,json:{number:17,from:'me',to:'b',line:'mail',text:'full mail'}}
+  })
+  tool.remember('call',17,'a','me','call-body')
+  expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
+  expect(await tool.call({id:'mesh 17'})).toEndWith('call-body')
+  expect(requests).toEqual([])
+  expect(await tool.call({id:'mail-17'})).toEndWith('full mail')
+  expect(requests).toEqual(['/v1/messages/17/full'])
+})
