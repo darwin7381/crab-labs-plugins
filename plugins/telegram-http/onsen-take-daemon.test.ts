@@ -70,10 +70,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
     ...env, ...settings,
   }
   if (!childEnv.ONSEN_TAKE) delete childEnv.ONSEN_TAKE
-  const readJournal = () => {
-    return [...stateChanges(join(state, 'lanes', 'state.db'))].map(row => JSON.stringify(row)+'\n').join('')
-  }
-  const journal = (text = readJournal()) => text.trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+  const journal = () => [...stateChanges(join(state, 'lanes/state.db'))]
   const spawn = () => {
     const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--preload', join(import.meta.dir, 'test-fixtures', 'item-daemon.ts'), join(import.meta.dir, 'server.ts')], {
       cwd: import.meta.dir, stdout: 'ignore', stderr: 'pipe', env: childEnv, detached: true,
@@ -84,10 +81,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
         if (draining) {
           writeFileSync(join(root, 'release-lane'), '')
           await until(() => {
-            // The daemon can still be appending a large steering record.
-            const text = readJournal()
-            if (text && !text.endsWith('\n')) return false
-            const runs = new Map(journal(text).filter(r => r.rec === 'run').map(r => [r.id, r.state]))
+            const runs = new Map(journal().filter(r => r.rec === 'run').map(r => [r.id, r.state]))
             return ![...runs.values()].some(s => s === 'running' || s === 'leased')
           }, 1000)
         }

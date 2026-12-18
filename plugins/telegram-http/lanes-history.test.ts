@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { journalFiles, journalTail, rotateJournal } from './journal-files.ts'
@@ -116,21 +116,25 @@ test('the offset index leaves the legacy database intact and resolves settlement
   } finally { h.close() }
 })
 
-test('take adds peer evidence to a warm 1.59.54 index without resetting ledger offsets', () => {
-  const root = dir(), path = join(dir(), 'state.jsonl'), index = join(root, 'lanes/state.db')
+test('peer history and the independent ledger share one store without a peer cursor', () => {
+  const root = dir(), path = join(root, 'lanes/state.db'), index = path
   const at = '2026-12-14T00:00:00.000Z', j = new Journal(path, () => Date.parse(at))
   const claim = { item: '9', call: '42', claim: 'old', event: 'original' }
   j.write('event', claim.event, 'open', { from: 'eve', btcc_msg_id: '88' })
   j.write('main', 'g', 'in_turn', { pid: 12, peer_claims: [claim] })
   writeFileSync(join(root, 'ledger.jsonl'), JSON.stringify({ ts: at, kind: 'fyi', text: '原件', refs: { summary_item: 'item-9' } }) + '\n')
   new LaneHistory(root).sync('ledger').close()
-  // Recreate the offset-only schema. An unusual row id distinguishes reuse from a rebuild.
+  // An unusual row id distinguishes reuse from a rebuild.
   const old = new Database(index)
   old.exec('UPDATE ledger SET id=87')
   old.close()
   const boot = new Journal(path)
   expect(boot.load(true, root)).toBe(2)
-  new Journal(path, () => Date.parse(at) + 1).write('main', 'g', 'idle', { peer_claims: null })
+  const later = new Journal(path, () => Date.parse(at) + 1)
+  later.write('main', 'g', 'idle', { peer_claims: null })
+  later.close()
+  boot.close()
+  j.close()
   const h = new LaneHistory(root)
   try {
     expect(Journal.peerTurn(path, at, '', root).lastMain?.peer_claims).toEqual([claim])

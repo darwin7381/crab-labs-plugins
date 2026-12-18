@@ -37,4 +37,3 @@ export function archivedRow(db: Database, block: number, n: number, previous?: M
   if (!row) throw Error('missing archived row')
   return row
 }
-

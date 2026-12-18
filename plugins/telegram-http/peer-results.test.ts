@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { OnsenClient } from './onsen-client.ts'
 import { Claims } from './onsen-claims.ts'
 import { itemRef, type InboxItem } from './onsen-items.ts'
@@ -198,7 +198,7 @@ test('a reserved first result keeps its claim key across a lost ACK and restart'
 
 test('historical Call evidence follows commit order at equal timestamps and ignores stray legacy appends', async () => {
   const { Journal } = await import('./lanes-state.ts')
-  const { appendFileSync, writeFileSync } = await import('node:fs')
+  const { appendFileSync } = await import('node:fs')
   const path = join(fixture().dir, 'state.jsonl'), at = '2026-12-01T00:00:00.000Z'
   let time = Date.parse(at)
   const j = new Journal(path, () => time)

@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LaneArchive, recentArchivedLanes, type SavedThread } from './lanes-archive.ts'
@@ -8,8 +8,10 @@ import { LaneHistory } from './lanes-history.ts'
 import type { Lane } from './lanes.ts'
 
 const dirs: string[] = []
-// A backup can also have files named <backup>-wal, <backup>-shm and <backup>-journal.
-const savedIndexes = (dir: string) => readdirSync(dir).filter(f => /\.bad-[\da-f-]+$/.test(f))
+function invalidateOffsets(path: string) {
+  const db = new Database(path)
+  try { db.exec('DELETE FROM cursor') } finally { db.close() }
+}
 
 function indexDir() {
   const dir = mkdtempSync(join(tmpdir(), 'lane-index-'))
@@ -136,7 +138,7 @@ test('compaction backs up the source and retains the newest lane and thread inde
     expect(archive.readThread('t0')?.sent?.n).toBe(5)
     expect([...recentArchivedLanes(dir, '')]).toHaveLength(rows.length)
   } finally { archive.close() }
-  new Database(index).exec('DELETE FROM cursor')
+  invalidateOffsets(index)
   const rebuilt = new LaneArchive(dir)
   try {
     expect(rebuilt.threadKey('item/t0')).toBe('t0')
@@ -173,7 +175,7 @@ test('re-archiving A without T1 keeps T1 before T2 through compaction and index 
       .toEqual(['T1', 'T2'])
     expect(archive.read('A')?.runs).toBe(2)
   } finally { archive.close() }
-  new Database(join(dir, 'lanes/state.db')).exec('DELETE FROM cursor')
+  invalidateOffsets(join(dir, 'lanes/state.db'))
   const boot = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
     import { lanesInit, threadKeyKind, __threadByKey } from './lanes.ts'
     const dir = process.env.LANES_DIR

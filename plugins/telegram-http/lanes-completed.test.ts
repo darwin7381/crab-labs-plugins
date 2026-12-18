@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
-import { dirname, join } from 'node:path'
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { Journal } from './lanes-state.ts'
 import { createEvents } from './lanes-events.ts'

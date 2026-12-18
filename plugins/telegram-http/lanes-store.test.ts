@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { Journal } from './lanes-state.ts'
-import { importState, openState } from './lanes-store.ts'
+import { importState, LaneStore, openState } from './lanes-store.ts'
 import { history, stateChanges } from './lanes-retention.ts'
 
 const dirs: string[] = []
@@ -194,4 +194,73 @@ test('an inbox reader uses the paired tg database and cannot create or mutate it
     expect([...stateChanges(path,{message:'100'})]).toMatchObject([{rec:'run',id:'r'}])
   } finally { db.close(); j.close() }
   expect(existsSync(inbox)).toBe(false)
+})
+
+test('a non-Bun SQLite writer can initialize v1 and hand over an open item, then read the WAL', () => {
+  const { file } = fixture()
+  function python(script: string) {
+    const result = Bun.spawnSync(['python3','-c',`
+import sqlite3, json, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('pragma journal_mode=wal')
+` + script, file],{cwd:import.meta.dir})
+    expect(result.success, result.stderr.toString()).toBe(true)
+  }
+  python(`
+db.executescript('BEGIN IMMEDIATE;\\n' + open('lanes-schema.sql').read())
+ts = '2025-01-01T00:00:00.000Z'
+data = json.dumps({'kind':'peer','text':'一'})
+db.execute("INSERT INTO transitions(ts,rec,id,state,fields,ms) VALUES(?,'msg','m','queued',?,1735689600000)",(ts,data))
+db.execute("UPDATE meta SET n=1,messages=1,last_message=1")
+db.execute("INSERT INTO rows(n,rec,id,state,created,version,ts,terminal,ms,fields) VALUES(1,'msg','m','queued',?,1,?,0,1735689600000,?)",(ts,ts,data))
+db.commit()
+`)
+  const j = new Journal(file)
+  expect(j.load()).toBe(1)
+  expect(j.pending('msg')[0]).toMatchObject({ text:'一', version:1 })
+  j.write('msg','m','done',{text:null})
+  python(`
+assert db.execute('pragma user_version').fetchone()[0] == 1
+state,version,terminal,fields = db.execute("SELECT state,version,terminal,fields FROM rows").fetchone()
+assert (state,version,terminal,json.loads(fields)) == ('done',2,1,{'kind':'peer'})
+assert json.loads(db.execute("SELECT fields FROM transitions WHERE seq=2").fetchone()[0]) == {'text':None}
+`)
+  j.close()
+})
+
+test('an interrupted cutover finishes the rename only for the identical source', () => {
+  const { file, input } = fixture()
+  writeFileSync(input,'{"ts":"2025-01-01","rec":"msg","id":"one","state":"done"}\n')
+  const store = new LaneStore(file)
+  store.import(input)
+  store.close()
+  const first = new Journal(file)
+  expect(first.load()).toBe(1)
+  first.close()
+  expect(existsSync(input+'.imported')).toBe(true)
+  writeFileSync(input,'{"ts":"2025-01-02","rec":"msg","id":"two","state":"queued"}\n')
+  const boot = new Journal(file)
+  expect(boot.load()).toBe(1)
+  expect(boot.get('msg','two')).toBeUndefined()
+  expect(existsSync(input)).toBe(true)
+  boot.close()
+})
+
+test('a missing or unrelated monthly file cannot silently destroy the previous history', () => {
+  const {dir,file} = fixture()
+  const j = new Journal(file,()=>jan)
+  j.write('msg','a','done')
+  const path = join(dir,'archive','transitions-2025-01.jsonl.gz')
+  mkdirSync(join(dir,'archive'))
+  writeFileSync(path,'unrelated')
+  expect(()=>j.expire(feb+31*day)).toThrow('no matching state catalog')
+  expect(readFileSync(path,'utf8')).toBe('unrelated')
+  rmSync(path)
+  j.expire(feb+31*day)
+  rmSync(path)
+  j.write('msg','b','done')
+  expect(()=>j.expire(feb+31*day)).toThrow('missing archive')
+  expect(()=>[...stateChanges(file)]).toThrow()
+  expect(j.get('msg','b')?.state).toBe('done')
+  j.close()
 })
