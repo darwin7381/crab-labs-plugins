@@ -610,7 +610,9 @@ for (const damage of ['json','shape','writer']) test('review4 7 quarantine one '
       expect(db.query('SELECT event FROM quarantined_items').all()).toEqual([{event:'a'}])
       expect(()=>exportState(file,src)).toThrow(/writer in use/)
       await stop()
-      expect(()=>exportState(file,src)).toThrow(/quarantined/)
+      const out = join(root,'export-'+i+'.jsonl')
+      expect(exportState(file,out)).toBeGreaterThan(0)
+      expect(JSON.parse(await Bun.file(out+'.quarantined_items.jsonl').text())).toMatchObject({event:'a',alerted:1})
     }
   } finally { await stop() }
 })

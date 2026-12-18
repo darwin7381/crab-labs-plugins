@@ -149,6 +149,35 @@ export class Journal {
   // original idempotency key, until the durable writer accepts it.
   private flushing = false
   onQuarantine?: (message:string)=>void
+  // Reconcile both new and pre-upgrade quarantine rows, even without an
+  // Item client. The key is independent of the possibly broken JSON payload.
+  flushQuarantine() {
+    if (!this.store || this.reader || this.failed) return
+    const db = this.store.db
+    if (db.inTransaction) throw Error('cannot alert inside a state transaction')
+    try {
+      const rows = db.query<{id:number;serial:number;event:string;item_key:string|null;payload:string;reason:string},[number]>(
+        'SELECT * FROM quarantined_items WHERE alerted=0 ORDER BY id LIMIT ?').all(itemBatch)
+      for (const row of rows) {
+        const event = this.activeRow('event',row.event)
+        const key = row.item_key ?? reminder(row.payload)?.key
+        if (event && Array.isArray(event.obligations)) {
+          let changed = false
+          const obligations = event.obligations.map(o => {
+            if (!o.self || o.self.id || o.self.complete || (key && o.self.key !== key) ||
+                (o.state !== 'open' && o.state !== 'handed')) return o
+            changed = true
+            return {...o,self:undefined,local_reminder:true}
+          })
+          if (changed) this.write('event',event.id,event.state,{obligations})
+        }
+        if (!this.onQuarantine) continue
+        try { this.onQuarantine('lanes: reminder '+row.serial+' quarantined #'+row.id+' ('+row.reason+')') }
+        catch { continue } // The sink refused it. Retry on the next tick or boot.
+        db.query('UPDATE quarantined_items SET alerted=1 WHERE id=?').run(row.id)
+      }
+    } catch (e) { this.fail(e); throw e }
+  }
   flushItems(writer:ItemWriter,event?:string) {
     if (this.flushing || !this.store || this.reader) return false
     const db = this.open().db
@@ -186,13 +215,14 @@ export class Journal {
         for (const serial of done) remove.run(serial)
         for (const serial of retry) db.query('UPDATE pending_items SET attempts=attempts+1 WHERE serial=?').run(serial)
         for (const {serial,reason} of bad) {
-          db.query(`INSERT INTO quarantined_items(serial,event,payload,reason)
-            SELECT serial,event,payload,? FROM pending_items WHERE serial=?`).run(reason,serial)
+          db.query(`INSERT INTO quarantined_items(serial,event,payload,reason,item_key)
+            SELECT serial,event,payload,?,item_key FROM pending_items WHERE serial=?`).run(reason,serial)
           remove.run(serial)
         }
       })
-      this.checked(()=>ack.immediate())
-      for (const {serial,reason} of bad) this.onQuarantine?.('lanes: reminder '+serial+' quarantined ('+reason+')')
+      try { ack.immediate() }
+      catch (e) { this.fail(e); throw e }
+      if (bad.length) this.flushQuarantine()
       if (retry.length) throw failure
       return rows.length === itemBatch || done.length+bad.length < rows.length
     } finally { this.flushing = false }

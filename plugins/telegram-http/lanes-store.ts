@@ -215,18 +215,25 @@ function connectState(path: string, readonly: boolean) {
     }
     if (!readonly) {
       db.exec(`CREATE TABLE IF NOT EXISTS pending_items(serial INTEGER PRIMARY KEY, event TEXT NOT NULL,
-          payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+          payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, item_key TEXT);
         CREATE INDEX IF NOT EXISTS pending_items_event ON pending_items(event,serial);
         CREATE TABLE IF NOT EXISTS quarantined_items(id INTEGER PRIMARY KEY, serial INTEGER NOT NULL,
-          event TEXT NOT NULL, payload TEXT NOT NULL, reason TEXT NOT NULL)`)
+          event TEXT NOT NULL, payload TEXT NOT NULL, reason TEXT NOT NULL, item_key TEXT,
+          alerted INTEGER NOT NULL DEFAULT 0)`)
       // READWRITE may silently fall back to READONLY on an existing file.
       // A zero-row UPDATE requires a write transaction without changing data.
       if (official) db.exec('UPDATE meta SET n=n WHERE 0')
       // A direct staging connection has Bun's small default query cache.
       // Finalize this one-off probe before the importer needs close(true).
-      using attempts = db.prepare("SELECT 1 FROM pragma_table_info('pending_items') WHERE name='attempts'")
-      if (!attempts.get())
+      using column = db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name=?')
+      if (!column.get('pending_items','attempts'))
         db.exec('ALTER TABLE pending_items ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0')
+      for (const table of ['pending_items','quarantined_items']) {
+        if (!column.get(table,'item_key')) db.exec('ALTER TABLE '+table+' ADD COLUMN item_key TEXT')
+      }
+      if (!column.get('quarantined_items','alerted'))
+        db.exec('ALTER TABLE quarantined_items ADD COLUMN alerted INTEGER NOT NULL DEFAULT 0')
+      db.exec('CREATE INDEX IF NOT EXISTS quarantine_alerts ON quarantined_items(id) WHERE alerted=0')
     }
     return db
   } catch (e) { db.close(); throw e }
@@ -369,7 +376,7 @@ export class LaneStore extends RowQueries {
     return this.db.transaction(() => {
       const result = this.apply(line)
       if (pending) for (const write of pending)
-        this.db.query('INSERT INTO pending_items(event,payload) VALUES(?,?)').run(line.id,JSON.stringify(write))
+        this.db.query('INSERT INTO pending_items(event,payload,item_key) VALUES(?,?,?)').run(line.id,JSON.stringify(write),write.key)
       stage?.(result)
       return result
     }).immediate()
@@ -1009,10 +1016,23 @@ export function exportState(input: string, output: string) {
   try {
     db.exec('BEGIN')
     // A legacy journal cannot replay outstanding external Item writes.
-    for (const name of ['pending_items','quarantined_items']) {
-      if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name)
-          && db.query('SELECT 1 FROM '+name+' LIMIT 1').get())
-        throw Error('cannot export '+name+'. Resolve outstanding reminders before export.')
+    const any = (table:string) => db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)
+      && db.query('SELECT 1 FROM '+table+' LIMIT 1').get()
+    if (any('pending_items'))
+      throw Error('cannot export pending_items. Start the daemon with its Item writer, drain pending reminders, stop it and retry.')
+    const quarantine = any('quarantined_items')
+    const sidecar = output+'.quarantined_items.jsonl'
+    if (existsSync(sidecar)) throw Error('quarantine export destination already exists. Choose a new destination.')
+    if (quarantine) {
+      if (!db.query("SELECT 1 FROM pragma_table_info('quarantined_items') WHERE name='alerted'").get()
+          || db.query('SELECT 1 FROM quarantined_items WHERE alerted=0 LIMIT 1').get())
+        throw Error('cannot export unalerted quarantined_items. Start the current daemon, allow quarantine alerts to drain, stop it and retry.')
+      const fd = openSync(tmp+'.quarantine','wx',0o600)
+      try {
+        for (const row of db.query('SELECT * FROM quarantined_items ORDER BY id').iterate())
+          writeFileSync(fd,JSON.stringify(row)+'\n')
+        fsyncSync(fd)
+      } finally { closeSync(fd) }
     }
     const fd = openSync(tmp,'wx',0o600)
     let count = 0
@@ -1037,11 +1057,18 @@ export function exportState(input: string, output: string) {
       if (count !== (last?.seq ?? 0)) throw Error('incomplete transition history')
       fsyncSync(fd)
     } finally { closeSync(fd) }
+    if (quarantine) {
+      linkSync(tmp+'.quarantine',sidecar)
+      syncDir(dirname(output))
+    }
     linkSync(tmp,output)
-    const dir = openSync(dirname(output),'r')
-    try { fsyncSync(dir) } finally { closeSync(dir) }
+    syncDir(dirname(output))
     return count
-  } finally { db.close(); rmSync(tmp,{force:true}) }
+  } finally {
+    db.close()
+    rmSync(tmp,{force:true})
+    rmSync(tmp+'.quarantine',{force:true})
+  }
 }
 
 if (import.meta.main) {

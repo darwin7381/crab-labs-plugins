@@ -463,7 +463,7 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
     if (journal.projectionsReady) return journal.projectionsReady
     owner.onQuarantine = message => {
       deps.log('error',message)
-      try { deps.stateAlert?.(message,'quarantine') } catch { deps.log('error','lanes: system alert failed') }
+      try { deps.stateAlert?.(message,'quarantine') } catch (e) { deps.log('error','lanes: system alert failed'); throw e }
     }
     try { prepareLaneHistory(LANES_DIR, journal.path) }
     catch (e) {
@@ -492,6 +492,7 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
     })
     main.initMain()
     restorePeerReplies()
+    owner.flushQuarantine()
     restoreRejectedReminders()
     restoreReceipts()                               // 1.41.1 (Metis mail #11280): a receipt recorded met on a scheduler refusal is owed again
     writeOpenHandoffs()
@@ -8011,6 +8012,8 @@ function mainDownMs(from: number, now: number): number {
 }
 export const __mainDown = (): { since: number | null; spans: Array<[number, number]> } => mainDown          // tests only
 export function dueTick(now = Date.now()): void {
+  if (stopping || journal?.failed) return
+  journal?.flushQuarantine()
   if (now >= nextHandoffRefresh) writeOpenHandoffs(now)
   if (!events || !S || itemReceiver?.mode.checking) return
   retryPromiseWrites()
