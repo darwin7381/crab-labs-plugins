@@ -1,4 +1,6 @@
 """Compare the two CLI phases with one stopped import. Never print journal data."""
+import argparse
+import math
 import os
 import shutil
 import sqlite3
@@ -13,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 PLUGIN = Path(__file__).resolve().parents[1]
 TAIL = 10_000
+BATCH = 50
 
 
 @contextmanager
@@ -36,7 +39,17 @@ def finish(proc, phase, start):
     print(phase, round((time.monotonic() - start) * 1000), 'ms', flush=True)
 
 
-def stage(source, db, delay):
+def first_batch(db):
+    for wal in db.parent.glob(db.name + '.import-*-wal'):
+        try:
+            if wal.stat().st_size > 1024 * 1024:
+                return True
+        except FileNotFoundError:
+            pass  # The importer finished between glob and stat.
+    return False
+
+
+def stage(source, db, interval_ms):
     with source.open('rb') as stream:
         tail = deque(stream, maxlen=TAIL)
     prefix = source.stat().st_size - sum(map(len, tail))
@@ -48,18 +61,27 @@ def stage(source, db, delay):
     proc = bun('lanes-store.ts', 'import', source, db)
     try:
         # The first batch has entered the WAL, so the importer already pinned EOF.
-        while not any(p.stat().st_size > 1024 * 1024 for p in db.parent.glob('state.db.import-*-wal')):
+        while not first_batch(db):
             if proc.poll() is not None:
-                raise RuntimeError('bulk import ended before first append')
+                if proc.returncode:
+                    raise RuntimeError('import failed before first append')
+                raise RuntimeError('bulk import ended before the first batch was observed, use a larger source')
             time.sleep(.01)
         with source.open('ab', buffering=0) as stream:
             while tail:
                 if proc.poll() is not None:
-                    raise RuntimeError('bulk import finished early, lower the append interval')
-                batch = b''.join(tail.popleft() for _ in range(50))
+                    if proc.returncode:
+                        raise RuntimeError('import failed during appends')
+                    # Scale the interval by the fraction written, leaving 25% headroom.
+                    written = TAIL - len(tail)
+                    suggested = int(interval_ms * (written / TAIL) * .75)
+                    hint = f'retry with --interval-ms {suggested}' if interval_ms else 'use a larger source'
+                    raise RuntimeError(f'bulk import finished early ({written}/{TAIL} appended), {hint}')
+                batch = b''.join(tail.popleft() for _ in range(BATCH))
                 if stream.write(batch) != len(batch):
                     raise RuntimeError('short append')
-                time.sleep(delay)
+                if tail and interval_ms:
+                    time.sleep(interval_ms / 1000)
             os.fsync(stream.fileno())
         finish(proc, 'import', start)
     finally:
@@ -68,7 +90,7 @@ def stage(source, db, delay):
             proc.wait()
     if db.exists():
         raise RuntimeError('premature publication')
-    with reader(db.with_suffix('.db.pending')) as pending:
+    with reader(db.with_name(db.name + '.pending')) as pending:
         mark, = pending.execute('SELECT identity FROM migration').fetchone()
         if int(mark.split(':')[2]) != prefix:
             raise RuntimeError('wrong pending offset')
@@ -98,10 +120,10 @@ def compare(a, b):
         raise RuntimeError('comparison failed')
 
 
-def check(original, root, delay):
-    source, db, ref = root/'state.jsonl', root/'state.db', root/'reference.db'
+def check(original, root, interval_ms):
+    source, db, ref = root/'state.jsonl', root/'state.db', root/'reference'/'state.db'
     shutil.copyfile(original, source)
-    stage(source, db, delay)
+    stage(source, db, interval_ms)
     start = time.monotonic()
     finish(bun('lanes-store.ts', 'catch-up', source, db), 'catch-up', start)
     if any(root.glob('state.db.pending*')):
@@ -116,7 +138,19 @@ def check(original, root, delay):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) not in (3, 4):
-        sys.exit('usage: python3 state-store-live-check.py <jsonl> <scratch dir> [interval ms]')
-    with TemporaryDirectory(dir=Path(sys.argv[2]).resolve()) as scratch:
-        check(sys.argv[1], Path(scratch), float(sys.argv[3]) / 1000 if len(sys.argv) == 4 else .125)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('jsonl', type=Path)
+    parser.add_argument('scratch', type=Path)
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument('interval', nargs='?', type=float, help='legacy positional interval in ms')
+    timing.add_argument('--interval-ms', type=float, default=25,
+                        help=f'milliseconds between appends of {BATCH} rows (default 25, 0 for no pause)')
+    args = parser.parse_args()
+    interval = args.interval if args.interval is not None else args.interval_ms
+    if not math.isfinite(interval) or interval < 0:
+        parser.error('append interval must be a finite non-negative number')
+    with TemporaryDirectory(dir=args.scratch.resolve()) as scratch:
+        try:
+            check(args.jsonl, Path(scratch), interval)
+        except RuntimeError as error:
+            sys.exit(str(error))
