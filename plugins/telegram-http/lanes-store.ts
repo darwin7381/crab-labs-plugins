@@ -155,7 +155,7 @@ export class LaneStore extends RowQueries {
       let cursor = meta.projection_target === projectionVersion ? meta.projection_cursor : 0
       if (cursor >= 0) {
         const hits = this.db.query<Saved & {terminal:number},[number]>('SELECT * FROM rows WHERE n>? ORDER BY n LIMIT 64').all(cursor)
-        for (const hit of hits) this.project(decode(this.db,hit),!!hit.terminal)
+        for (const hit of hits) this.project(decode(this.db,hit),!!hit.terminal,hit.n)
         cursor = hits.at(-1)?.n ?? -1
       } else {
         const block = this.db.query<Block,[number]>('SELECT * FROM blocks WHERE block>? ORDER BY block LIMIT 1').get(-cursor-1)
@@ -165,7 +165,10 @@ export class LaneStore extends RowQueries {
         }
         const current = this.db.query('SELECT 1 FROM archived WHERE n=? AND block=?')
         for (const entry of readBlock(this.db,block)) {
-          if ('row' in entry && current.get(entry.row.n,block.block)) this.project(entry.row,true)
+          if ('row' in entry) {
+            const n = entry.ordinal ?? entry.row.n
+            if (current.get(n,block.block)) this.project(entry.row,true,n)
+          }
         }
         cursor = -block.block-1
       }
@@ -213,27 +216,34 @@ export class LaneStore extends RowQueries {
         rec === 'msg' ? key(delta.gen) : null, Date.parse(ts))
     if (rec === 'msg' || rec === 'run') for (const ref of messageRefs(delta))
       this.db.query('INSERT INTO message_refs VALUES(?,?)').run(ref,lastInsertRowid)
-    if (!Object.hasOwn(terminal, rec)) return { row:null, oldLane:undefined }
-    const prev = this.get(rec as Table, id)
-    if (!prev) {
+    if (!Object.hasOwn(terminal, rec)) return { row:null, oldLane:undefined, ordinal:0 }
+    const saved = this.saved(rec as Table,id)
+    const prev = saved ? decode(this.db,saved) : undefined
+    if (!saved) {
       this.db.exec('UPDATE meta SET n=n+1')
       if (rec === 'msg') this.db.exec('UPDATE meta SET messages=messages+1,last_message=n')
-    } else this.db.query('DELETE FROM archived WHERE n=?').run(prev.n)
-    const n = prev?.n ?? this.meta().n, version = (prev?.version ?? 0) + 1, created = key(delta.created) ?? prev?.created ?? ts
-    const fields: Record<string,any> = Object.create(null)
-    if (prev) Object.assign(fields, prev)
+    } else if (saved.block != null) this.db.query('DELETE FROM archived WHERE n=?').run(saved.n)
+    // The ordinal is a stable database key. JSONL n and created obey exactly
+    // the same overwrite/delete rules as other user fields, even on reopen.
+    const n = saved?.n ?? this.meta().n, version = (prev?.version ?? 0) + 1
+    const fields: Record<string,any> = Object.assign(Object.create(null),prev ?? {created:ts,n})
     for (const [k,v] of Object.entries(delta)) {
       if (v === null) delete fields[k]
       else fields[k] = v
     }
-    for (const k of ['ts','rec','id','state','n','version','created']) delete fields[k]
+    for (const k of ['ts','rec','id','state','version']) delete fields[k]
     if (rec === 'main') this.main(line, fields)
-    const row: Row = { ts, rec: rec as Table, id, state, n, version, created, ...fields }
+    const row: Row = { ts, rec:rec as Table, id, state, version, ...fields } as Row
+    const created = key(fields.created) ?? ''
+    if (typeof fields.created === 'string') delete fields.created
+    else fields.created ??= null
+    if (fields.n === n) delete fields.n
+    else fields.n ??= null
     const finished = state === terminal[rec as Table], exit = finished && rec === 'run' && row.run
     this.db.query(upsert).run(n,rec,id,state,created,version,ts,+finished,key(row.lane),key(row.event),key(row.session_id),
       key(row.prompt_id),key(row.thread),Date.parse(ts),exit ? ts : null,exit ? String(row.run) : null,JSON.stringify(fields))
-    if (finished || prev?.state === terminal[rec as Table]) this.project(row, finished)
-    return { row, oldLane: prev?.lane }
+    if (finished || prev?.state === terminal[rec as Table]) this.project(row, finished,n)
+    return { row, oldLane: prev?.lane, ordinal:n }
   }
   write(line: Change) { return this.db.transaction(() => this.apply(line)).immediate() }
 

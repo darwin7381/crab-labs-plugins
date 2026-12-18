@@ -6,7 +6,7 @@ import type { Row } from './lanes-state.ts'
 import type { Change } from './lanes-store.ts'
 
 export type Block = { block: number; month: string; start: number; bytes: number; first_seq: number; last_seq: number }
-export type Entry = { seq: number; change: Change } | { row: Row }
+export type Entry = { seq: number; change: Change } | { row: Row; ordinal?:number }
 // A pending import and the running database must never append to the same files.
 export function archiveDir(path: string) {
   return /(?:\.pending|\.import-[0-9a-f-]{36})$/.test(path) ? path+'.archive' : join(dirname(path),'archive')
@@ -36,7 +36,7 @@ export function archivedRow(db: Database, block: number, n: number, cache: Block
     const b = db.query<Block,[number]>('SELECT * FROM blocks WHERE block=?').get(block)
     if (!b) throw Error('missing row archive block')
     rows.clear()
-    for (const entry of readBlock(db,b)) if ('row' in entry) rows.set(entry.row.n,entry.row)
+    for (const entry of readBlock(db,b)) if ('row' in entry) rows.set(entry.ordinal ?? entry.row.n,entry.row)
     cache.block = block
   }
   const row = rows.get(n)

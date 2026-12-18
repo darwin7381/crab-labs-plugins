@@ -94,7 +94,11 @@ export type Saved = Pick<Row, 'rec'|'id'|'ts'|'state'|'created'|'n'|'version'> &
 export function decode(db: Database, hit: Saved): Row {
   if (hit.block != null) return archivedRow(db, hit.block, hit.n)
   const { rec, id, ts, state, created, n, version } = hit
-  return { rec, id, ts, state, created, n, version, ...JSON.parse(hit.fields) }
+  const row = { rec, id, ts, state, created, n, version, ...JSON.parse(hit.fields) }
+  // Explicit legacy nulls shadow the physical order and creation columns.
+  if (row.n === null) delete row.n
+  if (row.created === null) delete row.created
+  return row
 }
 const columns = 'id,rec,ts,state,created,n,version,fields,block'
 // Query the two indexes directly. SQLite can materialize a UNION view
@@ -116,40 +120,43 @@ export const recentSQL = `SELECT ${keyColumns},fields,NULL AS block FROM rows WH
 const keys = Object.keys(tags) as (keyof typeof tags)[]
 export class RowQueries {
   constructor(readonly db: Database) {}
+  protected saved(rec: Table, id: string) {
+    return this.db.query<Saved, [string, string]>(lookupSQL).get(rec, id)
+  }
   get(rec: Table, id: string): Row | undefined {
-    const hit = this.db.query<Saved, [string, string]>(lookupSQL).get(rec, id)
+    const hit = this.saved(rec,id)
     if (hit) return decode(this.db, hit)
   }
 
-  project(r: Row, finished: boolean) {
+  project(r: Row, finished: boolean, n = r.n) {
     if (r.rec === 'event') {
-      this.db.query('DELETE FROM waiting_events WHERE n=?').run(r.n)
-      if (finished && tags.waiting(r)) this.db.query('INSERT INTO waiting_events VALUES(?,?)').run(r.n,JSON.stringify(r))
-      this.db.query('DELETE FROM matters WHERE n=?').run(r.n)
-      this.db.query('DELETE FROM news WHERE n=?').run(r.n)
+      this.db.query('DELETE FROM waiting_events WHERE n=?').run(n)
+      if (finished && tags.waiting(r)) this.db.query('INSERT INTO waiting_events VALUES(?,?)').run(n,JSON.stringify(r))
+      this.db.query('DELETE FROM matters WHERE n=?').run(n)
+      this.db.query('DELETE FROM news WHERE n=?').run(n)
     }
-    this.db.query('DELETE FROM tagged WHERE n=?').run(r.n)
-    this.db.query('DELETE FROM shown WHERE n=?').run(r.n)
-    if (r.rec === 'msg') this.db.query('DELETE FROM handoff_wakes WHERE n=?').run(r.n)
+    this.db.query('DELETE FROM tagged WHERE n=?').run(n)
+    this.db.query('DELETE FROM shown WHERE n=?').run(n)
+    if (r.rec === 'msg') this.db.query('DELETE FROM handoff_wakes WHERE n=?').run(n)
     if (!finished) return
     if (r.rec === 'msg' && Array.isArray(r.handoff_wakes)) for (const at of r.handoff_wakes)
-      this.db.query('INSERT INTO handoff_wakes VALUES(?,?)').run(r.n,at)
+      this.db.query('INSERT INTO handoff_wakes VALUES(?,?)').run(n,at)
     const tagRow = this.db.query('INSERT OR IGNORE INTO tagged VALUES(?,?)')
-    for (const tag of keys) if (tags[tag](r)) tagRow.run(tag, r.n)
-    for (const key of references(r)) tagRow.run(key, r.n)
+    for (const tag of keys) if (tags[tag](r)) tagRow.run(tag, n)
+    for (const key of references(r)) tagRow.run(key, n)
     // Only committed digests affect this projection. A change to either side
     // (including an overlapping digest going back to queued) updates it.
     if (r.rec === 'event' && r.version > (Number(r.main_seen) || 0)) {
       const threshold = r.stopped_delivery ? 1 : r.version
-      this.db.query('INSERT INTO news VALUES(?,?,?,?,?)').run(r.n, r.id, threshold, +inViews(r), +(threshold > this.shown(r.id)))
+      this.db.query('INSERT INTO news VALUES(?,?,?,?,?)').run(n, r.id, threshold, +inViews(r), +(threshold > this.shown(r.id)))
     }
     if (r.rec === 'event' && r.class !== 'joey' && Array.isArray(r.obligations)) {
       for (const o of r.obligations) if (o?.kind === 'joey' && o.state === 'met' && o.subject)
-        this.db.query('INSERT OR IGNORE INTO matters VALUES(?,?,?)').run(o.subject, String(o.met_at ?? ''), r.n)
+        this.db.query('INSERT OR IGNORE INTO matters VALUES(?,?,?)').run(o.subject, String(o.met_at ?? ''), n)
     }
     if (r.rec === 'msg' && r.kind === 'digest') {
       for (const [id, v] of Object.entries(r.events ?? {}))
-        this.db.query('INSERT INTO shown VALUES(?,?,?)').run(id, Number(v) || 0, r.n)
+        this.db.query('INSERT INTO shown VALUES(?,?,?)').run(id, Number(v) || 0, n)
     }
   }
   wakeTimes(since: number) {

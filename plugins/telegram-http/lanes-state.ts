@@ -110,7 +110,7 @@ export class Journal {
     const line: Change = { ts: new Date(this.clock()).toISOString(), rec, id, state }
     for (const [k,v] of Object.entries(fields)) if (v !== undefined && !(k in line)) line[k] = v
     const store = this.open()
-    let { row, oldLane } = store.write(line)
+    let { row, oldLane, ordinal } = store.write(line)
     if (row && rec !== 'wake') {
       const tab = this.active[rec]
       const before = tab.get(id) ?? (rec === 'main' && this.lastMain?.id === id ? this.lastMain : undefined)
@@ -124,7 +124,7 @@ export class Journal {
       }
       if (row.state === terminal[rec]) tab.delete(id)
       else tab.set(id,row)
-      if (rec === 'msg' && row.version === 1) { this.messageCount++; this.lastMessage = row.n }
+      if (rec === 'msg' && row.version === 1) { this.messageCount++; this.lastMessage = ordinal }
       if (rec === 'main' && line.pid != null) this.lastMain = row
       for (const o of this.observers) { try { o(row, line) } catch {} }
     }

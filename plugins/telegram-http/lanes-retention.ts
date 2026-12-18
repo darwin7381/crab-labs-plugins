@@ -4,6 +4,7 @@ import { gzipSync } from 'node:zlib'
 import { dirname } from 'node:path'
 import { headers, messageRefs, openState, databasePath, type Change } from './lanes-store.ts'
 
+import { decode } from './lanes-queries.ts'
 import { archivePath, readBlock, type Block, type Entry } from './lanes-gzip.ts'
 type Transition = { seq: number; ts: string; rec: string; id: string; state: string; fields: string }
 type Filter = { record?: [string,string]; registration?: boolean; gen?: string; message?: string; at?: string; reverse?: boolean }
@@ -44,8 +45,8 @@ function append(db: Database, month: string, entries: Entry[]) {
     .run(month,start,data.length,seqs[0] ?? null,seqs.at(-1) ?? null).lastInsertRowid
   for (const entry of entries) {
     if ('row' in entry) {
-      db.query(`INSERT INTO archived SELECT ${headers},? FROM rows WHERE n=?`).run(block,entry.row.n)
-      db.query('DELETE FROM rows WHERE n=?').run(entry.row.n)
+      db.query(`INSERT INTO archived SELECT ${headers},? FROM rows WHERE n=?`).run(block,entry.ordinal ?? entry.row.n)
+      db.query('DELETE FROM rows WHERE n=?').run(entry.ordinal ?? entry.row.n)
     } else {
       for (const [kind,key] of keys(entry.change)) db.query('INSERT OR IGNORE INTO block_keys VALUES(?,?,?)').run(kind,key,block)
       db.query('DELETE FROM message_refs WHERE seq=?').run(entry.seq)
@@ -74,8 +75,8 @@ export function expire(db: Database, now = Date.now(), days = Number(process.env
   }
   bytes = 0
   for (const r of db.query<any,[number,number]>('SELECT * FROM rows WHERE terminal=1 AND ms<? ORDER BY ms,n LIMIT ?').iterate(cutoff,limit)) {
-    const { ts,rec,id,state,n,created,version } = r
-    add(ts,{ row:{ ts,rec,id,state,n,created,version,...JSON.parse(r.fields) } })
+    const row = decode(db,r)
+    add(r.ts,row.n === r.n ? {row} : {row,ordinal:r.n})
     rows++
     if ((bytes += Buffer.byteLength(r.fields)) >= 1024*1024) break
   }
