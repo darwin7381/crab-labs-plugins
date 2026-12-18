@@ -89,6 +89,7 @@ inbox 僅對明確拒收並標示可重試的 outbound 本機回報依序等候 
 詳見[已知問題](state-store-known-issues.md)。
 `/healthz` 顯示 `lanes_on=false` 和 `lanes_state=failed`。Telegram 的 polling 可繼續。
 保留現場，停止相關讀寫者，查清外來連線或權限問題，核對整套資料和外部收據後再重啟。
+[第十三輪驗證](state-store-review9.md)列出停機拒絕、本機提醒間隔、分段輪替與未配對查詢的實測。
 [第十二輪驗證](state-store-review8.md)列出與舊版的行為對照、逐件測試、移除的程式行數和私人複本比對。
 [第十一輪驗證](state-store-review7.md)列出磁碟錯誤、停機、提醒、Call 釋放和單一訊息查詢的測試。
 [第十輪驗證](state-store-review6.md)列出讀者競態、長寫鎖、交付及首次建索引的數據。
