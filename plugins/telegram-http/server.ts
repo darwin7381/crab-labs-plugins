@@ -4840,6 +4840,13 @@ const laneMailTool: NonNullable<Lanes.LanesDeps['mailTool']> = async (name, args
   return { text: String(res?.content?.[0]?.text ?? ''), isError: !!res?.isError, ...(to ? { to } : {}), ...(conversation_id ? { conversation_id } : {}), ...(res?.mail ? { mail: res.mail } : {}) }
 }
 
+// These hooks select their delivery mode once. Keep HTTP and MCP available
+// while an older database catches up, then select the final mode.
+function afterLaneBoot(start: () => void) {
+  if (!Lanes.lanesReady) return start()
+  void Lanes.lanesReady.then(start).catch(e => log('error','post-rebuild startup failed: '+String(e)))
+}
+
 // 002 lanes wiring (inert unless GENESIS_LANES=1)
 if (Lanes.LANES_ON) {
   const agent = lanesAgent
@@ -5029,7 +5036,8 @@ if (Lanes.LANES_ON) {
   })
   // WO-164 (Chiron; Epeius WO-163 15:32Z / 15:50Z): the threads of an agent in LANES_WAKE_DECIDE go to Onsen (POST /threads/events, through the spool), and
   // at start the daemon compares with Onsen's (GET /threads?agent=<self>&state=all&updated_after=<the last handshake>). Recording off: none of it.
-  if (Lanes.LANES_ON && !INBOX_ONLY && onsen?.cfg.record && Lanes.threadKeysOn()) {
+  afterLaneBoot(() => {
+    if (!Lanes.LANES_ON || INBOX_ONLY || !onsen?.cfg.record || !Lanes.threadKeysOn()) return
     const self = ONSEN_AGENT
     onsen.cfg.onThread = (ev, res) => { if (res?.conflict === true) Lanes.threadConflict(ev, res); else if (res?.error != null) Lanes.threadRefused(ev) }
     void Lanes.setThreadSink({
@@ -5041,7 +5049,7 @@ if (Lanes.LANES_ON) {
       pending: () => onsen.pendingBytes(),
     })
     log('info', `lanes: threads of ${self} go to Onsen (${onsen.cfg.base}/threads/events, through the spool); the start handshake runs once the spool is sent`)
-  }
+  })
 }
 
 // The model journal follows only the identified main. Reading its transcript is
@@ -5129,41 +5137,43 @@ function liveSetting(k: LiveKey): string | undefined {
   }
   return liveFile.v[k]
 }
-// Main and lane journals have retired their old offers. Include claims with no journal row.
-if (onsen?.cfg.record) itemClaims?.cutUnfinished(Lanes.reviewClaims())
-connectorReady = true
-if (ROAMER) { if (takeMode?.canReceive) itemPeek!.reset() }
-else void takeMode?.probe()
 const jevScreenValue = (): string | undefined => liveSetting('JEV_SCREEN')
-if (!INBOX_ONLY && !ROAMER && (Lanes.LANES_ON || onsen?.cfg.record)) registry.start()
-// With reporting disabled, the local health and MCP views still use the registry and the same verdict rules.
-if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
-  if (Lanes.LANES_ON) Lanes.observeLanes({ mainEvent: watchHook })
-  refreshStandalone = () => {
-    const now = Date.now(), w = wallReader.state(), gen = Lanes.mainGenRow()
-    const inputs = registry.inputs({ queuedJoey: Lanes.LANES_ON ? Lanes.mainQueuedJoey() : 0, lanes: Lanes.LANES_ON ? Lanes.runningLanes() : [],
-      wall: w?.walled ? { walled: true, until: w.resets_at, kind: w.kind } : null })
-    const sid = registry.mainSessionId() ?? gen?.session_id ?? null
-    if (gen?.session_id === sid && gen?.state === 'in_turn') {
-      const tool = gen.tool_open
-      inputs.turn = { turn_started_at: gen.ts, subagents: 0, tool: tool ? { name: tool, started_at: gen.ts } : null }
+afterLaneBoot(() => {
+  // Main and lane journals have retired their old offers. Include claims with no journal row.
+  if (onsen?.cfg.record && !Lanes.lanesStartup) itemClaims?.cutUnfinished(Lanes.reviewClaims())
+  connectorReady = true
+  if (ROAMER) { if (takeMode?.canReceive) itemPeek!.reset() }
+  else if (Lanes.LANES_ON) void takeMode?.probe()
+  if (!INBOX_ONLY && !ROAMER && (Lanes.LANES_ON || onsen?.cfg.record)) registry.start()
+  // With reporting disabled, the local health and MCP views still use the registry and the same verdict rules.
+  if (onsen && !onsen.cfg.record && !INBOX_ONLY && !ROAMER) {
+    if (Lanes.LANES_ON) Lanes.observeLanes({ mainEvent: watchHook })
+    refreshStandalone = () => {
+      const now = Date.now(), w = wallReader.state(), gen = Lanes.mainGenRow()
+      const inputs = registry.inputs({ queuedJoey: Lanes.LANES_ON ? Lanes.mainQueuedJoey() : 0, lanes: Lanes.LANES_ON ? Lanes.runningLanes() : [],
+        wall: w?.walled ? { walled: true, until: w.resets_at, kind: w.kind } : null })
+      const sid = registry.mainSessionId() ?? gen?.session_id ?? null
+      if (gen?.session_id === sid && gen?.state === 'in_turn') {
+        const tool = gen.tool_open
+        inputs.turn = { turn_started_at: gen.ts, subagents: 0, tool: tool ? { name: tool, started_at: gen.ts } : null }
+      }
+      const f: RecordFacts = { now, session_id: sid, backgroundAgents: () => backgroundAgents(sid), backgroundReason: () => background.unavailable,
+        since: (key, value) => watchSince.at(key, value, now), queue: Lanes.LANES_ON ? Lanes.mainQueueCounts(true, queuePriority()) : null }
+      localWatchRecord = programRecord(OnsenStatus.statusOf(inputs), f)
+      updateWatchVerdict(localWatchRecord, f)
     }
-    const f: RecordFacts = { now, session_id: sid, backgroundAgents: () => backgroundAgents(sid), backgroundReason: () => background.unavailable,
-      since: (key, value) => watchSince.at(key, value, now), queue: Lanes.LANES_ON ? Lanes.mainQueueCounts(true, queuePriority()) : null }
-    localWatchRecord = programRecord(OnsenStatus.statusOf(inputs), f)
-    updateWatchVerdict(localWatchRecord, f)
+    setInterval(refreshStandalone, 15_000).unref()
   }
-  setInterval(refreshStandalone, 15_000).unref()
-}
-// The inbox daemon and a non-reporting Telegram daemon have no status watch.
-// Read only while verified peer notifications await intake, including on send.
-if (!Lanes.LANES_ON && (INBOX_ONLY || !onsen?.cfg.record)) {
-  peerWatch = new OnsenStatus.TurnWatch({ dir: () => TRANSCRIPT_DIR, session: () => registry.mainSessionId(),
-    facts: new OnsenStatus.DeliveryFacts({ agent: ONSEN_AGENT, sink: () => {} }), joey: () => null,
-    changed: () => {}, peerTaken: peerDeliveries.taken })
-  setInterval(() => { if (peerDeliveries.awaitingIntake()) peerWatch?.tick() }, 250).unref()
-}
-if (onsen?.cfg.record) startOnsenStatus(onsen)
+  // The inbox daemon and a non-reporting Telegram daemon have no status watch.
+  // Read only while verified peer notifications await intake, including on send.
+  if (!Lanes.LANES_ON && (INBOX_ONLY || !onsen?.cfg.record)) {
+    peerWatch = new OnsenStatus.TurnWatch({ dir: () => TRANSCRIPT_DIR, session: () => registry.mainSessionId(),
+      facts: new OnsenStatus.DeliveryFacts({ agent: ONSEN_AGENT, sink: () => {} }), joey: () => null,
+      changed: () => {}, peerTaken: peerDeliveries.taken })
+    setInterval(() => { if (peerDeliveries.awaitingIntake()) peerWatch?.tick() }, 250).unref()
+  }
+  if (onsen?.cfg.record) startOnsenStatus(onsen)
+})
 function startOnsenStatus(onsen: Onsen.OnsenClient): void {
   if (ROAMER) registry.start()
   // WO-175 (ONSEN_CALL_STATE, on unless 0; lanes on): the Calls this agent received (the call id its pulled item carries, Onsen 0.24.1), their moments

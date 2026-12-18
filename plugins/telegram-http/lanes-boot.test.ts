@@ -67,3 +67,33 @@ test('conflict, unsupported schema and missing database disable only lanes and i
     rmSync(root,{recursive:true,force:true})
   }
 })
+
+test('pre-version database boot reports rebuilding and resumes lane-dependent startup only when projections are ready', async () => {
+  const root = mkdtempSync(join(tmpdir(),'rebuild-')), file = join(root,'lanes/state.db')
+  const before = process.env.LANES_DIR, enabled = process.env.GENESIS_LANES
+  process.env.LANES_DIR = root
+  process.env.GENESIS_LANES = '1'
+  const L = await import('./lanes.ts?projection-boot')
+  try {
+    const j = new Journal(file,()=>0)
+    j.write('event','e','closed',{waits:[{mail_id:12}]})
+    j.expire()
+    j['store']!.db.exec(`DROP TABLE waiting_events;
+      ALTER TABLE meta DROP COLUMN projection_version;
+      ALTER TABLE meta DROP COLUMN projection_target;
+      ALTER TABLE meta DROP COLUMN projection_cursor`)
+    j.close()
+    L.lanesInit({role:'tg',workspaceDir:root,transcriptDir:root,agent:'test',log(){}} as any)
+    expect(L.lanesStartup).toBe('rebuilding')
+    expect(L.LANES_ON).toBe(false)
+    await L.lanesReady
+    expect(L.LANES_ON).toBe(true)
+    expect(L.__journal().rows('event',undefined,'waiting')).toHaveLength(1)
+  } finally {
+    L.__journal()?.close()
+    for (const [key,value] of [['LANES_DIR',before],['GENESIS_LANES',enabled]] as const)
+      if (value == null) delete process.env[key]
+      else process.env[key] = value
+    rmSync(root,{recursive:true,force:true})
+  }
+})

@@ -92,6 +92,7 @@ import {
 } from './lanes-digest.ts'
 
 export let LANES_ON = process.env.GENESIS_LANES === '1'
+export let lanesReady: Promise<void> | undefined
 export let lanesStartup: 'rebuilding' | 'failed' | undefined
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url))
@@ -375,7 +376,7 @@ export function lanesInit(deps: LanesDeps): void {
       lanesStartup = 'rebuilding'
       LANES_ON = false
       deps.log('warn','lanes: rebuilding projections in background')
-      void ready.then(() => {
+      lanesReady = ready.then(() => {
         if (owner !== journal) return
         LANES_ON = enabled
         lanesStartup = undefined
