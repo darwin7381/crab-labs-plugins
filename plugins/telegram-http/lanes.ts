@@ -830,7 +830,7 @@ function writeOpenHandoffs(now = Date.now()): void {
     try { rmSync(tmp) } catch {}
     writeFileSync(tmp, text, { mode: 0o444 }); renameSync(tmp, p)
     openHandoffsText = text
-  } catch (e) { D.log('warn', `lanes: open-handoffs.md not written: ${e}`) }
+  } catch (e) { D.log('error', `lanes: open-handoffs.md not written: ${e}`) }
 }
 
 // ================================================================== the main (M2 lives in lanes-main.ts; these are its uses here)
@@ -1346,7 +1346,6 @@ export type RouteTapCtx = {
   did: () => string | null
 }
 let routeTap: ((row: Record<string, unknown>, ctx: RouteTapCtx) => void) | null = null
-let routeTapWarnAt = 0
 export function observeRoutes(fn: ((row: Record<string, unknown>, ctx: RouteTapCtx) => void) | null): void { routeTap = fn }
 /** the newest M1 item of event `id` (by creation order), or null */
 function lastMainItem(id: string): { id: string; n: number } | null {
@@ -1379,7 +1378,7 @@ function tapRoute(row: Record<string, unknown>, ev?: InEvent): void {
       did: () => { if (row.target !== 'main') return null; const now = lastMainItem(evId); return now && now.n !== before?.n ? now.id : null },
     })
   } catch (e) {
-    if (Date.now() - routeTapWarnAt > 3600_000) { routeTapWarnAt = Date.now(); D?.log('warn', `lanes: route tap failed (${e}); the route is unchanged, the record dropped`) }
+    D.log('error', 'lanes: route observer failed: '+e)
   }
 }
 // WO-147 (Chiron 09:56Z): the hand-over decisions (#28 handoff_main, #29 a decision card, #30 the deferred cards' batch, #31 a lane run's end) write no
@@ -1452,12 +1451,12 @@ function tapWake(line: Record<string, unknown>): void {
         mail_id: typeof e.mail_id === 'number' ? e.mail_id : null } : null,
     })
   } catch (err) {
-    if (Date.now() - routeTapWarnAt > 3600_000) { routeTapWarnAt = Date.now(); D?.log('warn', `lanes: wake tap failed (${err}); the decision is unchanged, the record dropped`) }
+    D.log('error', 'lanes: wake observer failed: '+err)
   }
 }
 /** /lanes/main-event (and the tests' __mainEvent): the tap sees the event, then M2 handles it */
 function mainEventIn(b: any) {
-  try { onsenTap?.mainEvent?.(b) } catch {}
+  try { onsenTap?.mainEvent?.(b) } catch (e) { D.log('error','lanes: main event observer failed: '+e) }
   return main.mainEvent(b)
 }
 export function mainCountdownJob(now = Date.now()) {
@@ -5210,7 +5209,7 @@ function callsEnded(laneId: string, it: QItem, receipt?: { outcome: string }): v
       if (out === 'failed') calls.ended(ev.id, call, laneId, 'failed')
       else calls.ended(ev.id, call, laneId, 'completed', undefined, { text: typeof rec.did === 'string' ? rec.did : null,
         ...(call.kind === 'scheduled' && out ? { outcome: out === 'nothing-to-do' ? 'nothing_to_do' : 'ok' } : {}) })
-    } catch {}
+    } catch (e) { D.log('error','lanes: Call end observer failed: '+e) }
   }
 }
 /** a lane process left by the previous daemon: stop it if it is really that run (the pid may belong to something else by now) */
@@ -7419,7 +7418,10 @@ function recordRoute(ev: InEvent, d: Decision): void {
     ...(warning ? { fields: { hop_warning: warning } } : {}) })
   // WO-175: the Call is handed to a session (main, or the lane's full id), or recorded only (no session: accepted and completed at once)
   const call = callOfEvent(ev.id)
-  if (call) { try { onsenTap?.calls?.routed(ev.id, call, d.target === 'main' || d.handoff ? 'main' : d.target === 'lane' && lane ? lane : null) } catch {} }
+  if (call) {
+    try { onsenTap?.calls?.routed(ev.id, call, d.target === 'main' || d.handoff ? 'main' : d.target === 'lane' && lane ? lane : null) }
+    catch (e) { D.log('error','lanes: Call route observer failed: '+e) }
+  }
 }
 /** the obligations an event opens with, from its class and the router's own fields (never from the prompt text), whoever gets it (a lane, or the main:
  *  toMain hands them over): Joey a line (a critical event's line rings, due CRITICAL_DEADLINE_MS), the asking peer an answer, the scheduler run its receipt.

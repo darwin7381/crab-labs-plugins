@@ -118,7 +118,9 @@ export function createEvents(J: Journal, changed?: () => void, promises?: Promis
     J.afterCommit(()=>{
       if (typeof promises === 'function') callbacks.set(e.id,()=>promises(e.id,obs,refs,previous))
       try { flush(e.id) }
-      finally { try { changed?.() } catch {} }
+      finally {
+        try { changed?.() } catch (e) { console.error('lanes: event observer failed',e) }
+      }
     })
     return row
   }
