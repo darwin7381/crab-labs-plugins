@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
+import { coldPokeStops,
   LocalKeepwarm, POKE_TEXT, decide, decideMail, isRealInput, remindText, scan, type KState, type MailCount,
 } from './keepwarm-local.ts'
 import { fakeItems } from './test-fixtures/onsen-items.ts'
@@ -210,7 +210,15 @@ describe('decide (keep-warm)', () => {
     expect(decide(s({ after_req_usage: { cache_creation: { ephemeral_5m_input_tokens: 5 } } }), {}, T0 + 1 + 51 * 60)[0]).toBe('note')
     const old = s({ last_real: T0 - 25 * 3600 })
     expect(decide(old, { last_real: T0 - 25 * 3600 }, T0 + 1 + 51 * 60)[0]).toBe('note')
-    expect(decide(s(), { cold_stop: T0 + 10 }, T0 + 1 + 51 * 60)[0]).toBe('note')
+    expect(decide(s(), { cold_stop_5m: T0 + 10 }, T0 + 1 + 51 * 60)[0]).toBe('note')
+  })
+  test('12-18 (Chiron #214066): only a cold poke that wrote a 5-minute cache stops keep-warm', () => {
+    const cold = { cache_creation_input_tokens: 520000, cache_read_input_tokens: 0 }
+    expect(coldPokeStops({ ...cold, cache_creation: { ephemeral_1h_input_tokens: 520000, ephemeral_5m_input_tokens: 0 } })).toBe(false)
+    expect(coldPokeStops({ ...cold, cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 520000 } })).toBe(true)
+    expect(coldPokeStops({ cache_creation_input_tokens: 900, cache_read_input_tokens: 500000,
+      cache_creation: { ephemeral_5m_input_tokens: 900 } })).toBe(false)              // warm never stops
+    expect(decide(s(), { cold_stop: T0 + 10 } as any, T0 + 1 + 51 * 60)[0]).toBe('poke')  // the old any-cold stop no longer holds it back
   })
   test('a turn running: skip', () => {
     expect(decide(s({ turn_open: true }), {}, T0 + 1 + 51 * 60)[0]).toBe('skip')

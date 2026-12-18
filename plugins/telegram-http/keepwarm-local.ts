@@ -160,11 +160,17 @@ export function wasCold(usage: any): boolean {
   if (!usage) return false
   return (usage.cache_creation_input_tokens ?? 0) > (usage.cache_read_input_tokens ?? 0)
 }
+/** 12-18 (Chiron #214066): a cold poke stops keep-warm only when it wrote a 5-minute cache (over quota: every later poke at
+ *  50 min would be cold too). One that wrote a 1-hour cache (the cache was lost once, e.g. the daily fleet account switch)
+ *  leaves a warm cache for the next poke; stopping there let the main go cold and be compacted ~54 min later (29 of 60). */
+export function coldPokeStops(usage: any): boolean {
+  return wasCold(usage) && fiveMinuteCache(usage)
+}
 
 // ---------------------------------------------------------------- decisions (port of keepwarm.py)
 export interface KState {
   poked_for?: number | null; poked_at?: number | null; poked_kind?: 'poke' | 'mail'; judged?: boolean
-  last_real?: number | null; cold_stop?: number | null; busy_line_at?: number | null; noted?: string
+  last_real?: number | null; cold_stop_5m?: number | null; busy_line_at?: number | null; noted?: string
   held_logged_at?: number | null; mail_why?: string; down_since?: number | null
 }
 const hm = (t: number) => { const d = new Date(t * 1000); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
@@ -184,7 +190,8 @@ export function decide(s: KScan | null, st: KState, now: number, schedule = fals
   const reals = [s.last_real, st.last_real].filter((x): x is number => typeof x === 'number' && x > 0)
   const lastReal = reals.length ? Math.max(...reals) : null
   if (lastReal == null || now - lastReal >= STOP_AFTER_S) return ['note', '24h since the last real work: letting it go cold']
-  if (st.cold_stop && lastReal <= st.cold_stop) return ['note', 'stopped: a poke turned out cold (5-minute cache?) — until the next real work']
+  // 12-18: the old key cold_stop (any cold poke) is no longer read, so agents stopped by it resume at once
+  if (st.cold_stop_5m && lastReal <= st.cold_stop_5m) return ['note', 'stopped: a poke came back cold on a 5-minute cache — until the next real work']
   return ['poke', `idle ${(idle / 60).toFixed(1)}m since the last request; last real work ${((now - lastReal) / 3600).toFixed(1)}h ago`]
 }
 
@@ -355,8 +362,10 @@ export class LocalKeepwarm {
         if (u) {
           st.judged = true
           if (wasCold(u)) {
-            st.cold_stop = st.poked_at
-            lines.push(`KEEPWARM-COLD ${name}: the poke at ${hm(st.poked_at)} wrote ${u.cache_creation_input_tokens} / read ${u.cache_read_input_tokens} — stopping until real work`)
+            const stops = coldPokeStops(u)
+            if (stops) st.cold_stop_5m = st.poked_at
+            lines.push(`KEEPWARM-COLD ${name}: the poke at ${hm(st.poked_at)} wrote ${u.cache_creation_input_tokens} / read ${u.cache_read_input_tokens} — ` +
+              (stops ? 'a 5-minute cache: stopping until real work' : 'a 1-hour cache: the next poke is warm, keeping on'))
           }
         }
       }
