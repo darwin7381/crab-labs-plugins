@@ -717,6 +717,7 @@ test('review5 8 SIGKILL before quarantine alert replays it and only the affected
     try {
       L.useItemReceiver({mode:{active:true}} as any,{rejectedSelfCreates:()=>[],recordItemWrite:(w:any)=>writes.push(w.key)} as any)
       for (let tick=0;tick<4;tick++) L.dueTick(Date.now()+120_000)
+      await Bun.sleep(0)
       expect(alerts).toHaveLength(1)
       expect(alerts[0]).toContain('quarantined')
       expect(local).toHaveLength(1)
@@ -885,4 +886,53 @@ test('review6 5 a rejected due receipt logs an error and has no unhandled reject
     await Bun.sleep(10)
     expect(errors.join(' ')).toContain('reject due')
   } finally { await L.stopLanes() }
+})
+
+test('review6 6 local commitment retries after refusal and restart, with one send in flight',async()=>{
+  const {root} = fixture(), gate = Promise.withResolvers<number>()
+  let attempts = 0
+  const first = await dueRouter(root,()=>{attempts++;return gate.promise})
+  first.j.write('event','e','open',{obligations:[{id:'o',kind:'peer',level:'commitment',to:'peer',what:'reply',
+    state:'open',local_reminder:true,due_at:1}]})
+  try {
+    first.L.dueTick()
+    first.L.dueTick()
+    const early = first.j.get('event','e')?.obligations[0].told
+    gate.reject(Error('refused without spool'))
+    await Bun.sleep(0)
+    expect(attempts).toBe(1)
+    expect(early).toBeFalsy()
+    expect(first.j.get('event','e')?.obligations[0].told).toBeFalsy()
+  } finally { await first.L.stopLanes() }
+  const next = await dueRouter(root,async()=>++attempts)
+  try {
+    next.L.dueTick()
+    await Bun.sleep(0)
+    next.L.dueTick()
+    expect(attempts).toBe(2)
+    expect(next.j.get('event','e')?.obligations[0].told).toBe(true)
+  } finally { await next.L.stopLanes() }
+})
+
+test('review6 6 a durable spool accepts the local reminder, an old receipt cannot pay a new deadline',async()=>{
+  const {root} = fixture(), send = Promise.withResolvers<number>()
+  let tries = 0
+  const {L,j} = await dueRouter(root,async()=>{
+    if (++tries===1) return send.promise
+    throw Object.assign(Error('stored'),{heldInOnsen:true,spooled:'s'})
+  })
+  const ob = {id:'o',kind:'peer',level:'commitment',state:'open',local_reminder:true,due_at:1}
+  try {
+    j.write('event','e','open',{obligations:[ob]})
+    L.dueTick()
+    L.__events().set('e','o',{due_at:2})
+    send.resolve(1)
+    await Bun.sleep(0)
+    expect(j.get('event','e')?.obligations[0].told).toBeFalsy()
+    L.dueTick()
+    await Bun.sleep(0)
+    expect(j.get('event','e')?.obligations[0].told).toBe(true)
+    L.dueTick()
+    expect(tries).toBe(2)
+  } finally { send.resolve(1); await L.stopLanes() }
 })

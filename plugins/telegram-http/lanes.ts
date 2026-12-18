@@ -8080,6 +8080,10 @@ function mainDownMs(from: number, now: number): number {
   return ms
 }
 export const __mainDown = (): { since: number | null; spans: Array<[number, number]> } => mainDown          // tests only
+// Receipt state is durable. This set only coalesces overlapping sweeps while
+// Telegram or the durable spool has yet to accept the notification.
+const sendingDue = new Set<string>()
+const dueKey = (event:string,o:Ob) => JSON.stringify([event,o.id])
 export function dueTick(now = Date.now()): void {
   if (stopping || journal?.failed) return
   const owner = journal
@@ -8138,9 +8142,13 @@ export function dueTick(now = Date.now()): void {
       background(pushJoey(lane, text, false).then(mid => logos('lane.notify', { lane: lane?.id ?? null, event: e.id, escalated: false, tier: 'push', tier_rule: 'critical-due', message_id: mid })))
       continue
     }
-    events.set(e.id, o.id, { told: true }, { tool: 'router' })
+    const key = dueKey(e.id,o)
+    if (sendingDue.has(key)) continue
     // WO-128 (item 8): a card that can wait gets at most one push: once its due wake was told, a peer's answer due on the same matter is a ledger line
-    if (o.kind === 'peer' && ((e.obligations ?? []) as Ob[]).some(x => x.kind === 'main' && x.defer && x.told)) {
+    const deferred = o.kind === 'peer' ? (e.obligations as Ob[]).filter(x=>x.kind==='main' && x.defer) : []
+    if (deferred.some(x=>sendingDue.has(dueKey(e.id,x)))) continue
+    if (deferred.some(x=>x.told)) {
+      events.set(e.id, o.id, { told: true }, { tool: 'router' })
       ledger({ lane: 'router', thread: e.thread ?? null, event: e.id, kind: 'notify', text: `[ledger] ${o.to} 在等主線回覆：「${String(o.what ?? '').slice(0, 200)}」；這件事快到期時已經告訴過 Joey 一次，不再推。`,
         refs: { tier: 'ledger', tier_rule: 'answer-due+card-told', escalated: false, obligation: o.id } })
       continue
@@ -8156,7 +8164,17 @@ export function dueTick(now = Date.now()): void {
       : `${o.to} 在等主線回覆：「${o.what ?? ''}」。這件事交給主線了，到 ${simTime(o.due_at!)} 主線還沒有回 ${o.to}。`      // 002w (B, gap 9): an answer handed to the main
     const rule = o.kind === 'main' ? 'handoff-due' : o.level === 'commitment' ? 'commitment-due' : 'answer-due'
     ledger({ lane: 'router', thread: e.thread ?? null, event: e.id, kind: 'notify', text: `[push] ${text.slice(0, 600)}`, refs: { tier: 'push', tier_rule: rule, escalated: true, obligation: o.id } })
-    background(pushJoey(o.kind === 'main' ? lane : undefined, text, false).then(id => logos('lane.notify', { escalated: true, tier: 'push', tier_rule: rule, message_id: id, obligation: o.id })))
+    const held: PendingSend = {}
+    sendingDue.add(key)
+    background(pushJoey(o.kind === 'main' ? lane : undefined,text,false,undefined,undefined,held).then(id=>{
+      if (!liveOwner(owner)) return
+      const ref = id ?? pendingRef(held)
+      if (ref == null) return
+      // A reschedule or completion during the send supersedes this deadline.
+      events.set(e.id,x=>x.id===o.id && x.due_at===o.due_at && !x.told && (x.state==='open' || x.state==='handed'),
+        {told:true},{tool:'router'})
+      logos('lane.notify', { escalated:true, tier:'push', tier_rule:rule, message_id:ref, obligation:o.id })
+    }).finally(()=>sendingDue.delete(key)))
   }
 }
 
