@@ -319,3 +319,85 @@ test('JSONL rotation never moves a state directory mistaken for a segment', () =
     expect(files(file)).toEqual(before)
   } finally { db.close(true) }
 })
+
+test('review4 2 a LaneHistory commit during resume receive cannot pin the writer snapshot', async () => {
+  const { L, root, file, alerts, journal:j } = await router()
+  const dir = join(root,'workspace'), calls:string[] = []
+  try {
+    j.write('msg','m','done',{resume_claim:{session:'s',prompt:'p'},onsen_items:[{kind:'resume',onsen_item_id:'i'}]})
+    L.useItemReceiver({mode:{active:true},claims:{blocked:()=>false,completed:()=>false},
+      receive:async()=>{
+        await Bun.sleep(0)
+        writeFileSync(join(dir,'ledger.jsonl'),JSON.stringify({kind:'action',lane:'main',text:'note'})+'\n')
+        laneHistory(dir,file).sync('ledger')
+        return {given:new Set(['i'])}
+      },
+      bind:()=>calls.push('i')} as any)
+    await L.__main().tick()
+    await L.__main().tick()
+    expect(calls).toEqual(['i'])
+    expect(alerts).toEqual([])
+    expect(L.LANES_ON).toBe(true)
+    expect(j.failed).toBe(false)
+    expect(j.get('msg','m')?.resume_claim).toBeUndefined()
+    expect(j['store']!.db.query('SELECT count(*) n FROM ledger').get()).toEqual({n:1})
+    expect(j.write('event','next','open')?.version).toBe(1)
+  } finally { L.useItemReceiver(undefined); await L.stopLanes() }
+})
+
+for (const snapshot of [false,true]) test('review4 2 retry a real WAL conflict without latching, snapshot='+snapshot, async () => {
+  const { L, file, alerts, journal:j } = await router()
+  const db = j['store']!.db, other = openState(file)
+  try {
+    db.exec('PRAGMA busy_timeout=1')
+    if (snapshot) {
+      db.exec('BEGIN')
+      db.query('SELECT n FROM meta').get()
+      other.exec('UPDATE meta SET invalid=invalid+1')
+    } else other.exec('BEGIN IMMEDIATE')
+    try {
+      j.write('event','next','open')
+      throw Error('expected writer conflict')
+    } catch (e:any) {
+      expect(e.errno & 255).toBe(5)
+      if (snapshot) expect(e.errno).toBe(517)
+    }
+    if (snapshot) db.exec('ROLLBACK')
+    else other.exec('ROLLBACK')
+    await Promise.resolve()
+    expect(j.failed).toBe(false)
+    expect(j.write('event','next','open')?.version).toBe(1)
+    expect(L.LANES_ON).toBe(true)
+    expect(alerts).toEqual([])
+  } finally { other.close(); await L.stopLanes() }
+})
+
+test('review4 2 retry the whole journal write after BUSY and publish once', async () => {
+  const { L, alerts, journal:j } = await router()
+  const store = j['store']!, write = store.write.bind(store)
+  let calls=0, observed=0
+  try {
+    j.observe(()=>observed++)
+    store.write = (...args)=>{
+      if (!calls++) throw Object.assign(Error('busy'),{code:'SQLITE_BUSY_SNAPSHOT'})
+      return write(...args)
+    }
+    expect(j.write('event','e','open')?.version).toBe(1)
+    expect([calls,observed]).toEqual([2,1])
+    expect(alerts).toEqual([])
+  } finally { await L.stopLanes() }
+})
+
+test('review4 7 corrupt fields on a closed row stop the owner exactly once', async () => {
+  const { L, alerts, journal:j } = await router()
+  try {
+    j.write('event','e','closed')
+    j['store']!.db.exec("UPDATE rows SET fields='X' WHERE id='e'")
+    expect(()=>j.write('event','e','open')).toThrow()
+    expect(j.failed).toBe(true)
+    expect(()=>j.write('event','next','open')).toThrow()
+    await Promise.resolve()
+    expect(alerts).toHaveLength(1)
+    expect(L.LANES_ON).toBe(false)
+  } finally { await L.stopLanes() }
+})
