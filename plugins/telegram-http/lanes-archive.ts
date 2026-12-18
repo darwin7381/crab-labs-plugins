@@ -225,16 +225,28 @@ export class LaneArchive {
       "SELECT id FROM thread WHERE indexed_key=? ORDER BY state IS 'closed', start DESC LIMIT 1").get(key)?.id
   }
   thread(id: string) { return this.db.query<ThreadSummary, [string]>(`SELECT ${threadColumns} FROM thread WHERE id=?`).get(id) }
-  *threads(peer?: string) {
-    const select = `SELECT ${threadColumns} FROM thread`
-    const stmt = this.db.prepare<ThreadSummary, string[]>(select + (peer === undefined ? '' : ' WHERE peer=?'))
-    try { yield* stmt.iterate(...(peer === undefined ? [] : [peer])) } finally { stmt.finalize() }
+  threads(peer?: string) {
+    return this.pages<ThreadSummary>('thread', threadColumns, peer)
   }
   summary(id: string) { return this.db.query<LaneSummary, [string]>(`SELECT ${columns} FROM lane WHERE id=?`).get(id) }
-  *summaries() {
-    // A backpressured status export can pause while another listing starts.
-    const stmt = this.db.prepare<LaneSummary, []>(`SELECT ${columns} FROM lane ORDER BY rowid`)
-    try { yield* stmt.iterate() } finally { stmt.finalize() }
+  summaries() { return this.pages<LaneSummary>('lane', columns) }
+  // A slow HTTP response may pause at every yield. Finish each read first
+  // and bound the walk so newly appended rows cannot prolong the export.
+  private *pages<T>(table: 'lane' | 'thread', fields: string, peer?: string) {
+    const end = this.db.query<{last:number|null},[]>(`SELECT max(rowid) AS last FROM ${table}`).get()?.last
+    if (!end) return
+    const stmt = this.db.query<T & {position:number}, (string|number)[]>(
+      `SELECT rowid AS position,${fields} FROM ${table} WHERE rowid>? AND rowid<=?` +
+      (peer === undefined ? '' : ' AND peer=?') + ' ORDER BY rowid LIMIT 128')
+    let after = 0
+    while (after < end) {
+      const page = peer === undefined ? stmt.all(after,end) : stmt.all(after,end,peer)
+      if (!page.length) return
+      for (const {position,...row} of page) {
+        after = position
+        yield row
+      }
+    }
   }
   topic(topic: number) { return this.db.query<LaneSummary, [number]>(`SELECT ${columns} FROM lane WHERE topic=? AND kind='worker' ORDER BY n DESC`).all(topic) }
 }
