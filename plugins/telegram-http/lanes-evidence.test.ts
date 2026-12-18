@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Journal } from './lanes-state.ts'
@@ -397,6 +397,34 @@ for (const broken of ['first probe','corrupt db']) test('review3 9 local ledger 
   const tool = new MessageTool('me',root,root,root)
   expect([watch.read().commitments.map(c=>c.id),watch.commitmentDues(Date.now()),await tool.call({id:'ho-42'})])
     .toEqual([['promise'],[2000],expect.stringContaining('\nhandoff')])
+})
+
+for (const indexed of [false,true]) test.skipIf(process.getuid?.()===0)(
+  'review9 3 an unreadable segment cannot hide a mail collision or older hits, indexed='+indexed, async()=>{
+  const {root,file} = fixture(), errors:string[] = []
+  const blocked = join(root,'ledger.20261202.jsonl')
+  const call = (text:string)=>line({lane:'main',kind:'action',text:'send_to_agent(call) → peer：'+text,
+    refs:{btcc_msg_id:17,line:'call'}})
+  writeFileSync(join(root,'ledger.20261201.jsonl'),call('old'))
+  writeFileSync(blocked,call('continue'))
+  writeFileSync(join(root,'ledger.jsonl'),line({lane:'main',kind:'action',text:'send_to_agent(mail) → peer：stop',
+    refs:{btcc_msg_id:'mail-17',line:'mail'}}))
+  process.env.CHANNEL_INBOX_ONLY = '1'
+  if (indexed) {
+    new LaneHistory(root,file).sync('ledger').close()
+    process.env.LANES_TG_STATE_DIR = root
+  } else delete process.env.LANES_TG_STATE_DIR
+  await discoverInboxState(0,'segments-'+indexed,m=>errors.push(m))
+  const tool = new MessageTool('me',root,root,root)
+  tool.remember('call',17,'peer','me','continue')
+  chmodSync(blocked,0)
+  try {
+    expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
+    expect(await tool.call({id:'mail-17'})).toEndWith('stop')
+    const rows = [...readLedger(root,indexed?file:undefined,'17')]
+    expect(rows.map(r=>r.refs.line)).toEqual(['mail','call'])
+    expect(errors.some(m=>m.includes('ledger.20261202.jsonl') && m.includes('EACCES'))).toBe(true)
+  } finally { chmodSync(blocked,0o600) }
 })
 
 test('review9 5 unpaired message reads backwards only until the requested kinds are known',async()=>{

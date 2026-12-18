@@ -1,7 +1,7 @@
 // Only tg advances offsets for the separate ledger, lifecycle and routing files.
 // The inbox and watch use read-only connections to the same state database.
 import { afterStateCommit, connectionFailed } from './lanes-sqlite.ts'
-import { stateHandle, statePath } from './lanes-store.ts'
+import { readerError, stateHandle, statePath } from './lanes-store.ts'
 import { Database } from 'bun:sqlite'
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -324,14 +324,15 @@ export function* readLedger(dir: string, path: string | Database | undefined, id
         }
       } finally { history.close() }
     }
-  } catch { /* unavailable index, fold the independent ledger below */ }
+  } catch (e) { readerError('lanes: ledger index read failed: '+e) }
   if (indexed) { yield* indexed; return }
   // MessageTool can stop at a full typed hit or a call/mail collision.
   // A handoff needs every part before we can expose even the first one.
   const parts: LedgerRec[] = []
   for (const file of journalFiles(join(dir,'ledger.jsonl')).reverse()) {
-    const fd = openSync(file,'r')
+    let fd: number | undefined
     try {
+      fd = openSync(file,'r')
       for (const {text} of linesBack(fd,fstatSync(fd).size,0,Infinity)) {
         const r = parseLedgerLine(text)
         if (!r) continue
@@ -347,7 +348,10 @@ export function* readLedger(dir: string, path: string | Database | undefined, id
           }
         }
       }
-    } finally { closeSync(fd) }
+    } catch (e) {
+      readerError('lanes: cannot read '+basename(file)+': '+e)
+      if (handoff) throw e // A correction alone cannot stand in for the original.
+    } finally { if (fd !== undefined) closeSync(fd) }
   }
   yield* parts
 }

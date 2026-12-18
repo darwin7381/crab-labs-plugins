@@ -26,6 +26,9 @@ export const statePath = (dir: string) => join(dir, 'lanes', 'state.db')
 // Inbox readers are synchronous. Resolve the paired writer once at startup,
 // then refresh on loopback so a later tg boot or restart is picked up.
 let paired: { agent:string; dir?:string; error:(message:string)=>void } | undefined
+export function readerError(message:string) {
+  (paired?.error ?? console.error)(message)
+}
 export async function discoverInboxState(port:number, agent:string, error:(message:string)=>void) {
   const explicit = process.env.LANES_TG_STATE_DIR
   if (paired?.agent !== agent) paired = undefined
@@ -56,7 +59,7 @@ export function readerStatePath(dir = process.env.TELEGRAM_STATE_DIR ?? join(hom
   const tg = process.env.LANES_TG_STATE_DIR ?? (paired ? paired.dir : join(workspace,'.telegram-state'))
   if (!tg) throw Error('paired tg state unavailable')
   const path = statePath(tg)
-  if (!existsSync(path)) (paired?.error ?? console.error)('lanes: missing paired tg database '+path)
+  if (!existsSync(path)) readerError('lanes: missing paired tg database '+path)
   return path
 }
 // Only for views with an independent local source. Ownership and other
