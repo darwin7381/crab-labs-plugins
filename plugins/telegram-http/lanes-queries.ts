@@ -106,6 +106,10 @@ const columns = 'id,rec,ts,state,created,n,version,fields,block'
 const keyColumns = 'id,rec,ts,state,created,n,version'
 export const lookupSQL = `SELECT ${keyColumns},fields,NULL AS block FROM rows WHERE rec=?1 AND id=?2
   UNION ALL SELECT ${keyColumns},NULL,block FROM archived WHERE rec=?1 AND id=?2`
+export const promptSQL = `SELECT ${keyColumns},fields,NULL AS block FROM rows INDEXED BY rows_by_prompt
+  WHERE terminal=1 AND rec=?1 AND prompt=?2
+  UNION ALL SELECT ${keyColumns},NULL,block FROM archived INDEXED BY archived_by_prompt
+  WHERE rec=?1 AND prompt=?2 ORDER BY n`
 export const headSQL = `SELECT run_ts AS ts,run_id AS run,n FROM rows WHERE lane=?1 AND run_ts IS NOT NULL
   UNION ALL SELECT run_ts,run_id,n FROM archived WHERE lane=?1 AND run_ts IS NOT NULL ORDER BY ts DESC,n DESC LIMIT 1`
 export function tagSQL(tail = false) {
@@ -220,7 +224,7 @@ export class RowQueries {
         args.push(selection.matter)
       }
       else if ('event' in selection) { where += ' AND event=?'; args.push(selection.event) }
-      else if ('prompt' in selection) { where += ' AND prompt=?'; args.push(selection.prompt) }
+      else if ('prompt' in selection) { sql = promptSQL; args.push(selection.prompt) }
       else if ('thread' in selection) { where += ' AND thread=?'; args.push(selection.thread) }
       else if (selection.tail) {
         where += ' AND n IN (SELECT n FROM finished WHERE rec=? AND lane=? ORDER BY n DESC LIMIT ?)'

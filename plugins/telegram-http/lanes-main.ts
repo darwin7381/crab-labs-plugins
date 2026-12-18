@@ -491,7 +491,7 @@ export function createMain(E: MainEnv) {
   let timerAt = Infinity
   // Reuse the handoff's original clock. Mail can enter the one-hour window
   // after it was queued, including while the main is idle.
-  function countdownLimit(r: Row, event = r.event && J().get('event', r.event)): number {
+  function countdownLimit(r: Row, event = r.event && J().activeRow('event', r.event)): number {
     let deadline = r.attention?.deadline ?? Infinity
     const readBy = event?.mail_read_by ?? event?.body_deadline?.at
     if (readBy) {
@@ -515,7 +515,7 @@ export function createMain(E: MainEnv) {
     const now = Date.now()
     timerAt = row.countdown.until
     if (timerAt <= now) return
-    for (const r of items(r => r.state === 'queued' && r !== row)) {
+    for (const r of items(r => r.state === 'queued' && r !== row && owed(r))) {
       const at = countdownLimit(r)
       if (at > now && at < timerAt) timerAt = at
     }
@@ -542,7 +542,7 @@ export function createMain(E: MainEnv) {
   }
   function interruptsCountdown(r: Row, now = Date.now()): boolean {
     const meta = metaOf(r.notif)
-    const event = r.event && J().get('event', r.event)
+    const event = r.event && J().activeRow('event', r.event)
     const person = (kind: unknown) => kind === 'guest' || kind === 'human'
     const refs: ItemRef[] = r.onsen_items ?? []
     const program = isNonPersonKind(meta.from_kind) || refs.some(ref => ref.kind === 'message' && isNonPersonKind(ref.from_kind))
@@ -650,9 +650,9 @@ export function createMain(E: MainEnv) {
   const handback = (r: Row): boolean => r.onsen_items?.some((ref: ItemRef) => ref.main) === true
   const waitingForBatch = (r: Row, now = Date.now()) => waitForStop(r.attention, now) &&
     now - r.attention.at < Math.max(r.idle_delay ?? 0, idleDelay(handoffWakes(now)))
-  const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' &&
+  const queuedForOffer = (r: Row, g: Row): boolean => r.state === 'queued' && owed(r) &&
     (countdown() ? r !== alarm && interruptsCountdown(r) : !waitingForBatch(r) && !batchedRider(r)) &&
-    !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && owed(r) && forGen(r, g) && !waitsRetry(r)
+    !(r.onsen_items && r.missed_state === deliveryNow() && r.missed_gen === g.id) && forGen(r, g) && !waitsRetry(r)
   /** the reason an offered item goes back with when nobody took the offer: a held item keeps its hold (it rides the next offer again) */
   const backReason = (r: Row, why: string): string => r.reason === 'interrupted' ? 'interrupted' : r.reason === 'batched' ? 'batched' : why
   const accountCutLabel = (): string => quotaTextAllowed(E.agent) ? '（用量上限）' : ''
@@ -942,8 +942,8 @@ export function createMain(E: MainEnv) {
       // Interrupted and batched items ride the lead, along with every refusal released by this clear.
       const peers = callSenders(it.onsen_items ?? [])
       let riders = items(r => {
-        if (r.id === it.id || r.state !== 'queued' || r.task_checks || heldForCountdown(r)) return false
-        if (it === alarm) return !waitsRetry(r) && owed(r) && forGen(r, g) && eligible(r)
+        if (r.id === it.id || r.state !== 'queued' || r.task_checks || !owed(r) || heldForCountdown(r)) return false
+        if (it === alarm) return !waitsRetry(r) && forGen(r, g) && eligible(r)
         if (r.attention && (!heldCut(r) || canWait(r.attention))) {
           // An urgent lead must never pull a routine rider into its offer.
           if (!it.attention || waitsRetry(r) || canWait(it.attention) !== canWait(r.attention)) return false
@@ -952,7 +952,7 @@ export function createMain(E: MainEnv) {
           !(hasCallFrom(r.onsen_items, peers) || heldCut(r) || (r.review_ids && !waitsRetry(r)) || r.reason === 'batched' ||
             r.onsen_items?.some((ref: ItemRef) => ref.reason === 'cut_person' && it.onsen_items?.some((lead: ItemRef) => lead.kind === 'message' && lead.from === ref.from)) ||
             (wall.clear != null && accountFailure(r.reason)))) return false
-        return owed(r) && forGen(r, g) && eligible(r)
+        return forGen(r, g) && eligible(r)
       })
       const batchedHandback = riders.find(r => !r.attention && handback(r))
       if (it !== alarm) riders = riders.filter(r => r.attention || !handback(r) || r === batchedHandback)
@@ -1097,9 +1097,9 @@ export function createMain(E: MainEnv) {
 
   /** bind queued owed items (and the riding information) to the running prompt: what a busy main pulls at a boundary. `mb` (WO-181): the unread mentions
    *  fetched for it (pullable() first said there is something to pull) */
-  const queuedForPull = (r: Row, g: Row, closing = false): boolean => !E.clearQuiet?.() && r.state === 'queued' &&
+  const queuedForPull = (r: Row, g: Row, closing = false): boolean => !E.clearQuiet?.() && r.state === 'queued' && !r.task_checks && owed(r) &&
     (alarm?.state === 'queued' ? !heldForCountdown(r) : closing || !waitForStop(r.attention)) &&
-    !r.task_checks && owed(r) && forGen(r, g) && !waitsRetry(r)
+    forGen(r, g) && !waitsRetry(r)
   const pullable = (g: Row, closing = false): boolean => items(r => queuedForPull(r, g, closing)).length > 0
   /** Pin the exact sentence to the delivery receipt before the stream or hook can reach Claude. */
   function carryResume(g: Row, rows: Row[], prompt?: string): ResumeLine | undefined {
@@ -2065,9 +2065,9 @@ export function createMain(E: MainEnv) {
   const untakenText = (mins: number, menu: string | null, queued: number, again: boolean): string =>
     `主線疑似卡死：交給它的訊息 ${mins} 分鐘沒有被接手（行程還活著，但沒有開始新的回合）。${menu ?? ''}有 ${queued} 則訊息等它，${again ? '我再交給它一次' : '已經再交給它一次，還是沒有被接手'}。`
   // A deliberate wait is not a failed delivery. Start the silence interval at release.
-  const queuedForNotice = (r: Row, now: number) => r.state === 'queued' &&
+  const queuedForNotice = (r: Row, now: number) => r.state === 'queued' && owed(r) &&
     !(alarm?.state === 'queued' && now < alarm.countdown.until + MAIN_STUCK_MS && (r === alarm || !interruptsCountdown(r, now))) &&
-    !waitingForBatch(r, now) && owed(r) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
+    !waitingForBatch(r, now) && !heldCut(r) && !batchedRider(r, now) && !waitsRetry(r, now)
   /** The first tick of the following minute sends the combined notice. A delivery within the minute belongs in that notice too. */
   function flushUndelivered(now: number, g: Row | null, m: string | null, canReport: boolean): void {
     const pending = pendingUndelivered()
@@ -2205,7 +2205,7 @@ export function createMain(E: MainEnv) {
         // items never go this way: they wait for the next delivery. WO-177 一: only while the record says the main can take one, counted from then.
         // Session changes and StopFailure cuts still use the quiet timeout. Process cuts can already lead an offer.
         const quietFrom = Math.max(from, wall.clear ?? 0)
-        const cutOld = items(r => !wall.active && heldCut(r) && !heldForCountdown(r, now) && r.cut_by !== 'gen_end' && owed(r) && (r.kind !== 'joey' || !!r.cut_by) && forGen(r, g) && now - Math.max(Date.parse(String(r.cut_at ?? r.ts)), quietFrom) > MAIN_STUCK_MS)
+        const cutOld = items(r => !wall.active && heldCut(r) && owed(r) && !heldForCountdown(r, now) && r.cut_by !== 'gen_end' && (r.kind !== 'joey' || !!r.cut_by) && forGen(r, g) && now - Math.max(Date.parse(String(r.cut_at ?? r.ts)), quietFrom) > MAIN_STUCK_MS)
         // WO-201 (Chiron mesh-13191): when every such item is one a dead process, another session or a StopFailure cut (`cut_by`), it is not stuck: an
         // interrupted turn waited MAIN_STUCK_MS with nothing coming in to ride. It is offered alone once and nobody is told: no main-stuck push, no stuck
         // episode (so no main-unstuck either); before 1.59.1 such an item was offered again at once and Joey heard nothing. Any item without `cut_by`
