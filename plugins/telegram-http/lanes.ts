@@ -27,7 +27,7 @@ import { COUNTDOWN_MAX_MINUTES, COUNTDOWN_TOOL, countdownEnabled, countdownJob, 
 import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
 import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
-import { inViews } from './lanes-completed.ts'
+import { inViews } from './lanes-queries.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'

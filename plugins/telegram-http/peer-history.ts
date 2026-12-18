@@ -1,107 +1,59 @@
-// A peer handoff may predate a restart and a new claim. Index just the fields
-// needed to resolve it, in journal order. Equal timestamps are common, and the
-// clock can move backwards, so time is a filter, never the ordering key.
-import { LaneHistory } from './lanes-history.ts'
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
-import { journalLines } from './journal-files.ts'
+// A retry must see ownership at submission, in commit order even after a clock
+// correction. All seeks share a read transaction, including during archival.
+import { existsSync } from 'node:fs'
+import { databasePath, openState } from './lanes-store.ts'
+import { history } from './lanes-retention.ts'
+import type { Row } from './lanes-state.ts'
 
 const fields = {
   main: ['state', 'prompt_id', 'peer_claims'],
   msg: ['gen', 'prompt_id', 'event', 'onsen_items'],
   event: ['from', 'btcc_msg_id', 'no_reply', 'onsen_items'],
 }
-type Kind = keyof typeof fields
-type Line = Record<string, any>
-type Replay = { fold: (line: Line, next: number) => void } | { at: string; ref: string; apply: (line: Line) => void }
-type Cursor = { file: string; bytes: number; mtime: number; tail: string; invalid: number }
-
-function tail(fd: number, end: number) {
-  const b = Buffer.allocUnsafe(Math.min(96, end))
-  if (readSync(fd, b, 0, b.length, end - b.length) !== b.length) throw Error('state journal changed')
-  return b.toString('hex')
-}
-
-// At boot take members build the index in the existing fold. A retry catches
-// up from the committed byte cursor, including after a switch to pull mode.
-export function peerHistory(dir: string, path: string, replay: Replay) {
-  const fold = 'fold' in replay ? replay.fold : undefined
-  // Rebuild any legacy .peer.sqlite projection from the authoritative
-  // state journal during this fold, without trusting a separate cursor.
-  const db = LaneHistory.openIndex(dir)
+export function peerHistory(file: string, at: string, ref: string, apply: (r: Row) => void) {
+  const path = databasePath(file)
+  if (!existsSync(path)) return
+  const db = openState(path,true)
   try {
-    const fd = openSync(path, 'r')
-    let invalid = 0, incomplete = false
-    try {
-      db.transaction(() => {
-        const st = fstatSync(fd), file = st.dev + ':' + st.ino
-        const saved = db.query<Cursor, []>('SELECT * FROM peer_cursor').get()
-        let start = 0
-        if (saved && saved.file === file && saved.bytes <= st.size && (saved.bytes < st.size || saved.mtime === st.mtimeMs)
-          && saved.tail === tail(fd, saved.bytes)) {
-          start = saved.bytes
-          invalid = saved.invalid
-        } else db.exec('DELETE FROM peer_change')
-        if (!fold && start === st.size && start > 0) return
-
-        // A torn last line may be completed on the next append. Commit only
-        // through the last LF and never guess ownership from a partial record.
-        const terminated = !st.size || tail(fd, st.size).endsWith('0a')
-        let end = st.size
-        const add = db.query('INSERT INTO peer_change VALUES(?,?,?,?,?,?)')
-        for (const { text, start: pos, next } of journalLines(fd, fold ? 0 : start, st.size, true)) {
-          if (next === st.size && !terminated) { incomplete = true; end = pos }
-          if (!text) continue
-          let line
-          try { line = JSON.parse(text) } catch { if (!incomplete) invalid = 1; continue }
-          if (!line || typeof line.id !== 'string' || typeof line.rec !== 'string') continue
-          fold?.(line, next)
-          if (incomplete || pos < start || !Object.hasOwn(fields, line.rec)) continue
-          const { rec, id, ts = '' } = line
-          if (rec === 'main' && line.pid != null) add.run(rec, id, 'pid', pos, ts, JSON.stringify(line.pid))
-          for (const key of fields[rec as Kind]) {
-            if (!(key in line)) continue
-            const v = line[key]
-            const value = key === 'onsen_items' && Array.isArray(v)
-              ? v.filter(r => r?.kind === 'call').map(({ kind, onsen_item_id }) => ({ kind, onsen_item_id })) : v
-            add.run(rec, id, key, pos, ts, JSON.stringify(value))
-          }
+    db.exec('BEGIN')
+    if (db.query('SELECT 1 FROM meta WHERE invalid>0').get()) throw Error('incomplete peer claim evidence in state import')
+    let n = 0
+    function row(rec: keyof typeof fields, id: string) {
+      const result: Row = { rec, id, state: '', ts: at, created: at, n: ++n, version: 1 }
+      const missing = new Set(fields[rec])
+      for (const {change} of history(db,{record:[rec,id],at,reverse:true})) {
+        for (const k of missing) if (Object.hasOwn(change,k)) {
+          missing.delete(k)
+          const v = change[k]
+          if (v != null) result[k] = k === 'onsen_items' && Array.isArray(v)
+            ? v.filter(r => r?.kind === 'call').map(({kind,onsen_item_id}) => ({kind,onsen_item_id})) : v
         }
-        db.exec('DELETE FROM peer_cursor')
-        db.query('INSERT INTO peer_cursor VALUES(?,?,?,?,?)').run(file, end, st.mtimeMs, tail(fd, end), invalid)
-      }).immediate()
-    } finally { closeSync(fd) }
-    if ('fold' in replay) return
-    if (invalid || incomplete) throw Error('incomplete peer claim evidence in state journal')
-    const { at, ref, apply } = replay
-    const last = db.query<{ value: string }, string[]>('SELECT value FROM peer_change WHERE rec=? AND id=? AND field=? AND ts<=? ORDER BY pos DESC LIMIT 1')
-    const row = (rec: Kind, id: string) => {
-      const result: Line = { rec, id }
-      for (const field of fields[rec]) {
-        const hit = last.get(rec, id, field, at)
-        if (hit) result[field] = JSON.parse(hit.value)
+        if (!missing.size) break
       }
       return result
     }
-    const gen = db.query<{ id: string; value: string }, [string]>("SELECT id,value FROM peer_change WHERE field='pid' AND ts<=? ORDER BY pos DESC LIMIT 1").get(at)
-    if (gen) {
-      const main = row('main', gen.id)
-      apply({ ...main, pid: JSON.parse(gen.value) })
+    for (const {change:gen} of history(db,{registration:true,at,reverse:true})) {
+      const main = row('main',gen.id)
+      apply({...main, pid:gen.pid})
       if (main.state === 'in_turn') {
         if (!main.peer_claims) {
-          const bindings = db.query<{ id: string }, [string, string]>("SELECT DISTINCT id FROM peer_change WHERE rec='msg' AND field='gen' AND value=? AND ts<=?")
-          for (const { id } of bindings.iterate(JSON.stringify(gen.id), at)) {
-            const m = row('msg', id)
+          const checked = new Set<string>()
+          for (const {change} of history(db,{gen:gen.id,at})) {
+            if (checked.has(change.id)) continue
+            checked.add(change.id)
+            const m = row('msg', change.id)
             if (m.gen === gen.id && m.prompt_id === main.prompt_id && m.onsen_items?.length)
               throw Error('missing peer claim evidence for the submitting turn ' + main.prompt_id)
           }
         }
-        for (const c of main.peer_claims ?? []) apply(row('event', c.event))
+        for (const c of main.peer_claims ?? []) apply(row('event',c.event))
       }
+      break
     }
     if (ref) {
-      const msg = row('msg', ref)
+      const msg = row('msg',ref)
       apply(msg)
-      apply(row('event', msg.event ?? ref))
+      apply(row('event',msg.event ?? ref))
     }
-  } finally { db.close() }
+  } finally { db.exec('ROLLBACK'); db.close() }
 }

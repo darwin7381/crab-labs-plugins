@@ -24,7 +24,7 @@ import { COUNTDOWN_MAX_MINUTES, countdownEnabled, type Countdown } from './lanes
 import { alertKinds, callKinds, canWait, deadlineWindowStart, idleDelay, personOrHalt, renderGroups, sameMatter, waitForStop, waitLimit, wakeCounts, type Handoff, type WakeCounts } from './lanes-attention.ts'
 import { turnAppend, turnMark } from './lanes-turn-transcript.ts'
 import { quotaTextAllowed } from './fleet-config.ts'
-import type { Selection } from './lanes-completed.ts'
+import type { Selection } from './lanes-queries.ts'
 import type { Journal, Row } from './lanes-state.ts'
 import { undeliveredItems, undeliveredText, type UndeliveredItem } from './lanes-undelivered.ts'
 import { BOUNDARY_MAIN_RULE, boundaryCardOn, decisionMainRule, decisionsOn, deferDecisionsOn, deferMainRule } from './lanes-boundary.ts'

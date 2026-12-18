@@ -17,7 +17,7 @@
  * closed = nothing is owed (open, requested, or a Joey line / peer answer handed to the main). One writer: the tg daemon. Every transition is a journal line (rec event).
  */
 import type { Handoff } from './lanes-attention.ts'
-import type { Selection } from './lanes-completed.ts'
+import type { Selection } from './lanes-queries.ts'
 import type { Journal, Row } from './lanes-state.ts'
 
 export type EvClass = 'scheduled' | 'followup' | 'peer' | 'joey' | 'alert' | 'critical'
