@@ -505,6 +505,7 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
     void main?.stop()
     closeStorage()
     stopping = undefined
+    localRetry.clear()
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.db'))
     const owner = journal
     owner.onStateError(error => { if (journal === owner) failed(error) })
@@ -8144,6 +8145,8 @@ export const __mainDown = (): { since: number | null; spans: Array<[number, numb
 // Only a local fallback waits for a receipt. Coalesce overlapping sweeps
 // while its send is pending, as a failed Item write has no other delivery.
 const sendingDue = new Set<string>()
+const localRetry = new Map<string,number>()
+const DUE_RETRY_MS = 30_000
 export function dueTick(now = Date.now()): void {
   if (stopping || journal?.failed) return
   const owner = journal
@@ -8159,6 +8162,7 @@ export function dueTick(now = Date.now()): void {
   // Recheck the absolute limit for older journals with a 20-minute due_at
   // or a restored correction with no due_at. It applies in every main state.
   const expired = (o: Ob) => o.kind === 'main' && now >= waitLimit(o.attention)
+  for (const [key,until] of localRetry) if (now >= until) localRetry.delete(key)
   for (const { e, o } of events.due(now, expired)) {
     if (o.into || o.self || take && !o.local_reminder && !expired(o)) continue
     if (o.kind === 'main') {                                             // 1.38.2: the main is on it (mainOnIt): no push now
@@ -8229,13 +8233,17 @@ export function dueTick(now = Date.now()): void {
       continue
     }
     const key = JSON.stringify([e.id, o.id])
-    if (sendingDue.has(key)) continue
+    const retryKey = JSON.stringify([e.id, o.id, o.due_at, o.reminder_revision])
+    if (sendingDue.has(key) || localRetry.has(retryKey)) continue
     const held: PendingSend = {}
     sendingDue.add(key)
     background(pushJoey(o.kind === 'main' ? lane : undefined, text, false, undefined, undefined, held).then(id => {
       if (!liveOwner(owner)) return
       const ref = id ?? pendingRef(held)
-      if (ref == null) return
+      if (ref == null) {
+        localRetry.set(retryKey, now + DUE_RETRY_MS)
+        return
+      }
       events.set(e.id, x => x.id === o.id && x.due_at === o.due_at && x.reminder_revision === o.reminder_revision &&
         !x.told && (x.state === 'open' || x.state === 'handed'), { told: true }, { tool: 'router' })
       note()

@@ -819,11 +819,11 @@ for (const indexed of [false,true]) test('review6 9 mailbox_reply distinguishes 
 async function dueRouter(root:string,sendBot:()=>Promise<number>) {
   process.env.GENESIS_LANES='1'
   const L = await import('./lanes.ts?due-'+Math.random()) as typeof import('./lanes.ts')
-  const alerts:string[] = [], errors:string[] = []
+  const alerts:string[] = [], errors:string[] = [], warnings:string[] = []
   L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,
-    log:(level:string,msg:string)=>{if (level==='error') errors.push(msg)},stateAlert:(m:string)=>alerts.push(m),
+    log:(level:string,msg:string)=>{if (level==='error') errors.push(msg); if (level==='warn') warnings.push(msg)},stateAlert:(m:string)=>alerts.push(m),
     joeyChatId:()=>'local',sendBot} as any)
-  return {L,j:L.__journal(),alerts,errors}
+  return {L,j:L.__journal(),alerts,errors,warnings}
 }
 const dueReport = {id:'o',kind:'joey',item:'m',local_reminder:true,state:'handed',due_at:1}
 
@@ -913,6 +913,40 @@ test('review6 6 local commitment retries after refusal and restart, with one sen
     expect(attempts).toBe(2)
     expect(next.j.get('event','e')?.obligations[0].told).toBe(true)
   } finally { await next.L.stopLanes() }
+})
+
+test('review9 4 a quarantined commitment without a receipt retries every 30 seconds',async()=>{
+  const {planPromises} = await import('./onsen-promises.ts')
+  const due = Date.now()+60_000, attempts:number[] = []
+  let second = 0
+  const {L,j,warnings} = await dueRouter(fixture().root,async()=>{
+    attempts.push(second)
+    if (second<600) throw Error('no spool')
+    return 9
+  })
+  try {
+    const writer = ()=>{throw Error('offline')}
+    const E = createEvents(j,undefined,{prepare:planPromises,writer:()=>writer})
+    expect(()=>E.open('e',{class:'peer',owner:'main',obligations:[{kind:'peer',level:'commitment',
+      owner:'main',to:'peer',what:'reply',due_at:due}]})).toThrow('offline')
+    expect(()=>j.flushItems(writer)).toThrow('offline')
+    j.flushItems(writer)
+    const ob = ()=>E.get('e')!.obligations[0]
+    expect(ob().local_reminder).toBe(true)
+    for (;second<600;second++) {
+      L.dueTick(due+second*1000)
+      await new Promise<void>(resolve=>setImmediate(resolve))
+    }
+    expect(ob().told).toBeFalsy()
+    expect({attempts:attempts.length,warnings:warnings.filter(m=>m.includes('tool=push')).length})
+      .toEqual({attempts:20,warnings:20})
+    expect(attempts).toEqual(Array.from({length:20},(_,i)=>i*30))
+    L.dueTick(due+600_000)
+    await Bun.sleep(0)
+    expect(ob().told).toBe(true)
+    L.dueTick(due+630_000)
+    expect(attempts).toHaveLength(21)
+  } finally { await L.stopLanes() }
 })
 
 test('review6 6 a durable spool accepts the local reminder, an old receipt cannot pay a new deadline',async()=>{
