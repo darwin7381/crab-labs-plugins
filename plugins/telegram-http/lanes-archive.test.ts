@@ -47,3 +47,22 @@ test('a returning thread restores its archived worker; listing and recurring his
     for (const n of Object.values(reads)) expect(n).toBeLessThanOrEqual(64 * 1024)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }, 20000)
+
+for (const table of ['lane','thread'] as const) test('review4 2 paused '+table+' status export releases its read snapshot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'archive-status-'))
+  const archive = new LaneArchive(dir), other = new LaneArchive(dir)
+  const db = archive['db']
+  try {
+    const ids = Array.from({length:257}, (_,n)=>String(n))
+    db.transaction(()=>{
+      for (const id of ids) db.query(`INSERT INTO ${table}(id) VALUES(?)`).run(id)
+    }).immediate()
+    const iterator: Generator<{id:string}> = table === 'lane' ? archive.summaries() : archive.threads()
+    expect(iterator.next().value?.id).toBe('0')
+    await Promise.resolve()
+    other['db'].exec('UPDATE meta SET invalid=invalid+1')
+    db.exec('UPDATE meta SET invalid=invalid+1')
+    expect(Array.from(iterator, row=>row.id)).toEqual(ids.slice(1))
+    expect(db.query('SELECT invalid FROM meta').get()).toEqual({invalid:2})
+  } finally { other.close(); archive.close(); rmSync(dir,{recursive:true,force:true}) }
+})
