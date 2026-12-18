@@ -72,9 +72,10 @@ def stage(source, db, interval_ms):
                 if proc.poll() is not None:
                     if proc.returncode:
                         raise RuntimeError('import failed during appends')
-                    # Scale the interval by the fraction written, leaving 25% headroom.
+                    # Discount the last sleep (the importer may have already
+                    # exited), then leave half the time for IO and run-to-run variation.
                     written = TAIL - len(tail)
-                    suggested = int(interval_ms * (written / TAIL) * .75)
+                    suggested = int(interval_ms * (max(0, written - BATCH) / TAIL) / 2)
                     hint = f'retry with --interval-ms {suggested}' if interval_ms else 'use a larger source'
                     raise RuntimeError(f'bulk import finished early ({written}/{TAIL} appended), {hint}')
                 batch = b''.join(tail.popleft() for _ in range(BATCH))
