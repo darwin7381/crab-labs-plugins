@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { journalFiles, journalTail, rotateJournal } from './journal-files.ts'
 import { LaneHistory } from './lanes-history.ts'
 import { Journal } from './lanes-state.ts'
-import { openState } from './lanes-store.ts'
+import { LaneArchive } from './lanes-archive.ts'
+import { catchUpState, exportState, importState, openState, stageImport } from './lanes-store.ts'
 import { queryLedger } from './lanes-digest.ts'
 
 const roots: string[] = []
@@ -195,7 +196,7 @@ for (const mode of ['watch', 'pull', 'take-pending', 'take-ack']) {
   })
 }
 
-test('large first bootstrap runs once in a smol child and leaves only tail work for the parent', async () => {
+test('review5 single writer indexes large histories without a second process', async () => {
   const {prepareLaneHistory, laneHistory} = await import('./lanes-history.ts')
   const root = dir(), path = join(root,'state.db')
   writeFileSync(join(root,'lanes.jsonl'), ' '.repeat(8*1024*1024)+'\n'+JSON.stringify({kind:'exit',lane:'x',tokens_fresh:44})+'\n')
@@ -204,17 +205,48 @@ test('large first bootstrap runs once in a smol child and leaves only tail work 
   try {
     prepareLaneHistory(root,path)
     prepareLaneHistory(root,path)
-    expect(spy.mock.calls.map(c=>c[0])).toEqual([[process.execPath,'--smol','--no-env-file',join(import.meta.dir,'lanes-history.ts'),root,path]])
+    expect(spy.mock.calls).toHaveLength(0)
     expect(laneHistory(root,path).lastFresh('x')).toBe(44)
   } finally { spy.mockRestore() }
 })
 
-test('rebuildable history uses NORMAL without affecting the FULL state writer', () => {
-  const root = dir(), path = join(root,'state.db'), j = new Journal(path)
+test('review5 single writer shares the FULL connection until the last index closes', () => {
+  const root = dir(), path = join(root,'lanes/state.db'), j = new Journal(path)
   j.load()
-  const history = new LaneHistory(root,path)
+  const history = new LaneHistory(root,path), archive = new LaneArchive(root)
+  const db = j['store']!.db
   try {
-    expect(history['db'].query('PRAGMA synchronous').get()).toEqual({synchronous:1})
-    expect(j['store']!.db.query('PRAGMA synchronous').get()).toEqual({synchronous:2})
-  } finally { history.close(); j.close() }
+    expect(history['db'] === db).toBe(true)
+    expect(archive['db'] === db).toBe(true)
+    expect(db.query('PRAGMA synchronous').get()).toEqual({synchronous:2})
+    using reader = openState(path,true)
+    expect(reader.query('PRAGMA query_only').get()).toEqual({query_only:1})
+    expect(reader === db).toBe(false)
+    reader.exec('BEGIN')
+    reader.query('SELECT * FROM meta').get()
+    archive.close()
+    history.close()
+    j.write('event','next','open')
+    expect(reader.query('SELECT count(*) n FROM transitions').get()).toEqual({n:0})
+  } finally { archive.close(); history.close(); j.close() }
+})
+
+test('review5 single writer refuses migration, export and another process until shutdown', () => {
+  const root = dir(), path = join(root,'lanes/state.db'), src = join(root,'out.jsonl')
+  const j = new Journal(path)
+  j.write('event','e','open')
+  try {
+    for (const operation of [()=>exportState(path,src),()=>importState(src,path),()=>stageImport(src,path),()=>catchUpState(src,path),()=>openState(path).close()])
+      expect(operation).toThrow(/writer in use/)
+    const result = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+      import {Journal} from './lanes-state.ts'
+      import {exportState,openState} from './lanes-store.ts'
+      using reader = openState(process.argv[1],true)
+      if (!reader.query('PRAGMA query_only').get().query_only) process.exit(2)
+      for (const run of [()=>new Journal(process.argv[1]).load(),()=>exportState(process.argv[1],process.argv[2])]) {
+        try { run(); process.exit(3) } catch(e) { if (!/writer in use/.test(String(e))) throw e }
+      }`,path,src],{cwd:import.meta.dir})
+    expect(result.exitCode,result.stderr.toString()).toBe(0)
+  } finally { j.close() }
+  expect(exportState(path,src)).toBe(1)
 })
