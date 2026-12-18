@@ -378,3 +378,18 @@ test('catch-up closes a varied SQL workload before publication and restores the 
   expect(readdirSync(dir).filter(name => name.startsWith('state.db.pending'))).toEqual([])
   expect(Database.MAX_QUERY_CACHE_SIZE).toBe(limit)
 })
+
+test('scan after two expirations reads F in block one then the current E in block two', () => {
+  const j = new Journal(fixture().file,()=>jan)
+  j.write('event','F','closed')
+  j.write('event','E','closed',{value:1})
+  j.expire(feb+31*day)
+  j.write('event','E','open',{value:2})
+  j.write('event','E','closed')
+  j.expire(feb+31*day)
+  const events = [...j.unseenEvents('digest')]
+  expect(events.map(e=>[e.id,e.version])).toEqual([['F',1],['E',3]])
+  j.write('msg','d','done',{kind:'digest',events:Object.fromEntries(events.map(e=>[e.id,e.version]))})
+  expect([...j.unseenEvents('digest')]).toEqual([])
+  j.close()
+})

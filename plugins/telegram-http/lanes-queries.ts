@@ -193,7 +193,7 @@ export class RowQueries {
       } else { where += ' AND lane=?'; args.push(selection.lane) }
     }
     // A nested read must not reset the caller's cursor. Never sort payloads in JS.
-    const previous = new Map<number,Row>()
+    const previous = { rows:new Map<number,Row>() }
     const stmt = this.db.prepare<Saved & { id: string }, (string | number)[]>(`SELECT ${columns} FROM finished WHERE ` + where + ' ORDER BY n')
     try {
       for (const hit of stmt.iterate(...args)) yield hit.block == null ? decode(this.db, hit) : archivedRow(this.db, hit.block, hit.n, previous)

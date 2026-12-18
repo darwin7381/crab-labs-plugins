@@ -25,13 +25,15 @@ export function readBlock(db: Database, b: Block): Entry[] {
 }
 
 // During a multi-row scan decode the same gzip member just once.
-export function archivedRow(db: Database, block: number, n: number, previous?: Map<number, Row>): Row {
-  const rows = previous ?? new Map<number, Row>()
-  if (!rows.has(n)) {
+export type BlockCache = { block?: number; rows: Map<number, Row> }
+export function archivedRow(db: Database, block: number, n: number, cache: BlockCache = {rows:new Map()}): Row {
+  const { rows } = cache
+  if (cache.block !== block) {
     const b = db.query<Block,[number]>('SELECT * FROM blocks WHERE block=?').get(block)
     if (!b) throw Error('missing row archive block')
     rows.clear()
     for (const entry of readBlock(db,b)) if ('row' in entry) rows.set(entry.row.n,entry.row)
+    cache.block = block
   }
   const row = rows.get(n)
   if (!row) throw Error('missing archived row')
