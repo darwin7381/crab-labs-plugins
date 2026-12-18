@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
+import { Database } from 'bun:sqlite'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -358,4 +359,22 @@ test('boot ignores unpublished pending, logs why and imports the entire current 
     if (legacy) expect(j.get('msg','a')?.version).toBe(2)
     j.close()
   }
+})
+
+test('catch-up closes a varied SQL workload before publication and restores the Bun query cache limit', () => {
+  const {file,input,dir} = fixture()
+  const limit = Database.MAX_QUERY_CACHE_SIZE
+  writeFileSync(input,first)
+  stageImport(input,file,quiet)
+  expect(Database.MAX_QUERY_CACHE_SIZE).toBe(limit)
+  const changes = [
+    {rec:'main',id:'g',pid:1,session_id:'s',transcript_path:'t',resume_items:[{key:'r',text:'x'}]},
+    {rec:'event',id:'e',state:'closed',obligations:[{kind:'joey',state:'met',subject:'x'}]},
+    {rec:'run',id:'r',state:'exited',ev:{id:'1'}},
+    {rec:'msg',id:'a',state:'done',kind:'digest',events:{e:1},handoff_wakes:[1]},
+  ]
+  appendFileSync(input,changes.map(c => JSON.stringify(c)+'\n').join(''))
+  expect(catchUpState(input,file,quiet).added).toBe(changes.length)
+  expect(readdirSync(dir).filter(name => name.startsWith('state.db.pending'))).toEqual([])
+  expect(Database.MAX_QUERY_CACHE_SIZE).toBe(limit)
 })

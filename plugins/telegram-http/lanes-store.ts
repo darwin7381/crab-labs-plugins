@@ -270,9 +270,21 @@ function requireAbsent(path: string) {
   if (['','-wal','-shm','-journal'].some(s => existsSync(path+s))) throw Error('state database already exists: '+path)
 }
 
-function checkpoint(store: LaneStore) {
-  const status = store.db.query('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy:number }
-  if (status.busy) throw Error('incomplete import checkpoint')
+// Bun 1.3.11 leaves queries beyond its 20-entry cache to GC. Keep the
+// importer's fixed SQL set cached so close(true) finalizes every statement
+// before linking the database under another name. No await or user callbacks.
+function runImport<T>(path: string, run: (store: LaneStore) => T): T {
+  const limit = Database.MAX_QUERY_CACHE_SIZE
+  Database.MAX_QUERY_CACHE_SIZE = Math.max(limit,128)
+  try {
+    const store = new LaneStore(path)
+    try {
+      const result = run(store)
+      const status = store.db.query('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy:number }
+      if (status.busy) throw Error('incomplete import checkpoint')
+      return result
+    } finally { store.db.close(true) }
+  } finally { Database.MAX_QUERY_CACHE_SIZE = limit }
 }
 
 // Publish only a closed, checkpointed database. Hard linking never clobbers
@@ -306,12 +318,7 @@ function build(input: string, output: string, live: boolean, log: (message: stri
   if (live) requireAbsent(target)
   const tmp = output + '.import-' + randomUUID()
   try {
-    const store = new LaneStore(tmp)
-    let result
-    try {
-      result = store.import(input,live)
-      checkpoint(store)
-    } finally { store.close() }
+    const result = runImport(tmp,store => store.import(input,live))
     if (live) requireAbsent(output)
     publish(tmp,target,input,result.mark,live)
     const { count, invalid } = result
@@ -327,12 +334,7 @@ export function catchUpState(input: string, output: string, log = console.warn) 
   const start = performance.now(), pending = output+'.pending'
   requireAbsent(output)
   if (!existsSync(pending)) throw Error('missing pending state database; run import first')
-  const store = new LaneStore(pending)
-  let result
-  try {
-    result = store.catchUp(input)
-    checkpoint(store)
-  } finally { store.close() }
+  const result = runImport(pending,store => store.catchUp(input))
   publish(pending,output,input,result.mark,false)
   rmSync(pending)
   const { added, count, invalid } = result
