@@ -936,3 +936,64 @@ test('review6 6 a durable spool accepts the local reminder, an old receipt canno
     expect(tries).toBe(2)
   } finally { send.resolve(1); await L.stopLanes() }
 })
+
+for (const crash of ['during send','after told']) test('review6 6 SIGKILL '+crash+' of a quarantined commitment', async()=>{
+  const {root} = fixture()
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    import {writeFileSync} from 'node:fs'
+    import {createEvents} from './lanes-events.ts'
+    import {planPromises} from './onsen-promises.ts'
+    process.env.GENESIS_LANES='1'
+    const L = await import('./lanes.ts')
+    const root = process.argv[1], during = process.argv[2]==='during send'
+    const kill = ()=>process.kill(process.pid,'SIGKILL')
+    L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,log:()=>{},
+      stateAlert:()=>{},joeyChatId:()=>'local',sendBot:async()=>{
+        if (during) kill()
+        writeFileSync(root+'/accepted','1')
+        return 1
+      }})
+    const j = L.__journal()
+    const writer=()=>{throw Error('offline')}
+    const E = createEvents(j,undefined,{prepare:planPromises,writer:()=>writer})
+    try { E.open('e',{class:'peer',owner:'main',obligations:[{kind:'peer',level:'commitment',to:'peer',
+      owner:'main',what:'reply',due_at:Date.now()+60_000}]}) } catch(e) { if (!String(e).includes('offline')) throw e }
+    for (let i=0;i<2;i++) try { j.flushItems(writer) } catch(e) { if (!String(e).includes('offline')) throw e }
+    if (!E.get('e').obligations[0].local_reminder) throw Error('expected quarantine')
+    if (!during) j.observe(r=>{ if(r.rec==='event' && r.obligations[0].told) kill() })
+    L.dueTick(Date.now()+120_000)
+    await Bun.sleep(100)
+    process.exit(2)
+  `,root,crash],{cwd:import.meta.dir})
+  expect(child.signalCode,child.stderr.toString()).toBe('SIGKILL')
+  let accepted = Number(await Bun.file(join(root,'accepted')).exists())
+  const {L,j} = await dueRouter(root,async()=>++accepted)
+  try {
+    expect(!!j.get('event','e')?.obligations[0].told).toBe(crash==='after told')
+    for (let i=0;i<5;i++) { L.dueTick(Date.now()+120_000); await Bun.sleep(0) }
+    expect(accepted).toBe(1)
+    expect(j.get('event','e')?.obligations[0].told).toBe(true)
+  } finally { await L.stopLanes() }
+})
+
+test('review6 8 main outbound mail-17 reaches message through the live indexed ledger',async()=>{
+  const {root} = fixture()
+  process.env.GENESIS_LANES='1'
+  process.env.CHANNEL_INBOX_ONLY='0'
+  const L = await import('./lanes.ts?prefixed-outbound') as typeof import('./lanes.ts')
+  L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,log:quiet,authOk:()=>true} as any)
+  try {
+    const req = Object.assign((async function*(){
+      yield Buffer.from(JSON.stringify({line:'mail',msgId:'mail-17',to:'b',text:'字'.repeat(301),delivered:true}))
+    })(),{method:'POST',headers:{}})
+    let code = 0
+    const res = {writeHead(c:number){code=c;return res},end:quiet}
+    await L.handleLanesHttp(new URL('http://127.0.0.1/lanes/outbound'),req as any,res as any)
+    expect(code).toBe(200)
+    const tool = new MessageTool('test',join(root,'.lanes'),root,root)
+    tool.remember('call',17,'a','test','call-body')
+    expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
+    tool.remember('mail','mail-17','test','b','full body')
+    expect(await tool.call({id:'mail-17'})).toEndWith('full body')
+  } finally { await L.stopLanes() }
+})
