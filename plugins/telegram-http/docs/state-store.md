@@ -209,6 +209,8 @@ ledger、routing、lanes 待索引量合計達 8 MiB 時，啟動短命的 `bun 
 
 ## 離線驗證
 
+工作站的 [Bun 1.3.11 查詢計畫](state-store-plans.md) 列出 get、recent、tag scan、lastRunHead 和 batchTick 的完整 SQL 與索引。
+
 用 99b11fe 的 plugins/telegram-http 作為 OLD_PLUGIN_DIR，兩邊都要能載入相依套件。SCRATCH 指向可寫入、
 空間足夠的私人測試目錄。驗證程式只複製來源，在隨機子目錄執行匯入與比對，正常結束時移除該子目錄。
 最後一個參數是模擬搬家日期，省略時用目前時間。下列命令從新版本的 plugins/telegram-http 執行。
