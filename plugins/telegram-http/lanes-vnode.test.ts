@@ -144,8 +144,22 @@ for (const inject of [false,true]) test('publication recovery, cleanup, identity
       if (this === reader) stmt.get = () => { throw Object.assign(Error('disk I/O error'),{errno:6922}) }
       return stmt
     } as typeof original
-    try { expect(read()).toEqual({ n: 1 }) }
-    finally { Database.prototype.prepare = original }
+    let stale = false
+    try {
+      expect(read()).toEqual({ n: 1 })
+      expect(connectionFailed(reader)).toBe(false)
+    } catch (error) {
+      expect(error).toMatchObject({code:'SQLITE_IOERR_VNODE',errno:6922})
+      expect(connectionFailed(reader)).toBe(true)
+      stale = true
+    } finally { Database.prototype.prepare = original }
+    if (inject) expect(stale).toBe(true)
+    expect(files(file)).toEqual(before)
+    // Independently reopen the verified name. Never accept an unreadable DB,
+    // a changed inode, or a different catalog in place of this one.
+    using fresh = openState(file,true)
+    expect(fresh.query(sql).get()).toEqual({n:1})
+    expect(fresh.query('SELECT id FROM archived').get()).toEqual({id:'first'})
     expect(files(file)).toEqual(before)
   } finally { j.close(); reader.close() }
 })

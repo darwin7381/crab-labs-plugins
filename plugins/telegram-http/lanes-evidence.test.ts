@@ -416,9 +416,9 @@ test('review3 9 failed first pairing keeps local children and transcript access'
   const reader = () => daemonChildren(root,registry as any,{LANES_ON:false,__journal:()=>undefined} as any,()=>null)
   await discoverInboxState(0,'unpaired',quiet)
   writeFileSync(join(root,'main.jsonl'),'')
-  expect(reader().transcriptFor('main')).toBe(join(root,'main.jsonl'))
+  expect(reader().transcriptFor('main')).toBe(join(realpathSync(root),'main.jsonl'))
   expect(reader().read()?.children.map(c=>c.id)).toEqual(['abc'])
-  expect(reader().transcriptFor('abc')).toBe(transcript)
+  expect(reader().transcriptFor('abc')).toBe(join(realpathSync(root),'abc.jsonl'))
 })
 
 for (const source of ['cache','pending']) test('review3 10 '+source+' call cannot hide the same number in archived mail', async () => {
