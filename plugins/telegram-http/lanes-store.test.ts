@@ -211,7 +211,7 @@ test('a reader can open a closed WAL database without sidecars but cannot create
   writeFileSync(input,first)
   stageImport(input,file,quiet)
   const pending = file+'.pending', before = readFileSync(pending)
-  expect(readdirSync(dir).sort()).toEqual(['state.db.pending','state.jsonl'])
+  expect(readdirSync(dir).sort()).toEqual(['state.db.pending','state.db.writer','state.jsonl'])
   const reader = openState(pending,true)
   try {
     expect(reader.query('PRAGMA query_only').get()).toEqual({query_only:1})

@@ -5,7 +5,7 @@ import { closeSync, copyFileSync, existsSync, fstatSync, fsyncSync, openSync, re
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { journalLines } from './journal-files.ts'
-import { openState, statePath } from './lanes-store.ts'
+import { openState, stateHandle, statePath } from './lanes-store.ts'
 import type { Sent } from './lanes-threads.ts'
 import type { Lane, Thread } from './lanes.ts'
 
@@ -73,11 +73,14 @@ export function* recentArchivedLanes(dir: string, since: string, index = statePa
 
 export class LaneArchive {
   private db: Database
+  private release:()=>void
   readonly path: string
   constructor(dir: string, private warn: (message: string) => void = console.warn, path = statePath(dir)) {
     this.path = join(dir, 'lanes-archive.jsonl')
-    this.db = openState(path)
-    try { this.initialize() } catch (e) { this.db.close(); throw e }
+    const handle = stateHandle(path)
+    this.db = handle.db
+    this.release = handle.close
+    try { this.initialize() } catch (e) { this.close(); throw e }
   }
   private initialize() {
     this.db.exec(`
@@ -115,7 +118,7 @@ export class LaneArchive {
       }).immediate()
     } finally { closeSync(fd) }
   }
-  close() { this.db.close() }
+  close() { this.release() }
   private cursor(ino: string, bytes: number) {
     this.db.exec('DELETE FROM cursor')
     this.db.query('INSERT INTO cursor VALUES(?,?)').run(ino, bytes)

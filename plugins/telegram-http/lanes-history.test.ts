@@ -127,9 +127,7 @@ test('peer history and the independent ledger share one store without a peer cur
   writeFileSync(join(root, 'ledger.jsonl'), JSON.stringify({ ts: at, kind: 'fyi', text: '原件', refs: { summary_item: 'item-9' } }) + '\n')
   new LaneHistory(root).sync('ledger').close()
   // An unusual row id distinguishes reuse from a rebuild.
-  const old = openState(index)
-  old.exec('UPDATE ledger SET id=87')
-  old.close()
+  j['store']!.db.exec('UPDATE ledger SET id=87')
   const boot = new Journal(path)
   expect(boot.load(true, root)).toBe(2)
   const later = new Journal(path, () => Date.parse(at) + 1)
@@ -197,7 +195,7 @@ for (const mode of ['watch', 'pull', 'take-pending', 'take-ack']) {
 }
 
 test('review5 single writer indexes large histories without a second process', async () => {
-  const {prepareLaneHistory, laneHistory} = await import('./lanes-history.ts')
+  const {prepareLaneHistory, laneHistory, closeLaneHistory} = await import('./lanes-history.ts')
   const root = dir(), path = join(root,'state.db')
   writeFileSync(join(root,'lanes.jsonl'), ' '.repeat(8*1024*1024)+'\n'+JSON.stringify({kind:'exit',lane:'x',tokens_fresh:44})+'\n')
   const {spyOn} = await import('bun:test')
@@ -207,7 +205,7 @@ test('review5 single writer indexes large histories without a second process', a
     prepareLaneHistory(root,path)
     expect(spy.mock.calls).toHaveLength(0)
     expect(laneHistory(root,path).lastFresh('x')).toBe(44)
-  } finally { spy.mockRestore() }
+  } finally { spy.mockRestore(); closeLaneHistory(path) }
 })
 
 test('review5 single writer shares the FULL connection until the last index closes', () => {

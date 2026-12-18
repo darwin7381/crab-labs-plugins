@@ -244,9 +244,9 @@ test('12 explicit n, created:null and version fold identically through import, a
   importState(src,file,quiet)
   const restored = new Journal(file)
   try {
-    restored.load()
     const exported = join(dir,'export.jsonl')
     exportState(file,exported)
+    restored.load()
     expect(readFileSync(exported,'utf8')).toBe(original)
     if (process.env.LANES_15961_DIR) {
       const {Journal:Legacy} = await import(join(process.env.LANES_15961_DIR,'lanes-state.ts'))
@@ -513,12 +513,11 @@ test('review3 7 downgrade cannot discard pending_items', () => {
   const {file,src} = fixture()
   const db = openState(file)
   db.exec("INSERT INTO pending_items(event,payload) VALUES('e','{}')")
-  try {
-    expect(()=>exportState(file,src)).toThrow(/pending/)
-    expect(existsSync(src)).toBe(false)
-    db.exec('DELETE FROM pending_items')
-    expect(exportState(file,src)).toBe(0)
-  } finally { db.close() }
+  db.close()
+  expect(()=>exportState(file,src)).toThrow(/pending/)
+  expect(existsSync(src)).toBe(false)
+  { using repair = openState(file); repair.exec('DELETE FROM pending_items') }
+  expect(exportState(file,src)).toBe(0)
 })
 
 for (const kill of [true,false]) test('review4 6 retain the fingerprint before the first batch, kill='+kill, async () => {

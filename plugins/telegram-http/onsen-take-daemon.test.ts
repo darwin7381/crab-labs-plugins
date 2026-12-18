@@ -680,6 +680,7 @@ test('a deferred mail hand-back is reattached as a batched unclaimed M1 item', a
     const journal = new Journal(join(root, 'tg', 'lanes', 'state.jsonl'))
     journal.write('event', 'original', 'open', { onsen_items: [itemRef(row)],
       obligations: [{ id: 'ho-mail', kind: 'main', state: 'open', handoff: 'ho-mail', defer: true }] })
+    journal.close()
     return {}
   })
   await waitFor(() => d.journal().some(r => r.rec === 'msg' && r.event === 'original'))
@@ -713,6 +714,7 @@ test('stopped and over-budget threads and a missing lane hand their queued items
         onsen_items: [itemRef(row)], notif: { method: 'notifications/claude/channel', params: {} } } })
     }
     writeFileSync(join(root, '.lanes', 'state.json'), JSON.stringify({ lanes, threads }))
+    journal.close()
     return { LANES_THREAD_BUDGET: '500' }
   })
   for (const id of ids) {
@@ -1562,6 +1564,7 @@ test('cut retake: boot retires an old queued duplicate and uses the exited peer 
     appendFileSync(join(root, '.lanes', 'ledger.jsonl'), JSON.stringify({ ts: row.updated_at, event, lane, kind: 'receipt',
       text: 'run -: done — answered the caller' }) + '\n')
     journal.write('msg', 'duplicate', 'queued', { kind: 'peer', onsen_items: [itemRef(row)], notif: { params: {} } })
+    journal.close()
     return {}
   })
   await waitFor(() => d.f.rows.get(id)?.state === 'completed')
@@ -3386,6 +3389,7 @@ test('a runtime 409 keeps due notices paused across restart', async () => {
     createEvents(journal, () => {}).open(id, { class: 'critical', owner: 'router', from: 'alert-dispatcher', text: id,
       fields: { onsen_items: [{ onsen_item_id: id, onsen_version: 1, kind: 'alert', from: 'alert-dispatcher' }] },
       obligations: [{ kind: 'joey', level: 'line', ring: true, due_at: Date.now() - 1000 }] })
+    journal.close()
     return {}
   })
   await waitFor(() => d.f.calls.some(c => c.query.has('wait')))

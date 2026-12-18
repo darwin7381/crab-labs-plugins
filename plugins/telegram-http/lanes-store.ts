@@ -1,12 +1,12 @@
 // The only writer is the tg daemon (or the importer before publication).
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { constants, Database } from 'bun:sqlite'
-import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import { observeState, openObserved } from './lanes-sqlite.ts'
-import { snapshotLease } from './lanes-snapshot.ts'
+import { snapshotLease, writerLease } from './lanes-snapshot.ts'
 import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, verifyFirstAppend, type Block } from './lanes-gzip.ts'
 import { archiveEvidence, evidenceSchema } from './lanes-call-evidence.ts'
 import { expire, history } from './lanes-retention.ts'
@@ -65,21 +65,58 @@ export function optionalReaderStatePath(...args:Parameters<typeof readerStatePat
 export const databasePath = (path: string) => path.replace(/\.jsonl$/, '.db')
 export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,session_id,prompt,thread,ms,run_ts,run_id'
 class UninitializedStore extends Error {}
-export function openState(path: string, readonly = false) {
+export function openState(path: string, readonly = false, beforeOpen?:()=>void) {
   if (/\.publishing$/i.test(path)) throw Error('cannot open a publication link')
-  if (!/\.(pending|import-[0-9a-f-]{36})$/i.test(path)) return connectState(path, readonly)
+  const snapshot = /\.(pending|import-[0-9a-f-]{36})$/i.test(path)
   if (!readonly) mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  const lease = snapshotLease(path, false)
+  const lease = snapshot ? snapshotLease(path,false) : readonly ? undefined : writerLease(path)
   try {
+    beforeOpen?.()
     const db = connectState(path, readonly)
-    const close = db.close.bind(db)
-    db.close = () => {
-      close(true)
-      lease[Symbol.dispose]()
-      db.close = close
+    if (lease) {
+      const close = db.close.bind(db)
+      db.close = strict => {
+        close(snapshot || !!strict)
+        lease[Symbol.dispose]()
+        db.close = close
+      }
     }
     return db
-  } catch (e) { lease[Symbol.dispose](); throw e }
+  } catch (e) { lease?.[Symbol.dispose](); throw e }
+}
+
+// Index facades may come and go while the Journal remains live. Only the
+// last user releases the handle and its cross-process lease. Standalone
+// readers never borrow the writer or enter its transaction.
+const writers = new Map<string,{db:Database; users:number}>()
+export function stateHandle(path:string, reader=false, bootLog?:(message:string)=>void) {
+  if (reader) {
+    const db = openState(path,true)
+    return {db, close:()=>db.close()}
+  }
+  mkdirSync(dirname(path), {recursive:true,mode:0o700})
+  const key = join(realpathSync(dirname(path)),basename(path))
+  let entry = writers.get(key)
+  if (!entry) {
+    const db = openState(path,false,bootLog && (() => {
+      const source = path.replace(/\.db$/, '.jsonl')
+      if (source === path) return
+      recover(source,path)
+      if (existsSync(path)) return
+      requireFresh(path,source)
+      if (existsSync(source)) build(source,path,false,bootLog,Date.now(),true)
+    }))
+    writers.set(key,entry = {db,users:0})
+  }
+  entry.users++
+  let closed = false
+  return {db:entry.db, close() {
+    if (closed) return
+    closed = true
+    if (--entry.users) return
+    entry.db.close()
+    writers.delete(key)
+  }}
 }
 
 function connectState(path: string, readonly: boolean) {
@@ -214,8 +251,13 @@ const upsert = `INSERT INTO rows(${headers},fields) VALUES(?,?,?,?,?,?,?,?,?,?,?
 const key = (v: unknown) => typeof v === 'string' ? v : null
 
 export class LaneStore extends RowQueries {
-  constructor(path: string, reader = false) { super(openState(path,reader)) }
-  close() { this.db.close() }
+  private release:()=>void
+  constructor(path: string | Database, reader = false, bootLog?:(message:string)=>void) {
+    const handle = typeof path === 'string' ? stateHandle(path,reader,bootLog) : {db:path,close:()=>path.close()}
+    super(handle.db)
+    this.release = handle.close
+  }
+  close() { this.release() }
   meta() { return this.db.query<Meta, []>('SELECT * FROM meta').get()! }
   // Positive cursor advances through the hot rows by rowid. Negative
   // cursor -(block+1) advances by gzip member, decoding each at most once.
@@ -661,7 +703,10 @@ function runImport<T>(path: string, run: (store: LaneStore) => T): T & {uuid:str
   const limit = Database.MAX_QUERY_CACHE_SIZE
   Database.MAX_QUERY_CACHE_SIZE = Math.max(limit,128)
   try {
-    const store = new LaneStore(path)
+    // Publication recovery already holds the destination writer lease.
+    // Disposable names additionally need the snapshot lease until strict close.
+    const store = new LaneStore(/\.(pending|import-[0-9a-f-]{36})$/i.test(path)
+      ? openState(path) : connectState(path,false))
     try {
       const result = { ...run(store), uuid:databaseId(store.db) }
       checkArchive(store.db)
@@ -752,6 +797,10 @@ function resumePublication(input:string, output:string, live:boolean) {
 }
 
 export function recoverPublication(input:string, output:string) {
+  using lease = writerLease(output)
+  return recover(input,output)
+}
+function recover(input:string, output:string) {
   requireJournal(input)
   if (existsSync(output+'.pending.publishing')) throw Error(existsSync(output)
     ? 'interrupted stage with published state.db, rerun catch-up'
@@ -769,9 +818,11 @@ export function recoverPublication(input:string, output:string) {
 // Automatic import keeps the original, stopped one-pass path. The CLI stages
 // the prefix separately so that the old writer can keep appending to JSONL.
 export function importState(input: string, output: string, log = console.warn, now = Date.now()) {
+  using writer = writerLease(output)
   return build(input,output,false,log,now)
 }
 export function stageImport(input: string, output: string, log = console.warn, now = Date.now()) {
+  using writer = writerLease(output)
   requireJournal(input)
   // A stopped automatic snapshot can become the pending catalog, retaining
   // the original absolute source path, final fingerprint and monthly inodes.
@@ -846,10 +897,6 @@ function interruptedSnapshot(path:string) {
   return snapshot
 }
 
-export function automaticImport(input: string, output: string, log: (message:string)=>void) {
-  return build(input,output,false,log,Date.now(),true)
-}
-
 // Only the parent can publish. A timed-out or orphaned child has access
 // to a disposable snapshot and can never retire the original journal.
 function automaticSnapshot(input:string, tmp:string, now:number): ReturnType<typeof buildSnapshot> {
@@ -860,6 +907,7 @@ function automaticSnapshot(input:string, tmp:string, now:number): ReturnType<typ
 }
 
 export function buildSnapshot(input:string, tmp:string, live:boolean, now:number) {
+  if (!/\.import-[0-9a-f-]{36}$/i.test(tmp)) throw Error('expected disposable import path')
   return runImport(tmp,store => {
     const result = store.import(input,live)
     finishRetention(store,now)
@@ -920,6 +968,7 @@ function build(input: string, output: string, live: boolean, log: (message: stri
 }
 
 export function catchUpState(input: string, output: string, log = console.warn) {
+  using writer = writerLease(output)
   requireJournal(input)
   const start = performance.now(), pending = output+'.pending'
   const intent = pending+'.publishing'
@@ -954,6 +1003,7 @@ export function catchUpState(input: string, output: string, log = console.warn) 
 }
 
 export function exportState(input: string, output: string) {
+  using writer = writerLease(input)
   if (existsSync(output)) throw Error('export destination already exists')
   requireJournal(output)
   const db = openState(input,true), tmp = output+'.export-'+randomUUID()

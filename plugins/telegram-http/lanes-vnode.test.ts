@@ -130,6 +130,8 @@ for (const inject of [false,true]) test('publication recovery, cleanup, identity
     await j.projectionsReady
     expect(files(file)).toEqual(before)
     expect(existsSync(join(dir, 'journal-index.sqlite.imported'))).toBe(true)
+    expect(() => exportState(file,src)).toThrow(/writer in use/)
+    j.close()
     expect(exportState(file, src)).toBe(1)
     expect(() => stageImport(src, file, quiet)).toThrow()
     expect(() => exportState(file, file)).toThrow()
@@ -375,7 +377,7 @@ test('review4 2 a LaneHistory commit during resume receive cannot pin the writer
 
 for (const snapshot of [false,true]) test('review4 2 retry a real WAL conflict without latching, snapshot='+snapshot, async () => {
   const { L, file, alerts, journal:j } = await router()
-  const db = j['store']!.db, other = openState(file)
+  const db = j['store']!.db, other = new Database(file,{readwrite:true,create:false})
   try {
     db.exec('PRAGMA busy_timeout=1')
     if (snapshot) {

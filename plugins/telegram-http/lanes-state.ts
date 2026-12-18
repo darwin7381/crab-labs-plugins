@@ -1,10 +1,9 @@
 // Public lanes API. The store commits before publishing changes to live callers.
 import type { ItemWrite, ItemWriter } from './onsen-item-writes.ts'
-import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { checkState, isBusy, onStateFailure, retryBusy } from './lanes-sqlite.ts'
 import { peerHistory } from './peer-history.ts'
-import { automaticImport, databasePath, finishImport, LaneStore, projectionVersion, recoverPublication, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
+import { databasePath, finishImport, LaneStore, projectionVersion, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
 import { inViews, matches, type Selection } from './lanes-queries.ts'
 
@@ -92,12 +91,7 @@ export class Journal {
       // Verification must not run writer recovery, even for a missing file.
       if (this.reader) return this.store = new LaneStore(this.path,true)
       const source = this.path.replace(/\.db$/, '.jsonl')
-      if (source !== this.path) recoverPublication(source,this.path)
-      if (source !== this.path && !existsSync(this.path)) {
-        requireFresh(this.path,source)
-        if (existsSync(source)) automaticImport(source,this.path,log)
-      }
-      const store = new LaneStore(this.path)
+      const store = new LaneStore(this.path,false,log)
       try {
         checkState(store.db)
         if (source !== this.path) finishImport(store.db,source)

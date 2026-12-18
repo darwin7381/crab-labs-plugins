@@ -93,14 +93,13 @@ test('a damaged state file is never treated as a disposable index', () => {
 test('stale offsets miss once and repair both tables, including the read-only children view', () => {
   const { rows, threads, archive, index, dir } = fixture()
   try {
-    const db = openState(index)
+    const db = archive['db']
     db.exec("UPDATE lane SET start=0 WHERE id='w1'")
     expect(archive.read('w1')).toBeUndefined()
     expect(archive.read('w1')).toEqual(rows[1])
     db.exec("UPDATE thread SET start=0 WHERE id='t1'")
     expect(archive.readThread('t1')).toBeUndefined()
     expect(archive.readThread('t1')).toEqual(threads.get('w1')!)
-    db.close()
     const text = readFileSync(archive.path, 'utf8')
     writeFileSync(archive.path, '!' + text.slice(1))
     expect(archive.read('w0')).toBeUndefined()

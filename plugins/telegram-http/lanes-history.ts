@@ -1,7 +1,7 @@
 // Only tg advances offsets for the separate ledger, lifecycle and routing files.
 // The inbox and watch use read-only connections to the same state database.
 import { connectionFailed, retryBusy } from './lanes-sqlite.ts'
-import { openState, statePath } from './lanes-store.ts'
+import { stateHandle, statePath } from './lanes-store.ts'
 import { Database } from 'bun:sqlite'
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -25,13 +25,15 @@ function stat(path: string): Stats | null {
 
 export class LaneHistory {
   private db: Database
+  private release:()=>void
   private live = new Map<JournalName, FileMark>()
   constructor(readonly dir: string, readonly path = statePath(dir), readonly reader = false) {
-    this.db = openState(path,reader)
+    const handle = stateHandle(path,reader)
+    this.db = handle.db
+    this.release = handle.close
     if (reader) return
     const db = this.db
     try {
-      db.exec("PRAGMA synchronous=NORMAL")
       db.transaction(() => {
         db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,
@@ -76,7 +78,7 @@ export class LaneHistory {
           END;
         `)
       }).immediate()
-    } catch (e) { db.close(); throw e }
+    } catch (e) { this.close(); throw e }
   }
   // A writer may have appended to the source but rolled back the index. Compare
   // every segment, including a rotation or removal since the last successful sync.
@@ -93,21 +95,7 @@ export class LaneHistory {
   }
   beginRead() { this.db.exec('BEGIN') }
   get invalid() { return connectionFailed(this.db) }
-  close() { this.db.close() }
-
-  needsBootstrap() {
-    let bytes = 0
-    for (const name of journalNames) for (const path of journalFiles(join(this.dir, name + '.jsonl'))) {
-      const st = stat(path)
-      if (!st) continue
-      const saved = this.db.query<Source, [string, string]>('SELECT * FROM src WHERE journal=? AND ident=?')
-        .get(name, st.dev + ':' + st.ino)
-      if (saved && st.size === saved.size && st.mtimeMs === saved.mtime) continue
-      bytes += saved && st.size > saved.size ? st.size - saved.bytes : st.size
-      if (bytes >= 8 * 1024 * 1024) return true
-    }
-    return false
-  }
+  close() { this.release() }
 
   private record(name: JournalName, src: number, text: string, start: number, bytes: number) {
     if (name === 'ledger') {
@@ -284,17 +272,7 @@ export function laneHistory(dir: string, path = current?.dir === dir ? current.p
 
 export function prepareLaneHistory(dir: string, path: string): void {
   const history = laneHistory(dir,path)
-  if (history.needsBootstrap()) {
-    const result = Bun.spawnSync([process.execPath, '--smol', '--no-env-file', import.meta.path, dir, path],
-      { stdout:'ignore', stderr:'pipe' })
-    if (!result.success) throw Error('lane journal bootstrap failed: ' + result.exitCode)
-  }
   for (const name of journalNames) history.sync(name)
-}
-
-if (import.meta.main) {
-  const history = new LaneHistory(process.argv[2]!,process.argv[3]!)
-  try { for (const name of journalNames) history.sync(name) } finally { history.close() }
 }
 
 // Standalone readers may run with lanes disabled, before the first tg boot.

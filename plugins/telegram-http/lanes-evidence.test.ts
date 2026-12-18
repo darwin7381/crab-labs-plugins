@@ -608,8 +608,9 @@ for (const damage of ['json','shape','writer']) test('review4 7 quarantine one '
       const db = L.__journal()['store']!.db
       expect(db.query('SELECT event FROM pending_items').all()).toEqual([])
       expect(db.query('SELECT event FROM quarantined_items').all()).toEqual([{event:'a'}])
-      expect(()=>exportState(file,src)).toThrow(/quarantined/)
+      expect(()=>exportState(file,src)).toThrow(/writer in use/)
       await stop()
+      expect(()=>exportState(file,src)).toThrow(/quarantined/)
     }
   } finally { await stop() }
 })
