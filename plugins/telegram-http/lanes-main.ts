@@ -1174,16 +1174,19 @@ export function createMain(E: MainEnv) {
       pendingBinds.delete(id)
     }
   }
-  function bindGroup(rows:Row[],g:Row,prompt:string,extra:(r:Row)=>Record<string,unknown>) {
-    if (!rows.length) return
+  function bindGroup(rows:Row[],g:Row,prompt:string,extra:(r:Row)=>Record<string,unknown>,opening?:Record<string,unknown>) {
+    if (!rows.length && !opening) return
     const receiver = E.itemReceiver?.(), at = new Date().toISOString()
-    J().writeMessages(rows.map(r=>{
+    const bindings = rows.map(r=>{
       const claims = receiver?.claims
       const receipts = claims?.receipt && r.onsen_items?.map((ref:ItemRef)=>
         claims.owns(ref.onsen_item_id,ref.onsen_version) ? claims.receipt!(ref.onsen_item_id) : null)
-      return {id:r.id,state:'bound',fields:{gen:g.id,prompt_id:prompt,bound_at:at,...extra(r),
+      return {rec:'msg' as const,id:r.id,state:'bound',fields:{gen:g.id,prompt_id:prompt,bound_at:at,...extra(r),
         ...(r.onsen_items && {bound_session:g.session_id,bound_claims:receipts ?? null})}}
-    }))
+    })
+    // A retry without explicit delivery IDs must still see a new prompt.
+    // Open the turn and bind the entire group in the same transaction.
+    J().writeGroup(opening ? [{rec:'main',id:g.id,state:'in_turn',fields:opening},...bindings] : bindings)
     if (receiver) for (const r of rows) if (r.onsen_items) pendingBinds.add(r.id)
   }
 
@@ -1659,21 +1662,27 @@ export function createMain(E: MainEnv) {
       outputs.clear(); calls.clear(); openTools.delete(g.id)
       starts.set(g.id, { prompt, at: new Date().toISOString(), prev: starts.get(g.id)?.at ?? null })
       startCursor(g)
-      setTurn(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null,
-        interrupt_wake: null, ended_by: null })
     }
+    const opening = open ? undefined : { ...cursors.get(g), prompt_id:prompt, tool_open:null, stopped_prompt:null,
+      interrupted_prompt:null, interrupt_wake:null, ended_by:null }
     const accepted = items(canBind)
+    bindGroup(accepted,g,prompt,r=>({
+      ...(countdown() && { interrupted_countdown: alarm!.id }),
+      ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
+      ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) }),opening)
     if (backgroundNotice && !accepted.length) {
       const carried = turnWork(g, prompt)
       if (carried.carried) receiver?.claims.continueBackground(carried.items.flatMap(r => r.onsen_items ?? []), g.session_id, prompt)
     }
-    bindGroup(accepted,g,prompt,r=>({
-      ...(countdown() && { interrupted_countdown: alarm!.id }),
-      ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
-      ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) }))
-    if (receiver && pendingBinds.size) retryBindings(receiver)
-    for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
-    if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; delivered(accepted.map(r => r.id)) }
+    try {
+      if (receiver && pendingBinds.size) retryBindings(receiver)
+    } finally {
+      for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
+      if (accepted.length) {
+        try { E.bound?.(accepted) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
+        delivered(accepted.map(r => r.id))
+      }
+    }
   }
   /** the prompt the gen last stopped is running again: a Stop hook other than ours blocked that Stop. The turn was not over: it re-opens, and
    *  what that Stop closed is bound to it again. An item offered in the gap is not this turn's: it opens its own prompt (beginTurn). */

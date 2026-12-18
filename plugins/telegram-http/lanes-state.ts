@@ -161,8 +161,8 @@ export class Journal {
 
   // A stream delivery can carry multiple items. No observer may see a
   // partial group, and no active object may change before the outer COMMIT.
-  writeMessages(messages:{id:string;state:string;fields:Record<string,unknown>}[], settleOffer=false) {
-    const lines = messages.map(({id,state,fields})=>this.change('msg',id,state,fields))
+  writeGroup(group:{rec:'msg'|'main';id:string;state:string;fields:Record<string,unknown>}[], settleOffer=false) {
+    const lines = group.map(({rec,id,state,fields})=>this.change(rec,id,state,fields))
     const saved = this.open().writeGroup(lines,settleOffer)
     const rows = lines.map((line,i)=>this.fold(line,saved[i]!)!)
     lines.forEach((line,i)=>this.notify(line,rows[i]!))
@@ -182,7 +182,7 @@ export class Journal {
     if (!record) return
     const {ids,gen,wall,wake}:Offer = JSON.parse(record.payload)
     const live = this.get('main',gen)
-    this.writeMessages(ids.flatMap((id,i)=>{
+    this.writeGroup(ids.flatMap((id,i)=>{
       const row = this.get('msg',id)
       if (!row) throw Error('missing reserved delivery')
       // An explicit receipt may have bound or even finished this item while
@@ -190,7 +190,7 @@ export class Journal {
       const offered = row.state==='queued' && live && live.state!=='gone' && this.lastMain?.id===gen
       const count = i===0 && wake!=null
       if (!offered && !count) return []
-      return [{id,state:offered?'offered':row.state,fields:{
+      return [{rec:'msg' as const,id,state:offered?'offered':row.state,fields:{
         ...(offered && {gen,last_no_wake:null,person_wall_offer:wall || null}),
         ...(count && {handoff_wakes:[...(row.handoff_wakes ?? []),wake]}),
       }}]

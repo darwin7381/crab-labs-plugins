@@ -198,3 +198,15 @@ test('review3 5 a pull still returns its committed context once while the receip
   expect((await hook()).additionalContext).toBeUndefined()
   expect(reports).toBe(1)
 })
+
+test('review3 5 an unnamed prompt retry can still bind the original group after an aborted transaction', async () => {
+  const {main,gen,journal,db,notif,reject} = fixture()
+  journal.write('msg','one','offered',{gen:gen.id,notif,kind:'peer',via:'tg'})
+  const hook = ()=>main.mainEvent({event:'UserPromptSubmit',pid:123,session_id:sid,prompt_id:'p',dids:[]})
+  reject('bound')
+  await expect(hook()).rejects.toThrow('reject')
+  expect(gen.state).toBe('idle')
+  db.exec('DROP TRIGGER reject')
+  await hook()
+  expect(main.turnWork(gen,'p').items.map(r=>r.id)).toEqual(['one'])
+})
