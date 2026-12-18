@@ -53,6 +53,8 @@ export const headers = 'n,rec,id,state,created,version,ts,terminal,lane,event,se
 export function openState(path: string, readonly = false) {
   if (!readonly) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    if (basename(path)==='state.db' && (!existsSync(path) || !statSync(path).size))
+      requireFresh(path,join(dirname(path),'state.jsonl'))
     if (!existsSync(path)) closeSync(openSync(path, 'wx', 0o600))
   }
   const db = new Database(path, readonly ? { readonly: true } : { readwrite: true })
@@ -311,14 +313,15 @@ export function requireFresh(path: string, source: string) {
   const dir = dirname(path)
   if (!existsSync(dir)) return
   if (existsSync(archiveDir(path)) || ['.migrated','-wal','-shm','-journal'].some(s => existsSync(path+s))
-      || !existsSync(source) && existsSync(path+'.pending')
-      || readdirSync(dir).some(f => join(dir,f).startsWith(source+'.imported')))
+      || !existsSync(source) && (existsSync(path+'.pending') || existsSync(path+'.pending.archive'))
+      || readdirSync(dir).some(f => f.startsWith(basename(source)+'.imported')))
     throw Error('missing state.db with migration, archive or SQLite files present. Restore the matching database and archive before restarting lanes.')
 }
 
 // A crash can leave the published database alongside its input. Verify the
 // original file identity before finishing the rename. Never replay either.
 export function finishImport(db: Database, input: string) {
+  checkArchive(db)
   if (db.query('SELECT 1 FROM migration LIMIT 1').get()) recordMigration(db.filename)
   if (!existsSync(input)) return
   const conflict = 'both state.db and state.jsonl exist. Preserve both, reconcile downgrade writes and re-import before restarting lanes.'
@@ -351,6 +354,14 @@ function requireAbsent(path: string) {
   if (['','-wal','-shm','-journal'].some(s => existsSync(path+s))) throw Error('state database already exists: '+path)
 }
 
+function checkArchive(db: Database) {
+  for (const {month,end} of db.query<{month:string;end:number},[]>('SELECT * FROM archive_files').all()) {
+    const path = archivePath(db,month)
+    if (end && (!existsSync(path) || statSync(path).size < end))
+      throw Error('missing or truncated state archive for '+month)
+  }
+}
+
 // Bun 1.3.11 leaves queries beyond its 20-entry cache to GC. Keep the
 // importer's fixed SQL set cached so close(true) finalizes every statement
 // before linking the database under another name. No await or user callbacks.
@@ -361,8 +372,7 @@ function runImport<T>(path: string, run: (store: LaneStore) => T): T {
     const store = new LaneStore(path)
     try {
       const result = run(store)
-      for (const {month,end} of store.db.query<{month:string;end:number},[]>('SELECT * FROM archive_files').all())
-        if (end && statSync(archivePath(store.db,month)).size < end) throw Error('truncated import archive')
+      checkArchive(store.db)
       const status = store.db.query('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy:number }
       if (status.busy) throw Error('incomplete import checkpoint')
       return result
@@ -434,16 +444,16 @@ function automaticSnapshot(input:string, tmp:string, now:number): ReturnType<typ
 
 export function buildSnapshot(input:string, tmp:string, live:boolean, now:number) {
   return runImport(tmp,store => {
-      const result = store.import(input,live)
-      // Fold first, then pack the final versions. Late updates in catch-up
-      // can reopen a cold row through the pending catalog.
-      while (true) {
-        const batch = expire(store.db,now)
-        if (!batch.rows && !batch.transitions) break
-      }
-      if (existsSync(archiveDir(tmp))) store.db.exec('VACUUM')
-      return result
-    })
+    const result = store.import(input,live)
+    // Fold first, then pack the final versions. Late updates in catch-up
+    // can reopen a cold row through the pending catalog.
+    while (true) {
+      const batch = expire(store.db,now)
+      if (!batch.rows && !batch.transitions) break
+    }
+    if (existsSync(archiveDir(tmp))) store.db.exec('VACUUM')
+    return result
+  })
 }
 
 function build(input: string, output: string, live: boolean, log: (message: string) => void, now: number, automatic = false) {

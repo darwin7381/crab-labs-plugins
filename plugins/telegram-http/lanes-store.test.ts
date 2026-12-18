@@ -599,3 +599,14 @@ test('sonn inbox resolves the channel bot by loopback health, checks agent and l
     expect(()=>api.readerStatePath(inbox,workspace,true)).toThrow('unavailable')
   } finally { server.stop(true) }
 })
+
+test('an empty replacement of a migrated DB or a lost committed member must fail boot', () => {
+  const {dir,file,input} = fixture()
+  writeFileSync(input,'{"rec":"msg","id":"a","ts":"2024-01-01","state":"done"}\n')
+  importState(input,file,quiet)
+  rmSync(join(dir,'archive/transitions-2024-01.jsonl.gz'))
+  expect(()=>new Journal(file).load()).toThrow('archive')
+  truncateSync(file,0)
+  expect(()=>new Journal(file).load()).toThrow('state.db')
+  expect(statSync(file).size).toBe(0)
+})
