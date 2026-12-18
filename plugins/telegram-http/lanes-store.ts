@@ -144,7 +144,7 @@ export class LaneStore extends RowQueries {
       this.db.exec('UPDATE meta SET n=n+1')
       if (rec === 'msg') this.db.exec('UPDATE meta SET messages=messages+1,last_message=n')
     } else this.db.query('DELETE FROM archived WHERE n=?').run(prev.n)
-    const n = prev?.n ?? this.meta().n, version = (prev?.version ?? 0) + 1, created = prev?.created ?? ts
+    const n = prev?.n ?? this.meta().n, version = (prev?.version ?? 0) + 1, created = key(delta.created) ?? prev?.created ?? ts
     const fields: Record<string,any> = Object.create(null)
     if (prev) Object.assign(fields, prev)
     for (const [k,v] of Object.entries(delta)) {

@@ -1,0 +1,179 @@
+import { afterEach, expect, test } from 'bun:test'
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { gunzipSync } from 'node:zlib'
+import { Journal } from './lanes-state.ts'
+import { importState, openState } from './lanes-store.ts'
+import { history, stateChanges } from './lanes-retention.ts'
+
+const dirs: string[] = []
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(),'lane-store-'))
+  dirs.push(dir)
+  return { dir, file:join(dir,'state.db'), input:join(dir,'state.jsonl') }
+}
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir,{ recursive:true,force:true }) })
+const jan = Date.parse('2025-01-31T23:59:59.999Z'), feb = jan+1, day = 86400_000
+
+test('failed row and history writes roll back without changing live objects or notifying either observer', () => {
+  const {file} = fixture(), j = new Journal(file)
+  const live = j.write('msg','a','queued',{keep:true, clear:'yes'})!
+  const changes: string[] = []
+  j.observe(row => {
+    const db = openState(file,true)
+    try { changes.push((db.query('SELECT state FROM rows WHERE id=?').get(row.id) as any).state) }
+    finally { db.close() }
+  })
+  j.observeLines(l => changes.push(String(l.rec)))
+  const db = j['store']!.db
+  for (const op of ['UPDATE ON rows','INSERT ON transitions']) {
+    db.exec(`CREATE TRIGGER fail BEFORE ${op} BEGIN SELECT RAISE(ABORT,'rollback'); END`)
+    expect(() => j.write('msg','a','done',{clear:null})).toThrow('rollback')
+    expect(live).toMatchObject({state:'queued',version:1,clear:'yes'})
+    expect(changes).toEqual([])
+    expect([...stateChanges(file)]).toHaveLength(1)
+    db.exec('DROP TRIGGER fail')
+  }
+  expect(j.write('msg','a','done',{clear:null})).toBe(live)
+  expect(live.clear).toBeUndefined()
+  expect(j.write('wake','a','no_wake')).toBeNull()
+  expect(changes).toEqual(['done','msg','wake'])
+  expect(db.query('SELECT count(*) AS n FROM rows').get()).toEqual({n:1})
+  expect(db.query('SELECT count(*) AS n FROM transitions').get()).toEqual({n:3})
+  j.close()
+})
+
+test('SIGKILL after both SQL writes but before commit preserves all 100 committed versions and rejects the 101st', () => {
+  const {file} = fixture()
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    import { Journal } from './lanes-state.ts'
+    const j = new Journal(process.argv[1])
+    for (let i=1;i<=100;i++) j.write('event','a','open',{step:i})
+    const store = j.store, project = store.project.bind(store)
+    store.project = (r,done) => {
+      project(r,done)
+      if (store.db.inTransaction && store.count() === 101 && store.get('event','a').version === 101)
+        process.kill(process.pid,'SIGKILL')
+    }
+    j.write('event','a','closed',{step:101})
+  `,file],{cwd:import.meta.dir})
+  expect(child.signalCode).toBe('SIGKILL')
+  const boot = new Journal(file)
+  expect(boot.load()).toBe(100)
+  expect(boot.pending('event')).toMatchObject([{version:100,state:'open',step:100}])
+  expect([...stateChanges(file)].map(c => c.step)).toEqual(Array.from({length:100},(_,i)=>i+1))
+  expect(boot['store']!.db.query('PRAGMA integrity_check').get()).toEqual({integrity_check:'ok'})
+  expect(boot.write('event','a','closed')?.version).toBe(101)
+  boot.close()
+})
+
+test('offline import and automatic import preserve inputs, indexes, main paths and pending resume text', () => {
+  for (const offline of [false,true]) {
+    const {dir,input,file} = fixture()
+    const ts = new Date(jan).toISOString()
+    const lines = [
+      {rec:'main',id:'g',state:'idle',pid:42,session_id:'a',transcript_path:'one',resume_items:[{key:'k',text:'pending'}]},
+      {rec:'main',id:'g',state:'idle',pid:42,session_id:'b',transcript_path:'two',resume_items:[{key:'k',id:'ack'}]},
+      {rec:'main',id:'g',state:'gone'},
+      {rec:'msg',id:'m',state:'queued',created:'earlier',text:'字'.repeat(30000)},
+      {rec:'msg',id:'m',state:'done',text:null},
+      {rec:'wake',id:'m',state:'wake'},
+    ].map(c => ({ts,...c}))
+    const initial = lines.map(c => JSON.stringify(c)+'\n').join('')
+    writeFileSync(input,initial)
+    const indexes = ['journal-index.sqlite','journal-index.v2.sqlite','journal-index.v2.sqlite-wal','lanes-archive-index.sqlite']
+    for (const name of indexes) writeFileSync(join(dir,name),name)
+    if (offline) {
+      const result = Bun.spawnSync([process.execPath,'--no-env-file','lanes-store.ts','import',input,file],{cwd:import.meta.dir})
+      expect(result.success).toBe(true)
+    }
+    const j = new Journal(file), logs: string[] = []
+    expect(j.load(false,dir,m => logs.push(m))).toBe(6)
+    if (!offline) expect(logs[0]).toMatch(/6 transitions in \d+ ms/)
+    expect(existsSync(input)).toBe(false)
+    expect(readFileSync(input+'.imported','utf8')).toBe(initial)
+    for (const name of indexes) expect(readFileSync(join(dir,name+'.imported'),'utf8')).toBe(name)
+    expect(statSync(file).mode & 0o077).toBe(0)
+    expect(j.lastMain).toMatchObject({id:'g',state:'gone',version:3,session_started_at:ts})
+    expect(j.mainTranscripts(42,jan).map(r=>r.transcript)).toEqual(['one','two'])
+    expect(j.resumeText('k')).toBe('pending')
+    expect(j.get('msg','m')).toMatchObject({created:'earlier',version:2})
+    expect(j.get('msg','m')?.text).toBeUndefined()
+    expect([...stateChanges(file)]).toEqual(lines)
+    j.close()
+    writeFileSync(input,initial)
+    expect(() => importState(input,file)).toThrow('already exists')
+    const boot = new Journal(input)
+    expect(boot.load()).toBe(6)
+    boot.close()
+  }
+})
+
+test('retention merges multiple months and clock jumps by seq, preserves active state and reopens expired records', () => {
+  const {dir,file} = fixture()
+  const now = feb+40*day
+  let ts = jan
+  const j = new Journal(file,()=>ts)
+  j.write('main','g','in_turn',{pid:7,peer_claims:[{event:'e'}]})
+  j.write('msg','m','bound',{event:'e',gen:'g'})
+  ts = now
+  j.write('wake','m','wake')
+  ts = feb
+  j.write('event','e','closed',{from:'peer',lane:'l',btcc_msg_id:'1'})
+  j.write('run','r','exited',{lane:'l',event:'e',run:'r',ev:{btcc_msg_id:'1'}})
+  j.write('event','e','closed',{btcc_msg_id:'2'})
+  ts = jan
+  j.write('msg','d','done',{kind:'digest',events:{e:2}})
+  ts = now-30*day
+  j.write('main','g','gone',{peer_claims:null})
+  const before = j.snapshot(), all = [...stateChanges(file)]
+  const reader = stateChanges(file)
+  const first = reader.next().value
+  for (let i=0;i<3;i++) j.expire(now,30,2)
+  expect([first,...reader]).toEqual(all)
+  expect(j.expire(now)).toEqual({transitions:0,rows:0})
+  expect(readdirSync(join(dir,'archive')).sort()).toEqual(['transitions-2025-01.jsonl.gz','transitions-2025-02.jsonl.gz'])
+  const db = j['store']!.db
+  expect(db.query('SELECT count(*) AS n FROM rows').get()).toEqual({n:2})
+  expect(db.query('SELECT count(*) AS n FROM transitions').get()).toEqual({n:2})
+  expect([...history(db)].map(e=>e.seq)).toEqual([1,2,3,4,5,6,7,8])
+  expect([...stateChanges(file,{reverse:true})]).toEqual(all.slice().reverse())
+  expect([...stateChanges(file,{message:'1'})]).toEqual([all[4]!])
+  expect(Journal.peerTurn(file,new Date(feb).toISOString(),'m').get('event','e')?.btcc_msg_id).toBe('2')
+  expect(j.snapshot()).toEqual(before)
+  j.close()
+  const boot = new Journal(file,()=>now)
+  expect(boot.load()).toBe(8)
+  expect(boot.pending('msg').map(r=>r.id)).toEqual(['m'])
+  expect(boot.snapshot()).toEqual(before)
+  expect([...boot.unseenEvents()]).toEqual([])
+  expect([...boot.runsFor('e')].map(r=>r.id)).toEqual(['r'])
+  expect(boot.write('event','e','open',{lane:null})).toMatchObject({n:3,version:3,from:'peer'})
+  expect(boot.get('event','e')?.lane).toBeUndefined()
+  expect(boot.rows('event')).toHaveLength(1)
+  expect([...boot.unseenEvents()]).toHaveLength(1)
+  expect([...history(boot['store']!.db)].at(-1)?.seq).toBe(9)
+  boot.close()
+})
+
+test('archive rollback, torn gzip tail and retry do not duplicate or lose entries', () => {
+  const {dir,file} = fixture()
+  const j = new Journal(file,()=>jan)
+  j.write('msg','a','done')
+  j.expire(feb+31*day)
+  const gzip = join(dir,'archive','transitions-2025-01.jsonl.gz')
+  const db = j['store']!.db
+  j.write('msg','b','done')
+  db.exec("CREATE TRIGGER fail BEFORE DELETE ON rows BEGIN SELECT RAISE(ABORT,'retry'); END")
+  expect(()=>j.expire(feb+31*day)).toThrow('retry')
+  expect([...stateChanges(file)].map(r=>r.id)).toEqual(['a','b'])
+  db.exec('DROP TRIGGER fail')
+  appendFileSync(gzip,Buffer.from([31,139,8]))
+  expect(j.expire(feb+31*day)).toEqual({rows:1,transitions:1})
+  expect([...stateChanges(file)].map(r=>r.id)).toEqual(['a','b'])
+  expect(gunzipSync(readFileSync(gzip)).toString().trim().split('\n')).toHaveLength(4)
+  expect(j.load()).toBe(2)
+  expect(j.rows('msg').map(r=>r.id)).toEqual(['a','b'])
+  j.close()
+})
