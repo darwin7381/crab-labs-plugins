@@ -561,3 +561,102 @@ for (const kind of ['run','msg']) test('review4 9 a 4000 character '+kind+' prev
   expect(await tool.call({id:'mail-17'})).toEndWith('full mail')
   expect(requests).toEqual(['/v1/messages/17/full'])
 })
+
+for (const damage of ['json','shape','writer']) test('review4 7 quarantine one '+damage+' failure and drain the next event across restart', async () => {
+  const {root,file,src} = fixture()
+  process.env.GENESIS_LANES='1'
+  const L = await import('./lanes.ts?quarantine-'+damage) as typeof import('./lanes.ts')
+  const alerts:string[]=[], errors:string[]=[], attempts:string[]=[]
+  const deps = {role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,
+    stateAlert:(m:string)=>alerts.push(m),log:(level:string,m:string)=>{ if (level==='error') errors.push(m) }} as any
+  const attach = (write: (w:any)=>void) => L.useItemReceiver({mode:{active:true}} as any,
+    {rejectedSelfCreates:()=>[],recordItemWrite:write} as any)
+  const stop = async()=>{L.useItemReceiver(undefined); await L.stopLanes()}
+  try {
+    L.lanesInit(deps)
+    attach(()=>{throw Error('offline')})
+    for (const id of ['a','b']) {
+      expect(()=>L.__events().open(id,{class:'peer',owner:'main',obligations:[
+        {kind:'peer',level:'commitment',owner:'main',to:'eve',what:'private report',due_at:Date.now()+60000}]})).toThrow('offline')
+    }
+    await stop()
+    {
+      using db = openState(file)
+      expect(db.query('SELECT count(*) n FROM pending_items').get()).toEqual({n:2})
+      if (damage!=='writer') db.query("UPDATE pending_items SET payload=? WHERE event='a'").run(damage==='json'?'X':'{}')
+    }
+    const write = (w:any) => {
+      const id = w.key.split(':')[1]
+      attempts.push(id)
+      if (id==='a') throw Error('spool rejected a')
+    }
+    for (let i=0; i<2; i++) {
+      L.lanesInit(deps)
+      attach(write)
+      for (let tick=0;tick<3;tick++) L.dueTick()
+      expect(attempts.filter(id=>id==='b')).toEqual(['b'])
+      expect(alerts).toHaveLength(1)
+      expect(errors).toEqual(alerts)
+      expect(alerts[0]).not.toContain('private report')
+      expect(L.LANES_ON).toBe(true)
+      const db = L.__journal()['store']!.db
+      expect(db.query('SELECT event FROM pending_items').all()).toEqual([])
+      expect(db.query('SELECT event FROM quarantined_items').all()).toEqual([{event:'a'}])
+      expect(()=>exportState(file,src)).toThrow(/quarantined/)
+      await stop()
+    }
+  } finally { await stop() }
+})
+
+test('review4 10 event misses use the index after upgrade and never drain unrelated reminders', () => {
+  const {file} = fixture()
+  {
+    using old = openState(file)
+    old.exec(`DROP TABLE pending_items;
+      CREATE TABLE pending_items(serial INTEGER PRIMARY KEY,event TEXT NOT NULL,payload TEXT NOT NULL);
+      INSERT INTO pending_items(event,payload) VALUES('a','X')`)
+  }
+  const j = new Journal(file)
+  try {
+    j.load()
+    const db = j['store']!.db, query = db.query.bind(db), plans:string[] = []
+    db.query = ((sql:string)=>{
+      if (/^SELECT .* FROM pending_items WHERE/i.test(sql)) {
+        const stmt = query('EXPLAIN QUERY PLAN '+sql)
+        plans.push(...stmt.all(...Array(stmt.paramsCount).fill('missing')).map((r:any)=>r.detail))
+      }
+      return query(sql)
+    }) as typeof db.query
+    j.flushItems(()=>{throw Error('unexpected delivery')},'missing')
+    expect(plans.join(' ')).toMatch(/SEARCH pending_items USING INDEX .*event=/)
+    expect(query('SELECT event FROM pending_items').all()).toEqual([{event:'a'}])
+  } finally { j.close() }
+})
+
+test('review4 10 a timer runs between bounded batches of 5000 reminders', async () => {
+  const {root} = fixture()
+  const L = await import('./lanes.ts?outbox-batches') as typeof import('./lanes.ts')
+  L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,log:quiet} as any)
+  try {
+    const db = L.__journal()['store']!.db
+    const add = db.query('INSERT INTO pending_items(event,payload) VALUES(?,?)')
+    const item = {kind:'self',refs:[],body:{format:'markdown',text:'x'.repeat(2048)}}
+    db.transaction(()=>{
+      for (let n=0;n<5000;n++) add.run(String(n),JSON.stringify({key:'k'+n,item}))
+    }).immediate()
+    const seen:string[] = []
+    let locked = false
+    const timer = new Promise<number>(resolve=>setTimeout(()=>resolve(seen.length),0))
+    L.useItemReceiver({mode:{active:true}} as any,{rejectedSelfCreates:()=>[],recordItemWrite(w:any) {
+      locked ||= db.inTransaction
+      seen.push(w.key)
+    }} as any)
+    expect(seen.length).toBeLessThanOrEqual(32)
+    expect(await timer).toBeLessThan(5000)
+    const start = performance.now()
+    while (seen.length<5000 && performance.now()-start<8000) await Bun.sleep(10)
+    expect(locked).toBe(false)
+    expect(seen).toEqual(Array.from({length:5000},(_,i)=>'k'+i))
+    expect(db.query('SELECT count(*) n FROM pending_items').get()).toEqual({n:0})
+  } finally { L.useItemReceiver(undefined); await L.stopLanes() }
+},10000)
