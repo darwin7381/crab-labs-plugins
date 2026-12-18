@@ -2,7 +2,7 @@
 
 車道的即時狀態在 `<STATE_DIR>/lanes/state.db`。上線後只有 tg daemon 寫入。切換前由 importer 建庫。
 [lanes-schema.sql](../lanes-schema.sql) 是基礎建庫 SQL。寫入者還需執行 [connectState](../lanes-store.ts)
-中的增量 DDL，包含 [archive_evidence 與索引](../lanes-call-evidence.ts)、pending_offer 和 pending_items。
+中的增量 DDL，包含 [archive_evidence 與索引](../lanes-call-evidence.ts)、pending_items 和 quarantined_items。
 欄位只用 SQLite 的 INTEGER、TEXT 和 NULL。任務的業務規則仍可參考
 [舊版 M1–M5 說明](state-journal.md)。
 
@@ -14,7 +14,8 @@
   核對 plugin、agent、絕對路徑 state_dir，使用該目錄下的 `lanes/state.db`。查不到時記 error 並重試，同一 agent 沿用上次核對成功的路徑。
   收到不同 agent 的身分時立即停止使用舊路徑，核對到同一 agent 的新路徑時才替換。
   message 查裸數字時會合併全文快取、待收訊息、狀態與 ledger 的種類。同號 call 和 mail 並存時要求指定
-  `mesh N` 或 `mail-N`。已指定種類時可直接使用快取。探測失敗或資料庫損壞時仍可走原有的遠端全文查詢。
+  `mesh N` 或 `mail-N`。剛好 4,000 字的歷史預覽仍可證明種類和編號，不能當全文。遠端回覆也要核對種類。
+  已指定種類時可直接使用快取。探測失敗或資料庫損壞時仍可走原有的遠端全文查詢。
   首次未配對只會略過依賴 tg 索引的歷史。watch 和 message 照讀本機 ledger，子車道照讀 state.json 和 transcript。
   未設定配對目錄和連接埠且未啟動探測時才沿用 `<workspace>/.telegram-state`。讀者不會建立資料庫。
 - LANES_DIR 通常是工作區的 `.lanes`，裡面的 `state.json` 仍保存車道設定、工作區與討論串。
@@ -28,8 +29,16 @@
   macOS 用 Bun 所連結的系統 SQLite。所有主檔都保持具名，直到連線關閉。
 - 寫入者開機時對 meta 做 `quick_check`，逐表從主樹取首列，另探測 transitions、rows、archived 的最後一列。
   這會碰到每張表的根頁與部分葉頁，無法涵蓋全部資料頁及索引。時間與範圍見[第七輪驗證](state-store-review3.md)。
-- 同一程序內管理這個 state.db 的 tg 會在第一次 SQLite 讀寫失敗時鎖住寫入，允許回滾，接著停用車道並告警一次。
-  包含讀者在查詢中途失敗、SQLITE_FULL、SQLITE_IOERR_VNODE 及 COMMIT 失敗。獨立程序沒有跨程序通知。
+- SQLite 的 statement 必須讀完或釋放後才可 await。`SQLITE_BUSY` 及其延伸碼（含 `SQLITE_BUSY_SNAPSHOT` 517）
+  不鎖庫。Journal 寫入、LaneHistory 同步、待補確認和 resume 查詢在交易或查詢結束後重試一次。
+  Hook 只能在外部收據成功前重試整個交易。若仍忙碌，呼叫端會收到錯誤或由週期工作下一輪重試。
+  開機遇忙碌等 250 ms 再試，重建投影則等下一批。外部占用寫鎖時仍可能等到 busy_timeout。
+- 同一程序的讀寫者偵測到下列錯誤時，管理該庫的 tg 會鎖寫、允許回滾，停用車道並告警一次。
+  [判定清單](../lanes-sqlite.ts)包含 `SQLITE_IOERR`（10，含 `SQLITE_IOERR_VNODE` 6922）、
+  `SQLITE_CORRUPT`（11）、`SQLITE_FULL`（13）、`SQLITE_CANTOPEN`（14）、`SQLITE_NOTADB`（26）
+  及以上各自的延伸碼，另含 `SQLITE_READONLY_DBMOVED`（1032）。無特定錯誤碼時才按磁碟映像或 schema
+  損毀的診斷判定。歸檔驗證失敗、狀態欄位無法解碼為 JSON 物件也會鎖寫。獨立程序沒有跨程序通知。
+  查詢參數錯誤、約束違反和一般 COMMIT 拒絕不會鎖庫。外部收據已成功的情形另見下方交付規則。
   `/healthz` 立即顯示 `lanes_on=false` 和 `lanes_state=failed`。先保留現場，停止所有讀寫者，核對整套資料再重啟。
   [第六輪驗證](state-store-round6.md)列出各檔案操作的範圍、獨立讀者的行為和 Linux 的 inode 測試。
 - 備份時停寫、完成 checkpoint 並關庫後一起備份 state.db、state.db.migrated 和整個 archive 目錄。運行中單獨複製主檔可能遺失 WAL 裡的提交。
@@ -76,6 +85,7 @@ bun lanes-store.ts catch-up "$src" "$db"
 
 1. **線上預搬**。來源必須只追加。`import` 打開來源，固定當時檔尾，只搬到該範圍內最後一個 LF。
    在私有暫存庫的 `import_progress(source,identity,offset)` 先固定絕對路徑、來源指紋和起點 0。
+   **只要有這一列便保留快照**，即使第一批尚未提交、offset 仍為 0。重啟會要求續搬，不得以空庫開機。
    每 2,000 筆或約 1 MiB 提交一批，提交範圍包含 transition、證據缺口、解析失敗計數和下一筆的 byte offset。
    原始範圍重播結束且指紋驗證成功後，同一交易寫 migration 並移除 import_progress。按預搬開始時間套用保存期限，
    有過期資料時先歸檔再 VACUUM。checkpoint、關庫後才建立 `state.db.pending`。同名加 `.archive` 的目錄
@@ -141,7 +151,7 @@ bun lanes-store.ts catch-up "$src" "$db"
 bun lanes-store.ts export "$db" "$src"
 ```
 
-若有未結的 pending_offer 或 pending_items，先讓現版寫入者恢復、補做並停寫再匯出。舊版無法接手這些工作。
+若 pending_items 或 quarantined_items 尚有資料，export 會拒絕降版。先補完待寫提醒、核對隔離項目並停寫再匯出。
 export 用同一個讀交易依 seq 合併熱庫和月檔，逐行寫入所有 change，包含 wake。
 每筆證據缺口依 after_seq 寫一行 `!lanes-evidence-gap [時間或null,是否無法定位]`，包含第一筆之前的缺口。
 此行刻意不符合 JSON 語法。99b11fe 的一般 fold 略過它，歷史 Call 則會拒絕不完整證據。
@@ -166,8 +176,8 @@ export 用同一個讀交易依 seq 合併熱庫和月檔，逐行寫入所有 c
 | meta | singleton 固定 1。n 是已發出的最大建立序號，messages 是歷來建立的 msg 數，last_message 是最後一個新 msg 的 n，last_main 是最後註冊的 main id，pid 是該次的數字 PID，invalid 見搬家規則。projection_version、projection_target、projection_cursor 見查詢表重建規則。 |
 | sessions | session_id 是目前註冊 PID 曾用的 session 主鍵，transcript 是對應 transcript_path，at_ms 是最後註冊時間。同 PID 的 clear 保留先前 session。 |
 | resumes | key 對應仍在等待的 resume 項目，text 是可跨 ACK 與 PID 變動保存的原文。 |
-| pending_offer | singleton=1，payload 保存一次 offer 的全部 delivery ID、gen、牆狀態及可空的喚醒時間。 |
-| pending_items | serial 是處理順序，event 是事件 ID，payload 是帶原冪等鍵的完整 ItemWrite。 |
+| pending_items | serial 是處理順序，event 是事件 ID，payload 是帶原冪等鍵的完整 ItemWrite。attempts 記錄此筆的拒寫次數，升級時既有列從 0 開始。索引為 (event,serial)。 |
+| quarantined_items | id 為隔離編號。保留原 serial、event、payload 和隔離原因 reason。 |
 | archive_evidence | 以 transition 的 seq 為主鍵，保存歷史 Call 查詢需要的各次變動，包含顯式 null。 |
 | message_refs | ref 是去除 mesh、mail、#、btcc_msg_id 前綴的十進位訊息編號，seq 是原 transition。只對 msg、run 本次的 notif.params.meta.btcc_msg_id 和有 ev 時的 ev、extra、steered 的 btcc_msg_id 或 id 去重建立。 |
 
@@ -190,20 +200,38 @@ export 用同一個讀交易依 seq 合併熱庫和月檔，逐行寫入所有 c
    再呼叫 row observers 和 lineObservers。承諾的提醒鍵、完成狀態先在新 obligations 上算好，隨 event 提交。
    外部 Item writer 與 run 的記憶體佇列只在提交成功之後更新。載入與搬家不觸發通知。observer 是唯讀訂閱，異常不撤銷已提交的寫入。
 
-### 外部動作與失敗重試
+### 交付順序與已知取捨
 
-- 新 prompt 與整組訊息的 `bound` 一起提交，包含 session 和各 Item 的 claim ID。之後才呼叫 Claims.bind。
-  交易拒絕時連未帶 delivery ID 的 prompt 也能重試。spool 暫時拒寫時保留待補項目，hook 拉取仍回傳這次已綁定的內容。
-  之後的 hook 或 pump 補收據，重啟時從 bound 列重建待補清單。已換租約的 Item 不補給新持有人。
-- 單一 pump 先提交 pending_offer，再呼叫串流。等待期間不持有 SQLite 交易。明確拒收就清除預留，
-  仍排隊且不算喚醒。明確成功時用同一交易提交整組 offered、主件 handoff_wakes 及預留刪除，之後才更新記憶體計數。
-  等待中若已綁定或結束，就保留該狀態。寫回失敗時下一次 pump 或重啟只補資料庫。
-- 串流沒有跨系統原子提交。串流拋錯或程序在預留後中止時，無法知道對端是否收到。
-  恢復時按可能已送達處理，避免立刻重送。若其實尚未送出，可能多計一次，需等原有的未接手租期或世代結束機制。
-  明確拒收後若連清除預留也失敗，重啟時同樣按結果未知處理。租期重送和世代切換的政策維持原樣。
-- take 模式有 Item writer 時，將提醒操作和 event 放在同一交易，提交後才依序交給 spool，接受後才刪除。
-  重複 open、後續更新、啟動恢復和 dueTick 都能補做。writer 已收下、刪除前中斷時會再呼叫相同冪等鍵。
-  外部 writer 必須支援該鍵。重試同一 open 不增加 event 版本。
+- 沿用 `99b11fe` 的順序。新 prompt 先寫入本輪狀態，再呼叫 `Claims.bind`，成功後才寫 `bound`。
+  若 spool 拒收，不能留下已綁定的 Item。Hook 拉取依序寫入 bound、同步呼叫 Claims.bind、寫入 wake。
+  Hook 的兩種資料庫寫入共用一個交易，提交後才更新記憶體、通知訂閱者並交還內容。wake 失敗時仍可重新拉取。
+- 串流先呼叫 `offer`，等待期間不持有 SQLite 交易。明確失敗時保持 queued，不算喚醒。
+  成功送出 Task 提醒立即寫 done，再檢查世代。同世代才計喚醒，僅將仍為 queued 的列寫成 offered，最後寫 wake。
+  保留串流等待期間已收到的 bound 或 done。第七輪的 `pending_offer` 不再建立或讀取。舊庫殘表原樣保留，
+  若換版時還有未核對的串流，應先查交付紀錄。重啟不會由意圖推定已送達。
+
+**第三次審查第 5、6 件的取捨**。外部動作無法隨 SQLite 回滾。下表列出交易遭拒時應核對的兩端。
+
+| 已完成的外部動作 | 寫回失敗時可能看到的狀態 |
+|---|---|
+| Item 已寫入 in_session | prompt 的 bound 遭拒，資料庫仍為 offered。Hook 的 wake 遭拒，整筆拉取回滾，資料庫仍為 queued。 |
+| 串流已成功 | offered 遭拒時記憶體可能已計一次喚醒，資料庫仍為 queued。單獨拒絕最後的 wake 時，offered 可能已提交。 |
+
+這些寫回若遭非 BUSY 錯誤拒絕，車道停用並警報一次。即使只是約束拒絕也會停止交付，健康的資料庫仍可獨立讀取。
+先保留現場，核對 spool、接收端、世代、訊息 ID 與提交紀錄後再重啟。程序若在外部成功與第一筆寫回之間
+被強制終止，可能來不及警報，重啟也可能重送。持續 BUSY 會回報忙碌，外部收據與資料庫仍須核對。
+
+### 提醒的待補與隔離
+
+take 模式有 Item writer 時，提醒與 event 一起提交。提交後才依序交給 spool，接受後才刪除。
+重複 open、後續更新、啟動恢復和 dueTick 都能補做。重試同一 open 不增加 event 版本。
+writer 已收下但確認交易中斷時會再呼叫相同冪等鍵，外部 writer 必須支援該鍵。
+
+單一 event 依索引取件。全域補寫按 serial 讀取，每批最多 32 筆，每筆處理後檢查 8 ms 預算。
+writer 在交易外執行，同批確認合併提交。尚有積壓時讓出事件迴圈，由計時器接續。單次同步寫入和交易本身沒有 8 ms 硬上限。
+無法解析或欠缺必要欄位的提醒立即隔離。writer 暫時拒絕時留待重試，同事件的後續操作不得越過它，
+其他事件可繼續。連續拒絕三次則隔離。移入隔離區與刪除待補列同交易，提交後每筆記一次錯誤並呼叫一次警報，
+保留車道及選單功能。重啟不會再送隔離列。處理時先核對原鍵和 spool 收據，保留原件供追查，避免重複建立提醒。
 
 ### 啟動與工作集合
 
@@ -294,7 +322,8 @@ DB 與 JSONL 並存，或路由器尚在重建或已降級，禁止用舊庫重�
 無法判定時間時存 SQL NULL。可解析但缺 LF 的最後一行仍按舊規則 fold，該輪的 peer 證據則視為尚未完整。
 查詢按提交順序核對該輪的缺口。時間只決定有日期的缺口在提交當下是否已發生。
 時鐘回跳可能使中間一次換輪不在時間範圍內，仍須按 after_seq 拒絕跨越缺口的舊證據。
-沒有日期時使用匯入當時的 gen、prompt 與持有起點。後續具有完整證據的新回合可正常重送。
+日期缺失或無法解析時，凡持有起點不晚於 after_seq，一律拒絕使用該證據，不論 gen 或 prompt。
+在缺口之後才取得完整證據的新回合可正常重送。
 
 早期 v1 搬家只計壞行總數。第一次升級時，若能以 migration 指紋核對原檔，逐筆比對原件與已提交的
 transitions，只補寫缺口位置，不重播資料。比對結果衝突時停止升級。若原檔已移走或指紋不符，
@@ -306,7 +335,7 @@ transitions，只補寫缺口位置，不重播資料。比對結果衝突時停
 舊回合沒有 peer_claims 時，從兩側的 prompt 或 gen 索引逐筆查詢，再核對提交時各自的欄位。
 候選 ID 最多暫存 128 個，超過後允許重查索引。缺少最新版投影時拒絕查詢，等待重建完成。
 倒數檢查只讀 active event。turnWork 直接查兩個 prompt 索引。take 的 tick 只用 resume 投影找可恢復的收據，
-仍在 waiting 的收據可經 Item ID 查回，狀態改變後再加入投影。
+先收完本次查詢再等待 receive。仍在 waiting 的收據可經 Item ID 查回，狀態改變後再加入投影。
 
 ## 工作區其他歷史
 
@@ -324,6 +353,7 @@ ledger、routing、lanes 待索引量合計達 8 MiB 時，啟動短命的 `bun 
   `folded` 解析帳本更正，`open_promise(promise,id)` 記未結承諾。這些檔案不包含車道狀態的 transitions。
 - `cursor(ino,bytes)` 只追蹤獨立的 lanes-archive.jsonl 車道與討論串資料。lane、thread 的 start、bytes 指向原文，
   其他欄位是同名摘要，indexed_key 是歸檔討論串的路由鍵，closed_at 可由 rotated.at 補足。
+  狀態匯出按 rowid 分頁，每頁最多 128 筆，讀完才交給 HTTP 回應。分頁期間不持有同一份讀取快照。
 - `peer-deliveries.sqlite` 由 tg 和 inbox 在實際交付時各自記錄每個 agent、session、peer 的 Onsen id 與 bound_at。
   它包含狀態表無法推知的收件證據，兩個程序都需要寫入，故維持獨立。舊的 peer_cursor、peer_change 已移除。
 
@@ -395,6 +425,9 @@ done
 ```
 
 ### 熱路徑測量
+
+[第八輪驗證](state-store-review4.md)列出 5,000 筆提醒積壓時的查詢時間、首批數量及計時器延遲。
+以空白暫存目錄執行 `bun --no-env-file test-fixtures/state-store-review4.ts` 即可重測。
 
 [倒數、單點讀取、turnWork 與 peerTurn 的時間和查詢計畫](state-store-plans.md#第五輪熱路徑驗證)使用合成資料，
 可直接執行 `bun --no-env-file test ./lanes-hot.test.ts` 重現。
