@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { afterEach, expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { journalFiles, journalTail, rotateJournal } from './journal-files.ts'
@@ -302,7 +302,7 @@ test('review7 5 ledger_msg seeks both keys in descending order without a sort',a
   } finally { h.close() }
 })
 
-for (const handoff of [false,true]) test('review7 5 stream matches and resume without duplicates on a late index failure, handoff='+handoff,()=>{
+for (const handoff of [false,true]) test('review8 8 discard partial index matches before reading all segments, handoff='+handoff,()=>{
   const root = dir(), h = new LaneHistory(root)
   const id = handoff?'ho-17':'17'
   try {
@@ -321,13 +321,33 @@ for (const handoff of [false,true]) test('review7 5 stream matches and resume wi
     try {
       const rows = readLedger(root,h.path,id,handoff)
       expect(rows.next().value?.text).toBe('last')
-      expect(reads).toBe(1)
+      expect(reads).toBe(2) // both newer rows read before the bad offset, neither handed out twice
       expect([...rows].map(r=>r.text)).toEqual(['same','same','first'])
     } finally { LaneHistory.prototype.messages = original }
   } finally { h.close() }
 })
 
-test('review7 5 MessageTool probes state and ledger through one short-lived reader and stops on ambiguity',async()=>{
+test.skipIf(process.getuid?.()===0)('review8 8 an unreadable original never leaves a correction as the entire handoff',async()=>{
+  const {MessageTool} = await import('./message-tool.ts')
+  const root = dir(), file = join(root,'ledger.jsonl'), id = 'ho-17'
+  const row = (text:string)=>JSON.stringify({lane:'lane1',kind:'escalation',text,refs:{handoff:id}})+'\n'
+  writeFileSync(file,row('只在測試區執行'))
+  rotateJournal(file,1,1)
+  writeFileSync(file,row('補充：改成下午'))
+  const original = journalFiles(file)[0]!, h = new LaneHistory(root)
+  try {
+    h.sync('ledger')
+    const tool = new MessageTool('me',root,root,root)
+    expect(await tool.call({id})).toEndWith('只在測試區執行\n\n補充：改成下午')
+    chmodSync(original,0)
+    expect(h.hasLedger()).toBe(true)
+    expect(await tool.call({id})).toBe('查無訊息 ho-17。')
+    for (const source of [h.path,undefined])
+      expect(()=>readLedger(root,source,id,true).next()).toThrow(/EACCES/)
+  } finally { chmodSync(original,0o600); h.close() }
+})
+
+test('review8 8 MessageTool collects all matching rows on one short-lived reader before disambiguation',async()=>{
   const {MessageTool} = await import('./message-tool.ts')
   const root = dir(), h = new LaneHistory(root)
   const mail = JSON.stringify({kind:'action',lane:'main',text:'send_to_agent(mail) → peer：ok',refs:{btcc_msg_id:'mail-17',line:'mail'}})+'\n'
@@ -347,7 +367,7 @@ test('review7 5 MessageTool probes state and ledger through one short-lived read
   }
   try {
     expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
-    expect({readers:readers.size,read}).toEqual({readers:1,read:1})
+    expect({readers:readers.size,read}).toEqual({readers:1,read:12})
     for (const db of readers) expect(()=>db.query('SELECT 1').get()).toThrow()
   } finally { Database.prototype.prepare = prepare; LaneHistory.prototype.messages = messages; h.close() }
 })
