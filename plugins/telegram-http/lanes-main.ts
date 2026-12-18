@@ -335,14 +335,6 @@ export function createMain(E: MainEnv) {
   // A wake is a successful stream offer led by a handoff. A retry that actually writes is
   // another wake. Riders, hook pulls, failed writes and enqueue decisions never increment it.
   let wakeTimes: number[] = []
-  let settling: { accepted:boolean; wake:number|null } | undefined
-  function settleStream() {
-    if (!settling) return
-    const {accepted,wake} = settling
-    J().settleOffer(accepted)
-    if (accepted && wake!=null) wakeTimes = [...wakeTimes.filter(t=>t>wake-3600_000),wake]
-    settling = undefined
-  }
   const handoffWakes = (now = Date.now()) => wakeCounts(wakeTimes, now)
   /** boot: pick the live gen after journal.load */
   function initMain(): void {
@@ -355,15 +347,6 @@ export function createMain(E: MainEnv) {
     // Recover interrupted writes before migrating old receipts, including those the previous daemon retired.
     for (const batch of items(r => r.review_ids && r.state === 'queued')) groupMembers(batch)
     const receiver = E.itemReceiver?.()
-    // Complete a crash between the journal commit and Claims.bind before
-    // handling the previous daemon's cuts. Never bind a replacement lease.
-    if (receiver) {
-      for (const row of items(r=>r.state==='bound' && r.bound_claims)) {
-        if (row.onsen_items?.some((ref:ItemRef)=>!receiver.claims.inSession(ref.onsen_item_id)))
-          pendingBinds.add(row.id)
-      }
-      retryBindings(receiver)
-    }
     restoreCutReplies(boot, !!receiver)
     // Retire the old local offer before a fresh Core claim can enter the queue.
     if (receiver) for (const r of items(r => ['queued', 'offered', 'bound'].includes(r.state) && r.onsen_items?.length)) {
@@ -811,12 +794,7 @@ export function createMain(E: MainEnv) {
     try {
       do {
         pumpPending = false
-        settleStream()
         const receiver = E.itemReceiver?.()
-        if (receiver && pendingBinds.size) {
-          try { retryBindings(receiver) }
-          catch (e) { E.log('warn','lanes: pending claim binding failed: '+e); return }
-        }
         if (receiver && takingItems() && !receiver.claims.blocked()) {
           for (const r of J().scan('msg', 'resume')) await restoreResumeClaim(receiver, r)
         }
@@ -1047,23 +1025,14 @@ export function createMain(E: MainEnv) {
       const content = !dg ? own : it === alarm ? `${own}\n〔車道摘要（只讓你知道，不是新的指示）〕\n${contentOf(dg)}`
         : `${contentOf(dg)}\n〔以上是系統附上的車道摘要，只附這一次；以下才是這則訊息本身〕\n${own}`
       const notif = { method: it.notif.method, params: { ...p, content, meta: { ...(p.meta ?? {}), did: ids.join(','), ...(dg ? { lane_digest: 'rides' } : {}) } } }
-      // Keep the reservation separate from the public receipt. No stream
-      // (false) creates no offered history, and an uncertain outcome cannot
-      // be selected by another pump. Never hold a SQL transaction over await.
-      for (const r of group) if (r.onsen_items && (probe || r.keeper_probe)) J().write('msg', r.id, r.state, { keeper_probe: probe })
-      for (const r of group) if (isResume(r)) J().write('msg', r.id, r.state, { resume_input_gen: g.id })
-      J().reserveOffer({ids,gen:g.id,wall:wall.active && !probe,wake})
+      let ok = false
+      // Sonn #11516 (1): while this offer is on its way the item is still `queued`; an edit must not rewrite it then (the main would get the old text
+      // while Onsen records replaced_in_queue): replaceQueued skips the ids in flight and the edit goes as a new message
+      for (const r of [it, ...riders]) if (r.onsen_items && (probe || r.keeper_probe)) J().write('msg', r.id, r.state, { keeper_probe: probe })
+      for (const r of [it, ...riders]) if (isResume(r)) J().write('msg', r.id, r.state, { resume_input_gen: g.id })
       for (const id of ids) inFlight.add(id)
-      let ok:boolean
-      try { ok = await E.offer(notif, via, Number(g.pid)) }
-      catch (e) {
-        E.log('warn', `lanes: uncertain stream offer of ${it.id}: ${e}`)
-        settling = {accepted:true,wake}
-        settleStream()
-        return
-      } finally { for (const id of ids) inFlight.delete(id) }
-      settling = {accepted:ok,wake}
-      settleStream()
+      try { ok = await E.offer(notif, via, Number(g.pid)) } catch (e) { E.log('warn', `lanes: offer of ${it.id} failed: ${e}`) }
+      finally { for (const id of ids) inFlight.delete(id) }
       // A Task reminder is fulfilled by one successful stream write, even if its gen ended during the write.
       if (ok && it.task_checks) closeItem(it, { gen: g.id, prompt_id: null, reason: 'task_check_delivered' })
       const now = currentGen()
@@ -1083,6 +1052,15 @@ export function createMain(E: MainEnv) {
       // Consume the keeper's clear only after a write. A failed lookup or a disconnected stream still owes this offer.
       if (probe && now.state === 'walled' && deliveryVersion(now) === version) {
         setMain(now, 'walled', clearFields)
+      }
+      // 002w: the offer is awaited, and the main can take it in meanwhile: its UserPromptSubmit names the item (did) and binds it. Only an item still
+      // queued becomes `offered`; writing `offered` over `bound` sent a taken item back to be offered again (stuck_unbound), a second delivery.
+      if (wake != null) wakeTimes = [...wakeTimes.filter(t => t > wake - 3600_000), wake]
+      for (const id of ids) {
+        const r = J().get('msg', id)!
+        const times = id === it.id && wake != null ? { handoff_wakes: [...(r.handoff_wakes ?? []), wake] } : undefined
+        if (r.state === 'queued') J().write('msg', id, 'offered', { gen: g.id, last_no_wake: null, person_wall_offer: wall.active && !probe || null, ...times })
+        else if (times) J().write('msg', id, r.state, times)
       }
       mentionsReached(dg)                                                                     // WO-181: in its session now: the mentions it carried are read
       J().write('wake', it.id, 'wake', { reason: `main ${probe ? 'walled: its probe' : 'idle'} (gen ${g.id}); offered ${it.kind}${dg ? ' with the digest' : ''}${riders.length ? `, ${riders.length} item(s) riding` : ''}` })
@@ -1161,35 +1139,6 @@ export function createMain(E: MainEnv) {
     }
     return line
   }
-  const pendingBinds = new Set<string>()
-  function retryBindings(receiver:ItemReceiver) {
-    for (const id of pendingBinds) {
-      const r = J().get('msg',id)
-      if (r?.state==='bound' && r.onsen_items) {
-        const refs = r.onsen_items.filter((ref:ItemRef,i:number) => !r.bound_claims ||
-          r.bound_claims[i] && receiver.claims.owns(ref.onsen_item_id,ref.onsen_version)
-          && receiver.claims.receipt?.(ref.onsen_item_id)===r.bound_claims[i])
-        if (refs.length) receiver.bind(refs,'main',r.prompt_id,r.bound_session,contentOf(r).slice(0,BODY_MAX))
-      }
-      pendingBinds.delete(id)
-    }
-  }
-  function bindGroup(rows:Row[],g:Row,prompt:string,extra:(r:Row)=>Record<string,unknown>,opening?:Record<string,unknown>) {
-    if (!rows.length && !opening) return
-    const receiver = E.itemReceiver?.(), at = new Date().toISOString()
-    const bindings = rows.map(r=>{
-      const claims = receiver?.claims
-      const receipts = claims?.receipt && r.onsen_items?.map((ref:ItemRef)=>
-        claims.owns(ref.onsen_item_id,ref.onsen_version) ? claims.receipt!(ref.onsen_item_id) : null)
-      return {rec:'msg' as const,id:r.id,state:'bound',fields:{gen:g.id,prompt_id:prompt,bound_at:at,...extra(r),
-        ...(r.onsen_items && {bound_session:g.session_id,bound_claims:receipts ?? null})}}
-    })
-    // A retry without explicit delivery IDs must still see a new prompt.
-    // Open the turn and bind the entire group in the same transaction.
-    J().writeGroup(opening ? [{rec:'main',id:g.id,state:'in_turn',fields:opening},...bindings] : bindings)
-    if (receiver) for (const r of rows) if (r.onsen_items) pendingBinds.add(r.id)
-  }
-
   async function pull(g: Row, prompt: string, mb: DeliveryInfo | null = null, only?: Set<string>, closing = false): Promise<Row[]> {
     const wall = wallDelivery(g)
     if (currentGen() !== g || g.prompt_id !== prompt || g.state !== 'in_turn') return []
@@ -1213,18 +1162,11 @@ export function createMain(E: MainEnv) {
     carryResume(g, got, prompt)
     const dg = only || wallDelivery(g).active ? null : attachInfo(mb)
     const all = dg ? [...got, dg] : got
-    bindGroup(all,g,prompt,r=>({via_pull:true,...(r.carried_resume ? {resume_told:prompt} : {})}))
-    // A failed spool append cannot revoke an already committed pull. Keep
-    // its claim queued for retry and return the context to this hook once.
-    const receiver = E.itemReceiver?.()
-    if (receiver && pendingBinds.size) {
-      try { retryBindings(receiver) }
-      catch (e) {
-        if (J().failed) throw e
-        E.log('warn','lanes: pending pull claim binding failed: '+e)
-      }
-    }
-    for (const r of got) J().write('wake', r.id, 'wake', { reason: `pulled into the running turn ${prompt}` })
+    const at = new Date().toISOString()                                                           // WO-201: bound_at, what "output after it" is measured from
+    J().writePull(all.map(r => ({ id:r.id, fields:{ gen:g.id, prompt_id:prompt, via_pull:true, bound_at:at,
+      ...(r.carried_resume ? { resume_told:prompt } : {}) } })), () => {
+      for (const r of got) if (r.onsen_items) E.itemReceiver?.()?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
+    }, got.map(r => r.id), prompt)
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
     finishFirst(g.session_id)
@@ -1662,27 +1604,22 @@ export function createMain(E: MainEnv) {
       outputs.clear(); calls.clear(); openTools.delete(g.id)
       starts.set(g.id, { prompt, at: new Date().toISOString(), prev: starts.get(g.id)?.at ?? null })
       startCursor(g)
+      setTurn(g, 'in_turn', { prompt_id: prompt, tool_open: null, stopped_prompt: null, interrupted_prompt: null,
+        interrupt_wake: null, ended_by: null })
     }
-    const opening = open ? undefined : { ...cursors.get(g), prompt_id:prompt, tool_open:null, stopped_prompt:null,
-      interrupted_prompt:null, interrupt_wake:null, ended_by:null }
     const accepted = items(canBind)
-    bindGroup(accepted,g,prompt,r=>({
-      ...(countdown() && { interrupted_countdown: alarm!.id }),
-      ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
-      ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) }),opening)
     if (backgroundNotice && !accepted.length) {
       const carried = turnWork(g, prompt)
       if (carried.carried) receiver?.claims.continueBackground(carried.items.flatMap(r => r.onsen_items ?? []), g.session_id, prompt)
     }
-    try {
-      if (receiver && pendingBinds.size) retryBindings(receiver)
-    } finally {
-      for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
-      if (accepted.length) {
-        try { E.bound?.(accepted) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
-        delivered(accepted.map(r => r.id))
-      }
-    }
+    for (const r of accepted) if (r.onsen_items) receiver?.bind(r.onsen_items, 'main', prompt, g.session_id, contentOf(r).slice(0, BODY_MAX))
+    const at = new Date().toISOString()
+    for (const r of accepted) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: at,
+      ...(countdown() && { interrupted_countdown: alarm!.id }),
+      ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
+      ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) })
+    for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
+    if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; delivered(accepted.map(r => r.id)) }
   }
   /** the prompt the gen last stopped is running again: a Stop hook other than ours blocked that Stop. The turn was not over: it re-opens, and
    *  what that Stop closed is bound to it again. An item offered in the gap is not this turn's: it opens its own prompt (beginTurn). */
@@ -1723,10 +1660,6 @@ export function createMain(E: MainEnv) {
 
   /** /lanes/main-event: every hook event of the main. The reply is what the hook prints. */
   async function mainEvent(b: MainEvent): Promise<MainReply> {
-    if (pendingBinds.size) {
-      const receiver = E.itemReceiver?.()
-      if (receiver) retryBindings(receiver)
-    }
     takeEpoch++                                                             // 1.59.40: a handed-back row may be claimed again
     const pid = Number(b.pid) || 0
     const ev = String(b.event ?? '')

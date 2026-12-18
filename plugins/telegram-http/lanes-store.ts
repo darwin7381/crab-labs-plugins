@@ -176,8 +176,7 @@ function connectState(path: string, readonly: boolean) {
           db.exec('UPDATE meta SET projection_version=0,projection_cursor=0')
       }).immediate()
     }
-    if (!readonly) db.exec(`CREATE TABLE IF NOT EXISTS pending_items(serial INTEGER PRIMARY KEY, event TEXT NOT NULL, payload TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS pending_offer(singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL)`)
+    if (!readonly) db.exec(`CREATE TABLE IF NOT EXISTS pending_items(serial INTEGER PRIMARY KEY, event TEXT NOT NULL, payload TEXT NOT NULL)`)
     return db
   } catch (e) { db.close(); throw e }
 }
@@ -307,10 +306,11 @@ export class LaneStore extends RowQueries {
     if (finished || prev?.state === terminal[rec as Table]) this.project(row, finished,n)
     return { row, oldLane: prev?.lane, ordinal:n }
   }
-  writeGroup(lines:Change[], settleOffer=false) {
+  writePull(lines:Change[], bind:()=>void, wakes:Change[]) {
     return this.db.transaction(() => {
       const rows = lines.map(line=>this.apply(line))
-      if (settleOffer) this.db.exec('DELETE FROM pending_offer')
+      bind()
+      for (const wake of wakes) this.apply(wake)
       return rows
     }).immediate()
   }
@@ -948,9 +948,8 @@ export function exportState(input: string, output: string) {
   const db = openState(input,true), tmp = output+'.export-'+randomUUID()
   try {
     db.exec('BEGIN')
-    // A legacy journal cannot replay outstanding stream receipts or
-    // external Item writes. Do not export a misleadingly idle queue.
-    for (const name of ['pending_offer','pending_items']) {
+    // A legacy journal cannot replay outstanding external Item writes.
+    for (const name of ['pending_items']) {
       if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name)
           && db.query('SELECT 1 FROM '+name+' LIMIT 1').get())
         throw Error('cannot export '+name+'. Restart the current writer to settle pending work, stop it and retry export.')

@@ -498,16 +498,14 @@ for (const damaged of [false,true]) test('review3 1 never discard an old committ
   expect(saved.query('SELECT count(*) n FROM transitions').get()).toEqual({n:1})
 })
 
-for (const name of ['pending_offer','pending_items']) test('review3 '+(name==='pending_offer'?'6':'7')+' downgrade cannot discard '+name, () => {
+test('review3 7 downgrade cannot discard pending_items', () => {
   const {file,src} = fixture()
   const db = openState(file)
-  const insert = name==='pending_offer' ? "INSERT INTO pending_offer VALUES(1,'{}')"
-    : "INSERT INTO pending_items(event,payload) VALUES('e','{}')"
-  db.exec(insert)
+  db.exec("INSERT INTO pending_items(event,payload) VALUES('e','{}')")
   try {
     expect(()=>exportState(file,src)).toThrow(/pending/)
     expect(existsSync(src)).toBe(false)
-    db.exec('DELETE FROM '+name)
+    db.exec('DELETE FROM pending_items')
     expect(exportState(file,src)).toBe(0)
   } finally { db.close() }
 })
