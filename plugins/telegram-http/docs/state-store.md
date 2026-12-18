@@ -13,8 +13,10 @@
   核對 plugin、agent、絕對路徑 state_dir，使用該目錄下的 `lanes/state.db`。查不到時記 error 並重試。
   兩者都沒設定才沿用 `<workspace>/.telegram-state`。讀者不會建立資料庫。
 - LANES_DIR 通常是工作區的 `.lanes`，裡面的 `state.json` 仍保存車道設定、工作區與討論串。
-  inbox、watch 與離線查詢以 SQLITE_OPEN_READONLY 開庫。查詢跨數個 SELECT 或讀取歸檔時用一個讀交易固定版本。
-  讀者啟動時不建庫、不升級。保持主檔、WAL 和 SHM 在同一個本機檔案系統。
+  inbox、watch、匯出及驗證程式透過 `openState(path,true)` 開啟既有主檔。連線用 SQLITE_OPEN_READWRITE，
+  不帶 CREATE，立即設定 `PRAGMA query_only=ON` 禁止 SQL 寫入。讀者不建庫、不升級、不執行搬家。
+  macOS 上寫入者已離線時，SQLite 可能需要在目錄內建立 WAL 和 SHM，請保留這項權限。
+  查詢跨數個 SELECT 或讀取歸檔時用一個讀交易固定版本。主檔、WAL 和 SHM 放在同一個本機檔案系統。
 - 私有目錄 0700，檔案 0600。每個連線設 busy_timeout=5000、foreign_keys=ON、cache_size=-2048、mmap_size=0。
   狀態寫入連線確認 journal_mode=WAL，設定 synchronous=FULL。LaneHistory 的可重建索引連線設 NORMAL。只在空庫用 BEGIN IMMEDIATE 執行 DDL 再 COMMIT。
   PRAGMA user_version 必須是 1。遇到無法開啟、損毀或未知版本，回報錯誤並停止，禁止移走或清空主檔再建。
@@ -44,7 +46,7 @@ bun lanes-store.ts catch-up "$src" "$db"
    每 2,000 筆或約 1 MiB 提交一批到同目錄私有暫存檔。完成 fold 後，按預搬開始時間套用保存期限，
    有過期資料時先歸檔再 VACUUM。checkpoint、關庫後才建立 `state.db.pending`。同名加 `.archive` 的目錄
    存放待發布的壓縮檔，必須與 pending 一起保存。補尾可重新開啟這些列。補尾本身不跑整庫清理。
-   不發布正式庫、不改名來源或舊索引。已存在正式庫、pending 或相應的 SQLite 附檔就拒絕覆寫。
+   不發布正式庫、不改名來源或舊索引。正式庫或 pending 已存在、目的地有非空 WAL 或回滾日誌時拒絕覆寫。
    `migration(source,identity)` 的 source 是來源絕對路徑。identity 格式為 `dev:ino:offset:pending:sha256`，
    offset 是下一筆的 byte offset，摘要是緊鄰它之前最多 65,536 bytes 的 SHA-256 小寫十六進位。
    起始檔尾有半行時另加 `:size:sha256`，保護當時檔尾的同長度視窗。半行留到補尾再讀。
@@ -55,7 +57,11 @@ bun lanes-store.ts catch-up "$src" "$db"
    `dev:ino:size:mtimeNs:sha256` 一起提交。交易中斷可重跑，提交後到發布前中斷可對未變的來源重試發布。
    使用相同的寫入規則，沒有 observer 或外部動作。Bun 1.3.11 搬家期間暫時提高 SQL 查詢快取上限，
    讓關庫時能釋放全部語句，離開同步搬家程序時復原。
-3. **發布與留存**。checkpoint 並確認關庫成功後，先用 hard link 發布每個歸檔月檔（重試只接受同一 inode），
+3. **發布與留存**。預搬、補尾及完整匯入都要求 `PRAGMA wal_checkpoint(TRUNCATE)` 回報
+   `busy=0, log=0, checkpointed=0`，`close(true)` 成功，關庫後 WAL 不存在或為 0 bytes。
+   macOS 可保留空 WAL 與 SHM，SHM 只存可重建的索引。若有讀交易擋住 checkpoint，先關讀者再重試補尾，
+   保留 pending 及其 WAL。成功發布後才移除 pending、其 SQLite 附檔與暫存歸檔。
+   發布時先用 hard link 發布每個歸檔月檔（重試只接受同一 inode），
    同步 archive 目錄。再用不覆寫的 hard link 發布 `state.db`，建立 `state.db.migrated` 記號並同步上層目錄，
    再把來源改名為 `state.jsonl.imported`。若發布後中斷，下次開庫只補相同來源的改名，亦接受舊版
    `dev:ino:size:mtimeMs` 標記。保留同名備份並以 UUID 區分。來源目錄與 LANES_DIR 中的
@@ -67,12 +73,12 @@ bun lanes-store.ts catch-up "$src" "$db"
    發布、目錄同步及清理時間另計，檔案系統阻塞沒有硬上限。換版應先預搬，避免開機承擔這段等待。
    日誌記錄筆數、毫秒數和解析失敗數。空行、rec 或 id 非字串的行略過，停寫後可解析的無換行尾筆照收。
    `meta.invalid` 只計 JSON 解析失敗，僅供診斷。peer-retry 另外核對該輪實際證據。
-5. **保護與復原**。沒有正式庫，卻有 `.imported`、`.migrated`、archive、殘留 SQLite 附檔，
+5. **保護與復原**。沒有正式庫，卻有 `.imported`、`.migrated`、archive、非空 WAL 或回滾日誌，
    或僅剩 pending 而無來源，禁止空庫啟動。正式庫和新 JSONL 並存時，除完全符合中斷發布標記的原件外也拒絕。
    讀庫、驗證歸檔長度或搬家失敗，只有車道停用，Telegram、MCP、`/inject` 繼續服務。
    `/healthz` 顯示 `lanes_on=false`、`lanes_state=failed`，日誌記 error 並呼叫 `sendOpsAlert`。
    實際轉送依既有 `SYSTEM_ALERT_FORWARD` 設定。停寫並保留現場，先還原完整配套備份或核對兩份歷史，再重啟。
-   沒有來源及任何搬家痕跡的全新安裝才可建立空庫。
+   沒有來源及任何搬家痕跡的全新安裝才可建立空庫。單獨的 SHM 或空 WAL 可由 SQLite 重用。
 
 ## 降回 99b11fe 及再次升級
 
@@ -224,6 +230,7 @@ TMPDIR=/tmp CRAB_LABS_PLUGINS_ENV=/dev/null bun test lanes-store.test.ts
 
 第一個命令讓 99b11fe 讀取 export 的檔案，逐列比較舊版 fold 與新庫的所有欄位、未完集合、lastMain 和訊息計數，再按原始順序核對每筆 change。
 每個差異輸出類別及從 1 開始的序號，另以 0 表示整體計數或 lastMain。任何差異或執行中斷都以非零結束。
+中斷時印出階段、錯誤及堆疊，隱去 JSON 解析錯誤可能引用的原文。
 第二個命令包含四個從舊版啟動再換新版的測試，沒有指定舊版目錄時略過。第三個命令包含交易中 SIGKILL、
 讀取快照和跨語言測試，後者使用 Python 3 標準庫的 SQLite。
 
@@ -231,13 +238,44 @@ TMPDIR=/tmp CRAB_LABS_PLUGINS_ENV=/dev/null bun test lanes-store.test.ts
 大型來源和可容納一份來源、兩個資料庫與 WAL 的私人暫存空間。
 
 ```sh
-python3 test-fixtures/state-store-live-check.py "$SOURCE_COPY" "$SCRATCH" 100
+python3 test-fixtures/state-store-live-check.py "$SOURCE_COPY" "$SCRATCH" --interval-ms 25
 ```
 
-驗證只操作暫存目錄中的複本。先留出最後 10,000 行，等第一批寫入 WAL 後，每隔 100 毫秒追加 50 行。
-若匯入較快，可調低最後一個參數。檢查 pending 位移後，停寫並執行 catch-up，再用相同複本做一次完整離線匯入。
-以主鍵順序逐欄核對全部資料表，無主鍵時按 rowid 排序。輸出時間、筆數和差異數，差異或未完成驗證時以非零結束。
+驗證只操作暫存目錄中的複本。先留出最後 10,000 行，等第一批寫入 WAL 後，預設每隔 25 毫秒追加 50 行。
+舊版的第三個位置參數仍可指定毫秒數。匯入提前完成時會按已寫入的比例建議較短的間隔，0 表示連續追加。
+檢查 pending 位移後，停寫並執行 catch-up，再用相同複本做一次完整離線匯入。
+Python 負責追加和計時，`state-store-live-verify.ts` 用 Bun 以主鍵順序逐欄核對全部資料表，無主鍵時按 rowid 排序。
+輸出時間、筆數和差異數，差異或未完成驗證時以非零結束。
 
+### 比較 macOS 和 Linux 的 WAL 行為
+
+在 `plugins/telegram-http` 執行，使用空白暫存目錄中的合成資料，不需提供狀態庫或 JSONL。
+
+```sh
+CRAB_LABS_PLUGINS_ENV=/dev/null bun --no-env-file --no-install test-fixtures/macos-sqlite-repro.ts
+```
+
+先看 SQLite 預設、強制持久化和關閉持久化三次 checkpoint 與關庫後的附檔大小，`null` 表示檔案不存在。
+接著測試原生 READONLY 在附檔齊全及缺少時的讀取結果。最後確認沒有附檔時 `openState` 仍讀到一列、
+`queryOnly=1`、`writeBlocked=true`、`createdMissing=false`。原生 READONLY 的結果依平台而異。
+
+在上述兩個比對指令前加 `LANES_TEST_PERSIST_WAL=1` 即可模擬持久 WAL。每個 Bun 狀態庫連線都會呼叫
+`fileControl(SQLITE_FCNTL_PERSIST_WAL, 1)`，包含匯入子程序、待發布庫、讀者及測試 daemon。
+一般模式沿用平台預設。以下在 Bun 1.3.11 逐檔執行本次搬家涉及的 37 個測試檔，包含四個跨版本案例。
+
+```sh
+for mode in 0 1
+do
+  for file in $(git diff --name-only --relative 99b11fe fa5b0a85 -- '*.test.ts')
+  do
+    env -i PATH="$PATH" HOME="$SCRATCH" TMPDIR="$SCRATCH" CRAB_LABS_PLUGINS_ENV=/dev/null \
+      GIT_ALLOW_PROTOCOL=file LANES_15961_DIR="$OLD_PLUGIN_DIR" LANES_TEST_PERSIST_WAL="$mode" \
+      bun --no-env-file test "./$file" || exit 1
+  done
+done
+```
+
+### 熱路徑測量
 
 要量預搬後大小與熱路徑，使用隔離環境。只在空工作區初始化車道，關閉計時器和網路，再載入工作複本。
 batchTick 傳入 0 以免真的到期觸發喚醒。Journal.write 寫合成事件。各量 101 次，輸出首筆、中位數和 p95（毫秒）。
