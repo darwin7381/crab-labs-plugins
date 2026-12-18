@@ -520,3 +520,36 @@ test('review3 7 downgrade cannot discard pending_items', () => {
     expect(exportState(file,src)).toBe(0)
   } finally { db.close() }
 })
+
+for (const kill of [true,false]) test('review4 6 retain the fingerprint before the first batch, kill='+kill, async () => {
+  const {dir,file,src,root} = fixture()
+  writeFileSync(src,Array.from({length:2001},(_,i)=>one.replace('first',String(i))).join(''))
+  const bytes = statSync(src).size
+  const child = Bun.spawnSync([process.execPath,'--no-env-file','-e',`
+    const {LaneStore,stageImport} = await import('./lanes-store.ts')
+    const replay = LaneStore.prototype.replay
+    LaneStore.prototype.replay = function(...args) {
+      if (process.argv[3]==='true') process.kill(process.pid,'SIGKILL')
+      require('fs').truncateSync(process.argv[1],0)
+      return replay.apply(this,args)
+    }
+    stageImport(process.argv[1],process.argv[2])
+  `,src,file,String(kill)],{cwd:import.meta.dir})
+  if (kill) { expect(child.signalCode).toBe('SIGKILL'); truncateSync(src,0) }
+  else expect(child.stderr.toString()).toContain('short read of journal')
+  const tmp = join(dir,readdirSync(dir).find(n=>/^state.db\.import-[\da-f-]{36}$/.test(n))!)
+  const check = () => {
+    using db = openState(tmp,true)
+    const row = db.query<{offset:number;identity:string},[]>('SELECT offset,identity FROM import_progress').get()!
+    expect(row.offset).toBe(0)
+    expect(Number(row.identity.split(':')[2])).toBe(bytes)
+    expect(db.query('SELECT count(*) n FROM transitions').get()).toEqual({n:0})
+  }
+  check()
+  await disabled(root)
+  expect(()=>stageImport(src,file,quiet)).toThrow(/truncated/)
+  expect(existsSync(file)).toBe(false)
+  expect(existsSync(src+'.imported')).toBe(false)
+  expect(statSync(src).size).toBe(0)
+  check()
+})

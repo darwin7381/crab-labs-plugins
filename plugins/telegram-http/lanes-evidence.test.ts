@@ -524,3 +524,40 @@ test('review3 12 historical prompts and generations stream matching IDs without 
     expect(plan).not.toMatch(/TEMP B-TREE|SCAN /)
   }
 })
+
+test('review4 3 a gap inside the timestamp blocks every earlier claim across prompts', () => {
+  const {file,src} = fixture()
+  writeFileSync(src,line(event)+line(turn)+line({...turn,prompt_id:'next',ts:at(5)})+JSON.stringify(release).slice(0,26))
+  importState(src,file,quiet)
+  const j = new Journal(file,()=>7000)
+  try {
+    j.load()
+    expect(j['store']!.db.query('SELECT after_seq,ts,prompt FROM evidence_gaps').get())
+      .toEqual({after_seq:3,ts:null,prompt:'next'})
+    for (const t of [2,4,5]) expect(()=>Journal.peerTurn(file,at(t),'')).toThrow(/incomplete/)
+    j.write('main','g','in_turn',{prompt_id:'fresh',peer_claims:[claim]})
+    expect(Journal.peerTurn(file,at(7),'').lastMain?.peer_claims).toEqual([claim])
+  } finally { j.close() }
+})
+
+for (const kind of ['run','msg']) test('review4 9 a 4000 character '+kind+' preview still identifies mail 17', async () => {
+  const {root,file} = fixture()
+  process.env.CHANNEL_INBOX_ONLY = '0'
+  const j = new Journal(file,()=>0), preview = '字'.repeat(4000)
+  try {
+    if (kind==='run') j.write('run','r','exited',{ev:{source:'mesh',from:'b',id:'mail-17',line:'mail',text:preview}})
+    else j.write('msg','m','done',{kind:'peer',notif:{params:{content:preview,meta:{via:'local-inject',user:'b',line:'mail',btcc_msg_id:'17'}}}})
+    j.expire()
+  } finally { j.close() }
+  const requests:string[] = []
+  const tool = new MessageTool('me',root,root,root,async path=>{
+    requests.push(path)
+    return {status:200,json:{number:17,from:'b',to:'me',line:'mail',text:'full mail'}}
+  })
+  tool.remember('call',17,'a','me','call-body')
+  expect(await tool.call({id:17})).toContain('請指定 mesh 17 或 mail-17')
+  expect(await tool.call({id:'mesh 17'})).toEndWith('call-body')
+  expect(requests).toEqual([])
+  expect(await tool.call({id:'mail-17'})).toEndWith('full mail')
+  expect(requests).toEqual(['/v1/messages/17/full'])
+})
