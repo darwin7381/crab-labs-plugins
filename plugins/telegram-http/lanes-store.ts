@@ -352,11 +352,11 @@ export class LaneStore extends RowQueries {
     let bytes = from, end = from
     // A gap, its preceding transitions and the byte cursor must commit
     // together. A retry starts at the next line, including after SIGKILL.
-    const flush = this.db.transaction((gap?:{ts:string|null;invalid:boolean}) => {
+    const flush = this.db.transaction((gap?:{ts:string|null;invalid:boolean;unknown?:boolean}) => {
       for (const line of batch) this.apply(line)
       batch.length = 0
       if (gap) {
-        const gen = this.meta().last_main
+        const gen = gap.unknown ? null : this.meta().last_main
         const main = gen === null ? undefined : this.get('main',gen)
         this.db.query('INSERT INTO evidence_gaps VALUES(?,?,?,?)').run(this.count(),gap.ts,gen,key(main?.prompt_id))
         if (gap.invalid) this.db.exec('UPDATE meta SET invalid=invalid+1')
@@ -370,7 +370,7 @@ export class LaneStore extends RowQueries {
       try { line = JSON.parse(text) } catch {
         // Keep the gap in commit order. Only trust the writer's complete
         // leading ISO timestamp, never fields guessed from a partial object.
-        flush({ts:leadingTime(text),invalid:true})
+        flush({...gapInfo(text),invalid:true})
         continue
       }
       if (typeof line?.rec !== 'string' || typeof line.id !== 'string') continue
@@ -434,9 +434,19 @@ function migration(db: Database, path: string) {
   return db.query<{identity:string},[string]>('SELECT identity FROM migration WHERE source=?').get(resolve(path))?.identity
 }
 
-function leadingTime(text:string) {
+// Deliberately invalid JSON, even when followed by more lines. The old
+// reader ignores it in the fold but refuses to infer peer ownership. Derive
+// the turn anew at this commit, never from an exported prompt or timestamp.
+const gapPrefix = '!lanes-evidence-gap '
+function gapInfo(text:string) {
+  if (text.startsWith(gapPrefix)) {
+    try {
+      const [ts,unknown] = JSON.parse(text.slice(gapPrefix.length))
+      return {ts:key(ts),unknown:!!unknown}
+    } catch { return {ts:null,unknown:true} }
+  }
   const time = /^\s*\{\s*"ts"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)"/.exec(text)?.[1]
-  return time && Number.isFinite(Date.parse(time)) ? time : null
+  return {ts:time && Number.isFinite(Date.parse(time)) ? time : null,unknown:false}
 }
 
 // A pre-identity v1 store knows the original source fingerprint, but not
@@ -457,12 +467,12 @@ function locateLegacyGaps(db:Database) {
       const matches = db.query('SELECT 1 FROM transitions WHERE seq=? AND ts=? AND rec=? AND id=? AND state=? AND fields=?')
       const prompts = new Map<string,string|null>()
       let gen:string|null = null, seq = 0
-      const gap = (ts:string|null) => db.query('INSERT INTO evidence_gaps VALUES(?,?,?,?)')
-        .run(seq,ts,gen,gen === null ? null : prompts.get(gen) ?? null)
+      const gap = (ts:string|null,unknown=false) => db.query('INSERT INTO evidence_gaps VALUES(?,?,?,?)')
+        .run(seq,ts,unknown ? null : gen,unknown || gen === null ? null : prompts.get(gen) ?? null)
       for (const { text,terminated } of journalLines(fd,0,end,true)) {
         if (!text) continue
         let line
-        try { line = JSON.parse(text) } catch { gap(leadingTime(text)); continue }
+        try { line = JSON.parse(text) } catch { const info = gapInfo(text); gap(info.ts,info.unknown); continue }
         if (typeof line?.rec !== 'string' || typeof line.id !== 'string') continue
         const {ts,rec,id,state,...delta} = line
         if (!matches.get(++seq,ts ?? '',rec,id,state ?? '',JSON.stringify(delta)))
@@ -902,10 +912,22 @@ export function exportState(input: string, output: string) {
     const fd = openSync(tmp,'wx',0o600)
     let count = 0
     try {
+      const gaps = db.query<{after_seq:number;ts:string|null;gen:string|null},[]>(
+        'SELECT after_seq,ts,gen FROM evidence_gaps ORDER BY after_seq,rowid').iterate()
+      let gap = gaps.next()
+      const emitGaps = () => {
+        while (!gap.done && gap.value.after_seq===count) {
+          writeFileSync(fd,gapPrefix+JSON.stringify([gap.value.ts,gap.value.gen===null])+'\n')
+          gap = gaps.next()
+        }
+      }
+      emitGaps()
       for (const {seq,change} of history(db)) {
         if (seq !== ++count) throw Error('non-contiguous transition sequence')
         writeFileSync(fd,JSON.stringify(change)+'\n')
+        emitGaps()
       }
+      if (!gap.done) throw Error('evidence gap outside transition history')
       const last = db.query<{seq:number},[]>("SELECT seq FROM sqlite_sequence WHERE name='transitions'").get()
       if (count !== (last?.seq ?? 0)) throw Error('incomplete transition history')
       fsyncSync(fd)
