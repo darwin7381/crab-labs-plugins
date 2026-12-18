@@ -2,6 +2,7 @@
 // every database so the persistent-WAL test also covers the verification.
 import type { Database } from 'bun:sqlite'
 import { isDeepStrictEqual as equal } from 'node:util'
+import { databaseId, verifiedBlock, type Block } from '../lanes-gzip.ts'
 import { openState } from '../lanes-store.ts'
 
 const tables = (db: Database) => db.query<{name:string},[]>(
@@ -9,13 +10,20 @@ const tables = (db: Database) => db.query<{name:string},[]>(
 const quote = (name: string) => '"'+name.replaceAll('"','""')+'"'
 
 function compare(a: Database, b: Database) {
+  // The two independent imports must have distinct identities. Verify their
+  // binding to every member before comparing the deterministic catalog fields.
+  if (databaseId(a) === databaseId(b)) throw Error('duplicate database identity')
+  for (const db of [a,b]) {
+    for (const block of db.query<Block,[]>('SELECT * FROM blocks').iterate()) verifiedBlock(db,block)
+  }
   const names = tables(a)
   if (!equal(names,tables(b))) throw Error('table list mismatch')
   let total = 0, differences = 0
   for (const name of names) {
     const keys = a.query<{name:string},[string]>('SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk')
       .all(name).map(row => quote(row.name))
-    const sql = 'SELECT * FROM '+quote(name)+' ORDER BY '+(keys.join(',') || 'rowid')
+    const columns = name === 'state_identity' ? 'singleton' : '*'
+    const sql = 'SELECT '+columns+' FROM '+quote(name)+' ORDER BY '+(keys.join(',') || 'rowid')
     using left = a.prepare(sql).safeIntegers(true)
     using right = b.prepare(sql).safeIntegers(true)
     const l = left.iterate(), r = right.iterate()

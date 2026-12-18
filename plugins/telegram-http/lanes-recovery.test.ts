@@ -101,6 +101,25 @@ test('4 swapping a member after a successful read cannot poison a cached row or 
     expect(j.pending('event')).toHaveLength(0)
   } finally { j.close() }
 })
+test('4 even an identical row from another installation trips the running router alert once', async () => {
+  const a = archived('A'), b = archived('A')
+  const L = await import('./lanes.ts?live-archive')
+  const alerts:string[] = []
+  L.lanesInit({role:'tg',agent:'test',stateDir:a.root,workspaceDir:a.root,transcriptDir:a.root,log:quiet,
+    stateAlert:(m:string)=>alerts.push(m)} as any)
+  const j = L.__journal()
+  try {
+    expect(L.lanesStartup).toBeUndefined()
+    copyFileSync(b.gzip,a.gzip)
+    expect(()=>j.write('event','A','open')).toThrow(/archive/)
+    expect(()=>j.write('event','other','open')).toThrow(/archive/)
+    await Promise.resolve()
+    expect(L.lanesStartup).toBe('failed')
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]).toContain('archive')
+  } finally { j.close() }
+})
+
 test('4 the catalog must match rec, id and n even for a valid member', () => {
   const a = archived('A'), j = new Journal(a.file)
   try {

@@ -1,6 +1,7 @@
 // Public lanes API. The store commits before publishing changes to live callers.
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { onArchiveFailure } from './lanes-gzip.ts'
 import { peerHistory } from './peer-history.ts'
 import { automaticImport, clearInterruptedImports, databasePath, finishImport, LaneStore, projectionVersion, recoverPublication, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
@@ -13,6 +14,15 @@ export type Row = { ts: string; rec: RecKind; id: string; state: string; created
 
 export class Journal {
   private store?: LaneStore
+  private fault?:Error
+  onArchiveError(handler:(error:Error)=>void) {
+    onArchiveFailure(this.open().db,error=>{
+      if (this.fault) return
+      this.fault = error
+      // Finish unwinding any SQLite transaction before closing its handle.
+      queueMicrotask(()=>handler(error))
+    })
+  }
   private active: Record<Table, Map<string, Row>> = { msg: new Map(), main: new Map(), event: new Map(), run: new Map() }
   messageCount = 0
   lastMessage = 0
@@ -56,6 +66,7 @@ export class Journal {
 
 
   private open(log = console.warn) {
+    if (this.fault) throw this.fault
     if (!this.store) {
       // Verification must not run writer recovery, even for a missing file.
       if (this.reader) return this.store = new LaneStore(this.path,true)

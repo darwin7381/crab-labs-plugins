@@ -371,6 +371,10 @@ export function lanesInit(deps: LanesDeps): void {
   }
   try {
     const ready = startLanes(deps)
+    if (!ready && deps.role === 'tg') {
+      const owner = journal
+      owner.onArchiveError(error=>{ if (journal===owner) failed(error) })
+    }
     if (ready) {
       const owner = journal, enabled = LANES_ON
       lanesStartup = 'rebuilding'
@@ -446,8 +450,8 @@ function startLanes(deps: LanesDeps): void | Promise<void> {
     }, 3600_000)
     archiveTimer.unref()
     deliveryModeChanged()
-    setInterval(() => { void main.tick(); checkLaneStalls() }, 5_000).unref()       // M2: kill -0, the stuck rule; M1: the offer
-    setInterval(checkMainTranscript, 2_000).unref()
+    setInterval(() => { if (journal===owner && !lanesStartup) { void main.tick(); checkLaneStalls() } }, 5_000).unref()       // M2: kill -0, the stuck rule; M1: the offer
+    setInterval(() => { if (journal===owner && !lanesStartup) checkMainTranscript() }, 2_000).unref()
     // lanes-topics (item 4): a worker closed before the previous daemon stopped, its topic not finished yet (only `pending` ones: older closed lanes untouched)
     setTimeout(() => { for (const l of viewStateRows(S.lanes, laneViewFields)) if (l.status === 'closed' && l.topic_close === 'pending' && !l.topic_done && !running.has(l.id)) void finishTopic(S.lanes[l.id], '關閉時 daemon 重啟，開機後補上') },
       num('LANES_TOPIC_SWEEP_MS', 3_000)).unref()
@@ -1038,7 +1042,7 @@ let rowFile: StateRowFile | undefined
 let archive: LaneArchive | undefined
 // Yield between bounded commits. A new initialization cancels the old sweep.
 function expireState(owner: Journal) {
-  if (owner !== journal) return
+  if (owner !== journal || lanesStartup==='failed') return
   try {
     const batch = owner.expire()
     if (batch.rows || batch.transitions) setTimeout(() => expireState(owner), 25).unref()

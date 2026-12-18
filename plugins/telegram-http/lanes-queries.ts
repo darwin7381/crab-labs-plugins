@@ -92,7 +92,7 @@ export function matches(r: Row, selection: Selection): boolean {
 
 export type Saved = Pick<Row, 'rec'|'id'|'ts'|'state'|'created'|'n'|'version'> & { fields: string; block: number | null }
 export function decode(db: Database, hit: Saved): Row {
-  if (hit.block != null) return archivedRow(db, hit.block, hit.n)
+  if (hit.block != null) return archivedRow(db,hit,hit.block)
   const { rec, id, ts, state, created, n, version } = hit
   const row = { rec, id, ts, state, created, n, version, ...JSON.parse(hit.fields) }
   // Explicit legacy nulls shadow the physical order and creation columns.
@@ -232,10 +232,10 @@ export class RowQueries {
       } else { where += ' AND lane=?'; args.push(selection.lane) }
     }
     // A nested read must not reset the caller's cursor. Never sort payloads in JS.
-    const previous = { rows:new Map<number,Row>() }
+    const previous = { rows:new Map() }
     const stmt = this.db.prepare<Saved & { id: string }, (string | number)[]>(sql ?? `SELECT ${columns} FROM finished WHERE ` + where + ' ORDER BY n')
     try {
-      for (const hit of stmt.iterate(...args)) yield hit.block == null ? decode(this.db, hit) : archivedRow(this.db, hit.block, hit.n, previous)
+      for (const hit of stmt.iterate(...args)) yield hit.block == null ? decode(this.db, hit) : archivedRow(this.db,hit,hit.block,previous)
     } finally { stmt.finalize() }
   }
 }

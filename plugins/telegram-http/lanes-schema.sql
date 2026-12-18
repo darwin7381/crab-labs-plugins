@@ -20,7 +20,7 @@ CREATE INDEX message_change ON message_refs(seq);
 
 CREATE TABLE archive_files(month TEXT PRIMARY KEY, end INTEGER NOT NULL);
 CREATE TABLE blocks(block INTEGER PRIMARY KEY, month TEXT NOT NULL, start INTEGER NOT NULL, bytes INTEGER NOT NULL,
-  first_seq INTEGER, last_seq INTEGER, UNIQUE(month,start));
+  first_seq INTEGER, last_seq INTEGER, sha256 TEXT NOT NULL, UNIQUE(month,start));
 CREATE TABLE block_keys(kind TEXT, key TEXT, block INTEGER REFERENCES blocks, PRIMARY KEY(kind,key,block)) WITHOUT ROWID;
 
 -- The cold catalog preserves the lookup columns and substitutes a block number for fields.

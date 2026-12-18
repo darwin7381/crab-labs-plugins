@@ -5,7 +5,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdir
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
-import { archiveDir, archivePath, readBlock, type Block } from './lanes-gzip.ts'
+import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, type Block } from './lanes-gzip.ts'
 import { expire, history } from './lanes-retention.ts'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
@@ -94,7 +94,10 @@ export function openState(path: string, readonly = false) {
     if (version() !== 1) throw Error('unsupported state schema')
     if (!readonly && !db.query("SELECT 1 FROM sqlite_master WHERE name='state_identity'").get()) {
       db.transaction(() => {
-        db.exec(`CREATE TABLE state_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL);
+        if (db.query('SELECT 1 FROM archive_files LIMIT 1').get())
+          throw Error('unverified legacy state archive, restore a verified backup or re-import the full history')
+        db.exec(`ALTER TABLE blocks ADD COLUMN sha256 TEXT;
+          CREATE TABLE state_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL);
           INSERT INTO state_identity VALUES(1,lower(hex(randomblob(16))))`)
       }).immediate()
     }
@@ -163,11 +166,12 @@ export class LaneStore extends RowQueries {
           this.db.query('UPDATE meta SET projection_version=?,projection_cursor=0').run(projectionVersion)
           return true
         }
-        const current = this.db.query('SELECT 1 FROM archived WHERE n=? AND block=?')
+        const current = this.db.query<Pick<Row,'n'|'rec'|'id'>,[number,number]>('SELECT n,rec,id FROM archived WHERE n=? AND block=?')
         for (const entry of readBlock(this.db,block)) {
           if ('row' in entry) {
             const n = entry.ordinal ?? entry.row.n
-            if (current.get(n,block.block)) this.project(entry.row,true,n)
+            const hit = current.get(n,block.block)
+            if (hit) { checkRow(this.db,hit,entry); this.project(entry.row,true,n) }
           }
         }
         cursor = -block.block-1
@@ -352,11 +356,6 @@ function migration(db: Database, path: string) {
 
 // The catalog goes away with a deleted database. Keep a separate sentinel
 // even when the operator moves the retained JSONL to backup storage.
-export function databaseId(db:Database) {
-  const id = db.query<{uuid:string},[]>('SELECT uuid FROM state_identity WHERE singleton=1').get()?.uuid
-  if (!id || !/^[a-f0-9]{32}$/.test(id)) throw Error('invalid state.db identity')
-  return id
-}
 function syncDir(dir:string) {
   const fd = openSync(dir,'r')
   try { fsyncSync(fd) } finally { closeSync(fd) }
@@ -433,6 +432,13 @@ function checkArchive(db: Database) {
     const path = archivePath(db,month)
     if (end && (!existsSync(path) || statSync(path).size < end))
       throw Error('missing or truncated state archive for '+month)
+    let offset = 0
+    for (const b of db.query<Block,[string]>('SELECT * FROM blocks WHERE month=? ORDER BY start').iterate(month)) {
+      if (b.start !== offset) throw Error('non-contiguous state archive for '+month)
+      verifiedBlock(db,b)
+      offset += b.bytes
+    }
+    if (offset !== end) throw Error('incomplete state archive catalog for '+month)
   }
 }
 

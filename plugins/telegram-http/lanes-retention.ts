@@ -1,11 +1,10 @@
 import type { Database } from 'bun:sqlite'
 import { closeSync, existsSync, fsyncSync, fstatSync, ftruncateSync, mkdirSync, openSync, writeFileSync } from 'node:fs'
-import { gzipSync } from 'node:zlib'
 import { dirname } from 'node:path'
 import { headers, messageRefs, openState, databasePath, type Change } from './lanes-store.ts'
 
 import { decode } from './lanes-queries.ts'
-import { archivePath, readBlock, type Block, type Entry } from './lanes-gzip.ts'
+import { archivePath, encodeBlock, readBlock, verifiedBlock, type Block, type Entry } from './lanes-gzip.ts'
 type Transition = { seq: number; ts: string; rec: string; id: string; state: string; fields: string }
 type Filter = { record?: [string,string]; registration?: boolean; gen?: string; message?: string; at?: string; reverse?: boolean }
 
@@ -23,8 +22,13 @@ function append(db: Database, month: string, entries: Entry[]) {
   const file = archivePath(db,month)
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   const start = db.query<{ end:number },[string]>('SELECT end FROM archive_files WHERE month=?').get(month)!.end
-  const data = gzipSync(entries.map(e => JSON.stringify(e)+'\n').join(''))
-  if (start && !existsSync(file)) throw Error('missing archive')
+  const {data,sha256} = encodeBlock(db,month,entries)
+  if (start) {
+    if (!existsSync(file)) throw Error('missing archive')
+    const last = db.query<Block,[string]>('SELECT * FROM blocks WHERE month=? ORDER BY start DESC LIMIT 1').get(month)
+    if (!last || last.start+last.bytes!==start) throw Error('invalid archive boundary')
+    verifiedBlock(db,last)
+  }
   const fd = openSync(file, 'a+', 0o600)
   try {
     const size = fstatSync(fd).size
@@ -41,8 +45,8 @@ function append(db: Database, month: string, entries: Entry[]) {
   }
   db.query('UPDATE archive_files SET end=? WHERE month=?').run(start + data.length, month)
   const seqs = entries.flatMap(e => 'seq' in e ? [e.seq] : [])
-  const block = db.query('INSERT INTO blocks(month,start,bytes,first_seq,last_seq) VALUES(?,?,?,?,?)')
-    .run(month,start,data.length,seqs[0] ?? null,seqs.at(-1) ?? null).lastInsertRowid
+  const block = db.query('INSERT INTO blocks(month,start,bytes,first_seq,last_seq,sha256) VALUES(?,?,?,?,?,?)')
+    .run(month,start,data.length,seqs[0] ?? null,seqs.at(-1) ?? null,sha256).lastInsertRowid
   for (const entry of entries) {
     if ('row' in entry) {
       db.query(`INSERT INTO archived SELECT ${headers},? FROM rows WHERE n=?`).run(block,entry.ordinal ?? entry.row.n)
