@@ -419,6 +419,13 @@ export function stopLanes(): Promise<void> {
   LANES_ON = false
   cancelTimers()
   const owner = journal
+  // Stopping the scheduler does not stop a spawned process. Its exit handler
+  // owns the local cleanup, even if the Journal can no longer accept writes.
+  for (const {child} of running.values()) {
+    if (child.exitCode == null && child.signalCode == null) {
+      try { child.kill('SIGKILL') } catch {} // the independent deadline stays armed
+    }
+  }
   return stopping = (main?.stop() ?? Promise.resolve()).then(async () => {
     while (pendingWork.size) await Promise.allSettled([...pendingWork])
     if (owner === journal) {
@@ -6702,7 +6709,6 @@ function startRun(it: QItem, acquired = false): void {
     followup: !!it.ev.followup, followupId: it.ev.followup,
     fanout: lane.kind === 'synthesis' ? undefined : it.ev.fanout, synthesis: lane.kind === 'synthesis' ? it.ev.fanout : undefined,
     ...(it.ev.decided ? { decision: it.ev.decided } : {}) }                 // WO-127: a run of the main's decision
-  runTokens.set(token, tok)
   const mcpCfg = join(LANES_DIR, 'run', `${runId}.mcp.json`)
   writeJsonAtomic(mcpCfg, { mcpServers: { lane: { type: 'http', url: `http://127.0.0.1:${D.httpPort}/lane-mcp`, headers: { Authorization: `Bearer ${token}` } } } })
   ensureMemoryIndex()                                                    // 002l (S0 item 1): the index exists before any lane starts
@@ -6728,39 +6734,25 @@ function startRun(it: QItem, acquired = false): void {
   it.state = 'leased'; it.attempts += 1; it.run = runId; it.not_before = undefined
   runRec(it, 'leased', { run: runId })
   const child = spawn(CLAUDE_BIN, args, { cwd: D.workspaceDir, env: { ...laneEnv(lane), LANE_RUN_TOKEN: token, LANES_HTTP_PORT: String(D.httpPort) }, stdio: ['ignore', 'pipe', 'pipe'] })
+  runTokens.set(token, tok)
   const lockSid = sess.includes('--fork-session') ? '' : sess.includes('--resume') ? sess[sess.indexOf('--resume') + 1] : lane.session_id   // 002l (S0 item 2)
-  if (lockSid && child.pid) { try { mkdirSync(join(LANES_DIR, 'run', 'sid'), { recursive: true }); writeFileSync(sidLock(lockSid), String(child.pid)) } catch {} }
+  const lockFile = lockSid && sidLock(lockSid)
+  if (lockFile && child.pid) { try { mkdirSync(join(LANES_DIR, 'run', 'sid'), { recursive: true }); writeFileSync(lockFile, String(child.pid)) } catch {} }
   it.pid = child.pid
-  runRec(it, 'running', { run: runId, pid: child.pid ?? null, budget: budgetOf(lane.thread) })
+  const started = Date.now()
   let timedOut = false, errTail = ''                                   // 002m (G06)
   const owner = journal
   const limit = setTimeout(() => {
+    try { child.kill('SIGKILL') } catch {}
     if (!liveOwner(owner)) return
     timedOut = true
     D.log('warn', `lanes: ${runId} still running after ${Math.round(LANE_MAX_RUN_MS / 1000)}s — stopping it (attempt ${it.attempts} of ${MAX_ATTEMPTS})`)
     appendJsonl('lanes.jsonl', { lane: lane.id, kind: 'timeout', run: runId, event: it.ev.id, after_s: Math.round(LANE_MAX_RUN_MS / 1000) })
     logos('lane.timeout', { lane: lane.id, run: runId, event: it.ev.id, after_s: Math.round(LANE_MAX_RUN_MS / 1000), attempt: it.attempts })
-    try { child.kill('SIGKILL') } catch {}
   }, LANE_MAX_RUN_MS)
   const openTools: OpenTools = new Map()                                // WO-177 六: what the run is doing now (runningLanes: the observation's doing)
-  if (refs.length) for (const ev of runEvents(it)) {
-    itemReceiver?.bind(ev.onsen_items, lane.id, runId, undefined, ev.synthetic ?? ev.text)
-  }
-  if (child.pid) for (const ev of [it.ev, ...(it.extra ?? [])]) {
-    D.peerDelivery?.(lane.id, ev.meta, ev.onsen_items)
-    confirmMailRead(ev.id, ev.mail_call, lane.id)
-  }
   const liveRun = { child, evId: it.ev.id, runId, tok, at: nowIso(), tools: openTools, progressAt: Date.now() }
   running.set(lane.id, liveRun)
-  lane.status = 'running'; lane.last = nowIso(); saveState()
-  const started = Date.now()
-  appendJsonl('lanes.jsonl', { lane: lane.id, kind: 'spawn', run: runId, event: it.ev.id, session_id: lane.session_id,
-    transcript: lane.transcript, pid: child.pid, resume, fork_from: lane.kind === 'fork' && lane.runs === 0 ? lane.fork_from : null, attempt: it.attempts,
-    model: lm.model, model_from: lm.source, ...(cardUpdate.length ? { card_update: lane.card_hash } : {}),
-    ...(chat ? { main_chat: chat.from, main_chat_n: chat.n, ...(chat.known ? { main_chat_known: chat.known } : {}) } : {}) })
-  logos('lane.spawn', { lane: lane.id, run: runId, event: it.ev.id, session_id: lane.session_id, transcript: lane.transcript, pid: child.pid, resume, attempt: it.attempts, model: lm.model })
-  D.log('info', `lanes: spawn ${runId} pid=${child.pid} ${resume ? 'resume' : 'new'} session=${lane.session_id} event=${it.ev.id} model=${lm.model} (${lm.source})`)
-
   const usage = new Map<string, { in: number; out: number; fresh: number }>()
   const tools: RunStep[] = []                                           // 002q (G06): every call of the run with its result (the attempt's record)
   let result = '', sessionSeen = '', buf = ''
@@ -6866,31 +6858,53 @@ function startRun(it: QItem, acquired = false): void {
     }
   })
   child.stderr!.on('data', (c: Buffer) => { if (!liveOwner(owner)) return; errTail = (errTail + c.toString('utf8')).slice(-600); try { appendFileSync(join(LANES_DIR, 'run', `${lane.id}.err.log`), c) } catch {} })
-  // WO-129 (item 4): a line to Joey this run held for its receipt goes before the run's end is decided (it meets its obligation); then the exit as before
-  child.on('exit', (code, signal) => {
-    clearTimeout(limit)
-    if (!liveOwner(owner)) return
-    if (tok.heldLine) background(flushHeld(tok,lane).finally(()=>{ if (liveOwner(owner)) onExit(code,signal) }))
-    else onExit(code,signal)
-  })
-  const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
-    clearTimeout(limit)
-    exited = true
-    // 002y (X-2, G05): a restart this run sent whose result never came back is settled now, 結果不明 (the record of it was written at the send)
-    for (const r of restarts.values()) if (!r.settled) {
-      r.settled = true
-      restartLedger(lane, it.ev.id, runId, r, 'unknown', timedOut ? `這一趟超過 ${Math.round(LANE_MAX_RUN_MS / 1000)} 秒被 daemon 停下（${signal ?? 'SIGKILL'}）`
-        : budgetStop ? `這一趟到了 token 預算被中止（${signal ?? 'SIGTERM'}）` : signal ? `這一趟的行程被訊號 ${signal} 結束` : `這一趟的行程以 exit ${code} 結束`)
+  const cleaned = Promise.withResolvers<void>()
+  trackWork(cleaned.promise)
+  const cleanup = () => {
+    if (lockFile) { try { if (readFileSync(lockFile, 'utf8').trim() === String(child.pid)) rmSync(lockFile) } catch {} }
+    if (running.get(lane.id) === liveRun) {
+      running.delete(lane.id)
+      if (!liveOwner(owner)) {
+        if (queue.get(it.ev.id) === it) queue.delete(it.ev.id)
+        if (lane.status === 'running') lane.status = 'idle'
+      }
+      if (owner === journal) { try { rmSync(mcpCfg) } catch {} }
     }
-    syncSteer(lane.id)                                                // 002k (E18): what the hook handed over is recorded while the run's entry still stands
-    if (lockSid) { try { if (readFileSync(sidLock(lockSid), 'utf8').trim() === String(child.pid)) rmSync(sidLock(lockSid)) } catch {} }   // 002l (S0 item 2)
-    running.delete(lane.id)
     runTokens.delete(token)
     for (const [sid, session] of laneTransports) if (session.token === token) {
       laneTransports.delete(sid)
       void session.transport.close().catch(() => {})
     }
-    try { rmSync(mcpCfg) } catch {}
+    cleaned.resolve()
+  }
+  const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (exited) return
+    exited = true
+    clearTimeout(limit)
+    // WO-129: a line held for a receipt goes before deciding the run's end.
+    if (liveOwner(owner) && tok.heldLine) background(flushHeld(tok,lane).finally(()=>onExit(code,signal)))
+    else {
+      try { onExit(code,signal) }
+      catch (e) { if (!owner.failed) throw e }
+    }
+  }
+  child.once('exit', finish)
+  child.on('error', e => {
+    if (!child.pid) finish(null,null) // spawn failure may have no exit event
+    else if (liveOwner(owner)) D.log('warn', `lanes: ${runId}: ${e}`)
+  })
+  const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+    if (!liveOwner(owner)) return cleanup()
+    try {
+      // 002y (X-2, G05): a restart this run sent whose result never came back is settled now, 結果不明 (the record of it was written at the send)
+      for (const r of restarts.values()) if (!r.settled) {
+        r.settled = true
+        restartLedger(lane, it.ev.id, runId, r, 'unknown', timedOut ? `這一趟超過 ${Math.round(LANE_MAX_RUN_MS / 1000)} 秒被 daemon 停下（${signal ?? 'SIGKILL'}）`
+          : budgetStop ? `這一趟到了 token 預算被中止（${signal ?? 'SIGTERM'}）` : signal ? `這一趟的行程被訊號 ${signal} 結束` : `這一趟的行程以 exit ${code} 結束`)
+      }
+      syncSteer(lane.id)                                                // 002k (E18): what the hook handed over is recorded while the run's entry still stands
+    } finally { cleanup() }
+    if (!liveOwner(owner)) return
     const steerLeft = settleSteering(lane)                            // 002k (E18): what it did not hand over is queued below, after the run's own bookkeeping
     settleUsage()                                                     // 002m (L6CEH1): the final numbers of every call of the run
     let tin = 0, tout = 0, tfresh = 0
@@ -7028,6 +7042,23 @@ function startRun(it: QItem, acquired = false): void {
     saveState()
     pump()
   }
+
+  // Install the exit handler before even the first post-spawn write can fail.
+  runRec(it, 'running', { run: runId, pid: child.pid ?? null, budget: budgetOf(lane.thread) })
+  if (refs.length) for (const ev of runEvents(it)) {
+    itemReceiver?.bind(ev.onsen_items, lane.id, runId, undefined, ev.synthetic ?? ev.text)
+  }
+  if (child.pid) for (const ev of [it.ev, ...(it.extra ?? [])]) {
+    D.peerDelivery?.(lane.id, ev.meta, ev.onsen_items)
+    confirmMailRead(ev.id, ev.mail_call, lane.id)
+  }
+  lane.status = 'running'; lane.last = nowIso(); saveState()
+  appendJsonl('lanes.jsonl', { lane: lane.id, kind: 'spawn', run: runId, event: it.ev.id, session_id: lane.session_id,
+    transcript: lane.transcript, pid: child.pid, resume, fork_from: lane.kind === 'fork' && lane.runs === 0 ? lane.fork_from : null, attempt: it.attempts,
+    model: lm.model, model_from: lm.source, ...(cardUpdate.length ? { card_update: lane.card_hash } : {}),
+    ...(chat ? { main_chat: chat.from, main_chat_n: chat.n, ...(chat.known ? { main_chat_known: chat.known } : {}) } : {}) })
+  logos('lane.spawn', { lane: lane.id, run: runId, event: it.ev.id, session_id: lane.session_id, transcript: lane.transcript, pid: child.pid, resume, attempt: it.attempts, model: lm.model })
+  D.log('info', `lanes: spawn ${runId} pid=${child.pid} ${resume ? 'resume' : 'new'} session=${lane.session_id} event=${it.ev.id} model=${lm.model} (${lm.source})`)
 }
 
 // 002k (E4, 002j group E): a lane's answer to Joey's quote reply was not sent as a reply to it. When the run was started by a Joey message (a

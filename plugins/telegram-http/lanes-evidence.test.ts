@@ -997,3 +997,14 @@ test('review6 8 main outbound mail-17 reaches message through the live indexed l
     expect(await tool.call({id:'mail-17'})).toEndWith('full body')
   } finally { await L.stopLanes() }
 })
+
+for (const mode of ['stop','disk','deadline']) test.skipIf(mode==='disk' && process.platform!=='linux')(
+  'review7 2 worker cleanup on '+mode, () => {
+    const {root} = fixture()
+    const child = Bun.spawnSync([process.execPath,'--no-env-file',join(import.meta.dir,'test-fixtures/lanes-worker-stop.ts'),root,mode])
+    expect(child.success,child.stderr.toString()+' '+child.signalCode).toBe(true)
+    expect(JSON.parse(child.stdout.toString())).toEqual({
+      afterStop:{alive:false,running:0,drained:true}, alive:false, running:0, busy:false,
+      sid:false, config:false, registered:false, kills:mode==='deadline'?2:1, alerts:mode==='disk'?1:0
+    })
+  })
