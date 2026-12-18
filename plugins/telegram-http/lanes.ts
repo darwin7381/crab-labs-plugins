@@ -321,7 +321,12 @@ function appendJsonl(name: `${typeof journalNames[number]}.jsonl`, rec: Record<s
   try { history().sync(name.slice(0, -'.jsonl'.length) as typeof journalNames[number]) }
   catch (e) { D?.log('warn', `lanes: index sync for ${name} failed: ${e}`) }
 }
-const history = () => laneHistory(LANES_DIR, readerStatePath(D.stateDir ?? LANES_DIR, D.workspaceDir, D.role !== 'tg'), D.role !== 'tg')
+function history() {
+  if (D.role !== 'tg') return laneHistory(LANES_DIR, readerStatePath(D.stateDir ?? LANES_DIR,D.workspaceDir,true),true)
+  // A late tool call must never replace the failed writer after drain.
+  if (stopping || !journal || journal.failed) throw Error('lane history writer unavailable')
+  return laneHistory(LANES_DIR,journal.path)
+}
 /** PL6: the ONE writer of a route record: routing.jsonl and its Logos mirror (lane.route) get the same row. `thread` is the owner's thread (the
  *  conversation the event belongs to after routing); `peer_thread` is the thread the sender supplied. */
 function routeRow(r: Record<string, unknown> & { event: string; rule: string }, ev?: InEvent, d?: InboundDecision): void {
@@ -1175,6 +1180,7 @@ function* statusJson(): Generator<string> {
 }
 
 function archiveOldLanes(): void {
+  if (stopping || journal.failed) return
   const setting = Number(process.env.LANES_ARCHIVE_DAYS ?? 7)
   const cutoff = Date.now() - (Number.isFinite(setting) && setting >= 0 ? setting : 7) * 86400_000
   const busy = new Set([...queue.values()].filter(it => it.state !== 'done').map(it => it.lane))

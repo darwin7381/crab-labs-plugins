@@ -133,7 +133,7 @@ export class Journal {
   }
 
   static peerTurn(path: string, at: string, ref: string, _indexDir = dirname(path)): Journal {
-    const past = new Journal(path)
+    const past = new Journal(path,Date.now,true)
     peerHistory(path, at, String(ref ?? '').trim(), row => {
       past.active[row.rec as Table].set(row.id,row)
       if (row.rec === 'main') past.lastMain = row
