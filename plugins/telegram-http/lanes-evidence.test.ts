@@ -499,3 +499,26 @@ test('review3 12 rebuild historical evidence on upgrade, merge hot deltas and nu
     expect(read(2).lastMain?.peer_claims).toEqual([claim])
   } finally { j.close() }
 })
+
+test('review3 9 stream open commitments and resume from local ledger after a late index failure', () => {
+  const {root,file}=fixture()
+  writeFileSync(join(root,'ledger.jsonl'),['a','b'].map(id=>line({ts:at(1),lane:'main',kind:'commitment',text:'task',
+    refs:{from:'main-tool',id,who:'me',what:'task'}})).join(''))
+  new LaneHistory(root).sync('ledger').close()
+  let failed=false
+  const original=LaneHistory.prototype.openPromises
+  LaneHistory.prototype.openPromises=function*() {
+    for (const row of original.call(this)) {
+      yield row
+      failed=true
+      throw Error('index failed')
+    }
+  }
+  try {
+    const records=readLedger(root,file)
+    expect(records.next().value?.refs.id).toBe('b')
+    expect(failed).toBe(false)
+    expect([...records].map(r=>r.refs.id)).toEqual(['a'])
+    expect(failed).toBe(true)
+  } finally { LaneHistory.prototype.openPromises=original }
+})

@@ -300,15 +300,26 @@ if (import.meta.main) {
 // In that case only the independent ledger files exist. Never initialize a
 // database here, as that would shadow a pending state migration.
 export function* readLedger(dir: string, path: string | undefined, id?: string, handoff = false): Generator<LedgerRec> {
-  // Finish a filtered read before yielding. A late SQLite error must
-  // neither hide the local ledger nor duplicate a partially read handoff.
+  // Watch only needs five bodies. Stream open commitments, retaining
+  // just their IDs to avoid duplicates on a late index failure. Buffer
+  // targeted matches for a single message or handoff until the read ends.
+  const seen = new Set<string>()
   let indexed: LedgerRec[] | undefined
   if (path) try {
     if (stat(path)) {
       const history = new LaneHistory(dir,path,true)
       try {
         history.beginRead()
-        if (history.hasLedger()) indexed = Array.from(id === undefined ? history.openPromises() : history.messages(id,handoff))
+        if (history.hasLedger()) {
+          if (id === undefined) {
+            for (const row of history.openPromises()) {
+              seen.add(row.refs.id)
+              yield row
+            }
+            return
+          }
+          indexed = Array.from(history.messages(id,handoff))
+        }
       } finally { history.close() }
     }
   } catch { /* unavailable index, fold the independent ledger below */ }
@@ -324,7 +335,7 @@ export function* readLedger(dir: string, path: string | undefined, id?: string, 
           if (handoff ? r.kind === 'escalation' && r.refs?.handoff === id :
             r.kind === 'action' && String(r.refs?.btcc_msg_id).replace(/^mesh-/,'') === id) hits.push(r)
         } else if (r.lane === 'main') {
-          if (r.kind === 'commitment' && r.refs?.from === 'main-tool') promises.set(r.refs.id,r)
+          if (r.kind === 'commitment' && r.refs?.from === 'main-tool' && !seen.has(r.refs.id)) promises.set(r.refs.id,r)
           if (r.kind === 'action') promises.delete(r.refs?.commitment_done)
         }
       }
