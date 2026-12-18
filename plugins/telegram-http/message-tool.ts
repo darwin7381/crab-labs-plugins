@@ -184,9 +184,8 @@ export class MessageTool {
       if (ref.line && hits.get(ref.line) || hits.size === 2) break
       if (r.kind !== 'action' || r.refs?.delivered === false || reference(r.refs?.btcc_msg_id)?.number !== ref.number) continue
       const m = /^(send_to_agent\((?:mail|call)\)|mailbox_reply|reply_agent\((?:mail|call)\)) → ([^：（\s]+)(?:（hop \d+）)?：([\s\S]*)$/.exec(r.text)
-      if (m && m[3]!.length < (m[1]!.startsWith('reply_agent') ? 200 : 300)) {
-        add({ number: r.refs.btcc_msg_id, line: r.refs.line, from: this.agent, to: m[2], at: r.ts, text: m[3] })
-      }
+      if (m) add({ number: r.refs.btcc_msg_id, line: r.refs.line, from: this.agent, to: m[2], at: r.ts, text: m[3] },
+        m[3]!.length >= (m[1]!.startsWith('reply_agent') ? 200 : 300))
     }
     return hits
   }
