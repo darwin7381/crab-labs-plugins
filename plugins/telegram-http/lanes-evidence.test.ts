@@ -1070,11 +1070,13 @@ async function outboundRouter(root:string) {
   process.env.GENESIS_LANES = '1'
   process.env.LANES_DIR = root
   const L = await import('./lanes.ts?drain-'+Math.random()) as typeof import('./lanes.ts')
-  L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,httpPort:0,log:quiet,authOk:()=>true})
+  const errors:string[] = []
+  L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,httpPort:0,
+    log:(level,msg)=>{if (level==='error') errors.push(msg)},authOk:()=>true})
   const http = await listenLanes(L)
-  const body = (msgId:number)=>JSON.stringify({msgId,to:'peer',text:'question',callId:'call-'+msgId})
-  const post = async (id:number)=>(await fetch('http://127.0.0.1:'+http.port+'/lanes/outbound',{method:'POST',body:body(id)})).status
-  return {...http,post,body}
+  const body = (msgId:number,extra={})=>JSON.stringify({msgId,to:'peer',text:'question',callId:'call-'+msgId,...extra})
+  const post = async (id:number,extra={})=>(await fetch('http://127.0.0.1:'+http.port+'/lanes/outbound',{method:'POST',body:body(id,extra)})).status
+  return {...http,post,body,errors}
 }
 
 test('review7 3 drain an accepted split outbound before close and reject new requests', async()=>{
@@ -1109,11 +1111,34 @@ test('review7 3 drain an accepted split outbound before close and reject new req
   } finally { socket.destroy(); await close() }
 })
 
-for (const failed of ['ledger','snapshot']) test('review7 3 reject outbound on failed '+failed+' write',async()=>{
+for (const line of ['call','mail']) test('review8 3 ledger failure still settles a delivered '+line+' and saves its route',async()=>{
+  const {root} = fixture(), ledger = join(root,'ledger.jsonl')
+  const {L,post,close,errors} = await outboundRouter(root)
+  const key = line==='mail'?'mail-118':'118'
+  let status:number
+  try {
+    expect(await post(117,{text:''})).toBe(200)
+    L.__events().open('e',{class:'peer',owner:'main',obligations:[{kind:'peer',level:'answer',
+      to:'peer',req:'18',due_at:Date.now()+60_000}]})
+    mkdirSync(ledger)
+    status = await post(118,{line,thread:'t',reply_to:18,delivered:true,text:'問題已經處理好了。'})
+    expect(errors.some(m=>m.includes('append ledger.jsonl failed'))).toBe(true)
+    expect(L.__journal().failed).toBeFalsy()
+  } finally { await close(); rmSync(ledger,{recursive:true,force:true}) }
+  const next = await outboundRouter(root)
+  try {
+    const E = next.L.__events()
+    expect({status,peer:next.L.__lanesState().outbound[key]?.peer,
+      state:E.get('e')?.obligations[0].state,due:E.due(Date.now()+120_000).length})
+      .toEqual({status:200,peer:'peer',state:'met',due:0})
+  } finally { await next.close() }
+})
+
+test('review7 3 reject outbound on failed snapshot write',async()=>{
   const {root} = fixture()
   const {post,close} = await outboundRouter(root)
   try {
-    mkdirSync(join(root, failed==='ledger'?'ledger.jsonl':'state.json.'+process.pid+'.tmp'))
+    mkdirSync(join(root,'state.json.'+process.pid+'.tmp'))
     expect(await post(17)).toBeGreaterThanOrEqual(500)
   } finally { await close() }
 })

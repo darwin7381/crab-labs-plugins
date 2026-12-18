@@ -324,7 +324,6 @@ function appendJsonl(name: `${typeof journalNames[number]}.jsonl`, rec: Record<s
     appendFileSync(path, text, { mode: 0o600 })
   } catch (e) {
     D?.log('error', `lanes: append ${name} failed: ${e}`)
-    if (admitted) throw e
     return
   }
   if (stopping) return // startup will index the appended tail
