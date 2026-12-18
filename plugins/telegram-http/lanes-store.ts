@@ -124,7 +124,10 @@ function connectState(path: string, readonly: boolean) {
   // SQLite resolves symlinks. Opening an alias of a disposable file under
   // the official name would bypass its lease and select different sidecars.
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    const st = lstatSync(path+suffix,{throwIfNoEntry:false})
+    let st = lstatSync(path+suffix,{throwIfNoEntry:false})
+    // The last WAL reader can unlink a sidecar during lstat. A zero-link
+    // inode is already gone. Validate the current name, including hard links.
+    if (suffix && st?.isFile() && st.nlink === 0) st = lstatSync(path+suffix,{throwIfNoEntry:false})
     if (st && (!st.isFile() || (suffix && st.nlink !== 1))) throw Error('unsafe state.db file or sidecar')
   }
   const fresh = !readonly && !existsSync(path)
@@ -148,7 +151,9 @@ function connectState(path: string, readonly: boolean) {
       if (rc !== 0) throw Error('SQLite PERSIST_WAL failed with code '+rc)
     }
     if (readonly) db.exec('PRAGMA query_only=ON')
-    db.exec('PRAGMA busy_timeout=0; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON')
+    // Readers participate in WAL initialization and recovery too. Wait
+    // inside SQLite before classifying a persistent BUSY as a conflict.
+    db.exec('PRAGMA busy_timeout=2000; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON')
     const version = () => (db.query('PRAGMA user_version').get() as any).user_version
     // Never bootstrap a pre-existing SQLite file, even after VACUUM.
     if (!fresh && !version()) {

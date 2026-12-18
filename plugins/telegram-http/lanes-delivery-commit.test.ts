@@ -252,7 +252,8 @@ for (const kind of ['handoff','task','resume','resume-reject']) test('review5 '+
   expect(alerts).toHaveLength(1)
   expect(alerts[0]).toContain(reject?'reject':'external writer')
   expect(main.handoffWakes().hour).toBe(0)
-  expect(elapsed).toBeLessThan(1000)
+  if (!reject) expect(elapsed).toBeGreaterThanOrEqual(1900)
+  expect(elapsed).toBeLessThan(reject ? 1000 : 3500)
 },30000)
 
 test('review5 6 a rejected prompt receipt freezes even an offer already in flight', async () => {
