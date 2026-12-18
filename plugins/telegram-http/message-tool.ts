@@ -143,15 +143,20 @@ export class MessageTool {
     return first ? { number: id, line: 'handoff', from: String(first.lane), to: this.agent, at: String(first.ts ?? ''), text: bodies.reverse().join('\n\n') } : null
   }
 
-  private local(ref: Ref): Message[] {
-    if (ref.line === 'handoff') { const m = this.handoff(ref.number); return m ? [m] : [] }
-    const hits = new Map<Line, Message>()
-    const add = (row: any) => {
+  private local(ref: Ref) {
+    // A preview identifies its line but cannot supply the full text.
+    const hits = new Map<Line, Message | undefined>()
+    if (ref.line === 'handoff') {
+      const m = this.handoff(ref.number)
+      if (m) hits.set(m.line, m)
+      return hits
+    }
+    const add = (row: any, preview = false) => {
       const m = fullResponse(row, ref)
-      if (m && (m.from === this.agent || m.to === this.agent) && !hits.has(m.line)) hits.set(m.line, m)
+      if (m && (m.from === this.agent || m.to === this.agent) && !hits.get(m.line)) hits.set(m.line, preview ? undefined : m)
     }
     for (const line of ref.line ? [ref.line] : ['call', 'mail'] as const) add(readJson(this.file(line, ref.number)))
-    if (ref.line && hits.size || hits.size === 2) return [...hits.values()]
+    if (ref.line && hits.size || hits.size === 2) return hits
     const pending = readJson(join(this.inboxDir, 'onsen-inbox.json'))?.pending
     for (const it of Array.isArray(pending) ? pending : []) {
       if (it?.unverified || !['peer_call', 'peer_mail'].includes(it?.kind)) continue
@@ -160,30 +165,30 @@ export class MessageTool {
         line: it.kind, from: it.sender, to: this.agent, at: p?.sent_at ?? it.at, sender_tz: p?.sender_tz, text: it.kind === 'peer_mail' && typeof p?.body === 'string' ? p.body : p?.text })
     }
     // Pre-upgrade run records carry the event before display formatting. M1 also keeps the peer notification.
-    if (ref.line && hits.size || hits.size === 2) return [...hits.values()]
+    if (ref.line && hits.size || hits.size === 2) return hits
     for (const r of this.stateRows(ref.number)) {
-      if (ref.line && hits.has(ref.line)) break
+      if (ref.line && hits.get(ref.line) || hits.size === 2) break
       if (r.rec === 'run' && r.ev) {
         for (const e of [r.ev, ...(Array.isArray(r.extra) ? r.extra : []), ...(Array.isArray(r.steered) ? r.steered : [])]) {
-          if (e?.source !== 'mesh' || e.synthetic || e.local_msg_id || typeof e.text !== 'string' || e.text.length === 4000) continue
-          add({ number: e.btcc_msg_id ?? e.id, line: e.line ?? 'call', from: e.from, to: this.agent, at: e.meta?.ts ?? r.ts, text: e.text })
+          if (e?.source !== 'mesh' || e.synthetic || e.local_msg_id || typeof e.text !== 'string') continue
+          add({ number: e.btcc_msg_id ?? e.id, line: e.line ?? 'call', from: e.from, to: this.agent, at: e.meta?.ts ?? r.ts, text: e.text }, e.text.length === 4000)
         }
       } else if (r.rec === 'msg' && r.kind === 'peer') {
         const p = r.notif?.params, meta = p?.meta
-        if (meta?.via === 'local-inject' && typeof p.content === 'string' && p.content.length < 4000)
-          add({ number: meta.btcc_msg_id, line: meta.line ?? 'call', from: meta.user, to: this.agent, at: meta.ts ?? r.ts, text: p.content })
+        if (meta?.via === 'local-inject' && typeof p.content === 'string')
+          add({ number: meta.btcc_msg_id, line: meta.line ?? 'call', from: meta.user, to: this.agent, at: meta.ts ?? r.ts, text: p.content }, p.content.length >= 4000)
       }
     }
     // The exact id of a send lives in refs. An old preview at the writer's cap is never passed off as a complete message.
     for (const r of this.ledgerRows(ref.number)) {
-      if (ref.line && hits.has(ref.line)) break
+      if (ref.line && hits.get(ref.line) || hits.size === 2) break
       if (r.kind !== 'action' || r.refs?.delivered === false || reference(r.refs?.btcc_msg_id)?.number !== ref.number) continue
       const m = /^(send_to_agent\((?:mail|call)\)|mailbox_reply|reply_agent\((?:mail|call)\)) → ([^：（\s]+)(?:（hop \d+）)?：([\s\S]*)$/.exec(r.text)
       if (m && m[3]!.length < (m[1]!.startsWith('reply_agent') ? 200 : 300)) {
         add({ number: r.refs.btcc_msg_id, line: r.refs.line, from: this.agent, to: m[2], at: r.ts, text: m[3] })
       }
     }
-    return [...hits.values()]
+    return hits
   }
 
   private async display(m: Message, part: number, id: unknown): Promise<string> {
@@ -197,8 +202,9 @@ export class MessageTool {
     if (!ref) return '請提供完整的訊息編號，例如 mesh 37042、#206874 或交接編號。'
     if (typeof part !== 'number' || !Number.isSafeInteger(part) || part < 1) return 'part 要填從 1 開始的整數。'
     const hits = this.local(ref)
-    if (hits.length === 1) return this.display(hits[0]!, part, args.id)
-    if (hits.length > 1) return `通話和信件都有編號 ${ref.number}，請指定 mesh ${ref.number} 或 mail-${ref.number}。`
+    if (hits.size > 1) return `通話和信件都有編號 ${ref.number}，請指定 mesh ${ref.number} 或 mail-${ref.number}。`
+    const [known, hit] = hits.entries().next().value ?? []
+    if (hit) return this.display(hit, part, args.id)
     const missing = `查無訊息 ${String(args.id)}。`
     if (ref.line === 'handoff') return missing
     let r: Answer
@@ -212,7 +218,7 @@ export class MessageTool {
     }
     if (r.status !== 200) return `Onsen 暫時無法提供訊息全文（HTTP ${r.status}）。`
     const data = r.json?.data ?? r.json
-    const m = fullResponse(data?.message ?? data, ref)
+    const m = fullResponse(data?.message ?? data, { ...ref, line: known ?? ref.line })
     return m ? this.display(m, part, args.id) : missing
   }
 }
