@@ -1,7 +1,7 @@
 // Public lanes API. The store commits before publishing changes to live callers.
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { onArchiveFailure } from './lanes-gzip.ts'
+import { onStateFailure } from './lanes-sqlite.ts'
 import { peerHistory } from './peer-history.ts'
 import { automaticImport, databasePath, finishImport, LaneStore, projectionVersion, recoverPublication, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
@@ -16,8 +16,9 @@ export class Journal {
   private store?: LaneStore
   private fault?:Error
   private unsubscribe?:()=>void
-  onArchiveError(handler:(error:Error)=>void) {
-    this.unsubscribe = onArchiveFailure(this.open().db,error=>{
+  get failed() { return !!this.fault }
+  onStateError(handler:(error:Error)=>void) {
+    this.unsubscribe = onStateFailure(this.open().db,error=>{
       if (this.fault) return
       this.fault = error
       // Finish unwinding any SQLite transaction before closing its handle.

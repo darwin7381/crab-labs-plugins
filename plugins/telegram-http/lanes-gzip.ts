@@ -2,7 +2,8 @@ import type { Database } from 'bun:sqlite'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { gzipSync, gunzipSync } from 'node:zlib'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
+import { stateFailure } from './lanes-sqlite.ts'
 import type { Row } from './lanes-state.ts'
 import type { Change } from './lanes-store.ts'
 
@@ -43,18 +44,8 @@ export function encodeBlock(db:Database, month:string, entries:Entry[]) {
   return {sha256:digest.toString('hex'),data:Buffer.concat([header,extension(db,month,digest),body])}
 }
 
-// A lookup on a separate, query-only connection can be the first place
-// the running router discovers damage. Notify only the owner of this store.
-const failures = new Map<string,(e:Error)=>void>()
-export function onArchiveFailure(db:Database, handler:(e:Error)=>void) {
-  const path = resolve(db.filename)
-  failures.set(path,handler)
-  return () => { if (failures.get(path) === handler) failures.delete(path) }
-}
 export function corrupt(db:Database, message:string):never {
-  const e = Error('state archive '+message)
-  failures.get(resolve(db.filename))?.(e)
-  throw e
+  stateFailure(db, Error('state archive '+message))
 }
 
 // No committed block yet. Only a failed first append with the matching

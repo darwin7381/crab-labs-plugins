@@ -1,5 +1,6 @@
 // Only tg advances offsets for the separate ledger, lifecycle and routing files.
 // The inbox and watch use read-only connections to the same state database.
+import { vnodeFailed } from './lanes-sqlite.ts'
 import { openState, statePath } from './lanes-store.ts'
 import { Database } from 'bun:sqlite'
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
@@ -91,6 +92,7 @@ export class LaneHistory {
     })
   }
   beginRead() { this.db.exec('BEGIN') }
+  get invalid() { return vnodeFailed(this.db) }
   close() { this.db.close() }
 
   needsBootstrap() {
@@ -266,7 +268,7 @@ export class LaneHistory {
 
 let current: LaneHistory | undefined
 export function laneHistory(dir: string, path = current?.dir === dir ? current.path : statePath(dir), reader = false): LaneHistory {
-  if (current?.dir !== dir || current.path !== path || current.reader !== reader) {
+  if (current?.dir !== dir || current.path !== path || current.reader !== reader || current.invalid) {
     current?.close()
     current = undefined
     current = new LaneHistory(dir,path,reader)

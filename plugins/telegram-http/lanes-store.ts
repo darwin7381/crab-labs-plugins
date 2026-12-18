@@ -5,6 +5,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdir
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
+import { observeState } from './lanes-sqlite.ts'
 import { snapshotLease } from './lanes-snapshot.ts'
 import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, verifyFirstAppend, type Block } from './lanes-gzip.ts'
 import { expire, history } from './lanes-retention.ts'
@@ -96,6 +97,7 @@ function connectState(path: string, readonly: boolean) {
   // shared memory file. Only the writer above may create the main file.
   const db = new Database(path, { readwrite: true, create: false })
   try {
+    if (official) observeState(db)
     // Exercise Apple's persistent WAL default on the workstation, including child importers.
     if (process.env.LANES_TEST_PERSIST_WAL === '1') {
       const rc = db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 1)

@@ -373,7 +373,7 @@ export function lanesInit(deps: LanesDeps): void {
     const ready = startLanes(deps)
     if (!ready && deps.role === 'tg') {
       const owner = journal
-      owner.onArchiveError(error=>{ if (journal===owner) failed(error) })
+      owner.onStateError(error=>{ if (journal===owner) failed(error) })
     }
     if (ready) {
       const owner = journal, enabled = LANES_ON

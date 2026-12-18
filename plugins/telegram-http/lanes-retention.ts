@@ -174,5 +174,7 @@ export function* stateChanges(file: string, filter: Filter = {}) {
   try {
     db.exec('BEGIN')
     for (const entry of history(db,filter)) yield entry.change
-  } finally { db.exec('ROLLBACK'); db.close() }
+  } finally {
+    try { if (db.inTransaction) db.exec('ROLLBACK') } finally { db.close() }
+  }
 }

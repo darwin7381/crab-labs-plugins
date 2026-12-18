@@ -74,5 +74,7 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
       apply(msg)
       apply(row('event',msg.event ?? ref))
     }
-  } finally { db.exec('ROLLBACK'); db.close() }
+  } finally {
+    try { if (db.inTransaction) db.exec('ROLLBACK') } finally { db.close() }
+  }
 }
