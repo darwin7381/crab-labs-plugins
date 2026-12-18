@@ -81,3 +81,17 @@ for (const table of ['lane','thread'] as const) test('review5 12 compact during 
     expect(ids.sort()).toEqual(rows.map(r=>table==='lane'?r.id:r.thread).sort())
   } finally { archive.close(); rmSync(dir,{recursive:true,force:true}) }
 })
+
+test('review6 10 upgrade the old peer index for bounded id pages without sorting', () => {
+  const dir = mkdtempSync(join(tmpdir(),'thread-index-'))
+  let archive = new LaneArchive(dir)
+  try {
+    archive['db'].exec('DROP INDEX IF EXISTS thread_peer_id; CREATE INDEX IF NOT EXISTS thread_peer ON thread(peer)')
+    archive.close()
+    archive = new LaneArchive(dir)
+    const plan = archive['db'].query(`EXPLAIN QUERY PLAN SELECT id,lane,peer,state,stopped,stopped_at,last,key_kind,alias_of
+      FROM thread WHERE id>? AND id<=? AND peer=? ORDER BY id LIMIT 128`).all('','z','desk')
+    expect(JSON.stringify(plan)).toContain('peer=? AND id>? AND id<?')
+    expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE')
+  } finally { archive.close(); rmSync(dir,{recursive:true,force:true}) }
+})

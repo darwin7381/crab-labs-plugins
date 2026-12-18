@@ -92,7 +92,8 @@ export class LaneArchive {
       CREATE TABLE IF NOT EXISTS thread(id TEXT PRIMARY KEY, lane TEXT, peer TEXT, state TEXT, stopped TEXT, stopped_at TEXT,
         indexed_key TEXT, start INTEGER, bytes INTEGER, last TEXT, key_kind TEXT, alias_of TEXT);
       CREATE INDEX IF NOT EXISTS thread_key ON thread(indexed_key);
-      CREATE INDEX IF NOT EXISTS thread_peer ON thread(peer);
+      CREATE INDEX IF NOT EXISTS thread_peer_id ON thread(peer,id);
+      DROP INDEX IF EXISTS thread_peer;
     `)
     this.sync()
   }
