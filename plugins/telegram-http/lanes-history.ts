@@ -234,11 +234,11 @@ export class LaneHistory {
 }
 
 let current: LaneHistory | undefined
-export function laneHistory(dir: string, path = current?.dir === dir ? current.path : statePath(dir)): LaneHistory {
-  if (current?.dir !== dir || current.path !== path) {
+export function laneHistory(dir: string, path = current?.dir === dir ? current.path : statePath(dir), reader = false): LaneHistory {
+  if (current?.dir !== dir || current.path !== path || current.reader !== reader) {
     current?.close()
     current = undefined
-    current = new LaneHistory(dir,path)
+    current = new LaneHistory(dir,path,reader)
   }
   return current
 }

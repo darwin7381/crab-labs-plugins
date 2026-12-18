@@ -21,6 +21,11 @@ export class Journal {
   mainTranscripts(pid: number, since: number) {
     return this.store?.meta().pid === pid ? this.store.sessions().filter(f => f.at >= since) : []
   }
+  handoffWakes(since: number) {
+    const times = this.store?.wakeTimes(since) ?? []
+    for (const r of this.pending('msg')) for (const t of r.handoff_wakes ?? []) if (t > since) times.push(t)
+    return times.sort((a,b) => a-b)
+  }
   resumeText(key: string) { return this.store?.resume(key) }
   expire(now?: number, days?: number, limit?: number) { return expire(this.open().db,now,days,limit) }
   /** Onsen step 3 (WO-143): read-only observers of each write (the folded row after it, and the line as written); not called by load(). Never throw into a write. */

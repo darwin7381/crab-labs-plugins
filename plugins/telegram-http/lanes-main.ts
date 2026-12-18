@@ -313,15 +313,13 @@ export function createMain(E: MainEnv) {
   // another wake. Riders, hook pulls, failed writes and enqueue decisions never increment it.
   let wakeTimes: number[] = []
   const handoffWakes = (now = Date.now()) => wakeCounts(wakeTimes, now)
-  /** boot: fold done by the caller (journal.load); pick the live gen */
+  /** boot: pick the live gen after journal.load */
   function initMain(): void {
     cur = null; registryGap = null; registryAlertOpen = null; stuck = null; offering = false; takeSince = null; hookOut.clear()
     lastEventAt.clear(); pendingEnd.clear(); outputs.clear(); calls.clear(); starts.clear(); work.clear(); openTools.clear(); seenPrompts.clear()
     // Completed handoffs also count. Keep only recent timestamps across restart.
-    wakeTimes = []
     const boot = Date.now()
-    const since = boot - 3600_000
-    for (const r of J().scan('msg', 'wakes')) for (const t of r.handoff_wakes) if (t > since) wakeTimes.push(t)
+    wakeTimes = J().handoffWakes(boot - 3600_000)
     const live = J().pending('main')
     // Recover interrupted writes before migrating old receipts, including those the previous daemon retired.
     for (const batch of items(r => r.review_ids && r.state === 'queued')) groupMembers(batch)
@@ -359,7 +357,7 @@ export function createMain(E: MainEnv) {
     const at = latestMain()?.undelivered_since
     if (at != null) stuck = { gen: cur, prompt: null, at, undelivered: true }
     armCountdown(items(r => r.countdown && r.state === 'queued').at(-1))
-    resumes.restoreLines(J(), J().scan('msg', 'items'))
+    resumes.restoreLines(J())
     restoredThrough = J().lastMessage
     seq = J().messageCount
   }

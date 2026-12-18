@@ -27,7 +27,7 @@ import { COUNTDOWN_MAX_MINUTES, COUNTDOWN_TOOL, countdownEnabled, countdownJob, 
 import { quotaTextAllowed } from './fleet-config.ts'
 import { helperSettings, launchSettings, prepareWorkspacePin } from './fleet-launch.ts'
 import { queueDetails, queueItem, queueOrigin, type ObservationQueue, type QueuePriority, type QueueSender } from './onsen-queue.ts'
-import { inViews } from './lanes-queries.ts'
+import { inViews, refusedLaneReceipt } from './lanes-queries.ts'
 import { Journal, type Row } from './lanes-state.ts'
 import { laneRetryText } from './lanes-undelivered.ts'
 import { TASK_CHECK_RULE, type OpenWorkStop } from './lanes-open-work.ts'
@@ -317,7 +317,7 @@ function appendJsonl(name: `${typeof journalNames[number]}.jsonl`, rec: Record<s
   try { history().sync(name.slice(0, -'.jsonl'.length) as typeof journalNames[number]) }
   catch (e) { D?.log('warn', `lanes: index sync for ${name} failed: ${e}`) }
 }
-const history = () => laneHistory(LANES_DIR)
+const history = () => laneHistory(LANES_DIR, join(D.stateDir ?? LANES_DIR, 'lanes', 'state.db'), D.role !== 'tg')
 /** PL6: the ONE writer of a route record: routing.jsonl and its Logos mirror (lane.route) get the same row. `thread` is the owner's thread (the
  *  conversation the event belongs to after routing); `peer_thread` is the thread the sender supplied. */
 function routeRow(r: Record<string, unknown> & { event: string; rule: string }, ev?: InEvent, d?: InboundDecision): void {
@@ -374,11 +374,12 @@ export function lanesInit(deps: LanesDeps): void {
     itemReceiver?.claims.restoreMessageIds(journal)
     if (onsenTap?.journal) journal.observe(onsenTap.journal)          // Onsen step 3 (WO-143): read-only
     journal.observeLines(l => { if (wakeTap && l.rec === 'wake') tapWake(l) })   // WO-147: the hand-over decisions' wake lines (read only; nothing without a tap)
-    // Replay old card receipts once, then follow only changed digest IDs.
-    // A receipt must still take its cause from the next offer or binding.
+    // Only digests carrying a still-untold card can affect the next binding.
     toldDigests.clear()
     changedDigests.clear()
-    for (const r of journal.scan('msg', 'cards')) noteCardDigest(r)
+    for (const event of journal.scan('event', 'waiting')) for (const w of waitsOf(event)) {
+      if (pendingWait(w) && !w.told_at) for (const r of journal.scan('msg', { reference: 'card:' + w.mail_id })) noteCardDigest(r)
+    }
     journal.observe(noteCardDigest)
     main = createMain(mainEnv())
     events = createEvents(journal, writeOpenHandoffs, (id, obs, refs, previous) => {
@@ -4563,7 +4564,7 @@ function restoreRejectedReminders(): void {
 /** C1 journaled receipt obligations alongside taken Items. S3 now supplies those receipts. */
 export function retireItemReceipts(): void {
   const pending = (o: Ob) => o.kind === 'receipt' && owed(o)
-  for (const e of journal.rows('event', e => e.obligations?.some(pending), 'items')) {
+  for (const e of journal.rows('event', e => e.obligations?.some(pending), 'pendingItemReceipts')) {
     events.set(e.id, pending, { state: 'waived', by: 'Onsen Item' })
   }
 }
@@ -7202,13 +7203,11 @@ function restorePeerReplies(): void {
       ((o.kind === 'peer' && o.level === 'answer' && o.to === e.from.toLowerCase()) ||
        (o.kind === 'joey' && o.level === 'line' && peers.has(e.from.toLowerCase())))))
   if (!old.length) return
-  const wanted = new Set(old.map(e => e.id))
-  const runs = new Map<string, InEvent>()
-  for (const r of journal.scan('run')) for (const ev of [r.ev, ...(r.extra ?? [])]) if (wanted.has(ev?.id)) runs.set(ev.id, ev)
-  const direct = new Map(journal.rows('msg', r => r.kind === 'peer' && wanted.has(r.event)).map(r => [r.event, r.notif?.params]))
   for (const e of old) {
-    const p = direct.get(e.id)
-    const ev = runs.get(e.id)
+    let p, ev: InEvent | undefined
+    for (const r of journal.runsFor(e.id)) for (const candidate of [r.ev, ...(r.extra ?? [])])
+      if (candidate?.id === e.id) ev = candidate
+    for (const r of journal.scan('msg', { event: e.id })) if (r.kind === 'peer') p = r.notif?.params
     // The 300-character preview can cut off a question. Missing evidence preserves the open answer.
     if (!ev && !p?.content && String(e.text ?? '').length >= 300) continue
     const source: InEvent = ev ?? { id: e.id, source: 'mesh', from: e.from, text: p?.content ?? e.text ?? '',
@@ -9640,10 +9639,6 @@ function runReceipts(run: string): RunReceipt[] {
   return held
 }
 
-function refusedLaneReceipt(o: Ob): boolean {
-  return (o.by === 'receipt' || o.by === 'btcc-receipt') && o.ref != null && !schedulerAnswerOk(o.ref).ok
-}
-
 function unconfirmedMainReceipt(o: Ob): boolean {
   return o.by === MAIN_CLI_RECEIPT && !o.cli_confirmed && !receiptCliAnswer(o.ref).ok
 }
@@ -9674,7 +9669,7 @@ function restoreReceipt(run: string, held: RunReceipt[], unconfirmed: (o: Ob) =>
 function restoreReceipts(): void {
   if (process.env.LANES_RECEIPT_RESTORE === '0' || !events) return
   const runs = new Set<string>()
-  for (const e of journal.scan('event', 'receipts')) for (const o of events.obsOf(e)) {
+  for (const e of journal.scan('event', 'refusedReceipts')) for (const o of events.obsOf(e)) {
     if (o.kind === 'receipt' && o.state === 'met' && refusedLaneReceipt(o)) runs.add(String(o.run_id))
   }
   for (const run of runs) restoreReceipt(run, runReceipts(run), refusedLaneReceipt)

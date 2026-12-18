@@ -89,11 +89,11 @@ export class Claims implements ClaimStore {
         if (ids[i] && missing.delete(ref.onsen_item_id)) this.rows[ref.onsen_item_id]!.message_id = ids[i]
       })
     }
-    for (const msg of journal.scan('msg', 'items')) {
+    for (const id of missing) for (const msg of journal.deliveries(id)) {
       restore({ onsen_items: msg.onsen_items, person_message_ids: msg.person_message_ids })
       if (!missing.size) break
     }
-    if (missing.size) for (const run of journal.scan('run')) {
+    for (const id of missing) for (const run of journal.scan('run', { reference: 'run-item:' + id })) {
       for (const event of [run.ev, ...(run.extra ?? []), ...(run.steered ?? [])]) restore(event)
       if (!missing.size) break
     }

@@ -152,7 +152,7 @@ const boot = new Journal(j.path, () => Date.parse(at) + 2)
 boot.load(true, dir)
 const resumes = new ResumeItems(() => boot.lastMain!, entries => { boot.lastMain!.resume_items = entries },
   () => undefined, () => false, () => false, () => {}, () => {}, () => {}, () => undefined)
-await bounded('restoreLines', () => resumes.restoreLines(boot, boot.rows('msg')))
+await bounded('restoreLines', () => resumes.restoreLines(boot))
 assert.equal(boot.lastMain!.resume_items[0].text, '原本的續接句')
 await bounded('savedMainCall', () => assert.deepEqual(L.savedMainCall('eve', 'delivery', at, dir), { call: '46', reply_to: '123' }))
 boot.write('main', 'next', 'idle', { pid: 12, resume_items: null })

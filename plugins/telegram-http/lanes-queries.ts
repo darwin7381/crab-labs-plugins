@@ -1,4 +1,6 @@
-import { Database } from 'bun:sqlite'
+import { schedulerAnswerOk } from './lanes-boundary.ts'
+import { owed, type Ob } from './lanes-events.ts'
+import type { Database } from 'bun:sqlite'
 import type { Row, Table } from './lanes-state.ts'
 import { archivedRow } from './lanes-gzip.ts'
 
@@ -8,7 +10,15 @@ export function inViews(e: Row): boolean {
   return e.owner !== 'main' && !(e.episode && e.episode !== e.id) && !(e.repeat_of && !e.obligations?.length)
 }
 
+export function refusedLaneReceipt(o: Ob): boolean {
+  return (o.by === 'receipt' || o.by === 'btcc-receipt') && o.ref != null && !schedulerAnswerOk(o.ref).ok
+}
+
 const tags = {
+  refusedReceipts: (r: Row) => Array.isArray(r.obligations) && r.obligations.some(o =>
+    o?.kind === 'receipt' && o.state === 'met' && refusedLaneReceipt(o)),
+  pendingItemReceipts: (r: Row) => r.onsen_items?.length && Array.isArray(r.obligations) && r.obligations.some(o =>
+    o?.kind === 'receipt' && owed(o)),
   waits: (r: Row) => r.waits?.length || r.batch,
   waiting: (r: Row) => r.batch && r.state === 'open' || Array.isArray(r.waits) && r.waits.some(w => !w?.decided && !w?.checked),
   openProposals: (r: Row) => Array.isArray(r.proposals) && r.proposals.some(p => !p?.decision),
@@ -28,6 +38,7 @@ const tags = {
 function* references(r: Row): Generator<string> {
   if (r.rec === 'msg') {
     if (r.kind === 'digest') {
+      if (Array.isArray(r.cards)) for (const id of r.cards) yield 'card:' + Number(id)
       if (r.boundary_card) yield 'boundary:' + r.boundary_card
       if (Array.isArray(r.proposals)) for (const id of r.proposals) yield 'shown-proposal:' + id
     }
@@ -54,7 +65,11 @@ function* references(r: Row): Generator<string> {
     }
   } else if (r.rec === 'run') {
     if (r.event) yield 'run:' + r.event
-    for (const entries of [r.extra, r.steered]) if (Array.isArray(entries)) for (const ev of entries) if (ev?.id) yield 'run:' + ev.id
+    for (const entries of [[r.ev], r.extra, r.steered]) if (Array.isArray(entries)) for (const ev of entries) {
+      if (ev?.id) yield 'run:' + ev.id
+      if (Array.isArray(ev?.onsen_items)) for (const ref of ev.onsen_items)
+        if (ref?.onsen_item_id) yield 'run-item:' + ref.onsen_item_id
+    }
   }
 }
 export type Selection = 'recent' | keyof typeof tags | { matter: string } | { reference: string; tail?: number } | { event: string } | { prompt: string } | { since: number } | { thread: string } | { lane: string; tail?: number }
@@ -84,6 +99,9 @@ export function decode(db: Database, hit: Saved): Row {
 const columns = 'id,rec,ts,state,created,n,version,fields,block'
 const keys = Object.keys(tags) as (keyof typeof tags)[]
 export const projectionSchema = `
+      CREATE TABLE handoff_wakes(n INTEGER, at_ms INTEGER);
+      CREATE INDEX wake_time ON handoff_wakes(at_ms);
+      CREATE INDEX wake_msg ON handoff_wakes(n);
       CREATE TABLE tagged(tag TEXT, n INTEGER, PRIMARY KEY(tag,n)) WITHOUT ROWID;
       CREATE INDEX by_row ON tagged(n);
       CREATE TABLE matters(subject TEXT, met TEXT, n INTEGER, PRIMARY KEY(subject,met,n)) WITHOUT ROWID;
@@ -116,7 +134,10 @@ export class RowQueries {
     }
     this.db.query('DELETE FROM tagged WHERE n=?').run(r.n)
     this.db.query('DELETE FROM shown WHERE n=?').run(r.n)
+    if (r.rec === 'msg') this.db.query('DELETE FROM handoff_wakes WHERE n=?').run(r.n)
     if (!finished) return
+    if (r.rec === 'msg' && Array.isArray(r.handoff_wakes)) for (const at of r.handoff_wakes)
+      this.db.query('INSERT INTO handoff_wakes VALUES(?,?)').run(r.n,at)
     const tagRow = this.db.query('INSERT OR IGNORE INTO tagged VALUES(?,?)')
     for (const tag of keys) if (tags[tag](r)) tagRow.run(tag, r.n)
     for (const key of references(r)) tagRow.run(key, r.n)
@@ -134,6 +155,9 @@ export class RowQueries {
       for (const [id, v] of Object.entries(r.events ?? {}))
         this.db.query('INSERT INTO shown VALUES(?,?,?)').run(id, Number(v) || 0, r.n)
     }
+  }
+  wakeTimes(since: number) {
+    return this.db.query<{ at_ms: number },[number]>('SELECT at_ms FROM handoff_wakes WHERE at_ms>? ORDER BY at_ms').all(since).map(r => r.at_ms)
   }
   shown(id: string) {
     return this.db.query<{ v: number }, [string]>('SELECT max(version) AS v FROM shown WHERE event=?').get(id)?.v ?? 0
