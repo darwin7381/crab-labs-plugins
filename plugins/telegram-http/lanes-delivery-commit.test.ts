@@ -485,3 +485,25 @@ test('review6 4 optional observer errors are visible, consistency errors latch t
     expect(j.failed).toBe(true)
   } finally { console.error = original }
 })
+
+test('review6 4 a required bound hook cannot fail and still return the body', async () => {
+  const {main,env,submit,journal,notif} = fixture()
+  await submit()
+  journal.write('msg','one','queued',{kind:'joey',via:'tg',notif})
+  env.bound = () => { throw Error('rejected obligation') }
+  await expect(main.mainEvent({event:'Stop',pid:123,session_id:sid,prompt_id:'p'})).rejects.toThrow('rejected obligation')
+  expect(journal.failed).toBe(true)
+})
+
+test('review6 4 optional peer delivery observer errors are logged after commit', async () => {
+  const {main,env,submit,journal,notif} = fixture()
+  const errors:string[] = []
+  env.log = (level,message) => { if (level==='error') errors.push(message) }
+  env.peerDelivery = () => { throw Error('optional delivery') }
+  await submit()
+  journal.write('msg','one','queued',{kind:'joey',via:'tg',notif})
+  const reply = await main.mainEvent({event:'Stop',pid:123,session_id:sid,prompt_id:'p'})
+  expect(reply.block).toContain('one')
+  expect(journal.failed).toBe(false)
+  expect(errors.join(' ')).toContain('optional delivery')
+})

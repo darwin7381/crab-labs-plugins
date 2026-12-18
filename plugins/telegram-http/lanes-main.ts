@@ -750,7 +750,7 @@ export function createMain(E: MainEnv) {
   /** WO-181: the digest `dg` reached the main: the mention posts it carried are marked read */
   function mentionsReached(dg: Row | null): void {
     const ps = dg && Array.isArray(dg.mentions) ? (dg.mentions as unknown[]).map(String).filter(Boolean) : []
-    if (ps.length) { try { E.mentionsDelivered?.(ps) } catch (e) { E.log('warn', `lanes: mention cards: ${e}`) } }
+    if (ps.length) { try { E.mentionsDelivered?.(ps) } catch (e) { E.log('error', `lanes: mention cards: ${e}`) } }
   }
   function contentOf(r: Row): string { return String((r.notif?.params as any)?.content ?? '') }
   /** the turn of prompt `p` of gen `g`, for the main's aids */
@@ -1088,7 +1088,7 @@ export function createMain(E: MainEnv) {
         J().write('wake', it.id, 'wake', { reason: `main ${probe ? 'walled: its probe' : 'idle'} (gen ${g.id}); offered ${it.kind}${dg ? ' with the digest' : ''}${riders.length ? `, ${riders.length} item(s) riding` : ''}` })
         for (const r of riders) J().write('wake', r.id, 'wake', { reason: `${r.reason}: rides the offer of ${it.id} (gen ${g.id})` })
       })
-      try { E.woke?.(J().get('msg', it.id)!, { gen: g.id, probe }) } catch (e) { E.log('warn', `lanes: woke hook: ${e}`) }
+      recordDelivery(() => E.woke?.(J().get('msg', it.id)!, { gen: g.id, probe }))
       recordDelivery(()=>delivered(ids))
       return
     }
@@ -1118,7 +1118,7 @@ export function createMain(E: MainEnv) {
         const row = J().get('msg', id)
         if (row?.state === 'bound') {
           try { E.peerDelivery?.('main', row.notif?.params?.meta, row.onsen_items, Date.parse(row.bound_at)) }
-          catch (e) { E.log('warn','lanes: peer delivery hook: '+e) }
+          catch (e) { E.log('error','lanes: peer delivery hook: '+e) }
         }
       }
     })
@@ -1219,7 +1219,9 @@ export function createMain(E: MainEnv) {
       E.recordPeerClaims?.(bound)
     }
     recordDelivery(()=>J().writePull(bindings, bind, ids, prompt), ()=>received)
-    try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
+    // The bound hook updates obligations. Even after commit a rejected
+    // update must stop delivery before a hook can return the body.
+    recordDelivery(() => E.bound?.(got.map(r => J().get('msg', r.id)!)))
     mentionsReached(dg)                                                                       // WO-181: bound into its turn: the mentions it carried are read
     return all.map(r => J().get('msg', r.id)!)
   }
@@ -1371,7 +1373,7 @@ export function createMain(E: MainEnv) {
   function closeItem(r: Row, how: Record<string, unknown>): void {
     J().write('msg', r.id, 'done', { reason: null, ...how })
     if (r.target === PRIVATE_MAIN_TARGET && how.reason !== 'cut_twice' && how.reason !== 'stop_failure_gave_up') privateNotices.delete(r.event)
-    try { E.done(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: done hook ${r.id}: ${e}`) }
+    recordDelivery(() => E.done(J().get('msg', r.id)!))
   }
 
   // ------------------------------------------------------------------ WO-201: how a turn ended (Chiron resend audit 2026-11-27, mesh-13184; Joey TG chiron:2864)
@@ -1598,7 +1600,7 @@ export function createMain(E: MainEnv) {
     if (still.length < told.length) E.log('info', `lanes: asked restart of gen ${g.id}: ${told.length - still.length} cut message(s) already answered, closed without the notice`)
     E.log('info', `lanes: main gen ${g.id} gone (${why}); ${back.length} item(s) queued again`)
     tellClosed(capped)
-    try { E.genChanged(null) } catch {}
+    try { E.genChanged(null) } catch (e) { E.log('error','lanes: main generation observer: '+e) }
   }
   function promptRefs(dids: string[]): Set<string> {
     const ids = new Set(dids.flatMap(d => String(d).split(',')).map(s => s.trim()).filter(Boolean))
@@ -1672,7 +1674,10 @@ export function createMain(E: MainEnv) {
       J().writePull(bindings,bound=>E.recordPeerClaims?.(bound),[],prompt)
     })
     for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
-    if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; recordDelivery(()=>delivered(accepted.map(r => r.id))) }
+    if (accepted.length) recordDelivery(() => {
+      E.bound?.(accepted.map(r => J().get('msg', r.id)!))
+      delivered(accepted.map(r => r.id))
+    })
   }
   /** the prompt the gen last stopped is running again: a Stop hook other than ours blocked that Stop. The turn was not over: it re-opens, and
    *  what that Stop closed is bound to it again. An item offered in the gap is not this turn's: it opens its own prompt (beginTurn). */
@@ -1687,7 +1692,10 @@ export function createMain(E: MainEnv) {
       recordUndelivered({ undelivered_notice: null, undelivered_since: null })
     }
     const back = forPrompt(prompt, r => r.state === 'done' && r.gen === g.id)
-    for (const r of back) { J().write('msg', r.id, 'bound', { reason: 'turn_continued' }); try { E.undone(J().get('msg', r.id)!) } catch (e) { E.log('warn', `lanes: undone hook ${r.id}: ${e}`) } }
+    for (const r of back) {
+      J().write('msg', r.id, 'bound', { reason: 'turn_continued' })
+      recordDelivery(() => E.undone(J().get('msg', r.id)!))
+    }
     E.log('info', `lanes: main gen ${g.id}: turn ${prompt} went on after its Stop (another Stop hook held it); ${back.length} item(s) bound again`)
   }
   const backoff = (kind: string, failures: number): number => E.wallBackoff ? E.wallBackoff(kind, failures) : Math.min(1_800_000, 300_000 * 2 ** Math.min(20, failures))
@@ -1843,7 +1851,7 @@ export function createMain(E: MainEnv) {
           to: String(b.tool_input.to ?? (n.endsWith('__reply') ? 'Joey' : '')), reply_to: String(b.tool_input.reply_to ?? ''), text: String(b.tool_input.text) })
         { const list = calls.get(p) ?? calls.set(p, []).get(p)!; list.push({ name: n, input: b.tool_input ?? {}, result: String(b.tool_response ?? ''), error: !!b.tool_error }); if (list.length > 40) list.shift() }
         setTurn(J().get('main', g.id)!, 'in_turn', { tool_open: null }); openTools.delete(g.id)
-        try { E.toolDone?.(n, b.tool_input ?? {}, String(b.tool_response ?? ''), !!b.tool_error, b.tool_exit_code) } catch (e) { E.log('warn', `lanes: toolDone ${n}: ${e}`) }
+        try { E.toolDone?.(n, b.tool_input ?? {}, String(b.tool_response ?? ''), !!b.tool_error, b.tool_exit_code) } catch (e) { E.log('error', `lanes: toolDone ${n}: ${e}`) }
         const mp = pullable(g) ? deliveryInfo() : null                                       // WO-181: only when something is pulled now
         const got = await pull(J().get('main', g.id)!, p, mp ? await mp : null)
         const hint = n === 'Bash' ? E.crawlHint?.(b.tool_input?.command) : ''
@@ -1958,7 +1966,7 @@ export function createMain(E: MainEnv) {
           // A wall refused this process, even on a retry. Preserve the non-account failure count.
           J().write('msg', r.id, 'queued', { reason, gen: null, prompt_id: null, via_pull: null, fail_retry_at: null, ...fields })
         }
-        try { E.wallCut?.(back.filter(r => r.state !== 'grouped')) } catch (e) { E.log('warn', `lanes-main: wallCut: ${e}`) }   // 1.59.37: before settleBatch can meet the batch these items carried
+        recordDelivery(() => E.wallCut?.(back.filter(r => r.state !== 'grouped')))   // 1.59.37: before settleBatch can meet the batch these items carried
         if (p) outputs.delete(p)
         const cur = J().get('main', g.id)!
         const first = !cur.wall_since
@@ -2065,7 +2073,7 @@ export function createMain(E: MainEnv) {
     if (goesOn) E.log('info', b.source === 'compact' ? `lanes: main gen ${id}: compaction inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (WO-201)`
       : `lanes: main gen ${id}: SessionStart ${b.source ?? '(no source)'} of its own session inside turn ${same!.prompt_id}: the turn goes on, nothing queued again (#202633)`)
     tellClosed(capped)
-    try { E.genChanged(pid) } catch {}
+    try { E.genChanged(pid) } catch (e) { E.log('error','lanes: main generation observer: '+e) }
     void pump()
     return carried ? { accepted: true, additionalContext: E.context(E.agent, sid) } : { accepted: true }
   }
