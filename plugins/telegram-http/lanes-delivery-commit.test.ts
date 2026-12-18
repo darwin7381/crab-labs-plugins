@@ -387,3 +387,60 @@ test('review5 11 outer rollback discards nested changes, callbacks and counters,
   expect(j.messageCount).toBe(1)
   expect(gen.state).toBe('in_turn')
 })
+
+// Run the real router's ownership query, including the same synchronous
+// Claims.save callback that server.ts installs. Only transport is local.
+async function peerPull() {
+  const root = mkdtempSync(join(tmpdir(),'peer-pull-')), alerts:string[] = [], reports:string[] = []
+  const pid = process.pid, base = {pid,session_id:'00000000-0000-4000-8000-000000000001',prompt_id:'p'}
+  const spool = {cfg:{agent:'me'},unreceiptedMainCalls:()=>[],hasItemReports:()=>false,checkClaimedCall:async()=>'open',
+    recordItemReport(line:any) { reports.push(line.body.outcome); return true }}
+  const row = {id:'i',kind:'call',version:1,refs:[],payload:{},call_id:'424',claim:{id:'c',taken_at:new Date().toISOString()}}
+  const mode = {active:true,canReceive:true,req:async()=>({status:200,json:{data:{items:[row]}}})}
+  const boot = async () => {
+    const enabled = process.env.GENESIS_LANES
+    process.env.GENESIS_LANES = '1'
+    const L = await import('./lanes.ts?peer-pull-'+Math.random()) as typeof import('./lanes.ts')
+    if (enabled === undefined) delete process.env.GENESIS_LANES
+    else process.env.GENESIS_LANES = enabled
+    const claims = new Claims(join(root,'claims.json'),spool as any,quiet,quiet)
+    claims.onPeerClaimsChanged = L.journalMainPeerClaims
+    L.useItemReceiver(new ItemReceiver(mode as any,claims,quiet))
+    L.lanesInit({role:'tg',agent:'me',workspaceDir:root,stateDir:root,transcriptDir:root,log:quiet,
+      stateAlert:(m:string)=>alerts.push(m),mainStatus:()=>({state:'idle'}),streamOpen:()=>true} as any)
+    const stop = async()=>{claims.stop(); await L.stopLanes()}
+    cleanups.unshift(stop)
+    return {L,j:L.__journal(),main:L.__main(),claims,stop}
+  }
+  cleanups.push(async()=>rmSync(root,{recursive:true,force:true}))
+  const first = await boot(), {L,j,main} = first
+  L.__setMainConnected('stream')
+  await main.mainEvent({event:'Stop',pid})
+  await main.mainEvent({event:'UserPromptSubmit',...base})
+  const onsen_items = [{kind:'call',onsen_item_id:'i',onsen_version:1,from:'peer'}]
+  j.write('event','e','open',{from:'peer',btcc_msg_id:'8888',onsen_items,obligations:[{id:'o',kind:'main',state:'open',item:'one'}]})
+  j.write('msg','one','queued',{kind:'peer',via:'tg',event:'e',onsen_items,
+    notif:{method:'notifications/claude/channel',params:{content:'secret-body',meta:{user:'peer'}}}})
+  return {...first,root,boot,alerts,reports,pull:()=>main.mainEvent({event:'Stop',...base})}
+}
+
+for (const lost of [false,true]) test('review6 1 restart clears released Call authority, prior release failed='+lost, async()=>{
+  const {root,j,claims,reports,boot,pull,stop} = await peerPull()
+  expect((await pull()).block).toContain('secret-body')
+  expect(claims.owns('i')).toBe(true)
+  if (lost) {
+    using other = new Database(j.path,{readwrite:true,create:false})
+    j['store']!.db.exec('PRAGMA busy_timeout=1')
+    other.exec('BEGIN IMMEDIATE')
+    expect(()=>claims.report('i','cut')).toThrow()
+    other.exec('ROLLBACK')
+    expect(j.failed).toBe(true)
+  }
+  await stop()
+  const next = await boot()
+  expect(next.L.LANES_ON).toBe(true)
+  expect(reports).toEqual(['in_session','cut'])
+  expect(next.claims.owns('i')).toBe(false)
+  expect(next.main.currentGen()?.peer_claims).toEqual([])
+  expect(next.L.savedMainCall('peer','424',new Date().toISOString(),root)).toEqual({reply_to:'424'})
+})

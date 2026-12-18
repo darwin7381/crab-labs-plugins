@@ -496,6 +496,9 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
       if ((line.rec === 'main' && !('peer_claims' in line)) || (line.rec === 'msg' && line.state === 'bound' && !line.handled_by)) journalMainPeerClaims()
     })
     main.initMain()
+    // Boot cuts run before the live generation is selected. Reconcile even
+    // when the previous daemon persisted a release but lost its SQL update.
+    journalMainPeerClaims()
     restorePeerReplies()
     owner.flushQuarantine()
     restoreRejectedReminders()
