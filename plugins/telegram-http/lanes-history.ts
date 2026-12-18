@@ -27,8 +27,12 @@ export class LaneHistory {
   private db: Database
   private release:()=>void
   private live = new Map<JournalName, FileMark>()
-  constructor(readonly dir: string, readonly path = statePath(dir), readonly reader = false) {
-    const handle = stateHandle(path,reader)
+  readonly path: string
+  constructor(readonly dir: string, path: string | Database = statePath(dir), readonly reader = false) {
+    // An import owns its private connection and must checkpoint and strictly
+    // close it itself. Never open the official path or borrow the live cache.
+    const handle = typeof path === 'string' ? stateHandle(path,reader) : {db:path,close:()=>{}}
+    this.path = typeof path === 'string' ? path : path.filename
     this.db = handle.db
     this.release = handle.close
     if (reader) return
@@ -120,10 +124,18 @@ export class LaneHistory {
     }
   }
 
-  private index(path: string, journal: JournalName): string {
-    const fd = openSync(path, 'r')
+  private index(path: string, journal: JournalName, expected?: string): string | undefined {
+    let fd: number
+    try { fd = openSync(path,'r') }
+    catch (e:any) {
+      if (expected && e.code === 'ENOENT') return // rotation between rename and create
+      throw e
+    }
     try {
       const st = fstatSync(fd), key = st.dev + ':' + st.ino, name = basename(path)
+      // A concurrent roll may have inserted a segment before this new live
+      // file. Leave both to the next full scan to preserve ledger order.
+      if (expected && key !== expected) return
       let src = this.db.query<Source, [string, string]>('SELECT * FROM src WHERE journal=? AND ident=?').get(journal, key)
       if (src && src.name !== name) this.db.query('UPDATE src SET name=? WHERE id=?').run(name, src.id)
       if (src && src.size === st.size && src.mtime === st.mtimeMs) return key
@@ -141,7 +153,7 @@ export class LaneHistory {
     } finally { closeSync(fd) }
   }
 
-  sync(name: JournalName): this {
+  sync(name: JournalName, staging = false): this {
     if (this.reader) {
       if (name === 'ledger' && !this.hasLedger()) throw Error('ledger index is out of date')
       return this
@@ -152,7 +164,7 @@ export class LaneHistory {
     if (before?.key === key && before.version === version) return this
     const update = this.db.transaction(() => {
       if (st && key === before?.key) { this.index(path, name); return }
-      const found = new Set(journalFiles(path).map(file => this.index(file, name)))
+      const found = new Set(journalFiles(path).map(file => this.index(file, name, staging && file === path ? key : undefined)))
       for (const row of this.db.query<{ id: number; ident: string }, [string]>('SELECT id,ident FROM src WHERE journal=?').all(name))
         if (!found.has(row.ident)) this.db.query('DELETE FROM src WHERE id=?').run(row.id)
     })
@@ -269,6 +281,12 @@ export function laneHistory(dir: string, path = current?.dir === dir ? current.p
     current = new LaneHistory(dir,path,reader)
   }
   return current
+}
+
+export function stageLaneHistory(db: Database, dir: string | undefined) {
+  if (!dir) return
+  const history = new LaneHistory(dir,db)
+  for (const name of journalNames) history.sync(name,true)
 }
 
 export function prepareLaneHistory(dir: string, path: string): void {

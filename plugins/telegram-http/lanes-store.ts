@@ -10,6 +10,7 @@ import { snapshotLease, writerLease } from './lanes-snapshot.ts'
 import { archiveDir, archivePath, checkRow, databaseId, readBlock, verifiedBlock, verifyFirstAppend, type Block } from './lanes-gzip.ts'
 import { archiveEvidence, evidenceSchema } from './lanes-call-evidence.ts'
 import { expire, history } from './lanes-retention.ts'
+import { stageLaneHistory } from './lanes-history.ts'
 import { peerReference } from './lanes-digest.ts'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
@@ -790,6 +791,7 @@ function resumePublication(input:string, output:string, live:boolean) {
     const mark = migration(store.db,input)
     if (!mark || (!live && mark.split(':')[3]==='pending')) throw Error('wrong state publication source')
     if (live || !linked) verify(input,mark)
+    if (live) stageLaneHistory(store.db,process.env.LANES_DIR)
     return {mark,count:store.count(),invalid:store.meta().invalid}
   })
   if (!linked) publish(tmp,target,input,result.mark,live,result.uuid)
@@ -858,6 +860,7 @@ export function stageImport(input: string, output: string, log = console.warn, n
       const mark = migration(store.db,input) ?? store.resumeReplay(input).mark
       verify(input,mark)
       finishRetention(store,now)
+      stageLaneHistory(store.db,process.env.LANES_DIR)
       return {mark,count:store.count(),invalid:store.meta().invalid}
     })
     publish(snapshot,output+'.pending',input,result.mark,true,result.uuid)
@@ -923,6 +926,7 @@ export function buildSnapshot(input:string, tmp:string, live:boolean, now:number
   return runImport(tmp,store => {
     const result = store.import(input,live)
     finishRetention(store,now)
+    if (live) stageLaneHistory(store.db,process.env.LANES_DIR)
     return result
   })
 }

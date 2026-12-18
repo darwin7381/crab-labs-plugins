@@ -248,3 +248,41 @@ test('review5 single writer refuses migration, export and another process until 
   } finally { j.close() }
   expect(exportState(path,src)).toBe(1)
 })
+
+test('review6 boot stages all three histories and extends their complete-line offsets after rotation', () => {
+  const work = dir(), root = dir(), path = join(root,'state.db'), input = join(root,'state.jsonl')
+  const previous = process.env.LANES_DIR
+  const ledger = join(work,'ledger.jsonl'), row = (n:number)=>JSON.stringify({lane:'main',kind:'action',text:'body',refs:{btcc_msg_id:n}})
+  writeFileSync(input,'{"rec":"event","state":"open","id":"e","ts":"2026-01-01T00:00:00Z"}\n')
+  writeFileSync(ledger,row(1)+'\n'+row(2).slice(0,10))
+  writeFileSync(join(work,'lanes.jsonl'),'{"lane":"x","kind":"closed","ts":"then"}\n')
+  writeFileSync(join(work,'routing.jsonl'),'{"lane":"x","rule":"peer"}\n')
+  try {
+    process.env.LANES_DIR = work
+    stageImport(input,path,()=>{})
+  } finally {
+    if (previous === undefined) delete process.env.LANES_DIR
+    else process.env.LANES_DIR = previous
+  }
+  {
+    using db = openState(path+'.pending',true)
+    expect(db.query('SELECT count(*) AS n FROM src').get()).toEqual({n:3})
+    expect(db.query('SELECT bytes FROM src WHERE journal=?').get('ledger')).toEqual({bytes:row(1).length+1})
+    expect(db.query('SELECT msg FROM ledger').all()).toEqual([{msg:'1'}])
+    expect(db.query('SELECT ts FROM life').get()).toEqual({ts:'then'})
+    expect(db.query('SELECT rule FROM route').get()).toEqual({rule:'peer'})
+  }
+  appendFileSync(ledger,row(2).slice(10)+'\n')
+  rotateJournal(ledger,1,1)
+  appendFileSync(ledger,row(3)+'\n')
+  catchUpState(input,path,()=>{})
+  const h = new LaneHistory(work,path)
+  try {
+    const db = h['db']
+    db.exec("CREATE TRIGGER no_replay BEFORE INSERT ON ledger WHEN NEW.msg='1' BEGIN SELECT RAISE(ABORT,'replayed'); END")
+    h.sync('ledger').sync('routing').sync('lanes')
+    expect(db.query('SELECT msg FROM ledger ORDER BY id').all()).toEqual([{msg:'1'},{msg:'2'},{msg:'3'}])
+    expect(h.hasLedger()).toBe(true)
+    expect([...h.messages('2')][0]?.text).toBe('body')
+  } finally { h.close() }
+})
