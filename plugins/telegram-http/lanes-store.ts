@@ -695,7 +695,9 @@ function resumePublication(input:string, output:string, live:boolean) {
 
 export function recoverPublication(input:string, output:string) {
   requireJournal(input)
-  if (existsSync(output+'.pending.publishing')) throw Error('interrupted stage, rerun import and catch-up')
+  if (existsSync(output+'.pending.publishing')) throw Error(existsSync(output)
+    ? 'interrupted stage with published state.db, rerun catch-up'
+    : 'interrupted stage, rerun import and catch-up')
   resumePublication(input,output,false)
   // Also cover a kill after removing the intent but before removing pending.
   if (sameFile(output,output+'.pending')) {
@@ -860,10 +862,30 @@ function build(input: string, output: string, live: boolean, log: (message: stri
 export function catchUpState(input: string, output: string, log = console.warn) {
   requireJournal(input)
   const start = performance.now(), pending = output+'.pending'
+  const intent = pending+'.publishing'
+  if (existsSync(intent)) {
+    if (!existsSync(output)) throw Error('interrupted stage, rerun import and catch-up')
+    // Older catch-up could retire the input and leave the stage intent
+    // linked to the final inode. Only finish cleanup for that exact catalog.
+    if (!sameFile(intent,output)) throw Error('conflicting stage and published state database')
+    const result = runImport(output,store=>{
+      if (!migration(store.db,input)) throw Error('wrong state publication source')
+      finishImport(store.db,input)
+      return {added:0,count:store.count(),invalid:store.meta().invalid}
+    })
+    resumePublication(input,output,false)
+    using lease = snapshotLease(output,true)
+    rmSync(intent)
+    syncDir(dirname(output))
+    return {added:0,count:result.count,invalid:result.invalid}
+  }
   const resumed = resumePublication(input,output,false)
   if (resumed) { log('lanes: resumed final state publication'); return {added:0,...resumed} }
   requireAbsent(output)
   if (!existsSync(pending)) throw Error('missing pending state database; run import first')
+  // A kill between unlinking the intent and the last private name
+  // leaves an extra alias. Remove it before changing pending's WAL.
+  resumePublication(input,output,true)
   const result = runImport(pending,store => store.catchUp(input))
   publish(pending,output,input,result.mark,false,result.uuid)
   const { added, count, invalid } = result

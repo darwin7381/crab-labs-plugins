@@ -461,3 +461,21 @@ test('review3 1 verified partial replay resumes at a committed byte boundary wit
   using db = openState(file,true)
   expect(db.query('SELECT after_seq FROM evidence_gaps').all()).toEqual([{after_seq:2000}])
 })
+
+test('review3 8 repair the previous catch-up leaving its stage intent after source retirement', () => {
+  const {file,src,dir} = fixture()
+  writeFileSync(src,one)
+  killDuring('stage','database',src,file)
+  // Simulate the earlier CLI publishing without removing its intent.
+  const intent = file+'.pending.publishing'
+  renameSync(intent,intent+'.saved')
+  catchUpState(src,file,quiet)
+  renameSync(intent+'.saved',intent)
+  expect(()=>new Journal(file).load()).toThrow('rerun catch-up')
+  expect(catchUpState(src,file,quiet)).toMatchObject({added:0,count:1})
+  const boot = new Journal(file)
+  try {
+    expect(boot.load()).toBe(1)
+    expect(readdirSync(dir).filter(n=>/pending|publishing|import-/.test(n))).toEqual([])
+  } finally { boot.close() }
+})
