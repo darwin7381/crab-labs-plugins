@@ -429,3 +429,17 @@ test('review4 7 corrupt fields on a closed row stop the owner exactly once', asy
     expect(L.LANES_ON).toBe(false)
   } finally { await L.stopLanes() }
 })
+
+test('review4 2 SQL constraint text cannot impersonate a corrupt database', async () => {
+  const {L,alerts,journal:j} = await router()
+  const db = j['store']!.db
+  try {
+    db.exec("CREATE TRIGGER reject BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'database disk image is malformed'); END")
+    expect(()=>j.write('event','next','open')).toThrow('malformed')
+    await Promise.resolve()
+    expect(j.failed).toBe(false)
+    expect(alerts).toEqual([])
+    db.exec('DROP TRIGGER reject')
+    expect(j.write('event','next','open')?.version).toBe(1)
+  } finally { await L.stopLanes() }
+})
