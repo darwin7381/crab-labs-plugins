@@ -173,3 +173,23 @@ test('status reads only open promises across upgrade, settlement and removal of 
     expect(open()).toEqual(['old', 'new'])
   } finally { h.close() }
 })
+
+// Point at the 99b11fe plugins/telegram-http checkout. Each phase loads its own code.
+const legacy = process.env.LANES_15961_DIR
+for (const mode of ['watch', 'pull', 'take-pending', 'take-ack']) {
+  test.skipIf(!legacy)(`automatic upgrade from 1.59.61 preserves outstanding work (${mode})`, () => {
+    const root = dir(), watch = mode === 'watch'
+    const script = join(import.meta.dir, 'test-fixtures', watch ? 'lanes-upgrade.ts' : 'handoff-upgrade.ts')
+    const state = join(root, watch ? 'bot' : '', 'lanes')
+    for (const phase of ['seed','upgrade']) {
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', script, phase, mode], {
+        cwd: phase === 'seed' ? legacy! : import.meta.dir,
+        env: { ...process.env, HOME: root, LANES_DIR: root, GENESIS_LANES: '1',
+          LANES_INBOX_PORT: watch ? '' : '0', LANES_TG_PORT: '0', LANES_WAKE_DECIDE: '', GENESIS_LOGOS_URL: '' }
+      })
+      expect(result.success, phase + ' ' + result.stderr.toString()).toBe(true)
+      expect(statSync(join(state, phase === 'seed' ? 'state.jsonl' : 'state.db')).size).toBeGreaterThan(0)
+    }
+    expect(statSync(join(state,'state.jsonl.imported')).size).toBeGreaterThan(0)
+  })
+}

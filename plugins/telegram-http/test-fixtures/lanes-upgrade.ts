@@ -1,4 +1,4 @@
-// Run in three separate daemons' module contexts. Load the reader and its
+// Run in two separate daemons' module contexts. Load the reader and its
 // dependencies from the checkout under test, never from the seeding process.
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -9,7 +9,7 @@ const phase = process.argv[2], root = process.env.LANES_DIR!, state = join(root,
 const load = (file: string) => import(join(process.cwd(), file))
 const L = await load('lanes.ts') as typeof import('../lanes.ts')
 const { OnsenClient } = await load('onsen-client.ts') as typeof import('../onsen-client.ts')
-const agent = 'desk', sid = 'mcp-downgrade', dir = join(state, 'onsen')
+const agent = 'desk', sid = 'mcp-upgrade', dir = join(state, 'onsen')
 const client = new OnsenClient({ dir, agent, record: true, base: 'http://127.0.0.1:1', credential: () => null, log() {} })
 const offers: any[] = []
 L.lanesInit({ role: 'tg', agent, workspaceDir: root, stateDir: state, transcriptDir: root, httpPort: 0, log() {},
@@ -20,9 +20,9 @@ const note = '分流：已交主線，併批（對話線已停止）'
 const file = join(state, 'watch-keep.json'), pending = () => JSON.parse(readFileSync(file, 'utf8')).pending
 const rows = () => L.__main().items(r => r.event === 'watch-keep-' + id)
 if (phase === 'seed') {
-  const { Claims } = await import('../onsen-claims.ts')
-  const { itemRef } = await import('../onsen-items.ts')
-  const { PeerDeliveries } = await import('../onsen-peer-deliveries.ts')
+  const { Claims } = await load('onsen-claims.ts')
+  const { itemRef } = await load('onsen-items.ts')
+  const { PeerDeliveries } = await load('onsen-peer-deliveries.ts')
   const row = { id: '42', from: 'eve', kind: 'call', version: 2, reason: 'reassigned', note: 'handoff',
     payload: {}, refs: [], claim: { id: 'original', taken_at: new Date().toISOString() } } as InboxItem
   const ref = { ...itemRef(row), route_note: note }
@@ -42,9 +42,9 @@ if (phase === 'seed') {
   L.holdMainOffers(60_000)
   writeFileSync(file, JSON.stringify({ agent, running: [], pending: [{ id, text }] }))
 }
-if (phase !== 'old') {
-  const { KeptWatches } = await import('../watch-keep.ts')
-  const { Watch } = await import('../watch-tool.ts')
+{
+  const { KeptWatches } = await load('watch-keep.ts')
+  const { Watch } = await load('watch-tool.ts')
   const watch = new Watch({ agent, localStatus: () => ({ state: 'idle' }), children: () => null, transcript: () => null })
   const kept = new KeptWatches({ dir: state, workspace: root, watch, warn: console.warn,
     deliver: async n => L.deliverWatchNotice(n.id, n.text) })
@@ -68,32 +68,22 @@ if (phase !== 'seed') {
   L.__noteMcpPid(sid, process.pid)
   await L.__mainEvent({ event: 'SessionStart', pid: process.pid, session_id: '00000000-0000-4000-8000-000000000001' })
   await L.__main().pump()
-  if (phase === 'upgrade') {
-    const deadline = Date.now() + 1000
-    while (rows()[0]?.state === 'queued' && Date.now() < deadline) await Bun.sleep(5)
-  }
+  const deadline = Date.now() + 1000
+  while (rows()[0]?.state === 'queued' && Date.now() < deadline) await Bun.sleep(5)
   assert.equal(L.__main().mainPhase(), 'idle')
   const dids = offers.map(n => n.meta.did)
   const hook = (event: string, extra = {}) => L.__mainEvent({ event, pid: process.pid, prompt_id: 'watch', ...extra })
   await hook('UserPromptSubmit', { dids })
-  const pulled = await hook('PostToolUse', { tool_name: 'Bash' })
-  if (phase === 'old') {
-    assert.deepEqual(offers, [])
-    assert(!JSON.stringify(pulled).includes('watch_keep'))
-    assert.equal(rows()[0]!.state, 'queued')
-  } else {
-    const { PeerDeliveries } = await import('../onsen-peer-deliveries.ts')
-    assert.deepEqual(new PeerDeliveries(agent, root, console.warn).options('main', 'eve', 'seen'),
-      { if_no_newer_from: 'cm42', seen_ids: ['cm42'] })
-    assert.equal(offers.length, 1)
-    assert(offers[0].content.includes(text))
-    assert.equal(rows()[0]!.state, 'bound')
-  }
+  await hook('PostToolUse', { tool_name: 'Bash' })
+  const { PeerDeliveries } = await load('onsen-peer-deliveries.ts')
+  assert.deepEqual(new PeerDeliveries(agent, root, console.warn).options('main', 'eve', 'seen'),
+    { if_no_newer_from: 'cm42', seen_ids: ['cm42'] })
+  assert.equal(offers.length, 1)
+  assert(offers[0].content.includes(text))
+  assert.equal(rows()[0]!.state, 'bound')
   await hook('Stop', { phase: 'final' })
-  if (phase === 'upgrade') {
-    assert(L.deliverWatchNotice(id, text))
-    assert.equal(rows().length, 1)
-  }
+  assert(L.deliverWatchNotice(id, text))
+  assert.equal(rows().length, 1)
 }
 client.stop()
 process.exit(0)
