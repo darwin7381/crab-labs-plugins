@@ -11029,7 +11029,13 @@ async function peerCall(port: number | undefined, path: string, method: 'GET' | 
   try {
     const r = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(port)}` },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15_000) })
-    if (!ownership) return await r.json().catch(() => null)
+    if (!ownership) {
+      const result = await r.json().catch(() => null) as { retry?: boolean } | null
+      if (r.ok) return result
+      // Only the existing outbound reporter uses an explicit refusal to retry.
+      return path === '/lanes/outbound' && r.status === 503 && result?.retry === true
+        ? { isError: true, retry: true } : null
+    }
     if (r.status !== 200 && r.status !== 409) return null
     const answer = await r.json().catch(() => null) as { error?: string } | null
     if (r.status === 409) return answer?.error ? { error: answer.error } : null

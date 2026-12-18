@@ -17,7 +17,8 @@ function fixture() {
   mkdirSync(join(root,'lanes'))
   return {root,file:statePath(root),src:join(root,'lanes/state.jsonl')}
 }
-const keys = ['GENESIS_LANES','LANES_DIR','TELEGRAM_STATE_DIR','CHANNEL_INBOX_ONLY','LANES_TG_STATE_DIR']
+const keys = ['GENESIS_LANES','LANES_DIR','TELEGRAM_STATE_DIR','CHANNEL_INBOX_ONLY','LANES_TG_STATE_DIR',
+  'LANES_INBOX_PORT','MCP_TOKEN_DIR','LANES_ROUTER']
 const before = keys.map(k=>process.env[k])
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root,{recursive:true,force:true})
@@ -1009,12 +1010,8 @@ for (const mode of ['stop','disk','deadline']) test.skipIf(mode==='disk' && proc
     })
   })
 
-async function outboundRouter(root:string) {
+async function listenLanes(L:typeof import('./lanes.ts')) {
   const {createServer} = await import('node:http')
-  process.env.GENESIS_LANES = '1'
-  process.env.LANES_DIR = root
-  const L = await import('./lanes.ts?drain-'+Math.random()) as typeof import('./lanes.ts')
-  L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,httpPort:0,log:quiet,authOk:()=>true})
   const entered = Promise.withResolvers<void>()
   const server = createServer((req,res)=>{
     const task = L.handleLanesHttp(new URL(req.url!,'http://127.0.0.1'),req,res)
@@ -1023,9 +1020,61 @@ async function outboundRouter(root:string) {
   })
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))
   const port = (server.address() as {port:number}).port
+  return {L,port,entered:entered.promise,close:async()=>{server.close(); await L.stopLanes()}}
+}
+
+for (const tool of ['decide_later','mailbox_check']) test('review8 1 inbox shutdown cannot confirm '+tool,async()=>{
+  const {root} = fixture(), inbox = fixture().root
+  const reading = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  process.env.GENESIS_LANES = '1'
+  process.env.LANES_DIR = inbox
+  process.env.MCP_TOKEN_DIR = inbox
+  const I = await import('./lanes.ts?inbox-'+tool) as typeof import('./lanes.ts')
+  let calls = 0
+  I.lanesInit({role:'inbox',agent:'test',workspaceDir:inbox,stateDir:inbox,transcriptDir:inbox,httpPort:0,log:quiet,authOk:()=>true,
+    mailWaiting:async()=>{reading.resolve(); await finish.promise; return {ok:true,items:[]}},
+    mailTool:async()=>{calls++; return {text:'ok',isError:false,mail_id:42}}})
+  const {port,close} = await listenLanes(I)
+  process.env.LANES_INBOX_PORT = String(port)
+  process.env.LANES_DIR = root
+  process.env.LANES_ROUTER = process.env.LANES_TEST_ROUTER!
+  const L = await import('./lanes.ts?worker-'+tool) as typeof import('./lanes.ts')
+  const worker = join(root,'worker.sh')
+  writeFileSync(worker,'#!/bin/sh\nexec sleep 10\n',{mode:0o700})
+  L.__setClaudeBin(worker)
+  L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,httpPort:0,log:quiet,registryNames:()=>['eve'],authOk:()=>true})
+  const pending = L.inboxPost('/lanes/mail-waiting',{})
+  try {
+    await reading.promise
+    const mail = tool==='mailbox_check', id = 'mesh-'+tool
+    const route = await L.routeEvent({id,source:'mesh',verified:true,from:mail?'fleet-watchdog':'eve',
+      text:mail?'讀信箱（2 封未讀，最舊的等了 70 分鐘）：先用 mailbox_list':'請決定',meta:{},notif:{method:'',params:{}},
+      ...(mail?{line:'mail',wake:'mail',no_reply:true}:{line:'call'})} as any)
+    expect(route).toMatchObject({target:'lane'})
+    const tok = L.__runTok(route.lane!)!, E = L.__events()
+    expect(tok?.evId).toBe(id)
+    if (mail) E.note(id,{waits:[{mail_id:42,item:'card'}]})
+    const stopped = I.stopLanes()
+    const result = await L.callLaneTool(tok,tool,mail?{id:42}:{title:'question',card:{decide:'when'}}).catch(e=>e.message)
+    const row = E.get(id)!
+    expect({calls,failed:result.includes('daemon did not answer'),handed:!!tok.handedOver,
+      waits:row.waits??[],main:E.obsOf(row).filter(o=>o.kind==='main')}).toEqual({
+      calls:0,failed:true,handed:false,waits:mail?[{mail_id:42,item:'card'}]:[],main:[]})
+    finish.resolve()
+    expect(await pending).toEqual({ok:true,items:[]})
+    await stopped
+  } finally { finish.resolve(); await pending; await close(); await L.stopLanes() }
+})
+
+async function outboundRouter(root:string) {
+  process.env.GENESIS_LANES = '1'
+  process.env.LANES_DIR = root
+  const L = await import('./lanes.ts?drain-'+Math.random()) as typeof import('./lanes.ts')
+  L.lanesInit({role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,httpPort:0,log:quiet,authOk:()=>true})
+  const http = await listenLanes(L)
   const body = (msgId:number)=>JSON.stringify({msgId,to:'peer',text:'question',callId:'call-'+msgId})
-  const post = async (id:number)=>(await fetch('http://127.0.0.1:'+port+'/lanes/outbound',{method:'POST',body:body(id)})).status
-  return {L,post,body,port,entered:entered.promise,close:async()=>{server.close(); await L.stopLanes()}}
+  const post = async (id:number)=>(await fetch('http://127.0.0.1:'+http.port+'/lanes/outbound',{method:'POST',body:body(id)})).status
+  return {...http,post,body}
 }
 
 test('review7 3 drain an accepted split outbound before close and reject new requests', async()=>{
