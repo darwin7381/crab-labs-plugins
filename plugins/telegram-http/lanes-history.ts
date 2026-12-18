@@ -30,8 +30,8 @@ export class LaneHistory {
     this.db = openState(path,reader)
     if (reader) return
     const db = this.db
-    db.exec("PRAGMA synchronous=NORMAL")
     try {
+      db.exec("PRAGMA synchronous=NORMAL")
       db.transaction(() => {
         db.exec(`
       CREATE TABLE IF NOT EXISTS src(id INTEGER PRIMARY KEY, journal TEXT, ident TEXT, name TEXT,

@@ -346,10 +346,19 @@ const takingItems = () => takeModeActive(itemReceiver?.mode)
 const modeTimers: Array<ReturnType<typeof setTimeout>> = []
 const timers = new Set<ReturnType<typeof setTimeout>>()
 let stopping: Promise<void> | undefined
+// A fatal read has already latched the Journal fault and scheduled the
+// alert. Don't turn that same exception into a process-fatal timer error.
+function scheduled(fn: () => void) {
+  return () => {
+    if (stopping) return
+    try { fn() } catch (e) { if (!journal?.failed) throw e }
+  }
+}
 function later(fn: () => void, ms: number) {
+  const run = scheduled(fn)
   const timer = setTimeout(() => {
     timers.delete(timer)
-    if (!stopping) fn()
+    run()
   }, ms)
   timers.add(timer)
   return timer
@@ -387,17 +396,20 @@ export function deliveryModeChanged(): void {
   for (const timer of modeTimers.splice(0)) clearTimeout(timer)
   if (probeTimer) { clearTimeout(probeTimer); probeTimer = null }
   if (itemReceiver?.mode.checking) return
-  modeTimers.push(setInterval(followupTick, 1_000), setInterval(dueTick, 1_000))
+  modeTimers.push(setInterval(scheduled(followupTick), 1_000), setInterval(scheduled(dueTick), 1_000))
   for (const timer of modeTimers) timer.unref()
   if (takingItems()) { if (itemReceiver?.mode.canReceive) sweepQueue(); return }
-  modeTimers.push(setTimeout(sweepQueue, 2_000), setInterval(sweepQueue, 10_000), setInterval(floodTick, 10_000))
+  modeTimers.push(setTimeout(scheduled(sweepQueue), 2_000), setInterval(scheduled(sweepQueue), 10_000), setInterval(scheduled(floodTick), 10_000))
   for (const timer of modeTimers) timer.unref()
   if (S.wall) armProbe(Math.max(1_000, S.wall.probe_at - Date.now()))
 }
 
 // ------------------------------------------------------------------ init
 export function lanesInit(deps: LanesDeps): void {
+  let alerted = false
   const failed = (e: unknown) => {
+    if (alerted) return
+    alerted = true
     LANES_ON = false
     lanesStartup = 'failed'
     void stopLanes().catch(err => deps.log('error', 'lanes: state close failed: ' + err))
@@ -406,11 +418,7 @@ export function lanesInit(deps: LanesDeps): void {
     try { deps.stateAlert?.(message) } catch { deps.log('error','lanes: system alert failed') }
   }
   try {
-    const ready = startLanes(deps)
-    if (!ready && deps.role === 'tg') {
-      const owner = journal
-      owner.onStateError(error=>{ if (journal===owner) failed(error) })
-    }
+    const ready = startLanes(deps, failed)
     if (ready) {
       const owner = journal, enabled = LANES_ON
       lanesStartup = 'rebuilding'
@@ -426,7 +434,7 @@ export function lanesInit(deps: LanesDeps): void {
   } catch (e) { failed(e) }
 }
 
-function startLanes(deps: LanesDeps): void | Promise<void> {
+function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promise<void> {
   D = deps
   LANES_DIR = process.env.LANES_DIR ?? join(deps.workspaceDir, '.lanes')
   setJevKeyDefault(join(deps.workspaceDir, '.secrets', 'typesafe.env'))      // lanes-golive: the fleet's key place (the agent's workspace .secrets)
@@ -443,6 +451,8 @@ function startLanes(deps: LanesDeps): void | Promise<void> {
     journal = new Journal(join(deps.stateDir ?? LANES_DIR, 'lanes', 'state.db'))
     journal.load(!!itemReceiver, LANES_DIR, stateWarning)
     if (journal.projectionsReady) return journal.projectionsReady
+    const owner = journal
+    owner.onStateError(error => { if (journal === owner) failed(error) })
     try { prepareLaneHistory(LANES_DIR, journal.path) }
     catch (e) { D.log('warn', `lanes: journal index unavailable: ${e}`) }
     loadState()
@@ -485,15 +495,14 @@ function startLanes(deps: LanesDeps): void | Promise<void> {
     }
     if (S.steering) { S.steering = {}; saveState() }
     archiveOldLanes()
-    const owner = journal
     later(() => expireState(owner), 120_000).unref()
-    timers.add(setInterval(() => {
+    timers.add(setInterval(scheduled(() => {
       archiveOldLanes()
       expireState(journal)
-    }, 3600_000).unref())
+    }), 3600_000).unref())
     deliveryModeChanged()
-    timers.add(setInterval(() => { if (journal===owner && !lanesStartup) { void main.tick(); checkLaneStalls() } }, 5_000).unref())       // M2: kill -0, the stuck rule; M1: the offer
-    timers.add(setInterval(() => { if (journal===owner && !lanesStartup) checkMainTranscript() }, 2_000).unref())
+    timers.add(setInterval(scheduled(() => { if (journal===owner && !lanesStartup) { void main.tick(); checkLaneStalls() } }), 5_000).unref())       // M2: kill -0, the stuck rule; M1: the offer
+    timers.add(setInterval(scheduled(() => { if (journal===owner && !lanesStartup) checkMainTranscript() }), 2_000).unref())
     // lanes-topics (item 4): a worker closed before the previous daemon stopped, its topic not finished yet (only `pending` ones: older closed lanes untouched)
     later(() => { for (const l of viewStateRows(S.lanes, laneViewFields)) if (l.status === 'closed' && l.topic_close === 'pending' && !l.topic_done && !running.has(l.id)) void finishTopic(S.lanes[l.id], '關閉時 daemon 重啟，開機後補上') },
       num('LANES_TOPIC_SWEEP_MS', 3_000)).unref()
@@ -4527,8 +4536,8 @@ function queueSteering(lane: Lane, left: SteerRec[], why: string): void {
 }
 let steerTimer: ReturnType<typeof setInterval> | null = null
 function armSteerTimer(): void {
-  if (steerTimer) return
-  steerTimer = setInterval(() => {
+  if (stopping || steerTimer) return
+  steerTimer = setInterval(scheduled(() => {
     for (const id of Object.keys(S?.steering ?? {})) {
       const lane = laneById(id)
       if (lane && running.has(id)) syncSteer(id)
@@ -4536,7 +4545,7 @@ function armSteerTimer(): void {
       else delete S.steering![id]
     }
     if (!Object.keys(S?.steering ?? {}).length && steerTimer) { clearInterval(steerTimer); steerTimer = null }
-  }, 500)
+  }), 500)
   steerTimer.unref?.()
 }
 /** what Joey wrote last into this run: its notify_joey and ask_joey answer THAT message (E4), not the one that started the run */
@@ -4935,7 +4944,7 @@ function returnClosedLaneItems(): void {
       if (done && pending[id] === version) { delete pending[id]; saveState() }
     }).catch(err => D.log('warn', `lanes: hand back closed lane Item ${id}: ${err}`)).finally(() => {
       returningItems.delete(id)
-      if (pending[id] !== undefined && !returnRetry)
+      if (!stopping && pending[id] !== undefined && !returnRetry)
         returnRetry = setTimeout(() => { returnRetry = undefined; returnClosedLaneItems() }, 2000).unref()
     })
   }
@@ -5209,8 +5218,9 @@ function wallUp(w: { kind: string; text: string }, by: string, requeued = 0): vo
 // two chains of probes for as long as it lasted.)
 let probeTimer: ReturnType<typeof setTimeout> | null = null
 function armProbe(ms: number): void {
+  if (stopping) return
   if (probeTimer) clearTimeout(probeTimer)
-  probeTimer = setTimeout(() => { probeTimer = null; probeTick() }, ms)
+  probeTimer = setTimeout(scheduled(() => { probeTimer = null; probeTick() }), ms)
   ;(probeTimer as any).unref?.()
 }
 /** While the lanes' wall is up: a queued event is the probe when there is one (pump starts exactly one run); with an
@@ -6492,7 +6502,7 @@ function sessionBusy(it: QItem): boolean {
     logos('lane.session_busy', { lane: lane.id, event: it.ev.id, session_id: sid, holder })
     D.log('warn', `lanes: session ${sid} of ${lane.id} is live in process ${holder}: ${it.ev.id} waits (two processes on one id fork its history)`)
   }
-  if (!busyRetry) { busyRetry = setTimeout(() => { busyRetry = null; pump() }, SESSION_BUSY_RETRY_MS()); (busyRetry as any).unref?.() }
+  if (!stopping && !busyRetry) { busyRetry = setTimeout(scheduled(() => { busyRetry = null; pump() }), SESSION_BUSY_RETRY_MS()); (busyRetry as any).unref?.() }
   return true
 }
 /** Keep refused rows on their queue record when a coalesced take gave only part of a run. */
