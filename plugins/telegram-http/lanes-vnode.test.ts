@@ -498,3 +498,51 @@ test('review5 1 a locked peer_claims observer cannot leave the previous Call usa
     expect(()=>L.savedMainCall('peer','424',new Date().toISOString(),root)).toThrow(/unavailable/)
   } finally { L.useItemReceiver(undefined); await L.stopLanes() }
 })
+
+test('review5 6 even a caught reader fault forbids the open COMMIT and retained statements', async ()=>{
+  const {L,journal:j,file,alerts} = await router()
+  const db = j['store']!.db
+  using reader = openState(file,true)
+  try {
+    const {stateFailure} = await import('./lanes-sqlite.ts')
+    const write = db.query('UPDATE meta SET invalid=invalid+1')
+    const tx = db.transaction(()=>{
+      write.run()
+      try { stateFailure(reader,Error('broken state')) } catch {}
+    })
+    expect(()=>tx.immediate()).toThrow('broken state')
+    expect(db.inTransaction).toBe(false)
+    expect(()=>write.run()).toThrow()
+    expect(reader.query('SELECT invalid FROM meta').get()).toEqual({invalid:0})
+    expect(alerts).toHaveLength(1)
+  } finally { await L.stopLanes() }
+})
+
+test('review5 6 a late ledger lookup cannot reopen an independent writer after failure', async ()=>{
+  const {L,journal:j,file,root} = await router()
+  try {
+    const {stateFailure} = await import('./lanes-sqlite.ts')
+    expect(()=>stateFailure(j['store']!.db,Error('failed'))).toThrow()
+    await L.stopLanes()
+    writeFileSync(join(root,'workspace','ledger.jsonl'),'{"kind":"action","text":"late"}\n')
+    try { L.ledgerQueryTool({kind:'action'}) } catch {}
+    using reader = openState(file,true)
+    expect(reader.query("SELECT count(*) n FROM ledger").get()).toEqual({n:0})
+    using writer = openState(file) // no leaked lease after the stop
+  } finally { closeLaneHistory(file); await L.stopLanes() }
+})
+
+test('review5 8 failed quarantine acknowledgement latches before any later state writes', async ()=>{
+  const {L,journal:j,alerts,file} = await router()
+  const db = j['store']!.db
+  try {
+    db.exec(`INSERT INTO pending_items(event,payload) VALUES('c','X');
+      CREATE TRIGGER reject BEFORE UPDATE ON quarantined_items BEGIN SELECT RAISE(ABORT,'alert ack rejected'); END`)
+    expect(()=>j.flushItems(quiet)).toThrow('alert ack rejected')
+    expect(j.failed).toBe(true)
+    expect(()=>j.write('msg','late','queued')).toThrow()
+    expect(alerts.filter(m=>m.includes('lanes disabled'))).toHaveLength(1)
+    using reader = openState(file,true)
+    expect(reader.query('SELECT alerted FROM quarantined_items').get()).toEqual({alerted:0})
+  } finally { await L.stopLanes() }
+})
