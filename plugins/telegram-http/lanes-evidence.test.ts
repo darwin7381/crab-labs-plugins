@@ -570,9 +570,9 @@ for (const damage of ['json','shape','writer']) test('review4 7 quarantine one '
   const {root,file,src} = fixture()
   process.env.GENESIS_LANES='1'
   let L = await import('./lanes.ts?quarantine-'+damage) as typeof import('./lanes.ts')
-  const alerts:string[]=[], errors:string[]=[], attempts:string[]=[]
+  const alerts:string[]=[], errors:string[]=[], attempts:string[]=[], kinds:string[]=[]
   const deps = {role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,
-    stateAlert:(m:string)=>alerts.push(m),log:(level:string,m:string)=>{ if (level==='error') errors.push(m) }} as any
+    stateAlert:(m:string,kind:string)=>{alerts.push(m); kinds.push(kind)},log:(level:string,m:string)=>{ if (level==='error') errors.push(m) }} as any
   const attach = (write: (w:any)=>void) => L.useItemReceiver({mode:{active:true}} as any,
     {rejectedSelfCreates:()=>[],recordItemWrite:write} as any)
   const stop = async()=>{L.useItemReceiver(undefined); await L.stopLanes()}
@@ -602,6 +602,7 @@ for (const damage of ['json','shape','writer']) test('review4 7 quarantine one '
       expect(attempts.filter(id=>id==='b')).toEqual(['b'])
       expect(alerts).toHaveLength(1)
       expect(errors).toEqual(alerts)
+      expect(kinds).toEqual(['quarantine'])
       expect(alerts[0]).not.toContain('private report')
       expect(L.LANES_ON).toBe(true)
       const db = L.__journal()['store']!.db

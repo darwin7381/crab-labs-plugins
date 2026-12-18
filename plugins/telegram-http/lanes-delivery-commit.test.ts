@@ -196,3 +196,29 @@ for (const state of ['bound','offered','wake']) test('review3 '+(state==='bound'
     rmSync(root,{recursive:true,force:true})
   }
 })
+
+for (const busy of [true,false]) test('review4 4 hook retries only before the first external bind, busy='+busy, async () => {
+  const {main,env,submit,db,root,journal,notif} = fixture()
+  await submit()
+  const {receiver,attempts} = claimFixture(root), failures:unknown[] = []
+  env.itemReceiver = ()=>({...receiver,receive:async()=>({given:new Set(['i'])})} as any)
+  env.deliveryFailure = e=>failures.push(e)
+  journal.write('msg','one','queued',{kind:'joey',via:'tg',notif,onsen_items:[{kind:'control',onsen_item_id:'i'}]})
+  const hook = {event:'PostToolUse',pid:123,session_id:sid,prompt_id:'p',tool_name:'Read'}
+  if (busy) {
+    const store = journal['store']!, original = store.writePull.bind(store)
+    let first = true
+    store.writePull = (...args)=>{
+      if (first) { first=false; throw Object.assign(Error('busy'),{errno:5}) }
+      return original(...args)
+    }
+    expect((await main.mainEvent(hook)).additionalContext).toContain('one')
+    expect(failures).toEqual([])
+  } else {
+    db.exec("CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN NEW.rec='wake' BEGIN SELECT RAISE(ABORT,'reject'); END")
+    await expect(main.mainEvent(hook)).rejects.toThrow('reject')
+    expect(journal.get('msg','one')?.state).toBe('queued')
+    expect(failures).toHaveLength(1)
+  }
+  expect(attempts).toEqual(['in_session'])
+})
