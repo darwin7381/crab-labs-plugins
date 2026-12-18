@@ -89,7 +89,11 @@ export class Journal {
   constructor(readonly path: string, private clock: () => number = Date.now, private readonly reader = false) {
     this.path = databasePath(path)
   }
-  observe(fn: (row: Row, line: Record<string, unknown>) => void): void { this.observers.push(fn) }
+  observe(fn: (row: Row, line: Record<string, unknown>) => void, consistency?: 'required'): void {
+    this.observers.push((row,line)=>{
+      try { fn(row,line) } catch (e) { this.observerError(e,consistency==='required') }
+    })
+  }
   /** WO-147 (Onsen step 4a): read-only observers of every line as written, `wake` lines included (the observers above see folded records only, and a `wake`
    *  line folds into none); not called by load(). Never throw into a write. */
   private lineObservers: Array<(line: Record<string, unknown>) => void> = []
@@ -256,12 +260,15 @@ export class Journal {
 
   // The hook has no context until pull returns. Bindings, nested claim
   // snapshots, ancillary main state and wakes share the outer commit.
-  writePull(items:{id:string; fields:Record<string,unknown>}[], bind:()=>void, wakes:string[], prompt:string) {
+  writePull(items:{id:string; fields:Record<string,unknown>}[], bind:(bound:Row[])=>void, wakes:string[], prompt:string) {
     this.checked(()=>this.open().writePull(()=>{
-      for (const {id,fields} of items) this.write('msg',id,'bound',fields)
-      bind()
+      const bound = items.map(({id,fields})=>this.write('msg',id,'bound',fields)!)
+      bind(bound)
       for (const id of wakes) this.write('wake',id,'wake',{reason:`pulled into the running turn ${prompt}`})
     }))
+    // A required observer may have latched a fault after COMMIT. The hook
+    // must still refuse delivery even though this batch cannot roll back.
+    if (this.fault) throw this.fault
   }
 
   private fold(line:Change, result:ReturnType<LaneStore['write']>) {
@@ -287,8 +294,14 @@ export class Journal {
   }
 
   private notify(line:Change,row:Row|null) {
-    if (row) for (const o of this.observers) { try { o(row, line) } catch {} }
-    for (const o of this.lineObservers) { try { o(line) } catch {} }
+    if (row) for (const o of this.observers) o(row,line)
+    for (const o of this.lineObservers) {
+      try { o(line) } catch (e) { this.observerError(e,false) }
+    }
+  }
+  private observerError(e:unknown, required:boolean) {
+    if (required || fatal(e)) this.fail(e)
+    else console.error('lanes: journal observer failed',e)
   }
 
   get(rec: Table, id: string): Row | undefined {

@@ -493,8 +493,10 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
       writer: () => takingItems() ? itemWriter : undefined,
     })
     journal.observe((_row, line) => {
-      if ((line.rec === 'main' && !('peer_claims' in line)) || (line.rec === 'msg' && line.state === 'bound' && !line.handled_by)) journalMainPeerClaims()
-    })
+      // New prompt and pull bindings record their own snapshot before commit.
+      if ((line.rec === 'main' && !('peer_claims' in line)) ||
+          (line.rec === 'msg' && line.state === 'bound' && !line.handled_by && !line.bound_at)) journalMainPeerClaims()
+    },'required')
     main.initMain()
     // Boot cuts run before the live generation is selected. Reconcile even
     // when the previous daemon persisted a release but lost its SQL update.
@@ -615,7 +617,7 @@ function mainEnv() {
     },
     context: mainContext, modelRefused: D.modelRefused, sessionRegistered: D.sessionRegistered, clearQuiet: D.clearQuiet, watchLine: D.watchLine, restartNote: D.restartNote, crawlHint: D.crawlHint,
     // PL7 (M4): an item is owed to the main (offered, pulled, wakes) only while its event carries an open main obligation
-    owed: itemOwed,
+    owed: itemOwed, recordPeerClaims: journalMainPeerClaims,
     // 002q (M3), 002w (B, gap 9): the main's Stop check: of these events, what the main still owes on each (events.mainObs: a Joey line, a peer's answer, a
     // receipt, handed to it or open on what it owns; met, requested, dropped or merged owes nothing). Who asked (Joey for his own messages), the first words.
     mainOwed,
@@ -7198,20 +7200,27 @@ function heldPeerReply(to: string, quote: unknown, calls: HeldCall[], bound: { i
 
 // Keep the turn's peer claims with its journal transitions. A retry can reconstruct what the
 // submitting turn held even after another prompt or a daemon restart has released those claims.
-export function journalMainPeerClaims(): void {
+export function journalMainPeerClaims(bound:Row[] = []): void {
+  if (!journal || stopping || journal.failed || !itemReceiver) return
+  try { recordMainPeerClaims(bound) }
+  catch (e) { journal.fail(e); throw e }
+}
+function recordMainPeerClaims(bound:Row[]) {
   const g = main?.currentGen()
   if (!g || !journal || !itemReceiver) return
   const calls = (g.state === 'in_turn' ? itemReceiver.claims.callsInTurn('main', g.prompt_id) : []).filter(c => c.call && !c.scheduled)
-  const bindings = calls.length ? mainTurn()?.events ?? [] : []
+  // The live fold is intentionally unchanged until the outer commit. New
+  // bindings displace carried work just as turnWork() will after commit.
+  const turn = calls.length ? main.turnWork(g,g.prompt_id) : undefined
+  const incoming = bound.filter(r=>r.kind!=='digest' && r.event).map(r=>String(r.event))
+  const ids = turn && !(turn.carried && incoming.length) ? [...turn.events,...incoming] : incoming
+  const bindings = [...new Set(ids)].map(id=>events.get(id)).filter((e):e is Row=>!!e)
   const held = calls.flatMap(c => {
     const event = bindings.find(e => e.onsen_items?.some((r: ItemRef) => r.kind === 'call' && r.onsen_item_id === c.item))
     return event ? [{ ...c, claim: itemReceiver!.claims.receipt?.(c.item), event: event.id }] : []
   })
   if (JSON.stringify(g.peer_claims ?? []) !== JSON.stringify(held) || (g.state === 'in_turn' && g.peer_claims === undefined)) {
-    // Claims and the turn can already have changed. A rejected snapshot
-    // would leave stale authority even if it was only a constraint error.
-    try { journal.write('main', g.id, g.state, { peer_claims: held }) }
-    catch (e) { journal.fail(e); throw e }
+    journal.write('main', g.id, g.state, { peer_claims: held })
   }
 }
 export function savedMainCall(to: string, ref: string, at: string, stateDir: string): CallReply | null {

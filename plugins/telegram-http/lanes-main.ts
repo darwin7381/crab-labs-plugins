@@ -147,6 +147,8 @@ export type MainEnv = {
   /** lanes-golive (C3): items the main's turn took in (bound: offered and opened a turn, or pulled at a boundary): with lanes on this is the one evidence
    *  that the main has a delivery (the fleet's transcript receipt is not read for it), e.g. a scheduler run's start receipt */
   bound?: (items: Row[]) => void
+  /** Record ownership using the transaction's bound rows, before any wake or observer. */
+  recordPeerClaims?: (bound: Row[]) => void
   /** WO-128 (item 9): M1 offered an idle (or walled, its probe) main an item: one wake of the main */
   woke?: (item: Row, o: { gen: string; probe: boolean }) => void
   /** WO-128 (item 4): what waits on the main's decision in its mailbox, as lines for the context the main gets back (registration, a resumed main's first
@@ -1207,11 +1209,12 @@ export function createMain(E: MainEnv) {
       ...(r.carried_resume ? { resume_told:prompt } : {}) } }))
     let received = false
     const ids = got.map(r=>r.id)
-    const bind = () => {
+    const bind = (bound:Row[]) => {
       finishFirst(g.session_id)
       if (closing) setTurn(g, 'in_turn', { stop_held: true })
       delivered(ids)
       received = bindClaims(got,prompt,g.session_id)
+      E.recordPeerClaims?.(bound)
     }
     recordDelivery(()=>J().writePull(bindings, bind, ids, prompt), ()=>received)
     try { E.bound?.(got.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }
@@ -1659,11 +1662,12 @@ export function createMain(E: MainEnv) {
     }
     bindClaims(accepted,prompt,g.session_id)
     const at = new Date().toISOString()
-    recordDelivery(() => {
-      for (const r of accepted) J().write('msg', r.id, 'bound', { gen: g.id, prompt_id: prompt, bound_at: at,
+    if (accepted.length) recordDelivery(() => {
+      const bindings = accepted.map(r=>({id:r.id,fields:{ gen: g.id, prompt_id: prompt, bound_at: at,
         ...(countdown() && { interrupted_countdown: alarm!.id }),
         ...(isResume(r) && !receiver?.claims.owns(r.onsen_items[0].onsen_item_id) ? { resume_claim: { session: g.session_id, prompt } } : {}),
-        ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) })
+        ...(r.carried_resume ? { resume_told: ids && identifies(ids, r) ? prompt : null } : {}) }}))
+      J().writePull(bindings,bound=>E.recordPeerClaims?.(bound),[],prompt)
     })
     for (const r of accepted) if (isResume(r)) resumes.resolveInput(r.onsen_items[0].onsen_item_id, true)
     if (accepted.length) { try { E.bound?.(accepted.map(r => J().get('msg', r.id)!)) } catch (e) { E.log('warn', `lanes: bound hook: ${e}`) }; recordDelivery(()=>delivered(accepted.map(r => r.id))) }

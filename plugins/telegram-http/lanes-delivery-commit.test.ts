@@ -444,3 +444,44 @@ for (const lost of [false,true]) test('review6 1 restart clears released Call au
   expect(next.main.currentGen()?.peer_claims).toEqual([])
   expect(next.L.savedMainCall('peer','424',new Date().toISOString(),root)).toEqual({reply_to:'424'})
 })
+
+test('review6 4 the first committed wake already contains the real peer evidence', async()=>{
+  const {j,pull,root} = await peerPull()
+  const db = j['store']!.db
+  db.exec(`CREATE TRIGGER evidence_first BEFORE INSERT ON transitions WHEN NEW.rec='wake' AND NEW.id='one'
+    AND NOT EXISTS (SELECT 1 FROM rows WHERE rec='main' AND json_extract(fields,'$.peer_claims[0].call')='424')
+    BEGIN SELECT RAISE(ABORT,'wake without ownership'); END`)
+  expect((await pull()).block).toContain('secret-body')
+  const wake = db.query("SELECT ts FROM transitions WHERE rec='wake' AND id='one'").get() as {ts:string}
+  expect(Journal.peerTurn(j.path,wake.ts,'424',root).lastMain?.peer_claims).toMatchObject([{item:'i',claim:'c',event:'e',call:'424'}])
+})
+
+test('review6 4 rejected real peer evidence denies the hook body and rolls back bound and wake', async()=>{
+  const {j,pull,alerts,reports} = await peerPull()
+  j['store']!.db.exec(`CREATE TRIGGER reject_claim BEFORE INSERT ON transitions
+    WHEN json_extract(NEW.fields,'$.peer_claims[0].call')='424' BEGIN SELECT RAISE(ABORT,'reject claim'); END`)
+  await expect(pull()).rejects.toThrow('reject claim')
+  expect(reports).toEqual(['in_session'])
+  expect(j.failed).toBe(true)
+  expect(alerts).toHaveLength(1)
+  using db = openState(j.path,true)
+  expect(db.query("SELECT state FROM rows WHERE rec='msg' AND id='one'").get()).toEqual({state:'queued'})
+  expect(db.query("SELECT count(*) AS n FROM transitions WHERE rec='wake' AND id='one'").get()).toEqual({n:0})
+})
+
+test('review6 4 optional observer errors are visible, consistency errors latch the Journal', () => {
+  const {journal:j} = fixture(), logs:string[] = []
+  const original = console.error
+  try {
+    console.error = (...args)=>{ logs.push(args.join(' ')) }
+    j.observe(()=>{ throw Error('row observer') })
+    j.observeLines(()=>{ throw Error('line observer') })
+    j.write('event','e','open')
+    expect(j.failed).toBe(false)
+    expect(logs.join(' ')).toContain('row observer')
+    expect(logs.join(' ')).toContain('line observer')
+    j.observe(()=>{ throw Error('evidence') },'required')
+    expect(()=>j.writePull([{id:'one',fields:{}}],quiet,[],'p')).toThrow('evidence')
+    expect(j.failed).toBe(true)
+  } finally { console.error = original }
+})
