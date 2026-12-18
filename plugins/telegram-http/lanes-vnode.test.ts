@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { rotateJournal } from './journal-files.ts'
+import { unarchive } from './tools/lanes-unarchive.ts'
 import { Journal } from './lanes-state.ts'
 import { catchUpState, exportState, importState, openState, recoverPublication, retireIndexes, stageImport } from './lanes-store.ts'
 
@@ -122,7 +124,11 @@ test('publication recovery, cleanup, identity check, index retirement, export an
 
 async function router(mentions?: () => Promise<null>) {
   const { root, dir, file } = fixture()
+  const enabled = process.env.GENESIS_LANES
+  process.env.GENESIS_LANES = '1'
   const L = await import('./lanes.ts?vnode-' + randomUUID()) as typeof import('./lanes.ts')
+  if (enabled === undefined) delete process.env.GENESIS_LANES
+  else process.env.GENESIS_LANES = enabled
   const alerts: string[] = [], offers: unknown[] = []
   const previous = process.env.LANES_DIR
   process.env.LANES_DIR = join(root, 'workspace')
@@ -135,13 +141,25 @@ async function router(mentions?: () => Promise<null>) {
     else process.env.LANES_DIR = previous
   }
   expect(L.lanesStartup).toBeUndefined()
+  expect(L.LANES_ON).toBe(true)
   return { L, root, dir, file, alerts, offers, journal: L.__journal() }
+}
+
+async function queueDelivery(L: typeof import('./lanes.ts')) {
+  L.__setMainConnected('mcp-test')
+  await L.__mainEvent({ event: 'Stop', pid: process.pid })
+  const meta = { chat_id: '1', message_id: '1', user: 'joey' }
+  await L.routeEvent({ id: 'tg-1-1', source: 'telegram', from: 'joey', text: 'test', meta,
+    notif: { method: 'notifications/claude/channel', params: { content: 'test', meta } } } as any)
+  await Bun.sleep(0)
 }
 
 // Linux continues to read the old descriptors. Inject Apple's extended error
 // at the actual SQLite step, and only when the name no longer maps to the open inode.
-for (const method of ['get', 'iterate'] as const) test('moved inode disables the router once on ' + method, async () => {
-  const { L, dir, file, alerts, journal } = await router()
+for (const route of ['get', 'iterate', 'pump'] as const) test('moved inode disables the router once on ' + route, async () => {
+  const method = route === 'get' ? 'get' : 'iterate'
+  const gate = Promise.withResolvers<null>()
+  const { L, dir, file, alerts, journal, offers } = await router(() => gate.promise)
   const reader = openState(file, true), original = Database.prototype.prepare, inode = identity(file)
   const displaced = dir + '.old'
   try {
@@ -159,14 +177,21 @@ for (const method of ['get', 'iterate'] as const) test('moved inode disables the
     } as typeof original
     const statement = reader.prepare('SELECT COUNT(*) n FROM rows')
     expect(statement.get()).toEqual({ n: 0 })
+    if (route === 'pump') await queueDelivery(L)
     renameSync(dir, displaced)
     mkdirSync(dir)
     writeFileSync(file, 'replacement')
     try {
-      const read = () => method === 'get' ? statement.get() : journal.rows('event')
-      expect(read).toThrow()
-      expect(read).toThrow()
-      expect(() => journal.write('event', 'late', 'closed')).toThrow()
+      if (route === 'pump') {
+        gate.resolve(null)
+        await Bun.sleep(0)
+        expect(offers).toBeEmpty()
+      } else {
+        const read = () => method === 'get' ? statement.get() : journal.rows('event')
+        expect(read).toThrow(/SQLITE_IOERR_VNODE/)
+        expect(read).toThrow(/SQLITE_IOERR_VNODE/)
+      }
+      expect(() => journal.write('event', 'late', 'closed')).toThrow(/SQLITE_IOERR_VNODE/)
       await Promise.resolve()
       expect(L.LANES_ON).toBe(false)
       expect(L.lanesStartup).toBe('failed')
@@ -175,6 +200,7 @@ for (const method of ['get', 'iterate'] as const) test('moved inode disables the
       expect(readFileSync(file, 'utf8')).toBe('replacement')
     } finally { statement.finalize() }
   } finally {
+    gate.resolve(null)
     Database.prototype.prepare = original
     reader.close()
     await L.stopLanes()
@@ -186,12 +212,7 @@ test('shutdown waits for an in-flight digest, cancels queued pumps and closes ev
   let reads = 0
   const { L, root, offers, journal } = await router(() => { reads++; return gate.promise })
   try {
-    L.__setMainConnected('mcp-test')
-    await L.__mainEvent({ event: 'Stop', pid: process.pid })
-    const meta = { chat_id: '1', message_id: '1', user: 'joey' }
-    await L.routeEvent({ id: 'tg-1-1', source: 'telegram', from: 'joey', text: 'test', meta,
-      notif: { method: 'notifications/claude/channel', params: { content: 'test', meta } } } as any)
-    await Bun.sleep(0)
+    await queueDelivery(L)
     expect(reads).toBe(1)
     void L.__main().pump('own')
     let stopped = false
@@ -220,5 +241,27 @@ test('cleanup refuses an unexpected nested database in a disposable archive', ()
     const before = files(nested)
     expect(() => recoverPublication(src, file)).toThrow(/archive entry/)
     expect(files(nested)).toEqual(before)
+  } finally { db.close(true) }
+})
+
+test('legacy rollback refuses to rename a pending directory containing state.db', async () => {
+  const { root } = fixture()
+  const file = join(root, '.lanes-unarchive.pending', 'state.db')
+  const db = openState(file)
+  try {
+    const before = files(file)
+    await expect(unarchive(root, root, true)).rejects.toThrow()
+    expect(files(file)).toEqual(before)
+  } finally { db.close(true) }
+})
+
+test('JSONL rotation never moves a state directory mistaken for a segment', () => {
+  const { root } = fixture()
+  const segment = join(root, 'ledger.jsonl'), file = join(segment, 'state.db')
+  const db = openState(file)
+  try {
+    const before = files(file)
+    expect(() => rotateJournal(segment, 5, 1)).toThrow()
+    expect(files(file)).toEqual(before)
   } finally { db.close(true) }
 })
