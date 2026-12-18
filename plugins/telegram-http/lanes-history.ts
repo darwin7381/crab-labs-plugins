@@ -1,6 +1,6 @@
 // Only tg advances offsets for the separate ledger, lifecycle and routing files.
 // The inbox and watch use read-only connections to the same state database.
-import { connectionFailed } from './lanes-sqlite.ts'
+import { afterStateCommit, connectionFailed } from './lanes-sqlite.ts'
 import { stateHandle, statePath } from './lanes-store.ts'
 import { Database } from 'bun:sqlite'
 import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs'
@@ -157,7 +157,7 @@ export class LaneHistory {
         if (!found.has(row.ident)) this.db.query('DELETE FROM src WHERE id=?').run(row.id)
     })
     update.immediate()
-    this.live.set(name, { key, version })
+    afterStateCommit(this.db,()=>{ this.live.set(name, { key, version }) })
     return this
   }
 

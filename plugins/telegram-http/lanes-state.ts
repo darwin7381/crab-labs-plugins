@@ -1,7 +1,7 @@
 // Public lanes API. The store commits before publishing changes to live callers.
 import type { ItemWrite, ItemWriter } from './onsen-item-writes.ts'
 import { dirname } from 'node:path'
-import { checkState, fatal, lockState, onStateFailure, stateError } from './lanes-sqlite.ts'
+import { afterStateCommit, checkState, fatal, lockState, onStateFailure, stateError } from './lanes-sqlite.ts'
 import { peerHistory } from './peer-history.ts'
 import { databasePath, finishImport, LaneStore, projectionVersion, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
@@ -141,6 +141,10 @@ export class Journal {
     return past
   }
 
+  afterCommit(callback:()=>void) {
+    afterStateCommit(this.open().db,()=>callback)
+  }
+
   // The spool is outside SQLite. Retain the exact request, including the
   // original idempotency key, until the durable writer accepts it.
   private flushing = false
@@ -204,20 +208,26 @@ export class Journal {
   write(rec: RecKind, id: string, state: string, fields: Record<string, unknown> = {}, pending?:ItemWrite[]): Row | null {
     const line = this.change(rec,id,state,fields)
     const store = this.open()
-    const row = this.fold(line,this.checked(()=>store.write(line,pending)))
-    this.notify(line,row)
-    return row
+    let row: Row | null
+    this.checked(()=>store.write(line,pending,result=>{
+      row = result.row
+      afterStateCommit(store.db,()=>{
+        row = this.fold(line,result)
+        // Another line in this batch may update the same live object.
+        return ()=>this.notify(line,result.row)
+      })
+    }))
+    return row!
   }
 
-  // The hook has no context until pull returns. Publish neither the binding
-  // nor the wake if either fails. Claims.bind is synchronous and can throw.
+  // The hook has no context until pull returns. Bindings, nested claim
+  // snapshots, ancillary main state and wakes share the outer commit.
   writePull(items:{id:string; fields:Record<string,unknown>}[], bind:()=>void, wakes:string[], prompt:string) {
-    const bound = items.map(({id,fields})=>this.change('msg',id,'bound',fields))
-    const log = wakes.map(id=>this.change('wake',id,'wake',{reason:`pulled into the running turn ${prompt}`}))
-    const saved = this.checked(()=>this.open().writePull(bound,bind,log))
-    const rows = bound.map((line,i)=>this.fold(line,saved[i]!))
-    bound.forEach((line,i)=>this.notify(line,rows[i]!))
-    for (const line of log) this.notify(line,null)
+    this.checked(()=>this.open().writePull(()=>{
+      for (const {id,fields} of items) this.write('msg',id,'bound',fields)
+      bind()
+      for (const id of wakes) this.write('wake',id,'wake',{reason:`pulled into the running turn ${prompt}`})
+    }))
   }
 
   private fold(line:Change, result:ReturnType<LaneStore['write']>) {

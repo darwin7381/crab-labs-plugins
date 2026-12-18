@@ -115,9 +115,11 @@ export function createEvents(J: Journal, changed?: () => void, promises?: Promis
     const pending = typeof promises === 'object' && promises.writer()
       ? promises.prepare(e.id,obs,refs,previous) : undefined
     const row = J.write('event', e.id, obs.some(owed) ? 'open' : 'closed', { obligations: obs, ...f },pending)!
-    if (typeof promises === 'function') callbacks.set(e.id,()=>promises(e.id,obs,refs,previous))
-    try { flush(e.id) }
-    finally { try { changed?.() } catch {} }
+    J.afterCommit(()=>{
+      if (typeof promises === 'function') callbacks.set(e.id,()=>promises(e.id,obs,refs,previous))
+      try { flush(e.id) }
+      finally { try { changed?.() } catch {} }
+    })
     return row
   }
   /** the router: one record per inbound event (an existing record is returned as it is: a retry is the same event) */

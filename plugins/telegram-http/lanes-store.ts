@@ -141,7 +141,7 @@ function connectState(path: string, readonly: boolean) {
   // shared memory file. Only the writer above may create the main file.
   const db = openObserved(path)
   try {
-    if (official) observeState(db)
+    if (official || !readonly && !/\.(pending|import-[0-9a-f-]{36})$/i.test(path)) observeState(db)
     // Exercise Apple's persistent WAL default on the workstation, including child importers.
     if (process.env.LANES_TEST_PERSIST_WAL === '1') {
       const rc = db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 1)
@@ -362,19 +362,15 @@ export class LaneStore extends RowQueries {
     if (finished || prev?.state === terminal[rec as Table]) this.project(row, finished,n)
     return { row, oldLane: prev?.lane, ordinal:n }
   }
-  writePull(lines:Change[], bind:()=>void, wakes:Change[]) {
-    return this.db.transaction(() => {
-      const rows = lines.map(line=>this.apply(line))
-      bind()
-      for (const wake of wakes) this.apply(wake)
-      return rows
-    }).immediate()
+  writePull(apply:()=>void) {
+    this.db.transaction(apply).immediate()
   }
-  write(line: Change, pending?:ItemWrite[]) {
+  write(line: Change, pending?:ItemWrite[], stage?:(result:ReturnType<LaneStore['apply']>)=>void) {
     return this.db.transaction(() => {
       const result = this.apply(line)
       if (pending) for (const write of pending)
         this.db.query('INSERT INTO pending_items(event,payload) VALUES(?,?)').run(line.id,JSON.stringify(write))
+      stage?.(result)
       return result
     }).immediate()
   }

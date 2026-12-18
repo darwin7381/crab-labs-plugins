@@ -102,6 +102,48 @@ function sqliteError(db: Database, error: unknown): never {
   stateFailure(db,fault)
 }
 
+// Each connection has one synchronous transaction stack. A savepoint
+// release only merges its work into its parent. Run all folds before the
+// first observer so reentrant writes see the entire committed group.
+type Publication = () => void | (() => void)
+const pending = new WeakMap<Database,Publication[]>()
+export function afterStateCommit(db:Database, fold:Publication) {
+  const batch = pending.get(db)
+  if (batch) batch.push(fold)
+  else if (db.inTransaction) throw Error('state writes require a managed transaction')
+  else fold()?.()
+}
+
+function observeTransactions(db:Database) {
+  const transaction = db.transaction.bind(db)
+  db.transaction = ((fn: (...args:any[])=>any) => {
+    const tx = transaction(fn)
+    const wrap = (run:typeof tx) => function(this:unknown,...args:any[]) {
+      const parent = pending.get(db)
+      const batch = parent ?? []
+      const before = batch.length
+      // The only raw BEGINs outside db.transaction() are reader snapshots.
+      // Refuse to publish through an unmanaged transaction.
+      const unmanaged = !parent && db.inTransaction
+      if (!unmanaged) pending.set(db,batch)
+      let result
+      try { result = run.apply(this,args) }
+      catch (e) {
+        batch.length = before
+        throw e
+      } finally { if (!parent) pending.delete(db) }
+      if (!parent && batch.length) {
+        const observers = batch.map(fold=>fold())
+        for (const notify of observers) notify?.()
+      }
+      return result
+    }
+    const modes = {default:wrap(tx),deferred:wrap(tx.deferred),immediate:wrap(tx.immediate),exclusive:wrap(tx.exclusive)}
+    for (const run of Object.values(modes)) Object.assign(run,modes,{database:db})
+    return modes.default
+  }) as Database['transaction']
+}
+
 // Bun's query() calls prepare() on cache misses. Observe both preparation
 // and sqlite3_step, including errors raised only after yielding several rows.
 // Keep this local to state.db. Other SQLite databases retain their own policy.
@@ -111,6 +153,7 @@ export function observeState(db: Database) {
   // cached on this connection only, restoring the global limit synchronously.
   const path = canonical(db.filename)
   names.set(db,path)
+  observeTransactions(db)
   // COMMIT and BEGIN use prepared run() too. Keep ROLLBACK available
   // until Bun has unwound the failing transaction and any savepoint.
   const guard = (sql:string) => {
