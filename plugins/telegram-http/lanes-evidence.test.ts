@@ -565,7 +565,7 @@ for (const kind of ['run','msg']) test('review4 9 a 4000 character '+kind+' prev
 for (const damage of ['json','shape','writer']) test('review4 7 quarantine one '+damage+' failure and drain the next event across restart', async () => {
   const {root,file,src} = fixture()
   process.env.GENESIS_LANES='1'
-  const L = await import('./lanes.ts?quarantine-'+damage) as typeof import('./lanes.ts')
+  let L = await import('./lanes.ts?quarantine-'+damage) as typeof import('./lanes.ts')
   const alerts:string[]=[], errors:string[]=[], attempts:string[]=[]
   const deps = {role:'tg',agent:'test',workspaceDir:root,stateDir:root,transcriptDir:root,
     stateAlert:(m:string)=>alerts.push(m),log:(level:string,m:string)=>{ if (level==='error') errors.push(m) }} as any
@@ -591,6 +591,7 @@ for (const damage of ['json','shape','writer']) test('review4 7 quarantine one '
       if (id==='a') throw Error('spool rejected a')
     }
     for (let i=0; i<2; i++) {
+      L = await import('./lanes.ts?quarantine-'+damage+'-'+i) as typeof import('./lanes.ts')
       L.lanesInit(deps)
       attach(write)
       for (let tick=0;tick<3;tick++) L.dueTick()

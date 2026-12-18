@@ -13,6 +13,16 @@ export type Table = Exclude<RecKind, 'wake'>
 /** a folded record: its last state and every field its lines carried (created = the ts of its first line, n = creation order) */
 export type Row = { ts: string; rec: RecKind; id: string; state: string; created: string; n: number; version: number; [k: string]: any }
 
+type PendingItem = {serial:number; event:string; payload:string; attempts:number}
+const itemBatch = 32
+function reminder(payload:string): ItemWrite | undefined {
+  try {
+    const write = JSON.parse(payload)
+    if (typeof write?.key === 'string' && write.key && write.item?.kind === 'self' &&
+        Array.isArray(write.item.refs) && typeof write.item.body?.text === 'string') return write
+  } catch {}
+}
+
 export class Journal {
   private store?: LaneStore
   private fault?:Error
@@ -128,17 +138,53 @@ export class Journal {
   // The spool is outside SQLite. Retain the exact request, including the
   // original idempotency key, until the durable writer accepts it.
   private flushing = false
+  onQuarantine?: (message:string)=>void
   flushItems(writer:ItemWriter,event?:string) {
-    if (this.flushing || !this.store || this.reader) return
+    if (this.flushing || !this.store || this.reader) return false
     const db = this.open().db
     this.flushing = true
     try {
-      const first = db.query<{serial:number;payload:string},[string|null]>(
-        'SELECT * FROM pending_items WHERE ?1 IS NULL OR event=?1 ORDER BY serial LIMIT 1')
-      for (let next; (next=first.get(event ?? null));) {
-        writer(JSON.parse(next.payload))
-        db.query('DELETE FROM pending_items WHERE serial=?').run(next.serial)
+      const rows = event === undefined
+        ? db.query<PendingItem,[number]>('SELECT * FROM pending_items ORDER BY serial LIMIT ?').all(itemBatch)
+        : db.query<PendingItem,[string,number]>('SELECT * FROM pending_items WHERE event=? ORDER BY serial LIMIT ?').all(event,itemBatch)
+      if (!rows.length) return false
+
+      const blocked = new Set<string>(), done:number[] = [], retry:number[] = []
+      const bad:{serial:number;reason:string}[] = []
+      const until = performance.now()+8
+      let failure:unknown
+      for (const row of rows) {
+        // A completion must not overtake a temporarily rejected creation.
+        if (blocked.has(row.event)) continue
+        const write = reminder(row.payload)
+        if (!write) bad.push({serial:row.serial,reason:'invalid payload'})
+        else try { writer(write); done.push(row.serial) }
+        catch (e) {
+          if (row.attempts >= 2) bad.push({serial:row.serial,reason:'writer rejected three times'})
+          else {
+            blocked.add(row.event)
+            retry.push(row.serial)
+            failure ??= e
+          }
+        }
+        if (performance.now() >= until) break
       }
+
+      // Never call the external writer or alert sink in a SQLite transaction.
+      const ack = db.transaction(() => {
+        const remove = db.query('DELETE FROM pending_items WHERE serial=?')
+        for (const serial of done) remove.run(serial)
+        for (const serial of retry) db.query('UPDATE pending_items SET attempts=attempts+1 WHERE serial=?').run(serial)
+        for (const {serial,reason} of bad) {
+          db.query(`INSERT INTO quarantined_items(serial,event,payload,reason)
+            SELECT serial,event,payload,? FROM pending_items WHERE serial=?`).run(reason,serial)
+          remove.run(serial)
+        }
+      })
+      retryBusy(()=>ack.immediate())
+      for (const {serial,reason} of bad) this.onQuarantine?.('lanes: reminder '+serial+' quarantined ('+reason+')')
+      if (retry.length) throw failure
+      return rows.length === itemBatch || done.length+bad.length < rows.length
     } finally { this.flushing = false }
   }
 

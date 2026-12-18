@@ -368,6 +368,7 @@ function later(fn: () => void, ms: number) {
   return timer
 }
 function cancelTimers() {
+  drainingReminders = undefined
   for (const timer of modeTimers.splice(0)) clearTimeout(timer)
   for (const timer of timers) clearTimeout(timer)
   timers.clear()
@@ -465,6 +466,10 @@ function startLanes(deps: LanesDeps, failed: (e: unknown) => void): void | Promi
     if (journal.projectionsReady) return journal.projectionsReady
     const owner = journal
     owner.onStateError(error => { if (journal === owner) failed(error) })
+    owner.onQuarantine = message => {
+      deps.log('error',message)
+      try { deps.stateAlert?.(message) } catch { deps.log('error','lanes: system alert failed') }
+    }
     try { prepareLaneHistory(LANES_DIR, journal.path) }
     catch (e) { D.log('warn', `lanes: journal index unavailable: ${e}`) }
     loadState()
@@ -4646,9 +4651,19 @@ function settleCorrection(key: string, ref?: ItemRef): boolean {
   return true
 }
 
+let drainingReminders: Journal | undefined
 function retryPromiseWrites(): void {
-  if (!journal || journal.failed || !itemWriter || !takingItems()) return
-  try { journal.flushItems(itemWriter) }
+  const owner = journal
+  if (!owner || stopping || owner.failed || drainingReminders === owner || !itemWriter || !takingItems()) return
+  try {
+    if (owner.flushItems(itemWriter)) {
+      drainingReminders = owner
+      later(() => {
+        drainingReminders = undefined
+        if (journal === owner) retryPromiseWrites()
+      },1).unref()
+    }
+  }
   catch (e) { D.log('warn', 'lanes: pending reminder write failed: '+e) }
 }
 function restoreRejectedReminders(): void {

@@ -176,7 +176,15 @@ function connectState(path: string, readonly: boolean) {
           db.exec('UPDATE meta SET projection_version=0,projection_cursor=0')
       }).immediate()
     }
-    if (!readonly) db.exec(`CREATE TABLE IF NOT EXISTS pending_items(serial INTEGER PRIMARY KEY, event TEXT NOT NULL, payload TEXT NOT NULL)`)
+    if (!readonly) {
+      db.exec(`CREATE TABLE IF NOT EXISTS pending_items(serial INTEGER PRIMARY KEY, event TEXT NOT NULL,
+          payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS pending_items_event ON pending_items(event,serial);
+        CREATE TABLE IF NOT EXISTS quarantined_items(id INTEGER PRIMARY KEY, serial INTEGER NOT NULL,
+          event TEXT NOT NULL, payload TEXT NOT NULL, reason TEXT NOT NULL)`)
+      if (!db.query("SELECT 1 FROM pragma_table_info('pending_items') WHERE name='attempts'").get())
+        db.exec('ALTER TABLE pending_items ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0')
+    }
     return db
   } catch (e) { db.close(); throw e }
 }
@@ -949,10 +957,10 @@ export function exportState(input: string, output: string) {
   try {
     db.exec('BEGIN')
     // A legacy journal cannot replay outstanding external Item writes.
-    for (const name of ['pending_items']) {
+    for (const name of ['pending_items','quarantined_items']) {
       if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name)
           && db.query('SELECT 1 FROM '+name+' LIMIT 1').get())
-        throw Error('cannot export '+name+'. Restart the current writer to settle pending work, stop it and retry export.')
+        throw Error('cannot export '+name+'. Resolve outstanding reminders before export.')
     }
     const fd = openSync(tmp,'wx',0o600)
     let count = 0
