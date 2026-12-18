@@ -5,13 +5,15 @@ import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openS
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
-import { archiveDir, archivePath } from './lanes-gzip.ts'
+import { archiveDir, archivePath, readBlock, type Block } from './lanes-gzip.ts'
 import { expire, history } from './lanes-retention.ts'
 import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
 import type { Row, Table } from './lanes-state.ts'
 import schema from './lanes-schema.sql' with { type: 'text' }
 
+// Bump together with the seed in lanes-schema.sql whenever projection rules change.
+export const projectionVersion = 1
 export const terminal = { event: 'closed', run: 'exited', msg: 'done', main: 'gone' }
 export type Change = { ts: string; rec: string; id: string; state: string; [key: string]: any }
 export const statePath = (dir: string) => join(dir, 'lanes', 'state.db')
@@ -43,6 +45,14 @@ export function openState(path: string, readonly = false) {
       }).immediate()
     }
     if (version() !== 1) throw Error('unsupported state schema')
+    if (!readonly && !db.query("SELECT 1 FROM pragma_table_info('meta') WHERE name='projection_version'").get()) {
+      db.transaction(() => {
+        db.exec(`ALTER TABLE meta ADD COLUMN projection_version INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE meta ADD COLUMN projection_target INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE meta ADD COLUMN projection_cursor INTEGER NOT NULL DEFAULT 0;
+          CREATE TABLE IF NOT EXISTS waiting_events(n INTEGER PRIMARY KEY, body TEXT NOT NULL)`)
+      }).immediate()
+    }
     return db
   } catch (e) { db.close(); throw e }
 }
@@ -62,7 +72,7 @@ export function messageRefs(fields: Record<string, any>) {
   return refs
 }
 
-export type Meta = { n: number; messages: number; last_message: number; last_main: string | null; pid: number | null; invalid: number }
+export type Meta = { n: number; messages: number; last_message: number; last_main: string | null; pid: number | null; invalid: number; projection_version:number; projection_target:number; projection_cursor:number }
 const update = headers.split(',').slice(3).concat('fields').map(k => k + '=excluded.' + k).join(',')
 const upsert = `INSERT INTO rows(${headers},fields) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   ON CONFLICT(rec,id) DO UPDATE SET ${update}`
@@ -72,6 +82,34 @@ export class LaneStore extends RowQueries {
   constructor(path: string) { super(openState(path)) }
   close() { this.db.close() }
   meta() { return this.db.query<Meta, []>('SELECT * FROM meta').get()! }
+  // Positive cursor advances through the hot rows by rowid. Negative
+  // cursor -(block+1) advances by gzip member, decoding each at most once.
+  rebuildBatch() {
+    return this.db.transaction(() => {
+      const meta = this.meta()
+      if (meta.projection_version === projectionVersion) return true
+      let cursor = meta.projection_target === projectionVersion ? meta.projection_cursor : 0
+      if (cursor >= 0) {
+        const hits = this.db.query<Saved & {terminal:number},[number]>('SELECT * FROM rows WHERE n>? ORDER BY n LIMIT 64').all(cursor)
+        for (const hit of hits) this.project(decode(this.db,hit),!!hit.terminal)
+        cursor = hits.at(-1)?.n ?? -1
+      } else {
+        const block = this.db.query<Block,[number]>('SELECT * FROM blocks WHERE block>? ORDER BY block LIMIT 1').get(-cursor-1)
+        if (!block) {
+          this.db.query('UPDATE meta SET projection_version=?,projection_cursor=0').run(projectionVersion)
+          return true
+        }
+        const current = this.db.query('SELECT 1 FROM archived WHERE n=? AND block=?')
+        for (const entry of readBlock(this.db,block)) {
+          if ('row' in entry && current.get(entry.row.n,block.block)) this.project(entry.row,true)
+        }
+        cursor = -block.block-1
+      }
+      this.db.query('UPDATE meta SET projection_target=?,projection_cursor=?').run(projectionVersion,cursor)
+      return false
+    }).immediate()
+  }
+
   count() { return this.db.query<{seq:number}, []>("SELECT seq FROM sqlite_sequence WHERE name='transitions'").get()?.seq ?? 0 }
   *active() {
     for (const hit of this.db.query<Saved, []>('SELECT * FROM rows WHERE terminal=0 ORDER BY rec,n').iterate())

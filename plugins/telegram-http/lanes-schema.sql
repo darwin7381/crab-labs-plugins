@@ -1,7 +1,8 @@
 -- Execute in a single IMMEDIATE transaction on an empty store.
 CREATE TABLE meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), n INTEGER NOT NULL,
-  messages INTEGER NOT NULL, last_message INTEGER NOT NULL, last_main TEXT, pid INTEGER, invalid INTEGER NOT NULL);
-INSERT INTO meta VALUES(1,0,0,0,NULL,NULL,0);
+  messages INTEGER NOT NULL, last_message INTEGER NOT NULL, last_main TEXT, pid INTEGER, invalid INTEGER NOT NULL,
+  projection_version INTEGER NOT NULL, projection_target INTEGER NOT NULL, projection_cursor INTEGER NOT NULL);
+INSERT INTO meta VALUES(1,0,0,0,NULL,NULL,0,1,1,0);
 CREATE TABLE migration(source TEXT PRIMARY KEY, identity TEXT NOT NULL);
 CREATE TABLE sessions(session_id TEXT PRIMARY KEY, transcript TEXT, at_ms INTEGER);
 CREATE TABLE resumes(key TEXT PRIMARY KEY, text TEXT);

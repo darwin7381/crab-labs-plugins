@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { peerHistory } from './peer-history.ts'
-import { databasePath, finishImport, importState, LaneStore, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
+import { databasePath, finishImport, importState, LaneStore, projectionVersion, requireFresh, retireIndexes, terminal, type Change } from './lanes-store.ts'
 import { expire } from './lanes-retention.ts'
 import { inViews, matches, type Selection } from './lanes-queries.ts'
 
@@ -17,11 +17,23 @@ export class Journal {
   messageCount = 0
   lastMessage = 0
   lastMain: Row | null = null
-  close() { this.store?.close(); this.store = undefined }
+  projectionsReady?: Promise<void>
+  close() { this.store?.close(); this.store = undefined; this.projectionsReady = undefined }
+  private checkProjections() {
+    if (this.projectionsReady) throw Error('lane projections are rebuilding')
+  }
+  private async rebuild(store: LaneStore) {
+    do {
+      await Bun.sleep(5)
+      if (this.store !== store) return
+    } while (!store.rebuildBatch())
+    this.projectionsReady = undefined
+  }
   mainTranscripts(pid: number, since: number) {
     return this.store?.meta().pid === pid ? this.store.sessions().filter(f => f.at >= since) : []
   }
   handoffWakes(since: number) {
+    this.checkProjections()
     const times = this.store?.wakeTimes(since) ?? []
     for (const r of this.pending('msg')) for (const t of r.handoff_wakes ?? []) if (t > since) times.push(t)
     return times.sort((a,b) => a-b)
@@ -60,6 +72,11 @@ export class Journal {
     const store = this.open(warn)
     retireIndexes(indexDir)
     const meta = store.meta()
+    if (meta.projection_version > projectionVersion) throw Error('unsupported lane projection version')
+    if (meta.projection_version < projectionVersion && !this.projectionsReady) {
+      this.projectionsReady = this.rebuild(store)
+      this.projectionsReady.catch(e => warn('lane projection rebuild failed: '+e))
+    }
     this.messageCount = meta.messages
     this.lastMessage = meta.last_message
     this.runHeads.clear()
@@ -116,6 +133,7 @@ export class Journal {
     return Array.from(this.active[rec].values()).filter(pred).sort((a, b) => a.n - b.n)
   }
   *scan(rec: Table, selection?: Selection | 'unseen' | 'digest'): Generator<Row> {
+    if (selection && selection !== 'recent') this.checkProjections()
     const active = this.pending(rec, r => selection === 'digest' ? inViews(r) : !selection || selection === 'unseen' || matches(r, selection))
     let i = 0
     if (this.store) for (const row of this.store.scan(rec, selection)) {
@@ -130,6 +148,7 @@ export class Journal {
     return rows
   }
   hasBatch(mail: number) {
+    this.checkProjections()
     return this.pending('event',r => matches(r,{reference:'batched:'+mail})).length > 0
       || !!this.store?.hasReference('batched:'+mail)
   }
@@ -167,6 +186,7 @@ export class Journal {
   /** Only a done digest is durable evidence. An in-flight digest can still
    * return to queued, in which case it must stop hiding the events it carried. */
   shownVersion() {
+    this.checkProjections()
     const transit = this.pending('msg', r => r.kind === 'digest' && (r.state === 'bound' || r.state === 'offered'))
     return (id: string) => {
       let v = this.store?.shown(id) ?? 0

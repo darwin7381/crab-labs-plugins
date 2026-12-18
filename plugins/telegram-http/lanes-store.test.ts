@@ -522,3 +522,29 @@ test('indexed point, recent, tag, last exit and mailbox lookups need no table sc
     }
   } finally { s.close() }
 })
+
+test('old projection rebuild yields, resumes and repairs both cold and live tags, references, news and matters', async () => {
+  const {file} = fixture()
+  const seed = new Journal(file,()=>jan)
+  seed.write('event','old','closed',{proposals:[{id:'p'}],waits:[{mail_id:2}],obligations:[{kind:'joey',state:'met',subject:'a'}]})
+  seed.expire(feb+31*day)
+  for (let i=0;i<140;i++) seed.write('event','new'+i,'closed',{proposals:[{id:'q'}]})
+  seed.write('msg','d','done',{kind:'digest',events:{new1:1}})
+  seed['store']!.db.exec('DELETE FROM tagged; DELETE FROM news; DELETE FROM matters; DELETE FROM shown; DELETE FROM waiting_events; UPDATE meta SET projection_version=0')
+  seed.close()
+  const first = new Journal(file)
+  first.load()
+  expect(()=>first.rows('event',undefined,'waiting')).toThrow('rebuilding')
+  await Bun.sleep(2)
+  first.close()
+  const j = new Journal(file)
+  j.load()
+  await j.projectionsReady
+  expect(j.rows('event',undefined,'waiting').map(e=>e.id)).toEqual(['old'])
+  expect(j.rows('event',undefined,{reference:'proposal:p'}).map(e=>e.id)).toEqual(['old'])
+  expect(j.rows('event',undefined,{matter:'a'}).map(e=>e.id)).toEqual(['old'])
+  expect(j.rows('event',undefined,'proposals')).toHaveLength(141)
+  expect([...j.unseenEvents()]).toHaveLength(140)
+  expect(j['store']!.meta().projection_version).toBeGreaterThan(0)
+  j.close()
+})
