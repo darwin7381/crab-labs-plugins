@@ -14,8 +14,10 @@
   核對 plugin、agent、絕對路徑 state_dir，使用該目錄下的 `lanes/state.db`。查不到時記 error 並重試，同一 agent 沿用上次核對成功的路徑。
   收到不同 agent 的身分時立即停止使用舊路徑，核對到同一 agent 的新路徑時才替換。
   message 查裸數字時會合併全文快取、待收訊息、狀態與 ledger 的種類。同號 call 和 mail 並存時要求指定
-  `mesh N` 或 `mail-N`。4,000 字的 state 預覽和達到上限的 ledger 預覽（寄出 300 字、回覆 200 字）
-  仍可證明種類和編號，不能當全文。原檔和索引遵循同一規則。遠端回覆也要核對種類。
+  `mesh N` 或 `mail-N`。本機快取、state、ledger 原檔和索引使用同一個數字鍵，舊索引也查 `mail-N`。
+  4,000 字的 state 預覽和達到上限的 ledger 預覽只能證明種類和編號。車道的 reply_agent 及優先呼叫
+  mailbox_reply 上限 200 字，主線的 send_to_agent 及 mailbox_reply 上限 300 字。寫入和讀取共用
+  [peerPreviewCaps](../lanes-digest.ts)。剛好等於上限也要查全文。遠端回覆要核對種類。
   已指定種類時可直接使用快取。探測失敗或資料庫損壞時仍可走原有的遠端全文查詢。
   首次未配對只會略過依賴 tg 索引的歷史。watch 和 message 照讀本機 ledger，子車道照讀 state.json 和 transcript。
   未設定配對目錄和連接埠且未啟動探測時才沿用 `<workspace>/.telegram-state`。讀者不會建立資料庫。
@@ -32,7 +34,7 @@
   此鎖由核心在程序退出時釋放，目錄存在不代表上鎖，切勿刪除、改名或更換。鎖與待發布快照的目錄鎖分開，
   不額外開啟 SQLite 主檔的 fd。新版搬家、補尾、中斷恢復及匯出都要取得此鎖。若見 `state writer in use`，
   先停新版 daemon 與其他離線工具，再確認檔案系統支援 flock。單獨的查詢讀者無須取得寫鎖。
-- 私有目錄 0700，檔案 0600。每條連線設 busy_timeout=0、foreign_keys=ON、cache_size=-2048、mmap_size=0。
+- 私有目錄 0700，檔案 0600。每條連線設 busy_timeout=5000、foreign_keys=ON、cache_size=-2048、mmap_size=0。
   寫入連線確認 journal_mode=WAL，設定 synchronous=FULL。PRAGMA user_version 必須是 1。
   只有本次獨占建立的新檔才能初始化 schema。開庫、版本或完整性檢查失敗時保留原檔，禁止清空重建。
   macOS 用 Bun 所連結的系統 SQLite。所有主檔都保持具名，直到連線關閉。
@@ -43,8 +45,9 @@
 ### 鎖寫及恢復
 
 單一寫入連線不會和自己競爭 WAL 寫鎖。目錄鎖只約束遵循協定的程式，直接用 SQLite 寫入仍可繞過。
-正常運行時若收到 BUSY 或 BUSY_SNAPSHOT，一律視為外來寫入者違反獨占規則。即使很快放鎖，也無法由這個錯誤
-判斷串流、hook 或 spool 已完成哪一步。不得在開機、索引、重建、交付或下一輪 tick 自動重試這筆 SQLite 操作。
+合法讀者開庫可能初始化 WAL 或參與 recovery。SQLite 先在可等待的鎖上等候最多約 5 秒，仍回傳 BUSY
+才按外來寫入衝突處理。等待會暫停當前 JS 執行緒。SQLite 無法用等候解決的 BUSY_SNAPSHOT 等錯誤
+仍直接鎖寫。應用程式收到錯誤後不重播 SQLite 操作或已發生的外部交付。
 
 [致命錯誤清單](../lanes-sqlite.ts)包含以下所有主碼及各自的延伸碼，依代號或數值低 8 位判斷。
 
@@ -65,9 +68,13 @@
 同程序以開庫時的 realpath 對應 owner，查詢讀者經目錄別名發現損毀也會觸發。獨立程序沒有跨程序通知。
 [Journal.fail](../lanes-state.ts) 同步鎖住這個 Journal 與共用連線，已準備的 statement 和尚未提交的交易
 同樣受限，仍允許回滾。先鎖寫再停止排程、告警一次及等待進行中的工作收尾。
+正常停機呼叫 `stopLanes()` 也會停止排程，等主線、hook、請求及背景收據結束，再釋放共用連線。
+已失效的工作程序回呼不能更新新一代狀態。Journal.close() 後不可重開，後繼寫入者需建新 Journal。
+daemon 保留原有 2 秒強制退出期限。
 `/healthz` 顯示 `lanes_on=false` 和 `lanes_state=failed`。Telegram 的 polling 可繼續。
 保留現場，停止相關讀寫者，查清外來連線或權限問題，核對整套資料和外部收據後再重啟。
-[第九輪驗證](state-store-review5.md)記錄連線盤點、兩種 WAL 的實測及限制。
+[第十輪驗證](state-store-review6.md)列出讀者競態、長寫鎖、交付及首次建索引的數據。
+[第九輪驗證](state-store-review5.md)記錄連線盤點和兩種 WAL 的實測。
 [第六輪驗證](state-store-round6.md)另列各檔案操作範圍與 Linux inode 測試。
 
 - 備份時停寫、完成 checkpoint 並關庫後一起備份 state.db、state.db.migrated 和整個 archive 目錄。運行中單獨複製主檔可能遺失 WAL 裡的提交。
@@ -106,7 +113,7 @@ export LANES_DIR="$WORKSPACE/.lanes"
 src="$TELEGRAM_STATE_DIR/lanes/state.jsonl"
 db="$TELEGRAM_STATE_DIR/lanes/state.db"
 
-# 舊版 tg 繼續寫入。等命令成功才停機。
+# 舊版 tg 繼續寫入。LANES_DIR 指向實際歷史所在的工作區，讓預搬一併建索引。等命令成功才停機。
 bun lanes-store.ts import "$src" "$db"
 
 # 停止舊版 tg 和會更新舊索引的讀者，確認已關檔。
@@ -119,7 +126,9 @@ bun lanes-store.ts catch-up "$src" "$db"
    **只要有這一列便保留快照**，即使第一批尚未提交、offset 仍為 0。重啟會要求續搬，不得以空庫開機。
    每 2,000 筆或約 1 MiB 提交一批，提交範圍包含 transition、證據缺口、解析失敗計數和下一筆的 byte offset。
    原始範圍重播結束且指紋驗證成功後，同一交易寫 migration 並移除 import_progress。按預搬開始時間套用保存期限，
-   有過期資料時先歸檔再 VACUUM。checkpoint、關庫後才建立 `state.db.pending`。同名加 `.archive` 的目錄
+   有過期資料時先歸檔再 VACUUM。指定 LANES_DIR 時，沿用同一條私有寫入連線預建 ledger、lanes 和 routing 索引，
+   每個分段只收當時完整的行，保留位移。預搬中斷後重跑 import 也會補建。這一步只讀來源工作區。
+   checkpoint、關庫後才建立 `state.db.pending`。同名加 `.archive` 的目錄
    存放待發布的壓縮檔，必須與 pending 一起保存。補尾可重新開啟這些列。補尾本身不跑整庫清理。
    不發布正式庫、不改名來源或舊索引。正式庫或 pending 已存在、目的地有非空 WAL 或回滾日誌時拒絕覆寫。
    `migration(source,identity)` 的 source 是來源絕對路徑。identity 格式為 `dev:ino:offset:pending:sha256`，
@@ -143,7 +152,9 @@ bun lanes-store.ts catch-up "$src" "$db"
    `dev:ino:size:mtimeMs` 標記。保留同名備份並以 UUID 區分。來源目錄與 LANES_DIR 中的
    `journal-index.sqlite`、`journal-index.v2.sqlite`、`lanes-archive-index.sqlite`、`state.jsonl.peer.sqlite`
    和各自的 -wal、-shm、-journal 改名加 .imported。沒有提供 LANES_DIR 時，daemon 在下一次啟動處理工作區的索引。
-4. **開機**只清除可確定未提交資料的空殼，以及已完成發布的同一檔案的多餘名稱。
+4. **開機**由 tg 核對歷史分段，從完整行邊界補上預搬後的追加內容。catch-up 只補 state。
+   省略 LANES_DIR、未經預搬或大量替換歷史時，開機仍會同步索引缺失的部分。
+   開機只清除可確定未提交資料的空殼，以及已完成發布的同一檔案的多餘名稱。
    任何已提交批次都是救援資料。只要發現已提交的序號、證據缺口、重播進度或 migration，就保留私有庫和來源。
    來源缺失、遭截斷、被替換或驗證失敗時停止並告警。不可啟用空庫。
    自動匯入的同步等待上限為 **120 秒**，逾時強制停止建庫子程序。等待期間 daemon 不能處理 SIGTERM。
@@ -234,20 +245,23 @@ export 用同一個讀交易依 seq 合併熱庫和月檔，逐行寫入所有 c
 5. 同交易維護下節的查詢表。所有含 Journal 寫入的交易都使用同步的 `db.transaction`。手動 BEGIN 的讀取快照
    不可用來包住 Journal 寫入。巢狀寫入在各 savepoint 暫存結果，內層失敗時撤去該層，外層回滾則全部丟棄。
    只有最外層 COMMIT 成功才依序 fold 全批 row、active、lastMain、計數和索引進度，再執行 observer、
-   提醒補寫和交付回呼。載入與搬家不發通知。一般訂閱者例外不撤銷已提交寫入，另寫持有證據失敗則鎖寫。
+   提醒補寫和交付回呼。載入與搬家不發通知。一般訂閱者例外記 error。攸關狀態一致性的回呼失敗時鎖寫並停止交付。
+   已經提交的交易無法由回呼撤銷。
 
 ### 交付順序與已知取捨
 
 - 新 prompt 先寫入本輪狀態。Claims.bind 用候選資料建立收據，spool 收下 in_session 後才更新記憶體中的
   session、turn 與本文。final Stop 和 idle 判斷都需要 in_session_at。只拒收第一筆時不會留下假綁定。
   同組已有收據卻拒收後續項目時，前面的外部動作無法回滾，必須停用並核對。
-- Hook 拉取將 bound、清除 clear_first、preliminary Stop 的 stop_held、未送達通知更新、Claims.bind
-  觸發的持有證據與 wake 放入同一交易。提交成功才交還正文。沒有外部收據且遇到一般約束拒絕時，
-  整筆拉取回滾，下次呼叫可再取得內容。遇到 BUSY 一律鎖寫。
+- Hook 拉取將 bound、清除 clear_first、preliminary Stop 的 stop_held、未送達通知更新、Call 持有證據及 wake
+  放入同一交易。用本次交易的 bound 列和 Claims 的實際持有計算 peer_claims，先記持有再記 wake。
+  新 prompt 也用本次綁定寫持有證據。開機完成 cut 並選定世代後，依 Claims 核對仍有效的證據，再接受查詢。
+  提交及必要的義務更新成功才交還正文。沒有外部收據且遇到一般約束拒絕時，整筆拉取回滾，下次可重試。
+  SQLite 等候後仍回報 BUSY 時鎖寫。
 - 串流先呼叫 offer，等待期間不持有 SQLite 交易。明確失敗時保持 queued，不計喚醒。
   成功送出 Task 提醒立即寫 done，再檢查世代。同世代只把仍為 queued 的列寫成 offered，保留已收到的 bound 或 done。
-  寫入喚醒時間成功後才更新記憶體，最後寫 wake。單獨的 resume 與一般串流共用 recordDelivery，
-  在同一筆 main 寫入記錄 resume_sent 及應清除的 clear_first。排程會接住 tick 的 rejection。
+  寫入喚醒時間成功後才更新記憶體，最後寫 wake。中斷回合的 interrupt_wake、單獨的 resume 與一般串流
+  共用 recordDelivery。resume 在同一筆 main 寫入記錄 resume_sent 及應清除的 clear_first。排程會接住 tick 的 rejection。
   舊版 pending_offer 殘表原樣保留，重啟不會由意圖推定已送達。
 
 外部動作無法隨 SQLite 回滾。下表列出寫回遭拒時應核對的兩端。
@@ -281,6 +295,10 @@ writer 在交易外執行，同批確認合併提交。尚有積壓時讓出事�
 通知不含 payload，帶隔離編號以利核對。系統警報回呼正常返回後才記 alerted=1。回呼拒收或中途被殺會補發。
 若回呼已接受、確認尚未提交就中斷，警報可重複。舊隔離列升級後也會補報一次。
 此確認只涵蓋既有本機警報入口，外部轉送沿用 SYSTEM_ALERT_FORWARD 設定，未啟用時只留本機紀錄，不保證遠端收件。
+
+本機到期推送採至少一次交付。送達或取得持久 spool 的收據後，核對同一義務尚未完成且期限未變，才寫 told。
+等候中同一義務只發一次。明確拒收且未入 spool 時，下次檢查再送。已收下但尚未寫回時若程序中止，重啟可能重送。
+隔離警報與實際到期提醒有各自的確認。停機或致命停用後返回的通知不寫回。
 
 ### 啟動與工作集合
 
@@ -390,7 +408,7 @@ transitions，只補寫缺口位置，不重播資料。比對結果衝突時停
 
 [lanes-history.ts](../lanes-history.ts) 與 [lanes-archive.ts](../lanes-archive.ts) 的附屬表同樣在 state.db，
 由 tg 初始化。其他語言僅寫 M1–M5 時不需要更動它們。它們各有獨立來源。
-ledger、routing、lanes 一律由 tg 用同一條 FULL 連線同步建索引。大量未索引資料可能增加啟動時間。
+預搬時由 importer 在私有庫建好 ledger、routing、lanes 索引。上線後 tg 沿用同一條 FULL 連線補尾。
 
 - `src` 的 id 是分段編號，journal 是 ledger、routing 或 lanes，ident 是裝置與 inode，name 是檔名。
   bytes 是完整行邊界，size 和 mtime 是檔案大小與修改時間，tail 是該邊界前最多 96 bytes 的十六進位。
@@ -402,6 +420,7 @@ ledger、routing、lanes 一律由 tg 用同一條 FULL 連線同步建索引。
   `folded` 解析帳本更正，`open_promise(promise,id)` 記未結承諾。這些檔案不包含車道狀態的 transitions。
 - `cursor(ino,bytes)` 只追蹤獨立的 lanes-archive.jsonl 車道與討論串資料。lane、thread 的 start、bytes 指向原文，
   其他欄位是同名摘要，indexed_key 是歸檔討論串的路由鍵，closed_at 可由 rotated.at 補足。
+  `thread_peer_id ON thread(peer,id)` 支援指定 peer 的 id 範圍查詢，升級時取代舊的單欄索引。
   `/lanes/status` 對兩張表各固定 max(id)，以同一主鍵順序和 id 游標分頁，每頁最多 128 筆，讀完才交給 HTTP 回應。
   重新歸檔和 compact 不會改變原有 id 的位置。分頁期間無跨頁快照，新建、刪除或更新仍可能影響後續頁。
 - `peer-deliveries.sqlite` 由 tg 和 inbox 在實際交付時各自記錄每個 agent、session、peer 的 Onsen id 與 bound_at。
@@ -493,8 +512,8 @@ bun --no-env-file test-fixtures/state-store-boot-check.ts "$SOURCE_COPY" "$SCRAT
 bun --no-env-file test-fixtures/state-store-boot-check.ts "$SOURCE_COPY" "$SCRATCH" 2027-06-01
 ```
 
-要量預搬後大小與熱路徑，使用隔離環境。只在空工作區初始化車道，關閉計時器和網路，再載入工作複本。
-batchTick 傳入 0 以免真的到期觸發喚醒。Journal.write 寫合成事件。各量 101 次，輸出首筆、中位數和 p95（毫秒）。
+要量預搬後大小與熱路徑，使用隔離環境。以獨立的 Journal 載入工作複本，不啟動 daemon。
+batchTick 只量 batchWakePlan 查詢，傳入時間 0，不執行交付或清償。Journal.write 寫合成事件。各量 101 次，輸出首筆、中位數和 p95（毫秒）。
 省略日期時用目前時間。傳入無效日期或執行失敗時以非零結束，標出階段和錯誤，省略解析失敗的輸入內容。
 
 ```sh
