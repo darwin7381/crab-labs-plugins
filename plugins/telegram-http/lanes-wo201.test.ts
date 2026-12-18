@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-201 (Chiron resend audit 2026-11-27, design.md rule 3; inventory L5, L6, L7, L18; Joey TG chiron:2864 「所以該做好的是你的無意義過度重送機制？／都給我想清楚」):
 // an item is offered to the main again only when a fact says the last offer did not reach a turn that completed. A compaction, a resume, a new session,
 // a process ending are not reasons by themselves. Chiron mesh-13184: how the turn ended decides — a final Stop: done; a compaction: the turn goes on; no
@@ -32,7 +33,7 @@ L.__setWallProbe(WALL)
 const procs: any[] = []
 afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setWallProbe(300_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
-const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+const journal = (): any[] => [...stateChanges(join(dir, 'lanes', 'state.db'))]
 const linesOf = (rec: string, id: string) => journal().filter(l => l.rec === rec && l.id === id)
 const M = () => L.__main(), E = () => L.__events()
 const row = (id: string) => M().items(r => r.id === id)[0]

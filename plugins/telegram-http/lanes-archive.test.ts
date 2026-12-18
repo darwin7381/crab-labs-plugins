@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { LaneArchive, recentArchivedLanes, type SavedThread } from './lanes-archive.ts'
 import type { Lane } from './lanes.ts'
 
-test('archive offsets survive a torn tail, a second archival and deletion of the disposable index', () => {
+test('archive offsets survive a torn tail, a second archival and a restart', () => {
   const dir = mkdtempSync(join(tmpdir(), 'lane-archive-'))
   let archive = new LaneArchive(dir)
   const row: Lane = {
@@ -25,7 +25,6 @@ test('archive offsets survive a torn tail, a second archival and deletion of the
     archive = new LaneArchive(dir)
     archive.append([{ ...row, runs: 3 }])
     archive.close()
-    rmSync(join(dir, 'lanes-archive-index.sqlite'))
     archive = new LaneArchive(dir)
     expect(archive.read(row.id)).toEqual({ ...row, runs: 3 })
     expect([...archive.summaries()]).toHaveLength(1)

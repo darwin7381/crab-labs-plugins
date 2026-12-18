@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // M2, the main record (lanes-main.ts): one gen per main process, starting | idle | in_turn | walled | gone(end_reason), moved only by the main's hook
 // events (/lanes/main-event) and one kill -0. The failures of class D (and the main half of L) of 002f–002n are played through those signals, with real
 // processes standing in for the main. The registration context (the main-only rules) is checked here too. No transcript, no model, no network.
@@ -27,7 +28,7 @@ const stuck0 = MAIN_STUCK_MS
 const lease0 = OFFER_LEASE_MS
 afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } __setMainStuckMs(stuck0); L.__setWallProbe(300_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
-const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+const journal = (): any[] => [...stateChanges(join(dir, 'lanes', 'state.db'))]
 const mainLines = (pid: number) => journal().filter(l => l.rec === 'main' && l.id === String(pid))
 const M = () => L.__main()
 type Gen = { pid: number; sid: string; proc: any; mcp: string }

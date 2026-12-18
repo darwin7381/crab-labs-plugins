@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-194 end to end, as 1.59.0 runs it: real Telegram daemons (server.ts; connectors) and real agent-inbox daemons against one stand-in Onsen 0.34.2
 // (test-fixtures/onsen-standin.ts: the inbox, person_message / person_edit; nothing reaches core.kbro.ai or Telegram), in temp dirs (their HOME too).
 // What the bridge wrote into Onsen comes to the agent's inbox; its agent-inbox daemon (ONSEN_PULL) takes each item and hands it to the Telegram daemon
@@ -114,7 +115,7 @@ test('WO-S5: a web quote carries the Onsen thread to the router even without a T
     text: '請補明細', kind: 'text', client: { chat: String(JOEY), msg_id: 'form-43092' },
     reply_to: { message_id: '43091', client_msg_id: null, from: 'agent:adam', text: '已統計' } }, 'pm:43092')
   expect(await until(() => onsen.inbox.find(i => i.who === 'lanes' && i.seq === seq)!.acked, 10000)).toBe(true)
-  const rows = readFileSync(join(lanes.stateDir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  const rows = [...stateChanges(join(lanes.stateDir, 'lanes', 'state.db'))]
   expect(rows.find(r => r.tg?.message_id === 'form-43092')?.tg.topic).toBe('555')
   expect(rows.find(r => r.notif?.params?.meta.message_id === 'form-43092')?.notif.params.meta.reply_to_message_id).toBe('onsen:43091')
 }, 15000)

@@ -35,17 +35,19 @@ try {
   L.__setMailWaiting(async () => ({ ok: true, items: [] }))
   const j = journal = L.__journal(), events = L.__events()
   mkdirSync(join(root, 'lanes'), { recursive: true })
-  copyFileSync(process.argv[2]!, j.path)
-  chmodSync(j.path, 0o600)
+  const input = join(root, "lanes", "state.jsonl")
+  copyFileSync(process.argv[2]!, input)
+  chmodSync(input, 0o600)
+  await time("import", () => j["store"]!.import(input))
   console.log('wall ms / cpu ms / run lookups / completed scan + lastRun bodies')
   console.log('lines', await time('Journal.load', () => j.load(true, dir, () => { throw Error('index') })))
-  const c = j['completed']!, db = c['db']
+  const c = j['store']!, db = c['db']
   const now = db.query<{ t: number }, []>('SELECT max(ms) AS t FROM finished').get()!.t
   Date.now = () => now // keep the 30-minute children window reproducible
   // No state.json supplied. Approximate default 7-day archive policy using
   // distinct recently active lanes. All transcript paths are synthetic.
   const lanes = db.query<{ id: string }, [number]>("SELECT DISTINCT lane AS id FROM finished WHERE rec='run' AND lane IS NOT NULL AND ms>=? ORDER BY lane").all(now - 7 * 86400000)
-  console.log('visible estimate', lanes.length, 'scratch bytes', statSync(db.filename).size)
+  console.log('visible estimate', lanes.length, 'store bytes', statSync(db.filename).size)
   const table = Object.fromEntries(lanes.map(({ id }, i) => [id, { id, status: 'idle', runs: 1, kind: 'reflex',
     last: new Date(now).toISOString(), session_id: 'l' + i, transcript: join(root, 'l' + i + '.jsonl') }]))
   const scan = c.scan.bind(c), lastRun = c.lastRun.bind(c)

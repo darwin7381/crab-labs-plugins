@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-157c: an Esc-held item rides a different turn, and a person's item never leads a wake.
 import { appendRow, interruptRow } from './test-fixtures/turn-interrupt.ts'
 import { test, expect, setSystemTime } from 'bun:test'
@@ -191,7 +192,7 @@ test('outbound PreToolUse can read the live PID and prompt for C16 across a sess
   await b.hook('UserPromptSubmit', { prompt_id: prompt, dids: [id] })
   await b.hook('PostToolUse', { prompt_id: prompt, tool_name: 'Bash', tool_response: '{"error":"forbidden"}' })
   const event = { prompt_id: prompt, session_id: 'different-session', tool_name: 'mcp__inbox__send_to_agent' }
-  const before = readFileSync(b.E.journal.path, 'utf8')
+  const before = JSON.stringify([...stateChanges(b.E.journal.path)])
   for (const tool_name of [event.tool_name, 'mcp__telegram__reply']) {
     const reply = await b.hook('PreToolUse', { ...event, tool_name })
     expect(reply.turn).toMatchObject({ prompt_id: prompt, items: [{ id }], calls: [{ name: 'Bash', result: '{"error":"forbidden"}' }] })
@@ -199,7 +200,7 @@ test('outbound PreToolUse can read the live PID and prompt for C16 across a sess
   for (const other of [{ pid: PID + 1 }, { prompt_id: 'old' }, { sub: true }, { tool_name: 'Bash' }]) {
     expect(await b.hook('PreToolUse', { ...event, ...other })).toEqual({})
   }
-  expect(readFileSync(b.E.journal.path, 'utf8')).toBe(before)
+  expect(JSON.stringify([...stateChanges(b.E.journal.path)])).toBe(before)
   b.esc(prompt)
   expect(await b.hook('PreToolUse', event)).toEqual({})
   expect(b.M.currentGen()).toMatchObject({ state: 'idle', interrupted_prompt: prompt })
@@ -207,8 +208,7 @@ test('outbound PreToolUse can read the live PID and prompt for C16 across a sess
 
 test('300 transcript appends write main rows only at turn boundaries', async () => {
   const b = await bench(), p = 'busy'
-  const mainRows = () => readFileSync(b.E.journal.path, 'utf8').trim().split('\n')
-    .map(line => JSON.parse(line)).filter(row => row.rec === 'main')
+  const mainRows = () => [...stateChanges(b.E.journal.path)].filter(row => row.rec === 'main')
   const before = mainRows().length
   await b.hook('UserPromptSubmit', { prompt_id: p })
   for (let n = 0; n < 300; n++) {
@@ -270,7 +270,7 @@ test('sandwich-master gen 22678 at 12:50:01, :16, :32Z keeps ho-08734f in the sa
       expect(b.row(work)).toMatchObject({ state: 'bound', prompt_id: p })
     }
     expect(replies.filter(text => text.includes('ho-08734f'))).toHaveLength(1)
-    const journal = readFileSync(b.E.journal.path, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    const journal = [...stateChanges(b.E.journal.path)]
     expect(journal.filter(l => l.id === work && l.reason === 'pulled into the running turn ' + p)).toHaveLength(1)
     expect(journal.filter(l => l.id === work && l.reason === 'interrupted')).toBeEmpty()
     expect(b.offers).toBeEmpty()

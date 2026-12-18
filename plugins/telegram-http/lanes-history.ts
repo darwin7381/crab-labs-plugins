@@ -76,7 +76,7 @@ export class LaneHistory {
       }).immediate()
     } catch (e) { db.close(); throw e }
   }
-  hasLedger() { return !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
+  hasLedger() { return !!this.db.query("SELECT 1 FROM sqlite_master WHERE name='src'").get() && !!this.db.query("SELECT 1 FROM src WHERE journal='ledger' LIMIT 1").get() }
   close() { this.db.close() }
 
   private record(name: JournalName, src: number, text: string, start: number, bytes: number) {

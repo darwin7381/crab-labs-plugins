@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import type { Row, Table } from './lanes-state.ts'
-import { archivedRow } from './lanes-retention.ts'
+import { archivedRow } from './lanes-gzip.ts'
 
 /** M3 (PL1): the views (digest, activity list, a thread's summary) show every event record the main did not handle itself. A record that rides on
  *  another is shown by its host: a gated message of a flood or hold episode (its head), an alert repeat that got no run of its own (its origin). */

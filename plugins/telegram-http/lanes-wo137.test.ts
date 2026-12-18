@@ -460,7 +460,7 @@ test('a large settled mailbox does not replay its batches and digest bodies on e
     R.__setMailWaiting(async () => ({ ok: true, items: [] }))
     const hook = (event: string, fields: object) => R.__mainEvent({ event, pid: process.pid, session_id: sid, ...fields })
     await hook('SessionStart', { source: 'startup' })
-    const j = R.__journal(), c = j['completed']!, scan = c.scan.bind(c)
+    const j = R.__journal(), c = j['store']!, scan = c.scan.bind(c)
     let decoded = 0
     c.scan = function* (...args) { for (const r of scan(...args)) { decoded++; yield r } }
     for (const id of ['first', 'second']) {

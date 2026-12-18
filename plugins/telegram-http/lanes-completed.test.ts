@@ -2,30 +2,11 @@ import { expect, test } from 'bun:test'
 import { dirname, join } from 'node:path'
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { CompletedRows } from './lanes-completed.ts'
 import { Journal } from './lanes-state.ts'
 import { createEvents } from './lanes-events.ts'
 import { createMain, type MainEnv } from './lanes-main.ts'
 
 const file = () => join(mkdtempSync(join(tmpdir(), 'journal-fold-')), 'state.jsonl')
-
-test('scratch database stays linked as writes exceed the 1 MiB page cache', () => {
-  const rows = new CompletedRows()
-  const path = rows['db'].filename
-  try {
-    const ts = new Date().toISOString(), text = 'x'.repeat(500)
-    rows.replay(() => {
-      for (let n = 1; n <= 20_000; n++) {
-        rows.stage({ rec: 'event', id: String(n), n, state: 'open', ts, created: ts, version: 1, text })
-      }
-      return 20_000
-    })
-    expect(statSync(dirname(path)).mode & 0o777).toBe(0o700)
-    expect(statSync(path).size).toBeGreaterThan(1024 * 1024)
-    expect(rows.take('event', '1')?.text).toBe(text)
-  } finally { rows.close() }
-  expect(existsSync(dirname(path))).toBe(false)
-})
 
 test('main delivery startup and live completions bound both RSS and the JS heap', () => {
   const root = mkdtempSync(join(tmpdir(), 'journal-heap-'))
@@ -186,7 +167,7 @@ test('child observations read bodies only for recent exits and refresh only chan
     for (const { id } of lanes) j.write('run', id, 'exited', { lane: id, run: id, ev: { text: 'old' } })
     now = 3000
     j.write('run', 'new', 'exited', { lane: '0', run: 'new', ev: { text: 'fresh' } })
-    const c = j['completed']!, header = c.lastRunHead.bind(c), body = c.lastRun.bind(c)
+    const c = j['store']!, header = c.lastRunHead.bind(c), body = c.lastRun.bind(c)
     let heads = 0, bodies = 0
     c.lastRunHead = id => { heads++; return header(id) }
     c.lastRun = id => { bodies++; return body(id) }
@@ -219,7 +200,7 @@ test('notifications, receipts and peer quotes seek their own evidence, including
     j.write('event', 'ignored', 'closed', { class: 'joey', obligations: [line] })
     const latest = () => j.rows('event', undefined, { matter: 'key' }).map(r => r.id)
     expect(latest()).toEqual(['1999'])
-    const c = j['completed']!, scan = c.scan.bind(c)
+    const c = j['store']!, scan = c.scan.bind(c)
     let decoded = 0
     c.scan = function* (...args) { for (const r of scan(...args)) { decoded++; yield r } }
     expect(createEvents(j).receiptMet('42')?.id).toBe('42')
@@ -250,10 +231,10 @@ test('digest and time range skip old, hidden and already delivered events withou
     j.write('event', 'new', 'closed')
     now = 4000
     j.write('event', 'old1', 'closed')
-    const c = j['completed']!, db = c['db'], prepare = db.prepare.bind(db)
+    const c = j['store']!, db = c['db'], prepare = db.prepare.bind(db)
     const plans: string[] = []
     db.prepare = ((sql: string) => {
-      if (sql.startsWith('SELECT id,body')) {
+      if (sql.startsWith('SELECT id,rec')) {
         const plan = prepare('EXPLAIN QUERY PLAN ' + sql)
         try { plans.push(...plan.all().map((r: any) => r.detail)) } finally { plan.finalize() }
       }

@@ -1,0 +1,40 @@
+import type { Database } from 'bun:sqlite'
+import { closeSync, openSync, readSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
+import { dirname, join } from 'node:path'
+import type { Row } from './lanes-state.ts'
+import type { Change } from './lanes-store.ts'
+
+export type Block = { block: number; month: string; start: number; bytes: number; first_seq: number; last_seq: number }
+export type Entry = { seq: number; change: Change } | { row: Row }
+export function archivePath(db: Database, month: string) {
+  if (!/^\d{4}-\d{2}$/.test(month)) throw Error('invalid archive month')
+  return join(dirname(db.filename), 'archive', 'transitions-' + month + '.jsonl.gz')
+}
+export function readBlock(db: Database, b: Block): Entry[] {
+  const fd = openSync(archivePath(db,b.month), 'r')
+  const data = Buffer.allocUnsafe(b.bytes)
+  try {
+    for (let pos = 0; pos < data.length;) {
+      const n = readSync(fd, data, pos, data.length-pos, b.start+pos)
+      if (!n) throw Error('short archive block ' + b.block)
+      pos += n
+    }
+  } finally { closeSync(fd) }
+  return gunzipSync(data).toString().trimEnd().split('\n').map(s => JSON.parse(s))
+}
+
+// During a multi-row scan decode the same gzip member just once.
+export function archivedRow(db: Database, block: number, n: number, previous?: Map<number, Row>): Row {
+  const rows = previous ?? new Map<number, Row>()
+  if (!rows.has(n)) {
+    const b = db.query<Block,[number]>('SELECT * FROM blocks WHERE block=?').get(block)
+    if (!b) throw Error('missing row archive block')
+    rows.clear()
+    for (const entry of readBlock(db,b)) if ('row' in entry) rows.set(entry.row.n,entry.row)
+  }
+  const row = rows.get(n)
+  if (!row) throw Error('missing archived row')
+  return row
+}
+

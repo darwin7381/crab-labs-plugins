@@ -1,8 +1,7 @@
 import type { Database } from 'bun:sqlite'
-import { closeSync, existsSync, fsyncSync, fstatSync, ftruncateSync, mkdirSync, openSync, readSync, writeFileSync } from 'node:fs'
-import { gzipSync, gunzipSync } from 'node:zlib'
-import { dirname, join } from 'node:path'
-import type { Row } from './lanes-state.ts'
+import { closeSync, existsSync, fsyncSync, fstatSync, ftruncateSync, mkdirSync, openSync, writeFileSync } from 'node:fs'
+import { gzipSync } from 'node:zlib'
+import { dirname } from 'node:path'
 import { headers, messageRefs, openState, databasePath, type Change } from './lanes-store.ts'
 
 export const archiveSchema = `
@@ -10,41 +9,9 @@ export const archiveSchema = `
     first_seq INTEGER, last_seq INTEGER, UNIQUE(month,start));
   CREATE TABLE block_keys(kind TEXT, key TEXT, block INTEGER REFERENCES blocks, PRIMARY KEY(kind,key,block)) WITHOUT ROWID;
 `
-type Block = { block: number; month: string; start: number; bytes: number; first_seq: number; last_seq: number }
+import { archivePath, readBlock, type Block, type Entry } from './lanes-gzip.ts'
 type Transition = { seq: number; ts: string; rec: string; id: string; state: string; fields: string }
-type Entry = { seq: number; change: Change } | { row: Row }
 type Filter = { record?: [string,string]; registration?: boolean; gen?: string; message?: string; at?: string; reverse?: boolean }
-
-function path(db: Database, month: string) {
-  if (!/^\d{4}-\d{2}$/.test(month)) throw Error('invalid archive month')
-  return join(dirname(db.filename), 'archive', 'transitions-' + month + '.jsonl.gz')
-}
-function readBlock(db: Database, b: Block): Entry[] {
-  const fd = openSync(path(db,b.month), 'r')
-  const data = Buffer.allocUnsafe(b.bytes)
-  try {
-    for (let pos = 0; pos < data.length;) {
-      const n = readSync(fd, data, pos, data.length-pos, b.start+pos)
-      if (!n) throw Error('short archive block ' + b.block)
-      pos += n
-    }
-  } finally { closeSync(fd) }
-  return gunzipSync(data).toString().trimEnd().split('\n').map(s => JSON.parse(s))
-}
-
-// During a multi-row scan decode the same gzip member just once.
-export function archivedRow(db: Database, block: number, n: number, previous?: Map<number, Row>): Row {
-  const rows = previous ?? new Map<number, Row>()
-  if (!rows.has(n)) {
-    const b = db.query<Block,[number]>('SELECT * FROM blocks WHERE block=?').get(block)
-    if (!b) throw Error('missing row archive block')
-    rows.clear()
-    for (const entry of readBlock(db,b)) if ('row' in entry) rows.set(entry.row.n,entry.row)
-  }
-  const row = rows.get(n)
-  if (!row) throw Error('missing archived row')
-  return row
-}
 
 function change({ts,rec,id,state,fields}: Transition): Change {
   return { ts,rec,id,state,...JSON.parse(fields) }
@@ -57,7 +24,7 @@ function* keys(c: Change): Generator<[string,string]> {
 }
 
 function append(db: Database, month: string, entries: Entry[]) {
-  const file = path(db,month)
+  const file = archivePath(db,month)
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   const start = db.query<{end:number},[string]>('SELECT start+bytes AS end FROM blocks WHERE month=? ORDER BY start DESC LIMIT 1').get(month)?.end ?? 0
   const data = gzipSync(entries.map(e => JSON.stringify(e)+'\n').join(''))

@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // Hestia #9758 (2026-11-17): a Message with `rich_message` and no text was dropped (kind=other). Its blocks as markdown, and through a real daemon:
 // the rich message reaches the session as text; a reply to a rich message carries reply_to_text.
 import { test, expect, afterAll, beforeAll, describe } from 'bun:test'
@@ -43,7 +44,7 @@ describe('through a daemon', () => {
   const JOEY = 1828
   let api: BotApiMock, d: TgDaemon
   const items = (): any[] => {
-    try { return readFileSync(join(d.stateDir, 'lanes', 'state.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(r => r.rec === 'msg' && r.notif) } catch { return [] }
+    try { return [...stateChanges(join(d.stateDir, 'lanes', 'state.db'))].filter(r => r.rec === 'msg' && r.notif) } catch { return [] }
   }
   beforeAll(async () => { api = startBotApiMock({}); d = await startTgDaemon(api, mkdtempSync(join(tmpdir(), 'rich-inbound-')), JOEY, { ROAMER_MODE: '1' }) }, 40000)
   afterAll(async () => { await d?.stop(); api?.stop() })

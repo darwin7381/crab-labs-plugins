@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-164 phase 1, Chiron's acceptance 2: a mail on a thread the main owns. The wake row's target is the main, batched (main_after_step:batch): it is queued for
 // the main, rides the next delivery and never wakes the main alone; after LANES_DEFER_MAX_WAIT_S it leads one delivery itself (one wake for the batch).
 // The router in this process (lanes.ts, role tg), LANES_WAKE_DECIDE on, a live main (this process), a stand-in agent-inbox daemon that takes the offers.
@@ -67,7 +68,7 @@ test('acceptance 2: a mail on a thread the main owns — the wake row\'s target 
   expect(await until(() => items(j.id)[0]?.state === 'offered', 3000)).toBe(true)
   expect(items(r.id)[0].state).toBe('offered')
   expect(items(r2.id)[0].state).toBe('offered')
-  const wakes = readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(x => x.rec === 'wake' && x.id === items(r.id)[0].id)
+  const wakes = [...stateChanges(join(dir, 'lanes', 'state.db'))].filter(x => x.rec === 'wake' && x.id === items(r.id)[0].id)
   expect(wakes.map(x => x.state)).toEqual(['no_wake', 'wake'])                            // queued without a wake; then riding Joey's offer
   expect(String(wakes[0].reason)).toContain('batched: rides the next delivery to the main and never wakes it alone')
   expect(String(wakes[1].reason)).toContain(`batched: rides the offer of ${items(j.id)[0].id}`)

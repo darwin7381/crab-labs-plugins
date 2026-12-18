@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-197 segment 2 (Chiron; CONTRACT §7d 「連接器這一頭」, rulings mesh 12869 / 12878, Onsen 0.35.8): the connector does the rest through Onsen. Real
 // daemons (server.ts, lanes on, control mode on a tmux pane running `cat`) against the Bot API stand-in and the Onsen stand-in (its bridge simulated);
 // the hand-over of a person's item (POST /onsen/person) and of a press (POST /onsen/action) is the test's (the agent-inbox daemon's place).
@@ -41,8 +42,8 @@ const made = (who: string, pred: (a: any) => boolean) => [...onsen.actions.value
 const acall = (id: string, op: string) => onsen.acalls.filter(c => c.method === 'POST' && c.path === `/v1/actions/${id}/${op}`)
 /** what the router queued for the main (no main is registered: each waits in the journal with its notification and its event) */
 const journal = (d: TgDaemon): any[] => {
-  const f = join(d.stateDir, 'lanes', 'state.jsonl')
-  return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) : []
+  const f = join(d.stateDir, 'lanes', 'state.db')
+  return existsSync(f) ? [...stateChanges(f)].filter(Boolean) : []
 }
 const queuedTag = (d: TgDaemon, id: string) => journal(d).find(l => l.rec === 'msg' && l.notif?.params?.meta?.message_id === id)
 const factsOf = (id: string) => onsen.seen.filter(s => s.who === 'k' && s.path === '/deliveries/batch').flatMap(s => s.body?.items ?? []).filter((f: any) => f.client_msg_id === id)

@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-181 (Chiron 06:19Z, the 45-minute ceiling for mentions): Onsen puts an inbox item of kind `mention` (only a post_id; one while one is not taken)
 // when it makes a mention notification for an agent. The wake table's one rule `mention`: to the main, batched (the decision cards' window) — it never
 // wakes the main alone, it rides the next delivery, and after LANES_DEFER_MAX_WAIT_S it leads one delivery for the batch. No timer of its own.
@@ -30,7 +31,7 @@ afterAll(() => { inboxSrv.stop(true); delete process.env.LANES_INBOX_PORT; delet
 const routing = (): any[] => { try { return readFileSync(join(dir, 'routing.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
 const rowOf = (id: string) => routing().filter(r => r.event === id).at(-1)
 const items = (id: string) => L.__main().items((r: any) => r.event === id)
-const wakesOf = (itemId: string) => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(x => x.rec === 'wake' && x.id === itemId)
+const wakesOf = (itemId: string) => [...stateChanges(join(dir, 'lanes', 'state.db'))].filter(x => x.rec === 'wake' && x.id === itemId)
 const until = async (f: () => boolean, ms = 3000): Promise<boolean> => { const end = Date.now() + ms; while (Date.now() < end) { if (f()) return true; await new Promise(r => setTimeout(r, 25)) } return f() }
 const waiting = () => L.__main().items((x: any) => (x.state === 'queued' && x.reason !== 'batched') || x.state === 'offered')
 let n = 0

@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // M3, the event record with obligations (lanes-events.ts + the lane tools in lanes.ts). Every lane outbound tool call is a request to meet an
 // obligation of its event: an open one is met, a raise (line → decision) is accepted, a repeat of a met one is refused with what is still open.
 // The router picks tier and format from class × obligation × outcome; the stop hook asks once; the exit rule hands what is still open to the main;
@@ -76,7 +77,7 @@ await new Promise<void>(r => laneSrv.listen(0, '127.0.0.1', () => r()))
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 async function until(f: () => boolean, ms = 8000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (f()) return true; await sleep(20) } return f() }
 const rows = (n = 'ledger.jsonl'): any[] => { try { return readFileSync(join(dir, n), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) } catch { return [] } }
-const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+const journal = (): any[] => [...stateChanges(join(dir, 'lanes', 'state.db'))]
 const E = () => L.__events()
 const obs = (id: string): any[] => E().get(id)?.obligations ?? []
 const ob = (id: string, kind: string) => obs(id).find(o => o.kind === kind)

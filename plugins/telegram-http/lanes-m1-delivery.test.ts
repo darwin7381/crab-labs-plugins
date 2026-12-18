@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // M1, the delivery ledger (lanes-main.ts): every item for the main is queued → offered(gen) → bound(gen, prompt) → done, and done ONLY when the turn it
 // was bound to ends with Stop. The failures of class A (002j–002n) are played here through the main's own hook events (what main-hook.py posts to
 // /lanes/main-event) against real processes that stand in for the main (`sleep`, killed with SIGKILL). No transcript, no model, no network.
@@ -21,7 +22,7 @@ L.__setWallProbe(3_600_000)                                   // the probe never
 const procs: any[] = []
 afterAll(() => { for (const p of procs) { try { p.kill('SIGKILL') } catch {} } L.__setWallProbe(300_000) })
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
-const journal = (): any[] => readFileSync(join(dir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+const journal = (): any[] => [...stateChanges(join(dir, 'lanes', 'state.db'))]
 const linesOf = (rec: string, id: string) => journal().filter(l => l.rec === rec && l.id === id)
 const M = () => L.__main()
 let np = 0

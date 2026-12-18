@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 import { connectorId } from './onsen-take.ts'
 import { OnsenClient } from './onsen-client.ts'
 import { PeerResultHandoff } from './peer-results.ts'
@@ -70,8 +71,7 @@ async function daemon(env: Record<string, string> = {}, initialMode = 200, setup
   }
   if (!childEnv.ONSEN_TAKE) delete childEnv.ONSEN_TAKE
   const readJournal = () => {
-    const file = join(state, 'lanes', 'state.jsonl')
-    return existsSync(file) ? readFileSync(file, 'utf8') : ''
+    return [...stateChanges(join(state, 'lanes', 'state.db'))].map(row => JSON.stringify(row)+'\n').join('')
   }
   const journal = (text = readJournal()) => text.trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
   const spawn = () => {
@@ -379,8 +379,9 @@ test('a daemon restart discards the previous usage probe restart request', async
   await client.close()
   await d.restart(() => {
     const g = d.journal().filter(r => r.rec === 'main').at(-1)
-    appendFileSync(join(d.state, 'lanes/state.jsonl'), JSON.stringify({ ...g, n: g.n + 1, version: g.version + 1,
-      item_restart_retry: 'usage_limit_probe', item_restart_at: Date.now() - 60_000 }) + '\n')
+    const writer = new Journal(join(d.state, 'lanes/state.db'))
+    writer.write('main', g.id, g.state, { item_restart_retry: 'usage_limit_probe', item_restart_at: Date.now() - 60_000 })
+    writer.close()
   })
   await Bun.sleep(5500)
   expect(d.log()).toContain('main MCP notification stream unconfirmed')

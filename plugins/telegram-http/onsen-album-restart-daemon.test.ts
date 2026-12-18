@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-197 (Chiron mesh 12852): an album's items keep their facts until the album goes. A person_message of an album item is answered 200 (the inbox
 // acks it) before its album is delivered (up to TELEGRAM_ALBUM_CAP_MS); a daemon killed in between (a fleet version change restarts every daemon)
 // delivers the album after its restart, once, from what it kept on disk. Real daemons (server.ts, lanes on) against the Bot API stand-in and the Onsen
@@ -43,10 +44,10 @@ const hand = async (d: TgDaemon, it: { kind: string; seq: number; dedupe: string
 /** the router's events for these Telegram message ids (its log line per event; the log is kept across the restart) */
 const routes = (d: TgDaemon, ids: string[]) => d.log().split('\n').filter(l => ids.some(id => l.includes(`lanes: route tg-${JOEY}-${id} `)))
 const queued = (d: TgDaemon, mgid: string): Array<{ content: string; meta: Record<string, string> }> => {
-  const f = join(d.stateDir, 'lanes', 'state.jsonl')
+  const f = join(d.stateDir, 'lanes', 'state.db')
   if (!existsSync(f)) return []
   const seen = new Set<string>()
-  return readFileSync(f, 'utf8').trim().split('\n').map(l => { try { return JSON.parse(l) } catch { return null } })
+  return [...stateChanges(f)]
     .filter(l => l?.rec === 'msg' && l.notif?.params?.meta?.media_group_id === mgid).map(l => l.notif.params)
     .filter(p => { const k = p.meta.message_id; if (seen.has(k)) return false; seen.add(k); return true })
 }

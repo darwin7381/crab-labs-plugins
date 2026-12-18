@@ -146,7 +146,7 @@ const entry = { key: 'key', session: 'sid' }
 const turn = j.write('main', 'old', 'in_turn', { pid: 11, peer_claims: [claim], prompt_id: 'p',
   resume_items: [{ ...entry, create: { body: { text: '原本的續接句' } } }] })!
 const at = turn.ts
-fs.appendFileSync(j.path, (JSON.stringify({ ts: at, rec: 'wake', id: 'padding', note: '字'.repeat(400) }) + '\n').repeat(2000))
+for (let i = 0; i < 2000; i++) j.write('wake', 'padding', 'wake', { note: '字'.repeat(400) })
 new Journal(j.path, () => Date.parse(at) + 1).write('main', 'old', 'gone', { peer_claims: [], resume_items: [{ ...entry, id: 'ack' }] })
 const boot = new Journal(j.path, () => Date.parse(at) + 2)
 boot.load(true, dir)

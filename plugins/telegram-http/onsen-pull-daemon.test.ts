@@ -1,3 +1,4 @@
+import { stateChanges } from './lanes-retention.ts'
 // WO-151 3a / 3b and WO-158 end to end: real daemons (server.ts) against a stand-in Onsen (onsen5.py's contract, a local HTTP server; nothing reaches
 // core.kbro.ai), in temp dirs (their HOME too).
 //   on   a Telegram daemon (lanes on, the fleet router) + its agent-inbox daemon with ONSEN_PULL=adam
@@ -511,8 +512,7 @@ test('pull routes a cancellation into the main even though it owes no reply', as
   const { seq } = enqueue('eve', null, 'peer_cancel', { text, withdrawn_call_id: '71', no_reply: true, logged: true })
   const row = () => {
     try {
-      return readFileSync(join(on.stateDir, 'lanes', 'state.jsonl'), 'utf8').trim().split('\n')
-        .map(l => JSON.parse(l)).find(r => r.notif?.params?.content === text)
+      return [...stateChanges(join(on.stateDir, 'lanes', 'state.db'))].find(r => r.notif?.params?.content === text)
     } catch { return null }
   }
   expect(await until(() => !!row(), 5000)).toBe(true)
