@@ -97,14 +97,13 @@ export function openState(path: string, readonly = false) {
       db.transaction(() => {
         if (db.query('SELECT 1 FROM archive_files LIMIT 1').get())
           throw Error('unverified legacy state archive, restore a verified backup or re-import the full history')
-        if (db.query('SELECT 1 FROM meta WHERE invalid>0').get())
-          throw Error('unlocated legacy evidence gaps, re-import the complete journal')
         db.exec(`ALTER TABLE blocks ADD COLUMN sha256 TEXT;
           CREATE INDEX change_prompt ON transitions(json_extract(fields,'$.prompt_id'),seq) WHERE rec='msg';
           CREATE TABLE evidence_gaps(after_seq INTEGER NOT NULL, ts TEXT, gen TEXT, prompt TEXT);
           CREATE INDEX gaps_by_seq ON evidence_gaps(after_seq);
           CREATE TABLE state_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), uuid TEXT NOT NULL);
           INSERT INTO state_identity VALUES(1,lower(hex(randomblob(16))))`)
+        locateLegacyGaps(db)
       }).immediate()
     }
     if (official) {
@@ -314,9 +313,7 @@ export class LaneStore extends RowQueries {
       try { line = JSON.parse(text) } catch {
         // Keep the gap in commit order. Only trust the writer's complete
         // leading ISO timestamp, never fields guessed from a partial object.
-        const time = /^\s*\{\s*"ts"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)"/.exec(text)?.[1]
-        const ts = time && Number.isFinite(Date.parse(time)) ? time : null
-        gap(ts)
+        gap(leadingTime(text))
         invalid++
         continue
       }
@@ -380,6 +377,54 @@ function verify(path: string, mark: string) {
 }
 function migration(db: Database, path: string) {
   return db.query<{identity:string},[string]>('SELECT identity FROM migration WHERE source=?').get(resolve(path))?.identity
+}
+
+function leadingTime(text:string) {
+  const time = /^\s*\{\s*"ts"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)"/.exec(text)?.[1]
+  return time && Number.isFinite(Date.parse(time)) ? time : null
+}
+
+// A pre-identity v1 store knows the original source fingerprint, but not
+// where the incomplete lines occurred. During the one-time upgrade, use
+// only a verified original to locate gaps. Never replay or replace a row.
+function locateLegacyGaps(db:Database) {
+  const mark = db.query<{identity:string},[]>('SELECT identity FROM migration LIMIT 1').get()?.identity
+  if (!mark) return
+  const dir = dirname(db.filename)
+  for (const name of readdirSync(dir)) {
+    if (name !== 'state.jsonl' && !name.startsWith('state.jsonl.imported')) continue
+    const path = join(dir,name)
+    if (!lstatSync(path).isFile()) continue
+    const fd = openSync(path,'r')
+    try {
+      let end:number
+      try { end = check(fd,mark).offset } catch { continue }
+      const matches = db.query('SELECT 1 FROM transitions WHERE seq=? AND ts=? AND rec=? AND id=? AND state=? AND fields=?')
+      const prompts = new Map<string,string|null>()
+      let gen:string|null = null, seq = 0
+      const gap = (ts:string|null) => db.query('INSERT INTO evidence_gaps VALUES(?,?,?,?)')
+        .run(seq,ts,gen,gen === null ? null : prompts.get(gen) ?? null)
+      for (const { text,terminated } of journalLines(fd,0,end,true)) {
+        if (!text) continue
+        let line
+        try { line = JSON.parse(text) } catch { gap(leadingTime(text)); continue }
+        if (typeof line?.rec !== 'string' || typeof line.id !== 'string') continue
+        const {ts,rec,id,state,...delta} = line
+        if (!matches.get(++seq,ts ?? '',rec,id,state ?? '',JSON.stringify(delta)))
+          throw Error('retained history conflicts with the committed legacy transitions')
+        if (rec === 'main') {
+          if (delta.pid != null) gen = id
+          if (Object.hasOwn(delta,'prompt_id')) prompts.set(id,key(delta.prompt_id))
+        }
+        if (!terminated) gap(key(ts))
+      }
+      verify(path,mark)
+      return
+    } finally { closeSync(fd) }
+  }
+  // No verifiable source. Older claims have unknown provenance through
+  // this commit. A fresh, complete turn can still establish ownership.
+  db.exec('INSERT INTO evidence_gaps SELECT seq,NULL,NULL,NULL FROM transitions ORDER BY seq DESC LIMIT 1')
 }
 
 // The catalog goes away with a deleted database. Keep a separate sentinel

@@ -89,6 +89,15 @@ test('2 an undated gap applies to the active prompt only, including retries of a
   expect(Journal.peerTurn(file,at(6),'').lastMain?.peer_claims).toEqual([claim])
 })
 
+test('2 a new prompt cannot inherit a claim from before the gap', () => {
+  const {file,src} = fixture()
+  writeFileSync(src,line(event)+line(turn)+'bad\n'+line({ts:at(4),rec:'main',id:'g',state:'in_turn',prompt_id:'other'})+
+    line({...turn,ts:at(6),prompt_id:'fresh'}))
+  importState(src,file,quiet)
+  expect(()=>Journal.peerTurn(file,at(5),'')).toThrow(/incomplete/)
+  expect(Journal.peerTurn(file,at(6),'').lastMain?.peer_claims).toEqual([claim])
+})
+
 test('2 a final JSON value without LF folds but cannot grant Call ownership', () => {
   const {file,src} = fixture()
   writeFileSync(src,line(event)+JSON.stringify(turn))
@@ -272,4 +281,33 @@ for (const kind of ['missing','corrupt']) test('11 local numeric message cache a
   expect(calls).toEqual([])
   expect(await tool.call({id:18})).toEndWith('remote')
   expect(calls).toEqual(['/v1/messages/18/full'])
+})
+
+for (const retained of [true,false]) test('2 early v1 diagnostics cannot disable a fresh turn, retained='+retained, () => {
+  const {file,src} = fixture()
+  writeFileSync(src,line(event)+line(turn)+line(release)+line({...turn,ts:at(4),prompt_id:'damaged'})+'bad\n'+
+    line({...turn,ts:at(6),prompt_id:'later'}))
+  importState(src,file,quiet,0)
+  // Simulate the catalog before store IDs, compressed hashes and gap locations.
+  const db = openState(file)
+  if (db.query("SELECT 1 FROM sqlite_master WHERE name='state_identity'").get())
+    db.exec('DROP TABLE state_identity; DROP TABLE evidence_gaps; DROP INDEX change_prompt; ALTER TABLE blocks DROP COLUMN sha256')
+  db.close()
+  writeFileSync(file+'.migrated','')
+  if (!retained) rmSync(src+'.imported')
+  const j = new Journal(file,()=>7000)
+  try {
+    expect(j.load()).toBe(5)
+    expect(()=>Journal.peerTurn(file,at(5),'')).toThrow(/incomplete/)
+    if (retained) {
+      expect(Journal.peerTurn(file,at(2),'').lastMain?.peer_claims).toEqual([claim])
+      expect(Journal.peerTurn(file,at(6),'').lastMain?.peer_claims).toEqual([claim])
+    } else {
+      expect(()=>Journal.peerTurn(file,at(6),'')).toThrow(/incomplete/)
+    }
+    j.write('main','g','in_turn',{prompt_id:'fresh',peer_claims:[claim]})
+    expect(Journal.peerTurn(file,at(7),'').lastMain?.peer_claims).toEqual([claim])
+    expect(j['store']!.meta().invalid).toBe(1)
+    expect(j['store']!.count()).toBe(6)
+  } finally { j.close() }
 })

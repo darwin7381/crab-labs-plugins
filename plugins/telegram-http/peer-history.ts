@@ -47,7 +47,7 @@ export function peerHistory(file: string, at: string, ref: string, apply: (r: Ro
       const start = main.state === 'in_turn' && main.peer_claims?.length
         ? Math.min(boundary,mainSeq.get('peer_claims')!) : boundary
       if (db.query(`SELECT 1 FROM evidence_gaps WHERE after_seq>=? AND (ts IS NULL OR ts<=?)
-          AND ((gen=? AND prompt IS ?) OR after_seq<?) LIMIT 1`)
+          AND (gen IS NULL OR (gen=? AND prompt IS ?) OR after_seq<?) LIMIT 1`)
           .get(start,at,gen.id,main.prompt_id ?? null,boundary))
         throw Error('incomplete peer claim evidence for the submitting turn')
       apply({...main, pid:gen.pid})
