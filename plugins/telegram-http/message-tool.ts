@@ -151,7 +151,7 @@ export class MessageTool {
       if (m && (m.from === this.agent || m.to === this.agent) && !hits.has(m.line)) hits.set(m.line, m)
     }
     for (const line of ref.line ? [ref.line] : ['call', 'mail'] as const) add(readJson(this.file(line, ref.number)))
-    if (hits.size) return [...hits.values()]
+    if (ref.line && hits.size || hits.size === 2) return [...hits.values()]
     const pending = readJson(join(this.inboxDir, 'onsen-inbox.json'))?.pending
     for (const it of Array.isArray(pending) ? pending : []) {
       if (it?.unverified || !['peer_call', 'peer_mail'].includes(it?.kind)) continue
@@ -160,7 +160,7 @@ export class MessageTool {
         line: it.kind, from: it.sender, to: this.agent, at: p?.sent_at ?? it.at, sender_tz: p?.sender_tz, text: it.kind === 'peer_mail' && typeof p?.body === 'string' ? p.body : p?.text })
     }
     // Pre-upgrade run records carry the event before display formatting. M1 also keeps the peer notification.
-    if (hits.size) return [...hits.values()]
+    if (ref.line && hits.size || hits.size === 2) return [...hits.values()]
     for (const r of this.stateRows(ref.number)) {
       if (ref.line && hits.has(ref.line)) break
       if (r.rec === 'run' && r.ev) {
