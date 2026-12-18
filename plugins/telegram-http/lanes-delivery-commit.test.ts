@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { createMain, type MainEnv } from './lanes-main.ts'
 import { Journal } from './lanes-state.ts'
 import { openState } from './lanes-store.ts'
+import { Database } from 'bun:sqlite'
 import { Claims } from './onsen-claims.ts'
 
 const quiet = () => {}
@@ -197,7 +198,7 @@ for (const state of ['bound','offered','wake']) test('review3 '+(state==='bound'
   }
 })
 
-for (const busy of [true,false]) test('review4 4 hook retries only before the first external bind, busy='+busy, async () => {
+for (const busy of [true,false]) test('review5 5 hook never replays a failed pull, busy='+busy, async () => {
   const {main,env,submit,db,root,journal,notif} = fixture()
   await submit()
   const {receiver,attempts} = claimFixture(root), failures:unknown[] = []
@@ -212,8 +213,10 @@ for (const busy of [true,false]) test('review4 4 hook retries only before the fi
       if (first) { first=false; throw Object.assign(Error('busy'),{errno:5}) }
       return original(...args)
     }
-    expect((await main.mainEvent(hook)).additionalContext).toContain('one')
-    expect(failures).toEqual([])
+    await expect(main.mainEvent(hook)).rejects.toThrow('busy')
+    expect(journal.failed).toBe(true)
+    expect(attempts).toEqual([])
+    return
   } else {
     db.exec("CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN NEW.rec='wake' BEGIN SELECT RAISE(ABORT,'reject'); END")
     await expect(main.mainEvent(hook)).rejects.toThrow('reject')
@@ -221,4 +224,71 @@ for (const busy of [true,false]) test('review4 4 hook retries only before the fi
     expect(failures).toHaveLength(1)
   }
   expect(attempts).toEqual(['in_session'])
+})
+
+for (const kind of ['handoff','task','resume','resume-reject']) test('review5 '+(kind.startsWith('resume')?7:3)+' stop after a successful '+kind+' stream loses its receipt', async () => {
+  const {main,env,file,db,journal:j,notif,gen} = fixture()
+  const alerts:string[] = [], offers:string[] = []
+  j.onStateError(e=>alerts.push(String(e)))
+  using other = new Database(file,{readwrite:true,create:false})
+  const reject = kind==='resume-reject'
+  if (reject) db.exec(`CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN json_extract(NEW.fields,'$.resume_sent') IS NOT NULL BEGIN SELECT RAISE(ABORT,'reject'); END`)
+  if (kind==='task') env.taskChecks = {idle:()=>true,scan:quiet}
+  if (kind.startsWith('resume')) j.write('main',gen.id,'idle',{cut_turn:{at:Date.now()-5000,why:'overloaded'}})
+  else j.write('msg','one','queued',{kind:'handoff',via:'tg',notif,...(kind==='task' && {task_checks:[['t','when']]})})
+  env.offer = async n=>{
+    offers.push(String(n.params.content))
+    if (!reject) other.exec('BEGIN IMMEDIATE')
+    return true
+  }
+  const start = performance.now()
+  await main.tick()
+  const elapsed = performance.now()-start
+  if (!reject && other.inTransaction) other.exec('ROLLBACK')
+  await main.tick()
+  expect(offers).toHaveLength(1)
+  expect(j.failed).toBe(true)
+  expect(alerts).toHaveLength(1)
+  expect(alerts[0]).toContain(reject?'reject':'external writer')
+  expect(main.handoffWakes().hour).toBe(0)
+  expect(elapsed).toBeLessThan(1000)
+},30000)
+
+test('review5 6 a rejected prompt receipt freezes even an offer already in flight', async () => {
+  const root = mkdtempSync(join(tmpdir(),'in-flight-')), alerts:string[] = []
+  const enabled = process.env.GENESIS_LANES
+  process.env.GENESIS_LANES = '1'
+  const L = await import('./lanes.ts?in-flight') as typeof import('./lanes.ts')
+  if (enabled==null) delete process.env.GENESIS_LANES
+  else process.env.GENESIS_LANES = enabled
+  const entered = Promise.withResolvers<void>(), gate = Promise.withResolvers<boolean>()
+  L.lanesInit({role:'tg',agent:'me',stateDir:root,workspaceDir:root,transcriptDir:root,log:quiet,
+    stateAlert:(m:string)=>alerts.push(m),streamOpen:()=>true,mainStatus:()=>({state:'idle'}),
+    notifySession:()=>{entered.resolve();return gate.promise}} as any)
+  const j = L.__journal(), main = L.__main(), db = j['store']!.db
+  try {
+    L.__setMainConnected('session')
+    await main.mainEvent({event:'Stop',pid:process.pid})
+    await Bun.sleep(0)
+    const notif = {method:'notifications/claude/channel',params:{content:'one',meta:{}}}
+    j.write('msg','one','queued',{kind:'joey',via:'tg',notif})
+    db.exec("CREATE TRIGGER reject BEFORE INSERT ON transitions WHEN NEW.state='bound' BEGIN SELECT RAISE(ABORT,'reject'); END")
+    const flight = main.pump()
+    await entered.promise
+    await expect(main.mainEvent({event:'UserPromptSubmit',pid:process.pid,prompt_id:'p',dids:['one']})).rejects.toThrow('reject')
+    using reader = openState(j.path,true)
+    const seq = ()=>reader.query('SELECT max(seq) n FROM transitions').get()
+    const atFailure = seq()
+    expect(L.lanesHealth()).toMatchObject({lanes_on:false,lanes_state:'failed'})
+    expect(alerts).toHaveLength(1)
+    gate.resolve(true)
+    await flight
+    expect(seq()).toEqual(atFailure)
+    expect(j.failed).toBe(true)
+    expect(()=>j.write('msg','late','queued')).toThrow()
+  } finally {
+    gate.resolve(true)
+    await L.stopLanes()
+    rmSync(root,{recursive:true,force:true})
+  }
 })

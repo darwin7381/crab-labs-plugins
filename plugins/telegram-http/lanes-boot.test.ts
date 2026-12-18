@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startBotApiMock } from './test-fixtures/tg-bot-api-mock.ts'
@@ -132,7 +132,7 @@ test('review3 3 a runtime reader failure reaches the real healthz and alerts onc
   }
 },30000)
 
-test('review4 2 boot backs off on SQLITE_BUSY without marking the database failed', async () => {
+test('review5 1 startup BUSY is fatal without backoff', async () => {
   const root = mkdtempSync(join(tmpdir(),'boot-busy-')), alerts:string[] = []
   const enabled = process.env.GENESIS_LANES
   process.env.GENESIS_LANES = '1'
@@ -147,9 +147,9 @@ test('review4 2 boot backs off on SQLITE_BUSY without marking the database faile
     L.lanesInit({role:'tg',workspaceDir:root,transcriptDir:root,agent:'test',log(){},
       stateAlert:(m:string)=>alerts.push(m)} as any)
     await L.lanesReady
-    expect(alerts).toEqual([])
-    expect(attempts).toBe(3)
-    expect(L.LANES_ON).toBe(true)
+    expect(alerts).toHaveLength(1)
+    expect(attempts).toBe(1)
+    expect(L.lanesHealth()).toMatchObject({lanes_on:false,lanes_state:'failed'})
   } finally {
     Journal.prototype.load = load
     if (enabled==null) delete process.env.GENESIS_LANES
@@ -158,3 +158,26 @@ test('review4 2 boot backs off on SQLITE_BUSY without marking the database faile
     rmSync(root,{recursive:true,force:true})
   }
 })
+
+test.skipIf(process.getuid?.()===0)('review5 4 existing 0444 state fails real healthz at boot and alerts once', async () => {
+  const root = mkdtempSync(join(tmpdir(),'readonly-')), state = join(root,'tg')
+  const j = new Journal(join(state,'lanes/state.db'))
+  j.load()
+  j.close()
+  chmodSync(j.path,0o444)
+  const api = startBotApiMock({},{pollHoldMs:300})
+  let d:TgDaemon|undefined
+  try {
+    d = await startTgDaemon(api,root,123456,{TELEGRAM_STATE_DIR:state,ROAMER_MODE:'1',
+      SYSTEM_ALERT_FORWARD:'1',ONSEN_RECORD:'0',ONSEN_BASE:'http://127.0.0.1:1',TMPDIR:root})
+    const health = await fetch('http://127.0.0.1:'+d.port+'/healthz').then(r=>r.json())
+    expect(health).toMatchObject({ok:true,lanes_on:false,lanes_state:'failed',polling:true})
+    const alerts = ()=>api.of('sendMessage').filter(c=>/lanes disabled.*readonly/i.test(String(c.body.text)))
+    expect(await until(()=>alerts().length>0,4000)).toBe(true)
+    expect(alerts()).toHaveLength(1)
+  } finally {
+    await d?.stop()
+    api.stop()
+    rmSync(root,{recursive:true,force:true})
+  }
+},30000)

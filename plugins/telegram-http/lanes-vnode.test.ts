@@ -2,12 +2,13 @@ import { expectNoLaneFiles } from './test-fixtures/lanes-shutdown.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { rotateJournal } from './journal-files.ts'
 import { unarchive } from './tools/lanes-unarchive.ts'
 import { closeLaneHistory, LaneHistory, laneHistory } from './lanes-history.ts'
+import { MessageTool } from './message-tool.ts'
 import { connectionFailed } from './lanes-sqlite.ts'
 import { Journal } from './lanes-state.ts'
 import { catchUpState, exportState, importState, openState, recoverPublication, retireIndexes, stageImport } from './lanes-store.ts'
@@ -375,7 +376,7 @@ test('review4 2 a LaneHistory commit during resume receive cannot pin the writer
   } finally { L.useItemReceiver(undefined); await L.stopLanes() }
 })
 
-for (const snapshot of [false,true]) test('review4 2 retry a real WAL conflict without latching, snapshot='+snapshot, async () => {
+for (const snapshot of [false,true]) test('review5 1 latch a real foreign WAL writer, snapshot='+snapshot, async () => {
   const { L, file, alerts, journal:j } = await router()
   const db = j['store']!.db, other = new Database(file,{readwrite:true,create:false})
   try {
@@ -395,14 +396,15 @@ for (const snapshot of [false,true]) test('review4 2 retry a real WAL conflict w
     if (snapshot) db.exec('ROLLBACK')
     else other.exec('ROLLBACK')
     await Promise.resolve()
-    expect(j.failed).toBe(false)
-    expect(j.write('event','next','open')?.version).toBe(1)
-    expect(L.LANES_ON).toBe(true)
-    expect(alerts).toEqual([])
+    expect(j.failed).toBe(true)
+    expect(()=>j.write('event','next','open')).toThrow()
+    expect(L.lanesHealth()).toMatchObject({lanes_on:false,lanes_state:'failed'})
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]).toMatch(/external writer/)
   } finally { other.close(); await L.stopLanes() }
 })
 
-test('review4 2 retry the whole journal write after BUSY and publish once', async () => {
+test('review5 1 never replay even the first BUSY_SNAPSHOT', async () => {
   const { L, alerts, journal:j } = await router()
   const store = j['store']!, write = store.write.bind(store)
   let calls=0, observed=0
@@ -412,9 +414,11 @@ test('review4 2 retry the whole journal write after BUSY and publish once', asyn
       if (!calls++) throw Object.assign(Error('busy'),{code:'SQLITE_BUSY_SNAPSHOT'})
       return write(...args)
     }
-    expect(j.write('event','e','open')?.version).toBe(1)
-    expect([calls,observed]).toEqual([2,1])
-    expect(alerts).toEqual([])
+    expect(()=>j.write('event','e','open')).toThrow()
+    expect([calls,observed]).toEqual([1,0])
+    expect(j.failed).toBe(true)
+    await Promise.resolve()
+    expect(alerts).toHaveLength(1)
   } finally { await L.stopLanes() }
 })
 
@@ -444,4 +448,53 @@ test('review4 2 SQL constraint text cannot impersonate a corrupt database', asyn
     db.exec('DROP TRIGGER reject')
     expect(j.write('event','next','open')?.version).toBe(1)
   } finally { await L.stopLanes() }
+})
+
+test('review5 10 a MessageTool reader through a directory alias latches the actual owner', async () => {
+  const {L,root,alerts,journal:j} = await router()
+  try {
+    const alias = join(root,'alias')
+    symlinkSync(root,alias,'dir')
+    j.write('run','r','exited',{ev:{source:'mesh',from:'a',id:'mail-17',text:'body'}})
+    j['store']!.db.exec("UPDATE transitions SET fields='X' WHERE id='r'")
+    const tool = new MessageTool('me',root,root,alias)
+    await tool.call({id:17})
+    expect(j.failed).toBe(true)
+    expect(()=>j.write('event','next','open')).toThrow()
+    await Promise.resolve()
+    expect(L.LANES_ON).toBe(false)
+    expect(alerts).toHaveLength(1)
+  } finally { await L.stopLanes() }
+})
+
+test('review5 1 a locked peer_claims observer cannot leave the previous Call usable', async () => {
+  const {L,root,file,alerts,journal:j} = await router()
+  using other = new Database(file,{readwrite:true,create:false})
+  try {
+    L.__setMainConnected('session')
+    const m = L.__main(), pid = process.pid
+    await m.mainEvent({event:'Stop',pid})
+    await m.mainEvent({event:'UserPromptSubmit',pid,prompt_id:'p'})
+    const g = m.currentGen()!
+    j.write('event','e','open',{from:'peer',btcc_msg_id:'8888'})
+    j.write('main',g.id,'in_turn',{peer_claims:[{event:'e',item:'i',call:'424',claim:'c'}]})
+    L.useItemReceiver({mode:{active:false},claims:{callsInTurn:()=>[]}} as any)
+    const write = j.write.bind(j)
+    let blocked = 0
+    j['store']!.db.exec('PRAGMA busy_timeout=1')
+    j.write = (...args)=>{
+      if (args[0]!=='main' || !args[3]?.peer_claims) return write(...args)
+      other.exec('BEGIN IMMEDIATE')
+      blocked++
+      try { return write(...args) } finally { other.exec('ROLLBACK') }
+    }
+    j.write('main',g.id,'idle',{prompt_id:null})
+    expect(blocked).toBe(1)
+    expect(j.failed).toBe(true)
+    expect(()=>j.write('main',g.id,'in_turn',{prompt_id:'q'})).toThrow()
+    await Promise.resolve()
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]).toContain('external writer')
+    expect(()=>L.savedMainCall('peer','424',new Date().toISOString(),root)).toThrow(/unavailable/)
+  } finally { L.useItemReceiver(undefined); await L.stopLanes() }
 })
