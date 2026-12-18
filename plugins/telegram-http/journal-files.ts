@@ -42,7 +42,7 @@ export function* journalLines(fd: number, from = 0, end = fstatSync(fd).size, in
   let start = from, parts: Buffer[] = []
   for (let pos = from; pos < end;) {
     const n = readSync(fd, buf, 0, Math.min(buf.length, end - pos), pos)
-    if (!n) break
+    if (!n) throw Error('short read of journal')
     let lo = 0, nl = buf.indexOf(10, lo)
     while (nl >= 0 && nl < n) {
       const tail = buf.subarray(lo, nl)

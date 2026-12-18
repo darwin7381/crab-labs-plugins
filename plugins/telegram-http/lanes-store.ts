@@ -1,11 +1,11 @@
 // The only writer is the tg daemon (or the offline importer with it stopped).
 // Neither SQLite corruption nor a failed migration permits rebuilding an empty store.
 import { Database } from 'bun:sqlite'
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, renameSync, rmSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
-import { fileLines } from './journal-files.ts'
+import { journalLines } from './journal-files.ts'
 import { RowQueries, decode, type Saved } from './lanes-queries.ts'
 import type { Row, Table } from './lanes-state.ts'
 import schema from './lanes-schema.sql' with { type: 'text' }
@@ -135,11 +135,21 @@ export class LaneStore extends RowQueries {
 
   import(path: string) {
     if (this.count()) throw Error('cannot import into a populated store')
-    const before = identity(path)
+    const fd = openSync(path,'r')
+    try {
+      const stat = fstatSync(fd), before = identity(stat)
+      const result = this.replay(fd,0,stat.size)
+      if (before !== identity(statSync(path))) throw Error('changing state journal')
+      this.db.query('INSERT INTO migration VALUES(?,?)').run(resolve(path),before)
+      return result
+    } finally { closeSync(fd) }
+  }
+
+  private replay(fd: number, from: number, limit: number) {
     const batch: Change[] = []
-    let bytes = 0, invalid = 0, end = 0
+    let bytes = from, invalid = 0, end = from
     const flush = this.db.transaction(() => { for (const line of batch) this.apply(line) })
-    for (const { text, next, terminated } of fileLines(path, true)) {
+    for (const { text, next, terminated } of journalLines(fd,from,limit,true)) {
       end = next
       if (!text) continue
       let line
@@ -151,16 +161,14 @@ export class LaneStore extends RowQueries {
         flush(); batch.length = 0; bytes = next
       }
     }
-    if (before !== identity(path) || end !== statSync(path).size) throw Error('short or changing state journal')
+    if (end !== limit) throw Error('short read of state journal')
     flush()
-    this.db.query('UPDATE meta SET invalid=?').run(invalid)
-    this.db.query('INSERT INTO migration VALUES(?,?)').run(resolve(path),before)
-    return { count: this.count(), invalid }
+    this.db.query('UPDATE meta SET invalid=invalid+?').run(invalid)
+    return { count: this.count(), invalid: this.meta().invalid }
   }
 }
 
-function identity(path: string) {
-  const st = statSync(path)
+function identity(st: import('node:fs').Stats) {
   return [st.dev,st.ino,st.size,st.mtimeMs].join(':')
 }
 
@@ -168,7 +176,7 @@ function identity(path: string) {
 // original file identity before finishing the rename. Never replay either.
 export function finishImport(db: Database, input: string) {
   if (!existsSync(input)) return
-  if (db.query('SELECT 1 FROM migration WHERE source=? AND identity=?').get(resolve(input),identity(input))) retire(input)
+  if (db.query('SELECT 1 FROM migration WHERE source=? AND identity=?').get(resolve(input),identity(statSync(input)))) retire(input)
 }
 
 function retire(path: string) {
